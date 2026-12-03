@@ -1235,6 +1235,7 @@ run "iocp async files on io_uring (every request pends: TITANIA_IO_URING=always)
 run "iocp async files without io_uring (TITANIA_IO_URING=0)" "IOCP ASYNC OK" env TITANIA_STRICT=1 TITANIA_IO_URING=0 ../titania iocp.exe async
 run "iocp: FILE_FLAG_NO_BUFFERING without io_uring still pends, one packet each (TITANIA_IO_URING=0)" "IOCP UNBUFFERED OK" env TITANIA_STRICT=1 TITANIA_IO_URING=0 ../titania iocp.exe unbuffered
 run "iocp: CancelIoEx after part of a read: aborted, with the bytes read (TITANIA_IO_URING=short test hook)" "IOCP CANCELPART OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_IO_URING=short ../titania iocp.exe cancelpart
+run "iocp: an overlapped write that fails after a part fails (ERROR_DISK_FULL; TITANIA_IO_URING=wfail test hook)" "IOCP WFAIL OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_IO_URING=wfail ../titania iocp.exe wfail
 # an overlapped read of a file whose start alone is in the page cache completes whole (RWF_NOWAIT reads the cached
 # part; the rest comes from the ring). GNU dd's nocache flags evict it (posix_fadvise DONTNEED).
 if dd if=/dev/zero of="$T/partial.bin" bs=1M count=8 oflag=nocache conv=fdatasync 2>/dev/null && dd if="$T/partial.bin" of=/dev/null bs=1M count=8 iflag=nocache 2>/dev/null \

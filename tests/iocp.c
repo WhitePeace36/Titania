@@ -583,6 +583,37 @@ int main(int argc, char **argv)
         if (!fails) printf("IOCP CANCELPART OK\n");
         return fails != 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "wfail")) {
+        /* an overlapped write whose rest fails after a part went in (TITANIA_IO_URING=wfail + TITANIA_TEST_HOOKS=1: the
+         * first half is written, the rest fails with ENOSPC): WriteFile fails with ERROR_DISK_FULL, as on Windows.
+         * Bug (review 117 L2 follow-up): it succeeded with the half */
+        const DWORD size = 8192;
+        unsigned char *buf = malloc(size);
+        memset(buf, 0x5A, size);
+        HANDLE f = CreateFileA("iocp_wfail.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                               FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+        CHECK(f != INVALID_HANDLE_VALUE);
+        OVERLAPPED ov = { 0 };
+        ov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+        DWORD wr = 12345;
+        SetLastError(0xdeadbeef);
+        BOOL ok = WriteFile(f, buf, size, &wr, &ov);
+        DWORD e = GetLastError();
+        if (!ok && e == ERROR_IO_PENDING) { ok = GetOverlappedResult(f, &ov, &wr, TRUE); e = GetLastError(); }
+        if (ok || e != ERROR_DISK_FULL) { printf("FAIL wfail: ok %d error %lu bytes %lu (want 0, 112)\n", ok, e, wr); fails++; }
+        CloseHandle(ov.hEvent); CloseHandle(f);
+        /* ... and a synchronous one (bug: it succeeded with the half) */
+        f = CreateFileA("iocp_wfail2.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+        CHECK(f != INVALID_HANDLE_VALUE);
+        wr = 12345;
+        SetLastError(0xdeadbeef);
+        ok = WriteFile(f, buf, size, &wr, NULL);
+        e = GetLastError();
+        if (ok || e != ERROR_DISK_FULL || wr) { printf("FAIL wfail sync: ok %d error %lu bytes %lu (want 0, 112, 0)\n", ok, e, wr); fails++; }
+        CloseHandle(f); free(buf);
+        if (!fails) printf("IOCP WFAIL OK\n");
+        return fails != 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "tmpfs")) { test_tmpfs_files(); if (!fails) printf("IOCP TMPFS OK\n"); return fails != 0; }
     DWORD bytes; ULONG_PTR key; OVERLAPPED *ov;
 

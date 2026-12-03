@@ -431,6 +431,31 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
     return TRUE;
 }
 static WINAPI BOOL tt_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov) { return file_read(h, buf, n, nread, ov, 0); }
+/* TITANIA_IO_URING=wfail + TITANIA_TEST_HOOKS=1 (as uring.cpp's): a regular file's write stops halfway, its rest fails
+ * with ENOSPC */
+static bool sync_wfail_hook(void)
+{
+    static int h = -1;
+    if (h < 0) { const char *e = getenv("TITANIA_IO_URING"), *k = getenv("TITANIA_TEST_HOOKS"); h = e && !strcmp(e, "wfail") && k && !strcmp(k, "1"); }
+    return h;
+}
+static bool regular_fd(int fd) { struct stat st; return !fstat(fd, &st) && S_ISREG(st.st_mode); }
+/* A regular file's write that came back short (a full disk): the rest, or the write fails as the ring path's does
+ * (uring.cpp; NTFS reserves the space first, so Windows fails it with ERROR_DISK_FULL; bug: it succeeded with the
+ * short count, which a program takes for the whole write). What went in stays. at < 0: at the file pointer. */
+static ssize_t write_rest(int fd, const void *buf, DWORD n, ssize_t r, off_t at)
+{
+    if (r <= 0 || (DWORD)r >= n || !regular_fd(fd)) return r;
+    while ((DWORD)r < n) {
+        ssize_t k;
+        if (sync_wfail_hook()) { k = -1; errno = ENOSPC; }
+        else do k = at >= 0 ? pwrite(fd, (const char *)buf + r, n - (DWORD)r, at + r) : write(fd, (const char *)buf + r, n - (DWORD)r);
+             while (k < 0 && errno == EINTR);
+        if (k <= 0) { if (k == 0 || errno == EAGAIN) errno = ENOSPC; return -1; }
+        r += k;
+    }
+    return r;
+}
 static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERLAPPED *ov, ULONG key)
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
@@ -458,13 +483,19 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
     if (ov && !seek && o->u.file.overlapped) return tt_async_io(h, o.get(), ov, (void *)buf, n, true, written) == 1;
     if (ov && seek && o->u.file.overlapped && !o->u.file.append) { int u = tt_uring_file_io(h, o.get(), ov, (void *)buf, n, true, written, NULL); if (u != -2) return u == 1; }
     ssize_t r;
+    DWORD first = n > 1 && fd > 2 && sync_wfail_hook() && regular_fd(fd) ? n / 2 : n;
     if (seek && !o->u.file.append) {
         off_t at = ((off_t)ov->OffsetHigh << 32) | ov->Offset;
-        do r = pwrite(fd, buf, n, at); while (r < 0 && errno == EINTR);
+        do r = pwrite(fd, buf, first, at); while (r < 0 && errno == EINTR);
+        r = write_rest(fd, buf, n, r, at);
         if (r >= 0 && !o->u.file.overlapped) lseek(fd, at + r, SEEK_SET);   /* a synchronous handle: the file pointer follows the transfer */
     }
     else if (!ov && console_conv(fd, true)) r = console_write(fd, buf, n);
-    else { if (o->u.file.append) lseek(fd, 0, SEEK_END); do r = write(fd, buf, n); while (r < 0 && errno == EINTR); }
+    else {
+        if (o->u.file.append) lseek(fd, 0, SEEK_END);
+        do r = write(fd, buf, first); while (r < 0 && errno == EINTR);
+        r = write_rest(fd, buf, n, r, -1);
+    }
     if (r < 0) { DWORD e = errno == EPIPE ? 232 /* ERROR_NO_DATA */ : errno == EBADF ? ERROR_ACCESS_DENIED /* no write access */ : tt_errno_to_win(errno); TT_TRACE("WriteFile(%p, %u) failed: %s\n", h, n, strerror(errno)); tt_set_last_error(e); if (written) *written = 0; return FALSE; }
     if (written) *written = (DWORD)r;
     if (fd >= 1 && fd <= 2) { extern void tt_console_written(int, const void *, size_t); tt_console_written(fd, buf, (size_t)r); }   /* the screen buffer model */

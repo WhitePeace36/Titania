@@ -68,6 +68,7 @@ ring R;
 int state;                 /* 0 untried, 1 ready, -1 unavailable */
 bool always;               /* TITANIA_IO_URING=always: skip the RWF_NOWAIT attempt (tests: every request pends) */
 bool short_hook;           /* TITANIA_IO_URING=short + TITANIA_TEST_HOOKS=1: 64 KiB parts, a pause for a cancel between */
+bool wfail_hook;           /* TITANIA_IO_URING=wfail + TITANIA_TEST_HOOKS=1: a write stops halfway, its rest fails with ENOSPC */
 uint64_t page_size = 4096;
 pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* submissions, setup, the pending list */
 std::vector<op *> pending;
@@ -80,6 +81,7 @@ int setup_locked(void)
     if (e && !strcmp(e, "0")) return state;   /* TITANIA_IO_URING=0: the synchronous path */
     const char *hooks = getenv("TITANIA_TEST_HOOKS");
     short_hook = e && !strcmp(e, "short") && hooks && !strcmp(hooks, "1");
+    wfail_hook = e && !strcmp(e, "wfail") && hooks && !strcmp(hooks, "1");
     always = e && (!strcmp(e, "always") || short_hook);
     page_size = (uint64_t)sysconf(_SC_PAGESIZE);
     io_uring_params p = {};
@@ -287,19 +289,23 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     ssize_t r = -1;
     errno = EAGAIN;
     bool nowait = !always;   /* r is a RWF_NOWAIT result (it may be short anywhere on a page boundary) */
+    if (write && wfail_hook && n > 1) iov.iov_len = n / 2;
     if (!always) do r = write ? pwritev2(fd, &iov, 1, (off_t)off, RWF_NOWAIT) : preadv2(fd, &iov, 1, (off_t)off, RWF_NOWAIT);
     while (r < 0 && errno == EINTR);
     /* Writes stay synchronous: into the page cache they take microseconds, while a trip through
      * io_uring's workers (buffered writes that cannot be done without blocking, btrfs often says
      * so) takes tens; the RWF_NOWAIT attempt only saves the second syscall. Reads that would block
      * on the disk go to the ring. */
-    if (r < 0 && write && !always && (errno == EAGAIN || errno == EOPNOTSUPP)) { do r = pwrite(fd, buf, n, (off_t)off); while (r < 0 && errno == EINTR); }
+    if (r < 0 && write && !always && (errno == EAGAIN || errno == EOPNOTSUPP)) { do r = pwrite(fd, buf, iov.iov_len, (off_t)off); while (r < 0 && errno == EINTR); }
     /* a RWF_NOWAIT write that put part of it into the cache: the rest synchronously, as above (bug: the write
      * completed with a short count) */
     while (write && !always && r > 0 && (DWORD)r < n) {
         ssize_t k;
-        do k = pwrite(fd, (char *)buf + r, n - (DWORD)r, (off_t)(off + (uint64_t)r)); while (k < 0 && errno == EINTR);
-        if (k <= 0) break;   /* failed after a part: completes with what was written, as a blocking write does */
+        if (wfail_hook) { k = -1; errno = ENOSPC; }
+        else do k = pwrite(fd, (char *)buf + r, n - (DWORD)r, (off_t)(off + (uint64_t)r)); while (k < 0 && errno == EINTR);
+        /* failed after a part: the write fails, as on Windows (a full disk: ERROR_DISK_FULL; bug: it succeeded with a
+         * short count, which a program takes for the whole write) */
+        if (k <= 0) { if (k == 0 || errno == EAGAIN) errno = ENOSPC; r = -1; break; }
         r += k;
     }
     if (r < 0 && !write && !always && errno == EOPNOTSUPP) {   /* no RWF_NOWAIT for reads on this file system */
