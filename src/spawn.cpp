@@ -279,7 +279,13 @@ bool tt_spawn_child_wait_resume(const CONTEXT *init, CONTEXT *start)
         __atomic_compare_exchange_n(&sh->main_state, &st, TT_MAIN_READY, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
         futex(&sh->main_state, FUTEX_WAKE, INT32_MAX);
     }
+    bool tok = sh->flags & TT_SPAWN_HAS_TOKEN;
+    /* the primary token CreateProcessAsUser gave us (after tt_token_main_image settled the elevation) */
+    if (tok && sh->token_size && (uint64_t)sh->token_off + sh->token_size <= sh->size) tt_token_adopt((const uint8_t *)sh + sh->token_off, sh->token_size, false);
     while (__atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE)) futex(&sh->suspended, FUTEX_WAIT, 1);
+    /* the impersonation token the parent put on this thread while it waited (Chromium's sandbox: its initial token) */
+    uint32_t isz = tok ? __atomic_load_n(&sh->imp_size, __ATOMIC_ACQUIRE) : 0;
+    if (isz && isz <= sh->imp_cap && (uint64_t)sh->imp_off + sh->imp_cap <= sh->size) tt_token_adopt((const uint8_t *)sh + sh->imp_off, isz, true);
     if (!shared) return false;
     uint32_t st = TT_MAIN_READY;
     if (!__atomic_compare_exchange_n(&sh->main_state, &st, TT_MAIN_RUNNING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
@@ -651,6 +657,21 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     uint32_t size = inh_off + (uint32_t)(inh.size() * sizeof(tt_inherit_entry)) + (uint32_t)inh_paths.size() + 1;
     uint32_t r2_off = (size + 7) & ~7u;
     if (r2_size) size = r2_off + r2_size;
+    /* the child's primary token (CreateProcessAsUser's, or ours when it is restricted), and room for its primary
+     * thread's impersonation token when it starts suspended (SetThreadToken before ResumeThread) */
+    /* taken once (review 145 L4: sized and written in two steps, a token changed in between gave the child the default,
+     * unrestricted token) */
+    std::vector<uint8_t> tok_blob;
+    for (int tries = 0;; tries++) {
+        uint32_t n = tt_spawn_token_blob(NULL, 0);
+        tok_blob.resize(n);
+        if (!n || tt_spawn_token_blob(tok_blob.data(), n) == n) break;
+        if (tries == 8) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }   /* (changing all the time) */
+    }
+    uint32_t tok_size = (uint32_t)tok_blob.size(), tok_off = (size + 7) & ~7u;
+    if (tok_size) size = tok_off + tok_size;
+    uint32_t imp_cap = (flags & 0x4 /* CREATE_SUSPENDED */) ? TT_TOKEN_BLOB_MAX : 0, imp_off = (size + 7) & ~7u;
+    if (imp_cap) size = imp_off + imp_cap;
     int mfd = memfd_create("titania-spawn", MFD_CLOEXEC);
     if (mfd < 0 || ftruncate(mfd, size)) { if (mfd >= 0) close(mfd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     tt_spawn_shared *sh = (tt_spawn_shared *)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
@@ -663,6 +684,10 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     memcpy((BYTE *)sh + sh->env_off, envb.data(), envb.size() * 2);
     sh->inherit_off = inh_off; sh->inherit_count = (uint32_t)inh.size();
     sh->flags = ((tt_elevated && !tt_spawn_deelevate) || tt_spawn_elevate) ? TT_SPAWN_ELEVATED : 0;   /* runas / COM's Explorer */
+    if (tok_size) {   /* a token of its own (CreateProcessAsUser, a restricted creator's): its elevation (review 145 F2) */
+        extern int tt_token_blob_elevated(const uint8_t *, uint32_t);
+        sh->flags = tt_token_blob_elevated(tok_blob.data(), tok_size) > 0 ? TT_SPAWN_ELEVATED : 0;
+    }
     /* console process group: CREATE_NEW_PROCESS_GROUP makes the child the root of a new one (its id is the
      * child's, Ctrl+C starts disabled there); else it joins ours. The Ctrl+C-ignored state is inherited. */
     bool new_group = flags & 0x200 /* CREATE_NEW_PROCESS_GROUP */;
@@ -674,6 +699,9 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     if (!inh.empty()) memcpy((BYTE *)sh + inh_off, inh.data(), inh.size() * sizeof(tt_inherit_entry));
     if (!inh_paths.empty()) memcpy((BYTE *)sh + paths_base, inh_paths.data(), inh_paths.size());
     if (r2_size) { memcpy((BYTE *)sh + r2_off, si->lpReserved2, r2_size); sh->reserved2_off = r2_off; sh->reserved2_size = r2_size; }
+    sh->flags |= TT_SPAWN_HAS_TOKEN;
+    if (tok_size) { memcpy((uint8_t *)sh + tok_off, tok_blob.data(), tok_size); sh->token_off = tok_off; sh->token_size = tok_size; }
+    if (imp_cap) { sh->imp_off = imp_off; sh->imp_cap = imp_cap; }
 
     /* descriptors: 0-2, the shared page at 3, inherited objects at 4.., nothing else */
     posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
@@ -800,9 +828,22 @@ static bool rthread_gone(tt_object *t)
     return tt_rthread_ended(t, NULL) || __atomic_load_n(&t->u.thread.proc->u.process.shared->main_state, __ATOMIC_ACQUIRE) == TT_MAIN_ENDED;
 }
 /* the main thread has left TT_MAIN_STARTING (it is at its start wait or beyond), or the process is gone */
-static uint32_t rthread_state_wait(tt_object *t)
+static uint32_t proc_state_wait(tt_object *p);
+static uint32_t rthread_state_wait(tt_object *t) { return proc_state_wait(t->u.thread.proc); }
+/* the memory calls on a child of ours (ReadProcessMemory, VirtualAllocEx, ...): its address space is set up (the image
+ * and the DLLs it imports mapped, as Windows has the image and ntdll when CreateProcess returns) once its primary
+ * thread waits at its start or runs. Chromium's sandbox patches the suspended child's ntdll right away. */
+void tt_spawn_wait_setup(HANDLE h)
 {
-    tt_object *p = t->u.thread.proc;
+    tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
+    if (!o || !o->u.process.shared || !(o->u.process.shared->flags & TT_SPAWN_MAIN_THREAD)) return;
+    if (__atomic_load_n(&o->u.process.shared->main_state, __ATOMIC_ACQUIRE) != TT_MAIN_STARTING) return;
+    /* once (review 145 L3: every call waited up to 30 s for a child that never gets there, a hung loader) */
+    if (__atomic_load_n(&o->u.process.setup_gave_up, __ATOMIC_ACQUIRE)) return;
+    if (proc_state_wait(o.get()) == TT_MAIN_STARTING) __atomic_store_n(&o->u.process.setup_gave_up, true, __ATOMIC_RELEASE);
+}
+static uint32_t proc_state_wait(tt_object *p)
+{
     tt_spawn_shared *sh = p->u.process.shared;
     for (int i = 0; i < 300; i++) {
         uint32_t st = __atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE);
@@ -835,6 +876,21 @@ void *tt_rthread_teb(tt_object *t)
 {
     if (!__atomic_load_n(&t->u.thread.proc->u.process.shared->main_teb, __ATOMIC_ACQUIRE)) rthread_state_wait(t);
     return (void *)(uintptr_t)__atomic_load_n(&t->u.thread.proc->u.process.shared->main_teb, __ATOMIC_ACQUIRE);
+}
+/* SetThreadToken on the primary thread of a child that has not started: the token blob (size 0: none) goes into its
+ * spawn page, where the thread takes it when it is resumed. Once it runs, its token is its own business (not
+ * supported: ERROR_NOT_SUPPORTED), as is a child started without CREATE_SUSPENDED (no room). 0 or the error. */
+DWORD tt_rthread_set_token(tt_object *t, const uint8_t *blob, uint32_t size)
+{
+    tt_spawn_shared *sh = t->u.thread.proc->u.process.shared;
+    if (rthread_gone(t)) return ERROR_ACCESS_DENIED;
+    if (!(sh->flags & TT_SPAWN_HAS_TOKEN) || !sh->imp_cap || !__atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE) > TT_MAIN_READY) return 50 /* ERROR_NOT_SUPPORTED */;
+    if (size > sh->imp_cap) return ERROR_NOT_ENOUGH_MEMORY;
+    __atomic_store_n(&sh->imp_size, 0, __ATOMIC_RELEASE);
+    if (size) memcpy((uint8_t *)sh + sh->imp_off, blob, size);
+    __atomic_store_n(&sh->imp_size, size, __ATOMIC_RELEASE);
+    return 0;
 }
 DWORD tt_rthread_suspend(tt_object *t, bool resume)
 {

@@ -1112,6 +1112,7 @@ void tt_thread_object_destroy(tt_object *o)
 {
     tt_thread *t = o->u.thread.t;
     if (!t) {   /* a child's primary thread (spawn.cpp): its process object */
+        if (o->u.thread.rtoken) { tt_token_release(o->u.thread.rtoken); o->u.thread.rtoken = NULL; }   /* SetThreadToken's */
         if (o->u.thread.end_fd >= 0) close(o->u.thread.end_fd);   /* (never registered: the monitor holds a reference while it is) */
         if (o->u.thread.proc) tt_object_release(o->u.thread.proc);
         o->u.thread.proc = NULL;

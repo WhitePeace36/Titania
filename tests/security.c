@@ -2345,8 +2345,189 @@ static void test_uac_run_levels(BOOL uac)
     if (se.hProcess) { WaitForSingleObject(se.hProcess, 20000); GetExitCodeProcess(se.hProcess, &code); CloseHandle(se.hProcess); }
     CHECK(code == on);
 }
+
+/* ---- Chromium's sandbox (WebView2, Chrome, Electron launchers) makes its renderer's and GPU process's tokens:
+ * CreateRestrictedToken, a duplicate through DuplicateHandle(TOKEN_QUERY | TOKEN_ALL_ACCESS), the default DACL,
+ * TokenIntegrityLevel lowered to Low/Untrusted, CreateProcessAsUser(CREATE_SUSPENDED) with the restricted primary
+ * token, SetThreadToken on the child's primary thread with its initial impersonation token, then OpenThreadToken
+ * on that thread to check the level (sandbox::CreateSandboxProcess). */
+static DWORD tok_il(HANDLE t)
+{
+    BYTE b[256]; DWORD len;
+    if (!GetTokenInformation(t, TokenIntegrityLevel, b, sizeof b, &len)) return 0xFFFFFFFF;
+    PSID s = ((TOKEN_MANDATORY_LABEL *)b)->Label.Sid;
+    return *GetSidSubAuthority(s, *GetSidSubAuthorityCount(s) - 1);
+}
+static BOOL set_il(HANDLE t, DWORD rid)
+{
+    SID_IDENTIFIER_AUTHORITY ml = SECURITY_MANDATORY_LABEL_AUTHORITY; PSID sid; BOOL r;
+    if (!AllocateAndInitializeSid(&ml, 1, rid, 0, 0, 0, 0, 0, 0, 0, &sid)) return FALSE;
+    TOKEN_MANDATORY_LABEL l = { { sid, SE_GROUP_INTEGRITY } };
+    r = SetTokenInformation(t, TokenIntegrityLevel, &l, sizeof l);
+    DWORD e = GetLastError(); FreeSid(sid); SetLastError(e);
+    return r;
+}
+/* the child: exit code = its process token's integrity RID | 0x100000 restricted | 0x200000 its primary thread
+ * started with an impersonation token | 0x400000 that token's level was SecurityImpersonation, at Low */
+static int sandbox_child(void)
+{
+    HANDLE p, t; DWORD r = 0, len, v = 0;
+    if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t)) {
+        SECURITY_IMPERSONATION_LEVEL lv = SecurityAnonymous;
+        r |= 0x200000;
+        if (GetTokenInformation(t, TokenImpersonationLevel, &lv, sizeof lv, &len) && lv == SecurityImpersonation && tok_il(t) == SECURITY_MANDATORY_LOW_RID) r |= 0x400000;
+        CloseHandle(t);
+        RevertToSelf();   /* what the sandbox's target does once it is set up (LowerToken) */
+        if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t)) { CloseHandle(t); return 0x7FFFFFF; }
+    }
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &p)) return 0x7FFFFFE;
+    if (GetTokenInformation(p, TokenHasRestrictions, &v, sizeof v, &len) && v) r |= 0x100000;
+    r |= tok_il(p) & 0xFFFFF;
+    CloseHandle(p);
+    return (int)r;
+}
+/* --elevchild: exit code = IsUserAnAdmin | its token's TokenElevation << 1 | a child's IsUserAnAdmin << 2 (CreateProcess:
+ * the elevation goes on to its children) */
+static int elev_child(void)
+{
+    char self[MAX_PATH]; GetModuleFileNameA(NULL, self, MAX_PATH);
+    HANDLE p; DWORD e = 0, len, r = 0;
+    if (IsUserAnAdmin()) r |= 1;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &p)) {
+        if (GetTokenInformation(p, TokenElevation, &e, sizeof e, &len) && e) r |= 2;
+        CloseHandle(p);
+    }
+    char cmd[MAX_PATH + 32]; snprintf(cmd, sizeof cmd, "\"%s\" --admincheck", self);
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi; DWORD code = 9;
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return 0x100;
+    WaitForSingleObject(pi.hProcess, 20000); GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    return (int)(r | (code == 1 ? 4 : code == 0 ? 0 : 0x200));
+}
+/* CreateProcessAsUser decides the child's elevation (review 145 F2: the child's token said "not elevated" while
+ * IsUserAnAdmin, CreateService and its own children went by the creator's elevation) */
+static void test_token_elevation_spawn(void)
+{
+    HANDLE proc, nt, lt; DWORD e = 0, len, code = 0;
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &proc));
+    CHECK(GetTokenInformation(proc, TokenElevation, &e, sizeof e, &len));
+    WCHAR self[MAX_PATH], cmd[MAX_PATH + 32];
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    swprintf(cmd, MAX_PATH + 32, L"\"%ls\" --elevchild", self);
+    STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
+    /* our own token: the child is what we are */
+    CHECK(DuplicateTokenEx(proc, TOKEN_ALL_ACCESS, NULL, SecurityAnonymous, TokenPrimary, &nt));
+    CHECK(CreateProcessAsUserW(nt, self, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+    CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code));
+    CHECK(code == (e ? 7u : 0u));
+    if (code != (e ? 7u : 0u)) printf("  own token child: %#lx\n", code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(nt);
+    if (e) {   /* elevated: the linked (filtered) token, as an elevated service's WTSQueryUserToken gives */
+        TOKEN_TYPE ty = 0;
+        CHECK(GetTokenInformation(proc, TokenLinkedToken, &lt, sizeof lt, &len));
+        CHECK(GetTokenInformation(lt, TokenType, &ty, sizeof ty, &len) && ty == TokenImpersonation);   /* identification only */
+        SetLastError(0xdeadbeef);
+        CHECK(!DuplicateTokenEx(lt, TOKEN_ALL_ACCESS, NULL, SecurityAnonymous, TokenPrimary, &nt) && GetLastError() == ERROR_BAD_IMPERSONATION_LEVEL);
+        CloseHandle(lt);
+        /* (a service's: a primary token, and the child it starts is not elevated: tests/gameinput_os.c, child_wts) */
+    }
+    CloseHandle(proc);
+}
+static void test_sandbox_tokens(void)
+{
+    HANDLE proc, dup, q, rt, nt, imp;
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &proc));
+    DWORD own_il = tok_il(proc);
+    /* Bug: a token duplicated through DuplicateHandle with an explicit mask got the keyed-event rights (TOKEN_QUERY
+     * dropped), so base::win::AccessToken::FromToken's handle could not be queried (SBOX_ERROR_CANNOT_CREATE_RESTRICTED_TOKEN) */
+    CHECK(DuplicateHandle(GetCurrentProcess(), proc, GetCurrentProcess(), &dup, TOKEN_QUERY | TOKEN_ALL_ACCESS, FALSE, 0));
+    BYTE b[1024]; DWORD len;
+    CHECK(GetTokenInformation(dup, TokenGroups, b, sizeof b, &len) && ((TOKEN_GROUPS *)b)->GroupCount >= 5);
+    CHECK(DuplicateHandle(GetCurrentProcess(), proc, GetCurrentProcess(), &q, TOKEN_DUPLICATE, FALSE, 0));
+    SetLastError(0xdeadbeef);
+    CHECK(!GetTokenInformation(q, TokenGroups, b, sizeof b, &len) && GetLastError() == ERROR_ACCESS_DENIED);   /* only what was asked for */
+    HANDLE q2;
+    CHECK(DuplicateHandle(GetCurrentProcess(), q, GetCurrentProcess(), &q2, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    SetLastError(0xdeadbeef);
+    CHECK(!GetTokenInformation(q2, TokenUser, b, sizeof b, &len) && GetLastError() == ERROR_ACCESS_DENIED);
+    CloseHandle(q2); CloseHandle(q);
+    CHECK(DuplicateHandle(GetCurrentProcess(), proc, GetCurrentProcess(), &q, GENERIC_READ, FALSE, 0));   /* TOKEN_READ: query */
+    CHECK(GetTokenInformation(q, TokenUser, b, sizeof b, &len));
+    CloseHandle(q);
+
+    /* TokenIntegrityLevel: lowered on a restricted copy, which TokenGroups' label follows; never raised (bug: every
+     * SetTokenInformation(TokenIntegrityLevel) succeeded and changed nothing) */
+    CHECK(CreateRestrictedToken(dup, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL, 0, NULL, &rt));
+    CHECK(set_il(rt, SECURITY_MANDATORY_LOW_RID) && tok_il(rt) == SECURITY_MANDATORY_LOW_RID);
+    CHECK(tok_il(proc) == own_il);   /* the source keeps its level */
+    {
+        TOKEN_GROUPS *g = (TOKEN_GROUPS *)b; BOOL seen = FALSE;
+        CHECK(GetTokenInformation(rt, TokenGroups, b, sizeof b, &len));
+        for (DWORD i = 0; i < g->GroupCount; i++)
+            if (g->Groups[i].Attributes & SE_GROUP_INTEGRITY) seen = *GetSidSubAuthority(g->Groups[i].Sid, 0) == SECURITY_MANDATORY_LOW_RID;
+        CHECK(seen);
+    }
+    SetLastError(0xdeadbeef);
+    CHECK(!set_il(rt, SECURITY_MANDATORY_MEDIUM_RID) && GetLastError() == ERROR_PRIVILEGE_NOT_HELD && tok_il(rt) == SECURITY_MANDATORY_LOW_RID);
+    CHECK(set_il(rt, SECURITY_MANDATORY_LOW_RID));   /* the same level again */
+    {
+        TOKEN_MANDATORY_LABEL l = { { NULL, SE_GROUP_INTEGRITY } };
+        BYTE w[SECURITY_MAX_SID_SIZE]; DWORD wl = sizeof w;
+        CHECK(CreateWellKnownSid(WinWorldSid, NULL, w, &wl));
+        l.Label.Sid = w;   /* not a mandatory label */
+        SetLastError(0xdeadbeef);
+        CHECK(!SetTokenInformation(rt, TokenIntegrityLevel, &l, sizeof l) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef);
+        CHECK(!SetTokenInformation(rt, TokenIntegrityLevel, &l, sizeof(void *)) && GetLastError() == ERROR_BAD_LENGTH);
+        HANDLE ro;   /* TOKEN_ADJUST_DEFAULT is needed */
+        CHECK(DuplicateHandle(GetCurrentProcess(), rt, GetCurrentProcess(), &ro, TOKEN_QUERY, FALSE, 0));
+        SetLastError(0xdeadbeef);
+        CHECK(!set_il(ro, SECURITY_MANDATORY_UNTRUSTED_RID) && GetLastError() == ERROR_ACCESS_DENIED && tok_il(rt) == SECURITY_MANDATORY_LOW_RID);
+        CloseHandle(ro);
+    }
+    /* a duplicate keeps the level */
+    CHECK(DuplicateTokenEx(rt, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &imp) && tok_il(imp) == SECURITY_MANDATORY_LOW_RID);
+
+    /* the child: CreateProcessAsUser with the restricted Low token, suspended; its primary thread gets the
+     * impersonation token before it starts (bug: CreateProcessAsUser ignored the token, and SetThreadToken on a
+     * child's thread handle was ERROR_INVALID_HANDLE: SBOX_ERROR_SET_THREAD_TOKEN) */
+    CHECK(DuplicateTokenEx(rt, TOKEN_ALL_ACCESS, NULL, SecurityAnonymous, TokenPrimary, &nt));
+    WCHAR self[MAX_PATH], cmd[MAX_PATH + 32];
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    swprintf(cmd, MAX_PATH + 32, L"\"%ls\" --sandboxchild", self);
+    STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
+    SetLastError(0xdeadbeef);   /* an impersonation token cannot be a process's */
+    CHECK(!CreateProcessAsUserW(imp, self, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi) && GetLastError() == ERROR_BAD_TOKEN_TYPE);
+    CHECK(CreateProcessAsUserW(nt, self, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi));
+    HANDLE th = pi.hThread, got = NULL;
+    SetLastError(0xdeadbeef);
+    CHECK(!OpenThreadToken(pi.hThread, TOKEN_QUERY, FALSE, &got) && GetLastError() == ERROR_NO_TOKEN);
+    SetLastError(0xdeadbeef);   /* a primary token cannot be a thread's */
+    CHECK(!SetThreadToken(&th, nt) && GetLastError() == ERROR_BAD_TOKEN_TYPE);
+    CHECK(SetThreadToken(&th, imp));
+    CHECK(OpenThreadToken(pi.hThread, TOKEN_QUERY, FALSE, &got));
+    {
+        SECURITY_IMPERSONATION_LEVEL lv = SecurityAnonymous;
+        CHECK(GetTokenInformation(got, TokenImpersonationLevel, &lv, sizeof lv, &len) && lv == SecurityImpersonation && tok_il(got) == SECURITY_MANDATORY_LOW_RID);
+        CloseHandle(got);
+    }
+    CHECK(ResumeThread(pi.hThread) == 1);
+    DWORD code = 0;
+    CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code));
+    CHECK(code == (0x100000 | 0x200000 | 0x400000 | SECURITY_MANDATORY_LOW_RID));
+    if (code != (0x100000 | 0x200000 | 0x400000 | SECURITY_MANDATORY_LOW_RID)) printf("  sandbox child: %#lx\n", code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    /* CreateProcessAsUser(NULL) is CreateProcess: the caller's own (unrestricted) token */
+    CHECK(CreateProcessAsUserW(NULL, self, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+    CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == own_il);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    CloseHandle(nt); CloseHandle(imp); CloseHandle(rt); CloseHandle(dup); CloseHandle(proc);
+}
 int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "--sandboxchild")) return sandbox_child();
+    if (argc > 1 && !strcmp(argv[1], "--elevchild")) return elev_child();
+    if (argc > 1 && !strcmp(argv[1], "--admincheck")) return IsUserAnAdmin() ? 1 : 0;
     if (argc > 2 && !strcmp(argv[1], "--sdxattr")) {   /* tests/sd_xattr.py prepared argv[2] */
         test_sdxattr(argv[2]);
         printf(fails ? "SDXATTR FAILED (%d)\n" : "SDXATTR OK\n", fails);
@@ -2779,6 +2960,8 @@ int main(int argc, char **argv)
         for (int i = 0; i < 16; i++) LocalFree(reuse[i]);
     }
     test_explicit_entries();
+    test_sandbox_tokens();
+    test_token_elevation_spawn();
     if (!fails) printf("SECURITY OK\n");
     return fails;
 }

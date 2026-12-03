@@ -272,6 +272,14 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
         *want = tt_file_access(access);
         return true;
     }
+    if (o->type == TT_OBJ_CUSTOM && granted && o->u.custom.kind == 'K') {   /* tokens: the rights asked for, by the token mapping */
+        extern DWORD tt_token_rights(DWORD access);   /* security.cpp */
+        /* bug: a token duplicated with an explicit mask (Chromium's AccessToken::FromToken asks TOKEN_QUERY |
+         * TOKEN_ALL_ACCESS) went through the keyed-event mapping, lost TOKEN_QUERY and every query failed */
+        if (opts & 2) *want = granted;
+        else { DWORD r = tt_token_rights(access); *want = r ? r : 0x80000000u; }
+        return true;
+    }
     if (o->type == TT_OBJ_CUSTOM && granted) {   /* keyed events (the custom objects with tracked rights) */
         extern DWORD tt_keyed_rights(DWORD access);   /* ntdll_obj.cpp */
         /* the same rights, or the requested mask by the type's mapping. Bug: a duplicate with an explicit mask
