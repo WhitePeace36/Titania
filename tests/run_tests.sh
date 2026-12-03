@@ -141,6 +141,9 @@ for f in fh3 fh4 fh4sep; do
     [ -f "$T/cxxeh64/b-$f/cxxeh64.exe" ] || continue
     run "cxxeh64 $f (builtin frame handler: catch matching, rethrow, unwinding, partial construction, many states, continuations, DLLs, collided unwinds)" "CXXEH64 OK" env TITANIA_STRICT=1 ../titania cxxeh64/b-$f/cxxeh64.exe
     run "cxxeh64 $f noexcept (a throw leaving a noexcept function terminates before unwinding)" "CXXEH64 TERMINATE 0" env TITANIA_STRICT=1 ../titania cxxeh64/b-$f/cxxeh64.exe noexcept
+    run "cxxeh64 $f dtorthrow (a C++ exception leaving a destructor during unwinding terminates)" "CXXEH64 TERMINATE 1" env TITANIA_STRICT=1 ../titania cxxeh64/b-$f/cxxeh64.exe dtorthrow
+    run "cxxeh64 $f sehdtorthrow (also with an __except below the frame)" "CXXEH64 TERMINATE 0" env TITANIA_STRICT=1 ../titania cxxeh64/b-$f/cxxeh64.exe sehdtorthrow
+    run "cxxeh64 $f nesteddtorthrow (also after a collided unwind inside the destructor)" "CXXEH64 TERMINATE 2" env TITANIA_STRICT=1 ../titania cxxeh64/b-$f/cxxeh64.exe nesteddtorthrow
 done
 # msvceh64 and msvcp (MSVC-ABI C++) run on Microsoft's vcruntime140/msvcp140: tests/vcredist_native.sh (Titania has no builtin)
 [ -f "$T/msvcp_native/msvcp_native.exe" ] && run "msvcp140 shipped with the program loads (no builtin of it)" "MSVCP NATIVE OK" env TITANIA_STRICT=1 ../titania msvcp_native/msvcp_native.exe

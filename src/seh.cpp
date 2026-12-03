@@ -847,6 +847,7 @@ typedef struct { DWORD Count; struct { DWORD BeginAddress, EndAddress, HandlerAd
 typedef LONG (WINAPI *filter_fn)(EXCEPTION_POINTERS *, DWORD64);
 typedef void (WINAPI *termination_fn)(BOOLEAN, DWORD64);
 
+extern "C" void tt_cxx_check_marks(const EXCEPTION_RECORD *rec, ULONG64 frame);   /* cxx_eh64.cpp */
 static CDECL EXCEPTION_DISPOSITION tt___C_specific_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc)
 {
     SCOPE_TABLE *t = ((SCOPE_TABLE*)dc->HandlerData);
@@ -855,6 +856,7 @@ static CDECL EXCEPTION_DISPOSITION tt___C_specific_handler(EXCEPTION_RECORD *rec
         tt_log("__C_specific_handler pc=%#llx flags=%#x scopes=%u idx=%u\n", (unsigned long long)pc, rec->ExceptionFlags, t->Count, dc->ScopeIndex);
         for (DWORD i = 0; i < t->Count; i++) tt_log("   [%u] %#x-%#x h=%#x j=%#x\n", i, t->ScopeRecord[i].BeginAddress, t->ScopeRecord[i].EndAddress, t->ScopeRecord[i].HandlerAddress, t->ScopeRecord[i].JumpTarget);
     }
+    tt_cxx_check_marks(rec, (ULONG64)frame);
     if (rec->ExceptionFlags & EXCEPTION_UNWIND) {
         DWORD64 target = dc->TargetIp - base;
         for (DWORD i = dc->ScopeIndex; i < t->Count; i++) {

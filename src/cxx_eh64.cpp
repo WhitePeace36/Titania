@@ -139,6 +139,37 @@ void check_translator_mark(const EXCEPTION_RECORD *rec, ULONG64 frame)
     terminate_now();
 }
 
+/* vcruntime calls unwind funclets inside __try/__except(__FrameUnwindFilter): a C++ exception leaving a
+ * destructor that runs while an exception unwinds terminates (bug: it was caught by the next catch further
+ * out). While a frame handler unwinds its frame, [handler's host frame, establisher frame] is marked; a
+ * C++ exception searched for in a frame above the mark left the destructor (the destructor's own frames lie
+ * below it and catch their exceptions as usual). An unwind reaching the marked frame (an SEH exception
+ * left the destructor and is caught further out: a collided unwind) ends the mark and restores the one of
+ * an unwind further out (a destructor's own unwind nests a mark; bug: the collision cleared them all).
+ * __except frames (__C_specific_handler) check the marks too, as every frame of /EHs functions does. */
+struct unwind_mark { ULONG64 lo, hi; };
+__thread unwind_mark umarks[8];
+__thread unsigned umark_n;
+void check_unwind_mark(const EXCEPTION_RECORD *rec, ULONG64 frame)
+{
+    if (!umark_n || frame <= umarks[umark_n - 1].lo) return;
+    if (rec->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) {
+        while (umark_n && frame >= umarks[umark_n - 1].hi) umark_n--;
+        return;
+    }
+    if (rec->ExceptionCode != CXX_EXCEPTION) return;
+    tt_log("C++ exception thrown by a destructor during unwinding: terminate\n");
+    umark_n = 0;
+    terminate_now();
+}
+/* marks [lo, frame] while a frame handler unwinds; returns what to restore umark_n to (no mark past 8 nested) */
+unsigned push_unwind_mark(ULONG64 lo, ULONG64 frame)
+{
+    unsigned n = umark_n;
+    if (n < 8) { umarks[n] = { lo, frame }; umark_n = n + 1; }
+    return n;
+}
+
 void set_current()
 {
     cur_rec = cdepth ? &cstack[cdepth - 1].rec : nullptr;
@@ -347,6 +378,8 @@ EXCEPTION_DISPOSITION frame_handler3(EXCEPTION_RECORD *rec, ULONG64 frame, CONTE
 {
     const cxx_function_descr *d = rva<cxx_function_descr>(dc->ImageBase, *(const UINT *)dc->HandlerData);
     if (d->magic < MAGIC_VC6 || d->magic > MAGIC_VC8) return ExceptionContinueSearch;
+    check_translator_mark(rec, frame);                                      /* also for /EHs: the mark ends here */
+    check_unwind_mark(rec, frame);
     if (d->magic >= MAGIC_VC8 && (d->flags & FUNC_DESCR_SYNCHRONOUS) && rec->ExceptionCode != CXX_EXCEPTION &&
         !is_consolidate(rec, CB_FH3) && rec->ExceptionCode != STATUS_LONGJUMP)
         return ExceptionContinueSearch;                                     /* /EHs: C++ exceptions only */
@@ -367,15 +400,16 @@ EXCEPTION_DISPOSITION frame_handler3(EXCEPTION_RECORD *rec, ULONG64 frame, CONTE
         for (UINT j = 0; j < t.catchblock_count; j++)
             if (rva<void>(dc->ImageBase, cb[j].handler) == funclet) { unwind_level = t.end_level; orig_frame = *(ULONG64 *)(frame + cb[j].frame); }
     }
-    check_translator_mark(rec, frame);
     if (rec->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) {
         /* destructors run by an unwind see __uncaught_exception TRUE, also for __except and longjmp unwinds
          * (bug: only a C++ catch counted); find_catch3 counts the throw of its own consolidated unwind */
         bool count = !is_consolidate(rec, CB_FH3);
         if (count) processing_throw++;
+        unsigned prev = push_unwind_mark((ULONG64)__builtin_frame_address(0), frame);
         if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND)
             local_unwind3(orig_frame, dc, d, is_consolidate(rec, CB_FH3) ? (int)rec->ExceptionInformation[3] : level);
         else local_unwind3(orig_frame, dc, d, unwind_level);
+        umark_n = prev;
         if (count) processing_throw--;
         return ExceptionContinueSearch;
     }
@@ -568,6 +602,8 @@ EXCEPTION_DISPOSITION frame_handler4(EXCEPTION_RECORD *rec, ULONG64 frame, CONTE
 {
     descr4 d;
     if (!parse_descr4(dc, &d)) return ExceptionContinueSearch;
+    check_translator_mark(rec, frame);
+    check_unwind_mark(rec, frame);
     if ((d.header & F4_EHS) && rec->ExceptionCode != CXX_EXCEPTION && !is_consolidate(rec, CB_FH4) && rec->ExceptionCode != STATUS_LONGJUMP)
         return ExceptionContinueSearch;
     ULONG64 orig_frame = frame;
@@ -576,7 +612,6 @@ EXCEPTION_DISPOSITION frame_handler4(EXCEPTION_RECORD *rec, ULONG64 frame, CONTE
     else if (catch_entry *e = active_for(frame); e && e->fh4) {               /* leaving one of this frame's catch blocks */
         level = (rec->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) ? e->start_level : e->catch_level;
     }
-    check_translator_mark(rec, frame);
     if (rec->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) {
         bool count = !is_consolidate(rec, CB_FH4);
         int last = -1;
@@ -586,7 +621,9 @@ EXCEPTION_DISPOSITION frame_handler4(EXCEPTION_RECORD *rec, ULONG64 frame, CONTE
             last = ip_to_state4(&d, &t, dc->TargetIp);
         }
         if (count) processing_throw++;
+        unsigned prev = push_unwind_mark((ULONG64)__builtin_frame_address(0), frame);
         local_unwind4(orig_frame, dc, &d, level, last, rec->ExceptionFlags & EXCEPTION_COLLIDED_UNWIND);
+        umark_n = prev;
         if (count) processing_throw--;
         return ExceptionContinueSearch;
     }
@@ -625,6 +662,9 @@ extern "C" WINAPI void tt_cxx_throw_impl(void *object, const cxx_exception_type 
 }
 static CDECL EXCEPTION_DISPOSITION tt___CxxFrameHandler3(EXCEPTION_RECORD *rec, ULONG64 frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc) { return frame_handler3(rec, frame, ctx, dc); }
 static CDECL EXCEPTION_DISPOSITION tt___CxxFrameHandler4(EXCEPTION_RECORD *rec, ULONG64 frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc) { return frame_handler4(rec, frame, ctx, dc); }
+/* __C_specific_handler (seh.cpp): an __except frame above a destructor or translator that is running terminates
+ * as an FH frame does (vcruntime's guards catch it first; bug: the __except caught it) */
+extern "C" void tt_cxx_check_marks(const EXCEPTION_RECORD *rec, ULONG64 frame) { check_translator_mark(rec, frame); check_unwind_mark(rec, frame); }
 
 /* the current exception, for exception_ptr (Microsoft's msvcp140) and the CRT */
 static CDECL void **tt___current_exception(void) { set_current(); return (void **)&cur_rec; }
