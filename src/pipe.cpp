@@ -740,8 +740,20 @@ static WINAPI BOOL tt_GetNamedPipeInfo(HANDLE h, DWORD *flags, DWORD *out_size, 
     tt::Ref ref = tt::handle(h, TT_OBJ_FILE);
     if (!ref) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt_pipe *p = ref->u.file.pipe;
+    /* Not a named pipe: an anonymous one (CreatePipe: a Linux pipe; Windows makes its read end the server end of
+     * a byte pipe of one instance) answers, anything else fails as the file system fails a query for pipe
+     * information it has no answer to (STATUS_INVALID_PARAMETER, the FAT/NTFS default for an unknown
+     * FILE_INFORMATION_CLASS): ERROR_INVALID_PARAMETER, outputs untouched. Programs use this to tell pipes
+     * from files and consoles (bug: TRUE with made-up values for a disk file). */
+    bool anon_read = false;
+    if (!p) {
+        struct stat st;
+        int fd = ref->u.file.fd;
+        if (ref->u.file.sock || fd < 0 || fstat(fd, &st) || !S_ISFIFO(st.st_mode)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        anon_read = (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY;
+    }
     ns_slot *s = p ? slot_of(p) : NULL;
-    if (flags) *flags = (p && p->server ? 1 /* PIPE_SERVER_END */ : 0) | (p && p->message ? 4 /* PIPE_TYPE_MESSAGE */ : 0);
+    if (flags) *flags = ((p && p->server) || anon_read ? 1 /* PIPE_SERVER_END */ : 0) | (p && p->message ? 4 /* PIPE_TYPE_MESSAGE */ : 0);
     if (out_size) *out_size = s ? s->out_size : 4096;
     if (in_size) *in_size = s ? s->in_size : 4096;
     if (max_inst) *max_inst = p && p->n ? p->n->pg->max_inst : 1;

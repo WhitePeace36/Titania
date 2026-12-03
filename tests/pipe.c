@@ -1171,6 +1171,37 @@ static void test_nt_layer(void)
     CloseHandle(dir);
 }
 
+/* GetNamedPipeInfo on what is not a named pipe: an anonymous pipe answers (its read end is the server end of a
+ * one-instance byte pipe); a disk file fails with ERROR_INVALID_PARAMETER and leaves the outputs alone (bug: TRUE
+ * with made-up sizes, so programs took files for pipes); a handle that is no file object, ERROR_INVALID_HANDLE */
+static void test_GetNamedPipeInfo_nonpipe(void)
+{
+    DWORD flags = 0xdeadbeef, out = 0xdeadbeef, in = 0xdeadbeef, max = 0xdeadbeef;
+    HANDLE r, w;
+    CHECK(CreatePipe(&r, &w, NULL, 0));
+    CHECK(GetNamedPipeInfo(r, &flags, NULL, NULL, &max) && flags == PIPE_SERVER_END && max == 1);
+    CHECK(GetNamedPipeInfo(w, &flags, NULL, NULL, &max) && flags == 0 && max == 1);
+    CloseHandle(r); CloseHandle(w);
+    char path[MAX_PATH]; GetTempPathA(sizeof path, path); strcat(path, "nmpinfo.tmp");
+    HANDLE f = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    flags = out = in = max = 0xdeadbeef;
+    SetLastError(0xdeadbeef);
+    CHECK(!GetNamedPipeInfo(f, &flags, &out, &in, &max) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(flags == 0xdeadbeef && out == 0xdeadbeef && in == 0xdeadbeef && max == 0xdeadbeef);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetNamedPipeInfo(f, NULL, NULL, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CloseHandle(f);
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetNamedPipeInfo(ev, &flags, NULL, NULL, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+    CloseHandle(ev);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetNamedPipeInfo(NULL, &flags, NULL, NULL, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetNamedPipeInfo(f, &flags, NULL, NULL, NULL) && GetLastError() == ERROR_INVALID_HANDLE);   /* closed */
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);   /* a hang shows how far it got */
@@ -1186,6 +1217,7 @@ int main(int argc, char **argv)
         return ok && !strcmp(reply, "bye") ? 0 : 11;
     }
 
+    test_GetNamedPipeInfo_nonpipe();
     /* ---- overlapped message pipe on a completion port ---- */
     HANDLE s = CreateNamedPipeW(PIPE_A, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
                                 PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT, 1, 4096, 4096, 0, NULL);
