@@ -75,6 +75,9 @@ tools) talks to `/dev/hidraw*`.
 - **Hotplug**: inotify on `/dev` (the hidraw nodes) drives `CM_Register_Notification` callbacks and
   `WM_DEVICECHANGE` for `RegisterDeviceNotification` windows.
 - `TITANIA_HID_ROOT` points enumeration at a fake sysfs/dev tree (tests/fake_hid.py).
+- **winusb.dll** (`src/winusb.cpp`): no device is listed as bound to WinUSB, so `WinUsb_Initialize` fails
+  (`ERROR_INVALID_FUNCTION`) and the interface-handle calls fail with `ERROR_INVALID_HANDLE`; the descriptor
+  parsers are real. A usbfs backend needs WinUSB device interfaces first (which devices Windows binds is unknown here).
 - **Roadmap:** the HID node of an XInput pad should itself be `...&IG_00` (xinputhid's single node with the
   HID and XUSB interfaces) so hidapi users skip it; today only the separate XUSB node and the DirectInput/raw
   input paths carry `IG_`.

@@ -23,6 +23,7 @@
 #include <dbt.h>
 #include <devguid.h>
 #include <winternl.h>
+#include <winusb.h>
 
 /* not in mingw-w64's headers (Windows SDK: setupapi.h, hidclass.h) */
 WINSETUPAPI BOOL WINAPI SetupDiGetDeviceInterfacePropertyW(HDEVINFO, PSP_DEVICE_INTERFACE_DATA, const DEVPROPKEY *, DEVPROPTYPE *, PBYTE, DWORD, PDWORD, DWORD);
@@ -938,6 +939,75 @@ static void test_i8042(void)
     }
 }
 
+/* ------------------------------------------------------------------ winusb.dll */
+
+static void test_winusb(void)
+{
+    HMODULE w = LoadLibraryA("winusb.dll");
+    CHECK(w != NULL);
+    if (!w) return;
+#define WU(name) __typeof__(&name) p##name = (__typeof__(&name))GetProcAddress(w, #name); CHECK(p##name != NULL)
+    WU(WinUsb_Initialize); WU(WinUsb_Free); WU(WinUsb_ReadPipe); WU(WinUsb_ControlTransfer); WU(WinUsb_QueryPipe);
+    WU(WinUsb_GetDescriptor); WU(WinUsb_ParseDescriptors); WU(WinUsb_ParseConfigurationDescriptor);
+    WU(WinUsb_AbortPipe); WU(WinUsb_FlushPipe); WU(WinUsb_ResetPipe); WU(WinUsb_GetAssociatedInterface);
+    WU(WinUsb_GetCurrentAlternateSetting); WU(WinUsb_SetCurrentAlternateSetting); WU(WinUsb_GetOverlappedResult);
+    WU(WinUsb_GetPipePolicy); WU(WinUsb_SetPipePolicy); WU(WinUsb_GetPowerPolicy); WU(WinUsb_SetPowerPolicy);
+    WU(WinUsb_QueryDeviceInformation); WU(WinUsb_QueryInterfaceSettings); WU(WinUsb_WritePipe);
+#undef WU
+    if (!pWinUsb_Initialize || !pWinUsb_ParseConfigurationDescriptor || !pWinUsb_ParseDescriptors || !pWinUsb_ControlTransfer) return;
+
+    /* WinUsb_Initialize: no device Titania lists is bound to WinUSB */
+    WINUSB_INTERFACE_HANDLE ih = (WINUSB_INTERFACE_HANDLE)0x1234;
+    HANDLE h = CreateFileW(pad_path, 0, 3, NULL, OPEN_EXISTING, 0, NULL);
+    SetLastError(0xdeadbeef);
+    CHECK(!pWinUsb_Initialize(h, &ih) && GetLastError() == ERROR_INVALID_FUNCTION && ih == (WINUSB_INTERFACE_HANDLE)0x1234);
+    CloseHandle(h);
+    SetLastError(0xdeadbeef);
+    CHECK(!pWinUsb_Initialize(INVALID_HANDLE_VALUE, &ih) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!pWinUsb_Initialize(NULL, &ih) && GetLastError() == ERROR_INVALID_HANDLE);
+    /* so no interface handle exists */
+    UCHAR buf[64]; ULONG got = 0xdead;
+    SetLastError(0xdeadbeef);
+    CHECK(!pWinUsb_Free(NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!pWinUsb_ReadPipe(ih, 0x81, buf, sizeof buf, &got, NULL) && GetLastError() == ERROR_INVALID_HANDLE && got == 0xdead);
+    WINUSB_SETUP_PACKET sp = { 0x80, 6, 0x100, 0, 18 };
+    SetLastError(0xdeadbeef);
+    CHECK(!pWinUsb_ControlTransfer(ih, sp, buf, 18, &got, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!pWinUsb_GetDescriptor(ih, 1, 0, 0, buf, sizeof buf, &got) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!pWinUsb_AbortPipe(ih, 0x81) && GetLastError() == ERROR_INVALID_HANDLE);
+
+    /* the descriptor parsers: configuration 1 with interface 0 (HID, alt 0 and 1) and interface 1 (vendor) */
+    static const BYTE cd[] = {
+        9, 2, 50, 0, 2, 1, 0, 0x80, 50,
+        9, 4, 0, 0, 1, 3, 0, 0, 0,          7, 5, 0x81, 3, 8, 0, 4,
+        9, 4, 0, 1, 1, 3, 1, 1, 0,          7, 5, 0x81, 3, 16, 0, 1,
+        9, 4, 1, 0, 0, 0xff, 0x5d, 1, 0,
+    };
+    BYTE cfgbuf[sizeof cd + 16];
+    memcpy(cfgbuf, cd, sizeof cd);
+    memset(cfgbuf + sizeof cd, 4, 16);   /* past wTotalLength: never looked at */
+    PUSB_CONFIGURATION_DESCRIPTOR c = (PUSB_CONFIGURATION_DESCRIPTOR)cfgbuf;
+    CHECK(pWinUsb_ParseConfigurationDescriptor(c, c, -1, -1, -1, -1, -1) == (PUSB_INTERFACE_DESCRIPTOR)(cfgbuf + 9));
+    CHECK(pWinUsb_ParseConfigurationDescriptor(c, c, 0, 1, -1, -1, -1) == (PUSB_INTERFACE_DESCRIPTOR)(cfgbuf + 25));
+    CHECK(pWinUsb_ParseConfigurationDescriptor(c, c, -1, -1, 0xff, 0x5d, 1) == (PUSB_INTERFACE_DESCRIPTOR)(cfgbuf + 41));
+    CHECK(pWinUsb_ParseConfigurationDescriptor(c, cfgbuf + 25, 0, -1, -1, -1, -1) == (PUSB_INTERFACE_DESCRIPTOR)(cfgbuf + 25));
+    CHECK(pWinUsb_ParseConfigurationDescriptor(c, cfgbuf + 34, 0, -1, -1, -1, -1) == NULL);
+    CHECK(pWinUsb_ParseConfigurationDescriptor(c, c, 2, -1, -1, -1, -1) == NULL);
+    CHECK(pWinUsb_ParseConfigurationDescriptor(c, c, -1, -1, 8, -1, -1) == NULL);
+    CHECK(pWinUsb_ParseDescriptors(cfgbuf, sizeof cd, cfgbuf, USB_ENDPOINT_DESCRIPTOR_TYPE) == (PUSB_COMMON_DESCRIPTOR)(cfgbuf + 18));
+    CHECK(pWinUsb_ParseDescriptors(cfgbuf, sizeof cd, cfgbuf + 25, USB_ENDPOINT_DESCRIPTOR_TYPE) == (PUSB_COMMON_DESCRIPTOR)(cfgbuf + 34));
+    CHECK(pWinUsb_ParseDescriptors(cfgbuf, sizeof cd, cfgbuf, USB_CONFIGURATION_DESCRIPTOR_TYPE) == (PUSB_COMMON_DESCRIPTOR)cfgbuf);
+    CHECK(pWinUsb_ParseDescriptors(cfgbuf, sizeof cd, cfgbuf, USB_STRING_DESCRIPTOR_TYPE) == NULL);
+    CHECK(pWinUsb_ParseDescriptors(cfgbuf, 18, cfgbuf, USB_ENDPOINT_DESCRIPTOR_TYPE) == NULL);   /* the endpoint is past the length */
+    BYTE zero[8] = { 0, 2, 8, 0, 0, 0, 0, 0 };   /* a descriptor of length 0 ends the walk */
+    CHECK(pWinUsb_ParseDescriptors(zero, sizeof zero, zero, USB_INTERFACE_DESCRIPTOR_TYPE) == NULL);
+    CHECK(pWinUsb_ParseConfigurationDescriptor((PUSB_CONFIGURATION_DESCRIPTOR)zero, zero, -1, -1, -1, -1, -1) == NULL);
+}
+
 /* ------------------------------------------------------------------ hotplug */
 
 static HANDLE arrived, removed;
@@ -1143,6 +1213,7 @@ int main(int argc, char **argv)
     test_reports();
     test_hidp();
     test_i8042();
+    test_winusb();
     test_hotplug();
     if (!fails) printf("HID OK\n");
     return fails;
