@@ -1,0 +1,1096 @@
+/*
+ * Direct2D geometry (d2d1.dll): rectangle, rounded rectangle, ellipse, group, transformed and path
+ * geometries with their sinks, stroke styles, and the CPU side of drawing: Bezier and arc
+ * flattening, stroke widening (caps, joins, dashes) and the coverage rasterizer that turns
+ * device-space polygons into an 8-bit antialiased mask (exact area coverage, accumulated per row).
+ * Design: docs/arch/graphics.md, "Direct2D".
+ */
+#include "d2d1.h"
+#include <algorithm>
+
+namespace d2d {
+
+static const float PI = 3.14159265358979f;
+
+Mat mul(const Mat &a, const Mat &b)
+{
+    return { a._11 * b._11 + a._12 * b._21, a._11 * b._12 + a._12 * b._22,
+             a._21 * b._11 + a._22 * b._21, a._21 * b._12 + a._22 * b._22,
+             a._31 * b._11 + a._32 * b._21 + b._31, a._31 * b._12 + a._32 * b._22 + b._32 };
+}
+bool invert(const Mat &m, Mat *out)
+{
+    float det = m._11 * m._22 - m._12 * m._21;
+    if (det == 0 || !isfinite(det)) return false;
+    float i = 1 / det;
+    Mat r = { m._22 * i, -m._12 * i, -m._21 * i, m._11 * i, 0, 0 };
+    r._31 = -(m._31 * r._11 + m._32 * r._21);
+    r._32 = -(m._31 * r._12 + m._32 * r._22);
+    *out = r;
+    return true;
+}
+float max_scale(const Mat &m)
+{
+    /* largest singular value of the 2x2 part */
+    float a = m._11, b = m._12, c = m._21, d = m._22;
+    float s1 = a * a + b * b + c * c + d * d, det = a * d - b * c;
+    float disc = sqrtf(fmaxf(s1 * s1 - 4 * det * det, 0));
+    return sqrtf((s1 + disc) / 2);
+}
+
+/* ---- path building ---- */
+void path_transform(Path &p, const Mat &m)
+{
+    for (auto &f : p.figs) for (auto &pt : f.pts) pt = apply(m, pt);
+}
+static void fig_line(Figure &f, Pt p) { f.pts.push_back(p); f.segs.push_back(SEG_LINE); }
+static void fig_bezier(Figure &f, Pt a, Pt b, Pt c) { f.pts.push_back(a); f.pts.push_back(b); f.pts.push_back(c); f.segs.push_back(SEG_BEZIER); }
+void path_rect(Path &p, const D2D1_RECT_F &r)
+{
+    Figure f;
+    f.pts.push_back({ r.left, r.top });
+    fig_line(f, { r.right, r.top }); fig_line(f, { r.right, r.bottom }); fig_line(f, { r.left, r.bottom });
+    f.closed = true;
+    p.figs.push_back(std::move(f));
+}
+static const float KAPPA = 0.5522847498f;   /* quarter circle as a cubic */
+void path_ellipse(Path &p, const D2D1_ELLIPSE &e)
+{
+    float cx = e.point.x, cy = e.point.y, rx = e.radiusX, ry = e.radiusY, kx = rx * KAPPA, ky = ry * KAPPA;
+    Figure f;
+    f.pts.push_back({ cx + rx, cy });
+    fig_bezier(f, { cx + rx, cy + ky }, { cx + kx, cy + ry }, { cx, cy + ry });
+    fig_bezier(f, { cx - kx, cy + ry }, { cx - rx, cy + ky }, { cx - rx, cy });
+    fig_bezier(f, { cx - rx, cy - ky }, { cx - kx, cy - ry }, { cx, cy - ry });
+    fig_bezier(f, { cx + kx, cy - ry }, { cx + rx, cy - ky }, { cx + rx, cy });
+    f.closed = true;
+    p.figs.push_back(std::move(f));
+}
+void path_rounded_rect(Path &p, const D2D1_ROUNDED_RECT &rr)
+{
+    const D2D1_RECT_F &r = rr.rect;
+    float l = fminf(r.left, r.right), t = fminf(r.top, r.bottom), R = fmaxf(r.left, r.right), B = fmaxf(r.top, r.bottom);
+    float rx = fminf(fabsf(rr.radiusX), (R - l) / 2), ry = fminf(fabsf(rr.radiusY), (B - t) / 2);
+    if (rx <= 0 || ry <= 0) { path_rect(p, r); return; }
+    float kx = rx * (1 - KAPPA), ky = ry * (1 - KAPPA);
+    Figure f;
+    f.pts.push_back({ l + rx, t });
+    fig_line(f, { R - rx, t });
+    fig_bezier(f, { R - kx, t }, { R, t + ky }, { R, t + ry });
+    fig_line(f, { R, B - ry });
+    fig_bezier(f, { R, B - ky }, { R - kx, B }, { R - rx, B });
+    fig_line(f, { l + rx, B });
+    fig_bezier(f, { l + kx, B }, { l, B - ky }, { l, B - ry });
+    fig_line(f, { l, t + ry });
+    fig_bezier(f, { l, t + ky }, { l + kx, t }, { l + rx, t });
+    f.closed = true;
+    p.figs.push_back(std::move(f));
+}
+/* endpoint arc -> centre parameterisation (SVG implementation notes F.6.5; D2D's clockwise is
+ * SVG's positive sweep: both have y pointing down), then <= 90 degree cubic pieces */
+void path_arc(Figure &f, Pt p0, const D2D1_ARC_SEGMENT &a)
+{
+    Pt p1 = { a.point.x, a.point.y };
+    float rx = fabsf(a.size.width), ry = fabsf(a.size.height);
+    if (p0.x == p1.x && p0.y == p1.y) return;
+    if (rx == 0 || ry == 0 || !isfinite(rx) || !isfinite(ry)) { fig_line(f, p1); return; }
+    float phi = a.rotationAngle * PI / 180, c = cosf(phi), s = sinf(phi);
+    float dx2 = (p0.x - p1.x) / 2, dy2 = (p0.y - p1.y) / 2;
+    float x1 = c * dx2 + s * dy2, y1 = -s * dx2 + c * dy2;
+    float lam = x1 * x1 / (rx * rx) + y1 * y1 / (ry * ry);
+    if (lam > 1) { float k = sqrtf(lam); rx *= k; ry *= k; }
+    float num = rx * rx * ry * ry - rx * rx * y1 * y1 - ry * ry * x1 * x1, den = rx * rx * y1 * y1 + ry * ry * x1 * x1;
+    float coef = den > 0 ? sqrtf(fmaxf(0, num / den)) : 0;
+    bool sweep = a.sweepDirection == 1, large = a.arcSize == 1;
+    if (large == sweep) coef = -coef;
+    float cxp = coef * rx * y1 / ry, cyp = -coef * ry * x1 / rx;
+    float cx = c * cxp - s * cyp + (p0.x + p1.x) / 2, cy = s * cxp + c * cyp + (p0.y + p1.y) / 2;
+    Pt u = { (x1 - cxp) / rx, (y1 - cyp) / ry }, v = { (-x1 - cxp) / rx, (-y1 - cyp) / ry };
+    float th1 = atan2f(u.y, u.x), dth = atan2f(cross(u, v), dot(u, v));
+    if (!sweep && dth > 0) dth -= 2 * PI;
+    else if (sweep && dth < 0) dth += 2 * PI;
+    float nf = ceilf(fabsf(dth) / (PI / 2) - 1e-4f);
+    int n = nf >= 1 && nf <= 4 ? (int)nf : nf > 4 ? 4 : 1;
+    float step = dth / n, k = 4.0f / 3.0f * tanf(step / 4);
+    auto E = [&](float t) { float x = rx * cosf(t), y = ry * sinf(t); return Pt{ cx + c * x - s * y, cy + s * x + c * y }; };
+    auto D = [&](float t) { float x = -rx * sinf(t), y = ry * cosf(t); return Pt{ c * x - s * y, s * x + c * y }; };
+    for (int i = 0; i < n; i++) {
+        float t0 = th1 + step * i, t1 = t0 + step;
+        Pt e1 = i == n - 1 ? p1 : E(t1);
+        fig_bezier(f, E(t0) + D(t0) * k, E(t1) - D(t1) * k, e1);
+    }
+}
+
+/* ---- flattening ---- */
+static void flatten_bezier(std::vector<Pt> &out, Pt p0, Pt p1, Pt p2, Pt p3, float tol)
+{
+    Pt d1 = p0 - p1 * 2 + p2, d2 = p1 - p2 * 2 + p3;
+    float dd = fmaxf(len(d1), len(d2));
+    float nf = ceilf(sqrtf(dd * 0.75f / tol));   /* NaN/huge clamp in float: the int cast of either is undefined */
+    /* at least two pieces: a tiny quarter ellipse as one chord loses a third of its area (a
+     * 0.25 px circle: coverage 0.125 instead of 0.196) */
+    int n = nf >= 2 && nf <= 500 ? (int)nf : nf > 500 ? 500 : 2;
+    for (int i = 1; i <= n; i++) {
+        float t = (float)i / n, u = 1 - t;
+        float a = u * u * u, b = 3 * u * u * t, c = 3 * u * t * t, d = t * t * t;
+        out.push_back({ a * p0.x + b * p1.x + c * p2.x + d * p3.x, a * p0.y + b * p1.y + c * p2.y + d * p3.y });
+    }
+    out.back() = p3;
+}
+void flatten(const Path &path, const Mat &m, float tol, std::vector<Poly> &out, bool for_stroke)
+{
+    if (!(tol > 0)) tol = 0.25f;
+    for (const Figure &f : path.figs) {
+        if (f.pts.empty()) continue;
+        if (!for_stroke && !f.filled) continue;
+        Pt start = apply(m, f.pts[0]), last = start;
+        Poly cur;
+        cur.filled = f.filled;
+        cur.closed = f.closed;
+        cur.p.push_back(start);
+        bool split = false;
+        size_t i = 1;
+        for (uint8_t s : f.segs) {
+            bool unstroked = for_stroke && (s & SEG_UNSTROKED);
+            Pt end;
+            if ((s & 0x7f) == SEG_BEZIER) {
+                if (i + 2 >= f.pts.size()) break;
+                Pt a = apply(m, f.pts[i]), b = apply(m, f.pts[i + 1]);
+                end = apply(m, f.pts[i + 2]);
+                if (!unstroked) flatten_bezier(cur.p, last, a, b, end, tol);
+                i += 3;
+            } else {
+                if (i >= f.pts.size()) break;
+                end = apply(m, f.pts[i]);
+                if (!unstroked) cur.p.push_back(end);
+                i++;
+            }
+            if (unstroked) {
+                /* the stroke breaks here: what came before is an open piece */
+                if (cur.p.size() > 1) { cur.closed = false; out.push_back(cur); }
+                cur.p.clear();
+                cur.p.push_back(end);
+                split = true;
+            }
+            last = end;
+        }
+        if (split) {
+            cur.closed = false;
+            if (f.closed) cur.p.push_back(start);   /* the implicit closing line */
+        }
+        out.push_back(std::move(cur));
+    }
+}
+
+/* ---- polygons ---- */
+static float signed_area(const std::vector<Pt> &p)
+{
+    double a = 0;
+    for (size_t i = 0, n = p.size(); i < n; i++) { const Pt &u = p[i], &v = p[(i + 1) % n]; a += (double)u.x * v.y - (double)v.x * u.y; }
+    return (float)(a / 2);
+}
+static void add_poly(std::vector<Poly> &out, std::vector<Pt> &&pts)
+{
+    if (pts.size() < 3) return;
+    if (signed_area(pts) < 0) std::reverse(pts.begin(), pts.end());
+    Poly p; p.p = std::move(pts); p.closed = true;
+    out.push_back(std::move(p));
+}
+static void add_circle(std::vector<Poly> &out, Pt c, float r, float tol)
+{
+    if (!(r > 0)) return;
+    float nf = ceilf(PI / acosf(fmaxf(-1, fminf(1, 1 - tol / r))));
+    int n = nf >= 8 && nf <= 256 ? (int)nf : nf > 256 ? 256 : 8;
+    std::vector<Pt> pts(n);
+    for (int i = 0; i < n; i++) { float t = 2 * PI * i / n; pts[i] = { c.x + r * cosf(t), c.y + r * sinf(t) }; }
+    add_poly(out, std::move(pts));
+}
+static Pt perp(Pt d) { return { -d.y, d.x }; }
+
+static void add_cap(std::vector<Poly> &out, Pt p, Pt d /* outward unit */, float hw, UINT32 cap, float tol)
+{
+    Pt n = perp(d) * hw;
+    switch (cap) {
+    case D2D1_CAP_STYLE_SQUARE: add_poly(out, { p + n, p + n + d * hw, p - n + d * hw, p - n }); break;
+    case D2D1_CAP_STYLE_ROUND: add_circle(out, p, hw, tol); break;
+    case D2D1_CAP_STYLE_TRIANGLE: add_poly(out, { p + n, p + d * hw, p - n }); break;
+    default: break;
+    }
+}
+static void add_join(std::vector<Poly> &out, Pt v, Pt d0, Pt d1, float hw, const StrokeProps &s, UINT32 join, float tol)
+{
+    float cr = cross(d0, d1), dt = dot(d0, d1);
+    if (fabsf(cr) < 1e-6f && dt > 0) return;   /* straight on */
+    if (join == D2D1_LINE_JOIN_ROUND) { add_circle(out, v, hw, tol); return; }
+    float sg = cr > 0 ? -1.f : 1.f;
+    Pt a = v + perp(d0) * (hw * sg), b = v + perp(d1) * (hw * sg);
+    if (join == D2D1_LINE_JOIN_BEVEL || dt < -0.9999f) { add_poly(out, { v, a, b }); return; }
+    Pt mo = (perp(d0) + perp(d1)) * (hw * sg / (1 + dt));
+    float ml = len(mo), limit = fmaxf(s.miter_limit, 1) * hw;
+    if (ml <= limit) { add_poly(out, { v, a, v + mo, b }); return; }
+    if (join == D2D1_LINE_JOIN_MITER_OR_BEVEL) { add_poly(out, { v, a, b }); return; }
+    /* MITER: clipped at the limit */
+    Pt u = mo * (1 / ml), m = v + mo;
+    float da = dot(a - v, u);
+    if (da >= limit) { add_poly(out, { v, a, b }); return; }
+    float ka = (limit - da) / dot(m - a, u), kb = (limit - dot(b - v, u)) / dot(m - b, u);
+    add_poly(out, { v, a, a + (m - a) * ka, b + (m - b) * kb, b });
+}
+/* one polyline (no dashes) */
+static void stroke_line(std::vector<Poly> &out, std::vector<Pt> pts, bool closed, float hw, const StrokeProps &s,
+                        UINT32 cap0, UINT32 cap1, float tol)
+{
+    /* drop repeated points */
+    std::vector<Pt> p;
+    for (Pt q : pts) if (p.empty() || q.x != p.back().x || q.y != p.back().y) p.push_back(q);
+    if (closed && p.size() > 1 && p.front().x == p.back().x && p.front().y == p.back().y) p.pop_back();
+    if (p.size() == 1) {
+        /* zero length: only square, round and triangle caps draw (a dot) */
+        if (closed) return;
+        add_cap(out, p[0], { -1, 0 }, hw, cap0, tol);
+        add_cap(out, p[0], { 1, 0 }, hw, cap1, tol);
+        return;
+    }
+    if (p.size() < 2) return;
+    if (closed && p.size() < 3) closed = false;
+    size_t n = p.size(), segs = closed ? n : n - 1;
+    std::vector<Pt> dirs(segs);
+    for (size_t i = 0; i < segs; i++) { Pt d = p[(i + 1) % n] - p[i]; dirs[i] = d * (1 / len(d)); }
+    for (size_t i = 0; i < segs; i++) {
+        Pt a = p[i], b = p[(i + 1) % n], nn = perp(dirs[i]) * hw;
+        add_poly(out, { a + nn, b + nn, b - nn, a - nn });
+    }
+    for (size_t i = 1; i < segs; i++) add_join(out, p[i], dirs[i - 1], dirs[i], hw, s, s.join, tol);
+    if (closed) add_join(out, p[0], dirs[segs - 1], dirs[0], hw, s, s.join, tol);
+    else {
+        add_cap(out, p[0], dirs[0] * -1, hw, cap0, tol);
+        add_cap(out, p[n - 1], dirs[segs - 1], hw, cap1, tol);
+    }
+}
+/* the part [t0, t1] of segment a-b inside r (Liang-Barsky); false: none */
+static bool clip_seg(Pt a, Pt b, const D2D1_RECT_F &r, double &t0, double &t1)
+{
+    t0 = 0; t1 = 1;
+    double dx = (double)b.x - a.x, dy = (double)b.y - a.y;
+    double p[4] = { -dx, dx, -dy, dy }, q[4] = { (double)a.x - r.left, (double)r.right - a.x, (double)a.y - r.top, (double)r.bottom - a.y };
+    for (int i = 0; i < 4; i++) {
+        if (p[i] == 0) { if (q[i] < 0) return false; continue; }
+        double t = q[i] / p[i];
+        if (p[i] < 0) { if (t > t1) return false; if (t > t0) t0 = t; }
+        else { if (t < t0) return false; if (t < t1) t1 = t; }
+    }
+    return t0 < t1;
+}
+enum { MAX_DASH_STEPS = 1 << 20 };   /* dash transitions per stroke; beyond: a solid stroke */
+/* the dashes of one polyline, walked in double (a float position stops advancing past 2^24:
+ * DrawLine (0,0)-(1e8,0) dashed hung); only the part inside vis is dashed, the rest only moves
+ * the dash phase. false: too many dashes */
+static bool dash_line(std::vector<Poly> &out, const Poly &poly, const std::vector<double> &pat, double period, float hw,
+                      const StrokeProps &s, float tol, const D2D1_RECT_F *vis, size_t &steps)
+{
+    std::vector<Pt> pts = poly.p;
+    if (poly.closed && !pts.empty()) pts.push_back(pts[0]);
+    if (pts.empty()) return true;
+    size_t di = 0;
+    double off = fmod((double)s.dash_offset * hw * 2, period);
+    if (off < 0) off += period;
+    bool on = true;
+    while (off >= pat[di]) { off -= pat[di]; di = (di + 1) % pat.size(); on = !on; }
+    double left = pat[di] - off;   /* of the current dash entry */
+    std::vector<Pt> piece;
+    bool first = true;
+    if (on) piece.push_back(pts[0]);
+    auto flush = [&](bool end_of_line) {
+        if (piece.size() >= 1) {
+            UINT32 c0 = first && !poly.closed ? s.start_cap : s.dash_cap;
+            UINT32 c1 = end_of_line && !poly.closed ? s.end_cap : s.dash_cap;
+            stroke_line(out, piece, false, hw, s, c0, c1, tol);
+        }
+        piece.clear();
+        first = false;
+    };
+    auto next = [&]() { on = !on; di = (di + 1) % pat.size(); left = pat[di]; return ++steps <= MAX_DASH_STEPS; };
+    /* moves the phase by d, drawing nothing */
+    auto skip = [&](double d) {
+        if (d > period) d = fmod(d, period);   /* whole periods change nothing */
+        while (d >= left) { d -= left; if (!next()) return false; }
+        left -= d;
+        return true;
+    };
+    for (size_t i = 1; i < pts.size(); i++) {
+        Pt a = pts[i - 1], b = pts[i];
+        double dx = (double)b.x - a.x, dy = (double)b.y - a.y, L = sqrt(dx * dx + dy * dy);
+        if (!(L > 0) || !isfinite(L)) continue;
+        auto at = [&](double pos) { return Pt{ (float)(a.x + dx * (pos / L)), (float)(a.y + dy * (pos / L)) }; };
+        double t0 = 0, t1 = 1;
+        if (vis && !clip_seg(a, b, *vis, t0, t1)) {
+            if (on) flush(false);
+            if (!skip(L)) return false;
+            if (on) piece.push_back(b);
+            continue;
+        }
+        double pos = t0 * L, end = t1 * L;
+        if (pos > 0) {
+            if (on) flush(false);
+            if (!skip(pos)) return false;
+            if (on) piece.push_back(at(pos));
+        }
+        while (end - pos >= left) {
+            pos += left;
+            Pt q = at(pos);
+            if (on) { piece.push_back(q); flush(false); }
+            else piece.push_back(q);
+            if (!next()) return false;
+            if (!on) piece.clear();
+            if (left == 0 && on) {   /* a dot: a zero-length dash */
+                piece.push_back(q); flush(false);
+                if (!next()) return false;
+            }
+        }
+        left -= end - pos;
+        if (t1 < 1) {
+            if (on) { piece.push_back(at(end)); flush(false); }
+            if (!skip(L - end)) return false;
+            if (on) piece.push_back(b);
+        } else if (on) piece.push_back(b);
+    }
+    if (on) flush(true);
+    return true;
+}
+void stroke(const std::vector<Poly> &in, float width, const StrokeProps &s, float tol, std::vector<Poly> &out, const D2D1_RECT_F *vis)
+{
+    float hw = fabsf(width) / 2;
+    if (!(hw > 0) || !isfinite(hw)) return;
+    std::vector<double> pat;
+    static const float dash[] = { 2, 2 }, dot_[] = { 0, 2 }, dashdot[] = { 2, 2, 0, 2 }, dashdotdot[] = { 2, 2, 0, 2, 0, 2 };
+    switch (s.dash_style) {
+    case D2D1_DASH_STYLE_DASH: pat.assign(dash, dash + 2); break;
+    case D2D1_DASH_STYLE_DOT: pat.assign(dot_, dot_ + 2); break;
+    case D2D1_DASH_STYLE_DASH_DOT: pat.assign(dashdot, dashdot + 4); break;
+    case D2D1_DASH_STYLE_DASH_DOT_DOT: pat.assign(dashdotdot, dashdotdot + 6); break;
+    case D2D1_DASH_STYLE_CUSTOM: pat.assign(s.dashes.begin(), s.dashes.end()); break;
+    default: break;
+    }
+    double total = 0;
+    for (double &d : pat) { d = fabs(d) * hw * 2; total += d; }
+    if (pat.size() < 2 || !(total > 0) || !isfinite(total)) pat.clear();
+    double period = pat.size() & 1 ? 2 * total : total;   /* an odd pattern swaps on and off every time round */
+    size_t steps = 0, start = out.size();
+    for (const Poly &poly : in) {
+        if (pat.empty()) { stroke_line(out, poly.p, poly.closed, hw, s, s.start_cap, s.end_cap, tol); continue; }
+        if (!dash_line(out, poly, pat, period, hw, s, tol, vis, steps)) {
+            TT_FIXME("d2d1: more than %u dash transitions: drawn as a solid stroke\n", (unsigned)MAX_DASH_STEPS);
+            out.resize(start);
+            for (const Poly &p : in) stroke_line(out, p.p, p.closed, hw, s, s.start_cap, s.end_cap, tol);
+            return;
+        }
+    }
+}
+
+/* ---- rasterizer: signed area accumulation (per cell: the area of the edge's trapezoid to the
+ * cell's right, then a running sum along the row gives each pixel's covered fraction) ---- */
+namespace {
+struct Raster {
+    int w, h, stride;
+    std::vector<float> acc;
+    Raster(int w_, int h_) : w(w_), h(h_), stride(w_ + 2), acc((size_t)(w_ + 2) * h_) {}
+    void line(float x0, float y0, float x1, float y1)
+    {
+        if (y0 == y1 || !isfinite(x0) || !isfinite(x1) || !isfinite(y0) || !isfinite(y1)) return;
+        float dir = 1;
+        if (y0 > y1) { std::swap(x0, x1); std::swap(y0, y1); dir = -1; }
+        if (y1 <= 0 || y0 >= h) return;
+        float dxdy = (x1 - x0) / (y1 - y0);
+        /* a denormal height makes dxdy infinite and x NaN (0 * inf): such an edge covers no area
+         * (regression: {0,0},{100,1e-44},{0,5} wrote at row[INT_MIN]) */
+        if (!isfinite(dxdy)) return;
+        float ys = fmaxf(y0, 0), ye = fminf(y1, (float)h);
+        float x = x0 + (ys - y0) * dxdy, fw = (float)w;
+        for (int y = (int)ys; y < ye; y++) {
+            float top = fmaxf((float)y, ys), bot = fminf((float)(y + 1), ye), dy = bot - top;
+            if (dy <= 0) continue;
+            float xn = x + dxdy * dy, d = dy * dir;
+            /* fmaxf/fminf drop NaN (std::clamp keeps it) */
+            float xa = fminf(fmaxf(fminf(x, xn), 0.f), fw), xb = fminf(fmaxf(fmaxf(x, xn), 0.f), fw);
+            float *row = &acc[(size_t)y * stride];
+            int xai = (int)floorf(xa), xbi = (int)ceilf(xb);
+            if (xbi <= xai + 1) {
+                float xm = 0.5f * (xa + xb) - xai;
+                row[xai] += d - d * xm;
+                row[xai + 1] += d * xm;
+            } else {
+                float s = 1 / (xb - xa), xaf = xa - xai, a0 = 0.5f * s * (1 - xaf) * (1 - xaf);
+                float xbf = xb - xbi + 1, am = 0.5f * s * xbf * xbf;
+                row[xai] += d * a0;
+                if (xbi == xai + 2) row[xai + 1] += d * (1 - a0 - am);
+                else {
+                    float a1 = s * (1.5f - xaf);
+                    row[xai + 1] += d * (a1 - a0);
+                    for (int xi = xai + 2; xi < xbi - 1; xi++) row[xi] += d * s;
+                    float a2 = a1 + (xbi - xai - 3) * s;
+                    row[xbi - 1] += d * (1 - a2 - am);
+                }
+                row[xbi] += d * am;
+            }
+            x = xn;
+        }
+    }
+    /* clips the edge to 0 <= x <= w (left of the mask: on its left border; right: no effect) */
+    void edge(Pt a, Pt b)
+    {
+        float fw = (float)w;
+        /* left to right for the clipping, but drawn in the edge's own direction: the winding sign
+         * (regression: swapped right-to-left edges cancelled the others, the middle row of a
+         * 5x3 ellipse came out empty) */
+        bool sw = a.x > b.x;
+        if (sw) std::swap(a, b);
+        auto seg = [&](Pt p, Pt q) { if (sw) line(q.x, q.y, p.x, p.y); else line(p.x, p.y, q.x, q.y); };
+        if (a.x >= fw) return;
+        if (b.x <= 0) { seg({ 0, a.y }, { 0, b.y }); return; }
+        if (a.x < 0) {
+            float y = a.y + (b.y - a.y) * (0 - a.x) / (b.x - a.x);
+            seg({ 0, a.y }, { 0, y });
+            a = { 0, y };
+        }
+        if (b.x > fw) {
+            float y = a.y + (b.y - a.y) * (fw - a.x) / (b.x - a.x);
+            b = { fw, y };
+        }
+        seg(a, b);
+    }
+};
+}
+
+bool rasterize(const std::vector<Poly> &polys, bool nonzero, const IRect &clip, bool aliased, Mask &out)
+{
+    float l = INFINITY, t = INFINITY, r = -INFINITY, b = -INFINITY;
+    for (const Poly &p : polys) for (Pt q : p.p) {
+        if (!isfinite(q.x) || !isfinite(q.y)) continue;
+        l = fminf(l, q.x); t = fminf(t, q.y); r = fmaxf(r, q.x); b = fmaxf(b, q.y);
+    }
+    if (!(l <= r && t <= b)) return false;
+    int x0 = std::max(clip.l, (int)floorf(fmaxf(l, -1e8f))), y0 = std::max(clip.t, (int)floorf(fmaxf(t, -1e8f)));
+    int x1 = std::min(clip.r, (int)ceilf(fminf(r, 1e8f))), y1 = std::min(clip.b, (int)ceilf(fminf(b, 1e8f)));
+    if (x1 <= x0 || y1 <= y0) return false;
+    int w = x1 - x0, h = y1 - y0;
+    if (aliased) {
+        /* pixel centres with the top-left rule, as the shader's aliased shapes: a centre on a left
+         * or top edge is in, on a right or bottom edge out (coverage >= 0.5 lost strokes under
+         * half a pixel that do cross pixel centres) */
+        out.x0 = x0; out.y0 = y0; out.w = w; out.h = h;
+        out.a.assign((size_t)w * h, 0);
+        bool any = false;
+        std::vector<std::pair<float, int>> xs;
+        for (int y = 0; y < h; y++) {
+            float yc = (float)(y0 + y) + 0.5f;
+            xs.clear();
+            for (const Poly &p : polys) {
+                size_t n = p.p.size();
+                if (n < 2) continue;
+                for (size_t i = 0; i < n; i++) {
+                    Pt a = p.p[i], c = p.p[(i + 1) % n];
+                    if (!(a.y != c.y)) continue;
+                    float lo = fminf(a.y, c.y), hi = fmaxf(a.y, c.y);
+                    if (!(yc >= lo && yc < hi)) continue;
+                    float xc = a.x + (yc - a.y) * ((c.x - a.x) / (c.y - a.y));
+                    if (isnan(xc)) continue;
+                    xs.push_back({ xc, c.y > a.y ? 1 : -1 });
+                }
+            }
+            if (xs.empty()) continue;
+            std::sort(xs.begin(), xs.end());
+            uint8_t *o = &out.a[(size_t)y * w];
+            size_t k = 0;
+            int wind = 0, cross = 0;
+            for (int x = 0; x < w; x++) {
+                float xc = (float)(x0 + x) + 0.5f;
+                while (k < xs.size() && xs[k].first <= xc) { wind += xs[k].second; cross++; k++; }
+                if (nonzero ? wind != 0 : (cross & 1)) { o[x] = 255; any = true; }
+                if (k == xs.size() && (nonzero ? wind == 0 : !(cross & 1))) break;
+            }
+        }
+        return any;
+    }
+    Raster ras(w, h);
+    for (const Poly &p : polys) {
+        size_t n = p.p.size();
+        if (n < 2) continue;
+        for (size_t i = 0; i < n; i++) {
+            Pt a = p.p[i], c = p.p[(i + 1) % n];
+            ras.edge({ a.x - x0, a.y - y0 }, { c.x - x0, c.y - y0 });
+        }
+    }
+    out.x0 = x0; out.y0 = y0; out.w = w; out.h = h;
+    out.a.assign((size_t)w * h, 0);
+    bool any = false;
+    for (int y = 0; y < h; y++) {
+        const float *row = &ras.acc[(size_t)y * ras.stride];
+        uint8_t *o = &out.a[(size_t)y * w];
+        float s = 0;
+        for (int x = 0; x < w; x++) {
+            s += row[x];
+            float c = fabsf(s);
+            if (nonzero) c = fminf(c, 1);
+            else { c = fmodf(c, 2); if (c > 1) c = 2 - c; }
+            int v = (int)(c * 255 + 0.5f);
+            o[x] = (uint8_t)v;
+            any |= v != 0;
+        }
+    }
+    return any;
+}
+
+void poly_bounds(const std::vector<Poly> &polys, D2D1_RECT_F *r)
+{
+    D2D1_RECT_F b = { INFINITY, INFINITY, -INFINITY, -INFINITY };
+    for (const Poly &p : polys) for (Pt q : p.p) {
+        b.left = fminf(b.left, q.x); b.top = fminf(b.top, q.y); b.right = fmaxf(b.right, q.x); b.bottom = fmaxf(b.bottom, q.y);
+    }
+    *r = b;
+}
+bool polys_contain(const std::vector<Poly> &polys, bool nonzero, Pt p, float tol)
+{
+    int wind = 0;
+    for (const Poly &poly : polys) {
+        size_t n = poly.p.size();
+        for (size_t i = 0; i < n; i++) {
+            Pt a = poly.p[i], b = poly.p[(i + 1) % n];
+            /* on the outline (within the tolerance): inside, as Windows */
+            Pt ab = b - a;
+            float L2 = dot(ab, ab), k = L2 > 0 ? std::clamp(dot(p - a, ab) / L2, 0.f, 1.f) : 0;
+            if (len(a + ab * k - p) <= tol * 0.5f) return true;
+            if (a.y <= p.y) { if (b.y > p.y && cross(ab, p - a) > 0) wind++; }
+            else if (b.y <= p.y && cross(ab, p - a) < 0) wind--;
+        }
+    }
+    return nonzero ? wind != 0 : (wind & 1) != 0;
+}
+
+/* ---- COM objects ---- */
+TT_GUID(IID_ID2D1Resource, 0x2cd90691, 0x12e2, 0x11dc, 0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9);
+TT_GUID(IID_ID2D1Geometry, 0x2cd906a1, 0x12e2, 0x11dc, 0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9);
+TT_GUID(IID_ID2D1RectangleGeometry, 0x2cd906a2, 0x12e2, 0x11dc, 0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9);
+TT_GUID(IID_ID2D1RoundedRectangleGeometry, 0x2cd906a3, 0x12e2, 0x11dc, 0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9);
+TT_GUID(IID_ID2D1EllipseGeometry, 0x2cd906a4, 0x12e2, 0x11dc, 0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9);
+TT_GUID(IID_ID2D1PathGeometry, 0x2cd906a5, 0x12e2, 0x11dc, 0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9);
+TT_GUID(IID_ID2D1PathGeometry1, 0x62baa2d2, 0xab54, 0x41b7, 0xb8, 0x72, 0x78, 0x7e, 0x01, 0x06, 0xa4, 0x21);
+TT_GUID(IID_ID2D1GeometryGroup, 0x2cd906a6, 0x12e2, 0x11dc, 0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9);
+TT_GUID(IID_ID2D1TransformedGeometry, 0x2cd906bb, 0x12e2, 0x11dc, 0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9);
+TT_GUID(IID_ID2D1SimplifiedGeometrySink, 0x2cd9069e, 0x12e2, 0x11dc, 0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9);
+TT_GUID(IID_ID2D1GeometrySink, 0x2cd9069f, 0x12e2, 0x11dc, 0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9);
+TT_GUID(IID_ID2D1StrokeStyle, 0x2cd9069d, 0x12e2, 0x11dc, 0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9);
+TT_GUID(IID_ID2D1StrokeStyle1, 0x10a72a66, 0xe91c, 0x43f4, 0x99, 0x3f, 0xdd, 0xf4, 0xb8, 0x2b, 0x0b, 0x4a);
+TT_GUID(IID_TT_D2D1StrokeStyle, 0x7a17a2d2, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
+
+struct GeometryImpl {
+    tt::IUnknown *self = nullptr;
+    Factory *factory = nullptr;
+    Path path;
+    bool ready = true;   /* a path geometry: closed without error */
+    uint64_t id = 0;     /* never reused: the key of cached coverage masks (the path never changes once ready) */
+};
+static uint64_t next_geometry_id = 1;
+GeometryImpl *geometry_impl(ID2D1Geometry *g)
+{
+    GeometryImpl *r = nullptr;
+    if (!g || FAILED(g->QueryInterface(IID_TT_D2D1Geometry, (void **)&r))) return nullptr;
+    return r;
+}
+const Path &geometry_path(GeometryImpl *g) { return g->path; }
+uint64_t geometry_id(GeometryImpl *g) { return g->ready ? g->id : 0; }
+Factory *geometry_factory(GeometryImpl *g) { return g->factory; }
+void geometry_release(GeometryImpl *g) { g->self->Release(); }
+
+namespace {
+struct StrokeStyle final : tt::Com<StrokeStyle, ID2D1StrokeStyle1> {
+    Factory *factory;
+    StrokeProps p;
+    explicit StrokeStyle(Factory *f) : factory(f) { factory_addref(f); }
+    ~StrokeStyle() { factory_release(factory); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (out && iid == IID_TT_D2D1StrokeStyle) { AddRef(); *out = this; return S_OK; }
+        return qi(iid, out, { &IID_ID2D1Resource, &IID_ID2D1StrokeStyle, &IID_ID2D1StrokeStyle1 });
+    }
+    void WINAPI GetFactory(ID2D1Factory **f) override { *f = factory_iface(factory); ((tt::IUnknown *)*f)->AddRef(); }
+    UINT32 WINAPI GetStartCap() override { return p.start_cap; }
+    UINT32 WINAPI GetEndCap() override { return p.end_cap; }
+    UINT32 WINAPI GetDashCap() override { return p.dash_cap; }
+    FLOAT WINAPI GetMiterLimit() override { return p.miter_limit; }
+    UINT32 WINAPI GetLineJoin() override { return p.join; }
+    FLOAT WINAPI GetDashOffset() override { return p.dash_offset; }
+    UINT32 WINAPI GetDashStyle() override { return p.dash_style; }
+    UINT32 WINAPI GetDashesCount() override { return p.dash_style == D2D1_DASH_STYLE_CUSTOM ? (UINT32)p.dashes.size() : 0; }
+    void WINAPI GetDashes(FLOAT *d, UINT32 n) override
+    {
+        if (!d) return;
+        UINT32 have = GetDashesCount();
+        for (UINT32 i = 0; i < n; i++) d[i] = i < have ? p.dashes[i] : 0;
+    }
+    UINT32 WINAPI GetStrokeTransformType() override { return p.transform_type; }
+};
+}
+bool stroke_props_of(ID2D1StrokeStyle *s, StrokeProps *out)
+{
+    StrokeStyle *st = nullptr;
+    if (!s || FAILED(s->QueryInterface(IID_TT_D2D1StrokeStyle, (void **)&st))) return false;
+    *out = st->p;
+    st->Release();
+    return true;
+}
+HRESULT create_stroke_style(Factory *f, const D2D1_STROKE_STYLE_PROPERTIES1 &p, const FLOAT *dashes, UINT32 n, ID2D1StrokeStyle1 **out)
+{
+    *out = nullptr;
+    if (p.startCap > 3 || p.endCap > 3 || p.dashCap > 3 || p.lineJoin > 3 || p.dashStyle > 5 || p.transformType > 2) return E_INVALIDARG;
+    if (p.dashStyle == D2D1_DASH_STYLE_CUSTOM) { if (!dashes || !n) return E_INVALIDARG; }
+    else if (dashes || n) return E_INVALIDARG;
+    auto *s = new StrokeStyle(f);
+    s->p.start_cap = p.startCap; s->p.end_cap = p.endCap; s->p.dash_cap = p.dashCap; s->p.join = p.lineJoin;
+    s->p.miter_limit = p.miterLimit; s->p.dash_style = p.dashStyle; s->p.dash_offset = p.dashOffset; s->p.transform_type = p.transformType;
+    if (dashes) s->p.dashes.assign(dashes, dashes + n);
+    *out = s;
+    return S_OK;
+}
+
+namespace {
+static void emit_path(const Path &path, const Mat *xf, bool lines_only, float tol, ID2D1SimplifiedGeometrySink *sink, bool widen_fill = false)
+{
+    Mat m = xf ? *xf : IDENTITY;
+    sink->SetFillMode(widen_fill ? D2D1_FILL_MODE_WINDING : path.fill_mode);
+    for (const Figure &f : path.figs) {
+        if (f.pts.empty()) continue;
+        Pt s = apply(m, f.pts[0]);
+        sink->BeginFigure({ s.x, s.y }, f.filled ? D2D1_FIGURE_BEGIN_FILLED : D2D1_FIGURE_BEGIN_HOLLOW);
+        size_t i = 1;
+        Pt last = s;
+        for (uint8_t sg : f.segs) {
+            if ((sg & 0x7f) == SEG_BEZIER) {
+                Pt a = apply(m, f.pts[i]), b = apply(m, f.pts[i + 1]), c = apply(m, f.pts[i + 2]);
+                if (lines_only) {
+                    std::vector<Pt> pts;
+                    flatten_bezier(pts, last, a, b, c, tol > 0 ? tol : 0.25f);
+                    sink->AddLines((const D2D1_POINT_2F *)pts.data(), (UINT32)pts.size());
+                } else {
+                    D2D1_BEZIER_SEGMENT bz = { { a.x, a.y }, { b.x, b.y }, { c.x, c.y } };
+                    sink->AddBeziers(&bz, 1);
+                }
+                last = c;
+                i += 3;
+            } else {
+                last = apply(m, f.pts[i]);
+                D2D1_POINT_2F q = { last.x, last.y };
+                sink->AddLines(&q, 1);
+                i++;
+            }
+        }
+        sink->EndFigure(f.closed ? D2D1_FIGURE_END_CLOSED : D2D1_FIGURE_END_OPEN);
+    }
+}
+static float area_of(const std::vector<Poly> &polys)
+{
+    float a = 0;
+    for (const Poly &p : polys) a += fabsf(signed_area(p.p));
+    return a;
+}
+
+/* the ID2D1Geometry methods, shared by every geometry class */
+template <class D, class I> struct Geom : tt::Com<D, I> {
+    GeometryImpl core;
+    explicit Geom(Factory *f)
+    {
+        core.self = this; core.factory = f; factory_addref(f);
+        core.id = __atomic_fetch_add(&next_geometry_id, 1, __ATOMIC_RELAXED);
+    }
+    ~Geom() { factory_release(core.factory); }
+    HRESULT geo_qi(const GUID &iid, void **out, std::initializer_list<const GUID *> extra)
+    {
+        if (out && iid == IID_TT_D2D1Geometry) { this->AddRef(); *out = &core; return S_OK; }
+        if (!out) return E_POINTER;
+        if (iid == IID_ID2D1Resource || iid == IID_ID2D1Geometry) { this->AddRef(); *out = static_cast<I *>(this); return S_OK; }
+        return this->qi(iid, out, extra);
+    }
+    void WINAPI GetFactory(ID2D1Factory **f) override { *f = factory_iface(core.factory); ((tt::IUnknown *)*f)->AddRef(); }
+    HRESULT WINAPI GetBounds(const D2D1_MATRIX_3X2_F *xf, D2D1_RECT_F *bounds) override
+    {
+        if (!core.ready) return D2DERR_WRONG_STATE;
+        if (!bounds) return E_INVALIDARG;
+        std::vector<Poly> polys;
+        flatten(core.path, xf ? *xf : IDENTITY, 0.05f, polys, true);
+        poly_bounds(polys, bounds);
+        return S_OK;
+    }
+    HRESULT widened(FLOAT width, ID2D1StrokeStyle *style, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, std::vector<Poly> &out)
+    {
+        if (!core.ready) return D2DERR_WRONG_STATE;
+        StrokeProps sp;
+        if (style && !stroke_props_of(style, &sp)) return E_INVALIDARG;
+        Mat m = xf ? *xf : IDENTITY;
+        float sc = max_scale(m);
+        if (!(tol > 0)) tol = 0.25f;
+        std::vector<Poly> lines;
+        flatten(core.path, IDENTITY, sc > 0 ? tol / sc : tol, lines, true);
+        stroke(lines, width, sp, sc > 0 ? tol / sc : tol, out);
+        for (Poly &p : out) for (Pt &q : p.p) q = apply(m, q);
+        return S_OK;
+    }
+    HRESULT WINAPI GetWidenedBounds(FLOAT width, ID2D1StrokeStyle *style, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, D2D1_RECT_F *bounds) override
+    {
+        if (!bounds) return E_INVALIDARG;
+        std::vector<Poly> polys;
+        HRESULT hr = widened(width, style, xf, tol, polys);
+        if (FAILED(hr)) return hr;
+        poly_bounds(polys, bounds);
+        return S_OK;
+    }
+    HRESULT WINAPI StrokeContainsPoint(D2D1_POINT_2F p, FLOAT width, ID2D1StrokeStyle *style, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, BOOL *contains) override
+    {
+        if (!contains) return E_INVALIDARG;
+        *contains = FALSE;
+        std::vector<Poly> polys;
+        HRESULT hr = widened(width, style, xf, tol, polys);
+        if (FAILED(hr)) return hr;
+        *contains = polys_contain(polys, true, { p.x, p.y }, tol > 0 ? tol : 0.25f);
+        return S_OK;
+    }
+    HRESULT WINAPI FillContainsPoint(D2D1_POINT_2F p, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, BOOL *contains) override
+    {
+        if (!core.ready) return D2DERR_WRONG_STATE;
+        if (!contains) return E_INVALIDARG;
+        std::vector<Poly> polys;
+        flatten(core.path, xf ? *xf : IDENTITY, tol > 0 ? tol : 0.25f, polys, false);
+        *contains = polys_contain(polys, core.path.fill_mode == D2D1_FILL_MODE_WINDING, { p.x, p.y }, tol > 0 ? tol : 0.25f);
+        return S_OK;
+    }
+    HRESULT WINAPI CompareWithGeometry(ID2D1Geometry *, const D2D1_MATRIX_3X2_F *, FLOAT, UINT32 *rel) override
+    {
+        TT_FIXME("d2d1: ID2D1Geometry::CompareWithGeometry is not implemented\n");
+        if (rel) *rel = 0;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI Simplify(UINT32 option, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1SimplifiedGeometrySink *sink) override
+    {
+        if (!core.ready) return D2DERR_WRONG_STATE;
+        if (!sink || option > 1) return E_INVALIDARG;
+        emit_path(core.path, xf, option == D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES, tol, sink);
+        return S_OK;
+    }
+    HRESULT WINAPI Tessellate(const D2D1_MATRIX_3X2_F *, FLOAT, ID2D1TessellationSink *) override
+    {
+        TT_FIXME("d2d1: ID2D1Geometry::Tessellate is not implemented\n");
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI CombineWithGeometry(ID2D1Geometry *, UINT32, const D2D1_MATRIX_3X2_F *, FLOAT, ID2D1SimplifiedGeometrySink *) override
+    {
+        TT_FIXME("d2d1: ID2D1Geometry::CombineWithGeometry is not implemented\n");
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI Outline(const D2D1_MATRIX_3X2_F *, FLOAT, ID2D1SimplifiedGeometrySink *) override
+    {
+        TT_FIXME("d2d1: ID2D1Geometry::Outline is not implemented\n");
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI ComputeArea(const D2D1_MATRIX_3X2_F *xf, FLOAT tol, FLOAT *area) override
+    {
+        if (!core.ready) return D2DERR_WRONG_STATE;
+        if (!area) return E_INVALIDARG;
+        std::vector<Poly> polys;
+        flatten(core.path, xf ? *xf : IDENTITY, tol > 0 ? tol : 0.25f, polys, false);
+        *area = area_of(polys);
+        return S_OK;
+    }
+    HRESULT WINAPI ComputeLength(const D2D1_MATRIX_3X2_F *xf, FLOAT tol, FLOAT *length) override
+    {
+        if (!core.ready) return D2DERR_WRONG_STATE;
+        if (!length) return E_INVALIDARG;
+        std::vector<Poly> polys;
+        flatten(core.path, xf ? *xf : IDENTITY, tol > 0 ? tol : 0.25f, polys, true);
+        float L = 0;
+        for (const Poly &p : polys) {
+            for (size_t i = 1; i < p.p.size(); i++) L += len(p.p[i] - p.p[i - 1]);
+            if (p.closed && p.p.size() > 1) L += len(p.p[0] - p.p.back());
+        }
+        *length = L;
+        return S_OK;
+    }
+    HRESULT WINAPI ComputePointAtLength(FLOAT length, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, D2D1_POINT_2F *point, D2D1_POINT_2F *tangent) override
+    {
+        if (!core.ready) return D2DERR_WRONG_STATE;
+        if (!point && !tangent) return E_INVALIDARG;
+        std::vector<Poly> polys;
+        flatten(core.path, xf ? *xf : IDENTITY, tol > 0 ? tol : 0.25f, polys, true);
+        float left = fmaxf(length, 0);
+        Pt last = { 0, 0 }, dir = { 1, 0 };
+        bool any = false;
+        for (Poly &p : polys) {
+            if (p.closed && p.p.size() > 1) p.p.push_back(p.p[0]);
+            for (size_t i = 1; i < p.p.size(); i++) {
+                Pt d = p.p[i] - p.p[i - 1];
+                float L = len(d);
+                if (!(L > 0)) continue;
+                any = true;
+                dir = d * (1 / L);
+                last = p.p[i];
+                if (left <= L) {
+                    Pt q = p.p[i - 1] + dir * left;
+                    if (point) *point = { q.x, q.y };
+                    if (tangent) *tangent = { dir.x, dir.y };
+                    return S_OK;
+                }
+                left -= L;
+            }
+        }
+        if (!any) last = polys.empty() || polys[0].p.empty() ? Pt{ 0, 0 } : polys[0].p[0];
+        if (point) *point = { last.x, last.y };   /* past the end: the end point */
+        if (tangent) *tangent = { dir.x, dir.y };
+        return S_OK;
+    }
+    HRESULT WINAPI Widen(FLOAT width, ID2D1StrokeStyle *style, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1SimplifiedGeometrySink *sink) override
+    {
+        if (!sink) return E_INVALIDARG;
+        std::vector<Poly> polys;
+        HRESULT hr = widened(width, style, xf, tol, polys);
+        if (FAILED(hr)) return hr;
+        sink->SetFillMode(D2D1_FILL_MODE_WINDING);
+        for (const Poly &p : polys) {
+            if (p.p.size() < 3) continue;
+            sink->BeginFigure({ p.p[0].x, p.p[0].y }, D2D1_FIGURE_BEGIN_FILLED);
+            sink->AddLines((const D2D1_POINT_2F *)p.p.data() + 1, (UINT32)p.p.size() - 1);
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        }
+        return S_OK;
+    }
+};
+
+struct RectGeometry final : Geom<RectGeometry, ID2D1RectangleGeometry> {
+    D2D1_RECT_F r;
+    RectGeometry(Factory *f, const D2D1_RECT_F &r_) : Geom(f), r(r_) { path_rect(core.path, r); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1RectangleGeometry }); }
+    void WINAPI GetRect(D2D1_RECT_F *out) override { *out = r; }
+};
+struct RoundedRectGeometry final : Geom<RoundedRectGeometry, ID2D1RoundedRectangleGeometry> {
+    D2D1_ROUNDED_RECT r;
+    RoundedRectGeometry(Factory *f, const D2D1_ROUNDED_RECT &r_) : Geom(f), r(r_) { path_rounded_rect(core.path, r); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1RoundedRectangleGeometry }); }
+    void WINAPI GetRoundedRect(D2D1_ROUNDED_RECT *out) override { *out = r; }
+};
+struct EllipseGeometry final : Geom<EllipseGeometry, ID2D1EllipseGeometry> {
+    D2D1_ELLIPSE e;
+    EllipseGeometry(Factory *f, const D2D1_ELLIPSE &e_) : Geom(f), e(e_) { path_ellipse(core.path, e); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1EllipseGeometry }); }
+    void WINAPI GetEllipse(D2D1_ELLIPSE *out) override { *out = e; }
+};
+struct GroupGeometry final : Geom<GroupGeometry, ID2D1GeometryGroup> {
+    std::vector<ID2D1Geometry *> src;
+    UINT32 fill;
+    GroupGeometry(Factory *f, UINT32 fill_) : Geom(f), fill(fill_) { core.path.fill_mode = fill; }
+    ~GroupGeometry() { for (auto *g : src) g->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1GeometryGroup }); }
+    UINT32 WINAPI GetFillMode() override { return fill; }
+    UINT32 WINAPI GetSourceGeometryCount() override { return (UINT32)src.size(); }
+    void WINAPI GetSourceGeometries(ID2D1Geometry **g, UINT32 n) override
+    {
+        if (!g) return;
+        for (UINT32 i = 0; i < n; i++) { g[i] = i < src.size() ? src[i] : nullptr; if (g[i]) g[i]->AddRef(); }
+    }
+};
+struct XformGeometry final : Geom<XformGeometry, ID2D1TransformedGeometry> {
+    ID2D1Geometry *src;
+    Mat m;
+    XformGeometry(Factory *f, ID2D1Geometry *s, const Mat &m_) : Geom(f), src(s), m(m_) { src->AddRef(); }
+    ~XformGeometry() { src->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1TransformedGeometry }); }
+    void WINAPI GetSourceGeometry(ID2D1Geometry **g) override { *g = src; src->AddRef(); }
+    void WINAPI GetTransform(D2D1_MATRIX_3X2_F *out) override { *out = m; }
+};
+
+struct PathGeometry;
+/* ID2D1GeometrySink: builds a Path; for a path geometry it hands the result over on Close */
+struct Sink final : tt::Com<Sink, ID2D1GeometrySink> {
+    PathGeometry *owner = nullptr;   /* referenced */
+    Path own, *path = &own;
+    HRESULT error = S_OK;
+    bool in_figure = false, closed = false;
+    UINT32 seg_flags = 0, segments = 0;
+    ~Sink();
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1SimplifiedGeometrySink, &IID_ID2D1GeometrySink }); }
+    bool check_open()
+    {
+        if (closed) return false;
+        if (!in_figure) { if (error == S_OK) error = D2DERR_WRONG_STATE; return false; }
+        return true;
+    }
+    Figure &fig() { return path->figs.back(); }
+    uint8_t flag() const { return seg_flags & D2D1_PATH_SEGMENT_FORCE_UNSTROKED ? SEG_UNSTROKED : 0; }
+    void WINAPI SetFillMode(UINT32 mode) override
+    {
+        if (closed) return;
+        if (mode > 1) { if (error == S_OK) error = E_INVALIDARG; return; }
+        path->fill_mode = mode;
+    }
+    void WINAPI SetSegmentFlags(UINT32 flags) override { if (!closed) seg_flags = flags; }
+    void WINAPI BeginFigure(D2D1_POINT_2F p, UINT32 begin) override
+    {
+        if (closed) return;
+        if (in_figure) { if (error == S_OK) error = D2DERR_WRONG_STATE; return; }
+        Figure f;
+        f.pts.push_back({ p.x, p.y });
+        f.filled = begin != D2D1_FIGURE_BEGIN_HOLLOW;
+        path->figs.push_back(std::move(f));
+        in_figure = true;
+    }
+    void WINAPI AddLines(const D2D1_POINT_2F *pts, UINT32 n) override
+    {
+        if (!check_open() || !pts) return;
+        for (UINT32 i = 0; i < n; i++) { fig().pts.push_back({ pts[i].x, pts[i].y }); fig().segs.push_back(SEG_LINE | flag()); segments++; }
+    }
+    void WINAPI AddBeziers(const D2D1_BEZIER_SEGMENT *b, UINT32 n) override
+    {
+        if (!check_open() || !b) return;
+        for (UINT32 i = 0; i < n; i++) {
+            fig().pts.push_back({ b[i].point1.x, b[i].point1.y }); fig().pts.push_back({ b[i].point2.x, b[i].point2.y });
+            fig().pts.push_back({ b[i].point3.x, b[i].point3.y }); fig().segs.push_back(SEG_BEZIER | flag()); segments++;
+        }
+    }
+    void WINAPI EndFigure(UINT32 end) override
+    {
+        if (!check_open()) return;
+        fig().closed = end == D2D1_FIGURE_END_CLOSED;
+        in_figure = false;
+    }
+    HRESULT WINAPI Close() override;
+    void WINAPI AddLine(D2D1_POINT_2F p) override { AddLines(&p, 1); }
+    void WINAPI AddBezier(const D2D1_BEZIER_SEGMENT *b) override { AddBeziers(b, 1); }
+    void WINAPI AddQuadraticBeziers(const D2D1_QUADRATIC_BEZIER_SEGMENT *q, UINT32 n) override
+    {
+        if (!check_open() || !q) return;
+        for (UINT32 i = 0; i < n; i++) {
+            Pt p0 = fig().pts.back(), p1 = { q[i].point1.x, q[i].point1.y }, p2 = { q[i].point2.x, q[i].point2.y };
+            Pt c1 = p0 + (p1 - p0) * (2.0f / 3), c2 = p2 + (p1 - p2) * (2.0f / 3);
+            D2D1_BEZIER_SEGMENT b = { { c1.x, c1.y }, { c2.x, c2.y }, { p2.x, p2.y } };
+            AddBeziers(&b, 1);
+        }
+    }
+    void WINAPI AddQuadraticBezier(const D2D1_QUADRATIC_BEZIER_SEGMENT *q) override { AddQuadraticBeziers(q, 1); }
+    void WINAPI AddArc(const D2D1_ARC_SEGMENT *a) override
+    {
+        if (!check_open() || !a) return;
+        size_t before = fig().segs.size();
+        path_arc(fig(), fig().pts.back(), *a);
+        for (size_t i = before; i < fig().segs.size(); i++) fig().segs[i] |= flag();
+        segments++;
+    }
+};
+
+struct PathGeometry final : Geom<PathGeometry, ID2D1PathGeometry1> {
+    int state = 0;   /* 0 new, 1 open (a sink is out), 2 closed */
+    UINT32 segments = 0;
+    explicit PathGeometry(Factory *f) : Geom(f) { core.ready = false; }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1PathGeometry, &IID_ID2D1PathGeometry1 }); }
+    HRESULT WINAPI Open(ID2D1GeometrySink **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (state != 0) return D2DERR_WRONG_STATE;
+        auto *s = new Sink();
+        s->owner = this; AddRef();
+        s->path = &core.path;
+        state = 1;
+        *out = s;
+        return S_OK;
+    }
+    HRESULT WINAPI Stream(ID2D1GeometrySink *sink) override
+    {
+        if (!core.ready) return D2DERR_WRONG_STATE;
+        if (!sink) return E_INVALIDARG;
+        emit_path(core.path, nullptr, false, 0, sink);
+        return S_OK;
+    }
+    HRESULT WINAPI GetSegmentCount(UINT32 *n) override
+    {
+        if (!core.ready) return D2DERR_WRONG_STATE;
+        if (!n) return E_INVALIDARG;
+        *n = segments;
+        return S_OK;
+    }
+    HRESULT WINAPI GetFigureCount(UINT32 *n) override
+    {
+        if (!core.ready) return D2DERR_WRONG_STATE;
+        if (!n) return E_INVALIDARG;
+        *n = (UINT32)core.path.figs.size();
+        return S_OK;
+    }
+    HRESULT WINAPI ComputePointAndSegmentAtLength(FLOAT len_, UINT32 start, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, D2D1_POINT_DESCRIPTION *d) override
+    {
+        (void)start;
+        if (!d) return E_INVALIDARG;
+        memset(d, 0, sizeof *d);
+        return ComputePointAtLength(len_, xf, tol, &d->point, &d->unitTangentVector);
+    }
+};
+
+Sink::~Sink()
+{
+    if (owner) {
+        if (!closed) { owner->core.path.figs.clear(); owner->state = 2; }   /* released unclosed: the geometry stays unusable */
+        owner->Release();
+    }
+}
+HRESULT WINAPI Sink::Close()
+{
+    if (closed) return D2DERR_WRONG_STATE;
+    if (in_figure) {
+        if (error == S_OK) error = D2DERR_WRONG_STATE;
+    }
+    closed = true;
+    if (owner) {
+        owner->state = 2;
+        owner->segments = segments;
+        owner->core.ready = error == S_OK;
+    }
+    return error;
+}
+}
+
+HRESULT create_rect_geometry(Factory *f, const D2D1_RECT_F &r, ID2D1RectangleGeometry **out) { *out = new RectGeometry(f, r); return S_OK; }
+HRESULT create_rounded_rect_geometry(Factory *f, const D2D1_ROUNDED_RECT &r, ID2D1RoundedRectangleGeometry **out) { *out = new RoundedRectGeometry(f, r); return S_OK; }
+HRESULT create_ellipse_geometry(Factory *f, const D2D1_ELLIPSE &e, ID2D1EllipseGeometry **out) { *out = new EllipseGeometry(f, e); return S_OK; }
+HRESULT create_path_geometry(Factory *f, ID2D1PathGeometry1 **out) { *out = new PathGeometry(f); return S_OK; }
+HRESULT create_geometry_group(Factory *f, UINT32 fill, ID2D1Geometry **g, UINT32 n, ID2D1GeometryGroup **out)
+{
+    *out = nullptr;
+    if (fill > 1 || (n && !g)) return E_INVALIDARG;
+    auto *grp = new GroupGeometry(f, fill);
+    for (UINT32 i = 0; i < n; i++) {
+        GeometryImpl *gi = geometry_impl(g[i]);
+        if (!gi) { grp->Release(); return E_INVALIDARG; }
+        if (gi->factory != f) { geometry_release(gi); grp->Release(); return D2DERR_WRONG_FACTORY; }
+        for (const Figure &fig : gi->path.figs) grp->core.path.figs.push_back(fig);
+        geometry_release(gi);
+        g[i]->AddRef();
+        grp->src.push_back(g[i]);
+    }
+    *out = grp;
+    return S_OK;
+}
+HRESULT create_transformed_geometry(Factory *f, ID2D1Geometry *src, const D2D1_MATRIX_3X2_F &m, ID2D1TransformedGeometry **out)
+{
+    *out = nullptr;
+    GeometryImpl *gi = geometry_impl(src);
+    if (!gi) return E_INVALIDARG;
+    if (gi->factory != f) { geometry_release(gi); return D2DERR_WRONG_FACTORY; }
+    auto *x = new XformGeometry(f, src, m);
+    x->core.path = gi->path;
+    x->core.ready = gi->ready;
+    path_transform(x->core.path, m);
+    geometry_release(gi);
+    *out = x;
+    return S_OK;
+}
+
+struct PathSink { Sink *s; };
+PathSink *path_sink_create() { auto *p = new PathSink; p->s = new Sink(); return p; }
+ID2D1SimplifiedGeometrySink *path_sink_iface(PathSink *s) { return s->s; }
+Path &path_sink_path(PathSink *s) { return *s->s->path; }
+void path_sink_release(PathSink *s) { s->s->Release(); delete s; }
+
+} // namespace d2d
