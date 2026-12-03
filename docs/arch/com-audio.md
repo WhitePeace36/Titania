@@ -1,5 +1,7 @@
 # COM and audio (`include/com.h`, `src/audio.cpp`)
 
+## COM
+
 **COM.** Interfaces are C++ abstract classes whose virtual methods are `ms_abi`. With single
 inheritance, no virtual destructor and no RTTI, the Itanium vtable has exactly the COM
 layout, so a `tt::Com<Impl, IAudioClient3>` object can be handed to PE code directly.
@@ -7,6 +9,8 @@ Objects that expose several interfaces use tear-offs instead of multiple inherit
 this-adjusting thunks cross the ABI. Classes register with `TT_COM_CLASS(clsid, factory)`;
 `CoCreateInstance`, `CoCreateInstanceEx` and `CoGetClassObject` (a generic `IClassFactory`)
 find them.
+
+## Out-of-process COM
 
 **Out-of-process COM** (`src/orpc.cpp`, `src/orpc_types.cpp`, `include/orpc.h`). Both ends are always
 Titania processes of one prefix and user, so the protocol is Titania's own and architecture-neutral
@@ -38,6 +42,8 @@ with `-Embedding`. The running object table is published the same way (`com/rot/
 name. `explorer.exe` is a builtin program serving `CLSID_ShellWindows` for the de-elevation path of
 Chromium/WebView2 (`IShellDispatch2::ShellExecute` from Explorer's token).
 
+## Tokens and UAC
+
 **Tokens and UAC** (`src/security.cpp`). By default programs run as an elevated administrator, like
 Proton (launchers, installers and anti-cheat setups expect it). `TITANIA_UAC=1` models UAC as on Windows
 for an administrator: programs start with the filtered token (medium integrity, Administrators for deny
@@ -51,6 +57,8 @@ Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers` (value = the program'
 default mode, starts a top-level program with the filtered token. Every request is approved (no consent
 UI: one Linux user's processes share no security boundary); CreateProcess elevates too, where Windows
 fails with `ERROR_ELEVATION_REQUIRED`.
+
+## MMDevAPI/WASAPI
 
 **MMDevAPI/WASAPI** sits on a small sound-server interface (`src/audio_be.h`), so everything above it
 (winmm, DirectSound, XAudio2) is backend-neutral. Titania is PipeWire only: no PulseAudio, JACK or
@@ -97,6 +105,9 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
 - Without a server (or with `TITANIA_AUDIO=null`) a null endpoint consumes audio in real
   time, so games that insist on an audio device still run.
 - winmm's waveOut/waveIn devices are the active endpoints; PlaySound plays through waveOut.
+
+## MIDI and MCI
+
 - **MIDI output** (`src/winmm_midi.cpp`, `src/midi_synth.cpp`): one device, "Microsoft GS Wavetable
   Synth" (`MOD_SWSYNTH`), plus the MIDI mapper, as on Windows since Vista; no MIDI input devices.
   Synthesis choice: a General MIDI SoundFont sounds best, but none ships with Titania and most
@@ -124,6 +135,9 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
   `MM_MCINOTIFY` (successful/aborted/superseded). The string parser maps to the binary commands and
   follows Windows' error codes; auto-open ("play file.wav") closes the device when playback ends.
   Not yet: recording to a file, video windows, installable MCI drivers.
+
+## XAudio2
+
 - **XAudio2** (`src/xaudio2.cpp`): builtin 2.9/2.8 and the COM-registered 2.4-2.7, with X3DAudio,
   for games without the redistributable (a native redistributable DLL still wins). One engine
   thread renders 10 ms passes (source voices with rate conversion, submix stages, the mastering
@@ -134,6 +148,9 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
   encoder uses; an ASF-style `WMAUDIO2WAVEFORMAT` tail is used as given. With xWMA builtin, Proton's
   Wine xaudio2 (FAudio) is not used as a fallback: the builtin engine covers what it did, without a
   second engine and its own WASAPI streams.
+
+## DirectSound
+
 - **DirectSound** (`src/dsound.cpp`): every `IDirectSound` object mixes into one shared-mode WASAPI
   stream (float, the endpoint's format, 20 ms, event driven) on a Windows mixer thread, as dsound does
   since Vista: all buffers are software buffers. The mix reads straight from buffer memory (PCM
@@ -149,6 +166,9 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
   primary buffer (secondary buffers are lost until `Restore`). Capture buffers sit on a WASAPI capture
   stream in their own format; capture effects (AEC, noise suppression) answer `DSERR_FXUNAVAILABLE`.
   `IKsPropertySet` exists and supports no property sets (no EAX), like Windows since Vista.
+
+## WASAPI: meters, not yet
+
 - `IAudioMeterInformation` (from the endpoint or a session's `IAudioSessionControl`): the peaks of
   the last period of this process's streams, after session/stream volume; 0 while nothing runs.
   Other processes' audio is mixed by the server and not metered.
@@ -157,6 +177,9 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
   peak limiting below -0.1 dBFS) and FXReverb, as in-place XAPOs.
 - Not yet: ducking, spatial audio (`ISpatialAudioClient`), PipeWire device Routes (hardware sinks get
   their node volume).
+
+## Media Foundation
+
 - **Media Foundation** (`src/mfplat.cpp`, `src/mfreader.cpp`, `src/mfsource.cpp`, `src/mftransform.cpp`,
   `src/mfsession.cpp`, `src/mfsinks.cpp`; FFmpeg loaded with dlopen in `src/mfav.cpp`: all five
   libraries from one directory with at least the headers' version (`TITANIA_FFMPEG_PATH`, the system,
@@ -182,6 +205,9 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
   (letterboxed, `IMFVideoDisplayControl`). Not yet: the sink writer, D3D-aware MFTs and DXVA, the
   presentation clock's `IMFTimer`, time-stretched audio at rates other than 1 (muted), tee nodes,
   custom EVR presenters/mixers, the audio renderer as time source (drift against the system clock).
+
+## Media Foundation video for games
+
 - **Media Foundation video for games** (`src/mfdxgi.cpp`, `src/mfengine.cpp`, `src/mf_d3d.h`). The
   DXGI device manager (`MFCreateDXGIDeviceManager`, `MFLockDXGIDeviceManager`) holds the application's
   D3D11 device (DXVK) with Windows' handle, lock and reset rules; `MFCreateDXGISurfaceBuffer` wraps a
@@ -197,6 +223,9 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
   (`UpdateSubresource` or `Map`) or, without a DXGI manager, 32bpp WIC bitmaps. Not yet: the
   windowless swap chain mode, effects, media source extensions and media keys, D3D12 textures, GPU
   decoding (DXVA/D3D11 video decoder), balance and stereo 3D.
+
+## DirectShow
+
 - **DirectShow** (`src/quartz.cpp`, `src/dshow_base.cpp`, `src/dshow_source.cpp`,
   `src/dshow_render.cpp`, `src/qedit.cpp`; interfaces and base classes in `src/dshow.h`). The filter
   graph manager (`CLSID_FilterGraph`: `IGraphBuilder`/`IFilterGraph2`, `IMediaControl`,
@@ -217,6 +246,9 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
   renderless (DirectDraw), VMR mixing of several streams (extra pins), `IAMStreamSelect`, the
   WM ASF Reader, frame stepping, decoders as separate filters. 32-bit programs play through the same code
   on the 32-bit FFmpeg (topic 131; its decoder set is in packaging/ffmpeg.sh).
+
+## Windows Media Format SDK
+
 - **Windows Media Format SDK** (`src/wmvcore.cpp`): `IWMSyncReader(2)` and the asynchronous `IWMReader`
   wrap a source reader of their own (`tt_mf_create_reader`; container details through
   `tt_mf_reader_format`/`tt_mf_reader_stream`). Stream numbers are the ASF ones, outputs list audio

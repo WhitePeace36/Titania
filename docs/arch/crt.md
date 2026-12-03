@@ -1,5 +1,7 @@
 # CRT
 
+## msvcrt and UCRT
+
 `src/msvcrt.cpp` implements the msvcrt/UCRT subset mingw-w64 and MSVC programs import. That
 covers LLP64-correct printf/scanf (including `__stdio_common_*`), msvcrt's 48-byte `FILE`
 and 20-entry `_iob` (mingw's `_lock_file` depends on both), startup and exit tables,
@@ -11,6 +13,8 @@ Microsoft's C++ runtime runs on. Its C++ support (RTTI helpers, `type_info`, C++
 lives in `src/vcruntime.cpp`, `src/msvcrt_cxx.cpp`, `src/cxx_eh64.cpp` and serves `msvcrt.dll`; builtin
 code throws MSVC exceptions through `src/cxx_throw.h`. `msvcr70`/`msvcr71` stay aliases of `msvcrt`:
 Microsoft never shipped an installer for them (programs carried the DLL).
+
+## Redistributables: the table and the generic installer
 
 **Redistributables** (`src/redist.cpp`). Titania installs Microsoft's real runtimes into prefixes and
 never ships them. The code is one generic installer driven by a table: each row of `ENTRIES` is one
@@ -63,6 +67,8 @@ elsewhere); nothing below the table knows an entry by name. What the generic par
   not wait); entries with `triggers` when the loader misses one of their DLLs (`tt_redist_dll_missing`).
   `TITANIA_VCREDIST=0` turns everything automatic off.
 
+## VC++ runtimes
+
 The VC++ 2015-2022 runtime is the entry `vc2015` (`new_prefix`; `titania --install-vcredist [prefix]`,
 `vcredist.state`, `vcredist.log` and `TITANIA_VCREDIST_URL_X64/_X86` are its names from before the
 table): `aka.ms/vs/17/release/vc_redist.{x64,x86}.exe`, signed under Microsoft Root Certificate
@@ -91,6 +97,8 @@ The five VC++ runtimes were installed from Microsoft's files in a sandbox (x64 a
 base layer: Authenticode of `.msi` and `.cab` payloads and chains to Microsoft's roots (Burn 3.7, the
 2010 setup engine), LZX cabinets (2005, 2008, 2010), `MsiPublishAssemblies` and side-by-side binding
 (2005, 2008), an export directory in the 32-bit builtin ntdll (the 2008 x86 `install.exe`).
+
+## DirectX End-User Runtime
 
 The DirectX End-User Runtime (June 2010, the last one) is the entry `directx`:
 `download.microsoft.com/.../directx_Jun2010_redist.exe`, 96 MB, re-signed by Microsoft in 2025 (SHA-2,
@@ -122,6 +130,8 @@ Titania's input layer ([gamepads.md](gamepads.md)) for every XInput name.
 never the network) and runs `tests/redist_dx.c` on it: D3DX math and `D3DCompile` on Microsoft's
 `d3dx9_43`/`d3dcompiler_43` and a buffer played through XAudio2 2.7 on Microsoft's `xaudio2_7`, in both architectures.
 
+## MSXML
+
 MSXML 4.0 SP3 is the entry `msxml4`: Microsoft's last package of it, the MS13-002 security update
 `msxml4-KB2758694-enu.exe` (download.microsoft.com, pinned SHA-256, Microsoft Root Certificate Authority 2001), a
 whole Windows Installer product (4.30.2117.0) behind Microsoft's cabinet stub, which runs `msiexec /i msxml.msi /l*v
@@ -137,6 +147,8 @@ MSXML 6.0 has no entry. Windows Vista and later ship it as an operating system c
 gone from Microsoft's servers, and the only ones still served, the 6.0 SP2 security update KB2758696 for Windows XP and
 Server 2003, end at their first action (`SkipInstallCA`, "This package is not supported on this operating system")
 on any `VersionNT > 502`, so also on the Windows 10 Titania reports. MSXML 6.0 is Titania's builtin.
+
+## .NET Framework
 
 **.NET Framework** (`dotnet48`, `src/mscoree.cpp`). On the Windows Titania reports (10.0.19045) the
 framework is part of the OS: the offline installer's chainer (`ParameterInfo.xml`) answers "already
@@ -164,6 +176,8 @@ Open: `HttpListener` (needs the http.sys request queue: `HttpCreateServerSession
 `httpapi`), the 64-bit `csc.exe /platform:x86` (`CS1577`, the 32-bit `csc.exe` works), .NET 3.5 SP1
 (`dotnetfx35.exe`: its packages are RTM `.msi`s plus `.msp` patches, which Titania's `msiexec` cannot apply
 yet; on Windows 8 and later it is a Windows feature from Windows Update) is no entry.
+
+## .NET (Core)
 
 **.NET (Core) 6, 8, 9, 10** (`dotnet<N>`, `dotnet<N>x86`, `aspnet<N>`, `aspnet<N>x86`; `src/redist_dotnet.cpp`).
 Microsoft's Windows Desktop Runtime (which carries Microsoft.NETCore.App) and ASP.NET Core Runtime installers
@@ -193,9 +207,13 @@ TimeZoneInfo crashed), `LoadLibraryEx` `LOAD_WITH_ALTERED_SEARCH_PATH` ([loader.
 32-bit CoreCLR process. WPF does not run yet: DirectWrite has no `IDWriteTextAnalyzer` (`CreateTextAnalyzer`
 returns E_NOTIMPL; WPF's text layout fails, then the CLR overflows its stack).
 
+### .NET assemblies in the global assembly cache
+
 .NET assemblies that a Windows Installer package registers in the global assembly cache (`MsiAssembly`
 Attributes 0, as the XNA Framework 4.0's) go there: `C:\Windows\Microsoft.NET\assembly\GAC_<32|64|MSIL>`
 for runtime 4, `C:\Windows\assembly\GAC_*` for older runtimes (`src/msi_package.cpp`, `net_assembly`).
+
+## When runtimes install: the loader trigger
 
 The trigger is the loader. Before a load maps anything, it reads the import tables of the files it would map
 (from the files) and installs the runtimes whose DLLs no search finds in one run (`tt_redist_start`), with the
@@ -210,6 +228,8 @@ Windows. A COM class or ProgID of an entry (`tt_redist_class`) waits for the ins
 Only bare names count (a full path that does not exist is a missing file). A program that cannot start for a
 missing DLL exits with `STATUS_DLL_NOT_FOUND` (0xC0000135).
 
+## The install window
+
 The install shows a window (`src/redist_ui.cpp`, the builtin program `titaniasetup.exe`, user32 dialog with
 comctl32 progress bars on Titania's Wayland layer): one row per runtime with its state (waiting, downloading
 with bytes and speed, checking the signature, installing with the installer's current Burn package or MSI
@@ -222,6 +242,8 @@ line per step to stderr and waits 120 s at most, then goes on in the background
 (`SIGUSR1`) and the program does not start this time; Ctrl-C ends it with the installer. `TITANIA_REDIST_UI=0|1`
 chooses. A failed install is reported with its reason and the retry command, and not attempted again
 automatically before a day has passed (five attempts). Offline, a cached installer is used.
+
+## Other vendors' redistributables
 
 Other vendors' redistributables are rows of the same table with their own signer and root. An installer whose
 URL ends in `.msi` is cached and copied as `<stem>.<arch>.msi` and runs as `titania <file>.msi ARGS`, i.e.
@@ -236,6 +258,8 @@ it would wait for the prefix lock the install holds).
 | `xna40` | Microsoft XNA Framework Redistributable 4.0 (4.0.20823.0) | `download.microsoft.com/.../xnafx40_redist.msi`, pinned; Root 2011 | `Software\Microsoft\XNA\Framework\v4.0` `Installed`=1; on request; `needs` `dotnet48` |
 | `webview2` | Microsoft Edge WebView2 Runtime (Evergreen), x64 (serves 32-bit hosts too) | `go.microsoft.com/fwlink/?linkid=2124701` (the standalone EdgeUpdate installer, unpinned: re-checked against where the link leads after a week, EdgeUpdate 1.3.300 or newer and below 1.4, ProductName `Microsoft Edge Update`, OriginalFilename `MicrosoftEdgeUpdateSetup.exe`; waits for a program's own `MicrosoftEdge*` installer running in the prefix); Root 2011 | `EdgeUpdate\Clients\{F3017226-...}` `pv` and `ClientState\{F3017226-...}` (32-bit view, `CHK_REGSZ`/`CHK_KEY`); key trigger: WebView2Loader opening `ClientState\{F3017226-...}` |
 | `gameinput` | Microsoft GameInput redistributable 4.1.315, x64 (installs both architectures) | `api.nuget.org/.../microsoft.gameinput.4.1.315.nupkg` (Microsoft ships it only in its NuGet package), pinned; the installer is the package's `redist/GameInputRedist.msi`, taken out (ZIP, CRC-checked) and pinned on its own, and its Authenticode signature checked; Root 2010 (Windows Code Signing PCA 2024) | `Program Files\Microsoft GameInput\{x64,x86}\GameInputRedist.dll`; `gameinput`, `gameinputredist`; key trigger `Software\Microsoft\GameInput` |
+
+### PhysX
 
 PhysX 9.14 is the last System Software that is a Windows Installer package (later ones, up to 9.23.1019, use
 NVIDIA's own installer with its services); both packages are one 32-bit package with the 32- and 64-bit loaders
@@ -255,6 +279,8 @@ out an entry whose `needs` this Titania cannot install (one line, no state) and 
 before it. XNA 4.0's package refuses to install without the .NET Framework 4 (it publishes its
 assemblies into the GAC and runs DirectX setup from a custom action), so it waits for the .NET entry.
 
+### WebView2
+
 WebView2's standalone installer (`MicrosoftEdgeWebView2RuntimeInstallerX64.exe /silent /install`, 32-bit) installs
 EdgeUpdate, whose `/handoff` installs the x64 runtime per machine (Chromium's setup, into
 `Program Files (x86)\Microsoft\EdgeWebView\Application\<version>`) and writes the keys WebView2Loader reads, in the
@@ -267,6 +293,8 @@ lock) when a key a program opened is not there; it compares the last path compon
 other keys cost almost nothing. The program sees no runtime this time (as on Windows); the background install takes
 about 40 s (1 GB unpacked). `pe_version` reads `RT_VERSION` through the resource directory (the installer keeps it
 behind a 280 MiB payload).
+
+## Not entries
 
 Not entries, and why:
 - OpenAL (`oalinst.exe` 2.0.7.0, signed by Creative Labs under VeriSign's 1996 Class 3 root): the only download

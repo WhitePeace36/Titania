@@ -1,5 +1,7 @@
 # Window manager on Wayland (`src/user32.cpp`, `src/wayland.cpp`)
 
+## Wayland windows: threading, mapping, decorations, fullscreen, display modes, DPI
+
 - **Threading.** One Wayland connection with a dedicated event thread. Listeners translate
   events into Win32 messages posted to the owning thread's queue, so WndProcs only run on
   their own thread. Requests are sent from any thread (libwayland is thread-safe for that).
@@ -30,6 +32,9 @@
   decides this: an awareness declared only in the manifest is reported (awareness contexts) but
   the process keeps logical units and 96 DPI, until per-context DPI coordinate virtualisation
   exists.
+
+## Input and monitors
+
 - **Input.** xkbcommon keymaps (`src/kbdlayout.cpp`): each group of the compositor's keymap
   is a Windows layout (HKL/KLID from the xkb layout code, `de` -> `04070407`/`"00000407"`),
   virtual keys follow the Windows layout (letters from the keysym, the OEM keys of KBDGR/KBDSG/
@@ -56,6 +61,9 @@
   matches Windows.
 - **Monitors.** `wl_output` + `xdg_output` (logical position/size). The primary monitor is
   normalized to virtual-desktop origin (0,0), as Windows guarantees.
+
+## Non-client area, mouse messages, painting, finished frames
+
 - **Non-client area** (`src/nonclient.cpp`, `src/scrollbar.cpp`, `src/menu.cpp`). The compositor
   draws a toplevel's caption and borders; its Wayland surface shows the rest of the window, so the
   menu bar, the client edge and the scroll bars are drawn by Titania into the surface around the
@@ -92,6 +100,9 @@
   (4Classic's launcher flickered all over at each progress step). A single paint is presented at the
   next message retrieval, a batch running longer than a frame presents anyway. Damage stays as small as
   the paint (BeginPaint's clip) and adds up over frames held back while the compositor holds every buffer.
+
+## Moving and sizing
+
 - **Moving and sizing** toplevels is the compositor's job (`xdg_toplevel.move/resize`, with the serial
   of the button press still held). WM_NCLBUTTONDOWN on HTCAPTION or a sizing border (a real hit test,
   or an application sending it from WM_LBUTTONDOWN to drag a borderless window) becomes WM_SYSCOMMAND
@@ -105,6 +116,9 @@
   starts the compositor's move instead, and when it ends the capture window gets the WM_LBUTTONUP it
   would have seen. The window position the application sees does not change (Wayland reports none), so
   GetWindowRect, ScreenToClient and mouse coordinates stay consistent with each other.
+
+## Clipboard and OLE drag and drop
+
 - **Clipboard** (`src/clipboard.cpp`, `wl_data_device` in `src/wayland.cpp`): the Windows clipboard is the
   Wayland selection. Our formats are offered as MIME types (UTF-8 text with LF, `image/png` and
   `image/bmp` for DIBs and bitmaps, `text/uri-list` and `x-special/gnome-copied-files` for CF_HDROP,
@@ -144,6 +158,9 @@
   (IDragSourceHelper::InitializeFromBitmap/FromWindow) is the drag's icon surface (scaled to fit 1024x1024,
   committed after start_drag); IDropTargetHelper has nothing to draw (the compositor shows the icon over
   every window). DROPEFFECT_LINK has no Wayland action.
+
+## IME, combo boxes, file dialogs, message boxes, atoms
+
 - **IME** (`src/imm.cpp`, `text-input-unstable-v3`): imm32 input contexts per window; text input is
   enabled for the focus window's toplevel with the composition/candidate position (or caret) as the
   cursor rectangle. Preedit/commit/delete_surrounding become WM_IME_STARTCOMPOSITION/COMPOSITION/
@@ -173,6 +190,9 @@
   by its pid (never a kernel thread's) for 2 s at most. A process-local mutex serialises the own
   threads, so a word naming our pid is a dead namesake's. A dead owner's word is taken over; entries are published by their first reference, so a killed
   process leaves no half-written atom.
+
+## Windows of other processes
+
 - **Windows of other processes** (`src/xwindow.cpp`, `include/xwindow.h`): HWND values come from
   a session-wide table in `/dev/shm/titania-<uid>-hwnd` (`-pidns<inode>-hwnd` outside the first pid namespace;
   none without a /proc of the namespace) (index in the low word, generation in the high word, owner pid, a tag of
@@ -221,6 +241,9 @@
   (presenter), and the time to the commit and the screen (owner, `wp_presentation`). This is how Chromium's GPU process (ANGLE on D3D11 over DXVK)
   renders into the browser's window. One table per PID namespace: owners are found alive by pid,
   and a sandboxed process (bwrap `--unshare-pid`) took live processes' slots for free ones.
+
+### Messages and hierarchy across processes
+
   **Messages and hierarchy across processes** (topic 104): a thread that talks to another
   process's windows keeps one connection per process (broker op `HB_WINMSG`, cached per thread; a
   second one while a request waits on the first, for procedures that send back); the owner serves
@@ -265,6 +288,9 @@
   owner of a new parent in another process records its foreign child (`XC_CHILD_ADD`) for
   `EnumChildWindows`/`FindWindowEx` and destroys it with the parent. Measured (loaded 14-core host,
   best of runs): cross-process `SendMessage` round trip ~18 us.
+
+### Embedded children
+
   **Embedded children** (topic 104b, `src/xembed.cpp` child side, `src/xwindow.cpp` parent side):
   a child window E whose parent P is in another process (cross-process `SetParent` or
   `CreateWindow`) has no surface; its process opens an embed channel to P's process per E (broker
@@ -319,6 +345,9 @@
   (`XE_SUBCLIENT`); W's subsurface is stacked above E's, clipped to E's visible part, removed with E.
   Measured: a third process's swapchain on W 62.5 fps paced. Not yet: swapchains on a descendant of E (only E itself), custom cursor images (sent as
   the arrow), IME, GDI on another process's window.
+
+## WinEvent hooks and monitor identity
+
 - **WinEvent hooks** (`SetWinEventHook`, user32.cpp; session table in xwindow.cpp): Titania's windows
   generate `EVENT_OBJECT_CREATE/DESTROY/SHOW/HIDE/NAMECHANGE/LOCATIONCHANGE`, `EVENT_SYSTEM_FOREGROUND`
   and `EVENT_SYSTEM_MINIMIZESTART/END`; `NotifyWinEvent` anything. An out-of-context hook of the generating

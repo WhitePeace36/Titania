@@ -1,5 +1,7 @@
 # Registry (`src/registry.cpp`)
 
+## Hives
+
 Two hives, `$PREFIX/system.reg` (HKLM, HKU) and `$PREFIX/user.reg` (HKCU), in a small text
 format (`TITANIA REGISTRY 1 <epoch>`; `[escaped\\path] filetime` key lines, `"name"=sz:/expand:/
 dword:/hex(type):` value lines). The tree lives in memory, keyed by lowercase UTF-16. The files are
@@ -20,6 +22,9 @@ and subkeys are the union with the user's winning, writes go to the user's key w
 new key goes where the deepest existing part of its path is (HKLM on a tie), a delete takes the
 user's key first. `HKCU` is `HKU\.Default`; sign-extended predefined
 handles (`0xFFFFFFFF80000002`, as 64-bit code passes them) are normalised.
+
+## WOW64 views
+
 **WOW64 views** as on Windows 7 and later: a 32-bit process sees `HKLM\Software` through
 `Software\Wow6432Node`, except the keys Microsoft lists as shared (Policies, Clients, Fonts,
 FontSubstitutes, Image File Execution Options, SystemCertificates, ...); `Software\Classes` is shared
@@ -53,6 +58,9 @@ The complete `Reg*` A/W API is exported, including `RegGetValue` type filtering 
 their own (`RegSaveKey`, `RegRestoreKey`, `RegLoadKey`, `RegLoadAppKey`, `RegReplaceKey`, and
 `NtSaveKey`/`NtLoadKey`) use the same text format; a loaded hive is written back to its file
 after each change and at unload.
+
+## Security
+
 **Security** as Windows: a key's descriptor (`RegSetKeySecurity`, `SetSecurityInfo`, `RegCreateKeyEx`'s
 `SECURITY_ATTRIBUTES`) is stored with the key (`@sd` lines in the snapshot, `A` records in the log), shared by the
 prefix's processes; keys without one inherit their ancestors' DACL, else Windows' defaults (HKLM: Administrators and
@@ -135,6 +143,8 @@ UI: silent and basic only (no dialog tables); transforms, patches (`.msp`, the `
 advertisement and a custom-action server for mixed-architecture packages are open. `cabinet.dll`
 has FDI on the same cabinet reader: stored, MSZIP (zlib) and LZX folders (`src/lzx.cpp`: verbatim,
 aligned-offset and uncompressed blocks, E8 translation; the cabinets of older Microsoft installers).
+
+### WinVerifyTrust
 
 WinVerifyTrust (`src/crypt_msg.cpp`) checks the Authenticode signature of PE images, of installer
 packages (the PKCS#7 in the `\5DigitalSignature` stream over all streams and storage CLSIDs in name

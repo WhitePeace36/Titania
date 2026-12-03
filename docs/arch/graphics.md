@@ -1,5 +1,7 @@
 # Graphics (`src/vulkan.cpp`, `src/opengl.cpp`, `src/gdi*.cpp`)
 
+## Vulkan and DXVK
+
 - `vulkan-1.dll`/`winevulkan.dll` are builtins. `gen_vulkan.py` generates an `ms_abi` thunk
   for every command in the vendored Vulkan 1.4 headers (633 commands). Struct layouts are
   identical on x86-64, so a thunk only changes calling convention. `VkAllocationCallbacks`
@@ -67,6 +69,8 @@ no game was run for it and no protocol trace taken):
   (`VKD3D_FRAME_RATE`); its exact conditions were not verified (release binaries, no source here).
 - Titania has no frame limiter of its own (the D3D layers bring theirs), so there is nothing to
   move onto timestamps there.
+
+### GDI frames
 
 **GDI frames (`src/pace.cpp`, opt-in).** `TITANIA_COMMIT_PACING=fifo|time|both` lets a GDI frame
 that looks like a new animation frame (half a refresh period or more after the commit before, one

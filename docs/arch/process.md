@@ -11,6 +11,8 @@
             Linux kernel             Wayland compositor     Mesa/NVIDIA   PipeWire
 ```
 
+## One process: TEB/PEB, threads, process end
+
 - **One process, no server.** Wine routes many operations through `wineserver` (window
   state, handles, sync objects, the registry). Titania keeps all of that in-process. The
   costs and the plan for cross-process features are covered in [README.md](README.md#performance-design).
@@ -32,6 +34,9 @@
   `DllMain(DLL_PROCESS_DETACH, lpReserved != NULL)` in reverse initialisation order; a 5 s alarm
   ends the process if that blocks (its message goes to TITANIA_LOG or a non-blocking stderr, so a
   full pipe cannot delay it). `TerminateProcess` on the own process ends it at once.
+
+## Stopping a thread
+
 - **Stopping a thread** (`SuspendThread`, `TerminateThread`, `ExitProcess`) never happens inside one of
   Titania's own locks or one of libc's, as Windows stops a thread only on its way out of the kernel.
   - *Titania's locks*: a per-thread counter marks *no-suspend regions*; the stop signal's handler leaves a
@@ -74,6 +79,9 @@
   to the check before its start routine, so `DLL_THREAD_ATTACH`/TLS callbacks already under way finish
   *after* `TerminateThread` returned (the alternative, parking it inside the loader lock, blocked every
   later thread start). A callback that blocks for good there still holds the loader lock.
+
+## Address space
+
 - **Address space of 32-bit programs**: without `IMAGE_FILE_LARGE_ADDRESS_AWARE` the upper 2 GiB of the
   process are reserved before anything is mapped for the program (`tt_address_space_init`), so the
   kernel places every mapping (heaps, stacks, images, views, driver buffers) below 0x7FFF0000;
@@ -109,6 +117,9 @@
     Only the initial thread and threads sharing arena 0 are affected; `malloc_trim` (`HeapCompact`) still
     returns the pages.
   32-bit processes have no pools (the kernel places top-down below the limit above).
+
+## Guard pages and the end of a stack
+
 - **Guard pages and the end of a stack**: `PAGE_GUARD` pages have no host access; the fault handlers ask
   `tt_vm_fault` (kernel32.cpp) before anything else. It lifts the guard of the page and the program gets
   `STATUS_GUARD_PAGE_VIOLATION` once. A fault-safe read of the runtime (`tt_peek_word`, the `tt_peek_table`
