@@ -855,7 +855,9 @@ static void test_system_and_registry_stores(void)
     HCERTSTORE ro = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER | CERT_STORE_READONLY_FLAG, L"MY");
     PCCERT_CONTEXT viaro = ro ? CertFindCertificateInStore(ro, X509_ASN_ENCODING, 0, CERT_FIND_SUBJECT_STR_A, "code.example.test", NULL) : NULL;
     CHECK(viaro != NULL);
-    if (viaro) CHECKERR(CertDeleteCertificateFromStore(viaro), E_ACCESSDENIED);
+    /* Delete frees the context it is given even when it fails: a duplicate, viaro is used below (bug in this
+     * test: it used the freed context, which passed only while the freed context's magic stayed set) */
+    if (viaro) CHECKERR(CertDeleteCertificateFromStore(CertDuplicateCertificateContext(viaro)), E_ACCESSDENIED);
     /* bug: properties set through a read-only system store were written to the registry. Windows' provider
      * refuses (the context keeps its old value) unless CERT_SET_PROPERTY_INHIBIT_PERSIST_FLAG asks for the
      * context alone; key handles are never persisted */
