@@ -42,8 +42,9 @@ checks on Weston; `make check32` runs the suite as 32-bit programs):
   or delete, opens that deny them, any open, and running images; byte 0 guards
   check-and-register. A crashed process's locks vanish with it. `DeleteFile`/`RemoveDirectory`
   use POSIX semantics (Windows 10 1809+); dispositions and `DELETE_ON_CLOSE` make the file
-  delete-pending until its last open anywhere closes. The C runtime's `fopen`/`_open` still open
-  files directly (no share check).
+  delete-pending until its last open anywhere closes. The C runtime's opens (`fopen`, `_open`,
+  `_sopen`, `_fsopen` and the wide forms, msvcrt and the UCRT) are CreateFile opens with the CRT's
+  share flags (`fopen` `_SH_DENYNO`, `fopen_s` `_SH_SECURE`, `_O_TEMPORARY` with DELETE access).
 - `SuspendThread`: a real-time signal stops the thread in a handler that saves its CONTEXT
   (`GetThreadContext`/`SetThreadContext` work on it) until `ResumeThread`.
 - System calls the program makes itself (`syscall.cpp`): a `syscall`/`int 0x2e` with Windows 10's numbers

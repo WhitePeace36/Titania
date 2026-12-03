@@ -536,6 +536,135 @@ static void test_io_review(const char *self)
 /* descriptors a child inherits (STARTUPINFO.lpReserved2): at the same numbers, sharing the file pointer;
  * _O_NOINHERIT ones stay behind (bug: the child crashed setting them up before its first thread was
  * a Windows thread) */
+/* ---- share modes of the CRT's opens (review K2.7): fopen/_open/_sopen/_fsopen and their wide forms go
+ * through CreateFile's share checks (src/share.cpp), in msvcrt and the UCRT alike; fopen shares read and
+ * write (_SH_DENYNO), fopen_s denies writing (_SH_SECURE), _O_TEMPORARY opens with DELETE access. A
+ * sharing violation is EACCES. ---- */
+typedef void *(__cdecl *fopen_t)(const char *, const char *);
+typedef void *(__cdecl *wfopen_t)(const wchar_t *, const wchar_t *);
+typedef void *(__cdecl *fsopen_t)(const char *, const char *, int);
+typedef void *(__cdecl *wfsopen_t)(const wchar_t *, const wchar_t *, int);
+typedef int (__cdecl *fopen_s_t)(void **, const char *, const char *);
+typedef int (__cdecl *fclose_t)(void *);
+typedef int (__cdecl *open_t)(const char *, int, ...);
+typedef int (__cdecl *wopen_t)(const wchar_t *, int, ...);
+typedef int (__cdecl *sopen_t)(const char *, int, int, ...);
+typedef int (__cdecl *wsopen_t)(const wchar_t *, int, int, ...);
+typedef int (__cdecl *sopen_s_t)(int *, const char *, int, int, int);
+typedef int (__cdecl *wsopen_s_t)(int *, const wchar_t *, int, int, int);
+typedef int (__cdecl *close_t)(int);
+typedef int *(__cdecl *errno_t_)(void);
+/* what a plain CreateFile of the file gets: 0 or the error */
+static DWORD cf(const char *path, DWORD access, DWORD share)
+{
+    HANDLE h = CreateFileA(path, access, share, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return GetLastError();
+    CloseHandle(h);
+    return 0;
+}
+static int share_child(const char *path)   /* another process: a write open that shares everything */
+{
+    return (int)cf(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+}
+static void test_crt_share_one(void *(*get)(const char *), const char *name, const char *self)
+{
+    fopen_t fopen_ = get("fopen"); wfopen_t wfopen_ = get("_wfopen"); fsopen_t fsopen_ = get("_fsopen"); wfsopen_t wfsopen_ = get("_wfsopen");
+    fopen_s_t fopen_s_ = get("fopen_s"); fclose_t fclose_ = get("fclose"); open_t open_ = get("_open"); wopen_t wopen_ = get("_wopen");
+    sopen_t sopen_ = get("_sopen"); wsopen_t wsopen_ = get("_wsopen"); sopen_s_t sopen_s_ = get("_sopen_s"); wsopen_s_t wsopen_s_ = get("_wsopen_s");
+    close_t close_ = get("_close"); errno_t_ err = get("_errno");
+    if (!fopen_ || !wfopen_ || !fsopen_ || !wfsopen_ || !fopen_s_ || !fclose_ || !open_ || !wopen_ || !sopen_ || !wsopen_ || !sopen_s_ || !wsopen_s_ || !close_ || !err) return;
+    const char *p = "crtshare.txt"; const wchar_t *wp = L"crtshare.txt";
+    const DWORD RW = FILE_SHARE_READ | FILE_SHARE_WRITE, ALL = RW | FILE_SHARE_DELETE, SV = ERROR_SHARING_VIOLATION;
+    void *f, *g; int fd, fd2;
+    DeleteFileA(p);
+    printf("crt share: %s\n", name);
+
+    /* fopen shares read and write (not delete); its open blocks one that shares nothing */
+    f = fopen_(p, "w");
+    CHECK(f != NULL);
+    CHECK(cf(p, GENERIC_READ, 0) == SV);                 /* the other open must share fopen's write access */
+    CHECK(cf(p, GENERIC_READ, RW) == 0);
+    CHECK(cf(p, DELETE, ALL) == SV);                      /* fopen does not share delete */
+    g = fopen_(p, "r");                                   /* two fopens share */
+    CHECK(g != NULL);
+    if (g) fclose_(g);
+    if (f) fclose_(f);
+    CHECK(cf(p, GENERIC_READ, 0) == 0);                   /* closed: nothing left */
+
+    /* the reverse: a CreateFile that shares nothing makes every CRT open fail with EACCES */
+    {
+        HANDLE h = CreateFileA(p, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(h != INVALID_HANDLE_VALUE);
+        *err() = 0; CHECK(fopen_(p, "r") == NULL && *err() == EACCES);
+        *err() = 0; CHECK(wfopen_(wp, L"r") == NULL && *err() == EACCES);
+        *err() = 0; CHECK(open_(p, _O_RDONLY) == -1 && *err() == EACCES);
+        *err() = 0; CHECK(wopen_(wp, _O_RDONLY) == -1 && *err() == EACCES);
+        fd = 99; CHECK(sopen_s_(&fd, p, _O_RDONLY, _SH_DENYNO, 0) == EACCES && fd == -1);
+        fd = 99; CHECK(wsopen_s_(&fd, wp, _O_RDONLY, _SH_DENYNO, 0) == EACCES && fd == -1);
+        CloseHandle(h);
+    }
+
+    /* _sopen's share flags */
+    fd = sopen_(p, _O_RDONLY, _SH_DENYWR);
+    CHECK(fd >= 0);
+    CHECK(cf(p, GENERIC_READ, ALL) == 0);                 /* reading is shared */
+    CHECK(cf(p, GENERIC_WRITE, ALL) == SV);               /* writing is denied */
+    *err() = 0; CHECK(fopen_(p, "r+") == NULL && *err() == EACCES);
+    g = fopen_(p, "r"); CHECK(g != NULL); if (g) fclose_(g);
+    *err() = 0; CHECK(sopen_(p, _O_RDONLY, _SH_DENYRD) == -1 && *err() == EACCES);   /* it reads: a DENYRD open conflicts */
+    close_(fd);
+    fd = wsopen_(wp, _O_RDWR, _SH_DENYRD);
+    CHECK(fd >= 0);
+    CHECK(cf(p, GENERIC_READ, ALL) == SV && cf(p, GENERIC_WRITE, ALL) == 0);
+    close_(fd);
+    fd = sopen_(p, _O_RDWR, _SH_DENYRW);
+    CHECK(fd >= 0);
+    CHECK(cf(p, GENERIC_READ, ALL) == SV && cf(p, GENERIC_WRITE, ALL) == SV && cf(p, FILE_READ_ATTRIBUTES, 0) == 0);   /* no data access: unchecked */
+    *err() = 0; CHECK(open_(p, _O_RDONLY) == -1 && *err() == EACCES);
+    close_(fd);
+    fd = 99; CHECK(sopen_s_(&fd, p, _O_RDONLY, 0x77, 0) == EINVAL && fd == -1);   /* not a share flag */
+
+    /* _fsopen / _wfsopen; fopen_s denies writing for a read open and everything for a write open (_SH_SECURE) */
+    f = fsopen_(p, "r", _SH_DENYRW);
+    CHECK(f != NULL && cf(p, GENERIC_READ, ALL) == SV);
+    if (f) fclose_(f);
+    f = wfsopen_(wp, L"r", _SH_DENYNO);
+    CHECK(f != NULL && cf(p, GENERIC_WRITE, ALL) == 0);
+    if (f) fclose_(f);
+    f = NULL; CHECK(fopen_s_(&f, p, "r") == 0 && f);
+    CHECK(cf(p, GENERIC_READ, ALL) == 0 && cf(p, GENERIC_WRITE, ALL) == SV);
+    if (f) fclose_(f);
+    f = NULL; CHECK(fopen_s_(&f, p, "a") == 0 && f);
+    CHECK(cf(p, GENERIC_READ, ALL) == SV);
+    if (f) fclose_(f);
+
+    /* another process sees the CRT's share mode */
+    f = fsopen_(p, "r", _SH_DENYWR);
+    CHECK(f != NULL);
+    CHECK(_spawnl(_P_WAIT, self, self, "sharechild", p, NULL) == (intptr_t)SV);
+    if (f) fclose_(f);
+    CHECK(_spawnl(_P_WAIT, self, self, "sharechild", p, NULL) == 0);
+
+    /* _O_TEMPORARY: DELETE access and FILE_SHARE_DELETE; the file goes with the last handle */
+    DeleteFileA(p);
+    fd = open_(p, _O_CREAT | _O_RDWR | _O_TEMPORARY, _S_IREAD | _S_IWRITE);
+    CHECK(fd >= 0);
+    CHECK(cf(p, GENERIC_READ, RW) == SV);                 /* must share the temporary open's delete access */
+    HANDLE h = CreateFileA(p, GENERIC_READ, ALL, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    fd2 = sopen_(p, _O_RDONLY, _SH_DENYNO);              /* a CRT open without FILE_SHARE_DELETE: violation */
+    CHECK(fd2 == -1 && *err() == EACCES);
+    close_(fd);
+    CloseHandle(h);
+    CHECK(GetFileAttributesA(p) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND);
+    DeleteFileA(p);
+}
+static void *msvcrt_get(const char *n) { return crt(n); }
+static void test_crt_share(const char *self)
+{
+    test_crt_share_one(msvcrt_get, "msvcrt", self);
+    test_crt_share_one(ucrt, "ucrtbase", self);
+}
 static void test_inherit(const char *self)
 {
     char num[16];
@@ -2409,6 +2538,7 @@ int main(int argc, char **argv)
         int r = _write(atoi(argv[2]), "Success", 7);
         return r == 7 ? 0 : errno;
     }
+    if (argc == 3 && !strcmp(argv[1], "sharechild")) return share_child(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "lockorder")) return lockorder_child();
     if (argc == 2 && !strcmp(argv[1], "tz")) return test_tz_child();
     if (argc == 2 && !strcmp(argv[1], "ftimedst")) return test_ftime_dst_child();
@@ -2694,6 +2824,7 @@ int main(int argc, char **argv)
     test_c99();
     test_textmode();
     test_inherit(argv[0]);
+    test_crt_share(argv[0]);
     test_io_review(argv[0]);
     test_crt_data();
     test_mbcs();
