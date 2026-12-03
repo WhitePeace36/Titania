@@ -1088,7 +1088,7 @@ struct RegisteredTask final : tt::Com<RegisteredTask, IDispatch> {
         if (HRESULT hr = load(&t)) return hr;
         node_unref(t);
         if (HRESULT hr = may_change(path())) return hr;
-        TaskState s = load_state(path()); s.sd = u8(sddl); save_state(path(), s);
+        { StateLock lk; TaskState s = load_state(path()); s.sd = u8(sddl); save_state(path(), s); }
         return S_OK;
     }
     virtual HRESULT WINAPI Stop(LONG flags)
@@ -1220,7 +1220,7 @@ struct TaskFolder final : tt::Com<TaskFolder, IDispatch> {
         }
         if (dir) return ERR_PATH_NOT_FOUND;
         Node *t;   /* H5: a file of the store that is no valid task (or a symlink) is none */
-        if (HRESULT hr = load_task(h, &t)) return hr == ERR_FILE_NOT_FOUND ? hr : (HRESULT)0x80041321;   /* SCHED_E_INVALID_TASK_HASH: "corrupt" */
+        if (HRESULT hr = load_task(h, &t)) return hr == ERR_FILE_NOT_FOUND ? hr : SCHED_E_INVALID_TASK_HASH;   /* changed elsewhere or corrupt (Windows) */
         node_unref(t);
         *out = new RegisteredTask(p);
         return S_OK;
@@ -1435,11 +1435,15 @@ HRESULT ts::register_task(const std::string &base, const std::string &name, Node
     if (logon) set_text(pr, "LogonType", LOGON_NAMES[logon]);
     if (flags & DISABLE) set_text(task, "Settings/Enabled", "false");
     if (!save_task(h, task)) return TS_HR_WIN32(5);
-    TaskState st = exists ? load_state(tp) : TaskState{};
-    if (!sd.empty()) st.sd = sd;
-    st.elevated = rights == 2;   /* H2: only a task an administrator registered may run elevated */
-    st.registered = time(nullptr);
-    save_state(tp, st);
+    {
+        StateLock lk;
+        TaskState cur = load_state(tp), st = exists ? cur : TaskState{};
+        st.hash = cur.hash; st.hash_prev.clear();   /* (save_task recorded it; a new task's state starts afresh here) */
+        if (!sd.empty()) st.sd = sd;
+        st.elevated = rights == 2;   /* H2: only a task an administrator registered may run elevated */
+        st.registered = time(nullptr);
+        save_state(tp, st);
+    }
     update_armed();
     bool reg = false;
     if (Node *tr = find(task, "Triggers")) for (Node *k : tr->kids) if (trigger_type(k) == TT_REGISTRATION && !(flags & IGNORE_REGISTRATION_TRIGGERS)) {

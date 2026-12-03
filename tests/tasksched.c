@@ -26,6 +26,7 @@ static int fails;
 #define SCHED_E_MALFORMEDXML 0x8004131A
 #endif
 #define SCHED_E_TASK_DISABLED_ 0x80041326
+#define SCHED_E_INVALID_TASK_HASH_ 0x80041321
 #define SCHED_E_START_ON_DEMAND_ 0x80041328
 #define SCHED_E_ALREADY_RUNNING_ 0x8004131F
 #define W32(e) HRESULT_FROM_WIN32(e)
@@ -1101,6 +1102,26 @@ static void test_hostile_store(void)
     if (t) { HR(IRegisteredTask_Run(t, vnull, &rt), S_OK); if (rt) IRunningTask_Release(rt); IRegisteredTask_Release(t); }
     CHECK(wait_file(m, 10000, got, sizeof got) && strstr(got, "fine"));
     del(L"\\Fine");
+    /* 155 follow-up: a task file changed outside the scheduler (its hash is not the one recorded when it was
+     * registered) is SCHED_E_INVALID_TASK_HASH, as on Windows, and does not run; registering it again repairs it */
+    marker(L"tampered.txt", m); DeleteFileW(m);
+    t = reg(L"\\Tampered", task_xml(L"", L"", m, 0, L"tampered"), TASK_CREATE_OR_UPDATE, S_OK);
+    if (t) IRegisteredTask_Release(t);
+    GetWindowsDirectoryW(f, MAX_PATH); wcscat(f, TASKS_DIR L"\\Tampered");
+    HANDLE th = CreateFileW(f, FILE_APPEND_DATA, 0, NULL, OPEN_EXISTING, 0, NULL);
+    DWORD wr; CHECK(th != INVALID_HANDLE_VALUE && WriteFile(th, " \0", 2, &wr, NULL)); CloseHandle(th);
+    IRegisteredTask *tt = NULL; p = B(L"\\Tampered");
+    HR(ITaskFolder_GetTask(root, p, &tt), SCHED_E_INVALID_TASK_HASH_); SysFreeString(p);
+    if (tt) IRegisteredTask_Release(tt);
+    CHECK(run_io(L"schtasks /Run /TN Tampered", NULL, got, sizeof got) != 0);
+    Sleep(500);
+    CHECK(GetFileAttributesW(m) == INVALID_FILE_ATTRIBUTES);
+    t = reg(L"\\Tampered", task_xml(L"", L"", m, 0, L"tampered"), TASK_CREATE_OR_UPDATE, S_OK);
+    if (t) IRegisteredTask_Release(t);
+    p = B(L"\\Tampered"); tt = NULL;
+    HR(ITaskFolder_GetTask(root, p, &tt), S_OK); SysFreeString(p);
+    if (tt) IRegisteredTask_Release(tt);
+    del(L"\\Tampered");
 }
 
 /* M1: the process-start hook starts the scheduler without a thread in the program (Toolhelp sees one thread here) */

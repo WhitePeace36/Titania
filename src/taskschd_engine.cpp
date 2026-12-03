@@ -254,9 +254,7 @@ bool start_action(Inst *in)
 }
 void finish(Inst *in)
 {
-    TaskState s = load_state(in->path);
-    s.result = in->result;
-    save_state(in->path, s);
+    { StateLock lk; TaskState s = load_state(in->path); s.result = in->result; save_state(in->path, s); }
     unlink((state_dir("run") + "/" + in->guid).c_str());
     close_handle(in->proc);
     node_unref(in->task);
@@ -299,10 +297,13 @@ HRESULT start_task(const std::string &path, const std::vector<std::string> &args
     int64_t lim = 72 * 3600;
     if (has(t, "Settings/ExecutionTimeLimit") && !parse_duration(text(t, "Settings/ExecutionTimeLimit"), &lim)) lim = 72 * 3600;
     in->limit = lim;   /* PT0S: no limit */
-    TaskState s = load_state(path);
-    in->admin = s.elevated;
-    s.last_run = in->start; s.result = SCHED_S_TASK_RUNNING;
-    save_state(path, s);
+    {
+        StateLock lk;
+        TaskState s = load_state(path);
+        in->admin = s.elevated;
+        s.last_run = in->start; s.result = SCHED_S_TASK_RUNNING;
+        save_state(path, s);
+    }
     running.push_back(in);
     if (guid_out) *guid_out = in->guid;
     if (!start_action(in)) finish(in);

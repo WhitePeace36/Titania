@@ -24,6 +24,7 @@
 #define SCHED_E_MALFORMEDXML         ((HRESULT)0x8004131A)
 #define SCHED_E_TASK_DISABLED        ((HRESULT)0x80041326)
 #define SCHED_E_START_ON_DEMAND      ((HRESULT)0x80041328)
+#define SCHED_E_INVALID_TASK_HASH    ((HRESULT)0x80041321)   /* the task's file changed outside the Task Scheduler */
 #define TS_HR_WIN32(e)               ((HRESULT)(0x80070000u | (DWORD)(e)))
 
 namespace ts {
@@ -93,8 +94,12 @@ bool save_task(const std::string &host, Node *task);
 void list_dir(const std::string &host, std::vector<std::string> *dirs, std::vector<std::string> *files);
 
 /* elevated: registered by a full administrator (H2), the only kind of task that may run with the elevated token;
- * registered: when (StartWhenAvailable makes up a run missed since then) */
-struct TaskState { time_t last_run = 0; HRESULT result = SCHED_S_TASK_HAS_NOT_RUN; LONG missed = 0; std::string sd; bool elevated = false; time_t registered = 0; };
+ * registered: when (StartWhenAvailable makes up a run missed since then); hash: of the task's file as the scheduler
+ * wrote it (empty: a task registered before hashes were kept, taken as it is) */
+struct TaskState { time_t last_run = 0; HRESULT result = SCHED_S_TASK_HAS_NOT_RUN; LONG missed = 0; std::string sd; bool elevated = false; time_t registered = 0; std::string hash, hash_prev; };
+/* held around every read-modify-write of a task's state (the service, the API and the engine: one lock file, flock,
+ * across processes and threads; never nested): no lost update (review 168 L4) */
+struct StateLock { int fd; StateLock(); ~StateLock(); StateLock(const StateLock &) = delete; StateLock &operator=(const StateLock &) = delete; };
 TaskState load_state(const std::string &task_path);
 void save_state(const std::string &task_path, const TaskState &s);
 void drop_state(const std::string &task_path);

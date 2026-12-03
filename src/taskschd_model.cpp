@@ -11,6 +11,8 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/file.h>
+#include <errno.h>
 #include <time.h>
 #include <unistd.h>
 #include <algorithm>
@@ -737,6 +739,24 @@ static bool write_atomic(const std::string &path, const void *data, size_t n)
 }
 /* a task file of the store: its tree once it is a valid task (H5: a file dropped by hand without the task namespace or
  * with bad values never runs); a bad file is logged once per process */
+/* a hash of a task file: FNV-1a 64 over its bytes and its length (tamper detection as Windows' SHA-256 task hash; the
+ * state file holding it is the user's as well, so this is Windows' behaviour, not a boundary) */
+static std::string hash_bytes(const std::vector<uint8_t> &b)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (uint8_t c : b) { h ^= c; h *= 0x100000001b3ull; }
+    char out[40];
+    snprintf(out, sizeof out, "%016llx-%zx", (unsigned long long)h, b.size());
+    return out;
+}
+/* the task path ("\A\B") of a file of the store */
+static std::string task_path_of(const std::string &host)
+{
+    std::string root = tasks_dir(), p = host.compare(0, root.size(), root) ? host : host.substr(root.size());
+    for (char &c : p) if (c == '/') c = '\\';
+    if (p.empty() || p[0] != '\\') p = "\\" + p;
+    return p;
+}
 HRESULT load_task(const std::string &host, Node **out)
 {
     std::vector<uint8_t> b;
@@ -744,6 +764,13 @@ HRESULT load_task(const std::string &host, Node **out)
     if (lstat(host.c_str(), &st)) return TS_HR_WIN32(2);
     HRESULT hr = !S_ISREG(st.st_mode) || (size_t)st.st_size > MAX_TASK_FILE ? SCHED_E_MALFORMEDXML : S_OK;
     if (!hr && !read_all(host, &b)) return TS_HR_WIN32(2);
+    /* as Windows: a task whose file was changed outside the scheduler (its hash is not the one recorded when it was
+     * registered or changed) is refused, SCHED_E_INVALID_TASK_HASH, and never runs (nor elevated) */
+    if (!hr) {
+        TaskState st = load_state(task_path_of(host));
+        std::string have = hash_bytes(b);
+        if (!st.hash.empty() && st.hash != have && st.hash_prev != have) hr = SCHED_E_INVALID_TASK_HASH;
+    }
     Node *root = hr ? nullptr : parse_doc(utf16_file_to_utf8(b));
     if (!hr && !root) hr = SCHED_E_MALFORMEDXML;
     if (!hr && (hr = check_task(root))) { node_unref(root); root = nullptr; }
@@ -770,7 +797,17 @@ bool save_task(const std::string &host, Node *task)
     std::vector<uint8_t> b = { 0xFF, 0xFE };
     for (size_t i = 0; i < n; i++) { b.push_back((uint8_t)(w[i] & 0xFF)); b.push_back((uint8_t)(w[i] >> 8)); }
     free(w);
-    return write_atomic(host, b.data(), b.size());
+    /* its hash (load_task refuses a file changed elsewhere), written first with the old one kept beside it: a crash or
+     * a reader between the two writes sees the old file still accepted, never a file without its hash (review 168 L4) */
+    std::string tp = task_path_of(host);
+    StateLock lk;
+    TaskState st = load_state(tp);
+    st.hash_prev = st.hash; st.hash = hash_bytes(b);
+    save_state(tp, st);
+    if (!write_atomic(host, b.data(), b.size())) { st.hash = st.hash_prev; st.hash_prev.clear(); save_state(tp, st); return false; }
+    st.hash_prev.clear();
+    save_state(tp, st);
+    return true;
 }
 void list_dir(const std::string &host, std::vector<std::string> *dirs, std::vector<std::string> *files)
 {
@@ -815,6 +852,8 @@ TaskState load_state(const std::string &path)
         else if (!l.compare(0, 3, "sd=")) s.sd = l.substr(3);
         else if (!l.compare(0, 9, "elevated=")) s.elevated = l[9] == '1';
         else if (!l.compare(0, 11, "registered=")) s.registered = (time_t)strtoll(l.c_str() + 11, nullptr, 10);
+        else if (!l.compare(0, 5, "hash=")) s.hash = l.substr(5);
+        else if (!l.compare(0, 9, "hashprev=")) s.hash_prev = l.substr(9);
     }
     fclose(f);
     return s;
@@ -824,9 +863,14 @@ void save_state(const std::string &path, const TaskState &s)
     char b[192];
     snprintf(b, sizeof b, "lastrun=%lld\nresult=%08x\nmissed=%ld\nelevated=%d\nregistered=%lld\n", (long long)s.last_run, (unsigned)s.result, (long)s.missed,
              s.elevated ? 1 : 0, (long long)s.registered);
-    std::string d = std::string(b) + "sd=" + s.sd + "\n";
+    std::string d = std::string(b) + "sd=" + s.sd + "\n" + (s.hash.empty() ? "" : "hash=" + s.hash + "\n") + (s.hash_prev.empty() ? "" : "hashprev=" + s.hash_prev + "\n");
     write_atomic(state_dir("state") + "/" + key(path), d.data(), d.size());
 }
+StateLock::StateLock() : fd(open((state_dir("state") + "/.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600))
+{
+    if (fd >= 0) while (flock(fd, LOCK_EX) && errno == EINTR) {}
+}
+StateLock::~StateLock() { if (fd >= 0) close(fd); }
 void drop_state(const std::string &path) { unlink((state_dir("state") + "/" + key(path)).c_str()); }
 std::string folder_sd(const std::string &path)
 {
