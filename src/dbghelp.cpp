@@ -817,19 +817,141 @@ void read_stack(thread_dump &t, ULONG64 sp, ULONG64 base)
 #endif
     else t.stack.clear();
 }
+struct module_dump { ULONG64 base; ULONG32 size, checksum, stamp; std::string name; std::vector<uint8_t> cv; };
+
+/* ---- another process (a debugger dumping its debuggee): everything through ReadProcessMemory, its threads by id */
+typedef BOOL (WINAPI *rpm_t)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
+bool rread(HANDLE p, ULONG64 a, void *buf, size_t n)
+{
+    SIZE_T got = 0;
+    return a && api<rpm_t>("kernel32", "ReadProcessMemory")(p, (const void *)(uintptr_t)a, buf, n, &got) && got == n;
+}
+/* its stack from sp up to the TEB's StackBase, at most 1 MiB; a partly unreadable range: what reads from sp on */
+void read_stack_remote(HANDLE p, thread_dump &t, ULONG64 sp, ULONG64 base)
+{
+    if (!sp || sp > base) return;
+    ULONG64 lo = sp & ~(ULONG64)15, len = base - lo;
+    if (len > (1u << 20)) len = 1u << 20;
+    t.stack_lo = lo;
+    t.stack.resize((size_t)len);
+    size_t ok = 0;
+    while (ok < len) {
+        size_t chunk = (size_t)std::min<ULONG64>(len - ok, 4096 - ((lo + ok) & 4095));
+        if (!rread(p, lo + ok, t.stack.data() + ok, chunk)) break;
+        ok += chunk;
+    }
+    t.stack.resize(ok);
+}
+void remote_threads(HANDLE p, DWORD pid, const MINIDUMP_EXCEPTION_INFORMATION_ *exc, const CONTEXT *exc_ctx, std::vector<thread_dump> &out)
+{
+    typedef HANDLE (WINAPI *ot_t)(DWORD, BOOL, DWORD);
+    typedef DWORD (WINAPI *sr_t)(HANDLE);
+    typedef BOOL (WINAPI *gtc_t)(HANDLE, CONTEXT *);
+    std::vector<tt_rthread_ent> ids;
+    for (uint32_t skip = 0; ids.size() < 4096;) {   /* its Windows threads, in pages */
+        tt_rthread_ent page[63]; uint32_t n = 63;
+        if (tt_hbroker_tthread((pid_t)pid, 0, TT_MT_LIST, skip, nullptr, 0, 0, nullptr, nullptr, page, &n) || !n) break;
+        ids.insert(ids.end(), page, page + n);
+        skip += n;
+        if (n < 63) break;
+    }
+    (void)p;
+    for (const tt_rthread_ent &e : ids) {
+        thread_dump t = {}; t.id = e.tid; t.teb = e.teb;
+        HANDLE h = api<ot_t>("kernel32", "OpenThread")(0x1FFFFF /* THREAD_ALL_ACCESS */, FALSE, e.tid);
+        if (!h) continue;
+        alignas(16) CONTEXT c = {};
+        c.ContextFlags = TT_64 ? 0x10000B : 0x1000B;
+        bool susp = api<sr_t>("kernel32", "SuspendThread")(h) != (DWORD)-1;
+        bool got = susp && api<gtc_t>("kernel32", "GetThreadContext")(h, &c);
+        if (susp) api<sr_t>("kernel32", "ResumeThread")(h);
+        tt_handle_close(h);
+        if (!got) continue;
+        t.ctx = c;
+        if (exc && exc->ThreadId == e.tid && exc_ctx) t.ctx = *exc_ctx;
+        ULONG_PTR stack_base = 0;
+        rread(p, t.teb + (TT_64 ? 8 : 4), &stack_base, sizeof stack_base);   /* NT_TIB.StackBase */
+#ifdef __x86_64__
+        read_stack_remote(p, t, t.ctx.Rsp, stack_base);
+#else
+        read_stack_remote(p, t, t.ctx.Esp, stack_base);
+#endif
+        out.push_back(std::move(t));
+    }
+}
+/* its modules from its PEB->Ldr list (the same layout: a process of this runtime's architecture) */
+void remote_modules(HANDLE p, std::vector<module_dump> &out)
+{
+    struct PBI { LONG ExitStatus; void *PebBaseAddress; ULONG_PTR AffinityMask; LONG BasePriority; ULONG_PTR UniqueProcessId, InheritedFromUniqueProcessId; } pbi = {};
+    typedef LONG (WINAPI *nqip_t)(HANDLE, int, void *, ULONG, ULONG *);
+    if (api<nqip_t>("ntdll", "NtQueryInformationProcess")(p, 0, &pbi, sizeof pbi, nullptr) || !pbi.PebBaseAddress) return;
+    ULONG_PTR ldr = 0;
+    if (!rread(p, (ULONG64)(uintptr_t)pbi.PebBaseAddress + PEB_Ldr, &ldr, sizeof ldr) || !ldr) return;
+    ULONG64 head = ldr + offsetof(PEB_LDR_DATA, InLoadOrderModuleList);
+    LIST_ENTRY le;
+    if (!rread(p, head, &le, sizeof le)) return;
+    for (ULONG64 cur = (ULONG64)(uintptr_t)le.Flink; cur && cur != head && out.size() < 4096;) {
+        LDR_DATA_TABLE_ENTRY e;
+        if (!rread(p, cur, &e, sizeof e)) break;
+        cur = (ULONG64)(uintptr_t)e.InLoadOrderLinks.Flink;
+        if (!e.DllBase) continue;
+        module_dump m = {}; m.base = (ULONG64)(uintptr_t)e.DllBase; m.size = e.SizeOfImage;
+        std::vector<WCHAR> name(e.FullDllName.Length / 2 + 1, 0);
+        if (e.FullDllName.Length && rread(p, (ULONG64)(uintptr_t)e.FullDllName.Buffer, name.data(), e.FullDllName.Length)) {
+            char *u = tt_w2u(name.data(), -1); if (u) { m.name = u; free(u); }
+        }
+        IMAGE_DOS_HEADER dos; IMAGE_NT_HEADERS nt;
+        if (rread(p, m.base, &dos, sizeof dos) && dos.e_magic == 0x5A4D && rread(p, m.base + (ULONG64)dos.e_lfanew, &nt, sizeof nt) && nt.Signature == 0x4550) {
+            m.checksum = nt.OptionalHeader.CheckSum; m.stamp = nt.FileHeader.TimeDateStamp;
+            if (!m.size) m.size = nt.OptionalHeader.SizeOfImage;
+            const IMAGE_DATA_DIRECTORY &d = nt.OptionalHeader.DataDirectory[6 /* DEBUG */];
+            IMAGE_DEBUG_DIRECTORY dd[16];
+            DWORD cnt = d.Size / sizeof *dd; if (cnt > 16) cnt = 16;
+            if (d.VirtualAddress && cnt && rread(p, m.base + d.VirtualAddress, dd, cnt * sizeof *dd))
+                for (DWORD k = 0; k < cnt; k++)
+                    if (dd[k].Type == 2 /* CODEVIEW */ && dd[k].AddressOfRawData && dd[k].SizeOfData < 4096) {
+                        m.cv.resize(dd[k].SizeOfData);
+                        if (!rread(p, m.base + dd[k].AddressOfRawData, m.cv.data(), m.cv.size())) m.cv.clear();
+                        break;
+                    }
+        }
+        out.push_back(std::move(m));
+    }
+}
 } // namespace
 
 static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, int type, MINIDUMP_EXCEPTION_INFORMATION_ *exc,
                                         MINIDUMP_USER_STREAM_INFORMATION_ *user, void *callback)
 {
     (void)type; (void)callback;
-    if (!is_self(process) || pid != (DWORD)getpid()) { tt_set_last_error(ERROR_NOT_SUPPORTED_); return FALSE; }   /* other processes: no remote reads */
     if (!file || file == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE_); return FALSE; }
+    DWORD hpid = api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetProcessId")(process);
+    if (!hpid || hpid != pid) { tt_set_last_error(hpid ? ERROR_INVALID_PARAMETER_ : ERROR_INVALID_HANDLE_); return FALSE; }   /* the handle and the id name one process */
+    bool remote = pid != (DWORD)getpid();
+    if (remote) {
+        extern int tt_process_is_32bit(HANDLE h);
+        if (tt_process_is_32bit(process) != (TT_64 ? 0 : 1)) { tt_set_last_error(ERROR_NOT_SUPPORTED_); return FALSE; }   /* the other architecture */
+    }
+    /* the exception: our pointers, or (ClientPointers) pointers in the dumped process */
+    EXCEPTION_RECORD exc_rec = {};
+    alignas(16) CONTEXT exc_ctx = {};
+    const EXCEPTION_RECORD *exc_recp = nullptr; const CONTEXT *exc_ctxp = nullptr;
+    if (exc && exc->ExceptionPointers) {
+        if (remote && exc->ClientPointers) {
+            EXCEPTION_POINTERS ep;
+            if (rread(process, (ULONG64)(uintptr_t)exc->ExceptionPointers, &ep, sizeof ep)) {
+                if (rread(process, (ULONG64)(uintptr_t)ep.ExceptionRecord, &exc_rec, sizeof exc_rec)) exc_recp = &exc_rec;
+                if (rread(process, (ULONG64)(uintptr_t)ep.ContextRecord, &exc_ctx, sizeof exc_ctx)) exc_ctxp = &exc_ctx;
+            }
+        } else { exc_recp = exc->ExceptionPointers->ExceptionRecord; exc_ctxp = exc->ExceptionPointers->ContextRecord; }
+    }
     typedef DWORD (WINAPI *gct_t)(void);
     DWORD self_tid = api<gct_t>("kernel32", "GetCurrentThreadId")();
     /* threads: this one from its own context (or the exception's), the others suspended briefly */
     std::vector<thread_dump> threads;
-    {
+    std::vector<module_dump> modules;
+    if (remote) { remote_threads(process, pid, exc, exc_ctxp, threads); remote_modules(process, modules); }
+    else {
         typedef HANDLE (WINAPI *snap_t)(DWORD, DWORD);
         struct THREADENTRY32_ { DWORD dwSize, cntUsage, th32ThreadID, th32OwnerProcessID; LONG tpBasePri, tpDeltaPri; DWORD dwFlags; };
         typedef BOOL (WINAPI *t32_t)(HANDLE, THREADENTRY32_ *);
@@ -855,7 +977,7 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
             t.teb = (ULONG64)tbi.TebBaseAddress;
             ULONG64 stack_base = t.teb ? *(ULONG_PTR *)((uint8_t *)tbi.TebBaseAddress + (TT_64 ? 8 : 4)) : 0;   /* NT_TIB.StackBase */
             if (id == self_tid) {
-                if (exc && exc->ThreadId == id && exc->ExceptionPointers && exc->ExceptionPointers->ContextRecord) t.ctx = *exc->ExceptionPointers->ContextRecord;
+                if (exc && exc->ThreadId == id && exc_ctxp) t.ctx = *exc_ctxp;
                 else {                                                  /* fxsave needs 16-byte alignment */
                     alignas(16) CONTEXT c = {};
                     c.ContextFlags = TT_64 ? 0x10000B : 0x1000B;
@@ -870,7 +992,7 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
                 t.ctx = c;
                 api<sr_t>("kernel32", "ResumeThread")(h);
                 if (!got) { tt_handle_close(h); continue; }
-                if (exc && exc->ThreadId == id && exc->ExceptionPointers && exc->ExceptionPointers->ContextRecord) t.ctx = *exc->ExceptionPointers->ContextRecord;
+                if (exc && exc->ThreadId == id && exc_ctxp) t.ctx = *exc_ctxp;
             }
             tt_handle_close(h);
 #ifdef __x86_64__
@@ -879,6 +1001,27 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
             read_stack(t, t.ctx.Esp, stack_base);
 #endif
             threads.push_back(std::move(t));
+        }
+        tt::ScopedLock l(tt_loader_lock);   /* FreeLibrary frees modules under it */
+        for (tt_module *m = tt_modules; m; m = m->next) {
+            if (!m->base) continue;
+            module_dump r = {};
+            r.base = (ULONG64)m->base; r.size = (ULONG32)m->size;
+            const IMAGE_NT_HEADERS *nt = nt_of(m->base);
+            if (nt) { r.checksum = nt->OptionalHeader.CheckSum; r.stamp = nt->FileHeader.TimeDateStamp; if (!r.size) r.size = nt->OptionalHeader.SizeOfImage; }
+            char *path = m->win_path ? tt_w2u(m->win_path, -1) : nullptr;
+            r.name = path ? path : m->name;
+            free(path);
+            DWORD dsz = 0;
+            const IMAGE_DEBUG_DIRECTORY *dd = m->builtin ? nullptr : (const IMAGE_DEBUG_DIRECTORY *)dir_data(m->base, 6 /* DEBUG */, &dsz);
+            for (DWORD k = 0; dd && k < dsz / sizeof *dd; k++)
+                if (dd[k].Type == 2 /* CODEVIEW */ && dd[k].AddressOfRawData && dd[k].SizeOfData < 4096 &&
+                    tt_mem_readable((uint8_t *)m->base + dd[k].AddressOfRawData, dd[k].SizeOfData)) {
+                    const uint8_t *cv = (uint8_t *)m->base + dd[k].AddressOfRawData;
+                    r.cv.assign(cv, cv + dd[k].SizeOfData);
+                    break;
+                }
+            modules.push_back(std::move(r));
         }
     }
     dump_writer w;
@@ -914,10 +1057,10 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
     }
     /* misc info */
     {
-        MD_MISC mi = { sizeof(MD_MISC), 1 | 2, (ULONG32)getpid(), 0, 0, 0 };
+        MD_MISC mi = { sizeof(MD_MISC), 1 | 2, (ULONG32)pid, 0, 0, 0 };
         FILETIME ct, et, kt, ut;
         typedef BOOL (WINAPI *gpt_t)(HANDLE, FILETIME *, FILETIME *, FILETIME *, FILETIME *);
-        if (api<gpt_t>("kernel32", "GetProcessTimes")((HANDLE)(LONG_PTR)-1, &ct, &et, &kt, &ut)) {
+        if (api<gpt_t>("kernel32", "GetProcessTimes")(remote ? process : (HANDLE)(LONG_PTR)-1, &ct, &et, &kt, &ut)) {
             ULONG64 c = ((ULONG64)ct.dwHighDateTime << 32 | ct.dwLowDateTime);
             mi.ProcessCreateTime = (ULONG32)(c / 10000000ull - 11644473600ull);
             mi.ProcessUserTime = (ULONG32)(((ULONG64)ut.dwHighDateTime << 32 | ut.dwLowDateTime) / 10000000ull);
@@ -928,29 +1071,14 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
     }
     /* modules, with CodeView records */
     {
-        std::vector<tt_module *> mods;
-        tt::ScopedLock l(tt_loader_lock);   /* FreeLibrary frees modules under it */
-        for (tt_module *m = tt_modules; m; m = m->next) if (m->base) mods.push_back(m);
-        std::vector<MD_MODULE> recs(mods.size());
-        for (size_t i = 0; i < mods.size(); i++) {
-            tt_module *m = mods[i];
+        std::vector<MD_MODULE> recs(modules.size());
+        for (size_t i = 0; i < modules.size(); i++) {
+            const module_dump &m = modules[i];
             MD_MODULE &r = recs[i];
             memset(&r, 0, sizeof r);
-            r.BaseOfImage = (ULONG64)m->base; r.SizeOfImage = (ULONG32)m->size;
-            const IMAGE_NT_HEADERS *nt = nt_of(m->base);
-            if (nt) { r.CheckSum = nt->OptionalHeader.CheckSum; r.TimeDateStamp = nt->FileHeader.TimeDateStamp; if (!r.SizeOfImage) r.SizeOfImage = nt->OptionalHeader.SizeOfImage; }
-            char *path = m->win_path ? tt_w2u(m->win_path, -1) : nullptr;
-            r.ModuleNameRva = w.add_string(path ? path : m->name);
-            free(path);
-            DWORD dsz = 0;
-            const IMAGE_DEBUG_DIRECTORY *dd = m->builtin ? nullptr : (const IMAGE_DEBUG_DIRECTORY *)dir_data(m->base, 6 /* DEBUG */, &dsz);
-            for (DWORD k = 0; dd && k < dsz / sizeof *dd; k++)
-                if (dd[k].Type == 2 /* CODEVIEW */ && dd[k].AddressOfRawData && dd[k].SizeOfData < 4096 &&
-                    tt_mem_readable((uint8_t *)m->base + dd[k].AddressOfRawData, dd[k].SizeOfData)) {
-                    r.CvRecord.Rva = w.add((uint8_t *)m->base + dd[k].AddressOfRawData, dd[k].SizeOfData);
-                    r.CvRecord.DataSize = dd[k].SizeOfData;
-                    break;
-                }
+            r.BaseOfImage = m.base; r.SizeOfImage = m.size; r.CheckSum = m.checksum; r.TimeDateStamp = m.stamp;
+            r.ModuleNameRva = w.add_string(m.name);
+            if (!m.cv.empty()) { r.CvRecord.Rva = w.add(m.cv.data(), m.cv.size()); r.CvRecord.DataSize = (ULONG32)m.cv.size(); }
         }
         ULONG32 count = (ULONG32)recs.size();
         ULONG32 rva = w.add(&count, 4);
@@ -986,14 +1114,14 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
     if (exc) {
         MD_EXC_STREAM es = {};
         es.ThreadId = exc->ThreadId;
-        if (exc->ExceptionPointers && exc->ExceptionPointers->ExceptionRecord) {
-            const EXCEPTION_RECORD *er = exc->ExceptionPointers->ExceptionRecord;
+        if (exc_recp) {
+            const EXCEPTION_RECORD *er = exc_recp;
             es.ExceptionRecord.ExceptionCode = er->ExceptionCode; es.ExceptionRecord.ExceptionFlags = er->ExceptionFlags;
             es.ExceptionRecord.ExceptionRecord = (ULONG64)(ULONG_PTR)er->ExceptionRecord; es.ExceptionRecord.ExceptionAddress = (ULONG64)(ULONG_PTR)er->ExceptionAddress;
             es.ExceptionRecord.NumberParameters = er->NumberParameters > 15 ? 15 : er->NumberParameters;
             for (ULONG32 i = 0; i < es.ExceptionRecord.NumberParameters; i++) es.ExceptionRecord.ExceptionInformation[i] = er->ExceptionInformation[i];
         }
-        if (!exc_ctx_rva && exc->ExceptionPointers && exc->ExceptionPointers->ContextRecord) exc_ctx_rva = w.add(exc->ExceptionPointers->ContextRecord, sizeof(CONTEXT));
+        if (!exc_ctx_rva && exc_ctxp) exc_ctx_rva = w.add(exc_ctxp, sizeof(CONTEXT));
         es.ThreadContext.Rva = exc_ctx_rva; es.ThreadContext.DataSize = exc_ctx_rva ? sizeof(CONTEXT) : 0;
         ULONG32 rva = w.add(&es, sizeof es);
         dirs.push_back({ 6 /* ExceptionStream */, { (ULONG32)sizeof es, rva } });
