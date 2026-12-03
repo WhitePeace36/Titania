@@ -193,6 +193,7 @@ int main(int argc, char **argv)
     ShowWindow(win, SW_SHOW);
     SetTimer(win, 1, 90000, NULL);
     swprintf(udf, MAX_PATH, L"%lswebview2-test-udf", tmp);
+    if (GetEnvironmentVariableW(L"TT_WEBVIEW2_UDF", udf, MAX_PATH) - 1 >= MAX_PATH - 1) swprintf(udf, MAX_PATH, L"%lswebview2-test-udf", tmp);   /* tests/webview2_sandbox.sh */
     QueryPerformanceCounter(&t0);
     hr = create(NULL, udf, NULL, &env_h);
     printf("CreateCoreWebView2EnvironmentWithOptions: 0x%08lx\n", hr);

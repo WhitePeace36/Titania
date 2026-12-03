@@ -725,6 +725,10 @@ wayland_tests() {  # compositor-label
         else skip "DirectDraw pixels on screen" "weston-screenshooter failed"; fi
         rm -rf "$sd"
     fi
+    wv2n="WebView2 with Chromium's sandbox (restricted tokens, initial thread token, ntdll patched in suspended targets, handle closer)"
+    if [ "$B" = build ] && [ -f "${TITANIA_TEST_WEBVIEW2_LOADER:-/nonexistent}" ] && [ -d "${TITANIA_TEST_WEBVIEW2_PREFIX:-/nonexistent}/drive_c/Program Files (x86)/Microsoft/EdgeWebView" ] && have_dll d3d11.dll; then
+        run "$wv2n" "WEBVIEW2 SANDBOX OK" sh ../../tests/webview2_sandbox.sh "$PWD/$B"
+    else skip "$wv2n" "needs Microsoft's runtime installed in TITANIA_TEST_WEBVIEW2_PREFIX, the SDK's WebView2Loader.dll in TITANIA_TEST_WEBVIEW2_LOADER and DXVK (x64)"; fi
     # the pixels themselves: a compositor screenshot (Weston started with --debug) while it runs
     if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null; then
         sd=$(mktemp -d)

@@ -160,11 +160,22 @@ What changed for them:
      | none | fails: `GPU process launch failed: error_code=49` (Chromium's sandbox), the controller is created, then its render process exits (`ProcessFailed` kind 1) after 0.3 s |
      | `--no-sandbox` without `TITANIA_UAC=1` (elevated host) | fails: the render process exits (kind 1) after 1.6 s |
      So cross-process `SetParent`/`SetWindowPos` (topic 104, 104b; `ERROR_INVALID_WINDOW_HANDLE` and
-     controller `0x80070578` in round 79) are no longer the blocker. Still open: Chromium's sandbox
-     (programs do not pass `--no-sandbox`), the elevated-host path, the nested embedding (the GPU
+     controller `0x80070578` in round 79) are no longer the blocker. Still open: the elevated-host path, the nested embedding (the GPU
      process's window inside the embedded browser window: the page's pixels are not verified) and
      DirectComposition (topic 107, not landed); visual hosting
      (`CreateCoreWebView2CompositionController`) needs DirectComposition (item 3).
+   - Chromium's sandbox (topic 145): works with the default sandbox, no `--no-sandbox`
+     (`tests/webview2_sandbox.sh`: controller, navigation and script result in under 1 s on Weston).
+     Fixed for it: token handles duplicated with their rights, `TokenIntegrityLevel`,
+     `CreateProcessAsUser` giving the child its token, `SetThreadToken` on a suspended child's
+     thread, `VirtualAllocEx`/`VirtualProtectEx`/`VirtualQueryEx`/`VirtualFreeEx` on the child (they
+     acted on the caller), `WriteProcessMemory` to read-only pages, `ProcessHandleTable`. Still not
+     enforced: the restricted token, integrity level, job and mitigation policies are recorded, not
+     Linux isolation; the targets are as able as any process of the user. The GPU process sometimes
+     stops at a CHECK (msedge.dll+0xc30f041) after `vkCreateDevice`: 4 runs in 10 with the sandbox,
+     1 in 10 without (3 Dec): not investigated. The 32-bit runtime's Nt exports are its own code,
+     mapped where the system puts it in each process: Chromium's interceptions of ntdll (the same
+     address in broker and target) would not hold for 32-bit WebView2 (not cached, not tried).
    - EdgeUpdate's service and scheduled tasks are registered but do not run (`Install task failed
      0x80040154`: no Task Scheduler COM; `Start service failed 0x80070435`): no automatic updates.
    - Smaller: `MoveFileEx(MOVEFILE_DELAY_UNTIL_REBOOT)` on a directory is `ERROR_ACCESS_DENIED`
