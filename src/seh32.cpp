@@ -250,8 +250,19 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
     unhandled(rec, ctx, region.count, region.blocked);
 }
 
+uintptr_t tt_raise_return_pc32;   /* src/loader.cpp: "leave; ret 16" in kernelbase's image, after "push ebp; mov ebp,esp" */
 extern "C" void __attribute__((noreturn)) tt_raise_exception_impl32(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx)
 {
+    /* raised from inside RaiseException, as on Windows, not from the caller: the context is at kernelbase's
+     * "leave; ret 16" in an ebp frame below the return address (bug: ExceptionAddress was the caller's; the .NET Framework's
+     * clr.dll takes a managed fault it re-raises for a fault of its own and fails fast, as on x64, topic 186) */
+    if (uintptr_t pc = __atomic_load_n(&tt_raise_return_pc32, __ATOMIC_ACQUIRE)) {
+        /* the saved ebp goes to the padding between tt_RaiseException's CONTEXT and its return address */
+        ctx->Eip = (DWORD)pc;
+        ctx->Esp -= 24;
+        *(DWORD *)(uintptr_t)ctx->Esp = ctx->Ebp;
+        ctx->Ebp = ctx->Esp;
+    }
     EXCEPTION_RECORD rec = {};
     rec.ExceptionCode = code;
     rec.ExceptionFlags = flags & EXCEPTION_NONCONTINUABLE;

@@ -10,7 +10,15 @@ static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 
 static BYTE *code_mem;
-struct info { DWORD code, nparams, addr_off, eip_off, mxcsr; ULONG_PTR p0, p1, addr; int skip, count; };
+/* RaiseException called from a function with an ebp frame: returns that ebp */
+__attribute__((noinline, optimize("no-omit-frame-pointer"))) static ULONG_PTR raise_in_frame(const ULONG_PTR *args)
+{
+    ULONG_PTR ebp;
+    __asm__ volatile("movl %%ebp, %0" : "=r"(ebp));
+    RaiseException(0xE0001234, 0, 3, args);
+    return ebp;
+}
+struct info { DWORD code, nparams, addr_off, eip_off, mxcsr; ULONG_PTR p0, p1, addr, ret, ebp, esp, prev_ebp; int skip, count; };
 struct frame { EXCEPTION_REGISTRATION_RECORD rec; struct info *info; };
 
 static EXCEPTION_DISPOSITION __cdecl handler(EXCEPTION_RECORD *rec, void *fr, CONTEXT *ctx, void *disp)
@@ -24,6 +32,10 @@ static EXCEPTION_DISPOSITION __cdecl handler(EXCEPTION_RECORD *rec, void *fr, CO
     i->eip_off = ctx->Eip - (DWORD)(ULONG_PTR)code_mem;
     i->mxcsr = ((XSAVE_FORMAT *)ctx->ExtendedRegisters)->MxCsr;
     i->addr = (ULONG_PTR)rec->ExceptionAddress;
+    if (rec->ExceptionCode == 0xE0001234) {   /* RaiseException: an ebp frame, as Windows' */
+        i->ebp = ctx->Ebp; i->esp = ctx->Esp;
+        i->ret = ((ULONG_PTR *)(ULONG_PTR)ctx->Ebp)[1]; i->prev_ebp = ((ULONG_PTR *)(ULONG_PTR)ctx->Ebp)[0];
+    }
     if (i->skip < 0) { ctx->Eip = *(DWORD *)(ULONG_PTR)ctx->Esp; ctx->Esp += 4; }   /* a call that faulted at its target: return */
     else ctx->Eip += i->skip;
     return ExceptionContinueExecution;
@@ -281,9 +293,23 @@ int main(int argc, char **argv)
         f.rec.Handler = (PEXCEPTION_ROUTINE)handler; f.info = &i;
         NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
         f.rec.Next = tib->ExceptionList; tib->ExceptionList = &f.rec;
-        RaiseException(0xE0001234, 0, 3, args);
+        ULONG_PTR caller_ebp = 0;
+        for (int k = 0; k < 3; k++) caller_ebp = raise_in_frame(args);   /* continued: back here, stack balanced */
         tib->ExceptionList = f.rec.Next;
-        CHECK(i.count == 1 && i.code == 0xE0001234 && i.nparams == 3 && i.p0 == 1 && i.p1 == 2);
+        CHECK(i.count == 3 && i.code == 0xE0001234 && i.nparams == 3 && i.p0 == 1 && i.p1 == 2);
+        /* raised from inside KERNELBASE as on Windows: ExceptionAddress and Eip there, in an ebp frame whose
+         * return address is the caller's, so ebp stack walks see the caller (bugs: walks skipped it; the caller's
+         * address: the caller's address; the .NET Framework's clr.dll took that
+         * for a fault of its own and failed fast) */
+        BYTE *kb = (BYTE *)GetModuleHandleA("kernelbase.dll"), *me = (BYTE *)GetModuleHandleA(NULL);
+        IMAGE_NT_HEADERS *kn = kb ? (IMAGE_NT_HEADERS *)(kb + ((IMAGE_DOS_HEADER *)kb)->e_lfanew) : NULL;
+        IMAGE_NT_HEADERS *mn = (IMAGE_NT_HEADERS *)(me + ((IMAGE_DOS_HEADER *)me)->e_lfanew);
+        printf("RaiseException: address %#lx (kernelbase %p) eip %#lx return %#lx\n", (unsigned long)i.addr, kb,
+               (unsigned long)(i.eip_off + (DWORD)(ULONG_PTR)code_mem), (unsigned long)i.ret);
+        CHECK(kn && i.addr >= (ULONG_PTR)kb && i.addr < (ULONG_PTR)kb + kn->OptionalHeader.SizeOfImage);
+        CHECK(i.eip_off + (DWORD)(ULONG_PTR)code_mem == (DWORD)i.addr);
+        CHECK(i.ret > (ULONG_PTR)me && i.ret < (ULONG_PTR)me + mn->OptionalHeader.SizeOfImage);
+        CHECK(i.ebp == i.esp && i.prev_ebp == caller_ebp);
     }
 
     {

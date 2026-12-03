@@ -978,6 +978,11 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     m->builtin_group = builtin_group(lname_noext);
     bool dir = has_export_dir(lname_noext) && lazy_dir_count < 3;
     m->size = dir ? (size_t)LAZY_END : 0x1000;
+#ifndef __x86_64__
+    /* x86: kernelbase's code page after the directory: where RaiseException raises from (src/seh32.cpp) */
+    bool raise_page32 = dir && !strcmp(lname_noext, "kernelbase");
+    if (raise_page32) m->size += 0x1000;
+#endif
 #ifdef __x86_64__
     /* ntdll's system call stubs after the thunks (syscall.cpp): built now, they are what Nt and Zw resolve to */
     extern bool tt_syscall_stubs_active(void); extern size_t tt_syscall_stub_span(void); extern void tt_syscall_write_stubs(uint8_t *at);
@@ -1047,6 +1052,29 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             }
 #endif
         }
+#ifndef __x86_64__
+        if (raise_page32) {
+            /* RaiseException's exceptions come from inside kernelbase on Windows (ExceptionAddress and the context's
+             * Eip), never from the caller: the .NET Framework's clr.dll takes an exception at an address of its own
+             * for a fault of the runtime and fails fast. "leave; ret 16" stands for the inside of RaiseException, with
+             * the caller's return address and its ebp pushed by an ebp frame as Windows': continuing the exception
+             * returns to the caller, and ebp stack walks see the caller (bug: they skipped it). */
+            uint8_t *at = m->base + LAZY_END;
+            mprotect(at, 0x1000, PROT_READ | PROT_WRITE);
+            memset(at, 0xCC, 0x1000);
+            static const uint8_t code[] = { 0x55, 0x89, 0xE5, 0xC9, 0xC2, 0x10, 0x00 };   /* push ebp; mov ebp,esp; leave; ret $16 */
+            memcpy(at, code, sizeof(code));
+            mprotect(at, 0x1000, PROT_READ | PROT_EXEC);
+            memcpy(sec[1].Name, ".text", 5);
+            sec[1].VirtualAddress = LAZY_END; sec[1].VirtualSize = 0x1000;
+            sec[1].Characteristics = 0x60000020;   /* code, execute, read */
+            nt->OptionalHeader.BaseOfCode = LAZY_END; nt->OptionalHeader.SizeOfCode = 0x1000;
+            nt->FileHeader.NumberOfSections = 2;
+            tt_memory_register(at, 0x1000, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base);
+            extern uintptr_t tt_raise_return_pc32;   /* src/seh32.cpp */
+            __atomic_store_n(&tt_raise_return_pc32, (uintptr_t)at + 3, __ATOMIC_RELEASE);
+        }
+#endif
         nt->OptionalHeader.NumberOfRvaAndSizes = 16;
         nt->OptionalHeader.DataDirectory[DIR_EXPORT].VirtualAddress = LAZY_DIR_AT;
         nt->OptionalHeader.DataDirectory[DIR_EXPORT].Size = LAZY_DIR_END - LAZY_DIR_AT;
