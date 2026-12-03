@@ -1337,6 +1337,8 @@ static void test_winevents_xproc(void)
     for (int i = 0; i < 20; i++) { HWND x = CreateWindowW(L"WevParent", L"x", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 10, 10, NULL, NULL, NULL, NULL); DestroyWindow(x); }
     CHECK(GetTickCount() - t0 < 2000);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+}
+
 /* ------------------------------------------------------------------ nested: a window of a third process (topic 107)
  * Process A (the test) hosts P; B's window E (green) is embedded in P, with B's own child H (yellow) inside
  * E; C's window W (magenta left half, cyan right half) is a child of H. A composes W too (its channel is
