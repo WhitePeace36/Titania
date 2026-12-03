@@ -37,6 +37,136 @@ __asm__(".text\n.globl rg_ctx_zero\nrg_ctx_zero:\n    or %rcx,%rax\n    or %rdx,
 __asm__(".text\n.globl _rg_ctx_zero\n_rg_ctx_zero:\n    or %ecx,%eax\n    or %edx,%eax\n    or %ebx,%eax\n    or %ebp,%eax\n"
         "    or %esi,%eax\n    or %edi,%eax\n    mov %eax,_rg_ctx_or\n    jmp *_rg_ctx_alt_p\n");
 #endif
+/* pectx: a thread stopped inside a call into Titania (a wait). pe_wait_call waits on its argument with a known
+ * nonvolatile register and records its stack pointer at the call: GetThreadContext must show the return point
+ * pe_wait_ret with that stack pointer and register (the program's last frame, not Titania's). */
+volatile ULONG_PTR pe_sp, pe_bx_after, pe_alt_bx, pe_alt_sp;
+volatile LONG pe_alt_ran, pe_in, pe_steps, pe_step_other;
+void *volatile pe_step_addr;
+void pe_wait_call(HANDLE h);
+void pe_wait_ret(void);
+void pe_alt_entry(void);
+static void pe_alt(void) { pe_alt_ran = 1; ExitThread(63); }
+void *volatile pe_alt_p = (void *)pe_alt;
+#ifdef _WIN64
+__asm__(".text\n.globl pe_wait_call\n.def pe_wait_call; .scl 2; .type 32; .endef\n.seh_proc pe_wait_call\npe_wait_call:\n"
+        "    pushq %rbx\n    .seh_pushreg %rbx\n    subq $32, %rsp\n    .seh_stackalloc 32\n    .seh_endprologue\n"
+        "    movabsq $0x1122334455667788, %rbx\n    movq %rsp, pe_sp(%rip)\n    movl $-1, %edx\n"
+        "    call *__imp_WaitForSingleObject(%rip)\n"
+        ".globl pe_wait_ret\npe_wait_ret:\n    nop\n    movq %rbx, pe_bx_after(%rip)\n"
+        "    addq $32, %rsp\n    popq %rbx\n    ret\n    .seh_endproc\n"
+        ".globl pe_alt_entry\npe_alt_entry:\n    movq %rbx, pe_alt_bx(%rip)\n    movq %rsp, pe_alt_sp(%rip)\n"
+        "    andq $-16, %rsp\n    subq $32, %rsp\n    call *pe_alt_p(%rip)\n    int3\n");
+#define PE_PC Rip
+#define PE_SP Rsp
+#define PE_BX Rbx
+#define PE_MAGIC 0x1122334455667788ull
+#else
+__asm__(".text\n.globl _pe_wait_call\n_pe_wait_call:\n"
+        "    pushl %ebx\n    movl 8(%esp), %eax\n    movl $0x11223344, %ebx\n    movl %esp, _pe_sp\n"
+        "    pushl $-1\n    pushl %eax\n    call *__imp__WaitForSingleObject@8\n"
+        ".globl _pe_wait_ret\n_pe_wait_ret:\n    nop\n    movl %ebx, _pe_bx_after\n    popl %ebx\n    ret\n"
+        ".globl _pe_alt_entry\n_pe_alt_entry:\n    movl %ebx, _pe_alt_bx\n    movl %esp, _pe_alt_sp\n"
+        "    andl $-16, %esp\n    call *_pe_alt_p\n    int3\n");
+#define PE_PC Eip
+#define PE_SP Esp
+#define PE_BX Ebx
+#define PE_MAGIC 0x11223344u
+#endif
+static DWORD WINAPI pe_waiter(void *h) { pe_in = 1; pe_wait_call(h); return 61; }
+static DWORD WINAPI pe_sleeper(void *p) { (void)p; volatile int local = 0; pe_sp = (ULONG_PTR)&local; pe_in = 1; Sleep(800); return 61 + local; }
+static DWORD WINAPI pe_spinner(void *p) { (void)p; pe_in = 1; while (!pe_alt_ran) pe_steps++; return 61; }
+static LONG WINAPI pe_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) return EXCEPTION_CONTINUE_SEARCH;
+    if (GetCurrentThreadId() != (DWORD)pe_step_other) return EXCEPTION_CONTINUE_SEARCH;
+    pe_steps++;
+    pe_step_addr = ep->ExceptionRecord->ExceptionAddress;
+    ep->ContextRecord->EFlags &= ~0x100u;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static BOOL pe_in_exe(ULONG_PTR pc)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    return VirtualQuery((void *)pc, &mbi, sizeof mbi) && mbi.AllocationBase == (void *)GetModuleHandleW(NULL);
+}
+#ifdef _WIN64
+/* the function of the exe that holds pc, by its unwind table */
+static ULONG_PTR pe_func(ULONG_PTR pc) { DWORD64 base = 0; RUNTIME_FUNCTION *f = RtlLookupFunctionEntry(pc, &base, NULL); return f ? (ULONG_PTR)(base + f->BeginAddress) : 0; }
+#endif
+/* pectx 6: a call into Titania that overwrites xmm6-15 in host code (the test hook op 50; x64: they are nonvolatile and
+ * GetThreadContext must show the program's values) and returns 64 bits (i386: edx:eax survives a Set). 7: a Set on an
+ * alertable wait, then one inside an APC that runs in it: both apply. 8: two threads pass two fibers between them while
+ * they are suspended over and over: a stop inside SwitchToFiber shows the host context (the walk ends there; the
+ * program's frame may be on the stack it leaves), so no Set is pending on a fiber's stack; sets: information only.
+ * 9: more Sets pending than records. */
+volatile ULONG_PTR pe_bx_outer;
+volatile ULONGLONG pe_res;
+volatile LONG pe_in2, pe_stop, pe_jobs, pe_migr;
+DWORD pe_tls;
+LONGLONG (WINAPI *volatile pe_region64_p)(int op, DWORD arg);
+__attribute__((aligned(16))) ULONGLONG pe_xmm_want[20], pe_xmm_got[20];
+void pe_xmm_call(void);
+void pe_xmm_ret(void);
+void pe_wait_call_ex(HANDLE h);
+void pe_wait_ret_ex(void);
+void pe_fsw(void *fiber);
+void pe_fsw_ret(void);
+#ifdef _WIN64
+__asm__(".text\n.globl pe_xmm_call\npe_xmm_call:\n    subq $200, %rsp\n"
+        "    movdqu %xmm6, 32(%rsp)\n    movdqu %xmm7, 48(%rsp)\n    movdqu %xmm8, 64(%rsp)\n    movdqu %xmm9, 80(%rsp)\n    movdqu %xmm10, 96(%rsp)\n    movdqu %xmm11, 112(%rsp)\n    movdqu %xmm12, 128(%rsp)\n    movdqu %xmm13, 144(%rsp)\n    movdqu %xmm14, 160(%rsp)\n    movdqu %xmm15, 176(%rsp)\n" "    movdqu pe_xmm_want+0(%rip), %xmm6\n    movdqu pe_xmm_want+16(%rip), %xmm7\n    movdqu pe_xmm_want+32(%rip), %xmm8\n    movdqu pe_xmm_want+48(%rip), %xmm9\n    movdqu pe_xmm_want+64(%rip), %xmm10\n    movdqu pe_xmm_want+80(%rip), %xmm11\n    movdqu pe_xmm_want+96(%rip), %xmm12\n    movdqu pe_xmm_want+112(%rip), %xmm13\n    movdqu pe_xmm_want+128(%rip), %xmm14\n    movdqu pe_xmm_want+144(%rip), %xmm15\n"
+        "    movl $50, %ecx\n    movl $800, %edx\n    call *pe_region64_p(%rip)\n"
+        ".globl pe_xmm_ret\npe_xmm_ret:\n    movq %rax, pe_res(%rip)\n"
+        "    movdqu %xmm6, pe_xmm_got+0(%rip)\n    movdqu %xmm7, pe_xmm_got+16(%rip)\n    movdqu %xmm8, pe_xmm_got+32(%rip)\n    movdqu %xmm9, pe_xmm_got+48(%rip)\n    movdqu %xmm10, pe_xmm_got+64(%rip)\n    movdqu %xmm11, pe_xmm_got+80(%rip)\n    movdqu %xmm12, pe_xmm_got+96(%rip)\n    movdqu %xmm13, pe_xmm_got+112(%rip)\n    movdqu %xmm14, pe_xmm_got+128(%rip)\n    movdqu %xmm15, pe_xmm_got+144(%rip)\n" "    movdqu 32(%rsp), %xmm6\n    movdqu 48(%rsp), %xmm7\n    movdqu 64(%rsp), %xmm8\n    movdqu 80(%rsp), %xmm9\n    movdqu 96(%rsp), %xmm10\n    movdqu 112(%rsp), %xmm11\n    movdqu 128(%rsp), %xmm12\n    movdqu 144(%rsp), %xmm13\n    movdqu 160(%rsp), %xmm14\n    movdqu 176(%rsp), %xmm15\n"
+        "    addq $200, %rsp\n    ret\n"
+        ".globl pe_wait_call_ex\npe_wait_call_ex:\n    pushq %rbx\n    subq $32, %rsp\n"
+        "    movabsq $0x1122334455667788, %rbx\n    movl $-1, %edx\n    movl $1, %r8d\n"
+        "    call *__imp_WaitForSingleObjectEx(%rip)\n"
+        ".globl pe_wait_ret_ex\npe_wait_ret_ex:\n    nop\n    movq %rbx, pe_bx_outer(%rip)\n    addq $32, %rsp\n    popq %rbx\n    ret\n"
+        ".globl pe_fsw\npe_fsw:\n    subq $40, %rsp\n    call *__imp_SwitchToFiber(%rip)\n"
+        ".globl pe_fsw_ret\npe_fsw_ret:\n    addq $40, %rsp\n    ret\n");
+#define PE_CX Rcx
+#else
+__asm__(".text\n.globl _pe_xmm_call\n_pe_xmm_call:\n    pushl $800\n    pushl $50\n    call *_pe_region64_p\n"
+        ".globl _pe_xmm_ret\n_pe_xmm_ret:\n    movl %eax, _pe_res\n    movl %edx, _pe_res+4\n    ret\n"
+        ".globl _pe_wait_call_ex\n_pe_wait_call_ex:\n    pushl %ebx\n    movl 8(%esp), %eax\n    movl $0x11223344, %ebx\n"
+        "    pushl $1\n    pushl $-1\n    pushl %eax\n    call *__imp__WaitForSingleObjectEx@12\n"
+        ".globl _pe_wait_ret_ex\n_pe_wait_ret_ex:\n    nop\n    movl %ebx, _pe_bx_outer\n    popl %ebx\n    ret\n"
+        ".globl _pe_fsw\n_pe_fsw:\n    pushl 4(%esp)\n    call *__imp__SwitchToFiber@4\n"
+        ".globl _pe_fsw_ret\n_pe_fsw_ret:\n    ret\n");
+#define PE_CX Ecx
+#endif
+static DWORD WINAPI pe_xmm_thread(void *p) { (void)p; pe_in = 1; pe_xmm_call(); return 61; }
+static DWORD WINAPI pe_waiter_ex(void *h) { pe_in = 1; pe_wait_call_ex(h); return 61; }
+static void WINAPI pe_apc(ULONG_PTR h) { pe_in2 = 1; pe_wait_call((HANDLE)h); }
+static void *pe_jobf[2];
+static volatile LONG pe_owner[2], pe_job_tid[2];
+static void WINAPI pe_job(void *p)
+{
+    int k = (int)(ULONG_PTR)p;
+    for (;;) {
+        LONG tid = (LONG)GetCurrentThreadId();
+        if (pe_job_tid[k] && pe_job_tid[k] != tid) InterlockedIncrement(&pe_migr);
+        pe_job_tid[k] = tid;
+        InterlockedIncrement(&pe_jobs);
+        pe_fsw(TlsGetValue(pe_tls));
+    }
+}
+static DWORD WINAPI pe_fib_thread(void *p)
+{
+    (void)p;
+    void *me = ConvertThreadToFiber(NULL);
+    if (!me) return 62;
+    TlsSetValue(pe_tls, me);
+    for (unsigned n = 0; !pe_stop; n++) {
+        int k = n & 1;
+        if (InterlockedCompareExchange(&pe_owner[k], 1, 0) != 0) continue;
+        SwitchToFiber(pe_jobf[k]);
+        InterlockedExchange(&pe_owner[k], 0);
+        if (!(n & 7)) Sleep(0);
+    }
+    return ConvertFiberToThread() ? 61 : 63;
+}
 static DWORD WINAPI rg_holder(void *p)
 {
     InterlockedIncrement(&rg_started);
@@ -281,6 +411,203 @@ static int child(int argc, wchar_t **argv)
         CreateThread(NULL, 0, fill_stderr, NULL, 0, NULL);
         Sleep(500);   /* the pipe (64 KiB) is full by now: further writes to stderr block */
         ExitProcess(11);
+    }
+    if (!wcscmp(mode, L"pectx") && argc > 3) {
+        /* a thread suspended inside a call into Titania. 0: WaitForSingleObject: Get shows the return point (pe_wait_ret,
+         * the stack pointer after the return, the nonvolatile register; x64: a stack RtlVirtualUnwind walks to its
+         * caller), a round trip changes nothing. 1: sent elsewhere with its own stack and a register: only when the call
+         * returns. 2: the trap flag set: one single step, after the first instruction behind the call (the nop). 3: in
+         * Sleep. 4: stopped in the program's own code: as it is. 5: set twice while the call goes on: the second Get
+         * shows the first Set, both apply. Exit code 0: as expected; 61/63: the thread's code (wrong); else a check. */
+        int v = _wtoi(argv[3]);
+        HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (v == 8) {
+            /* the walk's cut at SwitchToFiber (bug: a Set was pending on the fiber's stack, and a fiber that went on on
+             * another thread found none there: abort) */
+            pe_tls = TlsAlloc();
+            for (int k = 0; k < 2; k++) if (!(pe_jobf[k] = CreateFiber(0, pe_job, (void *)(ULONG_PTR)k))) return 90;
+            HANDLE th[2];
+            for (int k = 0; k < 2; k++) th[k] = CreateThread(NULL, 0, pe_fib_thread, NULL, 0, NULL);
+            while (pe_jobs < 100) Sleep(1);
+            int sets = 0;
+            for (int k = 0; k < 400; k++) {
+                HANDLE h = th[k & 1];
+                if (SuspendThread(h) != 0) return 91;
+                CONTEXT d; memset(&d, 0, sizeof d); d.ContextFlags = CONTEXT_FULL;
+                if (!GetThreadContext(h, &d)) return 92;
+                /* at the return of SwitchToFiber: a scratch register, so that the Set is pending there */
+                if (d.PE_PC == (ULONG_PTR)pe_fsw_ret) { d.PE_CX = 0x1234; if (!SetThreadContext(h, &d)) return 93; sets++; }
+                if (ResumeThread(h) != 1) return 94;
+                if (!(k & 3)) Sleep(1);
+            }
+            pe_stop = 1;
+            for (int k = 0; k < 2; k++) {
+                DWORD code = 0;
+                if (WaitForSingleObject(th[k], 5000) != WAIT_OBJECT_0 || !GetExitCodeThread(th[k], &code) || code != 61) return 95;
+            }
+            printf("jobs %ld migrations %ld sets %d\n", pe_jobs, pe_migr, sets);
+            return pe_migr ? 0 : 96;
+        }
+        if (v == 9) {
+            /* more Sets pending on returns to the program than records (16): the 17th fails at once (bug: it returned
+             * TRUE and was dropped at the resume); the 16 apply. Threads terminated with theirs pending free them. */
+            HANDLE th[17], ev9 = CreateEventW(NULL, TRUE, FALSE, NULL);
+            for (int round = 0; round < 2; round++) {
+                for (int k = 0; k < 17; k++) if (!(th[k] = CreateThread(NULL, 0, pe_waiter, round ? ev9 : ev, 0, NULL))) return 100;
+                Sleep(300);
+                for (int k = 0; k < 17; k++) {
+                    if (SuspendThread(th[k]) != 0) return 101;
+                    CONTEXT d; memset(&d, 0, sizeof d); d.ContextFlags = CONTEXT_FULL;
+                    if (!GetThreadContext(th[k], &d) || d.PE_PC != (ULONG_PTR)pe_wait_ret) return 102;
+                    d.PE_PC = (ULONG_PTR)pe_alt_entry;
+                    SetLastError(0);
+                    BOOL ok = SetThreadContext(th[k], &d);
+                    if (k < 16 && !ok) return 103;
+                    if (k == 16 && (ok || GetLastError() != ERROR_NO_SYSTEM_RESOURCES)) return 104;
+                }
+                for (int k = 0; k < 17; k++) if (ResumeThread(th[k]) != 1) return 105;
+                Sleep(100);   /* the 16 are armed */
+                if (round == 0) {
+                    SetEvent(ev);
+                    for (int k = 0; k < 17; k++) {
+                        DWORD code = 0;
+                        if (WaitForSingleObject(th[k], 5000) != WAIT_OBJECT_0 || !GetExitCodeThread(th[k], &code) || code != (k < 16 ? 63u : 61u)) return 106;
+                        CloseHandle(th[k]);
+                    }
+                    continue;
+                }
+                for (int k = 0; k < 16; k++) {
+                    if (!TerminateThread(th[k], 5) || WaitForSingleObject(th[k], 5000) != WAIT_OBJECT_0) return 107;
+                    CloseHandle(th[k]);
+                }
+                if (SuspendThread(th[16]) != 0) return 108;
+                CONTEXT d; memset(&d, 0, sizeof d); d.ContextFlags = CONTEXT_FULL;
+                if (!GetThreadContext(th[16], &d) || d.PE_PC != (ULONG_PTR)pe_wait_ret) return 109;
+                d.PE_PC = (ULONG_PTR)pe_alt_entry;
+                if (!SetThreadContext(th[16], &d)) return 110;   /* (the terminated threads' records are free again) */
+                if (ResumeThread(th[16]) != 1) return 111;
+                SetEvent(ev9);
+                DWORD code = 0;
+                if (WaitForSingleObject(th[16], 5000) != WAIT_OBJECT_0 || !GetExitCodeThread(th[16], &code) || code != 63) return 112;
+            }
+            return 0;
+        }
+        if (v == 6) {
+            pe_region64_p = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
+            if (!pe_region64_p || pe_region64_p(50, 0) != (LONGLONG)0x5A5A5A5A00000000ull) return 97;
+            for (int k = 0; k < 20; k++) pe_xmm_want[k] = 0x0101010101010101ull * (ULONGLONG)(k + 1);
+        }
+        HANDLE ev2 = CreateEventW(NULL, TRUE, FALSE, NULL);
+        LPTHREAD_START_ROUTINE fn = v == 3 ? pe_sleeper : v == 4 ? pe_spinner : v == 6 ? pe_xmm_thread : v == 7 ? pe_waiter_ex : pe_waiter;
+        HANDLE t = CreateThread(NULL, 0, fn, ev, 0, NULL);
+        while (!pe_in) Sleep(1);
+        Sleep(100);
+        if (SuspendThread(t) != 0) return 70;
+        CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL;
+        if (!GetThreadContext(t, &c)) return 71;
+        if (!pe_in_exe(c.PE_PC)) { printf("pc %p sp %p\n", (void *)c.PE_PC, (void *)c.PE_SP); return 72; }
+        if (v == 3) {
+#ifdef _WIN64
+            if (pe_func(c.Rip) != (ULONG_PTR)pe_sleeper) return 73;
+#endif
+            if (c.PE_SP > pe_sp || pe_sp - c.PE_SP > 256) return 74;
+            ResumeThread(t);
+            DWORD code = 0;
+            WaitForSingleObject(t, 5000); GetExitCodeThread(t, &code);
+            return code == 61 ? 0 : 75;
+        }
+        if (v == 4) {
+#ifdef _WIN64
+            if (pe_func(c.Rip) != (ULONG_PTR)pe_spinner) return 73;
+#endif
+            pe_alt_ran = 1;
+            ResumeThread(t);
+            DWORD code = 0;
+            WaitForSingleObject(t, 5000); GetExitCodeThread(t, &code);
+            return code == 61 ? 0 : 75;
+        }
+        if (v == 6) {
+            if (c.PE_PC != (ULONG_PTR)pe_xmm_ret) { printf("pc %p (want %p)\n", (void *)c.PE_PC, (void *)pe_xmm_ret); return 76; }
+#ifdef _WIN64
+            /* bug: xmm6-15 were what Titania's code left in them, and a Set wrote those into the program's */
+            for (int k = 0; k < 10; k++)
+                if (c.FltSave.XmmRegisters[6 + k].Low != pe_xmm_want[2 * k] || (ULONGLONG)c.FltSave.XmmRegisters[6 + k].High != pe_xmm_want[2 * k + 1]) {
+                    printf("xmm%d %llx:%llx\n", 6 + k, (ULONGLONG)c.FltSave.XmmRegisters[6 + k].High, c.FltSave.XmmRegisters[6 + k].Low);
+                    return 89;
+                }
+            c.FltSave.XmmRegisters[8].Low = 0x8888; c.FltSave.XmmRegisters[8].High = 0x9999;
+#endif
+            c.PE_CX = 0x1234;   /* (a scratch register: the Set is pending at the return) */
+            if (!SetThreadContext(t, &c) || ResumeThread(t) != 1) return 79;
+            DWORD code = 0;
+            if (WaitForSingleObject(t, 5000) != WAIT_OBJECT_0 || !GetExitCodeThread(t, &code) || code != 61) return 83;
+            /* bug (i386): edx was set to the 0 shown, the high half of a 64-bit result lost */
+            if (pe_res != (0x5A5A5A5A00000000ull | 800)) { printf("result %llx\n", pe_res); return 88; }
+#ifdef _WIN64
+            for (int k = 0; k < 20; k++)
+                if (pe_xmm_got[k] != (k == 4 ? 0x8888 : k == 5 ? 0x9999 : pe_xmm_want[k])) { printf("after: qword %d %llx\n", k, pe_xmm_got[k]); return 87; }
+#endif
+            return 0;
+        }
+        if (v == 7) {
+            /* bug: the Set inside the APC gave up the one pending on the outer wait */
+            if (c.PE_PC != (ULONG_PTR)pe_wait_ret_ex || c.PE_BX != (ULONG_PTR)PE_MAGIC) return 76;
+            c.PE_BX = 0x6666;
+            if (!SetThreadContext(t, &c) || ResumeThread(t) != 1) return 79;
+            if (!QueueUserAPC(pe_apc, t, (ULONG_PTR)ev2)) return 90;
+            while (!pe_in2) Sleep(1);
+            Sleep(100);
+            if (SuspendThread(t) != 0) return 70;
+            CONTEXT d; memset(&d, 0, sizeof d); d.ContextFlags = CONTEXT_FULL;
+            if (!GetThreadContext(t, &d)) return 71;
+            if (d.PE_PC != (ULONG_PTR)pe_wait_ret || d.PE_BX != (ULONG_PTR)PE_MAGIC) return 82;
+            d.PE_BX = 0x7777;
+            if (!SetThreadContext(t, &d) || ResumeThread(t) != 1) return 79;
+            Sleep(50);
+            SetEvent(ev2);
+            DWORD code = 0;
+            if (WaitForSingleObject(t, 5000) != WAIT_OBJECT_0 || !GetExitCodeThread(t, &code) || code != 61) return 83;
+            printf("inner %p outer %p\n", (void *)pe_bx_after, (void *)pe_bx_outer);
+            return pe_bx_after == 0x7777 && pe_bx_outer == 0x6666 ? 0 : 87;
+        }
+        if (c.PE_PC != (ULONG_PTR)pe_wait_ret || c.PE_SP != pe_sp || c.PE_BX != (ULONG_PTR)PE_MAGIC || (c.EFlags & 0x100)) {
+            printf("pc %p (want %p) sp %p (want %p) bx %p\n", (void *)c.PE_PC, (void *)pe_wait_ret, (void *)c.PE_SP, (void *)pe_sp, (void *)c.PE_BX);
+            return 76;
+        }
+#ifdef _WIN64
+        {   /* walkable: pe_wait_call's frame, then its caller */
+            CONTEXT u = c; DWORD64 base = 0, est = 0; void *hd = NULL;
+            RUNTIME_FUNCTION *f = RtlLookupFunctionEntry(u.Rip, &base, NULL);
+            if (!f || base + f->BeginAddress != (DWORD64)pe_wait_call) return 77;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, u.Rip, f, &u, &hd, &est, NULL);
+            if (pe_func(u.Rip) != (ULONG_PTR)pe_waiter || u.Rsp != pe_sp + 48) return 78;
+        }
+#endif
+        static ULONG_PTR alt_stack[1024];
+        ULONG_PTR alt_sp = (ULONG_PTR)&alt_stack[1000] & ~(ULONG_PTR)15;
+        if (v == 1) { c.PE_PC = (ULONG_PTR)pe_alt_entry; c.PE_SP = alt_sp; c.PE_BX = 0x5555; }
+        if (v == 2) { c.EFlags |= 0x100; pe_step_other = (LONG)GetThreadId(t); AddVectoredExceptionHandler(1, pe_veh); }
+        if (v == 5) c.PE_BX = 0x6666;
+        if (!SetThreadContext(t, &c)) return 79;
+        if (ResumeThread(t) != 1) return 80;
+        Sleep(100);
+        if (pe_alt_ran || pe_bx_after) return 81;   /* still in the wait: nothing applied yet */
+        if (v == 5) {
+            if (SuspendThread(t) != 0) return 70;
+            CONTEXT d; memset(&d, 0, sizeof d); d.ContextFlags = CONTEXT_FULL;
+            if (!GetThreadContext(t, &d)) return 71;
+            if (d.PE_PC != (ULONG_PTR)pe_wait_ret || d.PE_SP != pe_sp || d.PE_BX != 0x6666) return 82;
+            d.PE_BX = 0x7777;
+            if (!SetThreadContext(t, &d) || ResumeThread(t) != 1) return 79;
+        }
+        SetEvent(ev);
+        DWORD code = 0;
+        if (WaitForSingleObject(t, 5000) != WAIT_OBJECT_0 || !GetExitCodeThread(t, &code)) return 83;
+        if (v == 1) return code == 63 && pe_alt_ran && pe_alt_bx == 0x5555 && pe_alt_sp == alt_sp ? 0 : 84;
+        if (code != 61) return 85;
+        if (v == 2) { printf("steps %ld at %p (nop at %p)\n", pe_steps, pe_step_addr, (void *)pe_wait_ret); return pe_steps == 1 && pe_step_addr == (char *)pe_wait_ret + 1 ? 0 : 86; }
+        if (v == 5) return pe_bx_after == 0x7777 ? 0 : 87;
+        return pe_bx_after == (ULONG_PTR)PE_MAGIC ? 0 : 88;
     }
     if (!wcscmp(mode, L"rgnctx") && argc > 3) {
         /* a thread suspended inside a no-suspend region (1 s, longer than SuspendThread and GetThreadContext wait for
@@ -1103,6 +1430,18 @@ static void test_regions(void)
         if (code != want) printf("rgnctx %d child: code %lu, said: %s\n", v, code, o);
     }
     CHECK(p_region(43, 0) == 0);   /* the merge: one XMM register changed, the others keep their live values */
+}
+/* bug: a thread suspended inside a call into Titania (a wait) showed Titania's registers: stack walks of debuggers
+ * and crash reporters met host frames, a SetThreadContext that moved the stack pointer left it in a dead part of the
+ * host stack, and the trap flag trapped in host code ("fatal signal 5"). It shows the program's last frame and a
+ * Set applies on the return to the program (pectx in child()). */
+static void test_pe_frame_context(void)
+{
+    for (int v = 0; v < 10; v++) {
+        char o[512]; DWORD code = 0; WCHAR a[32]; swprintf(a, 32, L"pectx %d", v);
+        CHECK(run_child(a, o, sizeof o, &code) && code == 0);
+        if (code != 0) printf("pectx %d child: code %lu, said: %s\n", v, code, o);
+    }
 }
 #ifdef _WIN64
 #define SL_PCREG Rip
@@ -3558,6 +3897,7 @@ int wmain(int argc, wchar_t **argv)
     test_suspend_in_locks();
     test_suspend_edges();
     test_regions();
+    test_pe_frame_context();
     test_suspend_in_libc();
     test_suspend_return_rules();
     test_initial_context();
