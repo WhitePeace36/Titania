@@ -2095,7 +2095,13 @@ void gdi_window_destroyed(tt_window *w)
 {
     gdi_guard g;
     for (size_t i = 0; i < own_dcs.size(); i++) if (own_dcs[i].first == w->hwnd) { if (gdi_dc *dc = gdi_get_dc(own_dcs[i].second)) dc_free(dc); own_dcs.erase(own_dcs.begin() + (long)i); break; }
-    for (size_t i = 0; i < surfaces.size(); i++) if (surfaces[i].top == w->hwnd) { free(surfaces[i].bmp->mem); delete surfaces[i].bmp; surfaces.erase(surfaces.begin() + (long)i); break; }
+    for (size_t i = 0; i < surfaces.size(); i++) if (surfaces[i].top == w->hwnd) {
+        /* a DC another thread got before the window went (GetDCEx, not yet released) draws into nothing from now
+         * on (bug: it kept the freed surface; GetClipBox read it, tests/repaint.c's update race under make asan) */
+        for (gdi_obj *o : table)
+            if (o && o->type == G_DC && static_cast<gdi_dc *>(o)->surface == surfaces[i].bmp) static_cast<gdi_dc *>(o)->surface = default_bitmap;
+        free(surfaces[i].bmp->mem); delete surfaces[i].bmp; surfaces.erase(surfaces.begin() + (long)i); break;
+    }
 }
 /* point a window DC at the window's place in its toplevel's surface, clipped as Windows clips it:
  * inside the ancestors' client areas, without the children (DCX_CLIPCHILDREN) and the siblings above
