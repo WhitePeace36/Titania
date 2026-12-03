@@ -142,7 +142,7 @@ static void put_iface(Wr &w, tt::IUnknown *u, const GUID &iid)
     ObjRef ref;
     HRESULT hr = export_itf(u, iid, w.peer, &ref);
     if (hr < 0) { if (w.err >= 0) w.err = hr; w.v<uint8_t>(0); return; }
-    if (w.exported && ref.pid == (DWORD)getpid() && !(ref.flags & REF_NOREF)) w.exported->push_back(ref);
+    if (w.exported && ((ref.pid == (DWORD)getpid() && !(ref.flags & REF_NOREF)) || (ref.flags & REF_SENDER))) w.exported->push_back(ref);
     w.v<uint8_t>(1); w.v(ref);
 }
 static tt::IUnknown *get_iface(Rd &r, const GUID &iid)
@@ -151,7 +151,7 @@ static tt::IUnknown *get_iface(Rd &r, const GUID &iid)
     ObjRef ref = r.v<ObjRef>();
     if (r.err) return nullptr;
     void *out = nullptr;
-    HRESULT hr = import_itf(ref, iid, &out);
+    HRESULT hr = import_itf(ref, iid, &out, r.peer);
     if (hr < 0 && r.err >= 0) r.err = hr;
     return (tt::IUnknown *)out;
 }

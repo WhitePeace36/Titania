@@ -10,6 +10,7 @@
  *  - Objects: an exported object (an OID) keeps its interfaces (with their descriptions, orpc_types.cpp)
  *    and a reference count per client process. Each importing process holds one reference per object in
  *    its proxy manager (the proxy's identity); a reference that arrives while one is held is returned.
+ *    Marshal data always carries a reference, also a proxy's data going back to the object's process.
  *    A client that dies loses its references (the listener watches it with a pidfd).
  *  - Apartments: objects exported from a single-threaded apartment are called on its thread: the call is
  *    queued, the apartment's message-only window ("OleMainThreadWndClass") gets a message, and a thread
@@ -921,6 +922,8 @@ void exec_call(void *arg)
     }
     Wr &w = *j.out;
     w.peer = j.client;
+    std::vector<ObjRef> exported;
+    w.exported = &exported;
     if (r.err >= 0) {
         void *f = (*(void ***)j.x->itf)[j.idx];
         DWORD outer = tt_com_call_client;
@@ -946,7 +949,10 @@ void exec_call(void *arg)
             }
         }
         j.st = w.err;
+        /* a reply that failed part way is not sent: the references it took go again (review 149) */
+        if (j.st < 0) for (const ObjRef &ref : exported) unexport_ref(ref, j.client);
     } else j.st = r.err;
+    w.exported = nullptr;
     /* what the call received and what the callee returned belongs to the stub now */
     for (uint16_t i = 0; i < m.n; i++) {
         const Param &p = m.p[i];
@@ -1104,11 +1110,17 @@ HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef 
     DWORD pid; uint64_t oid;
     if (is_proxy(itf, &pid, &oid)) {   /* a proxy goes on as a reference to its object's own process */
         out->pid = pid; out->oid = oid;
-        if (pid == dest) { out->flags = REF_NOREF; return S_OK; }
+        /* the data carries a reference of its own, also when it goes back to the object's process (bug:
+         * none then; this proxy's release, sent on another connection, could reach the owner before the
+         * reply with the data did and disconnect the object: CO_E_OBJNOTCONNECTED on unmarshalling). That
+         * one counts for us (REF_SENDER): the owner reclaims it when we die, we release it when the data
+         * is not sent (review 149 F1: in the owner's own bucket nothing ever reclaimed it) */
+        bool back = pid == dest;
         Wr w; msg_start(w); Hdr h; Rd r;
-        HRESULT hr = rpc(pid, w, M_ADDREF, oid, iid, dest, 1, &h, &r, nullptr);
+        HRESULT hr = rpc(pid, w, M_ADDREF, oid, iid, back ? (DWORD)getpid() : dest, 1, &h, &r, nullptr);
         if (hr < 0) return hr;
-        if (!dest) out->flags = REF_UNCLAIMED;
+        if (back) out->flags = REF_SENDER;
+        else if (!dest) out->flags = REF_UNCLAIMED;
         return S_OK;
     }
     if (!ensure_server()) return E_OUTOFMEMORY;
@@ -1149,6 +1161,7 @@ HRESULT orpc::export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef 
 
 void orpc::unexport_ref(const ObjRef &ref, DWORD dest)
 {
+    if (ref.flags & REF_SENDER) { if (ref.pid != (DWORD)getpid()) oneway(ref.pid, M_RELEASE, ref.oid, (DWORD)getpid(), 1); return; }
     if (ref.pid != (DWORD)getpid() || (ref.flags & REF_NOREF)) return;
     pthread_mutex_lock(&exp_lock);
     Export *e = find_export_locked(ref.oid);
@@ -1159,7 +1172,7 @@ namespace {
 struct OwnQi { tt::IUnknown *u; GUID iid; void **out; HRESULT hr; };
 void own_qi(void *a) { OwnQi &q = *(OwnQi *)a; q.hr = q.u->QueryInterface(q.iid, q.out); }
 }
-HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out)
+HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD from)
 {
     *out = nullptr;
     if (ref.pid == (DWORD)getpid()) {   /* our own object came back */
@@ -1175,7 +1188,8 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out)
         if (hr >= 0) hr = q.hr;
         pthread_mutex_lock(&exp_lock);
         if (!(ref.flags & (REF_NOREF | REF_TABLE)) && !e->disconnected) {
-            int32_t &r = refs_of(e, (ref.flags & REF_UNCLAIMED) ? 0 : (DWORD)getpid());
+            DWORD bucket = (ref.flags & REF_UNCLAIMED) ? 0 : (ref.flags & REF_SENDER) ? from : (DWORD)getpid();
+            int32_t &r = refs_of(e, bucket);
             if (r > 0) { r--; e->total--; }   /* the reference the data carried; the hold keeps total above 0 */
         }
         unhold_locked(e);
@@ -1194,9 +1208,9 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out)
         }
     }
     if (!m) return CO_E_OBJNOTCONNECTED_;
-    if (fresh && (ref.flags & (REF_UNCLAIMED | REF_TABLE))) {   /* marshal data's reference becomes ours (table data: a new one) */
+    if (fresh && (ref.flags & (REF_UNCLAIMED | REF_TABLE | REF_SENDER))) {   /* marshal data's reference becomes ours (table data, another process's: a new one) */
         Wr w; msg_start(w); Hdr h; Rd r;
-        HRESULT hr = (ref.flags & REF_TABLE) ? rpc(ref.pid, w, M_ADDREF, ref.oid, iid, (DWORD)getpid(), 1, &h, &r, nullptr)
+        HRESULT hr = (ref.flags & (REF_TABLE | REF_SENDER)) ? rpc(ref.pid, w, M_ADDREF, ref.oid, iid, (DWORD)getpid(), 1, &h, &r, nullptr)
                                              : rpc(ref.pid, w, M_CLAIM, ref.oid, iid, 0, 0, &h, &r, nullptr);
         if (hr < 0) {
             /* bug (review 103 F11): deleted even when another thread had found and AddRef'd it meanwhile */
@@ -1212,7 +1226,7 @@ HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out)
             else mgr_release(m);
             return hr;
         }
-    } else if (!fresh && !(ref.flags & (REF_NOREF | REF_TABLE)))   /* we hold one already: give the new one back */
+    } else if (!fresh && !(ref.flags & (REF_NOREF | REF_TABLE | REF_SENDER)))   /* we hold one already: give the new one back */
         oneway(ref.pid, M_RELEASE, ref.oid, (ref.flags & REF_UNCLAIMED) ? 0 : (DWORD)getpid(), 1);
     HRESULT hr = mgr_qi(m, iid, out);
     mgr_release(m);

@@ -63,7 +63,8 @@ struct Iface { GUID iid; uint32_t nmethods = 0; Method *m = nullptr; void **vtbl
 const Iface *lookup(const GUID &iid);
 
 /* ---- object references (src/orpc.cpp) ---- */
-enum : uint8_t { REF_NOREF = 1, REF_UNCLAIMED = 2, REF_TABLE = 4 /* table-marshalled data: each unmarshal adds a reference */ };
+enum : uint8_t { REF_NOREF = 1, REF_UNCLAIMED = 2, REF_TABLE = 4 /* table-marshalled data: each unmarshal adds a reference */,
+                 REF_SENDER = 8 /* a proxy's data back to its owner: the reference counts for the process that sent it */ };
 #pragma pack(push, 4)
 struct ObjRef { DWORD pid; uint64_t oid; GUID iid; uint32_t flags; };
 #pragma pack(pop)
@@ -75,7 +76,7 @@ struct Wr {
     DWORD peer = 0;            /* the process the stream goes to (object references count for it) */
     HRESULT err = S_OK;
     unsigned depth = 0;
-    std::vector<ObjRef> *exported = nullptr;   /* when set: references of this process's objects put in the stream */
+    std::vector<ObjRef> *exported = nullptr;   /* when set: references put in the stream that this process holds (its objects, REF_SENDER) */
     void put(const void *p, size_t n) { const uint8_t *c = (const uint8_t *)p; b.insert(b.end(), c, c + n); }
     template <class T> void v(T x) { put(&x, sizeof x); }
 };
@@ -98,8 +99,8 @@ uint32_t eval(const Corr &k, const Ctx &c);
 
 /* ---- object references (src/orpc.cpp) ---- */
 HRESULT export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef *out);   /* dest 0: a stream */
-HRESULT import_itf(const ObjRef &ref, const GUID &iid, void **out);
-void unexport_ref(const ObjRef &ref, DWORD dest);   /* undoes export_itf of our object for dest (a call that was never sent) */
+HRESULT import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD from = 0);   /* from: the process the data came from */
+void unexport_ref(const ObjRef &ref, DWORD dest);   /* undoes export_itf for dest (data that was never sent or used) */
 void drop_ref(const ObjRef &ref);           /* CoReleaseMarshalData of an exported reference */
 bool is_proxy(tt::IUnknown *u, DWORD *pid, uint64_t *oid);
 

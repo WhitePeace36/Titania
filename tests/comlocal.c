@@ -95,7 +95,7 @@ static DWORD main_tid;
 static LONG cb_calls, cb_wrong_thread;
 static HRESULT WINAPI cb_qi(ITestCallback *i, REFIID iid, void **out)
 {
-    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_ITestCallback)) { *out = i; return S_OK; }
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_ITestCallback)) { *out = i; i->lpVtbl->AddRef(i); return S_OK; }
     *out = NULL; return E_NOINTERFACE;
 }
 static ULONG WINAPI cb_addref(ITestCallback *i) { return 2; }
@@ -107,7 +107,21 @@ static HRESULT WINAPI cb_call(ITestCallback *i, LONG n, LONG *r)
     *r = n * 2;
     return S_OK;
 }
-static ITestCallbackVtbl cb_vtbl = { cb_qi, cb_addref, cb_release, cb_call };
+static LONG cb_refs;   /* references COM holds on callback */
+static ULONG WINAPI cbc_addref(ITestCallback *i) { return (ULONG)InterlockedIncrement(&cb_refs) + 1; }
+static ULONG WINAPI cbc_release(ITestCallback *i) { return (ULONG)InterlockedDecrement(&cb_refs) + 1; }
+static ITestCallbackVtbl cb_vtbl = { cb_qi, cbc_addref, cbc_release, cb_call };
+/* pumps this STA (COM releases its objects through posted messages) until *v == want, at most ms */
+static BOOL pump_until(volatile LONG *v, LONG want, DWORD ms)
+{
+    DWORD t0 = GetTickCount();
+    MSG msg;
+    while (*v != want && GetTickCount() - t0 < ms) {
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+        if (*v != want) MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT);
+    }
+    return *v == want;
+}
 static ITestCallback callback = { &cb_vtbl };
 
 /* a callback whose QueryInterface marshals another object for another process (review 103 F7: COM ran
@@ -456,6 +470,22 @@ int main(int argc, char **argv)
     V_VT(&in) = VT_UNKNOWN; V_UNKNOWN(&in) = (IUnknown *)&callback;   /* an interface in a variant comes back as our object */
     CHECK_HR(ITestAuto_Echo(a, in, &out), S_OK); CHECK(V_VT(&out) == VT_UNKNOWN && V_UNKNOWN(&out) == (IUnknown *)&callback);
     VariantClear(&out);
+    /* bug: the reference that came back carried no reference of its own; the server released its proxy
+     * before replying, on another connection, and that release could disconnect our object before the
+     * reply was unmarshalled (CO_E_OBJNOTCONNECTED, about 1 in 5 runs under load). The data keeps the
+     * object connected, as on Windows; repeated, the race was lost in most runs. */
+    int echo_bad = 0;
+    CHECK(pump_until(&cb_refs, 0, 5000));   /* the echo above released all it took (its release is posted) */
+    for (int k = 0; k < 200; k++) {
+        VariantInit(&out);
+        if (ITestAuto_Echo(a, in, &out) != S_OK || V_VT(&out) != VT_UNKNOWN || V_UNKNOWN(&out) != (IUnknown *)&callback) echo_bad++;
+        VariantClear(&out);
+    }
+    CHECK(echo_bad == 0);
+    if (echo_bad) printf("comlocal: %d of 200 echoes of our own object failed\n", echo_bad);
+    /* review 149 F1: the reference the data carried back went to a bucket nothing reclaimed; every one is gone */
+    CHECK(pump_until(&cb_refs, 0, 5000));
+    if (cb_refs) printf("comlocal: callback references %ld, want 0\n", cb_refs);
     SAFEARRAYBOUND b = { 4, 1 };
     SAFEARRAY *sa = SafeArrayCreate(VT_I4, 1, &b);
     LONG *data; SafeArrayAccessData(sa, (void **)&data); for (int k = 0; k < 4; k++) data[k] = k + 1; SafeArrayUnaccessData(sa);
@@ -723,6 +753,17 @@ int main(int argc, char **argv)
     if (s_a) ITestAuto_Release(s_a);
     if (s_b) ITestAuto_Release(s_b);
     CHECK(wait_exit((DWORD)pb, 10000));   /* CoReleaseServerProcess reached zero there */
+    /* review 149 F1: a proxy marshalled back to its own server for a call that then fails to marshal (a null
+     * [out] pointer) never goes out: the reference the data took goes again, and the server still ends */
+    ITestAuto *sf = NULL; LONG pf = 0;
+    CHECK_HR(CoCreateInstance(&CLSID_TestSingle, NULL, CLSCTX_LOCAL_SERVER, &IID_ITestAuto, (void **)&sf), S_OK);
+    if (sf) {
+        ITestAuto_get_Pid(sf, &pf);
+        VARIANT self; V_VT(&self) = VT_UNKNOWN; V_UNKNOWN(&self) = (IUnknown *)sf;
+        CHECK_HR(ITestAuto_Echo(sf, self, NULL), HRESULT_FROM_WIN32(RPC_X_NULL_REF_POINTER));
+        ITestAuto_Release(sf);
+        CHECK(pf && wait_exit((DWORD)pf, 10000));
+    }
 
     /* ---- an STA server ends its apartment while a call for it is queued ---- */
     /* bug (review 103 F3): CoUninitialize freed the object's stub under the dispatcher holding it */
