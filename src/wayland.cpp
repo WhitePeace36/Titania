@@ -87,6 +87,8 @@ struct tt_wl_window {
     bool configured, shown, fullscreen, maximized, activated, resizable, decorated;
     int pending_w, pending_h;
     bool pending_fs, pending_max, pending_act;
+    uint32_t fs_req = 0;      /* the last set_(un)fullscreen request (fs_seq), 0 none */
+    int64_t fs_req_ns = 0;    /* when it was sent (CLOCK_MONOTONIC) */
     struct gdi_buf { struct wl_buffer *b; uint32_t *px; int w, h; size_t size; bool busy, alpha; struct tt_wl_window *owner; } gdi[3];   /* GDI content (tt_wl_present_surface) */
     int gdi_last;           /* the buffer holding the latest frame, -1 none */
     uint32_t *pend;         /* a frame that came while the compositor held all three buffers: committed on the next release */
@@ -1303,6 +1305,7 @@ static const struct xdg_toplevel_listener toplevel_listener = { top_configure, t
  * hidden the window (new role objects) or destroyed it. Under the Wayland lock the event's
  * xdg_surface must still be the window's current one, with its surface, else the proxy is dead and
  * acking it or committing the surface is a protocol error or a crash. tt_wl_destroy clears them. */
+static uint32_t fs_settled(struct tt_wl_window *ww);
 static bool configure_current(struct tt_wl_window *ww, struct xdg_surface *x) { return ww->xdg == x && ww->surface; }
 static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
 {
@@ -1320,9 +1323,10 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
         tt_monitor *m = tt_wl_monitor(ww->win->fs_monitor);
         if (m->emu_w) { report_w = m->emu_w; report_h = m->emu_h; }   /* mode emulation: app keeps its mode */
     }
+    bool sized = compositor_sized;
     if (!compositor_sized && !ww->fullscreen && ww->pending_w > 0) {
         /* compositor suggested a size for a floating window (e.g. interactive resize) */
-        if (ww->resizable) { report_w = ww->pending_w; report_h = ww->pending_h; }
+        if (ww->resizable) { report_w = ww->pending_w; report_h = ww->pending_h; sized = true; }
         else { ww->surf_w = ww->app_w; ww->surf_h = ww->app_h; }
     }
     ww->app_w = report_w; ww->app_h = report_h;
@@ -1335,9 +1339,10 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     if (mapped_now) owner_mapped(ww);
     tt_window *w = ww->win;
     bool fs = ww->fullscreen, mx = ww->maximized, act = ww->activated;
+    uint32_t settled = fs_settled(ww);
     update_inhibit(ww);
     tt_wl_unlock();
-    if (w) tt_user_on_configure(w, report_w, report_h, fs, mx, act);
+    if (w) tt_user_on_configure(w, report_w, report_h, fs, mx, act, sized, settled);
 }
 static const struct xdg_surface_listener xdg_surface_listener = { xdg_configure };
 
@@ -1803,18 +1808,60 @@ void tt_wl_set_content_offset(struct tt_wl_window *ww, int x, int y)
     flush();
 }
 
-void tt_wl_set_fullscreen(struct tt_wl_window *ww, bool fs, int monitor)
+/* The compositor's answer to a set_(un)fullscreen request: a wl_display.sync sent after it is answered after the
+ * compositor handled the request, so a configure that arrives after its done (or 500 ms after the request, a
+ * compositor that never answers) is no longer one that predates the request, whatever its state: a compositor
+ * may refuse the request (a KWin window rule) and user32 must not wait for a state that never comes (review 138
+ * F2). Requests are numbered (fs_seq, under the Wayland lock); fs_done is the latest one answered (syncs are
+ * answered in order). */
+static uint32_t fs_seq, fs_done;
+static bool fs_refuse_test;   /* test hook: the compositor ignores set_(un)fullscreen */
+static void fs_sync_done(void *d, struct wl_callback *cb, uint32_t t)
 {
-    if (!ww) return;
+    (void)t;
+    wl_callback_destroy(cb);
+    __atomic_store_n(&fs_done, (uint32_t)(uintptr_t)d, __ATOMIC_RELEASE);
+}
+static const struct wl_callback_listener fs_sync_listener = { fs_sync_done };
+static int64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
+/* under the lock: the request a configure arriving now answers (the low 28 bits, never 0), 0 none or not yet */
+static uint32_t fs_settled(struct tt_wl_window *ww)
+{
+    if (!ww->fs_req) return 0;
+    bool done = (int32_t)(__atomic_load_n(&fs_done, __ATOMIC_ACQUIRE) - ww->fs_req) >= 0 || mono_ns() - ww->fs_req_ns > 500000000;
+    return done ? ww->fs_req & 0x0FFFFFFF : 0;
+}
+uint32_t tt_wl_set_fullscreen(struct tt_wl_window *ww, bool fs, int monitor)
+{
+    if (!ww) return 0;
     tt_wl_lock();
     ww->fullscreen = fs;
-    if (ww->top) {
+    if (ww->top && !fs_refuse_test) {
         if (fs) xdg_toplevel_set_fullscreen(ww->top, (struct wl_output *)tt_wl_monitor(monitor)->output);
         else xdg_toplevel_unset_fullscreen(ww->top);
     }
+    do fs_seq++; while (!(fs_seq & 0x0FFFFFFF));
+    ww->fs_req = fs_seq; ww->fs_req_ns = mono_ns();
+    if (wl.ok) wl_callback_add_listener(wl_display_sync(wl.display), &fs_sync_listener, (void *)(uintptr_t)fs_seq);
+    uint32_t r = fs_seq & 0x0FFFFFFF;
     update_inhibit(ww);
     tt_wl_unlock();
     flush();
+    return r;
+}
+void tt_wl_test_refuse_fullscreen(bool on) { tt_wl_lock(); fs_refuse_test = on; tt_wl_unlock(); }
+/* test hook: a configure from the compositor (flags as tt_user_on_configure's: 1 fullscreen, 2 maximized, 4 sized),
+ * sent only once the window's last fullscreen request is answered (false: not yet) */
+bool tt_wl_test_configure(struct tt_wl_window *ww, int w, int h, int flags)
+{
+    if (!ww) return false;
+    tt_wl_lock();
+    uint32_t settled = fs_settled(ww);
+    tt_window *win = ww->win;
+    tt_wl_unlock();
+    if (!settled || !win) return false;
+    tt_user_on_configure(win, w, h, flags & 1, flags & 2, true, flags & 4, settled);
+    return true;
 }
 void tt_wl_set_maximized(struct tt_wl_window *ww, bool m)
 {

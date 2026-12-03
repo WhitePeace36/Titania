@@ -14,7 +14,9 @@
   client size.
 - **Fullscreen** follows Windows' own heuristic. A borderless window that covers a monitor
   becomes `xdg_toplevel.set_fullscreen(output)`. DXGI/DXVK exclusive fullscreen ends up
-  here too.
+  here too. Configures in the other state that predate such a request are ignored until one
+  confirms it or the compositor has answered it (a `wl_display.sync` after the request, or
+  500 ms): a compositor that refuses it does not freeze later resizes.
 - **Display-mode emulation.** `ChangeDisplaySettings` never touches the real output (Wayland
   clients can't, and it is what makes Alt-Tab and multi-monitor painful on X11). The app
   sees its requested mode everywhere (`EnumDisplaySettings`, `GetMonitorInfo`,

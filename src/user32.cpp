@@ -1285,7 +1285,8 @@ static void sync_backend(tt_window *w)
         w->fullscreen = fs; w->fs_monitor = mon;
         update_client(w, true);
         tt_wl_set_decorated(w->wl, !fs && (w->style & WS_CAPTION) == WS_CAPTION);
-        tt_wl_set_fullscreen(w->wl, fs, mon);
+        w->fs_pending = true;
+        w->fs_req = tt_wl_set_fullscreen(w->wl, fs, mon);
     }
     RECT sr = surface_of(w);
     tt_wl_set_app_size(w->wl, sr.right - sr.left, sr.bottom - sr.top, (w->style & WS_THICKFRAME) || fs);
@@ -4065,6 +4066,8 @@ static WINAPI BOOL tt_TitaniaWlTestPointer(HWND h, int x, int y, UINT button, BO
     if (button == 1) { tt_wl_test_reenter(w->wl); return TRUE; }   /* the compositor's move or resize ends */
     if (button == 2 || button == 3) { tt_wl_test_resizing(w->wl, button == 2); return TRUE; }   /* a configure with / without the resizing state */
     if (button == 4) { tt_wl_test_rel_delay((unsigned)x); return TRUE; }   /* the event thread waits x ms before each relative motion */
+    if (button == 5) { tt_wl_test_refuse_fullscreen(x != 0); return TRUE; }   /* x: the compositor ignores (un)fullscreen requests */
+    if (button == 6) return tt_wl_test_configure(w->wl, x, y, (int)serial);   /* a configure x*y, flags serial; FALSE: request not yet answered */
     tt_user_on_pointer_motion(w, x, y);
     if (button) tt_wl_test_button(w->wl, button, down, serial);
     return TRUE;
@@ -4645,10 +4648,32 @@ static void handle_internal(MSG *m)
      * stale (bug: a full-screen popup's late configure gave the child the monitor's size) */
     if (!w || tt_is_child(w)) return;
     int cw = (int)(m->wParam & 0xFFFF), ch = (int)((m->wParam >> 16) & 0xFFFF);
-    int flags = (int)m->lParam;   /* fullscreen 1, maximized 2 */
-    bool fs = flags & 1, mx = flags & 2;
+    int flags = (int)(m->lParam & 0xF);   /* fullscreen 1, maximized 2, the compositor's size 4 */
+    uint32_t settled = (uint32_t)((ULONG_PTR)m->lParam >> 4) & 0x0FFFFFFF;   /* the fullscreen request answered when it came */
+    bool fs = flags & 1, mx = flags & 2, sized = flags & 4;
+    bool was_max = w->maximized;
     w->maximized = mx;
+    /* a floating window that stays floating: the configure only echoes the size Titania gave the backend when it
+     * was sent; applied later it undoes a newer SetWindowPos (bug: DirectDraw's restored window became 640x480 again) */
+    if (!fs && !mx && !sized && !was_max && !w->fullscreen) return;
     RECT sr = surface_of(w);   /* the configured size is the surface's: client area, menu bar and scroll bars */
+    /* Titania changed the window's fullscreen state (a window covering its monitor, or no longer): configures in the
+     * other state predate that request and must not resize the window, until one confirms it (bug: DirectDraw's
+     * exclusive window went back to its windowed size, its restored window to the monitor's; tests/ddraw.c). A
+     * fullscreen configure takes the monitor's size now: one queued before a display mode change has the old
+     * mode's (bug: the native size after SetDisplayMode). After the confirmation the compositor's own changes
+     * apply; so they do once the compositor has answered the request (a configure that came after its
+     * wl_display.sync, or 500 ms after it) in the other state: it refused the request (a KWin rule), and the
+     * user's maximize, resize or unfullscreen must not be dropped for good (review 138 F2). */
+    if (w->fs_pending) {
+        bool confirms = fs == w->fullscreen;
+        if (!confirms && settled != w->fs_req) return;
+        w->fs_pending = false;
+        /* the floating state confirmed: its size is only the echo of the size Titania had given the backend when the
+         * compositor answered, possibly the fullscreen mode's (bug: the restored window became 640x480 again) */
+        if (confirms && !fs) return;
+    }
+    if (w->fullscreen && fs) { RECT mr = monitor_rect(w->fs_monitor); cw = mr.right - mr.left; ch = mr.bottom - mr.top; }
     if (cw > 0 && ch > 0 && (cw != sr.right - sr.left || ch != sr.bottom - sr.top)) {
         RECT ins; frame_insets(w, &ins);
         if (fs || w->fullscreen) memset(&ins, 0, sizeof ins);
@@ -4662,10 +4687,11 @@ static void handle_internal(MSG *m)
     }
 }
 
-void tt_user_on_configure(tt_window *w, int width, int height, bool fullscreen, bool maximized, bool activated)
+void tt_user_on_configure(tt_window *w, int width, int height, bool fullscreen, bool maximized, bool activated, bool sized, uint32_t settled)
 {
     WPARAM wp = ((WPARAM)(width & 0xFFFF)) | ((WPARAM)(height & 0xFFFF) << 16);
-    queue_post(w->thread, w->hwnd, TT_WM_CONFIGURE, wp, (LPARAM)((fullscreen ? 1 : 0) | (maximized ? 2 : 0)));
+    ULONG_PTR lp = (fullscreen ? 1 : 0) | (maximized ? 2 : 0) | (sized ? 4 : 0) | ((ULONG_PTR)(settled & 0x0FFFFFFF) << 4);
+    queue_post(w->thread, w->hwnd, TT_WM_CONFIGURE, wp, (LPARAM)lp);
     (void)activated;
 }
 bool tt_post_native(HWND h, UINT msg, WPARAM wp, LPARAM lp)

@@ -51,6 +51,8 @@ typedef struct tt_window {
     HMENU menu;
     bool visible, destroyed, minimized, maximized, fullscreen, needs_paint, unicode, enabled, in_create;
     int fs_monitor;            /* monitor index when fullscreen */
+    bool fs_pending;           /* Titania asked the compositor for a (non-)fullscreen state no configure has confirmed */
+    uint32_t fs_req;           /* that request's number (tt_wl_set_fullscreen) */
     struct tt_wl_window *wl;   /* Wayland backend state (NULL for child/message-only windows) */
     struct tt_prop *props;     /* SetProp/GetProp list (see user32.cpp) */
     int64_t zorder;            /* sibling order, smaller = higher (GetWindow, tab order); see user32.cpp */
@@ -166,7 +168,9 @@ void  tt_wl_set_title(struct tt_wl_window *ww, const char *title);
 bool  tt_wl_request_attention(struct tt_wl_window *ww);   /* FlashWindow: xdg_activation without a serial; false: not possible */
 int   tt_wl_test_attention(struct tt_wl_window *ww, int what);
 void  tt_wl_set_app_size(struct tt_wl_window *ww, int w, int h, bool resizable);
-void  tt_wl_set_fullscreen(struct tt_wl_window *ww, bool fs, int monitor);
+uint32_t tt_wl_set_fullscreen(struct tt_wl_window *ww, bool fs, int monitor);   /* the request's number (28 bits, tt_user_on_configure) */
+void  tt_wl_test_refuse_fullscreen(bool on);   /* test hook: the compositor ignores set_(un)fullscreen */
+bool  tt_wl_test_configure(struct tt_wl_window *ww, int w, int h, int flags);   /* test hook: a compositor configure, once the fullscreen request is answered */
 void  tt_wl_set_maximized(struct tt_wl_window *ww, bool max);
 void  tt_wl_set_minimized(struct tt_wl_window *ww);
 void  tt_wl_set_decorated(struct tt_wl_window *ww, bool deco);
@@ -232,7 +236,9 @@ int   tt_wl_test_pace(struct tt_wl_window *ww, int op, int64_t *out, int max);  
 void  tt_wl_popup_update(struct tt_wl_window *ww);   /* the popup window moved or changed size */
 
 /* backend -> user32 events (called on the Wayland thread) */
-void tt_user_on_configure(tt_window *w, int width, int height, bool fullscreen, bool maximized, bool activated);
+/* sized: the size is the compositor's (maximized, fullscreen, an interactive resize), not the echo of Titania's own;
+ * settled: the fullscreen request (tt_wl_set_fullscreen) the compositor had answered when this arrived, 0 none */
+void tt_user_on_configure(tt_window *w, int width, int height, bool fullscreen, bool maximized, bool activated, bool sized, uint32_t settled);
 void tt_user_on_close(tt_window *w);
 void tt_user_on_focus(tt_window *w, bool focused);
 void tt_user_on_key(tt_window *w, uint32_t evdev, bool down, uint32_t keysym_lower, uint32_t utf32, bool repeat);

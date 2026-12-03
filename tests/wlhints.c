@@ -845,6 +845,36 @@ static void test_flash(void)
     pump_for(50);
 }
 
+/* A compositor that refuses a fullscreen request (a KWin window rule): Titania asked for fullscreen (a window
+ * covering its monitor) and no configure in that state comes. Once the compositor has answered the request (its
+ * wl_display.sync, or 500 ms), its configures apply again: the user's resize is honoured (bug, review 138 F2: every
+ * configure in the other state was dropped as stale for good, so maximize/resize/unfullscreen never applied). */
+static void test_fs_refused(void)
+{
+    BOOL (WINAPI *ptr)(HWND, int, int, UINT, BOOL, UINT) = (void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaWlTestPointer");
+    if (!ptr) return;
+    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    HWND f = CreateWindowExW(0, L"WlHints", L"fsrefused", WS_POPUP | WS_VISIBLE, 50, 50, 300, 200, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    pump_for(300);
+    if (!ptr(f, 1, 0, 5, FALSE, 0)) { DestroyWindow(f); return; }   /* no Wayland backend */
+    CHECK(SetWindowPos(f, NULL, 0, 0, sw, sh, SWP_NOZORDER));   /* fullscreen asked for; the compositor ignores it */
+    pump_for(200);
+    RECT r; GetWindowRect(f, &r);
+    CHECK(r.left == 0 && r.top == 0 && r.right == sw && r.bottom == sh);
+    BOOL sent = FALSE;   /* the user resizes the (floating) window: the compositor's sized floating configure */
+    for (int i = 0; i < 200 && !(sent = ptr(f, 400, 300, 6, FALSE, 4)); i++) pump_for(10);
+    CHECK(sent);
+    pump_for(100);
+    RECT c; GetClientRect(f, &c);
+    CHECK(c.right == 400 && c.bottom == 300);
+    ptr(f, 0, 0, 5, FALSE, 0);
+    DestroyWindow(f);
+    HWND nb = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"", WS_CHILD, 0, 0, 10, 10, win, NULL, NULL, NULL);
+    CHECK(!ptr(nb, 400, 300, 6, FALSE, 4));   /* a child: no backend, nothing sent */
+    DestroyWindow(nb);
+    pump_for(100);
+}
+
 int main(int argc, char **argv)
 {
     BOOL wayland = argc > 1 && !strcmp(argv[1], "wayland"), content = argc > 1 && !strcmp(argv[1], "content"), inhibit = argc > 1 && !strcmp(argv[1], "inhibit");
@@ -907,7 +937,7 @@ int main(int argc, char **argv)
         win = CreateWindowExW(0, L"WlHints", L"wlhints", WS_POPUP | WS_VISIBLE, 100, 100, 200, 150, NULL, NULL, wc.hInstance, NULL);
         pump_for(100);
         test_mousemove();
-        if (warps && warps(NULL, NULL) >= 0) { test_no_backend(); test_dead_pointer_window(); }
+        if (warps && warps(NULL, NULL) >= 0) { test_no_backend(); test_dead_pointer_window(); test_fs_refused(); }
     }
     DestroyWindow(win);
     if (fails) { printf("%d failures\n", fails); return 1; }
