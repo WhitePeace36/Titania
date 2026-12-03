@@ -52,7 +52,7 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | ntdll system calls (`Nt*` file, directory, registry, process, thread, memory classes); `SuspendThread`, `Get/SetThreadContext` | ✅ |
 | Direct system calls from game code and DRM (`syscall` with Windows numbers, ntdll stub bytes, WOW64 `fs:[0xC0]`; Linux 5.11+) | ✅ |
 | Security: tokens, SIDs, ACLs/aclapi, `AccessCheck`; CNG, CryptoAPI, crypt32 (system CA store), DPAPI | ✅ |
-| shlwapi `Path*`/`Str*`/`SH*`, rpcrt4 UUIDs, window stations/desktops | ✅ |
+| shlwapi `Path*`/`Str*`/`SH*`, rpcrt4 UUIDs, NDR engine (stubless proxies/stubs) and RPC over ncalrpc/ncacn_np, window stations/desktops | ✅ |
 | **GDI**: DCs, DIBs, blits/ROPs, shapes, regions, paths, mapping modes, alpha, FreeType text; window DCs presented through `wl_shm` | ✅ |
 | **OpenGL**: `opengl32.dll`/WGL on EGL, GL calls straight into the host driver (2974 functions, GL 4.6 compat/core, ES via WGL_EXT_create_context_es2_profile), pixel formats with MSAA/sRGB, swap control | ✅ |
 | user32 resources (strings, menus, accelerators), clipboard (Wayland `wl_data_device`), version resources, pdh counters | ✅ |

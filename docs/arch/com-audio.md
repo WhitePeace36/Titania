@@ -18,9 +18,19 @@ thread keeps one connection per server and the server one dispatcher thread per 
 is one write and one blocking read (about 3 us above a bare socket ping-pong for an MTA object; an STA
 object adds the hop to its thread). Interfaces are described by type trees from builtin descriptions
 (IClassFactory, IDispatch with by-reference arguments, enumerators, connection points, the shell
-interfaces), MIDL proxy/stub DLLs (their `/Oicf` format strings, not their code) or MSFT type
-libraries (oleautomation and dual interfaces). Client proxies are generic: every vtable slot is an asm
-thunk into one marshaller; stubs build an `ms_abi`/stdcall frame and call the object. STA objects are
+interfaces) or MSFT type libraries (oleautomation and dual interfaces); their client proxies are
+generic: every vtable slot is an asm thunk into one marshaller; stubs build an `ms_abi`/stdcall frame and
+call the object. Interfaces of MIDL proxy/stub DLLs use the DLL's own proxies and stubs, as Windows'
+standard marshaller does: the proxy (aggregated by the proxy manager) marshals NDR into an
+`IRpcChannelBuffer` whose `SendReceive` is one orpc call; the server passes the bytes to the stub's
+`Invoke`. Stubless methods run in the NDR engine (`src/ndr.cpp` types, `src/ndr_call.cpp`
+NdrClientCall2/3 and NdrStubCall2/3); every length, offset and correlation from the wire is checked,
+failures are `RPC_X_BAD_STUB_DATA`; a client never writes more into the caller's memory than the request
+described, and a refused message frees exactly what its unmarshalling made. A delegated base without a MIDL
+factory (IDispatch of a dual interface) is the proxy manager's own proxy for it: the DLL proxy's base slots
+forward there, the stub has no base stub. Plain RPC (`src/rpc_rt.cpp`): ncalrpc and ncacn_np endpoints are
+Unix sockets in `com/rpc/` (peers checked like the handle broker's), a per-prefix endpoint mapper
+(`ep-*` files), context handles per client association with rundown when its last connection closes. STA objects are
 called on their thread through the apartment's `OleMainThreadWndClass` window, and a thread waiting for
 its own call runs incoming ones (callbacks). Class objects registered for `CLSCTX_LOCAL_SERVER` are
 published as `com/class-{CLSID}.<pid>`; activation asks the latest publisher or starts `LocalServer32`

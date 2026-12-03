@@ -129,8 +129,11 @@ CoRegisterPSClsid. The wire marshallers in the Windows layouts: BSTR/VARIANT/LPS
 HWND/HMENU/HACCEL/HBRUSH/HDC/HICON, HGLOBAL, HBITMAP, HPALETTE, CLIPFORMAT and WdtpInterfacePointer.
 The runtime of MIDL proxy/stub DLLs: NdrDllGetClassObject (the PS factory buffer, CreateStub/
 CreateProxy, delegating stubs), NdrDllRegisterProxy/UnregisterProxy, NdrDllCanUnloadNow, CStdStubBuffer_*,
-IUnknown_*_Proxy, NdrOleAllocate/Free, RpcRaiseException. Not yet: the NDR format-string engine
-(NdrClientCall2/NdrStubCall2: stubless proxy methods raise RPC_S_CANNOT_SUPPORT), RPC servers and bindings.
+IUnknown_*_Proxy, NdrOleAllocate/Free, RpcRaiseException. The NDR format-string engine (NdrClientCall2/3,
+NdrStubCall2/3, NdrServerCall2/All: stubless proxies, interpreted stubs, every /Oicf type class) and plain
+RPC over ncalrpc/ncacn_np (RpcServer*, string bindings, a local endpoint mapper, context handles with
+rundown, impersonation). Not yet: the /Os per-type exports (NdrXxxMarshall/Unmarshall..., NdrProxyInitialize
+and friends), NdrMesType* encoding services, other protocol sequences, SEH around server routines.
 Fixed on the way: the marshal functions called Titania's own IStream implementation on application
 streams (the interface had internal linkage, so GCC devirtualised the calls; now `src/istream.h`).
 
@@ -147,10 +150,8 @@ between Proton's wined3d and its Wayland driver, and Titania composes GL/Vulkan 
    in 14.51.36231 x64 (counted from the DLL's export table, 2026-12-03); `titania --resolve`
    resolves none of them by itself. Open on Titania's side (msvcrt/UCRT): `_popen`/`_wpopen`, full
    `__unDName` (function symbols; type names are done), `__pioinfo`.
-2. **The NDR engine** (`NdrClientCall2`, `NdrStubCall2`, `NdrServerCall2`: stubless proxies and
-   interpreted stubs) and **RPC servers/bindings** (`RpcServerUseProtseqEp`, `RpcServerRegisterIf`,
-   `RpcBindingFromStringBinding`; ncalrpc on Unix sockets). Proxy DLL loading, stub buffers and the
-   wire marshallers are done.
+2. **NDR /Os exports** (`NdrXxxMarshall`/`Unmarshall`/`BufferSize`/`Free`, `NdrProxyInitialize`...,
+   for MIDL `/Os` stubs; the stubless engine and plain RPC are done) and `NdrMesType*`.
 3. **kernel32/kernelbase**: `VerFindFile*`, `EnumDynamicTimeZoneInformation` (LZ* and OpenFile: done); pseudo
    consoles (`CreatePseudoConsole`), console fonts.
 4. **setupapi beyond HID and displays**: audio endpoints (MMDevices as devnodes), installer functions
