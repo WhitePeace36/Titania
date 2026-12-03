@@ -573,9 +573,21 @@ static void test_frame_server_wic(void)
     /* positions are clamped to the clip */
     CHECKHR(IMFMediaEngineEx_SetCurrentTime(e, -5.0), S_OK);
     CHECK(IMFMediaEngineEx_GetCurrentTime(e) == 0.0);
+    for (k = 0; k < 250 && !(IMFMediaEngineEx_OnVideoStreamTick(e, &pts) == S_OK && pts < 1000000); k++) Sleep(20);
+    CHECK(k < 250 && pts < 1000000);   /* (its frame first: a second paused seek right behind one is a separate case) */
     /* play from 1.5: frames keep coming at their times until ENDED */
+    /* the frame at 1.5 is there before Play, and the count starts from it (bug, a flake: a fixed 300 ms for the paused
+     * seek, and a total that counted the frames before; when the seek had not finished, Play rendered none of the blue
+     * part) */
     CHECKHR(IMFMediaEngineEx_SetCurrentTime(e, 1.5), S_OK);
-    Sleep(300);
+    for (k = 0; k < 250 && !(IMFMediaEngineEx_OnVideoStreamTick(e, &pts) == S_OK && pts >= 13000000); k++) Sleep(20);
+    CHECK(k < 250 && pts >= 13000000 && pts <= 16000000);
+    ULONG frames_before = 0;
+    {
+        PROPVARIANT pv;
+        CHECKHR(IMFMediaEngineEx_GetStatistics(e, MF_MEDIA_ENGINE_STATISTIC_FRAMES_RENDERED, &pv), S_OK);
+        frames_before = pv.ulVal;
+    }
     nt_reset(&n);
     CHECKHR(IMFMediaEngineEx_Play(e), S_OK);
     CHECK(nt_wait(&n, MF_MEDIA_ENGINE_EVENT_PLAYING, 0, 5000) >= 0);
@@ -587,7 +599,8 @@ static void test_frame_server_wic(void)
     {
         PROPVARIANT pv;
         CHECKHR(IMFMediaEngineEx_GetStatistics(e, MF_MEDIA_ENGINE_STATISTIC_FRAMES_RENDERED, &pv), S_OK);
-        CHECK(pv.vt == VT_UI4 && pv.ulVal >= 3);
+        CHECK(pv.vt == VT_UI4 && pv.ulVal - frames_before >= 3);   /* 1.6 ... 1.9 at 10 fps: the frame sink drops none */
+        if (pv.ulVal - frames_before < 3) printf("  frames rendered %lu, %lu before Play\n", pv.ulVal, frames_before);
     }
     /* Play after the end starts over: the red part again */
     nt_reset(&n);
