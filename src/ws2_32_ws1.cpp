@@ -40,7 +40,53 @@ static WINAPI int tt_WSACancelBlockingCall(void)
     return 0;
 }
 static WINAPI BOOL tt_WSAIsBlocking(void) { return in_blocking; }
-static WINAPI int tt_WSApSetPostRoutine(void *routine) { (void)routine; return 0; }   /* WOW's message post hook: messages go to PostMessage */
+/* WSApSetPostRoutine: WOW's hook for the messages of WSAAsyncSelect and WSAAsyncGetXByY (Winsock's
+ * WPUPostMessage). With a routine set they go to it instead of PostMessage, in order, from a Winsock
+ * thread (the reactor and resolver threads run no Windows code); NULL goes back to PostMessage. */
+typedef BOOL (WINAPI *ws_post_fn)(HWND, UINT, WPARAM, LPARAM);
+namespace {
+struct post_item { ws_post_fn fn; HWND h; UINT msg; WPARAM wp; LPARAM lp; };
+ws_post_fn post_routine;   /* atomic */
+pthread_mutex_t post_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t post_cv = PTHREAD_COND_INITIALIZER;
+std::vector<post_item> post_queue;
+bool post_thread_up;
+}
+static WINAPI DWORD post_thread_main(void *)
+{
+    for (;;) {
+        pthread_mutex_lock(&post_lock);
+        while (post_queue.empty()) pthread_cond_wait(&post_cv, &post_lock);
+        post_item it = post_queue.front();
+        post_queue.erase(post_queue.begin());
+        pthread_mutex_unlock(&post_lock);
+        it.fn(it.h, it.msg, it.wp, it.lp);
+    }
+}
+bool tt_ws2::post_msg(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    ws_post_fn fn = __atomic_load_n(&post_routine, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!fn, 1)) return tt_post_native(h, msg, wp, lp);
+    tt::ScopedLock lk(post_lock);
+    post_queue.push_back({ fn, h, msg, wp, lp });
+    pthread_cond_signal(&post_cv);
+    return true;
+}
+static WINAPI int tt_WSApSetPostRoutine(void *routine)
+{
+    if (not_started()) return SOCKET_ERROR;
+    if (routine) {
+        tt::ScopedLock lk(post_lock);
+        if (!post_thread_up) {
+            HANDLE t = k32<HANDLE (WINAPI *)(void *, SIZE_T, void *, void *, DWORD, DWORD *)>("CreateThread")(nullptr, 64 << 10, (void *)post_thread_main, nullptr, 0, nullptr);
+            if (!t) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
+            k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(t);
+            post_thread_up = true;
+        }
+    }
+    __atomic_store_n(&post_routine, (ws_post_fn)routine, __ATOMIC_RELEASE);
+    return 0;
+}
 static WINAPI int tt_WEP(void) { return 0; }
 
 /* WSAHtonl & co. check the socket like Windows (its provider defines the byte order) */
@@ -580,6 +626,9 @@ static WINAPI int tt_WSCInstallNameSpace(WCHAR *ident, WCHAR *path, DWORD ns, DW
 static WINAPI int tt_WSCUnInstallNameSpace(WS_GUID *id) { if (!id) { set_wsa(WSAEFAULT); return SOCKET_ERROR; } return wsc_denied(nullptr); }
 static WINAPI int tt_WSCEnableNSProvider(WS_GUID *id, BOOL enable) { (void)enable; if (!id) { set_wsa(WSAEFAULT); return SOCKET_ERROR; } return wsc_denied(nullptr); }
 static WINAPI int tt_WSCWriteProviderOrder(DWORD *entries, DWORD n) { if (!entries || !n) return WSAEINVAL; return WSAEACCES; }
+static WINAPI int tt_WSCWriteNameSpaceOrder(WS_GUID *ids, DWORD n) { if (!ids || !n) return WSAEINVAL; return WSAEACCES; }
+static WINAPI int tt_WSCUpdateProvider(WS_GUID *id, const WCHAR *path, void *info, DWORD n, int *err)
+{ if (!id || !path || !info || !n) { if (err) *err = WSAEFAULT; return SOCKET_ERROR; } return wsc_denied(err); }
 static WINAPI int tt_WSCSetApplicationCategory(const WCHAR *path, DWORD pl, const WCHAR *extra, DWORD el, DWORD perm, DWORD *prev, int *err)
 { (void)pl; (void)extra; (void)el; (void)perm; if (prev) *prev = 0; if (!path) { if (err) *err = WSAEINVAL; return SOCKET_ERROR; } return wsc_denied(err); }
 /* no application has an LSP category: every program sees the base providers */
@@ -872,7 +921,7 @@ TT_EXPORTS("ws2_32", ws2_32_ws1, TT_X(WSALookupServiceBeginW), TT_X(WSALookupSer
     TT_X(WSAEnumProtocolsA), TT_X(WSADuplicateSocketA), TT_X(WSALookupServiceBeginA), TT_X(WSALookupServiceNextA), TT_X(WSAEnumNameSpaceProvidersA),
     TT_X(WSASetServiceA), TT_X(WSASendDisconnect), TT_X(WSARecvDisconnect), TT_X(WSAConnectByNameA), TT_X(WSAConnectByNameW),
     TT_X(WSCDeinstallProvider), TT_X(WSCInstallProvider), TT_X(WSCInstallProvider64_32), TT_X(WSCInstallNameSpace), TT_X(WSCUnInstallNameSpace),
-    TT_X(WSCEnableNSProvider), TT_X(WSCWriteProviderOrder), TT_X(WSCSetApplicationCategory), TT_X(WSCGetApplicationCategory),
+    TT_X(WSCEnableNSProvider), TT_X(WSCWriteProviderOrder), TT_X(WSCWriteNameSpaceOrder), TT_X(WSCUpdateProvider), TT_X(WSCSetApplicationCategory), TT_X(WSCGetApplicationCategory),
     TT_X(WSCEnumProtocols32), TT_X(WSCGetProviderInfo), TT_X(WSAInstallServiceClassW), TT_X(WSAInstallServiceClassA), TT_X(WSARemoveServiceClass),
     TT_X(WSAGetServiceClassNameByClassIdW), TT_X(WSAGetServiceClassNameByClassIdA), TT_X(WSAGetServiceClassInfoW), TT_X(WSAGetServiceClassInfoA),
     TT_X(WSAProviderConfigChange), TT_X(WPUCompleteOverlappedRequest), TT_X(WSAGetQOSByName), TT_X(WSAJoinLeaf))

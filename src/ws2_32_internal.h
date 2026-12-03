@@ -230,6 +230,7 @@ bool is_udp(const tt_sock *s);
 uint64_t mono_ms();
 sock_op *new_op(tt_object *owner, WSAOV *ov, void *cb);
 bool not_started();
+bool post_msg(HWND h, UINT msg, WPARAM wp, LPARAM lp);   /* the async notifications: PostMessage or WSApSetPostRoutine's routine */
 void pins_drop_below(tt_thread *t, uintptr_t below, bool all);
 void pin_drop(tt_sock *pin)   /* (in a no-suspend region: count and close as one step for a TerminateThread) */;
 int pins_add(tt_thread *t, tt_sock *s, tt_object *o, uintptr_t mark);

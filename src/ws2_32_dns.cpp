@@ -482,7 +482,7 @@ static void *async_worker(void *p)
             if (!q->buf || q->buflen < 0 || need > (size_t)q->buflen) lp = (ULONG)(need & 0xFFFF) | ((ULONG)WSAENOBUFS << 16);
             else { db_write(q->kind, e, q->buf); lp = (ULONG)(need & 0xFFFF); }
         }
-        tt_post_native(q->hwnd, q->msg, (WPARAM)q->handle, (LPARAM)lp);
+        post_msg(q->hwnd, q->msg, (WPARAM)q->handle, (LPARAM)lp);
     }
     pthread_mutex_unlock(&async_lock);
     delete q;

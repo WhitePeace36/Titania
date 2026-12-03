@@ -1,12 +1,13 @@
 /* Message-based Winsock: WSAAsyncSelect (message sequences over loopback TCP and UDP, re-enabling,
  * cancelling, switching to WSAEventSelect), the WSAAsyncGetXByY resolvers with WSACancelAsyncRequest,
- * and wsock32.dll by ordinal. */
+ * WSApSetPostRoutine and wsock32.dll by ordinal. */
 #define _WIN32_WINNT 0x0A00
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <nspapi.h>
 #include <mswsock.h>
+#include <ws2spi.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -567,6 +568,69 @@ static void startup_and_hooks(void)
     CHECK(WSAStartup(MAKEWORD(2, 2), &d) == 0 && d.wVersion == MAKEWORD(2, 2));
 }
 
+/* WSApSetPostRoutine sends the async notifications to the routine (WOW's WPUPostMessage) */
+static HANDLE post_ev;
+static volatile LONG post_n;
+static struct { HWND h; UINT msg; WPARAM wp; LPARAM lp; } post_got[8];
+static BOOL WINAPI post_hook(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    LONG i = InterlockedIncrement(&post_n) - 1;
+    if (i < 8) { post_got[i].h = h; post_got[i].msg = msg; post_got[i].wp = wp; post_got[i].lp = lp; }
+    SetEvent(post_ev);
+    return TRUE;
+}
+/* WSApSetPostRoutine (ws2_32 and wsock32) and the catalogue writers */
+static void post_routine_and_catalogue(void)
+{
+    HMODULE w2 = GetModuleHandleA("ws2_32.dll"), w = LoadLibraryA("wsock32.dll");
+    FN(w2, int, WSApSetPostRoutine, (LPWPUPOSTMESSAGE));
+    FN(w2, int, WSCUpdateProvider, (GUID *, const WCHAR *, WSAPROTOCOL_INFOW *, DWORD, int *));
+    FN(w2, int, WSCWriteNameSpaceOrder, (GUID *, DWORD));
+    int (WINAPI *p_WSApSetPostRoutine1)(LPWPUPOSTMESSAGE) = (void *)GetProcAddress(w, "WSApSetPostRoutine");
+    CHECK(p_WSApSetPostRoutine1 != NULL);
+    if (fails) return;
+
+    /* post routine: FD_WRITE of a UDP socket and an async resolver reply go to the hook, not the window */
+    post_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    CHECK(p_WSApSetPostRoutine(post_hook) == 0);
+    SOCKET u = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    struct sockaddr_in a = { 0 }; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(bind(u, (struct sockaddr *)&a, sizeof a) == 0);
+    CHECK(WSAAsyncSelect(u, win, WM_OTHER, FD_WRITE) == 0);
+    CHECK(WaitForSingleObject(post_ev, 5000) == WAIT_OBJECT_0);
+    CHECK(post_n == 1 && post_got[0].h == win && post_got[0].msg == WM_OTHER && post_got[0].wp == (WPARAM)u && post_got[0].lp == FD_WRITE);
+    WPARAM wp; LPARAM lp;
+    CHECK(!get_msg(WM_OTHER, 100, &wp, &lp));
+    char hb[MAXGETHOSTSTRUCT];
+    HANDLE ar = WSAAsyncGetProtoByName(win, WM_ASYNC, "udp", hb, sizeof hb);
+    CHECK(ar != NULL);
+    CHECK(WaitForSingleObject(post_ev, 5000) == WAIT_OBJECT_0);
+    CHECK(post_n == 2 && post_got[1].msg == WM_ASYNC && post_got[1].wp == (WPARAM)ar && WSAGETASYNCERROR(post_got[1].lp) == 0);
+    CHECK(((struct protoent *)hb)->p_proto == IPPROTO_UDP);
+    CHECK(!get_msg(WM_ASYNC, 100, &wp, &lp));
+    /* NULL: PostMessage again */
+    CHECK(p_WSApSetPostRoutine1(NULL) == 0);
+    CHECK(WSAAsyncSelect(u, win, WM_OTHER, FD_WRITE) == 0);
+    CHECK(get_msg(WM_OTHER, 2000, &wp, &lp) && wp == (WPARAM)u && lp == FD_WRITE);
+    CHECK(post_n == 2);
+    closesocket(u);
+
+    /* the catalogue is fixed */
+    GUID id = { 0x12345678, 1, 2, { 3 } };
+    WSAPROTOCOL_INFOW pi; memset(&pi, 0, sizeof pi);
+    int err = 0;
+    CHECK(p_WSCUpdateProvider(&id, L"C:\\x.dll", &pi, 1, &err) == SOCKET_ERROR && err == WSAEACCES);
+    CHECK(p_WSCUpdateProvider(NULL, L"C:\\x.dll", &pi, 1, &err) == SOCKET_ERROR && err == WSAEFAULT);
+    CHECK(p_WSCWriteNameSpaceOrder(NULL, 0) == WSAEINVAL);
+    CHECK(p_WSCWriteNameSpaceOrder(&id, 1) == WSAEACCES);
+
+    /* the post routine needs WSAStartup */
+    WSACleanup();
+    CHECK(p_WSApSetPostRoutine(post_hook) == SOCKET_ERROR && WSAGetLastError() == WSANOTINITIALISED);
+    WSADATA d; CHECK(WSAStartup(MAKEWORD(2, 2), &d) == 0);
+    CloseHandle(post_ev);
+}
+
 int main(void)
 {
     WSADATA d; WSAStartup(MAKEWORD(2, 2), &d);
@@ -579,6 +643,7 @@ int main(void)
     async_resolvers();
     wsock32_ordinals();
     winsock_extras();
+    post_routine_and_catalogue();
     startup_and_hooks();
     DestroyWindow(win);
     WSACleanup();

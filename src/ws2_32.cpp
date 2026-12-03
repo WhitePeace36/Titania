@@ -724,7 +724,7 @@ static void post_select_messages(tt_sock *s, LONG f)
     for (LONG bit : order) {
         if (!(f & bit)) continue;
         int err = s->errs[__builtin_ctz((unsigned)bit)];
-        tt_post_native(s->hwnd, s->wmsg, (WPARAM)s->wparam, (LPARAM)(ULONG)((bit & 0xFFFF) | ((ULONG)(err & 0xFFFF) << 16)));
+        post_msg(s->hwnd, s->wmsg, (WPARAM)s->wparam, (LPARAM)(ULONG)((bit & 0xFFFF) | ((ULONG)(err & 0xFFFF) << 16)));
     }
 }
 /* s->m held: network events happened. Returns the ones that were new (not reported yet). */
