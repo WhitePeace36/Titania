@@ -517,6 +517,190 @@ static void test_unbuffered(void)
     VirtualFree(wb, 0, MEM_RELEASE); VirtualFree(rb, 0, MEM_RELEASE);
 }
 
+/* ---- CancelSynchronousIo / NtCancelSynchronousIoFile: a thread blocked in synchronous I/O ---- */
+typedef NTSTATUS (WINAPI *ntcsio_fn)(HANDLE, IO_STATUS_BLOCK *, IO_STATUS_BLOCK *);
+typedef NTSTATUS (WINAPI *ntread_fn)(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, void *, ULONG, LARGE_INTEGER *, ULONG *);
+typedef NTSTATUS (WINAPI *ntfsctl_fn)(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, ULONG, void *, ULONG, void *, ULONG);
+enum { SIO_READ, SIO_WRITE, SIO_CONNECT, SIO_TRANSACT, SIO_NTREAD, SIO_NTLISTEN, SIO_WAIT, SIO_READ2 };
+typedef struct { HANDLE h; int kind; volatile LONG started, phase; BOOL ok, ok2; DWORD err, n, n2; NTSTATUS st; IO_STATUS_BLOCK iosb; } sio_ctx;
+static char sio_big[4 << 20];
+static DWORD WINAPI sio_thread(void *a)
+{
+    sio_ctx *c = a; char buf[64];
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    InterlockedExchange(&c->started, 1);
+    SetLastError(0xdeadbeef);
+    switch (c->kind) {
+    case SIO_READ: c->ok = ReadFile(c->h, buf, sizeof buf, &c->n, NULL); break;
+    case SIO_WRITE: for (int i = 0; i < 64 && (c->ok = WriteFile(c->h, sio_big, sizeof sio_big, &c->n, NULL)); i++) {} break;   /* until it waits for room */
+    case SIO_CONNECT: c->ok = ConnectNamedPipe(c->h, NULL); break;
+    case SIO_TRANSACT: c->ok = TransactNamedPipe(c->h, "q", 1, buf, sizeof buf, &c->n, NULL); break;
+    case SIO_NTREAD: c->st = ((ntread_fn)GetProcAddress(nt, "NtReadFile"))(c->h, NULL, NULL, NULL, &c->iosb, buf, sizeof buf, NULL, NULL); break;
+    case SIO_NTLISTEN: c->st = ((ntfsctl_fn)GetProcAddress(nt, "NtFsControlFile"))(c->h, NULL, NULL, NULL, &c->iosb, 0x110008 /* FSCTL_PIPE_LISTEN */, NULL, 0, NULL, 0); break;
+    case SIO_WAIT: c->ok = WaitForSingleObject(c->h, 5000) == WAIT_OBJECT_0; break;
+    case SIO_READ2:   /* cancelled, then a second read on the same thread waits for its data as usual */
+        c->ok = ReadFile(c->h, buf, sizeof buf, &c->n, NULL);
+        c->err = GetLastError();
+        InterlockedExchange(&c->phase, 1);
+        c->ok2 = ReadFile(c->h, buf, sizeof buf, &c->n2, NULL);
+        return 0;
+    }
+    c->err = GetLastError();
+    return 0;
+}
+static HANDLE sio_start(sio_ctx *c, HANDLE h, int kind)
+{
+    memset(c, 0, sizeof *c); c->h = h; c->kind = kind; c->st = -1;
+    HANDLE t = CreateThread(NULL, 0, sio_thread, c, 0, NULL);
+    while (!c->started) Sleep(1);
+    return t;
+}
+/* cancel t once its call blocks (until then there is nothing to cancel: ERROR_NOT_FOUND); TRUE if it did */
+static BOOL sio_cancel(HANDLE t)
+{
+    DWORD t0 = GetTickCount();
+    for (;;) {
+        SetLastError(0xdeadbeef);
+        if (CancelSynchronousIo(t)) { CHECK(GetLastError() == 0xdeadbeef); return TRUE; }   /* success leaves the error alone */
+        if (GetLastError() != ERROR_NOT_FOUND || GetTickCount() - t0 > 5000) { printf("FAIL: CancelSynchronousIo error %lu\n", GetLastError()); fails++; return FALSE; }
+        Sleep(1);
+    }
+}
+static void sio_finish(HANDLE t) { CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0); CloseHandle(t); }
+#define SIO_PIPE "\\\\.\\pipe\\titania-cancel-sync"
+static void test_cancel_sync(void)
+{
+    sio_ctx c; HANDLE t; DWORD n; char buf[64];
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    ntcsio_fn ntcancel = (ntcsio_fn)GetProcAddress(nt, "NtCancelSynchronousIoFile");
+    CHECK(ntcancel != NULL);
+    if (!ntcancel) return;
+
+    /* failing cases: a bad handle, the calling thread, a thread in a kernel-object wait (not I/O) */
+    SetLastError(0xdeadbeef);
+    CHECK(!CancelSynchronousIo((HANDLE)0xdeadbeef) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!CancelSynchronousIo(NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!CancelSynchronousIo(GetCurrentThread()) && GetLastError() == ERROR_NOT_FOUND);
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    t = sio_start(&c, ev, SIO_WAIT);
+    Sleep(50);
+    SetLastError(0xdeadbeef);
+    CHECK(!CancelSynchronousIo(t) && GetLastError() == ERROR_NOT_FOUND);
+    /* (a handle without THREAD_TERMINATE fails with ERROR_ACCESS_DENIED; not testable here: OpenThread does not record
+       the rights of this process's thread handles yet) */
+    SetEvent(ev); sio_finish(t); CHECK(c.ok);
+    CloseHandle(ev);
+    /* an ended thread: nothing pending */
+    t = sio_start(&c, NULL, -1); sio_finish(t);
+    t = sio_start(&c, NULL, -1); WaitForSingleObject(t, 5000);
+    SetLastError(0xdeadbeef);
+    CHECK(!CancelSynchronousIo(t) && GetLastError() == ERROR_NOT_FOUND);
+    CloseHandle(t);
+
+    /* NtCancelSynchronousIoFile's argument checks (Wine's ntdll pipe tests) */
+    IO_STATUS_BLOCK st;
+    CHECK(ntcancel((HANDLE)0xdeadbeef, NULL, &st) == STATUS_INVALID_HANDLE);
+    CHECK(ntcancel(NULL, NULL, &st) == STATUS_INVALID_HANDLE);
+    CHECK(ntcancel(GetCurrentThread(), NULL, NULL) == (NTSTATUS)0xC0000005);   /* STATUS_ACCESS_VIOLATION */
+    CHECK(ntcancel(GetCurrentThread(), NULL, (IO_STATUS_BLOCK *)0xdeadbeef) == (NTSTATUS)0xC0000005);
+    memset(&st, 0x55, sizeof st);
+    CHECK(ntcancel(GetCurrentThread(), (IO_STATUS_BLOCK *)0xdeadbeef, &st) == (NTSTATUS)0xC0000225 && st.Status == (NTSTATUS)0xC0000225 && st.Information == 0);
+
+    /* a named pipe, synchronous handles: ConnectNamedPipe, ReadFile, WriteFile, TransactNamedPipe */
+    HANDLE srv = CreateNamedPipeA(SIO_PIPE, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT, 1, 1024, 1024, 0, NULL);
+    CHECK(srv != INVALID_HANDLE_VALUE);
+    t = sio_start(&c, srv, SIO_CONNECT);
+    CHECK(sio_cancel(t)); sio_finish(t);
+    CHECK(!c.ok && c.err == ERROR_OPERATION_ABORTED);
+    SetLastError(0xdeadbeef);
+    CHECK(!CancelSynchronousIo(GetCurrentThread()) && GetLastError() == ERROR_NOT_FOUND);
+    HANDLE cli = CreateFileA(SIO_PIPE, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(cli != INVALID_HANDLE_VALUE);
+    CHECK(ConnectNamedPipe(srv, NULL) || GetLastError() == ERROR_PIPE_CONNECTED);   /* still usable */
+    DWORD mode = PIPE_READMODE_MESSAGE; CHECK(SetNamedPipeHandleState(cli, &mode, NULL, NULL));
+    t = sio_start(&c, srv, SIO_READ);
+    CHECK(sio_cancel(t)); sio_finish(t);
+    CHECK(!c.ok && c.err == ERROR_OPERATION_ABORTED && c.n == 0);
+    CHECK(WriteFile(cli, "abc", 3, &n, NULL) && n == 3);
+    CHECK(ReadFile(srv, buf, sizeof buf, &n, NULL) && n == 3 && !memcmp(buf, "abc", 3));   /* the read after it gets the data */
+    t = sio_start(&c, cli, SIO_TRANSACT);   /* the question goes out, the answer never comes */
+    CHECK(sio_cancel(t)); sio_finish(t);
+    CHECK(!c.ok && c.err == ERROR_OPERATION_ABORTED);
+    CHECK(ReadFile(srv, buf, sizeof buf, &n, NULL) && n == 1 && buf[0] == 'q');
+    CHECK(WriteFile(srv, "ok", 2, &n, NULL) && ReadFile(cli, buf, sizeof buf, &n, NULL) && n == 2);
+    /* NtReadFile: only its own IO_STATUS_BLOCK names it; the call ends with STATUS_CANCELLED */
+    t = sio_start(&c, cli, SIO_NTREAD);
+    DWORD t0 = GetTickCount(); NTSTATUS r;
+    while ((r = ntcancel(t, &c.iosb, &st)) == (NTSTATUS)0xC0000225 && GetTickCount() - t0 < 5000) {
+        IO_STATUS_BLOCK other; memset(&st, 0x55, sizeof st);
+        CHECK(ntcancel(t, &other, &st) == (NTSTATUS)0xC0000225 && st.Status == (NTSTATUS)0xC0000225);   /* another IO_STATUS_BLOCK */
+        Sleep(1);
+    }
+    CHECK(r == 0 && st.Status == 0 && st.Information == 0);
+    sio_finish(t);
+    CHECK(c.st == (NTSTATUS)0xC0000120 && c.iosb.Status == (NTSTATUS)0xC0000120 && c.iosb.Information == 0);
+    CloseHandle(cli);
+    DisconnectNamedPipe(srv);
+    /* FSCTL_PIPE_LISTEN on a synchronous handle */
+    t = sio_start(&c, srv, SIO_NTLISTEN);
+    t0 = GetTickCount();
+    while ((r = ntcancel(t, NULL, &st)) == (NTSTATUS)0xC0000225 && GetTickCount() - t0 < 5000) Sleep(1);
+    CHECK(r == 0);
+    sio_finish(t);
+    CHECK(c.st == (NTSTATUS)0xC0000120);
+    CloseHandle(srv);
+
+    /* byte mode: a WriteFile that waits for room */
+    srv = CreateNamedPipeA(SIO_PIPE, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, NULL);
+    cli = CreateFileA(SIO_PIPE, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(srv != INVALID_HANDLE_VALUE && cli != INVALID_HANDLE_VALUE);
+    t = sio_start(&c, cli, SIO_WRITE);
+    CHECK(sio_cancel(t)); sio_finish(t);
+    if (c.ok || c.err != ERROR_OPERATION_ABORTED) { printf("FAIL byte pipe write: ok %d error %lu written %lu\n", c.ok, c.err, c.n); fails++; }
+    CloseHandle(cli); CloseHandle(srv);
+
+    /* an overlapped handle: its I/O is not synchronous (ERROR_NOT_FOUND, Wine's kernel32 pipe tests) */
+    srv = CreateNamedPipeA(SIO_PIPE, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 1024, 1024, 0, NULL);
+    OVERLAPPED ov = { 0 }; ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(!ConnectNamedPipe(srv, &ov) && GetLastError() == ERROR_IO_PENDING);
+    t = sio_start(&c, ov.hEvent, SIO_WAIT);
+    Sleep(50);
+    SetLastError(0xdeadbeef);
+    CHECK(!CancelSynchronousIo(t) && GetLastError() == ERROR_NOT_FOUND);
+    memset(&st, 0x55, sizeof st);
+    CHECK(ntcancel(GetCurrentThread(), NULL, &st) == (NTSTATUS)0xC0000225 && st.Status == (NTSTATUS)0xC0000225);
+    cli = CreateFileA(SIO_PIPE, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    sio_finish(t); CHECK(c.ok);
+    CloseHandle(cli); CloseHandle(srv); CloseHandle(ov.hEvent);
+
+    /* an anonymous pipe: ReadFile, then WriteFile on a full pipe */
+    HANDLE rd, wr;
+    CHECK(CreatePipe(&rd, &wr, NULL, 0));
+    t = sio_start(&c, rd, SIO_READ);
+    CHECK(sio_cancel(t)); sio_finish(t);
+    CHECK(!c.ok && c.err == ERROR_OPERATION_ABORTED && c.n == 0);
+    CHECK(WriteFile(wr, "xyz", 3, &n, NULL) && ReadFile(rd, buf, sizeof buf, &n, NULL) && n == 3 && !memcmp(buf, "xyz", 3));
+    t = sio_start(&c, wr, SIO_WRITE);
+    CHECK(sio_cancel(t)); sio_finish(t);
+    CHECK(!c.ok && c.err == ERROR_OPERATION_ABORTED);
+    CloseHandle(rd);
+    CHECK(!WriteFile(wr, "x", 1, &n, NULL) && GetLastError() == ERROR_NO_DATA);   /* still the same pipe: its reader is gone */
+    CloseHandle(wr);
+    /* the cancel ends one call: the thread's next synchronous read waits as usual */
+    CHECK(CreatePipe(&rd, &wr, NULL, 0));
+    t = sio_start(&c, rd, SIO_READ2);
+    CHECK(sio_cancel(t));
+    while (!c.phase) Sleep(1);
+    Sleep(100);
+    CHECK(WaitForSingleObject(t, 0) == WAIT_TIMEOUT);   /* (bug guard: a cancel left behind would end this read too) */
+    CHECK(WriteFile(wr, "late", 4, &n, NULL));
+    sio_finish(t);
+    CHECK(!c.ok && c.err == ERROR_OPERATION_ABORTED && c.ok2 && c.n2 == 4);
+    CloseHandle(wr); CloseHandle(rd);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) return 3;
@@ -688,6 +872,7 @@ int main(int argc, char **argv)
     CloseHandle(port);
 
     test_close_port();
+    test_cancel_sync();
     test_alertable();
     test_nt_remove();
     test_lifo();

@@ -60,7 +60,8 @@ constexpr DWORD ERROR_PIPE_BUSY_ = 231, ERROR_NO_DATA_ = 232, ERROR_PIPE_NOT_CON
 constexpr NTSTATUS ST_PENDING = 0x103, ST_BUFFER_OVERFLOW = (NTSTATUS)0x80000005, ST_PIPE_BROKEN = (NTSTATUS)0xC000014B,
                    ST_PIPE_DISCONNECTED = (NTSTATUS)0xC00000B0, ST_PIPE_CLOSING = (NTSTATUS)0xC00000B1,
                    ST_PIPE_LISTENING = (NTSTATUS)0xC00000B3, ST_PIPE_EMPTY = (NTSTATUS)0xC00000D9,
-                   ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D, ST_IO_DEVICE_ERROR = (NTSTATUS)0xC0000185;
+                   ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D, ST_IO_DEVICE_ERROR = (NTSTATUS)0xC0000185,
+                   ST_CANCELLED = (NTSTATUS)0xC0000120;
 
 /* a pipe name's namespace, mapped once per process */
 struct ns { std::string base; int fd; ns_page *pg; int refs; };
@@ -333,31 +334,39 @@ NTSTATUS recv_locked(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
  * pending read at the write, and only data nobody was waiting for goes with DisconnectNamedPipe (bug: a client woken
  * by the answer found the instance disconnected and failed with ERROR_PIPE_NOT_CONNECTED; crashpad's handler
  * answers its registration pipe with WriteFile and DisconnectNamedPipe at once, so Chromium's children ran
- * unregistered) */
-NTSTATUS pipe_recv(tt_pipe *p, int fd, void *buf, DWORD n, bool block, DWORD *got)
+ * unregistered). sio: a synchronous handle's wait, which CancelSynchronousIo ends (ST_CANCELLED). */
+NTSTATUS pipe_recv(tt_pipe *p, int fd, void *buf, DWORD n, bool block, DWORD *got, bool sio_on = false)
 {
+    tt::SyncIo sio(sio_on);
     for (;;) {
         NTSTATUS st;
         { tt::ScopedLock l(p->rl); st = recv_locked(p, fd, (char *)buf, n, got); }
         if (st != ST_PENDING || !block) return st;
         if (client_dropped(p)) return ST_PIPE_DISCONNECTED;   /* dropped with nothing for us */
         struct pollfd pf = { fd, POLLIN | POLLRDHUP, 0 };
-        if (poll(&pf, 1, -1) < 0 && errno != EINTR) return ST_IO_DEVICE_ERROR;
+        if (sio.poll(&pf, 1, -1) < 0) { if (errno == ECANCELED) return ST_CANCELLED; if (errno != EINTR) return ST_IO_DEVICE_ERROR; }
         if (pf.revents & POLLNVAL) return ST_PIPE_DISCONNECTED;   /* DisconnectNamedPipe from another thread */
     }
 }
-NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWORD *done)
+/* a blocking send waits for room in poll (sio as in pipe_recv; cancelled after a part: ST_CANCELLED, the part stays written) */
+NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWORD *done, bool sio_on = false)
 {
     *done = 0;
     if (client_dropped(p)) return ST_PIPE_DISCONNECTED;
     const char *b = (const char *)buf;
+    tt::SyncIo sio(sio_on);
     for (;;) {
         ssize_t r;
-        do r = send(fd, b + *done, n - *done, MSG_NOSIGNAL | (block ? 0 : MSG_DONTWAIT)); while (r < 0 && errno == EINTR);
+        do r = send(fd, b + *done, n - *done, MSG_NOSIGNAL | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
         if (r < 0 && errno == EMSGSIZE && p->message) {   /* a message larger than the socket buffer: grow it once */
             int sz = (int)n * 2 + 4096; setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
-            do r = send(fd, b, n, MSG_NOSIGNAL | (block ? 0 : MSG_DONTWAIT)); while (r < 0 && errno == EINTR);
+            do r = send(fd, b, n, MSG_NOSIGNAL | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
             if (r < 0 && errno == EMSGSIZE) return ST_INVALID_PARAMETER;
+        }
+        if (r < 0 && errno == EAGAIN && block) {
+            struct pollfd pf = { fd, POLLOUT, 0 };
+            if (sio.poll(&pf, 1, -1) < 0) { if (errno == ECANCELED) return ST_CANCELLED; if (errno != EINTR) return ST_IO_DEVICE_ERROR; }
+            continue;
         }
         if (r < 0 && errno == EAGAIN) return *done ? 0 : ST_PENDING;
         if (r < 0) return errno == EPIPE || errno == ECONNRESET ? (client_dropped(p) ? ST_PIPE_DISCONNECTED : ST_PIPE_CLOSING) : ST_IO_DEVICE_ERROR;
@@ -525,6 +534,7 @@ static BOOL came_first(int fd)
     tt_set_last_error(gone ? ERROR_NO_DATA_ : ERROR_PIPE_CONNECTED_);
     return FALSE;
 }
+static __thread bool listen_async;   /* FSCTL_PIPE_LISTEN on an overlapped handle, which waits here (not a synchronous wait) */
 static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
 {
     tt::Ref ref; tt_pipe *p = pipe_of(h, ref);
@@ -549,9 +559,13 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
         tt_set_last_error(ERROR_IO_PENDING);
         return FALSE;
     }
+    tt::SyncIo sio(!ref->u.file.overlapped && !listen_async);   /* a synchronous handle's wait: CancelSynchronousIo ends it */
     for (;;) {
         struct pollfd pf = { p->listen_fd, POLLIN, 0 };
-        if (poll(&pf, 1, -1) < 0 && errno != EINTR) { tt_set_last_error(ERROR_BROKEN_PIPE_); return FALSE; }
+        if (sio.poll(&pf, 1, -1) < 0) {
+            if (errno == ECANCELED) { tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return FALSE; }
+            if (errno != EINTR) { tt_set_last_error(ERROR_BROKEN_PIPE_); return FALSE; }
+        }
         if (slot_state(p) == S_DISCONNECTED) { tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return FALSE; }   /* DisconnectNamedPipe from another thread */
         c = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);
         if (c >= 0) { client_marked(p); ref->u.file.fd = c; break; }
@@ -705,7 +719,8 @@ static BOOL pipe_io_on(HANDLE h, tt_object *o, int fd, void *buf, DWORD n, DWORD
             return r == 1;
         }
     }
-    st = write ? pipe_send(p, fd, buf, n, !p->nowait, &got) : pipe_recv(p, fd, buf, n, !p->nowait, &got);
+    bool sio = !o->u.file.overlapped;   /* CancelSynchronousIo reaches a synchronous handle's wait */
+    st = write ? pipe_send(p, fd, buf, n, !p->nowait, &got, sio) : pipe_recv(p, fd, buf, n, !p->nowait, &got, sio);
     if (st == ST_PENDING) st = write ? 0 : ST_PIPE_EMPTY;   /* PIPE_NOWAIT: nothing to read is ERROR_NO_DATA */
     if (st && st != ST_BUFFER_OVERFLOW) { tt_set_last_error(write && st == ST_PIPE_CLOSING ? ERROR_NO_DATA_ : status_error(st)); return FALSE; }
     if (ov) tt_overlapped_complete(o, ov, (DWORD)st, got, !st);
@@ -948,7 +963,7 @@ static WINAPI BOOL tt_TransactNamedPipe(HANDLE h, void *in, DWORD in_len, void *
         }
     }
     DWORD w = 0;
-    st = pipe_send(p, fd, in, in_len, true, &w);
+    st = pipe_send(p, fd, in, in_len, true, &w, !ref->u.file.overlapped);
     if (st) { tt_set_last_error(status_error(st)); return FALSE; }
     if (read) *read = 0;
     /* the read is part of the transaction, pending from the write on (Windows' FSCTL_PIPE_TRANSCEIVE): the answer is
@@ -1145,6 +1160,7 @@ NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *out, ULO
         case ERROR_MORE_DATA: return ST_BUFFER_OVERFLOW;
         case ERROR_BROKEN_PIPE_: return ST_PIPE_BROKEN;
         case ERROR_INVALID_FUNCTION_: return (NTSTATUS)0xC0000010;
+        case 995: return ST_CANCELLED;   /* ERROR_OPERATION_ABORTED: CancelSynchronousIo */
         default: return (NTSTATUS)0xC0000001;
         }
     };
@@ -1153,7 +1169,9 @@ NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *out, ULO
         if (p->dir) return (NTSTATUS)0xC0000010;
         bool ov = ref->u.file.overlapped;
         ref->u.file.overlapped = false;   /* wait here */
+        listen_async = ov;
         BOOL ok = tt_ConnectNamedPipe(h, NULL);
+        listen_async = false;
         ref->u.file.overlapped = ov;
         return ok ? 0 : fail();
     }

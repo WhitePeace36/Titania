@@ -704,7 +704,8 @@ static WINAPI NTSTATUS_ tt_NtFsControlFile(HANDLE h, HANDLE ev, void *apc, void 
         o = tt::Ref();
         DWORD saved = tt_get_last_error();
         ULONG_PTR info = 0;
-        NTSTATUS_ st = tt_pipe_fsctl(h, code, in, inl, out, outl, &info);
+        NTSTATUS_ st;
+        { tt::SyncIoBlock sb(io); st = tt_pipe_fsctl(h, code, in, inl, out, outl, &info); }
         tt_set_last_error(saved);
         if (io) { io->Status = st; io->Information = info; }
         if (ev && st >= 0) { typedef BOOL (WINAPI *se_t)(HANDLE); ((se_t)tt_builtin_lookup("kernel32", "SetEvent"))(ev); }

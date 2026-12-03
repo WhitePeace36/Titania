@@ -336,10 +336,11 @@ static ssize_t console_read(int fd, void *buf, DWORD n)
     size_t got = console_npending, end = 0;
     memcpy(raw.data(), console_pending, got);
     console_npending = 0;
+    tt::SyncIo sio;   /* a terminal read: CancelSynchronousIo ends it */
+    uint8_t tty = tt::SyncIo::NO_NOWAIT;   /* (a terminal refuses RWF_NOWAIT) */
     for (;;) {
-        ssize_t r;
-        do r = read(fd, raw.data() + got, n); while (r < 0 && errno == EINTR);
-        if (r < 0) return -1;
+        ssize_t r = sio.read(fd, raw.data() + got, n, &tty);
+        if (r < 0) { int e = errno; memcpy(console_pending, raw.data(), std::min(got, sizeof console_pending)); console_npending = std::min(got, sizeof console_pending); errno = e; return -1; }
         got += (size_t)r;
         end = got;   /* an incomplete last sequence waits for the next read */
         for (size_t k = 1; k <= 3 && k <= got; k++) {
@@ -391,6 +392,20 @@ static __attribute__((noinline)) bool unbuffered_misaligned(int fd, const OVERLA
     uint64_t at = ov ? ((uint64_t)ov->OffsetHigh << 32 | ov->Offset) : (uint64_t)lseek(fd, 0, SEEK_CUR);
     return (at | n) & 511;
 }
+/* A synchronous handle's transfer that can wait (a pipe, FIFO, terminal or device: CreatePipe's ends, a FIFO or /dev
+ * path opened with CreateFile) waits in tt::SyncIo, so CancelSynchronousIo ends it with ERROR_OPERATION_ABORTED. Known
+ * per object after one fstat. Regular files never wait (and RWF_NOWAIT would cut their reads short). */
+static bool sync_waits(tt_object *o, int fd)
+{
+    if (o->u.file.overlapped) return false;   /* (an overlapped handle's wait is not synchronous I/O) */
+    uint8_t w = __atomic_load_n(&o->u.file.waits, __ATOMIC_RELAXED);
+    if (__builtin_expect(!w, 0)) {
+        struct stat st;
+        w = !fstat(fd, &st) && (S_ISFIFO(st.st_mode) || S_ISCHR(st.st_mode) || S_ISSOCK(st.st_mode)) ? 1 : 2;
+        __atomic_store_n(&o->u.file.waits, w, __ATOMIC_RELAXED);
+    }
+    return (w & 3) == 1;
+}
 /* key: NtReadFile's Key (0 for ReadFile): the transfer may enter exclusive locks its handle took with that key */
 static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov, ULONG key)
 {
@@ -413,6 +428,7 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
     off_t at = seek ? ((off_t)ov->OffsetHigh << 32) | ov->Offset : 0;
     if (seek) do r = pread(fd, buf, n, at); while (r < 0 && errno == EINTR);
     else if (!ov && console_conv(fd, false)) r = console_read(fd, buf, n);
+    else if (sync_waits(o.get(), fd)) { tt::SyncIo sio; r = sio.read(fd, buf, n, &o->u.file.waits); }
     else do r = read(fd, buf, n); while (r < 0 && errno == EINTR);
     if (r < 0) { DWORD e = errno == EBADF ? ERROR_ACCESS_DENIED /* no read access (bug: ERROR_INVALID_HANDLE) */ : tt_errno_to_win(errno); tt_set_last_error(e); if (nread) *nread = 0; return FALSE; }
     if (seek && !o->u.file.overlapped) lseek(fd, at + r, SEEK_SET);   /* a synchronous handle: the file pointer follows the transfer */
@@ -491,6 +507,7 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
         if (r >= 0 && !o->u.file.overlapped) lseek(fd, at + r, SEEK_SET);   /* a synchronous handle: the file pointer follows the transfer */
     }
     else if (!ov && console_conv(fd, true)) r = console_write(fd, buf, n);
+    else if (!o->u.file.append && fd > 2 && sync_waits(o.get(), fd)) { tt::SyncIo sio; r = sio.write(fd, buf, n, &o->u.file.waits); }   /* (never a regular file: first == n) */
     else {
         if (o->u.file.append) lseek(fd, 0, SEEK_END);
         do r = write(fd, buf, first); while (r < 0 && errno == EINTR);
@@ -585,6 +602,7 @@ static NTSTATUS win_error_to_status(DWORD e)
     case 233: return (NTSTATUS)0xC00000B0;    /* ERROR_PIPE_NOT_CONNECTED -> STATUS_PIPE_DISCONNECTED */
     case 234: return (NTSTATUS)0x80000005;    /* ERROR_MORE_DATA -> STATUS_BUFFER_OVERFLOW (the data came) */
     case 536: return (NTSTATUS)0xC00000B3;    /* ERROR_PIPE_LISTENING -> STATUS_PIPE_LISTENING */
+    case 995: return (NTSTATUS)0xC0000120;    /* ERROR_OPERATION_ABORTED -> STATUS_CANCELLED (CancelSynchronousIo) */
     default: return (NTSTATUS)0xC0000001;     /* STATUS_UNSUCCESSFUL */
     }
 }
@@ -638,6 +656,7 @@ static WINAPI NTSTATUS tt_NtWriteFile(HANDLE h, HANDLE ev, void *apc, void *apc_
     if (!len && nt_comm_zero(h, io, ev, off, true, &zs)) return zs;
     if (off && *off == -1) { tt::Ref o = file_handle(h); if (o && o->u.file.fd > 2) lseek(o->u.file.fd, 0, SEEK_END); }
     OVERLAPPED *pov = nt_offset(off, &ov);
+    tt::SyncIoBlock sb(io);
     NTSTATUS st = file_write(h, buf, len, &done, pov, key ? *key : 0) ? STATUS_SUCCESS : nt_failed(pov, &done);
     if (io) { io->Status = st; io->Information = done; }
     if (st == STATUS_SUCCESS) nt_signal(ev);
@@ -651,6 +670,7 @@ static WINAPI NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_c
     NTSTATUS zs;
     if (!len && nt_comm_zero(h, io, ev, off, false, &zs)) return zs;
     OVERLAPPED *pov = nt_offset(off, &ov);
+    tt::SyncIoBlock sb(io);
     NTSTATUS st = file_read(h, buf, len, &done, pov, key ? *key : 0) ? STATUS_SUCCESS : nt_failed(pov, &done);
     if (st == STATUS_SUCCESS && !done && len) st = (NTSTATUS)0xC0000011;   /* STATUS_END_OF_FILE */
     if (io) { io->Status = st; io->Information = done; }
