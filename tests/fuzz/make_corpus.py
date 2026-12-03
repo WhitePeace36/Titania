@@ -256,6 +256,49 @@ try:
     except (subprocess.CalledProcessError, FileNotFoundError):
         print("authenticode_pkg.py failed: no signed packages", file=sys.stderr)
 
+    # ---- ZIP (NuGet packages): stored and deflated members
+    import io, zipfile
+    for name, comp in (("stored", zipfile.ZIP_STORED), ("deflated", zipfile.ZIP_DEFLATED)):
+        b = io.BytesIO()
+        with zipfile.ZipFile(b, "w", comp) as z:
+            z.writestr("lib/native/x.dll", b"MZ" + bytes(range(256)) * 4)
+            z.writestr("pkg.nuspec", "<package/>")
+        put("zip", name, b.getvalue())
+
+    # ---- .NET (dotnet_fuzz: byte 0 bit 0 = apphost): runtimeconfig.json texts and a single-file bundle apphost
+    rcs = {
+        "rc_framework": '{"runtimeOptions":{"tfm":"net8.0","framework":{"name":"Microsoft.NETCore.App","version":"8.0.0"}}}',
+        "rc_frameworks": '{ // a comment\n "runtimeOptions": {"rollForward": "LatestMajor", "frameworks": [\n'
+                         ' {"name": "Microsoft.NETCore.App", "version": "6.0.1-preview.2"},\n'
+                         ' {"name": "Microsoft.WindowsDesktop.App", "version": "8.0.0", "rollForward": "Disable"}]}}',
+        "rc_legacy": '{"runtimeOptions":{"rollForwardOnNoCandidateFx":2,"applyPatches":false,"framework":'
+                     '{"name":"Microsoft.AspNetCore.App","version":"9.0.0"},"configProperties":{"a":[1,2.5e3,true,null,"\\u00e9"]}}}',
+        "rc_selfcontained": '{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"8.0.1"}]}}',
+    }
+    for n, t in rcs.items():
+        put("dotnet", n, b"\x00" + t.encode())
+    sig = bytes([0x8b, 0x12, 0x02, 0xb9, 0x6a, 0x61, 0x20, 0x38, 0x72, 0x7b, 0x93, 0x02, 0x14, 0xd7, 0xa0, 0x32,
+                 0x13, 0xf5, 0xb9, 0xe6, 0xef, 0xae, 0x33, 0x18, 0xee, 0x3b, 0x2d, 0xce, 0x24, 0xb3, 0x6a, 0xae])
+    img = bytearray(0x2000)
+    img[0:2] = b"MZ"; struct.pack_into("<I", img, 0x3c, 0x40)
+    img[0x40:0x44] = b"PE\0\0"
+    struct.pack_into("<HHIIIHH", img, 0x44, 0x8664, 1, 0, 0, 0, 240, 0x22)
+    opt = 0x58
+    struct.pack_into("<H", img, opt, 0x20B)
+    struct.pack_into("<I", img, opt + 56, 0x2000)
+    struct.pack_into("<I", img, opt + 108, 16)
+    struct.pack_into("<8sIIIIIIHHI", img, opt + 240, b".data", 0x1000, 0x1000, 0x1000, 0x1000, 0, 0, 0, 0, 0x40000040)
+    rc = rcs["rc_framework"].encode()
+    hdr_off = len(img)
+    bid = b"bundle-id"
+    hdr = struct.pack("<IIi", 6, 0, 1) + bytes([len(bid)]) + bid
+    rc_off = hdr_off + len(hdr) + 40
+    hdr += struct.pack("<qqqqQ", 0, 0, rc_off, len(rc), 0)
+    struct.pack_into("<q", img, 0x1010, hdr_off)
+    img[0x1018:0x1038] = sig
+    put("dotnet", "apphost_bundle", b"\x01" + bytes(img) + hdr + rc)
+    put("dotnet", "apphost_plain", b"\x01" + bytes(img[:0x1010]) + bytes(8) + sig + bytes(img[0x1038:]))
+
     # ---- PE: a small DLL with exports (one forwarded), imports, relocations and resources
     try:
         src, rc = os.path.join(tmp, "d.c"), os.path.join(tmp, "d.rc")
