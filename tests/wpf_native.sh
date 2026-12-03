@@ -9,6 +9,7 @@
 # a SKIP line. Run from the repository root: tests/wpf_native.sh [build-dir]. Prints WPF NATIVE OK.
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
+[ -d "$B" ] || { echo "WPF NATIVE FAIL: no build directory $B"; exit 1; }   # (bug: the prefix became /wpf-prefix, then rm -rf)
 R=$(cd "$B" && pwd)/titania
 P=$(cd "$B" && pwd)/wpf-prefix
 command -v weston >/dev/null || { echo "WPF NATIVE SKIP: weston is not installed"; exit 0; }
