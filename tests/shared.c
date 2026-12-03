@@ -498,6 +498,21 @@ static int child(int argc, char **argv)
         WaitForSingleObject(m, 0);
         return 121;   /* not reached with TITANIA_TEST_HOOKS=1 (exit code 3) */
     }
+    if (!strcmp(mode, "heir")) {   /* holds its inherited handles until the parent says quit */
+        HANDLE q = OpenEventW(SYNCHRONIZE, FALSE, L"TitaniaHeirQuit");
+        return q && WaitForSingleObject(q, 20000) == WAIT_OBJECT_0 ? 0 : 150;
+    }
+    if (!strcmp(mode, "heirprobe")) {   /* a third process: both names still there */
+        HANDLE o = OpenMutexW(SYNCHRONIZE, FALSE, L"TitaniaHeirMutex");
+        if (!o) return 151;
+        SetLastError(0);
+        HANDLE c = CreateMutexW(NULL, FALSE, L"TitaniaHeirMutex");
+        if (!c || GetLastError() != ERROR_ALREADY_EXISTS) return 152;
+        HANDLE x = OpenFileMappingW(FILE_MAP_READ, FALSE, L"TitaniaHeirSection");
+        if (!x) return 153;
+        CloseHandle(o); CloseHandle(c); CloseHandle(x);
+        return 0;
+    }
     if (!strcmp(mode, "hammer")) { int r = die_hammer(); return r; }
     if (!strcmp(mode, "lag") && argc >= 4) return lag_child(!strcmp(argv[3], "set"));
     if (!strcmp(mode, "rundown")) {   /* sets the parent's timer with a routine, and ends */
@@ -791,6 +806,31 @@ static void test_ns_create_race(void)
         CloseHandle(t0); CloseHandle(t1);
     }
 }
+/* an inherited handle keeps the name: a launcher creates an inheritable named mutex and section, starts the game
+ * and closes its handles (exits); a third process still opens both by name and CreateMutex reports
+ * ERROR_ALREADY_EXISTS. Bug: the child's handle shared the parent's open file description, so the parent's close
+ * dropped the child's hold too and removed the name. */
+static void test_inherited_name(void)
+{
+    SECURITY_ATTRIBUTES inh = { sizeof inh, NULL, TRUE };
+    HANDLE quit = CreateEventW(NULL, TRUE, FALSE, L"TitaniaHeirQuit");
+    HANDLE m = CreateMutexW(&inh, FALSE, L"TitaniaHeirMutex");
+    HANDLE x = CreateFileMappingW(INVALID_HANDLE_VALUE, &inh, PAGE_READWRITE, 0, 4096, L"TitaniaHeirSection");
+    CHECK(quit && m && x);
+    if (!quit || !m || !x) return;
+    DWORD heir = run("heir", TRUE, NULL, 0);
+    CHECK(heir != 0xDEAD);
+    CloseHandle(m); CloseHandle(x);   /* our last handles: the heir's keep the names */
+    DWORD probe = finish(run("heirprobe", FALSE, NULL, 0));
+    printf("inherited name: probe %lu\n", probe);
+    CHECK(probe == 0);
+    SetEvent(quit);
+    CHECK(finish(heir) == 0);
+    SetLastError(0);   /* now nobody holds them: the names are gone */
+    CHECK(!OpenMutexW(SYNCHRONIZE, FALSE, L"TitaniaHeirMutex") && GetLastError() == ERROR_FILE_NOT_FOUND);
+    CHECK(!OpenFileMappingW(FILE_MAP_READ, FALSE, L"TitaniaHeirSection") && GetLastError() == ERROR_FILE_NOT_FOUND);
+    CloseHandle(quit);
+}
 static void test_many_shared(void)
 {
     LONG64 med[4], worst[4], cpu[4], idle = -1;
@@ -890,6 +930,7 @@ int main(int argc, char **argv)
         test_private_namespaces();
         test_timer_rundown();
         test_timer_lag();
+        test_inherited_name();
         int rc = xt_a("", TRUE);   /* timers and a private namespace with a child of this architecture */
         if (rc) printf("timers: %d\n", rc);
         CHECK(rc == 0);

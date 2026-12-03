@@ -617,6 +617,19 @@ int tt_named_section(const char *name, uint64_t size, bool create, bool *existed
     }
     return fd;
 }
+/* a hold of its own for another process (an inherited or duplicated handle of a named object or section): a new
+ * open file description with its own shared lock. Bug: the export shared ours, so our ns_release (LOCK_UN) dropped
+ * the other process's hold as well and the name went while it still had a handle (a launcher's inheritable
+ * single-instance mutex was gone once the launcher exited). The receiver never removes the name: the next comer
+ * that finds it unheld does. -1 when there is no such hold (the caller passes a plain copy). */
+int tt_ns_hold(int fd)
+{
+    char p[40]; snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
+    int n = open(p, O_RDWR | O_CLOEXEC);
+    if (n < 0) return -1;
+    if (flock(n, LOCK_SH | LOCK_NB) || !ns_linked(n)) { close(n); return -1; }   /* (cannot block while we hold it) */
+    return n;
+}
 void tt_named_section_release(int fd, const char *name)
 {
     std::string path = ns_path("s.", name);

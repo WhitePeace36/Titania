@@ -112,7 +112,13 @@ bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *p
     default: return false;
     }
     if (src < 0) return false;
-    *fd_out = fcntl(src, F_DUPFD_CLOEXEC, 1024);   /* our own copy: the object may go away meanwhile */
+    /* a named object or section: the receiver's own hold on the name (shobj.cpp) */
+    bool named = o->type == TT_OBJ_MAPPING ? o->name && !o->name_released
+                                           : o->sh && __atomic_load_n(&o->sh->path, __ATOMIC_ACQUIRE);
+    int held = -1;
+    if (named) { extern int tt_ns_hold(int fd); held = tt_ns_hold(src); }
+    *fd_out = fcntl(held >= 0 ? held : src, F_DUPFD_CLOEXEC, 1024);   /* our own copy: the object may go away meanwhile */
+    if (held >= 0) close(held);
     return *fd_out >= 0;
 }
 /* takes the fd */
