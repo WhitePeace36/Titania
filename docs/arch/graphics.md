@@ -183,6 +183,51 @@ the factory. The effects framework and the shader compiler entry points return `
   GCN1 test machine (the test uses a fake device). The driver's own shader intrinsics
   (`IAmdExtD3DShaderIntrinsics`) answer `E_NOTIMPL`.
 
+## Direct2D (`src/d2d1.cpp`, `src/d2d1_geom.cpp`, `src/d2d1_shaders.hlsl`)
+
+d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels on the GPU:
+- **Geometry** (`d2d1_geom.cpp`): paths (lines, Beziers, SVG-style arcs split into cubics of at
+  most 90 degrees) are flattened in device space (Wang's formula, 0.2 px tolerance). Strokes become
+  polygons (one quad per segment, join and cap polygons, dashes), filled nonzero. A signed-area
+  rasteriser (exact coverage per pixel, one row at a time) turns polygons into an 8-bit mask;
+  aliased mode samples pixel centres (top-left rule), like the shader's aliased shapes. Dashes are walked in double precision and only
+  inside the visible area; past 2^20 dash transitions the stroke is drawn solid (FIXME).
+- **Fast paths**: axis-aligned rectangles, rounded rectangles and ellipses (under scale and
+  translation) skip the mask: the pixel shader computes their coverage from a distance to the
+  outline (aliased: pixel centres, top-left rule). Masks of `ID2D1Geometry` fills and strokes are
+  cached per device (key: geometry, transform without its integer translation, stroke; LRU,
+  32 MB). Glyphs are rasterised once per face, size, transform and quarter-pixel position into a
+  2048x2048 atlas and drawn as one instanced quad list per run (big or sideways glyphs: outlines).
+- **Drawing**: every draw is one quad from `SV_VertexID` (no vertex buffer, no input layout) and
+  one pixel shader for all brushes: solid, linear and radial gradients (a 256x1 premultiplied ramp
+  per stop collection, extend modes in the shader) and bitmaps (inverse brush matrix, sampler
+  extend modes). Coverage comes from a mask (R8 1024x1024, tiled), the glyph atlas, an analytic
+  shape or nothing, times an optional analytic clip. sRGB and FP16 targets store linear light:
+  the shader converts D2D's sRGB colours (blending is then linear). `PushLayer` draws into a pooled target-sized
+  texture that PopLayer composites with the layer's opacity, geometric mask and content bounds
+  (opacity brushes: FIXME). The shaders are SM4 DXBC checked in as
+  `d2d1_shaders.h` (`make d2d1-shaders`, vkd3d-compiler); nothing compiles at run time.
+- **Batching**: draws are recorded per device (constants, texture uploads, target switches) and
+  submitted at EndDraw/Flush, before a bitmap is read or written, or when the batch is full. On an
+  application's device (DXGI surface targets, device contexts) a submit swaps D2D's own
+  `ID3DDeviceContextState` in and out, so D3D11 calls of the application between D2D calls only
+  ever see its own state, and nested (compatible) targets keep the order of their draws. HWND, DC and WIC targets share one
+  D3D11 device the factory creates through DXVK's d3d11.dll (BGRA, feature level 11), and one
+  Direct2D device on it (batch, pipeline, glyph atlas, mask cache); after a
+  device loss the next target gets a new one. The resource
+  domain is the `ID3D11Device`: bitmaps and targets of different devices refuse each other.
+- **Targets**: HWND (draws into its own texture, copied to a flip swap chain at EndDraw, so the
+  contents are retained; no present while minimised; device loss → `D2DERR_RECREATE_TARGET`), DXGI
+  surface, DC (a DIB section: BitBlt in at BeginDraw, GPU readback and BitBlt out at EndDraw: slow
+  by design, like Windows' GDI interop), WIC bitmap (32bpp PBGRA/BGR: copied
+  in and out), compatible (bitmap) targets and `ID2D1DeviceContext` (every target answers it).
+- **Text**: glyph outlines come from `IDWriteFontFace::GetGlyphRunOutline` (into the atlas, or
+  filled like any geometry). DrawText/DrawTextLayout go through DirectWrite's text layouts and an
+  `IDWriteTextRenderer`, called only through COM interfaces.
+- Not implemented (FIXME, E_NOTIMPL): effects, command lists, image brushes, meshes, opacity
+  masks, colour contexts, printing, SVG, ink, `CombineWithGeometry`/`Outline`/`Tessellate`/
+  `CompareWithGeometry`. Grayscale antialiasing only (no ClearType). Tested in `tests/d2d1.c`.
+
 ## GDI (`src/gdi.cpp`, `src/gdi_draw.cpp`, `src/gdi_text.cpp`)
 
 - Objects live in a generation-checked handle table.

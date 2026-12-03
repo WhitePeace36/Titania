@@ -99,10 +99,9 @@ What changed for them:
 ## Open
 
 1. **paint.net: no Direct2D.** It creates an `ID2D1Factory7` (TerraFX interop) with a WARP D3D11
-   device at start-up and exits with code 36 on `DllNotFoundException` for `d2d1.dll`. Titania has
-   no d2d1 (nor DirectWrite rendering into D2D targets). This is a subsystem, not a stub: a d2d1 on
-   top of D3D11 (DXVK) with geometry tessellation, brushes, bitmap/render targets and effects.
-   Not started; the .NET side ("Error 0." in the exception text) suggests checking the last error
+   device at start-up and exits with code 36 on `DllNotFoundException` for `d2d1.dll`. Titania
+   has a d2d1 now (topic 142 part 1, [arch/graphics.md](arch/graphics.md)), but only
+   `ID2D1Factory1`: paint.net still needs `ID2D1Factory7` and effects. Not retested; the .NET side ("Error 0." in the exception text) suggests checking the last error
    .NET sees after a failed `LoadLibraryExW` when that work begins.
 2. **Cross-process windows, the rest.** Messages, `FindWindow`/`EnumWindows` and `SetParent`/
    `SetWindowPos`/`ShowWindow` across processes work (topic 104, arch/window.md "Windows of

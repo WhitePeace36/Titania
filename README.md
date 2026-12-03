@@ -32,6 +32,7 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | `vulkan-1.dll` / `winevulkan.dll` bridge (633 commands, Vulkan 1.4 headers) | ✅ |
 | **Direct3D 11 via DXVK** (d3d11 + dxgi, swapchain, present) | ✅ |
 | **Direct3D 8, 9, 10 via DXVK** (d3d10.dll/d3d10_1.dll are Titania's, over DXVK's d3d10core) | ✅ |
+| **Direct2D** on D3D11/DXVK (shapes, paths, strokes, gradient and bitmap brushes, clips, layers, glyph runs; no effects) | ✅ |
 | **Direct3D 12 via VKD3D-Proton 3.1** (d3d12 + d3d12core, DXGI from DXVK, swapchain on the queue) | ✅ |
 | AMD driver libraries: AGS 4.0-6.3 (`amd_ags_x64`/`x86`, replaces the game's copy), ADL (`atiadlxx`), `amdxc64` for VKD3D-Proton (Anti-Lag, FSR 4 upgrade with `FSR4_UPGRADE=1`); real GPU data from Vulkan and amdgpu | ✅ |
 | **DirectStorage** (Microsoft's dstorage.dll 1.2/1.4 beside the game; GDeflate on the GPU via VKD3D-Proton, or the CPU) | ✅ |
@@ -309,6 +310,7 @@ src/opengl.cpp    opengl32.dll: WGL on EGL (+ gen/gen_opengl.py generated GL thu
 src/gdi*.cpp      gdi32: objects, DCs, drawing, regions, paths, text (FreeType)
 src/dirwatch.cpp  ReadDirectoryChangesW / FindFirstChangeNotification on inotify
 src/d3d10.cpp     d3d10.dll/d3d10_1.dll device creation over a native d3d10core.dll
+src/d2d1*.cpp     d2d1.dll: Direct2D on D3D11 (CPU geometry and coverage masks, one brush shader)
 src/kuser.cpp     KUSER_SHARED_DATA at 0x7FFE0000
 src/hbroker.cpp   cross-process DuplicateHandle (SCM_RIGHTS broker)
 src/misc.cpp      shell32, ole32 (COM class registry), winmm, D3DKMT, ...
