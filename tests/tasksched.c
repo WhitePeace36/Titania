@@ -828,6 +828,22 @@ static void test_run(void)
     }
     IRegisteredTask_Release(t);
 
+    /* environment variables in Arguments are expanded at run time, as in Command and WorkingDirectory; an unknown one
+     * stays. Bug (review 155): Arguments went to the program unexpanded. */
+    marker(L"expand.txt", m);
+    DeleteFileW(m);
+    t = reg(L"\\Titania\\Expand", task_xml(L"", L"", m, 0, L"%SystemRoot% %TT_NO_SUCH_VAR_180%"), TASK_CREATE, S_OK);
+    if (t) {
+        char want[MAX_PATH];
+        ExpandEnvironmentStringsA("%SystemRoot% %TT_NO_SUCH_VAR_180%", want, sizeof want);
+        CHECK(strchr(want, ':') != NULL);
+        HR(IRegisteredTask_Run(t, vnull, NULL), S_OK);
+        CHECK(wait_file(m, 10000, got, sizeof got));
+        CHECK(strstr(got, want) != NULL);
+        CHECK(wait_result(t, SCHED_S_TASK_RUNNING, 10000) == 0);
+        IRegisteredTask_Release(t);
+    }
+
     /* a long run: GetInstances, IgnoreNew, the time limit ends it */
     marker(L"long.txt", m);
     DeleteFileW(m);
@@ -964,7 +980,7 @@ static void test_schtasks(void)
 
 static void test_delete(void)
 {
-    static const WCHAR *const names[] = { L"Xml", L"Copy", L"Def", L"Run", L"Long", L"Limit", L"NoDemand", L"Missing", L"Time", L"Quiet", L"Registration" };
+    static const WCHAR *const names[] = { L"Xml", L"Copy", L"Def", L"Run", L"Long", L"Limit", L"NoDemand", L"Missing", L"Expand", L"Time", L"Quiet", L"Registration" };
     ITaskFolder *f;
     BSTR str;
     HR(ITaskFolder_GetFolder(root, (str = B(L"\\Titania")), &f), S_OK); SysFreeString(str);

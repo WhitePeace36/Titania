@@ -215,10 +215,13 @@ bool start_action(Inst *in)
             in->action++;
             continue;
         }
-        std::string cmd = expand(substitute(text(a, "Command"), in->args));
+        /* as Windows: the definition's environment variables first, then the parameters of Run ($(Arg0)..) as given */
+        std::string cmd = substitute(expand(text(a, "Command")), in->args);
         while (!cmd.empty() && isspace((unsigned char)cmd.back())) cmd.pop_back();
         std::string line = cmd.size() && cmd[0] == '"' ? cmd : "\"" + cmd + "\"";
-        std::string args = substitute(text(a, "Arguments"), in->args);
+        /* environment variables in Arguments too, as in Command and WorkingDirectory: those of the definition, expanded at
+         * run time in the scheduler's (the task user's) environment; the parameters of Run go in as given (same order) */
+        std::string args = substitute(expand(text(a, "Arguments")), in->args);
         if (!args.empty()) line += " " + args;
         std::string dir = expand(text(a, "WorkingDirectory"));
         if (dir.size() > 1 && dir[0] == '"' && dir.back() == '"') dir = dir.substr(1, dir.size() - 2);
