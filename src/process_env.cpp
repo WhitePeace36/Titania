@@ -1,0 +1,817 @@
+/* process_env.cpp: Windows<->Unix path mapping, the prefix, the environment and its APIs, the command line (split from process.cpp) */
+#include "process_internal.h"
+
+/* ------------------------------------------------------------------ paths */
+
+DWORD tt_errno_to_win(int e)
+{
+    switch (e) {
+    case 0: return 0;
+    case ENOENT: return ERROR_FILE_NOT_FOUND;
+    case ENOTDIR: return ERROR_PATH_NOT_FOUND;
+    case EACCES: case EPERM: case EROFS: return ERROR_ACCESS_DENIED;
+    case EEXIST: return ERROR_ALREADY_EXISTS;
+    case EBADF: return ERROR_INVALID_HANDLE;
+    case ENOMEM: return ERROR_NOT_ENOUGH_MEMORY;
+    case ENOTEMPTY: return ERROR_DIR_NOT_EMPTY;
+    case ENOSPC: return 112;  /* ERROR_DISK_FULL */
+    case EISDIR: return ERROR_ACCESS_DENIED;
+    case EINVAL: return ERROR_INVALID_PARAMETER;
+    case EBUSY: return 32;    /* ERROR_SHARING_VIOLATION */
+    case EFAULT: return 998;  /* ERROR_NOACCESS: a bad buffer (STATUS_ACCESS_VIOLATION) */
+    case ECANCELED: return 995;   /* ERROR_OPERATION_ABORTED: CancelSynchronousIo (tt::SyncIo) */
+    default: return 31;       /* ERROR_GEN_FAILURE */
+    }
+}
+
+/* Resolve a unix path case-insensitively, component by component. Only does directory
+ * scans when the exact-case lookup fails (fast path = one lstat). Casefolded file systems
+ * (ext4/f2fs +F) make the slow path unnecessary. */
+static char *resolve_ci(const char *path)
+{
+    struct stat st;
+    if (lstat(path, &st) == 0) return strdup(path);
+    char *out = ((char*)malloc(strlen(path) + 2));
+    size_t ol = 0;
+    const char *p = path;
+    if (*p == '/') { out[ol++] = '/'; p++; }
+    out[ol] = 0;
+    while (*p) {
+        const char *e = strchr(p, '/');
+        size_t cl = e ? (size_t)(e - p) : strlen(p);
+        char comp[NAME_MAX + 1];
+        if (cl > NAME_MAX) cl = NAME_MAX;
+        memcpy(comp, p, cl); comp[cl] = 0;
+        char *cand = ((char*)malloc(ol + cl + 2));
+        memcpy(cand, out, ol); memcpy(cand + ol, comp, cl + 1);
+        if (lstat(cand, &st) != 0) {
+            DIR *d = opendir(ol ? out : ".");
+            if (d) {
+                struct dirent *de;
+                while ((de = readdir(d))) if (!strcasecmp(de->d_name, comp)) { snprintf(comp, sizeof comp, "%s", de->d_name); break; }
+                closedir(d);
+            }
+        }
+        free(cand);
+        memcpy(out + ol, comp, strlen(comp) + 1); ol += strlen(comp);
+        p += cl;
+        if (*p == '/') { out[ol++] = '/'; out[ol] = 0; while (*p == '/') p++; }
+    }
+    return out;
+}
+
+/* Win32 path normalisation (RtlGetFullPathName_U), in place on a '/'-separated path: "." and ".."
+ * elements go lexically (".." never above the root of a rooted path; "C:\no\..\x" is "C:\x" even
+ * when "no" does not exist), the last element loses its trailing dots and spaces ("file." is
+ * "file"), and an inner element ending in a dot loses that one dot ("dir.\x" is "dir\x", "dir..\x"
+ * is "dir.\x"). \\?\ paths are taken as they are. */
+static void normalize_win_path(char *p, bool rooted)
+{
+    std::vector<std::string> out;
+    size_t lead = 0;   /* leading ".." of a relative path stay */
+    bool trailing_sep = false;
+    for (char *c = p; *c; ) {
+        while (*c == '/') c++;
+        if (!*c) break;
+        char *e = strchr(c, '/');
+        std::string comp(c, e ? (size_t)(e - c) : strlen(c));
+        bool last = !e;
+        if (e) { char *n = e; while (*n == '/') n++; if (!*n) { last = true; trailing_sep = true; } }
+        c = e ? e : c + comp.size();
+        if (comp == ".") continue;
+        if (comp == "..") {
+            if (out.size() > lead) out.pop_back();
+            else if (!rooted) { out.push_back(comp); lead++; }
+            continue;
+        }
+        bool dots = comp.find_first_not_of('.') == std::string::npos;
+        if (!dots) {
+            if (last && !trailing_sep) { while (!comp.empty() && (comp.back() == '.' || comp.back() == ' ')) comp.pop_back(); }
+            else if (comp.back() == '.') comp.pop_back();
+        }
+        if (comp.empty()) continue;
+        out.push_back(comp);
+    }
+    std::string r = rooted || p[0] == '/' ? "/" : "";
+    for (size_t i = 0; i < out.size(); i++) { if (i) r += '/'; r += out[i]; }
+    if (r.empty()) r = ".";
+    if (trailing_sep && !out.empty()) r += '/';
+    memcpy(p, r.c_str(), r.size() + 1);   /* never longer than the input */
+}
+/* WOW64 file-system redirection: in a 32-bit process, C:\windows\system32 is SysWOW64 (except the
+ * directories Windows exempts: catroot, catroot2, driverstore, drivers\etc, logfiles, spool) and
+ * C:\windows\Sysnative is the real system32; Wow64DisableWow64FsRedirection turns it off per thread.
+ * It applies to every form that names C:\windows\system32: drive-absolute, \\?\ and \\.\ (and NT
+ * \??\ paths, which arrive here as drive paths), root-relative (\windows\system32 on drive C:) and
+ * relative paths that the current directory completes into it. As on Windows, another route to the
+ * same directory (Z:\<prefix>\drive_c\...) is not redirected.
+ * rest: the path after "C:\", normalised, '/'-separated; a malloc'd rewritten path, or NULL. */
+__thread bool tt_wow64_fsredir_off;
+static char *wow64_redirect(const char *rest)
+{
+    if (TT_64 || tt_wow64_fsredir_off || strncasecmp(rest, "windows/", 8)) return NULL;
+    const char *r = rest + 8;
+    size_t n = strlen(rest) + 16;
+    char *out;
+    if (!strncasecmp(r, "sysnative", 9) && (!r[9] || r[9] == '/')) {
+        out = (char *)malloc(n);
+        snprintf(out, n, "windows/system32%s", r + 9);
+        return out;
+    }
+    if (strncasecmp(r, "system32", 8) || (r[8] && r[8] != '/')) return NULL;
+    const char *sub = r[8] ? r + 9 : "";
+    static const char *const exempt[] = { "catroot", "catroot2", "driverstore", "drivers/etc", "logfiles", "spool" };
+    for (const char *e : exempt) {
+        size_t l = strlen(e);
+        if (!strncasecmp(sub, e, l) && (!sub[l] || sub[l] == '/')) return NULL;
+    }
+    out = (char *)malloc(n);
+    snprintf(out, n, "windows/SysWOW64%s", r + 8);
+    return out;
+}
+
+/* The current directory of a 32-bit process as SetCurrentDirectory set it (Windows keeps the string:
+ * C:\windows\system32 stays that, while the host directory is SysWOW64 under redirection) and the
+ * host directory it led to. Valid while the host cwd is still that directory (a plain chdir() by
+ * other code makes it stale: the host cwd converted is used then). */
+static pthread_mutex_t cwd_lock = PTHREAD_MUTEX_INITIALIZER;
+static char *cwd_win, *cwd_host;
+void tt_cwd_set(const char *win, const char *host)
+{
+    char *w = strdup(win), *h = strdup(host);
+    pthread_mutex_lock(&cwd_lock);
+    char *ow = cwd_win, *oh = cwd_host;
+    cwd_win = w; cwd_host = h;
+    pthread_mutex_unlock(&cwd_lock);
+    free(ow); free(oh);
+}
+char *tt_cwd_get(void)
+{
+    char cwd[PATH_MAX];
+    if (!getcwd(cwd, sizeof cwd)) return NULL;
+    char *r = NULL;
+    pthread_mutex_lock(&cwd_lock);
+    if (cwd_host && !strcmp(cwd, cwd_host)) r = strdup(cwd_win);
+    pthread_mutex_unlock(&cwd_lock);
+    return r ? r : tt_unix_to_win(cwd);
+}
+
+char *tt_win_to_unix(const char *win)
+{
+    if (!win) return NULL;
+    char *tmp = strdup(win);
+    for (char *c = tmp; *c; c++) if (*c == '\\') *c = '/';
+    char *s = tmp;
+    bool verbatim = !strncmp(s, "//?/", 4);
+    if (!strncmp(s, "//?/", 4) || !strncmp(s, "//./", 4)) s += 4;
+    /* "\\?\Volume{G}\path" (GetVolumeNameForVolumeMountPoint's names): the drive with that GUID (src/fingerprint.cpp) */
+    if (s != tmp && !strncasecmp(s, "Volume{", 7) && strlen(s) >= 45 && s[43] == '}' && s[44] == '/') {
+        if (char l = tt_fp::volume_letter(std::string(s + 6, 38))) {
+            std::string d = std::string(verbatim ? "\\\\?\\" : "") + l + ":" + (s + 44);
+            free(tmp);
+            return tt_win_to_unix(d.c_str());
+        }
+    }
+    char *res;
+    if (s[0] && s[1] == ':') {
+        char drive = (char)tolower((unsigned char)s[0]);
+        char *rest = s + 2;
+        while (*rest == '/') rest++;
+        if (!verbatim && *rest) { rest--; *rest = '/'; normalize_win_path(rest, true); rest++; }
+        char *redir = drive == 'c' ? wow64_redirect(rest) : NULL;
+        if (redir) rest = redir;
+        if (drive == 'z') { res = ((char*)malloc(strlen(rest) + 2)); sprintf(res, "/%s", rest); }
+        else {
+            char link[64]; snprintf(link, sizeof link, "dosdevices/%c:", drive);
+            char base[4096];
+            if (drive == 'c') snprintf(base, sizeof base, "%s/drive_c", tt_prefix);
+            else snprintf(base, sizeof base, "%s/%s", tt_prefix, link);
+            res = ((char*)malloc(strlen(base) + strlen(rest) + 2));
+            sprintf(res, "%s/%s", base, rest);
+        }
+        free(redir);
+    } else if (s[0] == '/' && strncmp(s, tt_prefix, strlen(tt_prefix)) && access(s, F_OK) != 0 &&
+               s[1] != 0 && strncmp(s, "/tmp", 4) && strncmp(s, "/home", 5) && strncmp(s, "/usr", 4)) {
+        /* "\foo" = root of the current drive (C:) */
+        if (!verbatim && s[1] != '/') normalize_win_path(s, true);
+        char *redir = s[1] != '/' ? wow64_redirect(s + 1) : NULL;
+        const char *r = redir ? redir : s + 1;
+        size_t n = strlen(tt_prefix) + strlen(r) + 16;
+        res = (char *)malloc(n);
+        snprintf(res, n, "%s/drive_c/%s", tt_prefix, r);   /* sprintf: a false -Wformat-overflow on i386 */
+        free(redir);
+    } else {
+        /* relative to the current directory. A 32-bit process: one the current directory's Windows
+         * string completes into C:\windows\... is resolved as that full path (redirection applies,
+         * with the thread's state now, as on Windows) */
+        if (!TT_64 && !verbatim && s[0] != '/' && *s) {
+            char *cw = tt_cwd_get();
+            if (cw && (cw[0] == 'C' || cw[0] == 'c') && cw[1] == ':' && cw[2] == '\\') {
+                std::string full = cw;
+                if (full.back() != '\\') full += '\\';
+                full += s;
+                for (char &c : full) if (c == '/') c = '\\';
+                if (full.size() >= 10 && !strncasecmp(full.c_str() + 3, "windows", 7) && (full[10] == '\\' || !full[10])) {
+                    free(cw); free(tmp);
+                    return tt_win_to_unix(full.c_str());
+                }
+            }
+            free(cw);
+        }
+        if (!verbatim && s[0] != '/' && *s) normalize_win_path(s, false);   /* relative to the current directory */
+        res = strdup(s);
+    }
+    free(tmp);
+    size_t l = strlen(res);
+    while (l > 1 && res[l - 1] == '/') res[--l] = 0;
+    char *r = resolve_ci(res);
+    free(res);
+    return r;
+}
+
+char *tt_unix_to_win(const char *up)
+{
+    char abs[PATH_MAX];
+    if (up[0] != '/') { if (!getcwd(abs, sizeof abs)) abs[0] = 0; strncat(abs, "/", sizeof abs - strlen(abs) - 1); strncat(abs, up, sizeof abs - strlen(abs) - 1); }
+    else snprintf(abs, sizeof abs, "%s", up);
+    char dc[PATH_MAX]; snprintf(dc, sizeof dc, "%s/drive_c", tt_prefix);
+    size_t dl = strlen(dc);
+    char *out = ((char*)malloc(strlen(abs) + 4));
+    if (!strncmp(abs, dc, dl) && (abs[dl] == '/' || abs[dl] == 0)) sprintf(out, "C:%s", abs[dl] ? abs + dl : "/");
+    else sprintf(out, "Z:%s", abs);
+    for (char *c = out; *c; c++) if (*c == '/') *c = '\\';
+    return out;
+}
+
+void tt_process::mkdirs(const char *path)
+{
+    char tmp[PATH_MAX]; snprintf(tmp, sizeof tmp, "%s", path);
+    for (char *p = tmp + 1; *p; p++) if (*p == '/') { *p = 0; mkdir(tmp, 0755); *p = '/'; }
+    mkdir(tmp, 0755);
+}
+
+/* TITANIA_USERNAME: the Steam tool sets it to steamuser, the name Proton prefixes have and Steam
+ * Cloud's paths (compatdata/<id>/pfx/drive_c/users/steamuser/...) expect */
+bool tt_user_name_valid(const char *n)
+{
+    size_t l = n ? strlen(n) : 0;
+    if (!l || l > 20 || n[0] == '.' || n[l - 1] == '.') return false;
+    for (size_t i = 0; i < l; i++) if (!isalnum((unsigned char)n[i]) && !strchr("._-", n[i])) return false;
+    return true;
+}
+const char *tt_user_name(void)
+{
+    static std::atomic<const char *> cached;   /* constant-initialised: no guard needed */
+    const char *c = cached.load(std::memory_order_acquire);
+    if (c) return c;
+    const char *u = getenv("TITANIA_USERNAME");
+    if (u && !tt_user_name_valid(u)) {
+        fprintf(stderr, "titania: TITANIA_USERNAME '%s' ignored (letters, digits, . _ -, at most 20 characters)\n", u);
+        u = NULL;
+    }
+    if (!u || !*u) u = getenv("USER");
+    if (!u || !*u) { struct passwd *pw = getpwuid(getuid()); u = pw ? pw->pw_name : "user"; }
+    char *d = strdup(u);
+    const char *expect = NULL;
+    if (!cached.compare_exchange_strong(expect, d, std::memory_order_acq_rel)) { free(d); return expect; }
+    return d;
+}
+static const char *user_name(void) { return tt_user_name(); }
+
+/* WOW64 migration, once per prefix. Before WOW64 file-system redirection, a 32-bit program writing
+ * C:\windows\system32\x wrote the real system32; now it finds SysWOW64 there. Files of system32 that
+ * have no counterpart in SysWOW64 and are not 64-bit images (DLLs of non-MSI 32-bit installers, ini
+ * files, licence data) are copied to SysWOW64, with their subdirectories (not the exempt ones, which
+ * redirection leaves alone). Copied, never moved or deleted: 64-bit programs keep seeing them in
+ * system32. A copy lands under a temporary name and is renamed without replacing anything. Symbolic
+ * links, special files and files over 256 MB are left alone. The marker file wow64-migrated in the
+ * prefix records it (with the count); a new prefix only gets the marker. */
+static bool is_64bit_image(int dfd, const char *name)
+{
+    int fd = openat(dfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    uint8_t h[512];
+    ssize_t n = read(fd, h, sizeof h);
+    close(fd);
+    if (n < 0x40 || h[0] != 'M' || h[1] != 'Z') return false;
+    uint32_t pe; memcpy(&pe, h + 0x3C, 4);
+    if (pe > (uint32_t)n - 6 || memcmp(h + pe, "PE\0\0", 4)) return false;
+    uint16_t m; memcpy(&m, h + pe + 4, 2);
+    return m == 0x8664 || m == 0xAA64;
+}
+static bool migrate_copy(int from, const char *name, int to, mode_t mode)
+{
+    int in = openat(from, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (in < 0) return false;
+    char tmp[NAME_MAX + 32];
+    snprintf(tmp, sizeof tmp, ".tt-wow64-%d.tmp", (int)getpid());
+    int out = openat(to, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode & 0777);
+    if (out < 0) { close(in); return false; }
+    bool ok = true;
+    char b[65536];
+    ssize_t r;
+    while ((r = read(in, b, sizeof b)) > 0)
+        for (ssize_t o = 0; o < r; ) { ssize_t w = write(out, b + o, (size_t)(r - o)); if (w <= 0) { ok = false; break; } o += w; }
+    if (r < 0) ok = false;
+    close(in);
+    if (close(out)) ok = false;
+    if (ok && syscall(SYS_renameat2, to, tmp, to, name, 1 /* RENAME_NOREPLACE */) == 0) return true;
+    unlinkat(to, tmp, 0);   /* our own temporary file */
+    return false;
+}
+static int migrate_dir(int from, int to, const std::string &rel, int depth)
+{
+    static const char *const exempt[] = { "catroot", "catroot2", "driverstore", "drivers/etc", "logfiles", "spool" };
+    /* what the target has, case-folded (a counterpart under another case counts: resolve_ci finds it) */
+    std::vector<std::pair<std::string, std::string>> have;   /* folded, as it is */
+    if (DIR *td = fdopendir(dup(to))) {
+        while (struct dirent *te = readdir(td)) { std::string x = te->d_name; for (char &c : x) c = (char)tolower((unsigned char)c); have.push_back({ x, te->d_name }); }
+        closedir(td);
+    }
+    std::sort(have.begin(), have.end());
+    auto find = [&](const char *n) -> const std::string * {
+        std::string low = n;
+        for (char &c : low) c = (char)tolower((unsigned char)c);
+        auto it = std::lower_bound(have.begin(), have.end(), std::make_pair(low, std::string()));
+        return it != have.end() && it->first == low ? &it->second : nullptr;
+    };
+    DIR *d = fdopendir(dup(from));
+    if (!d) return 0;
+    int copied = 0;
+    while (struct dirent *de = readdir(d)) {
+        const char *n = de->d_name;
+        if (!strcmp(n, ".") || !strcmp(n, "..") || !strncmp(n, ".tt-wow64-", 10)) continue;
+        struct stat st;
+        if (fstatat(from, n, &st, AT_SYMLINK_NOFOLLOW)) continue;
+        std::string r = rel.empty() ? std::string(n) : rel + "/" + n;
+        if (S_ISDIR(st.st_mode)) {
+            bool ex = false;
+            for (const char *e : exempt) ex |= !strcasecmp(r.c_str(), e);
+            if (ex || depth >= 16) continue;
+            const std::string *tn = find(n);
+            if (!tn && mkdirat(to, n, 0755)) continue;
+            int f2 = openat(from, n, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            int t2 = openat(to, tn ? tn->c_str() : n, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);   /* a file or link there: no */
+            if (f2 >= 0 && t2 >= 0) copied += migrate_dir(f2, t2, r, depth + 1);
+            if (f2 >= 0) close(f2);
+            if (t2 >= 0) close(t2);
+        } else if (S_ISREG(st.st_mode)) {
+            if (find(n) || st.st_size > (off_t)256 << 20 || is_64bit_image(from, n)) continue;
+            if (migrate_copy(from, n, to, st.st_mode)) copied++;
+        }
+    }
+    closedir(d);
+    return copied;
+}
+static void wow64_migrate(const char *prefix, bool fresh)
+{
+    char buf[PATH_MAX];
+    snprintf(buf, sizeof buf, "%s/wow64-migrated", prefix);
+    if (!access(buf, F_OK)) return;
+    int mfd = open(buf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (mfd < 0) return;   /* another process has it */
+    int copied = 0;
+    if (!fresh) {
+        snprintf(buf, sizeof buf, "%s/drive_c/windows/system32", prefix);
+        int from = open(buf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        snprintf(buf, sizeof buf, "%s/drive_c/windows/SysWOW64", prefix);
+        int to = open(buf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (from >= 0 && to >= 0) copied = migrate_dir(from, to, "", 0);
+        if (from >= 0) close(from);
+        if (to >= 0) close(to);
+    }
+    char line[64];
+    int l = snprintf(line, sizeof line, "copied=%d\n", copied);
+    ssize_t w = write(mfd, line, (size_t)l); (void)w;
+    close(mfd);
+}
+
+/* the prefix's path as given: TITANIA_PREFIX, unset or empty the default (review 117 L7: one lookup for prefix_init,
+ * --native-path, the .msi and BattlEye paths and Wine's DOS program paths; "" meant "" in prefix_init alone) */
+const char *tt_process::prefix_path(char *buf, size_t n)
+{
+    const char *p = getenv("TITANIA_PREFIX");
+    if (p && *p) return p;
+    const char *h = getenv("HOME");
+    snprintf(buf, n, "%s/.local/share/titania/default", h ? h : "/tmp");
+    return buf;
+}
+
+static void prefix_init(void)
+{
+    char buf[PATH_MAX];
+    const char *p = prefix_path(buf, sizeof buf);
+    mkdirs(p);
+    char *old = tt_prefix;   /* set early by a DOS program path (wine_cli_dos_program) */
+    tt_prefix = realpath(p, NULL);
+    free(old);
+    bool fresh = true;   /* a new prefix: no registry and no VC++ runtime state yet (src/redist.cpp) */
+    for (const char *f : { "system.reg", "user.reg", "registry.gen", "vcredist.state" }) {
+        snprintf(buf, sizeof buf, "%s/%s", tt_prefix, f);
+        if (!access(buf, F_OK)) fresh = false;
+    }
+    const char *dirs[] = { "drive_c/windows/system32", "drive_c/windows/SysWOW64", "drive_c/windows/temp", "drive_c/ProgramData",
+                           "drive_c/Program Files", "drive_c/Program Files (x86)", "dosdevices", NULL };
+    for (int i = 0; dirs[i]; i++) { snprintf(buf, sizeof buf, "%s/%s", tt_prefix, dirs[i]); mkdirs(buf); }
+    wow64_migrate(tt_prefix, fresh);
+    /* win.ini and system.ini as a fresh Windows 10 has them (programs read them through the profile API);
+     * created once, never overwritten */
+    static const char *const inis[][2] = {
+        { "win.ini", "; for 16-bit app support\r\n[fonts]\r\n[extensions]\r\n[mci extensions]\r\n[files]\r\n[Mail]\r\nMAPI=1\r\n" },
+        { "system.ini", "; for 16-bit app support\r\n[386Enh]\r\nwoafont=dosapp.fon\r\nEGA80WOA.FON=EGA80WOA.FON\r\nEGA40WOA.FON=EGA40WOA.FON\r\n"
+                        "CGA80WOA.FON=CGA80WOA.FON\r\nCGA40WOA.FON=CGA40WOA.FON\r\n\r\n[drivers]\r\nwave=mmdrv.dll\r\ntimer=timer.drv\r\n\r\n[mci]\r\n" },
+    };
+    for (auto &ini : inis) {
+        snprintf(buf, sizeof buf, "%s/drive_c/windows/%s", tt_prefix, ini[0]);
+        int fd = open(buf, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        if (fd >= 0) { ssize_t w = write(fd, ini[1], strlen(ini[1])); (void)w; close(fd); }
+    }
+    const char *ud[] = { "AppData/Roaming", "AppData/Local/Temp", "Documents", "Saved Games", NULL };
+    for (int i = 0; ud[i]; i++) { snprintf(buf, sizeof buf, "%s/drive_c/users/%s/%s", tt_prefix, user_name(), ud[i]); mkdirs(buf); }
+    extern void tt_fonts_dir_sync(void);
+    tt_fonts_dir_sync();
+    extern void tt_builtin_programs_install(const char *prefix);
+    tt_builtin_programs_install(tt_prefix);
+    extern void tt_vcredist_prefix_hook(const char *prefix, bool fresh);   /* src/redist.cpp */
+    tt_vcredist_prefix_hook(tt_prefix, fresh);
+}
+
+/* ------------------------------------------------------------------ environment */
+
+pthread_mutex_t tt_env_lock = PTHREAD_MUTEX_INITIALIZER;
+char **tt_env;      /* UTF-8 "NAME=value" */
+int tt_env_n;
+
+int tt_process::env_find(const char *name, size_t nl)
+{
+    for (int i = 0; i < tt_env_n; i++)
+        if (!strncasecmp(tt_env[i], name, nl) && tt_env[i][nl] == '=') return i;
+    return -1;
+}
+
+void tt_env_set(const char *name, const char *value)
+{
+    pthread_mutex_lock(&tt_env_lock);
+    env_set_locked(name, strlen(name), value);
+    pthread_mutex_unlock(&tt_env_lock);
+}
+void tt_process::env_set_locked(const char *name, size_t nl, const char *value)
+{
+    int i = env_find(name, nl);
+    if (!value) {
+        if (i >= 0) { free(tt_env[i]); tt_env[i] = tt_env[--tt_env_n]; }
+    } else {
+        char *e = ((char*)malloc(nl + strlen(value) + 2));
+        sprintf(e, "%.*s=%s", (int)nl, name, value);
+        if (i >= 0) { free(tt_env[i]); tt_env[i] = e; }
+        else { tt_env = ((char**)realloc(tt_env, sizeof(char *) * (tt_env_n + 2))); tt_env[tt_env_n++] = e; tt_env[tt_env_n] = NULL; }
+    }
+}
+
+/* returns malloc'd copy or NULL */
+char *tt_env_get(const char *name)
+{
+    pthread_mutex_lock(&tt_env_lock);
+    int i = env_find(name, strlen(name));
+    char *r = i >= 0 ? strdup(tt_env[i] + strlen(name) + 1) : NULL;
+    pthread_mutex_unlock(&tt_env_lock);
+    return r;
+}
+
+static void append_arg(char **cl, size_t *len, const char *a)
+{
+    bool quote = !*a || strpbrk(a, " \t\"");
+    size_t need = *len + strlen(a) * 2 + 4;
+    *cl = ((char*)realloc(*cl, need));
+    char *o = *cl + *len;
+    if (*len) *o++ = ' ';
+    if (quote) *o++ = '"';
+    for (const char *p = a; *p; p++) { if (*p == '"') *o++ = '\\'; *o++ = *p; }
+    if (quote) *o++ = '"';
+    *o = 0;
+    *len = o - *cl;
+}
+
+/* argv by the MSVC CRT's rules: 2n backslashes + quote -> n backslashes and a quote toggle,
+ * 2n+1 backslashes + quote -> n backslashes and a literal quote, "" inside quotes -> a quote */
+static void split_command_line(const char *cl)
+{
+    std::vector<char *> out;
+    const char *p = cl;
+    for (;;) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        std::string a; bool q = false;
+        while (*p && (q || (*p != ' ' && *p != '\t'))) {
+            size_t bs = 0; while (p[bs] == '\\') bs++;
+            if (p[bs] == '"') {
+                a.append(bs / 2, '\\');
+                if (bs & 1) { a += '"'; p += bs + 1; continue; }
+                p += bs;
+                if (q && p[1] == '"') { a += '"'; p += 2; continue; }
+                q = !q; p++;
+                continue;
+            }
+            if (bs) { a.append(bs, '\\'); p += bs; continue; }
+            a += *p++;
+        }
+        out.push_back(strdup(a.c_str()));
+    }
+    tt_argc = (int)out.size();
+    tt_argv = ((char**)calloc(out.size() + 1, sizeof(char *)));
+    for (size_t i = 0; i < out.size(); i++) tt_argv[i] = out[i];
+}
+/* The variables WOW64 gives a process of its own bitness, whatever the parent passed (Windows sets them at
+ * process start): a 32-bit program sees ProgramFiles and CommonProgramFiles in Program Files (x86) and
+ * PROCESSOR_ARCHITECTURE x86 with PROCESSOR_ARCHITEW6432 AMD64; a 64-bit one the 64-bit folders and AMD64.
+ * ProgramW6432, CommonProgramW6432 and the (x86) names are the same for both. 32-bit installers put their
+ * files where these point (EdgeUpdate in Program Files (x86)\Microsoft). */
+/* TITANIA_SERVICE: the SCM names the service a process runs (src/services.cpp). Taken out of the environment at
+ * process start, so the service's children (a user-session program from CreateProcessAsUser) are not services:
+ * WTSQueryUserToken and StartServiceCtrlDispatcher fail there as on Windows (review 133 R1) */
+const char *tt_service_name;
+static void service_marker(void)
+{
+    free((void *)tt_service_name);
+    char *v = tt_env_get("TITANIA_SERVICE");
+    tt_service_name = v && *v ? v : nullptr;
+    if (!tt_service_name) free(v);
+    tt_env_set("TITANIA_SERVICE", nullptr);
+    unsetenv("TITANIA_SERVICE");
+}
+static void wow64_environment(void)
+{
+    service_marker();
+    const bool w32 = sizeof(void *) == 4;
+    tt_env_set("ProgramFiles", w32 ? "C:\\Program Files (x86)" : "C:\\Program Files");
+    tt_env_set("CommonProgramFiles", w32 ? "C:\\Program Files (x86)\\Common Files" : "C:\\Program Files\\Common Files");
+    tt_env_set("ProgramFiles(x86)", "C:\\Program Files (x86)");
+    tt_env_set("CommonProgramFiles(x86)", "C:\\Program Files (x86)\\Common Files");
+    tt_env_set("ProgramW6432", "C:\\Program Files");
+    tt_env_set("CommonProgramW6432", "C:\\Program Files\\Common Files");
+    tt_env_set("PROCESSOR_ARCHITECTURE", w32 ? "x86" : "AMD64");
+    tt_env_set("PROCESSOR_ARCHITEW6432", w32 ? "AMD64" : nullptr);
+}
+/* a process started by CreateProcess: the parent's environment block replaces the host's, and the
+ * command line is exactly what the parent passed. A service the SCM starts (its block names it: TITANIA_SERVICE,
+ * src/services.cpp) keeps the system environment instead, as services.exe gives it on Windows: the defaults
+ * here, then HKLM's variables (tt_registry_environment), none of the caller's (review 162 M4) */
+bool tt_process::spawn_service = false;
+static void spawn_environment(void)
+{
+    const BYTE *base = (const BYTE *)tt_spawn_info;
+    const WCHAR *e = (const WCHAR *)(base + tt_spawn_info->env_off), *end = e + tt_spawn_info->env_chars;
+    static const char16_t svc[] = u"TITANIA_SERVICE=";
+    for (const WCHAR *p = e; p < end && *p; p += tt_wcslen(p) + 1)
+        if (end - p > 16 && !memcmp(p, svc, sizeof svc - 2)) {
+            char *v = tt_w2u(p + 16, -1);
+            tt_env_set("TITANIA_SERVICE", v);
+            free(v);
+            spawn_service = true;
+        }
+    if (spawn_service) e = end;
+    else {
+        pthread_mutex_lock(&tt_env_lock);
+        for (int i = 0; i < tt_env_n; i++) free(tt_env[i]);
+        tt_env_n = 0;
+        if (tt_env) tt_env[0] = NULL;
+        pthread_mutex_unlock(&tt_env_lock);
+    }
+    while (e < end && *e) {
+        size_t n = tt_wcslen(e);
+        char *kv = tt_w2u(e, (int)n), *eq = strchr(kv + 1, '=');   /* "=C:=C:\x" entries start with '=' */
+        if (eq) { *eq = 0; tt_env_set(kv, eq + 1); }
+        free(kv);
+        e += n + 1;
+    }
+    const WCHAR *c = (const WCHAR *)(base + tt_spawn_info->cmdline_off);
+    tt_cmdline_w = (WCHAR *)malloc((tt_spawn_info->cmdline_chars + 1) * 2);
+    memcpy(tt_cmdline_w, c, (tt_spawn_info->cmdline_chars + 1) * 2);
+    tt_cmdline_a = tt_w2u(tt_cmdline_w, -1);
+    split_command_line(tt_cmdline_a);
+    wow64_environment();
+}
+
+void tt_init_environment(int argc, char **argv, const char *exe_unix)
+{
+    prefix_init();
+    { extern void tt_kuser_init(void); tt_kuser_init(); }   /* KUSER_SHARED_DATA at 0x7FFE0000 */
+    tt_dll_path = getenv("TITANIA_DLL_PATH");
+    extern char **environ;
+    const char *te = getenv("TITANIA_TEST_ENV");
+    const bool test_env = te && !strcmp(te, "1");
+    for (char **e = environ; *e; e++) {
+        /* TZ names the host's zone in POSIX/tzdata form ("Europe/Berlin"); Windows programs see that zone
+         * through GetTimeZoneInformation, and the CRT would misread the host form as "Eur" at UTC+0 */
+        if (!strncmp(*e, "PATH=", 5) || !strncmp(*e, "TEMP=", 5) || !strncmp(*e, "TMP=", 4) || !strncmp(*e, "TZ=", 3)) continue;
+        /* Titania's own settings stay in the Linux environment (children inherit that; the runtime reads them with
+         * getenv): a Windows program never sees them (bug: GetEnvironmentStrings listed TITANIA_PREFIX, TITANIA_DLL_PATH, ...).
+         * TITANIA_SERVICE is the exception: service_marker takes it out of the block right away. The test runner's
+         * TITANIA_TEST_ENV=1 keeps them (the tests read their settings with GetEnvironmentVariable). */
+        if (!strncmp(*e, "TITANIA_", 8) && strncmp(*e, "TITANIA_SERVICE=", 16) && !test_env) continue;
+        char *eq = strchr(*e, '=');
+        if (!eq) continue;
+        char name[256]; snprintf(name, sizeof name, "%.*s", (int)(eq - *e), *e);
+        tt_env_set(name, eq + 1);
+    }
+    char buf[PATH_MAX];
+    const char *u = user_name();
+    tt_env_set("SystemRoot", "C:\\windows"); tt_env_set("windir", "C:\\windows"); tt_env_set("SystemDrive", "C:");
+    tt_env_set("PATH", "C:\\windows\\system32;C:\\windows");
+    tt_env_set("PATHEXT", ".COM;.EXE;.BAT;.CMD");
+    tt_env_set("OS", "Windows_NT");
+    snprintf(buf, sizeof buf, "%d", tt_ncpus()); tt_env_set("NUMBER_OF_PROCESSORS", buf);
+    wow64_environment();
+    tt_env_set("ProgramData", "C:\\ProgramData"); tt_env_set("ALLUSERSPROFILE", "C:\\ProgramData");
+    tt_env_set("PUBLIC", "C:\\users\\Public");
+    tt_env_set("USERNAME", u);   /* COMPUTERNAME and USERDOMAIN: win_main_thread, once the registry can be read */
+    snprintf(buf, sizeof buf, "C:\\users\\%s", u); tt_env_set("USERPROFILE", buf);
+    snprintf(buf, sizeof buf, "C:\\users\\%s\\AppData\\Roaming", u); tt_env_set("APPDATA", buf);
+    snprintf(buf, sizeof buf, "C:\\users\\%s\\AppData\\Local", u); tt_env_set("LOCALAPPDATA", buf);
+    snprintf(buf, sizeof buf, "C:\\users\\%s\\AppData\\Local\\Temp", u); tt_env_set("TEMP", buf); tt_env_set("TMP", buf);
+
+    if (tt_spawn_info) { spawn_environment(); return; }
+
+    /* titania --open of a .lnk: the shortcut's arguments verbatim, as Windows passes them */
+    if (const char *raw = getenv("TITANIA_RAW_ARGS")) {
+        char *w = tt_unix_to_win(exe_unix);
+        size_t len = 0;
+        append_arg(&tt_cmdline_a, &len, w);
+        free(w);
+        tt_cmdline_a = (char *)realloc(tt_cmdline_a, len + strlen(raw) + 2);
+        if (*raw) { tt_cmdline_a[len] = ' '; strcpy(tt_cmdline_a + len + 1, raw); }
+        split_command_line(tt_cmdline_a);
+        tt_cmdline_w = tt_u2w(tt_cmdline_a, -1);
+        tt_env_set("TITANIA_RAW_ARGS", NULL);   /* not for child processes */
+        unsetenv("TITANIA_RAW_ARGS");
+        return;
+    }
+    tt_argc = argc;
+    tt_argv = ((char**)calloc(argc + 1, sizeof(char *)));
+    tt_argv[0] = tt_unix_to_win(exe_unix);
+    for (int i = 1; i < argc; i++) tt_argv[i] = strdup(argv[i]);
+    size_t len = 0;
+    for (int i = 0; i < argc; i++) append_arg(&tt_cmdline_a, &len, tt_argv[i]);
+    if (!tt_cmdline_a) tt_cmdline_a = strdup("");
+    tt_cmdline_w = tt_u2w(tt_cmdline_a, -1);
+}
+
+/* ------------------------------------------------------------------ environment APIs */
+
+/* the A functions: names and values in the ANSI code page (the environment itself is UTF-8) */
+static WINAPI DWORD tt_GetEnvironmentVariableA(LPCSTR name, LPSTR buf, DWORD size)
+{
+    if (!name || !*name) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }   /* not the "=C:" entries either */
+    char *v = tt_env_get(tt::AU(name));
+    if (!v) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
+    if (!tt_au_same(v, tt_acp)) { char *a = tt_u2a(v, -1, tt_acp); free(v); v = a; }   /* ASCII needs no copy */
+    DWORD n = (DWORD)strlen(v);
+    if (n + 1 > size) { free(v); return n + 1; }
+    memcpy(buf, v, n + 1); free(v);
+    return n;
+}
+static WINAPI DWORD tt_GetEnvironmentVariableW(LPCWSTR name, LPWSTR buf, DWORD size)
+{
+    if (!name || !*name) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
+    char *n8 = tt_w2u(name, -1), *v = tt_env_get(n8); free(n8);
+    if (!v) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
+    WCHAR *w = tt_u2w(v, -1); free(v);
+    DWORD n = (DWORD)tt_wcslen(w);
+    if (n + 1 > size) { free(w); return n + 1; }
+    memcpy(buf, w, (n + 1) * 2); free(w);
+    return n;
+}
+static WINAPI BOOL tt_SetEnvironmentVariableA(LPCSTR n, LPCSTR v)
+{
+    if (!n) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return FALSE; }
+    tt_env_set(tt::AU(n), tt::AU(v));
+    return TRUE;
+}
+static WINAPI BOOL tt_SetEnvironmentVariableW(LPCWSTR n, LPCWSTR v) { if (!n) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return FALSE; } char *a = tt_w2u(n, -1), *b = tt_w2u(v, -1); tt_env_set(a, b); free(a); free(b); return TRUE; }
+static LPSTR env_block_u8(void);
+static WINAPI LPSTR tt_GetEnvironmentStringsA(void)
+{
+    char *u = env_block_u8();
+    if (tt_cp_is_utf8(tt_acp)) return u;
+    size_t len = 0; while (u[len] || u[len + 1]) len++;
+    len += 2;
+    int wl = tt_mb_to_utf16(65001, u, (int)len, NULL, 0);   /* the whole double-NUL block */
+    WCHAR *w = tt_a2w(u, (int)len, 65001);
+    free(u);
+    char *a = w ? tt_w2a(w, wl, tt_acp) : NULL;
+    free(w);
+    return a;
+}
+static LPSTR env_block_u8(void)
+{
+    pthread_mutex_lock(&tt_env_lock);
+    size_t len = 1; for (int i = 0; i < tt_env_n; i++) len += strlen(tt_env[i]) + 1;
+    char *b = ((char*)malloc(len)), *p = b;
+    for (int i = 0; i < tt_env_n; i++) { size_t l = strlen(tt_env[i]) + 1; memcpy(p, tt_env[i], l); p += l; }
+    *p = 0;
+    pthread_mutex_unlock(&tt_env_lock);
+    return b;
+}
+static WINAPI LPWSTR tt_GetEnvironmentStringsW(void)
+{
+    char *a = env_block_u8();
+    size_t len = 0; while (a[len] || a[len + 1]) len++;
+    len += 2;
+    int n = tt_utf8_to_utf16(a, (int)len, NULL, 0);
+    WCHAR *w = ((WCHAR*)malloc((n + 1) * 2));
+    tt_utf8_to_utf16(a, (int)len, w, n);
+    free(a);
+    return w;
+}
+static WINAPI BOOL tt_FreeEnvironmentStringsA(LPSTR p) { free(p); return TRUE; }
+static WINAPI BOOL tt_FreeEnvironmentStringsW(LPWSTR p) { free(p); return TRUE; }
+/* RtlExpandEnvironmentStrings: the size needed (with the NUL). What fits of the result is copied: text
+ * up to count - 1 characters, a variable's value whole or not at all, with a NUL right after it (or
+ * where it would start); an unknown %NAME% is copied verbatim, an unfinished one as text (Windows,
+ * Wine's kernel32 environ tests) */
+static DWORD expand_env(const WCHAR *src, WCHAR *dst, DWORD count)
+{
+    size_t total = 1, src_len = src ? tt_wcslen(src) : 0;
+    while (src_len) {
+        const WCHAR *var; size_t len, copy; WCHAR *val = NULL;
+        if (*src != '%') {
+            for (len = 0; len < src_len && src[len] != '%'; len++) {}
+            var = src; src += len; src_len -= len; copy = len;
+        } else {
+            for (len = 1; len < src_len && src[len] != '%'; len++) {}
+            char *name = len < src_len ? tt_w2u(src + 1, (int)(len - 1)) : NULL;
+            char *v = name && *name ? tt_env_get(name) : NULL;
+            free(name);
+            if (v) {
+                val = tt_u2w(v, -1); free(v);
+                var = val; src += len + 1; src_len -= len + 1;
+                len = copy = tt_wcslen(val);
+                if (count <= copy) copy = 0;
+                if (count && dst) dst[copy] = 0;
+            } else if (len < src_len) { var = src; len++; src += len; src_len -= len; copy = len; }   /* unknown: verbatim */
+            else { var = src; src += len; src_len = 0; copy = len; }                                /* unfinished */
+        }
+        total += len;
+        if (count && dst) {
+            if (count < len) len = count;
+            if (count <= copy) copy = count - 1;
+            memcpy(dst, var, copy * sizeof(WCHAR));
+            count -= (DWORD)len; dst += copy;
+        }
+        free(val);
+    }
+    if (count && dst) *dst = 0;
+    return (DWORD)total;
+}
+static WINAPI DWORD tt_ExpandEnvironmentStringsW(LPCWSTR src, LPWSTR dst, DWORD size)
+{
+    return expand_env(src, dst, size < 0x7FFF ? size : 0x7FFF);   /* UNICODE_STRING_MAX_CHARS */
+}
+/* the A function needs one byte more than the result: with less it writes only a NUL and returns the
+ * size + 1 (Windows) */
+static WINAPI DWORD tt_ExpandEnvironmentStringsA(LPCSTR src, LPSTR dst, DWORD size)
+{
+    WCHAR *ws = src ? tt_a2w(src, -1, tt_acp) : NULL;
+    DWORD nw = expand_env(ws, NULL, 0);
+    WCHAR *wd = (WCHAR *)calloc(nw, sizeof(WCHAR));
+    if (wd) expand_env(ws, wd, nw);
+    free(ws);
+    char *a = wd ? tt_w2a(wd, -1, tt_acp) : NULL;
+    free(wd);
+    DWORD need = a ? (DWORD)strlen(a) + 1 : 1;
+    if (size > need && dst && a) memcpy(dst, a, need);
+    else if (dst) *dst = 0;
+    free(a);
+    return need >= size ? need + 1 : need;
+}
+/* the command line and argv in the ANSI code page: made once (the program may keep the pointers) */
+char *tt_cmdline_acp(void)
+{
+    static std::atomic<char *> c;
+    char *r = c.load(std::memory_order_acquire);
+    if (r) return r;
+    r = tt_cp_is_utf8(tt_acp) ? tt_cmdline_a : tt_u2a(tt_cmdline_a, -1, tt_acp);
+    char *expected = nullptr;
+    if (!c.compare_exchange_strong(expected, r, std::memory_order_acq_rel)) { if (r != tt_cmdline_a) free(r); r = expected; }
+    return r;
+}
+static WINAPI LPSTR tt_GetCommandLineA(void) { return tt_cmdline_acp(); }
+static WINAPI LPWSTR tt_GetCommandLineW(void) { return tt_cmdline_w; }
+
+typedef struct { DWORD cb; LPSTR lpReserved, lpDesktop, lpTitle; DWORD dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags; WORD wShowWindow, cbReserved2; BYTE *lpReserved2; HANDLE hStdInput, hStdOutput, hStdError; } STARTUPINFOA;
+static WINAPI void tt_GetStartupInfoA(STARTUPINFOA *si)
+{
+    memset(si, 0, sizeof *si); si->cb = sizeof *si; si->wShowWindow = 1;
+    si->hStdInput = tt_std_handle(0); si->hStdOutput = tt_std_handle(1); si->hStdError = tt_std_handle(2);
+    if (tt_spawn_info && tt_spawn_info->size >= sizeof(tt_spawn_shared) && tt_spawn_info->reserved2_size) {
+        si->cbReserved2 = (WORD)tt_spawn_info->reserved2_size;
+        si->lpReserved2 = (BYTE *)tt_spawn_info + tt_spawn_info->reserved2_off;
+    }
+}
+static WINAPI void tt_GetStartupInfoW(STARTUPINFOA *si) { tt_GetStartupInfoA(si); }
+
+TT_EXPORTS("kernel32", process_env, TT_X(GetEnvironmentVariableA), TT_X(GetEnvironmentVariableW), TT_X(SetEnvironmentVariableA),
+    TT_X(SetEnvironmentVariableW), TT_X(GetEnvironmentStringsA), TT_X(GetEnvironmentStringsW),
+    { "GetEnvironmentStrings", (void *)tt_GetEnvironmentStringsA }, TT_X(FreeEnvironmentStringsA), TT_X(FreeEnvironmentStringsW),
+    TT_X(ExpandEnvironmentStringsA), TT_X(ExpandEnvironmentStringsW), TT_X(GetCommandLineA), TT_X(GetCommandLineW), TT_X(GetStartupInfoA),
+    TT_X(GetStartupInfoW))

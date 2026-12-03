@@ -7,7 +7,10 @@ only for tasks on the language rules or overall architecture (day-to-day rules a
 `docs/arch/testing.md`. `README.md` is for users.
 
 ## Source map (src/; `*_internal.h` = shared declarations of a split file group)
-- process.md: process, ntdll_thread, ntdll_vm, ntdll_sysinfo, ntdll_obj, kernel32*, seh*, codepage, nls, fiber, spawn
+- process.md: ntdll_thread, ntdll_vm, ntdll_sysinfo, ntdll_obj, kernel32*, seh*, codepage, nls, fiber, spawn;
+  process (TEB/PEB, thread list, CreateThread, entry point), process_env (path mapping, prefix, environment,
+  command line), process_suspend (SuspendThread, signal handler, no-suspend regions, thread contexts),
+  process_thread (priorities, affinity, ExitProcess/TerminateThread)
 - loader.md: loader, ntdll_ldr, actctx, ordinals, optional_dlls, unixlib | sync.md: sync, shobj, kuser, iocp, uring, threadpool
 - window.md: messages, nonclient, menu, msgbox, dialog, display, clipboard, oleclip, imm, oledrag, xwindow, xembed, comctl32 controls;
   user32 (queues, window table, classes, monitors, geometry helpers, hooks, exports), user32_xlate (A/W

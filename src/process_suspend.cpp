@@ -1,0 +1,1903 @@
+/* process_suspend.cpp: where a thread may be stopped, the suspend signal handler, no-suspend regions and
+ * condition variables, SuspendThread/ResumeThread, thread contexts (split from process.cpp) */
+#include "process_internal.h"
+
+/* SuspendThread on a running thread: a signal stops it in a handler that saves its registers
+ * (GetThreadContext reads them, SetThreadContext changes them) and waits on a futex until the
+ * count drops to zero. Suspension is synchronous: SuspendThread returns once the thread stopped. */
+extern void tt_ucontext_to_context(const void *uc, CONTEXT *c);
+extern void tt_context_to_ucontext(const CONTEXT *c, void *uc);
+/* ---- where a thread may be stopped ----
+ * Titania's own locks are no-suspend regions (titania.h). libc's are not counted anywhere: instead a thread is
+ * not stopped while it executes inside libc, the dynamic linker, libstdc++ or libgcc_s (their arena, stdio,
+ * dl, time-zone and unwinder locks are held only while the PC is in there). The handler then answers "busy"
+ * and the suspender signals again a few dozen microseconds later. (An earlier version made malloc & co.
+ * regions by defining them in the executable: 1-2 ns on every allocation, and stdio, malloc_trim and the dl
+ * locks were still open.) One refinement keeps that from starving the suspender:
+ *  - A system call is a place to stop: the signal is delivered when the call returns (or is put back to be
+ *    restarted), so a thread that does I/O in a loop always shows up on the instruction after it. What it can
+ *    hold there is a stream's own lock at most. Not so in the calls malloc makes under its arena locks (mmap,
+ *    munmap, mremap, brk, madvise, mprotect): there it is busy.
+ * (The string and memory functions cannot be stop points: realloc copies under its arena's lock.) */
+struct pc_range { uintptr_t lo, hi; };
+static pc_range nostop[24], memcalls[16], libc_text[4], ldso_text[4];
+static int nlibc_text, nldso_text;
+#ifndef __x86_64__
+static uintptr_t vsyscall_stub;   /* __kernel_vsyscall */
+#endif
+static int nnostop, nmemcalls;
+static int nostop_collect(struct dl_phdr_info *info, size_t, void *)
+{
+    const char *n = info->dlpi_name ? info->dlpi_name : "";
+    const char *b = strrchr(n, '/'); b = b ? b + 1 : n;
+    static const char *const libs[] = { "libc.so", "ld-linux", "libstdc++.so", "libgcc_s.so", "libpthread.so" };
+    bool take = false;
+    for (const char *l : libs) if (!strncmp(b, l, strlen(l))) take = true;
+    if (!take) return 0;
+    for (int i = 0; i < info->dlpi_phnum && nnostop < (int)(sizeof nostop / sizeof nostop[0]); i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X)) continue;
+        nostop[nnostop].lo = info->dlpi_addr + ph->p_vaddr; nostop[nnostop].hi = nostop[nnostop].lo + ph->p_memsz; nnostop++;
+        if (!strncmp(b, "libc.so", 7) && nlibc_text < (int)(sizeof libc_text / sizeof libc_text[0])) libc_text[nlibc_text++] = nostop[nnostop - 1];
+        if (!strncmp(b, "ld-linux", 8) && nldso_text < (int)(sizeof ldso_text / sizeof ldso_text[0])) ldso_text[nldso_text++] = nostop[nnostop - 1];
+    }
+    return 0;
+}
+/* a function of libc itself (the executable defines some of these names too: its munmap is a debugging wrapper) */
+static void *libc_handle;
+static bool sym_range(const char *name, pc_range *r)
+{
+    void *a = dlsym(libc_handle ? libc_handle : RTLD_DEFAULT, name);
+    Dl_info di; ElfW(Sym) *sym = NULL;
+    if (!a || !dladdr1(a, &di, (void **)&sym, RTLD_DL_SYMENT) || !sym || !sym->st_size) return false;
+    r->lo = (uintptr_t)a; r->hi = r->lo + sym->st_size;
+    return true;
+}
+static inline bool in_ranges(const pc_range *r, int n, uintptr_t pc);
+/* suspend_at_return's table: the functions (by the start of their unwind entry) whose return is a place to stop */
+static uintptr_t ret_adm[128];
+static int nret_adm;
+static bool pe_walk_ok;   /* the stop handler may walk host frames (pe_find): the unwinder takes no lock, no shadow stack */
+static const uintptr_t *libc_exports;   /* while nostop_init runs: every function libc exports, sorted */
+static size_t nlibc_exports;
+/* the unwind entry (FDE) that covers pc: the function's start and end. libgcc's lookup (lock-free with glibc
+ * >= 2.35: _dl_find_object); glibc's tables are all "pc-relative, 4 bytes", anything else is not understood. */
+struct tt_eh_bases { void *tbase, *dbase, *func; };
+extern "C" const void *_Unwind_Find_FDE(void *pc, struct tt_eh_bases *bases);
+static bool fde_range(uintptr_t pc, pc_range *r)
+{
+    tt_eh_bases b = {};
+    const uint8_t *f = (const uint8_t *)_Unwind_Find_FDE((void *)pc, &b);
+    if (!f || !b.func) return false;
+    int32_t rel; uint32_t len;
+    memcpy(&rel, f + 8, 4); memcpy(&len, f + 12, 4);
+    if ((uintptr_t)(f + 8) + (intptr_t)rel != (uintptr_t)b.func || !len) return false;
+    r->lo = (uintptr_t)b.func; r->hi = r->lo + len;
+    return pc >= r->lo && pc < r->hi;
+}
+static bool ret_admitted(uintptr_t fn) { for (int i = 0; i < nret_adm; i++) if (ret_adm[i] == fn) return true; return false; }
+static bool libc_exported(uintptr_t fn)
+{
+    size_t lo = 0, hi = nlibc_exports;
+    while (lo < hi) { size_t mid = (lo + hi) / 2; if (libc_exports[mid] < fn) lo = mid + 1; else hi = mid; }
+    return lo < nlibc_exports && libc_exports[lo] == fn;
+}
+/* fn (the start of an unwind entry inside libc) is admitted, and so is what it jumps to at its end: glibc's
+ * malloc, free, calloc and memalign leave through "jmp" into internal functions (their slow paths), which are
+ * then the outermost libc frame. Those are found in the function's own code: a "jmp rel32" (E9) that leaves
+ * the function and lands exactly on the start of another unwind entry of libc that is no exported function.
+ * (The bytes are scanned, not decoded: an E9 inside another instruction counts only if those four conditions
+ * hold for the address it happens to form.) Two levels: the targets' own jumps as well. */
+static void ret_admit(uintptr_t fn, int depth)
+{
+    pc_range r;
+    if (ret_admitted(fn) || nret_adm >= (int)(sizeof ret_adm / sizeof ret_adm[0])) return;
+    if (!fde_range(fn, &r) || r.lo != fn || r.hi - r.lo > (1u << 16)) return;
+    ret_adm[nret_adm++] = fn;
+    if (depth <= 0 || !libc_exports) return;
+    for (const uint8_t *p = (const uint8_t *)r.lo; (uintptr_t)p + 5 <= r.hi; p++) {
+        if (*p != 0xE9) continue;
+        int32_t rel; memcpy(&rel, p + 1, 4);
+        uintptr_t tgt = (uintptr_t)p + 5 + (intptr_t)rel;
+        pc_range tr;
+        if ((tgt >= r.lo && tgt < r.hi) || !in_ranges(libc_text, nlibc_text, tgt) || libc_exported(tgt)) continue;
+        if (fde_range(tgt, &tr) && tr.lo == tgt) ret_admit(tgt, depth - 1);
+    }
+}
+/* The dynamic linker's own locks. A host library that calls dlopen itself (the Vulkan loader loading an ICD,
+ * NSS, gconv; Titania's own calls are no-suspend regions) holds the load lock while the new library's
+ * constructors run, and those run with the PC in that library: outside libc and ld.so, a place to stop by the
+ * rules above. Stopped there, the thread kept the lock, and the suspender's next dlopen, dlsym or
+ * dl_iterate_phdr (a GC that loads a library, an unwinder of an older libgcc) waited until the thread was resumed,
+ * which the suspender never got to: a hang that Windows does not have (its loader lock is only held for PE
+ * DLLs, whose DllMain a suspension may indeed stop). The same with the lock dl_iterate_phdr holds around its
+ * callbacks. So a thread that owns one of them is "busy" like a thread inside libc: the suspender asks again and
+ * the thread stops once it has let go (and is out of libc), which is where SuspendThread then returns.
+ * The locks are recursive pthread mutexes in ld.so's _rtld_global (the load lock, the write lock dl_iterate_phdr
+ * takes, the TLS lock, one per namespace); their owner field is the owning thread's ID. They are found by
+ * their initial state (no thread holds one while Titania starts) and the finding is checked: inside a
+ * dl_iterate_phdr callback one of them must be ours. (A false match is harmless: its "owner" word is some other
+ * field of the structure, which would have to hold this thread's ID.) Anything else (another libc) and the table stays
+ * empty: the old behaviour, a thread is stopped wherever its PC allows. */
+static pthread_mutex_t *ldso_locks[64];
+static int nldso_locks;
+static bool ldso_lock_held(pid_t tid)
+{
+    for (int i = 0; i < nldso_locks; i++) if (__atomic_load_n(&ldso_locks[i]->__data.__owner, __ATOMIC_RELAXED) == tid) return true;
+    return false;
+}
+static int ldso_locks_check(struct dl_phdr_info *, size_t, void *arg)
+{
+    pid_t me = (pid_t)syscall(SYS_gettid);
+    int *r = (int *)arg;   /* [0] how many of them are ours, [1] the index of the first */
+    r[0] = 0;
+    for (int i = 0; i < nldso_locks; i++) if (ldso_locks[i]->__data.__owner == me && !r[0]++) r[1] = i;
+    return 1;
+}
+static void ldso_locks_init(void)
+{
+    void *g = dlsym(RTLD_DEFAULT, "_rtld_global");
+    Dl_info di; ElfW(Sym) *sym = NULL;
+    if (!g || !dladdr1(g, &di, (void **)&sym, RTLD_DL_SYMENT) || !sym || sym->st_size < sizeof(pthread_mutex_t)) return;
+    static const pthread_mutex_t fresh = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    const size_t al = alignof(pthread_mutex_t);
+    uintptr_t lo = ((uintptr_t)g + al - 1) & ~(uintptr_t)(al - 1), hi = (uintptr_t)g + sym->st_size;
+    for (uintptr_t p = lo; p + sizeof(pthread_mutex_t) <= hi && nldso_locks < (int)(sizeof ldso_locks / sizeof ldso_locks[0]); p += al)
+        if (!memcmp((const void *)p, &fresh, sizeof fresh)) ldso_locks[nldso_locks++] = (pthread_mutex_t *)p;
+    /* (every position is looked at, also inside a match: a field that happens to read 1 in front of a lock makes
+     * a false match that overlaps the real one; skipping past it lost i386's load lock) */
+    int mine[2] = { -1, -1 };
+    dl_iterate_phdr(ldso_locks_check, mine);
+    if (mine[0] < 1) {
+        if (nldso_locks) tt_log("the dynamic linker's locks were not recognised (%d candidates, %d held in dl_iterate_phdr): a thread may be suspended holding one\n", nldso_locks, mine[0]);
+        nldso_locks = 0;
+        return;
+    }
+    /* The load lock, the one dlopen holds, is right in front of that write lock (_dl_load_lock, then
+     * _dl_load_write_lock in every glibc since 2.3). Held by another thread right now (an LD_PRELOAD's or a
+     * driver's dlopen), it did not read as fresh: taken by its place then, a recursive mutex with an owner.
+     * (Review 100 F5: only the write lock was validated, and a load lock held at startup left N4 off for dlopen.) */
+    pthread_mutex_t *load = (pthread_mutex_t *)((uintptr_t)ldso_locks[mine[1]] - sizeof(pthread_mutex_t));
+    bool have = false;
+    for (int i = 0; i < nldso_locks; i++) have |= ldso_locks[i] == load;
+    if (!have && mine[0] == 1 && (uintptr_t)load >= (uintptr_t)g && nldso_locks < (int)(sizeof ldso_locks / sizeof ldso_locks[0])
+        && load->__data.__kind == fresh.__data.__kind && load->__data.__owner) {
+        ldso_locks[nldso_locks++] = load;
+        have = true;
+    }
+    if (!have) tt_log("the dynamic linker's load lock was not found in front of its write lock: a thread inside dlopen may be suspended holding it\n");
+}
+/* Is the unwinder's frame lookup free of locks? libgcc 13 and later keep registered frames (a JIT's, Mesa's LLVM)
+ * in a lock-free table; older ones take object_mutex there, and a handler that interrupts its holder would wait
+ * for good. The libgcc_s in use is known by the newest version node it defines (GCC_13.0.0 and later); an
+ * unwinder linked in statically is the compiler's own. (Review 82 R2: only glibc's side was checked.) */
+static int gcc_verdef_max;
+static int gcc_verdef_scan(struct dl_phdr_info *info, size_t, void *)
+{
+    const char *n = info->dlpi_name ? info->dlpi_name : "", *b = strrchr(n, '/'); b = b ? b + 1 : n;
+    if (strncmp(b, "libgcc_s.so", 11)) return 0;
+    const ElfW(Dyn) *dyn = NULL;
+    for (int i = 0; i < info->dlpi_phnum; i++) if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) dyn = (const ElfW(Dyn) *)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+    if (!dyn) return 1;
+    const char *strtab = NULL; const ElfW(Verdef) *vd = NULL; size_t nvd = 0;
+    for (const ElfW(Dyn) *d = dyn; d->d_tag != DT_NULL; d++) {
+        uintptr_t v = d->d_un.d_ptr; if (v < info->dlpi_addr) v += info->dlpi_addr;
+        if (d->d_tag == DT_STRTAB) strtab = (const char *)v;
+        if (d->d_tag == DT_VERDEF) vd = (const ElfW(Verdef) *)v;
+        if (d->d_tag == DT_VERDEFNUM) nvd = d->d_un.d_val;
+    }
+    for (size_t i = 0; vd && strtab && i < nvd && i < 256; i++) {
+        const ElfW(Verdaux) *a = (const ElfW(Verdaux) *)((const char *)vd + vd->vd_aux);
+        int major = 0;
+        if (sscanf(strtab + a->vda_name, "GCC_%d.", &major) == 1 && major > gcc_verdef_max) gcc_verdef_max = major;
+        if (!vd->vd_next) break;
+        vd = (const ElfW(Verdef) *)((const char *)vd + vd->vd_next);
+    }
+    return 1;
+}
+static bool unwinder_lock_free(void)
+{
+    Dl_info di = {};
+    if (!dladdr((void *)_Unwind_Backtrace, &di) || !di.dli_fname) return false;
+    const char *b = strrchr(di.dli_fname, '/'); b = b ? b + 1 : di.dli_fname;
+    if (strncmp(b, "libgcc_s.so", 11)) return __GNUC__ >= 13;   /* (static libgcc_eh: this compiler's) */
+    gcc_verdef_max = 0;
+    dl_iterate_phdr(gcc_verdef_scan, NULL);
+    return gcc_verdef_max >= 13;
+}
+static _Unwind_Reason_Code unwind_first(struct _Unwind_Context *, void *) { return _URC_END_OF_STACK; }
+static void nostop_init(void)
+{
+    ldso_locks_init();
+    dl_iterate_phdr(nostop_collect, NULL);
+    libc_handle = (dlopen)("libc.so.6", RTLD_LAZY | RTLD_NOLOAD);
+#ifndef __x86_64__
+    vsyscall_stub = (uintptr_t)getauxval(AT_SYSINFO);
+#endif
+    for (const char *n : { "mmap", "mmap64", "munmap", "mremap", "brk", "sbrk", "madvise", "mprotect" })
+        if (nmemcalls < 15 && sym_range(n, &memcalls[nmemcalls])) nmemcalls++;
+    pc_range m = { ~(uintptr_t)0, 0 }, r;   /* the allocator's own code, should it make those calls inline */
+    for (const char *n : { "malloc", "free", "calloc", "realloc", "memalign", "aligned_alloc", "posix_memalign", "valloc", "pvalloc",
+                           "malloc_trim", "malloc_usable_size", "mallopt", "mallinfo2", "malloc_info", "malloc_stats" })
+        if (sym_range(n, &r)) { if (r.lo < m.lo) m.lo = r.lo; if (r.hi > m.hi) m.hi = r.hi; }
+    if (m.hi && m.hi - m.lo < (1u << 20)) memcalls[nmemcalls++] = m;
+#ifndef __x86_64__
+    /* at_syscall knows libc's helper for system calls with six arguments by its code ("call *%gs:0x10; pop %ebp;
+     * pop %edi; pop %ebx; ret"). A libc built differently would silently make malloc's mmap2 a place to stop:
+     * say so. */
+    {
+        static const uint8_t helper[] = { 0x65, 0xFF, 0x15, 0x10, 0x00, 0x00, 0x00, 0x5D, 0x5F, 0x5B, 0xC3 };
+        bool found = false;
+        for (int i = 0; i < nlibc_text && !found; i++)
+            found = memmem((const void *)libc_text[i].lo, libc_text[i].hi - libc_text[i].lo, helper, sizeof helper) != NULL;
+        if (nlibc_text && !found) tt_log("libc's six-argument system call helper is not the one known: a thread may be suspended inside malloc's mmap\n");
+    }
+#endif
+    /* every function libc exports, sorted: its .dynsym, counted through the GNU hash table */
+    struct link_map *lm = NULL;
+    if (!libc_handle || dlinfo(libc_handle, RTLD_DI_LINKMAP, &lm) || !lm || !lm->l_ld) return;
+    const ElfW(Sym) *symtab = NULL; const uint32_t *gnu = NULL;
+    for (const ElfW(Dyn) *d = lm->l_ld; d->d_tag != DT_NULL; d++) {
+        uintptr_t v = d->d_un.d_ptr; if (v < lm->l_addr) v += lm->l_addr;
+        if (d->d_tag == DT_SYMTAB) symtab = (const ElfW(Sym) *)v;
+        if (d->d_tag == DT_GNU_HASH) gnu = (const uint32_t *)v;
+    }
+    if (!symtab || !gnu) return;
+    uint32_t nbuckets = gnu[0], symoffset = gnu[1], bloom_size = gnu[2], nsyms = 0;
+    const uint32_t *buckets = (const uint32_t *)((const ElfW(Addr) *)(gnu + 4) + bloom_size), *chain = buckets + nbuckets;
+    for (uint32_t i = 0; i < nbuckets; i++) {
+        uint32_t k = buckets[i];
+        if (k < symoffset) continue;
+        while (!(chain[k - symoffset] & 1)) k++;
+        if (k + 1 > nsyms) nsyms = k + 1;
+    }
+    uintptr_t *tab = nsyms ? (uintptr_t *)malloc(nsyms * sizeof *tab) : NULL;
+    if (!tab) return;
+    size_t n = 0;
+    for (uint32_t i = 0; i < nsyms; i++) {
+        int type = ELF64_ST_TYPE(symtab[i].st_info);   /* (the same macro for both classes) */
+        if ((type == STT_FUNC || type == STT_GNU_IFUNC) && symtab[i].st_shndx != SHN_UNDEF && symtab[i].st_value) tab[n++] = lm->l_addr + symtab[i].st_value;
+    }
+    qsort(tab, n, sizeof *tab, [](const void *x, const void *y) { uintptr_t p = *(const uintptr_t *)x, q = *(const uintptr_t *)y; return p < q ? -1 : p > q; });
+    libc_exports = tab; nlibc_exports = n;
+    /* The functions whose return is a place to stop (suspend_at_return): the allocator's entry points and the
+     * memory and string functions, by name, and nothing else. dlsym gives the implementation the calls really
+     * reach (the IFUNC's choice for this CPU); ret_admit adds the internal functions these leave through. */
+    bool shadow_stack = false;
+#ifdef __x86_64__
+    { unsigned long features = 0; shadow_stack = syscall(SYS_arch_prctl, 0x5005 /* ARCH_SHSTK_STATUS */, &features) == 0 && (features & 1); }
+#endif
+    int glibc_major = 0, glibc_minor = 0;
+    sscanf(gnu_get_libc_version(), "%d.%d", &glibc_major, &glibc_minor);
+    if (shadow_stack) tt_log("shadow stacks are on: SuspendThread does not stop threads at the return from libc calls\n");
+    else if (glibc_major < 2 || (glibc_major == 2 && glibc_minor < 35)) { }   /* its unwinder's lookup takes a lock */
+    else if (!unwinder_lock_free()) tt_log("libgcc older than 13: SuspendThread does not stop threads at the return from libc calls\n");
+    else if ((pe_walk_ok = true)) for (const char *name : { "malloc", "calloc", "realloc", "free", "reallocarray", "memalign", "aligned_alloc", "posix_memalign", "valloc",
+                           "malloc_usable_size", "memset", "memcpy", "memmove", "mempcpy", "memcmp", "bcmp", "memchr", "memrchr",
+                           "strlen", "strnlen", "strcmp", "strncmp", "strcpy", "strncpy", "strcat", "strchr", "strrchr", "strstr",
+                           "strdup", "wcslen", "wmemset", "wmemcpy", "wmemmove", "wcscmp", "wcscpy", "wcschr" }) {
+        void *a = dlsym(libc_handle, name);
+        if (a && in_ranges(libc_text, nlibc_text, (uintptr_t)a)) ret_admit((uintptr_t)a, 2);
+    }
+    /* libgcc before 14 sets up its register sizes (pthread_once) on the first unwind: not inside a stop handler that
+     * interrupted that very setup (review 178 L2) */
+    if (pe_walk_ok) _Unwind_Backtrace(unwind_first, NULL);
+    libc_exports = NULL; nlibc_exports = 0;
+    free(tab);
+    /* (review 82 R3: a libc where the table collapses to a handful of entries is noticed; 46 on glibc 2.44 x86-64) */
+    if (tt_debug) tt_log("suspend: %d functions whose return is a place to stop, %d dynamic-linker locks\n", nret_adm, nldso_locks);
+}
+static inline bool in_ranges(const pc_range *r, int n, uintptr_t pc) { for (int i = 0; i < n; i++) if (pc >= r[i].lo && pc < r[i].hi) return true; return false; }
+#ifdef __x86_64__
+#define UC_PC(uc) ((uintptr_t)((ucontext_t *)(uc))->uc_mcontext.gregs[REG_RIP])
+#define UC_SP(uc) ((uintptr_t)((ucontext_t *)(uc))->uc_mcontext.gregs[REG_RSP])
+#else
+#define UC_PC(uc) ((uintptr_t)((ucontext_t *)(uc))->uc_mcontext.gregs[REG_EIP])
+#define UC_SP(uc) ((uintptr_t)((ucontext_t *)(uc))->uc_mcontext.gregs[REG_ESP])
+#endif
+static inline bool syscall_insn(const uint8_t *p) { return (p[0] == 0x0F && (p[1] == 0x05 || p[1] == 0x34)) || (p[0] == 0xCD && p[1] == 0x80); }
+/* The thread is on a system call: about to make it, put back on it to restart it, or just returned from it.
+ * *caller: the code that made the call (i386 libc calls through the vDSO: the return address on the stack). */
+static bool at_syscall(void *uc, uintptr_t *caller)
+{
+    const uint8_t *pc = (const uint8_t *)UC_PC(uc);
+    /* Only where system calls are made is the code looked at: libc and its companions, and on i386 the vDSO's
+     * stub. Anywhere else the thread is not on one. (Bug: the two bytes before any interrupted PC were read:
+     * SuspendThread on a thread running at the first byte of a page with an unreadable page below it, JIT code
+     * or a trampoline, crashed the process in the signal handler.) */
+    bool lib = in_ranges(nostop, nnostop, (uintptr_t)pc) && in_ranges(nostop, nnostop, (uintptr_t)pc + 1);
+    bool before = lib && in_ranges(nostop, nnostop, (uintptr_t)pc - 2);
+#ifdef __x86_64__
+    if (!lib) return false;
+    /* after one: "syscall" leaves its return address in rcx (the bytes alone can be the tail of another instruction) */
+    if (before && syscall_insn(pc - 2) && (uintptr_t)((ucontext_t *)uc)->uc_mcontext.gregs[REG_RCX] != (uintptr_t)pc) before = false;
+#else
+    if (!lib) {
+        if ((uintptr_t)pc - vsyscall_stub >= 32) return false;
+        before = (uintptr_t)pc - vsyscall_stub >= 2;
+    }
+#endif
+    if (!syscall_insn(pc) && !(before && syscall_insn(pc - 2))) return false;
+    *caller = (uintptr_t)pc;
+#ifndef __x86_64__
+    /* __kernel_vsyscall: "int $0x80; ret", or "push %ecx; push %edx; push %ebp; mov %esp,%ebp; sysenter|syscall; int $0x80; pop %ebp; ..." */
+    if (!in_ranges(nostop, nnostop, (uintptr_t)pc)) {
+        const uint8_t *after = syscall_insn(pc) ? pc + 2 : pc;
+        if (syscall_insn(after)) after += 2;   /* sysenter followed by the int $0x80 its restart uses */
+        const uintptr_t *sp = (const uintptr_t *)UC_SP(uc);
+        int ret = *after == 0xC3 ? 0 : 3;
+        *caller = sp[ret];
+        /* libc's helper for calls with six arguments (mmap2 among them): "push %ebx; push %edi; push %ebp; ...; call
+         * *%gs:0x10; pop %ebp; pop %edi; pop %ebx; ret": the code that made the call is one frame up. (Found by
+         * the suspend test: a thread stopped in malloc's mmap, arena locked.) */
+        const uint8_t *c = (const uint8_t *)*caller;
+        if (in_ranges(nostop, nnostop, *caller) && c[0] == 0x5D && c[1] == 0x5F && c[2] == 0x5B && c[3] == 0xC3 && c[-7] == 0x65 && c[-6] == 0xFF && c[-5] == 0x15)
+            *caller = sp[ret + 4];
+    }
+#endif
+    return true;
+}
+/* true: do not stop here, the suspender asks again */
+static int guard_fault_test, guard_faults __attribute__((unused));   /* test hook op 44 (x86-64) */
+static bool pc_no_stop(void *uc)
+{
+    uintptr_t pc = UC_PC(uc), caller;
+    /* busy: the calls malloc makes under its arena lock, and every call of the dynamic linker (it reads and maps
+     * files under its load lock when a host library calls dlopen: the Vulkan loader's ICDs, NSS and gconv
+     * modules; stopped there, the thread kept that lock and the suspender's next dlopen waited for good).
+     * Still open: the constructors of the library being loaded run under that lock with the PC in the library. */
+    if (at_syscall(uc, &caller)) return in_ranges(nostop, nnostop, caller) && (in_ranges(memcalls, nmemcalls, caller) || in_ranges(ldso_text, nldso_text, caller));
+    /* host code's system call repeated by tt_sud_host_entry (syscall.cpp), whose selector says ALLOW: on the
+     * call itself the same rule for the code that made it (ld.so's); anywhere else in it, a few instructions */
+    extern int tt_syscall_host_entry_pc(uintptr_t pc, uintptr_t *caller);
+    if (int h = tt_syscall_host_entry_pc(pc, &caller)) return h == 2 || __atomic_load_n(&guard_fault_test, __ATOMIC_RELAXED) || in_ranges(memcalls, nmemcalls, caller) || in_ranges(ldso_text, nldso_text, caller);
+#ifndef __x86_64__
+    /* in the vDSO's system-call stub, before or after the call itself (its pushes and pops): whoever called it
+     * is not known from here. (Found by the suspend test: stopped on the way into malloc's munmap.) */
+    if (pc - vsyscall_stub < 32) return true;
+#endif
+    return in_ranges(nostop, nnostop, pc);
+}
+static bool in_waiting_syscall(void *uc) { uintptr_t caller; return at_syscall(uc, &caller); }
+/* A thread that lives inside libc (a loop of large zeroed allocations spends 99 % of its time in calloc's
+ * memset) is hardly ever met outside it by asking again: SuspendThread took 11-170 ms at worst there. So the
+ * handler, when it answers "busy" from inside libc itself, arranges for the stop to happen when the libc call
+ * returns: it walks the libc frames with their unwind tables up to the first frame outside libc and puts a
+ * trampoline in place of that return address. Back out of libc no libc lock is held, and the thread stops
+ * there before it runs any more of its caller.
+ * Only when the function of the outermost libc frame, the one that will return to the caller, is in the table
+ * nostop_init builds (ret_adm): the allocator's entry points and the memory and string functions by name, the
+ * implementations those names resolve to, and the internal functions they jump to at their end. These return
+ * once, do not look at who called them and call nothing back. Everything else is refused and the suspender
+ * keeps asking, as before: setjmp, vfork, dlsym, and every function that calls back into the program (qsort,
+ * nftw: an unwind from the callback would meet the trampoline). (Bug: the rule was "one of those names, or any
+ * function libc does not export". 252 exported functions of glibc 2.44 end in a jump to such an internal
+ * function or have .cold/.part fragments, stdio, strtod, pthread_mutex_lock and qsort_r among them, and all of
+ * them were stopped at their return.) An exported function outside the table that ends in a jump to one inside
+ * (closedir's free) is stopped at that one's return: it has finished by then.
+ * A fault inside the unwinder (wrong tables) or in the reads here comes back through tt_unwind_guard.
+ * The unwinder runs in the signal handler: _Unwind_Backtrace takes no lock with glibc >= 2.35
+ * (_dl_find_object) and libgcc >= 13 (lock-free table of registered frames, which a JIT such as Mesa's LLVM
+ * fills). Older ones can take dl_iterate_phdr's or libgcc's object lock; a handler that interrupts their
+ * holder would wait for it. Titania's packages build against newer ones; nostop_init refuses the mechanism
+ * on an older glibc. The handler needs some 5 KiB of stack for the walk. */
+extern "C" char tt_susp_ret_tramp[];
+__thread sigjmp_buf *tt_unwind_guard;   /* the fault handlers (seh.cpp, seh32.cpp) jump here when set */
+static __thread uintptr_t susp_ret_addr, *susp_ret_slot;
+static uint32_t susp_ret_stops, susp_busy_answers;   /* statistics (test hook) */
+/* The trampoline. It is entered by the libc function's "ret": the stack pointer is where the caller expects it,
+ * and everything a function can return a result in is live and must reach the caller unchanged: rax and rdx,
+ * xmm0 and xmm1, st(0) and st(1) (long double, complex) -- eax, edx and st(0) on i386. (Bug: only rax and rdx
+ * were kept. The stop's own code cleared xmm0 (stop_signal's memset): strtod, atof and sscanf("%lf") returned
+ * 0.0 when the thread was stopped at their return.) The integer pair is pushed, the whole x87/SSE state goes
+ * through fxsave/fxrstor, so nothing the stop runs (or a compiler makes of it) can touch a result. A
+ * SetThreadContext while it is stopped there changes the registers of the stop's system call; of those the
+ * integer and floating-point result registers are put back by the trampoline, as at any stop inside a call.
+ * Unwind information: the frame's CFA is the stack pointer at entry and the return address is in the slot it
+ * came from once tt_susp_ret_take has put it back, so stack dumps, core files and perf walk on into the caller
+ * while a thread is stopped here. Before that (and for a walker that meets the trampoline's address in a
+ * swapped slot of a call still running: the real address is in a thread-local then, out of reach of a table)
+ * the return address is "undefined": the walk ends cleanly. The nop in front is part of the table's range:
+ * walkers look up "return address - 1".
+ * Shadow stacks (CET SHSTK): a return to an address the matching call did not push is a control-protection
+ * fault. Titania is not built with -fcf-protection and its assembly carries no SHSTK note, so glibc never
+ * turns the shadow stack on; should a build or a kernel policy do so, nostop_init sees it and the trampoline
+ * is not used (the suspender keeps asking instead). */
+extern "C" uintptr_t tt_susp_ret_take(void);
+extern "C" void tt_susp_ret_stop(void);
+#ifdef __x86_64__
+__asm__(".pushsection .text\n.type tt_susp_ret_tramp,@function\n"
+        "    .cfi_startproc\n    .cfi_def_cfa %rsp, 0\n    .cfi_undefined %rip\n"
+        "    nop\n"
+        ".globl tt_susp_ret_tramp\n"
+        "tt_susp_ret_tramp:\n"
+        "    subq $8, %rsp\n    .cfi_adjust_cfa_offset 8\n"                    /* the return address goes here */
+        "    pushq %rax\n    .cfi_adjust_cfa_offset 8\n"                       /* the libc function's result */
+        "    pushq %rdx\n    .cfi_adjust_cfa_offset 8\n"
+        "    pushq %rbp\n    .cfi_adjust_cfa_offset 8\n    .cfi_offset %rbp, -32\n"
+        "    movq %rsp, %rbp\n    .cfi_def_cfa_register %rbp\n"
+        "    subq $512, %rsp\n    andq $-16, %rsp\n"
+        "    fxsave64 (%rsp)\n"                                                /* xmm0/xmm1, st(0)/st(1), and the rest */
+        "    call tt_susp_ret_take\n"
+        "    movq %rax, 24(%rbp)\n    .cfi_offset %rip, -8\n"
+        "    call tt_susp_ret_stop\n"
+        "    fxrstor64 (%rsp)\n"
+        "    movq %rbp, %rsp\n    popq %rbp\n    .cfi_def_cfa %rsp, 24\n    .cfi_restore %rbp\n"
+        "    popq %rdx\n    .cfi_adjust_cfa_offset -8\n"
+        "    popq %rax\n    .cfi_adjust_cfa_offset -8\n"
+        "    ret\n    .cfi_endproc\n.size tt_susp_ret_tramp,.-tt_susp_ret_tramp\n.popsection\n");
+#else
+__asm__(".pushsection .text\n.type tt_susp_ret_tramp,@function\n"
+        "    .cfi_startproc\n    .cfi_def_cfa %esp, 0\n    .cfi_undefined %eip\n"
+        "    nop\n"
+        ".globl tt_susp_ret_tramp\n"
+        "tt_susp_ret_tramp:\n"
+        "    subl $4, %esp\n    .cfi_adjust_cfa_offset 4\n"
+        "    pushl %eax\n    .cfi_adjust_cfa_offset 4\n"
+        "    pushl %edx\n    .cfi_adjust_cfa_offset 4\n"
+        "    pushl %ebp\n    .cfi_adjust_cfa_offset 4\n    .cfi_offset %ebp, -16\n"
+        "    movl %esp, %ebp\n    .cfi_def_cfa_register %ebp\n"
+        "    subl $512, %esp\n    andl $-16, %esp\n"
+        "    fxsave (%esp)\n"                                                  /* st(0) (float, double, long double), xmm0 */
+        "    call tt_susp_ret_take\n"
+        "    movl %eax, 12(%ebp)\n    .cfi_offset %eip, -4\n"
+        "    call tt_susp_ret_stop\n"
+        "    fxrstor (%esp)\n"
+        "    movl %ebp, %esp\n    popl %ebp\n    .cfi_def_cfa %esp, 12\n    .cfi_restore %ebp\n"
+        "    popl %edx\n    .cfi_adjust_cfa_offset -4\n"
+        "    popl %eax\n    .cfi_adjust_cfa_offset -4\n"
+        "    ret\n    .cfi_endproc\n.size tt_susp_ret_tramp,.-tt_susp_ret_tramp\n.popsection\n");
+#endif
+static void stop_signal(pid_t tid, bool force);
+static __thread bool susp_ret_probing;   /* the test hook: take the stop's path without a suspension */
+/* the libc call has returned: the address to go on at */
+extern "C" uintptr_t tt_susp_ret_take(void)
+{
+    uintptr_t ra = susp_ret_addr;
+    susp_ret_addr = 0; susp_ret_slot = NULL;
+    if (!ra) { static const char msg[] = "titania: return trampoline without a return address\n"; if (write(2, msg, sizeof msg - 1) < 0) { } abort(); }
+    return ra;
+}
+/* ... and the stop, if the suspension still stands */
+extern "C" void tt_susp_ret_stop(void)
+{
+    tt_thread *t = tt_current();
+    /* returning into code that runs under a dynamic-linker lock (malloc called by a library constructor): not here,
+     * the suspender keeps asking until the lock is free */
+    if ((__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) > 0 || susp_ret_probing) && !(nldso_locks && ldso_lock_held(t->tid))) {
+        int e = errno;   /* the libc function's */
+        __atomic_add_fetch(&susp_ret_stops, 1, __ATOMIC_RELAXED);
+        if (tt_nosuspend > 0) tt_suspend_pending = 1;   /* (never: the handler defers inside a region itself) */
+        else stop_signal((pid_t)syscall(SYS_gettid), true);
+        errno = e;
+    }
+}
+static bool pc_inside_libc(uintptr_t pc)
+{
+#ifndef __x86_64__
+    if (pc - vsyscall_stub < 32) return true;
+#endif
+    return in_ranges(libc_text, nlibc_text, pc);
+}
+struct ret_walk { uintptr_t pc, fn, ra, *slot; bool started, sigframe; int frames; };
+static _Unwind_Reason_Code ret_frame(struct _Unwind_Context *uc, void *arg)
+{
+    ret_walk *w = (ret_walk *)arg;
+    uintptr_t ip = (uintptr_t)_Unwind_GetIP(uc);
+    if (++w->frames > 24 || !ip) return _URC_END_OF_STACK;
+    if (!w->started) {   /* the handler's own frames, up to the interrupted one */
+        if (ip != w->pc) return _URC_NO_REASON;
+        w->started = true;
+    } else {
+        int before = 0;
+        _Unwind_GetIPInfo(uc, &before);
+        if (before) { w->sigframe = true; return _URC_END_OF_STACK; }   /* a signal handler inside libc: no call to return from */
+    }
+    if (pc_inside_libc(ip)) { w->fn = (uintptr_t)_Unwind_GetRegionStart(uc); return _URC_NO_REASON; }
+    w->ra = ip;
+    w->slot = (uintptr_t *)_Unwind_GetCFA(uc) - 1;   /* where the frame below keeps this address */
+    return _URC_END_OF_STACK;
+}
+/* is there a call instruction right in front of ra (so that ra is a return address)? "call rel32", or one of
+ * the "call *r/m" forms (FF /2): the length its ModRM byte gives must end exactly at ra */
+static bool call_before(const uint8_t *ra)
+{
+    if (ra[-5] == 0xE8) return true;
+    for (int n = 2; n <= 7; n++) {
+        if (ra[-n] != 0xFF || (ra[-n + 1] >> 3 & 7) != 2) continue;
+        int mod = ra[-n + 1] >> 6, rm = ra[-n + 1] & 7, len = 2;
+        if (mod != 3 && rm == 4) { len++; if (mod == 0 && n >= 3 && (ra[-n + 2] & 7) == 5) len += 4; }   /* SIB (base-less: disp32) */
+        if (mod == 1) len++; else if (mod == 2 || (mod == 0 && rm == 5)) len += 4;
+        if (len == n) return true;
+    }
+    return false;
+}
+/* The walk for a thread that holds a dynamic-linker lock (dl: ldso_lock_held): the place to stop is the return
+ * from the call that took it, dlopen or dl_iterate_phdr, into its caller. Frames are walked from the interrupted
+ * one (a constructor of the library being loaded, a dl_iterate_phdr callback) to the first run of libc and ld.so
+ * frames and past it: the first frame after that run is the caller. A constructor that itself calls dlopen
+ * (the lock is recursive) gives the inner call's return; still under the lock there, the stop is not taken
+ * (tt_susp_ret_stop) and the next request walks again from the constructor. A frame without unwind information
+ * (a constructor in hand-written code) ends the walk without a slot: the suspender then keeps asking.
+ * Interrupted inside libc (a constructor's malloc or printf, or dl_iterate_phdr itself), the first run may be
+ * only that libc call: without an ld.so frame in it (dlopen's run has _dl_open and _dl_init) its return is
+ * patched only for a function of the vetted table, like any libc return (libc_only, fn). (Review 100 F6: the
+ * return of any libc function was patched, vfork's and a ymm0-returning one's included.) */
+struct dl_walk { uintptr_t pc, ra, *slot; bool started, in_run, sigframe; int frames; bool first_run, run_ldso, libc_only; uintptr_t fn; };
+static _Unwind_Reason_Code dl_frame(struct _Unwind_Context *uc, void *arg)
+{
+    dl_walk *w = (dl_walk *)arg;
+    uintptr_t ip = (uintptr_t)_Unwind_GetIP(uc);
+    if (++w->frames > 64 || !ip) return _URC_END_OF_STACK;
+    if (!w->started) {
+        if (ip != w->pc) return _URC_NO_REASON;
+        w->started = true;
+    } else {
+        int before = 0;
+        _Unwind_GetIPInfo(uc, &before);
+        if (before) { w->sigframe = true; return _URC_END_OF_STACK; }
+    }
+    bool ldso = in_ranges(ldso_text, nldso_text, ip);
+    if (ldso || pc_inside_libc(ip)) {
+        if (!w->in_run && ip == w->pc) w->first_run = true;
+        w->in_run = true; w->run_ldso |= ldso;
+        if (!ldso) w->fn = (uintptr_t)_Unwind_GetRegionStart(uc);
+        return _URC_NO_REASON;
+    }
+    if (!w->in_run) return _URC_NO_REASON;
+    w->libc_only = w->first_run && !w->run_ldso;
+    w->ra = ip;
+    w->slot = (uintptr_t *)_Unwind_GetCFA(uc) - 1;
+    return _URC_END_OF_STACK;
+}
+static void suspend_at_return(void *uc, bool dl)
+{
+    uintptr_t pc = UC_PC(uc), sp = UC_SP(uc);
+    if (!nret_adm) return;
+    /* Interrupted on the signal stack (a fault handler's libc call): nothing is done. Slots are on the thread's
+     * stack, and from here a live one looks stale: "below the stack pointer" compares two different stacks.
+     * (Bug: its state was dropped and a second trampoline installed; the first return then found no address.) */
+    const stack_t *ss = &((ucontext_t *)uc)->uc_stack;
+    if (ss->ss_size && sp - (uintptr_t)ss->ss_sp < ss->ss_size) return;
+    ret_walk w = { pc, 0, 0, NULL, false, false, 0 };
+    sigjmp_buf jb;
+    /* 1: a trampoline is in place; 2: the walk found a slot to put one in. Every read of memory that may be gone
+     * or may not be what the tables say is under the guard. (Bug: the slot left behind by a call that never
+     * returned -- a longjmp or an SEH unwind out of it -- was read outside it: on a fiber stack freed since,
+     * the handler faulted and the process died.) */
+    volatile int state = 0;
+    if (sigsetjmp(jb, 1) == 0) {
+        tt_unwind_guard = &jb;
+#ifdef __x86_64__
+        uintptr_t c;
+        extern int tt_syscall_host_entry_pc(uintptr_t pc, uintptr_t *caller);
+        if (__atomic_load_n(&guard_fault_test, __ATOMIC_RELAXED) && tt_syscall_host_entry_pc(pc, &c)) {
+            __atomic_add_fetch(&guard_faults, 1, __ATOMIC_RELAXED);
+            volatile uintptr_t *bad = (volatile uintptr_t *)(uintptr_t)16;
+            __asm__("" : "+r"(bad));
+            (void)*bad;   /* a fault the guard takes, inside the host entry */
+        }
+#endif
+        if (susp_ret_slot && (uintptr_t)susp_ret_slot >= sp && *susp_ret_slot == (uintptr_t)tt_susp_ret_tramp) state = 1;
+        else if (dl) {
+            dl_walk d = { pc, 0, NULL, false, false, false, 0, false, false, false, 0 };
+            _Unwind_Backtrace(dl_frame, &d);
+            w.sigframe = d.sigframe; w.slot = d.slot; w.ra = d.ra;
+            w.fn = d.libc_only ? d.fn : 1;   /* (1: dlopen's or dl_iterate_phdr's return, no table for these) */
+            if (!w.sigframe && w.slot && (uintptr_t)w.slot >= sp && (uintptr_t)w.slot - sp <= (64u << 20)
+                && !((uintptr_t)w.slot & (sizeof(void *) - 1)) && *w.slot == w.ra && !in_ranges(nostop, nnostop, w.ra)
+                && w.ra != (uintptr_t)tt_susp_ret_tramp && w.ra > 16 && call_before((const uint8_t *)w.ra))
+                state = 2;
+        } else if (pc_inside_libc(pc)) {
+            _Unwind_Backtrace(ret_frame, &w);
+            /* a live slot of this stack; it holds the address the walk reported; that is an address behind a call
+             * instruction, in code outside libc and its companions. (The second test alone said nothing: the walk
+             * had read the address from that very slot. With an inexact table, hand-written assembly, the "slot"
+             * is some word of the caller's.) */
+            if (!w.sigframe && w.slot && w.fn && (uintptr_t)w.slot >= sp && (uintptr_t)w.slot - sp <= (64u << 20)
+                && !((uintptr_t)w.slot & (sizeof(void *) - 1)) && *w.slot == w.ra && !in_ranges(nostop, nnostop, w.ra)
+                && w.ra != (uintptr_t)tt_susp_ret_tramp && w.ra > 16 && call_before((const uint8_t *)w.ra))
+                state = 2;
+        }
+    }
+    tt_unwind_guard = NULL;
+    if (state == 1) return;
+    susp_ret_slot = NULL; susp_ret_addr = 0;   /* none, or left behind by a call that never returned */
+    if (state != 2 || (!(dl && w.fn == 1) && !ret_admitted(w.fn))) return;
+    susp_ret_addr = w.ra; susp_ret_slot = w.slot;
+    *w.slot = (uintptr_t)tt_susp_ret_tramp;
+}
+#define SUSP_FORCE 0x5454   /* si_value of a stop that is taken wherever the thread is (its own, or the last resort) */
+static void stop_signal(pid_t tid, bool force)
+{
+    if (!force) { syscall(SYS_tgkill, getpid(), tid, SIG_SUSPEND); return; }
+    siginfo_t si; memset(&si, 0, sizeof si);
+    si.si_signo = SIG_SUSPEND; si.si_code = SI_QUEUE; si.si_pid = getpid(); si.si_uid = getuid(); si.si_value.sival_int = SUSP_FORCE;
+    syscall(SYS_rt_tgsigqueueinfo, getpid(), tid, SIG_SUSPEND, &si);
+}
+/* A thread stopped right at a return whose address the stack-overflow code replaced (kernel32.cpp: the overflow
+ * pending for the return to the program; the address of a page without access): GetThreadContext shows where the
+ * thread really is, the return address, not that page. (A sampling profiler or a garbage collector that looks
+ * the program counter up would find no module there.) true: the saved context was changed. */
+extern "C" uintptr_t tt_stack_overflow_magic(void);
+#ifdef __x86_64__
+#define UC_PC_LV(uc) (((ucontext_t *)(uc))->uc_mcontext.gregs[REG_RIP])
+#define CTX_PC(c) ((c)->Rip)
+#else
+#define UC_PC_LV(uc) (((ucontext_t *)(uc))->uc_mcontext.gregs[REG_EIP])
+#define CTX_PC(c) ((c)->Eip)
+#endif
+static bool so_show_return(tt_thread *t, void *uc)
+{
+    uintptr_t magic = tt_stack_overflow_magic();
+    if (!magic || !t->so_slot || UC_PC(uc) != magic) return false;
+    CTX_PC(t->susp_ctx) = (uintptr_t)t->so_ret;
+    return true;
+}
+/* susp_ctx and susp_shown are written by the stopping thread's handler and by context calls on other threads: each
+ * side holds this for the copy (the context calls inside a no-suspend region, so a holder is never stopped).
+ * 0 free, 1 held, 2 held with a sleeper. A short spin, then the futex (async-signal-safe): a waiter of higher
+ * priority (an SCHED_RR thread) on the holder's CPU must not spin forever on a holder it keeps from running. */
+void tt_process::susp_ctx_lock(tt_thread *t)
+{
+    uint32_t c = 0;
+    for (int i = 0; i < 100; i++, c = 0) {
+        if (__atomic_compare_exchange_n(&t->susp_ctx_busy, &c, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+        __builtin_ia32_pause();
+    }
+    while (__atomic_exchange_n(&t->susp_ctx_busy, 2, __ATOMIC_ACQUIRE) != 0) futex_op(&t->susp_ctx_busy, FUTEX_WAIT_PRIVATE, 2, NULL);
+}
+void tt_process::susp_ctx_unlock(tt_thread *t)
+{
+    if (__atomic_exchange_n(&t->susp_ctx_busy, 0, __ATOMIC_RELEASE) == 2) futex_op(&t->susp_ctx_busy, FUTEX_WAKE_PRIVATE, 1, NULL);
+}
+/* A SetThreadContext on a thread whose context was taken inside a no-suspend region takes effect where the thread
+ * really stops, when it leaves the region (as Windows applies one made while the thread is in a system call on its
+ * return to user mode): only the registers the program changed from what it was shown go into the stop's context.
+ * Bug: the whole context taken inside the region was applied there, a GetThreadContext/SetThreadContext round trip
+ * sent the thread back into the region with a stack that had moved on and a region count already down: it jumped
+ * to a stale return address (i386 process test under load: "execute of address 0") or ran on unprotected. */
+/* an FXSAVE image, field by field: the x87 control/status/tag words, the instruction and operand pointers, MXCSR,
+ * then each ST and XMM register (16 bytes each). (Bug: compared as one block, changing one XMM register also
+ * applied every other floating-point register taken inside the region.) */
+static void fx_merge(uint8_t *now, const uint8_t *set, const uint8_t *shown)
+{
+    static const uint8_t span[][2] = { {0, 2}, {2, 2}, {4, 2}, {6, 2}, {8, 8}, {16, 8}, {24, 4}, {28, 4} };
+    for (auto &f : span) if (memcmp(set + f[0], shown + f[0], f[1])) memcpy(now + f[0], set + f[0], f[1]);
+    for (unsigned o = 32; o < 416; o += 16) if (memcmp(set + o, shown + o, 16)) memcpy(now + o, set + o, 16);
+}
+static void context_merge(CONTEXT *now, const CONTEXT *set, const CONTEXT *shown)
+{
+#define CM_REG(f) if (set->f != shown->f) now->f = set->f
+#ifdef __x86_64__
+    static_assert(sizeof now->FltSave == 512, "FXSAVE image");
+    CM_REG(Rax); CM_REG(Rcx); CM_REG(Rdx); CM_REG(Rbx); CM_REG(Rsp); CM_REG(Rbp); CM_REG(Rsi); CM_REG(Rdi);
+    CM_REG(R8); CM_REG(R9); CM_REG(R10); CM_REG(R11); CM_REG(R12); CM_REG(R13); CM_REG(R14); CM_REG(R15);
+    CM_REG(Rip); CM_REG(EFlags); CM_REG(MxCsr);
+    fx_merge((uint8_t *)&now->FltSave, (const uint8_t *)&set->FltSave, (const uint8_t *)&shown->FltSave);
+#else
+    CM_REG(Eax); CM_REG(Ecx); CM_REG(Edx); CM_REG(Ebx); CM_REG(Esp); CM_REG(Ebp); CM_REG(Esi); CM_REG(Edi);
+    CM_REG(Eip); CM_REG(EFlags);
+    CM_REG(FloatSave.ControlWord); CM_REG(FloatSave.StatusWord); CM_REG(FloatSave.TagWord); CM_REG(FloatSave.ErrorOffset);
+    CM_REG(FloatSave.ErrorSelector); CM_REG(FloatSave.DataOffset); CM_REG(FloatSave.DataSelector); CM_REG(FloatSave.Cr0NpxState);
+    for (unsigned o = 0; o < sizeof now->FloatSave.RegisterArea; o += 10)   /* ST0-7, 10 bytes each */
+        if (memcmp(set->FloatSave.RegisterArea + o, shown->FloatSave.RegisterArea + o, 10))
+            memcpy(now->FloatSave.RegisterArea + o, set->FloatSave.RegisterArea + o, 10);
+    fx_merge(now->ExtendedRegisters, set->ExtendedRegisters, shown->ExtendedRegisters);
+#endif
+#undef CM_REG
+}
+/* The program's last frame. A thread stopped inside Titania's code (a wait, a no-suspend region, the return from a
+ * libc call) shows, as on Windows for a thread in a system call, its user-mode context: where the call into Titania
+ * returns to the program, with the stack pointer after that return and the nonvolatile registers as the program's
+ * frame has them (the host frames' unwind tables give them back). Debuggers, crash reporters and anti-cheat walk
+ * the program's stack from there. The scratch registers are those of a returned call (rcx the return address and
+ * r11 the flags as after "syscall", the rest 0); rax (i386: edx:eax, a 64-bit result) and the volatile
+ * floating-point registers are the live ones. x64 xmm6-15 are nonvolatile too: the ms_abi host frames save them, and
+ * pe_xmm reads where from their unwind tables (libgcc has no rules for registers past 16).
+ * A SetThreadContext that changes it takes effect when the call returns to the program: its return address is
+ * replaced by tt_pe_ret_tramp, whose ud2 the fault handlers give to tt_pe_ret_apply. Through the signal frame every
+ * register and the trap flag are applied at once, so a single step traps after the first instruction of the
+ * program's. Not found (no unwind table on the way, a signal frame in between: a fault's dispatch, an emulated
+ * system call): the host context, as before.
+ * Bug: the context of a thread stopped in host code was Titania's: stack walks met host frames, a SetThreadContext
+ * that moved the stack pointer left it in a dead part of the host stack, and the trap flag trapped in host code
+ * ("fatal signal 5"). */
+extern "C" char tt_pe_ret_tramp[];
+#ifdef __x86_64__
+__asm__(".pushsection .text\n.type tt_pe_ret_tramp,@function\n"
+        "    .cfi_startproc\n    .cfi_def_cfa %rsp, 0\n    .cfi_undefined %rip\n"
+        "    nop\n"   /* (walkers look up "return address - 1") */
+        ".globl tt_pe_ret_tramp\n"
+        "tt_pe_ret_tramp:\n"
+        "    ud2\n    .cfi_endproc\n.size tt_pe_ret_tramp,.-tt_pe_ret_tramp\n.popsection\n");
+#define CTX_SP(c) ((c)->Rsp)
+#else
+__asm__(".pushsection .text\n.type tt_pe_ret_tramp,@function\n"
+        "    .cfi_startproc\n    .cfi_def_cfa %esp, 0\n    .cfi_undefined %eip\n"
+        "    nop\n"
+        ".globl tt_pe_ret_tramp\n"
+        "tt_pe_ret_tramp:\n"
+        "    ud2\n    .cfi_endproc\n.size tt_pe_ret_tramp,.-tt_pe_ret_tramp\n.popsection\n");
+#define CTX_SP(c) ((c)->Esp)
+#endif
+extern bool tt_pe_code_addr(uintptr_t addr);   /* loader.cpp */
+extern "C" bool tt_fiber_switch_fn(uintptr_t fn);   /* fiber.cpp: SwitchToFiber and the like (they leave the stack) */
+#ifdef __x86_64__
+static const int pe_gr[] = { 3, 4, 5, 6, 12, 13, 14, 15 };   /* DWARF: rbx rsi rdi rbp r12-r15 */
+#define PE_GR_SP 7
+#else
+static const int pe_gr[] = { 3, 5, 6, 7 };                      /* DWARF: ebx ebp esi edi */
+#define PE_GR_SP 4
+/* The bytes the outermost host function's "ret N" takes off the stack (stdcall): the program's stack pointer after
+ * the return. Its code, as its unwind table bounds it, is searched for a "ret imm16" behind an epilogue (pop,
+ * leave, add/lea to esp); none: a cdecl function, 0. (A wrong guess costs only the stack pointer shown: one set is
+ * applied relative to the real one.) */
+static unsigned ret_pop(uintptr_t ip)
+{
+    pc_range r;
+    if (!fde_range(ip, &r) || r.hi - r.lo > (1u << 20)) return 0;
+    const uint8_t *s = (const uint8_t *)r.lo;
+    uint32_t range = (uint32_t)(r.hi - r.lo);
+    for (uint32_t i = 1; i + 3 <= range; i++) {
+        if (s[i] != 0xC2 || (s[i + 1] & 3) || s[i + 2] > 1) continue;
+        uint8_t p = s[i - 1];
+        /* pop r, leave, add imm8/imm32 to esp, lea disp8/disp32(r) to esp (realigned stacks: "lea -4(%ecx),%esp"),
+         * a tail without epilogue: "call rel32; ret N" (review 178 L4: most of the 1.2% the epilogue rule missed. The
+         * exact source, Wine's argument sizes for every stdcall export looked up by address, is not worth a table
+         * in the stop handler for the stack pointer shown alone) */
+        if ((p >= 0x58 && p <= 0x5F) || p == 0xC9 || (i >= 5 && s[i - 5] == 0xE8) || (i >= 3 && ((s[i - 3] == 0x83 && s[i - 2] == 0xC4) || (s[i - 3] == 0x8D && (s[i - 2] & 0xF8) == 0x60)))
+            || (i >= 6 && ((s[i - 6] == 0x81 && s[i - 5] == 0xC4) || (s[i - 6] == 0x8D && (s[i - 5] & 0xF8) == 0xA0))))
+            return s[i + 1] | s[i + 2] << 8;
+    }
+    return 0;
+}
+#endif
+#ifdef __x86_64__
+/* xmm6-15 as the program left them. GCC saves them in the prologue of an ms_abi function that may call SysV code and
+ * describes the saves in its unwind table (DWARF registers 23-32); libgcc keeps rules only for 17 registers, so the
+ * save rules of these are read here from the frame's FDE: its CIE's and its own instructions up to its pc. */
+static uint64_t cfi_uleb(const uint8_t **p, const uint8_t *e)
+{
+    uint64_t v = 0; unsigned s = 0;
+    while (*p < e) { uint8_t b = *(*p)++; if (s < 64) v |= (uint64_t)(b & 0x7F) << s; s += 7; if (!(b & 0x80)) break; }
+    return v;
+}
+static int64_t cfi_sleb(const uint8_t **p, const uint8_t *e)
+{
+    uint64_t v = 0; unsigned s = 0; uint8_t b = 0;
+    while (*p < e) { b = *(*p)++; if (s < 64) v |= (uint64_t)(b & 0x7F) << s; s += 7; if (!(b & 0x80)) break; }
+    if (s < 64 && (b & 0x40)) v |= ~(uint64_t)0 << s;
+    return (int64_t)v;
+}
+struct cfi_xmm { uint16_t saved; int32_t off[10]; };   /* xmm6+i is saved at CFA + off[i] (bit i of saved) */
+/* the instructions [p, e) from loc while loc < limit, keeping only the rules of xmm6-15 (init: the CIE's, for
+ * DW_CFA_restore). false: something not understood (DW_CFA_set_loc, an unknown opcode) */
+static bool cfi_run(const uint8_t *p, const uint8_t *e, uintptr_t loc, uintptr_t limit, uint64_t caf, int64_t daf,
+                    cfi_xmm *st, const cfi_xmm *init)
+{
+    cfi_xmm stack[4];
+    int depth = 0;
+    while (p < e && loc < limit) {
+        uint8_t op = *p++;
+        uint64_t reg = ~(uint64_t)0, n;
+        int64_t off = 0;
+        int rule;   /* 1 saved at off, 2 any other rule, 3 back to the CIE's */
+        switch (op & 0xC0) {
+        case 0x40: loc += (op & 0x3F) * caf; continue;
+        case 0x80: reg = op & 0x3F; off = (int64_t)cfi_uleb(&p, e) * daf; rule = 1; break;
+        case 0xC0: reg = op & 0x3F; rule = 3; break;
+        default:
+            switch (op) {
+            case 0x00: continue;
+            case 0x02: if (e - p < 1) return false; loc += p[0] * caf; p += 1; continue;
+            case 0x03: { if (e - p < 2) return false; uint16_t d; memcpy(&d, p, 2); p += 2; loc += d * caf; continue; }
+            case 0x04: { if (e - p < 4) return false; uint32_t d; memcpy(&d, p, 4); p += 4; loc += d * caf; continue; }
+            case 0x05: reg = cfi_uleb(&p, e); off = (int64_t)cfi_uleb(&p, e) * daf; rule = 1; break;
+            case 0x06: reg = cfi_uleb(&p, e); rule = 3; break;
+            case 0x07: case 0x08: reg = cfi_uleb(&p, e); rule = 2; break;
+            case 0x09: case 0x14: reg = cfi_uleb(&p, e); cfi_uleb(&p, e); rule = 2; break;
+            case 0x15: reg = cfi_uleb(&p, e); cfi_sleb(&p, e); rule = 2; break;
+            case 0x0A: if (depth == 4) return false; stack[depth++] = *st; continue;
+            case 0x0B: if (!depth) return false; *st = stack[--depth]; continue;
+            case 0x0C: cfi_uleb(&p, e); cfi_uleb(&p, e); continue;
+            case 0x0D: case 0x0E: case 0x2E: cfi_uleb(&p, e); continue;
+            case 0x12: cfi_uleb(&p, e); cfi_sleb(&p, e); continue;
+            case 0x13: cfi_sleb(&p, e); continue;
+            case 0x0F: n = cfi_uleb(&p, e); if (n > (uint64_t)(e - p)) return false; p += n; continue;
+            case 0x10: case 0x16: reg = cfi_uleb(&p, e); n = cfi_uleb(&p, e); if (n > (uint64_t)(e - p)) return false; p += n; rule = 2; break;
+            case 0x11: reg = cfi_uleb(&p, e); off = cfi_sleb(&p, e) * daf; rule = 1; break;
+            case 0x2F: reg = cfi_uleb(&p, e); off = -(int64_t)cfi_uleb(&p, e) * daf; rule = 1; break;
+            default: return false;
+            }
+        }
+        if (reg < 23 || reg > 32) continue;
+        unsigned i = (unsigned)reg - 23;
+        uint16_t bit = (uint16_t)(1u << i);
+        if (rule == 1) { st->saved |= bit; st->off[i] = (int32_t)off; }
+        else if (rule == 3 && init) { st->saved = (uint16_t)((st->saved & ~bit) | (init->saved & bit)); st->off[i] = init->off[i]; }
+        else st->saved &= (uint16_t)~bit;
+    }
+    return true;
+}
+static int cfi_enc_size(uint8_t enc)
+{
+    if ((enc & 0x70) == 0x50) return -1;   /* DW_EH_PE_aligned */
+    switch (enc & 0x0F) { case 0: case 4: case 0xC: return 8; case 2: case 0xA: return 2; case 3: case 0xB: return 4; }
+    return -1;
+}
+#endif
+struct pe_walk {
+    uintptr_t pc, ra, *slot, host_ip, gr[16];
+    bool started, pend;
+    int frames, rec;
+#ifdef __x86_64__
+    uintptr_t x_ip;     /* the host frame whose saves of xmm6-15 are read at the next frame (which has its CFA) */
+    bool x_exact;       /* x_ip: the interrupted instruction itself, not a return address */
+    uint16_t xmm_set;   /* the registers of xmm[] found saved */
+    M128A xmm[10];      /* xmm6-15: the outermost host frame's save of each, the program's own value */
+#endif
+};
+#ifdef __x86_64__
+/* the host frame at pc ip (exact: interrupted there; else a return address) with its CFA: the xmm6-15 it saved
+ * go to w->xmm. Inner frames come first, so the outermost frame's save, the program's value, is what stays. Under
+ * the walk's tt_unwind_guard. */
+static void pe_xmm_frame(pe_walk *w, uintptr_t ip, bool exact, uintptr_t cfa)
+{
+    tt_eh_bases b = {};
+    const uint8_t *f = (const uint8_t *)_Unwind_Find_FDE((void *)(exact ? ip : ip - 1), &b);
+    uint32_t len, clen;
+    int32_t cid;
+    if (!f || !b.func) return;
+    memcpy(&len, f, 4); memcpy(&cid, f + 4, 4);
+    if (len == 0xFFFFFFFFu || len < 8) return;
+    const uint8_t *fe = f + 4 + len, *c = f + 4 - cid;
+    memcpy(&clen, c, 4);
+    if (clen == 0xFFFFFFFFu || clen < 8) return;
+    const uint8_t *ce = c + 4 + clen, *p = c + 9;   /* past the length, the CIE id and the version */
+    const char *aug = (const char *)p;
+    size_t al = strnlen(aug, 8);
+    if (al == 8 || (al && aug[0] != 'z')) return;
+    p += al + 1;
+    uint64_t caf = cfi_uleb(&p, ce);
+    int64_t daf = cfi_sleb(&p, ce);
+    if (c[8] == 1) p++; else cfi_uleb(&p, ce);   /* the return address column */
+    uint8_t enc = 0;
+    if (al) {
+        uint64_t n = cfi_uleb(&p, ce);
+        if (n > (uint64_t)(ce - p)) return;
+        const uint8_t *a = p;
+        p += n;
+        for (const char *s = aug + 1; *s; s++) {
+            if (*s == 'R') enc = *a++;
+            else if (*s == 'L') a++;
+            else if (*s == 'P') { int sz = cfi_enc_size(*a++); if (sz < 0) return; a += sz; }
+            else if (*s != 'S' && *s != 'B') return;
+        }
+    }
+    int sz = cfi_enc_size(enc);
+    if (sz < 0) return;
+    const uint8_t *q = f + 8 + 2 * sz;   /* past the start and the length of the function */
+    if (al) { uint64_t n = cfi_uleb(&q, fe); if (n > (uint64_t)(fe - q)) return; q += n; }
+    cfi_xmm init = {}, st;
+    if (!cfi_run(p, ce, (uintptr_t)b.func, ~(uintptr_t)0, caf, daf, &init, NULL)) return;
+    st = init;
+    if (!cfi_run(q, fe, (uintptr_t)b.func, exact ? ip + 1 : ip, caf, daf, &st, &init)) return;
+    for (unsigned i = 0; i < 10; i++)
+        if (st.saved >> i & 1) { memcpy(&w->xmm[i], (const void *)(cfa + (intptr_t)st.off[i]), 16); w->xmm_set |= (uint16_t)(1u << i); }
+}
+#endif
+/* SetThreadContexts pending on a return to the program, keyed by the slot of that return address (on the stack of
+ * the thread or fiber that runs it): a nested one (a Set while the thread is in a callback inside the call) keeps the
+ * outer one, as on Windows, and a fiber that goes on on another thread finds its own. state: generation << 2 | 0 free,
+ * 1 being written or applied, 2 pending. Only the thread that runs the stack arms, shows and applies a record. */
+struct alignas(16) pe_ctx16 { CONTEXT c; };
+struct pe_rec { pe_ctx16 set, shown; uintptr_t *slot, ra; uint32_t state; };
+enum { PE_RECS = 16 };
+static pe_rec *pe_recs;   /* allocated with the first suspension (suspend_begin) */
+static bool pe_rec_take(pe_rec *r, uint32_t v, uint32_t to) { return __atomic_compare_exchange_n(&r->state, &v, (v & ~3u) | to, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED); }
+/* the record pending at slot (which holds tt_pe_ret_tramp), or -1 */
+static int pe_rec_at(const uintptr_t *slot)
+{
+    pe_rec *tab = __atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE);
+    for (int i = 0; tab && i < PE_RECS; i++)
+        if ((__atomic_load_n(&tab[i].state, __ATOMIC_ACQUIRE) & 3) == 2 && tab[i].slot == slot) return i;
+    return -1;
+}
+/* a record for a new Set pending at slot, taken (state 1; *gen: its state). Records of returns that cannot come any
+ * more are freed first: the same slot (its call was left another way), slots of this stack below where it stopped
+ * (sp); when none is free, slots that no longer hold tt_pe_ret_tramp or are gone (read under the guard). */
+static pe_rec *pe_rec_claim(tt_thread *t, uintptr_t *slot, uintptr_t sp, uint32_t *gen)
+{
+    pe_rec *tab = __atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE);
+    if (!tab) return NULL;
+    uintptr_t lo = (uintptr_t)t->stack_limit, hi = (uintptr_t)t->stack_base;
+    bool own = lo && sp >= lo && sp < hi;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < PE_RECS; i++) {
+            uint32_t v = __atomic_load_n(&tab[i].state, __ATOMIC_ACQUIRE);
+            uintptr_t s = (uintptr_t)tab[i].slot;
+            if ((v & 3) == 2 && (tab[i].slot == slot || (own && s >= lo && s < sp))) pe_rec_take(&tab[i], v, 0);
+        }
+        for (int i = 0; i < PE_RECS; i++) {
+            uint32_t v = __atomic_load_n(&tab[i].state, __ATOMIC_ACQUIRE);
+            if ((v & 3) == 0 && __atomic_compare_exchange_n(&tab[i].state, &v, v + 5, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                *gen = v + 5;
+                return &tab[i];
+            }
+        }
+        extern __thread sigjmp_buf *tt_unwind_guard;
+        sigjmp_buf jb, *outer = tt_unwind_guard;
+        volatile int i = 0;
+        volatile uint32_t v = 0;
+        if (sigsetjmp(jb, 1)) { pe_rec_take(&tab[i], v, 0); i = i + 1; }   /* its stack is gone */
+        tt_unwind_guard = &jb;
+        for (; i < PE_RECS; i = i + 1) {
+            v = __atomic_load_n(&tab[i].state, __ATOMIC_ACQUIRE);
+            if ((v & 3) == 2 && *tab[i].slot != (uintptr_t)tt_pe_ret_tramp && *tab[i].slot != tt_stack_overflow_magic()) pe_rec_take(&tab[i], v, 0);
+        }
+        tt_unwind_guard = outer;
+    }
+    return NULL;
+}
+/* a Set that changes the program's last frame shown takes its record now (fails when none is free; bug: it was
+ * dropped at the arm after SetThreadContext had returned TRUE), from the context call (susp_ctx_lock held) */
+static bool pe_reserve(tt_thread *t)
+{
+    uint32_t gen;
+    pe_rec *r = pe_rec_claim(t, t->susp_pe_slot, (uintptr_t)t->susp_pe_slot, &gen);   /* (below the slot: dead, the walk met no trampoline there) */
+    if (!r) return false;
+    t->susp_pe_resv = (int)(r - pe_recs) + 1;
+    return true;
+}
+static void pe_unreserve(tt_thread *t)
+{
+    if (!t->susp_pe_resv) return;
+    pe_rec *r = &pe_recs[t->susp_pe_resv - 1];
+    __atomic_store_n(&r->state, __atomic_load_n(&r->state, __ATOMIC_ACQUIRE) & ~3u, __ATOMIC_RELEASE);
+    t->susp_pe_resv = 0;
+}
+/* a stack that no program code runs on any more (its thread ended or was terminated, its fiber deleted): its pending
+ * records are freed */
+extern "C" void tt_pe_stack_gone(const void *lo, const void *hi)
+{
+    pe_rec *tab = __atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE);
+    for (int i = 0; tab && lo && i < PE_RECS; i++) {
+        uint32_t v = __atomic_load_n(&tab[i].state, __ATOMIC_ACQUIRE);
+        if ((v & 3) == 2 && (const void *)tab[i].slot >= lo && (const void *)tab[i].slot < hi) pe_rec_take(&tab[i], v, 0);
+    }
+}
+void tt_process::pe_thread_gone(tt_thread *t)
+{
+    pe_unreserve(t);
+    tt_pe_stack_gone(t->stack_limit, t->stack_base);
+}
+static _Unwind_Reason_Code pe_frame(struct _Unwind_Context *uc, void *arg)
+{
+    pe_walk *w = (pe_walk *)arg;
+    int before = 0;
+    uintptr_t ip = (uintptr_t)_Unwind_GetIPInfo(uc, &before);
+    if (++w->frames > 128 || !ip) return _URC_END_OF_STACK;
+    if (!w->started) {   /* the handler's own frames, up to the interrupted one */
+        if (ip != w->pc) return _URC_NO_REASON;
+        w->started = true; w->host_ip = ip;
+        /* SwitchToFiber: the program's frame may be on the stack it leaves; the host context is shown */
+        if (tt_fiber_switch_fn((uintptr_t)_Unwind_GetRegionStart(uc))) return _URC_END_OF_STACK;
+#ifdef __x86_64__
+        w->x_ip = ip; w->x_exact = true;
+#endif
+        return _URC_NO_REASON;
+    }
+#ifdef __x86_64__
+    if (w->x_ip) { pe_xmm_frame(w, w->x_ip, w->x_exact, (uintptr_t)_Unwind_GetCFA(uc)); w->x_ip = 0; }
+#endif
+    if (before) return _URC_END_OF_STACK;   /* a signal handler's code: not a call that returns to the program */
+    uintptr_t *slot = (uintptr_t *)_Unwind_GetCFA(uc) - 1;   /* the callee's CFA: right above this return address */
+    if (ip == (uintptr_t)tt_pe_ret_tramp) { w->slot = slot; w->pend = true; return _URC_END_OF_STACK; }
+    if (!tt_pe_code_addr(ip)) {
+        if (tt_fiber_switch_fn((uintptr_t)_Unwind_GetRegionStart(uc))) return _URC_END_OF_STACK;
+        w->host_ip = ip - 1;
+#ifdef __x86_64__
+        w->x_ip = ip; w->x_exact = false;
+#endif
+        return _URC_NO_REASON;
+    }
+    w->ra = ip; w->slot = slot;
+    for (int r : pe_gr) w->gr[r] = (uintptr_t)_Unwind_GetGR(uc, r);
+    w->gr[PE_GR_SP] = (uintptr_t)(slot + 1);   /* (the stack pointer is the CFA: libgcc's GetGR of it faults here) */
+    return _URC_END_OF_STACK;
+}
+/* the walk from the stop handler (uc: where it stopped); false: stopped in the program's code, or no frame found */
+static bool pe_find(tt_thread *t, void *uc, pe_walk *w)
+{
+    (void)t;
+    uintptr_t pc = UC_PC(uc), sp = UC_SP(uc);
+    if (!pe_walk_ok || !__atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE) || !pc || tt_pe_code_addr(pc)) return false;
+    const stack_t *ss = &((ucontext_t *)uc)->uc_stack;   /* interrupted on the signal stack: a handler's code */
+    if (ss->ss_size && sp - (uintptr_t)ss->ss_sp < ss->ss_size) return false;
+    memset(w, 0, sizeof *w);
+    w->pc = pc;
+    int e = errno;
+    extern __thread sigjmp_buf *tt_unwind_guard;
+    sigjmp_buf jb, *outer = tt_unwind_guard;
+    volatile bool ok = false;
+    if (sigsetjmp(jb, 1) == 0) {   /* a wrong table or a bad read: no frame (the fault handlers jump back) */
+        tt_unwind_guard = &jb;
+        _Unwind_Backtrace(pe_frame, w);
+        uintptr_t s = (uintptr_t)w->slot;
+        if (s && s >= sp && s - sp <= (64u << 20) && !(s & (sizeof(void *) - 1))) {
+            if (w->pend) ok = *w->slot == (uintptr_t)tt_pe_ret_tramp && (w->rec = pe_rec_at(w->slot)) >= 0;
+            else ok = *w->slot == w->ra && w->ra > 16 && call_before((const uint8_t *)w->ra);
+#ifndef __x86_64__
+            if (ok && !w->pend) w->gr[4] += ret_pop(w->host_ip);
+#endif
+        }
+    }
+    tt_unwind_guard = outer;
+    errno = e;
+    return ok;
+}
+/* susp_ctx (just taken from the stop) becomes the program's last frame w found */
+static void pe_show(tt_thread *t, const pe_walk *w, CONTEXT *c)
+{
+    if (w->pend) {   /* a SetThreadContext is still pending there: what it set */
+        const pe_rec *r = &pe_recs[w->rec];
+        DWORD f = c->ContextFlags;
+        memcpy(c, &r->set.c, sizeof *c);
+        c->ContextFlags = f;
+        t->susp_pe_slot = w->slot; t->susp_pe_ra = r->ra; t->susp_pe_rec = w->rec;
+    } else {
+#ifdef __x86_64__
+        c->Rip = w->ra; c->Rsp = w->gr[7]; c->Rbx = w->gr[3]; c->Rsi = w->gr[4]; c->Rdi = w->gr[5]; c->Rbp = w->gr[6];
+        c->R12 = w->gr[12]; c->R13 = w->gr[13]; c->R14 = w->gr[14]; c->R15 = w->gr[15];
+        c->EFlags &= ~0x100u;
+        c->Rcx = w->ra; c->R11 = c->EFlags; c->Rdx = c->R8 = c->R9 = c->R10 = 0;
+        for (unsigned i = 0; i < 10; i++) if (w->xmm_set >> i & 1) c->FltSave.XmmRegisters[6 + i] = w->xmm[i];
+#else
+        c->Eip = w->ra; c->Esp = w->gr[4]; c->Ebx = w->gr[3]; c->Ebp = w->gr[5]; c->Esi = w->gr[6]; c->Edi = w->gr[7];
+        c->EFlags &= ~0x100u;
+        c->Ecx = 0;   /* (edx: the high half of a 64-bit result) */
+#endif
+        t->susp_pe_slot = w->slot; t->susp_pe_ra = w->ra;
+    }
+    t->susp_pe = true; t->susp_pe_pend = w->pend;
+}
+/* live: the registers at the return to the program (its program counter already the return address). The call's
+ * result (rax; edx:eax), the nonvolatile and the floating-point registers: those the program changed. The call's
+ * scratch registers (dead after a return), the program counter and the flags: as set. The stack pointer moves by
+ * what the program moved it by. Bug (i386): edx was taken as set, the 0 shown, and a 64-bit result lost its high
+ * half. */
+static void pe_apply(CONTEXT *live, const CONTEXT *set, const CONTEXT *shown)
+{
+    uintptr_t sp = CTX_SP(live);
+    context_merge(live, set, shown);
+#ifdef __x86_64__
+    live->Rcx = set->Rcx; live->Rdx = set->Rdx; live->R8 = set->R8; live->R9 = set->R9; live->R10 = set->R10; live->R11 = set->R11;
+#else
+    live->Ecx = set->Ecx;
+#endif
+    CTX_PC(live) = CTX_PC(set); live->EFlags = set->EFlags;
+    CTX_SP(live) = sp + (CTX_SP(set) - CTX_SP(shown));
+}
+static bool pe_changed(const CONTEXT *set, const CONTEXT *shown)
+{
+    CONTEXT c = *shown;
+    context_merge(&c, set, shown);
+    return memcmp(&c, shown, sizeof c) != 0;
+}
+/* At the end of the stop (uc: where it stopped): a SetThreadContext changed the program's last frame shown; it
+ * applies on the return. Bug: one record per thread: a Set inside a callback gave up one pending further out, and
+ * a fiber that went on on another thread found none there (abort). */
+static void pe_arm(tt_thread *t, void *uc)
+{
+    pe_rec *tab = __atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE);
+    if (!tab || !pe_changed(t->susp_ctx, t->susp_shown)) return;   /* a round trip: nothing to do */
+    uintptr_t *slot = t->susp_pe_slot;
+    if (t->susp_pe_pend) {   /* still pending there: the context set is replaced (it applies against the first view) */
+        pe_rec *r = &tab[t->susp_pe_rec];
+        uint32_t v = __atomic_load_n(&r->state, __ATOMIC_ACQUIRE);
+        if ((v & 3) == 2 && r->slot == slot && pe_rec_take(r, v, 1)) {
+            memcpy(&r->set.c, t->susp_ctx, sizeof r->set.c);
+            __atomic_store_n(&r->state, (v & ~3u) | 2, __ATOMIC_RELEASE);
+        }
+        return;
+    }
+    uint32_t gen;
+    pe_rec *r;
+    if (t->susp_pe_resv) { r = &tab[t->susp_pe_resv - 1]; gen = __atomic_load_n(&r->state, __ATOMIC_ACQUIRE); t->susp_pe_resv = 0; }
+    else r = pe_rec_claim(t, slot, UC_SP(uc), &gen);
+    if (!r) { tt_log("SetThreadContext: more than %d pending at returns to the program, this one is dropped\n", (int)PE_RECS); return; }
+    r->slot = slot; r->ra = t->susp_pe_ra;
+    memcpy(&r->shown.c, t->susp_shown, sizeof r->shown.c);
+    memcpy(&r->set.c, t->susp_ctx, sizeof r->set.c);
+    *slot = (uintptr_t)tt_pe_ret_tramp;
+    __atomic_store_n(&r->state, (gen & ~3u) | 2, __ATOMIC_RELEASE);
+}
+/* From the fault handlers (seh.cpp, seh32.cpp): the ud2 of tt_pe_ret_tramp, reached by the return to the program.
+ * The pending context goes into the signal frame. false: none is pending for this return. */
+extern "C" bool tt_pe_ret_apply(void *uc)
+{
+    pe_rec *tab = __atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE);
+    if (!tab) return false;
+    uintptr_t sp = UC_SP(uc);
+#ifndef __x86_64__
+    tt_thread *t = tt_thread_has_teb() ? tt_current() : NULL;
+    uintptr_t lo = t && t->stack_limit ? (uintptr_t)t->stack_limit : sp - 4;
+#endif
+    int best = -1;
+    uint32_t bv = 0;
+    for (int i = 0; i < PE_RECS; i++) {
+        uint32_t v = __atomic_load_n(&tab[i].state, __ATOMIC_ACQUIRE);
+        uintptr_t s = (uintptr_t)tab[i].slot;
+        if ((v & 3) != 2) continue;
+#ifdef __x86_64__
+        if (s + 8 != sp) continue;
+#else
+        /* after a "ret N": the nearest below sp on this stack that still holds the trampoline */
+        if (s < lo || s + 4 > sp || sp - (s + 4) > 0xFFFF || (best >= 0 && s < (uintptr_t)tab[best].slot)) continue;
+#endif
+        uintptr_t held = *(const uintptr_t *)s;   /* (a stack overflow raised at this return took the slot: kernel32.cpp) */
+        if (held != (uintptr_t)tt_pe_ret_tramp && (!held || held != tt_stack_overflow_magic())) continue;
+        best = i; bv = v;
+    }
+    if (best < 0 || !pe_rec_take(&tab[best], bv, 1)) return false;
+    pe_rec *r = &tab[best];
+    CONTEXT live;
+    tt_ucontext_to_context(uc, &live);
+    CTX_PC(&live) = r->ra;
+    pe_apply(&live, &r->set.c, &r->shown.c);
+    __atomic_store_n(&r->state, bv & ~3u, __ATOMIC_RELEASE);
+    tt_context_to_ucontext(&live, uc);
+    { extern void tt_syscall_pc_set(uintptr_t pc); tt_syscall_pc_set(UC_PC(uc)); }
+    return true;
+}
+/* tt_thread.susp_in: 0 running; 1 stopped in the handler, susp_ctx saved; 2 saw the request inside a no-suspend
+ * region and stops when it leaves it; 3 busy inside libc, signal again; 4 counted as stopped while it waits
+ * inside a region holding more than what it waits for (it stops itself when it comes out) */
+extern bool tt_signal_foreign(int sig, siginfo_t *si, void *ucv);   /* syscall.cpp: a host handler took a delivery from outside */
+static void suspend_handler(int sig, siginfo_t *si, void *ucv)
+{
+    if (si && tt_signal_foreign(sig, si, ucv)) return;
+    if (!tt_thread_has_teb()) return;   /* not a Titania thread */
+    tt_thread *t = tt_current();
+    bool force = si && si->si_code == SI_QUEUE && si->si_value.sival_int == SUSP_FORCE;
+    if (tt_nosuspend > 0) {
+        /* Waiting in the kernel for the one region lock it has asked for (a contended mutex, a namespace file's
+         * flock, the atom lock): it holds nothing and stops right here. Anywhere else in a region it stops when
+         * it leaves it. */
+        if (!(tt_ns_blocked && tt_nosuspend == 1 && in_waiting_syscall(ucv))) {
+            tt_suspend_pending = 1;
+            pe_walk pw;   /* (not walked when the view is kept anyway; a racy read, rechecked below) */
+            bool pe = !t->susp_dirty && !t->susp_seen && pe_find(t, ucv, &pw);
+            susp_ctx_lock(t);
+            if (!t->susp_dirty && !t->susp_seen) {   /* what GetThreadContext shows if it never gets out */
+                tt_ucontext_to_context(ucv, t->susp_ctx); so_show_return(t, ucv);
+                t->susp_pe = false;
+                if (pe && t->susp_shown) pe_show(t, &pw, t->susp_ctx);
+                if (t->susp_shown) { memcpy(t->susp_shown, t->susp_ctx, sizeof *t->susp_shown); t->susp_rgn = true; }
+            }
+            susp_ctx_unlock(t);
+            __atomic_store_n(&t->susp_in, tt_ns_blocked ? 4 : 2, __ATOMIC_RELEASE);
+            if (tt_ns_blocked)   /* runs none of the program's code before it stops itself; the suspender may hold what it waits for */
+                __atomic_store_n(&t->susp_ack, __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+            futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
+            return;
+        }
+    } else if (!force && (pc_no_stop(ucv) || ldso_lock_held(t->tid))) {
+        int saved_errno = errno;
+        /* (holding a dynamic-linker lock, the return from a libc call is no place to stop: the constructor that made
+         * the call goes on under the lock. The return from the dlopen is.) */
+        bool dl = nldso_locks && ldso_lock_held(t->tid);
+        suspend_at_return(ucv, dl);
+        errno = saved_errno;
+        __atomic_store_n(&t->susp_dl, dl, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&susp_busy_answers, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&t->susp_in, 3, __ATOMIC_RELEASE);
+        futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
+        return;
+    }
+    int saved_errno = errno;
+    pe_walk pw;
+    bool pe = pe_find(t, ucv, &pw);
+    susp_ctx_lock(t);
+    /* (dirty: SetThreadContext came while it was on its way here. Seen: a GetThreadContext showed the context taken
+     * inside the region; it stays what the program sees, and a SetThreadContext is merged against it. Bug: the real
+     * stop replaced it but kept the merge, so two GetThreadContext calls returned different contexts and a register
+     * set to a value equal to the stale one (often 0) was dropped.) */
+    bool fresh = !t->susp_dirty && !t->susp_seen;
+    if (fresh) { tt_ucontext_to_context(ucv, t->susp_ctx); t->susp_rgn = t->susp_pe = false; }
+    bool at_overflow_return = fresh && so_show_return(t, ucv);
+    if (fresh && pe && t->susp_shown) { pe_show(t, &pw, t->susp_ctx); memcpy(t->susp_shown, t->susp_ctx, sizeof *t->susp_shown); }
+    susp_ctx_unlock(t);
+    __atomic_store_n(&t->susp_in, 1, __ATOMIC_SEQ_CST);
+    /* declared terminated while it was still inside a region (tt_thread_terminated_at_exit): out of it now (this is
+     * its own stop, outside every lock), it leaves its waits and abandons its mutexes itself */
+    if (__atomic_load_n(&t->term_deferred, __ATOMIC_SEQ_CST) && __atomic_exchange_n(&t->term_deferred, 0, __ATOMIC_SEQ_CST)) {
+        extern void tt_thread_teardown(tt_thread *t);
+        tt_thread_teardown(t);
+    }
+    /* acknowledge the newest request each time round: a ResumeThread followed at once by another
+     * SuspendThread can find this thread still here, and that suspender waits for its own ack */
+    for (;;) {   /* susp_req changes on every SuspendThread and ResumeThread: the one word to wait on */
+        uint32_t r = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&t->susp_ack, r, __ATOMIC_RELEASE);
+        futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
+        if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0) break;
+        futex_op(&t->susp_req, FUTEX_WAIT_PRIVATE, (int)r, NULL);
+    }
+    uintptr_t old_pc = UC_PC(ucv);
+    susp_ctx_lock(t);
+    bool dirty = t->susp_dirty, at_pe = dirty && t->susp_pe;
+    if (at_pe) pe_arm(t, ucv);   /* shown the program's last frame: applies on the return to it */
+    else if (dirty && t->susp_rgn) {   /* set while it was inside a region: the changes, onto where it stopped */
+        CONTEXT now;
+        tt_ucontext_to_context(ucv, &now);
+        context_merge(&now, t->susp_ctx, t->susp_shown);
+        tt_context_to_ucontext(&now, ucv);
+    } else if (dirty) tt_context_to_ucontext(t->susp_ctx, ucv);
+    pe_unreserve(t);   /* not armed (a round trip) */
+    t->susp_dirty = t->susp_rgn = t->susp_seen = t->susp_pe = false;
+    susp_ctx_unlock(t);
+    if (dirty && !at_pe) {
+        /* (moved out of tt_sud_host_entry's window: its resume slot is given up, the selector must not stay at ALLOW) */
+        { extern void tt_syscall_context_moved(uintptr_t old_pc, uintptr_t new_pc); tt_syscall_context_moved(old_pc, UC_PC(ucv)); }
+        /* a context written back with the program counter it was shown: the overflow is still to come */
+        if (at_overflow_return && t->so_slot && UC_PC(ucv) == (uintptr_t)t->so_ret) UC_PC_LV(ucv) = (greg_t)tt_stack_overflow_magic();
+    }
+    __atomic_store_n(&t->susp_in, 0, __ATOMIC_RELEASE);
+    errno = saved_errno;
+}
+__thread int tt_nosuspend, tt_suspend_pending, tt_ns_blocked;
+void tt_nosuspend_leave_slow(void)
+{
+    tt_suspend_pending = 0;
+    stop_signal((pid_t)syscall(SYS_gettid), true);   /* the deferred suspension */
+}
+/* a region lock that is taken: wait for it as a blocked thread (see titania.h). The plain function: the name is
+ * redirected to the region wrapper. */
+int tt_mutex_lock_blocked(pthread_mutex_t *m)
+{
+    tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    int r = (pthread_mutex_lock)(m);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+    return r;
+}
+/* Condition variables: a sequence word and a waiter count in the pthread_cond_t's storage, on futexes
+ * (titania.h redirects pthread_cond_wait/timedwait/signal/broadcast). The wait releases the mutex through the
+ * region wrapper, so a waiter is outside every region and is stopped like any thread that sleeps in the
+ * kernel: an idle worker shows its real context and takes SetThreadContext. (glibc's own condition variables
+ * cannot be waited on that way: a waiter parked inside one holds a group reference its signallers wait for.) */
+int tt_cond_wait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *abs)
+{
+    uint32_t *w = (uint32_t *)c;
+    uint32_t seq = __atomic_load_n(&w[0], __ATOMIC_ACQUIRE);
+    __atomic_add_fetch(&w[1], 1, __ATOMIC_ACQ_REL);
+    pthread_mutex_unlock(m);
+    long r = syscall(SYS_futex, &w[0], FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME, seq, abs, NULL, 0xFFFFFFFFu);
+    int e = r < 0 ? errno : 0;
+    __atomic_sub_fetch(&w[1], 1, __ATOMIC_ACQ_REL);
+    pthread_mutex_lock(m);
+    return e == ETIMEDOUT ? ETIMEDOUT : 0;
+}
+void tt_cond_wake(pthread_cond_t *c, bool all)
+{
+    uint32_t *w = (uint32_t *)c;
+    __atomic_add_fetch(&w[0], 1, __ATOMIC_ACQ_REL);
+    if (__atomic_load_n(&w[1], __ATOMIC_ACQUIRE)) syscall(SYS_futex, &w[0], FUTEX_WAKE_PRIVATE, all ? INT32_MAX : 1, NULL, NULL, 0);
+}
+/* recursive mutexes that are regions all the same: the loader lock (its calls into the program are tt::AppCall),
+ * the function-table lock of the unwinder (a suspender walks its target's stack), the registry, the console */
+static const pthread_mutex_t *named_regions[16] = { &tt_loader_lock };
+/* every bit set until tt_suspend_init has run: a constructor may lock a mutex before the table is complete */
+uint64_t tt_region_filter = ~(uint64_t)0;
+static bool region_filter_ready;
+static __thread unsigned region_scans;   /* table lookups of this thread (the test hook reads it) */
+void tt_mutex_region(pthread_mutex_t *m)
+{
+    for (auto &slot : named_regions) if (!slot || slot == m) {
+        slot = m;
+        if (region_filter_ready) tt_region_filter |= (uint64_t)1 << tt_region_bit(m);
+        return;
+    }
+    /* (bug: a registration beyond the table's size was only logged, and that lock was silently no region) */
+    static const char msg[] = "titania: tt_mutex_region: table full\n";
+    if (write(2, msg, sizeof msg - 1) < 0) { /* dropped */ }
+    abort();
+}
+bool tt_mutex_region_named(const pthread_mutex_t *m)
+{
+    region_scans++;
+    for (const pthread_mutex_t *r : named_regions) { if (r == m) return true; if (!r) break; }
+    return false;
+}
+void tt_suspend_init(void)
+{
+    nostop_init();
+    uint64_t f = 0;
+    for (const pthread_mutex_t *r : named_regions) if (r) f |= (uint64_t)1 << tt_region_bit(r);
+    region_filter_ready = true;
+    tt_region_filter = f;
+    struct sigaction sa; memset(&sa, 0, sizeof sa);
+    /* On the thread's signal stack (thread_bind), like the fault handlers. Bug: the frame went onto the thread's
+     * own stack, and a thread within a signal frame (1-4 KiB) of the end of its stack (the zone without access
+     * below StackLimit, kernel32.cpp) could not take it: the kernel killed the delivery with a SIGSEGV that looked
+     * like an access violation of the program, and SuspendThread never got its answer. */
+    sa.sa_sigaction = suspend_handler; sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIG_SUSPEND, &sa, NULL);
+}
+/* the thread a handle names; ref keeps it (and its tt_thread) while the caller uses it. (Bug: the reference was
+ * dropped on return: a handle closed by another thread meanwhile left the caller with a thread that could go.) */
+tt_thread *tt_process::thread_from_handle(HANDLE h, tt::Ref &ref)
+{
+    if (h == (HANDLE)(LONG_PTR)-2) return tt_current();
+    ref = tt::handle(h, TT_OBJ_THREAD);
+    return ref ? ref->u.thread.t : NULL;
+}
+bool tt_process::thread_from_handle_ok(HANDLE h) { tt::Ref r; return thread_from_handle(h, r) != NULL; }
+/* the stop count fell to 0 (suspend_lock): the thread goes on, from the suspend handler or the freeze gate. The one
+ * place for what ends with a suspension (ResumeThread, the end of a debugger's freeze, TerminateThread). */
+void tt_process::susp_release(tt_thread *t)
+{
+    t->susp_slow = false;   /* (the next suspension waits for its stop again) */
+    __atomic_add_fetch(&t->susp_req, 1, __ATOMIC_ACQ_REL);
+    futex_op(&t->susp_req, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL);
+}
+/* the previous suspend count; no TEB needed (the handle broker resumes our main thread for the parent) */
+DWORD tt_process::resume_thread(tt_thread *t)
+{
+    if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return 0;   /* ended (or terminated by ExitProcess: it stays stopped) */
+    {   /* SuspendThread on a running thread */
+        pthread_mutex_lock(&suspend_lock);
+        int c = __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) - t->dbg_frozen;   /* (a debugger's freeze is no suspension) */
+        if (c > 0) {
+            DWORD prev_all = (DWORD)c + (t->suspended ? 1 : 0);
+            if (__atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) susp_release(t);
+            pthread_mutex_unlock(&suspend_lock);
+            return prev_all;
+        }
+        /* (still under the lock: a context call on a thread that has not started sees it started or not) */
+        DWORD prev = t->suspended ? 1 : 0;
+        if (t->suspended) {
+            t->suspended = 0;
+            uint32_t st = START_SUSPENDED;   /* not over a concurrent TerminateThread's START_KILLED */
+            __atomic_compare_exchange_n(&t->resume_futex, &st, START_GO, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+            tt_futex_wake(&t->resume_futex, 1);
+        }
+        pthread_mutex_unlock(&suspend_lock);
+        return prev;
+    }
+}
+static WINAPI DWORD tt_ResumeThread(HANDLE h)
+{
+    tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
+    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return (DWORD)-1; }
+    if (tt_thread_obj_remote(o.get())) {   /* a child's primary thread, another process's (OpenThread: its rights) */
+        if (!tt_process_access_ok(h, 0x1002 /* THREAD_SUSPEND_RESUME, THREAD_RESUME */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
+        return tt_rthread_suspend(o.get(), true);
+    }
+    return resume_thread(o->u.thread.t);
+}
+static WINAPI DWORD tt_SuspendThread(HANDLE h)
+{
+    tt::Ref href; tt_thread *t = thread_from_handle(h, href);
+    if (!t) {
+        if (href && tt_thread_obj_remote(href.get())) {   /* a child's primary thread, another process's */
+            if (!tt_process_access_ok(h, 0x2 /* THREAD_SUSPEND_RESUME */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
+            return tt_rthread_suspend(href.get(), false);
+        }
+        tt_set_last_error(ERROR_INVALID_HANDLE); return (DWORD)-1;
+    }
+    if (t->finished) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
+    return suspend_thread(t, false);
+}
+/* The three steps of a suspension, under suspend_lock. begin: one more on the count; true if the thread has
+ * to be stopped for it (gen: the request it has to acknowledge). */
+bool tt_process::suspend_begin(tt_thread *t, uint32_t *gen)
+{
+    if (__atomic_fetch_add(&t->susp_count, 1, __ATOMIC_ACQ_REL) != 0 || t->suspended) return false;
+    if (!t->susp_ctx) t->susp_ctx = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15);
+    if (!t->susp_shown) t->susp_shown = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15);
+    if (!__atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE)) {
+        pe_rec *n = (pe_rec *)aligned_alloc(alignof(pe_rec), PE_RECS * sizeof(pe_rec)), *none = NULL;
+        if (n) memset(n, 0, PE_RECS * sizeof(pe_rec));
+        if (n && !__atomic_compare_exchange_n(&pe_recs, &none, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) free(n);
+    }
+    t->susp_slow = false;
+    *gen = __atomic_add_fetch(&t->susp_req, 1, __ATOMIC_ACQ_REL);
+    futex_op(&t->susp_req, FUTEX_WAKE_PRIVATE, 1, NULL);   /* a thread still in the handler acks again */
+    return true;
+}
+/* signal: the stop signal for another thread; false if it is gone */
+bool tt_process::suspend_signal(tt_thread *t)
+{
+    while (!__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) && !t->finished) sched_yield();   /* just created: not started yet */
+    return syscall(SYS_tgkill, getpid(), t->tid, SIG_SUSPEND) == 0;
+}
+/* wait: until it has stopped. A thread inside libc answers "busy" (susp_in 3) and is signalled again after
+ * 30 us (holding a dynamic-linker lock 200 us; after 250 ms: every millisecond); one that never leaves libc is stopped where it is after 5 s. A thread
+ * inside one of Titania's no-suspend regions stops when it leaves it; if it stays for 250 ms after it saw the
+ * request (blocking I/O under a lock) the suspender goes on: it runs none of the program's code until it stops
+ * itself. start: when it was signalled; seen: 0, or since when to count those 250 ms (process shutdown). */
+void tt_process::suspend_wait(tt_thread *t, uint32_t gen, uint64_t start, uint64_t seen)
+{
+    bool forced = false;
+    for (uint32_t a; (int32_t)((a = __atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE)) - gen) < 0 && !t->finished; ) {
+        uint32_t st = __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE);
+        uint64_t now = tt_monotonic_100ns();
+        if (st == 3) {
+            /* (woken at once when it stops at the return from the libc call it was in) A thread holding a
+             * dynamic-linker lock is in a library load (tens of ms): asked every 30 us, its walk to the dlopen
+             * return slowed the load down (review 100 F7), so it is asked again after 200 us. */
+            struct timespec nap = { 0, now - start > 2500000 ? 1000000 : __atomic_load_n(&t->susp_dl, __ATOMIC_RELAXED) ? 200000 : 30000 };
+            futex_op(&t->susp_ack, FUTEX_WAIT_PRIVATE, a, &nap);
+            if ((int32_t)(__atomic_load_n(&t->susp_ack, __ATOMIC_ACQUIRE) - gen) >= 0) break;
+            uint32_t busy = 3;
+            __atomic_compare_exchange_n(&t->susp_in, &busy, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+            if (now - start > 50000000 && !forced) { forced = true; stop_signal(t->tid, true); }   /* 5 s inside libc: stuck there */
+            else if (!forced) syscall(SYS_tgkill, getpid(), t->tid, SIG_SUSPEND);
+            continue;
+        }
+        if (st == 2) { if (!seen) seen = now; else if (now - seen > 2500000) break; }
+        struct timespec ts = { 0, st == 2 ? 5000000 : 100000 };
+        futex_op(&t->susp_ack, FUTEX_WAIT_PRIVATE, a, &ts);
+    }
+}
+/* locked: the caller holds suspend_lock (never for the calling thread). err: the error goes there instead of the
+ * TEB (the handle broker, a native thread, suspends our main thread for the parent) */
+DWORD tt_process::suspend_thread(tt_thread *t, bool locked, DWORD *err)
+{
+    auto fail = [err](DWORD e) { if (err) *err = e; else tt_set_last_error(e); return (DWORD)-1; };
+    if (!locked) {
+        pthread_mutex_lock(&suspend_lock);
+        /* under the lock: a TerminateThread that killed it on its way to its start routine (it still runs to
+         * its end) must not be followed by a stop that nobody can lift (ResumeThread refuses ended threads) */
+        if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) { pthread_mutex_unlock(&suspend_lock); return fail(ERROR_ACCESS_DENIED); }
+    }
+    DWORD prev = (DWORD)(t->susp_count - t->dbg_frozen) + (t->suspended ? 1 : 0);   /* (a debugger's freeze is no suspension) */
+    if (prev >= 127) { if (!locked) pthread_mutex_unlock(&suspend_lock); return fail(156 /* ERROR_SIGNAL_REFUSED */); }   /* MAXIMUM_SUSPEND_COUNT */
+    uint32_t gen;
+    if (suspend_begin(t, &gen)) {
+        if (t == bound_thread) { pthread_mutex_unlock(&suspend_lock); stop_signal(t->tid, true); return prev; }   /* sleeps here until resumed */
+        if (suspend_signal(t)) suspend_wait(t, gen, tt_monotonic_100ns(), 0);
+    }
+    if (!locked) pthread_mutex_unlock(&suspend_lock);
+    return prev;
+}
+/* The test hook (TITANIA_TEST_HOOKS=1) for the no-suspend regions; -1: hooks off or unknown op.
+ * op 0: the calling thread stays inside a region for arg ms (what blocking I/O under a lock would do); its region count
+ *       afterwards: 0.
+ * op 1: locks and unlocks a recursive mutex that is no region arg times; the number of lookups in the table of
+ *       named regions that took (0: the filter in tt_mutex_is_region kept them all away).
+ * op 2: how many stops were taken at the return from a libc call; op 3: how often a thread answered "busy".
+ * op 4: loads and unloads a host library with the plain dlopen, and spends arg * 2000 loop rounds inside a
+ *       dl_iterate_phdr callback (Titania code under the dynamic linker's write lock); 1, 0: no library.
+ * op 5: the same without the spin: returns (1) only once the dynamic linker's locks are free.
+ * op 10: sends known values through the return trampoline as a libc function's result, with the stop taken; the
+ *       registers that did not arrive: 1 rax, 2 rdx, 4 xmm0, 8 xmm1, 16 st(0), 32 st(1) (i386: eax, edx, xmm0, st(0),
+ *       st(1)); -2 on a thread that was never suspended.
+ * op 11-14: the calling thread spends arg ms inside libc: 11 in strtod (not in the table of functions whose return
+ *       is a place to stop); the number of wrong results. 12 in memset, with the slot of an earlier trampoline left
+ *       behind in memory that is gone; 0. 13 in memset on the signal stack, with a trampoline in place on the thread's
+ *       stack; 1 when that one's state was lost, else 0. 14 in a memset that was entered by a jump, its return
+ *       address pushed by hand (no call instruction in front of it); 0.
+ * op 15: the size of that table.
+ * op 16: from now on the end of the process stalls after the CRT streams were flushed (a registry save that never
+ *       finishes): the watchdog ends it.
+ * op 17: the flush of the CRT streams as exit() does it (arg 0) or as TerminateProcess, _exit and abort do (arg 1); 0.
+ * op 20: the next thread that starts sleeps arg ms right after publishing its thread id (the window in which a
+ *       SuspendThread signal must already find it bound); 0.
+ * op 21: the next CreateThread sleeps arg ms after listing the new thread, before starting it; 0.
+ * op 22: the next CreateThread's host thread fails to start (as with EAGAIN) and it waits arg ms before cleaning up; 0.
+ * op 30: a broker thread call (suspend, then resume) on the main thread of process arg: 0 or the Win32 error.
+ * op 50: sleeps arg ms with xmm6-15 overwritten (x64: in host code, saved by this function's prologue as any ms_abi
+ *       export that calls SysV code does); 0x5A5A5A5A00000000 | arg, a 64-bit result (i386: in edx:eax). */
+extern "C" unsigned tt_susp_ret_probe(void);
+extern "C" void tt_susp_ret_plant(uintptr_t ra) { susp_ret_addr = ra; susp_ret_probing = true; }
+extern "C" void tt_susp_ret_planted(void) { susp_ret_probing = false; }
+extern "C" void *tt_susp_test_jmp(void *d, int c, size_t n, void *(*fn)(void *, int, size_t));
+extern "C" void tt_susp_test_on_stack(void (*fn)(void *), void *arg, uintptr_t sp);
+#ifdef __x86_64__
+__asm__(".pushsection .text\n.type tt_susp_ret_probe,@function\ntt_susp_ret_probe:\n"
+        "    pushq %rbx\n"
+        "    leaq 1f(%rip), %rdi\n    call tt_susp_ret_plant\n"
+        "    movabsq $0x1111111122222222, %rax\n    movabsq $0x3333333344444444, %rdx\n"
+        "    movq %rax, %xmm0\n    punpcklqdq %xmm0, %xmm0\n    movq %rdx, %xmm1\n    punpcklqdq %xmm1, %xmm1\n"
+        "    fldpi\n    fld1\n"
+        "    jmp tt_susp_ret_tramp\n"            /* as the libc function's ret would arrive there */
+        "1:  xorl %ebx, %ebx\n"
+        "    movabsq $0x1111111122222222, %rcx\n    cmpq %rcx, %rax\n    je 2f\n    orl $1, %ebx\n"
+        "2:  movq %xmm0, %rsi\n    movhlps %xmm0, %xmm2\n    movq %xmm2, %rdi\n    cmpq %rcx, %rsi\n    jne 3f\n    cmpq %rcx, %rdi\n    je 4f\n"
+        "3:  orl $4, %ebx\n"
+        "4:  movabsq $0x3333333344444444, %rcx\n    cmpq %rcx, %rdx\n    je 5f\n    orl $2, %ebx\n"
+        "5:  movq %xmm1, %rsi\n    movhlps %xmm1, %xmm2\n    movq %xmm2, %rdi\n    cmpq %rcx, %rsi\n    jne 6f\n    cmpq %rcx, %rdi\n    je 7f\n"
+        "6:  orl $8, %ebx\n"
+        "7:  fld1\n    fucomip %st(1), %st\n    fstp %st(0)\n    jp 8f\n    je 9f\n"
+        "8:  orl $16, %ebx\n"
+        "9:  fldpi\n    fucomip %st(1), %st\n    fstp %st(0)\n    jp 10f\n    je 11f\n"
+        "10: orl $32, %ebx\n"
+        "11: call tt_susp_ret_planted\n    movl %ebx, %eax\n    popq %rbx\n    ret\n"
+        ".size tt_susp_ret_probe,.-tt_susp_ret_probe\n"
+        ".type tt_susp_test_jmp,@function\ntt_susp_test_jmp:\n"
+        "    subq $8, %rsp\n    leaq 1f(%rip), %rax\n    pushq %rax\n    jmp *%rcx\n"
+        "1:  addq $8, %rsp\n    ret\n.size tt_susp_test_jmp,.-tt_susp_test_jmp\n"
+        ".type tt_susp_test_on_stack,@function\ntt_susp_test_on_stack:\n"
+        "    pushq %rbp\n    movq %rsp, %rbp\n    movq %rdx, %rsp\n    movq %rdi, %rax\n    movq %rsi, %rdi\n    call *%rax\n"
+        "    movq %rbp, %rsp\n    popq %rbp\n    ret\n.size tt_susp_test_on_stack,.-tt_susp_test_on_stack\n.popsection\n");
+#else
+__asm__(".pushsection .text\n.type tt_susp_ret_probe,@function\ntt_susp_ret_probe:\n"
+        "    pushl %ebx\n    subl $8, %esp\n"
+        "    call 0f\n0:  popl %eax\n    addl $(1f-0b), %eax\n    subl $12, %esp\n    pushl %eax\n    call tt_susp_ret_plant\n    addl $16, %esp\n"
+        "    movl $0x11112222, %eax\n    movl $0x33334444, %edx\n    movd %eax, %xmm0\n"
+        "    fldpi\n    fld1\n"
+        "    jmp tt_susp_ret_tramp\n"
+        "1:  xorl %ebx, %ebx\n"
+        "    cmpl $0x11112222, %eax\n    je 2f\n    orl $1, %ebx\n"
+        "2:  cmpl $0x33334444, %edx\n    je 3f\n    orl $2, %ebx\n"
+        "3:  movd %xmm0, %ecx\n    cmpl $0x11112222, %ecx\n    je 4f\n    orl $4, %ebx\n"
+        "4:  fld1\n    fucomip %st(1), %st\n    fstp %st(0)\n    jp 5f\n    je 6f\n"
+        "5:  orl $16, %ebx\n"
+        "6:  fldpi\n    fucomip %st(1), %st\n    fstp %st(0)\n    jp 7f\n    je 8f\n"
+        "7:  orl $32, %ebx\n"
+        "8:  call tt_susp_ret_planted\n    movl %ebx, %eax\n    addl $8, %esp\n    popl %ebx\n    ret\n"
+        ".size tt_susp_ret_probe,.-tt_susp_ret_probe\n"
+        ".type tt_susp_test_jmp,@function\ntt_susp_test_jmp:\n"
+        "    pushl 12(%esp)\n    pushl 12(%esp)\n    pushl 12(%esp)\n    movl 28(%esp), %ecx\n"
+        "    call 2f\n2:  addl $(1f-2b), (%esp)\n    jmp *%ecx\n"
+        "1:  addl $12, %esp\n    ret\n.size tt_susp_test_jmp,.-tt_susp_test_jmp\n"
+        ".type tt_susp_test_on_stack,@function\ntt_susp_test_on_stack:\n"
+        "    pushl %ebp\n    movl %esp, %ebp\n    movl 8(%ebp), %eax\n    movl 12(%ebp), %ecx\n    movl 16(%ebp), %esp\n"
+        "    subl $12, %esp\n    pushl %ecx\n    call *%eax\n"
+        "    movl %ebp, %esp\n    popl %ebp\n    ret\n.size tt_susp_test_on_stack,.-tt_susp_test_on_stack\n.popsection\n");
+#endif
+static uint64_t susp_test_until;
+static size_t susp_test_len;
+static void *(*volatile susp_test_fn)(void *, int, size_t) = memset;   /* libc's, not the compiler's inline one */
+static void susp_test_memset(void *buf)
+{
+    while (tt_monotonic_100ns() < susp_test_until) susp_test_fn(buf, 0x5A, susp_test_len);
+}
+static LONG susp_test_spin(int op, DWORD ms)
+{
+    uint64_t until = tt_monotonic_100ns() + (uint64_t)ms * 10000;
+    LONG r = 0;
+    if (op == 11) {
+        static const char num[] = "1234.5";
+        while (tt_monotonic_100ns() < until)
+            for (int i = 0; i < 64; i++) if (strtod(num, NULL) != 1234.5) r++;
+        return r;
+    }
+    /* (no allocation: the allocator's functions are stopped at their return, which op 14's caller counts) */
+    static uint8_t buf[4u << 20];
+    susp_test_until = until;
+    /* 12: long calls, the thread is met only through the trampoline; 13, 14: short ones, it is met between them too */
+    susp_test_len = op == 12 ? sizeof buf : 65536;
+    if (op == 12) {
+        susp_ret_addr = 0x1234; susp_ret_slot = (uintptr_t *)~(uintptr_t)0xFFF;   /* above every stack, not mapped */
+        susp_test_memset(buf);
+        if (susp_ret_addr == 0x1234) { susp_ret_addr = 0; susp_ret_slot = NULL; }
+    } else if (op == 13) {
+        stack_t ss = {};
+        uintptr_t fake = (uintptr_t)tt_susp_ret_tramp;   /* what a slot with a trampoline in place holds */
+        if (sigaltstack(NULL, &ss) || !ss.ss_size) r = -1;
+        else {
+            susp_ret_addr = 0x1234; susp_ret_slot = &fake;
+            tt_susp_test_on_stack(susp_test_memset, buf, ((uintptr_t)ss.ss_sp + ss.ss_size - 256) & ~(uintptr_t)15);
+            r = !(susp_ret_addr == 0x1234 && susp_ret_slot == &fake);
+            susp_ret_addr = 0; susp_ret_slot = NULL;
+        }
+    } else {
+        while (tt_monotonic_100ns() < until)
+            if (tt_susp_test_jmp(buf, 0x5A, susp_test_len, susp_test_fn) != buf) r++;
+    }
+    return r;
+}
+/* ops 4/5: a host library loaded with the plain dlopen (as host libraries do), and work under the dynamic linker's
+ * lock with the PC outside libc and ld.so (as a constructor of the loaded library runs) */
+static const char *dl_test_lib(void) { return "libanl.so.1"; }
+static int dl_test_spin(struct dl_phdr_info *, size_t, void *arg)
+{
+    for (DWORD k = 0, n = *(DWORD *)arg * 2000; k < n; k++) __asm__ volatile("" ::: "memory");
+    return 1;
+}
+static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
+{
+    const char *e = getenv("TITANIA_TEST_HOOKS");
+    if (!e || e[0] != '1') return -1;
+    if (op == 50) {
+#ifdef __x86_64__
+        __asm__ volatile("pcmpeqd %%xmm6,%%xmm6\n    pcmpeqd %%xmm7,%%xmm7\n    pcmpeqd %%xmm8,%%xmm8\n    pcmpeqd %%xmm9,%%xmm9\n"
+                         "    pcmpeqd %%xmm10,%%xmm10\n    pcmpeqd %%xmm11,%%xmm11\n    pcmpeqd %%xmm12,%%xmm12\n"
+                         "    pcmpeqd %%xmm13,%%xmm13\n    pcmpeqd %%xmm14,%%xmm14\n    pcmpeqd %%xmm15,%%xmm15\n"
+                         ::: "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+#endif
+        struct timespec ts = { (time_t)(arg / 1000), (long)(arg % 1000) * 1000000 };
+        while (nanosleep(&ts, &ts) < 0 && errno == EINTR) { }
+        return (LONGLONG)(0x5A5A5A5A00000000ull | arg);
+    }
+    if (op == 0) {
+        tt_nosuspend_enter();
+        struct timespec ts = { (time_t)(arg / 1000), (long)(arg % 1000) * 1000000 };
+        while (nanosleep(&ts, &ts) < 0 && errno == EINTR) { }
+        tt_nosuspend_leave();
+        return tt_nosuspend;   /* 0: the region count came back to where it was */
+    }
+    if (op == 1) {
+        static pthread_mutex_t pool[64];
+        static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
+        pthread_mutex_t *m = NULL;
+        for (auto &c : pool) if (!(tt_region_filter >> tt_region_bit(&c) & 1)) { m = &c; break; }
+        if (!m) return -1;
+        pthread_mutex_lock(&pool_lock);
+        if ((m->__data.__kind & 127) != PTHREAD_MUTEX_RECURSIVE_NP) {
+            pthread_mutexattr_t at; pthread_mutexattr_init(&at); pthread_mutexattr_settype(&at, PTHREAD_MUTEX_RECURSIVE);
+            pthread_mutex_init(m, &at); pthread_mutexattr_destroy(&at);
+        }
+        pthread_mutex_unlock(&pool_lock);
+        unsigned before = region_scans;
+        for (DWORD k = 0; k < arg; k++) { pthread_mutex_lock(m); pthread_mutex_lock(m); pthread_mutex_unlock(m); pthread_mutex_unlock(m); }
+        return (LONG)(region_scans - before);
+    }
+    if (op == 4 || op == 5) {
+        void *h = (dlopen)(dl_test_lib(), RTLD_NOW | RTLD_LOCAL);   /* (not the region wrapper) */
+        if (!h) return 0;
+        DWORD spin = op == 4 ? arg : 0;
+        dl_iterate_phdr(dl_test_spin, &spin);   /* its callback runs under ld.so's write lock */
+        (dlclose)(h);
+        return 1;
+    }
+    if (op == 2) return (LONG)__atomic_load_n(&susp_ret_stops, __ATOMIC_RELAXED);
+    if (op == 3) return (LONG)__atomic_load_n(&susp_busy_answers, __ATOMIC_RELAXED);
+    if (op == 10) return tt_current()->susp_ctx ? (LONG)tt_susp_ret_probe() : -2;   /* (a stop needs the thread's context buffer) */
+    if (op >= 11 && op <= 14) return susp_test_spin(op, arg);
+    if (op == 15) return nret_adm;
+    if (op == 16) { extern void tt_exit_stall_for_test(void); tt_exit_stall_for_test(); return 0; }
+    if (op == 17 && arg <= 1) { extern void tt_crt_flush_all_exit(int mode); tt_crt_flush_all_exit((int)arg); return 0; }
+    if (op == 20) { __atomic_store_n(&bind_delay_ms, (int)(arg > 5000 ? 5000 : arg), __ATOMIC_RELEASE); return 0; }
+    if (op == 21) { __atomic_store_n(&create_delay_ms, (int)(arg > 5000 ? 5000 : arg), __ATOMIC_RELEASE); return 0; }
+    /* op 30: a broker thread call on the main thread of process arg (suspend, then resume): 0 or the Win32 error */
+    if (op == 30) {
+        DWORD out = 0, e = tt_hbroker_thread_op((pid_t)arg, TT_MT_SUSPEND, 0, NULL, &out);
+        if (!e) tt_hbroker_thread_op((pid_t)arg, TT_MT_RESUME, 0, NULL, &out);
+        return (LONG)e;
+    }
+    if (op == 22) { __atomic_store_n(&create_fail_ms, (int)(arg > 5000 ? 5000 : arg ? arg : -1), __ATOMIC_RELEASE); return 0; }
+#ifdef __x86_64__
+    /* ops 40-42, direct system calls (syscall.cpp, tests/syscall.c). 40: a host thread started with every signal
+     * blocked gets a TEB (as a GL/Vulkan debug callback's thread does), then makes system calls outside libc (an
+     * inline one, ld.so's in a dlopen): 1 if it lived. 41: arg ms of host system calls outside libc (each one
+     * repeated by tt_sud_host_entry). 42: the low 32 bits of tt_sud_host_entry's address. 43: the calling thread's
+     * tt_sud_resume slots in use. 44: see below. */
+    if (op == 40) {
+        pthread_t th; sigset_t all, old; sigfillset(&all);
+        pthread_sigmask(SIG_SETMASK, &all, &old);
+        int ok = pthread_create(&th, NULL, [](void *) -> void * {
+            tt_ensure_thread();
+            long r;
+            __asm__ volatile("syscall" : "=a"(r) : "a"((long)SYS_getpid) : "rcx", "r11", "memory");
+            void *h = (dlopen)(dl_test_lib(), RTLD_NOW | RTLD_LOCAL);
+            if (h) (dlclose)(h);
+            return (void *)(uintptr_t)(r == getpid() && h);
+        }, NULL);
+        pthread_sigmask(SIG_SETMASK, &old, NULL);
+        void *res = NULL;
+        if (ok || pthread_join(th, &res)) return -1;
+        return (LONG)(uintptr_t)res;
+    }
+    if (op == 41) {
+        LONG n = 0;
+        for (uint64_t end = tt_monotonic_100ns() + (uint64_t)arg * 10000; tt_monotonic_100ns() < end; n++)
+            for (int k = 0; k < 64; k++) { long r; __asm__ volatile("syscall" : "=a"(r) : "a"((long)SYS_getppid) : "rcx", "r11", "memory"); }
+        return n;
+    }
+    if (op == 42) { extern char tt_sud_host_entry[]; return (LONG)(uint32_t)(uintptr_t)tt_sud_host_entry; }
+    if (op == 43) { extern long tt_syscall_resume_depth(void); return (LONG)tt_syscall_resume_depth(); }   /* resume slots in use */
+    if (op == 44) { extern uintptr_t tt_syscall_host_syscall_pc(void); return (LONG)(uint32_t)(tt_syscall_host_syscall_pc() >> (arg ? 32 : 0)); }   /* the host entry's syscall (arg 0 low, 1 high half) */
+    if (op == 44) {   /* stops in the host entry answer "busy" and fault under tt_unwind_guard (arg 1) or not (0): the faults so far */
+        __atomic_store_n(&guard_fault_test, arg ? 1 : 0, __ATOMIC_RELAXED);
+        return __atomic_load_n(&guard_faults, __ATOMIC_RELAXED);
+    }
+#endif
+    if (op == 43) {   /* context_merge: one XMM register changed, every other register keeps its live value */
+        static CONTEXT now, set, shown, live;
+        memset(&shown, 0x11, sizeof shown); memset(&live, 0x22, sizeof live);
+        set = shown; now = live;
+#ifdef __x86_64__
+        memset(&set.FltSave.XmmRegisters[3], 0x33, 16);
+        context_merge(&now, &set, &shown);
+        CONTEXT want = live; memset(&want.FltSave.XmmRegisters[3], 0x33, 16);
+#else
+        memset(set.ExtendedRegisters + 160 + 3 * 16, 0x33, 16);
+        context_merge(&now, &set, &shown);
+        CONTEXT want = live; memset(want.ExtendedRegisters + 160 + 3 * 16, 0x33, 16);
+#endif
+        return memcmp(&now, &want, sizeof now) ? 1 : 0;
+    }
+    return -1;
+}
+static WINAPI BOOL tt_GetThreadPriorityBoost(HANDLE h, BOOL *disabled)
+{
+    if (!thread_from_handle_ok(h) || !disabled) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    *disabled = FALSE;
+    return TRUE;
+}
+/* GetThreadContext/SetThreadContext for another thread: its saved registers while suspended
+ * (a running thread is stopped for the copy, as the registers would be stale anyway) */
+/* another thread's context: 0 or a Win32 error (no TEB needed: the handle broker does this for the parent on our
+ * main thread) */
+static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set);
+/* ... and its debug registers (CONTEXT_DEBUG_REGISTERS: Dr0-3/Dr7 are its hardware breakpoints, debugapi.cpp) */
+DWORD tt_process::thread_context(tt_thread *t, CONTEXT *c, bool set)
+{
+    DWORD err = thread_context_regs(t, c, set);
+    if (!err && (c->ContextFlags & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) { if (set) tt_dr_set(t, c); else tt_dr_get(t, c); }
+    return err;
+}
+static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set)
+{
+    bool temp = false;
+    /* stopped at a debug event: the context of the event (the exception's; what a debugger changes there is where the
+     * thread goes on), not the registers of the wait it sits in */
+    if (__atomic_load_n(&t->dbg_ctx, __ATOMIC_ACQUIRE) && tt_dbg_thread_context(t, c, set)) return 0;
+    /* Created suspended and not started yet: its initial context, which a SetThreadContext changes for the start
+     * (thread_trampoline). (Bug: both calls failed with ERROR_NOT_SUPPORTED; before that, with a SuspendThread
+     * on top, they waited 250 ms and read a context that was never allocated.) */
+    if (t->suspended || t->dbg_gate) {   /* (dbg_gate: held before its start by a debugger's freeze, freeze_gate) */
+        tt_thread_id(t);   /* it has bound: its stack is known */
+        pthread_mutex_lock(&suspend_lock);
+        bool unstarted = !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) &&
+                         ((t->suspended && __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE) == START_SUSPENDED) || t->dbg_gate);
+        if (unstarted) {
+            CONTEXT init, *s = t->init_ctx;
+            if (!s) { initial_context(t, &init); s = &init; }
+            DWORD f = c->ContextFlags;
+            extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
+            /* only the parts asked for. (Bug: the whole context was copied whatever ContextFlags said.) */
+            if (!set) { tt_context_copy(c, s, f & ~(DWORD)0x40 /* no XSTATE part in it */); c->ContextFlags = f; }
+            else if (!t->init_ctx && !(t->init_ctx = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15))) unstarted = false;
+            else {
+                if (s == &init) *t->init_ctx = init;
+                DWORD all = t->init_ctx->ContextFlags;
+                tt_context_copy(t->init_ctx, c, f);
+                t->init_ctx->ContextFlags = all;
+            }
+        }
+        pthread_mutex_unlock(&suspend_lock);
+        if (unstarted) return 0;
+        if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return ERROR_ACCESS_DENIED;   /* terminated before it ran */
+        if (t->suspended) return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0) {
+        if (set || t->suspended) return ERROR_NOT_SUPPORTED;   /* not started, or not suspended */
+        if (t->finished) return ERROR_ACCESS_DENIED;
+        DWORD err = 0;
+        if (suspend_thread(t, false, &err) == (DWORD)-1) return err;
+        temp = true;
+    }
+    /* Created suspended and not started yet: it has no registers of its own so far. (Bug: with a SuspendThread
+     * on top of CREATE_SUSPENDED the call waited 250 ms and then read a context that was never allocated.) */
+    if (t->suspended || !t->susp_ctx) return ERROR_NOT_SUPPORTED;
+    /* A suspended thread that has not stopped yet (it saw the request inside a no-suspend region, susp_in 2 or
+     * 4): wait for the stop, as Windows' GetThreadContext waits for the thread to leave the kernel. If it stays
+     * in there (250 ms), Get returns what it was doing when the request arrived and Set is applied when it
+     * stops. Bug: SetThreadContext failed with ERROR_NOT_SUPPORTED for such a thread. */
+    for (uint64_t start = tt_monotonic_100ns(); !t->susp_slow && __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) != 1 && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE); ) {
+        if (tt_monotonic_100ns() - start > 2500000) { t->susp_slow = true; break; }   /* later calls on this suspension do not wait again */
+        struct timespec nap = { 0, 50000 };
+        nanosleep(&nap, NULL);
+    }
+    /* (the program's buffer is copied outside the lock: a fault there must not leave it held. In a region: the handler
+     * of a thread that stops now waits for the copy, and its holder is not stopped meanwhile.) */
+    DWORD f = c->ContextFlags;
+    CONTEXT mine;
+    if (set) memcpy(&mine, c, sizeof mine);   /* (memcpy: the program's may be less aligned) */
+    DWORD err = 0;
+    tt_nosuspend_enter();
+    susp_ctx_lock(t);
+    if (!set) { mine = *t->susp_ctx; if (t->susp_rgn) t->susp_seen = true; }
+    else {
+        CONTEXT *s = t->susp_ctx;
+        extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
+        DWORD had = t->susp_dirty ? s->ContextFlags : 0;
+        bool resv = t->susp_pe && !t->susp_pe_pend && !t->susp_pe_resv && t->susp_shown;
+        CONTEXT keep;
+        if (resv) memcpy(&keep, s, sizeof keep);
+        tt_context_copy(s, &mine, f);
+        /* (bug: a second call with other flags replaced the first one's, whose registers were then not applied) */
+        s->ContextFlags = had | f;
+        /* applies on the return to the program: a record for it now, or the Set fails (more than PE_RECS pending) */
+        if (resv && pe_changed(s, t->susp_shown) && !pe_reserve(t)) { memcpy(s, &keep, sizeof keep); err = ERROR_NO_SYSTEM_RESOURCES; }
+        else t->susp_dirty = true;
+    }
+    susp_ctx_unlock(t);
+    tt_nosuspend_leave();
+    if (!set) { memcpy(c, &mine, sizeof mine); c->ContextFlags = f; }
+    if (temp) resume_thread(t);
+    return err;
+}
+BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set)
+{
+    tt::Ref href; tt_thread *t = thread_from_handle(h, href);
+    if (!t && href && tt_thread_obj_remote(href.get()) && c) {   /* a child's primary thread, another process's */
+        if (!tt_process_access_ok(h, set ? 0x10 : 0x8 /* THREAD_SET/GET_CONTEXT */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        return tt_rthread_context(href.get(), c, set);
+    }
+    if (!t || !c) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (t == tt_current()) {
+        /* only its debug registers (hardware breakpoints on itself, as anti-tamper and hooking code sets them) */
+        DWORD f = c->ContextFlags & ~(DWORD)CONTEXT_ARCH;
+        if (set && f == 0x10) { tt_dr_set(t, c); return TRUE; }
+        tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE;   /* the rest of the current thread is handled by the caller */
+    }
+    DWORD err = thread_context(t, c, set);
+    if (err) { tt_set_last_error(err); return FALSE; }
+    return TRUE;
+}
+
+/* The main thread may end before the others (Windows): it detaches like any thread and stays parked;
+ * the process ends with the last thread */
+static void __attribute__((noreturn)) main_thread_exit(tt_thread *t, DWORD code)
+{
+    drop_live(t, code);
+    tt_fls_thread_exit(t);
+    tt_thread_attach_all(t, 3 /* DLL_THREAD_DETACH */);
+    if (tt_dbg_on) tt_dbg_thread_exit(t, code);
+    { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }   /* user32: message queue, raw input scratch */
+    thread_list_remove(t);
+    tt_thread_finished(t);
+    tt_spawn_main_ended(code);   /* the parent's handle of it */
+    for (;;) pause();   /* main() joins this pthread: it never returns */
+}
+WINAPI void __attribute__((noreturn)) tt_process::tt_ExitThread(DWORD code)
+{
+    tt_thread *t = tt_current();
+    t->exit_code = code;
+    tt_nosuspend = tt_ns_blocked = 0;   /* called from the program: also from a callback made inside a no-suspend region, which ends here */
+    if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* from an APC or hook inside a Winsock call: no destructor runs */
+    if (t->sio & 3) tt_sio_drop(t);   /* the same for a synchronous I/O wait's mark (tt::SyncIo) */
+    if (t->exit_jmp) tt_real_siglongjmp(*(sigjmp_buf *)t->exit_jmp, 1);
+    if (t == main_thread) main_thread_exit(t, code);
+    tt_exit_process((int)code);   /* a host thread that was given a TEB */
+}
+/* Worker threads of a DLL end with this (VKD3D-Proton does): it must never return */
+static WINAPI void __attribute__((noreturn)) tt_FreeLibraryAndExitThread(HMODULE h, DWORD code)
+{
+    tt_free_library(h);
+    tt_ExitThread(code);
+}
+
+static WINAPI BOOL tt_GetExitCodeThread(HANDLE h, DWORD *code)
+{
+    if (h == (HANDLE)(LONG_PTR)-2) { *code = STILL_ACTIVE; return TRUE; }
+    tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
+    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (tt_thread_obj_remote(o.get())) { DWORD c; *code = tt_rthread_ended(o.get(), &c) ? c : STILL_ACTIVE; return TRUE; }
+    *code = o->u.thread.t->finished ? o->u.thread.t->exit_code : STILL_ACTIVE;
+    return TRUE;
+}
+
+static WINAPI DWORD tt_GetThreadId(HANDLE h)
+{
+    if (h == (HANDLE)(LONG_PTR)-2) return (DWORD)tt_current()->tid;
+    tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
+    if (!o) return 0;
+    if (tt_thread_obj_remote(o.get())) return tt_rthread_tid(o.get());   /* a child's primary thread */
+    return tt_thread_id(o->u.thread.t);   /* bug: 0 for a thread that had not started running yet */
+}
+static WINAPI DWORD tt_GetCurrentThreadId(void) { return (DWORD)*(ULONG_PTR *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR)); }
+static WINAPI DWORD tt_GetCurrentProcessId(void) { return (DWORD)getpid(); }
+static WINAPI HANDLE tt_GetCurrentThread(void) { return (HANDLE)(LONG_PTR)-2; }
+static WINAPI HANDLE tt_GetCurrentProcess(void) { return (HANDLE)(LONG_PTR)-1; }
+static WINAPI void *tt_NtCurrentTeb(void) { return tt_teb(); }
+static WINAPI DWORD tt_GetProcessId(HANDLE h)
+{
+    extern DWORD tt_spawn_pid(HANDLE h);
+    if (h == (HANDLE)(LONG_PTR)-1) return (DWORD)getpid();
+    DWORD pid = tt_spawn_pid(h);
+    if (!pid) tt_set_last_error(ERROR_INVALID_HANDLE);
+    return pid;
+}
+
+TT_EXPORTS("kernel32", process_suspend, TT_X(ResumeThread), TT_X(SuspendThread), TT_X(TitaniaRegionTest), TT_X(GetThreadPriorityBoost),
+    TT_X(ExitThread), TT_X(FreeLibraryAndExitThread), TT_X(GetExitCodeThread), TT_X(GetThreadId), TT_X(GetCurrentThreadId), TT_X(GetCurrentProcessId),
+    TT_X(GetCurrentThread), TT_X(GetCurrentProcess), TT_X(NtCurrentTeb), TT_X(GetProcessId))

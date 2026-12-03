@@ -14,7 +14,7 @@ src/sync.cpp            FULL
 src/shobj.cpp           FULL
 src/seh*                FULL
 src/kernel32.cpp        FULL
-src/process.cpp         FULL
+src/process*.cpp        FULL
 src/hbroker.cpp         FULL
 src/kuser.cpp           FULL
 src/syscall*            FULL

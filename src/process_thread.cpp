@@ -1,0 +1,685 @@
+/* process_thread.cpp: priorities and affinity, thread descriptions, ExitProcess/TerminateProcess/TerminateThread,
+ * thread operations by id (split from process.cpp) */
+#include "process_internal.h"
+
+/* ---- priorities and affinity: kept as Windows reports them and applied to the Linux thread as far as the
+ * system allows (lowering always works; raising needs CAP_SYS_NICE or RLIMIT_NICE, otherwise the value is
+ * only recorded, as a non-elevated Windows process would see a clamp) */
+static DWORD prio_class = 0x20;                 /* NORMAL_PRIORITY_CLASS */
+static bool proc_background;
+static DWORD_PTR proc_affinity;                 /* 0: every CPU */
+/* the CPUs Windows reports: fixed at the first query (tt_ncpus follows the current affinity, which we change) */
+static DWORD_PTR system_mask(void)
+{
+    static DWORD_PTR m;
+    if (!__atomic_load_n(&m, __ATOMIC_ACQUIRE)) {
+        int n = tt_ncpus();
+        __atomic_store_n(&m, n >= (int)(8 * sizeof(DWORD_PTR)) ? ~(DWORD_PTR)0 : (((DWORD_PTR)1 << n) - 1), __ATOMIC_RELEASE);
+    }
+    return m;
+}
+static DWORD_PTR process_mask(void) { return proc_affinity ? proc_affinity : system_mask(); }
+static int class_nice(DWORD c)
+{
+    switch (c) { case 0x40: return 10; case 0x4000: return 5; case 0x8000: return -5; case 0x80: return -10; case 0x100: return -15; default: return 0; }
+}
+static int thread_nice(const tt_thread *t)
+{
+    if (t->background || proc_background) return 19;
+    if (t->priority == -15) return 19;                                        /* THREAD_PRIORITY_IDLE */
+    if (t->priority == 15) return -15;                                        /* THREAD_PRIORITY_TIME_CRITICAL */
+    int n = class_nice(prio_class) - 2 * t->priority;
+    return n < -20 ? -20 : n > 19 ? 19 : n;
+}
+/* CPU sets (SetProcessDefaultCpuSets as logical indexes, 0: none; ntdll_sysinfo.cpp) are soft: they narrow the
+ * hard affinity (thread mask within the process mask) but never widen it, and when they share no CPU with it
+ * the hard affinity wins, as on Windows */
+uint64_t tt_proc_cpu_sets;
+static void apply_thread(tt_thread *t)
+{
+    pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
+    if (!tid) return;                                                         /* applied when it starts (thread_trampoline) */
+    setpriority(PRIO_PROCESS, (id_t)tid, thread_nice(t));
+    tt_kuser_follow_nice(tid);                                                /* the KUSER updater must not fall behind it */
+    /* the Linux affinity is Titania's only while a Windows mask or CPU set narrows the thread: otherwise it is
+     * left alone (taskset, gamemode pinning), and a thread Titania pinned goes back to the whole startup set
+     * (including CPUs beyond the 64 / 32 a processor group shows), not to the CPUs the mask can name */
+    uint64_t sys = system_mask();
+    uint64_t m = t->affinity ? t->affinity & process_mask() : process_mask();
+    uint64_t soft = __atomic_load_n(&t->cpu_sets, __ATOMIC_RELAXED);
+    if (!soft) soft = __atomic_load_n(&tt_proc_cpu_sets, __ATOMIC_RELAXED);
+    if (m & soft) m &= soft;
+    if (m && m != sys) {
+        cpu_set_t set; CPU_ZERO(&set);
+        for (unsigned i = 0; i < 64; i++)
+            if (m >> i & 1) { int c = tt_topo_cpu_id((int)i); if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &set); }
+        if (CPU_COUNT(&set) && !sched_setaffinity(tid, sizeof set, &set)) __atomic_store_n(&t->affinity_applied, true, __ATOMIC_RELAXED);
+    } else if (__atomic_load_n(&t->affinity_applied, __ATOMIC_RELAXED)) {
+        extern const cpu_set_t *tt_startup_affinity(void);
+        if (const cpu_set_t *all = tt_startup_affinity()) sched_setaffinity(tid, sizeof *all, all);
+        __atomic_store_n(&t->affinity_applied, false, __ATOMIC_RELAXED);
+    }
+}
+void tt_thread_apply_affinity(tt_thread *t) { apply_thread(t); }
+/* The process affinity mask covers every thread of the process: the Linux threads that are not Windows threads
+ * as well (the process's original thread, which waits in main() and is what `taskset -p <pid>` and
+ * /proc/<pid>/status show; Titania's service threads; threads of host libraries). Bug: SetProcessAffinityMask
+ * reached only the Windows threads; the original thread and everything host code ran stayed on all CPUs.
+ * Called with tt_threads_lock held (the listed threads are skipped: apply_thread did them, with their own masks). */
+/* A host thread that pinned itself (a driver's worker policy) keeps its own set: only threads still on the
+ * startup set, or on the set Titania gave them last, are moved. */
+static bool host_affinity_applied;
+static cpu_set_t host_set;   /* what apply_host_threads set last */
+static void apply_host_threads(void)
+{
+    extern const cpu_set_t *tt_startup_affinity(void);
+    const cpu_set_t *startup = tt_startup_affinity();
+    uint64_t m = process_mask();
+    cpu_set_t set; const cpu_set_t *use;
+    bool had = host_affinity_applied;
+    cpu_set_t last = host_set;
+    if (m != system_mask()) {
+        CPU_ZERO(&set);
+        for (unsigned i = 0; i < 64; i++)
+            if (m >> i & 1) { int c = tt_topo_cpu_id((int)i); if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &set); }
+        if (!CPU_COUNT(&set)) return;
+        use = &set; host_affinity_applied = true; host_set = set;
+    } else {   /* back to every CPU: the startup set, if Titania narrowed it before */
+        if (!had || !(use = startup)) return;
+        host_affinity_applied = false;
+    }
+    DIR *d = opendir("/proc/self/task");
+    if (!d) { sched_setaffinity(getpid(), sizeof *use, use); return; }   /* at least the original thread */
+    while (struct dirent *e = readdir(d)) {
+        pid_t tid = (pid_t)atoi(e->d_name);
+        if (tid <= 0) continue;
+        bool windows = false;
+        for (tt_thread *t = tt_threads; t && !windows; t = t->next) windows = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == tid;
+        if (windows) continue;
+        cpu_set_t cur;
+        if (sched_getaffinity(tid, sizeof cur, &cur)) continue;
+        bool ours = (had && CPU_EQUAL(&cur, &last)) || (startup && CPU_EQUAL(&cur, startup));
+        if (ours) sched_setaffinity(tid, sizeof *use, use);
+    }
+    closedir(d);
+}
+static tt_thread *thread_of(HANDLE h, tt::Ref &ref) { return thread_from_handle(h, ref); }
+static bool thread_of_ok(HANDLE h) { return thread_from_handle_ok(h); }
+static bool is_current_process(HANDLE h)
+{
+    if (h == (HANDLE)(LONG_PTR)-1) return true;
+    tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
+    return o && ((DWORD (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "GetProcessId"))(h) == (DWORD)getpid();
+}
+void tt_process::apply_pending(tt_thread *t) { if (t->priority || t->affinity || t->cpu_sets || t->affinity_applied || t->background || prio_class != 0x20 || proc_affinity || proc_background || tt_proc_cpu_sets) apply_thread(t); }
+static WINAPI BOOL tt_SetThreadPriority(HANDLE h, int p)
+{
+    tt::Ref href; tt_thread *t = thread_of(h, href);
+    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (p == 0x10000 || p == 0x20000) {                                       /* THREAD_MODE_BACKGROUND_BEGIN/END: the current thread only */
+        if (t != tt_current()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        bool begin = p == 0x10000;
+        if (t->background == begin) { tt_set_last_error(begin ? 400 /* THREAD_MODE_ALREADY_BACKGROUND */ : 401 /* THREAD_MODE_NOT_BACKGROUND */); return FALSE; }
+        t->background = begin;
+        apply_thread(t);
+        return TRUE;
+    }
+    if (!(p == -15 || p == 15 || (p >= -2 && p <= 2))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    t->priority = p;
+    apply_thread(t);
+    return TRUE;
+}
+static WINAPI int tt_GetThreadPriority(HANDLE h)
+{
+    tt::Ref href; tt_thread *t = thread_of(h, href);
+    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0x7FFFFFFF; /* THREAD_PRIORITY_ERROR_RETURN */ }
+    return t->priority;
+}
+static WINAPI BOOL tt_SetThreadPriorityBoost(HANDLE h, BOOL b) { (void)b; if (!thread_of_ok(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } return TRUE; }
+static WINAPI BOOL tt_SetPriorityClass(HANDLE h, DWORD c)
+{
+    if (!is_current_process(h)) {
+        tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
+        if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        DWORD pid = ((DWORD (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "GetProcessId"))(h);
+        if (pid) setpriority(PRIO_PROCESS, (id_t)pid, class_nice(c));      /* another process: its main thread */
+        return TRUE;
+    }
+    if (c == 0x100000 || c == 0x200000) {                                    /* PROCESS_MODE_BACKGROUND_BEGIN/END */
+        bool begin = c == 0x100000;
+        if (proc_background == begin) { tt_set_last_error(begin ? 402 /* PROCESS_MODE_ALREADY_BACKGROUND */ : 403 /* PROCESS_MODE_NOT_BACKGROUND */); return FALSE; }
+        proc_background = begin;
+    } else if (c == 0x40 || c == 0x4000 || c == 0x20 || c == 0x8000 || c == 0x80 || c == 0x100) prio_class = c;
+    else { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    pthread_mutex_lock(&tt_threads_lock);
+    for (tt_thread *t = tt_threads; t; t = t->next) apply_thread(t);
+    pthread_mutex_unlock(&tt_threads_lock);
+    return TRUE;
+}
+static WINAPI DWORD tt_GetPriorityClass(HANDLE h)
+{
+    if (is_current_process(h)) return prio_class;
+    if (!tt::handle(h, TT_OBJ_PROCESS)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    return 0x20;
+}
+static WINAPI DWORD_PTR tt_SetThreadAffinityMask(HANDLE h, DWORD_PTR m)
+{
+    tt::Ref href; tt_thread *t = thread_of(h, href);
+    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    if (!m || (m & ~process_mask())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    DWORD_PTR prev = t->affinity ? t->affinity : process_mask();
+    t->affinity = m;
+    apply_thread(t);
+    return prev;
+}
+static WINAPI BOOL tt_SetProcessAffinityMask(HANDLE h, DWORD_PTR m)
+{
+    if (!is_current_process(h)) { tt_set_last_error(tt::handle(h, TT_OBJ_PROCESS) ? ERROR_ACCESS_DENIED : ERROR_INVALID_HANDLE); return FALSE; }
+    if (!m || (m & ~system_mask())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    proc_affinity = m;
+    pthread_mutex_lock(&tt_threads_lock);
+    for (tt_thread *t = tt_threads; t; t = t->next) { if (t->affinity && !(t->affinity & m)) t->affinity = 0; apply_thread(t); }
+    apply_host_threads();
+    pthread_mutex_unlock(&tt_threads_lock);
+    return TRUE;
+}
+static WINAPI BOOL tt_GetProcessAffinityMask(HANDLE h, DWORD_PTR *pm, DWORD_PTR *sm)
+{
+    if (!pm || !sm) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!is_current_process(h) && !tt::handle(h, TT_OBJ_PROCESS)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    *sm = system_mask();
+    *pm = is_current_process(h) ? process_mask() : *sm;
+    return TRUE;
+}
+/* Windows yields only when another thread is ready to run (on this processor for SwitchToThread):
+ * otherwise NtYieldExecution returns STATUS_NO_YIELD_PERFORMED and SwitchToThread FALSE.
+ * sched_yield always returns 0. A yield that switched comes back after at least two context
+ * switches and the other thread's run, a yield that found nobody after ~0.15 us, so the time it took
+ * tells them apart (two vDSO clock reads, ~40 ns; counting context switches with getrusage was
+ * exact but doubled the cost of the spin-yield loops runtimes like ConcRT run while idle). A yield
+ * that was only delayed by an interrupt past the threshold reports TRUE, the harmless direction. */
+bool tt_yield(void)
+{
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    sched_yield();
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    int64_t ns = (int64_t)(b.tv_sec - a.tv_sec) * 1000000000 + (b.tv_nsec - a.tv_nsec);
+    return ns >= 1500;
+}
+static WINAPI BOOL tt_SwitchToThread(void) { return tt_yield(); }
+static WINAPI DWORD tt_GetCurrentProcessorNumber(void) { int c = sched_getcpu(); return c < 0 ? 0 : (DWORD)c; }
+/* descriptions are kept per thread (GetThreadDescription) and become the host thread name
+ * (15 characters: what tools like top and gdb show) */
+static pthread_mutex_t desc_lock = PTHREAD_MUTEX_INITIALIZER;
+/* the thread a handle names, or the HRESULT_FROM_NT error Windows returns */
+static tt_thread *desc_thread(HANDLE h, tt::Ref &o, LONG *hr)
+{
+    if (h == (HANDLE)(LONG_PTR)-2) return tt_current();
+    o = tt::handle(h, 0);
+    if (!o) { *hr = (LONG)0xD0000008; return NULL; }                                       /* STATUS_INVALID_HANDLE */
+    if (o->type != TT_OBJ_THREAD) { *hr = (LONG)0xD0000024; return NULL; }                 /* STATUS_OBJECT_TYPE_MISMATCH */
+    return o->u.thread.t;
+}
+/* a NULL description clears it (Windows) */
+static WINAPI LONG tt_SetThreadDescription(HANDLE h, LPCWSTR d)
+{
+    tt::Ref o; LONG hr = 0;
+    tt_thread *t = desc_thread(h, o, &hr);
+    if (!t) return hr;
+    static const WCHAR empty[1] = { 0 };
+    if (!d) d = empty;
+    size_t n = tt_wcslen(d);
+    WCHAR *copy = (WCHAR *)malloc((n + 1) * 2);
+    memcpy(copy, d, (n + 1) * 2);
+    pthread_mutex_lock(&desc_lock);
+    WCHAR *old = t->description; t->description = copy;
+    pthread_mutex_unlock(&desc_lock);
+    free(old);
+    /* an ended thread keeps the name on its object only: glibc gives its pthread descriptor to new threads */
+    if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
+        char *s = tt_w2u(d, -1);
+        if (strlen(s) > 15) s[15] = 0;
+        pthread_setname_np(t->pthread, s);
+        free(s);
+    }
+    return 0;
+}
+static WINAPI LONG tt_GetThreadDescription(HANDLE h, WCHAR **out)
+{
+    if (!out) return (LONG)0x80070057;   /* E_INVALIDARG */
+    *out = NULL;
+    tt::Ref o; LONG hr = 0;
+    tt_thread *t = desc_thread(h, o, &hr);
+    if (!t) return hr;
+    pthread_mutex_lock(&desc_lock);
+    const WCHAR *d = t->description;
+    size_t n = d ? tt_wcslen(d) : 0;
+    WCHAR *r = (WCHAR *)tt_local_alloc((n + 1) * 2, false);   /* the caller frees it with LocalFree */
+    if (r) { if (n) memcpy(r, d, n * 2); r[n] = 0; }
+    pthread_mutex_unlock(&desc_lock);
+    if (!r) return (LONG)0x8007000E;   /* E_OUTOFMEMORY */
+    *out = r;
+    return 0;
+}
+/* WOW64: a process is 32-bit when it runs in the 32-bit runtime (ELF class of /proc/<pid>/exe);
+ * the system is always x86-64. -1: unknown process. */
+int tt_process_is_32bit(HANDLE h)
+{
+    if (h == (HANDLE)(LONG_PTR)-1 || !h) return TT_64 ? 0 : 1;
+    extern DWORD tt_spawn_pid(HANDLE h);
+    DWORD pid = tt_spawn_pid(h);
+    if (!pid) return -1;
+    if (pid == (DWORD)getpid()) return TT_64 ? 0 : 1;
+    char path[64]; snprintf(path, sizeof path, "/proc/%u/exe", (unsigned)pid);
+    unsigned char hdr[5] = {};
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, hdr, 5);
+    close(fd);
+    return n == 5 && hdr[4] == 1 /* ELFCLASS32 */ ? 1 : 0;
+}
+static WINAPI BOOL tt_IsWow64Process(HANDLE h, BOOL *w)
+{
+    if (!w) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    int r = tt_process_is_32bit(h);
+    if (r < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    *w = r;
+    return TRUE;
+}
+
+int tt_exit_signal;   /* the console control default handler: end by this signal after the cleanup */
+static void exit_by_signal(void)   /* async-signal-safe (the shutdown watchdog) */
+{
+    int sig = __atomic_load_n(&tt_exit_signal, __ATOMIC_ACQUIRE);
+    struct sigaction old;
+    /* a signal the parent made us ignore (nohup) was never replaced: keep it, the caller's _exit follows */
+    if (!sig || sigaction(sig, NULL, &old) || old.sa_handler == SIG_IGN) return;
+    signal(sig, SIG_DFL);   /* a host parent sees the signal death; a Titania parent the exit code already claimed */
+    sigset_t s; sigemptyset(&s); sigaddset(&s, sig);
+    pthread_sigmask(SIG_UNBLOCK, &s, NULL);
+    raise(sig);
+}
+static void shutdown_watchdog_arm(UINT code, bool detach);
+static pid_t shutdown_tid;
+static bool exit_stall_test;   /* the test hook: the step after the streams never finishes */
+void tt_exit_stall_for_test(void) { exit_stall_test = true; }
+/* The owner of a lock that will not let go of it: a thread that is terminated or gone, or (suspended_too)
+ * suspended (tid: the Linux thread id; 0: no owner known). A thread that is not in the list counts as gone:
+ * that is also a native thread of a host library that holds the lock, which is not waited for. */
+bool tt_thread_tid_stopped(pid_t tid, bool suspended_too)
+{
+    if (tid <= 0) return false;
+    bool stopped = true;   /* no such thread any more: it ended holding the lock */
+    pthread_mutex_lock(&tt_threads_lock);
+    for (tt_thread *t = tt_threads; t; t = t->next)
+        if (__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == tid) {
+            stopped = __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) || (suspended_too && __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) > 0);
+            break;
+        }
+    pthread_mutex_unlock(&tt_threads_lock);
+    return stopped;
+}
+/* The end of the process for every way out: ExitProcess after the DLLs were detached, TerminateProcess on the
+ * process itself, exit, _exit, abort, an unhandled exception. Windows' TerminateProcess waits for nothing.
+ * (Bug: this flushed every CRT stream under its stream lock without a watchdog: with a thread suspended or
+ * terminated inside printf, fputs or fclose, TerminateProcess(GetCurrentProcess()), _exit and abort never
+ * returned and the process stayed for good.) The streams are flushed with try-locks (a stream whose lock a
+ * stopped thread holds is left out, a running holder is waited for), and the watchdog ends the process if any
+ * step blocks. The streams come first: what the program wrote must not depend on the steps after it. (Bug:
+ * they came last, behind the registry save, which waits for the hive's file lock and compacts with fsync:
+ * with a slow disk or several processes ending together the watchdog's 5 s ran out there and ExitProcess lost
+ * the CRT buffers.) */
+void tt_exit_process(int code)
+{
+    if (tt_dbg_on) tt_dbg_process_exit((DWORD)code);   /* EXIT_PROCESS_DEBUG_EVENT: the debugger sees it before the process ends */
+    shutdown_watchdog_arm((UINT)code, false);
+    tt_timer_rundown(NULL);   /* the process's threads end: its timers with a completion routine stop everywhere */
+    for (FILE *f : { stdout, stderr })   /* the runtime's own streams: not while a stopped thread is inside one */
+        if (ftrylockfile(f) == 0) { fflush_unlocked(f); funlockfile(f); }
+    extern void tt_crt_flush_all_exit(int mode);
+    tt_crt_flush_all_exit(__atomic_load_n(&shutdown_tid, __ATOMIC_ACQUIRE) == (pid_t)syscall(SYS_gettid) ? 2 : 1);   /* 2: ExitProcess stopped the others */
+    if (exit_stall_test) for (;;) pause();
+    { extern void tt_proclist_unregister(void); tt_proclist_unregister(); }
+    { extern void tt_anticheat_process_exit(void); tt_anticheat_process_exit(); }
+    { extern void tt_orpc_exit(void); tt_orpc_exit(); }
+    { extern void tt_hbroker_stop(void); tt_hbroker_stop(); }   /* its socket file */
+    { extern void tt_relay_counts_dump(void); tt_relay_counts_dump(); }
+    tt_registry_save();
+    { extern void tt_shortcuts_exit(void); tt_shortcuts_exit(); }
+    { extern void tt_share_exit(void); tt_share_exit(); }   /* lock files of closed files (share.cpp) */
+    if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, (uint32_t)code);   /* a TerminateProcess may have come first */
+    exit_by_signal();
+    _exit(code);
+}
+/* ExitProcess (RtlExitUserProcess, LdrShutdownProcess): with the loader lock held, the other threads are
+ * stopped (Windows terminates them), the calling thread's FLS callbacks run, then every attached module
+ * gets DLL_PROCESS_DETACH (lpReserved != NULL) in reverse initialisation order. A second thread calling
+ * it meanwhile ends with the process; ExitProcess from a DLL_PROCESS_DETACH ends it at once. A
+ * watchdog ends the process if the shutdown blocks (on a lock a stopped thread holds: Windows then
+ * terminates the process as well). */
+/* an alarm, not a thread: an extra thread makes the kernel release the dying process's files (and
+ * the flock holds of named objects) after its parent already saw it end */
+static UINT shutdown_code;
+volatile int tt_process::shutdown_in_progress;   /* RtlDllShutdownInProgress */
+static bool shutdown_in_detach;
+static void shutdown_watchdog(int sig)
+{
+    (void)sig;
+    if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, shutdown_code);
+    /* the message must not block the exit: TITANIA_LOG (a file) or stderr when it is a file, else a
+     * non-blocking reopen of stderr (a pipe nobody reads, a stopped terminal: the line is dropped) */
+    static const char msg_detach[] = "titania: ExitProcess: DLL_PROCESS_DETACH did not finish within 5 s, ending the process\n";
+    static const char msg_exit[] = "titania: the process exit did not finish within 5 s, ending the process\n";
+    const char *msg = shutdown_in_detach ? msg_detach : msg_exit;
+    size_t len = shutdown_in_detach ? sizeof msg_detach - 1 : sizeof msg_exit - 1;
+    int fd = log_fd_cached >= 0 ? log_fd_cached : -1;
+    struct stat st;
+    if (fd < 0 && fstat(2, &st) == 0) fd = S_ISREG(st.st_mode) ? 2 : open("/proc/self/fd/2", O_WRONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+    if (fd >= 0 && write(fd, msg, len) < 0) { /* dropped */ }
+    exit_by_signal();
+    syscall(SYS_exit_group, (int)shutdown_code);
+}
+/* armed once: by ExitProcess before the DLLs are detached (detach), else by the exit itself; the first one's
+ * 5 s and exit code count */
+static void shutdown_watchdog_arm(UINT code, bool detach)
+{
+    static int armed;
+    if (__atomic_exchange_n(&armed, 1, __ATOMIC_ACQ_REL)) return;
+    shutdown_code = code;
+    shutdown_in_detach = detach;
+    struct sigaction sa; memset(&sa, 0, sizeof sa);
+    sa.sa_handler = shutdown_watchdog;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGALRM, &sa, NULL);
+    sigset_t alrm; sigemptyset(&alrm); sigaddset(&alrm, SIGALRM);
+    pthread_sigmask(SIG_UNBLOCK, &alrm, NULL);   /* at least the shutdown thread takes it */
+    (void)tt_log_fd();   /* opened now: the handler only reads it */
+    alarm(5);
+}
+static void terminate_other_threads(UINT code);
+void __attribute__((noreturn)) tt_process_shutdown(UINT code)
+{
+    pid_t me = (pid_t)syscall(SYS_gettid), prev = 0;
+    if (!__atomic_compare_exchange_n(&shutdown_tid, &prev, me, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        if (prev == me) tt_exit_process((int)code);   /* from a DLL_PROCESS_DETACH */
+        for (;;) pause();                             /* another thread is ending the process */
+    }
+    TT_TRACE("process shutdown, exit code %u\n", code);
+    __atomic_store_n(&shutdown_in_progress, 1, __ATOMIC_RELEASE);   /* LdrShutdownProcess: DXVK skips its waits on threads then */
+    shutdown_watchdog_arm(code, true);
+    pthread_mutex_lock(&tt_loader_lock);
+    terminate_other_threads(code);
+    tt_fls_thread_exit(tt_current());
+    extern void tt_loader_process_detach(void);
+    tt_loader_process_detach();
+    tt_exit_process((int)code);
+}
+/* NtTerminateProcess(NULL, code): every thread but the caller ends with that code; the caller goes on (it is the
+ * first step of RtlExitUserProcess, and programs that end themselves through ntdll make it too). */
+void tt_terminate_other_threads(UINT code)
+{
+    pthread_mutex_lock(&tt_loader_lock);   /* as the shutdown: no thread is stopped holding it */
+    terminate_other_threads(code);
+    pthread_mutex_unlock(&tt_loader_lock);
+    /* they no longer keep the process alive: it ends when the caller does */
+    pthread_mutex_lock(&tt_threads_lock);
+    tt_thread *self = tt_current();
+    for (tt_thread *t = tt_threads; t; t = t->next)
+        if (t != self && t->finished && __atomic_exchange_n(&t->counted, false, __ATOMIC_ACQ_REL)) __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL);
+    pthread_mutex_unlock(&tt_threads_lock);
+}
+/* A debug event: every other program thread stops while the debugger looks at it (Windows freezes the process), all
+ * signalled first and waited for afterwards (as terminate_other_threads). Callable without a TEB (the debug port's
+ * thread). The freeze is the process's, apart from the suspend counts (Windows' freeze count): a frozen thread holds
+ * one stop more (tt_thread.dbg_frozen) that SuspendThread/ResumeThread neither show nor lift, and a thread that
+ * starts meanwhile (created, or released from CREATE_SUSPENDED) stops before it runs anything (freeze_gate). Bug:
+ * the freeze was a SuspendThread of each thread: a debugger's SuspendThread during the event returned 1, and its
+ * ResumeThread let the thread run while the process was frozen. One freeze at a time (the debug event lock). */
+static int dbg_freeze;   /* the process is frozen (suspend_lock) */
+void tt_freeze_others(void)
+{
+    tt_thread *self = tt_thread_has_teb() ? tt_current() : NULL;
+    pthread_mutex_lock(&suspend_lock);
+    pthread_mutex_lock(&tt_threads_lock);
+    __atomic_store_n(&dbg_freeze, 1, __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* (store before the tids are read; freeze_gate: the other way round) */
+    size_t n = 0;
+    for (tt_thread *t = tt_threads; t; t = t->next) n++;
+    struct pending_stop { tt_thread *t; uint32_t gen; } *stops = (pending_stop *)malloc((n + 1) * sizeof *stops);
+    size_t k = 0;
+    uint64_t signalled = tt_monotonic_100ns();
+    for (tt_thread *t = tt_threads; t; t = t->next) {
+        /* (not started: freeze_gate stops it when it does) */
+        if (t == self || t->finished || t->dbg_frozen || !__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) || t->suspended) continue;
+        uint32_t gen;
+        bool stop = suspend_begin(t, &gen);
+        if (stop && !suspend_signal(t)) { __atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL); continue; }
+        t->dbg_frozen = 1;
+        if (stop && stops) { stops[k].t = t; stops[k++].gen = gen; }
+    }
+    for (size_t i = 0; i < k; i++) suspend_wait(stops[i].t, stops[i].gen, signalled, 0);
+    free(stops);
+    pthread_mutex_unlock(&tt_threads_lock);
+    pthread_mutex_unlock(&suspend_lock);
+}
+void tt_unfreeze(void)
+{
+    pthread_mutex_lock(&suspend_lock);
+    pthread_mutex_lock(&tt_threads_lock);
+    __atomic_store_n(&dbg_freeze, 0, __ATOMIC_SEQ_CST);
+    for (tt_thread *t = tt_threads; t; t = t->next) {
+        if (!t->dbg_frozen) continue;
+        t->dbg_frozen = 0;
+        if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) > 0 && __atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) susp_release(t);
+    }
+    pthread_mutex_unlock(&tt_threads_lock);
+    pthread_mutex_unlock(&suspend_lock);
+}
+/* a thread on its way to its start routine while the process is frozen: it waits here, before anything of the program
+ * ran, until its stop count is 0 again (the freeze over and no SuspendThread meanwhile). It counts as not started
+ * (dbg_gate): Get/SetThreadContext show and change its initial context, which it starts with (review 183 M1: it was
+ * stopped by a signal, showed Titania's start code, and a changed RIP skipped its TLS and DLL_THREAD_ATTACH calls). */
+void tt_process::freeze_gate(tt_thread *t)
+{
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* (its tid store before this load; tt_freeze_others: the other way round) */
+    if (!__atomic_load_n(&dbg_freeze, __ATOMIC_SEQ_CST)) return;
+    pthread_mutex_lock(&suspend_lock);
+    if (!dbg_freeze || t->dbg_frozen || __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) { pthread_mutex_unlock(&suspend_lock); return; }
+    t->dbg_frozen = 1;
+    t->dbg_gate = 1;
+    __atomic_add_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL);
+    pthread_mutex_unlock(&suspend_lock);
+    for (;;) {
+        uint32_t r = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0) break;
+        futex_op(&t->susp_req, FUTEX_WAIT_PRIVATE, (int)r, NULL);
+    }
+    pthread_mutex_lock(&suspend_lock);
+    t->dbg_gate = 0;
+    pthread_mutex_unlock(&suspend_lock);
+}
+static void terminate_other_threads(UINT code)
+{
+    {   /* stop the other threads; the list lock keeps them listed (and allocated) meanwhile */
+        tt_thread *self = tt_current();
+        pthread_mutex_lock(&suspend_lock);
+        pthread_mutex_lock(&tt_threads_lock);
+        /* All of them are signalled first and waited for afterwards. (Bug: they were stopped one after the other,
+         * so every thread that sat in a no-suspend region cost its own 250 ms: twenty of them, and the 5 s
+         * watchdog ended the process before any DLL saw DLL_PROCESS_DETACH.) */
+        size_t n = 0, i = 0;
+        for (tt_thread *t = tt_threads; t; t = t->next) n++;
+        struct pending_stop { tt_thread *t; uint32_t gen; } *stops = (pending_stop *)malloc((n + 1) * sizeof *stops);
+        uint64_t signalled = tt_monotonic_100ns();
+        n = 0;
+        for (tt_thread *t = tt_threads; t; t = t->next) {
+            if (t == self || t->finished || !__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE)) continue;
+            if (t->susp_count + (t->suspended ? 1 : 0) >= 127) continue;   /* MAXIMUM_SUSPEND_COUNT: stopped already */
+            uint32_t gen;
+            if (stops && suspend_begin(t, &gen) && suspend_signal(t)) { stops[n].t = t; stops[n++].gen = gen; }
+        }
+        for (i = 0; i < n; i++) suspend_wait(stops[i].t, stops[i].gen, signalled, signalled);
+        free(stops);
+        /* the stopped threads are terminated as far as the program can tell: their handles are
+         * signalled with the exit code, their mutexes abandoned (DXVK's and VKD3D-Proton's detach
+         * code joins threads; on Windows those waits return at once) */
+        for (tt_thread *t = tt_threads; t; t = t->next)
+            if (t != self && !t->finished) tt_thread_terminated_at_exit(t, code);
+        pthread_mutex_unlock(&tt_threads_lock);
+        pthread_mutex_unlock(&suspend_lock);
+    }
+}
+static WINAPI void tt_ExitProcess(UINT code) { TT_TRACE("ExitProcess(%u)\n", code); if (tt_debug && getenv("TITANIA_RELAY")) { extern void tt_relay_dump(int n); tt_relay_dump(150); } tt_process_shutdown(code); }
+static WINAPI BOOL tt_TerminateProcess(HANDLE h, UINT code)
+{
+    TT_TRACE("TerminateProcess(%p, %u)\n", h, code);
+    { static int n; if (tt_debug && getenv("TITANIA_RELAY") && n++ < 2) { extern void tt_relay_dump(int n); tt_relay_dump(120); } }
+    if (h == (HANDLE)(LONG_PTR)-1) { if (tt_debug && getenv("TITANIA_RELAY")) { extern void tt_relay_dump(int n); tt_relay_dump(150); } tt_exit_process((int)code); }
+    extern bool tt_spawn_terminate(HANDLE h, UINT code);
+    if (tt::handle(h, TT_OBJ_PROCESS) && !tt_process_access_ok(h, 0x1 /* PROCESS_TERMINATE */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (tt_spawn_terminate(h, code)) return TRUE;
+    tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE;
+}
+/* Another thread: stopped where it is (outside Titania's own locks, as SuspendThread stops it) and
+ * parked for good; to the program it has ended: its handle is signalled with the exit code, its
+ * mutexes are abandoned, no DLL detach runs and its stack is not freed (as on Windows). The process
+ * ends when the remaining threads end. Bug: this was a stub that failed without an error code. */
+static void terminate_thread(tt_thread *t, DWORD code);
+static WINAPI BOOL tt_TerminateThread(HANDLE h, DWORD code)
+{
+    tt::Ref href; tt_thread *t = thread_from_handle(h, href);
+    if (!t) {
+        if (href && tt_thread_obj_remote(href.get())) {   /* a child's primary thread, another process's */
+            if (!tt_process_access_ok(h, 0x1 /* THREAD_TERMINATE */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+            return tt_rthread_terminate(href.get(), code);
+        }
+        tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE;
+    }
+    if (t == tt_current()) tt_ExitThread(code);
+    terminate_thread(t, code);
+    drop_live(t, code);
+    return TRUE;
+}
+/* everything but the drop from the live threads (no TEB needed) */
+static void terminate_thread(tt_thread *t, DWORD code)
+{
+    pthread_mutex_lock(&suspend_lock);
+    if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) { pthread_mutex_unlock(&suspend_lock); return; }
+    bool killed = false;
+    if (t->start) {   /* a CreateThread thread that has not reached its start routine ends without being stopped (thread_trampoline) */
+        uint32_t st = __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE);
+        while (st != START_RUNNING && !(killed = __atomic_compare_exchange_n(&t->resume_futex, &st, START_KILLED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))) { }
+    }
+    if (killed) {
+        /* it still runs (up to the check before its start routine), so its wait and mutex lists are its own:
+         * only the handle is signalled here */
+        tt_object *o = t->handle_obj;
+        tt_obj_lock(o);
+        t->exit_code = code;
+        __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE);
+        tt_obj_wake_locked(o);
+        tt_obj_unlock(o);
+        tt_futex_wake(&t->resume_futex, 1);
+        t->dbg_frozen = 0;
+        if (__atomic_exchange_n(&t->susp_count, 0, __ATOMIC_ACQ_REL) > 0) susp_release(t);   /* SuspendThread or a freeze had stopped it on its way: let it get to its end */
+    } else {
+        DWORD ignored; suspend_thread(t, true, &ignored);   /* (no TEB write: the handle broker gets here) */
+        /* it may have ended by itself meanwhile (its exit code stays) */
+        if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
+            tt_thread_terminated_at_exit(t, code);
+            if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* its Winsock calls never return: their fds close with the socket */
+            { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }   /* its device waits (xusb.cpp) */
+            if (t->dr7) tt_dr_clear(t);   /* its hardware breakpoints (it stays parked: bug, their descriptors stayed; review 157 L7) */
+            susp_ctx_lock(t); pe_thread_gone(t); susp_ctx_unlock(t);   /* SetThreadContexts pending on its stack (parked: never freed) */
+        }
+    }
+    pthread_mutex_unlock(&suspend_lock);
+    if (t == main_thread) tt_spawn_main_ended(t->exit_code);   /* the parent's handle of it (its own code if it ended first) */
+}
+
+/* The handle broker (a native thread, no TEB) does a call on our primary thread for the parent, which holds the
+ * thread handle CreateProcess gave it: 0 or a Win32 error. */
+/* TerminateThread from another process, on a native thread: the last thread ends the process with its code, as
+ * TerminateProcess ends it (no ExitProcess here: this thread has no TEB) */
+static DWORD terminate_for_peer(tt_thread *t, DWORD code)
+{
+    if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return 0;
+    terminate_thread(t, code);
+    if (__atomic_exchange_n(&t->counted, false, __ATOMIC_ACQ_REL) && __atomic_sub_fetch(&live_threads, 1, __ATOMIC_ACQ_REL) == 0) {
+        if (!tt_spawn_info || tt_spawn_claim_exit(tt_spawn_info, code)) kill(getpid(), SIGKILL);
+        for (;;) pause();
+    }
+    return 0;
+}
+DWORD tt_main_thread_id(void) { tt_thread *t = main_thread; return t && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) ? (DWORD)t->tid : 0; }
+DWORD tt_main_thread_op(int op, DWORD arg, CONTEXT *c, DWORD *out)
+{
+    tt_thread *t = main_thread;
+    if (!t) return ERROR_INVALID_HANDLE;
+    *out = 0;
+    switch (op) {
+    case TT_MT_SUSPEND: {
+        DWORD err = 0;
+        if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return ERROR_ACCESS_DENIED;
+        DWORD prev = suspend_thread(t, false, &err);
+        if (prev == (DWORD)-1) return err;
+        *out = prev;
+        return 0;
+    }
+    case TT_MT_RESUME: *out = resume_thread(t); return 0;
+    case TT_MT_GETCTX: case TT_MT_SETCTX: return c ? thread_context(t, c, op == TT_MT_SETCTX) : ERROR_INVALID_PARAMETER;
+    case TT_MT_TERMINATE: return terminate_for_peer(t, arg);
+    default: return ERROR_INVALID_PARAMETER;
+    }
+}
+/* the handle broker's calls on any thread of ours by its id, for another process (its OpenThread handles, a debugger's
+ * thread handles; hbroker.cpp HB_TTHREAD), on a native thread: 0 or a Win32 error. INFO fills *info. */
+DWORD tt_thread_op_by_id(DWORD tid, int op, DWORD arg, CONTEXT *c, DWORD *out, tt_rthread_info *info)
+{
+    tt_object *o = tt_thread_object_by_id(tid);
+    if (!o) return ERROR_INVALID_PARAMETER;   /* (what OpenThread says for a thread that does not exist) */
+    tt_thread *t = o->u.thread.t;
+    DWORD err = 0;
+    *out = 0;
+    bool ended = __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE);
+    switch (op) {
+    case TT_MT_SUSPEND: {
+        if (ended) { err = ERROR_ACCESS_DENIED; break; }
+        DWORD prev = suspend_thread(t, false, &err);
+        if (prev != (DWORD)-1) { *out = prev; err = 0; }
+        break;
+    }
+    case TT_MT_RESUME: *out = ended ? 0 : resume_thread(t); break;
+    case TT_MT_GETCTX: case TT_MT_SETCTX:
+        err = !c ? ERROR_INVALID_PARAMETER : ended ? ERROR_ACCESS_DENIED : thread_context(t, c, op == TT_MT_SETCTX);
+        break;
+    case TT_MT_TERMINATE: err = terminate_for_peer(t, arg); break;
+    case TT_MT_INFO:
+        if (!info) { err = ERROR_INVALID_PARAMETER; break; }
+        info->teb = (uint64_t)(uintptr_t)t->teb; info->start = (uint64_t)(uintptr_t)t->start;
+        info->exit_code = ended ? t->exit_code : 0x103 /* STILL_ACTIVE */; info->ended = ended;
+        break;
+    default: err = ERROR_INVALID_PARAMETER;
+    }
+    tt_object_release(o);
+    return err;
+}
+/* the ids and TEBs of our program's threads, from the skip'th on: how many were written (hbroker HB_TTHREAD's LIST) */
+uint32_t tt_thread_list_ids(tt_rthread_ent *e, uint32_t max, uint32_t skip)
+{
+    uint32_t n = 0, i = 0;
+    pthread_mutex_lock(&tt_threads_lock);
+    for (tt_thread *t = tt_threads; t && n < max; t = t->next) {
+        if (t->finished || !t->tid || !t->teb) continue;
+        if (i++ < skip) continue;
+        e[n].tid = (uint32_t)t->tid; e[n].pad = 0; e[n].teb = (uint64_t)(uintptr_t)t->teb; n++;
+    }
+    pthread_mutex_unlock(&tt_threads_lock);
+    return n;
+}
+
+TT_EXPORTS("kernel32", process_thread, TT_X(SetProcessAffinityMask), TT_X(SetThreadPriority), TT_X(GetThreadPriority), TT_X(SetThreadPriorityBoost),
+    TT_X(SetPriorityClass), TT_X(GetPriorityClass), TT_X(SetThreadAffinityMask), TT_X(GetProcessAffinityMask), TT_X(SwitchToThread),
+    TT_X(GetCurrentProcessorNumber), TT_X(SetThreadDescription), TT_X(GetThreadDescription), TT_X(IsWow64Process), TT_X(ExitProcess),
+    TT_X(TerminateProcess), TT_X(TerminateThread))
