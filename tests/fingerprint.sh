@@ -37,6 +37,19 @@ for d in d e; do
     : >"$dir/locked" && chmod 000 "$dir/locked"
     "$R" "$EXE" volfirst $d "$d:\\locked" >"$T/vf.txt" 2>&1 || { cat "$T/vf.txt"; fail "volume serial by handle first ($d:)"; }
 done
+# a drive new to the prefix met by eight processes at once: one volume GUID, no orphan (bug: check-then-set, review
+# 136). The eight start (a drive present at start is claimed by the registry's seeding), the drive appears while the
+# HKLM lock is held here, then the gate opens: all read "no entry" (no lock needed) and queue on the lock to store
+# theirs. The old code kept several GUIDs.
+for L in k l m; do
+    mkdir -p "$T/v$L"
+    for i in 1 2 3 4 5 6 7 8; do "$R" "$EXE" guidrace $L "Z:$(printf '%s' "$T/gate$L" | tr / '\\')" >"$T/gr$L$i.txt" 2>&1 & done
+    sleep 3; exec 9>"$TITANIA_PREFIX/system.reg.lock"; flock -x 9
+    ln -sfn "$T/v$L" "$TITANIA_PREFIX/dosdevices/$L:"; : >"$T/gate$L"; sleep 1; flock -u 9; exec 9>&-; wait
+    [ "$(grep -h '^guid=' "$T"/gr$L?.txt | tr -d '\r' | sort -u | wc -l)" = 1 ] || { cat "$T"/gr$L?.txt | head -20; fail "racing volume GUID ($L:)"; }
+done
+"$R" "$EXE" guidrace k | tr -d '\r' | grep -qx 'orphans=0' || fail "orphan volume GUIDs"
+rm -f "$TITANIA_PREFIX/dosdevices/k:" "$TITANIA_PREFIX/dosdevices/l:" "$TITANIA_PREFIX/dosdevices/m:"
 "$R" "$EXE" dump >"$T/a.txt" 2>"$T/a.err" || { cat "$T/a.txt" "$T/a.err"; fail "first dump"; }
 "$R" "$EXE" dump >"$T/b.txt" 2>"$T/b.err" || { cat "$T/b.txt"; fail "second dump"; }
 grep -q '^FINGERPRINT DUMP OK' "$T/a.txt" || fail "first dump has no verdict"

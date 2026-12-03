@@ -103,5 +103,8 @@ std::u16string nt_path(const std::u16string &win);   /* "D:\x" -> nt_volume('D')
 char volume_letter(const std::string &guid);
 /* MountedDevices' data for a new volume: "DMIO:ID:" and 16 random bytes (the GUID) */
 std::string new_mounted_device();
+/* drive `letter`'s MountedDevices data: `data` (new_mounted_device()) stored if the drive has none yet, atomically across
+ * processes (src/registry.cpp) */
+std::string claim_mounted_device(char letter, const std::string &data);
 
 }

@@ -9,6 +9,8 @@
  *                           error cases, the values as WMI's ("disk fake": also the fake host's partition and device ids).
  *   fingerprint.exe vol X   drive X:'s serial and the persisted volume keys; mhz: the reported clock (registry, WMI);
  *                           setcpubrand B: the CPU brand the prefix's clock was persisted for.
+ *   fingerprint.exe guidrace L [G]  drive L:'s volume GUID and the orphaned \\??\\Volume values (eight at once: one
+ *                           GUID); G: a file to wait for first, with the registry open (the start gate).
  *   fingerprint.exe hotplug D   disks plugged in and removed while running (D: the fake host's /sys/block): numbers and
  *                           handles keep naming their disks. */
 #define COBJMACROS
@@ -1093,6 +1095,37 @@ static void hotplug(const char *blk)
     hp_unplug(blk, "sdd"); hp_unplug(blk, "sde");   /* the fake host as it was (sdb back) */
 }
 
+/* guidrace L: drive L:'s volume GUID (a drive new to the prefix: fingerprint.sh starts eight of these at once) and
+ * the \??\Volume values no \DosDevices\ value names (bug: each racing process stored its own GUID, one orphaned) */
+static int guidrace(char l, const char *gate)
+{
+    WCHAR root[4] = { (WCHAR)l, ':', '\\', 0 }, wn[64]; char name[64];
+    if (gate) {   /* the registry loaded, then all eight meet the new drive together */
+        HKEY g; if (!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SYSTEM\\MountedDevices", 0, KEY_QUERY_VALUE, &g)) RegCloseKey(g);
+        for (int i = 0; i < 30000 && GetFileAttributesA(gate) == INVALID_FILE_ATTRIBUTES; i++) Sleep(1);
+    }
+    if (!GetVolumeNameForVolumeMountPointW(root, wn, 64)) { printf("GetVolumeNameForVolumeMountPoint %lu\n", GetLastError()); return 1; }
+    w2a(wn, name, sizeof name);
+    printf("guid=%s\n", name);
+    HKEY k; int orphans = 0;
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SYSTEM\\MountedDevices", 0, KEY_QUERY_VALUE, &k)) { printf("no MountedDevices\n"); return 1; }
+    static struct { char n[128]; BYTE d[64]; DWORD dl; } v[256]; int nv = 0;
+    for (DWORD i = 0; nv < 256; i++) {
+        DWORD nl = sizeof v[nv].n; v[nv].dl = sizeof v[nv].d;
+        if (RegEnumValueA(k, i, v[nv].n, &nl, NULL, NULL, v[nv].d, &v[nv].dl)) break;
+        nv++;
+    }
+    RegCloseKey(k);
+    for (int i = 0; i < nv; i++) {
+        if (strncmp(v[i].n, "\\??\\Volume{", 11)) continue;
+        int named = 0;
+        for (int j = 0; j < nv; j++) named |= !strncmp(v[j].n, "\\DosDevices\\", 12) && v[j].dl == v[i].dl && !memcmp(v[j].d, v[i].d, v[i].dl);
+        if (!named) { printf("orphan %s\n", v[i].n); orphans++; }
+    }
+    printf("orphans=%d\n", orphans);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -1142,6 +1175,7 @@ int main(int argc, char **argv)
         printf(r ? "setcpubrand failed %ld\n" : "SETCPUBRAND OK\n", (long)r);
         return r != 0;
     }
+    if (argc > 2 && !strcmp(argv[1], "guidrace")) return guidrace(argv[2][0], argc > 3 ? argv[3] : NULL);
     if (argc > 2 && !strcmp(argv[1], "hotplug")) {
         hotplug(argv[2]);
         printf(fails ? "%d failures\n" : "FINGERPRINT HOTPLUG OK\n", fails);

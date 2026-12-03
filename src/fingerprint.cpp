@@ -816,26 +816,9 @@ std::string volume_guid(char letter)
         if (!guid_cache[letter - 'A'].empty()) return guid_cache[letter - 'A'];
     }
     std::string g = guid_of_data(md_get(dos_name(letter)));
-    if (g.empty()) {   /* a drive added since the prefix was seeded (registry.cpp seed_mounted_devices) */
-        typedef LONG (WINAPI *create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
-        typedef LONG (WINAPI *set_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
-        typedef LONG (WINAPI *close_t)(HANDLE);
-        auto create = (create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
-        auto set = (set_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
-        auto close_ = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
-        std::string data = new_mounted_device();
-        HANDLE k;
-        if (create && set && close_ && !create((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)MDKEY, 0, nullptr, 0, 0x2 | 0x4 | 0x1 | 0x100, nullptr, &k, nullptr)) {
-            std::string have = md_get(dos_name(letter));   /* another process may have been first */
-            if (have.empty()) {
-                std::u16string vn = u"\\??\\Volume";
-                for (char c : guid_of_data(data)) vn += (char16_t)c;
-                set(k, (const WCHAR *)vn.c_str(), 0, 3 /* REG_BINARY */, (const BYTE *)data.data(), (DWORD)data.size());
-                set(k, (const WCHAR *)dos_name(letter).c_str(), 0, 3, (const BYTE *)data.data(), (DWORD)data.size());
-            }
-            close_(k);
-        }
-        g = guid_of_data(md_get(dos_name(letter)));
+    if (g.empty()) {   /* a drive added since the prefix was seeded (registry.cpp seed_mounted_devices): created once, under the
+                        * registry's lock, so racing processes agree on it */
+        g = guid_of_data(claim_mounted_device(letter, new_mounted_device()));
         if (g.empty()) { static bool logged; if (!logged) { logged = true; tt_log("titania: cannot store volume GUIDs in HKLM\\SYSTEM\\MountedDevices\n"); } return ""; }
     }
     tt::ScopedLock l(guid_lock);

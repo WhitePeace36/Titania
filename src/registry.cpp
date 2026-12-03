@@ -3081,6 +3081,33 @@ void tt_registry_save(void)
     }
 }
 
+/* A drive's MountedDevices entry, created at most once across processes (src/fingerprint.cpp volume_guid): under the
+ * HKLM write lock, other processes' changes applied first, \DosDevices\X: and \??\Volume{G} are set from `data` only
+ * when \DosDevices\X: is missing. Returns the drive's data as it now is ("" if it cannot be stored). Bug: check, then
+ * two separate writes, so two processes that met a new drive at once kept different GUIDs for the session and left
+ * an orphan \??\Volume value. */
+std::string tt_fp::claim_mounted_device(char letter, const std::string &data)
+{
+    if (data.size() != 24) return "";   /* new_mounted_device()'s "DMIO:ID:" + GUID */
+    tt::ScopedLock l(reg.lock);
+    ensure_loaded();
+    Txn t(0);
+    Key *md = walk(&reg.machine, u"SYSTEM\\MountedDevices", true);
+    if (!md || md->deleted) return "";
+    u16 dos = u"\\DosDevices\\"; dos += (char16_t)letter; dos += u':';
+    auto have = md->values.find(lower(dos));
+    if (have == md->values.end()) {
+        uint8_t g[16]; memcpy(g, data.data() + 8, 16);
+        std::string gs = tt_fp::guid_string(g); for (auto &c : gs) c = (char)tolower((unsigned char)c);
+        set_binary(md, (u"\\??\\Volume" + utf16(gs)).c_str(), data.data(), data.size());
+        set_binary(md, dos.c_str(), data.data(), data.size());
+        touch(md);
+        notify(md, NOTIFY_LAST_SET);
+        have = md->values.find(lower(dos));
+    }
+    return std::string(have->second.data.begin(), have->second.data.end());
+}
+
 /* ------------------------------------------------------------------ exports */
 
 static WINAPI LONG tt_RegOpenKeyExW(HANDLE k, LPCWSTR sub, DWORD opt, DWORD sam, HANDLE *out) { TT_REG_CALL; (void)opt; return open_key(k, (const char16_t *)sub, false, out, nullptr, false, sam); }
