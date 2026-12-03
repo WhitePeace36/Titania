@@ -271,9 +271,25 @@ cnc-ddraw, a game's own).
   not GDI's: DirectDraw semantics (keys, raw formats) differ from ROP3 blits.
 - Direct3D (IDirect3D1-7 by QueryInterface) is not here: d7vk (D3D3/5/6/7 on DXVK's d3d9) is a proxy
   that loads the DirectDraw it sits on as `ddraw_.dll`, then `system32\ddraw.dll`; both resolve to this
-  builtin, so d7vk's DirectDraw calls (textures, z-buffers included) come here. Part 2 (G11):
-  mipmaps, z-buffer and texture formats for d7vk.
-- Not yet: overlays, mipmaps/cube maps, WM_ACTIVATEAPP surface loss. A captioned window that DirectDraw
+  builtin, so d7vk's DirectDraw calls (textures, z-buffers included) come here. Titania ships d7vk
+  (packaging/deps.sh, 32-bit only) and loads it for `ddraw.dll` by default (src/proton.cpp); this builtin
+  is the fallback (`TITANIA_BUNDLED=0`, `PROTON_NO_D7VK=1`, 64-bit programs, and hosts without a Vulkan
+  device: d7vk creates a d3d9 object with every DirectDraw object and fails DirectDrawCreate without one).
+- d7vk asks the DirectDraw below it for IDirect3D3/7, a device (IDirect3D7::CreateDevice) and
+  IDirect3DTexture/2, and forwards texture loads to them. The builtin has shells for exactly that: the loads
+  (IDirect3DDevice7::Load with rectangle, point and mip levels; IDirect3DTexture(2)::Load; palette and colour
+  key as on Windows) are real, everything else is DDERR_UNSUPPORTED. They answer only d7vk (the calling module
+  is a native `ddraw.dll` with ProductName "DXVK" in its version resource); a program or another wrapper gets
+  E_NOINTERFACE (`tests/ddwrap_dll.c`).
+- Mipmaps: `DDSCAPS_TEXTURE|DDSCAPS_MIPMAP|DDSCAPS_COMPLEX` makes a linear chain of levels (each its own
+  storage, `DDSCAPS2_MIPMAPSUBLEVEL` below the top; IDirectDraw7 halves down to 1x1, older interfaces until
+  the smaller side is 1), counted on the top level like a flip chain. Z-buffers: 16/24/32-bit depth formats
+  (`DDPF_ZBUFFER`, a stencil in the other bits; 24-bit depth is stored X8D24, 4 bytes per pixel, as on
+  Windows), `DDBLT_DEPTHFILL` writes the depth bits only. A z-buffer
+  attaches to a same-size render target (several, too), and only the interface version that attached it
+  detaches it, as on Windows. Reference counts are per object, not per interface (Windows counts per
+  interface).
+- Not yet: overlays, cube maps (refused with DDERR_INVALIDCAPS, no cube cap), WM_ACTIVATEAPP surface loss. A captioned window that DirectDraw
   makes fullscreen after it was mapped lands off-centre on Weston (a screen-sized popup, the usual
   game window, is fine): a window-system issue (`src/wayland.cpp`).
 

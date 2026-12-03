@@ -1,9 +1,9 @@
 /* DirectDraw (src/ddraw.cpp), against the SDK's ddraw.h: creation and enumeration, cooperative levels,
  * emulated display modes, a primary flip chain, Lock with a written pattern, Blt/BltFast (colour fill, source
  * and destination colour keys, stretch, mirror, clipping, format conversion), 8-bit palettes, GetDC text,
- * clippers, lost surfaces, vertical blank and flip pacing.
+ * clippers, lost surfaces, vertical blank and flip pacing, mipmap chains, z-buffers (attach rules, depth fills).
  *
- * usage: ddraw.exe [hold-ms [popup]]   popup: the game window is a screen-sized popup (the usual game; else a
+ * usage: ddraw.exe [hold-ms [popup]] | d7vk | builtin (tests/d7vk.sh: which ddraw.dll, DirectDraw through it)   popup: the game window is a screen-sized popup (the usual game; else a
  * captioned 300x200 window that DirectDraw makes fullscreen). hold-ms > 0: show the last frame (fullscreen 640x480x8: top half red, bottom
  * half blue, a green 64x64 square through a colour key) for that long after "DDRAW SHOWN"; the runner takes a
  * compositor screenshot of it. */
@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <ctype.h>
 
 static int failures;
 #define ok(c, ...) do { if (!(c)) { failures++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -923,10 +924,887 @@ static void test_ddraw_underscore(void)
     FreeLibrary(m);
 }
 
+
+/* ---- mipmapped textures (shapes and rules as Windows has them, cf. Wine's ddraw tests) */
+static IDirectDrawSurface7 *mk7(IDirectDraw7 *dd, DWORD flags, DWORD caps, DWORD w, DWORD h, DWORD count, HRESULT want)
+{
+    DDSURFACEDESC2 sd = { sizeof sd };
+    sd.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | flags; sd.ddsCaps.dwCaps = caps; sd.dwWidth = w; sd.dwHeight = h; sd.dwMipMapCount = count;
+    IDirectDrawSurface7 *s = (IDirectDrawSurface7 *)0x1;
+    HRESULT hr = IDirectDraw7_CreateSurface(dd, &sd, &s, NULL);
+    ok(hr == want, "CreateSurface flags %#lx caps %#lx %lux%lu count %lu: %#lx, want %#lx", flags, caps, w, h, count, (unsigned long)hr, (unsigned long)want);
+    if (FAILED(hr)) { ok(s == NULL, "out not cleared"); return NULL; }
+    return s;
+}
+static HRESULT WINAPI counter(IDirectDrawSurface7 *s, DDSURFACEDESC2 *d, void *ctx) { (*(int *)ctx)++; IDirectDrawSurface7_Release(s); return DDENUMRET_OK; }
+/* the levels of a chain: count, sizes, DDSD_MIPMAPCOUNT counting down, caps, Lock per level */
+static void walk_mips(IDirectDrawSurface7 *top, DWORD levels, DWORD w, DWORD h)
+{
+    IDirectDrawSurface7 *s = top;
+    IDirectDrawSurface7_AddRef(s);
+    for (DWORD i = 0; i < levels; i++) {
+        DDSURFACEDESC2 d = { sizeof d };
+        hr_is(IDirectDrawSurface7_Lock(s, NULL, &d, DDLOCK_WAIT, NULL), DD_OK);
+        DWORD ew = w >> i ? w >> i : 1, eh = h >> i ? h >> i : 1;
+        ok(d.dwWidth == ew && d.dwHeight == eh && (d.dwFlags & DDSD_MIPMAPCOUNT) && d.dwMipMapCount == levels - i && d.lpSurface && d.lPitch >= (LONG)ew * 4,
+           "level %lu: %lux%lu count %lu (flags %#lx), want %lux%lu count %lu", i, d.dwWidth, d.dwHeight, d.dwMipMapCount, d.dwFlags, ew, eh, levels - i);
+        ok((d.ddsCaps.dwCaps & (DDSCAPS_TEXTURE | DDSCAPS_MIPMAP)) == (DDSCAPS_TEXTURE | DDSCAPS_MIPMAP) && (levels == 1 || (d.ddsCaps.dwCaps & DDSCAPS_COMPLEX)) &&
+           !!(d.ddsCaps.dwCaps2 & DDSCAPS2_MIPMAPSUBLEVEL) == (i > 0), "level %lu caps %#lx %#lx", i, d.ddsCaps.dwCaps, d.ddsCaps.dwCaps2);
+        if (d.lpSurface) ((DWORD *)d.lpSurface)[0] = 0x100 + i;
+        IDirectDrawSurface7_Unlock(s, NULL);
+        DDSCAPS2 c = { DDSCAPS_COMPLEX };
+        IDirectDrawSurface7 *next = (IDirectDrawSurface7 *)0x1;
+        HRESULT hr = IDirectDrawSurface7_GetAttachedSurface(s, &c, &next);
+        if (i + 1 == levels) { ok(hr == DDERR_NOTFOUND && next == NULL, "after the last level: %#lx", (unsigned long)hr); next = NULL; }
+        else ok(hr == DD_OK && next, "level %lu: GetAttachedSurface %#lx", i, (unsigned long)hr);
+        int n = 0;
+        IDirectDrawSurface7_EnumAttachedSurfaces(s, &n, counter);
+        ok(n == (i + 1 < levels), "level %lu: %d attached", i, n);
+        IDirectDrawSurface7_Release(s);
+        if (!next) return;
+        s = next;
+    }
+}
+/* COM activation: Windows registers CLSID_DirectDraw/7 and CLSID_DirectDrawClipper for system32\ddraw.dll; the object
+ * is not initialised until IDirectDraw7::Initialize (they were not registered at all: REGDB_E_CLASSNOTREG, review 150 F7) */
+static void test_com(void)
+{
+    hr_is(CoInitialize(NULL), S_OK);
+    IDirectDraw7 *dd = NULL;
+    hr_is(CoCreateInstance(&CLSID_DirectDraw7, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectDraw7, (void **)&dd), S_OK);
+    if (dd) {
+        DDSURFACEDESC2 sd = { sizeof sd };
+        sd.dwFlags = DDSD_CAPS; sd.ddsCaps.dwCaps = DDSCAPS_PRIMARYSURFACE;
+        IDirectDrawSurface7 *s = NULL;
+        hr_is(IDirectDraw7_CreateSurface(dd, &sd, &s, NULL), DDERR_NOTINITIALIZED);
+        hr_is(IDirectDraw7_Initialize(dd, NULL), DD_OK);
+        hr_is(IDirectDraw7_Initialize(dd, NULL), DDERR_ALREADYINITIALIZED);
+        IDirectDraw7_Release(dd);
+    }
+    IDirectDraw *d1 = NULL;
+    hr_is(CoCreateInstance(&CLSID_DirectDraw, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectDraw, (void **)&d1), S_OK);
+    if (d1) IDirectDraw_Release(d1);
+    IDirectDrawClipper *c = NULL;
+    hr_is(CoCreateInstance(&CLSID_DirectDrawClipper, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectDrawClipper, (void **)&c), S_OK);
+    if (c) IDirectDrawClipper_Release(c);
+    IUnknown *u = (IUnknown *)0x1;
+    hr_is(CoCreateInstance(&CLSID_DirectDraw7, NULL, CLSCTX_INPROC_SERVER, &IID_IDirect3D7, (void **)&u), E_NOINTERFACE);
+    ok(u == NULL, "out not cleared");
+    CoUninitialize();
+}
+static void test_mipmaps(void)
+{
+    IDirectDraw7 *dd = NULL;
+    IDirectDraw *dd1 = NULL;
+    hr_is(DirectDrawCreateEx(NULL, (void **)&dd, &IID_IDirectDraw7, NULL), DD_OK);
+    if (!dd) return;
+    hr_is(IDirectDraw7_SetCooperativeLevel(dd, NULL, DDSCL_NORMAL), DD_OK);
+    DDCAPS hal = { sizeof hal };
+    hr_is(IDirectDraw7_GetCaps(dd, &hal, NULL), DD_OK);
+    ok((hal.ddsCaps.dwCaps & (DDSCAPS_TEXTURE | DDSCAPS_MIPMAP | DDSCAPS_ZBUFFER)) == (DDSCAPS_TEXTURE | DDSCAPS_MIPMAP | DDSCAPS_ZBUFFER), "HAL caps %#lx", hal.ddsCaps.dwCaps);
+    const DWORD T = DDSCAPS_TEXTURE, C = DDSCAPS_COMPLEX, M = DDSCAPS_MIPMAP;
+    /* cube maps: no cube cap, so refused (it made one face-less surface that d7vk took for a cube: review 150 F4) */
+    ok(!(hal.ddsCaps.dwCaps2 & DDSCAPS2_CUBEMAP), "HAL caps2 %#lx claim cube maps", hal.ddsCaps.dwCaps2);
+    {
+        DDSURFACEDESC2 sd = { sizeof sd };
+        sd.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT; sd.dwWidth = sd.dwHeight = 64;
+        sd.ddsCaps.dwCaps = T | C; sd.ddsCaps.dwCaps2 = DDSCAPS2_CUBEMAP | DDSCAPS2_CUBEMAP_ALLFACES;
+        IDirectDrawSurface7 *cs = (IDirectDrawSurface7 *)0x1;
+        hr_is(IDirectDraw7_CreateSurface(dd, &sd, &cs, NULL), DDERR_INVALIDCAPS);
+        ok(cs == NULL, "cube out not cleared");
+        sd.ddsCaps.dwCaps = T | C | M;
+        hr_is(IDirectDraw7_CreateSurface(dd, &sd, &cs, NULL), DDERR_INVALIDCAPS);
+    }
+    /* invalid shapes */
+    mk7(dd, 0, M, 128, 32, 0, DDERR_INVALIDCAPS);            /* a mipmap is a texture */
+    mk7(dd, 0, C, 128, 32, 0, DDERR_INVALIDCAPS);            /* complex without a flip chain or mipmaps */
+    mk7(dd, 0, M | C, 128, 32, 0, DDERR_INVALIDCAPS);
+    mk7(dd, 0, T | C, 128, 32, 0, DDERR_INVALIDCAPS);
+    mk7(dd, DDSD_MIPMAPCOUNT, T | M, 128, 32, 1, DDERR_INVALIDCAPS);   /* a count needs a complex chain */
+    mk7(dd, DDSD_MIPMAPCOUNT, T | M, 128, 32, 3, DDERR_INVALIDCAPS);
+    mk7(dd, DDSD_MIPMAPCOUNT, T | C | M, 128, 32, 0, DDERR_INVALIDPARAMS);
+    mk7(dd, DDSD_MIPMAPCOUNT, T | C | M, 128, 32, 9, DDERR_INVALIDPARAMS);   /* more levels than halving 128 to 1 gives */
+    mk7(dd, DDSD_MIPMAPCOUNT, T | C | M, 1, 1, 2, DDERR_INVALIDPARAMS);
+    mk7(dd, 0, T | C | M | DDSCAPS_PRIMARYSURFACE, 0, 0, 0, DDERR_INVALIDCAPS);
+    /* one level without COMPLEX; IDirectDraw7: down to 1x1 (128x32: 8, 32x64: 7); a given count */
+    IDirectDrawSurface7 *s;
+    if ((s = mk7(dd, 0, T | M, 128, 32, 0, DD_OK))) { walk_mips(s, 1, 128, 32); IDirectDrawSurface7_Release(s); }
+    if ((s = mk7(dd, 0, T | C | M, 128, 32, 0, DD_OK))) { walk_mips(s, 8, 128, 32); ok(IDirectDrawSurface7_Release(s) == 0, "chain freed with its top level"); }
+    if ((s = mk7(dd, 0, T | C | M, 32, 64, 0, DD_OK))) { walk_mips(s, 7, 32, 64); IDirectDrawSurface7_Release(s); }
+    if ((s = mk7(dd, DDSD_MIPMAPCOUNT, T | C | M, 128, 32, 3, DD_OK))) { walk_mips(s, 3, 128, 32); IDirectDrawSurface7_Release(s); }
+    if ((s = mk7(dd, DDSD_MIPMAPCOUNT, T | C | M, 1, 1, 1, DD_OK))) { walk_mips(s, 1, 1, 1); IDirectDrawSurface7_Release(s); }
+    if ((s = mk7(dd, DDSD_MIPMAPCOUNT, T | C | M | DDSCAPS_SYSTEMMEMORY, 7, 5, 3, DD_OK))) { walk_mips(s, 3, 7, 5); IDirectDrawSurface7_Release(s); }   /* odd sizes round down */
+    /* older interfaces stop when the smaller side reaches 1 (128x32: 6, 32x64: 6) */
+    hr_is(IDirectDraw7_QueryInterface(dd, &IID_IDirectDraw, (void **)&dd1), S_OK);
+    if (dd1) {
+        DDSURFACEDESC sd = { sizeof sd };
+        sd.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT; sd.ddsCaps.dwCaps = T | C | M; sd.dwWidth = 32; sd.dwHeight = 64;
+        IDirectDrawSurface *s1 = NULL;
+        hr_is(IDirectDraw_CreateSurface(dd1, &sd, &s1, NULL), DD_OK);
+        if (s1) {
+            DDSURFACEDESC d = { sizeof d };
+            hr_is(IDirectDrawSurface_GetSurfaceDesc(s1, &d), DD_OK);
+            ok((d.dwFlags & DDSD_MIPMAPCOUNT) && d.dwMipMapCount == 6, "IDirectDraw mip count %lu", d.dwMipMapCount);
+            IDirectDrawSurface7 *s7 = NULL;
+            IDirectDrawSurface_QueryInterface(s1, &IID_IDirectDrawSurface7, (void **)&s7);
+            if (s7) { walk_mips(s7, 6, 32, 64); IDirectDrawSurface7_Release(s7); }
+            IDirectDrawSurface_Release(s1);
+        }
+        IDirectDraw_Release(dd1);
+    }
+    /* sublevels: references count on the top level, no palette of their own, not attachable or detachable */
+    DDSURFACEDESC2 sd = { sizeof sd };
+    sd.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT; sd.ddsCaps.dwCaps = T | C | M; sd.dwWidth = 16; sd.dwHeight = 16;
+    sd.ddpfPixelFormat.dwSize = sizeof sd.ddpfPixelFormat; sd.ddpfPixelFormat.dwFlags = DDPF_RGB | DDPF_PALETTEINDEXED8; sd.ddpfPixelFormat.dwRGBBitCount = 8;
+    IDirectDrawSurface7 *top = NULL, *l1 = NULL, *l2 = NULL, *other = NULL;
+    hr_is(IDirectDraw7_CreateSurface(dd, &sd, &top, NULL), DD_OK);
+    if (top) {
+        DDSCAPS2 c = { DDSCAPS_TEXTURE }, sub = { 0, DDSCAPS2_MIPMAPSUBLEVEL };
+        hr_is(IDirectDrawSurface7_GetAttachedSurface(top, &c, &l1), DD_OK);
+        if (l1) hr_is(IDirectDrawSurface7_GetAttachedSurface(l1, &sub, &l2), DD_OK);
+        ok(refs((IUnknown *)top) == 3, "top refs %lu (the levels count on it)", refs((IUnknown *)top));
+        PALETTEENTRY e[256] = { 0 };
+        IDirectDrawPalette *pal = NULL, *got = (IDirectDrawPalette *)0x1;
+        hr_is(IDirectDraw7_CreatePalette(dd, DDPCAPS_8BIT | DDPCAPS_ALLOW256, e, &pal, NULL), DD_OK);
+        hr_is(IDirectDrawSurface7_SetPalette(top, pal), DD_OK);
+        if (l1) {
+            hr_is(IDirectDrawSurface7_SetPalette(l1, pal), DDERR_NOTONMIPMAPSUBLEVEL);
+            hr_is(IDirectDrawSurface7_SetPalette(l1, NULL), DDERR_NOTONMIPMAPSUBLEVEL);
+            hr_is(IDirectDrawSurface7_GetPalette(l1, &got), DDERR_NOPALETTEATTACHED);
+            ok(got == NULL, "sublevel palette out not cleared");
+            /* the colour key is the texture's: only on the top level (Windows: DDERR_NOTONMIPMAPSUBLEVEL) */
+            DDCOLORKEY ck = { 32, 64 };
+            hr_is(IDirectDrawSurface7_SetColorKey(l1, DDCKEY_SRCBLT, &ck), DDERR_NOTONMIPMAPSUBLEVEL);
+            hr_is(IDirectDrawSurface7_SetColorKey(top, DDCKEY_SRCBLT, &ck), DD_OK);
+            hr_is(IDirectDrawSurface7_DeleteAttachedSurface(top, 0, l1), DDERR_CANNOTDETACHSURFACE);
+            hr_is(IDirectDrawSurface7_AddAttachedSurface(top, l2), DDERR_CANNOTATTACHSURFACE);
+            hr_is(IDirectDrawSurface7_AddAttachedSurface(l2, l1), DDERR_CANNOTATTACHSURFACE);
+        }
+        if (pal) IDirectDrawPalette_Release(pal);
+        /* Blt between levels: a stretch-down copy of level 0 into level 1, and back up */
+        DDBLTFX fx = { sizeof fx }; fx.dwFillColor = 7;
+        hr_is(IDirectDrawSurface7_Blt(top, NULL, NULL, NULL, DDBLT_COLORFILL | DDBLT_WAIT, &fx), DD_OK);
+        RECT q = { 0, 0, 8, 8 }; fx.dwFillColor = 9;
+        hr_is(IDirectDrawSurface7_Blt(top, &q, NULL, NULL, DDBLT_COLORFILL | DDBLT_WAIT, &fx), DD_OK);
+        if (l1 && l2) {
+            hr_is(IDirectDrawSurface7_Blt(l1, NULL, top, NULL, DDBLT_WAIT, NULL), DD_OK);
+            hr_is(IDirectDrawSurface7_Blt(l2, NULL, l1, NULL, DDBLT_WAIT, NULL), DD_OK);
+            DDSURFACEDESC2 d = { sizeof d };
+            if (!IDirectDrawSurface7_Lock(l1, NULL, &d, DDLOCK_READONLY | DDLOCK_WAIT, NULL)) {
+                BYTE *p = d.lpSurface;
+                ok(d.dwWidth == 8 && p[0] == 9 && p[3] == 9 && p[4] == 7 && p[4 * d.lPitch] == 7, "level 1 after Blt: %d %d %d %d", p[0], p[3], p[4], p[4 * d.lPitch]);
+                IDirectDrawSurface7_Unlock(l1, NULL);
+            }
+            if (!IDirectDrawSurface7_Lock(l2, NULL, &d, DDLOCK_READONLY | DDLOCK_WAIT, NULL)) {
+                BYTE *p = d.lpSurface;
+                ok(d.dwWidth == 4 && p[0] == 9 && p[3] == 7, "level 2 after Blt: %d %d", p[0], p[3]);
+                IDirectDrawSurface7_Unlock(l2, NULL);
+            }
+            /* locks are per level: level 1 locked does not lock the top */
+            hr_is(IDirectDrawSurface7_Lock(l1, NULL, &d, DDLOCK_WAIT, NULL), DD_OK);
+            hr_is(IDirectDrawSurface7_Lock(l1, NULL, &d, DDLOCK_WAIT, NULL), DDERR_SURFACEBUSY);
+            hr_is(IDirectDrawSurface7_Blt(top, NULL, l1, NULL, DDBLT_WAIT, NULL), DDERR_SURFACEBUSY);
+            DDSURFACEDESC2 d0 = { sizeof d0 };
+            hr_is(IDirectDrawSurface7_Lock(top, NULL, &d0, DDLOCK_WAIT, NULL), DD_OK);
+            ok(d0.lpSurface != d.lpSurface, "levels have their own memory");
+            IDirectDrawSurface7_Unlock(top, NULL);
+            IDirectDrawSurface7_Unlock(l1, NULL);
+            hr_is(IDirectDrawSurface7_Unlock(l1, NULL), DDERR_NOTLOCKED);
+            /* a z-buffer of a level's size attaches to that level (a texture rendered to) */
+            other = mk7(dd, DDSD_ZBUFFERBITDEPTH, DDSCAPS_ZBUFFER, 8, 8, 16, DD_OK);
+            if (other) { hr_is(IDirectDrawSurface7_AddAttachedSurface(l1, other), DD_OK); hr_is(IDirectDrawSurface7_DeleteAttachedSurface(l1, 0, other), DD_OK); }
+        }
+        if (l2) IDirectDrawSurface7_Release(l2);
+        if (l1) IDirectDrawSurface7_Release(l1);
+        ok(IDirectDrawSurface7_Release(top) == 0, "texture freed");
+        if (other) ok(IDirectDrawSurface7_Release(other) == 0, "z-buffer freed");
+    }
+    /* a lost chain is restored as a whole */
+    if ((s = mk7(dd, 0, T | C | M | DDSCAPS_VIDEOMEMORY, 8, 8, 0, DD_OK))) {
+        DDSCAPS2 c = { DDSCAPS_MIPMAP };
+        IDirectDrawSurface7 *m1 = NULL;
+        IDirectDrawSurface7_GetAttachedSurface(s, &c, &m1);
+        hr_is(IDirectDraw7_SetDisplayMode(dd, 640, 480, 16, 0, 0), DD_OK);   /* normal level: allowed, loses video memory */
+        if (m1) {
+            hr_is(IDirectDrawSurface7_IsLost(m1), DDERR_SURFACELOST);
+            hr_is(IDirectDrawSurface7_Restore(s), DD_OK);
+            hr_is(IDirectDrawSurface7_IsLost(m1), DD_OK);
+            IDirectDrawSurface7_Release(m1);
+        }
+        IDirectDraw7_RestoreDisplayMode(dd);
+        IDirectDrawSurface7_Release(s);
+    }
+    IDirectDraw7_Release(dd);
+}
+
+/* ---- z-buffers: formats, attach/detach rules, depth fills */
+static void test_zbuffers(void)
+{
+    IDirectDraw7 *dd = NULL;
+    hr_is(DirectDrawCreateEx(NULL, (void **)&dd, &IID_IDirectDraw7, NULL), DD_OK);
+    if (!dd) return;
+    hr_is(IDirectDraw7_SetCooperativeLevel(dd, NULL, DDSCL_NORMAL), DD_OK);
+    /* DDSD_ZBUFFERBITDEPTH 16/24/32; anything else fails */
+    static const DWORD depths[] = { 16, 24, 32 };
+    for (int i = 0; i < 3; i++) {
+        IDirectDrawSurface7 *z = mk7(dd, DDSD_ZBUFFERBITDEPTH, DDSCAPS_ZBUFFER, 8, 4, depths[i], DD_OK);
+        if (!z) continue;
+        DDSURFACEDESC2 d = { sizeof d };
+        hr_is(IDirectDrawSurface7_GetSurfaceDesc(z, &d), DD_OK);
+        DWORD mask = depths[i] == 32 ? 0xFFFFFFFF : (1u << depths[i]) - 1;
+        ok((d.ddpfPixelFormat.dwFlags & DDPF_ZBUFFER) && d.ddpfPixelFormat.dwZBufferBitDepth == depths[i] && d.ddpfPixelFormat.dwZBitMask == mask &&
+           (d.ddsCaps.dwCaps & DDSCAPS_ZBUFFER) && d.lPitch >= (LONG)(8 * (depths[i] == 24 ? 32 : depths[i]) / 8), "z%lu desc: flags %#lx depth %lu mask %#lx pitch %ld", depths[i],
+           d.ddpfPixelFormat.dwFlags, d.ddpfPixelFormat.dwZBufferBitDepth, d.ddpfPixelFormat.dwZBitMask, d.lPitch);
+        /* depth fill: the value in the depth bits, the whole surface and a rectangle */
+        DDBLTFX fx = { sizeof fx }; fx.dwFillDepth = 0xdeadbeef;
+        hr_is(IDirectDrawSurface7_Blt(z, NULL, NULL, NULL, DDBLT_DEPTHFILL | DDBLT_WAIT, &fx), DD_OK);
+        RECT r = { 2, 1, 4, 3 }; fx.dwFillDepth = 0x1234;
+        hr_is(IDirectDrawSurface7_Blt(z, &r, NULL, NULL, DDBLT_DEPTHFILL | DDBLT_WAIT, &fx), DD_OK);
+        if (!IDirectDrawSurface7_Lock(z, NULL, &d, DDLOCK_READONLY | DDLOCK_WAIT, NULL)) {
+            int B = depths[i] == 24 ? 4 : depths[i] / 8;   /* 24-bit depth is X8D24: 4 bytes per pixel (review 150 F2) */
+            BYTE *row0 = d.lpSurface, *row1 = row0 + d.lPitch;
+            DWORD v0 = 0, v1 = 0;
+            memcpy(&v0, row0 + 7 * B, B); memcpy(&v1, row1 + 2 * B, B);
+            ok((v0 & mask) == (0xdeadbeef & mask) && (v1 & mask) == 0x1234, "z%lu after depth fills: %#lx %#lx", depths[i], v0, v1);
+            IDirectDrawSurface7_Unlock(z, NULL);
+        }
+        /* colour fill on a z-buffer, depth fill with a source or a ROP, no DDBLTFX: refused */
+        hr_is(IDirectDrawSurface7_Blt(z, NULL, NULL, NULL, DDBLT_COLORFILL | DDBLT_WAIT, &fx), DDERR_INVALIDPARAMS);
+        hr_is(IDirectDrawSurface7_Blt(z, NULL, NULL, NULL, DDBLT_DEPTHFILL | DDBLT_WAIT, NULL), DDERR_INVALIDPARAMS);
+        hr_is(IDirectDrawSurface7_Blt(z, NULL, z, NULL, DDBLT_DEPTHFILL | DDBLT_WAIT, &fx), DDERR_INVALIDPARAMS);
+        fx.dwROP = SRCCOPY;
+        hr_is(IDirectDrawSurface7_Blt(z, NULL, NULL, NULL, DDBLT_DEPTHFILL | DDBLT_ROP | DDBLT_WAIT, &fx), DDERR_INVALIDPARAMS);
+        RECT inv = { 5, 7, 7, 5 };
+        hr_is(IDirectDrawSurface7_Blt(z, &inv, NULL, NULL, DDBLT_DEPTHFILL | DDBLT_WAIT, &fx), DDERR_INVALIDRECT);
+        hr_is(IDirectDrawSurface7_Blt(z, NULL, NULL, &inv, DDBLT_DEPTHFILL | DDBLT_WAIT, &fx), DD_OK);   /* the source rectangle is ignored */
+        /* WHITENESS on a z-buffer is a depth fill */
+        fx.dwROP = WHITENESS;
+        hr_is(IDirectDrawSurface7_Blt(z, NULL, NULL, NULL, DDBLT_ROP | DDBLT_WAIT, &fx), DD_OK);
+        if (!IDirectDrawSurface7_Lock(z, NULL, &d, DDLOCK_READONLY | DDLOCK_WAIT, NULL)) {
+            DWORD v = 0; memcpy(&v, d.lpSurface, depths[i] == 24 ? 4 : depths[i] / 8);
+            ok((v & mask) == mask, "z%lu WHITENESS: %#lx", depths[i], v);
+            IDirectDrawSurface7_Unlock(z, NULL);
+        }
+        IDirectDrawSurface7_Release(z);
+    }
+    /* 24-bit depth is stored X8D24 (4 bytes per pixel, as Windows and d7vk's D24X8 copies expect); it was packed
+     * 3 bytes per pixel, so d7vk read garbled depth and lost the right quarter of every row (review 150 F2) */
+    IDirectDrawSurface7 *z24 = mk7(dd, DDSD_ZBUFFERBITDEPTH, DDSCAPS_ZBUFFER, 128, 4, 24, DD_OK);
+    if (z24) {
+        DDBLTFX fx = { sizeof fx }; fx.dwFillDepth = 0x123456;
+        hr_is(IDirectDrawSurface7_Blt(z24, NULL, NULL, NULL, DDBLT_DEPTHFILL | DDBLT_WAIT, &fx), DD_OK);
+        DDSURFACEDESC2 d = { sizeof d };
+        if (!IDirectDrawSurface7_Lock(z24, NULL, &d, DDLOCK_READONLY | DDLOCK_WAIT, NULL)) {
+            ok(d.lPitch >= 128 * 4 && d.ddpfPixelFormat.dwZBufferBitDepth == 24 && d.ddpfPixelFormat.dwZBitMask == 0xFFFFFF,
+               "z24 Lock: pitch %ld depth %lu mask %#lx", d.lPitch, d.ddpfPixelFormat.dwZBufferBitDepth, d.ddpfPixelFormat.dwZBitMask);
+            int bad = 0;
+            for (DWORD y = 0; y < 4; y++)
+                for (DWORD x = 0; x < 128; x++) bad += (((DWORD *)((BYTE *)d.lpSurface + y * d.lPitch))[x] & 0xFFFFFF) != 0x123456;
+            ok(!bad, "z24 depth fill: %d pixels not 0x123456 at a 4-byte stride", bad);
+            IDirectDrawSurface7_Unlock(z24, NULL);
+        }
+        IDirectDrawSurface7_Release(z24);
+    }
+    mk7(dd, DDSD_ZBUFFERBITDEPTH, DDSCAPS_ZBUFFER, 8, 4, 8, DDERR_INVALIDPARAMS);
+    mk7(dd, DDSD_ZBUFFERBITDEPTH, DDSCAPS_ZBUFFER, 8, 4, 15, DDERR_INVALIDPARAMS);
+    mk7(dd, 0, DDSCAPS_ZBUFFER, 8, 4, 0, DDERR_INVALIDPARAMS);   /* no depth given */
+    /* a pixel format: D24S8 keeps its stencil in a depth fill; a colour format on a z-buffer and a depth format on a
+     * colour surface are refused */
+    DDSURFACEDESC2 sd = { sizeof sd };
+    sd.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT; sd.ddsCaps.dwCaps = DDSCAPS_ZBUFFER; sd.dwWidth = 4; sd.dwHeight = 4;
+    sd.ddpfPixelFormat.dwSize = sizeof sd.ddpfPixelFormat; sd.ddpfPixelFormat.dwFlags = DDPF_ZBUFFER | DDPF_STENCILBUFFER;
+    sd.ddpfPixelFormat.dwZBufferBitDepth = 32; sd.ddpfPixelFormat.dwStencilBitDepth = 8;
+    sd.ddpfPixelFormat.dwZBitMask = 0xFFFFFF00; sd.ddpfPixelFormat.dwStencilBitMask = 0xFF;
+    IDirectDrawSurface7 *z = NULL, *bad = (IDirectDrawSurface7 *)0x1;
+    hr_is(IDirectDraw7_CreateSurface(dd, &sd, &z, NULL), DD_OK);
+    if (z) {
+        DDSURFACEDESC2 d = { sizeof d };
+        if (!IDirectDrawSurface7_Lock(z, NULL, &d, DDLOCK_WAIT, NULL)) { *(DWORD *)d.lpSurface = 0x000000A5; IDirectDrawSurface7_Unlock(z, NULL); }
+        DDBLTFX fx = { sizeof fx }; fx.dwFillDepth = 0x123456;
+        hr_is(IDirectDrawSurface7_Blt(z, NULL, NULL, NULL, DDBLT_DEPTHFILL | DDBLT_WAIT, &fx), DD_OK);
+        if (!IDirectDrawSurface7_Lock(z, NULL, &d, DDLOCK_READONLY | DDLOCK_WAIT, NULL)) {
+            ok(*(DWORD *)d.lpSurface == 0x123456A5, "D24S8 depth fill: %#lx (depth in the depth bits, stencil kept)", *(DWORD *)d.lpSurface);
+            IDirectDrawSurface7_Unlock(z, NULL);
+        }
+        IDirectDrawSurface7_Release(z); z = NULL;
+    }
+    sd.ddpfPixelFormat.dwZBitMask = 0x1FFFF; sd.ddpfPixelFormat.dwFlags = DDPF_ZBUFFER; sd.ddpfPixelFormat.dwZBufferBitDepth = 16;
+    hr_is(IDirectDraw7_CreateSurface(dd, &sd, &bad, NULL), DDERR_INVALIDPIXELFORMAT);   /* mask wider than the pixel */
+    sd.ddpfPixelFormat.dwZBitMask = 0xFFFF; sd.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN;
+    hr_is(IDirectDraw7_CreateSurface(dd, &sd, &bad, NULL), DDERR_INVALIDPIXELFORMAT);   /* a depth format needs DDSCAPS_ZBUFFER */
+    sd.ddsCaps.dwCaps = DDSCAPS_ZBUFFER; sd.ddpfPixelFormat.dwFlags = DDPF_RGB; sd.ddpfPixelFormat.dwRBitMask = 0xF800; sd.ddpfPixelFormat.dwGBitMask = 0x7E0; sd.ddpfPixelFormat.dwBBitMask = 0x1F;
+    hr_is(IDirectDraw7_CreateSurface(dd, &sd, &bad, NULL), DDERR_INVALIDPIXELFORMAT);   /* a z-buffer needs a depth format */
+
+    /* attach rules: a same-size z-buffer to a render target; other sizes, non-z surfaces, z to z: refused */
+    IDirectDrawSurface7 *rt = mk7(dd, 0, DDSCAPS_OFFSCREENPLAIN | DDSCAPS_3DDEVICE, 64, 64, 0, DD_OK);
+    IDirectDrawSurface7 *rt2 = mk7(dd, 0, DDSCAPS_OFFSCREENPLAIN | DDSCAPS_3DDEVICE, 64, 64, 0, DD_OK);
+    IDirectDrawSurface7 *z32 = mk7(dd, DDSD_ZBUFFERBITDEPTH, DDSCAPS_ZBUFFER, 32, 32, 16, DD_OK);
+    IDirectDrawSurface7 *z64 = mk7(dd, DDSD_ZBUFFERBITDEPTH, DDSCAPS_ZBUFFER, 64, 64, 16, DD_OK);
+    IDirectDrawSurface7 *z128 = mk7(dd, DDSD_ZBUFFERBITDEPTH, DDSCAPS_ZBUFFER, 128, 128, 16, DD_OK);
+    if (rt && rt2 && z32 && z64 && z128) {
+        hr_is(IDirectDrawSurface7_AddAttachedSurface(rt, z32), DDERR_CANNOTATTACHSURFACE);
+        hr_is(IDirectDrawSurface7_AddAttachedSurface(rt, z128), DDERR_CANNOTATTACHSURFACE);
+        hr_is(IDirectDrawSurface7_AddAttachedSurface(rt, rt2), DDERR_CANNOTATTACHSURFACE);
+        hr_is(IDirectDrawSurface7_AddAttachedSurface(z64, rt), DDERR_CANNOTATTACHSURFACE);
+        hr_is(IDirectDrawSurface7_AddAttachedSurface(rt, NULL), DDERR_INVALIDPARAMS);
+        hr_is(IDirectDrawSurface7_AddAttachedSurface(rt, z64), DD_OK);
+        ok(refs((IUnknown *)z64) == 2, "attached z-buffer refs %lu", refs((IUnknown *)z64));
+        hr_is(IDirectDrawSurface7_AddAttachedSurface(rt, z64), DDERR_SURFACEALREADYATTACHED);
+        DDSCAPS2 c = { DDSCAPS_ZBUFFER };
+        IDirectDrawSurface7 *got = NULL;
+        hr_is(IDirectDrawSurface7_GetAttachedSurface(rt, &c, &got), DD_OK);
+        ok(got == z64, "GetAttachedSurface(ZBUFFER) is the z-buffer");
+        if (got) IDirectDrawSurface7_Release(got);
+        int n = 0;
+        IDirectDrawSurface7_EnumAttachedSurfaces(rt, &n, counter);
+        ok(n == 1, "%d attached", n);
+        /* the interface version it was attached through: IDirectDrawSurface sees it as not attached */
+        IDirectDrawSurface *rt1 = NULL, *z1 = NULL;
+        IDirectDrawSurface7_QueryInterface(rt, &IID_IDirectDrawSurface, (void **)&rt1);
+        IDirectDrawSurface7_QueryInterface(z64, &IID_IDirectDrawSurface, (void **)&z1);
+        if (rt1 && z1) {
+            hr_is(IDirectDrawSurface_AddAttachedSurface(rt1, z1), DDERR_CANNOTATTACHSURFACE);
+            hr_is(IDirectDrawSurface_DeleteAttachedSurface(rt1, 0, z1), DDERR_SURFACENOTATTACHED);
+        }
+        /* one z-buffer may be attached to several render targets */
+        hr_is(IDirectDrawSurface7_AddAttachedSurface(rt2, z64), DD_OK);
+        hr_is(IDirectDrawSurface7_DeleteAttachedSurface(rt2, 0, z64), DD_OK);
+        hr_is(IDirectDrawSurface7_DeleteAttachedSurface(rt2, 0, z64), DDERR_SURFACENOTATTACHED);
+        hr_is(IDirectDrawSurface7_DeleteAttachedSurface(rt, 1, z64), DDERR_INVALIDPARAMS);
+        /* bug: a pointer that is not a surface was taken for NULL (detach the first one) */
+        hr_is(IDirectDrawSurface7_DeleteAttachedSurface(rt, 0, (IDirectDrawSurface7 *)dd), DDERR_INVALIDPARAMS);
+        hr_is(IDirectDrawSurface7_DeleteAttachedSurface(rt, 0, z64), DD_OK);
+        ok(refs((IUnknown *)z64) == 2, "detached z-buffer refs %lu (z64 and z1: Titania counts per object)", refs((IUnknown *)z64));
+        /* attached through IDirectDrawSurface: only that version detaches it */
+        if (rt1 && z1) {
+            hr_is(IDirectDrawSurface_AddAttachedSurface(rt1, z1), DD_OK);
+            hr_is(IDirectDrawSurface7_DeleteAttachedSurface(rt, 0, z64), DDERR_SURFACENOTATTACHED);
+            hr_is(IDirectDrawSurface_DeleteAttachedSurface(rt1, 0, z1), DD_OK);
+            /* the render target going away releases what is attached */
+            hr_is(IDirectDrawSurface_AddAttachedSurface(rt1, z1), DD_OK);
+        }
+        if (z1) IDirectDrawSurface_Release(z1);
+        if (rt1) IDirectDrawSurface_Release(rt1);
+        IDirectDrawSurface7_Release(rt); rt = NULL;
+        ok(refs((IUnknown *)z64) == 1, "z-buffer refs after its render target went away: %lu", refs((IUnknown *)z64));   /* z1 released */
+        hr_is(IDirectDrawSurface7_AddAttachedSurface(rt2, z64), DD_OK);   /* attachable again: off the freed one's list */
+        /* NULL detaches nothing (review 150 F5: it detached the first explicit attachment only) */
+        hr_is(IDirectDrawSurface7_DeleteAttachedSurface(rt2, 0, NULL), DDERR_CANNOTDETACHSURFACE);
+        hr_is(IDirectDrawSurface7_DeleteAttachedSurface(rt2, 0, z64), DD_OK);
+        hr_is(IDirectDrawSurface7_DeleteAttachedSurface(rt2, 0, z64), DDERR_SURFACENOTATTACHED);
+    }
+    if (rt) IDirectDrawSurface7_Release(rt);
+    if (rt2) IDirectDrawSurface7_Release(rt2);
+    if (z32) IDirectDrawSurface7_Release(z32);
+    if (z64) ok(IDirectDrawSurface7_Release(z64) == 0, "z-buffer freed");
+    if (z128) IDirectDrawSurface7_Release(z128);
+    /* colour fills: COLORFILL with DEPTHFILL is a colour fill; DEPTHFILL on a colour surface, a fill with a ROP or a
+     * source surface: refused */
+    IDirectDrawSurface7 *c16 = NULL, *c2 = NULL;
+    sd.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT; sd.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN; sd.dwWidth = 4; sd.dwHeight = 4;
+    sd.ddpfPixelFormat.dwFlags = DDPF_RGB; sd.ddpfPixelFormat.dwRGBBitCount = 16;
+    hr_is(IDirectDraw7_CreateSurface(dd, &sd, &c16, NULL), DD_OK);
+    hr_is(IDirectDraw7_CreateSurface(dd, &sd, &c2, NULL), DD_OK);
+    if (c16 && c2) {
+        DDBLTFX fx = { sizeof fx }; fx.dwFillColor = 0x1234; fx.dwROP = SRCCOPY;
+        hr_is(IDirectDrawSurface7_Blt(c16, NULL, NULL, NULL, DDBLT_COLORFILL | DDBLT_DEPTHFILL | DDBLT_WAIT, &fx), DD_OK);
+        hr_is(IDirectDrawSurface7_Blt(c16, NULL, NULL, NULL, DDBLT_DEPTHFILL | DDBLT_WAIT, &fx), DDERR_INVALIDPARAMS);
+        hr_is(IDirectDrawSurface7_Blt(c16, NULL, NULL, NULL, DDBLT_COLORFILL | DDBLT_ROP | DDBLT_WAIT, &fx), DDERR_INVALIDPARAMS);
+        hr_is(IDirectDrawSurface7_Blt(c16, NULL, c2, NULL, DDBLT_COLORFILL | DDBLT_WAIT, &fx), DDERR_INVALIDPARAMS);
+        DDSURFACEDESC2 d = { sizeof d };
+        if (!IDirectDrawSurface7_Lock(c16, NULL, &d, DDLOCK_READONLY | DDLOCK_WAIT, NULL)) {
+            ok(*(WORD *)d.lpSurface == 0x1234, "COLORFILL|DEPTHFILL filled %#x", *(WORD *)d.lpSurface);
+            IDirectDrawSurface7_Unlock(c16, NULL);
+        }
+    }
+    if (c2) IDirectDrawSurface7_Release(c2);
+    if (c16) IDirectDrawSurface7_Release(c16);
+    IDirectDraw7_Release(dd);
+}
+
+/* ddraw.exe d7vk|builtin (tests/d7vk.sh): which ddraw.dll this process has, and DirectDraw through it */
+static int test_which(int want_d7vk)
+{
+    char path[MAX_PATH] = "";
+    GetModuleFileNameA(GetModuleHandleA("ddraw.dll"), path, sizeof path);
+    for (char *c = path; *c; c++) *c = (char)tolower((unsigned char)*c);
+    ok(!!strstr(path, "d7vk") == want_d7vk, "ddraw.dll is %s", path);
+    IDirectDraw7 *dd = NULL;
+    hr_is(DirectDrawCreateEx(NULL, (void **)&dd, &IID_IDirectDraw7, NULL), DD_OK);
+    if (dd) {
+        /* d7vk wraps the builtin DirectDraw, loaded as ddraw_.dll */
+        ok(!want_d7vk || GetModuleHandleA("ddraw_.dll"), "d7vk did not load ddraw_.dll");
+        HWND w = make_window(WS_OVERLAPPEDWINDOW, 320, 240);
+        hr_is(IDirectDraw7_SetCooperativeLevel(dd, w, DDSCL_NORMAL), DD_OK);
+        IDirectDrawSurface7 *off = mk7(dd, 0, DDSCAPS_OFFSCREENPLAIN | DDSCAPS_SYSTEMMEMORY, 64, 64, 0, DD_OK);
+        if (off) {
+            DDBLTFX fx = { sizeof fx }; fx.dwFillColor = 0x00123456;
+            hr_is(IDirectDrawSurface7_Blt(off, NULL, NULL, NULL, DDBLT_COLORFILL | DDBLT_WAIT, &fx), DD_OK);
+            DDSURFACEDESC2 d = { sizeof d };
+            if (!IDirectDrawSurface7_Lock(off, NULL, &d, DDLOCK_READONLY | DDLOCK_WAIT, NULL)) {
+                ok((*(DWORD *)d.lpSurface & 0xFFFFFF) == 0x123456, "colour fill through %s: %#lx", path, *(DWORD *)d.lpSurface);
+                IDirectDrawSurface7_Unlock(off, NULL);
+            }
+            IDirectDrawSurface7_Release(off);
+        }
+        IDirectDrawSurface7 *tex = mk7(dd, 0, DDSCAPS_TEXTURE | DDSCAPS_COMPLEX | DDSCAPS_MIPMAP, 32, 32, 0, DD_OK);
+        if (tex) {
+            DDSURFACEDESC2 d = { sizeof d };
+            hr_is(IDirectDrawSurface7_GetSurfaceDesc(tex, &d), DD_OK);
+            ok(d.dwMipMapCount == 6, "mip count %lu through %s", d.dwMipMapCount, path);
+            DDSCAPS2 c = { DDSCAPS_MIPMAP };
+            IDirectDrawSurface7 *l1 = NULL;
+            hr_is(IDirectDrawSurface7_GetAttachedSurface(tex, &c, &l1), DD_OK);
+            if (l1) IDirectDrawSurface7_Release(l1);
+            IDirectDrawSurface7_Release(tex);
+        }
+        IDirectDrawSurface7 *z = mk7(dd, DDSD_ZBUFFERBITDEPTH, DDSCAPS_ZBUFFER, 64, 64, 16, DD_OK);
+        if (z) {
+            DDBLTFX fx = { sizeof fx }; fx.dwFillDepth = 0xFFFF;
+            hr_is(IDirectDrawSurface7_Blt(z, NULL, NULL, NULL, DDBLT_DEPTHFILL | DDBLT_WAIT, &fx), DD_OK);
+            IDirectDrawSurface7_Release(z);
+        }
+        /* Direct3D: d7vk's (on the builtin's shells), never the builtin's for the program */
+        IUnknown *d3d = NULL;
+        HRESULT hr = IDirectDraw7_QueryInterface(dd, &IID_IDirect3D7, (void **)&d3d);
+        if (want_d7vk) ok(hr == S_OK, "IDirect3D7 through d7vk: %#lx", (unsigned long)hr);
+        else ok(hr == E_NOINTERFACE, "builtin IDirect3D7: %#lx", (unsigned long)hr);
+        if (d3d) IUnknown_Release(d3d);
+        IDirectDraw7_Release(dd);
+        DestroyWindow(w);
+    }
+    /* COM (CLSID_DirectDraw7, InprocServer32 = system32\ddraw.dll) gets the same DirectDraw as DirectDrawCreateEx */
+    hr_is(CoInitialize(NULL), S_OK);
+    IDirectDraw7 *co = NULL;
+    hr_is(CoCreateInstance(&CLSID_DirectDraw7, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectDraw7, (void **)&co), S_OK);
+    if (co) {
+        HMODULE m = NULL;
+        char cpath[MAX_PATH] = "";
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (const char *)*(void **)co, &m);
+        GetModuleFileNameA(m, cpath, sizeof cpath);
+        /* (the builtin's code is not inside its module image: only d7vk's object is checked by address) */
+        ok(!want_d7vk || m == GetModuleHandleA("ddraw.dll"), "CoCreateInstance(CLSID_DirectDraw7) object from %s, ddraw.dll is %s", cpath, path);
+        IDirectDraw7_Release(co);
+    }
+    CoUninitialize();
+    if (failures) { printf("%d failures\n", failures); return 1; }
+    printf(want_d7vk ? "DDRAW D7VK OK\n" : "DDRAW BUILTIN OK\n");
+    return 0;
+}
+
+/* ------------------------------------------------------------------ Direct3D shells (wrap mode)
+ * The builtin DirectDraw gives IDirect3D3/7, a device and IDirect3DTexture/2 only to a native ddraw.dll that wraps it
+ * (d7vk). ddwrap/ddraw.dll (tests/ddwrap_dll.c) is such a wrapper: it forwards DirectDraw* to ddraw_.dll (the builtin)
+ * and its WrapQI asks for an interface from inside the wrapper. The loads follow Wine's ddraw7.c test_device_load,
+ * test_ck_operation and d3d.c/ddraw2.c's IDirect3DTexture::Load tests (Windows semantics). */
+typedef HRESULT (WINAPI *wrapqi_fn)(IUnknown *, const GUID *, void **);
+static wrapqi_fn wrap_qi;
+static IDirectDrawSurface7 *mktex(IDirectDraw7 *dd, DWORD caps, DWORD w, DWORD h, DWORD count, int bpp)
+{
+    DDSURFACEDESC2 sd = { sizeof sd };
+    sd.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT | (count ? DDSD_MIPMAPCOUNT : 0);
+    sd.ddsCaps.dwCaps = caps; sd.dwWidth = w; sd.dwHeight = h; sd.dwMipMapCount = count;
+    sd.ddpfPixelFormat.dwSize = sizeof sd.ddpfPixelFormat;
+    sd.ddpfPixelFormat.dwFlags = bpp == 8 ? DDPF_RGB | DDPF_PALETTEINDEXED8 : DDPF_RGB; sd.ddpfPixelFormat.dwRGBBitCount = bpp;
+    if (bpp == 32) { sd.ddpfPixelFormat.dwRBitMask = 0xff0000; sd.ddpfPixelFormat.dwGBitMask = 0xff00; sd.ddpfPixelFormat.dwBBitMask = 0xff; }
+    IDirectDrawSurface7 *s = NULL;
+    hr_is(IDirectDraw7_CreateSurface(dd, &sd, &s, NULL), DD_OK);
+    return s;
+}
+static IDirectDrawSurface7 *next_level(IDirectDrawSurface7 *s)   /* releases s */
+{
+    DDSCAPS2 c = { 0, DDSCAPS2_MIPMAPSUBLEVEL };
+    IDirectDrawSurface7 *n = NULL;
+    if (FAILED(IDirectDrawSurface7_GetAttachedSurface(s, &c, &n))) n = NULL;
+    IDirectDrawSurface7_Release(s);
+    return n;
+}
+/* Wine's pattern: level in red, x in green, y in blue; dst levels cleared */
+static void pattern(IDirectDrawSurface7 *top, int clear)
+{
+    IDirectDrawSurface7 *s = top;
+    IDirectDrawSurface7_AddRef(s);
+    for (DWORD k = 0; s; k++, s = next_level(s)) {
+        DDSURFACEDESC2 d = { sizeof d };
+        if (IDirectDrawSurface7_Lock(s, NULL, &d, DDLOCK_WAIT, NULL)) { ok(0, "Lock level %lu", k); continue; }
+        for (DWORD y = 0; y < d.dwHeight; y++)
+            for (DWORD x = 0; x < d.dwWidth; x++) ((DWORD *)((BYTE *)d.lpSurface + y * d.lPitch))[x] = clear ? 0 : (k << 16) | (x << 8) | y;
+        IDirectDrawSurface7_Unlock(s, NULL);
+    }
+}
+static unsigned loaded_diff(IDirectDrawSurface7 *s, DWORD level, const RECT *r, const POINT *p)
+{
+    DDSURFACEDESC2 d = { sizeof d };
+    unsigned diff = 0;
+    if (IDirectDrawSurface7_Lock(s, NULL, &d, DDLOCK_WAIT | DDLOCK_READONLY, NULL)) return 1;
+    for (LONG y = 0; y < (LONG)d.dwHeight; y++)
+        for (LONG x = 0; x < (LONG)d.dwWidth; x++) {
+            DWORD c = ((DWORD *)((BYTE *)d.lpSurface + y * d.lPitch))[x] & 0xffffff;
+            if (x < p->x || x >= p->x + r->right - r->left || y < p->y || y >= p->y + r->bottom - r->top) diff += c != 0;
+            else diff += c != ((level << 16) | ((DWORD)(x + r->left - p->x) << 8) | (DWORD)(y + r->top - p->y));
+        }
+    IDirectDrawSurface7_Unlock(s, NULL);
+    return diff;
+}
+static void test_device_load(IDirectDraw7 *dd, IDirect3DDevice7 *dev)
+{
+    enum { MIP = 1, NULLC = 2 };
+    static const struct { DWORD sw, sh, sc; RECT r; DWORD sf; DWORD dw, dh, dc; POINT p; DWORD df; HRESULT hr; } t[] = {
+        { 128, 128, 0, { 0, 0, 0, 0 }, MIP, 128, 128, 0, { 0, 0 }, MIP, DDERR_INVALIDPARAMS },        /* empty rectangle */
+        { 128, 128, 0, { 0, 0, 100, 100 }, MIP, 128, 128, 0, { 50, 50 }, MIP, DDERR_INVALIDPARAMS },  /* out of dst */
+        { 128, 128, 0, { 30, 20, 93, 52 }, MIP, 128, 128, 0, { 31, 31 }, MIP, D3D_OK },
+        { 128, 128, 0, { 0, 0, 0, 0 }, NULLC, 128, 128, 0, { 0, 0 }, NULLC, D3D_OK },
+        { 128, 128, 0, { 0, 0, 0, 0 }, NULLC, 256, 128, 0, { 0, 0 }, NULLC, DDERR_INVALIDPARAMS },    /* no src level that size */
+        { 256, 128, 0, { 0, 0, 0, 0 }, NULLC, 128, 128, 0, { 0, 0 }, NULLC, DDERR_INVALIDPARAMS },
+        { 128, 128, 0, { 30, 20, 93, 52 }, MIP, 128, 128, 4, { 31, 31 }, MIP, D3D_OK },
+        { 128, 128, 4, { 30, 20, 93, 52 }, MIP, 128, 128, 0, { 31, 31 }, MIP, DDERR_INVALIDPARAMS },  /* fewer src levels */
+        { 128, 128, 0, { 32, 32, 96, 96 }, MIP, 32, 32, 0, { 32, 32 }, 0, D3D_OK },                    /* into a smaller level */
+        { 128, 128, 0, { 0, 0, 64, 64 }, MIP, 32, 32, 4, { 0, 0 }, MIP, D3D_OK },
+    };
+    for (unsigned i = 0; i < sizeof t / sizeof *t; i++) {
+        DWORD tc = DDSCAPS_TEXTURE | DDSCAPS_SYSTEMMEMORY;
+        IDirectDrawSurface7 *src = mktex(dd, tc | (t[i].sf & MIP ? DDSCAPS_COMPLEX | DDSCAPS_MIPMAP : 0), t[i].sw, t[i].sh, t[i].sc, 32);
+        IDirectDrawSurface7 *dst = mktex(dd, tc | (t[i].df & MIP ? DDSCAPS_COMPLEX | DDSCAPS_MIPMAP : 0), t[i].dw, t[i].dh, t[i].dc, 32);
+        if (!src || !dst) { if (src) IDirectDrawSurface7_Release(src); if (dst) IDirectDrawSurface7_Release(dst); continue; }
+        pattern(src, 0); pattern(dst, 1);
+        RECT r = t[i].r; POINT p = t[i].p;
+        HRESULT hr = IDirect3DDevice7_Load(dev, dst, t[i].df & NULLC ? NULL : &p, src, t[i].sf & NULLC ? NULL : &r, 0);
+        ok(hr == t[i].hr, "Load test %u: %#lx, want %#lx", i, (unsigned long)hr, (unsigned long)t[i].hr);
+        if (SUCCEEDED(hr)) {
+            DWORD off = 0;
+            for (DWORD k = t[i].sw; k > t[i].dw; k /= 2) off++;
+            if (t[i].sf & NULLC) SetRect(&r, 0, 0, t[i].sw, t[i].sh);
+            if (t[i].df & NULLC) p.x = p.y = 0;
+            /* the rectangle and the point are the source top level's: both scale down to the first loaded level */
+            for (DWORD k = 0; k < off; k++) { p.x /= 2; p.y /= 2; r.left /= 2; r.top /= 2; r.right = (r.right + 1) / 2; r.bottom = (r.bottom + 1) / 2; }
+            IDirectDrawSurface7 *s = dst;
+            IDirectDrawSurface7_AddRef(s);
+            for (DWORD k = 0; s; k++) {
+                unsigned diff = loaded_diff(s, k + off, &r, &p);
+                ok(!diff, "Load test %u level %lu: %u pixels differ", i, k, diff);
+                s = next_level(s);
+                p.x /= 2; p.y /= 2; r.left /= 2; r.top /= 2; r.right = (r.right + 1) / 2; r.bottom = (r.bottom + 1) / 2;
+            }
+        }
+        IDirectDrawSurface7_Release(dst); IDirectDrawSurface7_Release(src);
+    }
+    /* not top levels, cube-map faces, foreign pointers */
+    IDirectDrawSurface7 *a = mktex(dd, DDSCAPS_TEXTURE | DDSCAPS_COMPLEX | DDSCAPS_MIPMAP, 16, 16, 0, 32), *b = mktex(dd, DDSCAPS_TEXTURE, 16, 16, 0, 32);
+    if (a && b) {
+        IDirectDrawSurface7 *l1 = NULL;
+        DDSCAPS2 sub = { 0, DDSCAPS2_MIPMAPSUBLEVEL };
+        hr_is(IDirectDrawSurface7_GetAttachedSurface(a, &sub, &l1), DD_OK);
+        if (l1) { hr_is(IDirect3DDevice7_Load(dev, b, NULL, l1, NULL, 0), DDERR_INVALIDPARAMS); IDirectDrawSurface7_Release(l1); }
+        hr_is(IDirect3DDevice7_Load(dev, b, NULL, a, NULL, DDSCAPS2_CUBEMAP_ALLFACES), DDERR_INVALIDPARAMS);
+        hr_is(IDirect3DDevice7_Load(dev, b, NULL, (IDirectDrawSurface7 *)dd, NULL, 0), DDERR_INVALIDPARAMS);
+        hr_is(IDirect3DDevice7_Load(dev, b, NULL, a, NULL, 0), D3D_OK);   /* a's top level is 16x16 */
+        /* colour keys (test_ck_operation): the source's is copied; none in the source deletes the destination's */
+        DDCOLORKEY ck = { 0xdeadbeef, 0xdeadbeef };
+        hr_is(IDirectDrawSurface7_GetColorKey(b, DDCKEY_SRCBLT, &ck), DDERR_NOCOLORKEY);
+        ck.dwColorSpaceLowValue = ck.dwColorSpaceHighValue = 0xff00;
+        hr_is(IDirectDrawSurface7_SetColorKey(a, DDCKEY_SRCBLT, &ck), DD_OK);
+        ck.dwColorSpaceLowValue = ck.dwColorSpaceHighValue = 0xff;
+        hr_is(IDirectDrawSurface7_SetColorKey(b, DDCKEY_SRCBLT, &ck), DD_OK);
+        hr_is(IDirect3DDevice7_Load(dev, b, NULL, a, NULL, 0), D3D_OK);
+        hr_is(IDirectDrawSurface7_GetColorKey(b, DDCKEY_SRCBLT, &ck), DD_OK);
+        ok(ck.dwColorSpaceLowValue == 0xff00 && ck.dwColorSpaceHighValue == 0xff00, "loaded key %#lx-%#lx", ck.dwColorSpaceLowValue, ck.dwColorSpaceHighValue);
+        hr_is(IDirectDrawSurface7_SetColorKey(a, DDCKEY_SRCBLT, NULL), DD_OK);
+        hr_is(IDirect3DDevice7_Load(dev, b, NULL, a, NULL, 0), D3D_OK);
+        hr_is(IDirectDrawSurface7_GetColorKey(b, DDCKEY_SRCBLT, &ck), DDERR_NOCOLORKEY);
+    }
+    if (a) IDirectDrawSurface7_Release(a);
+    if (b) IDirectDrawSurface7_Release(b);
+    /* palettes: a destination without one stays without; one with a palette gets the source's colours */
+    a = mktex(dd, DDSCAPS_TEXTURE, 16, 16, 0, 8); b = mktex(dd, DDSCAPS_TEXTURE, 16, 16, 0, 8);
+    PALETTEENTRY e[256] = { 0 };
+    IDirectDrawPalette *ps = NULL, *pd = NULL, *got = NULL;
+    e[0].peBlue = 1; hr_is(IDirectDraw7_CreatePalette(dd, DDPCAPS_8BIT | DDPCAPS_ALLOW256, e, &ps, NULL), DD_OK);
+    e[0].peBlue = 3; hr_is(IDirectDraw7_CreatePalette(dd, DDPCAPS_8BIT | DDPCAPS_ALLOW256, e, &pd, NULL), DD_OK);
+    if (a && b && ps && pd) {
+        hr_is(IDirectDrawSurface7_SetPalette(a, ps), DD_OK);
+        hr_is(IDirect3DDevice7_Load(dev, b, NULL, a, NULL, 0), D3D_OK);
+        hr_is(IDirectDrawSurface7_GetPalette(b, &got), DDERR_NOPALETTEATTACHED);
+        hr_is(IDirectDrawSurface7_SetPalette(b, pd), DD_OK);
+        hr_is(IDirect3DDevice7_Load(dev, b, NULL, a, NULL, 0), D3D_OK);
+        hr_is(IDirectDrawSurface7_GetPalette(b, &got), DD_OK);
+        ok(got == pd, "dst palette %p, want its own %p", (void *)got, (void *)pd);
+        memset(e, 0, sizeof e);
+        if (got) { hr_is(IDirectDrawPalette_GetEntries(got, 0, 0, 256, e), DD_OK); IDirectDrawPalette_Release(got); }
+        ok(e[0].peBlue == 1, "dst palette colour %u, want the source's 1", e[0].peBlue);
+        /* a 32-bit source into an 8-bit destination: different formats */
+        IDirectDrawSurface7 *c = mktex(dd, DDSCAPS_TEXTURE, 16, 16, 0, 32);
+        if (c) { hr_is(IDirect3DDevice7_Load(dev, b, NULL, c, NULL, 0), DDERR_INVALIDPARAMS); IDirectDrawSurface7_Release(c); }
+    }
+    if (ps) IDirectDrawPalette_Release(ps);
+    if (pd) IDirectDrawPalette_Release(pd);
+    if (a) IDirectDrawSurface7_Release(a);
+    if (b) IDirectDrawSurface7_Release(b);
+}
+/* IDirect3DTexture2::Load (d3d.c, ddraw2.c): every level of a same-size texture; a source palette needs one in the
+ * destination; the source colour key is copied, the destination keeps its own when the source has none */
+static void test_texture_load(IDirectDraw7 *dd)
+{
+    IDirectDrawSurface7 *a = mktex(dd, DDSCAPS_TEXTURE | DDSCAPS_COMPLEX | DDSCAPS_MIPMAP, 16, 16, 0, 32);
+    IDirectDrawSurface7 *b = mktex(dd, DDSCAPS_TEXTURE | DDSCAPS_COMPLEX | DDSCAPS_MIPMAP, 16, 16, 0, 32);
+    IDirect3DTexture2 *ta = NULL, *tb = NULL;
+    if (!a || !b) goto done;
+    hr_is(IDirectDrawSurface7_QueryInterface(a, &IID_IDirect3DTexture2, (void **)&ta), E_NOINTERFACE);   /* not for the program */
+    ok(ta == NULL, "texture out not cleared");
+    hr_is(wrap_qi((IUnknown *)a, &IID_IDirect3DTexture2, (void **)&ta), S_OK);
+    hr_is(wrap_qi((IUnknown *)b, &IID_IDirect3DTexture2, (void **)&tb), S_OK);
+    if (!ta || !tb) goto done;
+    IDirectDrawSurface7 *back = NULL;
+    hr_is(IDirect3DTexture2_QueryInterface(ta, &IID_IDirectDrawSurface7, (void **)&back), S_OK);
+    ok(back == a, "texture's surface %p, want %p", (void *)back, (void *)a);
+    if (back) IDirectDrawSurface7_Release(back);
+    ok(refs((IUnknown *)a) == 2, "texture refs count on the surface: %lu", refs((IUnknown *)a));
+    pattern(a, 0); pattern(b, 1);
+    hr_is(IDirect3DTexture2_Load(ta, ta), D3D_OK);
+    hr_is(IDirect3DTexture2_Load(tb, ta), D3D_OK);
+    RECT r = { 0, 0, 16, 16 }; POINT p = { 0, 0 };
+    IDirectDrawSurface7 *s = b;
+    IDirectDrawSurface7_AddRef(s);
+    for (DWORD k = 0; s; k++) {
+        unsigned diff = loaded_diff(s, k, &r, &p);
+        ok(!diff, "texture Load level %lu: %u pixels differ", k, diff);
+        s = next_level(s);
+        r.right = (r.right + 1) / 2; r.bottom = (r.bottom + 1) / 2;
+    }
+    DDCOLORKEY ck = { 0xff, 0xff };
+    hr_is(IDirectDrawSurface7_SetColorKey(b, DDCKEY_SRCBLT, &ck), DD_OK);
+    hr_is(IDirect3DTexture2_Load(tb, ta), D3D_OK);
+    hr_is(IDirectDrawSurface7_GetColorKey(b, DDCKEY_SRCBLT, &ck), DD_OK);   /* kept: unlike IDirect3DDevice7::Load */
+    ok(ck.dwColorSpaceLowValue == 0xff, "dst key %#lx", ck.dwColorSpaceLowValue);
+    ck.dwColorSpaceLowValue = ck.dwColorSpaceHighValue = 0xff00;
+    hr_is(IDirectDrawSurface7_SetColorKey(a, DDCKEY_SRCBLT, &ck), DD_OK);
+    hr_is(IDirect3DTexture2_Load(tb, ta), D3D_OK);
+    hr_is(IDirectDrawSurface7_GetColorKey(b, DDCKEY_SRCBLT, &ck), DD_OK);
+    ok(ck.dwColorSpaceLowValue == 0xff00, "loaded key %#lx", ck.dwColorSpaceLowValue);
+done:
+    if (ta) IDirect3DTexture2_Release(ta);
+    if (tb) IDirect3DTexture2_Release(tb);
+    if (a) IDirectDrawSurface7_Release(a);
+    if (b) IDirectDrawSurface7_Release(b);
+    /* IDirect3DTexture (version 1) on 8-bit textures: a source palette needs one in the destination */
+    a = mktex(dd, DDSCAPS_TEXTURE, 16, 16, 0, 8); b = mktex(dd, DDSCAPS_TEXTURE, 16, 16, 0, 8);
+    IDirect3DTexture *t1a = NULL, *t1b = NULL;
+    PALETTEENTRY e[256] = { 0 };
+    IDirectDrawPalette *ps = NULL, *pd = NULL, *got = NULL;
+    if (a && b) {
+        hr_is(wrap_qi((IUnknown *)a, &IID_IDirect3DTexture, (void **)&t1a), S_OK);
+        hr_is(wrap_qi((IUnknown *)b, &IID_IDirect3DTexture, (void **)&t1b), S_OK);
+    }
+    if (t1a && t1b) {
+        hr_is(IDirect3DTexture_Load(t1b, t1a), D3D_OK);
+        for (int i = 0; i < 256; i++) e[i].peRed = (BYTE)i;
+        hr_is(IDirectDraw7_CreatePalette(dd, DDPCAPS_8BIT | DDPCAPS_ALLOW256, e, &ps, NULL), DD_OK);
+        for (int i = 0; i < 256; i++) e[i].peRed = (BYTE)(255 - i);
+        hr_is(IDirectDraw7_CreatePalette(dd, DDPCAPS_8BIT | DDPCAPS_ALLOW256, e, &pd, NULL), DD_OK);
+        hr_is(IDirectDrawSurface7_SetPalette(a, ps), DD_OK);
+        hr_is(IDirect3DTexture_Load(t1b, t1a), DDERR_NOPALETTEATTACHED);
+        hr_is(IDirectDrawSurface7_SetPalette(a, NULL), DD_OK);
+        hr_is(IDirectDrawSurface7_SetPalette(b, pd), DD_OK);
+        hr_is(IDirect3DTexture_Load(t1b, t1a), D3D_OK);   /* no source palette: the destination's stays as it was */
+        hr_is(IDirectDrawSurface7_GetPalette(b, &got), DD_OK);
+        if (got) { hr_is(IDirectDrawPalette_GetEntries(got, 0, 0, 256, e), DD_OK); IDirectDrawPalette_Release(got); }
+        ok(e[1].peRed == 254, "dst palette changed without a source palette: %u", e[1].peRed);
+        hr_is(IDirectDrawSurface7_SetPalette(a, ps), DD_OK);
+        hr_is(IDirect3DTexture_Load(t1b, t1a), D3D_OK);
+        hr_is(IDirectDrawSurface7_GetPalette(b, &got), DD_OK);
+        if (got) { hr_is(IDirectDrawPalette_GetEntries(got, 0, 0, 256, e), DD_OK); IDirectDrawPalette_Release(got); }
+        ok(e[1].peRed == 1, "dst palette after Load: %u, want the source's", e[1].peRed);
+    }
+    if (t1a) IDirect3DTexture_Release(t1a);
+    if (t1b) IDirect3DTexture_Release(t1b);
+    if (ps) IDirectDrawPalette_Release(ps);
+    if (pd) IDirectDrawPalette_Release(pd);
+    if (a) IDirectDrawSurface7_Release(a);
+    if (b) IDirectDrawSurface7_Release(b);
+}
+/* another native ddraw.dll wrapper (not d7vk: no ProductName "DXVK"): no shells, as for the program (review 150 F3) */
+static int test_other_wrapper(void)
+{
+    wrap_qi = (wrapqi_fn)GetProcAddress(GetModuleHandleA("ddraw.dll"), "WrapQI");
+    ok(wrap_qi != NULL, "ddraw.dll is not ddwrap_other (run from ddwrap_other/)");
+    IDirectDraw7 *dd = NULL;
+    hr_is(DirectDrawCreateEx(NULL, (void **)&dd, &IID_IDirectDraw7, NULL), DD_OK);
+    if (wrap_qi && dd) {
+        IUnknown *u = (IUnknown *)0x1;
+        hr_is(wrap_qi((IUnknown *)dd, &IID_IDirect3D7, (void **)&u), E_NOINTERFACE);
+        ok(u == NULL, "out not cleared");
+        IDirectDraw4 *dd4 = NULL;
+        hr_is(IDirectDraw7_QueryInterface(dd, &IID_IDirectDraw4, (void **)&dd4), S_OK);
+        if (dd4) { hr_is(wrap_qi((IUnknown *)dd4, &IID_IDirect3D3, (void **)&u), E_NOINTERFACE); IDirectDraw4_Release(dd4); }
+        hr_is(IDirectDraw7_SetCooperativeLevel(dd, NULL, DDSCL_NORMAL), DD_OK);
+        IDirectDrawSurface7 *t = mktex(dd, DDSCAPS_TEXTURE, 16, 16, 0, 32);
+        if (t) { hr_is(wrap_qi((IUnknown *)t, &IID_IDirect3DTexture2, (void **)&u), E_NOINTERFACE); IDirectDrawSurface7_Release(t); }
+    }
+    if (dd) IDirectDraw7_Release(dd);
+    if (failures) { printf("%d failures\n", failures); return 1; }
+    printf("DDRAW OTHER WRAPPER OK\n");
+    return 0;
+}
+static int test_shells(void)
+{
+    wrap_qi = (wrapqi_fn)GetProcAddress(GetModuleHandleA("ddraw.dll"), "WrapQI");
+    ok(wrap_qi != NULL, "ddraw.dll is not ddwrap (run from ddwrap/)");
+    IDirectDraw7 *dd = NULL;
+    hr_is(DirectDrawCreateEx(NULL, (void **)&dd, &IID_IDirectDraw7, NULL), DD_OK);
+    if (!wrap_qi || !dd) goto out;
+    HWND w = make_window(WS_OVERLAPPEDWINDOW, 320, 240);
+    hr_is(IDirectDraw7_SetCooperativeLevel(dd, w, DDSCL_NORMAL), DD_OK);
+    IDirect3D7 *d3d = (IDirect3D7 *)0x1;
+    hr_is(IDirectDraw7_QueryInterface(dd, &IID_IDirect3D7, (void **)&d3d), E_NOINTERFACE);   /* the program itself */
+    ok(d3d == NULL, "out not cleared");
+    hr_is(wrap_qi((IUnknown *)dd, &IID_IDirect3D7, (void **)&d3d), S_OK);
+    IDirect3D3 *d3d3 = NULL;
+    IDirectDraw4 *dd4 = NULL;
+    hr_is(IDirectDraw7_QueryInterface(dd, &IID_IDirectDraw4, (void **)&dd4), S_OK);
+    if (dd4) { hr_is(wrap_qi((IUnknown *)dd4, &IID_IDirect3D3, (void **)&d3d3), S_OK); IDirectDraw4_Release(dd4); }
+    if (d3d3) { hr_is(IDirect3D3_EvictManagedTextures(d3d3), D3D_OK); IDirect3D3_Release(d3d3); }
+    if (d3d) {
+        ULONG base = refs((IUnknown *)dd);
+        IDirectDraw7 *back = NULL;
+        hr_is(IDirect3D7_QueryInterface(d3d, &IID_IDirectDraw7, (void **)&back), S_OK);
+        ok(back == dd, "IDirect3D7's IDirectDraw7 %p, want %p", (void *)back, (void *)dd);
+        if (back) IDirectDraw7_Release(back);
+        hr_is(IDirect3D7_EvictManagedTextures(d3d), D3D_OK);
+        IDirectDrawSurface7 *rt = mk7(dd, 0, DDSCAPS_OFFSCREENPLAIN | DDSCAPS_3DDEVICE | DDSCAPS_SYSTEMMEMORY, 64, 64, 0, DD_OK);
+        IDirectDrawSurface7 *plain = mk7(dd, 0, DDSCAPS_OFFSCREENPLAIN | DDSCAPS_SYSTEMMEMORY, 64, 64, 0, DD_OK);
+        IDirect3DDevice7 *dev = (IDirect3DDevice7 *)0x1;
+        hr_is(IDirect3D7_CreateDevice(d3d, &IID_IDirect3DHALDevice, rt, NULL), DDERR_INVALIDPARAMS);
+        hr_is(IDirect3D7_CreateDevice(d3d, &IID_IDirect3D7, rt, &dev), DDERR_INVALIDPARAMS);   /* not a device type */
+        ok(dev == NULL, "device out not cleared");
+        hr_is(IDirect3D7_CreateDevice(d3d, &IID_IDirect3DHALDevice, NULL, &dev), DDERR_INVALIDPARAMS);
+        hr_is(IDirect3D7_CreateDevice(d3d, &IID_IDirect3DHALDevice, plain, &dev), DDERR_INVALIDCAPS);   /* no DDSCAPS_3DDEVICE */
+        hr_is(IDirect3D7_CreateDevice(d3d, &IID_IDirect3DTnLHalDevice, rt, &dev), D3D_OK);
+        if (dev && dev != (IDirect3DDevice7 *)0x1) {
+            ok(refs((IUnknown *)dd) == base + 1, "the device holds the DirectDraw object: %lu, want %lu", refs((IUnknown *)dd), base + 1);
+            IDirect3D7 *d2 = NULL; IDirectDrawSurface7 *t = NULL;
+            hr_is(IDirect3DDevice7_GetDirect3D(dev, &d2), D3D_OK);
+            ok(d2 == d3d, "device's IDirect3D7 %p, want %p", (void *)d2, (void *)d3d);
+            if (d2) IDirect3D7_Release(d2);
+            hr_is(IDirect3DDevice7_GetRenderTarget(dev, &t), D3D_OK);
+            ok(t == rt, "render target %p, want %p", (void *)t, (void *)rt);
+            if (t) IDirectDrawSurface7_Release(t);
+            hr_is(IDirect3DDevice7_BeginScene(dev), DDERR_UNSUPPORTED);   /* d7vk draws itself */
+            test_device_load(dd, dev);
+            ok(IDirect3DDevice7_Release(dev) == 0, "device refs left");
+            ok(refs((IUnknown *)dd) == base, "DirectDraw refs after the device: %lu, want %lu", refs((IUnknown *)dd), base);
+        }
+        test_texture_load(dd);
+        if (rt) IDirectDrawSurface7_Release(rt);
+        if (plain) IDirectDrawSurface7_Release(plain);
+        IDirect3D7_Release(d3d);
+    }
+    IDirectDraw7_Release(dd);
+    DestroyWindow(w);
+out:
+    if (failures) { printf("%d failures\n", failures); return 1; }
+    printf("DDRAW SHELLS OK\n");
+    return 0;
+}
+
+/* ------------------------------------------------------------------ draw (tests/d7vk.sh, review 150's probe)
+ * A real Direct3D 7 frame through d7vk: an offscreen 3D render target with a z-buffer of <z> bits attached, Clear to
+ * blue, a red triangle at z 0.5, then a green one at z 0.9 that the z-test rejects, read back with Lock; presented
+ * with a Blt to the primary. Without d7vk (no Vulkan device: the builtin) it says so and checks nothing. */
+static DWORD draw_z;
+static HRESULT CALLBACK draw_zfmt(DDPIXELFORMAT *pf, void *ctx)
+{
+    if (pf->dwZBufferBitDepth == draw_z && !((DDPIXELFORMAT *)ctx)->dwSize) *(DDPIXELFORMAT *)ctx = *pf;
+    return D3DENUMRET_OK;
+}
+static DWORD draw_px(IDirectDrawSurface7 *s, int x, int y)
+{
+    DDSURFACEDESC2 d = { sizeof d };
+    DWORD v = 0xDEADBEEF;
+    if (IDirectDrawSurface7_Lock(s, NULL, &d, DDLOCK_WAIT | DDLOCK_READONLY, NULL)) return v;
+    if (d.ddpfPixelFormat.dwRGBBitCount == 32) v = *(DWORD *)((BYTE *)d.lpSurface + y * d.lPitch + x * 4);
+    IDirectDrawSurface7_Unlock(s, NULL);
+    return v;
+}
+static int test_draw(DWORD z)
+{
+    char path[MAX_PATH] = "";
+    GetModuleFileNameA(GetModuleHandleA("ddraw.dll"), path, sizeof path);
+    for (char *c = path; *c; c++) *c = (char)tolower((unsigned char)*c);
+    if (!strstr(path, "d7vk")) { printf("ddraw.dll is %s, not d7vk\nDDRAW DRAW NO D7VK\n", path); return 0; }
+    draw_z = z;
+    IDirectDraw7 *dd = NULL;
+    hr_is(DirectDrawCreateEx(NULL, (void **)&dd, &IID_IDirectDraw7, NULL), DD_OK);
+    if (!dd) return 1;
+    HWND w = make_window(WS_OVERLAPPEDWINDOW, 256, 256);
+    /* as a game (and the review's probe): the window's first messages are handled before Direct3D presents to it.
+     * Without this the device creation sometimes stalled after vkCreateWin32SurfaceKHR (open, review 150) */
+    for (int i = 0; i < 20; i++) { pump(); Sleep(10); }
+    hr_is(IDirectDraw7_SetCooperativeLevel(dd, w, DDSCL_NORMAL), DD_OK);
+    DDSURFACEDESC2 sd = { sizeof sd };
+    sd.dwFlags = DDSD_CAPS; sd.ddsCaps.dwCaps = DDSCAPS_PRIMARYSURFACE;
+    IDirectDrawSurface7 *prim = NULL, *rt = NULL, *zs = NULL;
+    hr_is(IDirectDraw7_CreateSurface(dd, &sd, &prim, NULL), DD_OK);
+    IDirectDrawClipper *clip = NULL;
+    hr_is(IDirectDraw7_CreateClipper(dd, 0, &clip, NULL), DD_OK);
+    if (clip && prim) { IDirectDrawClipper_SetHWnd(clip, 0, w); IDirectDrawSurface7_SetClipper(prim, clip); }
+    rt = mk7(dd, 0, DDSCAPS_OFFSCREENPLAIN | DDSCAPS_3DDEVICE | DDSCAPS_VIDEOMEMORY, 128, 128, 0, DD_OK);
+    IDirect3D7 *d3d = NULL;
+    hr_is(IDirectDraw7_QueryInterface(dd, &IID_IDirect3D7, (void **)&d3d), S_OK);
+    IDirect3DDevice7 *dev = NULL;
+    if (rt && d3d) {
+        DDPIXELFORMAT zpf = { 0 };
+        hr_is(IDirect3D7_EnumZBufferFormats(d3d, &IID_IDirect3DHALDevice, draw_zfmt, &zpf), D3D_OK);
+        ok(zpf.dwSize != 0, "no %lu-bit z format enumerated", z);
+        if (zpf.dwSize) {
+            memset(&sd, 0, sizeof sd); sd.dwSize = sizeof sd; sd.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
+            sd.dwWidth = sd.dwHeight = 128; sd.ddsCaps.dwCaps = DDSCAPS_ZBUFFER | DDSCAPS_VIDEOMEMORY; sd.ddpfPixelFormat = zpf;
+            hr_is(IDirectDraw7_CreateSurface(dd, &sd, &zs, NULL), DD_OK);
+            if (zs) hr_is(IDirectDrawSurface7_AddAttachedSurface(rt, zs), DD_OK);
+        }
+        hr_is(IDirect3D7_CreateDevice(d3d, &IID_IDirect3DHALDevice, rt, &dev), D3D_OK);
+    }
+    if (dev && zs) {
+        D3DVIEWPORT7 vp = { 0, 0, 128, 128, 0.0f, 1.0f };
+        hr_is(IDirect3DDevice7_SetViewport(dev, &vp), D3D_OK);
+        hr_is(IDirect3DDevice7_Clear(dev, 0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFF0000FF, 1.0f, 0), D3D_OK);
+        IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_LIGHTING, FALSE);
+        IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_CULLMODE, D3DCULL_NONE);
+        IDirect3DDevice7_SetRenderState(dev, D3DRENDERSTATE_ZENABLE, D3DZB_TRUE);
+        struct { float x, y, z, rhw; DWORD c; } red[3] = { { 64, 8, 0.5f, 1, 0xFFFF0000 }, { 120, 120, 0.5f, 1, 0xFFFF0000 }, { 8, 120, 0.5f, 1, 0xFFFF0000 } },
+            green[3] = { { 64, 8, 0.9f, 1, 0xFF00FF00 }, { 120, 120, 0.9f, 1, 0xFF00FF00 }, { 8, 120, 0.9f, 1, 0xFF00FF00 } };
+        hr_is(IDirect3DDevice7_BeginScene(dev), D3D_OK);
+        hr_is(IDirect3DDevice7_DrawPrimitive(dev, D3DPT_TRIANGLELIST, D3DFVF_XYZRHW | D3DFVF_DIFFUSE, red, 3, 0), D3D_OK);
+        hr_is(IDirect3DDevice7_DrawPrimitive(dev, D3DPT_TRIANGLELIST, D3DFVF_XYZRHW | D3DFVF_DIFFUSE, green, 3, 0), D3D_OK);
+        hr_is(IDirect3DDevice7_EndScene(dev), D3D_OK);
+        DWORD c = draw_px(rt, 64, 90), k = draw_px(rt, 2, 2);
+        ok((c & 0xFFFFFF) == 0xFF0000, "z%lu: triangle pixel %#lx, want red (the z-test rejects green)", z, c);
+        ok((k & 0xFFFFFF) == 0x0000FF, "z%lu: cleared pixel %#lx, want blue", z, k);
+        if (prim) {
+            RECT r = { 0, 0, 128, 128 }; POINT o = { 0, 0 };
+            ClientToScreen(w, &o); OffsetRect(&r, o.x, o.y);
+            hr_is(IDirectDrawSurface7_Blt(prim, &r, rt, NULL, DDBLT_WAIT, NULL), DD_OK);
+        }
+    }
+    if (dev) IDirect3DDevice7_Release(dev);
+    if (zs) IDirectDrawSurface7_Release(zs);
+    if (d3d) IDirect3D7_Release(d3d);
+    if (rt) IDirectDrawSurface7_Release(rt);
+    if (clip) IDirectDrawClipper_Release(clip);
+    if (prim) IDirectDrawSurface7_Release(prim);
+    IDirectDraw7_Release(dd);
+    DestroyWindow(w);
+    if (failures) { printf("%d failures\n", failures); return 1; }
+    printf("DDRAW DRAW OK\n");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     DWORD hold = argc > 1 ? (DWORD)atoi(argv[1]) : 0;
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc > 1 && !strcmp(argv[1], "wrap")) return test_shells();
+    if (argc > 1 && !strcmp(argv[1], "wrapother")) return test_other_wrapper();
+    if (argc > 2 && !strcmp(argv[1], "draw")) return test_draw((DWORD)atoi(argv[2]));
+    if (argc > 1 && (!strcmp(argv[1], "d7vk") || !strcmp(argv[1], "builtin"))) return test_which(!strcmp(argv[1], "d7vk"));
     test_create();
     test_fullscreen(hold, argc > 2 && !strcmp(argv[2], "popup"));
     test_modes();
@@ -935,6 +1813,9 @@ int main(int argc, char **argv)
     test_window_thread();
     test_windowed();
     test_ddraw_underscore();
+    test_mipmaps();
+    test_zbuffers();
+    test_com();
     if (failures) { printf("%d failures\n", failures); return 1; }
     printf("DDRAW OK\n");
     return 0;

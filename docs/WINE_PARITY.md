@@ -167,6 +167,6 @@ between Proton's wined3d and its Wayland driver, and Titania composes GL/Vulkan 
 10. Loader: forwarded exports keep their target DLL loaded for good (a reference per resolution).
     (Out-of-process COM, `LocalServer32` with cross-process marshalling: done 2 Dec, `src/orpc.cpp`,
     `tests/comlocal.c`.)
-11. DirectDraw: 2D done (3 Dec, `src/ddraw.cpp`, `tests/ddraw.c`, GDI presentation). Part 2: d7vk upstream
-    already does D3D3/5/6/7 as a proxy on the underlying ddraw (our builtin); it needs mipmaps, z-buffers and
-    texture formats from us, and a d7vk to load (Titania does not bundle it; the local Proton installs have none).
+11. DirectDraw: 2D done (3 Dec, `src/ddraw.cpp`, `tests/ddraw.c`, GDI presentation). Part 2 (3 Dec): Titania
+    ships d7vk 2.4 (D3D3/5/6/7 as a proxy on our builtin, `tests/d7vk.sh`) and the builtin has mipmap chains and
+    z-buffers, plus the Direct3D shells d7vk needs from it (texture loads). Open: cube maps, per-interface reference counts.

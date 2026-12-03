@@ -298,7 +298,17 @@ $(BUILD)/tests/addrspace_laa.exe: tests/addrspace.c | $(BUILD)/tests
 $(BUILD)/tests/addrspace_gui.exe: tests/addrspace.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -mwindows -o $@ $<
 $(BUILD)/tests/dsound.exe: TEST_LIBS += -ldsound -lwinmm
-$(BUILD)/tests/ddraw.exe: TEST_LIBS += -lddraw
+$(BUILD)/tests/ddraw.exe: TEST_LIBS += -lddraw -lole32 -luuid
+# native ddraw.dlls wrapping the builtin (tests/ddraw.c "wrap"): ddwrap/ with d7vk's version resource gets the
+# Direct3D shells, ddwrap_other/ (another wrapper) does not
+$(BUILD)/tests/ddraw.exe: $(BUILD)/tests/ddwrap/ddraw.dll $(BUILD)/tests/ddwrap_other/ddraw.dll
+$(BUILD)/tests/ddwrap/ddraw.dll: tests/ddwrap_dll.c tests/ddwrap_dll.rc | $(BUILD)/tests
+	mkdir -p $(BUILD)/tests/ddwrap
+	$(WINDRES) -o $(BUILD)/tests/ddwrap/rc.o tests/ddwrap_dll.rc
+	$(MINGW) -O2 -shared -static -fno-optimize-sibling-calls -Wl,--kill-at -o $@ $< $(BUILD)/tests/ddwrap/rc.o
+$(BUILD)/tests/ddwrap_other/ddraw.dll: tests/ddwrap_dll.c | $(BUILD)/tests
+	mkdir -p $(BUILD)/tests/ddwrap_other
+	$(MINGW) -O2 -shared -static -fno-optimize-sibling-calls -Wl,--kill-at -o $@ $<
 $(BUILD)/tests/msacm.exe: TEST_LIBS += -lmsacm32
 $(BUILD)/tests/crypt32.exe: TEST_LIBS += -lncrypt
 $(BUILD)/tests/ncrypt.exe: TEST_LIBS += -lncrypt

@@ -601,6 +601,8 @@ elif [ -f $T/seh.exe ]; then run "seh (__try/__except/__finally, HW faults, dyna
 echo "== window manager & Vulkan (headless)"
 run "window (classes, messages, timers, SendMessage)" "WINDOW OK" env -u WAYLAND_DISPLAY ../titania window.exe
 run "ddraw (DirectDraw: modes, flip chains, Lock, Blt/BltFast with colour keys, stretch, mirror, 8-bit palettes, GetDC, clippers, lost surfaces, flip pacing; headless)" "DDRAW OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania ddraw.exe
+cp "$T/ddraw.exe" "$T/ddwrap/" && run "ddraw Direct3D shells (IDirect3D3/7, a device, IDirect3DTexture/2 and their Loads, only for a native ddraw.dll wrapping the builtin: d7vk)" "DDRAW SHELLS OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania ddwrap/ddraw.exe wrap
+cp "$T/ddraw.exe" "$T/ddwrap_other/" && run "ddraw: no Direct3D shells for another ddraw.dll wrapper (not d7vk)" "DDRAW OTHER WRAPPER OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania ddwrap_other/ddraw.exe wrapother
 run "wlhints (GetCursorPos/SetCursorPos/ClipCursor: clamping, WM_MOUSEMOVE, no raw input; WM_SETICON/WM_GETICON)" "WLHINTS OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe
 run "dpi (awareness contexts: process/thread/window, SetParent mixing, per-DPI metrics and frames, monitor DPI, points)" "DPI OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania dpi.exe
 run "dpi manifest <dpiAwareness> list (PerMonitorV2 wins over dpiAware; set before the program runs)" "DPI MANIFEST OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania dpi_pm.exe pm

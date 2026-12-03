@@ -34,6 +34,9 @@
 #include <time.h>
 #include <algorithm>
 #include <vector>
+#include <string>
+
+bool tt_pe_version_string(const char *unix_path, const char16_t *key, std::string &out);   /* version.cpp */
 
 namespace {
 
@@ -53,6 +56,7 @@ enum : HRESULT {
     DDERR_BLTFASTCANTCLIP = DDH(574), DDERR_NOTAOVERLAYSURFACE = DDH(580), DDERR_EXCLUSIVEMODEALREADYSET = DDH(581),
     DDERR_NOTFLIPPABLE = DDH(582), DDERR_CANTDUPLICATE = DDH(583), DDERR_NOTLOCKED = DDH(584), DDERR_CANTCREATEDC = DDH(585),
     DDERR_NODC = DDH(586), DDERR_NOTPALETTIZED = DDH(589), DDERR_INVALIDSURFACETYPE = DDH(592), DDERR_DCALREADYCREATED = DDH(620), DDERR_MOREDATA = DDH(690),
+    DDERR_NOTONMIPMAPSUBLEVEL = DDH(603),
     DDERR_NOTINITIALIZED = (HRESULT)0x800401F0,
 };
 enum : DWORD {
@@ -67,7 +71,7 @@ enum : DWORD {
     DDSCAPS_SYSTEMMEMORY = 0x800, DDSCAPS_TEXTURE = 0x1000, DDSCAPS_3DDEVICE = 0x2000, DDSCAPS_VIDEOMEMORY = 0x4000,
     DDSCAPS_VISIBLE = 0x8000, DDSCAPS_WRITEONLY = 0x10000, DDSCAPS_ZBUFFER = 0x20000, DDSCAPS_OWNDC = 0x40000,
     DDSCAPS_MIPMAP = 0x400000, DDSCAPS_LOCALVIDMEM = 0x10000000, DDSCAPS_NONLOCALVIDMEM = 0x20000000,
-    DDSCAPS2_TEXTUREMANAGE = 0x10, DDSCAPS2_D3DTEXTUREMANAGE = 0x20000,
+    DDSCAPS2_TEXTUREMANAGE = 0x10, DDSCAPS2_CUBEMAP = 0x200, DDSCAPS2_MIPMAPSUBLEVEL = 0x10000, DDSCAPS2_D3DTEXTUREMANAGE = 0x20000,
     DDPF_ALPHAPIXELS = 0x1, DDPF_ALPHA = 0x2, DDPF_FOURCC = 0x4, DDPF_PALETTEINDEXED8 = 0x20, DDPF_RGB = 0x40, DDPF_ZBUFFER = 0x400,
     DDPF_LUMINANCE = 0x20000, DDPF_BUMPLUMINANCE = 0x40000, DDPF_BUMPDUDV = 0x80000,
     DDBLT_ASYNC = 0x200, DDBLT_COLORFILL = 0x400, DDBLT_DDFX = 0x800, DDBLT_KEYDEST = 0x2000, DDBLT_KEYDESTOVERRIDE = 0x4000,
@@ -126,7 +130,7 @@ struct DDBLTFX {
     union { DWORD dwAlphaDestConst; void *p3; };
     DWORD dwAlphaSrcConstBitDepth;
     union { DWORD dwAlphaSrcConst; void *p4; };
-    union { DWORD dwFillColor; void *p5; };
+    union { DWORD dwFillColor; DWORD dwFillDepth; void *p5; };
     DDCOLORKEY ckDest, ckSrc;
 };
 static_assert(sizeof(DDBLTFX) == (TT_64 ? 128 : 100) && offsetof(DDBLTFX, dwFillColor) == (TT_64 ? 104 : 80));
@@ -165,6 +169,15 @@ TT_GUID(CLSID_DirectDraw, 0xD7B70EE0, 0x4340, 0x11CF, 0xB0, 0x63, 0x00, 0x20, 0x
 TT_GUID(CLSID_DirectDraw7, 0x3C305196, 0x50DB, 0x11D3, 0x9C, 0xFE, 0x00, 0xC0, 0x4F, 0xD9, 0x30, 0xC5);
 TT_GUID(CLSID_DirectDrawClipper, 0x593817A0, 0x7DB3, 0x11CF, 0xA2, 0xDE, 0x00, 0xAA, 0x00, 0xb9, 0x33, 0x56);
 TT_GUID(IID_IDirect3D7, 0xf5049e77, 0x4861, 0x11d2, 0xa4, 0x07, 0x00, 0xa0, 0xc9, 0x06, 0x29, 0xa8);
+TT_GUID(IID_IDirect3D3, 0xbb223240, 0xe72b, 0x11d0, 0xa9, 0xb4, 0x00, 0xaa, 0x00, 0xc0, 0x99, 0x3e);
+TT_GUID(IID_IDirect3DDevice7, 0xf5049e79, 0x4861, 0x11d2, 0xa4, 0x07, 0x00, 0xa0, 0xc9, 0x06, 0x29, 0xa8);
+TT_GUID(IID_IDirect3DTexture, 0x2cdcd9e0, 0x25a0, 0x11cf, 0xa3, 0x1a, 0x00, 0xaa, 0x00, 0xb9, 0x33, 0x56);
+TT_GUID(IID_IDirect3DTexture2, 0x93281502, 0x8cf8, 0x11d0, 0x89, 0xab, 0x00, 0xa0, 0xc9, 0x05, 0x41, 0x29);
+TT_GUID(IID_IDirect3DHALDevice, 0x84e63de0, 0x46aa, 0x11cf, 0x81, 0x6f, 0x00, 0x00, 0xc0, 0x20, 0x15, 0x6e);
+TT_GUID(IID_IDirect3DTnLHalDevice, 0xf5049e78, 0x4861, 0x11d2, 0xa4, 0x07, 0x00, 0xa0, 0xc9, 0x06, 0x29, 0xa8);
+TT_GUID(IID_IDirect3DRGBDevice, 0xa4665c60, 0x2673, 0x11cf, 0xa3, 0x1a, 0x00, 0xaa, 0x00, 0xb9, 0x33, 0x56);
+TT_GUID(IID_IDirect3DRefDevice, 0x50936643, 0x13e9, 0x11d1, 0x89, 0xaa, 0x00, 0xa0, 0xc9, 0x05, 0x41, 0x29);
+TT_GUID(IID_IDirect3DMMXDevice, 0x881949a1, 0xd6f3, 0x11d0, 0x89, 0xab, 0x00, 0xa0, 0xc9, 0x05, 0x41, 0x29);
 
 typedef HRESULT (WINAPI *ENUMMODES1)(void *desc, void *ctx);
 typedef HRESULT (WINAPI *ENUMSURF)(void *surf, void *desc, void *ctx);
@@ -289,6 +302,11 @@ bool fmt_from_pf(const DDPIXELFORMAT &p, Fmt *f)
     DWORD bpp = p.dwRGBBitCount;
     if (bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return false;
     f->bpp = (int)bpp;
+    if (p.dwFlags & DDPF_ZBUFFER) {   /* depth (+ stencil): 16, 24 or 32 bits, the depth mask inside them (0: all) */
+        if (bpp == 8 || (bpp < 32 && (p.dwGBitMask /* dwZBitMask */ >> bpp))) return false;
+        if (bpp == 24) f->bpp = 32;   /* X8D24: 4 bytes per pixel as on Windows (the format still says 24 bits) */
+        f->kind = K_RAW; return true;
+    }
     if (p.dwFlags & DDPF_PALETTEINDEXED8) { if (bpp != 8) return false; f->kind = K_PAL8; f->dib = true; return true; }
     if (p.dwFlags & DDPF_RGB) {
         f->kind = K_RGB;
@@ -530,6 +548,45 @@ int ver_index(int v) { return v == 7 ? 4 : v - 1; }
 
 struct PrivData { GUID tag; std::vector<uint8_t> data; tt::IUnknown *unk; };
 
+/* Direct3D shells for d7vk ("Direct3D shells" below). A: an argument a shell does not use (every argument of these
+ * interfaces is pointer-sized or 4 bytes, so the i386 stdcall cleanup is right) */
+using A = uintptr_t;
+bool from_wrapper(void *ret);
+struct ITex1 : tt::IUnknown {   /* IDirect3DTexture */
+    virtual HRESULT WINAPI Initialize(A, A) = 0;
+    virtual HRESULT WINAPI GetHandle(A, A) = 0;
+    virtual HRESULT WINAPI PaletteChanged(DWORD start, DWORD count) = 0;
+    virtual HRESULT WINAPI Load(void *src) = 0;
+    virtual HRESULT WINAPI Unload() = 0;
+};
+struct ITex2 : tt::IUnknown {   /* IDirect3DTexture2 */
+    virtual HRESULT WINAPI GetHandle(A, A) = 0;
+    virtual HRESULT WINAPI PaletteChanged(DWORD start, DWORD count) = 0;
+    virtual HRESULT WINAPI Load(void *src) = 0;
+};
+class Tex1Iface final : public ITex1 {
+public:
+    Surface *s = nullptr;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI Initialize(A, A) override { return DDERR_ALREADYINITIALIZED; }
+    HRESULT WINAPI GetHandle(A, A) override { return DDERR_UNSUPPORTED; }
+    HRESULT WINAPI PaletteChanged(DWORD, DWORD) override { return DD_OK; }
+    HRESULT WINAPI Load(void *src) override;
+    HRESULT WINAPI Unload() override { return DD_OK; }
+};
+class Tex2Iface final : public ITex2 {
+public:
+    Surface *s = nullptr;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetHandle(A, A) override { return DDERR_UNSUPPORTED; }
+    HRESULT WINAPI PaletteChanged(DWORD, DWORD) override { return DD_OK; }
+    HRESULT WINAPI Load(void *src) override;
+};
+
 struct Surface {
     SurfIface ifs[5];
     DirectDraw *dd;
@@ -539,7 +596,9 @@ struct Surface {
     Fmt fmt = {};
     Storage *st = nullptr;
     std::vector<Surface *> attached;        /* GetAttachedSurface/EnumAttachedSurfaces order */
-    std::vector<bool> attached_implicit;    /* part of the complex surface (not referenced separately) */
+    std::vector<int> attached_ver;          /* 0: part of the complex surface (back buffer, mip level; no reference of its
+                                             * own), else the interface version AddAttachedSurface came through (only
+                                             * that version's DeleteAttachedSurface detaches it, as Windows) */
     std::vector<Surface *> chain;           /* root of a flip chain: front, back buffers */
     Palette *pal = nullptr;
     Clipper *clip = nullptr;
@@ -548,9 +607,11 @@ struct Surface {
     RECT lock_rect = {};
     DWORD uniq = 1, priority = 0, lod = 0;
     std::vector<PrivData> priv;
-    Surface *attached_to = nullptr;         /* AddAttachedSurface's parent */
+    std::vector<Surface *> parents;         /* surfaces it is explicitly attached to (a z-buffer may have several) */
+    Tex1Iface tex1;                         /* IDirect3DTexture/2 for d7vk (references count on the surface) */
+    Tex2Iface tex2;
 };
-void *g_surf_vptr;
+void *g_surf_vptr, *g_tex1_vptr, *g_tex2_vptr;
 Surface *to_surface(void *p)
 {
     if (!p || !g_surf_vptr || *(void **)p != g_surf_vptr) return nullptr;
@@ -705,9 +766,59 @@ public:
     HRESULT WINAPI EvaluateMode(DWORD, DWORD *) override { return DDERR_UNSUPPORTED; }
 };
 
+struct ID3D3 : tt::IUnknown {   /* IDirect3D3 */
+    virtual HRESULT WINAPI EnumDevices(A, A) = 0;
+    virtual HRESULT WINAPI CreateLight(A, A) = 0;
+    virtual HRESULT WINAPI CreateMaterial(A, A) = 0;
+    virtual HRESULT WINAPI CreateViewport(A, A) = 0;
+    virtual HRESULT WINAPI FindDevice(A, A) = 0;
+    virtual HRESULT WINAPI CreateDevice(A, A, A, A) = 0;
+    virtual HRESULT WINAPI CreateVertexBuffer(A, A, A, A) = 0;
+    virtual HRESULT WINAPI EnumZBufferFormats(A, A, A) = 0;
+    virtual HRESULT WINAPI EvictManagedTextures() = 0;
+};
+struct ID3D7 : tt::IUnknown {   /* IDirect3D7 */
+    virtual HRESULT WINAPI EnumDevices(A, A) = 0;
+    virtual HRESULT WINAPI CreateDevice(const GUID &clsid, void *surface, void **out) = 0;
+    virtual HRESULT WINAPI CreateVertexBuffer(A, A, A) = 0;
+    virtual HRESULT WINAPI EnumZBufferFormats(A, A, A) = 0;
+    virtual HRESULT WINAPI EvictManagedTextures() = 0;
+};
+/* both share the DirectDraw object's reference count (as Windows' IDirect3D7 shares IDirectDraw7's) */
+class D3D3Iface final : public ID3D3 {
+public:
+    DirectDraw *d = nullptr;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI EnumDevices(A, A) override { return DDERR_UNSUPPORTED; }
+    HRESULT WINAPI CreateLight(A, A) override { return DDERR_UNSUPPORTED; }
+    HRESULT WINAPI CreateMaterial(A, A) override { return DDERR_UNSUPPORTED; }
+    HRESULT WINAPI CreateViewport(A, A) override { return DDERR_UNSUPPORTED; }
+    HRESULT WINAPI FindDevice(A, A) override { return DDERR_UNSUPPORTED; }
+    HRESULT WINAPI CreateDevice(A, A, A, A) override { return DDERR_UNSUPPORTED; }
+    HRESULT WINAPI CreateVertexBuffer(A, A, A, A) override { return DDERR_UNSUPPORTED; }
+    HRESULT WINAPI EnumZBufferFormats(A, A, A) override { return DDERR_UNSUPPORTED; }
+    HRESULT WINAPI EvictManagedTextures() override { return DD_OK; }   /* nothing is managed here */
+};
+class D3D7Iface final : public ID3D7 {
+public:
+    DirectDraw *d = nullptr;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI EnumDevices(A, A) override { return DDERR_UNSUPPORTED; }
+    HRESULT WINAPI CreateDevice(const GUID &clsid, void *surface, void **out) override;
+    HRESULT WINAPI CreateVertexBuffer(A, A, A) override { return DDERR_UNSUPPORTED; }
+    HRESULT WINAPI EnumZBufferFormats(A, A, A) override { return DDERR_UNSUPPORTED; }
+    HRESULT WINAPI EvictManagedTextures() override { return DD_OK; }
+};
+
 struct DirectDraw {
     DD1Iface i1;
     DD7Iface i2, i4, i7;
+    D3D3Iface d3d3;
+    D3D7Iface d3d7;
     LONG refs = 1;                  /* the application's references (all interfaces) */
     LONG internal = 1;              /* + objects that point here; the application's references count as one */
     bool initialized = true;
@@ -974,6 +1085,20 @@ void dd_last_release(DirectDraw *d)
 }
 
 void surface_destroy(Surface *s);
+/* root and the surfaces of its complex structure (back buffers, mipmap levels), root first */
+void complex_members(Surface *root, std::vector<Surface *> &all)
+{
+    all.assign(1, root);
+    for (size_t k = 0; k < all.size(); k++)
+        for (size_t i = 0; i < all[k]->attached.size(); i++)
+            if (!all[k]->attached_ver[i] && std::find(all.begin(), all.end(), all[k]->attached[i]) == all.end()) all.push_back(all[k]->attached[i]);
+}
+/* p's explicit attachment of c off p's list (no reference is released) */
+void detach_from(Surface *p, Surface *c)
+{
+    for (size_t i = 0; i < p->attached.size(); i++)
+        if (p->attached[i] == c && p->attached_ver[i]) { p->attached.erase(p->attached.begin() + (long)i); p->attached_ver.erase(p->attached_ver.begin() + (long)i); return; }
+}
 ULONG surf_addref(Surface *s) { return (ULONG)__atomic_add_fetch(&s->root->refs, 1, __ATOMIC_ACQ_REL); }
 ULONG surf_release(Surface *s)
 {
@@ -986,13 +1111,17 @@ void palette_release(Palette *p) { if (p) p->Release(); }
 void surface_free_one(Surface *s)
 {
     DirectDraw *d = s->dd;
+    std::vector<Surface *> explicit_children;
     for (size_t i = 0; i < s->attached.size(); i++)
-        if (!s->attached_implicit[i]) { s->attached[i]->attached_to = nullptr; surf_release(s->attached[i]); }
-    if (s->attached_to) {   /* an explicitly attached surface going away: off its parent's list */
-        Surface *p = s->attached_to;
-        for (size_t i = 0; i < p->attached.size(); i++)
-            if (p->attached[i] == s) { p->attached.erase(p->attached.begin() + (long)i); p->attached_implicit.erase(p->attached_implicit.begin() + (long)i); break; }
-    }
+        if (s->attached_ver[i]) {
+            Surface *c = s->attached[i];
+            c->parents.erase(std::remove(c->parents.begin(), c->parents.end(), s), c->parents.end());
+            explicit_children.push_back(c);
+        }
+    s->attached.clear(); s->attached_ver.clear();
+    for (Surface *c : explicit_children) surf_release(c);   /* may free c: s is no longer on its parents list */
+    for (Surface *p : s->parents) detach_from(p, s);        /* an explicitly attached surface going away */
+    s->parents.clear();
     palette_release(s->pal);
     if (s->clip) s->clip->Release();
     storage_release(s->st);
@@ -1005,13 +1134,12 @@ void surface_free_one(Surface *s)
 void surface_destroy(Surface *root)
 {
     std::vector<Surface *> all;
-    for (size_t i = 0; i < root->attached.size(); i++) if (root->attached_implicit[i]) all.push_back(root->attached[i]);
-    for (size_t k = 0; k < all.size(); k++)   /* the whole complex structure (back buffers, mipmap levels) */
-        for (size_t i = 0; i < all[k]->attached.size(); i++)
-            if (all[k]->attached_implicit[i] && all[k]->attached[i] != root && std::find(all.begin(), all.end(), all[k]->attached[i]) == all.end())
-                all.push_back(all[k]->attached[i]);
-    for (Surface *c : all) { c->attached.clear(); c->attached_implicit.clear(); }
-    for (Surface *c : all) surface_free_one(c);
+    complex_members(root, all);
+    /* the members' links to each other go first; their explicit attachments (z-buffers) stay to be released */
+    for (Surface *c : all)
+        for (size_t i = c->attached.size(); i-- > 0;)
+            if (!c->attached_ver[i]) { c->attached.erase(c->attached.begin() + (long)i); c->attached_ver.erase(c->attached_ver.begin() + (long)i); }
+    for (size_t i = all.size(); i-- > 1;) surface_free_one(all[i]);
     surface_free_one(root);
 }
 
@@ -1019,7 +1147,8 @@ Surface *surface_new(DirectDraw *d, int ver)
 {
     Surface *s = new Surface();
     for (int i = 0; i < 5; i++) { s->ifs[i].s = s; s->ifs[i].ver = VERS[i]; }
-    if (!g_surf_vptr) g_surf_vptr = *(void **)&s->ifs[0];
+    s->tex1.s = s; s->tex2.s = s;
+    if (!g_surf_vptr) { g_surf_vptr = *(void **)&s->ifs[0]; g_tex1_vptr = *(void **)&s->tex1; g_tex2_vptr = *(void **)&s->tex2; }
     s->dd = d; s->root = s;
     (void)ver;
     dd_internal_addref(d);
@@ -1077,7 +1206,15 @@ HRESULT create_surface(DirectDraw *d, int ver, DDSD2 *in, void **out, void *oute
         if (backs > 16) return DDERR_INVALIDPARAMS;
         if (primary && !(d->coop & DDSCL_EXCLUSIVE)) return DDERR_NOEXCLUSIVEMODE;
     } else if (backs) return DDERR_INVALIDCAPS;
-    if (caps & DDSCAPS_MIPMAP) return DDERR_UNSUPPORTED;   /* mipmapped textures: Direct3D's (part 2) */
+    /* mipmaps (Windows, Wine's ddraw tests): a texture only; DDSCAPS_COMPLEX makes the chain, without it there is one
+     * level and DDSD_MIPMAPCOUNT is refused; COMPLEX alone (no flip chain, mipmaps or cube map) is invalid */
+    const bool mip = caps & DDSCAPS_MIPMAP;
+    /* cube maps: not here (no faces), as on Windows without the driver cap: DDERR_INVALIDCAPS */
+    if (ver >= 4 && (req.caps.dwCaps2 & DDSCAPS2_CUBEMAP)) return DDERR_INVALIDCAPS;
+    if (mip && (!(caps & DDSCAPS_TEXTURE) || flip || primary)) return DDERR_INVALIDCAPS;
+    if ((caps & DDSCAPS_COMPLEX) && !flip && !mip && !primary) return DDERR_INVALIDCAPS;
+    if (mip && (req.dwFlags & DDSD_MIPMAPCOUNT) && !(caps & DDSCAPS_COMPLEX)) return DDERR_INVALIDCAPS;
+    if (mip && (req.dwFlags & DDSD_MIPMAPCOUNT) && !req.dwMipMapCount) return DDERR_INVALIDPARAMS;
     DWORD w, h;
     Fmt f;
     DDPIXELFORMAT pf;
@@ -1091,8 +1228,11 @@ HRESULT create_surface(DirectDraw *d, int ver, DDSD2 *in, void **out, void *oute
         if (!(req.dwFlags & DDSD_WIDTH) || !(req.dwFlags & DDSD_HEIGHT) || !req.dwWidth || !req.dwHeight) return DDERR_INVALIDPARAMS;
         w = req.dwWidth; h = req.dwHeight;
         if (w > 16384 || h > 16384) return DDERR_INVALIDPARAMS;
-        if (req.dwFlags & DDSD_PIXELFORMAT) pf = req.pf;
-        else if (caps & DDSCAPS_ZBUFFER) {
+        if (req.dwFlags & DDSD_PIXELFORMAT) {
+            pf = req.pf;
+            /* a z-buffer has a depth format, and a depth format is only for a z-buffer */
+            if (((caps & DDSCAPS_ZBUFFER) != 0) != ((pf.dwFlags & DDPF_ZBUFFER) != 0)) return DDERR_INVALIDPIXELFORMAT;
+        } else if (caps & DDSCAPS_ZBUFFER) {
             if (!(req.dwFlags & DDSD_ZBUFFERBITDEPTH)) return DDERR_INVALIDPARAMS;
             DWORD z = req.dwMipMapCount;   /* dwZBufferBitDepth */
             if (z != 16 && z != 24 && z != 32) return DDERR_INVALIDPARAMS;
@@ -1111,14 +1251,29 @@ HRESULT create_surface(DirectDraw *d, int ver, DDSD2 *in, void **out, void *oute
     if (primary) caps |= DDSCAPS_VISIBLE;
     if (f.kind == K_PAL8 && primary) caps |= DDSCAPS_PALETTE;
 
+    /* mipmap levels: down to 1x1 for IDirectDraw7, until the smaller side is 1 for older interfaces; at most as many
+     * as halving the larger side to 1 gives */
+    DWORD levels = 1;
+    if (mip && (caps & DDSCAPS_COMPLEX)) {
+        auto log2i = [](DWORD v) { DWORD l = 0; while (v >>= 1) l++; return l; };
+        DWORD most = log2i(std::max(w, h)) + 1;
+        levels = (req.dwFlags & DDSD_MIPMAPCOUNT) ? req.dwMipMapCount : ver == 7 ? most : log2i(std::min(w, h)) + 1;
+        if (levels > most) return DDERR_INVALIDPARAMS;
+    }
+
     std::vector<Surface *> made;
-    DWORD n = 1 + backs;
+    DWORD n = flip ? 1 + backs : levels;
     for (DWORD i = 0; i < n; i++) {
         Surface *s = surface_new(d, ver);
+        const DWORD lw = mip ? std::max(w >> i, 1u) : w, lh = mip ? std::max(h >> i, 1u) : h;
         s->desc.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PITCH | DDSD_PIXELFORMAT;
-        s->desc.dwWidth = w; s->desc.dwHeight = h;
+        s->desc.dwWidth = lw; s->desc.dwHeight = lh;
         s->desc.pf = pf;
         s->desc.caps = req.caps;
+        if (mip) {
+            s->desc.dwFlags |= DDSD_MIPMAPCOUNT; s->desc.dwMipMapCount = levels - i;
+            if (i) s->desc.caps.dwCaps2 |= DDSCAPS2_MIPMAPSUBLEVEL;
+        }
         DWORD c = caps;
         if (flip) {
             c |= DDSCAPS_FLIP | DDSCAPS_COMPLEX;
@@ -1134,10 +1289,10 @@ HRESULT create_surface(DirectDraw *d, int ver, DDSD2 *in, void **out, void *oute
         if ((req.dwFlags & DDSD_ZBUFFERBITDEPTH) && (caps & DDSCAPS_ZBUFFER)) { s->desc.dwFlags |= DDSD_ZBUFFERBITDEPTH; s->desc.dwMipMapCount = pf.dwRGBBitCount; }
         if (ver >= 4 && (req.dwFlags & 0x100000 /* DDSD_TEXTURESTAGE */)) { s->desc.dwFlags |= 0x100000; s->desc.dwTextureStage = req.dwTextureStage; }
         s->fmt = f;
-        s->st = storage_new(f, w, h);
+        s->st = storage_new(f, lw, lh);
         if (!s->st) {
             made.push_back(s);
-            for (Surface *m : made) { m->attached.clear(); m->attached_implicit.clear(); surface_free_one(m); }
+            for (Surface *m : made) { m->attached.clear(); m->attached_ver.clear(); surface_free_one(m); }
             return DDERR_OUTOFMEMORY;
         }
         made.push_back(s);
@@ -1148,9 +1303,13 @@ HRESULT create_surface(DirectDraw *d, int ver, DDSD2 *in, void **out, void *oute
         root->chain = made;
         for (DWORD i = 0; i < n; i++) {   /* each buffer has the next one attached; the last has the front */
             made[i]->attached.push_back(made[(i + 1) % n]);
-            made[i]->attached_implicit.push_back(true);
+            made[i]->attached_ver.push_back(0);
         }
-    }
+    } else
+        for (DWORD i = 0; i + 1 < n; i++) {   /* each mipmap level has the next smaller one attached */
+            made[i]->attached.push_back(made[i + 1]);
+            made[i]->attached_ver.push_back(0);
+        }
     if (primary) d->primary = root;
     *out = surf_iface(root, ver);
     return DD_OK;
@@ -1217,11 +1376,13 @@ void blit(Surface *dst, const RECT &dr, Surface *src, const RECT &sr, const RECT
         }
     }
 }
-void fill(Surface *dst, const RECT &r, DWORD value)
+/* keep: bits of each pixel the fill leaves alone (a depth fill keeps the stencil) */
+void fill(Surface *dst, const RECT &r, DWORD value, DWORD keep = 0)
 {
     const int B = fmt_bytes(dst->fmt);
     for (LONG y = r.top; y < r.bottom; y++) {
         uint8_t *row = dst->st->bits + (ptrdiff_t)y * dst->st->pitch + (size_t)r.left * B;
+        if (keep) { for (LONG x = r.left; x < r.right; x++, row += B) wr_px(row, B, (rd_px(row, B) & keep) | value); continue; }
         if (B == 1) { memset(row, (int)(value & 0xFF), (size_t)(r.right - r.left)); continue; }
         for (LONG x = r.left; x < r.right; x++, row += B) wr_px(row, B, value);
     }
@@ -1269,14 +1430,16 @@ HRESULT do_blt(Surface *dst, RECT *pdr, Surface *src, RECT *psr, DWORD flags, DD
         clips.push_back(dr);
     }
     if (rect_empty(dr)) return DD_OK;
-    DWORD op_flags = flags & (DDBLT_COLORFILL | DDBLT_DEPTHFILL | DDBLT_ROP);
-    if (op_flags & (op_flags - 1)) return DDERR_INVALIDPARAMS;   /* one operation */
+    const bool zbuf = dst->desc.caps.dwCaps & DDSCAPS_ZBUFFER;
     bool is_fill = false;
     DWORD fillv = 0;
-    if (flags & DDBLT_COLORFILL) { is_fill = true; fillv = fx->dwFillColor; }
-    else if (flags & DDBLT_DEPTHFILL) {
-        if (!(dst->desc.caps.dwCaps & DDSCAPS_ZBUFFER)) return DDERR_INVALIDPARAMS;
-        is_fill = true; fillv = fx->dwFillColor;
+    if (flags & (DDBLT_COLORFILL | DDBLT_DEPTHFILL)) {
+        /* Windows: no ROP and no source surface with a fill (its source rectangle is ignored); COLORFILL with
+         * DEPTHFILL is a colour fill; colour fills are for colour surfaces, depth fills for z-buffers */
+        if ((flags & DDBLT_ROP) || src) return DDERR_INVALIDPARAMS;
+        if (flags & DDBLT_COLORFILL) flags &= ~DDBLT_DEPTHFILL;
+        if (zbuf != ((flags & DDBLT_DEPTHFILL) != 0)) return DDERR_INVALIDPARAMS;
+        is_fill = true; fillv = (flags & DDBLT_DEPTHFILL) ? fx->dwFillDepth : fx->dwFillColor;
     } else if (flags & DDBLT_ROP) {
         switch (fx->dwROP) {
         case 0x00CC0020: break;                                           /* SRCCOPY */
@@ -1284,8 +1447,15 @@ HRESULT do_blt(Surface *dst, RECT *pdr, Surface *src, RECT *psr, DWORD flags, DD
         case 0x00FF0062: is_fill = true; fillv = 0xFFFFFFFF; break;       /* WHITENESS */
         default: return DDERR_NORASTEROPHW;
         }
+        if (is_fill && zbuf) flags |= DDBLT_DEPTHFILL;                   /* on a z-buffer: a depth fill */
     }
-    if (is_fill) {
+    if (is_fill && (flags & DDBLT_DEPTHFILL)) {
+        /* the depth bits only (dwZBitMask; a stencil keeps its value), the value right-aligned as Windows takes it */
+        DWORD zmask = dst->desc.pf.dwGBitMask & fmt_value_mask(dst->fmt);
+        if (!zmask) zmask = fmt_value_mask(dst->fmt);
+        fillv = (fillv << __builtin_ctz(zmask)) & zmask;
+        for (const RECT &c : clips) { RECT r = rect_and(c, dr); if (!rect_empty(r)) fill(dst, r, fillv, ~zmask & fmt_value_mask(dst->fmt)); }
+    } else if (is_fill) {
         if (dst->fmt.kind == K_PAL8 && (flags & DDBLT_ROP) && fillv) fillv = 0xFF;
         fillv &= fmt_value_mask(dst->fmt);
         for (const RECT &c : clips) { RECT r = rect_and(c, dr); if (!rect_empty(r)) fill(dst, r, fillv); }
@@ -1341,7 +1511,16 @@ HRESULT SurfIface::QueryInterface(const GUID &iid, void **out)
     else if (iid == IID_IDirectDrawSurface3) v = 3;
     else if (iid == IID_IDirectDrawSurface4) v = 4;
     else if (iid == IID_IDirectDrawSurface7) v = 7;
-    if (!v) return E_NOINTERFACE;   /* IDirect3DTexture*, IDirect3DDevice*, gamma/colour control: not here */
+    if (!v) {
+        /* IDirect3DTexture/2: the shells d7vk loads textures through (only for it); IDirect3DDevice*, gamma/colour
+         * control: not here */
+        if ((iid == IID_IDirect3DTexture || iid == IID_IDirect3DTexture2) && from_wrapper(__builtin_return_address(0))) {
+            surf_addref(s);
+            *out = iid == IID_IDirect3DTexture ? (void *)static_cast<ITex1 *>(&s->tex1) : (void *)static_cast<ITex2 *>(&s->tex2);
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
     *out = surf_iface(s, v);
     surf_addref(s);
     return S_OK;
@@ -1354,14 +1533,16 @@ HRESULT SurfIface::AddAttachedSurface(void *p)
     Guard g;
     Surface *a = to_surface(p);
     if (!a || a == s) return DDERR_INVALIDPARAMS;
-    if (a->root != a || a->attached_to || !a->root->chain.empty()) return DDERR_CANNOTATTACHSURFACE;
-    for (Surface *x : s->attached) if (x == a) return DDERR_SURFACEALREADYATTACHED;
-    /* what Windows allows: a z-buffer to a render target, or back buffers to a primary in a flip chain the
-     * application builds itself; z-buffers here (the only kind games use) */
+    /* attached through this interface version already: SURFACEALREADYATTACHED; through another one: CANNOTATTACH */
+    for (size_t i = 0; i < s->attached.size(); i++)
+        if (s->attached[i] == a) return s->attached_ver[i] == ver ? DDERR_SURFACEALREADYATTACHED : DDERR_CANNOTATTACHSURFACE;
+    if (a->root != a || !a->chain.empty()) return DDERR_CANNOTATTACHSURFACE;   /* part of a complex surface */
+    /* what Windows allows: a z-buffer of the same size to a render target (also to several), or back buffers to a
+     * primary in a flip chain the application builds itself; z-buffers here (the only kind games use) */
     if (!(a->desc.caps.dwCaps & DDSCAPS_ZBUFFER) || (s->desc.caps.dwCaps & DDSCAPS_ZBUFFER)) return DDERR_CANNOTATTACHSURFACE;
     if (a->desc.dwWidth != s->desc.dwWidth || a->desc.dwHeight != s->desc.dwHeight) return DDERR_CANNOTATTACHSURFACE;
-    s->attached.push_back(a); s->attached_implicit.push_back(false);
-    a->attached_to = s;
+    s->attached.push_back(a); s->attached_ver.push_back(ver);
+    a->parents.push_back(s);
     surf_addref(a);
     return DD_OK;
 }
@@ -1369,13 +1550,16 @@ HRESULT SurfIface::DeleteAttachedSurface(DWORD flags, void *p)
 {
     Guard g;
     if (flags) return DDERR_INVALIDPARAMS;
+    if (!p) return DDERR_CANNOTDETACHSURFACE;   /* NULL detaches nothing (Wine's answer, the testable reference) */
     Surface *a = to_surface(p);
+    if (!a) return DDERR_INVALIDPARAMS;   /* bug: an invalid pointer was taken for NULL and detached the first surface */
     for (size_t i = 0; i < s->attached.size(); i++) {
-        if (s->attached[i] != a && a) continue;
-        if (s->attached_implicit[i]) return DDERR_CANNOTDETACHSURFACE;
+        if (s->attached[i] != a) continue;
+        if (!s->attached_ver[i]) return DDERR_CANNOTDETACHSURFACE;   /* part of the complex surface */
+        if (s->attached_ver[i] != ver) return DDERR_SURFACENOTATTACHED;
         Surface *x = s->attached[i];
-        s->attached.erase(s->attached.begin() + (long)i); s->attached_implicit.erase(s->attached_implicit.begin() + (long)i);
-        x->attached_to = nullptr;
+        s->attached.erase(s->attached.begin() + (long)i); s->attached_ver.erase(s->attached_ver.begin() + (long)i);
+        x->parents.erase(std::find(x->parents.begin(), x->parents.end(), s));
         surf_release(x);
         return DD_OK;
     }
@@ -1561,6 +1745,7 @@ HRESULT SurfIface::SetColorKey(DWORD flags, DDCOLORKEY *key)
     DWORD f = which == DDCKEY_SRCBLT ? DDSD_CKSRCBLT : which == DDCKEY_DESTBLT ? DDSD_CKDESTBLT :
               which == DDCKEY_SRCOVERLAY ? DDSD_CKSRCOVERLAY : which == DDCKEY_DESTOVERLAY ? (DWORD)DDSD_CKDESTOVERLAY : 0u;
     if (!f) return DDERR_INVALIDPARAMS;
+    if (s->desc.caps.dwCaps2 & DDSCAPS2_MIPMAPSUBLEVEL) return DDERR_NOTONMIPMAPSUBLEVEL;   /* the top level's key is the texture's */
     if (f == DDSD_CKSRCOVERLAY || f == DDSD_CKDESTOVERLAY) return DDERR_NOTAOVERLAYSURFACE;
     if (!key) { s->desc.dwFlags &= ~f; return DD_OK; }
     DDCOLORKEY k = *key;
@@ -1601,7 +1786,8 @@ HRESULT SurfIface::GetPalette(void **out)
     if (!out) return DDERR_INVALIDPARAMS;
     Guard g;
     *out = nullptr;
-    Palette *p = s->pal ? s->pal : (s->root != s ? s->root->pal : nullptr);
+    /* a back buffer reports its chain's palette; a mipmap sublevel has none (Windows) */
+    Palette *p = s->pal ? s->pal : (s->root != s && !(s->desc.caps.dwCaps2 & DDSCAPS2_MIPMAPSUBLEVEL) ? s->root->pal : nullptr);
     if (!p) return DDERR_NOPALETTEATTACHED;
     p->AddRef();
     *out = static_cast<IPal *>(p);
@@ -1612,6 +1798,7 @@ HRESULT SurfIface::SetPalette(void *pp)
     Guard g;
     Palette *p = pp ? to_palette(pp) : nullptr;
     if (pp && !p) return DDERR_INVALIDPARAMS;
+    if (s->desc.caps.dwCaps2 & DDSCAPS2_MIPMAPSUBLEVEL) return DDERR_NOTONMIPMAPSUBLEVEL;   /* the top level's palette is the texture's */
     if (s->lost) return DDERR_SURFACELOST;
     if (p && s->fmt.kind != K_PAL8) return DDERR_NOTPALETTIZED;
     if (p) p->AddRef();
@@ -1647,8 +1834,9 @@ HRESULT SurfIface::Restore()
         current_mode(s->dd, &w, &h, &bpp);
         if (w != s->desc.dwWidth || h != s->desc.dwHeight || bpp != s->desc.pf.dwRGBBitCount) return (HRESULT)DDH(587) /* DDERR_WRONGMODE */;
     }
-    s->lost = false;
-    if (r->chain.size()) for (Surface *c : r->chain) c->lost = false;
+    std::vector<Surface *> all;   /* the whole complex surface: flip chain, mipmap levels */
+    complex_members(r, all);
+    for (Surface *c : all) c->lost = false;
     return DD_OK;
 }
 HRESULT SurfIface::Lock(RECT *pr, DDSD2 *d, DWORD flags, HANDLE ev)
@@ -1760,6 +1948,253 @@ HRESULT SurfIface::SetLOD(DWORD l) { Guard g; if (!managed(s)) return DDERR_INVA
 HRESULT SurfIface::GetLOD(DWORD *l) { if (!l) return DDERR_INVALIDPARAMS; Guard g; if (!managed(s)) return DDERR_INVALIDOBJECT; *l = s->lod; return DD_OK; }
 
 /* ------------------------------------------------------------------ palettes */
+
+/* ------------------------------------------------------------------ Direct3D shells (for d7vk)
+ *
+ * d7vk renders Direct3D 3-7 itself (on DXVK's d3d9), but as a proxy it asks the DirectDraw below it for IDirect3D3
+ * and IDirect3D7, a device (IDirect3D7::CreateDevice), IDirect3DTexture/2 on surfaces, and forwards texture loads
+ * (IDirect3DDevice7::Load, IDirect3DTexture(2)::Load) and EvictManagedTextures to them. These shells are exactly
+ * that: the loads are real (surface data, mipmap levels, palette, colour key, with Windows' rules), every other
+ * method answers DDERR_UNSUPPORTED. Anyone else gets E_NOINTERFACE for them (they would draw nothing): a program,
+ * and other native ddraw.dll wrappers (DDrawCompat-style fixes), which then see no Direct3D as on the builtin alone.
+ * d7vk: the calling module is a native ddraw.dll whose version resource says ProductName "DXVK" (d7vk's version.rc;
+ * d7vk identifies itself the same way), remembered per module. */
+bool from_wrapper(void *ret)
+{
+    tt_module *m = tt_find_module_by_addr(ret);
+    if (!m || m->builtin || strcmp(m->name, "ddraw.dll")) return false;
+    static uint8_t *known_base;   /* the last module asked about (under g_lock) and its answer */
+    static bool known_d7vk;
+    Guard g;
+    if (known_base != m->base) {
+        std::string product;
+        known_d7vk = tt_pe_version_string(m->unix_path, u"ProductName", product) && product == "DXVK";
+        known_base = m->base;
+    }
+    return known_d7vk;
+}
+Surface *mip_next(Surface *s)
+{
+    for (size_t i = 0; i < s->attached.size(); i++)
+        if (!s->attached_ver[i] && (s->attached[i]->desc.caps.dwCaps2 & DDSCAPS2_MIPMAPSUBLEVEL)) return s->attached[i];
+    return nullptr;
+}
+DWORD mip_count(Surface *s) { DWORD n = 0; for (; s; s = mip_next(s)) n++; return n; }
+bool same_format(Surface *a, Surface *b)
+{
+    return a->fmt.kind == b->fmt.kind && a->fmt.bpp == b->fmt.bpp && !memcmp(a->fmt.masks, b->fmt.masks, sizeof a->fmt.masks);
+}
+/* the next smaller level's coordinates (Windows: a point and the rectangle's start halve, its end rounds up) */
+void halve(RECT &r, POINT &p) { p.x /= 2; p.y /= 2; r.left /= 2; r.top /= 2; r.right = (r.right + 1) / 2; r.bottom = (r.bottom + 1) / 2; }
+/* r of src to p in dst, same format, inside both (checked by the caller); compressed: whole 4x4 blocks */
+void copy_rect(Surface *dst, POINT p, Surface *src, const RECT &r)
+{
+    LONG sx = r.left, sy = r.top, w = r.right - r.left, h = r.bottom - r.top, dx = p.x, dy = p.y;
+    size_t bpx;
+    if (src->fmt.kind == K_BLOCK) { bpx = src->fmt.bpp == 4 ? 8 : 16; sx /= 4; sy /= 4; dx /= 4; dy /= 4; w = (w + 3) / 4; h = (h + 3) / 4; }
+    else bpx = (size_t)fmt_bytes(src->fmt);
+    for (LONG y = 0; y < h; y++)
+        memmove(dst->st->bits + (size_t)(dy + y) * dst->st->pitch + (size_t)dx * bpx, src->st->bits + (size_t)(sy + y) * src->st->pitch + (size_t)sx * bpx,
+                (size_t)w * bpx);
+    dst->uniq++;
+}
+bool load_state_ok(Surface *a, HRESULT *hr)
+{
+    if (a->lost) { *hr = DDERR_SURFACELOST; return false; }
+    if (busy(a)) { *hr = DDERR_SURFACEBUSY; return false; }
+    return true;
+}
+void copy_palette(Surface *dst, Surface *src)
+{
+    memcpy(dst->pal->e, src->pal->e, sizeof dst->pal->e);
+    dst->pal->version = next_pal_version();
+}
+/* IDirect3DDevice7::Load: src_rect (default: all of src) to dst_point (default 0,0) in dst, every mipmap level of dst
+ * from the source level of the same size on (the rectangle and point scaled down to it); the palette's colours when
+ * dst has one; the source colour key, or none when src has none */
+HRESULT device_load(Surface *dst, const POINT *dpt, Surface *src, const RECT *srect)
+{
+    if (!dst || !src) return DDERR_INVALIDPARAMS;
+    if ((dst->desc.caps.dwCaps2 | src->desc.caps.dwCaps2) & DDSCAPS2_MIPMAPSUBLEVEL) return DDERR_INVALIDPARAMS;   /* top levels only */
+    HRESULT hr;
+    if (!load_state_ok(dst, &hr) || !load_state_ok(src, &hr)) return hr;
+    if (!same_format(dst, src)) return DDERR_INVALIDPARAMS;
+    RECT r = srect ? *srect : full_rect(src);
+    POINT p = dpt ? *dpt : POINT{ 0, 0 };
+    if (r.left < 0 || r.top < 0 || r.left >= r.right || r.top >= r.bottom || r.right > (LONG)src->desc.dwWidth || r.bottom > (LONG)src->desc.dwHeight)
+        return DDERR_INVALIDPARAMS;
+    Surface *s = src;
+    while (s && (s->desc.dwWidth != dst->desc.dwWidth || s->desc.dwHeight != dst->desc.dwHeight)) { s = mip_next(s); halve(r, p); }
+    if (!s || mip_count(s) < mip_count(dst)) return DDERR_INVALIDPARAMS;   /* no source level for every destination level */
+    if (p.x < 0 || p.y < 0 || p.x + (r.right - r.left) > (LONG)dst->desc.dwWidth || p.y + (r.bottom - r.top) > (LONG)dst->desc.dwHeight) return DDERR_INVALIDPARAMS;
+    for (Surface *d = dst; d && s; d = mip_next(d), s = mip_next(s), halve(r, p)) {
+        if (!load_state_ok(d, &hr) || !load_state_ok(s, &hr)) return hr;
+        RECT c = { r.left, r.top, std::min(r.right, (LONG)s->desc.dwWidth), std::min(r.bottom, (LONG)s->desc.dwHeight) };
+        c.right = std::min(c.right, c.left + (LONG)d->desc.dwWidth - p.x); c.bottom = std::min(c.bottom, c.top + (LONG)d->desc.dwHeight - p.y);
+        if (!rect_empty(c)) copy_rect(d, p, s, c);
+    }
+    if (dst->pal && src->pal) copy_palette(dst, src);
+    if (src->desc.dwFlags & DDSD_CKSRCBLT) { dst->desc.dwFlags |= DDSD_CKSRCBLT; dst->desc.ckSrcBlt = src->desc.ckSrcBlt; }
+    else dst->desc.dwFlags &= ~DDSD_CKSRCBLT;
+    return DD_OK;
+}
+/* IDirect3DTexture(2)::Load: all of src (every level) into dst; a palette in src needs one in dst; the source colour
+ * key when src has one (dst keeps its own otherwise) */
+HRESULT texture_load(Surface *dst, Surface *src)
+{
+    if (!src) return DDERR_INVALIDPARAMS;
+    if (src == dst) return DD_OK;
+    HRESULT hr;
+    if (!load_state_ok(dst, &hr) || !load_state_ok(src, &hr)) return hr;
+    if (src->pal && !dst->pal) return DDERR_NOPALETTEATTACHED;
+    if (!same_format(dst, src) || src->desc.dwWidth != dst->desc.dwWidth || src->desc.dwHeight != dst->desc.dwHeight) return DDERR_INVALIDPARAMS;
+    for (Surface *d = dst, *s = src; d && s && d->desc.dwWidth == s->desc.dwWidth && d->desc.dwHeight == s->desc.dwHeight; d = mip_next(d), s = mip_next(s)) {
+        if (!load_state_ok(d, &hr) || !load_state_ok(s, &hr)) return hr;
+        copy_rect(d, POINT{ 0, 0 }, s, full_rect(s));
+    }
+    if (dst->pal && src->pal) copy_palette(dst, src);
+    if (src->desc.dwFlags & DDSD_CKSRCBLT) { dst->desc.dwFlags |= DDSD_CKSRCBLT; dst->desc.ckSrcBlt = src->desc.ckSrcBlt; }
+    return DD_OK;
+}
+Surface *tex_surface(void *p)
+{
+    if (p && g_tex1_vptr && *(void **)p == g_tex1_vptr) return ((Tex1Iface *)p)->s;
+    if (p && g_tex2_vptr && *(void **)p == g_tex2_vptr) return ((Tex2Iface *)p)->s;
+    return nullptr;
+}
+HRESULT Tex1Iface::QueryInterface(const GUID &iid, void **out) { return s->ifs[0].QueryInterface(iid, out); }
+ULONG Tex1Iface::AddRef() { return surf_addref(s); }
+ULONG Tex1Iface::Release() { return surf_release(s); }
+HRESULT Tex1Iface::Load(void *src) { Guard g; return texture_load(s, tex_surface(src)); }
+HRESULT Tex2Iface::QueryInterface(const GUID &iid, void **out) { return s->ifs[0].QueryInterface(iid, out); }
+ULONG Tex2Iface::AddRef() { return surf_addref(s); }
+ULONG Tex2Iface::Release() { return surf_release(s); }
+HRESULT Tex2Iface::Load(void *src) { Guard g; return texture_load(s, tex_surface(src)); }
+
+/* the device IDirect3D7::CreateDevice gives: its own reference count, holding the DirectDraw object and the target */
+struct IDev7 : tt::IUnknown {
+    virtual HRESULT WINAPI GetCaps(A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI EnumTextureFormats(A, A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI BeginScene() { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI EndScene() { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI GetDirect3D(void **out) = 0;
+    virtual HRESULT WINAPI SetRenderTarget(A, A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI GetRenderTarget(void **out) = 0;
+    virtual HRESULT WINAPI Clear(A, A, A, A, A, A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI SetTransform(A, A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI GetTransform(A, A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI SetViewport(A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI MultiplyTransform(A, A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI GetViewport(A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI SetMaterial(A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI GetMaterial(A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI SetLight(A, A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI GetLight(A, A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI SetRenderState(A, A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI GetRenderState(A, A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI BeginStateBlock() { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI EndStateBlock(A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI PreLoad(A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI DrawPrimitive(A, A, A, A, A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI DrawIndexedPrimitive(A, A, A, A, A, A, A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI SetClipStatus(A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI GetClipStatus(A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI DrawPrimitiveStrided(A, A, A, A, A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI DrawIndexedPrimitiveStrided(A, A, A, A, A, A, A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI DrawPrimitiveVB(A, A, A, A, A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI DrawIndexedPrimitiveVB(A, A, A, A, A, A, A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI ComputeSphereVisibility(A, A, A, A, A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI GetTexture(A, A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI SetTexture(A, A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI GetTextureStageState(A, A, A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI SetTextureStageState(A, A, A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI ValidateDevice(A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI ApplyStateBlock(A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI CaptureStateBlock(A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI DeleteStateBlock(A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI CreateStateBlock(A, A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI Load(void *dst, POINT *dst_point, void *src, RECT *src_rect, DWORD flags) = 0;
+    virtual HRESULT WINAPI LightEnable(A, A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI GetLightEnable(A, A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI SetClipPlane(A, A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI GetClipPlane(A, A) { return DDERR_UNSUPPORTED; }
+    virtual HRESULT WINAPI GetInfo(A, A, A) { return DDERR_UNSUPPORTED; }
+};
+class Device7 final : public IDev7 {
+public:
+    LONG refs = 1;
+    DirectDraw *d;
+    Surface *target;
+    Device7(DirectDraw *dd, Surface *t) : d(dd), target(t) { d->i7.AddRef(); surf_addref(t); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (iid != IID_IUnknown && iid != IID_IDirect3DDevice7) return E_NOINTERFACE;
+        AddRef();
+        *out = static_cast<IDev7 *>(this);
+        return S_OK;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG n = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+        if (!n) { surf_release(target); d->i7.Release(); delete this; }
+        return (ULONG)(n < 0 ? 0 : n);
+    }
+    HRESULT WINAPI GetDirect3D(void **out) override
+    {
+        if (!out) return DDERR_INVALIDPARAMS;
+        d->d3d7.AddRef();
+        *out = static_cast<ID3D7 *>(&d->d3d7);
+        return DD_OK;
+    }
+    HRESULT WINAPI GetRenderTarget(void **out) override
+    {
+        if (!out) return DDERR_INVALIDPARAMS;
+        surf_addref(target);
+        *out = surf_iface(target, 7);
+        return DD_OK;
+    }
+    HRESULT WINAPI Load(void *dst, POINT *dst_point, void *src, RECT *src_rect, DWORD flags) override
+    {
+        if (flags) return DDERR_INVALIDPARAMS;   /* cube map faces: no cube maps here */
+        Guard g;
+        Surface *ds = to_surface(dst), *ss = to_surface(src);
+        if ((dst && !ds) || (src && !ss)) return DDERR_INVALIDPARAMS;
+        return device_load(ds, dst_point, ss, src_rect);
+    }
+};
+
+HRESULT D3D3Iface::QueryInterface(const GUID &iid, void **out)
+{
+    if (out && (iid == IID_IDirect3D3 || iid == IID_IUnknown)) { AddRef(); *out = static_cast<ID3D3 *>(this); return S_OK; }
+    return d->i4.QueryInterface(iid, out);
+}
+ULONG D3D3Iface::AddRef() { return d->i4.AddRef(); }
+ULONG D3D3Iface::Release() { return d->i4.Release(); }
+HRESULT D3D7Iface::QueryInterface(const GUID &iid, void **out)
+{
+    if (out && (iid == IID_IDirect3D7 || iid == IID_IUnknown)) { AddRef(); *out = static_cast<ID3D7 *>(this); return S_OK; }
+    return d->i7.QueryInterface(iid, out);
+}
+ULONG D3D7Iface::AddRef() { return d->i7.AddRef(); }
+ULONG D3D7Iface::Release() { return d->i7.Release(); }
+/* the target: a 3D render target of this DirectDraw object, not palettized (Windows); the device types d7vk asks for */
+HRESULT D3D7Iface::CreateDevice(const GUID &clsid, void *surface, void **out)
+{
+    if (!out) return DDERR_INVALIDPARAMS;
+    *out = nullptr;
+    if (clsid != IID_IDirect3DHALDevice && clsid != IID_IDirect3DTnLHalDevice && clsid != IID_IDirect3DRGBDevice &&
+        clsid != IID_IDirect3DRefDevice && clsid != IID_IDirect3DMMXDevice) return DDERR_INVALIDPARAMS;
+    Guard g;
+    Surface *t = to_surface(surface);
+    if (!t || t->dd != d) return DDERR_INVALIDPARAMS;
+    if (!(t->desc.caps.dwCaps & DDSCAPS_3DDEVICE)) return DDERR_INVALIDCAPS;
+    if (t->fmt.kind != K_RGB) return DDERR_INVALIDPIXELFORMAT;
+    *out = static_cast<IDev7 *>(new Device7(d, t));
+    return DD_OK;
+}
 
 HRESULT Palette::QueryInterface(const GUID &iid, void **out)
 {
@@ -1915,8 +2350,15 @@ template <class B> HRESULT DDImpl<B>::QueryInterface(const GUID &iid, void **out
     else if (iid == IID_IDirectDraw2) v = 2;
     else if (iid == IID_IDirectDraw4) v = 4;
     else if (iid == IID_IDirectDraw7) v = 7;
-    /* IDirect3D, IDirect3D2/3/7: Direct3D 3-7 is d7vk's, which sits on top of this DirectDraw (part 2) */
-    if (!v) return E_NOINTERFACE;
+    if (!v) {
+        /* Direct3D 3-7 is d7vk's, which sits on top of this DirectDraw: the shells it needs, only for it */
+        if ((iid == IID_IDirect3D3 || iid == IID_IDirect3D7) && from_wrapper(__builtin_return_address(0))) {
+            if (iid == IID_IDirect3D3) { d->d3d3.AddRef(); *out = static_cast<ID3D3 *>(&d->d3d3); }
+            else { d->d3d7.AddRef(); *out = static_cast<ID3D7 *>(&d->d3d7); }
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
     *out = dd_iface(d, v);
     AddRef();
     return S_OK;
@@ -2083,7 +2525,8 @@ void fill_caps(DDCAPS *c)
     x.dwSVBCKeyCaps = x.dwVSBCKeyCaps = x.dwSSBCKeyCaps = x.dwCKeyCaps;
     x.dwSVBFXCaps = x.dwVSBFXCaps = x.dwSSBFXCaps = x.dwFXCaps;
     memcpy(x.dwSVBRops, x.dwRops, sizeof x.dwRops); memcpy(x.dwVSBRops, x.dwRops, sizeof x.dwRops); memcpy(x.dwSSBRops, x.dwRops, sizeof x.dwRops);
-    x.ddsCaps.dwCaps = x.ddsOldCaps;
+    /* the surface model Direct3D 3-7 (d7vk on top of this DirectDraw) needs: textures with mipmaps, z-buffers */
+    x.ddsCaps.dwCaps = x.ddsOldCaps | DDSCAPS_TEXTURE | DDSCAPS_MIPMAP | DDSCAPS_ZBUFFER | DDSCAPS_3DDEVICE;
     memcpy(c, &x, size);
 }
 template <class B> HRESULT DDImpl<B>::GetCaps(DDCAPS *hal, DDCAPS *hel)
@@ -2339,6 +2782,7 @@ DirectDraw *dd_new()
     d->i2.d = d; d->i2.ver = 2;
     d->i4.d = d; d->i4.ver = 4;
     d->i7.d = d; d->i7.ver = 7;
+    d->d3d3.d = d; d->d3d7.d = d;
     Guard g;
     g_ddraws.push_back(d);
     return d;
