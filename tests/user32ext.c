@@ -690,6 +690,25 @@ int main(void)
             CHECK(lookup(1, &name_prop) == 0);        /* a property GUID is no pattern */
             CHECK(lookup(0, NULL) == 0);
         }
+        /* the reserved text attribute values: one object each, the same on every call, IUnknown only. Bug: E_NOTIMPL,
+         * and every WPF window failed at its first focus change (TextPatternIdentifiers' static constructor). */
+        HRESULT (WINAPI *mixed)(IUnknown **) = uia ? (void *)GetProcAddress(uia, "UiaGetReservedMixedAttributeValue") : NULL;
+        HRESULT (WINAPI *notsup)(IUnknown **) = uia ? (void *)GetProcAddress(uia, "UiaGetReservedNotSupportedValue") : NULL;
+        CHECK(mixed && notsup);
+        if (mixed && notsup) {
+            IUnknown *m1 = NULL, *m2 = NULL, *n1 = NULL, *q = NULL;
+            CHECK(mixed(&m1) == S_OK && m1 && mixed(&m2) == S_OK && m2 == m1);
+            CHECK(notsup(&n1) == S_OK && n1 && n1 != m1);
+            if (m1 && n1) {
+                CHECK(m1->lpVtbl->QueryInterface(m1, &IID_IUnknown, (void **)&q) == S_OK && q == m1);
+                q = (IUnknown *)1;
+                CHECK(m1->lpVtbl->QueryInterface(m1, &IID_IDispatch, (void **)&q) == E_NOINTERFACE && q == NULL);
+                CHECK(m1->lpVtbl->QueryInterface(m1, &IID_IUnknown, NULL) == E_POINTER);
+                for (int i = 0; i < 5; i++) m1->lpVtbl->Release(m1);   /* never freed: still the same usable object */
+                CHECK(mixed(&m2) == S_OK && m2 == m1 && m1->lpVtbl->QueryInterface(m1, &IID_IUnknown, (void **)&q) == S_OK);
+            }
+            CHECK(mixed(NULL) == E_INVALIDARG && notsup(NULL) == E_INVALIDARG);
+        }
     }
     test_async_send();
     test_more_user32();

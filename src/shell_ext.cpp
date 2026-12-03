@@ -826,8 +826,36 @@ static WINAPI HRESULT tt_UiaRaiseAutomationPropertyChangedEvent(void *p, int id,
 static WINAPI HRESULT tt_UiaRaiseStructureChangedEvent(void *p, int t, int *ids, int n) { (void)p; (void)t; (void)ids; (void)n; return 0; }
 static WINAPI HRESULT tt_UiaDisconnectProvider(void *p) { (void)p; return 0; }
 static WINAPI HRESULT tt_UiaDisconnectAllProviders(void) { return 0; }
-SHELL_NOTIMPL(UiaGetReservedMixedAttributeValue, void **out)
-SHELL_NOTIMPL(UiaGetReservedNotSupportedValue, void **out)
+/* UiaGetReservedMixedAttributeValue / UiaGetReservedNotSupportedValue: the two sentinel objects a text attribute
+ * value is compared against, one process-wide object each that is never freed (reference counting does nothing),
+ * with IUnknown only. WPF's TextPatternIdentifiers fetch them in a static constructor: E_NOTIMPL there made every
+ * WPF window fail at its first keyboard focus (TypeInitializationException in AutomationPeer). */
+namespace {
+struct UiaReserved final : tt::IUnknown {
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return (HRESULT)0x80004003;   /* E_POINTER */
+        if (iid == IID_IUnknown) { *out = this; return 0; }
+        *out = nullptr;
+        return (HRESULT)0x80004002;             /* E_NOINTERFACE */
+    }
+    ULONG WINAPI AddRef() override { return 1; }
+    ULONG WINAPI Release() override { return 1; }
+};
+UiaReserved uia_mixed, uia_not_supported;
+}
+static WINAPI HRESULT tt_UiaGetReservedMixedAttributeValue(void **out)
+{
+    if (!out) return (HRESULT)0x80070057;   /* E_INVALIDARG */
+    *out = static_cast<tt::IUnknown *>(&uia_mixed);
+    return 0;
+}
+static WINAPI HRESULT tt_UiaGetReservedNotSupportedValue(void **out)
+{
+    if (!out) return (HRESULT)0x80070057;
+    *out = static_cast<tt::IUnknown *>(&uia_not_supported);
+    return 0;
+}
 
 /* ------------------------------------------------------------------ virtual desktops: there is one */
 
