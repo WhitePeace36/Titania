@@ -1,6 +1,6 @@
 # The full test suite (make check, make check32) on every push to main, in an Arch container: headless Weston,
 # a private PipeWire, lavapipe for Vulkan, DXVK/VKD3D-Proton from `make deps` (cached). What a runner cannot do
-# (hardware, Microsoft's redistributables while CI_REDISTS is 0) SKIPs through tests/ci_skip.list. Each failure is
+# (hardware; Microsoft's redistributables if CI_REDISTS is set to 0) SKIPs through tests/ci_skip.list. Each failure is
 # an ::error annotation, each job ends with a ::notice "N passed, F failed, S skipped" (tests/ci_annotate.py);
 # annotations are public through the check-runs API (titania-patches/tools/ci-result.sh <sha> reads them).
 name: tests
@@ -14,7 +14,7 @@ concurrency:
 permissions:
   contents: read
 env:
-  CI_REDISTS: "0"   # 1: also the tests on Microsoft's VC++/DirectX/DirectStorage redistributables (downloaded, cached)
+  CI_REDISTS: "1"   # the tests on Microsoft's VC++/DirectX/DirectStorage redistributables (downloaded once, cached); 0 skips them
 
 jobs:
   deps:
@@ -71,10 +71,11 @@ jobs:
           key: ccache-${{ matrix.arch }}-${{ github.sha }}
           restore-keys: ccache-${{ matrix.arch }}-
       - if: env.CI_REDISTS == '1'
+        id: redist
         uses: actions/cache/restore@v4
         with:
           path: .redist
-          key: redist-${{ hashFiles('src/redist.cpp') }}
+          key: redist-${{ hashFiles('src/redist.cpp', 'tests/redist_dstorage.sh') }}
           restore-keys: redist-
       - name: build
         run: .github/ci/run-check.sh build ${{ matrix.arch }}
@@ -85,11 +86,12 @@ jobs:
           key: ccache-${{ matrix.arch }}-${{ github.sha }}
       - name: make check
         run: .github/ci/run-check.sh check ${{ matrix.arch }}
-      - if: env.CI_REDISTS == '1'
+      # keyed on the installers' URLs and SHA-256 pins (src/redist.cpp, tests/redist_dstorage.sh): saved once per change of them
+      - if: always() && env.CI_REDISTS == '1' && steps.redist.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: .redist
-          key: redist-${{ hashFiles('src/redist.cpp') }}-${{ github.run_id }}
+          key: redist-${{ hashFiles('src/redist.cpp', 'tests/redist_dstorage.sh') }}
       # GitHub keeps 10 error annotations per step: failures 1-40 in four steps, the rest named in the summary
       - run: python3 -I tests/ci_annotate.py ${{ matrix.arch == 'i386' && 'build32' || 'build' }}/test-logs/run.log ${{ matrix.arch }} --part 0
       - run: python3 -I tests/ci_annotate.py ${{ matrix.arch == 'i386' && 'build32' || 'build' }}/test-logs/run.log ${{ matrix.arch }} --part 1

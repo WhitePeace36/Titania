@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """GitHub Actions annotations from a test runner log (tests/run_tests.sh output, e.g. build/test-logs/run.log).
 
-  ci_annotate.py LOG ARCH --part N   ::error lines for failures 10N..10N+9 (GitHub keeps 10 errors per step:
+  ci_annotate.py LOG ARCH --part N   ::error lines for failures 10N..10N+9, each with the test's last 25 output
+                                     lines (GitHub keeps 10 errors per step:
                                      .github/workflows/tests.yml runs parts 0-3 as separate steps)
   ci_annotate.py LOG ARCH --summary  one ::error naming the failures past the 40th, the ::notice
                                      "ARCH: N passed, F failed, S skipped" and exit status 1 if any failed
@@ -10,6 +11,7 @@ import re
 import sys
 
 PER_STEP = 10
+CONTEXT = 25
 PARTS = 4
 
 
@@ -70,7 +72,10 @@ def main():
         n = int(sys.argv[4])
         for name, rc, lines in fails[n * PER_STEP:(n + 1) * PER_STEP]:
             title = '%s: %s' % (arch, name.split(' (')[0][:120])
-            print('::error title=%s::%s' % (esc(title, True), esc(name[:300] + ' -- ' + reason(rc, lines)[:500])))
+            body = [l.strip() for l in lines if not l.strip().startswith('log: ')]
+            ctx = '\n'.join(body[-CONTEXT:])[-3000:]   # the test's last output lines
+            print('::error title=%s::%s' % (esc(title, True), esc(name.split(' (')[0][:120] + ' -- ' + reason(rc, lines)[:500]
+                                                                 + ('\n' + ctx if ctx else ''))))
         return 0
     rest = fails[PARTS * PER_STEP:]
     if rest:

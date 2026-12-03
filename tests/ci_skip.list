@@ -1,6 +1,6 @@
 # tests/run_tests.sh with TITANIA_CI=1 (.github/workflows/tests.yml): tests a GitHub runner cannot run.
 # when<TAB>ERE on the test name<TAB>reason. when: always, or redists (only while TITANIA_CI_REDISTS is not 1: the
-# test downloads or needs Microsoft's redistributables, which CI_REDISTS keeps off pending the maintainer's decision).
+# test downloads Microsoft's redistributables; tests.yml sets CI_REDISTS=1, 0 turns them off).
 redists	^vcredist native	downloads Microsoft's VC++ redistributable (CI_REDISTS=0)
 redists	^redist dx native	needs Microsoft's DirectX June 2010 package (CI_REDISTS=0)
 redists	^redist dstorage	downloads Microsoft's DirectStorage NuGet packages (CI_REDISTS=0)

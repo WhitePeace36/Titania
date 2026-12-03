@@ -34,6 +34,9 @@
 #include <strings.h>
 #include <linux/fs.h>
 #include <linux/msdos_fs.h>
+#ifndef FS_IOC_GETFSUUID   /* Linux 6.5 uapi; older headers: _IOR(0x15, 0, struct fsuuid2 { __u8 len; __u8 uuid[16]; }) */
+#define FS_IOC_GETFSUUID _IOR(0x15, 0, uint8_t[17])
+#endif
 
 extern bool tt_sha256(const void *data, size_t n, uint8_t out[32]);
 
