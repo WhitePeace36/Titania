@@ -1,6 +1,6 @@
 post_install() {
   echo ':: Titania runs Windows programs: titania program.exe'
-  echo '   Direct3D uses the bundled DXVK and VKD3D-Proton (/usr/lib/titania/VERSIONS-d3d).'
+  echo '   Direct3D uses the bundled DXVK, VKD3D-Proton and d7vk (/usr/lib/titania/VERSIONS-d3d).'
 }
 
 post_upgrade() {

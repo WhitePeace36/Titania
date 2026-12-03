@@ -37,6 +37,7 @@ Layout:
 | `titania/{x86_64,i386}/` | the runtimes with their `ntdll.so` (the `make install` layout) |
 | `titania/{dxvk,vkd3d-proton}/` | Titania's own DXVK and VKD3D-Proton (`make deps`) |
 | `titania/dxvk-nvapi/` | Titania's own dxvk-nvapi (NVIDIA GPUs) with its MIT `LICENSE` (`make deps`) |
+| `titania/d7vk/` | Titania's own d7vk (32-bit `ddraw.dll`, Direct3D 3-7) with its Zlib `LICENSE` (`make deps`) |
 | `version`, `VERSIONS-d3d`, `LICENSE` | build version, DXVK/VKD3D-Proton pins, licence |
 
 ## The `proton` entry point

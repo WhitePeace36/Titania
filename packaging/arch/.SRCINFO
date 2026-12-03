@@ -1,5 +1,5 @@
 pkgbase = titania-git
-	pkgdesc = Wayland-native Windows compatibility runtime (with its own DXVK, VKD3D-Proton, dxvk-nvapi and 32-bit FFmpeg)
+	pkgdesc = Wayland-native Windows compatibility runtime (with its own DXVK, VKD3D-Proton, dxvk-nvapi, d7vk and 32-bit FFmpeg)
 	pkgver = r0.0000000
 	pkgrel = 1
 	url = https://github.com/WhitePeace36/Titania
@@ -75,6 +75,8 @@ pkgbase = titania-git
 	source = DirectX-Headers::git+https://github.com/microsoft/DirectX-Headers.git#commit=ea2799ce66647c69710a81338e828b19973e0370
 	source = nvapi::git+https://github.com/NVIDIA/nvapi.git#commit=87dca625e83fd89a983e19b904e5f3a580da90d2
 	source = vkroots::git+https://github.com/misyltoad/vkroots.git#commit=20733b938267dcac60f6ac105dbb757f9cc8df9c
+	source = https://github.com/WinterSnowfall/d7vk/releases/download/v2.4/d7vk-v2.4.zip
+	source = d7vk-LICENSE-321d63a7470582eb3b709c5f007c3ecd12e5d4ef::https://raw.githubusercontent.com/WinterSnowfall/d7vk/321d63a7470582eb3b709c5f007c3ecd12e5d4ef/LICENSE
 	sha256sums = SKIP
 	sha256sums = e740e8f81a38c6089400cc025a89e77b01a382da3904aeaa91be47507d3da88c
 	sha256sums = 021d4102f4ed1ef86a508962c8f550b8f54bf49433a6994cff3a6f4ea992fe13
@@ -88,5 +90,7 @@ pkgbase = titania-git
 	sha256sums = 3d69cfe0626e04f2b7d09e1837c1b842f8d94a89bfe2594ce9b04f043454caa1
 	sha256sums = 63c2e80374d8322640591b8ae9c30d84b8fc2d0df1f19ab256d888037a1306c4
 	sha256sums = 6ea77b6c31b4a475bcad974e42194ac169be4b139b972bdb83fac8bcd738a84b
+	sha256sums = 41a1c803b651390e348b057be084defd01489f343f3ee534281e578b5e80363e
+	sha256sums = a5cb1a6ded7d2d7e92d550ba28edd21be2d1d4044662b399887351023e30ce64
 
 pkgname = titania-git

@@ -15,8 +15,12 @@
 #     Vulkan Reflex layer (a host library, opt-in with DXVK_NVAPI_VKREFLEX=1). The commit's tree is
 #     sha256-checked (the checksum makepkg computes for the PKGBUILD's git source); its submodules are
 #     pinned by it.
+#   - d7vk 2.4 (Zlib, a DXVK spin-off: Direct3D 3/5/6/7 on Vulkan), the release build (sha256-checked) and its
+#     LICENSE at the release commit: ddraw.dll for 32-bit programs (the release has no 64-bit build), wrapping
+#     Titania's builtin DirectDraw (src/ddraw.cpp), which stays the fallback.
 # Output: deps/dxvk/{x64,x32}, deps/vkd3d-proton/{x64,x86}, deps/ffmpeg/{i386,include},
-# deps/dxvk-nvapi/{x64,x32,layer,LICENSE} and deps/VERSIONS (repository root). Downloads and git clones
+# deps/dxvk-nvapi/{x64,x32,layer,LICENSE}, deps/d7vk/{x32,LICENSE} and deps/VERSIONS (repository root).
+# DEPS_ONLY="d7vk ..." makes only those (dxvk vkd3d ffmpeg nvapi d7vk), e.g. for a test. Downloads and git clones
 # are kept in deps/.work: a rebuild needs no network.
 # The same pins are in packaging/arch/PKGBUILD and .SRCINFO: change them together.
 # Needs git, curl, meson (>= 1.0), ninja, glslang, mingw-w64 (x86_64 and i686), gcc multilib (-m32),
@@ -35,6 +39,12 @@ DXVK_NVAPI_VERSION=0.9.3
 DXVK_NVAPI_COMMIT=9c0f214cb66b543ed6604ef04c29fde98832dc77   # tag v0.9.3
 DXVK_NVAPI_SHA256=126ea036f3bd6b215c469f7dfdb80f7fcf212d5da09eef654a5494e2f504770c   # git archive --format tar of the commit
 DXVK_NVAPI_URL=https://github.com/jp7677/dxvk-nvapi.git
+D7VK_VERSION=2.4
+D7VK_URL=https://github.com/WinterSnowfall/d7vk/releases/download/v$D7VK_VERSION/d7vk-v$D7VK_VERSION.zip
+D7VK_SHA256=41a1c803b651390e348b057be084defd01489f343f3ee534281e578b5e80363e
+D7VK_COMMIT=321d63a7470582eb3b709c5f007c3ecd12e5d4ef   # tag v2.4
+D7VK_LICENSE_URL=https://raw.githubusercontent.com/WinterSnowfall/d7vk/$D7VK_COMMIT/LICENSE
+D7VK_LICENSE_SHA256=a5cb1a6ded7d2d7e92d550ba28edd21be2d1d4044662b399887351023e30ce64
 
 top=$(cd "$(dirname "$0")/.." && pwd)
 out=${1:-$top/deps}
@@ -42,9 +52,10 @@ mkdir -p "$out"
 out=$(cd "$out" && pwd)   # package-release.sh runs from the DXVK tree
 work=$out/.work
 mkdir -p "$work"
+want() { [ -z "${DEPS_ONLY:-}" ] && return 0; case " $DEPS_ONLY " in *" $1 "*) return 0 ;; esac; return 1; }
 
 # ---- DXVK ----
-if [ ! -f "$out/dxvk/x64/d3d11.dll" ] || [ "$(cat "$out/dxvk/.commit" 2>/dev/null)" != "$DXVK_COMMIT" ]; then
+if want dxvk && { [ ! -f "$out/dxvk/x64/d3d11.dll" ] || [ "$(cat "$out/dxvk/.commit" 2>/dev/null)" != "$DXVK_COMMIT" ]; }; then
     src=$work/dxvk
     if [ ! -d "$src/.git" ]; then git clone --quiet "$DXVK_URL" "$src"; fi
     git -C "$src" fetch --quiet origin "$DXVK_COMMIT" 2>/dev/null || true
@@ -61,7 +72,7 @@ if [ ! -f "$out/dxvk/x64/d3d11.dll" ] || [ "$(cat "$out/dxvk/.commit" 2>/dev/nul
 fi
 
 # ---- VKD3D-Proton ----
-if [ ! -f "$out/vkd3d-proton/x64/d3d12.dll" ] || [ "$(cat "$out/vkd3d-proton/.sha256" 2>/dev/null)" != "$VKD3D_SHA256" ]; then
+if want vkd3d && { [ ! -f "$out/vkd3d-proton/x64/d3d12.dll" ] || [ "$(cat "$out/vkd3d-proton/.sha256" 2>/dev/null)" != "$VKD3D_SHA256" ]; }; then
     tarball=$work/vkd3d-proton-$VKD3D_VERSION.tar.zst
     [ -f "$tarball" ] || curl -sSfL -o "$tarball" "$VKD3D_URL"
     echo "$VKD3D_SHA256  $tarball" | sha256sum -c --quiet - || { rm -f "$tarball"; echo "deps.sh: VKD3D-Proton checksum mismatch" >&2; exit 1; }
@@ -75,7 +86,7 @@ fi
 # ---- 32-bit FFmpeg ----
 # rebuilt when the tarball or the configuration (packaging/ffmpeg.sh, FFMPEG_X86ASM) changes
 ffstamp="$FFMPEG_SHA256 $(sha256sum <"$top/packaging/ffmpeg.sh" | cut -d' ' -f1) x86asm=${FFMPEG_X86ASM:-0}"
-if [ ! -f "$out/ffmpeg/i386/VERSION" ] || [ "$(cat "$out/ffmpeg/.stamp" 2>/dev/null)" != "$ffstamp" ]; then
+if want ffmpeg && { [ ! -f "$out/ffmpeg/i386/VERSION" ] || [ "$(cat "$out/ffmpeg/.stamp" 2>/dev/null)" != "$ffstamp" ]; }; then
     tarball=$work/ffmpeg-$FFMPEG_VERSION.tar.xz
     if [ ! -f "$tarball" ]; then curl -sSfL -o "$tarball.part" "$FFMPEG_URL" && mv -f "$tarball.part" "$tarball"; fi
     echo "$FFMPEG_SHA256  $tarball" | sha256sum -c --quiet - || { rm -f "$tarball"; echo "deps.sh: FFmpeg checksum mismatch" >&2; exit 1; }
@@ -93,7 +104,7 @@ if [ ! -f "$out/ffmpeg/i386/VERSION" ] || [ "$(cat "$out/ffmpeg/.stamp" 2>/dev/n
 fi
 
 # ---- dxvk-nvapi ----
-if [ ! -f "$out/dxvk-nvapi/x64/nvapi64.dll" ] || [ "$(cat "$out/dxvk-nvapi/.commit" 2>/dev/null)" != "$DXVK_NVAPI_COMMIT" ]; then
+if want nvapi && { [ ! -f "$out/dxvk-nvapi/x64/nvapi64.dll" ] || [ "$(cat "$out/dxvk-nvapi/.commit" 2>/dev/null)" != "$DXVK_NVAPI_COMMIT" ]; }; then
     src=$work/dxvk-nvapi
     if [ ! -d "$src/.git" ]; then git clone --quiet "$DXVK_NVAPI_URL" "$src"; fi
     # the network only when the clone lacks the pinned commit
@@ -116,7 +127,32 @@ if [ ! -f "$out/dxvk-nvapi/x64/nvapi64.dll" ] || [ "$(cat "$out/dxvk-nvapi/.comm
     rm -rf "$work/dxvk-nvapi-out"
 fi
 
-printf 'DXVK %s (%s)\nVKD3D-Proton %s (sha256 %s)\nFFmpeg %s i386 (sha256 %s, LGPL-2.1-or-later)\ndxvk-nvapi %s (%s, MIT)\n' \
-    "$DXVK_VERSION" "$DXVK_COMMIT" "$VKD3D_VERSION" "$VKD3D_SHA256" "$FFMPEG_VERSION" "$FFMPEG_SHA256" \
-    "$DXVK_NVAPI_VERSION" "$DXVK_NVAPI_COMMIT" >"$out/VERSIONS"
+# ---- d7vk ----
+if want d7vk && { [ ! -f "$out/d7vk/x32/ddraw.dll" ] || [ "$(cat "$out/d7vk/.sha256" 2>/dev/null)" != "$D7VK_SHA256" ]; }; then
+    zip=$work/d7vk-v$D7VK_VERSION.zip lic=$work/d7vk-LICENSE-$D7VK_COMMIT
+    if [ ! -f "$zip" ]; then curl -sSfL -o "$zip.part" "$D7VK_URL" && mv -f "$zip.part" "$zip"; fi
+    echo "$D7VK_SHA256  $zip" | sha256sum -c --quiet - || { rm -f "$zip"; echo "deps.sh: d7vk checksum mismatch" >&2; exit 1; }
+    if [ ! -f "$lic" ]; then curl -sSfL -o "$lic.part" "$D7VK_LICENSE_URL" && mv -f "$lic.part" "$lic"; fi
+    echo "$D7VK_LICENSE_SHA256  $lic" | sha256sum -c --quiet - || { rm -f "$lic"; echo "deps.sh: d7vk LICENSE checksum mismatch" >&2; exit 1; }
+    rm -rf "$work/d7vk" "$work/d7vk-new"
+    mkdir -p "$work/d7vk" "$work/d7vk-new"
+    python3 -I -m zipfile -e "$zip" "$work/d7vk"
+    cp -r "$work/d7vk/d7vk-v$D7VK_VERSION/x32" "$work/d7vk-new/x32"
+    cp "$lic" "$work/d7vk-new/LICENSE"
+    echo "$D7VK_SHA256" >"$work/d7vk-new/.sha256"
+    # the working copy stays until the new one is complete
+    rm -rf "$out/d7vk"
+    mv "$work/d7vk-new" "$out/d7vk"
+    rm -rf "$work/d7vk"
+fi
+
+# only what $out has (DEPS_ONLY builds a part; what an earlier run made stays)
+{
+    [ -d "$out/dxvk" ] && printf 'DXVK %s (%s)\n' "$DXVK_VERSION" "$DXVK_COMMIT"
+    [ -d "$out/vkd3d-proton" ] && printf 'VKD3D-Proton %s (sha256 %s)\n' "$VKD3D_VERSION" "$VKD3D_SHA256"
+    [ -d "$out/ffmpeg" ] && printf 'FFmpeg %s i386 (sha256 %s, LGPL-2.1-or-later)\n' "$FFMPEG_VERSION" "$FFMPEG_SHA256"
+    [ -d "$out/dxvk-nvapi" ] && printf 'dxvk-nvapi %s (%s, MIT)\n' "$DXVK_NVAPI_VERSION" "$DXVK_NVAPI_COMMIT"
+    [ -d "$out/d7vk" ] && printf 'd7vk %s (sha256 %s, Zlib)\n' "$D7VK_VERSION" "$D7VK_SHA256"
+    :
+} >"$out/VERSIONS"
 echo "deps: $(cat "$out/VERSIONS" | tr '\n' ';') in $out"
