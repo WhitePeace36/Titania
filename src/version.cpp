@@ -147,6 +147,11 @@ std::string description(const std::string &lfile)
         { "mfplat.dll", "Media Foundation Platform DLL" }, { "dnsapi.dll", "DNS Client API DLL" },
         { "netapi32.dll", "Net Win32 API DLL" }, { "gdiplus.dll", "Microsoft GDI+" },
         { "urlmon.dll", "OLE32 Extensions for Win32" }, { "oleaut32.dll", "OLEAUT32.DLL" },
+        { "mscoree.dll", "Microsoft .NET Runtime Execution Engine" },
+        /* the builtin programs' stubs (builtin_programs.cpp) */
+        { "msiexec.exe", "Windows\u00AE installer" }, { "regsvr32.exe", "Microsoft(C) Register Server" },
+        { "netsh.exe", "Network Command Shell" }, { "explorer.exe", "Windows Explorer" },
+        { "svchost.exe", "Host Process for Windows Services" }, { "schtasks.exe", "Task Scheduler Configuration Tool" },
     };
     for (auto &k : known) if (lfile == k[0]) return k[1];
     std::string u;
@@ -156,6 +161,9 @@ std::string description(const std::string &lfile)
 
 /* the block a system32 file of the Windows build Titania reports has (bug: CompanyName/ProductName "Titania",
  * FileVersion "... (Titania)", FileDescription "Titania builtin ..." told a program what it runs on) */
+/* InternalName and OriginalFilename: the file's own name, lower case. Windows 10's default GetFileVersionInfo returns the
+ * .mui's table for many system32 files (OriginalFilename "KERNEL32.DLL.MUI", InternalName "kernel32", casing per file);
+ * not taken over without a verified 19045 dump to build a per-file table from (review 170 L2). */
 std::vector<uint8_t> synth(const std::string &file)
 {
     const uint32_t ms = (TT_WIN_MAJOR << 16) | TT_WIN_MINOR, ls = (19041u << 16) | TT_WIN_UBR;   /* 22H2's files are 10.0.19041.UBR */

@@ -41,14 +41,18 @@ oldp() { mkdir -p "$1" && : >"$1/system.reg"; }
 has() { printf "%s\n" "$out" | tr -d "\r" | grep -q "$1"; }
 runp() { _p=$1; shift; (cd "$B/tests/redist_clr" && TITANIA_PREFIX=$_p "$R" "$@" 2>"$T/err"); }
 
+# Titania's stub DLL (src/builtin_programs.cpp): no marker (the DOS header's reserved words zero, no "Titania"), one
+# .rsrc section with the version resource, no code
+stub() { [ "$(od -An -v -tx1 -j28 -N32 "$1" | tr -d ' \n')" = "$(printf '%064d' 0)" ] && ! grep -qa Titania "$1" &&
+    grep -qa '\.rsrc' "$1" && ! grep -qa '\.text' "$1"; }
 # the install: unpack (/x:<new directory> /q), check the unpacked package's signature, install it, remove the directory
 P=$T/p1
 inst "$P"; rc=$?
 ck "install succeeds" '[ $rc -eq 0 ] && grep -q "Framework 4.8 is installed (x64 4.8.03761)" "$T/out" || { cat "$T/out"; false; }'
 ck "unpacked with /x:<dir> /q" 'tr -d "\r" <"$P/drive_c/ndp48fake.txt" | grep -q "^/x:C:\\\\windows\\\\temp\\\\redist-dotnet48 /q $"'
 ck "the package was installed: mscoreei.dll and clr.dll of both architectures, NDP key; system32's mscoree.dll is Titania's stub" 'sys "$P" && [ -f "$P/$FW/Framework64/v4.0.30319/clr.dll" ] &&
-    [ -f "$P/$FW/Framework/v4.0.30319/clr.dll" ] && grep -qi "NDP.\\\\v4.\\\\Full\]" "$P/system.reg" && grep -q "Titania builtin DLL: mscoree" "$P/drive_c/windows/system32/mscoree.dll" &&
-    grep -q "Titania builtin DLL: mscoree" "$P/drive_c/windows/SysWOW64/mscoree.dll"'
+    [ -f "$P/$FW/Framework/v4.0.30319/clr.dll" ] && grep -qi "NDP.\\\\v4.\\\\Full\]" "$P/system.reg" && stub "$P/drive_c/windows/system32/mscoree.dll" &&
+    stub "$P/drive_c/windows/SysWOW64/mscoree.dll"'
 ck "the package log" 'grep -q "Installation finished: 0" "$P/drive_c/windows/temp/redist-dotnet48_x64.log"'
 ck "the unpacked files are removed" '! ls "$P/drive_c/windows/temp" | grep -q "^titania-redist\|^redist-dotnet48$"'
 ck "state installed" 'lstate "$P" installed && grep -q "^version=x64 4.8.03761$" "$P/redist-dotnet48.state"'

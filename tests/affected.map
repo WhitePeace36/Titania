@@ -59,7 +59,7 @@ src/vblank.cpp          ^dwm|^pace|^vkinfo|^vkclear|^d3d|^opengl|remote swapchai
 src/xembed.cpp          ^xwindow|embedded|remote swapchain
 src/xwindow.cpp         ^xwindow|embedded|remote swapchain|^clipboard across
 src/vulkan.cpp          ^vk|remote swapchain|^d3d|DXVK|PROTON_NO_D3D11|^addrspace: host libraries
-src/builtin_programs.cpp ^(builtinprog|msi|services|comlocal|steambridge|anticheat|setupapi)
+src/builtin_programs.cpp ^(builtin|msi|services|comlocal|steambridge|anticheat|setupapi)
 src/netsh.cpp           ^builtinprog
 src/regsvr32.cpp        ^(builtinprog|setupapi|comrt|redist)
 src/explorer.cpp        ^(comlocal|shelldefaults|shelllink|filedlg)

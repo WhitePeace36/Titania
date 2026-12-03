@@ -3970,8 +3970,8 @@ static void *win_main_thread(void *p)
     if (tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_DEBUG)) { extern void tt_dbg_process_start(tt_module *m); tt_dbg_process_start(m); }
     if (ctx_set) tt_call_at_sp([](void *) { tt_process_attach_all(); }, NULL, (init_sp - 1024) & ~(uintptr_t)15);
     else tt_process_attach_all();
-    extern int (*tt_builtin_program_entry(const void *base))(void);
-    if (int (*builtin)(void) = tt_builtin_program_entry(m->base)) tt_exit_process((UINT)builtin());   /* msiexec.exe etc. */
+    extern int (*tt_builtin_program_entry(const void *base, const char *unix_exe))(void);
+    if (int (*builtin)(void) = tt_builtin_program_entry(m->base, m->unix_path)) tt_exit_process((UINT)builtin());   /* msiexec.exe etc. */
     { extern void tt_sched_process_start(void); tt_sched_process_start(); }   /* the Task Scheduler's session start (src/taskschd_engine.cpp) */
     if (!m->entry) {
         const uint8_t *b = (const uint8_t *)m->base;

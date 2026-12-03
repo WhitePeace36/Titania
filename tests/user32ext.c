@@ -545,6 +545,34 @@ int main(void)
             free(vb);
         }
     }
+    /* the stub of a builtin program has the system32 file's block (review 170 L3: none, error 1813) */
+    {
+        WCHAR f[MAX_PATH], *v = NULL;
+        GetSystemDirectoryW(f, MAX_PATH); wcscat(f, L"\\msiexec.exe");
+        vs = GetFileVersionInfoSizeW(f, &vh);
+        CHECK(vs > 0);
+        vb = calloc(1, vs ? vs : 1);
+        CHECK(GetFileVersionInfoW(f, 0, vs, vb) && VerQueryValueW(vb, L"\\", (void **)&ffi, &fl) && ffi->dwFileType == VFT_APP);
+        CHECK(VerQueryValueW(vb, L"\\StringFileInfo\\040904B0\\OriginalFilename", (void **)&v, &pl) && !_wcsicmp(v, L"msiexec.exe"));
+        CHECK(VerQueryValueW(vb, L"\\StringFileInfo\\040904B0\\FileDescription", (void **)&v, &pl) && !wcscmp(v, L"Windows\x00AE installer"));
+        free(vb);
+        /* and no marker: the DOS header's reserved words are zero, as a linker leaves them (review 170 L1: a tag there) */
+        static const WCHAR *const stubs[] = { L"\\msiexec.exe", L"\\mscoree.dll" };
+        for (int i = 0; i < 2; i++) {
+            GetSystemDirectoryW(f, MAX_PATH); wcscat(f, stubs[i]);
+            HANDLE h = CreateFileW(f, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+            unsigned char hdr[0x40] = { 0 }; DWORD got = 0;
+            CHECK(h != INVALID_HANDLE_VALUE && ReadFile(h, hdr, sizeof hdr, &got, NULL) && got == sizeof hdr && hdr[0] == 'M');
+            int zero = 1;
+            for (int j = 0x1C; j < 0x3C; j++) if (hdr[j]) zero = 0;   /* e_oemid .. e_res2 */
+            CHECK(zero);
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        }
+        /* the stub DLL is still recognised: the builtin is served, never the stub's (no export at all) */
+        HMODULE ms = LoadLibraryW(L"mscoree.dll");
+        CHECK(!ms || GetProcAddress(ms, "CorBindToRuntimeEx"));
+        if (ms) FreeLibrary(ms);
+    }
     CHECK(!GetFileVersionInfoSizeW(L"C:\\no\\such\\file.dll", &vh));
 
     DestroyWindow(w);
