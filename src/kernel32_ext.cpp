@@ -1196,39 +1196,37 @@ static WINAPI int tt_GetTimeFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *
 
 /* ------------------------------------------------------------------ time-zone conversion */
 
-static int64_t st_to_ticks(const SYSTEMTIME_ &st)
-{
-    long y = st.wYear, m = st.wMonth; y -= m <= 2;
-    long era = (y >= 0 ? y : y - 399) / 400; unsigned yoe = (unsigned)(y - era * 400);
-    unsigned doy = (153 * (unsigned)(m + (m > 2 ? -3 : 9)) + 2) / 5 + st.wDay - 1, doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    int64_t days = era * 146097 + (int64_t)doe - 719468 + 134774;   /* since 1601-01-01 */
-    return ((days * 86400 + st.wHour * 3600 + st.wMinute * 60 + st.wSecond) * 1000 + st.wMilliseconds) * 10000;
-}
-static void ticks_to_st(int64_t t, SYSTEMTIME_ *st)
-{
-    int64_t ms = t / 10000, secs = ms / 1000, days = secs / 86400 - 134774 + 719468; int rem = (int)(secs % 86400);
-    long era = (long)((days >= 0 ? days : days - 146096) / 146097); unsigned doe = (unsigned)(days - era * 146097);
-    unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365, doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
-    unsigned d = doy - (153 * mp + 2) / 5 + 1, m = mp < 10 ? mp + 3 : mp - 9; long y = (long)yoe + era * 400 + (m <= 2);
-    st->wYear = (WORD)y; st->wMonth = (WORD)m; st->wDay = (WORD)d; st->wDayOfWeek = (WORD)dow((int)y, (int)m, (int)d);
-    st->wHour = (WORD)(rem / 3600); st->wMinute = (WORD)(rem / 60 % 60); st->wSecond = (WORD)(rem % 60); st->wMilliseconds = (WORD)(ms % 1000);
-}
+/* kernel32.cpp: validated SYSTEMTIME <-> 100 ns ticks since 1601 (false for an invalid SYSTEMTIME / negative time) */
+bool tt_systemtime_to_ticks(const WORD *f, int64_t *t);
+bool tt_ticks_to_systemtime(int64_t t, WORD *f);
+static_assert(sizeof(SYSTEMTIME_) == 16 && offsetof(SYSTEMTIME_, wMilliseconds) == 14, "SYSTEMTIME_ is WORD[8]");
+static bool st_to_ticks(const SYSTEMTIME_ &st, int64_t *t) { return tt_systemtime_to_ticks(&st.wYear, t); }
+static bool ticks_to_st(int64_t t, SYSTEMTIME_ *st) { return tt_ticks_to_systemtime(t, &st->wYear); }
 /* the transition of a TIME_ZONE_INFORMATION rule in a given year (wDay = week 1..5, 5 = last) */
-static int64_t transition(const SYSTEMTIME_ &rule, int year)
+static bool transition(const SYSTEMTIME_ &rule, int year, int64_t *t)
 {
-    if (rule.wYear) { SYSTEMTIME_ s = rule; return st_to_ticks(s); }   /* absolute date */
+    if (rule.wYear) return st_to_ticks(rule, t);   /* absolute date */
+    if (rule.wMonth < 1 || rule.wMonth > 12 || rule.wDay < 1 || rule.wDay > 5 || rule.wDayOfWeek > 6) return false;
     static const int mdays[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
     int dim = mdays[rule.wMonth - 1] + (rule.wMonth == 2 && ((year % 4 == 0 && year % 100) || year % 400 == 0));
     int first = dow(year, rule.wMonth, 1), day = 1 + (rule.wDayOfWeek - first + 7) % 7 + (rule.wDay - 1) * 7;
     while (day > dim) day -= 7;
     SYSTEMTIME_ s = { (WORD)year, rule.wMonth, 0, (WORD)day, rule.wHour, rule.wMinute, rule.wSecond, rule.wMilliseconds };
-    return st_to_ticks(s);
+    return st_to_ticks(s, t);
 }
-/* bias (minutes, UTC = local + bias) in effect at a local standard-time instant */
-static LONG bias_at(const TIME_ZONE_INFORMATION_ &tz, int64_t local_ticks, int year)
+/* bias (minutes, UTC = local + bias) in effect at a local time. Windows gives DaylightDate in local standard time
+ * and StandardDate in local daylight time (CET: 02:00 in March, 03:00 in October, both 01:00 UTC). utc: local_ticks
+ * is the standard-time local instant of a UTC time, so the end rule moves to standard time (bug: it was compared as
+ * given, DST ended an hour late, 02:00 UTC in CET); else local_ticks is a wall-clock time, compared with both rules
+ * as given (the repeated fall-back hour counts as daylight time, its first pass). No DaylightDate: Bias alone (Windows
+ * ignores StandardBias then, Wine's kernel32 time tests). */
+static LONG bias_at(const TIME_ZONE_INFORMATION_ &tz, int64_t local_ticks, int year, bool utc)
 {
-    if (!tz.DaylightDate.wMonth || !tz.StandardDate.wMonth) return tz.Bias + tz.StandardBias;
-    int64_t dst_start = transition(tz.DaylightDate, year), dst_end = transition(tz.StandardDate, year);
+    if (!tz.DaylightDate.wMonth) return tz.Bias;
+    if (!tz.StandardDate.wMonth) return tz.Bias + tz.StandardBias;
+    int64_t dst_start, dst_end;
+    if (!transition(tz.DaylightDate, year, &dst_start) || !transition(tz.StandardDate, year, &dst_end)) return tz.Bias + tz.StandardBias;
+    if (utc) dst_end += (int64_t)(tz.DaylightBias - tz.StandardBias) * 600000000LL;
     bool in_dst = dst_start < dst_end ? (local_ticks >= dst_start && local_ticks < dst_end) : !(local_ticks >= dst_end && local_ticks < dst_start);
     return tz.Bias + (in_dst ? tz.DaylightBias : tz.StandardBias);
 }
@@ -1243,20 +1241,27 @@ static WINAPI BOOL tt_SystemTimeToTzSpecificLocalTime(const TIME_ZONE_INFORMATIO
 {
     TIME_ZONE_INFORMATION_ tz;
     if (!utc || !local || !get_tz(tzin, &tz)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    int64_t u = st_to_ticks(*utc);
+    int64_t u;
+    if (!st_to_ticks(*utc, &u)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     /* the DST rule is expressed in local time: evaluate it at the standard-time local instant */
     int64_t std_local = u - (int64_t)(tz.Bias + tz.StandardBias) * 600000000LL;
-    LONG b = bias_at(tz, std_local, utc->wYear);
-    ticks_to_st(u - (int64_t)b * 600000000LL, local);
+    SYSTEMTIME_ ls;   /* the rules of the local year (across New Year it is not the UTC one) */
+    LONG b = bias_at(tz, std_local, ticks_to_st(std_local, &ls) ? ls.wYear : utc->wYear, true);
+    SYSTEMTIME_ r;
+    if (!ticks_to_st(u - (int64_t)b * 600000000LL, &r)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    *local = r;
     return TRUE;
 }
 static WINAPI BOOL tt_TzSpecificLocalTimeToSystemTime(const TIME_ZONE_INFORMATION_ *tzin, const SYSTEMTIME_ *local, SYSTEMTIME_ *utc)
 {
     TIME_ZONE_INFORMATION_ tz;
     if (!utc || !local || !get_tz(tzin, &tz)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    int64_t l = st_to_ticks(*local);
-    LONG b = bias_at(tz, l, local->wYear);
-    ticks_to_st(l + (int64_t)b * 600000000LL, utc);
+    int64_t l;
+    if (!st_to_ticks(*local, &l)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    LONG b = bias_at(tz, l, local->wYear, false);
+    SYSTEMTIME_ r;
+    if (!ticks_to_st(l + (int64_t)b * 600000000LL, &r)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    *utc = r;
     return TRUE;
 }
 

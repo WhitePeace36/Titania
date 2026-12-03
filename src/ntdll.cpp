@@ -78,7 +78,7 @@ std::u16string ustr(const UNICODE_STRING *u) { return u && u->Buffer ? std::u16s
 std::string utf8(const std::u16string &s) { char *u = tt_w2u((const WCHAR *)s.c_str(), (int)s.size()); std::string r(u); free(u); return r; }
 std::u16string wide(const std::string &s) { WCHAR *w = tt_u2w(s.c_str(), (int)s.size()); std::u16string r((const char16_t *)w); free(w); return r; }
 bool istarts(const std::u16string &s, const char *p) { size_t i = 0; for (; p[i]; i++) if (i >= s.size() || towlower(s[i]) != (WCHAR)tolower((unsigned char)p[i])) return false; return true; }
-int64_t to_ft(const struct timespec &t) { return (t.tv_sec + 11644473600LL) * 10000000LL + t.tv_nsec / 100; }
+int64_t to_ft(const struct timespec &t) { return (int64_t)t.tv_sec < -11644473600LL ? 0 : ((int64_t)t.tv_sec + 11644473600LL) * 10000000LL + t.tv_nsec / 100; }   /* before 1601: 0 */
 
 /* "\??\C:\x", "\DosDevices\C:\x", "\GLOBAL??\C:\x" -> "C:\x"; relative names joined to RootDirectory */
 NTSTATUS_ nt_to_win32(const OBJECT_ATTRIBUTES_ *oa, std::u16string &out)

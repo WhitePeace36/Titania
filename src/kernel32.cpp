@@ -192,20 +192,49 @@ static void tm_to_st(const struct tm *tm, int ms, SYSTEMTIME *st)
 }
 static WINAPI void tt_GetSystemTime(SYSTEMTIME *st) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); struct tm tm; gmtime_r(&ts.tv_sec, &tm); tm_to_st(&tm, (int)(ts.tv_nsec / 1000000), st); }
 static WINAPI void tt_GetLocalTime(SYSTEMTIME *st) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); struct tm tm; localtime_r(&ts.tv_sec, &tm); tm_to_st(&tm, (int)(ts.tv_nsec / 1000000), st); }
+/* SYSTEMTIME <-> FILETIME in plain arithmetic (proleptic Gregorian; no time_t, which is 32 bits on i386).
+ * f is a SYSTEMTIME as WORD[8]: year, month, day of week (ignored), day, hour, minute, second, ms. As
+ * RtlTimeFieldsToTime: years 1601-30827 and every field in range, else false and nothing written (bug: an
+ * unchecked timegm turned an all-zero SYSTEMTIME into the FILETIME 0xf8fcf928ed208000 of -0001-11-30, which
+ * Guild Wars 2 asserted on: "Time value ... is out of range for unix format"). */
+bool tt_systemtime_to_ticks(const WORD *f, int64_t *t)
+{
+    static const int mdays[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    int y = f[0], m = f[1], d = f[3];
+    if (y < 1601 || y > 30827 || m < 1 || m > 12 || d < 1 || f[4] > 23 || f[5] > 59 || f[6] > 59 || f[7] > 999) return false;
+    bool leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    if (d > mdays[m - 1] + (m == 2 && leap)) return false;
+    y -= m <= 2;
+    int64_t era = y / 400, yoe = y - era * 400;   /* y >= 1600 */
+    int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1, doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    int64_t days = era * 146097 + doe - 584694;   /* 584694: days from 0000-03-01 to 1601-01-01 */
+    *t = ((days * 86400 + f[4] * 3600 + f[5] * 60 + f[6]) * 1000 + f[7]) * 10000;
+    return true;
+}
+/* false (nothing written) for negative times, as FileTimeToSystemTime */
+bool tt_ticks_to_systemtime(int64_t t, WORD *f)
+{
+    if (t < 0) return false;
+    int64_t ms = t / 10000, days = ms / 86400000, rem = ms % 86400000;
+    int64_t z = days + 584694, era = z / 146097, doe = z - era * 146097;
+    int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365, doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    int64_t mp = (5 * doy + 2) / 153, m = mp < 10 ? mp + 3 : mp - 9;
+    f[0] = (WORD)(yoe + era * 400 + (m <= 2)); f[1] = (WORD)m; f[2] = (WORD)((days + 1) % 7);   /* 1601-01-01: Monday */
+    f[3] = (WORD)(doy - (153 * mp + 2) / 5 + 1);
+    f[4] = (WORD)(rem / 3600000); f[5] = (WORD)(rem / 60000 % 60); f[6] = (WORD)(rem / 1000 % 60); f[7] = (WORD)(rem % 1000);
+    return true;
+}
 static WINAPI BOOL tt_FileTimeToSystemTime(const FILETIME *ft, SYSTEMTIME *st)
 {
-    uint64_t t = ((uint64_t)ft->dwHighDateTime << 32) | ft->dwLowDateTime;
-    /* signed: times before 1970 (bug: an unsigned division made them garbage) */
-    int64_t rel = (int64_t)t - (int64_t)TICKS_1601_TO_1970;
-    time_t s = (time_t)(rel >= 0 ? rel / 10000000 : -((-rel + 9999999) / 10000000));
-    struct tm tm; gmtime_r(&s, &tm); tm_to_st(&tm, (int)((t / 10000) % 1000), st);
+    int64_t t = (int64_t)(((uint64_t)ft->dwHighDateTime << 32) | ft->dwLowDateTime);
+    if (!tt_ticks_to_systemtime(t, (WORD *)st)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_SystemTimeToFileTime(const SYSTEMTIME *st, FILETIME *ft)
 {
-    struct tm tm = {}; tm.tm_year = st->wYear - 1900; tm.tm_mon = st->wMonth - 1; tm.tm_mday = st->wDay; tm.tm_hour = st->wHour; tm.tm_min = st->wMinute; tm.tm_sec = st->wSecond;
-    uint64_t t = (uint64_t)timegm(&tm) * 10000000ull + TICKS_1601_TO_1970 + st->wMilliseconds * 10000ull;
-    ft->dwLowDateTime = (DWORD)t; ft->dwHighDateTime = (DWORD)(t >> 32);
+    int64_t t;
+    if (!tt_systemtime_to_ticks((const WORD *)st, &t)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    ft->dwLowDateTime = (DWORD)t; ft->dwHighDateTime = (DWORD)((uint64_t)t >> 32);
     return TRUE;
 }
 static WINAPI BOOL tt_FileTimeToLocalFileTime(const FILETIME *in, FILETIME *out)

@@ -748,7 +748,8 @@ static WINAPI BOOL tt_SetEndOfFile(HANDLE h)
 }
 void tt_file::unix_to_ft(const struct timespec *ts, FILETIME *ft)
 {
-    uint64_t t = (uint64_t)ts->tv_sec * 10000000ull + ts->tv_nsec / 100 + 116444736000000000ull;
+    /* a Unix time before 1601 (a file stamped with a huge negative mtime) is 0, never a negative FILETIME */
+    int64_t t = (int64_t)ts->tv_sec < -11644473600LL ? 0 : ((int64_t)ts->tv_sec + 11644473600LL) * 10000000LL + ts->tv_nsec / 100;
     ft->dwLowDateTime = (DWORD)t; ft->dwHighDateTime = (DWORD)(t >> 32);
 }
 /* DOS attributes beyond what the mode bits say live in the "user.DOSATTRIB" extended attribute as

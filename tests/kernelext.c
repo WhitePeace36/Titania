@@ -1583,6 +1583,121 @@ static void test_time_zone_berlin(void)
     CHECK(SystemTimeToTzSpecificLocalTime(NULL, &utc, &loc) && loc.wHour == 14);
     SYSTEMTIME win = { 2024, 1, 1, 15, 12, 0, 0, 0 };
     CHECK(SystemTimeToTzSpecificLocalTime(NULL, &win, &loc) && loc.wHour == 13);
+    /* the fall-back hour in the current zone: DST ends at 01:00 UTC (bug: 02:00 UTC) */
+    SYSTEMTIME fb = { 2024, 10, 0, 27, 0, 59, 0, 0 };
+    CHECK(SystemTimeToTzSpecificLocalTime(NULL, &fb, &loc) && loc.wHour == 2 && loc.wMinute == 59);
+    fb.wHour = 1; fb.wMinute = 0;
+    CHECK(SystemTimeToTzSpecificLocalTime(NULL, &fb, &loc) && loc.wHour == 2 && loc.wMinute == 0);
+    fb.wMinute = 30;
+    CHECK(SystemTimeToTzSpecificLocalTime(NULL, &fb, &loc) && loc.wHour == 2 && loc.wMinute == 30);
+}
+
+/* DST transitions with explicit rules, both directions, at +-1 minute. Windows gives DaylightDate in local standard
+ * time and StandardDate in local daylight time: both CET transitions are at 01:00 UTC (bug: DST ended at 02:00 UTC,
+ * the fall-back hour UTC 01:00-01:59 was an hour off); a local time in the repeated hour counts as daylight time */
+static int tz_conv(const TIME_ZONE_INFORMATION *tz, int to_local, WORD y, WORD mo, WORD d, WORD h, WORD mi,
+                   WORD ey, WORD emo, WORD ed, WORD eh, WORD emi)
+{
+    SYSTEMTIME in = { y, mo, 0, d, h, mi, 0, 0 }, out = { 0 };
+    BOOL ok = to_local ? SystemTimeToTzSpecificLocalTime(tz, &in, &out) : TzSpecificLocalTimeToSystemTime(tz, &in, &out);
+    if (ok && out.wYear == ey && out.wMonth == emo && out.wDay == ed && out.wHour == eh && out.wMinute == emi) return 1;
+    printf("  tz %s %04u-%02u-%02u %02u:%02u -> %d %04u-%02u-%02u %02u:%02u\n", to_local ? "utc->local" : "local->utc",
+           y, mo, d, h, mi, ok, out.wYear, out.wMonth, out.wDay, out.wHour, out.wMinute);
+    return 0;
+}
+static void test_tz_rules(void)
+{
+    TIME_ZONE_INFORMATION cet = { 0 };
+    cet.Bias = -60; cet.DaylightBias = -60;
+    cet.StandardDate = (SYSTEMTIME){ 0, 10, 0, 5, 3, 0, 0, 0 };
+    cet.DaylightDate = (SYSTEMTIME){ 0, 3, 0, 5, 2, 0, 0, 0 };
+    /* spring forward 2024-03-31 01:00 UTC: 01:59 CET -> 03:00 CEST */
+    CHECK(tz_conv(&cet, 1, 2024, 3, 31, 0, 59, 2024, 3, 31, 1, 59));
+    CHECK(tz_conv(&cet, 1, 2024, 3, 31, 1, 0, 2024, 3, 31, 3, 0));
+    CHECK(tz_conv(&cet, 1, 2024, 3, 31, 1, 1, 2024, 3, 31, 3, 1));
+    CHECK(tz_conv(&cet, 0, 2024, 3, 31, 1, 59, 2024, 3, 31, 0, 59));
+    CHECK(tz_conv(&cet, 0, 2024, 3, 31, 3, 0, 2024, 3, 31, 1, 0));
+    CHECK(tz_conv(&cet, 0, 2024, 3, 31, 3, 1, 2024, 3, 31, 1, 1));
+    /* fall back 2024-10-27 01:00 UTC: 02:59 CEST -> 02:00 CET; the hour 02:00-02:59 local comes twice */
+    CHECK(tz_conv(&cet, 1, 2024, 10, 27, 0, 59, 2024, 10, 27, 2, 59));
+    CHECK(tz_conv(&cet, 1, 2024, 10, 27, 1, 0, 2024, 10, 27, 2, 0));
+    CHECK(tz_conv(&cet, 1, 2024, 10, 27, 1, 30, 2024, 10, 27, 2, 30));
+    CHECK(tz_conv(&cet, 1, 2024, 10, 27, 1, 59, 2024, 10, 27, 2, 59));
+    CHECK(tz_conv(&cet, 1, 2024, 10, 27, 2, 0, 2024, 10, 27, 3, 0));
+    CHECK(tz_conv(&cet, 0, 2024, 10, 27, 1, 59, 2024, 10, 26, 23, 59));
+    CHECK(tz_conv(&cet, 0, 2024, 10, 27, 2, 30, 2024, 10, 27, 0, 30));   /* repeated hour: daylight */
+    CHECK(tz_conv(&cet, 0, 2024, 10, 27, 3, 0, 2024, 10, 27, 2, 0));
+    /* southern hemisphere, Sydney: DST from the first Sunday of October 02:00 AEST to the first Sunday of April
+     * 03:00 AEDT (start > end in the year); 2024: ends 04-06 16:00 UTC, starts 10-05 16:00 UTC */
+    TIME_ZONE_INFORMATION syd = { 0 };
+    syd.Bias = -600; syd.DaylightBias = -60;
+    syd.StandardDate = (SYSTEMTIME){ 0, 4, 0, 1, 3, 0, 0, 0 };
+    syd.DaylightDate = (SYSTEMTIME){ 0, 10, 0, 1, 2, 0, 0, 0 };
+    CHECK(tz_conv(&syd, 1, 2024, 1, 15, 0, 0, 2024, 1, 15, 11, 0));
+    CHECK(tz_conv(&syd, 1, 2024, 7, 15, 0, 0, 2024, 7, 15, 10, 0));
+    CHECK(tz_conv(&syd, 1, 2024, 4, 6, 15, 59, 2024, 4, 7, 2, 59));
+    CHECK(tz_conv(&syd, 1, 2024, 4, 6, 16, 0, 2024, 4, 7, 2, 0));
+    CHECK(tz_conv(&syd, 1, 2024, 4, 6, 16, 59, 2024, 4, 7, 2, 59));
+    CHECK(tz_conv(&syd, 1, 2024, 4, 6, 17, 0, 2024, 4, 7, 3, 0));
+    CHECK(tz_conv(&syd, 1, 2024, 10, 5, 15, 59, 2024, 10, 6, 1, 59));
+    CHECK(tz_conv(&syd, 1, 2024, 10, 5, 16, 0, 2024, 10, 6, 3, 0));
+    CHECK(tz_conv(&syd, 0, 2024, 4, 7, 2, 30, 2024, 4, 6, 15, 30));   /* repeated hour: daylight */
+    CHECK(tz_conv(&syd, 0, 2024, 4, 7, 3, 0, 2024, 4, 6, 17, 0));
+    CHECK(tz_conv(&syd, 0, 2024, 10, 6, 1, 59, 2024, 10, 5, 15, 59));
+    CHECK(tz_conv(&syd, 0, 2024, 10, 6, 3, 0, 2024, 10, 5, 16, 0));
+    /* across New Year: the local year's rules */
+    CHECK(tz_conv(&syd, 1, 2024, 12, 31, 13, 30, 2025, 1, 1, 0, 30));
+    CHECK(tz_conv(&syd, 0, 2025, 1, 1, 0, 30, 2024, 12, 31, 13, 30));
+    /* no DaylightDate: Bias alone, StandardBias does not count (Windows, Wine's kernel32 time tests) */
+    TIME_ZONE_INFORMATION nodst = { 0 };
+    nodst.Bias = -60; nodst.StandardBias = -123; nodst.DaylightBias = 456;
+    CHECK(tz_conv(&nodst, 1, 2024, 7, 1, 12, 0, 2024, 7, 1, 13, 0));
+    CHECK(tz_conv(&nodst, 0, 2024, 7, 1, 13, 0, 2024, 7, 1, 12, 0));
+    /* an out-of-range month in a rule never matches: standard time all year */
+    TIME_ZONE_INFORMATION bad = cet;
+    bad.DaylightDate.wMonth = 13;
+    CHECK(tz_conv(&bad, 1, 2024, 7, 1, 12, 0, 2024, 7, 1, 13, 0));
+    /* invalid relative rules (week 6, day of week 7, hour 24): FALSE, or TRUE with an in-range result */
+    static const SYSTEMTIME rules[] = { { 0, 3, 0, 6, 2, 0, 0, 0 }, { 0, 3, 7, 5, 2, 0, 0, 0 }, { 0, 3, 0, 5, 24, 0, 0, 0 }, { 0, 3, 0, 0, 2, 0, 0, 0 } };
+    for (size_t i = 0; i < sizeof rules / sizeof *rules; i++) {
+        bad = cet; bad.DaylightDate = rules[i];
+        SYSTEMTIME u = { 2024, 7, 0, 1, 12, 0, 0, 0 }, o = { 7 };
+        SetLastError(0);
+        BOOL ok = SystemTimeToTzSpecificLocalTime(&bad, &u, &o);
+        CHECK(ok ? o.wYear == 2024 && o.wMonth == 7 && o.wDay == 1 && (o.wHour == 13 || o.wHour == 14) && o.wMinute == 0
+                 : GetLastError() == ERROR_INVALID_PARAMETER && o.wYear == 7);
+    }
+    /* results before 1601 fail without writing: 1601-01-01 00:00 UTC west of UTC, local east of UTC */
+    TIME_ZONE_INFORMATION est = { 0 }; est.Bias = 300;
+    SYSTEMTIME first = { 1601, 1, 0, 1, 0, 0, 0, 0 }, o = { 7 };
+    SetLastError(0);
+    CHECK(!SystemTimeToTzSpecificLocalTime(&est, &first, &o) && GetLastError() == ERROR_INVALID_PARAMETER && o.wYear == 7);
+    SetLastError(0);
+    CHECK(!TzSpecificLocalTimeToSystemTime(&cet, &first, &o) && GetLastError() == ERROR_INVALID_PARAMETER && o.wYear == 7);
+    CHECK(TzSpecificLocalTimeToSystemTime(&est, &first, &o) && o.wYear == 1601 && o.wHour == 5 && o.wDayOfWeek == 1);
+    /* the NULL zone (the current one) with an invalid input */
+    SYSTEMTIME zero = { 0 };
+    o.wYear = 7;
+    SetLastError(0);
+    CHECK(!SystemTimeToTzSpecificLocalTime(NULL, &zero, &o) && GetLastError() == ERROR_INVALID_PARAMETER && o.wYear == 7);
+    SetLastError(0);
+    CHECK(!TzSpecificLocalTimeToSystemTime(NULL, &zero, &o) && GetLastError() == ERROR_INVALID_PARAMETER && o.wYear == 7);
+    /* century leap rules: 1900 and 2100 are no leap years, 2000 is */
+    static const SYSTEMTIME noleap[] = { { 1900, 2, 0, 29, 0, 0, 0, 0 }, { 2100, 2, 0, 29, 0, 0, 0, 0 }, { 1700, 2, 0, 29, 0, 0, 0, 0 } };
+    for (size_t i = 0; i < sizeof noleap / sizeof *noleap; i++) {
+        FILETIME f = { 1, 2 };
+        SetLastError(0);
+        CHECK(!SystemTimeToFileTime(&noleap[i], &f) && GetLastError() == ERROR_INVALID_PARAMETER && f.dwLowDateTime == 1 && f.dwHighDateTime == 2);
+    }
+    SYSTEMTIME l2000 = { 2000, 2, 0, 29, 12, 0, 0, 0 }, r; FILETIME f;
+    CHECK(SystemTimeToFileTime(&l2000, &f) && FileTimeToSystemTime(&f, &r) && r.wYear == 2000 && r.wMonth == 2 && r.wDay == 29 && r.wDayOfWeek == 2);
+    /* the first instant: 1601-01-01 was a Monday */
+    FILETIME zf = { 0, 0 };
+    CHECK(FileTimeToSystemTime(&zf, &r) && r.wYear == 1601 && r.wMonth == 1 && r.wDay == 1 && r.wDayOfWeek == 1 && !r.wHour && !r.wMilliseconds);
+    /* the last FILETIME: 30828-09-14 02:48:05.477, a Thursday */
+    FILETIME top = { 0xFFFFFFFF, 0x7FFFFFFF };
+    CHECK(FileTimeToSystemTime(&top, &r) && r.wYear == 30828 && r.wMonth == 9 && r.wDay == 14 && r.wDayOfWeek == 4 &&
+          r.wHour == 2 && r.wMinute == 48 && r.wSecond == 5 && r.wMilliseconds == 477);
 }
 
 /* ---- process/thread accounting, firmware, Beep, environment, resource languages ---- */
@@ -3355,6 +3470,49 @@ int main(int argc, char **argv)
     CHECK(TzSpecificLocalTimeToSystemTime(&cet, &loc, &back) && back.wHour == 12);
     utc = (SYSTEMTIME){ 2024, 1, 0, 1, 12, 0, 0, 0 };
     CHECK(SystemTimeToTzSpecificLocalTime(&cet, &utc, &loc) && loc.wHour == 13);
+
+    /* invalid SYSTEMTIMEs fail (ERROR_INVALID_PARAMETER) without writing (bug: an all-zero one became the
+     * FILETIME 0xf8fcf928ed208000, -0001-11-30, and Guild Wars 2 asserted "out of range for unix format") */
+    {
+        static const SYSTEMTIME bad[] = { { 0 }, { 1600, 12, 0, 31, 0, 0, 0, 0 }, { 30828, 1, 0, 1, 0, 0, 0, 0 },
+                                          { 2024, 0, 0, 1, 0, 0, 0, 0 }, { 2024, 13, 0, 1, 0, 0, 0, 0 },
+                                          { 2024, 1, 0, 0, 0, 0, 0, 0 }, { 2023, 2, 0, 29, 0, 0, 0, 0 },
+                                          { 2024, 4, 0, 31, 0, 0, 0, 0 }, { 2024, 1, 0, 1, 24, 0, 0, 0 },
+                                          { 2024, 1, 0, 1, 0, 60, 0, 0 }, { 2024, 1, 0, 1, 0, 0, 60, 0 },
+                                          { 2024, 1, 0, 1, 0, 0, 0, 1000 } };
+        for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+            FILETIME f = { 0x11111111, 0x22222222 }; SYSTEMTIME o = { 7 };
+            SetLastError(0);
+            CHECK(!SystemTimeToFileTime(&bad[i], &f) && GetLastError() == ERROR_INVALID_PARAMETER);
+            CHECK(f.dwLowDateTime == 0x11111111 && f.dwHighDateTime == 0x22222222);
+            CHECK(!SystemTimeToTzSpecificLocalTime(&cet, &bad[i], &o) && GetLastError() == ERROR_INVALID_PARAMETER && o.wYear == 7);
+            CHECK(!TzSpecificLocalTimeToSystemTime(&cet, &bad[i], &o) && GetLastError() == ERROR_INVALID_PARAMETER && o.wYear == 7);
+        }
+        /* the edges: 1601-01-01 is 0, a leap day, the last valid instant; day of week is ignored on input */
+        SYSTEMTIME s0 = { 1601, 1, 6, 1, 0, 0, 0, 0 }, leapd = { 2024, 2, 0, 29, 23, 59, 59, 999 }, last = { 30827, 12, 0, 31, 23, 59, 59, 999 }, r;
+        FILETIME f;
+        CHECK(SystemTimeToFileTime(&s0, &f) && !f.dwLowDateTime && !f.dwHighDateTime);
+        CHECK(SystemTimeToFileTime(&leapd, &f) && FileTimeToSystemTime(&f, &r) && r.wYear == 2024 && r.wMonth == 2 && r.wDay == 29 &&
+              r.wHour == 23 && r.wMinute == 59 && r.wSecond == 59 && r.wMilliseconds == 999 && r.wDayOfWeek == 4);
+        CHECK(SystemTimeToFileTime(&last, &f) && FileTimeToSystemTime(&f, &r) && r.wYear == 30827 && r.wMonth == 12 && r.wDay == 31);
+        /* a 2100 date (past 2038: no 32-bit time_t on i386) */
+        SYSTEMTIME y2100 = { 2100, 3, 0, 1, 1, 2, 3, 4 };
+        CHECK(SystemTimeToFileTime(&y2100, &f) && ((ULONGLONG)f.dwHighDateTime << 32 | f.dwLowDateTime) == 157520197230040000ULL);
+        CHECK(FileTimeToSystemTime(&f, &r) && r.wYear == 2100 && r.wMonth == 3 && r.wDay == 1 && r.wDayOfWeek == 1 && r.wMilliseconds == 4);
+        /* the 9999-12-31 "never expires" sentinel (bug, i386: 32-bit time_t made it garbage) and the top-bit limit */
+        SYSTEMTIME y9999 = { 9999, 12, 0, 31, 23, 59, 59, 999 };
+        CHECK(SystemTimeToFileTime(&y9999, &f) && ((ULONGLONG)f.dwHighDateTime << 32 | f.dwLowDateTime) == 2650467743999990000ULL);
+        CHECK(FileTimeToSystemTime(&f, &r) && r.wYear == 9999 && r.wMonth == 12 && r.wDay == 31 && r.wHour == 23 && r.wMilliseconds == 999 && r.wDayOfWeek == 5);
+        FILETIME top = { 0xFFFFFFFF, 0x7FFFFFFF }, bit63 = { 0, 0x80000000 };
+        CHECK(FileTimeToSystemTime(&top, &r) && r.wYear == 30828);
+        SetLastError(0);
+        CHECK(!FileTimeToSystemTime(&bit63, &r) && GetLastError() == ERROR_INVALID_PARAMETER);
+        /* negative FILETIMEs fail */
+        FILETIME neg = { 0xed208000, 0xf8fcf928 }; r.wYear = 7;
+        SetLastError(0);
+        CHECK(!FileTimeToSystemTime(&neg, &r) && GetLastError() == ERROR_INVALID_PARAMETER && r.wYear == 7);
+    }
+    test_tz_rules();
 
     /* thread pool: work, timers, waits, completion actions, cleanup groups, legacy APIs */
     LONG wc = 0;
