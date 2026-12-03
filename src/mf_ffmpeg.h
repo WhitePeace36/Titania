@@ -26,7 +26,7 @@ extern "C" {
     X(avc, avcodec_find_decoder) X(avc, avcodec_alloc_context3) X(avc, avcodec_parameters_to_context) X(avc, avcodec_open2) \
     X(avc, avcodec_send_packet) X(avc, avcodec_receive_frame) X(avc, avcodec_free_context) X(avc, avcodec_flush_buffers) \
     X(avc, av_packet_alloc) X(avc, av_packet_free) X(avc, av_packet_unref) X(avc, av_packet_ref) X(avc, av_new_packet) \
-    X(avu, av_log_set_level) X(avu, av_frame_alloc) X(avu, av_frame_free) X(avu, av_frame_unref) X(avu, av_malloc) X(avu, av_free) \
+    X(avu, av_log_set_level) X(avu, av_dict_get) X(avu, av_frame_alloc) X(avu, av_frame_free) X(avu, av_frame_unref) X(avu, av_malloc) X(avu, av_free) \
     X(avu, av_mallocz) X(avu, av_channel_layout_default) X(avu, av_channel_layout_uninit) X(avu, av_channel_layout_copy) \
     X(avu, av_image_get_buffer_size) X(avu, av_image_fill_arrays) X(avu, av_image_fill_linesizes) X(avu, av_get_bytes_per_sample) \
     X(sws, sws_getContext) X(sws, sws_scale) X(sws, sws_freeContext) \
@@ -86,4 +86,7 @@ HRESULT tt_av_output_type(IMFMediaType_ *want, IMFMediaType_ *native, TtAvOut *o
 HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMFSample_ **out);
 LONGLONG tt_av_to_100ns(int64_t t, AVRational tb);
 HRESULT tt_av_sample(const uint8_t *data, size_t n, LONGLONG ts, LONGLONG dur, IMFSample_ **out);
+/* the container and the demuxed streams of a reader made by tt_mf_create_reader (src/mfreader.cpp) */
+AVFormatContext *tt_mf_reader_format(IMFSourceReader_ *r);
+AVStream *tt_mf_reader_stream(IMFSourceReader_ *r, DWORD index);
 #endif

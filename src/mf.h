@@ -446,6 +446,9 @@ HRESULT tt_mf_create_presentation_descriptor(DWORD n, IMFStreamDescriptor_ **sds
 bool tt_mf_source_origin(tt::IUnknown *source, char **url, IMFByteStream_ **bs);
 /* mfreader.cpp: "file:///C:/a.mp4", "C:\\a.mp4" or a network URL -> what FFmpeg opens (malloc'ed) */
 char *tt_mf_unix_url(const WCHAR *url);
+/* a source reader on a Unix path/URL or a byte stream without MFStartup (wmvcore); its streams are the
+ * container's audio and video streams in order. MF_E_UNSUPPORTED_BYTESTREAM_TYPE without FFmpeg. */
+HRESULT tt_mf_create_reader(const char *url, IMFByteStream_ *bs, IMFSourceReader_ **out);
 /* mftransform.cpp: a Titania FFmpeg decoder (compressed `in`) or converter (uncompressed `in`) */
 HRESULT tt_mf_create_transform(IMFMediaType_ *in, IMFTransform_ **out);
 /* runs fn(ctx) on a new Windows thread (it may call Windows-facing functions); false on failure */

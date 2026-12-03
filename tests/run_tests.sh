@@ -1099,6 +1099,22 @@ if command -v ffmpeg >/dev/null && [ "$B" != build32 ]; then
 else skip "dshow playback" "no ffmpeg(1), or the 32-bit runtime (no 32-bit FFmpeg)"; fi
 fi
 #@ dshow
+run "wmvcore (Windows Media Format SDK: sync/async reader API without media, profile manager, editor, writer stubs, URL helpers)" "WMVCORE OK" env TITANIA_STRICT=1 ../titania wmvcore.exe
+#@ wmvcore
+if want wmvcore; then
+# a WMV2/WMA2 ASF clip by ffmpeg(1): 64x48 at 10 fps, top half red for 1 s then green, bottom half blue, key frames every
+# 0.5 s, a stereo sine, title/author tags; 64-bit runtime only (no 32-bit FFmpeg)
+if command -v ffmpeg >/dev/null && [ "$B" != build32 ]; then
+    (cd $T && ffmpeg -loglevel error -y -f lavfi -i "color=c=red:s=64x48:r=10:d=1,format=yuv420p[a];color=c=green:s=64x48:r=10:d=1,format=yuv420p[b];[a][b]concat=n=2:v=1:a=0,drawbox=y=24:w=64:h=24:color=blue:t=fill" \
+        -f lavfi -i sine=frequency=440:sample_rate=44100 -t 2 -ac 2 -c:v wmv2 -g 5 -b:v 300k -c:a wmav2 -metadata title="Titania test" -metadata author="Tester" wmvcore.wmv \
+     && echo "not a media file" > wmvcore_notmedia.txt) || rm -f $T/wmvcore.wmv
+    if [ -f $T/wmvcore.wmv ]; then
+        run "wmvcore media (IWMSyncReader on a WMV2/WMA2 clip: outputs, colours, seeking, selection, compressed samples, allocators; IWMReader callbacks, pacing, user clock, pause; editor)" "WMVCORE MEDIA OK" \
+            env TITANIA_STRICT=1 ../titania wmvcore.exe media wmvcore.wmv wmvcore_notmedia.txt
+    else skip "wmvcore media" "ffmpeg(1) could not make the WMV2/WMA2 clip"; fi
+else skip "wmvcore media" "no ffmpeg(1), or the 32-bit runtime (no 32-bit FFmpeg)"; fi
+fi
+#@ wmvcore
 run "formatmsg (FormatMessage: system/ntdll/module message tables, inserts, formats, wrapping, languages, errors)" "FORMATMSG OK" env TITANIA_STRICT=1 ../titania formatmsg.exe
 run "richedit (riched20/msftedit/riched32: classes, text and RTF in/out, selections, formats, links and EN_LINK, read-only license display with scrolling, lines, find, undo, notifications)" "RICHEDIT OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania richedit.exe
 run "usp10 (Uniscribe: itemization and bidi levels, shaping with HarfBuzz and the cmap fallback, placement, drawing, carets, breaks, digit substitution, OpenType tags, script caches, ScriptString)" "USP10 OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania usp10.exe

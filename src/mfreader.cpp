@@ -214,6 +214,8 @@ class SourceReader final : public tt::Com<SourceReader, IMFSourceReader_> {
     }
 
 public:
+    AVFormatContext *format() const { return fmt_; }
+    AVStream *av_stream(DWORD i) const { return i < streams_.size() ? streams_[i].st : nullptr; }
     ~SourceReader()
     {
         for (auto &s : streams_) {
@@ -418,9 +420,17 @@ static HRESULT create_reader(const std::string &url, IMFByteStream_ *bs, IMFAttr
     *out = r;
     return S_OK;
 }
+/* wmvcore (src/wmvcore.cpp) reads the container's details of the readers it creates */
+AVFormatContext *tt_mf_reader_format(IMFSourceReader_ *r) { return static_cast<SourceReader *>(r)->format(); }
+AVStream *tt_mf_reader_stream(IMFSourceReader_ *r, DWORD index) { return static_cast<SourceReader *>(r)->av_stream(index); }
 #else
 static HRESULT create_reader(const std::string &, IMFByteStream_ *, IMFAttributes_ *, IMFSourceReader_ **) { return MF_E_UNSUPPORTED_BYTESTREAM_TYPE; }
 #endif
+HRESULT tt_mf_create_reader(const char *url, IMFByteStream_ *bs, IMFSourceReader_ **out)
+{
+    *out = nullptr;
+    return create_reader(url ? url : "", bs, nullptr, out);
+}
 
 /* "file:///C:/dir/a.mp4", "C:\\dir\\a.mp4" or a network URL */
 char *tt_mf_unix_url(const WCHAR *url)
