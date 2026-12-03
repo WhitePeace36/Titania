@@ -205,7 +205,8 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
   renderer's window lives on a thread of its own; `IVideoWindow::put_Owner` makes it a child of the
   application's window. Not yet: amstream (its `IDirectDrawMediaStream` path needs ddraw), VMR-7
   renderless (DirectDraw), VMR mixing of several streams (extra pins), `IAMStreamSelect`, the
-  WM ASF Reader, frame stepping, decoders as separate filters, 32-bit (no 32-bit FFmpeg).
+  WM ASF Reader, frame stepping, decoders as separate filters. 32-bit programs play through the same code
+  on the 32-bit FFmpeg (topic 131; its decoder set is in packaging/ffmpeg.sh).
 - **Windows Media Format SDK** (`src/wmvcore.cpp`): `IWMSyncReader(2)` and the asynchronous `IWMReader`
   wrap a source reader of their own (`tt_mf_create_reader`; container details through
   `tt_mf_reader_format`/`tt_mf_reader_stream`). Stream numbers are the ASF ones, outputs list audio

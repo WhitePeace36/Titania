@@ -654,14 +654,14 @@ remote_tests() {
     fi
 }
 #@ remote
-dshow_clips() {  # DirectShow test clips in $T (tests/dshow.c)
-    [ -f $T/dshow_odd2.avi ] && return 0
+dshow_clips() {  # DirectShow test clips in $T (tests/dshow.c); codecs the minimal 32-bit FFmpeg decodes too
+    [ -f $T/dshow_odd2.avi ] && ffprobe -v error -show_entries stream=codec_name -of csv=p=0 $T/dshow_odd2.avi 2>/dev/null | grep -qx h264 && return 0
     (cd $T && ffmpeg -loglevel error -y -f lavfi -i color=c=red:s=64x24:r=10,pad=64:48:0:0:blue -f lavfi -i sine=frequency=440:sample_rate=44100 -t 2 -ac 2 \
             -c:v libx264 -g 5 -pix_fmt yuv420p -c:a aac dshow.mp4 \
         && ffmpeg -loglevel error -y -f lavfi -i color=c=red:s=64x24:r=10,pad=64:48:0:0:blue -t 2 -c:v mpeg4 -q:v 2 dshow.avi \
         && ffmpeg -loglevel error -y -f lavfi -i sine=frequency=1000:sample_rate=8000 -t 0.5 -ac 1 -c:a pcm_s16le dshow.wav \
-        && ffmpeg -loglevel error -y -f lavfi -i color=c=blue:s=640x481:r=5,drawbox=x=0:y=0:w=640:h=240:color=red:t=fill -t 0.6 -c:v ffv1 -pix_fmt yuv444p dshow_odd1.avi \
-        && ffmpeg -loglevel error -y -f lavfi -i color=c=blue:s=853x481:r=5,drawbox=x=0:y=0:w=853:h=240:color=red:t=fill -t 0.6 -c:v ffv1 -pix_fmt yuv444p dshow_odd2.avi \
+        && ffmpeg -loglevel error -y -f lavfi -i color=c=blue:s=640x481:r=5,drawbox=x=0:y=0:w=640:h=240:color=red:t=fill -t 0.6 -c:v libx264 -qp 0 -bf 0 -pix_fmt yuv444p dshow_odd1.avi \
+        && ffmpeg -loglevel error -y -f lavfi -i color=c=blue:s=853x481:r=5,drawbox=x=0:y=0:w=853:h=240:color=red:t=fill -t 0.6 -c:v libx264 -qp 0 -bf 0 -pix_fmt yuv444p dshow_odd2.avi \
         && echo "not a media file" > notmedia.txt)
 }
 wayland_tests() {  # compositor-label
@@ -784,10 +784,10 @@ wayland_tests() {  # compositor-label
     else skip "d3dbench d3d8/9/10/11" "set TITANIA_DLL_PATH to a DXVK build with d3d8/d3d9/d3d10core/d3d11"; fi
     #@ dshow
     # DirectShow video on screen: the video window as a child of the game's window, VMR-9 windowless, VMR-9 renderless into DXVK d3d9 textures
-    if command -v ffmpeg >/dev/null && [ "$B" != build32 ] && have_dll d3d9.dll; then
+    if command -v ffmpeg >/dev/null && [ -n "$HAVE_AV" ] && have_dll d3d9.dll; then
         want dshow && dshow_clips
         run_dxvk "dshow VMR-9 (video window child, windowless, renderless allocator-presenter with DXVK d3d9)" "DSHOW VMR9 OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_AUDIO=null ../titania dshow.exe vmr9
-    else skip "dshow VMR-9" "no ffmpeg(1), the 32-bit runtime, or no DXVK d3d9.dll in TITANIA_DLL_PATH"; fi
+    else skip "dshow VMR-9" "no ffmpeg(1), no FFmpeg for this runtime (titania --ffmpeg), or no DXVK d3d9.dll in TITANIA_DLL_PATH"; fi
     #@ dshow
     # D3D12: VKD3D-Proton (d3d12 + d3d12core) presents itself; DXGI comes from DXVK's dxgi.dll
     if have_dll d3d12.dll && have_dll d3d12core.dll && have_dll dxgi.dll; then
@@ -1131,8 +1131,8 @@ fi
 run "dshow (DirectShow: filter graph manager, events, system clock, allocator, File Source, renderers and Sample Grabber without media)" "DSHOW OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania dshow.exe
 #@ dshow
 if want dshow; then
-# playback decodes with FFmpeg (64-bit runtime only): clips made by ffmpeg(1), top half red, bottom half blue
-if command -v ffmpeg >/dev/null && [ "$B" != build32 ]; then
+# playback decodes with FFmpeg (a runtime that has it, HAVE_AV): clips made by ffmpeg(1), top half red, bottom half blue
+if command -v ffmpeg >/dev/null && [ -n "$HAVE_AV" ]; then
     dshow_clips
     run "dshow playback (FFmpeg splitter: RenderFile to EC_COMPLETE, sample grabber colours, seeking, Stop/Run, video window as a child window, VMR-9 windowless)" "DSHOW MEDIA OK" \
         env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania dshow.exe media
@@ -1140,15 +1140,15 @@ if command -v ffmpeg >/dev/null && [ "$B" != build32 ]; then
         run "dshow without the $st decoder (that stream ends at once, the graph completes; scaler: EC_ERRORABORT)" "DSHOW NODECODER OK" \
             env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_TEST_DSHOW_DECODER_FAIL=$st ../titania dshow.exe nodecoder
     done
-else skip "dshow playback" "no ffmpeg(1), or the 32-bit runtime (no 32-bit FFmpeg)"; fi
+else skip "dshow playback" "no ffmpeg(1), or no FFmpeg for this runtime (titania --ffmpeg; 32-bit: lib32-ffmpeg or make deps)"; fi
 fi
 #@ dshow
 run "wmvcore (Windows Media Format SDK: sync/async reader API without media, profile manager, editor, writer stubs, URL helpers)" "WMVCORE OK" env TITANIA_STRICT=1 ../titania wmvcore.exe
 #@ wmvcore
 if want wmvcore; then
 # a WMV2/WMA2 ASF clip by ffmpeg(1): 64x48 at 10 fps, top half red for 1 s then green, bottom half blue, key frames every
-# 0.5 s, a stereo sine, title/author tags; 64-bit runtime only (no 32-bit FFmpeg)
-if command -v ffmpeg >/dev/null && [ "$B" != build32 ]; then
+# 0.5 s, a stereo sine, title/author tags; in a runtime that has FFmpeg (HAVE_AV)
+if command -v ffmpeg >/dev/null && [ -n "$HAVE_AV" ]; then
     (cd $T && ffmpeg -loglevel error -y -f lavfi -i "color=c=red:s=64x48:r=10:d=1,format=yuv420p[a];color=c=green:s=64x48:r=10:d=1,format=yuv420p[b];[a][b]concat=n=2:v=1:a=0,drawbox=y=24:w=64:h=24:color=blue:t=fill" \
         -f lavfi -i sine=frequency=440:sample_rate=44100 -t 2 -ac 2 -c:v wmv2 -g 5 -b:v 300k -c:a wmav2 -metadata title="Titania test" -metadata author="Tester" wmvcore.wmv \
      && echo "not a media file" > wmvcore_notmedia.txt) || rm -f $T/wmvcore.wmv
@@ -1156,7 +1156,7 @@ if command -v ffmpeg >/dev/null && [ "$B" != build32 ]; then
         run "wmvcore media (IWMSyncReader on a WMV2/WMA2 clip: outputs, colours, seeking, selection, compressed samples, allocators; IWMReader callbacks, pacing, user clock, pause; editor)" "WMVCORE MEDIA OK" \
             env TITANIA_STRICT=1 ../titania wmvcore.exe media wmvcore.wmv wmvcore_notmedia.txt
     else skip "wmvcore media" "ffmpeg(1) could not make the WMV2/WMA2 clip"; fi
-else skip "wmvcore media" "no ffmpeg(1), or the 32-bit runtime (no 32-bit FFmpeg)"; fi
+else skip "wmvcore media" "no ffmpeg(1), or no FFmpeg for this runtime (titania --ffmpeg; 32-bit: lib32-ffmpeg or make deps)"; fi
 fi
 #@ wmvcore
 run "formatmsg (FormatMessage: system/ntdll/module message tables, inserts, formats, wrapping, languages, errors)" "FORMATMSG OK" env TITANIA_STRICT=1 ../titania formatmsg.exe
