@@ -1215,6 +1215,56 @@ static WINAPI NTSTATUS_ tt_NtQueryValueKey(HANDLE k, UNICODE_STRING *name, int c
     data.resize(size);
     return value_info(cls, n, type, data, buf, len, ret);
 }
+/* NtQueryLicenseValue: a value of the license policy, which Windows keeps as one blob in
+ * HKLM\SYSTEM\CurrentControlSet\Control\ProductOptions "ProductPolicy": a header { total size, size of
+ * the values, size of the end marker, 2 reserved }, then per value { WORD record size, name size, type,
+ * data size; DWORD flags, reserved; name; data }. A prefix without that value has no license values
+ * (STATUS_OBJECT_NAME_NOT_FOUND, what Windows answers for a name it does not have); a value that does not
+ * fit gives STATUS_BUFFER_TOO_SMALL with the size it needs. */
+static WINAPI NTSTATUS_ tt_NtQueryLicenseValue(UNICODE_STRING *name, ULONG *type, void *data, ULONG len, ULONG *ret)
+{
+    if (!name || !name->Buffer || !name->Length || !ret) return ST_INVALID_PARAMETER;
+    FN(rgv, "advapi32", RegGetValueW, LONG (WINAPI *RegGetValueW_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *));
+    static const char16_t key[] = u"SYSTEM\\CurrentControlSet\\Control\\ProductOptions";
+    DWORD size = 0;
+    HANDLE hklm = (HANDLE)(intptr_t)(LONG)0x80000002;
+    if (rgv(hklm, (const WCHAR *)key, (const WCHAR *)u"ProductPolicy", 8 /* RRF_RT_REG_BINARY */, NULL, NULL, &size) || size < 20) return ST_OBJECT_NAME_NOT_FOUND;
+    std::vector<BYTE> blob(size);
+    if (rgv(hklm, (const WCHAR *)key, (const WCHAR *)u"ProductPolicy", 8, NULL, blob.data(), &size)) return ST_OBJECT_NAME_NOT_FOUND;
+    blob.resize(size);
+    auto rd16 = [&](size_t o) { return (ULONG)(blob[o] | blob[o + 1] << 8); };
+    ULONG values = blob[4] | blob[5] << 8 | blob[6] << 16 | (ULONG)blob[7] << 24;
+    size_t end = 20 + (size_t)values < blob.size() ? 20 + (size_t)values : blob.size();
+    ULONG nl = name->Length & ~1u;
+    for (size_t o = 20; o + 16 <= end;) {
+        ULONG rec = rd16(o), cbn = rd16(o + 2), vt = rd16(o + 4), cbd = rd16(o + 6);
+        if (rec < 16 || o + rec > end || 16 + (size_t)cbn + cbd > rec) break;   /* damaged: no further values */
+        if (cbn == nl) {
+            const BYTE *n = blob.data() + o + 16;
+            bool eq = true;
+            for (ULONG i = 0; i < nl / 2 && eq; i++) {
+                char16_t a = (char16_t)(n[2 * i] | n[2 * i + 1] << 8), b = (char16_t)name->Buffer[i];
+                if (a < 128 && b < 128) eq = tolower(a) == tolower(b); else eq = a == b;
+            }
+            if (eq) {
+                *ret = cbd;
+                if (type) *type = vt;
+                if (len < cbd || (!data && cbd)) return ST_BUFFER_TOO_SMALL;
+                if (cbd) memcpy(data, n + cbn, cbd);
+                return ST_SUCCESS;
+            }
+        }
+        o += rec;
+    }
+    return ST_OBJECT_NAME_NOT_FOUND;
+}
+/* RtlDisownModuleHeapAllocation: hands a heap block to the process for Windows' per-module leak accounting,
+ * which Titania does not keep: nothing to do for a valid block */
+static WINAPI NTSTATUS_ tt_RtlDisownModuleHeapAllocation(HANDLE heap, void *p)
+{
+    if (!heap || !p) return ST_INVALID_PARAMETER;
+    return ST_SUCCESS;
+}
 static WINAPI NTSTATUS_ tt_NtEnumerateValueKey(HANDLE k, ULONG index, int cls, void *buf, ULONG len, ULONG *ret)
 {
     FN(rev, "advapi32", RegEnumValueW, LONG (WINAPI *RegEnumValueW_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *));
@@ -1589,7 +1639,7 @@ TT_EXPORTS("ntdll", ntdll_nt,
     TT_X(NtQueryInformationThread), TT_X(NtSetInformationThread), TT_X(NtYieldExecution), TT_X(NtQueryObject),
     TT_X(NtDuplicateObject), TT_X(NtWaitForMultipleObjects), TT_X(NtWaitForSingleObject), TT_X(NtFreeVirtualMemory), TT_X(NtProtectVirtualMemory),
     TT_X(NtQueryVirtualMemory), TT_X(NtFlushInstructionCache), TT_X(NtCreateKey), TT_X(NtOpenKey), TT_X(NtOpenKeyEx),
-    TT_X(NtDeleteKey), TT_X(NtFlushKey), TT_X(NtSetValueKey), TT_X(NtDeleteValueKey), TT_X(NtQueryValueKey),
+    TT_X(NtDeleteKey), TT_X(NtFlushKey), TT_X(NtSetValueKey), TT_X(NtDeleteValueKey), TT_X(NtQueryValueKey), TT_X(NtQueryLicenseValue), { "ZwQueryLicenseValue", (void *)tt_NtQueryLicenseValue }, TT_X(RtlDisownModuleHeapAllocation),
     TT_X(NtEnumerateValueKey), TT_X(NtEnumerateKey), TT_X(NtQueryKey), TT_X(RtlFormatCurrentUserKeyPath), TT_X(RtlOpenCurrentUser),
     TT_X(NtCreateKeyTransacted), TT_X(NtOpenKeyTransacted), TT_X(NtOpenKeyTransactedEx), TT_X(NtRenameKey), TT_X(NtNotifyChangeKey),
     TT_X(NtNotifyChangeMultipleKeys), TT_X(NtQueryMultipleValueKey), TT_X(NtLoadKey), TT_X(NtLoadKey2), TT_X(NtLoadKeyEx),

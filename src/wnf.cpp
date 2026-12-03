@@ -1,0 +1,207 @@
+/*
+ * Windows Notification Facility (ntdll NtQueryWnfStateData, RtlSubscribeWnfStateChangeNotification):
+ * named session states that system components publish and programs read or watch.
+ *
+ * Titania publishes one: the foreground window's process id (WNF_SHEL state 15, a DWORD), which the shell
+ * keeps on Windows and which GameInput's service (GameInputRedistService, src/redist.cpp entry "gameinput")
+ * reads to deliver input only to the foreground process (GameInputDefaultFocusPolicy): with no foreground
+ * process it blocks every client. user32 publishes it when a window of the process is activated (the
+ * compositor's keyboard focus; ShowWindow/SetForegroundWindow without a compositor) and clears it when that
+ * ends. It is session-wide: a session table (tt_session_shm_name "wnf") holding one 64-bit word, change stamp
+ * << 32 | pid, and a futex sequence that every change bumps. A pid that is gone reads as 0.
+ *
+ * Every other state is one that was never written: no data, change stamp 0, and a subscription that never
+ * fires. Callbacks run on one Titania thread per process (a Windows thread, as ntdll's WNF worker), in
+ * order, after the subscription's stamp: a state changed before the subscription is delivered at once.
+ */
+#include "titania.h"
+#include "xwindow.h"
+#include <linux/futex.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+typedef int32_t NTSTATUS_;
+const NTSTATUS_ ST_SUCCESS = 0, ST_INVALID_PARAMETER = (NTSTATUS_)0xC000000D, ST_NO_MEMORY = (NTSTATUS_)0xC0000017,
+                ST_BUFFER_TOO_SMALL = (NTSTATUS_)0xC0000023;
+const uint64_t WNF_SHEL_FOREGROUND = 0x0D83063EA3BC7875ull;   /* WNF_SHEL, sequence 15: the foreground process id */
+
+struct page { uint32_t magic, seq, cookie, pad; uint64_t fg; };
+const uint32_t MAGIC = 0x666e7754u;   /* 'Twnf' */
+page *shared;
+int shared_state;   /* 0 not tried, 1 mapped */
+pthread_mutex_t init_lock = PTHREAD_MUTEX_INITIALIZER;
+
+page *map_page()
+{
+    if (__atomic_load_n(&shared_state, __ATOMIC_ACQUIRE)) return shared;
+    tt::ScopedLock l(init_lock);
+    if (shared_state) return shared;
+    char name[96]; uint64_t cookie = 0;
+    void *p = MAP_FAILED;
+    int fd = tt_session_shm_name(name, sizeof name, "wnf", &cookie) ? tt_session_shm_open(name) : -1;
+    if (fd >= 0) {
+        struct stat st;
+        if (!fstat(fd, &st) && st.st_uid == getuid() && !(st.st_mode & 077) && ((size_t)st.st_size >= sizeof(page) || !ftruncate(fd, sizeof(page))))
+            p = mmap(NULL, sizeof(page), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);   /* (the mapping keeps it; the session flock goes with the fd: a sweep may unlink the name, never the mapping) */
+    }
+    if (p == MAP_FAILED) p = mmap(NULL, sizeof(page), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);   /* this process's alone */
+    if (p == MAP_FAILED) return nullptr;
+    page *pg = (page *)p;
+    uint32_t c = (uint32_t)(cookie ^ (cookie >> 32)) | 1, zero = 0;
+    __atomic_compare_exchange_n(&pg->magic, &zero, MAGIC, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    uint32_t old = __atomic_load_n(&pg->cookie, __ATOMIC_ACQUIRE);
+    /* a table inherited from a dead pid namespace with the same inode: its foreground pid names nobody here */
+    if (old != c && __atomic_compare_exchange_n(&pg->cookie, &old, c, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        __atomic_store_n(&pg->fg, 0, __ATOMIC_RELEASE);
+    shared = pg;
+    __atomic_store_n(&shared_state, 1, __ATOMIC_RELEASE);
+    return shared;
+}
+
+void bump(page *pg)
+{
+    __atomic_add_fetch(&pg->seq, 1, __ATOMIC_ACQ_REL);
+    syscall(SYS_futex, &pg->seq, FUTEX_WAKE, INT32_MAX, NULL, NULL, 0);   /* (shared: other processes' watchers) */
+}
+
+/* the foreground state: stamp and pid (0 when its process is gone) */
+void foreground(uint32_t *stamp, uint32_t *pid)
+{
+    page *pg = map_page();
+    uint64_t w = pg ? __atomic_load_n(&pg->fg, __ATOMIC_ACQUIRE) : 0;
+    *stamp = (uint32_t)(w >> 32);
+    *pid = (uint32_t)w;
+    if (*pid && *pid != (uint32_t)getpid() && !tt_pid_alive((pid_t)*pid)) *pid = 0;
+}
+
+/* ---- subscriptions ---- */
+typedef NTSTATUS_ (WINAPI *wnf_callback)(uint64_t state, uint32_t stamp, const void *type, void *context, const void *buf, ULONG size);
+struct sub { uint64_t state; wnf_callback cb; void *ctx; uint32_t seen; bool dead; };
+pthread_mutex_t sub_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t sub_cond = PTHREAD_COND_INITIALIZER;
+std::vector<sub *> *subs;
+sub *running;              /* the subscription whose callback runs now */
+__thread bool on_watcher; /* this thread runs them */
+bool watcher_started;
+
+DWORD WINAPI watcher(void *)
+{
+    page *pg = map_page();
+    on_watcher = true;
+    for (;;) {
+        uint32_t seq = __atomic_load_n(&pg->seq, __ATOMIC_ACQUIRE);
+        uint32_t stamp, pid;
+        foreground(&stamp, &pid);
+        pthread_mutex_lock(&sub_lock);
+        for (size_t i = 0; i < subs->size(); i++) {
+            sub *s = (*subs)[i];
+            if (s->dead) { subs->erase(subs->begin() + (long)i--); delete s; continue; }
+            if (s->state != WNF_SHEL_FOREGROUND || stamp == s->seen) continue;
+            s->seen = stamp;
+            running = s;
+            pthread_mutex_unlock(&sub_lock);
+            s->cb(s->state, stamp, NULL, s->ctx, &pid, sizeof pid);
+            pthread_mutex_lock(&sub_lock);
+            running = nullptr;
+            pthread_cond_broadcast(&sub_cond);
+            i = (size_t)-1;   /* the list may have changed meanwhile: from the start (seen stamps are skipped) */
+        }
+        pthread_mutex_unlock(&sub_lock);
+        syscall(SYS_futex, &pg->seq, FUTEX_WAIT, seq, NULL, NULL, 0);
+    }
+    return 0;
+}
+} // namespace
+
+/* user32: a window of this process became the foreground window (set) or stopped being it (clears only our pid) */
+void tt_wnf_foreground(bool set)
+{
+    page *pg = map_page();
+    if (!pg) return;
+    uint32_t me = (uint32_t)getpid();
+    uint64_t w = __atomic_load_n(&pg->fg, __ATOMIC_ACQUIRE);
+    for (;;) {
+        uint32_t pid = (uint32_t)w;
+        if (set ? pid == me : pid != me) return;   /* no change */
+        uint64_t n = ((w >> 32) + 1) << 32 | (set ? me : 0);
+        if (__atomic_compare_exchange_n(&pg->fg, &w, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
+    }
+    bump(pg);
+}
+
+static WINAPI NTSTATUS_ tt_NtQueryWnfStateData(const uint64_t *state, const void *type, const void *scope, ULONG *stamp, void *buf, ULONG *size)
+{
+    (void)type; (void)scope;
+    if (!state || !stamp || !size) return ST_INVALID_PARAMETER;
+    if (*state != WNF_SHEL_FOREGROUND) { *stamp = 0; *size = 0; return ST_SUCCESS; }
+    uint32_t st, pid;
+    foreground(&st, &pid);
+    *stamp = st;
+    if (!st) { *size = 0; return ST_SUCCESS; }   /* never written */
+    ULONG have = *size;
+    *size = sizeof pid;
+    if (have < sizeof pid || !buf) return ST_BUFFER_TOO_SMALL;
+    memcpy(buf, &pid, sizeof pid);
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS_ tt_RtlSubscribeWnfStateChangeNotification(void **out, uint64_t state, ULONG stamp, void *callback, void *context,
+                                                                  const void *type, ULONG group, ULONG flags)
+{
+    (void)type; (void)group; (void)flags;
+    if (!out || !callback) return ST_INVALID_PARAMETER;
+    sub *s = new sub{ state, (wnf_callback)callback, context, stamp, false };
+    pthread_mutex_lock(&sub_lock);
+    if (!subs) subs = new std::vector<sub *>;
+    subs->push_back(s);
+    bool start = state == WNF_SHEL_FOREGROUND && !watcher_started;
+    if (start) watcher_started = true;
+    pthread_mutex_unlock(&sub_lock);
+    if (start) {
+        typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
+        typedef BOOL (WINAPI *ch_t)(HANDLE);
+        ct_t ct = (ct_t)tt_builtin_lookup("kernel32", "CreateThread");
+        HANDLE t = ct ? ct(NULL, 64 << 10, watcher, NULL, 0, NULL) : NULL;
+        if (!t) {
+            pthread_mutex_lock(&sub_lock);
+            watcher_started = false;
+            subs->pop_back();
+            pthread_mutex_unlock(&sub_lock);
+            delete s;
+            return ST_NO_MEMORY;
+        }
+        ((ch_t)tt_builtin_lookup("kernel32", "CloseHandle"))(t);
+    } else if (state == WNF_SHEL_FOREGROUND) {
+        page *pg = map_page();
+        if (pg) bump(pg);   /* the watcher looks at the new subscription (a state changed before it is delivered now) */
+    }
+    *out = s;
+    return ST_SUCCESS;
+}
+
+/* the callback does not run after this returns (it may be running now on the watcher: waited for, unless
+ * this is that callback) */
+static WINAPI NTSTATUS_ tt_RtlUnsubscribeWnfNotificationWaitForCompletion(void *p)
+{
+    sub *s = (sub *)p;
+    if (!s) return ST_INVALID_PARAMETER;
+    pthread_mutex_lock(&sub_lock);
+    s->dead = true;
+    while (running == s && !on_watcher) pthread_cond_wait(&sub_cond, &sub_lock);
+    if (s->state != WNF_SHEL_FOREGROUND) {   /* never on the watcher's list walk: freed now */
+        for (size_t i = 0; i < subs->size(); i++) if ((*subs)[i] == s) { subs->erase(subs->begin() + (long)i); break; }
+        delete s;
+    }
+    pthread_mutex_unlock(&sub_lock);
+    return ST_SUCCESS;
+}
+static WINAPI NTSTATUS_ tt_RtlUnsubscribeWnfStateChangeNotification(void *s) { return tt_RtlUnsubscribeWnfNotificationWaitForCompletion(s); }
+
+TT_EXPORTS("ntdll", wnf, TT_X(NtQueryWnfStateData), { "ZwQueryWnfStateData", (void *)tt_NtQueryWnfStateData },
+           TT_X(RtlSubscribeWnfStateChangeNotification), TT_X(RtlUnsubscribeWnfNotificationWaitForCompletion),
+           TT_X(RtlUnsubscribeWnfStateChangeNotification))

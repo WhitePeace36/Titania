@@ -1820,7 +1820,7 @@ static BOOL destroy_window(tt_window *w, destroy_how how)
     if (w->wl) { tt_wl_destroy(w->wl); w->wl = NULL; }
     tt_wlhints_destroyed(w);
     if (focus_hwnd == h) focus_hwnd = NULL;
-    if (active_hwnd == h) active_hwnd = NULL;
+    if (active_hwnd == h) { active_hwnd = NULL; tt_wnf_foreground(false); }
     if (wl_focus_hwnd == h) __atomic_store_n(&wl_focus_hwnd, (HWND)NULL, __ATOMIC_RELAXED);   /* the compositor focuses another surface next */
     if (capture_hwnd == h) capture_hwnd = NULL;   /* the capture goes with its window (Wine's server clears it silently too) */
     if (pointer_window == w) pointer_window = NULL;   /* the backend's leave for a dead surface never comes */
@@ -1874,6 +1874,7 @@ static WINAPI BOOL tt_ShowWindow(HWND h, int cmd)
         HWND prev = active_hwnd;
         if (focus_hwnd && !tt_window_get(focus_hwnd)) tt_xembed_take_focus(focus_hwnd);   /* an embedded child of another process had it */
         active_hwnd = h; focus_hwnd = h;
+        if (!w->wl) tt_wnf_foreground(true);   /* no compositor to decide (with one, its keyboard focus does: tt_user_on_focus) */
         call_wndproc(w, WM_ACTIVATEAPP, TRUE, 0);
         call_wndproc(w, WM_NCACTIVATE, TRUE, 0);
         call_wndproc(w, WM_ACTIVATE, 1, (LPARAM)prev);
@@ -2446,7 +2447,15 @@ void tt_window_surface_rect(tt_window *top, RECT *r)
 void tt_window_client_origin(tt_window *w, LONG *x, LONG *y) { client_origin(w, x, y); }
 static WINAPI BOOL tt_MoveWindow(HWND h, int x, int y, int cx, int cy, BOOL repaint) { (void)repaint; return tt_SetWindowPos(h, NULL, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE); }
 static WINAPI BOOL tt_BringWindowToTop(HWND h) { (void)h; return TRUE; }
-static WINAPI BOOL tt_SetForegroundWindow(HWND h) { tt_window *w = tt_window_get(h); if (!w) return FALSE; active_hwnd = h; tt_wl_activate(w->wl); return TRUE; }
+static WINAPI BOOL tt_SetForegroundWindow(HWND h)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) return FALSE;
+    active_hwnd = h;
+    tt_wl_activate(w->wl);
+    if (!w->wl) tt_wnf_foreground(true);   /* no compositor to decide: the process is the foreground one */
+    return TRUE;
+}
 static WINAPI HWND tt_GetForegroundWindow(void) { return active_hwnd; }
 static WINAPI HWND tt_GetActiveWindow(void) { return active_hwnd; }
 static WINAPI HWND tt_SetActiveWindow(HWND h) { HWND o = active_hwnd; active_hwnd = h; return o; }
@@ -4769,6 +4778,7 @@ void tt_user_on_focus(tt_window *w, bool focused)
         tt_window *f = tt_window_get(focus_hwnd);
         HWND keep = f && is_descendant(f, w->hwnd) ? f->hwnd : w->hwnd;
         active_hwnd = w->hwnd; focus_hwnd = keep;
+        tt_wnf_foreground(true);   /* the session's foreground process (wnf.cpp: GameInput's focus policy) */
         /* a child of another process embedded under it had the focus when it was deactivated: it gets it back */
         HWND back = tt_xembed_activate(w->hwnd, true);
         if (back) focus_hwnd = back;
@@ -4781,7 +4791,7 @@ void tt_user_on_focus(tt_window *w, bool focused)
         for (uint8_t &k : key_state) k &= 1;   /* avoid stuck keys (Alt+Tab); Caps/Num/Scroll Lock stay toggled */
         input_dead = 0; altgr_ctrl = false; alt_alone = false;
         queue_post(w->thread, w->hwnd, WM_KILLFOCUS, 0, 0); queue_post(w->thread, w->hwnd, WM_ACTIVATE, 0, 0); queue_post(w->thread, w->hwnd, WM_ACTIVATEAPP, FALSE, 0);
-        if (active_hwnd == w->hwnd) active_hwnd = NULL;
+        if (active_hwnd == w->hwnd) { active_hwnd = NULL; tt_wnf_foreground(false); }
         if (focus_hwnd == w->hwnd) focus_hwnd = NULL;
         /* an embedded child of another process under it loses the focus and the capture (it is told) */
         if (HWND gone = tt_xembed_activate(w->hwnd, false)) if (focus_hwnd == gone) focus_hwnd = NULL;

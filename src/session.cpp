@@ -111,6 +111,43 @@ static WINAPI BOOL tt_WTSQuerySessionInformationA(HANDLE srv, DWORD session, int
     return TRUE;
 }
 
+/* the sessions: 0 (services, no user: WTSDisconnected) and 1 (the user's console, WTSActive), as on a
+ * Windows desktop; one block (WTS_SESSION_INFO array, then the names) freed with WTSFreeMemory */
+template <class C> static BOOL enum_sessions(DWORD reserved, DWORD version, void **out, DWORD *count)
+{
+    if (!out || !count || reserved || version != 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    struct Info { DWORD id; C *name; DWORD state; };
+    static const char *const names[2] = { "Services", "Console" };
+    size_t sz = 2 * sizeof(Info) + (9 + 8) * sizeof(C);
+    Info *v = (Info *)calloc(1, sz);
+    if (!v) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    C *str = (C *)(v + 2);
+    for (int i = 0; i < 2; i++) {
+        v[i].id = (DWORD)i; v[i].state = i ? 0 /* WTSActive */ : 4 /* WTSDisconnected */; v[i].name = str;
+        for (const char *c = names[i]; ; c++) { *str++ = (C)*c; if (!*c) break; }
+    }
+    *out = v; *count = 2;
+    return TRUE;
+}
+static WINAPI BOOL tt_WTSEnumerateSessionsW(HANDLE srv, DWORD reserved, DWORD version, void **out, DWORD *count) { (void)srv; return enum_sessions<WCHAR>(reserved, version, out, count); }
+static WINAPI BOOL tt_WTSEnumerateSessionsA(HANDLE srv, DWORD reserved, DWORD version, void **out, DWORD *count) { (void)srv; return enum_sessions<char>(reserved, version, out, count); }
+/* the primary token of the session's user: the console session's is this user's (Titania's services run as
+ * the user); session 0 has no user */
+static WINAPI BOOL tt_WTSQueryUserToken(ULONG session, HANDLE *out)
+{
+    if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *out = nullptr;
+    if (session == 0) { tt_set_last_error(1008 /* ERROR_NO_TOKEN */); return FALSE; }
+    if (session != 1) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+    typedef BOOL (WINAPI *opt_t)(HANDLE, DWORD, HANDLE *);
+    typedef BOOL (WINAPI *dup_t)(HANDLE, DWORD, void *, int, int, HANDLE *);
+    HANDLE tok = nullptr;
+    if (!((opt_t)tt_builtin_lookup("advapi32", "OpenProcessToken"))((HANDLE)(intptr_t)-1, 0x2 | 0x8 /* TOKEN_DUPLICATE | TOKEN_QUERY */, &tok)) return FALSE;
+    BOOL ok = ((dup_t)tt_builtin_lookup("advapi32", "DuplicateTokenEx"))(tok, 0xF01FF /* TOKEN_ALL_ACCESS */, nullptr, 2 /* SecurityImpersonation */, 1 /* TokenPrimary */, out);
+    ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle"))(tok);
+    return ok;
+}
+
 /* ------------------------------------------------------------------ power */
 
 struct PROC_POWER_INFO { ULONG Number, MaxMhz, CurrentMhz, MhzLimit, MaxIdleState, CurrentIdleState; };
@@ -205,13 +242,15 @@ static WINAPI void tt_QueryInterruptTimePrecise(ULONGLONG *t) { if (t) *t = tt_t
 static WINAPI void tt_QueryUnbiasedInterruptTimePrecise(ULONGLONG *t) { if (t) *t = tt_unbiased_100ns(); }
 
 /* ------------------------------------------------------------------ HSTRING
- * A string is { flags, length, buffer, refs } followed by its characters; a reference string
- * (WindowsCreateStringReference) keeps the same header inside the caller's HSTRING_HEADER and
- * points at the caller's buffer. */
+ * A string is Windows' header { flags, length, two reserved words, buffer } and a reference count,
+ * followed by its characters; a reference string (WindowsCreateStringReference) is only the header,
+ * inside the caller's HSTRING_HEADER, and points at the caller's buffer. The layout is Windows': code
+ * that fills an HSTRING_HEADER itself and passes it as a reference string (Microsoft's GameInput
+ * service, through its OneSettings client) puts the buffer pointer at offset 16. */
 
 namespace {
-struct hstr { uint32_t flags; uint32_t len; const WCHAR *buf; int refs; };   /* flags: 1 = reference */
-static_assert(sizeof(hstr) <= 24, "fits HSTRING_HEADER");
+struct hstr { uint32_t flags; uint32_t len; uint32_t reserved[2]; const WCHAR *buf; int refs; };   /* flags: 1 = reference */
+static_assert(offsetof(hstr, buf) == 16 && offsetof(hstr, refs) == (TT_64 ? 24 : 20), "Windows' header: the buffer at 16, the count after the header");
 const WCHAR empty_w[1] = { 0 };
 }
 static HRESULT make_hstring(const WCHAR *s, uint32_t n, hstr **out)
@@ -221,7 +260,7 @@ static HRESULT make_hstring(const WCHAR *s, uint32_t n, hstr **out)
     WCHAR *d = (WCHAR *)(h + 1);
     if (n) memcpy(d, s, n * sizeof(WCHAR));
     d[n] = 0;
-    h->flags = 0; h->len = n; h->buf = d; h->refs = 1;
+    h->flags = 0; h->len = n; h->reserved[0] = h->reserved[1] = 0; h->buf = d; h->refs = 1;
     *out = h;
     return 0;
 }
@@ -241,7 +280,7 @@ static WINAPI HRESULT tt_WindowsCreateStringReference(const WCHAR *s, uint32_t n
     if (!n) return 0;
     if (s[n]) return (HRESULT)0x80070057;   /* E_INVALIDARG: must be NUL-terminated */
     hstr *h = (hstr *)header;
-    h->flags = 1; h->len = n; h->buf = s; h->refs = 0;
+    h->flags = 1; h->len = n; h->reserved[0] = h->reserved[1] = 0; h->buf = s;   /* only the header: refs would be past HSTRING_HEADER on x64 */
     *out = h;
     return 0;
 }
@@ -353,7 +392,7 @@ TT_EXPORTS("kernel32", session,
     TT_X(LsaDeregisterLogonProcess), TT_X(LsaFreeReturnBuffer), TT_X(LsaLogonUser),
     TT_X(WTSRegisterSessionNotification), TT_X(WTSUnRegisterSessionNotification), TT_X(WTSRegisterSessionNotificationEx),
     TT_X(WTSUnRegisterSessionNotificationEx), TT_X(WTSGetActiveConsoleSessionId), TT_X(WTSFreeMemory),
-    TT_X(WTSQuerySessionInformationW), TT_X(WTSQuerySessionInformationA),
+    TT_X(WTSQuerySessionInformationW), TT_X(WTSQuerySessionInformationA), TT_X(WTSEnumerateSessionsW), TT_X(WTSEnumerateSessionsA), TT_X(WTSQueryUserToken),
     TT_X(CallNtPowerInformation), { "NtPowerInformation", (void *)tt_CallNtPowerInformation }, { "ZwPowerInformation", (void *)tt_CallNtPowerInformation },
     TT_X(PowerDeterminePlatformRoleEx), TT_X(PowerDeterminePlatformRole), TT_X(PowerGetActiveScheme),
     { "PowerReadACValue", (void *)tt_PowerReadValue }, { "PowerReadDCValue", (void *)tt_PowerReadValue },
