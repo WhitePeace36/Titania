@@ -19,6 +19,7 @@ struct tt_joy_info {
     uint8_t ff_bits[FF_CNT / 8 + 1];
     int ff_effects;                  /* simultaneous effects the device can hold; 0: no force feedback */
     int xinput_slot;                 /* XInput user index serving this device, -1 if none (HID paths get "&IG_0N") */
+    char syspath[256];               /* sysfs directory of the input device (resolved), "" when unknown */
 };
 static inline bool tt_joy_bit(const uint8_t *bits, int b) { return bits[b / 8] & (1 << (b % 8)); }
 
@@ -43,6 +44,9 @@ void tt_joy_hid_path(const tt_joy_info *j, char *out, size_t n);
  * full = design = 100. TITANIA_SYSFS prefixes the sysfs paths (tests). */
 struct tt_joy_battery_info { int status, remaining, full, design, rate; bool has_rate; };
 bool tt_joy_battery(const char *dev_path, tt_joy_battery_info *out);
+/* XInputGetBatteryInformation's view of a controller (BATTERY_TYPE_*, BATTERY_LEVEL_*): the last reading,
+ * never sysfs on the caller's thread; false if the device is gone */
+bool tt_joy_xinput_battery(uint32_t id, uint8_t *type, uint8_t *level);
 
 /* force feedback: effect upload (e->id -1 for a new slot; returns the slot or -errno), playback
  * (count 0 stops), erase, and the device-wide FF_GAIN / FF_AUTOCENTER (0..0xffff) */

@@ -18,7 +18,8 @@
  *  - user indices 0..3 are assigned on connect and kept until that pad disconnects
  *
  * The node is never grabbed, so Steam and the desktop keep seeing it. For testing,
- * TITANIA_INPUT_DIR points the scanner somewhere else and a FIFO there acts as a synthetic
+ * TITANIA_INPUT_DIR points the scanner somewhere else and a FIFO (or a stream socket, which several processes
+ * can open) there acts as a synthetic
  * device (text capability header, then struct input_event records; see tests/fake_pad.py).
  */
 #include "titania.h"
@@ -28,6 +29,8 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/syscall.h>
 #include <poll.h>
 #include <dirent.h>
@@ -71,7 +74,7 @@ struct Pad {
     int synth_ff_next = 0;
     int fd = -1;
     bool synthetic = false;
-    std::string path, name;
+    std::string path, name, syspath;
     FILE *fflog = nullptr;
     uint16_t vendor = 0, product = 0, version = 0;
     struct { int min = 0, max = 0; bool present = false; } abs[ABS_CNT];
@@ -237,6 +240,9 @@ void commit(Pad &p)
     p.guide = p.guide_pend;
     p.packet++;
     publish(p.slot);
+    /* the new state is there (src/joystick.h promises SYN_REPORT; bug: never sent, so an XUSB wait for input,
+     * src/xusb.cpp, did not end on input) */
+    if (p.id) notify(p, EV_SYN, SYN_REPORT, 0);
 }
 
 /* ------------------------------------------------------------------ rumble */
@@ -294,6 +300,10 @@ bool probe_evdev(Pad &p)
     char name[128] = "";
     ioctl(p.fd, EVIOCGNAME(sizeof name - 1), name);
     p.name = name;
+    /* the input device in sysfs (its parents: the HID device, USB interface, ...), for device enumeration */
+    char real[PATH_MAX];
+    std::string node = p.path.substr(p.path.rfind('/') + 1);
+    if (realpath(("/sys/class/input/" + node + "/device").c_str(), real)) p.syspath = real;
     return true;
 }
 
@@ -332,6 +342,7 @@ bool probe_synthetic(Pad &p)
         pos = e + 1;
         unsigned a, b; int lo, hi;
         if (!line.compare(0, 5, "name ")) p.name = line.substr(5);
+        else if (!line.compare(0, 4, "sys ")) { char r[PATH_MAX]; p.syspath = realpath(line.c_str() + 4, r) ? r : line.substr(4); }
         else if (sscanf(line.c_str(), "id %x %x", &a, &b) == 2) { p.vendor = (uint16_t)a; p.product = (uint16_t)b; }
         else if (sscanf(line.c_str(), "bus %i", (int *)&a) == 1) p.bus = (uint16_t)a;
         else if (sscanf(line.c_str(), "abs %i %i %i", (int *)&a, &lo, &hi) == 3 && a < ABS_CNT) { p.abs[a].min = lo; p.abs[a].max = hi; p.abs[a].present = true; }
@@ -357,8 +368,13 @@ void open_device(const std::string &path)
     if (stat(path.c_str(), &st) < 0) return;
     Pad *p = new Pad();
     p->path = path;
-    p->synthetic = S_ISFIFO(st.st_mode);
-    if (p->synthetic) p->fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    p->synthetic = S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode);
+    if (S_ISSOCK(st.st_mode)) {   /* a socket: like the FIFO, but every process that connects gets the device */
+        p->fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        struct sockaddr_un a = {}; a.sun_family = AF_UNIX;
+        snprintf(a.sun_path, sizeof a.sun_path, "%s", path.c_str());
+        if (p->fd >= 0 && connect(p->fd, (struct sockaddr *)&a, sizeof a)) { close(p->fd); p->fd = -1; }
+    } else if (p->synthetic) p->fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     else {
         p->fd = open(path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);   /* write access is only needed for rumble */
         if (p->fd < 0) p->fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
@@ -522,6 +538,7 @@ void fill_info(const Pad &p, tt_joy_info *o)
     memcpy(o->ff_bits, p.ffbits, sizeof o->ff_bits);
     o->ff_effects = p.ff ? (p.ff_max ? p.ff_max : 1) : 0;
     o->xinput_slot = xi.xinput_off ? -1 : p.slot;
+    snprintf(o->syspath, sizeof o->syspath, "%s", p.syspath.c_str());
 }
 /* force feedback writes: real devices take ioctls/EV_FF events, synthetic ones log a line */
 void synth_log(Pad &p, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -764,6 +781,13 @@ void bat_kick()   /* no lock held */
 }
 }
 
+/* the last battery reading of a pad (xi.lock held); true: the caller asks the battery thread for a new one */
+static bool battery_locked(Pad &p, BYTE *type, BYTE *level)
+{
+    *type = p.bat_type; *level = p.bat_level;
+    if (p.bat_dir.empty() || p.bat_req || now_ms() - p.bat_ms < 1000) return false;
+    return p.bat_req = true;
+}
 /* XInputGetBatteryInformation: a controller with a battery (its power supply) is BATTERY_TYPE_NIMH with
  * the level from its charge (<= 5% empty, <= 33% low, <= 66% medium, else full), or wired and full
  * while it charges on a USB cable; without one it is wired and full. The call only returns the last
@@ -776,16 +800,20 @@ static WINAPI DWORD tt_XInputGetBatteryInformation(DWORD i, BYTE type, XINPUT_BA
     Pad *p = pad_locked(i);
     if (!p) { pthread_mutex_unlock(&xi.lock); return ERROR_DEVICE_NOT_CONNECTED; }
     BYTE bt = 0, bl = 0;                                     /* a headset: BATTERY_TYPE_DISCONNECTED */
-    bool kick = false;
-    if (type == 0) {
-        bt = p->bat_type; bl = p->bat_level;
-        UINT64 now = now_ms();
-        if (!p->bat_dir.empty() && !p->bat_req && now - p->bat_ms >= 1000) p->bat_req = kick = true;
-    }
+    bool kick = type == 0 && battery_locked(*p, &bt, &bl);
     pthread_mutex_unlock(&xi.lock);
     if (kick) bat_kick();
     b->BatteryType = bt; b->BatteryLevel = bl;
     return 0;
+}
+bool tt_joy_xinput_battery(uint32_t id, uint8_t *type, uint8_t *level)
+{
+    pthread_mutex_lock(&xi.lock);
+    Pad *p = by_id_locked(id);
+    bool kick = p && battery_locked(*p, type, level);
+    pthread_mutex_unlock(&xi.lock);
+    if (kick) bat_kick();
+    return p != nullptr;
 }
 
 static WINAPI DWORD tt_XInputGetKeystroke(DWORD i, DWORD reserved, XINPUT_KEYSTROKE *k)
