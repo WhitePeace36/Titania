@@ -12,8 +12,10 @@
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 
-static int clip_updates, render_requests, destroy_msgs;
+static int clip_updates, render_requests, destroy_msgs, render_all_msgs;
 static UINT render_fmt;
+static BOOL render_all_owner;   /* GetClipboardOwner() was the window in its WM_RENDERALLFORMATS */
+static HGLOBAL global_of(const void *p, size_t n) { HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, n); memcpy(GlobalLock(g), p, n); GlobalUnlock(g); return g; }
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     switch (m) {
@@ -26,11 +28,18 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
         return 0;
     }
     case WM_DESTROYCLIPBOARD: destroy_msgs++; return 0;
+    case WM_RENDERALLFORMATS: {   /* the owner is being destroyed: it renders what it still owes */
+        render_all_msgs++;
+        if (!OpenClipboard(h)) return 0;
+        render_all_owner = GetClipboardOwner() == h;
+        if (render_all_owner) SetClipboardData(CF_UNICODETEXT, global_of(L"all rendered", 26));
+        CloseClipboard();
+        return 0;
+    }
     }
     return DefWindowProcW(h, m, w, l);
 }
 static void pump(void) { MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); } }
-static HGLOBAL global_of(const void *p, size_t n) { HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, n); memcpy(GlobalLock(g), p, n); GlobalUnlock(g); return g; }
 static HWND make_window(const WCHAR *title, BOOL visible)
 {
     WNDCLASSW wc = { 0 }; wc.lpfnWndProc = proc; wc.lpszClassName = L"ClipTest";
@@ -52,6 +61,50 @@ static DWORD dib_pixel(HANDLE g, int x)
     DWORD v = ((DWORD *)((BYTE *)bh + bh->biSize))[x] & 0xFFFFFF;
     GlobalUnlock(g);
     return v;
+}
+
+/* WM_RENDERALLFORMATS: DestroyWindow of the clipboard owner with delayed formats */
+static void test_render_all(void)
+{
+    UINT seq;
+    HWND w = make_window(L"clip all", FALSE), other = make_window(L"clip other", FALSE);
+    render_all_msgs = 0;
+    CHECK(OpenClipboard(w) && EmptyClipboard());
+    SetClipboardData(CF_UNICODETEXT, NULL);
+    CHECK(CloseClipboard());
+    DestroyWindow(other);   /* not the owner: nothing */
+    CHECK(render_all_msgs == 0);
+    seq = GetClipboardSequenceNumber();
+    clip_updates = 0;
+    DestroyWindow(w);   /* bug: never sent, the delayed text was gone with its owner */
+    CHECK(render_all_msgs == 1 && render_all_owner);
+    CHECK(GetClipboardSequenceNumber() != seq);
+    CHECK(GetClipboardOwner() == NULL);   /* the owner is gone, its data stays */
+    CHECK(OpenClipboard(NULL));
+    HANDLE t = GetClipboardData(CF_UNICODETEXT);
+    CHECK(t && !wcscmp((WCHAR *)GlobalLock(t), L"all rendered"));
+    if (t) GlobalUnlock(t);
+    CHECK(CloseClipboard());
+    /* nothing delayed: no WM_RENDERALLFORMATS, the data stays, the owner goes */
+    w = make_window(L"clip all 2", FALSE);
+    render_all_msgs = 0;
+    CHECK(OpenClipboard(w) && EmptyClipboard());
+    SetClipboardData(CF_UNICODETEXT, global_of(L"kept", 10));
+    CHECK(CloseClipboard());
+    DestroyWindow(w);
+    CHECK(render_all_msgs == 0 && GetClipboardOwner() == NULL && IsClipboardFormatAvailable(CF_UNICODETEXT));
+    /* an owner that does not render: the delayed format gives no data */
+    w = make_window(L"clip all 3", FALSE);
+    CHECK(OpenClipboard(w) && EmptyClipboard());
+    SetClipboardData(CF_DIB, NULL);
+    CHECK(CloseClipboard());
+    render_all_msgs = 0;
+    DestroyWindow(w);   /* the handler renders text only */
+    CHECK(render_all_msgs == 1);
+    CHECK(OpenClipboard(NULL));
+    CHECK(GetClipboardData(CF_DIB) == NULL);
+    CHECK(CloseClipboard());
+    pump();
 }
 
 static void test_local(void)
@@ -221,6 +274,32 @@ static void test_drop(void)
 }
 
 /* ---- two processes on a Wayland seat ---- */
+/* "HTML Format": the Windows header with byte offsets, then the HTML */
+static HGLOBAL make_cf_html(const char *fragment)
+{
+    char body[512], buf[1024];
+    const char *pre = "<html><body>\r\n<!--StartFragment-->", *post = "<!--EndFragment-->\r\n</body></html>";
+    snprintf(body, sizeof body, "%s%s%s", pre, fragment, post);
+    const char *fmt = "Version:0.9\r\nStartHTML:%08u\r\nEndHTML:%08u\r\nStartFragment:%08u\r\nEndFragment:%08u\r\n";
+    unsigned hl = (unsigned)snprintf(NULL, 0, fmt, 0, 0, 0, 0);
+    snprintf(buf, sizeof buf, fmt, hl, hl + (unsigned)strlen(body), hl + (unsigned)strlen(pre), hl + (unsigned)(strlen(pre) + strlen(fragment)));
+    strcat(buf, body);
+    return global_of(buf, strlen(buf) + 1);
+}
+/* the fragment of an "HTML Format" (StartFragment/EndFragment offsets), and whether StartHTML/EndHTML hold the document */
+static BOOL html_fragment(HANDLE h, char *out, size_t n)
+{
+    const char *s = h ? (const char *)GlobalLock(h) : NULL;
+    if (!s) return FALSE;
+    const char *a = strstr(s, "StartFragment:"), *e = strstr(s, "EndFragment:"), *sh = strstr(s, "StartHTML:"), *eh = strstr(s, "EndHTML:");
+    long fa = a ? atol(a + 14) : -1, fe = e ? atol(e + 12) : -1, ha = sh ? atol(sh + 10) : -1, he = eh ? atol(eh + 8) : -1;
+    long len = (long)strlen(s);
+    BOOL ok = fa > 0 && fe >= fa && fe <= len && ha > 0 && he <= len && he > ha && !strncmp(s + ha, "<html>", 6) && (size_t)(fe - fa) < n;
+    if (ok) { memcpy(out, s + fa, (size_t)(fe - fa)); out[fe - fa] = 0; }
+    GlobalUnlock(h);
+    return ok;
+}
+static DWORD dword_of(HANDLE h) { DWORD v = 0; if (h && GlobalSize(h) >= 4) { v = *(DWORD *)GlobalLock(h); GlobalUnlock(h); } return v; }
 static void wait_focus(HWND w)
 {
     DWORD end = GetTickCount() + 3000;   /* the compositor's keyboard focus gives the serial the selection needs */
@@ -247,6 +326,10 @@ static int serve(int ms)
     SetClipboardData(CF_HDROP, global_of(drop, sizeof(DROPFILES) + (fl + 1) * 2));
     SetClipboardData(cf, global_of("abc", 4));
     SetClipboardData(RegisterClipboardFormatW(L"Titania Late"), NULL);   /* rendered when the other process asks */
+    SetClipboardData(RegisterClipboardFormatW(L"HTML Format"), make_cf_html("<b>bold</b>"));   /* through text/html */
+    SetClipboardData(RegisterClipboardFormatW(L"Rich Text Format"), global_of("{\\rtf1 hi}", 11));   /* through text/rtf */
+    DWORD cut = DROPEFFECT_MOVE;   /* files cut, not copied */
+    SetClipboardData(RegisterClipboardFormatW(L"Preferred DropEffect"), global_of(&cut, 4));
     CloseClipboard();
     printf("SERVING\n"); fflush(stdout);
     DWORD end = GetTickCount() + (DWORD)ms;
@@ -293,11 +376,158 @@ static int read_other(void)
     HANDLE late = GetClipboardData(RegisterClipboardFormatW(L"Titania Late"));   /* WM_RENDERFORMAT in the other process */
     CHECK(late && !wcscmp((WCHAR *)GlobalLock(late), L"rendered late"));
     if (late) GlobalUnlock(late);
+    char frag[256] = "";
+    CHECK(html_fragment(GetClipboardData(RegisterClipboardFormatW(L"HTML Format")), frag, sizeof frag) && !strcmp(frag, "<b>bold</b>"));
+    HANDLE rtf = GetClipboardData(RegisterClipboardFormatW(L"Rich Text Format"));
+    CHECK(rtf && !strcmp((char *)GlobalLock(rtf), "{\\rtf1 hi}"));
+    if (rtf) GlobalUnlock(rtf);
+    CHECK(dword_of(GetClipboardData(RegisterClipboardFormatW(L"Preferred DropEffect"))) == DROPEFFECT_MOVE);
     CHECK(CloseClipboard());
     if (!fails) printf("CLIPBOARD CROSS OK\n");
     return fails;
 }
 
+/* ---- with a native Wayland program (tests/clipnative.sh drives this and tests/wlpeer) ----
+ * Commands one per line on stdin, each ends with "DONE <command> <failures so far>":
+ *   focus          a new visible window, wait for the compositor's keyboard focus
+ *   set PATH       our formats on the clipboard (PATH: a file for CF_HDROP)
+ *   bg             CF_UNICODETEXT "background" while another program has the focus (queued until ours)
+ *   lost           someone else took the clipboard: WM_DESTROYCLIPBOARD, no owner, our data gone
+ *   read PATH      the native program's selection: text, HTML, RTF, files (PATH must be among them), cut, PNG
+ *   delayed        delayed CF_UNICODETEXT, then DestroyWindow of the owner (WM_RENDERALLFORMATS) */
+static HWND cur_win;
+static DWORD WINAPI stdin_reader(void *p)
+{
+    char line[1024];
+    DWORD tid = (DWORD)(ULONG_PTR)p;
+    while (fgets(line, sizeof line, stdin)) {
+        line[strcspn(line, "\r\n")] = 0;
+        PostThreadMessageA(tid, WM_APP, 0, (LPARAM)_strdup(line));
+    }
+    PostThreadMessageA(tid, WM_APP, 0, (LPARAM)_strdup("quit"));
+    return 0;
+}
+static void pump_for(DWORD ms)
+{
+    DWORD end = GetTickCount() + ms;
+    while ((int)(end - GetTickCount()) > 0) { MsgWaitForMultipleObjects(0, NULL, FALSE, 20, QS_ALLINPUT); pump(); }
+}
+static BOOL native_focus(void)
+{
+    HWND w = make_window(L"clip native", TRUE);
+    DWORD end = GetTickCount() + 4000;
+    while ((int)(end - GetTickCount()) > 0 && GetForegroundWindow() != w) { MsgWaitForMultipleObjects(0, NULL, FALSE, 20, QS_ALLINPUT); pump(); }
+    pump_for(200);
+    cur_win = w;
+    return GetForegroundWindow() == w;
+}
+static void native_set(const char *path)
+{
+    WCHAR wpath[MAX_PATH]; MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, MAX_PATH);
+    size_t fl = wcslen(wpath) + 1;
+    BYTE drop[sizeof(DROPFILES) + (MAX_PATH + 2) * 2] = { 0 };
+    DROPFILES *df = (DROPFILES *)drop; df->pFiles = sizeof(DROPFILES); df->fWide = TRUE;
+    memcpy(drop + sizeof(DROPFILES), wpath, fl * 2);
+    DWORD cut = DROPEFFECT_MOVE;
+    CHECK(OpenClipboard(cur_win) && EmptyClipboard());
+    SetClipboardData(CF_UNICODETEXT, global_of(L"line1\r\nline2 \x00fc", 30));
+    SetClipboardData(CF_DIB, make_dib());
+    SetClipboardData(CF_HDROP, global_of(drop, sizeof(DROPFILES) + (fl + 1) * 2));
+    SetClipboardData(RegisterClipboardFormatW(L"Preferred DropEffect"), global_of(&cut, 4));
+    SetClipboardData(RegisterClipboardFormatW(L"HTML Format"), make_cf_html("<b>bold</b>"));
+    SetClipboardData(RegisterClipboardFormatW(L"Rich Text Format"), global_of("{\\rtf1 hi}", 11));
+    SetClipboardData(RegisterClipboardFormatW(L"Titania Late"), NULL);   /* WM_RENDERFORMAT when the native program asks */
+    CHECK(CloseClipboard());
+}
+static void native_bg(void)
+{
+    CHECK(GetForegroundWindow() != cur_win);   /* the native program has the focus */
+    CHECK(OpenClipboard(cur_win) && EmptyClipboard());
+    CHECK(SetClipboardData(CF_UNICODETEXT, global_of(L"background", 22)) != NULL);
+    CHECK(CloseClipboard());
+    CHECK(OpenClipboard(cur_win));   /* this process has it at once */
+    HANDLE t = GetClipboardData(CF_UNICODETEXT);
+    CHECK(t && !wcscmp((WCHAR *)GlobalLock(t), L"background"));
+    if (t) GlobalUnlock(t);
+    CHECK(CloseClipboard());
+}
+static void native_lost(int destroy_before)
+{
+    DWORD end = GetTickCount() + 3000;
+    while ((int)(end - GetTickCount()) > 0 && destroy_msgs == destroy_before) { MsgWaitForMultipleObjects(0, NULL, FALSE, 20, QS_ALLINPUT); pump(); }
+    CHECK(destroy_msgs > destroy_before);   /* bug: the old owner was never told (OleIsCurrentClipboard stayed TRUE) */
+    CHECK(GetClipboardOwner() == NULL);
+    /* without the focus we have not seen their offer: our old text must not be pasted */
+    CHECK(OpenClipboard(cur_win));
+    HANDLE t = GetClipboardData(CF_UNICODETEXT);
+    CHECK(!t || wcscmp((WCHAR *)GlobalLock(t), L"background"));
+    if (t) GlobalUnlock(t);
+    CHECK(CloseClipboard());
+}
+static void native_read(const char *path)
+{
+    DWORD end = GetTickCount() + 4000;
+    while ((int)(end - GetTickCount()) > 0 && !IsClipboardFormatAvailable(CF_HDROP)) { MsgWaitForMultipleObjects(0, NULL, FALSE, 20, QS_ALLINPUT); pump(); }
+    CHECK(IsClipboardFormatAvailable(CF_UNICODETEXT) && IsClipboardFormatAvailable(CF_HDROP) && IsClipboardFormatAvailable(CF_DIB));
+    CHECK(OpenClipboard(cur_win));
+    HANDLE t = GetClipboardData(CF_UNICODETEXT);
+    CHECK(t && !wcscmp((WCHAR *)GlobalLock(t), L"n1\r\nn2 \x00e9"));   /* LF from the native program, CRLF here */
+    if (t) GlobalUnlock(t);
+    HANDLE a = GetClipboardData(CF_TEXT);
+    CHECK(a && !strncmp((char *)GlobalLock(a), "n1\r\nn2 ", 7));
+    if (a) GlobalUnlock(a);
+    char frag[256] = "";
+    CHECK(html_fragment(GetClipboardData(RegisterClipboardFormatW(L"HTML Format")), frag, sizeof frag) && !strcmp(frag, "<i>it</i>"));
+    HANDLE rtf = GetClipboardData(RegisterClipboardFormatW(L"Rich Text Format"));
+    CHECK(rtf && !strcmp((char *)GlobalLock(rtf), "{\\rtf1 native}"));
+    if (rtf) GlobalUnlock(rtf);
+    CHECK(dword_of(GetClipboardData(RegisterClipboardFormatW(L"Preferred DropEffect"))) == DROPEFFECT_MOVE);   /* gnome-copied-files "cut" */
+    HANDLE h = GetClipboardData(CF_HDROP);
+    WCHAR want[MAX_PATH], got[MAX_PATH] = { 0 };
+    MultiByteToWideChar(CP_UTF8, 0, path, -1, want, MAX_PATH);
+    CHECK(h && DragQueryFileW((HDROP)h, 0xFFFFFFFF, NULL, 0) == 1 && DragQueryFileW((HDROP)h, 0, got, MAX_PATH) && !lstrcmpiW(got, want));
+    HANDLE d = GetClipboardData(CF_DIB);   /* the PNG the native program got from us */
+    CHECK(d && dib_pixel(d, 0) == 0xFF0000 && dib_pixel(d, 1) == 0x00FF00);
+    CHECK(GetClipboardOwner() == NULL);
+    CHECK(CloseClipboard());
+}
+static void native_delayed(void)
+{
+    render_all_msgs = 0;
+    CHECK(OpenClipboard(cur_win) && EmptyClipboard());
+    SetClipboardData(CF_UNICODETEXT, NULL);
+    CHECK(CloseClipboard());
+    DestroyWindow(cur_win);   /* WM_RENDERALLFORMATS: the native program still gets the text */
+    cur_win = NULL;
+    CHECK(render_all_msgs == 1 && render_all_owner);
+}
+static int native(void)
+{
+    MSG m;
+    PeekMessageW(&m, NULL, 0, 0, PM_NOREMOVE);
+    CreateThread(NULL, 0, stdin_reader, (void *)(ULONG_PTR)GetCurrentThreadId(), 0, NULL);
+    setvbuf(stdout, NULL, _IONBF, 0);
+    printf("READY\n");
+    int destroy_before = 0;
+    for (;;) {
+        MsgWaitForMultipleObjects(0, NULL, FALSE, 50, QS_ALLINPUT);
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
+            if (m.message != WM_APP || m.hwnd) { TranslateMessage(&m); DispatchMessageW(&m); continue; }
+            char *line = (char *)m.lParam, *arg = strchr(line, ' ');
+            if (arg) *arg++ = 0;
+            if (!strcmp(line, "quit")) { free(line); printf("DONE quit %d\n", fails); return fails; }
+            if (!strcmp(line, "focus")) CHECK(native_focus());
+            else if (!strcmp(line, "set")) native_set(arg ? arg : "");
+            else if (!strcmp(line, "bg")) { native_bg(); destroy_before = destroy_msgs; }
+            else if (!strcmp(line, "lost")) native_lost(destroy_before);
+            else if (!strcmp(line, "read")) native_read(arg ? arg : "");
+            else if (!strcmp(line, "delayed")) native_delayed();
+            else { printf("FAIL unknown command %s\n", line); fails++; }
+            printf("DONE %s %d\n", line, fails);
+            free(line);
+        }
+    }
+}
 
 /* ---- the OLE clipboard (src/oleclip.cpp) ---- */
 typedef struct { IDataObject iface; LONG ref; int getdata_calls; UINT fmt2; } test_do;
@@ -436,7 +666,9 @@ int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "serve")) return serve(atoi(argv[2]));
     if (argc > 1 && !strcmp(argv[1], "read")) return read_other();
+    if (argc > 1 && !strcmp(argv[1], "native")) return native();
     test_local();
+    test_render_all();
     test_drop();
     test_ole_clipboard();
     if (!fails) printf("CLIPBOARD OK\n");

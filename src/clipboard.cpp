@@ -5,7 +5,9 @@
  *    process (HGLOBALs, HBITMAPs); CloseClipboard after a change takes the Wayland selection and
  *    offers MIME types for the formats: text (CF_UNICODETEXT, CF_TEXT, CF_OEMTEXT) as UTF-8 with
  *    LF line ends, images (CF_DIB, CF_DIBV5, CF_BITMAP) as image/png and image/bmp, files (CF_HDROP)
- *    as text/uri-list, registered formats as application/x-titania-cf;name=..., other predefined
+ *    as text/uri-list and x-special/gnome-copied-files (cut or copy: "Preferred DropEffect", also as
+ *    application/x-kde-cutselection), "HTML Format" as text/html without its header, "Rich Text Format"
+ *    as text/rtf, registered formats as application/x-titania-cf;name=..., other predefined
  *    formats as application/x-titania-cf;fmt=N. The data goes out on a writer thread from a snapshot
  *    taken at CloseClipboard; formats set for delayed rendering (SetClipboardData(fmt, NULL)) are
  *    rendered with WM_RENDERFORMAT on the owner's thread when someone asks.
@@ -14,6 +16,9 @@
  *    BMP and PNG to a DIB, a CF_BITMAP from it, URIs to DROPFILES with Windows paths).
  *  - CF_TEXT / CF_OEMTEXT / CF_UNICODETEXT and CF_DIB / CF_DIBV5 / CF_BITMAP are synthesized from
  *    each other as on Windows. Listeners get WM_CLIPBOARDUPDATE, the viewer chain WM_DRAWCLIPBOARD.
+ *  - The owner gets WM_DESTROYCLIPBOARD when someone else takes the selection, WM_RENDERALLFORMATS when it
+ *    is destroyed with formats still delayed. A selection set without the keyboard focus waits for it
+ *    (wayland.cpp); this process has the data at once.
  *  - Without a Wayland seat (headless) the clipboard is the process's own.
  */
 #include "user.h"
@@ -45,7 +50,7 @@ HWND clip_owner, clip_open_wnd, clip_viewer;
 tt_thread *clip_owner_thread;             /* renders delayed formats */
 DWORD clip_open_tid;
 DWORD clip_seq = 1;
-bool clip_changed, clip_rendering;
+bool clip_changed, clip_rendering, clip_render_all;   /* clip_render_all: WM_RENDERALLFORMATS, data set again is not a change */
 bool foreign_pending; std::vector<std::string> foreign_mimes;   /* from the event thread, applied by the next call */
 
 /* ---- memory ---- */
@@ -98,6 +103,13 @@ std::u16string format_name(UINT f)
 bool is_text_mime(const std::string &m) { return m == MIME_UTF8 || m == "UTF8_STRING" || m == "text/plain" || m == "STRING" || m == "TEXT" || m == "text/plain;charset=UTF-8"; }
 bool is_text(UINT f) { return f == CF_TEXT || f == CF_OEMTEXT || f == CF_UNICODETEXT; }
 bool is_image(UINT f) { return f == CF_DIB || f == CF_DIBV5 || f == CF_BITMAP; }
+/* registered formats with a native MIME type: "HTML Format" (text/html), "Rich Text Format" (text/rtf),
+ * "Preferred DropEffect" (cut or copy of CF_HDROP: x-special/gnome-copied-files, application/x-kde-cutselection) */
+UINT cf_html() { return register_name(u"HTML Format"); }
+UINT cf_rtf() { return register_name(u"Rich Text Format"); }
+UINT cf_pde() { return register_name(u"Preferred DropEffect"); }
+constexpr const char *MIME_GNOME_FILES = "x-special/gnome-copied-files", *MIME_KDE_CUT = "application/x-kde-cutselection";
+bool is_rtf_mime(const std::string &m) { return m == "text/rtf" || m == "application/rtf" || m == "text/richtext"; }
 /* the MIME types offered for the formats on the clipboard */
 std::vector<std::string> mimes_for(const std::vector<clip_entry> &c)
 {
@@ -107,8 +119,13 @@ std::vector<std::string> mimes_for(const std::vector<clip_entry> &c)
         if (e.synthesized) continue;
         if (is_text(e.fmt)) text = true;
         else if (is_image(e.fmt)) image = true;
-        else if (e.fmt == CF_HDROP) out.push_back("text/uri-list");
-        else if (!format_name(e.fmt).empty()) out.push_back(std::string(CF_PREFIX) + "name=" + utf8(format_name(e.fmt)));
+        else if (e.fmt == CF_HDROP) { out.push_back("text/uri-list"); out.push_back(MIME_GNOME_FILES); }
+        else if (e.fmt == cf_html()) out.push_back("text/html");
+        else if (e.fmt == cf_rtf()) { out.push_back("text/rtf"); out.push_back("application/rtf"); }
+        else if (!format_name(e.fmt).empty()) {
+            out.push_back(std::string(CF_PREFIX) + "name=" + utf8(format_name(e.fmt)));
+            if (e.fmt == cf_pde()) out.push_back(MIME_KDE_CUT);
+        }
         else if (e.fmt != CF_LOCALE) out.push_back(std::string(CF_PREFIX) + "fmt=" + std::to_string(e.fmt));
     }
     if (image) { out.insert(out.begin(), "image/bmp"); out.insert(out.begin(), "image/png"); }
@@ -120,7 +137,10 @@ UINT format_of_mime(const std::string &m)
 {
     if (is_text_mime(m)) return CF_UNICODETEXT;
     if (m == "image/png" || m == "image/bmp") return CF_DIB;
-    if (m == "text/uri-list") return CF_HDROP;
+    if (m == "text/uri-list" || m == MIME_GNOME_FILES) return CF_HDROP;
+    if (m == "text/html") return cf_html();
+    if (is_rtf_mime(m)) return cf_rtf();
+    if (m == MIME_KDE_CUT) return cf_pde();
     if (!m.compare(0, strlen(CF_PREFIX), CF_PREFIX)) {
         std::string rest = m.substr(strlen(CF_PREFIX));
         if (!rest.compare(0, 5, "name=")) return register_name(utf16(rest.substr(5)));
@@ -279,6 +299,56 @@ std::string hdrop_from_urilist(const std::string &l)
     d.append((const char *)files.data(), files.size() * 2);
     return d;
 }
+/* "HTML Format": a header with byte offsets (StartHTML/EndHTML, StartFragment/EndFragment) before UTF-8
+ * HTML; text/html is the HTML alone */
+std::string html_export(const std::string &raw)
+{
+    std::string s(raw.c_str());   /* up to the terminator */
+    std::string head = s.substr(0, s.find('<'));
+    auto num = [&](const char *key) -> long {
+        size_t p = head.find(key);
+        return p == std::string::npos ? -1 : strtol(head.c_str() + p + strlen(key), nullptr, 10);
+    };
+    long a = num("StartHTML:"), e = num("EndHTML:");
+    if (a < 0 || e <= a) { a = num("StartFragment:"); e = num("EndFragment:"); }   /* StartHTML:-1 (Version 1.0 without context) */
+    if (a >= 0 && (size_t)a < s.size()) return s.substr((size_t)a, e > a ? (size_t)(e - a) : std::string::npos);
+    return head.size() < s.size() && head.find("Version:") != std::string::npos ? s.substr(head.size()) : s;
+}
+std::string html_import(const std::string &b)
+{
+    std::string h;
+    if (b.size() >= 2 && (BYTE)b[0] == 0xFF && (BYTE)b[1] == 0xFE) {   /* UTF-16 with a BOM (older Firefox) */
+        std::u16string w;
+        for (size_t i = 2; i + 1 < b.size(); i += 2) w += (char16_t)((BYTE)b[i] | (BYTE)b[i + 1] << 8);
+        h = utf8(std::u16string(w.c_str()));
+    } else h = std::string(b.c_str() + (b.size() >= 3 && !b.compare(0, 3, "\xEF\xBB\xBF") ? 3 : 0));
+    size_t fs = h.find("<!--StartFragment-->"), fe = h.find("<!--EndFragment-->"), f0, f1;
+    std::string body;
+    if (fs != std::string::npos && fe != std::string::npos && fe > fs) { body = h; f0 = fs + 20; f1 = fe; }
+    else {
+        std::string pre = "<html><body>\r\n<!--StartFragment-->";
+        body = pre + h + "<!--EndFragment-->\r\n</body></html>";
+        f0 = pre.size(); f1 = pre.size() + h.size();
+    }
+    const char *fmt = "Version:0.9\r\nStartHTML:%010zu\r\nEndHTML:%010zu\r\nStartFragment:%010zu\r\nEndFragment:%010zu\r\n";
+    size_t hl = (size_t)snprintf(nullptr, 0, fmt, (size_t)0, (size_t)0, (size_t)0, (size_t)0);
+    char head[160];
+    snprintf(head, sizeof head, fmt, hl, hl + body.size(), hl + f0, hl + f1);
+    return std::string(head) + body + std::string(1, '\0');
+}
+/* Preferred DropEffect: cut is DROPEFFECT_MOVE without DROPEFFECT_COPY (Explorer: 2 cut, 5 copy) */
+bool pde_cut(const std::string &raw) { DWORD v = 0; if (raw.size() >= 4) memcpy(&v, raw.data(), 4); return (v & 2) && !(v & 1); }
+/* x-special/gnome-copied-files: "copy" or "cut", then one URI per line */
+std::string gnome_files(const std::string &hdrop, bool cut)
+{
+    std::string l = urilist_from_hdrop(hdrop), out = cut ? "cut" : "copy";
+    for (size_t p = 0; p < l.size();) {
+        size_t e = l.find("\r\n", p);
+        out += "\n" + l.substr(p, e == std::string::npos ? std::string::npos : e - p);
+        p = e == std::string::npos ? l.size() : e + 2;
+    }
+    return out;
+}
 /* DIB bytes of an HBITMAP (GetDIBits, 32-bit) */
 std::string dib_of_bitmap(HANDLE bmp)
 {
@@ -304,6 +374,64 @@ HANDLE bitmap_of_dib(const std::string &dib)
 
 clip_entry *find(UINT fmt) { for (clip_entry &e : clip) if (e.fmt == fmt) return &e; return nullptr; }
 
+/* the formats someone else's MIME types provide, with the type each is read from (the best of several:
+ * UTF-8 text, PNG, text/uri-list, a Titania format over its native type); dnd: text also as CF_TEXT /
+ * CF_OEMTEXT and CF_HDROP first (a drag's data object synthesizes nothing) */
+std::vector<std::pair<UINT, std::string>> foreign_formats(const std::vector<std::string> &mimes, bool dnd)
+{
+    std::string text, image, files, html, rtf, pde;
+    std::vector<std::pair<UINT, std::string>> out, other;
+    const UINT pde_f = cf_pde();
+    for (const std::string &m : mimes) {
+        UINT f;
+        if (is_text_mime(m)) { if (text.empty() || m == MIME_UTF8 || (m == "UTF8_STRING" && text != MIME_UTF8)) text = m; }
+        else if (m == "image/png" || (m == "image/bmp" && image.empty())) image = m;
+        else if (m == "text/uri-list" || (m == MIME_GNOME_FILES && files.empty())) {
+            files = m;
+            if (m == MIME_GNOME_FILES && (pde.empty() || pde == MIME_KDE_CUT)) pde = m;
+        }
+        else if (m == MIME_GNOME_FILES) { if (pde.empty() || pde == MIME_KDE_CUT) pde = m; }
+        else if (m == MIME_KDE_CUT) { if (pde.empty()) pde = m; }
+        else if (m == "text/html") html = m;
+        else if (is_rtf_mime(m)) { if (rtf.empty() || m == "text/rtf") rtf = m; }
+        else if ((f = format_of_mime(m)) == pde_f) pde = m;   /* a Titania process's own DWORD */
+        else if (f) other.push_back({ f, m });
+    }
+    if (pde == MIME_GNOME_FILES && files.empty()) pde.clear();
+    if (dnd && !files.empty()) out.push_back({ CF_HDROP, files });
+    if (!text.empty()) {
+        out.push_back({ CF_UNICODETEXT, text });
+        if (dnd) { out.push_back({ CF_TEXT, text }); out.push_back({ CF_OEMTEXT, text }); }
+    }
+    if (!image.empty()) out.push_back({ CF_DIB, image });
+    if (!dnd && !files.empty()) out.push_back({ CF_HDROP, files });
+    if (!html.empty()) out.push_back({ cf_html(), html });
+    if (!rtf.empty()) out.push_back({ cf_rtf(), rtf });
+    if (!pde.empty()) out.push_back({ pde_f, pde });
+    for (auto &o : other) { bool dup = false; for (auto &x : out) dup = dup || x.first == o.first; if (!dup) out.push_back(o); }
+    return out;
+}
+/* bytes read in a MIME type -> the contents of an HGLOBAL in fmt (empty: not convertible) */
+std::string import_bytes(UINT fmt, const std::string &mime, const std::string &b)
+{
+    if (fmt == CF_UNICODETEXT) { std::u16string t = text_in(b); return std::string((const char *)t.c_str(), (t.size() + 1) * 2); }
+    if (fmt == CF_TEXT || fmt == CF_OEMTEXT) { std::string a = to_cp(text_in(b), fmt); return std::string(a.c_str(), a.size() + 1); }
+    if (fmt == CF_DIB) return mime == "image/png" ? dib_from_png(b) : dib_from_bmp(b);
+    if (fmt == CF_HDROP) {
+        if (mime != MIME_GNOME_FILES) return hdrop_from_urilist(b);
+        size_t nl = b.find('\n');   /* "copy" / "cut", then the URIs */
+        return nl == std::string::npos ? std::string() : hdrop_from_urilist(b.substr(nl + 1));
+    }
+    if (fmt == cf_html()) return html_import(b);
+    if (fmt == cf_rtf()) return std::string(b.c_str()) + std::string(1, '\0');
+    if (fmt == cf_pde() && (mime == MIME_GNOME_FILES || mime == MIME_KDE_CUT)) {
+        bool cut = mime == MIME_KDE_CUT ? !b.compare(0, 1, "1") : !b.compare(0, 3, "cut");
+        DWORD v = cut ? 2 /* DROPEFFECT_MOVE */ : 5 /* DROPEFFECT_COPY | DROPEFFECT_LINK, as Explorer */;
+        return std::string((const char *)&v, 4);
+    }
+    return b;
+}
+
 /* someone else's selection replaces ours (event thread -> the next clipboard call) */
 void apply_foreign()
 {
@@ -312,18 +440,7 @@ void apply_foreign()
     for (clip_entry &e : clip) free_entry(e);
     clip.clear();
     clip_owner = nullptr; clip_owner_thread = nullptr;
-    std::string text, image, files;
-    std::vector<std::pair<UINT, std::string>> other;
-    for (const std::string &m : foreign_mimes) {
-        if (is_text_mime(m)) { if (text.empty() || m == MIME_UTF8 || (m == "UTF8_STRING" && text != MIME_UTF8)) text = m; }
-        else if (m == "image/png" || (m == "image/bmp" && image.empty())) image = m;
-        else if (m == "text/uri-list") files = m;
-        else if (UINT f = format_of_mime(m)) other.push_back({ f, m });
-    }
-    if (!text.empty()) clip.push_back({ CF_UNICODETEXT, nullptr, false, text });
-    if (!image.empty()) clip.push_back({ CF_DIB, nullptr, false, image });
-    if (!files.empty()) clip.push_back({ CF_HDROP, nullptr, false, files });
-    for (auto &o : other) if (!find(o.first)) clip.push_back({ o.first, nullptr, false, o.second });
+    for (auto &f : foreign_formats(foreign_mimes, false)) clip.push_back({ f.first, nullptr, false, f.second });
 }
 
 /* data for a foreign entry: read and converted on first use */
@@ -331,11 +448,8 @@ HANDLE render_foreign(clip_entry &e)
 {
     std::string mime = e.mime, b;
     if (!tt_wl_clip_read(mime.c_str(), b, 2000)) return nullptr;
-    HANDLE h = nullptr;
-    if (e.fmt == CF_UNICODETEXT) { std::u16string t = text_in(b); h = global_from(t.c_str(), (t.size() + 1) * 2); }
-    else if (e.fmt == CF_DIB) { std::string d = mime == "image/png" ? dib_from_png(b) : dib_from_bmp(b); if (!d.empty()) h = global_from(d.data(), d.size()); }
-    else if (e.fmt == CF_HDROP) { std::string d = hdrop_from_urilist(b); if (!d.empty()) h = global_from(d.data(), d.size()); }
-    else h = global_from(b.data(), b.size());
+    std::string d = import_bytes(e.fmt, mime, b);
+    HANDLE h = d.empty() && (is_text(e.fmt) || is_image(e.fmt) || e.fmt == CF_HDROP) ? nullptr : global_from(d.data(), d.size());
     e.data = h;
     return h;
 }
@@ -419,7 +533,7 @@ std::vector<UINT> format_list()
 
 /* ---- exporting our data ---- */
 /* the bytes for a MIME type, from a snapshot of the format's data */
-struct export_item { std::string mime; UINT fmt; std::string raw; bool delayed; };
+struct export_item { std::string mime; UINT fmt; std::string raw; bool delayed; std::string pde; /* gnome-copied-files: cut or copy */ };
 std::vector<export_item> exports;   /* the selection we offer, prepared at CloseClipboard */
 uint64_t export_gen;
 std::string convert_out(const export_item &x)
@@ -431,6 +545,10 @@ std::string convert_out(const export_item &x)
     if (x.mime == "image/bmp") return bmp_from_dib(x.raw);
     if (x.mime == "image/png") return png_from_dib(x.raw);
     if (x.mime == "text/uri-list") return urilist_from_hdrop(x.raw);
+    if (x.mime == MIME_GNOME_FILES) return gnome_files(x.raw, pde_cut(x.pde));
+    if (x.mime == MIME_KDE_CUT) return pde_cut(x.raw) ? "1" : "0";
+    if (x.mime == "text/html") return html_export(x.raw);
+    if (is_rtf_mime(x.mime)) return std::string(x.raw.c_str());
     return x.raw;
 }
 /* the raw bytes of a format for export (CF_BITMAP and CF_DIBV5 become a DIB) */
@@ -463,8 +581,9 @@ void prepare_exports()
         else if (is_image(fmt)) { for (UINT t : { (UINT)CF_DIB, (UINT)CF_DIBV5, (UINT)CF_BITMAP }) if (!e) e = find(t); }
         else e = find(fmt);
         if (!e) continue;
-        export_item x{ m, e->fmt, std::string(), !e->data };
+        export_item x{ m, e->fmt, std::string(), !e->data, std::string() };
         if (e->data) x.raw = raw_of(e->fmt, &as), x.fmt = as;
+        if (m == MIME_GNOME_FILES) { clip_entry *p = find(cf_pde()); if (p && p->data) x.pde = global_bytes(p->data); }
         exports.push_back(x);
     }
 }
@@ -491,7 +610,7 @@ struct delayed_job { int fd; std::string mime; uint64_t gen; };
 void render_delayed(void *p)
 {
     delayed_job *j = (delayed_job *)p;
-    export_item x{ j->mime, 0, std::string(), false };
+    export_item x{ j->mime, 0, std::string(), false, std::string() };
     {
         tt::ScopedLock l(clip_lock);
         if (j->gen == export_gen) {
@@ -521,29 +640,10 @@ void notify_listeners()
 std::vector<std::pair<UINT, std::string>> tt_clip_formats_of_mimes(const std::vector<std::string> &mimes)
 {
     tt::ScopedLock l(clip_lock);
-    std::string text, image, files;
-    std::vector<std::pair<UINT, std::string>> out, other;
-    for (const std::string &m : mimes) {
-        if (is_text_mime(m)) { if (text.empty() || m == MIME_UTF8 || (m == "UTF8_STRING" && text != MIME_UTF8)) text = m; }
-        else if (m == "image/png" || (m == "image/bmp" && image.empty())) image = m;
-        else if (m == "text/uri-list") files = m;
-        else if (UINT f = format_of_mime(m)) other.push_back({ f, m });
-    }
-    if (!files.empty()) out.push_back({ CF_HDROP, files });
-    if (!text.empty()) { out.push_back({ CF_UNICODETEXT, text }); out.push_back({ CF_TEXT, text }); out.push_back({ CF_OEMTEXT, text }); }
-    if (!image.empty()) out.push_back({ CF_DIB, image });
-    for (auto &o : other) { bool dup = false; for (auto &x : out) dup = dup || x.first == o.first; if (!dup) out.push_back(o); }
-    return out;
+    return foreign_formats(mimes, true);
 }
 /* bytes read in a MIME type -> the contents of an HGLOBAL in fmt (empty: not convertible) */
-std::string tt_clip_import(UINT fmt, const std::string &mime, const std::string &b)
-{
-    if (fmt == CF_UNICODETEXT) { std::u16string t = text_in(b); return std::string((const char *)t.c_str(), (t.size() + 1) * 2); }
-    if (fmt == CF_TEXT || fmt == CF_OEMTEXT) { std::string a = to_cp(text_in(b), fmt); return std::string(a.c_str(), a.size() + 1); }
-    if (fmt == CF_DIB) return mime == "image/png" ? dib_from_png(b) : dib_from_bmp(b);
-    if (fmt == CF_HDROP) return hdrop_from_urilist(b);
-    return b;
-}
+std::string tt_clip_import(UINT fmt, const std::string &mime, const std::string &b) { return import_bytes(fmt, mime, b); }
 std::vector<std::string> tt_clip_mimes_of_formats(const std::vector<UINT> &fmts)
 {
     tt::ScopedLock l(clip_lock);
@@ -556,7 +656,7 @@ UINT tt_clip_format_of_mime(const std::string &mime) { tt::ScopedLock l(clip_loc
 std::string tt_clip_export(const std::string &mime, UINT fmt, const std::string &raw) { return convert_out(export_item{ mime, fmt, raw, false }); }
 void tt_clip_write_async(int fd, const std::string &bytes)
 {
-    writer_job *j = new writer_job{ fd, bytes, export_item(), false };
+    writer_job *j = new writer_job{ fd, bytes, export_item(), false };   /* bytes already converted */
     pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     if (pthread_create(&t, &a, writer, j)) { close(fd); delete j; }
     pthread_attr_destroy(&a);
@@ -565,13 +665,49 @@ void tt_clip_write_async(int fd, const std::string &bytes)
 /* event thread: someone else's selection (empty: none). Applied by the next clipboard call. */
 void tt_user_on_clip_offer(const std::vector<std::string> &mimes)
 {
+    HWND old;
     {
         tt::ScopedLock l(clip_lock);
         foreign_pending = true;
         foreign_mimes = mimes;
         clip_seq++;
+        /* the owner learns at once that someone else emptied the clipboard (OleIsCurrentClipboard, editors that
+         * drop their delayed data); it stayed the owner until the next clipboard call in this process */
+        old = clip_owner;
+        clip_owner = nullptr; clip_owner_thread = nullptr;
     }
+    if (old && tt_window_get(old)) tt_post_native(old, 0x0307 /* WM_DESTROYCLIPBOARD */, 0, 0);
     notify_listeners();
+}
+/* event thread: our selection was replaced while we could not see by whom (no keyboard focus, so no
+ * selection event): the clipboard is someone else's and empty here until the focus brings their offer;
+ * pasting our old data would be wrong */
+void tt_user_on_clip_lost(void) { tt_user_on_clip_offer(std::vector<std::string>()); }
+/* the clipboard owner is being destroyed: it renders its delayed formats (WM_RENDERALLFORMATS), which stay
+ * on the clipboard; the clipboard has no owner after it */
+void tt_clip_owner_destroying(HWND h)
+{
+    bool delayed = false;
+    {
+        tt::ScopedLock l(clip_lock);
+        if (!h || h != clip_owner) return;
+        for (clip_entry &e : clip) if (!e.data && e.mime.empty() && !e.synthesized) delayed = true;
+        if (delayed) clip_render_all = true;
+    }
+    if (delayed) u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW")(h, 0x0306 /* WM_RENDERALLFORMATS */, 0, 0);
+    tt::ScopedLock l(clip_lock);
+    clip_render_all = false;
+    if (clip_owner != h) return;   /* emptied or taken meanwhile */
+    for (export_item &x : exports) {   /* what was rendered is served from the snapshot now */
+        if (!x.delayed) continue;
+        UINT as, f = format_of_mime(x.mime);
+        clip_entry *e = is_text(f) || is_image(f) ? nullptr : find(f);
+        if (is_text(f)) for (UINT t : { (UINT)CF_UNICODETEXT, (UINT)CF_TEXT, (UINT)CF_OEMTEXT }) if (!e && find(t) && find(t)->data) e = find(t);
+        if (is_image(f)) for (UINT t : { (UINT)CF_DIB, (UINT)CF_DIBV5, (UINT)CF_BITMAP }) if (!e && find(t) && find(t)->data) e = find(t);
+        if (!e || !e->data) continue;
+        x.raw = raw_of(e->fmt, &as); x.fmt = as; x.delayed = false;
+    }
+    clip_owner = nullptr; clip_owner_thread = nullptr;
 }
 /* event thread: our selection is asked for in a MIME type; fd is written and closed by a writer
  * thread, delayed formats are rendered on the owner's thread first */
@@ -643,7 +779,7 @@ static WINAPI HANDLE tt_SetClipboardData(UINT fmt, HANDLE h)
     }
     clip.push_back({ fmt, h, false, std::string() });
     clip_seq++;
-    if (!clip_rendering) clip_changed = true;
+    if (!clip_rendering && !clip_render_all) clip_changed = true;
     return h;
 }
 static WINAPI HANDLE tt_GetClipboardData(UINT fmt)

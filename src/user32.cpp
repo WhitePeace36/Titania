@@ -1994,6 +1994,7 @@ static BOOL destroy_window(tt_window *w, destroy_how how)
     }
     if (how != DESTROY_NCCREATE_FAILED) {
         if (w->visible) call_wndproc(w, WM_SHOWWINDOW, FALSE, 0);
+        tt_clip_owner_destroying(h);   /* the clipboard owner renders its delayed formats (WM_RENDERALLFORMATS) */
         call_wndproc(w, WM_DESTROY, 0, 0);
         destroy_children(h);   /* created by its WM_DESTROY handler: Windows destroys them with it (they survived it) */
     }

@@ -2958,6 +2958,8 @@ static void kb_keymap(void *d, struct wl_keyboard *k, uint32_t fmt, int32_t fd, 
     wl.xkb_state = xkb_state_new(km);
     tt_kbd_set_keymap(km);   /* the Windows layouts (HKL, virtual keys, characters) */
 }
+static bool clip_pending;   /* the clipboard: our selection waits for the keyboard focus */
+static void clip_set_pending(uint32_t serial);
 static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s, struct wl_array *keys)
 {
     struct tt_wl_window *ww = surface_window(s);
@@ -2965,9 +2967,11 @@ static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
     if (ww && ww->is_popup) {   /* our grabbing menu has the keyboard: keys still go to its owner */
         while (ww->is_popup && ww->parent) ww = ww->parent;
         wl.keyboard_focus = ww;
+        clip_set_pending(serial);
         return;
     }
     wl.keyboard_focus = ww;
+    clip_set_pending(serial);   /* a selection set without the focus */
     update_inhibit(ww);
     if (keyboard_grabbed_away && ww) { keyboard_grabbed_away = false; update_lock(); return; }   /* back from our popup: still active */
     if (ww && ww->win) tt_user_on_focus(ww->win, true);
@@ -3318,10 +3322,14 @@ static void source_cancelled(void *d, struct wl_data_source *s)
 {
     tt_wl_lock();
     bool cur = s == clip_source;
-    if (cur) clip_source = NULL;
+    if (cur) { clip_source = NULL; clip_pending = false; }
     wl_data_source_destroy(s);
+    /* replaced by someone else: unless their offer already came (we have the focus), the clipboard is
+     * no longer ours */
+    bool seen = false;
+    if (clip_sel) { seen = true; for (const std::string &m : clip_sel->mimes) if (m == clip_marker) seen = false; }
     tt_wl_unlock();
-    (void)cur;
+    if (cur && !seen) tt_user_on_clip_lost();
 }
 static void source_dnd_drop(void *d, struct wl_data_source *s) {}
 static void source_dnd_finished(void *d, struct wl_data_source *s) {}
@@ -3329,25 +3337,46 @@ static void source_action(void *d, struct wl_data_source *s, uint32_t a) {}
 static const struct wl_data_source_listener source_listener = { source_target, source_send, source_cancelled, source_dnd_drop, source_dnd_finished, source_action };
 
 bool tt_wl_clip_available(void) { return tt_wl_available() && wl.data_device; }
-/* become the selection owner with these MIME types (none: give the selection up) */
+/* become the selection owner with these MIME types (none: give the selection up). Compositors take a
+ * selection only from the client with the keyboard focus, with a serial of its input: a program that sets
+ * the clipboard in the background (no focus) has it queued until one of its windows gets the focus
+ * (clip_set_pending, from kb_enter), as Wine and the X11 bridges do; meanwhile the clipboard is this
+ * process's own. */
+static void clip_set_locked(uint32_t serial)
+{
+    wl_data_device_set_selection(wl.data_device, clip_source, serial);
+    clip_pending = false;
+}
+static void clip_set_pending(uint32_t serial)
+{
+    tt_wl_lock();
+    bool go = clip_pending && wl.data_device;
+    if (go) clip_set_locked(serial);
+    tt_wl_unlock();
+    if (go) { TT_TRACE("clipboard: queued selection set at the focus (serial %u)\n", serial); flush(); }
+}
 bool tt_wl_clip_set(const std::vector<std::string> &mimes)
 {
     if (!tt_wl_clip_available()) return false;
     tt_wl_lock();
     if (clip_source) { wl_data_source_destroy(clip_source); clip_source = NULL; }
-    if (mimes.empty()) {
-        wl_data_device_set_selection(wl.data_device, NULL, wl.last_serial);
-    } else {
+    if (!mimes.empty()) {
         clip_source = wl_data_device_manager_create_data_source(wl.data_device_mgr);
         wl_data_source_add_listener(clip_source, &source_listener, NULL);
         for (const std::string &m : mimes) wl_data_source_offer(clip_source, m.c_str());
         wl_data_source_offer(clip_source, clip_marker);
-        wl_data_device_set_selection(wl.data_device, clip_source, wl.last_serial);
     }
+    bool queued = !wl.keyboard_focus;
+    if (queued) clip_pending = true;
+    else clip_set_locked(wl.last_serial);
     tt_wl_unlock();
-    flush();
+    if (queued) {
+        static bool told;
+        if (!told) { told = true; tt_log("clipboard: set without the keyboard focus; other programs see it when a window of this process gets the focus\n"); }
+    } else flush();
     return true;
 }
+bool tt_wl_clip_pending(void) { return clip_pending; }
 /* read the current foreign selection in one MIME type */
 bool tt_wl_clip_read(const char *mime, std::string &out, int timeout_ms)
 {

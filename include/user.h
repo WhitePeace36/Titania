@@ -262,6 +262,8 @@ bool tt_wl_clip_available(void);
 bool tt_wl_clip_set(const std::vector<std::string> &mimes);   /* become the selection owner (none: give it up) */
 bool tt_wl_clip_read(const char *mime, std::string &out, int timeout_ms);
 void tt_user_on_clip_offer(const std::vector<std::string> &mimes);   /* event thread: someone else's selection */
+void tt_user_on_clip_lost(void);   /* event thread: someone else took our selection (we may not see theirs yet) */
+void tt_clip_owner_destroying(HWND h);   /* DestroyWindow: WM_RENDERALLFORMATS for the clipboard owner */
 void tt_user_on_clip_send(const char *mime, int fd);                  /* event thread: write our data to fd */
 /* from native threads (no TEB): post to a window's queue, run fn(arg) on a GUI thread */
 /* drag and drop from other clients (wayland.cpp -> user32): the window at a surface point that takes
