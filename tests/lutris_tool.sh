@@ -172,11 +172,16 @@ ck "titania --builtin: an unknown or internal name refused" '! "$P/titania/x86_6
 ck "WINEPREFIX=~/.wine (Wine's default, winetricks'): Titania's prefix in titania-pfx inside, none of Wine's files" 'env WINEPREFIX="$HOME/.wine" "$W/wineboot" -u 2>/dev/null &&
     [ -f "$HOME/.wine/titania-pfx/system.reg" ] && [ ! -e "$HOME/.wine/system.reg" ] && [ ! -e "$HOME/.wine/drive_c" ] &&
     [ "$(env WINEPREFIX="$HOME/.wine/" "$W/winepath" -u "C:\\x")" = "$HOME/.wine/titania-pfx/drive_c/x" ]'
+ck "WINEPREFIX=~/.wine: winetricks' C: (\$WINEPREFIX/dosdevices/c:) is Titania's, a 64-bit prefix" '[ "$(readlink "$HOME/.wine/dosdevices/c:")" = ../titania-pfx/drive_c ] &&
+    [ "$(readlink "$HOME/.wine/dosdevices/z:")" = / ] && [ -d "$HOME/.wine/dosdevices/c:/windows/syswow64" ] && [ "$(readlink "$HOME/.wine/titania-pfx/dosdevices/c:")" = ../drive_c ]'
 # a Wine/Proton prefix in WINEPREFIX (a Lutris game that ran with Wine before) is left alone, as the proton verbs do
-WP=$T/wine-pfx; mkdir -p "$WP/drive_c" && printf 'WINE REGISTRY Version 2\n' >"$WP/system.reg"
+WP=$T/wine-pfx; mkdir -p "$WP/drive_c" "$WP/dosdevices" && printf 'WINE REGISTRY Version 2\n' >"$WP/system.reg" && ln -s ../drive_c "$WP/dosdevices/c:"
+WP2=$T/wine-pfx2; mkdir -p "$WP2/drive_c" && printf 'WINE REGISTRY Version 2\n' >"$WP2/system.reg"
 ck "WINEPREFIX holding a Wine prefix: titania-pfx, Wine's registry untouched" 'env WINEPREFIX="$WP" "$W/wineboot" -u 2>/dev/null && [ -f "$WP/titania-pfx/system.reg" ] &&
     [ "$(cat "$WP/system.reg")" = "WINE REGISTRY Version 2" ] && [ ! -e "$WP/user.reg" ]'
 ck "winepath follows the same mapping" '[ "$(env WINEPREFIX="$WP" "$W/winepath" -u "C:\\x")" = "$WP/titania-pfx/drive_c/x" ]'
+ck "WINEPREFIX holding a Wine prefix: Wine's dosdevices/c: left alone; without one, c: is titania-pfx's drive_c" '[ "$(readlink "$WP/dosdevices/c:")" = ../drive_c ] &&
+    [ ! -e "$WP/dosdevices/z:" ] && env WINEPREFIX="$WP2" "$W/wineboot" -u 2>/dev/null && [ "$(readlink "$WP2/dosdevices/c:")" = ../titania-pfx/drive_c ]'
 
 # Wine's program names through the proton verbs (umu passes them on as the program)
 U=$T/umu-pfx; mkdir -p "$U" && ln -s . "$U/pfx"

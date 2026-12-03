@@ -109,14 +109,19 @@ case $verb in
     wine) if wine_runs "$wname" "$@"; then launch=1; else launch=0; fi ;;
     *) launch=0 ;;
 esac
-own_pfx=0
+dos_links() {   # DIR C-TARGET: Wine's dosdevices/c: and z: (-> /) in DIR, each only when DIR has none
+    mkdir -p "$1/dosdevices" 2>/dev/null || return 0
+    [ -e "$1/dosdevices/c:" ] || [ -L "$1/dosdevices/c:" ] || ln -s "$2" "$1/dosdevices/c:" 2>/dev/null
+    [ -e "$1/dosdevices/z:" ] || [ -L "$1/dosdevices/z:" ] || ln -s / "$1/dosdevices/z:" 2>/dev/null
+}
+own_pfx=0 inner_pfx=0
 if [ -z "${TITANIA_PREFIX:-}" ]; then
     pfx=$STEAM_COMPAT_DATA_PATH/pfx
     [ $wine_self = 1 ] && pfx=$STEAM_COMPAT_DATA_PATH
     if [ $wine_self = 1 ] && [ "${pfx%/}" = "${HOME:-/nonexistent}/.wine" ] && [ ! -e "$pfx/$marker" ]; then
         # Wine's default prefix (winetricks' WINEPREFIX default): Titania's prefix inside it, so Wine can still make
         # (or keep) its own there
-        pfx=${pfx%/}/titania-pfx
+        pfx=${pfx%/}/titania-pfx inner_pfx=$wine_self
         [ $launch = 1 ] && [ ! -e "$pfx" ] && log "WINEPREFIX is Wine's default prefix: Titania uses $pfx"
     elif wine_prefix "$pfx"; then
         if [ $launch = 1 ]; then
@@ -127,7 +132,7 @@ if [ -z "${TITANIA_PREFIX:-}" ]; then
             fi
             log "Steam Cloud does not sync saves in titania-pfx (it only looks at pfx)"
         fi
-        pfx=$STEAM_COMPAT_DATA_PATH/titania-pfx
+        pfx=$STEAM_COMPAT_DATA_PATH/titania-pfx inner_pfx=$wine_self
     else
         own_pfx=1
     fi
@@ -138,10 +143,15 @@ export TITANIA_PREFIX
 if [ $launch = 1 ]; then   # the path verbs only read the prefix (Proton's would create it; nothing needs that)
     mkdir -p "$TITANIA_PREFIX/drive_c" || { log "cannot create the prefix $TITANIA_PREFIX"; exit 1; }
     [ $own_pfx = 1 ] && [ ! -e "$TITANIA_PREFIX/$marker" ] && { printf 'titania prefix\n' >"$TITANIA_PREFIX/$marker"; } 2>/dev/null
-    # Wine's drive links, which winetricks and Lutris use to reach C: ($WINEPREFIX/dosdevices/c:; Titania maps drives
-    # itself and does not read them)
-    if [ ! -e "$TITANIA_PREFIX/dosdevices" ] && mkdir "$TITANIA_PREFIX/dosdevices" 2>/dev/null; then
-        ln -s ../drive_c "$TITANIA_PREFIX/dosdevices/c:" 2>/dev/null; ln -s / "$TITANIA_PREFIX/dosdevices/z:" 2>/dev/null
+    # Wine's drive links, through which winetricks and Lutris reach C: ($WINEPREFIX/dosdevices/c:; Titania maps C: and
+    # Z: itself), each made when missing (Titania makes an empty dosdevices)
+    dos_links "$TITANIA_PREFIX" ../drive_c
+    # titania-pfx inside a Wine prefix (or ~/.wine): winetricks looks at $WINEPREFIX/dosdevices/c:, and what it puts
+    # there (DLLs, installers it then runs by C:\ path through this tool) must be in Titania's C:, as winepath says;
+    # only when Wine has no c: there (Wine's links are never touched; a Wine prefix made there later uses these)
+    if [ $inner_pfx = 1 ] && [ ! -e "$STEAM_COMPAT_DATA_PATH/dosdevices/c:" ] && [ ! -L "$STEAM_COMPAT_DATA_PATH/dosdevices/c:" ]; then
+        dos_links "$STEAM_COMPAT_DATA_PATH" ../titania-pfx/drive_c
+        log "$STEAM_COMPAT_DATA_PATH/dosdevices/c: now points at Titania's C: ($TITANIA_PREFIX/drive_c), for winetricks; a Wine prefix made there later shares it"
     fi
 fi
 # the Windows user: steamuser, as Proton's prefixes have it and Steam Cloud's paths expect. A prefix an
