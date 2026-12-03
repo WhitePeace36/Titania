@@ -629,6 +629,13 @@ int main(int argc, char **argv)
         CHECK_HR(call_slot(c, 21, tna, 2, &delta), E_NOTIMPL); CHECK(delta == 0);
 #endif
         CHECK(tr == 0);
+        /* the server's call context (CoGetCallContext: ICallingProcessInfo, IServerSecurity; GameInput's service asks
+         * for its caller this way, and failed with RPC_E_CALL_COMPLETE when Titania had no context) */
+        DWORD cpid = 0, cok = 0;
+        CHECK_HR(ITestCustom_Caller(c, &cpid, &cok), S_OK);
+        CHECK(cpid == GetCurrentProcessId());
+        CHECK(cok == 31);
+        if (cok != 31) printf("  Caller checks 0x%lx\n", (unsigned long)cok);
 
         /* bug (review 103 F10): an STA waiting for its call ran incoming COM calls but not messages
          * another thread sent to its windows (a deadlock with a thread that SendMessages it meanwhile) */

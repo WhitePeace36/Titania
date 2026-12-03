@@ -49,6 +49,9 @@ interface ITestCustom : IUnknown {
     HRESULT PutArr([in] LONG n, [in, size_is(, n)] LONG **pp, [out] LONG *sum);
     /* an array stored inside a structure: not marshalled (review 103 R2) */
     HRESULT Names([in] const TestNames *t, [out] LONG *r);
+    /* the server's view of the call (CoGetCallContext): the caller's pid by ICallingProcessInfo, and a bit mask of
+     * the IServerSecurity checks that held */
+    HRESULT Caller([out] DWORD *pid, [out] DWORD *ok);
 }
 
 

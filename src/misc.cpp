@@ -792,13 +792,89 @@ static WINAPI LONG tt_PropVariantClear(PROPVARIANT *p)
 static WINAPI LONG tt_CoInitializeSecurity(void *a, LONG b, void *c, void *d, DWORD e, DWORD f, void *g, DWORD h, void *i) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i; return S_OK; }
 static WINAPI LONG tt_CoSetProxyBlanket(void *a, DWORD b, DWORD c, void *d, DWORD e, DWORD f, void *g, DWORD h) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; return S_OK; }
 static WINAPI LONG tt_CoRegisterMessageFilter(void *a, void **b) { (void)a; if (b) *b = NULL; return S_OK; }
-/* COM server security: there is no cross-process COM call in progress on any thread here, so the call
- * context calls fail with RPC_E_CALL_COMPLETE as on Windows outside a call (MicrosoftEdgeUpdate.exe
- * delay-loads them) */
+/* COM server security. A thread that runs an incoming cross-process call (src/orpc.cpp sets
+ * tt_com_call_client) has a call context: IServerSecurity (client and server are the same user here, so
+ * impersonating the client changes nothing and only the state is kept) and ICallingProcessInfo (a handle
+ * of the calling process; Microsoft's GameInput service checks its callers with it). Outside a call the
+ * calls fail with RPC_E_CALL_COMPLETE as on Windows (MicrosoftEdgeUpdate.exe delay-loads them). */
 #define RPC_E_CALL_COMPLETE_ ((LONG)0x80010117)
-static WINAPI LONG tt_CoGetCallContext(const GUID &iid, void **out) { (void)iid; if (out) *out = NULL; return RPC_E_CALL_COMPLETE_; }
-static WINAPI LONG tt_CoImpersonateClient(void) { return RPC_E_CALL_COMPLETE_; }
-static WINAPI LONG tt_CoRevertToSelf(void) { return RPC_E_CALL_COMPLETE_; }
+extern __thread DWORD tt_com_call_client;
+static __thread bool call_impersonating;
+TT_GUID(IID_IServerSecurity_, 0x0000013E, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_ICallingProcessInfo_, 0x68C6A1B9, 0xDE39, 0x42C3, 0x8D, 0x28, 0xBF, 0x40, 0xA5, 0x12, 0x65, 0x41);
+struct IServerSecurity_ : tt::IUnknown {
+    virtual HRESULT WINAPI QueryBlanket(DWORD *authn, DWORD *authz, WCHAR **princ, DWORD *level, DWORD *imp, void **privs, DWORD *caps) = 0;
+    virtual HRESULT WINAPI ImpersonateClient() = 0;
+    virtual HRESULT WINAPI RevertToSelf() = 0;
+    virtual BOOL WINAPI IsImpersonating() = 0;
+};
+struct ICallingProcessInfo_ : tt::IUnknown { virtual HRESULT WINAPI OpenCallerProcessHandle(DWORD access, HANDLE *out) = 0; };
+namespace {
+struct CallContext;
+struct CallingProcess final : tt::Com<CallingProcess, ICallingProcessInfo_> {   /* tear-off of CallContext */
+    CallContext *outer;
+    explicit CallingProcess(CallContext *o);
+    ~CallingProcess();
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI OpenCallerProcessHandle(DWORD access, HANDLE *out) override;
+};
+struct CallContext final : tt::Com<CallContext, IServerSecurity_> {
+    DWORD pid;
+    explicit CallContext(DWORD p) : pid(p) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (out && iid == IID_ICallingProcessInfo_) { *out = static_cast<ICallingProcessInfo_ *>(new CallingProcess(this)); return S_OK; }
+        return qi(iid, out, { &IID_IServerSecurity_ });
+    }
+    HRESULT WINAPI QueryBlanket(DWORD *authn, DWORD *authz, WCHAR **princ, DWORD *level, DWORD *imp, void **privs, DWORD *caps) override
+    {
+        /* local RPC between processes of one user: NTLM-style defaults, as Windows reports for ncalrpc */
+        if (authn) *authn = 10;   /* RPC_C_AUTHN_WINNT */
+        if (authz) *authz = 0;    /* RPC_C_AUTHZ_NONE */
+        if (princ) *princ = nullptr;
+        if (level) *level = 6;    /* RPC_C_AUTHN_LEVEL_PKT_PRIVACY */
+        if (imp) *imp = 3;        /* RPC_C_IMP_LEVEL_IMPERSONATE */
+        if (privs) *privs = nullptr;
+        if (caps) *caps = 0;
+        return tt_com_call_client == pid ? S_OK : RPC_E_CALL_COMPLETE_;
+    }
+    HRESULT WINAPI ImpersonateClient() override { if (tt_com_call_client != pid) return RPC_E_CALL_COMPLETE_; call_impersonating = true; return S_OK; }
+    HRESULT WINAPI RevertToSelf() override { if (tt_com_call_client != pid) return RPC_E_CALL_COMPLETE_; call_impersonating = false; return S_OK; }
+    BOOL WINAPI IsImpersonating() override { return tt_com_call_client == pid && call_impersonating; }
+};
+CallingProcess::CallingProcess(CallContext *o) : outer(o) { outer->AddRef(); }
+CallingProcess::~CallingProcess() { outer->Release(); }
+HRESULT WINAPI CallingProcess::QueryInterface(const GUID &iid, void **out)
+{
+    if (out && !(iid == IID_IUnknown) && !(iid == IID_ICallingProcessInfo_)) return outer->QueryInterface(iid, out);
+    return qi(iid, out, { &IID_ICallingProcessInfo_ });
+}
+HRESULT WINAPI CallingProcess::OpenCallerProcessHandle(DWORD access, HANDLE *out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    typedef HANDLE (WINAPI *op_t)(DWORD, BOOL, DWORD);
+    HANDLE h = ((op_t)tt_builtin_lookup("kernel32", "OpenProcess"))(access, FALSE, outer->pid);
+    if (!h) {
+        DWORD e = ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetLastError"))();
+        return (HRESULT)(0x80070000u | (e & 0xFFFF));
+    }
+    *out = h;
+    return S_OK;
+}
+}
+static WINAPI LONG tt_CoGetCallContext(const GUID &iid, void **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = NULL;
+    if (!tt_com_call_client) return RPC_E_CALL_COMPLETE_;
+    CallContext *c = new CallContext(tt_com_call_client);
+    HRESULT hr = c->QueryInterface(iid, out);
+    c->Release();
+    return hr;
+}
+static WINAPI LONG tt_CoImpersonateClient(void) { if (!tt_com_call_client) return RPC_E_CALL_COMPLETE_; call_impersonating = true; return S_OK; }
+static WINAPI LONG tt_CoRevertToSelf(void) { if (!tt_com_call_client) return RPC_E_CALL_COMPLETE_; call_impersonating = false; return S_OK; }
 /* the server process reference count (CoAddRefServerProcess/CoReleaseServerProcess) */
 static volatile LONG server_refs;
 static WINAPI ULONG tt_CoAddRefServerProcess(void) { return (ULONG)__atomic_add_fetch(&server_refs, 1, __ATOMIC_ACQ_REL); }

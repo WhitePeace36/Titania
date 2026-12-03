@@ -205,6 +205,9 @@ struct Apt { long id; HWND hwnd; int efd; pthread_mutex_t lock; pthread_cond_t c
 pthread_mutex_t apts_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<Apt *> apts;
 __thread Apt *my_apt;
+}
+__thread DWORD tt_com_call_client;   /* the client process of the incoming call this thread runs, 0 outside one */
+namespace {
 constexpr UINT WM_ORPC = 0x0400 + 0x2C7;   /* WM_USER + n on the apartment window */
 
 void drain(Apt *a)
@@ -919,7 +922,10 @@ void exec_call(void *arg)
     w.peer = j.client;
     if (r.err >= 0) {
         void *f = (*(void ***)j.x->itf)[j.idx];
+        DWORD outer = tt_com_call_client;
+        tt_com_call_client = j.client;   /* CoGetCallContext in the callee (src/misc.cpp): the caller's process */
         HRESULT ret = (HRESULT)tt_orpc_invoke(f, frame, TT_64 ? fsize / 8 : m.stack / 4);
+        tt_com_call_client = outer;
         w.v<int32_t>(ret);
         for (uint16_t i = 0; i < m.n; i++) {
             const Param &p = m.p[i];
@@ -1288,6 +1294,71 @@ void orpc::publish_class(const GUID &clsid, bool on)
     if (fd >= 0) close(fd);
 }
 
+namespace {
+/* the class's AppID names a service that serves it (AppID\{appid} LocalService): its name */
+bool local_service(const GUID &clsid, WCHAR *out, DWORD bytes)
+{
+    typedef LONG (WINAPI *rgv_t)(void *, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
+    auto get = [](const std::string &k, const char *v, WCHAR *buf, DWORD size) {
+        WCHAR key[160], name[32];
+        tt_utf8_to_utf16(k.c_str(), -1, key, 160);
+        tt_utf8_to_utf16(v, -1, name, 32);
+        for (LONG root : { (LONG)0x80000001 /* HKCU */, (LONG)0x80000002 /* HKLM */ }) {
+            DWORD n = size;
+            if (!fn<rgv_t>("advapi32", "RegGetValueW")((void *)(intptr_t)root, key, name, 2 /* RRF_RT_REG_SZ */, nullptr, buf, &n) && buf[0]) return true;
+        }
+        return false;
+    };
+    char g[40]; guid_str(clsid, g);
+    WCHAR appid[64];
+    if (!get(std::string("Software\\Classes\\CLSID\\") + g, "AppID", appid, sizeof appid) || appid[0] != '{') return false;
+    char a8[64];
+    size_t i = 0;
+    for (; appid[i] && i < 63; i++) a8[i] = (char)appid[i];
+    a8[i] = 0;
+    return get(std::string("Software\\Classes\\AppID\\") + a8, "LocalService", out, bytes);
+}
+/* a class served by a Windows service (LocalService): start the service through the SCM unless it runs,
+ * then wait for it to publish the class (CoRegisterClassObject), as long as it does not stop; two minutes
+ * at most, as for a LocalServer32 */
+HRESULT service_class_object(const GUID &clsid, const WCHAR *svc_name, const GUID &iid, void **out)
+{
+    typedef HANDLE (WINAPI *open_scm_t)(const WCHAR *, const WCHAR *, DWORD);
+    typedef HANDLE (WINAPI *open_svc_t)(HANDLE, const WCHAR *, DWORD);
+    typedef BOOL (WINAPI *close_t)(HANDLE);
+    struct Status { DWORD type, state, accepted, exit, svc_exit, checkpoint, wait_hint; };
+    HANDLE scm = fn<open_scm_t>("advapi32", "OpenSCManagerW")(nullptr, nullptr, 1 /* SC_MANAGER_CONNECT */);
+    HANDLE svc = scm ? fn<open_svc_t>("advapi32", "OpenServiceW")(scm, svc_name, 0x14 /* SERVICE_QUERY_STATUS | SERVICE_START */) : nullptr;
+    if (scm) fn<close_t>("advapi32", "CloseServiceHandle")(scm);
+    if (!svc) {
+        TT_TRACE("COM: the service of {%08x-...} is not installed\n", clsid.d1);
+        return CO_E_SERVER_EXEC_FAILURE_;
+    }
+    HRESULT hr;
+    if (ask_running(clsid, iid, out, &hr)) { fn<close_t>("advapi32", "CloseServiceHandle")(svc); return hr; }
+    if (!fn<BOOL (WINAPI *)(HANDLE, DWORD, const WCHAR **)>("advapi32", "StartServiceW")(svc, 0, nullptr)) {
+        DWORD e = fn<DWORD (WINAPI *)(void)>("kernel32", "GetLastError")();
+        if (e != 1056 /* ERROR_SERVICE_ALREADY_RUNNING */) {
+            TT_TRACE("COM: the service of {%08x-...} does not start (error %u)\n", clsid.d1, (unsigned)e);
+            fn<close_t>("advapi32", "CloseServiceHandle")(svc);
+            return CO_E_SERVER_EXEC_FAILURE_;
+        }
+    }
+    hr = CO_E_SERVER_EXEC_FAILURE_;
+    for (int ms = 0; ms < 120000; ms += 10) {
+        if (ask_running(clsid, iid, out, &hr)) break;
+        hr = CO_E_SERVER_EXEC_FAILURE_;
+        Status st = {};
+        if (!fn<BOOL (WINAPI *)(HANDLE, Status *)>("advapi32", "QueryServiceStatus")(svc, &st) || st.state == 1 /* SERVICE_STOPPED */) {
+            if (ms > 500) { TT_TRACE("COM: the service of {%08x-...} stopped before registering\n", clsid.d1); break; }
+        }
+        fn<void (WINAPI *)(DWORD)>("kernel32", "Sleep")(10);
+    }
+    fn<close_t>("advapi32", "CloseServiceHandle")(svc);
+    return hr;
+}
+}
+
 extern __thread bool tt_spawn_deelevate;
 HRESULT orpc::local_class_object(const GUID &clsid, const GUID &iid, void **out)
 {
@@ -1299,6 +1370,8 @@ HRESULT orpc::local_class_object(const GUID &clsid, const GUID &iid, void **out)
     WCHAR cmd[2048];
     bool explorer = false;
     if (!tt_com_class_value(clsid, "\\LocalServer32", cmd, sizeof cmd - 40)) {
+        WCHAR svc[256];
+        if (local_service(clsid, svc, sizeof svc)) return service_class_object(clsid, svc, iid, out);
         if (!(clsid == CLSID_ShellWindows_)) return REGDB_E_CLASSNOTREG;
         const char *e = "C:\\windows\\explorer.exe";
         tt_utf8_to_utf16(e, -1, cmd, 64);

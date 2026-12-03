@@ -145,8 +145,36 @@ static HRESULT WINAPI c_getarr(ITestCustom *i, LONG *pc, LONG **pp)
 }
 static HRESULT WINAPI c_putarr(ITestCustom *i, LONG n, LONG **pp, LONG *sum) { *sum = 0; for (LONG k = 0; k < n; k++) *sum += (*pp)[k]; return S_OK; }
 static HRESULT WINAPI c_names(ITestCustom *i, const TestNames *t, LONG *r) { *r = t->n; return S_OK; }
+/* ICallingProcessInfo (Windows 10 1607+, not in mingw's headers): OpenCallerProcessHandle after IUnknown */
+static const GUID IID_ICallingProcessInfo_ = { 0x68c6a1b9, 0xde39, 0x42c3, { 0x8d, 0x28, 0xbf, 0x40, 0xa5, 0x12, 0x65, 0x41 } };
+typedef struct CallingProcessInfo { struct { void *qi, *addref; ULONG (WINAPI *release)(struct CallingProcessInfo *);
+    HRESULT (WINAPI *open)(struct CallingProcessInfo *, DWORD, HANDLE *); } *v; } CallingProcessInfo;
+static HRESULT WINAPI c_caller(ITestCustom *i, DWORD *pid, DWORD *ok)
+{
+    *pid = 0; *ok = 0;
+    CallingProcessInfo *cpi = NULL;
+    if (SUCCEEDED(CoGetCallContext(&IID_ICallingProcessInfo_, (void **)&cpi)) && cpi) {
+        HANDLE h = NULL;
+        if (cpi->v->open(cpi, PROCESS_QUERY_LIMITED_INFORMATION, &h) == S_OK && h) { *pid = GetProcessId(h); CloseHandle(h); }
+        if (cpi->v->open(cpi, PROCESS_QUERY_LIMITED_INFORMATION, NULL) == E_POINTER) *ok |= 1;   /* NULL out */
+        cpi->v->release(cpi);
+    }
+    IServerSecurity *ss = NULL;
+    if (SUCCEEDED(CoGetCallContext(&IID_IServerSecurity, (void **)&ss)) && ss) {
+        DWORD authn = 0, authz = 9, level = 0, imp = 0;
+        if (IServerSecurity_QueryBlanket(ss, &authn, &authz, NULL, &level, &imp, NULL, NULL) == S_OK && authn == RPC_C_AUTHN_WINNT &&
+            level == RPC_C_AUTHN_LEVEL_PKT_PRIVACY) *ok |= 2;
+        if (!IServerSecurity_IsImpersonating(ss) && IServerSecurity_ImpersonateClient(ss) == S_OK && IServerSecurity_IsImpersonating(ss) &&
+            IServerSecurity_RevertToSelf(ss) == S_OK && !IServerSecurity_IsImpersonating(ss)) *ok |= 4;
+        IServerSecurity_Release(ss);
+    }
+    if (CoImpersonateClient() == S_OK && CoRevertToSelf() == S_OK) *ok |= 8;
+    IUnknown *u = NULL;
+    if (CoGetCallContext(&IID_IClassFactory, (void **)&u) == E_NOINTERFACE && !u) *ok |= 16;
+    return S_OK;
+}
 static ITestCustomVtbl custom_vtbl = { c_qi, c_addref, c_release, c_sum, c_name, c_fill, c_rect, c_ping, c_getobj, c_twice, c_rot,
-                                       c_deref, c_half, c_dbl, c_plus, c_minus, c_expr, c_sleep, c_linger, c_getarr, c_putarr, c_names };
+                                       c_deref, c_half, c_dbl, c_plus, c_minus, c_expr, c_sleep, c_linger, c_getarr, c_putarr, c_names, c_caller };
 
 static HRESULT WINAPI t_qi(ITestTlb *i, REFIID iid, void **out) { return obj_qi(from_tlb(i), iid, out); }
 static ULONG WINAPI t_addref(ITestTlb *i) { return InterlockedIncrement(&from_tlb(i)->ref); }

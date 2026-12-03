@@ -393,6 +393,7 @@ static void test_server_helpers(void)
     IUnknown *ctx = (IUnknown *)1;
     CHECK_HR(CoGetCallContext(&IID_IUnknown, (void **)&ctx), RPC_E_CALL_COMPLETE);
     CHECK(ctx == NULL);
+    CHECK_HR(CoGetCallContext(&IID_IUnknown, NULL), E_INVALIDARG);
     CHECK_HR(CoImpersonateClient(), RPC_E_CALL_COMPLETE);
     CHECK_HR(CoRevertToSelf(), RPC_E_CALL_COMPLETE);
     CHECK(CoAddRefServerProcess() == 1 && CoAddRefServerProcess() == 2);
