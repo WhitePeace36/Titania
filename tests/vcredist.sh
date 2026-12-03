@@ -228,7 +228,7 @@ for id in vc2005 vc2008 vc2010 vc2012 vc2013; do
     ck "$id: another file than the pinned one is refused" '[ $rc -ne 0 ] && grep -q "does not have the expected SHA-256" "$T/out" && [ ! -e "$C/$id.x64.exe" ] && [ ! -e "$P2/drive_c/${id}fake_x64.txt" ]'
 done
 out=$("$R" --list-redist "$P" 2>&1)
-ck "--list-redist: all thirteen, with versions and state" '[ "$(printf "%s\n" "$out" | wc -l)" -eq 13 ] && printf "%s" "$out" | grep -q "^physx .*9.14.0702: not installed$" && printf "%s" "$out" | grep -q "^vc2008 .*2008 SP1.* 9.0.30729.6161: installed x64 9.0.30729, x86 9.0.30729$" &&
+ck "--list-redist: all twenty-nine, with versions and state" '[ "$(printf "%s\n" "$out" | wc -l)" -eq 29 ] && printf "%s" "$out" | grep -q "^dotnet8x86 Microsoft .NET Desktop Runtime 8 (x86) 8.0.34: not installed$" && printf "%s" "$out" | grep -q "^physx .*9.14.0702: not installed$" && printf "%s" "$out" | grep -q "^vc2008 .*2008 SP1.* 9.0.30729.6161: installed x64 9.0.30729, x86 9.0.30729$" &&
     printf "%s" "$out" | grep -q "^vc2015 .*: not installed$" && printf "%s" "$out" | grep -q "^webview2 Microsoft Edge WebView2 Runtime (Evergreen): not installed$"'
 leg vc2010 "$T/leg5"
 
@@ -508,6 +508,8 @@ else echo "SKIP: physx package tests: msitools (wixl) not installed"; fi
 out=$(PATH=/nonexistent XDG_CACHE_HOME=$T/cache-all "$R" --install-redist all "$T/all" 2>&1)
 ck "all: xna40 after dotnet48, refused while the framework is not installed" 'printf "%s" "$out" | grep -q "XNA Framework 4.0 was not installed: it needs the Microsoft .NET Framework 4.8 first" &&
     [ -e "$T/all/redist-dotnet48.state" ] && [ -e "$T/all/redist-physx.state" ] && ! printf "%s" "$out" | grep -q "is left out" || { printf "%s\n" "$out" | tail -5; false; }'
+# the .NET (Core) runtimes are not part of "all" (coordinator decision, review 135): groups "dotnet" and "aspnet" instead
+ck "all: not the .NET 6-10 runtimes" '! ls "$T/all"/redist-dotnet[16-9].state "$T/all"/redist-dotnet10*.state "$T/all"/redist-dotnet*x86.state "$T/all"/redist-aspnet*.state >/dev/null 2>&1 && ! printf "%s" "$out" | grep -q "Desktop Runtime\|ASP.NET"'
 # xna40 alone needs the .NET Framework installed first: said, nothing downloaded
 out=$(TITANIA_REDIST_URL_XNA40_X86="file://$S/missing.msi" "$R" --install-redist xna40 "$T/xna" 2>&1); rc=$?
 ck "xna40: refused before any download while what it needs is not installed" '[ $rc -ne 0 ] && printf "%s" "$out" | grep -q "it needs the Microsoft .NET Framework 4.8 first (titania --install-redist dotnet48)" &&

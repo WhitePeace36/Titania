@@ -169,6 +169,7 @@ if [ "$B" = build ]; then
     run "redist ui (the install window and its stderr form: blocking installs at program start and LoadLibrary, Retry/Cancel, offline with and without a cached installer, --install-redist preinstall; fixtures)" "REDIST UI OK" sh ../../tests/redist_ui.sh "$PWD/$B"
     run "redist dotnet48 (unpack, payload signature, install of the stand-in framework package; .NET programs and CLR hosts start in mscoree!_CorExeMain, installing it first)" "REDIST DOTNET OK" sh ../../tests/redist_dotnet.sh "$PWD/$B"
     run "detach (the background vcredist install and ShellExecute's xdg-open hold no terminal or pipe of the program: | cat ends with it)" "DETACH OK" sh ../../tests/detach.sh "$PWD/$B"
+    run "redist netcore (.NET 6/8/9/10 runtime entries: the apphost's, a single-file bundle's or dotnet.exe's runtimeconfig.json and roll-forward policy pick the major, both frameworks in one run, x86 runtime for a 32-bit apphost; fixtures)" "REDIST NETCORE OK" sh ../../tests/redist_netcore.sh "$PWD/$B" "$PWD/build32"
     run "redist webview2 (WebView2 Runtime entry: signature, EdgeUpdate floor, re-check of an unpinned link by its target, /silent /install, EdgeUpdate keys in the 32-bit view; registry-key trigger from 64- and 32-bit programs; fixtures)" "REDIST WEBVIEW2 OK" sh ../../tests/redist_webview2.sh "$PWD/$B" "$PWD/build32"
     #@ vcnative
     if want vcnative; then VN=$(sh tests/vcredist_native.sh "$B" 2>&1)

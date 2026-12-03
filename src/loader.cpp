@@ -1559,6 +1559,7 @@ extern int tt_redist_dll_missing(const char *lname, int at_start);   /* src/redi
 extern int tt_redist_start(const char *const *names, int n, int at_start);
 extern bool tt_redist_automatic(void);
 extern int tt_redist_is_trigger(const char *lname);
+void tt_dotnet_missing(const char *exe, const void *image, std::vector<std::string> &missing);   /* src/redist_dotnet.cpp */
 extern bool tt_builtin_stub_file(const char *unix_path);   /* src/builtin_programs.cpp */
 extern "C" bool tt_sxs_find_dll_xml(const char *xml, size_t len, const char *unix_path, const char *name, char *out, size_t outsz);
 static bool import_dir_ok(const tt_module *m, const IMAGE_DATA_DIRECTORY *id);
@@ -1738,7 +1739,7 @@ static bool scan_install(const std::vector<std::string> &missing, bool at_start)
 
 /* Before the program's imports load (tt_load_exe): the redistributables it cannot start without (trigger DLLs without a
  * builtin that no search finds, in its imports, its delay-loaded imports and, through the files found, those of its
- * DLLs; the .NET Framework for a .NET program) install together, in one window (src/redist.cpp, tt_redist_start). */
+ * DLLs; the .NET Framework for a .NET program, the .NET runtimes a .NET 5+ program's runtimeconfig.json names) install together, in one window (src/redist.cpp, tt_redist_start). */
 static void redist_start_scan(tt_module *exe)
 {
     std::vector<std::string> missing;
@@ -1748,6 +1749,7 @@ static void redist_start_scan(tt_module *exe)
         std::vector<std::pair<std::string, int>> todo;
         for (const std::string &n : imps) todo.push_back({ n, -1 });
         if (pe_dir(exe->base, 14)->VirtualAddress && !builtin_group("mscoree")) missing.push_back("mscoree");   /* a .NET program */
+        tt_dotnet_missing(exe->unix_path, exe->base, missing);   /* a .NET (Core) program's runtimes (src/redist_dotnet.cpp) */
         std::vector<scan_file> files;
         scan_closure(exe, todo, files, missing);
     }
@@ -1762,6 +1764,20 @@ bool tt_loader_replaced_native(const char *lname, char *out, size_t n)
     if (strcmp(lname, TT_64 ? "amd_ags_x64" : "amd_ags_x86") || !ags_replaced) return false;
     snprintf(out, n, "%s", ags_replaced);
     return true;
+}
+
+/* An IL-only .NET assembly (CLR header, COMIMAGE_FLAGS_ILONLY) that .NET (Core)'s runtime maps with LoadLibrary in a
+ * 32-bit process: CoreCLR only reads it, as a 64-bit process gets such images (map_il_only), so its mscoree.dll import
+ * and entry point (_CorDllMain, the .NET Framework's) are left alone. Bug: a 32-bit .NET 8 program in a prefix without
+ * the .NET Framework failed to load mscorlib.dll ("cannot load dependency mscoree.dll"), review N3. */
+static bool coreclr_il_image(tt_module *m)
+{
+    if (TT_64) return false;   /* 64-bit: map_il_only already, or a PE32+ image whose imports are real */
+    const IMAGE_DATA_DIRECTORY *clr = pe_dir(m->base, 14);
+    if (!clr->Size || !rva_in(m->size, clr->VirtualAddress, 72)) return false;
+    DWORD flags = *(const DWORD *)(m->base + clr->VirtualAddress + 16);
+    if (!(flags & 1 /* ILONLY */)) return false;
+    return tt_find_module_by_name("coreclr.dll") != nullptr;
 }
 
 static void notify_dll(tt_module *m, ULONG reason);
@@ -1879,7 +1895,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
              * wipe its header later, review 76 F1), its entry point is not the program's start (bug: LoadLibrary ran the
              * program, whose exit ended the caller), and its imports and TLS are left alone (review 76 F2: no dependency
              * loads or DllMains, no TLS callbacks or slot, a missing import does not fail the load) */
-            m->exe_as_library = !(nt_headers(m->base)->FileHeader.Characteristics & 0x2000 /* IMAGE_FILE_DLL */);
+            m->exe_as_library = !(nt_headers(m->base)->FileHeader.Characteristics & 0x2000 /* IMAGE_FILE_DLL */) || coreclr_il_image(m);
             if (m->exe_as_library) m->entry = NULL;
             module_link(m);
             bool skip_imports = m->exe_as_library || steam_redirect(m, path);   /* Proton's lsteamclient bridge for the Windows Steam client */

@@ -15,7 +15,7 @@ checks on Weston; `make check32` runs the suite as 32-bit programs):
 - XInput with hotplug and rumble.
 - Win32 windows and message loops, Wayland toplevels. user32 draws the non-client area (frames,
   scroll bars, menu bars) and popup menus; comctl32 has the list view, header and tree view.
-- Microsoft's redistributables (VC++, DirectX June 2010, MSXML 4, .NET 4.8, ...) installed before a program that
+- Microsoft's redistributables (VC++, DirectX June 2010, MSXML 4, .NET 4.8, .NET 6-10, ...) installed before a program that
   needs them starts, with a progress window (verified download, silent install, [crt.md](crt.md)); no builtins of them.
 - Child processes (`spawn.cpp`): `CreateProcess` starts another titania with posix_spawn.
   A shared memfd page carries the exact command line, the environment block, the

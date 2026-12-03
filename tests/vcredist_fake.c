@@ -35,6 +35,57 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* windowsdesktop-runtime-<ver>-win.<arch> / aspnetcore-runtime-<ver>-win.<arch>: the .NET runtimes' Burn bundles; want
+ * /install /quiet /norestart and put dotnet.exe and the shared frameworks' directories (each with its <name>.deps.json and
+ * one DLL) into C:\Program Files\dotnet (x64) or C:\Program Files (x86)\dotnet (x86). NETFAKE_NOFW=1: dotnet.exe only.
+ * The ASP.NET Core Runtime has Microsoft.AspNetCore.App only, no dotnet.exe (as Microsoft's: one package). */
+static int netcore(const char *base, const char *arch, int argc, char **argv)
+{
+    char cl[1024] = "", self[MAX_PATH], ver[32], ev[16], root[MAX_PATH];
+    int install = 0, quiet = 0, norestart = 0, desk = base[0] == 'w';
+    const char *v = base + (desk ? 23 : 19), *e = strstr(v, "-win");
+    if (!e || e - v >= (int)sizeof ver) return 87;
+    memcpy(ver, v, (size_t)(e - v)); ver[e - v] = 0;
+    for (int i = 1; i < argc; i++) {
+        install |= !strcmp(argv[i], "/install"); quiet |= !strcmp(argv[i], "/quiet"); norestart |= !strcmp(argv[i], "/norestart");
+        strncat(cl, argv[i], sizeof cl - strlen(cl) - 2); strcat(cl, " ");
+    }
+    char logp[64];
+    snprintf(logp, sizeof logp, "C:\\netfake_%s.txt", arch);
+    FILE *f = fopen(logp, "a");
+    if (f) { fprintf(f, "%s: %s\n", base, cl); fclose(f); }
+    if (GetEnvironmentVariableA("VCFAKE_EXIT", ev, sizeof ev)) {   /* Burn's log line with the whole exit code */
+        for (int i = 1; i + 1 < argc; i++)
+            if (!strcmp(argv[i], "/log") && (f = fopen(argv[i + 1], "a"))) { fprintf(f, "[0001:0002][2026-11-30T12:00:00]i007: Exit code: 0x%x, restarting: No\n", atoi(ev)); fclose(f); }
+        return atoi(ev);
+    }
+    if (!install || !quiet || !norestart) return 87;
+    GetModuleFileNameA(NULL, self, MAX_PATH);
+    snprintf(root, sizeof root, "C:\\%s\\dotnet", !strcmp(arch, "x64") ? "Program Files" : "Program Files (x86)");
+    char p[MAX_PATH];
+    CreateDirectoryA(root, NULL);
+    snprintf(p, sizeof p, "%s\\dotnet.exe", root);
+    if (desk && !CopyFileA(self, p, FALSE)) return 1603;
+    if (GetEnvironmentVariableA("NETFAKE_NOFW", ev, sizeof ev)) return 0;
+    static const char *const fws[3][2] = { { "Microsoft.NETCore.App", "coreclr.dll" }, { "Microsoft.WindowsDesktop.App", "PresentationFramework.dll" },
+                                           { "Microsoft.AspNetCore.App", "Microsoft.AspNetCore.dll" } };
+    snprintf(p, sizeof p, "%s\\shared", root);
+    CreateDirectoryA(p, NULL);
+    for (int i = desk ? 0 : 2; i < (desk ? 2 : 3); i++) {
+        snprintf(p, sizeof p, "%s\\shared\\%s", root, fws[i][0]);
+        CreateDirectoryA(p, NULL);
+        snprintf(p, sizeof p, "%s\\shared\\%s\\%s", root, fws[i][0], ver);
+        CreateDirectoryA(p, NULL);
+        snprintf(p, sizeof p, "%s\\shared\\%s\\%s\\%s", root, fws[i][0], ver, fws[i][1]);
+        if (!CopyFileA(self, p, FALSE)) return 1603;
+        snprintf(p, sizeof p, "%s\\shared\\%s\\%s\\%s.deps.json", root, fws[i][0], ver, fws[i][0]);
+        if (!(f = fopen(p, "w"))) return 1603;
+        fprintf(f, "{}\n");
+        fclose(f);
+    }
+    return 0;
+}
+
 static int msxml4(int argc, char **argv)
 {
     char cl[1024] = "", src[MAX_PATH], self[MAX_PATH], ev[16];
@@ -180,6 +231,7 @@ int main(int argc, char **argv)
     }
     const char *arch = strstr(base, "x86") ? "x86" : "x64";
     if (!strncmp(base, "msxml4", 6)) return msxml4(argc, argv);
+    if (!strncmp(base, "windowsdesktop-runtime-", 23) || !strncmp(base, "aspnetcore-runtime-", 19)) return netcore(base, arch, argc, argv);
     if (!strncmp(base, "ndp48", 5)) {
         char x[MAX_PATH] = "", pay[MAX_PATH], ev[16];
         int quiet48 = 0;

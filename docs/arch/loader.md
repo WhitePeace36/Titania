@@ -86,6 +86,16 @@ resolves imports, applies section protections, and handles:
   Exception: ntdll's `Nt`/`Zw` system calls, which resolve everywhere to Windows-style stubs in the image
   ([process.md](process.md#direct-system-calls-srcsyscallcpp)).
   Wine-internal names (`wine_*`, `__wine_*`, `wglWine*`) are resolved but never listed.
+- **LoadLibraryEx** search flags, as Windows, for the DLL and every DLL loaded for it (thread-local, the length of the
+  load): `LOAD_WITH_ALTERED_SEARCH_PATH` (8) with a full path puts the DLL's directory in place of the program's;
+  `LOAD_LIBRARY_SEARCH_*` (0x100 the DLL's directory, 0x200 the program's, 0x400 `AddDllDirectory`'s, 0x800 system32
+  with `TITANIA_DLL_PATH` and Proton's DXVK, 0x1000 the three) search only those, never the current directory or
+  PATH; builtins are found whatever the flags (Windows' KnownDLLs). 8 with any 0x1f00 flag, and 0x100 with a relative
+  name (`x.dll`, `foo\x.dll`, `C:x.dll`; `\dir\x.dll`, rooted on the current drive, counts as full), fail with
+  `ERROR_INVALID_PARAMETER`. WPF loads `wpfgfx_cor3.dll` with 8, which imports
+  `D3DCompiler_47_cor3.dll` beside it. In a 32-bit process with CoreCLR loaded, an IL-only assembly (CLR header,
+  ILONLY) is mapped as data as a program loaded as a library: its `mscoree.dll` import and `_CorDllMain` entry are
+  the .NET Framework's and are not bound (64-bit processes map such PE32 images with `map_il_only`).
 - **Side-by-side assemblies** (`src/actctx.cpp`). A manifest's `dependentAssembly` entries bind
   DLL names to assemblies. An activation context (the program's `RT_MANIFEST` 1 or
   `<exe>.manifest`, a DLL's resource 2, `CreateActCtx`) resolves each dependency: the newest

@@ -165,6 +165,34 @@ Open: `HttpListener` (needs the http.sys request queue: `HttpCreateServerSession
 (`dotnetfx35.exe`: its packages are RTM `.msi`s plus `.msp` patches, which Titania's `msiexec` cannot apply
 yet; on Windows 8 and later it is a Windows feature from Windows Update) is no entry.
 
+**.NET (Core) 6, 8, 9, 10** (`dotnet<N>`, `dotnet<N>x86`, `aspnet<N>`, `aspnet<N>x86`; `src/redist_dotnet.cpp`).
+Microsoft's Windows Desktop Runtime (which carries Microsoft.NETCore.App) and ASP.NET Core Runtime installers
+(WiX Burn bundles, `builds.dotnet.microsoft.com`, pinned SHA-256; signer `Microsoft Corporation`/`.NET`, ASP.NET 8
+and 9 `Microsoft Corporation`, Root 2011) run with `/install /quiet /norestart /log`. One entry per architecture;
+the program's PE machine picks it (an x86 program gets `Program Files (x86)\dotnet`). Checks: `dotnet.exe` and
+`shared\<framework>\<version>\<framework>.dll`. The trigger is the program itself, not an import: an apphost
+(the `.exe` carries the host's bundle signature) or `dotnet.exe [exec] app.dll` (with `--runtimeconfig`,
+`--roll-forward`, `--fx-version`). Its `runtimeconfig.json` (beside it, or embedded in a single-file bundle) names
+the frameworks; each is checked against the installed `shared\<fw>\<ver>` directories with the host's
+roll-forward rules (Disable, LatestPatch, Minor (default), LatestMinor, Major, LatestMajor; the older
+`rollForwardOnNoCandidateFx`/`applyPatches`; precedence: command line, `DOTNET_ROLL_FORWARD` from the program's
+Windows environment, the framework's, `runtimeOptions`), and the pinned installer is installed when it satisfies the
+request and nothing installed does. The ASP.NET Core Runtime has Microsoft.AspNetCore.App only: its entries `need`
+the Desktop Runtime of their major (any Microsoft.NETCore.App of that major will do), which a program's start
+installs first when the prefix has none. Self-contained programs
+(`includedFrameworks`) need nothing; a framework or version without an installer is said once. A failed install lets
+the program start: the apphost reports the missing runtime itself. The apphost test costs other programs nothing
+measurable: it looks at the mapped image only when it has no CLR header and is at most 2 MiB (memmem for the marker:
+4-6 us for a 150 KB image, 0 for larger ones; reading 4 MiB of the file took 25 us-3.5 ms). `--install-redist all`
+leaves the .NET runtimes out (about 530 MB); `--install-redist dotnet` installs the eight Desktop Runtimes, `aspnet`
+the eight ASP.NET Core Runtimes with them, for a prefix prepared offline.
+Verified with the real installers: all 16 install (x64 and x86, about 28 s), `dotnet --list-runtimes`, console
+and WinForms programs on x64 and x86 (.NET 8 and 9, real NuGet apphosts). What it took in the OS layer: a builtin
+`activeds.dll` (the WiX util custom action imports it, ordinal 3), `icu.dll`'s functions are `__cdecl` (32-bit
+TimeZoneInfo crashed), `LoadLibraryEx` `LOAD_WITH_ALTERED_SEARCH_PATH` ([loader.md](loader.md)), IL-only images in a
+32-bit CoreCLR process. WPF does not run yet: DirectWrite has no `IDWriteTextAnalyzer` (`CreateTextAnalyzer`
+returns E_NOTIMPL; WPF's text layout fails, then the CLR overflows its stack).
+
 .NET assemblies that a Windows Installer package registers in the global assembly cache (`MsiAssembly`
 Attributes 0, as the XNA Framework 4.0's) go there: `C:\Windows\Microsoft.NET\assembly\GAC_<32|64|MSIL>`
 for runtime 4, `C:\Windows\assembly\GAC_*` for older runtimes (`src/msi_package.cpp`, `net_assembly`).

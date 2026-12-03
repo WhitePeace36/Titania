@@ -73,6 +73,7 @@ long tt_authenticode_check_file(const char *unix_path, const unsigned char *cons
 
 bool tt_registry_environment(bool path_only);   /* process.cpp: the registry environment (Path only: re-read after an install) */
 
+bool tt_dotnet_netcore_major(const char *prefix, bool x86, long major);   /* src/redist_dotnet.cpp */
 namespace {
 
 constexpr time_t RECHECK_SECS = 7 * 86400;   /* an unpinned cached installer is compared with Microsoft's link after a week */
@@ -629,7 +630,8 @@ struct Entry {
     const char *version;     /* of a pinned installer; NULL: the installer's own file version */
     Source src[2];           /* x64, x86; a NULL url: not for this architecture */
     unsigned roots;          /* ROOT_* the signature may chain to */
-    const char *signer;      /* must be in the signer's subject */
+    const char *signer;      /* the signer's subject: "/O=<organization>" (and the common name the same), or
+                                "/O=<organization>/CN=<common name>" */
     const char *triggers;    /* DLL names (lowercase, no extension, a trailing * matches the rest), space separated:
                                 a program asking for one that is not in the prefix starts the install */
     const char *args;        /* the silent command line */
@@ -854,6 +856,66 @@ const Entry ENTRIES[] = {
         { CHK_PATH, "windows/microsoft.net/framework/v4.0.30319/mscoreei.dll", nullptr }, { CHK_PATH, "windows/microsoft.net/framework/v4.0.30319/clr.dll", nullptr } },
       "ndp48", "redist-dotnet48", ".NET Framework programs cannot run without it", "titania --install-redist dotnet48", nullptr, false,
       "redist-dotnet48", "netfx_Full_x64.msi /qn /norestart", nullptr, nullptr, "netfx_Full_x64.msi netfx_Full.mzz", true },
+    /* .NET 6/8/9/10 (review N3): Microsoft's runtime installers (WiX Burn bundles of Windows Installer packages: dotnet.exe,
+     * hostfxr, the shared frameworks), pinned to the last patch of each major (releases.json of 2026-11-10), one entry per
+     * architecture: a program gets its own architecture's runtime only (C:\Program Files\dotnet, or Program Files (x86)
+     * for x86). The Windows Desktop Runtime has Microsoft.NETCore.App and Microsoft.WindowsDesktop.App, the ASP.NET Core
+     * Runtime Microsoft.AspNetCore.App. Triggered by a program's runtimeconfig.json (src/redist_dotnet.cpp: the trigger
+     * names dotnet-desktop:<major> and aspnetcore:<major>, which no DLL has). */
+#define TT_DOTNET_ROW(ID, MAJ, VER, ARCH, U64, S64, U86, S86, PF, LABEL, FW, FILE, FILESTEM, TRIG, WHO, SIGNER, NEEDS)                          \
+    { ID, "Microsoft " LABEL " " MAJ " (" ARCH ")", "the Microsoft " LABEL " " MAJ, "Microsoft's " LABEL " " MAJ, VER,                   \
+      { { U64, S64 }, { U86, S86 } }, ROOT_MS_2011, SIGNER, TRIG MAJ, "/install /quiet /norestart", "/log", true, false, \
+      { { CHK_PATH, PF "/dotnet/dotnet.exe", nullptr }, { CHK_PATH, PF "/dotnet/shared/" FW "/" VER "/" FILE, nullptr } },                 \
+      FILESTEM "-" VER "-win", "redist-" ID, WHO " do not start without it", "titania --install-redist " ID, nullptr, false, nullptr, nullptr, \
+      nullptr, NEEDS }
+#define TT_DOTNET_URL(DIR, STEM, VER, A) "https://builds.dotnet.microsoft.com/dotnet/" DIR "/" VER "/" STEM "-" VER "-win-" A ".exe"
+#define TT_DOTNET_PAIR(MAJ, VER, S64, S86, DIR, STEM, LABEL, FW, FILE, IDP, TRIG, SIGNER, N64, N86)                                              \
+    TT_DOTNET_ROW(IDP MAJ, MAJ, VER, "x64", TT_DOTNET_URL(DIR, STEM, VER, "x64"), S64, nullptr, nullptr, "program files", LABEL, FW, FILE, \
+                  STEM, TRIG, ".NET programs that need it", SIGNER, N64),                                                                       \
+    TT_DOTNET_ROW(IDP MAJ "x86", MAJ, VER, "x86", nullptr, nullptr, TT_DOTNET_URL(DIR, STEM, VER, "x86"), S86, "program files (x86)",    \
+                  LABEL, FW, FILE, STEM, TRIG, "32-bit .NET programs that need it", SIGNER, N86)
+#define TT_DESKTOP(MAJ, VER, S64, S86) TT_DOTNET_PAIR(MAJ, VER, S64, S86, "WindowsDesktop", "windowsdesktop-runtime", ".NET Desktop Runtime", \
+                                                      "microsoft.windowsdesktop.app", "presentationframework.dll", "dotnet", "dotnet-desktop:", \
+                                                      "/O=Microsoft Corporation/CN=.NET", nullptr, nullptr)
+/* the ASP.NET Core 8 and 9 bundles are signed by "Microsoft Corporation" itself, the others by ".NET". The ASP.NET Core
+ * Runtime is Microsoft.AspNetCore.App only (one package): it needs Microsoft.NETCore.App of its major, which the Desktop
+ * Runtime of that major brings (review 135 F1) */
+#define TT_ASPNET(MAJ, VER, S64, S86, SIGNER) TT_DOTNET_PAIR(MAJ, VER, S64, S86, "aspnetcore/Runtime", "aspnetcore-runtime", "ASP.NET Core Runtime", \
+                                                             "microsoft.aspnetcore.app", "microsoft.aspnetcore.dll", "aspnet", "aspnetcore:", SIGNER, \
+                                                             "dotnet" MAJ, "dotnet" MAJ "x86")
+    TT_DESKTOP("6", "6.0.36",
+        "0d20debb26fc8b2bc84f25fbd9d4596a6364af8517ebf012e8b871127b798941",
+        "4e77bd970df0a06528ee88d33e4a8c9fb85beedbdd7219b017083acf0c3aa39e"),
+    TT_DESKTOP("8", "8.0.34",
+        "37aa8a02acc1973ddd7e3de993a02007ccef26b48fa35b09d087fa8ab4602795",
+        "5c3b9172c69593b28b42df5e9def6d4e1e35085f7bc9b38fb3ac085ed790bcae"),
+    TT_DESKTOP("9", "9.0.23",
+        "eefb60bd0f3fb33c0787074cebc0467ffba32bcb01088613121649fc3bdb4a27",
+        "8ec9c835bd1da748e18e100201f5a9551521b94c0165f19546749b72cbccd487"),
+    TT_DESKTOP("10", "10.0.15",
+        "e61b030c1673edfa3c0844502eff83198c46af9e7df70dfc6e2efc5b11ea513a",
+        "0f55fc79174ea8daa11c339fba629b286ba6cadbb920a77de366b408b15315a5"),
+    TT_ASPNET("6", "6.0.36",
+        "06dbd26509079497c363b28060874d75d19c3797b83020f3c53f37faa755a61d",
+        "af72a5b08fb14e95c1d05d2542d3de79d50e31e06cac181b2a1df3f87bc1f515",
+        "/O=Microsoft Corporation/CN=.NET"),
+    TT_ASPNET("8", "8.0.34",
+        "bca9f91d9acd40fe7d3f47f3371253d628fb2a9ebecfe33aac444e3225456704",
+        "cfd87fff8e744ad90138136e8123748d454c819aac537c1e32f5438dd2aeafd4",
+        "/O=Microsoft Corporation"),
+    TT_ASPNET("9", "9.0.23",
+        "e9cb80b8543f36cdfb8802fa1a4f4873dd23a55bd236ddb25c0002c3b55128ef",
+        "2a88118330402bd040caacf9bf49f74762f5a23a38563ca433d73edd2f5b7900",
+        "/O=Microsoft Corporation"),
+    TT_ASPNET("10", "10.0.15",
+        "d15a124f8a221f9da1337333b713a5bd209fc1d712864d920946401a8fda3f07",
+        "c706da3297df8a3892507360207f4fd1fdfdcdfc8dd816c28eb8afcba7f43a70",
+        "/O=Microsoft Corporation/CN=.NET"),
+#undef TT_DESKTOP
+#undef TT_ASPNET
+#undef TT_DOTNET_PAIR
+#undef TT_DOTNET_URL
+#undef TT_DOTNET_ROW
 };
 constexpr int N_ENTRIES = (int)(sizeof ENTRIES / sizeof ENTRIES[0]);
 
@@ -912,9 +974,10 @@ bool verify(const Entry &e, const std::string &path, const std::string &pin, con
     if (r) { why = std::string("the signature check failed: ") + trust_text(r); return false; }
     /* review 73a F7: exact names, not a substring of the one-line subject ("O=Microsoft Corporation Xyz",
      * a CN that contains "/O=Microsoft Corporation") */
-    const char *want = strncmp(e.signer, "/O=", 3) ? e.signer : e.signer + 3;
-    if (strcmp(org, want) || strcmp(cn, want)) {
-        const char *who = strstr(e.signer, "/O=") == e.signer ? e.signer + 3 : e.signer;
+    std::string want = strncmp(e.signer, "/O=", 3) ? e.signer : e.signer + 3, want_cn = want;
+    if (size_t c = want.find("/CN="); c != std::string::npos) { want_cn = want.substr(c + 4); want.resize(c); }   /* .NET's: "/O=Microsoft Corporation/CN=.NET" */
+    if (strcmp(org, want.c_str()) || strcmp(cn, want_cn.c_str())) {
+        std::string who = want_cn == want ? want : want + " (" + want_cn + ")";
         why = std::string("the signature check failed: the signer is not ") + who + " (" + subject + ")";
         return false;
     }
@@ -1656,6 +1719,13 @@ bool retry_due(const State &s, time_t now)
            (s.state == "pending" && (now - s.time >= STALE_PENDING_SECS || now < s.time));
 }
 
+/* the .NET (Core) runtime entries' group: "dotnet" (Desktop Runtime), "aspnet" (ASP.NET Core Runtime), else NULL */
+const char *netcore_group(const Entry &e)
+{
+    if (!e.triggers) return nullptr;
+    return !strncmp(e.triggers, "dotnet-desktop:", 15) ? "dotnet" : !strncmp(e.triggers, "aspnetcore:", 11) ? "aspnet" : nullptr;
+}
+
 /* fn(id) for each id in e.needs */
 template <class F> void each_need(const Entry &e, F fn)
 {
@@ -1735,6 +1805,10 @@ int install_entry(const Entry &e, std::string prefix, bool fg)
         if (!n) { ok = false; why = "it needs \"" + id + "\", which this Titania cannot install yet"; return; }
         std::string have;
         bool there = false;
+        /* the Desktop Runtime an ASP.NET Core Runtime needs: any Microsoft.NETCore.App of its major will do (another patch,
+         * the plain .NET Runtime), not only the pinned installer's (review 135 R1) */
+        const char *g = netcore_group(*n);
+        if (g && !strcmp(g, "dotnet")) there = tt_dotnet_netcore_major(prefix.c_str(), !n->src[0].url, strtol(n->triggers + 15, nullptr, 10));
         for (int i = 0; i < 2 && !there; i++) there = n->src[i].url && checks_ok(*n, prefix, i, have);
         if (!there) { ok = false; why = std::string("it needs ") + n->name + " first (titania --install-redist " + n->id + ")"; }
     });
@@ -1921,6 +1995,24 @@ extern bool tt_loader_lock_held(void);   /* src/loader.cpp */
 namespace {
 /* does the entry install anything for this process's architecture (DirectX: one 32-bit package for both) */
 bool for_this_arch(const Entry &e) { return e.all_archs ? e.src[1].url : e.any_bitness ? e.src[0].url : e.src[sizeof(void *) == 8 ? 0 : 1].url; }
+/* the entry a trigger name asks for: of several (the .NET runtimes, one entry per architecture), the one for this
+ * process's architecture */
+const Entry *trigger_entry(const char *lname)
+{
+    const Entry *any = nullptr;
+    for (const Entry &c : ENTRIES)
+        if (c.triggers && trigger_match(c.triggers, lname)) {
+            if (for_this_arch(c)) return &c;
+            if (!any) any = &c;
+        }
+    return any;
+}
+/* what asked for it, as the messages name it: "msvcr100.dll", or for a trigger name no DLL has (.NET's
+ * "dotnet-desktop:8", src/redist_dotnet.cpp) the runtime the program's runtimeconfig.json names */
+std::string asked_what(const char *lname)
+{
+    return strchr(lname, ':') ? std::string("the .NET runtime the program needs") : std::string(lname) + ".dll";
+}
 
 /* the install window or the stderr lines: TITANIA_REDIST_UI=1|0, else the window when a Wayland compositor is
  * there (its socket; the program's process does not connect for this). No WAYLAND_DISPLAY: wayland-0, as every
@@ -2067,11 +2159,17 @@ const Entry *class_entry(const char *lname)
 }
 }
 
+/* src/redist_dotnet.cpp: the pinned version of the entry the trigger name asks for in this process's architecture, or NULL */
+const char *tt_redist_trigger_version(const char *trigger)
+{
+    const Entry *e = trigger_entry(trigger);
+    return e && for_this_arch(*e) ? e->version : nullptr;
+}
+
 int tt_redist_dll_missing(const char *lname, int at_start)
 {
-    const Entry *e = nullptr;
-    for (const Entry &c : ENTRIES) if (c.triggers && trigger_match(c.triggers, lname)) { e = &c; break; }
-    return e ? entry_missing(e, std::string(lname) + ".dll", at_start) : 0;
+    const Entry *e = trigger_entry(lname);
+    return e ? entry_missing(e, asked_what(lname), at_start) : 0;
 }
 
 /* Before a load maps anything (src/loader.cpp: the program's start, tt_load_exe, at_start 1; a LoadLibrary, 0): `names`
@@ -2094,8 +2192,7 @@ int tt_redist_start(const char *const *names, int n, int at_start)
         std::string p = tt_prefix;
         time_t now = time(nullptr);
         for (int i = 0; i < n; i++) {
-            const Entry *e = nullptr;
-            for (const Entry &c : ENTRIES) if (c.triggers && trigger_match(c.triggers, names[i])) { e = &c; break; }
+            const Entry *e = trigger_entry(names[i]);
             if (!e || !for_this_arch(*e) || std::find(want.begin(), want.end(), e) != want.end()) continue;
             if (std::find_if(failed.begin(), failed.end(), [&](const std::pair<const Entry *, std::string> &f) { return f.first == e; }) != failed.end()) continue;
             State s = load_state(*e, p);
@@ -2104,9 +2201,9 @@ int tt_redist_start(const char *const *names, int n, int at_start)
             if (!deferred[e - ENTRIES].empty()) deferred[e - ENTRIES].clear();
             if (s.state == "failed" && !retry_due(s, now)) {
                 if (at_start) failed.push_back({ e, s.reason });
-                else fprintf(stderr, "titania: %s.dll is part of %s, which could not be installed into this prefix: %s (retry: %s %s)\n", names[i], e->name,
-                             s.reason.c_str(), e->retry, p.c_str());
-            } else { want.push_back(e); whats.push_back(std::string(names[i]) + ".dll"); }
+                else fprintf(stderr, "titania: %s is part of %s, which could not be installed into this prefix: %s (retry: %s %s)\n", asked_what(names[i]).c_str(),
+                             e->name, s.reason.c_str(), e->retry, p.c_str());
+            } else { want.push_back(e); whats.push_back(asked_what(names[i])); }
         }
     }
     if (at_start && __atomic_exchange_n(&deferred_set, false, __ATOMIC_ACQ_REL)) {   /* the main thread, before the program's */
@@ -2227,7 +2324,7 @@ int tt_vcredist_main(int argc, char **argv, int ai)
         return 0;
     }
     if (!strcmp(argv[ai], "--install-redist")) {
-        if (!arg) { fprintf(stderr, "usage: titania --install-redist ID[,ID...]|all [PREFIX] (titania --list-redist names the IDs)\n"); return 2; }
+        if (!arg) { fprintf(stderr, "usage: titania --install-redist ID[,ID...]|all|dotnet|aspnet [PREFIX] (titania --list-redist names the IDs)\n"); return 2; }
         std::vector<const Entry *> todo;
         std::string ids = arg;
         for (size_t s = 0; s <= ids.size();) {
@@ -2235,8 +2332,19 @@ int tt_vcredist_main(int argc, char **argv, int ai)
             if (c == std::string::npos) c = ids.size();
             std::string id = ids.substr(s, c - s);
             s = c + 1;
-            if (id == "all") {   /* everything this Titania can install: an entry whose needs it does not have is left out, said once */
+            /* the .NET (Core) runtimes (review 135): not in "all" (a program's runtimeconfig.json installs the one it needs;
+             * all of them would be about 530 MB of downloads), but as groups for a prefix prepared offline: "dotnet" (the
+             * Desktop Runtimes) and "aspnet" (the ASP.NET Core Runtimes, with the Desktop Runtimes they need) */
+            if (id == "dotnet" || id == "aspnet") {
                 for (const Entry &e : ENTRIES) {
+                    const char *g = netcore_group(e);
+                    if (g && (!strcmp(g, id.c_str()) || (id == "aspnet" && !strcmp(g, "dotnet")))) todo.push_back(&e);
+                }
+                continue;
+            }
+            if (id == "all") {   /* everything this Titania can install but the .NET runtimes: an entry whose needs it does not have is left out, said once */
+                for (const Entry &e : ENTRIES) {
+                    if (netcore_group(e)) continue;
                     std::string miss;
                     each_need(e, [&](const std::string &n) { if (!entry_by_id(n.c_str()) && miss.empty()) miss = n; });
                     if (miss.empty()) todo.push_back(&e);
@@ -2248,7 +2356,10 @@ int tt_vcredist_main(int argc, char **argv, int ai)
             if (!e) { fprintf(stderr, "titania: no redistributable is called \"%s\" (titania --list-redist names them)\n", id.c_str()); return 2; }
             todo.push_back(e);
         }
-        /* what an entry needs goes first, whatever the table's or the command line's order (duplicates once) */
+        /* duplicates once (bug: "dotnet,aspnet" or "all,vc2015" named an entry twice and the ordering below never ended,
+         * review 135) */
+        { std::vector<const Entry *> once; for (const Entry *e : todo) if (std::find(once.begin(), once.end(), e) == once.end()) once.push_back(e); todo.swap(once); }
+        /* what an entry needs goes first, whatever the table's or the command line's order */
         std::vector<const Entry *> order;
         auto placed = [&](const Entry *x) { return std::find(order.begin(), order.end(), x) != order.end(); };
         while (order.size() < todo.size()) {
