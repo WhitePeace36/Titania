@@ -27,7 +27,7 @@
 #include <vector>
 
 namespace {
-constexpr DWORD E_INVALID_FUNCTION = 1, E_FILE_NOT_FOUND = 2, E_ACCESS_DENIED = 5, E_BAD_LENGTH = 24, E_NOT_SUPPORTED = 50,
+constexpr DWORD E_INVALID_FUNCTION = 1, E_FILE_NOT_FOUND = 2, E_ACCESS_DENIED = 5, E_BAD_LENGTH = 24, E_NOT_SUPPORTED = 50, E_DEV_NOT_EXIST = 55,
     E_INSUFFICIENT_BUFFER = 122;
 
 /* "PhysicalDrive<N>" (N decimal, no sign or leading junk) -> N; -1 otherwise */
@@ -153,8 +153,12 @@ HANDLE tt_disk_open(const char *path, DWORD access)
     uint16_t which;
     int num = drive_number(n);
     if (num >= 0) {
-        if (num >= (int)tt_fp::physical_disks().size()) { tt_set_last_error(E_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
-        which = (uint16_t)(0x100 | num);
+        /* the handle names the disk's arrival, not its number: a removed disk's handle fails, never names the disk
+         * that gets its number next (Windows: the device object goes with the disk) */
+        int arrival = -1;
+        for (auto &dk : tt_fp::physical_disks()) if (dk.number == num) arrival = (int)dk.arrival;
+        if (arrival < 0 || arrival > 0xFEFF) { tt_set_last_error(E_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+        which = (uint16_t)(0x100 + arrival);
     } else if (((n[0] | 0x20) >= 'a' && (n[0] | 0x20) <= 'z') && n[1] == ':' && !n[2]) {
         char l = (char)(n[0] & ~0x20);
         if (!drive_present(l)) { tt_set_last_error(E_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
@@ -190,9 +194,16 @@ BOOL tt_disk_ioctl(tt_object *o, DWORD code, const void *in, DWORD inl, void *ou
     std::vector<tt_fp::disk> disks = tt_fp::physical_disks();
     int dn = -1;
     unsigned long long vstart = 0, vlen = 0; unsigned part = 0;
-    if (volume) dn = tt_fp::volume_extent(drive_path((char)which), &vstart, &vlen, &part);
-    else dn = which & 0xFF;
-    const tt_fp::disk *d = dn >= 0 && dn < (int)disks.size() ? &disks[dn] : nullptr;
+    const tt_fp::disk *d = nullptr;
+    if (volume) {
+        dn = tt_fp::volume_extent(drive_path((char)which), &vstart, &vlen, &part);
+        for (auto &dk : disks) if (dn >= 0 && dk.number == dn) d = &dk;
+    } else {
+        for (auto &dk : disks) if (dk.arrival == (unsigned)(which - 0x100)) d = &dk;
+        /* the disk was removed: classpnp fails every request with STATUS_DEVICE_DOES_NOT_EXIST */
+        if (!d) { if (ret) *ret = 0; tt_set_last_error(E_DEV_NOT_EXIST); return FALSE; }
+        dn = d->number;
+    }
     uint8_t *ob = (uint8_t *)out;
     DWORD need_access = (code >> 14) & 3;   /* FILE_READ_ACCESS 1, FILE_WRITE_ACCESS 2 */
     if (((need_access & 1) && !(o->u.file.access & 1)) || ((need_access & 2) && !(o->u.file.access & 2))) err = E_ACCESS_DENIED;

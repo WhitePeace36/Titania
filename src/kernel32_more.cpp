@@ -147,8 +147,10 @@ static WINAPI DWORD tt_QueryDosDeviceW(const WCHAR *name, WCHAR *out, DWORD n)
     std::string dr = drives();
     for (char d : dr) all.push_back({ std::string(1, d) + ":", nt_volume(d) });
     for (auto &d : devs) all.push_back({ d.dos, d.nt });
-    size_t ndisks = tt_fp::physical_disks().size();
-    for (size_t i = 0; i < ndisks; i++) all.push_back({ "PhysicalDrive" + std::to_string(i), "\\Device\\Harddisk" + std::to_string(i) + "\\DR" + std::to_string(i) });
+    for (auto &dk : tt_fp::physical_disks()) {
+        std::string i = std::to_string(dk.number);
+        all.push_back({ "PhysicalDrive" + i, "\\Device\\Harddisk" + i + "\\DR" + i });
+    }
     for (char d : dr) { std::string g = tt_fp::volume_guid(d); if (!g.empty()) all.push_back({ "Volume" + g, nt_volume(d) }); }
     std::string list;
     if (name) {

@@ -253,6 +253,7 @@ std::vector<disk> physical_disks()
     for (auto &n : names) keyed.push_back({ n == sys ? 0 : disk_removable(n) ? 2 : 1, n[0] == '.' ? n : disk_serial(n), n });
     std::sort(keyed.begin(), keyed.end(), [](const dk &a, const dk &b) { return a.rank != b.rank ? a.rank < b.rank : a.serial != b.serial ? a.serial < b.serial : a.name < b.name; });
     std::vector<disk> out;
+    std::vector<std::string> keys, inst;   /* each disk's token and device instance path (sync_disk_table) */
     for (auto &k : keyed) {
         const std::string &n = k.name;
         if (n[0] == '.' || !n.compare(0, 4, "loop") || !n.compare(0, 3, "ram") || !n.compare(0, 4, "zram") || !n.compare(0, 2, "dm") ||
@@ -278,7 +279,18 @@ std::vector<disk> physical_disks()
         d.bus = path.find("/usb") != std::string::npos ? 7 /* BusTypeUsb */ : d.nvme ? 17 /* BusTypeNvme */ :
                 path.find("/ata") != std::string::npos ? 11 /* BusTypeSata */ : !n.compare(0, 6, "mmcblk") ? 12 /* BusTypeSd */ : 1 /* BusTypeScsi */;
         out.push_back(d);
+        /* the disk instance: a removable disk's device path (a new medium in a card reader is the same disk, as on
+         * Windows; a USB re-plug gets a new SCSI host), else the kernel's diskseq (unique per disk per boot, 5.15+) */
+        std::string seq = trim(read_line(base + "/diskseq"));
+        keys.push_back(d.removable ? "dev:" + path : !seq.empty() ? "seq:" + seq : "id:" + n + ":" + d.serial);
+        inst.push_back(std::string(d.nvme ? "SCSI\\Disk&Ven_NVMe&Prod_" : "SCSI\\Disk&Ven_&Prod_") + d.model + "\\" + hex(fnv(d.serial, fnv("disk-instance")), 8));
     }
+    /* the numbers: one table for the session (bug: the list index, so a disk plugged in while a program ran re-pointed
+     * the PhysicalDriveN it had cached at another disk) */
+    std::vector<int> num; std::vector<unsigned> arr;
+    bool shared = sync_disk_table(keys, inst, num, arr);
+    for (size_t i = 0; i < out.size(); i++) { out[i].number = shared ? num[i] : (int)i; out[i].arrival = shared ? arr[i] : (unsigned)i; }
+    std::sort(out.begin(), out.end(), [](const disk &a, const disk &b) { return a.number < b.number; });
     return out;
 }
 int volume_extent(const std::string &unix_path, unsigned long long *start, unsigned long long *len, unsigned *partno)
@@ -291,7 +303,7 @@ int volume_extent(const std::string &unix_path, unsigned long long *start, unsig
     std::string disk_name = disk_of_block(blk, 0);
     std::vector<disk> disks = physical_disks();
     int idx = -1;
-    for (size_t i = 0; i < disks.size(); i++) if (disks[i].name == disk_name) idx = (int)i;
+    for (auto &dk : disks) if (dk.name == disk_name) idx = dk.number;
     if (idx < 0) return -1;
     /* the partition: the device itself, or the first one below a device-mapper device (LUKS, LVM) */
     std::string part = blk;

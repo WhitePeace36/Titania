@@ -98,6 +98,10 @@ export TITANIA_PREFIX=$T/fake TITANIA_FP_ROOT=$F TITANIA_TEST_HOOKS=1
 "$R" "$EXE" setguid 6f1c2a3b-4d5e-4f60-8172-839405a6b7c8 >"$T/g.txt" 2>&1 || { cat "$T/g.txt"; fail "setguid"; }
 "$R" "$EXE" dump fake >"$T/fake.txt" 2>"$T/fake.err" || { cat "$T/fake.txt" "$T/fake.err" | tail -20; fail "fake-host dump"; }
 "$R" "$EXE" disk fake >>"$T/fake.txt" 2>>"$T/fake.err" || { tail -20 "$T/fake.txt"; fail "fake-host disk devices"; }
+# the numbers are the session's: a process started before a hotplug and one started after it agree (bug: per process)
+"$R" "$EXE" hpshare "Z:$(printf '%s' "$F/sys/block" | tr / '\\')" >"$T/hs.txt" 2>&1 || { cat "$T/hs.txt"; fail "PhysicalDriveN numbers differ between processes"; }
+# disks plugged in and removed while a program runs: PhysicalDriveN and open handles keep naming their disks
+"$R" "$EXE" hotplug "Z:$(printf '%s' "$F/sys/block" | tr / '\\')" >"$T/hp.txt" 2>&1 || { cat "$T/hp.txt"; fail "hotplug"; }
 # volume GUIDs are the prefix's own: another prefix has others
 [ "$(grep '^volguid.C=' "$T/a.txt")" != "$(grep '^volguid.C=' "$T/fake.txt")" ] || fail "two prefixes share C:'s volume GUID"
 G=tests/fingerprint.golden

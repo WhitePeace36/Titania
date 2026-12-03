@@ -8,7 +8,9 @@
  *   fingerprint.exe disk    \\.\PhysicalDriveN, \\.\C:, \\?\Volume{G} with their IOCTLs, QueryDosDevice: success and
  *                           error cases, the values as WMI's ("disk fake": also the fake host's partition and device ids).
  *   fingerprint.exe vol X   drive X:'s serial and the persisted volume keys; mhz: the reported clock (registry, WMI);
- *                           setcpubrand B: the CPU brand the prefix's clock was persisted for. */
+ *                           setcpubrand B: the CPU brand the prefix's clock was persisted for.
+ *   fingerprint.exe hotplug D   disks plugged in and removed while running (D: the fake host's /sys/block): numbers and
+ *                           handles keep naming their disks. */
 #define COBJMACROS
 #define _WIN32_DCOM
 #include <stdio.h>
@@ -938,6 +940,159 @@ static void disk(void)
     CloseHandle(dirh);
 }
 
+/* ---- hotplug: PhysicalDriveN keeps naming its disk while disks come and go (bug: the number was the index into the
+ * live list, so a disk plugged in re-pointed every cached number and open handle after it) */
+static int hp_serial_h(HANDLE h, char *s, size_t n)
+{
+    BYTE buf[1024]; DWORD got = 0;
+    STORAGE_PROPERTY_QUERY q; memset(&q, 0, sizeof q);
+    q.PropertyId = StorageDeviceProperty; q.QueryType = PropertyStandardQuery;
+    if (!DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof q, buf, sizeof buf, &got, NULL)) return 0;
+    snprintf(s, n, "%s", desc_str(buf, got, ((STORAGE_DEVICE_DESCRIPTOR *)buf)->SerialNumberOffset));
+    return 1;
+}
+static HANDLE hp_open(int n)
+{
+    char path[64]; snprintf(path, sizeof path, "\\\\.\\PhysicalDrive%d", n);
+    return CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+}
+static int hp_serial(int n, char *s, size_t len)
+{
+    HANDLE h = hp_open(n);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    int r = hp_serial_h(h, s, len);
+    CloseHandle(h);
+    return r;
+}
+static int hp_number(HANDLE h)
+{
+    STORAGE_DEVICE_NUMBER dn; DWORD got;
+    return DeviceIoControl(h, IOCTL_STORAGE_GET_DEVICE_NUMBER, NULL, 0, &dn, sizeof dn, &got, NULL) ? (int)dn.DeviceNumber : -1;
+}
+static void hp_put(const char *path, const char *text)
+{
+    HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); DWORD w;
+    CHECK(f != INVALID_HANDLE_VALUE && WriteFile(f, text, (DWORD)strlen(text), &w, NULL));
+    CloseHandle(f);
+}
+/* a new disk `name` with `serial` appears at once (made under a dot name, which the list skips, then renamed) */
+static void hp_plug(const char *blk, const char *name, const char *serial)
+{
+    char tmp[MAX_PATH], p[MAX_PATH], fin[MAX_PATH];
+    snprintf(tmp, sizeof tmp, "%s\\.%s", blk, name); snprintf(fin, sizeof fin, "%s\\%s", blk, name);
+    CHECK(CreateDirectoryA(tmp, NULL));
+    snprintf(p, sizeof p, "%s\\device", tmp); CHECK(CreateDirectoryA(p, NULL));
+    snprintf(p, sizeof p, "%s\\device\\model", tmp); hp_put(p, "Hotplug Disk\n");
+    snprintf(p, sizeof p, "%s\\serial", tmp); hp_put(p, serial);
+    snprintf(p, sizeof p, "%s\\size", tmp); hp_put(p, "2048\n");
+    CHECK(MoveFileA(tmp, fin));
+}
+static void hp_unplug(const char *blk, const char *name)
+{
+    char a[MAX_PATH], b[MAX_PATH];
+    snprintf(a, sizeof a, "%s\\%s", blk, name); snprintf(b, sizeof b, "%s\\.%s", blk, name);
+    CHECK(MoveFileA(a, b));
+}
+static void hp_replug(const char *blk, const char *name) { char a[MAX_PATH], b[MAX_PATH]; snprintf(a, sizeof a, "%s\\.%s", blk, name); snprintf(b, sizeof b, "%s\\%s", blk, name); CHECK(MoveFileA(a, b)); }
+/* hpshare D: a process started before a hotplug and one started after it ("disklist F") see the same numbers: they are
+ * the session's, not the process's (bug: each process numbered the disks it met
+ * first, so a launcher and a game started after a hotplug disagreed). "n=serial;" for every present number. */
+static void hp_list(char *out, size_t len)
+{
+    char s[128]; size_t o = 0; out[0] = 0;
+    for (int n = 0; n < 16; n++)
+        if (hp_serial(n, s, sizeof s) && o < len) o += (size_t)snprintf(out + o, len - o, "%d=%s;", n, s);
+}
+static int disklist(const char *file)
+{
+    char l[2048]; hp_list(l, sizeof l);
+    hp_put(file, l);
+    return 0;
+}
+/* a process started now lists the numbers (round 1: after this one met the new disks; else before) as this one does */
+static void hp_compare(int round)
+{
+    char mine[2048], other[2048] = "", exe[MAX_PATH], cmd[2 * MAX_PATH], file[MAX_PATH];
+    snprintf(file, sizeof file, "C:\\hpshare%d.txt", round);
+    if (round == 1) hp_list(mine, sizeof mine);   /* this process meets the new disks first */
+    GetModuleFileNameA(NULL, exe, sizeof exe);
+    snprintf(cmd, sizeof cmd, "\"%s\" disklist %s", exe, file);
+    STARTUPINFOA si; PROCESS_INFORMATION pi; memset(&si, 0, sizeof si); si.cb = sizeof si;
+    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+    WaitForSingleObject(pi.hProcess, 30000); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    if (round != 1) hp_list(mine, sizeof mine);   /* the started process met them first */
+    HANDLE f = CreateFileA(file, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL); DWORD r = 0;
+    if (f != INVALID_HANDLE_VALUE) { ReadFile(f, other, sizeof other - 1, &r, NULL); other[r] = 0; CloseHandle(f); }
+    DeleteFileA(file);
+    printf("round %d: here %s started %s\n", round, mine, other);
+    CHECK(mine[0] && !strcmp(mine, other));
+}
+static void hpshare(const char *blk)
+{
+    char l[2048]; hp_list(l, sizeof l);   /* numbered before the hotplug */
+    CHECK(l[0] != 0);
+    /* the removable disk goes and two fixed disks whose serials sort first arrive: a fresh numbering would differ */
+    hp_unplug(blk, "sdb"); hp_plug(blk, "sdg", "AAAA-SHARE-1"); hp_plug(blk, "sdh", "AAAA-SHARE-2");
+    hp_compare(1);
+    hp_unplug(blk, "sdh"); hp_plug(blk, "sdi", "AAAA-SHARE-3");
+    hp_compare(2);
+    /* the program-visible table is Windows' only: "0".."Count-1", Count, NextInstance (bug: Titania's own disk
+     * keys and arrival stamps were values there, an artifact a program or an anti-cheat sees) */
+    HKEY k; DWORD count = 0, cl = sizeof count, idx = 0, other = 0;
+    CHECK(!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\disk\\Enum", 0, KEY_READ, &k));
+    CHECK(!RegQueryValueExA(k, "Count", NULL, NULL, (BYTE *)&count, &cl) && count >= 4);
+    for (DWORD i = 0;; i++) {
+        char nm[256]; DWORD nl = sizeof nm, t = 0;
+        if (RegEnumValueA(k, i, nm, &nl, NULL, &t, NULL, NULL)) break;
+        char *e; unsigned long v = strtoul(nm, &e, 10);
+        if (nm[0] >= '0' && nm[0] <= '9' && !*e && v < count && t == REG_SZ) idx++;
+        else if ((!strcmp(nm, "Count") || !strcmp(nm, "NextInstance")) && t == REG_DWORD) continue;
+        else { printf("disk\\Enum value %s\n", nm); other++; }
+    }
+    RegCloseKey(k);
+    CHECK(idx == count && other == 0);
+    hp_unplug(blk, "sdg"); hp_unplug(blk, "sdi"); hp_replug(blk, "sdb");
+}
+
+static void hotplug(const char *blk)
+{
+    char was[8][128], s[128], dos[256];
+    int n = 0;
+    while (n < 8 && hp_serial(n, was[n], sizeof was[n])) n++;
+    CHECK(n == 4);   /* fingerprint.sh's fake host: sdc, nvme0n1, sda, sdb (removable, last) */
+    if (n != 4) return;
+    HANDLE h1 = hp_open(1), hl = hp_open(n - 1);
+    CHECK(h1 != INVALID_HANDLE_VALUE && hl != INVALID_HANDLE_VALUE);
+    /* a fixed disk whose serial sorts before all others arrives: the next number, the others keep theirs */
+    hp_plug(blk, "sdd", "AAAA-HOTPLUG-1");
+    for (int i = 0; i < n; i++) CHECK(hp_serial(i, s, sizeof s) && !strcmp(s, was[i]));
+    CHECK(hp_serial(n, s, sizeof s) && !strcmp(s, "AAAA-HOTPLUG-1"));
+    CHECK(hp_serial_h(h1, s, sizeof s) && !strcmp(s, was[1]) && hp_number(h1) == 1);   /* an open handle too */
+    CHECK(QueryDosDeviceA("PhysicalDrive4", dos, sizeof dos) && !strcmp(dos, "\\Device\\Harddisk4\\DR4"));
+    /* the removable disk goes: its number is free, its handle fails, nothing moves up */
+    hp_unplug(blk, "sdb");
+    HANDLE x = hp_open(n - 1);
+    CHECK(x == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND);
+    if (x != INVALID_HANDLE_VALUE) CloseHandle(x);
+    SetLastError(0xdeadbeef);
+    CHECK(!hp_serial_h(hl, s, sizeof s) && GetLastError() == ERROR_DEV_NOT_EXIST);
+    CHECK(hp_number(hl) == -1 && GetLastError() == ERROR_DEV_NOT_EXIST);
+    CHECK(hp_serial(n, s, sizeof s) && !strcmp(s, "AAAA-HOTPLUG-1"));
+    SetLastError(0xdeadbeef);
+    CHECK(!QueryDosDeviceA("PhysicalDrive3", dos, sizeof dos) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    /* another disk arrives: the lowest free number (the removed disk's); the old handle still names the removed disk */
+    hp_plug(blk, "sde", "AAAA-HOTPLUG-2");
+    CHECK(hp_serial(n - 1, s, sizeof s) && !strcmp(s, "AAAA-HOTPLUG-2"));
+    CHECK(!hp_serial_h(hl, s, sizeof s) && GetLastError() == ERROR_DEV_NOT_EXIST);
+    CHECK(hp_serial(n, s, sizeof s) && !strcmp(s, "AAAA-HOTPLUG-1") && hp_serial(0, s, sizeof s) && !strcmp(s, was[0]));
+    /* the removed disk comes back: a new arrival, the next free number (5) */
+    hp_replug(blk, "sdb");
+    CHECK(hp_serial(n + 1, s, sizeof s) && !strcmp(s, was[n - 1]));
+    CHECK(!hp_serial_h(hl, s, sizeof s) && GetLastError() == ERROR_DEV_NOT_EXIST);
+    CloseHandle(h1); CloseHandle(hl);
+    hp_unplug(blk, "sdd"); hp_unplug(blk, "sde");   /* the fake host as it was (sdb back) */
+}
+
 int main(int argc, char **argv)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -986,6 +1141,17 @@ int main(int argc, char **argv)
         if (!r) { r = RegSetValueExA(k, "Brand", 0, REG_SZ, (const BYTE *)argv[2], (DWORD)strlen(argv[2]) + 1); RegCloseKey(k); }
         printf(r ? "setcpubrand failed %ld\n" : "SETCPUBRAND OK\n", (long)r);
         return r != 0;
+    }
+    if (argc > 2 && !strcmp(argv[1], "hotplug")) {
+        hotplug(argv[2]);
+        printf(fails ? "%d failures\n" : "FINGERPRINT HOTPLUG OK\n", fails);
+        return fails != 0;
+    }
+    if (argc > 2 && !strcmp(argv[1], "disklist")) return disklist(argv[2]);
+    if (argc > 2 && !strcmp(argv[1], "hpshare")) {
+        hpshare(argv[2]);
+        printf(fails ? "%d failures\n" : "FINGERPRINT HPSHARE OK\n", fails);
+        return fails != 0;
     }
     fake_host = argc > 2 && !strcmp(argv[2], "fake");
     if (argc > 1 && !strcmp(argv[1], "wipe")) {   /* the whole of HKLM restored and deleted (a scratch prefix): SECURITY and SAM stay */

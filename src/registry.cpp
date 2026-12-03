@@ -24,6 +24,7 @@
  */
 #include "titania.h"
 #include "fingerprint.h"
+#include <algorithm>
 #include <map>
 #include <optional>
 #include <string>
@@ -2968,6 +2969,102 @@ static bool log_has_changes(int hive)
     if (base != std::string::npos) return s.size() > base + 3;
     size_t nl = s.find('\n');
     return nl != std::string::npos && s.size() > nl + 1;
+}
+
+/* The PHYSICALDRIVE numbers, one table for the session (src/fingerprint.cpp physical_disks): the volatile key
+ * HKLM\SYSTEM\CurrentControlSet\Services\disk\Enum in Windows' layout only ("0".."Count-1" the disks' device
+ * instance paths, Count, NextInstance), gone at reboot as Windows renumbers per boot; the numbers themselves in the
+ * volatile private key PRIVATE_KEY\Disks (programs do not see it): per number "Disk.<n>" = the disk's token,
+ * "Arrival.<n>" = its arrival (a disk handle names it), "Arrivals" the boot's arrival counter.
+ * `keys` are the present disks in first-call order; a disk keeps its entry while present, a removed one's goes, a new
+ * one takes the lowest free number. The key is only read while the present set matches it (no flock unless another
+ * process wrote); a change is made under the HKLM write lock, other processes' changes applied first. Bug: numbered
+ * per process, so a launcher and its game disagreed after a hotplug. false: no registry (the caller numbers by list). */
+bool tt_fp::sync_disk_table(const std::vector<std::string> &keys, const std::vector<std::string> &inst, std::vector<int> &num,
+                            std::vector<unsigned> &arr)
+{
+    struct ent { int n; std::string key; uint32_t arrival; };
+    auto read = [](Key *k, std::vector<ent> &es) {
+        es.clear();
+        static const u16 pre = u"disk.";
+        for (auto &v : k->values) {
+            if (v.first.compare(0, pre.size(), pre) || v.first.size() == pre.size() || v.first.size() > pre.size() + 4) continue;
+            int n = 0; bool ok = true;
+            for (size_t i = pre.size(); i < v.first.size(); i++) {
+                if (v.first[i] < u'0' || v.first[i] > u'9') ok = false;
+                n = n * 10 + (v.first[i] - u'0');
+            }
+            ent e; e.n = n;
+            if (!ok || !get_sz(k, v.second.name.c_str(), &e.key) || !get_dword(k, (u"Arrival." + utf16(std::to_string(n))).c_str(), &e.arrival)) continue;
+            es.push_back(e);
+        }
+    };
+    auto match = [&](const std::vector<ent> &es) {   /* the table names exactly the present disks: their numbers */
+        if (es.size() != keys.size()) return false;
+        num.assign(keys.size(), -1); arr.assign(keys.size(), 0);
+        for (auto &e : es) {
+            size_t i = 0;
+            while (i < keys.size() && keys[i] != e.key) i++;
+            if (i == keys.size() || num[i] >= 0) return false;
+            num[i] = e.n; arr[i] = e.arrival;
+        }
+        return true;
+    };
+    tt::ScopedLock l(reg.lock);
+    ensure_loaded();
+    refresh(0);
+    std::vector<ent> es;
+    if (Key *k = walk(&reg.machine, PRIVATE_KEY u"\\Disks", false); k && !k->deleted) { read(k, es); if (match(es)) return true; }
+    Txn t(0);   /* SECURITY and SYSTEM: both in HKLM's hive, one update */
+    Key *rt = walk(&reg.machine, PRIVATE_KEY, true);
+    Key *k = rt ? child(rt, u"Disks", true, nullptr, true) : nullptr;
+    Key *svc = walk(&reg.machine, u"SYSTEM\\CurrentControlSet\\Services\\disk", true);
+    Key *vis = svc ? child(svc, u"Enum", true, nullptr, true) : nullptr;
+    if (!k || k->deleted || !vis || vis->deleted) return false;
+    read(k, es);
+    if (match(es)) return true;
+    uint32_t arrivals = 0; get_dword(k, u"Arrivals", &arrivals);
+    auto del_in = [&](Key *in, const u16 &name) { Value g; g.name = name; if (in->values.erase(lower(name))) record(OP_DELVAL, in, &g); };
+    auto del = [&](const u16 &name) { del_in(k, name); };
+    std::vector<ent> kept;
+    for (auto &e : es) {   /* removed disks free their numbers */
+        bool here = false;
+        for (auto &x : keys) here = here || x == e.key;
+        if (here) { kept.push_back(e); continue; }
+        u16 n = utf16(std::to_string(e.n));
+        del(u"Disk." + n); del(u"Arrival." + n);
+    }
+    for (auto &x : keys) {   /* arrived: the lowest free number */
+        bool known = false;
+        for (auto &e : kept) known = known || e.key == x;
+        if (known) continue;
+        int n = 0;
+        for (bool used = true; used; n += used) { used = false; for (auto &e : kept) used = used || e.n == n; }
+        kept.push_back({ n, x, arrivals++ });
+        u16 ns = utf16(std::to_string(n));
+        set_sz(k, (u"Disk." + ns).c_str(), x);
+        set_dword(k, (u"Arrival." + ns).c_str(), kept.back().arrival);
+    }
+    set_dword(k, u"Arrivals", arrivals);
+    touch(k);
+    std::sort(kept.begin(), kept.end(), [](const ent &a, const ent &b) { return a.n < b.n; });
+    std::vector<u16> stale;   /* the visible key: "0".."Count-1", Count, NextInstance only (also an older build's values) */
+    for (auto &v : vis->values) {
+        const u16 &n = v.first;
+        bool idx = !n.empty() && n.size() <= 3 && (n == u"0" || n[0] != u'0');
+        for (char16_t c : n) idx = idx && c >= u'0' && c <= u'9';
+        if (idx ? std::stoul(utf8(n)) >= kept.size() : n != u"count" && n != u"nextinstance") stale.push_back(v.second.name);
+    }
+    for (auto &n : stale) del_in(vis, n);
+    for (size_t i = 0; i < kept.size(); i++) {
+        size_t j = 0;
+        while (j < keys.size() && keys[j] != kept[i].key) j++;
+        set_sz(vis, utf16(std::to_string(i)).c_str(), j < inst.size() ? inst[j] : std::string());
+    }
+    set_dword(vis, u"Count", (uint32_t)kept.size()); set_dword(vis, u"NextInstance", (uint32_t)kept.size());
+    touch(vis);
+    notify(vis, NOTIFY_LAST_SET);
+    return match(kept);
 }
 
 /* at exit (and before CreateProcess): every change is in the log already; fold the changes into the

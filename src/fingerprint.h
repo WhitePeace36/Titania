@@ -62,8 +62,10 @@ std::string cpu_brand();                             /* CPUID's brand string, tr
 unsigned cpu_mhz_host();                             /* the nominal (base) clock in MHz as the host shows it now */
 unsigned cpu_mhz();                                  /* the reported one: cpu_mhz_host() persisted per CPU brand (identity.md) */
 
-/* The physical disks in PHYSICALDRIVE order (WMI Win32_DiskDrive, \\.\PhysicalDriveN and its IOCTLs): the disk
- * drive_c is on, then fixed disks, then removable/USB ones, each by serial */
+/* The physical disks by PHYSICALDRIVE number (WMI Win32_DiskDrive, \\.\PhysicalDriveN and its IOCTLs), the same in
+ * every process of the prefix this boot. The first call numbers them in order: the disk drive_c is on, then fixed disks,
+ * then removable/USB ones, each by serial. Later, as on Windows, a number stays with its disk until the disk is removed
+ * and a new disk gets the lowest free number, so the list can have gaps */
 struct disk {
     std::string name;                                /* the kernel name (sda, nvme0n1) */
     std::string model, serial, firmware, vendor;     /* vendor: SCSI vendor ("" for ATA), "NVMe" */
@@ -71,8 +73,14 @@ struct disk {
     unsigned sector;                                 /* logical sector size */
     bool removable, nvme;
     int bus;                                         /* STORAGE_BUS_TYPE */
+    int number;                                      /* PHYSICALDRIVE number */
+    unsigned arrival;                                /* unique per arrival this boot (a disk handle names it) */
 };
 std::vector<disk> physical_disks();
+/* the session's PHYSICALDRIVE table (src/registry.cpp): the numbers and arrivals of the present disks `keys` (a token per
+ * disk instance, in first-call order; `inst` their device instance paths). false: no registry */
+bool sync_disk_table(const std::vector<std::string> &keys, const std::vector<std::string> &inst, std::vector<int> &num,
+                     std::vector<unsigned> &arr);
 /* the disk and partition the volume at `unix_path` is on: its PHYSICALDRIVE number (-1: none, e.g. tmpfs or a
  * network file system), the partition's start and length in bytes and its number (0 unknown) */
 int volume_extent(const std::string &unix_path, unsigned long long *start, unsigned long long *len, unsigned *partno);

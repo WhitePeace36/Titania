@@ -305,8 +305,8 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_s(o, "Status", "OK");
         out.push_back(o);
     } else if (ieq(cls, "Win32_DiskDrive") || ieq(cls, "Win32_PhysicalMedia")) {
-        int idx = 0;
         for (const tt_fp::disk &dk : tt_fp::physical_disks()) {   /* PHYSICALDRIVE order: src/fingerprint.cpp */
+            int idx = dk.number;
             const std::string &n = dk.name, &model = dk.model, &serial = dk.serial;
             unsigned long long size = dk.size;
             bool nvme = dk.nvme;
@@ -334,7 +334,6 @@ static void collect(const std::string &cls, std::vector<object> &out)
                 add_s(o, "Status", "OK");
             }
             out.push_back(o);
-            idx++;
         }
     } else if (ieq(cls, "Win32_LogicalDisk")) {
         typedef BOOL (WINAPI *gvi_t)(LPCWSTR, LPWSTR, DWORD, DWORD *, DWORD *, DWORD *, LPWSTR, DWORD);
