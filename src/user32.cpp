@@ -4632,7 +4632,9 @@ static WINAPI LRESULT tt_CallWindowProcA(WNDPROC p, HWND h, UINT m, WPARAM w, LP
 static void handle_internal(MSG *m)
 {
     tt_window *w = tt_window_get(m->hwnd);
-    if (!w) return;
+    /* a configure queued for the toplevel surface a window had before it became a child (SetParent):
+     * stale (bug: a full-screen popup's late configure gave the child the monitor's size) */
+    if (!w || tt_is_child(w)) return;
     int cw = (int)(m->wParam & 0xFFFF), ch = (int)((m->wParam >> 16) & 0xFFFF);
     int flags = (int)m->lParam;   /* fullscreen 1, maximized 2 */
     bool fs = flags & 1, mx = flags & 2;
