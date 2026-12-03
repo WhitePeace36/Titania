@@ -1,6 +1,16 @@
 # Anti-cheat: Easy Anti-Cheat and BattlEye through the Proton runtimes (experimental)
 
-**Status: experimental, off by default.** `TITANIA_ANTICHEAT=1` turns it on. Verified live: Unturned
+**Status: on by default for Easy Anti-Cheat, experimental** (maintainer decision 33). BattlEye is off by default.
+
+| Variable | Default | |
+|---|---|---|
+| `TITANIA_EAC` | `1` | both Easy Anti-Cheat variants (the legacy client's bridge, the EOS bootstrapper) |
+| `TITANIA_BATTLEYE` | `0` | BattlEye's bridge and `belauncher.exe` |
+| `TITANIA_ANTICHEAT` | unset | `0` or `1` sets both; `TITANIA_EAC`/`TITANIA_BATTLEYE` win over it |
+
+Only the values `0` and `1` count; the variables are read once per process. A program without anti-cheat sees no
+difference: nothing is redirected, searched or presented differently for it, and its start costs one `stat()` (is
+there an `EasyAntiCheat` directory beside the program). Verified live: Unturned
 (BattlEye) and POLYGON (EOS Easy Anti-Cheat, 2026-12-03: "Easy Anti-Cheat successfully loaded in-game", main
 menu), both offline in a sandbox; online play is untested. Read "Risks" before using it online.
 
@@ -32,8 +42,23 @@ Steam-installed runtime. It ships, downloads and modifies no anti-cheat or bridg
 - **The bridge module** carries the game DLL's path (`GetModuleFileName`), as the game asked for it;
   its file and Linux half are the runtime's. `TITANIA_DLLOVERRIDES=easyanticheat_x64=n` keeps the
   game's own DLL.
-- **Without the switch** nothing is redirected, no launcher is touched, nothing is searched or logged,
-  and the prefix gets no `belauncher.exe`.
+- **With the switch of an anti-cheat off** nothing of it is redirected, no launcher is touched, nothing is searched or
+  logged; without `TITANIA_BATTLEYE=1` the prefix gets no `belauncher.exe`.
+- **The user is told once.** The first time a bridge loads in a prefix (or the EOS bootstrapper runs), one line on
+  stderr and in Titania's log (`TITANIA_LOG`; `PROTON_LOG=1` in the Steam tool) says that anti-cheat bridging is
+  active, that online play is at the user's own risk, and links this file; `<prefix>/.titania-anticheat-notice`
+  records that it was said.
+- **How the runtimes get installed.** Steam installs "Proton EasyAntiCheat Runtime" (1826330) and "Proton BattlEye
+  Runtime" (1161040) per game, not per compatibility tool: a game whose developer enabled the bridge lists the runtime
+  in its store data (`appinfo` `extended/additional_dependencies`: `{"src_os" "windows", "dest_os" "linux", "appid"
+  "1826330", "comment" "EAC runtime"}`; seen for 625340 and the BattlEye titles, 2026-12-03), and Steam installs it when
+  the game runs translated from Windows to Linux (seen with Proton: the BattlEye runtime came with Unturned). Titania's tool declares exactly that translation
+  (`compatibilitytool.vdf`: `from_oslist windows`, `to_oslist linux`); a tool manifest has no field to request extra
+  apps (`require_tool_appid` names the runtime the tool itself runs in, and Titania runs without one). Whether
+  Steam's (closed) client applies the dependency for a third-party tool as it does for Valve's Proton is not verified
+  (it needs a game with the dependency that was never started under Proton). So when a game ships the opt-in file and
+  no runtime is found, Titania names the app to install: "Proton EasyAntiCheat Runtime not found: install it with
+  Steam (Library, Tools; or steam://install/1826330)". EOS Easy Anti-Cheat needs no runtime.
 - **32-bit games**: the unix-library host (`src/unixlib.cpp`) loads i386 libraries in the 32-bit
   runtime, so the 32-bit bridges load too.
 
@@ -63,9 +88,13 @@ Newer EAC titles use the EOS variant: the game starts through "Easy Anti-Cheat B
 there is no `EasyAntiCheat_x64.dll` and no `.so` in the game directory, and the Proton runtime's
 bridge is not involved. The bootstrapper and the EOS SDK decide by themselves whether they run on Wine:
 both look for ntdll's `wine_get_version`. Without it the bootstrapper takes its Windows path, which needs
-the EAC Windows service and kernel driver, and that cannot work. So with `TITANIA_ANTICHEAT=1` (and only
-then; maintainer decision 19) `GetProcAddress(ntdll, "wine_get_version")` resolves to a function that
-returns `"10.0 (Titania)"`; it is never listed in an export directory and kernel32 does not resolve it.
+the EAC Windows service and kernel driver, and that cannot work. So (maintainer decisions 19 and 33), with
+`TITANIA_EAC` on (the default) and only in the bootstrapper (detected by its file name `start_protected_game.exe`, or by
+its version resource when an `EasyAntiCheat` directory is beside it) and in the processes it starts (`EAC_LAUNCHERDIR` in
+their environment), `GetProcAddress(ntdll, "wine_get_version")` resolves to a function that returns `"10.0 (Titania)"`;
+it is never listed in an export directory and kernel32 does not resolve it. Every other program keeps "Titania is not
+Wine": ntdll returns NULL for that name. The same scope holds for everything else in this section: the reserved page,
+the run as `wine64-preloader`, the pid record.
 
 
 What the bootstrapper's Linux module needs from the process (observed in a live run with Polygon, bootstrapper
@@ -73,7 +102,7 @@ What the bootstrapper's Linux module needs from the process (observed in a live 
 executable of the process in `/proc/self/maps` (Wine maps every image's headers from its file; Titania now does
 too, `docs/arch/loader.md` "Image headers from the file"; without it: "Failed to get the process' path", launcher
 code 208). A game it starts gets `EAC_LAUNCHERDIR` and, as under Proton (`ntdll/unix/server.c`), writes its Windows
-pid to `/tmp/eac_wine_pid_<Linux pid, %X>` (4 bytes) and removes the file at exit; with the switch on only. The
+pid to `/tmp/eac_wine_pid_<Linux pid, %X>` (4 bytes) and removes the file at exit; with `TITANIA_EAC` on only. The
 path is fixed (`TMPDIR` does not apply): launcher and game must see the same `/tmp`, so a sandbox that gives each
 process a private `/tmp` breaks the handshake. A game that crashes or is killed leaves its record behind, as under
 Proton; the next process with that pid replaces it.
@@ -90,10 +119,10 @@ follows the new process with ptrace and sets up the anti-cheat in it. When `/pro
 - `make` (`build/wine64-preloader`), `make install` (`<libdir>/titania/x86_64/wine64-preloader`) and the Steam tool
   (`titania/x86_64/wine64-preloader`) put a hard link of the 64-bit runtime under that name next to it (a hard link:
   `/proc/self/exe` resolves symbolic links). It is the same file; nothing else is installed.
-- With `TITANIA_ANTICHEAT=1`, a process whose program is the EOS bootstrapper re-executes itself through that link
+- With `TITANIA_EAC` on (the default), a process whose program is the EOS bootstrapper re-executes itself through that link
   before anything is set up (`src/process.cpp`, `eos_bootstrapper_as_preloader`; only a file with the same inode as
   the running runtime is used; without it Titania says so and the bootstrapper runs as before). Every other program,
-  and everything without the switch, runs as `titania` as always: no lookup, no re-exec.
+  and everything with `TITANIA_EAC=0`, runs as `titania` as always: no lookup, no re-exec.
 - Wine's command line: started under a `*-preloader` name, a following `wine`/`wine64` argument is the loader and is
   dropped; a program named by a DOS path (`Z:\...`, `C:\...`) runs from its Linux path in the prefix. The game then
   starts as an ordinary Titania process (Linux environment inherited from the bootstrapper).
@@ -157,7 +186,7 @@ Verified live: Unturned (Windows depot, no BattlEye) gets past `SteamAPI_Init` t
   error, or be accepted locally and rejected remotely.
 - **Playing online with it is at your own risk.** A kick or an account sanction is the game
   operator's decision; Titania cannot appeal it. Do not test with an account you care about.
-- With `TITANIA_ANTICHEAT=1`, and for EOS Easy Anti-Cheat only, Titania presents itself the way Proton's Wine
+- With `TITANIA_EAC` on (the default), and for EOS Easy Anti-Cheat's processes only, Titania presents itself the way Proton's Wine
   does where EAC looks (maintainer decision 35): ntdll resolves `wine_get_version` ("10.0 (Titania)"), the
   bootstrapper runs as `wine64-preloader`, and the runtime accepts Wine's preloader command line (above). It
   does not patch, hook or work around any anti-cheat code or check. If a check fails, that title is unsupported.
@@ -168,6 +197,6 @@ Verified live: Unturned (Windows depot, no BattlEye) gets past `SteamAPI_Init` t
 `tests/anticheat.sh` (in `make check`) builds stand-ins with the real file names and layout (a "game"
 DLL with and without the opt-in file, bridge DLLs with Linux halves, scratch Steam libraries, programs
 with the launchers' version resources) and checks every rule above on both architectures, including the
-cases that must not redirect, and the EOS start: the bootstrapper's re-exec as `wine64-preloader` (and when
+cases that must not redirect, the switches and their defaults, the notice, and the EOS start: the bootstrapper's re-exec as `wine64-preloader` (and when
 it must not happen) and Wine's preloader command line. `tests/install.sh` and `tests/steam_tool.sh` check
 the hard link. No anti-cheat file is used.
