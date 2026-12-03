@@ -3874,6 +3874,15 @@ int main(int argc, char **argv)
             extern int tt_shortcuts_main(int argc, char **argv, int ai);
             return tt_shortcuts_main(argc, argv, ai);
         }
+        else if (!strcmp(argv[ai], "--ffmpeg")) {
+#ifdef TT_HAVE_FFMPEG
+            extern int tt_av_report(void);
+            return tt_av_report();
+#else
+            fprintf(stderr, "titania: built without FFmpeg's headers: no video or compressed audio\n");
+            return 1;
+#endif
+        }
         else if (!strcmp(argv[ai], "--check-exports")) {
             extern int tt_check_exports(void);
             return tt_check_exports();
@@ -3916,6 +3925,7 @@ int main(int argc, char **argv)
                         "       titania --native-path WINPATH (the Linux path of a Windows path in TITANIA_PREFIX)\n"
                         "       titania --resolve < names       (print the dll!name lines no builtin resolves)\n"
                         "       titania --check-exports         (list names two builtin tables export for one DLL)\n"
+                        "       titania --ffmpeg                (where this runtime's FFmpeg comes from; exit 1: none)\n"
                         "       titania --clean-cache           (delete the image cache and cached installers, ~/.cache/titania)\n"
                         "       titania --install-vcredist [PFX] (install Microsoft's Visual C++ runtime into PFX)\n"
                         "       titania --install-redist IDS|all [PFX] (install the named redistributables into PFX)\n"
@@ -3923,7 +3933,8 @@ int main(int argc, char **argv)
                         "       titania --open FILE             (run a .exe/.lnk from the desktop; the prefix is the one FILE is in)\n"
                         "       titania --sync-shortcuts [PFX]  (menu entries for the Windows shortcuts of a prefix)\n"
                         "       titania --remove-shortcuts [PFX] (remove the menu entries Titania made, for PFX or all)\n"
-                        "env: TITANIA_PREFIX, TITANIA_DLL_PATH (dirs with native DLLs, e.g. DXVK), TITANIA_DEBUG, TITANIA_STRICT\n");
+                        "env: TITANIA_PREFIX, TITANIA_DLL_PATH (dirs with native DLLs, e.g. DXVK), TITANIA_FFMPEG_PATH (a dir with FFmpeg's\n"
+                        "     libraries; TITANIA_FFMPEG=0: none), TITANIA_DEBUG, TITANIA_STRICT\n");
         return 2;
     }
     if (char *u = wine_cli_dos_program(argv[ai])) argv[ai] = u;   /* the program stays allocated for the process */

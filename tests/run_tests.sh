@@ -57,6 +57,18 @@ export TITANIA_MSGBOX=auto
 export TITANIA_LOCALE="${TITANIA_TEST_LOCALE:-en-US}"
 export TITANIA_UI_LANGUAGE="${TITANIA_TEST_UI_LANGUAGE:-en-US}"   # the display language (else LC_MESSAGES/LANG)
 export TITANIA_PREFIX="${TITANIA_PREFIX:-$PWD/$B/test-prefix}"
+# FFmpeg for the media tests (src/ffmpeg_libs.h): the 32-bit runtime takes TITANIA_FFMPEG_PATH, else Titania's own
+# 32-bit build next to the DXVK in TITANIA_DLL_PATH (<deps>/dxvk/x32 -> <deps>/ffmpeg/i386: make deps' layout, the
+# shared titania-built deps), else what the runtime finds itself (the system's multilib FFmpeg, deps/ffmpeg/i386).
+# The tests that decode run when `titania --ffmpeg` finds one.
+if [ "$B" = build32 ] && [ -z "$TITANIA_FFMPEG_PATH" ]; then
+    oifs=$IFS; IFS=:
+    for d in ${TITANIA_DLL_PATH:-}; do
+        [ -f "$d/../../ffmpeg/i386/VERSION" ] && { TITANIA_FFMPEG_PATH=$(cd "$d/../../ffmpeg/i386" && pwd); export TITANIA_FFMPEG_PATH; break; }
+    done
+    IFS=$oifs
+fi
+HAVE_AV=; "$RT" --ffmpeg >/dev/null 2>&1 && HAVE_AV=1
 
 run() {  # name expected-marker command...
     name=$1; marker=$2; shift 2
@@ -224,14 +236,17 @@ else skip "credman on a Secret Service" "dbus-run-session, python3-dbus/gi or li
 run "filedlg without a portal (dialogs fail cleanly)" "FILEDLG NOPORTAL OK" env DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent TITANIA_STRICT=1 ../titania filedlg.exe noportal
 run "marshal (CoMarshalInterface, free-threaded marshaller, BSTR/VARIANT/SAFEARRAY/handle wire formats, proxy/stub DLLs)" "MARSHAL OK" env TITANIA_STRICT=1 ../titania marshal.exe
 run "mfplat (Media Foundation attributes, media types, buffers, samples, async results, events, MFTs, PropVariantTo*)" "MFPLAT OK" env TITANIA_STRICT=1 ../titania mfplat.exe
-# the source reader decodes with FFmpeg: test clips made by ffmpeg(1), in the 64-bit runtime (which has FFmpeg)
+# where FFmpeg comes from: TITANIA_FFMPEG=0, TITANIA_FFMPEG_PATH (the 32-bit deps, or the 64-bit system's directory), no half sets
+FFDIR=${TITANIA_FFMPEG_PATH:-}; [ -z "$FFDIR" ] && [ "$B" = build ] && [ -n "$HAVE_AV" ] && [ -d /usr/lib ] && ls /usr/lib/libavcodec.so.* >/dev/null 2>&1 && FFDIR=/usr/lib
+run "ffmpeg libraries (titania --ffmpeg: TITANIA_FFMPEG=0, TITANIA_FFMPEG_PATH first, fall-through, never a half set)" "FFMPEG LIBS OK" sh ../../tests/ffmpeg_libs.sh "$PWD/$RT" "$FFDIR"
+# the source reader decodes with FFmpeg: test clips made by ffmpeg(1), in a runtime that has FFmpeg (HAVE_AV)
 #@ mfmedia
 if ! want mfmedia; then :
-elif command -v ffmpeg >/dev/null && [ "$B" != build32 ]; then
+elif command -v ffmpeg >/dev/null && [ -n "$HAVE_AV" ]; then
     (cd $T && ffmpeg -loglevel error -y -f lavfi -i color=c=red:s=64x48:r=10 -f lavfi -i sine=frequency=440:sample_rate=44100 -t 1 -ac 2 -c:v libx264 -pix_fmt yuv420p -c:a aac mftest.mp4 \
         && ffmpeg -loglevel error -y -f lavfi -i sine=frequency=1000:sample_rate=8000 -t 0.5 -ac 1 -c:a pcm_s16le mftest.wav)
     run "mfplat source reader (FFmpeg: native types, RGB32/NV12/PCM output, seeking, async, byte streams)" "MFPLAT MEDIA OK" env TITANIA_STRICT=1 ../titania mfplat.exe media
-else skip "mfplat source reader" "no ffmpeg(1), or the 32-bit runtime (no 32-bit FFmpeg)"; fi
+else skip "mfplat source reader" "no ffmpeg(1), or no FFmpeg for this runtime (titania --ffmpeg; 32-bit: lib32-ffmpeg or make deps)"; fi
 #@ mfmedia
 run "exelib (LoadLibrary of a program file: no entry point, imports or TLS; a DLL that wipes its header still gets thread/detach calls)" "EXELIB OK" env TITANIA_STRICT=1 ../titania exelib.exe
 run "unload (FreeLibrary: DLL_PROCESS_DETACH, atexit, TLS callbacks, dependencies, unmapping, PIN, LdrUnloadDll, lookups racing FreeLibrary)" "UNLOAD OK" env TITANIA_STRICT=1 TITANIA_LOADER_POISON=1 ../titania unload.exe
@@ -970,12 +985,12 @@ fi
 #@ dsoundsrv
 #@ xwma
 if want xwma; then
-# xWMA source voices decode with FFmpeg: test packets from FFmpeg's WMA v2 encoder, in the 64-bit runtime (which has FFmpeg)
-if command -v ffmpeg >/dev/null && [ "$B" != build32 ]; then
+# xWMA source voices decode with FFmpeg: test packets from FFmpeg's WMA v2 encoder
+if command -v ffmpeg >/dev/null && [ -n "$HAVE_AV" ]; then
     (cd $T && ffmpeg -loglevel error -y -f lavfi -i sine=frequency=1000:sample_rate=44100 -t 1 -ac 2 -c:a wmav2 -b:a 128k -f asf xwma.wma \
         && ffmpeg -loglevel error -y -i xwma.wma -map 0:a -c copy -f data xwma.raw)
     run "xaudio2 xWMA and XMA2 (FFmpeg: packet tables, play and loop regions, format checks)" "XAUDIO2 XWMA OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania xaudio2.exe xwma
-else skip "xaudio2 xWMA" "no ffmpeg(1), or the 32-bit runtime (no 32-bit FFmpeg)"; fi
+else skip "xaudio2 xWMA" "no ffmpeg(1), or no FFmpeg for this runtime (titania --ffmpeg; 32-bit: lib32-ffmpeg or make deps)"; fi
 fi
 #@ xwma
 run "sync (events, mutexes, semaphores, waits, SignalObjectAndWait, APCs; per-object lock stress)" "SYNC OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sync.exe 3
@@ -1015,8 +1030,8 @@ run "pipe with a thread per pending operation (TITANIA_IO_URING=0)" "PIPE OK" en
 run "mfsession (Media Foundation topologies, presentation clock, MFT enumeration, media session and sinks without media)" "MFSESSION OK" env TITANIA_STRICT=1 TITANIA_TEST_SUSPEND_OFFSET_MS=3600000 ../titania mfsession.exe
 #@ mfsession
 if want mfsession; then
-# playback decodes with FFmpeg: clips made by ffmpeg(1) (H.264/AAC MP4 with keyframes every 0.5 s, VP9/Opus WebM, WMV2/WMA2 ASF, HEVC/MP3 MKV), 64-bit runtime only
-if command -v ffmpeg >/dev/null && [ "$B" != build32 ]; then
+# playback decodes with FFmpeg: clips made by ffmpeg(1) (H.264/AAC MP4 with keyframes every 0.5 s, VP9/Opus WebM, WMV2/WMA2 ASF, HEVC/MP3 MKV)
+if command -v ffmpeg >/dev/null && [ -n "$HAVE_AV" ]; then
     (cd $T && ffmpeg -loglevel error -y -f lavfi -i color=c=red:s=64x48:r=10 -f lavfi -i sine=frequency=440:sample_rate=44100 -t 2 -ac 2 -c:v libx264 -g 5 -pix_fmt yuv420p -c:a aac mfsess.mp4 \
         && ffmpeg -loglevel error -y -f lavfi -i sine=frequency=1000:sample_rate=8000 -t 0.5 -ac 1 -c:a pcm_s16le mftest.wav \
         && echo "not a media file" > notmedia.txt
@@ -1027,7 +1042,7 @@ if command -v ffmpeg >/dev/null && [ "$B" != build32 ]; then
         env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania mfsession.exe media
     run "mfsession resume (a session plays through a simulated host resume: the audio renderer's clock does not leap, nothing is dropped)" "MFSESSION RESUME OK" \
         env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_TEST_SUSPEND_OFFSET_MS=600000@3000 ../titania mfsession.exe resume
-else skip "mfsession playback" "no ffmpeg(1), or the 32-bit runtime (no 32-bit FFmpeg)"; fi
+else skip "mfsession playback" "no ffmpeg(1), or no FFmpeg for this runtime (titania --ffmpeg; 32-bit: lib32-ffmpeg or make deps)"; fi
 fi
 #@ mfsession
 run "mfengine (media engine class factory, time ranges, errors, engine state and Shutdown without media)" "MFENGINE OK" env TITANIA_STRICT=1 ../titania mfengine.exe

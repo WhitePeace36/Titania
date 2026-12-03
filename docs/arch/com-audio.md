@@ -148,7 +148,10 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
 - Not yet: ducking, spatial audio (`ISpatialAudioClient`), PipeWire device Routes (hardware sinks get
   their node volume).
 - **Media Foundation** (`src/mfplat.cpp`, `src/mfreader.cpp`, `src/mfsource.cpp`, `src/mftransform.cpp`,
-  `src/mfsession.cpp`, `src/mfsinks.cpp`; FFmpeg loaded with dlopen in `src/mfav.cpp`). Attribute
+  `src/mfsession.cpp`, `src/mfsinks.cpp`; FFmpeg loaded with dlopen in `src/mfav.cpp`: all five
+  libraries from one directory with at least the headers' version (`TITANIA_FFMPEG_PATH`, the system,
+  or Titania's own 32-bit build next to the runtime; XAudio2 also works with libavcodec alone),
+  `src/ffmpeg_libs.h`). Attribute
   stores, media types, samples and event queues in mfplat; the source reader decodes inside itself.
   Playback follows Windows' architecture: the source resolver (URLs, `MFCreateFile` byte streams,
   sync and async) opens Titania's media source, which demuxes anything libavformat reads and delivers

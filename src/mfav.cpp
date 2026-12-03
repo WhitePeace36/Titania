@@ -5,21 +5,130 @@
 #ifdef TT_HAVE_FFMPEG
 #include <dlfcn.h>
 #include <pthread.h>
+#include <unistd.h>
+#include <limits.h>
 
 static bool guid_eq(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }
 
 #define STR_(x) #x
 #define STR(x) STR_(x)
+
+/* ---- the libraries ---- */
+/* dependency order: each one's DT_NEEDED are open before it (and found by soname) */
+static const char *const av_sonames[TT_AV_NLIBS] = {
+    "libavutil.so." STR(LIBAVUTIL_VERSION_MAJOR), "libswresample.so." STR(LIBSWRESAMPLE_VERSION_MAJOR),
+    "libavcodec.so." STR(LIBAVCODEC_VERSION_MAJOR), "libavformat.so." STR(LIBAVFORMAT_VERSION_MAJOR),
+    "libswscale.so." STR(LIBSWSCALE_VERSION_MAJOR),
+};
+static const char *const av_version_fn[TT_AV_NLIBS] = {
+    "avutil_version", "swresample_version", "avcodec_version", "avformat_version", "swscale_version",
+};
+/* the headers Titania was built with: a library must have their major and at least their minor.micro
+ * (FFmpeg is only backward compatible: an older minor can lack fields and functions) */
+static const unsigned av_built[TT_AV_NLIBS] = {
+    LIBAVUTIL_VERSION_INT, LIBSWRESAMPLE_VERSION_INT, LIBAVCODEC_VERSION_INT, LIBAVFORMAT_VERSION_INT, LIBSWSCALE_VERSION_INT,
+};
+static void *av_handles[TT_AV_NLIBS];
+static int av_count;   /* how many of av_sonames (in order) are open: 0, TT_AV_CODEC or TT_AV_NLIBS */
+static char av_where[PATH_MAX];
+static pthread_once_t libs_once = PTHREAD_ONCE_INIT;
+/* the first n libraries from `dir` ("": the system's library path), all from one directory and new enough,
+ * else none (*why: the reason). Called only inside libs_once: static buffers (it may run on a small
+ * program thread stack). */
+static char lib_first[PATH_MAX], lib_path[PATH_MAX], lib_origin[PATH_MAX];
+static bool libs_from(const char *dir, int n, char *why, size_t why_len)
+{
+    void *h[TT_AV_NLIBS] = {};
+    lib_first[0] = 0;
+    *why = 0;
+    for (int i = 0; i < n && !*why; i++) {
+        const char *name = av_sonames[i];
+        if (*dir) name = snprintf(lib_path, sizeof lib_path, "%s/%s", dir, name) < (int)sizeof lib_path ? lib_path : nullptr;
+        if (!name) { snprintf(why, why_len, "%s: path too long", av_sonames[i]); break; }
+        if (!(h[i] = dlopen(name, RTLD_NOW | RTLD_LOCAL))) { const char *e = dlerror(); snprintf(why, why_len, "%s", e ? e : name); break; }
+        unsigned (*ver)(void) = (unsigned (*)(void))dlsym(h[i], av_version_fn[i]);
+        unsigned v = ver ? ver() : 0, b = av_built[i];
+        if (v >> 16 != b >> 16 || v < b)
+            snprintf(why, why_len, "%s is %u.%u.%u, Titania was built for %u.%u.%u or newer", av_sonames[i],
+                     v >> 16, (v >> 8) & 0xff, v & 0xff, b >> 16, (b >> 8) & 0xff, b & 0xff);
+        /* one directory: LD_LIBRARY_PATH or a half install must not mix builds */
+        else if (dlinfo(h[i], RTLD_DI_ORIGIN, lib_origin)) snprintf(why, why_len, "%s: no origin", av_sonames[i]);
+        else if (!i) snprintf(lib_first, sizeof lib_first, "%s", lib_origin);
+        else if (strcmp(lib_first, lib_origin)) snprintf(why, why_len, "%s is in %s, %s in %s", av_sonames[0], lib_first, av_sonames[i], lib_origin);
+    }
+    if (*why) {
+        for (int i = n; i--;) if (h[i]) dlclose(h[i]);
+        return false;
+    }
+    memcpy(av_handles, h, sizeof h);
+    av_count = n;
+    snprintf(av_where, sizeof av_where, "%s", lib_first);
+    return true;
+}
+/* TITANIA_FFMPEG=0: none. Else TITANIA_FFMPEG_PATH (an absolute directory), the distribution's (for
+ * i386 its multilib FFmpeg), Titania's own build next to the runtime (packaging/ffmpeg.sh:
+ * <libdir>/titania/ffmpeg/i386 installed, deps/ffmpeg/i386 in the build tree). The sonames are those
+ * of the headers Titania was built with: FFmpeg's structures change with them. A place with all five
+ * wins; only when none has them, the first with libavutil, libswresample and libavcodec (XAudio2's
+ * compressed voices: split distribution packages). */
+static void libs_load()
+{
+    const char *arch = TT_64 ? "x86_64" : "i386";
+    const char *off = getenv("TITANIA_FFMPEG");
+    if (off && !strcmp(off, "0")) { tt_log("FFmpeg disabled (TITANIA_FFMPEG=0): no video or compressed audio\n"); return; }
+    static char dirs[4][PATH_MAX], self[PATH_MAX], why[PATH_MAX * 2 + 128];
+    int nd = 0, explicit_dir = -1;
+    const char *env = getenv("TITANIA_FFMPEG_PATH");
+    if (env && *env) {
+        /* relative: it would follow the program's current directory (SetCurrentDirectory), so a game
+         * directory could supply the libraries */
+        if (env[0] != '/') tt_log("TITANIA_FFMPEG_PATH=%s is not an absolute path: ignored\n", env);
+        else if (snprintf(dirs[nd], PATH_MAX, "%s", env) < PATH_MAX) explicit_dir = nd++;
+    }
+    dirs[nd++][0] = 0;
+    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (n > 0) {
+        self[n] = 0;
+        if (char *slash = strrchr(self, '/')) *slash = 0;
+        for (const char *base : { "/../ffmpeg/", "/../deps/ffmpeg/" })
+            if (snprintf(dirs[nd], PATH_MAX, "%s%s%s", self, base, arch) < PATH_MAX) nd++;
+    }
+    for (int want : { (int)TT_AV_NLIBS, (int)TT_AV_CODEC })
+        for (int d = 0; d < nd; d++) {
+            if (libs_from(dirs[d], want, why, sizeof why)) {
+                TT_TRACE("FFmpeg: %d libraries from %s\n", want, av_where);
+                if (want < TT_AV_NLIBS)
+                    tt_log("FFmpeg: only libavcodec (%s) is usable: compressed XAudio2 voices only, no media files or video\n", av_where);
+                return;
+            }
+            if (d == explicit_dir && want == TT_AV_NLIBS) tt_log("TITANIA_FFMPEG_PATH=%s: not used: %s\n", dirs[d], why);
+            else TT_TRACE("FFmpeg: %s: not used: %s\n", *dirs[d] ? dirs[d] : "system", why);
+        }
+    tt_log("FFmpeg (%s %u.%u or newer) not found for %s: no video or compressed audio (install the distribution's%s FFmpeg, "
+           "or Titania's own: make deps)\n", av_sonames[TT_AVC], av_built[TT_AVC] >> 16, (av_built[TT_AVC] >> 8) & 0xff, arch,
+           TT_64 ? "" : " 32-bit");
+}
+void *const *tt_av_libs(int need)
+{
+    pthread_once(&libs_once, libs_load);
+    return av_count >= need ? av_handles : nullptr;
+}
+/* titania --ffmpeg: where this runtime's FFmpeg comes from (0: all five libraries), or that it has none
+ * or only libavcodec (1) */
+int tt_av_report(void)
+{
+    if (!tt_av_libs(TT_AV_CODEC)) return 1;
+    printf("FFmpeg %s ... (%s) from %s\n", av_sonames[TT_AVC], av_count == TT_AV_NLIBS ? "all" : "libavcodec only", av_where);
+    return av_count == TT_AV_NLIBS ? 0 : 1;
+}
+
 TtAv av;
 static pthread_once_t av_once = PTHREAD_ONCE_INIT;
 static void av_load()
 {
-    void *avu = dlopen("libavutil.so." STR(LIBAVUTIL_VERSION_MAJOR), RTLD_NOW | RTLD_LOCAL);
-    void *avc = dlopen("libavcodec.so." STR(LIBAVCODEC_VERSION_MAJOR), RTLD_NOW | RTLD_LOCAL);
-    void *avf = dlopen("libavformat.so." STR(LIBAVFORMAT_VERSION_MAJOR), RTLD_NOW | RTLD_LOCAL);
-    void *sws = dlopen("libswscale.so." STR(LIBSWSCALE_VERSION_MAJOR), RTLD_NOW | RTLD_LOCAL);
-    void *swr = dlopen("libswresample.so." STR(LIBSWRESAMPLE_VERSION_MAJOR), RTLD_NOW | RTLD_LOCAL);
-    if (!avu || !avc || !avf || !sws || !swr) { TT_TRACE("mf: FFmpeg libraries not found\n"); return; }
+    void *const *l = tt_av_libs(TT_AV_NLIBS);
+    if (!l) return;
+    void *avu = l[TT_AVU], *avc = l[TT_AVC], *avf = l[TT_AVF], *sws = l[TT_SWS], *swr = l[TT_SWR];
     bool all = true;
 #define LOAD(lib, fn) av.fn = (decltype(av.fn))dlsym(lib, #fn); if (!av.fn) { TT_TRACE("mf: no %s\n", #fn); all = false; }
     TT_AV_FUNCS(LOAD)

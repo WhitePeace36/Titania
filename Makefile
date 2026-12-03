@@ -48,8 +48,20 @@ CXXFLAGS += $(shell $(PKGLIBS) --cflags libpipewire-0.3)
 # Media Foundation's source reader decodes with FFmpeg when this architecture has it (opened at run
 # time with the sonames of these headers, so the runtime also works without it)
 FFMPEG := libavformat libavcodec libswscale libswresample libavutil
-ifeq ($(shell $(PKGLIBS) --exists $(FFMPEG) && echo y),y)
+# DEPS: where make deps puts (and make install takes) DXVK, VKD3D-Proton and the 32-bit FFmpeg;
+# packaging/arch/PKGBUILD overrides it
+DEPS    ?= deps
+# i386: the headers of Titania's own 32-bit FFmpeg (packaging/ffmpeg.sh, make deps) first, so the runtime
+# asks for the sonames of the copy it ships (a newer-or-equal multilib FFmpeg of those sonames is still
+# preferred at run time, src/ffmpeg_libs.h); else a multilib FFmpeg's, else the 64-bit system's (FFmpeg's
+# headers are the same for both)
+FFMPEG_INC ?= $(DEPS)/ffmpeg/include
+ifeq ($(ARCH)$(if $(wildcard $(FFMPEG_INC)/libavcodec/avcodec.h),y),i386y)
+CXXFLAGS += -DTT_HAVE_FFMPEG -I$(FFMPEG_INC)
+else ifeq ($(shell $(PKGLIBS) --exists $(FFMPEG) && echo y),y)
 CXXFLAGS += -DTT_HAVE_FFMPEG $(shell $(PKGLIBS) --cflags $(FFMPEG))
+else ifeq ($(ARCH)$(shell pkg-config --exists $(FFMPEG) && echo y),i386y)
+CXXFLAGS += -DTT_HAVE_FFMPEG $(shell pkg-config --cflags $(FFMPEG))
 endif
 
 # Wayland protocols used by the windowing layer (all standard or staging; see docs/arch/wayland.md)
@@ -545,8 +557,6 @@ PREFIX  ?= /usr/local
 BINDIR  ?= $(PREFIX)/bin
 LIBDIR  ?= $(PREFIX)/lib
 DATADIR ?= $(PREFIX)/share
-# DEPS: where make deps puts (and make install takes) DXVK and VKD3D-Proton; packaging/arch/PKGBUILD overrides it
-DEPS    ?= deps
 INSTALL_ENV = DESTDIR="$(DESTDIR)" PREFIX="$(PREFIX)" BINDIR="$(BINDIR)" LIBDIR="$(LIBDIR)" DATADIR="$(DATADIR)" \
               BUILD=build BUILD32=build32 DEPS="$(DEPS)"
 # Titania's own DXVK (patched) and VKD3D-Proton, pinned in packaging/deps.sh -> deps/

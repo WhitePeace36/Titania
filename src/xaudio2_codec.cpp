@@ -16,14 +16,13 @@ void tt_xa_codec_close(tt_xa_codec *c);
 
 #ifdef TT_HAVE_FFMPEG
 #include <dlfcn.h>
+#include "ffmpeg_libs.h"
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/channel_layout.h>
 }
 
 namespace {
-#define STR_(x) #x
-#define STR(x) STR_(x)
 #define XA_AV_FUNCS(X) \
     X(avc, avcodec_find_decoder) X(avc, avcodec_alloc_context3) X(avc, avcodec_open2) X(avc, avcodec_send_packet) \
     X(avc, avcodec_receive_frame) X(avc, avcodec_free_context) X(avc, avcodec_flush_buffers) X(avc, av_packet_alloc) \
@@ -39,9 +38,9 @@ XaAv xav;
 pthread_once_t xav_once = PTHREAD_ONCE_INIT;
 void xav_load()
 {
-    void *avu = dlopen("libavutil.so." STR(LIBAVUTIL_VERSION_MAJOR), RTLD_NOW | RTLD_LOCAL);
-    void *avc = dlopen("libavcodec.so." STR(LIBAVCODEC_VERSION_MAJOR), RTLD_NOW | RTLD_LOCAL);
-    if (!avu || !avc) { tt_log("xaudio2: FFmpeg (libavcodec) not found: xWMA/XMA voices are unavailable\n"); return; }
+    void *const *l = tt_av_libs(TT_AV_CODEC);   /* libavcodec is enough; logs once when FFmpeg is missing */
+    if (!l) { TT_TRACE("xaudio2: no FFmpeg: xWMA/XMA voices are unavailable\n"); return; }
+    void *avu = l[TT_AVU], *avc = l[TT_AVC];
     bool all = true;
 #define LOAD(lib, fn) xav.fn = (decltype(xav.fn))dlsym(lib, #fn); if (!xav.fn) all = false;
     XA_AV_FUNCS(LOAD)

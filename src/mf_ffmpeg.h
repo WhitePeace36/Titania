@@ -1,13 +1,15 @@
 /*
  * FFmpeg for Media Foundation (src/mfav.cpp): the libraries are opened at run time with the sonames of
- * the headers Titania was built with. Shared by the source reader (mfreader.cpp), the media source
- * (mfsource.cpp) and the decoder/converter transforms (mftransform.cpp): codec <-> media type maps,
- * the native media type of a demuxed stream, H.264/HEVC length-prefixed -> Annex B, and the
- * conversion of decoded frames to an uncompressed output type.
+ * the headers Titania was built with (where from: src/ffmpeg_libs.h). Shared by the source reader
+ * (mfreader.cpp), the media source (mfsource.cpp) and the decoder/converter transforms
+ * (mftransform.cpp): codec <-> media type maps, the native media type of a demuxed stream,
+ * H.264/HEVC length-prefixed -> Annex B, and the conversion of decoded frames to an uncompressed
+ * output type.
  */
 #pragma once
 #include "mf.h"
 #ifdef TT_HAVE_FFMPEG
+#include "ffmpeg_libs.h"
 extern "C" {
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
