@@ -2,7 +2,8 @@
  * WM_WTSSESSION_CHANGE from logind (src/session.cpp), against tests/fake_logind.py as the system bus.
  *   wtsapi.exe          with the fake logind: lock, unlock, console disconnect/connect, unregistered windows hear nothing
  *   wtsapi.exe nobus    no system bus: registering works, nothing ever arrives
- *   wtsapi.exe locked   the session is locked when the program registers: the unlock arrives */
+ *   wtsapi.exe locked   the session is locked when the program registers: the unlock arrives
+ *   wtsapi.exe send     WTSSendMessageW/A (TITANIA_MSGBOX=auto: the box is answered at once) */
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
@@ -53,9 +54,41 @@ static void test_params(void)
     CHECK(!WTSUnRegisterSessionNotificationEx((HANDLE)(ULONG_PTR)0x4321, wins[0]) && GetLastError() == ERROR_INVALID_HANDLE);
     CHECK(WTSUnRegisterSessionNotification(wins[1]));   /* never registered: nothing to undo */
 }
+/* WTSSendMessageW/A (AION 2 imports WTSSendMessageW: bug, the missing export) */
+static int test_send(void)
+{
+    WCHAR title[] = L"Title", text[] = L"Text";
+    char atitle[] = "Title", atext[] = "Text";
+    DWORD r = 0xdeadbeef;
+    CHECK(WTSSendMessageW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, title, sizeof title - 2, text, sizeof text - 2, MB_OK, 0, &r, TRUE) && r == IDOK);
+    r = 0xdeadbeef;
+    CHECK(WTSSendMessageW(WTS_CURRENT_SERVER_HANDLE, 1, title, sizeof title - 2, text, sizeof text - 2, MB_YESNO, 5, &r, TRUE) && r == IDYES);
+    r = 0xdeadbeef;
+    CHECK(WTSSendMessageA(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, atitle, 5, atext, 4, MB_OKCANCEL, 0, &r, TRUE) && r == IDOK);
+    r = 0xdeadbeef;   /* without waiting: shown on a thread of its own */
+    CHECK(WTSSendMessageW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, title, sizeof title - 2, text, sizeof text - 2, MB_OK, 0, &r, FALSE) && r == IDASYNC);
+    r = 0xdeadbeef;   /* session 0: no desktop, the time runs out */
+    CHECK(WTSSendMessageW(WTS_CURRENT_SERVER_HANDLE, 0, title, sizeof title - 2, text, sizeof text - 2, MB_OK, 1, &r, TRUE) && r == IDTIMEOUT);
+    r = 0xdeadbeef;   /* no title, no text */
+    CHECK(WTSSendMessageW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, NULL, 0, NULL, 0, MB_OK, 0, &r, TRUE) && r == IDOK);
+    SetLastError(0xdeadbeef);
+    CHECK(!WTSSendMessageW((HANDLE)(ULONG_PTR)0x4321, WTS_CURRENT_SESSION, title, 10, text, 8, MB_OK, 0, &r, TRUE) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!WTSSendMessageW(WTS_CURRENT_SERVER_HANDLE, 7, title, 10, text, 8, MB_OK, 0, &r, TRUE) && GetLastError() == ERROR_CTX_WINSTATION_NOT_FOUND);
+    SetLastError(0xdeadbeef);
+    CHECK(!WTSSendMessageW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, title, 10, text, 8, MB_OK, 0, NULL, TRUE) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!WTSSendMessageA(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, NULL, 5, atext, 4, MB_OK, 0, &r, TRUE) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);   /* an unknown MB_TYPEMASK value: MessageBox's error */
+    CHECK(!WTSSendMessageW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, title, 10, text, 8, 0xF, 0, &r, TRUE) && GetLastError() == ERROR_INVALID_MSGBOX_STYLE);
+    Sleep(200);   /* the asynchronous box's thread */
+    printf(fails ? "WTSAPI SEND FAILED (%d)\n" : "WTSAPI SEND OK\n", fails);
+    return fails != 0;
+}
 int main(int argc, char **argv)
 {
     int nobus = argc > 1 && !strcmp(argv[1], "nobus");
+    if (argc > 1 && !strcmp(argv[1], "send")) return test_send();
     make_windows();
     test_params();
     CHECK(WTSRegisterSessionNotification(wins[0], NOTIFY_FOR_THIS_SESSION));

@@ -274,6 +274,71 @@ static WINAPI BOOL tt_WTSQuerySessionInformationA(HANDLE srv, DWORD session, int
     return TRUE;
 }
 
+/* WTSSendMessage: a message box on a session's desktop, as the Terminal Services' message service shows it (no owner,
+ * topmost). The title and the message are counted in bytes and need no terminator. Wait: the button pressed, IDTIMEOUT
+ * (32000) when Timeout seconds (0: no limit) ran out; without waiting the box is shown on a thread of its own and the
+ * answer is IDASYNC (32001). Session 0 has no interactive desktop: nothing is shown, a waiting caller gets IDTIMEOUT
+ * once its time ran out (at once without a limit: nobody can ever answer). A session that does not exist fails with
+ * ERROR_CTX_WINSTATION_NOT_FOUND, a server other than the local one with ERROR_INVALID_HANDLE. */
+namespace {
+struct wts_msg { std::u16string title, text; DWORD style, ms; };
+typedef int (WINAPI *mbt_t)(HWND, LPCWSTR, LPCWSTR, UINT, WORD, DWORD);
+int wts_show(const wts_msg &m)
+{
+    mbt_t box = (mbt_t)tt_builtin_lookup("user32", "MessageBoxTimeoutW");
+    return box(nullptr, (LPCWSTR)m.text.c_str(), (LPCWSTR)m.title.c_str(), m.style | 0x40000 /* MB_TOPMOST */, 0, m.ms);
+}
+WINAPI DWORD wts_box_thread(void *p)
+{
+    wts_msg *m = (wts_msg *)p;
+    wts_show(*m);
+    delete m;
+    return 0;
+}
+}
+static WINAPI BOOL tt_WTSSendMessageW(HANDLE srv, DWORD session, LPWSTR title, DWORD title_len, LPWSTR msg, DWORD msg_len,
+                                      DWORD style, DWORD timeout, DWORD *response, BOOL wait)
+{
+    if (srv) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!response || (title_len && !title) || (msg_len && !msg)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (session != 0 && session != 1 && session != 0xFFFFFFFF) { tt_set_last_error(7022 /* ERROR_CTX_WINSTATION_NOT_FOUND */); return FALSE; }
+    if (session == 0) {
+        typedef void (WINAPI *sleep_t)(DWORD);
+        if (wait && timeout) ((sleep_t)tt_builtin_lookup("kernel32", "Sleep"))(timeout > 0xFFFFFFFEu / 1000 ? 0xFFFFFFFEu : timeout * 1000);
+        *response = wait ? 32000 /* IDTIMEOUT */ : 32001 /* IDASYNC */;
+        return TRUE;
+    }
+    wts_msg *m = new wts_msg{ std::u16string((const char16_t *)title, title_len / 2), std::u16string((const char16_t *)msg, msg_len / 2),
+                              style, timeout ? (timeout > 0xFFFFFFFEu / 1000 ? 0xFFFFFFFEu : timeout * 1000) : 0xFFFFFFFFu };
+    for (std::u16string *s : { &m->title, &m->text }) { size_t z = s->find(u'\0'); if (z != std::u16string::npos) s->resize(z); }
+    if (wait) {
+        int r = wts_show(*m);
+        delete m;
+        if (!r) return FALSE;   /* MessageBox's error (an unknown style) */
+        *response = (DWORD)r;
+        return TRUE;
+    }
+    typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
+    HANDLE t = ((ct_t)tt_builtin_lookup("kernel32", "CreateThread"))(nullptr, 0, wts_box_thread, m, 0, nullptr);
+    if (!t) { delete m; return FALSE; }
+    ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle"))(t);
+    *response = 32001;   /* IDASYNC */
+    return TRUE;
+}
+static WINAPI BOOL tt_WTSSendMessageA(HANDLE srv, DWORD session, LPSTR title, DWORD title_len, LPSTR msg, DWORD msg_len,
+                                      DWORD style, DWORD timeout, DWORD *response, BOOL wait)
+{
+    if ((title_len && !title) || (msg_len && !msg)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    /* the ANSI code page, as Windows converts */
+    typedef int (WINAPI *mb_t)(UINT, DWORD, LPCSTR, int, LPWSTR, int);
+    mb_t mb = (mb_t)tt_builtin_lookup("kernel32", "MultiByteToWideChar");
+    std::u16string wt(title_len, u'\0'), wx(msg_len, u'\0');
+    int nt = title_len ? mb(0 /* CP_ACP */, 0, title, (int)title_len, (LPWSTR)wt.data(), (int)title_len) : 0;
+    int nx = msg_len ? mb(0, 0, msg, (int)msg_len, (LPWSTR)wx.data(), (int)msg_len) : 0;
+    return tt_WTSSendMessageW(srv, session, (LPWSTR)wt.data(), (DWORD)nt * 2, (LPWSTR)wx.data(),
+                              (DWORD)nx * 2, style, timeout, response, wait);
+}
+
 /* the sessions: 0 (services, no user: WTSDisconnected) and 1 (the user's console, WTSActive), as on a
  * Windows desktop; one block (WTS_SESSION_INFO array, then the names) freed with WTSFreeMemory */
 template <class C> static BOOL enum_sessions(DWORD reserved, DWORD version, void **out, DWORD *count)
@@ -574,6 +639,7 @@ TT_EXPORTS("kernel32", session,
     TT_X(WTSRegisterSessionNotification), TT_X(WTSUnRegisterSessionNotification), TT_X(WTSRegisterSessionNotificationEx),
     TT_X(WTSUnRegisterSessionNotificationEx), TT_X(WTSGetActiveConsoleSessionId), TT_X(WTSFreeMemory),
     TT_X(WTSQuerySessionInformationW), TT_X(WTSQuerySessionInformationA), TT_X(WTSEnumerateSessionsW), TT_X(WTSEnumerateSessionsA), TT_X(WTSQueryUserToken),
+    TT_X(WTSSendMessageW), TT_X(WTSSendMessageA),
     TT_X(CallNtPowerInformation), { "NtPowerInformation", (void *)tt_CallNtPowerInformation }, { "ZwPowerInformation", (void *)tt_CallNtPowerInformation },
     TT_X(PowerDeterminePlatformRoleEx), TT_X(PowerDeterminePlatformRole), TT_X(PowerGetActiveScheme),
     { "PowerReadACValue", (void *)tt_PowerReadValue }, { "PowerReadDCValue", (void *)tt_PowerReadValue },
