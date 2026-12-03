@@ -323,7 +323,8 @@ HRESULT tt_co_get_class_object(const GUID &clsid_in, DWORD ctx, const GUID &iid,
                 if (hr >= 0) return hr;
                 *out = nullptr;
             }
-            if (hr != REGDB_E_CLASSNOTREG) TT_TRACE("COM: the registered server of %s did not load (%#x)\n", lname, (unsigned)hr);
+            /* its registered server did not load: that error, as Windows (review 120 R2: on to the generic path) */
+            if (hr != REGDB_E_CLASSNOTREG) { TT_TRACE("COM: the registered server of %s did not load (%#x)\n", lname, (unsigned)hr); return hr; }
         } else {   /* every other class: Titania's builtin first */
             HRESULT hr = tt_com_builtin_class_object(clsid_in, iid, out);
             if (hr != REGDB_E_CLASSNOTREG) return hr;

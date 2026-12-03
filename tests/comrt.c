@@ -203,6 +203,14 @@ static void test_inproc_servers(void)
     set_class_value(&CLSID_Local, "LocalServer32", "C:\\windows\\server.exe");
     CHECK_HR(CoCreateInstance(&CLSID_Local, NULL, CLSCTX_LOCAL_SERVER, &IID_IUnknown, (void **)&a), CO_E_SERVER_EXEC_FAILURE);
     CHECK_HR(CoCreateInstance(&CLSID_Local, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&a), REGDB_E_CLASSNOTREG);
+    /* a redistributable's class (XAudio2 2.7) whose registered server does not load: the load error, as Windows
+     * (review 120 R2: REGDB_E_CLASSNOTREG) */
+    {
+        static const GUID CLSID_XAudio27 = { 0x5a508685, 0xa254, 0x4fba, { 0x9b, 0x82, 0x9a, 0x24, 0xb0, 0x03, 0x06, 0xaf } };
+        set_class_value(&CLSID_XAudio27, "InprocServer32", "C:\\no\\such\\xaudio2_7.dll");
+        CHECK_HR(CoCreateInstance(&CLSID_XAudio27, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&a), HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND));
+        delete_class(&CLSID_XAudio27);
+    }
 
     /* HKCR's merged view (review K2.6): the per-user registration hides a broken machine one, and a ProgID
      * registered per user (HKCU\Software\Classes\<ProgID>\CLSID) resolves (before: HKCR was HKLM's alone) */
