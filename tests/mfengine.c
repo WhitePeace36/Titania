@@ -33,7 +33,7 @@ static const GUID GUID_NULL_ = { 0 };
 #define MF_E_DXGI_DEVICE_NOT_INITIALIZED_ ((HRESULT)0x80041000)
 #define MF_E_DXGI_NEW_VIDEO_DEVICE_ ((HRESULT)0x80041001)
 #define MF_E_DXGI_VIDEO_DEVICE_LOCKED_ ((HRESULT)0x80041002)
-#define WAS_UNLOCKED_ ((HRESULT)0x800702A8)
+#define WAS_UNLOCKED_ ((HRESULT)0x800702CB)   /* HRESULT_FROM_WIN32(ERROR_WAS_UNLOCKED): 715 */
 
 /* ------------------------------------------------------------------ IMFMediaEngineNotify that logs */
 
