@@ -369,7 +369,10 @@ bool parse_op(const char *p, Op &op)
     op.kind = (OpKind)(k - kinds);
     char *e;
     p += 2;
-    if (op.kind == OP_CREATE) { op.vol = *p == '1'; p += 2; }
+    if (op.kind == OP_CREATE) {   /* "C <0|1> ": a record cut short after the kind must not read past its end */
+        if ((p[0] != '0' && p[0] != '1') || p[1] != ' ') return false;
+        op.vol = *p == '1'; p += 2;
+    }
     op.time = strtoull(p, &e, 10);
     p = e;
     if (strncmp(p, " \"", 2)) return false;
