@@ -9,7 +9,11 @@ its `docs/arch/` file (map below). Testing detail: `docs/arch/testing.md`. `READ
 - loader.md: loader, ntdll_ldr, actctx, ordinals, optional_dlls, unixlib | sync.md: sync, shobj, kuser, iocp, uring, threadpool
 - window.md: user32*, messages, nonclient, menu, msgbox, dialog, display, clipboard, oleclip, imm, oledrag, xwindow, xembed, comctl32 controls
 - wayland.md: wayland, wlhints, vblank, portal (Makefile: protocol list)
-- graphics.md: vulkan*, opengl, d3d10, ddraw, d2d1*, gdi*, metafile, dwrite*, pace, seh32
+- graphics.md: vulkan*, opengl, d3d10, ddraw, d2d1*, metafile, dwrite*, pace, seh32; gdi (handles, stock
+  objects, pens/brushes/palettes, bitmaps, DIBs, GetObject/DeleteObject), gdi_dc (DCs, attributes,
+  coordinates, caps, span painter, SelectObject), gdi_region (rasteriser, regions, clipping, window
+  surfaces/DCs), gdi_blit (fills, blits, GradientFill), gdi_misc (palette odds, bounds, metafiles,
+  printing, system colours, exports), gdi_draw (lines, shapes, paths), gdi_text (fonts, text)
 - crt.md: msvcrt*, crt_*, cxx_*, vcruntime, redist*, mscoree
 - registry.md: registry, shreg, msi*, cab*, lzx | setupapi.md: setupapi_inf, advpack, regsvr32
 - net.md: ws2_32 (core: helpers, startup, reactor, overlapped ops, socket lookup), ws2_32_sock (BSD API,
@@ -26,7 +30,9 @@ its `docs/arch/` file (map below). Testing detail: `docs/arch/testing.md`. `READ
 - Security (no arch file; comment at top of security.cpp): security (SIDs, tokens, privileges),
   security_sd (SDDL, account lookup, descriptors/ACLs), security_objects (files, kernel objects, registry
   keys), security_aclapi (descriptor parts, SDDL out, trustees), security_access (access checks, impersonation,
-  LSA, ntdll token calls, ETW, exports). Comment-only too: hbroker, crypt*, wic*, steam, proton.
+  LSA, ntdll token calls, ETW, exports). Comment-only too: hbroker, crypt*, wic*, steam, proton;
+  crypt_cmsg (CryptMsg core: DER, keys, ciphers, message parts, BER decoder), crypt_cmsg_encode
+  (encoding, OpenToEncode/Update/OpenToDecode), crypt_cmsg_param (GetParam, Control, signers, CTLs, exports).
 - Generated, never read (grep only): `src/stub_args.inc` (gen/gen_stub_args.py), `src/icu_exports.inc`,
   `src/authroot_*.h`, `build*/codepage_tables.inc`, `build*/vk_thunks.inc`, `build*/gl_thunks.inc`;
   also `third_party/`, `deps/`.
