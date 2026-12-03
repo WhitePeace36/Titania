@@ -1128,6 +1128,10 @@ static void test_impersonation(void)
          * popping its 16 argument bytes (GameInputRedist.dll crashed); the esp check pins the stdcall cleanup */
         BOOL (WINAPI *ctm_ex)(HANDLE, PSID, DWORD, BOOL *) = (void *)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "CheckTokenMembershipEx");
         CHECK(ctm_ex && !GetProcAddress(GetModuleHandleA("kernel32.dll"), "CheckTokenMembershipEx"));
+        /* nor advapi32 (review 146 L6; bug: its table listed it); the API set has it */
+        CHECK(!GetProcAddress(LoadLibraryA("advapi32.dll"), "CheckTokenMembershipEx"));
+        HMODULE secbase = LoadLibraryA("api-ms-win-security-base-l1-2-0.dll");
+        CHECK(secbase && GetProcAddress(secbase, "CheckTokenMembershipEx") == (FARPROC)ctm_ex);
         if (ctm_ex) {
             member = FALSE; CHECK(ctm_ex(t, bu, 0, &member) && member);
             member = FALSE; CHECK(ctm_ex(NULL, bu, 1 /* CTMF_INCLUDE_APPCONTAINER */, &member) && member);

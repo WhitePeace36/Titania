@@ -1015,8 +1015,10 @@ static WINAPI BOOL tt_ConvertSidToStringSidA(const void *s, char **out)
 
 TT_EXPORTS("advapi32", security_security, TT_X(ImpersonateAnonymousToken), TT_X(ImpersonateNamedPipeClient), TT_X(OpenProcessToken),
     TT_X(OpenThreadToken), TT_X(DuplicateTokenEx), TT_X(DuplicateToken), TT_X(ImpersonateSelf), TT_X(RevertToSelf), TT_X(SetThreadToken),
-    TT_X(ImpersonateLoggedOnUser), TT_X(GetTokenInformation), TT_X(SetTokenInformation), TT_X(CheckTokenMembership), TT_X(CheckTokenMembershipEx),
+    TT_X(ImpersonateLoggedOnUser), TT_X(GetTokenInformation), TT_X(SetTokenInformation), TT_X(CheckTokenMembership),
     TT_X(LookupPrivilegeValueW), TT_X(LookupPrivilegeValueA), TT_X(LookupPrivilegeNameW), TT_X(AdjustTokenPrivileges), TT_X(PrivilegeCheck),
     TT_X(AllocateAndInitializeSid), TT_X(FreeSid), TT_X(InitializeSid), TT_X(GetSidLengthRequired), TT_X(GetLengthSid), TT_X(IsValidSid),
     TT_X(EqualSid), TT_X(EqualPrefixSid), TT_X(CopySid), TT_X(GetSidSubAuthority), TT_X(GetSidSubAuthorityCount), TT_X(GetSidIdentifierAuthority),
     TT_X(IsWellKnownSid), TT_X(CreateWellKnownSid), TT_X(ConvertSidToStringSidW), TT_X(ConvertSidToStringSidA))
+/* kernelbase (and api-ms-win-security-base-l1-2-0) only: GetProcAddress on kernel32 and advapi32 fails (loader.cpp) */
+TT_EXPORTS("kernelbase", security_kb, TT_X(CheckTokenMembershipEx))

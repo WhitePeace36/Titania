@@ -2440,9 +2440,15 @@ static bool is_kernelbase_only(const char *name)
     }
     return false;
 }
+/* kernelbase-only names that advapi32 lacks too, though its builtin resolves the kernel32 group's names (Wine's
+ * advapi32.spec misses many of Windows' advapi32 exports, so this is a list of checked names, not the spec's
+ * difference). Bug: GetProcAddress(advapi32, "CheckTokenMembershipEx") succeeded; Windows has it in kernelbase
+ * and api-ms-win-security-base-l1-2-0 only. */
+static bool advapi32_lacks(const char *name) { return !strcmp(name, "CheckTokenMembershipEx"); }
 void *tt_get_proc_address(tt_module *m, const char *name, WORD ordinal)
 {
     if (name && m->builtin && !strcmp(m->name, "kernel32.dll") && is_kernelbase_only(name)) return NULL;
+    if (name && m->builtin && !strcmp(m->name, "advapi32.dll") && advapi32_lacks(name)) return NULL;
     return find_export(m, name, ordinal, 0);
 }
 
