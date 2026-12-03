@@ -2495,6 +2495,48 @@ static int hb_hold(void)
     return fails;
 }
 
+/* S2 (review): unimplemented-import stubs live in memory that is never writable and executable at once (bug: one
+ * RWX pool). stubpage_dll.dll imports kernel32!TtNoSuchExportS2; its stub must sit in an r-x mapping, no Titania
+ * stub mapping may be writable (review 141 L4: nor a writable alias of it), and the stub still works (0, ERROR_CALL_NOT_IMPLEMENTED; without TITANIA_STRICT). */
+static int stub_page(void)
+{
+    HMODULE m = LoadLibraryW(L"stubpage_dll.dll");
+    CHECK(m != NULL);
+    void *(*addr)(void) = m ? (void *)GetProcAddress(m, "stub_addr") : NULL;
+    DWORD (*call)(void) = m ? (void *)GetProcAddress(m, "call_stub") : NULL;
+    CHECK(addr && call);
+    if (!addr || !call) { printf("PROCESS STUBPAGE FAIL\n"); return 1; }
+    ULONG_PTR stub = (ULONG_PTR)addr();
+    CHECK(stub != 0);
+    FILE *f = fopen("Z:\\proc\\self\\maps", "r");
+    CHECK(f != NULL);
+    char line[512]; int found = 0, stub_maps = 0, wx = 0;   /* stub_maps: the memfd pool (none: a page per stub) */
+    while (f && fgets(line, sizeof line, f)) {
+        unsigned long long lo, hi; char perms[8];
+        if (sscanf(line, "%llx-%llx %7s", &lo, &hi, perms) != 3) continue;
+        if (strstr(line, "titania-stubs")) { stub_maps++; if (perms[1] == 'w') wx++; }   /* L4: no writable view stays either */
+        if (stub >= lo && stub < hi) {
+            found = 1;
+            if (perms[1] == 'w' || perms[2] != 'x') printf("stub %p in %s", (void *)stub, line);
+            CHECK(perms[0] == 'r' && perms[1] != 'w' && perms[2] == 'x');
+        }
+    }
+    if (f) fclose(f);
+    CHECK(found);
+    CHECK(!wx);
+    SetLastError(0);
+    CHECK(call() == 0 && GetLastError() == ERROR_CALL_NOT_IMPLEMENTED);
+#ifndef _WIN64
+    /* review 141 M3: a decorated stdcall name pops its arguments */
+    DWORD (*call_std)(void) = (void *)GetProcAddress(m, "call_stdcall_stub");
+    CHECK(call_std != NULL);
+    SetLastError(0);
+    if (call_std) CHECK(call_std() == 0 && GetLastError() == ERROR_CALL_NOT_IMPLEMENTED);
+#endif
+    printf(fails ? "PROCESS STUBPAGE FAIL\n" : "PROCESS STUBPAGE OK\n");
+    return fails;
+}
+
 /* review 141 M1: a 64-bit runtime outside the standard layout (run_tests.sh: a copy elsewhere, TITANIA32 set) starts a
  * 32-bit program suspended, resumes it (its handle broker serves our HB_THREAD) and duplicates a handle into it. Bug:
  * the 32-bit runtime did not know where the 64-bit one was and its broker refused its own parent. exe32: the 32-bit
@@ -2520,6 +2562,7 @@ static int xarch(const WCHAR *exe32)
 int wmain(int argc, wchar_t **argv)
 {
     if (argc > 2 && !wcscmp(argv[1], L"xarch")) return xarch(argv[2]);
+    if (argc > 1 && !wcscmp(argv[1], L"stubpage")) return stub_page();
     if (argc > 1 && !wcscmp(argv[1], L"hbhold")) return hb_hold();
     if (argc > 2 && !wcscmp(argv[1], L"child")) return child(argc, argv);
     if (argc > 3 && !wcscmp(argv[1], L"hbfetch")) return hb_fetch(wcstoul(argv[2], NULL, 0), wcstoul(argv[3], NULL, 0));

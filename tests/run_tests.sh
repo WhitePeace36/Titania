@@ -362,6 +362,8 @@ run "shlwapi (Path*, Str*, Url*, SH* registry, user-specific and shell keys, MIM
 run "shlwapi ShellMessageBoxA/W: FormatMessage inserts (ANSI strings for A)" "MessageBox \[CapA\]: ansi abcdef n=42" env TITANIA_STRICT=1 ../titania shlwapi.exe msgbox
 run "shlwapi ShellMessageBoxW inserts" "MessageBox \[CapW\]: wide uvwxyz n=7" env TITANIA_STRICT=1 ../titania shlwapi.exe msgbox
 run "process (CreateProcess, pipes, environment, suspended start, TerminateProcess, jobs, Nt thread and job calls)" "PROCESS OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania process.exe
+run "process: unimplemented-import stubs are never writable and executable (review S2)" "PROCESS STUBPAGE OK" ../titania process.exe stubpage
+run "process: an unimplemented-import stub aborts under TITANIA_STRICT" "TITANIA_STRICT set, aborting" env TITANIA_STRICT=1 ../titania process.exe stubpage
 run "process: the handle broker refuses a non-Titania program of the user (GET, PUT, CLOSE; review S1)" "HBROKER INTRUDER OK" sh -c "rm -f hbhold.txt hbhold.done; TITANIA_STRICT=1 ../titania process.exe hbhold >../hbhold.log 2>&1 & P=\$!; i=0; until [ -s hbhold.txt ] || [ \$i -ge 300 ]; do sleep 0.1; i=\$((i+1)); done; ./hbroker_intruder \$(cat hbhold.txt); R=\$?; : >hbhold.done; wait \$P; H=\$?; cat ../hbhold.log; [ \$R = 0 ] && [ \$H = 0 ] && echo HBROKER INTRUDER OK"
 # review 141 H1 and M2: 8 silent clients from a Titania process (hbroker_stall.so preloaded into a runtime) do not hold
 # up a request (they cost 8 x 250 ms before); a request sent by a program that is not Titania on a connection a process

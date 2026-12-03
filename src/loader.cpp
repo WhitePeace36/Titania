@@ -489,11 +489,12 @@ int tt_check_exports(void)
 /* ------------------------------------------------------------------ unimplemented-import stubs */
 
 typedef struct { char dll[48]; char func[80]; int calls; } stub_info;
+static bool stub_strict;   /* TITANIA_STRICT, read by the first make_stub (before any stub can run; S2: was read on every call) */
 
 static WINAPI uint64_t tt_unimplemented(stub_info *si)
 {
     if (si->calls++ < 3) tt_log("unimplemented: %s!%s called\n", si->dll, si->func);
-    if (getenv("TITANIA_STRICT")) { tt_log("TITANIA_STRICT set, aborting\n"); abort(); }
+    if (stub_strict) { tt_log("TITANIA_STRICT set, aborting\n"); abort(); }
     tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
     return 0;
 }
@@ -514,6 +515,14 @@ static uint16_t stub_arg_lookup(const char *key)
 /* the stdcall argument bytes of dll!func, 0 if unknown (cdecl or not listed) */
 static uint16_t stub_arg_bytes(const char *dll, const char *func)
 {
+    /* review 141 M3: a stdcall/fastcall name decorated with its argument bytes ("Foo@12", "_Foo@12", "@Foo@12": fastcall
+     * passes 8 bytes in registers), as third-party DLLs built without a .def export them */
+    const char *at = strrchr(func, '@');
+    if (at && at != func && at[1] && strspn(at + 1, "0123456789") == strlen(at + 1) && strlen(at + 1) <= 5) {
+        long n = atol(at + 1);
+        if (func[0] == '@') n = n > 8 ? n - 8 : 0;
+        return (uint16_t)n;
+    }
     char lname[64], key[160];
     base_name_lower(dll, lname, sizeof lname, true);
     snprintf(key, sizeof key, "%s!%s", lname, func);
@@ -524,36 +533,73 @@ static uint16_t stub_arg_bytes(const char *dll, const char *func)
     return 0;
 }
 #endif
+/* S2: the stubs are never writable and executable at once. A pool is a memfd mapped read-execute; a stub is written
+ * through a writable mapping of just its page, unmapped right after (stubs are added while others run, so the pool
+ * cannot be flipped RW and back; and no writable alias of live code stays around, review 141 L4). Without memfd (a
+ * seccomp filter, an old kernel) each stub gets a page of its own, written and then made read-execute. NULL when no
+ * memory is left (the import then fails, review 141 L5). */
+#ifndef MFD_NOEXEC_SEAL
+#define MFD_NOEXEC_SEAL 0x0008U
+#endif
 static void *make_stub(const char *dll, const char *func)
 {
     static uint8_t *pool; static size_t used, cap;
-    pthread_mutex_lock(&tt_loader_lock);
-    if (!pool || used + 32 > cap) {
-        cap = 1 << 16; used = 0;
-        pool = ((uint8_t*)mmap(NULL, cap, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    static int pool_fd = -1;
+    static bool no_memfd;
+    tt::ScopedLock l(tt_loader_lock);
+    static bool strict_read;
+    if (!strict_read) { stub_strict = getenv("TITANIA_STRICT") != NULL; strict_read = true; }
+    uint8_t *p, *w;
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    if (!no_memfd && (!pool || used + 32 > cap)) {
+        size_t n = 1 << 16;
+        /* MFD_NOEXEC_SEAL (no execve of it; mapping it executable still works): needed under vm.memfd_noexec=2;
+         * kernels before 6.3 refuse the flag */
+        int fd = memfd_create("titania-stubs", MFD_CLOEXEC | MFD_NOEXEC_SEAL);
+        if (fd < 0 && errno == EINVAL) fd = memfd_create("titania-stubs", MFD_CLOEXEC);
+        void *x = MAP_FAILED;
+        if (fd >= 0 && !ftruncate(fd, (off_t)n)) x = mmap(NULL, n, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+        if (x == MAP_FAILED) { if (fd >= 0) close(fd); no_memfd = true; }
+        else {
+            if (pool_fd >= 0) close(pool_fd);   /* (the full pool stays mapped: its stubs are in use) */
+            pool = (uint8_t *)x; pool_fd = fd; cap = n; used = 0;
+        }
+    }
+    uint8_t *wpage = NULL;
+    if (!no_memfd) {
+        size_t off = used & ~(page - 1);
+        void *m = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_SHARED, pool_fd, (off_t)off);
+        if (m == MAP_FAILED) { tt_log("unimplemented import %s!%s: no memory for its stub\n", dll, func); return NULL; }
+        wpage = (uint8_t *)m;
+        p = pool + used; w = wpage + (used - off); used += 32;
+    } else {
+        void *m = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED) { tt_log("unimplemented import %s!%s: no memory for its stub\n", dll, func); return NULL; }
+        p = w = (uint8_t *)m;
     }
     stub_info *si = ((stub_info*)calloc(1, sizeof *si));
+    if (!si) { munmap(no_memfd ? p : wpage, page); return NULL; }   /* (a pool slot is lost) */
     snprintf(si->dll, sizeof si->dll, "%s", dll);
     snprintf(si->func, sizeof si->func, "%s", func);
-    uint8_t *p = pool + used; used += 32;
     void *target = (void *)tt_unimplemented;
 #ifdef __x86_64__
     /* movabs rcx, si ; movabs rax, tt_unimplemented ; jmp rax */
-    p[0] = 0x48; p[1] = 0xB9; memcpy(p + 2, &si, 8);
-    p[10] = 0x48; p[11] = 0xB8; memcpy(p + 12, &target, 8);
-    p[20] = 0xFF; p[21] = 0xE0;
+    w[0] = 0x48; w[1] = 0xB9; memcpy(w + 2, &si, 8);
+    w[10] = 0x48; w[11] = 0xB8; memcpy(w + 12, &target, 8);
+    w[20] = 0xFF; w[21] = 0xE0;
 #else
     /* push si ; mov eax, tt_unimplemented (stdcall: pops si) ; call eax ; ret N
      * N: the stdcall argument bytes of the real function (src/stub_args.inc, from Wine's specs);
      * unknown functions (cdecl, ordinals) return without popping */
     uint16_t pop = stub_arg_bytes(dll, func);
-    p[0] = 0x68; memcpy(p + 1, &si, 4);
-    p[5] = 0xB8; memcpy(p + 6, &target, 4);
-    p[10] = 0xFF; p[11] = 0xD0;
-    if (pop) { p[12] = 0xC2; memcpy(p + 13, &pop, 2); }
-    else p[12] = 0xC3;
+    w[0] = 0x68; memcpy(w + 1, &si, 4);
+    w[5] = 0xB8; memcpy(w + 6, &target, 4);
+    w[10] = 0xFF; w[11] = 0xD0;
+    if (pop) { w[12] = 0xC2; memcpy(w + 13, &pop, 2); }
+    else w[12] = 0xC3;
 #endif
-    pthread_mutex_unlock(&tt_loader_lock);
+    if (!no_memfd) munmap(wpage, page);
+    else if (mprotect(p, page, PROT_READ | PROT_EXEC)) { munmap(p, page); free(si); return NULL; }
     return p;
 }
 
@@ -2310,6 +2356,7 @@ static bool import_dir_ok(const tt_module *m, const IMAGE_DATA_DIRECTORY *id)
 }
 static bool resolve_imports(tt_module *m, DWORD *err)
 {
+    DWORD *const err_out = err;   /* (the loop shadows err) */
     const IMAGE_DATA_DIRECTORY *id = pe_dir(m->base, DIR_IMPORT);
     if (!id->Size) return true;
     if (!import_dir_ok(m, id)) {
@@ -2356,6 +2403,7 @@ static bool resolve_imports(tt_module *m, DWORD *err)
                 TT_TRACE("%s: import %s!%s unresolved, stubbing\n", m->name, dll, fname);
                 if (tt_list_imports) printf("%s!%s\t%s\tunresolved\n", dll, fname, m->name);
                 fn = make_stub(dll, fname);
+                if (!fn) { if (err_out) *err_out = 8 /* ERROR_NOT_ENOUGH_MEMORY */; return false; }   /* (no memory for the stub: the load fails, never a 0 in the IAT; review 141 L5) */
             }
             *iat = (PE_ULONG_PTR)(uintptr_t)fn;
         }
