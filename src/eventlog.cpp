@@ -147,8 +147,19 @@ bool header_ok(const ELFHDR &h, uint64_t size)
  * aside as <log>.evt.corrupt (for whoever wants to look at it) and starts a new log. */
 struct LogFile {
     int fd = -1; ELFHDR h = {}; DWORD err = 0;
-    bool open(const std::string &log, bool exclusive, bool writer)
+    std::string log;
+    /* (under LOCK_EX) the file as <log>.evt.corrupt; rename moves a symlink itself */
+    bool set_aside()
     {
+        std::string path = path_of(log);
+        TT_TRACE("event log %s: the file is damaged; kept as %s.corrupt, a new log starts\n", log.c_str(), path.c_str());
+        bool ok = !rename(path.c_str(), (path + ".corrupt").c_str());
+        close();
+        return ok;
+    }
+    bool open(const std::string &name, bool exclusive, bool writer)
+    {
+        log = name;
         std::string path = path_of(log);
         for (int tries = 0; tries < 8; tries++) {
             fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
@@ -162,12 +173,16 @@ struct LogFile {
                 if (!pwrite_all(fd, &h, sizeof h, 0) || !pwrite_all(fd, &e, sizeof e, 48)) { close(); err = ERROR_ACCESS_DENIED; return false; }
             } else if (!pread_all(fd, &h, sizeof h, 0) || !header_ok(h, (uint64_t)st.st_size)) {
                 if (!writer) { close(); err = ERROR_EVENTLOG_FILE_CORRUPT_; return false; }
-                TT_TRACE("event log %s: the file is damaged; kept as %s.corrupt, a new log starts\n", log.c_str(), path.c_str());
-                if (rename(path.c_str(), (path + ".corrupt").c_str())) { close(); err = ERROR_EVENTLOG_FILE_CORRUPT_; return false; }
-                close();
+                if (!set_aside()) { err = ERROR_EVENTLOG_FILE_CORRUPT_; return false; }
                 continue;
             }
-            if (!exclusive) flock(fd, LOCK_SH);   /* (downgraded once the header is known to be there) */
+            if (!exclusive) {
+                /* downgraded once the header is known to be there. That is not atomic: a writer may have
+                 * appended, cleared or put the file aside meanwhile, so the header is read again */
+                while (flock(fd, LOCK_SH) < 0 && errno == EINTR) {}
+                if (fstat(fd, &st) || stat(path.c_str(), &ps) || st.st_ino != ps.st_ino) { close(); continue; }
+                if (!pread_all(fd, &h, sizeof h, 0) || !header_ok(h, (uint64_t)st.st_size)) { close(); err = ERROR_EVENTLOG_FILE_CORRUPT_; return false; }
+            }
             return true;
         }
         err = ERROR_ACCESS_DENIED;
@@ -217,10 +232,16 @@ struct LogFile {
     /* a record at the end. A log at its size limit loses its oldest records, as far as its retention allows
      * (0 overwrite as needed, 0xFFFFFFFF never, else only records older than that many seconds); the space
      * they leave at the front is reclaimed (the rest moved down) once it is a quarter of the limit. The new
-     * header is written last: until then the log is what it was. */
+     * header is written last. A crash while records move down leaves the header on the old, overwritten
+     * oldest record: a writer finds its oldest record bad (ERROR_EVENTLOG_FILE_CORRUPT) and the caller puts the
+     * file aside as for a bad header, so the log never stays stuck. */
     DWORD append(std::vector<uint8_t> &rec, DWORD max, DWORD retention)
     {
         ELFHDR n = h;
+        DWORD len0, tail0;   /* the oldest record, both its lengths */
+        if (n.OldestRecordNumber != n.CurrentRecordNumber &&
+            (!head_at(n.StartOffset, n.OldestRecordNumber, &len0) || !pread_all(fd, &tail0, 4, n.StartOffset + len0 - 4) || tail0 != len0))
+            return ERROR_EVENTLOG_FILE_CORRUPT_;
         DWORD need = (DWORD)rec.size();
         if ((uint64_t)need + sizeof(ELFHDR) + sizeof(ELFEOF) > max) return ERROR_LOG_FILE_FULL_;
         uint32_t now = (uint32_t)time(NULL);
@@ -371,8 +392,8 @@ BOOL report(HANDLE h, WORD type, WORD cat, DWORD id, const void *sid, const std:
         sidlen = 8 + 4u * s[1];
     }
     /* Windows' limits: 31,839 characters a string; here also a record of at most 256 KiB (a bigger one could
-     * not be read back) */
-    uint64_t total = sizeof(EVREC) + sidlen + (uint64_t)dlen + 512;
+     * not be read back): a lower bound first (nothing huge is built), the record's real size below */
+    uint64_t total = sizeof(EVREC) + sidlen + (uint64_t)dlen + (e->source.size() + 1) * 2;
     for (auto &s : strs) { if (s.size() > 31839) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } total += (s.size() + 1) * 2; }
     if (dlen > MAX_RECORD || total > MAX_RECORD) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     switch (type) {   /* any other type is recorded as EVENTLOG_SUCCESS (Vista and later) */
@@ -386,9 +407,15 @@ BOOL report(HANDLE h, WORD type, WORD cat, DWORD id, const void *sid, const std:
     r.TimeGenerated = r.TimeWritten = (DWORD)time(NULL);
     r.EventID = id; r.EventType = type; r.EventCategory = cat;
     std::vector<uint8_t> rec = build(false, r, e->source.c_str(), (const char16_t *)comp, (const uint8_t *)sid, sidlen, strs, (const uint8_t *)data, dlen);
+    if (rec.size() > MAX_RECORD) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     LogFile f;
     if (!f.open(e->log, true, true)) { tt_set_last_error(f.err); return FALSE; }
-    if (DWORD err = f.append(rec, e->max, e->retention)) { tt_set_last_error(err); return FALSE; }
+    DWORD err = f.append(rec, e->max, e->retention);
+    if (err == ERROR_EVENTLOG_FILE_CORRUPT_) {   /* (its oldest record is bad: put aside, a new log) */
+        if (f.set_aside() && f.open(e->log, true, true)) err = f.append(rec, e->max, e->retention);
+        else err = f.err ? f.err : (DWORD)ERROR_EVENTLOG_FILE_CORRUPT_;
+    }
+    if (err) { tt_set_last_error(err); return FALSE; }
     if (tt_debug) { tt::U8 s((const WCHAR *)e->source.c_str()); tt_log("event log %s: %s, type %u, id %#x, %u strings\n", e->log.c_str(), s.c_str(), type, id, (unsigned)strs.size()); }
     return TRUE;
 }

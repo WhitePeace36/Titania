@@ -359,6 +359,31 @@ static void test_corrupt(void)
     CHECK(!GetNumberOfEventLogRecords(h, &n) && GetLastError() == ERROR_EVENTLOG_FILE_CORRUPT);
     CHECK(ClearEventLogA(h, NULL));   /* (a writer: set aside again, then cleared) */
     CHECK(GetNumberOfEventLogRecords(h, &n) && n == 0);
+    /* an overwritten oldest record (a crash while the front was being reclaimed) under a good header (bug:
+     * reads failed and, once the log was full, every ReportEvent failed for good): a writer puts it aside */
+    DeleteFileA(aside);
+    CHECK(ReportEventA(h, EVENTLOG_INFORMATION_TYPE, 0, 4, NULL, 1, 8, one, data));
+    CHECK(ReportEventA(h, EVENTLOG_INFORMATION_TYPE, 0, 5, NULL, 1, 8, one, data));
+    size = file_bytes(path, f, sizeof f);
+    start = *(DWORD *)(f + 16);
+    DWORD junk = 0x0BADF00D;
+    put_bytes(path, start + 8, &junk, 4);   /* the oldest record's number */
+    SetLastError(0xdeadbeef);
+    CHECK(GetOldestEventLogRecord(h, &n) && !read_one(h, EVENTLOG_SEEK_READ | EVENTLOG_FORWARDS_READ, n, FALSE) && GetLastError() == ERROR_EVENTLOG_FILE_CORRUPT);
+    CHECK(ReportEventA(h, EVENTLOG_INFORMATION_TYPE, 0, 6, NULL, 0, 0, NULL, NULL));
+    CHECK(file_bytes(aside, f, sizeof f) == size);
+    CHECK(GetNumberOfEventLogRecords(h, &n) && n == 1);
+    e = read_one(h, EVENTLOG_SEEK_READ | EVENTLOG_FORWARDS_READ, 1, FALSE);
+    CHECK(e && e->EventID == 6);
+    /* the same with a bad closing length of the oldest record */
+    CHECK(ReportEventA(h, EVENTLOG_INFORMATION_TYPE, 0, 7, NULL, 0, 0, NULL, NULL));
+    DeleteFileA(aside);
+    start = 48; file_bytes(path, f, sizeof f);
+    DWORD l0 = *(DWORD *)(f + start), wrongl = l0 + 8;
+    put_bytes(path, start + l0 - 4, &wrongl, 4);
+    CHECK(ReportEventA(h, EVENTLOG_INFORMATION_TYPE, 0, 8, NULL, 0, 0, NULL, NULL));
+    CHECK(file_bytes(aside, f, sizeof f) > 48);
+    CHECK(GetNumberOfEventLogRecords(h, &n) && n == 1);
     CloseEventLog(h);
     DeleteFileA(aside);
 }
@@ -420,6 +445,57 @@ static void test_limits(void)
     SetLastError(0xdeadbeef);
     CHECK(!ReportEventA(h, EVENTLOG_INFORMATION_TYPE, 0, 1, NULL, 0, sizeof huge, NULL, huge) && GetLastError() == ERROR_INVALID_PARAMETER);
     DeregisterEventSource(h);
+    /* the record's real size counts (bug: the source and computer names were guessed at 512 bytes, so a long
+     * source name wrote a record over 256 KiB that could not be read back) */
+    static WCHAR src[120001];
+    for (int i = 0; i < 120000; i++) src[i] = L'S';
+    longs[20000] = 0;
+    h = RegisterEventSourceW(NULL, src);
+    CHECK(h != NULL);
+    SetLastError(0xdeadbeef);
+    CHECK(!ReportEventW(h, EVENTLOG_INFORMATION_TYPE, 0, 1, NULL, 1, 0, ls, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    DeregisterEventSource(h);
+    src[40000] = 0;   /* 80 KB of name and 40 KB of string fit */
+    h = RegisterEventSourceW(NULL, src);
+    CHECK(h && ReportEventW(h, EVENTLOG_INFORMATION_TYPE, 0, 1, NULL, 1, 0, ls, NULL));
+    DeregisterEventSource(h);
+}
+
+/* readers while a writer overwrites and reclaims a small log (bug: a reader downgraded its lock to shared and
+ * used the header it had read before, which a writer could change in between: spurious
+ * ERROR_EVENTLOG_FILE_CORRUPT) */
+static volatile LONG race_done;
+static DWORD WINAPI race_writer(void *p)
+{
+    HANDLE h = OpenEventLogA(NULL, "TTSmall");
+    static BYTE data[1000];
+    DWORD bad = 0;
+    for (int i = 0; i < 600 && !bad; i++) if (!ReportEventA(h, EVENTLOG_INFORMATION_TYPE, 0, 7000 + i, NULL, 0, sizeof data, NULL, data)) bad = GetLastError();
+    CloseEventLog(h);
+    InterlockedExchange(&race_done, 1);
+    return bad;
+}
+static void test_reader_race(void)
+{
+    HANDLE h = OpenEventLogA(NULL, "TTSmall");
+    CHECK(ClearEventLogA(h, NULL));
+    race_done = 0;
+    HANDLE t = CreateThread(NULL, 0, race_writer, NULL, 0, NULL);
+    DWORD corrupt = 0, reads = 0, n;
+    static BYTE buf[0x4000];
+    while (!race_done) {
+        DWORD rd, need;
+        if (!GetNumberOfEventLogRecords(h, &n) && GetLastError() == ERROR_EVENTLOG_FILE_CORRUPT) corrupt++;
+        if (!ReadEventLogA(h, EVENTLOG_SEQUENTIAL_READ | EVENTLOG_BACKWARDS_READ, 0, buf, sizeof buf, &rd, &need) && GetLastError() == ERROR_EVENTLOG_FILE_CORRUPT) corrupt++;
+        CloseEventLog(h);   /* (a new position every time) */
+        h = OpenEventLogA(NULL, "TTSmall");
+        reads++;
+    }
+    WaitForSingleObject(t, 30000);
+    DWORD c = 9; GetExitCodeThread(t, &c); CloseHandle(t);
+    CHECK(c == 0);
+    CHECK(corrupt == 0 && reads > 0);
+    CloseEventLog(h);
 }
 
 static int child(DWORD base)
@@ -444,6 +520,7 @@ int main(int argc, char **argv)
     test_concurrent();
     test_corrupt();
     test_limits();
+    test_reader_race();
     if (fails) { printf("EVENTLOG FAILED (%d)\n", fails); return 1; }
     printf("EVENTLOG OK\n");
     return 0;
