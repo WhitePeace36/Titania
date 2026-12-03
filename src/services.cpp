@@ -50,6 +50,7 @@ enum { SVC_STOPPED = 1, SVC_START_PENDING, SVC_STOP_PENDING, SVC_RUNNING, SVC_CO
 template <class F> static F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
 template <class F> static F adv(const char *n) { return (F)tt_builtin_lookup("advapi32", n); }
 
+uint64_t tt_proc_start(pid_t pid);   /* hbroker.cpp: /proc/<pid>/stat's start time, 0: gone */
 namespace {
 std::string w8(const WCHAR *w, int n = -1) { if (!w) return ""; char *s = tt_w2u(w, n); std::string r = s ? s : ""; free(s); return r; }
 /* the A functions: their strings are in the ANSI code page, Titania keeps UTF-8 */
@@ -89,7 +90,7 @@ int find_builtin(const std::string &n) { for (int i = 0; i < NBUILTIN; i++) if (
 /* ---- installed services ---- */
 struct config { std::string name, display, binary, group, deps, account, description, sd /* hex, self-relative */, privileges /* ';'-separated */;
                 DWORD type = 0x10, start = 3, error = 1, delayed = 0, preshutdown = 180000, failflag = 0, sidtype = 0, prot = 0; };
-struct status { DWORD type = 0x10, state = SVC_STOPPED, controls = 0, exit = 0, specific = 0, checkpoint = 0, wait = 0, pid = 0; int connected = 0; };
+struct status { DWORD type = 0x10, state = SVC_STOPPED, controls = 0, exit = 0, specific = 0, checkpoint = 0, wait = 0, pid = 0; int connected = 0; uint64_t start = 0; bool has_start = false; };
 
 std::string dir(void) { std::string d = std::string(tt_prefix) + "/services"; mkdir(d.c_str(), 0755); return d; }
 std::string conf_path(const std::string &n) { return dir() + "/" + lower(n) + ".conf"; }
@@ -136,19 +137,32 @@ void save_config(const config &c)
                     "\nsidtype=" + std::to_string(c.sidtype) + "\nprot=" + std::to_string(c.prot) + "\nprivileges=" + escape(c.privileges) + "\n";
     write_atomic(conf_path(c.name), s);
 }
-bool alive(DWORD pid) { return pid && (kill((pid_t)pid, 0) == 0 || errno == EPERM); }
+/* the service process still runs: the PID with the start time the state file recorded (bug: kill(pid, 0) alone took
+ * another process that got the PID, in a new PID namespace or after a reboot, for the service, and the stale state
+ * blocked StartService). A state file without a start time (an older Titania) has only the PID. Same PID namespace
+ * only: a reader in another one sees the writer's PID as someone else's (or none), so a running service reads as
+ * stopped there. */
+bool alive(const status &s)
+{
+    if (!s.pid) return false;
+    if (s.has_start) return s.start && tt_proc_start((pid_t)s.pid) == s.start;
+    return kill((pid_t)s.pid, 0) == 0 || errno == EPERM;
+}
 status read_status(const std::string &name)
 {
     status s;
     FILE *f = fopen(state_path(name).c_str(), "r");
     if (f) {
         unsigned v[9] = { 0x10, SVC_STOPPED, 0, 0, 0, 0, 0, 0, 0 };
-        if (fscanf(f, "%u %u %u %u %u %u %u %u %u", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8]) >= 8) {
+        unsigned long long start = 0;
+        int got = fscanf(f, "%u %u %u %u %u %u %u %u %u %llu", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8], &start);
+        if (got >= 8) {
             s.type = v[0]; s.state = v[1]; s.controls = v[2]; s.exit = v[3]; s.specific = v[4]; s.checkpoint = v[5]; s.wait = v[6]; s.pid = v[7]; s.connected = (int)v[8];
+            s.start = start; s.has_start = got >= 10;
         }
         fclose(f);
     }
-    if (s.state != SVC_STOPPED && !alive(s.pid)) {   /* the process is gone */
+    if (s.state != SVC_STOPPED && !alive(s)) {   /* the process is gone */
         if (s.state != SVC_STOP_PENDING && !s.exit) s.exit = 1067;   /* ERROR_PROCESS_ABORTED */
         s.state = SVC_STOPPED; s.controls = 0; s.pid = 0; s.connected = 0;
     }
@@ -156,8 +170,10 @@ status read_status(const std::string &name)
 }
 void write_status(const std::string &name, const status &s)
 {
-    char b[160];
-    snprintf(b, sizeof b, "%u %u %u %u %u %u %u %u %d\n", s.type, s.state, s.controls, s.exit, s.specific, s.checkpoint, s.wait, s.pid, s.connected);
+    char b[192];
+    uint64_t start = s.pid ? tt_proc_start((pid_t)s.pid) : 0;   /* 0: it has already ended */
+    snprintf(b, sizeof b, "%u %u %u %u %u %u %u %u %d %llu\n", s.type, s.state, s.controls, s.exit, s.specific, s.checkpoint, s.wait, s.pid, s.connected,
+             (unsigned long long)start);
     write_atomic(state_path(name), b);
 }
 /* control channel: abstract Unix socket, named after the prefix and the service */

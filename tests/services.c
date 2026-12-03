@@ -199,6 +199,18 @@ int main(int argc, char **argv)
     CHECK(ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc));
     test_enum_config(svc);
     SERVICE_STATUS st;
+    /* a state file left by a service whose PID now belongs to another process (a PID namespace, a reboot) is stale:
+     * the service is stopped and starts (bug: kill(pid, 0) took the reused PID for the service, so StartService said
+     * ERROR_SERVICE_ALREADY_RUNNING forever). The PID here is this process', with another start time. */
+    char sp_path[MAX_PATH + 64];
+    const char *pfx = getenv("TITANIA_PREFIX");
+    if (pfx && *pfx == '/' && strlen(pfx) < MAX_PATH) {
+        snprintf(sp_path, sizeof sp_path, "Z:%s/services/titaniatestsvc.state", pfx);
+        FILE *sf = fopen(sp_path, "w");
+        CHECK(sf != NULL);
+        if (sf) { fprintf(sf, "16 4 1 0 0 0 0 %lu 1 12345\n", GetCurrentProcessId()); fclose(sf); }
+        CHECK(QueryServiceStatus(svc, &st) && st.dwCurrentState == SERVICE_STOPPED);
+    } else printf("note: no TITANIA_PREFIX, the stale state file is not checked\n");
     CHECK(QueryServiceStatus(svc, &st) && st.dwCurrentState == SERVICE_STOPPED);
     CHECK(!ControlService(svc, SERVICE_CONTROL_STOP, &st) && GetLastError() == ERROR_SERVICE_NOT_ACTIVE);
 
