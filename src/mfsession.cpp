@@ -931,10 +931,18 @@ struct Branch {
     std::deque<IMFSample_ *> queued;   /* source samples not yet consumed */
     int sink_requests = 0, source_pending = 0;
     bool source_eos = false, marker_sent = false, done = false;
+    /* seeks sent to the source whose MEStreamSeeked (or MEStreamStarted) is still to come on the stream's
+     * queue: samples and end-of-stream before it belong to the old position. The source's queue (that
+     * completes the Start) is separate, so they can arrive after the session restarted the branch. */
+    int await_start = 0;
+    std::deque<IMFSample_ *> early;   /* the new position's samples that came before the Start completed */
+    bool early_eos = false;
     void reset()
     {
         for (auto *s : queued) s->Release();
-        queued.clear();
+        for (auto *s : early) s->Release();
+        queued.clear(); early.clear();
+        early_eos = false;
         source_pending = 0;
         source_eos = marker_sent = done = false;
         for (size_t i = 0; i < drained.size(); i++) drained[i] = false;
@@ -1239,11 +1247,20 @@ public:
         case MESourceStarted: case MESourceSeeked: case MESourcePaused: case MESourceStopped:
             if (pending_ != P_NONE && --pending_count_ <= 0) complete_pending(status);
             break;
+        case MEStreamStarted: case MEStreamSeeked:
+            for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.stream) == l->gen && b.await_start) b.await_start--;
+            break;
+        case MEStreamStopped:   /* everything before it on the queue is gone: a start event a source skipped is owed no more */
+            for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.stream) == l->gen) b.await_start = 0;
+            break;
         case MEMediaSample: {
             Branch *b = nullptr;
             for (auto &x : branches_) if (static_cast<IMFMediaEventGenerator_ *>(x.stream) == l->gen) b = &x;
             IMFSample_ *s = nullptr;
             if (v.vt == VT_UNKNOWN && v.punkVal) ((tt::IUnknown *)v.punkVal)->QueryInterface(IID_IMFSample, (void **)&s);
+            /* from before the seek, or from before a Stop (stopped, no start yet: every sample is old) */
+            if (b && (b->await_start || (state_ == STOPPED && pending_ != P_START))) { if (s) s->Release(); break; }
+            if (b && s && pending_ == P_START) { b->early.push_back(s); break; }   /* the branch restarts first */
             if (b && s) {
                 if (b->source_pending) b->source_pending--;
                 b->queued.push_back(s);
@@ -1252,7 +1269,9 @@ public:
             break;
         }
         case MEEndOfStream: {
-            for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.stream) == l->gen) { b.source_eos = true; b.source_pending = 0; pump(b); }
+            if (state_ == STOPPED && pending_ != P_START) break;   /* from before a Stop */
+            for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.stream) == l->gen && !b.await_start && pending_ == P_START) b.early_eos = true;
+            for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.stream) == l->gen && !b.await_start && pending_ != P_START) { b.source_eos = true; b.source_pending = 0; pump(b); }
             break;
         }
         case MEStreamSinkRequestSample: {
@@ -1305,12 +1324,18 @@ public:
         Pending p = pending_;
         pending_ = P_NONE;
         if (p == P_START) {
-            if (seek_) {
-                for (auto &b : branches_) {
+            for (auto &b : branches_) {
+                std::deque<IMFSample_ *> early;
+                early.swap(b.early);
+                bool eos = b.early_eos;
+                b.early_eos = false;
+                if (seek_) {
                     for (auto *t : b.transforms) t->ProcessMessage(0 /* COMMAND_FLUSH */, 0);
                     b.sink->Flush();
                     b.reset();
                 }
+                for (auto *x : early) { b.queued.push_back(x); if (b.source_pending) b.source_pending--; }
+                if (eos) { b.source_eos = true; b.source_pending = 0; }
             }
             if (first_start_) {
                 for (auto &b : branches_) for (auto *t : b.transforms) t->ProcessMessage(0x10000003 /* NOTIFY_START_OF_STREAM */, 0);
@@ -1408,6 +1433,8 @@ public:
                 HRESULT hr = pd ? s->Start(pd, nullptr, &c.pos) : MF_E_TOPO_MISSING_PRESENTATION_DESCRIPTOR;
                 if (pd) pd->Release();
                 if (hr < 0) { pending_ = P_NONE; session_event(MESessionStarted, hr); return; }
+                /* a seek, or a restart after Stop, can leave old samples queued (events wait for lock_, held here) */
+                for (auto &b : branches_) if (b.source == s && (seek_ || (state_ == STOPPED && b.stream))) b.await_start++;
             }
             break;
         }

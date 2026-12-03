@@ -1402,6 +1402,40 @@ static void test_session_control(void)
     CHECK(IMFMediaSession_Start(s, &GUID_NULL, &pv) == S_OK && wait_event((IMFMediaEventGenerator *)s, MESessionStarted, 5000, NULL) == S_OK);
     Sleep(250);
     CHECK(gv.samples >= 1 && gv.first_time == 10000000);
+    /* regression: two seeks back to back. Samples and end-of-stream of the first one's position, still on the
+     * stream's queue, reached the branch after the second Start restarted it: frames of the old position, or
+     * a branch that had ended for good and delivered nothing more */
+    for (int k = 0; k < 10; k++) {
+        int ns;
+        LONGLONG last;
+        pv.vt = VT_I8; pv.hVal.QuadPart = 18000000;
+        CHECK(IMFMediaSession_Start(s, &GUID_NULL, &pv) == S_OK);
+        pv.hVal.QuadPart = 2000000;
+        CHECK(IMFMediaSession_Start(s, &GUID_NULL, &pv) == S_OK);
+        CHECK(wait_event((IMFMediaEventGenerator *)s, MESessionStarted, 5000, NULL) == S_OK);
+        CHECK(wait_event((IMFMediaEventGenerator *)s, MESessionStarted, 5000, NULL) == S_OK);
+        EnterCriticalSection(&gv.cs); gv.samples = 0; gv.last_time = 0; LeaveCriticalSection(&gv.cs);
+        Sleep(400);
+        EnterCriticalSection(&gv.cs); ns = gv.samples; last = gv.last_time; LeaveCriticalSection(&gv.cs);
+        if (ns < 2 || last < 2000000 || last >= 15000000) { printf("FAIL: seeks back to back (%d): %d samples, last %lld\n", k, ns, (long long)last); fails++; break; }
+    }
+    /* the same for Stop, then Start at a position: the stopped position's samples must not come first */
+    for (int k = 0; k < 10; k++) {
+        int ns;
+        LONGLONG last;
+        pv.vt = VT_I8; pv.hVal.QuadPart = 18000000;
+        CHECK(IMFMediaSession_Start(s, &GUID_NULL, &pv) == S_OK);
+        CHECK(IMFMediaSession_Stop(s) == S_OK);
+        pv.hVal.QuadPart = 2000000;
+        CHECK(IMFMediaSession_Start(s, &GUID_NULL, &pv) == S_OK);
+        CHECK(wait_event((IMFMediaEventGenerator *)s, MESessionStarted, 5000, NULL) == S_OK);
+        CHECK(wait_event((IMFMediaEventGenerator *)s, MESessionStopped, 5000, NULL) == S_OK);
+        CHECK(wait_event((IMFMediaEventGenerator *)s, MESessionStarted, 5000, NULL) == S_OK);
+        EnterCriticalSection(&gv.cs); gv.samples = 0; gv.last_time = 0; LeaveCriticalSection(&gv.cs);
+        Sleep(400);
+        EnterCriticalSection(&gv.cs); ns = gv.samples; last = gv.last_time; LeaveCriticalSection(&gv.cs);
+        if (ns < 2 || last < 2000000 || last >= 15000000) { printf("FAIL: Stop, then Start at a position (%d): %d samples, last %lld\n", k, ns, (long long)last); fails++; break; }
+    }
     /* stop, then play again from the start */
     CHECK(IMFMediaSession_Stop(s) == S_OK && wait_event((IMFMediaEventGenerator *)s, MESessionStopped, 5000, NULL) == S_OK);
     CHECK(gv.stops >= 1);
