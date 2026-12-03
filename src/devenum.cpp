@@ -15,7 +15,8 @@
  *
  *   USB\VID_v&PID_p\6&..                    an XInput pad without a hidraw node (xpad, a virtual pad), class
  *                                              XnaComposite, interface {ec87f1e3-...} (XUSB, src/xusb.cpp)
- *   <bus node of a HID pad>\HID\VID_v&PID_p&IG_00\9&..   the XUSB side of an XInput pad that is a HID device too
+ *   <bus node of a HID pad>\<its HID prefix>&IG_00\9&..  the XUSB side of an XInput pad that is a HID device too
+ *                                              (HID\VID_v&PID_p[&MI_ii]&IG_00; Bluetooth: HID\{00001124-...}_VID&0002v_PID&p&IG_00)
  *                                              (as xinputhid makes it on Windows), in the HID device's container:
  *                                              GameInput then takes the pad through XUSB only (one Gamepad with
  *                                              XInput's mapping). Not for Sony and Nintendo pads (no XInput driver)
@@ -195,11 +196,12 @@ void sync_nodes()
     tt::ScopedLock l(nodes_lock);
     if (nodes.empty()) nodes.push_back({ "HTREE\\ROOT\\0", -1, K_ROOT, -1, -1, true, true, nullptr, nullptr, nullptr });
     for (size_t i = 1; i < nodes.size(); i++) nodes[i].present = false;
+    std::vector<std::string> prefixes((size_t)(n > 0 ? n : 0));   /* each HID device's HID\... hardware ID part */
     for (int di = 0; di < n; di++) {
         tt_hid_dev *d = tt_hid_get(di);
         if (!d || !d->present) continue;
         int parent;
-        std::string hid_prefix;
+        std::string &hid_prefix = prefixes[(size_t)di];
         if (d->bus == 3) {
             std::string inst = serial_ok(d->serial) ? d->serial : fmt("6&%08X&0&1", d->usb_hash);
             int usb = add_node_locked(fmt("USB\\VID_%04X&PID_%04X\\%s", d->vid, d->pid, inst.c_str()), 0, K_USBDEV, di, -1);
@@ -233,7 +235,8 @@ void sync_nodes()
             int parent = 0;
             for (size_t i = 1; i < nodes.size(); i++)
                 if (nodes[i].present && nodes[i].dev == di && (nodes[i].kind == K_USBDEV || nodes[i].kind == K_USBIF || nodes[i].kind == K_BT || nodes[i].kind == K_BUS)) parent = (int)i;
-            ni = add_node_locked(fmt("HID\\VID_%04X&PID_%04X%s&IG_00\\9&%08X&0&0000", d->vid, d->pid, mi(d).c_str(), d->hash), parent, K_XUSB, (int)j.id, di);
+            /* the HID device's own prefix: a Bluetooth pad's is HID\{00001124-...}_VID&0002vvvv_PID&pppp (bug: HID\VID_v&PID_p) */
+            ni = add_node_locked(fmt("%s&IG_00\\9&%08X&0&0000", prefixes[(size_t)di].c_str(), d->hash), parent, K_XUSB, (int)j.id, di);
         } else {
             /* the USB device above the input device, else the input device itself (virtual pads), else the node */
             std::string pos = j.syspath;
@@ -968,7 +971,10 @@ static CONFIGRET locate(DWORD *dn, const std::string &id, DWORD flags)
 }
 static WINAPI CONFIGRET tt_CM_Locate_DevNodeW(DWORD *dn, const WCHAR *id, ULONG f) { return locate(dn, w2s(id), f); }
 static WINAPI CONFIGRET tt_CM_Locate_DevNodeA(DWORD *dn, const char *id, ULONG f) { return locate(dn, id ? id : "", f); }
-static WINAPI CONFIGRET tt_CM_Locate_DevNode_ExW(DWORD *dn, const WCHAR *id, ULONG f, HANDLE m) { (void)m; return locate(dn, w2s(id), f); }
+/* hMachine of the _Ex functions: only NULL, the local machine (CM_Connect_Machine gives NULL for it). Windows 8 removed
+ * remote access, so another value is refused (bug: it was ignored and the local tree answered) */
+#define CM_LOCAL_ONLY(m) do { if (m) return CR_ACCESS_DENIED; } while (0)
+static WINAPI CONFIGRET tt_CM_Locate_DevNode_ExW(DWORD *dn, const WCHAR *id, ULONG f, HANDLE m) { CM_LOCAL_ONLY(m); return locate(dn, w2s(id), f); }
 static WINAPI CONFIGRET tt_CM_Get_Parent(DWORD *out, DWORD dn, ULONG flags)
 {
     if (!out) return CR_INVALID_POINTER;
@@ -996,9 +1002,9 @@ static CONFIGRET related(DWORD *out, DWORD dn, ULONG flags, bool child)
 }
 static WINAPI CONFIGRET tt_CM_Get_Child(DWORD *out, DWORD dn, ULONG f) { return related(out, dn, f, true); }
 static WINAPI CONFIGRET tt_CM_Get_Sibling(DWORD *out, DWORD dn, ULONG f) { return related(out, dn, f, false); }
-static WINAPI CONFIGRET tt_CM_Get_Parent_Ex(DWORD *out, DWORD dn, ULONG f, HANDLE m) { (void)m; return tt_CM_Get_Parent(out, dn, f); }
-static WINAPI CONFIGRET tt_CM_Get_Child_Ex(DWORD *out, DWORD dn, ULONG f, HANDLE m) { (void)m; return related(out, dn, f, true); }
-static WINAPI CONFIGRET tt_CM_Get_Sibling_Ex(DWORD *out, DWORD dn, ULONG f, HANDLE m) { (void)m; return related(out, dn, f, false); }
+static WINAPI CONFIGRET tt_CM_Get_Parent_Ex(DWORD *out, DWORD dn, ULONG f, HANDLE m) { CM_LOCAL_ONLY(m); return tt_CM_Get_Parent(out, dn, f); }
+static WINAPI CONFIGRET tt_CM_Get_Child_Ex(DWORD *out, DWORD dn, ULONG f, HANDLE m) { CM_LOCAL_ONLY(m); return related(out, dn, f, true); }
+static WINAPI CONFIGRET tt_CM_Get_Sibling_Ex(DWORD *out, DWORD dn, ULONG f, HANDLE m) { CM_LOCAL_ONLY(m); return related(out, dn, f, false); }
 static CONFIGRET device_id(DWORD dn, void *buf, ULONG len, ULONG flags, bool wide)
 {
     if (!buf) return CR_INVALID_POINTER;
@@ -1014,7 +1020,7 @@ static CONFIGRET device_id(DWORD dn, void *buf, ULONG len, ULONG flags, bool wid
 }
 static WINAPI CONFIGRET tt_CM_Get_Device_IDW(DWORD dn, WCHAR *b, ULONG n, ULONG f) { return device_id(dn, b, n, f, true); }
 static WINAPI CONFIGRET tt_CM_Get_Device_IDA(DWORD dn, char *b, ULONG n, ULONG f) { return device_id(dn, b, n, f, false); }
-static WINAPI CONFIGRET tt_CM_Get_Device_ID_ExW(DWORD dn, WCHAR *b, ULONG n, ULONG f, HANDLE m) { (void)m; return device_id(dn, b, n, f, true); }
+static WINAPI CONFIGRET tt_CM_Get_Device_ID_ExW(DWORD dn, WCHAR *b, ULONG n, ULONG f, HANDLE m) { CM_LOCAL_ONLY(m); return device_id(dn, b, n, f, true); }
 static WINAPI CONFIGRET tt_CM_Get_Device_ID_Size(ULONG *len, DWORD dn, ULONG flags)
 {
     if (!len) return CR_INVALID_POINTER;
@@ -1025,7 +1031,7 @@ static WINAPI CONFIGRET tt_CM_Get_Device_ID_Size(ULONG *len, DWORD dn, ULONG fla
     *len = (ULONG)node_copy(ni).id.size();
     return CR_SUCCESS;
 }
-static WINAPI CONFIGRET tt_CM_Get_Device_ID_Size_Ex(ULONG *len, DWORD dn, ULONG f, HANDLE m) { (void)m; return tt_CM_Get_Device_ID_Size(len, dn, f); }
+static WINAPI CONFIGRET tt_CM_Get_Device_ID_Size_Ex(ULONG *len, DWORD dn, ULONG f, HANDLE m) { CM_LOCAL_ONLY(m); return tt_CM_Get_Device_ID_Size(len, dn, f); }
 /* device ID lists: all present devices, or (CM_GETIDLIST_FILTER_ENUMERATOR) those of one enumerator */
 static std::string id_list(const std::string &filter, ULONG flags)
 {
@@ -1082,7 +1088,7 @@ static WINAPI CONFIGRET tt_CM_Get_DevNode_PropertyW(DWORD dn, const DEVPROPKEY *
     Prop p;
     return cr_prop(node_prop(ni, *key, p), p, type, buf, size);
 }
-static WINAPI CONFIGRET tt_CM_Get_DevNode_Property_ExW(DWORD dn, const DEVPROPKEY *k, DEVPROPTYPE *t, BYTE *b, ULONG *s, ULONG f, HANDLE m) { (void)m; return tt_CM_Get_DevNode_PropertyW(dn, k, t, b, s, f); }
+static WINAPI CONFIGRET tt_CM_Get_DevNode_Property_ExW(DWORD dn, const DEVPROPKEY *k, DEVPROPTYPE *t, BYTE *b, ULONG *s, ULONG f, HANDLE m) { CM_LOCAL_ONLY(m); return tt_CM_Get_DevNode_PropertyW(dn, k, t, b, s, f); }
 static CONFIGRET devnode_registry(DWORD dn, ULONG prop, ULONG *type, void *buf, ULONG *len, ULONG flags, bool wide)
 {
     if (!len) return CR_INVALID_POINTER;
@@ -1205,9 +1211,9 @@ static WINAPI CONFIGRET tt_CM_Get_Class_PropertyW(const GUID *cls, const DEVPROP
 }
 static WINAPI CONFIGRET tt_CM_Open_Class_Key_ExW(const GUID *cls, const WCHAR *name, DWORD access, DWORD disp, HANDLE *key, ULONG flags, HANDLE machine)
 {
-    (void)machine;
     if (!key) return CR_INVALID_POINTER;
     *key = NULL;
+    CM_LOCAL_ONLY(machine);
     if (flags & ~1u) return CR_INVALID_FLAG;
     std::string path = "SYSTEM\\CurrentControlSet\\Control\\Class";
     if (cls) path += "\\" + guid_str(*cls);
@@ -1227,9 +1233,9 @@ static WINAPI CONFIGRET tt_CM_Open_Class_Key_ExW(const GUID *cls, const WCHAR *n
  * Bug: missing; on i386 the import stub then returned without popping its arguments (GameInputRedist.dll jumped to 1). */
 static WINAPI CONFIGRET tt_CM_Open_Device_Interface_Key_ExW(const WCHAR *path, DWORD access, DWORD disp, HANDLE *key, ULONG flags, HANDLE machine)
 {
-    (void)machine;
     if (!path || !key) return CR_INVALID_POINTER;
     *key = NULL;
+    CM_LOCAL_ONLY(machine);
     if (flags) return CR_INVALID_FLAG;
     if (disp > 1) return CR_INVALID_DATA;
     std::string p8 = w2s(path);
@@ -1252,14 +1258,36 @@ static WINAPI CONFIGRET tt_CM_Open_Device_Interface_KeyW(const WCHAR *path, DWOR
 {
     return tt_CM_Open_Device_Interface_Key_ExW(path, access, disp, key, flags, NULL);
 }
-static WINAPI CONFIGRET tt_CM_Open_Device_Interface_KeyA(const char *path, DWORD access, DWORD disp, HANDLE *key, ULONG flags)
+static WINAPI CONFIGRET tt_CM_Open_Device_Interface_Key_ExA(const char *path, DWORD access, DWORD disp, HANDLE *key, ULONG flags, HANDLE machine)
 {
     if (!path) { if (key) *key = NULL; return CR_INVALID_POINTER; }
     WCHAR *w = tt_acp2w(path, -1);
-    CONFIGRET r = tt_CM_Open_Device_Interface_Key_ExW(w, access, disp, key, flags, NULL);
+    CONFIGRET r = tt_CM_Open_Device_Interface_Key_ExW(w, access, disp, key, flags, machine);
     free(w);
     return r;
 }
+static WINAPI CONFIGRET tt_CM_Open_Device_Interface_KeyA(const char *path, DWORD access, DWORD disp, HANDLE *key, ULONG flags)
+{
+    return tt_CM_Open_Device_Interface_Key_ExA(path, access, disp, key, flags, NULL);
+}
+
+/* CM_Connect_Machine: the local machine (NULL, "", its name with or without "\\\\") is the NULL handle every _Ex
+ * function takes; another machine is CR_ACCESS_DENIED (no remote access since Windows 8) */
+static CONFIGRET connect_machine(const std::string &name, HANDLE *m)
+{
+    if (!m) return CR_INVALID_POINTER;
+    *m = NULL;
+    const char *n = name.c_str();
+    if (!strncmp(n, "\\\\", 2)) n += 2;
+    if (!*n) return CR_SUCCESS;
+    WCHAR cw[64]; DWORD cl = 64;
+    typedef BOOL (WINAPI *gcn_t)(WCHAR *, DWORD *);
+    if (((gcn_t)tt_builtin_lookup("kernel32", "GetComputerNameW"))(cw, &cl) && !strcasecmp(n, w2s(cw).c_str())) return CR_SUCCESS;
+    return CR_ACCESS_DENIED;
+}
+static WINAPI CONFIGRET tt_CM_Connect_MachineW(const WCHAR *name, HANDLE *m) { return connect_machine(w2s(name), m); }
+static WINAPI CONFIGRET tt_CM_Connect_MachineA(const char *name, HANDLE *m) { return connect_machine(name ? name : "", m); }
+static WINAPI CONFIGRET tt_CM_Disconnect_Machine(HANDLE m) { CM_LOCAL_ONLY(m); return CR_SUCCESS; }
 
 /* ================================================================== notifications */
 
@@ -1490,6 +1518,7 @@ static WINAPI BOOL tt_UnregisterDeviceNotification(HANDLE h)
     TT_X(CM_Get_Device_Interface_List_SizeW), TT_X(CM_Get_Device_Interface_List_SizeA), TT_X(CM_Get_Device_Interface_ListW), \
     TT_X(CM_Get_Device_Interface_ListA), TT_X(CM_Get_Device_Interface_PropertyW), TT_X(CM_MapCrToWin32Err), \
     TT_X(CM_Enumerate_Classes), TT_X(CM_Get_Class_PropertyW), TT_X(CM_Open_Class_Key_ExW), TT_X(CM_Open_Device_Interface_Key_ExW), TT_X(CM_Open_Device_Interface_KeyW), TT_X(CM_Open_Device_Interface_KeyA), \
+    TT_X(CM_Open_Device_Interface_Key_ExA), TT_X(CM_Connect_MachineW), TT_X(CM_Connect_MachineA), TT_X(CM_Disconnect_Machine), \
     TT_X(CM_Register_Notification), TT_X(CM_Unregister_Notification)
 
 TT_EXPORTS("cfgmgr32", cfgmgr32, CM_EXPORTS)
