@@ -5,6 +5,7 @@
  * formats and layouts).
  */
 #pragma once
+#pragma GCC diagnostic ignored "-Woverloaded-virtual"   /* IDWriteTextLayout's getters overload IDWriteTextFormat's */
 #include "titania.h"
 #include "com.h"
 #include <ft2build.h>
@@ -268,3 +269,119 @@ std::shared_ptr<FaceData> dwrite_face_data(IDWriteFontFace *face, int *sims);
 HRESULT dwrite_create_text_analyzer(void **out);
 HRESULT dwrite_create_number_substitution(int method, const WCHAR *locale, BOOL ignore_user_override, void **out);
 HRESULT dwrite_create_typography(void **out);
+
+/* ================================================================== text formats and layouts (SDK layouts) */
+
+struct DWRITE_TRIMMING_ { int granularity; UINT32 delimiter, delimiterCount; };
+struct DWRITE_TEXT_RANGE_ { UINT32 startPosition, length; };
+struct DWRITE_TEXT_METRICS_ { FLOAT left, top, width, widthIncludingTrailingWhitespace, height, layoutWidth, layoutHeight; UINT32 maxBidiReorderingDepth, lineCount; };
+struct DWRITE_LINE_METRICS_ { UINT32 length, trailingWhitespaceLength, newlineLength; FLOAT height, baseline; BOOL isTrimmed; };
+struct DWRITE_CLUSTER_METRICS_ { FLOAT width; UINT16 length; UINT16 canWrapLineAfter : 1, isWhitespace : 1, isNewline : 1, isSoftHyphen : 1, isRightToLeft : 1, padding : 11; };
+struct DWRITE_OVERHANG_METRICS_ { FLOAT left, top, right, bottom; };
+struct DWRITE_HIT_TEST_METRICS_ { UINT32 textPosition, length; FLOAT left, top, width, height; UINT32 bidiLevel; BOOL isText, isTrimmed; };
+struct DWRITE_INLINE_OBJECT_METRICS_ { FLOAT width, height, baseline; BOOL supportsSideways; };
+struct DWRITE_GLYPH_RUN_DESCRIPTION_ { const WCHAR *localeName; const WCHAR *string; UINT32 stringLength; const UINT16 *clusterMap; UINT32 textPosition; };
+struct DWRITE_UNDERLINE_ { FLOAT width, thickness, offset, runHeight; int readingDirection, flowDirection; const WCHAR *localeName; int measuringMode; };
+struct DWRITE_STRIKETHROUGH_ { FLOAT width, thickness, offset; int readingDirection, flowDirection; const WCHAR *localeName; int measuringMode; };
+TT_ASSERT64(sizeof(DWRITE_TEXT_METRICS_) == 36 && sizeof(DWRITE_LINE_METRICS_) == 24 && sizeof(DWRITE_CLUSTER_METRICS_) == 8 &&
+            sizeof(DWRITE_HIT_TEST_METRICS_) == 36 && sizeof(DWRITE_GLYPH_RUN_DESCRIPTION_) == 40 && sizeof(DWRITE_UNDERLINE_) == 40 &&
+            sizeof(DWRITE_STRIKETHROUGH_) == 40, "DirectWrite layout structures");
+
+struct IDWriteTextRenderer;
+/* implemented by the caller (or ours: the ellipsis sign) */
+struct IDWriteInlineObject : tt::IUnknown {
+    virtual HRESULT WINAPI Draw(void *ctx, IDWriteTextRenderer *r, FLOAT x, FLOAT y, BOOL sideways, BOOL rtl, tt::IUnknown *effect) = 0;
+    virtual HRESULT WINAPI GetMetrics(DWRITE_INLINE_OBJECT_METRICS_ *m) = 0;
+    virtual HRESULT WINAPI GetOverhangMetrics(DWRITE_OVERHANG_METRICS_ *m) = 0;
+    virtual HRESULT WINAPI GetBreakConditions(int *before, int *after) = 0;
+};
+struct IDWritePixelSnapping : tt::IUnknown {
+    virtual HRESULT WINAPI IsPixelSnappingDisabled(void *ctx, BOOL *disabled) = 0;
+    virtual HRESULT WINAPI GetCurrentTransform(void *ctx, DWRITE_MATRIX_ *m) = 0;
+    virtual HRESULT WINAPI GetPixelsPerDip(void *ctx, FLOAT *ppd) = 0;
+};
+struct IDWriteTextRenderer : IDWritePixelSnapping {
+    virtual HRESULT WINAPI DrawGlyphRun(void *ctx, FLOAT x, FLOAT y, int mode, const DWRITE_GLYPH_RUN_ *run, const DWRITE_GLYPH_RUN_DESCRIPTION_ *desc, tt::IUnknown *effect) = 0;
+    virtual HRESULT WINAPI DrawUnderline(void *ctx, FLOAT x, FLOAT y, const DWRITE_UNDERLINE_ *u, tt::IUnknown *effect) = 0;
+    virtual HRESULT WINAPI DrawStrikethrough(void *ctx, FLOAT x, FLOAT y, const DWRITE_STRIKETHROUGH_ *s, tt::IUnknown *effect) = 0;
+    virtual HRESULT WINAPI DrawInlineObject(void *ctx, FLOAT x, FLOAT y, IDWriteInlineObject *o, BOOL sideways, BOOL rtl, tt::IUnknown *effect) = 0;
+};
+struct IDWriteTextFormat : tt::IUnknown {
+    virtual HRESULT WINAPI SetTextAlignment(int a) = 0;
+    virtual HRESULT WINAPI SetParagraphAlignment(int a) = 0;
+    virtual HRESULT WINAPI SetWordWrapping(int w) = 0;
+    virtual HRESULT WINAPI SetReadingDirection(int d) = 0;
+    virtual HRESULT WINAPI SetFlowDirection(int d) = 0;
+    virtual HRESULT WINAPI SetIncrementalTabStop(FLOAT t) = 0;
+    virtual HRESULT WINAPI SetTrimming(const DWRITE_TRIMMING_ *t, IDWriteInlineObject *sign) = 0;
+    virtual HRESULT WINAPI SetLineSpacing(int method, FLOAT spacing, FLOAT baseline) = 0;
+    virtual int WINAPI GetTextAlignment() = 0;
+    virtual int WINAPI GetParagraphAlignment() = 0;
+    virtual int WINAPI GetWordWrapping() = 0;
+    virtual int WINAPI GetReadingDirection() = 0;
+    virtual int WINAPI GetFlowDirection() = 0;
+    virtual FLOAT WINAPI GetIncrementalTabStop() = 0;
+    virtual HRESULT WINAPI GetTrimming(DWRITE_TRIMMING_ *t, IDWriteInlineObject **sign) = 0;
+    virtual HRESULT WINAPI GetLineSpacing(int *method, FLOAT *spacing, FLOAT *baseline) = 0;
+    virtual HRESULT WINAPI GetFontCollection(IDWriteFontCollection **c) = 0;
+    virtual UINT32 WINAPI GetFontFamilyNameLength() = 0;
+    virtual HRESULT WINAPI GetFontFamilyName(WCHAR *name, UINT32 size) = 0;
+    virtual int WINAPI GetFontWeight() = 0;
+    virtual int WINAPI GetFontStyle() = 0;
+    virtual int WINAPI GetFontStretch() = 0;
+    virtual FLOAT WINAPI GetFontSize() = 0;
+    virtual UINT32 WINAPI GetLocaleNameLength() = 0;
+    virtual HRESULT WINAPI GetLocaleName(WCHAR *name, UINT32 size) = 0;
+};
+/* the per-position getters overload the format's (separate vtable slots, as in the SDK) */
+struct IDWriteTextLayout : IDWriteTextFormat {
+    virtual HRESULT WINAPI SetMaxWidth(FLOAT w) = 0;
+    virtual HRESULT WINAPI SetMaxHeight(FLOAT h) = 0;
+    virtual HRESULT WINAPI SetFontCollection(IDWriteFontCollection *c, DWRITE_TEXT_RANGE_ r) = 0;
+    virtual HRESULT WINAPI SetFontFamilyName(const WCHAR *name, DWRITE_TEXT_RANGE_ r) = 0;
+    virtual HRESULT WINAPI SetFontWeight(int w, DWRITE_TEXT_RANGE_ r) = 0;
+    virtual HRESULT WINAPI SetFontStyle(int s, DWRITE_TEXT_RANGE_ r) = 0;
+    virtual HRESULT WINAPI SetFontStretch(int s, DWRITE_TEXT_RANGE_ r) = 0;
+    virtual HRESULT WINAPI SetFontSize(FLOAT s, DWRITE_TEXT_RANGE_ r) = 0;
+    virtual HRESULT WINAPI SetUnderline(BOOL u, DWRITE_TEXT_RANGE_ r) = 0;
+    virtual HRESULT WINAPI SetStrikethrough(BOOL s, DWRITE_TEXT_RANGE_ r) = 0;
+    virtual HRESULT WINAPI SetDrawingEffect(tt::IUnknown *e, DWRITE_TEXT_RANGE_ r) = 0;
+    virtual HRESULT WINAPI SetInlineObject(IDWriteInlineObject *o, DWRITE_TEXT_RANGE_ r) = 0;
+    virtual HRESULT WINAPI SetTypography(IDWriteTypography *t, DWRITE_TEXT_RANGE_ r) = 0;
+    virtual HRESULT WINAPI SetLocaleName(const WCHAR *name, DWRITE_TEXT_RANGE_ r) = 0;
+    virtual FLOAT WINAPI GetMaxWidth() = 0;
+    virtual FLOAT WINAPI GetMaxHeight() = 0;
+    virtual HRESULT WINAPI GetFontCollection(UINT32 pos, IDWriteFontCollection **c, DWRITE_TEXT_RANGE_ *r) = 0;
+    virtual HRESULT WINAPI GetFontFamilyNameLength(UINT32 pos, UINT32 *len, DWRITE_TEXT_RANGE_ *r) = 0;
+    virtual HRESULT WINAPI GetFontFamilyName(UINT32 pos, WCHAR *name, UINT32 size, DWRITE_TEXT_RANGE_ *r) = 0;
+    virtual HRESULT WINAPI GetFontWeight(UINT32 pos, int *w, DWRITE_TEXT_RANGE_ *r) = 0;
+    virtual HRESULT WINAPI GetFontStyle(UINT32 pos, int *s, DWRITE_TEXT_RANGE_ *r) = 0;
+    virtual HRESULT WINAPI GetFontStretch(UINT32 pos, int *s, DWRITE_TEXT_RANGE_ *r) = 0;
+    virtual HRESULT WINAPI GetFontSize(UINT32 pos, FLOAT *s, DWRITE_TEXT_RANGE_ *r) = 0;
+    virtual HRESULT WINAPI GetUnderline(UINT32 pos, BOOL *u, DWRITE_TEXT_RANGE_ *r) = 0;
+    virtual HRESULT WINAPI GetStrikethrough(UINT32 pos, BOOL *s, DWRITE_TEXT_RANGE_ *r) = 0;
+    virtual HRESULT WINAPI GetDrawingEffect(UINT32 pos, tt::IUnknown **e, DWRITE_TEXT_RANGE_ *r) = 0;
+    virtual HRESULT WINAPI GetInlineObject(UINT32 pos, IDWriteInlineObject **o, DWRITE_TEXT_RANGE_ *r) = 0;
+    virtual HRESULT WINAPI GetTypography(UINT32 pos, IDWriteTypography **t, DWRITE_TEXT_RANGE_ *r) = 0;
+    virtual HRESULT WINAPI GetLocaleNameLength(UINT32 pos, UINT32 *len, DWRITE_TEXT_RANGE_ *r) = 0;
+    virtual HRESULT WINAPI GetLocaleName(UINT32 pos, WCHAR *name, UINT32 size, DWRITE_TEXT_RANGE_ *r) = 0;
+    virtual HRESULT WINAPI Draw(void *ctx, IDWriteTextRenderer *r, FLOAT x, FLOAT y) = 0;
+    virtual HRESULT WINAPI GetLineMetrics(DWRITE_LINE_METRICS_ *m, UINT32 max, UINT32 *count) = 0;
+    virtual HRESULT WINAPI GetMetrics(DWRITE_TEXT_METRICS_ *m) = 0;
+    virtual HRESULT WINAPI GetOverhangMetrics(DWRITE_OVERHANG_METRICS_ *m) = 0;
+    virtual HRESULT WINAPI GetClusterMetrics(DWRITE_CLUSTER_METRICS_ *m, UINT32 max, UINT32 *count) = 0;
+    virtual HRESULT WINAPI DetermineMinWidth(FLOAT *w) = 0;
+    virtual HRESULT WINAPI HitTestPoint(FLOAT x, FLOAT y, BOOL *trailing, BOOL *inside, DWRITE_HIT_TEST_METRICS_ *m) = 0;
+    virtual HRESULT WINAPI HitTestTextPosition(UINT32 pos, BOOL trailing, FLOAT *x, FLOAT *y, DWRITE_HIT_TEST_METRICS_ *m) = 0;
+    virtual HRESULT WINAPI HitTestTextRange(UINT32 pos, UINT32 len, FLOAT ox, FLOAT oy, DWRITE_HIT_TEST_METRICS_ *m, UINT32 max, UINT32 *count) = 0;
+};
+
+HRESULT dwrite_fallback_font(const WCHAR *family, const WCHAR *locale, UINT32 cp, int weight, int style, int stretch, IDWriteFont **out);
+IDWriteFontCollection *dwrite_system_collection(void);
+/* ICU's grapheme (UBRK_CHARACTER) iterator over s, the calling thread's; not closed by the caller */
+struct UBreakIterator;
+UBreakIterator *dwrite_char_breaks(const WCHAR *s, UINT32 n);
+HRESULT dwrite_create_text_format(const WCHAR *family, IDWriteFontCollection *c, int weight, int style, int stretch, FLOAT size, const WCHAR *locale, void **out);
+/* measuring mode: 0 NATURAL, 1 GDI_CLASSIC, 2 GDI_NATURAL (with ppd and transform) */
+HRESULT dwrite_create_text_layout(const WCHAR *s, UINT32 len, void *format, FLOAT w, FLOAT h, int mode, FLOAT ppd, const DWRITE_MATRIX_ *t, void **out);
+HRESULT dwrite_create_ellipsis_sign(void *format, void **out);

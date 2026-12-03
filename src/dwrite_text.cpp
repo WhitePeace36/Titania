@@ -634,6 +634,7 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, IDWriteTextAnalyzer> {
         if (hr) return hr;
         UINT32 n = (UINT32)s.glyphs.size();
         if (n > max_glyphs) return E_NOT_SUFFICIENT_BUFFER_;
+        if (n > 0xFFFF) return E_INVALIDARG;   /* the cluster map holds 16-bit glyph indices */
         if (d && s.positioned) cache_put(d, key, s);
         /* cluster map: every character points to the first glyph of its cluster */
         for (UINT32 g = 0, c = 0; g < n; g++) {

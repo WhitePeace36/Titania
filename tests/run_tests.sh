@@ -366,7 +366,10 @@ run "pipe (named pipes: overlapped server, IOCP, messages, cancel, broken pipe, 
 run "shared (inherited handles, handle lists, named mutexes/sections across processes, abandoned mutexes, 500 and 10000 shared events: wake latency, relay CPU and threads, create/delete churn)" "SHARED OK" env TITANIA_STRICT=1 ../titania shared.exe
 run "shared relay start failures (TT_TEST_RELAY_STARTS=1: objects share the one running relay, none unwatched)" "SHARED RELAYFAIL OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TT_TEST_RELAY_STARTS=1 ../titania shared.exe relayfail
 run "fiber (switching, fiber data, per-fiber FLS, FP state, stacks, deletion)" "FIBER OK" env TITANIA_STRICT=1 ../titania fiber.exe
-run "dwrite (system collection, names, matching, faces, tables, loaders, outlines, rasterization, GDI interop, text analyzer, shaping, typography)" "DWRITE OK" env TITANIA_STRICT=1 ../titania dwrite.exe
+# HarfBuzz for this architecture (the runtime loads it at run time; without it the cmap shaper)
+case $B in build32) hb_pat='libharfbuzz.so.0 (libc6)' ;; *) hb_pat='libharfbuzz.so.0 (libc6,x86-64)' ;; esac
+DW_HB=0; PATH=$PATH:/sbin:/usr/sbin ldconfig -p 2>/dev/null | grep -qF "$hb_pat" && DW_HB=1
+run "dwrite (system collection, names, matching, faces, tables, loaders, outlines, rasterization, GDI interop, text analyzer, shaping, typography, layouts)" "DWRITE OK" env TITANIA_STRICT=1 TITANIA_TEST_HARFBUZZ=$DW_HB ../titania dwrite.exe
 run "dwrite without HarfBuzz (the cmap shaper)" "DWRITE OK" env TITANIA_STRICT=1 TITANIA_DWRITE_NO_HARFBUZZ=1 ../titania dwrite.exe
 run "wic (windowscodecs: factory, streams, palettes, bitmaps, converter exactness, scaler/clipper/flip, PNG/BMP/JPEG round trips, GIF/ICO/TIFF/DDS, metadata queries, component infos)" "WIC OK" env TITANIA_STRICT=1 ../titania wic.exe
 run "comctl32 (control classes, subclass chains, image lists, ordinals, list view and header, tree view, progress bar, status bar, trackbar, up-down, hot key, tooltips, masked image lists, toolbar, tab control, property sheets and wizards, label editing, insert marks, SysLink, DPA/DSA)" "COMCTL32 OK" env TITANIA_STRICT=1 ../titania comctl32.exe

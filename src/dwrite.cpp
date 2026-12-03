@@ -8,8 +8,11 @@
  *   - families, fonts, faces: names, weight/stretch/style matching, metrics, glyph indices,
  *     design glyph metrics, raw OpenType tables, glyph run outlines (quadratic curves as cubics)
  *   - local font file loader (keys hold a FILETIME and the Windows path, like Windows)
- * Not yet: text formats/layouts, text analyzers, typography, the DirectWrite 1+ interfaces (they
- * are absent from QueryInterface; callers such as Skia fall back).
+ *   - font fallback for text layouts (fontconfig's sorted list for a family and language, kept,
+ *     searched per character)
+ * Text analysis is in dwrite_text.cpp, text formats and layouts in dwrite_layout.cpp.
+ * Not yet: the DirectWrite 1+ interfaces (they are absent from QueryInterface; callers such as
+ * Skia fall back).
  *
  * The system collection lists fontconfig's families. Well-known Windows families that are not
  * installed (Segoe UI, Arial, Times New Roman, Consolas, ...) are aliases of fontconfig's best
@@ -973,12 +976,15 @@ struct Factory final : tt::Com<Factory, IDWriteFactory_> {
     }
     HRESULT WINAPI RegisterFontFileLoader(IDWriteFontFileLoader *l) override { return l == (IDWriteFontFileLoader *)&local_loader ? DWRITE_E_ALREADYREGISTERED : reg(l); }
     HRESULT WINAPI UnregisterFontFileLoader(IDWriteFontFileLoader *l) override { return unreg(l); }
-    HRESULT WINAPI CreateTextFormat(const WCHAR *, IDWriteFontCollection *, int, int, int, FLOAT, const WCHAR *, void **f) override { if (f) *f = NULL; return E_NOTIMPL; }
+    HRESULT WINAPI CreateTextFormat(const WCHAR *family, IDWriteFontCollection *c, int weight, int style, int stretch, FLOAT size, const WCHAR *locale, void **f) override
+    { return dwrite_create_text_format(family, c, weight, style, stretch, size, locale, f); }
     HRESULT WINAPI CreateTypography(void **t) override { return dwrite_create_typography(t); }
     HRESULT WINAPI GetGdiInterop(IDWriteGdiInterop **g) override { if (!g) return E_INVALIDARG; system_collection(); *g = new GdiInterop(); return S_OK; }
-    HRESULT WINAPI CreateTextLayout(const WCHAR *, UINT32, void *, FLOAT, FLOAT, void **l) override { if (l) *l = NULL; return E_NOTIMPL; }
-    HRESULT WINAPI CreateGdiCompatibleTextLayout(const WCHAR *, UINT32, void *, FLOAT, FLOAT, FLOAT, const DWRITE_MATRIX_ *, BOOL, void **l) override { if (l) *l = NULL; return E_NOTIMPL; }
-    HRESULT WINAPI CreateEllipsisTrimmingSign(void *, void **s) override { if (s) *s = NULL; return E_NOTIMPL; }
+    HRESULT WINAPI CreateTextLayout(const WCHAR *s, UINT32 len, void *format, FLOAT w, FLOAT h, void **l) override
+    { return dwrite_create_text_layout(s, len, format, w, h, 0, 1.0f, NULL, l); }
+    HRESULT WINAPI CreateGdiCompatibleTextLayout(const WCHAR *s, UINT32 len, void *format, FLOAT w, FLOAT h, FLOAT ppd, const DWRITE_MATRIX_ *t, BOOL natural, void **l) override
+    { return dwrite_create_text_layout(s, len, format, w, h, natural ? 2 : 1, ppd, t, l); }
+    HRESULT WINAPI CreateEllipsisTrimmingSign(void *format, void **s) override { return dwrite_create_ellipsis_sign(format, s); }
     HRESULT WINAPI CreateTextAnalyzer(void **a) override { return dwrite_create_text_analyzer(a); }
     HRESULT WINAPI CreateNumberSubstitution(int method, const WCHAR *locale, BOOL ignore, void **s) override { return dwrite_create_number_substitution(method, locale, ignore, s); }
     HRESULT WINAPI CreateGlyphRunAnalysis(const DWRITE_GLYPH_RUN_ *run, FLOAT ppd, const DWRITE_MATRIX_ *t, int mode, int measuring, FLOAT x, FLOAT y, IDWriteGlyphRunAnalysis **a) override
@@ -989,6 +995,97 @@ struct Factory final : tt::Com<Factory, IDWriteFactory_> {
     }
 };
 } // namespace
+
+/* a system font with the code point for text the requested font cannot show: fontconfig's sorted
+ * list for the family, weight, style and language (its fallbacks), the first that has the character.
+ * The list is sorted once per request and kept (the system fonts do not change); each character is
+ * then a walk over the kept charsets, its answer cached. Fontconfig runs outside the lock. */
+namespace {
+struct FallbackList {
+    std::vector<std::pair<FcCharSet *, int>> fonts;   /* charset (a reference), system font index */
+    std::unordered_map<UINT32, int> by_cp;             /* answers so far (under fallback_lock) */
+};
+pthread_mutex_t fallback_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<std::string, FallbackList *> *fallback_lists;   /* never freed: lookups may run at exit */
+
+FallbackList *make_fallback_list(CollectionData *d, const std::string &fam, const std::string &lang, int weight, int style)
+{
+    static const std::unordered_map<std::string, int> by_file = [d] {
+        std::unordered_map<std::string, int> m;
+        for (size_t k = 0; k < d->fonts.size(); k++) m.emplace(d->fonts[k].path + '\n' + std::to_string(d->fonts[k].index), (int)k);
+        return m;
+    }();
+    auto *l = new FallbackList();
+    FcPattern *pat = FcPatternCreate();
+    if (!fam.empty()) FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)fam.c_str());
+    if (!lang.empty()) FcPatternAddString(pat, FC_LANG, (const FcChar8 *)lang.c_str());
+    FcPatternAddInteger(pat, FC_WEIGHT, FcWeightFromOpenTypeDouble(weight));
+    FcPatternAddInteger(pat, FC_SLANT, style == 2 ? FC_SLANT_ITALIC : style == 1 ? FC_SLANT_OBLIQUE : FC_SLANT_ROMAN);
+    FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
+    FcConfigSubstitute(NULL, pat, FcMatchPattern); FcDefaultSubstitute(pat);
+    FcResult r;
+    FcFontSet *set = FcFontSort(NULL, pat, FcFalse, NULL, &r);
+    for (int i = 0; set && i < set->nfont; i++) {
+        FcCharSet *fcs = NULL;
+        if (FcPatternGetCharSet(set->fonts[i], FC_CHARSET, 0, &fcs) != FcResultMatch || !fcs) continue;
+        int v, index = FcPatternGetInteger(set->fonts[i], FC_INDEX, 0, &v) == FcResultMatch ? (v & 0xFFFF) : 0;
+        auto it = by_file.find(fc_string(set->fonts[i], FC_FILE) + '\n' + std::to_string(index));
+        if (it == by_file.end()) continue;
+        bool dup = false;
+        for (auto &f : l->fonts) if (f.second == it->second) { dup = true; break; }
+        if (!dup) l->fonts.push_back({ FcCharSetCopy(fcs), it->second });
+    }
+    if (set) FcFontSetDestroy(set);
+    FcPatternDestroy(pat);
+    return l;
+}
+} // namespace
+
+HRESULT dwrite_fallback_font(const WCHAR *family, const WCHAR *locale, UINT32 cp, int weight, int style, int stretch, IDWriteFont **out)
+{
+    (void)stretch;
+    *out = NULL;
+    CollectionData *d = system_collection();
+    std::string fam, lang;
+    { char *u = tt_w2u(family ? family : (const WCHAR *)u"", -1); fam = u ? u : ""; free(u); }
+    { char *u = tt_w2u(locale ? locale : (const WCHAR *)u"", -1); lang = u ? u : ""; free(u); }
+    for (char &c : lang) c = (char)tolower((unsigned char)c);
+    std::string key = fam + "\n" + lang + "\n" + std::to_string(weight) + "/" + std::to_string(style == 0 ? 0 : style == 1 ? 1 : 2);
+    FallbackList *l = NULL;
+    int fi = -1;
+    {
+        tt::ScopedLock g(fallback_lock);
+        if (!fallback_lists) fallback_lists = new std::unordered_map<std::string, FallbackList *>();
+        auto it = fallback_lists->find(key);
+        if (it != fallback_lists->end()) {
+            l = it->second;
+            auto c = l->by_cp.find(cp);
+            if (c != l->by_cp.end()) { fi = c->second; goto found; }
+        }
+    }
+    if (!l) {
+        FallbackList *made = make_fallback_list(d, fam, lang, weight, style);
+        tt::ScopedLock g(fallback_lock);
+        auto ins = fallback_lists->emplace(key, made);
+        l = ins.first->second;
+        if (!ins.second) { for (auto &f : made->fonts) FcCharSetDestroy(f.first); delete made; }   /* another thread was first */
+    }
+    /* the list is not changed after it is made: walk it unlocked */
+    for (auto &f : l->fonts) if (FcCharSetHasChar(f.first, cp)) { fi = f.second; break; }
+    {
+        tt::ScopedLock g(fallback_lock);
+        if (l->by_cp.size() < 65536) l->by_cp[cp] = fi;
+    }
+found:
+    if (fi < 0) return DWRITE_E_NOFONT;
+    const FontEntry &e = d->fonts[fi];
+    int sims = 0;
+    if (weight >= 600 && e.weight <= 500) sims |= 1;
+    if (style != 0 && e.style == 0) sims |= 2;
+    *out = new_font(system_coll, d, fi, sims);
+    return S_OK;
+}
+IDWriteFontCollection *dwrite_system_collection(void) { system_collection(); return system_coll; }
 
 /* DWRITE_FACTORY_TYPE_SHARED (0) / ISOLATED (1); one system collection either way */
 static WINAPI HRESULT tt_DWriteCreateFactory(int type, const GUID *iid, void **out)

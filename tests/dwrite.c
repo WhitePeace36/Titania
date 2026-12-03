@@ -1,6 +1,7 @@
 /* DirectWrite: system collection (fontconfig), names, matching, faces, metrics, tables, file
  * loaders (local and custom), outlines, rasterization, GDI interop, text analysis (scripts, bidi,
- * line breaks, number substitution, shaping, placements), typography. Uses the SDK headers. */
+ * line breaks, number substitution, shaping, placements), typography, text formats and layouts.
+ * Uses the SDK headers. */
 #define COBJMACROS
 #include <stdio.h>
 #include <string.h>
@@ -61,6 +62,7 @@ static void name_of(IDWriteLocalizedStrings *s, WCHAR *out, UINT32 cap)
 
 /* ---- text analysis: a source over one string and a sink recording what it is told ---- */
 static const IID IID_IDWriteTextAnalyzer_ = { 0xb7e6163e, 0x7f46, 0x43b4, { 0x84, 0xb3, 0xe4, 0xe6, 0x24, 0x9c, 0x36, 0x5d } };
+static const IID IID_IDWriteTextFormat_ = { 0x9c906818, 0x31d7, 0x4fd3, { 0xa1, 0x51, 0x7c, 0x5e, 0x22, 0x5d, 0xb5, 0x5a } };
 static const WCHAR *src_text; static UINT32 src_len; static DWRITE_READING_DIRECTION src_dir; static const WCHAR *src_locale = L"en-us";
 static IDWriteNumberSubstitution *src_subst;
 static HRESULT STDMETHODCALLTYPE src_qi(IDWriteTextAnalysisSource *s, REFIID r, void **o) { (void)r; *o = s; return S_OK; }
@@ -132,8 +134,10 @@ static UINT16 script_of(IDWriteTextAnalyzer *a, const WCHAR *t)
 
 static void test_text_analysis(IDWriteFactory *f, IDWriteFontCollection *coll, IDWriteFontFace *latin)
 {
-    char env[8];
-    BOOL no_hb = GetEnvironmentVariableA("TITANIA_DWRITE_NO_HARFBUZZ", env, sizeof env) > 0;
+    /* the runner says whether this architecture has HarfBuzz (TITANIA_TEST_HARFBUZZ=1) */
+    char env[8] = "";
+    GetEnvironmentVariableA("TITANIA_TEST_HARFBUZZ", env, sizeof env);
+    BOOL no_hb = strcmp(env, "1") || GetEnvironmentVariableA("TITANIA_DWRITE_NO_HARFBUZZ", NULL, 0) > 0;
     IDWriteTextAnalyzer *a = NULL;
     CHECK(IDWriteFactory_CreateTextAnalyzer(f, &a) == S_OK && a);
     if (!a) return;
@@ -372,6 +376,437 @@ static void test_text_analysis(IDWriteFactory *f, IDWriteFontCollection *coll, I
     IDWriteTextAnalyzer_Release(a);
 }
 
+/* ---- text formats and layouts: a renderer recording what it is asked to draw ---- */
+#define MAXD 32
+static struct { FLOAT x, y; UINT32 n, level, pos, len; UINT16 g0; IDWriteFontFace *face; DWRITE_MEASURING_MODE mode; FLOAT adv0; } druns[MAXD]; static int ndruns;
+static struct { FLOAT x, y, w; } dul[MAXD]; static int nul, nst;
+static struct { FLOAT x, y; IDWriteInlineObject *o; } dobj[MAXD]; static int nobj;
+static BOOL snap_off = TRUE;
+static HRESULT STDMETHODCALLTYPE r_qi(IDWriteTextRenderer *r, REFIID i, void **o) { (void)i; *o = r; return S_OK; }
+static ULONG STDMETHODCALLTYPE r_ref(IDWriteTextRenderer *r) { (void)r; return 1; }
+static HRESULT STDMETHODCALLTYPE r_snap(IDWriteTextRenderer *r, void *c, BOOL *d) { (void)r; (void)c; *d = snap_off; return S_OK; }
+static HRESULT STDMETHODCALLTYPE r_xform(IDWriteTextRenderer *r, void *c, DWRITE_MATRIX *m) { (void)r; (void)c; DWRITE_MATRIX i = { 1, 0, 0, 1, 0, 0 }; *m = i; return S_OK; }
+static HRESULT STDMETHODCALLTYPE r_ppd(IDWriteTextRenderer *r, void *c, FLOAT *p) { (void)r; (void)c; *p = 1.0f; return S_OK; }
+static HRESULT STDMETHODCALLTYPE r_glyphs(IDWriteTextRenderer *r, void *c, FLOAT x, FLOAT y, DWRITE_MEASURING_MODE mode, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *d, IUnknown *e)
+{
+    (void)r; (void)c; (void)e;
+    if (ndruns < MAXD) { druns[ndruns].x = x; druns[ndruns].y = y; druns[ndruns].n = run->glyphCount; druns[ndruns].level = run->bidiLevel; druns[ndruns].pos = d->textPosition;
+        druns[ndruns].len = d->stringLength; druns[ndruns].g0 = run->glyphIndices[0]; druns[ndruns].face = run->fontFace; druns[ndruns].mode = mode; druns[ndruns].adv0 = run->glyphAdvances[0]; }
+    ndruns++; return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE r_ul(IDWriteTextRenderer *r, void *c, FLOAT x, FLOAT y, const DWRITE_UNDERLINE *u, IUnknown *e)
+{ (void)r; (void)c; (void)e; if (nul < MAXD) { dul[nul].x = x; dul[nul].y = y; dul[nul].w = u->width; } nul++; return S_OK; }
+static HRESULT STDMETHODCALLTYPE r_st(IDWriteTextRenderer *r, void *c, FLOAT x, FLOAT y, const DWRITE_STRIKETHROUGH *s, IUnknown *e) { (void)r; (void)c; (void)x; (void)y; (void)s; (void)e; nst++; return S_OK; }
+static HRESULT STDMETHODCALLTYPE r_obj(IDWriteTextRenderer *r, void *c, FLOAT x, FLOAT y, IDWriteInlineObject *o, BOOL sw, BOOL rtl, IUnknown *e)
+{ (void)r; (void)c; (void)sw; (void)rtl; (void)e; if (nobj < MAXD) { dobj[nobj].x = x; dobj[nobj].y = y; dobj[nobj].o = o; } nobj++; return S_OK; }
+static IDWriteTextRendererVtbl r_vtbl = { r_qi, r_ref, r_ref, r_snap, r_xform, r_ppd, r_glyphs, r_ul, r_st, r_obj };
+static IDWriteTextRenderer renderer = { &r_vtbl };
+static void draw(IDWriteTextLayout *l, FLOAT x, FLOAT y) { ndruns = nul = nst = nobj = 0; CHECK(IDWriteTextLayout_Draw(l, NULL, &renderer, x, y) == S_OK); }
+
+/* an inline object 30 wide, 10 high */
+static HRESULT STDMETHODCALLTYPE io_qi(IDWriteInlineObject *o, REFIID r, void **out) { (void)r; *out = o; return S_OK; }
+static ULONG STDMETHODCALLTYPE io_ref(IDWriteInlineObject *o) { (void)o; return 1; }
+static HRESULT STDMETHODCALLTYPE io_draw(IDWriteInlineObject *o, void *c, IDWriteTextRenderer *r, FLOAT x, FLOAT y, BOOL s, BOOL rtl, IUnknown *e) { (void)o; (void)c; (void)r; (void)x; (void)y; (void)s; (void)rtl; (void)e; return S_OK; }
+static HRESULT STDMETHODCALLTYPE io_metrics(IDWriteInlineObject *o, DWRITE_INLINE_OBJECT_METRICS *m) { (void)o; m->width = 30; m->height = 10; m->baseline = 8; m->supportsSideways = FALSE; return S_OK; }
+static HRESULT STDMETHODCALLTYPE io_over(IDWriteInlineObject *o, DWRITE_OVERHANG_METRICS *m) { (void)o; memset(m, 0, sizeof *m); return S_OK; }
+static HRESULT STDMETHODCALLTYPE io_breaks(IDWriteInlineObject *o, DWRITE_BREAK_CONDITION *b, DWRITE_BREAK_CONDITION *a) { (void)o; *b = *a = DWRITE_BREAK_CONDITION_NEUTRAL; return S_OK; }
+static IDWriteInlineObjectVtbl io_vtbl = { io_qi, io_ref, io_ref, io_draw, io_metrics, io_over, io_breaks };
+static IDWriteInlineObject inline_obj = { &io_vtbl };
+
+static IDWriteTextLayout *layout(IDWriteFactory *f, IDWriteTextFormat *fmt, const WCHAR *t, FLOAT w, FLOAT h)
+{
+    IDWriteTextLayout *l = NULL;
+    CHECK(IDWriteFactory_CreateTextLayout(f, t, (UINT32)wcslen(t), fmt, w, h, &l) == S_OK && l);
+    return l;
+}
+static DWRITE_TEXT_METRICS tmetrics(IDWriteTextLayout *l) { DWRITE_TEXT_METRICS m; memset(&m, 0, sizeof m); CHECK(IDWriteTextLayout_GetMetrics(l, &m) == S_OK); return m; }
+static DWRITE_LINE_METRICS lm[16]; static UINT32 nlm;
+static void lines_of(IDWriteTextLayout *l) { nlm = 0; CHECK(IDWriteTextLayout_GetLineMetrics(l, lm, 16, &nlm) == S_OK); }
+static DWRITE_CLUSTER_METRICS cm[64]; static UINT32 ncm;
+static void clusters_of(IDWriteTextLayout *l) { ncm = 0; CHECK(IDWriteTextLayout_GetClusterMetrics(l, cm, 64, &ncm) == S_OK); }
+#define CLOSE(a, b) (fabsf((a) - (b)) < 0.01f)
+
+/* the sum of the cluster lengths and whether a cluster starts on a trailing surrogate (all clusters) */
+static UINT32 cluster_total(IDWriteTextLayout *l, const WCHAR *t, BOOL *split_pair, UINT32 *max_len, UINT32 *min_len)
+{
+    UINT32 n = 0, sum = 0;
+    IDWriteTextLayout_GetClusterMetrics(l, NULL, 0, &n);
+    DWRITE_CLUSTER_METRICS *c = HeapAlloc(GetProcessHeap(), 0, (n ? n : 1) * sizeof *c);
+    CHECK(IDWriteTextLayout_GetClusterMetrics(l, c, n, &n) == S_OK);
+    *split_pair = FALSE; *max_len = 0; *min_len = ~0u;
+    for (UINT32 i = 0; i < n; i++) {
+        if (t[sum] >= 0xdc00 && t[sum] < 0xe000) *split_pair = TRUE;
+        if (c[i].length > *max_len) *max_len = c[i].length;
+        if (c[i].length < *min_len) *min_len = c[i].length;
+        sum += c[i].length;
+    }
+    HeapFree(GetProcessHeap(), 0, c);
+    return sum;
+}
+static WCHAR *repeat(const WCHAR *unit, UINT32 times)
+{
+    UINT32 u = (UINT32)wcslen(unit);
+    WCHAR *t = HeapAlloc(GetProcessHeap(), 0, (u * times + 1) * sizeof(WCHAR));
+    for (UINT32 i = 0; i < times; i++) memcpy(t + i * u, unit, u * sizeof(WCHAR));
+    t[u * times] = 0;
+    return t;
+}
+
+/* regressions from review 139 */
+static void test_layout_review139(IDWriteFactory *f, IDWriteTextFormat *fmt)
+{
+    IDWriteTextLayout *l; DWRITE_TEXT_METRICS tm; DWRITE_TEXT_RANGE got; FLOAT fs; DWRITE_FONT_WEIGHT w;
+    BOOL split; UINT32 maxl, minl;
+    LARGE_INTEGER fr, t0, t1; QueryPerformanceFrequency(&fr);
+
+    /* H1: font fallback for 20k mixed CJK/Latin characters took seconds (FcFontSort per character);
+     * now one sorted list per request, searched per character. Generous bound. */
+    {
+        WCHAR *t = HeapAlloc(GetProcessHeap(), 0, 20001 * sizeof(WCHAR)); UINT32 n = 0;
+        for (UINT32 i = 0; i < 10000; i++) { t[n++] = (WCHAR)(0x4e00 + (i * 7) % 20000); t[n++] = (i % 3) ? L' ' : L','; }
+        t[n] = 0;
+        l = NULL;
+        CHECK(IDWriteFactory_CreateTextLayout(f, t, n, fmt, 800, 10000, &l) == S_OK && l);
+        QueryPerformanceCounter(&t0);
+        if (l) CHECK(IDWriteTextLayout_GetMetrics(l, &tm) == S_OK && tm.lineCount > 100);
+        QueryPerformanceCounter(&t1);
+        double ms = (t1.QuadPart - t0.QuadPart) * 1000.0 / fr.QuadPart;
+        if (ms > 2000) printf("FAIL: 20k CJK/Latin characters took %.0f ms (font fallback)\n", ms), fails++;
+        /* M5: a new width redoes only the lines, not analysis and shaping */
+        QueryPerformanceCounter(&t0);
+        if (l) CHECK(IDWriteTextLayout_SetMaxWidth(l, 600) == S_OK && IDWriteTextLayout_GetMetrics(l, &tm) == S_OK && tm.lineCount > 100 && tm.layoutWidth == 600);
+        QueryPerformanceCounter(&t1);
+        ms = (t1.QuadPart - t0.QuadPart) * 1000.0 / fr.QuadPart;
+        if (ms > 50) printf("FAIL: SetMaxWidth relayout of 20k characters took %.1f ms\n", ms), fails++;
+        if (l) IDWriteTextLayout_Release(l);
+        HeapFree(GetProcessHeap(), 0, t);
+    }
+    /* H1: CJK runs separated by Latin text share one fallback face (they used to get a new one each) */
+    l = layout(f, fmt, L"\x65e5" L"a\x672c", 1000, 100);
+    if (l) {
+        draw(l, 0, 0);
+        if (ndruns == 3 && druns[0].face != druns[1].face) CHECK(druns[0].face == druns[2].face);   /* 1 run: no CJK font installed */
+        else CHECK(ndruns == 1);
+        IDWriteTextLayout_Release(l);
+    }
+
+    /* H2: one run of 70k characters failed (GetGlyphs' 16-bit cluster map): runs are shaped in pieces */
+    {
+        WCHAR *t = repeat(L"aaaaaaa ", 70000 / 8);
+        l = layout(f, fmt, t, 800, 10000);
+        if (l) {
+            CHECK(IDWriteTextLayout_GetMetrics(l, &tm) == S_OK && tm.lineCount > 100);
+            CHECK(cluster_total(l, t, &split, &maxl, &minl) == 70000 && maxl == 1);
+            draw(l, 0, 0);
+            CHECK(ndruns > 100);
+            IDWriteTextLayout_Release(l);
+        }
+        HeapFree(GetProcessHeap(), 0, t);
+        /* no break opportunity at all: split between graphemes, never inside one */
+        t = repeat(L"e\x0301", 35000);
+        l = layout(f, fmt, t, 800, 10000);
+        if (l) {
+            CHECK(IDWriteTextLayout_GetMetrics(l, &tm) == S_OK && tm.lineCount > 1);
+            CHECK(cluster_total(l, t, &split, &maxl, &minl) == 70000 && maxl == 2 && minl == 2);
+            IDWriteTextLayout_Release(l);
+        }
+        HeapFree(GetProcessHeap(), 0, t);
+        t = repeat(L"a\xd800\xdc00", 23334);   /* LINEAR B (AL): no break opportunity, pairs throughout */
+        l = layout(f, fmt, t, 800, 10000);
+        if (l) {
+            CHECK(IDWriteTextLayout_GetMetrics(l, &tm) == S_OK && tm.lineCount > 1);
+            CHECK(cluster_total(l, t, &split, &maxl, &minl) == 70002 && !split);
+            IDWriteTextLayout_Release(l);
+        }
+        HeapFree(GetProcessHeap(), 0, t);
+    }
+
+    /* M1: a range that splits a surrogate pair laid out its trailing half twice (cluster lengths 5 for 4) */
+    l = layout(f, fmt, L"x\xd83d\xde00y", 1000, 100);
+    if (l) {
+        DWRITE_TEXT_RANGE mid = { 2, 2 };
+        CHECK(IDWriteTextLayout_SetFontSize(l, 20.0f, mid) == S_OK);
+        CHECK(cluster_total(l, L"x\xd83d\xde00y", &split, &maxl, &minl) == 4);
+        lines_of(l);
+        CHECK(nlm == 1 && lm[0].length == 4);
+        IDWriteTextLayout_Release(l);
+    }
+
+    /* M3: ranges run to ~0u; past the end the format's value, or what was set there */
+    l = layout(f, fmt, L"abcd", 100, 100);
+    if (l) {
+        DWRITE_TEXT_RANGE r04 = { 0, 4 }, past = { 10, 5 };
+        CHECK(IDWriteTextLayout_GetFontSize(l, 0, &fs, &got) == S_OK && fs == 16.0f && got.startPosition == 0 && got.length == ~0u);
+        CHECK(IDWriteTextLayout_GetFontSize(l, 20, &fs, &got) == S_OK && fs == 16.0f && got.startPosition == 0 && got.length == ~0u);
+        CHECK(IDWriteTextLayout_SetFontSize(l, 15.0f, r04) == S_OK);
+        CHECK(IDWriteTextLayout_GetFontSize(l, 1, &fs, &got) == S_OK && fs == 15.0f && got.startPosition == 0 && got.length == 4);
+        CHECK(IDWriteTextLayout_GetFontSize(l, 20, &fs, &got) == S_OK && fs == 16.0f && got.startPosition == 4 && got.length == ~0u - 4);   /* was 15 */
+        CHECK(IDWriteTextLayout_SetFontWeight(l, DWRITE_FONT_WEIGHT_BOLD, past) == S_OK);   /* was dropped */
+        CHECK(IDWriteTextLayout_GetFontWeight(l, 12, &w, &got) == S_OK && w == DWRITE_FONT_WEIGHT_BOLD && got.startPosition == 10 && got.length == 5);
+        CHECK(IDWriteTextLayout_GetFontWeight(l, 2, &w, &got) == S_OK && w == DWRITE_FONT_WEIGHT_NORMAL && got.startPosition == 0 && got.length == 10);
+        CHECK(IDWriteTextLayout_GetFontWeight(l, 15, &w, &got) == S_OK && w == DWRITE_FONT_WEIGHT_NORMAL && got.startPosition == 15 && got.length == ~0u - 15);
+        CHECK(IDWriteTextLayout_GetFontWeight(l, 0, NULL, &got) == E_INVALIDARG);
+        lines_of(l);
+        CHECK(nlm == 1 && lm[0].length == 4);
+        IDWriteTextLayout_Release(l);
+    }
+
+    /* M5: relayout without re-analysis restores the widths that justification changed */
+    l = layout(f, fmt, L"aa bb cc dd ee", 1000, 100);
+    if (l) {
+        clusters_of(l);
+        FLOAT space = cm[2].width, word = cm[0].width * 2;
+        CHECK(IDWriteTextLayout_SetTextAlignment(l, DWRITE_TEXT_ALIGNMENT_JUSTIFIED) == S_OK && IDWriteTextLayout_SetMaxWidth(l, word * 3 + space * 2 + 8) == S_OK);
+        clusters_of(l); lines_of(l);
+        CHECK(nlm == 2 && cm[2].width > space + 1);   /* stretched */
+        CHECK(IDWriteTextLayout_SetMaxWidth(l, 1000) == S_OK);
+        clusters_of(l); lines_of(l);
+        CHECK(nlm == 1 && CLOSE(cm[2].width, space));   /* the last line is not justified: natural again */
+        CHECK(IDWriteTextLayout_SetWordWrapping(l, DWRITE_WORD_WRAPPING_NO_WRAP) == S_OK && IDWriteTextLayout_SetMaxWidth(l, word + space + 2) == S_OK);
+        lines_of(l);
+        CHECK(nlm == 1);
+        CHECK(IDWriteTextLayout_SetWordWrapping(l, DWRITE_WORD_WRAPPING_WRAP) == S_OK);
+        lines_of(l);
+        CHECK(nlm == 5);
+        IDWriteTextLayout_Release(l);
+    }
+}
+
+static void test_text_layout(IDWriteFactory *f)
+{
+    /* ---- CreateTextFormat */
+    IDWriteTextFormat *fmt = NULL, *bad = (IDWriteTextFormat *)(INT_PTR)1;
+    CHECK(IDWriteFactory_CreateTextFormat(f, L"Arial", NULL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 16.0f, L"en-us", &fmt) == S_OK && fmt);
+    if (!fmt) return;
+    CHECK(IDWriteFactory_CreateTextFormat(f, L"Arial", NULL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 0.0f, L"en-us", &bad) == E_INVALIDARG && !bad);
+    CHECK(IDWriteFactory_CreateTextFormat(f, NULL, NULL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 16.0f, L"en-us", &bad) == E_INVALIDARG);
+    CHECK(IDWriteFactory_CreateTextFormat(f, L"Arial", NULL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 16.0f, NULL, &bad) == E_INVALIDARG);
+    CHECK(IDWriteFactory_CreateTextFormat(f, L"Arial", NULL, 0, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 16.0f, L"en-us", &bad) == E_INVALIDARG);
+    CHECK(IDWriteFactory_CreateTextFormat(f, L"Arial", NULL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_UNDEFINED, 16.0f, L"en-us", &bad) == E_INVALIDARG);
+    WCHAR name[64]; IDWriteFontCollection *fc = NULL;
+    CHECK(IDWriteTextFormat_GetFontFamilyNameLength(fmt) == 5 && IDWriteTextFormat_GetFontFamilyName(fmt, name, 64) == S_OK && !wcscmp(name, L"Arial"));
+    CHECK(IDWriteTextFormat_GetFontFamilyName(fmt, name, 5) == E_NOT_SUFFICIENT_BUFFER);
+    CHECK(IDWriteTextFormat_GetLocaleName(fmt, name, 64) == S_OK && !wcscmp(name, L"en-us"));
+    CHECK(IDWriteTextFormat_GetFontSize(fmt) == 16.0f && IDWriteTextFormat_GetFontWeight(fmt) == DWRITE_FONT_WEIGHT_NORMAL && IDWriteTextFormat_GetFontStretch(fmt) == DWRITE_FONT_STRETCH_NORMAL);
+    CHECK(IDWriteTextFormat_GetFontCollection(fmt, &fc) == S_OK && fc);   /* NULL: the system collection */
+    if (fc) IDWriteFontCollection_Release(fc);
+    CHECK(IDWriteTextFormat_GetTextAlignment(fmt) == DWRITE_TEXT_ALIGNMENT_LEADING && IDWriteTextFormat_GetParagraphAlignment(fmt) == DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    CHECK(IDWriteTextFormat_GetWordWrapping(fmt) == DWRITE_WORD_WRAPPING_WRAP && IDWriteTextFormat_GetReadingDirection(fmt) == DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
+    CHECK(IDWriteTextFormat_GetFlowDirection(fmt) == DWRITE_FLOW_DIRECTION_TOP_TO_BOTTOM && IDWriteTextFormat_GetIncrementalTabStop(fmt) == 64.0f);
+    DWRITE_TRIMMING trim = { 5, 1, 1 }; IDWriteInlineObject *sign = (IDWriteInlineObject *)(INT_PTR)1;
+    CHECK(IDWriteTextFormat_GetTrimming(fmt, &trim, &sign) == S_OK && trim.granularity == DWRITE_TRIMMING_GRANULARITY_NONE && !sign);
+    DWRITE_LINE_SPACING_METHOD lsm = 7; FLOAT sp = 1, bl = 1;
+    CHECK(IDWriteTextFormat_GetLineSpacing(fmt, &lsm, &sp, &bl) == S_OK && lsm == DWRITE_LINE_SPACING_METHOD_DEFAULT && sp == 0 && bl == 0);
+    CHECK(IDWriteTextFormat_SetTextAlignment(fmt, 4) == E_INVALIDARG && IDWriteTextFormat_GetTextAlignment(fmt) == DWRITE_TEXT_ALIGNMENT_LEADING);
+    CHECK(IDWriteTextFormat_SetIncrementalTabStop(fmt, 0) == E_INVALIDARG);
+    CHECK(IDWriteTextFormat_SetLineSpacing(fmt, DWRITE_LINE_SPACING_METHOD_UNIFORM, -1, 0) == E_INVALIDARG);
+    trim.granularity = 3;
+    CHECK(IDWriteTextFormat_SetTrimming(fmt, &trim, NULL) == E_INVALIDARG && IDWriteTextFormat_SetTrimming(fmt, NULL, NULL) == E_INVALIDARG);
+
+    /* ---- the ellipsis sign */
+    CHECK(IDWriteFactory_CreateEllipsisTrimmingSign(f, fmt, &sign) == S_OK && sign);
+    DWRITE_INLINE_OBJECT_METRICS im = { 0 };
+    CHECK(sign && IDWriteInlineObject_GetMetrics(sign, &im) == S_OK && im.width > 2 && im.width < 32 && im.height > 10 && im.baseline > 0);
+    IDWriteInlineObject *sign2 = (IDWriteInlineObject *)(INT_PTR)1;
+    CHECK(IDWriteFactory_CreateEllipsisTrimmingSign(f, NULL, &sign2) == E_INVALIDARG && !sign2);
+
+    /* ---- a single line */
+    IDWriteTextLayout *l = layout(f, fmt, L"Hello world", 1000, 100);
+    if (!l) { IDWriteTextFormat_Release(fmt); return; }
+    clusters_of(l); lines_of(l);
+    DWRITE_TEXT_METRICS tm = tmetrics(l);
+    CHECK(ncm == 11 && nlm == 1 && tm.lineCount == 1 && lm[0].length == 11 && lm[0].trailingWhitespaceLength == 0 && lm[0].newlineLength == 0 && !lm[0].isTrimmed);
+    FLOAT hello = 0, world = 0, all = 0;
+    for (UINT32 i = 0; i < ncm; i++) { all += cm[i].width; if (i < 5) hello += cm[i].width; if (i > 5) world += cm[i].width; CHECK(cm[i].length == 1); }
+    CHECK(cm[5].isWhitespace && cm[5].canWrapLineAfter && !cm[4].canWrapLineAfter && !cm[4].isWhitespace && !cm[0].isRightToLeft);
+    CHECK(CLOSE(tm.width, all) && CLOSE(tm.widthIncludingTrailingWhitespace, all) && tm.left == 0 && tm.top == 0 && tm.layoutWidth == 1000 && tm.layoutHeight == 100);
+    CHECK(lm[0].height > 16 && lm[0].height < 32 && lm[0].baseline > 10 && lm[0].baseline < lm[0].height && CLOSE(tm.height, lm[0].height));
+    FLOAT minw = 0;
+    CHECK(IDWriteTextLayout_DetermineMinWidth(l, &minw) == S_OK && CLOSE(minw, hello > world ? hello : world));
+    UINT32 n = 0;
+    CHECK(IDWriteTextLayout_GetLineMetrics(l, lm, 0, &n) == E_NOT_SUFFICIENT_BUFFER && n == 1);
+    CHECK(IDWriteTextLayout_GetClusterMetrics(l, cm, 3, &n) == E_NOT_SUFFICIENT_BUFFER && n == 11);
+    CHECK(IDWriteTextLayout_GetMetrics(l, NULL) == E_INVALIDARG);
+    /* drawing: one glyph run on the baseline */
+    draw(l, 10, 20);
+    CHECK(ndruns == 1 && druns[0].n == 11 && CLOSE(druns[0].x, 10) && CLOSE(druns[0].y, 20 + lm[0].baseline) && druns[0].pos == 0 && druns[0].len == 11 && druns[0].level == 0);
+    CHECK(druns[0].mode == DWRITE_MEASURING_MODE_NATURAL && nul == 0 && nobj == 0);
+    CHECK(IDWriteTextLayout_Draw(l, NULL, NULL, 0, 0) == E_INVALIDARG);
+    /* hit testing */
+    FLOAT hx = -1, hy = -1; DWRITE_HIT_TEST_METRICS ht; BOOL trailing = 2, inside = 2;
+    CHECK(IDWriteTextLayout_HitTestTextPosition(l, 0, FALSE, &hx, &hy, &ht) == S_OK && hx == 0 && hy == 0 && ht.textPosition == 0 && ht.length == 1 && CLOSE(ht.width, cm[0].width) && ht.isText);
+    CHECK(IDWriteTextLayout_HitTestTextPosition(l, 0, TRUE, &hx, &hy, &ht) == S_OK && CLOSE(hx, cm[0].width));
+    CHECK(IDWriteTextLayout_HitTestTextPosition(l, 6, FALSE, &hx, &hy, &ht) == S_OK && CLOSE(hx, hello + cm[5].width) && ht.textPosition == 6);
+    CHECK(IDWriteTextLayout_HitTestTextPosition(l, 11, FALSE, &hx, &hy, &ht) == S_OK && CLOSE(hx, all));   /* the end */
+    CHECK(IDWriteTextLayout_HitTestTextPosition(l, 0, FALSE, NULL, &hy, &ht) == E_INVALIDARG);
+    CHECK(IDWriteTextLayout_HitTestPoint(l, cm[0].width * 0.25f, 5, &trailing, &inside, &ht) == S_OK && ht.textPosition == 0 && !trailing && inside);
+    CHECK(IDWriteTextLayout_HitTestPoint(l, cm[0].width * 0.75f, 5, &trailing, &inside, &ht) == S_OK && ht.textPosition == 0 && trailing && inside);
+    CHECK(IDWriteTextLayout_HitTestPoint(l, all + 50, 5, &trailing, &inside, &ht) == S_OK && ht.textPosition == 10 && trailing && !inside);
+    CHECK(IDWriteTextLayout_HitTestPoint(l, -5, 500, &trailing, &inside, &ht) == S_OK && ht.textPosition == 0 && !trailing && !inside);
+    DWRITE_HIT_TEST_METRICS hr[4];
+    CHECK(IDWriteTextLayout_HitTestTextRange(l, 0, 5, 100, 200, hr, 4, &n) == S_OK && n == 1 && hr[0].textPosition == 0 && hr[0].length == 5 && CLOSE(hr[0].width, hello) && CLOSE(hr[0].left, 100) && CLOSE(hr[0].top, 200));
+    CHECK(IDWriteTextLayout_HitTestTextRange(l, 0, 5, 0, 0, hr, 0, &n) == E_NOT_SUFFICIENT_BUFFER && n == 1);
+    /* ranges: formatting set on part of the text */
+    DWRITE_TEXT_RANGE r2 = { 2, 3 }, got = { 0, 0 };
+    DWRITE_FONT_WEIGHT w = 0;
+    CHECK(IDWriteTextLayout_SetFontWeight(l, DWRITE_FONT_WEIGHT_BOLD, r2) == S_OK);
+    CHECK(IDWriteTextLayout_GetFontWeight(l, 3, &w, &got) == S_OK && w == DWRITE_FONT_WEIGHT_BOLD && got.startPosition == 2 && got.length == 3);
+    CHECK(IDWriteTextLayout_GetFontWeight(l, 0, &w, &got) == S_OK && w == DWRITE_FONT_WEIGHT_NORMAL && got.startPosition == 0 && got.length == 2);
+    CHECK(IDWriteTextLayout_GetFontWeight(l, 6, &w, &got) == S_OK && w == DWRITE_FONT_WEIGHT_NORMAL && got.startPosition == 5 && got.length == ~0u - 5);   /* to ~0u */
+    CHECK(IDWriteTextLayout_SetFontWeight(l, 0, r2) == E_INVALIDARG && IDWriteTextLayout_SetFontSize(l, 0, r2) == E_INVALIDARG && IDWriteTextLayout_SetFontFamilyName(l, NULL, r2) == E_INVALIDARG);
+    DWRITE_TEXT_RANGE huge = { 8, 0xfffffff0 };   /* past the end: kept as set */
+    CHECK(IDWriteTextLayout_SetFontSize(l, 20.0f, huge) == S_OK);
+    FLOAT fs = 0;
+    CHECK(IDWriteTextLayout_GetFontSize(l, 10, &fs, &got) == S_OK && fs == 20.0f && got.startPosition == 8 && got.length == 0xfffffff0);
+    CHECK(IDWriteTextLayout_SetFontSize(l, 16.0f, huge) == S_OK && IDWriteTextLayout_GetFontSize(l, 0, &fs, &got) == S_OK && got.startPosition == 0 && got.length == ~0u);   /* merged again */
+    CHECK(IDWriteTextLayout_SetFontFamilyName(l, L"Courier New", r2) == S_OK && IDWriteTextLayout_GetFontFamilyName(l, 2, name, 64, &got) == S_OK && !wcscmp(name, L"Courier New"));
+    CHECK(IDWriteTextLayout_GetFontFamilyName(l, 0, name, 64, NULL) == S_OK && !wcscmp(name, L"Arial"));
+    draw(l, 0, 0);
+    CHECK(ndruns == 3 && druns[1].pos == 2 && druns[1].len == 3);   /* a run per formatting */
+    /* underline */
+    CHECK(IDWriteTextLayout_SetUnderline(l, TRUE, r2) == S_OK);
+    draw(l, 0, 0);
+    CHECK(nul == 1 && dul[0].w > 0);
+    IDWriteTextLayout_Release(l);
+
+    /* ---- wrapping */
+    l = layout(f, fmt, L"Hello world", hello + cm[5].width + 2, 100);
+    lines_of(l); tm = tmetrics(l);
+    CHECK(nlm == 2 && lm[0].length == 6 && lm[0].trailingWhitespaceLength == 1 && lm[1].length == 5 && tm.lineCount == 2);
+    CHECK(CLOSE(tm.width, hello > world ? hello : world) && CLOSE(tm.height, lm[0].height + lm[1].height));
+    CHECK(IDWriteTextLayout_HitTestTextPosition(l, 6, FALSE, &hx, &hy, &ht) == S_OK && hx == 0 && CLOSE(hy, lm[0].height));
+    draw(l, 0, 0);
+    CHECK(ndruns == 2 && CLOSE(druns[1].y - druns[0].y, lm[0].height));
+    /* no wrapping */
+    CHECK(IDWriteTextLayout_SetWordWrapping(l, DWRITE_WORD_WRAPPING_NO_WRAP) == S_OK);
+    lines_of(l); CHECK(nlm == 1);
+    CHECK(IDWriteTextLayout_SetWordWrapping(l, 9) == E_INVALIDARG);
+    IDWriteTextLayout_Release(l);
+    /* a word wider than the box: broken inside (WRAP), kept whole (WHOLE_WORD) */
+    l = layout(f, fmt, L"Helloworld", hello * 0.7f, 100);
+    lines_of(l); CHECK(nlm >= 2);
+    CHECK(IDWriteTextLayout_SetWordWrapping(l, DWRITE_WORD_WRAPPING_WHOLE_WORD) == S_OK);
+    lines_of(l); CHECK(nlm == 1);
+    CHECK(IDWriteTextLayout_SetWordWrapping(l, DWRITE_WORD_WRAPPING_CHARACTER) == S_OK);
+    lines_of(l); CHECK(nlm >= 2);
+    IDWriteTextLayout_Release(l);
+    /* newlines: mandatory breaks, a final empty line, CR LF as one cluster */
+    l = layout(f, fmt, L"a\r\nb\n", 1000, 100);
+    lines_of(l);
+    CHECK(nlm == 3 && lm[0].length == 3 && lm[0].newlineLength == 2 && lm[0].trailingWhitespaceLength == 2 && lm[1].length == 2 && lm[1].newlineLength == 1 && lm[2].length == 0 && lm[2].height > 0);
+    clusters_of(l); CHECK(ncm == 4 && cm[1].isNewline && cm[1].length == 2 && cm[1].width == 0);
+    IDWriteTextLayout_Release(l);
+    /* no text: one line of the format's height */
+    l = layout(f, fmt, L"", 1000, 100);
+    lines_of(l); tm = tmetrics(l);
+    CHECK(nlm == 1 && lm[0].length == 0 && lm[0].height > 0 && tm.width == 0);
+    clusters_of(l); CHECK(ncm == 0);
+    CHECK(IDWriteTextLayout_HitTestTextPosition(l, 0, FALSE, &hx, &hy, &ht) == S_OK && hx == 0 && ht.length == 0);
+    IDWriteTextLayout_Release(l);
+    CHECK(IDWriteFactory_CreateTextLayout(f, L"x", 1, NULL, 10, 10, &l) == E_INVALIDARG);
+    CHECK(IDWriteFactory_CreateTextLayout(f, NULL, 1, fmt, 10, 10, &l) == E_INVALIDARG);
+    CHECK(IDWriteFactory_CreateTextLayout(f, L"x", 1, fmt, -1, 10, &l) == E_INVALIDARG);
+
+    /* ---- alignment */
+    l = layout(f, fmt, L"Hello", 300, 100);
+    CHECK(IDWriteTextLayout_SetTextAlignment(l, DWRITE_TEXT_ALIGNMENT_CENTER) == S_OK);
+    tm = tmetrics(l); CHECK(CLOSE(tm.left, (300 - hello) / 2));
+    CHECK(IDWriteTextLayout_SetTextAlignment(l, DWRITE_TEXT_ALIGNMENT_TRAILING) == S_OK);
+    tm = tmetrics(l); CHECK(CLOSE(tm.left, 300 - hello));
+    draw(l, 0, 0); CHECK(ndruns == 1 && CLOSE(druns[0].x, 300 - hello));
+    CHECK(IDWriteTextLayout_SetTextAlignment(l, DWRITE_TEXT_ALIGNMENT_LEADING) == S_OK && IDWriteTextLayout_SetReadingDirection(l, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT) == S_OK);
+    tm = tmetrics(l); CHECK(CLOSE(tm.left, 300 - hello));   /* leading is the right in RTL paragraphs */
+    CHECK(IDWriteTextLayout_SetReadingDirection(l, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT) == S_OK && IDWriteTextLayout_SetParagraphAlignment(l, DWRITE_PARAGRAPH_ALIGNMENT_CENTER) == S_OK);
+    tm = tmetrics(l); CHECK(CLOSE(tm.top, (100 - tm.height) / 2));
+    CHECK(IDWriteTextLayout_SetParagraphAlignment(l, DWRITE_PARAGRAPH_ALIGNMENT_FAR) == S_OK);
+    tm = tmetrics(l); CHECK(CLOSE(tm.top, 100 - tm.height));
+    CHECK(IDWriteTextLayout_SetParagraphAlignment(l, DWRITE_PARAGRAPH_ALIGNMENT_NEAR) == S_OK);
+    /* uniform line spacing */
+    CHECK(IDWriteTextLayout_SetLineSpacing(l, DWRITE_LINE_SPACING_METHOD_UNIFORM, 30, 20) == S_OK);
+    lines_of(l); CHECK(nlm == 1 && lm[0].height == 30 && lm[0].baseline == 20);
+    CHECK(IDWriteTextLayout_SetMaxWidth(l, -1) == E_INVALIDARG && IDWriteTextLayout_GetMaxWidth(l) == 300);
+    IDWriteTextLayout_Release(l);
+    /* justified: the first line fills the box */
+    l = layout(f, fmt, L"aa bb cc dd", 0, 100);
+    clusters_of(l);
+    { FLOAT w2 = cm[0].width * 4 + cm[2].width * 2 + 4; CHECK(IDWriteTextLayout_SetMaxWidth(l, w2 + 10) == S_OK && IDWriteTextLayout_SetTextAlignment(l, DWRITE_TEXT_ALIGNMENT_JUSTIFIED) == S_OK);
+      lines_of(l); CHECK(nlm >= 2);
+      CHECK(IDWriteTextLayout_HitTestTextPosition(l, lm[0].length - lm[0].trailingWhitespaceLength - 1, TRUE, &hx, &hy, &ht) == S_OK && CLOSE(hx, w2 + 10)); }
+    IDWriteTextLayout_Release(l);
+    /* tabs: to the incremental tab stop */
+    l = layout(f, fmt, L"a\tb", 1000, 100);
+    CHECK(IDWriteTextLayout_HitTestTextPosition(l, 2, FALSE, &hx, &hy, &ht) == S_OK && CLOSE(hx, 64));
+    IDWriteTextLayout_Release(l);
+
+    /* ---- bidi: an RTL run inside LTR text is drawn right to left */
+    l = layout(f, fmt, L"ab \x05e9\x05dc\x05d5\x05dd", 1000, 100);
+    clusters_of(l);
+    CHECK(ncm == 7 && cm[3].isRightToLeft && !cm[0].isRightToLeft);
+    FLOAT x3, x4;
+    CHECK(IDWriteTextLayout_HitTestTextPosition(l, 3, FALSE, &x3, &hy, &ht) == S_OK && IDWriteTextLayout_HitTestTextPosition(l, 4, FALSE, &x4, &hy, &ht) == S_OK && x3 > x4 && ht.bidiLevel == 1);
+    draw(l, 0, 0);
+    CHECK(ndruns == 2 && druns[1].level == 1 && druns[1].pos == 3 && druns[1].x > druns[0].x);
+    CHECK(IDWriteTextLayout_HitTestTextRange(l, 1, 4, 0, 0, hr, 4, &n) == S_OK && n == 2);   /* two pieces: "b " and one Hebrew letter */
+    IDWriteTextLayout_Release(l);
+
+    /* ---- font fallback: CJK text in a Latin font */
+    l = layout(f, fmt, L"a\x65e5\x672c", 1000, 100);
+    draw(l, 0, 0);
+    CHECK(ndruns == 2 && druns[1].g0 != 0 && druns[1].face != druns[0].face);
+    IDWriteTextLayout_Release(l);
+
+    /* ---- trimming: a line too wide for the box ends in the sign */
+    l = layout(f, fmt, L"Hello world, this is long", 60, 100);
+    trim.granularity = DWRITE_TRIMMING_GRANULARITY_CHARACTER; trim.delimiter = 0; trim.delimiterCount = 0;
+    CHECK(IDWriteTextLayout_SetWordWrapping(l, DWRITE_WORD_WRAPPING_NO_WRAP) == S_OK && IDWriteTextLayout_SetTrimming(l, &trim, sign) == S_OK);
+    lines_of(l); tm = tmetrics(l);
+    CHECK(nlm == 1 && lm[0].isTrimmed && tm.width <= 60.01f && tm.width > 30);
+    draw(l, 0, 0);
+    CHECK(nobj == 1 && dobj[0].o == sign && ndruns == 1 && druns[0].n < 25 && dobj[0].x + im.width <= 60.01f);
+    CHECK(IDWriteTextLayout_HitTestTextPosition(l, 20, FALSE, &hx, &hy, &ht) == S_OK && ht.isTrimmed);
+    /* lines past the height: the last line that fits is trimmed, the rest hidden */
+    CHECK(IDWriteTextLayout_SetWordWrapping(l, DWRITE_WORD_WRAPPING_WRAP) == S_OK && IDWriteTextLayout_SetMaxHeight(l, lm[0].height * 1.5f) == S_OK);
+    lines_of(l);
+    CHECK(nlm >= 3 && lm[0].isTrimmed && !lm[1].isTrimmed);
+    draw(l, 0, 0);
+    CHECK(nobj == 1 && ndruns == 1);
+    IDWriteTextLayout_Release(l);
+
+    /* ---- inline objects */
+    l = layout(f, fmt, L"aXb", 1000, 100);
+    DWRITE_TEXT_RANGE r1 = { 1, 1 }; IDWriteInlineObject *io = NULL;
+    CHECK(IDWriteTextLayout_SetInlineObject(l, &inline_obj, r1) == S_OK && IDWriteTextLayout_GetInlineObject(l, 1, &io, &got) == S_OK && io == &inline_obj && got.startPosition == 1 && got.length == 1);
+    clusters_of(l);
+    CHECK(ncm == 3 && cm[1].width == 30);
+    draw(l, 0, 0);
+    CHECK(nobj == 1 && dobj[0].o == &inline_obj && CLOSE(dobj[0].x, cm[0].width) && ndruns == 2);
+    CHECK(IDWriteTextLayout_HitTestTextPosition(l, 1, FALSE, &hx, &hy, &ht) == S_OK && !ht.isText && CLOSE(ht.width, 30));
+    IDWriteTextLayout_Release(l);
+
+    /* ---- GDI-compatible layout: whole-pixel advances */
+    IDWriteTextLayout *gl = NULL;
+    CHECK(IDWriteFactory_CreateGdiCompatibleTextLayout(f, L"Hello world", 11, fmt, 1000, 100, 1.0f, NULL, FALSE, &gl) == S_OK && gl);
+    if (gl) {
+        clusters_of(gl);
+        for (UINT32 i = 0; i < ncm; i++) CHECK(cm[i].width == floorf(cm[i].width));
+        draw(gl, 0, 0);
+        CHECK(ndruns == 1 && druns[0].mode == DWRITE_MEASURING_MODE_GDI_CLASSIC);
+        IDWriteTextLayout_Release(gl);
+    }
+    DWRITE_MATRIX singular = { 0, 0, 0, 0, 0, 0 };
+    CHECK(IDWriteFactory_CreateGdiCompatibleTextLayout(f, L"x", 1, fmt, 10, 10, 1.0f, &singular, FALSE, &gl) == E_INVALIDARG);
+
+    /* a layout is a format too */
+    l = layout(f, fmt, L"x", 10, 10);
+    IDWriteTextFormat *asfmt = NULL;
+    CHECK(IDWriteTextLayout_QueryInterface(l, &IID_IDWriteTextFormat_, (void **)&asfmt) == S_OK && asfmt);
+    if (asfmt) { CHECK(IDWriteTextFormat_GetFontSize(asfmt) == 16.0f); IDWriteTextFormat_Release(asfmt); }
+    IDWriteTextLayout_Release(l);
+    test_layout_review139(f, fmt);
+    if (sign) IDWriteInlineObject_Release(sign);
+    IDWriteTextFormat_Release(fmt);
+}
+
 int main(void)
 {
     IDWriteFactory *f = NULL;
@@ -505,6 +940,7 @@ int main(void)
     CHECK(IDWriteGdiInterop_CreateFontFromLOGFONT(gdi, &lf, &none_font) == DWRITE_E_NOFONT && !none_font);
 
     test_text_analysis(f, coll, face);
+    test_text_layout(f);
 
     if (lf_font) IDWriteFont_Release(lf_font);
     IDWriteGdiInterop_Release(gdi);

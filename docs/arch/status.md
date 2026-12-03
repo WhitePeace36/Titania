@@ -61,7 +61,8 @@ checks on Weston; `make check32` runs the suite as 32-bit programs):
 - GDI rendering into window surfaces; OpenGL/WGL on EGL ([graphics.md](graphics.md)).
 - DirectWrite (`dwrite*.cpp`, no Microsoft redistributable exists): fonts on fontconfig/FreeType, the text
   analyzer (ICU scripts, bidi, line breaks; HarfBuzz shaping and placements, a cmap fallback without it),
-  number substitution and typography.
+  number substitution, typography, text formats and layouts (wrapping, bidi reordering, alignment,
+  trimming, font fallback, hit testing, drawing through IDWriteTextRenderer; horizontal text only).
 - Directory change notifications on inotify (`dirwatch.cpp`); pdh CPU/memory counters.
 - `KUSER_SHARED_DATA` at 0x7FFE0000 (`kuser.cpp`); lock-free handle lookups; named objects
   and builtin exports looked up through hash tables (BENCHMARKS.md has the numbers).
