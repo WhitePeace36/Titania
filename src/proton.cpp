@@ -187,6 +187,8 @@ int tt_proton_search(const char *fname, char *out, size_t n)
         return pick(exists_ci(comp_dir("nvapi"), fname, out, n));
     }
     if (in_list(fname, ddraw)) return pick(exists_ci(comp_dir("d7vk"), fname, out, n));
+    /* AMD's FSR 4 upgrade library, which Proton ships in contrib/ (src/amd_gpu.cpp, FSR4_UPGRADE) */
+    if (TT_64 && !strcasecmp(fname, "amdxcffx64.dll")) return pick(exists_ci(proton_root + "/../contrib", fname, out, n));
     return 0;
 }
 /* loader.cpp: directories with Proton's Wine PE DLLs for the vetted fallback list */

@@ -1127,6 +1127,8 @@ static RECT monitor_rect(int i)
     int x = (int)lround((m->x - p->x) * s), y = (int)lround((m->y - p->y) * s);
     return (RECT){ x, y, x + monitor_w(m), y + monitor_h(m) };
 }
+/* src/amd_gpu.cpp: a monitor's desktop rectangle as GetMonitorInfo reports it to this process */
+RECT tt_user_monitor_rect(int i) { return monitor_rect(i); }
 #define HMONITOR_OF(i) ((HMONITOR)(uintptr_t)(0x6D000 + (i)))
 static int monitor_index(HMONITOR h) { uintptr_t v = (uintptr_t)h; return (v >= 0x6D000 && v < 0x6D000 + 16) ? (int)(v - 0x6D000) : -1; }
 

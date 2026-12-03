@@ -1,0 +1,517 @@
+/*
+ * What AMD's driver libraries know about the GPUs and monitors, from the host: Vulkan (names, IDs,
+ * memory heaps, PCI address), the amdgpu kernel driver (AMDGPU_INFO_DEV_INFO: ASIC family, compute
+ * units, render backends, clocks, memory type and bus width) and the monitors user32 reports, with
+ * the HDR state DXGI (DXVK) reports. Shared by amd_ags (src/amd_ags.cpp) and ADL (src/amd_adl.cpp).
+ *
+ * Also amdxc64.dll, the 64-bit D3D12 driver library on Windows. VKD3D-Proton loads it on AMD GPUs
+ * when it runs on winevulkan (Titania's vulkan-1 answers to that name), so that AMD's FidelityFX and
+ * Anti-Lag code, which looks for amdxc64.dll and calls AmdExtD3DCreateInterface, finds it:
+ *   IAmdExtAntiLagApi  VKD3D-Proton's own implementation on the D3D12 device (VK_AMD_anti_lag)
+ *   IAmdExtFfxApi      UpdateFfxApiProvider: with FSR4_UPGRADE=1 (or PROTON_FSR4_UPGRADE=1) AMD's
+ *                      amdxcffx64.dll replaces the game's FSR 3.1 with FSR 4 (from the prefix's system32
+ *                      or an installed Proton's contrib/, src/proton.cpp), when the D3D12 device runs FSR 4:
+ *                      VKD3D-Proton reports D3D12_AGS_EXTENSION_WMMA_FP8 (VK_KHR_cooperative_matrix +
+ *                      VK_EXT_shader_float8: RDNA4 on RADV; RDNA3 only with an emulating build). Otherwise
+ *                      E_NOINTERFACE, as a driver without FSR 4 answers, and the game keeps its own FSR.
+ *   IAmdExtD3DFactory  the driver's factory; its IAmdExtD3DShaderIntrinsics answers E_NOTIMPL to every call
+ *                      (VKD3D-Proton implements AGS's intrinsics, not the driver's own).
+ * Not the real driver's amdxc64.dll: that one assumes AMD's own ID3D12Device and crashes on VKD3D-Proton's.
+ */
+#include "amd_gpu.h"
+#include "display.h"
+#include <vulkan/vulkan.h>
+#include <dirent.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#include <drm/drm.h>
+#include <drm/amdgpu_drm.h>
+#include <algorithm>
+#include <vector>
+
+const char tt_amd_driver_version[] = "99.19.02-230831a-396538C-AMD-Software-Adrenalin-Edition";
+const char tt_amd_software_version[] = "99.10.2";
+
+/* a switch in the Windows environment (what the program and its parent set), else the host's */
+static bool env_on(const char *n)
+{
+    char *w = tt_env_get(n);
+    bool r = w ? *w && strcmp(w, "0") : false;
+    if (!w) { const char *v = getenv(n); r = v && *v && strcmp(v, "0"); }
+    free(w);
+    return r;
+}
+static bool amd_hidden(void) { return env_on("PROTON_HIDE_AMD_GPU") || env_on("WINE_HIDE_AMD_GPU"); }
+
+bool tt_amd_gpu_installed(void)
+{
+    static int state;   /* 0 unknown, 1 yes, -1 no (a benign race: every thread computes the same) */
+    int s = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+    if (!s) {
+        s = -1;
+        if (!amd_hidden())
+            if (DIR *d = opendir("/sys/class/drm")) {
+                while (dirent *e = readdir(d)) {
+                    if (strncmp(e->d_name, "card", 4) || strchr(e->d_name, '-')) continue;
+                    char p[300]; snprintf(p, sizeof p, "/sys/class/drm/%s/device/vendor", e->d_name);
+                    FILE *f = fopen(p, "r");
+                    if (!f) continue;
+                    unsigned v = 0; if (fscanf(f, "%x", &v) != 1) v = 0;
+                    fclose(f);
+                    if (v == 0x1002) { s = 1; break; }
+                }
+                closedir(d);
+            }
+        __atomic_store_n(&state, s, __ATOMIC_RELEASE);
+    }
+    return s > 0;
+}
+
+void tt_gpu_sysfs(const tt_gpu &g, char *out, size_t n)
+{
+    if (!g.pci) { if (n) *out = 0; return; }
+    snprintf(out, n, "/sys/bus/pci/devices/%04x:%02x:%02x.%x", g.domain, g.bus, g.dev, g.func);
+}
+long long tt_gpu_sysfs_int(const tt_gpu &g, const char *rel, long long fallback)
+{
+    char p[512]; tt_gpu_sysfs(g, p, sizeof p);
+    if (!*p) return fallback;
+    size_t l = strlen(p); snprintf(p + l, sizeof p - l, "/%s", rel);
+    FILE *f = fopen(p, "r");
+    if (!f) return fallback;
+    long long v;
+    if (fscanf(f, "%lli", &v) != 1) v = fallback;
+    fclose(f);
+    return v;
+}
+
+/* the name of the kernel driver behind a DRM node ("amdgpu", "radeon", ...) */
+static bool drm_driver_is(int fd, const char *want)
+{
+    char name[32] = "";
+    drm_version v;
+    memset(&v, 0, sizeof v);
+    v.name = name; v.name_len = sizeof name - 1;
+    if (ioctl(fd, DRM_IOCTL_VERSION, &v)) return false;
+    name[v.name_len < sizeof name ? v.name_len : sizeof name - 1] = 0;
+    return !strcmp(name, want);
+}
+
+/* ---- amdgpu: AMDGPU_INFO_DEV_INFO on the GPU's render node */
+static int asic_family(uint32_t family, uint32_t erev)
+{
+    switch (family) {
+    case AMDGPU_FAMILY_SI: return TT_ASIC_GCN1;                  /* Tahiti, Pitcairn, Verde, Oland, Hainan */
+    case AMDGPU_FAMILY_CI: case AMDGPU_FAMILY_KV: return TT_ASIC_GCN2;   /* Bonaire, Hawaii; Kaveri (AGS: GCN2) */
+    case AMDGPU_FAMILY_CZ: return TT_ASIC_GCN2;                  /* AGS counts Carrizo as GCN2 */
+    case AMDGPU_FAMILY_VI: return erev >= 0x50 ? TT_ASIC_GCN4 : TT_ASIC_GCN3;   /* Polaris from 0x50; Tonga, Fiji below */
+    case AMDGPU_FAMILY_AI: case AMDGPU_FAMILY_RV: return TT_ASIC_VEGA;
+    case AMDGPU_FAMILY_NV: return erev >= 0x28 ? TT_ASIC_RDNA2 : TT_ASIC_RDNA;   /* Navi 2x from 0x28 */
+    case AMDGPU_FAMILY_VGH: case AMDGPU_FAMILY_YC: case AMDGPU_FAMILY_GC_10_3_6: case AMDGPU_FAMILY_GC_10_3_7: return TT_ASIC_RDNA2;
+    case AMDGPU_FAMILY_GC_11_0_0: case AMDGPU_FAMILY_GC_11_0_1: case AMDGPU_FAMILY_GC_11_5_0: case 154: return TT_ASIC_RDNA3;
+    case AMDGPU_FAMILY_GC_12_0_0: return TT_ASIC_RDNA4;
+    }
+    if (family > AMDGPU_FAMILY_GC_12_0_0) return TT_ASIC_RDNA4;   /* newer than this table: the newest we know */
+    if (family && family < AMDGPU_FAMILY_SI) return TT_ASIC_PREGCN;
+    return TT_ASIC_UNKNOWN;
+}
+static void amdgpu_info(tt_gpu &g)
+{
+    char dir[512]; tt_gpu_sysfs(g, dir, sizeof dir);
+    if (!*dir) return;
+    strncat(dir, "/drm", sizeof dir - strlen(dir) - 1);
+    DIR *d = opendir(dir);
+    if (!d) return;
+    char node[300] = "";
+    while (dirent *e = readdir(d)) if (!strncmp(e->d_name, "renderD", 7)) { snprintf(node, sizeof node, "/dev/dri/%s", e->d_name); break; }
+    closedir(d);
+    if (!*node) return;
+    int fd = open(node, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    /* DRM ioctls are numbered per driver: AMDGPU_INFO only on a node amdgpu drives (radeon, a VM's virtual GPU or a
+     * passthrough oddity give the same number another meaning) */
+    if (!drm_driver_is(fd, "amdgpu")) { close(fd); return; }
+    drm_amdgpu_info_device info;
+    memset(&info, 0, sizeof info);
+    drm_amdgpu_info q;
+    memset(&q, 0, sizeof q);
+    q.return_pointer = (uint64_t)(uintptr_t)&info;
+    q.return_size = sizeof info;
+    q.query = AMDGPU_INFO_DEV_INFO;
+    int r = ioctl(fd, DRM_IOCTL_AMDGPU_INFO, &q);
+    close(fd);
+    if (r) return;
+    g.amdgpu = true;
+    g.asic_family = asic_family(info.family, info.external_rev);
+    g.num_cu = (int)info.cu_active_number;
+    g.num_wgp = g.asic_family >= TT_ASIC_RDNA ? g.num_cu / 2 : 0;
+    g.num_rops = (int)info.num_rb_pipes * 4;   /* 4 colour ROPs per render backend */
+    g.core_mhz = (int)((info.max_engine_clock + 500) / 1000);   /* kHz */
+    g.mem_mhz = (int)((info.max_memory_clock + 500) / 1000);
+    g.vram_bits = (int)info.vram_bit_width;
+    /* transfers per memory clock as the kernel reports the clock */
+    int per_clock = 0;
+    static const char *const names[] = { "Unknown", "GDDR1", "DDR2", "GDDR3", "GDDR4", "GDDR5", "HBM", "DDR3", "DDR4",
+                                         "GDDR6", "DDR5", "LPDDR4", "LPDDR5", "HBM3E", "HBM4" };
+    g.vram_type = info.vram_type < sizeof names / sizeof *names ? names[info.vram_type] : "Unknown";
+    switch (info.vram_type) {
+    case AMDGPU_VRAM_TYPE_DDR2: case AMDGPU_VRAM_TYPE_DDR3: case AMDGPU_VRAM_TYPE_DDR4: case AMDGPU_VRAM_TYPE_LPDDR4:
+    case AMDGPU_VRAM_TYPE_HBM: case AMDGPU_VRAM_TYPE_HBM3E: case AMDGPU_VRAM_TYPE_HBM4: case AMDGPU_VRAM_TYPE_GDDR3:
+        per_clock = 2; break;
+    case AMDGPU_VRAM_TYPE_GDDR5: case AMDGPU_VRAM_TYPE_DDR5: case AMDGPU_VRAM_TYPE_LPDDR5: per_clock = 4; break;
+    case AMDGPU_VRAM_TYPE_GDDR6: per_clock = 16; break;
+    }
+    g.mem_bandwidth = (int)((uint64_t)info.max_memory_clock * per_clock * info.vram_bit_width / 8 / 1000);   /* kHz * bytes -> MB/s */
+    g.tflops = (float)((double)info.max_engine_clock * 1e3 * g.num_cu * 64 * 2 / 1e12);   /* 64 lanes, FMA = 2 ops */
+    if (info.ids_flags & AMDGPU_IDS_FLAGS_FUSION) g.integrated = true;
+}
+
+/* ---- Vulkan */
+static pthread_mutex_t gpu_lock = PTHREAD_MUTEX_INITIALIZER;
+static tt_gpu *gpus;
+static int gpu_count = -1;
+
+static bool has_ext(const std::vector<VkExtensionProperties> &e, const char *name)
+{
+    for (auto &x : e) if (!strcmp(x.extensionName, name)) return true;
+    return false;
+}
+static void enumerate(std::vector<tt_gpu> &out)
+{
+    void *lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) return;
+    auto gipa = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
+    auto create = gipa ? (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance") : nullptr;
+    VkInstance inst = VK_NULL_HANDLE;
+    VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "titania-amd", 1, "titania", 1, VK_API_VERSION_1_1 };
+    VkInstanceCreateInfo ci = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &app, 0, NULL, 0, NULL };
+    if (!create || create(&ci, NULL, &inst) != VK_SUCCESS) { dlclose(lib); return; }
+#define VKF(n) auto n = (PFN_##n)gipa(inst, #n)
+    VKF(vkDestroyInstance); VKF(vkEnumeratePhysicalDevices); VKF(vkGetPhysicalDeviceProperties2);
+    VKF(vkGetPhysicalDeviceMemoryProperties); VKF(vkEnumerateDeviceExtensionProperties);
+#undef VKF
+    uint32_t n = 0;
+    std::vector<VkPhysicalDevice> pds;
+    if (vkEnumeratePhysicalDevices && vkGetPhysicalDeviceProperties2 && vkEnumeratePhysicalDevices(inst, &n, NULL) == VK_SUCCESS) {
+        pds.resize(n);
+        if (vkEnumeratePhysicalDevices(inst, &n, pds.data()) < 0) n = 0;
+        pds.resize(n);
+    }
+    for (VkPhysicalDevice pd : pds) {
+        uint32_t ne = 0;
+        vkEnumerateDeviceExtensionProperties(pd, NULL, &ne, NULL);
+        std::vector<VkExtensionProperties> exts(ne);
+        vkEnumerateDeviceExtensionProperties(pd, NULL, &ne, exts.data());
+        exts.resize(ne);
+        VkPhysicalDevicePCIBusInfoPropertiesEXT pci = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT, NULL, 0, 0, 0, 0 };
+        VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, NULL, {} };
+        bool have_pci = has_ext(exts, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME);
+        if (have_pci) p2.pNext = &pci;
+        vkGetPhysicalDeviceProperties2(pd, &p2);
+        const VkPhysicalDeviceProperties &p = p2.properties;
+        /* DXGI's adapters: DXVK lists GPUs, not CPU rasterisers or virtual devices */
+        if (p.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && p.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) continue;
+        tt_gpu g;
+        memset(&g, 0, sizeof g);
+        g.vendor = p.vendorID; g.device = p.deviceID;
+        snprintf(g.name, sizeof g.name, "%s", p.deviceName);
+        g.integrated = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        VkPhysicalDeviceMemoryProperties mp;
+        vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+        for (uint32_t i = 0; i < mp.memoryHeapCount; i++) {
+            uint64_t s = mp.memoryHeaps[i].size;
+            if (mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) g.local_bytes = std::max(g.local_bytes, s);
+            else g.shared_bytes = std::max(g.shared_bytes, s);
+        }
+        g.vram_type = "Unknown";
+        if (have_pci) {
+            g.pci = true; g.domain = pci.pciDomain; g.bus = pci.pciBus; g.dev = pci.pciDevice; g.func = pci.pciFunction;
+            g.revision = (uint32_t)tt_gpu_sysfs_int(g, "revision", 0);
+            g.subsys = (uint32_t)(tt_gpu_sysfs_int(g, "subsystem_device", 0) << 16 | tt_gpu_sysfs_int(g, "subsystem_vendor", 0));
+        }
+        if (g.vendor == 0x1002) amdgpu_info(g);
+        out.push_back(g);
+    }
+    vkDestroyInstance(inst, NULL);
+    dlclose(lib);
+    /* DXVK's adapter order: discrete GPUs before integrated ones, otherwise as Vulkan enumerates them */
+    std::stable_sort(out.begin(), out.end(), [](const tt_gpu &a, const tt_gpu &b) { return !a.integrated && b.integrated; });
+}
+
+int tt_gpu_list(const tt_gpu **out)
+{
+    tt::ScopedLock l(gpu_lock);
+    if (gpu_count < 0) {
+        std::vector<tt_gpu> v;
+        enumerate(v);
+        gpus = (tt_gpu *)calloc(v.size() + 1, sizeof *gpus);
+        if (!v.empty()) memcpy(gpus, v.data(), v.size() * sizeof *gpus);
+        gpu_count = (int)v.size();
+        for (auto &g : v)
+            TT_TRACE("amd: GPU %04x:%04x \"%s\" %s, %llu MiB, family %d, %d CUs, %d/%d MHz\n", g.vendor, g.device, g.name,
+                     g.integrated ? "integrated" : "discrete", (unsigned long long)(g.local_bytes >> 20), g.asic_family, g.num_cu, g.core_mhz, g.mem_mhz);
+    }
+    *out = gpus;
+    return gpu_count;
+}
+bool tt_gpu_is_amd(const tt_gpu &g) { return g.vendor == 0x1002 && !amd_hidden(); }
+int tt_gpu_amd_count(void)
+{
+    const tt_gpu *g; int n = tt_gpu_list(&g), c = 0;
+    for (int i = 0; i < n; i++) c += tt_gpu_is_amd(g[i]);
+    return c;
+}
+
+/* ---- native DLLs */
+void *tt_amd_native_proc(const char *dll, const char *fn)
+{
+    DWORD err;
+    tt_module *m = tt_load_library(dll, &err);
+    if (m) tt_process_attach_all();   /* DllMain of DXVK / VKD3D-Proton */
+    return m ? tt_get_proc_address(m, fn, 0) : nullptr;
+}
+
+/* ---- monitors */
+RECT tt_user_monitor_rect(int i);   /* user32.cpp */
+using namespace amd_ifaces;
+typedef HRESULT (WINAPI *create_factory1_t)(const GUID &, void **);
+
+/* the EDID's display range limits (descriptor 0xFD): the vertical rates, false without one */
+static bool edid_vrange(const tt_display_mon &mon, float *lo, float *hi)
+{
+    if (!mon.edid_ok || mon.edid_len < 128) return false;
+    for (int o = 54; o <= 108; o += 18) {
+        const uint8_t *d = mon.edid + o;
+        if (d[0] || d[1] || d[2] || d[3] != 0xFD) continue;
+        int min = d[5] + (d[4] & 1 ? 255 : 0), max = d[6] + (d[4] & 2 ? 255 : 0);   /* EDID 1.4 rate offsets */
+        if (!min || max < min) return false;
+        *lo = (float)min; *hi = (float)max;
+        return true;
+    }
+    return false;
+}
+/* the DRM connector's vrr_capable property (the kernel's answer from the EDID and the link): 1, 0, -1 unknown */
+static int drm_vrr_capable(const char *connector)
+{
+    const char *dash = strchr(connector, '-');
+    if (!*connector || !dash || dash - connector > 16) return -1;
+    char p[160];
+    snprintf(p, sizeof p, "/sys/class/drm/%s/connector_id", connector);
+    FILE *f = fopen(p, "r");
+    if (!f) return -1;
+    unsigned id = 0;
+    if (fscanf(f, "%u", &id) != 1) id = 0;
+    fclose(f);
+    if (!id) return -1;
+    snprintf(p, sizeof p, "/dev/dri/%.*s", (int)(dash - connector), connector);
+    int fd = open(p, O_RDONLY | O_CLOEXEC);   /* property reads need no DRM master */
+    if (fd < 0) return -1;
+    int r = -1;
+    uint32_t ids[64]; uint64_t vals[64];
+    drm_mode_obj_get_properties q;
+    memset(&q, 0, sizeof q);
+    q.obj_id = id; q.obj_type = DRM_MODE_OBJECT_CONNECTOR;
+    q.props_ptr = (uint64_t)(uintptr_t)ids; q.prop_values_ptr = (uint64_t)(uintptr_t)vals; q.count_props = 64;
+    if (!ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &q))
+        for (uint32_t i = 0; i < q.count_props && i < 64 && r < 0; i++) {
+            drm_mode_get_property gp;
+            memset(&gp, 0, sizeof gp);
+            gp.prop_id = ids[i];
+            if (!ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &gp) && !strncmp(gp.name, "vrr_capable", sizeof gp.name)) r = vals[i] ? 1 : 0;
+        }
+    close(fd);
+    return r;
+}
+
+int tt_gpu_displays(tt_gpu_display *out, int max, bool with_dxgi)
+{
+    int n = 0;
+    for (int i = 0; i < tt_wl_monitor_count() && n < max; i++) {
+        tt_monitor *m = tt_wl_monitor(i);
+        if (!m) continue;
+        tt_gpu_display &d = out[n++];
+        memset(&d, 0, sizeof d);
+        tt_display_mon mon;
+        tt_display_monitor(i, &mon);
+        snprintf(d.name, sizeof d.name, "%s", mon.name[0] ? mon.name : mon.hwid);
+        for (int k = 0; k < 31 && m->device[k]; k++) d.gdi[k] = (char)m->device[k];
+        d.primary = m->primary;
+        RECT r = tt_user_monitor_rect(i);
+        d.x = r.left; d.y = r.top; d.w = r.right - r.left; d.h = r.bottom - r.top;
+        d.max_w = std::max(m->native_w, mon.pref_w); d.max_h = std::max(m->native_h, mon.pref_h);
+        d.hz = d.max_hz = m->refresh_mhz / 1000.0f;
+        d.mfg = mon.mfg_raw; d.product = mon.product;
+        if (mon.edid_ok && mon.edid_len >= 16) d.serial = (uint32_t)mon.edid[12] | mon.edid[13] << 8 | mon.edid[14] << 16 | (uint32_t)mon.edid[15] << 24;
+        /* SDR defaults: sRGB primaries */
+        d.red[0] = 0.64; d.red[1] = 0.33; d.green[0] = 0.30; d.green[1] = 0.60; d.blue[0] = 0.15; d.blue[1] = 0.06;
+        d.white[0] = 0.3127; d.white[1] = 0.3290;
+        d.max_lum = d.max_full_frame_lum = 80; d.min_lum = 0;   /* SDR reference white */
+        /* variable refresh: the kernel knows (vrr_capable); a monitor it cannot ask about is not reported as capable */
+        d.vrr = drm_vrr_capable(mon.connector) > 0;
+        if (!edid_vrange(mon, &d.vrr_min_hz, &d.vrr_max_hz)) d.vrr_min_hz = d.vrr_max_hz = d.max_hz;
+    }
+    if (!with_dxgi || !n) return n;
+    auto cf = (create_factory1_t)tt_amd_native_proc("dxgi.dll", "CreateDXGIFactory1");
+    IDXGIFactory1 *f = nullptr;
+    if (!cf || cf(IID_IDXGIFactory1_amd, (void **)&f) < 0 || !f) return n;
+    IDXGIAdapter1 *a = nullptr;
+    for (UINT ai = 0; f->EnumAdapters1(ai, &a) >= 0 && a; ai++) {
+        tt::IUnknown *o = nullptr;
+        for (UINT oi = 0; a->EnumOutputs(oi, &o) >= 0 && o; oi++) {
+            IDXGIOutput6 *o6 = nullptr;
+            DXGI_OUTPUT_DESC1 desc;
+            if (o->QueryInterface(IID_IDXGIOutput6_amd, (void **)&o6) >= 0 && o6) {
+                if (o6->GetDesc1(&desc) >= 0) {
+                    char dev[32] = "";
+                    for (int k = 0; k < 31 && desc.DeviceName[k]; k++) dev[k] = (char)desc.DeviceName[k];
+                    for (int k = 0; k < n; k++) {
+                        if (strcasecmp(out[k].gdi, dev)) continue;
+                        tt_gpu_display &d = out[k];
+                        d.hdr10 = desc.ColorSpace == 12 /* DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 */;
+                        d.red[0] = desc.RedPrimary[0]; d.red[1] = desc.RedPrimary[1];
+                        d.green[0] = desc.GreenPrimary[0]; d.green[1] = desc.GreenPrimary[1];
+                        d.blue[0] = desc.BluePrimary[0]; d.blue[1] = desc.BluePrimary[1];
+                        d.white[0] = desc.WhitePoint[0]; d.white[1] = desc.WhitePoint[1];
+                        d.min_lum = desc.MinLuminance; d.max_lum = desc.MaxLuminance; d.max_full_frame_lum = desc.MaxFullFrameLuminance;
+                    }
+                }
+                o6->Release();
+            }
+            o->Release();
+            o = nullptr;
+        }
+        a->Release();
+        a = nullptr;
+    }
+    f->Release();
+    return n;
+}
+
+bool tt_amd_set_hdr(UINT colour_space, const DXGI_HDR_METADATA_HDR10 &md)
+{
+    auto cf = (create_factory1_t)tt_amd_native_proc("dxgi.dll", "CreateDXGIFactory1");
+    tt::IUnknown *f = nullptr;
+    IDXGIVkInteropFactory1 *interop = nullptr;
+    bool ok = false;
+    if (cf && cf(IID_IDXGIFactory1_amd, (void **)&f) >= 0 && f) {
+        if (f->QueryInterface(IID_IDXGIVkInteropFactory1, (void **)&interop) >= 0 && interop) {
+            ok = interop->SetGlobalHDRState(colour_space, &md) >= 0;
+            interop->Release();
+        }
+        f->Release();
+    }
+    return ok;
+}
+
+/* ---- amdxc64.dll (64-bit only, as AMD ships it) */
+#ifdef __x86_64__
+TT_GUID(IID_IAmdExtFfxApi, 0xb58d6601, 0x7401, 0x4234, 0x81, 0x80, 0x6f, 0xeb, 0xfc, 0x0e, 0x48, 0x4c);
+TT_GUID(IID_IAmdExtAntiLagApi, 0x44085fbe, 0xe839, 0x40c5, 0xbf, 0x38, 0x0e, 0xbc, 0x5a, 0xb4, 0xd0, 0xa6);
+TT_GUID(IID_IAmdExtD3DFactory, 0x014937ec, 0x9288, 0x446f, 0xa9, 0xac, 0xd7, 0x5a, 0x8e, 0x3a, 0x98, 0x4f);
+TT_GUID(IID_IAmdExtD3DShaderIntrinsics, 0xba019d53, 0xccab, 0x4cbd, 0xb5, 0x6a, 0x72, 0x30, 0xed, 0x43, 0x30, 0xad);
+
+namespace amd_ifaces {
+/* AMD's interfaces (amdxc_interfaces.idl): every method returns an HRESULT (bug: the shader-intrinsics methods were
+ * declared void, compiled to a bare ret, and the caller read a leftover EAX as success) */
+struct IAmdExtFfxApi : tt::IUnknown { virtual HRESULT WINAPI UpdateFfxApiProvider(void *data, UINT size) = 0; };
+struct IAmdExtD3DShaderIntrinsics : tt::IUnknown {
+    virtual HRESULT WINAPI GetInfo(void *info /* AmdExtD3DShaderIntrinsicsInfo */) = 0;
+    virtual HRESULT WINAPI CheckSupport(UINT opcode /* AmdExtD3DShaderIntrinsicsSupport */) = 0;
+    virtual HRESULT WINAPI Enable() = 0;
+};
+struct IAmdExtD3DFactory : tt::IUnknown { virtual HRESULT WINAPI CreateInterface(tt::IUnknown *outer, const GUID &iid, void **out) = 0; };
+
+typedef HRESULT (WINAPI *update_ffx_t)(void *, UINT);
+struct FfxApi final : tt::Com<FfxApi, IAmdExtFfxApi> {
+    bool wmma_fp8 = false;   /* the D3D12 device runs FSR 4's WMMA FP8 shaders (VKD3D-Proton) */
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IAmdExtFfxApi }); }
+    HRESULT WINAPI UpdateFfxApiProvider(void *data, UINT size) override
+    {
+        if (!env_on("FSR4_UPGRADE") && !env_on("PROTON_FSR4_UPGRADE")) return E_NOINTERFACE;
+        static int once_dev, once_ex, once_missing, once_ok;
+        if (!wmma_fp8) {   /* FSR 4 would fail on this device (shader compile failure or crash): the game keeps its FSR */
+            if (!once_dev++) tt_log("FSR4_UPGRADE: the D3D12 device has no WMMA FP8 (VKD3D-Proton: VK_KHR_cooperative_matrix + VK_EXT_shader_float8); the game keeps its own FSR\n");
+            return E_NOINTERFACE;
+        }
+        if (!data) return E_INVALIDARG;
+        auto fn = (update_ffx_t)tt_amd_native_proc("amdxcffx64.dll", "UpdateFfxApiProvider");
+        if (!fn) {
+            if (tt_amd_native_proc("amdxcffx64.dll", "UpdateFfxApiProviderEx")) {
+                if (!once_ex++) TT_FIXME("FSR4_UPGRADE: this amdxcffx64.dll exports only UpdateFfxApiProviderEx (not supported); the game keeps its own FSR\n");
+            } else if (!once_missing++) {
+                TT_FIXME("FSR4_UPGRADE: amdxcffx64.dll not found (prefix system32 or an installed Proton's contrib/)\n");
+            }
+            return E_NOINTERFACE;
+        }
+        if (!once_ok++) tt_log("amdxc64: FidelityFX upscaler provided by amdxcffx64.dll (FSR 4)\n");
+        return fn(data, size);
+    }
+};
+/* the driver's own shader intrinsics (AMD's IL extensions, enabled per device): VKD3D-Proton implements AGS's
+ * intrinsics, not these, so every opcode is unsupported and Enable fails, as on a driver without them */
+struct ShaderIntrinsics final : tt::Com<ShaderIntrinsics, IAmdExtD3DShaderIntrinsics> {
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IAmdExtD3DShaderIntrinsics }); }
+    HRESULT WINAPI GetInfo(void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI CheckSupport(UINT) override { return E_NOTIMPL; }
+    HRESULT WINAPI Enable() override { return E_NOTIMPL; }
+};
+struct Factory final : IAmdExtD3DFactory {   /* one static object, as the driver's own factory interface */
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (iid == IID_IUnknown || iid == IID_IAmdExtD3DFactory) { *out = this; return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return 2; }
+    ULONG WINAPI Release() override { return 1; }
+    HRESULT WINAPI CreateInterface(tt::IUnknown *, const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (iid == IID_IAmdExtD3DShaderIntrinsics) { *out = static_cast<IAmdExtD3DShaderIntrinsics *>(new ShaderIntrinsics()); return S_OK; }
+        if (iid == IID_IUnknown || iid == IID_IAmdExtD3DFactory) { *out = this; return S_OK; }
+        return E_NOINTERFACE;
+    }
+};
+}
+static amd_ifaces::Factory amd_factory;
+
+/* VKD3D-Proton's answer to D3D12_AGS_EXTENSION_WMMA_FP8 for the D3D12 device (false: not VKD3D-Proton, or too old) */
+static bool device_wmma_fp8(tt::IUnknown *dev)
+{
+    ID3D12DeviceExt3 *ext = nullptr;
+    if (!dev || dev->QueryInterface(IID_ID3D12DeviceExt3, (void **)&ext) < 0 || !ext) return false;
+    bool r = ext->SupportsAGSExtension(TT_D3D12_AGS_EXTENSION_WMMA_FP8);
+    ext->Release();
+    return r;
+}
+
+static CDECL HRESULT tt_AmdExtD3DCreateInterface(tt::IUnknown *outer, const GUID *iid, void **out)
+{
+    if (!out || !iid) return E_POINTER;
+    *out = nullptr;
+    if (*iid == IID_IAmdExtFfxApi) {
+        auto *f = new amd_ifaces::FfxApi();
+        f->wmma_fp8 = device_wmma_fp8(outer);
+        *out = static_cast<amd_ifaces::IAmdExtFfxApi *>(f);
+        return S_OK;
+    }
+    if (*iid == IID_IAmdExtAntiLagApi) return outer ? outer->QueryInterface(*iid, out) : E_INVALIDARG;   /* VKD3D-Proton's device */
+    if (*iid == IID_IAmdExtD3DFactory) { *out = static_cast<amd_ifaces::IAmdExtD3DFactory *>(&amd_factory); return S_OK; }
+    TT_FIXME("AmdExtD3DCreateInterface: unknown interface %08x-%04x-%04x\n", iid->d1, iid->d2, iid->d3);
+    return E_NOINTERFACE;
+}
+/* the module the driver compiles shaders with; there is none: the program's own, as Proton answers */
+static WINAPI HMODULE tt_AmdGetDxcModuleHandle(void) { return tt_main_module ? (HMODULE)tt_main_module->base : nullptr; }
+/* the D3D12 runtime's entry points into a user-mode driver: no AMD driver runs here */
+static WINAPI HRESULT tt_amdxc_OpenAdapter12(void *) { return E_NOTIMPL; }
+static WINAPI HRESULT tt_amdxc_unsupported(void) { return E_NOTIMPL; }
+
+TT_EXPORTS("amdxc64", amdxc64, TT_X(AmdExtD3DCreateInterface), TT_X(AmdGetDxcModuleHandle),
+           { "OpenAdapter12", (void *)tt_amdxc_OpenAdapter12 }, { "GetSettingsBlobsAll", (void *)tt_amdxc_unsupported },
+           { "OpenShimInterface", (void *)tt_amdxc_unsupported })
+#endif
