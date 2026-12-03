@@ -3,9 +3,13 @@
  *
  * An event, mutex or semaphore that another process can reach keeps its state in a page:
  *   - a memfd for an unnamed object inherited by a child (CreateProcess passes the fd)
- *   - a file in $XDG_RUNTIME_DIR/titania-<prefix hash>/ for a named object
- * The page holds a process-shared robust mutex (state changes), the state itself (same layout as
- * the process-local tt_*_state) and a futex word bumped on every change. Relay threads wait on the
+ *   - a file in $XDG_RUNTIME_DIR/titania-<prefix hash>-<pid namespace>/ for a named object (tids and pids in the
+ *     pages are the namespace's)
+ * The page holds a lock (state changes), the state itself (same layout as the process-local tt_*_state) and a
+ * futex word bumped on every change. The 64- and the 32-bit runtime share pages, so the layout has fixed-size
+ * fields only (titania.h) and the lock is a futex word, not a pthread mutex (whose size and field order
+ * differ between i386 and x86-64): 0 or the owner's tid, taken and released with one compare-and-swap when
+ * nobody waits (see "the page lock" below for a holder that dies). Relay threads wait on the
  * futex words of all the process's shared objects (futex_waitv, one thread per 31 objects) and
  * wake the local waiters, so tt_wait needs no cross-process waiter lists.
  *
@@ -31,9 +35,13 @@
 #include <vector>
 
 extern void tt_obj_wake(tt_object *o);   /* sync.cpp: run the wake logic for this process's waiters */
+uint64_t tt_pidns_id(void);              /* hbroker.cpp */
 
 namespace {
-constexpr uint32_t PAGE_MAGIC = 0x4A425354;   /* "TSBJ" */
+/* the page layout's version: "TSBJ" held a pthread mutex (another layout per architecture), "TSB2" a futex word.
+ * A runtime that finds another version opens nothing (ERROR_INVALID_HANDLE, an inherited handle is dropped),
+ * never another layout's words. */
+constexpr uint32_t PAGE_MAGIC = 0x32425354;   /* "TSB2" */
 constexpr size_t PAGE_SIZE_ = 4096;
 static_assert(sizeof(tt_shared_page) <= PAGE_SIZE_, "shared page");
 
@@ -186,11 +194,6 @@ void reg_remove(tt_shobj *s)
 void init_page(tt_shared_page *p, int type, const tt_object *init)
 {
     memset(p, 0, sizeof *p);
-    pthread_mutexattr_t a; pthread_mutexattr_init(&a);
-    pthread_mutexattr_setpshared(&a, PTHREAD_PROCESS_SHARED);
-    pthread_mutexattr_setrobust(&a, PTHREAD_MUTEX_ROBUST);
-    pthread_mutex_init(&p->lock, &a);
-    pthread_mutexattr_destroy(&a);
     p->type = (uint32_t)type;
     if (init) {
         if (type == TT_OBJ_EVENT) p->ev = init->u.event;
@@ -205,7 +208,7 @@ uint64_t file_id(int fd)
     if (fstat(fd, &st)) return ++next_local_id;
     return ((uint64_t)st.st_dev << 40) ^ (uint64_t)st.st_ino;
 }
-tt_object *wrap(int fd, tt_shared_page *p, const char *path)
+tt_object *wrap(int fd, tt_shared_page *p, const char *path)   /* the caller holds the liveness token */
 {
     tt_object *o = tt_object_new((int)p->type);
     o->sh = new tt_shobj{ p, fd, path ? strdup(path) : NULL, file_id(fd) };
@@ -219,7 +222,7 @@ std::string ns_dir(void)
     const char *rt = getenv("XDG_RUNTIME_DIR");
     uint64_t h = 1469598103934665603ull;
     for (const char *c = tt_prefix ? tt_prefix : ""; *c; c++) { h ^= (unsigned char)*c; h *= 1099511628211ull; }
-    char b[48]; snprintf(b, sizeof b, "titania-%08llx", (unsigned long long)(h & 0xFFFFFFFF));
+    char b[64]; snprintf(b, sizeof b, "titania-%08llx-%llx", (unsigned long long)(h & 0xFFFFFFFF), (unsigned long long)tt_pidns_id());
     std::string d = rt && *rt ? std::string(rt) + "/" + b : "/tmp/" + std::string(b) + "-" + std::to_string(getuid());
     mkdir(d.c_str(), 0700);
     return d;
@@ -292,13 +295,152 @@ void ns_release(int fd, const char *path)
 
 /* ================================================================== API */
 
+/* ---- the page lock ----
+ * The word is 0 or the owner's tid, | TT_PAGE_WAITERS once someone sleeps on it (FUTEX_WAIT/WAKE, as glibc's mutex;
+ * no PI futex: its kernel state follows the tid, so a takeover would leave it naming another owner). A holder
+ * that dies leaves its tid in the word: a waiter sleeps 50 ms at a time and then looks whether the owner lives
+ * (owner_alive) and, if not, takes over the very word it saw (compare-and-swap, so of two lockers only one does).
+ * The state words are each whole then; a change the dead owner had begun may be half done, as with the robust
+ * mutex before. The tid is cached per thread (a fork child's thread forgets the parent's). */
+constexpr uint32_t TT_PAGE_WAITERS = 0x80000000u, TT_PAGE_TID = 0x3FFFFFFFu;
+static __thread uint32_t page_tid;
+static uint32_t page_pid;
+static bool page_test_hooks;   /* TITANIA_TEST_HOOKS=1, read by tt_shobj_named */
+static void page_tid_forget(void) { page_tid = 0; }
+__attribute__((constructor)) static void page_tid_init(void) { pthread_atfork(NULL, NULL, page_tid_forget); }
+static inline uint32_t my_tid(void)
+{
+    uint32_t t = page_tid;
+    if (__builtin_expect(!t, 0)) page_tid = t = (uint32_t)syscall(SYS_gettid);
+    return t;
+}
+/* Liveness: every process that uses shared pages holds a byte lock (F_OFD_SETLK) at TOKEN_BASE + pid on the
+ * namespace directory's "alive" file for its lifetime (the kernel drops it with the process), as atom.cpp does.
+ * A tid is its owner's if it is a thread of a process holding that byte whose pid the page names: a tid reused
+ * by another program has no byte, one reused by another Titania process has another pid (lock_pid is written
+ * right after the lock is taken: only a word held past three waits with another pid counts as reused). A process
+ * without the byte would be judged dead by all others: it uses no shared page at all (alive_token fails). */
+const off_t TOKEN_BASE = (off_t)1 << 30;
+static int alive_fd = -2;   /* -2: none yet (the next shared object tries again) */
+static pthread_mutex_t alive_init = PTHREAD_MUTEX_INITIALIZER;
+static bool byte_lock(int fd, uint32_t pid, int cmd)
+{
+    struct flock fl = {};
+    fl.l_type = F_WRLCK; fl.l_whence = SEEK_SET; fl.l_start = TOKEN_BASE + (off_t)pid; fl.l_len = 1;
+    int r;
+    do r = fcntl(fd, cmd, &fl); while (r < 0 && errno == EINTR);
+    if (cmd == F_OFD_GETLK) return r == 0 && fl.l_type != F_UNLCK;
+    return r == 0;
+}
+/* before this process takes any page lock (tt_shobj_named, _attach, _promote): 0 or the error to fail with.
+ * The open is retried once (EMFILE may pass as other threads close fds); without the byte there is no shared page.
+ * Test hook (TITANIA_TEST_HOOKS=1, TT_TEST_NO_TOKEN=n): the first n opens fail with EMFILE. */
+static int alive_open(void)
+{
+    static int fail_left = [] { const char *h = getenv("TITANIA_TEST_HOOKS"), *n = getenv("TT_TEST_NO_TOKEN"); return h && h[0] == '1' && n ? atoi(n) : 0; }();
+    if (fail_left > 0) { fail_left--; errno = EMFILE; return -1; }
+    int fd = open((ns_dir() + "/alive").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    if (byte_lock(fd, page_pid, F_OFD_SETLK)) return fd;
+    int e = errno; close(fd); errno = e;
+    return -1;
+}
+static DWORD alive_token(void)
+{
+    if (__atomic_load_n(&alive_fd, __ATOMIC_ACQUIRE) >= 0) return 0;
+    tt::ScopedLock l(alive_init);
+    if (alive_fd >= 0) return 0;
+    page_pid = (uint32_t)getpid();
+    int fd = alive_open();
+    if (fd < 0) { usleep(2000); fd = alive_open(); }
+    if (fd >= 0) { __atomic_store_n(&alive_fd, fd, __ATOMIC_RELEASE); return 0; }
+    int e = errno;
+    tt_log("shobj: no liveness token (%s): no shared object\n", strerror(e));
+    return e == EMFILE || e == ENFILE ? ERROR_TOO_MANY_OPEN_FILES : ERROR_NOT_ENOUGH_MEMORY;
+}
+static bool owner_alive(uint32_t tid, uint32_t lock_pid, bool held_long)
+{
+    char p[48]; snprintf(p, sizeof p, "/proc/%u/status", tid);   /* /proc/<tid> resolves for any thread of the namespace */
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return errno != ENOENT && errno != ESRCH;
+    char b[512]; ssize_t n = read(fd, b, sizeof b - 1); close(fd);
+    if (n <= 0) return false;   /* exited meanwhile */
+    b[n] = 0;
+    const char *t = strstr(b, "\nTgid:"), *st = strstr(b, "\nState:\t");
+    uint32_t tgid = t ? (uint32_t)strtoul(t + 6, NULL, 10) : 0;
+    if (!tgid) return true;
+    if (tgid != page_pid && !byte_lock(alive_fd, tgid, F_OFD_GETLK)) return false;   /* no Titania process of ours */
+    if (st && (st[8] == 'T' || st[8] == 't')) return true;   /* stopped or traced: maybe between its CAS and lock_pid */
+    return !held_long || tgid == lock_pid;
+}
+static __attribute__((noinline)) void page_lock_slow(tt_shared_page *pg, uint32_t tid)
+{
+    uint32_t *w = &pg->lock;
+    for (int i = 0; i < 64; i++) {   /* holds are short: a little spin before sleeping */
+        __builtin_ia32_pause();
+        uint32_t v = 0;
+        if (!__atomic_load_n(w, __ATOMIC_RELAXED) && __atomic_compare_exchange_n(w, &v, tid, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    }
+    uint32_t suspect = 0, waits = 0;   /* the word of the last timed-out wait; timed-out waits in a row that saw it */
+    for (;;) {
+        uint32_t v = __atomic_load_n(w, __ATOMIC_RELAXED);
+        if (!v) {   /* (others may sleep: keep the waiters bit) */
+            if (__atomic_compare_exchange_n(w, &v, tid | TT_PAGE_WAITERS, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+            continue;
+        }
+        if (!(v & TT_PAGE_WAITERS)) {
+            if (!__atomic_compare_exchange_n(w, &v, v | TT_PAGE_WAITERS, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) continue;
+            v |= TT_PAGE_WAITERS;
+        }
+        struct timespec ts = { 0, 50000000 };
+        if (syscall(SYS_futex, w, FUTEX_WAIT, v, &ts, NULL, 0) == 0 || errno != ETIMEDOUT) continue;
+        if (__atomic_load_n(w, __ATOMIC_RELAXED) != v) continue;
+        waits = suspect == v ? waits + 1 : 1;
+        suspect = v;
+        bool held_long = waits >= 3;
+        if (owner_alive(v & TT_PAGE_TID, pg->lock_pid, held_long)) continue;
+        if (page_test_hooks) usleep(60000);   /* test hook: slow judges (the other waiters judge the same word meanwhile) */
+        if (__atomic_compare_exchange_n(w, &v, tid | TT_PAGE_WAITERS, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {   /* only the word we judged */
+            if (page_test_hooks) usleep(80000);   /* test hook: held while the other judges try */
+            return;
+        }
+    }
+}
+/* waiters: wake one. The word is ours with the waiters bit; anything else is a lock taken from us (a bug): it is
+ * reported and left to its holder (with TITANIA_TEST_HOOKS=1 the process exits 97, so a test sees it) */
+static __attribute__((noinline)) void page_unlock_slow(uint32_t *w, uint32_t seen)
+{
+    if ((seen & TT_PAGE_TID) != my_tid()) {
+        tt_log("shobj: page lock %p taken from thread %u by %u\n", (void *)w, my_tid(), seen & TT_PAGE_TID);
+        if (page_test_hooks) _exit(97);
+        return;
+    }
+    __atomic_store_n(w, 0, __ATOMIC_RELEASE);
+    syscall(SYS_futex, w, FUTEX_WAKE, 1, NULL, NULL, 0);
+}
+static __attribute__((noinline)) void page_die(int ms) { usleep((useconds_t)ms * 1000); _exit(3); }
 void tt_shobj_lock(tt_object *o)
 {
     if (!o->sh) return;
-    int r = pthread_mutex_lock(&o->sh->p->lock);
-    if (r == EOWNERDEAD) pthread_mutex_consistent(&o->sh->p->lock);   /* a process died mid-change: the state words are still whole */
+    tt_shared_page *pg = o->sh->p;
+    uint32_t tid = my_tid(), v = 0;
+    if (__builtin_expect(!__atomic_compare_exchange_n(&pg->lock, &v, tid, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0)) page_lock_slow(pg, tid);
+    __atomic_store_n(&pg->lock_pid, page_pid, __ATOMIC_RELAXED);
+    if (__builtin_expect(o->sh->die_ms, 0)) page_die(o->sh->die_ms);   /* test hook: die holding it */
 }
-void tt_shobj_unlock(tt_object *o) { if (o->sh) pthread_mutex_unlock(&o->sh->p->lock); }
+bool tt_shobj_trylock(tt_object *o)
+{
+    uint32_t v = 0;   /* a dead owner's lock is taken over by the next tt_shobj_lock */
+    if (!__atomic_compare_exchange_n(&o->sh->p->lock, &v, my_tid(), false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return false;
+    __atomic_store_n(&o->sh->p->lock_pid, page_pid, __ATOMIC_RELAXED);
+    return true;
+}
+void tt_shobj_unlock(tt_object *o)
+{
+    if (!o->sh) return;
+    uint32_t *w = &o->sh->p->lock, v = my_tid();
+    if (__builtin_expect(!__atomic_compare_exchange_n(w, &v, 0, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED), 0)) page_unlock_slow(w, v);
+}
 void tt_shobj_notify(tt_object *o)
 {
     if (!o->sh) return;
@@ -310,6 +452,7 @@ bool tt_shobj_promote(tt_object *o)
 {
     if (o->sh) return true;
     if (o->type != TT_OBJ_EVENT && o->type != TT_OBJ_MUTEX && o->type != TT_OBJ_SEMAPHORE) return false;
+    if (alive_token()) return false;
     int fd = memfd_create("titania-object", MFD_CLOEXEC);
     if (fd < 0 || ftruncate(fd, PAGE_SIZE_)) { if (fd >= 0) close(fd); return false; }
     tt_shared_page *p = (tt_shared_page *)mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -321,6 +464,7 @@ bool tt_shobj_promote(tt_object *o)
 }
 tt_object *tt_shobj_attach(int fd)
 {
+    if (alive_token()) return NULL;
     tt_shared_page *p = (tt_shared_page *)mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (p == MAP_FAILED) return NULL;
     if (__atomic_load_n(&p->magic, __ATOMIC_ACQUIRE) != PAGE_MAGIC) { munmap(p, PAGE_SIZE_); return NULL; }
@@ -352,6 +496,7 @@ tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, boo
 {
     NoSuspend region;
     *existed = false;
+    if (DWORD e = alive_token()) { *err = e; return NULL; }
     std::string path = ns_path("o.", name);
     bool fresh;
     int fd = ns_open(path, create, &fresh, err);
@@ -371,6 +516,11 @@ tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, boo
         *existed = true;
     }
     tt_object *o = wrap(fd, p, path.c_str());
+    /* test hook (TITANIA_TEST_HOOKS=1): a process that opens (not creates) "TitaniaDieLocked<ms>" holds that
+     * object's page lock ms at its first use and exits (tests/shared.c test_die_locked) */
+    static const bool hooks = [] { const char *h = getenv("TITANIA_TEST_HOOKS"); return h && h[0] == '1'; }();
+    page_test_hooks = hooks;
+    if (hooks && !create && !strncmp(name, "TitaniaDieLocked", 16)) o->sh->die_ms = atoi(name + 16) + 1;
     o->name = strdup(name);
     tt_named_register(o);
     return o;

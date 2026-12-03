@@ -42,7 +42,8 @@
     `tt_obj_lock`/`tt_obj_wake_locked`/`tt_obj_unlock`. The per-thread wake word also serves
     message queues, so `MsgWaitForMultipleObjects` is exact rather than polled.
   - Objects shared with other processes ([README.md](README.md#performance-design)) keep their state in a page under a
-    process-shared lock taken after the local object lock; a relay thread runs the same wake
+    process-shared lock taken after the local object lock (a futex word whose dead owner is taken over after a liveness check: the 64- and the 32-bit runtime share the page,
+    so its layout has fixed-size fields only, versioned by its magic); a relay thread runs the same wake
     logic for changes made elsewhere. `futex_waitv` takes 128 words and queues all of
     them again on every call, so the objects live in groups of 31, one relay thread each (one
     thread below 32 objects); past 32 relays groups fill to the hard 127 (10000 objects: 80

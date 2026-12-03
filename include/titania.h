@@ -100,6 +100,7 @@ typedef ULONG_PTR WPARAM; typedef LONG_PTR LPARAM, LRESULT;
 #define ERROR_ACCESS_DENIED         5
 #define ERROR_INVALID_HANDLE        6
 #define ERROR_NOT_ENOUGH_MEMORY     8
+#define ERROR_TOO_MANY_OPEN_FILES   4
 #define ERROR_NO_MORE_FILES        18
 #define ERROR_NOT_SUPPORTED        50
 #define ERROR_FILE_EXISTS          80
@@ -631,19 +632,27 @@ typedef struct tt_object {
  * file in the runtime directory for named ones) guarded by a process-shared robust mutex. State
  * changes bump a shared futex word; relay threads (one per 31 objects) wait on all of them
  * (futex_waitv) and wake the local waiters, so tt_wait works unchanged. */
+/* one layout for the 64- and the 32-bit runtime (both map the same page): fixed-size fields only, no pthread
+ * types or pointers (bug, topic 158: a pthread_mutex_t here is 40 bytes on x86-64 and 24 on i386, so a 64-bit
+ * process's SetEvent never woke a 32-bit waiter); magic is the layout's version (shobj.cpp) */
 struct tt_shared_page {
     uint32_t magic, type;                     /* TT_OBJ_EVENT / MUTEX / SEMAPHORE */
     uint32_t seq;                             /* futex: bumped on every state change */
-    uint32_t pad;
-    pthread_mutex_t lock;                     /* PTHREAD_PROCESS_SHARED | PTHREAD_MUTEX_ROBUST */
+    uint32_t lock;                            /* futex: 0 or the owner's tid (| TT_PAGE_WAITERS), shobj.cpp */
     union { struct tt_event_state ev; struct tt_mutex_state mx; struct tt_sem_state sem; };
+    uint32_t lock_pid;                        /* the lock owner's process (written right after it took the lock) */
 };
-struct tt_shobj { struct tt_shared_page *p; int fd; char *path; uint64_t id; void *group; unsigned slot; };   /* group/slot: its relay registration (shobj.cpp) */
+static_assert(sizeof(struct tt_event_state) == 2 && sizeof(struct tt_mutex_state) == 12 && sizeof(struct tt_sem_state) == 8 &&
+              offsetof(struct tt_shared_page, ev) == 16 && offsetof(struct tt_shared_page, lock_pid) == 28 &&
+              sizeof(struct tt_shared_page) == 32, "tt_shared_page: one layout on i386 and x86-64");
+/* group/slot: its relay registration; die_ms: test hook (shobj.cpp) */
+struct tt_shobj { struct tt_shared_page *p; int fd; char *path; uint64_t id; void *group; unsigned slot; int die_ms; };
 static inline struct tt_event_state *tt_evs(tt_object *o) { return o->sh ? &o->sh->p->ev : &o->u.event; }
 static inline struct tt_mutex_state *tt_mxs(tt_object *o) { return o->sh ? &o->sh->p->mx : &o->u.mutex; }
 static inline struct tt_sem_state *tt_sms(tt_object *o) { return o->sh ? &o->sh->p->sem : &o->u.sem; }
 void tt_shobj_lock(tt_object *o);             /* no-op for process-local objects */
 void tt_shobj_unlock(tt_object *o);
+bool tt_shobj_trylock(tt_object *o);          /* shared objects only */
 void tt_shobj_notify(tt_object *o);           /* bump the shared futex: other processes re-check */
 bool tt_shobj_promote(tt_object *o);          /* under tt_obj_lock(o): move the state into a memfd page */
 tt_object *tt_shobj_attach(int fd);           /* an inherited object: map its page */

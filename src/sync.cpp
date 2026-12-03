@@ -554,12 +554,7 @@ void tt_obj_unlock(tt_object *o) { ounlock(o); }
 static WINAPI __attribute__((noinline)) void ms_page_lock(tt_object *o) { tt_shobj_lock(o); }
 static WINAPI __attribute__((noinline)) void ms_page_unlock(tt_object *o) { tt_shobj_unlock(o); }
 static WINAPI __attribute__((noinline)) void ms_page_notify(tt_object *o) { tt_shobj_notify(o); }
-static WINAPI __attribute__((noinline)) bool ms_page_trylock(tt_object *o)
-{
-    int r = pthread_mutex_trylock(&o->sh->p->lock);
-    if (r == EOWNERDEAD) { pthread_mutex_consistent(&o->sh->p->lock); return true; }
-    return r == 0;
-}
+static WINAPI __attribute__((noinline)) bool ms_page_trylock(tt_object *o) { return tt_shobj_trylock(o); }
 static TT_AI void plock(tt_object *o) { if (o->sh) ms_page_lock(o); }
 static TT_AI void punlock(tt_object *o) { if (o->sh) ms_page_unlock(o); }
 

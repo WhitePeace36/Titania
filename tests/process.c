@@ -1826,8 +1826,8 @@ static void test_suspend_in_locks(void)
     RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\tt_sl");
 }
 
-/* A named object shared with a process that is killed while it changes it. The object's lock is a robust
- * process-shared mutex: the next locker gets EOWNERDEAD with the lock held. Bug: the no-suspend lock wrapper
+/* A named object shared with a process that is killed while it changes it. The object's page lock goes to the
+ * next locker (it was a robust mutex, EOWNERDEAD; now a futex word taken over from a dead owner, shobj.cpp). Bug: the no-suspend lock wrapper
  * took that for "busy" and locked again, which waits for good: the event of a killed process hung every later
  * SetEvent on it. */
 static volatile LONG rb_round;
