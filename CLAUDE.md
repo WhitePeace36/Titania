@@ -17,6 +17,8 @@ before changing a subsystem, read its file in `docs/arch/` (below). `README.md` 
 - `net.md`: ws2_32
 - `com-audio.md`: include/com.h, com_runtime, marshal, orpc, audio*, xaudio2*, dsound, winmm_*, midi_synth
 - `gamepads.md`: xinput, wgi, winmm_joy, dinput*, joystick, hid
+- `identity.md`: fingerprint (machine identity: what WMI, SMBIOS, the registry, volume serials and the version
+  report, and the rule that a derivation never changes)
 - No arch file, read the comment at the top of: hbroker (handle broker), msi_api,
   crypto*, crypt32, mfplat/mf*, wic*, iocp, uring, threadpool, proton, steam, anticheat.
 - A commit that finishes a roadmap item also updates `docs/arch/status.md`, `README.md` (What

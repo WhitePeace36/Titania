@@ -276,6 +276,7 @@ run "exelib (LoadLibrary of a program file: no entry point, imports or TLS; a DL
 run "unload (FreeLibrary: DLL_PROCESS_DETACH, atexit, TLS callbacks, dependencies, unmapping, PIN, LdrUnloadDll, lookups racing FreeLibrary)" "UNLOAD OK" env TITANIA_STRICT=1 TITANIA_LOADER_POISON=1 ../titania unload.exe
 run "combobox (simple/drop-down/drop-down list, CB_* and CBN_*, keyboard and mouse, edit, owner-draw, templates, ANSI)" "COMBOBOX OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania combobox.exe
 run "compat (atoms, INI, actctx, mmio, normalization, topology, WMI, listbox, hooks)" "COMPAT OK" env TITANIA_STRICT=1 ../titania compat.exe
+run "fingerprint (identity values: the same in two starts and on a fake host as tests/fingerprint.golden; APIs agree; GetComputerName, GetVolumeInformation)" "FINGERPRINT SH OK" sh ../../tests/fingerprint.sh "$PWD/$B"
 run "atom (local/global atoms, Rtl atom tables, Nt*Atom, the session tables shared by processes, RegisterWindowMessage/RegisterClipboardFormat, dead lock owners)" "ATOM OK" env TITANIA_STRICT=1 ../titania atom.exe
 run "kernelext (heap interop, toolhelp, psapi, thread pool, formats, time zones)" "KERNELEXT OK" env TITANIA_STRICT=1 ../titania kernelext.exe
 # Ctrl+C: after a declining handler the default handler ends the process by SIGINT for a host parent (bug: exit

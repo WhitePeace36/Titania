@@ -17,7 +17,7 @@ Read the file of the subsystem you change (`CLAUDE.md` maps source files to them
 [graphics.md](graphics.md) (Vulkan, frame pacing, OpenGL, D3D10, GDI, 32-bit programs),
 [crt.md](crt.md) (CRT, redistributables, .NET), [registry.md](registry.md) (and Windows Installer),
 [setupapi.md](setupapi.md), [net.md](net.md), [com-audio.md](com-audio.md) (COM, out-of-process
-COM, audio, Media Foundation), [gamepads.md](gamepads.md);
+COM, audio, Media Foundation), [gamepads.md](gamepads.md), [identity.md](identity.md) (machine identity);
 [status.md](status.md) (what works, what is missing).
 
 ## Goals and non-goals

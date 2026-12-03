@@ -3353,8 +3353,9 @@ int main(int argc, char **argv)
         CHECK(!GetVolumePathNamesForVolumeNameW(L"\\\\?\\Volume{nothing}\\", paths, 16, &ret));
         WCHAR dev[256];
         CHECK(QueryDosDeviceW(L"C:", dev, 256) && !wcscmp(dev, L"\\Device\\HarddiskVolume1"));
-        DWORD all = QueryDosDeviceW(NULL, dev, 256);
-        CHECK(all > 6 && !wcscmp(dev, L"C:"));
+        static WCHAR devall[8192];
+        DWORD all = QueryDosDeviceW(NULL, devall, 8192);
+        CHECK(all > 6 && !wcscmp(devall, L"C:"));
         SetLastError(0xdeadbeef);
         CHECK(!QueryDosDeviceW(L"Q:", dev, 256) && GetLastError() == ERROR_FILE_NOT_FOUND);
         SetLastError(0xdeadbeef);
