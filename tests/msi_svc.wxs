@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Service actions (InstallServices, StartServices, StopServices, DeleteServices) of a package built by wixl, for
+     tests/msi.c (msi.exe services): built three times (wixl -D Kind=good|driver|bad, Src, Code; wixl has no driver type: msi.exe sets ServiceType 1 in the driver one). good: the
+     service tests/services.exe runs, started at install; driver: a kernel driver, which Titania does not start (the
+     install goes on); bad: a program that cannot run as a service, which fails the install. -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="$(var.Code)" Name="Titania Service Test $(var.Kind)" Language="1033" Version="1.0.0"
+           Manufacturer="Titania" UpgradeCode="{6A2B3C4D-5E6F-4071-8293-A4B5C6D7AAAA}">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" />
+    <Media Id="1" Cabinet="svc.cab" EmbedCab="yes" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFilesFolder">
+        <Directory Id="INSTALLDIR" Name="TitaniaSvc$(var.Kind)">
+          <Component Id="SVC" Guid="*">
+            <File Id="svc" Name="svc$(var.Kind).exe" Source="$(var.Src)" KeyPath="yes" />
+            <ServiceInstall Id="SvcInstall" Name="TitaniaMsiSvc$(var.Kind)" DisplayName="Titania MSI service test" Description="tests/msi_svc.wxs"
+                            Type="ownProcess" Start="demand" ErrorControl="normal" Arguments="service" />
+            <ServiceControl Id="SvcControl" Name="TitaniaMsiSvc$(var.Kind)" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="Main" Level="1"><ComponentRef Id="SVC" /></Feature>
+  </Product>
+</Wix>

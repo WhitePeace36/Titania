@@ -1159,6 +1159,10 @@ if want wixl; then
 if command -v wixl >/dev/null 2>&1; then
     (cd $T && printf 'hello\r\n' > msi_wixl_hello.txt && wixl -o msi_wixl.msi ../../tests/msi_wixl.wxs)
     run "msi with a package built by wixl (msitools): query, install, remove" "MSI WIXL OK" env TITANIA_STRICT=1 ../titania msi.exe wixl msi_wixl.msi
+    (cd $T && printf 'not a program' >msi_svc_bad.txt && wixl -D Kind=good -D Src=services.exe -D Code={6A2B3C4D-5E6F-4071-8293-A4B5C6D70001} -o msi_svc_good.msi ../../tests/msi_svc.wxs &&
+        wixl -D Kind=driver -D Src=msi_svc_bad.txt -D Code={6A2B3C4D-5E6F-4071-8293-A4B5C6D70002} -o msi_svc_driver.msi ../../tests/msi_svc.wxs &&
+        wixl -D Kind=bad -D Src=msi_svc_bad.txt -D Code={6A2B3C4D-5E6F-4071-8293-A4B5C6D70003} -o msi_svc_bad.msi ../../tests/msi_svc.wxs)
+    run "msi service actions (InstallServices, StartServices, StopServices, DeleteServices; a driver is not started, a failed start fails the install and removes the service)" "MSI SERVICES OK" env TITANIA_STRICT=1 ../titania msi.exe services msi_svc_good.msi msi_svc_driver.msi msi_svc_bad.msi
     (cd $T && wixl -o msi_ca.msi ../../tests/msi_ca.wxs)
     run "msi custom action server (DLL actions of the other architecture in a server process: session, database and record calls over the pipe; failures, a crash, nested and deferred actions)" "MSI CASERVER OK" env TITANIA_STRICT=1 ../titania msi.exe caserver msi_ca.msi
 else skip "msi with a wixl package" "msitools (wixl) not installed"; fi

@@ -7,6 +7,7 @@
  *   msi.exe                    the tests
  *   msi.exe write PATH         write the query test database to PATH (cross-checked with msiinfo)
  *   msi.exe wixl PATH          query, install and remove a package built by wixl (msitools)
+ *   msi.exe services G D B     service actions of tests/msi_svc.wxs packages (a service, a driver, a failing one)
  *   msi.exe camarker PATH      (deferred custom action) write PATH
  *   msi.exe caserver PATH      DLL custom actions of both architectures (tests/msi_ca.c, tests/msi_ca.wxs):
  *                              the other architecture's run in a custom action server */
@@ -21,6 +22,7 @@
 #include <fdi.h>
 #include <shlobj.h>
 #include <shellapi.h>
+#include <tlhelp32.h>
 #include <fcntl.h>
 #include <io.h>
 #include <sys/stat.h>
@@ -1677,6 +1679,114 @@ static void test_caserver(const char *msi)
     DeleteFileA(f32); DeleteFileA(f64);
 }
 
+/* msi.exe services GOOD DRIVER BAD: tests/msi_svc.wxs. InstallServices + StartServices of a working service; a kernel
+ * driver is installed but not started (Titania runs no drivers; review 133 F2: the install must not fail on it); a
+ * program that fails to start as a service fails the install, and the service it created is deleted again. */
+static DWORD svc_state(const char *name, DWORD *type)
+{
+    SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS), s = scm ? OpenServiceA(scm, name, SERVICE_ALL_ACCESS) : NULL;
+    DWORD err = s ? 0 : GetLastError(), state = 0;
+    SERVICE_STATUS st;
+    if (s && QueryServiceStatus(s, &st)) { state = st.dwCurrentState; if (type) *type = st.dwServiceType; }
+    if (s) {
+        BYTE buf[4096]; DWORD need;
+        QUERY_SERVICE_CONFIGA *c = (QUERY_SERVICE_CONFIGA *)buf;
+        if (type && QueryServiceConfigA(s, c, sizeof buf, &need)) *type = c->dwServiceType;
+        CloseServiceHandle(s);
+    }
+    if (scm) CloseServiceHandle(scm);
+    return s ? state : 0x80000000u | err;
+}
+/* processes of that image, after waiting up to 5 s for them to end */
+static int svc_procs(const char *image)
+{
+    int n = 0;
+    for (int t = 0; t < 50; t++) {
+        n = 0;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        PROCESSENTRY32 pe = { sizeof pe };
+        if (snap != INVALID_HANDLE_VALUE && Process32First(snap, &pe))
+            do n += !lstrcmpiA(pe.szExeFile, image); while (Process32Next(snap, &pe));
+        if (snap != INVALID_HANDLE_VALUE) CloseHandle(snap);
+        if (!n) break;
+        Sleep(100);
+    }
+    return n;
+}
+static void svc_cleanup(const char *name)
+{
+    SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS), s = scm ? OpenServiceA(scm, name, SERVICE_ALL_ACCESS) : NULL;
+    SERVICE_STATUS st;
+    if (s) { ControlService(s, SERVICE_CONTROL_STOP, &st); DeleteService(s); CloseServiceHandle(s); }
+    if (scm) CloseServiceHandle(scm);
+}
+static void test_msi_services(const char *good, const char *driver, const char *bad)
+{
+    MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
+    DWORD type = 0;
+    svc_cleanup("TitaniaMsiSvcgood"); svc_cleanup("TitaniaMsiSvcdriver"); svc_cleanup("TitaniaMsiSvcbad");
+    /* what an interrupted earlier run left registered */
+    for (int i = 1; i <= 3; i++) {
+        char code[64];
+        snprintf(code, sizeof code, "{6A2B3C4D-5E6F-4071-8293-A4B5C6D7000%d}", i);
+        if (MsiQueryProductStateA(code) != INSTALLSTATE_UNKNOWN) MsiConfigureProductA(code, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT);
+    }
+    /* a working service: installed with its arguments, started (Wait), stopped and deleted on removal */
+    CHECKR(MsiInstallProductA(good, NULL), 0);
+    CHECK(svc_state("TitaniaMsiSvcgood", &type) == SERVICE_RUNNING && type == SERVICE_WIN32_OWN_PROCESS);
+    CHECKR(MsiConfigureProductA("{6A2B3C4D-5E6F-4071-8293-A4B5C6D70001}", INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
+    CHECK(svc_state("TitaniaMsiSvcgood", NULL) == (0x80000000u | ERROR_SERVICE_DOES_NOT_EXIST));
+    /* review 133: an action failing after InstallExecute (outside the script) removes the services the install made */
+    char late[MAX_PATH];
+    path(late, "svc_late.msi");
+    CHECK(CopyFileA(good, late, FALSE));
+    MSIHANDLE db, v, rec;
+    int fin = 0;
+    CHECKR(MsiOpenDatabaseA(late, MSIDBOPEN_TRANSACT, &db), 0);
+    CHECKR(MsiDatabaseOpenViewA(db, "SELECT `Sequence` FROM `InstallExecuteSequence` WHERE `Action` = 'InstallFinalize'", &v), 0);
+    CHECKR(MsiViewExecute(v, 0), 0);
+    if (MsiViewFetch(v, &rec) == ERROR_SUCCESS) { fin = MsiRecordGetInteger(rec, 1); MsiCloseHandle(rec); }
+    MsiCloseHandle(v);
+    CHECK(fin > 5960);
+    if (MsiDatabaseIsTablePersistentA(db, "CustomAction") != MSICONDITION_TRUE) {
+        CHECKR(MsiDatabaseOpenViewA(db, "CREATE TABLE `CustomAction` (`Action` CHAR(72) NOT NULL, `Type` SHORT NOT NULL, `Source` CHAR(72), "
+                                        "`Target` CHAR(255) PRIMARY KEY `Action`)", &v), 0);
+        CHECKR(MsiViewExecute(v, 0), 0); MsiCloseHandle(v);
+    }
+    static const char *const add[] = { "INSERT INTO `CustomAction` (`Action`, `Type`, `Target`) VALUES ('LateFail', 19, 'a late failure')", NULL };
+    for (int i = 0; add[i]; i++) { CHECKR(MsiDatabaseOpenViewA(db, add[i], &v), 0); CHECKR(MsiViewExecute(v, 0), 0); MsiCloseHandle(v); }
+    char q[256];
+    snprintf(q, sizeof q, "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('InstallExecute', %d)", 5940);
+    CHECKR(MsiDatabaseOpenViewA(db, q, &v), 0); CHECKR(MsiViewExecute(v, 0), 0); MsiCloseHandle(v);
+    snprintf(q, sizeof q, "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('LateFail', %d)", 5950);   /* after StartServices, before the registration */
+    CHECKR(MsiDatabaseOpenViewA(db, q, &v), 0); CHECKR(MsiViewExecute(v, 0), 0); MsiCloseHandle(v);
+    CHECKR(MsiDatabaseCommit(db), 0);
+    MsiCloseHandle(db);
+    CHECKR(MsiInstallProductA(late, NULL), ERROR_INSTALL_FAILURE);
+    CHECK(MsiQueryProductStateA("{6A2B3C4D-5E6F-4071-8293-A4B5C6D70001}") == INSTALLSTATE_UNKNOWN);
+    CHECK(svc_state("TitaniaMsiSvcgood", NULL) == (0x80000000u | ERROR_SERVICE_DOES_NOT_EXIST));
+    /* bug: the service started right after the uninstall stopped it found its control channel still taken by the
+     * old process (gone one poll later) and could never be stopped: its process stayed */
+    CHECK(svc_procs("svcgood.exe") == 0);
+    svc_cleanup("TitaniaMsiSvcgood");
+    /* a kernel driver (wixl writes no driver type: ServiceType 1 here) */
+    CHECKR(MsiOpenDatabaseA(driver, MSIDBOPEN_TRANSACT, &db), 0);
+    CHECKR(MsiDatabaseOpenViewA(db, "UPDATE `ServiceInstall` SET `ServiceType` = 1", &v), 0);
+    CHECKR(MsiViewExecute(v, 0), 0);
+    MsiCloseHandle(v);
+    CHECKR(MsiDatabaseCommit(db), 0);
+    MsiCloseHandle(db);
+    CHECKR(MsiInstallProductA(driver, NULL), 0);
+    CHECK(svc_state("TitaniaMsiSvcdriver", &type) == SERVICE_STOPPED && type == SERVICE_KERNEL_DRIVER);
+    CHECKR(MsiConfigureProductA("{6A2B3C4D-5E6F-4071-8293-A4B5C6D70002}", INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
+    CHECK(svc_state("TitaniaMsiSvcdriver", NULL) == (0x80000000u | ERROR_SERVICE_DOES_NOT_EXIST));
+    /* a service that does not start: the install fails and leaves no service behind */
+    CHECKR(MsiInstallProductA(bad, NULL), ERROR_INSTALL_FAILURE);
+    CHECK(MsiQueryProductStateA("{6A2B3C4D-5E6F-4071-8293-A4B5C6D70003}") == INSTALLSTATE_UNKNOWN);
+    CHECK(svc_state("TitaniaMsiSvcbad", NULL) == (0x80000000u | ERROR_SERVICE_DOES_NOT_EXIST));
+    svc_cleanup("TitaniaMsiSvcbad");
+}
+
 int main(int argc, char **argv)
 {
     GetModuleFileNameA(NULL, selfexe, MAX_PATH);
@@ -1733,6 +1843,11 @@ int main(int argc, char **argv)
         CHECK(MsiQueryProductStateA(code) == INSTALLSTATE_UNKNOWN);
         CHECK(!exists("C:\\Program Files\\TitaniaWixl\\hello.txt") && !exists("C:\\Program Files (x86)\\TitaniaWixl\\hello.txt"));
         printf(fails ? "MSI WIXL FAILED (%d)\n" : "MSI WIXL OK\n", fails);
+        return fails != 0;
+    }
+    if (argc > 4 && !strcmp(argv[1], "services")) {
+        test_msi_services(argv[2], argv[3], argv[4]);
+        printf(fails ? "MSI SERVICES FAILED (%d)\n" : "MSI SERVICES OK\n", fails);
         return fails != 0;
     }
     if (argc > 2 && !strcmp(argv[1], "caserver")) {

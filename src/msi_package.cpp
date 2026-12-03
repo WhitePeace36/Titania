@@ -719,13 +719,14 @@ static void schedule(Package *p, std::function<UINT()> op)
     if (p->script_mode) p->script.push_back(op);
     else op();
 }
+static void undo_services(Package *p);
 static UINT run_script(Package *p)
 {
     std::vector<std::function<UINT()>> s;
     s.swap(p->script);
     for (auto &op : s) {
         UINT r = op();
-        if (r) return r;
+        if (r) { undo_services(p); return r; }
     }
     return ERROR_SUCCESS;
 }
@@ -1298,6 +1299,7 @@ UINT install_service(Package *p, const ustr &name, const ustr &display, DWORD ty
                 *pw = password.empty() ? nullptr : wc(password), *dn = display.empty() ? nullptr : wc(display);
     HANDLE svc = adv<create_t>("CreateServiceW")(scm, wc(name), dn, 0xF01FF /* SERVICE_ALL_ACCESS */, type, start, errctl, wc(cmd), g, nullptr, d, u, pw);
     DWORD err = svc ? 0 : last_error();
+    if (svc) p->services_created.push_back(name);   /* a failed install deletes it again (undo_services) */
     if (!svc && err == ERROR_SERVICE_EXISTS_) {
         svc = adv<HANDLE (WINAPI *)(HANDLE, const WCHAR *, DWORD)>("OpenServiceW")(scm, wc(name), 0xF01FF);
         if (svc && !adv<change_t>("ChangeServiceConfigW")(svc, type, start, errctl, wc(cmd), g, nullptr, d, u, pw, dn)) err = last_error();
@@ -1343,6 +1345,16 @@ UINT control_service(Package *p, const ustr &name, int what, const ustr &args, b
             for (size_t i = 0; i < m.size() && m[i]; i += parts.back().size() + 1) parts.push_back(ustr(m.c_str() + i));
             for (auto &a : parts) argv.push_back(wc(a));
         }
+        ServiceStatus_ cur = {};
+        adv<BOOL (WINAPI *)(HANDLE, ServiceStatus_ *)>("QueryServiceStatus")(svc, &cur);
+        if (cur.type && !(cur.type & 0x30)) {
+            /* a kernel or file system driver: Titania's SCM runs none (StartService fails), and the package installs
+             * as before these actions existed (review 133 F2: anti-cheat and device vendors' packages) */
+            p->log("StartServices: %s is a driver, not started", u8(name).c_str());
+            svc_close(svc);
+            svc_close(scm);
+            return ERROR_SUCCESS;
+        }
         BOOL ok = adv<BOOL (WINAPI *)(HANDLE, DWORD, const WCHAR **)>("StartServiceW")(svc, (DWORD)argv.size(), argv.empty() ? nullptr : argv.data());
         DWORD err = ok ? 0 : last_error();
         if (err && err != ERROR_SERVICE_ALREADY_RUNNING_) r = fail(p, u"Service " + name + u" could not be started.");
@@ -1362,6 +1374,16 @@ UINT control_service(Package *p, const ustr &name, int what, const ustr &args, b
 }
 }
 
+/* a failed install takes away the services it created (the rest stays: no rollback, see the top of the file) */
+static void undo_services(Package *p)
+{
+    std::vector<ustr> v;
+    v.swap(p->services_created);
+    for (auto it = v.rbegin(); it != v.rend(); ++it) {
+        control_service(p, *it, 2, ustr(), true);
+        control_service(p, *it, 8, ustr(), false);
+    }
+}
 static UINT act_install_services(Package *p)
 {
     if (!has_table(p, "ServiceInstall")) return ERROR_SUCCESS;
@@ -2309,6 +2331,7 @@ UINT Package::sequence(const ustr &table)
         if (e == ERROR_NO_MORE_ITEMS) break;   /* stop, successfully */
         if (e) { result = e; break; }
     }
+    if (result) undo_services(this);   /* failed or cancelled outside a script step too (an immediate action after InstallExecute) */
     /* terminal actions: -1 success, -2 user exit, -3 failure */
     int term = result == ERROR_SUCCESS ? -1 : result == E_INSTALL_USEREXIT ? -2 : -3;
     std::vector<Ptr<Record>> fin;

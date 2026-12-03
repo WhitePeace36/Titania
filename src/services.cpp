@@ -810,7 +810,16 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
     current = r;
     socklen_t al; sockaddr_un a = control_addr(me, &al);
     int ls = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (ls < 0 || bind(ls, (sockaddr *)&a, al) || listen(ls, 8)) { tt_log("service %s: control channel: %s\n", me.c_str(), strerror(errno)); }
+    /* the previous instance of this service may still hold the name for up to one poll interval after it reported
+     * SERVICE_STOPPED (an uninstall that stops it, then an install that starts it again): wait for it; without the
+     * channel the new instance could not be stopped */
+    int b = -1;
+    for (int i = 0; ls >= 0 && (b = bind(ls, (sockaddr *)&a, al)) && errno == EADDRINUSE && i < 100; i++) usleep(20000);
+    if (ls < 0 || b || listen(ls, 8)) {
+        tt_log("service %s: control channel: %s\n", me.c_str(), strerror(errno));
+        if (ls >= 0) close(ls);
+        ls = -1;
+    }
     write_status(me, r->st);   /* connected: StartService returns */
     TT_TRACE("service %s: dispatcher connected, starting ServiceMain\n", me.c_str());
     typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);

@@ -339,6 +339,7 @@ struct Package : Obj {
     std::map<ustr, ustr> deferred_props;     /* CustomActionData, ProductCode, UserSID while a deferred action runs */
     ustr package_path;                       /* Windows path of the database file */
     std::vector<ustr> folders_created;
+    std::vector<ustr> services_created;      /* by InstallServices: a failed script deletes them */
     std::map<ustr, bool> dir_set;            /* directories whose property was set explicitly (command line, CA, MsiSetTargetPath) */
     int reboot = 0;                          /* 1: at end, 2: now */
     int ui_level = 5;
