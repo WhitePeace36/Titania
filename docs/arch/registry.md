@@ -61,7 +61,10 @@ the command line; the condition language and formatted strings follow Windows (W
 reference). `InstallExecuteSequence` runs with the standard actions real packages use (AppSearch,
 LaunchConditions, FindRelatedProducts, costing, files from embedded/external cabinets or the
 source tree with Windows' versioning rules, registry, environment, INI, fonts, shortcuts through
-`CLSID_ShellLink`, folders, RemoveExistingProducts, registration). System-changing actions
+`CLSID_ShellLink`, folders, RemoveExistingProducts, registration, services: `InstallServices` creates or
+reconfigures the `ServiceInstall` rows of installed components through the SCM, failing the install for a vital
+one, and `StartServices`/`StopServices`/`DeleteServices` run the `ServiceControl` events, waiting up to 30 s where
+`Wait` asks). System-changing actions
 queue operations on a script that runs at `InstallFinalize`, interleaved with deferred custom
 actions (no rollback). Custom actions: DLL (Binary table or installed file, `msi.dll` ordinals
 resolve), EXE (four source kinds), set property/directory, error; scripts fail clearly. A package

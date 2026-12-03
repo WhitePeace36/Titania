@@ -1255,6 +1255,153 @@ static UINT act_create_folders(Package *p, bool remove)
     return ERROR_SUCCESS;
 }
 
+/* ------------------------------------------------------------------ services
+ * InstallServices: a ServiceInstall row of a component being installed creates the service (or
+ * reconfigures one that exists) with the component's key file as its program; an ErrorControl with
+ * msidbServiceInstallErrorControlVital (0x8000) makes a failure fail the install. StartServices,
+ * StopServices and DeleteServices act on the ServiceControl rows whose Event bits name the component's
+ * install (start 0x1, stop 0x2, delete 0x8) or removal (0x10, 0x20, 0x80); Wait waits for the state
+ * (30 s at most, as Windows Installer). All of them go through Titania's SCM (src/services.cpp). */
+namespace {
+enum : DWORD { SVC_CONFIG_DESCRIPTION = 1, ERROR_SERVICE_EXISTS_ = 1073, ERROR_SERVICE_NOT_ACTIVE_ = 1062, ERROR_SERVICE_ALREADY_RUNNING_ = 1056 };
+template <class F> F adv(const char *n) { return api<F>("advapi32", n); }
+struct ServiceStatus_ { DWORD type, state, accepted, exit, svc_exit, checkpoint, wait_hint; };
+HANDLE scm_open() { return adv<HANDLE (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("OpenSCManagerW")(nullptr, nullptr, 0xF003F /* SC_MANAGER_ALL_ACCESS */); }
+void svc_close(HANDLE h) { if (h) adv<BOOL (WINAPI *)(HANDLE)>("CloseServiceHandle")(h); }
+DWORD last_error() { return api<DWORD (WINAPI *)(void)>("kernel32", "GetLastError")(); }
+/* "[~]"-separated (or one) names -> REG_MULTI_SZ-style list */
+ustr multi_sz(const ustr &v)
+{
+    ustr r;
+    size_t i = 0;
+    while (i <= v.size()) {
+        size_t e = v.find(u"[~]", i);
+        ustr part = v.substr(i, e == ustr::npos ? ustr::npos : e - i);
+        if (!part.empty()) { r += part; r += u'\0'; }
+        if (e == ustr::npos) break;
+        i = e + 3;
+    }
+    r += u'\0';
+    return r;
+}
+UINT install_service(Package *p, const ustr &name, const ustr &display, DWORD type, DWORD start, DWORD errctl, const ustr &group, const ustr &deps,
+                     const ustr &user, const ustr &password, const ustr &cmd, const ustr &desc)
+{
+    bool vital = errctl & 0x8000;
+    errctl &= ~0x8000u;
+    HANDLE scm = scm_open();
+    if (!scm) return vital ? fail(p, u"Service " + name + u" could not be installed: the service control manager is not available") : (UINT)ERROR_SUCCESS;
+    typedef HANDLE (WINAPI *create_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD, DWORD, DWORD, const WCHAR *, const WCHAR *, DWORD *, const WCHAR *,
+                                      const WCHAR *, const WCHAR *);
+    typedef BOOL (WINAPI *change_t)(HANDLE, DWORD, DWORD, DWORD, const WCHAR *, const WCHAR *, DWORD *, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *);
+    const WCHAR *g = group.empty() ? nullptr : wc(group), *d = deps.empty() ? nullptr : wc(deps), *u = user.empty() ? nullptr : wc(user),
+                *pw = password.empty() ? nullptr : wc(password), *dn = display.empty() ? nullptr : wc(display);
+    HANDLE svc = adv<create_t>("CreateServiceW")(scm, wc(name), dn, 0xF01FF /* SERVICE_ALL_ACCESS */, type, start, errctl, wc(cmd), g, nullptr, d, u, pw);
+    DWORD err = svc ? 0 : last_error();
+    if (!svc && err == ERROR_SERVICE_EXISTS_) {
+        svc = adv<HANDLE (WINAPI *)(HANDLE, const WCHAR *, DWORD)>("OpenServiceW")(scm, wc(name), 0xF01FF);
+        if (svc && !adv<change_t>("ChangeServiceConfigW")(svc, type, start, errctl, wc(cmd), g, nullptr, d, u, pw, dn)) err = last_error();
+        else err = svc ? 0 : last_error();
+    }
+    if (svc && !err && !desc.empty()) {
+        const WCHAR *dp = wc(desc);
+        adv<BOOL (WINAPI *)(HANDLE, DWORD, void *)>("ChangeServiceConfig2W")(svc, SVC_CONFIG_DESCRIPTION, &dp);
+    }
+    svc_close(svc);
+    svc_close(scm);
+    p->log("InstallServices: %s (%s) %s", u8(name).c_str(), u8(cmd).c_str(), err ? ("failed, error " + std::to_string(err)).c_str() : "installed");
+    if (err && vital) return fail(p, u"Service " + name + u" could not be installed.");
+    return ERROR_SUCCESS;
+}
+/* what: 1 start, 2 stop, 8 delete */
+UINT control_service(Package *p, const ustr &name, int what, const ustr &args, bool wait)
+{
+    HANDLE scm = scm_open();
+    if (!scm) return ERROR_SUCCESS;
+    HANDLE svc = adv<HANDLE (WINAPI *)(HANDLE, const WCHAR *, DWORD)>("OpenServiceW")(scm, wc(name), 0xF01FF);
+    UINT r = ERROR_SUCCESS;
+    if (!svc) {
+        if (what == 1) r = fail(p, u"Service " + name + u" could not be started: it is not installed.");
+        svc_close(scm);
+        return r;
+    }
+    typedef BOOL (WINAPI *query_t)(HANDLE, ServiceStatus_ *);
+    auto wait_for = [&](DWORD state) {
+        for (int i = 0; wait && i < 300; i++) {
+            ServiceStatus_ st = {};
+            if (!adv<query_t>("QueryServiceStatus")(svc, &st) || st.state == state || st.state == 1 /* stopped */) return st.state == state;
+            api<void (WINAPI *)(DWORD)>("kernel32", "Sleep")(100);
+        }
+        return !wait;
+    };
+    if (what == 1) {
+        /* Arguments: "[~]"-separated, passed to ServiceMain after the name */
+        std::vector<ustr> parts;
+        std::vector<const WCHAR *> argv;
+        if (!args.empty()) {
+            ustr m = multi_sz(args);
+            for (size_t i = 0; i < m.size() && m[i]; i += parts.back().size() + 1) parts.push_back(ustr(m.c_str() + i));
+            for (auto &a : parts) argv.push_back(wc(a));
+        }
+        BOOL ok = adv<BOOL (WINAPI *)(HANDLE, DWORD, const WCHAR **)>("StartServiceW")(svc, (DWORD)argv.size(), argv.empty() ? nullptr : argv.data());
+        DWORD err = ok ? 0 : last_error();
+        if (err && err != ERROR_SERVICE_ALREADY_RUNNING_) r = fail(p, u"Service " + name + u" could not be started.");
+        else if (!wait_for(4 /* running */)) r = fail(p, u"Service " + name + u" did not start.");
+        p->log("StartServices: %s %s", u8(name).c_str(), r ? "failed" : "running");
+    } else if (what == 2) {
+        ServiceStatus_ st = {};
+        if (adv<BOOL (WINAPI *)(HANDLE, DWORD, ServiceStatus_ *)>("ControlService")(svc, 1 /* SERVICE_CONTROL_STOP */, &st)) wait_for(1);
+        p->log("StopServices: %s", u8(name).c_str());
+    } else {
+        adv<BOOL (WINAPI *)(HANDLE)>("DeleteService")(svc);
+        p->log("DeleteServices: %s", u8(name).c_str());
+    }
+    svc_close(svc);
+    svc_close(scm);
+    return r;
+}
+}
+
+static UINT act_install_services(Package *p)
+{
+    if (!has_table(p, "ServiceInstall")) return ERROR_SUCCESS;
+    std::vector<Ptr<Record>> rows;
+    query(p, "SELECT `Name`, `DisplayName`, `ServiceType`, `StartType`, `ErrorControl`, `LoadOrderGroup`, `Dependencies`, `StartName`, `Password`, "
+             "`Arguments`, `Component_`, `Description` FROM `ServiceInstall`", rows);
+    for (auto &r : rows) {
+        auto c = p->comps.find(r->str(11));
+        if (c == p->comps.end() || c->second.action != IS_LOCAL) continue;
+        auto fi = p->file_index.find(c->second.keypath);
+        if (fi == p->file_index.end()) { p->log("InstallServices: %s: the component's key path is not a file", u8(r->str(1)).c_str()); continue; }
+        ustr cmd = u"\"" + p->files[fi->second].target + u"\"";
+        ustr args = p->format(r->str(10));
+        if (!args.empty()) cmd += u" " + args;
+        ustr name = p->format(r->str(1)), display = p->format(r->str(2)), group = p->format(r->str(6)), deps = r->null(7) ? ustr() : multi_sz(p->format(r->str(7))),
+             user = p->format(r->str(8)), password = p->format(r->str(9)), desc = p->format(r->str(12));
+        DWORD type = (DWORD)r->integer(3), start = (DWORD)r->integer(4), errctl = (DWORD)r->integer(5);
+        schedule(p, [=]() { return install_service(p, name, display, type, start, errctl, group, deps, user, password, cmd, desc); });
+    }
+    return ERROR_SUCCESS;
+}
+/* what: 1 start, 2 stop, 8 delete (the install bit; the removal bit is what << 4) */
+static UINT act_service_control(Package *p, int what)
+{
+    if (!has_table(p, "ServiceControl")) return ERROR_SUCCESS;
+    std::vector<Ptr<Record>> rows;
+    query(p, "SELECT `Name`, `Event`, `Arguments`, `Wait`, `Component_` FROM `ServiceControl`", rows);
+    for (auto &r : rows) {
+        auto c = p->comps.find(r->str(5));
+        if (c == p->comps.end()) continue;
+        int ev = r->integer(2);
+        bool installing = c->second.action == IS_LOCAL, removing = c->second.action == IS_ABSENT && c->second.installed == IS_LOCAL;
+        if (!((installing && (ev & what)) || (removing && (ev & (what << 4))))) continue;
+        ustr name = p->format(r->str(1)), args = r->null(3) ? ustr() : p->format(r->str(3));
+        bool wait = r->null(4) || r->integer(4) == 1;
+        schedule(p, [=]() { return control_service(p, name, what, args, wait); });
+    }
+    return ERROR_SUCCESS;
+}
+
 /* ------------------------------------------------------------------ registry */
 
 bool package_64bit(Package *p)
@@ -2080,7 +2227,7 @@ UINT Package::do_action(const ustr &a)
         "CostInitialize", "FileCost", "InstallValidate", "ValidateProductID", "AllocateRegistrySpace", "ResolveSource", "ExecuteAction", "IsolateComponents",
         "MigrateFeatureStates", "RegisterUser", "PublishFeatures", "UnpublishFeatures", "PublishProduct", "UnpublishProduct", "CCPSearch", "RMCCPSearch",
         "InstallSFPCatalogFile", "BindImage", "PublishComponents", "UnpublishComponents", "DisableRollback",
-        "InstallAdminPackage", "SetODBCFolders", "InstallODBC", "RemoveODBC", "InstallServices", "StartServices", "StopServices", "DeleteServices",
+        "InstallAdminPackage", "SetODBCFolders", "InstallODBC", "RemoveODBC",
         "MsiConfigureServices", "RegisterComPlus", "UnregisterComPlus", "RegisterClassInfo", "UnregisterClassInfo", "RegisterProgIdInfo", "UnregisterProgIdInfo",
         "RegisterExtensionInfo", "UnregisterExtensionInfo", "RegisterMIMEInfo", "UnregisterMIMEInfo", "RegisterTypeLibraries", "UnregisterTypeLibraries",
         "SelfRegModules", "SelfUnregModules", "MoveFiles", "PatchFiles", "InstallFiles_", "CreateRegistryValues", "SetODBCFolders",
@@ -2114,6 +2261,10 @@ UINT Package::do_action(const ustr &a)
     if (a == u"CreateFolders") return act_create_folders(this, false);
     if (a == u"RemoveFolders") return act_create_folders(this, true);
     if (a == u"WriteRegistryValues") return act_write_registry(this);
+    if (a == u"InstallServices") return act_install_services(this);
+    if (a == u"StartServices") return act_service_control(this, 1);
+    if (a == u"StopServices") return act_service_control(this, 2);
+    if (a == u"DeleteServices") return act_service_control(this, 8);
     if (a == u"RemoveRegistryValues") return act_remove_registry(this);
     if (a == u"WriteEnvironmentStrings") return act_environment(this, false);
     if (a == u"RemoveEnvironmentStrings") return act_environment(this, true);
