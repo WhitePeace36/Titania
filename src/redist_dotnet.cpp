@@ -297,8 +297,9 @@ int apphost_kind(const uint8_t *base, const std::string &path, std::string &rc)
         uint32_t vsize = *(const uint32_t *)(sec + 8), va = *(const uint32_t *)(sec + 12), raw = *(const uint32_t *)(sec + 16);
         uint32_t ch = *(const uint32_t *)(sec + 36);
         uint32_t n = vsize ? vsize : raw;
-        if (!(ch & 0x40000000 /* MEM_READ */) || va >= image_size || n < 40) continue;
-        n = std::min(n, image_size - va);
+        if (!(ch & 0x40000000 /* MEM_READ */) || va >= image_size) continue;
+        n = std::min(n, image_size - va);   /* bug (found by tests/fuzz/dotnet_fuzz.cpp): the size check came before this */
+        if (n < 40) continue;               /* cut, and a section ending 4 bytes before SizeOfImage searched 4 GiB */
         at = (const uint8_t *)memmem(base + va + 8, n - 8, BUNDLE_SIG, 32);   /* after the 8-byte offset that precedes it */
     }
     if (!at) return 0;
