@@ -115,6 +115,17 @@ export TITANIA_PREFIX=$T/fake TITANIA_FP_ROOT=$F TITANIA_TEST_HOOKS=1
 "$R" "$EXE" hpshare "Z:$(printf '%s' "$F/sys/block" | tr / '\\')" >"$T/hs.txt" 2>&1 || { cat "$T/hs.txt"; fail "PhysicalDriveN numbers differ between processes"; }
 # disks plugged in and removed while a program runs: PhysicalDriveN and open handles keep naming their disks
 "$R" "$EXE" hotplug "Z:$(printf '%s' "$F/sys/block" | tr / '\\')" >"$T/hp.txt" 2>&1 || { cat "$T/hp.txt"; fail "hotplug"; }
+# the own name's addresses when the host's name does not resolve: only adapters with a carrier (bug: one that is up
+# without a carrier, a docker0 or virbr0, was listed; Windows skips disconnected adapters). In a network namespace with
+# a veth end that is up while its peer is down (NO-CARRIER) and a dummy adapter (always running); skipped where an
+# unprivileged network namespace is not available.
+if command -v unshare >/dev/null && command -v ip >/dev/null && unshare -rn true 2>/dev/null; then
+    unshare -rn sh -c 'ip link add tvc0 type veth peer name tvc1 && ip link add tvd0 type dummy && ip link set tvc0 up && ip link set tvd0 up &&
+        ip addr add 10.9.8.7/24 dev tvc0 && ip addr add 10.1.2.3/24 dev tvd0 && exec "$0" "$1" ownaddr' "$R" "$EXE" >"$T/own.txt" 2>&1
+    tr -d '\r' <"$T/own.txt" >"$T/own2.txt"
+    { grep -qx 'addr=10.1.2.3' "$T/own2.txt" && ! grep -q '^addr=10.9.8.7' "$T/own2.txt" && grep -qx 'oper.tvc0=2' "$T/own2.txt" && grep -qx 'oper.tvd0=1' "$T/own2.txt"; } ||
+        { cat "$T/own.txt"; fail "own name: an adapter without a carrier"; }
+else echo "fingerprint.sh: no unprivileged network namespace, own-name carrier case skipped"; fi
 # volume GUIDs are the prefix's own: another prefix has others
 [ "$(grep '^volguid.C=' "$T/a.txt")" != "$(grep '^volguid.C=' "$T/fake.txt")" ] || fail "two prefixes share C:'s volume GUID"
 G=tests/fingerprint.golden

@@ -11,6 +11,7 @@
  *                           setcpubrand B: the CPU brand the prefix's clock was persisted for.
  *   fingerprint.exe guidrace L [G]  drive L:'s volume GUID and the orphaned \\??\\Volume values (eight at once: one
  *                           GUID); G: a file to wait for first, with the registry open (the start gate).
+ *   fingerprint.exe ownaddr     the own name's IPv4 addresses and the adapters' OperStatus.
  *   fingerprint.exe hotplug D   disks plugged in and removed while running (D: the fake host's /sys/block): numbers and
  *                           handles keep naming their disks. */
 #define COBJMACROS
@@ -1126,6 +1127,27 @@ static int guidrace(char l, const char *gate)
     return 0;
 }
 
+/* ownaddr: the addresses the own name resolves to when the host's name does not, and the adapters' OperStatus
+ * (fingerprint.sh runs it in a network namespace with an adapter that is up without a carrier) */
+static int ownaddr(void)
+{
+    char dns[256], a[INET6_ADDRSTRLEN];
+    WSADATA wd; WSAStartup(MAKEWORD(2, 2), &wd);
+    if (!reg_sz(HKEY_LOCAL_MACHINE, "System\\CurrentControlSet\\Services\\Tcpip\\Parameters", "Hostname", dns, sizeof dns)) { printf("no Hostname\n"); return 1; }
+    struct addrinfo hints = { 0 }, *ai = NULL; hints.ai_family = AF_UNSPEC;
+    if (getaddrinfo(dns, NULL, &hints, &ai)) { printf("getaddrinfo %d\n", WSAGetLastError()); return 1; }
+    for (struct addrinfo *x = ai; x; x = x->ai_next)
+        if (x->ai_family == AF_INET) printf("addr=%s\n", inet_ntop(AF_INET, &((struct sockaddr_in *)x->ai_addr)->sin_addr, a, sizeof a));
+    freeaddrinfo(ai);
+    ULONG l = 0; GetAdaptersAddresses(AF_UNSPEC, 0, NULL, NULL, &l);
+    IP_ADAPTER_ADDRESSES *ab = malloc(l ? l : 1);
+    if (ab && GetAdaptersAddresses(AF_UNSPEC, 0, NULL, ab, &l) == NO_ERROR)
+        for (IP_ADAPTER_ADDRESSES *x = ab; x; x = x->Next) { char n[128]; w2a(x->FriendlyName, n, sizeof n); printf("oper.%s=%d\n", n, (int)x->OperStatus); }
+    free(ab);
+    WSACleanup();
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -1176,6 +1198,7 @@ int main(int argc, char **argv)
         return r != 0;
     }
     if (argc > 2 && !strcmp(argv[1], "guidrace")) return guidrace(argv[2][0], argc > 3 ? argv[3] : NULL);
+    if (argc > 1 && !strcmp(argv[1], "ownaddr")) return ownaddr();
     if (argc > 2 && !strcmp(argv[1], "hotplug")) {
         hotplug(argv[2]);
         printf(fails ? "%d failures\n" : "FINGERPRINT HOTPLUG OK\n", fails);

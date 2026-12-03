@@ -67,7 +67,7 @@ static ws_addrinfo *convert_ai(const addrinfo *res)
 /* The computer's own names (the prefix's persisted DNS host name and NetBIOS name, src/fingerprint.cpp) resolve
  * as the host itself, as Windows resolves its own name locally: they need not be the Linux host's current name.
  * When the host's name does not resolve either (no nss-myhostname, no hosts entry), the adapters' addresses, as
- * Windows answers for its own name: the up, non-loopback ones (link-local IPv6 with its scope), loopback only on
+ * Windows answers for its own name: the connected (up and running), non-loopback ones (link-local IPv6 with its scope), loopback only on
  * a machine without any (bug: "localhost", so a LAN game host advertised 127.0.0.1 to its peers). */
 static int own_addresses(const char *service, const addrinfo *hints, addrinfo **res)
 {
@@ -78,7 +78,9 @@ static int own_addresses(const char *service, const addrinfo *hints, addrinfo **
     if (!getifaddrs(&ifs)) {
         for (int pass6 = 1; pass6 >= 0; pass6--)   /* IPv6 first, as Windows orders its own addresses */
             for (struct ifaddrs *i = ifs; i; i = i->ifa_next) {
-                if (!i->ifa_addr || !(i->ifa_flags & IFF_UP) || (i->ifa_flags & IFF_LOOPBACK)) continue;
+                /* connected only: up with a carrier (bug: a no-carrier docker0/virbr0 that is up was listed; Windows
+                 * skips disconnected adapters, iphlpapi.cpp up()) */
+                if (!i->ifa_addr || !(i->ifa_flags & IFF_UP) || !(i->ifa_flags & IFF_RUNNING) || (i->ifa_flags & IFF_LOOPBACK)) continue;
                 int f = i->ifa_addr->sa_family;
                 if ((f != AF_INET && f != AF_INET6) || (f == AF_INET6) != (bool)pass6 || (fam != AF_UNSPEC && fam != f)) continue;
                 char a[INET6_ADDRSTRLEN + IF_NAMESIZE + 2] = "";
