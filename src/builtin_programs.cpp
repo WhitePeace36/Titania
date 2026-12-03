@@ -11,6 +11,13 @@
  * and nothing else; the loader never maps it as code (tt_builtin_stub_file) but serves the builtin, or treats the DLL
  * as missing while the builtin is not available.
  *
+ * Every other builtin that Windows 10 has as a system32 DLL gets its image as a file (tt_builtin_images_install;
+ * system32 from the 64-bit runtime, SysWOW64 from the 32-bit one): the module's image as memory has it
+ * (tt_builtin_image_file in loader.cpp: headers, and for ntdll, kernel32 and kernelbase the export directory, the
+ * thunks, ntdll's system call stubs). Bug: C:\windows\system32\ntdll.dll did not exist; protectors that find no
+ * Wine read the system call numbers from that file (AION 2 quit at start). Recognised by its DOS header (image_of),
+ * which has nothing but "MZ" and e_lfanew (no linker writes that); the loader never maps it as code.
+ *
  * OS data files: stdole2.tlb, the OLE Automation type library ({00020430-0000-0000-C000-000000000046} 2.0:
  * OLE_COLOR, IFontDisp, IPictureDisp, StdFont, ...) that type libraries import, as Windows has it in system32
  * (SYS_WIN64) and SysWOW64 (SYS_WIN32); src/registry.cpp registers it. Made at build time by widl from Titania's
@@ -67,6 +74,21 @@ const uint8_t DOS_STUB[] = { 0x0E, 0x1F, 0xBA, 0x0E, 0x00, 0xB4, 0x09, 0xCD, 0x2
                              '\r', '\r', '\n', '$' };
 const size_t HDR = 0x400;   /* the headers' size in the file; .rsrc follows */
 const char *const stub_dlls[] = { "mscoree", "taskschd" };
+/* the builtins (src/loader_builtin.cpp's builtins[], always served by Titania) Windows 10 has in system32, other than
+ * the stub DLLs: their images. Not the DirectX redistributable's xinput1_1-1_3 (an installer looks for them), not
+ * winevulkan or the "winspool" alias. */
+const char *const image_dlls[] = {
+    "ntdll", "kernel32", "kernelbase", "advapi32", "powrprof", "version", "psapi", "userenv", "pdh", "cfgmgr32", "netapi32",
+    "mpr", "dnsapi", "wldap32", "wtsapi32", "bcrypt", "bcryptprimitives", "ncrypt", "crypt32", "secur32", "credui", "cryptui",
+    "dhcpcsvc", "dxva2", "esent", "wevtapi", "sspicli", "security", "schannel", "ktmw32", "mscms", "wintrust", "winscard",
+    "msvcrt", "user32", "gdi32", "imm32", "dwmapi", "uxtheme", "shcore", "shell32", "shfolder", "combase", "shlwapi", "ole32",
+    "oleaut32", "comctl32", "comdlg32", "oledlg", "msimg32", "usp10", "propsys", "mfplat", "mfreadwrite", "wmvcore", "mf", "evr",
+    "mfmediaengine", "winspool.drv", "dwrite", "d2d1", "dcomp", "windowscodecs", "uiautomationcore", "oleacc", "setupapi",
+    "advpack", "sfc", "newdev", "dbghelp", "imagehlp", "msi", "cabinet", "riched20", "riched32", "msftedit", "opengl32", "d3d10",
+    "d3d10_1", "winmm", "mmdevapi", "avrt", "ksuser", "httpapi", "msacm32", "dsound", "quartz", "qedit", "hid", "winusb",
+    "xinput1_4", "xinput9_1_0", "ws2_32", "wsock32", "mswsock", "iphlpapi", "sensapi", "qwave", "winhttp", "wininet", "urlmon",
+    "rpcrt4", "xmllite", "msxml3", "msxml6", "activeds", "lz32", "icu", "icuuc", "icuin", "normaliz", "vulkan-1",
+};
 struct Program { const char *name; int (*entry)(void); };
 const Program programs[] = { { "msiexec", tt_msiexec_main }, { "netsh", tt_netsh_main }, { "hostopen", tt_hostopen_main }, { "regsvr32", tt_regsvr32_main },
                              { "belauncher", tt_belauncher_main }, { "explorer", tt_explorer_main }, { "titaniasetup", tt_redist_ui_main },
@@ -273,6 +295,57 @@ bool write_missing(const char *path, const uint8_t *b, size_t n)
     return ok;
 }
 
+/* the file name of an image DLL ("user32.dll", "winspool.drv") and its builtin's name ("user32", "winspool.drv") */
+std::string image_file(const char *d) { return strchr(d, '.') ? std::string(d) : std::string(d) + ".dll"; }
+
+/* whether b (the first n bytes of a file) is a builtin's image: a DOS header of "MZ" and e_lfanew 0x40 only, then
+ * "PE" for x86-64 or x86, as tt_builtin_image_file writes it (a linker writes the DOS header's other fields and a stub
+ * program) */
+bool image_of(const uint8_t *b, size_t n)
+{
+    if (n < 0x48 || b[0] != 'M' || b[1] != 'Z' || *(const uint32_t *)(b + 0x3C) != 0x40 || memcmp(b + 0x40, "PE\0\0", 4)) return false;
+    for (size_t i = 2; i < 0x3C; i++) if (b[i]) return false;
+    uint16_t mach = *(const uint16_t *)(b + 0x44);
+    return mach == 0x8664 || mach == 0x14C;
+}
+bool file_is_image(const char *path)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    uint8_t b[0x48];
+    ssize_t r = pread(fd, b, sizeof b, 0);
+    close(fd);
+    return r > 0 && image_of(b, (size_t)r);
+}
+
+/* write the image want to path unless it is there already or another file (one installed by something else) has
+ * that name. Sparse: most of a base DLL's 2 MB are the zeros after its directory and thunks. */
+bool write_image(const char *path, const std::vector<uint8_t> &want)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        std::vector<uint8_t> have(want.size() + 1);
+        size_t got = 0;
+        for (ssize_t r; got < have.size() && (r = read(fd, have.data() + got, have.size() - got)) > 0; ) got += (size_t)r;
+        close(fd);
+        if (got == want.size() && !memcmp(have.data(), want.data(), want.size())) return true;
+        if (!image_of(have.data(), got)) return true;
+    }
+    char tmp[4200];
+    snprintf(tmp, sizeof tmp, "%s.tt-%d", path, (int)getpid());
+    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return false;
+    bool ok = !ftruncate(fd, (off_t)want.size());
+    static const uint8_t zero[0x1000] = {};
+    for (size_t at = 0; ok && at < want.size(); at += 0x1000) {
+        size_t n = std::min<size_t>(0x1000, want.size() - at);
+        if (memcmp(want.data() + at, zero, n)) ok = pwrite(fd, want.data() + at, n, (off_t)at) == (ssize_t)n;
+    }
+    close(fd);
+    if (!ok || rename(tmp, path)) { unlink(tmp); return false; }
+    return true;
+}
+
 bool write_stub(const char *path, bool pe64, const char *name, bool dll)
 {
     std::string f = stub_file(name, dll);
@@ -332,6 +405,44 @@ void tt_builtin_programs_install(const char *prefix)
     if (!ok || rename(p, stamp)) unlink(p);
 }
 
+/* The images of the builtins in image_dlls, in system32 (x86: SysWOW64), once per runtime as the stubs (the stamp
+ * .titania-images-64/32). After tt_syscall_init: ntdll's file has the system call stubs and every Nt name memory
+ * has; without them (0x7FFE1000 taken) nothing is written, a later process does it. */
+void tt_builtin_images_install(const char *prefix)
+{
+    extern bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out);   /* loader.cpp */
+    extern bool tt_syscall_stubs_active(void);
+    if (TT_64 && !tt_syscall_stubs_active()) return;
+    char p[4096], key[160] = "", have[160] = "";
+    struct stat st;
+    if (!stat("/proc/self/exe", &st))
+        snprintf(key, sizeof key, "%llx:%llx:%llx:%lld.%09ld", (unsigned long long)st.st_dev, (unsigned long long)st.st_ino,
+                 (unsigned long long)st.st_size, (long long)st.st_mtim.tv_sec, st.st_mtim.tv_nsec);
+    char stamp[4200];
+    snprintf(stamp, sizeof stamp, "%s/.titania-images-%d", prefix, TT_64 ? 64 : 32);
+    if (key[0]) {
+        int fd = open(stamp, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            ssize_t r = read(fd, have, sizeof have - 1);
+            close(fd);
+            if (r > 0) { have[r] = 0; if (!strcmp(have, key)) return; }
+        }
+    }
+    bool all = true;
+    std::vector<uint8_t> img;
+    for (const char *d : image_dlls) {
+        snprintf(p, sizeof p, "%s/drive_c/windows/%s/%s", prefix, TT_64 ? "system32" : "SysWOW64", image_file(d).c_str());
+        all &= tt_builtin_image_file(d, img) && write_image(p, img);
+    }
+    if (!key[0] || !all) return;
+    snprintf(p, sizeof p, "%s.tt-%d", stamp, (int)getpid());
+    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    bool ok = write(fd, key, strlen(key)) == (ssize_t)strlen(key);
+    close(fd);
+    if (!ok || rename(p, stamp)) unlink(p);
+}
+
 /* titania --builtin NAME (Wine's command line, the Steam tool's files/bin/wine): the stub of the builtin program NAME
  * ("msiexec", "MSIEXEC.EXE") under prefix, for this runtime's architecture, in buf; false for any other name. The
  * launcher, setup and service programs are started by Titania itself and are not named here. restore: write the stub
@@ -362,7 +473,7 @@ bool tt_belauncher_install(const char *prefix)
     return write_stub(p, true, "belauncher", false);
 }
 
-/* a stub DLL file of a builtin (never mapped as code: the loader serves the builtin) */
+/* a stub DLL file or an image file of a builtin (never mapped as code: the loader serves the builtin) */
 bool tt_builtin_stub_file(const char *unix_path)
 {
     /* review 75 F6: only a file named as one of the stub DLLs is read (no open per native DLL load) */
@@ -373,8 +484,10 @@ bool tt_builtin_stub_file(const char *unix_path)
         size_t n = strlen(d);
         if (!strncasecmp(base, d, n) && !strcasecmp(base + n, ".dll")) named = d;
     }
-    if (!named) return false;
-    return file_is_stub(unix_path, stub_file(named, true).c_str(), true);
+    if (named) return file_is_stub(unix_path, stub_file(named, true).c_str(), true);
+    for (const char *d : image_dlls)
+        if (!strcasecmp(base, image_file(d).c_str())) return file_is_image(unix_path);
+    return false;
 }
 
 /* the builtin entry point of a mapped program image (its file: unix_exe), or null when it is a real program */

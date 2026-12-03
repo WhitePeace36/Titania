@@ -1249,12 +1249,14 @@ static void test_env(void)
 static void *export_target(void *p)
 {
 #ifdef _WIN64
-    static const BYTE jmp[8] = { 0xFF, 0x25, 0x02, 0x00, 0x00, 0x00, 0x0F, 0x0B };   /* jmp [rip+2]; ud2; then the address */
+    /* jmp [rip + disp]; ud2: the address is in a table of the image (the code is the same in the system32 file) */
     /* ntdll's Nt/Zw exports are Windows' system call stubs (src/syscall.cpp), not thunks: the export is the code */
     static const BYTE stub[4] = { 0x4C, 0x8B, 0xD1, 0xB8 };   /* mov r10, rcx; mov eax, n */
     if (p && (!memcmp(p, stub, 4) || ((BYTE *)p)[0] == 0xB8)) return p;   /* (0xB8: NtQuerySystemTime's "mov eax, n; jmp [table]") */
-    if (!p || memcmp(p, jmp, 8)) return NULL;
-    return *(void **)((BYTE *)p + 8);
+    if (!p || ((BYTE *)p)[0] != 0xFF || ((BYTE *)p)[1] != 0x25 || ((BYTE *)p)[6] != 0x0F || ((BYTE *)p)[7] != 0x0B) return NULL;
+    INT32 disp;
+    memcpy(&disp, (BYTE *)p + 2, 4);
+    return *(void **)((BYTE *)p + 6 + disp);
 #else
     return p;
 #endif

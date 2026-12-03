@@ -85,8 +85,9 @@ resolves imports, applies section protections, and handles:
   in the fault handler: no malloc (mmap scratch), it cannot be suspended halfway, other first readers
   sleep on a futex. Every builtin image is `MEM_IMAGE` memory of its module; the base DLLs' header has
   a `.rdata` section over the directory. On x86-64 an RVA cannot reach the builtin functions, so each
-  name's RVA is a 16-byte thunk (`jmp [rip+2]`) in a `.text` section of the image that jumps to the
-  function. **Known limit (review 88 M3):** on x86-64 the directory and GetProcAddress/imports disagree
+  name's RVA is an 8-byte thunk (`jmp [rip+disp]; ud2`) in a `.text` section of the image that jumps
+  through entry i of a function table (the image's last section, `.data`), so the code does not depend on
+  where the image or the functions are. **Known limit (review 88 M3):** on x86-64 the directory and GetProcAddress/imports disagree
   for every name (thunk vs. function; the thunk jumps to the same function). Integrity checks of the
   form "IAT entry == export-table address" see every import as hooked, and a hook patched into the
   export-table address is bypassed by imports. Making GetProcAddress and imports return the thunks
@@ -94,6 +95,14 @@ resolves imports, applies section protections, and handles:
   Exception: ntdll's `Nt`/`Zw` system calls, which resolve everywhere to Windows-style stubs in the image
   ([process.md](process.md#direct-system-calls-srcsyscallcpp)).
   Wine-internal names (`wine_*`, `__wine_*`, `wglWine*`) are resolved but never listed.
+- **System DLL files.** Every builtin-only DLL Windows 10 has in system32 exists there as a file
+  (`tt_builtin_image_file`, written by `tt_builtin_images_install` after the system call setup; x86:
+  SysWOW64): the image as memory has it, each section's data at its RVA, sparse. Headers (ImageBase apart),
+  and on x86-64 the export directory, thunks, ntdll's system call stubs and kernelbase's page are the same
+  bytes as in memory; the thunks' table is zeros on disk. Protectors that find no Wine read ntdll's system
+  call numbers from the file (AION 2). Gap: a 32-bit file's export directory is empty (its RVAs lead to the
+  functions, outside the image, per process); other builtins' files are their header page (no resources:
+  GetFileVersionInfo synthesises the version). The loader never maps such a file (`tt_builtin_stub_file`).
 - **LoadLibraryEx** search flags, as Windows, for the DLL and every DLL loaded for it (thread-local, the length of the
   load): `LOAD_WITH_ALTERED_SEARCH_PATH` (8) with a full path puts the DLL's directory in place of the program's;
   `LOAD_LIBRARY_SEARCH_*` (0x100 the DLL's directory, 0x200 the program's, 0x400 `AddDllDirectory`'s, 0x800 system32

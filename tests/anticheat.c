@@ -252,7 +252,7 @@ static void cmd_hooks(int on)
     /* the hook names never resolve through another DLL of the group or an ordinary function's DLL */
     if (!on) CHECK(!GetProcAddress(GetModuleHandleA("kernelbase.dll"), "TitaniaRegionTest") && !GetProcAddress(GetModuleHandleA("ntdll.dll"), "TitaniaRegionTest"));
     CHECK(!GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaNoSuchHook"));
-    /* every loaded module's export directory (ntdll, kernel32 and kernelbase have one): no Titania name without hooks */
+    /* every loaded module's export directory (ntdll, kernel32 and kernelbase have one): no Titania name */
     CHECK(LoadLibraryA("kernelbase.dll") != NULL);
     BOOL (WINAPI *enum_mods)(HANDLE, HMODULE *, DWORD, DWORD *) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "K32EnumProcessModules");
     HMODULE mods[256]; DWORD need = 0;
@@ -267,8 +267,9 @@ static void cmd_hooks(int on)
         total += n;
     }
     CHECK(dirs >= 3);
-    if (on) CHECK(total >= 2);   /* kernel32's two (ntdll's directory lists its group's too) */
-    else CHECK(total == 0);
+    /* also with the hooks on: the directories are the system32 files' (src/loader.cpp, tt_builtin_image_file), the same
+     * in every process */
+    CHECK(total == 0);
 }
 
 /* maps: /proc/self/maps names the image file at the program's image base (the header pages come from the file, as

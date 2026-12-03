@@ -444,6 +444,104 @@ static void test_wow64(void)
 }
 #endif
 
+/* The system DLLs' files (src/builtin_programs.cpp, tt_builtin_image_file). Bug: C:\windows\system32\ntdll.dll did not
+ * exist; protectors that find no Wine (AION 2's) read the system call numbers from it, integrity checks compare the
+ * file with the module in memory. The file's headers are the module's (ImageBase apart), every section's data lies at
+ * its RVA; on x86-64 the directory, the thunks and the stubs are the same bytes, and a stub copied from the file makes
+ * the call. */
+static unsigned char *read_sys_file(const char *name, DWORD *size)
+{
+    char path[MAX_PATH];
+    UINT l = GetSystemDirectoryA(path, MAX_PATH);
+    snprintf(path + l, sizeof path - l, "\\%s", name);
+    HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) { printf("FAIL: %s: CreateFile error %lu\n", path, GetLastError()); fails++; return NULL; }
+    *size = GetFileSize(f, NULL);
+    unsigned char *b = VirtualAlloc(NULL, *size + 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    DWORD got = 0;
+    CHECK(b && ReadFile(f, b, *size, &got, NULL) && got == *size);
+    CloseHandle(f);
+    return b;
+}
+static void *file_export(unsigned char *b, DWORD size, const char *name)
+{
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
+    IMAGE_DATA_DIRECTORY *dd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!dd->VirtualAddress || dd->VirtualAddress >= size) return NULL;   /* file offset == RVA (PointerToRawData == VirtualAddress) */
+    IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)(b + dd->VirtualAddress);
+    DWORD *names = (DWORD *)(b + ed->AddressOfNames), *funcs = (DWORD *)(b + ed->AddressOfFunctions);
+    WORD *ords = (WORD *)(b + ed->AddressOfNameOrdinals);
+    for (DWORD i = 0; i < ed->NumberOfNames; i++) if (!strcmp((char *)b + names[i], name)) return b + funcs[ords[i]];
+    return NULL;
+}
+static void test_disk(void)
+{
+    printf("disk\n");
+    static const char *const dlls[] = { "ntdll.dll", "kernel32.dll", "kernelbase.dll", "user32.dll", "wtsapi32.dll", "gdi32.dll" };
+    for (size_t i = 0; i < sizeof dlls / sizeof dlls[0]; i++) {
+        DWORD size = 0;
+        unsigned char *f = read_sys_file(dlls[i], &size);
+        HMODULE m = GetModuleHandleA(dlls[i]);
+        if (!m) m = LoadLibraryA(dlls[i]);
+        if (!f || !m) { CHECK(m != NULL); continue; }
+        unsigned char *b = (unsigned char *)m;
+        IMAGE_NT_HEADERS *fh = (IMAGE_NT_HEADERS *)(f + ((IMAGE_DOS_HEADER *)f)->e_lfanew), *mh = (IMAGE_NT_HEADERS *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
+        CHECK(((IMAGE_DOS_HEADER *)f)->e_magic == IMAGE_DOS_SIGNATURE && fh->Signature == IMAGE_NT_SIGNATURE);
+        /* what checkers compare: the file header, TimeDateStamp, SizeOfImage, CheckSum, the sections */
+        if (memcmp(&fh->FileHeader, &mh->FileHeader, sizeof fh->FileHeader)) { printf("FAIL: %s: file header differs\n", dlls[i]); fails++; continue; }
+        CHECK(fh->OptionalHeader.SizeOfImage == mh->OptionalHeader.SizeOfImage && fh->OptionalHeader.CheckSum == mh->OptionalHeader.CheckSum);
+        IMAGE_OPTIONAL_HEADER oh = fh->OptionalHeader;
+        oh.ImageBase = mh->OptionalHeader.ImageBase;   /* the loader's base in memory, the preferred one on disk */
+        if (memcmp(&oh, &mh->OptionalHeader, sizeof oh)) { printf("FAIL: %s: optional header differs\n", dlls[i]); fails++; }
+        IMAGE_SECTION_HEADER *fs = IMAGE_FIRST_SECTION(fh), *ms = IMAGE_FIRST_SECTION(mh);
+        if (memcmp(fs, ms, fh->FileHeader.NumberOfSections * sizeof *fs)) { printf("FAIL: %s: section table differs\n", dlls[i]); fails++; continue; }
+#ifdef _WIN64
+        for (WORD s = 0; s < fh->FileHeader.NumberOfSections; s++) {   /* every section's file data is memory's */
+            DWORD raw = fs[s].SizeOfRawData;
+            if (raw && (fs[s].PointerToRawData + raw > size || memcmp(f + fs[s].PointerToRawData, b + fs[s].VirtualAddress, raw)))
+            { printf("FAIL: %s: section %.8s differs from memory\n", dlls[i], (char *)fs[s].Name); fails++; }
+        }
+#endif
+        /* by full path: the module (the file is no DLL of its own) */
+        char path[MAX_PATH];
+        UINT l = GetSystemDirectoryA(path, MAX_PATH);
+        snprintf(path + l, sizeof path - l, "\\%s", dlls[i]);
+        CHECK(GetModuleHandleA(path) == m);
+        HMODULE again = LoadLibraryA(path);
+        CHECK(again == m);
+        if (again) FreeLibrary(again);
+        VirtualFree(f, 0, MEM_RELEASE);
+    }
+#ifdef _WIN64
+    /* a protector's way: the number from the file's stub, or a copy of the file's stub, makes the call */
+    DWORD size = 0;
+    unsigned char *f = read_sys_file("ntdll.dll", &size);
+    unsigned char *s = f ? file_export(f, size, "NtClose") : NULL, *q = f ? file_export(f, size, "NtQueryInformationProcess") : NULL;
+    CHECK(s && q && !memcmp(s, "\x4C\x8B\xD1\xB8", 4) && !memcmp(q, "\x4C\x8B\xD1\xB8", 4));
+    if (s && q) {
+        DWORD n; memcpy(&n, q + 4, 4);
+        CHECKX(n, N_QUERY_PROCESS);
+        memcpy(&n, s + 4, 4);
+        CHECKX(n, N_CLOSE);
+        CHECKX(((f1)raw_stub(900, n))((HANDLE)(ULONG_PTR)0x7FFFFFF0), ST_INVALID_HANDLE);
+        CHECKX(((f1)emit(60000, s, 32))((HANDLE)(ULONG_PTR)0x7FFFFFF0), ST_INVALID_HANDLE);
+    }
+    /* mapped as an image (NtCreateSection SEC_IMAGE), as a clean copy of ntdll: the stub at its RVA */
+    char path[MAX_PATH];
+    UINT l = GetSystemDirectoryA(path, MAX_PATH);
+    snprintf(path + l, sizeof path - l, "\\ntdll.dll");
+    HANDLE fh = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    HANDLE sec = fh != INVALID_HANDLE_VALUE ? CreateFileMappingA(fh, NULL, PAGE_READONLY | SEC_IMAGE, 0, 0, NULL) : NULL;
+    unsigned char *v = sec ? MapViewOfFile(sec, FILE_MAP_READ, 0, 0, 0) : NULL;
+    CHECK(v != NULL);
+    if (v && s && f) CHECK(!memcmp(v + (s - f), s, 32));
+    if (v) UnmapViewOfFile(v);
+    if (sec) CloseHandle(sec);
+    if (fh != INVALID_HANDLE_VALUE) CloseHandle(fh);
+    if (f) VirtualFree(f, 0, MEM_RELEASE);
+#endif
+}
+
 int main(void)
 {
     code = VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
@@ -460,6 +558,7 @@ int main(void)
     test_wow64();
     test_calls("call fs:[0xC0]", raw_stub);
 #endif
+    test_disk();
     HANDLE t = CreateThread(NULL, 0, thread_calls, NULL, 0, NULL);
     DWORD ok = 0;
     CHECK(t && WaitForSingleObject(t, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &ok) && ok == 1);

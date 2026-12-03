@@ -1600,6 +1600,8 @@ int main(int argc, char **argv)
         *(ULONG *)(tt_peb + PEB_NumberOfProcessors) = (ULONG)tt_ncpus();
     }
     { extern void tt_syscall_init(const char *exe); tt_syscall_init(exe_path); }   /* after KUSER_SHARED_DATA, before the first Windows thread */
+    /* the builtins' system32 files (src/builtin_programs.cpp): ntdll's has the system call stubs, known only now */
+    { extern void tt_builtin_images_install(const char *prefix); if (tt_prefix && *tt_prefix) tt_builtin_images_install(tt_prefix); }
     __atomic_store_n(&main_go, 1, __ATOMIC_RELEASE);
     tt_futex_wake(&main_go, 1);
     { extern void tt_anticheat_name_process(const char *exe); tt_anticheat_name_process(exe_path); }   /* EOS Easy Anti-Cheat's game (anticheat.cpp) */

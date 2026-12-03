@@ -103,7 +103,7 @@ for v in "" TITANIA_ANTICHEAT=1; do
     ck "wine_get_version in a process EOS Easy Anti-Cheat started (\"$v\"; ntdll only, not listed)" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
 done
 # 1c. the test hooks (Titania* exports, DECISIONS 35): without TITANIA_TEST_HOOKS=1 GetProcAddress does not find them and
-#     no export directory lists them; with it they resolve (kernel32's two listed)
+#     no export directory lists them; with it they resolve (GetProcAddress; still no directory lists them)
 out=$(run "$EMPTY" -- anticheat.exe hooks 0)
 ck "no test-hook export without TITANIA_TEST_HOOKS" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
 out=$(run "$EMPTY" TITANIA_TEST_HOOKS=0 -- anticheat.exe hooks 0)
