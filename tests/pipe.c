@@ -935,6 +935,90 @@ static void test_transact(void)
     CHECK(ReadFile(c, out, sizeof out, &n, NULL) && n == 5);
     CHECK(WriteFile(s, "answer", 6, &n, NULL));   /* the answer is there before the question: fine */
     CloseHandle(c); CloseHandle(s);
+    /* FSCTL_PIPE_TRANSCEIVE needs read and write access: a write-only (or read-only) end fails before it writes
+     * anything (bug: a write-only end sent the question, then failed) */
+    s = CreateNamedPipeW(call_name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, 2, 0, 0, 0, NULL);
+    c = CreateFileW(call_name, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(c != INVALID_HANDLE_VALUE);
+    CHECK(SetNamedPipeHandleState(c, &mode, NULL, NULL));
+    SetLastError(0);
+    CHECK(!TransactNamedPipe(c, "q", 1, out, sizeof out, &n, NULL) && GetLastError() == ERROR_ACCESS_DENIED);
+    DWORD avail = 99;
+    CHECK(PeekNamedPipe(s, NULL, 0, NULL, &avail, NULL) && avail == 0);
+    CloseHandle(c);
+    HANDLE s2 = CreateNamedPipeW(call_name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, 2, 0, 0, 0, NULL);
+    c = CreateFileW(call_name, GENERIC_READ | FILE_WRITE_ATTRIBUTES, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(c != INVALID_HANDLE_VALUE);
+    CHECK(SetNamedPipeHandleState(c, &mode, NULL, NULL));
+    SetLastError(0);
+    CHECK(!TransactNamedPipe(c, "q", 1, out, sizeof out, &n, NULL) && GetLastError() == ERROR_ACCESS_DENIED);
+    CloseHandle(c); CloseHandle(s2); CloseHandle(s);
+}
+
+/* An answer written while the client waits in TransactNamedPipe (or ReadFile) is the client's even when the server
+ * disconnects right after it, without FlushFileBuffers: Windows completes the pending read at the write. Crashpad's
+ * handler serves its registration pipe that way (WriteFile, DisconnectNamedPipe); bug: the waiting client woke up to
+ * find the instance disconnected and failed with ERROR_PIPE_NOT_CONNECTED, so Chromium's child processes ran
+ * unregistered ("TransactNamedPipe: No process is on the other end of the pipe"). Data that arrives with no read
+ * pending is still dropped by the disconnect. */
+static DWORD WINAPI hasty_server(void *arg)
+{
+    HANDLE s = (HANDLE)arg;
+    char b[64]; DWORD n;
+    for (int i = 0; i < 50; i++) {
+        if (!ConnectNamedPipe(s, NULL) && GetLastError() != ERROR_PIPE_CONNECTED) return 1;
+        if (!ReadFile(s, b, sizeof b, &n, NULL)) return 2;
+        b[n] = '!';
+        if (!WriteFile(s, b, n + 1, &n, NULL)) return 3;
+        DisconnectNamedPipe(s);
+    }
+    return 0;
+}
+static void test_transact_disconnect(void)
+{
+    WCHAR name[96]; pname(name, L"hasty");
+    HANDLE s = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, 1, 0, 0, 0, NULL);
+    CHECK(s != INVALID_HANDLE_VALUE);
+    HANDLE th = CreateThread(NULL, 0, hasty_server, s, 0, NULL);
+    int ok = 0;
+    for (int i = 0; i < 50; i++) {
+        HANDLE c;
+        while ((c = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL)) == INVALID_HANDLE_VALUE &&
+               GetLastError() == ERROR_PIPE_BUSY) WaitNamedPipeW(name, 1000);
+        if (c == INVALID_HANDLE_VALUE) break;
+        DWORD mode = PIPE_READMODE_MESSAGE, n = 0;
+        char q[8], out[16] = { 0 };
+        snprintf(q, sizeof q, "q%d", i);
+        SetNamedPipeHandleState(c, &mode, NULL, NULL);
+        if (TransactNamedPipe(c, q, (DWORD)strlen(q), out, sizeof out, &n, NULL) && n == strlen(q) + 1 && !memcmp(out, q, n - 1) && out[n - 1] == '!') ok++;
+        else printf("  transact %d: %lu, %lu bytes\n", i, GetLastError(), n);
+        /* the instance is (or is about to be) disconnected: the next read fails, as on Windows (bug: a read waiting when
+         * DisconnectNamedPipe closed the connection said ERROR_BROKEN_PIPE, the end of a closed server) */
+        SetLastError(0);
+        BOOL rd = ReadFile(c, out, sizeof out, &n, NULL);
+        DWORD err = GetLastError();
+        CHECK(!rd && err == ERROR_PIPE_NOT_CONNECTED);
+        if (rd || err != ERROR_PIPE_NOT_CONNECTED) printf("  read after %d: %d %lu\n", i, rd, err);
+        CloseHandle(c);
+    }
+    CHECK(ok == 50);
+    DWORD code = 9;
+    CHECK(WaitForSingleObject(th, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(th, &code) && code == 0);
+    CloseHandle(th);
+    /* no read pending: what the server wrote before DisconnectNamedPipe is dropped (a fresh instance: the disconnected
+     * one takes no client before ConnectNamedPipe) */
+    CloseHandle(s);
+    s = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, 1, 0, 0, 0, NULL);
+    HANDLE c = client_of(name);
+    CHECK(c != INVALID_HANDLE_VALUE);
+    DWORD n;
+    char out[16];
+    CHECK(!ConnectNamedPipe(s, NULL) && GetLastError() == ERROR_PIPE_CONNECTED);
+    CHECK(WriteFile(s, "lost", 4, &n, NULL));
+    CHECK(DisconnectNamedPipe(s));
+    SetLastError(0);
+    CHECK(!ReadFile(c, out, sizeof out, &n, NULL) && GetLastError() == ERROR_PIPE_NOT_CONNECTED);
+    CloseHandle(c); CloseHandle(s);
 }
 
 /* instances of one pipe in two processes, and a process that dies takes its instance along (bug:
@@ -1217,6 +1301,7 @@ int main(int argc, char **argv)
     printf("peek_during_read\n"); test_peek_during_read();
     printf("flush\n"); test_flush();
     printf("transact\n"); test_transact();
+    printf("transact_disconnect\n"); test_transact_disconnect();
     printf("cross_process_instances\n"); test_cross_process_instances();
     printf("nt_layer\n"); test_nt_layer();
     if (!fails) printf("PIPE OK\n");

@@ -315,17 +315,22 @@ NTSTATUS recv_locked(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
         return msg_mode ? ST_BUFFER_OVERFLOW : 0;
     }
 }
-/* block: wait for data without holding the read lock (a peek from another thread does not wait) */
+/* block: wait for data without holding the read lock (a peek from another thread does not wait). What arrives
+ * while the read waits is the read's, even when the server disconnects right after writing it: Windows completes a
+ * pending read at the write, and only data nobody was waiting for goes with DisconnectNamedPipe (bug: a client woken
+ * by the answer found the instance disconnected and failed with ERROR_PIPE_NOT_CONNECTED; crashpad's handler
+ * answers its registration pipe with WriteFile and DisconnectNamedPipe at once, so Chromium's children ran
+ * unregistered) */
 NTSTATUS pipe_recv(tt_pipe *p, int fd, void *buf, DWORD n, bool block, DWORD *got)
 {
     for (;;) {
         NTSTATUS st;
         { tt::ScopedLock l(p->rl); st = recv_locked(p, fd, (char *)buf, n, got); }
         if (st != ST_PENDING || !block) return st;
+        if (client_dropped(p)) return ST_PIPE_DISCONNECTED;   /* dropped with nothing for us */
         struct pollfd pf = { fd, POLLIN | POLLRDHUP, 0 };
         if (poll(&pf, 1, -1) < 0 && errno != EINTR) return ST_IO_DEVICE_ERROR;
         if (pf.revents & POLLNVAL) return ST_PIPE_DISCONNECTED;   /* DisconnectNamedPipe from another thread */
-        if (client_dropped(p)) return ST_PIPE_DISCONNECTED;
     }
 }
 NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWORD *done)
@@ -564,8 +569,11 @@ static WINAPI BOOL tt_DisconnectNamedPipe(HANDLE h)
     }
     int fd = __atomic_exchange_n(&ref->u.file.fd, -1, __ATOMIC_ACQ_REL);
     if (fd < 0 && s->state == S_CONNECTED && p->listen_fd >= 0) fd = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);   /* queued, never accepted */
+    /* the client is marked dropped before its connection closes: a read it has waiting wakes to
+     * ERROR_PIPE_NOT_CONNECTED, as on Windows (bug: it could see the closed socket first, ERROR_BROKEN_PIPE) */
+    __atomic_store_n(&s->disc_gen, s->gen, __ATOMIC_RELEASE);
     if (fd >= 0) { shutdown(fd, SHUT_RDWR); close(fd); }
-    s->disc_gen = s->gen; s->state = S_DISCONNECTED; s->client_pid = 0;
+    s->state = S_DISCONNECTED; s->client_pid = 0;
     bump(p->n);
     unguard(p->n);
     { tt::ScopedLock l(p->rl); p->left.clear(); p->loff = 0; }
@@ -657,6 +665,7 @@ typedef struct { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle;
 /* ReadFile/WriteFile on a pipe end. An overlapped handle pends through iocp.cpp; a synchronous one
  * waits (PIPE_NOWAIT: ERROR_NO_DATA at once). A failure before the transfer leaves the OVERLAPPED
  * pending and signals nothing, as Windows does. */
+static BOOL pipe_io_on(HANDLE h, tt_object *o, int fd, void *buf, DWORD n, DWORD *done, OVERLAPPED_ *ov, bool write);
 BOOL tt_pipe_io(HANDLE h, tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, bool write)
 {
     tt_pipe *p = o->u.file.pipe;
@@ -667,6 +676,13 @@ BOOL tt_pipe_io(HANDLE h, tt_object *o, void *buf, DWORD n, DWORD *done, void *o
     int fd;
     NTSTATUS st = end_fd(o, p, &fd);
     if (st) { tt_set_last_error(status_error(st)); return FALSE; }
+    return pipe_io_on(h, o, fd, buf, n, done, ov, write);
+}
+/* the transfer on an end whose state was checked (fd: its socket) */
+static BOOL pipe_io_on(HANDLE h, tt_object *o, int fd, void *buf, DWORD n, DWORD *done, OVERLAPPED_ *ov, bool write)
+{
+    tt_pipe *p = o->u.file.pipe;
+    NTSTATUS st;
     DWORD got = 0;
     if (ov && o->u.file.overlapped && !p->nowait) {
         bool leftover = false;
@@ -890,6 +906,9 @@ static WINAPI BOOL tt_TransactNamedPipe(HANDLE h, void *in, DWORD in_len, void *
     if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (ref->u.file.overlapped && !ov) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!p->message || !p->read_mode) { tt_set_last_error(ERROR_BAD_PIPE_); return FALSE; }
+    /* FSCTL_PIPE_TRANSCEIVE wants FILE_READ_DATA and FILE_WRITE_DATA, before anything is written (bug: a handle without
+     * the read right sent the question, then failed) */
+    if (ref->u.file.access && (ref->u.file.access & 3u) != 3u) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     int fd;
     NTSTATUS st = end_fd(ref.get(), p, &fd);
     if (st) { tt_set_last_error(status_error(st)); return FALSE; }
@@ -906,7 +925,12 @@ static WINAPI BOOL tt_TransactNamedPipe(HANDLE h, void *in, DWORD in_len, void *
     st = pipe_send(p, fd, in, in_len, true, &w);
     if (st) { tt_set_last_error(status_error(st)); return FALSE; }
     if (read) *read = 0;
-    return tt_pipe_io(h, ref.get(), out, out_len, read, ov, false);
+    /* the read is part of the transaction, pending from the write on (Windows' FSCTL_PIPE_TRANSCEIVE): the answer is
+     * ours even when the server has already disconnected again (bug: the read checked the end anew and failed with
+     * ERROR_PIPE_NOT_CONNECTED, so crashpad's registration failed) */
+    OVERLAPPED_ *o = (OVERLAPPED_ *)ov;
+    if (o) { tt_overlapped_start(o); o->Internal = ST_PENDING; }
+    return pipe_io_on(h, ref.get(), fd, out, out_len, read, o, false);
 }
 static WINAPI BOOL tt_CallNamedPipeW(const WCHAR *name, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *read, DWORD timeout)
 {
