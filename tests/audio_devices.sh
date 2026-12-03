@@ -37,11 +37,12 @@ source_add()
     i=0; while [ -z "$(node_id "$1")" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
     node_id "$1"
 }
-# the sources are named per run (other test runs may share the server): remove only those whose run is gone
-pw-cli ls Node 2>/dev/null | sed -n 's/.*node.name = "titania_\(test_mic\|hotplug\)_\([0-9]*\)".*/\2/p' | sort -u | while read -r pid; do
-    kill -0 "$pid" 2>/dev/null && continue
-    for n in titania_test_mic_$pid titania_hotplug_$pid; do id=$(node_id $n); [ -n "$id" ] && pw-cli destroy "$id" >/dev/null 2>&1; done
-done
+# Sources left by a run that died: with the lock held no other run of this script is active, so every
+# test source still there is stale. Only this script's own kind (Audio/Source/Virtual) is removed, by
+# name pattern, not by pid: the pid may come from another pid namespace (sandboxed runs).
+pw-cli ls Node 2>/dev/null | awk '/^[ \t]*id /{ id = $2 + 0; n = ""; c = "" }
+    /node.name = "titania_(test_mic|hotplug)_[0-9]+"/ { n = 1 } /media.class = "Audio\/Source\/Virtual"/ { c = 1 }
+    n && c { print id; n = "" }' | while read -r id; do pw-cli destroy "$id" >/dev/null 2>&1; done
 micid=$(source_add $MIC TitaniaTestMic)
 [ -n "$micid" ] || { echo "cannot create the test source"; exit 1; }
 # the session manager may restore an earlier volume/mute for the name (WirePlumber does): start neutral

@@ -1,6 +1,6 @@
 /*
  * The PipeWire backend of WASAPI (src/audio_be.h), Titania's only sound-server backend. libpipewire
- * is loaded with dlopen (Titania still runs without it, on the null endpoint) when a server answers.
+ * is loaded with dlopen: without it, or without a server, WASAPI has the null endpoint.
  *
  * Devices are the registry's Audio/Sink and Audio/Source nodes, keyed by node.name (stable across
  * restarts and the name the desktop's mixers show, so endpoint ids stay the same). The "default"
@@ -520,7 +520,8 @@ public:
         bool capture = loopback || flow == 1;
         PwStream *s = new PwStream(capture, f, period);
         pw_properties *props = pw.p_pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, capture ? "Capture" : "Playback",
-                                                      PW_KEY_MEDIA_ROLE, "Game", PW_KEY_APP_NAME, app, PW_KEY_NODE_NAME, app, nullptr);
+                                                      PW_KEY_MEDIA_ROLE, "Game", PW_KEY_APP_NAME, app, PW_KEY_NODE_NAME, app,
+                                                      PW_KEY_APP_ICON_NAME, "applications-games", nullptr);
         pw.p_pw_properties_setf(props, PW_KEY_NODE_LATENCY, "%u/%u", period, f.rate);   /* the WASAPI period as the quantum */
         pw.p_pw_properties_set(props, PW_KEY_NODE_DESCRIPTION, loopback ? "WASAPI loopback" : capture ? "WASAPI capture" : "WASAPI stream");
         if (loopback) pw.p_pw_properties_set(props, PW_KEY_STREAM_CAPTURE_SINK, "true");
