@@ -286,6 +286,8 @@ run "console (no terminal: console input calls fail)" "CONSOLE OK" env TITANIA_S
 if command -v script >/dev/null 2>&1; then
     run "console on a pseudo-terminal (key events from terminal bytes, WriteConsoleInput, ReadConsoleW)" "CONSOLE OK" \
         sh -c '(sleep 1; printf "aB\033[A\033[15~\r"; sleep 20) | script -qefc "env TITANIA_STRICT=1 ../titania console.exe tty" /dev/null'
+    run "console split UTF-8 (a cancelled line read on a non-canonical terminal keeps a cut-off character's bytes)" "CONSOLE SPLIT OK" \
+        sh -c '(sleep 1; printf "x\303"; sleep 5; printf "\251y\r"; sleep 20) | script -qefc "stty -icanon; env TITANIA_STRICT=1 ../titania console.exe ttysplit" /dev/null'
 else skip "console on a pseudo-terminal" "script(1) not installed"; fi
 if command -v dbus-run-session >/dev/null && python3 -c "import dbus, gi" 2>/dev/null; then
     run "filedlg (portal file dialogs: GetOpenFileName/GetSaveFileName, SHBrowseForFolder, IFileOpenDialog/IFileSaveDialog, PIDLs, shell items)" "FILEDLG OK" dbus-run-session -- sh -c ": >../fake-portal.log; python3 -I ../../tests/fake_portal.py 60 >../fake-portal.log 2>&1 & P=\$!; i=0; until grep -q 'FAKE PORTAL READY' ../fake-portal.log || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; TITANIA_STRICT=1 ../titania filedlg.exe; R=\$?; kill \$P; exit \$R"

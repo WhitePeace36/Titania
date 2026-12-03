@@ -184,15 +184,19 @@ struct raw_tty {
     }
     ~raw_tty() { if (ok) tcsetattr(0, TCSANOW, &old); }
 };
-/* read what the terminal has (waiting up to timeout_ms for the first byte) and parse it */
-void pump(int timeout_ms)
+/* read what the terminal has (waiting up to timeout_ms for the first byte) and parse it; false: CancelSynchronousIo
+ * ended the wait */
+bool pump(int timeout_ms)
 {
     ensure_winch();
     window_event_if_resized();
     raw_tty raw;
     struct pollfd pf = { 0, POLLIN, 0 };
     bool had = !queue.empty();
-    if (poll(&pf, 1, had ? 0 : timeout_ms) > 0 && (pf.revents & POLLIN)) {
+    tt::SyncIo sio(!had && timeout_ms);
+    int pr = sio.poll(&pf, 1, had ? 0 : timeout_ms);
+    if (pr < 0 && errno == ECANCELED) return false;
+    if (pr > 0 && (pf.revents & POLLIN)) {
         char buf[256];
         ssize_t n;
         while ((n = read(0, buf, sizeof buf)) > 0) pending.append(buf, (size_t)n);
@@ -203,6 +207,7 @@ void pump(int timeout_ms)
     }
     parse_pending(true);
     window_event_if_resized();
+    return true;
 }
 
 bool input_handle(HANDLE h)
@@ -227,8 +232,9 @@ BOOL read_events(HANDLE h, INPUT_RECORD_ *buf, DWORD n, DWORD *got, bool remove,
     if (!buf || !got) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!n) return TRUE;
     std::lock_guard<std::mutex> l(qlock);
-    if (remove) while (queue.empty()) pump(-1);                           /* ReadConsoleInput waits for an event */
-    else pump(0);
+    if (remove) {   /* ReadConsoleInput waits for an event */
+        while (queue.empty()) if (!pump(-1)) { tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return FALSE; }
+    } else pump(0);
     DWORD k = 0;
     for (; k < n && k < queue.size(); k++) { buf[k] = queue[k]; if (ansi) to_ansi(&buf[k]); }
     if (remove) queue.erase(queue.begin(), queue.begin() + k);
@@ -277,6 +283,17 @@ static WINAPI BOOL tt_WriteConsoleInputW(HANDLE h, const INPUT_RECORD_ *b, DWORD
 static WINAPI BOOL tt_WriteConsoleInputA(HANDLE h, const INPUT_RECORD_ *b, DWORD n, DWORD *done) { return write_events(h, b, n, done, true); }
 static WINAPI BOOL tt_GetNumberOfConsoleMouseButtons(DWORD *n) { if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } *n = 3; return TRUE; }
 
+/* the bytes of an incomplete UTF-8 character at the end of s[0..n) (0: none) */
+static size_t utf8_cut(const char *s, size_t n)
+{
+    for (size_t k = 1; k <= 4 && k <= n; k++) {
+        unsigned char c = (unsigned char)s[n - k];
+        if ((c & 0xC0) == 0x80) continue;
+        size_t len = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+        return len > k ? k : 0;
+    }
+    return 0;
+}
 /* ReadConsoleW: queued key events first (WriteConsoleInput, keys read as events), then the terminal's lines */
 static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, void *ctl)
 {
@@ -302,12 +319,35 @@ static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, 
             if (o) { if (nread) *nread = o; return TRUE; }
         }
     }
-    /* read UTF-8 bytes up to a newline or until the UTF-16 buffer could overflow */
+    /* read UTF-8 bytes up to a newline or until the UTF-16 buffer could overflow; terminal bytes not yet taken as
+       keys (a cancelled read's, a character cut off) come first */
     char tmp[4096]; size_t got = 0, cap = n < sizeof tmp / 4 ? n : sizeof tmp / 4;
-    while (got < cap) {
-        ssize_t r = read(0, tmp + got, 1);
+    {
+        std::lock_guard<std::mutex> l(qlock);
+        got = pending.size() < cap ? pending.size() : cap;
+        memcpy(tmp, pending.data(), got);
+        pending.erase(0, got);
+    }
+    tt::SyncIo sio;   /* CancelSynchronousIo ends the wait: ERROR_OPERATION_ABORTED */
+    static uint8_t hint;   /* fd 0 (a terminal refuses RWF_NOWAIT: tt::SyncIo remembers it here) */
+    /* a canonical terminal's read ends at the line's end: one read for the line, else a byte at a time */
+    struct termios tio;
+    bool canon = line && !tcgetattr(0, &tio) && (tio.c_lflag & ICANON);
+    /* (a character's last bytes are read past cap: tmp has room) */
+    while ((got < cap || utf8_cut(tmp, got)) && !(got && !utf8_cut(tmp, got) && (tmp[got - 1] == '\n' || !line))) {
+        ssize_t r = sio.read(0, tmp + got, canon && got < cap ? cap - got : 1, &hint);
+        if (r < 0 && errno == ECANCELED) {   /* the bytes read stay raw for the next read (its line), or a pump's keys */
+            if (got) { std::lock_guard<std::mutex> l(qlock); pending.insert(0, tmp, got); }
+            tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */);
+            return FALSE;
+        }
         if (r <= 0) break;
-        if (tmp[got++] == '\n' || !line) break;
+        got += (size_t)r;
+    }
+    if (size_t cut = utf8_cut(tmp, got)) {   /* the end of input cut a character off: its bytes wait for the rest */
+        std::lock_guard<std::mutex> l(qlock);
+        got -= cut;
+        pending.insert(0, tmp + got, cut);
     }
     if (!got) return TRUE;
     WCHAR *w = tt_u2w(tmp, (int)got);

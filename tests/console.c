@@ -211,10 +211,38 @@ static void test_fonts_display(BOOL tty)
     if (!tty) CloseHandle(out);
 }
 
+struct con_read { HANDLE in; int kind; volatile LONG started; BOOL ok; DWORD err; };
+static DWORD WINAPI con_read_thread(void *a)
+{
+    struct con_read *c = a; WCHAR w[16]; INPUT_RECORD r[4]; char b[16]; DWORD n;
+    InterlockedExchange(&c->started, 1);
+    SetLastError(0);
+    c->ok = c->kind == 0 ? ReadConsoleW(c->in, w, 16, &n, NULL) : c->kind == 1 ? ReadConsoleInputW(c->in, r, 4, &n) : ReadFile(c->in, b, sizeof b, &n, NULL);
+    c->err = GetLastError();
+    return 0;
+}
+/* "ttysplit" (a non-canonical terminal, read a byte at a time, typed "x\xc3" then 5 s later "\xa9y\r"): a line read
+ * cancelled in the middle of the UTF-8 character keeps the bytes it took; the next read returns the whole line */
+static int test_split(HANDLE in)
+{
+    struct con_read c = { in, 0, 0, TRUE, 0 };
+    HANDLE t = CreateThread(NULL, 0, con_read_thread, &c, 0, NULL);
+    while (!c.started) Sleep(1);
+    Sleep(2500);   /* "x\xc3" has arrived and was taken */
+    CHECK(CancelSynchronousIo(t));
+    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && !c.ok && c.err == ERROR_OPERATION_ABORTED);
+    CloseHandle(t);
+    WCHAR w[16]; DWORD got = 0;
+    CHECK(ReadConsoleW(in, w, 16, &got, NULL));
+    if (got != 5 || memcmp(w, L"x\x00e9y\r\n", 10)) { printf("    split read: %lu chars %#x %#x %#x\n", got, w[0], w[1], w[2]); fails++; }
+    if (!fails) printf("CONSOLE SPLIT OK\n");
+    return fails;
+}
 int main(int argc, char **argv)
 {
     HANDLE in = GetStdHandle(STD_INPUT_HANDLE), out = GetStdHandle(STD_OUTPUT_HANDLE);
     INPUT_RECORD rec[32]; DWORD n = 0;
+    if (argc > 1 && !strcmp(argv[1], "ttysplit")) return test_split(in);
     if (argc < 2 || strcmp(argv[1], "tty")) {
         /* stdin is not a terminal here: no console input buffer */
         SetLastError(0);
@@ -288,6 +316,22 @@ int main(int argc, char **argv)
     CHECK(ReadConsoleW(in, line, 16, &got, NULL) && got == 4 && !memcmp(line, L"hi\r\n", 8));
     SetLastError(0);
     CHECK(!WriteConsoleInputW(in, NULL, 1, &n) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    /* ---- CancelSynchronousIo ends a read that waits for the terminal (nothing more is typed): ReadConsoleW,
+       ReadConsoleInputW, ReadFile; the console stays usable ---- */
+    for (int k = 0; k < 3; k++) {
+        struct con_read c = { in, k, 0, TRUE, 0 };
+        HANDLE t = CreateThread(NULL, 0, con_read_thread, &c, 0, NULL);
+        while (!c.started) Sleep(1);
+        DWORD c0 = GetTickCount(); BOOL done;
+        while (!(done = CancelSynchronousIo(t)) && GetLastError() == ERROR_NOT_FOUND && GetTickCount() - c0 < 5000) Sleep(1);
+        CHECK(done);
+        CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0);
+        CloseHandle(t);
+        if (!c.ok && c.err == ERROR_OPERATION_ABORTED) continue;
+        printf("    cancelled read %d: ok %d error %lu\n", k, c.ok, c.err); fails++;
+    }
+    CHECK(WriteConsoleInputW(in, inj, 4, &n) && ReadConsoleW(in, line, 16, &got, NULL) && got == 4);
 
     /* ---- the terminal's screen buffer: its size, the cursor following the text ---- */
     CONSOLE_SCREEN_BUFFER_INFO si, si2;
