@@ -531,7 +531,7 @@ static WINAPI BOOL tt_WinHttpCloseHandle(void *hh)
         notify(h, 0x800 /* HANDLE_CLOSING */, &self, sizeof self);   /* the handle's last callback */
         if (h->req) { delete h->req; h->req = nullptr; }
         if (h->kind == K_SESSION) { tt_http_share_free(h->share); h->share = nullptr; }
-        h->magic = 0;   /* the small handle struct stays: stale handles fail */
+        tt::kill_magic(h->magic);   /* the small handle struct stays: stale handles fail */
     };
     if (h->worker) h->worker->finish(release); else release();
     return TRUE;
@@ -869,7 +869,7 @@ static void ws_close_handle(whandle *h)   /* blocked receives/sends end; after b
             if (--c->n) return;
             void *self = c->h;
             notify(c->h, 0x800 /* HANDLE_CLOSING */, &self, sizeof self);
-            __atomic_store_n(&c->h->ws, nullptr, __ATOMIC_RELEASE); c->h->magic = 0;
+            __atomic_store_n(&c->h->ws, nullptr, __ATOMIC_RELEASE); tt::kill_magic(c->h->magic);
             delete c->w; delete c;
         };
         if (w->rworker) w->rworker->finish(drop);

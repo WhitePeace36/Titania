@@ -95,7 +95,8 @@ struct store {
 };
 
 store *as_store(const void *h) { store *s = (store *)h; return s && s->magic == STORE_MAGIC ? s : nullptr; }
-context *as_ctx(const void *p) { context *c = (context *)p; return c && c->magic == CTX_MAGIC ? c : nullptr; }
+/* a freed context fails the check (its magic is cleared): read after the free on purpose (no_sanitize_address: make asan) */
+__attribute__((no_sanitize_address)) context *as_ctx(const void *p) { context *c = (context *)p; return c && c->magic == CTX_MAGIC ? c : nullptr; }
 void store_addref(store *s) { __atomic_add_fetch(&s->refs, 1, __ATOMIC_ACQ_REL); }
 void store_free(store *s);
 void store_release(store *s) { if (s && !s->permanent && !__atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL)) store_free(s); }
@@ -147,7 +148,7 @@ void ctx_free(context *c)
 {
     context *link = c->link;
     data_release(c->d); props_release(c->p);
-    c->magic = 0;
+    tt::kill_magic(c->magic);
     delete c;
     if (link) ctx_release(link);
 }
@@ -475,7 +476,7 @@ void store_free(store *s)
     for (auto &sb : s->sibs) store_release(sb.s);
     if (s->hkey) api<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey")(s->hkey);
     if (s->hfile) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(s->hfile);
-    s->magic = 0;
+    tt::kill_magic(s->magic);
     delete s;
 }
 

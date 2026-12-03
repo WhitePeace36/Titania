@@ -644,7 +644,7 @@ static WINAPI BOOL tt_wglDeleteContext(void *h)
     pthread_mutex_unlock(&gl_lock);
     if (!mine) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }   /* deleted by another thread meanwhile */
     h_eglDestroyContext(dpy, c->ctx);
-    c->magic = 0;
+    tt::kill_magic(c->magic);
     delete c;
     return TRUE;
 }
@@ -676,7 +676,7 @@ static WINAPI BOOL tt_wglShareLists(void *ha, void *hb)
     h_eglDestroyContext(dpy, b->ctx);
     b->ctx = n->ctx; b->share = a;
     pthread_mutex_lock(&gl_lock); contexts.erase(n); pthread_mutex_unlock(&gl_lock);
-    n->magic = 0; delete n;
+    tt::kill_magic(n->magic); delete n;
     return TRUE;
 }
 static WINAPI BOOL tt_wglCopyContext(void *a, void *b, UINT mask) { (void)a; (void)b; (void)mask; tt_set_last_error(ERROR_INVALID_OPERATION_); return FALSE; }

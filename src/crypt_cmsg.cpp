@@ -1575,7 +1575,7 @@ static WINAPI BOOL tt_CryptMsgClose(void *h)
     std::sort(rel.begin(), rel.end());
     rel.erase(std::unique(rel.begin(), rel.end()), rel.end());
     for (ULONG_PTR p : rel) release(p);
-    m->magic = 0;
+    tt::kill_magic(m->magic);
     delete m;
     return TRUE;
 }

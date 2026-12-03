@@ -1644,7 +1644,7 @@ WINAPI void *tt_SetupInitDefaultQueueCallbackEx(HANDLE owner, HANDLE progress, U
     return c;
 }
 WINAPI void *tt_SetupInitDefaultQueueCallback(HANDLE owner) { return tt_SetupInitDefaultQueueCallbackEx(owner, nullptr, 0, 0, nullptr); }
-WINAPI void tt_SetupTermDefaultQueueCallback(void *ctx) { if (ctx && ((DefCtx *)ctx)->magic == 0x43515053) { ((DefCtx *)ctx)->magic = 0; delete (DefCtx *)ctx; } }
+WINAPI void tt_SetupTermDefaultQueueCallback(void *ctx) { if (ctx && ((DefCtx *)ctx)->magic == 0x43515053) { tt::kill_magic(((DefCtx *)ctx)->magic); delete (DefCtx *)ctx; } }
 UINT default_cb(UINT n, UINT_PTR p1, UINT_PTR p2, bool wide)
 {
     switch (n) {

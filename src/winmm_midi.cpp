@@ -826,7 +826,7 @@ MMRESULT close_handle(HANDLE h)
         release_owned(l, o);
     }
     callback(o, MOM_CLOSE, 0);
-    o->magic = 0;
+    tt::kill_magic(o->magic);
     delete o;
     synth_release();
     return MMSYSERR_NOERROR;

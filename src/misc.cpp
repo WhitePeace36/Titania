@@ -571,7 +571,7 @@ static WINAPI LONG tt_CoDecrementMTAUsage(void *cookie)
 {
     mta_cookie *c = (mta_cookie *)cookie;
     if (!c || c->magic != 0x4d544143) return E_INVALIDARG;
-    c->magic = 0;
+    tt::kill_magic(c->magic);
     tt_heap_free(c);
     if (!__atomic_sub_fetch(&mta_users, 1, __ATOMIC_ACQ_REL)) tt_com_revoke_apartment(0);
     return S_OK;

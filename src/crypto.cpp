@@ -315,7 +315,7 @@ static WINAPI BOOL tt_CryptGetHashParam(ULONG_PTR hh, DWORD param, BYTE *out, DW
     return TRUE;
 }
 static void prov_release(capi_prov *p);
-static WINAPI BOOL tt_CryptDestroyHash(ULONG_PTR hh) { capi_hash *h = as_chash(hh); if (!h) return fail(NTE_BAD_HASH); capi_prov *p = h->prov; capi_unreg(h); h->magic = 0; delete h; prov_release(p); return TRUE; }
+static WINAPI BOOL tt_CryptDestroyHash(ULONG_PTR hh) { capi_hash *h = as_chash(hh); if (!h) return fail(NTE_BAD_HASH); capi_prov *p = h->prov; capi_unreg(h); tt::kill_magic(h->magic); delete h; prov_release(p); return TRUE; }
 static WINAPI BOOL tt_CryptDuplicateHash(ULONG_PTR hh, DWORD *res, DWORD flags, ULONG_PTR *out)
 {
     (void)res; (void)flags;
@@ -438,7 +438,7 @@ static WINAPI BOOL sym_CryptImportKey(ULONG_PTR prov, const BYTE *data, DWORD le
     *out = (ULONG_PTR)k;
     return TRUE;
 }
-static WINAPI BOOL sym_CryptDestroyKey(ULONG_PTR k) { capi_key *x = as_ckey(k); if (!x) return fail(NTE_BAD_KEY); OPENSSL_cleanse(x->key.data(), x->key.size()); OPENSSL_cleanse(x->S, sizeof x->S); if (x->pk) EVP_PKEY_free(x->pk); capi_unreg(x); x->magic = 0; delete x; return TRUE; }
+static WINAPI BOOL sym_CryptDestroyKey(ULONG_PTR k) { capi_key *x = as_ckey(k); if (!x) return fail(NTE_BAD_KEY); OPENSSL_cleanse(x->key.data(), x->key.size()); OPENSSL_cleanse(x->S, sizeof x->S); if (x->pk) EVP_PKEY_free(x->pk); capi_unreg(x); tt::kill_magic(x->magic); delete x; return TRUE; }
 static WINAPI BOOL sym_CryptGenKey(ULONG_PTR p, DWORD a, DWORD f, ULONG_PTR *k)
 {
     capi_prov *pv = as_prov(p);

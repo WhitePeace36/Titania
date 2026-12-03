@@ -656,7 +656,7 @@ static WINAPI BOOL tt_SetupDiDestroyDeviceInfoList(HANDLE h)
     DevSet *s = get_set(h);
     if (!s) return FALSE;
     { tt::ScopedLock l(sets_lock); sets.erase(std::find(sets.begin(), sets.end(), s)); }
-    s->magic = 0;
+    tt::kill_magic(s->magic);
     delete s;
     return TRUE;
 }
@@ -1414,7 +1414,7 @@ bool remove_notif(Notif *n)
     n->dead = true;
     /* wait for running callbacks, unless this is one of them */
     if ((DWORD)syscall(SYS_gettid) != watcher_tid) while (n->busy) pthread_cond_wait(&notif_cond, &notif_lock);
-    if (!n->busy) { notifs.erase(it); n->magic = 0; delete n; }
+    if (!n->busy) { notifs.erase(it); tt::kill_magic(n->magic); delete n; }
     return true;
 }
 }   /* namespace */

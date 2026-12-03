@@ -516,7 +516,7 @@ static WINAPI BOOL tt_InternetCloseHandle(HANDLE hh)
     notify(h, 70 /* HANDLE_CLOSING */, &self, sizeof self);
     h->closed = true;
     if (h->req) tt_http_cancel(h->req);
-    auto release = [h] { if (h->req) { delete h->req; h->req = nullptr; } h->magic = 0; };   /* the small handle struct stays: stale handles fail */
+    auto release = [h] { if (h->req) { delete h->req; h->req = nullptr; } tt::kill_magic(h->magic); };   /* the small handle struct stays: stale handles fail */
     if (h->worker) h->worker->finish(release); else release();
     return TRUE;
 }

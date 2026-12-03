@@ -549,7 +549,7 @@ static WINAPI MMRESULT tt_waveOutClose(HANDLE h)
     callback(w, WOM_CLOSE, 0);
     auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
     close_h(w->thread); close_h(w->event);
-    w->magic = 0;
+    tt::kill_magic(w->magic);
     delete w;
     return MMSYSERR_NOERROR;
 }
@@ -952,7 +952,7 @@ static WINAPI MMRESULT tt_waveInClose(HANDLE h)
     in_callback(w, WIM_CLOSE, 0);
     auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
     close_h(w->thread); close_h(w->event);
-    w->magic = 0;
+    tt::kill_magic(w->magic);
     delete w;
     return MMSYSERR_NOERROR;
 }

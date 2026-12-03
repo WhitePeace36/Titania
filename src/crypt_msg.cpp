@@ -998,7 +998,7 @@ void wvt_free(wvt_state *s)
     if (s->chain) ((void (WINAPI *)(const void *))tt_builtin_lookup("crypt32", "CertFreeCertificateChain"))(s->chain);
     if (s->msg) msg_close(s->msg);
     if (s->store) store_close(s->store);
-    s->magic = 0;
+    tt::kill_magic(s->magic);
     delete s;
 }
 bool read_handle_all(HANDLE h, std::vector<unsigned char> &out)
@@ -1188,7 +1188,7 @@ static WINAPI BOOL tt_CryptCATAdminReleaseContext(void *h, DWORD flags)
     (void)flags;
     cat_admin *c = as_cat(h);
     if (!c) return fail(ERROR_INVALID_PARAMETER);
-    c->magic = 0; delete c;
+    tt::kill_magic(c->magic); delete c;
     return TRUE;
 }
 static WINAPI BOOL tt_CryptCATAdminCalcHashFromFileHandle(HANDLE file, DWORD *len, BYTE *out, DWORD flags) { return calc_hash(EVP_sha1(), file, len, out, flags); }

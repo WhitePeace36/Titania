@@ -981,7 +981,7 @@ static WINAPI MMRESULT tt_acmDriverClose(HANDLE had, DWORD flags)
     if (!open_drvs.count(o)) return MMSYSERR_INVALHANDLE;
     for (Stream *st : streams) if (st->drvh == had && !st->closing) return ACMERR_BUSY;   /* streams still open on it */
     open_drvs.erase(o);
-    o->magic = 0;
+    tt::kill_magic(o->magic);
     delete o;
     return MMSYSERR_NOERROR;
 }
@@ -1027,7 +1027,7 @@ static WINAPI MMRESULT tt_acmDriverRemove(HANDLE hadid, DWORD flags)
 {
     if (flags) return MMSYSERR_INVALFLAG;
     std::lock_guard<std::mutex> l(lock);
-    if (notifies.count((Notify *)hadid)) { Notify *n = (Notify *)hadid; notifies.erase(n); n->magic = 0; delete n; return MMSYSERR_NOERROR; }
+    if (notifies.count((Notify *)hadid)) { Notify *n = (Notify *)hadid; notifies.erase(n); tt::kill_magic(n->magic); delete n; return MMSYSERR_NOERROR; }
     if (drv_id(hadid)) return MMSYSERR_NOTSUPPORTED;   /* the built-in drivers stay */
     return MMSYSERR_INVALHANDLE;
 }

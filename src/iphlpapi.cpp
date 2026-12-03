@@ -2061,7 +2061,7 @@ static WINAPI BOOL tt_IcmpCloseHandle(HANDLE h)
 {
     icmp_h *i = (icmp_h *)h;
     if (!h || h == (HANDLE)(LONG_PTR)-1 || i->magic != ICMP_MAGIC) { tt_set_last_error(6); return FALSE; }
-    i->magic = 0; delete i;
+    tt::kill_magic(i->magic); delete i;
     return TRUE;
 }
 static DWORD send_echo(int fam, HANDLE h, HANDLE event, void *apc, void *apc_ctx, const sockaddr_storage *src, const sockaddr_storage &dst,

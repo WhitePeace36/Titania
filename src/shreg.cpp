@@ -77,7 +77,7 @@ USKey *make(const WCHAR *path, void *relative)
 LONG close_us(USKey *k)
 {
     close_key(k->cu); close_key(k->cu_start); close_key(k->lm); close_key(k->lm_start);
-    k->magic = 0;
+    tt::kill_magic(k->magic);
     delete k;
     return ERROR_SUCCESS;
 }

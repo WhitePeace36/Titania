@@ -46,7 +46,7 @@ struct HGlobalLockBytes final : ILockBytes_ {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
         if (!r) {
             if (del) tt_global_free(hg);
-            magic = 0;
+            tt::kill_magic(magic);
             delete this;
         }
         return (ULONG)r;

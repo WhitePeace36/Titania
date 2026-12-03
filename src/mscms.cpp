@@ -81,7 +81,7 @@ static WINAPI HANDLE tt_OpenColorProfileA(const PROFILE_ *pr, DWORD access, DWOR
     free(w);
     return h;
 }
-static WINAPI BOOL tt_CloseColorProfile(HANDLE h) { profile *p = get(h); if (!p) return FALSE; p->magic = 0; delete p; return TRUE; }
+static WINAPI BOOL tt_CloseColorProfile(HANDLE h) { profile *p = get(h); if (!p) return FALSE; tt::kill_magic(p->magic); delete p; return TRUE; }
 static WINAPI BOOL tt_GetColorProfileFromHandle(HANDLE h, BYTE *buf, DWORD *size)
 {
     profile *p = get(h);

@@ -255,7 +255,7 @@ static WINAPI BOOL tt_ImageList_Destroy(void *h)
     typedef BOOL (WINAPI *di_t)(HANDLE);
     static void *di_slot_; di_t const di = (di_t)tt_cached_builtin(&di_slot_, "user32", "DestroyIcon");
     for (image &i : p->images) if (i.icon) di(i.icon);
-    p->magic = 0; delete p;
+    tt::kill_magic(p->magic); delete p;
     return TRUE;
 }
 static WINAPI int tt_ImageList_GetImageCount(void *h) { imagelist *p = il(h); return p ? (int)p->images.size() : 0; }

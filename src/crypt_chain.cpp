@@ -87,7 +87,7 @@ void engine_release(engine *e)
 {
     if (!e || e->permanent || __atomic_sub_fetch(&e->refs, 1, __ATOMIC_ACQ_REL)) return;
     for (void *s : { e->roots, e->world, e->exclusive_roots, e->exclusive_peers, e->peers, e->disallowed }) if (s) store_close(s);
-    e->magic = 0;
+    tt::kill_magic(e->magic);
     delete e;
 }
 engine *default_engines[3];

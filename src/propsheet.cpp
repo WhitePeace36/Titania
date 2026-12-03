@@ -160,7 +160,7 @@ void destroy_page(page *pg)
     PROPSHEETPAGE_ *p = pg->p();
     if ((p->dwFlags & PSP_USECALLBACK) && p->pfnCallback) ((page_cb_t)p->pfnCallback)(nullptr, PSPCB_RELEASE, p);
     if ((p->dwFlags & PSP_USEREFPARENT) && p->dwSize > offsetof(PROPSHEETPAGE_, pcRefParent) && p->pcRefParent) (*p->pcRefParent)--;
-    pg->magic = 0;
+    tt::kill_magic(pg->magic);
     delete pg;
 }
 

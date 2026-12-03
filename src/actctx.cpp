@@ -87,7 +87,7 @@ static void ctx_release(actctx *c)
     bool last = !__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
     if (last) live().erase(c);
     pthread_mutex_unlock(&live_lock);
-    if (last) { c->magic = 0; free(c->source); free(c->manifest); delete c->sxs; free(c); }
+    if (last) { tt::kill_magic(c->magic); free(c->source); free(c->manifest); delete c->sxs; free(c); }
 }
 /* ReleaseActCtx on a handle: the lookup and the release are one step too */
 static void ctx_release_handle(HANDLE h)
@@ -98,7 +98,7 @@ static void ctx_release_handle(HANDLE h)
     bool last = false;
     if (live().count(c) && !__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL)) { last = true; live().erase(c); }
     pthread_mutex_unlock(&live_lock);
-    if (last) { c->magic = 0; free(c->source); free(c->manifest); delete c->sxs; free(c); }
+    if (last) { tt::kill_magic(c->magic); free(c->source); free(c->manifest); delete c->sxs; free(c); }
 }
 
 /* ---- manifest text: an RT_MANIFEST resource of a module, or a manifest file */

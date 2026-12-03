@@ -189,15 +189,15 @@ static WINAPI PDH_STATUS tt_PdhRemoveCounter(void *hc)
     if (!c) return PDH_INVALID_HANDLE;
     auto &v = c->q->counters;
     for (size_t i = 0; i < v.size(); i++) if (v[i] == c) { v.erase(v.begin() + i); break; }
-    c->magic = 0; delete c;
+    tt::kill_magic(c->magic); delete c;
     return 0;
 }
 static WINAPI PDH_STATUS tt_PdhCloseQuery(void *hq)
 {
     query *q = as_query(hq);
     if (!q) return PDH_INVALID_HANDLE;
-    for (counter *c : q->counters) { c->magic = 0; delete c; }
-    q->magic = 0; delete q;
+    for (counter *c : q->counters) { tt::kill_magic(c->magic); delete c; }
+    tt::kill_magic(q->magic); delete q;
     return 0;
 }
 

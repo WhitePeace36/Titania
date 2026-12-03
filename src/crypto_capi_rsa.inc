@@ -300,7 +300,7 @@ static void prov_release(capi_prov *p)
 {
     if (p && !__atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL)) {
         for (EVP_PKEY *k : p->keys) if (k) EVP_PKEY_free(k);
-        capi_unreg(p); p->magic = 0; delete p;
+        capi_unreg(p); tt::kill_magic(p->magic); delete p;
     }
 }
 namespace {

@@ -1130,6 +1130,11 @@ int  tt_user_atom_lookup(UINT atom, WCHAR *buf, int n); /* the same without the 
 #include <new>
 namespace tt {
 
+/* Clears the magic of an object about to be freed, so that a later call with the stale handle fails as on Windows
+ * (ERROR_INVALID_HANDLE & co.). A plain store before delete/free is dead to the compiler and was removed (GCC's
+ * dead store elimination: a double close passed the check and freed again; found with make asan). */
+template<class T> static inline void kill_magic(T &m) { *(volatile T *)&m = 0; }
+
 /* a call into the program from inside a no-suspend region (DllMain and TLS callbacks under the loader lock):
  * for its duration the thread can be stopped like any thread running the program's code */
 class AppCall {

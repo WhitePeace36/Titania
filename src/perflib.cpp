@@ -89,7 +89,7 @@ static WINAPI ULONG tt_PerfStopProvider(HANDLE h)
     for (size_t i = 0; i < providers.size(); i++) if (providers[i] == p) { providers.erase(providers.begin() + i); break; }
     for (Counterset *s : p->sets) delete s;
     for (PerfCountersetInstance *i : p->instances) free(i);
-    p->magic = 0;
+    tt::kill_magic(p->magic);
     delete p;
     return 0;
 }

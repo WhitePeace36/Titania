@@ -76,7 +76,7 @@ static CDECL BOOL tt_FDIDestroy(void *h)
 {
     FDI *f = fdi_of(h);
     if (!f) return FALSE;
-    f->magic = 0;
+    tt::kill_magic(f->magic);
     f->free(f);
     return TRUE;
 }

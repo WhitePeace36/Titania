@@ -73,7 +73,7 @@ void nc_put(nc_obj *o)
 {
     if (!o || o->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
     DWORD m = o->magic;
-    o->magic = 0;
+    tt::kill_magic(o->magic);
     if (m == NC_PROV_MAGIC) delete (nc_prov *)o;
     else if (m == NC_KEY_MAGIC) delete (nc_key *)o;
     else if (m == NC_SECRET_MAGIC) delete (nc_secret *)o;

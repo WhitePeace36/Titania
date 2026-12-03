@@ -541,7 +541,7 @@ static WINAPI NTST tt_RtlDestroyAtomTable(local_table *t)
 {
     if (!valid_table(t)) return ST_INVALID_PARAMETER;
     if (t == local_atoms) return ST_INVALID_PARAMETER;   /* kernel32's own table stays */
-    t->signature = 0;
+    tt::kill_magic(t->signature);
     delete t;
     return ST_SUCCESS;
 }

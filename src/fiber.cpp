@@ -214,7 +214,7 @@ static WINAPI void tt_DeleteFiber(void *fiber)
         __builtin_unreachable();
     }
     if (f->fls) tt_fls_destroy(f->fls);   /* FLS callbacks run for the deleted fiber's values */
-    f->magic = 0;
+    tt::kill_magic(f->magic);
     if (f->alloc_size) munmap(f->dealloc, f->alloc_size);
     free(f);
 }

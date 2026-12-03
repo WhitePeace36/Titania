@@ -53,6 +53,13 @@ bool copy_w(const std::string &s, WCHAR *out, DWORD n)
     return true;
 }
 struct vol_iter { DWORD magic; int next; };
+/* a closed iterator fails with ERROR_INVALID_HANDLE as on Windows: its magic is read after the delete on purpose
+ * (no_sanitize_address: make asan) */
+__attribute__((no_sanitize_address)) vol_iter *as_vol(HANDLE h)
+{
+    vol_iter *it = (vol_iter *)h;
+    return it && h != INVALID_HANDLE_VALUE && it->magic == 0x564F4C49 ? it : nullptr;
+}
 }
 
 static WINAPI HANDLE tt_FindFirstVolumeW(WCHAR *out, DWORD n)
@@ -65,8 +72,8 @@ static WINAPI HANDLE tt_FindFirstVolumeW(WCHAR *out, DWORD n)
 }
 static WINAPI BOOL tt_FindNextVolumeW(HANDLE h, WCHAR *out, DWORD n)
 {
-    vol_iter *it = (vol_iter *)h;
-    if (!it || h == INVALID_HANDLE_VALUE || it->magic != 0x564F4C49) { tt_set_last_error(ERROR_INVALID_HANDLE_); return FALSE; }
+    vol_iter *it = as_vol(h);
+    if (!it) { tt_set_last_error(ERROR_INVALID_HANDLE_); return FALSE; }
     std::string d = drives();   /* every volume: each drive's (as of this call) */
     while (it->next < (int)d.size() && volume_name(d[it->next]).empty()) it->next++;
     if (it->next >= (int)d.size()) { tt_set_last_error(ERROR_NO_MORE_FILES_); return FALSE; }
@@ -76,9 +83,9 @@ static WINAPI BOOL tt_FindNextVolumeW(HANDLE h, WCHAR *out, DWORD n)
 }
 static WINAPI BOOL tt_FindVolumeClose(HANDLE h)
 {
-    vol_iter *it = (vol_iter *)h;
-    if (!it || h == INVALID_HANDLE_VALUE || it->magic != 0x564F4C49) { tt_set_last_error(ERROR_INVALID_HANDLE_); return FALSE; }
-    it->magic = 0;
+    vol_iter *it = as_vol(h);
+    if (!it) { tt_set_last_error(ERROR_INVALID_HANDLE_); return FALSE; }
+    tt::kill_magic(it->magic);
     delete it;
     return TRUE;
 }

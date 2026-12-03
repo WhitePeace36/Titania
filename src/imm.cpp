@@ -202,7 +202,7 @@ static WINAPI BOOL tt_ImmDestroyContext(void *himc)
         tt::ScopedLock l(imm_lock);
         for (auto &a : assoc) if (a.second == c) a.second = &default_imc;
     }
-    c->magic = 0; delete c;
+    tt::kill_magic(c->magic); delete c;
     return TRUE;
 }
 static WINAPI void *tt_ImmAssociateContext(HWND h, void *himc)

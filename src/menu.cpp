@@ -96,7 +96,7 @@ static void free_menu(menu *m)
 {
     for (item &i : m->items) if (i.sub && get_menu((HMENU)i.sub)) free_menu(i.sub);
     { tt::ScopedLock l(menu_lock); for (size_t k = 0; k < menus.size(); k++) if (menus[k] == m) { menus.erase(menus.begin() + (long)k); break; } }
-    m->magic = 0;
+    tt::kill_magic(m->magic);
     delete m;
 }
 /* MF_BYCOMMAND searches submenus too; *owner gets the menu holding the item */
