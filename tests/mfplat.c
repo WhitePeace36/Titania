@@ -520,17 +520,98 @@ static void test_reader(void)
     CHECK(MFCreateSourceReaderFromByteStream(NULL, NULL, &r) == E_POINTER);
 }
 
+/* ------------------------------------------------------------------ attribute blobs, wrapped types */
+static void test_blobs(void)
+{
+    static const WCHAR str[] = L"cutscene";
+    static const BYTE bytes[5] = { 1, 2, 3, 4, 5 };
+    IMFAttributes *a = NULL, *b = NULL;
+    CHECK(MFCreateAttributes(&a, 0) == S_OK && MFCreateAttributes(&b, 0) == S_OK);
+    UINT32 size = 1, v = 0;
+    CHECK(MFGetAttributesAsBlobSize(a, &size) == S_OK && size == 8);   /* empty store: the header */
+    IMFAttributes_SetUINT32(a, &MF_MT_FRAME_RATE_RANGE_MAX, 7);
+    IMFAttributes_SetUINT64(a, &MF_MT_FRAME_SIZE, ((UINT64)640 << 32) | 480);
+    IMFAttributes_SetDouble(a, &test_key, 2.5);
+    IMFAttributes_SetGUID(a, &MF_MT_SUBTYPE, &MFVideoFormat_NV12);
+    IMFAttributes_SetString(a, &test_key2, str);
+    IMFAttributes_SetBlob(a, &MF_MT_USER_DATA, bytes, sizeof bytes);
+    IMFAttributes_SetUnknown(a, &MF_MT_AM_FORMAT_TYPE, (IUnknown *)b);   /* counted, not written */
+    UINT32 want = 8 + 7 * 32 + 16 + sizeof str + sizeof bytes;
+    CHECK(MFGetAttributesAsBlobSize(a, &size) == S_OK && size == want);
+    BYTE buf[512];
+    memset(buf, 0xcc, sizeof buf);
+    CHECK(MFGetAttributesAsBlob(a, buf, want - 1) == MF_E_BUFFERTOOSMALL && buf[0] == 0xcc);
+    CHECK(MFGetAttributesAsBlob(a, buf, sizeof buf) == S_OK);
+    CHECK(!memcmp(buf, "AFMI", 4) && *(UINT32 *)(buf + 4) == 6);   /* 'IMFA', six items written */
+    CHECK(!memcmp(buf + want - 16, &MFVideoFormat_NV12, 16));   /* data from the end backwards, first item last */
+    CHECK(!memcmp(buf + want - 16 - sizeof str - sizeof bytes, bytes, sizeof bytes));
+    CHECK(MFInitAttributesFromBlob(b, buf, want) == S_OK);
+    CHECK(IMFAttributes_GetCount(b, &v) == S_OK && v == 6);
+    UINT64 u64 = 0; double d = 0; GUID g; WCHAR s[16]; BYTE got[8]; UINT32 n = 0;
+    CHECK(IMFAttributes_GetUINT32(b, &MF_MT_FRAME_RATE_RANGE_MAX, &v) == S_OK && v == 7);
+    CHECK(IMFAttributes_GetUINT64(b, &MF_MT_FRAME_SIZE, &u64) == S_OK && u64 == (((UINT64)640 << 32) | 480));
+    CHECK(IMFAttributes_GetDouble(b, &test_key, &d) == S_OK && d == 2.5);
+    CHECK(IMFAttributes_GetGUID(b, &MF_MT_SUBTYPE, &g) == S_OK && IsEqualGUID(&g, &MFVideoFormat_NV12));
+    CHECK(IMFAttributes_GetString(b, &test_key2, s, 16, &n) == S_OK && !lstrcmpW(s, str));
+    CHECK(IMFAttributes_GetBlob(b, &MF_MT_USER_DATA, got, sizeof got, &n) == S_OK && n == 5 && !memcmp(got, bytes, 5));
+    /* a bad blob leaves the destination alone */
+    BYTE bad[512];
+    memcpy(bad, buf, want);
+    bad[0] = 'X';
+    CHECK(MFInitAttributesFromBlob(b, bad, want) == E_UNEXPECTED);
+    CHECK(MFInitAttributesFromBlob(b, buf, 4) == E_INVALIDARG);
+    CHECK(MFInitAttributesFromBlob(b, buf, 8 + 32 + 4) == E_INVALIDARG);   /* items cut off */
+    memcpy(bad, buf, want);
+    *(UINT32 *)(bad + 8 + 3 * 32 + 28) = 0x7ffffff0;   /* the GUID's data offset outside the blob */
+    CHECK(MFInitAttributesFromBlob(b, bad, want) == E_UNEXPECTED);
+    CHECK(IMFAttributes_GetCount(b, &v) == S_OK && v == 6);
+    IMFAttributes_Release(b);
+    IMFAttributes_Release(a);
+
+    /* MFWrapMediaType / MFUnwrapMediaType */
+    IMFMediaType *t = NULL, *w = NULL, *u = NULL, *p = NULL;
+    MFCreateMediaType(&t);
+    IMFMediaType_SetGUID(t, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+    IMFMediaType_SetGUID(t, &MF_MT_SUBTYPE, &MFVideoFormat_H264);
+    IMFMediaType_SetUINT64(t, &MF_MT_FRAME_SIZE, ((UINT64)64 << 32) | 48);
+    CHECK(MFWrapMediaType(t, &MFMediaType_Protected, &MFVideoFormat_RGB32, &w) == S_OK);
+    CHECK(IMFMediaType_GetMajorType(w, &g) == S_OK && IsEqualGUID(&g, &MFMediaType_Protected));
+    CHECK(IMFMediaType_GetBlobSize(w, &MF_MT_WRAPPED_TYPE, &n) == S_OK && n == 8 + 3 * 32 + 32);
+    CHECK(MFUnwrapMediaType(w, &u) == S_OK);
+    DWORD flags = 0;
+    CHECK(IMFMediaType_IsEqual(t, u, &flags) == S_OK);
+    IMFMediaType_Release(u);
+    u = (IMFMediaType *)0xdeadbeef;
+    CHECK(MFUnwrapMediaType(t, &u) == MF_E_ATTRIBUTENOTFOUND && u == (IMFMediaType *)0xdeadbeef);
+
+    /* MFCompareFullToPartialMediaType */
+    MFCreateMediaType(&p);
+    CHECK(!MFCompareFullToPartialMediaType(t, p));   /* no major type */
+    IMFMediaType_SetGUID(p, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+    CHECK(MFCompareFullToPartialMediaType(t, p));
+    IMFMediaType_SetGUID(p, &MF_MT_SUBTYPE, &MFVideoFormat_H264);
+    CHECK(MFCompareFullToPartialMediaType(t, p));
+    CHECK(!MFCompareFullToPartialMediaType(p, t));   /* the full type has items the partial one lacks */
+    IMFMediaType_SetGUID(p, &MF_MT_SUBTYPE, &MFVideoFormat_NV12);
+    CHECK(!MFCompareFullToPartialMediaType(t, p));
+    IMFMediaType_Release(p);
+    IMFMediaType_Release(w);
+    IMFMediaType_Release(t);
+}
+
 int main(int argc, char **argv)
 {
     IMFSourceReader *r = (IMFSourceReader *)1;
     CHECK(MFCreateSourceReaderFromURL(L"mftest.mp4", NULL, &r) == MF_E_PLATFORM_NOT_INITIALIZED && !r);   /* before MFStartup */
     CHECK(MFStartup(0x12345678, MFSTARTUP_FULL) == MF_E_BAD_STARTUP_VERSION);
     CHECK(MFStartup(MF_VERSION, MFSTARTUP_FULL) == S_OK);
+    setvbuf(stdout, NULL, _IONBF, 0);   /* FAIL lines survive a crash */
     test_attributes();
     test_media_types();
     test_buffers_samples();
     test_async_events();
     test_mft_propsys();
+    test_blobs();
     if (argc > 1 && !strcmp(argv[1], "media")) test_reader();
     CHECK(MFShutdown() == S_OK);
     if (!fails) printf(argc > 1 ? "MFPLAT MEDIA OK\n" : "MFPLAT OK\n");
