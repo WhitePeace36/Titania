@@ -2366,6 +2366,113 @@ static void test_unhandled_filter(void)
     CHECK(run_self("uef-crash", NULL, NULL) == 77);
 }
 
+/* ---- private thread pools: each with its own workers and limits. Bug: every pool shared the default pool's
+ * workers and SetThreadpoolThreadMaximum/Minimum were ignored, so a pool of 1 ran callbacks at once and a pool
+ * whose callbacks blocked starved the others (DirectStorage's three pools of 14) ---- */
+static volatile LONG tpp_running, tpp_overlap, tpp_done;
+static void CALLBACK tpp_serial_cb(PTP_CALLBACK_INSTANCE i, void *c, PTP_WORK w)
+{
+    (void)i; (void)c; (void)w;
+    if (InterlockedIncrement(&tpp_running) > 1) InterlockedIncrement(&tpp_overlap);
+    Sleep(5);
+    InterlockedDecrement(&tpp_running);
+    InterlockedIncrement(&tpp_done);
+}
+static void CALLBACK tpp_block_cb(PTP_CALLBACK_INSTANCE i, void *c, PTP_WORK w)
+{
+    (void)i; (void)w;
+    WaitForSingleObject((HANDLE)c, 5000);   /* set by a callback of another pool */
+    InterlockedIncrement(&tpp_done);
+}
+static void CALLBACK tpp_set_cb(PTP_CALLBACK_INSTANCE i, void *c, PTP_WORK w) { (void)i; (void)w; SetEvent((HANDLE)c); }
+static volatile LONG tpp_peak;
+static void CALLBACK tpp_short_cb(PTP_CALLBACK_INSTANCE i, void *c, PTP_WORK w)
+{
+    (void)i; (void)c; (void)w;
+    LONG n = InterlockedIncrement(&tpp_running), pk;
+    while ((pk = tpp_peak) < n && InterlockedCompareExchange(&tpp_peak, n, pk) != pk) {}
+    Sleep(10);
+    InterlockedDecrement(&tpp_running);
+    InterlockedIncrement(&tpp_done);
+}
+static volatile LONG tpp_mayrun = -1;
+static void CALLBACK tpp_mayrun_cb(PTP_CALLBACK_INSTANCE i, void *c, PTP_WORK w) { (void)c; (void)w; tpp_mayrun = CallbackMayRunLong(i); }
+static void test_tp_private_pools(void)
+{
+    /* a maximum of 1: the callbacks run one after another */
+    PTP_POOL p1 = CreateThreadpool(NULL);
+    CHECK(p1 != NULL);
+    SetThreadpoolThreadMaximum(p1, 1);
+    TP_CALLBACK_ENVIRON e1; InitializeThreadpoolEnvironment(&e1); SetThreadpoolCallbackPool(&e1, p1);
+    PTP_WORK w1 = CreateThreadpoolWork(tpp_serial_cb, NULL, &e1);
+    tpp_overlap = tpp_done = 0;
+    for (int i = 0; i < 20; i++) SubmitThreadpoolWork(w1);
+    WaitForThreadpoolWorkCallbacks(w1, FALSE);
+    CHECK(tpp_done == 20 && tpp_overlap == 0);
+    CloseThreadpoolWork(w1);
+    /* blocked callbacks filling one pool (and the default pool's worker count) do not stop another pool */
+    PTP_POOL p2 = CreateThreadpool(NULL);
+    CHECK(p2 != NULL);
+    SetThreadpoolThreadMaximum(p2, 64);
+    CHECK(SetThreadpoolThreadMinimum(p2, 2));
+    TP_CALLBACK_ENVIRON e2; InitializeThreadpoolEnvironment(&e2); SetThreadpoolCallbackPool(&e2, p2);
+    HANDLE go = CreateEventW(NULL, TRUE, FALSE, NULL);
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    int nblock = (int)si.dwNumberOfProcessors + 4;
+    PTP_WORK wb = CreateThreadpoolWork(tpp_block_cb, go, &e2);
+    tpp_done = 0;
+    for (int i = 0; i < nblock; i++) SubmitThreadpoolWork(wb);
+    PTP_WORK ws = CreateThreadpoolWork(tpp_set_cb, go, &e1);   /* p1: its single worker is free */
+    Sleep(50);
+    SubmitThreadpoolWork(ws);
+    WaitForThreadpoolWorkCallbacks(wb, FALSE);
+    CHECK(tpp_done == nblock);
+    CHECK(WaitForSingleObject(go, 0) == WAIT_OBJECT_0);
+    WaitForThreadpoolWorkCallbacks(ws, FALSE);
+    CloseThreadpoolWork(wb); CloseThreadpoolWork(ws);
+    CloseThreadpool(p2);
+    CloseThreadpool(p1);
+    CloseHandle(go);
+    /* a burst of short callbacks starts max(4, CPUs) workers at once, then threads come gradually (bug: one per
+     * submit, up to the default maximum of 512) */
+    SYSTEM_INFO si2; GetSystemInfo(&si2);
+    LONG burst = si2.dwNumberOfProcessors < 4 ? 4 : (LONG)si2.dwNumberOfProcessors;
+    PTP_POOL p4 = CreateThreadpool(NULL);
+    TP_CALLBACK_ENVIRON e4; InitializeThreadpoolEnvironment(&e4); SetThreadpoolCallbackPool(&e4, p4);
+    PTP_WORK w4 = CreateThreadpoolWork(tpp_short_cb, NULL, &e4);
+    tpp_done = tpp_peak = tpp_running = 0;
+    for (int i = 0; i < 200; i++) SubmitThreadpoolWork(w4);
+    WaitForThreadpoolWorkCallbacks(w4, FALSE);
+    CHECK(tpp_done == 200);
+    CHECK(tpp_peak >= 2 && tpp_peak <= burst + 12);
+    if (tpp_peak > burst + 12) printf("burst of 200: %ld callbacks at once (max(4, CPUs) %ld)\n", (long)tpp_peak, (long)burst);
+    CloseThreadpoolWork(w4);
+    CloseThreadpool(p4);
+    /* CallbackMayRunLong: FALSE when the pool is at its maximum, TRUE while another worker can start */
+    p4 = CreateThreadpool(NULL);
+    InitializeThreadpoolEnvironment(&e4); SetThreadpoolCallbackPool(&e4, p4);
+    SetThreadpoolThreadMaximum(p4, 1);
+    w4 = CreateThreadpoolWork(tpp_mayrun_cb, NULL, &e4);
+    SubmitThreadpoolWork(w4); WaitForThreadpoolWorkCallbacks(w4, FALSE);
+    CHECK(tpp_mayrun == FALSE);
+    SetThreadpoolThreadMaximum(p4, 4);
+    tpp_mayrun = -1;
+    SubmitThreadpoolWork(w4); WaitForThreadpoolWorkCallbacks(w4, FALSE);
+    CHECK(tpp_mayrun == TRUE);
+    CloseThreadpoolWork(w4);
+    CloseThreadpool(p4);
+    /* a pool closed with a work object still open keeps running it (freed after the object) */
+    PTP_POOL p3 = CreateThreadpool(NULL);
+    TP_CALLBACK_ENVIRON e3; InitializeThreadpoolEnvironment(&e3); SetThreadpoolCallbackPool(&e3, p3);
+    PTP_WORK w3 = CreateThreadpoolWork(tpp_serial_cb, NULL, &e3);
+    CloseThreadpool(p3);
+    tpp_done = 0;
+    SubmitThreadpoolWork(w3);
+    WaitForThreadpoolWorkCallbacks(w3, FALSE);
+    CHECK(tpp_done == 1);
+    CloseThreadpoolWork(w3);
+}
+
 typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } KE_USTR;
 static void tt_init_us(KE_USTR *u, const WCHAR *w) { u->Buffer = (WCHAR *)w; u->Length = (USHORT)(wcslen(w) * 2); u->MaximumLength = u->Length + 2; }
 /* IsApiSetImplemented, QuirkIsEnabled, WerRegister/UnregisterCustomMetadata (unresolved before) */
@@ -3140,6 +3247,7 @@ int main(int argc, char **argv)
     CHECK(DeleteTimerQueueTimer(NULL, qt, INVALID_HANDLE_VALUE) && timerq_count == 1);
     test_tp_close_from_callback();
     test_tp_close_async();
+    test_tp_private_pools();
 
     /* CRT directory enumeration, links */
     CreateDirectoryA("ke_dir", NULL);

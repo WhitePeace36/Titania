@@ -3,7 +3,9 @@
  * the legacy QueueUserWorkItem / timer-queue / RegisterWaitForSingleObject APIs built on it.
  *
  * Workers are ordinary Titania threads (CreateThread), so callbacks run with a TEB like any PE
- * thread. They are started on demand, up to max(4, CPUs) at once. One host timer thread keeps
+ * thread. Each pool (the default one, CreateThreadpool's) has its own queue and workers, started on demand
+ * up to its maximum: max(4, CPUs) for the default pool, SetThreadpoolThreadMaximum's (512 by default) for
+ * private ones. One host timer thread keeps
  * the due timers and queues their callbacks; each armed wait runs on a small Titania thread that
  * waits for the object or an internal cancel event. All callbacks are ms_abi function pointers.
  */
@@ -12,6 +14,7 @@
 #include <errno.h>
 #include <time.h>
 #include <deque>
+#include <vector>
 
 namespace {
 
@@ -29,7 +32,20 @@ struct instance {
     HANDLE set_event = nullptr, release_mutex = nullptr, release_sem = nullptr; LONG sem_count = 0;
     void *leave_cs = nullptr; HMODULE free_lib = nullptr;
     struct item_owner *owner = nullptr;   /* for DisassociateCurrentThreadFromCallback */
+    struct tp_pool *pool = nullptr;       /* the pool running it (CallbackMayRunLong) */
     bool disassociated = false;
+};
+
+/* a pool (see "pools" below): its queue, workers and limits */
+struct item_owner;
+struct job { item_owner *owner; void *arg; int64_t queued_ns; };
+struct tp_pool {
+    std::deque<job> jobs;
+    pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
+    int workers = 0, idle = 0, refs = 1;
+    DWORD max = 512, min = 0;   /* Windows' defaults for a new pool */
+    int64_t grown_ns = 0;       /* when the injector last added a worker */
+    bool closed = false, is_default = false;
 };
 
 /* every pool object counts queued and running callbacks so the WaitFor*Callbacks calls work */
@@ -43,6 +59,7 @@ struct item_owner {
     void (*run)(item_owner *, instance *, void *) = nullptr;   /* invoke the PE callback */
     void *cb = nullptr, *ctx = nullptr;
     int kind = 0;                                             /* 'W'ork, 'T'imer, 'A'wait, 'S'imple */
+    tp_pool *pool = nullptr;                           /* CallbackEnvironment's pool; null: the default pool */
     bool closed = false;                                      /* closed while callbacks were outstanding: freed when idle */
     void (*destroy)(item_owner *) = nullptr;                  /* frees the object (Close*) */
     void (*free_legacy)(void *) = nullptr; void *legacy = nullptr;   /* timer-queue timer / registered wait */
@@ -74,12 +91,41 @@ bool close_async(item_owner *o, int *others = nullptr)
     if (idle) o->destroy(o);
     return idle;
 }
-/* ---- the work queue and workers ---- */
-struct job { item_owner *owner; void *arg; };
+/* ---- pools, their work queues and workers ----
+ * Each pool (CreateThreadpool, or the process's default pool) has its own queue and workers, started on
+ * demand up to its maximum (SetThreadpoolThreadMaximum: a private pool of 1 runs its callbacks one at a time,
+ * and callbacks of one pool that block never starve another pool, as on Windows; bug: every pool shared the
+ * default pool's max(4, CPUs) workers and ignored the limits, DirectStorage's three pools of 14 included).
+ * A submit with no idle worker starts one at once only up to max(4, CPUs) (or the minimum); beyond that, as
+ * Windows injects threads gradually, the injector thread adds one worker per pool every INJECT_NS while the
+ * oldest queued callback has waited that long (bug: a burst of short callbacks started a thread each, up to
+ * 512). The minimum (SetThreadpoolThreadMinimum) is started at once and kept; other idle workers leave after
+ * 30 s, and at once when the maximum drops below the count.
+ * A pool lives while its handle, a pool object bound to it or a worker holds a reference (q_lock). */
 pthread_mutex_t q_lock = PTHREAD_MUTEX_INITIALIZER;
-pthread_cond_t q_cond = PTHREAD_COND_INITIALIZER;
-std::deque<job> *queue;
-int workers, idle_workers, max_workers;
+constexpr int64_t INJECT_NS = 25000000;
+int64_t pool_now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1000000000LL + ts.tv_nsec; }
+std::vector<tp_pool *> *live_pools;   /* private pools (q_lock): the injector's list */
+tp_pool *default_pool_get(void)   /* q_lock held */
+{
+    static tp_pool *d;
+    if (!d) { d = new tp_pool(); d->is_default = true; int n = tt_ncpus(); d->max = n < 4 ? 4 : n; }
+    return d;
+}
+void pool_unref_locked(tp_pool *p)   /* q_lock held */
+{
+    if (p->is_default || --p->refs) return;
+    for (auto it = live_pools->begin(); it != live_pools->end(); ++it) if (*it == p) { live_pools->erase(it); break; }
+    delete p;
+}
+/* workers a submit may start at once: max(4, CPUs), at least the minimum, at most the maximum */
+DWORD burst_cap(const tp_pool *p)
+{
+    if (p->is_default) return p->max;
+    DWORD n = (DWORD)tt_ncpus(); if (n < 4) n = 4;
+    if (n < p->min) n = p->min;
+    return n < p->max ? n : p->max;
+}
 
 void run_instance_actions(instance &in)
 {
@@ -90,22 +136,29 @@ void run_instance_actions(instance &in)
     if (in.free_lib) { static FreeLibrary_fn fl = k32<FreeLibrary_fn>("FreeLibrary"); fl(in.free_lib); }
 }
 
-DWORD WINAPI worker_main(void *)
+DWORD WINAPI worker_main(void *arg)
 {
+    tp_pool *p = (tp_pool *)arg;   /* the worker's reference was taken by its starter */
     pthread_mutex_lock(&q_lock);
     for (;;) {
-        while (queue->empty()) {
-            idle_workers++;
+        bool leave = (DWORD)p->workers > p->max;   /* the maximum was lowered */
+        while (!leave && p->jobs.empty()) {
+            /* closed, or the maximum lowered while waiting (bug: rechecked only after a callback, so surplus idle
+             * workers stayed 30 s) */
+            if (p->closed || (DWORD)p->workers > p->max) { leave = true; break; }
+            p->idle++;
             struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_sec += 30;
-            int r = pthread_cond_timedwait(&q_cond, &q_lock, &ts);
-            idle_workers--;
-            if (r == ETIMEDOUT && queue->empty() && workers > 1) { workers--; pthread_mutex_unlock(&q_lock); return 0; }
+            int r = pthread_cond_timedwait(&p->cond, &q_lock, &ts);
+            p->idle--;
+            int keep = p->is_default ? 1 : (int)p->min;
+            if (r == ETIMEDOUT && p->jobs.empty() && p->workers > keep) leave = true;
         }
-        job j = queue->front(); queue->pop_front();
+        if (leave) { p->workers--; pool_unref_locked(p); pthread_mutex_unlock(&q_lock); return 0; }
+        job j = p->jobs.front(); p->jobs.pop_front();
         pthread_mutex_unlock(&q_lock);
         item_owner *o = j.owner;
         pthread_mutex_lock(&o->lock); o->queued--; o->running++; pthread_mutex_unlock(&o->lock);
-        instance in; in.owner = o;
+        instance in; in.owner = o; in.pool = p;
         tp_current = o;
         o->run(o, &in, j.arg);
         tp_current = nullptr;
@@ -114,30 +167,79 @@ DWORD WINAPI worker_main(void *)
         pthread_mutex_lock(&q_lock);
     }
 }
-void submit(item_owner *o, void *arg)
+/* starts n workers of p (q_lock not held; their count and references are taken already) */
+void start_workers(tp_pool *p, int n)
+{
+    static CreateThread_fn ct = k32<CreateThread_fn>("CreateThread");
+    static Handle_fn ch = k32<Handle_fn>("CloseHandle");
+    for (int i = 0; i < n; i++) {
+        HANDLE h = ct(nullptr, 0, worker_main, p, 0, nullptr);
+        if (h) ch(h); else { pthread_mutex_lock(&q_lock); p->workers--; pool_unref_locked(p); pthread_mutex_unlock(&q_lock); }
+    }
+}
+/* q_lock held: how many workers to start (counted and referenced now) */
+int reserve_workers_locked(tp_pool *p, int want)
+{
+    int n = 0;
+    while (n < want && (DWORD)p->workers < p->max) { p->workers++; if (!p->is_default) p->refs++; n++; }
+    return n;
+}
+/* the injector: a host thread that adds workers to private pools whose queue does not move */
+pthread_cond_t inject_cond = PTHREAD_COND_INITIALIZER;
+bool injector_started;
+void *injector_main(void *)
+{
+    pthread_mutex_lock(&q_lock);
+    for (;;) {
+        bool backlog = false;
+        tp_pool *grow[16]; int ng = 0;
+        int64_t now = pool_now_ns();
+        for (tp_pool *p : *live_pools) {
+            if (p->jobs.empty() || p->idle || p->closed || (DWORD)p->workers >= p->max) continue;
+            backlog = true;
+            if (ng < 16 && now - p->jobs.front().queued_ns >= INJECT_NS && now - p->grown_ns >= INJECT_NS && reserve_workers_locked(p, 1)) {
+                p->grown_ns = now; grow[ng++] = p;
+            }
+        }
+        if (ng) { pthread_mutex_unlock(&q_lock); for (int i = 0; i < ng; i++) start_workers(grow[i], 1); pthread_mutex_lock(&q_lock); continue; }
+        if (!backlog) { pthread_cond_wait(&inject_cond, &q_lock); continue; }
+        struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += INJECT_NS / 2; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+        pthread_cond_timedwait(&inject_cond, &q_lock, &ts);
+    }
+    return nullptr;
+}
+void injector_kick_locked(void)   /* q_lock held */
+{
+    if (!injector_started) {
+        injector_started = true;
+        pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+        pthread_create(&th, &a, injector_main, nullptr); pthread_attr_destroy(&a);
+    }
+    pthread_cond_signal(&inject_cond);
+}
+void submit(item_owner *o, void *arg, tp_pool *pool = nullptr)
 {
     pthread_mutex_lock(&o->lock); o->queued++; pthread_mutex_unlock(&o->lock);
     pthread_mutex_lock(&q_lock);
-    if (!queue) queue = new std::deque<job>();
-    if (!max_workers) { int n = tt_ncpus(); max_workers = n < 4 ? 4 : n; }
-    queue->push_back({ o, arg });
-    bool spawn = idle_workers == 0 && workers < max_workers;
-    if (spawn) workers++;
-    pthread_mutex_unlock(&q_lock);
-    pthread_cond_signal(&q_cond);
-    if (spawn) {
-        static CreateThread_fn ct = k32<CreateThread_fn>("CreateThread");
-        static Handle_fn ch = k32<Handle_fn>("CloseHandle");
-        HANDLE h = ct(nullptr, 0, worker_main, nullptr, 0, nullptr);
-        if (h) ch(h); else { pthread_mutex_lock(&q_lock); workers--; pthread_mutex_unlock(&q_lock); }
+    tp_pool *p = pool ? pool : o->pool ? o->pool : default_pool_get();
+    p->jobs.push_back({ o, arg, pool_now_ns() });
+    int spawn = 0;
+    if (p->idle == 0) {
+        if ((DWORD)p->workers < burst_cap(p)) spawn = reserve_workers_locked(p, 1);
+        else if ((DWORD)p->workers < p->max) injector_kick_locked();
     }
+    pthread_mutex_unlock(&q_lock);
+    pthread_cond_signal(&p->cond);
+    if (spawn) start_workers(p, spawn);
 }
 /* drop this owner's queued (not yet running) jobs */
 void cancel_queued(item_owner *o)
 {
     pthread_mutex_lock(&q_lock);
-    if (queue) for (auto it = queue->begin(); it != queue->end();) {
-        if (it->owner == o) { it = queue->erase(it); pthread_mutex_lock(&o->lock); o->queued--; pthread_mutex_unlock(&o->lock); }
+    tp_pool *p = o->pool ? o->pool : default_pool_get();
+    for (auto it = p->jobs.begin(); it != p->jobs.end();) {
+        if (it->owner == o) { it = p->jobs.erase(it); pthread_mutex_lock(&o->lock); o->queued--; pthread_mutex_unlock(&o->lock); }
         else ++it;
     }
     pthread_mutex_unlock(&q_lock);
@@ -167,10 +269,11 @@ void group_remove(item_owner *o)
 }
 
 /* TP_CALLBACK_ENVIRON v3: Version, Pool, CleanupGroup, CleanupGroupCancelCallback, RaceDll, ... */
-struct callback_env { DWORD Version; void *Pool; cleanup_group *CleanupGroup; void *CancelCallback; HMODULE RaceDll; };
+struct callback_env { DWORD Version; tp_pool *Pool; cleanup_group *CleanupGroup; void *CancelCallback; HMODULE RaceDll; };
 void apply_env(item_owner *o, const callback_env *env)
 {
     if (!env) return;
+    if (env->Pool) { pthread_mutex_lock(&q_lock); o->pool = env->Pool; o->pool->refs++; pthread_mutex_unlock(&q_lock); }
     o->group = env->CleanupGroup;
     o->race_dll = env->RaceDll;
     group_add(o);
@@ -283,6 +386,7 @@ static void run_work(item_owner *o, instance *in, void *) { ((TP_WORK_CALLBACK)o
 static void destroy_common(item_owner *o)
 {
     group_remove(o);
+    if (o->pool) { pthread_mutex_lock(&q_lock); pool_unref_locked(o->pool); o->pool = nullptr; pthread_mutex_unlock(&q_lock); }
     if (o->free_legacy) o->free_legacy(o->legacy);
     if (o->done_event) { static Handle_fn se = k32<Handle_fn>("SetEvent"); se(o->done_event); }
 }
@@ -319,9 +423,8 @@ static item_owner simple_owner = make_simple_owner(run_simple), legacy_owner = m
 static WINAPI BOOL tt_TrySubmitThreadpoolCallback(TP_SIMPLE_CALLBACK cb, void *ctx, const callback_env *env)
 {
     if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    (void)env;
     simple_pair *p = (simple_pair *)malloc(sizeof *p); p->fn = (void *)cb; p->ctx = ctx;
-    submit(&simple_owner, p);
+    submit(&simple_owner, p, env ? env->Pool : nullptr);
     return TRUE;
 }
 
@@ -342,7 +445,19 @@ static WINAPI void tt_ReleaseSemaphoreWhenCallbackReturns(instance *in, HANDLE s
 static WINAPI void tt_ReleaseMutexWhenCallbackReturns(instance *in, HANDLE m) { if (in) in->release_mutex = m; }
 static WINAPI void tt_LeaveCriticalSectionWhenCallbackReturns(instance *in, void *cs) { if (in) in->leave_cs = cs; }
 static WINAPI void tt_FreeLibraryWhenCallbackReturns(instance *in, HMODULE m) { if (in) in->free_lib = m; }
-static WINAPI BOOL tt_CallbackMayRunLong(instance *in) { (void)in; return TRUE; }
+/* TRUE when the pool can run its other callbacks meanwhile: a worker is idle or another can start (one starts now
+ * when callbacks are queued); FALSE at the maximum, as on Windows */
+static WINAPI BOOL tt_CallbackMayRunLong(instance *in)
+{
+    if (!in || !in->pool || in->pool->is_default) return TRUE;
+    tp_pool *p = in->pool;
+    pthread_mutex_lock(&q_lock);
+    bool ok = (DWORD)p->workers < p->max || (p->idle && (DWORD)p->workers == p->max);   /* workers above it are leaving */
+    int spawn = !p->idle && !p->jobs.empty() ? reserve_workers_locked(p, 1) : 0;
+    pthread_mutex_unlock(&q_lock);
+    if (spawn) start_workers(p, spawn);
+    return ok;
+}
 static WINAPI void tt_DisassociateCurrentThreadFromCallback(instance *in)
 {
     if (!in || in->disassociated || !in->owner) return;
@@ -465,11 +580,53 @@ static WINAPI void tt_CloseThreadpoolWait(wait_state *w) { if (w) close_wait_asy
 
 /* ------------------------------------------------------------------ pools and cleanup groups */
 
-struct tp_pool { DWORD max = 0, min = 0; };
-static WINAPI tp_pool *tt_CreateThreadpool(void *reserved) { (void)reserved; return new tp_pool(); }
-static WINAPI void tt_CloseThreadpool(tp_pool *p) { delete p; }
-static WINAPI void tt_SetThreadpoolThreadMaximum(tp_pool *p, DWORD n) { if (p) p->max = n; }
-static WINAPI BOOL tt_SetThreadpoolThreadMinimum(tp_pool *p, DWORD n) { if (p) p->min = n; return TRUE; }
+static WINAPI tp_pool *tt_CreateThreadpool(void *reserved)
+{
+    (void)reserved;
+    tp_pool *p = new tp_pool();
+    pthread_mutex_lock(&q_lock);
+    if (!live_pools) live_pools = new std::vector<tp_pool *>();
+    live_pools->push_back(p);
+    pthread_mutex_unlock(&q_lock);
+    return p;
+}
+/* the pool goes once its pool objects are closed and its workers have finished the queued callbacks */
+static WINAPI void tt_CloseThreadpool(tp_pool *p)
+{
+    if (!p || p->is_default) return;
+    pthread_mutex_lock(&q_lock);
+    p->closed = true;
+    pthread_cond_broadcast(&p->cond);
+    pool_unref_locked(p);
+    pthread_mutex_unlock(&q_lock);
+}
+/* as Windows: a maximum of 0 is 1; the minimum follows a lower maximum (busy workers above it leave when done) */
+static WINAPI void tt_SetThreadpoolThreadMaximum(tp_pool *p, DWORD n)
+{
+    TT_TRACE("SetThreadpoolThreadMaximum(%p, %lu)\n", (void *)p, (unsigned long)n);
+    if (!p || p->is_default) return;
+    pthread_mutex_lock(&q_lock);
+    p->max = n ? n : 1;
+    if (p->min > p->max) p->min = p->max;
+    pthread_cond_broadcast(&p->cond);
+    pthread_mutex_unlock(&q_lock);
+}
+/* starts the minimum at once (a higher minimum raises the maximum); FALSE when a worker cannot start */
+static WINAPI BOOL tt_SetThreadpoolThreadMinimum(tp_pool *p, DWORD n)
+{
+    TT_TRACE("SetThreadpoolThreadMinimum(%p, %lu)\n", (void *)p, (unsigned long)n);
+    if (!p || p->is_default) return TRUE;
+    pthread_mutex_lock(&q_lock);
+    p->min = n;
+    if (p->max < n) p->max = n;
+    int spawn = p->workers < (int)n ? reserve_workers_locked(p, (int)n - p->workers) : 0;
+    pthread_mutex_unlock(&q_lock);
+    start_workers(p, spawn);
+    pthread_mutex_lock(&q_lock);
+    bool ok = p->workers >= (int)n;
+    pthread_mutex_unlock(&q_lock);
+    return ok;
+}
 static WINAPI BOOL tt_SetThreadpoolStackInformation(tp_pool *p, void *info) { (void)p; (void)info; return TRUE; }
 static WINAPI cleanup_group *tt_CreateThreadpoolCleanupGroup(void) { return new cleanup_group(); }
 static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL cancel, void *ctx)
