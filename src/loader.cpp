@@ -190,7 +190,10 @@ static const char *builtin_group(const char *lname /* lowercase, no .dll */)
      * itself has: those of Microsoft's redistributables (d3dcompiler_33..43, XAudio2 2.0-2.7, X3DAudio 1.x, XAPOFX 1.x of
      * the DirectX runtime; vcruntime140/msvcp140 of the VC++ runtime) have no builtin, src/redist.cpp installs them. */
     if (!strcmp(lname, "d3dcompiler_47") || !strcmp(lname, "d3dcompiler_46")) return "d3dcompiler";
-    if (!strcmp(lname, "dinput8") || !strcmp(lname, "dinput")) return "dinput8";      /* mod loaders ship proxy dinput8.dll files */
+    if (!strcmp(lname, "dinput8") || !strcmp(lname, "dinput")) return "dinput8";   /* mod loaders ship proxy dinput8.dll files */
+    /* DirectDraw (src/ddraw.cpp): a native ddraw.dll (d7vk, cnc-ddraw, a game's own) wins; d7vk loads the DirectDraw
+     * it sits on as ddraw_.dll, then as system32\ddraw.dll */
+    if (!strcmp(lname, "ddraw") || !strcmp(lname, "ddraw_")) return "ddraw";
     if (!strcmp(lname, "xaudio2_8") || !strcmp(lname, "xaudio2_9") || !strcmp(lname, "xaudio2_9redist")) return "user32";   /* src/xaudio2.cpp */
     for (const auto &b : builtins) if (!strcmp(lname, b.name)) return b.group;
     return NULL;

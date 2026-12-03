@@ -204,6 +204,34 @@ the factory. The effects framework and the shader compiler entry points return `
   the toplevel (in batches, see [window.md](window.md) "Finished frames only"); the runner checks the pixels with a
   Weston screenshot, `tests/repaint.c` every committed frame through the TitaniaWlTestFrames hook.
 
+## DirectDraw (`src/ddraw.cpp`)
+
+A fallback builtin `ddraw.dll` (also answers to `ddraw_.dll`) for 2D DirectDraw: IDirectDraw/2/4/7,
+surfaces v1-v7 (tear-offs on one object), palettes, clippers. A native `ddraw.dll` wins (d7vk,
+cnc-ddraw, a game's own).
+
+- Presentation is GDI: surfaces are DIB sections (8/16/24/32 bpp, 565/555), the primary is shown
+  by a BitBlt into the cooperative window's DC, so it reaches the compositor as a GDI frame (wl_shm,
+  scaled to the fullscreen output by wp_viewport). No Vulkan, no clash with a D3D swap chain on the
+  same window, and GDI drawing into the window keeps working.
+- Display modes are emulated (user32's `ChangeDisplaySettings`, plus 320x200 to 640x400 modes, any
+  refresh rate). The mode is the process's: its colour depth reaches GDI (`BITSPIXEL`, `RC_PALETTE`),
+  `ENUM_CURRENT_SETTINGS` and `WM_DISPLAYCHANGE` of this process only; drawing stays 32-bit. A mode change
+  loses the video-memory surfaces. 8-bit palettes go into the DIB's colour table at present.
+- Window changes (exclusive mode's popup, its restore) are made outside DirectDraw's lock.
+- Flip rotates the chain's storages, waits for the vblank (`src/vblank.cpp`) without the lock and
+  presents; writes to a visible primary (Blt, Unlock, ReleaseDC) present within 4 ms (a flusher
+  thread coalesces them).
+- Blits are Titania's own (nearest-neighbour stretch, colour-key ranges, mirror, format conversion),
+  not GDI's: DirectDraw semantics (keys, raw formats) differ from ROP3 blits.
+- Direct3D (IDirect3D1-7 by QueryInterface) is not here: d7vk (D3D3/5/6/7 on DXVK's d3d9) is a proxy
+  that loads the DirectDraw it sits on as `ddraw_.dll`, then `system32\ddraw.dll`; both resolve to this
+  builtin, so d7vk's DirectDraw calls (textures, z-buffers included) come here. Part 2 (G11):
+  mipmaps, z-buffer and texture formats for d7vk.
+- Not yet: overlays, mipmaps/cube maps, WM_ACTIVATEAPP surface loss. A captioned window that DirectDraw
+  makes fullscreen after it was mapped lands off-centre on Weston (a screen-sized popup, the usual
+  game window, is fine): a window-system issue (`src/wayland.cpp`).
+
 ## 32-bit programs (`make all32`, `src/seh32.cpp`)
 
 32-bit PE programs run in a 32-bit build of the runtime (multilib, as Wine did for 20 years): the
@@ -235,7 +263,7 @@ the reverse, so `CreateProcess` works across architectures; .NET IL-only images 
   Unions are copied verbatim, so the extensions that select a union member through another field
   (descriptor heap/buffer, acceleration structures, device-generated commands) are not offered to
   32-bit programs.
-- Direct3D 8/9: DXVK on the converted Vulkan bridge (d3d8/9/10/11); ddraw/D3D7 through d7vk.
+- Direct3D 8/9: DXVK on the converted Vulkan bridge (d3d8/9/10/11); 2D DirectDraw is Titania's own, D3D3-7 through d7vk on it.
   Titania never uses wined3d (nor Wine's d3dcompiler_47, which imports it): `d3dcompiler_*` are
   Titania's own fallback builtins on vkd3d-shader (`src/d3dcompiler.cpp`).
 

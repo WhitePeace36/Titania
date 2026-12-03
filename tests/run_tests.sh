@@ -574,6 +574,7 @@ elif [ -f $T/seh.exe ]; then run "seh (__try/__except/__finally, HW faults, dyna
 
 echo "== window manager & Vulkan (headless)"
 run "window (classes, messages, timers, SendMessage)" "WINDOW OK" env -u WAYLAND_DISPLAY ../titania window.exe
+run "ddraw (DirectDraw: modes, flip chains, Lock, Blt/BltFast with colour keys, stretch, mirror, 8-bit palettes, GetDC, clippers, lost surfaces, flip pacing; headless)" "DDRAW OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania ddraw.exe
 run "wlhints (GetCursorPos/SetCursorPos/ClipCursor: clamping, WM_MOUSEMOVE, no raw input; WM_SETICON/WM_GETICON)" "WLHINTS OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe
 run "dpi (awareness contexts: process/thread/window, SetParent mixing, per-DPI metrics and frames, monitor DPI, points)" "DPI OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania dpi.exe
 run "dpi manifest <dpiAwareness> list (PerMonitorV2 wins over dpiAware; set before the program runs)" "DPI MANIFEST OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania dpi_pm.exe pm
@@ -704,6 +705,20 @@ wayland_tests() {  # compositor-label
     run "comctl32 on Wayland (tooltips as xdg_popups)" "COMCTL32 OK" env TITANIA_STRICT=1 ../titania comctl32.exe
     run "gdiwl (GDI-painted window -> wl_shm)"      "GDIWL OK"   ../titania gdiwl.exe 1500
     run "nonclient on Wayland (frames, scroll bars, popup menus as xdg_popups)" "NONCLIENT OK" env TITANIA_STRICT=1 ../titania nonclient.exe
+    run "ddraw on Wayland (a captioned window made fullscreen by DirectDraw; GDI presentation)" "DDRAW OK" env TITANIA_STRICT=1 ../titania ddraw.exe
+    # DirectDraw's last frame on screen: fullscreen 640x480x8 scaled to the output, top half red, bottom half blue,
+    # green squares from a palette change after the flip
+    if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null && picked "DirectDraw pixels on screen"; then
+        sd=$(mktemp -d)
+        (cd $T && TITANIA_STRICT=1 exec ../titania ddraw.exe 3000 popup >"$sd/out" 2>&1) & gp=$!
+        i=0; while [ $i -lt 600 ] && kill -0 $gp 2>/dev/null && ! grep -q 'DDRAW SHOWN' "$sd/out"; do sleep 0.1; i=$((i+1)); done
+        sleep 0.7; (cd "$sd" && weston-screenshooter >/dev/null 2>&1); wait $gp
+        png=$(ls "$sd"/*.png 2>/dev/null | head -1)
+        if [ -n "$png" ]; then
+            run "DirectDraw pixels on screen (8-bit flip chain, palette, scaled fullscreen)" "^ok" sh -c "cat '$sd/out'; grep -q 'DDRAW OK' '$sd/out' && python3 ../../gen/png_colors.py '$png' ff0000:300000 0000ff:300000 00ff00:6000 && echo ok"
+        else skip "DirectDraw pixels on screen" "weston-screenshooter failed"; fi
+        rm -rf "$sd"
+    fi
     # the pixels themselves: a compositor screenshot (Weston started with --debug) while it runs
     if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null; then
         sd=$(mktemp -d)

@@ -112,6 +112,7 @@ typedef struct {
     int refresh_mhz;
     double scale;              /* fractional scale */
     int emu_w, emu_h;          /* emulated mode requested by ChangeDisplaySettings (0 = native) */
+    int emu_bpp;               /* its colour depth (DirectDraw's 8/16-bit modes; 0 = 32): this process only */
     bool primary;
     void *output;              /* struct wl_output* */
 } tt_monitor;

@@ -92,6 +92,7 @@ src/audio*.cpp          ^(audio|winmm|dsound|xaudio2|midi|mci|mfsession|avrt)
 src/midi_synth.cpp      ^(midi|mci|winmm)
 src/display.cpp         ^(display|dpi|dwm|vkinfo|d3d|window|nonclient)
 src/nonclient.cpp       ^(nonclient|window|dialog|combobox|comctl32|repaint|popup menu|dpi)
+src/ddraw.cpp           ^ddraw|DirectDraw
 src/pace.cpp            ^pace|^gdiwl|GDI pixels|layered|^repaint|^windows shown|^dwm
 src/fingerprint.*       ^(fingerprint|compat|ntdll|registry|security|files|rtl|iphlpapi|kernelext)
 src/diskdev.cpp         ^(fingerprint|files|ntdll)

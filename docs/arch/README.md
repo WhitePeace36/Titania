@@ -14,7 +14,7 @@ Read the file of the subsystem you change (`CLAUDE.md` maps source files to them
 [process.md](process.md) (TEB/PEB, threads, address space, ms_abi/SysV bridging, SEH),
 [loader.md](loader.md), [sync.md](sync.md) (kernel objects, clocks),
 [window.md](window.md) (user32 on Wayland, KDE-specific code), [wayland.md](wayland.md) (protocols),
-[graphics.md](graphics.md) (Vulkan, frame pacing, OpenGL, D3D10, GDI, 32-bit programs),
+[graphics.md](graphics.md) (Vulkan, frame pacing, OpenGL, D3D10, DirectDraw, GDI, 32-bit programs),
 [crt.md](crt.md) (CRT, redistributables, .NET), [registry.md](registry.md) (and Windows Installer),
 [setupapi.md](setupapi.md), [net.md](net.md), [com-audio.md](com-audio.md) (COM, out-of-process
 COM, audio, Media Foundation), [gamepads.md](gamepads.md), [identity.md](identity.md) (machine identity);

@@ -10,7 +10,7 @@ before changing a subsystem, read its file in `docs/arch/` (below). `README.md` 
 - `sync.md`: sync, shobj, kuser (clocks)
 - `window.md`: user32*, messages, nonclient, display, clipboard, imm, oledrag, xwindow, xembed
 - `wayland.md`: wayland, wlhints, vblank, Makefile protocol list
-- `graphics.md`: vulkan*, opengl, d3d10, gdi*, pace, seh32 (32-bit)
+- `graphics.md`: vulkan*, opengl, d3d10, ddraw, gdi*, pace, seh32 (32-bit)
 - `crt.md`: msvcrt*, crt_*, vcruntime, msvcp*, redist, mscoree
 - `registry.md`: registry, msi_*, cab* (Windows Installer)
 - `setupapi.md`: setupapi_inf, advpack, regsvr32

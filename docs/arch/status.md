@@ -60,7 +60,7 @@ checks on Weston; `make check32` runs the suite as 32-bit programs):
   - `DuplicateHandle` into and out of other processes through a per-process handle broker
     (`hbroker.cpp`, SCM_RIGHTS);
   - access rights of sections and of files (a read-only duplicate cannot write).
-- GDI rendering into window surfaces; OpenGL/WGL on EGL ([graphics.md](graphics.md)).
+- GDI rendering into window surfaces; OpenGL/WGL on EGL; 2D DirectDraw on GDI ([graphics.md](graphics.md)).
 - DirectWrite (`dwrite*.cpp`, no Microsoft redistributable exists): fonts on fontconfig/FreeType, the text
   analyzer (ICU scripts, bidi, line breaks; HarfBuzz shaping and placements, a cmap fallback without it),
   number substitution, typography, text formats and layouts (wrapping, bidi reordering, alignment,

@@ -1327,20 +1327,21 @@ static int caps(gdi_dc *dc, int idx)
 {
     tt_monitor *m = tt_wl_monitor(dc && dc->monitor < tt_wl_monitor_count() ? dc->monitor : 0);
     int w = m->emu_w ? m->emu_w : m->logical_w, h = m->emu_h ? m->emu_h : m->logical_h;
+    int bpp = m->emu_bpp ? m->emu_bpp : 32;   /* the emulated mode's depth (DirectDraw), this process only */
     switch (idx) {
     case 0: return 0x4000;                                 /* DRIVERVERSION */
     case 2: return dc && dc->kind == 4 ? 5 : 1;            /* TECHNOLOGY: DT_RASDISPLAY, DT_METAFILE */
     case 4: return 527; case 6: return 296;                /* HORZSIZE/VERTSIZE (mm) */
     case 8: return w; case 10: return h;                   /* HORZRES/VERTRES */
-    case 12: return dc && dc->kind == 0 && dc->surface && dc->surface->bpp == 1 && !dc->surface->dib ? 1 : 32;   /* BITSPIXEL */
+    case 12: return dc && dc->kind == 0 && dc->surface && dc->surface->bpp == 1 && !dc->surface->dib ? 1 : bpp;   /* BITSPIXEL */
     case 14: return 1;                                     /* PLANES */
     case 16: return -1; case 18: return 5; case 20: return 7; case 22: return 1;   /* NUMBRUSHES, NUMPENS, NUMMARKERS, NUMFONTS */
-    case 24: return -1;                                    /* NUMCOLORS */
+    case 24: return bpp == 8 ? 20 : -1;                    /* NUMCOLORS: the static colours of a palette device */
     case 28: return 0xFF; case 30: return 0x1FF; case 32: return 0xFF; case 34: return 0xFF; case 36: return 0x7;   /* CURVE/LINE/POLYGONAL/TEXT/CLIPCAPS */
-    case 38: return 0x7E99;                                /* RASTERCAPS: BITBLT, BITMAP64, GDI20, DI_BITMAP, DIBTODEV, BIGFONT, STRETCHBLT, FLOODFILL, STRETCHDIB */
+    case 38: return bpp == 8 ? 0x7F99 : 0x7E99;            /* RASTERCAPS (+ RC_PALETTE at 8 bpp): BITBLT, BITMAP64, GDI20, DI_BITMAP, DIBTODEV, BIGFONT, STRETCHBLT, FLOODFILL, STRETCHDIB */
     case 40: return 36; case 42: return 36; case 44: return 51;   /* ASPECTX/Y/XY */
     case 88: case 90: return 96;                           /* LOGPIXELSX/Y */
-    case 104: return 0; case 106: return 20; case 108: return 24;   /* SIZEPALETTE, NUMRESERVED, COLORRES */
+    case 104: return bpp == 8 ? 256 : 0; case 106: return 20; case 108: return bpp == 8 ? 18 : 24;   /* SIZEPALETTE, NUMRESERVED, COLORRES */
     case 116: return (m->refresh_mhz + 500) / 1000;        /* VREFRESH */
     case 117: return m->native_h; case 118: return m->native_w;   /* DESKTOPVERTRES/HORZRES */
     case 119: return 1;                                    /* BLTALIGNMENT */

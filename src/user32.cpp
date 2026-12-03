@@ -6503,12 +6503,12 @@ static bool mode_at(int mon, DWORD idx, int *w, int *h)
     if (k == idx) { *w = nw; *h = nh; return true; }   /* native mode last (largest) */
     return false;
 }
-static void fill_devmode(DEVMODEW *dm, int mon, int w, int h)
+static void fill_devmode(DEVMODEW *dm, int mon, int w, int h, int bpp = 32)
 {
     tt_monitor *m = tt_wl_monitor(mon);
     RECT r = monitor_rect(mon);
     dm->dmFields = DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_POSITION;
-    dm->dmBitsPerPel = 32; dm->dmPelsWidth = (DWORD)w; dm->dmPelsHeight = (DWORD)h;
+    dm->dmBitsPerPel = (DWORD)bpp; dm->dmPelsWidth = (DWORD)w; dm->dmPelsHeight = (DWORD)h;
     dm->dmDisplayFrequency = (DWORD)((m->refresh_mhz + 500) / 1000);
     if (!dm->dmDisplayFrequency) dm->dmDisplayFrequency = 60;
     dm->dmPosition.x = r.left; dm->dmPosition.y = r.top;
@@ -6521,10 +6521,11 @@ static WINAPI BOOL tt_EnumDisplaySettingsExW(LPCWSTR dev, DWORD idx, DEVMODEW *d
     int mon = device_monitor(dev);
     if (mon < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_monitor *m = tt_wl_monitor(mon);
-    int w, h;
-    if (idx == (DWORD)-1 /* ENUM_CURRENT_SETTINGS */ || idx == (DWORD)-2 /* REGISTRY */) { w = monitor_w(m); h = monitor_h(m); }
+    int w, h, bpp = 32;
+    if (idx == (DWORD)-1 /* ENUM_CURRENT_SETTINGS */) { w = monitor_w(m); h = monitor_h(m); if (m->emu_bpp) bpp = m->emu_bpp; }
+    else if (idx == (DWORD)-2 /* ENUM_REGISTRY_SETTINGS: the mode outside any program's change */) { w = monitor_w(m); h = monitor_h(m); }
     else if (!mode_at(mon, idx, &w, &h)) { tt_set_last_error(18); return FALSE; }
-    fill_devmode(dm, mon, w, h);
+    fill_devmode(dm, mon, w, h, bpp);
     return TRUE;
 }
 static WINAPI BOOL tt_EnumDisplaySettingsW(LPCWSTR dev, DWORD idx, DEVMODEW *dm) { return tt_EnumDisplaySettingsExW(dev, idx, dm, 0); }
@@ -6553,18 +6554,25 @@ static WINAPI LONG tt_ChangeDisplaySettingsExW(LPCWSTR dev, DEVMODEW *dm, HWND h
     if (mon < 0) return -5;   /* DISP_CHANGE_BADPARAM */
     tt_monitor *m = tt_wl_monitor(mon);
     int nw = proc_dpi_aware() ? m->native_w : m->logical_w, nh = proc_dpi_aware() ? m->native_h : m->logical_h;
-    int w = 0, hh = 0;
+    int w = 0, hh = 0, bpp = 0;
     if (dm && (dm->dmFields & DM_PELSWIDTH) && (dm->dmFields & DM_PELSHEIGHT)) { w = (int)dm->dmPelsWidth; hh = (int)dm->dmPelsHeight; }
+    /* the colour depth (DirectDraw's 8/16-bit modes): reported to this process (GetDeviceCaps, ENUM_CURRENT_SETTINGS,
+     * WM_DISPLAYCHANGE); drawing stays 32-bit, the compositor's mode is untouched */
+    if (dm && (dm->dmFields & DM_BITSPERPEL) && dm->dmBitsPerPel) {
+        bpp = (int)dm->dmBitsPerPel;
+        if (bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return -2;   /* DISP_CHANGE_BADMODE */
+        if (bpp == 32) bpp = 0;
+    }
     if (flags & 2 /* CDS_TEST */) return 0;
     if (w == nw && hh == nh) w = hh = 0;
-    if (m->emu_w == w && m->emu_h == hh) return 0;
-    m->emu_w = w; m->emu_h = hh;
+    if (m->emu_w == w && m->emu_h == hh && m->emu_bpp == bpp) return 0;
+    m->emu_w = w; m->emu_h = hh; m->emu_bpp = bpp;
     __atomic_add_fetch(&display_uniqueness, 1, __ATOMIC_RELAXED);
-    TT_TRACE("display mode on %s: %dx%d (emulated via viewport)\n", m->name, w ? w : nw, hh ? hh : nh);
+    TT_TRACE("display mode on %s: %dx%d %d bpp (emulated via viewport)\n", m->name, w ? w : nw, hh ? hh : nh, bpp ? bpp : 32);
     /* notify all top-level windows */
     RECT r = monitor_rect(mon);
     FOR_WINDOWS(c) if (!c->destroyed && !(tt_is_child(c)))
-        tt_PostMessageW(c->hwnd, WM_DISPLAYCHANGE, 32, (LPARAM)(((r.bottom - r.top) << 16) | ((r.right - r.left) & 0xFFFF)));
+        tt_PostMessageW(c->hwnd, WM_DISPLAYCHANGE, (WPARAM)(bpp ? bpp : 32), (LPARAM)(((r.bottom - r.top) << 16) | ((r.right - r.left) & 0xFFFF)));
     return 0;   /* DISP_CHANGE_SUCCESSFUL */
 }
 static WINAPI LONG tt_ChangeDisplaySettingsW(DEVMODEW *dm, DWORD f) { return tt_ChangeDisplaySettingsExW(NULL, dm, NULL, f, NULL); }
