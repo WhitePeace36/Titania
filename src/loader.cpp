@@ -268,11 +268,12 @@ static void *shlwapi_wrap_alias(const char *func)
 static void *builtin_lookup_uncached(const char *dll, const char *lname, const char *func)
 {
     void *fn = builtin_lookup_name(dll, func);
-    /* wine_get_version only with the anti-cheat support enabled (proton_ntdll.cpp, DECISION 19) */
+    /* wine_get_version only in EOS Easy Anti-Cheat's bootstrapper and the processes it starts (proton_ntdll.cpp,
+     * anticheat.cpp tt_anticheat_eos_process; DECISIONS 19, 33) */
     if (!fn && !strcmp(lname, "ntdll") && !strcmp(func, "wine_get_version")) {
-        extern bool tt_anticheat_enabled(void);
+        extern bool tt_anticheat_eos_process(void);
         extern void *tt_anticheat_wine_get_version(void);
-        if (tt_anticheat_enabled()) fn = tt_anticheat_wine_get_version();
+        if (tt_anticheat_eos_process()) fn = tt_anticheat_wine_get_version();
     }
     /* kernelbase (Windows 8+) also exports the shlwapi path/string and user32 character functions,
      * which Titania keeps in the user32 group */
@@ -1564,7 +1565,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
             if (find_dll(name, again, sizeof again)) snprintf(path, sizeof path, "%s", again);
         }
     }
-    /* an anti-cheat client DLL the Proton runtime's bridge stands in for (src/anticheat.cpp; off without TITANIA_ANTICHEAT=1) */
+    /* an anti-cheat client DLL the Proton runtime's bridge stands in for (src/anticheat.cpp; TITANIA_EAC, TITANIA_BATTLEYE) */
     char *stands_for = NULL;   /* the game's DLL a bridge is loaded for */
     if (!only_builtin && ovr != 'n' && (lname[0] == 'e' || lname[0] == 'b')) {
         char bridge[4096];

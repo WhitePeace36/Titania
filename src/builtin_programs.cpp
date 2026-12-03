@@ -23,7 +23,7 @@ extern int tt_netsh_main(void);     /* netsh.cpp */
 extern int tt_regsvr32_main(void);  /* regsvr32.cpp */
 extern int tt_hostopen_main(void);  /* shell_ext.cpp: opens documents and URLs in the Linux desktop's handler */
 extern int tt_belauncher_main(void);
-extern int tt_explorer_main(void);    /* explorer.cpp: Explorer's COM classes (ShellWindows) */   /* anticheat.cpp: stands in for a game's BattlEye launcher (TITANIA_ANTICHEAT=1) */
+extern int tt_explorer_main(void);    /* explorer.cpp: Explorer's COM classes (ShellWindows) */   /* anticheat.cpp: stands in for a game's BattlEye launcher (TITANIA_BATTLEYE=1) */
 
 namespace {
 const char MARKER[] = "Titania builtin program: ";
@@ -141,12 +141,12 @@ bool write_stub(const char *path, bool pe64, const char *name)
  * changed (an update brings new stubs) or the stamp is missing. A stub deleted meanwhile stays deleted until then. */
 void tt_builtin_programs_install(const char *prefix)
 {
-    extern bool tt_anticheat_enabled(void);
+    extern bool tt_battleye_enabled(void);
     char p[4096], key[160] = "", have[160] = "";
     struct stat st;
     if (!stat("/proc/self/exe", &st))
         snprintf(key, sizeof key, "%llx:%llx:%llx:%lld.%09ld:%d", (unsigned long long)st.st_dev, (unsigned long long)st.st_ino,
-                 (unsigned long long)st.st_size, (long long)st.st_mtim.tv_sec, st.st_mtim.tv_nsec, (int)tt_anticheat_enabled());
+                 (unsigned long long)st.st_size, (long long)st.st_mtim.tv_sec, st.st_mtim.tv_nsec, (int)tt_battleye_enabled());
     char stamp[4200];
     snprintf(stamp, sizeof stamp, "%s/.titania-stubs-%d", prefix, TT_64 ? 64 : 32);
     if (key[0]) {
@@ -159,7 +159,7 @@ void tt_builtin_programs_install(const char *prefix)
     }
     bool all = true;
     for (const Program &pr : programs) {
-        if (pr.entry == tt_belauncher_main && !tt_anticheat_enabled()) continue;   /* only with the anti-cheat support on */
+        if (pr.entry == tt_belauncher_main && !tt_battleye_enabled()) continue;   /* only with BattlEye support on */
         if (pr.entry == tt_explorer_main) {   /* C:\windows\explorer.exe, and the 32-bit one in SysWOW64 */
             snprintf(p, sizeof p, "%s/drive_c/windows/%s.exe", prefix, pr.name);
             all &= write_stub(p, true, pr.name);

@@ -2,7 +2,8 @@
 # Anti-cheat runtimes (src/anticheat.cpp) without any anti-cheat file: a scratch "game" with stand-in client DLLs, a
 # scratch Steam installation with a stand-in "Proton EasyAntiCheat Runtime" laid out like the real one
 # (steamapps/libraryfolders.vdf, appmanifest_1826330.acf, common/<installdir>/v2/lib64|lib32), a stand-in BattlEye
-# runtime, and tests/anticheat.c for the checks. What must hold: nothing happens without TITANIA_ANTICHEAT=1; the
+# runtime, and tests/anticheat.c for the checks. What must hold: Easy Anti-Cheat is on by default (TITANIA_EAC=0 turns
+# it off), BattlEye only with TITANIA_BATTLEYE=1, TITANIA_ANTICHEAT=0|1 sets both; the
 # bridge replaces the game's DLL only when the game ships the Linux library next to it and a valid runtime is found;
 # the legacy launcher keeps the game's DLL; the EOS bootstrapper starts in its directory with the two variables.
 # Run from the repository root: tests/anticheat.sh [build-dir]. Prints ANTICHEAT SH OK.
@@ -14,7 +15,7 @@ trap '[ -n "$KEEP" ] || rm -rf "$T"' EXIT
 fails=0
 ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); printf '%s\n' "$out" | tail -6; tail -4 "$T/err"; fi; }
 export TITANIA_VCREDIST=0 TITANIA_SHORTCUTS=0 TITANIA_PROTON=0 TITANIA_BUNDLED=0 TITANIA_MSGBOX=auto
-unset WAYLAND_DISPLAY TITANIA_DLL_PATH TITANIA_ANTICHEAT PROTON_EAC_RUNTIME PROTON_BATTLEYE_RUNTIME PROTON_EAC_LAUNCHER_PROCESS TITANIA_DLLOVERRIDES UPLAY_ARGUMENTS UPC_GAME_STARTER_RUNNING
+unset WAYLAND_DISPLAY TITANIA_DLL_PATH TITANIA_ANTICHEAT TITANIA_EAC TITANIA_BATTLEYE EAC_LAUNCHERDIR TITANIA_LOG PROTON_EAC_RUNTIME PROTON_BATTLEYE_RUNTIME PROTON_EAC_LAUNCHER_PROCESS TITANIA_DLLOVERRIDES UPLAY_ARGUMENTS UPC_GAME_STARTER_RUNNING
 export TITANIA_PREFIX="$T/prefix"; mkdir -p "$TITANIA_PREFIX"
 FIX=$(cd "$B" && pwd)/tests/anticheat_fix
 X=x64; LIB=lib64; WARCH=x86_64; BE=BEClient_x64; BELIB=lib64
@@ -44,13 +45,26 @@ H=$T/home; steam "$H" 4 "Proton EasyAntiCheat Runtime"; runtime "$H/library2/ste
 EMPTY=$T/home-empty; mkdir -p "$EMPTY"
 BR0=$T/be-runtime0; mkdir -p "$BR0/v1/$BELIB/wine"; cp "$FIX/bridge.dll" "$BR0/v1/$BELIB/wine/$(printf %s "$BE" | tr A-Z a-z).dll"
 
-# 1. off by default: the game's own DLL, whatever is installed (review 88 L4: silent, no stub in the prefix)
-out=$(run "$H" PROTON_EAC_RUNTIME="$RT" -- anticheat.exe load "$DLL" native)
-ck "without TITANIA_ANTICHEAT=1 nothing is redirected, nothing is said, no belauncher stub is installed" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && ! grep -q "anticheat" "$T/err" && [ ! -e "$TITANIA_PREFIX/drive_c/windows/system32/belauncher.exe" ]'
+# 1. the switches (maintainer decision 33). Off: the game's own DLL, whatever is installed (review 88 L4: silent, no
+#    stub in the prefix, no notice)
+out=$(run "$H" TITANIA_EAC=0 PROTON_EAC_RUNTIME="$RT" -- anticheat.exe load "$DLL" native)
+ck "TITANIA_EAC=0: nothing is redirected, nothing is said, no belauncher stub is installed" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && ! grep -qi "anti.\?cheat" "$T/err" && [ ! -e "$TITANIA_PREFIX/drive_c/windows/system32/belauncher.exe" ] && [ ! -e "$TITANIA_PREFIX/.titania-anticheat-notice" ]'
 out=$(run "$H" TITANIA_ANTICHEAT=0 PROTON_EAC_RUNTIME="$RT" -- anticheat.exe load "$DLL" native)
-ck "TITANIA_ANTICHEAT=0 is off" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
-out=$(run "$H" TITANIA_ANTICHEAT=yes PROTON_EAC_RUNTIME="$RT" -- anticheat.exe load "$DLL" native)
-ck "only TITANIA_ANTICHEAT=1 turns it on" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+ck "TITANIA_ANTICHEAT=0 turns Easy Anti-Cheat off" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+out=$(run "$H" TITANIA_ANTICHEAT=1 TITANIA_EAC=0 PROTON_EAC_RUNTIME="$RT" -- anticheat.exe load "$DLL" native)
+ck "TITANIA_EAC=0 wins over TITANIA_ANTICHEAT=1" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+# on by default: no variable set, the bridge; the first bridge in a prefix tells the user once (stderr and TITANIA_LOG)
+# and records that in the prefix; the next process says nothing
+out=$(run "$H" PROTON_EAC_RUNTIME="$RT" -- anticheat.exe load "$DLL" bridge)
+ck "no variable set: Easy Anti-Cheat's bridge, the notice once" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && grep -q "is served by the Proton EasyAntiCheat Runtime" "$T/err" && [ "$(grep -c "Easy Anti-Cheat bridging is active.*own risk.*docs/ANTICHEAT.md" "$T/err")" -eq 1 ] && [ -f "$TITANIA_PREFIX/.titania-anticheat-notice" ]'
+out=$(run "$H" PROTON_EAC_RUNTIME="$RT" TITANIA_LOG="$T/log" -- anticheat.exe load "$DLL" bridge)
+ck "the notice is not repeated in that prefix" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && ! grep -q "bridging is active" "$T/err" "$T/log"'
+out=$(run "$H" TITANIA_PREFIX="$T/prefix-log" TITANIA_LOG="$T/log" PROTON_EAC_RUNTIME="$RT" -- anticheat.exe load "$DLL" bridge)
+ck "the notice in a new prefix: on stderr and in TITANIA_LOG" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && grep -q "bridging is active" "$T/err" && grep -q "bridging is active" "$T/log" && [ -f "$T/prefix-log/.titania-anticheat-notice" ]'
+for v in TITANIA_ANTICHEAT=yes TITANIA_EAC=yes TITANIA_EAC= TITANIA_EAC=1 TITANIA_ANTICHEAT=1; do
+    out=$(run "$H" $v PROTON_EAC_RUNTIME="$RT" -- anticheat.exe load "$DLL" bridge)
+    ck "$v: Easy Anti-Cheat on (only 0 and 1 count)" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+done
 # 1c. review 88 L2: the old bare TITANIA_SPAWN_FD=<fd> form on a descriptor that is not a CreateProcess page: said in
 # one line, the program starts on its own and descriptor 3 stays open (eos-game checks it; exit 42)
 echo data >"$T/fd3"
@@ -64,13 +78,17 @@ f=os.memfd_create("titania-spawn", 0); os.write(f, b"\0"*4096); os.dup2(f, 3); o
 os.execv(sys.argv[1], sys.argv[1:])' "$R" anticheat.exe eos-game 0 2>"$T/err"; echo "rc=$?")
     ck "bare TITANIA_SPAWN_FD on a titania-spawn memfd is taken as the page" 'printf "%s" "$out" | grep -q "rc=42" && ! grep -q "TITANIA_SPAWN_FD" "$T/err"'
 fi
-# 1b. wine_get_version (DECISION 19): absent when off, "10.0 (Titania)" when on, never in an export directory
-for v in "" TITANIA_ANTICHEAT=0 TITANIA_ANTICHEAT=yes; do
+# 1b. wine_get_version (DECISIONS 19, 33): only in EOS Easy Anti-Cheat's bootstrapper (section 9) and the processes it
+#     starts (EAC_LAUNCHERDIR), "10.0 (Titania)", never in an export directory; every other program: absent, whatever
+#     the switches say
+for v in "" TITANIA_ANTICHEAT=1 TITANIA_EAC=1 TITANIA_EAC=0 "TITANIA_EAC=0 EAC_LAUNCHERDIR=/nowhere"; do
     out=$(run "$EMPTY" $v -- anticheat.exe winever 0)
     ck "wine_get_version absent with \"$v\"" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
 done
-out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 -- anticheat.exe winever 1)
-ck "wine_get_version with TITANIA_ANTICHEAT=1 (ntdll only, not listed)" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+for v in "" TITANIA_ANTICHEAT=1; do
+    out=$(run "$EMPTY" $v EAC_LAUNCHERDIR=/nowhere -- anticheat.exe winever 1)
+    ck "wine_get_version in a process EOS Easy Anti-Cheat started (\"$v\"; ntdll only, not listed)" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+done
 # 2. on, runtime from PROTON_EAC_RUNTIME: the bridge, its Linux half beside it, the game's Linux library through it
 out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 PROTON_EAC_RUNTIME="$RT/" -- anticheat.exe load "$DLL" bridge)
 ck "bridge from PROTON_EAC_RUNTIME" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && grep -q "is served by the Proton EasyAntiCheat Runtime" "$T/err"'
@@ -139,10 +157,20 @@ for boot in start_protected_game.exe eos_by_resource.exe; do
 done
 out=$(run "$H" TITANIA_ANTICHEAT=1 -- anticheat.exe eos-parent "\"$(w "$T/game/start_protected_game.exe")\" eos-boot 1 0" "$(w "$T/elsewhere")")
 ck "EOS bootstrapper: a directory the caller names stays (review 88 L3)" '[ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
-out=$(run "$H" -- anticheat.exe eos-parent "\"$(w "$T/game/start_protected_game.exe")\" eos-boot 0 0" -)
-ck "EOS bootstrapper with the switch off: an ordinary program" '[ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
+out=$(run "$H" TITANIA_EAC=0 -- anticheat.exe eos-parent "\"$(w "$T/game/start_protected_game.exe")\" eos-boot 0 0" -)
+ck "EOS bootstrapper with TITANIA_EAC=0: an ordinary program" '[ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
 out=$(run "$H" TITANIA_ANTICHEAT=1 -- anticheat.exe eos-parent "\"$(w "$T/game/anticheat_other.exe")\" eos-boot 0 0" -)
 ck "another program is not the bootstrapper" '[ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
+# on by default: the bootstrapper by its version resource with no variable set; only BattlEye on: an ordinary program
+out=$(run "$H" -- anticheat.exe eos-parent "\"$(w "$T/game/eos_by_resource.exe")\" eos-boot 1 1" -)
+ck "EOS bootstrapper with no variable set" '[ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
+out=$(run "$H" TITANIA_EAC=0 TITANIA_BATTLEYE=1 -- anticheat.exe eos-parent "\"$(w "$T/game/eos_by_resource.exe")\" eos-boot 0 0" -)
+ck "EOS bootstrapper with only BattlEye on: an ordinary program" '[ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
+# a bootstrapper by version resource without the "EasyAntiCheat" directory beside it (all its real ones have it) is
+# not looked at: an ordinary program pays one stat(), not a read of its resources
+mkdir -p "$T/game-nodir"; cp "$FIX/anticheat_eos.exe" "$T/game-nodir/eos_by_resource.exe"
+out=$(run "$H" -- anticheat.exe eos-parent "\"$(w "$T/game-nodir/eos_by_resource.exe")\" eos-boot 0 0" -)
+ck "a bootstrapper image without the EasyAntiCheat directory: an ordinary program" '[ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
 # 10. BattlEye: the runtime's beclient bridge (laid out like Steam app 1161040: v1/lib64/wine/beclient_x64.dll and
 #     .so, the Linux client at the top) is preferred whenever the runtime is there (Proton's beclient=b,n); its Linux
 #     half finds the client through PROTON_BATTLEYE_RUNTIME, which Titania sets when it found the runtime in Steam
@@ -152,8 +180,12 @@ BR=$T/be-runtime; beruntime "$BR"
 HB=$T/home-be; mkdir -p "$HB/.local/share/Steam/steamapps/common"
 printf '"AppState"\n{\n\t"appid"\t\t"1161040"\n\t"StateFlags"\t\t"4"\n\t"installdir"\t\t"Proton BattlEye Runtime"\n}\n' >"$HB/.local/share/Steam/steamapps/appmanifest_1161040.acf"
 beruntime "$HB/.local/share/Steam/steamapps/common/Proton BattlEye Runtime"
-out=$(run "$HB" PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe load "$BEDLL" native)
-ck "BattlEye: off without the switch" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && ! grep -q "is served by" "$T/err"'
+for v in "" TITANIA_EAC=1 TITANIA_BATTLEYE=0 "TITANIA_ANTICHEAT=1 TITANIA_BATTLEYE=0" TITANIA_BATTLEYE=yes; do
+    out=$(run "$HB" $v PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe load "$BEDLL" native)
+    ck "BattlEye: off with \"$v\"" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && ! grep -q "is served by" "$T/err"'
+done
+out=$(run "$EMPTY" TITANIA_BATTLEYE=1 PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe load "$BEDLL" bridge)
+ck "BattlEye: TITANIA_BATTLEYE=1 turns it on" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && grep -q "is served by the Proton BattlEye Runtime" "$T/err"'
 out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe load "$BEDLL" bridge)
 ck "BattlEye: the bridge of PROTON_BATTLEYE_RUNTIME" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && grep -q "is served by the Proton BattlEye Runtime" "$T/err"'
 out=$(run "$HB" TITANIA_ANTICHEAT=1 -- anticheat.exe load "$BEDLL" bridge)
@@ -185,7 +217,7 @@ ck "top-level launcher: --debug survives the redirect" 'printf "%s" "$out" | gre
 out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 PROTON_BATTLEYE_RUNTIME="$BR" TT_BE_RELAUNCH=1 -- anticheat.exe launch-rc 33 "$LCMD")
 ck "a game restarting through its launcher gets belauncher again" '[ "$(printf "%s" "$out" | grep -c "BE GAME via belauncher")" -eq 2 ] && ! printf "%s" "$out" | grep -q "FAIL"'
 out=$(run "$EMPTY" PROTON_BATTLEYE_RUNTIME="$BR" -- "$T/game/be_launcher.exe" be-game one "two words")
-ck "... and untouched without the switch" 'printf "%s" "$out" | grep -q "BE GAME direct be_launcher.exe"'
+ck "... and untouched without TITANIA_BATTLEYE (Easy Anti-Cheat on by default)" 'printf "%s" "$out" | grep -q "BE GAME direct be_launcher.exe"'
 out=$(run "$EMPTY" PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe launch "$LCMD")
 ck "BattlEye launcher: untouched without the switch" 'printf "%s" "$out" | grep -q "BE GAME direct be_launcher.exe" && printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
 out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 -- anticheat.exe launch "$LCMD")
@@ -220,8 +252,10 @@ for what in fifo link; do   # review 102 F4: a FIFO or a hard link under the rec
     out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere -- anticheat.exe eacpid-plant $what)
     ck "EOS game: a $what under the record's name is replaced, nothing hangs, nothing else is written" '! printf "%s" "$out" | grep -q FAIL && [ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
 done
-out=$(run "$EMPTY" EAC_LAUNCHERDIR=/nowhere -- anticheat.exe eacpid 0)
-ck "EOS game: no pid record without the switch" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+out=$(run "$EMPTY" EAC_LAUNCHERDIR=/nowhere -- anticheat.exe eacpid 1); f=$(printf "%s" "$out" | sed -n 's/^EACPID //p')
+ck "EOS game: the pid record with no variable set" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && [ -n "$f" ] && [ ! -e "$f" ]'
+out=$(run "$EMPTY" TITANIA_EAC=0 EAC_LAUNCHERDIR=/nowhere -- anticheat.exe eacpid 0)
+ck "EOS game: no pid record with TITANIA_EAC=0" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
 out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 -- anticheat.exe eacpid 0)
 ck "no pid record for a program the bootstrapper did not start" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
 
@@ -252,10 +286,14 @@ out=$(cd "$T/game" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 "$R" "$BOOT" cmdline a 2
 if [ "$WARCH" = x86_64 ]; then
     ck "EOS bootstrapper with the switch: runs as wine64-preloader, same program and arguments" 'printf "%s" "$out" | grep -q "^SELF $(dirname "$R")/wine64-preloader$" && printf "%s" "$out" | grep -q "^ARGC 1$" && printf "%s" "$out" | grep -qi "^MODULE Z:.*start_protected_game.exe$"'
 fi
-out=$(cd "$T/game" && HOME="$EMPTY" "$R" "$BOOT" cmdline 2>"$T/err" | tr -d '\r')
-ck "EOS bootstrapper without the switch: the runtime's own name" 'printf "%s" "$out" | grep -q "^SELF $R$"'
-out=$(cd "$B/tests" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 "$R" anticheat.exe cmdline 2>"$T/err" | tr -d '\r')
-ck "another program with the switch: the runtime's own name" 'printf "%s" "$out" | grep -q "^SELF $R$"'
+out=$(cd "$T/game" && HOME="$EMPTY" "$R" "$BOOT" cmdline a 2>"$T/err" | tr -d '\r')
+if [ "$WARCH" = x86_64 ]; then
+    ck "EOS bootstrapper with no variable set: runs as wine64-preloader" 'printf "%s" "$out" | grep -q "^SELF $(dirname "$R")/wine64-preloader$" && printf "%s" "$out" | grep -q "^ARGC 1$"'
+fi
+out=$(cd "$T/game" && HOME="$EMPTY" TITANIA_EAC=0 "$R" "$BOOT" cmdline 2>"$T/err" | tr -d '\r')
+ck "EOS bootstrapper with TITANIA_EAC=0: the runtime's own name" 'printf "%s" "$out" | grep -q "^SELF $R$"'
+out=$(cd "$B/tests" && HOME="$EMPTY" "$R" anticheat.exe cmdline 2>"$T/err" | tr -d '\r')
+ck "another program (Easy Anti-Cheat on by default): the runtime's own name" 'printf "%s" "$out" | grep -q "^SELF $R$"'
 RD=$T/rt; mkdir -p "$RD"; cp "$R" "$RD/titania"; cp "$(dirname "$R")/ntdll.so" "$RD/"
 out=$(cd "$T/game" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 "$RD/titania" "$BOOT" cmdline 2>"$T/err" | tr -d '\r')
 if [ "$WARCH" = x86_64 ]; then

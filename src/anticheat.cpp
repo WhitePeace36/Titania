@@ -1,6 +1,8 @@
 /*
  * Anti-cheat runtimes: Easy Anti-Cheat and BattlEye through the official Proton runtimes.
- * EXPERIMENTAL and off unless TITANIA_ANTICHEAT=1 is set.
+ * EXPERIMENTAL. Easy Anti-Cheat (both variants) is on unless TITANIA_EAC=0, BattlEye off unless TITANIA_BATTLEYE=1;
+ * TITANIA_ANTICHEAT=0|1 sets both (ac_switches). A program without anti-cheat sees no difference: nothing
+ * below runs for it except one stat() per program start (tt_anticheat_launcher).
  *
  * How the vendors designed it for Linux (Steamworks "Proton" documentation; Valve's Wine,
  * dlls/ntdll/unix/loadorder.c and loader.c):
@@ -35,8 +37,8 @@
  *             system calls of its own, not CreateProcess: see tt_anticheat_launcher's caller in spawn.cpp.
  *
  * What this file does not do, on purpose: Titania does not present itself as Wine or Proton (no Wine registry
- * keys or files; ntdll resolves wine_get_version, "10.0 (Titania)", only with the switch on, for EOS Easy
- * Anti-Cheat: loader.cpp, maintainer decision 19), does not modify, hook or inspect anti-cheat
+ * keys or files; ntdll resolves wine_get_version, "10.0 (Titania)", only in EOS Easy Anti-Cheat's bootstrapper and
+ * the processes it starts: tt_anticheat_eos_process, loader.cpp, maintainer decisions 19 and 33), does not modify, hook or inspect anti-cheat
  * code, and does not decide for the developer: without the developer's opt-in nothing is redirected.
  * Whether the anti-cheat services accept a runtime that is not Proton is their decision; online use is
  * at the user's own risk (docs/ANTICHEAT.md).
@@ -46,10 +48,12 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <errno.h>
 #include <string>
 #include <vector>
 
 bool tt_pe_version_string(const char *unix_path, const char16_t *key, std::string &out);   /* version.cpp */
+#define TT_ANTICHEAT_DOC "https://github.com/WhitePeace36/Titania/blob/main/docs/ANTICHEAT.md"
 
 namespace {
 
@@ -229,12 +233,50 @@ void once(bool &flag, const char *fmt, const char *a, const char *b)
 
 } // namespace
 
-/* TITANIA_ANTICHEAT=1: the switch for everything in this file */
-bool tt_anticheat_enabled(void)
+/* The switches (maintainer decision 33), read once: TITANIA_EAC for both Easy Anti-Cheat variants (default on),
+ * TITANIA_BATTLEYE (default off); TITANIA_ANTICHEAT sets both, the variable of one anti-cheat wins over it. Only the
+ * values "0" and "1" count; any other value is ignored (the default applies). */
+namespace {
+enum { SW_READ = 1, SW_EAC = 2, SW_BE = 4 };
+int switches;   /* benign race: the same value every time */
+int switch_value(const char *name)
 {
-    static int state;   /* benign race: the same value every time */
-    if (!state) { const char *v = getenv("TITANIA_ANTICHEAT"); state = v && !strcmp(v, "1") ? 1 : -1; }
-    return state > 0;
+    const char *v = getenv(name);
+    return v && (v[0] == '0' || v[0] == '1') && !v[1] ? v[0] - '0' : -1;
+}
+int ac_switches(void)
+{
+    int s = __atomic_load_n(&switches, __ATOMIC_RELAXED);
+    if (s) return s;
+    int all = switch_value("TITANIA_ANTICHEAT"), eac = switch_value("TITANIA_EAC"), be = switch_value("TITANIA_BATTLEYE");
+    if (eac < 0) eac = all < 0 ? 1 : all;
+    if (be < 0) be = all < 0 ? 0 : all;
+    s = SW_READ | (eac ? SW_EAC : 0) | (be ? SW_BE : 0);
+    __atomic_store_n(&switches, s, __ATOMIC_RELAXED);
+    return s;
+}
+} // namespace
+bool tt_eac_enabled(void) { return ac_switches() & SW_EAC; }
+bool tt_battleye_enabled(void) { return ac_switches() & SW_BE; }
+bool tt_anticheat_enabled(void) { return ac_switches() & (SW_EAC | SW_BE); }   /* either of them */
+
+/* The first time anti-cheat bridging is active in a prefix the user is told once, on stderr and in TITANIA_LOG
+ * (PROTON_LOG=1 in the Steam tool); a file in the prefix records that it was said. A prefix that cannot take the file
+ * (read-only) gets the line every time rather than never. */
+static void anticheat_notice(const char *what)
+{
+    static int said;
+    if (__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED) || !tt_prefix) return;
+    std::string flag = std::string(tt_prefix) + "/.titania-anticheat-notice";
+    int fd = open(flag.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0644);
+    if (fd < 0 && errno == EEXIST) return;
+    char msg[640];
+    int n = snprintf(msg, sizeof msg, "anticheat: %s bridging is active in this prefix (TITANIA_EAC=0 / TITANIA_BATTLEYE=0 turn it off). "
+                     "Titania is not Proton: whether the game's anti-cheat accepts it is the vendor's decision, and online play is "
+                     "at your own risk (a kick or ban is possible). Details: " TT_ANTICHEAT_DOC " (said once per prefix)\n", what);
+    if (fd >= 0) { if (n > 0 && write(fd, msg, (size_t)n) < 0) { /* the file's existence is the record */ } close(fd); }
+    fprintf(stderr, "titania: %s", msg);
+    if (getenv("TITANIA_LOG")) tt_log("%s", msg);
 }
 
 /* loader.cpp (loader lock held): the bridge to load in place of an anti-cheat client DLL.
@@ -245,7 +287,7 @@ bool tt_anticheat_bridge(const char *lname, const char *found, char *out, size_t
     bool eac = !strcmp(lname, "easyanticheat_x64") || !strcmp(lname, "easyanticheat_x86") || !strcmp(lname, "easyanticheat");
     bool be = !eac && (!strcmp(lname, "beclient") || !strcmp(lname, "beclient_x64"));
     if (!eac && !be) return false;
-    if (!tt_anticheat_enabled()) return false;   /* off: nothing is looked at */
+    if (eac ? !tt_eac_enabled() : !tt_battleye_enabled()) return false;   /* off: nothing is looked at */
     static bool hint_runtime[AC_COUNT];
     std::string bridge;
     if (!found) return false;   /* a bridge stands in for a DLL the game has, never for a missing one */
@@ -260,8 +302,10 @@ bool tt_anticheat_bridge(const char *lname, const char *found, char *out, size_t
     int kind = eac ? AC_EAC : AC_BATTLEYE;
     const std::string &root = runtime_root(kind);
     if (root.empty()) {
-        if (eac) once(hint_runtime[kind], "anticheat: %s not found: install it with Steam (app %s) or set its directory in the runtime's environment variable\n",
-                      descs[kind].what, descs[kind].appid);
+        /* Steam installs a runtime with a game whose store data lists it (appinfo "additional_dependencies"), which a
+         * user may have removed, or not for every compatibility tool: name it (docs/ANTICHEAT.md, "The runtimes") */
+        once(hint_runtime[kind], "anticheat: %s not found: install it with Steam (Library, Tools; or steam://install/%s) or set "
+             "its directory in the runtime's environment variable\n", descs[kind].what, descs[kind].appid);
         return false;
     }
     if (!bridge_in(root, kind, std::string(lname) + ".dll", bridge)) return false;
@@ -278,6 +322,7 @@ bool tt_anticheat_bridge(const char *lname, const char *found, char *out, size_t
         pthread_mutex_unlock(&tt_unix_env_lock);
     }
     tt_log("anticheat: %s.dll is served by the %s (%s)\n", lname, descs[kind].what, bridge.c_str());
+    anticheat_notice(eac ? "Easy Anti-Cheat" : "BattlEye");
     return true;
 }
 
@@ -290,27 +335,50 @@ bool tt_anticheat_is_bridge(const char *unix_path)
     return false;
 }
 
-/* spawn.cpp: what kind of anti-cheat launcher a program about to be started is.
- * 0 none (or the switch is off), 1 the legacy EAC launcher, 2 the EOS bootstrapper, 3 a BattlEye launcher
- * (only when a BattlEye runtime is installed: without one the game's own launcher runs, as it always did) */
+/* spawn.cpp, process.cpp: what kind of anti-cheat launcher a program about to be started is.
+ * 0 none (or its switch is off), 1 the legacy EAC launcher, 2 the EOS bootstrapper, 3 a BattlEye launcher
+ * (only when a BattlEye runtime is installed: without one the game's own launcher runs, as it always did).
+ * Every program start asks, so with only Easy Anti-Cheat on the answer for an ordinary program costs one stat():
+ * Easy Anti-Cheat's launchers sit in the game's directory next to the "EasyAntiCheat" directory they read their
+ * Settings.json and the service installer from; only then is the version resource read. */
 int tt_anticheat_launcher(const char *unix_exe)
 {
-    if (!tt_anticheat_enabled() || !unix_exe) return 0;
+    bool eac = tt_eac_enabled(), be = tt_battleye_enabled();
+    if ((!eac && !be) || !unix_exe) return 0;
     const char *base = strrchr(unix_exe, '/');
     base = base ? base + 1 : unix_exe;
-    if (!strcasecmp(base, "start_protected_game.exe")) return 2;
+    if (eac && !strcasecmp(base, "start_protected_game.exe")) return 2;
+    if (!be) {
+        std::string dir(unix_exe, (size_t)(base - unix_exe));
+        if (!is_dir((dir.empty() ? std::string("./") : dir) + "EasyAntiCheat")) return 0;
+    }
     std::string name;
     if (!tt_pe_version_string(unix_exe, product_name, name)) return 0;
-    if (name == "Easy Anti-Cheat Bootstrapper (EOS)") return 2;
-    if (name == "EasyAntiCheat Launcher") return 1;
-    if (name == "BattlEye Launcher") {
+    if (eac && name == "Easy Anti-Cheat Bootstrapper (EOS)") return 2;
+    if (eac && name == "EasyAntiCheat Launcher") return 1;
+    if (be && name == "BattlEye Launcher") {
         tt::ScopedLock l(tt_loader_lock);   /* the runtime cache is the loader's */
         return runtime_root(AC_BATTLEYE).empty() ? 0 : 3;
     }
     return 0;
 }
 
-/* ---- Easy Anti-Cheat for EOS: the game process's record of its Windows process id
+/* ---- Easy Anti-Cheat for EOS: which processes are its, and the game process's record of its Windows process id
+ * The EOS pieces (ntdll's wine_get_version, the reserved page, the run as wine64-preloader, the pid record) are for the
+ * bootstrapper and the processes it starts (EAC_LAUNCHERDIR in their environment) only; every other program keeps
+ * "Titania is not Wine" (maintainer decisions 19, 33). process.cpp names the program's kind once, before anything is
+ * set up for it. */
+static int main_launcher;   /* tt_anticheat_launcher of this process's program */
+void tt_anticheat_main_program(int kind) { main_launcher = kind; }
+int tt_anticheat_main_launcher(void) { return main_launcher; }
+bool tt_anticheat_eos_process(void)
+{
+    static int state;   /* benign race: the same value every time */
+    if (!state) state = tt_eac_enabled() && (main_launcher == 2 || getenv("EAC_LAUNCHERDIR")) ? 1 : -1;
+    return state > 0;
+}
+
+/* The record of the Windows process id
  * The EOS bootstrapper's Linux module starts the game with fork + execve and EAC_LAUNCHERDIR in its environment; it
  * then knows the game by its Linux pid only and asks the game for its Windows pid through a file that Proton's ntdll
  * writes at process start: /tmp/eac_wine_pid_<Linux pid, %X>, holding the Windows pid as a 4-byte DWORD, removed
@@ -321,7 +389,8 @@ int tt_anticheat_launcher(const char *unix_exe)
 static char eac_pid_file[40];
 void tt_anticheat_process_start(void)
 {
-    if (!tt_anticheat_enabled() || !getenv("EAC_LAUNCHERDIR")) return;
+    if (tt_anticheat_eos_process()) anticheat_notice("Easy Anti-Cheat (EOS)");
+    if (!tt_eac_enabled() || !getenv("EAC_LAUNCHERDIR")) return;
     char path[sizeof eac_pid_file];
     snprintf(path, sizeof path, "/tmp/eac_wine_pid_%X", (unsigned)getpid());
     /* /tmp is shared: whatever is there under this name (a stale record of a reused pid, or something planted: a

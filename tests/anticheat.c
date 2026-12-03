@@ -106,8 +106,11 @@ static int run(char *cmdline, const char *dir)
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
     return (int)code;
 }
+static void cmd_winever(int on);
 static void cmd_eos_boot(int on, int own_dir)
 {
+    /* ntdll's wine_get_version: in the bootstrapper with Easy Anti-Cheat on, nowhere else (DECISIONS 19, 33) */
+    cmd_winever(on);
     char exe[MAX_PATH], cwd[MAX_PATH];
     GetModuleFileNameA(NULL, exe, MAX_PATH);
     *strrchr(exe, '\\') = 0;
@@ -177,7 +180,8 @@ static void cmd_eos_boot(int on, int own_dir)
     if (status != 42 << 8) printf("  the game process ended with wait status %#x\n", status);
 }
 
-/* wine_get_version (DECISION 19): ntdll resolves it only with TITANIA_ANTICHEAT=1, the string says "Titania", and
+/* wine_get_version (DECISIONS 19, 33): ntdll resolves it only in EOS Easy Anti-Cheat's bootstrapper and the processes
+ * it starts (EAC_LAUNCHERDIR), with TITANIA_EAC on (the default); the string says "Titania", and
  * no export directory lists it (programs that scan the table for Wine names must not see it) */
 static int listed(HMODULE m, const char *name)
 {

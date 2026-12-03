@@ -588,7 +588,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
         if (!x || stat(x, &st) || !S_ISDIR(st.st_mode)) { free(x); tt_set_last_error(267 /* ERROR_DIRECTORY */); return FALSE; }
         cwd = x; free(x);
     }
-    /* Easy Anti-Cheat's EOS bootstrapper (start_protected_game.exe; only with TITANIA_ANTICHEAT=1, src/anticheat.cpp)
+    /* Easy Anti-Cheat's EOS bootstrapper (start_protected_game.exe; with TITANIA_EAC on, the default, src/anticheat.cpp)
      * starts the game with Linux system calls of its own instead of CreateProcess, from the directory it runs in
      * and with its Linux environment. So, unless the caller names a directory, it runs in its own (the game's), and the two
      * variables Ubisoft's launcher sets for the game in the Windows environment go into its Linux environment. */

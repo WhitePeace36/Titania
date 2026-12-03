@@ -3651,7 +3651,7 @@ static void *win_main_thread_early(void *p)
  * (traced under Proton 11: .../wine64-preloader .../wine64 ...). With the runtime under its own name it gives up
  * and the game never starts. So the bootstrapper's process runs as "wine64-preloader": the runtime's hard link
  * beside it (make, packaging/install.sh and the Steam tool ship it; a different file under that name is never
- * run). Only for the bootstrapper with TITANIA_ANTICHEAT=1 (tt_anticheat_launcher: 2), in the 64-bit runtime once a
+ * run). Only for the bootstrapper with TITANIA_EAC on (the default; tt_anticheat_launcher: 2), in the 64-bit runtime once a
  * 32-bit image has been handed on (review 117 L3: the 32-bit runtime has no wine64-preloader, it re-exec'd for nothing
  * and said it was missing), before anything is set up; the game it starts arrives through wine_cli_drop_loader.
  * The file checked is the file run: execveat on the descriptor (review 117 L4: no stat-then-exec race). */
@@ -3883,14 +3883,16 @@ int main(int argc, char **argv)
     /* a program is a regular file: a FIFO or device by that name blocked the first open() forever (review 88 L5) */
     { struct stat st; if (access(exe_path, R_OK) != 0 || stat(exe_path, &st) || !S_ISREG(st.st_mode)) { fprintf(stderr, "titania: cannot read %s\n", exe_path); return 2; } }
     /* a game's BattlEye launcher started directly (Steam's launch option): the builtin belauncher.exe runs in its
-     * place, as CreateProcess does it for one a program starts (src/anticheat.cpp; only with TITANIA_ANTICHEAT=1
+     * place, as CreateProcess does it for one a program starts (src/anticheat.cpp; only with TITANIA_BATTLEYE=1
      * and a BattlEye runtime). The original's path goes along as a Z: path */
     int launcher = 0;
     {
         extern int tt_anticheat_launcher(const char *unix_exe);
+        extern void tt_anticheat_main_program(int kind);
         extern void tt_builtin_programs_install(const char *prefix);
         char real[PATH_MAX];
-        launcher = tt_anticheat_launcher(exe_path);   /* 0 at once without TITANIA_ANTICHEAT=1 */
+        launcher = tt_anticheat_launcher(exe_path);   /* 0 at once with both switches off; else one stat() for most programs */
+        tt_anticheat_main_program(launcher);          /* the EOS pieces are scoped by it (anticheat.cpp) */
         if (!getenv("PROTON_ORIG_LAUNCHER_NAME") && !getenv("TITANIA_SPAWN_FD") && launcher == 3 && realpath(exe_path, real)) {
             const char *p = getenv("TITANIA_PREFIX");
             char buf[PATH_MAX], stub[PATH_MAX + 64];
