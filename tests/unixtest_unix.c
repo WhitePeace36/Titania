@@ -1,6 +1,7 @@
 /* The Linux half of tests/unixtest_pe.c: a Wine-style unix library (built like Proton's lsteamclient.so:
  * DT_NEEDED ntdll.so, __wine_unix_call_funcs, Linux calling convention) that uses the host functions. */
 #include <pthread.h>
+#include <stdio.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
@@ -9,6 +10,7 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <time.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 typedef int NTSTATUS;
@@ -156,5 +158,101 @@ static NTSTATUS jit_int80(void *args)
 #endif
     return 0;
 }
+/* The same handler on the library's own system call, leaving by setcontext (1), by swapcontext to another context
+ * that swaps back, after which the handler returns and the read goes on (2: the selector was reset under a call
+ * still in flight, either form, x86-64's int 0x80 too), and by swapcontext for good (3) (bug: the selector stayed at
+ * ALLOW after 1 and 3). */
+struct ctx_params { int mode, ok; char *buf; };   /* mode 1 setcontext, 2 and 3 swapcontext and back (3: int 0x80, buf
+                                                   * below 4 GiB), 4 swapcontext, 5 setcontext onto a stack above
+                                                   * the thread's (mapped by 6) and back by setcontext */
+static ucontext_t ctx_env, ctx_h, ctx_other;
+static volatile int ctx_mode, ctx_back;
+static char ctx_stack[65536] __attribute__((aligned(16)));
+static void ctx_other_fn(void) { swapcontext(&ctx_other, &ctx_h); }
+static volatile int ctx_went;
+static void *ctx_high;
+static void ctx_high_fn(void) { setcontext(&ctx_h); }
+static void ctx_handler(int sig)
+{
+    (void)sig;
+    if (ctx_mode == 1) setcontext(&ctx_env);
+    if (ctx_mode == 3) { static ucontext_t dead; swapcontext(&dead, &ctx_env); }
+    if (ctx_mode == 5) {   /* (review 185 M1: the window's slot was given up, and its call went on at a wild address) */
+        ctx_went = 0;
+        getcontext(&ctx_h);
+        if (!ctx_went) { ctx_went = 1; setcontext(&ctx_other); }
+        char c = 'y';
+        ssize_t w = write(jmp_fds[1], &c, 1); (void)w;
+        return;
+    }
+    swapcontext(&ctx_h, &ctx_other);
+    char c = 'y';
+    ssize_t w = write(jmp_fds[1], &c, 1); (void)w;
+}
+static long raw_read80(int fd, void *buf, size_t n)
+{
+#ifdef __x86_64__
+    long r;
+    __asm__ volatile("int $0x80" : "=a"(r) : "a"(3L /* i386 read */), "b"(fd), "c"(buf), "d"(n) : "memory");
+    return r;
+#else
+    return raw_read(fd, buf, n);
+#endif
+}
+static NTSTATUS ctx_call(void *args)
+{
+    struct ctx_params *p = args;
+    if (p->mode == 6) {
+        /* the first gap above the program's address space (its thread stacks are at its top; mmap(NULL) lands below) */
+        ctx_high = NULL;
+        FILE *f = fopen("/proc/self/maps", "r");
+        char l[512];
+        unsigned long prev = 0;
+        while (f && !ctx_high && fgets(l, sizeof l, f)) {
+            char *e;
+            unsigned long lo = strtoul(l, &e, 16), hi = strtoul(e + 1, NULL, 16);
+            if (prev >= 0x80000000000ul && lo - prev >= 0x20000) {
+                void *r = mmap((void *)(prev + 0x10000), 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+                if (r != MAP_FAILED) ctx_high = r;
+            }
+            prev = hi;
+        }
+        if (f) fclose(f);
+        p->ok = ctx_high != NULL;
+        return 0;
+    }
+    struct sigaction sa, old;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = ctx_handler; sa.sa_flags = SA_RESTART; sigemptyset(&sa.sa_mask);
+    char *buf = p->buf;
+    if (pipe(jmp_fds) || sigaction(SIGUSR2, &sa, &old)) return 1;
+    static pthread_t self;
+    self = pthread_self();
+    pthread_t k;
+    int m = p->mode;
+    p->ok = 0;
+    ctx_mode = m == 4 ? 3 : m == 3 ? 2 : m;   /* (5: 5) */
+    ctx_back = 0;
+    void *high = NULL;   /* mode 5: a stack above this one, mapped (6) before the thread's (top-down) */
+    if (m == 5) {
+        if (!ctx_high || (uintptr_t)ctx_high < (uintptr_t)&k) return 2;
+        high = ctx_high;
+    }
+    getcontext(&ctx_other);
+    ctx_other.uc_stack.ss_sp = high ? high : ctx_stack; ctx_other.uc_stack.ss_size = high ? 65536 : sizeof ctx_stack; ctx_other.uc_link = NULL;
+    makecontext(&ctx_other, m == 5 ? ctx_high_fn : ctx_other_fn, 0);
+    pthread_create(&k, NULL, kicker, &self);
+    getcontext(&ctx_env);
+    if (!ctx_back) {
+        ctx_back = 1;
+        long r = m == 3 ? raw_read80(jmp_fds[0], buf, 1) : raw_read(jmp_fds[0], buf, 1);
+        p->ok = (m == 2 || m == 3 || m == 5) && r == 1 && buf[0] == 'y';
+    } else p->ok = m == 1 || m == 4;
+    pthread_join(k, NULL);
+    sigaction(SIGUSR2, &old, NULL);
+    close(jmp_fds[0]); close(jmp_fds[1]);
+    if (high) { munmap(high, 65536); ctx_high = NULL; }
+    return 0;
+}
 typedef NTSTATUS (*unixlib_entry_t)(void *);
-const unixlib_entry_t __wine_unix_call_funcs[] = { add, host, thread_call, jmp_call, jit_int80 };
+const unixlib_entry_t __wine_unix_call_funcs[] = { add, host, thread_call, jmp_call, jit_int80, ctx_call };

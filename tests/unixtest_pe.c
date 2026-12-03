@@ -46,6 +46,24 @@ static LONG CALLBACK av_skip(EXCEPTION_POINTERS *ep)
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 #endif
+#ifdef _WIN64
+/* one way out of the library's system call (unixtest_unix.c ctx_call), then the program's own system call */
+struct ctx_run { dispatcher_t dispatch; UINT64 handle; unsigned char *code; char *low; LONG (WINAPI *region)(int, DWORD); int m; };
+static DWORD WINAPI ctx_path(void *arg)
+{
+    struct ctx_run *c = arg;
+    int m = c->m;
+    LONG depth = c->region && c->region(2, 0) >= 0 ? c->region(43, 0) : -1;   /* (mode 4 leaves one) */
+    struct { int mode, ok; char *buf; } cp = { m, 0, c->low };
+    NTSTATUS d = c->dispatch(c->handle, 5, &cp);
+    if (d != 0 || cp.ok != 1) printf("context path %d: dispatch %#lx ok %d\n", m, (unsigned long)d, cp.ok);
+    CHECK(d == 0 && cp.ok == 1);
+    NTSTATUS r = ((NTSTATUS (WINAPI *)(void))c->code)();
+    if (r != 0 && r != 0x40000024) { printf("context path %d: the program's system call returned %#lx\n", m, (unsigned long)r); CHECK(0); }
+    if (depth >= 0 && m != 4) CHECK(c->region(43, 0) == depth);
+    return 0;
+}
+#endif
 __declspec(dllexport) int run_unix_tests(void)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -132,6 +150,30 @@ __declspec(dllexport) int run_unix_tests(void)
         }
         LONG (WINAPI *region)(int, DWORD) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
         if (region && region(2, 0) >= 0) CHECK(region(43, 0) == 0);   /* no resume slot left behind */
+        /* the handler leaves by setcontext, swaps out and back (either form of the call), swaps out for good: the
+         * program's next system call is still the runtime's (bug: after setcontext and swapcontext it ran as Linux's
+         * msgsnd); setcontext gives the slot up, the swap out for good leaks it (the frames it left may come back); a
+         * setcontext onto a stack above the thread's and back keeps it (review 185 M1: given up, then a wild jump) */
+        code = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (code) {
+            memcpy(code, yield, sizeof yield);
+            char *low = NULL;   /* the int 0x80 form's buffer: below 4 GiB */
+            for (ULONG_PTR a = 0x10000000; !low && a < 0xF0000000; a += 0x1000000) low = VirtualAlloc((void *)a, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            CHECK(low != NULL);
+            for (int m = 1; m <= 5; m++) {
+                struct ctx_run cr = { dispatch, handle, code, low, region, m };
+                if (m < 5) ctx_path(&cr);
+                else {   /* on a thread made after the stack above it (6) */
+                    struct { int mode, ok; char *buf; } hp = { 6, 0, NULL };
+                    CHECK(dispatch(handle, 5, &hp) == 0 && hp.ok == 1);
+                    HANDLE t = CreateThread(NULL, 0, ctx_path, &cr, 0, NULL);
+                    CHECK(t && WaitForSingleObject(t, 30000) == WAIT_OBJECT_0);
+                    if (t) CloseHandle(t);
+                }
+            }
+            if (low) VirtualFree(low, 0, MEM_RELEASE);
+            VirtualFree(code, 0, MEM_RELEASE);
+        }
     }
 #endif
 

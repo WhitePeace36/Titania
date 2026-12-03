@@ -310,6 +310,40 @@ static void test_int80(void)
     CHECKX(int80_code, (LONG)0xC0000005);
     CHECK(int80_at_ok && r == 0x12345);
 }
+/* review 185 M2: program code that jumps to the runtime's own system call instruction (the host entry's) with its own
+ * registers gets an execute access violation there (bug: Linux's getpid ran with the selector at ALLOW, then the entry
+ * gave up a slot it did not hold and went on at a wild address) */
+static volatile LONG stray_code, stray_info_ok;
+static ULONG_PTR stray_at;
+static LONG CALLBACK stray_veh(EXCEPTION_POINTERS *ep)
+{
+    if ((ULONG_PTR)ep->ExceptionRecord->ExceptionAddress != stray_at) return EXCEPTION_CONTINUE_SEARCH;
+    stray_code = (LONG)ep->ExceptionRecord->ExceptionCode;
+    stray_info_ok = ep->ExceptionRecord->NumberParameters == 2 && ep->ExceptionRecord->ExceptionInformation[0] == 8
+                    && ep->ExceptionRecord->ExceptionInformation[1] == stray_at;
+    ep->ContextRecord->Rip = *(DWORD64 *)ep->ContextRecord->Rsp;   /* back to the caller */
+    ep->ContextRecord->Rsp += 8;
+    ep->ContextRecord->Rax = 0x777;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static void test_stray(void)
+{
+    if (!region || region(2, 0) < 0) return;
+    stray_at = (ULONG_PTR)(DWORD)region(44, 0) | (ULONG_PTR)(DWORD)region(44, 1) << 32;
+    if (!stray_at) { printf("(no dispatch: stray entry skipped)\n"); return; }
+    unsigned char b[] = { 0x49, 0xBB, 0, 0, 0, 0, 0, 0, 0, 0, 0xB8, 39, 0, 0, 0, 0x41, 0xFF, 0xD3, 0xC3 };   /* mov r11, at; mov eax, 39 (Linux getpid); call r11; ret */
+    memcpy(b + 2, &stray_at, 8);
+    unsigned char *f = emit(64 * 950, b, sizeof b);
+    void *h = AddVectoredExceptionHandler(1, stray_veh);
+    ULONG_PTR r = ((ULONG_PTR (*)(void))f)();
+    RemoveVectoredExceptionHandler(h);
+    CHECKX(stray_code, (LONG)0xC0000005);
+    CHECK(stray_info_ok);
+    CHECKX(r, 0x777);
+    CHECKX(region(43, 0), 0);   /* no slot taken or given up */
+    NTSTATUS y = ((f0)raw_stub(20, N_YIELD))();   /* the program's own system call is still a Windows one */
+    CHECK(y == 0 || y == 0x40000024);
+}
 static void test_review(void)
 {
     printf("review\n");
@@ -421,6 +455,7 @@ int main(void)
     test_stubs();
     test_review();
     test_int80();
+    test_stray();
 #else
     test_wow64();
     test_calls("call fs:[0xC0]", raw_stub);
