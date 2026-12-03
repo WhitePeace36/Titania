@@ -1,0 +1,377 @@
+/* MSVC-ABI C++ exceptions on x64 through Titania's builtin frame handlers (src/cxx_eh64.cpp), in both
+ * formats: built by clang for x86_64-pc-windows-msvc (FH3, __CxxFrameHandler3) and rewritten to FH4
+ * (__CxxFrameHandler4, compressed FuncInfo4, per-funclet and separated ip maps, continuation addresses) by
+ * tests/fh4conv.py. The same objects link against msvcrt.dll (Titania's builtin handlers) or against
+ * Microsoft's vcruntime140/vcruntime140_1 (tests/vcredist_native.sh), so both runtimes run the same code.
+ * Each throw path is checked by its side effects: the catch reached, the value caught, which destructors
+ * ran (and in which order, how often), the thrown object's lifetime.
+ *   cxxeh64.exe           all checks, prints CXXEH64 OK
+ *   cxxeh64.exe noexcept  a throw leaving a noexcept function: terminate (prints CXXEH64 TERMINATE)
+ *   cxxeh64.exe dtorthrow a C++ exception leaving a destructor during unwinding: terminate
+ *   cxxeh64.exe sehdtorthrow     the same with an __except below the destructor's frame
+ *   cxxeh64.exe nesteddtorthrow  the same after a collided unwind inside the destructor */
+extern "C" {
+int __cdecl printf(const char *, ...);
+void __cdecl free(void *);
+void *__cdecl malloc(decltype(sizeof 0));
+const char *__cdecl strstr(const char *, const char *);
+typedef void (__cdecl *terminate_fn)(void);
+terminate_fn __cdecl set_terminate(terminate_fn);
+__declspec(dllimport) void __stdcall RaiseException(unsigned long, unsigned long, unsigned long, const unsigned long long *);
+__declspec(dllimport) void __stdcall ExitProcess(unsigned);
+__declspec(dllimport) const char *__stdcall GetCommandLineA(void);
+struct EXCEPTION_RECORD_ { unsigned long code, flags; EXCEPTION_RECORD_ *rec; void *addr; unsigned long n; decltype(sizeof 0) info[15]; };
+void **__cdecl __current_exception(void);               /* vcruntime140's; x86 msvcrt.dll has none */
+void **__cdecl __current_exception_context(void);
+int *__cdecl __processing_throw(void);   /* what std::uncaught_exceptions reads */
+#ifdef _WIN64
+void __cdecl _CxxThrowException(void *, const void *);
+#endif
+}
+extern "C" int __cdecl __std_type_info_compare(const void *, const void *);
+extern "C" const void *type_info_vftable[2] __asm__("??_7type_info@@6B@") = { 0, 0 };
+class type_info {
+public:
+    virtual ~type_info();
+    bool operator==(const type_info &o) const { return __std_type_info_compare(&data, &o.data) == 0; }
+private:
+    mutable void *data; char name[1];
+};
+namespace std { using ::type_info; }
+static int news, deletes;
+void *operator new(decltype(sizeof 0) n) { news++; return malloc(n); }
+void operator delete(void *p) { deletes++; free(p); }
+void operator delete(void *p, decltype(sizeof 0)) { deletes++; free(p); }
+extern "C" int _fltused = 0;
+#define GetExceptionCode _exception_code
+#define NOINLINE __declspec(noinline)
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+
+#include "cxxeh64.h"
+
+/* ---- catch by type, base, reference, value, pointer, ellipsis; the thrown object's lifetime ---- */
+static int thrower_dtors;
+struct Local { ~Local() { thrower_dtors++; } };
+static Derived g_derived(3);
+static Multi g_multi;
+NOINLINE void thrower(int kind)
+{
+    Local l;
+    if (kind == 1) throw 42;
+    if (kind == 2) throw Err(7);
+    if (kind == 3) throw Derived(5);
+    if (kind == 4) throw "text";
+    if (kind == 5) throw &g_multi;                     /* a pointer: Base * at an offset inside Multi */
+    if (kind == 6) throw 2.5;
+}
+static void catch_kinds()
+{
+    int v = 0;
+    thrower_dtors = 0;
+    try { thrower(1); } catch (int i) { v = i; }
+    CHECK(v == 42 && thrower_dtors == 1);
+    err_live = err_copies = 0;
+    try { thrower(2); } catch (const Err &e) { v = e.code; CHECK(err_live == 1); }
+    CHECK(v == 7 && err_copies == 0 && err_live == 0);   /* destroyed once, after the catch */
+    try { thrower(2); } catch (Err e) { v = e.code; CHECK(err_live == 2); }
+    CHECK(v == 1007 && err_copies == 1 && err_live == 0);
+    try { thrower(3); } catch (Base &b) { v = b.b; }
+    CHECK(v == 5);
+    try { thrower(3); } catch (Other &) { v = -1; } catch (const Base *) { v = -2; } catch (Derived &d) { v = d.d; }
+    CHECK(v == 10);                                       /* the first matching handler in order */
+    try { thrower(4); } catch (const char *s) { v = s[0]; }
+    CHECK(v == 't');
+    try { thrower(5); } catch (Base *b) { v = (b == static_cast<Base *>(&g_multi) && (void *)b != (void *)&g_multi) ? 1 : -1; }
+    CHECK(v == 1);                                        /* pointer adjusted to the base subobject */
+    try { thrower(6); } catch (int) { v = -1; } catch (...) { v = 99; }
+    CHECK(v == 99);
+    try { thrower(6); } catch (double d) { v = (int)(d * 2); }
+    CHECK(v == 5);
+    try { try { thrower(1); } catch (Err &) { v = -1; } } catch (int i) { v = i + 1; }
+    CHECK(v == 43);                                       /* no match inside: the outer try */
+    CHECK(thrower_dtors == 10);
+}
+
+/* ---- rethrow, a new exception from a catch, nested try in a catch, locals of the enclosing scope ---- */
+static int scope_dtors;
+struct Scope { int tag; Scope(int t) : tag(t) {} ~Scope() { scope_dtors++; } };
+NOINLINE int rethrow_it()
+{
+    Scope s(1);
+    try { thrower(1); } catch (int) { Scope in(2); throw; }
+    return 0;
+}
+NOINLINE int throw_from_catch()
+{
+    Scope s(1);
+    try { Scope t(2); thrower(1); } catch (int) { Scope c(3); thrower(2); }
+    return 0;
+}
+NOINLINE int nested_in_catch(int inner)
+{
+    Scope s(1);
+    int r = 0;
+    try { thrower(1); }
+    catch (int i) {
+        Scope c(2);
+        try { Scope d(3); thrower(inner); } catch (Err &e) { r = i + e.code; } catch (int j) { r = i * 1000 + j; }
+        r += 100;
+    }
+    return r;
+}
+static void rethrows()
+{
+    int v = 0;
+    scope_dtors = 0;
+    try { rethrow_it(); } catch (int i) { v = i; }
+    CHECK(v == 42 && scope_dtors == 2);
+    scope_dtors = 0; err_live = 0;
+    try { throw_from_catch(); } catch (int) { v = -1; } catch (Err &e) { v = e.code; CHECK(err_live == 1); }
+    CHECK(v == 7 && scope_dtors == 3 && err_live == 0);  /* s, t, c each once (the int is gone) */
+    scope_dtors = 0;
+    CHECK(nested_in_catch(2) == 149 && scope_dtors == 3);
+    scope_dtors = 0;
+    CHECK(nested_in_catch(1) == 42142 && scope_dtors == 3);
+    scope_dtors = 0;                                      /* the nested throw is not caught inside */
+    try { nested_in_catch(3); } catch (Base &b) { v = b.b; }
+    CHECK(v == 5 && scope_dtors == 3);
+    int n = 0;                                            /* many throws: no growth in catch bookkeeping */
+    for (int i = 0; i < 300; i++) { try { rethrow_it(); } catch (int) { n++; } }
+    CHECK(n == 300);
+}
+
+/* ---- partially constructed objects: members, arrays, new ---- */
+static int order[256], norder;
+struct S {
+    int i;
+    S(int v, int fail) : i(v) { if (v == fail) throw v; }
+    NOINLINE ~S() { if (norder < 256) order[norder++] = i; }   /* a call: FH4 DtorWithObj entries (fh4sep) */
+};
+struct Whole {
+    S a, b, c, d;
+    Whole(int fail) : a(1, fail), b(2, fail), c(3, fail), d(4, fail) {}
+};
+struct WithBody : S {
+    S m;
+    WithBody(int fail) : S(10, fail), m(11, fail) { if (fail == 12) throw 12; }
+};
+static void partial()
+{
+    int v = 0;
+    norder = 0;
+    try { Whole w(3); } catch (int i) { v = i; }
+    CHECK(v == 3 && norder == 2 && order[0] == 2 && order[1] == 1);
+    norder = 0;
+    try { WithBody w(12); } catch (int i) { v = i; }      /* the body throws: members, then the base */
+    CHECK(v == 12 && norder == 2 && order[0] == 11 && order[1] == 10);
+    norder = 0; news = deletes = 0;
+    try { Whole *p = new Whole(4); delete p; } catch (int i) { v = i; }
+    CHECK(v == 4 && norder == 3 && order[0] == 3 && news == 1 && deletes == 1);   /* the storage is freed */
+    norder = 0;
+    try { struct Arr { S s[6]; Arr() : s{ {0, 4}, {1, 4}, {2, 4}, {3, 4}, {4, 4}, {5, 4} } {} } a; } catch (int i) { v = i; }
+    CHECK(v == 4 && norder == 4 && order[0] == 3 && order[3] == 0);
+}
+
+/* ---- many states: FH4 encodes them (and the ip map deltas) in two bytes ---- */
+#define S5(p, n) S p##0(n + 0, at), p##1(n + 1, at), p##2(n + 2, at), p##3(n + 3, at), p##4(n + 4, at);
+#define S25(p, n) S5(p##a, n) S5(p##b, n + 5) S5(p##c, n + 10) S5(p##d, n + 15) S5(p##e, n + 20)
+NOINLINE int many(int at)
+{
+    int r = -1;
+    try {
+        S25(a, 0) S25(b, 25) S25(c, 50) S25(d, 75) S25(e, 100) S25(f, 125) S25(g, 150)
+        r = 1000;
+    } catch (int i) { r = i; }
+    return r;
+}
+static void many_states()
+{
+    for (int at = 0; at <= 175; at += 35) {
+        norder = 0;
+        int r = many(at), ok = 1;
+        int want = at < 175 ? at : 175;                   /* 175: nothing throws, all 175 destroyed normally */
+        for (int k = 0; k < norder && k < want; k++) ok &= order[k] == want - 1 - k;
+        CHECK(r == (at < 175 ? at : 1000) && norder == want && ok);
+    }
+}
+
+/* ---- continuation addresses: a catch that returns from the function or falls through ---- */
+NOINLINE int two_ways(int kind)
+{
+    int r = 0;
+    try { thrower(kind); }
+    catch (int v) { if (v == 42 && kind == 1) return 10; r = 20; }
+    catch (...) { r = 30; }
+    return r + 1;
+}
+NOINLINE int in_loop(int n)
+{
+    int r = 0, errs = 0;
+    for (int i = 0; i < n; i++) {
+        try { thrower(i % 3 == 0 ? 1 : 2); } catch (int) { r += 1; continue; } catch (Err &) { if (++errs == 5) break; r += 100; }
+        r += 10000;
+    }
+    return r;
+}
+static void continuations()
+{
+    CHECK(two_ways(1) == 10);
+    CHECK(two_ways(2) == 31);
+    CHECK(in_loop(4) == 2 + 200 + 20000);                 /* 0,3: int (continue); 1,2: Err (falls through) */
+    CHECK(in_loop(12) == 3 + 400 + 40000);                /* the fifth Err (i = 7) breaks out of the loop */
+}
+
+/* ---- the current exception, uncaught exceptions, exception_ptr's primitives ---- */
+static int unc_in_dtor = -1;
+struct Probe { ~Probe() { unc_in_dtor = *__processing_throw(); } };
+NOINLINE void probe_throw() { Probe p; thrower(1); }
+static void current()
+{
+    int v = 0;
+    try { probe_throw(); }
+    catch (int i) {
+#ifdef _WIN64
+        EXCEPTION_RECORD_ *r = *(EXCEPTION_RECORD_ **)__current_exception();
+        v = r && r->code == 0xE06D7363 && r->n >= 4 && *(int *)r->info[1] == i && *__current_exception_context() ? i : -1;
+#else
+        v = i;
+#endif
+        CHECK(*__processing_throw() == 0);
+    }
+    CHECK(v == 42 && unc_in_dtor == 1);
+#ifdef _WIN64
+    /* std::rethrow_exception: msvcp140 keeps a copy of the object and throws it with its ThrowInfo */
+    Err *saved = nullptr; const void *info = nullptr;
+    err_live = 0;
+    try { thrower(2); }
+    catch (Err &e) {
+        EXCEPTION_RECORD_ *r = *(EXCEPTION_RECORD_ **)__current_exception();
+        saved = new Err(e); info = (const void *)r->info[2];
+    }
+    CHECK(saved && info && err_live == 1);
+    v = 0;
+    try { _CxxThrowException(saved, info); } catch (Err &e) { v = e.code; CHECK(&e == saved); }
+    CHECK(v == 1007 && err_live == 0);                    /* the runtime destroyed it with ThrowInfo's destructor */
+    operator delete(saved);
+#endif
+}
+
+/* ---- exceptions across a DLL boundary ---- */
+extern "C" __declspec(dllimport) void dll_throw(int kind);
+extern "C" __declspec(dllimport) int dll_call(void (*cb)(int), int kind);
+extern "C" __declspec(dllimport) int dll_dtors(void);
+static void cb(int kind) { Local l; if (kind == 1) throw Err(1); if (kind == 2) throw Derived(8); }
+static void across_dlls()
+{
+    int v = 0, d0 = dll_dtors();
+    try { dll_throw(1); } catch (Base &b) { v = b.b; }   /* DLL's Derived (its own type descriptors), caught by Base & */
+    CHECK(v == 21 && dll_dtors() == d0 + 1);
+    try { dll_throw(2); } catch (int i) { v = i; }
+    CHECK(v == 22 && dll_dtors() == d0 + 2);
+    err_live = 0;
+    try { v = dll_call(cb, 1); } catch (Err &e) { v = e.code; }   /* through the DLL's frames */
+    CHECK(v == 1 && dll_dtors() == d0 + 3 && err_live == 0);
+    v = dll_call(cb, 2);                                  /* the DLL catches the program's Derived */
+    CHECK(v == 16 && dll_dtors() == d0 + 4);
+    CHECK(dll_call(cb, 0) == -1);
+}
+
+extern "C" int eha_collided(void);   /* tests/cxxeh64_eha.cpp (/EHa) */
+NOINLINE void thrower(int kind);
+
+/* ---- a destructor running during unwinding throws and catches inside itself: no terminate ---- */
+static int dtor_inner;
+struct CatchInDtor { ~CatchInDtor() { try { thrower(2); } catch (Err &e) { dtor_inner += e.code; } } };
+NOINLINE void catch_in_dtor() { CatchInDtor c; thrower(1); }
+static void dtor_catches()
+{
+    int v = 0;
+    dtor_inner = 0; err_live = 0;
+    try { catch_in_dtor(); } catch (int i) { v = i; }
+    CHECK(v == 42 && dtor_inner == 7 && err_live == 0);
+}
+
+/* ---- /EHs: an SEH exception leaving a destructor during a C++ unwind, caught by an __except further out;
+ * the next throw is caught as usual (bug: the /EHs frame kept its unwind mark: terminate) ---- */
+struct RaiseS { ~RaiseS() noexcept(false) { RaiseException(0xE0001237, 0, 0, nullptr); } };
+NOINLINE void ehs_inner() { RaiseS r; thrower(1); }
+NOINLINE int ehs_mid() { __try { ehs_inner(); } __except (GetExceptionCode() == 0xE0001237) { return 1; } return 0; }
+static void ehs_collided()
+{
+    int v = 0, r = 0;
+    try { r = ehs_mid(); } catch (int) { v = -1; }
+    CHECK(r == 1 && v == 0);
+    try { throw 2; } catch (int i) { v = i; }
+    CHECK(v == 2);
+}
+
+/* ---- terminate cases (separate runs) ---- */
+static void __cdecl on_terminate(void)
+{
+    printf("CXXEH64 TERMINATE %d\n", thrower_dtors);
+    ExitProcess(fails ? 1 : 3);
+}
+NOINLINE void nx_leak() noexcept { Local l; thrower(1); }
+struct ThrowInDtor { ~ThrowInDtor() noexcept(false) { throw 5; } };
+NOINLINE void dtor_throw() { ThrowInDtor t; thrower(1); }
+/* the frames between the throw and the destructor's function: an __except there that accepts the destructor's
+ * throw (bug: it caught it) */
+static int dtor_armed;
+struct ArmThrow { ~ArmThrow() noexcept(false) { dtor_armed = 1; throw 5; } };
+NOINLINE void throw_plain() { throw 1; }
+NOINLINE void seh_between()
+{
+    __try { throw_plain(); } __except (dtor_armed) { printf("FAIL: an __except caught a throw from a destructor during unwinding\n"); }
+}
+NOINLINE void seh_dtor_throw() { ArmThrow t; seh_between(); }
+/* the destructor's own unwind collides (its destructor raises, an __except in the destructor catches), then
+ * it throws: the collision ends only the inner unwind's mark (bug: it ended both, the catch took the throw) */
+struct RaiseN { ~RaiseN() noexcept(false) { RaiseException(0xE0001238, 0, 0, nullptr); } };
+NOINLINE void raise_n() { RaiseN r; thrower(1); }
+NOINLINE void raise_n_mid() { __try { raise_n(); } __except (GetExceptionCode() == 0xE0001238) {} }
+struct NestedThenThrow { ~NestedThenThrow() noexcept(false) { try { raise_n_mid(); } catch (int) {} throw 6; } };
+NOINLINE void nested_dtor_throw() { NestedThenThrow n; thrower(1); }
+
+int main()
+{
+    const char *cmd = GetCommandLineA();
+    if (strstr(cmd, " noexcept")) {
+        set_terminate(on_terminate);
+        try { nx_leak(); } catch (int) { printf("FAIL: caught past noexcept\n"); }
+        return 1;
+    }
+    if (strstr(cmd, " sehdtorthrow")) {
+        set_terminate(on_terminate);
+        try { seh_dtor_throw(); } catch (int) { printf("FAIL: caught a throw from a destructor during unwinding\n"); }
+        return 1;
+    }
+    if (strstr(cmd, " nesteddtorthrow")) {
+        set_terminate(on_terminate);
+        try { nested_dtor_throw(); } catch (int) { printf("FAIL: caught a throw from a destructor after a collided unwind in it\n"); }
+        return 1;
+    }
+    if (strstr(cmd, " dtorthrow")) {
+        set_terminate(on_terminate);
+        try { dtor_throw(); } catch (int) { printf("FAIL: caught a throw from a destructor during unwinding\n"); }
+        return 1;
+    }
+    catch_kinds();
+    rethrows();
+    partial();
+    many_states();
+    continuations();
+    current();
+    across_dlls();
+    dtor_catches();
+    fails += eha_collided();
+    ehs_collided();
+    int v = 0;                                            /* after the collided unwinds: throws work as before */
+    try { thrower(1); } catch (int i) { v = i; }
+    CHECK(v == 42);
+    if (fails) { printf("%d failures\n", fails); return 1; }
+    printf("CXXEH64 OK\n");
+    return 0;
+}
+extern "C" void __cdecl mainCRTStartup(void) { ExitProcess((unsigned)main()); }

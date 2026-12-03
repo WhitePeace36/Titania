@@ -4,7 +4,7 @@
 # architectures) and MSVC-ABI C++ on Microsoft's msvcp140/vcruntime140 instead of the builtins:
 # tests/msvcp.cpp in its "native" mode (STL exceptions thrown in msvcp140 and caught in the program,
 # exception_ptr, threads/mutexes/condition variables, locales and iostreams, experimental filesystem)
-# and tests/msvceh64.cpp (C++ EH and RTTI across vcruntime140). The installers are downloaded once
+# tests/msvceh64.cpp (C++ EH and RTTI across vcruntime140) and tests/cxxeh64.cpp (FH3 and FH4 tables). The installers are downloaded once
 # into ~/.cache/titania/redist (reruns reuse them); without network and cache this prints a SKIP line.
 # Run from the repository root: tests/vcredist_native.sh [build-dir]. Prints VCREDIST NATIVE OK.
 cd "$(dirname "$0")/.." || exit 1
@@ -39,6 +39,15 @@ fi
 if [ -f "$B/tests/msvceh64.exe" ]; then
     o=$(run "$B/tests" msvceh64.exe); ck "C++ EH and RTTI on Microsoft's vcruntime140" 'printf "%s" "$o" | grep -q "MSVCEH64 OK" || { printf "%s\n" "$o" | tail -10; false; }'
 fi
+# tests/cxxeh64.cpp as FH3 and FH4 tables on Microsoft's __CxxFrameHandler3/4: the reference for the builtin runs
+for d in "$B"/tests/cxxeh64/n-*; do
+    [ -f "$d/cxxeh64.exe" ] || continue; f=${d#"$B"}
+    o=$(run "$d" cxxeh64.exe); ck "C++ EH ($f) on Microsoft's vcruntime140" 'printf "%s" "$o" | grep -q "CXXEH64 OK" || { printf "%s\n" "$o" | tail -10; false; }'
+    o=$(run "$d" cxxeh64.exe noexcept); ck "noexcept ($f) on Microsoft's vcruntime140" 'printf "%s" "$o" | grep -q "CXXEH64 TERMINATE 0"'
+    o=$(run "$d" cxxeh64.exe dtorthrow); ck "throwing destructor ($f) on Microsoft's vcruntime140" 'printf "%s" "$o" | grep -q "CXXEH64 TERMINATE 1"'
+    o=$(run "$d" cxxeh64.exe sehdtorthrow); ck "throwing destructor, __except ($f) on Microsoft's vcruntime140" 'printf "%s" "$o" | grep -q "CXXEH64 TERMINATE 0"'
+    o=$(run "$d" cxxeh64.exe nesteddtorthrow); ck "throwing destructor after a collision ($f) on Microsoft's vcruntime140" 'printf "%s" "$o" | grep -q "CXXEH64 TERMINATE 2"'
+done
 # Uninstall both bundles from the Package Cache as Programs and Features does: everything goes but what Windows
 # keeps (empty Installer/Uninstall parent keys, folders). Bug (topic 122): the Minimum and Additional runtime packages
 # shared one cached .msi (same name, the second overwrote the first); the Minimum runtime's removal failed with 1619

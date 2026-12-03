@@ -481,7 +481,7 @@ void local_unwind4(ULONG64 frame, DISPATCHER_CONTEXT *dc, const descr4 *d, int l
         read_unwind4(&data, &u);
         data = u.prev;
         if (!u.handler) continue;
-        dc->ScopeIndex = (DWORD)(data - map + 2);
+        dc->ScopeIndex = data < map ? 1 : (DWORD)(data - map + 2);     /* MSVC's state -1 is map-1 or map-2 (bug: 0, no resume) */
         void *obj = (void *)(frame + u.object);
         if (u.type == 2) obj = *(void **)obj;
         ((void (WINAPI *)(void *, ULONG64))(dc->ImageBase + u.handler))(obj, frame);

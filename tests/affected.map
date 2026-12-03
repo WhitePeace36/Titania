@@ -97,6 +97,9 @@ src/qedit.cpp           ^dshow
 src/mscms.cpp           ^(gdi|cursoricon)
 src/msvcrt_cxx.cpp      ^(cxx|msvceh|msvcp|crt)
 src/cxx_throw.*         ^(cxx|msvceh|crt)
+src/cxx_eh64.cpp        ^(cxx|msvceh|msvcp|crt)
+tests/cxxeh64*          ^cxxeh64
+tests/fh4conv.py        ^cxxeh64
 src/optional_dlls.cpp   ^(builtin export tables|ANSI entry points|TITANIA_DLLOVERRIDES|native DLLs|a system32 path)
 src/hresult_stubs.cpp   ^(comrt|compat|builtin export tables)
 src/orpc*.cpp           ^(rpcndr|comlocal|marshal|comrt|xwindow|clipboard across)

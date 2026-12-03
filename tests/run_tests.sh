@@ -135,6 +135,13 @@ run "builtin export tables (no name exported twice for one DLL)" "no duplicate e
 run "crtconf (C runtime against Windows-verified values: printf, time, paths, locale, math, heap, exits)" "CRTCONF OK" env TITANIA_STRICT=1 ../titania crtconf.exe
 run "__fastfail terminates with STATUS_STACK_BUFFER_OVERRUN" "__fastfail(0x00000007): process terminated" ../titania crt.exe fastfail
 run "oleaut32 (BSTR, VARIANT, SAFEARRAY, dates)" "OLEAUT32 OK" env TITANIA_STRICT=1 ../titania oleaut32.exe
+# MSVC-ABI C++ through the builtin x64 frame handlers, clang's FH3 tables and the same code rewritten to FH4
+# (tests/fh4conv.py: per-funclet and separated ip maps, continuation addresses)
+for f in fh3 fh4 fh4sep; do
+    [ -f "$T/cxxeh64/b-$f/cxxeh64.exe" ] || continue
+    run "cxxeh64 $f (builtin frame handler: catch matching, rethrow, unwinding, partial construction, many states, continuations, DLLs, collided unwinds)" "CXXEH64 OK" env TITANIA_STRICT=1 ../titania cxxeh64/b-$f/cxxeh64.exe
+    run "cxxeh64 $f noexcept (a throw leaving a noexcept function terminates before unwinding)" "CXXEH64 TERMINATE 0" env TITANIA_STRICT=1 ../titania cxxeh64/b-$f/cxxeh64.exe noexcept
+done
 # msvceh64 and msvcp (MSVC-ABI C++) run on Microsoft's vcruntime140/msvcp140: tests/vcredist_native.sh (Titania has no builtin)
 [ -f "$T/msvcp_native/msvcp_native.exe" ] && run "msvcp140 shipped with the program loads (no builtin of it)" "MSVCP NATIVE OK" env TITANIA_STRICT=1 ../titania msvcp_native/msvcp_native.exe
 [ -f "$T/msvcp_native/msvcp_native.exe" ] && run "TITANIA_DLLOVERRIDES=msvcp140=b: no builtin of it, the program's copy loads" "MSVCP OVERRIDE OK" env TITANIA_STRICT=1 TITANIA_DLLOVERRIDES=msvcp140=b ../titania msvcp_native/msvcp_native.exe builtin
