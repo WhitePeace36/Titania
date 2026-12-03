@@ -555,8 +555,8 @@ static void native_drip(void)
     DWORD t0 = GetTickCount();
     HANDLE h = GetClipboardData(CF_UNICODETEXT);
     DWORD dt = GetTickCount() - t0;
-    CHECK(h == NULL && dt < 4000);   /* bug: each byte restarted the timeout, the call hung for as long as the peer wrote */
-    if (h || dt >= 4000) printf("drip: %p after %lu ms\n", h, (unsigned long)dt);
+    CHECK(h == NULL && dt < 7000);   /* bug: each byte restarted the timeout, the call hung for as long as the peer wrote */
+    if (h || dt >= 7000) printf("drip: %p after %lu ms\n", h, (unsigned long)dt);
     CHECK(CloseClipboard());
 }
 typedef struct { DWORD cb, faults; SIZE_T peak, ws, a, b, c, d, e, f, g; } pmc_t;
@@ -656,7 +656,7 @@ static int native(void)
             if (arg) *arg++ = 0;
             if (!strcmp(line, "quit")) { free(line); printf("DONE quit %d\n", fails); return fails; }
             if (!strcmp(line, "focus")) CHECK(native_focus());
-            else if (!strcmp(line, "set")) native_set(arg ? arg : "");
+            else if (!strcmp(line, "set")) { native_set(arg ? arg : ""); destroy_before = destroy_msgs; }
             else if (!strcmp(line, "bg")) { native_bg(); destroy_before = destroy_msgs; }
             else if (!strcmp(line, "owned")) native_owned(destroy_before);
             else if (!strcmp(line, "bgempty")) native_bgempty();

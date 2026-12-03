@@ -7,7 +7,7 @@
 #  - the focus rule: a clipboard set in the background reaches others when Titania gets the focus (at once
 #    through our earlier selection while it is still the selection), and stays
 #    Titania's own (the stale selection sent with the focus is not someone else's copy); a newer copy in
-#    another program meanwhile wins; an EmptyClipboard in the background does not wipe another's selection
+#    another program meanwhile wins (also after two sets with one serial); an EmptyClipboard in the background does not wipe another's selection
 #  - native -> Titania: the old owner gets WM_DESTROYCLIPBOARD even without the focus; text (CRLF),
 #    HTML Format with its header, RTF, CF_HDROP and the cut, CF_DIB from PNG
 #  - native -> Titania, hostile: a source that never ends (GetClipboardData fails in time), a tiny PNG that
@@ -89,6 +89,16 @@ P unmap; P map; P "get text/plain;charset=utf-8 $D/got"; [ "$(cat "$D/got")" = n
 T bgempty
 T focus
 P unmap; P map; P "get text/plain;charset=utf-8 $D/got2"; [ "$(cat "$D/got2" 2>/dev/null)" = newer ] || fail "a queued EmptyClipboard wiped another program's selection: $R"
+
+# ---- two sets with no input between (one serial: Weston and Mutter keep the first): a copy elsewhere still takes it ----
+T focus
+T "set $(winpath "$D/titania clip file.txt")"
+T "set $(winpath "$D/titania clip file.txt")"
+P unmap; P map
+printf newest >"$D/newest.txt"; P "set text/plain;charset=utf-8=$D/newest.txt"
+T focus
+T "newer newest"
+P unmap; P map
 
 # ---- hostile sources ----
 P "set text/plain;charset=utf-8=@drip"

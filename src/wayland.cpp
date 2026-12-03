@@ -2964,6 +2964,7 @@ static bool clip_pending;   /* the clipboard: our selection waits for the keyboa
 static bool clip_awaiting; static uint32_t clip_await_serial;   /* the focus came: the queued set waits for its selection event */
 static void clip_set_pending(uint32_t serial);
 static void clip_set_locked(uint32_t serial);
+static void clip_confirm_locked(uint32_t gen);
 static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s, struct wl_array *keys)
 {
     struct tt_wl_window *ww = surface_window(s);
@@ -3051,18 +3052,38 @@ static const struct wl_keyboard_listener keyboard_listener = { kb_keymap, kb_ent
  * our own selection is a wl_data_source offering the MIME types user32 derived from its formats,
  * and the data is written on the clipboard owner's thread (user32: tt_user_on_clip_send). Our own
  * sources carry a marker type, so a selection event for our own data is not taken for a change by
- * someone else. */
+ * someone else; the marker carries the source's generation, the only sign of which source of ours is the
+ * selection: Weston and Mutter ignore a set whose serial is not newer than the selection's (two sets with no
+ * input between them) and do not cancel the old source, so the old one stays the selection and serves the
+ * current data, and only its cancel means another program took the selection. */
 static struct tt_wl_window *surface_window(struct wl_surface *s);
 struct clip_offer { struct wl_data_offer *offer; std::vector<std::string> mimes; uint32_t src_actions = 0, action = 0; };
 static std::vector<clip_offer *> clip_offers;        /* offers announced, not yet the selection or dropped */
 static clip_offer *clip_sel;                          /* the current selection (others'), or NULL */
-static struct wl_data_source *clip_source;            /* our selection */
-static char clip_marker[64];
-static std::vector<struct wl_data_source *> clip_olds;   /* our earlier selections, alive until the compositor cancels them */
+static struct wl_data_source *clip_source;            /* our newest source: the selection, set and unanswered, refused or queued */
+static char clip_marker[64];                           /* our drags; our selections add ";gen=N" */
+/* every source of ours alive: earlier ones stay until the compositor cancels them or confirms a newer one.
+ * done: the compositor has processed its set; refused: then, with the focus, no selection event named it */
+struct clip_src { struct wl_data_source *s; uint32_t gen; bool done, refused, confirmed; };
+static std::vector<clip_src> clip_srcs;
+static uint32_t clip_gen, clip_conf_gen;   /* the newest source made; the newest the compositor named the selection */
+static bool clip_conf_lost;                /* that one was cancelled while clip_source's set had no answer yet */
 static struct wl_data_source *clip_over;                 /* the one that was the selection when a set was queued */
 static bool clip_seen_foreign; static std::vector<std::string> clip_seen_mimes;   /* else the foreign one we saw then */
-static bool is_old(struct wl_data_source *s) { for (struct wl_data_source *o : clip_olds) if (o == s) return true; return false; }
-static bool is_ours(const clip_offer *c) { if (c) for (const std::string &m : c->mimes) if (m == clip_marker) return true; return false; }
+static clip_src *src_find(struct wl_data_source *s) { for (clip_src &r : clip_srcs) if (r.s == s) return &r; return NULL; }
+static void src_drop(struct wl_data_source *s)
+{
+    for (size_t i = 0; i < clip_srcs.size(); i++) if (clip_srcs[i].s == s) { clip_srcs.erase(clip_srcs.begin() + (long)i); break; }
+    wl_data_source_destroy(s);
+}
+static bool is_marker(const char *m) { size_t n = strlen(clip_marker); return n && !strncmp(m, clip_marker, n) && (!m[n] || m[n] == ';'); }
+static bool is_ours(const clip_offer *c) { if (c) for (const std::string &m : c->mimes) if (is_marker(m.c_str())) return true; return false; }
+static uint32_t offer_gen(const clip_offer *c)
+{
+    size_t n = strlen(clip_marker);
+    if (c) for (const std::string &m : c->mimes) if (is_marker(m.c_str()) && !strncmp(m.c_str() + n, ";gen=", 5)) return (uint32_t)strtoul(m.c_str() + n + 5, NULL, 10);
+    return 0;
+}
 static clip_offer *find_offer(struct wl_data_offer *o) { for (clip_offer *c : clip_offers) if (c->offer == o) return c; return clip_sel && clip_sel->offer == o ? clip_sel : NULL; }
 static void offer_free(clip_offer *c)
 {
@@ -3227,7 +3248,7 @@ void tt_wl_dnd_feedback(uint64_t id, uint32_t actions, const char *mime)
  * (GetClipboardData returns NULL) instead of hanging the caller and growing without limit */
 static bool read_answer(int fd, std::string &out, int timeout_ms)
 {
-    const size_t cap = sizeof(void *) == 8 ? (size_t)512 << 20 : (size_t)256 << 20;
+    const size_t cap = sizeof(void *) == 8 ? (size_t)512 << 20 : (size_t)128 << 20, step = (size_t)16 << 20;
     const int64_t end = mono_ns() + (int64_t)timeout_ms * 1000000;
     char buf[65536];
     out.clear();
@@ -3241,6 +3262,8 @@ static bool read_answer(int fd, std::string &out, int timeout_ms)
         if (n < 0 && errno == EINTR) continue;
         if (n == 0) { close(fd); return true; }
         if (n < 0 || out.size() + (size_t)n > cap) break;
+        /* past 16 MiB grow in steps, not by doubling: no allocation far past the cap (bad_alloc aborts, 32-bit) */
+        if (out.size() + (size_t)n > out.capacity() && out.size() >= step) out.reserve(out.size() + step);
         out.append(buf, (size_t)n);
     }
     close(fd);
@@ -3376,16 +3399,24 @@ static void dd_selection(void *d, struct wl_data_device *dev, struct wl_data_off
     if (clip_sel && clip_sel != c) offer_free(clip_sel);
     clip_sel = c;
     bool ours = is_ours(c), tell = !ours, set = false;
+    if (uint32_t gen = ours ? offer_gen(c) : 0) clip_confirm_locked(gen);
     if (clip_awaiting && clip_pending) {
         /* the selection the compositor sends with our focus decides a queued set: a foreign one other than
          * the one we saw before queuing was made after our set (last writer wins, as on Windows), so the
          * queued set goes; otherwise ours replaces it */
         clip_awaiting = false;
         if (c && !ours && (clip_over || !clip_seen_foreign || c->mimes != clip_seen_mimes)) {
-            wl_data_source_destroy(clip_source); clip_source = NULL; clip_pending = false;
+            src_drop(clip_source); clip_source = NULL; clip_pending = false;
             TT_TRACE("clipboard: queued selection dropped, another program set a newer one\n");
         } else { clip_set_locked(clip_await_serial); tell = false; set = true; }
-    } else if (clip_source && !ours) tell = false;   /* stale (sent with the focus): only our source's cancel means we lost it */
+    } else if (clip_source && !ours) {
+        clip_src *r = src_find(clip_source);
+        if (clip_conf_lost && !clip_pending && r && r->done && !r->confirmed) {
+            /* our confirmed source was cancelled and the newer set, answered while we had no focus, is not the
+             * selection either: this one is theirs */
+            src_drop(clip_source); clip_source = NULL; clip_conf_lost = false;
+        } else tell = false;   /* stale (sent with the focus): only our source's cancel means we lost it */
+    }
     std::vector<std::string> mimes;
     if (c && tell) mimes = c->mimes;
     tt_wl_unlock();
@@ -3394,34 +3425,79 @@ static void dd_selection(void *d, struct wl_data_device *dev, struct wl_data_off
 }
 static const struct wl_data_device_listener data_device_listener = { dd_data_offer, dd_enter, dd_leave, dd_motion, dd_drop, dd_selection };
 
+/* replaced by someone else: the only sign that we lost the selection (foreign offers while our source lives
+ * are stale, dd_selection). With the focus, a new offer that came first is theirs; without it we have not
+ * seen whose, so the clipboard is empty here until the focus brings it. Called locked, unlocks. */
+static void clip_lost_unlock(void)
+{
+    bool theirs = wl.keyboard_focus && clip_sel && !is_ours(clip_sel);
+    std::vector<std::string> mimes;
+    if (theirs) mimes = clip_sel->mimes;
+    tt_wl_unlock();
+    if (theirs) tt_user_on_clip_offer(mimes);
+    else tt_user_on_clip_lost();
+}
+/* the compositor named our source gen the selection: the older ones were cancelled or never taken */
+static void clip_confirm_locked(uint32_t gen)
+{
+    clip_src *r = NULL;
+    for (clip_src &x : clip_srcs) if (x.gen == gen) r = &x;
+    if (gen <= clip_conf_gen || !r) return;
+    r->confirmed = true; clip_conf_gen = gen; clip_conf_lost = false;
+    struct wl_data_source *keep = r->s;
+    for (size_t i = 0; i < clip_srcs.size();) {
+        if (clip_srcs[i].gen >= gen) { i++; continue; }
+        if (clip_srcs[i].s == clip_over) clip_over = keep;
+        wl_data_source_destroy(clip_srcs[i].s);
+        clip_srcs.erase(clip_srcs.begin() + (long)i);
+    }
+}
+/* the compositor has processed the set of source gen: with the focus and no selection event naming it, it was
+ * refused (a serial not newer than the selection's). A refused one that is superseded goes; one that is still
+ * clip_source keeps the data, served through the confirmed one, unless that one was cancelled meanwhile */
+static void clip_settled(void *d, struct wl_callback *cb, uint32_t t)
+{
+    wl_callback_destroy(cb);
+    uint32_t gen = (uint32_t)(uintptr_t)d;
+    tt_wl_lock();
+    clip_src *r = NULL;
+    for (clip_src &x : clip_srcs) if (x.gen == gen) r = &x;
+    bool lost = false;
+    if (r) r->done = true;
+    if (r && !r->confirmed && wl.keyboard_focus) {
+        r->refused = true;
+        if (r->s != clip_source) src_drop(r->s);
+        else if (clip_conf_lost) { src_drop(clip_source); clip_source = NULL; clip_conf_lost = false; lost = true; }
+    }
+    if (lost) clip_lost_unlock(); else tt_wl_unlock();
+}
+static const struct wl_callback_listener clip_settled_listener = { clip_settled };
 static void source_target(void *d, struct wl_data_source *s, const char *mime) {}
 static void source_send(void *d, struct wl_data_source *s, const char *mime, int32_t fd)
 {
     /* an earlier selection of ours that is still the selection (a set queued) serves the current data */
-    if ((s != clip_source && !is_old(s)) || !strcmp(mime, clip_marker)) { close(fd); return; }
+    if (!src_find(s) || is_marker(mime)) { close(fd); return; }
     tt_user_on_clip_send(mime, fd);   /* user32 writes and closes it on the owner's thread */
 }
 static void source_cancelled(void *d, struct wl_data_source *s)
 {
     tt_wl_lock();
     bool cur = s == clip_source;
-    for (size_t i = 0; i < clip_olds.size(); i++) if (clip_olds[i] == s) { clip_olds.erase(clip_olds.begin() + (long)i); break; }
+    clip_src *r = src_find(s), *n = clip_source ? src_find(clip_source) : NULL;
+    if (!cur && r && r->gen == clip_conf_gen && n && !clip_pending) {
+        /* the selection was this one, the newer set was not taken (yet): refused, we lost it; unanswered, its
+         * answer decides (clip_settled) */
+        if (n->refused) { src_drop(clip_source); clip_source = NULL; cur = true; }
+        else clip_conf_lost = true;
+    }
     if (s == clip_over) {
         clip_over = NULL;
         /* the selection we had when a set was queued was replaced: someone copied after that set, theirs wins */
-        if (clip_pending) { wl_data_source_destroy(clip_source); clip_source = NULL; cur = true; TT_TRACE("clipboard: queued selection dropped, another program set a newer one\n"); }
+        if (clip_pending) { src_drop(clip_source); clip_source = NULL; cur = true; TT_TRACE("clipboard: queued selection dropped, another program set a newer one\n"); }
     }
-    if (cur) { clip_source = NULL; clip_pending = false; clip_awaiting = false; }
-    wl_data_source_destroy(s);
-    /* replaced by someone else: the only sign that we lost the selection (foreign offers while our source
-     * lives are stale, dd_selection). With the focus, a new offer that came first is theirs; without it we
-     * have not seen whose, so the clipboard is empty here until the focus brings it */
-    bool theirs = cur && wl.keyboard_focus && clip_sel && !is_ours(clip_sel);
-    std::vector<std::string> mimes;
-    if (theirs) mimes = clip_sel->mimes;
-    tt_wl_unlock();
-    if (theirs) tt_user_on_clip_offer(mimes);
-    else if (cur) tt_user_on_clip_lost();
+    if (cur) { clip_source = NULL; clip_pending = false; clip_awaiting = false; clip_conf_lost = false; }
+    src_drop(s);
+    if (cur) clip_lost_unlock(); else tt_wl_unlock();
 }
 static void source_dnd_drop(void *d, struct wl_data_source *s) {}
 static void source_dnd_finished(void *d, struct wl_data_source *s) {}
@@ -3438,6 +3514,8 @@ bool tt_wl_clip_available(void) { return tt_wl_available() && wl.data_device; }
 static void clip_set_locked(uint32_t serial)
 {
     wl_data_device_set_selection(wl.data_device, clip_source, serial);
+    if (clip_src *r = clip_source ? src_find(clip_source) : NULL)
+        wl_callback_add_listener(wl_display_sync(wl.display), &clip_settled_listener, (void *)(uintptr_t)r->gen);
     clip_pending = clip_awaiting = false;
     clip_over = NULL;
 }
@@ -3471,19 +3549,27 @@ bool tt_wl_clip_set(const std::vector<std::string> &mimes)
     /* a set one stays until the compositor cancels it: destroyed, compositors with a clipboard manager (Weston,
      * Klipper) put a copy of it up as someone else's selection */
     if (clip_source && !clip_pending) {
-        clip_olds.push_back(clip_source);
-        if (queued) clip_over = clip_source;
-    } else if (clip_source) wl_data_source_destroy(clip_source);
-    clip_source = NULL;
+        clip_src *r = src_find(clip_source);
+        struct wl_data_source *sel = clip_source;
+        if (r && r->refused) {   /* never the selection: the confirmed one is */
+            src_drop(clip_source); sel = NULL;
+            for (clip_src &x : clip_srcs) if (x.gen == clip_conf_gen) sel = x.s;
+        }
+        if (queued) clip_over = sel;
+    } else if (clip_source) src_drop(clip_source);
+    clip_source = NULL; clip_conf_lost = false;
     if (queued && mimes.empty()) {   /* emptied without the focus: what we offered goes */
-        for (struct wl_data_source *o : clip_olds) wl_data_source_destroy(o);
-        clip_olds.clear(); clip_over = NULL;
+        for (clip_src &x : clip_srcs) wl_data_source_destroy(x.s);
+        clip_srcs.clear(); clip_over = NULL;
     }
     if (!mimes.empty()) {
         clip_source = wl_data_device_manager_create_data_source(wl.data_device_mgr);
         wl_data_source_add_listener(clip_source, &source_listener, NULL);
         for (const std::string &m : mimes) wl_data_source_offer(clip_source, m.c_str());
-        wl_data_source_offer(clip_source, clip_marker);
+        char mark[96];
+        snprintf(mark, sizeof mark, "%s;gen=%u", clip_marker, ++clip_gen);
+        wl_data_source_offer(clip_source, mark);
+        clip_srcs.push_back({ clip_source, clip_gen, false, false, false });
     }
     if (queued) {
         if (!clip_pending && !clip_over) {   /* the selection as we last saw it: a different one at the focus is newer */

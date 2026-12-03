@@ -125,9 +125,13 @@
   source while the set is queued means someone copied later, so the queued set is dropped; without one, the
   selection the compositor sends with the focus decides: a foreign one that differs from what we saw when
   queuing (MIME types) is newer and becomes ours, otherwise ours is set (a copy meanwhile with the same types
-  is not told apart). An EmptyClipboard is never queued: a NULL selection at the focus would wipe another
+  is not told apart). Each source's marker carries its generation: Weston and Mutter ignore a set whose serial
+  is not newer than the selection's (two sets with no input between) without cancelling the old source, so the
+  selection event naming a generation says which source is the selection; older ones then go, a refused one
+  goes when superseded (until then the confirmed one serves its data), and the cancel of the confirmed one
+  while the newer set was refused is the loss. An EmptyClipboard is never queued: a NULL selection at the focus would wipe another
   program's; it drops our sources, and another program's selection comes back at the focus.
-  Reads have a total deadline and a size cap (512 MiB, 256 MiB in 32-bit processes): GetClipboardData fails
+  Reads have a total deadline (5 s) and a size cap (512 MiB, 128 MiB in 32-bit processes): GetClipboardData fails
   rather than hang. Without a seat the clipboard stays inside the process. Tests with a native client: `tests/wlpeer.c`, `tests/clipnative.sh` (Weston's
   `--fake-seat`).
 - **OLE drag and drop** (`src/oledrag.cpp`): Wayland drags over a window with a registered

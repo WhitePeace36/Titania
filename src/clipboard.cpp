@@ -473,7 +473,7 @@ void apply_foreign()
 HANDLE render_foreign(clip_entry &e)
 {
     std::string mime = e.mime, b;
-    if (!tt_wl_clip_read(mime.c_str(), b, 2000)) return nullptr;
+    if (!tt_wl_clip_read(mime.c_str(), b, 5000)) return nullptr;   /* Windows programs wait on a slow source too */
     std::string d = import_bytes(e.fmt, mime, b);
     HANDLE h = d.empty() && (is_text(e.fmt) || is_image(e.fmt) || e.fmt == CF_HDROP) ? nullptr : global_from(d.data(), d.size());
     e.data = h;
