@@ -1,0 +1,723 @@
+/* dsound_internal.h: declarations shared by the dsound*.cpp files (DirectSound, see dsound.cpp) */
+#pragma once
+
+#include "com.h"
+#include "mmcss.h"
+#include <math.h>
+#include <mutex>
+#include <string>
+#include <vector>
+
+/* Interfaces Titania calls on objects implemented elsewhere (WASAPI in src/audio.cpp) and the
+ * interfaces it implements keep external linkage: CLAUDE.md, "Known gotchas". Layouts follow the
+ * SDK's dsound.h, mmdeviceapi.h and audioclient.h. */
+namespace tt_ds {
+#pragma pack(push, 1)
+struct WAVEFORMATEX { WORD wFormatTag, nChannels; DWORD nSamplesPerSec, nAvgBytesPerSec; WORD nBlockAlign, wBitsPerSample, cbSize; };
+struct WAVEFORMATEXTENSIBLE { WAVEFORMATEX Format; WORD wValidBitsPerSample; DWORD dwChannelMask; GUID SubFormat; };
+#pragma pack(pop)
+static_assert(sizeof(WAVEFORMATEX) == 18 && sizeof(WAVEFORMATEXTENSIBLE) == 40);
+struct D3DVECTOR { float x, y, z; };
+struct DSCAPS {
+    DWORD dwSize, dwFlags, dwMinSecondarySampleRate, dwMaxSecondarySampleRate, dwPrimaryBuffers, dwMaxHwMixingAllBuffers,
+        dwMaxHwMixingStaticBuffers, dwMaxHwMixingStreamingBuffers, dwFreeHwMixingAllBuffers, dwFreeHwMixingStaticBuffers,
+        dwFreeHwMixingStreamingBuffers, dwMaxHw3DAllBuffers, dwMaxHw3DStaticBuffers, dwMaxHw3DStreamingBuffers, dwFreeHw3DAllBuffers,
+        dwFreeHw3DStaticBuffers, dwFreeHw3DStreamingBuffers, dwTotalHwMemBytes, dwFreeHwMemBytes, dwMaxContigFreeHwMemBytes,
+        dwUnlockTransferRateHwBuffers, dwPlayCpuOverheadSwBuffers, dwReserved1, dwReserved2;
+};
+static_assert(sizeof(DSCAPS) == 96);
+struct DSBCAPS { DWORD dwSize, dwFlags, dwBufferBytes, dwUnlockTransferRate, dwPlayCpuOverhead; };
+struct DSBUFFERDESC { DWORD dwSize, dwFlags, dwBufferBytes, dwReserved; WAVEFORMATEX *lpwfxFormat; GUID guid3DAlgorithm; };
+struct DSBUFFERDESC1 { DWORD dwSize, dwFlags, dwBufferBytes, dwReserved; WAVEFORMATEX *lpwfxFormat; };
+struct DSBPOSITIONNOTIFY { DWORD dwOffset; HANDLE hEventNotify; };
+struct DSEFFECTDESC { DWORD dwSize, dwFlags; GUID guidDSFXClass; DWORD_PTR dwReserved1, dwReserved2; };
+struct DS3DBUFFER {
+    DWORD dwSize; D3DVECTOR vPosition, vVelocity; DWORD dwInsideConeAngle, dwOutsideConeAngle; D3DVECTOR vConeOrientation;
+    LONG lConeOutsideVolume; float flMinDistance, flMaxDistance; DWORD dwMode;
+};
+struct DS3DLISTENER { DWORD dwSize; D3DVECTOR vPosition, vVelocity, vOrientFront, vOrientTop; float flDistanceFactor, flRolloffFactor, flDopplerFactor; };
+static_assert(sizeof(DS3DBUFFER) == 64 && sizeof(DS3DLISTENER) == 64);
+struct DSCCAPS { DWORD dwSize, dwFlags, dwFormats, dwChannels; };
+struct DSCBCAPS { DWORD dwSize, dwFlags, dwBufferBytes, dwReserved; };
+struct DSCEFFECTDESC { DWORD dwSize, dwFlags; GUID guidDSCFXClass, guidDSCFXInstance; DWORD dwReserved1, dwReserved2; };
+struct DSCBUFFERDESC { DWORD dwSize, dwFlags, dwBufferBytes, dwReserved; WAVEFORMATEX *lpwfxFormat; DWORD dwFXCount; DSCEFFECTDESC *lpDSCFXDesc; };
+struct DSCBUFFERDESC1 { DWORD dwSize, dwFlags, dwBufferBytes, dwReserved; WAVEFORMATEX *lpwfxFormat; };
+
+/* effect parameters */
+struct DSFXGargle { DWORD dwRateHz, dwWaveShape; };
+struct DSFXChorus { float fWetDryMix, fDepth, fFeedback, fFrequency; LONG lWaveform; float fDelay; LONG lPhase; };
+typedef DSFXChorus DSFXFlanger;
+struct DSFXEcho { float fWetDryMix, fFeedback, fLeftDelay, fRightDelay; LONG lPanDelay; };
+struct DSFXDistortion { float fGain, fEdge, fPostEQCenterFrequency, fPostEQBandwidth, fPreLowpassCutoff; };
+struct DSFXCompressor { float fGain, fAttack, fRelease, fThreshold, fRatio, fPredelay; };
+struct DSFXParamEq { float fCenter, fBandwidth, fGain; };
+struct DSFXWavesReverb { float fInGain, fReverbMix, fReverbTime, fHighFreqRTRatio; };
+struct DSFXI3DL2Reverb {
+    LONG lRoom, lRoomHF; float flRoomRolloffFactor, flDecayTime, flDecayHFRatio; LONG lReflections; float flReflectionsDelay;
+    LONG lReverb; float flReverbDelay, flDiffusion, flDensity, flHFReference;
+};
+
+struct IDirectSoundBuffer;
+struct IDirectSound : tt::IUnknown {
+    virtual HRESULT WINAPI CreateSoundBuffer(const DSBUFFERDESC *desc, IDirectSoundBuffer **out, tt::IUnknown *outer) = 0;
+    virtual HRESULT WINAPI GetCaps(DSCAPS *caps) = 0;
+    virtual HRESULT WINAPI DuplicateSoundBuffer(IDirectSoundBuffer *src, IDirectSoundBuffer **out) = 0;
+    virtual HRESULT WINAPI SetCooperativeLevel(HWND hwnd, DWORD level) = 0;
+    virtual HRESULT WINAPI Compact() = 0;
+    virtual HRESULT WINAPI GetSpeakerConfig(DWORD *config) = 0;
+    virtual HRESULT WINAPI SetSpeakerConfig(DWORD config) = 0;
+    virtual HRESULT WINAPI Initialize(const GUID *guid) = 0;
+    virtual HRESULT WINAPI VerifyCertification(DWORD *certified) = 0;   /* IDirectSound8 */
+};
+struct IDirectSoundBuffer : tt::IUnknown {
+    virtual HRESULT WINAPI GetCaps(DSBCAPS *caps) = 0;
+    virtual HRESULT WINAPI GetCurrentPosition(DWORD *play, DWORD *write) = 0;
+    virtual HRESULT WINAPI GetFormat(WAVEFORMATEX *fmt, DWORD size, DWORD *written) = 0;
+    virtual HRESULT WINAPI GetVolume(LONG *vol) = 0;
+    virtual HRESULT WINAPI GetPan(LONG *pan) = 0;
+    virtual HRESULT WINAPI GetFrequency(DWORD *freq) = 0;
+    virtual HRESULT WINAPI GetStatus(DWORD *status) = 0;
+    virtual HRESULT WINAPI Initialize(IDirectSound *ds, const DSBUFFERDESC *desc) = 0;
+    virtual HRESULT WINAPI Lock(DWORD offset, DWORD bytes, void **p1, DWORD *n1, void **p2, DWORD *n2, DWORD flags) = 0;
+    virtual HRESULT WINAPI Play(DWORD r1, DWORD prio, DWORD flags) = 0;
+    virtual HRESULT WINAPI SetCurrentPosition(DWORD pos) = 0;
+    virtual HRESULT WINAPI SetFormat(const WAVEFORMATEX *fmt) = 0;
+    virtual HRESULT WINAPI SetVolume(LONG vol) = 0;
+    virtual HRESULT WINAPI SetPan(LONG pan) = 0;
+    virtual HRESULT WINAPI SetFrequency(DWORD freq) = 0;
+    virtual HRESULT WINAPI Stop() = 0;
+    virtual HRESULT WINAPI Unlock(void *p1, DWORD n1, void *p2, DWORD n2) = 0;
+    virtual HRESULT WINAPI Restore() = 0;
+    /* IDirectSoundBuffer8 */
+    virtual HRESULT WINAPI SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results) = 0;
+    virtual HRESULT WINAPI AcquireResources(DWORD flags, DWORD count, DWORD *results) = 0;
+    virtual HRESULT WINAPI GetObjectInPath(const GUID &obj, DWORD index, const GUID &iid, void **out) = 0;
+};
+struct IDirectSoundNotify : tt::IUnknown {
+    virtual HRESULT WINAPI SetNotificationPositions(DWORD count, const DSBPOSITIONNOTIFY *pos) = 0;
+};
+struct IDirectSound3DListener : tt::IUnknown {
+    virtual HRESULT WINAPI GetAllParameters(DS3DLISTENER *l) = 0;
+    virtual HRESULT WINAPI GetDistanceFactor(float *f) = 0;
+    virtual HRESULT WINAPI GetDopplerFactor(float *f) = 0;
+    virtual HRESULT WINAPI GetOrientation(D3DVECTOR *front, D3DVECTOR *top) = 0;
+    virtual HRESULT WINAPI GetPosition(D3DVECTOR *p) = 0;
+    virtual HRESULT WINAPI GetRolloffFactor(float *f) = 0;
+    virtual HRESULT WINAPI GetVelocity(D3DVECTOR *v) = 0;
+    virtual HRESULT WINAPI SetAllParameters(const DS3DLISTENER *l, DWORD apply) = 0;
+    virtual HRESULT WINAPI SetDistanceFactor(float f, DWORD apply) = 0;
+    virtual HRESULT WINAPI SetDopplerFactor(float f, DWORD apply) = 0;
+    virtual HRESULT WINAPI SetOrientation(float xf, float yf, float zf, float xt, float yt, float zt, DWORD apply) = 0;
+    virtual HRESULT WINAPI SetPosition(float x, float y, float z, DWORD apply) = 0;
+    virtual HRESULT WINAPI SetRolloffFactor(float f, DWORD apply) = 0;
+    virtual HRESULT WINAPI SetVelocity(float x, float y, float z, DWORD apply) = 0;
+    virtual HRESULT WINAPI CommitDeferredSettings() = 0;
+};
+struct IDirectSound3DBuffer : tt::IUnknown {
+    virtual HRESULT WINAPI GetAllParameters(DS3DBUFFER *b) = 0;
+    virtual HRESULT WINAPI GetConeAngles(DWORD *inside, DWORD *outside) = 0;
+    virtual HRESULT WINAPI GetConeOrientation(D3DVECTOR *o) = 0;
+    virtual HRESULT WINAPI GetConeOutsideVolume(LONG *v) = 0;
+    virtual HRESULT WINAPI GetMaxDistance(float *d) = 0;
+    virtual HRESULT WINAPI GetMinDistance(float *d) = 0;
+    virtual HRESULT WINAPI GetMode(DWORD *mode) = 0;
+    virtual HRESULT WINAPI GetPosition(D3DVECTOR *p) = 0;
+    virtual HRESULT WINAPI GetVelocity(D3DVECTOR *v) = 0;
+    virtual HRESULT WINAPI SetAllParameters(const DS3DBUFFER *b, DWORD apply) = 0;
+    virtual HRESULT WINAPI SetConeAngles(DWORD inside, DWORD outside, DWORD apply) = 0;
+    virtual HRESULT WINAPI SetConeOrientation(float x, float y, float z, DWORD apply) = 0;
+    virtual HRESULT WINAPI SetConeOutsideVolume(LONG v, DWORD apply) = 0;
+    virtual HRESULT WINAPI SetMaxDistance(float d, DWORD apply) = 0;
+    virtual HRESULT WINAPI SetMinDistance(float d, DWORD apply) = 0;
+    virtual HRESULT WINAPI SetMode(DWORD mode, DWORD apply) = 0;
+    virtual HRESULT WINAPI SetPosition(float x, float y, float z, DWORD apply) = 0;
+    virtual HRESULT WINAPI SetVelocity(float x, float y, float z, DWORD apply) = 0;
+};
+struct IKsPropertySet : tt::IUnknown {
+    virtual HRESULT WINAPI Get(const GUID &set, ULONG id, void *inst, ULONG ninst, void *data, ULONG ndata, ULONG *ret) = 0;
+    virtual HRESULT WINAPI Set(const GUID &set, ULONG id, void *inst, ULONG ninst, void *data, ULONG ndata) = 0;
+    virtual HRESULT WINAPI QuerySupport(const GUID &set, ULONG id, ULONG *support) = 0;
+};
+struct IDirectSoundCaptureBuffer;
+struct IDirectSoundCapture : tt::IUnknown {
+    virtual HRESULT WINAPI CreateCaptureBuffer(const DSCBUFFERDESC *desc, IDirectSoundCaptureBuffer **out, tt::IUnknown *outer) = 0;
+    virtual HRESULT WINAPI GetCaps(DSCCAPS *caps) = 0;
+    virtual HRESULT WINAPI Initialize(const GUID *guid) = 0;
+};
+struct IDirectSoundCaptureBuffer : tt::IUnknown {
+    virtual HRESULT WINAPI GetCaps(DSCBCAPS *caps) = 0;
+    virtual HRESULT WINAPI GetCurrentPosition(DWORD *capture, DWORD *read) = 0;
+    virtual HRESULT WINAPI GetFormat(WAVEFORMATEX *fmt, DWORD size, DWORD *written) = 0;
+    virtual HRESULT WINAPI GetStatus(DWORD *status) = 0;
+    virtual HRESULT WINAPI Initialize(IDirectSoundCapture *dsc, const DSCBUFFERDESC *desc) = 0;
+    virtual HRESULT WINAPI Lock(DWORD offset, DWORD bytes, void **p1, DWORD *n1, void **p2, DWORD *n2, DWORD flags) = 0;
+    virtual HRESULT WINAPI Start(DWORD flags) = 0;
+    virtual HRESULT WINAPI Stop() = 0;
+    virtual HRESULT WINAPI Unlock(void *p1, DWORD n1, void *p2, DWORD n2) = 0;
+    /* IDirectSoundCaptureBuffer8 */
+    virtual HRESULT WINAPI GetObjectInPath(const GUID &obj, DWORD index, const GUID &iid, void **out) = 0;
+    virtual HRESULT WINAPI GetFXStatus(DWORD count, DWORD *status) = 0;
+};
+struct IDirectSoundFullDuplex : tt::IUnknown {
+    virtual HRESULT WINAPI Initialize(const GUID *capture, const GUID *render, const DSCBUFFERDESC *cdesc, const DSBUFFERDESC *rdesc,
+                                      HWND hwnd, DWORD level, IDirectSoundCaptureBuffer **cbuf, IDirectSoundBuffer **rbuf) = 0;
+};
+/* effect parameter interfaces: SetAllParameters/GetAllParameters (I3DL2 adds presets and quality) */
+template <class P> struct IDirectSoundFX : tt::IUnknown {
+    virtual HRESULT WINAPI SetAllParameters(const P *p) = 0;
+    virtual HRESULT WINAPI GetAllParameters(P *p) = 0;
+};
+struct IDirectSoundFXI3DL2Reverb : IDirectSoundFX<DSFXI3DL2Reverb> {
+    virtual HRESULT WINAPI SetPreset(DWORD preset) = 0;
+    virtual HRESULT WINAPI GetPreset(DWORD *preset) = 0;
+    virtual HRESULT WINAPI SetQuality(LONG quality) = 0;
+    virtual HRESULT WINAPI GetQuality(LONG *quality) = 0;
+};
+
+/* WASAPI slices (SDK vtable order) */
+struct IAudioClient_ : tt::IUnknown {
+    virtual HRESULT WINAPI Initialize(int mode, DWORD flags, int64_t dur, int64_t period, const WAVEFORMATEX *fmt, const GUID *session) = 0;
+    virtual HRESULT WINAPI GetBufferSize(UINT32 *frames) = 0;
+    virtual HRESULT WINAPI GetStreamLatency(int64_t *lat) = 0;
+    virtual HRESULT WINAPI GetCurrentPadding(UINT32 *frames) = 0;
+    virtual HRESULT WINAPI IsFormatSupported(int mode, const WAVEFORMATEX *fmt, WAVEFORMATEX **closest) = 0;
+    virtual HRESULT WINAPI GetMixFormat(WAVEFORMATEX **fmt) = 0;
+    virtual HRESULT WINAPI GetDevicePeriod(int64_t *def, int64_t *min) = 0;
+    virtual HRESULT WINAPI Start() = 0;
+    virtual HRESULT WINAPI Stop() = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI SetEventHandle(HANDLE ev) = 0;
+    virtual HRESULT WINAPI GetService(const GUID &iid, void **out) = 0;
+};
+struct IAudioRenderClient_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetBuffer(UINT32 frames, BYTE **data) = 0;
+    virtual HRESULT WINAPI ReleaseBuffer(UINT32 frames, DWORD flags) = 0;
+};
+struct IAudioCaptureClient_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetBuffer(BYTE **data, UINT32 *frames, DWORD *flags, UINT64 *devpos, UINT64 *qpcpos) = 0;
+    virtual HRESULT WINAPI ReleaseBuffer(UINT32 frames) = 0;
+    virtual HRESULT WINAPI GetNextPacketSize(UINT32 *frames) = 0;
+};
+struct IPropertyStore_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetCount(DWORD *n) = 0;
+    virtual HRESULT WINAPI GetAt(DWORD i, PROPERTYKEY *key) = 0;
+    virtual HRESULT WINAPI GetValue(const PROPERTYKEY &key, PROPVARIANT *v) = 0;
+};
+struct IMMDevice_ : tt::IUnknown {
+    virtual HRESULT WINAPI Activate(const GUID &iid, DWORD ctx, void *params, void **out) = 0;
+    virtual HRESULT WINAPI OpenPropertyStore(DWORD access, IPropertyStore_ **out) = 0;
+    virtual HRESULT WINAPI GetId(WCHAR **id) = 0;
+    virtual HRESULT WINAPI GetState(DWORD *state) = 0;
+};
+struct IMMDeviceCollection_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetCount(UINT *n) = 0;
+    virtual HRESULT WINAPI Item(UINT i, IMMDevice_ **out) = 0;
+};
+struct IMMDeviceEnumerator_ : tt::IUnknown {
+    virtual HRESULT WINAPI EnumAudioEndpoints(int flow, DWORD mask, IMMDeviceCollection_ **out) = 0;
+    virtual HRESULT WINAPI GetDefaultAudioEndpoint(int flow, int role, IMMDevice_ **out) = 0;
+    virtual HRESULT WINAPI GetDevice(LPCWSTR id, IMMDevice_ **out) = 0;
+};
+struct IClassFactory_ : tt::IUnknown {
+    virtual HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) = 0;
+    virtual HRESULT WINAPI LockServer(BOOL lock) = 0;
+};
+/* an application's buffer that the effect DMOs call (outside the anonymous namespace: see the
+ * "pure virtual method called" gotcha in CLAUDE.md) */
+struct IMediaBuffer : tt::IUnknown {
+    virtual HRESULT WINAPI SetLength(DWORD len) = 0;
+    virtual HRESULT WINAPI GetMaxLength(DWORD *max) = 0;
+    virtual HRESULT WINAPI GetBufferAndLength(BYTE **buf, DWORD *len) = 0;
+};
+} // namespace tt_ds
+using namespace tt_ds;
+
+namespace tt_ds {
+
+/* ------------------------------------------------------------------ constants */
+
+#define DS_OK_ S_OK
+#define DS_NO_VIRTUALIZATION ((HRESULT)0x0878000A)
+#define DSERR_ALLOCATED ((HRESULT)0x8878000A)
+#define DSERR_CONTROLUNAVAIL ((HRESULT)0x8878001E)
+#define DSERR_INVALIDPARAM E_INVALIDARG
+#define DSERR_INVALIDCALL ((HRESULT)0x88780032)
+#define DSERR_PRIOLEVELNEEDED ((HRESULT)0x88780046)
+#define DSERR_BADFORMAT ((HRESULT)0x88780064)
+#define DSERR_NODRIVER ((HRESULT)0x88780078)
+#define DSERR_ALREADYINITIALIZED ((HRESULT)0x88780082)
+#define DSERR_BUFFERLOST ((HRESULT)0x88780096)
+#define DSERR_UNINITIALIZED ((HRESULT)0x887800AA)
+#define DSERR_BUFFERTOOSMALL ((HRESULT)0x887800B4)
+#define DSERR_DS8_REQUIRED ((HRESULT)0x887800BE)
+#define DSERR_FXUNAVAILABLE ((HRESULT)0x887800DC)
+#define DSERR_OBJECTNOTFOUND ((HRESULT)0x88781161)
+#define DSERR_UNSUPPORTED E_NOTIMPL
+#define DSERR_OUTOFMEMORY E_OUTOFMEMORY
+#define DSERR_NOAGGREGATION CLASS_E_NOAGGREGATION
+#define E_PROP_ID_UNSUPPORTED ((HRESULT)0x80070490)
+
+enum : DWORD {
+    DSSCL_NORMAL = 1, DSSCL_PRIORITY = 2, DSSCL_EXCLUSIVE = 3, DSSCL_WRITEPRIMARY = 4,
+    DSBCAPS_PRIMARYBUFFER = 0x1, DSBCAPS_STATIC = 0x2, DSBCAPS_LOCHARDWARE = 0x4, DSBCAPS_LOCSOFTWARE = 0x8, DSBCAPS_CTRL3D = 0x10,
+    DSBCAPS_CTRLFREQUENCY = 0x20, DSBCAPS_CTRLPAN = 0x40, DSBCAPS_CTRLVOLUME = 0x80, DSBCAPS_CTRLPOSITIONNOTIFY = 0x100,
+    DSBCAPS_CTRLFX = 0x200, DSBCAPS_STICKYFOCUS = 0x4000, DSBCAPS_GLOBALFOCUS = 0x8000, DSBCAPS_GETCURRENTPOSITION2 = 0x10000,
+    DSBCAPS_MUTE3DATMAXDISTANCE = 0x20000, DSBCAPS_LOCDEFER = 0x40000, DSBCAPS_TRUEPLAYPOSITION = 0x80000,
+    DSBPLAY_LOOPING = 0x1, DSBPLAY_LOCHARDWARE = 0x2, DSBPLAY_LOCSOFTWARE = 0x4, DSBPLAY_TERMINATEBY_TIME = 0x8,
+    DSBPLAY_TERMINATEBY_DISTANCE = 0x10, DSBPLAY_TERMINATEBY_PRIORITY = 0x20,
+    DSBSTATUS_PLAYING = 0x1, DSBSTATUS_BUFFERLOST = 0x2, DSBSTATUS_LOOPING = 0x4, DSBSTATUS_LOCHARDWARE = 0x8, DSBSTATUS_LOCSOFTWARE = 0x10,
+    DSBLOCK_FROMWRITECURSOR = 0x1, DSBLOCK_ENTIREBUFFER = 0x2,
+    DSBSIZE_MIN = 4, DSBSIZE_MAX = 0x0FFFFFFF, DSBFREQUENCY_ORIGINAL = 0, DSBFREQUENCY_MIN = 100, DSBFREQUENCY_MAX = 200000,
+    DSBPN_OFFSETSTOP = 0xFFFFFFFF,
+    DSCAPS_PRIMARYMONO = 0x1, DSCAPS_PRIMARYSTEREO = 0x2, DSCAPS_PRIMARY8BIT = 0x4, DSCAPS_PRIMARY16BIT = 0x8, DSCAPS_CONTINUOUSRATE = 0x10,
+    DSCAPS_EMULDRIVER = 0x20, DSCAPS_CERTIFIED = 0x40, DSCAPS_SECONDARYMONO = 0x100, DSCAPS_SECONDARYSTEREO = 0x200,
+    DSCAPS_SECONDARY8BIT = 0x400, DSCAPS_SECONDARY16BIT = 0x800,
+    DSSPEAKER_HEADPHONE = 1, DSSPEAKER_MONO = 2, DSSPEAKER_QUAD = 3, DSSPEAKER_STEREO = 4, DSSPEAKER_SURROUND = 5, DSSPEAKER_5POINT1 = 6,
+    DSSPEAKER_7POINT1 = 7, DSSPEAKER_7POINT1_SURROUND = 8, DSSPEAKER_5POINT1_SURROUND = 9, DSSPEAKER_GEOMETRY_WIDE = 20,
+    DS3D_IMMEDIATE = 0, DS3D_DEFERRED = 1, DS3DMODE_NORMAL = 0, DS3DMODE_HEADRELATIVE = 1, DS3DMODE_DISABLE = 2,
+    DSCBCAPS_WAVEMAPPED = 0x80000000, DSCBCAPS_CTRLFX = 0x200, DSCCAPS_MULTIPLECAPTURE = 0x1, DSCBSTART_LOOPING = 1,
+    DSCBSTATUS_CAPTURING = 1, DSCBSTATUS_LOOPING = 2, DSCBLOCK_ENTIREBUFFER = 1,
+    DSFXR_PRESENT = 0, DSFXR_LOCHARDWARE = 1, DSFXR_LOCSOFTWARE = 2, DSFXR_UNALLOCATED = 3, DSFXR_FAILED = 4, DSFXR_UNKNOWN = 5,
+};
+constexpr LONG DSBVOLUME_MIN = -10000, DSBVOLUME_MAX = 0, DSBPAN_LEFT = -10000, DSBPAN_RIGHT = 10000;
+constexpr float DS3D_DEFAULTMAXDISTANCE = 1e9f, SPEED_OF_SOUND = 343.3f;
+constexpr unsigned MAX_CH = 8;
+
+TT_GUID(IID_IDirectSound, 0x279AFA83, 0x4981, 0x11CE, 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60);
+TT_GUID(IID_IDirectSound8, 0xC50A7E93, 0xF395, 0x4834, 0x9E, 0xF6, 0x7F, 0xA9, 0x9D, 0xE5, 0x09, 0x66);
+TT_GUID(IID_IDirectSoundBuffer, 0x279AFA85, 0x4981, 0x11CE, 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60);
+TT_GUID(IID_IDirectSoundBuffer8, 0x6825A449, 0x7524, 0x4D82, 0x92, 0x0F, 0x50, 0xE3, 0x6A, 0xB3, 0xAB, 0x1E);
+TT_GUID(IID_IDirectSoundNotify, 0xB0210783, 0x89CD, 0x11D0, 0xAF, 0x08, 0x00, 0xA0, 0xC9, 0x25, 0xCD, 0x16);
+TT_GUID(IID_IDirectSound3DListener, 0x279AFA84, 0x4981, 0x11CE, 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60);
+TT_GUID(IID_IDirectSound3DBuffer, 0x279AFA86, 0x4981, 0x11CE, 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60);
+TT_GUID(IID_IDirectSoundCapture, 0xB0210781, 0x89CD, 0x11D0, 0xAF, 0x08, 0x00, 0xA0, 0xC9, 0x25, 0xCD, 0x16);
+TT_GUID(IID_IDirectSoundCaptureBuffer, 0xB0210782, 0x89CD, 0x11D0, 0xAF, 0x08, 0x00, 0xA0, 0xC9, 0x25, 0xCD, 0x16);
+TT_GUID(IID_IDirectSoundCaptureBuffer8, 0x00990DF4, 0x0DBB, 0x4872, 0x83, 0x3E, 0x6D, 0x30, 0x3E, 0x80, 0xAE, 0xB6);
+TT_GUID(IID_IDirectSoundFullDuplex, 0xEDCB4C7A, 0xDAAB, 0x4216, 0xA4, 0x2E, 0x6C, 0x50, 0x59, 0x6D, 0xDC, 0x1D);
+TT_GUID(IID_IKsPropertySet, 0x31EFAC30, 0x515C, 0x11D0, 0xA9, 0xAA, 0x00, 0xAA, 0x00, 0x61, 0xBE, 0x93);
+TT_GUID(CLSID_DirectSound, 0x47D4D946, 0x62E8, 0x11CF, 0x93, 0xBC, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(CLSID_DirectSound8, 0x3901CC3F, 0x84B5, 0x4FA4, 0xBA, 0x35, 0xAA, 0x81, 0x72, 0xB8, 0xA0, 0x9B);
+TT_GUID(CLSID_DirectSoundCapture, 0xB0210780, 0x89CD, 0x11D0, 0xAF, 0x08, 0x00, 0xA0, 0xC9, 0x25, 0xCD, 0x16);
+TT_GUID(CLSID_DirectSoundCapture8, 0xE4BCAC13, 0x7F99, 0x4908, 0x9A, 0x8E, 0x74, 0xE3, 0xBF, 0x24, 0xB6, 0xE1);
+TT_GUID(CLSID_DirectSoundFullDuplex, 0xFEA4300C, 0x7959, 0x4147, 0xB2, 0x6A, 0x23, 0x77, 0xB9, 0xE7, 0xA9, 0x1D);
+TT_GUID(DSDEVID_DefaultPlayback, 0xDEF00000, 0x9C6D, 0x47ED, 0xAA, 0xF1, 0x4D, 0xDA, 0x8F, 0x2B, 0x5C, 0x03);
+TT_GUID(DSDEVID_DefaultCapture, 0xDEF00001, 0x9C6D, 0x47ED, 0xAA, 0xF1, 0x4D, 0xDA, 0x8F, 0x2B, 0x5C, 0x03);
+TT_GUID(DSDEVID_DefaultVoicePlayback, 0xDEF00002, 0x9C6D, 0x47ED, 0xAA, 0xF1, 0x4D, 0xDA, 0x8F, 0x2B, 0x5C, 0x03);
+TT_GUID(DSDEVID_DefaultVoiceCapture, 0xDEF00003, 0x9C6D, 0x47ED, 0xAA, 0xF1, 0x4D, 0xDA, 0x8F, 0x2B, 0x5C, 0x03);
+TT_GUID(DS3DALG_NO_VIRTUALIZATION, 0xC241333F, 0x1C1B, 0x11D2, 0x94, 0xF5, 0x00, 0xC0, 0x4F, 0xC2, 0x8A, 0xCA);
+TT_GUID(DS3DALG_HRTF_FULL, 0xC2413340, 0x1C1B, 0x11D2, 0x94, 0xF5, 0x00, 0xC0, 0x4F, 0xC2, 0x8A, 0xCA);
+TT_GUID(DS3DALG_HRTF_LIGHT, 0xC2413342, 0x1C1B, 0x11D2, 0x94, 0xF5, 0x00, 0xC0, 0x4F, 0xC2, 0x8A, 0xCA);
+TT_GUID(GUID_All_Objects, 0xAA114DE5, 0xC262, 0x4169, 0xA1, 0xC8, 0x23, 0xD6, 0x98, 0xCC, 0x73, 0xB5);
+TT_GUID(GUID_NULL_, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+TT_GUID(KSDATAFORMAT_SUBTYPE_PCM_, 0x00000001, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71);
+TT_GUID(KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_, 0x00000003, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71);
+TT_GUID(CLSID_MMDeviceEnumerator_, 0xBCDE0395, 0xE52F, 0x467C, 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E);
+TT_GUID(IID_IMMDeviceEnumerator_, 0xA95664D2, 0x9614, 0x4F35, 0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6);
+TT_GUID(IID_IAudioClient_, 0x1CB9AD4C, 0xDBFA, 0x4C32, 0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2);
+TT_GUID(IID_IAudioRenderClient_, 0xF294ACFC, 0x3146, 0x4483, 0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2);
+TT_GUID(IID_IAudioCaptureClient_, 0xC8ADBD64, 0xE71E, 0x48A0, 0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17);
+TT_GUID(FMTID_Device_, 0xA45C254E, 0xDF1C, 0x4EFD, 0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0);
+TT_GUID(FMTID_AudioEndpoint_, 0x1DA5D803, 0xD492, 0x4EDD, 0x8C, 0x23, 0xE0, 0xC0, 0xFF, 0xEE, 0x7F, 0x0E);
+const PROPERTYKEY PKEY_Device_FriendlyName_ = { FMTID_Device_, 14 };
+const PROPERTYKEY PKEY_AudioEndpoint_GUID_ = { FMTID_AudioEndpoint_, 4 };
+
+struct K32 {
+    HANDLE (WINAPI *CreateEventW)(void *, BOOL, BOOL, const WCHAR *);
+    BOOL (WINAPI *SetEvent)(HANDLE);
+    BOOL (WINAPI *CloseHandle)(HANDLE);
+    HANDLE (WINAPI *CreateThread)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
+    DWORD (WINAPI *WaitForMultipleObjects)(DWORD, const HANDLE *, BOOL, DWORD);
+    DWORD (WINAPI *WaitForSingleObject)(HANDLE, DWORD);
+    BOOL (WINAPI *SetThreadPriority)(HANDLE, int);
+    int (WINAPI *WideCharToMultiByte)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
+    int (WINAPI *MultiByteToWideChar)(UINT, DWORD, const char *, int, WCHAR *, int);
+    HRESULT (WINAPI *PropVariantClear)(PROPVARIANT *);
+};
+enum SampleKind { K_U8, K_S16, K_S24, K_S32, K_F32 };
+struct Fmt {
+    SampleKind kind = K_S16;
+    unsigned ch = 2, bytes = 2, block = 4;
+    DWORD rate = 44100, mask = 3;
+};
+/* millibels -> linear amplitude */
+inline float mb_gain(double mb) { return mb <= DSBVOLUME_MIN ? 0.0f : (float)pow(10.0, mb / 2000.0); }
+typedef BOOL (WINAPI *DSENUMCALLBACKW)(GUID *guid, const WCHAR *desc, const WCHAR *module, void *ctx);
+typedef BOOL (WINAPI *DSENUMCALLBACKA)(GUID *guid, const char *desc, const char *module, void *ctx);
+struct EnumA { DSENUMCALLBACKA cb; void *ctx; };
+/* defined in one dsound*.cpp file and used by the others */
+const K32 &k32();
+std::vector<BYTE> copy_format(const WAVEFORMATEX *w);
+bool endpoint_guid(IMMDevice_ *dev, GUID *g, WCHAR **name);
+IMMDeviceEnumerator_ *enumerator();
+HRESULT find_endpoint(int flow, const GUID *want, IMMDevice_ **out, GUID *resolved);
+HRESULT parse_format(const WAVEFORMATEX *w, Fmt *f);
+HANDLE new_event();
+HANDLE start_thread(DWORD (WINAPI *fn)(void *), void *arg);
+HRESULT enumerate(int flow, DSENUMCALLBACKW cb, void *ctx);
+BOOL WINAPI enum_a(GUID *guid, const WCHAR *desc, const WCHAR *module, void *ctx);
+/* ------------------------------------------------------------------ effects (DSP side) */
+
+/* the processing half of an effect object: runs in the mixer, in place on interleaved floats */
+struct DmoState;
+struct FxCore {
+    pthread_mutex_t *lock = nullptr;   /* the device lock while attached to a buffer (parameter changes take it) */
+    DmoState *dmo = nullptr;           /* the effect's DMO side (effects-as-DMOs below) */
+    unsigned rate = 48000, ch = 2;
+    virtual void configure(unsigned r, unsigned c) = 0;   /* sizes the state; never called from the mix path */
+    virtual void process(float *buf, UINT32 frames) = 0;
+    virtual ~FxCore() {}
+};
+/* a buffer's effect: its DMO types become the buffer's format (wfx), and stay while attached */
+void dmo_attach(DmoState *d, const BYTE *wfx, size_t n);
+void dmo_detach(DmoState *d);
+/* the standard effects: a COM object answering IUnknown and its parameter interface */
+HRESULT create_fx(const GUID &clsid, tt::IUnknown **obj, FxCore **core);
+
+/* ------------------------------------------------------------------ device and buffers */
+
+struct Shared {   /* sound data shared by a buffer and its duplicates */
+    LONG refs = 1;
+    BYTE *mem = nullptr;
+    DWORD len = 0;
+    LONG locked = 0;   /* bytes locked and not yet unlocked */
+    std::vector<std::pair<DWORD, DWORD>> regions;   /* locked pieces (offset, bytes): Lock/Unlock track them like Windows */
+    ~Shared() { free(mem); }
+};
+struct FxSlot { GUID clsid; tt::IUnknown *obj; FxCore *core; };
+struct Listener { DS3DLISTENER cur, pend; bool dirty = false; };
+class Buffer;
+class CaptureBuffer;
+
+const DS3DLISTENER default_listener = { sizeof(DS3DLISTENER), { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 1 }, { 0, 1, 0 }, 1.0f, 1.0f, 1.0f };
+const DS3DBUFFER default_3d = { sizeof(DS3DBUFFER), { 0, 0, 0 }, { 0, 0, 0 }, 360, 360, { 0, 0, 1 }, 0, 1.0f, DS3D_DEFAULTMAXDISTANCE, DS3DMODE_NORMAL };
+
+struct Device {
+    LONG refs = 1;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    bool ds8 = false, dead = false;
+    GUID guid = {};
+    IAudioClient_ *client = nullptr;
+    IAudioRenderClient_ *render = nullptr;
+    HANDLE event = nullptr, quit = nullptr, thread = nullptr;
+    UINT32 bufsize = 0, rate = 48000, ch = 2;
+    DWORD mask = 3;
+    std::vector<Buffer *> buffers;   /* secondary buffers */
+    Buffer *primary = nullptr;
+    DWORD level = DSSCL_NORMAL;
+    std::vector<BYTE> primary_fmt;
+    LONG master_vol = 0, master_pan = 0;
+    float master[MAX_CH];
+    Listener lis;
+    /* speakers for 3D panning (LFE excluded), sorted by azimuth */
+    unsigned nspk = 0;
+    int spk_ch[MAX_CH], fl = -1, fr = -1;
+    float spk_az[MAX_CH];
+    std::vector<float> mix, tmp;     /* bufsize * channels, allocated at open */
+    HANDLE pend[64];                 /* notification events to signal after the lock is dropped */
+    unsigned npend = 0;
+    UINT64 mixed = 0;                /* device frames mixed */
+
+    Device() { for (float &m : master) m = 1.0f; lis.cur = lis.pend = default_listener; }
+    void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    void release();
+    HRESULT open(IMMDevice_ *dev);
+    void shutdown();
+    void mix_locked(float *out, UINT32 frames);
+    void queue_event(HANDLE h)
+    {
+        if (!h) return;
+        if (npend < sizeof pend / sizeof *pend) pend[npend++] = h;
+        else k32().SetEvent(h);
+    }
+    void flush_events()   /* lock held by the caller: copies, then signals unlocked */
+    {
+        HANDLE hs[sizeof pend / sizeof *pend];
+        unsigned n = npend;
+        memcpy(hs, pend, n * sizeof *hs);
+        npend = 0;
+        pthread_mutex_unlock(&lock);
+        for (unsigned i = 0; i < n; i++) k32().SetEvent(hs[i]);
+        pthread_mutex_lock(&lock);
+    }
+    void recalc_master()
+    {
+        float g = mb_gain(master_vol);
+        for (unsigned c = 0; c < MAX_CH; c++) master[c] = g;
+        if (fl >= 0 && fr >= 0) {
+            if (master_pan > 0) master[fl] = mb_gain(master_vol - master_pan);
+            if (master_pan < 0) master[fr] = mb_gain(master_vol + master_pan);
+        }
+    }
+    void recalc_3d_all();
+    DWORD speaker_config() const
+    {
+        switch (ch) {
+        case 1: return DSSPEAKER_MONO;
+        case 4: return DSSPEAKER_QUAD;
+        case 6: return mask == 0x60F ? DSSPEAKER_5POINT1_SURROUND : DSSPEAKER_5POINT1;
+        case 8: return mask == 0x63F ? DSSPEAKER_7POINT1_SURROUND : DSSPEAKER_7POINT1;
+        default: return DSSPEAKER_STEREO | DSSPEAKER_GEOMETRY_WIDE << 16;
+        }
+    }
+};
+/* 3D vector helpers */
+struct V3 { float x, y, z; };
+inline V3 v3(const D3DVECTOR &v) { return { v.x, v.y, v.z }; }
+inline V3 operator-(V3 a, V3 b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
+inline V3 operator*(V3 a, float s) { return { a.x * s, a.y * s, a.z * s }; }
+inline float dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+inline V3 cross(V3 a, V3 b) { return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x }; }
+inline float len(V3 a) { return sqrtf(dot(a, a)); }
+inline V3 norm(V3 a) { float l = len(a); return l > 1e-12f ? a * (1.0f / l) : V3{ 0, 0, 0 }; }
+/* reference counting with one count per interface, like dsound: the object lives while any
+ * interface has references (tear-offs are members of the object) */
+template <class I, class Owner> class TearOff : public I {
+protected:
+    Owner *o_;
+    LONG ref_ = 0;
+public:
+    explicit TearOff(Owner *o) : o_(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
+    ULONG WINAPI AddRef() override { LONG r = __atomic_add_fetch(&ref_, 1, __ATOMIC_ACQ_REL); if (r == 1) o_->iface_up(); return (ULONG)r; }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_load_n(&ref_, __ATOMIC_ACQUIRE);
+        if (r <= 0) return 0;
+        r = __atomic_sub_fetch(&ref_, 1, __ATOMIC_ACQ_REL);
+        if (!r) o_->iface_down();
+        return (ULONG)r;
+    }
+};
+
+class Buffer;
+class Notify final : public TearOff<IDirectSoundNotify, Buffer> {
+public:
+    using TearOff::TearOff;
+    HRESULT WINAPI SetNotificationPositions(DWORD count, const DSBPOSITIONNOTIFY *pos) override;
+};
+class Buffer3D final : public TearOff<IDirectSound3DBuffer, Buffer> {
+public:
+    using TearOff::TearOff;
+    HRESULT WINAPI GetAllParameters(DS3DBUFFER *b) override;
+    HRESULT WINAPI GetConeAngles(DWORD *inside, DWORD *outside) override;
+    HRESULT WINAPI GetConeOrientation(D3DVECTOR *o) override;
+    HRESULT WINAPI GetConeOutsideVolume(LONG *v) override;
+    HRESULT WINAPI GetMaxDistance(float *d) override;
+    HRESULT WINAPI GetMinDistance(float *d) override;
+    HRESULT WINAPI GetMode(DWORD *mode) override;
+    HRESULT WINAPI GetPosition(D3DVECTOR *p) override;
+    HRESULT WINAPI GetVelocity(D3DVECTOR *v) override;
+    HRESULT WINAPI SetAllParameters(const DS3DBUFFER *b, DWORD apply) override;
+    HRESULT WINAPI SetConeAngles(DWORD inside, DWORD outside, DWORD apply) override;
+    HRESULT WINAPI SetConeOrientation(float x, float y, float z, DWORD apply) override;
+    HRESULT WINAPI SetConeOutsideVolume(LONG v, DWORD apply) override;
+    HRESULT WINAPI SetMaxDistance(float d, DWORD apply) override;
+    HRESULT WINAPI SetMinDistance(float d, DWORD apply) override;
+    HRESULT WINAPI SetMode(DWORD mode, DWORD apply) override;
+    HRESULT WINAPI SetPosition(float x, float y, float z, DWORD apply) override;
+    HRESULT WINAPI SetVelocity(float x, float y, float z, DWORD apply) override;
+private:
+    template <class F> HRESULT set(DWORD apply, F f);
+};
+class Listener3D final : public TearOff<IDirectSound3DListener, Buffer> {
+public:
+    using TearOff::TearOff;
+    HRESULT WINAPI GetAllParameters(DS3DLISTENER *l) override;
+    HRESULT WINAPI GetDistanceFactor(float *f) override;
+    HRESULT WINAPI GetDopplerFactor(float *f) override;
+    HRESULT WINAPI GetOrientation(D3DVECTOR *front, D3DVECTOR *top) override;
+    HRESULT WINAPI GetPosition(D3DVECTOR *p) override;
+    HRESULT WINAPI GetRolloffFactor(float *f) override;
+    HRESULT WINAPI GetVelocity(D3DVECTOR *v) override;
+    HRESULT WINAPI SetAllParameters(const DS3DLISTENER *l, DWORD apply) override;
+    HRESULT WINAPI SetDistanceFactor(float f, DWORD apply) override;
+    HRESULT WINAPI SetDopplerFactor(float f, DWORD apply) override;
+    HRESULT WINAPI SetOrientation(float xf, float yf, float zf, float xt, float yt, float zt, DWORD apply) override;
+    HRESULT WINAPI SetPosition(float x, float y, float z, DWORD apply) override;
+    HRESULT WINAPI SetRolloffFactor(float f, DWORD apply) override;
+    HRESULT WINAPI SetVelocity(float x, float y, float z, DWORD apply) override;
+    HRESULT WINAPI CommitDeferredSettings() override;
+private:
+    template <class F> HRESULT set(DWORD apply, F f);
+};
+template <class Owner> class KsProps final : public TearOff<IKsPropertySet, Owner> {
+public:
+    using TearOff<IKsPropertySet, Owner>::TearOff;
+    /* no property sets (EAX and the like) are supported, as on Windows since Vista */
+    HRESULT WINAPI Get(const GUID &, ULONG, void *, ULONG, void *, ULONG, ULONG *ret) override { if (ret) *ret = 0; return E_PROP_ID_UNSUPPORTED; }
+    HRESULT WINAPI Set(const GUID &, ULONG, void *, ULONG, void *, ULONG) override { return E_PROP_ID_UNSUPPORTED; }
+    HRESULT WINAPI QuerySupport(const GUID &, ULONG, ULONG *support) override { if (support) *support = 0; return E_PROP_ID_UNSUPPORTED; }
+};
+
+constexpr uint64_t ONE = 1ull << 32;
+
+class Buffer final : public IDirectSoundBuffer {
+public:
+    LONG ref_ = 1, ifaces_ = 1;
+    Device *dev;
+    bool primary, lost = false;
+    Shared *data = nullptr;
+    DWORD flags = 0;
+    std::vector<BYTE> wfx;
+    Fmt fmt;
+    DWORD freq = 0;
+    LONG vol = 0, pan = 0;
+    bool playing = false, looping = false;
+    bool acquired = false;   /* DSBCAPS_LOCDEFER: resources taken by AcquireResources or Play (kept until release) */
+    uint64_t pos = 0, step = ONE;   /* mix position and per-device-frame advance, 32.32 source frames */
+    UINT32 dev_mixed = 0;           /* device frames mixed since Play/SetCurrentPosition (caps the play cursor's lag) */
+    float mat[MAX_CH][MAX_CH];      /* [device channel][source channel] */
+    float doppler = 1.0f;
+    DS3DBUFFER cur3d = default_3d, pend3d = default_3d;
+    bool dirty3d = false;
+    std::vector<DSBPOSITIONNOTIFY> notifies;   /* sorted, DSBPN_OFFSETSTOP first */
+    std::vector<FxSlot> fx;
+    Notify notify_if{ this };
+    Buffer3D b3d_if{ this };
+    Listener3D lis_if{ this };
+    KsProps<Buffer> ks_if{ this };
+
+    Buffer(Device *d, bool prim) : dev(d), primary(prim) { d->addref(); memset(mat, 0, sizeof mat); }
+    ~Buffer()
+    {
+        for (FxSlot &s : fx) { s.core->lock = nullptr; if (s.core->dmo) dmo_detach(s.core->dmo); s.obj->Release(); }
+        if (data && !__atomic_sub_fetch(&data->refs, 1, __ATOMIC_ACQ_REL)) delete data;
+        dev->release();
+    }
+    void iface_up() { __atomic_add_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL); }
+    void iface_down();
+
+    DWORD nframes() const { return data ? data->len / fmt.block : 0; }
+    bool is3d() const { return (flags & DSBCAPS_CTRL3D) && cur3d.dwMode != DS3DMODE_DISABLE; }
+    void recalc();                       /* device lock held */
+    DWORD play_cursor_locked();
+    void stop_locked(bool to_play_cursor);
+    void mix(float *acc, UINT32 frames);
+    HRESULT alloc_primary(const Fmt &nf)   /* the primary buffer's memory: 100 ms of its format, silent */
+    {
+        /* its size stays what it was first, whatever SetFormat sets later (Windows; Wine's ds3d.c) */
+        DWORD n = data && data->len ? data->len : nf.rate / 10 * nf.block;
+        BYTE *mem = (BYTE *)calloc(1, n ? n : nf.block);
+        if (!mem) return DSERR_OUTOFMEMORY;
+        if (nf.kind == K_U8) memset(mem, 0x80, n);
+        if (!data) data = new Shared();
+        free(data->mem);
+        data->mem = mem; data->len = n ? n : nf.block;
+        fmt = nf;
+        pos = 0;
+        return DS_OK_;
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override { LONG r = __atomic_add_fetch(&ref_, 1, __ATOMIC_ACQ_REL); if (r == 1) iface_up(); return (ULONG)r; }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_load_n(&ref_, __ATOMIC_ACQUIRE);
+        if (r <= 0) return 0;   /* the primary buffer's count stops at 0 (it belongs to the device) */
+        r = __atomic_sub_fetch(&ref_, 1, __ATOMIC_ACQ_REL);
+        if (!r) iface_down();
+        return (ULONG)r;
+    }
+    HRESULT WINAPI GetCaps(DSBCAPS *caps) override;
+    HRESULT WINAPI GetCurrentPosition(DWORD *play, DWORD *write) override;
+    HRESULT WINAPI GetFormat(WAVEFORMATEX *f, DWORD size, DWORD *written) override;
+    HRESULT WINAPI GetVolume(LONG *v) override;
+    HRESULT WINAPI GetPan(LONG *p) override;
+    HRESULT WINAPI GetFrequency(DWORD *f) override;
+    HRESULT WINAPI GetStatus(DWORD *s) override;
+    HRESULT WINAPI Initialize(IDirectSound *, const DSBUFFERDESC *) override { return DSERR_ALREADYINITIALIZED; }
+    HRESULT WINAPI Lock(DWORD offset, DWORD bytes, void **p1, DWORD *n1, void **p2, DWORD *n2, DWORD flags) override;
+    HRESULT WINAPI Play(DWORD r1, DWORD prio, DWORD flags) override;
+    HRESULT WINAPI SetCurrentPosition(DWORD pos) override;
+    HRESULT WINAPI SetFormat(const WAVEFORMATEX *f) override;
+    HRESULT WINAPI SetVolume(LONG v) override;
+    HRESULT WINAPI SetPan(LONG p) override;
+    HRESULT WINAPI SetFrequency(DWORD f) override;
+    HRESULT WINAPI Stop() override;
+    HRESULT WINAPI Unlock(void *p1, DWORD n1, void *p2, DWORD n2) override;
+    HRESULT WINAPI Restore() override;
+    HRESULT WINAPI SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results) override;
+    HRESULT WINAPI AcquireResources(DWORD flags, DWORD count, DWORD *results) override;
+    HRESULT WINAPI GetObjectInPath(const GUID &obj, DWORD index, const GUID &iid, void **out) override;
+};
+/* Reference counting as dsound does it: IDirectSound/IDirectSound8 share one count, IUnknown has its
+ * own (Wine's Windows-verified dsound8.c), and the object lives while any interface has references.
+ * Inside a full-duplex object the counts feed the duplex object's instead, and IUnknown is its. */
+class FullDuplex;
+void duplex_iface_up(FullDuplex *f);
+void duplex_iface_down(FullDuplex *f);
+tt::IUnknown *duplex_unknown(FullDuplex *f);
+HRESULT duplex_qi(FullDuplex *f, const GUID &iid, void **out);
+
+class DSound final : public IDirectSound {
+    LONG ref_ = 1, ifaces_ = 1;
+    TearOff<tt::IUnknown, DSound> unk_{ this };
+public:
+    Device *dev = nullptr;
+    bool ds8;
+    FullDuplex *owner = nullptr;   /* part of a full-duplex object: no counts of its own */
+    explicit DSound(bool v8, FullDuplex *fd = nullptr) : ds8(v8), owner(fd) { if (fd) ref_ = ifaces_ = 0; }
+    void *mta_cookie = nullptr;
+    void iface_up() { if (owner) duplex_iface_up(owner); else __atomic_add_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL); }
+    void iface_down() { if (owner) duplex_iface_down(owner); else if (!__atomic_sub_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL)) delete this; }
+    ULONG WINAPI AddRef() override { LONG r = __atomic_add_fetch(&ref_, 1, __ATOMIC_ACQ_REL); if (r == 1) iface_up(); return (ULONG)r; }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_load_n(&ref_, __ATOMIC_ACQUIRE);
+        if (r <= 0) return 0;
+        r = __atomic_sub_fetch(&ref_, 1, __ATOMIC_ACQ_REL);
+        if (!r) iface_down();
+        return (ULONG)r;
+    }
+    ~DSound()
+    {
+        typedef HRESULT (WINAPI *dec_t)(void *);
+        if (mta_cookie) if (auto dec = (dec_t)tt_builtin_lookup("ole32", "CoDecrementMTAUsage")) dec(mta_cookie);
+        if (!dev) return;
+        dev->shutdown();
+        pthread_mutex_lock(&dev->lock);
+        for (Buffer *b : dev->buffers) b->playing = false;
+        Buffer *p = dev->primary;
+        dev->primary = nullptr;
+        pthread_mutex_unlock(&dev->lock);
+        if (p) delete p;   /* the primary buffer belongs to the object */
+        dev->release();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        if (iid == IID_IDirectSound || (ds8 && iid == IID_IDirectSound8)) { AddRef(); *out = this; return S_OK; }
+        if (iid == IID_IUnknown) { tt::IUnknown *u = owner ? duplex_unknown(owner) : &unk_; u->AddRef(); *out = u; return S_OK; }
+        if (owner) return duplex_qi(owner, iid, out);   /* the duplex object's other interfaces */
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI CreateSoundBuffer(const DSBUFFERDESC *desc, IDirectSoundBuffer **out, tt::IUnknown *outer) override;
+    HRESULT WINAPI GetCaps(DSCAPS *caps) override;
+    HRESULT WINAPI DuplicateSoundBuffer(IDirectSoundBuffer *src, IDirectSoundBuffer **out) override;
+    HRESULT WINAPI SetCooperativeLevel(HWND hwnd, DWORD level) override;
+    HRESULT WINAPI Compact() override
+    {
+        if (!dev) return DSERR_UNINITIALIZED;
+        tt::ScopedLock l(dev->lock);
+        return dev->level < DSSCL_PRIORITY ? DSERR_PRIOLEVELNEEDED : DS_OK_;
+    }
+    HRESULT WINAPI GetSpeakerConfig(DWORD *config) override
+    {
+        if (!dev) return DSERR_UNINITIALIZED;
+        if (!config) return DSERR_INVALIDPARAM;
+        *config = dev->speaker_config();
+        return DS_OK_;
+    }
+    /* the speaker layout is the endpoint's (set in the desktop's sound settings): a no-op since Vista */
+    HRESULT WINAPI SetSpeakerConfig(DWORD) override { return dev ? DS_OK_ : DSERR_UNINITIALIZED; }
+    HRESULT WINAPI Initialize(const GUID *guid) override;
+    HRESULT WINAPI VerifyCertification(DWORD *certified) override
+    {
+        if (!dev) return DSERR_UNINITIALIZED;
+        if (!certified) return DSERR_INVALIDPARAM;
+        *certified = 0;   /* DS_CERTIFIED */
+        return DS_OK_;
+    }
+};
+} // namespace tt_ds

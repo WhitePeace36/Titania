@@ -1,0 +1,426 @@
+/* dsound_ds.cpp: IDirectSoundNotify, IDirectSound3DBuffer/3DListener, IDirectSound8, enumeration (split from dsound.cpp) */
+#include "dsound_internal.h"
+
+namespace tt_ds {
+
+/* ------------------------------------------------------------------ IDirectSoundNotify */
+
+HRESULT WINAPI Notify::SetNotificationPositions(DWORD count, const DSBPOSITIONNOTIFY *pos)
+{
+    if (count && !pos) return DSERR_INVALIDPARAM;
+    if (count > 100000 /* DSBNOTIFICATIONS_MAX */) return DSERR_INVALIDPARAM;
+    Buffer *b = o_;
+    std::vector<DSBPOSITIONNOTIFY> n(pos, pos + count);
+    tt::ScopedLock l(b->dev->lock);
+    if (b->playing) return DSERR_INVALIDCALL;
+    for (const DSBPOSITIONNOTIFY &x : n) if (x.dwOffset != DSBPN_OFFSETSTOP && x.dwOffset >= b->data->len) return DSERR_INVALIDPARAM;
+    for (size_t i = 1; i < n.size(); i++)   /* stable: DSBPN_OFFSETSTOP first, then by offset */
+        for (size_t j = i; j > 0; j--) {
+            DWORD a = n[j - 1].dwOffset + 1, c = n[j].dwOffset + 1;   /* OFFSETSTOP wraps to 0 */
+            if (a <= c) break;
+            std::swap(n[j - 1], n[j]);
+        }
+    b->notifies.swap(n);
+    return DS_OK_;
+}
+
+/* ------------------------------------------------------------------ IDirectSound3DBuffer */
+
+bool vec_ok(float x, float y, float z) { return x == x && y == y && z == z; }   /* no NaN */
+
+template <class F> HRESULT Buffer3D::set(DWORD apply, F f)
+{
+    if (apply > DS3D_DEFERRED) return DSERR_INVALIDPARAM;
+    Buffer *b = o_;
+    tt::ScopedLock l(b->dev->lock);
+    f(b->pend3d);
+    if (apply == DS3D_IMMEDIATE) { f(b->cur3d); b->recalc(); }
+    else b->dirty3d = true;
+    return DS_OK_;
+}
+HRESULT WINAPI Buffer3D::GetAllParameters(DS3DBUFFER *p)
+{
+    if (!p || p->dwSize != sizeof(DS3DBUFFER)) return DSERR_INVALIDPARAM;
+    tt::ScopedLock l(o_->dev->lock);
+    *p = o_->pend3d;
+    p->dwSize = sizeof(DS3DBUFFER);
+    return DS_OK_;
+}
+#define GET3D(expr) do { tt::ScopedLock l(o_->dev->lock); const DS3DBUFFER &B = o_->pend3d; expr; } while (0)
+HRESULT WINAPI Buffer3D::GetConeAngles(DWORD *in, DWORD *out)
+{
+    if (!in && !out) return DSERR_INVALIDPARAM;
+    GET3D(if (in) *in = B.dwInsideConeAngle; if (out) *out = B.dwOutsideConeAngle);
+    return DS_OK_;
+}
+HRESULT WINAPI Buffer3D::GetConeOrientation(D3DVECTOR *v) { if (!v) return DSERR_INVALIDPARAM; GET3D(*v = B.vConeOrientation); return DS_OK_; }
+HRESULT WINAPI Buffer3D::GetConeOutsideVolume(LONG *v) { if (!v) return DSERR_INVALIDPARAM; GET3D(*v = B.lConeOutsideVolume); return DS_OK_; }
+HRESULT WINAPI Buffer3D::GetMaxDistance(float *d) { if (!d) return DSERR_INVALIDPARAM; GET3D(*d = B.flMaxDistance); return DS_OK_; }
+HRESULT WINAPI Buffer3D::GetMinDistance(float *d) { if (!d) return DSERR_INVALIDPARAM; GET3D(*d = B.flMinDistance); return DS_OK_; }
+HRESULT WINAPI Buffer3D::GetMode(DWORD *m) { if (!m) return DSERR_INVALIDPARAM; GET3D(*m = B.dwMode); return DS_OK_; }
+HRESULT WINAPI Buffer3D::GetPosition(D3DVECTOR *v) { if (!v) return DSERR_INVALIDPARAM; GET3D(*v = B.vPosition); return DS_OK_; }
+HRESULT WINAPI Buffer3D::GetVelocity(D3DVECTOR *v) { if (!v) return DSERR_INVALIDPARAM; GET3D(*v = B.vVelocity); return DS_OK_; }
+#undef GET3D
+bool params3d_ok(const DS3DBUFFER &p)
+{
+    return p.dwInsideConeAngle <= 360 && p.dwOutsideConeAngle <= 360 && p.dwInsideConeAngle <= p.dwOutsideConeAngle &&
+           p.lConeOutsideVolume >= DSBVOLUME_MIN && p.lConeOutsideVolume <= DSBVOLUME_MAX && p.flMinDistance > 0 &&
+           p.flMaxDistance > 0 && p.dwMode <= DS3DMODE_DISABLE && vec_ok(p.vPosition.x, p.vPosition.y, p.vPosition.z) &&
+           vec_ok(p.vVelocity.x, p.vVelocity.y, p.vVelocity.z) && vec_ok(p.vConeOrientation.x, p.vConeOrientation.y, p.vConeOrientation.z);
+}
+HRESULT WINAPI Buffer3D::SetAllParameters(const DS3DBUFFER *p, DWORD apply)
+{
+    if (!p || p->dwSize != sizeof(DS3DBUFFER) || !params3d_ok(*p)) return DSERR_INVALIDPARAM;
+    DS3DBUFFER v = *p;
+    return set(apply, [&](DS3DBUFFER &b) { b = v; });
+}
+HRESULT WINAPI Buffer3D::SetConeAngles(DWORD in, DWORD out, DWORD apply)
+{
+    if (in > 360 || out > 360 || in > out) return DSERR_INVALIDPARAM;
+    return set(apply, [&](DS3DBUFFER &b) { b.dwInsideConeAngle = in; b.dwOutsideConeAngle = out; });
+}
+HRESULT WINAPI Buffer3D::SetConeOrientation(float x, float y, float z, DWORD apply)
+{
+    if (!vec_ok(x, y, z)) return DSERR_INVALIDPARAM;
+    return set(apply, [&](DS3DBUFFER &b) { b.vConeOrientation = { x, y, z }; });
+}
+HRESULT WINAPI Buffer3D::SetConeOutsideVolume(LONG v, DWORD apply)
+{
+    if (v < DSBVOLUME_MIN || v > DSBVOLUME_MAX) return DSERR_INVALIDPARAM;
+    return set(apply, [&](DS3DBUFFER &b) { b.lConeOutsideVolume = v; });
+}
+HRESULT WINAPI Buffer3D::SetMaxDistance(float d, DWORD apply)
+{
+    if (!(d > 0)) return DSERR_INVALIDPARAM;
+    return set(apply, [&](DS3DBUFFER &b) { b.flMaxDistance = d; });
+}
+HRESULT WINAPI Buffer3D::SetMinDistance(float d, DWORD apply)
+{
+    if (!(d > 0)) return DSERR_INVALIDPARAM;
+    return set(apply, [&](DS3DBUFFER &b) { b.flMinDistance = d; });
+}
+HRESULT WINAPI Buffer3D::SetMode(DWORD m, DWORD apply)
+{
+    if (m > DS3DMODE_DISABLE) return DSERR_INVALIDPARAM;
+    return set(apply, [&](DS3DBUFFER &b) { b.dwMode = m; });
+}
+/* positions may be NaN (Windows takes and returns them, Wine's ds3d.c; bug: DSERR_INVALIDPARAM) */
+HRESULT WINAPI Buffer3D::SetPosition(float x, float y, float z, DWORD apply)
+{
+    return set(apply, [&](DS3DBUFFER &b) { b.vPosition = { x, y, z }; });
+}
+HRESULT WINAPI Buffer3D::SetVelocity(float x, float y, float z, DWORD apply)
+{
+    if (!vec_ok(x, y, z)) return DSERR_INVALIDPARAM;
+    return set(apply, [&](DS3DBUFFER &b) { b.vVelocity = { x, y, z }; });
+}
+
+/* ------------------------------------------------------------------ IDirectSound3DListener */
+
+template <class F> HRESULT Listener3D::set(DWORD apply, F f)
+{
+    if (apply > DS3D_DEFERRED) return DSERR_INVALIDPARAM;
+    Device *d = o_->dev;
+    tt::ScopedLock l(d->lock);
+    f(d->lis.pend);
+    if (apply == DS3D_IMMEDIATE) { f(d->lis.cur); d->recalc_3d_all(); }
+    else d->lis.dirty = true;
+    return DS_OK_;
+}
+#define GETL(expr) do { tt::ScopedLock l(o_->dev->lock); const DS3DLISTENER &L = o_->dev->lis.pend; expr; } while (0)
+HRESULT WINAPI Listener3D::GetAllParameters(DS3DLISTENER *p)
+{
+    if (!p || p->dwSize != sizeof(DS3DLISTENER)) return DSERR_INVALIDPARAM;
+    GETL(*p = L; p->dwSize = sizeof(DS3DLISTENER));
+    return DS_OK_;
+}
+HRESULT WINAPI Listener3D::GetDistanceFactor(float *f) { if (!f) return DSERR_INVALIDPARAM; GETL(*f = L.flDistanceFactor); return DS_OK_; }
+HRESULT WINAPI Listener3D::GetDopplerFactor(float *f) { if (!f) return DSERR_INVALIDPARAM; GETL(*f = L.flDopplerFactor); return DS_OK_; }
+HRESULT WINAPI Listener3D::GetOrientation(D3DVECTOR *front, D3DVECTOR *top)
+{
+    if (!front || !top) return DSERR_INVALIDPARAM;
+    GETL(*front = L.vOrientFront; *top = L.vOrientTop);
+    return DS_OK_;
+}
+HRESULT WINAPI Listener3D::GetPosition(D3DVECTOR *v) { if (!v) return DSERR_INVALIDPARAM; GETL(*v = L.vPosition); return DS_OK_; }
+HRESULT WINAPI Listener3D::GetRolloffFactor(float *f) { if (!f) return DSERR_INVALIDPARAM; GETL(*f = L.flRolloffFactor); return DS_OK_; }
+HRESULT WINAPI Listener3D::GetVelocity(D3DVECTOR *v) { if (!v) return DSERR_INVALIDPARAM; GETL(*v = L.vVelocity); return DS_OK_; }
+#undef GETL
+bool orient_ok(const D3DVECTOR &f, const D3DVECTOR &t)
+{
+    V3 a = v3(f), b = v3(t);
+    return vec_ok(a.x, a.y, a.z) && vec_ok(b.x, b.y, b.z) && len(a) > 0 && len(b) > 0 && len(cross(a, b)) > 1e-6f * len(a) * len(b);
+}
+bool listener_ok(const DS3DLISTENER &l)
+{
+    return l.flDistanceFactor > 0 && l.flRolloffFactor >= 0 && l.flRolloffFactor <= 10 && l.flDopplerFactor >= 0 && l.flDopplerFactor <= 10 &&
+           vec_ok(l.vPosition.x, l.vPosition.y, l.vPosition.z) && vec_ok(l.vVelocity.x, l.vVelocity.y, l.vVelocity.z) &&
+           orient_ok(l.vOrientFront, l.vOrientTop);
+}
+HRESULT WINAPI Listener3D::SetAllParameters(const DS3DLISTENER *p, DWORD apply)
+{
+    if (!p || p->dwSize != sizeof(DS3DLISTENER) || !listener_ok(*p)) return DSERR_INVALIDPARAM;
+    DS3DLISTENER v = *p;
+    return set(apply, [&](DS3DLISTENER &l) { l = v; });
+}
+HRESULT WINAPI Listener3D::SetDistanceFactor(float f, DWORD apply)
+{
+    if (!(f > 0)) return DSERR_INVALIDPARAM;
+    return set(apply, [&](DS3DLISTENER &l) { l.flDistanceFactor = f; });
+}
+HRESULT WINAPI Listener3D::SetDopplerFactor(float f, DWORD apply)
+{
+    if (!(f >= 0 && f <= 10)) return DSERR_INVALIDPARAM;
+    return set(apply, [&](DS3DLISTENER &l) { l.flDopplerFactor = f; });
+}
+HRESULT WINAPI Listener3D::SetOrientation(float xf, float yf, float zf, float xt, float yt, float zt, DWORD apply)
+{
+    D3DVECTOR f = { xf, yf, zf }, t = { xt, yt, zt };
+    if (!orient_ok(f, t)) return DSERR_INVALIDPARAM;
+    return set(apply, [&](DS3DLISTENER &l) { l.vOrientFront = f; l.vOrientTop = t; });
+}
+HRESULT WINAPI Listener3D::SetPosition(float x, float y, float z, DWORD apply)
+{
+    return set(apply, [&](DS3DLISTENER &l) { l.vPosition = { x, y, z }; });
+}
+HRESULT WINAPI Listener3D::SetRolloffFactor(float f, DWORD apply)
+{
+    if (!(f >= 0 && f <= 10)) return DSERR_INVALIDPARAM;
+    return set(apply, [&](DS3DLISTENER &l) { l.flRolloffFactor = f; });
+}
+HRESULT WINAPI Listener3D::SetVelocity(float x, float y, float z, DWORD apply)
+{
+    if (!vec_ok(x, y, z)) return DSERR_INVALIDPARAM;
+    return set(apply, [&](DS3DLISTENER &l) { l.vVelocity = { x, y, z }; });
+}
+/* applies every deferred listener and buffer setting of the device at once */
+HRESULT WINAPI Listener3D::CommitDeferredSettings()
+{
+    Device *d = o_->dev;
+    tt::ScopedLock l(d->lock);
+    bool all = d->lis.dirty;
+    if (all) { d->lis.cur = d->lis.pend; d->lis.dirty = false; }
+    for (Buffer *b : d->buffers) {
+        if (!(b->flags & DSBCAPS_CTRL3D)) continue;
+        if (b->dirty3d) { b->cur3d = b->pend3d; b->dirty3d = false; b->recalc(); }
+        else if (all) b->recalc();
+    }
+    return DS_OK_;
+}
+
+/* ------------------------------------------------------------------ IDirectSound8 */
+
+
+HRESULT WINAPI DSound::Initialize(const GUID *guid)
+{
+    if (dev) return DSERR_ALREADYINITIALIZED;
+    IMMDevice_ *mm = nullptr;
+    GUID g;
+    HRESULT hr = find_endpoint(0 /* eRender */, guid, &mm, &g);
+    if (hr != DS_OK_) return hr;
+    Device *d = new Device();
+    d->ds8 = ds8;
+    d->guid = g;
+    WAVEFORMATEX pf = { 1, 2, 22050, 22050 * 2, 2, 8, 0 };   /* Windows' initial primary format: 22.05 kHz 8-bit stereo */
+    d->primary_fmt = copy_format(&pf);
+    hr = d->open(mm);
+    mm->Release();
+    if (hr != DS_OK_) { d->shutdown(); d->release(); return hr; }
+    dev = d;
+    /* an initialized DirectSound object keeps the multithreaded apartment alive, so uninitialized
+     * threads are in the implicit MTA meanwhile (Windows; Wine's dsound.c apartment checks) */
+    typedef HRESULT (WINAPI *inc_t)(void **);
+    if (auto inc = (inc_t)tt_builtin_lookup("ole32", "CoIncrementMTAUsage")) inc(&mta_cookie);
+    return DS_OK_;
+}
+
+HRESULT WINAPI DSound::GetCaps(DSCAPS *c)
+{
+    if (!dev) return DSERR_UNINITIALIZED;
+    if (!c || c->dwSize < sizeof(DSCAPS)) return DSERR_INVALIDPARAM;
+    DWORD size = c->dwSize;
+    memset(c, 0, sizeof *c);
+    c->dwSize = size;
+    c->dwFlags = DSCAPS_PRIMARYMONO | DSCAPS_PRIMARYSTEREO | DSCAPS_PRIMARY8BIT | DSCAPS_PRIMARY16BIT | DSCAPS_CONTINUOUSRATE |
+                 DSCAPS_CERTIFIED | DSCAPS_SECONDARYMONO | DSCAPS_SECONDARYSTEREO | DSCAPS_SECONDARY8BIT | DSCAPS_SECONDARY16BIT;
+    c->dwMinSecondarySampleRate = DSBFREQUENCY_MIN;
+    c->dwMaxSecondarySampleRate = DSBFREQUENCY_MAX;
+    c->dwPrimaryBuffers = 1;
+    c->dwMaxHwMixingAllBuffers = c->dwMaxHwMixingStaticBuffers = c->dwMaxHwMixingStreamingBuffers = 1;
+    return DS_OK_;
+}
+
+HRESULT WINAPI DSound::CreateSoundBuffer(const DSBUFFERDESC *desc, IDirectSoundBuffer **out, tt::IUnknown *outer)
+{
+    if (!dev) return DSERR_UNINITIALIZED;
+    if (!desc || (desc->dwSize != sizeof(DSBUFFERDESC) && desc->dwSize != sizeof(DSBUFFERDESC1)) || !out) return DSERR_INVALIDPARAM;
+    *out = nullptr;
+    if (outer) return DSERR_NOAGGREGATION;
+    DWORD fl = desc->dwFlags;
+    if ((fl & DSBCAPS_LOCHARDWARE) && (fl & DSBCAPS_LOCSOFTWARE)) return DSERR_INVALIDPARAM;
+    if ((fl & DSBCAPS_LOCDEFER) && (fl & (DSBCAPS_LOCHARDWARE | DSBCAPS_LOCSOFTWARE))) return DSERR_INVALIDPARAM;
+    if (fl & DSBCAPS_PRIMARYBUFFER) {
+        if (desc->lpwfxFormat || (fl & DSBCAPS_CTRLFX)) return DSERR_INVALIDPARAM;
+        tt::ScopedLock l(dev->lock);
+        if (!dev->primary) {
+            Buffer *p = new Buffer(dev, true);
+            p->ref_ = 0; p->ifaces_ = 0;
+            p->flags = (fl & ~(DSBCAPS_LOCHARDWARE | DSBCAPS_LOCSOFTWARE)) | DSBCAPS_LOCSOFTWARE;
+            Fmt pf;
+            if (parse_format((const WAVEFORMATEX *)dev->primary_fmt.data(), &pf) != DS_OK_) pf = Fmt();
+            if (p->alloc_primary(pf) != DS_OK_) { delete p; return DSERR_OUTOFMEMORY; }
+            p->recalc();
+            dev->primary = p;
+        } else if (!dev->primary->ref_) {   /* re-created after the last release: takes the new description's controls */
+            dev->primary->flags = (fl & ~(DSBCAPS_LOCHARDWARE | DSBCAPS_LOCSOFTWARE)) | DSBCAPS_LOCSOFTWARE;
+        }
+        dev->primary->AddRef();
+        *out = dev->primary;
+        return DS_OK_;
+    }
+    if (fl & DSBCAPS_LOCHARDWARE) return DSERR_UNSUPPORTED;   /* no hardware mixing since Vista */
+    const WAVEFORMATEX *w = desc->lpwfxFormat;
+    if (!w) return DSERR_INVALIDPARAM;
+    Fmt f;
+    HRESULT hr = parse_format(w, &f);
+    if (hr != DS_OK_) return hr;
+    if (desc->dwBufferBytes < DSBSIZE_MIN || desc->dwBufferBytes > DSBSIZE_MAX) return DSERR_INVALIDPARAM;
+    if (ds8 && (fl & DSBCAPS_CTRL3D) && w->nChannels != 1) return DSERR_INVALIDPARAM;
+    if (ds8 && (fl & DSBCAPS_CTRL3D) && (fl & DSBCAPS_CTRLPAN)) return DSERR_INVALIDPARAM;
+    if (fl & DSBCAPS_CTRLFX) {
+        if (!ds8) return DSERR_DS8_REQUIRED;
+        if ((uint64_t)desc->dwBufferBytes * 1000 < (uint64_t)w->nAvgBytesPerSec * 150 /* DSBSIZE_FX_MIN ms */) return DSERR_BUFFERTOOSMALL;
+    }
+    HRESULT ok = DS_OK_;
+    if ((fl & DSBCAPS_CTRL3D) && desc->dwSize == sizeof(DSBUFFERDESC) &&
+        (desc->guid3DAlgorithm == DS3DALG_HRTF_FULL || desc->guid3DAlgorithm == DS3DALG_HRTF_LIGHT))
+        ok = DS_NO_VIRTUALIZATION;   /* the HRTF algorithms are gone since Vista: plain panning instead */
+    DWORD len = (desc->dwBufferBytes + f.block - 1) / f.block * f.block;
+    BYTE *mem = (BYTE *)calloc(1, len);
+    if (!mem) return DSERR_OUTOFMEMORY;
+    Buffer *b = new Buffer(dev, false);
+    b->data = new Shared();
+    b->data->mem = mem;
+    b->data->len = len;
+    b->flags = fl;
+    b->wfx = copy_format(w);
+    b->fmt = f;
+    b->freq = f.rate;
+    {
+        tt::ScopedLock l(dev->lock);
+        b->lost = dev->level == DSSCL_WRITEPRIMARY;
+        b->recalc();
+        dev->buffers.push_back(b);
+    }
+    *out = b;
+    return ok;
+}
+
+HRESULT WINAPI DSound::DuplicateSoundBuffer(IDirectSoundBuffer *src, IDirectSoundBuffer **out)
+{
+    if (!dev) return DSERR_UNINITIALIZED;
+    if (!src || !out) return DSERR_INVALIDPARAM;
+    *out = nullptr;
+    tt::ScopedLock l(dev->lock);
+    Buffer *s = nullptr;
+    for (Buffer *b : dev->buffers) if (static_cast<IDirectSoundBuffer *>(b) == src) s = b;
+    if (!s) return DSERR_INVALIDCALL;   /* the primary buffer, or a buffer of another device */
+    if (s->flags & DSBCAPS_CTRLFX) return DSERR_INVALIDCALL;
+    Buffer *b = new Buffer(dev, false);
+    b->data = s->data;
+    __atomic_add_fetch(&s->data->refs, 1, __ATOMIC_ACQ_REL);
+    b->flags = s->flags;
+    b->wfx = s->wfx;
+    b->fmt = s->fmt;
+    b->freq = s->freq;
+    b->vol = s->vol;
+    b->pan = s->pan;
+    b->cur3d = s->cur3d;
+    b->pend3d = s->pend3d;
+    b->lost = s->lost;
+    b->recalc();
+    dev->buffers.push_back(b);
+    *out = b;
+    return DS_OK_;
+}
+
+HRESULT WINAPI DSound::SetCooperativeLevel(HWND hwnd, DWORD level)
+{
+    (void)hwnd;
+    if (!dev) return DSERR_UNINITIALIZED;
+    if (level < DSSCL_NORMAL || level > DSSCL_WRITEPRIMARY) return DSERR_INVALIDPARAM;
+    tt::ScopedLock l(dev->lock);
+    if (level == DSSCL_WRITEPRIMARY && dev->level != DSSCL_WRITEPRIMARY) {
+        /* the application takes over the primary buffer: secondary buffers stop and are lost */
+        for (Buffer *b : dev->buffers) { b->stop_locked(false); b->lost = true; }
+        if (dev->primary) {
+            dev->primary->playing = false;
+            memset(dev->primary->data->mem, dev->primary->fmt.kind == K_U8 ? 0x80 : 0, dev->primary->data->len);
+            dev->primary->pos = 0;
+        }
+    } else if (level != DSSCL_WRITEPRIMARY && dev->level == DSSCL_WRITEPRIMARY && dev->primary) {
+        dev->primary->playing = false;
+        dev->primary->lost = true;   /* its memory is no longer the device's (Restore succeeds) */
+    }
+    dev->level = level;
+    if (dev->npend) dev->flush_events();
+    return DS_OK_;
+}
+
+/* ------------------------------------------------------------------ enumeration */
+
+
+HRESULT enumerate(int flow, DSENUMCALLBACKW cb, void *ctx)
+{
+    if (!cb) return DSERR_INVALIDPARAM;
+    IMMDeviceEnumerator_ *en = enumerator();
+    if (!en) return DS_OK_;
+    IMMDeviceCollection_ *c = nullptr;
+    UINT n = 0;
+    if (en->EnumAudioEndpoints(flow, 1 /* DEVICE_STATE_ACTIVE */, &c) != S_OK || c->GetCount(&n) != S_OK || !n) {
+        if (c) c->Release();
+        en->Release();
+        return DS_OK_;
+    }
+    struct Dev { GUID guid; WCHAR *name, *id; };
+    std::vector<Dev> list;
+    IMMDevice_ *def = nullptr;
+    GUID defguid = {};
+    bool have_def = en->GetDefaultAudioEndpoint(flow, 1 /* eMultimedia */, &def) == S_OK && endpoint_guid(def, &defguid, nullptr);
+    for (UINT i = 0; i < n; i++) {
+        IMMDevice_ *d = nullptr;
+        Dev e = {};
+        if (c->Item(i, &d) != S_OK) continue;
+        if (endpoint_guid(d, &e.guid, &e.name) && d->GetId(&e.id) == S_OK) {
+            if (have_def && e.guid == defguid) list.insert(list.begin(), e);   /* the default device comes first */
+            else list.push_back(e);
+        } else tt_heap_free(e.name);
+        d->Release();
+    }
+    if (def) def->Release();
+    c->Release();
+    en->Release();
+    const WCHAR *primary_w = (const WCHAR *)u"Primary Sound Driver", *capture_w = (const WCHAR *)u"Primary Sound Capture Driver", *empty = (const WCHAR *)u"";
+    bool go = cb(nullptr, flow ? capture_w : primary_w, empty, ctx);
+    for (Dev &e : list) {
+        if (go) go = cb(&e.guid, e.name ? e.name : empty, e.id, ctx);
+        tt_heap_free(e.name);
+        tt_heap_free(e.id);
+    }
+    return DS_OK_;
+}
+
+BOOL WINAPI enum_a(GUID *guid, const WCHAR *desc, const WCHAR *module, void *ctx)
+{
+    EnumA *e = (EnumA *)ctx;
+    auto conv = [](const WCHAR *w) {
+        int n = k32().WideCharToMultiByte(0 /* CP_ACP */, 0, w, -1, nullptr, 0, nullptr, nullptr);
+        std::vector<char> s(n > 0 ? n : 1, 0);
+        if (n > 0) k32().WideCharToMultiByte(0, 0, w, -1, s.data(), n, nullptr, nullptr);
+        return s;
+    };
+    std::vector<char> d = conv(desc), m = conv(module);
+    return e->cb(guid, d.data(), m.data(), e->ctx);
+}
+
+} // namespace tt_ds
