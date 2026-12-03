@@ -13,6 +13,7 @@
  * Everything maps onto the existing kernel32/advapi32 implementations through their exports.
  */
 #include "titania.h"
+#include "fingerprint.h"
 #include "hid.h"
 #include <dirent.h>
 #include <signal.h>
@@ -97,6 +98,11 @@ NTSTATUS_ nt_to_win32(const OBJECT_ATTRIBUTES_ *oa, std::u16string &out)
     else if (istarts(n, "\\GLOBAL??\\")) n = n.substr(10);
     else if (istarts(n, "\\Device\\")) return ST_OBJECT_PATH_NOT_FOUND;   /* device objects (\Device\Afd ...) are not files here */
     if (istarts(n, "UNC\\")) n = u"\\\\" + n.substr(4);
+    /* "\??\PhysicalDrive0", "\??\C:": the devices themselves, as "\\.\PhysicalDrive0" (diskdev.cpp) */
+    else if (n != ustr(oa->ObjectName) && (istarts(n, "PhysicalDrive") || (n.size() == 2 && n[1] == u':'))) n = u"\\\\.\\" + n;
+    /* "\??\Volume{G}" (the volume device) and "\??\Volume{G}\path" (a file on that drive), as "\\?\Volume{G}..." (diskdev.cpp,
+     * tt_win_to_unix; review 136: they opened a relative "Volume{...}") */
+    else if (n != ustr(oa->ObjectName) && istarts(n, "Volume{")) n = u"\\\\?\\" + n;
     out = n;
     return ST_SUCCESS;
 }
@@ -111,6 +117,12 @@ file_info stat_handle(HANDLE h)
     if (o->u.file.fd >= 0 ? fstat(o->u.file.fd, &fi.st) == 0 : (o->u.file.path && stat(o->u.file.path, &fi.st) == 0)) fi.ok = true;
     if (o->u.file.path) fi.path = o->u.file.path;
     return fi;
+}
+/* the serial of the volume the file is on, as GetVolumeInformation and GetFileInformationByHandle say */
+static __attribute__((noinline)) uint32_t vol_serial(HANDLE h, const file_info &fi)
+{
+    tt::Ref o = tt::handle(h, TT_OBJ_FILE);
+    return tt_fp::volume_serial(fi.st.st_dev, o ? o->u.file.fd : -1, fi.path.empty() ? nullptr : fi.path.c_str());
 }
 DWORD attrs_of(const struct stat &st, const std::string &path)
 {
@@ -290,7 +302,7 @@ static WINAPI NTSTATUS_ tt_NtCreateFile(HANDLE *out, DWORD access, OBJECT_ATTRIB
                                        4 /* OPEN_IF: OPEN_ALWAYS */, 5 /* OVERWRITE: TRUNCATE_EXISTING */, 2 /* OVERWRITE_IF: CREATE_ALWAYS */ };
     if (disp > 5) return io->Status = ST_INVALID_PARAMETER;
     DWORD before = gfa((const WCHAR *)path.c_str());
-    bool exists = before != 0xFFFFFFFF, is_dir = exists && (before & 0x10);
+    bool exists = before != 0xFFFFFFFF || istarts(path, "\\\\.\\"), is_dir = before != 0xFFFFFFFF && (before & 0x10);   /* a device exists */
     if ((opts & 0x40 /* FILE_NON_DIRECTORY_FILE */) && is_dir) return io->Status = ST_FILE_IS_A_DIRECTORY;
     if ((opts & 0x1 /* FILE_DIRECTORY_FILE */) && exists && !is_dir) return io->Status = ST_NOT_A_DIRECTORY;
     DWORD flags = (attrs & 0x7fff) | 0x02000000 /* FILE_FLAG_BACKUP_SEMANTICS: directories open too */;
@@ -402,7 +414,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationFile(HANDLE h, IOSB *io, void *buf,
         break;
     }
     case 35: if (!need(8)) return io->Status; ((ULONG *)b)[0] = attrs_of(fi.st, fi.path); ((ULONG *)b)[1] = 0; break;   /* FileAttributeTagInformation */
-    case 59: if (!need(24)) return io->Status; *(uint64_t *)b = fi.st.st_dev; *(uint64_t *)(b + 8) = fi.st.st_ino; *(uint64_t *)(b + 16) = 0; break;   /* FileIdInformation */
+    case 59: if (!need(24)) return io->Status; *(uint64_t *)b = vol_serial(h, fi); *(uint64_t *)(b + 8) = fi.st.st_ino; *(uint64_t *)(b + 16) = 0; break;   /* FileIdInformation */
     default: return io->Status = ST_INVALID_INFO_CLASS;
     }
     return io->Status = ST_SUCCESS;
@@ -517,8 +529,8 @@ static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void
     case 1: {   /* FileFsVolumeInformation */
         if (len < 18) return io->Status = ST_INFO_LENGTH_MISMATCH;
         memset(b, 0, 18);
-        *(ULONG *)(b + 8) = (ULONG)(fi.st.st_dev ^ (fi.st.st_dev >> 32));   /* VolumeSerialNumber */
-        static const char16_t label[] = u"Titania";
+        *(ULONG *)(b + 8) = vol_serial(h, fi);   /* VolumeSerialNumber: GetVolumeInformation's (was st_dev) */
+        static const char16_t label[] = u"";   /* GetVolumeInformation's label (was "Titania" here only) */
         ULONG w; NTSTATUS_ s = put_name(label, b + 18, len - 18, (ULONG *)(b + 12), &w);
         io->Information = 18 + w;
         return io->Status = s;
@@ -633,6 +645,24 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
         tt_set_last_error(saved);
         if (io) { io->Status = st; io->Information = n; }
         if (ev) { typedef BOOL (WINAPI *se_t)(HANDLE); ((se_t)tt_builtin_lookup("kernel32", "SetEvent"))(ev); }
+        return st;
+    }
+    if (o->type == TT_OBJ_FILE && o->u.file.disk) {   /* \\.\PhysicalDriveN, \\.\C: (diskdev.cpp) */
+        DWORD n = 0, saved = tt_get_last_error();
+        NTSTATUS_ st = 0;
+        if (!tt_disk_ioctl(o.get(), code, in, inl, out, outl, &n, NULL)) {
+            switch (tt_get_last_error()) {
+            case ERROR_ACCESS_DENIED: st = (NTSTATUS_)0xC0000022; break;
+            case 24: st = (NTSTATUS_)0xC0000004; break;                 /* STATUS_INFO_LENGTH_MISMATCH */
+            case ERROR_INSUFFICIENT_BUFFER: st = (NTSTATUS_)0xC0000023; break;
+            case ERROR_NOT_SUPPORTED: st = (NTSTATUS_)0xC00000BB; break;
+            case ERROR_INVALID_PARAMETER: st = (NTSTATUS_)0xC000000D; break;
+            default: st = ST_INVALID_DEVICE_REQUEST; break;
+            }
+        }
+        tt_set_last_error(saved);
+        if (io) { io->Status = st; io->Information = n; }
+        if (ev && !st) { typedef BOOL (WINAPI *se_t)(HANDLE); ((se_t)tt_builtin_lookup("kernel32", "SetEvent"))(ev); }
         return st;
     }
     if (io) { io->Status = ST_INVALID_DEVICE_REQUEST; io->Information = 0; }
@@ -832,7 +862,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *bu
             if (!img) return ST_ACCESS_DENIED;
             p = (const char16_t *)img; free(img);
         }
-        if (cls == 27 && p.size() > 2 && p[1] == u':') p = u"\\Device\\HarddiskVolume1" + p.substr(2);
+        if (cls == 27 && p.size() > 2) p = tt_fp::nt_path(p);   /* the drive's own device (bug: HarddiskVolume1 for every drive) */
         ULONG total = (ULONG)sizeof(UNICODE_STRING) + (ULONG)(p.size() + 1) * 2;
         if (!need(total)) return ST_INFO_LENGTH_MISMATCH;
         UNICODE_STRING *u = (UNICODE_STRING *)b; WCHAR *s = (WCHAR *)(b + sizeof(UNICODE_STRING));
@@ -959,7 +989,7 @@ static WINAPI NTSTATUS_ tt_NtQueryObject(HANDLE h, int cls, void *buf, ULONG len
     case 1: case 2: {   /* ObjectNameInformation / ObjectTypeInformation: UNICODE_STRING + text */
         std::u16string s;
         if (cls == 2) s = wide(object_type_name(o->type));
-        else if (o->type == TT_OBJ_FILE && o->u.file.path) { std::u16string w = win_name(o->u.file.path); s = w.size() > 2 && w[1] == u':' ? u"\\Device\\HarddiskVolume1" + w.substr(2) : w; }
+        else if (o->type == TT_OBJ_FILE && o->u.file.path) { std::u16string w = win_name(o->u.file.path); s = w.size() > 2 ? tt_fp::nt_path(w) : w; }
         else if (o->name) {   /* U+FFFF U+0001 is a NUL in the name, U+FFFF U+FFFF a U+FFFF (ntdll_obj.cpp object_name) */
             std::u16string w = wide(o->name);
             s = u"\\BaseNamedObjects\\";

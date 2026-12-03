@@ -44,6 +44,7 @@
  *  - QPC bypass is off: QPC callers go through QueryPerformanceCounter (10 MHz).
  */
 #include "titania.h"
+#include "fingerprint.h"
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/random.h>
@@ -274,11 +275,11 @@ void tt_kuser_init(void)
     memcpy(rw + 0x030, root, sizeof root);           /* NtSystemRoot */
     put<uint32_t>(0x23C, 0x10001);                  /* CryptoExponent */
     put<uint32_t>(0x244, 2 << 20);                  /* LargePageMinimum */
-    put<uint32_t>(0x260, 19045);                    /* NtBuildNumber */
+    put<uint32_t>(0x260, TT_WIN_BUILD);             /* NtBuildNumber */
     put<uint32_t>(0x264, 1);                        /* NtProductType: VER_NT_WORKSTATION */
     put<uint8_t>(0x268, 1);                         /* ProductTypeIsValid */
     put<uint16_t>(0x26A, 9);                        /* NativeProcessorArchitecture: AMD64 */
-    put<uint32_t>(0x26C, 10); put<uint32_t>(0x270, 0);   /* NtMajorVersion, NtMinorVersion */
+    put<uint32_t>(0x26C, TT_WIN_MAJOR); put<uint32_t>(0x270, TT_WIN_MINOR);   /* NtMajorVersion, NtMinorVersion */
     for (DWORD i = 0; i < 64; i++) put<uint8_t>(0x274 + i, tt_processor_feature(i) ? 1 : 0);   /* ProcessorFeatures */
     put<uint32_t>(0x2D0, 0x100);                    /* SuiteMask: VER_SUITE_SINGLEUSERTS */
     put<uint16_t>(0x2D6, 1);                        /* CyclesPerYield */
@@ -287,7 +288,15 @@ void tt_kuser_init(void)
     put<uint32_t>(0x2E8, (uint32_t)(pages > 0 ? pages : 0));   /* NumberOfPhysicalPages */
     put<uint64_t>(0x2F8, 0xC3);                     /* TestRetInstruction: ret */
     put<int64_t>(0x300, 10000000);                  /* QpcFrequency */
-    uint32_t cookie = 0; if (getrandom(&cookie, sizeof cookie, 0) != sizeof cookie) cookie = 0x5A5A1234;
+    /* per boot, the same in every process, as on Windows (was random per process): from the host's boot id */
+    uint32_t cookie = 0;
+    {
+        char id[64] = ""; FILE *f = fopen("/proc/sys/kernel/random/boot_id", "r");
+        if (f) { if (!fgets(id, sizeof id, f)) id[0] = 0; fclose(f); }
+        uint64_t h = tt_fp::fnv(id, tt_fp::fnv("kuser-cookie"));
+        cookie = id[0] ? (uint32_t)(h ^ (h >> 32)) : 0;
+        if (!cookie && getrandom(&cookie, sizeof cookie, 0) != sizeof cookie) cookie = 0x5A5A1234;
+    }
     put<uint32_t>(0x330, cookie);                   /* Cookie */
     long cpus = sysconf(_SC_NPROCESSORS_ONLN);
     put<uint16_t>(0x36A, (uint16_t)cpus);           /* UnparkedProcessorCount */

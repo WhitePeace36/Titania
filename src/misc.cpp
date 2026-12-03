@@ -1158,6 +1158,7 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
     tt::Ref f = tt::handle(h, 0);
     if (!f) { if (r) *r = 0; tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (f->type == TT_OBJ_FILE && f->u.file.hid) return tt_hid_ioctl(f.get(), c, i, in, o, on, r, ov);
+    if (f->type == TT_OBJ_FILE && f->u.file.disk) return tt_disk_ioctl(f.get(), c, i, in, o, on, r, ov);
     if (r) *r = 0;
     /* FSCTL_SET_COMPRESSION / FSCTL_GET_COMPRESSION on files and directories of C: (NTFS): the Linux
      * file system's own compression flag where it has one (btrfs: FS_COMPR_FL); elsewhere the data

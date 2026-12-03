@@ -11,6 +11,7 @@
  *    DbgBreakPoint.
  */
 #include "titania.h"
+#include "fingerprint.h"
 #include <ctype.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -28,14 +29,23 @@ constexpr DWORD ERROR_NO_MORE_FILES_ = 18, ERROR_FILENAME_EXCED_RANGE_ = 206, ER
     ERROR_FILE_NOT_FOUND_ = 2, ERROR_INSUFFICIENT_BUFFER_ = 122, ERROR_INVALID_PARAMETER_ = 87, ERROR_INVALID_HANDLE_ = 6,
     ERROR_PRIVILEGE_NOT_HELD_ = 1314;
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
-const char drives[] = { 'C', 'Z' };
-/* the same names GetVolumeNameForVolumeMountPointW hands out (file.cpp) */
+/* the drives, in order (GetLogicalDrives) */
+std::string drives()
+{
+    typedef DWORD (WINAPI *gld_t)(void);
+    DWORD m = api<gld_t>("kernel32", "GetLogicalDrives")();
+    std::string r;
+    for (int i = 0; i < 26; i++) if (m >> i & 1) r += (char)('A' + i);
+    return r;
+}
+/* the same names GetVolumeNameForVolumeMountPointW hands out (file.cpp): the drive's GUID in MountedDevices
+ * (src/fingerprint.cpp); "" when it has none */
 std::string volume_name(char d)
 {
-    char b[64];
-    snprintf(b, sizeof b, "\\\\?\\Volume{7174616e-6961-%04x-8000-%012x}\\", 0x4000 | (d - 'A'), (unsigned)(d - 'A' + 1));
-    return b;
+    std::string g = tt_fp::volume_guid(d);
+    return g.empty() ? g : "\\\\?\\Volume" + g + "\\";
 }
+using tt_fp::nt_volume;   /* bug: every drive but C: was HarddiskVolume2 here, and HarddiskVolume1 in ntdll */
 bool copy_w(const std::string &s, WCHAR *out, DWORD n)
 {
     if (!out || n <= s.size()) return false;
@@ -47,7 +57,9 @@ struct vol_iter { DWORD magic; int next; };
 
 static WINAPI HANDLE tt_FindFirstVolumeW(WCHAR *out, DWORD n)
 {
-    if (!copy_w(volume_name(drives[0]), out, n)) { tt_set_last_error(ERROR_FILENAME_EXCED_RANGE_); return INVALID_HANDLE_VALUE; }
+    std::string d = drives();
+    if (d.empty() || volume_name(d[0]).empty()) { tt_set_last_error(ERROR_NO_MORE_FILES_); return INVALID_HANDLE_VALUE; }
+    if (!copy_w(volume_name(d[0]), out, n)) { tt_set_last_error(ERROR_FILENAME_EXCED_RANGE_); return INVALID_HANDLE_VALUE; }
     vol_iter *it = new vol_iter{ 0x564F4C49, 1 };
     return (HANDLE)it;
 }
@@ -55,8 +67,10 @@ static WINAPI BOOL tt_FindNextVolumeW(HANDLE h, WCHAR *out, DWORD n)
 {
     vol_iter *it = (vol_iter *)h;
     if (!it || h == INVALID_HANDLE_VALUE || it->magic != 0x564F4C49) { tt_set_last_error(ERROR_INVALID_HANDLE_); return FALSE; }
-    if (it->next >= (int)sizeof drives) { tt_set_last_error(ERROR_NO_MORE_FILES_); return FALSE; }
-    if (!copy_w(volume_name(drives[it->next]), out, n)) { tt_set_last_error(ERROR_FILENAME_EXCED_RANGE_); return FALSE; }
+    std::string d = drives();   /* every volume: each drive's (as of this call) */
+    while (it->next < (int)d.size() && volume_name(d[it->next]).empty()) it->next++;
+    if (it->next >= (int)d.size()) { tt_set_last_error(ERROR_NO_MORE_FILES_); return FALSE; }
+    if (!copy_w(volume_name(d[it->next]), out, n)) { tt_set_last_error(ERROR_FILENAME_EXCED_RANGE_); return FALSE; }
     it->next++;
     return TRUE;
 }
@@ -93,7 +107,11 @@ static WINAPI BOOL tt_GetVolumePathNamesForVolumeNameW(const WCHAR *vol, WCHAR *
     if (!vol) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     tt::U8 v(vol);
     char drive = 0;
-    for (char d : drives) if (!strcasecmp(v.c_str(), volume_name(d).c_str())) drive = d;
+    size_t vl = strlen(v.c_str());
+    if (vl == 49 && !strncasecmp(v.c_str(), "\\\\?\\Volume{", 11) && v.c_str()[48] == '\\') {
+        char l = tt_fp::volume_letter(std::string(v.c_str() + 10, 38));
+        if (l && drives().find(l) != std::string::npos) drive = l;
+    }
     if (!drive) { tt_set_last_error(ERROR_INVALID_NAME_); return FALSE; }
     const WCHAR list[] = { (WCHAR)drive, ':', '\\', 0, 0 };
     if (ret) *ret = 5;
@@ -111,19 +129,26 @@ static WINAPI BOOL tt_GetVolumePathNamesForVolumeNameA(const char *vol, char *ou
     for (int i = 0; i < 5; i++) out[i] = (char)buf[i];
     return TRUE;
 }
-/* DOS device names: the drives and the classic devices */
+/* DOS device names: the classic devices, every drive, PhysicalDriveN for each disk (diskdev.cpp) and Volume{G} for each
+ * drive's volume GUID, as Windows lists them (bug, review 136 X4: only C:, Z: and the classic devices) */
 static WINAPI DWORD tt_QueryDosDeviceW(const WCHAR *name, WCHAR *out, DWORD n)
 {
     static const struct { const char *dos, *nt; } devs[] = {
-        { "C:", "\\Device\\HarddiskVolume1" }, { "Z:", "\\Device\\HarddiskVolume2" }, { "NUL", "\\Device\\Null" },
-        { "CON", "\\Device\\ConDrv\\Console" }, { "PIPE", "\\Device\\NamedPipe" }, { "MAILSLOT", "\\Device\\MailSlot" },
+        { "NUL", "\\Device\\Null" }, { "CON", "\\Device\\ConDrv\\Console" }, { "PIPE", "\\Device\\NamedPipe" }, { "MAILSLOT", "\\Device\\MailSlot" },
     };
+    std::vector<std::pair<std::string, std::string>> all;   /* DOS name, NT target */
+    std::string dr = drives();
+    for (char d : dr) all.push_back({ std::string(1, d) + ":", nt_volume(d) });
+    for (auto &d : devs) all.push_back({ d.dos, d.nt });
+    size_t ndisks = tt_fp::physical_disks().size();
+    for (size_t i = 0; i < ndisks; i++) all.push_back({ "PhysicalDrive" + std::to_string(i), "\\Device\\Harddisk" + std::to_string(i) + "\\DR" + std::to_string(i) });
+    for (char d : dr) { std::string g = tt_fp::volume_guid(d); if (!g.empty()) all.push_back({ "Volume" + g, nt_volume(d) }); }
     std::string list;
     if (name) {
         tt::U8 u(name);
-        for (auto &d : devs) if (!strcasecmp(u.c_str(), d.dos)) { list = d.nt; list.push_back(0); }
+        for (auto &d : all) if (!strcasecmp(u.c_str(), d.first.c_str())) { list = d.second; list.push_back(0); break; }
         if (list.empty()) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return 0; }
-    } else for (auto &d : devs) { list += d.dos; list.push_back(0); }
+    } else for (auto &d : all) { list += d.first; list.push_back(0); }
     list.push_back(0);
     if (!out || n < list.size()) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return 0; }
     for (size_t i = 0; i < list.size(); i++) out[i] = (WCHAR)(unsigned char)list[i];
@@ -322,8 +347,8 @@ static bool final_path(HANDLE h, DWORD flags, std::string *out)
     std::string rest = w.substr(2);                         /* "\dir\file" */
     switch (vol) {
     case 0: *out = "\\\\?\\" + w; break;
-    case 1: { std::string v = volume_name(d); v.pop_back(); *out = v + rest; break; }
-    case 2: { char b[40]; snprintf(b, sizeof b, "\\Device\\HarddiskVolume%d", d == 'C' ? 1 : 2); *out = b + rest; break; }
+    case 1: { std::string v = volume_name(d); if (v.empty()) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return false; } v.pop_back(); *out = v + rest; break; }
+    case 2: *out = nt_volume(d) + rest; break;
     default: *out = rest; break;
     }
     return true;

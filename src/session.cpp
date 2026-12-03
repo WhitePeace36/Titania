@@ -4,6 +4,7 @@
  * combase), handle comparison and the precise interrupt-time queries.
  */
 #include "titania.h"
+#include "fingerprint.h"
 #include "com.h"
 #include <dirent.h>
 #include <pwd.h>
@@ -21,13 +22,7 @@ static std::string full_name()
     if (p && p->pw_gecos && *p->pw_gecos) { std::string g = p->pw_gecos; size_t c = g.find(','); if (c != std::string::npos) g.resize(c); if (!g.empty()) return g; }
     return user_name();
 }
-static std::string computer_name()
-{
-    char h[256] = "";
-    gethostname(h, sizeof h);
-    for (char *p = h; *p; p++) { if (*p == '.') { *p = 0; break; } if (*p >= 'a' && *p <= 'z') *p = (char)(*p - 32); }
-    return h[0] ? h : "TITANIA";
-}
+static std::string computer_name() { return tt_fp::computer_name(); }   /* GetComputerName's (src/fingerprint.cpp) */
 /* EXTENDED_NAME_FORMAT: a machine outside a domain answers the SAM and display forms only */
 static bool user_name_ex(int fmt, std::string *out)
 {

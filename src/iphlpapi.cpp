@@ -11,6 +11,7 @@
  * monitor that runs on a Windows thread, so it can call the applications' callbacks.
  */
 #include "titania.h"
+#include "fingerprint.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <ifaddrs.h>
@@ -162,12 +163,7 @@ std::vector<sockaddr_storage> dns_servers()
 uint64_t luid_of(const ifc &i) { return ((uint64_t)i.iftype << 48) | ((uint64_t)(i.index & 0xFFFFFF) << 24); }
 IP_GUID guid_of(const std::string &name)   /* stable per interface name */
 {
-    uint8_t h[32];
-    std::string s = "titania-netif:" + name;
-    tt_sha256(s.data(), s.size(), h);
-    IP_GUID g; memcpy(&g, h, 16);
-    g.Data3 = (uint16_t)((g.Data3 & 0x0FFF) | 0x5000);
-    g.Data4[0] = (uint8_t)((g.Data4[0] & 0x3F) | 0x80);
+    IP_GUID g; tt_fp::adapter_guid(name, &g);   /* the same in WMI (Win32_NetworkAdapter GUID) */
     return g;
 }
 std::string guid_str(const IP_GUID &g)
@@ -419,6 +415,10 @@ static void fill_row(IF_ROW2 *r, const ifc &i)
     tt_utf8_to_utf16(i.name.c_str(), -1, r->Alias, 257);
     tt_utf8_to_utf16(i.name.c_str(), -1, r->Description, 257);
     r->PhysicalAddressLength = (ULONG)i.maclen; memcpy(r->PhysicalAddress, i.mac, 8); memcpy(r->PermanentPhysicalAddress, i.mac, 8);
+    {   /* the burned-in address where the driver has one (bug: always the current one, which NetworkManager may randomise) */
+        unsigned char perm[8]; unsigned plen = 0;
+        if ((ULONG)i.maclen && tt_fp::permanent_mac(i.name, perm, &plen) && plen == (unsigned)i.maclen) memcpy(r->PermanentPhysicalAddress, perm, plen);
+    }
     r->Mtu = (ULONG)i.mtu; r->Type = (ULONG)i.iftype;
     r->TunnelType = i.iftype == 131 ? 1 /* TUNNEL_TYPE_OTHER */ : 0;
     r->MediaType = i.wireless ? 16 /* NdisMediumNative802_11 */ : 0 /* NdisMedium802_3 */;
@@ -517,11 +517,8 @@ static WINAPI DWORD tt_GetNetworkParams(FIXED_INFO_ *fi, ULONG *size)
     ULONG need = (ULONG)(sizeof(FIXED_INFO_) + (dns.size() > 1 ? (dns.size() - 1) * sizeof(IP_ADDR_STR) : 0));
     if (!fi || *size < need) { *size = need; return ERR_BUFFER_OVERFLOW; }
     memset(fi, 0, need);
-    char host[256] = "";
-    gethostname(host, sizeof host);
-    char *dot = strchr(host, '.');
-    if (dot) { *dot = 0; snprintf(fi->DomainName, sizeof fi->DomainName, "%s", dot + 1); }
-    snprintf(fi->HostName, sizeof fi->HostName, "%s", host);
+    snprintf(fi->DomainName, sizeof fi->DomainName, "%s", tt_fp::dns_domain().c_str());   /* Tcpip\\Parameters Domain (was the live host's suffix) */
+    snprintf(fi->HostName, sizeof fi->HostName, "%s", tt_fp::dns_host_name().c_str());   /* gethostname's (was the live host name) */
     IP_ADDR_STR *s = &fi->DnsServerList, *extra = (IP_ADDR_STR *)(fi + 1);
     for (size_t k = 0; k < dns.size(); k++) { if (k) { s->Next = extra; s = extra++; } ipstr(s->IpAddress, &dns[k]); }
     fi->CurrentDnsServer = dns.empty() ? nullptr : &fi->DnsServerList;

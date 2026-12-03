@@ -23,6 +23,7 @@
  *   by any process of the prefix; notifications are one-shot, as on Windows.
  */
 #include "titania.h"
+#include "fingerprint.h"
 #include <map>
 #include <string>
 #include <vector>
@@ -816,7 +817,26 @@ void set_dword(Key *k, const char16_t *name, uint32_t d)
     record(OP_SET, k, &v);
     k->values[lower(name)] = std::move(v);
 }
+void set_qword(Key *k, const char16_t *name, uint64_t q)
+{
+    Value v; v.name = name; v.type = 11 /* REG_QWORD */; v.data.assign((uint8_t *)&q, (uint8_t *)&q + 8);
+    record(OP_SET, k, &v);
+    k->values[lower(name)] = std::move(v);
+}
+void set_binary(Key *k, const char16_t *name, const void *data, size_t n)
+{
+    Value v; v.name = name; v.type = 3 /* REG_BINARY */; v.data.assign((const uint8_t *)data, (const uint8_t *)data + n);
+    record(OP_SET, k, &v);
+    k->values[lower(name)] = std::move(v);
+}
 bool has(Key *k, const char16_t *name) { return k->values.count(lower(name)) != 0; }
+bool get_dword(Key *k, const char16_t *name, uint32_t *out)
+{
+    auto it = k->values.find(lower(name));
+    if (it == k->values.end() || it->second.type != REG_DWORD || it->second.data.size() != 4) return false;
+    memcpy(out, it->second.data.data(), 4);
+    return true;
+}
 /* a string value as UTF-8; false when missing or not REG_SZ/REG_EXPAND_SZ */
 bool get_sz(Key *k, const char16_t *name, std::string *out, DWORD *type = nullptr)
 {
@@ -927,35 +947,219 @@ void seed_volatile(Key *m)
     bool was = reg.loading;
     reg.loading = true;
     walk(m, u"HARDWARE", true, nullptr, true)->vol = true;
-    Key *cpu = walk(m, u"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", true, nullptr, true);
-    std::string model = "Unknown CPU", vendor = "GenuineIntel";
-    double mhz = 0;
-    if (FILE *f = fopen("/proc/cpuinfo", "r")) {
-        char l[512];
-        while (fgets(l, sizeof l, f)) {
-            char *c = strchr(l, ':');
-            if (!c) continue;
-            std::string v(c + 2); while (!v.empty() && (v.back() == '\n' || v.back() == ' ')) v.pop_back();
-            if (!strncmp(l, "model name", 10) && model == "Unknown CPU") model = v;
-            else if (!strncmp(l, "vendor_id", 9)) vendor = v;
-            else if (!strncmp(l, "cpu MHz", 7) && !mhz) mhz = atof(v.c_str());
+    /* the processor (review 136 R3): CPUID's family, model and stepping (was "Intel64 Family 6 Model 0 Stepping 0" on
+     * every CPU) and the nominal clock (was /proc/cpuinfo's current one, a new value every start), as WMI says */
+    struct cpu_vals { std::string model, vendor, ident; uint32_t mhz; };
+    static const cpu_vals cv = [] {
+        cpu_vals r{ "Unknown CPU", "GenuineIntel", tt_fp::cpu_identifier(), tt_fp::cpu_mhz_host() };
+        if (FILE *f = fopen("/proc/cpuinfo", "r")) {
+            char l[512];
+            while (fgets(l, sizeof l, f)) {
+                char *c = strchr(l, ':');
+                if (!c) continue;
+                std::string v(c + 2); while (!v.empty() && (v.back() == '\n' || v.back() == ' ')) v.pop_back();
+                if (!strncmp(l, "model name", 10) && r.model == "Unknown CPU") r.model = v;
+                else if (!strncmp(l, "vendor_id", 9)) r.vendor = v;
+            }
+            fclose(f);
         }
-        fclose(f);
+        return r;
+    }();
+    /* ~MHz: the clock persisted for this CPU (seed_identity, tt_fp::cpu_mhz), the host's own before the first seeding */
+    uint32_t mhz = cv.mhz;
+    if (Key *ck = walk(m, u"Software\\Titania\\Cpu", false)) {
+        std::string brand; uint32_t v = 0;
+        if (get_sz(ck, u"Brand", &brand) && brand == tt_fp::cpu_brand() && get_dword(ck, u"MHz", &v) && v) mhz = v;
     }
-    set_sz(cpu, u"ProcessorNameString", model);
-    set_sz(cpu, u"VendorIdentifier", vendor);
-    set_sz(cpu, u"Identifier", "Intel64 Family 6 Model 0 Stepping 0");
-    set_dword(cpu, u"~MHz", (uint32_t)(mhz > 0 ? mhz : 3000));
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-    for (long i = 1; i < ncpu && i < 256; i++) {
+    for (long i = 0; i < (ncpu > 0 ? ncpu : 1) && i < 256; i++) {
         char p[96]; snprintf(p, sizeof p, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\%ld", i);
         Key *c = walk(m, utf16(p).c_str(), true, nullptr, true);
-        set_sz(c, u"ProcessorNameString", model); set_dword(c, u"~MHz", (uint32_t)(mhz > 0 ? mhz : 3000));
+        set_sz(c, u"ProcessorNameString", cv.model);
+        set_sz(c, u"VendorIdentifier", cv.vendor);
+        set_sz(c, u"Identifier", cv.ident);
+        set_dword(c, u"~MHz", mhz);
     }
+    /* the firmware (review 136 R3): from the DMI fields WMI and the SMBIOS table use (src/wmi.cpp) */
+    struct bios_vals { std::string ver, date; std::vector<std::pair<const char16_t *, std::string>> sz; uint32_t major, minor; };
+    static const bios_vals bv = [] {
+        bios_vals r;
+        auto dmi = [](const char *f) { return tt_fp::dmi(f); };
+        r.sz = { { u"BaseBoardManufacturer", dmi("board_vendor") }, { u"BaseBoardProduct", dmi("board_name") }, { u"BaseBoardVersion", dmi("board_version") },
+                 { u"BIOSReleaseDate", dmi("bios_date") }, { u"BIOSVendor", dmi("bios_vendor") }, { u"BIOSVersion", dmi("bios_version") },
+                 { u"SystemFamily", dmi("product_family") }, { u"SystemManufacturer", dmi("sys_vendor") }, { u"SystemProductName", dmi("product_name") },
+                 { u"SystemSKU", dmi("product_sku") }, { u"SystemVersion", dmi("product_version") } };
+        r.major = r.minor = 0xFF;
+        if (sscanf(dmi("bios_release").c_str(), "%u.%u", &r.major, &r.minor) != 2) r.major = r.minor = 0xFF;
+        /* SystemBiosVersion: Win32_BIOS's Version, then the BIOS version (REG_MULTI_SZ); SystemBiosDate MM/DD/YY */
+        std::string wver = dmi("bios_vendor").substr(0, 8) + " - " + dmi("bios_release");
+        r.ver = wver + std::string(1, '\0') + dmi("bios_version") + std::string(1, '\0');
+        std::string d = dmi("bios_date");
+        r.date = d.size() == 10 && d[2] == '/' && d[5] == '/' ? d.substr(0, 6) + d.substr(8) : d;
+        return r;
+    }();
+    Key *sys = walk(m, u"HARDWARE\\DESCRIPTION\\System", true, nullptr, true);
+    set_sz(sys, u"SystemBiosVersion", bv.ver, REG_MULTI_SZ);
+    set_sz(sys, u"SystemBiosDate", bv.date);
+    set_sz(sys, u"Identifier", "AT/AT COMPATIBLE");
+    Key *bios = walk(m, u"HARDWARE\\DESCRIPTION\\System\\BIOS", true, nullptr, true);
+    for (auto &v : bv.sz) set_sz(bios, v.first, v.second);
+    set_dword(bios, u"BiosMajorRelease", bv.major); set_dword(bios, u"BiosMinorRelease", bv.minor);
+    set_dword(bios, u"ECFirmwareMajorRelease", 0xFF); set_dword(bios, u"ECFirmwareMinorRelease", 0xFF);   /* none (SMBIOS type 0) */
     reg.loading = was;
 }
 void migrate_wow64();
 void seed_shared_parents(Key *wow);
+/* The prefix's install identity (docs/arch/identity.md): once, then never changed by Titania, so anti-tamper
+ * sees one machine across Titania versions. ProductId as WMI's SerialNumber, the install time (the first
+ * start with this code; was missing, WMI said 2020-01-01), the computer name from the host name (was
+ * "TITANIA" in GetComputerName and the live host name elsewhere). The reported build follows TT_WIN_BUILD /
+ * TT_WIN_UBR and the strings next to them: a deliberate bump there updates prefixes that still have the previous
+ * values (Software\Titania\ReportedVersion remembers what was seeded); a value the user changed stays. */
+/* DigitalProductId (Windows' DIGITALPID, 0xA4 bytes) and DigitalProductId4 (DIGITALPID4, 0x4F8 bytes) of the prefix's
+ * ProductId: the ProductId at 8 (ASCII) / the extended PID at 8 (UTF-16), and the encoded product key at 0x34 / 0x328,
+ * where key readers look. The key is Windows 10 Pro's generic install key (VK7JG-NPHTM-C97JM-9MPGT-3V66T), the
+ * one a Pro install without its own key has; the rest of the fields stay zero. Seeded once with ProductId
+ * (review 136 R4: absent before). */
+static const uint8_t generic_pro_key[15] = { 0xEC, 0x0C, 0x00, 0x00, 0x00, 0x00, 0xA8, 0xD2, 0x7B, 0x6E, 0x89, 0x81, 0x4F, 0x6D, 0x09 };
+static uint32_t crc32_of(const uint8_t *p, size_t n)
+{
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; i++) { c ^= p[i]; for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1))); }
+    return ~c;
+}
+std::vector<uint8_t> digital_product_id(const std::string &pid)
+{
+    std::vector<uint8_t> b(0xA4, 0);
+    uint32_t size = 0xA4; memcpy(&b[0], &size, 4);
+    b[4] = 3;                                                            /* version 3.0 */
+    memcpy(&b[8], pid.data(), pid.size() < 23 ? pid.size() : 23);
+    memcpy(&b[0x34], generic_pro_key, 15);
+    uint32_t crc = crc32_of(b.data(), 0xA0); memcpy(&b[0xA0], &crc, 4);
+    return b;
+}
+std::vector<uint8_t> digital_product_id4(const std::string &pid, uint32_t install_date)
+{
+    std::vector<uint8_t> b(0x4F8, 0);
+    uint32_t size = 0x4F8; memcpy(&b[0], &size, 4);
+    b[4] = 4;                                                            /* version 4.0 */
+    auto put = [&](size_t off, size_t max_chars, const std::string &v) { for (size_t i = 0; i < v.size() && i + 1 < max_chars; i++) b[off + 2 * i] = (uint8_t)v[i]; };
+    /* the extended PID: group-serial-...-language-base build.0000-day of year and year of the install */
+    time_t t = (time_t)install_date; struct tm tm; gmtime_r(&t, &tm);
+    char day[16]; snprintf(day, sizeof day, "%03d%04d", tm.tm_yday + 1, tm.tm_year + 1900);
+    std::string serial = pid.size() >= 17 ? pid.substr(12, 5) : "00000";
+    std::string base = TT_WIN_BUILDLAB; base = base.substr(0, base.find('.'));
+    put(0x008, 64, "03612-" + serial + "-000-000000-00-1033-" + base + ".0000-" + day);
+    put(0x118, 260, "Professional");                                     /* edition type */
+    memcpy(&b[0x328], generic_pro_key, 15);
+    put(0x378, 64, "Professional");                                      /* edition id */
+    put(0x3F8, 64, "Retail");                                            /* key type */
+    put(0x478, 64, "Retail");                                            /* EULA */
+    return b;
+}
+/* The volume GUIDs (src/fingerprint.cpp volume_guid): one for each drive the prefix has, random, once */
+static void seed_mounted_devices(Key *m)
+{
+    Key *md = walk(m, u"SYSTEM\\MountedDevices", true);
+    for (char l = 'a'; l <= 'z'; l++) {
+        if (l != 'c' && l != 'z') {
+            char p[16]; snprintf(p, sizeof p, "/dosdevices/%c:", l);
+            struct stat st;
+            if (stat((std::string(tt_prefix) + p).c_str(), &st) || !S_ISDIR(st.st_mode)) continue;
+        }
+        u16 dos = u"\\DosDevices\\"; dos += (char16_t)(l - 32); dos += u':';
+        if (has(md, dos.c_str())) continue;
+        std::string data = tt_fp::new_mounted_device();
+        uint8_t g[16]; memcpy(g, data.data() + 8, 16);
+        std::string gs = tt_fp::guid_string(g); for (auto &c : gs) c = (char)tolower((unsigned char)c);
+        set_binary(md, (u"\\??\\Volume" + utf16(gs)).c_str(), data.data(), data.size());
+        set_binary(md, dos.c_str(), data.data(), data.size());
+    }
+}
+/* SYSTEM\HardwareConfig: the hardware profile of the SMBIOS UUID (LastConfig) with the firmware's strings, as Windows
+ * records each machine it has run on; a new UUID (the prefix moved) adds its own (review 136 R3) */
+static void seed_hardware_config(Key *m)
+{
+    std::string u = tt_fp::system_uuid(); for (auto &c : u) c = (char)tolower((unsigned char)c);
+    std::string g = "{" + u + "}";
+    Key *hc = walk(m, u"SYSTEM\\HardwareConfig", true);
+    std::string last;
+    if (get_sz(hc, u"LastConfig", &last) && last == g) return;
+    Key *cfg = walk(m, (u"SYSTEM\\HardwareConfig\\" + utf16(g)).c_str(), true);
+    static const struct { const char16_t *name; const char *field; } f[] = {
+        { u"BaseBoardManufacturer", "board_vendor" }, { u"BaseBoardProduct", "board_name" }, { u"BaseBoardVersion", "board_version" },
+        { u"BIOSReleaseDate", "bios_date" }, { u"BIOSVendor", "bios_vendor" }, { u"BIOSVersion", "bios_version" },
+        { u"SystemFamily", "product_family" }, { u"SystemManufacturer", "sys_vendor" }, { u"SystemProductName", "product_name" },
+        { u"SystemSKU", "product_sku" }, { u"SystemVersion", "product_version" },
+    };
+    for (auto &v : f) set_sz(cfg, v.name, tt_fp::dmi(v.field));
+    uint32_t id = 0; get_dword(hc, u"LastId", &id);
+    if (!last.empty()) id++;
+    set_dword(cfg, u"Id", id);
+    set_sz(hc, u"LastConfig", g);
+    set_dword(hc, u"LastId", id);
+}
+void seed_identity(Key *m, Key *tk)
+{
+    uint32_t now = (uint32_t)time(nullptr);
+    for (const char16_t *path : { u"Software\\Microsoft\\Windows NT\\CurrentVersion", u"Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion" }) {
+        Key *nt = walk(m, path, true);
+        if (!has(nt, u"ProductId")) set_sz(nt, u"ProductId", tt_fp::product_id());
+        if (!has(nt, u"InstallDate")) set_dword(nt, u"InstallDate", now);
+        uint32_t date = now; get_dword(nt, u"InstallDate", &date);
+        if (!has(nt, u"InstallTime")) set_qword(nt, u"InstallTime", (uint64_t)date * 10000000ull + 116444736000000000ull);
+        std::string pid; get_sz(nt, u"ProductId", &pid);
+        if (!has(nt, u"DigitalProductId")) { auto b = digital_product_id(pid); set_binary(nt, u"DigitalProductId", b.data(), b.size()); }
+        if (!has(nt, u"DigitalProductId4")) { auto b = digital_product_id4(pid, date); set_binary(nt, u"DigitalProductId4", b.data(), b.size()); }
+        now = date;   /* the 32-bit view gets the same time */
+    }
+    for (const char16_t *path : { u"System\\CurrentControlSet\\Control\\ComputerName\\ComputerName",
+                                  u"System\\CurrentControlSet\\Control\\ComputerName\\ActiveComputerName" }) {
+        Key *cn = walk(m, path, true);
+        if (!has(cn, u"ComputerName")) set_sz(cn, u"ComputerName", tt_fp::host_computer_name());
+    }
+    /* the DNS host name (GetComputerNameEx DNS forms, gethostname, GetNetworkParams; was the live host name) */
+    Key *tcp = walk(m, u"System\\CurrentControlSet\\Services\\Tcpip\\Parameters", true);
+    if (!has(tcp, u"Hostname")) set_sz(tcp, u"Hostname", tt_fp::host_dns_name());
+    if (!has(tcp, u"NV Hostname")) { std::string h; get_sz(tcp, u"Hostname", &h); set_sz(tcp, u"NV Hostname", h); }
+    if (!has(tcp, u"Domain")) set_sz(tcp, u"Domain", "");
+    seed_mounted_devices(m);
+    seed_hardware_config(m);
+    /* the nominal clock, once per CPU (review 136 X5): later starts report it even when the host's source moves */
+    {
+        Key *ck = walk(tk, u"Cpu", true);
+        std::string brand; uint32_t v = 0;
+        if (!get_sz(ck, u"Brand", &brand) || brand != tt_fp::cpu_brand() || !get_dword(ck, u"MHz", &v) || !v) {
+            set_sz(ck, u"Brand", tt_fp::cpu_brand());
+            set_dword(ck, u"MHz", tt_fp::cpu_mhz_host());
+        }
+    }
+    /* the reported version: what was seeded is remembered in Software\Titania\ReportedVersion */
+    static const struct { const char16_t *name; const char *now; } vers[] = {
+        { u"CurrentBuild", TT_WIN_BUILD_STR }, { u"CurrentBuildNumber", TT_WIN_BUILD_STR }, { u"DisplayVersion", TT_WIN_DISPLAY_VERSION },
+        { u"ReleaseId", TT_WIN_RELEASE_ID }, { u"BuildLab", TT_WIN_BUILDLAB }, { u"BuildLabEx", TT_WIN_BUILDLABEX },
+    };
+    static const char16_t *const views[] = { u"Software\\Microsoft\\Windows NT\\CurrentVersion", u"Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion" };
+    Key *rv = walk(tk, u"ReportedVersion", true);
+    for (auto &v : vers) {
+        std::string old, cur;
+        bool known = get_sz(rv, v.name, &old);
+        for (const char16_t *path : views) {
+            Key *nt = walk(m, path, true);
+            if (!has(nt, v.name)) set_sz(nt, v.name, v.now);   /* BuildLab(Ex): seeded since this change */
+            else if (known && old != v.now && get_sz(nt, v.name, &cur) && cur == old) set_sz(nt, v.name, v.now);
+        }
+        if (!known || old != v.now) set_sz(rv, v.name, v.now);
+    }
+    uint32_t ubr = 0;
+    bool known = get_dword(rv, u"UBR", &ubr);
+    for (const char16_t *path : views) {
+        Key *nt = walk(m, path, true);
+        uint32_t u;
+        if (known && ubr != TT_WIN_UBR && get_dword(nt, u"UBR", &u) && u == ubr) set_dword(nt, u"UBR", TT_WIN_UBR);
+    }
+    if (!known || ubr != TT_WIN_UBR) set_dword(rv, u"UBR", TT_WIN_UBR);
+}
 /* persistent defaults: only written when missing so users/games can change them */
 void seed_defaults()
 {
@@ -977,17 +1181,18 @@ void seed_defaults()
         set_sz(nt, u"EditionID", "Professional");
         set_sz(nt, u"InstallationType", "Client");
         set_sz(nt, u"CurrentVersion", "6.3");
-        set_sz(nt, u"CurrentBuild", "19045");
-        set_sz(nt, u"CurrentBuildNumber", "19045");
-        set_sz(nt, u"DisplayVersion", "22H2");
-        set_sz(nt, u"ReleaseId", "2009");
+        set_sz(nt, u"CurrentBuild", TT_WIN_BUILD_STR);
+        set_sz(nt, u"CurrentBuildNumber", TT_WIN_BUILD_STR);
+        set_sz(nt, u"DisplayVersion", TT_WIN_DISPLAY_VERSION);
+        set_sz(nt, u"ReleaseId", TT_WIN_RELEASE_ID);
         set_dword(nt, u"CurrentMajorVersionNumber", 10);
         set_dword(nt, u"CurrentMinorVersionNumber", 0);
-        set_dword(nt, u"UBR", 3803);
+        set_dword(nt, u"UBR", TT_WIN_UBR);
         set_sz(nt, u"SystemRoot", "C:\\windows");
         set_sz(nt, u"RegisteredOwner", "Titania");
         set_sz(nt, u"RegisteredOrganization", "");
     }
+    seed_identity(m, tk);
     /* the CLR shim's own value (an OS one on Windows, not written by the .NET Framework installer): where the
      * framework directories are (mscoreei.dll looks for the runtime there): Framework64 in the 64-bit view,
      * Framework in the 32-bit one */

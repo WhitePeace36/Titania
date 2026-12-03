@@ -13,6 +13,7 @@
  * routines and completion ports, WSAEventSelect, AcceptEx/ConnectEx/DisconnectEx.
  */
 #include "titania.h"
+#include "fingerprint.h"
 #include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <netinet/in.h>
@@ -3152,13 +3153,60 @@ static ws_addrinfo *convert_ai(const addrinfo *res)
     return head;
 }
 
+/* The computer's own names (the prefix's persisted DNS host name and NetBIOS name, src/fingerprint.cpp) resolve
+ * as the host itself, as Windows resolves its own name locally: they need not be the Linux host's current name.
+ * When the host's name does not resolve either (no nss-myhostname, no hosts entry), the adapters' addresses, as
+ * Windows answers for its own name: the up, non-loopback ones (link-local IPv6 with its scope), loopback only on
+ * a machine without any (bug: "localhost", so a LAN game host advertised 127.0.0.1 to its peers). */
+static int own_addresses(const char *service, const addrinfo *hints, addrinfo **res)
+{
+    int fam = hints ? hints->ai_family : AF_UNSPEC;
+    struct ifaddrs *ifs = nullptr;
+    addrinfo *head = nullptr, **tail = &head;
+    int last = EAI_NONAME;
+    if (!getifaddrs(&ifs)) {
+        for (int pass6 = 1; pass6 >= 0; pass6--)   /* IPv6 first, as Windows orders its own addresses */
+            for (struct ifaddrs *i = ifs; i; i = i->ifa_next) {
+                if (!i->ifa_addr || !(i->ifa_flags & IFF_UP) || (i->ifa_flags & IFF_LOOPBACK)) continue;
+                int f = i->ifa_addr->sa_family;
+                if ((f != AF_INET && f != AF_INET6) || (f == AF_INET6) != (bool)pass6 || (fam != AF_UNSPEC && fam != f)) continue;
+                char a[INET6_ADDRSTRLEN + IF_NAMESIZE + 2] = "";
+                if (f == AF_INET) inet_ntop(AF_INET, &((sockaddr_in *)i->ifa_addr)->sin_addr, a, sizeof a);
+                else {
+                    const sockaddr_in6 *s6 = (const sockaddr_in6 *)i->ifa_addr;
+                    inet_ntop(AF_INET6, &s6->sin6_addr, a, sizeof a);
+                    if (s6->sin6_scope_id && i->ifa_name) { strncat(a, "%", sizeof a - strlen(a) - 1); strncat(a, i->ifa_name, sizeof a - strlen(a) - 1); }
+                }
+                addrinfo h = hints ? *hints : addrinfo{};
+                h.ai_flags = (h.ai_flags | AI_NUMERICHOST) & ~(AI_CANONNAME | AI_ADDRCONFIG);
+                h.ai_family = f; h.ai_addrlen = 0; h.ai_addr = nullptr; h.ai_canonname = nullptr; h.ai_next = nullptr;
+                addrinfo *r = nullptr;
+                last = getaddrinfo(a, service, &h, &r);
+                if (last || !r) continue;
+                *tail = r;   /* one chain: glibc's freeaddrinfo frees node by node */
+                while (*tail) tail = &(*tail)->ai_next;
+            }
+        freeifaddrs(ifs);
+    }
+    if (head) { *res = head; return 0; }
+    return getaddrinfo("localhost", service, hints, res);   /* no adapter with an address */
+}
+static int host_getaddrinfo(const char *node, const char *service, const addrinfo *hints, addrinfo **res)
+{
+    if (node && *node && (!strcasecmp(node, tt_fp::dns_host_name().c_str()) || !strcasecmp(node, tt_fp::computer_name().c_str()))) {
+        std::string host = tt_fp::host_name_live();
+        if (!host.empty() && !getaddrinfo(host.c_str(), service, hints, res)) return 0;
+        return own_addresses(service, hints, res);
+    }
+    return getaddrinfo(node, service, hints, res);
+}
 static WINAPI int tt_getaddrinfo(const char *node, const char *service, const ws_addrinfo *hints, ws_addrinfo **out)
 {
     if (not_started()) return WSANOTINITIALISED;
     addrinfo h = {}, *res = nullptr;
     if (hints) { h.ai_flags = ai_flags_from_win(hints->ai_flags); h.ai_family = family_from_win(hints->ai_family); h.ai_socktype = hints->ai_socktype; h.ai_protocol = hints->ai_protocol; }
     *out = nullptr;
-    int r = getaddrinfo(node, service, hints ? &h : nullptr, &res);
+    int r = host_getaddrinfo(node, service, hints ? &h : nullptr, &res);
     if (r) { int e = eai_to_wsa(r); set_wsa(e); return e; }
     *out = convert_ai(res);
     freeaddrinfo(res);
@@ -3214,7 +3262,7 @@ static WINAPI ws_hostent *tt_gethostbyname(const char *name)
     if (not_started()) return nullptr;
     addrinfo h = {}, *res = nullptr;
     h.ai_family = AF_INET; h.ai_socktype = SOCK_STREAM; h.ai_flags = AI_CANONNAME;
-    int r = getaddrinfo(name && *name ? name : "localhost", nullptr, &h, &res);
+    int r = host_getaddrinfo(name && *name ? name : "localhost", nullptr, &h, &res);
     if (r) { set_wsa(eai_to_wsa(r)); return nullptr; }
     auto &b = host_buf;
     memset(&b, 0, sizeof b);
@@ -3240,12 +3288,12 @@ static WINAPI ws_hostent *tt_gethostbyaddr(const char *addr, int len, int type)
 }
 /* the whole name and its NUL, or WSAEFAULT with the buffer untouched (bug: NULL crashed, a short
    buffer got a truncated name or ENAMETOOLONG -> WSAEINVAL) */
+/* the computer's DNS host name (GetComputerNameEx's; was the live Linux host name) */
 static WINAPI int tt_gethostname(char *n, int len)
 {
     if (not_started()) return SOCKET_ERROR;
     char b[256];
-    if (gethostname(b, sizeof b)) return fail();
-    b[sizeof b - 1] = 0;
+    snprintf(b, sizeof b, "%s", tt_fp::dns_host_name().c_str());
     size_t l = strlen(b) + 1;
     if (!n || len < 0 || (size_t)len < l || !user_writable(n, l)) return fault();
     memcpy(n, b, l);
@@ -3255,8 +3303,7 @@ static WINAPI int tt_GetHostNameW(LPWSTR n, int len)
 {
     if (not_started()) return SOCKET_ERROR;
     char b[256];
-    if (gethostname(b, sizeof b)) return fail();
-    b[sizeof b - 1] = 0;
+    snprintf(b, sizeof b, "%s", tt_fp::dns_host_name().c_str());
     int l = tt_utf8_to_utf16(b, -1, nullptr, 0);
     if (!n || len < l || !user_writable(n, (size_t)l * sizeof(WCHAR))) return fault();
     tt_utf8_to_utf16(b, -1, n, len);
@@ -3413,7 +3460,7 @@ static int host_by_name(const char *name, db_entry *e)
 {
     addrinfo h = {}, *res = nullptr;
     h.ai_family = AF_INET; h.ai_socktype = SOCK_STREAM; h.ai_flags = AI_CANONNAME;
-    int r = getaddrinfo(name && *name ? name : "localhost", nullptr, &h, &res);
+    int r = host_getaddrinfo(name && *name ? name : "localhost", nullptr, &h, &res);
     if (r) return eai_to_wsa(r);
     e->name = res->ai_canonname ? res->ai_canonname : name;
     e->addrtype = AF_INET; e->addrlen = 4;
@@ -3973,7 +4020,7 @@ static BOOL connect_by_name(SOCKET h, const char *node, const char *service, DWO
     if (r.s->state == ST_CONNECTED) { set_wsa(WSAEISCONN); return FALSE; }
     addrinfo hints = {}, *res = nullptr;
     hints.ai_family = r.s->family; hints.ai_socktype = r.s->type;
-    int g = getaddrinfo(node, service, &hints, &res);
+    int g = host_getaddrinfo(node, service, &hints, &res);
     if (g) { set_wsa(eai_to_wsa(g)); return FALSE; }
     int ms = tv ? (int)(tv->tv_sec * 1000 + tv->tv_usec / 1000) : -1;
     int err = WSAEHOSTUNREACH;
@@ -4139,7 +4186,7 @@ static int address_by_name(DWORD ns, const WS_GUID *type, const char *name, cons
     } else {
         addrinfo h = {}, *res = nullptr;
         h.ai_family = AF_UNSPEC; h.ai_socktype = SOCK_STREAM;
-        if (!getaddrinfo(name && *name ? name : "localhost", nullptr, &h, &res)) {
+        if (!host_getaddrinfo(name && *name ? name : "localhost", nullptr, &h, &res)) {
             for (int pass = 0; pass < 2; pass++)   /* IPv4 first, then IPv6 */
                 for (addrinfo *a = res; a; a = a->ai_next) if ((a->ai_family == AF_INET) == !pass && (a->ai_family == AF_INET || a->ai_family == AF_INET6)) add(a->ai_addr);
             freeaddrinfo(res);
@@ -4284,7 +4331,7 @@ static int rnr_begin(const WS_QUERYSET *q, const std::string &inst, DWORD flags,
         addrinfo h = {}, *res = nullptr;
         h.ai_family = AF_UNSPEC; h.ai_socktype = SOCK_STREAM; h.ai_flags = AI_CANONNAME;
         if (guid_eq(cls, svcid_inet_hostaddrbyinetstring)) h.ai_flags |= AI_NUMERICHOST;
-        int g = getaddrinfo(name.c_str(), nullptr, &h, &res);
+        int g = host_getaddrinfo(name.c_str(), nullptr, &h, &res);
         if (g) { delete l; set_wsa(g == EAI_NONAME ? WSAHOST_NOT_FOUND : eai_to_wsa(g)); return SOCKET_ERROR; }
         rnr_result r; r.cls = *cls; r.ns = NS_DNS;
         r.name = res->ai_canonname ? res->ai_canonname : name;

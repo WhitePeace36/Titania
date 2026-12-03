@@ -15,12 +15,15 @@
  */
 #include "com.h"
 #include "user.h"
+#include "fingerprint.h"
 #include <unistd.h>
 #include <algorithm>
 #include <cpuid.h>
 #include <dirent.h>
+#include <net/if.h>
 #include <sys/statvfs.h>
 #include <sys/sysinfo.h>
+#include <time.h>
 #include <wctype.h>
 #include <string>
 #include <vector>
@@ -98,44 +101,11 @@ static std::string read_line(const char *path)
     size_t i = 0; while (i < s.size() && s[i] == ' ') i++;
     return s.substr(i);
 }
-static std::string dmi(const char *field) { std::string p = std::string("/sys/class/dmi/id/") + field; return read_line(p.c_str()); }
-/* stable per-machine pseudo-random values for fields only root can read */
-static uint64_t machine_hash(const char *salt)
-{
-    std::string id = read_line("/etc/machine-id");
-    if (id.empty()) id = read_line("/var/lib/dbus/machine-id");
-    if (id.empty()) id = "titania";
-    uint64_t h = 1469598103934665603ull;
-    for (const char *p = salt; *p; p++) { h ^= (unsigned char)*p; h *= 1099511628211ull; }
-    for (char c : id) { h ^= (unsigned char)c; h *= 1099511628211ull; }
-    return h;
-}
-static std::string hexs(uint64_t v, int digits) { char b[32]; snprintf(b, sizeof b, "%0*llX", digits, (unsigned long long)v); return std::string(b).substr(0, digits); }
-static std::string serial_or(const char *field, const char *salt)
-{
-    std::string v = dmi(field);
-    if (v.empty() || v == "Default string" || v == "To Be Filled By O.E.M." || v == "None" || v == "0") v = hexs(machine_hash(salt), 16);
-    return v;
-}
-static std::string machine_uuid()
-{
-    std::string u = dmi("product_uuid");
-    if (u.size() == 36) { for (auto &c : u) c = (char)toupper((unsigned char)c); return u; }
-    uint64_t a = machine_hash("uuid-a"), b = machine_hash("uuid-b");
-    char s[40];
-    snprintf(s, sizeof s, "%08X-%04X-%04X-%04X-%012llX", (unsigned)(a >> 32), (unsigned)(a >> 16) & 0xFFFF, ((unsigned)a & 0x0FFF) | 0x4000,
-             ((unsigned)(b >> 48) & 0x3FFF) | 0x8000, (unsigned long long)(b & 0xFFFFFFFFFFFFull));
-    return s;
-}
-static std::string hostname_upper()
-{
-    char h[256] = "";
-    gethostname(h, sizeof h - 1);
-    std::string s(h);
-    size_t dot = s.find('.'); if (dot != std::string::npos) s.resize(dot);
-    for (auto &c : s) c = (char)toupper((unsigned char)c);
-    return s.empty() ? "TITANIA" : s;
-}
+/* identity values: src/fingerprint.cpp (docs/arch/identity.md) */
+using tt_fp::dmi; using tt_fp::machine_hash; using tt_fp::serial_or;
+static std::string hexs(uint64_t v, int digits) { return tt_fp::hex(v, digits); }
+static std::string machine_uuid() { return tt_fp::system_uuid(); }
+static std::string hostname_upper() { return tt_fp::computer_name(); }
 static std::string cpu_vendor()
 {
     unsigned a, b, c, d;
@@ -179,6 +149,39 @@ static std::string wmi_date(const std::string &mmddyyyy)   /* BIOS date "MM/DD/Y
     return b;
 }
 
+/* Windows NT\CurrentVersion values of the prefix */
+static std::string reg_nt_sz(const char16_t *v)
+{
+    typedef LONG (WINAPI *get_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
+    WCHAR b[128]; DWORD n = sizeof b;
+    if (((get_t)tt_builtin_lookup("advapi32", "RegGetValueW"))((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)u"Software\\Microsoft\\Windows NT\\CurrentVersion",
+                                                              (const WCHAR *)v, 0x2 | 0x10000 /* RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY */, nullptr, b, &n)) return "";
+    return u8(b);
+}
+static long long reg_nt_dword(const char16_t *v)
+{
+    typedef LONG (WINAPI *get_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
+    DWORD d = 0, n = sizeof d;
+    if (((get_t)tt_builtin_lookup("advapi32", "RegGetValueW"))((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)u"Software\\Microsoft\\Windows NT\\CurrentVersion",
+                                                              (const WCHAR *)v, 0x10 | 0x10000 /* RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY */, nullptr, &d, &n)) return -1;
+    return d;
+}
+static long long boot_time()   /* /proc/stat btime */
+{
+    FILE *f = fopen("/proc/stat", "r");
+    long long t = -1; char line[256];
+    while (f && fgets(line, sizeof line, f)) if (!strncmp(line, "btime ", 6)) { t = atoll(line + 6); break; }
+    if (f) fclose(f);
+    return t;
+}
+static std::string cim_time(long long unix_utc)   /* CIM datetime in UTC ("+000") */
+{
+    if (unix_utc < 0) return "20200101000000.000000+000";
+    time_t t = (time_t)unix_utc; struct tm tm; gmtime_r(&t, &tm);
+    char b[40]; snprintf(b, sizeof b, "%04d%02d%02d%02d%02d%02d.000000+000", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+    return b;
+}
+
 static void collect(const std::string &cls, std::vector<object> &out)
 {
     struct sysinfo si; sysinfo(&si);
@@ -191,17 +194,15 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_s(o, "ProcessorId", hexs(d, 8) + hexs(a, 8));
         add_s(o, "Name", cpu_brand());
         add_s(o, "Manufacturer", cpu_vendor());
-        add_s(o, "Caption", std::string("Intel64 Family ") + std::to_string(((a >> 8) & 0xF) + ((a >> 20) & 0xFF)) + " Model " +
-                                 std::to_string(((a >> 4) & 0xF) | ((a >> 12) & 0xF0)) + " Stepping " + std::to_string(a & 0xF));
+        add_s(o, "Caption", tt_fp::cpu_identifier());   /* = the registry's CentralProcessor Identifier */
         add_s(o, "Description", cpu_brand());
         add_s(o, "SocketDesignation", "CPU0");
         add_i(o, "NumberOfCores", cores());
         add_i(o, "NumberOfEnabledCore", cores());
         add_i(o, "NumberOfLogicalProcessors", (unsigned)tt_ncpus());
         add_i(o, "ThreadCount", (unsigned)tt_ncpus());
-        std::string mhz = read_line("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq");
-        add_i(o, "MaxClockSpeed", mhz.empty() ? 3000 : atoll(mhz.c_str()) / 1000);
-        add_i(o, "CurrentClockSpeed", mhz.empty() ? 3000 : atoll(mhz.c_str()) / 1000);
+        add_i(o, "MaxClockSpeed", tt_fp::cpu_mhz());   /* the nominal clock, = the registry's ~MHz (src/fingerprint.cpp) */
+        add_i(o, "CurrentClockSpeed", tt_fp::cpu_mhz());
         add_i(o, "Architecture", 9, CIM_UINT16);
         add_i(o, "AddressWidth", TT_64 ? 64 : 32, CIM_UINT16);
         add_i(o, "DataWidth", 64, CIM_UINT16);
@@ -234,7 +235,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_s(o, "Description", dmi("bios_version"));
         add_s(o, "SerialNumber", serial_or("product_serial", "bios"));
         add_s(o, "ReleaseDate", wmi_date(dmi("bios_date")));
-        add_i(o, "SMBIOSMajorVersion", 3, CIM_UINT16); add_i(o, "SMBIOSMinorVersion", 3, CIM_UINT16);
+        add_i(o, "SMBIOSMajorVersion", 3, CIM_UINT16); add_i(o, "SMBIOSMinorVersion", 0, CIM_UINT16);   /* as the RSMB table below */
         add_b(o, "PrimaryBIOS", true);
         add_s(o, "Status", "OK");
         out.push_back(o);
@@ -252,7 +253,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
         object o; o.cls = "Win32_ComputerSystem";
         add_s(o, "Name", hostname_upper());
         add_s(o, "Caption", hostname_upper());
-        add_s(o, "DNSHostName", hostname_upper());
+        add_s(o, "DNSHostName", tt_fp::dns_host_name());
         add_s(o, "Manufacturer", dmi("sys_vendor"));
         add_s(o, "Model", dmi("product_name"));
         add_s(o, "Domain", "WORKGROUP");
@@ -267,23 +268,26 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_b(o, "PartOfDomain", false);
         add_i(o, "DomainRole", 0, CIM_UINT16);
         add_i(o, "PCSystemType", 1, CIM_UINT16);
-        add_b(o, "HypervisorPresent", false);
+        unsigned ha = 0, hb = 0, hc = 0, hd = 0; __get_cpuid(1, &ha, &hb, &hc, &hd);
+        add_b(o, "HypervisorPresent", hc >> 31);   /* CPUID's hypervisor bit, as Windows reports it (was always false) */
         out.push_back(o);
     } else if (ieq(cls, "Win32_OperatingSystem")) {
         object o; o.cls = "Win32_OperatingSystem";
         add_s(o, "Caption", "Microsoft Windows 10 Pro");
         add_s(o, "Name", "Microsoft Windows 10 Pro|C:\\WINDOWS|\\Device\\Harddisk0\\Partition1");
-        add_s(o, "Version", "10.0.19045");
-        add_s(o, "BuildNumber", "19045");
+        add_s(o, "Version", "10.0." TT_WIN_BUILD_STR);
+        add_s(o, "BuildNumber", TT_WIN_BUILD_STR);
         add_s(o, "OSArchitecture", "64-bit");
         add_s(o, "Manufacturer", "Microsoft Corporation");
         add_s(o, "CSName", hostname_upper());
         add_s(o, "SystemDirectory", "C:\\WINDOWS\\system32");
         add_s(o, "WindowsDirectory", "C:\\WINDOWS");
         add_s(o, "SystemDrive", "C:");
-        add_s(o, "SerialNumber", "00330-80000-" + std::to_string(10000 + machine_hash("os") % 90000) + "-AA" + std::to_string(100 + machine_hash("os2") % 900));
-        add_s(o, "InstallDate", "20200101000000.000000+000");
-        add_s(o, "LastBootUpTime", "20200101000000.000000+000");
+        /* the prefix's ProductId and install time (registry, seeded once: src/fingerprint.cpp) and the host's boot */
+        std::string pid = reg_nt_sz(u"ProductId");
+        add_s(o, "SerialNumber", pid.empty() ? tt_fp::product_id() : pid);
+        add_s(o, "InstallDate", cim_time(reg_nt_dword(u"InstallDate")));
+        add_s(o, "LastBootUpTime", cim_time(boot_time()));
         add_s(o, "Locale", "0409");
         add_s(o, "CountryCode", "1");
         add_s(o, "CodeSet", "1252");
@@ -299,21 +303,11 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_s(o, "Status", "OK");
         out.push_back(o);
     } else if (ieq(cls, "Win32_DiskDrive") || ieq(cls, "Win32_PhysicalMedia")) {
-        DIR *d = opendir("/sys/block");
-        std::vector<std::string> names;
-        if (d) { while (dirent *e = readdir(d)) names.push_back(e->d_name); closedir(d); }
-        std::sort(names.begin(), names.end());
         int idx = 0;
-        for (auto &n : names) {
-            if (n[0] == '.' || !n.compare(0, 4, "loop") || !n.compare(0, 3, "ram") || !n.compare(0, 4, "zram") || !n.compare(0, 2, "dm") ||
-                !n.compare(0, 2, "sr") || !n.compare(0, 2, "md") || !n.compare(0, 3, "nbd")) continue;
-            std::string base = "/sys/block/" + n;
-            std::string model = read_line((base + "/device/model").c_str());
-            if (model.empty()) continue;   /* not a real disk */
-            std::string serial = read_line((base + "/device/serial").c_str());
-            if (serial.empty()) serial = hexs(machine_hash(("disk" + n).c_str()), 16);
-            unsigned long long size = (unsigned long long)atoll(read_line((base + "/size").c_str()).c_str()) * 512;
-            bool nvme = !n.compare(0, 4, "nvme");
+        for (const tt_fp::disk &dk : tt_fp::physical_disks()) {   /* PHYSICALDRIVE order: src/fingerprint.cpp */
+            const std::string &n = dk.name, &model = dk.model, &serial = dk.serial;
+            unsigned long long size = dk.size;
+            bool nvme = dk.nvme;
             std::string dev = "\\\\.\\PHYSICALDRIVE" + std::to_string(idx);
             object o; o.cls = ieq(cls, "Win32_PhysicalMedia") ? "Win32_PhysicalMedia" : "Win32_DiskDrive";
             if (o.cls == "Win32_PhysicalMedia") {
@@ -326,15 +320,15 @@ static void collect(const std::string &cls, std::vector<object> &out)
                 add_s(o, "Caption", model);
                 add_s(o, "Name", dev);
                 add_s(o, "SerialNumber", serial);
-                add_s(o, "FirmwareRevision", read_line((base + "/device/firmware_rev").c_str()));
-                add_s(o, "InterfaceType", nvme ? "SCSI" : "IDE");
-                add_s(o, "MediaType", read_line((base + "/removable").c_str()) == "1" ? "Removable Media" : "Fixed hard disk media");
-                add_s(o, "PNPDeviceID", std::string(nvme ? "SCSI\\DISK&VEN_NVME&PROD_" : "SCSI\\DISK&VEN_&PROD_") + model + "\\" + hexs(machine_hash(n.c_str()), 8));
+                add_s(o, "FirmwareRevision", dk.firmware);
+                add_s(o, "InterfaceType", dk.bus == 7 ? "USB" : nvme ? "SCSI" : "IDE");
+                add_s(o, "MediaType", dk.removable ? "Removable Media" : "Fixed hard disk media");
+                add_s(o, "PNPDeviceID", std::string(nvme ? "SCSI\\DISK&VEN_NVME&PROD_" : "SCSI\\DISK&VEN_&PROD_") + model + "\\" + tt_fp::disk_instance(n));
                 add_s(o, "Manufacturer", "(Standard disk drives)");
                 add_u64(o, "Size", size);
                 add_i(o, "Index", idx);
                 add_i(o, "Partitions", 1);
-                add_i(o, "BytesPerSector", 512);
+                add_i(o, "BytesPerSector", dk.sector);
                 add_s(o, "Status", "OK");
             }
             out.push_back(o);
@@ -362,33 +356,55 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_u64(o, "FreeSpace", (unsigned long long)st.f_bavail * st.f_frsize);
         out.push_back(o);
     } else if (ieq(cls, "Win32_NetworkAdapter") || ieq(cls, "Win32_NetworkAdapterConfiguration")) {
-        DIR *d = opendir("/sys/class/net");
-        std::vector<std::string> names;
-        if (d) { while (dirent *e = readdir(d)) names.push_back(e->d_name); closedir(d); }
-        std::sort(names.begin(), names.end());
-        int idx = 1;
-        for (auto &n : names) {
-            if (n[0] == '.' || n == "lo") continue;
+        /* Physical adapters first, by their bus path, then virtual ones by name; Index/InterfaceIndex are the
+         * interface index GetAdaptersAddresses reports (bug: a count over the sorted names, so a new docker0 or
+         * USB NIC renumbered the adapters before it, and InterfaceIndex disagreed with IfIndex) */
+        struct nic { std::string name, key; bool physical; };
+        std::vector<nic> nics;
+        if (DIR *d = opendir(tt_fp::host_path("/sys/class/net").c_str())) {
+            while (dirent *e = readdir(d)) {
+                std::string n = e->d_name;
+                if (n[0] == '.' || n == "lo") continue;
+                char *rp = realpath(tt_fp::host_path(("/sys/class/net/" + n + "/device").c_str()).c_str(), nullptr);
+                nics.push_back({ n, rp ? rp : n, rp != nullptr });
+                free(rp);
+            }
+            closedir(d);
+        }
+        std::sort(nics.begin(), nics.end(), [](const nic &a, const nic &b) { return a.physical != b.physical ? a.physical : a.key != b.key ? a.key < b.key : a.name < b.name; });
+        int pos = 0;
+        for (auto &ni : nics) {
+            const std::string &n = ni.name;
             std::string base = "/sys/class/net/" + n;
-            std::string mac = read_line((base + "/address").c_str());
+            std::string mac = tt_fp::read_line(base + "/address");
             if (mac.empty() || mac == "00:00:00:00:00:00") continue;
-            bool physical = access((base + "/device").c_str(), F_OK) == 0;
-            bool up = read_line((base + "/operstate").c_str()) == "up";
+            pos++;
+            unsigned ifi = if_nametoindex(n.c_str());
+            int idx = ifi ? (int)ifi : pos;   /* (a fake host's adapters: their place) */
+            bool physical = ni.physical;
+            unsigned char perm[8]; unsigned plen = 0;
+            if (physical && tt_fp::permanent_mac(n, perm, &plen)) {   /* the burned-in address: a randomised one changes per network */
+                mac.clear();
+                for (unsigned k = 0; k < plen; k++) { char x[4]; snprintf(x, sizeof x, k ? ":%02X" : "%02X", perm[k]); mac += x; }
+            }
+            bool up = tt_fp::read_line(base + "/operstate") == "up";
             for (auto &c : mac) c = (char)toupper((unsigned char)c);
             std::string desc = !n.compare(0, 2, "wl") ? "Wireless Network Adapter" : "Ethernet Adapter";
             object o; o.cls = ieq(cls, "Win32_NetworkAdapter") ? "Win32_NetworkAdapter" : "Win32_NetworkAdapterConfiguration";
             add_s(o, "MACAddress", mac);
             add_s(o, "Description", desc);
-            add_s(o, "Caption", "[" + hexs(idx, 8) + "] " + desc);
+            char cap[16]; snprintf(cap, sizeof cap, "[%08d] ", idx);
+            add_s(o, "Caption", cap + desc);
             add_i(o, "Index", idx);
             add_i(o, "InterfaceIndex", idx);
-            add_s(o, "SettingID", "{" + machine_uuid().substr(0, 24) + hexs(machine_hash(n.c_str()), 12) + "}");
+            unsigned char g[16]; tt_fp::adapter_guid(n, g);   /* GetAdaptersAddresses' AdapterName (was a GUID of its own) */
+            add_s(o, "SettingID", tt_fp::guid_string(g));
             if (o.cls == "Win32_NetworkAdapter") {
                 add_s(o, "Name", desc);
                 add_s(o, "ProductName", desc);
                 add_s(o, "NetConnectionID", n);
                 add_s(o, "DeviceID", std::to_string(idx));
-                add_s(o, "GUID", "{" + machine_uuid().substr(0, 24) + hexs(machine_hash(n.c_str()), 12) + "}");
+                add_s(o, "GUID", tt_fp::guid_string(g));
                 add_s(o, "PNPDeviceID", physical ? "PCI\\VEN_8086&DEV_0000\\" + hexs(machine_hash(n.c_str()), 8) : "ROOT\\NET\\0000");
                 add_s(o, "AdapterType", "Ethernet 802.3");
                 add_i(o, "AdapterTypeId", 0, CIM_UINT16);
@@ -402,7 +418,6 @@ static void collect(const std::string &cls, std::vector<object> &out)
                 add_s(o, "ServiceName", physical ? "e1dexpress" : "netvsc");
             }
             out.push_back(o);
-            idx++;
         }
     } else if (ieq(cls, "Win32_VideoController")) {
         for (int i = 0; i < 8; i++) {
@@ -422,7 +437,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
             add_s(o, "VideoProcessor", name);
             add_s(o, "AdapterCompatibility", v == 0x1002 ? "Advanced Micro Devices, Inc." : v == 0x10de ? "NVIDIA" : v == 0x8086 ? "Intel Corporation" : "");
             add_s(o, "DeviceID", "VideoController" + std::to_string(out.size() + 1));
-            char pnp[96]; snprintf(pnp, sizeof pnp, "PCI\\VEN_%04X&DEV_%04X&SUBSYS_00000000&REV_00\\%s", v, dv, hexs(machine_hash(p), 8).c_str());
+            char pnp[96]; snprintf(pnp, sizeof pnp, "PCI\\VEN_%04X&DEV_%04X&SUBSYS_00000000&REV_00\\%s", v, dv, tt_fp::gpu_instance(i).c_str());
             add_s(o, "PNPDeviceID", pnp);
             add_s(o, "DriverVersion", "31.0.101.0");
             add_s(o, "DriverDate", "20240101000000.000000-000");
@@ -995,8 +1010,7 @@ std::vector<unsigned char> smbios_table()
         f[7] = str_ref(s, cpu_vendor() == "AuthenticAMD" ? "Advanced Micro Devices, Inc." : cpu_vendor() == "GenuineIntel" ? "Intel(R) Corporation" : cpu_vendor());
         memcpy(&f[8], &a, 4); memcpy(&f[0x0C], &dx, 4);   /* processor id: CPUID 1 EAX, EDX */
         f[0x10] = str_ref(s, cpu_brand());
-        std::string mhz = read_line("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq");
-        unsigned speed = mhz.empty() ? 0 : (unsigned)(atoll(mhz.c_str()) / 1000);
+        unsigned speed = tt_fp::cpu_mhz();
         put16(f, 0x14, speed); put16(f, 0x16, speed); put16(f, 0x12, 100);
         f[0x18] = 0x41;   /* socket populated, enabled */
         f[0x19] = 2;      /* upgrade: unknown */

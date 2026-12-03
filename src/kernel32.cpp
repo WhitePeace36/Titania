@@ -3,6 +3,7 @@
  */
 #include "titania.h"
 #include "codepage.h"
+#include "fingerprint.h"
 #include <emmintrin.h>
 #include <vector>
 #include <string>
@@ -3000,19 +3001,19 @@ typedef struct { DWORD dwOSVersionInfoSize, dwMajorVersion, dwMinorVersion, dwBu
 static WINAPI BOOL tt_GetVersionExA(OSVERSIONINFOEXA *v)
 {
     DWORD sz = v->dwOSVersionInfoSize; memset(v, 0, sz); v->dwOSVersionInfoSize = sz;
-    v->dwMajorVersion = 10; v->dwMinorVersion = 0; v->dwBuildNumber = 19045; v->dwPlatformId = 2;
+    v->dwMajorVersion = TT_WIN_MAJOR; v->dwMinorVersion = TT_WIN_MINOR; v->dwBuildNumber = TT_WIN_BUILD; v->dwPlatformId = 2;
     if (sz >= sizeof *v) v->wProductType = 1;
     return TRUE;
 }
 static WINAPI BOOL tt_GetVersionExW(OSVERSIONINFOEXW *v)
 {
     DWORD sz = v->dwOSVersionInfoSize; memset(v, 0, sz); v->dwOSVersionInfoSize = sz;
-    v->dwMajorVersion = 10; v->dwMinorVersion = 0; v->dwBuildNumber = 19045; v->dwPlatformId = 2;
+    v->dwMajorVersion = TT_WIN_MAJOR; v->dwMinorVersion = TT_WIN_MINOR; v->dwBuildNumber = TT_WIN_BUILD; v->dwPlatformId = 2;
     if (sz >= sizeof *v) v->wProductType = 1;
     return TRUE;
 }
 static WINAPI NTSTATUS tt_RtlGetVersion(OSVERSIONINFOEXW *v) { tt_GetVersionExW(v); return 0; }
-static WINAPI DWORD tt_GetVersion(void) { return (19045u << 16) | 10; }
+static WINAPI DWORD tt_GetVersion(void) { return ((DWORD)TT_WIN_BUILD << 16) | TT_WIN_MINOR << 8 | TT_WIN_MAJOR; }
 /* VerSetConditionMask: three bits of condition per VER_* type bit, in bit order */
 static WINAPI ULONGLONG tt_VerSetConditionMask(ULONGLONG m, DWORD types, BYTE cond)
 {
@@ -3033,7 +3034,7 @@ static WINAPI BOOL tt_VerifyVersionInfoW(OSVERSIONINFOEXW_ *v, DWORD types, ULON
 {
     if (!v || !types || !mask) { tt_set_last_error(160 /* ERROR_BAD_ARGUMENTS */); return FALSE; }
     auto cond = [&](int bit) { return (int)(mask >> (3 * bit) & 7); };
-    const uint64_t have_major = 10, have_minor = 0, have_build = 19045, have_platform = 2, have_product = 1 /* VER_NT_WORKSTATION */;
+    const uint64_t have_major = TT_WIN_MAJOR, have_minor = TT_WIN_MINOR, have_build = TT_WIN_BUILD, have_platform = 2, have_product = 1 /* VER_NT_WORKSTATION */;
     bool ok = true;
     /* the tuple: bits 1 (MAJOR), 0 (MINOR), 5 (SERVICEPACKMAJOR), 4 (SERVICEPACKMINOR) */
     static const int order[4] = { 1, 0, 5, 4 };
@@ -3058,21 +3059,52 @@ static WINAPI BOOL tt_VerifyVersionInfoW(OSVERSIONINFOEXW_ *v, DWORD types, ULON
     if (!ok) { tt_set_last_error(1150 /* ERROR_OLD_WIN_VERSION */); return FALSE; }
     return TRUE;
 }
-static WINAPI void tt_RtlGetNtVersionNumbers(DWORD *maj, DWORD *min, DWORD *build) { if (maj) *maj = 10; if (min) *min = 0; if (build) *build = 0xF0000000 | 19045; }
+static WINAPI void tt_RtlGetNtVersionNumbers(DWORD *maj, DWORD *min, DWORD *build) { if (maj) *maj = TT_WIN_MAJOR; if (min) *min = TT_WIN_MINOR; if (build) *build = 0xF0000000 | TT_WIN_BUILD; }
 /* RtlGetDeviceFamilyInfoEnum: the version as four 16-bit parts (10.0.19045.3803: the build and UBR of the registry's
  * CurrentVersion key), the family DEVICEFAMILYINFOENUM_DESKTOP and the device form DEVICEFAMILYDEVICEFORM_UNKNOWN (a PC
  * whose firmware names no form). NULL outputs are skipped, as on Windows. Chromium's setup and base::win::OSInfo
  * check the family and crash on a missing export. */
 static WINAPI void tt_RtlGetDeviceFamilyInfoEnum(ULONGLONG *uap, DWORD *family, DWORD *form)
 {
-    if (uap) *uap = 10ull << 48 | 0ull << 32 | 19045ull << 16 | 3803;
+    if (uap) *uap = (ULONGLONG)TT_WIN_MAJOR << 48 | (ULONGLONG)TT_WIN_MINOR << 32 | (ULONGLONG)TT_WIN_BUILD << 16 | TT_WIN_UBR;
     if (family) *family = 3;   /* DEVICEFAMILYINFOENUM_DESKTOP */
     if (form) *form = 0;       /* DEVICEFAMILYDEVICEFORM_UNKNOWN */
 }
 
-static WINAPI BOOL tt_GetComputerNameA(LPSTR b, DWORD *n) { const char *c = "TITANIA"; if (*n < 8) { *n = 8; tt_set_last_error(234); return FALSE; } strcpy(b, c); *n = 7; return TRUE; }
-static WINAPI BOOL tt_GetComputerNameW(LPWSTR b, DWORD *n) { const char *c = "TITANIA"; if (*n < 8) { *n = 8; tt_set_last_error(234); return FALSE; } for (int i = 0; i < 8; i++) b[i] = (WCHAR)c[i]; *n = 7; return TRUE; }
-static WINAPI BOOL tt_GetComputerNameExW(int t, LPWSTR b, DWORD *n) { (void)t; return tt_GetComputerNameW(b, n); }
+/* The computer name: the prefix's (HKLM\System\CurrentControlSet\Control\ComputerName\ComputerName, seeded once from
+ * the host name, src/fingerprint.cpp), the same in WMI, LookupAccountSid and GetUserNameEx (bug: "TITANIA" here and
+ * the live host name there). A workgroup machine: the DNS domain is empty.
+ * Too small a buffer: the size with the terminator, ERROR_MORE_DATA (GetComputerNameA/W: ERROR_BUFFER_OVERFLOW). */
+static BOOL computer_name_ex(int type, LPWSTR b, DWORD *n)
+{
+    if (type < 0 || type > 7 /* ComputerNamePhysicalDnsFullyQualified */ || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    /* NetBIOS forms (0, 4): the computer name; DNS host name and fully qualified forms (1, 3, 5, 7): the DNS host
+     * name (Tcpip\Parameters Hostname, seeded once; was the NetBIOS name); DNS domain forms (2, 6): none */
+    std::string name = (type == 2 || type == 6) ? std::string() : (type == 0 || type == 4) ? tt_fp::computer_name() : tt_fp::dns_host_name();
+    DWORD len = (DWORD)name.size();
+    if (!b || *n < len + 1) { *n = len + 1; tt_set_last_error(234 /* ERROR_MORE_DATA */); return FALSE; }
+    for (DWORD i = 0; i < len; i++) b[i] = (WCHAR)(unsigned char)name[i];
+    b[len] = 0; *n = len;
+    return TRUE;
+}
+static __attribute__((noinline)) BOOL computer_name_a(LPSTR b, DWORD *n)
+{
+    WCHAR w[64]; DWORD wn = 64;
+    if (!computer_name_ex(0, w, &wn)) return FALSE;   /* the name is ASCII */
+    if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!b || *n < wn + 1) { *n = wn + 1; tt_set_last_error(111 /* ERROR_BUFFER_OVERFLOW */); return FALSE; }
+    for (DWORD i = 0; i <= wn; i++) b[i] = (char)w[i];
+    *n = wn;
+    return TRUE;
+}
+static WINAPI BOOL tt_GetComputerNameA(LPSTR b, DWORD *n) { return computer_name_a(b, n); }
+static WINAPI BOOL tt_GetComputerNameW(LPWSTR b, DWORD *n)
+{
+    if (computer_name_ex(0, b, n)) return TRUE;
+    if (tt_get_last_error() == 234) tt_set_last_error(111 /* ERROR_BUFFER_OVERFLOW */);
+    return FALSE;
+}
+static WINAPI BOOL tt_GetComputerNameExW(int t, LPWSTR b, DWORD *n) { return computer_name_ex(t, b, n); }
 static WINAPI BOOL tt_GetUserNameA(LPSTR b, DWORD *n)
 {
     tt::UA u(tt_user_name());   /* the ANSI code page */

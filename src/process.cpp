@@ -3,6 +3,7 @@
  * command line, UTF-16 conversion, Windows<->Unix path mapping, entry point.
  */
 #include "titania.h"
+#include "fingerprint.h"
 #include <atomic>
 #include <sys/resource.h>
 #include <dlfcn.h>
@@ -411,6 +412,14 @@ char *tt_win_to_unix(const char *win)
     char *s = tmp;
     bool verbatim = !strncmp(s, "//?/", 4);
     if (!strncmp(s, "//?/", 4) || !strncmp(s, "//./", 4)) s += 4;
+    /* "\\?\Volume{G}\path" (GetVolumeNameForVolumeMountPoint's names): the drive with that GUID (src/fingerprint.cpp) */
+    if (s != tmp && !strncasecmp(s, "Volume{", 7) && strlen(s) >= 45 && s[43] == '}' && s[44] == '/') {
+        if (char l = tt_fp::volume_letter(std::string(s + 6, 38))) {
+            std::string d = std::string(verbatim ? "\\\\?\\" : "") + l + ":" + (s + 44);
+            free(tmp);
+            return tt_win_to_unix(d.c_str());
+        }
+    }
     char *res;
     if (s[0] && s[1] == ':') {
         char drive = (char)tolower((unsigned char)s[0]);
@@ -902,9 +911,9 @@ static void set_gs(void *teb)
 static void peb_init(void)
 {
     tt_peb = ((uint8_t*)mmap(NULL, PEB_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-    *(ULONG *)(tt_peb + PEB_OSMajorVersion) = 10;
-    *(ULONG *)(tt_peb + PEB_OSMinorVersion) = 0;
-    *(USHORT *)(tt_peb + PEB_OSBuildNumber) = 19045;
+    *(ULONG *)(tt_peb + PEB_OSMajorVersion) = TT_WIN_MAJOR;
+    *(ULONG *)(tt_peb + PEB_OSMinorVersion) = TT_WIN_MINOR;
+    *(USHORT *)(tt_peb + PEB_OSBuildNumber) = TT_WIN_BUILD;
     *(ULONG *)(tt_peb + PEB_OSPlatformId) = 2;
     *(ULONG *)(tt_peb + PEB_NumberOfProcessors) = (ULONG)tt_ncpus();
     tt_loader_publish_lock();

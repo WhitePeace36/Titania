@@ -10,6 +10,7 @@
  *    functions go through ms_abi wrappers (the compiler saves/restores those registers).
  */
 #include "titania.h"
+#include "fingerprint.h"
 #include "codepage.h"
 #include "crt_locale.h"
 #include <string>
@@ -579,7 +580,7 @@ static int mb_cur_max_var = 1;   /* __mb_cur_max: the data export older programs
  * _winminor, _osver, _osplatform and their i386 __p__ accessors */
 extern "C" void tt_crt_invalid_parameter(void);
 static char *crt_pgmptr; static WCHAR *crt_wpgmptr;
-static unsigned crt_winmajor = 10, crt_winminor = 0, crt_winver = 10 << 8, crt_osver = 19045, crt_osplatform = 2;
+static unsigned crt_winmajor = TT_WIN_MAJOR, crt_winminor = TT_WIN_MINOR, crt_winver = TT_WIN_MAJOR << 8 | TT_WIN_MINOR, crt_osver = TT_WIN_BUILD, crt_osplatform = 2;
 static void build_pgmptr(void)
 {
     if (__atomic_load_n(&crt_wpgmptr, __ATOMIC_ACQUIRE)) return;

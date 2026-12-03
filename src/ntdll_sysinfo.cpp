@@ -20,6 +20,7 @@
  *           where the threads run, through their Linux affinity)
  */
 #include "titania.h"
+#include "fingerprint.h"
 #include <cpuid.h>
 #include <sched.h>
 #include <stdio.h>
@@ -142,10 +143,11 @@ NTSTATUS performance_info(void *buf, ULONG len, ULONG *ret)
     return ST_SUCCESS;
 }
 
-/* "C:\x\y.exe" -> "\Device\HarddiskVolume1\x\y.exe" (the same device names NtQueryObject uses) */
+/* "D:\x\y.exe" -> "\Device\HarddiskVolumeN\x\y.exe", the drive's own device (tt_fp::nt_volume, as NtQueryObject and
+ * QueryDosDevice name it; bug: HarddiskVolume1 for every drive) */
 std::u16string nt_image_name(const std::u16string &w)
 {
-    return w.size() > 2 && w[1] == u':' ? u"\\Device\\HarddiskVolume1" + w.substr(2) : w;
+    return w.size() > 2 ? tt_fp::nt_path(w) : w;
 }
 
 /* SYSTEM_PROCESS_ID_INFORMATION { HANDLE ProcessId; UNICODE_STRING ImageName; } with the caller's buffer */

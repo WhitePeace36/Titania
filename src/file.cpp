@@ -3,6 +3,7 @@
  * Paths are translated by tt_win_to_unix (drive mapping + case-insensitive resolution).
  */
 #include "titania.h"
+#include "fingerprint.h"
 #include "codepage.h"
 #include "hid.h"
 #include <sys/xattr.h>
@@ -145,6 +146,7 @@ static HANDLE create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp,
     }
     if (HANDLE hid = tt_hid_open(wpath, acc, flags)) return hid;   /* "\\?\hid#..." (hid.cpp) */
     { extern HANDLE tt_comm_open(const char *, DWORD, DWORD); if (HANDLE com = tt_comm_open(wpath, acc, flags)) return com; }   /* "COMn" (comm.cpp) */
+    if (HANDLE dk = tt_disk_open(wpath, acc)) return dk;   /* \\.\PhysicalDriveN, \\.\C: (diskdev.cpp) */
     if (!strncmp(wpath, "\\\\.\\", 4)) {   /* devices (PhysicalDrive, ...) */
         TT_TRACE("CreateFile on device %s not supported\n", wpath);
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
@@ -380,6 +382,7 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
     if (o && o->u.file.hid) return tt_hid_read(o.get(), buf, n, nread, ov);
+    if (o && o->u.file.disk) { if (nread) *nread = 0; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }   /* no data access (diskdev.cpp) */
     extern BOOL tt_comm_read(tt_object *o, void *buf, DWORD n, DWORD *done, void *ov);
     if (o && o->u.file.comm) return tt_comm_read(o.get(), buf, n, nread, ov);   /* serial ports: COMMTIMEOUTS (comm.cpp) */
     extern BOOL tt_pipe_io(HANDLE h, tt_object *o, void *buf, DWORD n, DWORD *done, void *ov, bool write);
@@ -419,6 +422,7 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
         return FALSE;
     }
     if (o->u.file.hid) return tt_hid_write(o.get(), buf, n, written, ov);
+    if (o->u.file.disk) { if (written) *written = 0; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     extern BOOL tt_comm_write(tt_object *o, const void *buf, DWORD n, DWORD *done, void *ov);
     if (o->u.file.comm) return tt_comm_write(o.get(), buf, n, written, ov);
     extern BOOL tt_pipe_io(HANDLE h, tt_object *o, void *buf, DWORD n, DWORD *done, void *ov, bool write);
@@ -641,17 +645,20 @@ template <class C> static BOOL volume_path(const C *p, C *out, DWORD n)
     for (size_t i = 0; i <= r.size(); i++) out[i] = i < r.size() ? r[i] : 0;
     return TRUE;
 }
-/* GetVolumeNameForVolumeMountPoint: "\\\\?\\Volume{GUID}\\", a stable GUID per drive letter */
+/* GetVolumeNameForVolumeMountPoint: "\\\\?\\Volume{GUID}\\", the drive's GUID in HKLM\\SYSTEM\\MountedDevices, random per prefix
+ * (src/fingerprint.cpp; bug: Volume{7174616e-6961-40xx-...}, the same on every machine). No such drive: ERROR_FILE_NOT_FOUND. */
+static bool drive_present(int i);
 static WINAPI BOOL tt_GetVolumeNameForVolumeMountPointW(const WCHAR *mount, WCHAR *out, DWORD n)
 {
     if (!mount || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     WCHAR d = mount[0] >= 'a' && mount[0] <= 'z' ? (WCHAR)(mount[0] - 32) : mount[0];
     if (d < 'A' || d > 'Z' || mount[1] != ':') { tt_set_last_error(4390 /* ERROR_NOT_A_REPARSE_POINT */); return FALSE; }
-    char b[64];
-    snprintf(b, sizeof b, "\\\\?\\Volume{7174616e-6961-%04x-8000-%012x}\\", 0x4000 | (d - 'A'), (unsigned)(d - 'A' + 1));
-    size_t l = strlen(b);
+    std::string g = drive_present(d - 'A') ? tt_fp::volume_guid((char)d) : std::string();
+    if (g.empty()) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+    std::string b = "\\\\?\\Volume" + g + "\\";
+    size_t l = b.size();
     if (n < l + 1) { tt_set_last_error(206 /* ERROR_FILENAME_EXCED_RANGE */); return FALSE; }
-    for (size_t i = 0; i <= l; i++) out[i] = (WCHAR)b[i];
+    for (size_t i = 0; i <= l; i++) out[i] = (WCHAR)(unsigned char)b.c_str()[i];
     return TRUE;
 }
 /* hard-link enumeration: not offered (programs fall back to the path they have) */
@@ -671,6 +678,7 @@ static WINAPI DWORD tt_GetFileType(HANDLE h)
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
     if (o && o->u.file.pipe) return 3;   /* FILE_TYPE_PIPE, also a server instance without a client */
+    if (o && o->u.file.disk) return 1;   /* FILE_TYPE_DISK */
     if (fd < 0) return 0;
     struct stat st; fstat(fd, &st);
     if (S_ISCHR(st.st_mode)) return 2;   /* FILE_TYPE_CHAR */
@@ -1312,7 +1320,7 @@ static WINAPI BOOL tt_GetFileInformationByHandle(HANDLE h, BY_HANDLE_FILE_INFORM
     struct stat st; fstat(fd, &st);
     fi->dwFileAttributes = attrs_from_stat(&st, o->u.file.path);
     unix_to_ft(&st.st_ctim, &fi->ftCreationTime); unix_to_ft(&st.st_atim, &fi->ftLastAccessTime); unix_to_ft(&st.st_mtim, &fi->ftLastWriteTime);
-    fi->dwVolumeSerialNumber = (DWORD)st.st_dev; fi->nFileSizeHigh = (DWORD)(st.st_size >> 32); fi->nFileSizeLow = (DWORD)st.st_size;
+    fi->dwVolumeSerialNumber = tt_fp::volume_serial(st.st_dev, fd, o->u.file.path); fi->nFileSizeHigh = (DWORD)(st.st_size >> 32); fi->nFileSizeLow = (DWORD)st.st_size;
     fi->nNumberOfLinks = (DWORD)st.st_nlink; fi->nFileIndexHigh = (DWORD)(st.st_ino >> 32); fi->nFileIndexLow = (DWORD)st.st_ino;
     return TRUE;
 }
@@ -1374,7 +1382,7 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
         else memcpy((uint8_t *)buf + 4, w, l);
         free(w); free(wp);
     } else if (cls == 18 && size >= 24) {  /* FileIdInfo */
-        memset(buf, 0, 24); *(ULONGLONG *)buf = st.st_dev; *(ULONGLONG *)((uint8_t *)buf + 8) = st.st_ino;
+        memset(buf, 0, 24); *(ULONGLONG *)buf = tt_fp::volume_serial(st.st_dev, o->u.file.fd, o->u.file.path); *(ULONGLONG *)((uint8_t *)buf + 8) = st.st_ino;
     } else { ok = FALSE; tt_set_last_error(ERROR_NOT_SUPPORTED); }
     return ok;
 }
@@ -1987,11 +1995,58 @@ static WINAPI BOOL tt_GetDiskFreeSpaceExW(LPCWSTR p, ULONGLONG *avail, ULONGLONG
     return TRUE;
 }
 static WINAPI BOOL tt_GetDiskFreeSpaceExA(LPCSTR p, ULONGLONG *a, ULONGLONG *t, ULONGLONG *f) { WCHAR *w = p ? tt_a2w(p, -1, tt_file_cp()) : NULL; BOOL r = tt_GetDiskFreeSpaceExW(w, a, t, f); free(w); return r; }
+/* GetVolumeInformation: a drive's root ("C:\\", "\\\\?\\C:\\", its "\\\\?\\Volume{GUID}\\" name; NULL: the current drive's).
+ * The serial is the one the file APIs report for files on the volume (src/fingerprint.cpp; bug: 0x48434C4E for
+ * every drive of every machine while GetFileInformationByHandle said st_dev). No trailing backslash:
+ * ERROR_INVALID_NAME; a directory below the root: ERROR_DIR_NOT_ROOT; no such drive: ERROR_PATH_NOT_FOUND. */
+static __attribute__((noinline)) bool volume_root(LPCWSTR r, int *drive)
+{
+    WCHAR cur[MAX_PATH * 4];
+    if (!r) {
+        DWORD n = tt_GetCurrentDirectoryW(MAX_PATH * 4, cur);
+        if (!n || n >= MAX_PATH * 4 || cur[1] != ':') { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }
+        cur[3] = 0; r = cur;
+    }
+    const WCHAR *p = r;
+    if (p[0] == '\\' && p[1] == '\\' && (p[2] == '?' || p[2] == '.') && p[3] == '\\') {
+        p += 4;
+        static const char vol[] = "Volume{";   /* GetVolumeNameForVolumeMountPoint's names: the drive with that GUID */
+        size_t i = 0; while (vol[i] && (p[i] | 0x20) == (vol[i] | 0x20)) i++;
+        if (!vol[i]) {
+            const WCHAR *e = p + i; while (*e && *e != '}') e++;
+            if (e[0] == '}' && !e[1]) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return false; }   /* no trailing backslash */
+            std::string g = "{";
+            for (const WCHAR *c = p + i; c < e && g.size() < 40; c++) g += (char)(*c < 0x80 ? *c : '?');
+            g += '}';
+            char l = e[0] == '}' && e[1] == '\\' && !e[2] && g.size() == 38 ? tt_fp::volume_letter(g) : 0;
+            if (l) { *drive = l - 'A'; if (!drive_present(*drive)) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; } return true; }
+            tt_set_last_error(ERROR_PATH_NOT_FOUND); return false;
+        }
+    }
+    bool letter = ((p[0] | 0x20) >= 'a' && (p[0] | 0x20) <= 'z') && p[1] == ':';
+    if (!letter) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }
+    if (p[2] != '\\' && p[2] != '/') { tt_set_last_error(p[2] ? 144 /* ERROR_DIR_NOT_ROOT */ : 123 /* ERROR_INVALID_NAME */); return false; }
+    if (p[3]) { tt_set_last_error(144 /* ERROR_DIR_NOT_ROOT */); return false; }
+    *drive = (p[0] | 0x20) - 'a';
+    if (!drive_present(*drive)) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }
+    return true;
+}
+static __attribute__((noinline)) DWORD drive_serial(int d)
+{
+    char root[] = "C:\\"; root[0] = (char)('A' + d);
+    char *u = tt_win_to_unix(root);
+    struct stat st;
+    DWORD s = u && !stat(u, &st) ? tt_fp::volume_serial(st.st_dev, -1, u) : 0;
+    free(u);
+    return s;
+}
 static WINAPI BOOL tt_GetVolumeInformationW(LPCWSTR r, LPWSTR name, DWORD nl, DWORD *serial, DWORD *maxc, DWORD *flags, LPWSTR fs, DWORD fl)
 {
-    (void)r;
+    int d;
+    if (!volume_root(r, &d)) return FALSE;
     if (name && nl) name[0] = 0;
-    if (serial) *serial = 0x48434C4E; if (maxc) *maxc = 255; if (flags) *flags = 0x3;
+    if (serial) *serial = drive_serial(d);
+    if (maxc) *maxc = 255; if (flags) *flags = 0x3;
     if (fs && fl >= 5) { const char *n = "NTFS"; for (int i = 0; i < 5; i++) fs[i] = (WCHAR)n[i]; }
     return TRUE;
 }
@@ -2346,6 +2401,9 @@ static WINAPI HANDLE u8_CreateFileMapping(HANDLE file, void *sa, DWORD prot, DWO
     } else {
         tt::Ref f = tt::handle(file, TT_OBJ_FILE);
         if (!f) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+        /* no host file behind the handle (a disk or volume device, diskdev.cpp: opened without data access): as a
+         * section on a handle without FILE_READ_DATA (bug, review 136 L2: dup(-1), a mapping whose views failed) */
+        if (f->u.file.fd < 0) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
         fd = dup(f->u.file.fd);
         struct stat st; fstat(fd, &st);
         if (!size) size = st.st_size;

@@ -594,7 +594,8 @@ typedef struct tt_object {
     struct tt_object *own_next, *own_prev;         /* mutexes: the owner thread's owned_mutexes list */
     union {
         struct { int fd; char *path; bool delete_on_close; bool is_dir; bool append; bool overlapped; struct tt_pipe *pipe; struct tt_sock *sock; struct tt_dirwatch *watch; struct tt_flocks *locks; struct tt_hidh *hid; struct tt_comm *comm;
-                 struct tt_share *share; DWORD access; bool posix_delete; uint16_t lk_hint; } file;   /* pipe: named pipes (pipe.cpp); sock: Winsock state (ws2_32.cpp);
+                 struct tt_share *share; DWORD access; bool posix_delete; uint16_t lk_hint; uint16_t disk; } file;   /* pipe: named pipes (pipe.cpp); sock: Winsock state (ws2_32.cpp);
+                 disk: 0x100 | N for \\.\PhysicalDriveN, 'A'..'Z' for the volume \\.\X: (diskdev.cpp);
                  share: CreateFile share mode and delete state (share.cpp); access: granted FILE_* rights (0: not opened by CreateFile); lk_hint: byte-range lock hint counter (file.cpp), 0 unknown */
         struct tt_event_state event;
         struct tt_mutex_state mutex;
@@ -921,6 +922,9 @@ void tt_iocp_destroy(tt_object *port);
  * GetOverlappedResult, set its event, queue a packet to the object's port (sync_success: the call
  * itself returns TRUE, so FILE_SKIP_COMPLETION_PORT_ON_SUCCESS applies) */
 void tt_overlapped_complete(tt_object *o, void *ov, DWORD status, ULONG_PTR bytes, bool sync_success);
+/* \\.\PhysicalDriveN and \\.\X: (diskdev.cpp): NULL when `path` names neither */
+HANDLE tt_disk_open(const char *path, DWORD access);
+BOOL tt_disk_ioctl(tt_object *o, DWORD code, const void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, void *ov);
 /* an OVERLAPPED operation starts: reset its event (ReadFile, WriteFile, ConnectNamedPipe do) */
 void tt_overlapped_start(void *ov);
 

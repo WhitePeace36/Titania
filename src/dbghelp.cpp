@@ -14,6 +14,7 @@
  * Line numbers need PDB/DWARF parsing and are not available (SymGetLineFromAddr fails).
  */
 #include "titania.h"
+#include "fingerprint.h"
 #include <pthread.h>
 #include <string>
 #include <vector>
@@ -896,7 +897,7 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
 #endif
         si.ProcessorLevel = (USHORT)fam; si.ProcessorRevision = (USHORT)((model << 8) | (r[0] & 15));
         int n = tt_ncpus(); si.NumberOfProcessors = (UCHAR)(n > 255 ? 255 : n);
-        si.ProductType = 1; si.MajorVersion = 10; si.MinorVersion = 0; si.BuildNumber = 19045; si.PlatformId = 2;
+        si.ProductType = 1; si.MajorVersion = TT_WIN_MAJOR; si.MinorVersion = TT_WIN_MINOR; si.BuildNumber = TT_WIN_BUILD; si.PlatformId = 2;
         si.SuiteMask = 0x100 /* VER_SUITE_SINGLEUSERTS */;
         ULONG32 csd = w.add_string("");
         si.CSDVersionRva = csd;

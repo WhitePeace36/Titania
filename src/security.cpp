@@ -9,6 +9,7 @@
  * AdjustTokenPrivileges reports ERROR_NOT_ALL_ASSIGNED for privileges a token does not hold.
  */
 #include "titania.h"
+#include "fingerprint.h"
 #include <string>
 #include <sys/stat.h>
 #include <sys/xattr.h>
@@ -152,21 +153,7 @@ sid_buf make_sid(uint64_t auth, std::initializer_list<DWORD> subs)
     int i = 0; for (DWORD v : subs) memcpy(s.b + 8 + 4 * i++, &v, 4);
     return s;
 }
-struct machine_parts { uint32_t v[3]; };
-static machine_parts make_machine_parts()
-{
-    machine_parts parts;
-    char id[64] = "titania"; FILE *f = fopen("/etc/machine-id", "r");
-    if (f) { if (!fgets(id, sizeof id, f)) id[0] = 0; fclose(f); }
-    uint64_t h = 1469598103934665603ull;   /* FNV-1a */
-    for (int k = 0; k < 3; k++) { for (char *p = id; *p && *p != '\n'; p++) h = (h ^ (uint8_t)*p) * 1099511628211ull; h = (h ^ (uint64_t)k) * 1099511628211ull; parts.v[k] = (uint32_t)(h >> 16) | 0x10000000u; }
-    return parts;
-}
-uint32_t machine_part(int i)
-{
-    static const machine_parts parts = make_machine_parts();   /* once (bug: an unordered "init" flag could be seen before the parts) */
-    return parts.v[i];
-}
+uint32_t machine_part(int i) { return tt_fp::sid_part(i); }   /* from the machine id (src/fingerprint.cpp) */
 sid_buf user_sid(void) { return make_sid(5, { 21, machine_part(0), machine_part(1), machine_part(2), 1000 }); }
 sid_buf none_group_sid(void) { return make_sid(5, { 21, machine_part(0), machine_part(1), machine_part(2), 513 }); }
 
@@ -1363,9 +1350,9 @@ static WINAPI BOOL tt_LookupAccountSidW(const WCHAR *sys, const void *sid, WCHAR
 {
     (void)sys;
     if (!sid_valid(sid) || !nlen || !dlen) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    char user[256] = "user", host[256] = "TITANIA";
+    char user[256] = "user", host[256];
     snprintf(user, sizeof user, "%s", tt_user_name());
-    if (!gethostname(host, sizeof host)) for (char *p = host; *p; p++) *p = (char)toupper((unsigned char)*p);
+    snprintf(host, sizeof host, "%s", tt_fp::computer_name().c_str());   /* GetComputerName's (was the live host name, all of it) */
     const char *n = NULL, *d = NULL; int t = 0;
     sid_buf us = user_sid(), ng = none_group_sid();
     if (sid_eq(sid, us.b)) { n = user; d = host; t = 1; }

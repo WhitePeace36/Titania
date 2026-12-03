@@ -1,0 +1,94 @@
+/*
+ * Machine identity: the values a program can read to tell one machine (and one Windows install) from
+ * another, from one place (src/fingerprint.cpp). The rules are in docs/arch/identity.md: hardware values
+ * follow the host's hardware only, install values are the prefix's own and persisted there, and no value
+ * may depend on Titania's version, the process, the start or the kernel's device enumeration order.
+ */
+#pragma once
+#include <stdint.h>
+#include <sys/types.h>
+#include <string>
+#include <vector>
+
+/* The Windows version Titania reports in every API (RtlGetVersion, GetVersionEx, KUSER_SHARED_DATA, PEB,
+ * the registry, WMI, msvcrt, minidumps). Anti-tamper hashes it: change it only deliberately, all at once
+ * (docs/arch/identity.md), never as a side effect of a release. A feature-release bump changes the strings too. */
+#define TT_WIN_MAJOR 10
+#define TT_WIN_MINOR 0
+#define TT_WIN_BUILD 19045
+#define TT_WIN_UBR 3803
+#define TT_WIN_DISPLAY_VERSION "22H2"      /* CurrentVersion DisplayVersion */
+#define TT_WIN_RELEASE_ID "2009"           /* CurrentVersion ReleaseId */
+#define TT_WIN_BUILDLAB "19041.vb_release.191206-1406"
+#define TT_WIN_BUILDLABEX "19041.1.amd64fre.vb_release.191206-1406"
+#define TT_FP_STR_(x) #x
+#define TT_FP_STR(x) TT_FP_STR_(x)
+#define TT_WIN_BUILD_STR TT_FP_STR(TT_WIN_BUILD)
+/* (registry.cpp seed_identity migrates every one of these when it changes) */
+
+namespace tt_fp {
+
+/* a host path as the identity code reads it: TITANIA_FP_ROOT (tests: a fake /etc and /sys) in front */
+std::string host_path(const char *abs);
+std::string read_line(const std::string &abs);       /* first line, trimmed; "" when unreadable */
+uint64_t fnv(const std::string &s, uint64_t h = 1469598103934665603ull);   /* FNV-1a 64 */
+std::string hex(uint64_t v, int digits);             /* upper-case, zero-padded, cut to `digits` */
+
+std::string machine_id();                            /* /etc/machine-id (else D-Bus's, else "titania") */
+uint64_t machine_hash(const char *salt);             /* FNV-1a over salt then the machine id */
+std::string dmi(const char *field);                  /* /sys/class/dmi/id/<field> */
+std::string serial_or(const char *field, const char *salt);   /* a DMI serial, or machine_hash's when root-only/empty */
+std::string system_uuid();                           /* SMBIOS system UUID, upper-case 8-4-4-4-12 */
+std::string disk_serial(const std::string &block);   /* serial of /sys/block/<block> */
+std::string system_disk();                           /* the disk (kernel name) drive_c is on; "" unknown */
+bool disk_removable(const std::string &block);       /* removable or on USB */
+std::string disk_instance(const std::string &block); /* the PnP instance part of the disk's device id */
+std::string gpu_instance(int card);                  /* likewise for /sys/class/drm/card<N> */
+void adapter_guid(const std::string &ifname, void *guid16);   /* a network adapter's GUID (iphlpapi, WMI) */
+std::string guid_string(const void *guid16);         /* {XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX} */
+uint32_t sid_part(int i);                            /* the machine part of the user SID: S-1-5-21-a-b-c */
+std::string product_id();                            /* Windows ProductId, 00330-80000-NNNNN-AANNN */
+std::string host_computer_name();                    /* NetBIOS form of the host name: seeds the prefix's name */
+std::string host_dns_name();                         /* the host's DNS label: seeds the prefix's DNS host name */
+bool permanent_mac(const std::string &ifname, unsigned char out[8], unsigned *len);   /* burned-in MAC (ETHTOOL_GPERMADDR) */
+std::string host_name_live();                        /* the Linux host's current name (gethostname) */
+std::string cpu_identifier();                        /* "AMD64 Family 23 Model 113 Stepping 0" from CPUID 1 */
+std::string cpu_brand();                             /* CPUID's brand string, trimmed ("" without one) */
+unsigned cpu_mhz_host();                             /* the nominal (base) clock in MHz as the host shows it now */
+unsigned cpu_mhz();                                  /* the reported one: cpu_mhz_host() persisted per CPU brand (identity.md) */
+
+/* The physical disks in PHYSICALDRIVE order (WMI Win32_DiskDrive, \\.\PhysicalDriveN and its IOCTLs): the disk
+ * drive_c is on, then fixed disks, then removable/USB ones, each by serial */
+struct disk {
+    std::string name;                                /* the kernel name (sda, nvme0n1) */
+    std::string model, serial, firmware, vendor;     /* vendor: SCSI vendor ("" for ATA), "NVMe" */
+    unsigned long long size;                         /* bytes */
+    unsigned sector;                                 /* logical sector size */
+    bool removable, nvme;
+    int bus;                                         /* STORAGE_BUS_TYPE */
+};
+std::vector<disk> physical_disks();
+/* the disk and partition the volume at `unix_path` is on: its PHYSICALDRIVE number (-1: none, e.g. tmpfs or a
+ * network file system), the partition's start and length in bytes and its number (0 unknown) */
+int volume_extent(const std::string &unix_path, unsigned long long *start, unsigned long long *len, unsigned *partno);
+
+/* the prefix's own values (persisted in its registry on first use) */
+std::string computer_name();                         /* HKLM\...\ComputerName\ComputerName */
+std::string dns_host_name();                         /* HKLM\...\Tcpip\Parameters Hostname (DNS forms, gethostname) */
+std::string dns_domain();                            /* HKLM\...\Tcpip\Parameters Domain ("": a workgroup) */
+std::string machine_guid();                          /* HKLM\Software\Microsoft\Cryptography MachineGuid */
+uint32_t volume_serial(dev_t dev, int fd, const char *path);   /* serial of the volume a file is on */
+/* The volume GUID of drive `letter` ("{xxxxxxxx-...}", lower case): random when the drive is first seen, kept in
+ * HKLM\SYSTEM\MountedDevices (\DosDevices\X: and \??\Volume{guid}, Windows' format); "" if it cannot be stored */
+std::string volume_guid(char letter);
+/* the NT device of drive `d`, "\\Device\\HarddiskVolumeN": C: 1, Z: 2, any other its own number (3 + letter index). Every
+ * API that names a volume uses it (QueryDosDevice, GetFinalPathNameByHandle, NtQueryObject, process image names,
+ * GetMappedFileName), so an NT name maps back to its drive through QueryDosDevice */
+std::string nt_volume(char d);
+std::u16string nt_path(const std::u16string &win);   /* "D:\x" -> nt_volume('D') + "\x"; anything else unchanged */
+/* the drive whose volume GUID is `guid` (with or without braces, any case), 0 for none */
+char volume_letter(const std::string &guid);
+/* MountedDevices' data for a new volume: "DMIO:ID:" and 16 random bytes (the GUID) */
+std::string new_mounted_device();
+
+}

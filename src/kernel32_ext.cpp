@@ -9,6 +9,7 @@
  * Formatting uses the en-US conventions the rest of Titania reports (GetUserDefaultLCID).
  */
 #include "titania.h"
+#include "fingerprint.h"
 #include "nls.h"
 #include <string>
 #include <vector>
@@ -583,8 +584,28 @@ static WINAPI DWORD tt_K32GetModuleFileNameExA(HANDLE p, HMODULE h, char *buf, D
     K32(gmfn, gmfn_fn, "GetModuleFileNameA");
     return gmfn ? gmfn(h, buf, len) : 0;
 }
-static WINAPI DWORD tt_K32GetProcessImageFileNameW(HANDLE p, WCHAR *buf, DWORD len) { return tt_K32GetModuleFileNameExW(p, NULL, buf, len); }
-static WINAPI DWORD tt_K32GetProcessImageFileNameA(HANDLE p, char *buf, DWORD len) { return tt_K32GetModuleFileNameExA(p, NULL, buf, len); }
+/* GetProcessImageFileName: the NT name ("\Device\HarddiskVolumeN\..."), as NtQueryInformationProcess(ProcessImageFileName)
+ * and QueryDosDevice name the drive (bug, review 136 F1: the DOS name); too small a buffer: 0, ERROR_INSUFFICIENT_BUFFER */
+static WINAPI DWORD tt_K32GetProcessImageFileNameW(HANDLE p, WCHAR *buf, DWORD len)
+{
+    WCHAR w[1024];
+    DWORD n = tt_K32GetModuleFileNameExW(p, NULL, w, 1024);
+    if (!n) return 0;
+    std::u16string nt = tt_fp::nt_path(std::u16string((const char16_t *)w, n));
+    if (!buf || nt.size() >= len) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, 0);
+    memcpy(buf, nt.c_str(), (nt.size() + 1) * 2);
+    return (DWORD)nt.size();
+}
+static WINAPI DWORD tt_K32GetProcessImageFileNameA(HANDLE p, char *buf, DWORD len)
+{
+    WCHAR w[1100];
+    DWORD n = tt_K32GetProcessImageFileNameW(p, w, 1100);
+    if (!n) return 0;
+    char *u = tt_w2acp(w, -1); size_t l = strlen(u);
+    if (!buf || l >= len) { free(u); return set_error_ret(ERROR_INSUFFICIENT_BUFFER, 0); }
+    memcpy(buf, u, l + 1); free(u);
+    return (DWORD)l;
+}
 static WINAPI BOOL tt_K32EnumProcessModulesEx(HANDLE p, HMODULE *mods, DWORD cb, DWORD *needed, DWORD filter)
 {
     (void)p; (void)filter;
@@ -1375,7 +1396,7 @@ static WINAPI DWORD tt_K32GetMappedFileNameW(HANDLE p, void *addr, WCHAR *buf, D
     if (!strncmp(unix_path.c_str(), "/memfd:", 7) || !strncmp(unix_path.c_str(), "/dev/", 5)) unix_path.clear();   /* a mapping backed by the paging file (bug: named "\\memfd:titania-mapping (deleted)") */
     if (unix_path.empty()) return set_error_ret(1006 /* ERROR_FILE_INVALID */, 0);
     char *w = tt_unix_to_win(unix_path.c_str());
-    std::string nt = w[0] && w[1] == ':' ? std::string("\\Device\\HarddiskVolume1") + (w + 2) : std::string(w);
+    std::string nt = w[0] && w[1] == ':' ? tt_fp::nt_volume(w[0]) + (w + 2) : std::string(w);   /* bug: HarddiskVolume1 for every drive */
     free(w);
     WCHAR *ws = tt_u2w(nt.c_str(), -1); DWORD len = (DWORD)tt_wcslen(ws);
     if (!buf || !size) { free(ws); return set_error_ret(ERROR_INSUFFICIENT_BUFFER, 0); }

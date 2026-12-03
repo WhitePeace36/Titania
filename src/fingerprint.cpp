@@ -1,0 +1,898 @@
+/*
+ * Machine identity (src/fingerprint.h, docs/arch/identity.md).
+ *
+ * Hardware values come from the host only (DMI fields a user can read, /etc/machine-id for the ones only
+ * root can read, disk serials from sysfs/udev, file system UUIDs), so every prefix on one machine reports
+ * the same hardware, across Titania versions and restarts. Install values (MachineGuid, ProductId,
+ * InstallDate, the computer name, C:'s volume serial) are the prefix's: seeded once into its registry
+ * (registry.cpp seed_defaults) and read back from there.
+ *
+ * The derivations below are pinned by tests/fingerprint.golden (tests/fingerprint.c on the fake host in
+ * tests/fp_root, TITANIA_FP_ROOT): a change that alters a value for the same inputs fails the test.
+ */
+#include "titania.h"
+#include "fingerprint.h"
+#include <dirent.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/sysmacros.h>
+#include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <ctype.h>
+#include <sys/random.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <net/if.h>
+#include <linux/ethtool.h>
+#include <linux/sockios.h>
+#include <map>
+#include <algorithm>
+#include <cpuid.h>
+#include <strings.h>
+#include <linux/fs.h>
+#include <linux/msdos_fs.h>
+
+extern bool tt_sha256(const void *data, size_t n, uint8_t out[32]);
+
+namespace tt_fp {
+
+static const std::string &fp_root()
+{
+    /* honoured only with the test hooks on (TITANIA_TEST_HOOKS=1): a shipped run reads the real host */
+    static const std::string r = [] {
+        const char *h = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_FP_ROOT");
+        return std::string(h && *h && strcmp(h, "0") && e ? e : "");
+    }();
+    return r;
+}
+std::string host_path(const char *abs) { return fp_root() + abs; }
+
+std::string read_line(const std::string &abs)
+{
+    std::string p = fp_root() + abs;
+    char buf[512] = "";
+    FILE *f = fopen(p.c_str(), "r");
+    if (!f) return "";
+    if (!fgets(buf, sizeof buf, f)) buf[0] = 0;
+    fclose(f);
+    std::string s(buf);
+    while (!s.empty() && (s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    size_t i = 0; while (i < s.size() && s[i] == ' ') i++;
+    return s.substr(i);
+}
+uint64_t fnv(const std::string &s, uint64_t h)
+{
+    for (char c : s) { h ^= (unsigned char)c; h *= 1099511628211ull; }
+    return h;
+}
+std::string hex(uint64_t v, int digits)
+{
+    char b[32]; snprintf(b, sizeof b, "%0*llX", digits, (unsigned long long)v);
+    return std::string(b).substr(0, (size_t)digits);
+}
+
+std::string machine_id()
+{
+    static const std::string id = [] {
+        std::string s = read_line("/etc/machine-id");
+        if (s.empty()) s = read_line("/var/lib/dbus/machine-id");
+        return s.empty() ? std::string("titania") : s;
+    }();
+    return id;
+}
+/* (the formula WMI used since its start: keep it, every serial below depends on it) */
+uint64_t machine_hash(const char *salt) { return fnv(machine_id(), fnv(salt)); }
+
+/* A DMI field only when every user may read it (bug: root read product_uuid and the serials, 0400 on most hosts,
+ * where a user got the machine-id values: the same machine had two identities). Decided by the mode, never by
+ * whether this process could open it. */
+std::string dmi(const char *field)
+{
+    std::string p = "/sys/class/dmi/id/" + std::string(field);
+    struct stat st;
+    if (stat((fp_root() + p).c_str(), &st) || !(st.st_mode & S_IROTH)) return "";
+    return read_line(p);
+}
+std::string serial_or(const char *field, const char *salt)
+{
+    std::string v = dmi(field);
+    if (v.empty() || v == "Default string" || v == "To Be Filled By O.E.M." || v == "None" || v == "0") v = hex(machine_hash(salt), 16);
+    return v;
+}
+std::string system_uuid()
+{
+    std::string u = dmi("product_uuid");
+    if (u.size() == 36) { for (auto &c : u) c = (char)toupper((unsigned char)c); return u; }
+    uint64_t a = machine_hash("uuid-a"), b = machine_hash("uuid-b");
+    char s[40];
+    snprintf(s, sizeof s, "%08X-%04X-%04X-%04X-%012llX", (unsigned)(a >> 32), (unsigned)(a >> 16) & 0xFFFF, ((unsigned)a & 0x0FFF) | 0x4000,
+             ((unsigned)(b >> 48) & 0x3FFF) | 0x8000, (unsigned long long)(b & 0xFFFFFFFFFFFFull));
+    return s;
+}
+
+static std::string trim(std::string s)
+{
+    while (!s.empty() && (unsigned char)s.back() <= ' ') s.pop_back();
+    size_t i = 0; while (i < s.size() && (unsigned char)s[i] <= ' ') i++;
+    return s.substr(i);
+}
+/* The disk's own serial, wherever Linux shows it to a user: NVMe and some SCSI (device/serial), virtio-blk
+ * (serial), the SCSI unit serial page (device/vpd_pg80: SATA through libata), udev's database. Without
+ * one (a virtual disk): a value from the machine and the disk's model and size, never from its kernel
+ * name, which follows the probe order (bug: "disk" + sda/sdb, so two disks swapped serials when they
+ * were found in the other order). */
+std::string disk_serial(const std::string &n)
+{
+    std::string base = "/sys/block/" + n;
+    std::string s = trim(read_line(base + "/device/serial"));
+    if (s.empty()) s = trim(read_line(base + "/serial"));
+    if (s.empty()) {
+        std::string p = fp_root() + base + "/device/vpd_pg80";
+        if (FILE *f = fopen(p.c_str(), "rb")) {
+            unsigned char b[260]; size_t got = fread(b, 1, sizeof b, f); fclose(f);
+            if (got > 4 && b[1] == 0x80) { size_t len = b[3]; if (len > got - 4) len = got - 4; s = trim(std::string((const char *)b + 4, len)); }
+        }
+    }
+    if (s.empty()) {
+        std::string dev = read_line(base + "/dev");   /* "major:minor" */
+        if (!dev.empty()) {
+            std::string p = fp_root() + "/run/udev/data/b" + dev;
+            if (FILE *f = fopen(p.c_str(), "r")) {
+                char line[512];
+                while (fgets(line, sizeof line, f)) if (!strncmp(line, "E:ID_SERIAL_SHORT=", 18)) { s = trim(line + 18); break; }
+                fclose(f);
+            }
+        }
+    }
+    for (auto &c : s) if ((unsigned char)c < ' ' || (unsigned char)c > '~') c = '_';
+    if (s.empty()) s = hex(machine_hash(("disk:" + trim(read_line(base + "/device/model")) + ":" + read_line(base + "/size")).c_str()), 16);
+    return s;
+}
+/* The disk (kernel name) holding the prefix's drive_c: the mount drive_c is on (/proc/self/mountinfo, the longest
+ * mount point above it), its source device, through partitions and device-mapper (LUKS, LVM) to the disk */
+static std::string mi_unescape(const std::string &f)
+{
+    std::string o;
+    for (size_t i = 0; i < f.size(); i++)
+        if (f[i] == '\\' && i + 3 < f.size() + 0 && isdigit((unsigned char)f[i + 1])) { o += (char)strtol(f.substr(i + 1, 3).c_str(), nullptr, 8); i += 3; }
+        else o += f[i];
+    return o;
+}
+static std::string disk_of_block(std::string name, int depth)
+{
+    if (name.empty() || depth > 8) return name;
+    std::string cls = "/sys/class/block/" + name;
+    struct stat st;
+    if (!stat(host_path((cls + "/partition").c_str()).c_str(), &st)) {   /* a partition: its disk is the parent directory */
+        char *rp = realpath(host_path(cls.c_str()).c_str(), nullptr);
+        std::string r = rp ? rp : ""; free(rp);
+        size_t e = r.rfind('/'); if (e == std::string::npos) return name;
+        r.resize(e); size_t b = r.rfind('/');
+        return b == std::string::npos ? name : r.substr(b + 1);
+    }
+    if (DIR *d = opendir(host_path((cls + "/slaves").c_str()).c_str())) {   /* device-mapper: the first device below */
+        std::string below;
+        while (dirent *e = readdir(d)) if (e->d_name[0] != '.') { below = e->d_name; break; }
+        closedir(d);
+        if (!below.empty()) return disk_of_block(below, depth + 1);
+    }
+    return name;
+}
+/* the mount `target` (a host path, symlinks resolved) is on: its source and file system type, from mountinfo
+ * (`fake`: TITANIA_FP_ROOT's, for the tests) */
+static bool mount_of(const std::string &target, std::string *src, std::string *type, bool fake)
+{
+    FILE *f = fopen(fake ? host_path("/proc/self/mountinfo").c_str() : "/proc/self/mountinfo", "r");
+    if (!f) return false;
+    std::string best_mp; bool found = false; char line[4096];
+    while (fgets(line, sizeof line, f)) {
+        std::string l(line);
+        size_t sep = l.find(" - ");
+        if (sep == std::string::npos) continue;
+        char mp[2048] = "", fstype[64] = "", s[1024] = "";
+        if (sscanf(l.c_str(), "%*s %*s %*s %*s %2047s", mp) != 1 || sscanf(l.c_str() + sep + 3, "%63s %1023s", fstype, s) != 2) continue;
+        std::string m = mi_unescape(mp);
+        bool under = m == "/" || target == m || (!target.compare(0, m.size(), m) && target[m.size()] == '/');
+        if (under && m.size() >= best_mp.size()) { best_mp = m; *src = mi_unescape(s); *type = fstype; found = true; }
+    }
+    fclose(f);
+    return found;
+}
+/* the block device (kernel name) a mount source names: /dev/sda1, /dev/mapper/<name> -> dm-N; "" for none */
+static std::string block_of_source(const std::string &src)
+{
+    if (src.compare(0, 5, "/dev/")) return std::string();
+    std::string name = src.substr(src.rfind('/') + 1);
+    if (!src.compare(0, 12, "/dev/mapper/")) {   /* a mapper name: the dm-N device with it */
+        name.clear();
+        if (DIR *d = opendir(host_path("/sys/class/block").c_str())) {
+            while (dirent *e = readdir(d))
+                if (!strncmp(e->d_name, "dm-", 3) && read_line(std::string("/sys/class/block/") + e->d_name + "/dm/name") == src.substr(12)) { name = e->d_name; break; }
+            closedir(d);
+        }
+    }
+    return name;
+}
+static std::string real(const std::string &p)
+{
+    char *rp = realpath(p.c_str(), nullptr);
+    std::string r = rp ? rp : p; free(rp);
+    return r;
+}
+std::string system_disk()
+{
+    static const std::string disk = [] {
+        std::string src, type;
+        if (!mount_of(real(std::string(tt_prefix ? tt_prefix : "") + "/drive_c"), &src, &type, true)) return std::string();
+        return disk_of_block(block_of_source(src), 0);
+    }();
+    return disk;
+}
+bool disk_removable(const std::string &n)
+{
+    if (read_line("/sys/block/" + n + "/removable") == "1") return true;
+    char *rp = realpath(host_path(("/sys/block/" + n).c_str()).c_str(), nullptr);
+    bool usb = rp && strstr(rp, "/usb");
+    free(rp);
+    return usb;
+}
+std::string disk_instance(const std::string &n) { return hex(fnv(disk_serial(n), fnv("disk-instance")), 8); }
+/* The physical disks in PHYSICALDRIVE order (programs read drive 0's serial): the disk drive_c is on, then fixed
+ * disks, then removable and USB ones, each by serial (bug: by kernel name, so a USB stick probed as sda became
+ * drive 0 and nvme0n1/nvme1n1 could swap between boots). One list for WMI and \\.\PhysicalDriveN. */
+std::vector<disk> physical_disks()
+{
+    std::vector<std::string> names;
+    if (DIR *d = opendir(host_path("/sys/block").c_str())) { while (dirent *e = readdir(d)) names.push_back(e->d_name); closedir(d); }
+    std::string sys = system_disk();
+    struct dk { int rank; std::string serial, name; };
+    std::vector<dk> keyed;
+    for (auto &n : names) keyed.push_back({ n == sys ? 0 : disk_removable(n) ? 2 : 1, n[0] == '.' ? n : disk_serial(n), n });
+    std::sort(keyed.begin(), keyed.end(), [](const dk &a, const dk &b) { return a.rank != b.rank ? a.rank < b.rank : a.serial != b.serial ? a.serial < b.serial : a.name < b.name; });
+    std::vector<disk> out;
+    for (auto &k : keyed) {
+        const std::string &n = k.name;
+        if (n[0] == '.' || !n.compare(0, 4, "loop") || !n.compare(0, 3, "ram") || !n.compare(0, 4, "zram") || !n.compare(0, 2, "dm") ||
+            !n.compare(0, 2, "sr") || !n.compare(0, 2, "md") || !n.compare(0, 3, "nbd")) continue;
+        std::string base = "/sys/block/" + n;
+        disk d;
+        d.model = read_line(base + "/device/model");
+        if (d.model.empty()) continue;   /* not a real disk */
+        d.name = n;
+        d.serial = k.serial;
+        d.nvme = !n.compare(0, 4, "nvme");
+        d.firmware = trim(read_line(base + (d.nvme ? "/device/firmware_rev" : "/device/rev")));
+        if (d.firmware.empty()) d.firmware = trim(read_line(base + "/device/firmware_rev"));
+        d.vendor = d.nvme ? "NVMe" : trim(read_line(base + "/device/vendor"));
+        if (d.vendor == "ATA") d.vendor.clear();   /* Windows names no vendor for an ATA disk */
+        d.size = (unsigned long long)atoll(read_line(base + "/size").c_str()) * 512;
+        d.sector = (unsigned)atoi(read_line(base + "/queue/logical_block_size").c_str());
+        if (d.sector < 512 || d.sector > 65536 || (d.sector & (d.sector - 1))) d.sector = 512;
+        d.removable = read_line(base + "/removable") == "1";
+        char *rp = realpath(host_path(base.c_str()).c_str(), nullptr);
+        std::string path = rp ? rp : ""; free(rp);
+        if (!fp_root().empty() && !path.compare(0, fp_root().size(), fp_root())) path.erase(0, fp_root().size());
+        d.bus = path.find("/usb") != std::string::npos ? 7 /* BusTypeUsb */ : d.nvme ? 17 /* BusTypeNvme */ :
+                path.find("/ata") != std::string::npos ? 11 /* BusTypeSata */ : !n.compare(0, 6, "mmcblk") ? 12 /* BusTypeSd */ : 1 /* BusTypeScsi */;
+        out.push_back(d);
+    }
+    return out;
+}
+int volume_extent(const std::string &unix_path, unsigned long long *start, unsigned long long *len, unsigned *partno)
+{
+    *start = *len = 0; *partno = 0;
+    std::string src, type;
+    if (!mount_of(real(unix_path), &src, &type, true)) return -1;
+    std::string blk = block_of_source(src);
+    if (blk.empty()) return -1;
+    std::string disk_name = disk_of_block(blk, 0);
+    std::vector<disk> disks = physical_disks();
+    int idx = -1;
+    for (size_t i = 0; i < disks.size(); i++) if (disks[i].name == disk_name) idx = (int)i;
+    if (idx < 0) return -1;
+    /* the partition: the device itself, or the first one below a device-mapper device (LUKS, LVM) */
+    std::string part = blk;
+    for (int depth = 0; depth < 8 && !part.compare(0, 3, "dm-"); depth++) {
+        std::string below;
+        if (DIR *d = opendir(host_path(("/sys/class/block/" + part + "/slaves").c_str()).c_str())) {
+            while (dirent *e = readdir(d)) if (e->d_name[0] != '.') { below = e->d_name; break; }
+            closedir(d);
+        }
+        if (below.empty()) break;
+        part = below;
+    }
+    std::string cls = "/sys/class/block/" + part;
+    if (part != disk_name) {
+        *start = (unsigned long long)atoll(read_line(cls + "/start").c_str()) * 512;
+        *partno = (unsigned)atoi(read_line(cls + "/partition").c_str());
+    }
+    *len = (unsigned long long)atoll(read_line(cls + "/size").c_str()) * 512;
+    return idx;
+}
+std::string host_name_live()
+{
+    std::string h = read_line("/proc/sys/kernel/hostname");
+    if (h.empty() && fp_root().empty()) { char b[256] = ""; gethostname(b, sizeof b - 1); h = b; }
+    return h;
+}
+std::string cpu_identifier()
+{
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    __get_cpuid(0, &a, &b, &c, &d);
+    char v[13]; memcpy(v, &b, 4); memcpy(v + 4, &d, 4); memcpy(v + 8, &c, 4); v[12] = 0;
+    bool amd = !strcmp(v, "AuthenticAMD") || !strcmp(v, "HygonGenuine");
+    __get_cpuid(1, &a, &b, &c, &d);
+    return std::string(amd ? "AMD64 Family " : "Intel64 Family ") + std::to_string(((a >> 8) & 0xF) + ((a >> 20) & 0xFF)) + " Model " +
+           std::to_string(((a >> 4) & 0xF) | ((a >> 12) & 0xF0)) + " Stepping " + std::to_string(a & 0xF);
+}
+static std::string reg_sz(const char16_t *key, const char16_t *value);
+std::string cpu_brand()
+{
+    static const std::string b = [] {
+        unsigned r[12] = {};
+        if (__get_cpuid_max(0x80000000, nullptr) < 0x80000004) return std::string();
+        for (unsigned i = 0; i < 3; i++) __get_cpuid(0x80000002 + i, &r[i * 4], &r[i * 4 + 1], &r[i * 4 + 2], &r[i * 4 + 3]);
+        return trim(std::string((const char *)r, strnlen((const char *)r, 48)));
+    }();
+    return b;
+}
+/* The CPU's nominal clock as the host shows it now (registry ~MHz, WMI MaxClockSpeed/CurrentClockSpeed, SMBIOS type 4
+ * use the persisted cpu_mhz), stable across starts and the boost setting (bug: ~MHz was /proc/cpuinfo's current clock,
+ * a new value every start, and WMI's cpuinfo_max_freq moves with the boost switch under amd-pstate): intel_pstate's
+ * base_frequency, ACPI CPPC's nominal_freq, CPUID 0x16's base frequency, the brand string's "@ 3.60GHz", cpufreq's
+ * maximum; without cpufreq (a VM) the fixed clock /proc/cpuinfo shows, to 10 MHz. */
+unsigned cpu_mhz_host()
+{
+    static const unsigned mhz = [] {
+        long long v = atoll(read_line("/sys/devices/system/cpu/cpu0/cpufreq/base_frequency").c_str());
+        if (v > 0) return (unsigned)(v / 1000);
+        v = atoll(read_line("/sys/devices/system/cpu/cpu0/acpi_cppc/nominal_freq").c_str());
+        if (v > 0) return (unsigned)v;
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        if (__get_cpuid_max(0, nullptr) >= 0x16 && fp_root().empty()) { __get_cpuid(0x16, &a, &b, &c, &d); if (a & 0xFFFF) return a & 0xFFFF; }
+        unsigned r[12] = {};
+        if (__get_cpuid_max(0x80000000, nullptr) >= 0x80000004 && fp_root().empty()) {
+            for (unsigned i = 0; i < 3; i++) __get_cpuid(0x80000002 + i, &r[i * 4], &r[i * 4 + 1], &r[i * 4 + 2], &r[i * 4 + 3]);
+            std::string brand((const char *)r, 48); brand = brand.c_str();
+            size_t at = brand.find('@');
+            double f = 0; char unit[4] = "";
+            if (at != std::string::npos && sscanf(brand.c_str() + at + 1, "%lf%3s", &f, unit) == 2 && f > 0)
+                return (unsigned)(!strncasecmp(unit, "GHz", 3) ? f * 1000 + 0.5 : f + 0.5);
+        }
+        v = atoll(read_line("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq").c_str());
+        if (v > 0) return (unsigned)(v / 1000);
+        if (FILE *f = fopen(host_path("/proc/cpuinfo").c_str(), "r")) {
+            char l[512]; double m = 0;
+            while (fgets(l, sizeof l, f)) if (!strncmp(l, "cpu MHz", 7)) { const char *c2 = strchr(l, ':'); if (c2) m = atof(c2 + 1); break; }
+            fclose(f);
+            if (m > 0) return (unsigned)((m + 5) / 10) * 10;
+        }
+        return 3000u;
+    }();
+    return mhz;
+}
+/* The reported nominal clock: cpu_mhz_host() at the prefix's first start on this CPU, persisted with the CPU's brand
+ * string in HKLM\Software\Titania\Cpu (registry.cpp seed_identity; HARDWARE ~MHz reads the same value), so a cTDP or
+ * Intel SST level, a cpufreq driver switch or a BIOS CPPC toggle, which move base_frequency/nominal_freq or the
+ * source used, never moves it (review 136 X5); another CPU (a new brand string) is measured again. */
+unsigned cpu_mhz()
+{
+    static const unsigned mhz = [] {
+        typedef LONG (WINAPI *get_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
+        auto get = (get_t)tt_builtin_lookup("advapi32", "RegGetValueW");
+        DWORD d = 0, n = sizeof d;
+        if (get && reg_sz(u"Software\\Titania\\Cpu", u"Brand") == cpu_brand() &&
+            !get((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)u"Software\\Titania\\Cpu", (const WCHAR *)u"MHz", 0x10 | 0x10000, nullptr, &d, &n) && d)
+            return (unsigned)d;
+        return cpu_mhz_host();
+    }();
+    return mhz;
+}
+/* the PCI address the card sits at (bug: the hash of "cardN", which swaps when two GPUs probe in the
+ * other order) */
+std::string gpu_instance(int card)
+{
+    char p[96]; snprintf(p, sizeof p, "/sys/class/drm/card%d/device", card);
+    std::string full = fp_root() + p;
+    char link[512]; ssize_t n = readlink(full.c_str(), link, sizeof link - 1);
+    std::string addr = n > 0 ? std::string(link, (size_t)n) : std::string(p);
+    size_t slash = addr.rfind('/'); if (slash != std::string::npos) addr = addr.substr(slash + 1);
+    return hex(fnv(addr, fnv(machine_id(), fnv("gpu-instance"))), 8);
+}
+
+/* stable per interface name (iphlpapi's formula since its start) */
+void adapter_guid(const std::string &name, void *out)
+{
+    uint8_t h[32];
+    std::string s = "titania-netif:" + machine_id() + ":" + name;   /* the machine's own (was the name only: the same on every host) */
+    tt_sha256(s.data(), s.size(), h);
+    h[7] = (uint8_t)((h[7] & 0x0F) | 0x50);   /* Data3's high nibble: version 5 */
+    h[8] = (uint8_t)((h[8] & 0x3F) | 0x80);   /* variant */
+    memcpy(out, h, 16);
+}
+std::string guid_string(const void *g16)
+{
+    const uint8_t *g = (const uint8_t *)g16;
+    uint32_t d1; uint16_t d2, d3; memcpy(&d1, g, 4); memcpy(&d2, g + 4, 2); memcpy(&d3, g + 6, 2);
+    char b[48];
+    snprintf(b, sizeof b, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", d1, d2, d3, g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
+    return b;
+}
+
+/* (security.cpp's formula since its start: three FNV-1a rounds over the machine id) */
+uint32_t sid_part(int i)
+{
+    struct parts { uint32_t v[3]; };
+    static const parts p = [] {
+        parts r; uint64_t h = 1469598103934665603ull;
+        for (int k = 0; k < 3; k++) { h = fnv(machine_id(), h); h = (h ^ (uint64_t)k) * 1099511628211ull; r.v[k] = (uint32_t)(h >> 16) | 0x10000000u; }
+        return r;
+    }();
+    return p.v[i];
+}
+/* (WMI's Win32_OperatingSystem SerialNumber formula since its start) */
+std::string product_id()
+{
+    return "00330-80000-" + std::to_string(10000 + machine_hash("os") % 90000) + "-AA" + std::to_string(100 + machine_hash("os2") % 900);
+}
+/* The NetBIOS name Windows would have: the host name up to its first dot, upper case, letters, digits and
+ * '-' only, at most 15 characters. A host without a real name (empty, "localhost") gets Windows'
+ * own pattern, DESKTOP- and seven characters, from the machine id. */
+static std::string host_label()
+{
+    std::string h = read_line("/proc/sys/kernel/hostname");
+    if (h.empty() && fp_root().empty()) { char b[256] = ""; gethostname(b, sizeof b - 1); h = b; }
+    size_t dot = h.find('.'); if (dot != std::string::npos) h.resize(dot);
+    return h;
+}
+std::string host_computer_name()
+{
+    std::string h = host_label();
+    std::string out;
+    for (char c : h) { if (out.size() == 15) break; out += isalnum((unsigned char)c) ? (char)toupper((unsigned char)c) : '-'; }
+    while (!out.empty() && out.back() == '-') out.pop_back();
+    if (out.empty() || out == "LOCALHOST" || out == "-") out = "DESKTOP-" + hex(machine_hash("computer-name"), 7);
+    return out;
+}
+
+/* ---- the prefix's values, through the registry: its 64-bit view, also from a 32-bit process (bug: a 32-bit
+ * process read the redirected Wow6432Node\Microsoft\Cryptography, which has no MachineGuid on Windows either,
+ * and its C: serial differed from a 64-bit process's) */
+typedef LONG (WINAPI *get_value_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
+static std::string reg_sz(const char16_t *key, const char16_t *value)
+{
+    auto get = (get_value_t)tt_builtin_lookup("advapi32", "RegGetValueW");
+    WCHAR buf[128]; DWORD n = sizeof buf;
+    if (!get || get((HANDLE)(ULONG_PTR)0x80000002 /* HKLM */, (const WCHAR *)key, (const WCHAR *)value, 0x2 | 0x10000 /* RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY: a 32-bit process too */, nullptr, buf, &n)) return "";
+    tt::U8 u(buf);
+    return u.c_str();
+}
+/* The DNS host name: the host's label in its own case, letters, digits and '-' (63 at most); without a real
+ * name the NetBIOS name */
+std::string host_dns_name()
+{
+    std::string h = host_label(), out;
+    for (char c : h) { if (out.size() == 63) break; out += isalnum((unsigned char)c) ? c : '-'; }
+    while (!out.empty() && out.back() == '-') out.pop_back();
+    std::string up = out; for (auto &c : up) c = (char)toupper((unsigned char)c);
+    if (out.empty() || up == "LOCALHOST") out = host_computer_name();
+    return out;
+}
+std::string dns_host_name()
+{
+    static const std::string name = [] {
+        std::string s = reg_sz(u"System\\CurrentControlSet\\Services\\Tcpip\\Parameters", u"Hostname");
+        return s.empty() ? host_dns_name() : s;
+    }();
+    return name;
+}
+/* the adapter's burned-in address (ETHTOOL_GPERMADDR, no privilege needed); false: none (virtual) or unknown */
+bool permanent_mac(const std::string &ifname, unsigned char out[8], unsigned *len)
+{
+    if (!fp_root().empty() || ifname.size() >= IFNAMSIZ) return false;
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    alignas(8) unsigned char raw[sizeof(struct ethtool_perm_addr) + 32] = {};
+    struct ethtool_perm_addr &h = *(struct ethtool_perm_addr *)raw;
+    h.cmd = ETHTOOL_GPERMADDR; h.size = 32;
+    struct ifreq ifr = {};
+    memcpy(ifr.ifr_name, ifname.c_str(), ifname.size());
+    ifr.ifr_data = (char *)raw;
+    bool ok = !ioctl(fd, SIOCETHTOOL, &ifr) && h.size >= 6 && h.size <= 8;
+    close(fd);
+    const unsigned char *data = raw + sizeof(struct ethtool_perm_addr);
+    if (ok) { bool zero = true; for (unsigned i = 0; i < h.size; i++) if (data[i]) zero = false; ok = !zero; }
+    if (ok) { memcpy(out, data, h.size); *len = h.size; }
+    return ok;
+}
+std::string computer_name()
+{
+    static const std::string name = [] {
+        std::string s = reg_sz(u"System\\CurrentControlSet\\Control\\ComputerName\\ComputerName", u"ComputerName");
+        return s.empty() ? host_computer_name() : s;
+    }();
+    return name;
+}
+std::string dns_domain()
+{
+    static const std::string d = reg_sz(u"System\\CurrentControlSet\\Services\\Tcpip\\Parameters", u"Domain");
+    return d;
+}
+std::string machine_guid() { return reg_sz(u"Software\\Microsoft\\Cryptography", u"MachineGuid"); }
+
+/* Volume serials (docs/arch/identity.md). C: (the prefix's drive_c) is formatted with the install: a serial
+ * from the prefix's MachineGuid, persisted in HKLM\Software\Titania\Volumes "C:" on first use (so a tool that
+ * edits MachineGuid later does not move it). Another volume's source depends on its file system, never on
+ * what this process can see of /dev (bug: /dev/disk/by-uuid first, which bwrap --dev and Flatpak hide, so a
+ * volume had one serial inside a sandbox and another outside):
+ *  - ext2/3/4, btrfs, ntfs3, ZFS, bcachefs, erofs with a UUID: statfs' f_fsid, which these build from the file
+ *    system's UUID, serial or persisted id (Linux fs/{ext4,btrfs,ntfs3,erofs,bcachefs}/super.c, ZFS's
+ *    ds_fsid_guid), the same at every mount and boot; ntfs3's is the NTFS serial itself, btrfs' differs per
+ *    subvolume. erofs without a UUID reports the device number (or 0): not stable (review 136 R5);
+ *  - a file system that tells its UUID through FS_IOC_GETFSUUID (Linux 6.5+: FAT, whose 4 bytes are the volume
+ *    serial itself, f2fs, xfs, ...), or FAT_IOCTL_GET_VOLUME_ID: that, from the open volume;
+ *  - anything else (exfat, tmpfs, overlay, network, FUSE): a drive's root volume persisted in
+ *    HKLM\Software\Titania\Volumes on first use, from the file system UUID where it is visible (by-uuid or
+ *    udev ID_FS_UUID) else random, as a format makes one. Keyed by the drive letter, the type and, for a
+ *    block-device file system, the device's sysfs identity (block_identity: disk serial + partition start,
+ *    dm/md uuid, loop backing file + offset; only without one the file system's size from the drive's root),
+ *    else the mount source (bugs: the size for all, which floats on NFS, FUSE and tmpfs, so those got a new
+ *    serial again and again; then the size for block devices, which moves with resize2fs and, in an ext4/xfs
+ *    project directory, is the quota's); a volume no drive letter shows: a hash of the machine and that key.
+ * Never the device number itself (bug: st_dev, which follows the probe order; GetVolumeInformation said
+ * 0x48434C4E for every volume of every machine). */
+static uint32_t fold(uint64_t h) { return (uint32_t)(h ^ (h >> 32)); }
+static uint32_t serial_from_uuid(const std::string &u)
+{
+    unsigned a, b; char tail;
+    if (u.size() == 9 && sscanf(u.c_str(), "%4x-%4x%c", &a, &b, &tail) == 2) return a << 16 | b;
+    if (u.size() == 16 && strspn(u.c_str(), "0123456789abcdefABCDEF") == 16) return (uint32_t)strtoul(u.c_str() + 8, nullptr, 16);
+    std::string l = u; for (auto &c : l) c = (char)tolower((unsigned char)c);
+    return fold(fnv(l, fnv("volume-uuid")));
+}
+/* the UUID of the block device `dev`: udev's links or its database (either may be missing in a sandbox) */
+static bool fs_uuid(dev_t dev, std::string *out)
+{
+    if (DIR *d = opendir(host_path("/dev/disk/by-uuid").c_str())) {
+        bool found = false;
+        while (dirent *e = readdir(d)) {
+            if (e->d_name[0] == '.') continue;
+            struct stat st;
+            if (!stat((host_path("/dev/disk/by-uuid/") + e->d_name).c_str(), &st) && S_ISBLK(st.st_mode) && st.st_rdev == dev) { *out = e->d_name; found = true; break; }
+        }
+        closedir(d);
+        if (found) return true;
+    }
+    char p[64]; snprintf(p, sizeof p, "/run/udev/data/b%u:%u", major(dev), minor(dev));
+    if (FILE *f = fopen(host_path(p).c_str(), "r")) {
+        char line[512]; bool found = false;
+        while (fgets(line, sizeof line, f)) if (!strncmp(line, "E:ID_FS_UUID=", 13)) { *out = trim(line + 13); found = !out->empty(); break; }
+        fclose(f);
+        if (found) return true;
+    }
+    return false;
+}
+static bool fsid_stable(unsigned long type)
+{
+    switch (type) {
+    case 0xEF53: case 0x9123683E: case 0x7366746E: case 0x2FC12FC1: case 0xCA451A4E: return true;   /* ext2/3/4, btrfs, ntfs3, ZFS, bcachefs */
+    }
+    return false;
+}
+#define VOLKEY u"Software\\Titania\\Volumes"
+static bool vol_get(const std::u16string &name, uint32_t *v)
+{
+    auto get = (get_value_t)tt_builtin_lookup("advapi32", "RegGetValueW");
+    DWORD d = 0, n = sizeof d;
+    if (!get || get((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)VOLKEY, (const WCHAR *)name.c_str(), 0x10 | 0x10000 /* REG_DWORD, 64-bit view */, nullptr, &d, &n)) return false;
+    *v = d;
+    return true;
+}
+/* stores v unless another process stored one first; returns what is stored */
+static uint32_t vol_put(const std::u16string &name, uint32_t v)
+{
+    typedef LONG (WINAPI *create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
+    typedef LONG (WINAPI *set_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
+    typedef LONG (WINAPI *close_t)(HANDLE);
+    uint32_t have;
+    if (vol_get(name, &have)) return have;
+    auto create = (create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
+    auto set = (set_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
+    auto close = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    HANDLE k;
+    if (create && set && close && !create((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)VOLKEY, 0, nullptr, 0, 0x2 | 0x4 | 0x1 | 0x100 /* SET, CREATE_SUB_KEY, QUERY, WOW64_64KEY */, nullptr, &k, nullptr)) {
+        set(k, (const WCHAR *)name.c_str(), 0, 4 /* REG_DWORD */, (const BYTE *)&v, 4);
+        close(k);
+    }
+    return vol_get(name, &have) ? have : v;
+}
+static dev_t c_dev() { static const dev_t d = [] { struct stat st; std::string p = std::string(tt_prefix ? tt_prefix : "") + "/drive_c"; return stat(p.c_str(), &st) ? (dev_t)-1 : st.st_dev; }(); return d; }
+static uint32_t c_serial()
+{
+    static const uint32_t s = [] {
+        uint32_t v;
+        if (vol_get(u"C:", &v)) return v;
+        std::string g = machine_guid();
+        for (auto &c : g) c = (char)tolower((unsigned char)c);
+        v = fold(fnv(g.empty() ? std::string(tt_prefix ? tt_prefix : "") : g, fnv("volume-c")));
+        return g.empty() ? v : vol_put(u"C:", v);
+    }();
+    return s;
+}
+/* the drive letter whose root is on `dev` (the first; '?' for none) */
+static char drive_of(dev_t dev)
+{
+    for (char l = 'a'; l <= 'z'; l++) {
+        char p[16]; snprintf(p, sizeof p, "/dosdevices/%c:", l);
+        struct stat st;
+        if (!stat((std::string(tt_prefix ? tt_prefix : "") + p).c_str(), &st) && st.st_dev == dev) return (char)(l - 32);
+    }
+    return '?';
+}
+/* erofs: f_fsid is the UUID's, or with a null UUID the device number (new_encode_dev) or 0 (a file-backed mount) */
+static bool erofs_has_uuid(const struct statfs &fs, dev_t dev)
+{
+    uint32_t lo = (uint32_t)fs.f_fsid.__val[0], hi = (uint32_t)fs.f_fsid.__val[1];
+    uint64_t enc = (uint64_t)((minor(dev) & 0xff) | (major(dev) << 8) | ((minor(dev) & ~0xffu) << 12));
+    return (lo || hi) && !(lo == (uint32_t)enc && hi == (uint32_t)(enc >> 32));
+}
+/* the file system's own UUID or serial from the open volume (no /dev needed). Only on a regular file or a directory:
+ * never an ioctl on, or a reopen of, a device node, FIFO or socket (bug, review 136 L3: an O_PATH handle to a devpts,
+ * procfs or sysfs node was reopened O_RDONLY) */
+static bool fs_ioctl_serial(int fd, const char *path, uint32_t *out)
+{
+    struct stat st;
+    if (fd >= 0 ? fstat(fd, &st) : !path || stat(path, &st)) return false;
+    if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return false;
+    int own = -1;
+    if (fd < 0 || fcntl(fd, F_GETFL) < 0 || (fcntl(fd, F_GETFL) & O_PATH)) {
+        if (!path) return false;
+        own = fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+        if (fd < 0) return false;
+        if (fstat(fd, &st) || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))) { close(fd); return false; }   /* swapped meanwhile */
+    }
+    bool ok = false;
+    struct { uint8_t len; uint8_t uuid[16]; } u = {};
+    if (!ioctl(fd, FS_IOC_GETFSUUID, &u) && (u.len == 4 || u.len == 16)) {
+        if (u.len == 4) { uint32_t v; memcpy(&v, u.uuid, 4); *out = v; }   /* FAT: the volume id, little-endian */
+        else {
+            char t[40]; const uint8_t *b = u.uuid;
+            snprintf(t, sizeof t, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x", b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                     b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+            *out = serial_from_uuid(t);   /* as from by-uuid */
+        }
+        ok = true;
+    } else {
+        __u32 id = 0;
+        if (!ioctl(fd, FAT_IOCTL_GET_VOLUME_ID, &id)) { *out = id; ok = true; }
+    }
+    if (own >= 0) close(own);
+    return ok;
+}
+/* What identifies the block device `dev` across boots and growth, from sysfs (which sandboxes show; review 136 X3): a
+ * partition: its disk's serial and its start; device-mapper (LVM, LUKS): its uuid, else its name; md RAID: its array
+ * uuid; a loop device: its backing file and offset; a whole disk: its serial. "" when sysfs tells none of these. */
+static std::string block_identity(dev_t dev)
+{
+    char p[64]; snprintf(p, sizeof p, "/sys/dev/block/%u:%u", major(dev), minor(dev));
+    char *rp = realpath(host_path(p).c_str(), nullptr);
+    if (!rp) return std::string();
+    std::string at = rp; free(rp);
+    if (!fp_root().empty() && !at.compare(0, fp_root().size(), fp_root())) at.erase(0, fp_root().size());
+    size_t sl = at.rfind('/');
+    if (sl == std::string::npos) return std::string();
+    std::string name = at.substr(sl + 1), parent = at.substr(0, sl);
+    struct stat st;
+    if (!stat(host_path((at + "/partition").c_str()).c_str(), &st)) {
+        std::string disk = parent.substr(parent.rfind('/') + 1), start = read_line(at + "/start");
+        if (!disk.empty() && !start.empty()) return "part:" + disk_serial(disk) + ":" + start;
+        return std::string();
+    }
+    if (!name.compare(0, 3, "dm-")) {
+        std::string u = read_line(at + "/dm/uuid");
+        if (!u.empty()) return "dm:" + u;
+        u = read_line(at + "/dm/name");
+        return u.empty() ? std::string() : "dmname:" + u;
+    }
+    if (!name.compare(0, 2, "md")) { std::string u = read_line(at + "/md/uuid"); return u.empty() ? std::string() : "md:" + u; }
+    if (!name.compare(0, 4, "loop")) {
+        std::string f = read_line(at + "/loop/backing_file");
+        return f.empty() ? std::string() : "loop:" + f + ":" + read_line(at + "/loop/offset");
+    }
+    if (!stat(host_path(("/sys/block/" + name + "/device").c_str()).c_str(), &st)) return "disk:" + disk_serial(name);
+    return std::string();
+}
+/* tests (TITANIA_TEST_HOOKS): TITANIA_FP_VOLDEV=major:minor makes a volume that has no file system id that block
+ * device, to pin the persisted key's choice on a fake /sys (tests/fingerprint.sh) */
+static bool test_voldev(dev_t *dev)
+{
+    static const long long d = [] {
+        const char *e = getenv("TITANIA_FP_VOLDEV");
+        unsigned ma, mi;
+        return !fp_root().empty() && e && sscanf(e, "%u:%u", &ma, &mi) == 2 ? (long long)makedev(ma, mi) : -1ll;
+    }();
+    if (d < 0) return false;
+    *dev = (dev_t)d;
+    return true;
+}
+static uint32_t compute_serial(dev_t dev, int fd, const char *path)
+{
+    struct statfs fs;
+    if (fd >= 0 ? fstatfs(fd, &fs) : !path || statfs(path, &fs)) return (uint32_t)(dev ^ (dev >> 32));
+    unsigned long type = (unsigned long)fs.f_type & 0xFFFFFFFFul;
+    char key[300], letter = drive_of(dev);
+    dev_t bdev = dev;
+    bool forced = test_voldev(&bdev);
+    if (forced) type = 0x2011BAB0;   /* exfat: none of the file system id branches */
+    if (fsid_stable(type) || (type == 0xE0F5E1E2 /* erofs */ && erofs_has_uuid(fs, dev))) {
+        if (type == 0x7366746E) return (uint32_t)fs.f_fsid.__val[0];   /* ntfs3: the NTFS serial's low half, as Windows */
+        return fold(fnv(std::string((const char *)&fs.f_fsid, sizeof fs.f_fsid), fnv("volume-fsid")));
+    }
+    uint32_t v;
+    /* only a file system on a block device (FAT, f2fs, xfs, ...): never proc, sysfs, devpts, tmpfs, overlay or FUSE nodes */
+    if (!forced && major(dev) && fs_ioctl_serial(fd, path, &v)) return v;
+    /* the asking handle cannot take the ioctl (an attributes-only O_PATH handle on an unreadable file, no path): the
+     * drive's root, the same file system, so the serial never depends on which API asked first (bug, review 136 F2:
+     * GetFileInformationByHandle stored a random serial where GetVolumeInformation used the ioctl's) */
+    if (!forced && major(dev) && letter != '?') {
+        char r[16]; snprintf(r, sizeof r, "/dosdevices/%c:", letter + 32);
+        if (fs_ioctl_serial(-1, (std::string(tt_prefix ? tt_prefix : "") + r).c_str(), &v)) return v;
+    }
+    if (major(bdev)) {
+        std::string id = block_identity(bdev);
+        if (!id.empty()) snprintf(key, sizeof key, "%c:%08lX:%.260s", letter, type, id.c_str());
+        else {   /* last resort: the file system's size, from the drive's root (bug, review 136 X3: the asking file's
+                  * statfs, which is the project quota's for a file in an ext4/xfs project directory) */
+            struct statfs rfs = fs;
+            if (letter != '?') { char r[16]; snprintf(r, sizeof r, "/dosdevices/%c:", letter + 32); statfs((std::string(tt_prefix ? tt_prefix : "") + r).c_str(), &rfs); }
+            snprintf(key, sizeof key, "%c:%08lX:%llu:%llu", letter, type, (unsigned long long)rfs.f_blocks, (unsigned long long)rfs.f_bsize);
+        }
+    } else {   /* no block device: the size floats (NFS, FUSE, tmpfs); the mount source does not */
+        std::string src, t, at = path ? std::string(path) : std::string();
+        if (fd >= 0) { char l[64], b[4096]; snprintf(l, sizeof l, "/proc/self/fd/%d", fd); ssize_t n = readlink(l, b, sizeof b - 1); if (n > 0) at.assign(b, (size_t)n); }
+        if (!at.empty()) mount_of(real(at), &src, &t, false);
+        snprintf(key, sizeof key, "%c:%08lX:%.200s", letter, type, src.c_str());
+    }
+    if (letter == '?') return fold(fnv(key, fnv(machine_id())));   /* no drive's root: nothing a program lists, not persisted */
+    std::u16string name; for (const char *c = key; *c; c++) name += (char16_t)(unsigned char)*c;
+    if (vol_get(name, &v)) return v;
+    std::string uuid;
+    if (major(bdev) && fs_uuid(bdev, &uuid)) v = serial_from_uuid(uuid);
+    else if (getrandom(&v, sizeof v, 0) != (ssize_t)sizeof v) v = fold(fnv(key, fnv(machine_id())));
+    return vol_put(name, v);
+}
+/* ---- volume GUIDs: HKLM\SYSTEM\MountedDevices, as Windows keeps them: "\DosDevices\X:" and "\??\Volume{guid}" with
+ * the same data. Ours: "DMIO:ID:" and 16 bytes (Windows' GPT form), the bytes being the volume GUID; random at
+ * the drive's first use, so no two prefixes share one (bug: Volume{7174616e-6961-40xx-8000-...}, the same on
+ * every machine) */
+#define MDKEY u"SYSTEM\\MountedDevices"
+std::string new_mounted_device()
+{
+    uint8_t g[16];
+    if (getrandom(g, sizeof g, 0) != (ssize_t)sizeof g) {
+        uint64_t a = fnv(std::to_string(time(nullptr)) + std::to_string(getpid()), machine_hash("volume-guid")), b = fnv("b", a);
+        memcpy(g, &a, 8); memcpy(g + 8, &b, 8);
+    }
+    g[7] = (uint8_t)((g[7] & 0x0F) | 0x40);   /* Data3's high nibble: version 4 */
+    g[8] = (uint8_t)((g[8] & 0x3F) | 0x80);
+    return std::string("DMIO:ID:") + std::string((const char *)g, 16);
+}
+static std::string md_get(const std::u16string &name)
+{
+    auto get = (get_value_t)tt_builtin_lookup("advapi32", "RegGetValueW");
+    uint8_t buf[512]; DWORD n = sizeof buf;
+    if (!get || get((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)MDKEY, (const WCHAR *)name.c_str(), 0x8 | 0x10000 /* REG_BINARY, 64-bit view */, nullptr, buf, &n)) return "";
+    return std::string((const char *)buf, n);
+}
+static std::u16string dos_name(char l) { std::u16string n = u"\\DosDevices\\"; n += (char16_t)l; n += u':'; return n; }
+static std::string lower_guid(const uint8_t *g) { std::string s = guid_string(g); for (auto &c : s) c = (char)tolower((unsigned char)c); return s; }
+/* the GUID the drive's data names: our own form carries it; another (a Windows MBR entry) is found by its
+ * "\??\Volume{...}" value with the same data */
+static std::string guid_of_data(const std::string &data)
+{
+    if (data.size() == 24 && !data.compare(0, 8, "DMIO:ID:")) return lower_guid((const uint8_t *)data.data() + 8);
+    typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+    typedef LONG (WINAPI *enum_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *close_t)(HANDLE);
+    auto open_ = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
+    auto enum_ = (enum_t)tt_builtin_lookup("advapi32", "RegEnumValueW");
+    auto close_ = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    HANDLE k; std::string found;
+    if (!open_ || !enum_ || !close_ || open_((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)MDKEY, 0, 0x1 | 0x8 | 0x100, &k)) return "";
+    for (DWORD i = 0; found.empty(); i++) {
+        WCHAR name[128]; DWORD nl = 128, type = 0; BYTE d[512]; DWORD dl = sizeof d;
+        LONG r = enum_(k, i, name, &nl, nullptr, &type, d, &dl);
+        if (r == 259 /* ERROR_NO_MORE_ITEMS */) break;
+        if (r) continue;
+        std::u16string n((const char16_t *)name, nl);
+        if (n.size() == 48 && n.compare(0, 11, u"\\??\\Volume{") == 0 && n[47] == u'}' && dl == data.size() && !memcmp(d, data.data(), dl)) {
+            tt::U8 u((const WCHAR *)n.c_str() + 10);
+            found = u.c_str();
+            for (auto &c : found) c = (char)tolower((unsigned char)c);
+        }
+    }
+    close_(k);
+    return found;
+}
+static pthread_mutex_t guid_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::string guid_cache[26];   /* (guid_lock) */
+std::string volume_guid(char letter)
+{
+    letter = (char)toupper((unsigned char)letter);
+    if (letter < 'A' || letter > 'Z') return "";
+    {
+        tt::ScopedLock l(guid_lock);
+        if (!guid_cache[letter - 'A'].empty()) return guid_cache[letter - 'A'];
+    }
+    std::string g = guid_of_data(md_get(dos_name(letter)));
+    if (g.empty()) {   /* a drive added since the prefix was seeded (registry.cpp seed_mounted_devices) */
+        typedef LONG (WINAPI *create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
+        typedef LONG (WINAPI *set_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
+        typedef LONG (WINAPI *close_t)(HANDLE);
+        auto create = (create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
+        auto set = (set_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
+        auto close_ = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+        std::string data = new_mounted_device();
+        HANDLE k;
+        if (create && set && close_ && !create((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)MDKEY, 0, nullptr, 0, 0x2 | 0x4 | 0x1 | 0x100, nullptr, &k, nullptr)) {
+            std::string have = md_get(dos_name(letter));   /* another process may have been first */
+            if (have.empty()) {
+                std::u16string vn = u"\\??\\Volume";
+                for (char c : guid_of_data(data)) vn += (char16_t)c;
+                set(k, (const WCHAR *)vn.c_str(), 0, 3 /* REG_BINARY */, (const BYTE *)data.data(), (DWORD)data.size());
+                set(k, (const WCHAR *)dos_name(letter).c_str(), 0, 3, (const BYTE *)data.data(), (DWORD)data.size());
+            }
+            close_(k);
+        }
+        g = guid_of_data(md_get(dos_name(letter)));
+        if (g.empty()) { static bool logged; if (!logged) { logged = true; tt_log("titania: cannot store volume GUIDs in HKLM\\SYSTEM\\MountedDevices\n"); } return ""; }
+    }
+    tt::ScopedLock l(guid_lock);
+    if (guid_cache[letter - 'A'].empty()) guid_cache[letter - 'A'] = g;
+    return guid_cache[letter - 'A'];
+}
+std::string nt_volume(char d)
+{
+    d = (char)toupper((unsigned char)d);
+    return "\\Device\\HarddiskVolume" + std::to_string(d == 'C' ? 1 : d == 'Z' ? 2 : 3 + (d - 'A'));
+}
+std::u16string nt_path(const std::u16string &w)
+{
+    if (w.size() < 2 || w[1] != u':' || !((w[0] | 0x20) >= 'a' && (w[0] | 0x20) <= 'z')) return w;
+    std::string v = nt_volume((char)w[0]);
+    return std::u16string(v.begin(), v.end()) + w.substr(2);
+}
+char volume_letter(const std::string &guid)
+{
+    std::string want = guid;
+    for (auto &c : want) c = (char)tolower((unsigned char)c);
+    if (!want.empty() && want[0] != '{') want = "{" + want + "}";
+    for (char l = 'A'; l <= 'Z'; l++) {
+        {
+            tt::ScopedLock lk(guid_lock);
+            if (!guid_cache[l - 'A'].empty()) { if (guid_cache[l - 'A'] == want) return l; continue; }
+        }
+        std::string data = md_get(dos_name(l));   /* only drives that have one: never creates */
+        if (!data.empty() && guid_of_data(data) == want) return l;
+    }
+    return 0;
+}
+static pthread_mutex_t vol_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::map<dev_t, uint32_t> *vol_cache;   /* (vol_lock) every device asked for: no lookup twice */
+uint32_t volume_serial(dev_t dev, int fd, const char *path)
+{
+    if (dev == c_dev()) return c_serial();
+    {
+        tt::ScopedLock l(vol_lock);
+        if (vol_cache) { auto it = vol_cache->find(dev); if (it != vol_cache->end()) return it->second; }
+    }
+    uint32_t s = compute_serial(dev, fd, path);   /* unlocked: it may call the registry */
+    tt::ScopedLock l(vol_lock);
+    if (!vol_cache) vol_cache = new std::map<dev_t, uint32_t>;
+    return vol_cache->emplace(dev, s).first->second;   /* a racing thread's value wins if it was first */
+}
+
+}
