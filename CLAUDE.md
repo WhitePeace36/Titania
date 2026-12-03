@@ -13,7 +13,10 @@ only for tasks on the language rules or overall architecture (day-to-day rules a
   process (TEB/PEB, thread list, CreateThread, entry point), process_env (path mapping, prefix, environment,
   command line), process_suspend (SuspendThread, signal handler, no-suspend regions, thread contexts),
   process_thread (priorities, affinity, ExitProcess/TerminateThread)
-- loader.md: loader, ntdll_ldr, actctx, ordinals, optional_dlls, unixlib | sync.md: sync, shobj, kuser, iocp, uring, threadpool
+- loader.md: ntdll_ldr, actctx, ordinals, optional_dlls, unixlib; loader (loading, imports, TLS, DllMain, steam
+  redirect), loader_api (LoadLibrary, GetProcAddress, resources, Ldr*), loader_builtin (builtin registry, API
+  sets, stubs), loader_image (PE headers, mapping, image cache)
+- sync.md: sync, shobj, kuser, iocp, uring, threadpool
 - window.md: messages, nonclient, menu, msgbox, dialog, display, clipboard, oleclip, imm, oledrag, xwindow, xembed, comctl32 controls;
   user32 (queues, window table, classes, monitors, geometry helpers, hooks, exports), user32_xlate (A/W
   translation, window procedures, SendMessage to other threads), user32_window (WinEvents, CreateWindow, update
@@ -79,7 +82,7 @@ only for tasks on the language rules or overall architecture (day-to-day rules a
 - `-fno-exceptions -fno-rtti`: SEH is the only unwinding across PE frames. Every export is `WINAPI`
   (`ms_abi`); lambdas are never exported. `TT_EXPORTS("dll", tag, TT_X(fn), ...)`; ordinal-only names are
   `"#N"`. A DLL may have several tables (one per file); `titania --check-exports` finds duplicates. Groups
-  share tables (`builtin_group`/`builtin_only` in loader.cpp; `api-ms-win-crt-*` -> msvcrt).
+  share tables (`builtin_group`/`builtin_only` in loader_builtin.cpp; `api-ms-win-crt-*` -> msvcrt).
 - Startup: constructor functions only link nodes into lists; no TU reads another TU's globals.
 - COM: abstract classes with `WINAPI` virtuals, single inheritance, no virtual destructor, tear-offs
   for extra interfaces (`include/com.h`, `tt::Com<>`, `TT_COM_CLASS`).

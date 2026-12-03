@@ -92,7 +92,7 @@ Unigine Heaven/Superposition), 4Classic (launcher, TClient, MFC/OLE DLLs), Battl
 the unpacked client packages: steamui, steamclient(64), tier0/vstdlib, libcef, steamwebhelper,
 GameOverlayRenderer), the VC++ redist DLLs in system32/SysWOW64, DXVK and VKD3D-Proton.
 
-Only imports of DLLs Titania serves as builtins (`builtins[]` in src/loader.cpp) and API sets
+Only imports of DLLs Titania serves as builtins (`builtins[]` in src/loader_builtin.cpp) and API sets
 count as gaps; imports of DLLs the program ships itself are not gaps.
 
 **Headline: 665 unresolved builtin-DLL imports** (base layer 288 + CRT API sets 70), and 296

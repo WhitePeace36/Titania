@@ -1,6 +1,6 @@
 # Loader
 
-`src/loader.cpp` maps PE32+ images (preferred base, else relocated at 64 KiB granularity),
+`src/loader*.cpp` (loader, loader_api, loader_builtin, loader_image) maps PE32+ images (preferred base, else relocated at 64 KiB granularity),
 resolves imports, applies section protections, and handles:
 
 - **Static TLS** (`IMAGE_TLS_DIRECTORY`, `ThreadLocalStoragePointer`) including modules

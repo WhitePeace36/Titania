@@ -1,0 +1,842 @@
+/* loader_api.cpp: the kernel32/ntdll module APIs: LoadLibrary, GetModuleHandle, GetProcAddress, resources, Ldr* (split from loader.cpp) */
+#include "loader_internal.h"
+
+/* ------------------------------------------------------------------ kernel32 module exports */
+
+/* dir (malloc'd, taken over) and flags: load_dir and load_flags for this load (LoadLibraryEx); NULL and 0 for the
+ * standard search, also when a DllMain loads another DLL after a load with flags */
+static WINAPI HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD flags = 0)
+{
+    DWORD err = 0;
+    const char *prev_dir = load_dir;
+    DWORD prev_flags = load_flags;
+    load_dir = dir; load_flags = flags;
+    tt_module *m = tt_load_library(name, &err);
+    load_dir = prev_dir; load_flags = prev_flags;
+    free(dir);
+    if (!m) { TT_TRACE("LoadLibrary(%s) failed: %u\n", name ? name : "(null)", err); tt_set_last_error(err); return NULL; }
+    pthread_mutex_lock(&tt_loader_lock);   /* recursive: m stays while its result is checked */
+    tt_process_attach_all();
+    if (m->init_failed) {   /* DllMain returned FALSE: unloaded again */
+        tt_free_library((HMODULE)m->base);
+        pthread_mutex_unlock(&tt_loader_lock);
+        tt_set_last_error(1114 /* ERROR_DLL_INIT_FAILED */);
+        return NULL;
+    }
+    pthread_mutex_unlock(&tt_loader_lock);
+    return m->base;
+}
+static WINAPI HMODULE tt_LoadLibraryW(LPCWSTR name) { char *s = tt_w2u(name, -1); HMODULE h = u8_LoadLibrary(s); free(s); return h; }
+/* LOAD_LIBRARY_AS_DATAFILE(_EXCLUSIVE) / AS_IMAGE_RESOURCE: the image layout (headers and sections at
+ * their RVAs) for resource access only: no relocations, imports, TLS or entry point. The handle is the
+ * base with bit 0 (datafile) or bit 1 (image resource) set, as on Windows. */
+#define ERROR_BAD_EXE_FORMAT 193
+namespace { struct datafile { uint8_t *base; size_t size; datafile *next; }; }
+static datafile *datafiles;
+static pthread_mutex_t datafile_lock = PTHREAD_MUTEX_INITIALIZER;
+static HMODULE load_datafile(LPCSTR name, DWORD flags)
+{
+    {
+        tt::ScopedLock l(tt_loader_lock);   /* refcount changes are made under the loader lock */
+        /* a full path: that file, by its real path, never another file of the same name (review 138 L) */
+        if (!strchr(name, '\\') && !strchr(name, '/')) {
+            tt_module *loaded = tt_find_module_by_name(name);
+            if (loaded && !loaded->builtin) { loaded->refcount++; return loaded->base; }   /* already mapped as an image */
+        }
+    }
+    char *path = tt_win_to_unix(name);
+    if (!path) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
+    if (char *rp = realpath(path, NULL)) {
+        tt::ScopedLock l(tt_loader_lock);
+        tt_module *loaded = module_by_file(rp);
+        free(rp);
+        if (loaded) { loaded->refcount++; free(path); return loaded->base; }   /* this file, mapped as an image */
+    }
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    free(path);
+    if (fd < 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
+    struct stat st;
+    uint8_t *file = (fstat(fd, &st) || st.st_size < 0x40) ? (uint8_t *)MAP_FAILED : (uint8_t *)mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (file == MAP_FAILED) { tt_set_last_error(ERROR_BAD_EXE_FORMAT); return NULL; }
+    HMODULE r = NULL;
+    DWORD pe = *(DWORD *)(file + 0x3C);
+    if (file[0] == 'M' && file[1] == 'Z' && (size_t)pe + 0x200 <= (size_t)st.st_size && !memcmp(file + pe, "PE\0\0", 4)) {
+        IMAGE_FILE_HEADER *fh = (IMAGE_FILE_HEADER *)(file + pe + 4);
+        uint8_t *opt = (uint8_t *)(fh + 1);
+        bool pe64 = *(WORD *)opt == 0x20B;
+        DWORD size_image = *(DWORD *)(opt + 56), size_headers = *(DWORD *)(opt + 60);
+        IMAGE_SECTION_HEADER *sec = (IMAGE_SECTION_HEADER *)(opt + fh->SizeOfOptionalHeader);
+        (void)pe64;
+        /* the section table inside the file, the optional header (up to its data directories) inside the image,
+         * where the resource lookups read it (review R1) */
+        size_t sec_end = (size_t)pe + 24 + fh->SizeOfOptionalHeader + (size_t)fh->NumberOfSections * 40;
+        bool hdr_ok = sec_end <= (size_t)st.st_size && sec_end <= size_headers && (size_t)pe + 24 + 240 <= size_headers;
+        uint8_t *img = size_image && hdr_ok ? (uint8_t *)mmap(NULL, size_image, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : (uint8_t *)MAP_FAILED;
+        if (img != MAP_FAILED && size_headers <= size_image && size_headers <= (size_t)st.st_size) {
+            for (int i = 0; i < fh->NumberOfSections; i++) {
+                DWORD n = sec[i].SizeOfRawData;
+                if (sec[i].VirtualAddress >= size_image) continue;
+                if (n > size_image - sec[i].VirtualAddress) n = size_image - sec[i].VirtualAddress;
+                if ((size_t)sec[i].PointerToRawData + n > (size_t)st.st_size) n = (DWORD)((size_t)st.st_size > sec[i].PointerToRawData ? (size_t)st.st_size - sec[i].PointerToRawData : 0);
+                memcpy(img + sec[i].VirtualAddress, file + sec[i].PointerToRawData, n);
+            }
+            /* the headers last, as map_pe: a section at VA 0 cannot rewrite e_lfanew or SizeOfImage, which the
+             * resource lookups read back (review 116 F1) */
+            memcpy(img, file, size_headers);
+            datafile *d = new datafile{ img, size_image, nullptr };
+            pthread_mutex_lock(&datafile_lock); d->next = datafiles; datafiles = d; pthread_mutex_unlock(&datafile_lock);
+            r = (HMODULE)((uintptr_t)img | ((flags & 0x20) ? 2 : 1));
+        } else { if (img != MAP_FAILED) munmap(img, size_image); tt_set_last_error(ERROR_BAD_EXE_FORMAT); }
+    } else tt_set_last_error(ERROR_BAD_EXE_FORMAT);
+    munmap(file, (size_t)st.st_size);
+    return r;
+}
+static bool free_datafile(HMODULE h)
+{
+    if (!((uintptr_t)h & 3)) return false;
+    uint8_t *base = (uint8_t *)((uintptr_t)h & ~(uintptr_t)3);
+    pthread_mutex_lock(&datafile_lock);
+    for (datafile **p = &datafiles; *p; p = &(*p)->next)
+        if ((*p)->base == base) { datafile *d = *p; *p = d->next; munmap(d->base, d->size); delete d; break; }
+    pthread_mutex_unlock(&datafile_lock);
+    return true;
+}
+static WINAPI HMODULE u8_LoadLibraryEx(LPCSTR name, HANDLE f, DWORD flags) { (void)f;
+    TT_TRACE("LoadLibraryEx(%s, %#x)\n", name ? name : "(null)", flags);
+    if (name && (flags & 0x62 /* AS_DATAFILE(_EXCLUSIVE), AS_IMAGE_RESOURCE */)) return load_datafile(name, flags);
+    /* the search (see load_flags). As Windows (Wine's kernel32 module tests, which pass there): ALTERED with a
+     * LOAD_LIBRARY_SEARCH_* flag, and DLL_LOAD_DIR with a relative name ("x.dll", "foo\x.dll", "C:x.dll"), are
+     * ERROR_INVALID_PARAMETER; a name rooted on the current drive ("\dir\x.dll") is a full path for it, as are
+     * "C:\..." and UNC names (review 135 R2). ALTERED with a relative path is the standard search. */
+    bool qualified = name && ((isalpha((unsigned char)name[0]) && name[1] == ':' && (name[2] == '\\' || name[2] == '/')) ||
+                              name[0] == '\\' || name[0] == '/');
+    if (((flags & 8) && (flags & 0x1f00)) || ((flags & 0x100) && !qualified)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    char *dir = nullptr;
+    if (qualified && (flags & 0x108)) {
+        dir = tt_win_to_unix(name);
+        char *sl = dir ? strrchr(dir, '/') : nullptr;
+        if (sl && sl != dir) *sl = 0;
+        else { free(dir); dir = nullptr; }
+    }
+    return u8_LoadLibrary(name, dir, flags & (dir ? 0x1f08 : 0x1f00));
+}
+static WINAPI HMODULE tt_LoadLibraryExW(LPCWSTR name, HANDLE f, DWORD flags) { char *s = tt_w2u(name, -1); HMODULE h = u8_LoadLibraryEx(s, f, flags); free(s); return h; }
+/* LdrRegisterDllNotification: callbacks for DLLs loaded (after mapping and imports, before
+ * DllMain) and unloaded (after DLL_PROCESS_DETACH, before the unmap), called with the loader lock
+ * held as on Windows. LDR_DLL_NOTIFICATION_DATA: { Flags, FullDllName, BaseDllName, DllBase, SizeOfImage }. */
+struct dll_notif { void (WINAPI *fn)(ULONG, const void *, void *); void *ctx; dll_notif *next; };
+static dll_notif *dll_notifs;   /* loader lock */
+struct LDR_DLL_NOTIFICATION_DATA_ { ULONG Flags; const UNICODE_STRING *FullDllName, *BaseDllName; void *DllBase; ULONG SizeOfImage; };
+void tt_loader::notify_dll(tt_module *m, ULONG reason)
+{
+    if (tt_dbg_on) tt_dbg_dll(m, reason == 1);   /* LOAD_DLL/UNLOAD_DLL_DEBUG_EVENT, under the loader lock as on Windows */
+    if (!dll_notifs || !m->ldr) return;
+    LDR_DLL_NOTIFICATION_DATA_ d = { 0, &m->ldr->FullDllName, &m->ldr->BaseDllName, m->base, (ULONG)m->size };
+    std::vector<dll_notif> snap;   /* a callback may unregister itself or another */
+    for (dll_notif *n = dll_notifs; n; n = n->next) snap.push_back(*n);
+    for (dll_notif &n : snap) {
+        bool live = false;
+        for (dll_notif *k = dll_notifs; k && !live; k = k->next) live = k->fn == n.fn && k->ctx == n.ctx;
+        if (live) { tt::AppCall app; n.fn(reason, &d, n.ctx); }
+    }
+}
+static WINAPI NTSTATUS tt_LdrRegisterDllNotification(ULONG flags, void (WINAPI *fn)(ULONG, const void *, void *), void *ctx, void **cookie)
+{
+    if (flags || !fn || !cookie) return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
+    dll_notif *n = new dll_notif{ fn, ctx, NULL };
+    tt::ScopedLock l(tt_loader_lock);
+    dll_notif **pp = &dll_notifs;
+    while (*pp) pp = &(*pp)->next;
+    *pp = n;   /* in registration order */
+    *cookie = n;
+    return 0;
+}
+static WINAPI NTSTATUS tt_LdrUnregisterDllNotification(void *cookie)
+{
+    tt::ScopedLock l(tt_loader_lock);
+    for (dll_notif **pp = &dll_notifs; *pp; pp = &(*pp)->next)
+        if (*pp == cookie) { dll_notif *n = *pp; *pp = n->next; delete n; return 0; }
+    return (NTSTATUS)0xC0000135;   /* STATUS_DLL_NOT_FOUND */
+}
+
+/* the last reference is gone: DLL_PROCESS_DETACH (TLS callbacks, DllMain), then the module leaves the
+ * lists, releases the DLLs it imports, gives back its TLS slot and is unmapped (loader lock held) */
+static void release_module(tt_module *m);
+static void unload_module(tt_module *m)
+{
+    TT_TRACE("unloading %s\n", m->name);
+    if (m->initialized) {
+        loader_mirror_enter();
+        call_tls_callbacks(m, DLL_PROCESS_DETACH);
+        if (m->entry) call_dllmain(m, DLL_PROCESS_DETACH, NULL);
+        loader_mirror_leave();
+    }
+    notify_dll(m, 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */);
+    module_unlink(m);
+    modlist_synchronize();   /* no lookup can still see m */
+    /* the struct goes now; the rest works on a copy. TITANIA_LOADER_POISON=1 (tests/unload.c)
+     * overwrites it with a poison pattern and keeps it, so a lookup that still touched a freed module
+     * would crash instead of reading what malloc left there */
+    tt_module c = *m;
+    static int poison = -1;
+    if (poison < 0) poison = getenv("TITANIA_LOADER_POISON") ? 1 : 0;
+    if (poison) memset((void *)m, 0xA5, sizeof *m);
+    else free(m);
+    const IMAGE_DATA_DIRECTORY *id = pe_dir(c.base, DIR_IMPORT);
+    if (id->Size && c.imports_bound)   /* only what resolve_imports took a reference on */
+        for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(&c, id->VirtualAddress)); d->Name && d->FirstThunk; d++) {
+            tt_module *dep = tt_find_module_by_name(import_dll_name(&c, (const char *)rva(&c, d->Name)));
+            if (dep && dep != m) release_module(dep);
+        }
+    for (int i = 0; i < c.nfwd_deps; i++) release_module(c.fwd_deps[i]);
+    free(c.fwd_deps);
+    if (c.tls_index > 0 && tls_modules[c.tls_index] == m) {
+        tls_modules[c.tls_index] = NULL;
+        pthread_mutex_lock(&tt_threads_lock);
+        for (tt_thread *t = tt_threads; t; t = t->next)
+            if (t->tls_blocks && c.tls_index < 64) { free(t->tls_blocks[c.tls_index]); t->tls_blocks[c.tls_index] = NULL; }
+        pthread_mutex_unlock(&tt_threads_lock);
+    }
+    tt_memory_unregister(c.base);
+    extern void tt_share_image_remove(const void *key);
+    tt_share_image_remove(c.base);
+    tt_vm_unmap(c.base, c.size);
+    free(c.ldr);
+    free(c.unix_path);
+    free(c.win_path);
+}
+static void release_module(tt_module *m)
+{
+    if (m->builtin || m == tt_main_module || m->pinned) { if (m->refcount > 1) m->refcount--; return; }
+    if (--m->refcount > 0) return;
+    unload_module(m);
+}
+/* FreeLibrary / LdrUnloadDll: false for a handle that is no loaded module */
+BOOL tt_free_library(HMODULE h)
+{
+    pthread_mutex_lock(&tt_loader_lock);
+    tt_module *m = tt_find_module_by_addr(h);
+    if (!m || m->base != (uint8_t *)h) { pthread_mutex_unlock(&tt_loader_lock); tt_set_last_error(ERROR_MOD_NOT_FOUND); return FALSE; }
+    release_module(m);
+    pthread_mutex_unlock(&tt_loader_lock);
+    return TRUE;
+}
+static WINAPI NTSTATUS tt_LdrUnloadDll(HMODULE h) { DWORD e = tt_get_last_error(); BOOL ok = tt_free_library(h); tt_set_last_error(e); return ok ? 0 : (NTSTATUS)0xC0000135 /* STATUS_DLL_NOT_FOUND */; }
+static WINAPI BOOL tt_FreeLibrary(HMODULE h) { if (free_datafile(h)) return TRUE; return tt_free_library(h); }
+
+/* GetModuleHandle of a full path: the module mapped from that file; a system-directory path without a real file
+ * there names what Titania has in its place (DXVK's d3d9, else the builtin), as LoadLibrary of it loads */
+static void *module_base_by_path(const char *name)
+{
+    char *up = name[0] == '/' ? strdup(name) : tt_win_to_unix(name);
+    if (!up) return NULL;
+    bool sys = in_system_dir(up);
+    char *rp = realpath(up, NULL);
+    free(up);
+    if (rp && sys && tt_builtin_stub_file(rp)) { free(rp); rp = NULL; }
+    char bn[128], lname[64];
+    base_name_lower(name, bn, sizeof bn, false);
+    base_name_lower(name, lname, sizeof lname, true);
+    if (!rp && sys) {
+        char found[4096];
+        if (search_dll(bn, found, sizeof found, true) && !tt_builtin_stub_file(found)) rp = realpath(found, NULL);
+    }
+    void *b = NULL;
+    {
+        tt::ModListRead rd;
+        char have[64];
+        TT_FOR_EACH_MODULE(m) {
+            if (rp ? (!m->builtin && m->unix_path && !strcmp(m->unix_path, rp)) : false) { b = m->base; break; }
+            if (!rp && sys && m->builtin) {
+                base_name_lower(m->name, have, sizeof have, true);
+                if (!strcmp(have, lname)) { b = m->base; break; }
+            }
+        }
+    }
+    free(rp);
+    return b;
+}
+static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name)
+{
+    if (!name) return tt_main_module->base;
+    HMODULE h = NULL;
+    char bname[64];
+    base_name_lower(name, bname, sizeof bname, false);   /* the caller's string is read outside the section */
+    bool by_path = strchr(name, '\\') || strchr(name, '/');
+    h = (HMODULE)(by_path ? module_base_by_path(name) : module_base_by_name(bname));
+    if (!h) {
+        /* builtin DLLs count as always present (like Windows' known DLLs) */
+        char lname[64]; base_name_lower(name, lname, sizeof lname, true);
+        const char *g = builtin_group(lname);
+        tt_module *m = g && (!strcmp(g, "kernel32") || !strcmp(g, "msvcrt")) ? tt_load_library(name, NULL) : NULL;
+        if (m) h = (HMODULE)m->base;   /* builtin modules are never freed */
+    }
+    if (!h) tt_set_last_error(ERROR_MOD_NOT_FOUND);
+    return h;
+}
+static WINAPI HMODULE tt_GetModuleHandleW(LPCWSTR name) { if (!name) return tt_main_module->base; char *s = tt_w2u(name, -1); HMODULE h = u8_GetModuleHandle(s); free(s); return h; }
+/* GetModuleHandleEx takes a reference (released with FreeLibrary) unless UNCHANGED_REFCOUNT; PIN keeps
+ * the module for good */
+static BOOL module_handle_ex(DWORD flags, const void *name, bool wide, HMODULE *out)
+{
+    if (!out || (flags & ~7u) || (flags & 3) == 3) { if (out) *out = NULL; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *out = NULL;
+    HMODULE h;
+    if (flags & 4 /* FROM_ADDRESS */) {
+        h = (HMODULE)module_base_by_addr(name);
+        if (!h) tt_set_last_error(ERROR_MOD_NOT_FOUND);
+    }
+    else h = wide ? tt_GetModuleHandleW((const WCHAR *)name) : u8_GetModuleHandle((const char *)name);
+    if (!h) return FALSE;
+    pthread_mutex_lock(&tt_loader_lock);
+    tt_module *m = tt_find_module_by_addr(h);
+    if (m) { if (flags & 1 /* PIN */) m->pinned = true; else if (!(flags & 2 /* UNCHANGED_REFCOUNT */)) m->refcount++; }
+    pthread_mutex_unlock(&tt_loader_lock);
+    *out = h;
+    return TRUE;
+}
+static WINAPI BOOL tt_GetModuleHandleExW(DWORD flags, LPCWSTR name, HMODULE *out) { return module_handle_ex(flags, name, true, out); }
+static WINAPI BOOL tt_GetModuleHandleExA(DWORD flags, LPCSTR name, HMODULE *out)
+{
+    if (flags & 4 /* GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS */) return module_handle_ex(flags, name, false, out);
+    return module_handle_ex(flags, tt::AU(name), false, out);
+}
+/* the A functions: names in the ANSI code page */
+static WINAPI HMODULE tt_LoadLibraryA(LPCSTR name) { return u8_LoadLibrary(tt::AU(name)); }
+static WINAPI HMODULE tt_LoadLibraryExA(LPCSTR name, HANDLE f, DWORD flags) { return u8_LoadLibraryEx(tt::AU(name), f, flags); }
+static WINAPI HMODULE tt_GetModuleHandleA(LPCSTR name) { return u8_GetModuleHandle(tt::AU(name)); }
+
+/* GetProcAddress on a builtin module: per-module export arrays, filled on first use. Ordinals are
+ * an array index, names one probe of a small open-addressing table; the answers are the ones the
+ * full lookup gives (group fallbacks, the ordinal-name table, kernelbase-only names, relay
+ * trampolines), never recomputed. Builtin modules are never unloaded, so a thread may keep the
+ * last one it looked at. The hot path makes no SysV call (no xmm6-15 spills: docs/arch/process.md). */
+#define GPA_NOTFOUND ((void *)(uintptr_t)1)
+enum { GPA_ORDS = 4096, GPA_NAMES = 2048 };
+struct gpa_name { uint32_t h; void *fn; char name[1]; };
+struct builtin_exports { void *ords[GPA_ORDS]; gpa_name *names[GPA_NAMES]; int nnames; };
+static __thread tt_module *gpa_last;
+static pthread_mutex_t gpa_lock = PTHREAD_MUTEX_INITIALIZER;
+static inline uint32_t gpa_hash(const char *s)
+{
+    uint32_t h = 2166136261u;
+    for (; *s; s++) { h ^= (unsigned char)*s; h *= 16777619u; }
+    return h;
+}
+static inline bool gpa_streq(const char *a, const char *b)   /* inline: strcmp would be a SysV call */
+{
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
+{
+    tt_module *m = h ? tt_find_module_by_addr(h) : tt_main_module;
+    if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+    bool by_name = (uintptr_t)name >> 16;
+    unsigned loads = __atomic_load_n(&fwd_loads, __ATOMIC_RELAXED);
+    void *p = by_name ? tt_get_proc_address(m, name, 0) : tt_get_proc_address(m, NULL, (WORD)(uintptr_t)name);
+    if (__atomic_load_n(&fwd_loads, __ATOMIC_RELAXED) != loads) tt_process_attach_all();   /* a forwarder loaded its target: DllMain */
+    if (m->builtin && (HMODULE)m->base == h) {
+        gpa_last = m;
+        pthread_mutex_lock(&gpa_lock);
+        builtin_exports *x = (builtin_exports *)m->exports;
+        if (!x) { x = (builtin_exports *)calloc(1, sizeof *x); __atomic_store_n(&m->exports, (void *)x, __ATOMIC_RELEASE); }
+        if (!by_name) { if ((uintptr_t)name < GPA_ORDS) __atomic_store_n(&x->ords[(uintptr_t)name], p ? p : GPA_NOTFOUND, __ATOMIC_RELEASE); }
+        else if (x->nnames < GPA_NAMES * 3 / 4) {
+            uint32_t hh = gpa_hash(name);
+            unsigned i = hh;
+            while (x->names[i & (GPA_NAMES - 1)]) { if (x->names[i & (GPA_NAMES - 1)]->h == hh && !strcmp(x->names[i & (GPA_NAMES - 1)]->name, name)) break; i++; }
+            if (!x->names[i & (GPA_NAMES - 1)]) {
+                size_t l = strlen(name);
+                gpa_name *e = (gpa_name *)malloc(sizeof *e + l);
+                e->h = hh; e->fn = p ? p : GPA_NOTFOUND; memcpy(e->name, name, l + 1);
+                __atomic_store_n(&x->names[i & (GPA_NAMES - 1)], e, __ATOMIC_RELEASE);
+                x->nnames++;
+            }
+        }
+        pthread_mutex_unlock(&gpa_lock);
+    }
+    if (!p) {
+        if (by_name) TT_TRACE("GetProcAddress(%s, %s) -> NULL\n", m->name, name);
+        else TT_TRACE("GetProcAddress(%s, #%u) -> NULL\n", m->name, (unsigned)(uintptr_t)name);
+        tt_set_last_error(ERROR_PROC_NOT_FOUND);
+    }
+    return p;
+}
+static WINAPI FARPROC tt_GetProcAddress(HMODULE h, LPCSTR name)
+{
+    tt_module *m = gpa_last;
+    if (m && (HMODULE)m->base == h) {
+        builtin_exports *x = (builtin_exports *)__atomic_load_n(&m->exports, __ATOMIC_ACQUIRE);
+        if (x) {
+            uintptr_t v = (uintptr_t)name;
+            void *p = NULL;
+            if (!(v >> 16)) { if (v < GPA_ORDS) p = __atomic_load_n(&x->ords[v], __ATOMIC_ACQUIRE); }
+            else {
+                uint32_t hh = gpa_hash(name);
+                for (unsigned i = hh;; i++) {
+                    gpa_name *e = __atomic_load_n(&x->names[i & (GPA_NAMES - 1)], __ATOMIC_ACQUIRE);
+                    if (!e) break;
+                    if (e->h == hh && gpa_streq(e->name, name)) { p = e->fn; break; }
+                }
+            }
+            if (p == GPA_NOTFOUND) { tt_set_last_error(ERROR_PROC_NOT_FOUND); return NULL; }
+            if (p) return (FARPROC)p;
+        }
+    }
+    return gpa_slow(h, name);
+}
+
+/* delay-load helpers (kernel32/kernelbase): what the linker's __delayLoadHelper2 does, for DLLs built
+ * with /DELAYLOAD against the system helper (Wine's PE DLLs, newer MSVC code) */
+struct delay_desc { DWORD attrs, dll_name, module_handle, iat, int_, bound_iat, unload_iat, timestamp; };
+struct delay_info { DWORD size; const delay_desc *desc; void **thunk; LPCSTR dll; struct { BOOL by_name; union { LPCSTR name; DWORD ordinal; }; } proc; HMODULE mod; void *result; DWORD error; };
+typedef void *(WINAPI *delay_hook_t)(unsigned reason, delay_info *info);
+typedef void *(WINAPI *delay_sys_hook_t)(LPCSTR dll, LPCSTR proc);
+static LONG_PTR WINAPI delay_failed_proc(void) { tt_set_last_error(ERROR_PROC_NOT_FOUND); return 0; }
+static WINAPI void *tt_DelayLoadFailureHook(LPCSTR dll, LPCSTR proc)
+{
+    if ((uintptr_t)proc >> 16) tt_log("delay load failed: %s!%s\n", dll, proc);
+    else tt_log("delay load failed: %s!#%u\n", dll, (unsigned)(uintptr_t)proc);
+    return (void *)delay_failed_proc;
+}
+static WINAPI void *tt_ResolveDelayLoadedAPI(void *base, const delay_desc *d, delay_hook_t dll_hook, delay_sys_hook_t sys_hook, void **thunk, ULONG flags)
+{
+    (void)flags;
+    uint8_t *b = (uint8_t *)base;
+    void **iat = (void **)(b + d->iat);
+    const ULONG_PTR *names = (const ULONG_PTR *)(b + d->int_);
+    size_t idx = (size_t)(thunk - iat);
+    delay_info info = {};
+    info.size = sizeof info; info.desc = d; info.thunk = thunk; info.dll = (LPCSTR)(b + d->dll_name);
+    ULONG_PTR n = names[idx];
+    if (n & ((ULONG_PTR)1 << (sizeof(ULONG_PTR) * 8 - 1))) { info.proc.by_name = FALSE; info.proc.ordinal = (DWORD)(n & 0xFFFF); }
+    else { info.proc.by_name = TRUE; info.proc.name = (LPCSTR)(b + (DWORD)n + 2); }   /* IMAGE_IMPORT_BY_NAME: Hint, Name */
+    LPCSTR proc = info.proc.by_name ? info.proc.name : (LPCSTR)(uintptr_t)info.proc.ordinal;
+    HMODULE *slot = d->module_handle ? (HMODULE *)(b + d->module_handle) : nullptr;
+    HMODULE m = slot ? *slot : nullptr;
+    if (!m) {
+        m = u8_LoadLibrary(info.dll);
+        if (!m) {
+            info.error = ERROR_MOD_NOT_FOUND;
+            void *r = dll_hook ? dll_hook(3 /* dliFailLoadLib */, &info) : nullptr;
+            if (r) m = (HMODULE)r;
+            else { void *f = sys_hook ? sys_hook(info.dll, proc) : tt_DelayLoadFailureHook(info.dll, proc); *thunk = f; return f; }
+        }
+        if (slot) {
+            HMODULE prev = __atomic_exchange_n(slot, m, __ATOMIC_ACQ_REL);
+            if (prev && prev != m) tt_FreeLibrary(m), m = prev;
+        }
+    }
+    info.mod = m;
+    void *p = (void *)tt_GetProcAddress(m, proc);
+    if (!p) {
+        info.error = ERROR_PROC_NOT_FOUND;
+        p = dll_hook ? dll_hook(4 /* dliFailGetProc */, &info) : nullptr;
+        if (!p) p = sys_hook ? sys_hook(info.dll, proc) : tt_DelayLoadFailureHook(info.dll, proc);
+    }
+    *thunk = p;
+    return p;
+}
+
+static WINAPI DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
+{
+    /* the path is copied inside a module list read section (FreeLibrary on another thread frees it),
+     * the caller's buffer is written outside it (a fault there raises an exception) */
+    WCHAR *path = NULL;
+    {
+        tt::ModListRead rd;
+        tt_module *m = h ? tt_find_module_by_addr(h) : tt_main_module;
+        if (m) {
+            size_t l = (tt_wcslen(m->win_path) + 1) * sizeof(WCHAR);
+            if ((path = (WCHAR *)malloc(l))) memcpy(path, m->win_path, l);
+        }
+    }
+    if (!path) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return 0; }
+    size_t n = tt_wcslen(path);
+    DWORD r = (DWORD)n;
+    if (!size) r = 0;
+    else if (n >= size) { memcpy(buf, path, (size - 1) * 2); buf[size - 1] = 0; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); r = size; }
+    else memcpy(buf, path, (n + 1) * 2);
+    free(path);
+    return r;
+}
+/* There is only one process; *size is in characters, without the terminator. PROCESS_NAME_NATIVE
+ * would want an NT device path, the Win32 path is returned for it too. */
+/* the image of the process a handle refers to: ours, or another Titania process (proclist.cpp) */
+static WCHAR *image_of(HANDLE process)
+{
+    extern DWORD tt_spawn_pid(HANDLE h);
+    extern WCHAR *tt_process_image_path(DWORD pid);
+    DWORD pid = process == (HANDLE)(LONG_PTR)-1 ? (DWORD)getpid() : tt_spawn_pid(process);
+    if (!pid) pid = (DWORD)getpid();
+    return tt_process_image_path(pid);
+}
+static WINAPI BOOL tt_QueryFullProcessImageNameW(HANDLE process, DWORD flags, LPWSTR buf, DWORD *size)
+{
+    (void)flags;
+    if (!process || !buf || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    WCHAR *img = image_of(process);
+    if (!img) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }   /* a host process, not a Windows one */
+    size_t n = tt_wcslen(img);
+    if (n + 1 > *size) { free(img); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    memcpy(buf, img, (n + 1) * 2);
+    free(img);
+    *size = (DWORD)n;
+    return TRUE;
+}
+WCHAR *tt_image_of_handle(HANDLE process) { return image_of(process); }
+static WINAPI BOOL tt_QueryFullProcessImageNameA(HANDLE process, DWORD flags, LPSTR buf, DWORD *size)
+{
+    (void)flags;
+    if (!process || !buf || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    WCHAR *img = image_of(process);
+    if (!img) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    char *s = tt_w2acp(img, -1);
+    free(img);
+    size_t n = strlen(s);
+    BOOL ok = n + 1 <= *size;
+    if (ok) { memcpy(buf, s, n + 1); *size = (DWORD)n; } else tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+    free(s);
+    return ok;
+}
+static WINAPI DWORD tt_GetModuleFileNameA(HMODULE h, LPSTR buf, DWORD size)
+{
+    WCHAR w[MAX_PATH * 4];
+    DWORD n = tt_GetModuleFileNameW(h, w, MAX_PATH * 4);
+    if (!n) return 0;
+    char *s = tt_w2acp(w, -1);
+    size_t l = strlen(s);
+    if (!size) { free(s); return 0; }
+    if (l >= size) { memcpy(buf, s, size - 1); buf[size - 1] = 0; free(s); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return size; }
+    memcpy(buf, s, l + 1); free(s);
+    return (DWORD)l;
+}
+static WINAPI BOOL tt_DisableThreadLibraryCalls(HMODULE h)
+{
+    tt::ModListRead rd;
+    tt_module *m = tt_find_module_by_addr(h);
+    if (m) m->no_thread_calls = true;
+    return TRUE;
+}
+
+/* RtlPcToFileHeader / RtlImageNtHeader */
+static WINAPI PVOID tt_RtlPcToFileHeader(PVOID pc, PVOID *base)
+{
+    void *b = module_base_by_addr(pc);
+    *base = b;
+    return b;
+}
+static WINAPI PVOID tt_RtlImageNtHeader(HMODULE h) { return h ? nt_headers(((uint8_t*)h)) : NULL; }
+
+/* Resource APIs: PE resources are parsed directly from the image. */
+typedef struct { DWORD Characteristics, TimeDateStamp; WORD MajorVersion, MinorVersion, NumberOfNamedEntries, NumberOfIdEntries; } RES_DIR;
+typedef struct { DWORD Name, OffsetToData; } RES_ENTRY;
+typedef struct { DWORD OffsetToData, Size, CodePage, Reserved; } RES_DATA;
+
+/* The resource tree as the image has it, every offset checked against the image (review R1: a malformed
+ * directory was read past the image end). base/size: the image; root: the root directory, lim: the bytes
+ * from it to the image end. Offsets in the tree are from the root, data entries hold RVAs. A directory,
+ * name or data entry that does not fit is treated as missing; the tree is only descended to a fixed
+ * depth, so a directory that points back at itself cannot loop. */
+namespace { struct res_ctx { uint8_t *base, *root; size_t size, lim; }; }
+static RES_DIR *res_dir(const res_ctx &c, DWORD off, int *n)
+{
+    if (off > c.lim || c.lim - off < sizeof(RES_DIR)) return NULL;
+    RES_DIR *d = (RES_DIR *)(c.root + off);
+    int k = d->NumberOfNamedEntries + d->NumberOfIdEntries;
+    if ((c.lim - off - sizeof(RES_DIR)) / sizeof(RES_ENTRY) < (size_t)k) return NULL;
+    *n = k;
+    return d;
+}
+/* a string id's counted string, NULL when it does not fit */
+static const WORD *res_name(const res_ctx &c, DWORD name)
+{
+    size_t off = name & 0x7FFFFFFF;
+    if (off > c.lim || c.lim - off < 2) return NULL;
+    const WORD *s = (const WORD *)(c.root + off);
+    return (c.lim - off - 2) / 2 < s[0] ? NULL : s;
+}
+static RES_ENTRY *res_find(const res_ctx &c, DWORD dir_off, LPCWSTR id)
+{
+    int n;
+    RES_DIR *dir = res_dir(c, dir_off, &n);
+    if (!dir) return NULL;
+    RES_ENTRY *e = (RES_ENTRY *)(dir + 1);
+    for (int i = 0; i < n; i++) {
+        if ((uintptr_t)id >> 16) {
+            if (!(e[i].Name & 0x80000000)) continue;
+            const WORD *s = res_name(c, e[i].Name);
+            size_t len = tt_wcslen(id);
+            if (!s || s[0] != len) continue;
+            bool eq = true;
+            for (size_t k = 0; k < len; k++) if (towupper(s[1 + k]) != towupper(id[k])) { eq = false; break; }
+            if (eq) return &e[i];
+        } else if (!(e[i].Name & 0x80000000) && (e[i].Name & 0xFFFF) == (uintptr_t)id) return &e[i];
+    }
+    return NULL;
+}
+/* the image base of a module or datafile handle and its size */
+static uint8_t *res_image(HMODULE h, size_t *size = nullptr)
+{
+    if ((uintptr_t)h & 3) {   /* a datafile: its size as mapped, from its record (review 116 F1: not from its header) */
+        uint8_t *b = (uint8_t *)((uintptr_t)h & ~(uintptr_t)3);
+        if (size) {
+            *size = 0;
+            pthread_mutex_lock(&datafile_lock);
+            for (datafile *d = datafiles; d; d = d->next) if (d->base == b) { *size = d->size; break; }
+            pthread_mutex_unlock(&datafile_lock);
+            if (!*size) return NULL;   /* not (or no longer) a datafile */
+        }
+        return b;
+    }
+    tt_module *m = h ? tt_find_module_by_addr(h) : tt_main_module;
+    if (!m || m->builtin) return NULL;
+    if (size) *size = m->size;
+    return m->base;
+}
+static bool res_root_at(uint8_t *base, size_t size, res_ctx *c);
+static bool res_root(HMODULE h, res_ctx *c)
+{
+    size_t size = 0;
+    uint8_t *base = res_image(h, &size);
+    return base && res_root_at(base, size, c);
+}
+/* the tree of an image of size bytes at base (tests/fuzz/pe_fuzz.cpp: any image) */
+static bool res_root_at(uint8_t *base, size_t size, res_ctx *c)
+{
+    /* a datafile may be of the other architecture (a .NET Framework assembly is PE32 in any process; the
+     * .NET runtime reads its version resource this way): its directories are where its own optional header
+     * has them. Bug: the PE32+ layout was assumed, a PE32 file's resources were looked up at a wrong RVA and
+     * the search ran off the image (System.Windows.Forms crashed the process). */
+    uint8_t *opt = (uint8_t *)&nt_headers(base)->OptionalHeader;
+    bool pe64 = *(WORD *)opt == 0x20B;
+    if (*(DWORD *)(opt + (pe64 ? 108 : 92)) <= 2) return false;   /* NumberOfRvaAndSizes */
+    IMAGE_DATA_DIRECTORY *rd = (IMAGE_DATA_DIRECTORY *)(opt + (pe64 ? 112 : 96)) + 2;
+    if (!rd->VirtualAddress || !rd->Size || !rva_in(size, rd->VirtualAddress, sizeof(RES_DIR))) return false;   /* VA 0: none (F6) */
+    *c = { base, base + rd->VirtualAddress, size, size - rd->VirtualAddress };
+    int n;
+    return res_dir(*c, 0, &n) != NULL;   /* a root whose entries run off the image: no resources */
+}
+/* Languages: a specific language matches exactly, then by primary language, then a neutral
+ * resource; otherwise ERROR_RESOURCE_LANG_NOT_FOUND. Language 0 (LANG_NEUTRAL/SUBLANG_NEUTRAL,
+ * FindResource) takes neutral, then the user's language (en-US here), any English one, then the
+ * first. */
+constexpr NTSTATUS RES_DATA_NOT_FOUND = (NTSTATUS)0xC0000089, RES_TYPE_NOT_FOUND = (NTSTATUS)0xC000008A,
+    RES_NAME_NOT_FOUND = (NTSTATUS)0xC000008B, RES_LANG_NOT_FOUND = (NTSTATUS)0xC0000204;
+/* levels as LdrFindResource(Directory)_U: 0 the root directory, 1 the type's directory, 2 the name's
+ * directory, 3 the language's data entry (dir: a directory wanted, so 3 is invalid) */
+static NTSTATUS res_locate(const res_ctx *c, LPCWSTR type, LPCWSTR name, WORD lang, ULONG level, bool dir, void **out)
+{
+    if (!c) return RES_DATA_NOT_FOUND;
+    if (level > 3 || (dir && level == 3)) return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
+    if (level == 0) { *out = c->root; return 0; }
+    int n;
+    RES_ENTRY *e = res_find(*c, 0, type);
+    if (!e || !(e->OffsetToData & 0x80000000) || !res_dir(*c, e->OffsetToData & 0x7FFFFFFF, &n)) return RES_TYPE_NOT_FOUND;
+    if (level == 1) { *out = c->root + (e->OffsetToData & 0x7FFFFFFF); return 0; }
+    e = res_find(*c, e->OffsetToData & 0x7FFFFFFF, name);
+    RES_DIR *ld = e && (e->OffsetToData & 0x80000000) ? res_dir(*c, e->OffsetToData & 0x7FFFFFFF, &n) : NULL;
+    if (!ld) return RES_NAME_NOT_FOUND;
+    if (level == 2) { *out = ld; return 0; }
+    RES_ENTRY *le = (RES_ENTRY *)(ld + 1);
+    if (!n) return RES_LANG_NOT_FOUND;
+    auto find_lang = [&](auto pred) -> RES_ENTRY * { for (int i = 0; i < n; i++) if (!(le[i].Name & 0x80000000) && pred((WORD)le[i].Name)) return &le[i]; return nullptr; };
+    RES_ENTRY *hit = nullptr;
+    if (lang && (lang & 0x3FF) != 0 /* a specific language */) {
+        hit = find_lang([&](WORD l) { return l == lang; });
+        if (!hit) hit = find_lang([&](WORD l) { return (l & 0x3FF) == (lang & 0x3FF); });
+        if (!hit) hit = find_lang([](WORD l) { return (l & 0x3FF) == 0; });
+        if (!hit) return RES_LANG_NOT_FOUND;
+    } else {
+        hit = find_lang([&](WORD l) { return l == lang; });
+        if (!hit) hit = find_lang([](WORD l) { return (l & 0x3FF) == 0; });
+        if (!hit) hit = find_lang([](WORD l) { return l == 0x409; });
+        if (!hit) hit = find_lang([](WORD l) { return (l & 0x3FF) == 9; });
+        if (!hit) hit = &le[0];
+    }
+    if (hit->OffsetToData & 0x80000000) return RES_DATA_NOT_FOUND;   /* a directory where data belongs */
+    /* the data entry, and the data it names, inside the image */
+    if (hit->OffsetToData > c->lim || c->lim - hit->OffsetToData < sizeof(RES_DATA)) return RES_DATA_NOT_FOUND;
+    const RES_DATA *d = (const RES_DATA *)(c->root + hit->OffsetToData);
+    if (!rva_in(c->size, d->OffsetToData, d->Size)) return RES_DATA_NOT_FOUND;
+    *out = c->root + hit->OffsetToData;
+    return 0;
+}
+/* the program's manifest (RT_MANIFEST, CREATEPROCESS_MANIFEST_RESOURCE_ID) for codepage.cpp, or NULL */
+const char *tt_main_manifest(size_t *len)
+{
+    void *r = NULL;
+    res_ctx c;
+    if (!res_root(NULL, &c) || res_locate(&c, (LPCWSTR)(uintptr_t)24, (LPCWSTR)(uintptr_t)1, 0, 3, false, &r)) return NULL;
+    const RES_DATA *d = (const RES_DATA *)r;
+    *len = d->Size;
+    return (const char *)c.base + d->OffsetToData;
+}
+static WINAPI HANDLE tt_FindResourceExW(HMODULE h, LPCWSTR type, LPCWSTR name, WORD lang)
+{
+    void *r = NULL;
+    res_ctx c;
+    bool have = res_root(h, &c);
+    switch (res_locate(have ? &c : NULL, type, name, lang, 3, false, &r)) {
+    case 0: return r;
+    case RES_NAME_NOT_FOUND: tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */); return NULL;
+    case RES_LANG_NOT_FOUND: tt_set_last_error(1815 /* ERROR_RESOURCE_LANG_NOT_FOUND */); return NULL;
+    case RES_DATA_NOT_FOUND: if (have) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return NULL; } [[fallthrough]];
+    default: tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */); return NULL;
+    }
+}
+/* LDR_RESOURCE_INFO { Type, Name, Language } (ULONG_PTR, ULONG_PTR, ULONG). A NULL module has no
+ * resources here (Wine: STATUS_RESOURCE_DATA_NOT_FOUND). */
+struct LDR_RESOURCE_INFO_ { ULONG_PTR Type, Name; ULONG Language; };
+static NTSTATUS ldr_find(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level, bool dir, void **out)
+{
+    if (!out) return (NTSTATUS)0xC0000005;
+    if (!h) return RES_DATA_NOT_FOUND;
+    if (level && !info) return (NTSTATUS)0xC0000005;
+    res_ctx c;
+    return res_locate(res_root(h, &c) ? &c : NULL, level ? (LPCWSTR)info->Type : NULL, level > 1 ? (LPCWSTR)info->Name : NULL,
+                      level > 2 ? (WORD)info->Language : 0, level, dir, out);
+}
+static WINAPI NTSTATUS tt_LdrFindResource_U(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level, void **entry) { return ldr_find(h, info, level, false, entry); }
+static WINAPI NTSTATUS tt_LdrFindResourceDirectory_U(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level, void **dir) { return ldr_find(h, info, level, true, dir); }
+static WINAPI NTSTATUS tt_LdrAccessResource(HMODULE h, const RES_DATA *entry, void **ptr, ULONG *size)
+{
+    if (!entry) return (NTSTATUS)0xC0000005;
+    uint8_t *base = h ? res_image(h) : NULL;
+    if (!base) return RES_DATA_NOT_FOUND;
+    if (ptr) *ptr = base + entry->OffsetToData;
+    if (size) *size = entry->Size;
+    return 0;
+}
+static WINAPI HANDLE tt_FindResourceW(HMODULE h, LPCWSTR name, LPCWSTR type) { return tt_FindResourceExW(h, type, name, 0); }
+static WINAPI HANDLE tt_FindResourceA(HMODULE h, LPCSTR name, LPCSTR type)
+{
+    WCHAR *wn = ((uintptr_t)name >> 16) ? tt_acp2w(name, -1) : (WCHAR *)name, *wt = ((uintptr_t)type >> 16) ? tt_acp2w(type, -1) : (WCHAR *)type;
+    HANDLE r = tt_FindResourceExW(h, wt, wn, 0);
+    if ((uintptr_t)name >> 16) free(wn);
+    if ((uintptr_t)type >> 16) free(wt);
+    return r;
+}
+static WINAPI HANDLE tt_LoadResource(HMODULE h, HANDLE res)
+{
+    size_t size = 0;
+    uint8_t *base = res_image(h, &size);
+    if (!res || !base) return NULL;
+    const RES_DATA *d = (const RES_DATA *)res;
+    if (!rva_in(size, d->OffsetToData, d->Size)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return NULL; }
+    return base + d->OffsetToData;
+}
+
+/* EnumResourceTypes/Names/Languages: string ids are passed as NUL-terminated copies, as on Windows */
+typedef BOOL (WINAPI *enum_types_w)(HMODULE, LPWSTR, LONG_PTR);
+typedef BOOL (WINAPI *enum_names_w)(HMODULE, LPCWSTR, LPWSTR, LONG_PTR);
+typedef BOOL (WINAPI *enum_langs_w)(HMODULE, LPCWSTR, LPCWSTR, WORD, LONG_PTR);
+/* NULL for a string id that does not fit inside the image (the entry is skipped) */
+static WCHAR *res_id(const res_ctx &c, const RES_ENTRY *e, WCHAR *buf, size_t n)
+{
+    if (!(e->Name & 0x80000000)) return (WCHAR *)(uintptr_t)(e->Name & 0xFFFF);
+    const WORD *s = res_name(c, e->Name);
+    if (!s) return NULL;
+    size_t len = s[0] < n - 1 ? s[0] : n - 1;
+    memcpy(buf, s + 1, len * 2); buf[len] = 0;
+    return buf;
+}
+static WINAPI BOOL tt_EnumResourceTypesW(HMODULE h, enum_types_w fn, LONG_PTR p)
+{
+    res_ctx c;
+    int n = 0;
+    if (!res_root(h, &c) || !fn) { tt_set_last_error(1813); return FALSE; }
+    RES_DIR *d = res_dir(c, 0, &n); RES_ENTRY *e = (RES_ENTRY *)(d + 1);   /* res_root checked it */
+    for (int i = 0; i < n; i++) {
+        WCHAR b[256], *id = res_id(c, &e[i], b, 256);
+        if (id && !fn(h, id, p)) break;
+    }
+    return TRUE;
+}
+static WINAPI BOOL tt_EnumResourceNamesW(HMODULE h, LPCWSTR type, enum_names_w fn, LONG_PTR p)
+{
+    res_ctx c;
+    int n;
+    if (!res_root(h, &c) || !fn) { tt_set_last_error(1813); return FALSE; }
+    RES_ENTRY *t = res_find(c, 0, type);
+    RES_DIR *d = t && (t->OffsetToData & 0x80000000) ? res_dir(c, t->OffsetToData & 0x7FFFFFFF, &n) : NULL;
+    if (!d) { tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */); return FALSE; }
+    RES_ENTRY *e = (RES_ENTRY *)(d + 1);
+    for (int i = 0; i < n; i++) {
+        WCHAR b[256], *id = res_id(c, &e[i], b, 256);
+        if (id && !fn(h, type, id, p)) break;
+    }
+    return TRUE;
+}
+static WINAPI BOOL tt_EnumResourceLanguagesW(HMODULE h, LPCWSTR type, LPCWSTR name, enum_langs_w fn, LONG_PTR p)
+{
+    res_ctx c;
+    int n;
+    if (!res_root(h, &c) || !fn) { tt_set_last_error(1813); return FALSE; }
+    RES_ENTRY *t = res_find(c, 0, type);
+    if (!t || !(t->OffsetToData & 0x80000000) || !res_dir(c, t->OffsetToData & 0x7FFFFFFF, &n)) { tt_set_last_error(1813); return FALSE; }
+    RES_ENTRY *ne = res_find(c, t->OffsetToData & 0x7FFFFFFF, name);
+    RES_DIR *d = ne && (ne->OffsetToData & 0x80000000) ? res_dir(c, ne->OffsetToData & 0x7FFFFFFF, &n) : NULL;
+    if (!d) { tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */); return FALSE; }
+    RES_ENTRY *e = (RES_ENTRY *)(d + 1);
+    for (int i = 0; i < n; i++) if (!fn(h, type, name, (WORD)(e[i].Name & 0xFFFF), p)) break;
+    return TRUE;
+}
+/* the ANSI variants pass UTF-8 strings */
+namespace { struct enum_a_ctx { void *fn; LONG_PTR p; }; }
+static char *res_id_a(LPCWSTR id) { return (uintptr_t)id >> 16 ? tt_w2acp(id, -1) : (char *)id; }
+static void res_id_a_free(LPCWSTR id, char *s) { if ((uintptr_t)id >> 16) free(s); }
+static WINAPI BOOL types_a_thunk(HMODULE h, LPWSTR t, LONG_PTR p)
+{ enum_a_ctx *c = (enum_a_ctx *)p; char *a = res_id_a(t); BOOL r = ((BOOL (WINAPI *)(HMODULE, LPSTR, LONG_PTR))c->fn)(h, a, c->p); res_id_a_free(t, a); return r; }
+static WINAPI BOOL names_a_thunk(HMODULE h, LPCWSTR t, LPWSTR n, LONG_PTR p)
+{ enum_a_ctx *c = (enum_a_ctx *)p; char *ta = res_id_a(t), *na = res_id_a(n); BOOL r = ((BOOL (WINAPI *)(HMODULE, LPCSTR, LPSTR, LONG_PTR))c->fn)(h, ta, na, c->p); res_id_a_free(t, ta); res_id_a_free(n, na); return r; }
+static WCHAR *res_id_w(LPCSTR id) { return (uintptr_t)id >> 16 ? tt_acp2w(id, -1) : (WCHAR *)id; }
+static void res_id_w_free(LPCSTR id, WCHAR *s) { if ((uintptr_t)id >> 16) free(s); }
+static WINAPI BOOL tt_EnumResourceTypesA(HMODULE h, void *fn, LONG_PTR p) { enum_a_ctx c = { fn, p }; return tt_EnumResourceTypesW(h, types_a_thunk, (LONG_PTR)&c); }
+static WINAPI BOOL tt_EnumResourceNamesA(HMODULE h, LPCSTR type, void *fn, LONG_PTR p)
+{ enum_a_ctx c = { fn, p }; WCHAR *t = res_id_w(type); BOOL r = tt_EnumResourceNamesW(h, t, names_a_thunk, (LONG_PTR)&c); res_id_w_free(type, t); return r; }
+/* the Ex variants: flags RESOURCE_ENUM_LN (1) / RESOURCE_ENUM_MUI (2) / RESOURCE_ENUM_VALIDATE (8),
+ * a language filter (0 = every language); builtin modules have no MUI satellites, so a MUI-only
+ * enumeration finds nothing */
+static bool res_enum_ln(DWORD flags) { return !flags || (flags & 1); }
+static WINAPI BOOL tt_EnumResourceLanguagesExW(HMODULE h, LPCWSTR type, LPCWSTR name, enum_langs_w fn, LONG_PTR p, DWORD flags, WORD lang)
+{
+    if (flags & ~0xBu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!res_enum_ln(flags)) return TRUE;
+    if (!lang) return tt_EnumResourceLanguagesW(h, type, name, fn, p);
+    struct C { enum_langs_w fn; LONG_PTR p; WORD lang; } c = { fn, p, lang };
+    return tt_EnumResourceLanguagesW(h, type, name, fn ? (enum_langs_w)[](HMODULE m, LPCWSTR t, LPCWSTR n, WORD l, LONG_PTR x) WINAPI -> BOOL {
+        C *c = (C *)x; return l == c->lang ? c->fn(m, t, n, l, c->p) : TRUE; } : nullptr, (LONG_PTR)&c);
+}
+static WINAPI BOOL langs_a_thunk(HMODULE h, LPCWSTR t, LPCWSTR n, WORD l, LONG_PTR p)
+{
+    enum_a_ctx *c = (enum_a_ctx *)p; char *ta = res_id_a(t), *na = res_id_a(n);
+    BOOL r = ((BOOL (WINAPI *)(HMODULE, LPCSTR, LPCSTR, WORD, LONG_PTR))c->fn)(h, ta, na, l, c->p);
+    res_id_a_free(t, ta); res_id_a_free(n, na); return r;
+}
+static WINAPI BOOL tt_EnumResourceLanguagesExA(HMODULE h, LPCSTR type, LPCSTR name, void *fn, LONG_PTR p, DWORD flags, WORD lang)
+{
+    enum_a_ctx c = { fn, p }; WCHAR *t = res_id_w(type), *n = res_id_w(name);
+    BOOL r = tt_EnumResourceLanguagesExW(h, t, n, fn ? langs_a_thunk : nullptr, (LONG_PTR)&c, flags, lang);
+    DWORD e = tt_get_last_error();
+    res_id_w_free(type, t); res_id_w_free(name, n);
+    tt_set_last_error(e);
+    return r;
+}
+static WINAPI BOOL tt_EnumResourceLanguagesA(HMODULE h, LPCSTR type, LPCSTR name, void *fn, LONG_PTR p)
+{ return tt_EnumResourceLanguagesExA(h, type, name, fn, p, 0, 0); }
+static WINAPI PVOID tt_LockResource(HANDLE h) { return h; }
+static WINAPI DWORD tt_SizeofResource(HMODULE h, HANDLE res) { (void)h; return res ? ((RES_DATA *)res)->Size : 0; }
+static WINAPI BOOL tt_FreeResource(HANDLE h) { (void)h; return FALSE; }
+
+TT_EXPORTS("kernel32", loader, TT_X(LoadLibraryA), TT_X(LoadLibraryW), TT_X(LoadLibraryExA), TT_X(LoadLibraryExW), TT_X(FreeLibrary),
+    TT_X(ResolveDelayLoadedAPI), TT_X(DelayLoadFailureHook), TT_X(GetModuleHandleA), TT_X(GetModuleHandleW), TT_X(GetModuleHandleExA),
+    TT_X(GetModuleHandleExW), TT_X(GetProcAddress), TT_X(GetModuleFileNameA), TT_X(GetModuleFileNameW), TT_X(QueryFullProcessImageNameA),
+    TT_X(QueryFullProcessImageNameW), TT_X(DisableThreadLibraryCalls), TT_X(RtlPcToFileHeader), TT_X(RtlImageNtHeader), TT_X(FindResourceA),
+    TT_X(FindResourceW), TT_X(FindResourceExW), TT_X(LoadResource), TT_X(LockResource), TT_X(EnumResourceTypesW), TT_X(EnumResourceTypesA),
+    TT_X(EnumResourceNamesW), TT_X(EnumResourceNamesA), TT_X(EnumResourceLanguagesW), TT_X(EnumResourceLanguagesA), TT_X(EnumResourceLanguagesExW),
+    TT_X(EnumResourceLanguagesExA), TT_X(SizeofResource), TT_X(FreeResource))
+TT_EXPORTS("ntdll", loader_ntdll, TT_X(LdrUnloadDll), TT_X(LdrFindResource_U), TT_X(LdrFindResourceDirectory_U), TT_X(LdrAccessResource),
+    TT_X(LdrRegisterDllNotification), TT_X(LdrUnregisterDllNotification), { "LdrResolveDelayLoadedAPI", (void *)tt_ResolveDelayLoadedAPI })

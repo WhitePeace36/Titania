@@ -308,7 +308,7 @@ with letterboxing:
 their design docs. The core:
 
 ```
-src/loader.cpp    PE loader, builtin registry (incl. "#N" ordinals), unimplemented-import stubs
+src/loader*.cpp   PE loader, builtin registry (incl. "#N" ordinals), unimplemented-import stubs
 src/process*.cpp  TEB/PEB, threads, environment, command line, paths, entry point
 src/sync.cpp      handles, kernel objects, waits, futex-based user-mode primitives
 src/kernel32*.cpp memory, heap, time, system info, NLS, console

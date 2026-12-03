@@ -1,0 +1,139 @@
+/* loader_internal.h: declarations shared by the loader.cpp group (loader, loader_builtin, loader_image,
+ * loader_api; see loader.cpp) */
+#pragma once
+
+#include "titania.h"
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <linux/futex.h>
+#include <limits.h>
+#include <string>
+#include <vector>
+#include <unordered_map>
+#include <algorithm>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <strings.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <wctype.h>
+
+#pragma pack(push, 1)
+typedef struct { WORD e_magic; WORD pad[29]; LONG e_lfanew; } IMAGE_DOS_HEADER;
+typedef struct { WORD Machine, NumberOfSections; DWORD TimeDateStamp, PointerToSymbolTable, NumberOfSymbols; WORD SizeOfOptionalHeader, Characteristics; } IMAGE_FILE_HEADER;
+typedef struct { DWORD VirtualAddress, Size; } IMAGE_DATA_DIRECTORY;
+/* the headers of this runtime's architecture: PE32+ on x64, PE32 in the 32-bit runtime */
+#ifdef __x86_64__
+typedef ULONGLONG PE_ULONG_PTR;
+#define PE_MACHINE 0x8664
+#define PE_MAGIC   0x20B
+typedef struct {
+    WORD Magic; BYTE MajorLinkerVersion, MinorLinkerVersion;
+    DWORD SizeOfCode, SizeOfInitializedData, SizeOfUninitializedData, AddressOfEntryPoint, BaseOfCode;
+    ULONGLONG ImageBase; DWORD SectionAlignment, FileAlignment;
+    WORD MajorOperatingSystemVersion, MinorOperatingSystemVersion, MajorImageVersion, MinorImageVersion, MajorSubsystemVersion, MinorSubsystemVersion;
+    DWORD Win32VersionValue, SizeOfImage, SizeOfHeaders, CheckSum; WORD Subsystem, DllCharacteristics;
+    ULONGLONG SizeOfStackReserve, SizeOfStackCommit, SizeOfHeapReserve, SizeOfHeapCommit;
+    DWORD LoaderFlags, NumberOfRvaAndSizes; IMAGE_DATA_DIRECTORY DataDirectory[16];
+} IMAGE_OPTIONAL_HEADER_N;
+#else
+typedef DWORD PE_ULONG_PTR;
+#define PE_MACHINE 0x14C
+#define PE_MAGIC   0x10B
+typedef struct {
+    WORD Magic; BYTE MajorLinkerVersion, MinorLinkerVersion;
+    DWORD SizeOfCode, SizeOfInitializedData, SizeOfUninitializedData, AddressOfEntryPoint, BaseOfCode, BaseOfData;
+    DWORD ImageBase; DWORD SectionAlignment, FileAlignment;
+    WORD MajorOperatingSystemVersion, MinorOperatingSystemVersion, MajorImageVersion, MinorImageVersion, MajorSubsystemVersion, MinorSubsystemVersion;
+    DWORD Win32VersionValue, SizeOfImage, SizeOfHeaders, CheckSum; WORD Subsystem, DllCharacteristics;
+    DWORD SizeOfStackReserve, SizeOfStackCommit, SizeOfHeapReserve, SizeOfHeapCommit;
+    DWORD LoaderFlags, NumberOfRvaAndSizes; IMAGE_DATA_DIRECTORY DataDirectory[16];
+} IMAGE_OPTIONAL_HEADER_N;
+#endif
+typedef struct { DWORD Signature; IMAGE_FILE_HEADER FileHeader; IMAGE_OPTIONAL_HEADER_N OptionalHeader; } IMAGE_NT_HEADERS_N;
+typedef struct { BYTE Name[8]; DWORD VirtualSize, VirtualAddress, SizeOfRawData, PointerToRawData, PointerToRelocations, PointerToLinenumbers; WORD NumberOfRelocations, NumberOfLinenumbers; DWORD Characteristics; } IMAGE_SECTION_HEADER;
+typedef struct { DWORD OriginalFirstThunk, TimeDateStamp, ForwarderChain, Name, FirstThunk; } IMAGE_IMPORT_DESCRIPTOR;
+typedef struct { DWORD Characteristics, TimeDateStamp; WORD MajorVersion, MinorVersion; DWORD Name, Base, NumberOfFunctions, NumberOfNames, AddressOfFunctions, AddressOfNames, AddressOfNameOrdinals; } IMAGE_EXPORT_DIRECTORY;
+typedef struct { PE_ULONG_PTR StartAddressOfRawData, EndAddressOfRawData, AddressOfIndex, AddressOfCallBacks; DWORD SizeOfZeroFill, Characteristics; } IMAGE_TLS_DIRECTORY_N;
+#pragma pack(pop)
+
+#define DIR_EXPORT 0
+#define DIR_IMPORT 1
+#define DIR_EXCEPTION 3
+#define DIR_BASERELOC 5
+#define DIR_TLS 9
+#define SCN_MEM_EXECUTE 0x20000000
+#define SCN_MEM_READ    0x40000000
+#define SCN_MEM_WRITE   0x80000000
+#define DLL_PROCESS_DETACH 0
+#define DLL_PROCESS_ATTACH 1
+#define DLL_THREAD_ATTACH  2
+#define DLL_THREAD_DETACH  3
+
+typedef BOOL (WINAPI *dllmain_t)(HINSTANCE, DWORD, LPVOID);
+typedef void (WINAPI *tls_cb_t)(PVOID, DWORD, PVOID);
+
+extern bool tt_builtin_stub_file(const char *unix_path);   /* src/builtin_programs.cpp */
+static inline IMAGE_NT_HEADERS_N *nt_headers(uint8_t *base) { return ((IMAGE_NT_HEADERS_N*)(void *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew)); }
+static inline void *rva(tt_module *m, DWORD r) { return m->base + r; }
+/* data directory i of a mapped image, or an empty one: Windows (RtlImageDirectoryEntryToData) treats a VirtualAddress
+ * of 0 and an index past NumberOfRvaAndSizes as no directory. Bug (review 116 F6): the directories were read whatever
+ * NumberOfRvaAndSizes said, and one with a Size but VA 0 was followed into the DOS header. */
+static inline const IMAGE_DATA_DIRECTORY *pe_dir(uint8_t *base, unsigned i)
+{
+    static const IMAGE_DATA_DIRECTORY none = {};
+    const IMAGE_OPTIONAL_HEADER_N *oh = &nt_headers(base)->OptionalHeader;
+    return i < oh->NumberOfRvaAndSizes && i < 16 && oh->DataDirectory[i].VirtualAddress ? &oh->DataDirectory[i] : &none;
+}
+/* What the image's own headers point at is checked before it is followed (review R1: a malformed image
+ * wrote outside its mapping or read past it): [r, r + len) inside an image of size bytes, overflow-safe on
+ * 32-bit too, and a NUL-terminated string at r. Once per directory where the format allows it. */
+static inline bool rva_in(size_t size, uint64_t r, uint64_t len) { return r <= size && len <= size - r; }
+static inline bool rva_str(const uint8_t *base, size_t size, uint64_t r) { return r < size && memchr(base + r, 0, size - (size_t)r); }
+
+/* declared inside functions that are tt_loader::name now (a block-scope extern there would name tt_loader::x) */
+extern bool tt_mscoree_present(void);
+extern bool tt_amd_gpu_installed(void);
+extern bool tt_gameinput_present(void);
+extern void tt_share_image_add(const void *key, const char *path);
+
+namespace tt_loader {
+/* defined in one file of the loader.cpp group and used by the others */
+bool apiset_newer_than_reported(const char *lname);
+void base_name_lower(const char *in, char *out, size_t outsz, bool strip_ext);
+const char *builtin_group(const char *lname /* lowercase, no .dll */, bool present = true);
+BOOL call_dllmain(tt_module *m, DWORD reason, void *reserved);
+void call_tls_callbacks(tt_module *m, DWORD reason);
+char dll_override(const char *lname);
+bool export_dir_ok(const uint8_t *base, size_t size, const IMAGE_DATA_DIRECTORY *dd);
+extern tt_export_table *export_tables;
+extern unsigned fwd_loads;
+bool hidden_export(const char *n);
+const char *import_dll_name(tt_module *m, const char *dll);
+bool in_system_dir(const char *unix_path);
+bool is_builtin_only(const char *lname);
+extern __thread const char *load_dir;
+void loader_mirror_enter(void);
+void loader_mirror_leave(void);
+extern __thread DWORD load_flags;
+bool lsteamclient_enabled(void);
+void *make_stub(const char *dll, const char *func);
+tt_module *map_pe(const char *path, DWORD *err);
+void modlist_synchronize(void);
+void *module_base_by_addr(const void *addr);
+void *module_base_by_name(const char *name);
+tt_module *module_by_file(const char *real);
+void module_unlink(tt_module *m);
+void notify_dll(tt_module *m, ULONG reason);
+void protect_sections(tt_module *m);
+bool resolve_imports(tt_module *m, DWORD *err = nullptr);
+bool search_dll(const char *name, char *out, size_t outsz, bool system = false);
+bool steam_redirect(tt_module *m, const char *path);
+bool tls_dir_ok(const uint8_t *base, size_t size, const IMAGE_DATA_DIRECTORY *td);
+extern tt_module *tls_modules[64];
+void tls_register(tt_module *m);
+} // namespace tt_loader
+using namespace tt_loader;
