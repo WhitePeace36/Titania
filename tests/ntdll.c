@@ -1835,6 +1835,8 @@ int main(int argc, char **argv)
     CHECK(st2err && st2err(0) == 0 && st2err((NTSTATUS)0xC0000022) == ERROR_ACCESS_DENIED && st2err((NTSTATUS)0xC0000034) == ERROR_FILE_NOT_FOUND &&
           st2err((NTSTATUS)0x80000005) == ERROR_MORE_DATA && st2err((NTSTATUS)0xC0070020) == ERROR_SHARING_VIOLATION &&
           st2err((NTSTATUS)0xC0DEC0DE) == ERROR_MR_MID_NOT_FOUND);
+    /* bug: STATUS_DEVICE_NOT_CONNECTED (an XUSB wait ended by an unplug) had no mapping (317) */
+    CHECK(st2err && st2err((NTSTATUS)0xC000009D) == ERROR_DEVICE_NOT_CONNECTED);
 
     /* ---- small Rtl/Ldr/Dbg helpers ---- */
     {
