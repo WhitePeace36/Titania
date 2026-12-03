@@ -4,10 +4,13 @@
  * (TITANIA_TEST_HOOKS=1), which feeds the same path as the wl_data_device listener. */
 #define COBJMACROS
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <windows.h>
 #include <ole2.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <shlguid.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -22,6 +25,7 @@ typedef struct {
     WCHAR text[64]; WCHAR file[MAX_PATH]; int nfiles;
     HRESULT qi_dib, qi_gdi;
     int nformats;
+    char html[128], rtf[64]; DWORD pde;   /* HTML Format's fragment, Rich Text Format, Preferred DropEffect */
 } target;
 static HRESULT WINAPI t_qi(IDropTarget *This, REFIID iid, void **out)
 {
@@ -43,6 +47,17 @@ static void read_data(target *t, IDataObject *d)
         DragQueryFileW((HDROP)m.hGlobal, 0, t->file, MAX_PATH);
         ReleaseStgMedium(&m);
     }
+    f.cfFormat = (CLIPFORMAT)RegisterClipboardFormatW(L"HTML Format"); t->html[0] = 0;
+    if (IDataObject_GetData(d, &f, &m) == S_OK) {   /* the fragment by the header's offsets */
+        const char *h = (const char *)GlobalLock(m.hGlobal), *a = strstr(h, "StartFragment:"), *e = strstr(h, "EndFragment:");
+        long fa = a ? atol(a + 14) : 0, fe = e ? atol(e + 12) : 0;
+        if (fa > 0 && fe > fa && fe - fa < (long)sizeof t->html && fe <= (long)strlen(h)) { memcpy(t->html, h + fa, (size_t)(fe - fa)); t->html[fe - fa] = 0; }
+        GlobalUnlock(m.hGlobal); ReleaseStgMedium(&m);
+    }
+    f.cfFormat = (CLIPFORMAT)RegisterClipboardFormatW(L"Rich Text Format"); t->rtf[0] = 0;
+    if (IDataObject_GetData(d, &f, &m) == S_OK) { lstrcpynA(t->rtf, (char *)GlobalLock(m.hGlobal), sizeof t->rtf); GlobalUnlock(m.hGlobal); ReleaseStgMedium(&m); }
+    f.cfFormat = (CLIPFORMAT)RegisterClipboardFormatW(L"Preferred DropEffect"); t->pde = 0;
+    if (IDataObject_GetData(d, &f, &m) == S_OK) { t->pde = *(DWORD *)GlobalLock(m.hGlobal); GlobalUnlock(m.hGlobal); ReleaseStgMedium(&m); }
     f.cfFormat = CF_DIB; t->qi_dib = IDataObject_QueryGetData(d, &f);
     f.cfFormat = CF_UNICODETEXT; f.tymed = TYMED_GDI; t->qi_gdi = IDataObject_QueryGetData(d, &f);
     IEnumFORMATETC *en = NULL;
@@ -126,6 +141,79 @@ static HRESULT WINAPI d_unadv(IDataObject *This, DWORD c) { (void)This; (void)c;
 static HRESULT WINAPI d_enumadv(IDataObject *This, IEnumSTATDATA **out) { (void)This; *out = NULL; return OLE_E_ADVISENOTSUPPORTED; }
 static IDataObjectVtbl data_vtbl = { d_qi, d_addref, d_release, d_get, d_gethere, d_query, d_canon, d_set, d_enum, d_adv, d_unadv, d_enumadv };
 
+/* a source as applications write it: drop when the button is up; releases the injected press on its third call */
+typedef BOOL (WINAPI *wltp_t)(HWND, int, int, UINT, BOOL, UINT);
+typedef struct { IDropSource iface; LONG refs; int calls; HWND w; wltp_t wltp; } rsource;
+static HRESULT WINAPI r_query(IDropSource *This, BOOL escape, DWORD keys)
+{
+    rsource *s = (rsource *)This;
+    if (++s->calls == 3) s->wltp(s->w, 50, 50, 0x110 /* BTN_LEFT */, FALSE, 4243);
+    if (escape || s->calls > 300) return DRAGDROP_S_CANCEL;   /* about 6 s: the drag never ended */
+    return keys & MK_LBUTTON ? S_OK : DRAGDROP_S_DROP;
+}
+static IDropSourceVtbl rsource_vtbl = { s_qi, s_addref, s_release, r_query, s_feedback };
+
+/* CLSID_DragDropHelper: the drag image (IDragSourceHelper), the target side (IDropTargetHelper) */
+static HBITMAP make_bitmap(int w, int h)
+{
+    BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), w, -h, 1, 32, BI_RGB } };
+    void *bits = NULL;
+    HBITMAP b = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (bits) for (int i = 0; i < w * h; i++) ((DWORD *)bits)[i] = i % 2 ? 0x00FF00FF /* the colour key */ : 0x000000FF;
+    return b;
+}
+static UINT shell_drag_msg;
+static LRESULT CALLBACK image_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == shell_drag_msg && m) {   /* DI_GETDRAGIMAGE: the window draws its drag image */
+        SHDRAGIMAGE *img = (SHDRAGIMAGE *)l;
+        img->sizeDragImage.cx = 4; img->sizeDragImage.cy = 2; img->ptOffset.x = 1; img->ptOffset.y = 1;
+        img->hbmpDragImage = make_bitmap(4, 2); img->crColorKey = CLR_NONE;
+        return TRUE;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static void test_drag_helper(IDataObject *d)
+{
+    IDragSourceHelper *sh = NULL;
+    IDropTargetHelper *th = NULL;
+    CHECK(CoCreateInstance(&CLSID_DragDropHelper, NULL, CLSCTX_INPROC_SERVER, &IID_IDragSourceHelper, (void **)&sh) == S_OK && sh);
+    if (!sh) return;
+    CHECK(IDragSourceHelper_QueryInterface(sh, &IID_IDropTargetHelper, (void **)&th) == S_OK && th);
+    if (th) {   /* the compositor draws the image over the target: nothing to do, but the calls succeed */
+        POINT pt = { 1, 1 };
+        CHECK(IDropTargetHelper_DragEnter(th, NULL, d, &pt, DROPEFFECT_COPY) == S_OK);
+        CHECK(IDropTargetHelper_DragOver(th, &pt, DROPEFFECT_COPY) == S_OK);
+        CHECK(IDropTargetHelper_DragOver(th, NULL, DROPEFFECT_COPY) == E_INVALIDARG);
+        CHECK(IDropTargetHelper_Show(th, FALSE) == S_OK && IDropTargetHelper_DragLeave(th) == S_OK);
+        CHECK(IDropTargetHelper_Drop(th, d, &pt, DROPEFFECT_COPY) == S_OK);
+        IUnknown *u = NULL;   /* the tear-off answers for the object */
+        CHECK(IDropTargetHelper_QueryInterface(th, &IID_IDragSourceHelper, (void **)&u) == S_OK && u == (IUnknown *)sh);
+        if (u) IUnknown_Release(u);
+        IDropTargetHelper_Release(th);
+    }
+    SHDRAGIMAGE img = { { 16, 8 }, { 3, 2 }, NULL, RGB(255, 0, 255) };
+    CHECK(IDragSourceHelper_InitializeFromBitmap(sh, NULL, d) == E_INVALIDARG);
+    CHECK(IDragSourceHelper_InitializeFromBitmap(sh, &img, NULL) == E_INVALIDARG);
+    CHECK(FAILED(IDragSourceHelper_InitializeFromBitmap(sh, &img, d)));   /* no bitmap */
+    img.hbmpDragImage = make_bitmap(16, 8);
+    CHECK(IDragSourceHelper_InitializeFromBitmap(sh, &img, d) == S_OK);
+    CHECK(GetObjectType(img.hbmpDragImage) == 0);   /* the helper owns (deleted) the bitmap */
+    /* from a window: DI_GETDRAGIMAGE; a window that does not answer fails */
+    shell_drag_msg = RegisterWindowMessageW(L"ShellGetDragImage");
+    CHECK(shell_drag_msg != 0);
+    WNDCLASSW wc = { 0 }; wc.lpfnWndProc = image_proc; wc.lpszClassName = L"DragImage";
+    RegisterClassW(&wc);
+    HWND iw = CreateWindowExW(0, L"DragImage", L"", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    HWND plain = CreateWindowExW(0, L"DragTest", L"", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    POINT pt = { 1, 1 };
+    CHECK(FAILED(IDragSourceHelper_InitializeFromWindow(sh, plain, &pt, d)));
+    CHECK(IDragSourceHelper_InitializeFromWindow(sh, iw, &pt, NULL) == E_INVALIDARG);
+    CHECK(IDragSourceHelper_InitializeFromWindow(sh, iw, &pt, d) == S_OK);   /* replaces the 16x8 image */
+    DestroyWindow(iw); DestroyWindow(plain);
+    IDragSourceHelper_Release(sh);
+}
+
 static void pump(void) { MSG m; for (int i = 0; i < 5; i++) { while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m); Sleep(5); } }
 typedef LONG (WINAPI *inject_t)(int, HWND, int, int, const char *, DWORD, char *);
 
@@ -153,6 +241,7 @@ int main(void)
 
     /* DoDragDrop: arguments */
     dataobj d = { { &data_vtbl }, 1 };
+    test_drag_helper(&d.iface);   /* without a compositor's drag the image is dropped with the next DoDragDrop */
     source s; memset(&s, 0, sizeof s); s.iface.lpVtbl = &source_vtbl; s.refs = 1;
     DWORD eff = 0xdead;
     CHECK(DoDragDrop(NULL, &s.iface, DROPEFFECT_COPY, &eff) == E_INVALIDARG);
@@ -217,10 +306,41 @@ int main(void)
         inject(3, top, 175, 25, NULL, 0, NULL);
         pump();
         CHECK(t.enters == 1 && t.drops == 0 && t.leaves == 1 && inject(5, top, 0, 0, NULL, 0, NULL) == 0);
+        /* text/html, text/rtf and a cut from a file manager (gnome-copied-files without text/uri-list) */
+        static const char items2[] = "text/html\0<i>x</i>\0x-special/gnome-copied-files\0cut\nfile:///tmp/titania-dnd-b.txt\0text/rtf\0{\\rtf1 d}\0";
+        target_init(&t, DROPEFFECT_MOVE); t.refs = 2;
+        CHECK(inject(0, top, 175, 25, items2, DROPEFFECT_COPY | DROPEFFECT_MOVE, NULL) == 1);
+        pump();
+        CHECK(t.enters == 1 && t.nfiles == 1 && wcsstr(t.file, L"titania-dnd-b.txt") != NULL);
+        CHECK(!strcmp(t.html, "<i>x</i>") && !strcmp(t.rtf, "{\\rtf1 d}") && t.pde == DROPEFFECT_MOVE);
+        inject(2, top, 0, 0, NULL, 0, NULL);
+        pump();
+        /* the same with a copy (kde-cutselection "0"): Preferred DropEffect is a copy */
+        static const char items3[] = "text/uri-list\0file:///tmp/titania-dnd-c.txt\0application/x-kde-cutselection\0" "0\0";
+        target_init(&t, DROPEFFECT_COPY); t.refs = 2;
+        inject(0, top, 175, 25, items3, DROPEFFECT_COPY, NULL);
+        pump();
+        CHECK(t.nfiles == 1 && (t.pde & DROPEFFECT_COPY) && !t.html[0]);
+        inject(2, top, 0, 0, NULL, 0, NULL);
+        pump();
         /* revoked: no target any more */
         RevokeDragDrop(child);
         CHECK(inject(0, top, 175, 25, items, DROPEFFECT_COPY, NULL) == 0);
     } else printf("oledrag: no test hook (TITANIA_TEST_HOOKS=1)\n");
+    /* a press the compositor does not turn into a drag (here a serial it never gave): the release comes back
+     * to us; bug: DoDragDrop kept reporting the button held and never returned */
+    wltp_t wltp = (wltp_t)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaWlTestPointer");
+    /* (Weston cancels the source of a drag it refuses; button 7: a compositor that ignores the request) */
+    if (wltp && wltp(top, 1, 0, 7, FALSE, 0) && wltp(top, 50, 50, 0x110, TRUE, 4242)) {
+        rsource r = { { &rsource_vtbl }, 1, 0, top, wltp };
+        eff = 0xdead;
+        test_drag_helper(&d.iface);   /* the image the window drew goes under the pointer (an icon surface) */
+        CHECK(DoDragDrop(&d.iface, &r.iface, DROPEFFECT_COPY, &eff) == DRAGDROP_S_CANCEL && eff == DROPEFFECT_NONE);
+        if (getenv("OLEDRAG_SEAT")) CHECK(wltp(top, 0, 0, 8, FALSE, 0) == (4 << 16 | 2));   /* a Wayland drag needs a seat */
+        CHECK(r.calls >= 3 && r.calls < 300);
+        if (r.calls < 3 || r.calls >= 300) printf("refused drag: %d calls\n", r.calls);
+        wltp(top, 0, 0, 7, FALSE, 0);
+    }
     DestroyWindow(inner);
     DestroyWindow(top);
     OleUninitialize();

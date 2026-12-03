@@ -4285,6 +4285,8 @@ static WINAPI BOOL tt_TitaniaWlTestPointer(HWND h, int x, int y, UINT button, BO
     if (button == 2 || button == 3) { tt_wl_test_resizing(w->wl, button == 2); return TRUE; }   /* a configure with / without the resizing state */
     if (button == 4) { tt_wl_test_rel_delay((unsigned)x); return TRUE; }   /* the event thread waits x ms before each relative motion */
     if (button == 5) { tt_wl_test_refuse_fullscreen(x != 0); return TRUE; }   /* x: the compositor ignores (un)fullscreen requests */
+    if (button == 7) { tt_wl_test_ignore_drag(x != 0); return TRUE; }   /* x: the compositor ignores start_drag (sends nothing) */
+    if (button == 8) return tt_wl_test_drag_icon();   /* (w << 16) | h of the last Wayland drag's icon */
     if (button == 6) return tt_wl_test_configure(w->wl, x, y, (int)serial);   /* a configure x*y, flags serial; FALSE: request not yet answered */
     tt_user_on_pointer_motion(w, x, y);
     if (button) tt_wl_test_button(w->wl, button, down, serial);

@@ -107,18 +107,27 @@
   GetWindowRect, ScreenToClient and mouse coordinates stay consistent with each other.
 - **Clipboard** (`src/clipboard.cpp`, `wl_data_device` in `src/wayland.cpp`): the Windows clipboard is the
   Wayland selection. Our formats are offered as MIME types (UTF-8 text with LF, `image/png` and
-  `image/bmp` for DIBs and bitmaps, `text/uri-list` for CF_HDROP, `application/x-titania-cf;...` for
+  `image/bmp` for DIBs and bitmaps, `text/uri-list` and `x-special/gnome-copied-files` for CF_HDROP,
+  `application/x-kde-cutselection` for "Preferred DropEffect" (cut or copy), `text/html` for "HTML Format"
+  (without its offset header), `text/rtf` for "Rich Text Format", `application/x-titania-cf;...` for
   registered and other formats); a writer thread serves them from a snapshot taken at CloseClipboard,
-  delayed formats are rendered with WM_RENDERFORMAT on the owner's thread. Others' selections read on
-  demand and convert back (CRLF, DIBs from PNG/BMP, DROPFILES with Windows paths). A marker type tells
-  our own selection apart. Setting the selection needs the compositor's keyboard focus (its serial);
-  without a seat (headless Weston) the clipboard stays inside the process.
+  delayed formats are rendered with WM_RENDERFORMAT on the owner's thread, and with WM_RENDERALLFORMATS when
+  the owner window is destroyed. Others' selections read on demand and convert back (CRLF, DIBs from
+  PNG/BMP, DROPFILES with Windows paths, the HTML header). A marker type tells our own selection apart; the
+  owner gets WM_DESTROYCLIPBOARD when someone else's selection (or the cancel of ours) arrives. Setting the
+  selection needs the compositor's keyboard focus (its serial): set without it, it is queued until a window
+  of the process gets the focus (the process sees its own data at once). Without a seat the clipboard stays
+  inside the process. Tests with a native client: `tests/wlpeer.c`, `tests/clipnative.sh` (Weston's
+  `--fake-seat`).
 - **OLE drag and drop** (`src/oledrag.cpp`): Wayland drags over a window with a registered
   IDropTarget reach it on its thread (DragEnter/Over/Leave/Drop) with an IDataObject that reads the
   offer through the clipboard's MIME mapping; its effect becomes the offer's accepted type and
   action. Windows without one but with WS_EX_ACCEPTFILES get WM_DROPFILES. DoDragDrop with a button
-  held over our surface is a `wl_data_device.start_drag` served from the IDataObject; otherwise it
-  tracks the mouse itself as Windows does (in-process targets only).
+  held over our surface is a `wl_data_device.start_drag` served from the IDataObject (a button release
+  that still reaches us means the compositor did not take the drag: cancelled); otherwise it tracks the
+  mouse itself as Windows does (in-process targets only). The image of CLSID_DragDropHelper
+  (IDragSourceHelper::InitializeFromBitmap/FromWindow) is the drag's icon surface; IDropTargetHelper has
+  nothing to draw (the compositor shows the icon over every window). DROPEFFECT_LINK has no Wayland action.
 - **IME** (`src/imm.cpp`, `text-input-unstable-v3`): imm32 input contexts per window; text input is
   enabled for the focus window's toplevel with the composition/candidate position (or caret) as the
   cursor rectangle. Preedit/commit/delete_surrounding become WM_IME_STARTCOMPOSITION/COMPOSITION/

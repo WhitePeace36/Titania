@@ -247,6 +247,34 @@ public:
     HRESULT WINAPI EnumDAdvise(void **out) override { if (out) *out = nullptr; return OLE_E_ADVISENOTSUPPORTED; }
 };
 
+/* ---- drag images (IDragSourceHelper): kept per data object until its DoDragDrop ---- */
+struct drag_image { IDataObject_ *data; int w, h; POINT hot; std::vector<uint32_t> px; };
+std::vector<drag_image> drag_images;   /* drop_lock; each holds a reference to its data object */
+/* straight-alpha BGRA of a bitmap; pixels of the colour key are transparent; a bitmap without any alpha
+ * is opaque */
+bool bitmap_pixels(HANDLE bmp, DWORD key, int *w, int *h, std::vector<uint32_t> &px)
+{
+    struct BITMAP_ { LONG type, width, height, widthBytes; WORD planes, bpp; void *bits; } b = {};
+    if (!bmp || !api<int (WINAPI *)(HANDLE, int, void *)>("gdi32", "GetObjectW")(bmp, sizeof b, &b) || b.width <= 0 || b.height == 0) return false;
+    *w = b.width; *h = b.height < 0 ? -b.height : b.height;
+    if (*w > 4096 || *h > 4096) return false;
+    struct { DWORD size; LONG w, h; WORD planes, bpp; DWORD comp, image, xppm, yppm, used, important; } bi = { 40, *w, -*h, 1, 32, 0, 0, 0, 0, 0, 0 };
+    px.assign((size_t)*w * *h, 0);
+    HDC dc = api<HDC (WINAPI *)(HWND)>("user32", "GetDC")(nullptr);
+    int lines = api<int (WINAPI *)(HDC, HANDLE, UINT, UINT, void *, void *, UINT)>("gdi32", "GetDIBits")(dc, bmp, 0, (UINT)*h, px.data(), &bi, 0);
+    api<int (WINAPI *)(HWND, HDC)>("user32", "ReleaseDC")(nullptr, dc);
+    if (lines != *h) return false;
+    bool alpha = false;
+    for (uint32_t p : px) if (p >> 24) { alpha = true; break; }
+    uint32_t k = (key & 0xFF) << 16 | (key & 0xFF00) | (key >> 16 & 0xFF);   /* a COLORREF: 0x00BBGGRR */
+    for (uint32_t &p : px) {
+        if (!alpha) p |= 0xFF000000;
+        if (key != 0xFFFFFFFF && (p & 0xFFFFFF) == k) p = 0;
+    }
+    return true;
+}
+void forget_image_locked(size_t i) { drag_images[i].data->Release(); drag_images.erase(drag_images.begin() + (long)i); }
+
 /* ---- our DoDragDrop (one per process at a time) ---- */
 struct source_state {
     bool active = false, wayland = false;
@@ -506,8 +534,14 @@ static WINAPI HRESULT tt_DoDragDrop(IDataObject_ *data, IDropSource_ *source, DW
         src.active = true; src.data = data; src.tid = current_tid(); src.thread = tt_current(); tt_thread_pin(src.thread);
     }
     std::vector<std::string> mimes = tt_clip_mimes_of_formats(formats_of(data));
+    drag_image img = {};
+    {
+        tt::ScopedLock l(drop_lock);
+        for (size_t i = 0; i < drag_images.size(); i++) if (drag_images[i].data == data) { img = drag_images[i]; img.data = nullptr; forget_image_locked(i); break; }
+    }
+    tt_drag_icon icon = { img.w, img.h, (int)img.hot.x, (int)img.hot.y, img.px.empty() ? nullptr : img.px.data() };
     HRESULT hr;
-    if (!mimes.empty() && tt_wl_drag_start(mimes, actions_of_effect(ok), src_callback)) { src.wayland = true; hr = wayland_drag(source, ok, effect); }
+    if (!mimes.empty() && tt_wl_drag_start(mimes, actions_of_effect(ok), src_callback, icon.px ? &icon : nullptr)) { src.wayland = true; hr = wayland_drag(source, ok, effect); }
     else hr = local_drag(data, source, ok, effect);
     tt::ScopedLock l(drop_lock);
     src = source_state();
@@ -540,5 +574,89 @@ static WINAPI LONG tt_TitaniaInjectDrag(int kind, HWND top, int x, int y, const 
     tt_ole_on_dnd(kind, TEST_OFFER, t ? t : top, pt, mimes, actions_of_effect(allowed));
     return t ? 1 : 0;
 }
+
+/* ---- CLSID_DragDropHelper: IDragSourceHelper2 (the drag image; the compositor draws it over every
+ * window, so IDropTargetHelper, the target's side, has nothing to do) ---- */
+namespace {
+TT_GUID(CLSID_DragDropHelper_, 0x4657278A, 0x411B, 0x11D2, 0x83, 0x9A, 0x00, 0xC0, 0x4F, 0xD9, 0x18, 0xD0);
+TT_GUID(IID_IDropTargetHelper_, 0x4657278B, 0x411B, 0x11D2, 0x83, 0x9A, 0x00, 0xC0, 0x4F, 0xD9, 0x18, 0xD0);
+TT_GUID(IID_IDragSourceHelper_, 0xDE5BF786, 0x477A, 0x11D2, 0x83, 0x9D, 0x00, 0xC0, 0x4F, 0xD9, 0x18, 0xD0);
+TT_GUID(IID_IDragSourceHelper2_, 0x83E07D0D, 0x0C5F, 0x4163, 0xBF, 0x1A, 0x60, 0xB2, 0x74, 0x05, 0x1E, 0x40);
+struct SHDRAGIMAGE_ { SIZE size; POINT offset; HANDLE bmp; DWORD key; };
+struct IDragSourceHelper2_ : tt::IUnknown {
+    virtual HRESULT WINAPI InitializeFromBitmap(SHDRAGIMAGE_ *img, IDataObject_ *data) = 0;
+    virtual HRESULT WINAPI InitializeFromWindow(HWND h, POINT *pt, IDataObject_ *data) = 0;
+    virtual HRESULT WINAPI SetFlags(DWORD flags) = 0;
+};
+struct IDropTargetHelper_ : tt::IUnknown {
+    virtual HRESULT WINAPI DragEnter(HWND target, IDataObject_ *data, POINT *pt, DWORD effect) = 0;
+    virtual HRESULT WINAPI DragLeave() = 0;
+    virtual HRESULT WINAPI DragOver(POINT *pt, DWORD effect) = 0;
+    virtual HRESULT WINAPI Drop(IDataObject_ *data, POINT *pt, DWORD effect) = 0;
+    virtual HRESULT WINAPI Show(BOOL show) = 0;
+};
+struct DragHelper;
+struct DropTargetHelper final : IDropTargetHelper_ {   /* a tear-off sharing the helper's count */
+    DragHelper *o;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI DragEnter(HWND, IDataObject_ *data, POINT *pt, DWORD) override { return data && pt ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI DragLeave() override { return S_OK; }
+    HRESULT WINAPI DragOver(POINT *pt, DWORD) override { return pt ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI Drop(IDataObject_ *data, POINT *pt, DWORD) override { return data && pt ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI Show(BOOL) override { return S_OK; }
+};
+struct DragHelper final : tt::Com<DragHelper, IDragSourceHelper2_> {
+    DropTargetHelper target;
+    DragHelper() { target.o = this; }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (out && iid == IID_IDropTargetHelper_) { AddRef(); *out = static_cast<IDropTargetHelper_ *>(&target); return S_OK; }
+        return qi(iid, out, { &IID_IDragSourceHelper_, &IID_IDragSourceHelper2_ });
+    }
+    /* the image goes with the data object to its DoDragDrop; the bitmap is ours (deleted) on success */
+    HRESULT WINAPI InitializeFromBitmap(SHDRAGIMAGE_ *img, IDataObject_ *data) override
+    {
+        if (!img || !data) return E_INVALIDARG;
+        drag_image d = {};
+        if (!bitmap_pixels(img->bmp, img->key, &d.w, &d.h, d.px)) return E_FAIL;
+        d.hot = img->offset;
+        data->AddRef(); d.data = data;
+        {
+            tt::ScopedLock l(drop_lock);
+            for (size_t i = 0; i < drag_images.size(); i++) if (drag_images[i].data == data) { forget_image_locked(i); break; }
+            if (drag_images.size() >= 8) forget_image_locked(0);   /* images never dragged: the oldest goes */
+            drag_images.push_back(std::move(d));
+        }
+        api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject")(img->bmp);
+        return S_OK;
+    }
+    /* the window draws its own image: DI_GETDRAGIMAGE ("ShellGetDragImage") */
+    HRESULT WINAPI InitializeFromWindow(HWND h, POINT *pt, IDataObject_ *data) override
+    {
+        if (!data) return E_INVALIDARG;
+        if (!h || !tt_window_get(h)) return E_FAIL;
+        UINT msg = api<UINT (WINAPI *)(const WCHAR *)>("user32", "RegisterWindowMessageW")((const WCHAR *)u"ShellGetDragImage");
+        SHDRAGIMAGE_ img = {};
+        if (!api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendMessageW")(h, msg, 0, (LPARAM)&img) || !img.bmp) return E_FAIL;
+        HRESULT hr = InitializeFromBitmap(&img, data);
+        if (FAILED(hr)) api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject")(img.bmp);
+        return hr;
+    }
+    HRESULT WINAPI SetFlags(DWORD) override { return S_OK; }   /* DSH_ALLOWDROPDESCRIPTIONTEXT: no text drawn here */
+};
+HRESULT WINAPI DropTargetHelper::QueryInterface(const GUID &iid, void **out) { return o->QueryInterface(iid, out); }
+ULONG WINAPI DropTargetHelper::AddRef() { return o->AddRef(); }
+ULONG WINAPI DropTargetHelper::Release() { return o->Release(); }
+HRESULT create_drag_helper(const GUID &iid, void **out)
+{
+    DragHelper *h = new DragHelper();
+    HRESULT hr = h->QueryInterface(iid, out);
+    h->Release();
+    return hr;
+}
+}
+TT_COM_CLASS(DragDropHelper, CLSID_DragDropHelper_, create_drag_helper)
 
 TT_EXPORTS("ole32", ole32_dragdrop, TT_X(RegisterDragDrop), TT_X(RevokeDragDrop), TT_X(DoDragDrop), TT_X(TitaniaInjectDrag))

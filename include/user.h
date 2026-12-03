@@ -172,6 +172,7 @@ int   tt_wl_test_attention(struct tt_wl_window *ww, int what);
 void  tt_wl_set_app_size(struct tt_wl_window *ww, int w, int h, bool resizable);
 uint32_t tt_wl_set_fullscreen(struct tt_wl_window *ww, bool fs, int monitor);   /* the request's number (28 bits, tt_user_on_configure) */
 void  tt_wl_test_refuse_fullscreen(bool on);   /* test hook: the compositor ignores set_(un)fullscreen */
+void  tt_wl_test_ignore_drag(bool on);   /* test hook: the compositor ignores start_drag (no event for the source) */
 bool  tt_wl_test_configure(struct tt_wl_window *ww, int w, int h, int flags);   /* test hook: a compositor configure, once the fullscreen request is answered */
 void  tt_wl_set_maximized(struct tt_wl_window *ww, bool max);
 void  tt_wl_set_minimized(struct tt_wl_window *ww);
@@ -292,7 +293,11 @@ void tt_wl_dnd_feedback(uint64_t id, uint32_t actions, const char *mime);   /* a
 bool tt_wl_dnd_read(uint64_t id, const char *mime, std::string &out, int timeout_ms);
 void tt_wl_dnd_finish(uint64_t id, uint32_t action);
 enum { TT_DRAG_SEND, TT_DRAG_ACTION, TT_DRAG_DROPPED, TT_DRAG_FINISHED, TT_DRAG_CANCELLED };
-bool tt_wl_drag_start(const std::vector<std::string> &mimes, uint32_t actions, void (*cb)(int ev, const char *mime, int fd, uint32_t action));
+/* the image under the pointer while dragging (IDragSourceHelper): w*h straight-alpha BGRA, the pointer at (hx, hy) */
+struct tt_drag_icon { int w, h, hx, hy; const uint32_t *px; };
+bool tt_wl_drag_start(const std::vector<std::string> &mimes, uint32_t actions, void (*cb)(int ev, const char *mime, int fd, uint32_t action),
+                      const tt_drag_icon *icon = nullptr);
+int  tt_wl_test_drag_icon(void);   /* test hook: (w << 16) | h of the last drag's icon, 0 for none */
 void tt_wl_drag_cancel(void);
 void tt_wl_drag_end(void);
 const std::string &tt_wl_drag_marker(void);   /* the MIME type marking our own drags */

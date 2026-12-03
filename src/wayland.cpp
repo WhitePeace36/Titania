@@ -2898,9 +2898,11 @@ static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, 
     tt_user_on_pointer_motion(ww->win, ax, ay);
     abs_seen(p);
 }
+static void drag_refused(void);
 static void ptr_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t t, uint32_t button, uint32_t state)
 {
     wl.last_serial = serial;
+    if (state != WL_POINTER_BUTTON_STATE_PRESSED) drag_refused();
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) { wl.button_serial = serial; wl.buttons_down++; }
     else if (wl.buttons_down > 0) wl.buttons_down--;
     if (wl.grab_ww) grab_end();   /* the compositor did not take the drag (or gave it back) */
@@ -3255,33 +3257,80 @@ void tt_wl_dnd_finish(uint64_t id, uint32_t action)
     flush();
 }
 /* our DoDragDrop: a drag source with the data object's MIME types */
-static struct { struct wl_data_source *src; void (*cb)(int ev, const char *mime, int fd, uint32_t action); } drag;
+static struct { struct wl_data_source *src; void (*cb)(int ev, const char *mime, int fd, uint32_t action); bool engaged; } drag;
 static std::string drag_marker;
+static bool drag_ignore_test;   /* test hook: start_drag is not sent, as a compositor that ignores it without a cancel */
+void tt_wl_test_ignore_drag(bool on) { tt_wl_lock(); drag_ignore_test = on; tt_wl_unlock(); }
 const std::string &tt_wl_drag_marker(void) { return drag_marker; }
-static void drag_target(void *d, struct wl_data_source *s, const char *mime) {}
+static void drag_target(void *d, struct wl_data_source *s, const char *mime) { if (s == drag.src) drag.engaged = true; }
+/* a button released to us while our drag should hold the pointer: the compositor did not start the drag
+ * (a stale serial, the button already up); without this DoDragDrop waited for a drop that never comes */
+static void drag_refused(void)
+{
+    tt_wl_lock();
+    void (*cb)(int, const char *, int, uint32_t) = drag.src && !drag.engaged ? drag.cb : NULL;
+    tt_wl_unlock();
+    if (cb) cb(TT_DRAG_CANCELLED, NULL, -1, 0);
+}
 static void drag_send(void *d, struct wl_data_source *s, const char *mime, int32_t fd)
 {
     if (s != drag.src || !drag.cb || !strcmp(mime, clip_marker)) { close(fd); return; }
     drag.cb(TT_DRAG_SEND, mime, fd, 0);
 }
 static void drag_cancelled(void *d, struct wl_data_source *s) { if (s == drag.src && drag.cb) drag.cb(TT_DRAG_CANCELLED, NULL, -1, 0); }
-static void drag_dropped(void *d, struct wl_data_source *s) { if (s == drag.src && drag.cb) drag.cb(TT_DRAG_DROPPED, NULL, -1, 0); }
+static void drag_dropped(void *d, struct wl_data_source *s) { if (s == drag.src) drag.engaged = true; if (s == drag.src && drag.cb) drag.cb(TT_DRAG_DROPPED, NULL, -1, 0); }
 static void drag_finished(void *d, struct wl_data_source *s) { if (s == drag.src && drag.cb) drag.cb(TT_DRAG_FINISHED, NULL, -1, 0); }
-static void drag_action(void *d, struct wl_data_source *s, uint32_t a) { if (s == drag.src && drag.cb) drag.cb(TT_DRAG_ACTION, NULL, -1, a); }
+static void drag_action(void *d, struct wl_data_source *s, uint32_t a) { if (s == drag.src) drag.engaged = true; if (s == drag.src && drag.cb) drag.cb(TT_DRAG_ACTION, NULL, -1, a); }
 static const struct wl_data_source_listener drag_listener = { drag_target, drag_send, drag_cancelled, drag_dropped, drag_finished, drag_action };
-bool tt_wl_drag_start(const std::vector<std::string> &mimes, uint32_t actions, void (*cb)(int, const char *, int, uint32_t))
+/* the drag icon: a surface with the image, the pointer at its hot spot */
+static struct { struct wl_surface *surface; struct wl_buffer *buf; int last; } drag_icon;
+static void drag_icon_free_locked(void)
+{
+    if (drag_icon.surface) wl_surface_destroy(drag_icon.surface);
+    if (drag_icon.buf) wl_buffer_destroy(drag_icon.buf);
+    drag_icon.surface = NULL; drag_icon.buf = NULL;
+}
+static void drag_icon_make_locked(const tt_drag_icon *icon)
+{
+    drag_icon.last = 0;
+    if (!icon || !icon->px || icon->w <= 0 || icon->h <= 0 || icon->w > 1024 || icon->h > 1024 || !wl.shm || !wl.compositor) return;
+    size_t size = (size_t)icon->w * icon->h * 4;
+    int fd = memfd_create("titania-drag-icon", MFD_CLOEXEC);
+    if (fd < 0) return;
+    void *map = ftruncate(fd, (off_t)size) ? MAP_FAILED : mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) { close(fd); return; }
+    uint32_t *out = (uint32_t *)map;
+    for (size_t i = 0; i < (size_t)icon->w * icon->h; i++) {   /* wl_shm ARGB8888 is premultiplied */
+        uint32_t p = icon->px[i], a = p >> 24;
+        out[i] = a << 24 | (((p >> 16) & 0xFF) * a / 255) << 16 | (((p >> 8) & 0xFF) * a / 255) << 8 | ((p & 0xFF) * a / 255);
+    }
+    munmap(map, size);
+    struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, (int32_t)size);
+    drag_icon.buf = wl_shm_pool_create_buffer(pool, 0, icon->w, icon->h, icon->w * 4, WL_SHM_FORMAT_ARGB8888);
+    wl_shm_pool_destroy(pool);
+    close(fd);
+    drag_icon.surface = wl_compositor_create_surface(wl.compositor);
+    if (wl_surface_get_version(drag_icon.surface) >= 5) { wl_surface_attach(drag_icon.surface, drag_icon.buf, 0, 0); wl_surface_offset(drag_icon.surface, -icon->hx, -icon->hy); }
+    else wl_surface_attach(drag_icon.surface, drag_icon.buf, -icon->hx, -icon->hy);
+    wl_surface_damage(drag_icon.surface, 0, 0, icon->w, icon->h);
+    wl_surface_commit(drag_icon.surface);
+    drag_icon.last = icon->w << 16 | icon->h;
+}
+int tt_wl_test_drag_icon(void) { return drag_icon.last; }
+bool tt_wl_drag_start(const std::vector<std::string> &mimes, uint32_t actions, void (*cb)(int, const char *, int, uint32_t), const tt_drag_icon *icon)
 {
     if (!tt_wl_available() || !actions) return false;
     tt_wl_lock();
     struct tt_wl_window *ww = wl.pointer_focus;
     if (!wl.data_device || !wl.data_device_mgr || !ww || !ww->surface || wl.buttons_down <= 0 || drag.src) { tt_wl_unlock(); return false; }
     drag.src = wl_data_device_manager_create_data_source(wl.data_device_mgr);
-    drag.cb = cb;
+    drag.cb = cb; drag.engaged = false;
     wl_data_source_add_listener(drag.src, &drag_listener, NULL);
     for (const std::string &m : mimes) wl_data_source_offer(drag.src, m.c_str());
     wl_data_source_offer(drag.src, clip_marker);
     if (wl_data_source_get_version(drag.src) >= 3) wl_data_source_set_actions(drag.src, actions);
-    wl_data_device_start_drag(wl.data_device, drag.src, ww->surface, NULL, wl.button_serial);
+    drag_icon_make_locked(icon);
+    if (!drag_ignore_test) wl_data_device_start_drag(wl.data_device, drag.src, ww->surface, drag_icon.surface, wl.button_serial);
     wl.buttons_down = 0;   /* the compositor has the pointer until the drop */
     tt_wl_unlock();
     flush();
@@ -3293,6 +3342,7 @@ void tt_wl_drag_end(void)
     tt_wl_lock();
     if (drag.src) wl_data_source_destroy(drag.src);
     drag.src = NULL; drag.cb = NULL;
+    drag_icon_free_locked();
     tt_wl_unlock();
     flush();
 }
