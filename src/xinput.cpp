@@ -14,7 +14,11 @@
  *    (0x133 = BTN_NORTH, top). Sticks are rescaled from their ABS ranges, Y inverted;
  *    analog triggers from ABS_Z/RZ (or HAT2), digital BTN_TL2/TR2 otherwise; the d-pad
  *    from HAT0 or BTN_DPAD_*
- *  - rumble: FF_RUMBLE effect, left motor = strong (low frequency), right = weak
+ *  - rumble: FF_RUMBLE effect, left motor = strong (low frequency), right = weak. Requests are coalesced: a value the
+ *    pad already has is not sent again, and one that comes within RUMBLE_MIN_MS of the last write waits for the
+ *    input thread, which sends the latest such value then (games set the motors every frame, through XInput, XUSB
+ *    and Windows.Gaming.Input; each write is an EVIOCSFF and an output report, on Bluetooth a radio packet). A
+ *    change after a quiet spell goes out at once.
  *  - user indices 0..3 are assigned on connect and kept until that pad disconnects
  *
  * The node is never grabbed, so Steam and the desktop keep seeing it. For testing,
@@ -26,6 +30,8 @@
 #include "joystick.h"
 #include <linux/input.h>
 #include <sys/inotify.h>
+#include <sys/eventfd.h>
+#include <algorithm>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/resource.h>
@@ -83,6 +89,11 @@ struct Pad {
     int ff_id = -1;
     XINPUT_VIBRATION vib = {};
     UINT64 ff_armed_at = 0;
+    bool ff_sent = false;            /* the motors have ff_s/ff_w, written at ff_sent_at */
+    WORD ff_s = 0, ff_w = 0;
+    UINT64 ff_sent_at = 0;
+    bool ff_pend = false;            /* ff_ps/ff_pw wait for the input thread (RUMBLE_MIN_MS after ff_sent_at) */
+    WORD ff_ps = 0, ff_pw = 0;
     int slot = -1;
     /* staged by events, published at SYN_REPORT */
     XINPUT_GAMEPAD pend = {};
@@ -110,6 +121,7 @@ struct {
     pthread_once_t once = PTHREAD_ONCE_INIT;
     std::string dir;
     int ino = -1;
+    int wake = -1;                   /* eventfd: a coalesced rumble value waits (the input thread's poll) */
     std::vector<Pad *> pads;
     Pad *slot[4] = {};
     bool enabled = true;
@@ -247,10 +259,12 @@ void commit(Pad &p)
 
 /* ------------------------------------------------------------------ rumble */
 
-void rumble(Pad &p, bool xinput = true)
+constexpr UINT64 RUMBLE_MIN_MS = 8;   /* at most one motor write per pad in this time (125 Hz, a USB pad's output rate) */
+
+/* write the motors (xi.lock held) */
+void send_rumble(Pad &p, WORD strong, WORD weak)
 {
-    bool on = xi.enabled || !xinput;   /* XInputEnable(FALSE) only silences XInput's own requests */
-    WORD strong = on ? p.vib.wLeftMotorSpeed : 0, weak = on ? p.vib.wRightMotorSpeed : 0;
+    p.ff_sent = true; p.ff_s = strong; p.ff_w = weak; p.ff_sent_at = now_ms(); p.ff_pend = false;
     if (p.synthetic) {
         if (p.fflog) { fprintf(p.fflog, "rumble %u %u\n", strong, weak); fflush(p.fflog); }
         return;
@@ -267,11 +281,28 @@ void rumble(Pad &p, bool xinput = true)
     fe.u.rumble.strong_magnitude = strong;
     fe.u.rumble.weak_magnitude = weak;
     fe.replay.length = 0xFFFF;   /* re-armed by the input thread while active: XInput vibration lasts until changed */
-    if (ioctl(p.fd, EVIOCSFF, &fe) < 0) { TT_TRACE("xinput: EVIOCSFF failed on %s: %s\n", p.path.c_str(), strerror(errno)); return; }
+    if (ioctl(p.fd, EVIOCSFF, &fe) < 0) { TT_TRACE("xinput: EVIOCSFF failed on %s: %s\n", p.path.c_str(), strerror(errno)); p.ff_sent = false; return; }
     p.ff_id = fe.id;
     struct input_event e = {}; e.type = EV_FF; e.code = (uint16_t)fe.id; e.value = 1;
     (void)!write(p.fd, &e, sizeof e);
     p.ff_armed_at = now_ms();
+}
+/* the pad's vibration changed (xi.lock held): written now, dropped when the motors already have it, or left to the
+ * input thread when the last write was less than RUMBLE_MIN_MS ago (bug: every request was written, a storm of
+ * EVIOCSFF calls and output reports for a game that sets the motors every frame) */
+void rumble(Pad &p, bool xinput = true)
+{
+    bool on = xi.enabled || !xinput;   /* XInputEnable(FALSE) only silences XInput's own requests */
+    WORD strong = on ? p.vib.wLeftMotorSpeed : 0, weak = on ? p.vib.wRightMotorSpeed : 0;
+    if (p.ff_sent && strong == p.ff_s && weak == p.ff_w) { p.ff_pend = false; return; }
+    if (p.ff_sent && now_ms() - p.ff_sent_at < RUMBLE_MIN_MS) {
+        bool kick = !p.ff_pend;
+        p.ff_pend = true; p.ff_ps = strong; p.ff_pw = weak;
+        uint64_t one = 1;
+        if (kick && xi.wake >= 0) (void)!write(xi.wake, &one, 8);
+        return;
+    }
+    send_rumble(p, strong, weak);
 }
 
 /* ------------------------------------------------------------------ device probing */
@@ -454,16 +485,25 @@ void *input_thread(void *)
         if (xi.ino >= 0) { pf.push_back({ xi.ino, POLLIN, 0 }); who.push_back(nullptr); }
         pthread_mutex_lock(&xi.lock);
         for (Pad *p : xi.pads) { pf.push_back({ p->fd, POLLIN, 0 }); who.push_back(p); }
-        /* keep vibration going: effects are uploaded with a 65 s duration */
+        /* keep vibration going: effects are uploaded with a 65 s duration; send the coalesced rumble values due */
         UINT64 now = now_ms();
-        for (Pad *p : xi.pads) if (p->ff_armed_at && now - p->ff_armed_at > 30000) rumble(*p);
+        int wait_ms = 250;
+        for (Pad *p : xi.pads) {
+            if (p->ff_pend) {
+                if (now - p->ff_sent_at >= RUMBLE_MIN_MS) send_rumble(*p, p->ff_ps, p->ff_pw);
+                else wait_ms = std::min(wait_ms, (int)(p->ff_sent_at + RUMBLE_MIN_MS - now));
+            }
+            if (p->ff_armed_at && now - p->ff_armed_at > 30000) send_rumble(*p, p->ff_s, p->ff_w);
+        }
         for (Pad *p : xi.pads) if (p->bat_resolve_at && now >= p->bat_resolve_at) resolve.push_back({ p->id, p->path });
         pthread_mutex_unlock(&xi.lock);
         if (!resolve.empty()) resolve_batteries(resolve);
 
-        if (poll(pf.data(), pf.size(), 250) <= 0) continue;
+        if (xi.wake >= 0) { pf.push_back({ xi.wake, POLLIN, 0 }); who.push_back(nullptr); }
+        if (poll(pf.data(), pf.size(), wait_ms) <= 0) continue;
         for (size_t i = 0; i < pf.size(); i++) {
             if (!pf[i].revents) continue;
+            if (pf[i].fd == xi.wake) { uint64_t v; (void)!read(xi.wake, &v, 8); continue; }
             if (!who[i]) {   /* inotify: new or changed nodes; removal shows up as ENODEV/EOF on read */
                 char buf[4096];
                 ssize_t n = read(xi.ino, buf, sizeof buf);
@@ -508,6 +548,7 @@ void start()
         TT_TRACE("xinput: cannot watch %s (%s); hotplug disabled\n", xi.dir.c_str(), strerror(errno));
         close(xi.ino); xi.ino = -1;
     }
+    xi.wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     scan_dir();
     pthread_t th;
     pthread_create(&th, nullptr, input_thread, nullptr);
