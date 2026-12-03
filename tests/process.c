@@ -2470,7 +2470,7 @@ static void test_child_thread(void)
     CHECK(GetThreadContext(pi.hThread, &back) && back.Eax == (ULONG_PTR)ct_alt_entry && back.Eip == ctx.Eip);
 #endif
     CHECK(ResumeThread(pi.hThread) == 1);
-    CHECK(ResumeThread(pi.hThread) == 0);
+    CHECK(ResumeThread(pi.hThread) == 0);   /* bug: failed while the child, run by the first, was ending (its broker gone) */
     CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0);
     CHECK(GetExitCodeProcess(pi.hProcess, &code) && code == 61);
     CHECK(WaitForSingleObject(pi.hThread, 5000) == WAIT_OBJECT_0);

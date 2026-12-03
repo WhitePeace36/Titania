@@ -988,7 +988,11 @@ DWORD tt_rthread_suspend(tt_object *t, bool resume)
     DWORD local = 0;
     DWORD err = tt_hbroker_thread_op(p->u.process.pid, resume ? TT_MT_RESUME : TT_MT_SUSPEND, 0, NULL, &local);
     if (err) {
-        if (rthread_gone(t)) { if (resume) return 0; err = ERROR_ACCESS_DENIED; }
+        /* its broker is gone while the process ends: wait briefly for the end to show (bug: a ResumeThread right after
+         * the resume that let the child run to ExitProcess failed instead of returning 0; tests/process.c ct_alt_entry) */
+        bool gone = rthread_gone(t);
+        if (!gone && p->u.process.pidfd >= 0) { struct pollfd pf = { p->u.process.pidfd, POLLIN, 0 }; gone = poll(&pf, 1, 250) == 1; }
+        if (gone) { if (resume) return 0; err = ERROR_ACCESS_DENIED; }
         tt_set_last_error(err); return (DWORD)-1;
     }
     uint32_t start = __atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE) ? 1 : 0;
