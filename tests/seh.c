@@ -231,6 +231,93 @@ static int exec_faults(void)
     return ok;
 }
 
+/* Collided unwinds: a __finally that runs during an unwind raises, and an outer handler catches the new
+ * exception. Its unwind collides with the first one and must go on from the scope after the __finally
+ * that raised (DISPATCHER_CONTEXT.ScopeIndex), so every __finally runs exactly once (bug: the frame was
+ * unwound again from scope 0, so the __finally that raised ran twice; it raises only the first time). */
+static int cu_inner, cu_mid, cu_outer, cu_leaf;
+/* the outer handler catches A (that starts the unwind) and B (raised by a __finally during it); B must win */
+static int cu_filter(DWORD code, DWORD a) { return (code & ~0xF00u) == a ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH; }
+__attribute__((noinline)) static void cu_raise(DWORD code) { RaiseException(code, 0, 0, NULL); }
+/* one frame: the __finally that raises B and the __except that catches B are in the same function */
+__attribute__((noinline)) static int cu_one_frame(void) {
+    DWORD got = 0;
+    __try {
+        __try { cu_raise(0xE0000A01); }
+        __finally { if (++cu_inner == 1 && AbnormalTermination()) cu_raise(0xE0000B01); }
+    }
+    __except (cu_filter(GetExceptionCode(), 0xE0000001)) { got = GetExceptionCode(); }
+    return got == 0xE0000B01;
+}
+/* three levels: inner __finally raises B, then the middle and the outer __finally of the same frame run once */
+__attribute__((noinline)) static void cu_three_levels(void) {
+    __try {
+        __try {
+            __try { cu_raise(0xE0000A02); }
+            __finally { if (++cu_inner == 1 && AbnormalTermination()) cu_raise(0xE0000B02); }
+        }
+        __finally { cu_mid++; }
+    }
+    __finally { cu_outer++; }
+}
+/* across two frames: a leaf frame with its own __finally below the frame whose __finally raises */
+__attribute__((noinline)) static void cu_leaf_frame(void) { __try { cu_raise(0xE0000A03); } __finally { cu_leaf++; } }
+__attribute__((noinline)) static void cu_two_frames(void) {
+    __try { cu_leaf_frame(); }
+    __finally { if (++cu_inner == 1 && AbnormalTermination()) cu_raise(0xE0000B03); }
+}
+__attribute__((noinline)) static void cu_two_frames_outer(void) { __try { cu_two_frames(); } __finally { cu_outer++; } }
+/* phase 1 too: B is searched in the frame being unwound from the scope after the __finally, so the inner
+ * __except the first unwind already left does not catch it (bug: it did, and the __finally ran again) */
+static int cu_wrong;
+__attribute__((noinline)) static void cu_passed_except(void) {
+    __try {
+        __try { cu_raise(0xE0000A04); }
+        __except (GetExceptionCode() == 0xE0000B04 ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { cu_wrong = 1; }
+    }
+    __finally { if (++cu_inner == 1 && AbnormalTermination()) cu_raise(0xE0000B04); }
+}
+/* a collision inside a collision: the middle __finally raises C while B's unwind runs it */
+__attribute__((noinline)) static void cu_nested(void) {
+    __try {
+        __try {
+            __try { cu_raise(0xE0000A05); }
+            __finally { if (++cu_inner == 1 && AbnormalTermination()) cu_raise(0xE0000B05); }
+        }
+        __finally { if (++cu_mid == 1 && AbnormalTermination()) cu_raise(0xE0000C05); }
+    }
+    __finally { cu_outer++; }
+}
+static int collided_unwinds(void)
+{
+    int ok = 1, got;
+    cu_inner = 0;
+    got = cu_one_frame();
+    printf("collided unwind, one frame: caught=%d inner_fin=%d\n", got, cu_inner);
+    if (!got || cu_inner != 1) ok = 0;
+    cu_inner = cu_mid = cu_outer = 0; got = 0;
+    __try { cu_three_levels(); }
+    __except (cu_filter(GetExceptionCode(), 0xE0000002)) { got = GetExceptionCode() == 0xE0000B02; }
+    printf("collided unwind, three levels: caught=%d fin=%d/%d/%d\n", got, cu_inner, cu_mid, cu_outer);
+    if (!got || cu_inner != 1 || cu_mid != 1 || cu_outer != 1) ok = 0;
+    cu_inner = cu_outer = cu_leaf = 0; got = 0;
+    __try { cu_two_frames_outer(); }
+    __except (cu_filter(GetExceptionCode(), 0xE0000003)) { got = GetExceptionCode() == 0xE0000B03; }
+    printf("collided unwind, two frames: caught=%d fin=%d/%d/%d\n", got, cu_leaf, cu_inner, cu_outer);
+    if (!got || cu_leaf != 1 || cu_inner != 1 || cu_outer != 1) ok = 0;
+    cu_inner = cu_wrong = 0; got = 0;
+    __try { cu_passed_except(); }
+    __except (cu_filter(GetExceptionCode(), 0xE0000004)) { got = GetExceptionCode() == 0xE0000B04; }
+    printf("collided unwind, inner __except already passed: caught=%d wrong=%d fin=%d\n", got, cu_wrong, cu_inner);
+    if (!got || cu_wrong || cu_inner != 1) ok = 0;
+    cu_inner = cu_mid = cu_outer = 0; got = 0;
+    __try { cu_nested(); }
+    __except ((GetExceptionCode() & ~0xF00u) == 0xE0000005 ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { got = GetExceptionCode() == 0xE0000C05; }
+    printf("collided unwind, nested collision: caught=%d fin=%d/%d/%d\n", got, cu_inner, cu_mid, cu_outer);
+    if (!got || cu_inner != 1 || cu_mid != 1 || cu_outer != 1) ok = 0;
+    return ok;
+}
+
 /* tt_seh_guard (src/seh.cpp), the catch point builtins put around program callbacks (RPC server routines), through
  * kernel32's TitaniaSehGuardTest(callback, arg, only code or 0): an exception the program does not handle becomes the
  * guard's result after the frames in between are unwound (__finally runs), not the end of the process */
@@ -394,6 +481,7 @@ int main(int argc, char **argv) {
     if (!fp_ok) ok = 0;
     if (!exec_faults()) ok = 0;
     if (!guard_tests()) ok = 0;
+    if (!collided_unwinds()) ok = 0;
 #ifdef _WIN64
     if (!jmp_faults()) ok = 0;
 #endif

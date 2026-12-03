@@ -98,6 +98,34 @@ struct G { ~G() { g_unc = uncaught(); } };
 __declspec(noinline) static void fault_g(void) { G g; fault(); }
 __declspec(noinline) static void seh_g(void) { __try { fault_g(); } __except (EXCEPTION_EXECUTE_HANDLER) { } }
 __declspec(noinline) static void raise_managed(void) { raise_code(0xE0434352); }
+/* Collided unwind with C++ frames: the __finally that runs while A unwinds raises B, which the same __except
+ * catches. Every destructor and the __finally run once (bug: the frame of the __finally was unwound again
+ * from its first scope, so the __finally ran twice; it raises only the first time). */
+static int cu_fin, cu_dtors;
+struct CuDtor { ~CuDtor() { cu_dtors++; } };
+__declspec(noinline) static void cu_leaf(void) { CuDtor d; raise_code(0xE0000A11); }
+__declspec(noinline) static void cu_fin_frame(void) { __try { cu_leaf(); } __finally { if (++cu_fin == 1 && _abnormal_termination()) raise_code(0xE0000B11); } }
+__declspec(noinline) static void cu_dtor_frame(void) { CuDtor d; cu_fin_frame(); }
+/* a destructor run by the unwind raises B (an SEH exception may leave it under /EHa): the collided unwind goes on
+ * after it, so it and the other destructor run once (bug, builtin FH3/FH4: the state was saved only after the
+ * loop, so the raising destructor ran again) */
+static int cu_raising;
+struct CuRaise { ~CuRaise() noexcept(false) { if (++cu_raising == 1) raise_code(0xE0000B12); } };
+__declspec(noinline) static void cu_dtor_raises(void) { CuDtor d1; CuRaise d2; raise_code(0xE0000A12); }
+__declspec(noinline) static unsigned cu_collided_dtor(void)
+{
+    unsigned code = 0;
+    __try { cu_dtor_raises(); }
+    __except ((GetExceptionCode() & ~0xF00u) == 0xE0000012 ? EXCEPTION_EXECUTE_HANDLER : 0) { code = GetExceptionCode(); }
+    return code;
+}
+__declspec(noinline) static unsigned cu_collided(void)
+{
+    unsigned code = 0;
+    __try { cu_dtor_frame(); }
+    __except ((GetExceptionCode() & ~0xF00u) == 0xE0000011 ? EXCEPTION_EXECUTE_HANDLER : 0) { code = GetExceptionCode(); }
+    return code;
+}
 
 __declspec(noinline) static int seh_code_of_fault(void)
 {
@@ -216,5 +244,13 @@ extern "C" int eha_tests(void)
     r = 0;                                                                        /* cleared: back to catch(...) */
     try { fault(); } catch (SehErr &) { r = 1; } catch (...) { r = 2; }
     CHECK(r == 2);
+
+    CHECK(cu_collided() == 0xE0000B11);
+    CHECK(cu_fin == 1);
+    CHECK(cu_dtors == 2);
+    cu_dtors = 0;
+    CHECK(cu_collided_dtor() == 0xE0000B12);
+    CHECK(cu_raising == 1);
+    CHECK(cu_dtors == 1);
     return fails;
 }
