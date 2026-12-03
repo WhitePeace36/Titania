@@ -206,3 +206,16 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
   application's window. Not yet: amstream (its `IDirectDrawMediaStream` path needs ddraw), VMR-7
   renderless (DirectDraw), VMR mixing of several streams (extra pins), `IAMStreamSelect`, the
   WM ASF Reader, frame stepping, decoders as separate filters, 32-bit (no 32-bit FFmpeg).
+- **Windows Media Format SDK** (`src/wmvcore.cpp`): `IWMSyncReader(2)` and the asynchronous `IWMReader`
+  wrap a source reader of their own (`tt_mf_create_reader`; container details through
+  `tt_mf_reader_format`/`tt_mf_reader_stream`). Stream numbers are the ASF ones, outputs list audio
+  before video and default to RGB24 bottom-up / 16-bit PCM like Windows; RGB rows are flipped and
+  DWORD-padded when copied, other outputs hand out the decoder's buffer without a copy. Reading "any
+  stream" picks the stream that is furthest behind, so samples come in time order. `SetRange` drops
+  the frames decoded before the start time. The asynchronous reader runs one delivery thread per open
+  (operations queued in order, real clock or `DeliverTime` + `OnTime`); `Close` waits for
+  `WMT_CLOSED` unless it is called from that thread (an `Open` from another thread then waits for it
+  to end). No reader lock is held while the application's allocator or callbacks run, and a sample
+  read before `SetOutputProps` is dropped; `Start(WM_START_CURRENTPOSITION)` resumes from where
+  playback stopped, keeping the sample already read. Not yet: the writer, network sources, DRM,
+  `IWMReaderAdvanced3+`, dedicated delivery threads per output.

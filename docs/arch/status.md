@@ -85,6 +85,7 @@ checks on Weston; `make check32` runs the suite as 32-bit programs):
   into D3D11 textures and the media engine in frame-server mode (`mfdxgi.cpp`, `mfengine.cpp`).
 - DirectShow: filter graph manager, FFmpeg splitter, VMR-7/9 and EVR renderers, audio renderers,
   Sample Grabber (`quartz.cpp`, `dshow_*.cpp`, `qedit.cpp`; amstream not yet).
+- Windows Media Format SDK readers (`wmvcore.cpp`): sync and async WMV/WMA readers on FFmpeg.
 - IME on `text-input-v3` (`imm.cpp`); the clipboard on `wl_data_device` (`clipboard.cpp`);
   custom cursor images.
 - io_uring for overlapped file I/O (`uring.cpp`); per-object locks for waits and signals
