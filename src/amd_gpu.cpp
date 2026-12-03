@@ -26,6 +26,10 @@
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <drm/drm.h>
 #include <drm/amdgpu_drm.h>
 #include <algorithm>
@@ -172,6 +176,7 @@ static void amdgpu_info(tt_gpu &g)
 static pthread_mutex_t gpu_lock = PTHREAD_MUTEX_INITIALIZER;
 static tt_gpu *gpus;
 static int gpu_count = -1;
+static int vk_devices;   /* every Vulkan physical device, CPU rasterisers included (tt_vk_device_count) */
 
 static bool has_ext(const std::vector<VkExtensionProperties> &e, const char *name)
 {
@@ -200,6 +205,7 @@ static void enumerate(std::vector<tt_gpu> &out)
         if (vkEnumeratePhysicalDevices(inst, &n, pds.data()) < 0) n = 0;
         pds.resize(n);
     }
+    vk_devices = (int)pds.size();
     for (VkPhysicalDevice pd : pds) {
         uint32_t ne = 0;
         vkEnumerateDeviceExtensionProperties(pd, NULL, &ne, NULL);
@@ -256,6 +262,59 @@ int tt_gpu_list(const tt_gpu **out)
     }
     *out = gpus;
     return gpu_count;
+}
+int tt_vk_device_count(void)
+{
+    const tt_gpu *g;
+    tt_gpu_list(&g);
+    return vk_devices;
+}
+/* Asked in another process (titania --vk-devices, src/process.cpp): the caller holds the loader lock (src/proton.cpp's
+ * DLL search), and a Vulkan instance there hung with Mesa's device-select layer, which connects to the Wayland display.
+ * The child has no WAYLAND_DISPLAY and NODEVICE_SELECT=1; it only counts. Unknown (no answer within 10 s, no
+ * child): true, as without the check. */
+bool tt_vk_has_device(void)
+{
+    static int cached = -1;   /* 0 no, 1 yes */
+    int c = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (c >= 0) return c;
+    extern char **environ;
+    std::vector<char *> env;
+    for (char **e = environ; e && *e; e++) if (strncmp(*e, "WAYLAND_DISPLAY=", 16) && strncmp(*e, "NODEVICE_SELECT=", 16)) env.push_back(*e);
+    char nods[] = "NODEVICE_SELECT=1";
+    env.push_back(nods); env.push_back(nullptr);
+    char a0[] = "titania", a1[] = "--vk-devices";
+    char *argv[] = { a0, a1, nullptr };
+    int fd[2];
+    c = 1;
+    if (!pipe2(fd, O_CLOEXEC)) {
+        posix_spawn_file_actions_t fa;
+        posix_spawn_file_actions_init(&fa);
+        posix_spawn_file_actions_adddup2(&fa, fd[1], 1);
+        pid_t pid;
+        if (!posix_spawn(&pid, "/proc/self/exe", &fa, nullptr, argv, env.data())) {
+            close(fd[1]); fd[1] = -1;
+            char buf[32] = {};
+            size_t n = 0;
+            bool eof = false;
+            struct pollfd p = { fd[0], POLLIN, 0 };
+            while (n < sizeof buf - 1 && poll(&p, 1, 10000) > 0) {
+                ssize_t r = read(fd[0], buf + n, sizeof buf - 1 - n);
+                if (r <= 0) { eof = true; break; }
+                n += (size_t)r;
+            }
+            if (!eof) kill(pid, SIGKILL);   /* our own child, hung (or more output than a number) */
+            waitpid(pid, nullptr, 0);       /* ECHILD when a SIGCHLD handler reaped it: the output decides */
+            if (eof && n && buf[0] >= '0' && buf[0] <= '9') c = atoi(buf) > 0;
+            TT_TRACE("d7vk: titania --vk-devices said \"%.*s\"%s\n", (int)strcspn(buf, "\n"), buf, eof ? "" : " (no answer in 10 s)");
+        }
+        posix_spawn_file_actions_destroy(&fa);
+        close(fd[0]);
+        if (fd[1] >= 0) close(fd[1]);
+    }
+    TT_TRACE("d7vk: Vulkan device %s\n", c ? "present (or unknown)" : "absent");
+    __atomic_store_n(&cached, c, __ATOMIC_RELEASE);
+    return c;
 }
 bool tt_gpu_is_amd(const tt_gpu &g) { return g.vendor == 0x1002 && !amd_hidden(); }
 int tt_gpu_amd_count(void)

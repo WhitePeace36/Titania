@@ -35,6 +35,10 @@ struct tt_gpu {
 /* The integrated and discrete GPUs in DXGI's adapter order (DXVK: discrete first). Computed once per
  * process; the array lives as long as the process. */
 int tt_gpu_list(const tt_gpu **out);
+/* the host's Vulkan physical devices of any type (0: no driver; enumerated once with tt_gpu_list) */
+int tt_vk_device_count(void);
+/* the same, asked once in a child process (safe under the loader lock): false only when it says 0 */
+bool tt_vk_has_device(void);
 /* An AMD GPU the driver libraries describe: listed by Vulkan and not hidden (PROTON_HIDE_AMD_GPU,
  * WINE_HIDE_AMD_GPU make DXVK report another vendor) */
 bool tt_gpu_is_amd(const tt_gpu &g);

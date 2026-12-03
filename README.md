@@ -210,8 +210,11 @@ misreport the first submission as a GPU hang; no DXVK release has it yet) and fe
 release (sha256-checked) and builds dxvk-nvapi 0.9.3 from source into `deps/` (the clones stay in
 `deps/.work`, so a rebuild needs no network); `make install` installs them under
 `$LIBDIR/titania/{dxvk,vkd3d-proton,dxvk-nvapi}`. Search order for these DLLs: next to the game,
-`TITANIA_DLL_PATH`, Titania's own copies, then an installed Proton's (the last fallback, also for
-d7vk, which Titania does not ship). `TITANIA_BUNDLED=0` skips Titania's copies.
+`TITANIA_DLL_PATH`, Titania's own copies, then an installed Proton's (the last fallback).
+`TITANIA_BUNDLED=0` skips Titania's copies. Direct3D 3-7 (32-bit games) runs on d7vk 2.4 (the release
+build, sha256-checked, in `deps/d7vk`, installed as `$LIBDIR/titania/d7vk`), which wraps Titania's builtin
+DirectDraw; `PROTON_NO_D7VK=1` (or `TITANIA_BUNDLED=0` without a Proton d7vk, or a host without a Vulkan
+device) leaves `ddraw.dll` to the builtin (2D only), and a game's own `ddraw.dll` (cnc-ddraw, a wrapper) wins over both.
 
 NVIDIA, as under Proton: NVAPI (`nvapi64.dll`, `nvapi.dll`, `nvofapi64.dll` from dxvk-nvapi) exists
 only on an NVIDIA GPU and DXVK then reports the GPU as NVIDIA (`DXVK_ENABLE_NVAPI=1`); elsewhere it is
@@ -326,8 +329,9 @@ docs/             arch/ (architecture per subsystem), language choice, benchmark
 Titania is licensed under the GNU General Public License, version 2 only (GPL-2.0-only); see
 `LICENSE`. The Direct3D layers it builds and ships keep their own licenses: DXVK (Zlib),
 VKD3D-Proton (LGPL-2.1-or-later; source at
-[github.com/HansKristian-Work/vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton)) and
-dxvk-nvapi (MIT, its `LICENSE` is installed next to it).
+[github.com/HansKristian-Work/vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton)),
+dxvk-nvapi (MIT) and d7vk (Zlib; source at [github.com/WinterSnowfall/d7vk](https://github.com/WinterSnowfall/d7vk));
+the last two have their `LICENSE` installed next to them.
 
 ## Notes
 

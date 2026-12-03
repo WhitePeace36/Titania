@@ -11,11 +11,14 @@
  * steamapps/common/Proton* (the most recently updated one wins). TITANIA_PROTON=0 disables the
  * integration.
  *
- * Titania ships its own pinned DXVK (patched, packaging/deps.sh), VKD3D-Proton and dxvk-nvapi under
- * <libdir>/titania/{dxvk,vkd3d-proton,dxvk-nvapi} (from the build tree: deps/ at the repository root).
+ * Titania ships its own pinned DXVK (patched, packaging/deps.sh), VKD3D-Proton, dxvk-nvapi and d7vk (32-bit
+ * ddraw.dll: Direct3D 3-7 on top of the builtin DirectDraw, src/ddraw.cpp) under
+ * <libdir>/titania/{dxvk,vkd3d-proton,dxvk-nvapi,d7vk} (from the build tree: deps/ at the repository root).
  * They come first; an installed Proton's copies are the last fallback, for DLLs Titania does not ship
- * (d7vk) or when it was installed without them. The order for these DLLs: next to the program,
- * SetDllDirectory/AddDllDirectory, TITANIA_DLL_PATH, Titania's own, Proton's.
+ * or when it was installed without them. The order for these DLLs: next to the program,
+ * SetDllDirectory/AddDllDirectory, TITANIA_DLL_PATH, Titania's own, Proton's. Without a d7vk (64-bit
+ * programs, TITANIA_BUNDLED=0 without Proton, PROTON_NO_D7VK=1, no Vulkan device: d7vk's DirectDrawCreate fails without
+ * one, also for 2D games) ddraw.dll is the builtin.
  * TITANIA_BUNDLED=0 skips Titania's own copies (the test runner sets it).
  *
  * NVIDIA (as Proton does): nvapi.dll/nvapi64.dll/nvofapi64.dll exist only on an NVIDIA GPU (PCI
@@ -34,7 +37,9 @@
  * Proton's switches that apply to Titania (same names, same meaning):
  *   PROTON_USE_WINED3D / PROTON_USE_WINED3D11   ignored: Titania never uses wined3d (logged once)
  *   PROTON_NO_D3D11, PROTON_NO_D3D10             do not provide them (games fall back)
- *   PROTON_NO_D8VK, PROTON_NO_D7VK               ignored for the same reason: d3d8 stays on DXVK, ddraw on d7vk
+ *   PROTON_NO_D8VK                               ignored for the same reason: d3d8 stays on DXVK
+ *   PROTON_NO_D7VK                               no d7vk (Titania's or Proton's): ddraw.dll is the builtin DirectDraw
+ *                                                (2D only; Proton falls back to wined3d's there)
  *   PROTON_DISABLE_NVAPI, PROTON_FORCE_NVAPI     dxvk-nvapi (default: on NVIDIA GPUs) + DXVK_ENABLE_NVAPI; forced
  *                                                also DXVK_NVAPI_ALLOW_OTHER_DRIVERS=1, DXVK_NVAPI_DRIVER_VERSION=99999
  *                                                and WINE_HIDE_AMD_GPU=1 (Proton's PCI-id hiding: the AMD layer,
@@ -47,6 +52,7 @@
  *   PROTON_CPU_TOPOLOGY=N[:c0,c1,...]            the program sees N CPUs (those, or the first N)
  */
 #include "titania.h"
+#include "amd_gpu.h"
 #include <dirent.h>
 #include <sched.h>
 #include <unistd.h>
@@ -56,7 +62,7 @@
 
 static std::string proton_root;
 static bool proton_inited;
-static std::string bundled_dxvk, bundled_vkd3d, bundled_nvapi;   /* Titania's own DXVK / VKD3D-Proton / dxvk-nvapi for this architecture */
+static std::string bundled_dxvk, bundled_vkd3d, bundled_nvapi, bundled_d7vk;   /* Titania's own DXVK / VKD3D-Proton / dxvk-nvapi / d7vk for this architecture */
 static std::string bundled_nvapi_layer;   /* dxvk-nvapi's Vulkan Reflex layer (host library + manifest) */
 bool tt_proton_heap_zero, tt_proton_force_laa;
 
@@ -101,15 +107,18 @@ static void bundled_init(void)
             std::string v = dir + base + "/vkd3d-proton/" + (TT_64 ? "x64" : "x86");
             std::string nv = dir + base + "/dxvk-nvapi/" + (TT_64 ? "x64" : "x32");
             std::string ly = dir + base + "/dxvk-nvapi/layer";
+            std::string d7 = dir + base + "/d7vk/" + (TT_64 ? "x64" : "x32");   /* d7vk 2.4 has no 64-bit build */
             if (bundled_dxvk.empty() && is_dir(d)) bundled_dxvk = d;
             if (bundled_vkd3d.empty() && is_dir(v)) bundled_vkd3d = v;
             if (bundled_nvapi.empty() && is_dir(nv)) bundled_nvapi = nv;
+            if (bundled_d7vk.empty() && is_dir(d7)) bundled_d7vk = d7;
             char real[4096];   /* canonical: it goes into VK_ADD_IMPLICIT_LAYER_PATH and is looked for there again */
             if (bundled_nvapi_layer.empty() && is_dir(ly) && realpath(ly.c_str(), real)) bundled_nvapi_layer = real;
         }
         if (!bundled_dxvk.empty()) TT_TRACE("bundled DXVK: %s\n", bundled_dxvk.c_str());
         if (!bundled_vkd3d.empty()) TT_TRACE("bundled VKD3D-Proton: %s\n", bundled_vkd3d.c_str());
         if (!bundled_nvapi.empty()) TT_TRACE("bundled dxvk-nvapi: %s\n", bundled_nvapi.c_str());
+        if (!bundled_d7vk.empty()) TT_TRACE("bundled d7vk: %s\n", bundled_d7vk.c_str());
     }
 }
 static void proton_init(void)
@@ -196,7 +205,7 @@ int tt_proton_search(const char *fname, char *out, size_t n)
     static const char *const nvapi[] = { "nvapi.dll", "nvapi64.dll", "nvofapi64.dll", NULL };
     /* Proton hides nvapi unless the GPU is NVIDIA (or forced), also a stray copy in the prefix */
     if (in_list(fname, nvapi) && !nvapi_enabled()) return -1;
-    if (proton_root.empty() && bundled_dxvk.empty() && bundled_vkd3d.empty() && bundled_nvapi.empty()) return 0;
+    if (proton_root.empty() && bundled_dxvk.empty() && bundled_vkd3d.empty() && bundled_nvapi.empty() && bundled_d7vk.empty()) return 0;
     static const char *const d3d11[] = { "d3d11.dll", "dxgi.dll", NULL };
     static const char *const d3d10[] = { "d3d10core.dll", "d3d10.dll", "d3d10_1.dll", NULL };
     static const char *const d3d9[] = { "d3d9.dll", NULL };
@@ -204,9 +213,9 @@ int tt_proton_search(const char *fname, char *out, size_t n)
     static const char *const d3d12[] = { "d3d12.dll", "d3d12core.dll", NULL };
     static const char *const ddraw[] = { "ddraw.dll", NULL };
     static bool warned;
-    if (!warned && (env_on("PROTON_USE_WINED3D") || env_on("PROTON_USE_WINED3D11") || env_on("PROTON_NO_D8VK") || env_on("PROTON_NO_D7VK"))) {
+    if (!warned && (env_on("PROTON_USE_WINED3D") || env_on("PROTON_USE_WINED3D11") || env_on("PROTON_NO_D8VK"))) {
         warned = true;
-        tt_log("PROTON_USE_WINED3D/PROTON_NO_D8VK/PROTON_NO_D7VK ignored: Titania uses DXVK, VKD3D-Proton and d7vk, never wined3d\n");
+        tt_log("PROTON_USE_WINED3D/PROTON_NO_D8VK ignored: Titania uses DXVK and VKD3D-Proton, never wined3d\n");
     }
     auto pick = [&](bool ok) { return ok ? 1 : 0; };
     /* Titania's own copy first, Proton's as the last fallback */
@@ -222,8 +231,20 @@ int tt_proton_search(const char *fname, char *out, size_t n)
     if (in_list(fname, d3d8)) return two(bundled_dxvk, "dxvk");
     if (in_list(fname, d3d12)) return two(bundled_vkd3d, "vkd3d-proton");
     if (in_list(fname, nvapi)) return two(bundled_nvapi, "nvapi");
+    /* PROTON_NO_D7VK: not d7vk; the rest of the search (the prefix's copy, then the builtin) as without one. Without a
+     * Vulkan device neither: d7vk creates a d3d9 object with every DirectDraw object and fails DirectDrawCreate without */
+    if (in_list(fname, ddraw)) {
+        if (env_on("PROTON_NO_D7VK")) return 0;
+        int r = two(bundled_d7vk, "d7vk");
+        if (r == 1 && !tt_vk_has_device()) {   /* asked only when there is a d7vk (once, in a child process: amd_gpu.cpp) */
+            static int logged;
+            if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED)) tt_log("no Vulkan device: ddraw.dll is the builtin DirectDraw (2D only), not d7vk\n");
+            *out = 0;
+            return 0;
+        }
+        return r;
+    }
     if (proton_root.empty()) return 0;
-    if (in_list(fname, ddraw)) return pick(exists_ci(comp_dir("d7vk"), fname, out, n));
     /* AMD's FSR 4 upgrade library, which Proton ships in contrib/ (src/amd_gpu.cpp, FSR4_UPGRADE) */
     if (TT_64 && !strcasecmp(fname, "amdxcffx64.dll")) return pick(exists_ci(proton_root + "/../contrib", fname, out, n));
     return 0;

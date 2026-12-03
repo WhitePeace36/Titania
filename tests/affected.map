@@ -49,9 +49,9 @@ LICENSE                 NONE
 .claude/*               NONE
 tests/affected.py       NONE
 tests/affected.map      NONE
-packaging/*             ^(install|steam tool|shortcuts|nvapi)
+packaging/*             ^(install|steam tool|shortcuts|nvapi|d7vk)
 # Proton/bundled components (DXVK, VKD3D-Proton, dxvk-nvapi): the loader and environment tests
-src/proton.cpp          ^(install|steam tool|nvapi|proton|anticheat)|DXVK|PROTON_NO_D3D11
+src/proton.cpp          ^(install|steam tool|nvapi|d7vk|proton|anticheat)|DXVK|PROTON_NO_D3D11
 
 # no exports a test calls: who uses them (WL = everything that runs on a compositor or presents)
 src/wayland.cpp         Wayland|Weston|KWin|on screen|remote swapchain|vkclear|d3d1[12]clear|d3dbench|DXVK|PROTON_NO_D3D11|^pace|^dwm|^dpi|^wlhints|^gdiwl|^opengl|^clipboard|^ime|^oledrag|^keyboard|^xwindow|^nonclient|^repaint
@@ -123,7 +123,7 @@ src/audio*.cpp          ^(audio|winmm|dsound|xaudio2|midi|mci|mfsession|avrt)
 src/midi_synth.cpp      ^(midi|mci|winmm)
 src/display.cpp         ^(display|dpi|dwm|vkinfo|d3d|window|nonclient)
 src/nonclient.cpp       ^(nonclient|window|dialog|combobox|comctl32|repaint|popup menu|dpi)
-src/ddraw.cpp           ^ddraw|DirectDraw
+src/ddraw.cpp           ^ddraw|DirectDraw|^d7vk
 src/pace.cpp            ^pace|^gdiwl|GDI pixels|layered|^repaint|^windows shown|^dwm
 src/fingerprint.*       ^(fingerprint|compat|ntdll|registry|security|files|rtl|iphlpapi|kernelext)
 src/diskdev.cpp         ^(fingerprint|files|ntdll)

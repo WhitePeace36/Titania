@@ -4,6 +4,7 @@
  */
 #include "titania.h"
 #include "fingerprint.h"
+#include "amd_gpu.h"
 #include <atomic>
 #include <sys/resource.h>
 #include <dlfcn.h>
@@ -3937,6 +3938,11 @@ int main(int argc, char **argv)
             if (!r) return 1;
             printf("%s\n", r);
             free(r);
+            return 0;
+        }
+        else if (!strcmp(argv[ai], "--vk-devices")) {
+            /* the host's Vulkan physical devices (amd_gpu.cpp tt_vk_has_device asks this in a child process) */
+            printf("%d\n", tt_vk_device_count());
             return 0;
         }
         else if (!strcmp(argv[ai], "--resolve")) {
