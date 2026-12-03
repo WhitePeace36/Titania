@@ -217,14 +217,6 @@ static void sweep_stale_tables(void)
 
 static int steal_hint;   /* tt_xwin_test_steal */
 
-int tt_xwin_index(HWND h)
-{
-    uint32_t v = (uint32_t)(uintptr_t)h, gen = v >> 16;
-    if (!gen || gen > 0x7FFF || (v & 3)) return -1;
-    int i = (int)((v & 0xFFFF) >> 2);
-    return i < TT_XWIN_MAX ? i : -1;
-}
-
 HWND tt_xwin_alloc(uint32_t tid, int *index)
 {
     if (!table_ready()) return NULL;

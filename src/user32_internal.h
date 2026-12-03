@@ -453,6 +453,17 @@ struct queue_ref {
 };
 static inline struct tt_msgq *my_queue(void) { return queue_of(tt_ensure_thread()); }
 static inline int hwnd_index(HWND h) { return tt_xwin_index(h); }
+/* tt_window_get: inline in the user32 group (PeekMessage, hit-testing and paint call it per window); user32.cpp
+ * keeps the out-of-line copy for every other file */
+static inline tt_window *window_get_inline(HWND h)
+{
+    int i = hwnd_index(h);
+    if (i < 0) return NULL;
+    tt_window *w = windows[i];
+    /* the generation must match too: a stale handle never reaches the window that reused its slot */
+    return (w && !w->destroyed && (uint32_t)(uintptr_t)w->hwnd == (uint32_t)(uintptr_t)h) ? w : NULL;
+}
+#define tt_window_get(h) window_get_inline(h)
 extern "C" char __executable_start[], etext[];
 static inline bool runtime_proc(const void *p) { return (const char *)p >= __executable_start && (const char *)p < etext; }
 static inline bool is_char_msg(UINT m) { return m == WM_CHAR || m == 0x0103 /* WM_DEADCHAR */ || m == WM_SYSCHAR || m == 0x0107 /* WM_SYSDEADCHAR */; }

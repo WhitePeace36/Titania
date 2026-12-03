@@ -21,7 +21,13 @@ void  tt_xwin_free(HWND h);
 void  tt_xwin_heal(HWND h, uint32_t tid);       /* our live window's slot names it again (it was taken) */
 bool  tt_xwin_test_slot(int i, uint64_t out[2], const uint64_t *set);
 void  tt_xwin_test_reclaim(void);
-int   tt_xwin_index(HWND h);                    /* table index of a well-formed HWND, or -1 */
+static inline int tt_xwin_index(HWND h)         /* table index of a well-formed HWND, or -1 */
+{
+    uint32_t v = (uint32_t)(uintptr_t)h, gen = v >> 16;
+    if (!gen || gen > 0x7FFF || (v & 3)) return -1;
+    int i = (int)((v & 0xFFFF) >> 2);
+    return i < TT_XWIN_MAX ? i : -1;
+}
 pid_t tt_xwin_owner(HWND h, uint32_t *tid);     /* the live process owning another process's window, or 0 */
 bool  tt_xwin_test_steal(HWND h);               /* test hook: h's slot as another process that took it and let go leaves it */
 

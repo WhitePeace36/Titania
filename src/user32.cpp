@@ -171,14 +171,7 @@ void tt_user32::win_unlink(tt_window *w)   /* win_lock held; w keeps its own nex
     w->lprev = NULL;
 }
 
-tt_window *tt_window_get(HWND h)
-{
-    int i = hwnd_index(h);
-    if (i < 0) return NULL;
-    tt_window *w = windows[i];
-    /* the generation must match too: a stale handle never reaches the window that reused its slot */
-    return (w && !w->destroyed && (uint32_t)(uintptr_t)w->hwnd == (uint32_t)(uintptr_t)h) ? w : NULL;
-}
+tt_window *(tt_window_get)(HWND h) { return window_get_inline(h); }   /* for the files outside user32_internal.h */
 
 /* Titania's own window procedures (builtin controls) are Unicode inside, whichever API made the window */
 __thread uint32_t tt_user32::thread_dpi_ctx;      /* 0: the process context (see "DPI & metrics") */
