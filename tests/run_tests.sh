@@ -858,6 +858,7 @@ wayland_tests() {  # compositor-label
         run_dxvk "d3d11clear (DXVK d3d11+dxgi)" "D3D11 OK" env DXVK_LOG_PATH="$DXLOG" ../titania d3d11clear.exe 60
         run_dxvk "d3d11clear vsync off (sync interval 0)" "D3D11 OK" env DXVK_LOG_PATH="$DXLOG" ../titania d3d11clear.exe 300 0 ${WL_UNPACED:+unpaced}
         run_dxvk "dcomp (DirectComposition: devices, targets, visual trees, surfaces, a composition swapchain shown in a window, paced)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe
+        run "dcomp: TITANIA_DCOMP=0 turns DirectComposition off (E_NOTIMPL)" "DCOMP OFF OK" env TITANIA_DCOMP=0 TITANIA_STRICT=1 ../titania dcomp.exe off
         # the composed window on screen: the swapchain's red, the clipped surface's 60x80 green at 100,50
         if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null; then
             sd=$(mktemp -d)
@@ -866,7 +867,7 @@ wayland_tests() {  # compositor-label
             sleep 0.5; (cd "$sd" && weston-screenshooter >/dev/null 2>&1); wait $gp; rm -f "$sd/out"
             png=$(ls "$sd"/*.png 2>/dev/null | head -1)
             if [ -n "$png" ]; then
-                run "DirectComposition on screen (a composition swapchain and a clipped surface)" "^ok" sh -c "python3 ../../gen/png_colors.py '$png' ff0000:100000 00ff00:4800 0000ff:1200 && echo ok"
+                run "DirectComposition on screen (a composition swapchain and a clipped surface)" "^ok" sh -c "python3 ../../gen/png_colors.py '$png' ff0000:100000 00ff00:4800 0000ff:1200 ffff00:100 && echo ok"
             else skip "DirectComposition on screen" "weston-screenshooter failed"; fi
             rm -rf "$sd"
         fi

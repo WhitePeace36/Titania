@@ -4,7 +4,9 @@
  *                        the root's content, a green surface on a child visual at 100,50 clipped to 60x80,
  *                        presented 60 times; "DCOMP SHOWN" and a hold of DCOMP_HOLD ms (the runner takes a
  *                        compositor screenshot: 4800 green pixels, a 1x1 blue surface scaled to
- *                        40x30 at 300,200, the rest of 400x300 red). Prints DCOMP OK. */
+ *                        40x30 at 300,200, a 10x10 yellow R8G8B8A8 surface at 0,0, the rest of 400x300 red).
+ *                        Prints DCOMP OK.
+ *   dcomp.exe off        with TITANIA_DCOMP=0: no DirectComposition (E_NOTIMPL). Prints DCOMP OFF OK. */
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
@@ -12,6 +14,8 @@
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <dcomp.h>
+#include <dxgi1_5.h>
+#include <d3d12.h>
 __CRT_UUID_DECL(IDCompositionVirtualSurface, 0xae471c51, 0x5f53, 0x4a24, 0x8d, 0x3e, 0xd0, 0xc3, 0x9c, 0x30, 0xb3, 0xf0)   /* missing in mingw's dcomp.h */
 
 static int fails;
@@ -141,10 +145,142 @@ static void test_api(HWND w, HWND w2)
     (void)w2;
 }
 
+/* IDXGIFactory2::CreateSwapChainForComposition and the swapchain's methods: what DXGI takes and refuses */
+static void test_swapchain_api(ID3D11Device *dev, IDXGIFactory2 *fac, const DXGI_SWAP_CHAIN_DESC1 &good)
+{
+    IDXGISwapChain1 *sc = (IDXGISwapChain1 *)1;
+    DXGI_SWAP_CHAIN_DESC1 d;
+    CHECK_HR(fac->CreateSwapChainForComposition(dev, &good, NULL, NULL), DXGI_ERROR_INVALID_CALL);
+    CHECK_HR(fac->CreateSwapChainForComposition(NULL, &good, NULL, &sc), DXGI_ERROR_INVALID_CALL);
+    CHECK(sc == NULL);
+    CHECK_HR(fac->CreateSwapChainForComposition(dev, NULL, NULL, &sc), DXGI_ERROR_INVALID_CALL);
+    d = good; d.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;        CHECK_HR(fac->CreateSwapChainForComposition(dev, &d, NULL, &sc), DXGI_ERROR_INVALID_CALL);   /* flip model only */
+    d = good; d.BufferCount = 1;                              CHECK_HR(fac->CreateSwapChainForComposition(dev, &d, NULL, &sc), DXGI_ERROR_INVALID_CALL);
+    d = good; d.Width = 0;                                    CHECK_HR(fac->CreateSwapChainForComposition(dev, &d, NULL, &sc), DXGI_ERROR_INVALID_CALL);   /* no window to size it */
+    d = good; d.Scaling = DXGI_SCALING_NONE;                  CHECK_HR(fac->CreateSwapChainForComposition(dev, &d, NULL, &sc), DXGI_ERROR_INVALID_CALL);
+    d = good; d.AlphaMode = DXGI_ALPHA_MODE_STRAIGHT;         CHECK_HR(fac->CreateSwapChainForComposition(dev, &d, NULL, &sc), DXGI_ERROR_INVALID_CALL);
+    d = good; d.Format = DXGI_FORMAT_R8G8_UNORM;              CHECK_HR(fac->CreateSwapChainForComposition(dev, &d, NULL, &sc), DXGI_ERROR_INVALID_CALL);
+    d = good; d.SampleDesc.Count = 4;                         CHECK_HR(fac->CreateSwapChainForComposition(dev, &d, NULL, &sc), DXGI_ERROR_INVALID_CALL);
+    CHECK(sc == NULL);
+    d = good; d.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    CHECK_HR(fac->CreateSwapChainForComposition(dev, &d, NULL, &sc), S_OK);
+    if (!sc) return;
+    /* one object for every face; its device and factory; a description of its own */
+    IDXGISwapChain4 *s4 = NULL; IDXGISwapChain2 *s2 = NULL;
+    CHECK_HR(sc->QueryInterface(__uuidof(IDXGISwapChain4), (void **)&s4), S_OK);
+    CHECK_HR(sc->QueryInterface(__uuidof(IDXGISwapChain2), (void **)&s2), S_OK);
+    CHECK((void *)s4 == (void *)sc && (void *)s2 == (void *)sc);
+    ID3D11Device *dd = NULL; IDXGIFactory2 *ff = NULL;
+    CHECK_HR(sc->GetDevice(__uuidof(ID3D11Device), (void **)&dd), S_OK);
+    CHECK(dd == dev);
+    if (dd) dd->Release();
+    CHECK_HR(sc->GetParent(__uuidof(IDXGIFactory2), (void **)&ff), S_OK);
+    CHECK(ff != NULL);
+    if (ff) ff->Release();
+    DXGI_SWAP_CHAIN_DESC1 got = {};
+    CHECK_HR(sc->GetDesc1(&got), S_OK);
+    CHECK(got.Width == 400 && got.Height == 300 && got.Format == DXGI_FORMAT_B8G8R8A8_UNORM && got.BufferCount == 2 && got.Flags == d.Flags);
+    DXGI_SWAP_CHAIN_DESC old = {};
+    CHECK_HR(sc->GetDesc(&old), S_OK);
+    CHECK(old.BufferDesc.Width == 400 && old.OutputWindow == NULL && old.Windowed && old.SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL);
+    HWND h = (HWND)1;
+    CHECK_HR(sc->GetHwnd(&h), DXGI_ERROR_INVALID_CALL);   /* no window */
+    CHECK(h == NULL);
+    CHECK_HR(sc->SetFullscreenState(TRUE, NULL), DXGI_ERROR_INVALID_CALL);
+    /* buffers: 0 is the one drawn into, the same object each time */
+    ID3D11Texture2D *b0 = NULL, *b1 = NULL, *bx = (ID3D11Texture2D *)1;
+    CHECK_HR(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&b0), S_OK);
+    CHECK_HR(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&b1), S_OK);
+    CHECK(b0 && b0 == b1);
+    CHECK_HR(sc->GetBuffer(5, __uuidof(ID3D11Texture2D), (void **)&bx), DXGI_ERROR_INVALID_CALL);
+    CHECK(bx == NULL);
+    CHECK_HR(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), NULL), E_INVALIDARG);
+    /* resize: refused while the program holds a buffer, then the new size */
+    CHECK_HR(sc->ResizeBuffers(0, 200, 100, DXGI_FORMAT_UNKNOWN, d.Flags), DXGI_ERROR_INVALID_CALL);
+    if (b1) b1->Release();
+    if (b0) b0->Release();
+    CHECK_HR(sc->ResizeBuffers(0, 200, 100, DXGI_FORMAT_R8G8_UNORM, d.Flags), DXGI_ERROR_INVALID_CALL);
+    CHECK_HR(sc->ResizeBuffers(0, 200, 100, DXGI_FORMAT_UNKNOWN, d.Flags), S_OK);
+    CHECK_HR(sc->GetDesc1(&got), S_OK);
+    CHECK(got.Width == 200 && got.Height == 100 && got.Format == DXGI_FORMAT_B8G8R8A8_UNORM);
+    UINT w = 0, hh = 0;
+    if (s2) {
+        CHECK_HR(s2->SetSourceSize(300, 50), E_INVALIDARG);   /* larger than the buffers */
+        CHECK_HR(s2->SetSourceSize(150, 50), S_OK);
+        CHECK_HR(s2->GetSourceSize(&w, &hh), S_OK);
+        CHECK(w == 150 && hh == 50);
+        /* the frame latency object (asked for at creation) */
+        CHECK_HR(s2->SetMaximumFrameLatency(0), E_INVALIDARG);
+        CHECK_HR(s2->SetMaximumFrameLatency(2), S_OK);
+        UINT lat = 0;
+        CHECK_HR(s2->GetMaximumFrameLatency(&lat), S_OK);
+        CHECK(lat == 2);
+        HANDLE wo = s2->GetFrameLatencyWaitableObject();
+        CHECK(wo != NULL);
+        if (wo) { CHECK(WaitForSingleObject(wo, 1000) == WAIT_OBJECT_0); CloseHandle(wo); }
+        DXGI_MATRIX_3X2_F m = { 2, 1, 0, 2, 0, 0 };
+        CHECK_HR(s2->SetMatrixTransform(&m), E_INVALIDARG);   /* scale and translation only */
+    }
+    /* presents: a test present, an out-of-range interval, a counted one */
+    CHECK_HR(sc->Present(0, DXGI_PRESENT_TEST), S_OK);
+    CHECK_HR(sc->Present(5, 0), DXGI_ERROR_INVALID_CALL);
+    UINT n = 9;
+    CHECK_HR(sc->Present(0, 0), S_OK);
+    CHECK_HR(sc->GetLastPresentCount(&n), S_OK);
+    CHECK(n == 1);
+    /* private data */
+    static const GUID key = { 0x1234, 0, 0, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+    UINT sz = 0; char buf[8] = {};
+    CHECK_HR(sc->GetPrivateData(key, &sz, buf), DXGI_ERROR_NOT_FOUND);
+    CHECK_HR(sc->SetPrivateData(key, 5, "name"), S_OK);
+    sz = sizeof buf;
+    CHECK_HR(sc->GetPrivateData(key, &sz, buf), S_OK);
+    CHECK(sz == 5 && !strcmp(buf, "name"));
+    sz = 2;
+    CHECK_HR(sc->GetPrivateData(key, &sz, buf), DXGI_ERROR_MORE_DATA);
+    if (s4) s4->Release();
+    if (s2) s2->Release();
+    /* a swapchain without the latency object has no latency to set */
+    sc->Release(); sc = NULL;
+    CHECK_HR(fac->CreateSwapChainForComposition(dev, &good, NULL, &sc), S_OK);
+    if (sc) {
+        IDXGISwapChain2 *x2 = NULL;
+        sc->QueryInterface(__uuidof(IDXGISwapChain2), (void **)&x2);
+        if (x2) { CHECK_HR(x2->SetMaximumFrameLatency(2), DXGI_ERROR_INVALID_CALL); CHECK(x2->GetFrameLatencyWaitableObject() == NULL); x2->Release(); }
+        sc->Release();
+    }
+}
+/* review 107 H2: a D3D12 command queue gets DXGI's own answer (DXVK: E_NOTIMPL), not a swapchain nobody shows */
+static void test_d3d12(IDXGIFactory2 *fac, const DXGI_SWAP_CHAIN_DESC1 &sd)
+{
+    HMODULE m = LoadLibraryW(L"d3d12.dll");
+    PFN_D3D12_CREATE_DEVICE create = m ? (PFN_D3D12_CREATE_DEVICE)(void *)GetProcAddress(m, "D3D12CreateDevice") : NULL;
+    ID3D12Device *dev = NULL;
+    if (!create || FAILED(create(NULL, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void **)&dev)) || !dev) { printf("skip: no D3D12 device\n"); return; }
+    D3D12_COMMAND_QUEUE_DESC qd = {};
+    ID3D12CommandQueue *q = NULL;
+    if (SUCCEEDED(dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void **)&q)) && q) {
+        IDXGISwapChain1 *sc = NULL;
+        HRESULT hr = fac->CreateSwapChainForComposition(q, &sd, NULL, &sc);
+        CHECK(FAILED(hr) && sc == NULL);
+        if (sc) sc->Release();
+        q->Release();
+    }
+    dev->Release();
+}
+
 int main(int argc, char **argv)
 {
-    (void)argc; (void)argv;
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc > 1 && !strcmp(argv[1], "off")) {   /* TITANIA_DCOMP=0 (review 107 H2: the switch left DComp on) */
+        IDCompositionDevice *d = (IDCompositionDevice *)1;
+        CHECK_HR(DCompositionCreateDevice(NULL, __uuidof(IDCompositionDevice), (void **)&d), E_NOTIMPL);
+        CHECK(d == NULL);
+        CHECK_HR(DCompositionCreateDevice3(NULL, __uuidof(IDCompositionDesktopDevice), (void **)&d), E_NOTIMPL);
+        if (fails) { printf("%d failures\n", fails); return 1; }
+        printf("DCOMP OFF OK\n");
+        return 0;
+    }
     WNDCLASSW wc = {}; wc.lpfnWndProc = proc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"dcomptest";
     RegisterClassW(&wc);
     RECT rr = { 0, 0, 400, 300 }; AdjustWindowRect(&rr, WS_OVERLAPPEDWINDOW, FALSE);
@@ -170,14 +306,15 @@ int main(int argc, char **argv)
     CHECK_HR(DCompositionCreateDevice3((IUnknown *)ctx, __uuidof(IDCompositionDevice), (void **)&d1), E_INVALIDARG);   /* not a rendering device */
     CHECK(d1 == NULL);
     if (!d) return 1;
-    /* the composition swapchain: DXVK makes it (Titania turns DXVK's option on), presenting to no window */
+    /* the composition swapchain: Titania's (DXVK has none), presenting to no window */
     DXGI_SWAP_CHAIN_DESC1 sd = {};
     sd.Width = 400; sd.Height = 300; sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; sd.SampleDesc.Count = 1; sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     sd.BufferCount = 2; sd.Scaling = DXGI_SCALING_STRETCH; sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL; sd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
     IDXGISwapChain1 *sc = NULL;
+    test_swapchain_api(dev, fac, sd);
     CHECK_HR(fac->CreateSwapChainForComposition(dev, &sd, NULL, &sc), S_OK);
     if (!sc) { printf("%d failures\n", fails + 1); return 1; }
-    void *vptr = *(void **)sc;
+    test_d3d12(fac, sd);
     IDCompositionTarget *t = NULL; IDCompositionVisual2 *root = NULL, *kid = NULL;
     CHECK_HR(d->CreateTargetForHwnd(w, TRUE, &t), S_OK);
     CHECK_HR(d->CreateVisual(&root), S_OK); CHECK_HR(d->CreateVisual(&kid), S_OK);
@@ -222,7 +359,13 @@ int main(int argc, char **argv)
 
     /* the tree: the swapchain fills the window, the surface sits at 100,50 clipped to 60x80 */
     CHECK_HR(root->SetContent(sc), S_OK);
-    CHECK(*(void **)sc != vptr);   /* its presents come through dcomp now */
+    /* review 107 H2: a swapchain made for a window is not composition content (it was taken and never shown) */
+    {
+        DXGI_SWAP_CHAIN_DESC1 hd = sd; IDXGISwapChain1 *hsc = NULL;
+        hd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        CHECK_HR(fac->CreateSwapChainForHwnd(dev, w2, &hd, NULL, NULL, &hsc), S_OK);
+        if (hsc) { CHECK_HR(kid->SetContent(hsc), E_INVALIDARG); hsc->Release(); }
+    }
     CHECK_HR(kid->SetContent(s), S_OK);
     CHECK_HR(kid->SetOffsetX(100.0f), S_OK); CHECK_HR(kid->SetOffsetY(50.0f), S_OK);
     D2D_RECT_F clip = { 0, 0, 60, 80 };
@@ -241,6 +384,16 @@ int main(int argc, char **argv)
     CHECK_HR(solid->SetOffsetX(300.0f), S_OK); CHECK_HR(solid->SetOffsetY(200.0f), S_OK);
     CHECK_HR(solid->SetContent(one), S_OK);
     CHECK_HR(root->AddVisual(solid, TRUE, kid), S_OK);
+    /* review 107 L6: an R8G8B8A8 surface (composed only if B8G8R8A8 before): yellow, 10x10 at 0,0 */
+    IDCompositionSurface *rgba = NULL; IDCompositionVisual2 *rv = NULL;
+    CHECK_HR(d->CreateSurface(10, 10, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_ALPHA_MODE_IGNORE, &rgba), S_OK);
+    CHECK_HR(d->CreateVisual(&rv), S_OK);
+    if (!rgba || !rv) return 1;
+    CHECK_HR(rgba->BeginDraw(NULL, __uuidof(ID3D11Texture2D), (void **)&tex, &off), S_OK);
+    if (tex) { clear(dev, ctx, tex, 1, 1, 0); tex->Release(); }
+    CHECK_HR(rgba->EndDraw(), S_OK);
+    CHECK_HR(rv->SetContent(rgba), S_OK);
+    CHECK_HR(root->AddVisual(rv, FALSE, NULL), S_OK);
     CHECK_HR(t->SetRoot(root), S_OK);
     long long (WINAPI *hook)(void) = (long long (WINAPI *)(void))GetProcAddress(GetModuleHandleW(L"dcomp.dll"), "TitaniaDcompTest");
     long long before = hook ? hook() : -1;
@@ -261,19 +414,32 @@ int main(int argc, char **argv)
     long long after = hook ? hook() : -1;
     long long composed = (after & 0xFFFFFFFF) - (before & 0xFFFFFFFF), drawn = (after >> 32) - (before >> 32);
     printf("presented %d frames in %.2fs (%.1f fps), %lld composed, %lld quads drawn\n", frames, secs, frames / secs, composed, drawn);
-    if (hook && hook() >= 0) CHECK(composed >= frames && drawn >= frames);   /* the Commit and every present composed the window, the scaled one drawn */
+    if (hook && hook() >= 0) CHECK(composed == frames + 1 && drawn >= 2 * frames);   /* the Commit and every present composed the window once, the scaled and the RGBA one drawn */
     CHECK(frames / secs < 360.0);   /* paced: the window's swapchain presents with the same interval */
+    if (hook && hook() >= 0) {
+        /* review 107 M3: a Commit with nothing changed composes nothing (the presents did; it composed again) */
+        long long c0 = hook() & 0xFFFFFFFF;
+        CHECK_HR(d->Commit(), S_OK);
+        CHECK((hook() & 0xFFFFFFFF) == c0);
+        /* review 107 L7: a surface being drawn is not composed half-drawn: a present meanwhile composes nothing,
+         * the Commit after EndDraw does */
+        CHECK_HR(one->BeginDraw(NULL, __uuidof(ID3D11Texture2D), (void **)&tex, &off), S_OK);
+        if (tex) tex->Release();
+        CHECK_HR(sc->Present(0, 0), S_OK);
+        CHECK((hook() & 0xFFFFFFFF) == c0);
+        CHECK_HR(one->EndDraw(), S_OK);
+        CHECK_HR(d->Commit(), S_OK);
+        CHECK((hook() & 0xFFFFFFFF) == c0 + 1);
+    }
     const char *hold = getenv("DCOMP_HOLD");
     if (hold) { printf("DCOMP SHOWN\n"); pump((DWORD)atoi(hold)); }
-    /* the swapchain is no visual's content any more: its own vtable again, and it presents as before */
+    /* the swapchain is no visual's content any more: it presents as before (nothing shown) */
     CHECK_HR(root->SetContent(NULL), S_OK);
-    CHECK(*(void **)sc == vptr);
     CHECK_HR(sc->Present(0, 0), S_OK);
     if (bb) bb->Release();
     /* objects released in any order */
     CHECK_HR(root->SetContent(sc), S_OK);
-    t->Release(); root->Release(); kid->Release(); s->Release(); solid->Release(); one->Release();
-    CHECK(*(void **)sc == vptr);   /* the tree went: the hook went with it */
+    t->Release(); root->Release(); kid->Release(); s->Release(); solid->Release(); one->Release(); rv->Release(); rgba->Release();
     sc->Release(); d->Release();
     fac->Release(); ad->Release(); xd->Release(); ctx->Release(); dev->Release();
     DestroyWindow(w); DestroyWindow(w2);

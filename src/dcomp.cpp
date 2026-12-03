@@ -75,7 +75,7 @@ ULONG rel(void *o) { return o ? vf<ULONG (WINAPI *)(void *)>(o, 2)(o) : 0; }
 void ref(void *o) { if (o) vf<ULONG (WINAPI *)(void *)>(o, 1)(o); }
 HRESULT qi(void *o, const GUID &iid, void **out) { *out = NULL; return o ? vf<HRESULT (WINAPI *)(void *, const GUID *, void **)>(o, 0)(o, &iid, out) : E_POINTER; }
 enum { DEV_CreateTexture2D = 5, DEV_CreateRenderTargetView = 9, DEV_GetImmediateContext = 40,
-       CTX_CopySubresourceRegion = 46, CTX_ClearRenderTargetView = 50,
+       CTX_CopySubresourceRegion = 46, CTX_CopyResource = 47, CTX_ClearRenderTargetView = 50,
        TEX_GetDesc = 10, DXGIDEV_GetAdapter = 7, DXGIOBJ_GetParent = 6, FAC_CreateSwapChainForHwnd = 15,
        SC_GetDevice = 7, SC_Present = 8, SC_GetBuffer = 9, SC_ResizeBuffers = 13, SC_GetDesc1 = 18, SC_Present1 = 22 };
 enum { DXGI_FORMAT_B8G8R8A8_UNORM = 87 };
@@ -219,65 +219,341 @@ struct Surface;
 struct RectClip;
 std::vector<Target *> targets;   /* live ones, every device's */
 
-/* a swapchain that is the content of a visual: its Present/Present1 run through here */
-struct Hook { void *sc; void **orig; void **copy; int users; };
-std::vector<Hook *> hooks;
-enum { VT_COPY = 64 };            /* entries copied: IDXGISwapChain4's 41, DXVK's destructors and some room */
-thread_local int presenting;      /* a Present inside our hook (DXVK's Present calling Present1) is not composed twice */
-void on_present(void *sc, UINT sync);
-/* every vtable copy ever made and the vtable it copies (never freed: a thread may be inside a call through a
- * copy while the hook goes); under the lock */
-std::vector<std::pair<void **, void **>> copies;
-/* the swapchain's own vtable, whether hooked or not (a present racing with hook_drop still goes through) */
-void **orig_vtable(void *sc)
+/* ------------------------------------------------------------------ composition swapchains
+ * IDXGIFactory2::CreateSwapChainForComposition with a D3D11 device makes one of these (dxgi.dll is DXVK's,
+ * which has no such swapchain: `install_factory_hook` puts ours into that one vtable entry of its factory
+ * class, every other entry and every other kind of device stay DXVK's). The program draws into buffer 0
+ * (a texture of ours on its device); Present copies what it drew (the dirty rectangles of Present1) into the
+ * front texture and composes the targets showing the swapchain, on the presenting thread. Buffer 0 keeps its
+ * content across presents (as a flip-sequential swapchain's buffers hold the previous frames). */
+TT_GUID(IID_IDXGIObject, 0xaec22fb8, 0x76f3, 0x4639, 0x9b, 0xe0, 0x28, 0xeb, 0x43, 0xa6, 0x7a, 0x2e);
+TT_GUID(IID_IDXGIDeviceSubObject, 0x3d3e0379, 0xf9de, 0x4d58, 0xbb, 0x6c, 0x18, 0xd6, 0x29, 0x92, 0xf1, 0xa6);
+TT_GUID(IID_IDXGISwapChain, 0x310d36a0, 0xd2e7, 0x4c0a, 0xaa, 0x04, 0x6a, 0x9d, 0x23, 0xb8, 0x88, 0x6a);
+TT_GUID(IID_IDXGISwapChain2, 0xa8be2ac4, 0x199f, 0x4946, 0xb3, 0x31, 0x79, 0x59, 0x9f, 0xb9, 0x8d, 0xe7);
+TT_GUID(IID_IDXGISwapChain3, 0x94d99bdb, 0xf1f8, 0x4ab0, 0xb2, 0x36, 0x7d, 0xa0, 0x17, 0x0e, 0xda, 0xb1);
+TT_GUID(IID_IDXGISwapChain4, 0x3d585d5a, 0xbd4a, 0x489e, 0xb1, 0xf4, 0x3d, 0xbc, 0xb6, 0x45, 0x2f, 0xfb);
+TT_GUID(IID_IDXGIFactory1, 0x770aae78, 0xf26f, 0x4dba, 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87);
+TT_GUID(IID_tt_dcomp_swapchain, 0x7a1e0d0c, 0x5b9e, 0x4c61, 0x9f, 0x2d, 0x10, 0x7d, 0xc0, 0x4d, 0x50, 0x02);
+constexpr HRESULT DXGI_ERROR_INVALID_CALL_ = (HRESULT)0x887A0001;
+constexpr HRESULT DXGI_ERROR_NOT_FOUND_ = (HRESULT)0x887A0002;
+constexpr HRESULT DXGI_ERROR_FRAME_STATISTICS_DISJOINT_ = (HRESULT)0x887A000B;
+struct Rational { UINT num, den; };
+struct ModeDesc { UINT w, h; Rational rate; UINT format, scanline, scaling; };
+struct SwapDesc { ModeDesc mode; UINT count_s, quality_s, usage, buffers; HWND window; BOOL windowed; UINT effect, flags; };
+struct SwapStats { UINT present_count, refresh_count, sync_refresh_count; int64_t sync_qpc, sync_gpu; };
+struct PresentParams { UINT ndirty; RECT *dirty; RECT *scroll; POINT *offset; };
+struct RGBA { float r, g, b, a; };
+/* IDXGISwapChain4 (dxgi1_5.h), in vtable order */
+struct IDXGISwapChain4_ : tt::IUnknown {
+    virtual HRESULT WINAPI SetPrivateData(const GUID &g, UINT n, const void *d) = 0;
+    virtual HRESULT WINAPI SetPrivateDataInterface(const GUID &g, tt::IUnknown *u) = 0;
+    virtual HRESULT WINAPI GetPrivateData(const GUID &g, UINT *n, void *d) = 0;
+    virtual HRESULT WINAPI GetParent(const GUID &iid, void **out) = 0;
+    virtual HRESULT WINAPI GetDevice(const GUID &iid, void **out) = 0;
+    virtual HRESULT WINAPI Present(UINT sync, UINT flags) = 0;
+    virtual HRESULT WINAPI GetBuffer(UINT i, const GUID &iid, void **out) = 0;
+    virtual HRESULT WINAPI SetFullscreenState(BOOL fs, void *output) = 0;
+    virtual HRESULT WINAPI GetFullscreenState(BOOL *fs, void **output) = 0;
+    virtual HRESULT WINAPI GetDesc(SwapDesc *d) = 0;
+    virtual HRESULT WINAPI ResizeBuffers(UINT count, UINT w, UINT h, UINT fmt, UINT flags) = 0;
+    virtual HRESULT WINAPI ResizeTarget(const ModeDesc *m) = 0;
+    virtual HRESULT WINAPI GetContainingOutput(void **out) = 0;
+    virtual HRESULT WINAPI GetFrameStatistics(SwapStats *s) = 0;
+    virtual HRESULT WINAPI GetLastPresentCount(UINT *n) = 0;
+    virtual HRESULT WINAPI GetDesc1(SwapDesc1 *d) = 0;
+    virtual HRESULT WINAPI GetFullscreenDesc(void *d) = 0;
+    virtual HRESULT WINAPI GetHwnd(HWND *h) = 0;
+    virtual HRESULT WINAPI GetCoreWindow(const GUID &iid, void **out) = 0;
+    virtual HRESULT WINAPI Present1(UINT sync, UINT flags, const PresentParams *p) = 0;
+    virtual BOOL WINAPI IsTemporaryMonoSupported() = 0;
+    virtual HRESULT WINAPI GetRestrictToOutput(void **out) = 0;
+    virtual HRESULT WINAPI SetBackgroundColor(const RGBA *c) = 0;
+    virtual HRESULT WINAPI GetBackgroundColor(RGBA *c) = 0;
+    virtual HRESULT WINAPI SetRotation(UINT r) = 0;
+    virtual HRESULT WINAPI GetRotation(UINT *r) = 0;
+    virtual HRESULT WINAPI SetSourceSize(UINT w, UINT h) = 0;
+    virtual HRESULT WINAPI GetSourceSize(UINT *w, UINT *h) = 0;
+    virtual HRESULT WINAPI SetMaximumFrameLatency(UINT n) = 0;
+    virtual HRESULT WINAPI GetMaximumFrameLatency(UINT *n) = 0;
+    virtual HANDLE WINAPI GetFrameLatencyWaitableObject() = 0;
+    virtual HRESULT WINAPI SetMatrixTransform(const M3x2 *m) = 0;
+    virtual HRESULT WINAPI GetMatrixTransform(M3x2 *m) = 0;
+    virtual UINT WINAPI GetCurrentBackBufferIndex() = 0;
+    virtual HRESULT WINAPI CheckColorSpaceSupport(UINT cs, UINT *support) = 0;
+    virtual HRESULT WINAPI SetColorSpace1(UINT cs) = 0;
+    virtual HRESULT WINAPI ResizeBuffers1(UINT count, UINT w, UINT h, UINT fmt, UINT flags, const UINT *masks, tt::IUnknown *const *queues) = 0;
+    virtual HRESULT WINAPI SetHDRMetaData(UINT type, UINT size, void *data) = 0;
+};
+struct SwapChain;
+void compose_showing(SwapChain *sc, UINT sync);
+template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
+bool fmt_composable(UINT f) { return f == 87 /* B8G8R8A8 */ || f == 28 /* R8G8B8A8 */ || f == 10 /* R16G16B16A16_FLOAT */ || f == 24 /* R10G10B10A2 */; }
+/* a texture for a swapchain buffer: render target and shader resource (+ unordered access if asked) */
+void *sc_texture(void *dev, UINT w, UINT h, UINT fmt, UINT usage)
 {
-    void **vt = *(void ***)sc;
-    Lock l;
-    for (auto &c : copies) if (c.first == vt) return c.second;
-    return vt;
+    TexDesc d = { w, h, 1, 1, fmt, 1, 0, 0, 0x20 | 0x8 | (usage & 0x400 /* DXGI_USAGE_UNORDERED_ACCESS */ ? 0x80u : 0u), 0, 0 };
+    void *t = NULL;
+    if (vf<HRESULT (WINAPI *)(void *, const TexDesc *, const void *, void **)>(dev, DEV_CreateTexture2D)(dev, &d, NULL, &t) < 0) return NULL;
+    return t;
 }
-HRESULT WINAPI hk_present(void *sc, UINT sync, UINT flags)
-{
-    void **orig = orig_vtable(sc);
-    presenting++;
-    HRESULT hr = ((HRESULT (WINAPI *)(void *, UINT, UINT))orig[SC_Present])(sc, sync, flags);
-    presenting--;
-    if (!presenting && hr >= 0 && !(flags & 1 /* DXGI_PRESENT_TEST */)) on_present(sc, sync);
-    return hr;
-}
-HRESULT WINAPI hk_present1(void *sc, UINT sync, UINT flags, const void *params)
-{
-    void **orig = orig_vtable(sc);
-    presenting++;
-    HRESULT hr = ((HRESULT (WINAPI *)(void *, UINT, UINT, const void *))orig[SC_Present1])(sc, sync, flags, params);
-    presenting--;
-    if (!presenting && hr >= 0 && !(flags & 1)) on_present(sc, sync);
-    return hr;
-}
-/* under the lock */
-void hook_add(void *sc)
-{
-    for (Hook *h : hooks) if (h->sc == sc) { h->users++; return; }
-    void **vt = *(void ***)sc;
-    Hook *h = new Hook{ sc, vt, new void *[VT_COPY + 2], 1 };
-    memcpy(h->copy, vt - 2, (VT_COPY + 2) * sizeof(void *));   /* offset-to-top and type info come along */
-    h->copy[2 + SC_Present] = (void *)hk_present;
-    h->copy[2 + SC_Present1] = (void *)hk_present1;
-    *(void ***)sc = h->copy + 2;
-    hooks.push_back(h);
-    copies.push_back({ h->copy + 2, vt });
-}
-void hook_drop(void *sc)
-{
-    for (size_t i = 0; i < hooks.size(); i++) {
-        Hook *h = hooks[i];
-        if (h->sc != sc || --h->users > 0) continue;
-        if (*(void ***)sc == h->copy + 2) *(void ***)sc = h->orig;
-        hooks.erase(hooks.begin() + (long)i);
-        /* the copy stays allocated: another thread may be inside a call through it right now */
-        delete h;
-        return;
+struct SwapChain final : IDXGISwapChain4_ {
+    LONG refs = 1;
+    void *dev = NULL, *factory = NULL, *output = NULL;   /* referenced: ID3D11Device, the factory, the restrict-to output */
+    void *back = NULL, *front = NULL;                    /* ID3D11Texture2D: buffer 0, what was presented last */
+    SwapDesc1 desc = {};
+    UINT presents = 0, latency = 1, src_w = 0, src_h = 0, rotation = 1 /* IDENTITY */, colorspace = 0;
+    M3x2 matrix = { 1, 0, 0, 1, 0, 0 };
+    RGBA bg = { 0, 0, 0, 0 };
+    HANDLE waitable = NULL;   /* the frame latency semaphore (DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) */
+    struct Priv { GUID g; std::vector<uint8_t> data; tt::IUnknown *u; };
+    std::vector<Priv> priv;
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+        if (!r) {
+            for (Priv &p : priv) if (p.u) p.u->Release();
+            rel(back); rel(front); rel(output); rel(factory); rel(dev);
+            if (waitable) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(waitable);
+            delete this;
+        }
+        return (ULONG)r;
     }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (iid == IID_IUnknown || iid == IID_IDXGIObject || iid == IID_IDXGIDeviceSubObject || iid == IID_IDXGISwapChain || iid == IID_IDXGISwapChain1
+            || iid == IID_IDXGISwapChain2 || iid == IID_IDXGISwapChain3 || iid == IID_IDXGISwapChain4 || iid == IID_tt_dcomp_swapchain) {
+            AddRef(); *out = static_cast<IDXGISwapChain4_ *>(this); return S_OK;
+        }
+        *out = NULL;
+        return E_NOINTERFACE;
+    }
+    Priv *find(const GUID &g) { for (Priv &p : priv) if (p.g == g) return &p; return NULL; }
+    HRESULT WINAPI SetPrivateData(const GUID &g, UINT n, const void *d) override
+    {
+        if (n && !d) return E_INVALIDARG;
+        Lock l;
+        Priv *p = find(g);
+        if (p && p->u) { p->u->Release(); p->u = NULL; }
+        if (!d) { if (p) priv.erase(priv.begin() + (p - priv.data())); return S_OK; }   /* NULL data removes the entry */
+        if (!p) { priv.push_back({ g, {}, NULL }); p = &priv.back(); }
+        p->data.assign((const uint8_t *)d, (const uint8_t *)d + n);
+        return S_OK;
+    }
+    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, tt::IUnknown *u) override
+    {
+        Lock l;
+        Priv *p = find(g);
+        if (u) u->AddRef();
+        if (p && p->u) p->u->Release();
+        if (!u) { if (p) priv.erase(priv.begin() + (p - priv.data())); return S_OK; }
+        if (!p) { priv.push_back({ g, {}, NULL }); p = &priv.back(); }
+        p->data.clear(); p->u = u;
+        return S_OK;
+    }
+    HRESULT WINAPI GetPrivateData(const GUID &g, UINT *n, void *d) override
+    {
+        if (!n) return E_INVALIDARG;
+        Lock l;
+        Priv *p = find(g);
+        if (!p) { *n = 0; return DXGI_ERROR_NOT_FOUND_; }
+        UINT need = p->u ? (UINT)sizeof(void *) : (UINT)p->data.size();
+        if (!d) { *n = need; return S_OK; }
+        if (*n < need) { *n = need; return (HRESULT)0x887A0003 /* DXGI_ERROR_MORE_DATA */; }
+        if (p->u) { p->u->AddRef(); memcpy(d, &p->u, sizeof(void *)); }
+        else if (need) memcpy(d, p->data.data(), need);
+        *n = need;
+        return S_OK;
+    }
+    HRESULT WINAPI GetParent(const GUID &iid, void **out) override { if (!out) return E_INVALIDARG; return qi(factory, iid, out); }
+    HRESULT WINAPI GetDevice(const GUID &iid, void **out) override { if (!out) return E_INVALIDARG; return qi(dev, iid, out); }
+    HRESULT present(UINT sync, UINT flags, const PresentParams *p)
+    {
+        if (sync > 4) return DXGI_ERROR_INVALID_CALL_;
+        if (flags & 1 /* DXGI_PRESENT_TEST */) return S_OK;
+        void *ctx = NULL;
+        vf<void (WINAPI *)(void *, void **)>(dev, DEV_GetImmediateContext)(dev, &ctx);
+        if (!ctx) return DXGI_ERROR_INVALID_CALL_;
+        {
+            Lock l;
+            /* only what the program says it changed, where it says so; everything at the first present */
+            if (p && p->ndirty && p->dirty && presents) {
+                for (UINT i = 0; i < p->ndirty && i < 1024; i++) {
+                    RECT r = p->dirty[i];
+                    r.left = std::max(r.left, (LONG)0); r.top = std::max(r.top, (LONG)0);
+                    r.right = std::min(r.right, (LONG)desc.w); r.bottom = std::min(r.bottom, (LONG)desc.h);
+                    if (r.right <= r.left || r.bottom <= r.top) continue;
+                    Box b = { (UINT)r.left, (UINT)r.top, 0, (UINT)r.right, (UINT)r.bottom, 1 };
+                    vf<void (WINAPI *)(void *, void *, UINT, UINT, UINT, UINT, void *, UINT, const Box *)>(ctx, CTX_CopySubresourceRegion)(ctx, front, 0, (UINT)r.left, (UINT)r.top, 0, back, 0, &b);
+                }
+            } else vf<void (WINAPI *)(void *, void *, void *)>(ctx, CTX_CopyResource)(ctx, front, back);
+            presents++;
+        }
+        rel(ctx);
+        compose_showing(this, sync);
+        if (waitable) k32<BOOL (WINAPI *)(HANDLE, LONG, LONG *)>("ReleaseSemaphore")(waitable, 1, NULL);
+        return S_OK;
+    }
+    HRESULT WINAPI Present(UINT sync, UINT flags) override { return present(sync, flags, NULL); }
+    HRESULT WINAPI Present1(UINT sync, UINT flags, const PresentParams *p) override { return present(sync, flags, p); }   /* (NULL: everything, as DXVK takes it) */
+    HRESULT WINAPI GetBuffer(UINT i, const GUID &iid, void **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = NULL;
+        /* flip model on D3D11: buffer 0 is the one the program draws into */
+        if (i >= desc.buffers) return DXGI_ERROR_INVALID_CALL_;
+        if (i) return DXGI_ERROR_INVALID_CALL_;
+        Lock l;
+        return qi(back, iid, out);
+    }
+    HRESULT WINAPI SetFullscreenState(BOOL fs, void *) override { return fs ? DXGI_ERROR_INVALID_CALL_ : S_OK; }
+    HRESULT WINAPI GetFullscreenState(BOOL *fs, void **output_) override { if (fs) *fs = FALSE; if (output_) *output_ = NULL; return S_OK; }
+    HRESULT WINAPI GetDesc(SwapDesc *d) override
+    {
+        if (!d) return E_INVALIDARG;
+        Lock l;
+        *d = SwapDesc{ { desc.w, desc.h, { 0, 0 }, desc.format, 0, 0 }, desc.count_s, desc.quality_s, desc.usage, desc.buffers, NULL, TRUE, desc.effect, desc.flags };
+        return S_OK;
+    }
+    HRESULT WINAPI ResizeBuffers(UINT count, UINT w, UINT h, UINT fmt, UINT flags) override
+    {
+        if (count == 1 || count > 16 || (fmt && !fmt_composable(fmt)) || w > 16384 || h > 16384) return DXGI_ERROR_INVALID_CALL_;
+        Lock l;
+        /* the program must have let go of buffer 0 (as DXGI requires) */
+        ref(back);
+        if (rel(back) > 1) return DXGI_ERROR_INVALID_CALL_;
+        UINT nw = w ? w : desc.w, nh = h ? h : desc.h, nf = fmt ? fmt : desc.format;
+        void *b = sc_texture(dev, nw, nh, nf, desc.usage), *f = b ? sc_texture(dev, nw, nh, nf, 0) : NULL;
+        if (!b || !f) { rel(b); rel(f); return E_OUTOFMEMORY; }
+        rel(back); rel(front);
+        back = b; front = f;
+        desc.w = nw; desc.h = nh; desc.format = nf; if (count) desc.buffers = count;
+        desc.flags = (desc.flags & 0x40 /* FRAME_LATENCY_WAITABLE_OBJECT: fixed at creation */) | (flags & ~0x40u);
+        src_w = nw; src_h = nh;
+        presents = 0;   /* the next present copies everything */
+        return S_OK;
+    }
+    HRESULT WINAPI ResizeTarget(const ModeDesc *) override { return DXGI_ERROR_INVALID_CALL_; }   /* no window */
+    HRESULT WINAPI GetContainingOutput(void **out) override { if (out) *out = NULL; return DXGI_ERROR_INVALID_CALL_; }
+    HRESULT WINAPI GetFrameStatistics(SwapStats *s) override { if (!s) return E_INVALIDARG; *s = {}; return DXGI_ERROR_FRAME_STATISTICS_DISJOINT_; }
+    HRESULT WINAPI GetLastPresentCount(UINT *n) override { if (!n) return E_INVALIDARG; *n = presents; return S_OK; }
+    HRESULT WINAPI GetDesc1(SwapDesc1 *d) override { if (!d) return E_INVALIDARG; Lock l; *d = desc; return S_OK; }
+    HRESULT WINAPI GetFullscreenDesc(void *) override { return DXGI_ERROR_INVALID_CALL_; }
+    HRESULT WINAPI GetHwnd(HWND *h) override { if (h) *h = NULL; return DXGI_ERROR_INVALID_CALL_; }
+    HRESULT WINAPI GetCoreWindow(const GUID &, void **out) override { if (out) *out = NULL; return DXGI_ERROR_INVALID_CALL_; }
+    BOOL WINAPI IsTemporaryMonoSupported() override { return FALSE; }
+    HRESULT WINAPI GetRestrictToOutput(void **out) override { if (!out) return E_INVALIDARG; *out = output; ref(output); return S_OK; }
+    HRESULT WINAPI SetBackgroundColor(const RGBA *c) override { if (!c) return E_INVALIDARG; Lock l; bg = *c; return S_OK; }
+    HRESULT WINAPI GetBackgroundColor(RGBA *c) override { if (!c) return E_INVALIDARG; Lock l; *c = bg; return S_OK; }
+    HRESULT WINAPI SetRotation(UINT r) override { if (r < 1 || r > 4) return DXGI_ERROR_INVALID_CALL_; if (r != 1) return DXGI_ERROR_INVALID_CALL_; rotation = r; return S_OK; }
+    HRESULT WINAPI GetRotation(UINT *r) override { if (!r) return E_INVALIDARG; *r = rotation; return S_OK; }
+    HRESULT WINAPI SetSourceSize(UINT w, UINT h) override
+    {
+        Lock l;
+        if (!w || !h || w > desc.w || h > desc.h) return E_INVALIDARG;
+        src_w = w; src_h = h;
+        return S_OK;
+    }
+    HRESULT WINAPI GetSourceSize(UINT *w, UINT *h) override { if (!w || !h) return E_INVALIDARG; Lock l; *w = src_w; *h = src_h; return S_OK; }
+    HRESULT WINAPI SetMaximumFrameLatency(UINT n) override
+    {
+        if (!(desc.flags & 0x40)) return DXGI_ERROR_INVALID_CALL_;
+        if (!n || n > 16) return E_INVALIDARG;
+        Lock l;
+        if (n > latency) k32<BOOL (WINAPI *)(HANDLE, LONG, LONG *)>("ReleaseSemaphore")(waitable, (LONG)(n - latency), NULL);
+        latency = n;
+        return S_OK;
+    }
+    HRESULT WINAPI GetMaximumFrameLatency(UINT *n) override { if (!n) return E_INVALIDARG; if (!(desc.flags & 0x40)) return DXGI_ERROR_INVALID_CALL_; *n = latency; return S_OK; }
+    HANDLE WINAPI GetFrameLatencyWaitableObject() override
+    {
+        if (!waitable) return NULL;
+        HANDLE self = (HANDLE)(intptr_t)-1, out = NULL;   /* a handle of the program's own, which it closes */
+        if (!k32<BOOL (WINAPI *)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD)>("DuplicateHandle")(self, waitable, self, &out, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) return NULL;
+        return out;
+    }
+    HRESULT WINAPI SetMatrixTransform(const M3x2 *m) override
+    {
+        if (!m) return E_INVALIDARG;
+        if (m->m12 != 0 || m->m21 != 0 || m->m11 <= 0 || m->m22 <= 0) return E_INVALIDARG;   /* scale and translation only, as documented */
+        Lock l; matrix = *m; return S_OK;
+    }
+    HRESULT WINAPI GetMatrixTransform(M3x2 *m) override { if (!m) return E_INVALIDARG; Lock l; *m = matrix; return S_OK; }
+    UINT WINAPI GetCurrentBackBufferIndex() override { return 0; }
+    HRESULT WINAPI CheckColorSpaceSupport(UINT cs, UINT *support) override
+    {
+        if (!support) return E_INVALIDARG;
+        *support = cs == 0 /* RGB_FULL_G22_NONE_P709 */ || (cs == 1 /* RGB_FULL_G10_NONE_P709 */ && desc.format == 10) ? 1u : 0u;
+        return S_OK;
+    }
+    HRESULT WINAPI SetColorSpace1(UINT cs) override { UINT s = 0; CheckColorSpaceSupport(cs, &s); if (!s) return E_INVALIDARG; colorspace = cs; return S_OK; }
+    HRESULT WINAPI ResizeBuffers1(UINT count, UINT w, UINT h, UINT fmt, UINT flags, const UINT *, tt::IUnknown *const *) override { return ResizeBuffers(count, w, h, fmt, flags); }
+    HRESULT WINAPI SetHDRMetaData(UINT type, UINT size, void *data) override
+    {
+        if (type > 1 || (type == 1 && (!data || size < 26))) return E_INVALIDARG;
+        (void)size; (void)data;
+        return S_OK;   /* not used: composed as SDR */
+    }
+};
+SwapChain *as_swapchain(tt::IUnknown *p)
+{
+    void *o = NULL;
+    if (!p || p->QueryInterface(IID_tt_dcomp_swapchain, &o) < 0 || !o) return NULL;
+    ((tt::IUnknown *)o)->Release();
+    return static_cast<SwapChain *>((IDXGISwapChain4_ *)o);
+}
+typedef HRESULT (WINAPI *create_for_composition_t)(void *, tt::IUnknown *, const SwapDesc1 *, void *, void **);
+create_for_composition_t dxvk_create_for_composition;   /* DXVK's own entry (for devices that are not D3D11) */
+enum { FAC_CreateSwapChainForComposition = 24 };
+HRESULT WINAPI hk_create_for_composition(void *factory, tt::IUnknown *device, const SwapDesc1 *d, void *output, void **out)
+{
+    if (!out) return DXGI_ERROR_INVALID_CALL_;
+    *out = NULL;
+    if (!device || !d) return DXGI_ERROR_INVALID_CALL_;
+    void *d3d = NULL;
+    if (qi(device, IID_ID3D11Device, &d3d) < 0 || !d3d)   /* a D3D12 command queue: DXVK's answer (E_NOTIMPL) */
+        return dxvk_create_for_composition(factory, device, d, output, out);
+    /* as DXGI checks a composition swapchain: flip model, stretch, 2-16 buffers, a size, no multisampling */
+    bool ok = (d->effect == 3 /* FLIP_SEQUENTIAL */ || d->effect == 4 /* FLIP_DISCARD */) && d->scaling == 0 /* STRETCH */
+        && d->buffers >= 2 && d->buffers <= 16 && d->w && d->h && d->w <= 16384 && d->h <= 16384 && d->count_s == 1 && !d->quality_s
+        && !d->stereo && d->alpha != 2 /* STRAIGHT */ && d->alpha <= 3 && fmt_composable(d->format);
+    if (!ok) { rel(d3d); TT_TRACE("dcomp: CreateSwapChainForComposition %ux%u format %u effect %u buffers %u refused\n", d->w, d->h, d->format, d->effect, d->buffers); return DXGI_ERROR_INVALID_CALL_; }
+    SwapChain *sc = new SwapChain();
+    sc->dev = d3d; sc->factory = factory; ref(factory); sc->output = output; ref(output);
+    sc->desc = *d; sc->src_w = d->w; sc->src_h = d->h;
+    sc->back = sc_texture(d3d, d->w, d->h, d->format, d->usage);
+    sc->front = sc->back ? sc_texture(d3d, d->w, d->h, d->format, 0) : NULL;
+    if (d->flags & 0x40) sc->waitable = k32<HANDLE (WINAPI *)(void *, LONG, LONG, const WCHAR *)>("CreateSemaphoreW")(NULL, 1, 16, NULL);
+    if (!sc->back || !sc->front || ((d->flags & 0x40) && !sc->waitable)) { sc->Release(); return E_OUTOFMEMORY; }
+    *out = static_cast<IDXGISwapChain4_ *>(sc);
+    TT_TRACE("dcomp: composition swapchain %p %ux%u format %u\n", (void *)sc, d->w, d->h, d->format);
+    return S_OK;
+}
+/* our entry in the factory class's vtable of the loaded dxgi.dll (once per process; the vtable is the class's,
+ * so factories made before and after get it). Only when the entry lies in that dxgi.dll (DXVK): a factory of
+ * something else (a wrapper, an overlay) is left alone. */
+pthread_once_t hook_once = PTHREAD_ONCE_INIT;
+void install_factory_hook(void)
+{
+    HMODULE m = k32<HMODULE (WINAPI *)(const WCHAR *)>("LoadLibraryW")((const WCHAR *)u"dxgi.dll");
+    if (!m) return;
+    void *create = k32<void *(WINAPI *)(HMODULE, const char *)>("GetProcAddress")(m, "CreateDXGIFactory1");
+    void *f = NULL;
+    if (!create || ((HRESULT (WINAPI *)(const GUID *, void **))create)(&IID_IDXGIFactory2, &f) < 0 || !f) { TT_TRACE("dcomp: no IDXGIFactory2: composition swapchains are DXGI's\n"); return; }
+    void **vt = *(void ***)f;
+    tt_module *dm = tt_find_module_by_addr(create);
+    if (dm && tt_find_module_by_addr(vt) == dm && tt_find_module_by_addr(vt[FAC_CreateSwapChainForComposition]) == dm) {
+        DWORD old = 0;
+        auto prot = k32<BOOL (WINAPI *)(void *, size_t, DWORD, DWORD *)>("VirtualProtect");
+        if (prot(&vt[FAC_CreateSwapChainForComposition], sizeof(void *), 0x04 /* PAGE_READWRITE */, &old)) {
+            dxvk_create_for_composition = (create_for_composition_t)vt[FAC_CreateSwapChainForComposition];
+            __atomic_store_n(&vt[FAC_CreateSwapChainForComposition], (void *)hk_create_for_composition, __ATOMIC_RELEASE);
+            prot(&vt[FAC_CreateSwapChainForComposition], sizeof(void *), old, &old);
+            TT_TRACE("dcomp: composition swapchains made here (dxgi factory vtable %p)\n", (void *)vt);
+        }
+    } else TT_TRACE("dcomp: the DXGI factory is not dxgi.dll's own: composition swapchains are its own\n");
+    rel(f);
 }
 
 /* ------------------------------------------------------------------ the device */
@@ -285,6 +561,7 @@ struct DeviceV1; struct DeviceDesktop; struct DeviceV3;
 struct Core {
     LONG refs = 1;
     void *d3d = NULL;   /* ID3D11Device of the rendering device (surfaces), NULL: none given */
+    uint64_t gen = 1;   /* bumped by every change of its objects (under the lock): Commit composes the targets not composed since */
     DeviceDesktop *desktop; DeviceV1 *v1; DeviceV3 *v3;
 };
 void core_release(Core *c);
@@ -385,6 +662,7 @@ template <class I> struct Obj : I {
         return (ULONG)r;
     }
     virtual void destroy() = 0;   /* after the interface's methods: not part of the COM vtable the program sees */
+    void touch() { core->gen++; }   /* under the lock */
     HRESULT answer(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
     {
         if (!out) return E_POINTER;
@@ -400,9 +678,9 @@ template <class I> struct Obj : I {
 struct RectClip final : Obj<IDCompRectClip> {
     RectF r = { -8388608.0f, -8388608.0f, 8388608.0f, 8388608.0f };   /* unset sides: unbounded */
     using Obj::Obj;
-    void destroy() override { Lock l; delete this; }
+    void destroy() override { Lock l; touch(); delete this; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return answer(iid, out, { &IID_IDCompositionClip, &IID_IDCompositionRectangleClip }); }
-    HRESULT set(float &f, float v) { Lock l; f = v; return S_OK; }
+    HRESULT set(float &f, float v) { Lock l; touch(); f = v; return S_OK; }
     HRESULT WINAPI SetLeftA(void *) override { return E_NOTIMPL; }
     HRESULT WINAPI SetLeft(float v) override { return set(r.l, v); }
     HRESULT WINAPI SetTopA(void *) override { return E_NOTIMPL; }
@@ -423,7 +701,7 @@ struct Surface final : Obj<IDCompVirtualSurface> {
     UINT w = 0, h = 0, fmt = 0, alpha = 0;
     bool virt = false, drawing = false;
     using Obj::Obj;
-    void destroy() override { Lock l; rel(tex); delete this; }
+    void destroy() override { Lock l; touch(); rel(tex); delete this; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!virt && iid == IID_IDCompositionVirtualSurface) { if (out) *out = NULL; return out ? E_NOINTERFACE : E_POINTER; }
@@ -433,7 +711,7 @@ struct Surface final : Obj<IDCompVirtualSurface> {
     {
         if (!out || !offset) return E_INVALIDARG;
         *out = NULL;
-        Lock l;
+        Lock l; touch();
         if (drawing) return DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
         RECT u = r ? *r : RECT{ 0, 0, (LONG)w, (LONG)h };
         if (u.left < 0 || u.top < 0 || u.right > (LONG)w || u.bottom > (LONG)h || u.left >= u.right || u.top >= u.bottom) return E_INVALIDARG;
@@ -443,9 +721,9 @@ struct Surface final : Obj<IDCompVirtualSurface> {
         drawing = true;
         return S_OK;
     }
-    HRESULT WINAPI EndDraw() override { Lock l; if (!drawing) return DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED; drawing = false; return S_OK; }
-    HRESULT WINAPI SuspendDraw() override { Lock l; return drawing ? S_OK : DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED; }
-    HRESULT WINAPI ResumeDraw() override { Lock l; return drawing ? S_OK : DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED; }
+    HRESULT WINAPI EndDraw() override { Lock l; touch(); if (!drawing) return DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED; drawing = false; return S_OK; }
+    HRESULT WINAPI SuspendDraw() override { Lock l; touch(); return drawing ? S_OK : DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED; }
+    HRESULT WINAPI ResumeDraw() override { Lock l; touch(); return drawing ? S_OK : DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED; }
     HRESULT WINAPI Scroll(const RECT *, const RECT *, int, int) override { return E_NOTIMPL; }
     HRESULT WINAPI Resize(UINT nw, UINT nh) override;
     HRESULT WINAPI Trim(const RECT *rects, UINT n) override { return !rects && n ? E_INVALIDARG : S_OK; }   /* the memory stays (it is one texture) */
@@ -476,7 +754,7 @@ void *make_texture(void *d3d, UINT w, UINT h, UINT fmt, void *from)
 }
 HRESULT WINAPI Surface::Resize(UINT nw, UINT nh)
 {
-    Lock l;
+    Lock l; touch();
     if (!virt) return E_NOTIMPL;
     if (drawing) return DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
     if (nw > 16384 || nh > 16384) return E_INVALIDARG;
@@ -492,7 +770,7 @@ struct Visual final : Obj<IDCompVisual> {
     M3x2 m = { 1, 0, 0, 1, 0, 0 };
     bool has_clip = false; RectF clip = {};
     RectClip *clipobj = NULL;
-    tt::IUnknown *content = NULL; bool content_sc = false;   /* a DXGI swapchain (hooked) or one of our surfaces */
+    tt::IUnknown *content = NULL; bool content_sc = false;   /* a composition swapchain of ours (SwapChain) or one of our surfaces */
     Visual *parent = NULL;
     std::vector<Visual *> kids;   /* bottom to top; each holds a reference */
     Target *target = NULL;        /* the root of this target */
@@ -503,17 +781,17 @@ struct Visual final : Obj<IDCompVisual> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     { return answer(iid, out, { &IID_IDCompositionVisual, &IID_IDCompositionVisual2, &IID_IDCompositionVisualDebug, &IID_IDCompositionVisual3 }); }
     HRESULT WINAPI SetOffsetXA(void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI SetOffsetX(float v) override { Lock l; ox = v; return S_OK; }
+    HRESULT WINAPI SetOffsetX(float v) override { Lock l; touch(); ox = v; return S_OK; }
     HRESULT WINAPI SetOffsetYA(void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI SetOffsetY(float v) override { Lock l; oy = v; return S_OK; }
-    HRESULT WINAPI SetTransformO(void *t) override { if (t) return E_INVALIDARG; Lock l; m = { 1, 0, 0, 1, 0, 0 }; return S_OK; }   /* we make no transform objects */
-    HRESULT WINAPI SetTransform(const M3x2 &v) override { Lock l; m = v; return S_OK; }
+    HRESULT WINAPI SetOffsetY(float v) override { Lock l; touch(); oy = v; return S_OK; }
+    HRESULT WINAPI SetTransformO(void *t) override { if (t) return E_INVALIDARG; Lock l; touch(); m = { 1, 0, 0, 1, 0, 0 }; return S_OK; }   /* we make no transform objects */
+    HRESULT WINAPI SetTransform(const M3x2 &v) override { Lock l; touch(); m = v; return S_OK; }
     HRESULT WINAPI SetTransformParent(IDCompVisual *) override { return S_OK; }
     HRESULT WINAPI SetEffect(void *e) override { return e ? E_INVALIDARG : S_OK; }
     HRESULT WINAPI SetBitmapInterpolationMode(int mode) override { return mode < 0 || mode > 2 ? E_INVALIDARG : S_OK; }
     HRESULT WINAPI SetBorderMode(int mode) override { return mode < 0 || mode > 2 ? E_INVALIDARG : S_OK; }
     HRESULT WINAPI SetClipO(tt::IUnknown *c) override;
-    HRESULT WINAPI SetClip(const RectF &r) override { Lock l; if (clipobj) { clipobj->Release(); clipobj = NULL; } has_clip = true; clip = r; return S_OK; }
+    HRESULT WINAPI SetClip(const RectF &r) override { Lock l; touch(); if (clipobj) { clipobj->Release(); clipobj = NULL; } has_clip = true; clip = r; return S_OK; }
     HRESULT WINAPI SetContent(tt::IUnknown *c) override;
     HRESULT WINAPI AddVisual(IDCompVisual *v, BOOL above, IDCompVisual *refv) override;
     HRESULT WINAPI RemoveVisual(IDCompVisual *v) override;
@@ -529,15 +807,15 @@ struct Visual final : Obj<IDCompVisual> {
     HRESULT WINAPI SetOffsetZA(void *) override { return E_NOTIMPL; }
     HRESULT WINAPI SetOffsetZ(float) override { return S_OK; }
     HRESULT WINAPI SetOpacityA(void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI SetOpacity(float v) override { Lock l; opacity = v; return S_OK; }
-    HRESULT WINAPI SetTransform3DO(void *t) override { if (t) return E_INVALIDARG; Lock l; m = { 1, 0, 0, 1, 0, 0 }; return S_OK; }
+    HRESULT WINAPI SetOpacity(float v) override { Lock l; touch(); opacity = v; return S_OK; }
+    HRESULT WINAPI SetTransform3DO(void *t) override { if (t) return E_INVALIDARG; Lock l; touch(); m = { 1, 0, 0, 1, 0, 0 }; return S_OK; }
     HRESULT WINAPI SetTransform3D(const float *v) override
     {   /* the 2D part of a 4x4 matrix (row vectors: translation in the fourth row) */
         if (!v) return E_INVALIDARG;
-        Lock l; m = { v[0], v[1], v[4], v[5], v[12], v[13] };
+        Lock l; touch(); m = { v[0], v[1], v[4], v[5], v[12], v[13] };
         return S_OK;
     }
-    HRESULT WINAPI SetVisible(BOOL v) override { Lock l; visible = v != FALSE; return S_OK; }
+    HRESULT WINAPI SetVisible(BOOL v) override { Lock l; touch(); visible = v != FALSE; return S_OK; }
 };
 /* one of ours (of any device), as the program hands it back; NULL: not ours */
 template <class T> T *ours(tt::IUnknown *p)
@@ -554,21 +832,23 @@ struct Target final : Obj<IDCompTarget> {
     Visual *root = NULL;
     void *chain = NULL, *chain_dev = NULL;   /* our swapchain on hwnd, and the D3D11 device it was made with */
     Pipe *pipe = NULL;                       /* drawing on chain_dev (scaled, translucent content) */
+    void *bb = NULL, *rtv = NULL;            /* chain's buffer 0 and its render target view (kept: review 107 M3) */
     UINT cw = 0, ch = 0;
+    uint64_t composed_gen = 0;               /* core->gen when last composed */
     using Obj::Obj;
     void destroy() override
     {
-        Lock l;
+        Lock l; touch();
         targets.erase(std::remove(targets.begin(), targets.end(), this), targets.end());
         if (root) { root->target = NULL; root->Release(); }
-        rel(chain); rel(chain_dev);
+        rel(rtv); rel(bb); rel(chain); rel(chain_dev);
         pipe_free(pipe);
         delete this;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return answer(iid, out, { &IID_IDCompositionTarget }); }
     HRESULT WINAPI SetRoot(IDCompVisual *v) override
     {
-        Lock l;
+        Lock l; touch();
         Visual *nv = as_visual(v);
         if (v && (!nv || nv->core != core)) return E_INVALIDARG;
         if (nv && (nv->parent || (nv->target && nv->target != this))) return E_INVALIDARG;   /* a child, or another target's root */
@@ -582,16 +862,16 @@ struct Target final : Obj<IDCompTarget> {
 
 void Visual::destroy()
 {
-    Lock l;
+    Lock l; touch();
     for (Visual *k : kids) { k->parent = NULL; k->Release(); }
     kids.clear();
     if (clipobj) clipobj->Release();
-    if (content) { if (content_sc) hook_drop(content); content->Release(); }
+    if (content) content->Release();
     delete this;
 }
 HRESULT WINAPI Visual::SetClipO(tt::IUnknown *c)
 {
-    Lock l;
+    Lock l; touch();
     RectClip *rc = NULL;
     if (c) {
         void *x = NULL;
@@ -607,25 +887,25 @@ HRESULT WINAPI Visual::SetClipO(tt::IUnknown *c)
 }
 HRESULT WINAPI Visual::SetContent(tt::IUnknown *c)
 {
-    Lock l;
+    Lock l; touch();
     bool sc = false;
     if (c) {
         void *x = NULL;
         Surface *s = NULL;
         if (c->QueryInterface(IID_IDCompositionSurface, &x) >= 0 && x) { ((tt::IUnknown *)x)->Release(); s = static_cast<Surface *>(ours<IDCompVirtualSurface>(c)); if (!s) return E_INVALIDARG; }
-        else if (qi(c, IID_IDXGISwapChain1, &x) >= 0 && x) { rel(x); sc = true; }
-        else return E_INVALIDARG;
+        else if (as_swapchain(c)) sc = true;
+        else return E_INVALIDARG;   /* a swapchain not made for composition (a window's, or another DXGI's): shown by nobody (review 107 H2) */
     }
     if (c == content) return S_OK;
-    if (c) { c->AddRef(); if (sc) hook_add(c); }
-    if (content) { if (content_sc) hook_drop(content); content->Release(); }
+    if (c) c->AddRef();
+    if (content) content->Release();
     content = c; content_sc = sc;
     return S_OK;
 }
 bool is_ancestor(Visual *a, Visual *v) { for (int d = 0; v && d < 4096; d++, v = v->parent) if (v == a) return true; return false; }
 HRESULT WINAPI Visual::AddVisual(IDCompVisual *v, BOOL above, IDCompVisual *refv)
 {
-    Lock l;
+    Lock l; touch();
     Visual *nv = as_visual(v), *rv = refv ? as_visual(refv) : NULL;
     if (!nv || nv->core != core || (refv && (!rv || rv->parent != this))) return E_INVALIDARG;
     if (nv->parent || nv->target || is_ancestor(nv, this)) return E_INVALIDARG;   /* already in a tree, or a loop */
@@ -639,7 +919,7 @@ HRESULT WINAPI Visual::AddVisual(IDCompVisual *v, BOOL above, IDCompVisual *refv
 }
 HRESULT WINAPI Visual::RemoveVisual(IDCompVisual *v)
 {
-    Lock l;
+    Lock l; touch();
     Visual *nv = as_visual(v);
     auto it = std::find(kids.begin(), kids.end(), nv);
     if (!nv || it == kids.end()) return E_INVALIDARG;
@@ -650,7 +930,7 @@ HRESULT WINAPI Visual::RemoveVisual(IDCompVisual *v)
 }
 HRESULT WINAPI Visual::RemoveAllVisuals()
 {
-    Lock l;
+    Lock l; touch();
     std::vector<Visual *> k; k.swap(kids);
     for (Visual *x : k) { x->parent = NULL; x->Release(); }
     return S_OK;
@@ -671,7 +951,7 @@ Aff then(const Aff &x, const Aff &y)      /* x first, then y */
              x.e * y.a + x.f * y.c + y.e, x.e * y.b + x.f * y.d + y.f };
 }
 void apply(const Aff &m, float x, float y, float *ox, float *oy) { *ox = m.a * x + m.c * y + m.e; *oy = m.b * x + m.d * y + m.f; }
-struct Item { void *tex; Aff m; RECT clip; float opacity; bool opaque; };   /* tex referenced */
+struct Item { void *tex; Aff m; RECT clip; float opacity; bool opaque; UINT w, h; };   /* tex referenced; w x h: the part shown */
 const RECT everything = { -0x40000000, -0x40000000, 0x40000000, 0x40000000 };
 RECT isect(RECT a, RECT b) { return { std::max(a.left, b.left), std::max(a.top, b.top), std::min(a.right, b.right), std::min(a.bottom, b.bottom) }; }
 LONG clampl(float f) { return f > 1e9f ? 0x40000000 : f < -1e9f ? -0x40000000 : (LONG)f; }
@@ -684,20 +964,8 @@ RECT bounds(const Aff &m, RectF r)
     float y0 = std::min(std::min(ys[0], ys[1]), std::min(ys[2], ys[3])), y1 = std::max(std::max(ys[0], ys[1]), std::max(ys[2], ys[3]));
     return { clampl(floorf(x0)), clampl(floorf(y0)), clampl(ceilf(x1)), clampl(ceilf(y1)) };
 }
-/* the swapchain's buffer that holds what it presented last (DXVK rotates the buffers of sequential
- * swapchains: the presented one goes to the end; the others have one buffer); referenced */
-void *front_buffer(void *sc, bool *opaque)
-{
-    SwapDesc1 d = {};
-    if (vf<HRESULT (WINAPI *)(void *, SwapDesc1 *)>(sc, SC_GetDesc1)(sc, &d) < 0) return NULL;
-    bool seq = d.effect == 1 /* SEQUENTIAL */ || d.effect == 3 /* FLIP_SEQUENTIAL */;
-    UINT i = seq && d.buffers > 1 ? d.buffers - 1 : 0;
-    void *t = NULL;
-    vf<HRESULT (WINAPI *)(void *, UINT, const GUID *, void **)>(sc, SC_GetBuffer)(sc, i, &IID_ID3D11Texture2D, &t);
-    *opaque = d.alpha != 1 /* DXGI_ALPHA_MODE_PREMULTIPLIED */;
-    return t;
-}
-void collect(Visual *v, const Aff &parent, RECT clip, float opacity, std::vector<Item> &out, void **dev, int depth)
+/* busy: a surface of the tree is between BeginDraw and EndDraw (its texture is half drawn: not composed now, review 107 L7) */
+void collect(Visual *v, const Aff &parent, RECT clip, float opacity, std::vector<Item> &out, void **dev, int depth, bool *busy)
 {
     if (!v->visible || depth > 256) return;
     Aff local = { v->m.m11, v->m.m12, v->m.m21, v->m.m22, v->m.dx + v->ox, v->m.dy + v->oy };   /* the transform, then the offset */
@@ -713,18 +981,27 @@ void collect(Visual *v, const Aff &parent, RECT clip, float opacity, std::vector
     if (v->content && clip.right > clip.left && clip.bottom > clip.top && opacity > 0) {
         void *tex = NULL, *d = NULL;
         bool opaque = false;
+        Aff m = g;
+        UINT w = 0, h = 0;
         if (v->content_sc) {
-            tex = front_buffer(v->content, &opaque);
-            vf<HRESULT (WINAPI *)(void *, const GUID *, void **)>(v->content, SC_GetDevice)(v->content, &IID_ID3D11Device, &d);
+            SwapChain *sc = as_swapchain(v->content);
+            if (sc && sc->presents) {   /* nothing presented yet: nothing shown */
+                tex = sc->front; ref(tex); d = sc->dev; ref(d);
+                opaque = sc->desc.alpha != 1 /* PREMULTIPLIED */;
+                w = sc->src_w; h = sc->src_h;
+                /* the swapchain's own scale and translation (SetMatrixTransform) come first */
+                m = then(Aff{ sc->matrix.m11, 0, 0, sc->matrix.m22, sc->matrix.dx, sc->matrix.dy }, g);
+            }
         } else {
             Surface *s = static_cast<Surface *>(ours<IDCompVirtualSurface>(v->content));
-            if (s && s->tex && !s->drawing) { tex = s->tex; ref(tex); d = s->core->d3d; ref(d); opaque = s->alpha == 3 /* IGNORE */; }
+            if (s && s->drawing) *busy = true;
+            else if (s && s->tex) { tex = s->tex; ref(tex); d = s->core->d3d; ref(d); opaque = s->alpha == 3 /* IGNORE */; w = s->w; h = s->h; }
         }
-        if (tex && d && (!*dev || *dev == d)) { if (!*dev) { *dev = d; ref(d); } out.push_back({ tex, g, clip, opacity, opaque }); tex = NULL; }
+        if (tex && d && (!*dev || *dev == d)) { if (!*dev) { *dev = d; ref(d); } out.push_back({ tex, m, clip, opacity, opaque, w, h }); tex = NULL; }
         else if (tex && d) TT_TRACE("dcomp: visual %p: content of another D3D device not composed\n", (void *)v);
         rel(tex); rel(d);
     }
-    for (Visual *k : v->kids) collect(k, g, clip, opacity, out, dev, depth + 1);
+    for (Visual *k : v->kids) collect(k, g, clip, opacity, out, dev, depth + 1, busy);
 }
 /* what drawing an item needs, made once per target device */
 struct Pipe { void *dev, *ctx1, *state, *vs, *ps, *cb, *blend, *noblend, *rast, *linear, *point; void *scratch; TexDesc sd; bool ok; };
@@ -806,7 +1083,7 @@ bool target_chain(Target *t, void *dev)
     if (!w || w->destroyed) return false;
     UINT cw = (UINT)std::max(0L, (long)(w->client.right - w->client.left)), ch = (UINT)std::max(0L, (long)(w->client.bottom - w->client.top));
     if (!cw || !ch) return false;
-    if (t->chain && t->chain_dev != dev) { rel(t->chain); rel(t->chain_dev); t->chain = t->chain_dev = NULL; pipe_free(t->pipe); t->pipe = NULL; }
+    if (t->chain && t->chain_dev != dev) { rel(t->rtv); rel(t->bb); rel(t->chain); rel(t->chain_dev); t->rtv = t->bb = t->chain = t->chain_dev = NULL; pipe_free(t->pipe); t->pipe = NULL; }
     if (!t->chain) {
         void *dxgi = NULL, *adapter = NULL, *factory = NULL;
         qi(dev, IID_IDXGIDevice, &dxgi);
@@ -820,24 +1097,33 @@ bool target_chain(Target *t, void *dev)
         t->cw = cw; t->ch = ch;
         TT_TRACE("dcomp: composing into window %p (%ux%u)\n", t->hwnd, cw, ch);
     } else if (cw != t->cw || ch != t->ch) {
+        rel(t->rtv); rel(t->bb); t->rtv = t->bb = NULL;   /* (DXGI resizes only buffers nobody holds) */
         if (vf<HRESULT (WINAPI *)(void *, UINT, UINT, UINT, UINT, UINT)>(t->chain, SC_ResizeBuffers)(t->chain, 0, cw, ch, 0, 0) < 0) return false;
         t->cw = cw; t->ch = ch;
+    }
+    if (!t->rtv) {
+        vf<HRESULT (WINAPI *)(void *, UINT, const GUID *, void **)>(t->chain, SC_GetBuffer)(t->chain, 0, &IID_ID3D11Texture2D, &t->bb);
+        if (!t->bb || vf<HRESULT (WINAPI *)(void *, void *, const void *, void **)>(dev, DEV_CreateRenderTargetView)(dev, t->bb, NULL, &t->rtv) < 0) { rel(t->bb); t->bb = t->rtv = NULL; return false; }
     }
     return true;
 }
 uint64_t composed, drawn;   /* frames composed, items drawn as quads (test hook) */
 bool plain(const Item &it) { return it.m.a == 1 && it.m.d == 1 && it.m.b == 0 && it.m.c == 0 && it.m.e == floorf(it.m.e) && it.m.f == floorf(it.m.f); }
-void compose(Target *t, UINT sync)
+bool is_bgra(UINT f) { return f == DXGI_FORMAT_B8G8R8A8_UNORM || f == 91 /* B8G8R8A8_UNORM_SRGB */; }
+/* under the lock: t's tree into its swapchain; the swapchain to present (referenced, outside the lock: its
+ * present may wait for a refresh, review 107 M3), NULL: nothing composed (t stays as it was) */
+void *compose(Target *t)
 {
-    if (!t->root) return;
+    if (!t->root) return NULL;
     std::vector<Item> items;
-    void *dev = NULL;
-    collect(t->root, Aff{ 1, 0, 0, 1, 0, 0 }, everything, 1.0f, items, &dev, 0);
-    if (dev && target_chain(t, dev)) {
-        void *bb = NULL, *ctx = NULL, *rtv = NULL;
-        vf<HRESULT (WINAPI *)(void *, UINT, const GUID *, void **)>(t->chain, SC_GetBuffer)(t->chain, 0, &IID_ID3D11Texture2D, &bb);
+    void *dev = NULL, *out = NULL;
+    bool busy = false;
+    collect(t->root, Aff{ 1, 0, 0, 1, 0, 0 }, everything, 1.0f, items, &dev, 0, &busy);
+    if (busy) TT_TRACE("dcomp: target %p: a surface is being drawn, composed at the next commit\n", (void *)t);
+    if (!busy && dev && target_chain(t, dev)) {
+        void *bb = t->bb, *rtv = t->rtv, *ctx = NULL;
         vf<void (WINAPI *)(void *, void **)>(dev, DEV_GetImmediateContext)(dev, &ctx);
-        if (bb && ctx && vf<HRESULT (WINAPI *)(void *, void *, const void *, void **)>(dev, DEV_CreateRenderTargetView)(dev, bb, NULL, &rtv) >= 0) {
+        if (ctx) {
             float black[4] = { 0, 0, 0, 1 };
             vf<void (WINAPI *)(void *, void *, const float *)>(ctx, CTX_ClearRenderTargetView)(ctx, rtv, black);
             RECT target = { 0, 0, (LONG)t->cw, (LONG)t->ch };
@@ -845,10 +1131,12 @@ void compose(Target *t, UINT sync)
             for (size_t n = 0; n < items.size(); n++) {
                 Item &it = items[n];
                 TexDesc d; vf<void (WINAPI *)(void *, TexDesc *)>(it.tex, TEX_GetDesc)(it.tex, &d);
-                if (d.format != DXGI_FORMAT_B8G8R8A8_UNORM && d.format != 91 /* B8G8R8A8_UNORM_SRGB */) { TT_TRACE("dcomp: content of format %u not composed\n", d.format); continue; }
-                RECT r = isect(isect(it.clip, target), bounds(it.m, { 0, 0, (float)d.w, (float)d.h }));
+                UINT iw = std::min(it.w, d.w), ih = std::min(it.h, d.h);
+                RECT r = isect(isect(it.clip, target), bounds(it.m, { 0, 0, (float)iw, (float)ih }));
                 if (r.right <= r.left || r.bottom <= r.top) continue;
-                if (plain(it) && it.opacity >= 1 && (it.opaque || n == 0)) {   /* the bottom item lies on opaque black: a copy is the blend */
+                /* a copy where it is the same: whole pixels, no scale, opaque (or on the black at the bottom), BGRA as the
+                 * target; other formats are sampled (review 107 L6) */
+                if (plain(it) && it.opacity >= 1 && (it.opaque || n == 0) && is_bgra(d.format)) {   /* the bottom item lies on opaque black: a copy is the blend */
                     if (prev) { vf<void (WINAPI *)(void *, void *, void **)>(t->pipe->ctx1, CTX1_SwapDeviceContextState)(t->pipe->ctx1, prev, NULL); rel(prev); prev = NULL; }
                     LONG x = (LONG)it.m.e, y = (LONG)it.m.f;
                     Box b = { (UINT)(r.left - x), (UINT)(r.top - y), 0, (UINT)(r.right - x), (UINT)(r.bottom - y), 1 };
@@ -867,9 +1155,9 @@ void compose(Target *t, UINT sync)
                 /* the content's corners in clip space; uv over the whole texture */
                 float c[16];
                 float W = (float)t->cw, H = (float)t->ch;
-                float px[4][2] = { { 0, 0 }, { (float)d.w, 0 }, { 0, (float)d.h }, { (float)d.w, (float)d.h } };
+                float px[4][2] = { { 0, 0 }, { (float)iw, 0 }, { 0, (float)ih }, { (float)iw, (float)ih } };
                 for (int i = 0; i < 4; i++) { float x, y; apply(it.m, px[i][0], px[i][1], &x, &y); c[i * 2] = x / W * 2 - 1; c[i * 2 + 1] = 1 - y / H * 2; }
-                c[8] = 0; c[9] = 0; c[10] = 1; c[11] = 1;
+                c[8] = 0; c[9] = 0; c[10] = (float)iw / (float)d.w; c[11] = (float)ih / (float)d.h;
                 c[12] = it.opacity; c[13] = it.opaque ? 1.0f : 0.0f; c[14] = c[15] = 0;
                 vf<void (WINAPI *)(void *, void *, UINT, const void *, const void *, UINT, UINT)>(ctx, CTX_UpdateSubresource)(ctx, p->cb, 0, NULL, c, 0, 0);
                 Viewport vp = { 0, 0, W, H, 0, 1 };
@@ -894,14 +1182,19 @@ void compose(Target *t, UINT sync)
                 drawn++;
             }
             if (prev) { vf<void (WINAPI *)(void *, void *, void **)>(t->pipe->ctx1, CTX1_SwapDeviceContextState)(t->pipe->ctx1, prev, NULL); rel(prev); }
-            rel(rtv);
-            vf<HRESULT (WINAPI *)(void *, UINT, UINT)>(t->chain, SC_Present)(t->chain, sync, 0);
+            out = t->chain; ref(out);
+            t->composed_gen = t->core->gen;
             composed++;
         }
-        rel(bb); rel(ctx);
+        rel(ctx);
     }
     for (Item &it : items) rel(it.tex);
     rel(dev);
+    return out;
+}
+void present_chains(std::vector<void *> &chains, UINT sync)
+{
+    for (void *c : chains) { vf<HRESULT (WINAPI *)(void *, UINT, UINT)>(c, SC_Present)(c, sync, 0); rel(c); }
 }
 bool shows(Visual *v, void *sc, int depth)
 {
@@ -910,21 +1203,34 @@ bool shows(Visual *v, void *sc, int depth)
     for (Visual *k : v->kids) if (shows(k, sc, depth + 1)) return true;
     return false;
 }
-void on_present(void *sc, UINT sync)
+/* a composition swapchain presented: the targets showing it, with its sync interval */
+void compose_showing(SwapChain *sc, UINT sync)
 {
-    Lock l;
-    std::vector<Target *> v = targets;
-    for (Target *t : v) if (t->root && shows(t->root, sc, 0)) compose(t, sync);
+    std::vector<void *> chains;
+    {
+        Lock l;
+        tt::IUnknown *me = static_cast<IDXGISwapChain4_ *>(sc);
+        std::vector<Target *> v = targets;
+        for (Target *t : v) if (t->root && shows(t->root, me, 0)) if (void *c = compose(t)) chains.push_back(c);
+    }
+    present_chains(chains, sync);
 }
-
+/* the device's targets that changed since they were composed (a present of a swapchain shown there composed
+ * them already: review 107 M3) */
 HRESULT core_commit(Core *c)
 {
-    Lock l;
-    std::vector<Target *> v;
-    for (Target *t : targets) if (t->core == c) v.push_back(t);
-    for (Target *t : v) compose(t, 0);
+    std::vector<void *> chains;
+    {
+        Lock l;
+        std::vector<Target *> v;
+        for (Target *t : targets) if (t->core == c && t->composed_gen != c->gen) v.push_back(t);
+        for (Target *t : v) if (void *ch = compose(t)) chains.push_back(ch);
+    }
+    present_chains(chains, 0);
     return S_OK;
 }
+/* the refresh of the output of this process's focus window (the first one without), 60 Hz without outputs
+ * (review 107 L8); times in QPC units */
 HRESULT core_stats(FrameStats *s)
 {
     if (!s) return E_INVALIDARG;
@@ -932,6 +1238,18 @@ HRESULT core_stats(FrameStats *s)
     s->freq = 10000000; s->now = now;
     s->num = 60; s->den = 1;
     s->last = now - now % 166667; s->next = s->last + 166667;
+    int mon = tt_wl_focus_monitor();
+    if (mon < 0 && tt_wl_monitor_count() > 0) mon = 0;
+    if (mon >= 0) {
+        int64_t mono = tt_vblank_now();
+        tt_vblank_info vi = {};
+        tt_vblank_query(mon, mono, &vi);
+        if (vi.period_ns > 0 && vi.refresh_mhz > 0) {
+            s->num = (UINT)vi.refresh_mhz; s->den = 1000;
+            s->last = now - (mono - vi.last_ns) / 100;
+            s->next = s->last + vi.period_ns / 100;
+        }
+    }
     return S_OK;
 }
 HRESULT core_visual(Core *c, IDCompVisual **out)
@@ -986,6 +1304,10 @@ HRESULT create(tt::IUnknown *dev, const GUID *iid, void **out)
     if (!out) return E_POINTER;
     *out = NULL;
     if (!iid) return E_INVALIDARG;
+    /* TITANIA_DCOMP=0: no DirectComposition, as before topic 107 (Chromium then presents to its window itself) */
+    const char *env = getenv("TITANIA_DCOMP");
+    if (env && !strcmp(env, "0")) return E_NOTIMPL;
+    pthread_once(&hook_once, install_factory_hook);   /* composition swapchains (made before the program needs one) */
     void *d3d = NULL;
     if (dev) {
         if (qi(dev, IID_ID3D11Device, &d3d) < 0 || !d3d) return E_INVALIDARG;   /* only D3D11 rendering devices (no D2D device here) */
