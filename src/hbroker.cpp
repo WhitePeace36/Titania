@@ -50,12 +50,13 @@ bool tt_proc_alive(pid_t pid, uint64_t start);
 bool tt_pid_alive(pid_t pid);
 uint64_t tt_pidns_id(void);
 bool tt_other_runtime_candidates(char cand[4][PATH_MAX]);   /* process.cpp */
-extern bool tt_xembed_serve(int sock, uint32_t child, uint32_t parent, pid_t peer, uint32_t via, int *redirect);   /* xwindow.cpp */
+extern bool tt_xembed_serve(int sock, uint32_t child, uint32_t parent, pid_t peer, uint32_t via, int *redirect, uint64_t *asked);   /* xwindow.cpp */
 extern bool tt_xembed_serve_info(uint32_t child, void *out, size_t n);
 uintptr_t tt_max_app_address(void);   /* kernel32.cpp */
 extern bool tt_xembed_asked(uint32_t child, uint32_t parent);   /* xembed.cpp */
 extern bool tt_xembed_wants_redirect(uint32_t parent);           /* xwindow.cpp */
 
+int tt_hb_test_winask_delay;   /* test hook (TitaniaXembedTest -5): ms our listener waits before answering HB_WINASK */
 namespace {
 enum { HB_PUT = 1, HB_GET = 2, HB_CLOSE = 3, HB_WININFO = 4, HB_WINPRESENT = 5, HB_WINMSG = 6, HB_THREAD = 7, HB_WINEMBED = 8, HB_VM = 9, HB_WINASK = 10 };
 /* HB_VM: m.handle the call (TT_VM_*), m.access the runtime's machine; the request and the answer in m.path */
@@ -247,35 +248,74 @@ bool peer_is_titania(pid_t pid, int pidfd, bool need_pidfd)
     pollfd x = { pidfd, POLLIN, 0 };
     return poll(&x, 1, 0) == 0;   /* (readable: it has ended, the pid checked may be another process's) */
 }
-/* a redirected embed request (topic 107): asked of the composing process on a worker thread; at most
- * REDIRECT_MAX at once (the rest are refused at once) */
-enum { REDIRECT_MAX = 8 };
-int redirects;
-struct redirect_job { int c; uint32_t child, parent; pid_t peer; };
-void *redirect_worker(void *arg)
+/* embed requests that ask a third process (topic 107), each on a worker thread of its own so the one listener never
+ * waits for another process (review 107 L4, R-M1): a redirected one (the composing process asks us and the child's
+ * process back) and a nested one (the child's process is asked whether it asked). At most JOB_MAX at once, and per
+ * sender 2 redirected / 1 nested (review 107 R-L3: one process cannot take the slots of others); the rest are
+ * refused at once (1816). */
+enum { JOB_MAX = 8 };
+pthread_mutex_t jobs_lock = PTHREAD_MUTEX_INITIALIZER;
+struct job_peer { pid_t pid; int n[2]; } job_peers[JOB_MAX];
+int jobs;
+bool job_admit(pid_t peer, int kind)
 {
-    redirect_job *j = (redirect_job *)arg;
+    static const int cap[2] = { 2, 1 };
+    tt::ScopedLock l(jobs_lock);
+    if (jobs >= JOB_MAX) return false;
+    job_peer *p = NULL, *free_ = NULL;
+    for (job_peer &x : job_peers) {
+        if (x.n[0] + x.n[1] && x.pid == peer) p = &x;
+        else if (!(x.n[0] + x.n[1]) && !free_) free_ = &x;
+    }
+    if (!p) { p = free_; p->pid = peer; }   /* (jobs < JOB_MAX: one is free) */
+    if (p->n[kind] >= cap[kind]) return false;
+    p->n[kind]++; jobs++;
+    return true;
+}
+void job_done(pid_t peer, int kind)
+{
+    tt::ScopedLock l(jobs_lock);
+    for (job_peer &x : job_peers) if (x.pid == peer && x.n[kind]) { x.n[kind]--; jobs--; return; }
+}
+struct embed_job { int c; uint32_t child, parent, via; pid_t peer; };
+void *embed_worker(void *arg)
+{
+    embed_job *j = (embed_job *)arg;
     hb_msg r = {}; r.op = HB_WINEMBED;
-    int fd = -1;
-    if (!tt_xembed_serve(-1, j->child, j->parent, j->peer, 0, &fd) || fd < 0) r.status = 1400;
-    else r.flags = 2;
-    set_timeouts(j->c, 250);
-    send_msg(j->c, r, fd);
-    if (fd >= 0) close(fd);
-    close(j->c);
+    if (j->via) {   /* nested: checked here (asks the child's process), then the connection becomes the channel */
+        uint64_t asked = 0;
+        bool ok = tt_xembed_serve(-1, j->child, j->parent, j->peer, j->via, NULL, &asked);
+        if (!ok) r.status = 1400;
+        set_timeouts(j->c, 250);
+        bool kept = false;
+        if (send_msg(j->c, r, -1) && ok) {
+            set_timeouts(j->c, 0);   /* the channel polls (review 104b L10) */
+            kept = tt_xembed_serve(j->c, j->child, j->parent, j->peer, j->via, NULL, &asked);
+        }
+        if (!kept) close(j->c);
+    } else {
+        int fd = -1;
+        if (!tt_xembed_serve(-1, j->child, j->parent, j->peer, 0, &fd, NULL) || fd < 0) r.status = 1400;
+        else r.flags = 2;
+        set_timeouts(j->c, 250);
+        send_msg(j->c, r, fd);
+        if (fd >= 0) close(fd);
+        close(j->c);
+    }
+    job_done(j->peer, j->via ? 1 : 0);
     delete j;
-    __atomic_sub_fetch(&redirects, 1, __ATOMIC_RELAXED);
     return NULL;
 }
-bool redirect_start(int c, const hb_msg &m, pid_t peer)
+bool embed_job_start(int c, const hb_msg &m, pid_t peer, uint32_t via)
 {
-    if (__atomic_add_fetch(&redirects, 1, __ATOMIC_RELAXED) > REDIRECT_MAX) { __atomic_sub_fetch(&redirects, 1, __ATOMIC_RELAXED); return false; }
-    redirect_job *j = new redirect_job{ c, m.handle, m.access, peer };
+    int kind = via ? 1 : 0;
+    if (!job_admit(peer, kind)) return false;
+    embed_job *j = new embed_job{ c, m.handle, m.access, via, peer };
     pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 256 << 10);
-    bool ok = !pthread_create(&t, &at, redirect_worker, j);
+    bool ok = !pthread_create(&t, &at, embed_worker, j);
     pthread_attr_destroy(&at);
-    if (!ok) { delete j; __atomic_sub_fetch(&redirects, 1, __ATOMIC_RELAXED); }
+    if (!ok) { delete j; job_done(peer, kind); }
     return ok;
 }
 /* the process that connected (a first filter, so silent non-Titania clients go at once; every request is checked again
@@ -359,20 +399,21 @@ bool serve(int c, bool need_pidfd)
          * m.handle under the peer's window m.access */
         uint32_t via = 0;
         if (m.flags & 2) { memcpy(&via, m.path, sizeof via); if (!via) { r.status = 1400; send_msg(c, r, -1); return false; } }
-        /* our window is embedded elsewhere: the peer gets a channel to that process instead, asked for on a
-         * thread of its own (review 107 L4: the composing process asks us and the child's process back; the
-         * one listener never waits for another process) */
-        if (!via && tt_xembed_wants_redirect(m.access)) {
-            if (!redirect_start(c, m, sender)) { r.status = 1816; send_msg(c, r, -1); return false; }
+        /* our window is embedded elsewhere: the peer gets a channel to that process instead; a nested request asks
+         * the child's process. Both on a thread of their own (review 107 L4, R-M1: the composing process asks us
+         * and the child's process back; the one listener never waits for another process) */
+        if (via || tt_xembed_wants_redirect(m.access)) {
+            if (!embed_job_start(c, m, sender, via)) { r.status = 1816; send_msg(c, r, -1); return false; }
             return true;
         }
-        if (!tt_xembed_serve(-1, m.handle, m.access, sender, via, NULL)) { r.status = 1400; send_msg(c, r, -1); return false; }
+        if (!tt_xembed_serve(-1, m.handle, m.access, sender, 0, NULL, NULL)) { r.status = 1400; send_msg(c, r, -1); return false; }
         if (!send_msg(c, r, -1)) return false;
         set_timeouts(c, 0);   /* the channel polls (review 104b L10) */
-        return tt_xembed_serve(c, m.handle, m.access, sender, via, NULL);
+        return tt_xembed_serve(c, m.handle, m.access, sender, 0, NULL, NULL);
     }
     case HB_WINASK:   /* topic 107 (review H1): the process composing our window's parent asks whether we asked for it */
         r.status = tt_xembed_asked(m.handle, m.access) ? 0 : 1400;
+        if (int d = r.status ? __atomic_load_n(&tt_hb_test_winask_delay, __ATOMIC_RELAXED) : 0) usleep((useconds_t)d * 1000);   /* (test hook: a slow "no", review 107 R-M1) */
         break;
     case HB_WINMSG:   /* another process talks to our windows (messages, queries): the connection gets a thread of its own */
         if (fd >= 0) close(fd); fd = -1;
@@ -527,13 +568,16 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
      * 1460: the window is there, try again). A process we just created may not listen yet: the handle
      * operations retry while it lives. */
     bool win = m.op == HB_WININFO || m.op == HB_WINPRESENT || m.op == HB_WINMSG || m.op == HB_WINEMBED || m.op == HB_WINASK;
-    /* HB_WINASK and WININFO flags 4: asked on our listener thread (topic 107), 1 s at most */
-    bool brief = m.op == HB_WINASK || (m.op == HB_WININFO && (m.flags & 4));
+    /* HB_WINASK: a nested embed request waits for it (topic 107): 1 s in all, connecting included (review 107 R-M1) */
+    bool brief = m.op == HB_WINASK;
+    timespec t0; clock_gettime(CLOCK_MONOTONIC, &t0);
+    auto left_ms = [&t0] { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return 1000 - ((t.tv_sec - t0.tv_sec) * 1000 + (t.tv_nsec - t0.tv_nsec) / 1000000); };
     set_timeouts(s, win && (m.flags & 1) ? 200 : brief ? 1000 : 5000);
     int tries = 0;
     while (connect(s, (sockaddr *)&a, al)) {
         int e = errno;
-        if ((e != ECONNREFUSED && e != ENOENT && e != EAGAIN) || (win && e == ENOENT) || !tt_proc_alive(pid, start) || ++tries > (win && (m.flags & 1) ? 0 : brief ? 20 : 500)) {
+        if ((e != ECONNREFUSED && e != ENOENT && e != EAGAIN) || (win && e == ENOENT) || !tt_proc_alive(pid, start) || ++tries > (win && (m.flags & 1) ? 0 : brief ? 100 : 500)
+            || (brief && left_ms() <= 10)) {
             close(s);
             return win && e != ENOENT && tt_proc_alive(pid, start) ? 1460 /* ERROR_TIMEOUT */ : ERROR_INVALID_HANDLE;
         }
@@ -541,6 +585,7 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
     }
     static const int send_delay = test_delay("TITANIA_TEST_HB_SEND_DELAY");   /* (test hook: the listener accepts first) */
     if (send_delay) usleep((useconds_t)send_delay * 1000);
+    if (brief) { long l = left_ms(); if (l <= 0) { close(s); return 1460; } set_timeouts(s, (int)l); }
     bool ok = send_msg(s, m, fd) && recv_msg(s, reply, reply_fd);
     if (keep && ok && !reply->status) { set_timeouts(s, 0); *keep = s; } else close(s);
     if (!ok) return win && (errno == EAGAIN || errno == EWOULDBLOCK) ? 1460 /* the setup timed out */ : 109 /* ERROR_BROKEN_PIPE */;
@@ -788,9 +833,9 @@ bool tt_hbroker_close(pid_t pid, uint32_t handle, DWORD *err)
 
 /* windows of other processes (xwindow.cpp): a fixed-size answer about one window, or a channel to
  * present into it (the connected socket, -1 on failure); the answer is copied to out in both cases */
-bool tt_hbroker_window_info(pid_t pid, uint32_t hwnd, void *out, size_t n, bool brief)
+bool tt_hbroker_window_info(pid_t pid, uint32_t hwnd, void *out, size_t n)
 {
-    hb_msg m = {}; m.op = HB_WININFO; m.handle = hwnd; m.flags = brief ? 4 : 0;
+    hb_msg m = {}; m.op = HB_WININFO; m.handle = hwnd;
     hb_msg r; int fd;
     int err = call(pid, m, -1, &r, &fd);
     if (fd >= 0) close(fd);

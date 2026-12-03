@@ -283,11 +283,12 @@
   embedded like E; back on the desktop it gets one again. **Nested children** (topic 107): a window W
   of a third process C under a window H of E's process (E or a descendant of E) is composed by P's
   process too. C's `HB_WINEMBED` reaches E's process, which asks P's broker for a channel on C's
-  behalf on a worker thread (`HB_WINEMBED` flags 2, vouched by E). P's process checks that E is
-  embedded there by that process, that H lies under E in E's process (asked of it), and that C itself
-  is asking for exactly this channel (`HB_WINASK`, asked of C: a voucher cannot name another
-  process's window); a nested channel never replaces a direct one, counts against the voucher too,
-  and ends with C (its start time); depth <= 8. C gets that connection as the broker reply's fd and
+  behalf on a worker thread (`HB_WINEMBED` flags 2, vouched by E). P's process checks, on a broker
+  worker (one per voucher, never on its listener), that E is embedded there by that process and that C
+  itself is asking for exactly this channel (`HB_WINASK`, asked of C, 1 s in all: a voucher cannot name
+  another process's window; what W shows is clipped to E); a nested channel replaces a direct one only
+  when C itself moved W, counts against the voucher too, and ends with C (the start time C confirmed
+  with); depth <= 8. C gets that connection as the broker reply's fd and
   learns the composing process from the socket (`SO_PEERCRED`), so W's frames, swapchains and input
   go straight between C and P's process. E's process reports H's client area and clip inside E
   (`XE_SUBCLIENT`); W's subsurface is stacked above E's, clipped to E's visible part, removed with E.

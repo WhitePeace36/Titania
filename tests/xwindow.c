@@ -1377,6 +1377,15 @@ static long long craft_via(xt_t xt, HWND child, HWND parent, HWND via, DWORD pid
     unsigned long long o[4] = { (ULONG_PTR)child, (ULONG_PTR)parent, (ULONG_PTR)via, pid };
     return xt(NULL, -2, 11, o);
 }
+struct craft_args { xt_t xt; HWND child, parent, via; DWORD pid; long long r; DWORD ms; };
+static DWORD WINAPI craft_thread(void *p)
+{
+    struct craft_args *a = p;
+    DWORD t = GetTickCount();
+    a->r = craft_via(a->xt, a->child, a->parent, a->via, a->pid);
+    a->ms = GetTickCount() - t;
+    return 0;
+}
 /* C: nestc <H> <W's screen x> <y> <A's pid> */
 static int nest_c(int argc, char **argv)
 {
@@ -1394,10 +1403,13 @@ static int nest_c(int argc, char **argv)
     CHECK(xt != NULL);
     /* misuse: only the process that embedded E may vouch with it (we did not) */
     if (xt) CHECK(craft_via(xt, w, hh, GetParent(hh), apid) == 0);
+    /* review 107 R-M1: our "no" to A's "did you ask" comes 1.5 s late while B vouches for W (below) */
+    if (xt) xt(NULL, -5, 1500, NULL);
     SetEvent(ready);
     /* A clicks at 30,40 in W */
     DWORD end = GetTickCount() + 20000;
     while (nest_click == -1 && (LONG)(end - GetTickCount()) > 0) pump_for(10);
+    if (xt) xt(NULL, -5, 0, NULL);
     CHECK(nest_click == MAKELPARAM(30, 40));
     if (nest_click != MAKELPARAM(30, 40)) printf("nested: click at %lx (want 30,40)\n", nest_click);
     SetEvent(ready);
@@ -1455,7 +1467,27 @@ static int nest_b(int argc, char **argv)
     CHECK(w != NULL);   /* a child of ours, of another process */
     /* review 107 H1: B vouches for C's window itself (C did not ask): refused, and C's live channel stays (it
      * replaced C's channel before: A's checks of W's pixels and C's click below failed) */
-    if (xt) CHECK(craft_via(xt, w, hh, e, apid) == 0);
+    if (xt) {
+        /* review 107 R-M1: C answers A's question 1.5 s late (test hook): A refuses after its 1 s, on a worker; its
+         * listener meanwhile serves everybody else (a DuplicateHandle from A, here) at once. It waited for C (and
+         * for 64 steps of B's tree) on the listener before. */
+        struct craft_args ca = { xt, w, hh, e, apid, -1, 0 };
+        HANDLE th = CreateThread(NULL, 0, craft_thread, &ca, 0, NULL);
+        HANDLE pa = OpenProcess(PROCESS_DUP_HANDLE, FALSE, apid);
+        CHECK(th && pa);
+        Sleep(200);   /* A's worker is waiting for C */
+        DWORD t0 = GetTickCount(), worst = 0;
+        for (int i = 0; i < 5 && pa; i++) {
+            HANDLE out = NULL; DWORD t = GetTickCount();
+            CHECK(!DuplicateHandle(pa, (HANDLE)(ULONG_PTR)0x7ff0, GetCurrentProcess(), &out, 0, FALSE, DUPLICATE_SAME_ACCESS));   /* (no such handle: A's listener says so) */
+            if (GetTickCount() - t > worst) worst = GetTickCount() - t;
+        }
+        if (th) { CHECK(WaitForSingleObject(th, 10000) == WAIT_OBJECT_0); CloseHandle(th); }
+        printf("nested: A answered DuplicateHandle in %lu ms at most while asking C (%lu ms in all); refused after %lu ms\n", worst, GetTickCount() - t0, ca.ms);
+        CHECK(worst < 250);              /* (50 ms on an idle machine) */
+        CHECK(ca.r == 0 && ca.ms >= 900 && ca.ms < 2500);   /* refused: C did not confirm within 1 s */
+        if (pa) CloseHandle(pa);
+    }
     SetEvent(ready);
     CHECK(wait_event(go, 30000));
     MoveWindow(hh, 40, 30, 150, 100, TRUE);   /* H moves inside E: W goes along */

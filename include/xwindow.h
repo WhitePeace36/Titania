@@ -220,7 +220,7 @@ void tt_gdi_embed_reflush(HWND e);         /* gdi.cpp: present what is still pen
  * vouches for child (another process's) under its window parent (nested). sock -1: only whether it may;
  * then *redirect (non-NULL) may come back as a channel to the process that composes our window parent
  * (it is embedded there itself): the peer gets that connection instead of ours. */
-bool tt_xembed_serve(int sock, uint32_t child, uint32_t parent, pid_t peer, uint32_t via = 0, int *redirect = NULL);
+bool tt_xembed_serve(int sock, uint32_t child, uint32_t parent, pid_t peer, uint32_t via = 0, int *redirect = NULL, uint64_t *asked = NULL);
 int  tt_hbroker_window_embed_via(pid_t pid, uint32_t child, uint32_t parent, uint32_t via);   /* hbroker.cpp */
 /* E's process: a channel for another process's child of our window h (under our embedded root), from
  * root's host; -1: not possible. h's client area is reported on root's channel from now on. */
