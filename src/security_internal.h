@@ -1,0 +1,270 @@
+/* security_internal.h: declarations shared by the security*.cpp files (tokens, SIDs, descriptors, see security.cpp) */
+#pragma once
+
+#include "titania.h"
+#include "fingerprint.h"
+#include <string>
+#include <sys/stat.h>
+#include <sys/xattr.h>
+#include <vector>
+#include "com.h"
+#include <ctype.h>
+#include <unistd.h>
+struct SD_ { BYTE Revision, Sbz1; WORD Control; void *Owner, *Group, *Sacl, *Dacl; };
+struct ACL_ { BYTE AclRevision, Sbz1; WORD AclSize, AceCount, Sbz2; };
+struct LUID_ { DWORD lo; LONG hi; };
+typedef LONG NTSTATUS_S;
+struct GENERIC_MAPPING_ { DWORD GenericRead, GenericWrite, GenericExecute, GenericAll; };
+#ifndef ERROR_NO_TOKEN
+#define ERROR_NO_TOKEN 1008
+#endif
+namespace tt_sec {
+struct sid_buf { BYTE b[68]; };   /* SECURITY_MAX_SID_SIZE */
+/* well-known SIDs by WELL_KNOWN_SID_TYPE and by SDDL alias */
+struct wk { int type; const char *alias; uint64_t auth; DWORD subs[3]; int n; const char *name, *domain; int use; };
+const wk known[] = {
+    { 0, NULL, 0, { 0 }, 1, "NULL SID", "", 5 },
+    { 1, "WD", 1, { 0 }, 1, "Everyone", "", 5 },
+    { 2, NULL, 2, { 0 }, 1, "LOCAL", "", 5 },
+    { 81, NULL, 2, { 1 }, 1, "CONSOLE LOGON", "", 5 },
+    { 3, "CO", 3, { 0 }, 1, "CREATOR OWNER", "", 5 },
+    { 4, "CG", 3, { 1 }, 1, "CREATOR GROUP", "", 5 },
+    { 71, "OW", 3, { 4 }, 1, "OWNER RIGHTS", "", 5 },
+    { 7, NULL, 5, { 0 }, 0, "NT AUTHORITY", "", 3 },
+    { 9, "NU", 5, { 2 }, 1, "NETWORK", "NT AUTHORITY", 5 },
+    { 11, "IU", 5, { 4 }, 1, "INTERACTIVE", "NT AUTHORITY", 5 },
+    { 12, "SU", 5, { 6 }, 1, "SERVICE", "NT AUTHORITY", 5 },
+    { 13, "AN", 5, { 7 }, 1, "ANONYMOUS LOGON", "NT AUTHORITY", 5 },
+    { 15, "ED", 5, { 9 }, 1, "ENTERPRISE DOMAIN CONTROLLERS", "NT AUTHORITY", 5 },
+    { 16, "PS", 5, { 10 }, 1, "SELF", "NT AUTHORITY", 5 },
+    { 17, "AU", 5, { 11 }, 1, "Authenticated Users", "NT AUTHORITY", 5 },
+    { 18, "RC", 5, { 12 }, 1, "RESTRICTED", "NT AUTHORITY", 5 },
+    { 54, NULL, 5, { 15 }, 1, "This Organization", "NT AUTHORITY", 5 },
+    { 22, "SY", 5, { 18 }, 1, "SYSTEM", "NT AUTHORITY", 5 },
+    { 23, "LS", 5, { 19 }, 1, "LOCAL SERVICE", "NT AUTHORITY", 5 },
+    { 24, "NS", 5, { 20 }, 1, "NETWORK SERVICE", "NT AUTHORITY", 5 },
+    { 70, "WR", 5, { 33 }, 1, "WRITE RESTRICTED", "NT AUTHORITY", 5 },
+    { 105, NULL, 5, { 113 }, 1, "Local account", "NT AUTHORITY", 5 },
+    { 106, NULL, 5, { 114 }, 1, "Local account and member of Administrators group", "NT AUTHORITY", 5 },
+    { 25, NULL, 5, { 32 }, 1, "BUILTIN", "", 3 },
+    { 26, "BA", 5, { 32, 544 }, 2, "Administrators", "BUILTIN", 4 },
+    { 27, "BU", 5, { 32, 545 }, 2, "Users", "BUILTIN", 4 },
+    { 28, "BG", 5, { 32, 546 }, 2, "Guests", "BUILTIN", 4 },
+    { 29, "PU", 5, { 32, 547 }, 2, "Power Users", "BUILTIN", 4 },
+    { 30, "AO", 5, { 32, 548 }, 2, "Account Operators", "BUILTIN", 4 },
+    { 31, "SO", 5, { 32, 549 }, 2, "Server Operators", "BUILTIN", 4 },
+    { 32, "PO", 5, { 32, 550 }, 2, "Print Operators", "BUILTIN", 4 },
+    { 33, "BO", 5, { 32, 551 }, 2, "Backup Operators", "BUILTIN", 4 },
+    { 34, "RE", 5, { 32, 552 }, 2, "Replicator", "BUILTIN", 4 },
+    { 35, "RU", 5, { 32, 554 }, 2, "Pre-Windows 2000 Compatible Access", "BUILTIN", 4 },
+    { 36, "RD", 5, { 32, 555 }, 2, "Remote Desktop Users", "BUILTIN", 4 },
+    { 37, "NO", 5, { 32, 556 }, 2, "Network Configuration Operators", "BUILTIN", 4 },
+    { 57, "MU", 5, { 32, 558 }, 2, "Performance Monitor Users", "BUILTIN", 4 },
+    { 58, "LU", 5, { 32, 559 }, 2, "Performance Log Users", "BUILTIN", 4 },
+    { 61, NULL, 5, { 32, 562 }, 2, "Distributed COM Users", "BUILTIN", 4 },
+    { 62, "IS", 5, { 32, 568 }, 2, "IIS_IUSRS", "BUILTIN", 4 },
+    { 64, "CY", 5, { 32, 569 }, 2, "Cryptographic Operators", "BUILTIN", 4 },
+    { 76, "ER", 5, { 32, 573 }, 2, "Event Log Readers", "BUILTIN", 4 },
+    { 78, "CD", 5, { 32, 574 }, 2, "Certificate Service DCOM Access", "BUILTIN", 4 },
+    { 95, "RA", 5, { 32, 575 }, 2, "RDS Remote Access Servers", "BUILTIN", 4 },
+    { 96, "ES", 5, { 32, 576 }, 2, "RDS Endpoint Servers", "BUILTIN", 4 },
+    { 97, "MS", 5, { 32, 577 }, 2, "RDS Management Servers", "BUILTIN", 4 },
+    { 99, "HA", 5, { 32, 578 }, 2, "Hyper-V Administrators", "BUILTIN", 4 },
+    { 101, "AA", 5, { 32, 579 }, 2, "Access Control Assistance Operators", "BUILTIN", 4 },
+    { 102, "RM", 5, { 32, 580 }, 2, "Remote Management Users", "BUILTIN", 4 },
+    { 65, NULL, 16, { 0 }, 1, "Untrusted Mandatory Level", "Mandatory Label", 10 },
+    { 66, "LW", 16, { 4096 }, 1, "Low Mandatory Level", "Mandatory Label", 10 },
+    { 67, "ME", 16, { 8192 }, 1, "Medium Mandatory Level", "Mandatory Label", 10 },
+    { 79, "MP", 16, { 8448 }, 1, "Medium Plus Mandatory Level", "Mandatory Label", 10 },
+    { 68, "HI", 16, { 12288 }, 1, "High Mandatory Level", "Mandatory Label", 10 },
+    { 69, "SI", 16, { 16384 }, 1, "System Mandatory Level", "Mandatory Label", 10 },
+    { 103, "AS", 18, { 1 }, 1, "Authentication authority asserted identity", "", 5 },
+    { 104, "SS", 18, { 2 }, 1, "Service asserted identity", "", 5 },
+    { 84, "AC", 15, { 2, 1 }, 2, "ALL APPLICATION PACKAGES", "APPLICATION PACKAGE AUTHORITY", 5 },
+    /* bug: WinCapabilityInternetClientSid (85) is S-1-15-3-1; it was listed as type 86 */
+    { 85, NULL, 15, { 3, 1 }, 2, "Your Internet connection", "APPLICATION PACKAGE AUTHORITY", 5 },
+    { 86, NULL, 15, { 3, 2 }, 2, "Your Internet connection, including incoming connections from the Internet", "APPLICATION PACKAGE AUTHORITY", 5 },
+    { 87, NULL, 15, { 3, 3 }, 2, "Your home or work networks", "APPLICATION PACKAGE AUTHORITY", 5 },
+};
+/* SDDL aliases of SIDs relative to the computer's account domain (only the RID is fixed) */
+const struct { const char *alias; DWORD rid; } domain_rids[] = {
+    { "LA", 500 }, { "LG", 501 }, { "DA", 512 }, { "DU", 513 }, { "DG", 514 }, { "DC", 515 }, { "DD", 516 },
+    { "CA", 517 }, { "SA", 518 }, { "EA", 519 }, { "PA", 520 }, { "CN", 522 }, { "AP", 525 }, { "KA", 526 },
+    { "EK", 527 }, { "RO", 498 }, { "RS", 553 },
+};
+struct priv { DWORD luid; const char *name; DWORD attrs; };
+const priv privs[] = {   /* what a standard user's token holds, then what an elevated administrator's adds */
+    { 19, "SeShutdownPrivilege", 0 }, { 23, "SeChangeNotifyPrivilege", 3 }, { 25, "SeUndockPrivilege", 0 },
+    { 33, "SeIncreaseWorkingSetPrivilege", 0 }, { 34, "SeTimeZonePrivilege", 0 },
+    { 5, "SeIncreaseQuotaPrivilege", 0 }, { 8, "SeSecurityPrivilege", 0 }, { 9, "SeTakeOwnershipPrivilege", 0 },
+    { 10, "SeLoadDriverPrivilege", 0 }, { 11, "SeSystemProfilePrivilege", 0 }, { 12, "SeSystemtimePrivilege", 0 },
+    { 13, "SeProfileSingleProcessPrivilege", 0 }, { 14, "SeIncreaseBasePriorityPrivilege", 0 }, { 15, "SeCreatePagefilePrivilege", 0 },
+    { 17, "SeBackupPrivilege", 0 }, { 18, "SeRestorePrivilege", 0 }, { 20, "SeDebugPrivilege", 0 },
+    { 22, "SeSystemEnvironmentPrivilege", 0 }, { 24, "SeRemoteShutdownPrivilege", 0 }, { 28, "SeManageVolumePrivilege", 0 },
+    { 29, "SeImpersonatePrivilege", 3 }, { 30, "SeCreateGlobalPrivilege", 3 }, { 35, "SeCreateSymbolicLinkPrivilege", 0 },
+    { 36, "SeDelegateSessionUserImpersonatePrivilege", 0 },
+};
+constexpr int STANDARD_PRIVS = 5, MAX_PRIVS = (int)(sizeof privs / sizeof privs[0]);
+struct group_def { sid_buf sid; DWORD attrs; };
+constexpr int MAX_GROUPS = 16;
+constexpr DWORD KIND_PRIMARY = 1u << 8, IMP_ANONYMOUS = 0x10000;
+struct token {
+    int refs;
+    DWORD kind;
+    LUID_ id, modified;
+    pthread_mutex_t lock;
+    int nprivs;
+    struct { DWORD luid, attrs; } p[MAX_PRIVS];
+    uint32_t deny_only;          /* CreateRestrictedToken SidsToDisable: bit i the group i of base_groups(), bit 31 the user */
+    int nrestrict;               /* restricting SIDs (any number: Chromium's sandbox restricts by every SID of its token) */
+    std::vector<sid_buf> restrict_sids;
+    bool filtered;               /* made by CreateRestrictedToken (TokenHasRestrictions) */
+    bool elevated;               /* the full administrator token (else UAC's filtered one): groups, integrity, elevation */
+    bool owner_admins;           /* TokenOwner is BUILTIN\Administrators (SetTokenInformation), else the user */
+    sid_buf group;               /* TokenPrimaryGroup */
+    std::vector<BYTE> *dacl;     /* TokenDefaultDacl set by SetTokenInformation (NULL: the built-in one); empty: none */
+    int il;                      /* integrity RID set by SetTokenInformation (only ever lowered), -1: by elevation */
+};
+struct out_buf { uint8_t *p; DWORD cap, len; };
+}
+using namespace tt_sec;
+#define ERROR_NO_IMPERSONATION_TOKEN_ 1309
+#define ERROR_BAD_IMPERSONATION_LEVEL_ 1346
+#define ERROR_CANT_OPEN_ANONYMOUS_ 1347
+#define ERROR_BAD_TOKEN_TYPE_ 1349
+#define ERROR_NOT_ALL_ASSIGNED_ 1300
+#define ERROR_INVALID_OWNER_ 1307
+#define ERROR_INVALID_PRIMARY_GROUP_ 1308
+#ifndef ERROR_INVALID_ACL
+#define ERROR_INVALID_ACL 1336
+#endif
+
+/* access rights by SDDL name; exact combined values first, then single bits */
+static const struct { char n[3]; DWORD v; } sddl_rights[] = {
+    { "GA", 0x10000000 }, { "GR", 0x80000000 }, { "GW", 0x40000000 }, { "GX", 0x20000000 },
+    { "RC", 0x00020000 }, { "SD", 0x00010000 }, { "WD", 0x00040000 }, { "WO", 0x00080000 },
+    { "RP", 0x10 }, { "WP", 0x20 }, { "CC", 0x1 }, { "DC", 0x2 }, { "LC", 0x4 }, { "SW", 0x8 }, { "LO", 0x80 },
+    { "DT", 0x40 }, { "CR", 0x100 },
+    { "FA", 0x1F01FF }, { "FR", 0x120089 }, { "FW", 0x120116 }, { "FX", 0x1200A0 },
+    { "KA", 0xF003F }, { "KR", 0x20019 }, { "KW", 0x20006 }, { "KX", 0x20019 },
+    { "NR", 0x2 }, { "NW", 0x1 }, { "NX", 0x4 },   /* mandatory label policy (SYSTEM_MANDATORY_LABEL_NO_*_UP) */
+};
+static const struct { char n[3]; BYTE v; } sddl_ace_flags[] = {   /* in the order Windows prints them */
+    { "OI", 0x01 }, { "CI", 0x02 }, { "NP", 0x04 }, { "IO", 0x08 }, { "ID", 0x10 }, { "SA", 0x40 }, { "FA", 0x80 },
+};
+static const struct { const char *n; BYTE v; } sddl_ace_types[] = {   /* longest names first */
+    { "AL", 3 }, { "AU", 2 }, { "ML", 0x11 }, { "OA", 5 }, { "OD", 6 }, { "OU", 7 }, { "OL", 8 },
+    { "XA", 9 }, { "XD", 0xA }, { "ZA", 0xB }, { "XU", 0xD }, { "A", 0 }, { "D", 1 },   /* XA/XD/ZA/XU: conditional (callback) ACEs */
+};
+namespace cond { bool compile(const char *&p, const char *e, std::vector<BYTE> &bin); bool decompile(const BYTE *b, size_t n, std::string &out); }
+#ifndef ERROR_INVALID_OWNER
+#define ERROR_INVALID_OWNER 1307
+#endif
+#ifndef ERROR_INVALID_PRIMARY_GROUP
+#define ERROR_INVALID_PRIMARY_GROUP 1308
+#endif
+#ifndef ERROR_PRIVILEGE_NOT_HELD
+#define ERROR_PRIVILEGE_NOT_HELD 1314
+#endif
+#ifndef ERROR_INVALID_SECURITY_DESCR
+#define ERROR_INVALID_SECURITY_DESCR 1338
+#endif
+static const char SD_XATTR[] = "user.wine.sd";
+struct sd_view;
+/* the parts of a descriptor; a self-relative blob of `len` bytes is checked to stay inside it */
+struct sd_view { const BYTE *part[4]; WORD ctrl; };   /* owner, group, SACL, DACL */
+static const WORD part_ctrl[4] = { 0x0001, 0x0002, 0x0010 | 0x0020 | 0x0200 | 0x0800 | 0x2000, 0x0004 | 0x0008 | 0x0100 | 0x0400 | 0x1000 };
+static const GENERIC_MAPPING_ file_mapping = { 0x120089, 0x120116, 0x1200A0, 0x1F01FF };
+static const GENERIC_MAPPING_ key_mapping = { 0x20019, 0x20006, 0x20019, 0xF003F };
+/* a DACL as an object has it: NULL DACL, or an ACL; ctrl: its SE_DACL_AUTO_INHERITED/PROTECTED */
+struct eff_dacl { bool null = false; std::vector<BYTE> acl; WORD ctrl = 0; };
+/* what a file has stored (empty: nothing); dyn: its DACL's inherited part is live (TT_SD_DYNAMIC) */
+struct stored_t { std::vector<BYTE> sd; bool dyn = false; };
+std::vector<BYTE> tt_key_security(DWORD what);   /* (global namespace, security_sd.cpp) */
+/* defined in one security*.cpp file and used by the others */
+namespace tt_sec {
+sid_buf account_domain_sid(void);
+void ace_put(std::vector<BYTE> &out, WORD &n, const BYTE *ace, BYTE flags, DWORD mask, const BYTE *sid);
+BYTE *acl_end(ACL_ *acl);
+bool acl_ok(const ACL_ *acl);
+extern __thread bool acl_overflow;
+BYTE acl_rev(const ACL_ *a);
+BOOL add_ace(ACL_ *acl, BYTE type, BYTE flags, DWORD mask, const void *sid, DWORD rev = 0);
+DWORD adjust_privileges(token *t, bool disable_all, const DWORD *state, DWORD buflen, DWORD *prev, DWORD *retlen);
+int base_groups(group_def *out, bool elevated = tt_elevated);
+std::vector<BYTE> build_sd(const sd_view &v, DWORD what);
+eff_dacl compose_dacl(const BYTE *dacl, bool present, WORD ctrl, bool dyn, const eff_dacl *parent, bool container,
+                             const BYTE *owner, const BYTE *group, const GENERIC_MAPPING_ *map);
+bool dacl_final(const BYTE *dacl, bool present, WORD ctrl, bool dyn);
+eff_dacl default_dacl(const GENERIC_MAPPING_ *map);
+DWORD duplicate_token(HANDLE src, DWORD access, int level, int type, bool effective_only, HANDLE *out);
+std::vector<BYTE> finish_sd(sd_view v, DWORD what, const sid_buf *label);
+DWORD imp_kind(int level);
+DWORD info_bit(int i);
+void inherit_aces(const ACL_ *parent, bool container, const BYTE *owner, const BYTE *group, const GENERIC_MAPPING_ *map,
+                         std::vector<BYTE> &out, WORD &n);
+bool is_callback_ace_type(BYTE t);
+bool is_object_ace_type(BYTE t);
+bool is_token(HANDLE h);
+uint32_t machine_part(int i);
+std::vector<BYTE> make_acl(const std::vector<BYTE> &aces, WORD n, BYTE rev = 2);
+sid_buf make_sid(uint64_t auth, std::initializer_list<DWORD> subs);
+DWORD map_generic(DWORD m, const GENERIC_MAPPING_ *g);
+std::vector<BYTE> mapped_acl(const ACL_ *acl, const GENERIC_MAPPING_ *map, bool drop_inherited = false, bool clear_inherited = false);
+uint32_t next_luid(void);
+const GENERIC_MAPPING_ *object_mapping(const tt_object *o);
+bool priv_enabled(DWORD luid);
+int priv_index(token *t, DWORD luid);
+token *process_token(void);
+eff_dacl profile_root(void);
+bool sddl_sid(const char *&p, sid_buf *out);
+extern uint64_t sd_gen;
+void sd_parts(const SD_ *sd, void **owner, void **group, void **sacl, void **dacl);
+void set_thread_token(tt_thread *t, token *k)   /* takes over the caller's reference to k */;
+bool sid_eq(const void *a, const void *b);
+DWORD sid_len(const void *s);
+char *sid_string(const void *s);
+bool sid_valid(const void *s);
+stored_t stored_sd(int fd, const char *upath);
+token *thread_token(tt_thread *t)   /* + a reference, or NULL */;
+token *token_copy(token *src, DWORD kind);
+std::vector<BYTE> token_default_dacl(token *t);
+int token_groups(const token *t, group_def *out);
+int token_groups(group_def *out);
+HANDLE token_handle(token *t, DWORD access);
+bool token_has_sid(const token *t, const void *sid, bool deny);
+DWORD token_il(const token *t);
+sid_buf token_integrity(const token *t);
+token *token_new(DWORD kind);
+token *token_of(HANDLE h, DWORD need, DWORD *err);
+sid_buf token_owner_sid(const token *t);
+bool token_priv_enabled(token *t, DWORD luid);
+void token_ref(token *t);
+bool token_type_imp(const token *t);
+void token_unref(token *t);
+sid_buf user_sid(void);
+bool view_sd(const SD_ *sd, size_t len, sd_view &v, bool *bad_acl = nullptr);
+sid_buf wk_sid(const wk &w);
+DWORD write_sd(int fd, const char *upath, const sd_view &v, bool dyn);
+sid_buf none_group_sid(void);
+WINAPI BOOL tt_InitializeAcl(ACL_ *acl, DWORD len, DWORD rev);
+WINAPI BOOL tt_InitializeSecurityDescriptor(SD_ *sd, DWORD rev);
+WINAPI BOOL tt_LookupAccountNameW(const WCHAR *sys, const WCHAR *acct, void *sid, DWORD *slen, WCHAR *dom, DWORD *dlen, int *use);
+WINAPI NTSTATUS_S tt_NtQuerySecurityObject(HANDLE h, DWORD what, BYTE *sd, ULONG len, ULONG *need);
+WINAPI NTSTATUS_S tt_NtSetSecurityObject(HANDLE h, DWORD what, SD_ *sd);
+WINAPI BOOL tt_PrivilegeCheck(HANDLE t, DWORD *set, BOOL *result);
+WINAPI NTSTATUS_S tt_RtlDeleteSecurityObject(void **sd);
+WINAPI NTSTATUS_S tt_RtlNewSecurityObject(SD_ *parent, SD_ *creator, void **out, BOOLEAN container, HANDLE token, GENERIC_MAPPING_ *map);
+WINAPI NTSTATUS_S tt_RtlNewSecurityObjectEx(SD_ *parent, SD_ *creator, void **out, GUID *type, BOOLEAN container, ULONG flags, HANDLE token, GENERIC_MAPPING_ *map);
+uint32_t token_blob(token *t, uint8_t *buf, uint32_t cap);
+}
+namespace tt_sec {
+struct TokRef {   /* scoped token_of */
+    token *t; DWORD err;
+    TokRef(HANDLE h, DWORD need = 0) : t(token_of(h, need, &err)) {}
+    ~TokRef() { token_unref(t); }
+    explicit operator bool() const { return t != nullptr; }
+    token *operator->() const { return t; }
+    bool fail() const { if (!t) tt_set_last_error(err); return !t; }
+};
+}

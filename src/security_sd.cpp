@@ -1,0 +1,846 @@
+/* security_sd.cpp: SDDL, account lookup, security descriptors and ACLs (split from security.cpp) */
+#include "security_internal.h"
+
+/* ------------------------------------------------------------------ SDDL */
+
+
+/* a number as wcstoul(base 0) reads it: 0x... hex, 0... octal, else decimal; saturates at ULONG_MAX */
+static bool sddl_num(const char *&p, uint64_t *v, uint64_t max, bool octal = true)
+{
+    if (!isdigit((unsigned char)*p)) return false;
+    int base = 10;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X') && isxdigit((unsigned char)p[2])) { base = 16; p += 2; }
+    else if (p[0] == '0' && octal) base = 8;   /* rights only: SID parts with a leading 0 stay decimal */
+    uint64_t r = 0;
+    for (;; p++) {
+        int d = isdigit((unsigned char)*p) ? *p - '0' : isxdigit((unsigned char)*p) ? (tolower(*p) - 'a' + 10) : 99;
+        if (d >= base) break;
+        r = r * base + d;
+        if (r > max) r = max + 1;
+    }
+    *v = r > max ? max : r;
+    return true;
+}
+/* one SID: "S-R-I-S..." (numbers decimal or 0x hex) or a two-letter alias (any case). p moves past it. */
+bool tt_sec::sddl_sid(const char *&p, sid_buf *out)
+{
+    if ((p[0] == 'S' || p[0] == 's') && p[1] == '-') {
+        const char *q = p + 2;
+        uint64_t rev, auth, v;
+        if (!sddl_num(q, &rev, 0xFFFFFFFFu, false) || rev != 1 || *q != '-') return false;
+        q++;
+        if (!sddl_num(q, &auth, 0xFFFFFFFFFFFFull, false)) return false;
+        *out = make_sid(auth, {});
+        int n = 0;
+        while (q[0] == '-' && isdigit((unsigned char)q[1])) {
+            if (n == 15) return false;
+            q++; sddl_num(q, &v, 0xFFFFFFFFu, false);
+            DWORD d = (DWORD)v; memcpy(out->b + 8 + 4 * n++, &d, 4);
+        }
+        if (!n) return false;   /* "S-1-5": no sub-authority */
+        out->b[1] = (BYTE)n;
+        p = q;
+        return true;
+    }
+    if (!isalpha((unsigned char)p[0]) || !isalpha((unsigned char)p[1])) return false;
+    if (!strncasecmp(p, "UD", 2)) { *out = make_sid(5, { 84, 0, 0, 0, 0, 0 }); p += 2; return true; }   /* SDDL_USER_MODE_DRIVERS */
+    for (const wk &w : known) if (w.alias && !strncasecmp(p, w.alias, 2)) { *out = wk_sid(w); p += 2; return true; }
+    for (auto &d : domain_rids) if (!strncasecmp(p, d.alias, 2)) {
+        *out = account_domain_sid();
+        memcpy(out->b + 8 + 4 * out->b[1], &d.rid, 4); out->b[1]++;
+        p += 2;
+        return true;
+    }
+    return false;
+}
+static WINAPI BOOL tt_ConvertStringSidToSidA(const char *s, void **out)
+{
+    if (!s || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    sid_buf b;
+    const char *p = s;
+    if (!sddl_sid(p, &b) || *p) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; }
+    DWORD l = sid_len(b.b);
+    *out = tt_local_alloc(l, false); memcpy(*out, b.b, l);
+    return TRUE;
+}
+static WINAPI BOOL tt_ConvertStringSidToSidW(const WCHAR *s, void **out)
+{
+    if (!s || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    char *a = tt_w2u(s, -1); BOOL r = tt_ConvertStringSidToSidA(a, out); free(a); return r;
+}
+bool tt_sec::is_object_ace_type(BYTE t) { return (t >= 5 && t <= 8) || t == 0xB; }
+bool tt_sec::is_callback_ace_type(BYTE t) { return t == 9 || t == 0xA || t == 0xB || t == 0xD; }
+static void skip_sp(const char *&p, const char *e) { while (p < e && *p == ' ') p++; }
+static bool sddl_guid(const char *p, BYTE *g)
+{
+    static const int dash[] = { 8, 13, 18, 23 };
+    for (int i = 0; i < 36; i++) {
+        bool d = i == dash[0] || i == dash[1] || i == dash[2] || i == dash[3];
+        if (d ? p[i] != '-' : !isxdigit((unsigned char)p[i])) return false;
+    }
+    unsigned v[11];
+    sscanf(p, "%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8], &v[9], &v[10]);
+    DWORD d1 = v[0]; WORD d2 = (WORD)v[1], d3 = (WORD)v[2];
+    memcpy(g, &d1, 4); memcpy(g + 4, &d2, 2); memcpy(g + 6, &d3, 2);
+    for (int i = 0; i < 8; i++) g[8 + i] = (BYTE)v[3 + i];
+    return true;
+}
+/* an ACL: flags (P, AR, AI, NO_ACCESS_CONTROL) then "(type;flags;rights;object;inherited object;sid)"...
+ * Returns 0 or the error; *null_acl for NO_ACCESS_CONTROL (present, but no ACL). */
+static DWORD sddl_acl(const char *p, const char *e, bool sacl, std::vector<BYTE> &acl, WORD *ctrl, bool *null_acl)
+{
+    *null_acl = false;
+    skip_sp(p, e);
+    while (p < e && *p != '(') {
+        if (e - p >= 17 && !strncmp(p, "NO_ACCESS_CONTROL", 17)) { *null_acl = true; p += 17; }
+        else if (*p == 'P') { *ctrl |= sacl ? 0x2000 : 0x1000; p++; }                         /* SE_[DS]ACL_PROTECTED */
+        else if (e - p >= 2 && p[0] == 'A' && p[1] == 'R') { *ctrl |= sacl ? 0x0200 : 0x0100; p += 2; }   /* AUTO_INHERIT_REQ */
+        else if (e - p >= 2 && p[0] == 'A' && p[1] == 'I') { *ctrl |= sacl ? 0x0800 : 0x0400; p += 2; }   /* AUTO_INHERITED */
+        else return ERROR_INVALID_ACL;
+        skip_sp(p, e);
+    }
+    acl.assign(8, 0);
+    BYTE rev = 2;
+    WORD count = 0;
+    while (p < e && *p == '(') {
+        p++;
+        skip_sp(p, e);
+        int t = -1;
+        for (auto &at : sddl_ace_types) { size_t l = strlen(at.n); if ((size_t)(e - p) >= l && !strncmp(p, at.n, l)) { t = at.v; p += l; break; } }
+        if (t < 0 || p >= e || *p != ';') return ERROR_INVALID_ACL;
+        p++;
+        BYTE flags = 0;
+        skip_sp(p, e);
+        while (p < e && *p != ';') {
+            bool ok = false;
+            for (auto &f : sddl_ace_flags) if (e - p >= 2 && !strncmp(p, f.n, 2)) { flags |= f.v; p += 2; ok = true; break; }
+            if (!ok) return ERROR_INVALID_ACL;
+        }
+        if (p >= e) return ERROR_INVALID_ACL;
+        p++;
+        DWORD mask = 0;
+        skip_sp(p, e);
+        while (p < e && *p != ';') {
+            uint64_t v;
+            if (sddl_num(p, &v, 0xFFFFFFFFu)) { mask |= (DWORD)v; continue; }
+            bool ok = false;
+            for (auto &r : sddl_rights) if (e - p >= 2 && !strncmp(p, r.n, 2)) { mask |= r.v; p += 2; ok = true; break; }
+            if (!ok) return ERROR_INVALID_ACL;
+        }
+        if (p >= e) return ERROR_INVALID_ACL;
+        p++;
+        BYTE guids[2][16]; bool has[2] = { false, false };
+        for (int g = 0; g < 2; g++) {
+            skip_sp(p, e);
+            if (p < e && *p != ';') {
+                if (!is_object_ace_type((BYTE)t) || e - p < 36 || !sddl_guid(p, guids[g])) return ERROR_INVALID_ACL;
+                has[g] = true; p += 36;
+                skip_sp(p, e);
+            }
+            if (p >= e || *p != ';') return ERROR_INVALID_ACL;
+            p++;
+        }
+        skip_sp(p, e);
+        sid_buf sid;
+        if (!sddl_sid(p, &sid) || p > e) return ERROR_INVALID_ACL;
+        skip_sp(p, e);
+        std::vector<BYTE> condbin;   /* a conditional ACE: ";(condition)" after the SID */
+        if (is_callback_ace_type((BYTE)t) && p < e && *p == ';') {
+            p++;
+            if (!cond::compile(p, e, condbin)) return ERROR_INVALID_ACL;
+            skip_sp(p, e);
+        }
+        if (p >= e || *p != ')') return ERROR_INVALID_ACL;
+        p++;
+        size_t at = acl.size(), sl = sid_len(sid.b);
+        size_t l = 8 + (is_object_ace_type((BYTE)t) ? 4 + 16 * (has[0] + has[1]) : 0) + sl + condbin.size();
+        if (at + l > 0xFFFF) return ERROR_INVALID_ACL;
+        acl.resize(at + l);
+        BYTE *a = &acl[at];
+        a[0] = (BYTE)t; a[1] = flags; *(WORD *)(a + 2) = (WORD)l; memcpy(a + 4, &mask, 4);
+        BYTE *q = a + 8;
+        if (is_object_ace_type((BYTE)t)) {
+            DWORD of = (has[0] ? 1 : 0) | (has[1] ? 2 : 0);   /* ACE_OBJECT_TYPE_PRESENT, ACE_INHERITED_OBJECT_TYPE_PRESENT */
+            memcpy(q, &of, 4); q += 4;
+            for (int g = 0; g < 2; g++) if (has[g]) { memcpy(q, guids[g], 16); q += 16; }
+            rev = 4;   /* ACL_REVISION_DS */
+        }
+        memcpy(q, sid.b, sl);
+        if (!condbin.empty()) memcpy(q + sl, condbin.data(), condbin.size());
+        count++;
+        skip_sp(p, e);
+    }
+    if (p != e || (*null_acl && count)) return ERROR_INVALID_ACL;
+    acl[0] = rev; *(WORD *)&acl[2] = (WORD)acl.size(); *(WORD *)&acl[4] = count;
+    return 0;
+}
+/* the whole descriptor: "O:sid", "G:sid", "D:acl", "S:acl" in any order, each at most once.
+ * The result is self-relative, the parts in the order the string has them. */
+static DWORD sddl_parse(const char *s, std::vector<BYTE> &sd)
+{
+    sd.assign(20, 0);
+    sd[0] = 1;
+    WORD ctrl = 0x8000;   /* SE_SELF_RELATIVE */
+    DWORD off[4] = {};    /* owner, group, SACL, DACL */
+    unsigned seen = 0;
+    while (*s == ' ') s++;
+    while (*s) {
+        char kind = *s;
+        if (s[1] != ':') return ERROR_INVALID_PARAMETER;
+        s += 2;
+        const char *e = strchr(s, ':');
+        e = e ? e - 1 : s + strlen(s);
+        if (e < s) return ERROR_INVALID_PARAMETER;
+        /* the next part starts at a "X:" outside parentheses and quotes (conditions may hold ':') */
+        {
+            int depth = 0; bool q = false; const char *c = s, *next = nullptr;
+            for (; *c; c++) {
+                if (*c == '"') q = !q;
+                else if (!q && *c == '(') depth++;
+                else if (!q && *c == ')') depth--;
+                else if (!q && !depth && *c == ':' && c > s) { next = c - 1; break; }
+            }
+            e = next ? next : s + strlen(s);
+        }
+        int slot = kind == 'O' ? 0 : kind == 'G' ? 1 : kind == 'S' ? 2 : kind == 'D' ? 3 : -1;
+        if (slot < 0 || (seen & (1u << slot))) return ERROR_INVALID_PARAMETER;
+        seen |= 1u << slot;
+        if (slot < 2) {
+            const char *p = s;
+            skip_sp(p, e);
+            sid_buf sid;
+            if (!sddl_sid(p, &sid) || p > e) return ERROR_INVALID_SID;
+            skip_sp(p, e);
+            if (p != e) return ERROR_INVALID_SID;
+            off[slot] = (DWORD)sd.size();
+            sd.insert(sd.end(), sid.b, sid.b + sid_len(sid.b));
+        } else {
+            std::vector<BYTE> acl;
+            bool null_acl;
+            if (DWORD err = sddl_acl(s, e, slot == 2, acl, &ctrl, &null_acl)) return err;
+            ctrl |= slot == 2 ? 0x10 : 0x4;   /* SE_SACL_PRESENT / SE_DACL_PRESENT */
+            if (!null_acl) { off[slot] = (DWORD)sd.size(); sd.insert(sd.end(), acl.begin(), acl.end()); }
+        }
+        s = e;
+    }
+    *(WORD *)&sd[2] = ctrl;
+    memcpy(&sd[4], off, sizeof off);
+    return 0;
+}
+static BOOL sddl_to_sd(const char *s, DWORD rev, void **out, ULONG *len)
+{
+    if (!s || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (rev != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return FALSE; }
+    std::vector<BYTE> sd;
+    if (DWORD err = sddl_parse(s, sd)) { tt_set_last_error(err); return FALSE; }
+    void *b = tt_local_alloc(sd.size(), false);
+    if (!b) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    memcpy(b, sd.data(), sd.size());
+    *out = b;
+    if (len) *len = (ULONG)sd.size();
+    return TRUE;
+}
+static WINAPI BOOL tt_ConvertStringSecurityDescriptorToSecurityDescriptorA(const char *s, DWORD rev, void **out, ULONG *len) { return sddl_to_sd(s, rev, out, len); }
+static WINAPI BOOL tt_ConvertStringSecurityDescriptorToSecurityDescriptorW(const WCHAR *s, DWORD rev, void **out, ULONG *len)
+{
+    char *a = s ? tt_w2u(s, -1) : nullptr;
+    BOOL r = sddl_to_sd(a, rev, out, len);
+    free(a);
+    return r;
+}
+
+/* ------------------------------------------------------------------ account lookup */
+
+static int put_name(const char *src, WCHAR *dst, DWORD *len, bool &small)
+{
+    DWORD n = (DWORD)strlen(src);
+    if (!dst || *len < n + 1) { *len = n + 1; small = true; return 0; }
+    for (DWORD i = 0; i <= n; i++) dst[i] = (WCHAR)(unsigned char)src[i];
+    *len = n;
+    return 1;
+}
+static WINAPI BOOL tt_LookupAccountSidW(const WCHAR *sys, const void *sid, WCHAR *name, DWORD *nlen, WCHAR *dom, DWORD *dlen, int *use)
+{
+    (void)sys;
+    if (!sid_valid(sid) || !nlen || !dlen) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    char user[256] = "user", host[256];
+    snprintf(user, sizeof user, "%s", tt_user_name());
+    snprintf(host, sizeof host, "%s", tt_fp::computer_name().c_str());   /* GetComputerName's (was the live host name, all of it) */
+    const char *n = NULL, *d = NULL; int t = 0;
+    sid_buf us = user_sid(), ng = none_group_sid();
+    if (sid_eq(sid, us.b)) { n = user; d = host; t = 1; }
+    else if (sid_eq(sid, ng.b)) { n = "None"; d = host; t = 2; }
+    else for (const wk &w : known) { sid_buf b = wk_sid(w); if (sid_eq(sid, b.b)) { n = w.name; d = w.domain; t = w.use; break; } }
+    if (!n) { tt_set_last_error(1332 /* ERROR_NONE_MAPPED */); return FALSE; }
+    bool small = false;
+    put_name(n, name, nlen, small); put_name(d, dom, dlen, small);
+    if (small) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (use) *use = t;
+    return TRUE;
+}
+static WINAPI BOOL tt_LookupAccountSidA(const char *sys, const void *sid, char *name, DWORD *nlen, char *dom, DWORD *dlen, int *use)
+{
+    (void)sys;
+    WCHAR wn[256], wd[256]; DWORD a = 256, b = 256;
+    if (!tt_LookupAccountSidW(NULL, sid, wn, &a, wd, &b, use)) return FALSE;
+    char *un = tt_w2acp(wn, -1), *ud = tt_w2acp(wd, -1);
+    DWORD ln = (DWORD)strlen(un), ld = (DWORD)strlen(ud); bool small = false;
+    if (!name || *nlen < ln + 1) { *nlen = ln + 1; small = true; } else { memcpy(name, un, ln + 1); *nlen = ln; }
+    if (!dom || *dlen < ld + 1) { *dlen = ld + 1; small = true; } else { memcpy(dom, ud, ld + 1); *dlen = ld; }
+    free(un); free(ud);
+    if (small) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    return TRUE;
+}
+WINAPI BOOL tt_sec::tt_LookupAccountNameW(const WCHAR *sys, const WCHAR *acct, void *sid, DWORD *slen, WCHAR *dom, DWORD *dlen, int *use)
+{
+    (void)sys;
+    if (!acct || !slen || !dlen) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    char *a = tt_w2u(acct, -1), *bs = strrchr(a, '\\');
+    const char *name = bs ? bs + 1 : a;
+    const char *u = tt_user_name();
+    sid_buf s; const char *d = "TITANIA"; int t = 1; bool ok = false;
+    if (u && !strcasecmp(name, u)) { s = user_sid(); ok = true; }
+    else for (const wk &w : known) if (!strcasecmp(name, w.name)) { s = wk_sid(w); d = w.domain; t = w.use; ok = true; break; }
+    free(a);
+    if (!ok) { tt_set_last_error(1332); return FALSE; }
+    DWORD l = sid_len(s.b); bool small = false;
+    if (!sid || *slen < l) { *slen = l; small = true; } else { memcpy(sid, s.b, l); *slen = l; }
+    put_name(d, dom, dlen, small);
+    if (small) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (use) *use = t;
+    return TRUE;
+}
+
+/* ------------------------------------------------------------------ security descriptors and ACLs */
+/* absolute SECURITY_DESCRIPTOR (x64): Revision, Sbz1, Control, Owner, Group, Sacl, Dacl */
+WINAPI BOOL tt_sec::tt_InitializeSecurityDescriptor(SD_ *sd, DWORD rev) { if (!sd || rev != 1) return FALSE; memset(sd, 0, sizeof *sd); sd->Revision = 1; return TRUE; }
+static WINAPI BOOL tt_IsValidSecurityDescriptor(const SD_ *sd) { return sd && sd->Revision == 1; }
+static WINAPI DWORD tt_GetSecurityDescriptorLength(const SD_ *sd)
+{
+    if (!sd) return 0;
+    if (sd->Control & 0x8000) {   /* SE_SELF_RELATIVE: offsets */
+        const BYTE *b = (const BYTE *)sd; DWORD end = 20;
+        const DWORD *off = (const DWORD *)(b + 4);
+        for (int i = 0; i < 4; i++) if (off[i]) { DWORD l = i < 2 ? sid_len(b + off[i]) : ((const ACL_ *)(b + off[i]))->AclSize; if (off[i] + l > end) end = off[i] + l; }
+        return end;
+    }
+    DWORD n = sizeof(SD_);
+    if (sd->Owner) n += sid_len(sd->Owner);
+    if (sd->Group) n += sid_len(sd->Group);
+    if (sd->Dacl) n += ((ACL_ *)sd->Dacl)->AclSize;
+    if (sd->Sacl) n += ((ACL_ *)sd->Sacl)->AclSize;
+    return n;
+}
+/* the setters take absolute descriptors only (bug: a self-relative one got a pointer written into
+ * its offsets; Windows fails with ERROR_INVALID_SECURITY_DESCR and leaves it alone) */
+static bool sd_settable(SD_ *sd)
+{
+    if (!sd) return false;
+    if (sd->Revision != 1 || (sd->Control & 0x8000 /* SE_SELF_RELATIVE */)) { tt_set_last_error(1338 /* ERROR_INVALID_SECURITY_DESCR */); return false; }
+    return true;
+}
+static WINAPI BOOL tt_SetSecurityDescriptorDacl(SD_ *sd, BOOL present, void *dacl, BOOL defaulted)
+{
+    if (!sd_settable(sd)) return FALSE;
+    sd->Control = (WORD)((sd->Control & ~0x000Cu) | (present ? 0x4 : 0) | (defaulted ? 0x8 : 0));
+    sd->Dacl = present ? dacl : NULL;
+    return TRUE;
+}
+static WINAPI BOOL tt_SetSecurityDescriptorOwner(SD_ *sd, void *owner, BOOL def) { if (!sd_settable(sd)) return FALSE; sd->Owner = owner; sd->Control = (WORD)((sd->Control & ~1u) | (def ? 1 : 0)); return TRUE; }
+static WINAPI BOOL tt_SetSecurityDescriptorGroup(SD_ *sd, void *grp, BOOL def) { if (!sd_settable(sd)) return FALSE; sd->Group = grp; sd->Control = (WORD)((sd->Control & ~2u) | (def ? 2 : 0)); return TRUE; }
+static WINAPI BOOL tt_SetSecurityDescriptorSacl(SD_ *sd, BOOL present, void *sacl, BOOL def) { if (!sd_settable(sd)) return FALSE; sd->Sacl = present ? sacl : NULL; sd->Control = (WORD)((sd->Control & ~0x30u) | (present ? 0x10 : 0) | (def ? 0x20 : 0)); return TRUE; }
+WINAPI BOOL tt_sec::tt_InitializeAcl(ACL_ *acl, DWORD len, DWORD rev)
+{
+    if (!acl || len < sizeof(ACL_) || (rev != 2 && rev != 4)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    acl->AclRevision = (BYTE)rev; acl->Sbz1 = 0; acl->AclSize = (WORD)len; acl->AceCount = 0; acl->Sbz2 = 0;
+    return TRUE;
+}
+BYTE *tt_sec::acl_end(ACL_ *acl) { BYTE *p = (BYTE *)(acl + 1); for (WORD i = 0; i < acl->AceCount; i++) p += *(WORD *)(p + 2); return p; }
+BOOL tt_sec::add_ace(ACL_ *acl, BYTE type, BYTE flags, DWORD mask, const void *sid, DWORD rev)
+{
+    if (!acl || !sid_valid(sid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    /* a higher ACE revision raises the ACL's, as Windows' RtlAdd*Ace do (bug: it stayed) */
+    if (rev > acl->AclRevision && rev <= 4) acl->AclRevision = (BYTE)rev;
+    BYTE *e = acl_end(acl); DWORD l = 8 + sid_len(sid);
+    if ((size_t)(e - (BYTE *)acl) + l > acl->AclSize) { tt_set_last_error(1344 /* ERROR_ALLOTTED_SPACE_EXCEEDED */); return FALSE; }
+    e[0] = type; e[1] = flags; *(WORD *)(e + 2) = (WORD)l; *(DWORD *)(e + 4) = mask; memcpy(e + 8, sid, sid_len(sid));
+    acl->AceCount++;
+    return TRUE;
+}
+static WINAPI BOOL tt_AddAccessAllowedAce(ACL_ *acl, DWORD rev, DWORD mask, void *sid) { return add_ace(acl, 0, 0, mask, sid, rev); }
+static WINAPI BOOL tt_AddAccessAllowedAceEx(ACL_ *acl, DWORD rev, DWORD flags, DWORD mask, void *sid) { return add_ace(acl, 0, (BYTE)flags, mask, sid, rev); }
+static WINAPI BOOL tt_AddAccessDeniedAce(ACL_ *acl, DWORD rev, DWORD mask, void *sid) { return add_ace(acl, 1, 0, mask, sid, rev); }
+static WINAPI BOOL tt_AddAccessDeniedAceEx(ACL_ *acl, DWORD rev, DWORD flags, DWORD mask, void *sid) { return add_ace(acl, 1, (BYTE)flags, mask, sid, rev); }
+/* SYSTEM_AUDIT_ACE: SUCCESSFUL_ACCESS_ACE_FLAG / FAILED_ACCESS_ACE_FLAG say which accesses are audited */
+static WINAPI BOOL tt_AddAuditAccessAceEx(ACL_ *acl, DWORD rev, DWORD flags, DWORD mask, void *sid, BOOL success, BOOL failure)
+{ return add_ace(acl, 2, (BYTE)((flags & 0x1F) | (success ? 0x40 : 0) | (failure ? 0x80 : 0)), mask, sid, rev); }
+static WINAPI BOOL tt_AddAuditAccessAce(ACL_ *acl, DWORD rev, DWORD mask, void *sid, BOOL success, BOOL failure)
+{ return tt_AddAuditAccessAceEx(acl, rev, 0, mask, sid, success, failure); }
+/* the policy is NO_WRITE_UP | NO_READ_UP | NO_EXECUTE_UP only (bug: anything was added) */
+static WINAPI BOOL tt_AddMandatoryAce(ACL_ *acl, DWORD rev, DWORD flags, DWORD policy, void *sid)
+{
+    if (policy & ~7u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return add_ace(acl, 0x11, (BYTE)flags, policy, sid, rev);
+}
+static WINAPI BOOL tt_GetAce(ACL_ *acl, DWORD i, void **ace)
+{
+    if (!acl || i >= acl->AceCount || !ace) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    BYTE *p = (BYTE *)(acl + 1);
+    for (DWORD k = 0; k < i; k++) p += *(WORD *)(p + 2);
+    *ace = p;
+    return TRUE;
+}
+/* DeleteAce (RtlDeleteAce): the ACEs after it move up, the freed bytes are zeroed. clr.dll (the .NET
+ * Framework 4) imports it and calls it at every start. */
+static WINAPI BOOL tt_DeleteAce(ACL_ *acl, DWORD i)
+{
+    if (!acl || i >= acl->AceCount) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    BYTE *base = (BYTE *)(acl + 1), *end = (BYTE *)acl + acl->AclSize, *p = base, *at = nullptr;
+    for (DWORD k = 0; k < acl->AceCount; k++) {
+        if (p + 4 > end || *(WORD *)(p + 2) < 4 || p + *(WORD *)(p + 2) > end) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (k == i) at = p;
+        p += *(WORD *)(p + 2);
+    }
+    WORD n = *(WORD *)(at + 2);
+    memmove(at, at + n, (size_t)(p - (at + n)));
+    memset(p - n, 0, n);
+    acl->AceCount--;
+    return TRUE;
+}
+/* AddAce (RtlAddAce): copies a list of ready-made ACEs in before index `start` (past the end:
+ * appended). Object ACE types (5-8) need ACL_REVISION_DS, compound ACEs (4) revision 3; the ACL's
+ * revision is raised to the one given. */
+static WINAPI BOOL tt_AddAce(ACL_ *acl, DWORD rev, DWORD start, void *list, DWORD list_len)
+{
+    if (!acl || acl->AclRevision < 2 || acl->AclRevision > 4 || rev > 4 || !list) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    BYTE *l = (BYTE *)list, *p = l;
+    WORD n = 0;
+    while (p < l + list_len) {
+        if (p + 4 > l + list_len || *(WORD *)(p + 2) < 4) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        BYTE type = p[0];
+        if ((type >= 5 && type <= 8 && rev < 4) || (type == 4 && rev < 3)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        p += *(WORD *)(p + 2); n++;
+    }
+    if (p != l + list_len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    BYTE *end = acl_end(acl);
+    if ((size_t)(end - (BYTE *)acl) + list_len > acl->AclSize) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    BYTE *at = (BYTE *)(acl + 1);
+    for (DWORD i = 0; i < start && i < acl->AceCount; i++) at += *(WORD *)(at + 2);
+    memmove(at + list_len, at, (size_t)(end - at));
+    memcpy(at, list, list_len);
+    acl->AceCount = (WORD)(acl->AceCount + n);
+    if (acl->AclRevision < rev) acl->AclRevision = (BYTE)rev;
+    return TRUE;
+}
+static WINAPI BOOL tt_IsValidAcl(const ACL_ *acl) { return acl && (acl->AclRevision == 2 || acl->AclRevision == 4); }
+/* the security of a registry key as Windows reports it for HKLM\SOFTWARE: owned by Administrators,
+ * group SYSTEM, a DACL with SYSTEM and Administrators full control and Users read access. Keys are
+ * not access-controlled here; installers check these (MicrosoftEdgeUpdate.exe rolled its install
+ * back when the key's owner was the user and its DACL NULL). Self-relative, only the parts asked for. */
+std::vector<BYTE> tt_key_security(DWORD what)
+{
+    sid_buf admins = make_sid(5, { 32, 544 }), system = make_sid(5, { 18 }), users = make_sid(5, { 32, 545 });
+    std::vector<BYTE> acl;
+    if (what & 4) {
+        const struct { const sid_buf *sid; DWORD mask; } aces[] = { { &system, 0xF003F /* KEY_ALL_ACCESS */ }, { &admins, 0xF003F }, { &users, 0x20019 /* KEY_READ */ } };
+        acl.assign(8, 0);
+        for (auto &a : aces) {
+            DWORD l = 8 + sid_len(a.sid->b);
+            size_t at = acl.size(); acl.resize(at + l);
+            acl[at] = 0; acl[at + 1] = 2 /* CONTAINER_INHERIT_ACE */; *(WORD *)&acl[at + 2] = (WORD)l; *(DWORD *)&acl[at + 4] = a.mask;
+            memcpy(&acl[at + 8], a.sid->b, sid_len(a.sid->b));
+        }
+        acl[0] = 2; *(WORD *)&acl[2] = (WORD)acl.size(); *(WORD *)&acl[4] = 3;
+    }
+    std::vector<BYTE> sd(20, 0);
+    sd[0] = 1;
+    WORD control = 0x8000 | ((what & 4) ? 0x4 : 0);   /* SE_SELF_RELATIVE, SE_DACL_PRESENT */
+    *(WORD *)&sd[2] = control;
+    auto put = [&](int slot, const BYTE *p, size_t n) { *(DWORD *)&sd[4 + 4 * slot] = (DWORD)sd.size(); sd.insert(sd.end(), p, p + n); };
+    if (what & 1) put(0, admins.b, sid_len(admins.b));
+    if (what & 2) put(1, system.b, sid_len(system.b));
+    if (what & 4) put(3, acl.data(), acl.size());
+    return sd;
+}
+/* ---- the security of files and kernel objects
+ * Files keep the descriptor programs set (SetFileSecurity, SetNamedSecurityInfo, SetSecurityInfo,
+ * SetKernelObjectSecurity) in the "user.wine.sd" extended attribute in Wine's layout (see
+ * parse_wine_sd), so prefixes moved between Wine and Titania keep it. A file system that cannot
+ * keep it (no user xattrs, too large, read-only) keeps nothing and the call still succeeds.
+ * Parts never set read as the defaults: the user owns everything, the group is the user's
+ * primary group, and a NULL DACL (no restriction; Titania does not enforce file ACLs). Reading or
+ * writing the SACL needs SeSecurityPrivilege enabled, as on Windows. Other kernel objects report
+ * the defaults. */
+/* an ACL whose ACEs fit in it: each at least an ACE header and a mask (8 bytes), a multiple of 4,
+ * object forms at least 12, and for every type that carries a SID (ace_sid_at) the SID inside the
+ * ACE. The inheritance and copy code (ace_put, mapped_acl, inherit_aces) reads exactly that. Bug:
+ * only types 0-3, 5-8 and 0x11 were looked into, so a callback ACE with a bad SID or a 4-byte ACE
+ * of another type corrupted the heap there (from a program's descriptor or a stored xattr). */
+static size_t ace_sid_at(const BYTE *ace);
+bool tt_sec::acl_ok(const ACL_ *acl)
+{
+    if (acl->AclRevision < 2 || acl->AclRevision > 4 || acl->AclSize < sizeof(ACL_)) return false;
+    const BYTE *p = (const BYTE *)(acl + 1), *end = (const BYTE *)acl + acl->AclSize;
+    for (WORD i = 0; i < acl->AceCount; i++) {
+        if (end - p < 8) return false;
+        WORD l = *(const WORD *)(p + 2);
+        if (l < 8 || (l & 3) || l > end - p) return false;
+        BYTE type = p[0];
+        bool object = (type >= 5 && type <= 8) || type == 0xB || type == 0xC || type == 0xF || type == 0x10;
+        if (object && l < 12) return false;
+        size_t at = ace_sid_at(p);
+        if (at && (at + 8 > l || !sid_valid(p + at) || at + sid_len(p + at) > l)) return false;
+        p += l;
+    }
+    return true;
+}
+bool tt_sec::view_sd(const SD_ *sd, size_t len, sd_view &v, bool *bad_acl)
+{
+    if (bad_acl) *bad_acl = false;
+    if (!sd || sd->Revision != 1) return false;
+    if ((sd->Control & 0x8000) && len != (size_t)-1) {
+        if (len < 20) return false;
+        const DWORD *off = (const DWORD *)((const BYTE *)sd + 4);
+        for (int i = 0; i < 4; i++) {
+            if (!off[i]) continue;
+            if (off[i] < 20 || (size_t)off[i] + 8 > len) return false;   /* size_t: no 32-bit wrap-around */
+            const BYTE *q = (const BYTE *)sd + off[i];
+            size_t l = i < 2 ? (sid_valid(q) ? sid_len(q) : (size_t)-1) : ((const ACL_ *)q)->AclSize;
+            if (l == (size_t)-1 || (size_t)off[i] + l > len) return false;
+        }
+    }
+    void *p[4]; sd_parts(sd, &p[0], &p[1], &p[2], &p[3]);
+    for (int i = 0; i < 4; i++) v.part[i] = (const BYTE *)p[i];
+    v.ctrl = sd->Control;
+    if (!(v.ctrl & 0x4)) v.part[3] = NULL;
+    if (!(v.ctrl & 0x10)) v.part[2] = NULL;
+    for (int i = 0; i < 2; i++) if (v.part[i] && !sid_valid(v.part[i])) return false;
+    for (int i = 2; i < 4; i++) if (v.part[i] && !acl_ok((const ACL_ *)v.part[i])) { if (bad_acl) *bad_acl = true; return false; }
+    return true;
+}
+/* control bits that belong to each part */
+/* the SECURITY_INFORMATION bit of each part (owner, group, SACL, DACL) */
+DWORD tt_sec::info_bit(int i) { static const DWORD b[4] = { 1, 2, 8, 4 }; return b[i]; }
+/* self-relative: header, owner, group, SACL, DACL; only the parts in `what` */
+std::vector<BYTE> tt_sec::build_sd(const sd_view &v, DWORD what)
+{
+    std::vector<BYTE> sd(20, 0);
+    sd[0] = 1;
+    WORD ctrl = 0x8000;
+    for (int i = 0; i < 4; i++) {
+        if (!(what & info_bit(i))) continue;
+        ctrl |= v.ctrl & part_ctrl[i];
+        const BYTE *p = v.part[i];
+        if (!p) continue;
+        size_t l = i < 2 ? sid_len(p) : ((const ACL_ *)p)->AclSize;
+        *(DWORD *)&sd[4 + 4 * i] = (DWORD)sd.size();
+        sd.insert(sd.end(), p, p + l);
+    }
+    *(WORD *)&sd[2] = ctrl;
+    return sd;
+}
+/* Wine's "user.wine.sd" (server/file.c set_xattr_sd/get_xattr_sd): the bytes { 1, 0 }, then
+ * struct security_descriptor { DWORD control, owner_len, group_len, sacl_len, dacl_len }, then the
+ * owner, group, SACL and DACL back to back. The attribute is untrusted input: every length and
+ * every part is checked before use. Returns the descriptor self-relative, or empty. */
+static std::vector<BYTE> parse_wine_sd(const BYTE *b, size_t n, bool *dyn = nullptr)
+{
+    if (n < 22 || b[0] != 1 || b[1] != 0) return {};
+    DWORD hdr[5]; memcpy(hdr, b + 2, sizeof hdr);
+    uint64_t total = 22;
+    for (int i = 1; i < 5; i++) total += hdr[i];
+    if (total > n) return {};
+    sd_view v = { { NULL, NULL, NULL, NULL }, (WORD)(hdr[0] & ~0x8000u) };
+    size_t at = 22;
+    for (int i = 0; i < 4; i++) {   /* the header's order is owner, group, SACL, DACL, as sd_view's */
+        DWORD l = hdr[1 + i];
+        const BYTE *q = b + at;
+        at += l;
+        if (!l) continue;
+        if (i < 2) { if (l < 8 || !sid_valid(q) || sid_len(q) > l) return {}; }
+        else if (l < sizeof(ACL_) || ((const ACL_ *)q)->AclSize > l || !acl_ok((const ACL_ *)q)) return {};
+        v.part[i] = q;
+    }
+    if (!(v.ctrl & 0x10)) v.part[2] = NULL;
+    if (!(v.ctrl & 0x4)) v.part[3] = NULL;
+    if (dyn) *dyn = (hdr[0] & 0x10000u /* TT_SD_DYNAMIC */) && (v.ctrl & 0x4);
+    return build_sd(v, 0xF);
+}
+static std::vector<BYTE> wine_sd_bytes(const sd_view &v, bool dyn)
+{
+    std::vector<BYTE> out(22, 0);
+    out[0] = 1;
+    DWORD hdr[5] = { (DWORD)(v.ctrl & ~0x8000u) | (dyn ? 0x10000u /* TT_SD_DYNAMIC: Titania's own bit above Windows' 16 */ : 0) };
+    for (int i = 0; i < 4; i++) {
+        const BYTE *p = v.part[i];
+        if (!p) continue;
+        size_t l = i < 2 ? sid_len(p) : ((const ACL_ *)p)->AclSize;
+        hdr[1 + i] = (DWORD)l;
+        out.insert(out.end(), p, p + l);
+    }
+    memcpy(&out[2], hdr, sizeof hdr);
+    return out;
+}
+/* ---- descriptors of new objects and inheritance (SeAssignSecurity)
+ * An object made with a descriptor gets the creator's owner and group (else the token's), the
+ * creator's DACL when it is present and not defaulted (generic rights mapped to the object's
+ * rights), else the ACEs it inherits from its parent, else the token's default DACL. Inheritance
+ * as Windows computes it: a non-container child takes the OBJECT_INHERIT ACEs as effective ACEs;
+ * a container takes CONTAINER_INHERIT ACEs as effective and still inheritable ones (only effective
+ * with NO_PROPAGATE_INHERIT), OBJECT_INHERIT-only ACEs as inherit-only ones; an ACE for CREATOR
+ * OWNER / CREATOR GROUP or with generic rights is split into an effective ACE (the owner/group SID,
+ * mapped rights) and an inherit-only ACE that keeps passing the original on. Inherited ACEs carry
+ * INHERITED_ACE and follow the explicit ones.
+ * Files, directories and keys keep their inherited part live: a DACL a program set through
+ * SetSecurityInfo/SetNamedSecurityInfo (TT_SD_DYNAMIC in the stored control) or one never set
+ * at all is its explicit ACEs plus what the parent passes on now, so a change to a directory's
+ * DACL reaches its children as SetNamedSecurityInfo's propagation does on Windows. A DACL set
+ * through SetFileSecurity/SetKernelObjectSecurity, protected, or given at creation stays as it was
+ * set. Above the topmost stored descriptor a drive looks like a Windows user profile: SYSTEM,
+ * Administrators and the user with full control, inherited by everything below. */
+#define TT_SD_DYNAMIC 0x10000u
+/* the generic mapping of a kernel object type */
+const GENERIC_MAPPING_ *tt_sec::object_mapping(const tt_object *o)
+{
+    static const GENERIC_MAPPING_ event = { 0x20001, 0x20002, 0x120000, 0x1F0003 }, mutant = { 0x20001, 0x20000, 0x120000, 0x1F0001 },
+        sem = { 0x20001, 0x20002, 0x120000, 0x1F0003 }, timer = { 0x20001, 0x20002, 0x120000, 0x1F0003 },
+        section = { 0x20005, 0x20002, 0x20008, 0xF001F }, process = { 0x20410, 0x20B2A, 0x121000, 0x1FFFFF },
+        thread = { 0x20048, 0x20037, 0x121800, 0x1FFFFF }, job = { 0x20004, 0x2000B, 0x120000, 0x1F003F }, token = { 0x20008, 0x200E0, 0x20000, 0xF01FF },
+        generic = { 0x20000, 0x20000, 0x20000, 0x1F0000 };
+    if (!o) return &generic;
+    switch (o->type) {
+    case TT_OBJ_FILE: return &file_mapping;
+    case TT_OBJ_EVENT: return &event;
+    case TT_OBJ_MUTEX: return &mutant;
+    case TT_OBJ_SEMAPHORE: return &sem;
+    case TT_OBJ_TIMER: return &timer;
+    case TT_OBJ_MAPPING: return &section;
+    case TT_OBJ_PROCESS: return &process;
+    case TT_OBJ_THREAD: return &thread;
+    case TT_OBJ_KEY: return &key_mapping;
+    case TT_OBJ_CUSTOM: return o->u.custom.kind == 'K' ? &token : o->u.custom.kind == 'J' ? &job : &generic;
+    default: return &generic;
+    }
+}
+/* where an ACE keeps its SID (0: a type without one) */
+static size_t ace_sid_at(const BYTE *ace)
+{
+    BYTE t = ace[0];
+    if (t <= 3 || t == 9 || t == 0xA || t == 0xD || t == 0xE || (t >= 0x11 && t <= 0x14)) return 8;
+    if ((t >= 5 && t <= 8) || t == 0xB || t == 0xC || t == 0xF || t == 0x10) {   /* object ACEs: flags, then the GUIDs they announce */
+        DWORD of; memcpy(&of, ace + 8, 4);
+        return 12 + ((of & 1) ? 16 : 0) + ((of & 2) ? 16 : 0);
+    }
+    return 0;
+}
+/* an ACE like `ace` with other flags, mask and (sid: non-NULL) SID */
+/* an ACL or ACE that would pass 64 KB while ACLs are built (inheritance doubles generic and
+ * CREATOR OWNER ACEs; substituted SIDs lengthen ACEs): set instead of truncating the size (bug:
+ * AclSize wrapped and walkers read past the block). Cleared and checked by the callers. */
+__thread bool tt_sec::acl_overflow;
+void tt_sec::ace_put(std::vector<BYTE> &out, WORD &n, const BYTE *ace, BYTE flags, DWORD mask, const BYTE *sid)
+{
+    WORD len = *(const WORD *)(ace + 2);
+    size_t at = ace_sid_at(ace);
+    if (!at || !sid) { size_t o = out.size(); out.insert(out.end(), ace, ace + len); out[o + 1] = flags; memcpy(&out[o + 4], &mask, 4); n++; return; }
+    const BYTE *old = ace + at;
+    if (at + sid_len(old) > len) { size_t o = out.size(); out.insert(out.end(), ace, ace + len); out[o + 1] = flags; n++; return; }   /* acl_ok keeps this out */
+    size_t tail = len - at - sid_len(old);   /* callback ACEs: application data after the SID */
+    size_t nl = (at + sid_len(sid) + tail + 3) & ~(size_t)3;
+    if (nl > 0xFFFF) { acl_overflow = true; return; }
+    size_t o = out.size();
+    out.resize(o + nl, 0);
+    memcpy(&out[o], ace, at);
+    out[o + 1] = flags; *(WORD *)&out[o + 2] = (WORD)nl; memcpy(&out[o + 4], &mask, 4);
+    memcpy(&out[o + at], sid, sid_len(sid));
+    memcpy(&out[o + at + sid_len(sid)], old + sid_len(old), tail);
+    n++;
+}
+std::vector<BYTE> tt_sec::make_acl(const std::vector<BYTE> &aces, WORD n, BYTE rev)
+{
+    if (aces.size() > 0xFFFF - 8) { acl_overflow = true; return std::vector<BYTE>(8, 0); }   /* an empty ACL, never used: the caller fails */
+    std::vector<BYTE> acl(8, 0);
+    acl.insert(acl.end(), aces.begin(), aces.end());
+    acl[0] = rev; *(WORD *)&acl[2] = (WORD)acl.size(); *(WORD *)&acl[4] = n;
+    return acl;
+}
+BYTE tt_sec::acl_rev(const ACL_ *a) { return a && a->AclRevision > 2 ? a->AclRevision : 2; }
+/* ACL copy with generic rights mapped in the ACEs that apply to the object (inherit-only ones keep
+ * them for their children); drop_inherited: without the INHERITED_ACE ones; clear_inherited: those
+ * become explicit */
+std::vector<BYTE> tt_sec::mapped_acl(const ACL_ *acl, const GENERIC_MAPPING_ *map, bool drop_inherited, bool clear_inherited)
+{
+    std::vector<BYTE> aces; WORD n = 0;
+    const BYTE *p = (const BYTE *)(acl + 1);
+    for (WORD i = 0; i < acl->AceCount; i++, p += *(const WORD *)(p + 2)) {
+        BYTE f = p[1];
+        if ((f & 0x10) && drop_inherited) continue;
+        if (clear_inherited) f &= ~0x10;
+        DWORD m = *(const DWORD *)(p + 4);
+        if (!(f & 0x08) && ace_sid_at(p) && p[0] != 0x11) m = map_generic(m, map) | (m & 0x0FFFFFFF);
+        ace_put(aces, n, p, f, m, nullptr);
+    }
+    return make_acl(aces, n, acl_rev(acl));
+}
+/* the ACEs a child inherits from its parent's ACL */
+void tt_sec::inherit_aces(const ACL_ *parent, bool container, const BYTE *owner, const BYTE *group, const GENERIC_MAPPING_ *map,
+                         std::vector<BYTE> &out, WORD &n)
+{
+    sid_buf co = make_sid(3, { 0 }), cg = make_sid(3, { 1 });
+    const BYTE *p = (const BYTE *)(parent + 1);
+    for (WORD i = 0; i < parent->AceCount; i++, p += *(const WORD *)(p + 2)) {
+        BYTE f = p[1];
+        size_t at = ace_sid_at(p);
+        if (!(f & 0x03 /* OBJECT_INHERIT | CONTAINER_INHERIT */) || !at) continue;
+        BYTE keep = f & 0xC0;   /* SUCCESSFUL_ACCESS / FAILED_ACCESS of audit ACEs */
+        const BYTE *sid = p + at;
+        bool creator = sid_eq(sid, co.b) || sid_eq(sid, cg.b);
+        const BYTE *sub = sid_eq(sid, co.b) ? owner : sid_eq(sid, cg.b) ? group : sid;
+        if (!sub) sub = sid;
+        DWORD mask = *(const DWORD *)(p + 4), mapped = p[0] == 0x11 ? mask : map_generic(mask, map) | (mask & 0x0FFFFFFF);
+        if (!container) {
+            if (f & 0x01) ace_put(out, n, p, keep | 0x10, mapped, sub);
+            continue;
+        }
+        if (!(f & 0x02)) {   /* OBJECT_INHERIT only: inherit-only on a container, for its objects */
+            if (!(f & 0x04 /* NO_PROPAGATE */)) ace_put(out, n, p, (f & (0x01 | 0xC0)) | 0x08 | 0x10, mask, nullptr);
+            continue;
+        }
+        if (f & 0x04) { ace_put(out, n, p, keep | 0x10, mapped, sub); continue; }
+        if (creator || (mask & 0xF0000000)) {
+            ace_put(out, n, p, keep | 0x10, mapped, sub);
+            ace_put(out, n, p, (f & (0x03 | 0xC0)) | 0x08 | 0x10, mask, nullptr);
+        } else ace_put(out, n, p, (f & (0x03 | 0xC0)) | 0x10, mask, nullptr);
+    }
+}
+/* the token's default DACL with the object's rights */
+eff_dacl tt_sec::default_dacl(const GENERIC_MAPPING_ *map)
+{
+    TokRef t((HANDLE)(LONG_PTR)-6);
+    std::vector<BYTE> d = token_default_dacl(t.t);
+    eff_dacl e;
+    if (d.empty()) { e.null = true; return e; }
+    e.acl = mapped_acl((const ACL_ *)d.data(), map);
+    return e;
+}
+/* the DACL of an object from what it has stored and (when that is not final) its parent's */
+bool tt_sec::dacl_final(const BYTE *dacl, bool present, WORD ctrl, bool dyn) { return present && (!dacl || !dyn || (ctrl & 0x1000)); }
+eff_dacl tt_sec::compose_dacl(const BYTE *dacl, bool present, WORD ctrl, bool dyn, const eff_dacl *parent, bool container,
+                             const BYTE *owner, const BYTE *group, const GENERIC_MAPPING_ *map)
+{
+    eff_dacl e;
+    if (dacl_final(dacl, present, ctrl, dyn)) {
+        e.ctrl = ctrl & 0x1400;
+        if (!dacl) e.null = true; else e.acl.assign(dacl, dacl + ((const ACL_ *)dacl)->AclSize);
+        return e;
+    }
+    std::vector<BYTE> aces; WORD n = 0;
+    if (present) {   /* the explicit part of a DACL set with SetSecurityInfo */
+        const ACL_ *a = (const ACL_ *)dacl; const BYTE *p = (const BYTE *)(a + 1);
+        for (WORD i = 0; i < a->AceCount; i++, p += *(const WORD *)(p + 2)) if (!(p[1] & 0x10)) ace_put(aces, n, p, p[1], *(const DWORD *)(p + 4), nullptr);
+    }
+    WORD explicit_n = n;
+    if (parent && !parent->null && !parent->acl.empty()) inherit_aces((const ACL_ *)parent->acl.data(), container, owner, group, map, aces, n);
+    if (!present && n == explicit_n) return default_dacl(map);   /* nothing inherited: the creator's default */
+    e.acl = make_acl(aces, n, present ? acl_rev((const ACL_ *)dacl) : 2);
+    e.ctrl = 0x0400 /* SE_DACL_AUTO_INHERITED */;
+    return e;
+}
+/* the top of every drive: what a Windows user profile directory has */
+eff_dacl tt_sec::profile_root(void)
+{
+    sid_buf sids[3] = { make_sid(5, { 18 }), make_sid(5, { 32, 544 }), user_sid() };
+    std::vector<BYTE> aces; WORD n = 0;
+    for (const sid_buf &s : sids) {
+        BYTE ace[8 + 68] = { 0, 0x03 /* OBJECT_INHERIT | CONTAINER_INHERIT */ };
+        DWORD l = sid_len(s.b), m = 0x1F01FF;
+        *(WORD *)(ace + 2) = (WORD)(8 + l); memcpy(ace + 4, &m, 4); memcpy(ace + 8, s.b, l);
+        ace_put(aces, n, ace, 0x03, m, nullptr);
+    }
+    eff_dacl e; e.acl = make_acl(aces, n); e.ctrl = 0x1000;
+    return e;
+}
+stored_t tt_sec::stored_sd(int fd, const char *upath)
+{
+    stored_t r;
+    BYTE small[512];
+    std::vector<BYTE> big;
+    BYTE *b = small; size_t cap = sizeof small;
+    ssize_t n = fd >= 0 ? fgetxattr(fd, SD_XATTR, b, cap) : getxattr(upath, SD_XATTR, b, cap);
+    if (n < 0 && errno == ERANGE) {
+        n = fd >= 0 ? fgetxattr(fd, SD_XATTR, NULL, 0) : getxattr(upath, SD_XATTR, NULL, 0);
+        if (n > 0 && n <= 65536) { big.resize((size_t)n); b = big.data(); cap = big.size(); n = fd >= 0 ? fgetxattr(fd, SD_XATTR, b, cap) : getxattr(upath, SD_XATTR, b, cap); }
+    }
+    if (n <= 0 || (size_t)n > cap) return r;
+    r.sd = parse_wine_sd(b, (size_t)n, &r.dyn);
+    return r;
+}
+/* writes a file's descriptor in Wine's layout; 0 or the error (a file system that cannot keep it:
+ * 0, nothing kept, an older stored descriptor dropped) */
+uint64_t tt_sec::sd_gen;   /* bumped by every descriptor this process stores (the directory DACL cache below) */
+DWORD tt_sec::write_sd(int fd, const char *upath, const sd_view &v, bool dyn)
+{
+    std::vector<BYTE> out = wine_sd_bytes(v, dyn);
+    __atomic_add_fetch(&sd_gen, 1, __ATOMIC_ACQ_REL);   /* cached directory DACLs may be stale now */
+    auto put = [&]() { return fd >= 0 ? fsetxattr(fd, SD_XATTR, out.data(), out.size(), 0) : setxattr(upath, SD_XATTR, out.data(), out.size(), 0); };
+    int r = put();
+    if (r && errno == EACCES) {
+        /* user.* xattrs need write permission, which a read-only file (FILE_ATTRIBUTE_READONLY drops
+         * the w bits) lacks; on Windows READONLY does not stop WRITE_DAC. The owner lends itself u+w. */
+        struct stat st;
+        if (!(fd >= 0 ? fstat(fd, &st) : stat(upath, &st)) && st.st_uid == geteuid() && S_ISREG(st.st_mode) && !(st.st_mode & S_IWUSR)) {
+            mode_t m = st.st_mode & 07777;
+            if (!(fd >= 0 ? fchmod(fd, m | S_IWUSR) : chmod(upath, m | S_IWUSR))) {
+                r = put();
+                int e = errno;
+                if (fd >= 0) fchmod(fd, m); else chmod(upath, m);
+                errno = e;
+            }
+        }
+    }
+    if (!r) return 0;
+    int e = errno;
+    switch (e) {
+    case ENOTSUP: case EPERM: case EACCES: case ENOSPC: case E2BIG: case ERANGE: case EROFS: case EDQUOT: {
+        static int warned;
+        if (!warned++) tt_log("security: cannot keep a file's security descriptor (%s); it is not stored\n", strerror(e));
+        if (fd >= 0) fremovexattr(fd, SD_XATTR); else removexattr(upath, SD_XATTR);
+        return 0;
+    }
+    }
+    return tt_errno_to_win(e);
+}
+/* the final descriptor from its parts: only those in `what`. LABEL_SECURITY_INFORMATION (0x10)
+ * without the SACL: a SACL of only the mandatory label ACEs, or none; `label` gives the label of a
+ * token (its creator's integrity, NO_WRITE_UP) */
+std::vector<BYTE> tt_sec::finish_sd(sd_view v, DWORD what, const sid_buf *label)
+{
+    std::vector<BYTE> lab;
+    if ((what & 0x10) && (!(what & 8) || label)) {
+        bool had = !label && (v.ctrl & 0x10) && v.part[2];   /* a SACL without labels reads as present and empty */
+        lab.assign(8, 0);
+        WORD n = 0;
+        auto add = [&](const BYTE *ace, size_t l) { lab.insert(lab.end(), ace, ace + l); n++; };
+        if (label) {
+            BYTE ace[8 + 68] = { 0x11 /* SYSTEM_MANDATORY_LABEL_ACE_TYPE */, 0 };
+            DWORD sl = sid_len(label->b), mask = 1 /* SYSTEM_MANDATORY_LABEL_NO_WRITE_UP */;
+            *(WORD *)(ace + 2) = (WORD)(8 + sl); memcpy(ace + 4, &mask, 4); memcpy(ace + 8, label->b, sl);
+            add(ace, 8 + sl);
+        } else if (const ACL_ *sacl = (const ACL_ *)v.part[2]) {
+            const BYTE *p = (const BYTE *)(sacl + 1);
+            for (WORD i = 0; i < sacl->AceCount; i++, p += *(const WORD *)(p + 2)) if (p[0] == 0x11) add(p, *(const WORD *)(p + 2));
+        }
+        lab[0] = had || (v.part[2] && !label) ? acl_rev((const ACL_ *)v.part[2]) : 2; *(WORD *)&lab[2] = (WORD)lab.size(); *(WORD *)&lab[4] = n;
+        v.ctrl &= (WORD)~part_ctrl[2];
+        if (n || had) { v.part[2] = lab.data(); v.ctrl |= label ? 0x810 /* + SE_SACL_AUTO_INHERITED, as Windows labels tokens */ : 0x10; } else v.part[2] = NULL;
+        what |= 8;
+    }
+    return build_sd(v, what);
+}
+
+TT_EXPORTS("advapi32", security_sd, TT_X(ConvertStringSidToSidW), TT_X(ConvertStringSidToSidA), TT_X(LookupAccountSidW), TT_X(LookupAccountSidA),
+    TT_X(LookupAccountNameW), TT_X(InitializeSecurityDescriptor), TT_X(IsValidSecurityDescriptor), TT_X(GetSecurityDescriptorLength),
+    TT_X(SetSecurityDescriptorDacl), TT_X(SetSecurityDescriptorOwner), TT_X(SetSecurityDescriptorGroup), TT_X(SetSecurityDescriptorSacl),
+    TT_X(InitializeAcl), TT_X(AddAccessAllowedAce), TT_X(AddAccessAllowedAceEx), TT_X(AddAccessDeniedAce), TT_X(AddAccessDeniedAceEx),
+    TT_X(AddAuditAccessAce), TT_X(AddAuditAccessAceEx), TT_X(AddMandatoryAce), TT_X(AddAce), TT_X(DeleteAce), TT_X(GetAce), TT_X(IsValidAcl),
+    TT_X(ConvertStringSecurityDescriptorToSecurityDescriptorW), TT_X(ConvertStringSecurityDescriptorToSecurityDescriptorA))
