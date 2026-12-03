@@ -18,111 +18,11 @@
  * Interface\{iid}\ProxyStubClsid32 = PSOAInterface / PSDispatch and Interface\{iid}\TypeLib.
  */
 #include "titania.h"
-#include "oleauto.h"
+#include "oaidl.h"
 #include <pthread.h>
 #include <deque>
 #include <string>
 #include <vector>
-
-/* ------------------------------------------------------------------ the oaidl.h types (layouts as the SDK) */
-typedef LONG MEMBERID;
-typedef DWORD HREFTYPE;
-struct ARRAYDESC;
-struct TYPEDESC { union { TYPEDESC *lptdesc; ARRAYDESC *lpadesc; HREFTYPE hreftype; }; VARTYPE vt; };
-struct ARRAYDESC { TYPEDESC tdescElem; USHORT cDims; SAFEARRAYBOUND rgbounds[1]; };
-struct IDLDESC { ULONG_PTR dwReserved; USHORT wIDLFlags; };
-struct PARAMDESCEX { ULONG cBytes; VARIANT varDefaultValue; };
-struct PARAMDESC { PARAMDESCEX *pparamdescex; USHORT wParamFlags; };
-struct ELEMDESC { TYPEDESC tdesc; union { IDLDESC idldesc; PARAMDESC paramdesc; }; };
-struct TYPEATTR {
-    GUID guid; LCID lcid; DWORD dwReserved; MEMBERID memidConstructor, memidDestructor; WCHAR *lpstrSchema;
-    ULONG cbSizeInstance; int typekind; WORD cFuncs, cVars, cImplTypes, cbSizeVft, cbAlignment, wTypeFlags;
-    WORD wMajorVerNum, wMinorVerNum; TYPEDESC tdescAlias; IDLDESC idldescType;
-};
-struct FUNCDESC {
-    MEMBERID memid; SCODE *lprgscode; ELEMDESC *lprgelemdescParam; int funckind, invkind, callconv;
-    SHORT cParams, cParamsOpt, oVft, cScodes; ELEMDESC elemdescFunc; WORD wFuncFlags;
-};
-struct VARDESC { MEMBERID memid; WCHAR *lpstrSchema; union { ULONG oInst; VARIANT *lpvarValue; }; ELEMDESC elemdescVar; WORD wVarFlags; int varkind; };
-struct TLIBATTR { GUID guid; LCID lcid; int syskind; WORD wMajorVerNum, wMinorVerNum, wLibFlags; };
-struct CUSTDATAITEM { GUID guid; VARIANT varValue; };
-struct CUSTDATA { DWORD cCustData; CUSTDATAITEM *prgCustData; };
-static_assert(sizeof(TYPEDESC) == (TT_64 ? 16 : 8) && sizeof(ELEMDESC) == (TT_64 ? 32 : 16), "oaidl layouts");
-static_assert(sizeof(TYPEATTR) == (TT_64 ? 96 : 76) && sizeof(FUNCDESC) == (TT_64 ? 88 : 52), "oaidl layouts");
-static_assert(sizeof(VARDESC) == (TT_64 ? 64 : 36) && sizeof(PARAMDESCEX) == (TT_64 ? 32 : 24), "oaidl layouts");
-
-struct ITypeLib;
-struct ITypeComp;
-union BINDPTR { FUNCDESC *lpfuncdesc; VARDESC *lpvardesc; ITypeComp *lptcomp; };
-/* global (external linkage): Titania calls these on objects of other implementations too (CreateStdDispatch,
- * RegisterTypeLib, DispInvoke get them from programs) */
-struct ITypeInfo : tt::IUnknown {
-    virtual HRESULT WINAPI GetTypeAttr(TYPEATTR **) = 0;
-    virtual HRESULT WINAPI GetTypeComp(ITypeComp **) = 0;
-    virtual HRESULT WINAPI GetFuncDesc(UINT, FUNCDESC **) = 0;
-    virtual HRESULT WINAPI GetVarDesc(UINT, VARDESC **) = 0;
-    virtual HRESULT WINAPI GetNames(MEMBERID, BSTR *, UINT, UINT *) = 0;
-    virtual HRESULT WINAPI GetRefTypeOfImplType(UINT, HREFTYPE *) = 0;
-    virtual HRESULT WINAPI GetImplTypeFlags(UINT, INT *) = 0;
-    virtual HRESULT WINAPI GetIDsOfNames(WCHAR **, UINT, MEMBERID *) = 0;
-    virtual HRESULT WINAPI Invoke(void *, MEMBERID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) = 0;
-    virtual HRESULT WINAPI GetDocumentation(MEMBERID, BSTR *, BSTR *, DWORD *, BSTR *) = 0;
-    virtual HRESULT WINAPI GetDllEntry(MEMBERID, int, BSTR *, BSTR *, WORD *) = 0;
-    virtual HRESULT WINAPI GetRefTypeInfo(HREFTYPE, ITypeInfo **) = 0;
-    virtual HRESULT WINAPI AddressOfMember(MEMBERID, int, void **) = 0;
-    virtual HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **) = 0;
-    virtual HRESULT WINAPI GetMops(MEMBERID, BSTR *) = 0;
-    virtual HRESULT WINAPI GetContainingTypeLib(ITypeLib **, UINT *) = 0;
-    virtual void WINAPI ReleaseTypeAttr(TYPEATTR *) = 0;
-    virtual void WINAPI ReleaseFuncDesc(FUNCDESC *) = 0;
-    virtual void WINAPI ReleaseVarDesc(VARDESC *) = 0;
-};
-struct ITypeInfo2 : ITypeInfo {
-    virtual HRESULT WINAPI GetTypeKind(int *) = 0;
-    virtual HRESULT WINAPI GetTypeFlags(ULONG *) = 0;
-    virtual HRESULT WINAPI GetFuncIndexOfMemId(MEMBERID, int, UINT *) = 0;
-    virtual HRESULT WINAPI GetVarIndexOfMemId(MEMBERID, UINT *) = 0;
-    virtual HRESULT WINAPI GetCustData(const GUID &, VARIANT *) = 0;
-    virtual HRESULT WINAPI GetFuncCustData(UINT, const GUID &, VARIANT *) = 0;
-    virtual HRESULT WINAPI GetParamCustData(UINT, UINT, const GUID &, VARIANT *) = 0;
-    virtual HRESULT WINAPI GetVarCustData(UINT, const GUID &, VARIANT *) = 0;
-    virtual HRESULT WINAPI GetImplTypeCustData(UINT, const GUID &, VARIANT *) = 0;
-    virtual HRESULT WINAPI GetDocumentation2(MEMBERID, LCID, BSTR *, DWORD *, BSTR *) = 0;
-    virtual HRESULT WINAPI GetAllCustData(CUSTDATA *) = 0;
-    virtual HRESULT WINAPI GetAllFuncCustData(UINT, CUSTDATA *) = 0;
-    virtual HRESULT WINAPI GetAllParamCustData(UINT, UINT, CUSTDATA *) = 0;
-    virtual HRESULT WINAPI GetAllVarCustData(UINT, CUSTDATA *) = 0;
-    virtual HRESULT WINAPI GetAllImplTypeCustData(UINT, CUSTDATA *) = 0;
-};
-struct ITypeLib : tt::IUnknown {
-    virtual UINT WINAPI GetTypeInfoCount() = 0;
-    virtual HRESULT WINAPI GetTypeInfo(UINT, ITypeInfo **) = 0;
-    virtual HRESULT WINAPI GetTypeInfoType(UINT, int *) = 0;
-    virtual HRESULT WINAPI GetTypeInfoOfGuid(const GUID &, ITypeInfo **) = 0;
-    virtual HRESULT WINAPI GetLibAttr(TLIBATTR **) = 0;
-    virtual HRESULT WINAPI GetTypeComp(ITypeComp **) = 0;
-    virtual HRESULT WINAPI GetDocumentation(INT, BSTR *, BSTR *, DWORD *, BSTR *) = 0;
-    virtual HRESULT WINAPI IsName(WCHAR *, ULONG, BOOL *) = 0;
-    virtual HRESULT WINAPI FindName(WCHAR *, ULONG, ITypeInfo **, MEMBERID *, USHORT *) = 0;
-    virtual void WINAPI ReleaseTLibAttr(TLIBATTR *) = 0;
-};
-struct ITypeLib2 : ITypeLib {
-    virtual HRESULT WINAPI GetCustData(const GUID &, VARIANT *) = 0;
-    virtual HRESULT WINAPI GetLibStatistics(ULONG *, ULONG *) = 0;
-    virtual HRESULT WINAPI GetDocumentation2(INT, LCID, BSTR *, DWORD *, BSTR *) = 0;
-    virtual HRESULT WINAPI GetAllCustData(CUSTDATA *) = 0;
-};
-struct ITypeComp : tt::IUnknown {
-    virtual HRESULT WINAPI Bind(WCHAR *, ULONG, WORD, ITypeInfo **, int *, BINDPTR *) = 0;
-    virtual HRESULT WINAPI BindType(WCHAR *, ULONG, ITypeInfo **, ITypeComp **) = 0;
-};
-struct IErrorInfo : tt::IUnknown {
-    virtual HRESULT WINAPI GetGUID(GUID *) = 0;
-    virtual HRESULT WINAPI GetSource(BSTR *) = 0;
-    virtual HRESULT WINAPI GetDescription(BSTR *) = 0;
-    virtual HRESULT WINAPI GetHelpFile(BSTR *) = 0;
-    virtual HRESULT WINAPI GetHelpContext(DWORD *) = 0;
-};
 
 namespace {
 template <class F> F fn(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
@@ -167,22 +67,31 @@ bool wieq(const WCHAR *a, const WCHAR *b)
 void *xalloc(size_t n) { return tt_heap_alloc(n ? n : 1, true); }
 
 /* ================================================================== the parsed library */
-struct Param { TYPEDESC td; USHORT flags; const WCHAR *name; VARIANT def; int32_t cust; };
+struct Param { TYPEDESC td; USHORT flags; const WCHAR *name; VARIANT def; int32_t cust; USHORT hash; };
 struct Func {
     MEMBERID memid; int funckind, invkind, callconv; SHORT oVft; WORD flags; TYPEDESC ret;
     std::vector<Param> params; SHORT nopt; const WCHAR *name, *doc, *entry; DWORD helpctx, helpstrctx; int32_t cust; int32_t entry_ord;
+    USHORT hash;
 };
-struct Var { MEMBERID memid; int varkind; TYPEDESC td; WORD flags; ULONG oInst; VARIANT value; const WCHAR *name, *doc; DWORD helpctx, helpstrctx; int32_t cust; };
+struct Var { MEMBERID memid; int varkind; TYPEDESC td; WORD flags; ULONG oInst; VARIANT value; const WCHAR *name, *doc; DWORD helpctx, helpstrctx; int32_t cust; USHORT hash; };
 struct Impl { HREFTYPE href; INT flags; int32_t cust; };
 struct Type {
     int kind = 0, index = 0; GUID guid{}; WORD flags = 0, major = 0, minor = 0, vft = 0, align = 0; ULONG size = 0;
     TYPEDESC alias{}; const WCHAR *name = nullptr, *doc = nullptr; DWORD helpctx = 0, helpstrctx = 0; int32_t cust = -1;
+    USHORT hash = 0;   /* the stored hash of the name (the low word of LHashValOfNameSys) */
     std::vector<Func> funcs; std::vector<Var> vars; std::vector<Impl> impls;
 };
 struct Lib {
     GUID guid{}; LCID lcid = 0; int syskind = 0; WORD major = 0, minor = 0, flags = 0;
     const WCHAR *name = nullptr, *doc = nullptr, *helpfile = nullptr, *helpdll = nullptr; DWORD helpctx = 0, helpstrctx = 0;
     int32_t cust = -1, dispatch_href = -1; ULONG nnames = 0, nchars = 0;
+    ULONG hash_hi = 0;   /* the high word of the names' LHashValOfNameSys (their syskind and LCID's table) */
+    bool hash_strict = false;   /* the names were hashed with a specific LCID's table (not 0 / a default one) */
+    /* a name with stored hash nh may be the one hashed as h: a caller's hash of the library's specific table must
+     * match the stored one (Windows looks names up by hash); none (0), a stored 0, another table's or a library of
+     * LCID 0 fall back to the name alone (review 164 F2: an LCID 0 library's hashes come from the build machine's
+     * table, the caller's from the user's: a Spanish or Russian user's differ for names with W or Y) */
+    bool may(ULONG h, USHORT nh) const { return !hash_strict || !nh || (h & 0xFFFF0000u) != hash_hi || (USHORT)h == nh; }
     std::vector<Type> types;
     std::deque<TYPEDESC> tds;                  /* type descriptions (stable addresses) */
     std::deque<std::vector<uint8_t>> blobs;    /* ARRAYDESCs */
@@ -229,13 +138,16 @@ struct Reader {
         }
         return w;
     }
+    USHORT last_hash = 0;   /* the stored hash of the last name() */
     const WCHAR *name(int32_t off)
     {
+        last_hash = 0;
         if (off == -1) return nullptr;
         if (!seg(S_NAME, off, 12)) { bad = true; return nullptr; }
         size_t at = (size_t)L.seg_off[S_NAME] + (size_t)off;
         size_t len = L.d[at + 8];
         if (!seg(S_NAME, (int64_t)off + 12, (int64_t)len)) { bad = true; return nullptr; }
+        last_hash = u16(at + 10);
         return keep((const char *)&L.d[at + 12], len);
     }
     const WCHAR *string(int32_t off)
@@ -371,7 +283,7 @@ bool Reader::type(int idx, Type &t)
     int32_t pg = i32(ti + 0x2C);
     if (pg != -1 && !guid(pg, &t.guid)) return false;
     t.flags = (WORD)i32(ti + 0x30);
-    t.name = name(i32(ti + 0x34));
+    t.name = name(i32(ti + 0x34)); t.hash = last_hash;
     int32_t ver = i32(ti + 0x38);
     t.major = (WORD)ver; t.minor = (WORD)((uint32_t)ver >> 16);
     t.doc = string(i32(ti + 0x3C));
@@ -409,11 +321,12 @@ bool Reader::type(int idx, Type &t)
         if (len > infolen - off) return false;
         MEMBERID memid = i32(tail + 4 * (size_t)i);
         const WCHAR *nm = name(i32(tail + 4 * (size_t)tot + 4 * (size_t)i));
+        USHORT nh = last_hash;
         if (bad) return false;
         if (i < nf) {
             if (len < 24) return false;
             Func f{};
-            f.memid = memid; f.name = nm;
+            f.memid = memid; f.name = nm; f.hash = nh;
             int32_t fk = i32(r + 16);
             f.funckind = fk & 7; f.invkind = (fk >> 3) & 0xF; f.callconv = (fk >> 8) & 0xF;
             f.flags = (WORD)i32(r + 8);
@@ -439,9 +352,9 @@ bool Reader::type(int idx, Type &t)
             for (int a = 0; a < nargs; a++) {
                 Param p{};
                 if (!td(i32(pi + a * 12u), p.td, 0)) return false;
-                p.name = name(i32(pi + a * 12u + 4));
+                p.name = name(i32(pi + a * 12u + 4)); p.hash = last_hash;
                 p.flags = (USHORT)i32(pi + a * 12u + 8);
-                p.cust = nopt > 6 + a ? i32(r + 52 + 4u * a) : -1;
+                p.cust = nopt > 7 + a ? i32(r + 52 + 4u * a) : -1;   /* field 7 + a (review 110 N8) */
                 tt_VariantInit(&p.def);
                 if (defaults && (p.flags & PARAMFLAG_FHASDEFAULT)) {
                     int32_t dv = i32(di + a * 4u);
@@ -454,7 +367,7 @@ bool Reader::type(int idx, Type &t)
         } else {
             if (len < 20) return false;
             Var v{};
-            v.memid = memid; v.name = nm;
+            v.memid = memid; v.name = nm; v.hash = nh;
             v.flags = (WORD)i32(r + 8);
             v.varkind = u16(r + 12);
             if (v.varkind > VAR_DISPATCH || !td(i32(r + 4), v.td, 0)) return false;
@@ -492,6 +405,8 @@ bool Reader::parse()
     int32_t pg = i32(0x08);
     if (pg != -1 && !guid(pg, &L.guid)) return false;
     L.lcid = (LCID)i32(0x10);   /* the library's LCID (0x0C: the LCID its names were hashed with) */
+    L.hash_hi = tt_LHashValOfNameSysA(L.syskind, (LCID)i32(0x0C), "") & 0xFFFF0000u;
+    L.hash_strict = (i32(0x0C) & 0x3FF) != 0;   /* LANG_NEUTRAL (0, user / system default): the runtime user's */
     int32_t ver = i32(0x18);
     L.major = (WORD)ver; L.minor = (WORD)((uint32_t)ver >> 16);
     L.flags = (WORD)i32(0x1C);
@@ -1228,33 +1143,33 @@ HRESULT WINAPI TypeInfoImpl::GetAllImplTypeCustData(UINT i, CUSTDATA *c)
 }
 
 /* ------------------------------------------------------------------ names in the library, ITypeComp */
-HRESULT WINAPI TypeLibImpl::IsName(WCHAR *name, ULONG, BOOL *found)
+HRESULT WINAPI TypeLibImpl::IsName(WCHAR *name, ULONG h, BOOL *found)
 {
     if (!name || !found) return E_INVALIDARG;
     *found = FALSE;
-    auto hit = [&](const WCHAR *n) {
-        if (!n || !wieq(n, name)) return false;
+    auto hit = [&](const WCHAR *n, USHORT nh) {
+        if (!n || !L.may(h, nh) || !wieq(n, name)) return false;
         memcpy(name, n, (tt_wcslen(n) + 1) * sizeof(WCHAR));   /* the library's spelling (same length) */
         *found = TRUE;
         return true;
     };
     for (Type &t : L.types) {
-        if (hit(t.name)) return S_OK;
-        for (Func &f : t.funcs) { if (hit(f.name)) return S_OK; for (Param &p : f.params) if (hit(p.name)) return S_OK; }
-        for (Var &v : t.vars) if (hit(v.name)) return S_OK;
+        if (hit(t.name, t.hash)) return S_OK;
+        for (Func &f : t.funcs) { if (hit(f.name, f.hash)) return S_OK; for (Param &p : f.params) if (hit(p.name, p.hash)) return S_OK; }
+        for (Var &v : t.vars) if (hit(v.name, v.hash)) return S_OK;
     }
     return S_OK;
 }
-HRESULT WINAPI TypeLibImpl::FindName(WCHAR *name, ULONG, ITypeInfo **tis, MEMBERID *ids, USHORT *n)
+HRESULT WINAPI TypeLibImpl::FindName(WCHAR *name, ULONG h, ITypeInfo **tis, MEMBERID *ids, USHORT *n)
 {
     if (!name || !tis || !ids || !n || !*n) return E_INVALIDARG;
     USHORT got = 0;
     for (size_t i = 0; i < L.types.size() && got < *n; i++) {
         Type &t = L.types[i];
         MEMBERID id = 0; bool hit = false;
-        if (t.name && wieq(t.name, name)) { id = MEMBERID_NIL; hit = true; }
-        for (Func &f : t.funcs) if (!hit && f.name && wieq(f.name, name)) { id = f.memid; hit = true; }
-        for (Var &v : t.vars) if (!hit && v.name && wieq(v.name, name)) { id = v.memid; hit = true; }
+        if (t.name && L.may(h, t.hash) && wieq(t.name, name)) { id = MEMBERID_NIL; hit = true; }
+        for (Func &f : t.funcs) if (!hit && f.name && L.may(h, f.hash) && wieq(f.name, name)) { id = f.memid; hit = true; }
+        for (Var &v : t.vars) if (!hit && v.name && L.may(h, v.hash) && wieq(v.name, name)) { id = v.memid; hit = true; }
         if (!hit) continue;
         infos[i]->AddRef();
         tis[got] = infos[i]; ids[got] = id; got++;
@@ -1262,18 +1177,18 @@ HRESULT WINAPI TypeLibImpl::FindName(WCHAR *name, ULONG, ITypeInfo **tis, MEMBER
     *n = got;
     return S_OK;
 }
-HRESULT WINAPI TypeCompImpl::Bind(WCHAR *name, ULONG, WORD flags, ITypeInfo **ti_out, int *kind, BINDPTR *bp)
+HRESULT WINAPI TypeCompImpl::Bind(WCHAR *name, ULONG h, WORD flags, ITypeInfo **ti_out, int *kind, BINDPTR *bp)
 {
     if (!name || !ti_out || !kind || !bp) return E_INVALIDARG;
     *ti_out = nullptr; *kind = DESCKIND_NONE; bp->lpfuncdesc = nullptr;
     if (lib) {   /* the library: members of modules and enums, then the names of those types */
         for (TypeInfoImpl *t : lib->infos) {
             if (t->kind != TKIND_MODULE && t->kind != TKIND_ENUM) continue;
-            HRESULT hr = t->comp.Bind(name, 0, flags, ti_out, kind, bp);
+            HRESULT hr = t->comp.Bind(name, h, flags, ti_out, kind, bp);
             if (hr < 0 || *kind != DESCKIND_NONE) return hr;
         }
         for (TypeInfoImpl *t : lib->infos)
-            if ((t->kind == TKIND_MODULE || t->kind == TKIND_ENUM) && t->t->name && wieq(t->t->name, name)) {
+            if ((t->kind == TKIND_MODULE || t->kind == TKIND_ENUM) && t->t->name && lib->L.may(h, t->t->hash) && wieq(t->t->name, name)) {
                 *kind = DESCKIND_TYPECOMP; t->comp.AddRef(); bp->lptcomp = &t->comp;
                 return S_OK;
             }
@@ -1281,8 +1196,9 @@ HRESULT WINAPI TypeCompImpl::Bind(WCHAR *name, ULONG, WORD flags, ITypeInfo **ti
     }
     bool name_seen = false;
     for (size_t i = 0, n = ti->nfuncs(); i < n; i++) {
-        const Func *f = ti->func(i);
-        if (!f->name || !wieq(f->name, name)) continue;
+        TypeInfoImpl *fo = ti;
+        const Func *f = ti->func(i, &fo);
+        if (!f->name || !fo->lib->L.may(h, f->hash) || !wieq(f->name, name)) continue;
         name_seen = true;
         if (flags && !(f->invkind & flags)) continue;
         HRESULT hr = ti->GetFuncDesc((UINT)i, &bp->lpfuncdesc);
@@ -1291,7 +1207,7 @@ HRESULT WINAPI TypeCompImpl::Bind(WCHAR *name, ULONG, WORD flags, ITypeInfo **ti
         return S_OK;
     }
     for (size_t i = 0; i < ti->t->vars.size(); i++)
-        if (ti->t->vars[i].name && wieq(ti->t->vars[i].name, name)) {
+        if (ti->t->vars[i].name && ti->lib->L.may(h, ti->t->vars[i].hash) && wieq(ti->t->vars[i].name, name)) {
             HRESULT hr = ti->GetVarDesc((UINT)i, &bp->lpvardesc);
             if (hr < 0) return hr;
             *kind = DESCKIND_VARDESC; ti->AddRef(); *ti_out = ti;
@@ -1304,18 +1220,18 @@ HRESULT WINAPI TypeCompImpl::Bind(WCHAR *name, ULONG, WORD flags, ITypeInfo **ti
         if (ti->GetRefTypeOfImplType(0, &h) >= 0 && ti->GetRefTypeInfo(h, &b) >= 0) {
             HRESULT hr = b->GetTypeComp(&c);
             b->Release();
-            if (hr >= 0) { hr = c->Bind(name, 0, flags, ti_out, kind, bp); c->Release(); return hr; }
+            if (hr >= 0) { hr = c->Bind(name, h, flags, ti_out, kind, bp); c->Release(); return hr; }
         }
     }
     return S_OK;
 }
-HRESULT WINAPI TypeCompImpl::BindType(WCHAR *name, ULONG, ITypeInfo **ti_out, ITypeComp **tc)
+HRESULT WINAPI TypeCompImpl::BindType(WCHAR *name, ULONG h, ITypeInfo **ti_out, ITypeComp **tc)
 {
     if (!name || !ti_out || !tc) return E_INVALIDARG;
     *ti_out = nullptr; *tc = nullptr;
     if (!lib) return S_OK;   /* a type's members are no types */
     for (TypeInfoImpl *t : lib->infos)
-        if (t->t->name && wieq(t->t->name, name)) { t->AddRef(); *ti_out = t; return S_OK; }
+        if (t->t->name && lib->L.may(h, t->t->hash) && wieq(t->t->name, name)) { t->AddRef(); *ti_out = t; return S_OK; }
     return S_OK;
 }
 

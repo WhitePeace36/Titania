@@ -393,12 +393,32 @@ static void test_walk(ITypeLib *tl)
     CHECK_HR(ITypeLib_FindName(tl, buf, 0, tis, mids, &cnt), S_OK);
     CHECK(cnt == 1 && mids[0] == 0x60010000);
     for (USHORT i = 0; i < cnt; i++) ITypeInfo_Release(tis[i]);
+    /* with the name's hash: found; with another hash of the same table: not (names are looked up by hash);
+     * a hash of another table (another LCID's) falls back to the name */
+    LCID llcid = 0x409;
+    if (ITypeLib_GetLibAttr(tl, &la) >= 0) { llcid = la->lcid; ITypeLib_ReleaseTLibAttr(tl, la); }
+    ULONG ph = LHashValOfNameSys(SYS_WIN32, llcid, L"Ping");
+    cnt = 4; CHECK_HR(ITypeLib_FindName(tl, buf, ph, tis, mids, &cnt), S_OK); CHECK(cnt == 1);
+    for (USHORT i = 0; i < cnt; i++) ITypeInfo_Release(tis[i]);
+    cnt = 4; CHECK_HR(ITypeLib_FindName(tl, buf, ph ^ 1, tis, mids, &cnt), S_OK); CHECK(cnt == 0);
+    cnt = 4; CHECK_HR(ITypeLib_FindName(tl, buf, LHashValOfNameSys(SYS_WIN32, 0x419, L"Ping"), tis, mids, &cnt), S_OK); CHECK(cnt == 1);
+    for (USHORT i = 0; i < cnt; i++) ITypeInfo_Release(tis[i]);
+    wcscpy(buf, L"itestdual");
+    CHECK_HR(ITypeLib_IsName(tl, buf, LHashValOfNameSys(SYS_WIN32, llcid, buf), &found), S_OK); CHECK(found);
+    CHECK_HR(ITypeLib_IsName(tl, buf, LHashValOfNameSys(SYS_WIN32, llcid, L"zzz"), &found), S_OK); CHECK(!found);
+    wcscpy(buf, L"Ping");
     ITypeComp *lc = NULL; DESCKIND dk; BINDPTR bp; ITypeInfo *bti = NULL;
     CHECK_HR(ITypeLib_GetTypeComp(tl, &lc), S_OK);
     if (lc) {
         CHECK_HR(ITypeComp_Bind(lc, L"shadedark", 0, 0, &bti, &dk, &bp), S_OK);
         CHECK(dk == DESCKIND_VARDESC && bti && V_I4(bp.lpvardesc->lpvarValue) == 2);
         if (bti) { ITypeInfo_ReleaseVarDesc(bti, bp.lpvardesc); ITypeInfo_Release(bti); }
+        CHECK_HR(ITypeComp_Bind(lc, L"shadedark", LHashValOfNameSys(SYS_WIN32, llcid, L"ShadeDark"), 0, &bti, &dk, &bp), S_OK);
+        CHECK(dk == DESCKIND_VARDESC && bti);
+        if (bti) { ITypeInfo_ReleaseVarDesc(bti, bp.lpvardesc); ITypeInfo_Release(bti); }
+        bti = NULL;
+        CHECK_HR(ITypeComp_Bind(lc, L"shadedark", LHashValOfNameSys(SYS_WIN32, llcid, L"shadelight"), 0, &bti, &dk, &bp), S_OK);
+        CHECK(dk == DESCKIND_NONE && !bti);
         ITypeComp *tc2 = NULL;
         CHECK_HR(ITypeComp_BindType(lc, L"TestPair", 0, &bti, &tc2), S_OK);
         CHECK(bti && kind_of(bti) == TKIND_RECORD);
@@ -910,12 +930,47 @@ static void test_hostile(void)
     free(b);
 }
 
+/* LHashValOfNameSys(A): the low words of the Microsoft-built rows are the hashes MIDL stored in Windows type libraries
+ * (PenImc_cor3.dll, Chromium's elevation_service.exe); the high word is the folding table | 1 for SYS_MAC */
+static void test_hash(void)
+{
+    static const struct { SYSKIND sk; LCID lcid; const char *name; ULONG want; } rows[] = {
+        { SYS_WIN32, 0x409, "GetPlugAndPlayId", 0x0010fc1b }, { SYS_WIN64, 0x409, "piDisplayWidth", 0x0010fb65 },
+        { SYS_WIN32, 0x409, "GetTabletAndDisplaySize", 0x0010932d }, { SYS_WIN32, 0x409, "browser_version", 0x00108290 },
+        { SYS_WIN32, 0x409, "IElevator", 0x00106b95 }, { SYS_WIN32, 0x409, "ielevator", 0x00106b95 },
+        { SYS_MAC, 0x409, "IElevator", 0x00116b95 }, { SYS_WIN16, 0x409, "GetKey", 0x00100804 },
+        { SYS_WIN32, 0x409, "Window", 0x0010de36 },   /* the Western table hashes W as V and Y as U */
+        { SYS_WIN32, 0x405, "Window", 0x0020f4ed },   /* Czech: its own table, W is W */
+        { SYS_WIN32, 0x409, "a/b", 0x00106921 },      /* '/' hashes as 0 */
+        { SYS_WIN32, 0x409, "caf\xe9", 0x00107366 }, { SYS_WIN32, 0x409, "CAFE", 0x00107366 },   /* diacritics fold */
+        { SYS_MAC, 0x409, "caf\x8e", 0x00117366 },    /* Mac Roman e-acute */
+        { SYS_WIN32, 0x411, "GetKey", 0x00400804 },   /* Japanese (Wine's table is shifted by 13 entries) */
+        { SYS_WIN32, 0x419, "GetKey", 0x00e00808 }, { SYS_WIN32, 0x408, "Name", 0x0080f2f0 },
+        { SYS_WIN32, 0x814, "Name", 0x00b0f2f0 }, { SYS_WIN32, 0x414, "Name", 0x0010f2f0 },   /* Nynorsk, Bokmal */
+    };
+    for (size_t i = 0; i < sizeof rows / sizeof *rows; i++) {
+        ULONG h = LHashValOfNameSysA(rows[i].sk, rows[i].lcid, rows[i].name);
+        if (h != rows[i].want) { printf("FAIL hash row %u: %#lx, want %#lx\n", (unsigned)i, (unsigned long)h, (unsigned long)rows[i].want); fails++; }
+        WCHAR w[64]; MultiByteToWideChar(1252, 0, rows[i].name, -1, w, 64);
+        if (rows[i].sk != SYS_MAC && (rows[i].lcid == 0x409 || rows[i].lcid == 0x405 || rows[i].lcid == 0x414 || rows[i].lcid == 0x814))
+            CHECK(LHashValOfNameSys(rows[i].sk, rows[i].lcid, w) == rows[i].want);
+    }
+    CHECK(LHashValOfNameSysA(SYS_WIN32, 0x409, NULL) == 0);
+    CHECK(LHashValOfNameSys(SYS_WIN32, 0x409, NULL) == 0);
+    CHECK(LHashValOfNameSysA(SYS_WIN32, 0x409, "") == 0x00100000 + (0x0deadbee % 65599));
+    /* the wide form converts through the LCID's code page: Cyrillic through 1251 */
+    CHECK(LHashValOfNameSys(SYS_WIN32, 0x419, L"\x0418\x043c\x044f") == 0x00e05d2c);
+    CHECK(LHashValOfNameSys(SYS_WIN32, LOCALE_NEUTRAL, L"Ping") == LHashValOfNameSys(SYS_WIN32, GetUserDefaultLCID(), L"Ping"));
+    CHECK(LHashValOfName(0x409, L"IElevator") == 0x00106b95);
+}
+
 int main(int argc, char **argv)
 {
     GetModuleFileNameW(NULL, exe, MAX_PATH);
     wcscpy(dir, exe); *wcsrchr(dir, '\\') = 0;
     swprintf(tlb, MAX_PATH, L"%ls\\typelib_test.tlb", dir);
     CoInitialize(NULL);
+    test_hash();
     test_stdole2();
     test_load();
     test_register();
