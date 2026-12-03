@@ -2349,6 +2349,7 @@ static void test_ntqip_other(void)
     /* review 102 F6: a running Titania process's PEB, readable through ReadProcessMemory (ProcessParameters != NULL) */
     memset(&pbi, 0xCC, sizeof pbi);
     CHECK(q(cp.hProcess, 0, &pbi, sizeof pbi, NULL) == 0 && pbi.Peb != NULL && pbi.Exit == STILL_ACTIVE);
+    void *live_peb = pbi.Peb;
     void *pp = NULL; SIZE_T got = 0;
     CHECK(pbi.Peb && ReadProcessMemory(cp.hProcess, (BYTE *)pbi.Peb + (sizeof(void *) == 8 ? 0x20 : 0x10), &pp, sizeof pp, &got) && got == sizeof pp && pp);
     /* a process-list entry is named by its process's pid, pid namespace AND start time (bug: keyed by pid alone: after pid
@@ -2379,9 +2380,15 @@ static void test_ntqip_other(void)
         DeleteFileW(moved);
     }
     TerminateProcess(cp.hProcess, 3); WaitForSingleObject(cp.hProcess, 5000);
-    /* review 102 F2: an exited process: its exit status, the parent it had, no PEB */
+    /* review 102 F2: an exited process: its exit status, the parent it had. Its PebBaseAddress stays what it was (Windows
+     * keeps EPROCESS->Peb until the object goes; review 121 F4, bug: an exited child said NULL), but the memory is gone */
     memset(&pbi, 0xCC, sizeof pbi);
-    CHECK(q(cp.hProcess, 0, &pbi, sizeof pbi, NULL) == 0 && pbi.Exit == 3 && pbi.Pid == cp.dwProcessId && pbi.Parent == GetCurrentProcessId() && !pbi.Peb);
+    CHECK(q(cp.hProcess, 0, &pbi, sizeof pbi, NULL) == 0 && pbi.Exit == 3 && pbi.Pid == cp.dwProcessId && pbi.Parent == GetCurrentProcessId());
+    CHECK(pbi.Peb == live_peb);
+    if (pbi.Peb != live_peb) printf("  exited PEB %p, was %p\n", pbi.Peb, live_peb);
+    pp = NULL; got = 0; SetLastError(0);
+    CHECK(!ReadProcessMemory(cp.hProcess, live_peb, &pp, sizeof pp, &got) && got == 0);
+    printf("  exited ReadProcessMemory error %lu\n", GetLastError());
     memset(&pbi, 0xCC, sizeof pbi);
     CHECK(q(GetCurrentProcess(), 0, &pbi, sizeof pbi, NULL) == 0 && pbi.Exit == STILL_ACTIVE);
     CloseHandle(cp.hThread); CloseHandle(cp.hProcess);

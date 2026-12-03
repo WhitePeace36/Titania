@@ -1139,9 +1139,11 @@ uint64_t tt_spawn_peb(HANDLE h, DWORD pid)
     if (!sh || sh->magic != SPAWN_MAGIC || (sh->flags & (TT_SPAWN_MAIN_THREAD | TT_SPAWN_HAS_PEB)) != (TT_SPAWN_MAIN_THREAD | TT_SPAWN_HAS_PEB)) return 0;
     uint64_t start = tt_monotonic_100ns();
     for (;;) {
-        if (__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE)) return 0;
+        /* the address first: an ended process keeps it, as on Windows (EPROCESS->Peb lives with the object; review 121
+         * F4, bug: a child that had published it and exited said NULL) */
         uint32_t seq = __atomic_load_n(&sh->main_seq, __ATOMIC_ACQUIRE);   /* before main_peb: a publish in between changes it */
         if (uint64_t peb = __atomic_load_n(&sh->main_peb, __ATOMIC_ACQUIRE)) return peb;
+        if (__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE)) return 0;
         if (__atomic_load_n(&o->u.process.peb_gave_up, __ATOMIC_ACQUIRE)) return 0;
         struct pollfd pf = { o->u.process.pidfd, POLLIN, 0 };
         if (o->u.process.pidfd < 0 || poll(&pf, 1, 0) != 0) return 0;   /* it has ended without one */
