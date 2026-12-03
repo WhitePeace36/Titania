@@ -7,7 +7,8 @@
  *    <prefix>/services/<name>.conf (and the usual HKLM\SYSTEM\CurrentControlSet\Services keys);
  *    StartService launches the image as a Windows process with TITANIA_SERVICE=<name> in its
  *    environment; StartServiceCtrlDispatcher in that process runs ServiceMain on a new thread
- *    and serves control requests (ControlService) on an abstract Unix socket, calling the
+ *    and serves control requests (ControlService) on a socket in the user's private runtime directory
+ *    (control_addr: Titania processes of this user only), calling the
  *    HandlerEx on the dispatcher's thread as Windows does. SetServiceStatus writes
  *    <name>.state, which every process reads; a service whose process is gone is stopped.
  * Services run as the user (elevated, like everything else under Titania), not as LocalSystem.
@@ -48,6 +49,9 @@
 enum { SVC_STOPPED = 1, SVC_START_PENDING, SVC_STOP_PENDING, SVC_RUNNING, SVC_CONTINUE_PENDING, SVC_PAUSE_PENDING, SVC_PAUSED };
 
 template <class F> static F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
+bool tt_hb_peer_ok(int sock);   /* hbroker.cpp */
+const char *tt_rt_dir(void);
+
 template <class F> static F adv(const char *n) { return (F)tt_builtin_lookup("advapi32", n); }
 
 uint64_t tt_proc_start(pid_t pid);   /* hbroker.cpp: /proc/<pid>/stat's start time, 0: gone */
@@ -176,17 +180,62 @@ void write_status(const std::string &name, const status &s)
              (unsigned long long)start);
     write_atomic(state_path(name), b);
 }
-/* control channel: abstract Unix socket, named after the prefix and the service */
-sockaddr_un control_addr(const std::string &name, socklen_t *len)
+/* Control channel (review 162): a socket file in the user's private runtime directory (tt_rt_dir: 0700, ours, not a
+ * symlink), named after the prefix's identity (device and inode, as the Schedule service's) and the service's name;
+ * created with umask 077. Both sides check the other with the handle broker's rule (tt_hb_peer_ok: this user, this
+ * PID namespace, a Titania runtime). Requests are "tsc<PROTO>\t<control>\n", answered "<error>\n"; a dispatcher
+ * of another Titania version answers "badproto\t<its version>\n". (It was an abstract socket named after a hash of
+ * the prefix's path, without a peer check: any local user or sandbox sharing the network namespace could control
+ * the prefix's services, or squat the name.) */
+constexpr int CTL_PROTO = 2;
+constexpr char CTL_TAG[] = "tsc2";
+bool control_addr(const std::string &name, sockaddr_un *a, socklen_t *len)
 {
-    sockaddr_un a = {};
-    a.sun_family = AF_UNIX;
+    struct stat st;
+    const char *d = tt_rt_dir();
+    if (!tt_prefix || !*d || stat(tt_prefix, &st)) return false;
     uint64_t h = 1469598103934665603ull;
-    for (const char *p = tt_prefix; *p; p++) h = (h ^ (unsigned char)*p) * 1099511628211ull;
     for (char c : lower(name)) h = (h ^ (unsigned char)c) * 1099511628211ull;
-    int n = snprintf(a.sun_path + 1, sizeof a.sun_path - 1, "titania-svc-%016llx", (unsigned long long)h);
-    *len = (socklen_t)(offsetof(sockaddr_un, sun_path) + 1 + n);
-    return a;
+    memset(a, 0, sizeof *a);
+    a->sun_family = AF_UNIX;
+    int n = snprintf(a->sun_path, sizeof a->sun_path, "%s/svc-%llx-%llx-%016llx", d, (unsigned long long)st.st_dev,
+                     (unsigned long long)st.st_ino, (unsigned long long)h);
+    if (n >= (int)sizeof a->sun_path) {   /* a long runtime directory: the prefix's dev and inode hashed in too (review 162 L6) */
+        for (uint64_t x : { (uint64_t)st.st_dev, (uint64_t)st.st_ino })
+            for (int i = 0; i < 8; i++) h = (h ^ ((x >> (8 * i)) & 0xFF)) * 1099511628211ull;
+        n = snprintf(a->sun_path, sizeof a->sun_path, "%s/svc-%016llx", d, (unsigned long long)h);
+    }
+    if (n <= 0 || n >= (int)sizeof a->sun_path) return false;
+    *len = (socklen_t)(offsetof(sockaddr_un, sun_path) + n + 1);
+    return true;
+}
+/* test hook (tests/services.c peer): the tag ControlService sends, from the Windows environment */
+const char *test_ctl_tag(char (&tag)[8])
+{
+    DWORD n = k32<DWORD (WINAPI *)(const char *, char *, DWORD)>("GetEnvironmentVariableA")("TITANIA_TEST_SCM_TAG", tag, sizeof tag);
+    return n && n < sizeof tag ? tag : CTL_TAG;
+}
+/* one line of at most `max` bytes within timeout_ms (in all) */
+bool ctl_read_line(int fd, std::string *out, size_t max, int timeout_ms)
+{
+    out->clear();
+    uint64_t end = tt_tick_ms() + (uint64_t)timeout_ms;
+    for (;;) {
+        uint64_t now = tt_tick_ms();
+        pollfd p = { fd, POLLIN, 0 };
+        if (now >= end || poll(&p, 1, (int)(end - now)) <= 0) return false;
+        char c;
+        if (read(fd, &c, 1) != 1) return false;
+        if (c == '\n') return true;
+        if (out->size() >= max) return false;
+        *out += c;
+    }
+}
+bool ctl_write(int fd, const std::string &s)
+{
+    size_t at = 0;
+    while (at < s.size()) { ssize_t n = send(fd, s.data() + at, s.size() - at, MSG_NOSIGNAL); if (n <= 0) return false; at += (size_t)n; }
+    return true;
 }
 
 /* registry mirror: HKLM\SYSTEM\CurrentControlSet\Services\<name> */
@@ -731,18 +780,23 @@ static BOOL control(HANDLE h, DWORD code, DWORD *out)
         if (out) fill_status(v.st, out);
         if (code != 4) { tt_set_last_error(ERROR_SERVICE_CANNOT_ACCEPT_CTRL); return FALSE; }
     }
-    socklen_t al; sockaddr_un a = control_addr(v.name, &al);
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0 || connect(fd, (sockaddr *)&a, al)) {
+    socklen_t al; sockaddr_un a;
+    int fd = control_addr(v.name, &a, &al) ? socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) : -1;
+    if (fd < 0 || connect(fd, (sockaddr *)&a, al) || !tt_hb_peer_ok(fd)) {   /* the dispatcher: a Titania process of ours */
         if (fd >= 0) close(fd);
         if (out) fill_status(v.st, out);
         tt_set_last_error(ERROR_SERVICE_CANNOT_ACCEPT_CTRL);
         return FALSE;
     }
-    DWORD reply = 1061;
-    bool sent = write(fd, &code, 4) == 4;
-    pollfd p = { fd, POLLIN, 0 };
-    if (sent && poll(&p, 1, 30000) > 0 && read(fd, &reply, 4) != 4) reply = 1061;
+    DWORD reply = ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
+    char tag[8], req[32]; snprintf(req, sizeof req, "%s\t%u\n", test_ctl_tag(tag), code);
+    std::string r;
+    if (ctl_write(fd, req) && ctl_read_line(fd, &r, 64, 30000)) {
+        char *end = nullptr;
+        unsigned long e = strtoul(r.c_str(), &end, 10);
+        if (!r.empty() && end && !*end) reply = (DWORD)e;
+        else if (!r.compare(0, 9, "badproto\t")) tt_log("ControlService(%s): the service's dispatcher speaks protocol %s, not %d (another Titania version)\n", v.name.c_str(), r.c_str() + 9, CTL_PROTO);
+    }
     close(fd);
     status now = read_status(v.name);
     now.type = v.type;
@@ -932,17 +986,42 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
     r->argv.push_back(nullptr);
     r->argv.pop_back();
     current = r;
-    socklen_t al; sockaddr_un a = control_addr(me, &al);
-    int ls = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    /* the previous instance of this service may still hold the name for up to one poll interval after it reported
-     * SERVICE_STOPPED (an uninstall that stops it, then an install that starts it again): wait for it; without the
-     * channel the new instance could not be stopped */
-    int b = -1;
-    for (int i = 0; ls >= 0 && (b = bind(ls, (sockaddr *)&a, al)) && errno == EADDRINUSE && i < 100; i++) usleep(20000);
-    if (ls < 0 || b || listen(ls, 8)) {
-        tt_log("service %s: control channel: %s\n", me.c_str(), strerror(errno));
-        if (ls >= 0) close(ls);
-        ls = -1;
+    socklen_t al; sockaddr_un a;
+    int ls = -1, lockf_ = -1;
+    ino_t bound_ino = 0;
+    if (!control_addr(me, &a, &al)) tt_log("service %s: no private runtime directory: it cannot be controlled\n", me.c_str());
+    else if ((ls = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)) >= 0) {
+        /* the previous instance of this service may still listen for up to one poll interval after it reported
+         * SERVICE_STOPPED (an uninstall that stops it, then an install that starts it again): wait for it; a file
+         * nobody listens on is a crashed instance's (only we can create one in the private directory). Without the
+         * channel the new instance could not be stopped. The probe, unlink, bind and listen, and the exit's unlink,
+         * run under <socket>.lock (review 162 M3: a probe between another instance's bind and listen, or after its
+         * close, took a live instance's file away) */
+        lockf_ = open((std::string(a.sun_path) + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (lockf_ >= 0 && lockf_ < 3) { int d = fcntl(lockf_, F_DUPFD_CLOEXEC, 3); close(lockf_); lockf_ = d; }   /* never a std fd */
+        if (lockf_ >= 0) flock(lockf_, LOCK_EX);
+        int b = -1;
+        for (int i = 0; i < 100; i++) {
+            mode_t um = umask(077);
+            b = bind(ls, (sockaddr *)&a, al);
+            umask(um);
+            if (!b || errno != EADDRINUSE) break;
+            int t = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            bool live = t >= 0 && !connect(t, (sockaddr *)&a, al);
+            int e = errno;
+            if (t >= 0) close(t);
+            if (!live && e == ECONNREFUSED) { unlink(a.sun_path); continue; }
+            if (lockf_ >= 0) flock(lockf_, LOCK_UN);   /* (the live one may want the lock to exit) */
+            usleep(20000);
+            if (lockf_ >= 0) flock(lockf_, LOCK_EX);
+        }
+        struct stat st;
+        if (b || listen(ls, 8)) {
+            tt_log("service %s: control channel: %s\n", me.c_str(), strerror(errno));
+            close(ls);
+            ls = -1;
+        } else if (!lstat(a.sun_path, &st)) bound_ino = st.st_ino;
+        if (lockf_ >= 0) flock(lockf_, LOCK_UN);
     }
     write_status(me, r->st);   /* connected: StartService returns */
     TT_TRACE("service %s: dispatcher connected, starting ServiceMain\n", me.c_str());
@@ -955,17 +1034,35 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
         if (ls < 0 || poll(&p, 1, 200) <= 0) { if (ls < 0) usleep(200000); continue; }
         int c = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
         if (c < 0) continue;
-        DWORD code = 0, reply = 0;
-        if (read(c, &code, 4) == 4) {
-            if (r->hex) reply = r->hex(code, 0, nullptr, r->ctx);
-            else if (r->h) r->h(code);
-            else reply = ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
-            if (code == 4 /* INTERROGATE */) reply = 0;
-            ssize_t w = write(c, &reply, 4); (void)w;
+        std::string line;
+        if (!tt_hb_peer_ok(c)) TT_TRACE("service %s: a control request from another user or a program that is not Titania refused\n", me.c_str());
+        else if (ctl_read_line(c, &line, 32, 2000)) {
+            char *end = nullptr;
+            unsigned long code = line.size() > 5 && !line.compare(0, 5, std::string(CTL_TAG) + "\t") ? strtoul(line.c_str() + 5, &end, 10) : 0;
+            if (!end || *end || end == line.c_str() + 5 || code > 0xFFFFFFFFul) {
+                char b[32]; snprintf(b, sizeof b, "badproto\t%d\n", CTL_PROTO);
+                ctl_write(c, b);
+                TT_TRACE("service %s: a control request of another protocol refused\n", me.c_str());
+            } else {
+                DWORD reply = 0;
+                if (r->hex) reply = r->hex((DWORD)code, 0, nullptr, r->ctx);
+                else if (r->h) r->h((DWORD)code);
+                else reply = ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
+                if (code == 4 /* INTERROGATE */) reply = 0;
+                char b[16]; snprintf(b, sizeof b, "%u\n", reply);
+                ctl_write(c, b);
+            }
         }
         close(c);
     }
-    if (ls >= 0) close(ls);
+    if (ls >= 0) {   /* our file, unless a newer instance replaced it: removed while we still listen, then closed */
+        if (lockf_ >= 0) flock(lockf_, LOCK_EX);
+        struct stat st;
+        if (bound_ino && !lstat(a.sun_path, &st) && st.st_ino == bound_ino) unlink(a.sun_path);
+        close(ls);
+        if (lockf_ >= 0) flock(lockf_, LOCK_UN);
+    }
+    if (lockf_ >= 0) close(lockf_);
     TT_TRACE("service %s: stopped, dispatcher returns\n", me.c_str());
     return TRUE;
 }
