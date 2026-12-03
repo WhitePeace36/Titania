@@ -950,7 +950,7 @@ void relayout_one(embed *e, int level = 0)
          * child whose subsurface was made anew (a nested one would be under it) */
         bool same = e->placed_once && e->top == top && !memcmp(&e->pos, &pos, sizeof pos) && !memcmp(&e->vis, &vis, sizeof vis)
                     && !tt_wl_embed_stale(e->surf, tw, above);
-        e->top = top; e->pos = pos; e->vis = vis; e->placed_once = ok;
+        e->top = top; e->pos = pos; e->vis = vis; e->placed_once = nested ? ok : true;   /* a root whose parent cannot be placed stays "placed" (review 107 L5: it was placed again and flushed at every SetWindowPos) */
         bool need = !same && tt_wl_embed_place(e->surf, tw, pos, vis, above);
         if (!same) TT_TRACE("embedded child %p (depth %d): at %ld,%ld-%ld,%ld of %p, visible %ld,%ld-%ld,%ld\n", e->child, e->depth,
                             (long)pos.left, (long)pos.top, (long)pos.right, (long)pos.bottom, top, (long)vis.left, (long)vis.top, (long)vis.right, (long)vis.bottom);
