@@ -171,7 +171,7 @@ int main(void)
     CHECK(StrFormatKBSizeA(2048, kb, sizeof kb) == kb && !strcmp(kb, "2 KB"));
     CHECK(StrFormatKBSizeA(2048, kb, 2) == NULL);
 
-    /* ---- uxtheme GetThemeSysColor, winspool (no printers) */
+    /* ---- uxtheme GetThemeSysColor, winspool (an unknown printer) */
     DWORD (WINAPI *gtsc)(HANDLE, int) = (void *)GetProcAddress(LoadLibraryA("uxtheme.dll"), "GetThemeSysColor");
     CHECK(gtsc && gtsc(NULL, COLOR_WINDOW) == GetSysColor(COLOR_WINDOW) && gtsc(NULL, COLOR_BTNTEXT) == GetSysColor(COLOR_BTNTEXT));
     HMODULE ws = LoadLibraryA("winspool.drv");

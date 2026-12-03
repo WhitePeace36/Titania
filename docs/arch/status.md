@@ -126,6 +126,8 @@ checks on Weston; `make check32` runs the suite as 32-bit programs):
 - io_uring for overlapped file I/O (`uring.cpp`); per-object locks for waits and signals
   ([sync.md](sync.md)); `FormatMessage` with the system message table.
 - 32-bit programs (`make all32`, [graphics.md](graphics.md)).
+- Printing ([graphics.md](graphics.md) "Printing"): winspool printers ("Microsoft Print to PDF" + CUPS queues),
+  DEVMODE/forms/DeviceCapabilities, printer DCs rendered to PDF, raw jobs, PrintDlg/PrintDlgEx/PageSetupDlg.
 - Direct2D on D3D11/DXVK (`d2d1.cpp`): HWND/DXGI/DC/WIC/compatible targets, device contexts,
   geometry, strokes, gradients, bitmaps, clips, basic layers, glyph runs ([graphics.md](graphics.md)).
 - Out-of-process COM: `LocalServer32` activation and cross-process marshalling (`orpc.cpp`,

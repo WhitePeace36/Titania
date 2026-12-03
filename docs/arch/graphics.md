@@ -249,6 +249,26 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   the toplevel (in batches, see [window.md](window.md) "Finished frames only"); the runner checks the pixels with a
   Weston screenshot, `tests/repaint.c` every committed frame through the TitaniaWlTestFrames hook.
 
+### Printing (`src/winspool.cpp`, printer DCs in `src/gdi.cpp`, dialogs in `src/comdlg_print.cpp`, topic 160)
+
+- Printers: "Microsoft Print to PDF" always (port `PORTPROMPT:`: the save dialog unless DOCINFO names a file,
+  600 dpi), plus the host's CUPS queues through `libcups.so.2` loaded with dlopen (optional;
+  `TITANIA_PRINT_CUPS=0` turns it off, the tests do). Default printer: `SetDefaultPrinter`'s registry
+  value, else CUPS' default, else the PDF printer. DEVMODE merging, forms and DeviceCapabilities from one
+  form table (PWG media names for CUPS).
+- A printer DC (kind 6) draws on a 32 bpp bitmap of the whole sheet at the printer's resolution, made by
+  StartPage and encoded by EndPage outside the GDI lock (the DC is marked busy; a DeleteDC meanwhile
+  leaves the cleanup to it). Pages become a PDF with one Flate image per page (zlib; DeviceGray for
+  DMCOLOR_MONOCHROME), written to the file or spooled and handed to `cupsPrintFile` with copies, media,
+  sides and collation (the spool file unlinked at once, passed as /proc/self/fd/N). Vector output
+  (selectable text) would need recording the GDI calls: not done. A page is at most 80 Mpx (320 MB):
+  larger sheets or resolutions render, and report LOGPIXELS, at a proportionally lower dpi; custom sizes
+  are clamped to DC_MINEXTENT..DC_MAXEXTENT (10..431.8 mm). Between pages the DC draws on its own 1x1
+  bitmap. ResetDC during a page fails, as on Windows; "NUL"/"NUL:" output discards.
+- Raw jobs (StartDocPrinter/WritePrinter, AddJob/ScheduleJob) write the program's bytes as they are
+  (CUPS: the `raw` option). PrintDlg/PrintDlgEx/PageSetupDlg are Titania's own Win32 dialogs with Windows'
+  control IDs; hooks and custom templates are ignored (FIXME).
+
 ## DirectDraw (`src/ddraw.cpp`)
 
 A fallback builtin `ddraw.dll` (also answers to `ddraw_.dll`) for 2D DirectDraw: IDirectDraw/2/4/7,

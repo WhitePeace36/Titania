@@ -21,8 +21,8 @@ on 12-01).
 | ole32 | 16 | 4 | 3 (structured storage and monikers done) |
 | uxtheme | 2 | 10 | 5 |
 | shell32 | 4 | 5 | 8 (Shell_NotifyIconW, SHChangeNotify, SHAppBarMessage) |
-| gdi32 | 0 | 8 | 6 (printing: StartPage/EndPage/EndDoc/SetAbortProc; SetDeviceGammaRamp) |
-| winspool, comdlg32 | 8, 4 | 0 | 5 (EnumPrintersW, GetPrinterW, DeviceCapabilitiesW, PrintDlgExW) |
+| gdi32 | 0 | 8 | 6 (printing: done, topic 160; SetDeviceGammaRamp) |
+| winspool, comdlg32 | 8, 4 | 0 | 5 (EnumPrintersW, GetPrinterW, DeviceCapabilitiesW, PrintDlgExW: done, topic 160) |
 | wldap32, mpr, setupapi, winscard | 17, 9, 9, 7 | 0 | 1-2 |
 | esent, comctl32, uiautomationcore, api-ms-win-crt-*, dwmapi | 0-3 | 4-9 | 3-6 |
 | ntdll | 1 | 0 | 1 |
@@ -68,7 +68,7 @@ VKD3D-Proton) not counted below).
 | 2 | user32 SetWindowRgn/GetWindowRgn(Box) (9/5), SetLayeredWindowAttributes (8), MessageBeep (10) (NotifyWinEvent/SetWinEventHook/UnhookWinEvent: done, topic 148) | 9 | window regions as Wayland input/opaque regions + alpha (wp_alpha_modifier_v1): a user32 topic |
 | 3 | shell32 Shell_NotifyIconGetRect, SHAppBarMessage, SHChangeNotify (7), SHAddToRecentDocs (4) | 9 | Shell_NotifyIconW/A done (StatusNotifierItem, topic 148); GetRect: the protocol has no icon position |
 | 4 | advapi32 ETW EventWrite/EventSetInformation/TraceEvent... (6) (classic event log: done, $PREFIX/eventlog/<log>.evt in Windows' .evt layout, src/eventlog.cpp, topic 148) | 6 | ETW consumer API: separate topic |
-| 5 | gdi32 printing: StartPage/EndPage/EndDoc/AbortDoc/SetAbortProc (7), winspool EnumPrintersW/GetPrinterW/DeviceCapabilitiesW (6), comdlg32 PrintDlgExW (5) | 7 | printing subsystem (CUPS or print-to-PDF): separate topic |
+| 5 | gdi32 printing: StartPage/EndPage/EndDoc/AbortDoc/SetAbortProc (7), winspool EnumPrintersW/GetPrinterW/DeviceCapabilitiesW (6), comdlg32 PrintDlgExW (5) | 7 | done (topic 160: print to PDF + CUPS, src/winspool.cpp) |
 | 6 | kernel32 debug API: DebugActiveProcess(Stop), WaitForDebugEvent, ContinueDebugEvent; ntdll NtGetNextThread | 3 | needs a debug-event channel between processes: separate topic (ntdll/kernel32 owner) |
 | 7 | ole32 structured storage, monikers, OleCreate*/OleLoad/OleSave | 4 | done (src/cfb.cpp, ole32_storage/propset/moniker/oleobj.cpp) |
 | 8 | setupapi driver installation (SetupDiBuildDriverInfoList, SetupDiCallClassInstaller, ...) | 2 | no drivers to install; honest errors would do |

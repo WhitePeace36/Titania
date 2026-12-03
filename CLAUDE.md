@@ -13,7 +13,8 @@ its `docs/arch/` file (map below). Testing detail: `docs/arch/testing.md`. `READ
   objects, pens/brushes/palettes, bitmaps, DIBs, GetObject/DeleteObject), gdi_dc (DCs, attributes,
   coordinates, caps, span painter, SelectObject), gdi_region (rasteriser, regions, clipping, window
   surfaces/DCs), gdi_blit (fills, blits, GradientFill), gdi_misc (palette odds, bounds, metafiles,
-  printing, system colours, exports), gdi_draw (lines, shapes, paths), gdi_text (fonts, text)
+  printing, system colours, exports), gdi_draw (lines, shapes, paths), gdi_text (fonts, text);
+  winspool, comdlg_print (printing)
 - crt.md: msvcrt*, crt_*, cxx_*, vcruntime, redist*, mscoree
 - registry.md: registry, shreg, msi*, cab*, lzx | setupapi.md: setupapi_inf, advpack, regsvr32
 - net.md: ws2_32 (core: helpers, startup, reactor, overlapped ops, socket lookup), ws2_32_sock (BSD API,
