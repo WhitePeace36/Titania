@@ -1,8 +1,8 @@
 /*
- * libFuzzer harness for the CryptMsg decoder (src/crypt_cmsg.cpp), built natively for x86-64 and
+ * libFuzzer harness for the CryptMsg decoder (src/crypt_cmsg*.cpp), built natively for x86-64 and
  * i386 with AddressSanitizer and UBSan by make fuzz (x86-64) or tests/fuzz/build_cmsg_fuzz.sh.
  *
- * The harness includes crypt_cmsg.cpp itself (its exports are static) and links crypt_asn1.cpp; the
+ * The harness includes the crypt_cmsg*.cpp files (their exports are static) and links crypt_asn1.cpp; the
  * few runtime functions they need are stubbed below. The Windows TEB (last error) is a static
  * buffer behind %gs (x86-64) or %fs (i386). The leaf key of tests/crypt32_fixtures.h stands in for
  * every CSP / NCrypt key and every public key (fake_spki holds its public key), so signatures made
@@ -21,6 +21,8 @@
  * Seeds: CMSG_FUZZ_SEEDS=<dir> ./cmsg_fuzz -runs=0 writes messages made by the encoder.
  */
 #include "../../src/crypt_cmsg.cpp"
+#include "../../src/crypt_cmsg_encode.cpp"
+#include "../../src/crypt_cmsg_param.cpp"
 #include "../crypt32_fixtures.h"
 #include <openssl/rsa.h>
 #include <stdio.h>

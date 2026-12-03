@@ -4,7 +4,7 @@
  *   crypt_asn1.cpp  DER, CryptEncodeObject(Ex)/CryptDecodeObject(Ex), OID info, X.500 name strings
  *   crypt32.cpp     certificate/CRL/CTL contexts, stores, chains, revocation, keys of certificates,
  *                   PFX, DPAPI, CryptProtectMemory
- *   crypt_cmsg.cpp  PKCS#7 / CMS messages (CryptMsg*)
+ *   crypt_cmsg*.cpp PKCS#7 / CMS messages (CryptMsg*; _encode, _param: see crypt_cmsg_internal.h)
  *   crypt_message.cpp  the simplified message functions (CryptSignMessage, CryptEncryptMessage, ...)
  *   crypt_msg.cpp   CryptQueryObject, Authenticode, wintrust, base64, DPAPI
  *   ncrypt.cpp      the CNG key storage provider (NCrypt*) and persisted keys

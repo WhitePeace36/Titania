@@ -33,7 +33,7 @@ src/richedit_rtf.cpp    ^fuzz-regress
 src/lnk.cpp             ^fuzz-regress
 src/crypt_asn1.cpp      ^fuzz-regress
 src/crypt_msg.cpp       ^fuzz-regress
-src/crypt_cmsg.cpp      ^fuzz-regress
+src/crypt_cmsg*         ^fuzz-regress
 src/wic*.cpp            ^fuzz-regress
 src/metafile.cpp        ^fuzz-regress
 src/registry.cpp        ^fuzz-regress
