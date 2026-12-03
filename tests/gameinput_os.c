@@ -9,6 +9,8 @@
 #define COBJMACROS
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <stdlib.h>
 #include <wtsapi32.h>
 #include <winstring.h>
 #include <roapi.h>
@@ -363,7 +365,7 @@ static int child_wts(int must_be_elevated)
         CHECK(!GetEnvironmentVariableA("TITANIA_SERVICE", v, sizeof v) && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
         WCHAR exe[MAX_PATH], cmd[MAX_PATH + 64];
         GetModuleFileNameW(NULL, exe, MAX_PATH);
-        swprintf(cmd, MAX_PATH + 64, L"\"%ls\" child user", exe);
+        swprintf(cmd, MAX_PATH + 64, L"\"%ls\" child user %lu", exe, token_elevated(tok));
         STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
         CHECK(CreateProcessAsUserW(tok, NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
         if (pi.hProcess) {
@@ -386,8 +388,26 @@ static int child_wts(int must_be_elevated)
 }
 static void WINAPI no_main(DWORD argc, LPWSTR *argv) { (void)argc; (void)argv; }
 /* the user-session child of a service: no service, no user token, no dispatcher */
-static int child_user(void)
+/* the elevation of a process: IsUserAnAdmin, its token, and a child it starts (gameinput_os.exe child admin) */
+static int admin_now(void) { return IsUserAnAdmin() ? 1 : 0; }
+static int child_user(int want_elevated)
 {
+    /* review 145 F2: the program an elevated service starts with the user's filtered token is not elevated: its token
+     * said so, but IsUserAnAdmin, CreateService and its own children went by the service's elevation */
+    if (want_elevated >= 0) {
+        HANDLE self = NULL;
+        CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &self));
+        CHECK(token_elevated(self) == (DWORD)want_elevated);
+        CloseHandle(self);
+        CHECK(admin_now() == want_elevated);
+        WCHAR exe[MAX_PATH], cmd[MAX_PATH + 32];
+        GetModuleFileNameW(NULL, exe, MAX_PATH);
+        swprintf(cmd, MAX_PATH + 32, L"\"%ls\" child admin", exe);
+        STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi; DWORD code = 99;
+        CHECK(CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+        if (pi.hProcess) { WaitForSingleObject(pi.hProcess, 60000); GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hProcess); CloseHandle(pi.hThread); }
+        CHECK(code == (DWORD)want_elevated);
+    }
     HANDLE tok = (HANDLE)1;
     SetLastError(0);
     CHECK(!WTSQueryUserToken(1, &tok) && GetLastError() == ERROR_PRIVILEGE_NOT_HELD && tok == NULL);
@@ -455,7 +475,8 @@ static void test_hstring_header(void)
 
 int main(int argc, char **argv)
 {
-    if (argc > 2 && !strcmp(argv[1], "child") && !strcmp(argv[2], "user")) return child_user();
+    if (argc > 2 && !strcmp(argv[1], "child") && !strcmp(argv[2], "user")) return child_user(argc > 3 ? atoi(argv[3]) : -1);
+    if (argc > 2 && !strcmp(argv[1], "child") && !strcmp(argv[2], "admin")) return admin_now();
     if (argc > 2 && !strcmp(argv[1], "child") && !strncmp(argv[2], "wts", 3)) return child_wts(!strcmp(argv[2], "wts-elevated"));
     if (argc > 2 && !strcmp(argv[1], "child")) return child(argv[2]);
     if (argc > 1 && !strcmp(argv[1], "uac")) return test_wts_uac();
