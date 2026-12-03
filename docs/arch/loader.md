@@ -70,6 +70,9 @@ resolves imports, applies section protections, and handles:
   `TITANIA_LOADER_POISON=1` poisons freed structs instead (tests/unload.c).
 - **Builtin lookups** (GetProcAddress, import binding) go through a lock-free memo of the final
   answer per `dll!name`; ordinals only resolve in their own DLL's tables.
+- **Test hooks** (the `Titania*` exports of kernel32, user32, dwmapi, ole32, imm32, dcomp) exist only with
+  `TITANIA_TEST_HOOKS=1`, read once at start-up: otherwise no lookup resolves them and no export directory
+  lists them (no runtime-specific export for an anti-cheat scan, DECISIONS 35; tests/anticheat.sh).
 - **Builtin images.** A builtin module is a small fake image (MZ/PE headers). The 32-bit ntdll,
   kernel32 and kernelbase also carry an export directory with the names GetProcAddress resolves
   for them through the export tables (kernel32 without the kernelbase-only names, ntdll with its

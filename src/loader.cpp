@@ -90,13 +90,20 @@ char *tt_dll_path;   /* TITANIA_DLL_PATH */
 /* ------------------------------------------------------------------ builtin registry */
 
 void tt_register_exports(tt_export_table *t) { t->next = export_tables; export_tables = t; }
+/* The test hooks (the Titania* exports of kernel32, user32, dwmapi, ole32, imm32, dcomp) exist only with
+ * TITANIA_TEST_HOOKS=1: otherwise GetProcAddress and imports do not resolve them and no export directory or
+ * symbol lookup lists them; a normal process shows no runtime-specific exports to an anti-cheat scan (DECISIONS 35).
+ * Read once before the other constructors: the export directory may be built in a SIGSEGV handler (no getenv). */
+static bool test_hooks;
+__attribute__((constructor(101))) static void read_test_hooks(void) { const char *e = getenv("TITANIA_TEST_HOOKS"); test_hooks = e && e[0] == '1'; }
+static bool hidden_export(const char *n) { return !test_hooks && !strncmp(n, "Titania", 7); }
 /* the builtin export at exactly this address (dbghelp symbols for builtin functions) */
 const char *tt_builtin_symbol(const void *addr, const char **dll)
 {
     if (!addr) return nullptr;
     for (tt_export_table *t = export_tables; t; t = t->next)
         for (size_t i = 0; i < t->count; i++)
-            if (t->exports[i].fn == addr && t->exports[i].name[0] != '#') { if (dll) *dll = t->dll; return t->exports[i].name; }
+            if (t->exports[i].fn == addr && t->exports[i].name[0] != '#' && !hidden_export(t->exports[i].name)) { if (dll) *dll = t->dll; return t->exports[i].name; }
     return nullptr;
 }
 
@@ -440,6 +447,7 @@ static void *builtin_lookup_scan(const char *dll, const char *func)
      * SysAllocStringLen, resolved to xapofx's #1 CreateFX through the user32 group, and 7-Zip and
      * Python's extension modules crashed) */
     bool ord = func[0] == '#';
+    if (hidden_export(func)) return NULL;
     /* the DLL's own tables first, then its group host's: two DLLs of a group may export one name, each
      * its own object (bug: which one a DLL got depended on constructor (link) order) */
     /* The UCRT (ucrtbase and its api-ms-win-crt-* sets) shares msvcrt's tables; where it behaves
@@ -809,7 +817,7 @@ static void scan_order(const char *lname, dir_scratch &sc, bool (*keep)(const ch
             if (!take) continue;
             for (size_t i = 0; i < t->count && sc.n < sc.cap; i++) {
                 const tt_export *e = &t->exports[i];
-                if (e->name[0] == '#' || !e->fn || wine_internal_name(e->name) || (keep && !keep(e->name))) continue;
+                if (e->name[0] == '#' || !e->fn || wine_internal_name(e->name) || hidden_export(e->name) || (keep && !keep(e->name))) continue;
 #ifdef __x86_64__
                 if (!is_code(e->fn)) continue;   /* a thunk cannot stand for data */
 #endif
