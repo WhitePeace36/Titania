@@ -281,6 +281,20 @@
   (only E itself), a swapchain of a third process on E (Chromium's GPU process into the browser's
   child window: it reaches E's process, whose window has no surface), custom cursor images (sent as
   the arrow), IME, GDI on another process's window.
+- **WinEvent hooks** (`SetWinEventHook`, user32.cpp; session table in xwindow.cpp): Titania's windows
+  generate `EVENT_OBJECT_CREATE/DESTROY/SHOW/HIDE/NAMECHANGE/LOCATIONCHANGE`, `EVENT_SYSTEM_FOREGROUND`
+  and `EVENT_SYSTEM_MINIMIZESTART/END`; `NotifyWinEvent` anything. An out-of-context hook of the generating
+  thread is called at once, one of another thread is queued to it like a sent message (called when it
+  retrieves or waits for messages), an in-context hook runs on the generating thread for events of its
+  process and out of context for other processes' (no DLL is loaded into them, as Windows does across
+  32/64 bits). Hooks that can hear other processes have a slot in `/dev/shm/titania-<uid>-winevent2` (per
+  pid namespace, 127 slots, slot 0 counting those in use: without hooks an event costs one or two loads);
+  a process that generates an event a slot wants hands it to its `tt-wevent` thread, which sends
+  `XM_WINEVENT` on the message connection: the generating thread never waits. A hooking thread that does
+  not pump holds at most 1024 events (the oldest go), and a window's LOCATIONCHANGEs in a row for one hook
+  are one; the sender's queue coalesces them per process too. Hooks go with their thread and are freed when
+  no queued event holds them; slots of a process that ended are freed by the next process that finds them
+  (liveness asked at most once a second; `IsWinEventHookInstalled` asks at once).
 - **Monitor identity** (`src/display.cpp`): compositors name outputs after DRM connectors, so
   `/sys/class/drm/card*-<output>/edid` gives the real EDID (no root needed) and the card's PCI
   device the adapter's IDs (names from `pci.ids`). `EnumDisplayDevices`, `QueryDisplayConfig`,

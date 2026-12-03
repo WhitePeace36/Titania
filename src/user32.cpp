@@ -134,8 +134,9 @@ static void OffsetRect_(RECT *r, int dx, int dy);
 typedef struct tt_timer { HWND hwnd; UINT_PTR id; UINT ms; uint64_t due; void *proc; struct tt_timer *next; } tt_timer;
 /* a message sent to another thread's window. kind: SENT_WAIT (SendMessage: the sender waits for done),
  * SENT_NOTIFY (SendNotifyMessage: nobody waits), SENT_CALLBACK (SendMessageCallback: the result goes
- * back to the sender as a SENT_REPLY, whose callback runs when the sender next retrieves messages) */
-enum { SENT_WAIT, SENT_NOTIFY, SENT_CALLBACK, SENT_REPLY };
+ * back to the sender as a SENT_REPLY, whose callback runs when the sender next retrieves messages),
+ * SENT_WINEVENT (a WinEvent for an out-of-context hook of the receiving thread: cb_data the hook) */
+enum { SENT_WAIT, SENT_NOTIFY, SENT_CALLBACK, SENT_REPLY, SENT_WINEVENT };
 /* a window of another process as XM_LIST tells it */
 struct xm_win { HWND hwnd; uint32_t tid, style; HWND parent; std::vector<WCHAR> cls, text; };
 typedef struct { ULONG_PTR dwData; DWORD cbData; void *lpData; } COPYDATASTRUCT_;
@@ -171,7 +172,9 @@ struct tt_msgq {
     uint64_t earliest_due;     /* the soonest timer's due time (ms, ~0: none), kept under lock, read without it */
     bool quit; int quit_code;
     tt_timer *timers;
-    tt_sent *sent;
+    tt_sent *sent, *sent_tail;  /* in the order sent (the tail: appending does not walk the list) */
+    int wev_n;                 /* SENT_WINEVENTs among them (capped: wev_queue) */
+    tt_sent *wev_loc;          /* the last LOCATIONCHANGE queued, while it waits (coalescing) */
     tt_thread *owner;
     int paint_hint;            /* set when a window of this thread may need WM_PAINT (see peek) */
     int users;                 /* other threads using it now (queue_ref): a retired queue is freed at 0 */
@@ -753,18 +756,46 @@ static inline LRESULT call_wndproc_from(tt_window *w, UINT m, WPARAM wp, LPARAM 
 
 /* sent messages are handled in the order they were sent (bug: the list was a stack, so two
  * SendNotifyMessage calls arrived reversed) */
+static void sent_free_unwaited(tt_sent *s);
+enum { WEV_QUEUE_MAX = 1024 };
 static bool queue_sent(tt_thread *t, tt_sent *s)
 {
     queue_ref ref(t);
     struct tt_msgq *q = ref.q;
-    if (q == &dead_queue) { if (s->kind != SENT_WAIT) free(s); return false; }   /* the thread ended (a waiting sender sees it finished and stops) */
+    if (q == &dead_queue) { if (s->kind != SENT_WAIT) sent_free_unwaited(s); return false; }   /* the thread ended (a waiting sender sees it finished and stops) */
     s->next = NULL;
     s->queued_ms = tt_tick_ms();
+    tt_sent *drop = NULL;
     pthread_mutex_lock(&q->lock);
-    tt_sent **p = &q->sent;
-    while (*p) p = &(*p)->next;
-    *p = s;
+    if (s->kind == SENT_WINEVENT) {
+        /* a window's LOCATIONCHANGEs for one hook while the hooking thread does not pump: the newest replaces the
+         * one still waiting, if nothing was queued after it. A thread with WEV_QUEUE_MAX events waiting loses the
+         * oldest (a hook thread that never pumps, e.g. one whose in-context hook hears other processes,
+         * must not make the queue grow without end; Windows drops events for hung hook threads, too). */
+        tt_sent *l = q->wev_loc;
+        if (s->msg == 0x800B && l && l == q->sent_tail && l->hwnd == s->hwnd && l->w == s->w && l->l == s->l && l->cb_data == s->cb_data) {
+            l->arg[1] = s->arg[1];
+            pthread_mutex_unlock(&q->lock);
+            sent_free_unwaited(s);
+            return true;
+        }
+        if (q->wev_n >= WEV_QUEUE_MAX) {
+            tt_sent **p = &q->sent;
+            while (*p && (*p)->kind != SENT_WINEVENT) p = &(*p)->next;
+            if (*p) {
+                drop = *p; *p = drop->next;
+                if (q->sent_tail == drop) { q->sent_tail = NULL; for (tt_sent *x = q->sent; x; x = x->next) q->sent_tail = x; }
+                if (q->wev_loc == drop) q->wev_loc = NULL;
+                q->wev_n--;
+            }
+        }
+        q->wev_n++;
+        q->wev_loc = s->msg == 0x800B ? s : NULL;
+    } else q->wev_loc = NULL;
+    if (q->sent_tail) q->sent_tail->next = s; else q->sent = s;
+    q->sent_tail = s;
     pthread_mutex_unlock(&q->lock);
+    if (drop) sent_free_unwaited(drop);
     __atomic_or_fetch(&q->changed, (uint32_t)QS_SENDMESSAGE_, __ATOMIC_RELEASE);
     tt_thread_wake(t);
     if (__atomic_load_n(&q->xwaiting, __ATOMIC_SEQ_CST)) { uint64_t one = 1; ssize_t k = write(q->xwait_fd1 - 1, &one, sizeof one); (void)k; }   /* it waits for another process */
@@ -891,16 +922,23 @@ static LRESULT send_message_from(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t f
 }
 static LRESULT send_message(HWND h, UINT m, WPARAM wp, LPARAM lp) { return send_message_from(h, m, wp, lp, 0); }
 
+static void wev_run(tt_sent *s);
 static void process_sent(struct tt_msgq *q)
 {
     if (!__atomic_load_n(&q->sent, __ATOMIC_ACQUIRE)) return;   /* fast path: PeekMessage polls this */
     for (;;) {
         pthread_mutex_lock(&q->lock);
         tt_sent *s = q->sent;
-        if (s) q->sent = s->next;
+        if (s) {
+            q->sent = s->next;
+            if (!q->sent) q->sent_tail = NULL;
+            if (q->wev_loc == s) q->wev_loc = NULL;
+            if (s->kind == SENT_WINEVENT) q->wev_n--;
+        }
         pthread_mutex_unlock(&q->lock);
         if (!s) return;
         if (s->kind == SENT_REPLY) { s->cb(s->hwnd, s->msg, s->cb_data, s->result); free(s); continue; }
+        if (s->kind == SENT_WINEVENT) { wev_run(s); sent_free_unwaited(s); continue; }   /* (its window may be gone: EVENT_OBJECT_DESTROY) */
         /* a sender that gave up (timeout): Windows still runs the message. Not one of this process
          * whose parameters point at memory: the sender's buffers may be gone (another process's are
          * copies in s) */
@@ -1372,6 +1410,161 @@ static WINAPI LRESULT tt_CallNextHookEx(HANDLE hh, int c, WPARAM w, LPARAM l)
     pthread_mutex_unlock(&hook_lock);
     return n ? n->fn(c, w, l) : 0;
 }
+/* ------------------------------------------------------------------ WinEvent hooks (SetWinEventHook)
+ * Hooks are kept per process, newest first; unhooked ones stay in the list marked dead (an event being
+ * delivered may hold one). Who gets an event, as on Windows:
+ *   - an out-of-context hook (WINEVENT_OUTOFCONTEXT) of the generating thread: called at once, on it;
+ *   - one of another thread: queued to the hooking thread like a sent message, called when that thread
+ *     retrieves or waits for messages (GetMessage, PeekMessage, SendMessage, MsgWaitForMultipleObjects);
+ *   - an in-context hook (WINEVENT_INCONTEXT): called on the generating thread for events of this process.
+ *     Events of another process reach it out of context (Windows does the same where it cannot load the
+ *     hook's module into the other process, e.g. across 32/64 bits): Titania loads no DLL into others.
+ * Events of other processes come from them (XM_WINEVENT, xwindow.cpp) for hooks without a process filter
+ * of ours; Titania's own windows generate EVENT_OBJECT_CREATE/DESTROY/SHOW/HIDE/NAMECHANGE/LOCATIONCHANGE,
+ * EVENT_SYSTEM_FOREGROUND and EVENT_SYSTEM_MINIMIZESTART/END, programs anything with NotifyWinEvent.
+ * A thread's hooks go with it (Windows removes them when the hooking thread ends). */
+typedef void (WINAPI *WINEVENTPROC_)(HANDLE, DWORD, HWND, LONG, LONG, DWORD, DWORD);
+enum { WINEVENT_SKIPOWNTHREAD_ = 1, WINEVENT_SKIPOWNPROCESS_ = 2, WINEVENT_INCONTEXT_ = 4 };
+/* refs: the list's (until unhooked) and each queued SENT_WINEVENT's / running call's; freed at 0 */
+struct tt_wehook { uint32_t min, max, idproc, idthread, flags; WINEVENTPROC_ fn; tt_thread *owner; DWORD owner_tid; int slot; bool dead; int refs; tt_wehook *next; };
+static tt_wehook *wehooks;
+static int wehooks_live;   /* live hooks of this process (the fast path of an event without any) */
+static pthread_mutex_t wehook_lock = PTHREAD_MUTEX_INITIALIZER;
+static __thread int wev_depth;
+static void wev_call(tt_wehook *k, DWORD ev, HWND h, LONG obj, LONG child, DWORD tid, DWORD time)
+{
+    if (wev_depth >= 32) return;   /* a callback that makes the event again, without end */
+    wev_depth++;
+    k->fn((HANDLE)k, ev, h, obj, child, tid, time);
+    wev_depth--;
+}
+static void wev_unref(tt_wehook *k) { if (!__atomic_sub_fetch(&k->refs, 1, __ATOMIC_ACQ_REL)) free(k); }
+/* a sent message nobody waits for, freed (a WinEvent lets go of its hook) */
+static void sent_free_unwaited(tt_sent *s)
+{
+    if (s->kind == SENT_WINEVENT) wev_unref((tt_wehook *)s->cb_data);
+    free(s);
+}
+static void wev_run(tt_sent *s)
+{
+    tt_wehook *k = (tt_wehook *)s->cb_data;
+    if (!__atomic_load_n(&k->dead, __ATOMIC_ACQUIRE)) wev_call(k, s->msg, s->hwnd, (LONG)s->w, (LONG)s->l, (DWORD)s->arg[0], (DWORD)s->arg[1]);
+}
+static bool wev_queue(tt_wehook *k, DWORD ev, HWND h, LONG obj, LONG child, DWORD tid, DWORD time)
+{
+    tt_sent *s = (tt_sent *)calloc(1, sizeof *s);
+    if (!s) { wev_unref(k); return false; }
+    s->kind = SENT_WINEVENT; s->hwnd = h; s->msg = ev; s->w = (WPARAM)(ULONG_PTR)(ULONG)obj; s->l = (LPARAM)child;
+    s->arg[0] = tid; s->arg[1] = time; s->cb_data = (ULONG_PTR)k;   /* (the caller's reference goes with it) */
+    return queue_sent(k->owner, s);   /* (frees it when the thread is gone) */
+}
+/* the event for this process's hooks. remote: it comes from process `pid` (out of context only, no own-process
+ * or own-thread skipping); me: the generating thread when it is ours and has a TEB (synchronous calls), else NULL */
+static void wev_local(DWORD ev, HWND h, LONG obj, LONG child, DWORD tid, DWORD time, bool remote, uint32_t pid, tt_thread *me)
+{
+    if (!__atomic_load_n(&wehooks_live, __ATOMIC_ACQUIRE)) return;
+    std::vector<tt_wehook *> sync, async;
+    pthread_mutex_lock(&wehook_lock);
+    for (tt_wehook *k = wehooks; k; k = k->next) {
+        if (ev < k->min || ev > k->max) continue;
+        if ((k->idproc && k->idproc != pid) || (k->idthread && k->idthread != tid)) continue;
+        if (!remote && ((k->flags & WINEVENT_SKIPOWNPROCESS_) || ((k->flags & WINEVENT_SKIPOWNTHREAD_) && k->owner_tid == tid))) continue;
+        __atomic_add_fetch(&k->refs, 1, __ATOMIC_RELAXED);
+        if (!remote && me && (k->owner == me || (k->flags & WINEVENT_INCONTEXT_))) sync.push_back(k); else async.push_back(k);
+    }
+    pthread_mutex_unlock(&wehook_lock);
+    for (tt_wehook *k : async) wev_queue(k, ev, h, obj, child, tid, time);
+    for (tt_wehook *k : sync) { if (!__atomic_load_n(&k->dead, __ATOMIC_ACQUIRE)) wev_call(k, ev, h, obj, child, tid, time); wev_unref(k); }
+}
+/* An event of ours. src: the thread it belongs to (a window's, for events the Wayland thread or another
+ * thread generates for it), NULL: the calling thread */
+static void win_event(DWORD ev, HWND h, LONG obj, LONG child, tt_thread *src = NULL)
+{
+    if (!__atomic_load_n(&wehooks_live, __ATOMIC_ACQUIRE) && !tt_wev_any()) return;   /* no hook anywhere: one load or two */
+    tt_thread *me = tt_thread_has_teb() ? tt_current() : NULL;
+    if (!src) src = me;
+    DWORD tid = src ? (DWORD)src->tid : 0, time = msg_time();
+    wev_local(ev, h, obj, child, tid, time, false, (uint32_t)getpid(), me);
+    std::vector<pid_t> pids;
+    tt_wev_targets(ev, tid, &pids);
+    if (pids.empty()) return;
+    tt_xm_hdr q = {};
+    q.op = XM_WINEVENT; q.hwnd = (uint32_t)(uintptr_t)h; q.msg = ev;
+    q.wp = (uint64_t)(int64_t)obj; q.lp = (uint64_t)(int64_t)child; q.arg[0] = tid; q.arg[1] = time;
+    tt_wev_send(pids, q);
+}
+enum { EVENT_SYSTEM_FOREGROUND_ = 0x0003, EVENT_SYSTEM_MINIMIZESTART_ = 0x0016, EVENT_SYSTEM_MINIMIZEEND_ = 0x0017,
+       EVENT_OBJECT_CREATE_ = 0x8000, EVENT_OBJECT_DESTROY_ = 0x8001, EVENT_OBJECT_SHOW_ = 0x8002, EVENT_OBJECT_HIDE_ = 0x8003,
+       EVENT_OBJECT_LOCATIONCHANGE_ = 0x800B, EVENT_OBJECT_NAMECHANGE_ = 0x800C };
+static void window_event(DWORD ev, tt_window *w) { win_event(ev, w->hwnd, 0 /* OBJID_WINDOW */, 0 /* CHILDID_SELF */, w->thread); }
+/* the foreground window changes (GetForegroundWindow): EVENT_SYSTEM_FOREGROUND for a new one */
+static void set_active(tt_window *w)
+{
+    HWND h = w ? w->hwnd : NULL;
+    if (__atomic_exchange_n(&active_hwnd, h, __ATOMIC_ACQ_REL) != h && w) window_event(EVENT_SYSTEM_FOREGROUND_, w);
+}
+static WINAPI HANDLE tt_SetWinEventHook(DWORD min, DWORD max, HMODULE mod, void *fn, DWORD idproc, DWORD idthread, DWORD flags)
+{
+    /* Windows' checks, in its order: an in-context hook needs its module; the range; the procedure */
+    if ((flags & WINEVENT_INCONTEXT_) && !mod) { tt_set_last_error(1428 /* ERROR_HOOK_NEEDS_HMOD */); return NULL; }
+    if (min > max) { tt_set_last_error(1426 /* ERROR_INVALID_HOOK_FILTER */); return NULL; }
+    if (!fn) { tt_set_last_error(1427 /* ERROR_INVALID_FILTER_PROC */); return NULL; }
+    tt_wehook *k = (tt_wehook *)calloc(1, sizeof *k);
+    if (!k) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    k->refs = 1;
+    k->min = min; k->max = max; k->idproc = idproc; k->idthread = idthread; k->flags = flags; k->fn = (WINEVENTPROC_)fn;
+    k->owner = tt_ensure_thread(); k->owner_tid = (DWORD)k->owner->tid;
+    tt_thread_pin(k->owner);   /* (its callbacks are queued to it) */
+    /* other processes' events: only a hook that can hear them is in the session's table */
+    k->slot = idproc != (DWORD)getpid() ? tt_wev_register(min, max, idproc, idthread, flags) : -1;
+    pthread_mutex_lock(&wehook_lock);
+    k->next = wehooks; wehooks = k;
+    __atomic_add_fetch(&wehooks_live, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&wehook_lock);
+    TT_TRACE("SetWinEventHook(%#x-%#x, pid %u, tid %u, flags %#x) -> %p\n", min, max, idproc, idthread, flags, (void *)k);
+    return (HANDLE)k;
+}
+/* unhooked: out of the list (events no longer find it), freed once no queued event or running call holds it */
+static void wehook_kill(tt_wehook **link)   /* wehook_lock held */
+{
+    tt_wehook *k = *link;
+    *link = k->next;
+    __atomic_store_n(&k->dead, true, __ATOMIC_RELEASE);
+    __atomic_sub_fetch(&wehooks_live, 1, __ATOMIC_RELEASE);
+    tt_wev_unregister(k->slot);
+    wev_unref(k);
+}
+static WINAPI BOOL tt_UnhookWinEvent(HANDLE hh)
+{
+    pthread_mutex_lock(&wehook_lock);
+    for (tt_wehook **p = &wehooks; *p; p = &(*p)->next) if (*p == (tt_wehook *)hh) { wehook_kill(p); pthread_mutex_unlock(&wehook_lock); return TRUE; }
+    pthread_mutex_unlock(&wehook_lock);
+    tt_set_last_error(ERROR_INVALID_HANDLE);
+    return FALSE;
+}
+static void wehooks_thread_exit(tt_thread *t)
+{
+    if (!__atomic_load_n(&wehooks_live, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&wehook_lock);
+    for (tt_wehook **p = &wehooks; *p;) if ((*p)->owner == t) wehook_kill(p); else p = &(*p)->next;
+    pthread_mutex_unlock(&wehook_lock);
+}
+static WINAPI void tt_NotifyWinEvent(DWORD ev, HWND h, LONG obj, LONG child) { win_event(ev, h, obj, child); }
+/* is there a hook (of any process) that an event `ev` of this thread would reach */
+static WINAPI BOOL tt_IsWinEventHookInstalled(DWORD ev)
+{
+    DWORD tid = (DWORD)tt_ensure_thread()->tid;
+    if (__atomic_load_n(&wehooks_live, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&wehook_lock);
+        for (tt_wehook *k = wehooks; k; k = k->next)
+            if (ev >= k->min && ev <= k->max && !(k->flags & WINEVENT_SKIPOWNPROCESS_) && (!k->idproc || k->idproc == (DWORD)getpid())
+                && (!k->idthread || k->idthread == tid)) { pthread_mutex_unlock(&wehook_lock); return TRUE; }
+        pthread_mutex_unlock(&wehook_lock);
+    }
+    std::vector<pid_t> pids;
+    tt_wev_targets(ev, tid, &pids, true);   /* (a hooking process that just ended has no hook) */
+    return !pids.empty();
+}
 static WINAPI HWND tt_GetAncestor(HWND h, UINT f);
 /* the styles a window really gets, as Windows corrects them: a top-level window clips its siblings,
  * an overlapped one has a caption; WS_EX_WINDOWEDGE follows the frame (Wine's fix_exstyle, Windows-
@@ -1521,6 +1714,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         embed_sync(w);
     }
     TT_TRACE("CreateWindow %p class=%s style=%#x %dx%d\n", w->hwnd, tt_w2u(cls->name, -1), style, cx, cy);
+    window_event(EVENT_OBJECT_CREATE_, w);   /* after WM_CREATE, before it is shown (Windows' order) */
     if (style & WS_VISIBLE) { w->style &= ~WS_VISIBLE; tt_ShowWindow(w->hwnd, (style & WS_MAXIMIZE) ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL); }
     return w->hwnd;
 }
@@ -1794,6 +1988,10 @@ static BOOL destroy_window(tt_window *w, destroy_how how)
     destroy_children(h);   /* children and owned windows first */
     if (how == DESTROY_CALL && call_hooks(5 /* WH_CBT */, 4 /* HCBT_DESTROYWND */, (WPARAM)h, 0)) { w->destroying = false; return FALSE; }
     w->in_create = false;
+    if (how == DESTROY_CALL) {   /* (a creation that failed was never announced) */
+        if (w->visible) window_event(EVENT_OBJECT_HIDE_, w);
+        window_event(EVENT_OBJECT_DESTROY_, w);
+    }
     if (how != DESTROY_NCCREATE_FAILED) {
         if (w->visible) call_wndproc(w, WM_SHOWWINDOW, FALSE, 0);
         call_wndproc(w, WM_DESTROY, 0, 0);
@@ -1854,7 +2052,7 @@ static WINAPI BOOL tt_ShowWindow(HWND h, int cmd)
         return xcall(h, XC_SHOWWINDOW, (uint64_t)cmd, 0, 0, 0, &r, false) && r;
     }
     if (tt_debug > 1) TT_TRACE("ShowWindow(%p, %d) style %#x ex %#x %ldx%ld\n", h, cmd, w->style, w->exstyle, (long)(w->rect.right - w->rect.left), (long)(w->rect.bottom - w->rect.top));
-    bool was = w->visible;
+    bool was = w->visible, was_min = w->minimized;
     bool show = cmd != SW_HIDE;
     if (show != was) call_wndproc(w, WM_SHOWWINDOW, show, 0);
     if (!show && was) overlay_uncover(w);
@@ -1864,6 +2062,8 @@ static WINAPI BOOL tt_ShowWindow(HWND h, int cmd)
         if (cmd == SW_SHOWMAXIMIZED) { w->maximized = true; tt_wl_set_maximized(w->wl, true); }
         else { w->minimized = true; tt_wl_set_minimized(w->wl); }
     } else if (cmd == SW_RESTORE) { w->minimized = false; if (w->maximized) { w->maximized = false; tt_wl_set_maximized(w->wl, false); } }
+    if (show != was) window_event(show ? EVENT_OBJECT_SHOW_ : EVENT_OBJECT_HIDE_, w);
+    if (w->minimized != was_min) window_event(w->minimized ? EVENT_SYSTEM_MINIMIZESTART_ : EVENT_SYSTEM_MINIMIZEEND_, w);
     if (w->wl) {
         if (show) { sync_backend(w); tt_wlhints_before_show(w); }
         tt_wl_show(w->wl, show);
@@ -1874,7 +2074,7 @@ static WINAPI BOOL tt_ShowWindow(HWND h, int cmd)
     if (show && !was && !(tt_is_child(w)) && activate) {
         HWND prev = active_hwnd;
         if (focus_hwnd && !tt_window_get(focus_hwnd)) tt_xembed_take_focus(focus_hwnd);   /* an embedded child of another process had it */
-        active_hwnd = h; focus_hwnd = h;
+        set_active(w); focus_hwnd = h;
         if (!w->wl) tt_wnf_foreground(true);   /* no compositor to decide (with one, its keyboard focus does: tt_user_on_focus) */
         call_wndproc(w, WM_ACTIVATEAPP, TRUE, 0);
         call_wndproc(w, WM_NCACTIVATE, TRUE, 0);
@@ -2234,6 +2434,7 @@ static void set_title(tt_window *w, const WCHAR *t)
     WCHAR *c = ((WCHAR*)malloc((n + 1) * 2)); if (t) memcpy(c, t, n * 2); c[n] = 0;
     free(w->title); w->title = c;
     if (w->wl) { char *u = tt_w2u(c, -1); tt_wl_set_title(w->wl, u); free(u); }
+    window_event(EVENT_OBJECT_NAMECHANGE_, w);
 }
 /* SetWindowText sends WM_SETTEXT, as on Windows: controls repaint and subclasses see the change.
  * SendMessageA/W's translation puts the string in the procedure's kind. */
@@ -2416,6 +2617,7 @@ static WINAPI BOOL tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int
     if (flags & SWP_SHOWWINDOW) tt_ShowWindow(h, (flags & SWP_NOACTIVATE) ? 8 /* SW_SHOWNA */ : SW_SHOWNORMAL);
     else if (flags & SWP_HIDEWINDOW) tt_ShowWindow(h, SW_HIDE);
     if (changed) { if (w->visible) sync_backend(w); send_size_move(w); }
+    if (memcmp(&old, &w->rect, sizeof old)) window_event(EVENT_OBJECT_LOCATIONCHANGE_, w);
     bool moved = old.left != w->rect.left || old.top != w->rect.top;
     if (changed && (tt_is_child(w)) && w->visible && !(flags & SWP_NOREDRAW)) {
         redraw_parent_area(w, old);                                    /* its old place */
@@ -2452,14 +2654,19 @@ static WINAPI BOOL tt_SetForegroundWindow(HWND h)
 {
     tt_window *w = tt_window_get(h);
     if (!w) return FALSE;
-    active_hwnd = h;
+    set_active(w);
     tt_wl_activate(w->wl);
     if (!w->wl) tt_wnf_foreground(true);   /* no compositor to decide: the process is the foreground one */
     return TRUE;
 }
 static WINAPI HWND tt_GetForegroundWindow(void) { return active_hwnd; }
 static WINAPI HWND tt_GetActiveWindow(void) { return active_hwnd; }
-static WINAPI HWND tt_SetActiveWindow(HWND h) { HWND o = active_hwnd; active_hwnd = h; return o; }
+static WINAPI HWND tt_SetActiveWindow(HWND h)
+{
+    HWND o = active_hwnd;
+    if (tt_window *w = tt_window_get(h)) set_active(w); else active_hwnd = h;
+    return o;
+}
 static WINAPI HWND tt_GetFocus(void) { return focus_hwnd; }
 static HWND embed_root(tt_window *w);
 static WINAPI HWND tt_SetFocus(HWND h)
@@ -3271,6 +3478,11 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
 {
     HWND h = (HWND)(uintptr_t)q->hwnd;
     if (q->op == XM_LIST) { if (n) { r->status = ERROR_INVALID_PARAMETER; return; } r->arg[0] = prefix_key(); xm_list(h, q->flags, out); return; }
+    if (q->op == XM_WINEVENT) {   /* an event of the peer's (its window, or anything NotifyWinEvent named) for our hooks */
+        if (n || peer <= 0) { r->status = ERROR_INVALID_PARAMETER; return; }
+        wev_local(q->msg, h, (LONG)(int32_t)q->wp, (LONG)(int32_t)q->lp, (DWORD)q->arg[0], (DWORD)q->arg[1], true, (uint32_t)peer, NULL);
+        return;
+    }
     tt_window *w = tt_window_get(h);
     if (!w || w->destroyed) { r->status = ERROR_INVALID_WINDOW_HANDLE; return; }
     switch (q->op) {
@@ -4682,6 +4894,7 @@ static void handle_internal(MSG *m)
         w->rect.bottom = w->rect.top + ch + ins.top + ins.bottom;
         update_client(w, true);
         send_size_move(w);
+        window_event(EVENT_OBJECT_LOCATIONCHANGE_, w);
         w->needs_ncpaint = true;
         mark_needs_paint(w);
     }
@@ -4803,7 +5016,7 @@ void tt_user_on_focus(tt_window *w, bool focused)
          * compositor activated the window, or it had it when the window was deactivated) */
         tt_window *f = tt_window_get(focus_hwnd);
         HWND keep = f && is_descendant(f, w->hwnd) ? f->hwnd : w->hwnd;
-        active_hwnd = w->hwnd; focus_hwnd = keep;
+        set_active(w); focus_hwnd = keep;
         tt_wnf_foreground(true);   /* the session's foreground process (wnf.cpp: GameInput's focus policy) */
         /* a child of another process embedded under it had the focus when it was deactivated: it gets it back */
         HWND back = tt_xembed_activate(w->hwnd, true);
@@ -6022,7 +6235,7 @@ static void free_queue(struct tt_msgq *q)
         tt_sent *n = x->next;
         int z = 0;
         tt_thread *snd = x->sender;   /* (read first: once it says 4, the waiter may free x) */
-        if (x->kind != SENT_WAIT) free(x);
+        if (x->kind != SENT_WAIT) sent_free_unwaited(x);
         /* a waiting one: its sender (or another process's connection thread) frees it once it sees 4; one it
          * abandoned already (2: a timeout) is ours (bug: neither side freed it, with its marshaled data) */
         else if (!__atomic_compare_exchange_n(&x->done, &z, 4, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) free(x);
@@ -6052,6 +6265,7 @@ void tt_user_thread_exit(tt_thread *t)
 {
     free(rib_buf); rib_buf = nullptr; rib_cap = 0;
     tt_xm_thread_exit();   /* its connections to other processes */
+    wehooks_thread_exit(t);   /* its WinEvent hooks */
     reap_retired();
     for (;;) {
         struct tt_msgq *q = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);
@@ -7347,8 +7561,6 @@ bool tt_msgbox_auto(void)
     return v >= 0 ? v == 1 : !tt_wl_available();
 }
 static WINAPI BOOL tt_MessageBeep(UINT t) { (void)t; return TRUE; }
-static WINAPI HANDLE tt_SetWinEventHook(DWORD a, DWORD b, HMODULE m, void *f, DWORD p, DWORD t, DWORD fl) { (void)a; (void)b; (void)m; (void)f; (void)p; (void)t; (void)fl; return (HANDLE)(uintptr_t)0x4B01; }
-static WINAPI BOOL tt_UnhookWinEvent(HANDLE h) { (void)h; return TRUE; }
 /* the session's user atom table (atom.cpp): the same value in every process, shared with
  * RegisterClipboardFormat, separate from the global atom table */
 static WINAPI UINT tt_RegisterWindowMessageW(LPCWSTR n)
@@ -7844,7 +8056,7 @@ static void mouse_activate(tt_window *top)
     if (!top || active_hwnd == top->hwnd) return;
     HWND prev = active_hwnd;
     tt_window *pw = tt_window_get(prev);
-    active_hwnd = top->hwnd;
+    set_active(top);
     if (pw && pw->thread == top->thread) { send_message(prev, WM_NCACTIVATE, FALSE, 0); send_message(prev, WM_ACTIVATE, 0 /* WA_INACTIVE */, (LPARAM)top->hwnd); }
     send_message(top->hwnd, WM_NCACTIVATE, TRUE, 0);
     send_message(top->hwnd, WM_ACTIVATE, 2 /* WA_CLICKACTIVE */, (LPARAM)prev);
@@ -8005,7 +8217,7 @@ TT_EXPORTS("user32", user32,
     TT_X(LogicalToPhysicalPoint), TT_X(PhysicalToLogicalPoint),
     TT_X(GetSystemMetrics), TT_X(GetSystemMetricsForDpi), TT_X(SystemParametersInfoW), TT_X(SystemParametersInfoA), TT_X(SystemParametersInfoForDpi),
     TT_X(MessageBeep), TT_X(RegisterHotKey), TT_X(UnregisterHotKey),
-    TT_X(SetWindowsHookExW), TT_X(SetWindowsHookExA), TT_X(UnhookWindowsHookEx), TT_X(CallNextHookEx), TT_X(SetWinEventHook), TT_X(UnhookWinEvent),
+    TT_X(SetWindowsHookExW), TT_X(SetWindowsHookExA), TT_X(UnhookWindowsHookEx), TT_X(CallNextHookEx), TT_X(SetWinEventHook), TT_X(UnhookWinEvent), TT_X(NotifyWinEvent), TT_X(IsWinEventHookInstalled),
     TT_X(RegisterWindowMessageW), TT_X(RegisterWindowMessageA),
    
     TT_X(RegisterPowerSettingNotification), TT_X(UnregisterPowerSettingNotification), TT_X(RegisterTouchWindow),

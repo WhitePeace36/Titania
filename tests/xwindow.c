@@ -1213,6 +1213,132 @@ static void test_embed(int pixels)
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(ready); CloseHandle(go); CloseHandle(cap);
     DestroyWindow(t); DestroyWindow(t2);
 }
+
+/* ------------------------------------------------------------------ WinEvent hooks across processes
+ * The child hooks the parent's events (idProcess = the parent) and, with WINEVENT_SKIPOWNPROCESS, everybody's;
+ * the parent asks it (WM_USER + 1, wParam = a window of the parent's) which events of that window it heard,
+ * as bits: 1 create, 2 show, 4 namechange, 8 locationchange, 16 minimizestart, 32 minimizeend, 64 foreground,
+ * 128 hide, 256 destroy; 512: one came on another thread than the hooking one, 1024: one with another
+ * idEventThread than lParam, 2048: an event of the child's own window reached a hook */
+static DWORD wevc_tid; static HWND wevc_own;
+static struct { HWND h; DWORD bits; } wevc_seen[32];
+static int wevc_n;
+static LONG wevc_skip_calls, wevc_skip_parent;
+static DWORD wevc_parent_tid;
+static DWORD wev_bit(DWORD ev)
+{
+    switch (ev) {
+    case EVENT_OBJECT_CREATE: return 1; case EVENT_OBJECT_SHOW: return 2; case EVENT_OBJECT_NAMECHANGE: return 4;
+    case EVENT_OBJECT_LOCATIONCHANGE: return 8; case EVENT_SYSTEM_MINIMIZESTART: return 16; case EVENT_SYSTEM_MINIMIZEEND: return 32;
+    case EVENT_SYSTEM_FOREGROUND: return 64; case EVENT_OBJECT_HIDE: return 128; case EVENT_OBJECT_DESTROY: return 256;
+    }
+    return 0;
+}
+static void CALLBACK wevc_proc(HWINEVENTHOOK hk, DWORD ev, HWND h, LONG obj, LONG child, DWORD tid, DWORD time)
+{
+    (void)hk; (void)obj; (void)child; (void)time;
+    DWORD extra = (GetCurrentThreadId() != wevc_tid ? 512 : 0) | (wevc_own && h == wevc_own ? 2048 : 0);
+    int i = 0;
+    while (i < wevc_n && wevc_seen[i].h != h) i++;
+    if (i == wevc_n) { if (wevc_n == 32) return; wevc_seen[wevc_n].h = h; wevc_seen[wevc_n++].bits = 0; }
+    wevc_seen[i].bits |= wev_bit(ev) | extra;
+    if (wevc_parent_tid && tid != wevc_parent_tid) wevc_seen[i].bits |= 1024;
+}
+static void CALLBACK wevc_skip_proc(HWINEVENTHOOK hk, DWORD ev, HWND h, LONG obj, LONG child, DWORD tid, DWORD time)
+{
+    (void)hk; (void)ev; (void)obj; (void)child; (void)time;
+    if (wevc_own && h == wevc_own) wevc_skip_calls += 1000;   /* its own process's: never */
+    else wevc_skip_parent++;
+}
+static LRESULT CALLBACK wevc_wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_USER + 1) {
+        wevc_parent_tid = (DWORD)lp;
+        for (int i = 0; i < wevc_n; i++) if (wevc_seen[i].h == (HWND)wp) return wevc_seen[i].bits;
+        return 0;
+    }
+    if (m == WM_USER + 2) return wevc_skip_calls ? -1 : wevc_skip_parent;
+    return DefWindowProcW(h, m, wp, lp);
+}
+static int wev_child(DWORD parent)
+{
+    wevc_tid = GetCurrentThreadId();
+    HWINEVENTHOOK a = SetWinEventHook(EVENT_MIN, EVENT_MAX, NULL, wevc_proc, parent, 0, WINEVENT_OUTOFCONTEXT);
+    HWINEVENTHOOK b = SetWinEventHook(EVENT_MIN, EVENT_MAX, NULL, wevc_skip_proc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    if (!a || !b) return 3;
+    WNDCLASSW wc = { 0, wevc_wndproc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"WevChild" };
+    RegisterClassW(&wc);
+    wevc_own = CreateWindowW(L"WevChild", L"wevchild", WS_OVERLAPPEDWINDOW, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
+    ShowWindow(wevc_own, SW_SHOWNOACTIVATE); SetWindowTextW(wevc_own, L"own");   /* events no hook of ours hears */
+    MSG m;
+    while (GetMessageW(&m, NULL, 0, 0) > 0) DispatchMessageW(&m);
+    return 0;
+}
+static DWORD wev_ask(HWND kid, HWND about, DWORD want)   /* the child's bits for `about` once `want` are all there (5 s) */
+{
+    DWORD_PTR r = 0;
+    for (int i = 0; i < 250; i++) {
+        if (!SendMessageTimeoutW(kid, WM_USER + 1, (WPARAM)about, GetCurrentThreadId(), SMTO_NORMAL, 5000, &r)) return 0x80000000;
+        if (((DWORD)r & want) == want) break;
+        pump_for(20);
+    }
+    return (DWORD)r;
+}
+static double setwindowpos_us(HWND w)   /* the mean time of a move (2000 of them) */
+{
+    LARGE_INTEGER f, a, b;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&a);
+    for (int i = 0; i < 2000; i++) SetWindowPos(w, NULL, i & 1 ? 10 : 20, 10, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    QueryPerformanceCounter(&b);
+    return (double)(b.QuadPart - a.QuadPart) * 1e6 / (double)f.QuadPart / 2000;
+}
+static void test_winevents_xproc(void)
+{
+    char args[64];
+    snprintf(args, sizeof args, "wevchild %lu", GetCurrentProcessId());
+    PROCESS_INFORMATION pi = spawn(args);
+    CHECK(pi.hProcess != NULL);
+    HWND kid = wait_window(L"WevChild");
+    CHECK(kid != NULL);
+    if (!kid) { if (pi.hProcess) TerminateProcess(pi.hProcess, 1); return; }
+    CHECK(IsWinEventHookInstalled(EVENT_OBJECT_CREATE));   /* the child's hook hears this process */
+    WNDCLASSW wc = { 0, DefWindowProcW, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"WevParent" };
+    RegisterClassW(&wc);
+    DWORD t0 = GetTickCount();
+    HWND w = CreateWindowW(L"WevParent", L"wev", WS_OVERLAPPEDWINDOW, 10, 20, 100, 100, NULL, NULL, NULL, NULL);
+    ShowWindow(w, SW_SHOW);
+    SetWindowTextW(w, L"renamed");
+    SetWindowPos(w, NULL, 30, 40, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    ShowWindow(w, SW_MINIMIZE);
+    ShowWindow(w, SW_RESTORE);
+    SetForegroundWindow(w);
+    ShowWindow(w, SW_HIDE);
+    DestroyWindow(w);
+    DWORD spent = GetTickCount() - t0;
+    CHECK(spent < 1000);   /* the generating thread does not wait for the hooking process */
+    DWORD bits = wev_ask(kid, w, 511);
+    if (bits != 511) printf("wev bits %#lx (want 0x1ff)\n", bits);
+    CHECK(bits == 511);   /* every event, on the hooking thread, with this thread as idEventThread */
+    DWORD_PTR r = 0;
+    CHECK(SendMessageTimeoutW(kid, WM_USER + 2, 0, 0, SMTO_NORMAL, 5000, &r) && (LONG_PTR)r > 0);   /* SKIPOWNPROCESS: ours yes, its own no */
+    /* what a moving window costs with a hook in another process (each move a LOCATIONCHANGE to it) */
+    HWND mv = CreateWindowW(L"WevParent", L"mv", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+    double with_hook = setwindowpos_us(mv);
+    /* the child goes without unhooking: its hooks go with it, and this process's events stay quick */
+    TerminateProcess(pi.hProcess, 0);
+    WaitForSingleObject(pi.hProcess, 5000);
+    CHECK(!IsWinEventHookInstalled(EVENT_OBJECT_CREATE));
+    double without = setwindowpos_us(mv);
+    printf("SetWindowPos (a move): %.2f us with a hook in another process, %.2f us without\n", with_hook, without);
+    CHECK(with_hook < 200 && without < 100);
+    DestroyWindow(mv);
+    t0 = GetTickCount();
+    for (int i = 0; i < 20; i++) { HWND x = CreateWindowW(L"WevParent", L"x", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 10, 10, NULL, NULL, NULL, NULL); DestroyWindow(x); }
+    CHECK(GetTickCount() - t0 < 2000);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) return child(argc, argv);
@@ -1221,6 +1347,7 @@ int main(int argc, char **argv)
     if (argc > 2 && !strcmp(argv[1], "bench")) return msg_bench(parse_hwnd(argv[2]));
     if (argc > 2 && !strcmp(argv[1], "sleeper")) return sleeper(argv[2]);
     if (argc > 2 && !strcmp(argv[1], "embedkid")) return embed_kid(argc, argv);
+    if (argc > 2 && !strcmp(argv[1], "wevchild")) return wev_child(strtoul(argv[2], NULL, 0));
     if (argc > 1 && !strcmp(argv[1], "embed")) {   /* on a compositor: the pixels too */
         test_embed(1);
         if (fails) { printf("%d failures\n", fails); return 1; }
@@ -1257,6 +1384,7 @@ int main(int argc, char **argv)
     CHECK(rc == 0);
     if (rc) printf("gone: exit code %d\n", rc);
 
+    test_winevents_xproc();
     test_local_deadlock();
     test_review_local();
     test_messages();

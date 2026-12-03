@@ -263,6 +263,8 @@ enum {
     XM_QUERY = 4,    /* hwnd's class name and stored text: payload "class\0text\0" (UTF-16) */
     XM_LIST = 5,     /* the children of hwnd (0: our top-level windows; flags XMQ_*): entries, see user32.cpp */
     XM_CALL = 6,     /* msg = XC_*: an operation on hwnd run on the window's thread (SetParent, SetWindowPos, ...) */
+    XM_WINEVENT = 7, /* an event of the sender's for our WinEvent hooks: msg = event, hwnd, wp = idObject, lp = idChild,
+                        arg[0] = the sender's thread, arg[1] = the time (GetTickCount); replied at once */
 };
 enum { XC_SETPARENT = 1, XC_SETWINDOWPOS = 2, XC_SHOWWINDOW = 3, XC_DESTROY = 4, XC_ENABLE = 5, XC_SETLONG = 6,
        XC_CHILD_ADD = 7, XC_CHILD_REMOVE = 8,
@@ -297,5 +299,13 @@ void tt_xm_unreachable(pid_t pid);          /* pid did not answer: skipped for a
 int  tt_xm_live_connections(void);
 /* one packet; payload into *out. false: EOF or error */
 bool tt_xm_read(int fd, tt_xm_hdr *h, std::vector<uint8_t> *out);
+/* WinEvent hooks of the session (xwindow.cpp): a hook of ours in the shared table (its slot, -1: none: it
+ * hears this process only), gone again; the other processes whose hooks want event ev of our thread tid;
+ * the event sent to them by a native thread of ours (never waited for) */
+int  tt_wev_register(uint32_t min, uint32_t max, uint32_t idproc, uint32_t idthread, uint32_t flags);
+void tt_wev_unregister(int slot);
+void tt_wev_targets(uint32_t ev, uint32_t tid, std::vector<pid_t> *out, bool exact = false);   /* exact: liveness asked now, not cached */
+bool tt_wev_any();   /* a hook of another process in the session (one load once the page is mapped) */
+void tt_wev_send(const std::vector<pid_t> &pids, const tt_xm_hdr &h);
 /* user32.cpp, on the connection's native thread: one request; fills the reply */
 void tt_user_xm_serve(const tt_xm_hdr *req, const uint8_t *data, size_t n, tt_xm_hdr *rep, std::vector<uint8_t> *out, int sock, pid_t peer);

@@ -1601,3 +1601,212 @@ int64_t tt_xembed_test(HWND top, int x, int y, uint64_t out[4])
     tt_wl_unlock();
     return px;
 }
+
+/* ------------------------------------------------------------------ WinEvent hooks of the session
+ * SetWinEventHook without a process filter of ours hears the events of every process of the session, as on
+ * Windows. Each hook of a process is a slot in one shared page (/dev/shm/titania-<uid>-winevent, per pid
+ * namespace as the HWND table): owner pid and start tag, the event range and the filters. A process that
+ * generates an event looks for slots of other live processes that want it and hands the event to a native
+ * thread of its own ("tt-wevent"), which tells each such process (XM_WINEVENT on its message connection,
+ * answered at once); that process queues the callbacks to the hooking threads (user32.cpp). The generating
+ * thread never waits for another process. Slot 0 counts the slots in use, so a session without hooks costs an
+ * event one load. Slots of processes that ended without unhooking are freed by the next process that finds
+ * them; a slot's liveness is checked at most once a second per process. 127 hooks in the session at once;
+ * beyond that a hook hears its own process only (logged). The sender's queue coalesces LOCATIONCHANGE per
+ * window and process; when it is full, pending LOCATIONCHANGEs go first, then the oldest (logged once). */
+namespace {
+struct wev_slot { uint64_t word; uint32_t tag, min, max, idproc, idthread, flags; };   /* word: pid | PENDING; 0 free */
+static_assert(sizeof(wev_slot) == 32, "one layout for 32- and 64-bit processes");
+enum { WEV_SLOTS = 4096 / sizeof(wev_slot) };   /* slot 0: header (word: the number of slots in use) */
+wev_slot *wev_page;
+int wev_state;   /* 0 not tried, 1 mapped, -1 unavailable */
+pthread_mutex_t wev_lock = PTHREAD_MUTEX_INITIALIZER;
+uint32_t wev_tag;
+bool wev_ready()
+{
+    int s = __atomic_load_n(&wev_state, __ATOMIC_ACQUIRE);
+    if (s) return s > 0;
+    tt::ScopedLock l(wev_lock);
+    if (wev_state) return wev_state > 0;
+    char name[96];
+    void *p = MAP_FAILED;
+    if (tt_session_shm_name(name, sizeof name, "winevent2", NULL)) {   /* (2: slot 0 is a count) */
+        int fd = tt_session_shm_open(name);
+        struct stat st;
+        if (fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid() && !(st.st_mode & 077) &&
+            (st.st_size >= 4096 || !ftruncate(fd, 4096)))
+            p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);   /* (fd stays open: its flock says the page is in use) */
+        else if (fd >= 0) close(fd);
+    }
+    if (p == MAP_FAILED) { __atomic_store_n(&wev_state, -1, __ATOMIC_RELEASE); return false; }
+    wev_page = (wev_slot *)p;
+    __atomic_store_n(&wev_state, 1, __ATOMIC_RELEASE);
+    return true;
+}
+uint32_t wev_own_tag()   /* this process's start tag (read once, when a hook is first registered or checked) */
+{
+    uint32_t t = __atomic_load_n(&wev_tag, __ATOMIC_ACQUIRE);
+    if (!t) { t = tt_proc_tag(tt_proc_start(getpid())); __atomic_store_n(&wev_tag, t, __ATOMIC_RELEASE); }
+    return t;
+}
+bool wev_alive(uint64_t w, uint32_t tag)
+{
+    uint32_t pid = (uint32_t)w;
+    if (w & PENDING) return tt_pid_alive((pid_t)pid);
+    if (pid == (uint32_t)getpid()) return tag == wev_own_tag();
+    return tt_proc_alive_tag((pid_t)pid, tag);
+}
+/* the slot's owner is alive: asked of the system at most once a second per slot and owner */
+struct wev_seen { uint64_t word; uint32_t tag; uint64_t until; } wev_seen_[WEV_SLOTS];
+pthread_mutex_t wev_seen_lock = PTHREAD_MUTEX_INITIALIZER;
+bool wev_alive_cached(int i, uint64_t w, uint32_t tag)
+{
+    uint64_t now = xm_now_ms();
+    {
+        tt::ScopedLock l(wev_seen_lock);
+        if (wev_seen_[i].word == w && wev_seen_[i].tag == tag && now < wev_seen_[i].until) return true;
+    }
+    if (!wev_alive(w, tag)) return false;
+    tt::ScopedLock l(wev_seen_lock);
+    wev_seen_[i] = { w, tag, now + 1000 };
+    return true;
+}
+void wev_count(int d) { __atomic_add_fetch(&wev_page[0].word, (uint64_t)(int64_t)d, __ATOMIC_ACQ_REL); }
+/* a dead owner's slot freed (whoever wins the race counts it) */
+void wev_reclaim(wev_slot &s, uint64_t w) { if (__atomic_compare_exchange_n(&s.word, &w, 0ull, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) wev_count(-1); }
+}
+bool tt_wev_any()
+{
+    if (!wev_ready()) return false;
+    return (int64_t)__atomic_load_n(&wev_page[0].word, __ATOMIC_ACQUIRE) > 0;
+}
+int tt_wev_register(uint32_t min, uint32_t max, uint32_t idproc, uint32_t idthread, uint32_t flags)
+{
+    if (!wev_ready()) return -1;
+    uint64_t me = (uint32_t)getpid();
+    for (int i = 1; i < (int)WEV_SLOTS; i++) {
+        wev_slot &s = wev_page[i];
+        uint64_t w = __atomic_load_n(&s.word, __ATOMIC_ACQUIRE);
+        if (w && wev_alive(w, __atomic_load_n(&s.tag, __ATOMIC_ACQUIRE))) continue;
+        if (!__atomic_compare_exchange_n(&s.word, &w, me | PENDING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { i--; continue; }
+        if (!w) wev_count(1);   /* (a dead owner's slot taken over was counted already) */
+        __atomic_store_n(&s.tag, wev_own_tag(), __ATOMIC_RELEASE);
+        __atomic_store_n(&s.min, min, __ATOMIC_RELAXED); __atomic_store_n(&s.max, max, __ATOMIC_RELAXED);
+        __atomic_store_n(&s.idproc, idproc, __ATOMIC_RELAXED); __atomic_store_n(&s.idthread, idthread, __ATOMIC_RELAXED);
+        __atomic_store_n(&s.flags, flags, __ATOMIC_RELAXED);
+        __atomic_store_n(&s.word, me, __ATOMIC_RELEASE);
+        return i;
+    }
+    tt_log("SetWinEventHook: the session's table of hooks is full; this hook hears its own process only\n");
+    return -1;
+}
+void tt_wev_unregister(int slot)
+{
+    if (slot <= 0 || slot >= (int)WEV_SLOTS || !wev_ready()) return;
+    uint64_t w = (uint32_t)getpid();
+    if (__atomic_load_n(&wev_page[slot].tag, __ATOMIC_ACQUIRE) != wev_own_tag()) return;
+    wev_reclaim(wev_page[slot], w);
+}
+/* the other live processes with a hook that wants event ev of thread tid of ours (out: their pids, no repeats) */
+void tt_wev_targets(uint32_t ev, uint32_t tid, std::vector<pid_t> *out, bool exact)
+{
+    if (!tt_wev_any()) return;
+    uint32_t me = (uint32_t)getpid();
+    for (int i = 1; i < (int)WEV_SLOTS; i++) {
+        wev_slot &s = wev_page[i];
+        uint64_t w = __atomic_load_n(&s.word, __ATOMIC_ACQUIRE);
+        uint32_t pid = (uint32_t)w;
+        if (!pid || pid == me || (w & PENDING)) continue;
+        if (ev < __atomic_load_n(&s.min, __ATOMIC_RELAXED) || ev > __atomic_load_n(&s.max, __ATOMIC_RELAXED)) continue;
+        uint32_t ip = __atomic_load_n(&s.idproc, __ATOMIC_RELAXED), it = __atomic_load_n(&s.idthread, __ATOMIC_RELAXED);
+        if ((ip && ip != me) || (it && it != tid)) continue;
+        bool seen = false;
+        for (pid_t p : *out) seen |= (uint32_t)p == pid;
+        if (seen) continue;
+        uint32_t tag = __atomic_load_n(&s.tag, __ATOMIC_ACQUIRE);
+        if (!(exact ? wev_alive(w, tag) : wev_alive_cached(i, w, tag))) { wev_reclaim(s, w); continue; }   /* ended without unhooking */
+        out->push_back((pid_t)pid);
+    }
+}
+namespace {
+struct wev_item { pid_t pid; tt_xm_hdr h; };
+std::deque<wev_item> *wev_queue;
+pthread_mutex_t wev_qlock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t wev_qcond = PTHREAD_COND_INITIALIZER;
+bool wev_thread_up;
+struct wev_skip { pid_t pid; uint64_t until; } wev_skips[8];
+/* one event to one process: false when it did not take it (the connection goes) */
+bool wev_deliver(const wev_item &it)
+{
+    int err, fd = tt_xm_acquire(it.pid, false, &err);
+    if (fd < 0) return false;
+    bool ok = tt_xm_write(fd, &it.h, NULL, 0);
+    if (ok) {
+        pollfd p = { fd, POLLIN, 0 };
+        int r;
+        do r = poll(&p, 1, 1000); while (r < 0 && errno == EINTR);
+        tt_xm_hdr rep; std::vector<uint8_t> out;
+        ok = r > 0 && tt_xm_read(fd, &rep, &out) && rep.op == XM_WINEVENT;
+    }
+    tt_xm_release(fd, ok);
+    return ok;
+}
+void *wev_thread(void *)
+{
+    pthread_setname_np(pthread_self(), "tt-wevent");
+    for (;;) {
+        pthread_mutex_lock(&wev_qlock);
+        while (wev_queue->empty()) pthread_cond_wait(&wev_qcond, &wev_qlock);
+        wev_item it = wev_queue->front(); wev_queue->pop_front();
+        pthread_mutex_unlock(&wev_qlock);
+        uint64_t now = xm_now_ms();
+        bool skip = false;
+        for (wev_skip &s : wev_skips) skip |= s.pid == it.pid && s.until > now;
+        if (skip) continue;
+        /* a process that does not answer (stopped, hung) is skipped for a few seconds: the events of the others
+         * do not wait behind it */
+        if (!wev_deliver(it) && tt_proc_start(it.pid)) {
+            wev_skip *slot = &wev_skips[0];
+            for (wev_skip &s : wev_skips) if (s.pid == it.pid || s.until < slot->until) slot = &s;
+            *slot = { it.pid, now + 3000 };
+        }
+    }
+    return NULL;
+}
+}
+void tt_wev_send(const std::vector<pid_t> &pids, const tt_xm_hdr &h)
+{
+    tt::ScopedLock l(wev_qlock);
+    if (!wev_queue) wev_queue = new std::deque<wev_item>;
+    if (!wev_thread_up) {
+        pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
+        pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 256 << 10);
+        wev_thread_up = pthread_create(&t, &at, wev_thread, NULL) == 0;
+        pthread_attr_destroy(&at);
+        if (!wev_thread_up) return;
+    }
+    /* a moving window's LOCATIONCHANGEs to one process: the newest replaces one still waiting (a resize makes
+     * hundreds); a process that stopped reading cannot make this one hold events without end */
+    for (pid_t p : pids) {
+        if (h.msg == 0x800B /* EVENT_OBJECT_LOCATIONCHANGE */) {
+            bool merged = false;
+            size_t n = wev_queue->size();
+            for (size_t i = n; i-- > 0 && n - i <= 64;) {
+                wev_item &q = (*wev_queue)[i];
+                if (q.pid != p) continue;
+                if (q.h.msg == h.msg && q.h.hwnd == h.hwnd && q.h.wp == h.wp && q.h.lp == h.lp) { q.h = h; merged = true; }
+                break;   /* (only the process's last one: the events keep their order) */
+            }
+            if (merged) continue;
+        }
+        if (wev_queue->size() >= 4096) {
+            static bool told;
+            if (!told) { told = true; tt_log("WinEvent: a hooking process does not keep up; events to it are dropped\n"); }
+            size_t i = 0;
+            while (i < wev_queue->size() && (*wev_queue)[i].h.msg != 0x800B) i++;
+            wev_queue->erase(wev_queue->begin() + (long)(i < wev_queue->size() ? i : 0));
+        }
+        wev_queue->push_back({ p, h });
+    }
+    pthread_cond_signal(&wev_qcond);
+}

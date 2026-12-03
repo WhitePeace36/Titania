@@ -653,6 +653,216 @@ static void test_stolen_slot(void)
     CHECK(DestroyWindow(a) && DestroyWindow(b) && !IsWindow(a) && !IsWindow(b));
 }
 
+
+/* ------------------------------------------------------------------ WinEvent hooks (SetWinEventHook)
+ * What Windows does (Wine's msg.c test_set_hook / test_winevents record it): an out-of-context hook of the
+ * generating thread is called at once; one of another thread is called when that thread retrieves messages,
+ * with idEventThread the generating thread; in-context hooks run on the generating thread. */
+#define WEV_MAX 64
+static struct wev_rec { HWINEVENTHOOK hook; DWORD ev; HWND hwnd; LONG obj, child; DWORD tid, time, on; } wev[WEV_MAX];
+static volatile LONG nwev;
+static void CALLBACK wev_proc(HWINEVENTHOOK hk, DWORD ev, HWND h, LONG obj, LONG child, DWORD tid, DWORD time)
+{
+    LONG i = InterlockedIncrement(&nwev) - 1;
+    if (i < WEV_MAX) { wev[i].hook = hk; wev[i].ev = ev; wev[i].hwnd = h; wev[i].obj = obj; wev[i].child = child; wev[i].tid = tid; wev[i].time = time; wev[i].on = GetCurrentThreadId(); }
+}
+static int wev_find(DWORD ev, HWND h)   /* index of the first such event, -1: none */
+{
+    for (LONG i = 0; i < nwev && i < WEV_MAX; i++) if (wev[i].ev == ev && wev[i].hwnd == h) return (int)i;
+    return -1;
+}
+static DWORD wev_main_tid;
+static HANDLE wev_go, wev_done;
+static DWORD WINAPI wev_notifier(void *p)   /* NotifyWinEvent from another thread on request */
+{
+    (void)p;
+    for (;;) {
+        if (WaitForSingleObject(wev_go, 5000) != WAIT_OBJECT_0) return 1;
+        LONG code = (LONG)(LONG_PTR)GetPropW(g_hwnd, L"wev");
+        if (code < 0) { SetEvent(wev_done); return 0; }
+        NotifyWinEvent(EVENT_OBJECT_VALUECHANGE, g_hwnd, OBJID_CLIENT, code);
+        SetEvent(wev_done);
+    }
+}
+static void wev_remote(LONG code) { SetPropW(g_hwnd, L"wev", (HANDLE)(LONG_PTR)code); SetEvent(wev_go); WaitForSingleObject(wev_done, 5000); }
+static HWINEVENTHOOK hook_thread_hook; static HANDLE hook_thread_ready, hook_thread_quit;
+static DWORD WINAPI hook_thread(void *p)   /* a thread with its own hook and message loop */
+{
+    (void)p;
+    MSG m; PeekMessageW(&m, NULL, 0, 0, PM_NOREMOVE);
+    hook_thread_hook = SetWinEventHook(EVENT_OBJECT_VALUECHANGE, EVENT_OBJECT_VALUECHANGE, NULL, wev_proc, 0, 0, WINEVENT_OUTOFCONTEXT);
+    SetEvent(hook_thread_ready);
+    while (MsgWaitForMultipleObjects(1, &hook_thread_quit, FALSE, 5000, QS_ALLINPUT) == WAIT_OBJECT_0 + 1)
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    return 0;   /* (its hook is still installed: it goes with the thread) */
+}
+/* a hooking thread that does not pump while another thread makes thousands of events (bug: the queue grew
+ * without limit and every append walked it): the newest WEV_QUEUE_MAX (1024) wait, and a window's
+ * LOCATIONCHANGEs one after another for one hook are one */
+static volatile LONG nval, nloc, minchild;
+static void CALLBACK wev_count_proc(HWINEVENTHOOK hk, DWORD ev, HWND h, LONG obj, LONG child, DWORD tid, DWORD time)
+{
+    (void)hk; (void)h; (void)obj; (void)tid; (void)time;
+    if (ev == EVENT_OBJECT_VALUECHANGE) { nval++; if (child < minchild) minchild = child; }
+    else if (ev == EVENT_OBJECT_LOCATIONCHANGE) nloc++;
+}
+static DWORD WINAPI wev_flood(void *p)
+{
+    (void)p;
+    for (LONG i = 0; i < 3000; i++) NotifyWinEvent(EVENT_OBJECT_VALUECHANGE, g_hwnd, OBJID_CLIENT, i);
+    for (LONG i = 0; i < 500; i++) NotifyWinEvent(EVENT_OBJECT_LOCATIONCHANGE, g_hwnd, OBJID_WINDOW, CHILDID_SELF);
+    return 0;
+}
+static void test_winevent_flood(void)
+{
+    flush();
+    HWINEVENTHOOK k = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_VALUECHANGE, NULL, wev_count_proc, 0, 0, WINEVENT_OUTOFCONTEXT);
+    CHECK(k != NULL);
+    nval = nloc = 0; minchild = 0x7FFFFFFF;
+    HANDLE t = CreateThread(NULL, 0, wev_flood, NULL, 0, NULL);
+    CHECK(WaitForSingleObject(t, 20000) == WAIT_OBJECT_0);   /* (no messages handled meanwhile) */
+    CloseHandle(t);
+    CHECK(nval == 0 && nloc == 0);
+    flush();
+    CHECK(nloc == 1);
+    CHECK(nval == 1023 && minchild == 3000 - 1023);
+    CHECK(UnhookWinEvent(k));
+}
+static void test_winevents(void)
+{
+    MSG m;
+    flush();
+    wev_main_tid = GetCurrentThreadId();
+    /* failures, in Windows' order of checks */
+    SetLastError(0xdeadbeef);
+    CHECK(!SetWinEventHook(EVENT_MIN, EVENT_MAX, NULL, wev_proc, 0, 0, WINEVENT_INCONTEXT) && GetLastError() == ERROR_HOOK_NEEDS_HMOD);
+    SetLastError(0xdeadbeef);
+    CHECK(!SetWinEventHook(EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, NULL, wev_proc, 0, 0, WINEVENT_OUTOFCONTEXT) && GetLastError() == ERROR_INVALID_HOOK_FILTER);
+    SetLastError(0xdeadbeef);
+    CHECK(!SetWinEventHook(EVENT_MIN, EVENT_MAX, NULL, NULL, 0, 0, WINEVENT_OUTOFCONTEXT) && GetLastError() == ERROR_INVALID_FILTER_PROC);
+    SetLastError(0xdeadbeef);
+    CHECK(!UnhookWinEvent(NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!UnhookWinEvent((HWINEVENTHOOK)(ULONG_PTR)0x4B01) && GetLastError() == ERROR_INVALID_HANDLE);   /* the old stub's fake handle */
+    CHECK(!IsWinEventHookInstalled(EVENT_OBJECT_CREATE));
+
+    /* the window's life, for a hook of this thread: every event at once, in order */
+    HWINEVENTHOOK hk = SetWinEventHook(EVENT_MIN, EVENT_MAX, NULL, wev_proc, 0, 0, WINEVENT_OUTOFCONTEXT);
+    CHECK(hk != NULL);
+    CHECK(IsWinEventHookInstalled(EVENT_OBJECT_CREATE) && IsWinEventHookInstalled(EVENT_SYSTEM_FOREGROUND));
+    nwev = 0;
+    DWORD t0 = GetTickCount();
+    HWND w = CreateWindowW(L"QTest", L"wev", WS_OVERLAPPEDWINDOW, 10, 20, 100, 100, NULL, NULL, NULL, NULL);
+    int c = wev_find(EVENT_OBJECT_CREATE, w);
+    CHECK(c >= 0);
+    if (c >= 0) {
+        CHECK(wev[c].hook == hk && wev[c].obj == OBJID_WINDOW && wev[c].child == CHILDID_SELF);
+        CHECK(wev[c].tid == wev_main_tid && wev[c].on == wev_main_tid);
+        CHECK(wev[c].time - t0 < 5000);
+    }
+    CHECK(wev_find(EVENT_OBJECT_SHOW, w) < 0);   /* not shown yet */
+    ShowWindow(w, SW_SHOW);
+    CHECK(wev_find(EVENT_OBJECT_SHOW, w) > c);
+    CHECK(wev_find(EVENT_SYSTEM_FOREGROUND, w) >= 0);   /* SW_SHOW activates it */
+    SetWindowTextW(w, L"renamed");
+    CHECK(wev_find(EVENT_OBJECT_NAMECHANGE, w) >= 0);
+    SetWindowPos(w, NULL, 30, 40, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    CHECK(wev_find(EVENT_OBJECT_LOCATIONCHANGE, w) >= 0);
+    LONG before = nwev;
+    SetWindowPos(w, NULL, 30, 40, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);   /* no change: no event */
+    CHECK(nwev == before);
+    ShowWindow(w, SW_MINIMIZE);
+    CHECK(wev_find(EVENT_SYSTEM_MINIMIZESTART, w) >= 0 && wev_find(EVENT_SYSTEM_MINIMIZEEND, w) < 0);
+    ShowWindow(w, SW_RESTORE);
+    CHECK(wev_find(EVENT_SYSTEM_MINIMIZEEND, w) > wev_find(EVENT_SYSTEM_MINIMIZESTART, w));
+    nwev = 0;
+    SetForegroundWindow(g_hwnd);
+    CHECK(wev_find(EVENT_SYSTEM_FOREGROUND, g_hwnd) >= 0);
+    before = nwev;
+    SetForegroundWindow(g_hwnd);   /* already the foreground window: nothing changes */
+    CHECK(nwev == before);
+    ShowWindow(w, SW_HIDE);
+    CHECK(wev_find(EVENT_OBJECT_HIDE, w) >= 0);
+    nwev = 0;
+    DestroyWindow(w);
+    CHECK(wev_find(EVENT_OBJECT_DESTROY, w) >= 0 && wev_find(EVENT_OBJECT_HIDE, w) < 0);   /* (it was hidden already) */
+    nwev = 0;
+    NotifyWinEvent(0x4001, (HWND)(ULONG_PTR)0x1234, -42, 7);   /* a program's own event, any window value */
+    CHECK(nwev == 1 && wev[0].ev == 0x4001 && wev[0].hwnd == (HWND)(ULONG_PTR)0x1234 && wev[0].obj == -42 && wev[0].child == 7);
+    CHECK(UnhookWinEvent(hk));
+    SetLastError(0xdeadbeef);
+    CHECK(!UnhookWinEvent(hk) && GetLastError() == ERROR_INVALID_HANDLE);   /* twice */
+    nwev = 0;
+    NotifyWinEvent(0x4001, NULL, 0, 0);
+    CHECK(nwev == 0);
+    CHECK(!IsWinEventHookInstalled(EVENT_OBJECT_CREATE));
+
+    /* event range, process and thread filters, WINEVENT_SKIPOWNPROCESS / SKIPOWNTHREAD */
+    HWINEVENTHOOK show_only = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, NULL, wev_proc, 0, 0, WINEVENT_OUTOFCONTEXT);
+    HWINEVENTHOOK other_proc = SetWinEventHook(EVENT_MIN, EVENT_MAX, NULL, wev_proc, GetCurrentProcessId() + 4000, 0, WINEVENT_OUTOFCONTEXT);
+    HWINEVENTHOOK skip_proc = SetWinEventHook(EVENT_MIN, EVENT_MAX, NULL, wev_proc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    HWINEVENTHOOK skip_thread = SetWinEventHook(EVENT_MIN, EVENT_MAX, NULL, wev_proc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNTHREAD);
+    CHECK(show_only && other_proc && skip_proc && skip_thread);
+    nwev = 0;
+    w = CreateWindowW(L"QTest", L"wev2", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 10, 20, 100, 100, NULL, NULL, NULL, NULL);
+    CHECK(nwev == 1 && wev[0].hook == show_only && wev[0].ev == EVENT_OBJECT_SHOW && wev[0].hwnd == w);
+    DestroyWindow(w);
+    /* another thread's event: the SKIPOWNTHREAD hook hears it, queued until this thread retrieves messages */
+    wev_go = CreateEventW(NULL, FALSE, FALSE, NULL); wev_done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HANDLE nt = CreateThread(NULL, 0, wev_notifier, NULL, 0, NULL);
+    DWORD ntid = GetThreadId(nt);
+    nwev = 0;
+    wev_remote(5);
+    CHECK(nwev == 0);   /* not before this thread looks at its messages */
+    CHECK(GetQueueStatus(QS_SENDMESSAGE) & QS_SENDMESSAGE);
+    PeekMessageW(&m, NULL, 0, 0, PM_NOREMOVE);
+    CHECK(nwev == 1 && wev[0].hook == skip_thread && wev[0].tid == ntid && wev[0].on == wev_main_tid && wev[0].child == 5 && wev[0].obj == OBJID_CLIENT);
+    UnhookWinEvent(show_only); UnhookWinEvent(other_proc); UnhookWinEvent(skip_proc); UnhookWinEvent(skip_thread);
+
+    /* idThread: only that thread's events */
+    HWINEVENTHOOK by_tid = SetWinEventHook(EVENT_OBJECT_VALUECHANGE, EVENT_OBJECT_VALUECHANGE, NULL, wev_proc, 0, ntid, WINEVENT_OUTOFCONTEXT);
+    nwev = 0;
+    NotifyWinEvent(EVENT_OBJECT_VALUECHANGE, g_hwnd, OBJID_CLIENT, 1);
+    CHECK(nwev == 0);
+    wev_remote(6);
+    flush();
+    CHECK(nwev == 1 && wev[0].child == 6);
+    /* an event queued for a hook that is unhooked before it is delivered is dropped */
+    nwev = 0;
+    wev_remote(7);
+    CHECK(UnhookWinEvent(by_tid));
+    flush();
+    CHECK(nwev == 0);
+
+    /* in context: called on the generating thread (another thread's event of this process) */
+    HWINEVENTHOOK inctx = SetWinEventHook(EVENT_OBJECT_VALUECHANGE, EVENT_OBJECT_VALUECHANGE, GetModuleHandleW(NULL), wev_proc, 0, 0, WINEVENT_INCONTEXT);
+    CHECK(inctx != NULL);
+    nwev = 0;
+    wev_remote(8);
+    CHECK(nwev == 1 && wev[0].on == ntid && wev[0].tid == ntid);
+    UnhookWinEvent(inctx);
+
+    /* a hook of another thread: called on that thread, with this thread as idEventThread */
+    hook_thread_ready = CreateEventW(NULL, FALSE, FALSE, NULL); hook_thread_quit = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE ht = CreateThread(NULL, 0, hook_thread, NULL, 0, NULL);
+    WaitForSingleObject(hook_thread_ready, 5000);
+    DWORD htid = GetThreadId(ht);
+    nwev = 0;
+    NotifyWinEvent(EVENT_OBJECT_VALUECHANGE, g_hwnd, OBJID_CLIENT, 9);
+    for (int i = 0; i < 500 && !nwev; i++) Sleep(10);   /* (5 s: a loaded machine) */
+    CHECK(nwev == 1 && wev[0].on == htid && wev[0].tid == wev_main_tid && wev[0].child == 9 && wev[0].hook == hook_thread_hook);
+    /* the hooking thread ends: its hook goes with it */
+    SetEvent(hook_thread_quit); WaitForSingleObject(ht, 5000); CloseHandle(ht);
+    CHECK(!IsWinEventHookInstalled(EVENT_OBJECT_VALUECHANGE));
+    SetLastError(0xdeadbeef);
+    CHECK(!UnhookWinEvent(hook_thread_hook) && GetLastError() == ERROR_INVALID_HANDLE);
+
+    SetPropW(g_hwnd, L"wev", (HANDLE)(LONG_PTR)-1); SetEvent(wev_go);
+    WaitForSingleObject(nt, 5000); CloseHandle(nt);
+    RemovePropW(g_hwnd, L"wev");
+    flush();
+}
+
 int main(int argc, char **argv)
 {
     int stress = argc > 1 && !strcmp(argv[1], "sendstress");
@@ -679,6 +889,8 @@ int main(int argc, char **argv)
         test_peek_cost();
         test_posted_mousemove();
         test_queue_freed();
+        test_winevents();
+        test_winevent_flood();
     }
     SetEvent(ev_stop); WaitForSingleObject(th, 5000);
     printf(fails ? "MSGQUEUE FAILED (%d)\n" : "MSGQUEUE OK\n", fails);
