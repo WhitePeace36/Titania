@@ -97,7 +97,11 @@ src/msvcrt_cxx.cpp      ^(cxx|msvceh|msvcp|crt)
 src/cxx_throw.*         ^(cxx|msvceh|crt)
 src/optional_dlls.cpp   ^(builtin export tables|ANSI entry points|TITANIA_DLLOVERRIDES|native DLLs|a system32 path)
 src/hresult_stubs.cpp   ^(comrt|compat|builtin export tables)
-src/orpc*.cpp           ^(comlocal|marshal|comrt|xwindow|clipboard across)
+src/orpc*.cpp           ^(rpcndr|comlocal|marshal|comrt|xwindow|clipboard across)
+src/ndr*                ^(rpcndr|comlocal|marshal)
+include/ndr.h           ^(rpcndr|comlocal|marshal)
+src/rpc_rt.cpp          ^(rpcndr|rpcrt4)
+src/rpcproxy.cpp        ^(rpcndr|comlocal|marshal)
 src/portal.cpp          ^(filedlg|shelldefaults|trayicon|wtsapi)
 src/trayicon.cpp        ^trayicon
 tests/fake_sni.py       ^trayicon

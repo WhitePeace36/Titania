@@ -1,0 +1,79 @@
+/* tests/rpcndr.c: a plain RPC interface (client and server stubs, /Oicf) and an object interface (a stubless
+ * proxy/stub DLL), covering the NDR type classes */
+import "unknwn.idl";
+import "oaidl.idl";
+
+typedef struct { short s; long l; hyper h; } simple_t;                       /* FC_STRUCT */
+typedef struct { long n; [size_is(n)] long a[]; } conf_t;                     /* FC_CSTRUCT */
+typedef struct { long n; long k; [size_is(n), length_is(k)] long a[]; } cv_t; /* FC_CVSTRUCT */
+typedef struct { long n; [size_is(n)] long *p; [string] char *name; double d; } cplx_t;   /* FC_BOGUS_STRUCT */
+typedef struct { long n; [string] char *p; [size_is(n)] long a[]; } bconf_t;  /* a conformant bogus structure */
+/* a fixed array and pointers (not a fixed array of pointers: widl 11's i386 format string for that has no
+ * pointer layout, the pointer values travel as longs) */
+typedef struct { short x; long v[3]; [string] wchar_t *a; [string, unique] wchar_t *b; } fixarr_t;
+typedef [switch_type(long)] union { [case(1)] long l; [case(2)] double d; [case(3)] [string] wchar_t *s; [default] ; } nu_t;
+typedef union switch(short k) { case 1: long l; case 2: hyper h; } eu_t;      /* FC_ENCAPSULATED_UNION */
+typedef struct { short pad; long k; [switch_is(k)] nu_t u; } su_t;            /* a union in a structure */
+typedef struct node { long v; [unique] struct node *next; } node_t;           /* a linked list */
+typedef [context_handle] void *ctx_t;
+typedef enum { E_ONE = 1, E_TWO = 2, E_BIG = 0x7fff } en_t;                   /* FC_ENUM16 */
+typedef struct { [string] char *s; conf_t c; } bc_t;                          /* a conformant structure in a bogus one */
+typedef struct { en_t e; char pad[4092]; } big_t;                             /* 4 KB elements of a bogus array */
+
+[uuid(5d2f6a40-8b1c-4e7a-9c3d-2e1f0a9b8c71), version(1.0)]
+interface rpcndr_plain
+{
+    long Add([in] handle_t h, [in] long a, [in] long b);
+    long Str([in] handle_t h, [in, string] const char *s, [in, string, unique] const wchar_t *w, [out] long *len);
+    long Simple([in] handle_t h, [in, out] simple_t *s, [in] float f, [in] double d, [in] short sh, [in] hyper hy, [in] en_t e);
+    long Conf([in] handle_t h, [in] conf_t *c, [in] cv_t *v, [out] long *sum);
+    long Cplx([in] handle_t h, [in, out] cplx_t *c);
+    long BConf([in] handle_t h, [in] bconf_t *c, [in] fixarr_t *f);
+    long Arr([in] handle_t h, [in] long n, [in, size_is(n), length_is(n / 2)] long *a, [out, size_is(n)] long *o);
+    /* not also a top-level nu_t here: widl 11 then writes the embedded union's correlation (field k) for the
+     * parameter too (its type format string is shared); INdrObj::Uni covers the top-level one */
+    long Uni([in] handle_t h, [in, out] eu_t *e, [in] su_t *s);
+    long Full([in] handle_t h, [in, ptr] long *a, [in, ptr] long *b);
+    long Rng([in] handle_t h, [in, range(1, 10)] long n);
+    long Bytes([in] handle_t h, [in] long n, [out, size_is(n)] byte *buf, [out] long *got);
+    long List([in] handle_t h, [in] node_t *list, [out] node_t **rev);
+    long Strs([in] handle_t h, [out] long *n, [out, size_is(, *n), string] char ***out);
+    void Open([in] handle_t h, [out] ctx_t *c, [in] long v);
+    long Get([in] ctx_t c);
+    void Close([in, out] ctx_t *c);
+    long Rundowns([in] handle_t h);
+    long ClientPid([in] handle_t h);
+    long Stop([in] handle_t h);
+    long Slow([in] ctx_t c, [in] long ms);
+    long Overlaps([in] handle_t h);
+}
+
+[object, uuid(5d2f6a41-8b1c-4e7a-9c3d-2e1f0a9b8c71)]
+interface INdrObj : IUnknown
+{
+    HRESULT Sum([in] long n, [in, size_is(n)] long *a, [out] long *r);
+    HRESULT Echo([in] IUnknown *in, [out] IUnknown **out);
+    HRESULT Cplx([in, out] cplx_t *c, [in] float f, [out, retval] double *d);
+    HRESULT Iid([in] REFIID riid, [out, iid_is(riid)] void **pv);
+    HRESULT Fill([in] long n, [out, size_is(n), length_is(*got)] long *buf, [out] long *got);
+    HRESULT Name([out] BSTR *s, [in] BSTR in);
+    HRESULT Uni([in] long k, [in, switch_is(k)] nu_t *u, [out] long *r);
+}
+
+[object, uuid(5d2f6a42-8b1c-4e7a-9c3d-2e1f0a9b8c71)]
+interface INdrObj2 : INdrObj
+{
+    HRESULT More([in] long a, [out] long *b);
+    HRESULT Inc([in, out] long *v, [in] hyper h, [in] double d, [out] hyper *r);   /* a stack argument; [in,out] base ref */
+    HRESULT BCnf([in] bc_t *b, [out] long *r);
+    HRESULT Big([in] long n, [in, size_is(n)] big_t *a, [out] long *r);
+    HRESULT Deep([in, unique] node_t *list, [out] long *n);
+    HRESULT FullMix([in, ptr] long *a, [in, ptr] simple_t *s, [out] long *r);
+}
+
+/* a dual interface: its IDispatch methods are delegated (the DLL's vtable leaves them to the base's proxy and stub) */
+[object, dual, oleautomation, uuid(5d2f6a45-8b1c-4e7a-9c3d-2e1f0a9b8c71)]
+interface INdrDual : IDispatch
+{
+    HRESULT Twice([in] long a, [out, retval] long *r);
+}

@@ -401,6 +401,10 @@ run "heapexec (HeapCreate(HEAP_CREATE_ENABLE_EXECUTE): blocks run code, as Mono'
 run "syscall (Windows system calls the program makes itself: syscall/int 0x2e with Windows numbers, ntdll's Nt stubs, copies, indirect calls; WOW64 call fs:[0xC0])" "SYSCALL OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania syscall.exe
 run "perflib (performance counter providers v2: counter sets, instances, values by reference and direct; error codes)" "PERFLIB OK" env TITANIA_STRICT=1 ../titania perflib.exe
 run "rpcrt4 (UUIDs, kernel32/kernelbase GetProcAddress split)" "RPCRT4 OK" env TITANIA_STRICT=1 ../titania rpcrt4.exe
+run "rpcndr (NDR engine: stubless proxies, interpreted stubs, every type class, hostile messages; plain RPC over ncalrpc/ncacn_np, endpoint mapper, context handle rundown; COM through a proxy/stub DLL)" "RPCNDR OK" env TITANIA_STRICT=1 ../titania rpcndr.exe
+if [ -e "$_other/tests/rpcndr.exe" ] && [ -e "$_other/tests/rpcndr_ps.dll" ]; then
+    run "rpcndr across architectures (32 <-> 64-bit client and server)" "RPCNDR OK" env TITANIA_STRICT=1 ../titania rpcndr.exe cross
+else skip "rpcndr across architectures" "build the other architecture's test-bins"; fi
 run "shlwapi (Path*, Str*, Url*, SH* registry, user-specific and shell keys, MIME database, file and memory streams, IStream_/IUnknown_ helpers, connection points, colors, wsprintf)" "SHLWAPI OK" env TITANIA_STRICT=1 ../titania shlwapi.exe
 run "shlwapi ShellMessageBoxA/W: FormatMessage inserts (ANSI strings for A)" "MessageBox \[CapA\]: ansi abcdef n=42" env TITANIA_STRICT=1 ../titania shlwapi.exe msgbox
 run "shlwapi ShellMessageBoxW inserts" "MessageBox \[CapW\]: wide uvwxyz n=7" env TITANIA_STRICT=1 ../titania shlwapi.exe msgbox
