@@ -19,6 +19,10 @@ for f in dxvk/x64/d3d11.dll dxvk/x64/dxgi.dll dxvk/x32/d3d11.dll vkd3d-proton/x6
     mkdir -p "$(dirname "$T/deps/$f")" && cp "$G" "$T/deps/$f"
 done
 echo "DXVK test" >"$T/deps/VERSIONS"
+# and for the 32-bit FFmpeg (packaging/ffmpeg.sh): its libraries, licence and VERSION; the headers are not installed
+mkdir -p "$T/deps/ffmpeg/i386" "$T/deps/ffmpeg/include/libavcodec"
+for f in libavcodec.so.63 COPYING.LGPLv2.1 VERSION; do echo "$f" >"$T/deps/ffmpeg/i386/$f"; done
+echo h >"$T/deps/ffmpeg/include/libavcodec/avcodec.h"; echo stamp >"$T/deps/ffmpeg/.stamp"
 mkdir -p "$T/proton/files/lib/wine/dxvk/x86_64-windows" "$T/override"
 cp "$F" "$T/proton/files/lib/wine/dxvk/x86_64-windows/d3d11.dll"
 cp "$F" "$T/proton/files/lib/wine/dxvk/x86_64-windows/d3d9.dll"
@@ -77,6 +81,10 @@ if [ -x "${B}32/titania" ] && [ -f "${B}32/tests/dllpath.exe" ]; then
     ck "32-bit: d3d11.dll comes from lib/titania/dxvk/x32" 'printf "%s" "$out" | grep -qi "LOADED .*titania.dxvk.x32.d3d11.dll" || { echo "$out"; false; }'
 fi
 
+# Titania's 32-bit FFmpeg: the libraries with their LGPL text, nothing else of deps/ffmpeg
+ck "32-bit FFmpeg installed with its licence" '[ -f "$D/usr/lib/titania/ffmpeg/i386/libavcodec.so.63" ] && [ -f "$D/usr/lib/titania/ffmpeg/i386/COPYING.LGPLv2.1" ] && grep -qx /usr/lib/titania/ffmpeg/i386/VERSION "$M"'
+ck "FFmpeg headers and build stamp not installed" '[ ! -e "$D/usr/lib/titania/ffmpeg/include" ] && [ ! -e "$D/usr/lib/titania/ffmpeg/.stamp" ]'
+
 # installing again replaces the earlier install (same manifest, no duplicates)
 n1=$(wc -l <"$M")
 inst install >/dev/null 2>&1; ck "reinstall succeeds" '[ $? -eq 0 ]'
@@ -119,7 +127,11 @@ dxvk_commit=$(sed -n 's/^DXVK_COMMIT=\([0-9a-f]*\).*/\1/p' packaging/deps.sh)
 vkd3d_sha=$(sed -n 's/^VKD3D_SHA256=//p' packaging/deps.sh)
 vkd3d_ver=$(sed -n 's/^VKD3D_VERSION=//p' packaging/deps.sh)
 dxvk_ver=$(sed -n 's/^DXVK_VERSION=//p' packaging/deps.sh)
+ff_ver=$(sed -n 's/^FFMPEG_VERSION=//p' packaging/deps.sh)
+ff_sha=$(sed -n 's/^FFMPEG_SHA256=//p' packaging/deps.sh)
 ck "PKGBUILD parses" 'bash -n "$P"'
+ck "PKGBUILD pins the FFmpeg of deps.sh and builds it with packaging/ffmpeg.sh" '[ -n "$ff_sha" ] && grep -q "^_ffmpeg_version=$ff_ver$" "$P" && grep -q "$ff_sha" "$P" && grep -q "packaging/ffmpeg.sh" "$P"'
+ck ".SRCINFO pins the FFmpeg of deps.sh" 'grep -q "ffmpeg-$ff_ver.tar.xz$" packaging/arch/.SRCINFO && grep -q "$ff_sha" packaging/arch/.SRCINFO'
 ck "PKGBUILD pins the DXVK commit of deps.sh" '[ -n "$dxvk_commit" ] && grep -q "dxvk.git#commit=$dxvk_commit'"'"'" "$P" && grep -q "^_dxvk_version=$dxvk_ver$" "$P"'
 ck "PKGBUILD pins the VKD3D-Proton of deps.sh" 'grep -q "^_vkd3d_version=$vkd3d_ver$" "$P" && grep -q "$vkd3d_sha" "$P"'
 sums=$(bash -c '. "$1"; [ ${#source[@]} -eq ${#sha256sums[@]} ] && printf "%s\n" "${sha256sums[@]}" | grep -c "^SKIP$"' sh "./$P")

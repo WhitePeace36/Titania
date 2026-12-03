@@ -12,6 +12,8 @@
 #   $LIBDIR/titania/i386/titania            32-bit runtime (when build32/titania exists), its ntdll.so
 #   $LIBDIR/titania/dxvk/{x64,x32}          Titania's own DXVK and VKD3D-Proton (deps/, make deps)
 #   $LIBDIR/titania/vkd3d-proton/{x64,x86}
+#   $LIBDIR/titania/ffmpeg/i386             Titania's 32-bit FFmpeg (LGPL-2.1, deps/ffmpeg, make deps):
+#                                           used when the system has no 32-bit FFmpeg
 #   $DATADIR/applications/titania.desktop   MIME handler (hidden from menus): double-click on .exe,
 #                                           .msi, .lnk, .bat runs `titania --open FILE`
 #   $LIBDIR/titania/install-manifest        every installed path (one per line, without DESTDIR);
@@ -120,6 +122,13 @@ do_install() {
         if [ -f "$DEPS/VERSIONS" ]; then file 644 "$DEPS/VERSIONS" "$TTLIB/VERSIONS-d3d"; fi
     else
         echo "install.sh: $DEPS/dxvk or $DEPS/vkd3d-proton missing (make deps): Direct3D needs TITANIA_DLL_PATH or an installed Proton" >&2
+    fi
+    # Titania's 32-bit FFmpeg (packaging/ffmpeg.sh, with its licence), found by the runtime at ../ffmpeg/i386
+    if [ -f "$DEPS/ffmpeg/i386/VERSION" ]; then
+        own_dir "$TTLIB/ffmpeg"
+        tree "$DEPS/ffmpeg/i386" "$TTLIB/ffmpeg/i386"
+    elif [ -x "$BUILD32/titania" ]; then
+        echo "install.sh: $DEPS/ffmpeg/i386 missing (make deps): 32-bit programs need the system's 32-bit FFmpeg for video" >&2
     fi
     add "$MANIFEST"
     mkdir -p "$DESTDIR$TTLIB"

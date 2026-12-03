@@ -22,6 +22,7 @@ for f in dxvk/x64/d3d11.dll dxvk/x32/d3d11.dll vkd3d-proton/x64/d3d12.dll vkd3d-
 done
 mkdir -p "$T/deps/dxvk/.work" && echo junk >"$T/deps/dxvk/.work/x"
 echo "DXVK test" >"$T/deps/VERSIONS"
+mkdir -p "$T/deps/ffmpeg/i386" "$T/deps/ffmpeg/include" && for f in libavcodec.so.63 COPYING.LGPLv2.1 VERSION; do echo "$f" >"$T/deps/ffmpeg/i386/$f"; done
 
 st build "$T/out" >"$T/build.log" 2>&1; ck "build succeeds" '[ $? -eq 0 ] || cat "$T/build.log"'
 P=$T/out/Titania-9.9-test
@@ -31,6 +32,7 @@ ck "layout: entry point, manifests, runtime, deps" '[ -x "$P/proton" ] && [ -f "
 same() { [ -f "$1" ] && [ -f "$2" ] && [ "$(stat -c %d:%i "$1")" = "$(stat -c %d:%i "$2")" ]; }
 ck "wine64-preloader is a hard link of the stripped 64-bit runtime (EOS Easy Anti-Cheat)" 'same "$P/titania/x86_64/titania" "$P/titania/x86_64/wine64-preloader"'
 ck "no hidden build leftovers copied from deps/" '[ ! -e "$P/titania/dxvk/.work" ]'
+ck "32-bit FFmpeg packaged with its licence, without headers" '[ -f "$P/titania/ffmpeg/i386/libavcodec.so.63" ] && [ -f "$P/titania/ffmpeg/i386/COPYING.LGPLv2.1" ] && [ ! -e "$P/titania/ffmpeg/include" ]'
 if [ -x "$B32/titania" ]; then ck "32-bit runtime packaged" '[ -x "$P/titania/i386/titania" ] && [ -f "$P/titania/i386/ntdll.so" ]'; fi
 
 # .vdf syntax: KeyValues text (quoted tokens, braces, // comments), balanced, and the keys Steam reads

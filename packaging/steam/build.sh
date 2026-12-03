@@ -15,6 +15,7 @@
 #   Titania-<version>/titania/i386/{titania,ntdll.so}     so they find their DXVK / VKD3D-Proton at ../)
 #   Titania-<version>/titania/x86_64/wine64-preloader     a hard link of titania (EOS Easy Anti-Cheat, docs/ANTICHEAT.md)
 #   Titania-<version>/titania/{dxvk,vkd3d-proton}  Titania's own Direct3D layers (make deps)
+#   Titania-<version>/titania/ffmpeg/i386          Titania's 32-bit FFmpeg, LGPL-2.1 (make deps)
 #   Titania-<version>/version, LICENSE, VERSIONS-d3d
 #
 # Variables: VERSION (default: the runtime's version + git commit), BUILD (build), BUILD32 (build32),
@@ -72,6 +73,13 @@ do_build() {
         [ -f "$d/VERSIONS" ] && cpf "$d/VERSIONS" "$tmp/VERSIONS-d3d" 644
     else
         echo "steam-tool: $d/dxvk or $d/vkd3d-proton missing (make deps): Direct3D falls back to an installed Proton's" >&2
+    fi
+    # Titania's 32-bit FFmpeg (with its licence): most hosts have no 32-bit FFmpeg
+    if [ -f "$d/ffmpeg/i386/VERSION" ]; then
+        mkdir -p "$tmp/titania/ffmpeg"
+        command cp -rf -- "$d/ffmpeg/i386" "$tmp/titania/ffmpeg/i386"
+    else
+        echo "steam-tool: $d/ffmpeg/i386 missing (make deps): 32-bit games need the system's 32-bit FFmpeg for video" >&2
     fi
     # debug info stays in build/ (coredumpctl there); the package ships without it (315 -> 94 MB)
     if [ "${STRIP:-1}" != 0 ] && command -v strip >/dev/null 2>&1; then

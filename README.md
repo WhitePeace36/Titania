@@ -55,7 +55,7 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | Classic Win32 apps (MFC, Delphi, Inno Setup): WMI hardware queries (`Win32_*` from DMI/CPUID/sysfs), INI files, activation contexts, dialogs, `BUTTON`/`EDIT`/`STATIC`/`LISTBOX`/`COMBOBOX`, menu bars and popup menus, non-client scroll bars, list view, tree view, toolbar, status bar, tab, trackbar, up-down and progress controls, window hooks (`WH_CBT`), atoms, mmio/RIFF, UAC elevation for `runas`, processor topology | ✅ |
 | **Chromium** (headless, multi-process): `--dump-dom` of local pages and HTTPS sites | ✅ |
 | **32-bit programs**: a 32-bit build of the runtime (`make all32`), started automatically for PE32 programs; the test suite passes on it; Direct3D 8/9 through DXVK, ddraw/D3D7 through d7vk (never wined3d); Vulkan with Windows↔Linux structure conversion, so DXVK x86 (d3d8–11) runs | ✅ (ray tracing/descriptor-heap extensions hidden) |
-| **Media Foundation**: mfplat core objects; the source reader (`MFCreateSourceReaderFromURL`/`ByteStream`) decoding with FFmpeg to RGB/YUV/PCM, seeking, async mode; media session, sink writer, MFTs; the media engine (`IMFMediaEngine`, frame server into D3D11 textures) and DXGI device manager | ✅ (FFmpeg decoding 64-bit only) |
+| **Media Foundation**: mfplat core objects; the source reader (`MFCreateSourceReaderFromURL`/`ByteStream`) decoding with FFmpeg to RGB/YUV/PCM, seeking, async mode; media session, sink writer, MFTs; the media engine (`IMFMediaEngine`, frame server into D3D11 textures) and DXGI device manager | ✅ (32-bit: the system's lib32 FFmpeg, else Titania's own minimal build, `make deps`) |
 | MSVC C++ runtime: Microsoft's redistributable (verified download, silent install, a progress window), installed before a program that needs it starts; no builtin `msvcp140`/`vcruntime140`/`msvcr80`-`120` | ✅ |
 | DirectX End-User Runtime (June 2010: D3DX 9/10/11, D3DCompiler 33-43, XAudio2 2.0-2.7, X3DAudio 1.x, XAPOFX, XACT): Microsoft's package installed before a program that asks for one of its DLLs or COM classes runs (`titania --install-redist directx`); no builtins of them | ✅ |
 | .NET Framework 4.8: .NET programs and CLR hosts start through `mscoree.dll` (Titania's shim, forwarding to the framework's `mscoreei.dll`); Microsoft's framework is installed on demand from its offline installer (`titania --install-redist dotnet48`); console, crypto, sockets, WinForms programs run on x64 and x86 | ✅ (no NGEN images, `HttpListener` and .NET 3.5: roadmap) |
@@ -98,7 +98,8 @@ lib32-libxml2 lib32-libpng lib32-openssl lib32-icu lib32-zlib`, see `packaging/a
 ```sh
 make all                  # all of it: 64- and 32-bit runtimes, both test suites' programs, deps/
 make                      # -> build/titania (= make runtime: the runtime for one ARCH)
-make deps                 # -> deps/: Titania's own DXVK (pinned master commit, built from source) and VKD3D-Proton
+make deps                 # -> deps/: Titania's own DXVK (pinned master commit, built from source), VKD3D-Proton
+                          #    and a minimal 32-bit FFmpeg (packaging/ffmpeg.sh)
 make all32                # -> build32/titania, the 32-bit runtime (needs lib32-libpipewire, lib32-pixman,
                           #    lib32 Mesa/Vulkan, lib32-wayland ...; titania starts it for 32-bit programs)
 make check32              # the test suite as 32-bit programs (i686-w64-mingw32)
@@ -201,6 +202,16 @@ release (sha256-checked) into `deps/`; `make install` installs them under
 `$LIBDIR/titania/{dxvk,vkd3d-proton}`. Search order for these DLLs: next to the game,
 `TITANIA_DLL_PATH`, Titania's own copies, then an installed Proton's (the last fallback, also for
 dxvk-nvapi and d7vk, which Titania does not ship). `TITANIA_BUNDLED=0` skips Titania's copies.
+
+Video and compressed audio (Media Foundation, XAudio2 xWMA, MCI) decode with FFmpeg, loaded at run
+time with the sonames of the headers Titania was built with (at least their minor version, all from
+one directory): `TITANIA_FFMPEG_PATH` (an absolute directory) first, then the system's (for 32-bit
+programs its multilib FFmpeg: `lib32-ffmpeg`, `ffmpeg:i386`), then Titania's own minimal 32-bit
+FFmpeg 9.1 that `make deps` builds from the pinned release tarball (`packaging/ffmpeg.sh`: decoders,
+demuxers and parsers for game media only, AVI-era codecs included; LGPL-2.1-or-later, its
+`COPYING.LGPLv2.1` is installed with it under `$LIBDIR/titania/ffmpeg/i386`). `titania --ffmpeg`
+says which one a runtime uses; `TITANIA_FFMPEG=0` turns FFmpeg off. The bundled copy follows FFmpeg's
+9.1.x point releases; the system's is preferred because it gets the distribution's security updates.
 
 | Variable | Meaning |
 |---|---|

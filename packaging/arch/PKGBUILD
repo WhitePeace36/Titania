@@ -4,17 +4,20 @@
 # change both together):
 #   - DXVK built from source at a pinned master commit (the first with the upstream queue-thread
 #     fix, which no release has yet); its submodules are separate sources so every byte is checksummed;
-#   - VKD3D-Proton 3.1, the release build.
-# Installs /usr/bin/titania, /usr/lib/titania/{x86_64,i386,dxvk,vkd3d-proton}. Per-user data
+#   - VKD3D-Proton 3.1, the release build;
+#   - a minimal 32-bit FFmpeg 9.1 (LGPL-2.1-or-later, packaging/ffmpeg.sh) from the release tarball, for
+#     32-bit programs without a usable lib32-ffmpeg (which the runtime prefers); the pin follows
+#     FFmpeg's 9.1.x point releases.
+# Installs /usr/bin/titania, /usr/lib/titania/{x86_64,i386,dxvk,vkd3d-proton,ffmpeg/i386}. Per-user data
 # (prefixes, the image cache ~/.cache/titania/images) is never touched by pacman; see titania.install.
 
 pkgname=titania-git
 pkgver=r0.0000000
 pkgrel=1
-pkgdesc='Wayland-native Windows compatibility runtime (with its own DXVK and VKD3D-Proton)'
+pkgdesc='Wayland-native Windows compatibility runtime (with its own DXVK, VKD3D-Proton and 32-bit FFmpeg)'
 arch=('x86_64')
 url='https://github.com/WhitePeace36/Titania'
-# Titania is GPL-2.0-only; the bundled DXVK is Zlib, the bundled VKD3D-Proton LGPL-2.1-or-later
+# Titania is GPL-2.0-only; the bundled DXVK is Zlib, the bundled VKD3D-Proton and FFmpeg LGPL-2.1-or-later
 license=('GPL-2.0-only' 'Zlib' 'LGPL-2.1-or-later')
 depends=(
   glibc gcc-libs wayland libxkbcommon libpipewire openssl libxml2 libxslt icu freetype2 fontconfig pixman libpng zlib libjpeg-turbo
@@ -25,7 +28,7 @@ depends=(
 makedepends=(git meson ninja glslang mingw-w64-gcc 'wayland-protocols>=1.45' ffmpeg)
 optdepends=(
   'ffmpeg: Media Foundation video and audio decoding (64-bit programs)'
-  'lib32-ffmpeg: Media Foundation decoding for 32-bit programs'
+  'lib32-ffmpeg: the distribution'"'"'s FFmpeg for 32-bit programs (else the bundled minimal one)'
   'lib32-libxslt: msxml XSLT (transformNode, XSLTemplate) for 32-bit programs'
   'xdg-desktop-portal: file dialogs'
   'xdg-utils: open documents and URLs with the desktop handler'
@@ -39,6 +42,7 @@ install=titania.install
 
 _dxvk_version=3.2-git736e80b
 _vkd3d_version=3.1
+_ffmpeg_version=9.1
 source=(
   'titania::git+https://github.com/WhitePeace36/Titania.git'
   'dxvk::git+https://github.com/doitsujin/dxvk.git#commit=736e80bedeb48a74c882fef0f96745eacd694b4e'
@@ -48,6 +52,7 @@ source=(
   'libdisplay-info::git+https://github.com/doitsujin/libdisplay-info.git#commit=e31831929007a7b46c4150a43597a2ba73d0db76'
   'dxbc-spirv::git+https://github.com/doitsujin/dxbc-spirv.git#commit=ffb2ce3d07acbeebcc0599a6de97c6972a5cea4e'
   "https://github.com/HansKristian-Work/vkd3d-proton/releases/download/v$_vkd3d_version/vkd3d-proton-$_vkd3d_version.tar.zst"
+  "https://ffmpeg.org/releases/ffmpeg-$_ffmpeg_version.tar.xz"
 )
 sha256sums=('SKIP'
             'e740e8f81a38c6089400cc025a89e77b01a382da3904aeaa91be47507d3da88c'
@@ -56,7 +61,8 @@ sha256sums=('SKIP'
             'c3a970c135f3f65130ee980e9531aa62651b7c2c210cd91e83a0b70b5554de83'
             'db770cba741cd5bba0c63174d8f0b5ec75759622b69f78d3a3ff24a1dc0c03ed'
             '7b4e43586a2c838edf0987d629e8f12aa330511da9374449358b56ca7d7e256f'
-            'b85ea8219b71093a3924913dd7aae6172333dc0c069983ed510816d67f02120b')
+            'b85ea8219b71093a3924913dd7aae6172333dc0c069983ed510816d67f02120b'
+            '1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433')
 
 pkgver() {
   cd titania
@@ -80,11 +86,15 @@ prepare() {
 }
 
 build() {
+  # the 32-bit FFmpeg first: without lib32-ffmpeg the 32-bit runtime is built against its headers
+  rm -rf "$srcdir/deps"
+  sh "$srcdir/titania/packaging/ffmpeg.sh" "$srcdir/ffmpeg-$_ffmpeg_version" "$srcdir/deps/ffmpeg"
+
   # Titania (64- and 32-bit runtimes) with its own flags: they are what it is tested with (ms_abi
   # code, signal handlers on Windows stacks), makepkg's hardening flags are not
   cd "$srcdir/titania"
   env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS make runtime
-  env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS make all32
+  env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS make all32 FFMPEG_INC="$srcdir/deps/ffmpeg/include"
 
   # DXVK: the release build script (strips, x64 + x32); makepkg's CFLAGS are for the host, not mingw
   cd "$srcdir/dxvk"
@@ -94,12 +104,11 @@ build() {
     ./package-release.sh "$_dxvk_version-titania" "$srcdir/dxvk-out" --no-package
 
   # the layout packaging/install.sh expects (DEPS=...)
-  rm -rf "$srcdir/deps"
   mkdir -p "$srcdir/deps/dxvk" "$srcdir/deps/vkd3d-proton"
   for a in x64 x32; do cp -r "$srcdir/dxvk-out/dxvk-$_dxvk_version-titania/$a" "$srcdir/deps/dxvk/$a"; done
   for a in x64 x86; do cp -r "$srcdir/vkd3d-proton-$_vkd3d_version/$a" "$srcdir/deps/vkd3d-proton/$a"; done
-  printf 'DXVK %s (%s)\nVKD3D-Proton %s\n' \
-    "$_dxvk_version" "$(git -C "$srcdir/dxvk" rev-parse HEAD)" "$_vkd3d_version" >"$srcdir/deps/VERSIONS"
+  printf 'DXVK %s (%s)\nVKD3D-Proton %s\nFFmpeg %s i386 (LGPL-2.1-or-later)\n' \
+    "$_dxvk_version" "$(git -C "$srcdir/dxvk" rev-parse HEAD)" "$_vkd3d_version" "$_ffmpeg_version" >"$srcdir/deps/VERSIONS"
 }
 
 package() {
