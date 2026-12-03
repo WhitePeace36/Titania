@@ -7,6 +7,25 @@ GE-Proton11-14-lunar** with `winewayland` and **ntsync** (`/dev/ntsync`), i.e. W
 fastest. Both runtimes load the same DXVK 3.2 `dxgi.dll` and VKD3D-Proton 3.1 DLLs (Wine via
 `WINEDLLOVERRIDES=dxgi,d3d12,d3d12core=n`). All processes at nice 0, runs alternated, median of 3.
 
+## 2026-12-03: shared-object relay, one thread per 31 objects (C1)
+
+`tests/shared.exe`: a child holds 500 shared events (plus 40 more), the parent signals one, the child's
+QPC wake latency; relay CPU from `/proc/self/task/*/schedstat` of the `tt-shobj-relay` threads. 15 rounds per
+position, median of the 3 alternated runs (base a5d7f51 vs new), nice 0, SCHED_OTHER.
+
+| | x86-64 before | x86-64 after | i386 before | i386 after |
+|---|---|---|---|---|
+| wake latency, positions 1 / 127 / 128 / 500 (median us) | 23 / 27 / 7925 / 7929 | 22 / 22 / 22 / 23 | 15 / 22 / 21 / 20 | 21 / 23 / 22 / 23 |
+| relay CPU per wake (us) | 28-36 | 9-22 | 2140 (spinning) | 10-17 |
+| relay CPU while idle | 2.4-3.0 ms/s | 0 | 100% of a core | 0 |
+
+Before: one relay waited on the first 127 objects and polled all of them every 10 ms; on i386 the 32-bit
+timespec made `futex_waitv` fail at once (it reads `__kernel_timespec`), so the relay spun. The per-wake cost
+is mostly `futex_waitv` queueing every word again (~0.25 us per shared word on the VM): groups of 127 cost
+25-55 us per wake, 63: 15-30, 31: 10-18, 15: 7-12; 31 keeps the thread count low (18 for 540 objects).
+Past 32 relays the groups fill to 127: 10040 objects take 80 relay threads, wake latency at the 5000th / 10000th
+21-43 us median (x86-64 and i386; before: 7.9 ms on x86-64).
+
 ## 2026-12-03: thread-safe function-local statics (C2)
 
 `-fno-threadsafe-statics` removed. The inline check of an initialised static is the same byte load and
