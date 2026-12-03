@@ -13,6 +13,13 @@
  *     BTHENUM\{00001124-...}_VID&0002v_PID&p\..  Bluetooth HID device
  *       HID\{00001124-...}_VID&0002v_PID&p\..
  *
+ *   USB\VID_v&PID_p\6&..                    an XInput pad without a hidraw node (xpad, a virtual pad), class
+ *                                              XnaComposite, interface {ec87f1e3-...} (XUSB, src/xusb.cpp)
+ *   <bus node of a HID pad>\HID\VID_v&PID_p&IG_00\9&..   the XUSB side of an XInput pad that is a HID device too
+ *                                              (as xinputhid makes it on Windows), in the HID device's container:
+ *                                              GameInput then takes the pad through XUSB only (one Gamepad with
+ *                                              XInput's mapping). Not for Sony and Nintendo pads (no XInput driver)
+ *
  *   PCI\VEN_v&DEV_d&SUBSYS_..&REV_..\3&..    the display adapter (class Display, interface {5b45201d-...})
  *     DISPLAY\DEL40A3\5&..&0&UID..            each monitor (class Monitor, interface {e6f07b5f-...}, EDID in
  *                                              its hardware key); src/display.cpp says who they are
@@ -22,6 +29,7 @@
  */
 #include "hid.h"
 #include "display.h"
+#include "joystick.h"
 #include "com.h"
 #include "user.h"
 #include <sys/eventfd.h>
@@ -58,6 +66,10 @@ enum : DEVPROPTYPE { DEVPROP_TYPE_UINT16 = 5, DEVPROP_TYPE_UINT32 = 7, DEVPROP_T
                      DEVPROP_TYPE_STRING = 0x12, DEVPROP_TYPE_STRING_LIST = 0x2012 };
 
 static const GUID GUID_DEVINTERFACE_HID = { 0x4D1E55B2, 0xF16F, 0x11CF, { 0x88, 0xCB, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30 } };
+/* the XUSB driver's interface (xusb22.sys, xinputhid.sys) and setup class (XnaComposite), from the Windows SDK's
+ * xinput.h users and the driver INFs (xusb22.inf) */
+static const GUID GUID_DEVINTERFACE_XUSB = { 0xEC87F1E3, 0xC13B, 0x4100, { 0xB5, 0xF7, 0x8B, 0x84, 0xD5, 0x42, 0x60, 0xCB } };
+static const GUID GUID_XNACOMPOSITE = { 0xd61ca365, 0x5af4, 0x4486, { 0x99, 0x8b, 0x9d, 0xb4, 0x73, 0x4c, 0x6c, 0xa3 } };
 static const GUID GUID_HIDCLASS = { 0x745a17a0, 0x74d3, 0x11d0, { 0xb6, 0xfe, 0x00, 0xa0, 0xc9, 0x0f, 0x57, 0xda } };
 static const GUID GUID_USBCLASS = { 0x36fc9e60, 0xc465, 0x11cf, { 0x80, 0x56, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00 } };
 static const GUID GUID_KEYBOARD = { 0x4d36e96b, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
@@ -101,21 +113,34 @@ static const struct { const char *name; GUID guid; const char *desc; } classes[]
     { "System", GUID_SYSTEM, "System devices" },
     { "Monitor", GUID_MONITORCLASS, "Monitors" },
     { "Display", GUID_DISPLAYCLASS, "Display adapters" },
+    { "XnaComposite", GUID_XNACOMPOSITE, "Xbox 360 Peripherals" },
 };
 
 /* ================================================================== device nodes */
 
 namespace {
-enum Kind { K_ROOT, K_USBDEV, K_USBIF, K_BT, K_BUS, K_HID, K_ADAPTER, K_MONITOR };
+enum Kind { K_ROOT, K_USBDEV, K_USBIF, K_BT, K_BUS, K_HID, K_ADAPTER, K_MONITOR, K_XUSB };
 struct Node {
     std::string id; int parent; Kind kind; int dev, coll; bool present; bool notified;   /* notified: what the watcher last reported */
     tt_display_mon *mon;          /* K_MONITOR: identity as of the last scan (kept for phantoms) */
     tt_display_adapter *adapter;  /* K_ADAPTER */
+    tt_joy_info *joy;             /* K_XUSB: the pad as of the last scan (dev: its joystick id, coll: its HID device or -1) */
 };
 /* the device interface class a node exposes, or NULL */
 const GUID *iface_class(Kind k)
 {
-    return k == K_HID ? &GUID_DEVINTERFACE_HID : k == K_MONITOR ? &GUID_DEVINTERFACE_MONITOR : k == K_ADAPTER ? &GUID_DEVINTERFACE_DISPLAY_ADAPTER : nullptr;
+    return k == K_HID ? &GUID_DEVINTERFACE_HID : k == K_MONITOR ? &GUID_DEVINTERFACE_MONITOR : k == K_ADAPTER ? &GUID_DEVINTERFACE_DISPLAY_ADAPTER :
+           k == K_XUSB ? &GUID_DEVINTERFACE_XUSB : nullptr;
+}
+/* XInput pads are listed (K_XUSB) once a program asked for the XUSB interface class: listing them starts
+ * XInput's input thread, which programs that only want HID devices or monitors do not need */
+bool xusb_on;
+void xusb_listener(void *, uint32_t, int type, int, int) { if (type == TT_JOY_ADDED || type == -1) tt_devenum_kick(); }
+void want_xusb(const GUID *g)
+{
+    if (!g || memcmp(g, &GUID_DEVINTERFACE_XUSB, sizeof *g) || __atomic_load_n(&xusb_on, __ATOMIC_ACQUIRE)) return;
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, [] { tt_joy_listen(xusb_listener, nullptr); __atomic_store_n(&xusb_on, true, __ATOMIC_RELEASE); });
 }
 
 pthread_mutex_t nodes_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -142,16 +167,33 @@ int add_node_locked(const std::string &id, int parent, Kind k, int dev, int coll
 {
     for (size_t i = 0; i < nodes.size(); i++)
         if (!strcasecmp(nodes[i].id.c_str(), id.c_str())) { nodes[i].present = true; nodes[i].parent = parent; nodes[i].dev = dev; nodes[i].coll = coll; return (int)i; }
-    nodes.push_back({ id, parent, k, dev, coll, true, false, nullptr, nullptr });
+    nodes.push_back({ id, parent, k, dev, coll, true, false, nullptr, nullptr, nullptr });
     return (int)nodes.size() - 1;
+}
+uint32_t fnv(const char *s) { uint32_t h = 2166136261u; for (; *s; s++) h = (h ^ (uint8_t)*s) * 16777619u; return h; }
+/* the hidraw device an input device belongs to (its sysfs directory is below the HID device's), or -1 */
+int hid_of_input(const char *syspath, int n)
+{
+    if (!*syspath) return -1;
+    for (int di = 0; di < n; di++) {
+        tt_hid_dev *d = tt_hid_get(di);
+        size_t l = d ? strlen(d->syspath) : 0;
+        if (d && d->present && l && !strncmp(syspath, d->syspath, l) && syspath[l] == '/') return di;
+    }
+    return -1;
 }
 
 /* rescan and bring the tree up to date */
 void sync_nodes()
 {
     int n = tt_hid_refresh();
+    std::vector<tt_joy_info> pads;
+    if (__atomic_load_n(&xusb_on, __ATOMIC_ACQUIRE)) {
+        pads.resize(16);
+        pads.resize((size_t)std::min(tt_joy_list(pads.data(), 16), 16));
+    }
     tt::ScopedLock l(nodes_lock);
-    if (nodes.empty()) nodes.push_back({ "HTREE\\ROOT\\0", -1, K_ROOT, -1, -1, true, true, nullptr, nullptr });
+    if (nodes.empty()) nodes.push_back({ "HTREE\\ROOT\\0", -1, K_ROOT, -1, -1, true, true, nullptr, nullptr, nullptr });
     for (size_t i = 1; i < nodes.size(); i++) nodes[i].present = false;
     for (int di = 0; di < n; di++) {
         tt_hid_dev *d = tt_hid_get(di);
@@ -176,6 +218,32 @@ void sync_nodes()
             std::string col = d->ncoll > 1 ? fmt("&Col%02d", c + 1) : "";
             add_node_locked(fmt("%s%s\\8&%08X&0&%04X", hid_prefix.c_str(), col.c_str(), d->hash, c), parent, K_HID, di, c);
         }
+    }
+    /* XInput pads (gamepads XInput serves) and their XUSB interface: on the HID device's bus node when the pad
+     * is a hidraw device too, else a USB device of their own (named after the physical device, so a pad that
+     * comes back is the same node) */
+    for (auto &j : pads) {
+        if (j.xinput_slot < 0 || !tt_joy_is_gamepad(&j)) continue;
+        int di = hid_of_input(j.syspath, n), ni;
+        if (di >= 0) {
+            tt_hid_dev *d = tt_hid_get(di);
+            /* Sony and Nintendo pads are HID devices only on Windows (no XInput driver), and HID users (GameInput's
+             * own mappings, SDL, Steam) know them with touchpad, motion and lights: no XUSB side */
+            if (d->vid == 0x054C || d->vid == 0x057E) continue;
+            int parent = 0;
+            for (size_t i = 1; i < nodes.size(); i++)
+                if (nodes[i].present && nodes[i].dev == di && (nodes[i].kind == K_USBDEV || nodes[i].kind == K_USBIF || nodes[i].kind == K_BT || nodes[i].kind == K_BUS)) parent = (int)i;
+            ni = add_node_locked(fmt("HID\\VID_%04X&PID_%04X%s&IG_00\\9&%08X&0&0000", d->vid, d->pid, mi(d).c_str(), d->hash), parent, K_XUSB, (int)j.id, di);
+        } else {
+            /* the USB device above the input device, else the input device itself (virtual pads), else the node */
+            std::string pos = j.syspath;
+            for (std::string up = pos; up.size() > 1; up = up.substr(0, up.rfind('/')))
+                if (!access((up + "/idVendor").c_str(), F_OK)) { pos = up; break; }
+            if (pos.empty()) pos = j.path;
+            ni = add_node_locked(fmt("USB\\VID_%04X&PID_%04X\\6&%08X&0&1", j.vendor, j.product, fnv((pos + "/xusb").c_str())), 0, K_XUSB, (int)j.id, -1);
+        }
+        if (!nodes[ni].joy) nodes[ni].joy = new tt_joy_info;
+        *nodes[ni].joy = j;
     }
     /* the display adapter and its monitors */
     tt_display_adapter ad;
@@ -206,7 +274,7 @@ std::string iface_path(const Node &n)
 {
     const GUID *g = iface_class(n.kind);
     std::string p = "\\\\?\\" + n.id;
-    for (size_t i = 4; i < p.size(); i++) p[i] = p[i] == '\\' ? '#' : n.kind == K_HID ? (char)tolower((unsigned char)p[i]) : p[i];
+    for (size_t i = 4; i < p.size(); i++) p[i] = p[i] == '\\' ? '#' : n.kind == K_HID || n.kind == K_XUSB ? (char)tolower((unsigned char)p[i]) : p[i];
     return p + "#" + guid_str(g ? *g : GUID_DEVINTERFACE_HID);
 }
 int find_iface(const char *path, bool sync)
@@ -250,6 +318,22 @@ void node_info(const Node &n, Info &i)
         i.cls = GUID_MONITORCLASS; i.cls_name = "Monitor"; i.bus = GUID_BUS_PCI;
         i.hwids = { std::string("MONITOR\\") + m.hwid };
         i.compat = { "*PNP09FF" };
+        return;
+    }
+    if (n.kind == K_XUSB) {
+        if (!n.joy) return;
+        const tt_joy_info &j = *n.joy;
+        i.cls = GUID_XNACOMPOSITE; i.cls_name = "XnaComposite"; i.service = "xusb22"; i.mfg = "Microsoft";
+        if (n.coll >= 0) {   /* a HID pad: what xinputhid's node is on Windows */
+            std::string base = n.id.substr(0, n.id.rfind('\\'));
+            i.desc = "XINPUT compatible HID device"; i.bus = GUID_BUS_HID; i.bus_desc = j.name;
+            i.hwids = { base, fmt("HID\\VID_%04X&PID_%04X&IG_00", j.vendor, j.product) };
+            i.compat = { "HID_DEVICE_SYSTEM_GAME", "HID_DEVICE_UP:0001_U:0005", "HID_DEVICE" };
+        } else {             /* a wired Xbox 360 pad's node (xusb22.inf) */
+            i.desc = "Xbox 360 Controller for Windows"; i.bus = GUID_BUS_USB; i.bus_desc = j.name;
+            i.hwids = { fmt("USB\\VID_%04X&PID_%04X&REV_%04X", j.vendor, j.product, j.version), fmt("USB\\VID_%04X&PID_%04X", j.vendor, j.product) };
+            i.compat = { "USB\\MS_COMP_XUSB10", "USB\\Class_FF&SubClass_5D&Prot_01", "USB\\Class_FF&SubClass_5D", "USB\\Class_FF" };
+        }
         return;
     }
     tt_hid_dev *d = tt_hid_get(n.dev);
@@ -382,6 +466,12 @@ bool node_prop(int ni, const DEVPROPKEY &k, Prop &p)
         if (k.pid == 2) { prop_val(p, DEVPROP_TYPE_UINT32, (ULONG)n.dev); return true; }   /* DISPLAYCONFIG target ID */
         return false;
     }
+    if (guid_eq(g, DEVPKEY_CONTAINER) && k.pid == 2 && n.kind == K_XUSB) {   /* a HID pad: its HID device's container */
+        if (n.coll >= 0) { prop_val(p, DEVPROP_TYPE_GUID, container_of(tt_hid_get(n.coll))); return true; }
+        if (!n.joy) return false;
+        GUID c = { fnv(n.id.c_str()), n.joy->vendor, n.joy->product, { 0x74, 0x74, (BYTE)(n.joy->bustype >> 8), (BYTE)n.joy->bustype, 'x', 'u', 's', 'b' } };
+        prop_val(p, DEVPROP_TYPE_GUID, c); return true;
+    }
     if (guid_eq(g, DEVPKEY_CONTAINER) && k.pid == 2 && n.kind != K_ADAPTER && n.kind != K_MONITOR && n.dev >= 0) { prop_val(p, DEVPROP_TYPE_GUID, container_of(tt_hid_get(n.dev))); return true; }
     if (guid_eq(g, DEVPKEY_BUSDESC) && k.pid == 4 && !i.bus_desc.empty() && n.kind != K_HID) { prop_wstr(p, i.bus_desc); return true; }
     return false;
@@ -436,6 +526,18 @@ int tt_devenum_driver_index(const std::string &id)
     int ni = find_id(id.c_str());
     if (ni < 0) { sync_nodes(); ni = find_id(id.c_str()); }
     return ni < 0 ? 0 : class_ordinal(ni);
+}
+
+/* the joystick id of a present XUSB interface path ("\\?\usb#vid_..#..#{ec87f1e3-...}"), or false */
+bool tt_xusb_path_lookup(const char *path, uint32_t *joy)
+{
+    int ni = find_iface(path, false);
+    if (ni < 0 || !node_copy(ni).present) ni = find_iface(path, true);
+    if (ni < 0) return false;
+    Node n = node_copy(ni);
+    if (n.kind != K_XUSB || !n.present) return false;
+    *joy = (uint32_t)n.dev;
+    return true;
 }
 
 bool tt_hid_path_lookup(const char *path, int *dev, int *coll)
@@ -514,6 +616,7 @@ HANDLE get_class_devs(const GUID *g, const std::string &enumerator, HANDLE exist
     DevSet *s;
     if (existing && existing != INVALID_HANDLE_VALUE) { if (!(s = get_set(existing))) return INVALID_HANDLE_VALUE; }
     else s = new_set(g && !(flags & (DIGCF_ALLCLASSES | DIGCF_DEVICEINTERFACE)) ? g : NULL);
+    if (!(flags & DIGCF_ALLCLASSES)) want_xusb(g);
     sync_nodes();
     int n = node_count();
     for (int i = 1; i < n; i++) {
@@ -1006,6 +1109,7 @@ static WINAPI CONFIGRET tt_CM_Get_DevNode_Registry_PropertyA(DWORD dn, ULONG p, 
 /* the interface list: paths of interfaces of class g (HID only), of one device or all, present or all */
 static std::string iface_list(const GUID *g, const std::string &dev, ULONG flags)
 {
+    want_xusb(g);
     sync_nodes();
     std::string all;
     if (g) {
@@ -1127,6 +1231,7 @@ struct Notif {
     GUID guid;
     std::string inst;
     int dev;                  /* handle filter: the HID device */
+    int xjoy;                 /* handle filter: the XUSB device (its joystick id), -1 */
     void *ctx;
     cm_cb cb;
     HWND hwnd;
@@ -1165,7 +1270,7 @@ void deliver(const Node &n, bool arrival)
                 r->cb((HANDLE)r, r->ctx, 7 /* DEVICEINSTANCEENUMERATED */, data.data(), (DWORD)data.size());
                 r->cb((HANDLE)r, r->ctx, 8 /* DEVICEINSTANCESTARTED */, data.data(), (DWORD)data.size());
             } else r->cb((HANDLE)r, r->ctx, 9 /* DEVICEINSTANCEREMOVED */, data.data(), (DWORD)data.size());
-        } else if (r->type == 1 && !arrival && n.kind == K_HID && n.dev == r->dev) {
+        } else if (r->type == 1 && !arrival && ((n.kind == K_HID && n.dev == r->dev) || (n.kind == K_XUSB && r->xjoy >= 0 && n.dev == r->xjoy))) {
             data.assign(32, 0);
             *(DWORD *)data.data() = 1;
             r->cb((HANDLE)r, r->ctx, 6 /* DEVICEREMOVECOMPLETE */, data.data(), (DWORD)data.size());
@@ -1281,12 +1386,13 @@ static WINAPI CONFIGRET tt_CM_Register_Notification(CM_NOTIFY_FILTER *f, void *c
     *out = NULL;
     if (f->cbSize != sizeof *f) return CR_INVALID_DATA;
     if (f->Flags & ~3u) return CR_INVALID_FLAG;
-    Notif *n = new Notif{ NOTIFY_MAGIC, f->FilterType, false, {}, "", -1, ctx, cb, NULL, false, 0 };
+    Notif *n = new Notif{ NOTIFY_MAGIC, f->FilterType, false, {}, "", -1, -1, ctx, cb, NULL, false, 0 };
     switch (f->FilterType) {
-    case 0: n->all = f->Flags & 1; if (!n->all) n->guid = f->u.ClassGuid; break;
+    case 0: n->all = f->Flags & 1; if (!n->all) { n->guid = f->u.ClassGuid; want_xusb(&n->guid); } break;
     case 1: {
         tt::Ref o = tt::handle(f->u.hTarget, 0);
         n->dev = o ? tt_hid_handle_dev(o.get()) : -1;
+        n->xjoy = o ? tt_xusb_handle_joy(o.get()) : -1;
         if (!o) { delete n; return CR_INVALID_DATA; }
         break;
     }
@@ -1316,11 +1422,12 @@ static WINAPI HANDLE tt_RegisterDeviceNotificationW(HANDLE recipient, void *filt
 {
     DWORD *hdr = (DWORD *)filter;
     if (!filter || hdr[0] < 12) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    Notif *n = new Notif{ NOTIFY_MAGIC, 3, false, {}, "", -1, NULL, NULL, (HWND)recipient, false, 0 };
+    Notif *n = new Notif{ NOTIFY_MAGIC, 3, false, {}, "", -1, -1, NULL, NULL, (HWND)recipient, false, 0 };
     if (hdr[1] == 5 /* DBT_DEVTYP_DEVICEINTERFACE */) {
         if (hdr[0] < sizeof(DEV_BROADCAST_DEVICEINTERFACE_)) { delete n; tt_set_last_error(ERROR_INVALID_DATA); return NULL; }
         n->all = flags & 4 /* DEVICE_NOTIFY_ALL_INTERFACE_CLASSES */;
         n->guid = ((DEV_BROADCAST_DEVICEINTERFACE_ *)filter)->dbcc_classguid;
+        if (!n->all) want_xusb(&n->guid);
     } else if (hdr[1] != 6 /* DBT_DEVTYP_HANDLE */) { delete n; tt_set_last_error(ERROR_INVALID_DATA); return NULL; }
     else n->type = 4;   /* handle notifications: accepted, nothing Titania reports */
     if (flags & 1 /* DEVICE_NOTIFY_SERVICE_HANDLE */) n->type = 4;   /* services get no window messages */

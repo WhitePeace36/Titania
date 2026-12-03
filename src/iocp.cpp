@@ -592,6 +592,7 @@ static bool cancel_all_kinds(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
     if (o->u.file.sock && tt_sock_cancel(o, ov, only)) any = true;
     if (o->u.file.watch && tt_dirwatch_cancel(o, ov, only)) any = true;
     if (o->u.file.hid && tt_hid_cancel(o, ov, only)) any = true;
+    if (o->u.file.xusb && tt_xusb_cancel(o, ov, only)) any = true;
     if (o->u.file.comm && tt_comm_cancel(o, ov, only)) any = true;
     if (tt_flocks_cancel(o, ov, only)) any = true;
     return any;
@@ -612,6 +613,7 @@ void tt_io_last_close(tt_object *o)
     if (o->u.file.pipe) tt_pipe_last_close(o);
     if (o->u.file.watch) tt_dirwatch_cancel(o, NULL);
     if (o->u.file.hid) tt_hid_cancel(o, NULL);
+    if (o->u.file.xusb) tt_xusb_cancel(o, NULL);
     if (o->u.file.comm) tt_comm_cancel(o, NULL, NULL);
     tt_flocks_cancel(o, NULL, NULL);
 }

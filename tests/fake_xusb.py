@@ -1,0 +1,128 @@
+"""Synthetic pads for tests/xusb.c (src/xusb.cpp, src/devenum.cpp).
+
+<dir>/input (TITANIA_INPUT_DIR): stream sockets standing in for evdev nodes, each connection gets the
+capability header and then every event (so several processes can read a pad):
+  event7  Xbox 360 pad (045e:028e, rumble), no hidraw node: its own XUSB device
+  event8  generic USB gamepad (0079:0006, DragonRise) whose input device sits below the hidraw device hidraw0 of
+          <dir>/hid (TITANIA_HID_ROOT), so its XUSB device shares that HID device's container
+<dir>/hid: the hidraw device (sysfs + a SOCK_SEQPACKET node, as tests/fake_hid.py).
+
+Steps, each after xusb.exe creates the file <dir>/<name>:
+  ready  plug both pads
+  go1    event7: A down, left stick right
+  go2    event7: guide down
+  go3    unplug event7
+Mode "loop" (manual GameInput checks): plug at once, then toggle A on both pads every 0.5 s.
+Usage: python3 -I tests/fake_xusb.py <dir> [timeout-seconds] [loop]
+"""
+import os, select, socket, struct, sys, time
+
+d = sys.argv[1]
+timeout = float(sys.argv[2]) if len(sys.argv) > 2 else 30
+loop = len(sys.argv) > 3 and sys.argv[3] == "loop"
+EV_FMT = "iiHHi" if os.environ.get("FAKE_PAD_32") else "llHHi"
+EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
+BTN_SOUTH, BTN_EAST, BTN_NORTH, BTN_WEST = 0x130, 0x131, 0x133, 0x134
+BTN_TL, BTN_TR, BTN_SELECT, BTN_START, BTN_MODE, BTN_THUMBL, BTN_THUMBR = 0x136, 0x137, 0x13a, 0x13b, 0x13c, 0x13d, 0x13e
+ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_HAT0X, ABS_HAT0Y = 0, 1, 2, 3, 4, 5, 0x10, 0x11
+
+def write(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb" if isinstance(data, bytes) else "w") as f: f.write(data)
+
+# the hidraw device: a USB gamepad with 12 buttons, 4 axes and a hat
+root = f"{d}/hid"
+PAD = bytes.fromhex("05010905a101" "05091901290c150025017501950c8102" "750495018101"
+                    "05010930093109320935150026ff00750895048102" "0939150025073500463b016514750495018142" "750495018101" "c0")
+usb = f"{root}/sys/devices/pci0000:00/0000:00:14.0/usb1/1-4"
+write(f"{usb}/idVendor", "0079\n"); write(f"{usb}/idProduct", "0006\n"); write(f"{usb}/bNumInterfaces", " 1\n")
+write(f"{usb}/bcdDevice", "0100\n"); write(f"{usb}/manufacturer", "DragonRise Inc.\n"); write(f"{usb}/product", "Generic USB Joystick\n")
+iface = f"{usb}/1-4:1.0"
+write(f"{iface}/bInterfaceNumber", "00\n"); write(f"{iface}/bInterfaceClass", "03\n")
+write(f"{iface}/bInterfaceSubClass", "00\n"); write(f"{iface}/bInterfaceProtocol", "00\n")
+hiddev = f"{iface}/0003:0079:0006.0001"
+write(f"{hiddev}/uevent", "DRIVER=hid-generic\nHID_ID=0003:00000079:00000006\nHID_NAME=DragonRise Inc. Generic USB Joystick\n"
+                          "HID_PHYS=usb-0000:00:14.0-4/input0\nHID_UNIQ=\nMODALIAS=hid:b0003g0001v00000079p00000006\n")
+write(f"{hiddev}/report_descriptor", PAD)
+os.makedirs(f"{hiddev}/input/input8", exist_ok=True)
+os.makedirs(f"{root}/sys/class/hidraw/hidraw0", exist_ok=True)
+os.makedirs(f"{root}/dev", exist_ok=True)
+if not os.path.islink(f"{root}/sys/class/hidraw/hidraw0/device"): os.symlink(hiddev, f"{root}/sys/class/hidraw/hidraw0/device")
+hidraw = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET); hidraw.bind(f"{root}/dev/hidraw0"); hidraw.listen(8); hidraw.setblocking(False)
+hid_conns = []
+os.makedirs(f"{d}/input", exist_ok=True)
+print("FAKE XUSB READY", flush=True)
+
+def header(name, vid, pid, ff, sys_path=None):
+    keys = [BTN_SOUTH, BTN_EAST, BTN_NORTH, BTN_WEST, BTN_TL, BTN_TR, BTN_SELECT, BTN_START, BTN_MODE, BTN_THUMBL, BTN_THUMBR]
+    h = f"TITANIA-PAD 1\nname {name}\nid {vid:04x} {pid:04x}\nkey {' '.join(hex(k) for k in keys)}\n"
+    for code, lo, hi in [(ABS_X, -32768, 32767), (ABS_Y, -32768, 32767), (ABS_RX, -32768, 32767), (ABS_RY, -32768, 32767),
+                         (ABS_Z, 0, 255), (ABS_RZ, 0, 255), (ABS_HAT0X, -1, 1), (ABS_HAT0Y, -1, 1)]:
+        h += f"abs {code} {lo} {hi}\n"
+    if sys_path: h += f"sys {sys_path}\n"
+    if ff: h += "ff\n"
+    return (h + "end\n").encode()
+
+class Pad:
+    def __init__(self, node, hdr):
+        os.makedirs(f"{d}/input", exist_ok=True)
+        self.path = f"{d}/input/{node}"; self.hdr = hdr; self.conns = []
+        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); self.s.bind(self.path); self.s.listen(8); self.s.setblocking(False)
+    def poll(self):
+        try:
+            while True:
+                c, _ = self.s.accept(); c.setblocking(True); c.sendall(self.hdr); self.conns.append(c)
+        except BlockingIOError: pass
+    def send(self, *events):
+        self.poll()
+        data = b"".join(struct.pack(EV_FMT, 0, 0, t, c, v) for t, c, v in events) + struct.pack(EV_FMT, 0, 0, EV_SYN, 0, 0)
+        for c in list(self.conns):
+            try: c.sendall(data)
+            except OSError: self.conns.remove(c)
+    def unplug(self):
+        for c in self.conns: c.close()
+        self.s.close(); os.unlink(self.path)
+
+def serve(seconds, pads):
+    end = time.time() + seconds
+    while True:
+        for p in pads: p.poll()
+        r, _, _ = select.select([hidraw] + hid_conns, [], [], 0.02)
+        for c in r:
+            if c is hidraw: hid_conns.append(hidraw.accept()[0]); continue
+            try: data = c.recv(4096)
+            except OSError: data = b""
+            if not data: hid_conns.remove(c); c.close()
+        if time.time() >= end: return
+
+def wait_file(name, pads):
+    end = time.time() + timeout
+    while not os.path.exists(f"{d}/{name}"):
+        if time.time() > end: sys.exit(f"fake_xusb: no {name}")
+        serve(0.02, pads)
+    print("fake_xusb:", name, flush=True)
+
+if loop:
+    xbox = Pad("event7", header("Microsoft X-Box 360 pad", 0x045E, 0x028E, True))
+    gen = Pad("event8", header("DragonRise Inc. Generic USB Joystick", 0x0079, 0x0006, False, f"{hiddev}/input/input8"))
+    end = time.time() + timeout; i = 0
+    while time.time() < end:
+        i += 1
+        for p in (xbox, gen): p.send((EV_KEY, BTN_SOUTH, i % 2), (EV_ABS, ABS_X, 16000 if i % 2 else 0))
+        for c in list(hid_conns):
+            try: c.send(bytes([0x01 if i % 2 else 0, 0, 0x80, 0x80, 0x80, 0x80, 0x0f]))
+            except OSError: hid_conns.remove(c)
+        serve(0.5, [xbox, gen])
+    sys.exit(0)
+
+wait_file("ready", [])
+xbox = Pad("event7", header("Microsoft X-Box 360 pad", 0x045E, 0x028E, True))
+gen = Pad("event8", header("DragonRise Inc. Generic USB Joystick", 0x0079, 0x0006, False, f"{hiddev}/input/input8"))
+pads = [xbox, gen]
+wait_file("go1", pads)
+xbox.send((EV_KEY, BTN_SOUTH, 1), (EV_ABS, ABS_X, 32767))
+wait_file("go2", pads)
+xbox.send((EV_KEY, BTN_MODE, 1))
+wait_file("go3", pads)
+xbox.unplug(); pads = [gen]
+wait_file("done", pads)

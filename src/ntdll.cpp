@@ -627,10 +627,10 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
     (void)apc; (void)ctx;
     tt::Ref o = tt::handle(h, 0);
     if (!o) return (NTSTATUS_)0xC0000008;   /* STATUS_INVALID_HANDLE */
-    if (o->type == TT_OBJ_FILE && o->u.file.hid) {
+    if (o->type == TT_OBJ_FILE && (o->u.file.hid || o->u.file.xusb)) {   /* XUSB (xusb.cpp): synchronous too, a wait blocks */
         DWORD n = 0, saved = tt_get_last_error();
         NTSTATUS_ st = 0;
-        if (!tt_hid_ioctl(o.get(), code, in, inl, out, outl, &n, NULL)) {
+        if (!(o->u.file.hid ? tt_hid_ioctl(o.get(), code, in, inl, out, outl, &n, NULL) : tt_xusb_ioctl(o.get(), code, in, inl, out, outl, &n, NULL))) {
             switch (tt_get_last_error()) {
             case 1784: st = (NTSTATUS_)0xC0000206; break;   /* STATUS_INVALID_BUFFER_SIZE */
             case ERROR_INVALID_PARAMETER: st = (NTSTATUS_)0xC000000D; break;

@@ -55,6 +55,7 @@ void tt_file_object_destroy(tt_object *o)
         extern void tt_pipe_release(tt_object *o);
         if (o->u.file.watch) tt_dirwatch_destroy(o);
         if (o->u.file.hid) tt_hid_release(o);   /* stops the reader before the fd closes */   /* completes a pending ReadDirectoryChangesW */
+        if (o->u.file.xusb) tt_xusb_release(o);   /* unlists the handle, ends its waits */
         if (o->u.file.comm) { extern void tt_comm_release(tt_object *o); tt_comm_release(o); }   /* stops the engine before the fd closes */
         if (o->u.file.pipe) tt_pipe_release(o);
         if (o->u.file.sock) tt_sock_destroy(o);   /* closes the fd */
@@ -144,6 +145,8 @@ static HANDLE create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp,
         extern HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags);
         return tt_pipe_open_client(wpath + 9, acc, flags);
     }
+    /* "\\?\...#{ec87f1e3-...}" (xusb.cpp) first: the XUSB side of a HID pad is "\\?\hid#...&ig_00#...#{ec87f1e3-...}" */
+    if (HANDLE xusb = tt_xusb_open(wpath, acc, flags)) return xusb;
     if (HANDLE hid = tt_hid_open(wpath, acc, flags)) return hid;   /* "\\?\hid#..." (hid.cpp) */
     { extern HANDLE tt_comm_open(const char *, DWORD, DWORD); if (HANDLE com = tt_comm_open(wpath, acc, flags)) return com; }   /* "COMn" (comm.cpp) */
     if (HANDLE dk = tt_disk_open(wpath, acc)) return dk;   /* \\.\PhysicalDriveN, \\.\C: (diskdev.cpp) */

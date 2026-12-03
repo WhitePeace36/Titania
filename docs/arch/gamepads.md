@@ -22,6 +22,13 @@ pads, xpad, xone/xpadneo, hid-playstation and hid-nintendo all appear the same w
   (#108, vendor/product ids). Builtin modules resolve ordinal imports through `"#N"`
   export names.
 - Nodes are never grabbed, so Steam and the desktop keep working.
+- **XUSB** (`src/xusb.cpp`, nodes in `src/devenum.cpp`): each pad XInput maps is also a device with the interface
+  `GUID_DEVINTERFACE_XUSB` (setup class XnaComposite, service `xusb22`), as XInput 1.4 and GameInput expect: an evdev-only
+  pad is `USB\VID_v&PID_p\6&..` of its own; a pad that is a hidraw device too is `HID\VID_v&PID_p&IG_00\9&..` under
+  that HID device's node and in its container (xinputhid's layout). Sony and Nintendo pads get none (Windows has no
+  XInput driver for them). The handles answer `IOCTL_XUSB_*` from XInput's state: information, capabilities, state
+  1.0/1.1, rumble and LED, battery, and pending waits (input, guide button, unplug) completed by the pad's listener.
+  Layouts: OpenXinput's reverse-engineered structures and the requests GameInput sends (`tests/xusb.c`).
 - **Windows.Gaming.Input** (`src/wgi.cpp`, activated through `RoGetActivationFactory` from
   `src/winrt.cpp`'s runtime class registry): `Gamepad` (the devices XInput maps; readings in WGI
   units, `Vibration` on the rumble motors, vendor button labels), `RawGameController` (every
@@ -77,8 +84,8 @@ Microsoft's own GameInput runs: the redistributable (`titania --install-redist g
   gets no input, as on Windows;
 - **devices**: GameInput's HID provider on Titania's hid.dll/setupapi/cfgmgr32 (hidraw): buttons, axes, hotplug.
   Pads it knows (its mappings: Xbox, DualSense, many others) are `Gamepad` devices; others are controllers.
-  Its XInput provider talks to the XUSB driver (`IOCTL_XINPUT_*` on `GUID_DEVINTERFACE_XUSB`), which Titania does not
-  emulate: evdev-only pads (xpad with no hidraw node) are not seen through GameInput yet.
+  Its XInput provider talks to the XUSB devices (below): every pad XInput maps is a `Gamepad` with XInput's layout,
+  including generic HID pads its mappings do not know; it skips the HID interface of a pad that has an XUSB side.
 - GameInput looks for `ntdll!wine_get_version`; Titania exports it only to EOS anti-cheat processes, so it takes the
   Windows paths (its HID support "on Wine 11 and later" is not used).
 

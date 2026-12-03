@@ -51,3 +51,10 @@ BOOL tt_hid_ioctl(tt_object *o, DWORD code, void *in, DWORD in_len, void *out, D
 bool tt_hid_cancel(tt_object *o, void *ov, tt_thread *only = nullptr);                                /* false when nothing matched */
 void tt_hid_release(tt_object *o);
 int tt_hid_handle_dev(tt_object *o);                                       /* device index of a HID handle */
+/* XUSB devices (src/xusb.cpp): XInput pads as the XUSB driver shows them; devenum.cpp lists their interface */
+bool tt_xusb_path_lookup(const char *path, uint32_t *joy);                 /* devenum.cpp: a present XUSB interface */
+HANDLE tt_xusb_open(const char *path, DWORD access, DWORD flags);          /* NULL: not an XUSB path */
+BOOL tt_xusb_ioctl(tt_object *o, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *ret, void *ov);
+bool tt_xusb_cancel(tt_object *o, void *ov, tt_thread *only = nullptr);
+void tt_xusb_release(tt_object *o);
+int tt_xusb_handle_joy(tt_object *o);                                      /* joystick id of an XUSB handle, -1 */
