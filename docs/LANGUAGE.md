@@ -25,4 +25,4 @@ vtables, so most of it would be `unsafe`).
 | Signal handlers must be async-signal-safe | The fault handler stays plain code: no allocation, no locks, no STL. |
 | Every function PE code calls uses the Microsoft ABI | `TT_WINAPI` (`ms_abi`) on free functions and COM virtual methods. Lambdas are never exported (they cannot carry the attribute reliably). |
 | Hidden costs in hot paths | Futex primitives stay hand-written. STL only for bookkeeping, never inside `EnterCriticalSection` or a Vulkan thunk. The ms_abi/SysV spill rule ([arch/process.md](arch/process.md)) applies. |
-| C libraries | libwayland, xkbcommon, Vulkan and libpulse headers are C with `extern "C"`; generated Wayland glue stays C; symbols referenced from assembly are `extern "C"`. |
+| C libraries | libwayland, xkbcommon, Vulkan and PipeWire headers are C with `extern "C"`; generated Wayland glue stays C; symbols referenced from assembly are `extern "C"`. |

@@ -18,7 +18,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends g++ make python3 pkg-config \
-            libwayland-dev wayland-protocols libxkbcommon-dev libpulse-dev libpixman-1-dev \
+            libwayland-dev wayland-protocols libxkbcommon-dev libpixman-1-dev \
             libfreetype-dev libfontconfig-dev libharfbuzz-dev libxml2-dev libxslt1-dev libpng-dev \
             libssl-dev libicu-dev zlib1g-dev libcurl4-openssl-dev libgl-dev libegl-dev \
             libpipewire-0.3-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev libavutil-dev \
@@ -33,7 +33,7 @@ jobs:
       - name: deps
         run: |
           pacman -Syu --noconfirm --needed gcc make python pkgconf git wayland wayland-protocols libxkbcommon \
-            libpulse pixman freetype2 fontconfig harfbuzz libxml2 libxslt libpng openssl icu zlib curl libglvnd \
+            pixman freetype2 fontconfig harfbuzz libxml2 libxslt libpng openssl icu zlib curl libglvnd \
             pipewire ffmpeg mingw-w64-gcc
       - uses: actions/checkout@v4
       - run: make -j4 runtime

@@ -7,8 +7,8 @@
    │ Titania builtins (C++, ms_abi): ntdll/kernel32 msvcrt/ucrt user32/gdi32 │
    │   vulkan-1  advapi32 (registry)  ws2_32  ole32+MMDevAPI  xinput  ...   │
    └────────────┬───────────────────────┬────────────────────┬────────────┘
-                │ futex/mmap/sockets/evdev│ libwayland-client   │ libvulkan   │ libpulse
-            Linux kernel             Wayland compositor     Mesa/NVIDIA   PipeWire/PulseAudio
+                │ futex/mmap/sockets/evdev│ libwayland-client   │ libvulkan   │ libpipewire
+            Linux kernel             Wayland compositor     Mesa/NVIDIA   PipeWire
 ```
 
 - **One process, no server.** Wine routes many operations through `wineserver` (window

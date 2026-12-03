@@ -9,7 +9,7 @@ checks on Weston; `make check32` runs the suite as 32-bit programs):
 - C++ exceptions, and SEH including hardware faults.
 - Persistent registry.
 - Winsock TCP/UDP/IPv6/DNS.
-- Audio ([com-audio.md](com-audio.md)) on native PipeWire, with the PulseAudio protocol as fallback: WASAPI render,
+- Audio ([com-audio.md](com-audio.md)) on PipeWire (the only backend): WASAPI render,
   capture, loopback, endpoint volume, sessions and device hotplug; waveOut/waveIn and
   PlaySound; builtin XAudio2 2.7-2.9 and X3DAudio. Verified by recording the sink.
 - XInput with hotplug and rumble.

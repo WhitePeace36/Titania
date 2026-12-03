@@ -119,6 +119,7 @@ before changing a subsystem, read its file in `docs/arch/` (below). `README.md` 
   from `tt_local_alloc`.
 
 ## Wayland and KDE
+- Titania is Wayland and PipeWire only: never add X11, XWayland, GLX, PulseAudio or ALSA code paths.
 - Standard Wayland protocols first. KDE-specific protocols only when nothing standard exists,
   and always optional (today only `kde_output_order_v1`).
 
@@ -126,8 +127,6 @@ before changing a subsystem, read its file in `docs/arch/` (below). `README.md` 
 - COM interfaces that Titania *calls* on objects from apps or native DLLs (DXGI, app callbacks)
   must not be declared in an anonymous namespace: with internal linkage and no implementation in
   the file, GCC devirtualises the call to `__cxa_pure_virtual` ("pure virtual method called").
-- An idle PulseAudio null sink renders up to 2 s ahead; tests keep a low-latency `pacat`
-  silence stream and wait 2.5 s. Real hardware and PipeWire don't do this.
 - Predefined `HKEY`s arrive sign-extended from 64-bit code (`0xFFFFFFFF80000002`).
 - `tests/audio.c` calls our C++ COM objects through mingw's C `lpVtbl` macros.
 - Modern mingw-w64 defaults to the UCRT: native DLLs (DXVK, VKD3D-Proton) import

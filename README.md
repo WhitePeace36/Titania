@@ -37,7 +37,7 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | Registry: persistent text hives, full `Reg*` A/W API, seeded Windows 10 / CPU / DirectX keys | ✅ |
 | Winsock: TCP/UDP, IPv4/IPv6, `select`/`WSAPoll`, `getaddrinfo`; `WSAEventSelect`, `WSAAsyncSelect` and the `WSAAsyncGetXByY` resolvers, wsock32 (own ordinals, Winsock 1.1), overlapped sockets on events/IOCP/APCs, `AcceptEx`/`ConnectEx`/`DisconnectEx` (epoll reactor) | ✅ |
 | IP Helper: adapters, interface tables, LUIDs, change notifications (netlink) | ✅ |
-| Audio: MMDevAPI/WASAPI (`IAudioClient3`, event/timer driven, clock, volume, capture, loopback, endpoint volume, sessions, hotplug) on native PipeWire, PulseAudio protocol as fallback; waveOut/waveIn, PlaySound; builtin XAudio2 2.7-2.9 (with xWMA) and X3DAudio; DirectSound | ✅ |
+| Audio: MMDevAPI/WASAPI (`IAudioClient3`, event/timer driven, clock, volume, capture, loopback, endpoint volume, sessions, hotplug) on PipeWire; waveOut/waveIn, PlaySound; builtin XAudio2 2.7-2.9 (with xWMA) and X3DAudio; DirectSound | ✅ |
 | Gamepads: XInput on evdev, hotplug, rumble, Xbox and PlayStation/Nintendo layouts, `XInputGetStateEx`; Windows.Gaming.Input, DirectInput | ✅ |
 | COM: `CoCreateInstance`/`CoGetClassObject` for builtin classes; OLE Automation (BSTR, VARIANT, SAFEARRAY) | ✅ |
 | MSXML 3/6 (`IXMLDOMDocument3`, XPath `selectNodes`) on libxml2 | ✅ |
@@ -63,33 +63,33 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 ## Build
 
 Requirements: g++ (C++20, GCC 13 or newer), make, python3, pkg-config, and the development files of
-Wayland, `wayland-protocols` (>= 1.45: pointer-warp), xkbcommon, libpulse, pixman, FreeType,
+Wayland, `wayland-protocols` (>= 1.45: pointer-warp), xkbcommon, PipeWire (headers only), pixman, FreeType,
 fontconfig, libxml2 (2.9 or newer), libxslt, libpng, OpenSSL 3, ICU (74 or newer), zlib and libcurl
 (libcurl and libxslt only as headers: they are loaded at run time), plus the glvnd GL and EGL
 headers (`GL/gl.h`, `GL/glext.h`, `EGL/egl.h`; generated GL thunks come from them). Optional at
-build time: HarfBuzz (Uniscribe shaping), PipeWire (native audio; headers only) and FFmpeg (Media
+build time: HarfBuzz (Uniscribe shaping) and FFmpeg (Media
 Foundation decoding). Vulkan headers are vendored.
 
 ```sh
 # Arch
-sudo pacman -S --needed base-devel python wayland wayland-protocols libxkbcommon libpulse pixman freetype2 \
-    fontconfig libxml2 libxslt libpng openssl icu zlib curl libglvnd harfbuzz pipewire ffmpeg
+sudo pacman -S --needed base-devel python wayland wayland-protocols libxkbcommon libpipewire pixman freetype2 \
+    fontconfig libxml2 libxslt libpng openssl icu zlib curl libglvnd harfbuzz ffmpeg
 # Ubuntu 24.04 (wayland-protocols 1.45 comes from noble-updates)
-sudo apt install g++ make python3 pkg-config libwayland-dev wayland-protocols libxkbcommon-dev libpulse-dev \
+sudo apt install g++ make python3 pkg-config libwayland-dev wayland-protocols libxkbcommon-dev libpipewire-0.3-dev \
     libpixman-1-dev libfreetype-dev libfontconfig-dev libxml2-dev libxslt1-dev libpng-dev libssl-dev \
-    libicu-dev zlib1g-dev libcurl4-openssl-dev libgl-dev libegl-dev libharfbuzz-dev libpipewire-0.3-dev \
+    libicu-dev zlib1g-dev libcurl4-openssl-dev libgl-dev libegl-dev libharfbuzz-dev \
     libavformat-dev libavcodec-dev libswscale-dev libswresample-dev libavutil-dev
 # Fedora
 sudo dnf install gcc-c++ make python3 pkgconf-pkg-config wayland-devel wayland-protocols-devel \
-    libxkbcommon-devel pulseaudio-libs-devel pixman-devel freetype-devel fontconfig-devel libxml2-devel \
+    libxkbcommon-devel pipewire-devel pixman-devel freetype-devel fontconfig-devel libxml2-devel \
     libxslt-devel libpng-devel openssl-devel libicu-devel zlib-devel libcurl-devel libglvnd-devel \
-    harfbuzz-devel pipewire-devel
+    harfbuzz-devel
 ```
 
 At runtime: a Vulkan loader and driver; OpenGL needs `libEGL.so.1`, `libOpenGL.so.0` and
-`libwayland-egl.so.1` (loaded on first use). Audio goes through PipeWire (pipewire-pulse) or
-PulseAudio. The 32-bit runtime (`make all32`) needs the same libraries for i386 (Arch multilib:
-`lib32-wayland lib32-libxkbcommon lib32-libpulse lib32-pixman lib32-freetype2 lib32-fontconfig
+`libwayland-egl.so.1` (loaded on first use). Audio is PipeWire only (`libpipewire-0.3.so.0`, loaded
+at run time; without a server programs get a silent null endpoint). The 32-bit runtime (`make all32`) needs the same libraries for i386 (Arch multilib:
+`lib32-wayland lib32-libxkbcommon lib32-libpipewire lib32-pixman lib32-freetype2 lib32-fontconfig
 lib32-libxml2 lib32-libpng lib32-openssl lib32-icu lib32-zlib`, see `packaging/arch/PKGBUILD`).
 
 `make` uses every CPU core by default (`-j$(nproc)`); an explicit `-jN` or `JOBS=N` overrides it.
@@ -98,15 +98,16 @@ lib32-libxml2 lib32-libpng lib32-openssl lib32-icu lib32-zlib`, see `packaging/a
 make all                  # all of it: 64- and 32-bit runtimes, both test suites' programs, deps/
 make                      # -> build/titania (= make runtime: the runtime for one ARCH)
 make deps                 # -> deps/: Titania's own DXVK (pinned master commit, built from source) and VKD3D-Proton
-make all32                # -> build32/titania, the 32-bit runtime (needs lib32-libpulse, lib32-pixman,
+make all32                # -> build32/titania, the 32-bit runtime (needs lib32-libpipewire, lib32-pixman,
                           #    lib32 Mesa/Vulkan, lib32-wayland ...; titania starts it for 32-bit programs)
 make check32              # the test suite as 32-bit programs (i686-w64-mingw32)
 ```
 
 Tests need a current `mingw-w64` (Ubuntu 24.04's 11.x lacks headers several tests use;
 `tests/ci_smoke.sh` runs the headless subset that CI runs). Optional: `clang` for the `__try` test,
-`weston` for the headless Wayland tests, and `pulseaudio` + `pulseaudio-utils` (the runner starts a private server with
-a null sink and records it to check that the tone arrived):
+`weston` for the headless Wayland tests, and `pipewire` + `wireplumber` with their tools (`pw-cli`, `pw-record`,
+`wpctl`; without a running server the runner starts a private one with a null sink and records it to check that
+the tone arrived):
 
 ```sh
 make check                                   # core + headless tests
@@ -228,7 +229,7 @@ dxvk-nvapi and d7vk, which Titania does not ship). `TITANIA_BUNDLED=0` skips Tit
 | `TITANIA_INHIBIT_SHORTCUTS` | `1` = a focused fullscreen window takes the compositor's shortcuts (Alt+Tab, the Windows key; `keyboard-shortcuts-inhibit-v1`); default off, so they keep working in fullscreen games as on Windows |
 | `TITANIA_EXPLICIT_SYNC` | `0`: swapchains on another process's window (a launcher's embedded browser) never use `linux-drm-syncobj-v1`; the presenter waits for the GPU as before |
 | `TITANIA_XP_STATS` | `1`: log what those swapchains cost: time in `vkQueuePresentKHR`, time from there to the commit and to the screen |
-| `TITANIA_AUDIO` | `null` = never connect to a sound server (silent real-time endpoint) |
+| `TITANIA_AUDIO` | `null` = never connect to PipeWire (silent real-time endpoint) |
 | `TITANIA_TICK_MS` | period at which the clocks in `KUSER_SHARED_DATA` (`TickCount`, `InterruptTime`, `SystemTime`) tick, in ms: `1` (default, finer than Windows on purpose: smoother for games that read the page) to `15.625` (Windows' tick); `timeBeginPeriod` can only make it finer. `GetTickCount`, `GetTickCount64` and `timeGetTime` always read the clock itself (1 ms) |
 | `TITANIA_LOCALE` | the Windows locale (`ja-JP`, `de_DE.UTF-8`); default from `LC_ALL`/`LC_CTYPE`/`LANG` (formats: `LC_TIME`). It also picks the ANSI and OEM code page as Windows does (`ja-JP` 932/932, `de-DE` 1252/850, `ru-RU` 1251/866, `en-US` 1252/437; Unicode-only locales UTF-8); a program whose manifest sets `activeCodePage` to `UTF-8` gets 65001 |
 | `TITANIA_ACP` | override the ANSI code page: a code page number (`932`, `1252`, ...; the OEM one follows) or `utf8` |
@@ -276,7 +277,7 @@ src/seh.cpp       x64 unwinding, exception dispatch, signals -> SEH   (+ seh_asm
 src/msvcrt.cpp    C runtime
 src/registry.cpp  advapi32 registry, persistent hives
 src/ws2_32.cpp    Winsock on BSD sockets
-src/audio.cpp     MMDevAPI/WASAPI on PulseAudio/PipeWire, avrt
+src/audio.cpp     MMDevAPI/WASAPI on PipeWire (src/audio_pw.cpp), avrt
 src/xinput.cpp    XInput on evdev
 src/user32.cpp    windows, messages, input, monitors, display modes, DPI
 src/wayland.cpp   Wayland backend (xdg-shell, subsurfaces, viewporter, seat, outputs)

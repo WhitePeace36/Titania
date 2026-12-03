@@ -17,14 +17,13 @@ url='https://github.com/WhitePeace36/Titania'
 # Titania is GPL-2.0-only; the bundled DXVK is Zlib, the bundled VKD3D-Proton LGPL-2.1-or-later
 license=('GPL-2.0-only' 'Zlib' 'LGPL-2.1-or-later')
 depends=(
-  glibc gcc-libs wayland libxkbcommon libpulse openssl libxml2 libxslt icu freetype2 fontconfig pixman libpng zlib libjpeg-turbo
+  glibc gcc-libs wayland libxkbcommon libpipewire openssl libxml2 libxslt icu freetype2 fontconfig pixman libpng zlib libjpeg-turbo
   vulkan-icd-loader
-  lib32-glibc lib32-gcc-libs lib32-wayland lib32-libxkbcommon lib32-libpulse lib32-openssl lib32-libxml2
+  lib32-glibc lib32-gcc-libs lib32-wayland lib32-libxkbcommon lib32-libpipewire lib32-openssl lib32-libxml2
   lib32-icu lib32-freetype2 lib32-fontconfig lib32-pixman lib32-libpng lib32-zlib lib32-libjpeg-turbo lib32-vulkan-icd-loader
 )
-makedepends=(git meson ninja glslang mingw-w64-gcc 'wayland-protocols>=1.45' pipewire ffmpeg lib32-pipewire)
+makedepends=(git meson ninja glslang mingw-w64-gcc 'wayland-protocols>=1.45' ffmpeg)
 optdepends=(
-  'pipewire: native PipeWire audio (else PulseAudio)'
   'ffmpeg: Media Foundation video and audio decoding (64-bit programs)'
   'lib32-ffmpeg: Media Foundation decoding for 32-bit programs'
   'lib32-libxslt: msxml XSLT (transformNode, XSLTemplate) for 32-bit programs'
