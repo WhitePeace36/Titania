@@ -339,7 +339,8 @@ run "shlwapi ShellMessageBoxW inserts" "MessageBox \[CapW\]: wide uvwxyz n=7" en
 run "process (CreateProcess, pipes, environment, suspended start, TerminateProcess, jobs, Nt thread and job calls)" "PROCESS OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania process.exe
 run "iocp (completion ports, overlapped file I/O, notification modes, job messages)" "IOCP OK" env TITANIA_STRICT=1 ../titania iocp.exe
 run "pipe (named pipes: overlapped server, IOCP, messages, cancel, broken pipe, cross-process client)" "PIPE OK" env TITANIA_STRICT=1 ../titania pipe.exe
-run "shared (inherited handles, handle lists, named mutexes/sections across processes, abandoned mutexes)" "SHARED OK" env TITANIA_STRICT=1 ../titania shared.exe
+run "shared (inherited handles, handle lists, named mutexes/sections across processes, abandoned mutexes, 500 and 10000 shared events: wake latency, relay CPU and threads, create/delete churn)" "SHARED OK" env TITANIA_STRICT=1 ../titania shared.exe
+run "shared relay start failures (TT_TEST_RELAY_STARTS=1: objects share the one running relay, none unwatched)" "SHARED RELAYFAIL OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TT_TEST_RELAY_STARTS=1 ../titania shared.exe relayfail
 run "fiber (switching, fiber data, per-fiber FLS, FP state, stacks, deletion)" "FIBER OK" env TITANIA_STRICT=1 ../titania fiber.exe
 run "dwrite (system collection, names, matching, faces, tables, loaders, outlines, rasterization, GDI interop)" "DWRITE OK" env TITANIA_STRICT=1 ../titania dwrite.exe
 run "wic (windowscodecs: factory, streams, palettes, bitmaps, converter exactness, scaler/clipper/flip, PNG/BMP/JPEG round trips, GIF/ICO/TIFF/DDS, metadata queries, component infos)" "WIC OK" env TITANIA_STRICT=1 ../titania wic.exe

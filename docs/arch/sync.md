@@ -43,7 +43,13 @@
     message queues, so `MsgWaitForMultipleObjects` is exact rather than polled.
   - Objects shared with other processes ([README.md](README.md#performance-design)) keep their state in a page under a
     process-shared lock taken after the local object lock; a relay thread runs the same wake
-    logic for changes made elsewhere.
+    logic for changes made elsewhere. `futex_waitv` takes 128 words and queues all of
+    them again on every call, so the objects live in groups of 31, one relay thread each (one
+    thread below 32 objects); past 32 relays groups fill to the hard 127 (10000 objects: 80
+    threads). A relay that cannot start leaves its objects to a running one (up to 127). Relays
+    block all signals and get 64 KiB of stack above the static TLS. The wait returns the word that woke it: the relay checks that
+    object only, and rescans its group only when the group changed or a word changed before the
+    wait began. No timeout, no per-wake walk of all objects; signallers pay nothing extra.
 - **ntsync backend (optional, not built).** Linux ≥ 6.14 ships `/dev/ntsync`, which implements NT
   semantics in the kernel (Wine 11 uses it). It would replace the futex fast paths with an
   ioctl per call (a syscall where Titania now needs none), so it only pays for cross-process

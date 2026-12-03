@@ -5,9 +5,9 @@
  *   - a memfd for an unnamed object inherited by a child (CreateProcess passes the fd)
  *   - a file in $XDG_RUNTIME_DIR/titania-<prefix hash>/ for a named object
  * The page holds a process-shared robust mutex (state changes), the state itself (same layout as
- * the process-local tt_*_state) and a futex word bumped on every change. Each process runs one
- * relay thread that waits on the futex words of all its shared objects (futex_waitv) and wakes
- * its local waiters, so tt_wait needs no cross-process waiter lists.
+ * the process-local tt_*_state) and a futex word bumped on every change. Relay threads wait on the
+ * futex words of all the process's shared objects (futex_waitv, one thread per 31 objects) and
+ * wake the local waiters, so tt_wait needs no cross-process waiter lists.
  *
  * Named objects: every process holding one keeps a shared flock on its file. A file nobody holds
  * (left behind by a crash) is recognised by a successful exclusive lock and reinitialised, so
@@ -18,6 +18,8 @@
 #include "titania.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <link.h>
+#include <signal.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -35,76 +37,149 @@ constexpr uint32_t PAGE_MAGIC = 0x4A425354;   /* "TSBJ" */
 constexpr size_t PAGE_SIZE_ = 4096;
 static_assert(sizeof(tt_shared_page) <= PAGE_SIZE_, "shared page");
 
-/* ---- relay ---- */
-struct reg_entry { tt_object *o; tt_shared_page *p; uint64_t id; uint32_t last_seq; };
-pthread_mutex_t reg_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<reg_entry> reg;
-uint32_t reg_ctl;             /* bumped when the set changes (private futex) */
-bool relay_started;
+/* ---- relay ----
+ * futex_waitv takes at most 128 words, and every call queues all of them again (on the test VM ~0.25 us per
+ * shared word, 25-50 us per wake for a full list of 128): so the registered objects live in groups of 31, each
+ * with its own relay thread (started with the group's first object; a process with few shared objects has
+ * one), and a wake costs ~10 us. With 32 relays the groups fill up to 127 (the hard limit: 127 objects and the
+ * control word) before another relay starts, so 10000 objects need 80 threads, not 323. A wake names the word
+ * that ended the wait: the relay looks at that object only. It rescans its group only when the group changed
+ * or the wait could not start because a word had changed meanwhile. A registration never moves to another
+ * group. */
+constexpr unsigned GROUP_SOFT = 31, GROUP_HARD = 127, SOFT_RELAYS = 32;
+constexpr size_t RELAY_STACK = 64 << 10;   /* on top of the static TLS glibc carves from it (x86-64: ~50 KB) */
+struct reg_entry { tt_object *o; tt_shobj *s; uint32_t last_seq; };
+struct reg_group {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    uint32_t ctl = 0;         /* bumped when the set changes (private futex) */
+    unsigned n = 0;           /* grows only under groups_lock (and lock), shrinks under lock */
+    bool running = false;     /* its relay thread started (under groups_lock) */
+    reg_entry e[GROUP_HARD];
+};
+pthread_mutex_t groups_lock = PTHREAD_MUTEX_INITIALIZER;   /* taken before a group's lock */
+std::vector<reg_group *> *groups;   /* never destroyed: no static destructor at exit while relays run */
+unsigned groups_unstarted;          /* groups whose relay could not start (retried on the next registration) */
+int relay_starts_left = -1;         /* test hook (TITANIA_TEST_HOOKS=1, TT_TEST_RELAY_STARTS=n): later thread starts fail */
 uint64_t next_local_id;
 
-struct futex_waitv_ { uint64_t val, uaddr; uint32_t flags, reserved; };
+struct futex_waitv_ { uint64_t val, uaddr; uint32_t flags, reserved; };   /* the same layout for 32-bit processes */
 constexpr uint32_t FUTEX2_SIZE_U32_ = 0x02, FUTEX2_PRIVATE_ = 128;
 
-void *relay_main(void *)
+void *relay_main(void *arg)
 {
+    reg_group *g = (reg_group *)arg;
     pthread_setname_np(pthread_self(), "tt-shobj-relay");
-    std::vector<futex_waitv_> w;
-    std::vector<tt_object *> fire;
+    futex_waitv_ w[GROUP_HARD + 1];
+    tt_object *fire[GROUP_HARD];
+    uint32_t ctl_seen = 0;
+    unsigned nw = 0;
+    long r = -1;              /* the first pass builds the list */
     for (;;) {
-        bool overflow;
+        unsigned nf = 0;
         {
-            tt::ScopedLock l(reg_lock);
-            w.clear();
-            w.push_back({ __atomic_load_n(&reg_ctl, __ATOMIC_ACQUIRE), (uint64_t)(uintptr_t)&reg_ctl, FUTEX2_SIZE_U32_ | FUTEX2_PRIVATE_, 0 });
-            for (const reg_entry &e : reg) {
-                if (w.size() >= 128) break;
-                w.push_back({ e.last_seq, (uint64_t)(uintptr_t)&e.p->seq, FUTEX2_SIZE_U32_, 0 });
-            }
-            overflow = reg.size() + 1 > 128;
-        }
-        struct timespec ts, *tp = NULL;
-        if (overflow) { clock_gettime(CLOCK_MONOTONIC, &ts); ts.tv_nsec += 10 * 1000000; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; } tp = &ts; }
-        syscall(SYS_futex_waitv, w.data(), (unsigned)w.size(), 0, tp, CLOCK_MONOTONIC);
-        fire.clear();
-        {
-            tt::ScopedLock l(reg_lock);
-            for (reg_entry &e : reg) {
-                uint32_t s = __atomic_load_n(&e.p->seq, __ATOMIC_ACQUIRE);
-                if (s == e.last_seq) continue;
+            tt::ScopedLock l(g->lock);
+            auto take = [&](reg_entry &e) {
+                uint32_t s = __atomic_load_n(&e.s->p->seq, __ATOMIC_ACQUIRE);
+                if (s == e.last_seq) return;
                 e.last_seq = s;
-                int r = __atomic_load_n(&e.o->refs, __ATOMIC_ACQUIRE);   /* skip objects being destroyed */
-                while (r > 0 && !__atomic_compare_exchange_n(&e.o->refs, &r, r + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
-                if (r > 0) fire.push_back(e.o);
+                int rf = __atomic_load_n(&e.o->refs, __ATOMIC_ACQUIRE);   /* skip objects being destroyed */
+                while (rf > 0 && !__atomic_compare_exchange_n(&e.o->refs, &rf, rf + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+                if (rf > 0) fire[nf++] = e.o;
+            };
+            uint32_t ctl = __atomic_load_n(&g->ctl, __ATOMIC_ACQUIRE);
+            if (r > 0 && ctl == ctl_seen) {   /* word r: its object only */
+                reg_entry &e = g->e[r - 1];
+                take(e);
+                w[r].val = e.last_seq;
+            } else {                          /* the group changed, or a word changed before the wait began */
+                ctl_seen = ctl;
+                w[0] = { ctl, (uint64_t)(uintptr_t)&g->ctl, FUTEX2_SIZE_U32_ | FUTEX2_PRIVATE_, 0 };
+                nw = 1 + g->n;
+                for (unsigned i = 0; i < g->n; i++) {
+                    take(g->e[i]);
+                    w[1 + i] = { g->e[i].last_seq, (uint64_t)(uintptr_t)&g->e[i].s->p->seq, FUTEX2_SIZE_U32_, 0 };
+                }
             }
         }
-        for (tt_object *o : fire) {
-            tt_obj_wake(o);
-            tt_object_release(o);
+        for (unsigned i = 0; i < nf; i++) {
+            tt_obj_wake(fire[i]);
+            tt_object_release(fire[i]);
         }
+        /* no timeout: every object of the group is in the list (a timespec here would also need the 64-bit layout) */
+        r = syscall(SYS_futex_waitv, w, nw, 0, NULL, CLOCK_MONOTONIC);
     }
     return NULL;
 }
-void reg_add(tt_object *o)
+void group_changed(reg_group *g)
 {
-    tt::ScopedLock l(reg_lock);
-    reg.push_back({ o, o->sh->p, o->sh->id, __atomic_load_n(&o->sh->p->seq, __ATOMIC_ACQUIRE) });
-    if (!relay_started) {
-        relay_started = true;
-        pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-        pthread_attr_setstacksize(&a, 128 << 10);
-        pthread_create(&th, &a, relay_main, NULL);
-        pthread_attr_destroy(&a);
-    }
-    __atomic_add_fetch(&reg_ctl, 1, __ATOMIC_RELEASE);
-    syscall(SYS_futex, &reg_ctl, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+    __atomic_add_fetch(&g->ctl, 1, __ATOMIC_RELEASE);
+    syscall(SYS_futex, &g->ctl, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
 }
-void reg_remove(tt_object *o)
+/* all signals blocked: process-directed signals go to Windows threads, never to a relay */
+size_t static_tls;   /* the PT_TLS sizes of the objects loaded at start (under groups_lock) */
+int add_tls(struct dl_phdr_info *info, size_t, void *)
 {
-    tt::ScopedLock l(reg_lock);
-    for (size_t i = 0; i < reg.size(); i++) if (reg[i].o == o) { reg[i] = reg.back(); reg.pop_back(); break; }
-    __atomic_add_fetch(&reg_ctl, 1, __ATOMIC_RELEASE);
-    syscall(SYS_futex, &reg_ctl, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+    for (int i = 0; i < info->dlpi_phnum; i++)
+        if (info->dlpi_phdr[i].p_type == PT_TLS) static_tls += info->dlpi_phdr[i].p_memsz + info->dlpi_phdr[i].p_align;
+    return 0;
+}
+bool start_relay(reg_group *g)
+{
+    if (!static_tls) { dl_iterate_phdr(add_tls, NULL); static_tls += 1; }
+    pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&a, (RELAY_STACK + static_tls + 4095) & ~(size_t)4095);
+    sigset_t all, old; sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &old);
+    int r = relay_starts_left == 0 ? EAGAIN : pthread_create(&th, &a, relay_main, g);
+    if (!r && relay_starts_left > 0) relay_starts_left--;
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    pthread_attr_destroy(&a);
+    return g->running = r == 0;
+}
+reg_group *find_group(unsigned cap, bool running)
+{
+    for (reg_group *c : *groups)   /* n only grows under groups_lock */
+        if (c->running == running && __atomic_load_n(&c->n, __ATOMIC_RELAXED) < cap) return c;
+    return NULL;
+}
+void reg_add(tt_object *o, tt_shobj *s)
+{
+    tt::ScopedLock gl(groups_lock);
+    if (!groups) {
+        groups = new std::vector<reg_group *>;
+        const char *h = getenv("TITANIA_TEST_HOOKS"), *n = getenv("TT_TEST_RELAY_STARTS");
+        if (h && h[0] == '1' && n) relay_starts_left = atoi(n);
+    }
+    if (groups_unstarted)
+        for (reg_group *c : *groups) if (!c->running && start_relay(c)) groups_unstarted--;
+    reg_group *g = find_group(groups->size() < SOFT_RELAYS ? GROUP_SOFT : GROUP_HARD, true);
+    if (!g) {
+        g = new reg_group;
+        if (start_relay(g)) groups->push_back(g);
+        else {   /* no thread: share a running relay up to the hard limit rather than leave the object unwatched */
+            reg_group *c = find_group(GROUP_HARD, true);
+            if (!c) c = find_group(GROUP_HARD, false);   /* every relay full: watched once a thread starts */
+            if (c) delete g, g = c;
+            else { groups->push_back(g); groups_unstarted++; }
+        }
+    }
+    tt::ScopedLock l(g->lock);
+    unsigned i = g->n;
+    g->e[i] = { o, s, __atomic_load_n(&s->p->seq, __ATOMIC_ACQUIRE) };
+    s->group = g; s->slot = i;
+    __atomic_store_n(&g->n, i + 1, __ATOMIC_RELAXED);
+    group_changed(g);
+}
+void reg_remove(tt_shobj *s)
+{
+    reg_group *g = (reg_group *)s->group;
+    if (!g) return;
+    tt::ScopedLock l(g->lock);
+    unsigned i = s->slot, last = g->n - 1;
+    if (i != last) { g->e[i] = g->e[last]; g->e[i].s->slot = i; }   /* (entries carry the tt_shobj: o->sh may already be NULL) */
+    __atomic_store_n(&g->n, last, __ATOMIC_RELAXED);
+    s->group = NULL;
+    group_changed(g);
 }
 
 /* ---- pages ---- */
@@ -134,7 +209,7 @@ tt_object *wrap(int fd, tt_shared_page *p, const char *path)
 {
     tt_object *o = tt_object_new((int)p->type);
     o->sh = new tt_shobj{ p, fd, path ? strdup(path) : NULL, file_id(fd) };
-    reg_add(o);
+    reg_add(o, o->sh);
     return o;
 }
 
@@ -241,7 +316,7 @@ bool tt_shobj_promote(tt_object *o)
     if (p == MAP_FAILED) { close(fd); return false; }
     init_page(p, o->type, o);
     o->sh = new tt_shobj{ p, fd, NULL, file_id(fd) };
-    reg_add(o);
+    reg_add(o, o->sh);
     return true;
 }
 tt_object *tt_shobj_attach(int fd)
@@ -261,7 +336,7 @@ void tt_shobj_destroy(tt_object *o)
 {
     tt_shobj *s = o->sh;
     o->sh = NULL;
-    reg_remove(o);
+    reg_remove(s);
     munmap(s->p, PAGE_SIZE_);
     if (s->path) ns_release(s->fd, s->path);
     close(s->fd);

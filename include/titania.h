@@ -625,8 +625,8 @@ typedef struct tt_object {
 /* ---- kernel objects shared between processes (shobj.cpp) ----
  * The state of a shared event/mutex/semaphore lives in a page (a memfd for inherited objects, a
  * file in the runtime directory for named ones) guarded by a process-shared robust mutex. State
- * changes bump a shared futex word; one relay thread per process waits on all of them
- * (futex_waitv) and wakes the local waiters, so tt_wait works unchanged. */
+ * changes bump a shared futex word; relay threads (one per 31 objects) wait on all of them
+ * (futex_waitv) and wake the local waiters, so tt_wait works unchanged. */
 struct tt_shared_page {
     uint32_t magic, type;                     /* TT_OBJ_EVENT / MUTEX / SEMAPHORE */
     uint32_t seq;                             /* futex: bumped on every state change */
@@ -634,7 +634,7 @@ struct tt_shared_page {
     pthread_mutex_t lock;                     /* PTHREAD_PROCESS_SHARED | PTHREAD_MUTEX_ROBUST */
     union { struct tt_event_state ev; struct tt_mutex_state mx; struct tt_sem_state sem; };
 };
-struct tt_shobj { struct tt_shared_page *p; int fd; char *path; uint64_t id; };
+struct tt_shobj { struct tt_shared_page *p; int fd; char *path; uint64_t id; void *group; unsigned slot; };   /* group/slot: its relay registration (shobj.cpp) */
 static inline struct tt_event_state *tt_evs(tt_object *o) { return o->sh ? &o->sh->p->ev : &o->u.event; }
 static inline struct tt_mutex_state *tt_mxs(tt_object *o) { return o->sh ? &o->sh->p->mx : &o->u.mutex; }
 static inline struct tt_sem_state *tt_sms(tt_object *o) { return o->sh ? &o->sh->p->sem : &o->u.sem; }

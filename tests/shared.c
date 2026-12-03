@@ -12,6 +12,7 @@ static int fails;
 
 static HANDLE H(const char *s) { return (HANDLE)(ULONG_PTR)strtoull(s, NULL, 16); }
 
+static int relay_child(HANDLE shm, HANDLE go, HANDLE ack, DWORD parent);
 static int child(int argc, char **argv)
 {
     const char *mode = argv[2];
@@ -99,6 +100,7 @@ static int child(int argc, char **argv)
         if (!m || WaitForSingleObject(m, 5000) != WAIT_OBJECT_0) return 50;
         ExitProcess(0);
     }
+    if (!strcmp(mode, "relay") && argc >= 7) return relay_child(H(argv[3]), H(argv[4]), H(argv[5]), (DWORD)strtoul(argv[6], NULL, 10));
     return 99;
 }
 
@@ -121,9 +123,224 @@ static DWORD finish(DWORD h)
     return code;
 }
 
+/* ---- many shared objects in one process (src/shobj.cpp, the relay threads) ----
+ * The child holds n shared events (named, or named and inherited alternately) and RL_EXTRA more; it waits on the one
+ * the parent names; the parent signals it and the child reports the wake latency (QPC, comparable across
+ * processes). Bug: one relay thread waited on at most 127 objects with one futex_waitv; the others were
+ * only looked at every 10 ms, so a waiter on the 128th and later objects woke up to 10 ms late. */
+#define RL_MAX 10000
+#define RL_EXTRA 40
+typedef struct {
+    LONG n, mixed;                    /* n objects; mixed: odd ones inherited (their handle values below), even ones named */
+    volatile LONG relay_threads;      /* the child's relay threads at the end */
+    ULONG64 inh[RL_MAX];
+    volatile LONG churn;              /* the child re-opens its extra objects in a loop */
+    volatile LONG64 t0, lat;          /* QPC: the parent's SetEvent, the child's wake - t0 (-1: timed out) */
+    volatile LONG64 relay_ns[4], idle_ns;   /* relay CPU per target (in order), -1: unreadable */
+} relay_shm;
+static void rl_name(char *b, size_t n, DWORD pid, const char *kind, int i) { snprintf(b, n, "tt_relay_%lu_%s%d", (unsigned long)pid, kind, i); }
+/* CPU time of this process's relay threads (schedstat: ns on the CPU), -1 if unreadable */
+static LONG64 relay_cpu_ns(LONG64 *threads)
+{
+    WIN32_FIND_DATAA fd; LONG64 sum = 0; *threads = 0;
+    HANDLE h = FindFirstFileA("Z:\\proc\\self\\task\\*", &fd);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    do {
+        char path[96], comm[64] = ""; unsigned long long ns = 0;
+        if (fd.cFileName[0] < '0' || fd.cFileName[0] > '9') continue;
+        snprintf(path, sizeof path, "Z:\\proc\\self\\task\\%s\\comm", fd.cFileName);
+        FILE *f = fopen(path, "r"); if (!f) continue;
+        if (!fgets(comm, sizeof comm, f)) comm[0] = 0;
+        fclose(f);
+        if (strncmp(comm, "tt-shobj-relay", 14)) continue;
+        snprintf(path, sizeof path, "Z:\\proc\\self\\task\\%s\\schedstat", fd.cFileName);
+        if (!(f = fopen(path, "r"))) continue;
+        if (fscanf(f, "%llu", &ns) == 1) { sum += (LONG64)ns; (*threads)++; }
+        fclose(f);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return sum;
+}
+static relay_shm *rl_shm; static HANDLE rl_extra[RL_EXTRA]; static DWORD rl_parent;
+static DWORD WINAPI rl_churn(void *p)
+{
+    (void)p; char n[64];
+    for (unsigned j = 0; rl_shm->churn; j++) {   /* drop and re-take registrations while the parent signals them */
+        int k = (int)(j % RL_EXTRA);
+        WaitForSingleObject(rl_extra[k], 0);
+        CloseHandle(rl_extra[k]);
+        rl_name(n, sizeof n, rl_parent, "x", k);
+        rl_extra[k] = OpenEventA(EVENT_ALL_ACCESS, FALSE, n);
+        if (!rl_extra[k]) return 1;
+        rl_name(n, sizeof n, rl_parent, "t", (int)(j % 7));   /* and a short-lived one the parent creates and deletes too */
+        HANDLE t = CreateEventA(NULL, FALSE, FALSE, n);
+        if (t) { WaitForSingleObject(t, 0); CloseHandle(t); }
+    }
+    return 0;
+}
+static int relay_child(HANDLE shm, HANDLE go, HANDLE ack, DWORD parent)
+{
+    relay_shm *s = (relay_shm *)MapViewOfFile(shm, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    static HANDLE h[RL_MAX]; char n[64];
+    if (!s || s->n > RL_MAX) return 110;
+    rl_shm = s; rl_parent = parent;
+    for (int i = 0; i < s->n; i++) {
+        if (s->mixed && (i & 1)) { h[i] = (HANDLE)(ULONG_PTR)s->inh[i]; continue; }
+        rl_name(n, sizeof n, parent, "e", i);
+        if (!(h[i] = OpenEventA(EVENT_ALL_ACCESS, FALSE, n))) return 111;
+    }
+    for (int i = 0; i < RL_EXTRA; i++) { rl_name(n, sizeof n, parent, "x", i); if (!(rl_extra[i] = OpenEventA(EVENT_ALL_ACCESS, FALSE, n))) return 112; }
+    HANDLE churn = NULL; LARGE_INTEGER f, t1; QueryPerformanceFrequency(&f);
+    LONG64 cpu0 = 0, thr; LONG last = -1; int seg = -1;
+    for (;;) {
+        LONG target; DWORD got;
+        if (!ReadFile(go, &target, sizeof target, &got, NULL) || got != sizeof target) return 113;
+        if (target == -2) {   /* idle: the relay CPU over 500 ms with nothing signalled */
+            LONG64 a = relay_cpu_ns(&thr); Sleep(500); LONG64 b = relay_cpu_ns(&thr);
+            s->idle_ns = a < 0 || b < 0 ? -1 : (b - a) * 2;
+            if (!WriteFile(ack, "i", 1, &got, NULL)) return 118;
+            continue;
+        }
+        if (target != last) {   /* a new target: the relay CPU of the last one */
+            LONG64 c = relay_cpu_ns(&thr);
+            if (seg >= 0 && seg < 4) s->relay_ns[seg] = cpu0 < 0 || c < 0 ? -1 : c - cpu0;
+            cpu0 = c; last = target; seg++;
+        }
+        if (target < 0) { s->relay_threads = (LONG)thr; break; }
+        if (s->churn && !churn) churn = CreateThread(NULL, 0, rl_churn, NULL, 0, NULL);
+        if (!WriteFile(ack, "r", 1, &got, NULL)) return 114;   /* about to wait */
+        DWORD r = WaitForSingleObject(h[target], 5000);
+        QueryPerformanceCounter(&t1);
+        s->lat = r == WAIT_OBJECT_0 ? (t1.QuadPart - s->t0) * 1000000 / f.QuadPart : -1;
+        if (!WriteFile(ack, "a", 1, &got, NULL)) return 115;
+    }
+    if (churn) { s->churn = 0; if (WaitForSingleObject(churn, 10000) != WAIT_OBJECT_0) return 116; DWORD c = 1; GetExitCodeThread(churn, &c); if (c) return 117; }
+    return 0;
+}
+static volatile LONG rl_stop;
+static HANDLE rl_ev[RL_MAX], rl_x[RL_EXTRA];
+static DWORD WINAPI rl_signaller(void *p)
+{
+    (void)p; char n[64];
+    for (unsigned j = 0; !rl_stop; j++) {
+        SetEvent(rl_x[j % RL_EXTRA]);
+        rl_name(n, sizeof n, GetCurrentProcessId(), "t", (int)(j % 7));
+        HANDLE t = CreateEventA(NULL, FALSE, FALSE, n);
+        SetEvent(t); CloseHandle(t);
+        if (!(j & 63)) Sleep(0);
+    }
+    return 0;
+}
+static int cmp_ll(const void *a, const void *b) { LONG64 x = *(const LONG64 *)a, y = *(const LONG64 *)b; return x < y ? -1 : x > y; }
+/* one child: the median wake latency (us) of each target over `rounds`; churn: with the create/delete stress */
+static void relay_run(BOOL mixed, const int *targets, int nt, int rounds, BOOL churn, LONG64 *median, LONG64 *worst, LONG64 *relay_ns_per_wake /* per target */, LONG64 *idle_ns_per_s, int nobj, LONG *threads)
+{
+    SECURITY_ATTRIBUTES inh = { sizeof inh, NULL, TRUE };
+    HANDLE map = CreateFileMappingW(INVALID_HANDLE_VALUE, &inh, PAGE_READWRITE, 0, sizeof(relay_shm), NULL);
+    relay_shm *s = map ? (relay_shm *)MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, 0) : NULL;
+    HANDLE go_r, go_w, ack_r, ack_w; char n[64];
+    CHECK(s && CreatePipe(&go_r, &go_w, &inh, 0) && CreatePipe(&ack_r, &ack_w, &inh, 0));
+    if (!s) return;
+    SetHandleInformation(go_w, HANDLE_FLAG_INHERIT, 0); SetHandleInformation(ack_r, HANDLE_FLAG_INHERIT, 0);
+    s->mixed = mixed; s->n = nobj;
+    for (int i = 0; i < nobj; i++) {
+        if (mixed && (i & 1)) { rl_ev[i] = CreateEventW(&inh, FALSE, FALSE, NULL); s->inh[i] = (ULONG64)(ULONG_PTR)rl_ev[i]; }
+        else { rl_name(n, sizeof n, GetCurrentProcessId(), "e", i); rl_ev[i] = CreateEventA(NULL, FALSE, FALSE, n); }
+        CHECK(rl_ev[i] != NULL);
+    }
+    for (int i = 0; i < RL_EXTRA; i++) { rl_name(n, sizeof n, GetCurrentProcessId(), "x", i); rl_x[i] = CreateEventA(NULL, FALSE, FALSE, n); CHECK(rl_x[i] != NULL); }
+    char args[128]; snprintf(args, sizeof args, "relay %p %p %p %lu", map, go_r, ack_w, (unsigned long)GetCurrentProcessId());
+    DWORD ph = run(args, TRUE, NULL, 0);
+    CloseHandle(go_r); CloseHandle(ack_w);
+    HANDLE sig = NULL;
+    if (churn) { s->churn = 1; rl_stop = 0; sig = CreateThread(NULL, 0, rl_signaller, NULL, 0, NULL); }
+    LARGE_INTEGER t0; DWORD got; char c;
+    if (idle_ns_per_s) {
+        LONG idle = -2;
+        if (!WriteFile(go_w, &idle, sizeof idle, &got, NULL) || !ReadFile(ack_r, &c, 1, &got, NULL) || c != 'i') { CHECK(!"relay child gone"); goto out; }
+        *idle_ns_per_s = s->idle_ns;
+    }
+    static LONG64 lat[64];
+    for (int k = 0; k < nt; k++) {
+        int lost = 0;
+        for (int r = 0; r < rounds && r < 64; r++) {
+            LONG target = targets[k];
+            if (!WriteFile(go_w, &target, sizeof target, &got, NULL) || !ReadFile(ack_r, &c, 1, &got, NULL) || c != 'r') { CHECK(!"relay child gone"); goto out; }
+            Sleep(2);   /* the child is asleep in its wait by now */
+            QueryPerformanceCounter(&t0); s->t0 = t0.QuadPart;
+            SetEvent(rl_ev[target]);
+            if (!ReadFile(ack_r, &c, 1, &got, NULL) || c != 'a') { CHECK(!"relay child gone"); goto out; }
+            lat[r] = s->lat;
+            if (s->lat < 0) lost++;
+        }
+        CHECK(lost == 0);   /* no lost wake-up */
+        qsort(lat, rounds, sizeof *lat, cmp_ll);
+        median[k] = lat[rounds / 2]; worst[k] = lat[rounds - 1];
+    }
+out:;
+    LONG end = -1;
+    WriteFile(go_w, &end, sizeof end, &got, NULL);
+    if (sig) { rl_stop = 1; WaitForSingleObject(sig, INFINITE); CloseHandle(sig); }
+    DWORD rc = finish(ph);
+    if (rc) printf("relay child exit %lu\n", rc);
+    CHECK(rc == 0);
+    if (threads) *threads = s->relay_threads;
+    for (int k = 0; k < nt && k < 4; k++) relay_ns_per_wake[k] = s->relay_ns[k] < 0 ? -1 : s->relay_ns[k] / rounds;
+    CloseHandle(go_w); CloseHandle(ack_r);
+    for (int i = 0; i < nobj; i++) CloseHandle(rl_ev[i]);
+    for (int i = 0; i < RL_EXTRA; i++) CloseHandle(rl_x[i]);
+    UnmapViewOfFile(s); CloseHandle(map);
+}
+/* relay threads that cannot start (run with TITANIA_TEST_HOOKS=1 TT_TEST_RELAY_STARTS=1: only the first one
+ * does): the objects share the running relay up to its hard limit (127). Bug: they went into a group nobody
+ * watched and their waiters never woke. */
+static void test_relay_start_fails(void)
+{
+    LONG64 med[2], worst[2], cpu[2]; LONG thr = -1;
+    static const int few[2] = { 40, 79 };
+    relay_run(FALSE, few, 2, 9, FALSE, med, worst, cpu, NULL, 80, &thr);
+    printf("relay wake latency, one relay thread allowed (median/worst us) 41st: %lld/%lld, 80th: %lld/%lld; %ld relay threads\n", med[0], worst[0], med[1], worst[1], (long)thr);
+    CHECK(med[0] >= 0 && med[0] < 1000 && med[1] >= 0 && med[1] < 1000);
+    CHECK(thr == 1);
+}
+static void test_many_shared(void)
+{
+    LONG64 med[4], worst[4], cpu[4], idle = -1;
+    /* all named, opened in order: the child's relay holds them at positions 1, 127, 128 and 500 */
+    static const int pos[4] = { 0, 126, 127, 499 };
+    relay_run(FALSE, pos, 4, 15, FALSE, med, worst, cpu, &idle, 500, NULL);
+    printf("relay wake latency (median/worst us) pos 1: %lld/%lld, 127: %lld/%lld, 128: %lld/%lld, 500: %lld/%lld; relay CPU per wake %lld/%lld/%lld/%lld ns, idle %lld ns/s\n",
+           med[0], worst[0], med[1], worst[1], med[2], worst[2], med[3], worst[3], cpu[0], cpu[1], cpu[2], cpu[3], idle);
+    for (int k = 0; k < 4; k++) CHECK(med[k] >= 0 && med[k] < 1000);
+    /* bug (32-bit): the relay passed a 32-bit timespec where futex_waitv reads a 64-bit one, the wait failed at once
+     * and the relay spun, walking all objects (2 ms of CPU per wake) */
+    for (int k = 0; k < 4; k++) CHECK(cpu[k] < 500000);
+    CHECK(idle < 100000);   /* bug: with more than 127 objects the relay walked them all every 10 ms */
+    /* named and inherited: the 300th and the 500th */
+    static const int t[2] = { 299, 499 };
+    relay_run(TRUE, t, 2, 15, FALSE, med, worst, cpu, NULL, 500, NULL);
+    printf("relay wake latency, named+inherited (median/worst us) 300th: %lld/%lld, 500th: %lld/%lld\n", med[0], worst[0], med[1], worst[1]);
+    CHECK(med[0] >= 0 && med[0] < 1000 && med[1] >= 0 && med[1] < 1000);
+    /* the same while both processes create, delete and signal other shared objects: no lost wake-ups */
+    relay_run(TRUE, t, 2, 15, TRUE, med, worst, cpu, NULL, 500, NULL);
+    printf("relay wake latency under create/delete churn (median/worst us) 300th: %lld/%lld, 500th: %lld/%lld\n", med[0], worst[0], med[1], worst[1]);
+    /* 10000 objects: groups of 31 up to 32 relays, then up to 127 each: 80 relays, not 323 */
+    static const int big[2] = { 4999, 9999 };
+    LONG thr = -1;
+    relay_run(FALSE, big, 2, 9, FALSE, med, worst, cpu, NULL, 10000, &thr);
+    printf("relay wake latency with 10040 objects (median/worst us) 5000th: %lld/%lld, 10000th: %lld/%lld; %ld relay threads\n", med[0], worst[0], med[1], worst[1], (long)thr);
+    CHECK(med[0] >= 0 && med[0] < 1000 && med[1] >= 0 && med[1] < 1000);
+    CHECK(thr > 0 && thr <= 80);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "child")) return child(argc, argv);
+    if (argc > 1 && !strcmp(argv[1], "relayfail")) {
+        test_relay_start_fails();
+        if (!fails) printf("SHARED RELAYFAIL OK\n");
+        return fails;
+    }
     SECURITY_ATTRIBUTES inh = { sizeof inh, NULL, TRUE };
 
     /* a named mutex owned here is seen as existing and owned by the other process */
@@ -295,6 +512,8 @@ int main(int argc, char **argv)
     CHECK(ReleaseMutex(am));
     CloseHandle(am);
     CHECK(OpenMutexW(SYNCHRONIZE, FALSE, L"TitaniaAbandonTest") == NULL && GetLastError() == ERROR_FILE_NOT_FOUND);
+
+    test_many_shared();
 
     /* handle flags */
     HANDLE e = CreateEventW(NULL, TRUE, FALSE, NULL), d = NULL; DWORD f = 9;
