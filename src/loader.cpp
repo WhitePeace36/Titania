@@ -2036,13 +2036,14 @@ tt_module *tt_load_library(const char *name, DWORD *err)
                 for (const std::string &n : imps) todo.push_back({ n, 0 });
                 scan_closure(nullptr, todo, files, missing);
             } else if (!by_path && !has_builtin && tt_redist_is_trigger(lname)) missing.push_back(lname);
-            if (!missing.empty() && scan_install(missing, false)) {
-                if (!by_path && (m = tt_find_module_by_name(name))) {   /* another thread loaded it while the lock was free */
-                    m->refcount++;
-                    pthread_mutex_unlock(&tt_loader_lock);
-                    return m;
-                }
-                if (!have_file) have_file = find_dll(name, path, sizeof path) && !tt_builtin_stub_file(path);
+            if (!missing.empty()) {
+                bool installed = scan_install(missing, false);
+                /* the lock was free: another thread may have loaded it meanwhile, also when nothing was installed (a
+                 * cancel, or another thread's window owns the entry; review 120 R1: looked up only after an install) */
+                if (!by_path) m = tt_find_module_by_name(name);
+                else if (char *rp = have_file ? realpath(path, NULL) : NULL) { m = module_by_file(rp); free(rp); }
+                if (m) { m->refcount++; pthread_mutex_unlock(&tt_loader_lock); return m; }
+                if (installed && !have_file) have_file = find_dll(name, path, sizeof path) && !tt_builtin_stub_file(path);
             }
         }
         /* not found: the runtime that has it installs in the background (a nested load must not wait under the loader
