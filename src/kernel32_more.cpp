@@ -7,8 +7,8 @@
  *  - GetProcessIdOfThread, GetSystemWow64Directory2, SetSystemTime/SetLocalTime (the host clock is
  *    not the program's to change: ERROR_PRIVILEGE_NOT_HELD, as for a standard user);
  *  - ntdll: RtlInitString, Rtl(Get|Set)LastWin32Error, RtlGetLastNtStatus, RtlUnicodeToMultiByteSize,
- *    LdrDisableThreadCalloutsForDll, LdrGetDllFullName, DbgPrintEx,
- *    DbgBreakPoint.
+ *    LdrDisableThreadCalloutsForDll, LdrGetDllFullName, DbgPrint(Ex), vDbgPrintEx(WithPrefix),
+ *    Nt(Query|Set)DebugFilterState, DbgBreakPoint.
  */
 #include "titania.h"
 #include "fingerprint.h"
@@ -287,14 +287,92 @@ static WINAPI LONG tt_LdrGetDllFullName(HMODULE m, USTRING_ *out)
     memcpy(out->Buffer, mod->win_path, n + 2);
     return 0;
 }
-static CDECL ULONG tt_DbgPrintEx(ULONG component, ULONG level, const char *fmt, ...)
+/* ---- DbgPrint: debug output, as ntdll's vDbgPrintExWithPrefixInternal does it ----
+ * The component filter (the kernel's Kd_<component>_Mask, set by NtSetDebugFilterState or the registry's Debug
+ * Print Filter): a message passes when its level bits meet Kd_WIN2000_Mask (ERROR, the default) or its component's
+ * mask (0 by default), so by default only ERROR-level messages pass. DbgPrint (component -1) is never filtered.
+ * A message that passes is formatted with ntdll's _vsnprintf (msvcrt.dll's conversions: %ws, %Z ANSI_STRING,
+ * %wZ UNICODE_STRING, %I64d) into 512 bytes and, while PEB.BeingDebugged is set, raised as DBG_PRINTEXCEPTION_C
+ * (the debugger's OUTPUT_DEBUG_STRING_EVENT; vectored handlers see it when the debugger does not take it), caught
+ * here as Windows' __except does. Without a debugger it goes to the kernel debugger there (none here: nothing is
+ * formatted, TITANIA_DEBUG=1 logs every message, filtered or not).
+ * (bug: va_start in this CDECL function was the SysV one: x64 arguments came from an unset register save area,
+ * empty strings and a crash for %s; glibc's conversions; and every message was formatted) */
+int tt_dbg_vsnprintf(char *buf, size_t size, const char *fmt, const void *args);   /* msvcrt_printf.cpp */
+bool tt_safe_strnlen(const void *p, size_t unit, size_t max, size_t *len);
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+constexpr ULONG DPFLTR_COMPONENTS = 160;   /* DPFLTR_ENDOFTABLE_ID of Windows 10 19041 is below this */
+constexpr ULONG DPFLTR_DEFAULT_ID_ = 101;
+static uint32_t kd_mask[DPFLTR_COMPONENTS];
+static uint32_t kd_win2000_mask = 1;       /* DPFLTR_ERROR_LEVEL */
+static uint32_t level_bits(ULONG level) { return (level < 32 ? 1u << level : level) & ~0x80000000u; }   /* DPFLTR_MASK */
+/* TRUE/FALSE, or STATUS_INVALID_PARAMETER_1 for a component past the table (-1: DPFLTR_DEFAULT_ID's mask) */
+static WINAPI NTSTATUS tt_NtQueryDebugFilterState(ULONG component, ULONG level)
 {
-    (void)component;
-    char buf[1024];
-    va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof buf, fmt ? fmt : "", ap); va_end(ap);
-    if (level <= 3 || tt_debug) tt_log("DbgPrintEx: %s", buf);       /* error..info levels, more with TITANIA_DEBUG */
+    if (component == ~0u) component = DPFLTR_DEFAULT_ID_;
+    if (component >= DPFLTR_COMPONENTS) return (NTSTATUS)0xC00000EF;
+    uint32_t bits = level_bits(level);
+    return ((__atomic_load_n(&kd_win2000_mask, __ATOMIC_RELAXED) | __atomic_load_n(&kd_mask[component], __ATOMIC_RELAXED)) & bits) ? 1 : 0;
+}
+/* the component's mask (Windows: SeDebugPrivilege, which a Titania process holds) */
+static WINAPI NTSTATUS tt_NtSetDebugFilterState(ULONG component, ULONG level, BOOLEAN state)
+{
+    if (component == ~0u) component = DPFLTR_DEFAULT_ID_;
+    if (component >= DPFLTR_COMPONENTS) return (NTSTATUS)0xC00000EF;
+    uint32_t bits = level_bits(level);
+    if (state) __atomic_fetch_or(&kd_mask[component], bits, __ATOMIC_RELAXED);
+    else __atomic_fetch_and(&kd_mask[component], ~bits, __ATOMIC_RELAXED);
     return 0;
 }
+struct dbgprint_raise { const char *s; ULONG n; };
+static void dbgprint_raise_call(void *p)
+{
+    dbgprint_raise *r = (dbgprint_raise *)p;
+    ULONG_PTR args[2] = { (ULONG_PTR)r->n + 1, (ULONG_PTR)r->s };
+    tt_RaiseException(0x40010006 /* DBG_PRINTEXCEPTION_C */, 0, 2, args);
+}
+static bool dbgprint_filter(const EXCEPTION_RECORD *rec, void *) { return rec->ExceptionCode == 0x40010006u; }
+static __thread bool in_dbgprint;   /* TEB.InDbgPrint: a DbgPrint from a handler of its own exception prints nothing */
+static NTSTATUS dbg_vprint(const char *prefix, ULONG component, ULONG level, const char *fmt, const void *args)
+{
+    if (in_dbgprint) return 0;
+    bool pass = component == ~0u || tt_NtQueryDebugFilterState(component, level) == 1;
+    bool debugger = tt_peb && *(volatile uint8_t *)(tt_peb + PEB_BeingDebugged);
+    if (!tt_debug && (!pass || !debugger)) return 0;   /* no reader: nothing formatted */
+    size_t n = 0;
+    if (!pass) {   /* TITANIA_DEBUG: Windows formats no filtered message, so neither does this log */
+        size_t fl;
+        if (fmt && tt_safe_strnlen(fmt, 1, (size_t)-1, &fl)) tt_log("DbgPrintEx (filtered, %u/%u), not formatted: %s%s", component, level, fmt, fl && fmt[fl - 1] == '\n' ? "" : "\n");
+        return 0;
+    }
+    /* Windows (vDbgPrintExWithPrefixInternal): 512 bytes; the prefix and _vsnprintf in a __try whose code is the
+     * result; a cut message ends in '\n' at 511, 512 long; buf[512] keeps the length + 1 read in bounds */
+    char buf[513];
+    if (prefix && !tt_safe_strnlen(prefix, 1, 512, &n)) return (NTSTATUS)0xC0000005;
+    if (n) memcpy(buf, prefix, n);
+    int r = fmt ? tt_dbg_vsnprintf(buf + n, 512 - n, fmt, args) : 0;
+    if (r == -3) return (NTSTATUS)0xC0000005;
+    if (r == -1) { buf[511] = '\n'; n = 512; }
+    else if (r >= 0) n += (size_t)r;
+    buf[n] = 0;
+    if (debugger) {
+        dbgprint_raise r = { buf, (ULONG)n };
+        DWORD code;
+        in_dbgprint = true;
+        tt_seh_guard(dbgprint_raise_call, &r, dbgprint_filter, nullptr, &code);
+        in_dbgprint = false;
+    }
+    else tt_log("DbgPrint: %s", buf);
+    return 0;
+}
+static CDECL ULONG tt_DbgPrint(const char *fmt, ...)
+{ tt_va_list ap; tt_va_start(ap, fmt); NTSTATUS r = dbg_vprint("", ~0u, 0, fmt, (const void *)ap); tt_va_end(ap); return (ULONG)r; }
+static CDECL ULONG tt_DbgPrintEx(ULONG component, ULONG level, const char *fmt, ...)
+{ tt_va_list ap; tt_va_start(ap, fmt); NTSTATUS r = dbg_vprint("", component, level, fmt, (const void *)ap); tt_va_end(ap); return (ULONG)r; }
+static WINAPI ULONG tt_vDbgPrintEx(ULONG component, ULONG level, const char *fmt, void *args)
+{ return (ULONG)dbg_vprint("", component, level, fmt, args); }
+static WINAPI ULONG tt_vDbgPrintExWithPrefix(const char *prefix, ULONG component, ULONG level, const char *fmt, void *args)
+{ return (ULONG)dbg_vprint(prefix, component, level, fmt, args); }
 /* DbgPrompt: the prompt goes to the kernel debugger, which reads the answer from its console; without a
  * kernel debugger (always, here) nothing is read: 0 characters, the response buffer untouched */
 static WINAPI ULONG tt_DbgPrompt(const char *prompt, char *response, ULONG max)
@@ -705,4 +783,6 @@ TT_EXPORTS("kernel32", kernel32_more,
 TT_EXPORTS("ntdll", ntdll_more,
     TT_X(RtlInitString), TT_X(RtlSetLastWin32Error), { "RtlSetLastWin32ErrorAndNtStatusFromNtStatus", (void *)tt_RtlSetLastWin32Error },
     TT_X(RtlGetLastWin32Error), TT_X(RtlGetLastNtStatus), TT_X(RtlUnicodeToMultiByteSize),
-    TT_X(LdrDisableThreadCalloutsForDll), TT_X(LdrGetDllFullName), TT_X(DbgPrintEx), TT_X(DbgBreakPoint), TT_X(DbgPrompt))
+    TT_X(LdrDisableThreadCalloutsForDll), TT_X(LdrGetDllFullName), TT_X(DbgPrint), TT_X(DbgPrintEx), TT_X(vDbgPrintEx), TT_X(vDbgPrintExWithPrefix),
+    TT_X(NtQueryDebugFilterState), { "ZwQueryDebugFilterState", (void *)tt_NtQueryDebugFilterState },
+    TT_X(NtSetDebugFilterState), { "ZwSetDebugFilterState", (void *)tt_NtSetDebugFilterState }, TT_X(DbgBreakPoint), TT_X(DbgPrompt))

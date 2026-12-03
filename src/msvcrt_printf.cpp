@@ -25,6 +25,25 @@
 #include <string>
 #include <vector>
 
+bool tt_mem_readable(const void *p, size_t n);                                  /* kernel32_ext.cpp: no faults */
+bool tt_mem_writable(void *p, size_t n);
+/* the length in units (1 or 2 bytes) of a string, at most max, read page by page after tt_mem_readable: false
+ * when a byte it needs is unreadable; for host code reading guest strings that may be bad */
+bool tt_safe_strnlen(const void *p, size_t unit, size_t max, size_t *len)
+{
+    uintptr_t a = (uintptr_t)p, ok_end = a;
+    size_t n = 0;
+    for (; n < max; n++, a += unit) {
+        if (a + unit > ok_end) {
+            uintptr_t pg_end = ((a + unit - 1) | 4095) + 1;
+            if (!tt_mem_readable((const void *)a, pg_end - a)) return false;
+            ok_end = pg_end;
+        }
+        if (unit == 1 ? !*(const char *)a : !(((const uint8_t *)a)[0] | ((const uint8_t *)a)[1])) break;
+    }
+    *len = n;
+    return true;
+}
 extern "C" int tt_crt_write_file(void *f, const char *s, size_t n);            /* msvcrt_io.cpp */
 extern "C" int tt_crt_write_file_w(void *f, const WCHAR *s, size_t n);        /* as fputwc writes them */
 extern "C" void tt_crt_invalid_parameter(void);                                /* msvcrt.cpp: calls the handler */
@@ -39,6 +58,7 @@ enum : uint64_t {
     O_THREE_DIGIT_EXP = 0x10, O_STANDARD_ROUNDING = 0x20,
     O_MSVCRT_DLL = 1ull << 40,       /* Titania's: msvcrt.dll's own exports (17 digits, hh = h, %n allowed) */
     O_POSITIONAL = 1ull << 41,       /* Titania's: the _p variants */
+    O_SAFE_PTRS = 1ull << 42,        /* Titania's: ntdll's DbgPrint, strings and %n probed, a bad pointer is out_buf::fault */
 };
 /* msvcrt.dll: _set_output_format(_TWO_DIGIT_EXPONENT); the UCRT: _set_printf_count_output */
 unsigned output_format;
@@ -169,6 +189,7 @@ template <class C> const C *parse_spec(const C *p, spec &s, uint64_t o, bool &ok
 /* ---------------------------------------------------------------- output */
 template <class C> struct out_buf {
     std::basic_string<C> s;
+    bool fault = false;   /* O_SAFE_PTRS: an unreadable string or unwritable %n pointer (STATUS_ACCESS_VIOLATION) */
     void put(C c, size_t n = 1) { s.append(n, c); }
     void put_ascii(const char *a, size_t n) { for (size_t i = 0; i < n; i++) s.push_back((C)(unsigned char)a[i]); }
     void put_ascii(const std::string &a) { put_ascii(a.data(), a.size()); }
@@ -435,6 +456,16 @@ template <class C> bool fmt_string(out_buf<C> &o, const spec &s, const void *ptr
 {
     bool wide = wants_wide<C>(s, opt);
     std::basic_string<C> body;
+    if ((opt & O_SAFE_PTRS) && ptr) {   /* exactly what the plain loads below read, probed first */
+        size_t n;
+        if (s.conv == 'Z') {
+            USHORT len; const void *b;
+            if (!tt_mem_readable(ptr, 2 * sizeof(void *))) { o.fault = true; return false; }
+            memcpy(&len, ptr, 2); memcpy(&b, (const uint8_t *)ptr + sizeof(void *), sizeof b);
+            if (b && !(wide && (len & 1)) && !tt_mem_readable(b, len)) { o.fault = true; return false; }
+        }
+        else if (!tt_safe_strnlen(ptr, wide ? 2 : 1, s.prec < 0 || sizeof(C) != 1 ? (size_t)-1 : (size_t)s.prec, &n)) { o.fault = true; return false; }
+    }
     if (s.conv == 'Z' && ptr) {   /* ANSI_STRING / UNICODE_STRING: Length in bytes, then the buffer */
         USHORT len; memcpy(&len, ptr, 2);
         const void *b; memcpy(&b, (const uint8_t *)ptr + sizeof(void *), sizeof b);
@@ -444,8 +475,8 @@ template <class C> bool fmt_string(out_buf<C> &o, const spec &s, const void *ptr
     }
     if (!ptr) body = widen_ascii<C>(wide && sizeof(C) == 2 ? "(null)" : "(null)");
     else if (s.conv != 'Z') {
-        if (wide) { const WCHAR *w = (const WCHAR *)ptr; size_t n = 0; while (w[n] && (s.prec < 0 || sizeof(C) == 1 || (int)n < s.prec)) n++; body = from_wide<C>(w, n); }
-        else { const char *a = (const char *)ptr; size_t n = 0; while (a[n] && (s.prec < 0 || sizeof(C) == 2 || (int)n < s.prec)) n++; body = from_narrow<C>(a, n); }
+        if (wide) { const WCHAR *w = (const WCHAR *)ptr; size_t n = 0; while ((s.prec < 0 || sizeof(C) == 1 || (int)n < s.prec) && w[n]) n++; body = from_wide<C>(w, n); }
+        else { const char *a = (const char *)ptr; size_t n = 0; while ((s.prec < 0 || sizeof(C) == 2 || (int)n < s.prec) && a[n]) n++; body = from_narrow<C>(a, n); }
     }
     cut(body, s.prec);
     emit_padded(o, s, std::basic_string<C>(), body, s.zero && !s.minus);
@@ -540,6 +571,7 @@ template <class C> bool format(out_buf<C> &o, const C *fmt, const uint8_t *ap, u
             void *ptr = (void *)(uintptr_t)s.val.u;
             int64_t cnt = (int64_t)o.s.size();
             if (!ptr) return false;
+            if ((opt & O_SAFE_PTRS) && !tt_mem_writable(ptr, s.isize == 8 ? 8 : s.hh ? 1 : s.h ? 2 : s.isize == (int)sizeof(void *) ? sizeof(void *) : 4)) { o.fault = true; return false; }
             if (s.isize == 8) *(int64_t *)ptr = cnt;
             else if (s.hh) *(int8_t *)ptr = (int8_t)cnt;
             else if (s.h) *(int16_t *)ptr = (int16_t)cnt;
@@ -658,6 +690,22 @@ static CDECL int tt___stdio_common_vswprintf_p(uint64_t opt, WCHAR *buf, size_t 
 static CDECL int tt__set_printf_count_output(int v) { return __atomic_exchange_n(&count_output, v ? 1 : 0, __ATOMIC_RELAXED); }
 static CDECL int tt__get_printf_count_output(void) { return __atomic_load_n(&count_output, __ATOMIC_RELAXED); }
 
+/* ---- ntdll's _vsnprintf for DbgPrint (kernel32_more.cpp): msvcrt.dll's conversions, Windows varargs (a
+ * va_list is a pointer to the arguments), no invalid-parameter handler, the format and string arguments probed;
+ * _vsnprintf's cut: the length (terminated below size, not at size), -1 when cut (size bytes, no terminator);
+ * -2 for a broken format, -3 for a bad pointer (Windows: STATUS_ACCESS_VIOLATION from its __try) ---- */
+int tt_dbg_vsnprintf(char *buf, size_t size, const char *fmt, const void *args)
+{
+    size_t fl;
+    if (fmt && !tt_safe_strnlen(fmt, 1, (size_t)-1, &fl)) return -3;
+    out_buf<char> o;
+    if (!format(o, fmt, (const uint8_t *)args, O_LEGACY_WIDE | O_LEGACY_MSVCRT | O_MSVCRT_DLL | O_THREE_DIGIT_EXP | O_SAFE_PTRS, nullptr)) return o.fault ? -3 : -2;
+    size_t n = o.s.size();
+    if (n > size) { memcpy(buf, o.s.data(), size); return -1; }
+    memcpy(buf, o.s.data(), n);
+    if (n < size) buf[n] = 0;
+    return (int)n;
+}
 /* ---- msvcrt.dll: the legacy options; locale-less, _l, _p and _s forms ---- */
 #define VA_BEGIN(last) tt_va_list ap_; tt_va_start(ap_, last); void *args = (void *)ap_
 #define VA_END() tt_va_end(ap_)

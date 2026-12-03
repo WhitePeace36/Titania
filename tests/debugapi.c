@@ -67,11 +67,27 @@ static unsigned __attribute__((noinline)) reg_probe(void)
     __asm__ volatile("movl $0x1111, %%eax\n\tint3\n\tnop\n\tmovl %%eax, %0" : "=r"(v) : : "eax", "memory");
     return v;
 }
+typedef ULONG (__cdecl *dbgprint_t)(const char *, ...);
+typedef ULONG (__cdecl *dbgprintex_t)(ULONG, ULONG, const char *, ...);
+typedef struct { USHORT Length, MaximumLength; char *Buffer; } ansi_string_t;
+static void dbg_prints(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    dbgprint_t p = (dbgprint_t)GetProcAddress(nt, "DbgPrint");
+    dbgprintex_t px = (dbgprintex_t)GetProcAddress(nt, "DbgPrintEx");
+    if (!p || !px) { OutputDebugStringA("no DbgPrint"); return; }
+    ansi_string_t a = { 3, 4, (char *)"abcdef" };
+    WCHAR wb[] = L"uvwxyz";
+    UNICODE_STRING u = { 4, 6, wb };
+    px(77 /* DPFLTR_IHVDRIVER_ID */, 3 /* INFO: filtered */, "filtered %s", "x");
+    p("D %s %ws %Z %wZ %I64d %d", "s1", L"w1", &a, &u, (long long)1 << 40, 7);
+}
 static int child_basic(void)
 {
     OutputDebugStringA("hello A");
     OutputDebugStringW(L"hello W");
     OutputDebugStringW(L"hello W2");
+    dbg_prints();                             /* DbgPrint: an ANSI OUTPUT_DEBUG_STRING_EVENT; the filtered one none */
     HANDLE t = CreateThread(NULL, 0, exits_42, NULL, 0, NULL);
     WaitForSingleObject(t, INFINITE);
     CloseHandle(t);
@@ -251,6 +267,97 @@ static BOOL ends_with(const WCHAR *s, const WCHAR *tail)
 
 /* ------------------------------------------------------------------ no debugger */
 
+static char dbgp_text[600];
+static ULONG_PTR dbgp_len;
+static volatile LONG dbgp_seen;
+static void *dbgp_nest;
+static LONG CALLBACK dbgp_veh(EXCEPTION_POINTERS *ep)
+{
+    EXCEPTION_RECORD *r = ep->ExceptionRecord;
+    if (r->ExceptionCode != 0x40010006 /* DBG_PRINTEXCEPTION_C */) return EXCEPTION_CONTINUE_SEARCH;
+    if (dbgp_seen++ == 0 && dbgp_nest) ((ULONG (__cdecl *)(const char *, ...))dbgp_nest)("nested");   /* prints nothing */
+    if (r->NumberParameters == 2) { dbgp_len = r->ExceptionInformation[0]; lstrcpynA(dbgp_text, (const char *)r->ExceptionInformation[1], sizeof dbgp_text); }
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+/* DbgPrint(Ex) as ntdll does it: the component filter (only ERROR by default; DbgPrint never filtered), ntdll's
+ * _vsnprintf (Windows varargs, %ws %Z %wZ %I64d), 512 bytes (a cut one ends in '\n'), bad pointers
+ * STATUS_ACCESS_VIOLATION, DBG_PRINTEXCEPTION_C while PEB.BeingDebugged is set
+ * (a VEH sees it when no debugger takes it; without one it is caught inside DbgPrint) */
+static void test_dbgprint(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    dbgprint_t p = (dbgprint_t)GetProcAddress(nt, "DbgPrint");
+    dbgprintex_t px = (dbgprintex_t)GetProcAddress(nt, "DbgPrintEx");
+    ULONG (WINAPI *vpx)(ULONG, ULONG, const char *, va_list) = (void *)GetProcAddress(nt, "vDbgPrintEx");
+    NTSTATUS (WINAPI *qf)(ULONG, ULONG) = (void *)GetProcAddress(nt, "NtQueryDebugFilterState");
+    NTSTATUS (WINAPI *sf)(ULONG, ULONG, BOOLEAN) = (void *)GetProcAddress(nt, "NtSetDebugFilterState");
+    CHECK(p && px && vpx && qf && sf);
+    if (!p || !px || !vpx || !qf || !sf) return;
+    CHECK(qf(77, 0) == 1 && qf(77, 1) == 0 && qf(77, 3) == 0 && qf(~0u, 0) == 1 && qf(~0u, 3) == 0);
+    CHECK(qf(77, 0x80000001) == 1 && qf(77, 0x80000000) == 0 && qf(77, 6) == 0);   /* > 31: a mask */
+    CHECK(qf(5000, 0) == (NTSTATUS)0xC00000EF /* STATUS_INVALID_PARAMETER_1 */);
+    BYTE *peb = (BYTE *)NtCurrentTeb()->ProcessEnvironmentBlock;
+    /* no debugger: nothing raised */
+    LPVOID h = AddVectoredExceptionHandler(1, dbgp_veh);
+    CHECK(p("x %s", "y") == 0 && dbgp_seen == 0);
+    peb[2] = 1;
+    ansi_string_t a = { 3, 4, (char *)"abcdef" };
+    WCHAR wb[] = L"uvwxyz";
+    UNICODE_STRING u = { 4, 6, wb };
+    dbgp_seen = 0;
+    CHECK(p("D %s %ws %Z %wZ %I64d %d", "s1", L"w1", &a, &u, (long long)1 << 40, 7) == 0);
+    CHECK(dbgp_seen == 1 && !strcmp(dbgp_text, "D s1 w1 abc uv 1099511627776 7") && dbgp_len == strlen(dbgp_text) + 1);
+    if (strcmp(dbgp_text, "D s1 w1 abc uv 1099511627776 7")) printf("DbgPrint gave '%s'\n", dbgp_text);
+    dbgp_seen = 0;
+    CHECK(px(77, 3, "info %s", "z") == 0 && dbgp_seen == 0);              /* filtered: nothing */
+    CHECK(px(77, 1, "warn") == 0 && dbgp_seen == 0);
+    CHECK(px(5000, 0, "bad component") == 0 && dbgp_seen == 0);
+    CHECK(px(77, 0, "err %d", 3) == 0 && dbgp_seen == 1 && !strcmp(dbgp_text, "err 3"));
+    CHECK(sf(77, 3, TRUE) == 0 && qf(77, 3) == 1 && qf(78, 3) == 0);
+    dbgp_seen = 0;
+    CHECK(px(77, 3, "info %s", "z") == 0 && dbgp_seen == 1 && !strcmp(dbgp_text, "info z"));
+    CHECK(sf(77, 3, FALSE) == 0 && qf(77, 3) == 0);
+    /* vDbgPrintEx: a Windows va_list */
+    {
+        dbgp_seen = 0;
+        ULONG_PTR args[2] = { (ULONG_PTR)"va", 5 };
+        va_list ap = (va_list)args;
+        CHECK(vpx(77, 0, "%s %d", ap) == 0 && dbgp_seen == 1 && !strcmp(dbgp_text, "va 5"));
+    }
+    /* 512 bytes at most */
+    char big[700]; memset(big, 'q', sizeof big - 1); big[sizeof big - 1] = 0;
+    dbgp_seen = 0;
+    CHECK(p("%s", big) == 0 && dbgp_seen == 1 && strlen(dbgp_text) == 512 && dbgp_text[511] == '\n' && dbgp_len == 513);
+    big[511] = 0; dbgp_seen = 0;   /* exactly 511: as it is */
+    CHECK(p("%s", big) == 0 && dbgp_seen == 1 && strlen(dbgp_text) == 511 && dbgp_len == 512);
+    big[511] = 'q';
+    /* bad pointers: STATUS_ACCESS_VIOLATION from ntdll's __try, nothing printed, the process alive */
+    {
+        char *pg = VirtualAlloc(NULL, 0x2000, MEM_RESERVE, PAGE_READWRITE);
+        VirtualAlloc(pg, 0x1000, MEM_COMMIT, PAGE_READWRITE);
+        memcpy(pg + 0x1000 - 2, "ab", 2);                              /* no terminator before the reserved page */
+        ansi_string_t ba = { 3, 4, (char *)8 };
+        UNICODE_STRING bu = { 4, 6, (WCHAR *)8 };
+        const NTSTATUS AV = (NTSTATUS)0xC0000005;
+        dbgp_seen = 0;
+        CHECK(p("%s", (char *)8) == (ULONG)AV && p("%ws", (WCHAR *)8) == (ULONG)AV);
+        CHECK(p("%Z", (void *)8) == (ULONG)AV && p("%wZ", (void *)8) == (ULONG)AV);
+        CHECK(p("%Z", &ba) == (ULONG)AV && p("%wZ", &bu) == (ULONG)AV);
+        CHECK(p("x %s", pg + 0x1000 - 2) == (ULONG)AV && p((const char *)8) == (ULONG)AV);
+        CHECK(px(77, 0, "%s", (char *)8) == (ULONG)AV && dbgp_seen == 0);
+        CHECK(px(77, 3, "%s", (char *)8) == 0 && dbgp_seen == 0);      /* filtered: never formatted */
+        CHECK(p("%.2s", pg + 0x1000 - 2) == 0 && dbgp_seen == 1 && !strcmp(dbgp_text, "ab"));   /* the precision stops first */
+        VirtualFree(pg, 0, MEM_RELEASE);
+    }
+    /* a DbgPrint from the handler of its own exception: nothing (TEB.InDbgPrint) */
+    dbgp_seen = 0; dbgp_nest = (void *)p;
+    CHECK(p("outer") == 0 && dbgp_seen == 1 && !strcmp(dbgp_text, "outer"));
+    dbgp_nest = NULL;
+    RemoveVectoredExceptionHandler(h);
+    /* nobody takes it: caught inside DbgPrint, as Windows' __except */
+    CHECK(p("unseen %s", "s") == 0);
+    peb[2] = 0;
+}
 static void test_not_debugged(void)
 {
     CHECK(!IsDebuggerPresent());
@@ -478,7 +585,8 @@ static void test_created(void)
             if (ods == 1) CHECK(!o->fUnicode && o->nDebugStringLength == 8 && !strcmp(buf, "hello A"));
             if (ods == 2) { CHECK(o->fUnicode && o->nDebugStringLength == 8 && !wcscmp((WCHAR *)buf, L"hello W")); use_ex = FALSE; }
             if (ods == 3) CHECK(!o->fUnicode && !strcmp(buf, "hello W2"));   /* WaitForDebugEvent: the ANSI string */
-            if (ods == 4) { CHECK(!strcmp(buf, "R 1 2222 1")); if (strcmp(buf, "R 1 2222 1")) printf("child says %s\n", buf); }
+            if (ods == 4) { CHECK(!o->fUnicode && !strcmp(buf, "D s1 w1 abc uv 1099511627776 7")); if (strcmp(buf, "D s1 w1 abc uv 1099511627776 7")) printf("DbgPrint gave '%s'\n", buf); }
+            if (ods == 5) { CHECK(!strcmp(buf, "R 1 2222 1")); if (strcmp(buf, "R 1 2222 1")) printf("child says %s\n", buf); }
             break;
         }
         case CREATE_THREAD_DEBUG_EVENT:
@@ -501,8 +609,8 @@ static void test_created(void)
         CHECK(ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, status));
     }
     CHECK(created && exited && replayed && thread_ok && worker);
-    CHECK(bps == 2 && steps == 1 && ods == 4 && e1 == 1 && e2_first == 1 && e2_second == 1);
-    if (!(bps == 2 && steps == 1 && ods == 4 && e1 == 1 && e2_first == 1 && e2_second == 1))
+    CHECK(bps == 2 && steps == 1 && ods == 5 && e1 == 1 && e2_first == 1 && e2_second == 1);
+    if (!(bps == 2 && steps == 1 && ods == 5 && e1 == 1 && e2_first == 1 && e2_second == 1))
         printf("bps %d steps %d ods %d e1 %d e2 %d/%d\n", bps, steps, ods, e1, e2_first, e2_second);
     /* after EXIT_PROCESS: nothing more; its id is no longer ours */
     SetLastError(0xdeadbeef);
@@ -653,10 +761,11 @@ static void test_cross(void)
         }
         case OUTPUT_DEBUG_STRING_EVENT: {
             char buf[64] = { 0 };
-            if (++ods == 4) {
+            if (++ods >= 4) {   /* 4: the child's DbgPrint, 5: its result */
+                const char *want = ods == 4 ? "D s1 w1 abc uv 1099511627776 7" : "R 1 2222 1";
                 CHECK(ev.u.DebugString.nDebugStringLength < sizeof buf && read_mem(pi.hProcess, ev.u.DebugString.lpDebugStringData, buf, ev.u.DebugString.nDebugStringLength));
-                CHECK(!strcmp(buf, "R 1 2222 1"));
-                if (strcmp(buf, "R 1 2222 1")) printf("32-bit child says %s\n", buf);
+                CHECK(!strcmp(buf, want));
+                if (strcmp(buf, want)) printf("other-architecture child says %s\n", buf);
             }
             break;
         }
@@ -664,7 +773,7 @@ static void test_cross(void)
         }
         CHECK(ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, status));
     }
-    CHECK(created && exited && bps == 2 && ods == 4);
+    CHECK(created && exited && bps == 2 && ods == 5);
     CHECK(WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
 }
@@ -1199,6 +1308,7 @@ int main(int argc, char **argv)
     if (argc >= 3 && !strcmp(argv[1], "mid")) return mid(atoi(argv[2]));
     setvbuf(stdout, NULL, _IONBF, 0);
     test_not_debugged();
+    test_dbgprint();
     test_hw_breakpoints();
     test_created();
     test_attach();
