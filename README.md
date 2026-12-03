@@ -22,6 +22,7 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 |---|---|
 | PE32+ loader (relocations, imports/exports, forwarders, API sets, static TLS, PEB->Ldr) | ✅ |
 | TEB/PEB on `%gs`, threads, TLS/FLS | ✅ |
+| Windows debugger API: `DEBUG_PROCESS`, attach/detach, all debug events, thread contexts, single steps, hardware breakpoints (perf_event), remote minidumps; `IsDebuggerPresent` true only for such a debugger | ✅ |
 | Sync: events, mutexes, semaphores, timers, `WaitForMultipleObjects` (any/all), APCs, CRITICAL_SECTION, SRW, condition variables, WaitOnAddress, InitOnce | ✅ |
 | x64 SEH: C++ exceptions, `__try/__except/__finally`, hardware faults → exceptions | ✅ |
 | Files: drive mapping, case-insensitive paths, Win32 path normalisation, find, mappings, CRT stdio; share modes, delete/rename semantics and running images across processes | ✅ |

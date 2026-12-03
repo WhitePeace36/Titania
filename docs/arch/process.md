@@ -210,3 +210,38 @@ A complete x64 SEH implementation:
 Limitation: an exception thrown from a WndProc called by `DispatchMessage` cannot unwind
 *through* `DispatchMessage` to a handler further up. Fixing it means teaching the unwinder
 to step host frames with their DWARF CFI (roadmap).
+
+## The Windows debugger API (`src/debugapi.cpp`)
+
+A Windows debugger (x64dbg, WinDbg's user mode, a launcher's crash reporter) debugs another
+Titania process without ptrace: the debuggee reports its own events.
+
+- **Connection.** `CreateProcess(DEBUG_PROCESS | DEBUG_ONLY_THIS_PROCESS)` and
+  `DebugActiveProcess` hand the debuggee one end of a `SOCK_SEQPACKET` pair through its handle
+  broker (`HB_DEBUG`, same user and integrity level). A native port thread in the debuggee reads
+  the debugger's replies. The debug object lives per debugger thread, as on Windows.
+- **Events.** CREATE_PROCESS (image file handle, base, start address, TEB), LOAD_DLL for the
+  static imports, the initial breakpoint (ntdll's `DbgBreakPoint` after the imports are loaded,
+  `LdrpDoDebuggerBreak`), CREATE/EXIT_THREAD, LOAD/UNLOAD_DLL with `lpImageName` pointing at
+  the loader entry's name pointer, OUTPUT_DEBUG_STRING, EXCEPTION first chance (before the
+  vectored handlers) and second chance (instead of the top-level filter), EXIT_PROCESS. An attach
+  reports the running process (CREATE_PROCESS, its threads and DLLs) and breaks in through a
+  thread at `DbgUiRemoteBreakin`.
+- **Stopping.** The reporting thread waits until `ContinueDebugEvent`; the other threads are
+  suspended meanwhile. `DBG_REPLY_LATER` makes the thread report the event again. Get/Set
+  ThreadContext of a thread stopped at an exception read and change the context it resumes with
+  (also from a 64-bit debugger on a 32-bit debuggee, `Wow64GetThreadContext`; a 32-bit debugger
+  can not debug a 64-bit process: ERROR_NOT_SUPPORTED).
+- **Ending.** The debugger's end closes the port: the debuggee dies with it unless
+  `DebugSetProcessKillOnExit(FALSE)` or `DebugActiveProcessStop` detached it.
+- **Honest answers.** `IsDebuggerPresent` (PEB `BeingDebugged`), `CheckRemoteDebuggerPresent`,
+  `ProcessDebugPort/ObjectHandle/Flags` say true only for a debugger of this API; Linux ptrace
+  and gdb are never reported. `ThreadHideFromDebugger` hides a thread's events.
+- **Single steps and hardware breakpoints.** `EFlags.TF` and int3 become EXCEPTION_SINGLE_STEP
+  and EXCEPTION_BREAKPOINT; a context with TF or RF resumes through `iret`. DR0-DR3/DR7 are
+  `perf_event_open` breakpoints (no root; `perf_event_paranoid` <= 2) that deliver SIGTRAP to the
+  thread, with DR6 rebuilt from the event. A step that enters Titania's own code ends there
+  (the next exception is reported at the program's next trap).
+- **Minidumps.** `MiniDumpWriteDump` of another process (same architecture) reads its threads
+  through the broker (`HB_TTHREAD`), its modules from `PEB->Ldr` and its stacks with
+  `ReadProcessMemory`; `ClientPointers` exception pointers are read from the dumped process.

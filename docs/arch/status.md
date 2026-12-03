@@ -22,6 +22,9 @@ checks on Weston; `make check32` runs the suite as 32-bit programs):
   A shared memfd page carries the exact command line, the environment block, the
   `CREATE_SUSPENDED` gate and the 32-bit exit code. A native epoll thread on pidfds signals
   process objects and job completion ports. Only the three standard handles are inherited.
+- The Windows debugger API (`debugapi.cpp`, [process.md](process.md)): debugging a child or an attached process
+  with all debug events, first/second chance exceptions, thread contexts, single steps, hardware breakpoints,
+  remote minidumps; debugger checks answer truthfully.
 - I/O completion ports and overlapped I/O (`iocp.cpp`): seekable files complete at once and
   still queue packets, except `FILE_FLAG_NO_BUFFERING` handles, whose transfers always report pending
   (cached data is still read inline) and must be sector-aligned, as on Windows; a port is waitable while packets are queued; pipes of overlapped handles pend on a worker (poll on the fd and a
