@@ -353,9 +353,16 @@ public:
     LONGLONG frame_pts_ = NO_PTS;
     unsigned frame_serial_ = 0, ticked_serial_ = 0;
     ULONG frames_ = 0;           /* atomic */
-    /* TransferVideoFrame scratch */
+    /* TransferVideoFrame scratch. The composed picture leaves xfer_lock_ before it is written to the
+     * surface: the write takes the D3D11 context lock (or the WIC bitmap's lock), and another application
+     * thread may hold that lock (ID3D10Multithread::Enter) while it waits for xfer_lock_ in its own transfer. */
     pthread_mutex_t xfer_lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<uint8_t> img_, img2_;
+    void give_back(std::vector<uint8_t> &slot, std::vector<uint8_t> &buf)   /* keeps the bigger allocation */
+    {
+        tt::ScopedLock x(xfer_lock_);
+        if (slot.capacity() < buf.capacity()) slot.swap(buf);
+    }
     SwsSlot sws_scale_, sws_nv12_;
 
     void ref() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -1429,23 +1436,34 @@ public:
         }
         if (d.SampleCount > 1 || d.Usage == D3D11_USAGE_IMMUTABLE_) return E_INVALIDARG;
         if (d.Format == DXGI_NV12_ && ((d.Width | d.Height) & 1)) return E_INVALIDARG;
-        tt::ScopedLock x(xfer_lock_);
-        HRESULT hr = compose(d.Width, d.Height, rgba, src, dst, border);
-        if (hr < 0) return hr;
-        if (d.Format != DXGI_NV12_) return tt_mf_d3d11_write(tex, 0, img_.data(), d.Width * 4);
+        std::vector<uint8_t> pic;
+        UINT pitch = d.Width * 4;
+        bool nv12 = d.Format == DXGI_NV12_;
+        {
+            tt::ScopedLock x(xfer_lock_);
+            HRESULT hr = compose(d.Width, d.Height, rgba, src, dst, border);
+            if (hr < 0) return hr;
+            if (!nv12) pic.swap(img_);
+            else {
 #ifdef TT_HAVE_FFMPEG
-        img2_.resize((size_t)d.Width * d.Height * 3 / 2);
-        SwsContext *c = sws(sws_nv12_, (int)d.Width, (int)d.Height, AV_PIX_FMT_BGRA, (int)d.Width, (int)d.Height, AV_PIX_FMT_NV12);
-        if (!c) return E_FAIL;
-        const uint8_t *in[4] = { img_.data(), nullptr, nullptr, nullptr };
-        int inl[4] = { (int)d.Width * 4, 0, 0, 0 };
-        uint8_t *outp[4] = { img2_.data(), img2_.data() + (size_t)d.Width * d.Height, nullptr, nullptr };
-        int outl[4] = { (int)d.Width, (int)d.Width, 0, 0 };
-        av.sws_scale(c, in, inl, 0, (int)d.Height, outp, outl);
-        return tt_mf_d3d11_write(tex, 0, img2_.data(), d.Width);
+                img2_.resize((size_t)d.Width * d.Height * 3 / 2);
+                SwsContext *c = sws(sws_nv12_, (int)d.Width, (int)d.Height, AV_PIX_FMT_BGRA, (int)d.Width, (int)d.Height, AV_PIX_FMT_NV12);
+                if (!c) return E_FAIL;
+                const uint8_t *in[4] = { img_.data(), nullptr, nullptr, nullptr };
+                int inl[4] = { (int)d.Width * 4, 0, 0, 0 };
+                uint8_t *outp[4] = { img2_.data(), img2_.data() + (size_t)d.Width * d.Height, nullptr, nullptr };
+                int outl[4] = { (int)d.Width, (int)d.Width, 0, 0 };
+                av.sws_scale(c, in, inl, 0, (int)d.Height, outp, outl);
+                pic.swap(img2_);
+                pitch = d.Width;
 #else
-        return E_FAIL;
+                return E_FAIL;
 #endif
+            }
+        }
+        HRESULT hr = tt_mf_d3d11_write(tex, 0, pic.data(), pitch);
+        give_back(nv12 ? img2_ : img_, pic);
+        return hr;
     }
     HRESULT to_wic(IWICBitmap_ *bmp, const MFVideoNormalizedRect_ *src, const RECT *dst, const MFARGB_ *border)
     {
@@ -1457,9 +1475,13 @@ public:
         if (fmt == GUID_WICPixelFormat32bppBGR || fmt == GUID_WICPixelFormat32bppBGRA || fmt == GUID_WICPixelFormat32bppPBGRA) rgba = false;
         else if (fmt == GUID_WICPixelFormat32bppRGBA) rgba = true;
         else return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
-        tt::ScopedLock x(xfer_lock_);
-        hr = compose(w, h, rgba, src, dst, border);
-        if (hr < 0) return hr;
+        std::vector<uint8_t> pic;
+        {
+            tt::ScopedLock x(xfer_lock_);
+            hr = compose(w, h, rgba, src, dst, border);
+            if (hr < 0) return hr;
+            pic.swap(img_);
+        }
         WICRect rc = { 0, 0, (INT)w, (INT)h };
         IWICBitmapLock_ *lk = nullptr;
         hr = bmp->Lock(&rc, WICBitmapLockWrite, &lk);
@@ -1468,8 +1490,9 @@ public:
         hr = lk->GetStride(&stride);
         if (hr >= 0) hr = lk->GetDataPointer(&size, &p);
         if (hr >= 0 && (stride < w * 4 || (size_t)size < (size_t)stride * (h - 1) + w * 4)) hr = E_FAIL;
-        if (hr >= 0) for (UINT y = 0; y < h; y++) memcpy(p + (size_t)y * stride, img_.data() + (size_t)y * w * 4, (size_t)w * 4);
+        if (hr >= 0) for (UINT y = 0; y < h; y++) memcpy(p + (size_t)y * stride, pic.data() + (size_t)y * w * 4, (size_t)w * 4);
         lk->Release();
+        give_back(img_, pic);
         return hr;
     }
     HRESULT WINAPI TransferVideoFrame(tt::IUnknown *surface, const MFVideoNormalizedRect_ *src, const RECT *dst, const MFARGB_ *border) override

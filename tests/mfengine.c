@@ -1335,6 +1335,28 @@ static void test_engine_d3d(void)
     ID3D11Texture2D *bgra, *wide, *rgba, *nv12, *dyn, *imm = NULL;
     IWICBitmap *bmp;
     LONGLONG pts = 0;
+/* TransferVideoFrame from a thread inside ID3D10Multithread::Enter() while another thread transfers */
+typedef struct { IMFMediaEngineEx *e; ID3D11Texture2D *t1, *t2; ID3D10Multithread *mt; HRESULT hr1, hr2; } XferLock;
+static DWORD WINAPI xfer_plain(void *p)
+{
+    XferLock *x = p;
+    x->hr2 = IMFMediaEngineEx_TransferVideoFrame(x->e, (IUnknown *)x->t2, NULL, NULL, NULL);
+    return 0;
+}
+static DWORD WINAPI xfer_entered(void *p)
+{
+    XferLock *x = p;
+    HANDLE th;
+    ID3D10Multithread_Enter(x->mt);
+    th = CreateThread(NULL, 0, xfer_plain, x, 0, NULL);
+    Sleep(300);   /* the other transfer composes, then waits for the context lock */
+    x->hr1 = IMFMediaEngineEx_TransferVideoFrame(x->e, (IUnknown *)x->t1, NULL, NULL, NULL);
+    ID3D10Multithread_Leave(x->mt);
+    WaitForSingleObject(th, INFINITE);
+    CloseHandle(th);
+    return 0;
+}
+
     UINT token = 0;
     DWORD v;
     int i, k, frames = 0;
@@ -1386,6 +1408,23 @@ static void test_engine_d3d(void)
             CHECKHR(IMFMediaEngineEx_TransferVideoFrame(e, (IUnknown *)bgra, NULL, NULL, NULL), S_OK);
             frames++;
         }
+    /* regression: TransferVideoFrame held its scratch lock while it wrote through the context, so a thread
+     * transferring inside ID3D10Multithread::Enter() and another transferring thread deadlocked */
+    {
+        XferLock x = { e, bgra, rgba, NULL, E_FAIL, E_FAIL };
+        HANDLE th;
+        CHECKHR(ID3D11Device_QueryInterface(dev, &IID_ID3D10Multithread, (void **)&x.mt), S_OK);
+        if (x.mt) {
+            ID3D10Multithread_SetMultithreadProtected(x.mt, TRUE);
+            th = CreateThread(NULL, 0, xfer_entered, &x, 0, NULL);
+            if (WaitForSingleObject(th, 10000) != WAIT_OBJECT_0) { printf("FAIL: TransferVideoFrame deadlock\n"); ExitProcess(1); }
+            CloseHandle(th);
+            CHECKHR(x.hr1, S_OK); CHECKHR(x.hr2, S_OK);
+            v = tex_pixel(bgra, 32, 24); CHECK(IS_RED(v));
+            v = tex_pixel(rgba, 32, 24); CHECK((v & 0xff) > 230 && (v >> 16 & 0xff) < 30);
+            ID3D10Multithread_Release(x.mt);
+        }
+    }
         Sleep(10);
     }
     i = nt_wait(&n, MF_MEDIA_ENGINE_EVENT_ENDED, 0, 2000);
