@@ -15,9 +15,9 @@ chown -R ci:ci "$R" "$H" "$W"
 u() { runuser -u ci -- env -i PATH=/usr/lib/ccache/bin:/usr/bin HOME="$H" USER=ci LANG=C.UTF-8 XDG_RUNTIME_DIR="$R/run" \
     TMPDIR="$R/tmp" CCACHE_DIR="$H/.ccache" CCACHE_MAXSIZE=2G "$@"; }
 if [ "$M" = build ]; then
-    # i386 also builds the 64-bit runtime: the 32-bit suite starts 64-bit system programs (msiexec, explorer, schtasks)
-    X=; [ "$A" = i386 ] && X="make -j4 runtime && "
-    u sh -c "cd '$W' && ${X}make -j4 $AR runtime && make -j4 $AR test-bins" >"$R/build-$A.log" 2>&1; rc=$?
+    # both architectures, as on a desktop: each suite starts the other's programs (SysWOW64 netsh, 32-bit custom actions,
+    # 64-bit msiexec/explorer/schtasks) and test programs (build32/tests/process.exe)
+    u sh -c "cd '$W' && make -j4 runtime test-bins && make -j4 ARCH=i386 runtime test-bins" >"$R/build-$A.log" 2>&1; rc=$?
     u ccache -s | grep -E 'Hits|Misses' | tr -s ' ' | tr '\n' ' '; echo
     rm -rf "$W/.ccache"; cp -a "$H/.ccache" "$W/.ccache"   # for the cache step
     if [ $rc -ne 0 ]; then
