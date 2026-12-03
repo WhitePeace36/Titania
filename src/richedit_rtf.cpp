@@ -507,9 +507,11 @@ struct reader {
         if (IS("sub")) { flush(); eff(CFE_SUBSCRIPT, true); eff(CFE_SUPERSCRIPT, false); return; }
         if (IS("super")) { flush(); eff(CFE_SUPERSCRIPT, true); eff(CFE_SUBSCRIPT, false); return; }
         if (IS("nosupersub")) { flush(); eff(CFE_SUBSCRIPT | CFE_SUPERSCRIPT, false); return; }
-        if (IS("up")) { flush(); c.offset = (has_arg ? arg : 6) * 10; return; }
-        if (IS("dn")) { flush(); c.offset = -(has_arg ? arg : 6) * 10; return; }
-        if (IS("fs")) { flush(); c.height = (has_arg ? arg : 24) * 10; if (c.height <= 0) c.height = 240; return; }
+        /* half points to twips, saturated: a parameter goes up to 999999999 (bug: \\fs433333333 overflowed int) */
+        auto x10 = [](long long v) { v *= 10; return (int)(v > 0x7fffffff ? 0x7fffffff : v < -0x7fffffff ? -0x7fffffff : v); };
+        if (IS("up")) { flush(); c.offset = x10(has_arg ? arg : 6); return; }
+        if (IS("dn")) { flush(); c.offset = x10(-(long long)(has_arg ? arg : 6)); return; }
+        if (IS("fs")) { flush(); c.height = x10(has_arg ? arg : 24); if (c.height <= 0) c.height = 240; return; }
         if (IS("f")) {
             flush();
             if (font_entry *f = find_font(arg)) { st.font = arg; c.face = intern(f->face); c.charset = (uint8_t)f->charset; }
