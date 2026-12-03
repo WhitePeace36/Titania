@@ -1,6 +1,6 @@
 /* Kernel objects shared between processes: inherited handles (events, semaphores, pipes),
  * handle lists, named mutexes/events/sections, abandoned mutexes, handle flags. The test starts
- * itself as the child. */
+ * itself as the child; "shared.exe xarch" starts the other architecture's shared.exe instead. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +13,132 @@ static int fails;
 static HANDLE H(const char *s) { return (HANDLE)(ULONG_PTR)strtoull(s, NULL, 16); }
 
 static int relay_child(HANDLE shm, HANDLE go, HANDLE ack, DWORD parent);
+static DWORD run(const char *args, BOOL inherit, STARTUPINFOEXA *six, DWORD flags);
+static DWORD finish(DWORD h);
+
+/* ---- named objects between two processes, used by "shared.exe xarch" with the other architecture's shared.exe ----
+ * A creates an auto-reset event E, a mutex M it owns, a semaphore S (0 of 3), a reply event R and a section X;
+ * B opens them (E with CreateEvent: ERROR_ALREADY_EXISTS) and both sides signal and wait in turn.
+ * Bug (topic 158): a named event a 64-bit process set never woke a 32-bit waiter. The shared page of an event,
+ * mutex or semaphore held a process-shared pthread mutex: 40 bytes on x86-64 and 24 on i386, its fields in
+ * another order, so the two runtimes took different locks and read the state at different offsets. */
+static void xa_name(char *b, size_t n, const char *pfx, char kind) { snprintf(b, n, "%sTitaniaXArch_%c", pfx, kind); }
+static int xa_a(const char *pfx, BOOL spawn_b)
+{
+    char ne[80], nm[80], ns[80], nr[80], nx[80];
+    xa_name(ne, sizeof ne, pfx, 'E'); xa_name(nm, sizeof nm, pfx, 'M'); xa_name(ns, sizeof ns, pfx, 'S'); xa_name(nr, sizeof nr, pfx, 'R'); xa_name(nx, sizeof nx, pfx, 'X');
+    HANDLE e = CreateEventA(NULL, FALSE, FALSE, ne); if (!e || GetLastError()) return 200;
+    HANDLE m = CreateMutexA(NULL, TRUE, nm); if (!m || GetLastError()) return 201;
+    HANDLE s = CreateSemaphoreA(NULL, 0, 3, ns); if (!s || GetLastError()) return 202;
+    HANDLE r = CreateEventA(NULL, FALSE, FALSE, nr); if (!r || GetLastError()) return 203;
+    HANDLE x = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, nx); if (!x || GetLastError()) return 204;
+    char *v = (char *)MapViewOfFile(x, FILE_MAP_ALL_ACCESS, 0, 0, 0); if (!v) return 205;
+    strcpy(v, "from A");
+    DWORD ph = 0;
+    if (spawn_b) { char args[100]; snprintf(args, sizeof args, "xa b %s", *pfx ? pfx : "-"); ph = run(args, FALSE, NULL, 0); if (ph == 0xDEAD) return 206; }
+    int rc = 0;
+    if (WaitForSingleObject(r, 10000) != WAIT_OBJECT_0) rc = 207;                 /* B opened everything */
+    else if (!SetEvent(e)) rc = 208;
+    else if (WaitForSingleObject(r, 10000) != WAIT_OBJECT_0) rc = 209;            /* B woke, found M owned, released S by 2, wrote X */
+    else if (WaitForSingleObject(s, 0) != WAIT_OBJECT_0 || WaitForSingleObject(s, 0) != WAIT_OBJECT_0) rc = 210;
+    else if (WaitForSingleObject(s, 0) != WAIT_TIMEOUT) rc = 211;
+    else if (strcmp(v + 64, "from B")) rc = 212;
+    else if (WaitForSingleObject(e, 0) != WAIT_TIMEOUT) rc = 213;                 /* auto-reset: B's wait took it */
+    else if (!ReleaseMutex(m)) rc = 214;
+    else if (WaitForSingleObject(r, 10000) != WAIT_OBJECT_0) rc = 215;            /* B owned M and released it */
+    else if (WaitForSingleObject(m, 0) != WAIT_OBJECT_0 || !ReleaseMutex(m)) rc = 216;
+    if (spawn_b) { DWORD c = finish(ph); if (!rc && c) rc = (int)c; }
+    UnmapViewOfFile(v);
+    CloseHandle(e); CloseHandle(m); CloseHandle(s); CloseHandle(r); CloseHandle(x);
+    return rc;
+}
+static int xa_b(const char *pfx)
+{
+    char ne[80], nm[80], ns[80], nr[80], nx[80];
+    xa_name(ne, sizeof ne, pfx, 'E'); xa_name(nm, sizeof nm, pfx, 'M'); xa_name(ns, sizeof ns, pfx, 'S'); xa_name(nr, sizeof nr, pfx, 'R'); xa_name(nx, sizeof nx, pfx, 'X');
+    HANDLE r = NULL;
+    for (int i = 0; i < 1000 && !r; i++) if (!(r = OpenEventA(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, nr))) Sleep(10);   /* A may start later */
+    if (!r) return 220;
+    HANDLE e = CreateEventA(NULL, FALSE, TRUE, ne); if (!e || GetLastError() != ERROR_ALREADY_EXISTS) return 221;   /* A's: initial state ignored */
+    HANDLE m = OpenMutexA(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, nm); if (!m) return 222;
+    HANDLE s = OpenSemaphoreA(SEMAPHORE_ALL_ACCESS, FALSE, ns); if (!s) return 223;
+    HANDLE x = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, nx); if (!x) return 224;
+    char *v = (char *)MapViewOfFile(x, FILE_MAP_ALL_ACCESS, 0, 0, 0); if (!v || strcmp(v, "from A")) return 225;
+    if (OpenSemaphoreA(SYNCHRONIZE, FALSE, ne) || GetLastError() != ERROR_INVALID_HANDLE) return 226;   /* one name, one type */
+    if (WaitForSingleObject(e, 0) != WAIT_TIMEOUT) return 227;
+    if (!SetEvent(r)) return 228;
+    if (WaitForSingleObject(e, 10000) != WAIT_OBJECT_0) return 229;               /* A's SetEvent */
+    if (WaitForSingleObject(m, 0) != WAIT_TIMEOUT) return 230;                    /* A owns it */
+    LONG prev = -1;
+    if (!ReleaseSemaphore(s, 2, &prev) || prev != 0) return 231;
+    if (ReleaseSemaphore(s, 2, &prev) || GetLastError() != ERROR_TOO_MANY_POSTS) return 232;   /* 2 + 2 > 3 */
+    strcpy(v + 64, "from B");
+    if (!SetEvent(r)) return 233;
+    if (WaitForSingleObject(m, 10000) != WAIT_OBJECT_0) return 234;               /* A's ReleaseMutex */
+    if (!ReleaseMutex(m)) return 235;
+    if (!SetEvent(r)) return 236;
+    UnmapViewOfFile(v);
+    CloseHandle(e); CloseHandle(m); CloseHandle(s); CloseHandle(r); CloseHandle(x);
+    return 0;
+}
+
+/* ---- a process dies holding a page lock (TITANIA_TEST_HOOKS=1: src/shobj.cpp, "TitaniaDieLocked<ms>") ----
+ * The child takes the page lock of a named mutex and exits 1 s later; meanwhile a thread here and two more
+ * processes (in "xarch" one of each architecture) wait for it, take it over after the death and then count
+ * under the mutex in a shared section. Bug (review 158): after a dead owner, two lockers could both take the
+ * page lock over (the second re-read the first one's word and took it again): counts got lost. */
+#define DIE_ROUNDS 300
+static int die_hammer(void)
+{
+    HANDLE m = CreateMutexW(NULL, FALSE, L"TitaniaDieLocked1000");   /* (created, not opened: no hook here) */
+    HANDLE s = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, L"TitaniaDieCount");
+    volatile LONG *c = s ? (volatile LONG *)MapViewOfFile(s, FILE_MAP_ALL_ACCESS, 0, 0, 0) : NULL;
+    if (!m || !c) return 130;
+    for (int i = 0; i < DIE_ROUNDS; i++) {
+        if (WaitForSingleObject(m, 20000) != WAIT_OBJECT_0) return 131;
+        LONG v = c[0]; if (i % 16 == 0) Sleep(0); c[0] = v + 1;   /* not atomic: only the mutex keeps it whole */
+        if (!ReleaseMutex(m)) return 132;
+    }
+    UnmapViewOfFile((void *)c); CloseHandle(s); CloseHandle(m);
+    return 0;
+}
+static DWORD WINAPI die_hammer_thread(void *p) { (void)p; return (DWORD)die_hammer(); }
+static DWORD run(const char *args, BOOL inherit, STARTUPINFOEXA *six, DWORD flags);
+static char run_exe[MAX_PATH + 40];
+static void test_die_locked(void)
+{
+    HANDLE m = CreateMutexW(NULL, FALSE, L"TitaniaDieLocked1000"), ready = CreateEventW(NULL, FALSE, FALSE, L"TitaniaDieReady");
+    HANDLE s = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, L"TitaniaDieCount");
+    volatile LONG *c = s ? (volatile LONG *)MapViewOfFile(s, FILE_MAP_ALL_ACCESS, 0, 0, 0) : NULL;
+    CHECK(m && ready && c);
+    if (!m || !ready || !c) return;
+    HANDLE d = (HANDLE)(ULONG_PTR)run("dielocked", FALSE, NULL, 0);
+    CHECK(WaitForSingleObject(ready, 10000) == WAIT_OBJECT_0);
+    HANDLE t = CreateThread(NULL, 0, die_hammer_thread, NULL, 0, NULL);   /* waits while the child holds the lock */
+    char saved[sizeof run_exe]; strcpy(saved, run_exe);
+    HANDLE h1 = (HANDLE)(ULONG_PTR)run("hammer", FALSE, NULL, 0);        /* run_exe: the other architecture in "xarch" */
+    run_exe[0] = 0;
+    HANDLE h2 = (HANDLE)(ULONG_PTR)run("hammer", FALSE, NULL, 0);        /* this one */
+    strcpy(run_exe, saved);
+    DWORD dc = 0, tc = 1, c1 = 1, c2 = 1;
+    CHECK(WaitForSingleObject(d, 10000) == WAIT_OBJECT_0 && GetExitCodeProcess(d, &dc));
+    if (dc != 3) printf("dielocked child exit %lu (3: died in the hook; TITANIA_TEST_HOOKS=1?)\n", dc);
+    CHECK(dc == 3);
+    CHECK(WaitForSingleObject(t, 30000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &tc));
+    CHECK(WaitForSingleObject(h1, 30000) == WAIT_OBJECT_0 && GetExitCodeProcess(h1, &c1));
+    CHECK(WaitForSingleObject(h2, 30000) == WAIT_OBJECT_0 && GetExitCodeProcess(h2, &c2));
+    if (tc || c1 || c2 || c[0] != 3 * DIE_ROUNDS) printf("die-locked: thread %lu, hammers %lu %lu, count %ld of %d\n", tc, c1, c2, (long)c[0], 3 * DIE_ROUNDS);
+    CHECK(tc == 0 && c1 == 0 && c2 == 0 && c[0] == 3 * DIE_ROUNDS);
+    CloseHandle(d); CloseHandle(t); CloseHandle(h1); CloseHandle(h2);
+    UnmapViewOfFile((void *)c); CloseHandle(s); CloseHandle(m); CloseHandle(ready);
+}
+
+static DWORD WINAPI xa_toggle(void *p) { for (;;) { SetEvent((HANDLE)p); ResetEvent((HANDLE)p); } }
+static DWORD WINAPI xa_setreset(void *p)
+{
+    return !(SetEvent((HANDLE)p) && WaitForSingleObject((HANDLE)p, 0) == WAIT_OBJECT_0 && ResetEvent((HANDLE)p) && WaitForSingleObject((HANDLE)p, 0) == WAIT_TIMEOUT);
+}
+
 static int child(int argc, char **argv)
 {
     const char *mode = argv[2];
@@ -100,14 +226,30 @@ static int child(int argc, char **argv)
         if (!m || WaitForSingleObject(m, 5000) != WAIT_OBJECT_0) return 50;
         ExitProcess(0);
     }
+    if (!strcmp(mode, "toggle")) {   /* two threads change a named event until the parent kills us */
+        HANDLE ev = OpenEventW(EVENT_ALL_ACCESS, FALSE, L"TitaniaXArchToggle");
+        if (!ev) return 110;
+        CreateThread(NULL, 0, xa_toggle, ev, 0, NULL);
+        xa_toggle(ev);
+    }
+    if (!strcmp(mode, "dielocked")) {   /* hold the mutex's page lock 1 s and exit (the runtime's test hook) */
+        HANDLE m = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, L"TitaniaDieLocked1000");
+        HANDLE ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"TitaniaDieReady");
+        if (!m || !ready || !SetEvent(ready)) return 120;
+        WaitForSingleObject(m, 0);
+        return 121;   /* not reached with TITANIA_TEST_HOOKS=1 (exit code 3) */
+    }
+    if (!strcmp(mode, "hammer")) { int r = die_hammer(); return r; }
+    if (!strcmp(mode, "xa") && argc >= 5) return !strcmp(argv[3], "a") ? xa_a(argv[4][0] == '-' ? "" : argv[4], FALSE) : xa_b(argv[4][0] == '-' ? "" : argv[4]);
     if (!strcmp(mode, "relay") && argc >= 7) return relay_child(H(argv[3]), H(argv[4]), H(argv[5]), (DWORD)strtoul(argv[6], NULL, 10));
     return 99;
 }
 
+/* run_exe (above): the child's program: empty, this one; "xarch": the other architecture's shared.exe */
 static DWORD run(const char *args, BOOL inherit, STARTUPINFOEXA *six, DWORD flags)
 {
     char self[MAX_PATH], cmd[1024]; GetModuleFileNameA(NULL, self, MAX_PATH);
-    snprintf(cmd, sizeof cmd, "\"%s\" child %s", self, args);
+    snprintf(cmd, sizeof cmd, "\"%s\" child %s", *run_exe ? run_exe : self, args);
     STARTUPINFOEXA def = { 0 }; def.StartupInfo.cb = sizeof def.StartupInfo;
     PROCESS_INFORMATION pi;
     if (!CreateProcessA(NULL, cmd, NULL, NULL, inherit, flags, NULL, NULL, six ? &six->StartupInfo : &def.StartupInfo, &pi)) return 0xDEAD;
@@ -303,6 +445,31 @@ static void test_relay_start_fails(void)
     CHECK(med[0] >= 0 && med[0] < 1000 && med[1] >= 0 && med[1] < 1000);
     CHECK(thr == 1);
 }
+/* no liveness token (run with TITANIA_TEST_HOOKS=1 TT_TEST_NO_TOKEN=5: the first five opens of the namespace's
+ * "alive" file fail with EMFILE; each use tries twice). Bug: such a process still took page locks, and every other
+ * process judged its live owner dead after one 50 ms wait (two holders). Now a named object fails cleanly and
+ * leaves no name behind; the retry gets the token once the open works again. */
+static void test_no_token(void)
+{
+    HANDLE l = CreateEventW(NULL, TRUE, FALSE, NULL);   /* unnamed: no page, no token needed */
+    CHECK(l && SetEvent(l) && WaitForSingleObject(l, 0) == WAIT_OBJECT_0);
+    SetLastError(0);
+    HANDLE c = CreateEventW(NULL, TRUE, FALSE, L"TitaniaNoToken");
+    DWORD ce = GetLastError();
+    SetLastError(0);
+    HANDLE o = OpenEventW(EVENT_ALL_ACCESS, FALSE, L"TitaniaNoToken");
+    DWORD oe = GetLastError();
+    SetLastError(0xDEAD);
+    HANDLE n = CreateEventW(NULL, TRUE, FALSE, L"TitaniaNoToken");   /* one failed open, then the retry works */
+    DWORD ne = GetLastError();
+    printf("no token: create %p/%lu, open %p/%lu; then create %p/%lu\n", c, ce, o, oe, n, ne);
+    CHECK(!c && ce == ERROR_TOO_MANY_OPEN_FILES);
+    CHECK(!o && oe == ERROR_TOO_MANY_OPEN_FILES);
+    CHECK(n && ne == 0);   /* 0, not ERROR_ALREADY_EXISTS: the failed create left nothing */
+    CHECK(n && SetEvent(n) && WaitForSingleObject(n, 0) == WAIT_OBJECT_0);
+    if (n) CloseHandle(n);
+    CloseHandle(l);
+}
 static void test_many_shared(void)
 {
     LONG64 med[4], worst[4], cpu[4], idle = -1;
@@ -341,7 +508,52 @@ int main(int argc, char **argv)
         if (!fails) printf("SHARED RELAYFAIL OK\n");
         return fails;
     }
+    if (argc > 1 && !strcmp(argv[1], "notoken")) {
+        test_no_token();
+        if (!fails) printf("SHARED NOTOKEN OK\n");
+        return fails;
+    }
+    if (argc > 1 && !strcmp(argv[1], "xarch")) {   /* the child is the other architecture's shared.exe */
+        char dir[MAX_PATH]; GetModuleFileNameA(NULL, dir, MAX_PATH); *strrchr(dir, '\\') = 0;
+        snprintf(run_exe, sizeof run_exe, "%s\\..\\..\\%s\\tests\\shared.exe", dir, sizeof(void *) == 8 ? "build32" : "build");
+        if (GetFileAttributesA(run_exe) == INVALID_FILE_ATTRIBUTES) { printf("FAIL: no %s\n", run_exe); return 1; }
+    }
     SECURITY_ATTRIBUTES inh = { sizeof inh, NULL, TRUE };
+
+    test_die_locked();
+
+    if (*run_exe) {   /* named objects in both directions and creation orders, plain and under Global\ and Local\ */
+        static const char *const pfx[] = { "", "Global\\", "Local\\" };
+        for (int i = 0; i < 3; i++) {
+            int rc = xa_a(pfx[i], TRUE);   /* we create, the other architecture opens */
+            if (rc) printf("xarch '%s' created here: %d\n", pfx[i], rc);
+            CHECK(rc == 0);
+            char args[100]; snprintf(args, sizeof args, "xa a %s", *pfx[i] ? pfx[i] : "-");
+            DWORD ph = run(args, FALSE, NULL, 0);
+            rc = xa_b(pfx[i]);             /* the other architecture creates, we open */
+            DWORD c = finish(ph);
+            if (rc || c) printf("xarch '%s' created there: %d, child %lu\n", pfx[i], rc, c);
+            CHECK(rc == 0 && c == 0);
+        }
+        /* the other architecture is killed while it changes a named event (holding its page lock, now and then):
+         * the lock goes to the next locker, here */
+        HANDLE ev = CreateEventW(NULL, TRUE, FALSE, L"TitaniaXArchToggle");
+        unsigned seed = GetTickCount();
+        for (int i = 0; i < 10 && ev; i++) {
+            HANDLE cp = (HANDLE)(ULONG_PTR)run("toggle", FALSE, NULL, 0);
+            seed = seed * 1103515245 + 12345;
+            Sleep(150 + ((seed >> 16) & 31));
+            CHECK(TerminateProcess(cp, 7) && WaitForSingleObject(cp, 10000) == WAIT_OBJECT_0);
+            CloseHandle(cp);
+            HANDLE t = CreateThread(NULL, 0, xa_setreset, ev, 0, NULL);
+            DWORD tc = 1;
+            CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &tc) && tc == 0);   /* never hangs */
+            if (tc) { printf("xarch: the named event of a killed process hangs (round %d)\n", i); break; }
+            CloseHandle(t);
+        }
+        CHECK(ev != NULL);
+        CloseHandle(ev);
+    }
 
     /* a named mutex owned here is seen as existing and owned by the other process */
     HANDLE m = CreateMutexW(NULL, TRUE, L"Local\\TitaniaSharedTest");
@@ -466,8 +678,9 @@ int main(int argc, char **argv)
         UnmapViewOfFile(v); CloseHandle(map); CloseHandle(ev); CloseHandle(rd); CloseHandle(wr); CloseHandle(self);
     }
 
-    /* the child reads our memory through an inherited real handle to ourselves */
-    {
+    /* the child reads our memory through an inherited real handle to ourselves (a 32-bit reader cannot name a
+     * 64-bit program's address) */
+    if (!*run_exe) {
         static char secret[32] = "parent's secret";
         HANDLE self = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, TRUE, GetCurrentProcessId());
         CHECK(self && self != GetCurrentProcess() && GetProcessId(self) == GetCurrentProcessId());
@@ -513,7 +726,7 @@ int main(int argc, char **argv)
     CloseHandle(am);
     CHECK(OpenMutexW(SYNCHRONIZE, FALSE, L"TitaniaAbandonTest") == NULL && GetLastError() == ERROR_FILE_NOT_FOUND);
 
-    test_many_shared();
+    if (!*run_exe) test_many_shared();
 
     /* handle flags */
     HANDLE e = CreateEventW(NULL, TRUE, FALSE, NULL), d = NULL; DWORD f = 9;
@@ -526,6 +739,6 @@ int main(int argc, char **argv)
     SetHandleInformation(e, HANDLE_FLAG_PROTECT_FROM_CLOSE, 0);
     CHECK(CloseHandle(e));
 
-    if (!fails) printf("SHARED OK\n");
+    if (!fails) printf(*run_exe ? "SHARED XARCH OK\n" : "SHARED OK\n");
     return fails;
 }

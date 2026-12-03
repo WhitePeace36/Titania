@@ -425,8 +425,12 @@ if [ -e "$_other/tests/process.exe" ]; then
 else skip "process: VirtualAllocEx & co. between the 32- and the 64-bit runtime" "build the other architecture's test-bins"; fi
 run "iocp (completion ports, overlapped file I/O, notification modes, job messages)" "IOCP OK" env TITANIA_STRICT=1 ../titania iocp.exe
 run "pipe (named pipes: overlapped server, IOCP, messages, cancel, broken pipe, cross-process client)" "PIPE OK" env TITANIA_STRICT=1 ../titania pipe.exe
-run "shared (inherited handles, handle lists, named mutexes/sections across processes, abandoned mutexes, 500 and 10000 shared events: wake latency, relay CPU and threads, create/delete churn)" "SHARED OK" env TITANIA_STRICT=1 ../titania shared.exe
+run "shared (inherited handles, handle lists, named mutexes/sections across processes, abandoned mutexes, 500 and 10000 shared events: wake latency, relay CPU and threads, create/delete churn)" "SHARED OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania shared.exe
+if [ -e "$_other/tests/shared.exe" ]; then
+    run "shared across architectures (named events/mutexes/semaphores/sections plain, Global\\ and Local\\ both ways, inherited, duplicated, abandoned, a page lock of a dead process)" "SHARED XARCH OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania shared.exe xarch
+else skip "shared across architectures" "build the other architecture's test-bins"; fi
 run "shared relay start failures (TT_TEST_RELAY_STARTS=1: objects share the one running relay, none unwatched)" "SHARED RELAYFAIL OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TT_TEST_RELAY_STARTS=1 ../titania shared.exe relayfail
+run "shared without a liveness token (TT_TEST_NO_TOKEN=5: named objects fail with ERROR_TOO_MANY_OPEN_FILES, no lock, the retry recovers)" "SHARED NOTOKEN OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TT_TEST_NO_TOKEN=5 ../titania shared.exe notoken
 run "fiber (switching, fiber data, per-fiber FLS, FP state, stacks, deletion)" "FIBER OK" env TITANIA_STRICT=1 ../titania fiber.exe
 # HarfBuzz for this architecture (the runtime loads it at run time; without it the cmap shaper)
 case $B in build32) hb_pat='libharfbuzz.so.0 (libc6)' ;; *) hb_pat='libharfbuzz.so.0 (libc6,x86-64)' ;; esac
