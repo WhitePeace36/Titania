@@ -191,6 +191,13 @@ if [ "$B" = build ]; then
     *) run "redist dx native (Microsoft's DirectX June 2010 package: DXSETUP on setupapi/cabinets/WOW64; D3DX, D3DCompile, XAudio2 2.7 on its DLLs)" "REDIST DX NATIVE OK" printf '%s\n' "$DN" ;;
     esac; fi
     #@ dxnative
+    #@ wpfnative
+    if want wpfnative; then WN=$(sh tests/wpf_native.sh "$B" 2>&1)
+    case "$WN" in
+    *"WPF NATIVE SKIP"*) skip "wpf native" "$(printf '%s' "$WN" | sed -n 's/.*WPF NATIVE SKIP: //p')" ;;
+    *) run "wpf native (Microsoft's .NET Framework 4.8 offline install; a WPF program built with its csc.exe on Weston, hardware and software rendering: XAML layout, text, SendInput click and typing, clipboard, modal dialog, DPI, managed exceptions from faults, clean exit)" "WPF NATIVE OK" printf '%s\n' "$WN" ;;
+    esac; fi
+    #@ wpfnative
 fi
 # WOW64: 32-bit processes load native DLLs from SysWOW64 (by name and by a system32 path), 64-bit ones from system32
 W=$TITANIA_PREFIX/drive_c/windows; mkdir -p "$W/system32" "$W/SysWOW64"
