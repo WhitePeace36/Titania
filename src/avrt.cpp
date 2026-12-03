@@ -36,6 +36,7 @@
  * Handles may be used from any thread of the process.
  */
 #include "titania.h"
+#include "com.h"
 #include "dbus_dl.h"
 #include "mmcss.h"
 #include <errno.h>
@@ -48,6 +49,7 @@
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+#include <vector>
 
 #ifndef SCHED_RESET_ON_FORK
 #define SCHED_RESET_ON_FORK 0x40000000
@@ -617,7 +619,285 @@ static WINAPI BOOL tt_AvQuerySystemResponsiveness(HANDLE h, ULONG *value)
     return TRUE;
 }
 
+/* ------------------------------------------------------------------ thread ordering groups
+ *
+ * A group runs its threads once per period in a fixed order: the predecessors (joined with
+ * Before = TRUE) together, then the parent (the creator), then the successors. Each thread loops on
+ * AvRtWaitOnThreadOrderingGroup, which ends its turn and returns when its next turn begins. Windows
+ * does this in a service thread; here the waiters drive the group themselves under one lock: cycle k
+ * starts at start_k (start_0 = creation, then + Period), phase 0 releases the predecessors of k,
+ * phase 1 (all of them done) the parent, phase 2 (the parent done) the successors, and the next
+ * cycle starts once the successors are done and its start time has come. Each phase has its own
+ * deadline: a thread still busy Period + Timeout after its phase released it (or after it joined,
+ * if later) is dropped from the group (its next wait fails with ERROR_ACCESS_DENIED); a late parent
+ * destroys the group. A late predecessor therefore never costs the parent its turn: the parent's
+ * deadline starts when the predecessors are done or dropped. Threads that join mid-cycle start with
+ * the next phase of theirs that has not run yet. Contexts are handles of the same namespace as the
+ * MMCSS ones and may be used from any thread: Leave/Delete of a context another thread is waiting
+ * on wakes that wait with ERROR_INVALID_HANDLE (the context is freed after the last waiter left).
+ * Period must be 500 us .. 0x1FFFFFFFFFFFFFFF (100 ns units, the range MSDN gives), Timeout 0
+ * (5 * Period), THREAD_ORDER_GROUP_INFINITE_TIMEOUT or the same range; anything else fails with
+ * ERROR_INVALID_PARAMETER. Times are capped internally at INT64_MAX / 4 ns (~73 years), so the
+ * deadline arithmetic cannot overflow. There is no thread-exit hook: a member thread that exits
+ * without Leave is dropped after its next deadline, or blocks its role for good with an infinite
+ * timeout (as a thread that never calls Wait again does on Windows). */
+namespace {
+
+constexpr int64_t TO_MIN = 5000 /* 500 us, 100 ns units */, TO_MAX = 0x1FFFFFFFFFFFFFFFLL, TO_INFINITE = -1;
+constexpr DWORD ERR_NOT_FOUND = 1168;
+
+struct OrderGroup;
+struct OrderCtx {
+    OrderGroup *g;
+    int role;              /* 0 predecessor, 1 parent, 2 successor */
+    DWORD tid;
+    int64_t joined = 0;    /* first cycle of this thread */
+    int64_t done = -1;     /* last cycle whose turn it finished */
+    int64_t turn = -1;     /* the cycle it is running (in_turn) */
+    int64_t since = 0;     /* when it joined (CLOCK_MONOTONIC ns): its first deadline counts from here */
+    int waiters = 0;       /* threads inside AvRtWaitOnThreadOrderingGroup on it */
+    bool in_turn = false, dropped = false;
+    bool closed = false;   /* left/deleted: freed when the last waiter is gone */
+};
+struct OrderGroup {
+    GUID id;
+    int64_t period_ns, timeout_ns;   /* timeout_ns < 0: infinite */
+    int64_t k = 0, start = 0;        /* the current cycle and its start (CLOCK_MONOTONIC ns) */
+    int64_t phase_start = 0;         /* when the current phase released its members */
+    int phase = 0;
+    bool dead = false;               /* deleted or its parent was too late */
+    bool listed = true;              /* still findable by its GUID */
+    int refs = 1;                    /* contexts and running waits */
+    std::vector<OrderCtx *> members;
+};
+
+pthread_mutex_t to_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t to_cond;
+int to_cond_ready;
+std::map<uintptr_t, OrderCtx *> to_handles;
+std::vector<OrderGroup *> to_groups;
+
+void to_init()   /* to_lock held */
+{
+    if (to_cond_ready) return;
+    pthread_condattr_t a;
+    pthread_condattr_init(&a);
+    pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+    pthread_cond_init(&to_cond, &a);
+    pthread_condattr_destroy(&a);
+    to_cond_ready = 1;
+}
+int64_t mono_ns() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
+constexpr int64_t NS_MAX = INT64_MAX / 4;   /* sums of a time and two of these cannot overflow */
+int64_t to_ns(int64_t v100) { return v100 > NS_MAX / 100 ? NS_MAX : v100 * 100; }
+int64_t sat_add(int64_t a, int64_t b) { return a > INT64_MAX - b ? INT64_MAX : a + b; }   /* a, b >= 0 */
+OrderCtx *to_find(HANDLE h) { auto it = to_handles.find((uintptr_t)h); return it == to_handles.end() ? nullptr : it->second; }
+uintptr_t to_new_handle()
+{
+    tt::ScopedLock sl(mm_lock);   /* one handle namespace with AvSetMmThreadCharacteristics */
+    uintptr_t h = next_handle;
+    next_handle += 4;
+    return h;
+}
+OrderGroup *to_group(const GUID &id)
+{
+    for (OrderGroup *g : to_groups) if (g->listed && g->id == id) return g;
+    return nullptr;
+}
+void to_unref(OrderGroup *g)
+{
+    if (--g->refs) return;
+    for (size_t i = 0; i < to_groups.size(); i++) if (to_groups[i] == g) { to_groups.erase(to_groups.begin() + i); break; }
+    delete g;
+}
+/* the members of the current phase's role that still owe cycle k their turn; *deadline: the
+ * earliest time one of them turns late (INT64_MAX without a timeout) */
+bool pending(OrderGroup *g, int role, int64_t now, int64_t *deadline)
+{
+    bool any = false;
+    for (OrderCtx *c : g->members) {
+        if (c->role != role || c->dropped || c->joined > g->k || c->done >= g->k) continue;
+        if (g->timeout_ns >= 0) {   /* measured from its release: the phase start, or its join if later */
+            int64_t rel = c->since > g->phase_start ? c->since : g->phase_start;
+            int64_t due = sat_add(rel, sat_add(g->period_ns, g->timeout_ns));
+            if (now > due) {   /* too late: out of the group */
+                if (role == 1) { g->dead = true; g->listed = false; return false; }   /* the GUID is free again */
+                c->dropped = true;
+                continue;
+            }
+            if (due < *deadline) *deadline = due;
+        }
+        any = true;
+    }
+    return any;
+}
+/* move the group forward as far as the members and the clock allow; the time of the next event
+ * that needs the clock (a cycle start or a timeout), INT64_MAX if none */
+int64_t advance(OrderGroup *g)
+{
+    int64_t now = mono_ns(), deadline = INT64_MAX;
+    for (;;) {
+        if (g->dead) return INT64_MAX;
+        if (pending(g, g->phase, now, &deadline)) break;
+        if (g->dead) break;
+        if (g->phase < 2) {
+            g->phase++;
+            g->phase_start = now;
+            pthread_cond_broadcast(&to_cond);
+            continue;
+        }
+        int64_t next = sat_add(g->start, g->period_ns);
+        if (now < next) return next;
+        g->k++;
+        g->start = now - next > g->period_ns ? now : next;   /* far behind: restart the beat now */
+        g->phase = 0;
+        g->phase_start = now;
+        pthread_cond_broadcast(&to_cond);
+    }
+    if (g->dead) { pthread_cond_broadcast(&to_cond); return INT64_MAX; }
+    return sat_add(deadline, 1);
+}
+
+BOOL to_create(HANDLE * ctx, const int64_t * period, GUID *id, const int64_t * timeout, const WCHAR *task)
+{
+    if (!ctx || !period || !id) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (task) {   /* the task the group's service thread runs as on Windows: it has to exist */
+        Task t;
+        if (!read_task(task, &t)) { tt_set_last_error(ERR_INVALID_TASK_NAME); return FALSE; }
+    }
+    /* the ranges MSDN gives; out of them: ERROR_INVALID_PARAMETER rather than a silent clamp */
+    int64_t p = *period;
+    if (p < TO_MIN || p > TO_MAX) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    int64_t t = !timeout || !*timeout ? (p > TO_MAX / 5 ? TO_MAX : 5 * p) : *timeout;
+    if (t != TO_INFINITE && (t < TO_MIN || t > TO_MAX)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt::ScopedLock l(to_lock);
+    to_init();
+    static const GUID null_guid{};
+    GUID g_id = *id;
+    if (g_id == null_guid) {
+        do {
+            if (syscall(SYS_getrandom, &g_id, sizeof g_id, 0) != (long)sizeof g_id) { tt_set_last_error(ERR_OUTOFMEMORY); return FALSE; }
+            g_id.d3 = (uint16_t)((g_id.d3 & 0x0FFF) | 0x4000);   /* a version 4 GUID */
+            g_id.d4[0] = (uint8_t)((g_id.d4[0] & 0x3F) | 0x80);
+        } while (to_group(g_id));
+    } else if (to_group(g_id)) { tt_set_last_error(ERROR_ALREADY_EXISTS); return FALSE; }
+    OrderGroup *g = new OrderGroup;
+    g->id = g_id;
+    g->period_ns = to_ns(p);
+    g->timeout_ns = t < 0 ? -1 : to_ns(t);
+    g->start = g->phase_start = mono_ns();
+    OrderCtx *c = new OrderCtx{ g, 1, (DWORD)gettid_() };
+    c->since = g->start;
+    g->members.push_back(c);
+    to_groups.push_back(g);
+    uintptr_t h = to_new_handle();
+    to_handles[h] = c;
+    *id = g_id;
+    *ctx = (HANDLE)h;
+    return TRUE;
+}
+
+/* a context leaves its group (Leave, or Delete for the parent's) */
+void to_close(uintptr_t h, OrderCtx *c)
+{
+    OrderGroup *g = c->g;
+    to_handles.erase(h);
+    for (size_t i = 0; i < g->members.size(); i++) if (g->members[i] == c) { g->members.erase(g->members.begin() + i); break; }
+    c->closed = true;   /* a thread blocked in Wait on it wakes up below and frees it */
+    if (!c->waiters) delete c;
+    if (!g->dead) advance(g);   /* the others may no longer wait for it */
+    pthread_cond_broadcast(&to_cond);
+    to_unref(g);
+}
+
+}   // namespace
+
+static WINAPI BOOL tt_AvRtCreateThreadOrderingGroup(HANDLE * ctx, const int64_t * period, GUID *id, const int64_t * timeout)
+{
+    return to_create(ctx, period, id, timeout, nullptr);
+}
+static WINAPI BOOL tt_AvRtCreateThreadOrderingGroupExW(HANDLE * ctx, const int64_t * period, GUID *id, const int64_t * timeout, LPCWSTR task)
+{
+    return to_create(ctx, period, id, timeout, task);
+}
+static WINAPI BOOL tt_AvRtCreateThreadOrderingGroupExA(HANDLE * ctx, const int64_t * period, GUID *id, const int64_t * timeout, LPCSTR task)
+{
+    WCHAR *w = task ? to_wide(task) : nullptr;
+    if (task && !w) { tt_set_last_error(ERR_OUTOFMEMORY); return FALSE; }
+    BOOL r = to_create(ctx, period, id, timeout, w);
+    free(w);
+    return r;
+}
+static WINAPI BOOL tt_AvRtJoinThreadOrderingGroup(HANDLE * ctx, GUID *id, BOOL before)
+{
+    if (!ctx || !id) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt::ScopedLock l(to_lock);
+    to_init();
+    OrderGroup *g = to_group(*id);
+    if (!g || g->dead) { tt_set_last_error(ERR_NOT_FOUND); return FALSE; }
+    DWORD tid = (DWORD)gettid_();
+    for (OrderCtx *c : g->members)   /* a thread joins a group once (its parent cannot join it either) */
+        if (c->tid == tid) { tt_set_last_error(ERROR_ALREADY_EXISTS); return FALSE; }
+    OrderCtx *c = new OrderCtx{ g, before ? 0 : 2, tid };
+    c->joined = g->phase <= c->role ? g->k : g->k + 1;   /* its phase of this cycle has not passed yet: from this one */
+    c->since = mono_ns();
+    g->members.push_back(c);
+    g->refs++;
+    uintptr_t h = to_new_handle();
+    to_handles[h] = c;
+    *ctx = (HANDLE)h;
+    return TRUE;
+}
+static WINAPI BOOL tt_AvRtLeaveThreadOrderingGroup(HANDLE ctx)
+{
+    tt::ScopedLock l(to_lock);
+    OrderCtx *c = to_find(ctx);
+    if (!c || c->role == 1) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }   /* the parent deletes, never leaves */
+    to_close((uintptr_t)ctx, c);
+    return TRUE;
+}
+static WINAPI BOOL tt_AvRtDeleteThreadOrderingGroup(HANDLE ctx)
+{
+    tt::ScopedLock l(to_lock);
+    OrderCtx *c = to_find(ctx);
+    if (!c || c->role != 1) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    c->g->dead = true;
+    c->g->listed = false;   /* its GUID may be used again */
+    to_close((uintptr_t)ctx, c);
+    return TRUE;
+}
+static WINAPI BOOL tt_AvRtWaitOnThreadOrderingGroup(HANDLE ctx)
+{
+    tt::ScopedLock l(to_lock);
+    OrderCtx *c = to_find(ctx);
+    if (!c) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    OrderGroup *g = c->g;
+    if (c->in_turn) { c->done = c->turn; c->in_turn = false; }
+    c->waiters++;   /* Leave/Delete from another thread meanwhile: c and g stay valid until we are out */
+    g->refs++;
+    BOOL ok = FALSE;
+    DWORD err = 0;
+    for (;;) {
+        if (c->closed) { err = ERROR_INVALID_HANDLE; break; }
+        int64_t when = advance(g);
+        if (g->dead || c->dropped) { err = ERROR_ACCESS_DENIED; break; }
+        int64_t next = c->joined > c->done + 1 ? c->joined : c->done + 1;
+        if (g->k == next && g->phase >= c->role) { c->in_turn = true; c->turn = next; ok = TRUE; break; }
+        if (when == INT64_MAX) pthread_cond_wait(&to_cond, &to_lock);
+        else {
+            timespec ts = { (time_t)(when / 1000000000), (long)(when % 1000000000) };
+            pthread_cond_timedwait(&to_cond, &to_lock, &ts);
+        }
+    }
+    if (!--c->waiters && c->closed) delete c;
+    to_unref(g);
+    if (!ok) tt_set_last_error(err);
+    return ok;
+}
+
 TT_EXPORTS("avrt", avrt,
     TT_X(AvSetMmThreadCharacteristicsW), TT_X(AvSetMmThreadCharacteristicsA), TT_X(AvSetMmMaxThreadCharacteristicsW),
     TT_X(AvSetMmMaxThreadCharacteristicsA), TT_X(AvRevertMmThreadCharacteristics), TT_X(AvSetMmThreadPriority),
-    TT_X(AvQuerySystemResponsiveness))
+    TT_X(AvQuerySystemResponsiveness), TT_X(AvRtCreateThreadOrderingGroup), TT_X(AvRtCreateThreadOrderingGroupExA),
+    TT_X(AvRtCreateThreadOrderingGroupExW), TT_X(AvRtDeleteThreadOrderingGroup), TT_X(AvRtJoinThreadOrderingGroup),
+    TT_X(AvRtLeaveThreadOrderingGroup), TT_X(AvRtWaitOnThreadOrderingGroup))

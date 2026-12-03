@@ -441,6 +441,317 @@ static void test_xcpu(void)
     CHECK(AvRevertMmThreadCharacteristics(h));
 }
 
+
+/* ---- thread ordering groups (AvRt*ThreadOrderingGroup*) ---- */
+static const GUID test_group_id = { 0x5ad0c3a1, 0x1b2c, 0x4d5e, { 0x8f, 0x90, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc } };
+static char order_log[64];
+static volatile LONG order_n;
+static GUID order_id;
+static HANDLE order_joined;
+static LONG order_late_ms;          /* > 0: the successor oversleeps after its first turn */
+static volatile LONG order_late_err;
+static void order_put(char c) { LONG i = InterlockedIncrement(&order_n) - 1; if (i < (LONG)sizeof order_log - 1) order_log[i] = c; }
+static DWORD WINAPI order_member(void *p)
+{
+    BOOL before = p != NULL;
+    HANDLE ctx = NULL;
+    BOOL ok = AvRtJoinThreadOrderingGroup(&ctx, &order_id, before);
+    CHECK(ok && ctx);
+    /* a thread joins a group once */
+    HANDLE again = (HANDLE)0x55;
+    SetLastError(0xdead);
+    CHECK(!AvRtJoinThreadOrderingGroup(&again, &order_id, !before) && GetLastError() == ERROR_ALREADY_EXISTS && again == (HANDLE)0x55);
+    SetEvent(order_joined);
+    if (!ok) return 1;
+    for (int i = 0; i < 5; i++) {
+        if (!AvRtWaitOnThreadOrderingGroup(ctx)) { order_put('!'); break; }
+        order_put(before ? 'A' : 'B');
+        if (order_late_ms && !before) {   /* too late for the period + timeout: dropped from the group */
+            Sleep(order_late_ms);
+            SetLastError(0xdead);
+            CHECK(!AvRtWaitOnThreadOrderingGroup(ctx));
+            order_late_err = GetLastError();
+            break;
+        }
+    }
+    CHECK(AvRtLeaveThreadOrderingGroup(ctx));
+    SetLastError(0xdead);   /* the context is gone with it */
+    CHECK(!AvRtWaitOnThreadOrderingGroup(ctx) && GetLastError() == ERROR_INVALID_HANDLE);
+    return 0;
+}
+static HANDLE order_waiter_ctx;
+static volatile LONG order_waiter_err;
+static DWORD WINAPI order_waiter(void *p)
+{
+    (void)p;
+    HANDLE ctx = NULL;
+    CHECK(AvRtJoinThreadOrderingGroup(&ctx, &order_id, FALSE));
+    SetEvent(order_joined);
+    SetLastError(0xdead);
+    BOOL r = AvRtWaitOnThreadOrderingGroup(ctx);   /* the parent never finishes its turn; then the group goes */
+    order_waiter_err = r ? 0 : GetLastError();
+    CHECK(AvRtLeaveThreadOrderingGroup(ctx));
+    return 0;
+}
+
+/* joins as predecessor, takes one turn and overruns Period + Timeout */
+static DWORD WINAPI order_late_pred(void *p)
+{
+    (void)p;
+    HANDLE ctx = NULL;
+    CHECK(AvRtJoinThreadOrderingGroup(&ctx, &order_id, TRUE));
+    SetEvent(order_joined);
+    CHECK(AvRtWaitOnThreadOrderingGroup(ctx));
+    Sleep(100);
+    SetLastError(0xdead);
+    CHECK(!AvRtWaitOnThreadOrderingGroup(ctx));
+    order_late_err = GetLastError();
+    CHECK(AvRtLeaveThreadOrderingGroup(ctx));
+    return 0;
+}
+/* waits on a context the main thread then deletes or leaves (p: join the group as a successor first) */
+static HANDLE order_closed_ctx;
+static volatile LONG order_closed_err;
+static DWORD WINAPI order_closed_waiter(void *p)
+{
+    if (p) {
+        HANDLE ctx = NULL;
+        CHECK(AvRtJoinThreadOrderingGroup(&ctx, &order_id, FALSE));
+        order_closed_ctx = ctx;
+        SetEvent(order_joined);
+    }
+    SetLastError(0xdead);
+    BOOL r = AvRtWaitOnThreadOrderingGroup(order_closed_ctx);
+    order_closed_err = r ? 0 : GetLastError();
+    return 0;
+}
+
+static void test_thread_ordering(void)
+{
+    HANDLE ctx = (HANDLE)0x77, ctx2;
+    LARGE_INTEGER period, timeout;
+    GUID id = test_group_id, nul = { 0 };
+    period.QuadPart = 100000;   /* 10 ms */
+    timeout.QuadPart = 10000000;
+
+    /* errors */
+    SetLastError(0xdead);
+    CHECK(!AvRtCreateThreadOrderingGroup(NULL, &period, &id, &timeout) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdead);
+    CHECK(!AvRtCreateThreadOrderingGroup(&ctx, NULL, &id, &timeout) && GetLastError() == ERROR_INVALID_PARAMETER && ctx == (HANDLE)0x77);
+    SetLastError(0xdead);
+    CHECK(!AvRtCreateThreadOrderingGroup(&ctx, &period, NULL, &timeout) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdead);
+    CHECK(!AvRtCreateThreadOrderingGroupExW(&ctx, &period, &id, &timeout, L"No Such Task") && GetLastError() == ERROR_INVALID_TASK_NAME);
+    SetLastError(0xdead);
+    CHECK(!AvRtCreateThreadOrderingGroupExA(&ctx, &period, &id, &timeout, "No Such Task") && GetLastError() == ERROR_INVALID_TASK_NAME);
+    SetLastError(0xdead);
+    CHECK(!AvRtJoinThreadOrderingGroup(&ctx2, &id, TRUE) && GetLastError() == ERROR_NOT_FOUND);
+    SetLastError(0xdead);
+    CHECK(!AvRtJoinThreadOrderingGroup(NULL, &id, TRUE) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdead);
+    CHECK(!AvRtWaitOnThreadOrderingGroup((HANDLE)0x12345678) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdead);
+    CHECK(!AvRtWaitOnThreadOrderingGroup(NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdead);
+    CHECK(!AvRtLeaveThreadOrderingGroup((HANDLE)0x12345678) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdead);
+    CHECK(!AvRtDeleteThreadOrderingGroup(NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+
+    /* a given GUID: kept, unique while the group lives; the parent cannot join or leave it */
+    CHECK(AvRtCreateThreadOrderingGroup(&ctx, &period, &id, &timeout) && ctx);
+    CHECK(IsEqualGUID(&id, &test_group_id));
+    SetLastError(0xdead);
+    CHECK(!AvRtCreateThreadOrderingGroup(&ctx2, &period, &id, NULL) && GetLastError() == ERROR_ALREADY_EXISTS);
+    SetLastError(0xdead);
+    CHECK(!AvRtJoinThreadOrderingGroup(&ctx2, &id, TRUE) && GetLastError() == ERROR_ALREADY_EXISTS);
+    SetLastError(0xdead);
+    CHECK(!AvRtLeaveThreadOrderingGroup(ctx) && GetLastError() == ERROR_INVALID_HANDLE);
+    /* an MMCSS handle is no context, a context no MMCSS handle */
+    DWORD idx = 0;
+    HANDLE mm = AvSetMmThreadCharacteristicsA("Games", &idx);
+    CHECK(mm != NULL);
+    SetLastError(0xdead);
+    CHECK(!AvRtWaitOnThreadOrderingGroup(mm) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdead);
+    CHECK(!AvRevertMmThreadCharacteristics(ctx) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(AvRevertMmThreadCharacteristics(mm));
+    CHECK(AvRtDeleteThreadOrderingGroup(ctx));
+    SetLastError(0xdead);   /* deleted: the context is gone, the GUID free again */
+    CHECK(!AvRtDeleteThreadOrderingGroup(ctx) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdead);
+    CHECK(!AvRtJoinThreadOrderingGroup(&ctx2, &id, TRUE) && GetLastError() == ERROR_NOT_FOUND);
+    CHECK(AvRtCreateThreadOrderingGroupExA(&ctx, &period, &id, NULL, "Audio"));
+    CHECK(AvRtDeleteThreadOrderingGroup(ctx));
+
+    /* Period and Timeout outside MSDN's 500 us .. 0x1FFFFFFFFFFFFFFF fail (review 213 L2: they
+     * were clamped silently, and the largest values overflowed the deadline arithmetic) */
+    GUID a = nul, b = nul;
+    LARGE_INTEGER tiny = { .QuadPart = 4999 }, neg = { .QuadPart = -2 }, huge = { .QuadPart = 0x2000000000000000LL };
+    LARGE_INTEGER min = { .QuadPart = 5000 }, max = { .QuadPart = 0x1FFFFFFFFFFFFFFFLL };
+    LARGE_INTEGER inf = { .QuadPart = THREAD_ORDER_GROUP_INFINITE_TIMEOUT };
+    LARGE_INTEGER *bad_p[] = { &tiny, &neg, &huge }, *bad_t[] = { &tiny, &neg, &huge };
+    for (int i = 0; i < 3; i++) {
+        ctx = (HANDLE)0x77;
+        SetLastError(0xdead);
+        CHECK(!AvRtCreateThreadOrderingGroup(&ctx, bad_p[i], &a, NULL) && GetLastError() == ERROR_INVALID_PARAMETER && ctx == (HANDLE)0x77);
+        SetLastError(0xdead);
+        CHECK(!AvRtCreateThreadOrderingGroup(&ctx, &period, &a, bad_t[i]) && GetLastError() == ERROR_INVALID_PARAMETER && ctx == (HANDLE)0x77);
+    }
+    CHECK(IsEqualGUID(&a, &nul));
+    /* the bounds themselves are accepted; the largest period and timeout keep working */
+    CHECK(AvRtCreateThreadOrderingGroup(&ctx, &max, &a, &max));
+    CHECK(AvRtWaitOnThreadOrderingGroup(ctx));   /* cycle 0: the parent's turn right away */
+    CHECK(AvRtDeleteThreadOrderingGroup(ctx));
+    a = nul;
+    CHECK(AvRtCreateThreadOrderingGroup(&ctx, &max, &a, NULL));   /* default timeout 5 * Period, capped */
+    CHECK(AvRtDeleteThreadOrderingGroup(ctx));
+    a = nul;
+
+    /* GUID_NULL: the service makes one up, a different one each time; the smallest period and an
+     * infinite timeout are accepted */
+    CHECK(AvRtCreateThreadOrderingGroupExW(&ctx, &min, &a, &inf, L"Pro Audio"));
+    CHECK(AvRtCreateThreadOrderingGroup(&ctx2, &period, &b, NULL));
+    CHECK(!IsEqualGUID(&a, &nul) && !IsEqualGUID(&b, &nul) && !IsEqualGUID(&a, &b));
+    CHECK(AvRtWaitOnThreadOrderingGroup(ctx));   /* no other members: the parent's turn right away */
+    CHECK(AvRtDeleteThreadOrderingGroup(ctx));
+    CHECK(AvRtDeleteThreadOrderingGroup(ctx2));
+
+    /* the order: predecessor, parent, successor, once per period */
+    order_id = nul;
+    order_n = 0;
+    memset(order_log, 0, sizeof order_log);
+    order_joined = CreateEventA(NULL, FALSE, FALSE, NULL);
+    CHECK(AvRtCreateThreadOrderingGroup(&ctx, &period, &order_id, &timeout));
+    HANDLE t1 = CreateThread(NULL, 0, order_member, (void *)1, 0, NULL);
+    WaitForSingleObject(order_joined, 5000);
+    HANDLE t2 = CreateThread(NULL, 0, order_member, NULL, 0, NULL);
+    WaitForSingleObject(order_joined, 5000);
+    LARGE_INTEGER f, t0, tn;
+    QueryPerformanceFrequency(&f);
+    for (int i = 0; i < 5; i++) {
+        CHECK(AvRtWaitOnThreadOrderingGroup(ctx));
+        if (!i) QueryPerformanceCounter(&t0);
+        order_put('P');
+        Sleep(1);   /* work: the successor must still wait for it */
+    }
+    QueryPerformanceCounter(&tn);
+    CHECK(AvRtWaitOnThreadOrderingGroup(ctx));   /* cycle 5: both members have left after their 5 turns */
+    WaitForSingleObject(t1, 5000);
+    WaitForSingleObject(t2, 5000);
+    CloseHandle(t1); CloseHandle(t2);
+    CHECK(!strcmp(order_log, "APBAPBAPBAPBAPB"));
+    if (strcmp(order_log, "APBAPBAPBAPBAPB")) printf("order: %s\n", order_log);
+    double ms = (double)(tn.QuadPart - t0.QuadPart) * 1000.0 / f.QuadPart;
+    CHECK(ms >= 38.0);   /* 4 periods of 10 ms between the first and the fifth turn */
+    if (ms < 38.0) printf("4 periods took %.1f ms\n", ms);
+    CHECK(AvRtDeleteThreadOrderingGroup(ctx));
+
+    /* a member that misses period + timeout is dropped; the group goes on without it */
+    LARGE_INTEGER p5 = { .QuadPart = 50000 }, to5 = { .QuadPart = 50000 };   /* 5 ms each */
+    order_id = nul; order_n = 0; order_late_ms = 100; order_late_err = 0;
+    memset(order_log, 0, sizeof order_log);
+    CHECK(AvRtCreateThreadOrderingGroup(&ctx, &p5, &order_id, &to5));
+    t2 = CreateThread(NULL, 0, order_member, NULL, 0, NULL);
+    WaitForSingleObject(order_joined, 5000);
+    int turns = 0;
+    for (LONG start = GetTickCount(); GetTickCount() - start < 200 && turns < 1000; turns++)
+        if (!AvRtWaitOnThreadOrderingGroup(ctx)) break;
+    CHECK(turns >= 10);   /* the parent kept its turns while the successor overslept */
+    WaitForSingleObject(t2, 5000);
+    CloseHandle(t2);
+    CHECK(order_late_err == ERROR_ACCESS_DENIED);
+    CHECK(AvRtDeleteThreadOrderingGroup(ctx));
+    order_late_ms = 0;
+
+    /* a late parent destroys the group: its members' waits fail, so does its own */
+    order_id = nul;
+    CHECK(AvRtCreateThreadOrderingGroup(&ctx, &p5, &order_id, &to5));
+    HANDLE t3 = CreateThread(NULL, 0, order_waiter, NULL, 0, NULL);
+    WaitForSingleObject(order_joined, 5000);
+    CHECK(AvRtWaitOnThreadOrderingGroup(ctx));
+    Sleep(100);
+    CHECK(WaitForSingleObject(t3, 5000) == WAIT_OBJECT_0);
+    CloseHandle(t3);
+    CHECK(order_waiter_err == ERROR_ACCESS_DENIED);
+    SetLastError(0xdead);
+    CHECK(!AvRtWaitOnThreadOrderingGroup(ctx) && GetLastError() == ERROR_ACCESS_DENIED);
+    /* the dead group is no longer found by its GUID, even while a context of it is still open
+     * (review 213 L1: Create with the same GUID failed ERROR_ALREADY_EXISTS until all left) */
+    SetLastError(0xdead);
+    CHECK(!AvRtJoinThreadOrderingGroup(&ctx2, &order_id, TRUE) && GetLastError() == ERROR_NOT_FOUND);
+    GUID same = order_id;
+    CHECK(AvRtCreateThreadOrderingGroup(&ctx2, &p5, &same, &to5) && IsEqualGUID(&same, &order_id));
+    CHECK(AvRtDeleteThreadOrderingGroup(ctx2));
+    CHECK(AvRtDeleteThreadOrderingGroup(ctx));
+
+    /* a late predecessor is dropped, but the parent still gets its turn (review 213 M1: all roles
+     * shared the cycle's deadline, so the parent, released only after the predecessor was dropped,
+     * was judged late at once and the whole group destroyed) */
+    order_id = nul; order_late_err = 0;
+    CHECK(AvRtCreateThreadOrderingGroup(&ctx, &p5, &order_id, &to5));
+    t3 = CreateThread(NULL, 0, order_late_pred, NULL, 0, NULL);
+    WaitForSingleObject(order_joined, 5000);
+    turns = 0;
+    BOOL all_ok = TRUE;
+    for (LONG start = GetTickCount(); GetTickCount() - start < 200 && turns < 1000; turns++)
+        if (!AvRtWaitOnThreadOrderingGroup(ctx)) { all_ok = FALSE; printf("parent wait %d: %lu\n", turns, GetLastError()); break; }
+    CHECK(all_ok && turns >= 10);
+    CHECK(WaitForSingleObject(t3, 5000) == WAIT_OBJECT_0);
+    CloseHandle(t3);
+    CHECK(order_late_err == ERROR_ACCESS_DENIED);
+    CHECK(AvRtDeleteThreadOrderingGroup(ctx));
+
+    /* Delete/Leave of a context another thread waits on: that wait ends with ERROR_INVALID_HANDLE
+     * (review 213 M2: the context, and with the last one the group, were freed under the waiter) */
+    order_id = nul;
+    LARGE_INTEGER sec = { .QuadPart = 10000000 };   /* 1 s: the second wait blocks for the next cycle */
+    CHECK(AvRtCreateThreadOrderingGroup(&ctx, &sec, &order_id, &inf));
+    CHECK(AvRtWaitOnThreadOrderingGroup(ctx));
+    order_closed_ctx = ctx; order_closed_err = 0;
+    t3 = CreateThread(NULL, 0, order_closed_waiter, NULL, 0, NULL);
+    Sleep(50);
+    CHECK(WaitForSingleObject(t3, 0) == WAIT_TIMEOUT);
+    CHECK(AvRtDeleteThreadOrderingGroup(ctx));
+    CHECK(WaitForSingleObject(t3, 500) == WAIT_OBJECT_0);
+    CloseHandle(t3);
+    CHECK(order_closed_err == ERROR_INVALID_HANDLE);
+    SetLastError(0xdead);
+    CHECK(!AvRtWaitOnThreadOrderingGroup(ctx) && GetLastError() == ERROR_INVALID_HANDLE);
+    /* the same for a member's context closed with Leave from another thread; the group lives on */
+    order_id = nul;
+    CHECK(AvRtCreateThreadOrderingGroup(&ctx, &sec, &order_id, &inf));
+    CHECK(AvRtWaitOnThreadOrderingGroup(ctx));   /* the parent's turn of cycle 0, never ended */
+    order_closed_ctx = NULL; order_closed_err = 0;
+    t3 = CreateThread(NULL, 0, order_closed_waiter, (void *)1, 0, NULL);   /* joins as a successor of cycle 0 */
+    WaitForSingleObject(order_joined, 5000);
+    ctx2 = order_closed_ctx;
+    CHECK(ctx2 != NULL);
+    Sleep(50);
+    CHECK(WaitForSingleObject(t3, 0) == WAIT_TIMEOUT);   /* waits for the parent */
+    CHECK(AvRtLeaveThreadOrderingGroup(ctx2));
+    CHECK(WaitForSingleObject(t3, 500) == WAIT_OBJECT_0);
+    CloseHandle(t3);
+    CHECK(order_closed_err == ERROR_INVALID_HANDLE);
+    SetLastError(0xdead);
+    CHECK(!AvRtLeaveThreadOrderingGroup(ctx2) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(AvRtDeleteThreadOrderingGroup(ctx));
+
+    /* deleting the group wakes a waiting member: ERROR_ACCESS_DENIED, its context stays until Leave */
+    order_id = nul; order_waiter_err = 0;
+    CHECK(AvRtCreateThreadOrderingGroup(&ctx, &period, &order_id, &inf));
+    t3 = CreateThread(NULL, 0, order_waiter, NULL, 0, NULL);
+    WaitForSingleObject(order_joined, 5000);
+    CHECK(AvRtWaitOnThreadOrderingGroup(ctx));   /* the parent's turn; the successor waits for its end */
+    Sleep(50);
+    CHECK(WaitForSingleObject(t3, 0) == WAIT_TIMEOUT);   /* infinite timeout: still waiting */
+    CHECK(AvRtDeleteThreadOrderingGroup(ctx));
+    CHECK(WaitForSingleObject(t3, 5000) == WAIT_OBJECT_0);
+    CloseHandle(t3);
+    CHECK(order_waiter_err == ERROR_ACCESS_DENIED);
+    CloseHandle(order_joined);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1) mode = argv[1];
@@ -465,6 +776,7 @@ int main(int argc, char **argv)
     test_local_scheduling();
     test_other_thread();
     test_concurrent();
+    test_thread_ordering();
     printf("realtime %s (cap %d), nice floor %d\n", rt_allowed() ? "allowed" : "not allowed", rt_cap(), nice_floor());
     printf(fails ? "AVRT FAILED (%d)\n" : "AVRT OK\n", fails);
     return fails != 0;
