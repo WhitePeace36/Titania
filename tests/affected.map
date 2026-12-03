@@ -80,9 +80,11 @@ src/cxx_throw.*         ^(cxx|msvceh|crt)
 src/optional_dlls.cpp   ^(builtin export tables|ANSI entry points|TITANIA_DLLOVERRIDES|native DLLs|a system32 path)
 src/hresult_stubs.cpp   ^(comrt|compat|builtin export tables)
 src/orpc*.cpp           ^(comlocal|marshal|comrt|xwindow|clipboard across)
-src/portal.cpp          ^(filedlg|shelldefaults|trayicon|session)
+src/portal.cpp          ^(filedlg|shelldefaults|trayicon|wtsapi)
 src/trayicon.cpp        ^trayicon
 tests/fake_sni.py       ^trayicon
+src/session.cpp         ^(wtsapi|gameinput_os)
+tests/fake_logind.py    ^wtsapi
 src/proclist.cpp        ^(process|shared|xwindow|steambridge|anticheat|comlocal|services)
 src/share.cpp           ^(files|ntdll|shared|process|dllpath)
 src/steam.cpp           ^(steam|anticheat)
