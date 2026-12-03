@@ -4,3 +4,8 @@
 redists	^vcredist native	downloads Microsoft's VC++ redistributable (CI_REDISTS=0)
 redists	^redist dx native	needs Microsoft's DirectX June 2010 package (CI_REDISTS=0)
 redists	^redist dstorage	downloads Microsoft's DirectStorage NuGet packages (CI_REDISTS=0)
+always	^remote swapchain	lavapipe has no dmabuf export and sync-fd import, which presenting into another process's window needs
+always	^vkclear into another process's window	lavapipe has no dmabuf export and sync-fd import, which presenting into another process's window needs
+always	^dshow VMR-9 \(	counts presents in a fixed time: DXVK d3d9 on lavapipe on the runner's 4 vCPUs presents too few
+always	^dsound on the sound server	the test source cannot be fed (pw-cat -> virtual source) on the runner's private PipeWire: capture stays silent
+always	^xwindow \(	line 340 needs socket buffers of 8 MB (net.core.wmem_default, LunarOS); the runner's 208 KB cannot be raised from the container

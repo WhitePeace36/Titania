@@ -17,10 +17,7 @@ pacman -Syu --noconfirm --needed --noprogressbar \
     { tail -40 /tmp/pacman.log; echo "::error title=pacman::$(grep -m3 -iE 'error|not found|conflict' /tmp/pacman.log | tr '\n' ' ' | cut -c1-600)"; exit 1; }
 locale-gen >/dev/null || true
 id ci >/dev/null 2>&1 || useradd -m ci
-# the --privileged container shares the runner's kernel: its settings as on an Arch desktop (Ubuntu's
-# perf_event_paranoid 4 refuses hardware breakpoints to users), socket buffers as on LunarOS (tests/xwindow.c
-# fills a socket with 32 KB replies), all best effort
-w() { [ -w "/proc/sys/$1" ] && echo "$2" >"/proc/sys/$1" || echo "::warning title=sysctl::cannot set $1"; }
-w kernel/perf_event_paranoid 2
-w net/core/wmem_default 8388608; w net/core/wmem_max 134217728
-w net/core/rmem_default 8388608; w net/core/rmem_max 134217728
+# the --privileged container shares the runner's kernel: perf_event_paranoid as on an Arch desktop (Ubuntu's 4
+# refuses users the hardware breakpoints of tests/debugapi.c); net.core.* is not writable from the container
+[ -w /proc/sys/kernel/perf_event_paranoid ] && echo 2 >/proc/sys/kernel/perf_event_paranoid ||
+    echo "::warning title=sysctl::cannot set kernel.perf_event_paranoid"
