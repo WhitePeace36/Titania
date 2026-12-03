@@ -1,0 +1,841 @@
+/* file_path.cpp: path-based APIs (delete, attributes, move, copy), directories, full paths, drives and volumes,
+ * FindFirstFile, the A functions (split from file.cpp) */
+#include "file_internal.h"
+
+/* ------------------------------------------------------------------ path-based APIs */
+
+#define PATH_API_A(name, body) static WINAPI BOOL u8_##name(LPCSTR p) { char *u = tt_win_to_unix(p); BOOL r = body; free(u); return r; }
+#define PATH_API_W(name) static WINAPI BOOL tt_##name##W(LPCWSTR p) { char *a = tt_w2u(p, -1); BOOL r = u8_##name(a); free(a); return r; }
+
+static BOOL set_err(int ok) { if (!ok) tt_set_last_error(tt_errno_to_win(errno)); return ok; }
+/* share.cpp's view of attributes and directories */
+DWORD tt_file_attributes(const struct stat *st, const char *path) { return attrs_from_stat(st, path); }
+bool tt_dir_is_empty(const char *path)
+{
+    DIR *d = opendir(path);
+    if (!d) return false;
+    bool empty = true;
+    while (struct dirent *e = readdir(d)) if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) { empty = false; break; }
+    closedir(d);
+    return empty;
+}
+/* DeleteFile and RemoveDirectory (share.cpp): a read-only file or a directory cannot be deleted
+ * (ERROR_ACCESS_DENIED where unlink would succeed: it only needs a writable directory), an open
+ * that does not share delete blocks it (ERROR_SHARING_VIOLATION), the name goes at once */
+extern DWORD tt_share_delete_path(const char *path, bool dir);
+static BOOL delete_path(const char *u, bool dir)
+{
+    if (!u || !*u) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+    DWORD e = tt_share_delete_path(u, dir);
+    if (e) { tt_set_last_error(e); return FALSE; }
+    return TRUE;
+}
+/* a device name ("C:\\dir\\nul", "CON", "lpt1"; tt_path_device) in a call that changes the namespace: it names the
+ * device, not a host file of that name, so the call fails and leaves such a file alone (review 100 R3: DeleteFile,
+ * MoveFile, CreateDirectory, ... deleted, renamed or made host files named nul or con). err: the error for the device. */
+static bool device_refused(const char *wpath, DWORD err)
+{
+    char dev[8];
+    int kind = tt_path_device(wpath, dev);
+    if (!kind) return false;
+    tt_set_last_error(kind == TT_PATH_DEVICE_NODIR ? ERROR_PATH_NOT_FOUND : err);
+    return true;
+}
+static WINAPI BOOL u8_DeleteFile(LPCSTR p)
+{
+    if (device_refused(p, ERROR_ACCESS_DENIED)) return FALSE;
+    char *u = tt_win_to_unix(p); BOOL r = delete_path(u, false); free(u); return r;
+}
+PATH_API_W(DeleteFile)
+static WINAPI BOOL u8_RemoveDirectory(LPCSTR p)
+{
+    if (device_refused(p, 267 /* ERROR_DIRECTORY: no directory */)) return FALSE;
+    char *u = tt_win_to_unix(p); BOOL r = delete_path(u, true); free(u); return r;
+}
+PATH_API_W(RemoveDirectory)
+static WINAPI BOOL u8_CreateDirectory(LPCSTR p, void *sa)
+{
+    if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return FALSE; }
+    if (device_refused(p, ERROR_ACCESS_DENIED)) return FALSE;
+    char *u = tt_win_to_unix(p);
+    BOOL r = mkdir(u, 0755) == 0;
+    if (!r) tt_set_last_error(errno == EEXIST ? ERROR_ALREADY_EXISTS : tt_errno_to_win(errno));
+    else tt_dir_created(u, sa);   /* the directory keeps what its descriptor says */
+    free(u);
+    return r;
+}
+static WINAPI BOOL tt_CreateDirectoryW(LPCWSTR p, void *sa) { char *a = tt_w2u(p, -1); BOOL r = u8_CreateDirectory(a, sa); free(a); return r; }
+static WINAPI BOOL tt_CreateDirectoryExW(LPCWSTR t, LPCWSTR p, void *sa) { (void)t; return tt_CreateDirectoryW(p, sa); }
+
+/* a device has the attributes of an empty file (Windows: FILE_ATTRIBUTE_ARCHIVE, size 0, no times); 0: not one */
+static int device_attrs(const char *wpath)
+{
+    char dev[8];
+    int kind = tt_path_device(wpath, dev);
+    if (kind == TT_PATH_DEVICE_NODIR) tt_set_last_error(ERROR_PATH_NOT_FOUND);
+    return kind;
+}
+static WINAPI DWORD u8_GetFileAttributes(LPCSTR p)
+{
+    if (int k = device_attrs(p)) return k == TT_PATH_DEVICE ? FILE_ATTRIBUTE_ARCHIVE : INVALID_FILE_ATTRIBUTES;
+    char *u = tt_win_to_unix(p);
+    struct stat st;
+    if (stat(u, &st) != 0) { tt_set_last_error(tt_path_error(u, errno)); free(u); return INVALID_FILE_ATTRIBUTES; }
+    DWORD a = attrs_from_stat(&st, u);
+    free(u);
+    return a;
+}
+static WINAPI DWORD tt_GetFileAttributesW(LPCWSTR p) { char *a = tt_w2u(p, -1); DWORD r = u8_GetFileAttributes(a); free(a); return r; }
+/* READONLY: the write bits of files (directories keep it as an attribute, as Windows only shows it);
+ * HIDDEN, SYSTEM, ARCHIVE, ...: user.DOSATTRIB. FILE_ATTRIBUTE_NORMAL clears everything. */
+static WINAPI BOOL u8_SetFileAttributes(LPCSTR p, DWORD a)
+{
+    if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (device_refused(p, ERROR_ACCESS_DENIED)) return FALSE;
+    char *u = tt_win_to_unix(p);
+    struct stat st;
+    if (!u || stat(u, &st)) { tt_set_last_error(u ? tt_path_error(u, errno) : ERROR_FILE_NOT_FOUND); free(u); return FALSE; }
+    if (a == 0x80) a = 0;
+    bool dir = S_ISDIR(st.st_mode);
+    /* the attribute first: user.* xattrs of a file need write permission, which READONLY takes away */
+    mode_t m = dir ? st.st_mode : (a & FILE_ATTRIBUTE_READONLY) ? st.st_mode & ~(mode_t)(S_IWUSR | S_IWGRP | S_IWOTH) : st.st_mode | S_IWUSR;
+    bool unlock = !dir && !(st.st_mode & S_IWUSR);
+    if (unlock && chmod(u, (st.st_mode | S_IWUSR) & 07777)) { tt_set_last_error(tt_errno_to_win(errno)); free(u); return FALSE; }
+    DWORD keep = a & (DOSATTRIB_STORED | (dir ? FILE_ATTRIBUTE_READONLY : 0));
+    char v[16];
+    int n = snprintf(v, sizeof v, "0x%x", (unsigned)keep);
+    int xe = setxattr(u, "user.DOSATTRIB", v, (size_t)n, 0) ? errno : 0;
+    if ((m != st.st_mode || unlock) && chmod(u, m & 07777)) { tt_set_last_error(tt_errno_to_win(errno)); free(u); return FALSE; }
+    free(u);
+    if (xe && xe != ENOTSUP && xe != EPERM) { tt_set_last_error(tt_errno_to_win(xe)); return FALSE; }   /* no xattrs: mode bits only */
+    return TRUE;
+}
+static WINAPI BOOL tt_SetFileAttributesW(LPCWSTR p, DWORD a)
+{
+    if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    char *s = tt_w2u(p, -1); BOOL r = u8_SetFileAttributes(s, a); free(s); return r;
+}
+typedef struct { DWORD dwFileAttributes; FILETIME ftCreationTime, ftLastAccessTime, ftLastWriteTime; DWORD nFileSizeHigh, nFileSizeLow; } WIN32_FILE_ATTRIBUTE_DATA;
+static WINAPI BOOL u8_GetFileAttributesEx(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA *d)
+{
+    (void)lvl;
+    if (int k = device_attrs(p)) {
+        if (k != TT_PATH_DEVICE) return FALSE;
+        memset(d, 0, sizeof *d); d->dwFileAttributes = FILE_ATTRIBUTE_ARCHIVE;
+        return TRUE;
+    }
+    char *u = tt_win_to_unix(p); struct stat st;
+    if (stat(u, &st) != 0) { TT_TRACE("GetFileAttributesEx(%s -> %s) failed: %s\n", p, u, strerror(errno)); tt_set_last_error(tt_path_error(u, errno)); free(u); return FALSE; }
+    d->dwFileAttributes = attrs_from_stat(&st, u); free(u);
+    unix_to_ft(&st.st_ctim, &d->ftCreationTime); unix_to_ft(&st.st_atim, &d->ftLastAccessTime); unix_to_ft(&st.st_mtim, &d->ftLastWriteTime);
+    d->nFileSizeHigh = (DWORD)(st.st_size >> 32); d->nFileSizeLow = (DWORD)st.st_size;
+    return TRUE;
+}
+static WINAPI BOOL tt_GetFileAttributesExW(LPCWSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA *d) { char *a = tt_w2u(p, -1); BOOL r = u8_GetFileAttributesEx(a, lvl, d); free(a); return r; }
+
+/* MoveFileEx: an open of the source for DELETE sharing everything, then FileRenameInformation
+ * (share.cpp: ERROR_SHARING_VIOLATION when an open of the source does not share delete,
+ * ERROR_ACCESS_DENIED when the replaced target is open); MOVEFILE_COPY_ALLOWED copies across
+ * file systems. No new name: DeleteFile. */
+extern NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags);
+static WINAPI BOOL u8_CopyFile(LPCSTR a, LPCSTR b, BOOL fail);
+static WINAPI BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
+{
+    if (!a) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+    if (device_refused(a, ERROR_ACCESS_DENIED) || (b && device_refused(b, ERROR_ACCESS_DENIED))) return FALSE;
+    if (!b) { char *ua = tt_win_to_unix(a); BOOL ok = delete_path(ua, false); free(ua); return ok; }
+    char *ua = tt_win_to_unix(a), *ub = tt_win_to_unix(b);
+    NTSTATUS st = tt_share_rename(ua, NULL, ub, flags & 1 /* REPLACE_EXISTING */);
+    free(ua); free(ub);
+    if (st == (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */ && (flags & 2 /* MOVEFILE_COPY_ALLOWED */))
+        return u8_CopyFile(a, b, !(flags & 1)) && u8_DeleteFile(a);
+    if (st) { tt_set_last_error(nt_error(st)); return FALSE; }
+    return TRUE;
+}
+static WINAPI BOOL tt_MoveFileExW(LPCWSTR a, LPCWSTR b, DWORD f) { char *x = tt_w2u(a, -1), *y = tt_w2u(b, -1); BOOL r = u8_MoveFileEx(x, y, f); free(x); free(y); return r; }
+static WINAPI BOOL tt_MoveFileW(LPCWSTR a, LPCWSTR b) { return tt_MoveFileExW(a, b, 0); }
+/* ReplaceFile: the replaced file (which must exist) optionally moves to the backup name, then
+ * the replacement takes its place. Both steps are renames, so the replace itself is atomic. */
+static WINAPI BOOL u8_ReplaceFile(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, DWORD flags, void *x, void *y)
+{
+    (void)flags; (void)x; (void)y;
+    if (!replaced || !replacement) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    char *ud = tt_win_to_unix(replaced), *us = tt_win_to_unix(replacement), *ub = backup ? tt_win_to_unix(backup) : NULL;
+    BOOL ok = FALSE;
+    if (access(ud, F_OK) != 0 || access(us, F_OK) != 0) tt_set_last_error(ERROR_FILE_NOT_FOUND);
+    else if (ub && rename(ud, ub) != 0) tt_set_last_error(ERROR_UNABLE_TO_MOVE_REPLACEMENT);
+    else if (rename(us, ud) != 0) tt_set_last_error(ub ? ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 : ERROR_UNABLE_TO_MOVE_REPLACEMENT);
+    else ok = TRUE;
+    free(ud); free(us); free(ub);
+    return ok;
+}
+static WINAPI BOOL tt_ReplaceFileW(LPCWSTR replaced, LPCWSTR replacement, LPCWSTR backup, DWORD flags, void *x, void *y)
+{
+    char *a = replaced ? tt_w2u(replaced, -1) : NULL, *b = replacement ? tt_w2u(replacement, -1) : NULL, *c = backup ? tt_w2u(backup, -1) : NULL;
+    BOOL r = u8_ReplaceFile(a, b, c, flags, x, y);
+    free(a); free(b); free(c);
+    return r;
+}
+/* CopyFile(Ex): the source opened for reading sharing everything, the target for writing sharing
+ * read and write (so share modes of other opens apply: ERROR_SHARING_VIOLATION), the same file
+ * twice is ERROR_SHARING_VIOLATION. The copy keeps the last-write time and the attributes (a
+ * read-only source makes a read-only copy). CopyFileEx calls the progress routine per chunk:
+ * PROGRESS_CANCEL deletes the target, PROGRESS_STOP keeps it, both fail with ERROR_REQUEST_ABORTED,
+ * PROGRESS_QUIET stops the calls; *cancel set to TRUE cancels. */
+typedef DWORD (WINAPI *copy_progress_t)(LARGE_INTEGER_ total, LARGE_INTEGER_ done, LARGE_INTEGER_ stream_size, LARGE_INTEGER_ stream_done,
+                                        DWORD stream, DWORD reason, HANDLE src, HANDLE dst, void *data);
+static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_progress_t progress, void *data, BOOL *cancel)
+{
+    if (!a || !b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    HANDLE h1 = create_file(a, GENERIC_READ, 7, OPEN_EXISTING, 0);
+    if (h1 == INVALID_HANDLE_VALUE) return FALSE;
+    tt::Ref s = tt::handle(h1, TT_OBJ_FILE);
+    struct stat ss;
+    if (!s || s->u.file.fd < 0 || fstat(s->u.file.fd, &ss) || S_ISDIR(ss.st_mode)) { tt_handle_close(h1); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    char *ub = tt_win_to_unix(b);
+    struct stat ds;
+    bool same = ub && !stat(ub, &ds) && ds.st_dev == ss.st_dev && ds.st_ino == ss.st_ino;
+    free(ub);
+    if (same) { tt_handle_close(h1); tt_set_last_error(32 /* ERROR_SHARING_VIOLATION */); return FALSE; }
+    HANDLE h2 = create_file(b, GENERIC_WRITE, 3, (flags & 1 /* COPY_FILE_FAIL_IF_EXISTS */) ? CREATE_NEW : CREATE_ALWAYS, 0);
+    if (h2 == INVALID_HANDLE_VALUE) { DWORD e = tt_get_last_error(); tt_handle_close(h1); tt_set_last_error(e); return FALSE; }
+    tt::Ref d = tt::handle(h2, TT_OBJ_FILE);
+    int in = s->u.file.fd, out = d->u.file.fd;
+    DWORD err = 0;
+    uint64_t total = (uint64_t)ss.st_size, done = 0;
+    auto report = [&](DWORD reason) -> bool {
+        if (cancel && *(volatile BOOL *)cancel) { err = 1235 /* ERROR_REQUEST_ABORTED */; return false; }
+        if (!progress) return true;
+        LARGE_INTEGER_ t, n; t.QuadPart = (LONGLONG)total; n.QuadPart = (LONGLONG)done;
+        DWORD r = progress(t, n, t, n, 1, reason, h1, h2, data);
+        if (r == 3 /* PROGRESS_QUIET */) progress = nullptr;
+        else if (r == 1 /* PROGRESS_CANCEL */ || r == 2 /* PROGRESS_STOP */) { err = r == 1 ? 1235 : 1235 | 0x80000000u; return false; }
+        return true;
+    };
+    lseek(in, 0, SEEK_SET);
+    if (report(1 /* CALLBACK_STREAM_SWITCH */)) {
+        char *buf = (char *)malloc(1 << 20);
+        for (;;) {
+            ssize_t n;
+            do n = read(in, buf, 1 << 20); while (n < 0 && errno == EINTR);
+            if (n < 0) { err = tt_errno_to_win(errno); break; }
+            if (!n) break;
+            for (ssize_t off = 0; off < n; ) {
+                ssize_t w = write(out, buf + off, (size_t)(n - off));
+                if (w < 0 && errno == EINTR) continue;
+                if (w <= 0) { err = w < 0 ? tt_errno_to_win(errno) : 112 /* ERROR_DISK_FULL */; break; }
+                off += w;
+            }
+            if (err) break;
+            done += (uint64_t)n;
+            if (!report(0 /* CALLBACK_CHUNK_FINISHED */)) break;
+        }
+        free(buf);
+    }
+    bool keep = !err || err == (1235 | 0x80000000u);
+    err &= 0x7FFFFFFF;
+    if (keep) {   /* the source's last-write time and attributes */
+        struct timespec ts[2] = { ss.st_atim, ss.st_mtim };
+        futimens(out, ts);
+        char v[32]; ssize_t xl = fgetxattr(in, "user.DOSATTRIB", v, sizeof v);
+        if (xl > 0) fsetxattr(out, "user.DOSATTRIB", v, (size_t)xl, 0);
+        if (!(ss.st_mode & S_IWUSR)) fchmod(out, ss.st_mode & 0555 & 07777);
+    } else d->u.file.delete_on_close = true;   /* PROGRESS_CANCEL / failure: the partial copy goes */
+    tt_handle_close(h1); tt_handle_close(h2);
+    if (err) { tt_set_last_error(err); return FALSE; }
+    char *u = tt_win_to_unix(b); tt_shortcuts_changed_unix(u); free(u);
+    tt_set_last_error(0);
+    return TRUE;
+}
+static WINAPI BOOL u8_CopyFile(LPCSTR a, LPCSTR b, BOOL fail) { return copy_file(a, b, fail ? 1 : 0, nullptr, nullptr, nullptr); }
+static WINAPI BOOL tt_CopyFileW(LPCWSTR a, LPCWSTR b, BOOL f) { tt::U8 x(a), y(b); return copy_file(x, y, f ? 1 : 0, nullptr, nullptr, nullptr); }
+static WINAPI BOOL tt_CopyFileExW(LPCWSTR a, LPCWSTR b, copy_progress_t p, void *d, BOOL *c, DWORD f) { tt::U8 x(a), y(b); return copy_file(x, y, f, p, d, c); }
+static WINAPI BOOL tt_CopyFileExA(LPCSTR a, LPCSTR b, copy_progress_t p, void *d, BOOL *c, DWORD f) { tt::AU x(a, tt_file_cp()), y(b, tt_file_cp()); return copy_file(x, y, f, p, d, c); }
+/* CopyFile2: CopyFileEx with an HRESULT; the COPYFILE2 progress callback is not called (no chunks reported) */
+typedef struct { DWORD dwSize, dwCopyFlags; BOOL *pfCancel; void *pProgressRoutine, *pvCallbackContext; } COPYFILE2_EXTENDED_PARAMETERS_;
+static WINAPI LONG tt_CopyFile2(LPCWSTR a, LPCWSTR b, COPYFILE2_EXTENDED_PARAMETERS_ *ep)
+{
+    tt::U8 x(a), y(b);
+    if (copy_file(x, y, ep ? ep->dwCopyFlags : 0, nullptr, nullptr, ep ? ep->pfCancel : nullptr)) return 0;
+    return (LONG)(0x80070000u | (tt_get_last_error() & 0xFFFF));   /* HRESULT_FROM_WIN32 */
+}
+
+/* ------------------------------------------------------------------ directories */
+
+static WINAPI DWORD u8_GetCurrentDirectory(DWORD n, LPSTR buf)
+{
+    char *w = tt_cwd_get(); if (!w) return 0;
+    DWORD l = (DWORD)strlen(w);
+    if (l >= n) { free(w); return l + 1; }
+    memcpy(buf, w, l + 1); free(w);
+    return l;
+}
+static WINAPI DWORD tt_GetCurrentDirectoryW(DWORD n, LPWSTR buf)
+{
+    char tmp[PATH_MAX + 8]; DWORD l = u8_GetCurrentDirectory(sizeof tmp, tmp);
+    if (!l) return 0;
+    WCHAR *w = tt_u2w(tmp, -1); l = (DWORD)tt_wcslen(w);
+    if (l >= n) { free(w); return l + 1; }
+    memcpy(buf, w, (l + 1) * 2); free(w);
+    return l;
+}
+DWORD tt_cwd_w(DWORD n, WCHAR *buf) { return tt_GetCurrentDirectoryW(n, buf); }   /* (rtl_path.cpp) */
+DWORD tt_rtl_full_path(const WCHAR *name, ULONG size, WCHAR *buf, WCHAR **file_part, ULONG *type_out);   /* rtl_path.cpp */
+static void full_path(const char *in, char *out, size_t n);
+/* a 32-bit process keeps the Windows string (C:\windows\system32 is not reported as the SysWOW64 that
+ * redirection made of it, and relative names resolve through the string with the redirection state
+ * of the moment: tt_win_to_unix) */
+static WINAPI BOOL u8_SetCurrentDirectory(LPCSTR p)
+{
+    if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    char full[PATH_MAX * 2] = "";
+    if (!TT_64) full_path(p, full, sizeof full);
+    char *u = tt_win_to_unix(TT_64 || !full[0] ? p : full);
+    BOOL r = set_err(u && chdir(u) == 0);
+    free(u);
+    if (r && !TT_64 && full[0] && full[1] == ':') {
+        size_t l = strlen(full);
+        while (l > 3 && full[l - 1] == '\\') full[--l] = 0;
+        char host[PATH_MAX];
+        if (getcwd(host, sizeof host)) tt_cwd_set(full, host);
+    }
+    return r;
+}
+static WINAPI BOOL tt_SetCurrentDirectoryW(LPCWSTR p) { char *a = tt_w2u(p, -1); BOOL r = u8_SetCurrentDirectory(a); free(a); return r; }
+
+static DWORD copy_out_u8(const char *s, LPSTR buf, DWORD n) { DWORD l = (DWORD)strlen(s); if (l >= n) return l + 1; memcpy(buf, s, l + 1); return l; }
+/* a UTF-8 path from Titania's internals in a file function's ANSI (or OEM) buffer: its length, or the
+ * size needed with the NUL */
+static DWORD copy_out_a(const char *s, LPSTR buf, DWORD n) { tt::UA a(s, tt_file_cp()); return copy_out_u8(a, buf, n); }
+static DWORD copy_out_w(const char *s, LPWSTR buf, DWORD n) { WCHAR *w = tt_u2w(s, -1); DWORD l = (DWORD)tt_wcslen(w); if (l >= n) { free(w); return l + 1; } memcpy(buf, w, (l + 1) * 2); free(w); return l; }
+
+static WINAPI DWORD u8_GetTempPath(DWORD n, LPSTR buf) { char *t = tt_env_get("TEMP"); char p[MAX_PATH]; snprintf(p, sizeof p, "%s\\", t ? t : "C:\\windows\\temp"); free(t); return copy_out_u8(p, buf, n); }
+static WINAPI DWORD tt_GetTempPathW(DWORD n, LPWSTR buf) { char p[MAX_PATH]; u8_GetTempPath(sizeof p, p); return copy_out_w(p, buf, n); }
+static WINAPI DWORD tt_GetTempPath2W(DWORD n, LPWSTR buf) { return tt_GetTempPathW(n, buf); }
+/* GetTempFileName (B2): the name is built in a MAX_PATH buffer: a directory longer than MAX_PATH - 14
+ * fails with ERROR_BUFFER_OVERFLOW (Windows; it used to overflow a stack buffer). With unique == 0 the
+ * numbers are tried until CREATE_NEW makes a file (bug: one try, the number was returned even when the
+ * file existed); 0 and the error on every failure. A missing directory: ERROR_DIRECTORY (Wine's path.c) */
+static unsigned tmpname_counter;
+static UINT u16_GetTempFileName(LPCWSTR dir, LPCWSTR pre, UINT unique, WCHAR *out, bool *created)
+{
+    *created = false;
+    if (!dir) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    size_t dl = tt_wcslen(dir);
+    bool sep = dl && dir[dl - 1] == '\\';
+    if (dl > MAX_PATH - 14) { tt_set_last_error(111 /* ERROR_BUFFER_OVERFLOW */); return 0; }   /* (the name then always fits) */
+    {
+        char *d = tt_w2u(dir, -1);
+        DWORD a = d ? u8_GetFileAttributes(d) : INVALID_FILE_ATTRIBUTES;
+        free(d);
+        if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) { tt_set_last_error(267 /* ERROR_DIRECTORY */); return 0; }
+    }
+    WCHAR name[MAX_PATH], *p = name + dl;
+    memcpy(name, dir, dl * sizeof(WCHAR));
+    if (!sep) *p++ = '\\';
+    for (int i = 0; pre && i < 3 && pre[i]; i++) *p++ = pre[i];
+    auto put = [&](unsigned u) {
+        static const char hex[] = "0123456789ABCDEF";
+        for (int i = 0; i < 4; i++) p[i] = hex[(u >> (12 - 4 * i)) & 15];
+        p[4] = '.'; p[5] = 't'; p[6] = 'm'; p[7] = 'p'; p[8] = 0;
+    };
+    unique &= 0xFFFF;
+    if (unique) { put(unique); memcpy(out, name, ((p - name) + 9) * sizeof(WCHAR)); return unique; }
+    /* 1..0xFFFF without a gap or a double: consecutive calls start at consecutive numbers (bug: "& 0xFFFF", then 0 -> 1,
+     * so the call that wrapped to 0 started at the number a call before it had) */
+    unsigned start = ((((unsigned)getpid() << 8) + __atomic_add_fetch(&tmpname_counter, 1, __ATOMIC_RELAXED)) % 0xFFFF) + 1;
+    unsigned u = start;
+    for (;;) {
+        put(u);
+        char *n = tt_w2u(name, -1);
+        HANDLE h = n ? create_file(n, GENERIC_WRITE, 0, CREATE_NEW, 0) : INVALID_HANDLE_VALUE;
+        free(n);
+        if (h != INVALID_HANDLE_VALUE) { tt_handle_close(h); break; }
+        DWORD e = n ? tt_get_last_error() : ERROR_NOT_ENOUGH_MEMORY;
+        if (e != ERROR_FILE_EXISTS && e != ERROR_ALREADY_EXISTS && e != 32 /* ERROR_SHARING_VIOLATION */) { tt_set_last_error(e); return 0; }
+        if (++u > 0xFFFF) u = 1;
+        if (u == start) { tt_set_last_error(ERROR_FILE_EXISTS); return 0; }   /* all 65535 taken */
+    }
+    *created = true;
+    memcpy(out, name, ((p - name) + 9) * sizeof(WCHAR));
+    return u;
+}
+static WINAPI UINT tt_GetTempFileNameW(LPCWSTR dir, LPCWSTR pre, UINT unique, LPWSTR out)
+{
+    if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    bool created;
+    return u16_GetTempFileName(dir, pre, unique, out, &created);
+}
+static WINAPI UINT tt_GetWindowsDirectoryA(LPSTR b, UINT n) { return copy_out_a("C:\\windows", b, n); }
+static WINAPI UINT tt_GetWindowsDirectoryW(LPWSTR b, UINT n) { return copy_out_w("C:\\windows", b, n); }
+static WINAPI UINT tt_GetSystemDirectoryA(LPSTR b, UINT n) { return copy_out_a("C:\\windows\\system32", b, n); }
+static WINAPI UINT tt_GetSystemDirectoryW(LPWSTR b, UINT n) { return copy_out_w("C:\\windows\\system32", b, n); }
+static WINAPI UINT tt_GetSystemWindowsDirectoryW(LPWSTR b, UINT n) { return copy_out_w("C:\\windows", b, n); }
+/* 64-bit Windows has a SysWOW64 directory for 32-bit system files (both kinds of process see it). */
+static WINAPI UINT tt_GetSystemWow64DirectoryW(LPWSTR b, UINT n)
+{
+    static const char16_t dir[] = u"C:\\windows\\SysWOW64";
+    UINT len = (UINT)(sizeof dir / 2 - 1);
+    if (!b || n <= len) return len + 1;
+    memcpy(b, dir, sizeof dir);
+    return len;
+}
+static WINAPI UINT tt_GetSystemWow64DirectoryA(LPSTR b, UINT n)
+{
+    static const char dir[] = "C:\\windows\\SysWOW64";
+    UINT len = (UINT)(sizeof dir - 1);
+    if (!b || n <= len) return len + 1;
+    memcpy(b, dir, sizeof dir);
+    return len;
+}
+/* WOW64 file-system redirection (tt_win_to_unix): a 32-bit process sees SysWOW64 as system32 unless
+ * the thread turned that off. The "old value" is the previous state (1 = redirection was off). A
+ * 64-bit process is not a WOW64 process: as on Windows (ntdll's STATUS_NOT_IMPLEMENTED), the three
+ * calls fail with ERROR_INVALID_FUNCTION and leave the old value alone; programs take that as "not
+ * WOW64". */
+static WINAPI BOOL tt_Wow64DisableWow64FsRedirection(void **old)
+{
+    if (TT_64) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
+    if (!old) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    *old = (void *)(uintptr_t)tt_wow64_fsredir_off;
+    tt_wow64_fsredir_off = true;
+    return TRUE;
+}
+static WINAPI BOOL tt_Wow64RevertWow64FsRedirection(void *old)
+{
+    if (TT_64) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
+    tt_wow64_fsredir_off = old != NULL;
+    return TRUE;
+}
+static WINAPI BOOLEAN tt_Wow64EnableWow64FsRedirection(BOOLEAN on)
+{
+    if (TT_64) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
+    tt_wow64_fsredir_off = !on;
+    return TRUE;
+}
+
+/* RtlGetFullPathName_U (rtl_path.cpp) on UTF-8; "" when there is none or it does not fit.
+ * (Bug: an own normalisation: trailing dots and spaces were kept ("foo." stayed "foo."), device names
+ * ("C:\\dir\\nul", "COM1") became paths, "\\\\.\\" paths were not normalised, ".." went above a UNC share,
+ * "C:foo" ignored the "=C:" variable, results were cut at 1040 bytes.) */
+WCHAR *tt_rtl_full_alloc(const WCHAR *name, size_t *file_off);   /* rtl_path.cpp */
+static WCHAR *full_path_w(const WCHAR *in, WCHAR **file_part)
+{
+    size_t fo;
+    WCHAR *f = tt_rtl_full_alloc(in, &fo);
+    if (file_part) *file_part = f && fo != (size_t)-1 ? f + fo : NULL;
+    return f;
+}
+static void full_path(const char *in, char *out, size_t n)
+{
+    out[0] = 0;
+    WCHAR *w = tt_u2w(in, -1);
+    WCHAR *f = w ? full_path_w(w, NULL) : NULL;
+    char *u = f ? tt_w2u(f, -1) : NULL;
+    if (u && strlen(u) < n) memcpy(out, u, strlen(u) + 1);
+    free(u); free(f); free(w);
+}
+/* in the file functions' code page: a backslash may be a DBCS trail byte, so the file part is found
+ * by character */
+static WINAPI DWORD tt_GetFullPathNameA(LPCSTR in, DWORD n, LPSTR buf, LPSTR *file)
+{
+    if (!in || !*in) return 0;   /* buffer, file part and last error untouched */
+    tt::AU u(in, tt_file_cp());
+    WCHAR *fpw = NULL, *w = tt_u2w(u, -1), *f = w ? full_path_w(w, &fpw) : NULL;
+    free(w);
+    if (!f) return 0;
+    bool has_file = fpw != NULL;
+    char *full = tt_w2u(f, -1);
+    free(f);
+    DWORD r = full ? copy_out_a(full, buf, n) : 0;
+    free(full);
+    if (file && r && r < n) {
+        char *s = NULL;
+        for (char *p = buf; *p; p = (char *)tt_cp_next_char(tt_file_cp(), p)) if (*p == '\\') s = p;
+        *file = has_file && s && s[1] ? s + 1 : NULL;   /* (none for a root, a device, "\\\\server\\share") */
+    }
+    return r;
+}
+/* RtlGetFullPathName_U in characters */
+static WINAPI DWORD tt_GetFullPathNameW(LPCWSTR in, DWORD n, LPWSTR buf, LPWSTR *file)
+{
+    if (!in || !*in) return 0;   /* buffer, file part and last error untouched (Windows 8 on) */
+    ULONG bytes = n > 0x7FFFFFFE ? 0xFFFFFFFC : n * 2;
+    DWORD r = tt_rtl_full_path(in, bytes, buf, file, NULL) / 2;
+    if (tt_debug > 1 && r && r < n) { char *a = tt_w2u(in, -1), *b = tt_w2u(buf, -1); TT_TRACE("GetFullPathNameW(%s, %u) -> %s\n", a, n, b); free(a); free(b); }
+    return r;
+}
+static WINAPI DWORD tt_GetLongPathNameW(LPCWSTR s, LPWSTR d, DWORD n) { DWORD l = (DWORD)tt_wcslen(s); if (l >= n) return l + 1; memmove(d, s, (l + 1) * 2); return l; }
+static WINAPI DWORD tt_GetShortPathNameW(LPCWSTR s, LPWSTR d, DWORD n) { return tt_GetLongPathNameW(s, d, n); }
+static WINAPI DWORD tt_GetLongPathNameA(LPCSTR s, LPSTR d, DWORD n) { return copy_out_u8(s, d, n); }   /* already in the caller's code page */
+/* drives: C: (drive_c), Z: (the host's /) and every prefix dosdevices/<letter>: link that leads to a directory */
+bool tt_file::drive_present(int i)
+{
+    if (i == 2 || i == 25) return true;
+    char link[PATH_MAX]; struct stat st;
+    snprintf(link, sizeof link, "%s/dosdevices/%c:", tt_prefix, 'a' + i);
+    return !stat(link, &st) && S_ISDIR(st.st_mode);
+}
+static WINAPI DWORD tt_GetLogicalDrives(void)
+{
+    DWORD m = 0;
+    for (int i = 0; i < 26; i++) if (drive_present(i)) m |= 1u << i;
+    return m;
+}
+/* the type of the volume a host directory is on: network file systems are DRIVE_REMOTE, optical ones
+ * DRIVE_CDROM, a file system on a block device the kernel marks removable (USB sticks, SD cards)
+ * DRIVE_REMOVABLE, anything else DRIVE_FIXED (tmpfs too: Windows has no RAM disks by default; file systems
+ * without a block device of their own, such as btrfs subvolumes, overlay or fuse, are fixed) */
+static UINT unix_drive_type(const char *u)
+{
+    struct statfs fs; struct stat st;
+    if (statfs(u, &fs) || stat(u, &st)) return 1;
+    switch ((unsigned long)fs.f_type) {
+    case 0x6969: case 0x517B: case 0xFF534D42: case 0xFE534D42: case 0x01021997: case 0x564C: case 0x6B414653: case 0x00C36400:
+        return 4;   /* NFS, SMB, CIFS, SMB2, 9p, NCP, AFS, Ceph */
+    case 0x9660: case 0x15013346:
+        return 5;   /* ISO 9660, UDF */
+    }
+    if (!major(st.st_dev)) return 3;   /* anonymous device: no block device behind it */
+    char sys[96], val[8] = "";
+    for (int up = 0; up < 2; up++) {   /* a partition's flag is on its disk */
+        snprintf(sys, sizeof sys, "/sys/dev/block/%u:%u/%sremovable", major(st.st_dev), minor(st.st_dev), up ? "../" : "");
+        int fd = open(sys, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        ssize_t n = read(fd, val, sizeof val - 1);
+        close(fd);
+        if (n > 0 && val[0] == '1') return 2;
+        if (n > 0) break;
+    }
+    return 3;
+}
+/* GetDriveType takes a root directory: "X:\", "X:" or "\" (the current drive). DRIVE_NO_ROOT_DIR (1) for a
+ * drive letter without a drive and for anything that is not a root ("C:\Windows", relative paths, "C",
+ * "") as on Windows (bug: a directory returned its volume's type); NULL is the current directory's drive.
+ * C: (the prefix, Windows' system drive) and Z: (the host's /) are always DRIVE_FIXED: no Windows has a
+ * removable or network system drive, and installers refuse one (bug: a prefix on NFS or a USB stick made
+ * C: DRIVE_REMOTE/DRIVE_REMOVABLE). The other drives (dosdevices links) get their volume's type. */
+static WINAPI UINT tt_GetDriveTypeW(LPCWSTR r)
+{
+    WCHAR cur[MAX_PATH * 4];
+    if (!r) {
+        DWORD n = tt_GetCurrentDirectoryW(MAX_PATH * 4, cur);
+        if (!n || n >= MAX_PATH * 4) return 0;   /* DRIVE_UNKNOWN */
+        if (cur[0] && cur[1] == ':') cur[3] = 0;
+        r = cur;
+    }
+    const WCHAR *p = r;
+    if (p[0] == '\\' && p[1] == '\\' && (p[2] == '?' || p[2] == '.') && p[3] == '\\') p += 4;
+    WCHAR here[4];
+    if ((p[0] == '\\' || p[0] == '/') && !p[1]) {   /* the current drive's root */
+        DWORD n = tt_GetCurrentDirectoryW(MAX_PATH * 4, cur);
+        if (!n || n >= MAX_PATH * 4 || cur[1] != ':') return 1;
+        here[0] = cur[0]; here[1] = ':'; here[2] = '\\'; here[3] = 0;
+        p = here;
+    }
+    bool letter = ((p[0] | 0x20) >= 'a' && (p[0] | 0x20) <= 'z') && p[1] == ':';
+    if (!letter || !(!p[2] || ((p[2] == '\\' || p[2] == '/') && !p[3]))) return 1;   /* not a root directory */
+    int d = (p[0] | 0x20) - 'a';
+    if (!drive_present(d)) return 1;
+    if (d == 2 || d == 25) return 3;   /* C:, Z: */
+    char root[] = "C:\\";
+    root[0] = (char)('A' + d);
+    char *u = tt_win_to_unix(root);
+    UINT t = u ? unix_drive_type(u) : 1;
+    free(u);
+    return t;
+}
+/* the root in the file code page (bug: read as UTF-8, a 1252 or Shift-JIS directory was "no root dir") */
+static WINAPI UINT tt_GetDriveTypeA(LPCSTR r) { WCHAR *w = r ? tt_a2w(r, -1, tt_file_cp()) : NULL; UINT t = tt_GetDriveTypeW(w); free(w); return t; }
+static WINAPI BOOL tt_GetDiskFreeSpaceExW(LPCWSTR p, ULONGLONG *avail, ULONGLONG *total, ULONGLONG *free_)
+{
+    char *a = tt_w2u(p ? p : (LPCWSTR)u"C:\\", -1); char *u = tt_win_to_unix(a); free(a);
+    struct statvfs s; int r = statvfs(u, &s); free(u);
+    if (r) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+    if (avail) *avail = (ULONGLONG)s.f_bavail * s.f_frsize;
+    if (total) *total = (ULONGLONG)s.f_blocks * s.f_frsize;
+    if (free_) *free_ = (ULONGLONG)s.f_bfree * s.f_frsize;
+    return TRUE;
+}
+static WINAPI BOOL tt_GetDiskFreeSpaceExA(LPCSTR p, ULONGLONG *a, ULONGLONG *t, ULONGLONG *f) { WCHAR *w = p ? tt_a2w(p, -1, tt_file_cp()) : NULL; BOOL r = tt_GetDiskFreeSpaceExW(w, a, t, f); free(w); return r; }
+/* GetVolumeInformation: a drive's root ("C:\\", "\\\\?\\C:\\", its "\\\\?\\Volume{GUID}\\" name; NULL: the current drive's).
+ * The serial is the one the file APIs report for files on the volume (src/fingerprint.cpp; bug: 0x48434C4E for
+ * every drive of every machine while GetFileInformationByHandle said st_dev). No trailing backslash:
+ * ERROR_INVALID_NAME; a directory below the root: ERROR_DIR_NOT_ROOT; no such drive: ERROR_PATH_NOT_FOUND. */
+static __attribute__((noinline)) bool volume_root(LPCWSTR r, int *drive)
+{
+    WCHAR cur[MAX_PATH * 4];
+    if (!r) {
+        DWORD n = tt_GetCurrentDirectoryW(MAX_PATH * 4, cur);
+        if (!n || n >= MAX_PATH * 4 || cur[1] != ':') { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }
+        cur[3] = 0; r = cur;
+    }
+    const WCHAR *p = r;
+    if (p[0] == '\\' && p[1] == '\\' && (p[2] == '?' || p[2] == '.') && p[3] == '\\') {
+        p += 4;
+        static const char vol[] = "Volume{";   /* GetVolumeNameForVolumeMountPoint's names: the drive with that GUID */
+        size_t i = 0; while (vol[i] && (p[i] | 0x20) == (vol[i] | 0x20)) i++;
+        if (!vol[i]) {
+            const WCHAR *e = p + i; while (*e && *e != '}') e++;
+            if (e[0] == '}' && !e[1]) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return false; }   /* no trailing backslash */
+            std::string g = "{";
+            for (const WCHAR *c = p + i; c < e && g.size() < 40; c++) g += (char)(*c < 0x80 ? *c : '?');
+            g += '}';
+            char l = e[0] == '}' && e[1] == '\\' && !e[2] && g.size() == 38 ? tt_fp::volume_letter(g) : 0;
+            if (l) { *drive = l - 'A'; if (!drive_present(*drive)) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; } return true; }
+            tt_set_last_error(ERROR_PATH_NOT_FOUND); return false;
+        }
+    }
+    bool letter = ((p[0] | 0x20) >= 'a' && (p[0] | 0x20) <= 'z') && p[1] == ':';
+    if (!letter) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }
+    if (p[2] != '\\' && p[2] != '/') { tt_set_last_error(p[2] ? 144 /* ERROR_DIR_NOT_ROOT */ : 123 /* ERROR_INVALID_NAME */); return false; }
+    if (p[3]) { tt_set_last_error(144 /* ERROR_DIR_NOT_ROOT */); return false; }
+    *drive = (p[0] | 0x20) - 'a';
+    if (!drive_present(*drive)) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }
+    return true;
+}
+static __attribute__((noinline)) DWORD drive_serial(int d)
+{
+    char root[] = "C:\\"; root[0] = (char)('A' + d);
+    char *u = tt_win_to_unix(root);
+    struct stat st;
+    DWORD s = u && !stat(u, &st) ? tt_fp::volume_serial(st.st_dev, -1, u) : 0;
+    free(u);
+    return s;
+}
+static WINAPI BOOL tt_GetVolumeInformationW(LPCWSTR r, LPWSTR name, DWORD nl, DWORD *serial, DWORD *maxc, DWORD *flags, LPWSTR fs, DWORD fl)
+{
+    int d;
+    if (!volume_root(r, &d)) return FALSE;
+    if (name && nl) name[0] = 0;
+    if (serial) *serial = drive_serial(d);
+    if (maxc) *maxc = 255; if (flags) *flags = 0x3;
+    if (fs && fl >= 5) { const char *n = "NTFS"; for (int i = 0; i < 5; i++) fs[i] = (WCHAR)n[i]; }
+    return TRUE;
+}
+
+/* ------------------------------------------------------------------ FindFirstFile */
+
+typedef struct {
+    DWORD dwFileAttributes; FILETIME ftCreationTime, ftLastAccessTime, ftLastWriteTime;
+    DWORD nFileSizeHigh, nFileSizeLow, dwReserved0, dwReserved1; char cFileName[MAX_PATH]; char cAlternateFileName[14];
+} WIN32_FIND_DATAA;
+typedef struct {
+    DWORD dwFileAttributes; FILETIME ftCreationTime, ftLastAccessTime, ftLastWriteTime;
+    DWORD nFileSizeHigh, nFileSizeLow, dwReserved0, dwReserved1; WCHAR cFileName[MAX_PATH]; WCHAR cAlternateFileName[14];
+} WIN32_FIND_DATAW;
+
+static bool find_next(tt_object *o, char *name, size_t n, struct stat *st)
+{
+    struct dirent *de;
+    if (!o->u.find.dir) return false;   /* a FindFirstStreamW handle */
+    while ((de = readdir(((DIR*)o->u.find.dir)))) {
+        if (fnmatch(o->u.find.pattern, de->d_name, FNM_CASEFOLD) != 0 &&
+            !(!strcmp(o->u.find.pattern, "*.*")) ) continue;
+        snprintf(name, n, "%s", de->d_name);
+        char full[PATH_MAX]; snprintf(full, sizeof full, "%s/%s", o->u.find.dirpath, de->d_name);
+        if (stat(full, st) != 0) memset(st, 0, sizeof *st);
+        snprintf(find_full_path, sizeof find_full_path, "%s", full);
+        return true;
+    }
+    return false;
+}
+static void fill_find_meta(WIN32_FIND_DATAA *fd, const char *name, const struct stat *st)
+{
+    memset(fd, 0, sizeof *fd);
+    fd->dwFileAttributes = attrs_from_stat(st, name, find_full_path);
+    unix_to_ft(&st->st_ctim, &fd->ftCreationTime); unix_to_ft(&st->st_atim, &fd->ftLastAccessTime); unix_to_ft(&st->st_mtim, &fd->ftLastWriteTime);
+    fd->nFileSizeHigh = (DWORD)(st->st_size >> 32); fd->nFileSizeLow = (DWORD)st->st_size;
+}
+/* the name in the file functions' code page (characters it lacks become best fit or '?', as on Windows) */
+static void fill_find_a(WIN32_FIND_DATAA *fd, const char *name, const struct stat *st)
+{
+    fill_find_meta(fd, name, st);
+    if (tt_cp_is_utf8(tt_file_cp())) snprintf(fd->cFileName, MAX_PATH, "%s", name);
+    else { tt::A16 w(name, -1, 65001); int k = tt_utf16_to_mb(tt_file_cp(), w, -1, fd->cFileName, MAX_PATH); if (k < 0) fd->cFileName[MAX_PATH - 1] = 0; }
+}
+static void fill_find_w(WIN32_FIND_DATAW *fd, const char *name, const struct stat *st)
+{
+    WIN32_FIND_DATAA a; fill_find_meta(&a, name, st);
+    memset(fd, 0, sizeof *fd);
+    memcpy(fd, &a, offsetof(WIN32_FIND_DATAA, cFileName));
+    tt_utf8_to_utf16(name, -1, fd->cFileName, MAX_PATH - 1);
+}
+
+/* FindFirstFile on a device name: one entry, the name as given, the attributes of an empty file (Windows) */
+static tt_object *find_device(const char *wpat, char *name, size_t n, bool *is_dev)
+{
+    char dev[8];
+    *is_dev = false;
+    int kind = tt_path_device(wpat, dev);
+    if (!kind) return NULL;
+    *is_dev = true;
+    if (kind == TT_PATH_DEVICE_NODIR) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return NULL; }
+    const char *c = wpat;
+    for (const char *q = wpat; *q; q++) if (*q == '\\' || *q == '/' || (*q == ':' && q == wpat + 1)) c = q + 1;
+    size_t l = 0;
+    while (c[l] && c[l] != '.' && c[l] != ':' && c[l] != ' ' && l + 1 < n) { name[l] = c[l]; l++; }
+    name[l] = 0;
+    return tt_object_new(TT_OBJ_FIND);   /* no directory: FindNextFile has nothing more */
+}
+static tt_object *find_open(const char *wpat)
+{
+    char tmp[PATH_MAX]; snprintf(tmp, sizeof tmp, "%s", wpat);
+    char *sep = strrchr(tmp, '\\'); char *sep2 = strrchr(tmp, '/'); if (sep2 > sep) sep = sep2;
+    const char *pat; char dir[PATH_MAX];
+    if (sep) { *sep = 0; pat = sep + 1; snprintf(dir, sizeof dir, "%s", tmp[0] ? tmp : "\\"); if (strlen(dir) == 2 && dir[1] == ':') strcat(dir, "\\"); }
+    else { pat = tmp; snprintf(dir, sizeof dir, "."); }
+    char *ud = tt_win_to_unix(dir);
+    DIR *d = opendir(ud);
+    if (!d) { tt_set_last_error(errno == ENOENT ? ERROR_PATH_NOT_FOUND : tt_errno_to_win(errno)); free(ud); return NULL; }
+    tt_object *o = tt_object_new(TT_OBJ_FIND);
+    o->u.find.dir = d; o->u.find.dirpath = ud;
+    o->u.find.pattern = strdup(!strcmp(pat, "*.*") ? "*" : pat);
+    return o;
+}
+static WINAPI HANDLE tt_FindFirstFileA(LPCSTR pat, WIN32_FIND_DATAA *fd)
+{
+    tt::AU u8pat(pat, tt_file_cp());
+    char name[NAME_MAX + 1]; struct stat st;
+    bool dev;
+    if (tt_object *o = find_device(u8pat, name, sizeof name, &dev)) { memset(&st, 0, sizeof st); find_full_path[0] = 0; fill_find_a(fd, name, &st); fd->dwFileAttributes = FILE_ATTRIBUTE_ARCHIVE;
+        memset(&fd->ftCreationTime, 0, 3 * sizeof(FILETIME)); return tt_handle_alloc(o); }
+    if (dev) return INVALID_HANDLE_VALUE;
+    tt::Ref o(find_open(u8pat));
+    if (!o) return INVALID_HANDLE_VALUE;
+    if (!find_next(o.get(), name, sizeof name, &st)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    fill_find_a(fd, name, &st);
+    return tt_handle_alloc(o.release());
+}
+static WINAPI HANDLE tt_FindFirstFileW(LPCWSTR pat, WIN32_FIND_DATAW *fd)
+{
+    tt::U8 u8pat(pat);
+    char name[NAME_MAX + 1]; struct stat st;
+    bool dev;
+    if (tt_object *o = find_device(u8pat, name, sizeof name, &dev)) { memset(&st, 0, sizeof st); find_full_path[0] = 0; fill_find_w(fd, name, &st); fd->dwFileAttributes = FILE_ATTRIBUTE_ARCHIVE;
+        memset(&fd->ftCreationTime, 0, 3 * sizeof(FILETIME)); return tt_handle_alloc(o); }
+    if (dev) return INVALID_HANDLE_VALUE;
+    tt::Ref o(find_open(u8pat));
+    if (!o) return INVALID_HANDLE_VALUE;
+    if (!find_next(o.get(), name, sizeof name, &st)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    fill_find_w(fd, name, &st);
+    return tt_handle_alloc(o.release());
+}
+static WINAPI HANDLE tt_FindFirstFileExW(LPCWSTR pat, int lvl, WIN32_FIND_DATAW *fd, int op, void *f, DWORD flags) { (void)lvl; (void)op; (void)f; (void)flags; return tt_FindFirstFileW(pat, fd); }
+static WINAPI HANDLE tt_FindFirstFileExA(LPCSTR pat, int lvl, WIN32_FIND_DATAA *fd, int op, void *f, DWORD flags) { (void)lvl; (void)op; (void)f; (void)flags; return tt_FindFirstFileA(pat, fd); }
+static WINAPI BOOL tt_FindNextFileA(HANDLE h, WIN32_FIND_DATAA *fd)
+{
+    tt::Ref o = tt::handle(h, TT_OBJ_FIND);
+    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    char name[NAME_MAX + 1]; struct stat st;
+    bool ok = find_next(o.get(), name, sizeof name, &st);
+    if (!ok) { tt_set_last_error(ERROR_NO_MORE_FILES); return FALSE; }
+    fill_find_a(fd, name, &st);
+    return TRUE;
+}
+static WINAPI BOOL tt_FindNextFileW(HANDLE h, WIN32_FIND_DATAW *fd)
+{
+    tt::Ref o = tt::handle(h, TT_OBJ_FIND);
+    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    char name[NAME_MAX + 1]; struct stat st;
+    bool ok = find_next(o.get(), name, sizeof name, &st);
+    if (!ok) { tt_set_last_error(ERROR_NO_MORE_FILES); return FALSE; }
+    fill_find_w(fd, name, &st);
+    return TRUE;
+}
+static WINAPI BOOL tt_FindClose(HANDLE h) { return tt_handle_close(h); }
+
+/* FindFirstStreamW / FindNextStreamW: host files have one stream, the unnamed data stream "::$DATA"
+ * (directories have none: ERROR_HANDLE_EOF, as a directory without named streams on NTFS). The handle
+ * is a find handle (FindClose) that has nothing more to give. */
+struct WIN32_FIND_STREAM_DATA_ { LONGLONG StreamSize; WCHAR cStreamName[MAX_PATH + 36]; };
+static WINAPI HANDLE tt_FindFirstStreamW(LPCWSTR path, int level, void *data, DWORD flags)
+{
+    if (level != 0 /* FindStreamInfoStandard */ || flags || !data) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if (!path || !*path) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    char *u = tt_win_to_unix(tt::U8(path));
+    struct stat st;
+    int r = u ? stat(u, &st) : -1, e = errno;
+    free(u);
+    if (r) { tt_set_last_error(e == ENOENT ? ERROR_FILE_NOT_FOUND : tt_errno_to_win(e)); return INVALID_HANDLE_VALUE; }
+    if (S_ISDIR(st.st_mode)) { tt_set_last_error(38 /* ERROR_HANDLE_EOF */); return INVALID_HANDLE_VALUE; }
+    tt_object *o = tt_object_new(TT_OBJ_FIND);
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    WIN32_FIND_STREAM_DATA_ *d = (WIN32_FIND_STREAM_DATA_ *)data;
+    d->StreamSize = st.st_size;
+    static const char name[] = "::$DATA";
+    for (size_t i = 0; i < sizeof name; i++) d->cStreamName[i] = (WCHAR)name[i];
+    return h;
+}
+static WINAPI BOOL tt_FindNextStreamW(HANDLE h, void *data)
+{
+    tt::Ref o = tt::handle(h, TT_OBJ_FIND);
+    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    (void)data;
+    tt_set_last_error(38 /* ERROR_HANDLE_EOF */);
+    return FALSE;
+}
+
+/* ------------------------------------------------------------------ the A functions: the file code page (ANSI, or OEM after
+ * SetFileApisToOEM) to and from the UTF-8 of the implementations above */
+#define FCP tt_file_cp()
+static WINAPI BOOL tt_DeleteFileA(LPCSTR p) { return u8_DeleteFile(tt::AU(p, FCP)); }
+static WINAPI BOOL tt_RemoveDirectoryA(LPCSTR p) { return u8_RemoveDirectory(tt::AU(p, FCP)); }
+static WINAPI BOOL tt_CreateDirectoryA(LPCSTR p, void *sa) { return u8_CreateDirectory(tt::AU(p, FCP), sa); }
+static WINAPI DWORD tt_GetFileAttributesA(LPCSTR p) { return u8_GetFileAttributes(tt::AU(p, FCP)); }
+static WINAPI BOOL tt_SetFileAttributesA(LPCSTR p, DWORD a) { return u8_SetFileAttributes(tt::AU(p, FCP), a); }
+static WINAPI BOOL tt_GetFileAttributesExA(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA *d) { return u8_GetFileAttributesEx(tt::AU(p, FCP), lvl, d); }
+static WINAPI BOOL tt_MoveFileExA(LPCSTR a, LPCSTR b, DWORD flags) { tt::AU x(a, FCP), y(b, FCP); return u8_MoveFileEx(x, y, flags); }
+static WINAPI BOOL tt_MoveFileA(LPCSTR a, LPCSTR b) { return tt_MoveFileExA(a, b, 0); }
+static WINAPI BOOL tt_ReplaceFileA(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, DWORD flags, void *x, void *y)
+{
+    tt::AU a(replaced, FCP), b(replacement, FCP), c(backup, FCP);
+    return u8_ReplaceFile(a, b, c, flags, x, y);
+}
+static WINAPI BOOL tt_CopyFileA(LPCSTR a, LPCSTR b, BOOL fail) { tt::AU x(a, FCP), y(b, FCP); return u8_CopyFile(x, y, fail); }
+static WINAPI DWORD tt_GetCurrentDirectoryA(DWORD n, LPSTR buf)
+{
+    char tmp[PATH_MAX + 8];
+    DWORD l = u8_GetCurrentDirectory(sizeof tmp, tmp);
+    if (!l || l >= sizeof tmp) return 0;
+    return copy_out_a(tmp, buf, n);
+}
+static WINAPI BOOL tt_SetCurrentDirectoryA(LPCSTR p) { return u8_SetCurrentDirectory(tt::AU(p, FCP)); }
+static WINAPI DWORD tt_GetTempPathA(DWORD n, LPSTR buf) { char p[MAX_PATH * 4]; u8_GetTempPath(sizeof p, p); return copy_out_a(p, buf, n); }
+static WINAPI UINT tt_GetTempFileNameA(LPCSTR dir, LPCSTR pre, UINT unique, LPSTR out)
+{
+    if (!dir || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    tt::AU d(dir, FCP), p(pre, FCP);
+    tt::U16 dw(d), pw(p);
+    WCHAR o[MAX_PATH];
+    bool created;
+    UINT r = u16_GetTempFileName(dw, pw, unique, o, &created);
+    if (!r) return 0;
+    char *u = tt_w2u(o, -1);
+    /* a multi-byte code page can make the ANSI name longer than MAX_PATH: fail, never a cut name */
+    if (!u || copy_out_a(u, out, MAX_PATH) >= MAX_PATH) {
+        if (created && u) u8_DeleteFile(u);
+        free(u);
+        tt_set_last_error(111 /* ERROR_BUFFER_OVERFLOW */);
+        return 0;
+    }
+    free(u);
+    return r;
+}
+static WINAPI HANDLE tt_CreateFileMappingA(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name) { return u8_CreateFileMapping(file, sa, prot, hi, lo, tt::AU(name)); }
+static WINAPI HANDLE tt_OpenFileMappingA(DWORD access, BOOL inherit, LPCSTR name) { return u8_OpenFileMapping(access, inherit, tt::AU(name)); }
+#undef FCP
+
+TT_EXPORTS("kernel32", file_path, TT_X(DeleteFileA), TT_X(DeleteFileW), TT_X(RemoveDirectoryA), TT_X(RemoveDirectoryW), TT_X(CreateDirectoryA),
+    TT_X(CreateDirectoryW), TT_X(CreateDirectoryExW), TT_X(GetFileAttributesA), TT_X(GetFileAttributesW), TT_X(SetFileAttributesA),
+    TT_X(SetFileAttributesW), TT_X(GetFileAttributesExA), TT_X(GetFileAttributesExW), TT_X(MoveFileExA), TT_X(MoveFileExW), TT_X(MoveFileA),
+    TT_X(MoveFileW), TT_X(ReplaceFileA), TT_X(ReplaceFileW), TT_X(CopyFileA), TT_X(CopyFileW), TT_X(CopyFileExW), TT_X(CopyFileExA), TT_X(CopyFile2),
+    TT_X(GetCurrentDirectoryA), TT_X(GetCurrentDirectoryW), TT_X(SetCurrentDirectoryA), TT_X(SetCurrentDirectoryW), TT_X(GetTempPathA),
+    TT_X(GetTempPathW), TT_X(GetTempPath2W), TT_X(GetTempFileNameA), TT_X(GetTempFileNameW), TT_X(GetWindowsDirectoryA), TT_X(GetWindowsDirectoryW),
+    TT_X(GetSystemDirectoryA), TT_X(GetSystemDirectoryW), TT_X(GetSystemWindowsDirectoryW), TT_X(GetSystemWow64DirectoryW),
+    TT_X(GetSystemWow64DirectoryA), TT_X(Wow64DisableWow64FsRedirection), TT_X(Wow64RevertWow64FsRedirection), TT_X(Wow64EnableWow64FsRedirection),
+    TT_X(GetFullPathNameA), TT_X(GetFullPathNameW), TT_X(GetLongPathNameW), TT_X(GetShortPathNameW), TT_X(GetLongPathNameA), TT_X(FindFirstStreamW),
+    TT_X(FindNextStreamW), TT_X(GetDriveTypeW), TT_X(GetDriveTypeA), TT_X(GetLogicalDrives), TT_X(GetDiskFreeSpaceExW), TT_X(GetDiskFreeSpaceExA),
+    TT_X(GetVolumeInformationW), TT_X(FindFirstFileA), TT_X(FindFirstFileW), TT_X(FindFirstFileExA), TT_X(FindFirstFileExW), TT_X(FindNextFileA),
+    TT_X(FindNextFileW), TT_X(FindClose), TT_X(CreateFileMappingA), TT_X(OpenFileMappingA))

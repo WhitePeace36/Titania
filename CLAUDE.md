@@ -57,6 +57,10 @@ only for tasks on the language rules or overall architecture (day-to-day rules a
   LSA, ntdll token calls, ETW, exports). Comment-only too: hbroker, crypt*, wic*, steam, proton;
   crypt_cmsg (CryptMsg core: DER, keys, ciphers, message parts, BER decoder), crypt_cmsg_encode
   (encoding, OpenToEncode/Update/OpenToDecode), crypt_cmsg_param (GetParam, Control, signers, CTLs, exports).
+- Files (no arch file; comments at the top of file.cpp, file_lock.cpp): file (standard handles, CreateFile,
+  Read/WriteFile, NtRead/WriteFile, pointers and sizes, information by handle, pipes), file_lock (byte-range
+  locks, the session hint page), file_path (path APIs, directories, drives, FindFirstFile, A forms), file_map
+  (file mappings, SEC_IMAGE sections)
 - Generated, never read (grep only): `src/stub_args.inc`, `src/stub_args_byname.inc` (gen/gen_stub_args.py), `src/icu_exports.inc`,
   `src/authroot_*.h`, `src/{d2d1_shaders,uia_ids,wic_guids}.h`, `src/{ordinals,messages,kernelbase_only}.inc`,
   `build*/codepage_tables.inc`, `build*/vk_thunks.inc`, `build*/gl_thunks.inc`;

@@ -9,7 +9,7 @@
  *              CreateFileMapping2/FromApp/NumaW, VirtualAlloc2(FromApp) with address
  *              requirements (range and alignment), VirtualLock/VirtualUnlock (mlock)
  *   ntdll      NtAllocateVirtualMemoryEx, NtLock/UnlockVirtualMemory, NtFlushVirtualMemory
- * SEC_IMAGE sections are kernel32's CreateFileMapping(SEC_IMAGE) image views (file.cpp): private copies laid
+ * SEC_IMAGE sections are kernel32's CreateFileMapping(SEC_IMAGE) image views (file_map.cpp): private copies laid
  * out and relocated as an image; the loader maps the modules it loads itself.
  */
 #include "titania.h"
@@ -364,7 +364,7 @@ static WINAPI NTSTATUS tt_NtCreateSectionEx(HANDLE *out, DWORD access, const OA 
     if (NTSTATUS st = ext_params(params, count, &req)) return st;
     if (!(attrs & (SEC_COMMIT | SEC_RESERVE | SEC_IMAGE | SEC_FILE))) return ST_INVALID_PARAMETER_6;
     if (!valid_section_prot(prot)) return ST_INVALID_PAGE_PROTECTION;
-    if (attrs & SEC_IMAGE) {   /* an image section of a PE file: kernel32's CreateFileMapping(SEC_IMAGE) (file.cpp) */
+    if (attrs & SEC_IMAGE) {   /* an image section of a PE file: kernel32's CreateFileMapping(SEC_IMAGE) (file_map.cpp) */
         if (!file) return ST_INVALID_PARAMETER;
         tt::Ref f = tt::handle(file, 0);
         if (!f) return ST_INVALID_HANDLE;

@@ -1,0 +1,81 @@
+/* file_internal.h: declarations shared by the file.cpp group (file, file_lock, file_path, file_map; see file.cpp) */
+#pragma once
+
+#include "titania.h"
+#include "fingerprint.h"
+#include "codepage.h"
+#include "hid.h"
+#include <sys/xattr.h>
+#include <vector>
+#include <ctype.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/mman.h>
+#include <sys/statvfs.h>
+#include <sys/statfs.h>
+#include <sys/sysmacros.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fnmatch.h>
+#include <strings.h>
+#include <limits.h>
+#include <string>
+#include <algorithm>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+
+#define GENERIC_READ    0x80000000u
+#define GENERIC_WRITE   0x40000000u
+#define GENERIC_ALL     0x10000000u
+#define FILE_APPEND_DATA 0x4
+#define CREATE_NEW 1
+#define CREATE_ALWAYS 2
+#define OPEN_EXISTING 3
+#define OPEN_ALWAYS 4
+#define TRUNCATE_EXISTING 5
+#define FILE_FLAG_DELETE_ON_CLOSE 0x04000000
+#define FILE_FLAG_BACKUP_SEMANTICS 0x02000000
+#define FILE_ATTRIBUTE_READONLY 0x1
+#define FILE_ATTRIBUTE_HIDDEN 0x2
+#define FILE_ATTRIBUTE_DIRECTORY 0x10
+#define FILE_ATTRIBUTE_ARCHIVE 0x20
+#define FILE_ATTRIBUTE_NORMAL 0x80
+#define INVALID_FILE_ATTRIBUTES 0xFFFFFFFFu
+
+typedef struct { DWORD dwLowDateTime, dwHighDateTime; } FILETIME;
+typedef union { struct { DWORD LowPart; LONG HighPart; }; LONGLONG QuadPart; } LARGE_INTEGER_;
+
+typedef struct { ULONG_PTR Internal, InternalHigh; union { struct { DWORD Offset, OffsetHigh; }; void *Pointer; }; HANDLE hEvent; } OVERLAPPED;
+#ifndef ERROR_LOCK_VIOLATION
+#define ERROR_LOCK_VIOLATION 33
+#endif
+struct IO_STATUS_BLOCK_ { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; };
+
+/* declared inside functions that are tt_file::name now (a block-scope extern there would name tt_file::x) */
+extern HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags);
+extern HANDLE tt_comm_open(const char *, DWORD, DWORD);
+extern DWORD tt_share_open(tt_object *o, DWORD access, DWORD share, bool delete_on_close);
+
+/* defined in one file of the group, declared nowhere else */
+DWORD tt_path_error(const char *unix_path, int e);
+
+namespace tt_file {
+/* defined in one file of the file.cpp group and used by the others */
+DWORD attrs_from_stat(const struct stat *st, const char *name, const char *full = nullptr);
+HANDLE create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags);
+extern const DWORD DOSATTRIB_STORED;
+bool drive_present(int i);
+tt::Ref file_handle(HANDLE h);
+extern __thread char find_full_path[PATH_MAX];
+extern const volatile uint32_t *flocks_any;
+extern int flocks_locked_files;
+__attribute__((noinline)) bool io_lock_conflict(tt_object *o, int fd, const OVERLAPPED *ov, bool seek, DWORD n, bool write, ULONG key);
+DWORD nt_error(NTSTATUS st);
+WINAPI HANDLE u8_CreateFileMapping(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name);
+WINAPI HANDLE u8_OpenFileMapping(DWORD access, BOOL inherit, LPCSTR name);
+void unix_to_ft(const struct timespec *ts, FILETIME *ft);
+extern const uint32_t flocks_one, flocks_zero;
+} // namespace tt_file
+using namespace tt_file;
+using tt_file::file_handle;   /* hides <fcntl.h>'s struct file_handle, as the global static did */

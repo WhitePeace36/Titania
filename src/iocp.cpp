@@ -576,7 +576,7 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
 extern "C++" void tt_async_cancel_all(HANDLE h, tt_object *o);
 
 extern bool tt_comm_cancel(tt_object *o, void *ov, tt_thread *only);   /* comm.cpp */
-extern bool tt_flocks_cancel(tt_object *o, void *ov, tt_thread *only);   /* file.cpp: waiting LockFileEx */
+extern bool tt_flocks_cancel(tt_object *o, void *ov, tt_thread *only);   /* file_lock.cpp: waiting LockFileEx */
 /* the object's pending operations: all, the one with this OVERLAPPED, or those a thread issued */
 static bool cancel_matching(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
 {

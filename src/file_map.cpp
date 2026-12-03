@@ -1,0 +1,302 @@
+/* file_map.cpp: file mappings, SEC_IMAGE sections, views (split from file.cpp) */
+#include "file_internal.h"
+
+/* ------------------------------------------------------------------ file mappings */
+
+/* ------------------------------------------------------------------ SEC_IMAGE sections
+ * CreateFileMapping(file, ... | SEC_IMAGE): views of the PE file laid out as an image (headers, each
+ * section at its RVA, the rest zero, relocated when not at the preferred base), as the Windows
+ * memory manager maps them. The .NET runtime reads assemblies this way (mscorlib.dll's metadata
+ * through a flat view was garbage: "mscorlib.dll could not be opened"). The views are private
+ * copies: nothing writes back to the file. */
+uintptr_t tt_max_app_address(void);
+void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags);   /* kernel32.cpp */
+void tt_vm_unmap(void *addr, size_t size);
+namespace {
+struct pe_layout { uint32_t image_size, headers, align; uint64_t image_base; bool pe64; };
+/* a valid PE image of either architecture (Windows maps any machine with SEC_IMAGE) */
+bool pe_layout_of(int fd, pe_layout *l, std::vector<uint8_t> &hdr)
+{
+    hdr.assign(4096, 0);
+    ssize_t n = pread(fd, hdr.data(), hdr.size(), 0);
+    if (n < 0x40 || hdr[0] != 'M' || hdr[1] != 'Z') return false;
+    uint32_t pe; memcpy(&pe, &hdr[0x3C], 4);
+    /* the signature, the file header and the smallest optional header must lie in what was read (review 75 F2:
+     * n - 0x78 underflowed for files of 64-119 bytes, and any e_lfanew passed) */
+    if ((size_t)n < 0x78 || pe > (size_t)n - 0x78 || memcmp(&hdr[pe], "PE\0\0", 4)) return false;
+    uint16_t nsec, ohsize, magic;
+    memcpy(&nsec, &hdr[pe + 6], 2); memcpy(&ohsize, &hdr[pe + 20], 2); memcpy(&magic, &hdr[pe + 24], 2);
+    if (magic != 0x10B && magic != 0x20B) return false;
+    l->pe64 = magic == 0x20B;
+    /* a section table that ends beyond the first 4 KiB (review 75 F4): the headers are read up to its end */
+    size_t need = (size_t)pe + 24 + ohsize + (size_t)nsec * 40;
+    if (need > hdr.size() && n == (ssize_t)hdr.size()) {
+        hdr.assign(need, 0);
+        n = pread(fd, hdr.data(), need, 0);
+        if (n < 0x78) return false;
+    }
+    const uint8_t *oh = &hdr[pe + 24];
+    if (need > (size_t)n || ohsize < (l->pe64 ? 112 : 96)) return false;
+    memcpy(&l->align, oh + 32, 4); memcpy(&l->image_size, oh + 56, 4); memcpy(&l->headers, oh + 60, 4);
+    if (l->pe64) memcpy(&l->image_base, oh + 24, 8); else { uint32_t b; memcpy(&b, oh + 28, 4); l->image_base = b; }
+    if (!l->image_size || l->image_size > (1u << 30) || l->headers > l->image_size || !l->align) return false;
+    return true;
+}
+int section_prot_of(uint32_t ch)
+{
+    int p = (ch & 0x40000000) ? PROT_READ : 0;
+    if (ch & 0x80000000) p |= PROT_READ | PROT_WRITE;   /* copy-on-write: a private copy */
+    if (ch & 0x20000000) p |= PROT_READ | PROT_EXEC;
+    return p;
+}
+DWORD win_prot_of(int p) { return (p & PROT_EXEC) ? ((p & PROT_WRITE) ? 0x80 : 0x20) : (p & PROT_WRITE) ? 0x08 : p ? 0x02 : 0x01; }
+struct image_view { uint8_t *base; size_t size; };
+std::vector<image_view> image_views;
+pthread_mutex_t image_views_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void *map_image_view(int fd, void *want, DWORD *err)
+{
+    pe_layout l; std::vector<uint8_t> hdr;
+    if (!pe_layout_of(fd, &l, hdr)) { *err = 193; return NULL; }
+    size_t size = ((size_t)l.image_size + 0xFFF) & ~(size_t)0xFFF;
+    /* address space from the runtime's allocator (kernel32.cpp): the preferred base when it is free, else the
+     * next free place on the allocation granularity, as Windows places views */
+    uint8_t *base = NULL;
+    if (want) {
+        if ((uintptr_t)want & 0xFFFF) { *err = 1132 /* ERROR_MAPPED_ALIGNMENT */; return NULL; }
+        base = (uint8_t *)tt_vm_map(want, size, PROT_READ | PROT_WRITE, 0);
+        if (!base) { *err = 487; return NULL; }
+    } else {
+        if (!(l.image_base & 0xFFFF) && l.image_base >= 0x10000 && l.image_base + size - 1 <= tt_max_app_address())
+            base = (uint8_t *)tt_vm_map((void *)(uintptr_t)l.image_base, size, PROT_READ | PROT_WRITE, 0);
+        if (!base) base = (uint8_t *)tt_vm_map(NULL, size, PROT_READ | PROT_WRITE, 0);
+        if (!base) { *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+    }
+    uint32_t pe; memcpy(&pe, &hdr[0x3C], 4);
+    uint16_t nsec, ohsize; memcpy(&nsec, &hdr[pe + 6], 2); memcpy(&ohsize, &hdr[pe + 20], 2);
+    size_t hbytes = std::min<size_t>(std::max<size_t>(l.headers, (size_t)pe + 24 + ohsize + (size_t)nsec * 40), size);
+    if (pread(fd, base, hbytes, 0) < 0) { tt_vm_unmap(base, size); *err = 30 /* ERROR_READ_FAULT */; return NULL; }
+    const uint8_t *sh = &hdr[pe + 24 + ohsize];
+    for (uint16_t i = 0; i < nsec; i++, sh += 40) {
+        uint32_t vsize, va, rsize, rptr;
+        memcpy(&vsize, sh + 8, 4); memcpy(&va, sh + 12, 4); memcpy(&rsize, sh + 16, 4); memcpy(&rptr, sh + 20, 4);
+        uint32_t n = vsize ? std::min(vsize, rsize) : rsize;
+        if (!rptr || !n || va >= size) continue;
+        if (n > size - va) n = (uint32_t)(size - va);
+        if (pread(fd, base + va, n, rptr) < 0) { tt_vm_unmap(base, size); *err = 30 /* ERROR_READ_FAULT */; return NULL; }
+    }
+    /* base relocations when not at the preferred base */
+    uint64_t delta = (uint64_t)(uintptr_t)base - l.image_base;
+    const uint8_t *oh = &hdr[pe + 24];
+    uint32_t nrva; memcpy(&nrva, oh + (l.pe64 ? 108 : 92), 4);
+    uint32_t rva = 0, rsz = 0;
+    if (nrva > 5 && ohsize >= (l.pe64 ? 112 : 96) + 6 * 8) { memcpy(&rva, oh + (l.pe64 ? 112 : 96) + 5 * 8, 4); memcpy(&rsz, oh + (l.pe64 ? 112 : 96) + 5 * 8 + 4, 4); }
+    /* review 75 F1: offsets in 64 bits (page + entry + 4 wrapped in 32 bits and passed the bound, writing 4 GiB past
+     * the view or just below it); an entry outside the image makes the image invalid, as for the Windows loader */
+    if (delta && rva && rsz && rva < size && rsz <= size - rva) {
+        for (size_t at = 0; at + 8 <= rsz;) {
+            uint32_t page, bsz; memcpy(&page, base + rva + at, 4); memcpy(&bsz, base + rva + at + 4, 4);
+            if (bsz < 8 || bsz > rsz - at) break;
+            for (size_t k = 8; k + 2 <= bsz; k += 2) {
+                uint16_t e; memcpy(&e, base + rva + at + k, 2);
+                unsigned type = e >> 12;
+                if (type == 0) continue;   /* IMAGE_REL_BASED_ABSOLUTE: padding */
+                uint64_t off = (uint64_t)page + (e & 0xFFF), width = type == 10 ? 8 : type == 3 ? 4 : 2;
+                if ((type > 3 && type != 10) || off + width > size) {   /* HIGH, LOW, HIGHLOW, DIR64; anything else is invalid */
+                    tt_vm_unmap(base, size); *err = 193 /* ERROR_BAD_EXE_FORMAT */; return NULL;
+                }
+                if (type == 3) { uint32_t v; memcpy(&v, base + off, 4); v += (uint32_t)delta; memcpy(base + off, &v, 4); }
+                else if (type == 10) { uint64_t v; memcpy(&v, base + off, 8); v += delta; memcpy(base + off, &v, 8); }
+                else { uint16_t v; memcpy(&v, base + off, 2); v += (uint16_t)(type == 1 ? delta >> 16 : delta); memcpy(base + off, &v, 2); }
+            }
+            at += bsz;
+        }
+    }
+    /* protections: an image with sections below the page size is one copy-on-write executable block, as on Windows */
+    if (l.align < 0x1000) {
+        mprotect(base, size, PROT_READ | PROT_WRITE | PROT_EXEC);
+        tt_memory_register(base, size, 0x80, 0x1000000 /* MEM_IMAGE */, base);
+    } else {
+        size_t hsize = ((size_t)l.headers + 0xFFF) & ~(size_t)0xFFF;
+        if (!hsize) hsize = 0x1000;
+        mprotect(base, hsize, PROT_READ);
+        tt_memory_register(base, hsize, 0x02, 0x1000000, base);
+        sh = &hdr[pe + 24 + ohsize];
+        for (uint16_t i = 0; i < nsec; i++, sh += 40) {
+            uint32_t vsize, va, rsize, ch;
+            memcpy(&vsize, sh + 8, 4); memcpy(&va, sh + 12, 4); memcpy(&rsize, sh + 16, 4); memcpy(&ch, sh + 36, 4);
+            size_t len = ((size_t)(vsize ? vsize : rsize) + 0xFFF) & ~(size_t)0xFFF;
+            if (va & 0xFFF || va >= size || !len) continue;
+            if (len > size - va) len = size - va;
+            int p = section_prot_of(ch);
+            mprotect(base + va, len, p ? p : PROT_NONE);
+            tt_memory_register(base + va, len, win_prot_of(p), 0x1000000, base);
+        }
+    }
+    tt::ScopedLock lk(image_views_lock);
+    image_views.push_back({ base, size });
+    return base;
+}
+/* the extent of a SEC_IMAGE view at p, removed from the list */
+bool image_view_take(const void *p, size_t *size)
+{
+    tt::ScopedLock lk(image_views_lock);
+    for (size_t i = 0; i < image_views.size(); i++)
+        if (image_views[i].base == p) { *size = image_views[i].size; image_views.erase(image_views.begin() + i); return true; }
+    return false;
+}
+} // namespace
+
+WINAPI HANDLE tt_file::u8_CreateFileMapping(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name)
+{
+    if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return NULL; }
+    if (prot & 0x1000000 /* SEC_IMAGE */) {
+        /* an image section needs a PE file: its size is the image's, whatever the caller asked */
+        if (file == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+        tt::Ref f = tt::handle(file, TT_OBJ_FILE);
+        if (!f) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+        pe_layout l; std::vector<uint8_t> hdr;
+        if (!pe_layout_of(f->u.file.fd, &l, hdr)) { tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */); return NULL; }
+        int ifd = fcntl(f->u.file.fd, F_DUPFD_CLOEXEC, 0);
+        if (ifd < 0) { tt_set_last_error(tt_errno_to_win(errno)); return NULL; }
+        tt_object *o = tt_object_new(TT_OBJ_MAPPING);
+        o->u.mapping.fd = ifd; o->u.mapping.size = l.image_size; o->u.mapping.prot = prot;
+        tt_object_created(o, sa);
+        tt_set_last_error(0);
+        return tt_handle_alloc_sa(o, sa);
+    }
+    uint64_t size = ((uint64_t)hi << 32) | lo;
+    int fd;
+    bool existed = false;
+    if (file == INVALID_HANDLE_VALUE && name && *name) {   /* named pagefile section: shared with other processes */
+        DWORD err = 0; uint64_t real = 0;
+        char *pn = tt_pns_translate(name, &err);   /* "alias\\name" in a private namespace */
+        if (err) { tt_set_last_error(err); return NULL; }
+        fd = tt_named_section(pn ? pn : name, size, true, &existed, &real, &err);
+        if (fd < 0) { free(pn); tt_set_last_error(err); return NULL; }
+        size = real;
+        tt_object *o = tt_object_new(TT_OBJ_MAPPING);
+        o->u.mapping.fd = fd; o->u.mapping.size = size; o->u.mapping.prot = prot;
+        o->name = pn ? pn : strdup(name); tt_named_register(o);
+        if (!existed) tt_object_created(o, sa);
+        HANDLE h = tt_handle_alloc_sa(o, sa);
+        tt_set_last_error(existed ? ERROR_ALREADY_EXISTS : 0);
+        return h;
+    }
+    if (file == INVALID_HANDLE_VALUE) {
+        if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+        fd = memfd_create("titania-mapping", MFD_CLOEXEC);
+        if (fd < 0 || ftruncate(fd, (off_t)size) != 0) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); if (fd >= 0) close(fd); return NULL; }
+    } else {
+        tt::Ref f = tt::handle(file, TT_OBJ_FILE);
+        if (!f) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+        /* no host file behind the handle (a disk or volume device, diskdev.cpp: opened without data access): as a
+         * section on a handle without FILE_READ_DATA (bug, review 136 L2: dup(-1), a mapping whose views failed) */
+        if (f->u.file.fd < 0) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
+        fd = dup(f->u.file.fd);
+        struct stat st; fstat(fd, &st);
+        if (!size) size = st.st_size;
+        else if ((off_t)size > st.st_size && ((prot & 0xFF) == 0x04 || (prot & 0xFF) == 0x40)) { if (ftruncate(fd, (off_t)size)) {} }
+    }
+    tt_object *o = tt_object_new(TT_OBJ_MAPPING);
+    o->u.mapping.fd = fd; o->u.mapping.size = size; o->u.mapping.prot = prot;
+    tt_object_created(o, sa);
+    tt_set_last_error(0);
+    return tt_handle_alloc_sa(o, sa);   /* file-backed sections keep any name process-private */
+}
+WINAPI HANDLE tt_file::u8_OpenFileMapping(DWORD access, BOOL inherit, LPCSTR name)
+{
+    (void)access;
+    if (!name || !*name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    bool existed; uint64_t size = 0; DWORD err = 0;
+    char *pn = tt_pns_translate(name, &err);
+    if (err) { tt_set_last_error(err); return NULL; }
+    int fd = tt_named_section(pn ? pn : name, 0, false, &existed, &size, &err);
+    if (fd < 0) { free(pn); tt_set_last_error(err); return NULL; }
+    tt_object *o = tt_object_new(TT_OBJ_MAPPING);
+    o->u.mapping.fd = fd; o->u.mapping.size = size; o->u.mapping.prot = 0x04;
+    o->name = pn ? pn : strdup(name); tt_named_register(o);
+    HANDLE h = tt_handle_alloc(o);
+    if (inherit) tt_handle_set_flags(h, 1, 1);
+    tt_handle_set_access(h, tt_section_access(access));
+    return h;
+}
+static WINAPI HANDLE tt_CreateFileMappingW(HANDLE f, void *sa, DWORD p, DWORD hi, DWORD lo, LPCWSTR n) { char *a = tt_w2u(n, -1); HANDLE h = u8_CreateFileMapping(f, sa, p, hi, lo, a); free(a); return h; }
+static WINAPI void *tt_MapViewOfFileEx(HANDLE h, DWORD access, DWORD hi, DWORD lo, SIZE_T n, void *addr)
+{
+    tt::Ref o = tt::handle(h, TT_OBJ_MAPPING);
+    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+    off_t off = ((off_t)hi << 32) | lo;
+    if (!n) n = o->u.mapping.size - off;
+    {   /* Bug: a view address beyond user space was tried like any other. Windows: STATUS_INVALID_PARAMETER_3 */
+        extern uintptr_t tt_max_app_address(void);
+        uintptr_t max = tt_max_app_address();
+        if (addr && ((uintptr_t)addr > max || n > max - (uintptr_t)addr + 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    }
+    DWORD granted = tt_handle_access(h);   /* a handle duplicated with fewer rights maps only what it may */
+    if (granted && (((access & 0x2) && !(granted & 0x2)) || ((access & 0x4) && !(granted & 0x4)) || ((access & 0x20) && !(granted & 0x8)))) {
+        tt_set_last_error(ERROR_ACCESS_DENIED); return NULL;
+    }
+    int prot = PROT_READ, flags = MAP_SHARED;
+    /* FILE_MAP_WRITE wins over FILE_MAP_COPY (0x1, also part of FILE_MAP_ALL_ACCESS): copy-on-write
+     * only when write access is not requested */
+    if (access & 0x2 /* FILE_MAP_WRITE */) prot |= PROT_WRITE;
+    else if (access & 0x1 /* FILE_MAP_COPY */) { flags = MAP_PRIVATE; prot |= PROT_WRITE; }
+    if (access & 0x20 /* FILE_MAP_EXECUTE */) prot |= PROT_EXEC;
+    if (o->u.mapping.prot & 0x1000000 /* SEC_IMAGE */) {   /* the whole image, from offset 0 */
+        if (off || n > o->u.mapping.size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+        DWORD err = 0;
+        void *v = map_image_view(o->u.mapping.fd, addr, &err);
+        if (!v) tt_set_last_error(err);
+        return v;
+    }
+    /* address space from the runtime's allocator (kernel32.cpp: bottom-up from low addresses, as Windows places
+     * views; on the 64 KiB allocation granularity, Chromium rounds down to find them), the file over it.
+     * Bug: an address off the granularity was mapped; Windows: ERROR_MAPPED_ALIGNMENT. */
+    extern void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags);
+    extern void tt_vm_unmap(void *addr, size_t size);
+    if ((uintptr_t)addr & 0xFFFF) { tt_set_last_error(1132 /* ERROR_MAPPED_ALIGNMENT */); return NULL; }
+    void *space = tt_vm_map(addr, n, PROT_NONE, 0);
+    if (!space) { tt_set_last_error(errno == EEXIST ? 487 /* ERROR_INVALID_ADDRESS */ : errno == EINVAL ? ERROR_INVALID_PARAMETER : ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    void *p = mmap(space, n, prot, flags | MAP_FIXED, o->u.mapping.fd, off);
+    if (p == MAP_FAILED) { int e = errno; tt_vm_unmap(space, n); errno = e; }
+    if (p == MAP_FAILED) { tt_set_last_error(tt_errno_to_win(errno)); return NULL; }
+    tt_memory_register(p, (n + 0xFFF) & ~0xFFFul, (prot & PROT_WRITE) ? 0x04 : 0x02, 0x40000 /* MEM_MAPPED */, p);
+    if (tt_debug > 1) TT_TRACE("MapViewOfFile -> %p (%#zx)\n", p, (size_t)n);
+    return p;
+}
+static WINAPI void *tt_MapViewOfFile(HANDLE h, DWORD access, DWORD hi, DWORD lo, SIZE_T n) { return tt_MapViewOfFileEx(h, access, hi, lo, n, NULL); }
+static WINAPI BOOL tt_UnmapViewOfFile(const void *p)
+{
+    /* only a view we mapped, and only its own extent: a stale or wrong address must not take
+     * whatever is mapped there now (a thread's TEB, for one) */
+    extern bool tt_memory_view_size(const void *p, size_t *size);
+    size_t n = 0;
+    if (image_view_take(p, &n)) {   /* a SEC_IMAGE view */
+        tt_memory_unregister((void *)p);
+        tt_vm_unmap((void *)p, n);
+        return TRUE;
+    }
+    if (!tt_memory_view_size(p, &n)) { TT_TRACE("UnmapViewOfFile(%p): not a view\n", p); { static int n; extern void tt_relay_dump(int); if (getenv("TITANIA_RELAY") && n++ < 2) tt_relay_dump(60); } tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */); return FALSE; }
+    tt_memory_unregister((void *)p);
+    { extern void tt_vm_unmap(void *addr, size_t size); tt_vm_unmap((void *)p, n); }
+    return TRUE;
+}
+static WINAPI BOOL tt_UnmapViewOfFileEx(const void *p, ULONG f) { (void)f; return tt_UnmapViewOfFile(p); }
+/* NtFlushVirtualMemory (ntdll_vm.cpp: size 0 = to the end of the view, a free address fails); private memory
+ * (STATUS_NOT_MAPPED_DATA) is not an error here, as in kernelbase */
+static WINAPI BOOL tt_FlushViewOfFile(const void *p, SIZE_T n)
+{
+    struct IOSB { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; } io = {};
+    typedef NTSTATUS (WINAPI *flush_t)(HANDLE, void **, SIZE_T *, IOSB *);
+    static flush_t flush = (flush_t)tt_builtin_lookup("ntdll", "NtFlushVirtualMemory");
+    void *base = (void *)p; SIZE_T size = n;
+    NTSTATUS st = flush((HANDLE)(LONG_PTR)-1, &base, &size, &io);
+    if (st == (NTSTATUS)0xC0000088) st = 0;   /* STATUS_NOT_MAPPED_DATA */
+    if (st) { tt_set_last_error(nt_error(st)); return FALSE; }
+    return TRUE;
+}
+static WINAPI HANDLE tt_OpenFileMappingW(DWORD a, BOOL i, LPCWSTR n) { char *u = n ? tt_w2u(n, -1) : NULL; HANDLE h = u8_OpenFileMapping(a, i, u); free(u); return h; }
+
+TT_EXPORTS("kernel32", file_map, TT_X(CreateFileMappingW), TT_X(MapViewOfFile), TT_X(MapViewOfFileEx), TT_X(UnmapViewOfFile), TT_X(UnmapViewOfFileEx),
+    TT_X(FlushViewOfFile), TT_X(OpenFileMappingW))

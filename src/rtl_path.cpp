@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 
-DWORD tt_cwd_w(DWORD n, WCHAR *buf);   /* file.cpp: GetCurrentDirectoryW */
+DWORD tt_cwd_w(DWORD n, WCHAR *buf);   /* file_path.cpp: GetCurrentDirectoryW */
 DWORD tt_rtl_full_path(const WCHAR *name, ULONG size, WCHAR *buf, WCHAR **file_part, ULONG *type_out);
 namespace {
 typedef LONG NTSTATUS_;
