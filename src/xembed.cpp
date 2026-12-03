@@ -217,11 +217,21 @@ void *reader(void *arg)
     return NULL;
 }
 
+/* embed channels being asked for right now (review 107 H1): a process composing a nested child asks us
+ * (tt_xembed_asked) before it takes a voucher's word for it */
+struct asking { HWND e, parent; };
+pthread_mutex_t asking_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<asking> askings;
 client *open_client(HWND e, HWND parent)
 {
     pid_t pid = tt_xwin_owner(parent, NULL);
     if (!pid) return NULL;
+    { tt::ScopedLock l(asking_lock); askings.push_back({ e, parent }); }
     int s = tt_hbroker_window_embed(pid, (uint32_t)(uintptr_t)e, (uint32_t)(uintptr_t)parent);
+    {
+        tt::ScopedLock l(asking_lock);
+        for (size_t i = 0; i < askings.size(); i++) if (askings[i].e == e && askings[i].parent == parent) { askings.erase(askings.begin() + (long)i); break; }
+    }
     if (s < 0) { TT_TRACE("window %p: process %d does not take it as an embedded child\n", e, (int)pid); return NULL; }
     /* the process at the other end composes E: the parent's, or (nested, topic 107) the one that composes the
      * parent's window, to which the parent's process redirected us. Asked from the socket, not taken from
@@ -306,6 +316,16 @@ bool tt_xembed_origin(HWND parent, POINT *origin)
         if (c->has_origin) { *origin = c->origin; return true; }
     }
     return false;
+}
+/* hbroker.cpp, listener thread: we are asking for an embed channel for our window child, whose parent is
+ * parent (another process's window) */
+bool tt_xembed_asked(uint32_t child, uint32_t parent)
+{
+    HWND e = (HWND)(uintptr_t)child, p = (HWND)(uintptr_t)parent;
+    bool asked = false;
+    { tt::ScopedLock l(asking_lock); for (asking &a : askings) asked |= a.e == e && a.parent == p; }
+    tt_xwin_info i = {};
+    return asked && tt_xwin_local_info(e, &i) && i.parent == parent;
 }
 pid_t tt_xembed_host(HWND e)
 {

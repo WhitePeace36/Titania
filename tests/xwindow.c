@@ -1420,16 +1420,16 @@ static int nest_b(int argc, char **argv)
     CHECK(EqualRect(&r, &want));
     if (xt) {
         /* misuse of the nested request (topic 107), each refused by A: a window of A itself as the child; a
-         * parent that is not ours; a "via" that is not embedded in A (our toplevel); then a well-formed one
-         * (a window of ours under H, vouched by E) is taken */
+         * parent that is not ours; a "via" that is not embedded in A (our toplevel); a well-formed request for a
+         * window of our own (review 107 H1: a voucher never vouches for itself, and the child's process must
+         * have asked for the channel: it was taken before) */
         HWND top = CreateWindowExW(0, L"xwnest", L"b top", WS_OVERLAPPEDWINDOW, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
         CHECK(craft_via(xt, p, hh, e, apid) == 0);
         CHECK(craft_via(xt, top, p, e, apid) == 0);
         CHECK(craft_via(xt, top, hh, top, apid) == 0);
         CHECK(craft_via(xt, top, hh, (HWND)(ULONG_PTR)0x7ffe0010, apid) == 0);
-        CHECK(craft_via(xt, top, hh, e, apid) == 1);
+        CHECK(craft_via(xt, top, hh, e, apid) == 0);
         DestroyWindow(top);
-        pump_for(300);   /* A lets that channel go */
     }
     /* a top-level window made a child of A's window afterwards, as Chromium does with its browser window (bug:
      * it kept its own toplevel surface: ShowWindow mapped it as a window of its own, its GDI frames went there
@@ -1453,6 +1453,9 @@ static int nest_b(int argc, char **argv)
     CHECK(wait_event(cready, 30000));   /* W is there */
     HWND w = FindWindowExW(hh, NULL, L"xwnest", NULL);
     CHECK(w != NULL);   /* a child of ours, of another process */
+    /* review 107 H1: B vouches for C's window itself (C did not ask): refused, and C's live channel stays (it
+     * replaced C's channel before: A's checks of W's pixels and C's click below failed) */
+    if (xt) CHECK(craft_via(xt, w, hh, e, apid) == 0);
     SetEvent(ready);
     CHECK(wait_event(go, 30000));
     MoveWindow(hh, 40, 30, 150, 100, TRUE);   /* H moves inside E: W goes along */

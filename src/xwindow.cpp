@@ -35,7 +35,8 @@
 #include <vector>
 #include <algorithm>
 
-extern bool tt_hbroker_window_info(pid_t pid, uint32_t hwnd, void *out, size_t n);
+extern bool tt_hbroker_window_info(pid_t pid, uint32_t hwnd, void *out, size_t n, bool brief = false);
+extern bool tt_hbroker_embed_asked(pid_t pid, uint64_t start, uint32_t child, uint32_t parent);
 extern int tt_hbroker_window_channel(pid_t pid, uint32_t hwnd, void *out, size_t n);
 extern int tt_hbroker_window_messages(pid_t pid, bool enumerate, int *err);
 static_assert(sizeof(tt_xwin_info) <= 1024, "fits the broker's reply");
@@ -848,6 +849,7 @@ struct embed {
      * embed's child), the depth below the root embed (0: a root, parent is ours) */
     embed *outer = NULL;
     int depth = 0;
+    uint64_t start = 0;          /* nested: the child's process (tt_proc_start); its channel ends with it (review 107 H1) */
     /* windows of this embed's process under its child that host nested children: XE_SUBCLIENT as it came */
     std::vector<tt_xp_msg> subs;
 };
@@ -1055,7 +1057,9 @@ tt_window *chan_window(channel *c)
 bool chan_alive(channel *c)
 {
     if (!c->e) return tt_window_get(c->hwnd) != NULL;
-    tt_wl_lock(); bool dead = c->e->dead; HWND p = root_of(c->e)->parent; tt_wl_unlock();
+    tt_wl_lock(); bool dead = c->e->dead; HWND p = root_of(c->e)->parent; pid_t pid = c->e->pid; uint64_t st = c->e->start; tt_wl_unlock();
+    /* a nested child's process ended: its channel goes even if the voucher kept a copy of the socket (review 107 H1) */
+    if (st && !tt_proc_alive(pid, st)) return false;
     return !dead && tt_window_get(p) != NULL;   /* the parent (of the root embed) went: the child's process sees the channel close */
 }
 /* the control messages of an embedded child's process; true: handled */
@@ -1497,14 +1501,29 @@ bool tt_xembed_serve(int sock, uint32_t child, uint32_t parent, pid_t peer, uint
     HWND ch = (HWND)(uintptr_t)child, ph = (HWND)(uintptr_t)parent;
     embed *outer = NULL;
     pid_t owner = peer;
+    uint64_t start = 0;
     if (via) {
         /* only for a child under a window of the vouching process, by the process that embedded `via` here,
-         * for a window of a live third process (never one of ours), at most XEMBED_DEPTH levels deep */
+         * for a window of a live third process (never one of ours, nor the voucher's), at most XEMBED_DEPTH
+         * levels deep */
         outer = embed_of((HWND)(uintptr_t)via);
         owner = tt_xwin_owner(ch, NULL);
+        start = owner > 0 ? tt_proc_start(owner) : 0;
         tt_wl_lock();
-        bool ok = outer && outer->pid == peer && outer->depth + 1 <= XEMBED_DEPTH && owner > 0 && owner != getpid();
+        bool ok = outer && outer->pid == peer && outer->depth + 1 <= XEMBED_DEPTH && owner > 0 && owner != getpid() && owner != peer && start;
         tt_wl_unlock();
+        if (ok && sock < 0) {
+            /* review 107 H1: the voucher's word is not enough. parent must lie under via in the voucher's tree
+             * (asked of it), and the child's own process must have asked for this very channel, for its window
+             * child whose parent is parent (asked of it: a crafted voucher cannot name another process's window) */
+            HWND cur = ph;
+            for (int i = 0; i < 64 && cur && cur != (HWND)(uintptr_t)via; i++) {
+                tt_xwin_info pi = {};
+                if (tt_xwin_owner(cur, NULL) != peer || !tt_hbroker_window_info(peer, (uint32_t)(uintptr_t)cur, &pi, sizeof pi, true)) { cur = NULL; break; }
+                cur = (HWND)(uintptr_t)pi.parent;
+            }
+            ok = cur == (HWND)(uintptr_t)via && tt_hbroker_embed_asked(owner, start, child, parent);
+        }
         if (!ok || tt_window_get(ph) || tt_xwin_owner(ph, NULL) != peer) {
             TT_TRACE("process %d: nested child %p under %p via %p refused\n", (int)peer, ch, ph, (HWND)(uintptr_t)via);
             return false;
@@ -1523,12 +1542,25 @@ bool tt_xembed_serve(int sock, uint32_t child, uint32_t parent, pid_t peer, uint
             }
         }
     }
-    {   /* review 104b M5: each costs a thread and a surface here (counted per process whose window it is) */
-        int mine = 0, all = 0;
+    {   /* review 104b M5: each costs a thread and a surface here (counted per process whose window it is; a
+         * nested one also against the process that vouched for it, review 107 H1) */
+        int mine = 0, vouched = 0, all = 0;
+        bool other_kind = false;
         tt_wl_lock();
-        for (embed *x : embeds) if (!x->dead && !(x->child == ch && x->ctl)) { all++; mine += x->pid == owner; }
+        for (embed *x : embeds) {
+            if (x->dead) continue;
+            if (x->child == ch && x->ctl) {
+                /* review 107 H1: a channel replaces only one of its own kind (nested under the same outer one,
+                 * or direct): a voucher never ends a direct embed, nor a direct request a nested one */
+                if (x->outer != outer) other_kind = true;
+                continue;
+            }
+            all++; mine += x->pid == owner;
+            vouched += x->pid == peer || (x->outer && root_of(x)->pid == peer);
+        }
         tt_wl_unlock();
-        if (mine >= XEMBED_MAX_PEER || all >= XEMBED_MAX) { TT_TRACE("window %p: process %d has too many embedded children here\n", ph, (int)owner); return false; }
+        if (other_kind) { TT_TRACE("window %p: child %p is embedded here already (other kind)\n", ph, ch); return false; }
+        if (mine >= XEMBED_MAX_PEER || (via && vouched >= XEMBED_MAX_PEER) || all >= XEMBED_MAX) { TT_TRACE("window %p: process %d has too many embedded children here\n", ph, (int)owner); return false; }
     }
     if (sock < 0) return true;
     struct tt_wl_embed *s = tt_wl_embed_create();   /* NULL without a compositor: placement, input and coordinates still work */
@@ -1537,13 +1569,21 @@ bool tt_xembed_serve(int sock, uint32_t child, uint32_t parent, pid_t peer, uint
     c->e = e; c->ctl = true; e->ctl = c;
     tt_wl_lock();
     if (via && (!outer || outer->dead)) { tt_wl_unlock(); tt_wl_embed_destroy(s); delete c; delete e; return false; }
-    e->outer = outer; e->depth = outer ? outer->depth + 1 : 0;
-    for (embed *x : embeds) if (x->child == ch && !x->dead && x->ctl) x->ctl->broken = true;   /* a new channel replaces an old one */
+    e->outer = outer; e->depth = outer ? outer->depth + 1 : 0; e->start = via ? tt_proc_start(owner) : 0;
+    for (embed *x : embeds) if (x->child == ch && !x->dead && x->ctl && x->outer != outer) { tt_wl_unlock(); tt_wl_embed_destroy(s); delete c; delete e; return false; }
+    for (embed *x : embeds) if (x->child == ch && !x->dead && x->ctl) x->ctl->broken = true;   /* a new channel replaces an old one of its kind */
     embeds.push_back(e);
     __atomic_add_fetch(&nembeds, 1, __ATOMIC_RELAXED);
     tt_wl_unlock();
     if (!start_channel(c)) { embed_end(e); delete c; return false; }
     return true;
+}
+
+/* hbroker.cpp: an embed request into our window parent would be redirected (it is under an embedded root) */
+bool tt_xembed_wants_redirect(uint32_t parent)
+{
+    HWND ph = (HWND)(uintptr_t)parent;
+    return tt_window_get(ph) && tt_user_embed_root(ph);
 }
 
 void tt_xembed_relayout(void)
