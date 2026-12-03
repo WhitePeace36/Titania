@@ -619,6 +619,7 @@ static TT_AI bool obj_signaled(tt_object *o, pid_t tid)
     case TT_OBJ_SEMAPHORE: return tt_sms(o)->count > 0;
     case TT_OBJ_THREAD: return o->u.thread.t ? o->u.thread.t->finished : tt_rthread_ended(o, NULL);   /* (a child's primary thread: no tt_thread) */
     case TT_OBJ_PROCESS: return o->u.process.exited;
+    case TT_OBJ_IOCP: return __atomic_load_n(&o->u.iocp.queued, __ATOMIC_ACQUIRE) != 0;   /* a wait does not take the packet */
     default: return true;
     }
 }
@@ -630,6 +631,7 @@ static TT_AI bool obj_has_more(tt_object *o)
     case TT_OBJ_TIMER: return o->u.timer.signaled;
     case TT_OBJ_MUTEX: return tt_mxs(o)->owner == 0;
     case TT_OBJ_SEMAPHORE: return tt_sms(o)->count > 0;
+    case TT_OBJ_IOCP: return __atomic_load_n(&o->u.iocp.queued, __ATOMIC_ACQUIRE) != 0;
     default: return true;
     }
 }
@@ -644,6 +646,7 @@ static TT_AI bool obj_maybe_signaled(tt_object *o, pid_t tid)
     case TT_OBJ_SEMAPHORE: return __atomic_load_n(&tt_sms(o)->count, __ATOMIC_RELAXED) > 0;
     case TT_OBJ_THREAD: return o->u.thread.t ? __atomic_load_n(&o->u.thread.t->finished, __ATOMIC_RELAXED) : tt_rthread_ended(o, NULL);
     case TT_OBJ_PROCESS: return __atomic_load_n(&o->u.process.exited, __ATOMIC_RELAXED);
+    case TT_OBJ_IOCP: return __atomic_load_n(&o->u.iocp.queued, __ATOMIC_RELAXED) != 0;
     default: return true;
     }
 }

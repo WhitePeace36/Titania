@@ -366,6 +366,45 @@ static void test_tmpfs_files(void)
     CHECK(GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES);   /* FILE_FLAG_DELETE_ON_CLOSE */
 }
 
+/* ---- a port is a waitable object: signaled while packets are queued; the wait takes none. Bug: always signaled,
+ * so DirectStorage's worker (WaitForMultipleObjects on its port and events, then a zero-timeout dequeue) spun ---- */
+static HANDLE wport;
+static DWORD WINAPI wport_poster(void *arg) { (void)arg; Sleep(100); PostQueuedCompletionStatus(wport, 5, 77, NULL); return 0; }
+static void test_waitable_port(void)
+{
+    wport = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+    CHECK(wport != NULL);
+    DWORD b; ULONG_PTR k; OVERLAPPED *o;
+    CHECK(WaitForSingleObject(wport, 0) == WAIT_TIMEOUT);           /* empty */
+    CHECK(WaitForSingleObject(wport, 30) == WAIT_TIMEOUT);
+    CHECK(PostQueuedCompletionStatus(wport, 1, 11, NULL));
+    CHECK(WaitForSingleObject(wport, 0) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(wport, 0) == WAIT_OBJECT_0);          /* still queued: a wait does not take it */
+    CHECK(GetQueuedCompletionStatus(wport, &b, &k, &o, 0) && k == 11 && b == 1);
+    CHECK(WaitForSingleObject(wport, 0) == WAIT_TIMEOUT);           /* taken */
+    /* a blocked WaitForMultipleObjects wakes for a post from another thread */
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL), hs[2] = { ev, wport };
+    HANDLE th = CreateThread(NULL, 0, wport_poster, NULL, 0, NULL);
+    DWORD t0 = GetTickCount();
+    CHECK(WaitForMultipleObjects(2, hs, FALSE, 5000) == WAIT_OBJECT_0 + 1);
+    CHECK(GetTickCount() - t0 >= 50);
+    CHECK(GetQueuedCompletionStatus(wport, &b, &k, &o, 0) && k == 77 && b == 5);
+    WaitForSingleObject(th, INFINITE); CloseHandle(th);
+    /* a packet handed to a thread blocked in GetQueuedCompletionStatus is never queued: waits stay unsignaled */
+    th = CreateThread(NULL, 0, wport_poster, NULL, 0, NULL);
+    CHECK(GetQueuedCompletionStatus(wport, &b, &k, &o, 5000) && k == 77);
+    CHECK(WaitForSingleObject(wport, 0) == WAIT_TIMEOUT);
+    WaitForSingleObject(th, INFINITE); CloseHandle(th);
+    /* two packets, GetQueuedCompletionStatusEx takes both */
+    PostQueuedCompletionStatus(wport, 1, 1, NULL); PostQueuedCompletionStatus(wport, 2, 2, NULL);
+    OVERLAPPED_ENTRY e[4]; ULONG n = 0;
+    CHECK(WaitForSingleObject(wport, 0) == WAIT_OBJECT_0);
+    CHECK(GetQueuedCompletionStatusEx(wport, e, 4, &n, 0, FALSE) && n == 2);
+    CHECK(WaitForSingleObject(wport, 0) == WAIT_TIMEOUT);
+    CloseHandle(ev);
+    CloseHandle(wport);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) return 3;
@@ -508,6 +547,7 @@ int main(int argc, char **argv)
     test_alertable();
     test_nt_remove();
     test_lifo();
+    test_waitable_port();
     test_async_files();
     test_tmpfs_files();
     if (!fails) printf("IOCP OK\n");

@@ -613,7 +613,7 @@ typedef struct tt_object {
                  * main_thread: the primary thread's object while it waits for the process end to learn its exit code (the monitor's reference) */
         struct { void *node; int view; } key; /* registry key (registry.cpp): its node and WOW64 view (32/64) */
         struct { void *data; void (*destroy)(void *); int kind; } custom;
-        struct { void *port; } iocp;          /* iocp.cpp */
+        struct { void *port; uint32_t queued; } iocp;   /* iocp.cpp; queued: packets waiting (a wait on the port: signaled) */
     } u;
     /* completion port association (CreateIoCompletionPort on a file or socket) */
     struct tt_object *port;

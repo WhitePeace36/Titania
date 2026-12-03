@@ -16,6 +16,11 @@
  *   - CancelIo/CancelIoEx end pending operations with STATUS_CANCELLED
  *   - CloseHandle of an object's last handle (tt_object.handles) cancels its pending operations
  *     as well; the last close of a port wakes its waiters with ERROR_ABANDONED_WAIT_0
+ *
+ * A port is also a waitable object, as on Windows: WaitForSingleObject/WaitForMultipleObjects on it return
+ * while packets are queued (the wait takes none; programs then dequeue with a zero timeout, as DirectStorage's
+ * worker does). tt_object.u.iocp.queued mirrors the queue length for sync.cpp's waits (bug: a port was always
+ * signaled, so such a worker spun at 100% CPU).
  */
 #include "titania.h"
 #include "hid.h"
@@ -47,6 +52,7 @@ struct port {
     packet *ring = nullptr; uint32_t cap = 0, head = 0, count = 0;
     waiter *waiters = nullptr;           /* most recent first */
     bool closed = false;                 /* its last handle was closed: waiters return ERROR_ABANDONED_WAIT_0 */
+    tt_object *obj = nullptr;            /* the port object (u.iocp.queued mirrors count) */
     ~port() { free(ring); }
 };
 port *port_of(tt_object *o) { return o && o->type == TT_OBJ_IOCP ? (port *)o->u.iocp.port : NULL; }
@@ -86,6 +92,8 @@ inline size_t ring_take(port *p, packet *out, size_t max)
     for (; n < max && p->count; n++) { out[n] = p->ring[p->head]; p->head = (p->head + 1) & (p->cap - 1); p->count--; }
     return n;
 }
+/* lock held: publish the queue length to waits on the port object */
+inline void publish_count(port *p) { if (p->obj) __atomic_store_n(&p->obj->u.iocp.queued, p->count, __ATOMIC_RELEASE); }
 /* the waiting thread's wake word (the wake_sleeping protocol of sync.cpp: no syscall while it is awake) */
 inline void wake_thread(tt_thread *t)
 {
@@ -112,7 +120,7 @@ int port_remove(port *p, packet *out, size_t max, size_t *got, DWORD ms, bool al
     *got = 0;
     tt_thread *me = tt_current();
     port_lock(p);
-    if (p->count) { *got = ring_take(p, out, max); port_unlock(p); return PR_OK; }
+    if (p->count) { *got = ring_take(p, out, max); publish_count(p); port_unlock(p); return PR_OK; }
     if (p->closed) { port_unlock(p); return PR_ABANDONED; }
     if (alertable && __atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE)) { port_unlock(p); return PR_ALERTED; }
     if (ms == 0) { port_unlock(p); return PR_TIMEOUT; }
@@ -177,6 +185,7 @@ int port_remove(port *p, packet *out, size_t max, size_t *got, DWORD ms, bool al
     if (max > 1) {   /* GetQueuedCompletionStatusEx: whatever else is queued */
         port_lock(p);
         *got += ring_take(p, out + 1, max - 1);
+        publish_count(p);
         port_unlock(p);
     }
     return PR_OK;
@@ -192,7 +201,14 @@ void tt_iocp_post(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR
     packet pk = { key, ov, status, bytes };
     port_lock(p);
     waiter *w = p->waiters;
-    if (!w) { ring_push(p, pk); port_unlock(p); return; }
+    if (!w) {
+        ring_push(p, pk);
+        publish_count(p);
+        bool first = p->count == 1;
+        port_unlock(p);
+        if (first) { tt_obj_lock(o); tt_obj_wake_locked(o); tt_obj_unlock(o); }   /* threads waiting on the port object */
+        return;
+    }
     p->waiters = w->next;
     tt_thread *t = w->t;   /* w lives on the waiter's stack: gone once it sees the state */
     w->pk = pk;
@@ -266,6 +282,7 @@ static WINAPI HANDLE tt_CreateIoCompletionPort(HANDLE file, HANDLE existing, ULO
         if (existing) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
         tt_object *o = tt_object_new(TT_OBJ_IOCP);
         o->u.iocp.port = new port();
+        ((port *)o->u.iocp.port)->obj = o;
         return tt_handle_alloc(o);
     }
     tt::Ref f = tt::handle(file, 0);
@@ -279,6 +296,7 @@ static WINAPI HANDLE tt_CreateIoCompletionPort(HANDLE file, HANDLE existing, ULO
     } else {
         p = tt_object_new(TT_OBJ_IOCP);
         p->u.iocp.port = new port();
+        ((port *)p->u.iocp.port)->obj = p;
         __atomic_add_fetch(&p->refs, 1, __ATOMIC_ACQ_REL);
         ret = tt_handle_alloc(p);
     }
