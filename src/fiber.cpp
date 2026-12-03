@@ -209,6 +209,10 @@ static WINAPI void tt_SwitchToFiber(void *target)
 #endif
     tt_fiber_switch(&from->rsp, to->rsp);
 }
+/* for the stop handler's walk to the program's last frame (process.cpp): code that moves the thread to another
+ * stack, where the walk ends (the frame it finds may be on the stack the thread leaves) */
+extern "C" bool tt_fiber_switch_fn(uintptr_t fn) { return fn == (uintptr_t)tt_SwitchToFiber || fn == (uintptr_t)tt_ConvertFiberToThread; }
+extern "C" void tt_pe_stack_gone(const void *lo, const void *hi);
 static WINAPI void tt_DeleteFiber(void *fiber)
 {
     tt_fiber *f = (tt_fiber *)fiber;
@@ -220,6 +224,7 @@ static WINAPI void tt_DeleteFiber(void *fiber)
     }
     if (f->fls) tt_fls_destroy(f->fls);   /* FLS callbacks run for the deleted fiber's values */
     tt::kill_magic(f->magic);
+    tt_pe_stack_gone(f->stack_limit, f->stack_base);   /* SetThreadContexts pending on its stack (process.cpp) */
     if (f->alloc_size) munmap(f->dealloc, f->alloc_size);
     free(f);
 }

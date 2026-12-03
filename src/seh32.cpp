@@ -401,6 +401,8 @@ static bool in_host_code(uintptr_t pc)
 }
 extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write);   /* kernel32.cpp: guard pages, the end of the stack */
 extern "C" uintptr_t tt_stack_overflow_magic(void);
+extern "C" char tt_pe_ret_tramp[];
+extern "C" bool tt_pe_ret_apply(void *uc);
 extern "C" bool tt_stack_zone_open(tt_thread *t);
 extern "C" bool tt_stack_zone_host(tt_thread *t, void *addr, void **slot);
 extern "C" void *tt_stack_zone_return(tt_thread *t, void **addr);
@@ -413,7 +415,7 @@ static _Unwind_Reason_Code ret_frame(struct _Unwind_Context *uc, void *arg)
     ret_walk *w = (ret_walk *)arg;
     uintptr_t ip = (uintptr_t)_Unwind_GetIP(uc);
     if (!ip || ++w->frames > 128) return _URC_END_OF_STACK;
-    if (program_code(ip)) { if (w->frames > 1) w->slot = (void **)((uintptr_t)_Unwind_GetCFA(uc) - sizeof(void *)); return _URC_END_OF_STACK; }
+    if (program_code(ip) || ip == (uintptr_t)tt_pe_ret_tramp) { if (w->frames > 1) w->slot = (void **)((uintptr_t)_Unwind_GetCFA(uc) - sizeof(void *)); return _URC_END_OF_STACK; }
     return _URC_NO_REASON;
 }
 static void **program_return_slot(tt_thread *t, uintptr_t sp)
@@ -428,7 +430,8 @@ static void **program_return_slot(tt_thread *t, uintptr_t sp)
         tt_unwind_guard = &jb;
         ret_walk w = { NULL, 0 };
         _Unwind_Backtrace(ret_frame, &w);
-        if (w.slot && (uintptr_t)w.slot >= sp && (uint8_t *)w.slot < (uint8_t *)t->stack_base && !((uintptr_t)w.slot & 3) && program_code((uintptr_t)*w.slot)) found = w.slot;
+        if (w.slot && (uintptr_t)w.slot >= sp && (uint8_t *)w.slot < (uint8_t *)t->stack_base && !((uintptr_t)w.slot & 3)
+            && (program_code((uintptr_t)*w.slot) || *w.slot == (void *)tt_pe_ret_tramp)) found = w.slot;
     }
     tt_unwind_guard = outer;
     return found;
@@ -440,6 +443,13 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     uintptr_t pc = (uintptr_t)g[REG_EIP];
     /* the stop handler's walk of libc's frames met a wrong unwind table (process.cpp) */
     { extern __thread sigjmp_buf *tt_unwind_guard; if (tt_unwind_guard) tt_real_siglongjmp(*tt_unwind_guard, 1); }
+    /* the return to the program of a call that was stopped and given a new context (process.cpp, the program's last frame) */
+    if (sig == SIGILL && pc == (uintptr_t)tt_pe_ret_tramp) {
+        if (tt_pe_ret_apply(ucv)) return;
+        static const char msg[] = "titania: return to the program without a pending context\n";
+        if (write(2, msg, sizeof msg - 1) < 0) { }
+        abort();
+    }
     bool pe_thread = (g[REG_FS] & 0xffff) != 0;   /* Windows threads run with the TEB selector in %fs */
     void *fault_addr = si->si_addr;
     /* a guard page (PAGE_GUARD) or the end of the thread's stack: kernel32.cpp lifts the protection (see seh.cpp) */
@@ -448,6 +458,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     if (sig == SIGSEGV && pe_thread && pc && pc == tt_stack_overflow_magic()) {   /* the pending overflow, at the return to the program (seh.cpp) */
         if (void *ret = tt_stack_zone_return(tt_current(), &fault_addr)) {
             pc = (uintptr_t)ret; g[REG_EIP] = (greg_t)pc;
+            if (ret == (void *)tt_pe_ret_tramp && tt_pe_ret_apply(ucv)) pc = (uintptr_t)g[REG_EIP];   /* a pending SetThreadContext first */
             vm = 2; overflow_return = true;
         }
     }

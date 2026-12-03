@@ -930,6 +930,8 @@ extern "C" uintptr_t tt_peek_resume(uintptr_t pc);   /* kernel32.cpp: the inline
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp: a base DLL's export directory, built on first access */
 extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write);   /* kernel32.cpp: guard pages, the end of the stack */
 extern "C" uintptr_t tt_stack_overflow_magic(void);
+extern "C" char tt_pe_ret_tramp[];
+extern "C" bool tt_pe_ret_apply(void *uc);
 extern "C" bool tt_stack_zone_open(tt_thread *t);
 extern "C" bool tt_stack_zone_host(tt_thread *t, void *addr, void **slot);
 extern "C" void *tt_stack_zone_return(tt_thread *t, void **addr);
@@ -945,7 +947,8 @@ static _Unwind_Reason_Code ret_frame(struct _Unwind_Context *uc, void *arg)
     DWORD64 base; bool known = false;
     lookup_entry(ip, &base, &known);
     /* ip: the return address into this frame; the CFA here is still the callee's, right above that address */
-    if (known) { if (w->frames > 1) w->slot = (void **)((DWORD64)_Unwind_GetCFA(uc) - sizeof(void *)); return _URC_END_OF_STACK; }
+    /* (tt_pe_ret_tramp: a return into the program that applies a pending SetThreadContext first, process.cpp) */
+    if (known || ip == (DWORD64)(uintptr_t)tt_pe_ret_tramp) { if (w->frames > 1) w->slot = (void **)((DWORD64)_Unwind_GetCFA(uc) - sizeof(void *)); return _URC_END_OF_STACK; }
     return _URC_NO_REASON;
 }
 static void **program_return_slot(tt_thread *t, DWORD64 sp)
@@ -964,7 +967,7 @@ static void **program_return_slot(tt_thread *t, DWORD64 sp)
         if (w.slot && (DWORD64)w.slot >= sp && (uint8_t *)w.slot < (uint8_t *)t->stack_base && !((DWORD64)w.slot & 7)) {
             DWORD64 base; bool known = false;
             lookup_entry((DWORD64)*w.slot, &base, &known);
-            if (known) found = w.slot;
+            if (known || *w.slot == (void *)tt_pe_ret_tramp) found = w.slot;
         }
     }
     tt_unwind_guard = outer;
@@ -977,6 +980,13 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     DWORD64 pc = uc->uc_mcontext.gregs[REG_RIP];
     /* the stop handler's walk of libc's frames met a wrong unwind table (process.cpp) */
     { extern __thread sigjmp_buf *tt_unwind_guard; if (tt_unwind_guard) tt_real_siglongjmp(*tt_unwind_guard, 1); }
+    /* the return to the program of a call that was stopped and given a new context (process.cpp, the program's last frame) */
+    if (sig == SIGILL && pc == (uintptr_t)tt_pe_ret_tramp) {
+        if (tt_pe_ret_apply(ucv)) return;
+        static const char msg[] = "titania: return to the program without a pending context\n";
+        if (write(2, msg, sizeof msg - 1) < 0) { }
+        abort();
+    }
     unsigned long gs = 0;
     syscall(SYS_arch_prctl, ARCH_GET_GS, &gs);    /* async-signal-safe: is this a Titania thread? */
     bool pe_thread = gs != 0;
@@ -993,6 +1003,8 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         if (void *ret = tt_stack_zone_return(tt_current(), &fault_addr)) {
             pc = (DWORD64)(uintptr_t)ret;
             uc->uc_mcontext.gregs[REG_RIP] = (greg_t)pc;
+            /* on to a SetThreadContext pending at that return (process.cpp): it applies first */
+            if (ret == (void *)tt_pe_ret_tramp && tt_pe_ret_apply(ucv)) pc = (DWORD64)uc->uc_mcontext.gregs[REG_RIP];
             vm = 2; overflow_return = true;
         }
     }

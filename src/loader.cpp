@@ -710,6 +710,16 @@ tt_module *tt_find_module_by_name(const char *name)
     return module_by_lname(want);
 }
 
+/* Is addr in the image of a module of the program's (not a builtin's)? For the stop handler (process.cpp): a read
+ * section without a no-suspend region, async-signal-safe, never blocks. */
+bool tt_pe_code_addr(uintptr_t addr)
+{
+    unsigned e = tt_modlist_read_begin();
+    tt_module *m = module_by_addr((const void *)addr);
+    bool r = m && !m->builtin;
+    tt_modlist_read_end(e);
+    return r;
+}
 tt_module *tt_find_module_by_addr(const void *addr)
 {
     tt::ModListRead rd;

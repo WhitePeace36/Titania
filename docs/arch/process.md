@@ -58,6 +58,17 @@
     context taken in the region and Set applies at the real stop only the registers the program changed
     from it (as Windows applies one made during a system call on the return to user mode). `ExitProcess` signals all threads
     first and waits afterwards, so those 250 ms are spent once, not once per thread.
+  - A thread stopped inside Titania's code (a wait, a region, a libc return) shows the program's last frame,
+    as Windows shows a thread in a system call: the return point of the outermost call into Titania, the
+    stack pointer after that return (i386: after the callee's `ret N`), the nonvolatile registers from the
+    host frames' unwind tables (x64 xmm6-15 too: `pe_xmm_frame` reads their save rules, which libgcc does not
+    keep). A Set that changes it applies when that call returns to the program: the
+    return address is swapped for `tt_pe_ret_tramp`, whose `ud2` the fault handlers turn into the new context
+    (a trap flag set there single-steps the first instruction of the program's). Pending Sets are records keyed
+    by that slot (`pe_recs`), not by thread: a Set inside a callback keeps the outer one, and a fiber that goes on
+    on another thread finds its own; the walk ends at SwitchToFiber. A Set takes its record at once (16; none
+    free: ERROR_NO_SYSTEM_RESOURCES); a terminated thread's or deleted fiber's are freed. Not found (a signal frame, SwitchToFiber
+    or code without unwind tables on the way): the host context, as before.
   `TerminateThread` on a thread that has not reached its start routine does not stop it at all
   (`START_KILLED`): to the program it has ended when the call returns, but the thread itself runs on
   to the check before its start routine, so `DLL_THREAD_ATTACH`/TLS callbacks already under way finish

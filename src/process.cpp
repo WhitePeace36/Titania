@@ -1131,9 +1131,11 @@ static pthread_mutex_t thread_pool_lock = PTHREAD_MUTEX_INITIALIZER;   /* no-sus
 static tt_thread *thread_pool;   /* recycled tt_threads, linked through reap_next */
 static uint64_t thread_serial;   /* (thread_pool_lock) */
 void tt_thread_ref(tt_thread *t) { __atomic_add_fetch(&t->refs, 1, __ATOMIC_RELAXED); }
+static void pe_thread_gone(tt_thread *t);
 void tt_thread_unref(tt_thread *t)
 {
     if (__atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL)) return;
+    pe_thread_gone(t);
     tt_dr_clear(t);   /* its breakpoints' descriptors, also when it did not end by itself (TerminateThread; review 157 L7) */
     free(t->susp_ctx); free(t->susp_shown); free(t->init_ctx); free(t->description);
     t->susp_ctx = NULL; t->susp_shown = NULL; t->init_ctx = NULL; t->description = NULL;
@@ -1731,6 +1733,7 @@ static inline bool in_ranges(const pc_range *r, int n, uintptr_t pc);
 /* suspend_at_return's table: the functions (by the start of their unwind entry) whose return is a place to stop */
 static uintptr_t ret_adm[128];
 static int nret_adm;
+static bool pe_walk_ok;   /* the stop handler may walk host frames (pe_find): the unwinder takes no lock, no shadow stack */
 static const uintptr_t *libc_exports;   /* while nostop_init runs: every function libc exports, sorted */
 static size_t nlibc_exports;
 /* the unwind entry (FDE) that covers pc: the function's start and end. libgcc's lookup (lock-free with glibc
@@ -1878,6 +1881,7 @@ static bool unwinder_lock_free(void)
     dl_iterate_phdr(gcc_verdef_scan, NULL);
     return gcc_verdef_max >= 13;
 }
+static _Unwind_Reason_Code unwind_first(struct _Unwind_Context *, void *) { return _URC_END_OF_STACK; }
 static void nostop_init(void)
 {
     ldso_locks_init();
@@ -1944,13 +1948,16 @@ static void nostop_init(void)
     if (shadow_stack) tt_log("shadow stacks are on: SuspendThread does not stop threads at the return from libc calls\n");
     else if (glibc_major < 2 || (glibc_major == 2 && glibc_minor < 35)) { }   /* its unwinder's lookup takes a lock */
     else if (!unwinder_lock_free()) tt_log("libgcc older than 13: SuspendThread does not stop threads at the return from libc calls\n");
-    else for (const char *name : { "malloc", "calloc", "realloc", "free", "reallocarray", "memalign", "aligned_alloc", "posix_memalign", "valloc",
+    else if ((pe_walk_ok = true)) for (const char *name : { "malloc", "calloc", "realloc", "free", "reallocarray", "memalign", "aligned_alloc", "posix_memalign", "valloc",
                            "malloc_usable_size", "memset", "memcpy", "memmove", "mempcpy", "memcmp", "bcmp", "memchr", "memrchr",
                            "strlen", "strnlen", "strcmp", "strncmp", "strcpy", "strncpy", "strcat", "strchr", "strrchr", "strstr",
                            "strdup", "wcslen", "wmemset", "wmemcpy", "wmemmove", "wcscmp", "wcscpy", "wcschr" }) {
         void *a = dlsym(libc_handle, name);
         if (a && in_ranges(libc_text, nlibc_text, (uintptr_t)a)) ret_admit((uintptr_t)a, 2);
     }
+    /* libgcc before 14 sets up its register sizes (pthread_once) on the first unwind: not inside a stop handler that
+     * interrupted that very setup (review 178 L2) */
+    if (pe_walk_ok) _Unwind_Backtrace(unwind_first, NULL);
     libc_exports = NULL; nlibc_exports = 0;
     free(tab);
     /* (review 82 R3: a libc where the table collapses to a handful of entries is noticed; 46 on glibc 2.44 x86-64) */
@@ -2356,6 +2363,470 @@ static void context_merge(CONTEXT *now, const CONTEXT *set, const CONTEXT *shown
 #endif
 #undef CM_REG
 }
+/* The program's last frame. A thread stopped inside Titania's code (a wait, a no-suspend region, the return from a
+ * libc call) shows, as on Windows for a thread in a system call, its user-mode context: where the call into Titania
+ * returns to the program, with the stack pointer after that return and the nonvolatile registers as the program's
+ * frame has them (the host frames' unwind tables give them back). Debuggers, crash reporters and anti-cheat walk
+ * the program's stack from there. The scratch registers are those of a returned call (rcx the return address and
+ * r11 the flags as after "syscall", the rest 0); rax (i386: edx:eax, a 64-bit result) and the volatile
+ * floating-point registers are the live ones. x64 xmm6-15 are nonvolatile too: the ms_abi host frames save them, and
+ * pe_xmm reads where from their unwind tables (libgcc has no rules for registers past 16).
+ * A SetThreadContext that changes it takes effect when the call returns to the program: its return address is
+ * replaced by tt_pe_ret_tramp, whose ud2 the fault handlers give to tt_pe_ret_apply. Through the signal frame every
+ * register and the trap flag are applied at once, so a single step traps after the first instruction of the
+ * program's. Not found (no unwind table on the way, a signal frame in between: a fault's dispatch, an emulated
+ * system call): the host context, as before.
+ * Bug: the context of a thread stopped in host code was Titania's: stack walks met host frames, a SetThreadContext
+ * that moved the stack pointer left it in a dead part of the host stack, and the trap flag trapped in host code
+ * ("fatal signal 5"). */
+extern "C" char tt_pe_ret_tramp[];
+#ifdef __x86_64__
+__asm__(".pushsection .text\n.type tt_pe_ret_tramp,@function\n"
+        "    .cfi_startproc\n    .cfi_def_cfa %rsp, 0\n    .cfi_undefined %rip\n"
+        "    nop\n"   /* (walkers look up "return address - 1") */
+        ".globl tt_pe_ret_tramp\n"
+        "tt_pe_ret_tramp:\n"
+        "    ud2\n    .cfi_endproc\n.size tt_pe_ret_tramp,.-tt_pe_ret_tramp\n.popsection\n");
+#define CTX_SP(c) ((c)->Rsp)
+#else
+__asm__(".pushsection .text\n.type tt_pe_ret_tramp,@function\n"
+        "    .cfi_startproc\n    .cfi_def_cfa %esp, 0\n    .cfi_undefined %eip\n"
+        "    nop\n"
+        ".globl tt_pe_ret_tramp\n"
+        "tt_pe_ret_tramp:\n"
+        "    ud2\n    .cfi_endproc\n.size tt_pe_ret_tramp,.-tt_pe_ret_tramp\n.popsection\n");
+#define CTX_SP(c) ((c)->Esp)
+#endif
+extern bool tt_pe_code_addr(uintptr_t addr);   /* loader.cpp */
+extern "C" bool tt_fiber_switch_fn(uintptr_t fn);   /* fiber.cpp: SwitchToFiber and the like (they leave the stack) */
+#ifdef __x86_64__
+static const int pe_gr[] = { 3, 4, 5, 6, 12, 13, 14, 15 };   /* DWARF: rbx rsi rdi rbp r12-r15 */
+#define PE_GR_SP 7
+#else
+static const int pe_gr[] = { 3, 5, 6, 7 };                      /* DWARF: ebx ebp esi edi */
+#define PE_GR_SP 4
+/* The bytes the outermost host function's "ret N" takes off the stack (stdcall): the program's stack pointer after
+ * the return. Its code, as its unwind table bounds it, is searched for a "ret imm16" behind an epilogue (pop,
+ * leave, add/lea to esp); none: a cdecl function, 0. (A wrong guess costs only the stack pointer shown: one set is
+ * applied relative to the real one.) */
+static unsigned ret_pop(uintptr_t ip)
+{
+    pc_range r;
+    if (!fde_range(ip, &r) || r.hi - r.lo > (1u << 20)) return 0;
+    const uint8_t *s = (const uint8_t *)r.lo;
+    uint32_t range = (uint32_t)(r.hi - r.lo);
+    for (uint32_t i = 1; i + 3 <= range; i++) {
+        if (s[i] != 0xC2 || (s[i + 1] & 3) || s[i + 2] > 1) continue;
+        uint8_t p = s[i - 1];
+        /* pop r, leave, add imm8/imm32 to esp, lea disp8/disp32(r) to esp (realigned stacks: "lea -4(%ecx),%esp"),
+         * a tail without epilogue: "call rel32; ret N" (review 178 L4: most of the 1.2% the epilogue rule missed. The
+         * exact source, Wine's argument sizes for every stdcall export looked up by address, is not worth a table
+         * in the stop handler for the stack pointer shown alone) */
+        if ((p >= 0x58 && p <= 0x5F) || p == 0xC9 || (i >= 5 && s[i - 5] == 0xE8) || (i >= 3 && ((s[i - 3] == 0x83 && s[i - 2] == 0xC4) || (s[i - 3] == 0x8D && (s[i - 2] & 0xF8) == 0x60)))
+            || (i >= 6 && ((s[i - 6] == 0x81 && s[i - 5] == 0xC4) || (s[i - 6] == 0x8D && (s[i - 5] & 0xF8) == 0xA0))))
+            return s[i + 1] | s[i + 2] << 8;
+    }
+    return 0;
+}
+#endif
+#ifdef __x86_64__
+/* xmm6-15 as the program left them. GCC saves them in the prologue of an ms_abi function that may call SysV code and
+ * describes the saves in its unwind table (DWARF registers 23-32); libgcc keeps rules only for 17 registers, so the
+ * save rules of these are read here from the frame's FDE: its CIE's and its own instructions up to its pc. */
+static uint64_t cfi_uleb(const uint8_t **p, const uint8_t *e)
+{
+    uint64_t v = 0; unsigned s = 0;
+    while (*p < e) { uint8_t b = *(*p)++; if (s < 64) v |= (uint64_t)(b & 0x7F) << s; s += 7; if (!(b & 0x80)) break; }
+    return v;
+}
+static int64_t cfi_sleb(const uint8_t **p, const uint8_t *e)
+{
+    uint64_t v = 0; unsigned s = 0; uint8_t b = 0;
+    while (*p < e) { b = *(*p)++; if (s < 64) v |= (uint64_t)(b & 0x7F) << s; s += 7; if (!(b & 0x80)) break; }
+    if (s < 64 && (b & 0x40)) v |= ~(uint64_t)0 << s;
+    return (int64_t)v;
+}
+struct cfi_xmm { uint16_t saved; int32_t off[10]; };   /* xmm6+i is saved at CFA + off[i] (bit i of saved) */
+/* the instructions [p, e) from loc while loc < limit, keeping only the rules of xmm6-15 (init: the CIE's, for
+ * DW_CFA_restore). false: something not understood (DW_CFA_set_loc, an unknown opcode) */
+static bool cfi_run(const uint8_t *p, const uint8_t *e, uintptr_t loc, uintptr_t limit, uint64_t caf, int64_t daf,
+                    cfi_xmm *st, const cfi_xmm *init)
+{
+    cfi_xmm stack[4];
+    int depth = 0;
+    while (p < e && loc < limit) {
+        uint8_t op = *p++;
+        uint64_t reg = ~(uint64_t)0, n;
+        int64_t off = 0;
+        int rule;   /* 1 saved at off, 2 any other rule, 3 back to the CIE's */
+        switch (op & 0xC0) {
+        case 0x40: loc += (op & 0x3F) * caf; continue;
+        case 0x80: reg = op & 0x3F; off = (int64_t)cfi_uleb(&p, e) * daf; rule = 1; break;
+        case 0xC0: reg = op & 0x3F; rule = 3; break;
+        default:
+            switch (op) {
+            case 0x00: continue;
+            case 0x02: if (e - p < 1) return false; loc += p[0] * caf; p += 1; continue;
+            case 0x03: { if (e - p < 2) return false; uint16_t d; memcpy(&d, p, 2); p += 2; loc += d * caf; continue; }
+            case 0x04: { if (e - p < 4) return false; uint32_t d; memcpy(&d, p, 4); p += 4; loc += d * caf; continue; }
+            case 0x05: reg = cfi_uleb(&p, e); off = (int64_t)cfi_uleb(&p, e) * daf; rule = 1; break;
+            case 0x06: reg = cfi_uleb(&p, e); rule = 3; break;
+            case 0x07: case 0x08: reg = cfi_uleb(&p, e); rule = 2; break;
+            case 0x09: case 0x14: reg = cfi_uleb(&p, e); cfi_uleb(&p, e); rule = 2; break;
+            case 0x15: reg = cfi_uleb(&p, e); cfi_sleb(&p, e); rule = 2; break;
+            case 0x0A: if (depth == 4) return false; stack[depth++] = *st; continue;
+            case 0x0B: if (!depth) return false; *st = stack[--depth]; continue;
+            case 0x0C: cfi_uleb(&p, e); cfi_uleb(&p, e); continue;
+            case 0x0D: case 0x0E: case 0x2E: cfi_uleb(&p, e); continue;
+            case 0x12: cfi_uleb(&p, e); cfi_sleb(&p, e); continue;
+            case 0x13: cfi_sleb(&p, e); continue;
+            case 0x0F: n = cfi_uleb(&p, e); if (n > (uint64_t)(e - p)) return false; p += n; continue;
+            case 0x10: case 0x16: reg = cfi_uleb(&p, e); n = cfi_uleb(&p, e); if (n > (uint64_t)(e - p)) return false; p += n; rule = 2; break;
+            case 0x11: reg = cfi_uleb(&p, e); off = cfi_sleb(&p, e) * daf; rule = 1; break;
+            case 0x2F: reg = cfi_uleb(&p, e); off = -(int64_t)cfi_uleb(&p, e) * daf; rule = 1; break;
+            default: return false;
+            }
+        }
+        if (reg < 23 || reg > 32) continue;
+        unsigned i = (unsigned)reg - 23;
+        uint16_t bit = (uint16_t)(1u << i);
+        if (rule == 1) { st->saved |= bit; st->off[i] = (int32_t)off; }
+        else if (rule == 3 && init) { st->saved = (uint16_t)((st->saved & ~bit) | (init->saved & bit)); st->off[i] = init->off[i]; }
+        else st->saved &= (uint16_t)~bit;
+    }
+    return true;
+}
+static int cfi_enc_size(uint8_t enc)
+{
+    if ((enc & 0x70) == 0x50) return -1;   /* DW_EH_PE_aligned */
+    switch (enc & 0x0F) { case 0: case 4: case 0xC: return 8; case 2: case 0xA: return 2; case 3: case 0xB: return 4; }
+    return -1;
+}
+#endif
+struct pe_walk {
+    uintptr_t pc, ra, *slot, host_ip, gr[16];
+    bool started, pend;
+    int frames, rec;
+#ifdef __x86_64__
+    uintptr_t x_ip;     /* the host frame whose saves of xmm6-15 are read at the next frame (which has its CFA) */
+    bool x_exact;       /* x_ip: the interrupted instruction itself, not a return address */
+    uint16_t xmm_set;   /* the registers of xmm[] found saved */
+    M128A xmm[10];      /* xmm6-15: the outermost host frame's save of each, the program's own value */
+#endif
+};
+#ifdef __x86_64__
+/* the host frame at pc ip (exact: interrupted there; else a return address) with its CFA: the xmm6-15 it saved
+ * go to w->xmm. Inner frames come first, so the outermost frame's save, the program's value, is what stays. Under
+ * the walk's tt_unwind_guard. */
+static void pe_xmm_frame(pe_walk *w, uintptr_t ip, bool exact, uintptr_t cfa)
+{
+    tt_eh_bases b = {};
+    const uint8_t *f = (const uint8_t *)_Unwind_Find_FDE((void *)(exact ? ip : ip - 1), &b);
+    uint32_t len, clen;
+    int32_t cid;
+    if (!f || !b.func) return;
+    memcpy(&len, f, 4); memcpy(&cid, f + 4, 4);
+    if (len == 0xFFFFFFFFu || len < 8) return;
+    const uint8_t *fe = f + 4 + len, *c = f + 4 - cid;
+    memcpy(&clen, c, 4);
+    if (clen == 0xFFFFFFFFu || clen < 8) return;
+    const uint8_t *ce = c + 4 + clen, *p = c + 9;   /* past the length, the CIE id and the version */
+    const char *aug = (const char *)p;
+    size_t al = strnlen(aug, 8);
+    if (al == 8 || (al && aug[0] != 'z')) return;
+    p += al + 1;
+    uint64_t caf = cfi_uleb(&p, ce);
+    int64_t daf = cfi_sleb(&p, ce);
+    if (c[8] == 1) p++; else cfi_uleb(&p, ce);   /* the return address column */
+    uint8_t enc = 0;
+    if (al) {
+        uint64_t n = cfi_uleb(&p, ce);
+        if (n > (uint64_t)(ce - p)) return;
+        const uint8_t *a = p;
+        p += n;
+        for (const char *s = aug + 1; *s; s++) {
+            if (*s == 'R') enc = *a++;
+            else if (*s == 'L') a++;
+            else if (*s == 'P') { int sz = cfi_enc_size(*a++); if (sz < 0) return; a += sz; }
+            else if (*s != 'S' && *s != 'B') return;
+        }
+    }
+    int sz = cfi_enc_size(enc);
+    if (sz < 0) return;
+    const uint8_t *q = f + 8 + 2 * sz;   /* past the start and the length of the function */
+    if (al) { uint64_t n = cfi_uleb(&q, fe); if (n > (uint64_t)(fe - q)) return; q += n; }
+    cfi_xmm init = {}, st;
+    if (!cfi_run(p, ce, (uintptr_t)b.func, ~(uintptr_t)0, caf, daf, &init, NULL)) return;
+    st = init;
+    if (!cfi_run(q, fe, (uintptr_t)b.func, exact ? ip + 1 : ip, caf, daf, &st, &init)) return;
+    for (unsigned i = 0; i < 10; i++)
+        if (st.saved >> i & 1) { memcpy(&w->xmm[i], (const void *)(cfa + (intptr_t)st.off[i]), 16); w->xmm_set |= (uint16_t)(1u << i); }
+}
+#endif
+/* SetThreadContexts pending on a return to the program, keyed by the slot of that return address (on the stack of
+ * the thread or fiber that runs it): a nested one (a Set while the thread is in a callback inside the call) keeps the
+ * outer one, as on Windows, and a fiber that goes on on another thread finds its own. state: generation << 2 | 0 free,
+ * 1 being written or applied, 2 pending. Only the thread that runs the stack arms, shows and applies a record. */
+struct alignas(16) pe_ctx16 { CONTEXT c; };
+struct pe_rec { pe_ctx16 set, shown; uintptr_t *slot, ra; uint32_t state; };
+enum { PE_RECS = 16 };
+static pe_rec *pe_recs;   /* allocated with the first suspension (suspend_begin) */
+static bool pe_rec_take(pe_rec *r, uint32_t v, uint32_t to) { return __atomic_compare_exchange_n(&r->state, &v, (v & ~3u) | to, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED); }
+/* the record pending at slot (which holds tt_pe_ret_tramp), or -1 */
+static int pe_rec_at(const uintptr_t *slot)
+{
+    pe_rec *tab = __atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE);
+    for (int i = 0; tab && i < PE_RECS; i++)
+        if ((__atomic_load_n(&tab[i].state, __ATOMIC_ACQUIRE) & 3) == 2 && tab[i].slot == slot) return i;
+    return -1;
+}
+/* a record for a new Set pending at slot, taken (state 1; *gen: its state). Records of returns that cannot come any
+ * more are freed first: the same slot (its call was left another way), slots of this stack below where it stopped
+ * (sp); when none is free, slots that no longer hold tt_pe_ret_tramp or are gone (read under the guard). */
+static pe_rec *pe_rec_claim(tt_thread *t, uintptr_t *slot, uintptr_t sp, uint32_t *gen)
+{
+    pe_rec *tab = __atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE);
+    if (!tab) return NULL;
+    uintptr_t lo = (uintptr_t)t->stack_limit, hi = (uintptr_t)t->stack_base;
+    bool own = lo && sp >= lo && sp < hi;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < PE_RECS; i++) {
+            uint32_t v = __atomic_load_n(&tab[i].state, __ATOMIC_ACQUIRE);
+            uintptr_t s = (uintptr_t)tab[i].slot;
+            if ((v & 3) == 2 && (tab[i].slot == slot || (own && s >= lo && s < sp))) pe_rec_take(&tab[i], v, 0);
+        }
+        for (int i = 0; i < PE_RECS; i++) {
+            uint32_t v = __atomic_load_n(&tab[i].state, __ATOMIC_ACQUIRE);
+            if ((v & 3) == 0 && __atomic_compare_exchange_n(&tab[i].state, &v, v + 5, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                *gen = v + 5;
+                return &tab[i];
+            }
+        }
+        extern __thread sigjmp_buf *tt_unwind_guard;
+        sigjmp_buf jb, *outer = tt_unwind_guard;
+        volatile int i = 0;
+        volatile uint32_t v = 0;
+        if (sigsetjmp(jb, 1)) { pe_rec_take(&tab[i], v, 0); i = i + 1; }   /* its stack is gone */
+        tt_unwind_guard = &jb;
+        for (; i < PE_RECS; i = i + 1) {
+            v = __atomic_load_n(&tab[i].state, __ATOMIC_ACQUIRE);
+            if ((v & 3) == 2 && *tab[i].slot != (uintptr_t)tt_pe_ret_tramp && *tab[i].slot != tt_stack_overflow_magic()) pe_rec_take(&tab[i], v, 0);
+        }
+        tt_unwind_guard = outer;
+    }
+    return NULL;
+}
+/* a Set that changes the program's last frame shown takes its record now (fails when none is free; bug: it was
+ * dropped at the arm after SetThreadContext had returned TRUE), from the context call (susp_ctx_lock held) */
+static bool pe_reserve(tt_thread *t)
+{
+    uint32_t gen;
+    pe_rec *r = pe_rec_claim(t, t->susp_pe_slot, (uintptr_t)t->susp_pe_slot, &gen);   /* (below the slot: dead, the walk met no trampoline there) */
+    if (!r) return false;
+    t->susp_pe_resv = (int)(r - pe_recs) + 1;
+    return true;
+}
+static void pe_unreserve(tt_thread *t)
+{
+    if (!t->susp_pe_resv) return;
+    pe_rec *r = &pe_recs[t->susp_pe_resv - 1];
+    __atomic_store_n(&r->state, __atomic_load_n(&r->state, __ATOMIC_ACQUIRE) & ~3u, __ATOMIC_RELEASE);
+    t->susp_pe_resv = 0;
+}
+/* a stack that no program code runs on any more (its thread ended or was terminated, its fiber deleted): its pending
+ * records are freed */
+extern "C" void tt_pe_stack_gone(const void *lo, const void *hi)
+{
+    pe_rec *tab = __atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE);
+    for (int i = 0; tab && lo && i < PE_RECS; i++) {
+        uint32_t v = __atomic_load_n(&tab[i].state, __ATOMIC_ACQUIRE);
+        if ((v & 3) == 2 && (const void *)tab[i].slot >= lo && (const void *)tab[i].slot < hi) pe_rec_take(&tab[i], v, 0);
+    }
+}
+static void pe_thread_gone(tt_thread *t)
+{
+    pe_unreserve(t);
+    tt_pe_stack_gone(t->stack_limit, t->stack_base);
+}
+static _Unwind_Reason_Code pe_frame(struct _Unwind_Context *uc, void *arg)
+{
+    pe_walk *w = (pe_walk *)arg;
+    int before = 0;
+    uintptr_t ip = (uintptr_t)_Unwind_GetIPInfo(uc, &before);
+    if (++w->frames > 128 || !ip) return _URC_END_OF_STACK;
+    if (!w->started) {   /* the handler's own frames, up to the interrupted one */
+        if (ip != w->pc) return _URC_NO_REASON;
+        w->started = true; w->host_ip = ip;
+        /* SwitchToFiber: the program's frame may be on the stack it leaves; the host context is shown */
+        if (tt_fiber_switch_fn((uintptr_t)_Unwind_GetRegionStart(uc))) return _URC_END_OF_STACK;
+#ifdef __x86_64__
+        w->x_ip = ip; w->x_exact = true;
+#endif
+        return _URC_NO_REASON;
+    }
+#ifdef __x86_64__
+    if (w->x_ip) { pe_xmm_frame(w, w->x_ip, w->x_exact, (uintptr_t)_Unwind_GetCFA(uc)); w->x_ip = 0; }
+#endif
+    if (before) return _URC_END_OF_STACK;   /* a signal handler's code: not a call that returns to the program */
+    uintptr_t *slot = (uintptr_t *)_Unwind_GetCFA(uc) - 1;   /* the callee's CFA: right above this return address */
+    if (ip == (uintptr_t)tt_pe_ret_tramp) { w->slot = slot; w->pend = true; return _URC_END_OF_STACK; }
+    if (!tt_pe_code_addr(ip)) {
+        if (tt_fiber_switch_fn((uintptr_t)_Unwind_GetRegionStart(uc))) return _URC_END_OF_STACK;
+        w->host_ip = ip - 1;
+#ifdef __x86_64__
+        w->x_ip = ip; w->x_exact = false;
+#endif
+        return _URC_NO_REASON;
+    }
+    w->ra = ip; w->slot = slot;
+    for (int r : pe_gr) w->gr[r] = (uintptr_t)_Unwind_GetGR(uc, r);
+    w->gr[PE_GR_SP] = (uintptr_t)(slot + 1);   /* (the stack pointer is the CFA: libgcc's GetGR of it faults here) */
+    return _URC_END_OF_STACK;
+}
+/* the walk from the stop handler (uc: where it stopped); false: stopped in the program's code, or no frame found */
+static bool pe_find(tt_thread *t, void *uc, pe_walk *w)
+{
+    (void)t;
+    uintptr_t pc = UC_PC(uc), sp = UC_SP(uc);
+    if (!pe_walk_ok || !__atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE) || !pc || tt_pe_code_addr(pc)) return false;
+    const stack_t *ss = &((ucontext_t *)uc)->uc_stack;   /* interrupted on the signal stack: a handler's code */
+    if (ss->ss_size && sp - (uintptr_t)ss->ss_sp < ss->ss_size) return false;
+    memset(w, 0, sizeof *w);
+    w->pc = pc;
+    int e = errno;
+    extern __thread sigjmp_buf *tt_unwind_guard;
+    sigjmp_buf jb, *outer = tt_unwind_guard;
+    volatile bool ok = false;
+    if (sigsetjmp(jb, 1) == 0) {   /* a wrong table or a bad read: no frame (the fault handlers jump back) */
+        tt_unwind_guard = &jb;
+        _Unwind_Backtrace(pe_frame, w);
+        uintptr_t s = (uintptr_t)w->slot;
+        if (s && s >= sp && s - sp <= (64u << 20) && !(s & (sizeof(void *) - 1))) {
+            if (w->pend) ok = *w->slot == (uintptr_t)tt_pe_ret_tramp && (w->rec = pe_rec_at(w->slot)) >= 0;
+            else ok = *w->slot == w->ra && w->ra > 16 && call_before((const uint8_t *)w->ra);
+#ifndef __x86_64__
+            if (ok && !w->pend) w->gr[4] += ret_pop(w->host_ip);
+#endif
+        }
+    }
+    tt_unwind_guard = outer;
+    errno = e;
+    return ok;
+}
+/* susp_ctx (just taken from the stop) becomes the program's last frame w found */
+static void pe_show(tt_thread *t, const pe_walk *w, CONTEXT *c)
+{
+    if (w->pend) {   /* a SetThreadContext is still pending there: what it set */
+        const pe_rec *r = &pe_recs[w->rec];
+        DWORD f = c->ContextFlags;
+        memcpy(c, &r->set.c, sizeof *c);
+        c->ContextFlags = f;
+        t->susp_pe_slot = w->slot; t->susp_pe_ra = r->ra; t->susp_pe_rec = w->rec;
+    } else {
+#ifdef __x86_64__
+        c->Rip = w->ra; c->Rsp = w->gr[7]; c->Rbx = w->gr[3]; c->Rsi = w->gr[4]; c->Rdi = w->gr[5]; c->Rbp = w->gr[6];
+        c->R12 = w->gr[12]; c->R13 = w->gr[13]; c->R14 = w->gr[14]; c->R15 = w->gr[15];
+        c->EFlags &= ~0x100u;
+        c->Rcx = w->ra; c->R11 = c->EFlags; c->Rdx = c->R8 = c->R9 = c->R10 = 0;
+        for (unsigned i = 0; i < 10; i++) if (w->xmm_set >> i & 1) c->FltSave.XmmRegisters[6 + i] = w->xmm[i];
+#else
+        c->Eip = w->ra; c->Esp = w->gr[4]; c->Ebx = w->gr[3]; c->Ebp = w->gr[5]; c->Esi = w->gr[6]; c->Edi = w->gr[7];
+        c->EFlags &= ~0x100u;
+        c->Ecx = 0;   /* (edx: the high half of a 64-bit result) */
+#endif
+        t->susp_pe_slot = w->slot; t->susp_pe_ra = w->ra;
+    }
+    t->susp_pe = true; t->susp_pe_pend = w->pend;
+}
+/* live: the registers at the return to the program (its program counter already the return address). The call's
+ * result (rax; edx:eax), the nonvolatile and the floating-point registers: those the program changed. The call's
+ * scratch registers (dead after a return), the program counter and the flags: as set. The stack pointer moves by
+ * what the program moved it by. Bug (i386): edx was taken as set, the 0 shown, and a 64-bit result lost its high
+ * half. */
+static void pe_apply(CONTEXT *live, const CONTEXT *set, const CONTEXT *shown)
+{
+    uintptr_t sp = CTX_SP(live);
+    context_merge(live, set, shown);
+#ifdef __x86_64__
+    live->Rcx = set->Rcx; live->Rdx = set->Rdx; live->R8 = set->R8; live->R9 = set->R9; live->R10 = set->R10; live->R11 = set->R11;
+#else
+    live->Ecx = set->Ecx;
+#endif
+    CTX_PC(live) = CTX_PC(set); live->EFlags = set->EFlags;
+    CTX_SP(live) = sp + (CTX_SP(set) - CTX_SP(shown));
+}
+static bool pe_changed(const CONTEXT *set, const CONTEXT *shown)
+{
+    CONTEXT c = *shown;
+    context_merge(&c, set, shown);
+    return memcmp(&c, shown, sizeof c) != 0;
+}
+/* At the end of the stop (uc: where it stopped): a SetThreadContext changed the program's last frame shown; it
+ * applies on the return. Bug: one record per thread: a Set inside a callback gave up one pending further out, and
+ * a fiber that went on on another thread found none there (abort). */
+static void pe_arm(tt_thread *t, void *uc)
+{
+    pe_rec *tab = __atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE);
+    if (!tab || !pe_changed(t->susp_ctx, t->susp_shown)) return;   /* a round trip: nothing to do */
+    uintptr_t *slot = t->susp_pe_slot;
+    if (t->susp_pe_pend) {   /* still pending there: the context set is replaced (it applies against the first view) */
+        pe_rec *r = &tab[t->susp_pe_rec];
+        uint32_t v = __atomic_load_n(&r->state, __ATOMIC_ACQUIRE);
+        if ((v & 3) == 2 && r->slot == slot && pe_rec_take(r, v, 1)) {
+            memcpy(&r->set.c, t->susp_ctx, sizeof r->set.c);
+            __atomic_store_n(&r->state, (v & ~3u) | 2, __ATOMIC_RELEASE);
+        }
+        return;
+    }
+    uint32_t gen;
+    pe_rec *r;
+    if (t->susp_pe_resv) { r = &tab[t->susp_pe_resv - 1]; gen = __atomic_load_n(&r->state, __ATOMIC_ACQUIRE); t->susp_pe_resv = 0; }
+    else r = pe_rec_claim(t, slot, UC_SP(uc), &gen);
+    if (!r) { tt_log("SetThreadContext: more than %d pending at returns to the program, this one is dropped\n", (int)PE_RECS); return; }
+    r->slot = slot; r->ra = t->susp_pe_ra;
+    memcpy(&r->shown.c, t->susp_shown, sizeof r->shown.c);
+    memcpy(&r->set.c, t->susp_ctx, sizeof r->set.c);
+    *slot = (uintptr_t)tt_pe_ret_tramp;
+    __atomic_store_n(&r->state, (gen & ~3u) | 2, __ATOMIC_RELEASE);
+}
+/* From the fault handlers (seh.cpp, seh32.cpp): the ud2 of tt_pe_ret_tramp, reached by the return to the program.
+ * The pending context goes into the signal frame. false: none is pending for this return. */
+extern "C" bool tt_pe_ret_apply(void *uc)
+{
+    pe_rec *tab = __atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE);
+    if (!tab) return false;
+    uintptr_t sp = UC_SP(uc);
+#ifndef __x86_64__
+    tt_thread *t = tt_thread_has_teb() ? tt_current() : NULL;
+    uintptr_t lo = t && t->stack_limit ? (uintptr_t)t->stack_limit : sp - 4;
+#endif
+    int best = -1;
+    uint32_t bv = 0;
+    for (int i = 0; i < PE_RECS; i++) {
+        uint32_t v = __atomic_load_n(&tab[i].state, __ATOMIC_ACQUIRE);
+        uintptr_t s = (uintptr_t)tab[i].slot;
+        if ((v & 3) != 2) continue;
+#ifdef __x86_64__
+        if (s + 8 != sp) continue;
+#else
+        /* after a "ret N": the nearest below sp on this stack that still holds the trampoline */
+        if (s < lo || s + 4 > sp || sp - (s + 4) > 0xFFFF || (best >= 0 && s < (uintptr_t)tab[best].slot)) continue;
+#endif
+        uintptr_t held = *(const uintptr_t *)s;   /* (a stack overflow raised at this return took the slot: kernel32.cpp) */
+        if (held != (uintptr_t)tt_pe_ret_tramp && (!held || held != tt_stack_overflow_magic())) continue;
+        best = i; bv = v;
+    }
+    if (best < 0 || !pe_rec_take(&tab[best], bv, 1)) return false;
+    pe_rec *r = &tab[best];
+    CONTEXT live;
+    tt_ucontext_to_context(uc, &live);
+    CTX_PC(&live) = r->ra;
+    pe_apply(&live, &r->set.c, &r->shown.c);
+    __atomic_store_n(&r->state, bv & ~3u, __ATOMIC_RELEASE);
+    tt_context_to_ucontext(&live, uc);
+    { extern void tt_syscall_pc_set(uintptr_t pc); tt_syscall_pc_set(UC_PC(uc)); }
+    return true;
+}
 /* tt_thread.susp_in: 0 running; 1 stopped in the handler, susp_ctx saved; 2 saw the request inside a no-suspend
  * region and stops when it leaves it; 3 busy inside libc, signal again; 4 counted as stopped while it waits
  * inside a region holding more than what it waits for (it stops itself when it comes out) */
@@ -2371,9 +2842,13 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
          * it leaves it. */
         if (!(tt_ns_blocked && tt_nosuspend == 1 && in_waiting_syscall(ucv))) {
             tt_suspend_pending = 1;
+            pe_walk pw;   /* (not walked when the view is kept anyway; a racy read, rechecked below) */
+            bool pe = !t->susp_dirty && !t->susp_seen && pe_find(t, ucv, &pw);
             susp_ctx_lock(t);
             if (!t->susp_dirty && !t->susp_seen) {   /* what GetThreadContext shows if it never gets out */
                 tt_ucontext_to_context(ucv, t->susp_ctx); so_show_return(t, ucv);
+                t->susp_pe = false;
+                if (pe && t->susp_shown) pe_show(t, &pw, t->susp_ctx);
                 if (t->susp_shown) { memcpy(t->susp_shown, t->susp_ctx, sizeof *t->susp_shown); t->susp_rgn = true; }
             }
             susp_ctx_unlock(t);
@@ -2397,14 +2872,17 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         return;
     }
     int saved_errno = errno;
+    pe_walk pw;
+    bool pe = pe_find(t, ucv, &pw);
     susp_ctx_lock(t);
     /* (dirty: SetThreadContext came while it was on its way here. Seen: a GetThreadContext showed the context taken
      * inside the region; it stays what the program sees, and a SetThreadContext is merged against it. Bug: the real
      * stop replaced it but kept the merge, so two GetThreadContext calls returned different contexts and a register
      * set to a value equal to the stale one (often 0) was dropped.) */
     bool fresh = !t->susp_dirty && !t->susp_seen;
-    if (fresh) { tt_ucontext_to_context(ucv, t->susp_ctx); t->susp_rgn = false; }
+    if (fresh) { tt_ucontext_to_context(ucv, t->susp_ctx); t->susp_rgn = t->susp_pe = false; }
     bool at_overflow_return = fresh && so_show_return(t, ucv);
+    if (fresh && pe && t->susp_shown) { pe_show(t, &pw, t->susp_ctx); memcpy(t->susp_shown, t->susp_ctx, sizeof *t->susp_shown); }
     susp_ctx_unlock(t);
     __atomic_store_n(&t->susp_in, 1, __ATOMIC_SEQ_CST);
     /* declared terminated while it was still inside a region (tt_thread_terminated_at_exit): out of it now (this is
@@ -2424,16 +2902,18 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     }
     uintptr_t old_pc = UC_PC(ucv);
     susp_ctx_lock(t);
-    bool dirty = t->susp_dirty;
-    if (dirty && t->susp_rgn) {   /* set while it was inside a region: the changes, onto where it stopped */
+    bool dirty = t->susp_dirty, at_pe = dirty && t->susp_pe;
+    if (at_pe) pe_arm(t, ucv);   /* shown the program's last frame: applies on the return to it */
+    else if (dirty && t->susp_rgn) {   /* set while it was inside a region: the changes, onto where it stopped */
         CONTEXT now;
         tt_ucontext_to_context(ucv, &now);
         context_merge(&now, t->susp_ctx, t->susp_shown);
         tt_context_to_ucontext(&now, ucv);
     } else if (dirty) tt_context_to_ucontext(t->susp_ctx, ucv);
-    t->susp_dirty = t->susp_rgn = t->susp_seen = false;
+    pe_unreserve(t);   /* not armed (a round trip) */
+    t->susp_dirty = t->susp_rgn = t->susp_seen = t->susp_pe = false;
     susp_ctx_unlock(t);
-    if (dirty) {
+    if (dirty && !at_pe) {
         /* (moved out of tt_sud_host_entry's window: its resume slot is given up, the selector must not stay at ALLOW) */
         { extern void tt_syscall_context_moved(uintptr_t old_pc, uintptr_t new_pc); tt_syscall_context_moved(old_pc, UC_PC(ucv)); }
         /* a context written back with the program counter it was shown: the overflow is still to come */
@@ -2594,6 +3074,11 @@ static bool suspend_begin(tt_thread *t, uint32_t *gen)
     if (__atomic_fetch_add(&t->susp_count, 1, __ATOMIC_ACQ_REL) != 0 || t->suspended) return false;
     if (!t->susp_ctx) t->susp_ctx = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15);
     if (!t->susp_shown) t->susp_shown = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15);
+    if (!__atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE)) {
+        pe_rec *n = (pe_rec *)aligned_alloc(alignof(pe_rec), PE_RECS * sizeof(pe_rec)), *none = NULL;
+        if (n) memset(n, 0, PE_RECS * sizeof(pe_rec));
+        if (n && !__atomic_compare_exchange_n(&pe_recs, &none, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) free(n);
+    }
     t->susp_slow = false;
     *gen = __atomic_add_fetch(&t->susp_req, 1, __ATOMIC_ACQ_REL);
     futex_op(&t->susp_req, FUTEX_WAKE_PRIVATE, 1, NULL);   /* a thread still in the handler acks again */
@@ -2680,7 +3165,9 @@ static DWORD suspend_thread(tt_thread *t, bool locked, DWORD *err)
  *       SuspendThread signal must already find it bound); 0.
  * op 21: the next CreateThread sleeps arg ms after listing the new thread, before starting it; 0.
  * op 22: the next CreateThread's host thread fails to start (as with EAGAIN) and it waits arg ms before cleaning up; 0.
- * op 30: a broker thread call (suspend, then resume) on the main thread of process arg: 0 or the Win32 error. */
+ * op 30: a broker thread call (suspend, then resume) on the main thread of process arg: 0 or the Win32 error.
+ * op 50: sleeps arg ms with xmm6-15 overwritten (x64: in host code, saved by this function's prologue as any ms_abi
+ *       export that calls SysV code does); 0x5A5A5A5A00000000 | arg, a 64-bit result (i386: in edx:eax). */
 extern "C" unsigned tt_susp_ret_probe(void);
 extern "C" void tt_susp_ret_plant(uintptr_t ra) { susp_ret_addr = ra; susp_ret_probing = true; }
 extern "C" void tt_susp_ret_planted(void) { susp_ret_probing = false; }
@@ -2789,10 +3276,21 @@ static int dl_test_spin(struct dl_phdr_info *, size_t, void *arg)
     for (DWORD k = 0, n = *(DWORD *)arg * 2000; k < n; k++) __asm__ volatile("" ::: "memory");
     return 1;
 }
-static WINAPI LONG tt_TitaniaRegionTest(int op, DWORD arg)
+static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
 {
     const char *e = getenv("TITANIA_TEST_HOOKS");
     if (!e || e[0] != '1') return -1;
+    if (op == 50) {
+#ifdef __x86_64__
+        __asm__ volatile("pcmpeqd %%xmm6,%%xmm6\n    pcmpeqd %%xmm7,%%xmm7\n    pcmpeqd %%xmm8,%%xmm8\n    pcmpeqd %%xmm9,%%xmm9\n"
+                         "    pcmpeqd %%xmm10,%%xmm10\n    pcmpeqd %%xmm11,%%xmm11\n    pcmpeqd %%xmm12,%%xmm12\n"
+                         "    pcmpeqd %%xmm13,%%xmm13\n    pcmpeqd %%xmm14,%%xmm14\n    pcmpeqd %%xmm15,%%xmm15\n"
+                         ::: "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15");
+#endif
+        struct timespec ts = { (time_t)(arg / 1000), (long)(arg % 1000) * 1000000 };
+        while (nanosleep(&ts, &ts) < 0 && errno == EINTR) { }
+        return (LONGLONG)(0x5A5A5A5A00000000ull | arg);
+    }
     if (op == 0) {
         tt_nosuspend_enter();
         struct timespec ts = { (time_t)(arg / 1000), (long)(arg % 1000) * 1000000 };
@@ -2969,6 +3467,7 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set)
     DWORD f = c->ContextFlags;
     CONTEXT mine;
     if (set) memcpy(&mine, c, sizeof mine);   /* (memcpy: the program's may be less aligned) */
+    DWORD err = 0;
     tt_nosuspend_enter();
     susp_ctx_lock(t);
     if (!set) { mine = *t->susp_ctx; if (t->susp_rgn) t->susp_seen = true; }
@@ -2976,16 +3475,21 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set)
         CONTEXT *s = t->susp_ctx;
         extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
         DWORD had = t->susp_dirty ? s->ContextFlags : 0;
+        bool resv = t->susp_pe && !t->susp_pe_pend && !t->susp_pe_resv && t->susp_shown;
+        CONTEXT keep;
+        if (resv) memcpy(&keep, s, sizeof keep);
         tt_context_copy(s, &mine, f);
         /* (bug: a second call with other flags replaced the first one's, whose registers were then not applied) */
         s->ContextFlags = had | f;
-        t->susp_dirty = true;
+        /* applies on the return to the program: a record for it now, or the Set fails (more than PE_RECS pending) */
+        if (resv && pe_changed(s, t->susp_shown) && !pe_reserve(t)) { memcpy(s, &keep, sizeof keep); err = ERROR_NO_SYSTEM_RESOURCES; }
+        else t->susp_dirty = true;
     }
     susp_ctx_unlock(t);
     tt_nosuspend_leave();
     if (!set) { memcpy(c, &mine, sizeof mine); c->ContextFlags = f; }
     if (temp) resume_thread(t);
-    return 0;
+    return err;
 }
 BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set)
 {
@@ -3657,6 +4161,7 @@ static void terminate_thread(tt_thread *t, DWORD code)
             if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* its Winsock calls never return: their fds close with the socket */
             { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }   /* its device waits (xusb.cpp) */
             if (t->dr7) tt_dr_clear(t);   /* its hardware breakpoints (it stays parked: bug, their descriptors stayed; review 157 L7) */
+            susp_ctx_lock(t); pe_thread_gone(t); susp_ctx_unlock(t);   /* SetThreadContexts pending on its stack (parked: never freed) */
         }
     }
     pthread_mutex_unlock(&suspend_lock);

@@ -106,6 +106,7 @@ typedef ULONG_PTR WPARAM; typedef LONG_PTR LPARAM, LRESULT;
 #define ERROR_FILE_EXISTS          80
 #define ERROR_INVALID_PARAMETER    87
 #define ERROR_CALL_NOT_IMPLEMENTED 120
+#define ERROR_NO_SYSTEM_RESOURCES 1450
 #define ERROR_INSUFFICIENT_BUFFER 122
 #define ERROR_MOD_NOT_FOUND       126
 #define ERROR_PROC_NOT_FOUND      127
@@ -370,6 +371,10 @@ typedef struct tt_thread {
     bool susp_seen;                 /* a GetThreadContext returned this suspension's in-region context (it stays the view) */
     uint32_t susp_ctx_busy;         /* lock (spin, then futex): susp_ctx/susp_shown being read or written (the handler and context calls) */
     CONTEXT *susp_shown;            /* the context taken inside the region, as GetThreadContext showed it (16-byte aligned) */
+    bool susp_pe, susp_pe_pend;     /* susp_ctx shows the program's last frame (stopped inside Titania's code; with the Set pending there) */
+    uintptr_t *susp_pe_slot, susp_pe_ra;
+    int susp_pe_rec;                /* susp_pe_pend: the pending record shown (process.cpp pe_recs) */
+    int susp_pe_resv;               /* the record a Set that changes the program's last frame reserved (index + 1; 0: none) */
     bool susp_slow;                 /* a context call waited 250 ms for the real stop of this suspension in vain */
     bool susp_dl;                   /* its last "busy" answer was for a dynamic-linker lock it holds (suspend_wait backs off) */
     CONTEXT *init_ctx;              /* created suspended, not started: the initial context after a SetThreadContext (suspend_lock) */
