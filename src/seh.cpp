@@ -365,6 +365,16 @@ extern "C" void tt_seh_frames_left(uintptr_t sp);
 extern "C" WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *ctx, EXCEPTION_RECORD *rec)
 {
     tt_seh_frames_left((uintptr_t)ctx->Rsp);   /* before a consolidated unwind's catch block runs */
+    {
+        /* The dispatcher contexts of the frames this leaves are gone. A handler may resume from inside an unwind
+         * (the .NET Framework's personality routine runs the catch and restores the context itself, RtlUnwindEx
+         * never returns): bug, their entries stayed, the stack filled up after 64 managed exceptions and later
+         * walks went on into dead contexts ("target frame not found"). */
+        uint8_t *teb = tt_teb();
+        uintptr_t lo = *(uintptr_t *)(teb + TEB_DeallocationStack), hi = *(uintptr_t *)(teb + TEB_StackBase), sp = (uintptr_t)ctx->Rsp;
+        if (lo && hi && sp > lo && sp <= hi)
+            while (ddepth > 0 && (uintptr_t)dstack_ctx(ddepth - 1) >= lo && (uintptr_t)dstack_ctx(ddepth - 1) < sp) ddepth--;
+    }
     if (rec && rec->ExceptionCode == STATUS_UNWIND_CONSOLIDATE_ && rec->NumberParameters >= 1) {
         typedef void *(WINAPI *consolidate_t)(EXCEPTION_RECORD *);
         consolidate_t cb = (consolidate_t)rec->ExceptionInformation[0];

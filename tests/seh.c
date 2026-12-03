@@ -551,6 +551,39 @@ static int collided_unwind(void)
            col_g1, col_f1, col_m1, col_g2, col_f2, col_f2_collided, col_m2, ok ? "ok" : "FAIL");
     return ok;
 }
+
+/* A handler that resumes from inside the unwind it started (RtlRestoreContext from its target unwind call, as the
+ * .NET Framework's personality routine does after running a catch): RtlUnwindEx never returns. Bug: the
+ * dispatcher's saved contexts of the abandoned dispatch stayed, its stack was full after 64 such exceptions and
+ * the next unwind walked into a dead context ("target frame not found", the process ended). */
+void rs_frame(void);
+__asm__(".text\n"
+    ".globl rs_frame\n.def rs_frame; .scl 2; .type 32; .endef\n.seh_proc rs_frame\nrs_frame:\n"
+    "\tsubq $40, %rsp\n\t.seh_stackalloc 40\n\t.seh_endprologue\n\t.seh_handler rs_h, @except, @unwind\n"
+    "\tcall rs_raise\n\tnop\n\taddq $40, %rsp\n\tret\n\t.seh_endproc\n");
+void rs_raise(void) { RaiseException(0xE0000D01, 0, 0, NULL); }
+static CONTEXT rs_resume;
+static volatile int rs_count, rs_targets;
+EXCEPTION_DISPOSITION rs_h(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc)
+{
+    (void)ctx;
+    if (rec->ExceptionCode != 0xE0000D01) return ExceptionContinueSearch;
+    if (!(rec->ExceptionFlags & EXCEPTION_UNWINDING)) RtlUnwindEx(frame, (void *)dc->ControlPc, rec, NULL, dc->ContextRecord, dc->HistoryTable);
+    else if (rec->ExceptionFlags & 0x20 /* EXCEPTION_TARGET_UNWIND */) { rs_targets++; rs_count++; RtlRestoreContext(&rs_resume, NULL); }
+    return ExceptionContinueSearch;
+}
+static int resume_in_unwind(void)
+{
+    RtlCaptureContext(&rs_resume);
+    if (rs_count < 200) {
+        volatile char *pad = __builtin_alloca(64 + (rs_count % 7) * 208);   /* a different stack layout each time */
+        pad[0] = 0;
+        rs_frame();
+    }
+    int ok = rs_count == 200 && rs_targets == 200;
+    printf("resume from inside an unwind: %d times: %s\n", rs_count, ok ? "ok" : "FAIL");
+    return ok;
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -587,6 +620,7 @@ int main(int argc, char **argv) {
     if (!jmp_faults()) ok = 0;
     if (!raise_address()) ok = 0;
     if (!collided_unwind()) ok = 0;
+    if (!resume_in_unwind()) ok = 0;
 #endif
     printf("%s\n", ok ? "SEH OK" : "SEH FAIL");
     return !ok;
