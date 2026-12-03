@@ -22,6 +22,7 @@
  */
 #ifdef __x86_64__
 #include "titania.h"
+#include <sys/mman.h>
 
 namespace {
 
@@ -75,8 +76,28 @@ struct catch_entry {
     bool rethrown, fh4;
 };
 constexpr int MAX_CATCH = 24;
-__thread catch_entry cstack[MAX_CATCH];
+/* the entries live in a block mapped at a thread's first catch, not in static TLS (34 KiB of it, carved
+ * out of every thread stack: build/titania's TLS limit). mmap takes no lock, so the catch path may map it
+ * wherever an exception is dispatched; the key's destructor unmaps it at thread exit. cstack is valid
+ * whenever cdepth > 0. */
+__thread catch_entry *cstack;
 __thread int cdepth;
+pthread_key_t cstack_key;
+__attribute__((constructor)) void cstack_key_init()
+{
+    pthread_key_create(&cstack_key, [](void *p) { munmap(p, MAX_CATCH * sizeof(catch_entry)); cstack = nullptr; });
+}
+/* room for one more entry; false: none (the stack is full, or the block cannot be mapped) */
+bool catch_room()
+{
+    if (cdepth >= MAX_CATCH) return false;
+    if (__builtin_expect(cstack != nullptr, 1)) return true;
+    void *p = mmap(nullptr, MAX_CATCH * sizeof(catch_entry), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return false;
+    cstack = (catch_entry *)p;
+    pthread_setspecific(cstack_key, p);
+    return true;
+}
 __thread int processing_throw;
 __thread EXCEPTION_RECORD *cur_rec;
 __thread CONTEXT *cur_ctx;
@@ -218,7 +239,7 @@ void *WINAPI call_catch_block(EXCEPTION_RECORD *rec)
     int end = fh4 ? (int)rec->ExceptionInformation[9] : (int)(int32_t)(rec->ExceptionInformation[9] & 0xFFFFFFFF);
     retire_dead(frame, start);
     if (tmark.hi && frame >= tmark.hi) tmark = {};                         /* caught at or above the translator's frame: it was left */
-    if (cdepth >= MAX_CATCH) terminate_now();
+    if (!catch_room()) terminate_now();
     catch_entry &e = cstack[cdepth++];
     e.rec = *orig;
     if (ctx) e.ctx = *ctx; else memset(&e.ctx, 0, sizeof e.ctx);
@@ -646,7 +667,7 @@ static CDECL void tt__FindAndUnlinkFrame(frame_info_ *fi)
 }
 static CDECL BOOL tt___CxxRegisterExceptionObject(EXCEPTION_POINTERS *ep, void *frame_info)
 {
-    if (!ep || !ep->ExceptionRecord || !frame_info || cdepth >= MAX_CATCH) return FALSE;
+    if (!ep || !ep->ExceptionRecord || !frame_info || !catch_room()) return FALSE;
     catch_entry &e = cstack[cdepth++];
     memset(&e, 0, sizeof e);
     e.rec = *ep->ExceptionRecord;
