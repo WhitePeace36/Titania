@@ -83,7 +83,13 @@ reconfigures the `ServiceInstall` rows of installed components through the SCM, 
 one, and `StartServices`/`StopServices`/`DeleteServices` run the `ServiceControl` events, waiting up to 30 s where
 `Wait` asks). System-changing actions
 queue operations on a script that runs at `InstallFinalize`, interleaved with deferred custom
-actions (no rollback). Custom actions: DLL (Binary table or installed file, `msi.dll` ordinals
+actions. A failed or cancelled sequence (1603/1602) rolls back (`src/msi_rollback.cpp`): the registry helpers
+and file operations journal the previous state (files saved in `C:\Config.Msi`), replayed newest first together
+with the rollback custom actions the script reached; a nested `RemoveExistingProducts` run hands its journal to
+the upgrade, so a failed major upgrade restores the old product. Not journalled: service deletion/stop, .NET/SxS
+assembly copies, deferred custom actions' own changes (their rollback actions undo those).
+`FindRelatedProducts` runs on first installs only. A missing external cabinet is looked for on a CD-ROM or
+removable drive with the medium's volume label, then asked for (error 1302, retry/cancel). Custom actions: DLL (Binary table or installed file, `msi.dll` ordinals
 resolve), EXE (four source kinds), set property/directory, error; scripts fail clearly. A package
 whose Binary-table DLL custom actions are all of the other architecture (WiX's x86 CAs under the
 64-bit msiexec) is handed to that architecture's msiexec. The standard actions run with WOW64
@@ -96,8 +102,9 @@ verbose log names the installing process's image (`Calling process:`). Products 
 `UpgradeCodes`, component clients) with the package cached in `C:\windows\Installer` under a name of its own
 (never over another product's cached package). Maintenance and removal by product code (`msiexec /x`,
 `MsiConfigureProduct`, repair, patches, `RemoveExistingProducts`) take the cached package when it is the product's (its
-ProductCode or registered PackageCode) and otherwise, as Windows, the registered source (`SourceList`), cached
-again; without either they fail with 1612. Every engine run, failures before a package is open included, is
+ProductCode or registered PackageCode) and otherwise, as Windows, the registered source (`SourceList`:
+`LastUsedSource`, then `SearchOrder`, default `nmu`: `Net` folders (REG_EXPAND_SZ, expanded), `Media` disks by
+volume label, `URL`s downloaded through WinINet or `file:` paths), cached again; without either they fail with 1612. Every engine run, failures before a package is open included, is
 framed in the verbose log as on Windows (`=== Verbose logging started ... Calling process ===`, `MainEngineThread
 is returning N`, `=== Verbose logging stopped ===`); `msiexec /l+` appends, and a log that cannot be created ends
 msiexec with 1622. A host shell sees only the low 8 bits of a program's exit code (1619 shows as 83).

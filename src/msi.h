@@ -310,6 +310,35 @@ struct PatchInfo {
     DWORD uninstallable = 0, state = 1;   /* MSIPATCHSTATE_APPLIED */
 };
 
+/* the rollback journal (src/msi_rollback.cpp): undo steps recorded as an installation changes the system */
+struct Journal {
+    std::vector<std::function<void()>> undo;
+    std::set<std::string> seen;              /* values, keys and files recorded already (their first state counts) */
+    std::vector<std::string> backups;        /* unix paths of saved files (C:\\Config.Msi), deleted at the end */
+    std::string dir;                         /* this journal's backup folder */
+    std::vector<std::string> dirs;           /* backup folders handed over by nested installations */
+    Journal *parent = nullptr;               /* the installation this one runs in (RemoveExistingProducts) */
+};
+extern __thread Journal *journal;            /* the running action's; null: nothing is recorded */
+struct JournalScope {
+    Journal *prev;
+    explicit JournalScope(Journal *j) : prev(journal) { journal = j; }
+    ~JournalScope() { journal = prev; }
+    JournalScope(const JournalScope &) = delete;
+    JournalScope &operator=(const JournalScope &) = delete;
+};
+typedef void *HKEY_;
+void rb_reg_key(HKEY_ root, const ustr &key, DWORD view);                     /* before a key is created */
+void rb_reg_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view); /* before a value is set or deleted */
+void rb_reg_tree(HKEY_ root, const ustr &key, DWORD view);                    /* before a key tree is deleted */
+/* before a file is written or deleted: saved (keep: copied, else moved away; true when it was moved), or noted as new */
+bool rb_file(const ustr &win, bool keep = false);
+void rb_dir_created(const ustr &win);
+void rb_dir_removed(const ustr &win);
+void rb_push(std::function<void()> undo);
+void rb_replay(Journal &j);                  /* undo everything, newest first */
+void rb_commit(Journal &j);                  /* keep everything (or hand it to the parent installation) */
+
 struct Package : Obj {
     Ptr<Database> db;
     std::vector<PatchInfo> patches;          /* in the order applied */
@@ -330,12 +359,15 @@ struct Package : Obj {
     std::map<ustr, ustr> deferred_props;     /* CustomActionData, ProductCode, UserSID while a deferred action runs */
     ustr package_path;                       /* Windows path of the database file */
     std::vector<ustr> folders_created;
-    std::vector<ustr> services_created;      /* by InstallServices: a failed script deletes them */
+    Journal rb;                              /* rollback of this run (DisableRollback: rb_off) */
+    bool rb_off = false;
+    ustr current_action, script_action;      /* the action running / whose script steps run (its ActionStart was sent) */
     std::map<ustr, bool> dir_set;            /* directories whose property was set explicitly (command line, CA, MsiSetTargetPath) */
     int reboot = 0;                          /* 1: at end, 2: now */
     int ui_level = 5;
     pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     Package() : Obj(O_PACKAGE) {}
+    ~Package() override;                     /* a journal no sequence ended is kept (its backups go) */
 
     ustr prop(const ustr &n);
     void set_prop(const ustr &n, const ustr &v);

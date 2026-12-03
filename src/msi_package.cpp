@@ -7,7 +7,8 @@
  * Execution model: actions between InstallInitialize and InstallFinalize that change the system
  * add operations to the installation script, which runs at InstallFinalize (or InstallExecute),
  * in order, interleaved with deferred custom actions (CustomActionData is captured when they are
- * scheduled). There is no rollback: a failing script stops where it failed.
+ * scheduled). A failed or cancelled sequence rolls back what ran (src/msi_rollback.cpp) and the rollback
+ * custom actions the script reached.
  */
 #include "msi.h"
 #include "cab.h"
@@ -51,7 +52,8 @@ static bool make_dirs(const ustr &win)
     if (dir_exists(p)) return true;
     size_t s = p.find_last_of(u'\\');
     if (s != ustr::npos && s > 2) make_dirs(p.substr(0, s));
-    return k32<BOOL (WINAPI *)(const WCHAR *, void *)>("CreateDirectoryW")(wc(p), nullptr) || dir_exists(p);
+    if (k32<BOOL (WINAPI *)(const WCHAR *, void *)>("CreateDirectoryW")(wc(p), nullptr)) { rb_dir_created(p); return true; }
+    return dir_exists(p);
 }
 static ustr full_path(const ustr &p)
 {
@@ -254,13 +256,13 @@ int Package::message(int type, Record *rec)
     return 0;
 }
 
-static void action_message(Package *p, const ustr &action)
+static int action_message(Package *p, const ustr &action)
 {
     Ptr<Record> r(new Record(3));
     r->f[1] = Field::of(action);
     r->f[0] = Field::of(S("Action [Time]: [1]. [2]"));
     p->log("Action start: %s.", u8(action).c_str());
-    p->message(0x08000000 /* INSTALLMESSAGE_ACTIONSTART */, r.get());
+    return p->message(0x08000000 /* INSTALLMESSAGE_ACTIONSTART */, r.get());
 }
 static UINT fail(Package *p, const ustr &msg)
 {
@@ -714,19 +716,28 @@ UINT Package::costing()
 
 /* ------------------------------------------------------------------ the script */
 
+static int action_message(Package *p, const ustr &action);
+/* a script step: when it runs, the action it belongs to starts (ActionStart; IDCANCEL from the UI cancels) */
 static void schedule(Package *p, std::function<UINT()> op)
 {
-    if (p->script_mode) p->script.push_back(op);
-    else op();
+    if (!p->script_mode) { op(); return; }
+    ustr a = p->current_action;
+    p->script.push_back([p, a, op]() -> UINT {
+        if (a != p->script_action) {
+            p->script_action = a;
+            if (action_message(p, a) == 2 /* IDCANCEL */) return E_INSTALL_USEREXIT;
+        }
+        return op();
+    });
 }
-static void undo_services(Package *p);
 static UINT run_script(Package *p)
 {
     std::vector<std::function<UINT()>> s;
     s.swap(p->script);
+    p->script_action.clear();
     for (auto &op : s) {
         UINT r = op();
-        if (r) { undo_services(p); return r; }
+        if (r) return r;   /* the sequence rolls back */
     }
     return ERROR_SUCCESS;
 }
@@ -734,14 +745,14 @@ static UINT run_script(Package *p)
 /* ------------------------------------------------------------------ files */
 
 /* where the media of a sequence number is */
-struct MediaRow { int disk = 0, last = 0; ustr cabinet; };
+struct MediaRow { int disk = 0, last = 0; ustr cabinet, label, prompt; };
 static std::vector<MediaRow> load_media(Package *p)
 {
     std::vector<MediaRow> m;
     if (!has_table(p, "Media")) return m;
     std::vector<Ptr<Record>> rows;
-    query(p, "SELECT `DiskId`, `LastSequence`, `Cabinet` FROM `Media` ORDER BY `DiskId`", rows);
-    for (auto &r : rows) m.push_back({ r->integer(1), r->integer(2), r->str(3) });
+    query(p, "SELECT `DiskId`, `LastSequence`, `Cabinet`, `VolumeLabel`, `DiskPrompt` FROM `Media` ORDER BY `DiskId`", rows);
+    for (auto &r : rows) m.push_back({ r->integer(1), r->integer(2), r->str(3), r->str(4), r->str(5) });
     std::sort(m.begin(), m.end(), [](const MediaRow &a, const MediaRow &b) { return a.last < b.last; });
     return m;
 }
@@ -780,7 +791,33 @@ static bool write_whole(const std::string &path, const uint8_t *d, size_t n)
 }
 
 namespace {
-struct InstallJob { int media = -1; ustr cabinet; std::vector<size_t> files; };
+struct InstallJob { int media = -1; ustr cabinet, label, prompt; std::vector<size_t> files; };
+}
+
+/* a medium's external cabinet: in the source folder, else on a CD-ROM or removable drive with the medium's
+ * volume label (a disk of a multi-disk set), at the source folder's path on it or at its root */
+static int open_external_cab(Package *p, const ustr &srcdir, const InstallJob &job, ustr &path)
+{
+    path = srcdir + job.cabinet;
+    std::string u = unix_path(path);
+    int fd = u.empty() ? -1 : open(u.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd >= 0 || job.label.empty()) return fd;
+    ustr rel = srcdir.size() > 3 && srcdir[1] == u':' ? srcdir.substr(3) : ustr();
+    DWORD drives = k32<DWORD (WINAPI *)(void)>("GetLogicalDrives")();
+    for (int i = 0; i < 26 && fd < 0; i++) {
+        if (!(drives & (1u << i))) continue;
+        ustr root = ustr(1, (char16_t)(u'A' + i)) + u":\\";
+        UINT type = k32<UINT (WINAPI *)(const WCHAR *)>("GetDriveTypeW")(wc(root));
+        if (type != 2 /* DRIVE_REMOVABLE */ && type != 5 /* DRIVE_CDROM */) continue;
+        WCHAR label[64] = { 0 };
+        if (!k32<BOOL (WINAPI *)(const WCHAR *, WCHAR *, DWORD, DWORD *, DWORD *, DWORD *, WCHAR *, DWORD)>("GetVolumeInformationW")(wc(root), label, 64, nullptr, nullptr, nullptr, nullptr, 0)) continue;
+        if (upper(wz(label)) != upper(job.label)) continue;
+        for (const ustr &c : { root + rel + job.cabinet, root + job.cabinet }) {
+            u = unix_path(c);
+            if (!u.empty() && (fd = open(u.c_str(), O_RDONLY | O_CLOEXEC)) >= 0) { path = c; p->log("Cabinet %s: on disk %s", u8(job.cabinet).c_str(), u8(wz(label)).c_str()); break; }
+        }
+    }
+    return fd;
 }
 
 /* extract/copy the files of one medium */
@@ -806,6 +843,7 @@ static UINT install_medium(Package *p, const InstallJob &job)
         ustr src = (it != p->comps.end() ? p->source_path(it->second.dir) : srcdir) + f.name;
         if (!file_exists(src)) return fail(p, u"The installation source for this product is not available: " + src);
         make_dirs(f.target.substr(0, f.target.find_last_of(u'\\')));
+        rb_file(f.target);
         if (!k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(src), wc(f.target), FALSE))
             return fail(p, u"Could not write the file " + f.target);
         p->log("File: %s installed from %s", u8(f.target).c_str(), u8(src).c_str());
@@ -820,10 +858,22 @@ static UINT install_medium(Package *p, const InstallJob &job)
         if (!p->db->stream_reader(job.cabinet.substr(1), rd, size)) return fail(p, u"The cabinet " + job.cabinet.substr(1) + u" is missing from the package");
         cab.read = rd;
     } else {
-        ustr path = srcdir + job.cabinet;
-        std::string u = unix_path(path);
-        fd = u.empty() ? -1 : open(u.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd < 0) return fail(p, u"The cabinet file " + path + u" required for this installation is missing");
+        ustr path;
+        for (;;) {
+            if ((fd = open_external_cab(p, srcdir, job, path)) >= 0) break;
+            /* the disk is not there: Windows asks for it (error 1302, retry/cancel); without an answer the
+             * installation fails (1311) */
+            ustr prompt = job.prompt, tmpl = p->prop(u"DiskPrompt");
+            if (!tmpl.empty()) { Record t(1); t.f[0] = Field::of(tmpl); t.f[1] = Field::of(job.prompt); prompt = format_record(p, t); }
+            Ptr<Record> r(new Record(2));
+            r->f[0] = Field::of(S("Please insert the disk: [2]"));
+            r->f[1] = Field::of(1302);
+            r->f[2] = Field::of(prompt);
+            int answer = p->message(0x01000000 /* INSTALLMESSAGE_ERROR */ | 5 /* MB_RETRYCANCEL */ | 0x30 /* MB_ICONWARNING */, r.get());
+            if (answer == 4 /* IDRETRY */) continue;
+            if (answer == 2 /* IDCANCEL */) return E_INSTALL_USEREXIT;
+            return fail(p, u"Error 1311. Source file not found: " + srcdir + job.cabinet + u". Verify that the file exists and that you can access it.");
+        }
         tt_cab_from_fd(cab, fd);
     }
     struct Closer { int fd; ~Closer() { if (fd >= 0) close(fd); } } closer{ fd };
@@ -858,6 +908,7 @@ static UINT install_medium(Package *p, const InstallJob &job)
             const File &f = p->files[fi];
             make_dirs(f.target.substr(0, f.target.find_last_of(u'\\')));
             std::string u = unix_path(f.target);
+            rb_file(f.target);
             if (u.empty() || !write_whole(u, buf.data(), buf.size())) { p->log("cannot write %s: %s", u.c_str(), strerror(errno)); return false; }
             p->log("File: %s installed (%zu bytes)", u8(f.target).c_str(), buf.size());
         }
@@ -881,7 +932,7 @@ static UINT act_install_files(Package *p)
         for (size_t k = 0; k < media.size(); k++) if (f.seq <= media[k].last) { m = (int)k; break; }
         InstallJob &j = jobs[m];
         j.media = m;
-        if (m >= 0) j.cabinet = media[m].cabinet;
+        if (m >= 0) { j.cabinet = media[m].cabinet; j.label = media[m].label; j.prompt = media[m].prompt; }
         j.files.push_back(i);
     }
     for (auto &kv : jobs) {
@@ -909,6 +960,7 @@ static void remove_empty_dirs(Package *p, ustr dir)
         if (dir.size() <= 3 || protected_dir(p, dir)) return;
         std::string u = unix_path(dir);
         if (u.empty() || rmdir(u.c_str())) return;
+        rb_dir_removed(dir);
         p->log("Folder: %s removed", u8(dir).c_str());
         size_t s = dir.find_last_of(u'\\');
         if (s == ustr::npos) return;
@@ -929,7 +981,7 @@ static void delete_file(Package *p, const ustr &path)
 {
     std::string u = unix_path(path);
     if (u.empty()) return;
-    if (!unlink(u.c_str())) p->log("File: %s removed", u8(path).c_str());
+    if (rb_file(path) || !unlink(u.c_str())) p->log("File: %s removed", u8(path).c_str());
 }
 
 static UINT act_remove_files(Package *p)
@@ -1003,6 +1055,7 @@ static UINT act_duplicate_files(Package *p, bool remove)
         if (remove) schedule(p, [p, to]() { delete_file(p, to); return (UINT)ERROR_SUCCESS; });
         else schedule(p, [p, src, to, dest]() {
             make_dirs(dest);
+            rb_file(to);
             k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(src), wc(to), FALSE);
             return (UINT)ERROR_SUCCESS;
         });
@@ -1285,6 +1338,7 @@ ustr multi_sz(const ustr &v)
     r += u'\0';
     return r;
 }
+UINT control_service(Package *p, const ustr &name, int what, const ustr &args, bool wait);
 UINT install_service(Package *p, const ustr &name, const ustr &display, DWORD type, DWORD start, DWORD errctl, const ustr &group, const ustr &deps,
                      const ustr &user, const ustr &password, const ustr &cmd, const ustr &desc)
 {
@@ -1299,7 +1353,10 @@ UINT install_service(Package *p, const ustr &name, const ustr &display, DWORD ty
                 *pw = password.empty() ? nullptr : wc(password), *dn = display.empty() ? nullptr : wc(display);
     HANDLE svc = adv<create_t>("CreateServiceW")(scm, wc(name), dn, 0xF01FF /* SERVICE_ALL_ACCESS */, type, start, errctl, wc(cmd), g, nullptr, d, u, pw);
     DWORD err = svc ? 0 : last_error();
-    if (svc) p->services_created.push_back(name);   /* a failed install deletes it again (undo_services) */
+    if (svc) {   /* a failed install deletes it again */
+        Ptr<Package> pp = ref(p);
+        rb_push([pp, name]() { control_service(pp.get(), name, 2, ustr(), true); control_service(pp.get(), name, 8, ustr(), false); });
+    }
     if (!svc && err == ERROR_SERVICE_EXISTS_) {
         svc = adv<HANDLE (WINAPI *)(HANDLE, const WCHAR *, DWORD)>("OpenServiceW")(scm, wc(name), 0xF01FF);
         if (svc && !adv<change_t>("ChangeServiceConfigW")(svc, type, start, errctl, wc(cmd), g, nullptr, d, u, pw, dn)) err = last_error();
@@ -1372,17 +1429,6 @@ UINT control_service(Package *p, const ustr &name, int what, const ustr &args, b
     svc_close(scm);
     return r;
 }
-}
-
-/* a failed install takes away the services it created (the rest stays: no rollback, see the top of the file) */
-static void undo_services(Package *p)
-{
-    std::vector<ustr> v;
-    v.swap(p->services_created);
-    for (auto it = v.rbegin(); it != v.rend(); ++it) {
-        control_service(p, *it, 2, ustr(), true);
-        control_service(p, *it, 8, ustr(), false);
-    }
 }
 static UINT act_install_services(Package *p)
 {
@@ -1612,6 +1658,7 @@ static UINT act_ini(Package *p, bool remove)
         ustr file = dir + long_name(r->str(1)), sec = p->format(r->str(3)), key = p->format(r->str(4)), val = p->format(r->str(5));
         bool del = remove;
         schedule(p, [file, sec, key, val, del]() {
+            rb_file(file, true);
             api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *)>("kernel32", "WritePrivateProfileStringW")(wc(sec), wc(key), del ? nullptr : wc(val), wc(file));
             return (UINT)ERROR_SUCCESS;
         });
@@ -1689,6 +1736,7 @@ static ustr extract_icon(Package *p, const ustr &icon)
     if (!b) return ustr();
     make_dirs(dir);
     std::string u = unix_path(path);
+    rb_file(path);
     if (u.empty() || !write_whole(u, b->data.data(), b->data.size())) return ustr();
     return path;
 }
@@ -1706,7 +1754,7 @@ static UINT act_shortcuts(Package *p, bool remove)
         ustr lnk = dir + long_name(r->str(3)) + u".lnk";
         if (remove) {
             if (really_remove(p, c->second)) schedule(p, [p, lnk, dir]() {
-                k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(wc(lnk));
+                if (!rb_file(lnk)) k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(wc(lnk));
                 remove_empty_dirs(p, dir);
                 return (UINT)ERROR_SUCCESS;
             });
@@ -1728,6 +1776,7 @@ static UINT act_shortcuts(Package *p, bool remove)
         schedule(p, [pp, lnk, dir, target, args, desc, wk, icon, idx, show, hot]() {
             make_dirs(dir);
             ustr ic = extract_icon(pp, icon);
+            rb_file(lnk);
             if (!save_shortcut(lnk, target, args, desc, wk, ic, idx == NULLINT ? 0 : idx, show == NULLINT ? 0 : show, hot == NULLINT ? 0 : (WORD)hot))
                 pp->log("Shortcut: could not save %s", u8(lnk).c_str());
             else pp->log("Shortcut: %s -> %s", u8(lnk).c_str(), u8(target).c_str());
@@ -1906,6 +1955,9 @@ static uint32_t version_dword(const ustr &v)
 static UINT act_find_related(Package *p)
 {
     if (!has_table(p, "Upgrade")) return ERROR_SUCCESS;
+    /* only on the first installation, as on Windows (bug: removing a newer product removed the older one it had
+     * failed to upgrade as well, through RemoveExistingProducts, leaving the files of their shared components) */
+    if (!p->prop(u"Installed").empty()) { p->log("FindRelatedProducts: skipped in maintenance mode"); return ERROR_SUCCESS; }
     std::vector<Ptr<Record>> rows;
     query(p, "SELECT `UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`, `ActionProperty` FROM `Upgrade`", rows);
     ustr self = product_code(p);
@@ -2176,7 +2228,6 @@ static UINT custom_action(Package *p, const ustr &action, bool &handled)
     ustr source = rows[0]->str(2), target = rows[0]->str(3);
     if (type & 0x400) {   /* in-script: deferred, rollback (0x100) or commit (0x200) */
         if (p->in_deferred) return run_custom(p, action, type, source, target);
-        if (type & 0x100) { p->log("Custom action %s: rollback action, not run", u8(action).c_str()); return ERROR_SUCCESS; }
         std::map<ustr, ustr> dp;
         dp[u"CustomActionData"] = p->prop(action);
         int base = type & 0x3F;
@@ -2192,11 +2243,25 @@ static UINT custom_action(Package *p, const ustr &action, bool &handled)
         auto op = [p, action, type, src, tgt, dp, resolved]() -> UINT {
             p->deferred_props = dp;
             p->in_deferred = true;
-            action_message(p, action);
-            UINT r = run_custom(p, action, type, src, tgt, resolved);
+            bool cancel = action_message(p, action) == 2 /* IDCANCEL */ && !p->rollback_mode;   /* a rollback runs to its end */
+            UINT r = cancel ? E_INSTALL_USEREXIT : run_custom(p, action, type, src, tgt, resolved);
             p->in_deferred = false;
             return r == E_FUNCTION_NOT_CALLED || r == ERROR_NO_MORE_ITEMS ? (UINT)ERROR_SUCCESS : r;
         };
+        if (type & 0x100) {
+            /* rollback (msidbCustomActionTypeRollback): runs only when the installation is undone, and only when
+             * the script got this far; its result is ignored */
+            Ptr<Package> pp = ref(p);
+            auto rec = [pp, op]() {
+                Package *q = pp.get();
+                q->rollback_mode = true;
+                q->log("Rollback custom action: result %u", op());
+                q->rollback_mode = false;
+            };
+            if (p->script_mode) p->script.push_back([p, rec]() { if (!p->rb_off) rb_push(rec); return (UINT)ERROR_SUCCESS; });
+            else if (!p->rb_off) rb_push(rec);
+            return ERROR_SUCCESS;
+        }
         if (type & 0x200) p->commit_script.push_back(op);
         else if (p->script_mode) p->script.push_back(op);
         else return op();
@@ -2263,7 +2328,20 @@ UINT Package::do_action(const ustr &a)
         "LaunchConditions_", "MsiProcessDrivers", "MsiRemoveDrivers", "ScheduleReboot_", "Rollback", "RollbackCleanup", "ForceReboot_", "SelfRegModules_",
         "RemoveDuplicateFiles_", "InstallExecuteAgain_", "SxsInstallCA", nullptr };
     ustr pc;
-    action_message(this, a);
+    JournalScope journal_(rb_off ? nullptr : &rb);
+    if (a == u"Rollback") {   /* the sequence failed or was cancelled: undo what it did, newest first */
+        script.clear();
+        commit_script.clear();
+        if (rb.undo.empty()) return ERROR_SUCCESS;
+        log("Rollback: undoing %zu changes", rb.undo.size());
+        rb_replay(rb);
+        return ERROR_SUCCESS;
+    }
+    if (a == u"DisableRollback") rb_off = true;
+    ustr prev_action = current_action;
+    current_action = a;
+    struct Restore { ustr &v, old; ~Restore() { v = old; } } restore_{ current_action, prev_action };
+    if (action_message(this, a) == 2 /* IDCANCEL */) return E_INSTALL_USEREXIT;
     if (a == u"AppSearch") return act_app_search(this);
     if (a == u"LaunchConditions") return act_launch_conditions(this);
     if (a == u"FindRelatedProducts") return act_find_related(this);
@@ -2274,9 +2352,15 @@ UINT Package::do_action(const ustr &a)
         UINT r = run_script(this);
         script_mode = false;
         if (r) return r;
+        rb_commit(rb);   /* the installation stands: commit actions run, rollback is over */
         std::vector<std::function<UINT()>> c;
         c.swap(commit_script);
-        for (auto &op : c) op();
+        {
+            JournalScope none(nullptr);
+            commit_mode = true;
+            for (auto &op : c) op();
+            commit_mode = false;
+        }
         return ERROR_SUCCESS;
     }
     if (!costed && (a == u"InstallFiles" || a == u"RemoveFiles" || a == u"WriteRegistryValues" || a == u"ProcessComponents")) costing();
@@ -2338,7 +2422,13 @@ UINT Package::sequence(const ustr &table)
         if (e == ERROR_NO_MORE_ITEMS) break;   /* stop, successfully */
         if (e) { result = e; break; }
     }
-    if (result) undo_services(this);   /* failed or cancelled outside a script step too (an immediate action after InstallExecute) */
+    if (result) {
+        /* failed or cancelled: what ran is undone (also after an immediate action that failed after InstallExecute).
+         * The run's result is 1602 for a cancel, else 1603 (bug: an action's own error, such as 1612 from
+         * RemoveExistingProducts, was the result) */
+        do_action(u"Rollback");
+        if (result != E_INSTALL_USEREXIT && result != E_INSTALL_SUSPEND) result = E_INSTALL_FAILURE;
+    } else rb_commit(rb);
     /* terminal actions: -1 success, -2 user exit, -3 failure */
     int term = result == ERROR_SUCCESS ? -1 : result == E_INSTALL_USEREXIT ? -2 : -3;
     std::vector<Ptr<Record>> fin;
@@ -2555,6 +2645,7 @@ static UINT install_package_run(const ustr &path, const ustr &cmdline)
     Ptr<Package> p;
     r = package_create(db.get(), full, cmdline, p);
     if (r) { log_error(r, full); return r; }
+    p->rb.parent = journal;   /* RemoveExistingProducts: the outer installation undoes this one too */
     ustr pc = p->prop(u"ProductCode");
     p->log("Installing %s (%s), command line: %s", u8(full).c_str(), u8(pc).c_str(), u8(cmdline).c_str());
     /* the same product from a different package needs REINSTALL (or a removal) */

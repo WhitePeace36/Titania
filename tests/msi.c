@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <winsock2.h>
 #include <windows.h>
 #include <msi.h>
 #include <msiquery.h>
@@ -667,7 +668,7 @@ static const char *const sequence[][3] = {
     { "RemoveShortcuts", "", "3200" }, { "RemoveFiles", "", "3500" }, { "InstallFiles", "", "4000" }, { "CreateShortcuts", "", "4500" },
     { "WriteRegistryValues", "", "5000" }, { "SetMarkerData", "", "5500" }, { "WriteMarker", "NOT REMOVE", "5600" }, { "ProbeCA", "PROBECA", "5700" },
     { "RegisterUser", "", "6000" }, { "RegisterProduct", "", "6100" }, { "PublishFeatures", "", "6300" },
-    { "PublishProduct", "", "6400" }, { "InstallFinalize", "", "6600" }, { NULL } };
+    { "PublishProduct", "", "6400" }, { "RollbackMarker", "", "1550" }, { "FailLate", "FAILLATE", "6500" }, { "InstallFinalize", "", "6600" }, { NULL } };
 
 /* the test application package; v2 is a major upgrade with other text and no external cabinet */
 static void write_package(const char *p, int v2)
@@ -717,7 +718,7 @@ static void write_package(const char *p, int v2)
         sql(db, "INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Sequence`) VALUES ('f_small', 'CSub', 'small.txt', 33, 5)");
         sql(db, "INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Sequence`) VALUES ('f_ext', 'CMain', 'ext.txt', 33, 6)");
         sql(db, "INSERT INTO `Media` (`DiskId`, `LastSequence`, `Cabinet`) VALUES (1, 5, '#msi_mszip.cab')");
-        sql(db, "INSERT INTO `Media` (`DiskId`, `LastSequence`, `Cabinet`) VALUES (2, 6, 'msi_store.cab')");
+        sql(db, "INSERT INTO `Media` (`DiskId`, `LastSequence`, `Cabinet`, `VolumeLabel`, `DiskPrompt`) VALUES (2, 6, 'msi_store.cab', 'TTDISK2', 'Titania disk 2')");
         snprintf(cab, MAX_PATH, "%s\\msi_mszip.cab", dir);
         CHECKR(stream_insert(db, "msi_mszip.cab", cab), 0);
     } else {
@@ -741,6 +742,9 @@ static void write_package(const char *p, int v2)
     sql(db, "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('WriteMarker', 1074, 'SELFEXE', 'camarker \"[TempFolder]msimarker.txt\"')");
     /* test_wow64_install: an EXE custom action whose path is a property (50), its result ignored (0x40) */
     sql(db, "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('ProbeCA', 114, 'PROBEEXE', 'camarker \"[PROBEOUT]\"')");
+    /* test_rollback: a deferred EXE action that fails (FAILLATE) after everything else, and a rollback action (0x100) */
+    sql(db, "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('FailLate', 1074, 'SELFEXE', 'cafail')");
+    sql(db, "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('RollbackMarker', 1330, 'SELFEXE', 'camarker \"[TempFolder]msirollback.txt\"')");
     for (int i = 0; sequence[i][0]; i++)
         sqlf(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('%s', '%s', %s)", sequence[i][0], sequence[i][1], sequence[i][2]);
     sql(db, "INSERT INTO `LaunchCondition` (`Condition`, `Description`) VALUES ('VersionNT >= 501', 'Windows XP or newer')");
@@ -1726,7 +1730,7 @@ static void test_upgrade_missing_package(const char *pkg, const char *pkg2)
         UINT r = MsiInstallProductA(ignore ? ign : pkg2, NULL);
         CHECK(MoveFileA(away, pkg));
         if (!ignore) {
-            CHECK(r != ERROR_SUCCESS);
+            CHECKR(r, ERROR_INSTALL_FAILURE);   /* review 122 F7: the action's own 1612 was the result */
             CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_DEFAULT);
             CHECK(MsiQueryProductStateA(PRODUCT2) == INSTALLSTATE_UNKNOWN);
         } else {
@@ -1735,8 +1739,262 @@ static void test_upgrade_missing_package(const char *pkg, const char *pkg2)
         }
         cleanup_product(PRODUCT2); cleanup_product(PRODUCT);
         CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_UNKNOWN);
+        /* nothing of either product stays (a leftover folder failed test_install's first checks in the next run) */
+        CHECK(!exists("C:\\Program Files (x86)\\Titania MSI Test"));
     }
     DeleteFileA(ign);
+}
+/* ------------------------------------------------------------------ rollback */
+
+#define INSTDIR "C:\\Program Files (x86)\\Titania MSI Test"
+static void squash(const char *code, char *sq)
+{
+    static const int order[32] = { 8, 7, 6, 5, 4, 3, 2, 1, 13, 12, 11, 10, 18, 17, 16, 15, 21, 20, 23, 22, 26, 25, 28, 27, 30, 29, 32, 31, 34, 33, 36, 35 };
+    for (int i = 0; i < 32; i++) sq[i] = code[order[i]];
+    sq[32] = 0;
+}
+static BOOL component_registered(const char *product, const char *comp)
+{
+    char buf[MAX_PATH];
+    DWORD n = sizeof buf;
+    INSTALLSTATE st = MsiGetComponentPathA(product, comp, buf, &n);
+    return st != INSTALLSTATE_UNKNOWN && st != INSTALLSTATE_ABSENT;
+}
+/* nothing of a failed first install of PRODUCT is left */
+static void check_nothing_installed(int line)
+{
+    char buf[256], menu[MAX_PATH];
+    int f0 = fails;
+    SHGetFolderPathA(NULL, 0x17 /* CSIDL_COMMON_PROGRAMS */, NULL, 0, menu);
+    strcat(menu, "\\Titania MSI Test");
+    CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_UNKNOWN);
+    CHECK(!exists(INSTDIR));
+    CHECK(!exists(menu));
+    CHECK(!reg_str32(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "Version", buf, sizeof buf));
+    CHECK(!reg_str64(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "Bits", buf, sizeof buf));
+    CHECK(!reg_str64(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" PRODUCT, "DisplayName", buf, sizeof buf));
+    CHECK(!component_registered(PRODUCT, COMP_MAIN));
+    CHECK(!exists("C:\\Config.Msi"));
+    if (fails != f0) printf("  (checked from line %d)\n", line);
+}
+static int cancel_seen, cancel_at;
+static const char *cancel_action;
+static INT CALLBACK cancel_handler(LPVOID ctx, UINT type, LPCSTR msg)
+{
+    if ((type & 0xFF000000) == INSTALLMESSAGE_ACTIONSTART && msg && strstr(msg, cancel_action) && ++cancel_seen == cancel_at) return IDCANCEL;
+    return 0;
+}
+
+/* a failed or cancelled installation undoes what it did, as Windows' rollback script: files, folders, registry
+ * rows, component and product registrations, shortcuts, the cached package; rollback custom actions run, and only
+ * then (bug: no rollback, a failing last action left everything installed but unregistered) */
+static void test_rollback(const char *pkg, const char *pkg2)
+{
+    char marker[MAX_PATH], f[MAX_PATH], local[MAX_PATH], buf[64];
+    DWORD n;
+    GetTempPathA(MAX_PATH, marker);
+    strcat(marker, "msirollback.txt");
+    cleanup_product(PRODUCT); cleanup_product(PRODUCT2);
+    DeleteFileA(marker);
+
+    /* a fresh install whose last action fails: 1603, nothing stays, the rollback action ran */
+    CHECKR(MsiInstallProductA(pkg, "FAILLATE=1"), ERROR_INSTALL_FAILURE);
+    check_nothing_installed(__LINE__);
+    CHECK(exists(marker));
+    DeleteFileA(marker);
+
+    /* cancelled from the UI while the script runs (its second CreateShortcuts start): 1602, nothing stays */
+    cancel_seen = 0; cancel_at = 2; cancel_action = "CreateShortcuts.";
+    MsiSetExternalUIA(cancel_handler, INSTALLLOGMODE_ACTIONSTART, NULL);
+    CHECKR(MsiInstallProductA(pkg, NULL), ERROR_INSTALL_USEREXIT);
+    MsiSetExternalUIA(NULL, 0, NULL);
+    CHECK(cancel_seen == 2);
+    check_nothing_installed(__LINE__);
+    CHECK(exists(marker));
+    DeleteFileA(marker);
+
+    /* a successful install runs no rollback action */
+    CHECKR(MsiInstallProductA(pkg, NULL), 0);
+    CHECK(!exists(marker));
+    CHECK(!exists("C:\\Config.Msi"));
+    n = sizeof local; CHECKR(MsiGetProductInfoA(PRODUCT, INSTALLPROPERTY_LOCALPACKAGE, local, &n), 0);
+    snprintf(f, sizeof f, "%s\\readme.txt", INSTDIR);
+    long size = file_size(f);
+    CHECK(size == 23);
+
+    /* a failed repair over every file (REINSTALLMODE a) and a failed removal leave the product as it was */
+    CHECKR(MsiInstallProductA(pkg, "REINSTALL=ALL REINSTALLMODE=amus FAILLATE=1"), ERROR_INSTALL_FAILURE);
+    CHECK(file_size(f) == size);
+    CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_DEFAULT);
+    CHECKR(MsiInstallProductA(pkg, "REMOVE=ALL FAILLATE=1"), ERROR_INSTALL_FAILURE);
+    CHECK(file_size(f) == size);
+    snprintf(buf, sizeof buf, "%s\\sub\\small.txt", INSTDIR);
+    CHECK(exists(buf));
+    CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_DEFAULT);
+    CHECK(component_registered(PRODUCT, COMP_MAIN));
+    CHECK(reg_str32(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", "Version", buf, sizeof buf) && !strcmp(buf, "1.0.0"));
+    CHECK(reg_str64(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" PRODUCT, "DisplayName", buf, sizeof buf));
+    CHECK(exists(local));   /* the cached package the removal deleted is back */
+    CHECK(!exists("C:\\Config.Msi"));
+    DeleteFileA(marker);
+
+    /* a major upgrade that fails after RemoveExistingProducts removed the old product: the old product is back */
+    CHECKR(MsiInstallProductA(pkg2, "FAILLATE=1"), ERROR_INSTALL_FAILURE);
+    CHECK(MsiQueryProductStateA(PRODUCT2) == INSTALLSTATE_UNKNOWN);
+    CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_DEFAULT);
+    CHECK(file_size(f) == size);
+    snprintf(buf, sizeof buf, "%s\\big.dat", INSTDIR);
+    CHECK(exists(buf));
+    CHECK(component_registered(PRODUCT, COMP_MAIN));
+    CHECK(exists(local));
+    CHECK(!exists("C:\\Config.Msi"));
+    CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
+    check_nothing_installed(__LINE__);
+    DeleteFileA(marker);
+}
+
+/* ------------------------------------------------------------------ media and sources */
+
+static char disk_cab[MAX_PATH], disk_away[MAX_PATH];
+static int disk_prompts, disk_answer;
+static INT CALLBACK disk_handler(LPVOID ctx, UINT type, LPCSTR msg)
+{
+    if ((type & 0xFF000000) == INSTALLMESSAGE_ERROR && msg && strstr(msg, "Please insert the disk: Titania disk 2")) {
+        disk_prompts++;
+        CHECK((type & 0xF) == MB_RETRYCANCEL);
+        if (disk_answer == IDRETRY) CHECK(MoveFileA(disk_away, disk_cab));
+        return disk_answer;
+    }
+    return 0;
+}
+/* an external cabinet that is not in the source folder (a disk of a multi-disk set): Windows asks for the disk
+ * (error 1302, retry/cancel); retry looks again, cancel ends with 1602, no answer with 1603 (bug: failed at once) */
+static void test_disk_prompt(const char *pkg)
+{
+    path(disk_cab, "msi_store.cab"); path(disk_away, "msi_store.away");
+    CHECK(MoveFileA(disk_cab, disk_away));
+    CHECKR(MsiInstallProductA(pkg, NULL), ERROR_INSTALL_FAILURE);   /* silent, no handler */
+    check_nothing_installed(__LINE__);
+    disk_prompts = 0; disk_answer = IDCANCEL;
+    MsiSetExternalUIA(disk_handler, INSTALLLOGMODE_ERROR, NULL);
+    CHECKR(MsiInstallProductA(pkg, NULL), ERROR_INSTALL_USEREXIT);
+    CHECK(disk_prompts == 1);
+    check_nothing_installed(__LINE__);
+    disk_prompts = 0; disk_answer = IDRETRY;
+    CHECKR(MsiInstallProductA(pkg, NULL), 0);
+    MsiSetExternalUIA(NULL, 0, NULL);
+    CHECK(disk_prompts == 1);
+    char f[MAX_PATH];
+    snprintf(f, sizeof f, "%s\\ext.txt", INSTDIR);
+    CHECK(file_size(f) == 33);
+    if (!exists(disk_cab)) MoveFileA(disk_away, disk_cab);
+    cleanup_product(PRODUCT);
+}
+
+static SOCKET http_listen;
+static char http_file[MAX_PATH], http_path[128];
+static DWORD WINAPI http_server(void *arg)
+{
+    SOCKET c = accept(http_listen, NULL, NULL);
+    if (c == INVALID_SOCKET) return 1;
+    char req[2048];
+    int got = 0, r;
+    while (got < (int)sizeof req - 1 && (r = recv(c, req + got, sizeof req - 1 - got, 0)) > 0) { got += r; req[got] = 0; if (strstr(req, "\r\n\r\n")) break; }
+    req[got] = 0;
+    sscanf(req, "GET %127s", http_path);
+    DWORD n = 0;
+    BYTE *b = load(http_file, &n);
+    char hdr[128];
+    snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n", (unsigned long)n);
+    send(c, hdr, (int)strlen(hdr), 0);
+    for (DWORD o = 0; o < n;) { int w = send(c, (const char *)b + o, n - o > 65536 ? 65536 : (int)(n - o), 0); if (w <= 0) break; o += w; }
+    free(b);
+    shutdown(c, SD_SEND);
+    closesocket(c);
+    return 0;
+}
+/* the source list without the network folder the install came from: LastUsedSource and Net gone, the cached
+ * package deleted */
+static void sources_reset(char *sl)
+{
+    char sq[33], local[MAX_PATH];
+    DWORD n = sizeof local;
+    CHECKR(MsiGetProductInfoA(PRODUCT, INSTALLPROPERTY_LOCALPACKAGE, local, &n), 0);
+    CHECK(DeleteFileA(local));
+    squash(PRODUCT, sq);
+    snprintf(sl, MAX_PATH, "Software\\Classes\\Installer\\Products\\%s\\SourceList", sq);
+    HKEY k;
+    CHECKR(RegOpenKeyExA(HKEY_LOCAL_MACHINE, sl, 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &k), 0);
+    CHECKR(RegDeleteValueA(k, "LastUsedSource"), 0);
+    CHECKR(RegDeleteTreeA(k, "Net"), 0);
+    RegCloseKey(k);
+}
+static void set_source(const char *sl, const char *kind, DWORD type, const char *v)
+{
+    char key[MAX_PATH];
+    HKEY k;
+    snprintf(key, sizeof key, "%s\\%s", sl, kind);
+    CHECKR(RegCreateKeyExA(HKEY_LOCAL_MACHINE, key, 0, NULL, 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, NULL, &k, NULL), 0);
+    CHECKR(RegSetValueExA(k, "1", 0, type, (const BYTE *)v, (DWORD)strlen(v) + 1), 0);
+    RegCloseKey(k);
+}
+/* review 122 F7: maintenance finds the package through every kind of registered source: Net entries are
+ * REG_EXPAND_SZ (written so, expanded when read), URL sources are downloaded (file: URLs are paths), an
+ * unreachable source is ERROR_INSTALL_SOURCE_ABSENT */
+static void test_sources(const char *pkg)
+{
+    char sl[MAX_PATH], sq[33], key[MAX_PATH], v[MAX_PATH * 2];
+    DWORD type = 0, n;
+    HKEY k;
+    cleanup_product(PRODUCT);
+    /* Net\1 as Windows writes it */
+    CHECKR(MsiInstallProductA(pkg, NULL), 0);
+    squash(PRODUCT, sq);
+    snprintf(key, sizeof key, "Software\\Classes\\Installer\\Products\\%s\\SourceList\\Net", sq);
+    CHECKR(RegOpenKeyExA(HKEY_LOCAL_MACHINE, key, 0, KEY_READ | KEY_WOW64_64KEY, &k), 0);
+    n = sizeof v; CHECKR(RegQueryValueExA(k, "1", NULL, &type, (BYTE *)v, &n), 0);
+    RegCloseKey(k);
+    CHECK(type == REG_EXPAND_SZ);
+    /* a Net entry with an environment variable */
+    sources_reset(sl);
+    SetEnvironmentVariableA("TTMSISRC", testdir);
+    set_source(sl, "Net", REG_EXPAND_SZ, "%TTMSISRC%\\");
+    CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
+    CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_UNKNOWN);
+    /* an unreachable URL (nothing listens on port 1): 1612 */
+    CHECKR(MsiInstallProductA(pkg, NULL), 0);
+    sources_reset(sl);
+    set_source(sl, "URL", REG_EXPAND_SZ, "http://127.0.0.1:1/");
+    CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), ERROR_INSTALL_SOURCE_ABSENT);
+    CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_DEFAULT);
+    /* a file: URL */
+    snprintf(v, sizeof v, "file:///%s/", testdir);
+    for (char *c = v; *c; c++) if (*c == '\\') *c = '/';
+    set_source(sl, "URL", REG_EXPAND_SZ, v);
+    CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
+    CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_UNKNOWN);
+    /* an http URL (a server on the loopback interface) */
+    CHECKR(MsiInstallProductA(pkg, NULL), 0);
+    sources_reset(sl);
+    WSADATA wd;
+    WSAStartup(MAKEWORD(2, 2), &wd);
+    http_listen = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = { 0 };
+    int al = sizeof a;
+    a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(!bind(http_listen, (struct sockaddr *)&a, sizeof a) && !listen(http_listen, 1) && !getsockname(http_listen, (struct sockaddr *)&a, &al));
+    strcpy(http_file, pkg);
+    http_path[0] = 0;
+    HANDLE t = CreateThread(NULL, 0, http_server, NULL, 0, NULL);
+    snprintf(v, sizeof v, "http://127.0.0.1:%u/pkgs", ntohs(a.sin_port));
+    set_source(sl, "URL", REG_SZ, v);
+    CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
+    CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_UNKNOWN);
+    closesocket(http_listen);
+    CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0);
+    CloseHandle(t);
+    CHECK(!strcmp(http_path, "/pkgs/app.msi"));
+    SetEnvironmentVariableA("TTMSISRC", NULL);
 }
 static void test_cached_packages(const char *pkg)
 {
@@ -2039,6 +2297,7 @@ int main(int argc, char **argv)
     GetModuleFileNameA(NULL, selfexe, MAX_PATH);
     strcpy(dir, selfexe);
     *strrchr(dir, '\\') = 0;
+    if (argc > 1 && !strcmp(argv[1], "cafail")) return 1;   /* test_rollback's failing deferred action */
     if (argc > 1 && !strcmp(argv[1], "casleep")) { Sleep(30000); return 0; }   /* the long-lived child of CaSpawnCrash */
     if (argc > 2 && !strcmp(argv[1], "camarker")) {
         FILE *f = fopen(argv[2], "wb");
@@ -2116,6 +2375,9 @@ int main(int argc, char **argv)
     test_install(pkg, pkg2);
     test_cached_packages(pkg);
     test_upgrade_missing_package(pkg, pkg2);
+    test_rollback(pkg, pkg2);
+    test_disk_prompt(pkg);
+    test_sources(pkg);
     test_wow64_install(pkg);
     test_files();
     test_shared_cab();

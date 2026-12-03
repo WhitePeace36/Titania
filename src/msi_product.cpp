@@ -44,6 +44,7 @@ bool reg_set(HKEY_ root, const ustr &key, const ustr &name, DWORD type, const vo
 {
     SysWrite sys_;
     HKEY_ h = nullptr;
+    if (size == (DWORD)-1) rb_reg_key(root, key, view); else rb_reg_value(root, key, name, view);   /* rollback (msi_rollback.cpp) */
     if (api<create_t>("advapi32", "RegCreateKeyExW")(root, wc(key), 0, nullptr, 0, 0xF003F | view, nullptr, &h, nullptr)) return false;
     LONG e = 0;
     if (size != (DWORD)-1)
@@ -82,6 +83,7 @@ void reg_delete_tree(HKEY_ root, const ustr &key, DWORD view)
 {
     SysWrite sys_;
     HKEY_ h = nullptr;
+    rb_reg_tree(root, key, view);
     if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0xF003F | view, &h)) return;
     api<LONG (WINAPI *)(HKEY_, const WCHAR *)>("advapi32", "RegDeleteTreeW")(h, nullptr);
     close_key(h);
@@ -91,6 +93,7 @@ void reg_delete_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view)
 {
     SysWrite sys_;
     HKEY_ h = nullptr;
+    rb_reg_value(root, key, name, view);
     if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0xF003F | view, &h)) return;
     api<LONG (WINAPI *)(HKEY_, const WCHAR *)>("advapi32", "RegDeleteValueW")(h, name.empty() ? nullptr : wc(name));
     close_key(h);
@@ -214,7 +217,11 @@ ustr cache_package(const ustr &src)
         seed = seed * 1103515245u + 12345u + (uint32_t)tries;
         snprintf(n, sizeof n, "%08x.msi", seed);
         ustr local = u"C:\\windows\\Installer\\" + S(n);
-        if (api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW")(wc(src), wc(local), TRUE)) return local;
+        if (api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW")(wc(src), wc(local), TRUE)) {
+            std::string u = unix_path(local);
+            rb_push([u]() { unlink(u.c_str()); });   /* a failed installation takes it away again */
+            return local;
+        }
         if (tt_get_last_error() != ERROR_FILE_EXISTS && tt_get_last_error() != ERROR_ALREADY_EXISTS) break;
     }
     return ustr();
@@ -248,6 +255,99 @@ static ustr registered_package_code(const ustr &code)
     if (product_registered(code, &m)) reg_get_str(root_of(m), products_key(m) + squash_guid(code), u"PackageCode", v);
     return v;
 }
+/* ------------------------------------------------------------------ installation sources */
+
+static long wcstol_u(const ustr &s) { long v = 0; for (char16_t c : s) { if (c < u'0' || c > u'9') break; v = v * 10 + (c - u'0'); } return v; }
+static void delete_file_w(const ustr &p) { api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW")(wc(p)); }
+static ustr expand_env(const ustr &s)
+{
+    if (s.find(u'%') == ustr::npos) return s;
+    WCHAR b[2048];
+    DWORD n = api<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "ExpandEnvironmentStringsW")(wc(s), b, 2048);
+    return n && n <= 2048 ? wz(b) : s;
+}
+/* SourceList\Media: the product's disks ("1" = "VolumeLabel;DiskPrompt") and MediaPackage (the package's folder on
+ * them): every CD-ROM or removable drive whose volume label is one of the disks' */
+static void media_sources(HKEY_ root, const ustr &key, std::vector<std::pair<char16_t, ustr>> &out)
+{
+    if (!reg_key_exists(root, key)) return;
+    ustr rel;
+    reg_get_str(root, key, u"MediaPackage", rel);
+    while (!rel.empty() && rel[0] == u'\\') rel.erase(0, 1);
+    std::vector<ustr> labels;
+    for (auto &v : reg_values(root, key)) {
+        ustr d;
+        if (v.empty() || v[0] < u'0' || v[0] > u'9' || !reg_get_str(root, key, v, d)) continue;
+        labels.push_back(upper(d.substr(0, d.find(u';'))));
+    }
+    DWORD drives = api<DWORD (WINAPI *)(void)>("kernel32", "GetLogicalDrives")();
+    for (int i = 0; i < 26; i++) {
+        if (!(drives & (1u << i))) continue;
+        ustr r = ustr(1, (char16_t)(u'A' + i)) + u":\\";
+        UINT type = api<UINT (WINAPI *)(const WCHAR *)>("kernel32", "GetDriveTypeW")(wc(r));
+        if (type != 2 /* DRIVE_REMOVABLE */ && type != 5 /* DRIVE_CDROM */) continue;
+        WCHAR label[64] = { 0 };
+        if (!api<BOOL (WINAPI *)(const WCHAR *, WCHAR *, DWORD, DWORD *, DWORD *, DWORD *, WCHAR *, DWORD)>("kernel32", "GetVolumeInformationW")(wc(r), label, 64, nullptr, nullptr, nullptr, nullptr, 0)) continue;
+        ustr l = upper(wz(label));
+        bool match = labels.empty();
+        for (auto &x : labels) if (x.empty() || x == l) match = true;
+        if (match) out.push_back({ u'm', r + rel });
+    }
+}
+/* a URL source: the package downloaded to a temporary file ("" when the source is unreachable: the caller goes on,
+ * and with no other source the result is 1612 as on Windows). file: URLs are local paths. */
+static ustr fetch_url(const ustr &base, const ustr &name, bool &downloaded)
+{
+    ustr url = base + (base.back() == u'/' ? u"" : u"/") + name;
+    if (url.size() > 5 && ieq(url.substr(0, 5), u"file:")) {
+        /* file:///C:/dir/x.msi -> C:\dir\x.msi, file://host/share/x.msi -> \\host\share\x.msi; %XX decoded */
+        ustr r = url.substr(5);
+        if (r.size() > 3 && r.compare(0, 3, u"///") == 0) r = r.substr(3);
+        else if (r.size() > 2 && r.compare(0, 2, u"//") == 0) r = u"\\\\" + r.substr(2);
+        auto hex = [](char16_t c) { return c >= u'0' && c <= u'9' ? c - u'0' : (c | 0x20) >= u'a' && (c | 0x20) <= u'f' ? (c | 0x20) - u'a' + 10 : -1; };
+        std::string bytes;
+        for (size_t i = 0; i < r.size(); i++) {
+            if (r[i] == u'%' && i + 2 < r.size() && hex(r[i + 1]) >= 0 && hex(r[i + 2]) >= 0) { bytes += (char)(hex(r[i + 1]) * 16 + hex(r[i + 2])); i += 2; continue; }
+            bytes += u8(ustr(1, r[i] == u'/' ? u'\\' : r[i]));
+        }
+        return u16(bytes.c_str());
+    }
+    typedef void *(WINAPI *open_t)(const WCHAR *, DWORD, const WCHAR *, const WCHAR *, DWORD);
+    typedef void *(WINAPI *url_t)(void *, const WCHAR *, const WCHAR *, DWORD, DWORD, DWORD_PTR);
+    typedef BOOL (WINAPI *read_t)(void *, void *, DWORD, DWORD *);
+    typedef BOOL (WINAPI *close_t)(void *);
+    typedef BOOL (WINAPI *query_t)(void *, DWORD, void *, DWORD *, DWORD *);
+    auto inet_open = api<open_t>("wininet", "InternetOpenW");
+    auto open_url = api<url_t>("wininet", "InternetOpenUrlW");
+    auto rd = api<read_t>("wininet", "InternetReadFile");
+    auto cl = api<close_t>("wininet", "InternetCloseHandle");
+    auto q = api<query_t>("wininet", "HttpQueryInfoW");
+    if (!inet_open || !open_url || !rd || !cl) return ustr();
+    void *s = inet_open((const WCHAR *)u"Windows Installer", 0 /* INTERNET_OPEN_TYPE_PRECONFIG */, nullptr, nullptr, 0);
+    if (!s) return ustr();
+    void *h = open_url(s, wc(url), nullptr, 0, 0x80000000u | 0x04000000u /* RELOAD | NO_CACHE_WRITE */, 0);
+    ustr out;
+    DWORD status = 200, sz = sizeof status;
+    if (h && q && url.size() > 4 && ieq(url.substr(0, 4), u"http")) q(h, 19 | 0x20000000 /* HTTP_QUERY_STATUS_CODE | NUMBER */, &status, &sz, nullptr);
+    if (h && status == 200) {
+        WCHAR tmp[1024], file[1024];
+        api<DWORD (WINAPI *)(DWORD, WCHAR *)>("kernel32", "GetTempPathW")(1024, tmp);
+        if (api<UINT (WINAPI *)(const WCHAR *, const WCHAR *, UINT, WCHAR *)>("kernel32", "GetTempFileNameW")(tmp, (const WCHAR *)u"msi", 0, file)) {
+            std::string u = unix_path(wz(file));
+            int fd = u.empty() ? -1 : open(u.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC);
+            bool ok = fd >= 0;
+            char buf[65536];
+            DWORD n = 0;
+            while (ok && rd(h, buf, sizeof buf, &n) && n) ok = write(fd, buf, n) == (ssize_t)n;
+            if (fd >= 0) close(fd);
+            if (ok) { out = wz(file); downloaded = true; } else delete_file_w(wz(file));
+        }
+    }
+    if (h) cl(h);
+    cl(s);
+    return out;
+}
+
 /* the package that maintains or removes an installed product. As Windows: the cached package when it is there
  * and is this product's; otherwise (deleted, or overwritten by another package) the product's registered
  * sources (SourceList: LastUsedSource, Net\N, PackageName), copied into the cache again. err: 1605 for a product
@@ -261,25 +361,42 @@ ustr product_maintenance_package(const ustr &code, UINT &err)
     reg_get_str(root_of(m), props_key(m, sq), u"LocalPackage", local);
     reg_get_str(root_of(m), products_key(m) + sq, u"PackageCode", pkgcode);
     if (!local.empty() && package_of_product(local, code, pkgcode, false)) return local;
-    ustr sl = products_key(m) + sq + u"\\SourceList", name, last;
+    ustr sl = products_key(m) + sq + u"\\SourceList", name, last, order;
     reg_get_str(root_of(m), sl, u"PackageName", name);
-    std::vector<ustr> dirs;
+    /* the last used source first, then the SearchOrder's kinds (default "nmu": network folders, media, URLs);
+     * Net and LastUsedSource are REG_EXPAND_SZ (review 122 F7: URL and Media were ignored, Net not expanded) */
+    std::vector<std::pair<char16_t, ustr>> srcs;
     if (reg_get_str(root_of(m), sl, u"LastUsedSource", last)) {
         size_t a = last.find(u';'), b = a == ustr::npos ? a : last.find(u';', a + 1);   /* "n;1;C:\\dir\\" */
-        if (b != ustr::npos) dirs.push_back(last.substr(b + 1));
+        if (b != ustr::npos && a == 1) srcs.push_back({ (char16_t)(last[0] | 0x20), expand_env(last.substr(b + 1)) });
     }
-    for (auto &v : reg_values(root_of(m), sl + u"\\Net")) {
-        ustr d;
-        if (reg_get_str(root_of(m), sl + u"\\Net", v, d)) dirs.push_back(d);
+    if (!reg_get_str(root_of(m), sl, u"SearchOrder", order) || order.empty()) order = u"nmu";
+    for (char16_t t : order) {
+        t |= 0x20;
+        if (t == u'n' || t == u'u') {
+            ustr k = sl + (t == u'n' ? u"\\Net" : u"\\URL");
+            std::vector<ustr> idx = reg_values(root_of(m), k);
+            std::sort(idx.begin(), idx.end(), [](const ustr &x, const ustr &y) { return wcstol_u(x) < wcstol_u(y); });
+            for (auto &v : idx) { ustr d; if (reg_get_str(root_of(m), k, v, d) && !d.empty()) srcs.push_back({ t, expand_env(d) }); }
+        } else if (t == u'm') media_sources(root_of(m), sl + u"\\Media", srcs);
     }
     if (!name.empty())
-        for (auto &d : dirs) {
+        for (auto &src : srcs) {
+            const ustr &d = src.second;
             if (d.empty()) continue;
-            ustr cand = d + (d.back() == u'\\' ? u"" : u"\\") + name;
-            if (!package_of_product(cand, code, pkgcode, true)) continue;
+            ustr cand, temp;
+            if (src.first == u'u') {
+                bool downloaded = false;
+                cand = fetch_url(d, name, downloaded);
+                if (cand.empty()) continue;
+                if (downloaded) temp = cand;
+            }
+            else cand = d + (d.back() == u'\\' ? u"" : u"\\") + name;
+            if (!package_of_product(cand, code, pkgcode, true)) { if (!temp.empty()) delete_file_w(temp); continue; }
             /* re-cache it; a cached file that belongs to another product stays theirs */
             ustr fresh = cache_package(cand);
             if (fresh.empty()) return cand;
+            if (!temp.empty()) delete_file_w(temp);
             reg_set_str(root_of(m), props_key(m, sq), u"LocalPackage", fresh);
             return fresh;
         }
@@ -365,7 +482,7 @@ void register_product(Package *p)
         /* the product's own cached package is replaced in place; one that is another product's (a prefix from
          * before unique cache names: two products shared one file) stays theirs, this product gets a new one
          * (review 122 F1) */
-        if (!local.empty() && package_of_product(local, pc, registered_package_code(pc), false))
+        if (!local.empty() && package_of_product(local, pc, registered_package_code(pc), false) && (rb_file(local, true), true))
             api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW")(wc(p->package_path), wc(local), FALSE);
         else local = cache_package(p->package_path);
     }
@@ -388,8 +505,10 @@ void register_product(Package *p)
         size_t s = p->package_path.find_last_of(u'\\');
         pkgname = s == ustr::npos ? p->package_path : p->package_path.substr(s + 1);
         reg_set_str(root, pk + u"\\SourceList", u"PackageName", pkgname);
-        reg_set_str(root, pk + u"\\SourceList", u"LastUsedSource", u"n;1;" + srcdir);
-        reg_set_str(root, pk + u"\\SourceList\\Net", u"1", srcdir);
+        /* REG_EXPAND_SZ, as Windows writes them (review 122 F7) */
+        ustr lus = u"n;1;" + srcdir;
+        reg_set(root, pk + u"\\SourceList", u"LastUsedSource", 2, lus.c_str(), (DWORD)(lus.size() + 1) * 2);
+        reg_set(root, pk + u"\\SourceList\\Net", u"1", 2, srcdir.c_str(), (DWORD)(srcdir.size() + 1) * 2);
     }
     /* UpgradeCodes */
     ustr uc = squash_guid(p->prop(u"UpgradeCode"));
@@ -443,6 +562,7 @@ void register_product(Package *p)
                 x = cache + t.substr(t.find_last_of(u'\\') + 1);
                 api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW")((const WCHAR *)u"C:\\windows\\Installer", nullptr);
                 api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW")(wc(cache.substr(0, cache.size() - 1)), nullptr);
+                rb_file(x, true);
                 if (!api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW")(wc(t), wc(x), FALSE)) x = t;
             }
             if (!list.empty()) list += u';';
@@ -541,6 +661,7 @@ void register_patches(Package *p, bool m)
                 snprintf(n, sizeof n, "%08x.msp", seed);
                 local = u"C:\\windows\\Installer\\" + S(n);
                 ok = api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW")(wc(pi.source), wc(local), TRUE);
+                if (ok) { std::string u = unix_path(local); rb_push([u]() { unlink(u.c_str()); }); }
                 if (!ok && tt_get_last_error() != ERROR_FILE_EXISTS && tt_get_last_error() != ERROR_ALREADY_EXISTS) break;
             }
             if (!ok) {
@@ -589,7 +710,7 @@ void unregister_patches(const ustr &product, bool m, const std::vector<ustr> &on
         ustr local;
         reg_get_str(root, userdata(m) + u"Patches\\" + sp, u"LocalPackage", local);
         /* only a package of the Installer's cache (the value is registry data) */
-        if (cached_patch_path(local)) api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW")(wc(local));
+        if (cached_patch_path(local) && !rb_file(local)) api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW")(wc(local));
         reg_delete_tree(root, userdata(m) + u"Patches\\" + sp);
         reg_delete_tree(root, patches_key(m) + sp);
     }
@@ -618,15 +739,16 @@ void unregister_product(Package *p)
         if (reg_values(root, upgrade_key(m) + uc).empty()) reg_delete_tree(root, upgrade_key(m) + uc);
     }
     /* only the product's own cached package (review 122 F2: a shared one from before unique names is another's) */
-    if (!local.empty() && package_of_product(local, pc, squash_guid(p->prop(u"PackageCode")), false))
+    if (!local.empty() && package_of_product(local, pc, squash_guid(p->prop(u"PackageCode")), false) && !rb_file(local))
         api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW")(wc(local));
     std::string icons = unix_path(u"C:\\windows\\Installer\\" + pc);
     if (!icons.empty()) {
         if (DIR *d = opendir(icons.c_str())) {
-            while (struct dirent *e = readdir(d)) if (e->d_name[0] != '.') unlink((icons + "/" + e->d_name).c_str());
+            while (struct dirent *e = readdir(d))
+                if (e->d_name[0] != '.' && !rb_file(u"C:\\windows\\Installer\\" + pc + u"\\" + u16(e->d_name))) unlink((icons + "/" + e->d_name).c_str());
             closedir(d);
         }
-        rmdir(icons.c_str());
+        if (!rmdir(icons.c_str())) rb_dir_removed(u"C:\\windows\\Installer\\" + pc);
     }
     p->log("UnregisterProduct: %s removed", u8(pc).c_str());
 }
