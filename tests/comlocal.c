@@ -45,15 +45,11 @@ static void reg_class(const GUID *clsid, const char *cmd)
     snprintf(key, sizeof key, "Software\\Classes\\CLSID\\%s\\LocalServer32", g);
     set_value(key, NULL, cmd);
 }
-static void reg_itf(const GUID *iid, const GUID *ps, BOOL tlb)
+static void reg_itf(const GUID *iid, const GUID *ps)
 {
     char g[40], p[40], key[200]; guid_a(iid, g); guid_a(ps, p);
     snprintf(key, sizeof key, "Software\\Classes\\Interface\\%s\\ProxyStubClsid32", g); set_value(key, NULL, p);
-    if (!tlb) return;
-    guid_a(&LIBID_TestLocalLib, p);
-    snprintf(key, sizeof key, "Software\\Classes\\Interface\\%s\\TypeLib", g); set_value(key, NULL, p); set_value(key, "Version", "1.0");
 }
-static const GUID CLSID_PSOAInterface_ = { 0x00020424, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
 
 /* the server's registration: LocalServer32 (this or the other architecture), the proxy/stub DLL, the type library */
 static void register_all(BOOL cross)
@@ -73,19 +69,26 @@ static void register_all(BOOL cross)
     guid_a(&CLSID_TestPS, g);
     snprintf(key, sizeof key, "Software\\Classes\\CLSID\\%s\\InprocServer32", g);
     set_value(key, NULL, "comlocal_ps.dll");   /* each process loads its architecture's, next to its program */
-    reg_itf(&IID_ITestCustom, &CLSID_TestPS, FALSE);
-    reg_itf(&IID_ITestAuto, &CLSID_PSOAInterface_, TRUE);
-    reg_itf(&IID_ITestCallback, &CLSID_PSOAInterface_, TRUE);
-    reg_itf(&IID_ITestTlb, &CLSID_PSOAInterface_, TRUE);
+    reg_itf(&IID_ITestCustom, &CLSID_TestPS);
+    /* the automation interfaces and both libraries for this architecture: RegisterTypeLib through LoadTypeLibEx, as
+     * an installer does (Interface\{iid}\ProxyStubClsid32 = PSOAInterface, TypeLib; TypeLib\{lib}\1.0\0\win32|64) */
+    WCHAR wpath[MAX_PATH + 40]; ITypeLib *tl = NULL; char v[64]; DWORD n = sizeof v;
+    swprintf(wpath, MAX_PATH + 40, L"%hs\\comlocal_imp.tlb", dir);
+    CHECK_HR(LoadTypeLibEx(wpath, REGKIND_REGISTER, &tl), S_OK);
+    if (tl) ITypeLib_Release(tl);
+    tl = NULL;
+    swprintf(wpath, MAX_PATH + 40, L"%hs\\comlocal_server.exe", dir);   /* its TYPELIB resource */
+    CHECK_HR(LoadTypeLibEx(wpath, REGKIND_REGISTER, &tl), S_OK);
+    if (tl) ITypeLib_Release(tl);
+    guid_a(&IID_ITestAuto, g);
+    snprintf(key, sizeof key, "Interface\\%s\\ProxyStubClsid32", g);
+    CHECK(!RegGetValueA(HKEY_CLASSES_ROOT, key, NULL, RRF_RT_REG_SZ, NULL, v, &n) && !strcmp(v, "{00020424-0000-0000-C000-000000000046}"));
+    /* the other architecture's paths (the server in cross mode loads its own platform's) */
     static const GUID LIBID_TestImportLib_ = { 0x7a3c1e30, 0x5b2d, 0x4c8e, { 0x9f, 0x61, 0x0d, 0x2b, 0x3a, 0x4c, 0x5e, 0x01 } };
     guid_a(&LIBID_TestImportLib_, g);   /* the library comlocal.tlb imports TEST_COLOR and TestMode from */
-    snprintf(key, sizeof key, "Software\\Classes\\TypeLib\\%s\\1.0\\0\\%s", g, is64 ? "win64" : "win32");
-    snprintf(cmd, sizeof cmd, "%s\\comlocal_imp.tlb", dir); set_value(key, NULL, cmd);
     snprintf(key, sizeof key, "Software\\Classes\\TypeLib\\%s\\1.0\\0\\%s", g, is64 ? "win32" : "win64");
     snprintf(cmd, sizeof cmd, "%s\\comlocal_imp.tlb", other); set_value(key, NULL, cmd);
     guid_a(&LIBID_TestLocalLib, g);
-    snprintf(key, sizeof key, "Software\\Classes\\TypeLib\\%s\\1.0\\0\\%s", g, is64 ? "win64" : "win32");
-    snprintf(cmd, sizeof cmd, "%s\\comlocal_server.exe", dir); set_value(key, NULL, cmd);
     snprintf(key, sizeof key, "Software\\Classes\\TypeLib\\%s\\1.0\\0\\%s", g, is64 ? "win32" : "win64");
     snprintf(cmd, sizeof cmd, "%s\\comlocal_server.exe", other); set_value(key, NULL, cmd);
 }
