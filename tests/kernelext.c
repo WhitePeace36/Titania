@@ -2366,6 +2366,8 @@ static void test_unhandled_filter(void)
     CHECK(run_self("uef-crash", NULL, NULL) == 77);
 }
 
+typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } KE_USTR;
+static void tt_init_us(KE_USTR *u, const WCHAR *w) { u->Buffer = (WCHAR *)w; u->Length = (USHORT)(wcslen(w) * 2); u->MaximumLength = u->Length + 2; }
 /* IsApiSetImplemented, QuirkIsEnabled, WerRegister/UnregisterCustomMetadata (unresolved before) */
 static void test_apiset_quirks_wer(void)
 {
@@ -2385,6 +2387,42 @@ static void test_apiset_quirks_wer(void)
     CHECK(!impl("kernel32"));                                        /* not a contract name */
     CHECK(!impl("api-ms-win-core-nothing"));
     CHECK(!impl(NULL));
+    /* Windows 11's IoRing set is absent on the Windows 10 Titania reports. Bug: it was "present" and loaded, so
+     * DirectStorage took its IoRing path and died on the missing QueryIoRingCapabilities */
+    CHECK(!impl("api-ms-win-core-ioring-l1-1-0"));
+    CHECK(!GetProcAddress(GetModuleHandleA("kernelbase.dll"), "QueryIoRingCapabilities"));   /* not in 19045 */
+    SetLastError(0xdeadbeef);
+    CHECK(!LoadLibraryA("api-ms-win-core-ioring-l1-1-0.dll") && GetLastError() == ERROR_MOD_NOT_FOUND);
+    /* ntdll's presence queries (Windows 8.1+) */
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    LONG (WINAPI *pres)(const KE_USTR *, BOOLEAN *) = (void *)GetProcAddress(nt, "ApiSetQueryApiSetPresence");
+    LONG (WINAPI *presx)(const KE_USTR *, BOOLEAN *, BOOLEAN *) = (void *)GetProcAddress(nt, "ApiSetQueryApiSetPresenceEx");
+    CHECK(pres && presx);
+    if (pres && presx) {
+        KE_USTR us; BOOLEAN in = 7, here = 7;
+        tt_init_us(&us, L"api-ms-win-core-synch-l1-2-0");
+        CHECK(pres(&us, &here) == 0 && here == TRUE);
+        here = 7; CHECK(presx(&us, &in, &here) == 0 && in == TRUE && here == TRUE);
+        /* names with a "-l" before the version (bug: the first "-l" was taken: "no contract name") */
+        static const WCHAR *const ln[] = { L"api-ms-win-core-libraryloader-l1-2-0", L"api-ms-win-core-localization-l1-2-0",
+                                           L"api-ms-win-core-largeinteger-l1-1-0" };
+        for (int i = 0; i < 3; i++) {
+            tt_init_us(&us, ln[i]);
+            here = 7; CHECK(pres(&us, &here) == 0 && here == TRUE);
+            in = here = 7; CHECK(presx(&us, &in, &here) == 0 && in == TRUE && here == TRUE);
+        }
+        CHECK(impl("api-ms-win-core-libraryloader-l1-2-0") && impl("api-ms-win-core-localization-l1-2-0"));
+        tt_init_us(&us, L"api-ms-win-core-ioring-l1-1-0");
+        here = 7; CHECK(pres(&us, &here) == 0 && here == FALSE);
+        in = here = 7; CHECK(presx(&us, &in, &here) == 0 && in == FALSE && here == FALSE);
+        tt_init_us(&us, L"ext-ms-win-wer-reporting-l1-1-0");   /* in the schema, not hosted */
+        in = here = 7; CHECK(presx(&us, &in, &here) == 0 && in == TRUE && here == FALSE);
+        tt_init_us(&us, L"kernel32");                          /* no contract name */
+        here = 7; CHECK(pres(&us, &here) == 0 && here == FALSE);
+        in = here = 7; CHECK(presx(&us, &in, &here) == (LONG)0xC000000D && in == 7 && here == 7);
+        CHECK(pres(&us, NULL) == (LONG)0xC000000D);
+        CHECK(presx(&us, NULL, &here) == (LONG)0xC000000D);
+    }
     CHECK(!quirk(0) && !quirk(12345));
     CHECK(reg(L"Build", L"1.0") == S_OK);
     CHECK(reg(L"Build", L"2.0") == S_OK);                             /* replaced */

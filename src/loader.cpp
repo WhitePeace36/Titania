@@ -145,6 +145,14 @@ static bool is_builtin_only(const char *lname)
     return false;
 }
 
+/* API sets that first shipped after the Windows 10 22H2 (19045) Titania reports: absent, as there. Programs check
+ * for them (IsApiSetImplemented, ApiSetQueryApiSetPresence, a delay load) and take their Windows 10 path; the
+ * DirectStorage runtime used to find the IoRing set "present", load it and die on QueryIoRingCapabilities. */
+static bool apiset_newer_than_reported(const char *lname)
+{
+    return !strncmp(lname, "api-ms-win-core-ioring-", 23);   /* IoRing: Windows 11 (22000) */
+}
+
 /* Map a DLL name to the builtin "group" it is served from. API sets resolve to their host. */
 static const char *builtin_group(const char *lname /* lowercase, no .dll */)
 {
@@ -156,6 +164,7 @@ static const char *builtin_group(const char *lname /* lowercase, no .dll */)
         !strcmp(lname, "msvcr70") || !strcmp(lname, "msvcr71"))
         return "msvcrt";
     if (!strncmp(lname, "api-ms-win-", 11) || !strncmp(lname, "ext-ms-win-", 11)) {
+        if (apiset_newer_than_reported(lname)) return NULL;
         /* API sets whose host lives in the user32 group: user, GDI, shell, COM and the
          * "downlevel" sets named after user32/shell32/shlwapi/ole32/oleaut32 */
         static const char *const user_sets[] = { "-ntuser-", "-gdi-", "-shell-", "-shcore-", "-shlwapi-", "-com-",
@@ -312,18 +321,56 @@ static void *builtin_lookup_uncached(const char *dll, const char *lname, const c
 /* IsApiSetImplemented: an API contract set Titania hosts. Core sets (api-ms-win-*) are on every Windows and
  * all map to a builtin; extension sets (ext-ms-win-*) may be absent on Windows too, and only the ones
  * the user32 group hosts (user, GDI, shell, COM) are implemented here: programs that check skip the rest. */
+/* a contract name's version suffix "-l<digit>" (not the "-l" of "-libraryloader", "-localization", "-legacy"); bug: the
+ * first "-l" was taken, so those sets were "no contract name" */
+static const char *contract_suffix(const char *lname)
+{
+    for (const char *p = lname; (p = strstr(p, "-l")); p++) if (isdigit((unsigned char)p[2])) return p;
+    return nullptr;
+}
 static WINAPI BOOL tt_IsApiSetImplemented(const char *name)
 {
     if (!name) return FALSE;
-    char lname[64];
+    char lname[128];
     base_name_lower(name, lname, sizeof lname, true);
-    const char *l = strstr(lname, "-l");
-    if (!l || !isdigit((unsigned char)l[2])) return FALSE;   /* not a contract name */
-    if (!strncmp(lname, "api-ms-win-", 11)) return TRUE;
-    if (!strncmp(lname, "ext-ms-win-", 11)) return !strcmp(builtin_group(lname), "user32");
+    if (!contract_suffix(lname)) return FALSE;   /* not a contract name */
+    if (!strncmp(lname, "api-ms-win-", 11)) return builtin_group(lname) != NULL;
+    if (!strncmp(lname, "ext-ms-win-", 11)) { const char *g = builtin_group(lname); return g && !strcmp(g, "user32"); }
     return FALSE;
 }
+/* ntdll's API set queries (Windows 8.1+), IsApiSetImplemented's answer for a counted UTF-16 name. Ex also says
+ * whether the name is in the schema (the sets of Windows 10 19045: every api-/ext- contract name but the newer
+ * ones); a name that is no contract name is ST_INVALID_PARAMETER there, not present for the plain call. */
+constexpr NTSTATUS ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D;
+static bool apiset_name(const UNICODE_STRING *ns, char *out, size_t outsz)
+{
+    if (!ns || !ns->Buffer) return false;
+    size_t n = ns->Length / sizeof(WCHAR);
+    if (n == 0 || n >= outsz) return false;
+    for (size_t i = 0; i < n; i++) { if (ns->Buffer[i] >= 0x80) return false; out[i] = (char)ns->Buffer[i]; }
+    out[n] = 0;
+    return true;
+}
+static WINAPI NTSTATUS tt_ApiSetQueryApiSetPresence(const UNICODE_STRING *ns, BOOLEAN *present)
+{
+    char name[128];
+    if (!present) return ST_INVALID_PARAMETER;
+    *present = apiset_name(ns, name, sizeof name) && tt_IsApiSetImplemented(name);
+    return STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS tt_ApiSetQueryApiSetPresenceEx(const UNICODE_STRING *ns, BOOLEAN *in_schema, BOOLEAN *present)
+{
+    char name[128], lname[128];
+    if (!in_schema || !present) return ST_INVALID_PARAMETER;
+    if (!apiset_name(ns, name, sizeof name)) return ST_INVALID_PARAMETER;
+    base_name_lower(name, lname, sizeof lname, true);
+    if ((strncmp(lname, "api-", 4) && strncmp(lname, "ext-", 4)) || !contract_suffix(lname)) return ST_INVALID_PARAMETER;
+    *in_schema = !apiset_newer_than_reported(lname);
+    *present = tt_IsApiSetImplemented(name);
+    return STATUS_SUCCESS;
+}
 TT_EXPORTS("kernel32", loader_apiset, TT_X(IsApiSetImplemented))
+TT_EXPORTS("ntdll", loader_apiset_nt, TT_X(ApiSetQueryApiSetPresence), TT_X(ApiSetQueryApiSetPresenceEx))
 
 __attribute__((noinline)) WINAPI void *tt_builtin_lookup_slot(void **slot, const char *dll, const char *func)
 {
@@ -1917,7 +1964,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
             if (!skip_imports) tls_register(m);   /* unresolved imports: no TLS callbacks either (LDR_DONT_RESOLVE_REFS) */
             notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
         }
-    } else if ((builtin_group(lname) && ovr != 'n') || only_builtin) {
+    } else if ((builtin_group(lname) && ovr != 'n') || (only_builtin && !apiset_newer_than_reported(lname))) {
         m = builtin_module(lname, ags_file);
         new_builtin = true;
         if (m) notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
