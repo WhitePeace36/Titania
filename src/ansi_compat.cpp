@@ -4,7 +4,7 @@
  * SetClassLong(Ptr)A, accelerator tables, tabbed text, DDE lParam packing,
  * context help ids, GrayString, DrawState, WinHelp; kernel32
  * GetShortPathNameA; shell32 SHGetFileInfoA, SHAddToRecentDocs; shlwapi
- * StrFormatKBSizeA; uxtheme GetThemeSysColor; winspool printers (none exist).
+ * StrFormatKBSizeA; uxtheme GetThemeSysColor. (winspool: src/winspool.cpp.)
  *
  * Character functions use the ANSI code page (GetACP, codepage.cpp); with UTF-8 they act on ASCII
  * and leave the bytes of multi-byte sequences alone.
@@ -332,15 +332,6 @@ static WINAPI LPSTR tt_StrFormatKBSizeA(LONGLONG v, LPSTR buf, UINT cap)
 /* no visual styles: the theme colour is the system colour */
 static WINAPI DWORD tt_GetThemeSysColor(HANDLE theme, int i) { (void)theme; return syscolor(i); }
 
-/* ------------------------------------------------------------------ winspool: no printers */
-
-#define ERROR_INVALID_PRINTER_NAME_ 1801
-static WINAPI BOOL tt_OpenPrinterW(LPWSTR name, HANDLE *h, void *def) { (void)name; (void)def; if (h) *h = nullptr; tt_set_last_error(ERROR_INVALID_PRINTER_NAME_); return FALSE; }
-static WINAPI BOOL tt_OpenPrinterA(LPSTR name, HANDLE *h, void *def) { (void)name; return tt_OpenPrinterW(nullptr, h, def); }
-static WINAPI BOOL tt_ClosePrinter(HANDLE h) { (void)h; tt_set_last_error(6 /* ERROR_INVALID_HANDLE */); return FALSE; }
-static WINAPI LONG tt_DocumentPropertiesW(HWND w, HANDLE h, LPWSTR name, void *out, void *in, DWORD mode) { (void)w; (void)h; (void)name; (void)out; (void)in; (void)mode; tt_set_last_error(6); return -1; }
-static WINAPI LONG tt_DocumentPropertiesA(HWND w, HANDLE h, LPSTR name, void *out, void *in, DWORD mode) { (void)name; return tt_DocumentPropertiesW(w, h, nullptr, out, in, mode); }
-
 TT_EXPORTS("user32", ansi_compat_user,
     TT_X(CharUpperBuffA), TT_X(CharLowerBuffA), TT_X(IsCharLowerA), TT_X(IsCharUpperA), TT_X(IsCharAlphaA), TT_X(IsCharAlphaNumericA),
     TT_X(GetKeyNameTextA), TT_X(SetClassLongPtrA), TT_X(SetClassLongA),
@@ -351,4 +342,3 @@ TT_EXPORTS("kernel32", ansi_compat_k32, TT_X(GetShortPathNameA))
 TT_EXPORTS("shell32", ansi_compat_shell, TT_X(SHGetFileInfoA), TT_X(SHAddToRecentDocs))
 TT_EXPORTS("shlwapi", ansi_compat_shlwapi, TT_X(StrFormatKBSizeA))
 TT_EXPORTS("uxtheme", ansi_compat_uxtheme, TT_X(GetThemeSysColor))
-TT_EXPORTS("winspool.drv", ansi_compat_winspool, TT_X(OpenPrinterW), TT_X(OpenPrinterA), TT_X(ClosePrinter), TT_X(DocumentPropertiesW), TT_X(DocumentPropertiesA))

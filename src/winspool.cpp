@@ -1,0 +1,1155 @@
+/*
+ * winspool.drv: printers, DEVMODE, forms, device capabilities and print jobs.
+ *
+ *   - Printers: "Microsoft Print to PDF" (always there, as on Windows 10+: port PORTPROMPT:, writes a
+ *     PDF file, asking for its name with the save dialog unless DOCINFO names it) and the host's CUPS
+ *     queues (libcups.so.2 loaded with dlopen; without it, or with TITANIA_PRINT_CUPS=0, only the PDF
+ *     printer). The default printer: HKCU\...\Windows NT\CurrentVersion\Windows "Device" (written by
+ *     SetDefaultPrinter) when it names a printer that exists, else CUPS' default, else the PDF printer.
+ *   - Jobs: GDI pages (gdi.cpp's printer DCs) become a PDF with one Flate-compressed image per page,
+ *     at the printer's resolution; raw jobs (StartDocPrinter/WritePrinter, AddJob/ScheduleJob) are
+ *     the program's bytes. Either goes to a file (the PDF printer, DOCINFO lpszOutput, "print to
+ *     file") or, for a CUPS queue, is spooled to a temporary file and handed to cupsPrintFile at the
+ *     end (raw jobs with "raw"); copies, collation, duplex and the paper go along as options.
+ *   - Handles from OpenPrinter are heap objects checked against a live set (a stale or made-up
+ *     handle fails with ERROR_INVALID_HANDLE).
+ * Not modelled: the spooler's job queue (EnumJobs/SetJob), printer drivers and ports beyond what
+ * the GetPrinter levels report, AddPrinter/forms changes, and the XPS print APIs.
+ */
+#include "print.h"
+#include "ui.h"
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <atomic>
+#include <mutex>
+#include <set>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#include <wctype.h>
+#include <zlib.h>
+
+#define ERROR_FILE_NOT_FOUND_ 2
+#define ERROR_ACCESS_DENIED_ 5
+#define ERROR_NOT_ENOUGH_MEMORY_ 8
+#define ERROR_WRITE_FAULT_ 29
+#define ERROR_NOT_SUPPORTED_ 50
+#define ERROR_INVALID_LEVEL_ 124
+#define ERROR_CANCELLED_ 1223
+#define ERROR_INVALID_FLAGS_ 1004
+#define ERROR_INVALID_PRINTER_NAME_ 1801
+#define ERROR_INVALID_DATATYPE_ 1804
+#define ERROR_INVALID_FORM_NAME_ 1902
+#define ERROR_SPL_NO_STARTDOC_ 3003
+#define ERROR_INVALID_PRINTER_STATE_ 1906
+#define RPC_X_NULL_REF_POINTER_ 1780
+#define ERROR_INVALID_USER_BUFFER_ 1784
+#define ERROR_PRINT_CANCELLED_ 63
+
+static const char16_t PDF_NAME[] = u"Microsoft Print to PDF";
+
+/* ================================================================== helpers */
+
+static tt_wstr wstr_of(const char16_t *s) { return tt_wstr((const WCHAR *)s); }
+static tt_wstr from_u8(const char *s) { tt::U16 w(s ? s : ""); return w.c_str() ? tt_wstr(w.c_str()) : tt_wstr(); }
+static std::string to_u8(const tt_wstr &s) { tt::U8 u(s.c_str()); return u.c_str() ? u.c_str() : ""; }
+static tt_wstr from_acp(const char *s) { if (!s) return tt_wstr(); tt::A16 w(s); return w.c_str() ? tt_wstr(w.c_str()) : tt_wstr(); }
+static std::string to_acp(const tt_wstr &s) { tt::A8 a(s.c_str()); return a.c_str() ? a.c_str() : ""; }
+static bool same_name(const tt_wstr &a, const WCHAR *b)
+{
+    size_t i = 0;
+    for (; i < a.size() && b[i]; i++) if (towlower(a[i]) != towlower(b[i])) return false;
+    return i == a.size() && !b[i];
+}
+static size_t wlen(const WCHAR *s) { size_t n = 0; while (s[n]) n++; return n; }
+
+/* ================================================================== forms */
+
+static const tt_form forms[] = {
+    { 1, u"Letter", 215900, 279400 }, { 3, u"Tabloid", 279400, 431800 }, { 5, u"Legal", 215900, 355600 },
+    { 6, u"Statement", 139700, 215900 }, { 7, u"Executive", 184150, 266700 }, { 8, u"A3", 297000, 420000 },
+    { 9, u"A4", 210000, 297000 }, { 11, u"A5", 148000, 210000 }, { 12, u"B4 (JIS)", 257000, 364000 },
+    { 13, u"B5 (JIS)", 182000, 257000 }, { 20, u"Envelope #10", 104775, 241300 }, { 27, u"Envelope DL", 110000, 220000 },
+    { 28, u"Envelope C5", 162000, 229000 }, { 70, u"A6", 105000, 148000 },
+};
+/* the CUPS (PWG) media names of the forms above, in the same order */
+static const char *const pwg_media[] = {
+    "na_letter_8.5x11in", "na_ledger_11x17in", "na_legal_8.5x14in", "na_invoice_5.5x8.5in", "na_executive_7.25x10.5in",
+    "iso_a3_297x420mm", "iso_a4_210x297mm", "iso_a5_148x210mm", "jis_b4_257x364mm", "jis_b5_182x257mm",
+    "na_number-10_4.125x9.5in", "iso_dl_110x220mm", "iso_c5_162x229mm", "iso_a6_105x148mm",
+};
+static_assert(sizeof(forms) / sizeof(forms[0]) == sizeof(pwg_media) / sizeof(pwg_media[0]), "media table");
+const tt_form *tt_forms(int *n) { *n = (int)(sizeof(forms) / sizeof(forms[0])); return forms; }
+const tt_form *tt_form_by_id(int id) { for (const tt_form &f : forms) if (f.id == id) return &f; return nullptr; }
+static const tt_form *form_by_name(const WCHAR *name) { for (const tt_form &f : forms) if (same_name(wstr_of(f.name), name)) return &f; return nullptr; }
+/* the region's paper (LOCALE_IPAPERSIZE: 1 letter, 9 A4) */
+static int locale_paper()
+{
+    UI("kernel32", GetLocaleInfoW, int (WINAPI *)(DWORD, DWORD, WCHAR *, int));
+    WCHAR b[8] = {};
+    if (GetLocaleInfoW_ && GetLocaleInfoW_(0x400, 0x100A, b, 8) > 0 && b[0] == '1' && !b[1]) return 1;
+    return 9;
+}
+
+/* ================================================================== CUPS (optional, dlopen'ed) */
+
+namespace {
+struct cups_option_ { char *name, *value; };
+struct cups_dest_ { char *name, *instance; int is_default; int num_options; cups_option_ *options; };
+struct cups_api {
+    int (*GetDests)(cups_dest_ **);
+    void (*FreeDests)(int, cups_dest_ *);
+    const char *(*GetOption)(const char *, int, cups_option_ *);
+    int (*PrintFile)(const char *, const char *, const char *, int, cups_option_ *);
+    const char *(*LastErrorString)(void);
+};
+struct cups_queue { tt_printer_desc d; std::string queue; bool color = true, duplex = false; int paper = 0; };
+
+std::mutex cups_mu;
+const cups_api *cups()
+{
+    static cups_api api; static int state;   /* 0 unknown, 1 there, 2 not */
+    std::lock_guard<std::mutex> g(cups_mu);
+    if (state) return state == 1 ? &api : nullptr;
+    state = 2;
+    const char *e = getenv("TITANIA_PRINT_CUPS");
+    if (e && *e == '0') return nullptr;
+    void *h = dlopen("libcups.so.2", RTLD_NOW | RTLD_LOCAL);
+    if (!h) return nullptr;
+    api.GetDests = (int (*)(cups_dest_ **))dlsym(h, "cupsGetDests");
+    api.FreeDests = (void (*)(int, cups_dest_ *))dlsym(h, "cupsFreeDests");
+    api.GetOption = (const char *(*)(const char *, int, cups_option_ *))dlsym(h, "cupsGetOption");
+    api.PrintFile = (int (*)(const char *, const char *, const char *, int, cups_option_ *))dlsym(h, "cupsPrintFile");
+    api.LastErrorString = (const char *(*)(void))dlsym(h, "cupsLastErrorString");
+    if (!api.GetDests || !api.FreeDests || !api.GetOption || !api.PrintFile) { dlclose(h); return nullptr; }
+    state = 1;
+    return &api;
+}
+/* the queues, asked again at most every 3 s */
+std::vector<cups_queue> cups_queues()
+{
+    static std::vector<cups_queue> *cache_p;   /* under cups_mu; never freed (no exit-time destructor) */
+    static time_t when;
+    const cups_api *c = cups();
+    if (!c) return {};
+    std::lock_guard<std::mutex> g(cups_mu);
+    time_t now = time(nullptr);
+    if (cache_p && now - when < 3) return *cache_p;
+    if (!cache_p) cache_p = new std::vector<cups_queue>();
+    std::vector<cups_queue> &cache = *cache_p;
+    cache.clear();
+    cups_dest_ *d = nullptr;
+    int n = c->GetDests(&d);
+    for (int i = 0; i < n; i++) {
+        cups_queue q;
+        q.queue = d[i].name ? d[i].name : "";
+        if (q.queue.empty()) continue;
+        std::string shown = q.queue;
+        if (d[i].instance) { shown += "/"; shown += d[i].instance; }
+        q.d.name = from_u8(shown.c_str());
+        auto opt = [&](const char *k) { const char *v = c->GetOption(k, d[i].num_options, d[i].options); return v ? v : ""; };
+        q.d.comment = from_u8(opt("printer-info"));
+        q.d.location = from_u8(opt("printer-location"));
+        q.d.driver = from_u8(*opt("printer-make-and-model") ? opt("printer-make-and-model") : "CUPS");
+        q.d.port = from_u8(("cups:" + q.queue).c_str());
+        int st = atoi(opt("printer-state"));
+        q.d.status = st == 5 ? 0x1 /* PRINTER_STATUS_PAUSED */ : st == 4 ? 0x400 /* PRINTER_STATUS_PRINTING */ : 0;
+        q.d.is_default = d[i].is_default != 0;
+        unsigned long type = strtoul(opt("printer-type"), nullptr, 0);
+        if (*opt("printer-type")) { q.color = type & 0x4 /* CUPS_PRINTER_COLOR */; q.duplex = type & 0x8 /* CUPS_PRINTER_DUPLEX */; }
+        const char *media = opt("media");
+        for (size_t f = 0; *media && f < sizeof(forms) / sizeof(forms[0]); f++) {
+            tt::U8 short_name((const WCHAR *)forms[f].name);
+            if (!strcasecmp(media, pwg_media[f]) || (short_name.c_str() && !strcasecmp(media, short_name.c_str()))) q.paper = forms[f].id;
+        }
+        cache.push_back(q);
+    }
+    if (d) c->FreeDests(n, d);
+    when = now;
+    return cache;
+}
+bool cups_queue_of(const WCHAR *name, cups_queue *out)
+{
+    for (const cups_queue &q : cups_queues()) if (same_name(q.d.name, name)) { if (out) *out = q; return true; }
+    return false;
+}
+}   /* namespace */
+
+/* ================================================================== printers */
+
+static const HANDLE HKCU_ = (HANDLE)(LONG_PTR)(LONG)0x80000001;
+static const char16_t WINDOWS_KEY[] = u"Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows";
+
+static tt_printer_desc pdf_printer()
+{
+    tt_printer_desc d;
+    d.name = wstr_of(PDF_NAME); d.port = wstr_of(u"PORTPROMPT:"); d.driver = wstr_of(u"Microsoft Print To PDF");
+    d.pdf = true;
+    return d;
+}
+/* the printer SetDefaultPrinter chose ("name,winspool,port"), empty if none */
+static tt_wstr registry_default()
+{
+    UI("advapi32", RegGetValueW, LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *));
+    WCHAR v[300]; DWORD n = sizeof(v);
+    if (!RegGetValueW_ || RegGetValueW_(HKCU_, (const WCHAR *)WINDOWS_KEY, (const WCHAR *)u"Device", 0x2 /* RRF_RT_REG_SZ */, nullptr, v, &n)) return tt_wstr();
+    tt_wstr s = v;
+    size_t c = s.find(',');
+    return c == tt_wstr::npos ? s : s.substr(0, c);
+}
+std::vector<tt_printer_desc> tt_printers(void)
+{
+    std::vector<tt_printer_desc> out;
+    out.push_back(pdf_printer());
+    for (const cups_queue &q : cups_queues()) if (!same_name(out[0].name, q.d.name.c_str())) out.push_back(q.d);
+    tt_wstr def = registry_default();
+    int pick = -1;
+    for (size_t i = 0; i < out.size() && pick < 0; i++) if (!def.empty() && same_name(out[i].name, def.c_str())) pick = (int)i;
+    for (size_t i = 0; i < out.size() && pick < 0; i++) if (out[i].is_default) pick = (int)i;
+    if (pick < 0) pick = 0;
+    for (size_t i = 0; i < out.size(); i++) {
+        out[i].is_default = (int)i == pick;
+        out[i].attributes = 0x40 /* LOCAL */ | 0x200 /* DO_COMPLETE_FIRST */ | (out[i].is_default ? 0x4 /* DEFAULT */ : 0);
+    }
+    return out;
+}
+bool tt_printer_find(const WCHAR *name, tt_printer_desc *out)
+{
+    if (name && *name)
+        for (const tt_printer_desc &d : tt_printers()) if (same_name(d.name, name)) { if (out) *out = d; return true; }
+    tt_set_last_error(ERROR_INVALID_PRINTER_NAME_);
+    return false;
+}
+tt_wstr tt_printer_default(void)
+{
+    for (const tt_printer_desc &d : tt_printers()) if (d.is_default) return d.name;
+    return wstr_of(PDF_NAME);
+}
+
+/* ================================================================== DEVMODE */
+
+enum : DWORD {
+    DM_ORIENTATION = 0x1, DM_PAPERSIZE = 0x2, DM_PAPERLENGTH = 0x4, DM_PAPERWIDTH = 0x8, DM_SCALE = 0x10, DM_COPIES = 0x100,
+    DM_DEFAULTSOURCE = 0x200, DM_PRINTQUALITY = 0x400, DM_COLOR = 0x800, DM_DUPLEX = 0x1000, DM_YRESOLUTION = 0x2000,
+    DM_TTOPTION = 0x4000, DM_COLLATE = 0x8000, DM_FORMNAME = 0x10000,
+};
+static const DWORD DM_SUPPORTED = DM_ORIENTATION | DM_PAPERSIZE | DM_PAPERLENGTH | DM_PAPERWIDTH | DM_SCALE | DM_COPIES | DM_DEFAULTSOURCE |
+                                  DM_PRINTQUALITY | DM_COLOR | DM_DUPLEX | DM_YRESOLUTION | DM_TTOPTION | DM_COLLATE | DM_FORMNAME;
+
+static void copy_w(WCHAR *dst, const tt_wstr &s, size_t n) { size_t k = s.size() < n - 1 ? s.size() : n - 1; memcpy(dst, s.c_str(), k * 2); memset(dst + k, 0, (n - k) * 2); }
+static tt_wstr fixed_w(const WCHAR *s, size_t n) { size_t k = 0; while (k < n && s[k]) k++; return tt_wstr(s, k); }
+
+void tt_devmode_w_to_a(const tt_devmodew *w, tt_devmodea *a)
+{
+    memset(a, 0, sizeof(*a));
+    std::string n = to_acp(fixed_w(w->dmDeviceName, 32)), f = to_acp(fixed_w(w->dmFormName, 32));
+    strncpy(a->dmDeviceName, n.c_str(), 31); strncpy(a->dmFormName, f.c_str(), 31);
+    memcpy(&a->dmSpecVersion, &w->dmSpecVersion, offsetof(tt_devmodew, dmFormName) - offsetof(tt_devmodew, dmSpecVersion));
+    memcpy(&a->dmLogPixels, &w->dmLogPixels, sizeof(tt_devmodew) - offsetof(tt_devmodew, dmLogPixels));
+    a->dmSize = sizeof(tt_devmodea);
+    a->dmDriverExtra = 0;
+}
+void tt_devmode_a_to_w(const tt_devmodea *a, tt_devmodew *w)
+{
+    memset(w, 0, sizeof(*w));
+    size_t n = a->dmSize < sizeof(*a) ? a->dmSize : sizeof(*a);
+    tt_devmodea c = {}; memcpy(&c, a, n);
+    std::string dn(c.dmDeviceName, strnlen(c.dmDeviceName, 32)), fn(c.dmFormName, strnlen(c.dmFormName, 32));
+    copy_w(w->dmDeviceName, from_acp(dn.c_str()), 32); copy_w(w->dmFormName, from_acp(fn.c_str()), 32);
+    memcpy(&w->dmSpecVersion, &c.dmSpecVersion, offsetof(tt_devmodea, dmFormName) - offsetof(tt_devmodea, dmSpecVersion));
+    memcpy(&w->dmLogPixels, &c.dmLogPixels, sizeof(tt_devmodea) - offsetof(tt_devmodea, dmLogPixels));
+    /* fields beyond an older DEVMODE's size are not set */
+    if (n < offsetof(tt_devmodea, dmFormName) + 32) w->dmFields &= ~DM_FORMNAME;
+    w->dmSize = (WORD)(n + 64 > sizeof(*w) ? sizeof(*w) : n + 64);
+    w->dmDriverExtra = 0;
+}
+
+static void default_devmode(const tt_printer_desc &p, tt_devmodew *dm)
+{
+    memset(dm, 0, sizeof(*dm));
+    cups_queue q;
+    bool is_cups = !p.pdf && cups_queue_of(p.name.c_str(), &q);
+    copy_w(dm->dmDeviceName, p.name, 32);
+    dm->dmSpecVersion = 0x401; dm->dmDriverVersion = 0x400; dm->dmSize = sizeof(*dm);
+    dm->dmFields = DM_ORIENTATION | DM_PAPERSIZE | DM_SCALE | DM_COPIES | DM_DEFAULTSOURCE | DM_PRINTQUALITY | DM_COLOR |
+                   DM_DUPLEX | DM_YRESOLUTION | DM_TTOPTION | DM_COLLATE | DM_FORMNAME;
+    int paper = is_cups && q.paper ? q.paper : locale_paper();
+    dm->dmOrientation = 1; dm->dmPaperSize = (short)paper; dm->dmScale = 100; dm->dmCopies = 1;
+    dm->dmDefaultSource = 15 /* DMBIN_FORMSOURCE */;
+    dm->dmPrintQuality = dm->dmYResolution = p.pdf ? 600 : 300;
+    dm->dmColor = !is_cups || q.color ? 2 /* DMCOLOR_COLOR */ : 1;
+    dm->dmDuplex = 1; dm->dmTTOption = 1 /* DMTT_BITMAP */; dm->dmCollate = 1;
+    copy_w(dm->dmFormName, wstr_of(tt_form_by_id(paper)->name), 32);
+}
+/* the fields 'in' sets (within its dmSize), checked */
+enum { MIN_EXTENT = 100, MAX_EXTENT = 4318 };   /* tenths of a mm: 10 mm; tabloid's longer side, 431.8 mm */
+/* the most pixels one page raster may have: 80 Mpx = 320 MB at 32 bpp. Tabloid and A3 at 600 dpi
+   fit; larger sheets or resolutions render (and report LOGPIXELS) at a proportionally lower dpi */
+enum : long long { MAX_PAGE_PIXELS = 80LL * 1000 * 1000 };
+static void merge_devmode(tt_devmodew *dm, const tt_devmodew *in)
+{
+    DWORD f = in->dmFields;
+    if (in->dmSize < offsetof(tt_devmodew, dmFormName)) f &= ~(DWORD)DM_FORMNAME;
+    if (f & DM_ORIENTATION && (in->dmOrientation == 1 || in->dmOrientation == 2)) dm->dmOrientation = in->dmOrientation;
+    if (f & DM_FORMNAME && in->dmFormName[0]) {
+        if (const tt_form *fm = form_by_name(fixed_w(in->dmFormName, 32).c_str())) {
+            dm->dmPaperSize = fm->id; copy_w(dm->dmFormName, wstr_of(fm->name), 32);
+            dm->dmFields &= ~(DWORD)(DM_PAPERLENGTH | DM_PAPERWIDTH);
+        }
+    }
+    if (f & DM_PAPERSIZE) {
+        if (const tt_form *fm = tt_form_by_id(in->dmPaperSize)) {
+            dm->dmPaperSize = fm->id; copy_w(dm->dmFormName, wstr_of(fm->name), 32);
+            dm->dmFields &= ~(DWORD)(DM_PAPERLENGTH | DM_PAPERWIDTH);
+        }
+    }
+    /* a custom size (tenths of a millimetre), clamped to DC_MINEXTENT..DC_MAXEXTENT as drivers do */
+    if ((f & (DM_PAPERLENGTH | DM_PAPERWIDTH)) == (DM_PAPERLENGTH | DM_PAPERWIDTH) && in->dmPaperLength > 0 && in->dmPaperWidth > 0) {
+        auto clamp = [](short v) { return (short)(v < (short)MIN_EXTENT ? (short)MIN_EXTENT : v > (short)MAX_EXTENT ? (short)MAX_EXTENT : v); };
+        dm->dmPaperLength = clamp(in->dmPaperLength); dm->dmPaperWidth = clamp(in->dmPaperWidth);
+        dm->dmPaperSize = 256 /* DMPAPER_USER */; dm->dmFields |= DM_PAPERLENGTH | DM_PAPERWIDTH;
+        copy_w(dm->dmFormName, wstr_of(u"Custom"), 32);
+    }
+    if (f & DM_SCALE && in->dmScale >= 10 && in->dmScale <= 400) dm->dmScale = in->dmScale;
+    if (f & DM_COPIES && in->dmCopies >= 1) dm->dmCopies = in->dmCopies > 999 ? 999 : in->dmCopies;
+    if (f & DM_DEFAULTSOURCE) dm->dmDefaultSource = in->dmDefaultSource;
+    if (f & DM_PRINTQUALITY) {
+        short q = in->dmPrintQuality;
+        if (q < 0) q = q == -4 /* DMRES_HIGH */ ? 600 : q == -1 /* DRAFT */ || q == -2 /* LOW */ ? 150 : 300;
+        if (q >= 72 && q <= 1200) { dm->dmPrintQuality = q; if (!(f & DM_YRESOLUTION)) dm->dmYResolution = q; }
+    }
+    if (f & DM_YRESOLUTION && in->dmYResolution >= 72 && in->dmYResolution <= 1200) dm->dmYResolution = in->dmYResolution;
+    if (f & DM_COLOR && (in->dmColor == 1 || in->dmColor == 2)) dm->dmColor = in->dmColor;
+    if (f & DM_DUPLEX && in->dmDuplex >= 1 && in->dmDuplex <= 3) dm->dmDuplex = in->dmDuplex;
+    if (f & DM_TTOPTION && in->dmTTOption >= 1 && in->dmTTOption <= 4) dm->dmTTOption = in->dmTTOption;
+    if (f & DM_COLLATE && (in->dmCollate == 0 || in->dmCollate == 1)) dm->dmCollate = in->dmCollate;
+}
+bool tt_printer_devmode(const WCHAR *name, const void *in, bool wide, tt_devmodew *out)
+{
+    tt_printer_desc p;
+    if (!tt_printer_find(name, &p)) return false;
+    default_devmode(p, out);
+    if (in) {
+        tt_devmodew w;
+        if (wide) { size_t n = ((const tt_devmodew *)in)->dmSize; memset(&w, 0, sizeof(w)); memcpy(&w, in, n < sizeof(w) ? n : sizeof(w)); w.dmSize = (WORD)(n < sizeof(w) ? n : sizeof(w)); }
+        else tt_devmode_a_to_w((const tt_devmodea *)in, &w);
+        merge_devmode(out, &w);
+    }
+    return true;
+}
+/* the sheet in 1/1000 mm, oriented */
+static void sheet_size(const tt_devmodew *dm, int *w, int *h)
+{
+    if (dm->dmPaperSize == 256 && dm->dmPaperWidth > 0 && dm->dmPaperLength > 0) { *w = dm->dmPaperWidth * 100; *h = dm->dmPaperLength * 100; }
+    else { const tt_form *f = tt_form_by_id(dm->dmPaperSize); if (!f) f = tt_form_by_id(9); *w = f->w; *h = f->h; }
+    if (dm->dmOrientation == 2) { int t = *w; *w = *h; *h = t; }
+}
+void tt_devmode_metrics(const tt_devmodew *dm, tt_page_metrics *m)
+{
+    int w, h;
+    sheet_size(dm, &w, &h);
+    m->dpi_x = dm->dmPrintQuality > 0 ? dm->dmPrintQuality : 600;
+    m->dpi_y = dm->dmYResolution > 0 ? dm->dmYResolution : m->dpi_x;
+    long long px = ((long long)w * m->dpi_x / 25400) * ((long long)h * m->dpi_y / 25400);
+    if (px > MAX_PAGE_PIXELS) {   /* scale both resolutions by sqrt(MAX / px), rounded down */
+        double k = __builtin_sqrt((double)MAX_PAGE_PIXELS / (double)px);
+        m->dpi_x = (int)(m->dpi_x * k); m->dpi_y = (int)(m->dpi_y * k);
+        if (m->dpi_x < 1) m->dpi_x = 1;
+        if (m->dpi_y < 1) m->dpi_y = 1;
+    }
+    m->phys_w = (int)((long long)w * m->dpi_x / 25400); m->phys_h = (int)((long long)h * m->dpi_y / 25400);
+    m->off_x = m->off_y = 0;   /* the whole sheet: PDF pages, and CUPS fits them to the device */
+    m->res_w = m->phys_w; m->res_h = m->phys_h;
+    m->color = dm->dmColor != 1;
+}
+
+/* ================================================================== the PDF writer */
+
+namespace {
+struct pdf_writer {
+    FILE *f = nullptr;
+    std::vector<long long> offs { 0, 0, 0, 0 };   /* 1 catalog, 2 page tree, 3 info (64-bit: i386 too) */
+    std::vector<int> pages;
+    int obj() { offs.push_back(0); return (int)offs.size() - 1; }
+    void begin(int n) { offs[n] = (long long)ftello(f); fprintf(f, "%d 0 obj\n", n); }
+    void start(const tt_wstr &title)
+    {
+        fputs("%PDF-1.4\n%\xE2\xE3\xCF\xD3\n", f);
+        begin(3);
+        fputs("<< /Producer (Titania) /Title <FEFF", f);
+        for (WCHAR c : title) fprintf(f, "%04X", (unsigned)c);
+        time_t t = time(nullptr); struct tm tm; gmtime_r(&t, &tm);
+        fprintf(f, "> /CreationDate (D:%04d%02d%02d%02d%02d%02dZ) >>\nendobj\n", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+    }
+    static void pt(char *b, size_t n, long long px, int dpi)   /* pixels -> points, 2 decimals, locale-free */
+    {
+        long long c = px * 7200 / dpi;
+        snprintf(b, n, "%lld.%02lld", c / 100, c % 100);
+    }
+    bool page(const uint32_t *px, long pitch, int w, int h, int dpi_x, int dpi_y, bool color)
+    {
+        int img = obj(), len = obj(), content = obj(), pg = obj();
+        begin(img);
+        fprintf(f, "<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /%s /BitsPerComponent 8 /Filter /FlateDecode /Length %d 0 R >>\nstream\n",
+                w, h, color ? "DeviceRGB" : "DeviceGray", len);
+        long long start = (long long)ftello(f);
+        z_stream z = {};
+        if (deflateInit(&z, 6) != Z_OK) return false;
+        int bpp = color ? 3 : 1;
+        std::vector<uint8_t> row((size_t)w * bpp), out(65536);
+        bool ok = true;
+        for (int y = 0; y < h && ok; y++) {
+            const uint32_t *s = px + (long)y * pitch;
+            uint8_t *d = row.data();
+            for (int x = 0; x < w; x++) {
+                uint32_t p = s[x];
+                uint8_t r = (uint8_t)(p >> 16), g = (uint8_t)(p >> 8), b = (uint8_t)p;
+                if (color) { d[0] = r; d[1] = g; d[2] = b; d += 3; }
+                else *d++ = (uint8_t)((r * 299 + g * 587 + b * 114) / 1000);
+            }
+            z.next_in = row.data(); z.avail_in = (uInt)row.size();
+            int flush = y == h - 1 ? Z_FINISH : Z_NO_FLUSH;
+            do {
+                z.next_out = out.data(); z.avail_out = (uInt)out.size();
+                if (deflate(&z, flush) == Z_STREAM_ERROR) { ok = false; break; }
+                size_t n = out.size() - z.avail_out;
+                if (n && fwrite(out.data(), 1, n, f) != n) { ok = false; break; }
+            } while (z.avail_out == 0 || (flush == Z_FINISH && z.avail_in));
+        }
+        deflateEnd(&z);
+        if (!ok) return false;
+        long long length = (long long)ftello(f) - start;
+        fputs("\nendstream\nendobj\n", f);
+        begin(len); fprintf(f, "%lld\nendobj\n", length);
+        char pw[32], ph[32];
+        pt(pw, sizeof(pw), w, dpi_x); pt(ph, sizeof(ph), h, dpi_y);
+        char cs[128];
+        int cn = snprintf(cs, sizeof(cs), "q %s 0 0 %s 0 0 cm /Im0 Do Q", pw, ph);
+        begin(content); fprintf(f, "<< /Length %d >>\nstream\n%s\nendstream\nendobj\n", cn, cs);
+        begin(pg);
+        fprintf(f, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %s %s] /Resources << /XObject << /Im0 %d 0 R >> >> /Contents %d 0 R >>\nendobj\n", pw, ph, img, content);
+        pages.push_back(pg);
+        return !ferror(f);
+    }
+    bool finish()
+    {
+        begin(1); fputs("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n", f);
+        begin(2); fputs("<< /Type /Pages /Kids [", f);
+        for (int p : pages) fprintf(f, " %d 0 R", p);
+        fprintf(f, " ] /Count %d >>\nendobj\n", (int)pages.size());
+        long long xref = (long long)ftello(f);
+        fprintf(f, "xref\n0 %d\n0000000000 65535 f \n", (int)offs.size());
+        for (size_t i = 1; i < offs.size(); i++) fprintf(f, "%010lld 00000 n \n", offs[i]);
+        fprintf(f, "trailer\n<< /Size %d /Root 1 0 R /Info 3 0 R >>\nstartxref\n%lld\n%%%%EOF\n", (int)offs.size(), xref);
+        return !ferror(f);
+    }
+};
+}   /* namespace */
+
+/* ================================================================== jobs */
+
+struct tt_print_job {
+    int id = 0;
+    bool raw = false, pdf_started = false, to_cups = false;
+    std::string path, queue;   /* the output or spool file; the CUPS queue */
+    tt_wstr title;
+    tt_devmodew dm;
+    FILE *f = nullptr;
+    int spool_fd = -1;   /* CUPS: the unlinked spool file, handed over as /proc/self/fd/N */
+    pdf_writer pdf;
+};
+static int next_job_id(void) { static int n; return __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED); }
+static DWORD errno_error(int e) { return e == ENOENT || e == ENOTDIR ? 3 /* ERROR_PATH_NOT_FOUND */ : e == EACCES || e == EPERM || e == EROFS || e == EISDIR ? ERROR_ACCESS_DENIED_ : e == ENOSPC ? 112 /* ERROR_DISK_FULL */ : ERROR_WRITE_FAULT_; }
+
+/* the save dialog for "Microsoft Print to PDF" and "print to file": the Windows path, or empty (cancelled) */
+static tt_wstr ask_output_file(const tt_wstr &title)
+{
+    struct OFN_ { DWORD lStructSize; HWND hwndOwner; HINSTANCE hInstance; const WCHAR *lpstrFilter; WCHAR *lpstrCustomFilter; DWORD nMaxCustFilter, nFilterIndex;
+                  WCHAR *lpstrFile; DWORD nMaxFile; WCHAR *lpstrFileTitle; DWORD nMaxFileTitle; const WCHAR *lpstrInitialDir, *lpstrTitle; DWORD Flags;
+                  WORD nFileOffset, nFileExtension; const WCHAR *lpstrDefExt; LPARAM lCustData; void *lpfnHook; const WCHAR *lpTemplateName;
+                  void *pvReserved; DWORD dwReserved, FlagsEx; };
+    UI("comdlg32", GetSaveFileNameW, BOOL (WINAPI *)(OFN_ *));
+    UI("user32", GetActiveWindow, HWND (WINAPI *)(void));
+    WCHAR file[1024] = {};
+    tt_wstr base = title.empty() ? wstr_of(u"Untitled") : title;
+    for (WCHAR &c : base) if (c < 32 || wcschr(L"\\/:*?\"<>|", (wchar_t)c)) c = '_';
+    if (base.size() > 200) base.resize(200);
+    base += wstr_of(u".pdf");
+    copy_w(file, base, 1024);
+    OFN_ o = {};
+    o.lStructSize = sizeof(o); o.hwndOwner = GetActiveWindow_ ? GetActiveWindow_() : nullptr;
+    o.lpstrFilter = (const WCHAR *)u"PDF Document (*.pdf)\0*.pdf\0";
+    o.lpstrFile = file; o.nMaxFile = 1024; o.lpstrTitle = (const WCHAR *)u"Save Print Output As";
+    o.Flags = 0x2 /* OFN_OVERWRITEPROMPT */ | 0x800 /* OFN_PATHMUSTEXIST */ | 0x8 /* OFN_NOCHANGEDIR */ | 0x80000 /* OFN_EXPLORER */;
+    o.lpstrDefExt = (const WCHAR *)u"pdf";
+    if (!GetSaveFileNameW_ || !GetSaveFileNameW_(&o)) return tt_wstr();
+    return file;
+}
+/* "LPT1:", "cups:queue", "nul:": a port, not a file */
+static bool is_port(const WCHAR *s)
+{
+    size_t n = wlen(s);
+    if (n < 2 || s[n - 1] != ':') return false;
+    for (size_t i = 0; i < n; i++) if (s[i] == '\\' || s[i] == '/' || s[i] == '.') return false;
+    return true;
+}
+
+tt_print_job *tt_print_job_start(const WCHAR *printer, const tt_devmodew *dm, const WCHAR *title, const WCHAR *output, bool raw)
+{
+    tt_printer_desc p;
+    if (!tt_printer_find(printer, &p)) return nullptr;
+    tt_print_job *j = new tt_print_job();
+    j->raw = raw; j->title = title ? title : tt_wstr();
+    if (dm) j->dm = *dm; else default_devmode(p, &j->dm);
+    tt_wstr out = output && *output ? output : tt_wstr();
+    bool prompt = (out.empty() && p.pdf) || same_name(wstr_of(u"FILE:"), out.c_str()) || same_name(wstr_of(u"PORTPROMPT:"), out.c_str());
+    if (prompt) {
+        out = ask_output_file(j->title);
+        if (out.empty()) { delete j; tt_set_last_error(ERROR_CANCELLED_); return nullptr; }
+    }
+    if (same_name(wstr_of(u"NUL:"), out.c_str()) || same_name(wstr_of(u"NUL"), out.c_str())) out = wstr_of(u"Z:\\dev\\null");   /* discarded */
+    else if (!out.empty() && is_port(out.c_str())) out.clear();   /* a port name: the printer's own destination */
+    if (out.empty()) {   /* a CUPS queue: spool to a temporary file */
+        cups_queue q;
+        if (!cups_queue_of(p.name.c_str(), &q)) { delete j; tt_set_last_error(ERROR_INVALID_PRINTER_NAME_); return nullptr; }
+        const char *tmp = getenv("TMPDIR");
+        std::string t = std::string(tmp && *tmp ? tmp : "/tmp") + "/titania-print-XXXXXX";
+        int fd = mkostemp(&t[0], O_CLOEXEC);
+        if (fd < 0) { DWORD e = errno_error(errno); delete j; tt_set_last_error(e); return nullptr; }
+        unlink(t.c_str());   /* nothing left behind if the process dies mid-job */
+        int wfd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        j->f = wfd >= 0 ? fdopen(wfd, "wb") : nullptr;
+        if (!j->f) { if (wfd >= 0) close(wfd); close(fd); delete j; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+        j->spool_fd = fd;
+        j->path = "/proc/self/fd/" + std::to_string(fd); j->queue = q.queue; j->to_cups = true;
+    } else {
+        tt::U8 u(out.c_str());
+        char *up = u.c_str() ? tt_win_to_unix(u.c_str()) : nullptr;
+        if (!up) { delete j; tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return nullptr; }
+        j->path = up; free(up);
+        j->f = fopen(j->path.c_str(), "wb");
+        if (!j->f) { DWORD e = errno_error(errno); delete j; tt_set_last_error(e); return nullptr; }
+    }
+    j->pdf.f = j->f;
+    j->id = next_job_id();
+    return j;
+}
+int tt_print_job_id(const tt_print_job *j) { return j->id; }
+bool tt_print_job_write(tt_print_job *j, const void *data, size_t n)
+{
+    if (n && fwrite(data, 1, n, j->f) != n) { tt_set_last_error(errno_error(errno)); return false; }
+    return true;
+}
+bool tt_print_job_page(tt_print_job *j, const uint32_t *px, long pitch, int w, int h, int dpi_x, int dpi_y)
+{
+    if (!j->pdf_started) { j->pdf.start(j->title); j->pdf_started = true; }
+    if (!j->pdf.page(px, pitch, w, h, dpi_x, dpi_y, j->dm.dmColor != 1)) { tt_set_last_error(errno_error(errno)); return false; }
+    return true;
+}
+static void job_free(tt_print_job *j, bool remove)
+{
+    if (j->f) fclose(j->f);
+    if (j->spool_fd >= 0) close(j->spool_fd);   /* already unlinked */
+    else if (remove && !j->path.empty() && j->path != "/dev/null") unlink(j->path.c_str());
+    delete j;
+}
+void tt_print_job_abort(tt_print_job *j) { job_free(j, true); }
+static bool cups_submit(tt_print_job *j)
+{
+    const cups_api *c = cups();
+    if (!c) { tt_set_last_error(ERROR_INVALID_PRINTER_NAME_); return false; }
+    std::vector<std::pair<std::string, std::string>> kv;
+    char n[16];
+    snprintf(n, sizeof(n), "%d", j->dm.dmCopies > 1 ? j->dm.dmCopies : 1);
+    kv.push_back({ "copies", n });
+    if (j->raw) kv.push_back({ "raw", "true" });
+    else {
+        for (size_t f = 0; f < sizeof(forms) / sizeof(forms[0]); f++) if (forms[f].id == j->dm.dmPaperSize) kv.push_back({ "media", pwg_media[f] });
+        kv.push_back({ "sides", j->dm.dmDuplex == 2 ? (j->dm.dmOrientation == 2 ? "two-sided-short-edge" : "two-sided-long-edge")
+                               : j->dm.dmDuplex == 3 ? (j->dm.dmOrientation == 2 ? "two-sided-long-edge" : "two-sided-short-edge") : "one-sided" });
+        kv.push_back({ "multiple-document-handling", j->dm.dmCollate ? "separate-documents-collated-copies" : "separate-documents-uncollated-copies" });
+        if (j->dm.dmColor == 1) kv.push_back({ "print-color-mode", "monochrome" });
+    }
+    std::vector<cups_option_> opts;
+    for (auto &p : kv) opts.push_back({ &p.first[0], &p.second[0] });
+    std::string title = to_u8(j->title.empty() ? wstr_of(u"Untitled") : j->title);
+    int id = c->PrintFile(j->queue.c_str(), j->path.c_str(), title.c_str(), (int)opts.size(), opts.data());
+    if (id <= 0) {
+        tt_log("winspool: CUPS refused the job for %s: %s\n", j->queue.c_str(), c->LastErrorString ? c->LastErrorString() : "?");
+        tt_set_last_error(ERROR_PRINT_CANCELLED_);
+        return false;
+    }
+    return true;
+}
+bool tt_print_job_end(tt_print_job *j)
+{
+    bool ok = true;
+    if (!j->raw) {
+        if (!j->pdf_started) { j->pdf.start(j->title); j->pdf_started = true; }
+        ok = j->pdf.finish();
+    }
+    if (fflush(j->f) || ferror(j->f)) ok = false;
+    DWORD e = ok ? 0 : errno_error(errno);
+    int r = fclose(j->f); j->f = nullptr;
+    if (r) { ok = false; e = errno_error(errno); }
+    if (ok && j->to_cups) ok = cups_submit(j), e = ok ? 0 : tt_get_last_error();
+    job_free(j, !ok || j->to_cups);
+    if (!ok) tt_set_last_error(e);
+    return ok;
+}
+
+/* ================================================================== printer handles */
+
+namespace {
+struct prn_handle {
+    std::atomic<int> refs { 1 };   /* the open handle, plus one per call in progress */
+    std::recursive_mutex mu;       /* held for the body of every call on the handle (recursive: the save
+                                      dialog of StartDocPrinter pumps messages) */
+    bool closed = false;           /* ClosePrinter ran: calls that waited on mu fail */
+    bool server = false;
+    tt_printer_desc p;
+    tt_devmodew dm;              /* PRINTER_DEFAULTS' DEVMODE merged with the printer's */
+    tt_print_job *job = nullptr; /* StartDocPrinter */
+    bool in_page = false;
+    struct added { int id; std::string path; };
+    std::vector<added> added_jobs;   /* AddJob, waiting for ScheduleJob */
+};
+std::mutex handles_mu;
+std::set<prn_handle *> handles;
+void unref(prn_handle *h) { if (h->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete h; }
+/* one call's use of a printer handle: counted (ClosePrinter never frees it under us) and locked */
+class handle_use {
+    prn_handle *p = nullptr;
+public:
+    explicit handle_use(HANDLE hp)
+    {
+        {
+            std::lock_guard<std::mutex> g(handles_mu);
+            if (hp && handles.count((prn_handle *)hp)) { p = (prn_handle *)hp; p->refs.fetch_add(1, std::memory_order_relaxed); }
+        }
+        if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return; }
+        p->mu.lock();
+        if (p->closed) { p->mu.unlock(); unref(p); p = nullptr; tt_set_last_error(ERROR_INVALID_HANDLE); }
+    }
+    ~handle_use() { if (p) { p->mu.unlock(); unref(p); } }
+    handle_use(const handle_use &) = delete;
+    handle_use &operator=(const handle_use &) = delete;
+    explicit operator bool() const { return p != nullptr; }
+    prn_handle *operator->() const { return p; }
+};
+}   /* namespace */
+
+/* PRINTER_DEFAULTSW / A: pDatatype, pDevMode, DesiredAccess */
+struct printer_defaults_ { void *pDatatype; void *pDevMode; DWORD DesiredAccess; };
+
+static BOOL open_printer(const WCHAR *name, HANDLE *out, const printer_defaults_ *def, bool wide)
+{
+    if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *out = nullptr;
+    prn_handle *h = new prn_handle();
+    if (!name || !*name) h->server = true;   /* the local print server */
+    else {
+        if (!tt_printer_devmode(name, def ? def->pDevMode : nullptr, wide, &h->dm) || !tt_printer_find(name, &h->p)) { delete h; tt_set_last_error(ERROR_INVALID_PRINTER_NAME_); return FALSE; }
+    }
+    { std::lock_guard<std::mutex> g(handles_mu); handles.insert(h); }
+    *out = (HANDLE)h;
+    return TRUE;
+}
+static WINAPI BOOL tt_OpenPrinterW(LPWSTR name, HANDLE *h, void *def) { return open_printer(name, h, (const printer_defaults_ *)def, true); }
+static WINAPI BOOL tt_OpenPrinterA(LPSTR name, HANDLE *h, void *def)
+{
+    tt_wstr w = from_acp(name);
+    return open_printer(name ? w.c_str() : nullptr, h, (const printer_defaults_ *)def, false);
+}
+static WINAPI BOOL tt_OpenPrinter2W(LPWSTR name, HANDLE *h, void *def, void *opts) { (void)opts; return tt_OpenPrinterW(name, h, def); }
+static WINAPI BOOL tt_OpenPrinter2A(LPSTR name, HANDLE *h, void *def, void *opts) { (void)opts; return tt_OpenPrinterA(name, h, def); }
+static WINAPI BOOL tt_ClosePrinter(HANDLE hp)
+{
+    prn_handle *h;
+    {
+        std::lock_guard<std::mutex> g(handles_mu);
+        h = (prn_handle *)hp;
+        if (!hp || !handles.count(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        handles.erase(h);   /* new calls fail; calls in progress finish first (mu) */
+    }
+    {
+        std::lock_guard<std::recursive_mutex> g(h->mu);
+        h->closed = true;
+        if (h->job) tt_print_job_abort(h->job);   /* an unfinished document is cancelled */
+        h->job = nullptr;
+        for (auto &a : h->added_jobs) unlink(a.path.c_str());
+        h->added_jobs.clear();
+    }
+    unref(h);
+    return TRUE;
+}
+
+/* ---- packing structures and their strings into the caller's buffer */
+namespace {
+struct packer {
+    uint8_t *buf; DWORD cb; size_t need = 0;   /* structures first, strings and DEVMODEs after them */
+    size_t tail;
+    bool wide;
+    packer(void *b, DWORD n, size_t structs, bool w) : buf((uint8_t *)b), cb(n), tail(structs), wide(w) { need = structs; }
+    bool fits() const { return buf && need <= cb; }
+    void *str(const tt_wstr &s)
+    {
+        size_t off = need, n;
+        std::string a;
+        if (wide) n = (s.size() + 1) * 2;
+        else { a = to_acp(s); n = a.size() + 1; }
+        if (wide && off & 1) off++;
+        need = off + n;
+        if (!fits()) return nullptr;
+        if (wide) memcpy(buf + off, s.c_str(), n); else memcpy(buf + off, a.c_str(), n);
+        return buf + off;
+    }
+    void *devmode(const tt_devmodew *dm)
+    {
+        size_t off = (need + sizeof(void *) - 1) & ~(sizeof(void *) - 1), n = wide ? sizeof(tt_devmodew) : sizeof(tt_devmodea);
+        need = off + n;
+        if (!fits()) return nullptr;
+        if (wide) memcpy(buf + off, dm, n);
+        else { tt_devmodea a; tt_devmode_w_to_a(dm, &a); memcpy(buf + off, &a, n); }
+        return buf + off;
+    }
+};
+struct printer_info_1 { DWORD Flags; void *pDescription, *pName, *pComment; };
+struct printer_info_2 { void *pServerName, *pPrinterName, *pShareName, *pPortName, *pDriverName, *pComment, *pLocation, *pDevMode, *pSepFile, *pPrintProcessor,
+                        *pDatatype, *pParameters, *pSecurityDescriptor; DWORD Attributes, Priority, DefaultPriority, StartTime, UntilTime, Status, cJobs, AveragePPM; };
+struct printer_info_4 { void *pPrinterName, *pServerName; DWORD Attributes; };
+struct printer_info_5 { void *pPrinterName, *pPortName; DWORD Attributes, DeviceNotSelectedTimeout, TransmissionRetryTimeout; };
+struct printer_info_6 { DWORD dwStatus; };
+struct printer_info_8 { void *pDevMode; };
+size_t info_size(DWORD level)
+{
+    switch (level) {
+    case 1: return sizeof(printer_info_1); case 2: return sizeof(printer_info_2); case 4: return sizeof(printer_info_4);
+    case 5: return sizeof(printer_info_5); case 6: return sizeof(printer_info_6); case 8: case 9: return sizeof(printer_info_8);
+    }
+    return 0;
+}
+/* one printer's structure at 'at' (when everything fits) */
+void pack_printer(packer &pk, uint8_t *at, DWORD level, const tt_printer_desc &p, const tt_devmodew *dm)
+{
+    bool w = pk.fits();
+    switch (level) {
+    case 1: {
+        printer_info_1 i = {};
+        i.Flags = 0x00800000 /* PRINTER_ENUM_ICON8 */;
+        tt_wstr desc = p.name + wstr_of(u",") + p.driver + wstr_of(u",") + p.location;
+        i.pDescription = pk.str(desc); i.pName = pk.str(p.name); i.pComment = pk.str(p.comment);
+        if (w && pk.fits()) memcpy(at, &i, sizeof(i));
+        break;
+    }
+    case 2: {
+        printer_info_2 i = {};
+        i.pPrinterName = pk.str(p.name); i.pShareName = pk.str(tt_wstr()); i.pPortName = pk.str(p.port); i.pDriverName = pk.str(p.driver);
+        i.pComment = pk.str(p.comment); i.pLocation = pk.str(p.location); i.pDevMode = pk.devmode(dm); i.pSepFile = pk.str(tt_wstr());
+        i.pPrintProcessor = pk.str(wstr_of(u"winprint")); i.pDatatype = pk.str(wstr_of(u"RAW")); i.pParameters = pk.str(tt_wstr());
+        i.Attributes = p.attributes; i.Priority = 1; i.Status = p.status;
+        if (w && pk.fits()) memcpy(at, &i, sizeof(i));
+        break;
+    }
+    case 4: { printer_info_4 i = {}; i.pPrinterName = pk.str(p.name); i.Attributes = p.attributes; if (w && pk.fits()) memcpy(at, &i, sizeof(i)); break; }
+    case 5: {
+        printer_info_5 i = {}; i.pPrinterName = pk.str(p.name); i.pPortName = pk.str(p.port); i.Attributes = p.attributes;
+        i.DeviceNotSelectedTimeout = 15000; i.TransmissionRetryTimeout = 45000;
+        if (w && pk.fits()) memcpy(at, &i, sizeof(i));
+        break;
+    }
+    case 6: { printer_info_6 i = { p.status }; if (w && pk.fits()) memcpy(at, &i, sizeof(i)); break; }
+    case 8: case 9: { printer_info_8 i = {}; i.pDevMode = pk.devmode(dm); if (w && pk.fits()) memcpy(at, &i, sizeof(i)); break; }
+    }
+}
+}   /* namespace */
+
+static BOOL enum_printers(DWORD flags, const WCHAR *name, DWORD level, void *buf, DWORD cb, DWORD *needed, DWORD *returned, bool wide)
+{
+    if (!needed || !returned) { tt_set_last_error(RPC_X_NULL_REF_POINTER_); return FALSE; }
+    if (level != 1 && level != 2 && level != 4 && level != 5) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
+    if (!buf && cb) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return FALSE; }
+    *returned = 0;
+    std::vector<tt_printer_desc> list;
+    bool local_server = !name || !*name || (name[0] == '\\' && name[1] == '\\');   /* this machine: no remote servers */
+    if ((flags & (0x2 /* LOCAL */ | 0x8 /* NAME */)) && local_server) list = tt_printers();
+    else if (flags & 0x1 /* DEFAULT */) { for (const tt_printer_desc &d : tt_printers()) if (d.is_default) list.push_back(d); }
+    size_t sz = info_size(level);
+    packer pk(buf, cb, sz * list.size(), wide);
+    std::vector<tt_devmodew> dms(list.size());
+    for (size_t i = 0; i < list.size(); i++) {
+        default_devmode(list[i], &dms[i]);
+        pack_printer(pk, pk.buf ? pk.buf + i * sz : nullptr, level, list[i], &dms[i]);
+    }
+    *needed = (DWORD)pk.need;
+    if (!pk.fits() && pk.need) {
+        if (buf && cb >= sz * list.size()) memset(buf, 0, sz * list.size());   /* half-packed structures are not left behind */
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE;
+    }
+    *returned = (DWORD)list.size();
+    return TRUE;
+}
+static WINAPI BOOL tt_EnumPrintersW(DWORD flags, LPWSTR name, DWORD level, BYTE *buf, DWORD cb, DWORD *needed, DWORD *returned)
+{
+    return enum_printers(flags, name, level, buf, cb, needed, returned, true);
+}
+static WINAPI BOOL tt_EnumPrintersA(DWORD flags, LPSTR name, DWORD level, BYTE *buf, DWORD cb, DWORD *needed, DWORD *returned)
+{
+    tt_wstr w = from_acp(name);
+    return enum_printers(flags, name ? w.c_str() : nullptr, level, buf, cb, needed, returned, false);
+}
+
+static BOOL get_printer(HANDLE hp, DWORD level, void *buf, DWORD cb, DWORD *needed, bool wide)
+{
+    handle_use h(hp);
+    if (!h) return FALSE;
+    if (!needed) { tt_set_last_error(RPC_X_NULL_REF_POINTER_); return FALSE; }
+    if (h->server) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    size_t sz = info_size(level);
+    if (!sz) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
+    if (!buf && cb) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return FALSE; }
+    tt_printer_desc p;
+    if (!tt_printer_find(h->p.name.c_str(), &p)) p = h->p;   /* gone from CUPS since: what it was */
+    packer pk(buf, cb, sz, wide);
+    pack_printer(pk, (uint8_t *)buf, level, p, &h->dm);
+    *needed = (DWORD)pk.need;
+    if (!pk.fits()) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    return TRUE;
+}
+static WINAPI BOOL tt_GetPrinterW(HANDLE h, DWORD level, BYTE *buf, DWORD cb, DWORD *needed) { return get_printer(h, level, buf, cb, needed, true); }
+static WINAPI BOOL tt_GetPrinterA(HANDLE h, DWORD level, BYTE *buf, DWORD cb, DWORD *needed) { return get_printer(h, level, buf, cb, needed, false); }
+
+/* ---- the default printer */
+static WINAPI BOOL tt_GetDefaultPrinterW(LPWSTR buf, DWORD *size)
+{
+    if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt_wstr d = tt_printer_default();
+    DWORD n = (DWORD)d.size() + 1;
+    if (!buf || *size < n) { *size = n; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    memcpy(buf, d.c_str(), n * 2);
+    *size = n;
+    return TRUE;
+}
+static WINAPI BOOL tt_GetDefaultPrinterA(LPSTR buf, DWORD *size)
+{
+    if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::string d = to_acp(tt_printer_default());
+    DWORD n = (DWORD)d.size() + 1;
+    if (!buf || *size < n) { *size = n; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    memcpy(buf, d.c_str(), n);
+    *size = n;
+    return TRUE;
+}
+/* NULL or "": the first printer */
+static WINAPI BOOL tt_SetDefaultPrinterW(LPCWSTR name)
+{
+    tt_printer_desc p;
+    if (!name || !*name) p = tt_printers()[0];
+    else if (!tt_printer_find(name, &p)) return FALSE;
+    tt_wstr v = p.name + wstr_of(u",winspool,") + p.port;
+    UI("advapi32", RegSetKeyValueW, LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, const void *, DWORD));
+    if (!RegSetKeyValueW_ || RegSetKeyValueW_(HKCU_, (const WCHAR *)WINDOWS_KEY, (const WCHAR *)u"Device", 1 /* REG_SZ */, v.c_str(), (DWORD)(v.size() + 1) * 2)) {
+        tt_set_last_error(ERROR_ACCESS_DENIED_); return FALSE;
+    }
+    return TRUE;
+}
+static WINAPI BOOL tt_SetDefaultPrinterA(LPCSTR name) { tt_wstr w = from_acp(name); return tt_SetDefaultPrinterW(name ? w.c_str() : nullptr); }
+
+/* ---- DocumentProperties */
+enum { DM_OUT_BUFFER = 2, DM_IN_PROMPT = 4, DM_IN_BUFFER = 8 };
+static LONG document_properties(HWND owner, HANDLE hp, const WCHAR *device, void *out, const void *in, DWORD mode, bool wide)
+{
+    tt_wstr name;
+    tt_devmodew base;
+    if (hp) {
+        handle_use h(hp);   /* released before the dialog */
+        if (!h) return -1;
+        if (h->server) { tt_set_last_error(ERROR_INVALID_HANDLE); return -1; }
+        name = h->p.name; base = h->dm;
+    } else {
+        if (!device || !tt_printer_devmode(device, nullptr, true, &base)) { tt_set_last_error(ERROR_INVALID_PRINTER_NAME_); return -1; }
+        name = device;
+    }
+    LONG size = wide ? (LONG)sizeof(tt_devmodew) : (LONG)sizeof(tt_devmodea);
+    if (!mode || ((mode & DM_OUT_BUFFER) && !out)) return size;
+    tt_devmodew dm = base;
+    if (mode & DM_IN_BUFFER && in) {
+        tt_devmodew w;
+        if (wide) { size_t n = ((const tt_devmodew *)in)->dmSize; if (n > sizeof(w)) n = sizeof(w); memset(&w, 0, sizeof(w)); memcpy(&w, in, n); w.dmSize = (WORD)n; }
+        else tt_devmode_a_to_w((const tt_devmodea *)in, &w);
+        merge_devmode(&dm, &w);
+    }
+    LONG r = 1 /* IDOK */;
+    if (mode & DM_IN_PROMPT) { (void)owner; TT_FIXME("DocumentProperties: no printer properties dialog yet\n"); }
+    if (mode & DM_OUT_BUFFER && r == 1) {
+        if (wide) memcpy(out, &dm, sizeof(dm));
+        else { tt_devmodea a; tt_devmode_w_to_a(&dm, &a); memcpy(out, &a, sizeof(a)); }
+    }
+    return r;
+}
+static WINAPI LONG tt_DocumentPropertiesW(HWND w, HANDLE h, LPWSTR name, void *out, void *in, DWORD mode) { return document_properties(w, h, name, out, in, mode, true); }
+static WINAPI LONG tt_DocumentPropertiesA(HWND w, HANDLE h, LPSTR name, void *out, void *in, DWORD mode)
+{
+    tt_wstr n = from_acp(name);
+    return document_properties(w, h, name ? n.c_str() : nullptr, out, in, mode, false);
+}
+static WINAPI LONG tt_AdvancedDocumentPropertiesW(HWND w, HANDLE h, LPWSTR name, void *out, void *in)
+{
+    return document_properties(w, h, name, out, in, DM_IN_PROMPT | DM_OUT_BUFFER | (in ? DM_IN_BUFFER : 0), true) == 1 ? 1 : 0;
+}
+static WINAPI BOOL tt_IsValidDevmodeW(const void *dm, size_t size)
+{
+    const tt_devmodew *d = (const tt_devmodew *)dm;
+    return d && size >= offsetof(tt_devmodew, dmFields) + 4 && d->dmSize >= offsetof(tt_devmodew, dmFormName) && d->dmSize <= sizeof(tt_devmodew) &&
+           (size_t)d->dmSize + d->dmDriverExtra <= size;
+}
+static WINAPI BOOL tt_IsValidDevmodeA(const void *dm, size_t size)
+{
+    const tt_devmodea *d = (const tt_devmodea *)dm;
+    return d && size >= offsetof(tt_devmodea, dmFields) + 4 && d->dmSize >= offsetof(tt_devmodea, dmFormName) && d->dmSize <= sizeof(tt_devmodea) &&
+           (size_t)d->dmSize + d->dmDriverExtra <= size;
+}
+
+/* ---- DeviceCapabilities */
+static int device_caps(const WCHAR *device, WORD cap, void *out, const void *devmode, bool wide)
+{
+    tt_printer_desc p;
+    tt_devmodew dm;
+    if (!device || !tt_printer_find(device, &p) || !tt_printer_devmode(device, devmode, wide, &dm)) { tt_set_last_error(ERROR_INVALID_PRINTER_NAME_); return -1; }
+    cups_queue q;
+    bool is_cups = !p.pdf && cups_queue_of(p.name.c_str(), &q);
+    int nf; const tt_form *fl = tt_forms(&nf);
+    auto names = [&](int count, int width, auto get) {
+        if (out) for (int i = 0; i < count; i++) {
+            tt_wstr s = get(i);
+            if (wide) { WCHAR *d = (WCHAR *)out + i * width; memset(d, 0, width * 2); memcpy(d, s.c_str(), (s.size() < (size_t)width ? s.size() : width - 1) * 2); }
+            else { char *d = (char *)out + i * width; std::string a = to_acp(s); memset(d, 0, width); memcpy(d, a.c_str(), a.size() < (size_t)width ? a.size() : width - 1); }
+        }
+        return count;
+    };
+    switch (cap) {
+    case 1: return (int)DM_SUPPORTED;                                    /* DC_FIELDS */
+    case 2: if (out) for (int i = 0; i < nf; i++) ((WORD *)out)[i] = (WORD)fl[i].id; return nf;   /* DC_PAPERS */
+    case 3: if (out) for (int i = 0; i < nf; i++) ((POINT *)out)[i] = { fl[i].w / 100, fl[i].h / 100 }; return nf;   /* DC_PAPERSIZE (0.1 mm) */
+    case 4: return (int)((DWORD)MIN_EXTENT << 16 | MIN_EXTENT);         /* DC_MINEXTENT: 10 x 10 mm */
+    case 5: return (int)((DWORD)MAX_EXTENT << 16 | MAX_EXTENT);         /* DC_MAXEXTENT: tabloid's longer side both ways */
+    case 6: if (out) ((WORD *)out)[0] = 15 /* DMBIN_FORMSOURCE */; return 1;   /* DC_BINS */
+    case 7: return is_cups && q.duplex ? 1 : 0;                         /* DC_DUPLEX */
+    case 8: return wide ? (int)sizeof(tt_devmodew) : (int)sizeof(tt_devmodea);   /* DC_SIZE */
+    case 9: return 0;                                                    /* DC_EXTRA */
+    case 10: return 0x401;                                               /* DC_VERSION */
+    case 11: return 0x400;                                               /* DC_DRIVER */
+    case 12: return names(1, 24, [](int) { return wstr_of(u"Automatically Select"); });   /* DC_BINNAMES */
+    case 13: {                                                           /* DC_ENUMRESOLUTIONS: LONG pairs */
+        static const LONG pdf_res[] = { 600, 600 }, cups_res[] = { 300, 300, 600, 600 };
+        const LONG *r = p.pdf ? pdf_res : cups_res; int n = p.pdf ? 1 : 2;
+        if (out) memcpy(out, r, n * 2 * sizeof(LONG));
+        return n;
+    }
+    case 14: return 0;                                                   /* DC_FILEDEPENDENCIES */
+    case 15: return 0x1;                                                 /* DC_TRUETYPE: DCTT_BITMAP */
+    case 16: case 29: return names(nf, 64, [&](int i) { return wstr_of(fl[i].name); });   /* DC_PAPERNAMES, DC_MEDIAREADY */
+    case 17: return 90;                                                  /* DC_ORIENTATION */
+    case 18: return p.pdf ? 1 : 999;                                     /* DC_COPIES */
+    case 20: return 1;                                                   /* DC_EMF_COMPLIANT */
+    case 22: return p.pdf ? 0 : 1;                                       /* DC_COLLATE */
+    case 26: case 27: case 28: case 30: case 31: return 0;               /* DC_PRINTRATE(UNIT), DC_PRINTERMEM, DC_STAPLE, DC_PRINTRATEPPM */
+    case 32: return dm.dmColor != 1 || p.pdf ? 1 : (is_cups && q.color ? 1 : 0);   /* DC_COLORDEVICE */
+    case 33: if (out) ((DWORD *)out)[0] = 1; return 1;                  /* DC_NUP */
+    case 34: case 35: return 0;                                          /* DC_MEDIATYPENAMES, DC_MEDIATYPES */
+    }
+    tt_set_last_error(ERROR_NOT_SUPPORTED_);
+    return -1;
+}
+static WINAPI int tt_DeviceCapabilitiesW(LPCWSTR device, LPCWSTR port, WORD cap, LPWSTR out, const void *dm) { (void)port; return device_caps(device, cap, out, dm, true); }
+static WINAPI int tt_DeviceCapabilitiesA(LPCSTR device, LPCSTR port, WORD cap, LPSTR out, const void *dm)
+{
+    (void)port;
+    tt_wstr d = from_acp(device);
+    return device_caps(device ? d.c_str() : nullptr, cap, out, dm, false);
+}
+
+/* ---- forms */
+namespace { struct form_info_1 { DWORD Flags; void *pName; SIZE Size; RECT ImageableArea; }; }
+static void pack_form(packer &pk, uint8_t *at, const tt_form &f)
+{
+    bool w = pk.fits();
+    form_info_1 i = {};
+    i.Flags = 1 /* FORM_BUILTIN */;
+    i.pName = pk.str(wstr_of(f.name));
+    i.Size = { f.w, f.h }; i.ImageableArea = { 0, 0, f.w, f.h };
+    if (w && pk.fits()) memcpy(at, &i, sizeof(i));
+}
+static BOOL enum_forms(HANDLE hp, DWORD level, void *buf, DWORD cb, DWORD *needed, DWORD *returned, bool wide)
+{
+    if (!handle_use(hp)) return FALSE;
+    if (!needed || !returned) { tt_set_last_error(RPC_X_NULL_REF_POINTER_); return FALSE; }
+    if (level != 1) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
+    if (!buf && cb) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return FALSE; }
+    *returned = 0;
+    int n; const tt_form *fl = tt_forms(&n);
+    packer pk(buf, cb, sizeof(form_info_1) * n, wide);
+    for (int i = 0; i < n; i++) pack_form(pk, pk.buf ? pk.buf + i * sizeof(form_info_1) : nullptr, fl[i]);
+    *needed = (DWORD)pk.need;
+    if (!pk.fits()) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    *returned = (DWORD)n;
+    return TRUE;
+}
+static WINAPI BOOL tt_EnumFormsW(HANDLE h, DWORD level, BYTE *buf, DWORD cb, DWORD *needed, DWORD *returned) { return enum_forms(h, level, buf, cb, needed, returned, true); }
+static WINAPI BOOL tt_EnumFormsA(HANDLE h, DWORD level, BYTE *buf, DWORD cb, DWORD *needed, DWORD *returned) { return enum_forms(h, level, buf, cb, needed, returned, false); }
+static BOOL get_form(HANDLE hp, const WCHAR *name, DWORD level, void *buf, DWORD cb, DWORD *needed, bool wide)
+{
+    if (!handle_use(hp)) return FALSE;
+    if (!needed) { tt_set_last_error(RPC_X_NULL_REF_POINTER_); return FALSE; }
+    if (level != 1) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
+    const tt_form *f = name ? form_by_name(name) : nullptr;
+    if (!f) { tt_set_last_error(ERROR_INVALID_FORM_NAME_); return FALSE; }
+    packer pk(buf, cb, sizeof(form_info_1), wide);
+    pack_form(pk, (uint8_t *)buf, *f);
+    *needed = (DWORD)pk.need;
+    if (!pk.fits()) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    return TRUE;
+}
+static WINAPI BOOL tt_GetFormW(HANDLE h, LPWSTR name, DWORD level, BYTE *buf, DWORD cb, DWORD *needed) { return get_form(h, name, level, buf, cb, needed, true); }
+static WINAPI BOOL tt_GetFormA(HANDLE h, LPSTR name, DWORD level, BYTE *buf, DWORD cb, DWORD *needed)
+{
+    tt_wstr n = from_acp(name);
+    return get_form(h, name ? n.c_str() : nullptr, level, buf, cb, needed, false);
+}
+
+/* ---- raw jobs: StartDocPrinter / WritePrinter / EndDocPrinter */
+namespace { struct doc_info_1 { void *pDocName, *pOutputFile, *pDatatype; }; }
+static DWORD start_doc_printer(HANDLE hp, DWORD level, const doc_info_1 *di, bool wide)
+{
+    handle_use h(hp);
+    if (!h) return 0;
+    if (h->server) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    if (level != 1 && level != 2 && level != 3) { tt_set_last_error(ERROR_INVALID_LEVEL_); return 0; }
+    if (!di) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (h->job) { tt_set_last_error(ERROR_INVALID_PRINTER_STATE_); return 0; }
+    auto s = [&](void *p) { return !p ? tt_wstr() : wide ? tt_wstr((const WCHAR *)p) : from_acp((const char *)p); };
+    tt_wstr name = s(di->pDocName), output = s(di->pOutputFile), type = s(di->pDatatype);
+    if (!type.empty() && !same_name(wstr_of(u"RAW"), type.c_str())) { tt_set_last_error(ERROR_INVALID_DATATYPE_); return 0; }
+    tt_print_job *j = tt_print_job_start(h->p.name.c_str(), &h->dm, name.c_str(), output.empty() ? nullptr : output.c_str(), true);
+    if (!j) return 0;
+    if (h->closed || h->job) {   /* closed or started again from the save dialog's message loop */
+        tt_print_job_abort(j);
+        tt_set_last_error(h->closed ? ERROR_INVALID_HANDLE : ERROR_INVALID_PRINTER_STATE_);
+        return 0;
+    }
+    h->job = j;
+    return (DWORD)tt_print_job_id(j);
+}
+static WINAPI DWORD tt_StartDocPrinterW(HANDLE h, DWORD level, BYTE *di) { return start_doc_printer(h, level, (const doc_info_1 *)di, true); }
+static WINAPI DWORD tt_StartDocPrinterA(HANDLE h, DWORD level, BYTE *di) { return start_doc_printer(h, level, (const doc_info_1 *)di, false); }
+static WINAPI BOOL tt_StartPagePrinter(HANDLE hp)
+{
+    handle_use h(hp);
+    if (!h) return FALSE;
+    if (!h->job) { tt_set_last_error(ERROR_SPL_NO_STARTDOC_); return FALSE; }
+    h->in_page = true;
+    return TRUE;
+}
+static WINAPI BOOL tt_EndPagePrinter(HANDLE hp)
+{
+    handle_use h(hp);
+    if (!h) return FALSE;
+    if (!h->job) { tt_set_last_error(ERROR_SPL_NO_STARTDOC_); return FALSE; }
+    h->in_page = false;
+    return TRUE;
+}
+static WINAPI BOOL tt_WritePrinter(HANDLE hp, void *data, DWORD n, DWORD *written)
+{
+    handle_use h(hp);
+    if (!h) return FALSE;
+    if (!written) { tt_set_last_error(RPC_X_NULL_REF_POINTER_); return FALSE; }
+    *written = 0;
+    if (!h->job) { tt_set_last_error(ERROR_SPL_NO_STARTDOC_); return FALSE; }
+    if (n && !data) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_print_job_write(h->job, data, n)) return FALSE;
+    *written = n;
+    return TRUE;
+}
+static WINAPI BOOL tt_EndDocPrinter(HANDLE hp)
+{
+    handle_use h(hp);
+    if (!h) return FALSE;
+    if (!h->job) { tt_set_last_error(ERROR_SPL_NO_STARTDOC_); return FALSE; }
+    tt_print_job *j = h->job;
+    h->job = nullptr; h->in_page = false;
+    return tt_print_job_end(j);
+}
+static WINAPI BOOL tt_AbortPrinter(HANDLE hp)
+{
+    handle_use h(hp);
+    if (!h) return FALSE;
+    if (!h->job) { tt_set_last_error(ERROR_SPL_NO_STARTDOC_); return FALSE; }
+    tt_print_job_abort(h->job);
+    h->job = nullptr; h->in_page = false;
+    return TRUE;
+}
+
+/* ---- AddJob / ScheduleJob: the program writes the spool file itself */
+static BOOL add_job(HANDLE hp, DWORD level, void *buf, DWORD cb, DWORD *needed, bool wide)
+{
+    handle_use h(hp);
+    if (!h) return FALSE;
+    if (h->server) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!needed) { tt_set_last_error(RPC_X_NULL_REF_POINTER_); return FALSE; }
+    if (level != 1) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
+    if (!buf && cb) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return FALSE; }
+    struct addjob_info_1 { void *Path; DWORD JobId; };
+    const char *tmp = getenv("TMPDIR");
+    std::string spl = std::string(tmp && *tmp ? tmp : "/tmp") + "/titania-spool-XXXXXX.spl";
+    int fd = mkstemps(&spl[0], 4);
+    if (fd < 0) { tt_set_last_error(errno_error(errno)); return FALSE; }
+    close(fd);
+    char *win = tt_unix_to_win(spl.c_str());
+    tt_wstr wp = from_u8(win ? win : ""); free(win);
+    packer pk(buf, cb, sizeof(addjob_info_1), wide);
+    addjob_info_1 i = {};
+    i.Path = pk.str(wp);
+    *needed = (DWORD)pk.need;
+    if (!pk.fits()) { unlink(spl.c_str()); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    i.JobId = (DWORD)next_job_id();
+    memcpy(buf, &i, sizeof(i));
+    h->added_jobs.push_back({ (int)i.JobId, spl });
+    return TRUE;
+}
+static WINAPI BOOL tt_AddJobW(HANDLE h, DWORD level, BYTE *buf, DWORD cb, DWORD *needed) { return add_job(h, level, buf, cb, needed, true); }
+static WINAPI BOOL tt_AddJobA(HANDLE h, DWORD level, BYTE *buf, DWORD cb, DWORD *needed) { return add_job(h, level, buf, cb, needed, false); }
+static WINAPI BOOL tt_ScheduleJob(HANDLE hp, DWORD id)
+{
+    handle_use h(hp);
+    if (!h) return FALSE;
+    for (size_t i = 0; i < h->added_jobs.size(); i++) {
+        if (h->added_jobs[i].id != (int)id) continue;
+        std::string spl = h->added_jobs[i].path;
+        h->added_jobs.erase(h->added_jobs.begin() + i);
+        FILE *in = fopen(spl.c_str(), "rb");
+        if (!in) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return FALSE; }
+        tt_print_job *j = tt_print_job_start(h->p.name.c_str(), &h->dm, nullptr, nullptr, true);
+        bool ok = j != nullptr;
+        char b[65536]; size_t n;
+        while (ok && (n = fread(b, 1, sizeof(b), in)) > 0) ok = tt_print_job_write(j, b, n);
+        fclose(in); unlink(spl.c_str());
+        if (!j) return FALSE;
+        if (!ok) { DWORD e = tt_get_last_error(); tt_print_job_abort(j); tt_set_last_error(e); return FALSE; }
+        return tt_print_job_end(j);
+    }
+    tt_set_last_error(ERROR_INVALID_PARAMETER);
+    return FALSE;
+}
+
+TT_EXPORTS("winspool.drv", winspool,
+    TT_X(OpenPrinterW), TT_X(OpenPrinterA), TT_X(OpenPrinter2W), TT_X(OpenPrinter2A), TT_X(ClosePrinter),
+    TT_X(EnumPrintersW), TT_X(EnumPrintersA), TT_X(GetPrinterW), TT_X(GetPrinterA),
+    TT_X(GetDefaultPrinterW), TT_X(GetDefaultPrinterA), TT_X(SetDefaultPrinterW), TT_X(SetDefaultPrinterA),
+    TT_X(DocumentPropertiesW), TT_X(DocumentPropertiesA), TT_X(AdvancedDocumentPropertiesW), TT_X(IsValidDevmodeW), TT_X(IsValidDevmodeA),
+    TT_X(DeviceCapabilitiesW), TT_X(DeviceCapabilitiesA), TT_X(EnumFormsW), TT_X(EnumFormsA), TT_X(GetFormW), TT_X(GetFormA),
+    TT_X(StartDocPrinterW), TT_X(StartDocPrinterA), TT_X(StartPagePrinter), TT_X(EndPagePrinter), TT_X(WritePrinter),
+    TT_X(EndDocPrinter), TT_X(AbortPrinter), TT_X(AddJobW), TT_X(AddJobA), TT_X(ScheduleJob))
