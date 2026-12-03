@@ -230,7 +230,8 @@ Titania process without ptrace: the debuggee reports its own events.
   reports the running process (CREATE_PROCESS, its threads and DLLs) and breaks in through a
   thread at `DbgUiRemoteBreakin`.
 - **Stopping.** The reporting thread waits until `ContinueDebugEvent`; the other threads are
-  suspended meanwhile. `DBG_REPLY_LATER` makes the thread report the event again. Get/Set
+  frozen meanwhile, apart from their suspend counts (`tt_thread.dbg_frozen`: SuspendThread and
+  ResumeThread neither see nor lift it), and a thread that starts meanwhile stops before it runs. `DBG_REPLY_LATER` makes the thread report the event again. Get/Set
   ThreadContext of a thread stopped at an exception read and change the context it resumes with
   (also from a 64-bit debugger on a 32-bit debuggee, `Wow64GetThreadContext`; a 32-bit debugger
   can not debug a 64-bit process: ERROR_NOT_SUPPORTED).

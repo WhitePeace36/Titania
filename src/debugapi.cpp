@@ -10,12 +10,14 @@
  * thread (DbgUiRemoteBreakin) as on Windows.
  * An event goes out from the thread it is about, which waits for the debugger's ContinueDebugEvent. One event at a
  * time (the event lock), and every other program thread stops meanwhile (tt_freeze_others), as Windows freezes a
- * debuggee. A native thread, the port thread, reads what the debugger sends: a continue (it lets the others go,
- * releases the event lock and wakes the waiting thread, so a thread terminated while it waited holds nothing up),
- * detach, kill-on-exit, break-in. The port closing (the debugger ended) ends the debuggee with kill-on-exit (the
- * default), else detaches it. A thread stopped at an event shows the event's context to Get/SetThreadContext
- * (t->dbg_ctx): an exception's context is where the thread goes on with DBG_CONTINUE. DBG_REPLY_LATER: the thread
- * lets the others go and sends the event again (a debugger that suspended it first gets it after ResumeThread).
+ * debuggee: apart from the suspend counts (a debugger's SuspendThread/ResumeThread during the event change only them,
+ * the thread stays frozen until the continue), threads that start meanwhile stop before they run. A native thread,
+ * the port thread, reads what the debugger sends: a continue (it lets the others go, releases the event lock and wakes
+ * the waiting thread, so a thread terminated while it waited holds nothing up), detach, kill-on-exit, break-in. The
+ * port closing (the debugger ended) ends the debuggee with kill-on-exit (the default), else detaches it. A thread
+ * stopped at an event shows the event's context to Get/SetThreadContext (t->dbg_ctx): an exception's context is where
+ * the thread goes on with DBG_CONTINUE. DBG_REPLY_LATER: the thread lets the others go and sends the event again (a
+ * debugger that suspended it first gets it after ResumeThread).
  * The debugger: one debug object per thread (Windows keeps it in the TEB) with its debuggees' ports. WaitForDebugEvent
  * polls them and makes the event's handles (the process, a handle per thread (OpenThread's kind: the debuggee's broker
  * answers for its threads), the image file (the debuggee's descriptor, a regular file: the debugger opens no path it
@@ -160,7 +162,7 @@ void ev_unlock(void)
     if (__atomic_fetch_sub(&ev_lock_word, 1, __ATOMIC_RELEASE) != 1) { __atomic_store_n(&ev_lock_word, 0, __ATOMIC_RELEASE); tt_futex_wake(&ev_lock_word, 1); }
 }
 /* the event in flight (event lock): what its thread waits for */
-struct ev_wait { uint32_t done, status; void *frozen; bool exc; };
+struct ev_wait { uint32_t done, status; bool frozen, exc, locked; };   /* locked: its thread holds the event lock (send_event) */
 ev_wait *ev_current;
 
 void set_being_debugged(bool on)
@@ -168,16 +170,19 @@ void set_being_debugged(bool on)
     if (tt_peb) *(volatile uint8_t *)(tt_peb + PEB_BeingDebugged) = on ? 1 : 0;
     __atomic_store_n(&tt_dbg_on, on ? 1 : 0, __ATOMIC_RELEASE);
 }
-/* the event in flight is over: the others go on, the lock is free, its thread wakes (it may be gone: terminated) */
-void complete(ev_wait *w, uint32_t status)
+/* the event in flight is over: the others go on, the lock is free, its thread wakes (it may be gone: terminated). Only
+ * whoever takes w out of ev_current ends it (bug: a detach racing a failed send, or a stale w, unfroze and unlocked
+ * twice, the second time another event's freeze and lock, review 183 L3); false: someone else did. */
+bool complete(ev_wait *w, uint32_t status)
 {
+    ev_wait *cur = w;
+    if (!__atomic_compare_exchange_n(&ev_current, &cur, (ev_wait *)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return false;
     w->status = status;
-    void *f = w->frozen; w->frozen = NULL;
-    ev_current = NULL;
-    tt_unfreeze(f);
-    ev_unlock();
+    if (w->frozen) tt_unfreeze();
+    if (w->locked) ev_unlock();
     __atomic_store_n(&w->done, 1, __ATOMIC_RELEASE);
     tt_futex_wake(&w->done, 1);
+    return true;
 }
 /* the debugger is gone or let us go: no more events; one in flight goes on as if it had not been sent */
 void detach(void)
@@ -305,7 +310,7 @@ void attach_events(void)
      * deadlocked the attach (review 157 H1). Released before the debugger's round trips. */
     pthread_mutex_lock(&tt_loader_lock);
     ev_lock();
-    void *frozen = tt_freeze_others();
+    tt_freeze_others();
     struct th { DWORD tid; uint64_t teb, start; };
     std::vector<th> threads;
     DWORD main_tid = tt_main_thread_id();
@@ -333,7 +338,7 @@ void attach_events(void)
     }
     for (size_t i = 0; ok && i < mods.size(); i++) { fill_dll(&m, mods[i], threads.empty() ? gettid_() : threads[0].tid); ok = port_event(&m, image_fd(mods[i])) != 0; }
     __atomic_store_n(&start_sent, 1, __ATOMIC_RELEASE);   /* the program's own events from now on */
-    tt_unfreeze(frozen);
+    tt_unfreeze();
     ev_unlock();
     if (ok) breakin();
 }
@@ -373,18 +378,13 @@ uint32_t send_event(dbg_msg *m, CONTEXT *ctx, int img_fd = -1)
         if (fd < 0) { ev_unlock(); return none; }
         ev_wait w = {}; w.exc = m->code == 1;
         if (self && ctx) { pthread_mutex_lock(&state_lock); __atomic_store_n(&self->dbg_ctx, ctx, __ATOMIC_RELEASE); pthread_mutex_unlock(&state_lock); }
-        w.frozen = tt_freeze_others();
+        tt_freeze_others(); w.frozen = w.locked = true;
         __atomic_store_n(&ev_current, &w, __ATOMIC_RELEASE);
         __atomic_add_fetch(&ev_serial, 1, __ATOMIC_ACQ_REL);
         unsigned alarm_left = alarm(0);   /* (ExitProcess's watchdog: the debugger's time is not the shutdown's) */
         bool sent = send_rec(fd, *m, img_fd);
-        if (!sent) {
-            void *f = w.frozen;
-            __atomic_store_n(&ev_current, (ev_wait *)NULL, __ATOMIC_RELEASE);
-            tt_unfreeze(f);
-            ev_unlock();
-            w.status = none;
-        } else while (!__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)) tt_futex_wait(&w.done, 0, NULL);
+        if (!sent && !complete(&w, none)) sent = true;   /* (a detach meanwhile ended it: its status) */
+        if (sent) while (!__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)) tt_futex_wait(&w.done, 0, NULL);
         if (alarm_left) alarm(alarm_left);
         if (self && ctx) { pthread_mutex_lock(&state_lock); __atomic_store_n(&self->dbg_ctx, (CONTEXT *)NULL, __ATOMIC_RELEASE); pthread_mutex_unlock(&state_lock); }
         if (w.status != DBG_REPLY_LATER_) return w.status;

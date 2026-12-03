@@ -358,7 +358,9 @@ typedef struct tt_thread {
     uint32_t msg_wake_busy;         /* wakers writing to it now (the owner closes it only at 0) */
     int suspended;                  /* created with CREATE_SUSPENDED */
     uint32_t resume_futex;
-    int susp_count;                 /* SuspendThread count on a running thread (futex word) */
+    int susp_count;                 /* SuspendThread count on a running thread (futex word), + dbg_frozen */
+    int dbg_frozen;                 /* 1: one stop of susp_count is a debugger's freeze of the process (suspend_lock) */
+    int dbg_gate;                   /* 1: held by that freeze before its start (process.cpp freeze_gate; suspend_lock) */
     uint32_t susp_ack;              /* futex: the last suspend request (susp_req) the stopped thread acknowledged */
     uint32_t susp_req;              /* suspend request generation */
     uint32_t susp_in;               /* 1 while the thread sits in the suspend handler with susp_ctx saved */
@@ -1066,8 +1068,8 @@ bool tt_dbg_output(const char *a, const WCHAR *w);   /* OutputDebugString to a d
 bool tt_dbg_query(HANDLE h, bool *debugged, bool *only_this);
 bool tt_dbg_inherited(DWORD create_flags);
 bool tt_dbg_created(DWORD pid, HANDLE hproc, DWORD create_flags);
-void *tt_freeze_others(void);         /* process.cpp: every other program thread stops (a debug event) */
-void tt_unfreeze(void *frozen);
+void tt_freeze_others(void);          /* process.cpp: every other program thread stops (a debug event), apart from the suspend counts */
+void tt_unfreeze(void);
 void tt_thread_initial_context(tt_thread *t, CONTEXT *c);   /* as a new thread shows at RtlUserThreadStart */
 DWORD tt_hbroker_debug(pid_t pid, int op, uint32_t arg, int fd, uint32_t *out);
 bool tt_spawn_thread_caller_ok(pid_t peer);   /* spawn.cpp: the peer is the process that created us (it alone holds our main thread's handle) */   /* hbroker.cpp: the call into the child */

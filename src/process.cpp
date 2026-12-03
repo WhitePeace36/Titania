@@ -1491,6 +1491,7 @@ __asm__(".pushsection .text\n.type tt_call_at_sp,@function\ntt_call_at_sp:\n    
         "    movl 8(%ebp), %eax\n    movl 12(%ebp), %ecx\n    movl 16(%ebp), %esp\n    subl $12, %esp\n    pushl %ecx\n    call *%eax\n"
         "    movl %ebp, %esp\n    popl %ebp\n    .cfi_def_cfa %esp, 4\n    ret\n    .cfi_endproc\n.size tt_call_at_sp,.-tt_call_at_sp\n.popsection\n");
 #endif
+static void freeze_gate(tt_thread *t);
 static void *thread_trampoline(void *p)
 {
     tt_thread *t = ((tt_thread*)p);
@@ -1500,6 +1501,7 @@ static void *thread_trampoline(void *p)
     thread_bind(t);
     uint32_t st;
     while ((st = __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE)) == START_SUSPENDED) tt_futex_wait(&t->resume_futex, START_SUSPENDED, NULL);
+    if (st != START_KILLED) { freeze_gate(t); st = __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE); }   /* a debugger's freeze */
     /* ended before it ran: by ExitProcess (it stays parked), or by a TerminateThread that came just after the
      * load above (it takes the kill path; it used to park here, keeping its stack and TEB) */
     if (st != START_KILLED && __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
@@ -2528,20 +2530,24 @@ static tt_thread *thread_from_handle(HANDLE h, tt::Ref &ref)
     return ref ? ref->u.thread.t : NULL;
 }
 static bool thread_from_handle_ok(HANDLE h) { tt::Ref r; return thread_from_handle(h, r) != NULL; }
+/* the stop count fell to 0 (suspend_lock): the thread goes on, from the suspend handler or the freeze gate. The one
+ * place for what ends with a suspension (ResumeThread, the end of a debugger's freeze, TerminateThread). */
+static void susp_release(tt_thread *t)
+{
+    t->susp_slow = false;   /* (the next suspension waits for its stop again) */
+    __atomic_add_fetch(&t->susp_req, 1, __ATOMIC_ACQ_REL);
+    futex_op(&t->susp_req, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL);
+}
 /* the previous suspend count; no TEB needed (the handle broker resumes our main thread for the parent) */
 static DWORD resume_thread(tt_thread *t)
 {
     if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return 0;   /* ended (or terminated by ExitProcess: it stays stopped) */
     {   /* SuspendThread on a running thread */
         pthread_mutex_lock(&suspend_lock);
-        int c = __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE);
+        int c = __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) - t->dbg_frozen;   /* (a debugger's freeze is no suspension) */
         if (c > 0) {
             DWORD prev_all = (DWORD)c + (t->suspended ? 1 : 0);
-            if (__atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) {
-                t->susp_slow = false;   /* (the next suspension waits for its stop again) */
-                __atomic_add_fetch(&t->susp_req, 1, __ATOMIC_ACQ_REL);
-                futex_op(&t->susp_req, FUTEX_WAKE_PRIVATE, 1, NULL);
-            }
+            if (__atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) susp_release(t);
             pthread_mutex_unlock(&suspend_lock);
             return prev_all;
         }
@@ -2639,7 +2645,7 @@ static DWORD suspend_thread(tt_thread *t, bool locked, DWORD *err)
          * its end) must not be followed by a stop that nobody can lift (ResumeThread refuses ended threads) */
         if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) { pthread_mutex_unlock(&suspend_lock); return fail(ERROR_ACCESS_DENIED); }
     }
-    DWORD prev = (DWORD)t->susp_count + (t->suspended ? 1 : 0);
+    DWORD prev = (DWORD)(t->susp_count - t->dbg_frozen) + (t->suspended ? 1 : 0);   /* (a debugger's freeze is no suspension) */
     if (prev >= 127) { if (!locked) pthread_mutex_unlock(&suspend_lock); return fail(156 /* ERROR_SIGNAL_REFUSED */); }   /* MAXIMUM_SUSPEND_COUNT */
     uint32_t gen;
     if (suspend_begin(t, &gen)) {
@@ -2913,10 +2919,11 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set)
     /* Created suspended and not started yet: its initial context, which a SetThreadContext changes for the start
      * (thread_trampoline). (Bug: both calls failed with ERROR_NOT_SUPPORTED; before that, with a SuspendThread
      * on top, they waited 250 ms and read a context that was never allocated.) */
-    if (t->suspended) {
+    if (t->suspended || t->dbg_gate) {   /* (dbg_gate: held before its start by a debugger's freeze, freeze_gate) */
         tt_thread_id(t);   /* it has bound: its stack is known */
         pthread_mutex_lock(&suspend_lock);
-        bool unstarted = t->suspended && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) && __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE) == START_SUSPENDED;
+        bool unstarted = !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) &&
+                         ((t->suspended && __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE) == START_SUSPENDED) || t->dbg_gate);
         if (unstarted) {
             CONTEXT init, *s = t->init_ctx;
             if (!s) { initial_context(t, &init); s = &init; }
@@ -3489,44 +3496,73 @@ void tt_terminate_other_threads(UINT code)
 }
 /* A debug event: every other program thread stops while the debugger looks at it (Windows freezes the process), all
  * signalled first and waited for afterwards (as terminate_other_threads). Callable without a TEB (the debug port's
- * thread). The list of the stopped ones (with a reference each) for tt_unfreeze. */
-struct frozen_list { size_t n; tt_thread *t[1]; };
-void *tt_freeze_others(void)
+ * thread). The freeze is the process's, apart from the suspend counts (Windows' freeze count): a frozen thread holds
+ * one stop more (tt_thread.dbg_frozen) that SuspendThread/ResumeThread neither show nor lift, and a thread that
+ * starts meanwhile (created, or released from CREATE_SUSPENDED) stops before it runs anything (freeze_gate). Bug:
+ * the freeze was a SuspendThread of each thread: a debugger's SuspendThread during the event returned 1, and its
+ * ResumeThread let the thread run while the process was frozen. One freeze at a time (the debug event lock). */
+static int dbg_freeze;   /* the process is frozen (suspend_lock) */
+void tt_freeze_others(void)
 {
     tt_thread *self = tt_thread_has_teb() ? tt_current() : NULL;
     pthread_mutex_lock(&suspend_lock);
     pthread_mutex_lock(&tt_threads_lock);
+    __atomic_store_n(&dbg_freeze, 1, __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* (store before the tids are read; freeze_gate: the other way round) */
     size_t n = 0;
     for (tt_thread *t = tt_threads; t; t = t->next) n++;
-    frozen_list *f = (frozen_list *)malloc(sizeof *f + n * sizeof(tt_thread *));
     struct pending_stop { tt_thread *t; uint32_t gen; } *stops = (pending_stop *)malloc((n + 1) * sizeof *stops);
     size_t k = 0;
-    if (f && stops) {
-        f->n = 0;
-        uint64_t signalled = tt_monotonic_100ns();
-        for (tt_thread *t = tt_threads; t; t = t->next) {
-            if (t == self || t->finished || !__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) || t->suspended) continue;   /* (not started: it runs nothing) */
-            if (t->susp_count >= 127) continue;   /* MAXIMUM_SUSPEND_COUNT */
-            uint32_t gen;
-            bool stop = suspend_begin(t, &gen);
-            if (stop && !suspend_signal(t)) { __atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL); continue; }
-            tt_thread_ref(t);
-            f->t[f->n++] = t;
-            if (stop) { stops[k].t = t; stops[k++].gen = gen; }
-        }
-        for (size_t i = 0; i < k; i++) suspend_wait(stops[i].t, stops[i].gen, signalled, 0);
+    uint64_t signalled = tt_monotonic_100ns();
+    for (tt_thread *t = tt_threads; t; t = t->next) {
+        /* (not started: freeze_gate stops it when it does) */
+        if (t == self || t->finished || t->dbg_frozen || !__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) || t->suspended) continue;
+        uint32_t gen;
+        bool stop = suspend_begin(t, &gen);
+        if (stop && !suspend_signal(t)) { __atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL); continue; }
+        t->dbg_frozen = 1;
+        if (stop && stops) { stops[k].t = t; stops[k++].gen = gen; }
     }
+    for (size_t i = 0; i < k; i++) suspend_wait(stops[i].t, stops[i].gen, signalled, 0);
     free(stops);
     pthread_mutex_unlock(&tt_threads_lock);
     pthread_mutex_unlock(&suspend_lock);
-    return f;
 }
-void tt_unfreeze(void *p)
+void tt_unfreeze(void)
 {
-    frozen_list *f = (frozen_list *)p;
-    if (!f) return;
-    for (size_t i = 0; i < f->n; i++) { resume_thread(f->t[i]); tt_thread_unref(f->t[i]); }
-    free(f);
+    pthread_mutex_lock(&suspend_lock);
+    pthread_mutex_lock(&tt_threads_lock);
+    __atomic_store_n(&dbg_freeze, 0, __ATOMIC_SEQ_CST);
+    for (tt_thread *t = tt_threads; t; t = t->next) {
+        if (!t->dbg_frozen) continue;
+        t->dbg_frozen = 0;
+        if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) > 0 && __atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) susp_release(t);
+    }
+    pthread_mutex_unlock(&tt_threads_lock);
+    pthread_mutex_unlock(&suspend_lock);
+}
+/* a thread on its way to its start routine while the process is frozen: it waits here, before anything of the program
+ * ran, until its stop count is 0 again (the freeze over and no SuspendThread meanwhile). It counts as not started
+ * (dbg_gate): Get/SetThreadContext show and change its initial context, which it starts with (review 183 M1: it was
+ * stopped by a signal, showed Titania's start code, and a changed RIP skipped its TLS and DLL_THREAD_ATTACH calls). */
+static void freeze_gate(tt_thread *t)
+{
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* (its tid store before this load; tt_freeze_others: the other way round) */
+    if (!__atomic_load_n(&dbg_freeze, __ATOMIC_SEQ_CST)) return;
+    pthread_mutex_lock(&suspend_lock);
+    if (!dbg_freeze || t->dbg_frozen || __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) { pthread_mutex_unlock(&suspend_lock); return; }
+    t->dbg_frozen = 1;
+    t->dbg_gate = 1;
+    __atomic_add_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL);
+    pthread_mutex_unlock(&suspend_lock);
+    for (;;) {
+        uint32_t r = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0) break;
+        futex_op(&t->susp_req, FUTEX_WAIT_PRIVATE, (int)r, NULL);
+    }
+    pthread_mutex_lock(&suspend_lock);
+    t->dbg_gate = 0;
+    pthread_mutex_unlock(&suspend_lock);
 }
 static void terminate_other_threads(UINT code)
 {
@@ -3610,10 +3646,8 @@ static void terminate_thread(tt_thread *t, DWORD code)
         tt_obj_wake_locked(o);
         tt_obj_unlock(o);
         tt_futex_wake(&t->resume_futex, 1);
-        if (__atomic_exchange_n(&t->susp_count, 0, __ATOMIC_ACQ_REL) > 0) {   /* SuspendThread had stopped it on its way: let it get to its end */
-            __atomic_add_fetch(&t->susp_req, 1, __ATOMIC_ACQ_REL);
-            futex_op(&t->susp_req, FUTEX_WAKE_PRIVATE, 1, NULL);
-        }
+        t->dbg_frozen = 0;
+        if (__atomic_exchange_n(&t->susp_count, 0, __ATOMIC_ACQ_REL) > 0) susp_release(t);   /* SuspendThread or a freeze had stopped it on its way: let it get to its end */
     } else {
         DWORD ignored; suspend_thread(t, true, &ignored);   /* (no TEB write: the handle broker gets here) */
         /* it may have ended by itself meanwhile (its exit code stays) */
