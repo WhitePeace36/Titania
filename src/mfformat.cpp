@@ -1,6 +1,7 @@
 /*
- * Media Foundation helpers without objects of their own (mfplat): attribute stores as blobs, wrapped
- * media types and partial-type comparison.
+ * Media Foundation helpers without objects of their own (mfplat, and evr's copies): attribute stores as
+ * blobs, wrapped media types, the uncompressed video formats (strides, plane and image sizes), frame
+ * rates, DXGI <-> D3D9 formats, MFVIDEOFORMAT and VIDEOINFOHEADER(2) <-> media types, the platform heap.
  */
 #include "mf.h"
 #include "mf_attr.h"
@@ -187,6 +188,624 @@ static WINAPI BOOL tt_MFCompareFullToPartialMediaType(IMFMediaType_ *full, IMFMe
     return eq;
 }
 
+/* ================================================================== uncompressed video formats */
+
+namespace {
+/* MFVideoFormat_* subtypes are {fourcc or D3DFORMAT}-0000-0010-8000-00AA00389B71 */
+const BYTE MF_BASE_TAIL[10] = { 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38 };
+constexpr DWORD fcc(char a, char b, char c, char d) { return (DWORD)(BYTE)a | (DWORD)(BYTE)b << 8 | (DWORD)(BYTE)c << 16 | (DWORD)(BYTE)d << 24; }
+enum : DWORD { D3DFMT_R8G8B8 = 20, D3DFMT_A8R8G8B8, D3DFMT_X8R8G8B8, D3DFMT_R5G6B5, D3DFMT_X1R5G5B5, D3DFMT_A1R5G5B5,
+               D3DFMT_A4R4G4B4, D3DFMT_A2B10G10R10 = 31, D3DFMT_A8B8G8R8, D3DFMT_A2R10G10B10 = 35, D3DFMT_A16B16G16R16,
+               D3DFMT_G16R16 = 34, D3DFMT_A8P8 = 40, D3DFMT_P8, D3DFMT_L8 = 50, D3DFMT_V8U8 = 60, D3DFMT_Q8W8V8U8 = 63,
+               D3DFMT_V16U16 = 64, D3DFMT_D16_LOCKABLE = 70, D3DFMT_D24S8 = 75, D3DFMT_D16 = 80, D3DFMT_L16 = 81,
+               D3DFMT_D32F_LOCKABLE = 82, D3DFMT_Q16W16V16U16 = 110, D3DFMT_R16F, D3DFMT_G16R16F, D3DFMT_A16B16G16R16F,
+               D3DFMT_R32F, D3DFMT_G32R32F, D3DFMT_A32B32G32R32F, D3DFMT_A8 = 28 };
+
+struct VideoFormat { DWORD code; BYTE bpp, align, bottom_up, yuv; };
+/* bits per pixel, row alignment mask, bottom-up (RGB), YUV */
+const VideoFormat video_formats[] = {
+    { D3DFMT_R8G8B8, 24, 3, 1, 0 }, { D3DFMT_A8R8G8B8, 32, 3, 1, 0 }, { D3DFMT_X8R8G8B8, 32, 3, 1, 0 },
+    { D3DFMT_R5G6B5, 16, 3, 1, 0 }, { D3DFMT_X1R5G5B5, 16, 3, 1, 0 }, { D3DFMT_A8B8G8R8, 32, 3, 1, 0 },
+    { D3DFMT_A2B10G10R10, 32, 3, 1, 0 }, { D3DFMT_A2R10G10B10, 32, 3, 1, 0 }, { D3DFMT_P8, 8, 3, 1, 0 },
+    { D3DFMT_L8, 8, 3, 0, 0 }, { D3DFMT_D16, 16, 3, 0, 0 }, { D3DFMT_L16, 16, 3, 0, 0 },
+    { D3DFMT_A16B16G16R16F, 64, 3, 1, 0 },
+    { fcc('A','Y','U','V'), 32, 3, 0, 1 }, { fcc('I','4','2','0'), 12, 0, 0, 1 }, { fcc('I','M','C','1'), 16, 3, 0, 1 },
+    { fcc('I','M','C','2'), 12, 0, 0, 1 }, { fcc('I','M','C','3'), 16, 3, 0, 1 }, { fcc('I','M','C','4'), 12, 0, 0, 1 },
+    { fcc('I','Y','U','V'), 12, 0, 0, 1 }, { fcc('N','V','1','1'), 12, 0, 0, 1 }, { fcc('N','V','1','2'), 12, 0, 0, 1 },
+    { fcc('P','0','1','0'), 24, 0, 0, 1 }, { fcc('U','Y','V','Y'), 16, 0, 0, 1 }, { fcc('Y','U','Y','2'), 16, 0, 0, 1 },
+    { fcc('Y','V','1','2'), 12, 0, 0, 1 }, { fcc('Y','V','Y','U'), 16, 0, 0, 1 },
+};
+const VideoFormat *find_code(DWORD code)
+{
+    for (const auto &f : video_formats) if (f.code == code) return &f;
+    return nullptr;
+}
+/* DirectShow's RGB subtypes ({e436eb7a..7e-524f-11ce-9f53-0020af0ba770}) answer like the MF ones */
+const VideoFormat *find_format(const GUID &g)
+{
+    if (!memcmp(&g.d2, MF_BASE_TAIL, 10) && g.d4[7] == 0x71) return find_code(g.d1);
+    static const BYTE ds_tail[10] = { 0x4f, 0x52, 0xce, 0x11, 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b };
+    if (!memcmp(&g.d2, ds_tail, 10) && g.d4[6] == 0xa7 && g.d4[7] == 0x70 && g.d1 >= 0xe436eb7a && g.d1 <= 0xe436eb7e) {
+        static const DWORD map[] = { D3DFMT_P8, D3DFMT_R5G6B5, D3DFMT_X1R5G5B5, D3DFMT_R8G8B8, D3DFMT_X8R8G8B8 };
+        return find_code(map[g.d1 - 0xe436eb7a]);
+    }
+    return nullptr;
+}
+GUID mf_subtype(DWORD code)
+{
+    GUID g;
+    g.d1 = code;
+    memcpy(&g.d2, MF_BASE_TAIL, 10);
+    g.d4[6] = 0x9b; g.d4[7] = 0x71;
+    return g;
+}
+uint64_t stride_for64(const VideoFormat *f, UINT width)
+{
+    if (f->bpp < 8) return (uint64_t)width * f->bpp / 8;
+    if (f->code == fcc('P','0','1','0')) return (uint64_t)width * 2;
+    return ((uint64_t)width * (f->bpp / 8) + f->align) & ~(uint64_t)f->align;
+}
+UINT stride_for(const VideoFormat *f, UINT width) { return (UINT)stride_for64(f, width); }
+bool planar_420(DWORD code)
+{
+    return code == fcc('I','M','C','2') || code == fcc('I','M','C','4') || code == fcc('N','V','1','2') || code == fcc('Y','V','1','2') ||
+           code == fcc('I','4','2','0') || code == fcc('I','Y','U','V');
+}
+}   /* namespace */
+
+static WINAPI HRESULT tt_MFGetStrideForBitmapInfoHeader(DWORD code, DWORD width, LONG *stride)
+{
+    if (!stride) return E_POINTER;
+    const VideoFormat *f = find_code(code);
+    if (!f) { *stride = 0; return MF_E_INVALIDMEDIATYPE; }
+    *stride = (LONG)stride_for(f, width);
+    if (f->bottom_up) *stride = -*stride;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_MFCalculateImageSize(const GUID *sub, UINT w, UINT h, UINT *size)
+{
+    if (!sub || !size) return E_POINTER;
+    const VideoFormat *f = find_format(*sub);
+    if (!f || !h) { *size = 0; return E_INVALIDARG; }
+    DWORD c = f->code;
+    /* bytes = row * h * num / den, all in 64-bit: apps size buffers from this, it must never wrap */
+    uint64_t row, w2 = ((uint64_t)w + 1) & ~1ull, num = 1, den = 1;
+    if (planar_420(c)) { row = w2; num = 3; den = 2; }   /* 2x2 chroma blocks */
+    else if (c == fcc('P','0','1','0')) { row = w2; num = 3; }
+    else if (c == fcc('N','V','1','1')) { row = ((uint64_t)w + 3) & ~3ull; num = 3; den = 2; }
+    else if (c == D3DFMT_L8 || c == D3DFMT_L16 || c == D3DFMT_D16) row = (uint64_t)w * (f->bpp / 8);
+    else row = stride_for64(f, w);
+    uint64_t n = row <= 0xFFFFFFFFu ? row * h : ~0ull;   /* both below 2^32: no wrap */
+    if (n <= 0xFFFFFFFFu) n = n * num / den;
+    if (n > 0xFFFFFFFFu) { *size = 0; return (HRESULT)0x80070216; }   /* INTSAFE_E_ARITHMETIC_OVERFLOW */
+    *size = (UINT)n;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_MFGetPlaneSize(DWORD code, DWORD w, DWORD h, DWORD *size)
+{
+    if (!size) return E_POINTER;
+    const VideoFormat *f = find_code(code);
+    UINT stride = f ? stride_for(f, w) : 0;
+    if (planar_420(code) || code == fcc('N','V','1','1') || code == fcc('P','0','1','0')) *size = stride * h * 3 / 2;
+    else *size = stride * h;
+    return S_OK;
+}
+
+static WINAPI BOOL tt_MFIsFormatYUV(DWORD code)
+{
+    switch (code) {
+    case fcc('U','Y','V','Y'): case fcc('Y','U','Y','2'): case fcc('A','Y','U','V'): case fcc('I','M','C','1'):
+    case fcc('I','M','C','2'): case fcc('Y','V','1','2'): case fcc('N','V','1','1'): case fcc('N','V','1','2'):
+    case fcc('Y','2','1','0'): case fcc('Y','2','1','6'):
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static WINAPI HRESULT tt_MFCopyImage(BYTE *dst, LONG dst_stride, const BYTE *src, LONG src_stride, DWORD width, DWORD lines)
+{
+    if (dst_stride == src_stride && (DWORD)(dst_stride < 0 ? -dst_stride : dst_stride) == width && dst_stride > 0) {
+        memcpy(dst, src, (size_t)width * lines);   /* one block when the rows are packed */
+        return S_OK;
+    }
+    for (; lines; lines--, dst += dst_stride, src += src_stride) memcpy(dst, src, width);
+    return S_OK;
+}
+
+/* ================================================================== frame rates, MFllMulDiv */
+
+namespace {
+struct KnownRate { ULONGLONG time; UINT num, den; };
+const KnownRate known_rates[] = {
+    { 417188, 24000, 1001 }, { 416667, 24, 1 }, { 400000, 25, 1 }, { 333667, 30000, 1001 },
+    { 333333, 30, 1 }, { 200000, 50, 1 }, { 166833, 60000, 1001 }, { 166667, 60, 1 },
+};
+}
+
+static WINAPI HRESULT tt_MFFrameRateToAverageTimePerFrame(UINT num, UINT den, ULONGLONG *avg)
+{
+    if (!avg) return E_POINTER;
+    for (const auto &k : known_rates) if (k.num == num && k.den == den) { *avg = k.time; return S_OK; }
+    *avg = num ? (ULONGLONG)den * 10000000 / num : 0;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_MFAverageTimePerFrameToFrameRate(ULONGLONG avg, UINT *num, UINT *den)
+{
+    if (!num || !den) return E_POINTER;
+    for (const auto &k : known_rates)
+        if (avg + 30 >= k.time && avg <= k.time + 30) { *num = k.num; *den = k.den; return S_OK; }
+    if (!avg) { *num = *den = 0; return S_OK; }
+    if (avg > 100000000) avg = 100000000;
+    ULONGLONG a = 10000000, b = avg;
+    while (b) { ULONGLONG m = a % b; a = b; b = m; }
+    *num = (UINT)(10000000 / a);
+    *den = (UINT)(avg / a);
+    return S_OK;
+}
+
+/* (val * num + factor) / denom with a 128-bit intermediate (sign and magnitude: no __int128 on i386);
+ * saturates like Windows on overflow */
+namespace {
+struct U128 { uint64_t hi, lo; };
+U128 mul64(uint64_t a, uint64_t b)
+{
+    uint64_t al = (uint32_t)a, ah = a >> 32, bl = (uint32_t)b, bh = b >> 32;
+    uint64_t ll = al * bl, lh = al * bh, hl = ah * bl, hh = ah * bh;
+    uint64_t mid = (ll >> 32) + (uint32_t)lh + (uint32_t)hl;
+    return { hh + (lh >> 32) + (hl >> 32) + (mid >> 32), (mid << 32) | (uint32_t)ll };
+}
+bool lt(U128 a, U128 b) { return a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo); }
+U128 sub(U128 a, U128 b) { return { a.hi - b.hi - (a.lo < b.lo), a.lo - b.lo }; }
+U128 add(U128 a, U128 b) { uint64_t lo = a.lo + b.lo; return { a.hi + b.hi + (lo < a.lo), lo }; }
+}
+
+static WINAPI LONGLONG tt_MFllMulDiv(LONGLONG val, LONGLONG num, LONGLONG denom, LONGLONG factor)
+{
+    auto mag = [](LONGLONG v) { return v < 0 ? 0 - (uint64_t)v : (uint64_t)v; };
+    /* product with its sign, then the factor added as signed magnitudes */
+    bool neg = (val < 0) != (num < 0);
+    U128 p = mul64(mag(val), mag(num));
+    if (!p.hi && !p.lo) neg = false;
+    U128 f = { 0, mag(factor) };
+    if ((factor < 0) == neg) p = add(p, f);
+    else if (lt(p, f)) { p = sub(f, p); neg = !neg; }
+    else p = sub(p, f);
+    if (denom < 0) neg = !neg;
+    uint64_t d = mag(denom);
+    if (!d || p.hi >= d) return neg ? INT64_MIN : INT64_MAX;
+    /* the quotient fits in 64 bits: long division, one bit at a time */
+    uint64_t q = 0, rem = p.hi;
+    for (int i = 63; i >= 0; i--) {
+        bool top = rem >> 63;
+        rem = rem << 1 | (p.lo >> i & 1);
+        q <<= 1;
+        if (top || rem >= d) { rem -= d; q |= 1; }
+    }
+    if (q >= (uint64_t)INT64_MAX) return neg ? INT64_MIN : INT64_MAX;
+    return neg ? -(LONGLONG)q : (LONGLONG)q;
+}
+
+/* ================================================================== DXGI and Direct3D 9 formats */
+
+namespace {
+enum : DWORD { DXGI_R32G32B32A32_FLOAT = 2, DXGI_R16G16B16A16_FLOAT = 10, DXGI_R16G16B16A16_UNORM = 11,
+               DXGI_R16G16B16A16_SNORM = 13, DXGI_R32G32_FLOAT = 16, DXGI_R10G10B10A2_UNORM = 24,
+               DXGI_R8G8B8A8_UNORM = 28, DXGI_R8G8B8A8_UNORM_SRGB = 29, DXGI_R8G8B8A8_SNORM = 31,
+               DXGI_R16G16_FLOAT = 34, DXGI_R16G16_UNORM = 35, DXGI_R16G16_SNORM = 37, DXGI_D32_FLOAT = 40,
+               DXGI_R32_FLOAT = 41, DXGI_D24_UNORM_S8_UINT = 45, DXGI_R8G8_SNORM = 51, DXGI_R16_FLOAT = 54,
+               DXGI_D16_UNORM = 55, DXGI_R16_UNORM = 56, DXGI_R8_UNORM = 61, DXGI_A8_UNORM = 65,
+               DXGI_BC1_UNORM = 71, DXGI_BC1_UNORM_SRGB, DXGI_BC2_UNORM = 74, DXGI_BC2_UNORM_SRGB,
+               DXGI_BC3_UNORM = 77, DXGI_BC3_UNORM_SRGB, DXGI_B8G8R8A8_UNORM = 87, DXGI_B8G8R8X8_UNORM,
+               DXGI_B8G8R8A8_UNORM_SRGB = 91, DXGI_B8G8R8X8_UNORM_SRGB = 93, DXGI_AYUV = 100, DXGI_Y410, DXGI_Y416,
+               DXGI_NV12, DXGI_P010, DXGI_P016, DXGI_420_OPAQUE, DXGI_YUY2, DXGI_Y210, DXGI_Y216, DXGI_NV11,
+               DXGI_AI44, DXGI_IA44, DXGI_P8, DXGI_A8P8 };
+const DWORD D3DFMT_DXT1 = fcc('D','X','T','1'), D3DFMT_DXT2 = fcc('D','X','T','2'), D3DFMT_DXT4 = fcc('D','X','T','4');
+/* one D3D9 format per DXGI format; the first row of a DXGI format is what the reverse map gives */
+const struct { DWORD dxgi, d3d; } dxgi_map[] = {
+    { DXGI_R32G32B32A32_FLOAT, D3DFMT_A32B32G32R32F }, { DXGI_R16G16B16A16_FLOAT, D3DFMT_A16B16G16R16F },
+    { DXGI_R16G16B16A16_UNORM, D3DFMT_A16B16G16R16 }, { DXGI_R16G16B16A16_SNORM, D3DFMT_Q16W16V16U16 },
+    { DXGI_R32G32_FLOAT, D3DFMT_G32R32F }, { DXGI_R10G10B10A2_UNORM, D3DFMT_A2B10G10R10 },
+    { DXGI_R8G8B8A8_SNORM, D3DFMT_Q8W8V8U8 }, { DXGI_R16G16_FLOAT, D3DFMT_G16R16F }, { DXGI_R16G16_UNORM, D3DFMT_G16R16 },
+    { DXGI_R16G16_SNORM, D3DFMT_V16U16 }, { DXGI_D32_FLOAT, D3DFMT_D32F_LOCKABLE }, { DXGI_R32_FLOAT, D3DFMT_R32F },
+    { DXGI_D24_UNORM_S8_UINT, D3DFMT_D24S8 }, { DXGI_R8G8_SNORM, D3DFMT_V8U8 }, { DXGI_R16_FLOAT, D3DFMT_R16F },
+    { DXGI_D16_UNORM, D3DFMT_D16_LOCKABLE }, { DXGI_R16_UNORM, D3DFMT_L16 }, { DXGI_R8_UNORM, D3DFMT_L8 },
+    { DXGI_A8_UNORM, D3DFMT_A8 }, { DXGI_BC1_UNORM, D3DFMT_DXT1 }, { DXGI_BC1_UNORM_SRGB, D3DFMT_DXT1 },
+    { DXGI_BC2_UNORM, D3DFMT_DXT2 }, { DXGI_BC2_UNORM_SRGB, D3DFMT_DXT2 }, { DXGI_BC3_UNORM, D3DFMT_DXT4 },
+    { DXGI_BC3_UNORM_SRGB, D3DFMT_DXT4 }, { DXGI_R8G8B8A8_UNORM, D3DFMT_A8B8G8R8 },
+    { DXGI_B8G8R8A8_UNORM, D3DFMT_A8R8G8B8 }, { DXGI_B8G8R8A8_UNORM_SRGB, D3DFMT_A8R8G8B8 },
+    { DXGI_R8G8B8A8_UNORM_SRGB, D3DFMT_A8R8G8B8 }, { DXGI_B8G8R8X8_UNORM, D3DFMT_X8R8G8B8 },
+    { DXGI_B8G8R8X8_UNORM_SRGB, D3DFMT_X8R8G8B8 },
+    { DXGI_AYUV, fcc('A','Y','U','V') }, { DXGI_Y410, fcc('Y','4','1','0') }, { DXGI_Y416, fcc('Y','4','1','6') },
+    { DXGI_NV12, fcc('N','V','1','2') }, { DXGI_P010, fcc('P','0','1','0') }, { DXGI_P016, fcc('P','0','1','6') },
+    { DXGI_420_OPAQUE, fcc('4','2','0','O') }, { DXGI_YUY2, fcc('Y','U','Y','2') }, { DXGI_Y210, fcc('Y','2','1','0') },
+    { DXGI_Y216, fcc('Y','2','1','6') }, { DXGI_NV11, fcc('N','V','1','1') }, { DXGI_AI44, fcc('A','I','4','4') },
+    { DXGI_IA44, fcc('I','A','4','4') }, { DXGI_P8, D3DFMT_P8 }, { DXGI_A8P8, D3DFMT_A8P8 },
+};
+}
+
+static WINAPI DWORD tt_MFMapDXGIFormatToDX9Format(DWORD dxgi)
+{
+    for (const auto &m : dxgi_map) if (m.dxgi == dxgi) return m.d3d;
+    return 0;
+}
+static WINAPI DWORD tt_MFMapDX9FormatToDXGIFormat(DWORD d3d)
+{
+    for (const auto &m : dxgi_map) if (m.d3d == d3d) return m.dxgi;
+    return 0;   /* DXGI_FORMAT_UNKNOWN */
+}
+
+/* ================================================================== MFVIDEOFORMAT */
+
+namespace {
+struct MFRatio_ { DWORD num, den; };
+struct MFVideoArea_ { WORD fx; SHORT x; WORD fy; SHORT y; LONG cx, cy; };
+struct MFVideoInfo_ {
+    DWORD width, height;
+    MFRatio_ par;
+    DWORD chroma, interlace, transfer, primaries, matrix, lighting;
+    MFRatio_ fps;
+    DWORD range;
+    MFVideoArea_ geometric, minimum, panscan;
+    ULONGLONG flags;
+};
+struct MFVIDEOFORMAT_ {
+    DWORD size;
+    MFVideoInfo_ info;
+    GUID format;
+    struct { LONGLONG bitrate, error_rate; DWORD max_keyframe_spacing; } compressed;
+    struct { DWORD format, palette_entries; DWORD palette[1]; } surface;
+};
+static_assert(sizeof(MFVIDEOFORMAT_) == 176, "MFVIDEOFORMAT layout");
+constexpr size_t PALETTE_OFFSET = offsetof(MFVIDEOFORMAT_, surface.palette);
+enum : ULONGLONG { PAD_TO_MASK = 3, CONTENT_HINT_MASK = 0x1c, ANALOG_PROTECTED = 0x20, DIGITALLY_PROTECTED = 0x40,
+                   PAN_SCAN_ENABLED = 0x20000, BOTTOM_UP = 0x80000 };
+enum : DWORD { INTERLACE_PROGRESSIVE = 2, INTERLACE_MIXED = 7, TRANSFUNC_10 = 1, TRANSFUNC_SRGB = 7, PRIMARIES_BT709 = 2,
+               LIGHTING_OFFICE = 2, RANGE_NORMAL = 1 };
+
+UINT get_u32(IMFMediaType_ *t, const GUID &k) { UINT v = 0; return t->GetUINT32(k, &v) >= 0 ? v : 0; }
+void get_ratio(IMFMediaType_ *t, const GUID &k, MFRatio_ *r) { ULONGLONG v; if (t->GetUINT64(k, &v) >= 0) { r->num = (DWORD)(v >> 32); r->den = (DWORD)v; } }
+/* sets items until the first failure, then keeps that HRESULT */
+struct Setter {
+    IMFMediaType_ *t; HRESULT hr = S_OK;
+    void u32(const GUID &k, UINT v) { if (hr >= 0) hr = t->SetUINT32(k, v); }
+    void u64(const GUID &k, DWORD hi, DWORD lo) { if (hr >= 0) hr = t->SetUINT64(k, (ULONGLONG)hi << 32 | lo); }
+    void guid(const GUID &k, const GUID &v) { if (hr >= 0) hr = t->SetGUID(k, v); }
+    void blob(const GUID &k, const void *p, UINT n) { if (hr >= 0) hr = t->SetBlob(k, (const BYTE *)p, n); }
+};
+}   /* namespace */
+
+HRESULT tt_mf_video_format(IMFMediaType_ *t, void **out, UINT *out_size)
+{
+    UINT palette = 0, user = 0;
+    uint64_t size = sizeof(MFVIDEOFORMAT_);   /* 64-bit: no wrap on i386 */
+    if (t->GetBlobSize(MF_MT_PALETTE, &palette) >= 0 && PALETTE_OFFSET + ((uint64_t)palette / 4 + 1) * 4 > size)
+        size = PALETTE_OFFSET + ((uint64_t)palette / 4 + 1) * 4;
+    if (t->GetBlobSize(MF_MT_USER_DATA, &user) >= 0) size += user;
+    if (size > 0xFFFFFFFFu || size > SIZE_MAX) return E_OUTOFMEMORY;
+    MFVIDEOFORMAT_ *f = (MFVIDEOFORMAT_ *)tt_heap_alloc((size_t)size, true);
+    if (!f) return E_OUTOFMEMORY;
+    f->size = (DWORD)size;
+    GUID sub;
+    if (t->GetGUID(MF_MT_SUBTYPE, &sub) >= 0) { f->format = sub; f->surface.format = sub.d1; }
+    MFRatio_ fs = {};
+    get_ratio(t, MF_MT_FRAME_SIZE, &fs);
+    f->info.width = fs.num; f->info.height = fs.den;
+    get_ratio(t, MF_MT_PIXEL_ASPECT_RATIO, &f->info.par);
+    get_ratio(t, MF_MT_FRAME_RATE, &f->info.fps);
+    f->info.chroma = get_u32(t, MF_MT_VIDEO_CHROMA_SITING);
+    f->info.interlace = get_u32(t, MF_MT_INTERLACE_MODE);
+    f->info.transfer = get_u32(t, MF_MT_TRANSFER_FUNCTION);
+    f->info.primaries = get_u32(t, MF_MT_VIDEO_PRIMARIES);
+    f->info.matrix = get_u32(t, MF_MT_YUV_MATRIX);
+    f->info.lighting = get_u32(t, MF_MT_VIDEO_LIGHTING);
+    f->info.range = get_u32(t, MF_MT_VIDEO_NOMINAL_RANGE);
+    t->GetBlob(MF_MT_GEOMETRIC_APERTURE, (BYTE *)&f->info.geometric, sizeof f->info.geometric, nullptr);
+    t->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, (BYTE *)&f->info.minimum, sizeof f->info.minimum, nullptr);
+    ULONGLONG flags = get_u32(t, MF_MT_PAD_CONTROL_FLAGS) & PAD_TO_MASK;
+    flags |= ((ULONGLONG)get_u32(t, MF_MT_SOURCE_CONTENT_HINT) << 2) & CONTENT_HINT_MASK;
+    flags |= ((ULONGLONG)get_u32(t, MF_MT_DRM_FLAGS) << 5) & (ANALOG_PROTECTED | DIGITALLY_PROTECTED);
+    if (get_u32(t, MF_MT_PAN_SCAN_ENABLED)) {
+        flags |= PAN_SCAN_ENABLED;
+        t->GetBlob(MF_MT_PAN_SCAN_APERTURE, (BYTE *)&f->info.panscan, sizeof f->info.panscan, nullptr);
+    }
+    if ((int)get_u32(t, MF_MT_DEFAULT_STRIDE) < 0) flags |= BOTTOM_UP;
+    f->info.flags = flags;
+    f->compressed.bitrate = get_u32(t, MF_MT_AVG_BITRATE);
+    f->compressed.error_rate = get_u32(t, MF_MT_AVG_BIT_ERROR_RATE);
+    f->compressed.max_keyframe_spacing = get_u32(t, MF_MT_MAX_KEYFRAME_SPACING);
+    if (palette) {
+        f->surface.palette_entries = palette / 4;
+        t->GetBlob(MF_MT_PALETTE, (BYTE *)f->surface.palette, palette, nullptr);
+    }
+    if (user) t->GetBlob(MF_MT_USER_DATA, (BYTE *)f + size - user, user, nullptr);
+    *out = f;
+    if (out_size) *out_size = (UINT)size;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_MFCreateMFVideoFormatFromMFMediaType(IMFMediaType_ *t, MFVIDEOFORMAT_ **out, UINT *size)
+{
+    if (!t || !out || !size) return E_POINTER;
+    return tt_mf_video_format(t, (void **)out, size);
+}
+
+static WINAPI HRESULT tt_MFInitMediaTypeFromMFVideoFormat(IMFMediaType_ *t, const MFVIDEOFORMAT_ *f, UINT size)
+{
+    if (!t) return E_POINTER;
+    if (!f || size < sizeof *f || f->size != size) return E_INVALIDARG;
+    /* the palette is counted past the one entry the struct has, as Windows does; 64-bit, no wrap on i386 */
+    const uint64_t pal_end = PALETTE_OFFSET + ((uint64_t)f->surface.palette_entries + 1) * 4;
+    if (size < pal_end) return E_INVALIDARG;
+    Setter s{ t };
+    const MFVideoInfo_ &i = f->info;
+    s.guid(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    static const GUID null = {};
+    if (memcmp(&f->format, &null, sizeof null)) s.guid(MF_MT_SUBTYPE, f->format);
+    const VideoFormat *vf = find_format(f->format);
+    if (vf) { s.u32(MF_MT_FIXED_SIZE_SAMPLES, 1); s.u32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1); }
+    if (i.width && i.height) {
+        s.u64(MF_MT_FRAME_SIZE, i.width, i.height);
+        UINT stride = vf ? stride_for(vf, i.width) : 0;
+        if (stride) {
+            if (!vf->yuv && (i.flags & BOTTOM_UP)) stride = (UINT)-(int)stride;
+            s.u32(MF_MT_DEFAULT_STRIDE, stride);
+        }
+        UINT sample = 0;
+        if (tt_MFCalculateImageSize(&f->format, i.width, i.height, &sample) >= 0) s.u32(MF_MT_SAMPLE_SIZE, sample);
+    }
+    if (i.par.den) s.u64(MF_MT_PIXEL_ASPECT_RATIO, i.par.num, i.par.den);
+    if (i.chroma) s.u32(MF_MT_VIDEO_CHROMA_SITING, i.chroma);
+    if (i.interlace) s.u32(MF_MT_INTERLACE_MODE, i.interlace);
+    if (i.transfer) s.u32(MF_MT_TRANSFER_FUNCTION, i.transfer);
+    if (i.primaries) s.u32(MF_MT_VIDEO_PRIMARIES, i.primaries);
+    if (i.matrix) s.u32(MF_MT_YUV_MATRIX, i.matrix);
+    if (i.lighting) s.u32(MF_MT_VIDEO_LIGHTING, i.lighting);
+    if (i.fps.den) s.u64(MF_MT_FRAME_RATE, i.fps.num, i.fps.den);
+    if (i.range) s.u32(MF_MT_VIDEO_NOMINAL_RANGE, i.range);
+    if (i.geometric.cx && i.geometric.cy) s.blob(MF_MT_GEOMETRIC_APERTURE, &i.geometric, sizeof i.geometric);
+    if (i.minimum.cx && i.minimum.cy) s.blob(MF_MT_MINIMUM_DISPLAY_APERTURE, &i.minimum, sizeof i.minimum);
+    if (i.panscan.cx && i.panscan.cy) s.blob(MF_MT_PAN_SCAN_APERTURE, &i.panscan, sizeof i.panscan);
+    if (i.flags & PAN_SCAN_ENABLED) s.u32(MF_MT_PAN_SCAN_ENABLED, 1);
+    if (i.flags & PAD_TO_MASK) s.u32(MF_MT_PAD_CONTROL_FLAGS, (UINT)(i.flags & PAD_TO_MASK));
+    if (i.flags & CONTENT_HINT_MASK) s.u32(MF_MT_SOURCE_CONTENT_HINT, (UINT)((i.flags & CONTENT_HINT_MASK) >> 2));
+    if (i.flags & (ANALOG_PROTECTED | DIGITALLY_PROTECTED)) s.u32(MF_MT_DRM_FLAGS, (UINT)((i.flags & (ANALOG_PROTECTED | DIGITALLY_PROTECTED)) >> 5));
+    if (f->compressed.bitrate) s.u32(MF_MT_AVG_BITRATE, (UINT)f->compressed.bitrate);
+    if (f->compressed.error_rate) s.u32(MF_MT_AVG_BIT_ERROR_RATE, (UINT)f->compressed.error_rate);
+    if (f->compressed.max_keyframe_spacing) s.u32(MF_MT_MAX_KEYFRAME_SPACING, f->compressed.max_keyframe_spacing);
+    size_t user_off = sizeof *f;
+    if (f->surface.palette_entries) {   /* bounded by size above, so the byte count fits */
+        s.blob(MF_MT_PALETTE, f->surface.palette, (UINT)((uint64_t)f->surface.palette_entries * 4));
+        user_off = (size_t)pal_end;
+    }
+    if (size > user_off) s.blob(MF_MT_USER_DATA, (const BYTE *)f + user_off, (UINT)(size - user_off));
+    return s.hr;
+}
+
+static WINAPI HRESULT tt_MFInitVideoFormat_RGB(MFVIDEOFORMAT_ *f, DWORD w, DWORD h, DWORD d3dfmt)
+{
+    if (!f) return E_INVALIDARG;
+    if (!d3dfmt) d3dfmt = D3DFMT_X8R8G8B8;
+    DWORD transfer = TRANSFUNC_10;
+    switch (d3dfmt) {
+    case D3DFMT_X8R8G8B8: case D3DFMT_R8G8B8: case D3DFMT_A8R8G8B8: case D3DFMT_R5G6B5: case D3DFMT_X1R5G5B5:
+    case D3DFMT_A2B10G10R10: case D3DFMT_A2R10G10B10: case D3DFMT_P8:
+        transfer = TRANSFUNC_SRGB;
+    }
+    memset(f, 0, sizeof *f);
+    f->size = sizeof *f;
+    f->info.width = w; f->info.height = h;
+    f->info.par = { 1, 1 };
+    f->info.interlace = INTERLACE_PROGRESSIVE;
+    f->info.transfer = transfer;
+    f->info.primaries = PRIMARIES_BT709;
+    f->info.lighting = LIGHTING_OFFICE;
+    f->info.fps = { 60, 1 };
+    f->info.range = RANGE_NORMAL;
+    f->info.geometric.cx = (LONG)w; f->info.geometric.cy = (LONG)h;
+    f->info.minimum = f->info.geometric;
+    f->format = mf_subtype(d3dfmt);
+    f->surface.format = d3dfmt;
+    return S_OK;
+}
+
+/* DXVA2_ExtendedFormat bit fields */
+static WINAPI HRESULT tt_MFConvertColorInfoToDXVA(DWORD *dxva, const MFVIDEOFORMAT_ *f)
+{
+    if (!dxva || !f) return E_POINTER;
+    const MFVideoInfo_ &i = f->info;
+    DWORD sample = i.interlace == INTERLACE_MIXED ? 3 /* DXVA2_SampleFieldInterleavedEvenFirst */ : i.interlace;
+    *dxva = (sample & 0xff) | (i.chroma & 0xf) << 8 | (i.range & 7) << 12 | (i.matrix & 7) << 15 | (i.lighting & 0xf) << 18 |
+            (i.primaries & 0x1f) << 22 | (i.transfer & 0x1f) << 27;
+    return S_OK;
+}
+
+/* ================================================================== media types from formats */
+
+static WINAPI HRESULT tt_MFCreateVideoMediaTypeFromSubtype(const GUID *sub, IMFMediaType_ **out)
+{
+    if (!out) return E_INVALIDARG;
+    if (!sub) return E_POINTER;
+    IMFMediaType_ *t = nullptr;
+    HRESULT hr = tt_mf_create_media_type(&t);
+    if (hr < 0) return hr;
+    t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    t->SetGUID(MF_MT_SUBTYPE, *sub);
+    *out = t;   /* the media type object answers IMFVideoMediaType once the major type is video */
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_MFCreateVideoMediaType(const MFVIDEOFORMAT_ *f, IMFMediaType_ **out)
+{
+    if (!out) return E_INVALIDARG;
+    if (!f) return E_INVALIDARG;
+    IMFMediaType_ *t = nullptr;
+    HRESULT hr = tt_mf_create_media_type(&t);
+    if (hr < 0) return hr;
+    if ((hr = tt_MFInitMediaTypeFromMFVideoFormat(t, f, f->size)) < 0) { t->Release(); return hr; }
+    *out = t;
+    return S_OK;
+}
+
+struct WAVEFORMATEX_hdr { WORD tag, channels; DWORD rate, bytes; WORD align, bits, extra; };
+static WINAPI HRESULT tt_MFCreateAudioMediaType(const WAVEFORMATEX_hdr *wfx, IMFMediaType_ **out)
+{
+    if (!out || !wfx) return E_INVALIDARG;
+    typedef HRESULT (WINAPI *init_t)(IMFMediaType_ *, const void *, UINT);
+    static init_t init = (init_t)tt_builtin_lookup("mfplat", "MFInitMediaTypeFromWaveFormatEx");
+    IMFMediaType_ *t = nullptr;
+    HRESULT hr = tt_mf_create_media_type(&t);
+    if (hr < 0) return hr;
+    /* PCM callers often leave cbSize as garbage: it has no extra bytes */
+    if ((hr = init(t, wfx, wfx->tag == 1 /* WAVE_FORMAT_PCM */ ? 18 : 18 + wfx->extra)) < 0) { t->Release(); return hr; }
+    *out = t;   /* answers IMFAudioMediaType */
+    return S_OK;
+}
+
+namespace {
+struct RECT_ { LONG left, top, right, bottom; };
+struct VIDEOINFOHEADER_ { RECT_ src, dst; DWORD bitrate, error_rate; LONGLONG avg_time; BITMAPINFOHEADER_ bmi; };
+struct VIDEOINFOHEADER2_ {
+    RECT_ src, dst; DWORD bitrate, error_rate; LONGLONG avg_time;
+    DWORD interlace_flags, copy_protect_flags, aspect_x, aspect_y, control_flags, reserved2;
+    BITMAPINFOHEADER_ bmi;
+};
+static_assert(sizeof(VIDEOINFOHEADER_) == 88 && sizeof(VIDEOINFOHEADER2_) == 112, "VIDEOINFOHEADER layouts");
+enum : DWORD { AMINTERLACE_IsInterlaced = 1, AMINTERLACE_DisplayModeBobOrWeave = 0x80, AMCONTROL_COLORINFO_PRESENT = 0x80 };
+}
+
+static HRESULT init_from_vih2(IMFMediaType_ *t, const VIDEOINFOHEADER2_ *v, const GUID *sub, DWORD par_x, DWORD par_y)
+{
+    GUID g;
+    if (!sub) {
+        DWORD code;
+        switch (v->bmi.biBitCount) {
+        case 8: code = D3DFMT_P8; break;
+        case 16: code = D3DFMT_X1R5G5B5; break;
+        case 24: code = D3DFMT_R8G8B8; break;
+        case 32: code = D3DFMT_X8R8G8B8; break;
+        default: return E_INVALIDARG;
+        }
+        g = mf_subtype(code);
+        sub = &g;
+    }
+    t->DeleteAllItems();
+    Setter s{ t };
+    DWORD height = v->bmi.biHeight < 0 ? 0u - (DWORD)v->bmi.biHeight : (DWORD)v->bmi.biHeight;   /* INT_MIN safe */
+    s.guid(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    s.guid(MF_MT_SUBTYPE, *sub);
+    s.u64(MF_MT_PIXEL_ASPECT_RATIO, par_x, par_y);
+    if (v->bmi.biWidth || height) s.u64(MF_MT_FRAME_SIZE, (DWORD)v->bmi.biWidth, height);
+    LONG stride = 0;
+    if (tt_MFGetStrideForBitmapInfoHeader(sub->d1, (DWORD)v->bmi.biWidth, &stride) >= 0) {
+        if (v->bmi.biHeight < 0) stride = -stride;   /* top-down DIB */
+        if (stride) {
+            s.u32(MF_MT_DEFAULT_STRIDE, (UINT)stride);
+            uint64_t sample = (uint64_t)(stride < 0 ? 0u - (DWORD)stride : (DWORD)stride) * height;
+            if (sample <= 0xFFFFFFFFu) s.u32(MF_MT_SAMPLE_SIZE, (UINT)sample);
+        }
+        s.u32(MF_MT_FIXED_SIZE_SAMPLES, 1);
+        s.u32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+    }
+    if (v->bmi.biSizeImage) s.u32(MF_MT_SAMPLE_SIZE, v->bmi.biSizeImage);
+    if (v->src.left || v->src.top || v->src.right || v->src.bottom) {
+        MFVideoArea_ a = {};
+        a.x = (SHORT)v->src.left; a.y = (SHORT)v->src.top;
+        a.cx = v->src.right - v->src.left; a.cy = v->src.bottom - v->src.top;
+        s.u32(MF_MT_PAN_SCAN_ENABLED, 1);
+        s.blob(MF_MT_PAN_SCAN_APERTURE, &a, sizeof a);
+        s.blob(MF_MT_MINIMUM_DISPLAY_APERTURE, &a, sizeof a);
+    }
+    if (s.hr >= 0 && v->avg_time > 0) {
+        UINT num, den;
+        tt_MFAverageTimePerFrameToFrameRate((ULONGLONG)v->avg_time, &num, &den);
+        s.u64(MF_MT_FRAME_RATE, num, den);
+    }
+    if (v->bitrate) s.u32(MF_MT_AVG_BITRATE, v->bitrate);
+    if (v->control_flags & AMCONTROL_COLORINFO_PRESENT) {   /* DXVA_ExtendedFormat in the control flags */
+        DWORD c = v->control_flags;
+        if (c >> 8 & 0xf) s.u32(MF_MT_VIDEO_CHROMA_SITING, c >> 8 & 0xf);
+        if (c >> 12 & 7) s.u32(MF_MT_VIDEO_NOMINAL_RANGE, c >> 12 & 7);
+        if (c >> 15 & 7) s.u32(MF_MT_YUV_MATRIX, c >> 15 & 7);
+        if (c >> 18 & 0xf) s.u32(MF_MT_VIDEO_LIGHTING, c >> 18 & 0xf);
+        if (c >> 22 & 0x1f) s.u32(MF_MT_VIDEO_PRIMARIES, c >> 22 & 0x1f);
+        if (c >> 27 & 0x1f) s.u32(MF_MT_TRANSFER_FUNCTION, c >> 27 & 0x1f);
+    }
+    if (!(v->interlace_flags & AMINTERLACE_IsInterlaced)) s.u32(MF_MT_INTERLACE_MODE, INTERLACE_PROGRESSIVE);
+    else if (v->interlace_flags & AMINTERLACE_DisplayModeBobOrWeave) s.u32(MF_MT_INTERLACE_MODE, INTERLACE_MIXED);
+    return s.hr;
+}
+
+static WINAPI HRESULT tt_MFInitMediaTypeFromVideoInfoHeader2(IMFMediaType_ *t, const VIDEOINFOHEADER2_ *v, UINT size, const GUID *sub)
+{
+    if (!t || !v) return E_POINTER;
+    if (size < sizeof *v) return E_INVALIDARG;
+    HRESULT hr = init_from_vih2(t, v, sub, 1, 1);
+    if (hr >= 0 && size > sizeof *v) hr = t->SetBlob(MF_MT_USER_DATA, (const BYTE *)(v + 1), size - (UINT)sizeof *v);
+    return hr;
+}
+
+static HRESULT vih_to_vih2(const VIDEOINFOHEADER_ *v, VIDEOINFOHEADER2_ *v2)
+{
+    memset(v2, 0, sizeof *v2);
+    v2->src = v->src; v2->dst = v->dst; v2->bitrate = v->bitrate; v2->error_rate = v->error_rate;
+    v2->avg_time = v->avg_time; v2->bmi = v->bmi;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_MFInitMediaTypeFromVideoInfoHeader(IMFMediaType_ *t, const VIDEOINFOHEADER_ *v, UINT size, const GUID *sub)
+{
+    if (!t || !v) return E_POINTER;
+    if (size < sizeof *v) return E_INVALIDARG;
+    VIDEOINFOHEADER2_ v2;
+    vih_to_vih2(v, &v2);
+    HRESULT hr = init_from_vih2(t, &v2, sub, 1, 1);
+    if (hr >= 0 && size > sizeof *v) hr = t->SetBlob(MF_MT_USER_DATA, (const BYTE *)(v + 1), size - (UINT)sizeof *v);
+    return hr;
+}
+
+/* KS_VIDEOINFOHEADER has VIDEOINFOHEADER's layout */
+static WINAPI HRESULT tt_MFCreateVideoMediaTypeFromVideoInfoHeader(const VIDEOINFOHEADER_ *v, DWORD size, DWORD par_x, DWORD par_y,
+                                                                    DWORD interlace, ULONGLONG flags, const GUID *sub, IMFMediaType_ **out)
+{
+    if (!out) return E_POINTER;
+    if (!v || size < sizeof *v || !par_x || !par_y) return E_INVALIDARG;
+    VIDEOINFOHEADER2_ v2;
+    vih_to_vih2(v, &v2);
+    IMFMediaType_ *t = nullptr;
+    HRESULT hr = tt_mf_create_media_type(&t);
+    if (hr < 0) return hr;
+    hr = init_from_vih2(t, &v2, sub, par_x, par_y);
+    if (hr >= 0 && interlace) hr = t->SetUINT32(MF_MT_INTERLACE_MODE, interlace);
+    if (hr >= 0 && (flags & PAD_TO_MASK)) hr = t->SetUINT32(MF_MT_PAD_CONTROL_FLAGS, (UINT)(flags & PAD_TO_MASK));
+    if (hr >= 0 && size > sizeof *v) hr = t->SetBlob(MF_MT_USER_DATA, (const BYTE *)(v + 1), size - (UINT)sizeof *v);
+    if (hr < 0) { t->Release(); return hr; }
+    *out = t;
+    return S_OK;
+}
+
+/* ================================================================== the platform heap */
+
+static WINAPI void *tt_MFHeapAlloc(size_t size, ULONG flags, char *file, int line, int type)
+{
+    (void)file; (void)line; (void)type;
+    return tt_heap_alloc(size, (flags & 8 /* HEAP_ZERO_MEMORY */) != 0);
+}
+static WINAPI void tt_MFHeapFree(void *p) { tt_heap_free(p); }
+
 TT_EXPORTS("mfplat", mfplat_format,
     TT_X(MFGetAttributesAsBlobSize), TT_X(MFGetAttributesAsBlob), TT_X(MFInitAttributesFromBlob), TT_X(MFWrapMediaType),
-    TT_X(MFUnwrapMediaType), TT_X(MFCompareFullToPartialMediaType))
+    TT_X(MFUnwrapMediaType), TT_X(MFCompareFullToPartialMediaType), TT_X(MFGetStrideForBitmapInfoHeader), TT_X(MFCalculateImageSize),
+    TT_X(MFGetPlaneSize), TT_X(MFCopyImage), TT_X(MFFrameRateToAverageTimePerFrame), TT_X(MFAverageTimePerFrameToFrameRate),
+    TT_X(MFllMulDiv), TT_X(MFMapDXGIFormatToDX9Format), TT_X(MFMapDX9FormatToDXGIFormat), TT_X(MFCreateMFVideoFormatFromMFMediaType),
+    TT_X(MFInitMediaTypeFromMFVideoFormat), TT_X(MFInitVideoFormat_RGB), TT_X(MFConvertColorInfoToDXVA),
+    TT_X(MFCreateVideoMediaTypeFromSubtype), TT_X(MFCreateVideoMediaType), TT_X(MFCreateAudioMediaType),
+    TT_X(MFInitMediaTypeFromVideoInfoHeader), TT_X(MFInitMediaTypeFromVideoInfoHeader2),
+    TT_X(MFCreateVideoMediaTypeFromVideoInfoHeader), TT_X(MFHeapAlloc), TT_X(MFHeapFree))
+/* evr.dll exports the same helpers (Windows forwards most of them to mfplat) */
+TT_EXPORTS("evr", evr_format,
+    TT_X(MFConvertColorInfoToDXVA), TT_X(MFCopyImage), TT_X(MFCreateVideoMediaType), TT_X(MFCreateVideoMediaTypeFromSubtype),
+    TT_X(MFCreateVideoMediaTypeFromVideoInfoHeader), TT_X(MFGetPlaneSize), TT_X(MFGetStrideForBitmapInfoHeader),
+    TT_X(MFInitVideoFormat_RGB), TT_X(MFIsFormatYUV))

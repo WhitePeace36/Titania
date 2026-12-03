@@ -17,6 +17,12 @@
 #include <mmreg.h>
 #include <propvarutil.h>
 #include <mediaobj.h>
+#include <dxgiformat.h>
+#include <d3d9types.h>
+#include <dxva2api.h>
+#include <amvideo.h>
+#include <dvdmedia.h>
+#include <uuids.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -599,6 +605,260 @@ static void test_blobs(void)
     IMFMediaType_Release(t);
 }
 
+/* ------------------------------------------------------------------ video and audio format helpers */
+typedef BOOL (WINAPI *isyuv_t)(DWORD);
+typedef void *(WINAPI *heapalloc_t)(SIZE_T, ULONG, char *, int, EAllocationType);
+typedef void (WINAPI *heapfree_t)(void *);
+static void test_format_bounds(void)
+{
+    /* GetVideoFormat: an earlier pointer stays valid and unchanged after the type changes */
+    MFVIDEOFORMAT f;
+    IMFVideoMediaType *vt = NULL;
+    MFInitVideoFormat_RGB(&f, 32, 16, 0);
+    CHECK(MFCreateVideoMediaType(&f, &vt) == S_OK);
+    if (vt) {
+        const MFVIDEOFORMAT *a = IMFVideoMediaType_GetVideoFormat(vt);
+        CHECK(a && a->videoInfo.dwWidth == 32);
+        CHECK(IMFVideoMediaType_SetUINT64(vt, &MF_MT_FRAME_SIZE, ((UINT64)48 << 32) | 16) == S_OK);
+        const MFVIDEOFORMAT *b = IMFVideoMediaType_GetVideoFormat(vt);
+        CHECK(b && b->videoInfo.dwWidth == 48);
+        CHECK(a && a->videoInfo.dwWidth == 32 && a->videoInfo.dwHeight == 16);
+        IMFVideoMediaType_Release(vt);
+    }
+    /* MFVIDEOFORMAT palette counts that wrap 32-bit size math */
+    IMFMediaType *t = NULL;
+    MFCreateMediaType(&t);
+    f.surfaceInfo.PaletteEntries = 0x7FFFFFFF;
+    CHECK(MFInitMediaTypeFromMFVideoFormat(t, &f, sizeof f) == E_INVALIDARG);
+    f.surfaceInfo.PaletteEntries = 0x3FFFFFFF;
+    CHECK(MFInitMediaTypeFromMFVideoFormat(t, &f, sizeof f) == E_INVALIDARG);
+    f.surfaceInfo.PaletteEntries = 0xFFFFFFFF;
+    CHECK(MFInitMediaTypeFromMFVideoFormat(t, &f, sizeof f) == E_INVALIDARG);
+    IMFMediaType_Release(t);
+    /* MFCalculateImageSize: a size that does not fit 32 bits is an error, not a wrapped value */
+    UINT32 v = 1;
+    CHECK(MFCalculateImageSize(&MFVideoFormat_RGB32, 0x10000, 0x10000, &v) == HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW) && !v);
+    CHECK(MFCalculateImageSize(&MFVideoFormat_NV12, 0xFFFFFFFF, 2, &v) == HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW));
+    CHECK(MFCalculateImageSize(&MFVideoFormat_RGB32, 0x4000, 0x4000, &v) == S_OK && v == 0x40000000);
+    /* an empty blob round-trips through MFGetAttributesAsBlob / MFInitAttributesFromBlob */
+    IMFAttributes *a = NULL, *b = NULL;
+    MFCreateAttributes(&a, 0);
+    MFCreateAttributes(&b, 0);
+    BYTE dummy = 0, buf[256];
+    UINT32 size = 0;
+    CHECK(IMFAttributes_SetBlob(a, &test_key, &dummy, 0) == S_OK);
+    CHECK(MFGetAttributesAsBlobSize(a, &size) == S_OK && size <= sizeof buf);
+    CHECK(MFGetAttributesAsBlob(a, buf, size) == S_OK);
+    CHECK(MFInitAttributesFromBlob(b, buf, size) == S_OK);
+    CHECK(IMFAttributes_GetBlobSize(b, &test_key, &size) == S_OK && size == 0);
+    IMFAttributes_Release(a);
+    IMFAttributes_Release(b);
+    /* MFCreateAudioMediaType: PCM ignores cbSize (often garbage); the format ends at a guard page */
+    BYTE *page = VirtualAlloc(NULL, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    DWORD old;
+    CHECK(page && VirtualProtect(page + 0x1000, 0x1000, PAGE_NOACCESS, &old));
+    if (page) {
+        WAVEFORMATEX *w = (WAVEFORMATEX *)(page + 0x1000 - sizeof(WAVEFORMATEX));
+        WAVEFORMATEX pcm = { WAVE_FORMAT_PCM, 2, 48000, 48000 * 4, 4, 16, 0xFFFF };
+        memcpy(w, &pcm, sizeof pcm);
+        IMFAudioMediaType *at = NULL;
+        CHECK(MFCreateAudioMediaType(w, &at) == S_OK);
+        if (at) {
+            CHECK(IMFAudioMediaType_GetItem(at, &MF_MT_USER_DATA, NULL) == MF_E_ATTRIBUTENOTFOUND);
+            IMFAudioMediaType_Release(at);
+        }
+        VirtualFree(page, 0, MEM_RELEASE);
+    }
+}
+
+static void test_formats(void)
+{
+    test_format_bounds();   /* review fixes: lifetimes and bounds */
+    LONG stride = 1;
+    DWORD size = 0;
+    UINT32 v = 0, num = 0, den = 0;
+    /* MFGetStrideForBitmapInfoHeader: RGB is bottom-up, rows of 4 bytes; YUV top-down */
+    CHECK(MFGetStrideForBitmapInfoHeader(D3DFMT_X8R8G8B8, 3, &stride) == S_OK && stride == -12);
+    CHECK(MFGetStrideForBitmapInfoHeader(D3DFMT_R8G8B8, 3, &stride) == S_OK && stride == -12);
+    CHECK(MFGetStrideForBitmapInfoHeader(MAKEFOURCC('N','V','1','2'), 3, &stride) == S_OK && stride == 3);
+    CHECK(MFGetStrideForBitmapInfoHeader(MAKEFOURCC('Y','U','Y','2'), 3, &stride) == S_OK && stride == 6);
+    CHECK(MFGetStrideForBitmapInfoHeader(MAKEFOURCC('P','0','1','0'), 3, &stride) == S_OK && stride == 6);
+    CHECK(MFGetStrideForBitmapInfoHeader(MAKEFOURCC('H','2','6','4'), 16, &stride) == MF_E_INVALIDMEDIATYPE && stride == 0);
+    /* MFGetPlaneSize */
+    CHECK(MFGetPlaneSize(MAKEFOURCC('N','V','1','2'), 4, 4, &size) == S_OK && size == 24);
+    CHECK(MFGetPlaneSize(D3DFMT_X8R8G8B8, 3, 2, &size) == S_OK && size == 24);
+    CHECK(MFGetPlaneSize(MAKEFOURCC('H','2','6','4'), 4, 4, &size) == S_OK && size == 0);
+    /* MFCalculateImageSize: odd sizes, more formats, DirectShow subtypes */
+    CHECK(MFCalculateImageSize(&MFVideoFormat_NV12, 3, 3, &v) == S_OK && v == 4 * 3 * 3 / 2);
+    CHECK(MFCalculateImageSize(&MFVideoFormat_RGB24, 3, 2, &v) == S_OK && v == 24);
+    CHECK(MFCalculateImageSize(&MFVideoFormat_P010, 3, 2, &v) == S_OK && v == 24);
+    CHECK(MFCalculateImageSize(&MFVideoFormat_UYVY, 2, 2, &v) == S_OK && v == 8);
+    CHECK(MFCalculateImageSize(&MEDIASUBTYPE_RGB32, 2, 2, &v) == S_OK && v == 16);
+    CHECK(MFCalculateImageSize(&MFVideoFormat_RGB32, 2, 0, &v) == E_INVALIDARG);
+    /* MFCopyImage: packed and strided */
+    BYTE src[16], dst[16];
+    for (int i = 0; i < 16; i++) src[i] = (BYTE)i;
+    memset(dst, 0xee, sizeof dst);
+    CHECK(MFCopyImage(dst, 8, src, 4, 3, 2) == S_OK);
+    CHECK(!memcmp(dst, src, 3) && dst[3] == 0xee && !memcmp(dst + 8, src + 4, 3) && dst[11] == 0xee);
+    memset(dst, 0, sizeof dst);
+    CHECK(MFCopyImage(dst, 4, src, 4, 4, 4) == S_OK && !memcmp(dst, src, 16));
+    /* frame rates */
+    UINT64 avg = 0;
+    CHECK(MFFrameRateToAverageTimePerFrame(30000, 1001, &avg) == S_OK && avg == 333667);
+    CHECK(MFFrameRateToAverageTimePerFrame(10, 1, &avg) == S_OK && avg == 1000000);
+    CHECK(MFFrameRateToAverageTimePerFrame(0, 1, &avg) == S_OK && avg == 0);
+    CHECK(MFAverageTimePerFrameToFrameRate(333667, &num, &den) == S_OK && num == 30000 && den == 1001);
+    CHECK(MFAverageTimePerFrameToFrameRate(416680, &num, &den) == S_OK && num == 24 && den == 1);   /* within 30 of a known rate */
+    CHECK(MFAverageTimePerFrameToFrameRate(1000000, &num, &den) == S_OK && num == 10 && den == 1);
+    CHECK(MFAverageTimePerFrameToFrameRate(0, &num, &den) == S_OK && num == 0 && den == 0);
+    /* MFllMulDiv: 128-bit intermediate, saturation */
+    CHECK(MFllMulDiv(10000000, 3, 2, 0) == 15000000);
+    CHECK(MFllMulDiv(0x4000000000000000LL, 8, 16, 0) == 0x2000000000000000LL);   /* overflows 64 bits on the way */
+    CHECK(MFllMulDiv(7, 1, 2, 1) == 4);
+    CHECK(MFllMulDiv(10, 3, -4, -2) == -7 && MFllMulDiv(-3, 2, 4, 1) == -1 && MFllMulDiv(1, 1, 3, -5) == -1);
+    CHECK(MFllMulDiv(5, 5, 0, 0) == 0x7fffffffffffffffLL);   /* no denominator: saturates */
+    CHECK(MFllMulDiv(0x7fffffffffffffffLL, 4, 1, 0) == 0x7fffffffffffffffLL);
+    CHECK(MFllMulDiv(-0x7fffffffffffffffLL, 4, 1, 0) == (LONGLONG)0x8000000000000000ULL);
+    /* DXGI <-> D3D9 */
+    CHECK(MFMapDXGIFormatToDX9Format(DXGI_FORMAT_B8G8R8A8_UNORM) == D3DFMT_A8R8G8B8);
+    CHECK(MFMapDXGIFormatToDX9Format(DXGI_FORMAT_NV12) == MAKEFOURCC('N','V','1','2'));
+    CHECK(MFMapDXGIFormatToDX9Format(DXGI_FORMAT_R32G32B32_FLOAT) == 0);
+    CHECK(MFMapDX9FormatToDXGIFormat(D3DFMT_X8R8G8B8) == DXGI_FORMAT_B8G8R8X8_UNORM);
+    CHECK(MFMapDX9FormatToDXGIFormat(MAKEFOURCC('D','X','T','1')) == DXGI_FORMAT_BC1_UNORM);
+    CHECK(MFMapDX9FormatToDXGIFormat(MAKEFOURCC('H','2','6','4')) == DXGI_FORMAT_UNKNOWN);
+
+    /* MFInitVideoFormat_RGB, MFVIDEOFORMAT <-> media type */
+    MFVIDEOFORMAT f;
+    CHECK(MFInitVideoFormat_RGB(NULL, 64, 48, 0) == E_INVALIDARG);
+    CHECK(MFInitVideoFormat_RGB(&f, 64, 48, 0) == S_OK);
+    CHECK(f.dwSize == sizeof f && IsEqualGUID(&f.guidFormat, &MFVideoFormat_RGB32) && f.surfaceInfo.Format == D3DFMT_X8R8G8B8);
+    CHECK(f.videoInfo.TransferFunction == MFVideoTransFunc_sRGB && f.videoInfo.FramesPerSecond.Numerator == 60 &&
+          f.videoInfo.GeometricAperture.Area.cx == 64 && f.videoInfo.MinimumDisplayAperture.Area.cy == 48);
+    CHECK(MFInitVideoFormat_RGB(&f, 8, 8, D3DFMT_L8) == S_OK && f.videoInfo.TransferFunction == MFVideoTransFunc_10);
+    DWORD dxva = 0;
+    f.videoInfo.InterlaceMode = MFVideoInterlace_MixedInterlaceOrProgressive;
+    f.videoInfo.NominalRange = MFNominalRange_16_235;
+    f.videoInfo.TransferMatrix = MFVideoTransferMatrix_BT709;
+    CHECK(MFConvertColorInfoToDXVA(&dxva, &f) == S_OK);
+    CHECK((dxva & 0xff) == DXVA2_SampleFieldInterleavedEvenFirst && (dxva >> 12 & 7) == MFNominalRange_16_235 &&
+          (dxva >> 15 & 7) == MFVideoTransferMatrix_BT709 && (dxva >> 22 & 0x1f) == MFVideoPrimaries_BT709);
+
+    MFInitVideoFormat_RGB(&f, 64, 48, 0);
+    f.videoInfo.VideoFlags = MFVideoFlag_BottomUpLinearRep;
+    IMFMediaType *t = NULL;
+    MFCreateMediaType(&t);
+    CHECK(MFInitMediaTypeFromMFVideoFormat(t, &f, sizeof f - 1) == E_INVALIDARG);
+    CHECK(MFInitMediaTypeFromMFVideoFormat(t, NULL, sizeof f) == E_INVALIDARG);
+    CHECK(MFInitMediaTypeFromMFVideoFormat(t, &f, sizeof f) == S_OK);
+    GUID g; UINT64 u64 = 0;
+    CHECK(IMFMediaType_GetGUID(t, &MF_MT_MAJOR_TYPE, &g) == S_OK && IsEqualGUID(&g, &MFMediaType_Video));
+    CHECK(IMFMediaType_GetGUID(t, &MF_MT_SUBTYPE, &g) == S_OK && IsEqualGUID(&g, &MFVideoFormat_RGB32));
+    CHECK(IMFMediaType_GetUINT64(t, &MF_MT_FRAME_SIZE, &u64) == S_OK && u64 == (((UINT64)64 << 32) | 48));
+    CHECK(IMFMediaType_GetUINT32(t, &MF_MT_DEFAULT_STRIDE, &v) == S_OK && (INT32)v == -256);
+    CHECK(IMFMediaType_GetUINT32(t, &MF_MT_SAMPLE_SIZE, &v) == S_OK && v == 64 * 48 * 4);
+    CHECK(IMFMediaType_GetUINT32(t, &MF_MT_VIDEO_PRIMARIES, &v) == S_OK && v == MFVideoPrimaries_BT709);
+    CHECK(IMFMediaType_GetUINT64(t, &MF_MT_FRAME_RATE, &u64) == S_OK && u64 == (((UINT64)60 << 32) | 1));
+    MFVIDEOFORMAT *back = NULL; UINT32 back_size = 0;
+    CHECK(MFCreateMFVideoFormatFromMFMediaType(t, &back, &back_size) == S_OK && back_size == sizeof f && back->dwSize == sizeof f);
+    CHECK(back->videoInfo.dwWidth == 64 && back->videoInfo.dwHeight == 48 && IsEqualGUID(&back->guidFormat, &MFVideoFormat_RGB32));
+    CHECK(back->videoInfo.VideoFlags == MFVideoFlag_BottomUpLinearRep && back->videoInfo.TransferFunction == MFVideoTransFunc_sRGB);
+    CHECK(back->videoInfo.GeometricAperture.Area.cx == 64 && back->surfaceInfo.Format == D3DFMT_X8R8G8B8);
+    CoTaskMemFree(back);
+    /* user data follows the structure */
+    IMFMediaType_SetBlob(t, &MF_MT_USER_DATA, (const BYTE *)"abc", 3);
+    CHECK(MFCreateMFVideoFormatFromMFMediaType(t, &back, &back_size) == S_OK && back_size == sizeof f + 3 && !memcmp(back + 1, "abc", 3));
+    IMFMediaType *t2 = NULL;
+    MFCreateMediaType(&t2);
+    CHECK(MFInitMediaTypeFromMFVideoFormat(t2, back, back_size) == S_OK);
+    BYTE ud[8]; UINT32 n = 0;
+    CHECK(IMFMediaType_GetBlob(t2, &MF_MT_USER_DATA, ud, sizeof ud, &n) == S_OK && n == 3 && !memcmp(ud, "abc", 3));
+    IMFMediaType_Release(t2);
+    CoTaskMemFree(back);
+
+    /* MFCreateVideoMediaType / FromSubtype: IMFVideoMediaType */
+    IMFVideoMediaType *vt = NULL;
+    MFInitVideoFormat_RGB(&f, 32, 16, 0);
+    CHECK(MFCreateVideoMediaType(&f, NULL) == E_INVALIDARG);
+    CHECK(MFCreateVideoMediaType(&f, &vt) == S_OK);
+    const MFVIDEOFORMAT *vf = IMFVideoMediaType_GetVideoFormat(vt);
+    CHECK(vf && vf->videoInfo.dwWidth == 32 && vf->videoInfo.dwHeight == 16 && IsEqualGUID(&vf->guidFormat, &MFVideoFormat_RGB32));
+    IMFVideoMediaType_Release(vt);
+    CHECK(MFCreateVideoMediaTypeFromSubtype(&MFVideoFormat_NV12, NULL) == E_INVALIDARG);
+    CHECK(MFCreateVideoMediaTypeFromSubtype(&MFVideoFormat_NV12, &vt) == S_OK);
+    CHECK(IMFVideoMediaType_GetGUID(vt, &MF_MT_SUBTYPE, &g) == S_OK && IsEqualGUID(&g, &MFVideoFormat_NV12));
+    IMFAudioMediaType *at = NULL;
+    CHECK(IMFVideoMediaType_QueryInterface(vt, &IID_IMFAudioMediaType, (void **)&at) == E_NOINTERFACE && !at);
+    IMFVideoMediaType_Release(vt);
+    /* a plain media type answers IMFVideoMediaType only while its major type is video */
+    CHECK(IMFMediaType_QueryInterface(t, &IID_IMFVideoMediaType, (void **)&vt) == S_OK);
+    IMFVideoMediaType_Release(vt);
+    IMFMediaType_SetGUID(t, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+    vt = (IMFVideoMediaType *)1;
+    CHECK(IMFMediaType_QueryInterface(t, &IID_IMFVideoMediaType, (void **)&vt) == E_NOINTERFACE && !vt);
+    IMFMediaType_Release(t);
+
+    /* MFCreateAudioMediaType: IMFAudioMediaType */
+    WAVEFORMATEX wfx = { WAVE_FORMAT_PCM, 2, 48000, 48000 * 4, 4, 16, 0 };
+    CHECK(MFCreateAudioMediaType(&wfx, NULL) == E_INVALIDARG);
+    CHECK(MFCreateAudioMediaType(&wfx, &at) == S_OK);
+    const WAVEFORMATEX *aw = IMFAudioMediaType_GetAudioFormat(at);
+    CHECK(aw && aw->wFormatTag == WAVE_FORMAT_PCM && aw->nSamplesPerSec == 48000 && aw->nChannels == 2);
+    CHECK(IMFAudioMediaType_GetUINT32(at, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &v) == S_OK && v == 48000);
+    IMFAudioMediaType_Release(at);
+
+    /* VIDEOINFOHEADER(2) -> media type */
+    VIDEOINFOHEADER vih;
+    memset(&vih, 0, sizeof vih);
+    vih.bmiHeader.biSize = sizeof vih.bmiHeader;
+    vih.bmiHeader.biWidth = 16; vih.bmiHeader.biHeight = -8; vih.bmiHeader.biBitCount = 32;
+    vih.AvgTimePerFrame = 400000;
+    MFCreateMediaType(&t);
+    CHECK(MFInitMediaTypeFromVideoInfoHeader(t, &vih, sizeof vih - 1, NULL) == E_INVALIDARG);
+    CHECK(MFInitMediaTypeFromVideoInfoHeader(t, &vih, sizeof vih, NULL) == S_OK);
+    CHECK(IMFMediaType_GetGUID(t, &MF_MT_SUBTYPE, &g) == S_OK && IsEqualGUID(&g, &MFVideoFormat_RGB32));
+    CHECK(IMFMediaType_GetUINT32(t, &MF_MT_DEFAULT_STRIDE, &v) == S_OK && (INT32)v == 64);   /* top-down */
+    CHECK(IMFMediaType_GetUINT32(t, &MF_MT_SAMPLE_SIZE, &v) == S_OK && v == 16 * 8 * 4);
+    CHECK(IMFMediaType_GetUINT64(t, &MF_MT_FRAME_RATE, &u64) == S_OK && u64 == (((UINT64)25 << 32) | 1));
+    CHECK(IMFMediaType_GetUINT32(t, &MF_MT_INTERLACE_MODE, &v) == S_OK && v == MFVideoInterlace_Progressive);
+    vih.bmiHeader.biBitCount = 12;
+    CHECK(MFInitMediaTypeFromVideoInfoHeader(t, &vih, sizeof vih, NULL) == E_INVALIDARG);   /* no subtype for 12 bpp */
+    CHECK(MFInitMediaTypeFromVideoInfoHeader(t, &vih, sizeof vih, &MFVideoFormat_NV12) == S_OK);
+    CHECK(IMFMediaType_GetUINT32(t, &MF_MT_DEFAULT_STRIDE, &v) == S_OK && (INT32)v == -16);
+    VIDEOINFOHEADER2 vih2;
+    memset(&vih2, 0, sizeof vih2);
+    vih2.bmiHeader = vih.bmiHeader; vih2.bmiHeader.biBitCount = 32; vih2.bmiHeader.biHeight = 8;
+    vih2.dwInterlaceFlags = AMINTERLACE_IsInterlaced | AMINTERLACE_DisplayModeBobOrWeave;
+    vih2.rcSource.right = 12; vih2.rcSource.bottom = 6;
+    CHECK(MFInitMediaTypeFromVideoInfoHeader2(t, &vih2, sizeof vih2, NULL) == S_OK);
+    CHECK(IMFMediaType_GetUINT32(t, &MF_MT_DEFAULT_STRIDE, &v) == S_OK && (INT32)v == -64);   /* bottom-up */
+    CHECK(IMFMediaType_GetUINT32(t, &MF_MT_INTERLACE_MODE, &v) == S_OK && v == MFVideoInterlace_MixedInterlaceOrProgressive);
+    MFVideoArea area;
+    CHECK(IMFMediaType_GetBlob(t, &MF_MT_MINIMUM_DISPLAY_APERTURE, (BYTE *)&area, sizeof area, NULL) == S_OK && area.Area.cx == 12 && area.Area.cy == 6);
+    CHECK(IMFMediaType_GetUINT32(t, &MF_MT_PAN_SCAN_ENABLED, &v) == S_OK && v == 1);
+    CHECK(IMFMediaType_GetItem(t, &MF_MT_FRAME_RATE, NULL) == MF_E_ATTRIBUTENOTFOUND);   /* old items cleared */
+    IMFMediaType_Release(t);
+
+    /* evr: MFIsFormatYUV and the forwarders */
+    HMODULE evr = LoadLibraryA("evr.dll");
+    CHECK(evr != NULL);
+    isyuv_t isyuv = (isyuv_t)GetProcAddress(evr, "MFIsFormatYUV");
+    CHECK(isyuv && isyuv(MAKEFOURCC('N','V','1','2')) && isyuv(MAKEFOURCC('Y','U','Y','2')) && !isyuv(D3DFMT_X8R8G8B8) && !isyuv(MAKEFOURCC('I','4','2','0')));
+    CHECK(GetProcAddress(evr, "MFCreateVideoMediaTypeFromSubtype") && GetProcAddress(evr, "MFGetStrideForBitmapInfoHeader") &&
+          GetProcAddress(evr, "MFInitVideoFormat_RGB") && GetProcAddress(evr, "MFCopyImage"));
+
+    /* MFHeapAlloc / MFHeapFree */
+    HMODULE mfplat = GetModuleHandleA("mfplat.dll");
+    heapalloc_t ha = (heapalloc_t)GetProcAddress(mfplat, "MFHeapAlloc");
+    heapfree_t hf = (heapfree_t)GetProcAddress(mfplat, "MFHeapFree");
+    CHECK(ha && hf);
+    if (ha && hf) {
+        BYTE *p = ha(64, HEAP_ZERO_MEMORY, NULL, 0, eAllocationTypeIgnore);
+        CHECK(p && p[0] == 0 && p[63] == 0);
+        hf(p);
+    }
+}
+
 int main(int argc, char **argv)
 {
     IMFSourceReader *r = (IMFSourceReader *)1;
@@ -612,6 +872,7 @@ int main(int argc, char **argv)
     test_async_events();
     test_mft_propsys();
     test_blobs();
+    test_formats();
     if (argc > 1 && !strcmp(argv[1], "media")) test_reader();
     CHECK(MFShutdown() == S_OK);
     if (!fails) printf(argc > 1 ? "MFPLAT MEDIA OK\n" : "MFPLAT OK\n");

@@ -62,6 +62,13 @@ struct IMFMediaType_ : IMFAttributes_ {
     virtual HRESULT WINAPI GetRepresentation(GUID repr, void **out) = 0;
     virtual HRESULT WINAPI FreeRepresentation(GUID repr, void *p) = 0;
 };
+/* IMFVideoMediaType (GetVideoFormat, GetVideoRepresentation) and IMFAudioMediaType (GetAudioFormat) both
+ * extend IMFMediaType by a format getter in the same slot: Titania's media types answer the one their
+ * major type names, and GetFormat returns that major type's structure */
+struct IMFFormatMediaType_ : IMFMediaType_ {
+    virtual const void *WINAPI GetFormat() = 0;
+    virtual HRESULT WINAPI GetVideoRepresentation(GUID repr, void **out, LONG stride) = 0;
+};
 struct IMFMediaBuffer_ : tt::IUnknown {
     virtual HRESULT WINAPI Lock(BYTE **data, DWORD *max, DWORD *cur) = 0;
     virtual HRESULT WINAPI Unlock() = 0;
@@ -157,6 +164,8 @@ HRESULT tt_mf_create_sample(IMFSample_ **out);
 HRESULT tt_mf_create_memory_buffer(DWORD max, IMFMediaBuffer_ **out);
 HRESULT tt_mf_create_media_event(MediaEventType type, const GUID &ext, HRESULT status, const PROPVARIANT *value, IMFMediaEvent_ **out);
 bool tt_mf_started(void);
+/* MFCreateMFVideoFormatFromMFMediaType (src/mfformat.cpp): an MFVIDEOFORMAT from tt_heap_alloc */
+HRESULT tt_mf_video_format(IMFMediaType_ *t, void **out, UINT *size);
 /* runs fn(ctx) on a work queue thread (a Windows thread) */
 void tt_mf_queue_work(void (*fn)(void *), void *ctx);
 

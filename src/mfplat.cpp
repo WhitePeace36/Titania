@@ -45,9 +45,27 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAttributes }); }
 };
 
-class MediaType final : public Attributes<MediaType, IMFMediaType_> {
+class MediaType final : public Attributes<MediaType, IMFFormatMediaType_> {
+    /* GetFormat results stay valid until the type is released: a pointer handed out is never freed
+       while the type lives; an unchanged format returns the same block */
+    std::vector<std::pair<void *, UINT>> formats_;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAttributes, &IID_IMFMediaType }); }
+    ~MediaType() { for (auto &f : formats_) tt_heap_free(f.first); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (out && (iid == IID_IMFVideoMediaType || iid == IID_IMFAudioMediaType)) {
+            GUID major;
+            *out = nullptr;
+            if (GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || !(major == (iid == IID_IMFVideoMediaType ? MFMediaType_Video : MFMediaType_Audio)))
+                return E_NOINTERFACE;
+            *out = static_cast<IMFFormatMediaType_ *>(this);
+            AddRef();
+            return S_OK;
+        }
+        return qi(iid, out, { &IID_IMFAttributes, &IID_IMFMediaType });
+    }
+    const void *WINAPI GetFormat() override;
+    HRESULT WINAPI GetVideoRepresentation(GUID, void **out, LONG) override { if (out) *out = nullptr; return MF_E_UNSUPPORTED_REPRESENTATION; }
     HRESULT WINAPI GetMajorType(GUID *major) override { if (!major) return E_POINTER; return GetGUID(MF_MT_MAJOR_TYPE, major); }
     HRESULT WINAPI IsCompressedFormat(BOOL *compressed) override
     {
@@ -607,6 +625,24 @@ static WINAPI HRESULT tt_MFCreateWaveFormatExFromMFMediaType(IMFMediaType_ *type
     return S_OK;
 }
 
+const void *WINAPI MediaType::GetFormat()
+{
+    tt::ScopedLock l(lock_);
+    GUID major;
+    void *f = nullptr;
+    UINT size = 0;
+    if (GetGUID(MF_MT_MAJOR_TYPE, &major) < 0) return nullptr;
+    if (major == MFMediaType_Video) tt_mf_video_format(this, &f, &size);
+    else if (major == MFMediaType_Audio) tt_MFCreateWaveFormatExFromMFMediaType(this, (WAVEFORMATEX_ **)&f, &size, 0);
+    if (!f) return nullptr;
+    if (!formats_.empty() && formats_.back().second == size && !memcmp(formats_.back().first, f, size)) {
+        tt_heap_free(f);
+        return formats_.back().first;
+    }
+    formats_.emplace_back(f, size);
+    return f;
+}
+
 /* ================================================================== MFT registration */
 
 static void reg_path(const GUID &clsid, WCHAR *out, size_t n, const char *prefix, const GUID *cat)
@@ -691,19 +727,6 @@ static WINAPI HRESULT tt_MFCreateLegacyMediaBufferOnMFMediaBuffer(IMFSample_ *sa
     buf->GetMaxLength(&max);
     if (offset > max) return E_INVALIDARG;
     *out = new LegacyBuffer(buf, offset);
-    return S_OK;
-}
-static WINAPI HRESULT tt_MFCalculateImageSize(const GUID *sub, UINT w, UINT h, UINT *size)
-{
-    if (!sub || !size) return E_INVALIDARG;
-    *size = 0;
-    UINT fcc = sub->d1;
-    if (guid_eq(*sub, MFVideoFormat_RGB32) || guid_eq(*sub, MFVideoFormat_ARGB32)) *size = w * 4 * h;
-    else if (guid_eq(*sub, MFVideoFormat_RGB24)) *size = ((w * 3 + 3) & ~3u) * h;
-    else if (guid_eq(*sub, MFVideoFormat_YUY2)) *size = ((w + 1) & ~1u) * 2 * h;
-    else if (guid_eq(*sub, MFVideoFormat_NV12) || guid_eq(*sub, MFVideoFormat_I420) || guid_eq(*sub, MFVideoFormat_IYUV) || guid_eq(*sub, MFVideoFormat_YV12))
-        *size = w * h + 2 * (((w + 1) / 2) * ((h + 1) / 2));
-    else { (void)fcc; return E_INVALIDARG; }
     return S_OK;
 }
 
@@ -823,7 +846,7 @@ TT_EXPORTS("mfplat", mfplat,
     TT_X(MFPutWorkItem), TT_X(MFPutWorkItem2), TT_X(MFPutWorkItemEx), TT_X(MFAllocateWorkQueue), TT_X(MFAllocateWorkQueueEx),
     TT_X(MFUnlockWorkQueue), TT_X(MFLockWorkQueue), TT_X(MFCreateMediaEvent), TT_X(MFCreateEventQueue),
     TT_X(MFInitMediaTypeFromWaveFormatEx), TT_X(MFCreateWaveFormatExFromMFMediaType), TT_X(MFTRegister), TT_X(MFTUnregister),
-    TT_X(MFCreateLegacyMediaBufferOnMFMediaBuffer), TT_X(MFCalculateImageSize), TT_X(MFCreateCollection))
+    TT_X(MFCreateLegacyMediaBufferOnMFMediaBuffer), TT_X(MFCreateCollection))
 TT_EXPORTS("propsys", propsys_convert,
     TT_X(PropVariantToInt64), TT_X(PropVariantToUInt64), TT_X(PropVariantToInt32), TT_X(PropVariantToUInt32), TT_X(PropVariantToDouble),
     TT_X(PropVariantToBoolean))
