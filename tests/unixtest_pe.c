@@ -172,6 +172,39 @@ __declspec(dllexport) int run_unix_tests(void)
                 }
             }
             if (low) VirtualFree(low, 0, MEM_RELEASE);
+            /* a host handler that returns by sigreturn to another pc (sigaction, SA_RESETHAND, signal), one that
+             * injects a call returning into the interrupted read, the old actions: the program's next system call is
+             * still the runtime's (bug: Linux's msgsnd; review 185 L4) and no slot is left behind */
+            for (int m = 1; m <= 5; m++) {
+                LONG depth = region && region(2, 0) >= 0 ? region(43, 0) : -1;
+                struct { int mode, ok, stray; } sp = { m, 0, 0 };
+                NTSTATUS d = dispatch(handle, 6, &sp);
+                if (d != 0 || sp.ok != 1) printf("signal path %d: dispatch %#lx ok %d\n", m, (unsigned long)d, sp.ok);
+                CHECK(d == 0 && sp.ok == 1);
+                NTSTATUS r = ((NTSTATUS (WINAPI *)(void))code)();
+                if (r != 0 && r != 0x40000024) { printf("signal path %d: the program's system call returned %#lx\n", m, (unsigned long)r); CHECK(0); }
+                /* (the slot leaked by the swap out for good above lies below: given up with it) */
+                if (depth >= 0 && region(43, 0) > depth) { printf("signal path %d: depth %ld, was %ld\n", m, (long)region(43, 0), (long)depth); CHECK(0); }
+            }
+            /* a host library's SIGSEGV handler: the runtime's stays first (the program's access violation reaches its
+             * vectored handler, never the library's), the library's own fault reaches the library's */
+            struct { int mode, ok, stray; } sp = { 6, 0, 0 };
+            CHECK(dispatch(handle, 6, &sp) == 0 && sp.ok == 1);
+            static const unsigned char rd0[] = { 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0, 0xC3 };   /* mov rax, [0]; ret */
+            memcpy(code, rd0, sizeof rd0);
+            void *veh = AddVectoredExceptionHandler(1, av_skip);
+            CHECK(((ULONG_PTR (WINAPI *)(void))code)() == 7);
+            RemoveVectoredExceptionHandler(veh);
+            sp.mode = 7;
+            CHECK(dispatch(handle, 6, &sp) == 0 && sp.ok == 1 && sp.stray == 0);
+            /* a SIGSYS from outside with no handler, a fault behind a stale host entry with the default recorded: the
+             * process dies (a forked child); a host SIGSYS handler's mask is the kernel's */
+            for (int m = 8; m <= 10; m++) {
+                sp.mode = m; sp.ok = 0;
+                NTSTATUS d = dispatch(handle, 6, &sp);
+                if (d != 0 || sp.ok != 1) printf("signal path %d: dispatch %#lx ok %d\n", m, (unsigned long)d, sp.ok);
+                CHECK(d == 0 && sp.ok == 1);
+            }
             VirtualFree(code, 0, MEM_RELEASE);
         }
     }
