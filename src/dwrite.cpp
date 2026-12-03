@@ -15,8 +15,7 @@
  * installed (Segoe UI, Arial, Times New Roman, Consolas, ...) are aliases of fontconfig's best
  * match for them, so programs asking for them get a reasonable font, as Wine's substitutes do.
  */
-#include "titania.h"
-#include "com.h"
+#include "dwrite.h"
 #include <fontconfig/fontconfig.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -35,183 +34,17 @@
 #include <unordered_map>
 #include <algorithm>
 
-typedef float FLOAT;
-typedef uint16_t UINT16;
-typedef int16_t INT16;
-typedef int32_t INT32;
-typedef struct { DWORD dwLowDateTime, dwHighDateTime; } FILETIME;
-#define DWRITE_E_FILEFORMAT ((HRESULT)0x88985000)
-#define DWRITE_E_NOFONT ((HRESULT)0x88985002)
-#define DWRITE_E_FILENOTFOUND ((HRESULT)0x88985003)
-#define DWRITE_E_ALREADYREGISTERED ((HRESULT)0x88985006)
-#define E_NOT_SUFFICIENT_BUFFER_ ((HRESULT)0x8007007A)
-
-TT_GUID(IID_IDWriteFactory, 0xb859ee5a, 0xd838, 0x4b5b, 0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48);
-TT_GUID(IID_IDWriteFontCollection, 0xa84cee02, 0x3eea, 0x4eee, 0xa8, 0x27, 0x87, 0xc1, 0xa0, 0x2a, 0x0f, 0xcc);
-TT_GUID(IID_IDWriteFontList, 0x1a0d8438, 0x1d97, 0x4ec1, 0xae, 0xf9, 0xa2, 0xfb, 0x86, 0xed, 0x6a, 0xcb);
-TT_GUID(IID_IDWriteFontFamily, 0xda20d8ef, 0x812a, 0x4c43, 0x98, 0x02, 0x62, 0xec, 0x4a, 0xbd, 0x7a, 0xdd);
-TT_GUID(IID_IDWriteFont, 0xacd16696, 0x8c14, 0x4f5d, 0x87, 0x7e, 0xfe, 0x3f, 0xc1, 0xd3, 0x27, 0x37);
-TT_GUID(IID_IDWriteFontFace, 0x5f49804d, 0x7024, 0x4d43, 0xbf, 0xa9, 0xd2, 0x59, 0x84, 0xf5, 0x38, 0x49);
-TT_GUID(IID_IDWriteFontFile, 0x739d886a, 0xcef5, 0x47dc, 0x87, 0x69, 0x1a, 0x8b, 0x41, 0xbe, 0xbb, 0xb0);
-TT_GUID(IID_IDWriteFontFileLoader, 0x727cad4e, 0xd6af, 0x4c9e, 0x8a, 0x08, 0xd6, 0x95, 0xb1, 0x1c, 0xaa, 0x49);
-TT_GUID(IID_IDWriteLocalFontFileLoader, 0xb2d9f3ec, 0xc9fe, 0x4a11, 0xa2, 0xec, 0xd8, 0x62, 0x08, 0xf7, 0xc0, 0xa2);
-TT_GUID(IID_IDWriteFontFileStream, 0x6d4865fe, 0x0ab8, 0x4d91, 0x8f, 0x62, 0x5d, 0xd6, 0xbe, 0x34, 0xa3, 0xe0);
-TT_GUID(IID_IDWriteLocalizedStrings, 0x08256209, 0x099a, 0x4b34, 0xb8, 0x6d, 0xc2, 0x2b, 0x11, 0x0e, 0x77, 0x71);
-TT_GUID(IID_IDWriteRenderingParams, 0x2f0da53a, 0x2add, 0x47cd, 0x82, 0xee, 0xd9, 0xec, 0x34, 0x68, 0x8e, 0x75);
-TT_GUID(IID_IDWriteGlyphRunAnalysis, 0x7d97dbf7, 0xe085, 0x42d4, 0x81, 0xe3, 0x6a, 0x88, 0x3b, 0xde, 0xd1, 0x18);
-TT_GUID(IID_IDWriteGdiInterop, 0x1edd9491, 0x9853, 0x4299, 0x89, 0x8f, 0x64, 0x32, 0x98, 0x3b, 0x6f, 0x3a);
-
-/* ================================================================== interfaces (SDK vtable order) */
-
-struct IDWriteFontCollection; struct IDWriteFontFamily; struct IDWriteFont; struct IDWriteFontFace;
-struct IDWriteFontFile; struct IDWriteFontFileLoader; struct IDWriteFontFileStream; struct IDWriteLocalizedStrings;
-struct IDWriteRenderingParams; struct IDWriteGlyphRunAnalysis; struct IDWriteGdiInterop; struct IDWriteFontList;
-struct IDWriteFontCollectionLoader; struct IDWriteFontFileEnumerator; struct IDWriteFactory_;
-
-struct DWRITE_FONT_METRICS_ { UINT16 designUnitsPerEm, ascent, descent; INT16 lineGap; UINT16 capHeight, xHeight; INT16 underlinePosition; UINT16 underlineThickness; INT16 strikethroughPosition; UINT16 strikethroughThickness; };
-struct DWRITE_GLYPH_METRICS_ { INT32 leftSideBearing; UINT32 advanceWidth; INT32 rightSideBearing, topSideBearing; UINT32 advanceHeight; INT32 bottomSideBearing, verticalOriginY; };
-struct DWRITE_GLYPH_OFFSET_ { FLOAT advanceOffset, ascenderOffset; };
-struct DWRITE_MATRIX_ { FLOAT m11, m12, m21, m22, dx, dy; };
-struct DWRITE_GLYPH_RUN_ { IDWriteFontFace *fontFace; FLOAT fontEmSize; UINT32 glyphCount; const UINT16 *glyphIndices; const FLOAT *glyphAdvances; const DWRITE_GLYPH_OFFSET_ *glyphOffsets; BOOL isSideways; UINT32 bidiLevel; };
-struct POINT2F { FLOAT x, y; };
-struct BEZIER { POINT2F p1, p2, p3; };
-struct LOGFONTW_ { LONG lfHeight, lfWidth, lfEscapement, lfOrientation, lfWeight; BYTE lfItalic, lfUnderline, lfStrikeOut, lfCharSet, lfOutPrecision, lfClipPrecision, lfQuality, lfPitchAndFamily; WCHAR lfFaceName[32]; };
-struct RECT_ { LONG left, top, right, bottom; };
-TT_ASSERT64(sizeof(DWRITE_GLYPH_RUN_) == 48 && sizeof(LOGFONTW_) == 92, "DirectWrite layouts");
-
-struct IDWriteGeometrySink : tt::IUnknown {   /* ID2D1SimplifiedGeometrySink, implemented by the caller */
-    virtual void WINAPI SetFillMode(int mode) = 0;
-    virtual void WINAPI SetSegmentFlags(int flags) = 0;
-    virtual void WINAPI BeginFigure(POINT2F start, int begin) = 0;
-    virtual void WINAPI AddLines(const POINT2F *pts, UINT n) = 0;
-    virtual void WINAPI AddBeziers(const BEZIER *b, UINT n) = 0;
-    virtual void WINAPI EndFigure(int end) = 0;
-    virtual HRESULT WINAPI Close() = 0;
-};
-struct IDWriteFontFileStream : tt::IUnknown {
-    virtual HRESULT WINAPI ReadFileFragment(const void **start, UINT64 off, UINT64 size, void **ctx) = 0;
-    virtual void WINAPI ReleaseFileFragment(void *ctx) = 0;
-    virtual HRESULT WINAPI GetFileSize(UINT64 *size) = 0;
-    virtual HRESULT WINAPI GetLastWriteTime(UINT64 *t) = 0;
-};
-struct IDWriteFontFileLoader : tt::IUnknown {
-    virtual HRESULT WINAPI CreateStreamFromKey(const void *key, UINT32 size, IDWriteFontFileStream **stream) = 0;
-};
-struct IDWriteLocalFontFileLoader : IDWriteFontFileLoader {
-    virtual HRESULT WINAPI GetFilePathLengthFromKey(const void *key, UINT32 size, UINT32 *len) = 0;
-    virtual HRESULT WINAPI GetFilePathFromKey(const void *key, UINT32 size, WCHAR *path, UINT32 len) = 0;
-    virtual HRESULT WINAPI GetLastWriteTimeFromKey(const void *key, UINT32 size, int64_t *t) = 0;
-};
-struct IDWriteFontFile : tt::IUnknown {
-    virtual HRESULT WINAPI GetReferenceKey(const void **key, UINT32 *size) = 0;
-    virtual HRESULT WINAPI GetLoader(IDWriteFontFileLoader **loader) = 0;
-    virtual HRESULT WINAPI Analyze(BOOL *supported, int *file_type, int *face_type, UINT32 *faces) = 0;
-};
-struct IDWriteFontFileEnumerator : tt::IUnknown {
-    virtual HRESULT WINAPI MoveNext(BOOL *has_current) = 0;
-    virtual HRESULT WINAPI GetCurrentFontFile(IDWriteFontFile **file) = 0;
-};
-struct IDWriteFontCollectionLoader : tt::IUnknown {
-    virtual HRESULT WINAPI CreateEnumeratorFromKey(IDWriteFactory_ *factory, const void *key, UINT32 size, IDWriteFontFileEnumerator **e) = 0;
-};
-struct IDWriteLocalizedStrings : tt::IUnknown {
-    virtual UINT32 WINAPI GetCount() = 0;
-    virtual HRESULT WINAPI FindLocaleName(const WCHAR *locale, UINT32 *index, BOOL *exists) = 0;
-    virtual HRESULT WINAPI GetLocaleNameLength(UINT32 i, UINT32 *len) = 0;
-    virtual HRESULT WINAPI GetLocaleName(UINT32 i, WCHAR *buf, UINT32 size) = 0;
-    virtual HRESULT WINAPI GetStringLength(UINT32 i, UINT32 *len) = 0;
-    virtual HRESULT WINAPI GetString(UINT32 i, WCHAR *buf, UINT32 size) = 0;
-};
-struct IDWriteRenderingParams : tt::IUnknown {
-    virtual FLOAT WINAPI GetGamma() = 0;
-    virtual FLOAT WINAPI GetEnhancedContrast() = 0;
-    virtual FLOAT WINAPI GetClearTypeLevel() = 0;
-    virtual int WINAPI GetPixelGeometry() = 0;
-    virtual int WINAPI GetRenderingMode() = 0;
-};
-struct IDWriteFontFace : tt::IUnknown {
-    virtual int WINAPI GetType() = 0;
-    virtual HRESULT WINAPI GetFiles(UINT32 *n, IDWriteFontFile **files) = 0;
-    virtual UINT32 WINAPI GetIndex() = 0;
-    virtual int WINAPI GetSimulations() = 0;
-    virtual BOOL WINAPI IsSymbolFont() = 0;
-    virtual void WINAPI GetMetrics(DWRITE_FONT_METRICS_ *m) = 0;
-    virtual UINT16 WINAPI GetGlyphCount() = 0;
-    virtual HRESULT WINAPI GetDesignGlyphMetrics(const UINT16 *glyphs, UINT32 n, DWRITE_GLYPH_METRICS_ *m, BOOL sideways) = 0;
-    virtual HRESULT WINAPI GetGlyphIndices(const UINT32 *cps, UINT32 n, UINT16 *glyphs) = 0;
-    virtual HRESULT WINAPI TryGetFontTable(UINT32 tag, const void **data, UINT32 *size, void **ctx, BOOL *exists) = 0;
-    virtual void WINAPI ReleaseFontTable(void *ctx) = 0;
-    virtual HRESULT WINAPI GetGlyphRunOutline(FLOAT em, const UINT16 *glyphs, const FLOAT *adv, const DWRITE_GLYPH_OFFSET_ *offs, UINT32 n, BOOL sideways, BOOL rtl, IDWriteGeometrySink *sink) = 0;
-    virtual HRESULT WINAPI GetRecommendedRenderingMode(FLOAT em, FLOAT ppd, int measuring, IDWriteRenderingParams *params, int *mode) = 0;
-    virtual HRESULT WINAPI GetGdiCompatibleMetrics(FLOAT em, FLOAT ppd, const DWRITE_MATRIX_ *t, DWRITE_FONT_METRICS_ *m) = 0;
-    virtual HRESULT WINAPI GetGdiCompatibleGlyphMetrics(FLOAT em, FLOAT ppd, const DWRITE_MATRIX_ *t, BOOL natural, const UINT16 *glyphs, UINT32 n, DWRITE_GLYPH_METRICS_ *m, BOOL sideways) = 0;
-};
-struct IDWriteFont : tt::IUnknown {
-    virtual HRESULT WINAPI GetFontFamily(IDWriteFontFamily **family) = 0;
-    virtual int WINAPI GetWeight() = 0;
-    virtual int WINAPI GetStretch() = 0;
-    virtual int WINAPI GetStyle() = 0;
-    virtual BOOL WINAPI IsSymbolFont() = 0;
-    virtual HRESULT WINAPI GetFaceNames(IDWriteLocalizedStrings **names) = 0;
-    virtual HRESULT WINAPI GetInformationalStrings(int id, IDWriteLocalizedStrings **s, BOOL *exists) = 0;
-    virtual int WINAPI GetSimulations() = 0;
-    virtual void WINAPI GetMetrics(DWRITE_FONT_METRICS_ *m) = 0;
-    virtual HRESULT WINAPI HasCharacter(UINT32 cp, BOOL *exists) = 0;
-    virtual HRESULT WINAPI CreateFontFace(IDWriteFontFace **face) = 0;
-};
-struct IDWriteFontList : tt::IUnknown {
-    virtual HRESULT WINAPI GetFontCollection(IDWriteFontCollection **c) = 0;
-    virtual UINT32 WINAPI GetFontCount() = 0;
-    virtual HRESULT WINAPI GetFont(UINT32 i, IDWriteFont **font) = 0;
-};
-struct IDWriteFontFamily : IDWriteFontList {
-    virtual HRESULT WINAPI GetFamilyNames(IDWriteLocalizedStrings **names) = 0;
-    virtual HRESULT WINAPI GetFirstMatchingFont(int weight, int stretch, int style, IDWriteFont **font) = 0;
-    virtual HRESULT WINAPI GetMatchingFonts(int weight, int stretch, int style, IDWriteFontList **fonts) = 0;
-};
-struct IDWriteFontCollection : tt::IUnknown {
-    virtual UINT32 WINAPI GetFontFamilyCount() = 0;
-    virtual HRESULT WINAPI GetFontFamily(UINT32 i, IDWriteFontFamily **family) = 0;
-    virtual HRESULT WINAPI FindFamilyName(const WCHAR *name, UINT32 *index, BOOL *exists) = 0;
-    virtual HRESULT WINAPI GetFontFromFontFace(IDWriteFontFace *face, IDWriteFont **font) = 0;
-};
-struct IDWriteGlyphRunAnalysis : tt::IUnknown {
-    virtual HRESULT WINAPI GetAlphaTextureBounds(int type, RECT_ *bounds) = 0;
-    virtual HRESULT WINAPI CreateAlphaTexture(int type, const RECT_ *bounds, BYTE *alpha, UINT32 size) = 0;
-    virtual HRESULT WINAPI GetAlphaBlendParams(IDWriteRenderingParams *p, FLOAT *gamma, FLOAT *contrast, FLOAT *cleartype) = 0;
-};
-struct IDWriteGdiInterop : tt::IUnknown {
-    virtual HRESULT WINAPI CreateFontFromLOGFONT(const LOGFONTW_ *lf, IDWriteFont **font) = 0;
-    virtual HRESULT WINAPI ConvertFontToLOGFONT(IDWriteFont *font, LOGFONTW_ *lf, BOOL *system) = 0;
-    virtual HRESULT WINAPI ConvertFontFaceToLOGFONT(IDWriteFontFace *face, LOGFONTW_ *lf) = 0;
-    virtual HRESULT WINAPI CreateFontFaceFromHdc(HDC dc, IDWriteFontFace **face) = 0;
-    virtual HRESULT WINAPI CreateBitmapRenderTarget(HDC dc, UINT32 w, UINT32 h, void **target) = 0;
-};
-struct IDWriteFactory_ : tt::IUnknown {
-    virtual HRESULT WINAPI GetSystemFontCollection(IDWriteFontCollection **c, BOOL check) = 0;
-    virtual HRESULT WINAPI CreateCustomFontCollection(IDWriteFontCollectionLoader *l, const void *key, UINT32 size, IDWriteFontCollection **c) = 0;
-    virtual HRESULT WINAPI RegisterFontCollectionLoader(IDWriteFontCollectionLoader *l) = 0;
-    virtual HRESULT WINAPI UnregisterFontCollectionLoader(IDWriteFontCollectionLoader *l) = 0;
-    virtual HRESULT WINAPI CreateFontFileReference(const WCHAR *path, const FILETIME *t, IDWriteFontFile **f) = 0;
-    virtual HRESULT WINAPI CreateCustomFontFileReference(const void *key, UINT32 size, IDWriteFontFileLoader *l, IDWriteFontFile **f) = 0;
-    virtual HRESULT WINAPI CreateFontFace(int type, UINT32 n, IDWriteFontFile *const *files, UINT32 index, int sims, IDWriteFontFace **face) = 0;
-    virtual HRESULT WINAPI CreateRenderingParams(IDWriteRenderingParams **p) = 0;
-    virtual HRESULT WINAPI CreateMonitorRenderingParams(void *monitor, IDWriteRenderingParams **p) = 0;
-    virtual HRESULT WINAPI CreateCustomRenderingParams(FLOAT gamma, FLOAT contrast, FLOAT cleartype, int geometry, int mode, IDWriteRenderingParams **p) = 0;
-    virtual HRESULT WINAPI RegisterFontFileLoader(IDWriteFontFileLoader *l) = 0;
-    virtual HRESULT WINAPI UnregisterFontFileLoader(IDWriteFontFileLoader *l) = 0;
-    virtual HRESULT WINAPI CreateTextFormat(const WCHAR *family, IDWriteFontCollection *c, int weight, int style, int stretch, FLOAT size, const WCHAR *locale, void **format) = 0;
-    virtual HRESULT WINAPI CreateTypography(void **t) = 0;
-    virtual HRESULT WINAPI GetGdiInterop(IDWriteGdiInterop **g) = 0;
-    virtual HRESULT WINAPI CreateTextLayout(const WCHAR *s, UINT32 len, void *format, FLOAT w, FLOAT h, void **layout) = 0;
-    virtual HRESULT WINAPI CreateGdiCompatibleTextLayout(const WCHAR *s, UINT32 len, void *format, FLOAT w, FLOAT h, FLOAT ppd, const DWRITE_MATRIX_ *t, BOOL natural, void **layout) = 0;
-    virtual HRESULT WINAPI CreateEllipsisTrimmingSign(void *format, void **sign) = 0;
-    virtual HRESULT WINAPI CreateTextAnalyzer(void **a) = 0;
-    virtual HRESULT WINAPI CreateNumberSubstitution(int method, const WCHAR *locale, BOOL ignore, void **s) = 0;
-    virtual HRESULT WINAPI CreateGlyphRunAnalysis(const DWRITE_GLYPH_RUN_ *run, FLOAT ppd, const DWRITE_MATRIX_ *t, int mode, int measuring, FLOAT x, FLOAT y, IDWriteGlyphRunAnalysis **a) = 0;
-};
 
 /* ================================================================== font data */
+
+namespace {
+pthread_mutex_t ft_lock = PTHREAD_MUTEX_INITIALIZER;   /* FT_Library and face creation */
+}
+FaceData::~FaceData()
+{
+    if (shaper_free && shaper) shaper_free(shaper);
+    if (face) { tt::ScopedLock l(ft_lock); FT_Done_Face(face); }
+}
 
 namespace {
 typedef std::u16string ws;
@@ -230,17 +63,9 @@ HRESULT copy_out(const ws &s, WCHAR *buf, UINT32 size)
     return S_OK;
 }
 
-pthread_mutex_t ft_lock = PTHREAD_MUTEX_INITIALIZER;   /* FT_Library and face creation */
 FT_Library ft_lib;
 FT_Library library(void) { if (!ft_lib) FT_Init_FreeType(&ft_lib); return ft_lib; }
 
-/* an opened face: a file (mapped) or memory, with its own lock (FT_Face is not thread-safe) */
-struct FaceData {
-    FT_Face face = NULL;
-    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<uint8_t> memory;   /* custom-loaded files */
-    ~FaceData() { if (face) { tt::ScopedLock l(ft_lock); FT_Done_Face(face); } }
-};
 std::shared_ptr<FaceData> open_face_file(const std::string &path, int index)
 {
     static pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -557,12 +382,14 @@ struct RenderingParams final : tt::Com<RenderingParams, IDWriteRenderingParams> 
 };
 
 /* ---- font faces ---- */
+/* private: answers with the FontFace itself, so the text parts tell our faces from the program's */
+TT_GUID(IID_TitaniaFontFace, 0x7469746e, 0x6466, 0x6163, 0x65, 0x00, 0x64, 0x77, 0x72, 0x69, 0x74, 0x65);
 struct FontFace final : tt::Com<FontFace, IDWriteFontFace> {
     std::shared_ptr<FaceData> data;
     std::vector<tt::ComPtr<IDWriteFontFile>> files;
     UINT32 index = 0; int sims = 0, type = 1;
     std::string unix_path;   /* identity for GetFontFromFontFace (local files) */
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFontFace }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFontFace, &IID_TitaniaFontFace }); }
     int WINAPI GetType() override { return type; }
     HRESULT WINAPI GetFiles(UINT32 *n, IDWriteFontFile **out) override
     {
@@ -729,6 +556,20 @@ HRESULT WINAPI FontFace::GetGlyphRunOutline(FLOAT em, const UINT16 *glyphs, cons
     }
     return S_OK;
 }
+
+} // namespace
+std::shared_ptr<FaceData> dwrite_face_data(IDWriteFontFace *face, int *sims)
+{
+    if (sims) *sims = 0;
+    void *p = NULL;
+    if (!face || face->QueryInterface(IID_TitaniaFontFace, &p) || !p) return nullptr;
+    FontFace *ff = static_cast<FontFace *>((IDWriteFontFace *)p);
+    std::shared_ptr<FaceData> d = ff->data;
+    if (sims) *sims = ff->sims;
+    ff->Release();
+    return d;
+}
+namespace {
 
 HRESULT make_face(IDWriteFontFile *file, const std::string &unix_path, UINT32 index, int sims, IDWriteFontFace **out)
 {
@@ -1133,13 +974,13 @@ struct Factory final : tt::Com<Factory, IDWriteFactory_> {
     HRESULT WINAPI RegisterFontFileLoader(IDWriteFontFileLoader *l) override { return l == (IDWriteFontFileLoader *)&local_loader ? DWRITE_E_ALREADYREGISTERED : reg(l); }
     HRESULT WINAPI UnregisterFontFileLoader(IDWriteFontFileLoader *l) override { return unreg(l); }
     HRESULT WINAPI CreateTextFormat(const WCHAR *, IDWriteFontCollection *, int, int, int, FLOAT, const WCHAR *, void **f) override { if (f) *f = NULL; return E_NOTIMPL; }
-    HRESULT WINAPI CreateTypography(void **t) override { if (t) *t = NULL; return E_NOTIMPL; }
+    HRESULT WINAPI CreateTypography(void **t) override { return dwrite_create_typography(t); }
     HRESULT WINAPI GetGdiInterop(IDWriteGdiInterop **g) override { if (!g) return E_INVALIDARG; system_collection(); *g = new GdiInterop(); return S_OK; }
     HRESULT WINAPI CreateTextLayout(const WCHAR *, UINT32, void *, FLOAT, FLOAT, void **l) override { if (l) *l = NULL; return E_NOTIMPL; }
     HRESULT WINAPI CreateGdiCompatibleTextLayout(const WCHAR *, UINT32, void *, FLOAT, FLOAT, FLOAT, const DWRITE_MATRIX_ *, BOOL, void **l) override { if (l) *l = NULL; return E_NOTIMPL; }
     HRESULT WINAPI CreateEllipsisTrimmingSign(void *, void **s) override { if (s) *s = NULL; return E_NOTIMPL; }
-    HRESULT WINAPI CreateTextAnalyzer(void **a) override { if (a) *a = NULL; return E_NOTIMPL; }
-    HRESULT WINAPI CreateNumberSubstitution(int, const WCHAR *, BOOL, void **s) override { if (s) *s = NULL; return E_NOTIMPL; }
+    HRESULT WINAPI CreateTextAnalyzer(void **a) override { return dwrite_create_text_analyzer(a); }
+    HRESULT WINAPI CreateNumberSubstitution(int method, const WCHAR *locale, BOOL ignore, void **s) override { return dwrite_create_number_substitution(method, locale, ignore, s); }
     HRESULT WINAPI CreateGlyphRunAnalysis(const DWRITE_GLYPH_RUN_ *run, FLOAT ppd, const DWRITE_MATRIX_ *t, int mode, int measuring, FLOAT x, FLOAT y, IDWriteGlyphRunAnalysis **a) override
     {
         (void)measuring;

@@ -72,7 +72,7 @@ Wayland, `wayland-protocols` (>= 1.45: pointer-warp), xkbcommon, PipeWire (heade
 fontconfig, libxml2 (2.9 or newer), libxslt, libpng, OpenSSL 3, ICU (74 or newer), zlib and libcurl
 (libcurl and libxslt only as headers: they are loaded at run time), plus the glvnd GL and EGL
 headers (`GL/gl.h`, `GL/glext.h`, `EGL/egl.h`; generated GL thunks come from them). Optional at
-build time: HarfBuzz (Uniscribe shaping) and FFmpeg (Media
+build time: HarfBuzz (Uniscribe and DirectWrite shaping) and FFmpeg (Media
 Foundation decoding). Vulkan headers are vendored.
 
 ```sh

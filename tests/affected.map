@@ -53,6 +53,7 @@ src/redist_dotnet.cpp   ^(redist netcore)
 src/activeds.cpp        ^(activeds|redist netcore)
 src/http.cpp            ^(WinINet|WinHTTP|msxml|crypt32|vcredist|redist)
 src/icu.cpp             ^(codepage|kernelext|usp10|crtconf|crtext|rtl|compat|icu)
+src/dwrite*             ^dwrite
 src/kbdlayout.cpp       ^(keyboard|codepage editchar|rawinput|window|dinput|ime|wlhints)
 src/hotkey.cpp          ^comctl32
 src/listview.cpp        ^comctl32

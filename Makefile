@@ -45,6 +45,16 @@ $(error libpipewire-0.3 headers not found for $(ARCH): install PipeWire's develo
 endif
 endif
 CXXFLAGS += $(shell $(PKGLIBS) --cflags libpipewire-0.3)
+# HarfBuzz shapes complex scripts for DirectWrite and Uniscribe (loaded with dlopen; without it at run
+# time they use the cmap): its headers are required for x86_64 so a build cannot silently lose the
+# shaper; optional for i386 (lib32-harfbuzz)
+ifeq ($(ARCH),x86_64)
+ifneq ($(filter-out clean uninstall steam-tool-uninstall,$(or $(MAKECMDGOALS),all)),)
+ifneq ($(shell pkg-config --exists harfbuzz && echo y),y)
+$(error harfbuzz headers not found: install HarfBuzz's development files (Arch: harfbuzz; Debian/Ubuntu: libharfbuzz-dev; Fedora: harfbuzz-devel))
+endif
+endif
+endif
 # Media Foundation's source reader decodes with FFmpeg when this architecture has it (opened at run
 # time with the sonames of these headers, so the runtime also works without it)
 FFMPEG := libavformat libavcodec libswscale libswresample libavutil

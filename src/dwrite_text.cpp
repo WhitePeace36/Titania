@@ -1,0 +1,791 @@
+/*
+ * DirectWrite text analysis: IDWriteTextAnalyzer, IDWriteNumberSubstitution, IDWriteTypography.
+ *
+ *  - AnalyzeScript: script runs from ICU's script property (UAX #24): Common and Inherited characters
+ *    join the surrounding run, paired brackets take the script of their opening bracket, characters
+ *    whose Script_Extensions include the run's script stay in it. Controls and line/paragraph
+ *    separators are runs of their own with DWRITE_SCRIPT_SHAPES_NO_VISUAL. The script value is
+ *    ICU's UScriptCode (opaque to callers; GetGlyphs maps it to the OpenType script).
+ *  - AnalyzeBidi: resolved levels from ICU's UAX #9 implementation, explicit levels from the
+ *    embedding/override/isolate controls (rules X1-X8).
+ *  - AnalyzeLineBreakpoints: ICU's line break iterator (UAX #14, with the locale's tailoring).
+ *  - AnalyzeNumberSubstitution: the source's substitution ranges, passed to the sink.
+ *  - GetGlyphs/GetGlyphPlacements: HarfBuzz when the host has it (loaded at run time like usp10's,
+ *    so Arabic joining, Indic reordering, ligatures, marks, kerning and the caller's features work);
+ *    without it (or for a face the program implements) the font's cmap with mirroring for RTL runs,
+ *    one glyph per code point and clusters on ICU's grapheme boundaries. Glyphs are in logical
+ *    order for RTL runs too, the cluster map points to the first glyph of each cluster. Placements
+ *    reuse the GPOS result GetGlyphs computed for the same glyphs (a small cache, else shaped again).
+ *  - Number substitution replaces ASCII digits with the locale's native digits (ICU numbering
+ *    systems): NATIONAL/TRADITIONAL always, CONTEXTUAL/FROM_CULTURE inside runs of the digits'
+ *    script.
+ * Not yet: vertical (sideways) shaping, IDWriteTextAnalyzer1/2.
+ */
+#include "dwrite.h"
+#include FT_TRUETYPE_TABLES_H
+#include <dlfcn.h>
+#include <math.h>
+#include <string>
+#include <algorithm>
+#define U_SHOW_CPLUSPLUS_API 0
+#define U_HIDE_OBSOLETE_UTF_OLD_H 1
+#include <unicode/uchar.h>
+#include <unicode/uscript.h>
+#include <unicode/ubidi.h>
+#include <unicode/ubrk.h>
+#include <unicode/uloc.h>
+#include <unicode/unumsys.h>
+#include <unicode/utf16.h>
+#if __has_include(<harfbuzz/hb.h>)
+#include <harfbuzz/hb.h>
+#include <harfbuzz/hb-ot.h>
+#define DW_HB 1
+#endif
+
+TT_GUID(IID_IDWriteTextAnalyzer, 0xb7e6163e, 0x7f46, 0x43b4, 0x84, 0xb3, 0xe4, 0xe6, 0x24, 0x9c, 0x36, 0x5d);
+TT_GUID(IID_IDWriteNumberSubstitution, 0x14885cc9, 0xbab0, 0x4f90, 0xb6, 0xed, 0x5c, 0x36, 0x6a, 0x2c, 0xd0, 0x3d);
+TT_GUID(IID_IDWriteTypography, 0x55f1112b, 0x1dc2, 0x4b3c, 0x95, 0x41, 0xf4, 0x68, 0x94, 0xed, 0x85, 0xb6);
+/* private: our number substitution objects answer it with themselves */
+TT_GUID(IID_TitaniaNumberSubst, 0x7469746e, 0x6e73, 0x7562, 0x73, 0x74, 0x64, 0x77, 0x72, 0x69, 0x74, 0x65);
+
+namespace {
+
+typedef std::u16string ws;
+std::string utf8(const WCHAR *s) { if (!s) return std::string(); char *u = tt_w2u(s, -1); std::string r = u ? u : ""; free(u); return r; }
+inline uint32_t tag_ot(UINT32 dw) { return __builtin_bswap32(dw); }   /* DWRITE_MAKE_OPENTYPE_TAG is little-endian */
+
+/* ================================================================== HarfBuzz (optional, dlopen) */
+#ifdef DW_HB
+struct hb_api {
+    decltype(&hb_blob_create) blob_create;
+    decltype(&hb_face_create_for_tables) face_create_for_tables;
+    decltype(&hb_face_destroy) face_destroy;
+    decltype(&hb_face_set_upem) face_set_upem;
+    decltype(&hb_font_create) font_create;
+    decltype(&hb_font_destroy) font_destroy;
+    decltype(&hb_font_set_scale) font_set_scale;
+    decltype(&hb_font_get_face) font_get_face;
+    decltype(&hb_buffer_create) buffer_create;
+    decltype(&hb_buffer_destroy) buffer_destroy;
+    decltype(&hb_buffer_add_utf16) buffer_add_utf16;
+    decltype(&hb_buffer_set_direction) buffer_set_direction;
+    decltype(&hb_buffer_set_script) buffer_set_script;
+    decltype(&hb_buffer_set_language) buffer_set_language;
+    decltype(&hb_buffer_set_cluster_level) buffer_set_cluster_level;
+    decltype(&hb_buffer_set_flags) buffer_set_flags;
+    decltype(&hb_buffer_guess_segment_properties) buffer_guess_segment_properties;
+    decltype(&hb_buffer_get_glyph_infos) buffer_get_glyph_infos;
+    decltype(&hb_buffer_get_glyph_positions) buffer_get_glyph_positions;
+    decltype(&hb_shape) shape;
+    decltype(&hb_language_from_string) language_from_string;
+    decltype(&hb_script_from_iso15924_tag) script_from_iso15924_tag;
+    decltype(&hb_ot_layout_get_glyph_class) ot_layout_get_glyph_class;
+    decltype(&hb_ot_layout_has_glyph_classes) ot_layout_has_glyph_classes;
+};
+hb_api hb;
+bool hb_ok;
+pthread_once_t hb_once = PTHREAD_ONCE_INIT;
+void hb_load()
+{
+    if (getenv("TITANIA_DWRITE_NO_HARFBUZZ")) return;   /* tests: the fallback shaper */
+    void *h = dlopen("libharfbuzz.so.0", RTLD_NOW | RTLD_LOCAL);
+    if (!h) return;
+    typedef hb_bool_t (*version_atleast_t)(unsigned, unsigned, unsigned);
+    version_atleast_t atleast = (version_atleast_t)dlsym(h, "hb_version_atleast");
+    if (!atleast || !atleast(2, 0, 0)) { dlclose(h); return; }   /* working OpenType font functions */
+#define HBF(f) if (!(*(void **)&hb.f = dlsym(h, "hb_" #f))) { dlclose(h); return; }
+    HBF(blob_create) HBF(face_create_for_tables) HBF(face_destroy) HBF(face_set_upem) HBF(font_create) HBF(font_destroy)
+    HBF(font_set_scale) HBF(font_get_face) HBF(buffer_create) HBF(buffer_destroy) HBF(buffer_add_utf16) HBF(buffer_set_direction)
+    HBF(buffer_set_script) HBF(buffer_set_language) HBF(buffer_set_cluster_level) HBF(buffer_set_flags)
+    HBF(buffer_guess_segment_properties) HBF(buffer_get_glyph_infos) HBF(buffer_get_glyph_positions) HBF(shape)
+    HBF(language_from_string) HBF(script_from_iso15924_tag) HBF(ot_layout_get_glyph_class) HBF(ot_layout_has_glyph_classes)
+#undef HBF
+    hb_ok = true;
+}
+bool have_hb() { pthread_once(&hb_once, hb_load); return hb_ok; }
+
+/* the face's tables for HarfBuzz, read through FreeType (under the face lock) */
+hb_blob_t *hb_table(hb_face_t *, hb_tag_t tag, void *user)
+{
+    FaceData *d = (FaceData *)user;
+    if (!tag) return NULL;
+    tt::ScopedLock l(d->lock);
+    FT_ULong len = 0;
+    if (FT_Load_Sfnt_Table(d->face, tag, 0, NULL, &len) || !len) return NULL;
+    uint8_t *buf = (uint8_t *)malloc(len);
+    if (!buf) return NULL;
+    if (FT_Load_Sfnt_Table(d->face, tag, 0, buf, &len)) { free(buf); return NULL; }
+    return hb.blob_create((const char *)buf, (unsigned)len, HB_MEMORY_MODE_READONLY, buf, free);
+}
+void hb_free_font(void *f) { hb.font_destroy((hb_font_t *)f); }
+/* the face's HarfBuzz font, scaled to design units; created once per FaceData */
+hb_font_t *hb_font_of(FaceData *d)
+{
+    if (void *f = d->shaper.load(std::memory_order_acquire)) return (hb_font_t *)f;
+    unsigned upem;
+    { tt::ScopedLock l(d->lock); upem = d->face->units_per_EM ? d->face->units_per_EM : 2048; d->shaper_free = hb_free_font; }
+    hb_face_t *face = hb.face_create_for_tables(hb_table, d, NULL);
+    hb.face_set_upem(face, upem);
+    hb_font_t *font = hb.font_create(face);
+    hb.face_destroy(face);
+    hb.font_set_scale(font, (int)upem, (int)upem);
+    void *expected = nullptr;
+    if (!d->shaper.compare_exchange_strong(expected, font, std::memory_order_acq_rel)) { hb.font_destroy(font); return (hb_font_t *)expected; }
+    return font;
+}
+#endif
+
+/* ================================================================== text from the source */
+
+/* [pos, pos + len) of the source's text; shorter when the source has less */
+ws fetch_text(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len)
+{
+    ws t;
+    while (t.size() < len) {
+        const WCHAR *p = NULL; UINT32 n = 0;
+        if (src->GetTextAtPosition(pos + (UINT32)t.size(), &p, &n) || !p || !n) break;
+        t.append((const char16_t *)p, std::min<size_t>(n, len - t.size()));
+    }
+    return t;
+}
+std::string locale_at(IDWriteTextAnalysisSource *src, UINT32 pos)
+{
+    const WCHAR *l = NULL; UINT32 n = 0;
+    if (src->GetLocaleName(pos, &n, &l) || !l) return std::string();
+    return utf8(l);
+}
+/* ICU's form of a locale name ("en-US" -> "en_US") */
+std::string icu_locale(const std::string &tag)
+{
+    if (tag.empty()) return std::string();
+    char out[ULOC_FULLNAME_CAPACITY]; UErrorCode err = U_ZERO_ERROR; int32_t parsed = 0;
+    uloc_forLanguageTag(tag.c_str(), out, sizeof out, &parsed, &err);
+    return U_SUCCESS(err) ? std::string(out) : std::string();
+}
+
+/* ================================================================== script itemization */
+
+bool no_visual(UChar32 c)
+{
+    int t = u_charType(c);
+    return t == U_CONTROL_CHAR || t == U_LINE_SEPARATOR || t == U_PARAGRAPH_SEPARATOR;
+}
+bool weak_script(int sc) { return sc == USCRIPT_COMMON || sc == USCRIPT_INHERITED || sc == USCRIPT_UNKNOWN; }
+
+struct ScriptRun { UINT32 start, len; int script; bool novisual; };
+std::vector<ScriptRun> script_runs(const char16_t *s, UINT32 n)
+{
+    std::vector<ScriptRun> runs;
+    struct Bracket { UChar32 close; size_t run; };
+    std::vector<Bracket> brackets;
+    UINT32 i = 0;
+    auto open_run = [&](UINT32 at, int sc, bool nv) { runs.push_back({ at, 0, sc, nv }); };
+    while (i < n) {
+        UINT32 at = i; UChar32 c;
+        U16_NEXT(s, i, n, c);
+        if (no_visual(c)) {
+            if (runs.empty() || !runs.back().novisual) open_run(at, USCRIPT_COMMON, true);
+            runs.back().len = i - runs.back().start;
+            if (c != '\t') brackets.clear();   /* line ends close the bracket context */
+            continue;
+        }
+        UErrorCode err = U_ZERO_ERROR;
+        int sc = uscript_getScript(c, &err);
+        if (U_FAILURE(err)) sc = USCRIPT_UNKNOWN;
+        int bpt = u_getIntPropertyValue(c, UCHAR_BIDI_PAIRED_BRACKET_TYPE);
+        if (bpt == U_BPT_CLOSE) {
+            /* a closing bracket takes its opening bracket's run script */
+            for (size_t k = brackets.size(); k-- > 0;)
+                if (brackets[k].close == c) {
+                    int bsc = runs[brackets[k].run].script;
+                    if (!weak_script(bsc)) sc = bsc;
+                    brackets.resize(k);
+                    break;
+                }
+        }
+        if (runs.empty() || runs.back().novisual) open_run(at, weak_script(sc) ? USCRIPT_COMMON : sc, false);
+        ScriptRun &r = runs.back();
+        if (!weak_script(sc) && sc != r.script) {
+            if (weak_script(r.script)) {
+                r.script = sc;   /* leading Common characters take the first real script */
+            } else {
+                UScriptCode ext[32]; err = U_ZERO_ERROR;
+                int ne = uscript_getScriptExtensions(c, ext, 32, &err);
+                bool shared = false;
+                for (int k = 0; U_SUCCESS(err) && k < ne; k++) if (ext[k] == r.script) shared = true;
+                if (!shared) open_run(at, sc, false);
+            }
+        }
+        runs.back().len = i - runs.back().start;
+        if (bpt == U_BPT_OPEN && brackets.size() < 64) brackets.push_back({ u_getBidiPairedBracket(c), runs.size() - 1 });
+    }
+    return runs;
+}
+
+/* ================================================================== bidi */
+
+/* explicit embedding levels (UAX #9 X1-X8); controls get the level around them */
+void explicit_levels(const char16_t *s, UINT32 n, UBiDiLevel para, std::vector<UINT8> &out)
+{
+    out.assign(n, para);
+    struct Entry { UBiDiLevel level; bool isolate; };
+    Entry stack[128]; int depth = 0;
+    stack[0] = { para, false };
+    int overflow_isolates = 0, overflow_embeddings = 0;
+    for (UINT32 i = 0; i < n;) {
+        UINT32 at = i; UChar32 c;
+        U16_NEXT(s, i, n, c);
+        UBiDiLevel cur = stack[depth].level;
+        for (UINT32 k = at; k < i; k++) out[k] = cur;
+        UCharDirection d = u_charDirection(c);
+        bool isolate = d == U_RIGHT_TO_LEFT_ISOLATE || d == U_LEFT_TO_RIGHT_ISOLATE || d == U_FIRST_STRONG_ISOLATE;
+        if (d == U_RIGHT_TO_LEFT_EMBEDDING || d == U_RIGHT_TO_LEFT_OVERRIDE || d == U_LEFT_TO_RIGHT_EMBEDDING || d == U_LEFT_TO_RIGHT_OVERRIDE || isolate) {
+            bool rtl = d == U_RIGHT_TO_LEFT_EMBEDDING || d == U_RIGHT_TO_LEFT_OVERRIDE || d == U_RIGHT_TO_LEFT_ISOLATE;
+            if (d == U_FIRST_STRONG_ISOLATE) {   /* the first strong character up to the matching PDI */
+                int nest = 0;
+                for (UINT32 j = i; j < n;) {
+                    UChar32 x; U16_NEXT(s, j, n, x);
+                    UCharDirection xd = u_charDirection(x);
+                    if (xd == U_RIGHT_TO_LEFT_ISOLATE || xd == U_LEFT_TO_RIGHT_ISOLATE || xd == U_FIRST_STRONG_ISOLATE) nest++;
+                    else if (xd == U_POP_DIRECTIONAL_ISOLATE) { if (!nest--) break; }
+                    else if (!nest && (xd == U_LEFT_TO_RIGHT || xd == U_RIGHT_TO_LEFT || xd == U_RIGHT_TO_LEFT_ARABIC)) { rtl = xd != U_LEFT_TO_RIGHT; break; }
+                    else if (xd == U_BLOCK_SEPARATOR) break;
+                }
+            }
+            int next = rtl ? (cur + 1) | 1 : (cur + 2) & ~1;
+            if (next <= UBIDI_MAX_EXPLICIT_LEVEL && !overflow_isolates && !overflow_embeddings && depth < 127) stack[++depth] = { (UBiDiLevel)next, isolate };
+            else if (isolate) overflow_isolates++;
+            else if (!overflow_isolates) overflow_embeddings++;
+        } else if (d == U_POP_DIRECTIONAL_ISOLATE) {
+            if (overflow_isolates) overflow_isolates--;
+            else {
+                int k = depth;
+                while (k > 0 && !stack[k].isolate) k--;
+                if (k > 0) { overflow_embeddings = 0; depth = k - 1; }
+            }
+            for (UINT32 k = at; k < i; k++) out[k] = stack[depth].level;
+        } else if (d == U_POP_DIRECTIONAL_FORMAT) {
+            if (overflow_isolates) {}
+            else if (overflow_embeddings) overflow_embeddings--;
+            else if (depth > 0 && !stack[depth].isolate) depth--;
+        } else if (d == U_BLOCK_SEPARATOR) {
+            depth = 0; overflow_isolates = overflow_embeddings = 0;
+            for (UINT32 k = at; k < i; k++) out[k] = para;
+        }
+    }
+}
+
+/* ================================================================== number substitution */
+
+struct NumberSubst final : tt::Com<NumberSubst, IDWriteNumberSubstitution> {
+    int method = 0; std::string locale; BOOL ignore = FALSE;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteNumberSubstitution, &IID_TitaniaNumberSubst }); }
+    /* the locale's native zero for this method (0: none) and whether it applies only in runs of its script */
+    char16_t zero(bool *contextual) const
+    {
+        *contextual = method == 0 /* FROM_CULTURE */ || method == 1 /* CONTEXTUAL */;
+        if (method == 2 /* NONE */) return 0;
+        std::string loc = icu_locale(locale);
+        if (loc.empty()) return 0;
+        loc += method == 4 ? "@numbers=traditional" : "@numbers=native";
+        UErrorCode err = U_ZERO_ERROR;
+        UNumberingSystem *ns = unumsys_open(loc.c_str(), &err);
+        if (U_FAILURE(err) || !ns) return 0;
+        char16_t z = 0;
+        if (!unumsys_isAlgorithmic(ns) && unumsys_getRadix(ns) == 10) {
+            UChar desc[16]; err = U_ZERO_ERROR;
+            int32_t len = unumsys_getDescription(ns, desc, 16, &err);
+            if (U_SUCCESS(err) && len >= 10 && !U16_IS_SURROGATE(desc[0]) && desc[0] != u'0') z = desc[0];
+        }
+        unumsys_close(ns);
+        return z;
+    }
+};
+NumberSubst *our_subst(IDWriteNumberSubstitution *s)
+{
+    void *p = NULL;
+    if (!s || s->QueryInterface(IID_TitaniaNumberSubst, &p) || !p) return NULL;
+    static_cast<IDWriteNumberSubstitution *>(p)->Release();   /* the caller holds a reference */
+    return static_cast<NumberSubst *>((IDWriteNumberSubstitution *)p);
+}
+
+/* ================================================================== typography */
+
+struct Typography final : tt::Com<Typography, IDWriteTypography> {
+    std::vector<DWRITE_FONT_FEATURE_> features;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteTypography }); }
+    HRESULT WINAPI AddFontFeature(DWRITE_FONT_FEATURE_ f) override { tt::ScopedLock l(lock); features.push_back(f); return S_OK; }
+    UINT32 WINAPI GetFontFeatureCount() override { tt::ScopedLock l(lock); return (UINT32)features.size(); }
+    HRESULT WINAPI GetFontFeature(UINT32 i, DWRITE_FONT_FEATURE_ *f) override
+    {
+        if (!f) return E_INVALIDARG;
+        tt::ScopedLock l(lock);
+        if (i >= features.size()) return E_INVALIDARG;
+        *f = features[i];
+        return S_OK;
+    }
+};
+
+/* ================================================================== shaping */
+
+struct Shaped {
+    std::vector<UINT16> glyphs;        /* logical order */
+    std::vector<UINT32> cluster;       /* first character of the glyph's cluster */
+    std::vector<int32_t> adv, dx, dy;  /* design units; dx along the advance, dy up */
+    std::vector<uint8_t> mark, unsafe; /* GDEF mark class; HarfBuzz unsafe-to-break */
+    bool positioned = false;           /* adv/dx/dy hold GPOS results */
+};
+struct ShapeArgs {
+    const char16_t *text; UINT32 len; bool rtl; int script; std::string lang;
+    const DWRITE_TYPOGRAPHIC_FEATURES_ *const *features; const UINT32 *feature_lens; UINT32 feature_ranges;
+};
+
+int ot_script_of(int script)
+{
+    if (script < 0 || script >= USCRIPT_CODE_LIMIT || weak_script(script)) return 0;
+    const char *n = uscript_getShortName((UScriptCode)script);
+    return n && strlen(n) == 4 ? (int)((uint32_t)n[0] << 24 | (uint32_t)n[1] << 16 | (uint32_t)n[2] << 8 | (uint32_t)n[3]) : 0;
+}
+
+#ifdef DW_HB
+bool hb_shape_run(FaceData *d, const ShapeArgs &a, Shaped &out)
+{
+    hb_font_t *font = hb_font_of(d);
+    hb_buffer_t *b = hb.buffer_create();
+    hb.buffer_add_utf16(b, (const uint16_t *)a.text, (int)a.len, 0, (int)a.len);
+    hb.buffer_set_direction(b, a.rtl ? HB_DIRECTION_RTL : HB_DIRECTION_LTR);
+    hb.buffer_set_flags(b, (hb_buffer_flags_t)(HB_BUFFER_FLAG_BOT | HB_BUFFER_FLAG_EOT));
+    hb.buffer_set_cluster_level(b, HB_BUFFER_CLUSTER_LEVEL_MONOTONE_GRAPHEMES);
+    if (int tag = ot_script_of(a.script)) hb.buffer_set_script(b, hb.script_from_iso15924_tag((hb_tag_t)tag));
+    if (!a.lang.empty()) hb.buffer_set_language(b, hb.language_from_string(a.lang.c_str(), -1));
+    hb.buffer_guess_segment_properties(b);
+    std::vector<hb_feature_t> feats;
+    UINT32 start = 0;
+    for (UINT32 r = 0; r < a.feature_ranges; r++) {
+        UINT32 end = start + a.feature_lens[r];
+        if (const DWRITE_TYPOGRAPHIC_FEATURES_ *f = a.features[r])
+            for (UINT32 k = 0; k < f->featureCount; k++)
+                feats.push_back({ tag_ot(f->features[k].nameTag), f->features[k].parameter, start, std::min(end, a.len) });
+        start = end;
+    }
+    hb.shape(font, b, feats.data(), (unsigned)feats.size());
+    unsigned n = 0;
+    hb_glyph_info_t *gi = hb.buffer_get_glyph_infos(b, &n);
+    hb_glyph_position_t *gp = hb.buffer_get_glyph_positions(b, NULL);
+    hb_face_t *face = hb.font_get_face(font);
+    bool gdef = hb.ot_layout_has_glyph_classes(face);
+    out.glyphs.resize(n); out.cluster.resize(n); out.adv.resize(n); out.dx.resize(n); out.dy.resize(n); out.mark.resize(n); out.unsafe.resize(n);
+    for (unsigned k = 0; k < n; k++) {
+        unsigned v = a.rtl ? n - 1 - k : k;   /* HarfBuzz's RTL output is in visual order */
+        out.glyphs[k] = (UINT16)gi[v].codepoint;
+        out.cluster[k] = gi[v].cluster;
+        out.adv[k] = gp[v].x_advance;
+        out.dx[k] = a.rtl ? -gp[v].x_offset : gp[v].x_offset;
+        out.dy[k] = gp[v].y_offset;
+        out.mark[k] = gdef && hb.ot_layout_get_glyph_class(face, gi[v].codepoint) == HB_OT_LAYOUT_GLYPH_CLASS_MARK;
+        out.unsafe[k] = (gi[v].mask & HB_GLYPH_FLAG_UNSAFE_TO_BREAK) != 0;
+    }
+    hb.buffer_destroy(b);
+    out.positioned = true;
+    return true;
+}
+#endif
+
+} // namespace
+
+/* ICU's grapheme iterator over s, kept per thread (opening one costs microseconds; closed at thread exit) */
+namespace {
+__thread UBreakIterator *tls_char_breaks;
+pthread_key_t char_breaks_key;
+pthread_once_t char_breaks_once = PTHREAD_ONCE_INIT;
+void char_breaks_key_init() { pthread_key_create(&char_breaks_key, [](void *p) { ubrk_close((UBreakIterator *)p); }); }
+} // namespace
+UBreakIterator *dwrite_char_breaks(const WCHAR *s, UINT32 n)
+{
+    UErrorCode err = U_ZERO_ERROR;
+    if (!tls_char_breaks) {
+        pthread_once(&char_breaks_once, char_breaks_key_init);
+        tls_char_breaks = ubrk_open(UBRK_CHARACTER, "", nullptr, 0, &err);
+        if (!tls_char_breaks || U_FAILURE(err)) { tls_char_breaks = nullptr; return nullptr; }
+        pthread_setspecific(char_breaks_key, tls_char_breaks);
+    }
+    ubrk_setText(tls_char_breaks, (const UChar *)s, (int32_t)n, &err);
+    return U_SUCCESS(err) ? tls_char_breaks : nullptr;
+}
+namespace {
+
+/* without HarfBuzz: the cmap, one glyph per code point, mirrored in RTL runs, grapheme clusters */
+HRESULT simple_shape(IDWriteFontFace *face, const ShapeArgs &a, Shaped &out)
+{
+    std::vector<UINT32> cps; std::vector<UINT32> at;
+    for (UINT32 i = 0; i < a.len;) {
+        UINT32 s = i; UChar32 c;
+        U16_NEXT(a.text, i, a.len, c);
+        if (a.rtl && u_isMirrored(c)) c = u_charMirror(c);
+        cps.push_back((UINT32)c); at.push_back(s);
+    }
+    out.glyphs.resize(cps.size());
+    HRESULT hr = cps.empty() ? S_OK : face->GetGlyphIndices(cps.data(), (UINT32)cps.size(), out.glyphs.data());
+    if (hr) return hr;
+    /* grapheme clusters */
+    std::vector<UINT32> cluster_of(a.len, 0);
+    if (UBreakIterator *bi = dwrite_char_breaks((const WCHAR *)a.text, a.len)) {
+        int32_t prev = 0;
+        for (int32_t b = ubrk_next(bi); b != UBRK_DONE; b = ubrk_next(bi)) { for (int32_t k = prev; k < b; k++) cluster_of[k] = (UINT32)prev; prev = b; }
+    } else {
+        for (UINT32 k = 0; k < a.len; k++) cluster_of[k] = k;
+    }
+    size_t n = cps.size();
+    out.cluster.resize(n); out.adv.assign(n, 0); out.dx.assign(n, 0); out.dy.assign(n, 0); out.mark.resize(n); out.unsafe.assign(n, 0);
+    for (size_t k = 0; k < n; k++) {
+        out.cluster[k] = cluster_of[at[k]];
+        int t = u_charType((UChar32)cps[k]);
+        out.mark[k] = t == U_NON_SPACING_MARK || t == U_ENCLOSING_MARK;
+    }
+    out.positioned = false;
+    return S_OK;
+}
+
+/* the last shaped runs, so GetGlyphPlacements finds the GPOS result of GetGlyphs' call */
+struct CacheEntry { FaceData *face = nullptr; uint64_t key = 0; std::shared_ptr<FaceData> keep; Shaped s; };
+pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
+/* never destroyed: the faces it keeps would be torn down at exit under threads still shaping */
+CacheEntry *shape_cache() { static CacheEntry *const c = new CacheEntry[8]; return c; }
+unsigned cache_next;
+uint64_t shape_key(const ShapeArgs &a)
+{
+    uint64_t h = 1469598103934665603ull;
+    auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
+    for (UINT32 i = 0; i < a.len; i++) mix(a.text[i]);
+    mix(a.len); mix(a.rtl); mix((uint64_t)a.script);
+    for (char c : a.lang) mix((uint8_t)c);
+    for (UINT32 r = 0; r < a.feature_ranges; r++) {
+        mix(a.feature_lens[r] | 1ull << 40);
+        if (const DWRITE_TYPOGRAPHIC_FEATURES_ *f = a.features[r])
+            for (UINT32 k = 0; k < f->featureCount; k++) mix((uint64_t)f->features[k].nameTag << 32 | f->features[k].parameter);
+    }
+    return h;
+}
+void cache_put(const std::shared_ptr<FaceData> &d, uint64_t key, const Shaped &s)
+{
+    tt::ScopedLock l(cache_lock);
+    CacheEntry &e = shape_cache()[cache_next++ % 8];
+    e.face = d.get(); e.keep = d; e.key = key; e.s = s;
+}
+bool cache_get(FaceData *d, uint64_t key, const UINT16 *glyphs, UINT32 n, Shaped &out)
+{
+    tt::ScopedLock l(cache_lock);
+    CacheEntry *cache = shape_cache();
+    for (int i = 0; i < 8; i++)
+        if (CacheEntry &e = cache[i]; e.face == d && e.key == key && e.s.glyphs.size() == n && std::equal(glyphs, glyphs + n, e.s.glyphs.begin())) { out = e.s; return true; }
+    return false;
+}
+
+/* shape a run: HarfBuzz for our faces when available, else the simple path */
+HRESULT shape(IDWriteFontFace *face, const ShapeArgs &a, Shaped &out, std::shared_ptr<FaceData> *data_out)
+{
+    std::shared_ptr<FaceData> d = dwrite_face_data(face, NULL);
+    if (data_out) *data_out = d;
+#ifdef DW_HB
+    if (d && have_hb() && hb_shape_run(d.get(), a, out)) return S_OK;
+#endif
+    return simple_shape(face, a, out);
+}
+
+bool feature_args_ok(const DWRITE_TYPOGRAPHIC_FEATURES_ **features, const UINT32 *lens, UINT32 ranges)
+{
+    if (!ranges) return true;
+    if (!features || !lens) return false;
+    for (UINT32 r = 0; r < ranges; r++) if (features[r] && features[r]->featureCount && !features[r]->features) return false;
+    return true;
+}
+
+/* replace ASCII digits with the substitution's native digits */
+void substitute_digits(ws &text, IDWriteNumberSubstitution *subst, int script)
+{
+    NumberSubst *ns = our_subst(subst);
+    if (!ns) return;
+    bool contextual = false;
+    char16_t zero = ns->zero(&contextual);
+    if (!zero) return;
+    if (contextual) {
+        UErrorCode err = U_ZERO_ERROR;
+        if (uscript_getScript(zero, &err) != script) return;
+    }
+    for (char16_t &c : text) if (c >= u'0' && c <= u'9') c = (char16_t)(zero + (c - u'0'));
+}
+
+bool is_blank(UChar32 c) { return c == '\t' || u_charType(c) == U_SPACE_SEPARATOR; }
+
+/* ================================================================== the analyzer */
+
+struct TextAnalyzer final : tt::Com<TextAnalyzer, IDWriteTextAnalyzer> {
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteTextAnalyzer }); }
+
+    HRESULT WINAPI AnalyzeScript(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteTextAnalysisSink *sink) override
+    {
+        if (!src || !sink) return E_INVALIDARG;
+        if (!len) return S_OK;
+        ws t = fetch_text(src, pos, len);
+        for (const ScriptRun &r : script_runs(t.data(), (UINT32)t.size())) {
+            DWRITE_SCRIPT_ANALYSIS_ sa = { (UINT16)r.script, r.novisual ? 1 : 0 };
+            HRESULT hr = sink->SetScriptAnalysis(pos + r.start, r.len, &sa);
+            if (FAILED(hr)) return hr;
+        }
+        return S_OK;
+    }
+
+    HRESULT WINAPI AnalyzeBidi(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteTextAnalysisSink *sink) override
+    {
+        if (!src || !sink) return E_INVALIDARG;
+        if (!len) return S_OK;
+        ws t = fetch_text(src, pos, len);
+        UINT32 n = (UINT32)t.size();
+        if (!n) return S_OK;
+        UBiDiLevel para = src->GetParagraphReadingDirection() == 1 /* RIGHT_TO_LEFT */ ? 1 : 0;
+        std::vector<UINT8> expl, res(n, para);
+        explicit_levels(t.data(), n, para, expl);
+        UErrorCode err = U_ZERO_ERROR;
+        UBiDi *bidi = ubidi_openSized((int32_t)n, 0, &err);
+        if (U_SUCCESS(err)) ubidi_setPara(bidi, (const UChar *)t.data(), (int32_t)n, para, NULL, &err);
+        const UBiDiLevel *lv = U_SUCCESS(err) ? ubidi_getLevels(bidi, &err) : NULL;
+        if (U_SUCCESS(err) && lv) memcpy(res.data(), lv, n);
+        if (bidi) ubidi_close(bidi);
+        if (U_FAILURE(err)) return E_FAIL;
+        for (UINT32 i = 0; i < n;) {
+            UINT32 j = i + 1;
+            while (j < n && expl[j] == expl[i] && res[j] == res[i]) j++;
+            HRESULT hr = sink->SetBidiLevel(pos + i, j - i, expl[i], res[i]);
+            if (FAILED(hr)) return hr;
+            i = j;
+        }
+        return S_OK;
+    }
+
+    HRESULT WINAPI AnalyzeNumberSubstitution(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteTextAnalysisSink *sink) override
+    {
+        if (!src || !sink) return E_INVALIDARG;
+        UINT32 end = pos + len < pos ? UINT32_MAX : pos + len;
+        for (UINT32 p = pos; p < end;) {
+            UINT32 n = 0; IDWriteNumberSubstitution *s = NULL;
+            HRESULT hr = src->GetNumberSubstitution(p, &n, &s);
+            if (FAILED(hr)) return hr;
+            if (!n) { if (s) s->Release(); break; }
+            UINT32 m = std::min(n, end - p);
+            if (s) { hr = sink->SetNumberSubstitution(p, m, s); s->Release(); if (FAILED(hr)) return hr; }
+            p += m;
+        }
+        return S_OK;
+    }
+
+    HRESULT WINAPI AnalyzeLineBreakpoints(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len, IDWriteTextAnalysisSink *sink) override
+    {
+        if (!src || !sink) return E_INVALIDARG;
+        if (!len) return S_OK;
+        ws t = fetch_text(src, pos, len);
+        UINT32 n = (UINT32)t.size();
+        if (!n) return S_OK;
+        std::vector<DWRITE_LINE_BREAKPOINT_> bp(n);
+        for (UINT32 i = 0; i < n; i++) {
+            UChar32 c = t[i];
+            if (U16_IS_LEAD(t[i]) && i + 1 < n && U16_IS_TRAIL(t[i + 1])) c = U16_GET_SUPPLEMENTARY(t[i], t[i + 1]);
+            else if (U16_IS_TRAIL(t[i]) && i && U16_IS_LEAD(t[i - 1])) c = U16_GET_SUPPLEMENTARY(t[i - 1], t[i]);
+            bp[i] = {};
+            bp[i].breakConditionBefore = DWRITE_BREAK_MAY_NOT;   /* the first character too, as on Windows */
+            bp[i].breakConditionAfter = DWRITE_BREAK_MAY_NOT;
+            bp[i].isWhitespace = u_hasBinaryProperty(c, UCHAR_WHITE_SPACE) && c != 0xA0 && c != 0x2007 && c != 0x202F;
+            bp[i].isSoftHyphen = c == 0xAD;
+        }
+        std::string loc = icu_locale(locale_at(src, pos));
+        UErrorCode err = U_ZERO_ERROR;
+        UBreakIterator *bi = ubrk_open(UBRK_LINE, loc.c_str(), (const UChar *)t.data(), (int32_t)n, &err);
+        if (U_FAILURE(err)) return E_FAIL;
+        for (int32_t b = ubrk_next(bi); b != UBRK_DONE; b = ubrk_next(bi)) {
+            int cond = ubrk_getRuleStatus(bi) >= UBRK_LINE_HARD ? DWRITE_BREAK_MUST : DWRITE_BREAK_CAN;
+            bp[b - 1].breakConditionAfter = cond;
+            if ((UINT32)b < n) bp[b].breakConditionBefore = cond;
+        }
+        ubrk_close(bi);
+        return sink->SetLineBreakpoints(pos, n, bp.data());
+    }
+
+    HRESULT WINAPI GetGlyphs(const WCHAR *text, UINT32 len, IDWriteFontFace *face, BOOL sideways, BOOL rtl, const DWRITE_SCRIPT_ANALYSIS_ *sa,
+        const WCHAR *locale, IDWriteNumberSubstitution *subst, const DWRITE_TYPOGRAPHIC_FEATURES_ **features, const UINT32 *feature_lens,
+        UINT32 feature_ranges, UINT32 max_glyphs, UINT16 *clusters, DWRITE_SHAPING_TEXT_PROPERTIES_ *text_props, UINT16 *glyphs,
+        DWRITE_SHAPING_GLYPH_PROPERTIES_ *glyph_props, UINT32 *glyph_count) override
+    {
+        (void)sideways;
+        if (!text || !len || !face || !sa || !clusters || !text_props || !glyphs || !glyph_props || !glyph_count ||
+            !feature_args_ok(features, feature_lens, feature_ranges))
+            return E_INVALIDARG;
+        ws t((const char16_t *)text, len);
+        ShapeArgs a = { t.data(), len, rtl != 0, sa->script, utf8(locale), features, feature_lens, feature_ranges };
+        uint64_t key = shape_key(a);   /* of the text as given: GetGlyphPlacements gets that text */
+        substitute_digits(t, subst, sa->script);
+        Shaped s;
+        std::shared_ptr<FaceData> d;
+        HRESULT hr;
+        if (sa->shapes & 1 /* NO_VISUAL */) {
+            hr = simple_shape(face, a, s);
+        } else {
+            hr = shape(face, a, s, &d);
+        }
+        if (hr) return hr;
+        UINT32 n = (UINT32)s.glyphs.size();
+        if (n > max_glyphs) return E_NOT_SUFFICIENT_BUFFER_;
+        if (d && s.positioned) cache_put(d, key, s);
+        /* cluster map: every character points to the first glyph of its cluster */
+        for (UINT32 g = 0, c = 0; g < n; g++) {
+            if (g && s.cluster[g] == s.cluster[g - 1]) continue;
+            UINT32 next = n;
+            for (UINT32 k = g + 1; k < n; k++) if (s.cluster[k] != s.cluster[g]) { next = k; break; }
+            UINT32 cend = next < n ? s.cluster[next] : len;
+            for (; c < cend && c < len; c++) clusters[c] = (UINT16)g;
+        }
+        bool arabic = sa->script == USCRIPT_ARABIC || sa->script == USCRIPT_SYRIAC;
+        for (UINT32 g = 0; g < n; g++) {
+            DWRITE_SHAPING_GLYPH_PROPERTIES_ &p = glyph_props[g];
+            p = {};
+            bool start = !g || s.cluster[g] != s.cluster[g - 1];
+            UINT32 c0 = s.cluster[g], c1 = len;
+            for (UINT32 k = g + 1; k < n; k++) if (s.cluster[k] != c0) { c1 = s.cluster[k]; break; }
+            UChar32 ch; UINT32 i = c0; U16_NEXT(t.data(), i, len, ch);
+            bool single = i >= c1;
+            p.isClusterStart = start;
+            p.isDiacritic = s.mark[g] && !start;
+            p.isZeroWidthSpace = (sa->shapes & 1) || (single && (u_hasBinaryProperty(ch, UCHAR_DEFAULT_IGNORABLE_CODE_POINT) || ch == 0x200B));
+            if (single && is_blank(ch)) p.justification = arabic ? 1 /* ARABIC_BLANK */ : 4 /* BLANK */;
+            else if (p.isDiacritic) p.justification = 5 /* DIACRITIC */;
+            else if (start) p.justification = arabic ? 7 /* ARABIC_NORMAL */ : 2 /* CHARACTER */;
+            glyphs[g] = s.glyphs[g];
+        }
+        for (UINT32 c = 0; c < len; c++) {
+            text_props[c] = {};
+            bool boundary = c + 1 == len || clusters[c + 1] != clusters[c];
+            text_props[c].canBreakShapingAfter = boundary && (c + 1 == len || !s.unsafe[clusters[c + 1]]);
+        }
+        *glyph_count = n;
+        return S_OK;
+    }
+
+    /* placements in design units (advances along the run, offsets) */
+    HRESULT place(const WCHAR *text, UINT32 len, const UINT16 *glyphs, const DWRITE_SHAPING_GLYPH_PROPERTIES_ *props, UINT32 n, IDWriteFontFace *face,
+        BOOL rtl, const DWRITE_SCRIPT_ANALYSIS_ *sa, const WCHAR *locale, const DWRITE_TYPOGRAPHIC_FEATURES_ **features, const UINT32 *feature_lens,
+        UINT32 feature_ranges, std::vector<int32_t> &adv, std::vector<int32_t> &dx, std::vector<int32_t> &dy, UINT32 *upem)
+    {
+        DWRITE_FONT_METRICS_ fm; face->GetMetrics(&fm);
+        *upem = fm.designUnitsPerEm ? fm.designUnitsPerEm : 2048;
+        adv.assign(n, 0); dx.assign(n, 0); dy.assign(n, 0);
+        if (!n) return S_OK;
+        ws t((const char16_t *)text, len);
+        ShapeArgs a = { t.data(), len, rtl != 0, sa->script, utf8(locale), features, feature_lens, feature_ranges };
+        Shaped s;
+        std::shared_ptr<FaceData> d = dwrite_face_data(face, NULL);
+        bool have = false;
+        if (d && !(sa->shapes & 1)) {
+            uint64_t key = shape_key(a);
+            have = cache_get(d.get(), key, glyphs, n, s);
+#ifdef DW_HB
+            /* not cached: shape the text as given (substituted digits are not known here) */
+            if (!have && have_hb() && hb_shape_run(d.get(), a, s)) have = s.glyphs.size() == n && std::equal(glyphs, glyphs + n, s.glyphs.begin());
+#endif
+        }
+        if (have && s.positioned) {
+            adv = s.adv; dx = s.dx; dy = s.dy;
+        } else {
+            std::vector<DWRITE_GLYPH_METRICS_> gm(n);
+            HRESULT hr = face->GetDesignGlyphMetrics(glyphs, n, gm.data(), FALSE);
+            if (hr) return hr;
+            for (UINT32 g = 0; g < n; g++) adv[g] = (int32_t)gm[g].advanceWidth;
+        }
+        for (UINT32 g = 0; g < n; g++) if (props[g].isZeroWidthSpace) adv[g] = 0;
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetGlyphPlacements(const WCHAR *text, const UINT16 *clusters, DWRITE_SHAPING_TEXT_PROPERTIES_ *text_props, UINT32 len,
+        const UINT16 *glyphs, const DWRITE_SHAPING_GLYPH_PROPERTIES_ *glyph_props, UINT32 glyph_count, IDWriteFontFace *face, FLOAT em,
+        BOOL sideways, BOOL rtl, const DWRITE_SCRIPT_ANALYSIS_ *sa, const WCHAR *locale, const DWRITE_TYPOGRAPHIC_FEATURES_ **features,
+        const UINT32 *feature_lens, UINT32 feature_ranges, FLOAT *advances, DWRITE_GLYPH_OFFSET_ *offsets) override
+    {
+        (void)sideways; (void)clusters; (void)text_props;
+        if (!text || !glyphs || !glyph_props || !face || !sa || !advances || !offsets || !feature_args_ok(features, feature_lens, feature_ranges))
+            return E_INVALIDARG;
+        std::vector<int32_t> adv, dx, dy; UINT32 upem;
+        HRESULT hr = place(text, len, glyphs, glyph_props, glyph_count, face, rtl, sa, locale, features, feature_lens, feature_ranges, adv, dx, dy, &upem);
+        if (hr) return hr;
+        FLOAT scale = em / upem;
+        for (UINT32 g = 0; g < glyph_count; g++) {
+            advances[g] = adv[g] * scale;
+            offsets[g] = { dx[g] * scale, dy[g] * scale };
+        }
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetGdiCompatibleGlyphPlacements(const WCHAR *text, const UINT16 *clusters, DWRITE_SHAPING_TEXT_PROPERTIES_ *text_props,
+        UINT32 len, const UINT16 *glyphs, const DWRITE_SHAPING_GLYPH_PROPERTIES_ *glyph_props, UINT32 glyph_count, IDWriteFontFace *face,
+        FLOAT em, FLOAT ppd, const DWRITE_MATRIX_ *transform, BOOL natural, BOOL sideways, BOOL rtl, const DWRITE_SCRIPT_ANALYSIS_ *sa,
+        const WCHAR *locale, const DWRITE_TYPOGRAPHIC_FEATURES_ **features, const UINT32 *feature_lens, UINT32 feature_ranges,
+        FLOAT *advances, DWRITE_GLYPH_OFFSET_ *offsets) override
+    {
+        (void)sideways; (void)clusters; (void)text_props;
+        if (!text || !glyphs || !glyph_props || !face || !sa || !advances || !offsets || !feature_args_ok(features, feature_lens, feature_ranges))
+            return E_INVALIDARG;
+        std::vector<int32_t> adv, dx, dy; UINT32 upem;
+        HRESULT hr = place(text, len, glyphs, glyph_props, glyph_count, face, rtl, sa, locale, features, feature_lens, feature_ranges, adv, dx, dy, &upem);
+        if (hr) return hr;
+        /* device pixels per DIP along the baseline */
+        double s = ppd;
+        if (transform) { double m = sqrt((double)transform->m11 * transform->m11 + (double)transform->m12 * transform->m12); if (m > 0) s *= m; }
+        if (!(s > 0) || !(em > 0)) {   /* degenerate: the ideal placements */
+            for (UINT32 g = 0; g < glyph_count; g++) { advances[g] = adv[g] * em / upem; offsets[g] = { dx[g] * em / upem, dy[g] * em / upem }; }
+            return S_OK;
+        }
+        /* GDI classic: whole-pixel ppem, every advance rounded; natural: the advances at the exact size rounded */
+        double ppem = natural ? em * s : std::max(1.0, floor(em * s + 0.5));
+        for (UINT32 g = 0; g < glyph_count; g++) {
+            double px = floor(adv[g] * ppem / upem + 0.5);
+            advances[g] = (FLOAT)(px / s);
+            offsets[g] = { (FLOAT)(floor(dx[g] * ppem / upem + 0.5) / s), (FLOAT)(floor(dy[g] * ppem / upem + 0.5) / s) };
+        }
+        return S_OK;
+    }
+};
+
+} // namespace
+
+HRESULT dwrite_create_text_analyzer(void **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = static_cast<IDWriteTextAnalyzer *>(new TextAnalyzer());
+    return S_OK;
+}
+
+/* DWRITE_NUMBER_SUBSTITUTION_METHOD: FROM_CULTURE, CONTEXTUAL, NONE, NATIONAL, TRADITIONAL */
+HRESULT dwrite_create_number_substitution(int method, const WCHAR *locale, BOOL ignore, void **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = NULL;
+    if (!locale || method < 0 || method > 4) return E_INVALIDARG;
+    std::string tag = utf8(locale);
+    if (method != 2 /* NONE */) {
+        /* the locale must name a known language */
+        std::string loc = icu_locale(tag);
+        char lang[ULOC_LANG_CAPACITY] = "";
+        UErrorCode err = U_ZERO_ERROR;
+        uloc_getLanguage(loc.c_str(), lang, sizeof lang, &err);
+        const char *iso3 = U_SUCCESS(err) && lang[0] ? uloc_getISO3Language(lang) : "";
+        if (!iso3 || !iso3[0]) return E_INVALIDARG;
+    }
+    auto *s = new NumberSubst();
+    s->method = method; s->locale = tag; s->ignore = ignore;
+    *out = static_cast<IDWriteNumberSubstitution *>(s);
+    return S_OK;
+}
+
+HRESULT dwrite_create_typography(void **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = static_cast<IDWriteTypography *>(new Typography());
+    return S_OK;
+}
