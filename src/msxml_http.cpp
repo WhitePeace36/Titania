@@ -68,14 +68,14 @@ static __thread HWND xhr_wnd;
 HWND thread_window()
 {
     typedef BOOL (WINAPI *is_window_fn)(HWND);
-    static is_window_fn is_window = (is_window_fn)tt_builtin_lookup("user32", "IsWindow");
+    static void *is_window_slot_; is_window_fn const is_window = (is_window_fn)tt_cached_builtin(&is_window_slot_, "user32", "IsWindow");
     if (xhr_wnd && is_window && is_window(xhr_wnd)) return xhr_wnd;
     static const WCHAR cls[] = { 'T', 'T', 'X', 'M', 'L', 'H', 'T', 'T', 'P', 0 };
     struct WNDCLASSW_ { UINT style; void *proc; int ce, we; HINSTANCE inst; HANDLE icon, cursor, brush; const WCHAR *menu, *name; };
     typedef WORD (WINAPI *reg_fn)(const WNDCLASSW_ *);
     typedef HWND (WINAPI *create_fn)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HINSTANCE, void *);
-    static reg_fn reg = (reg_fn)tt_builtin_lookup("user32", "RegisterClassW");
-    static create_fn create = (create_fn)tt_builtin_lookup("user32", "CreateWindowExW");
+    static void *reg_slot_; reg_fn const reg = (reg_fn)tt_cached_builtin(&reg_slot_, "user32", "RegisterClassW");
+    static void *create_slot_; create_fn const create = (create_fn)tt_cached_builtin(&create_slot_, "user32", "CreateWindowExW");
     if (!reg || !create) return NULL;
     WNDCLASSW_ wc = {}; wc.proc = (void *)xhr_wndproc; wc.name = cls;
     reg(&wc);   /* fails harmlessly once the class exists */
@@ -85,7 +85,7 @@ HWND thread_window()
 LRESULT WINAPI def_window_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     typedef LRESULT (WINAPI *def_fn)(HWND, UINT, WPARAM, LPARAM);
-    static def_fn def = (def_fn)tt_builtin_lookup("user32", "DefWindowProcW");
+    static void *def_slot_; def_fn const def = (def_fn)tt_cached_builtin(&def_slot_, "user32", "DefWindowProcW");
     return def ? def(h, msg, wp, lp) : 0;
 }
 
@@ -544,7 +544,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         tt::ScopedLock l(mu);
         if (state != COMPLETE) return (HRESULT)0x8000000A;   /* E_PENDING */
         typedef SAFEARRAY *(WINAPI *vec_fn)(VARTYPE, LONG, ULONG);
-        static vec_fn vec = (vec_fn)tt_builtin_lookup("oleaut32", "SafeArrayCreateVector");
+        static void *vec_slot_; vec_fn const vec = (vec_fn)tt_cached_builtin(&vec_slot_, "oleaut32", "SafeArrayCreateVector");
         SAFEARRAY *sa = vec ? vec(VT_UI1, 0, (ULONG)body.size()) : NULL;
         if (!sa) return E_OUTOFMEMORY;
         if (!body.empty()) memcpy(sa->pvData, body.data(), body.size());
@@ -558,7 +558,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         tt::ScopedLock l(mu);
         if (state != COMPLETE) return (HRESULT)0x8000000A;   /* E_PENDING */
         typedef HRESULT (WINAPI *create_fn)(void *, BOOL, IUnknown **);
-        static create_fn create = (create_fn)tt_builtin_lookup("ole32", "CreateStreamOnHGlobal");
+        static void *create_slot_; create_fn const create = (create_fn)tt_cached_builtin(&create_slot_, "ole32", "CreateStreamOnHGlobal");
         IUnknown *u = NULL;
         HRESULT hr = create ? create(NULL, TRUE, &u) : E_NOTIMPL;
         if (hr < 0) return hr;

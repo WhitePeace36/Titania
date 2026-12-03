@@ -48,7 +48,7 @@ constexpr NTSTATUS_ ST_SUCCESS = 0, ST_BUFFER_OVERFLOW = (NTSTATUS_)0x80000005, 
     ST_TIMEOUT = 0x102, ST_NOT_SUPPORTED = (NTSTATUS_)0xC00000BB;
 
 template <class F> F k32(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
-#define FN(var, dll, name, ...) typedef __VA_ARGS__; static name##_t var = k32<name##_t>(dll, #name)
+#define FN(var, dll, name, ...) typedef __VA_ARGS__; static void *var##_slot_; name##_t var = (name##_t)tt_cached_builtin(&var##_slot_, dll, #name)
 
 struct IOSB { union { NTSTATUS_ Status; void *Pointer; }; ULONG_PTR Information; };
 struct OBJECT_ATTRIBUTES_ { ULONG Length; HANDLE RootDirectory; UNICODE_STRING *ObjectName; ULONG Attributes; void *SecurityDescriptor, *SecurityQualityOfService; };
@@ -1519,8 +1519,8 @@ static WINAPI NTSTATUS_ tt_RtlAppendUnicodeStringToString(UNICODE_STRING *dst, c
 
 typedef void *(WINAPI *fls_get_t)(DWORD);
 typedef BOOL (WINAPI *fls_set_t)(DWORD, void *);
-static WINAPI void *tt_FlsGetValue2(DWORD i) { static fls_get_t g = k32<fls_get_t>("kernel32", "FlsGetValue"); return g(i); }
-static WINAPI BOOL tt_FlsSetValue2(DWORD i, void *v) { static fls_set_t s = k32<fls_set_t>("kernel32", "FlsSetValue"); return s(i, v); }
+static WINAPI void *tt_FlsGetValue2(DWORD i) { static void *slot; return ((fls_get_t)tt_cached_builtin(&slot, "kernel32", "FlsGetValue"))(i); }
+static WINAPI BOOL tt_FlsSetValue2(DWORD i, void *v) { static void *slot; return ((fls_set_t)tt_cached_builtin(&slot, "kernel32", "FlsSetValue"))(i, v); }
 
 /* SectionBasicInformation (0): { BaseAddress, Attributes, MaximumSize }; image sections are not
  * file mappings here (the loader maps PE images itself) */
@@ -1545,7 +1545,7 @@ static WINAPI NTSTATUS_ tt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T l
 static WINAPI NTSTATUS_ process_signal(HANDLE h, int sig)
 {
     typedef DWORD (WINAPI *gpid_t)(HANDLE);
-    static gpid_t gpid = (gpid_t)tt_builtin_lookup("kernel32", "GetProcessId");
+    static void *gpid_slot_; gpid_t const gpid = (gpid_t)tt_cached_builtin(&gpid_slot_, "kernel32", "GetProcessId");
     pid_t pid = h == (HANDLE)(LONG_PTR)-1 ? getpid() : (pid_t)gpid(h);
     if (!pid) return ST_INVALID_HANDLE;
     if (pid == getpid()) return ST_NOT_SUPPORTED;
@@ -1559,14 +1559,14 @@ static WINAPI NTSTATUS_ tt_NtResumeProcess(HANDLE h) { return process_signal(h, 
 static WINAPI NTSTATUS_ tt_NtReadVirtualMemory(HANDLE h, const void *addr, void *buf, SIZE_T n, SIZE_T *done)
 {
     typedef BOOL (WINAPI *rpm_t)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
-    static rpm_t rpm = (rpm_t)tt_builtin_lookup("kernel32", "ReadProcessMemory");
+    static void *rpm_slot_; rpm_t const rpm = (rpm_t)tt_cached_builtin(&rpm_slot_, "kernel32", "ReadProcessMemory");
     if (rpm(h, addr, buf, n, done)) return ST_SUCCESS;
     return tt_get_last_error() == ERROR_PARTIAL_COPY ? (NTSTATUS_)0x8000000D /* STATUS_PARTIAL_COPY */ : ST_ACCESS_DENIED;
 }
 static WINAPI NTSTATUS_ tt_NtWriteVirtualMemory(HANDLE h, void *addr, const void *buf, SIZE_T n, SIZE_T *done)
 {
     typedef BOOL (WINAPI *wpm_t)(HANDLE, void *, const void *, SIZE_T, SIZE_T *);
-    static wpm_t wpm = (wpm_t)tt_builtin_lookup("kernel32", "WriteProcessMemory");
+    static void *wpm_slot_; wpm_t const wpm = (wpm_t)tt_cached_builtin(&wpm_slot_, "kernel32", "WriteProcessMemory");
     if (wpm(h, addr, buf, n, done)) return ST_SUCCESS;
     return tt_get_last_error() == ERROR_PARTIAL_COPY ? (NTSTATUS_)0x8000000D : ST_ACCESS_DENIED;
 }

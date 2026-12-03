@@ -213,7 +213,7 @@ std::string variant_string(const VARIANT &v)
 HRESULT tt_VariantCopyInd_(VARIANT *d, const VARIANT *s)
 {
     typedef HRESULT (WINAPI *fn)(VARIANT *, const VARIANT *);
-    static fn f = (fn)tt_builtin_lookup("oleaut32", "VariantCopyInd");
+    static void *f_slot_; fn const f = (fn)tt_cached_builtin(&f_slot_, "oleaut32", "VariantCopyInd");
     return f(d, s);
 }
 /* every live wrapper, so nodes from other COM implementations are never dereferenced as ours */
@@ -1297,7 +1297,7 @@ template <class I> HRESULT WINAPI NodeImpl<I>::get_nodeTypedValue(VARIANT *v)
         else { int hi = -1; for (char c : s) { int d = isdigit((unsigned char)c) ? c - '0' : isxdigit((unsigned char)c) ? (tolower(c) - 'a' + 10) : -1; if (d < 0) continue; if (hi < 0) hi = d; else { bytes.push_back((unsigned char)(hi << 4 | d)); hi = -1; } } }
         SAFEARRAYBOUND b = { (ULONG)bytes.size(), 0 };
         typedef SAFEARRAY *(WINAPI *create_fn)(VARTYPE, UINT, SAFEARRAYBOUND *);
-        static create_fn create = (create_fn)tt_builtin_lookup("oleaut32", "SafeArrayCreate");
+        static void *create_slot_; create_fn const create = (create_fn)tt_cached_builtin(&create_slot_, "oleaut32", "SafeArrayCreate");
         SAFEARRAY *sa = create(VT_UI1, 1, &b);
         if (!sa) return E_OUTOFMEMORY;
         if (!bytes.empty()) memcpy(sa->pvData, bytes.data(), bytes.size());
@@ -2632,7 +2632,7 @@ __attribute__((constructor)) static void msxml_progids(void)
 typedef HRESULT (WINAPI *gco_fn)(const GUID *, const GUID *, void **);
 static WINAPI HRESULT tt_msxml_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
-    static gco_fn gco = (gco_fn)tt_builtin_lookup("ole32", "CoGetClassObject");
+    static void *gco_slot_; gco_fn const gco = (gco_fn)tt_cached_builtin(&gco_slot_, "ole32", "CoGetClassObject");
     typedef HRESULT (WINAPI *cgco_fn)(const GUID *, DWORD, void *, const GUID *, void **);
     return gco ? ((cgco_fn)(void *)gco)(clsid, 1 /* CLSCTX_INPROC_SERVER */, NULL, iid, out) : E_NOTIMPL;
 }

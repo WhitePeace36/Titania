@@ -34,7 +34,7 @@ static void register_classes(void)
     typedef LRESULT (WINAPI *dwp_t)(HWND, UINT, WPARAM, LPARAM);
     struct WNDCLASSW_ { UINT style; WNDPROC_ proc; int cbClsExtra, cbWndExtra; HINSTANCE inst; HANDLE icon, cursor, brush; const WCHAR *menu, *name; };
     typedef WORD (WINAPI *rc_t)(const WNDCLASSW_ *);
-    static rc_t rc = u32<rc_t>("RegisterClassW");
+    static void *rc_slot_; rc_t const rc = (rc_t)tt_cached_builtin(&rc_slot_, "user32", "RegisterClassW");
     dwp_t dwp = u32<dwp_t>("DefWindowProcW");
     if (!rc || !dwp) return;
     static const char *const names[] = { "SysListView32", "SysTreeView32", "SysTabControl32", "msctls_statusbar32", "ToolbarWindow32",
@@ -77,7 +77,7 @@ thread_local std::vector<active> running;
 LRESULT call_level(HWND h, int level, UINT msg, WPARAM w, LPARAM l)
 {
     typedef LRESULT (WINAPI *cwp_t)(WNDPROC_, HWND, UINT, WPARAM, LPARAM);
-    static cwp_t cwp = u32<cwp_t>("CallWindowProcW");
+    static void *cwp_slot_; cwp_t const cwp = (cwp_t)tt_cached_builtin(&cwp_slot_, "user32", "CallWindowProcW");
     subclass s; WNDPROC_ original;
     {
         /* the lock only covers the lookup: the procedures may send this window more messages */
@@ -108,7 +108,8 @@ static WINAPI LRESULT subclass_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
 static void install(HWND h)
 {
     typedef LONG_PTR (WINAPI *swl_t)(HWND, int, LONG_PTR);
-    static swl_t swl = u32<swl_t>("SetWindowLongPtrW"), swla = u32<swl_t>("SetWindowLongPtrA");
+    static void *swl_slot_, *swla_slot_;
+    swl_t const swl = (swl_t)tt_cached_builtin(&swl_slot_, "user32", "SetWindowLongPtrW"), swla = (swl_t)tt_cached_builtin(&swla_slot_, "user32", "SetWindowLongPtrA");
     static BOOL (WINAPI *is_unicode)(HWND) = u32<BOOL (WINAPI *)(HWND)>("IsWindowUnicode");
     /* installed with the window's own kind, so the window stays ANSI or Unicode (as Windows' comctl32) */
     subclass_chain &c = (*chains)[h];
@@ -118,7 +119,8 @@ static void install(HWND h)
 static void remove_all(HWND h)
 {
     typedef LONG_PTR (WINAPI *swl_t)(HWND, int, LONG_PTR);
-    static swl_t swl = u32<swl_t>("SetWindowLongPtrW"), swla = u32<swl_t>("SetWindowLongPtrA");
+    static void *swl_slot_, *swla_slot_;
+    swl_t const swl = (swl_t)tt_cached_builtin(&swl_slot_, "user32", "SetWindowLongPtrW"), swla = (swl_t)tt_cached_builtin(&swla_slot_, "user32", "SetWindowLongPtrA");
     WNDPROC_ orig = NULL; bool ansi = false;
     { tt::ScopedLock lk(sub_lock); auto it = chains->find(h); if (it == chains->end()) return; orig = it->second.original; ansi = it->second.ansi; chains->erase(it); }
     (ansi ? swla : swl)(h, -4, (LONG_PTR)orig);
@@ -251,7 +253,7 @@ static WINAPI BOOL tt_ImageList_Destroy(void *h)
     imagelist *p = il(h);
     if (!p) return FALSE;
     typedef BOOL (WINAPI *di_t)(HANDLE);
-    static di_t di = u32<di_t>("DestroyIcon");
+    static void *di_slot_; di_t const di = (di_t)tt_cached_builtin(&di_slot_, "user32", "DestroyIcon");
     for (image &i : p->images) if (i.icon) di(i.icon);
     p->magic = 0; delete p;
     return TRUE;
@@ -280,7 +282,7 @@ static WINAPI int tt_ImageList_ReplaceIcon(void *h, int i, HANDLE icon)
     imagelist *p = il(h);
     if (!p || !icon) return -1;
     typedef HANDLE (WINAPI *ci_t)(HANDLE);
-    static ci_t ci = u32<ci_t>("CopyIcon");
+    static void *ci_slot_; ci_t const ci = (ci_t)tt_cached_builtin(&ci_slot_, "user32", "CopyIcon");
     HANDLE copy = ci ? ci(icon) : icon;   /* the list owns a copy; the caller may destroy its icon */
     image im; im.icon = copy;
     if (i < 0) { p->images.push_back(im); return (int)p->images.size() - 1; }
@@ -317,7 +319,7 @@ static WINAPI HANDLE tt_ImageList_GetIcon(void *h, int i, UINT flags)
     imagelist *p = il(h);
     if (!p || i < 0 || (size_t)i >= p->images.size() || !p->images[(size_t)i].icon) return NULL;
     typedef HANDLE (WINAPI *ci_t)(HANDLE);
-    static ci_t ci = u32<ci_t>("CopyIcon");
+    static void *ci_slot_; ci_t const ci = (ci_t)tt_cached_builtin(&ci_slot_, "user32", "CopyIcon");
     return ci ? ci(p->images[(size_t)i].icon) : NULL;   /* the caller destroys what it gets */
 }
 static WINAPI BOOL tt_ImageList_GetIconSize(void *h, int *cx, int *cy) { imagelist *p = il(h); if (!p || !cx || !cy) return FALSE; *cx = p->cx; *cy = p->cy; return TRUE; }
@@ -358,7 +360,7 @@ static void draw_one(imagelist *p, const image &im, HDC dc, int x, int y, int cx
     bool transparent = (style & 1 /* ILD_TRANSPARENT */) || bk == CLR_NONE_;
     if (im.icon) {
         typedef BOOL (WINAPI *die_t)(HDC, int, int, HANDLE, int, int, UINT, HANDLE, UINT);
-        static die_t die = u32<die_t>("DrawIconEx");
+        static void *die_slot_; die_t const die = (die_t)tt_cached_builtin(&die_slot_, "user32", "DrawIconEx");
         if (!transparent) fill_bk(dc, x, y, cx, cy, bk);
         if (die) die(dc, x, y, im.icon, cx, cy, 0, NULL, (style & 0x10 /* ILD_MASK */) ? 1 /* DI_MASK */ : 3 /* DI_NORMAL */);
         return;
@@ -404,7 +406,7 @@ static WINAPI BOOL tt_ImageList_Copy(void *dst, int id, void *src, int is, UINT 
     imagelist *d = il(dst), *s = il(src);
     if (!d || !s || id < 0 || is < 0 || (size_t)id >= d->images.size() || (size_t)is >= s->images.size()) return FALSE;
     typedef HANDLE (WINAPI *ci_t)(HANDLE);
-    static ci_t ci = u32<ci_t>("CopyIcon");
+    static void *ci_slot_; ci_t const ci = (ci_t)tt_cached_builtin(&ci_slot_, "user32", "CopyIcon");
     if (flags & 1) { std::swap(d->images[(size_t)id], s->images[(size_t)is]); return TRUE; }
     image im = s->images[(size_t)is];
     if (im.icon) im.icon = ci(im.icon);
@@ -415,7 +417,7 @@ static WINAPI BOOL tt_ImageList_Copy(void *dst, int id, void *src, int is, UINT 
 static WINAPI void *tt_ImageList_LoadImageW(HINSTANCE inst, const WCHAR *name, int cx, int grow, COLORREF mask, UINT type, UINT flags)
 {
     typedef HANDLE (WINAPI *li_t)(HINSTANCE, const WCHAR *, UINT, int, int, UINT);
-    static li_t li = u32<li_t>("LoadImageW");
+    static void *li_slot_; li_t const li = (li_t)tt_cached_builtin(&li_slot_, "user32", "LoadImageW");
     HANDLE img = li(inst, name, type, 0, 0, flags | (type == 0 ? 0x2000 /* LR_CREATEDIBSECTION */ : 0));
     if (!img) return NULL;
     void *list = NULL;
@@ -448,7 +450,7 @@ static WINAPI void *tt_ImageList_Duplicate(void *h)
     if (!p) return NULL;
     imagelist *c = new imagelist(*p);
     typedef HANDLE (WINAPI *ci_t)(HANDLE);
-    static ci_t ci = u32<ci_t>("CopyIcon");
+    static void *ci_slot_; ci_t const ci = (ci_t)tt_cached_builtin(&ci_slot_, "user32", "CopyIcon");
     for (image &im : c->images) if (im.icon && ci) im.icon = ci(im.icon);
     return c;
 }
@@ -465,7 +467,7 @@ static WINAPI void tt_ImageList_EndDrag(void) {}
 static WINAPI BOOL tt__TrackMouseEvent(void *tme)
 {
     typedef BOOL (WINAPI *tme_t)(void *);
-    static tme_t t = u32<tme_t>("TrackMouseEvent");
+    static void *t_slot_; tme_t const t = (tme_t)tt_cached_builtin(&t_slot_, "user32", "TrackMouseEvent");
     return t ? t(tme) : FALSE;
 }
 /* LoadIconMetric (#380): LIM_SMALL 0 / LIM_LARGE 1; LoadIconWithScaleDown (#381) */
@@ -473,7 +475,7 @@ static WINAPI LONG tt_LoadIconWithScaleDown(HINSTANCE inst, const WCHAR *name, i
 {
     if (!icon) return (LONG)0x80004003;
     typedef HANDLE (WINAPI *li_t)(HINSTANCE, const WCHAR *, UINT, int, int, UINT);
-    static li_t li = u32<li_t>("LoadImageW");
+    static void *li_slot_; li_t const li = (li_t)tt_cached_builtin(&li_slot_, "user32", "LoadImageW");
     *icon = li ? li(inst, name, 1 /* IMAGE_ICON */, cx, cy, 0) : NULL;
     return *icon ? 0 : (LONG)0x80070714;   /* HRESULT_FROM_WIN32(ERROR_RESOURCE_TYPE_NOT_FOUND) */
 }
@@ -502,7 +504,7 @@ static int task_dialog(HWND parent, const WCHAR *title, const WCHAR *main, const
     else if ((common & 0x10) && (common & 8)) mb = 5;   /* MB_RETRYCANCEL */
     else if ((common & 1) && (common & 8)) mb = 1;      /* MB_OKCANCEL */
     typedef int (WINAPI *mb_t)(HWND, const WCHAR *, const WCHAR *, UINT);
-    static mb_t mbox = u32<mb_t>("MessageBoxW");
+    static void *mbox_slot_; mb_t const mbox = (mb_t)tt_cached_builtin(&mbox_slot_, "user32", "MessageBoxW");
     std::u16string t = str(title);
     int r = mbox ? mbox(parent, (const WCHAR *)text.c_str(), (const WCHAR *)t.c_str(), mb) : 1;
     if (custom && ncustom && r == 1) r = custom[0].id;   /* OK stands for the first custom button */

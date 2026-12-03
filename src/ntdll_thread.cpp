@@ -23,7 +23,7 @@ constexpr NTSTATUS ST_SUCCESS = 0, ST_ACCESS_VIOLATION = (NTSTATUS)0xC0000005, S
     ST_SUSPEND_COUNT_EXCEEDED = (NTSTATUS)0xC000004A, ST_NOT_SUPPORTED = (NTSTATUS)0xC00000BB;
 
 template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
-#define API(var, dll, name, ...) typedef __VA_ARGS__; static name##_t var = api<name##_t>(dll, #name)
+#define API(var, dll, name, ...) typedef __VA_ARGS__; static void *var##_slot_; name##_t var = (name##_t)tt_cached_builtin(&var##_slot_, dll, #name)
 struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
 
 struct OA { ULONG Length; HANDLE RootDirectory; void *ObjectName; ULONG Attributes; void *SecurityDescriptor, *SecurityQualityOfService; };

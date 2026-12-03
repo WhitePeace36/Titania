@@ -313,6 +313,12 @@ static WINAPI BOOL tt_IsApiSetImplemented(const char *name)
 }
 TT_EXPORTS("kernel32", loader_apiset, TT_X(IsApiSetImplemented))
 
+__attribute__((noinline)) WINAPI void *tt_builtin_lookup_slot(void **slot, const char *dll, const char *func)
+{
+    void *f = tt_builtin_lookup(dll, func);
+    __atomic_store_n(slot, f, __ATOMIC_RELAXED);   /* the same value for every thread that gets here */
+    return f;
+}
 void *tt_builtin_lookup(const char *dll, const char *func)
 {
     char lname[64];

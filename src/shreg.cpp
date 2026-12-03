@@ -25,7 +25,7 @@ enum { SET_HKCU = 1, SET_FORCE_HKCU = 2, SET_HKLM = 4, SET_FORCE_HKLM = 8 };
 
 namespace {
 template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
-#define REG(var, name, ...) typedef __VA_ARGS__; static name##_t var = api<name##_t>("advapi32", #name)
+#define REG(var, name, ...) typedef __VA_ARGS__; static void *var##_slot_; name##_t const var = (name##_t)tt_cached_builtin(&var##_slot_, "advapi32", #name)
 typedef LONG (WINAPI *RegOpenKeyExW_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
 typedef LONG (WINAPI *RegCreateKeyExW_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
 typedef LONG (WINAPI *RegCloseKey_t)(HANDLE);

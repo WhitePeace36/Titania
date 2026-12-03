@@ -227,7 +227,7 @@ public:
         if (!name) return E_INVALIDARG;
         if (kind != NONE) return WINCODEC_ERR_WRONGSTATE;
         if (access & 0x40000000 /* GENERIC_WRITE */) {
-            static shcsof_fn sh = (shcsof_fn)tt_builtin_lookup("shlwapi", "SHCreateStreamOnFileEx");
+            static void *sh_slot_; shcsof_fn const sh = (shcsof_fn)tt_cached_builtin(&sh_slot_, "shlwapi", "SHCreateStreamOnFileEx");
             IStream_ *s = nullptr;
             /* STGM_CREATE | STGM_WRITE | STGM_SHARE_DENY_WRITE (as Windows' own file streams) */
             DWORD mode = 0x1000 | ((access & 0x80000000) ? 2 : 1) | 0x20;
@@ -1269,9 +1269,9 @@ public:
     {
         if (!d) return E_INVALIDARG;
         *d = nullptr;
-        static readfile_fn rf = (readfile_fn)tt_builtin_lookup("kernel32", "ReadFile");
-        static setfp_fn sfp = (setfp_fn)tt_builtin_lookup("kernel32", "SetFilePointerEx");
-        static getfs_fn gfs = (getfs_fn)tt_builtin_lookup("kernel32", "GetFileSizeEx");
+        static void *rf_slot_; readfile_fn const rf = (readfile_fn)tt_cached_builtin(&rf_slot_, "kernel32", "ReadFile");
+        static void *sfp_slot_; setfp_fn const sfp = (setfp_fn)tt_cached_builtin(&sfp_slot_, "kernel32", "SetFilePointerEx");
+        static void *gfs_slot_; getfs_fn const gfs = (getfs_fn)tt_cached_builtin(&gfs_slot_, "kernel32", "GetFileSizeEx");
         int64_t size = 0, pos;
         if (!gfs((HANDLE)h, &size) || !sfp((HANDLE)h, 0, &pos, 0)) return WIC_HR_WIN32(tt_get_last_error());
         std::vector<BYTE> v((size_t)size);
@@ -1550,7 +1550,7 @@ static WINAPI HRESULT tt_WICCreateBitmapFromSectionEx(UINT w, UINT h, const GUID
     const wic_pf *pf = wic_pf_find(fmt);
     if (!pf || !pf->bpp) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
     if (!w || !h || stride < wic_row_bytes(pf->bpp, w)) return E_INVALIDARG;
-    static mapview_fn mv = (mapview_fn)tt_builtin_lookup("kernel32", "MapViewOfFile");
+    static void *mv_slot_; mapview_fn const mv = (mapview_fn)tt_cached_builtin(&mv_slot_, "kernel32", "MapViewOfFile");
     /* map from the allocation-granularity boundary below offset */
     UINT base = offset & ~0xffffu, delta = offset - base;
     size_t len = (size_t)stride * (h - 1) + wic_row_bytes(pf->bpp, w) + delta;
@@ -1634,7 +1634,7 @@ static WINAPI HRESULT tt_WICSetEncoderFormat_Proxy(IWICBitmapSource_ *src, IWICP
 typedef HRESULT (WINAPI *cgco_fn)(const GUID *, DWORD, void *, const GUID *, void **);
 static WINAPI HRESULT tt_wic_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
-    static cgco_fn gco = (cgco_fn)tt_builtin_lookup("ole32", "CoGetClassObject");
+    static void *gco_slot_; cgco_fn const gco = (cgco_fn)tt_cached_builtin(&gco_slot_, "ole32", "CoGetClassObject");
     return gco ? gco(clsid, 1 /* CLSCTX_INPROC_SERVER */, nullptr, iid, out) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_wic_DllCanUnloadNow(void) { return S_FALSE; }

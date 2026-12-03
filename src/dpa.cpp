@@ -16,26 +16,26 @@ template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32"
 void *mem_alloc(size_t n)
 {
     typedef void *(WINAPI *la_t)(UINT, SIZE_T);
-    static la_t la = k32<la_t>("LocalAlloc");
+    static void *la_slot_; la_t const la = (la_t)tt_cached_builtin(&la_slot_, "kernel32", "LocalAlloc");
     return la(0x40 /* LMEM_ZEROINIT */, n);
 }
 void *mem_realloc(void *p, size_t n)
 {
     typedef void *(WINAPI *lr_t)(void *, SIZE_T, UINT);
     if (!p) return mem_alloc(n);
-    static lr_t lr = k32<lr_t>("LocalReAlloc");
+    static void *lr_slot_; lr_t const lr = (lr_t)tt_cached_builtin(&lr_slot_, "kernel32", "LocalReAlloc");
     return lr(p, n, 0x40 | 0x2 /* LMEM_ZEROINIT | LMEM_MOVEABLE */);
 }
 void mem_free(void *p)
 {
     typedef void *(WINAPI *lf_t)(void *);
-    static lf_t lf = k32<lf_t>("LocalFree");
+    static void *lf_slot_; lf_t const lf = (lf_t)tt_cached_builtin(&lf_slot_, "kernel32", "LocalFree");
     if (p) lf(p);
 }
 size_t mem_size(void *p)
 {
     typedef SIZE_T (WINAPI *ls_t)(void *);
-    static ls_t ls = k32<ls_t>("LocalSize");
+    static void *ls_slot_; ls_t const ls = (ls_t)tt_cached_builtin(&ls_slot_, "kernel32", "LocalSize");
     return p ? ls(p) : 0;
 }
 

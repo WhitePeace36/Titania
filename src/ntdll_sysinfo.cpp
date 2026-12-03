@@ -42,7 +42,7 @@ constexpr NTSTATUS ST_SUCCESS = 0, ST_INVALID_INFO_CLASS = (NTSTATUS)0xC0000003,
     ST_BUFFER_TOO_SMALL = (NTSTATUS)0xC0000023, ST_NOT_IMPLEMENTED = (NTSTATUS)0xC0000002;
 
 template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
-#define API(var, dll, name, ...) typedef __VA_ARGS__; static name##_t var = api<name##_t>(dll, #name)
+#define API(var, dll, name, ...) typedef __VA_ARGS__; static void *var##_slot_; name##_t var = (name##_t)tt_cached_builtin(&var##_slot_, dll, #name)
 struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
 
 /* /proc/meminfo field in kB (-1 if absent). The test hook (TITANIA_TEST_HOOKS=1): TITANIA_TEST_MEMINFO

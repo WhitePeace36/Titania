@@ -3827,7 +3827,7 @@ static WINAPI LONG tt_LsaEnumerateAccountRights(HANDLE pol, void *sid, void **ri
 static WINAPI ULONG tt_LsaNtStatusToWinError(LONG st)
 {
     typedef ULONG (WINAPI *conv_t)(LONG);
-    static conv_t conv = (conv_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError");
+    static void *conv_slot_; conv_t const conv = (conv_t)tt_cached_builtin(&conv_slot_, "ntdll", "RtlNtStatusToDosError");
     return conv ? conv(st) : (st ? 317 /* ERROR_MR_MID_NOT_FOUND */ : 0);
 }
 

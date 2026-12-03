@@ -7,6 +7,25 @@ GE-Proton11-14-lunar** with `winewayland` and **ntsync** (`/dev/ntsync`), i.e. W
 fastest. Both runtimes load the same DXVK 3.2 `dxgi.dll` and VKD3D-Proton 3.1 DLLs (Wine via
 `WINEDLLOVERRIDES=dxgi,d3d12,d3d12core=n`). All processes at nice 0, runs alternated, median of 3.
 
+## 2026-12-03: thread-safe function-local statics (C2)
+
+`-fno-threadsafe-statics` removed. The inline check of an initialised static is the same byte load and
+branch as before (objdump: no ms_abi function gained an xmm6-15 spill). The ntdll forwarders to kernel32
+(RtlQueryPerformanceCounter, RtlFls*, NtGetTickCount, ...) now keep the looked-up pointer in a
+constant-initialised slot with an ms_abi slow path, so those that are not plain tail calls lost their spill.
+Pinned to one CPU, nice 5 (no nice 0 available), load ~10 on 14 vCPUs, base (ea369d4) and new alternated;
+best three of 3 runs x 5 rounds (4M calls). bench.exe rows that touch no guarded static (CriticalSection
+4.0 / 4.0 ns, QueryPerformanceCounter 24.2 / 24.3, HeapAlloc+HeapFree 19.1 / 18.9, x86-64 before / after,
+min of 4 alternated runs) are unchanged.
+
+| ns/call | x86-64 before | x86-64 after | i386 before | i386 after |
+|---|---|---|---|---|
+| RtlQueryPerformanceCounter | 35.6-36.5 | 32.8-33.8 | 38.0-38.2 | 37.5-37.9 |
+| RtlFlsGetValue | 8.7-8.8 | 5.9-6.0 | 5.2-5.3 | 4.9-5.2 |
+| NtGetTickCount (tail call both) | 32.5-32.7 | 32.8-33.2 | 37.0-37.5 | 37.9-40.2 |
+
+Runtime size: x86-64 163178376 -> 163175600 bytes (text -10.4 KB), i386 144143668 -> 144150536 (text +2.1 KB).
+
 ## 2026-12-01: QueryPerformanceCounter on CLOCK_BOOTTIME
 
 QPC moved from CLOCK_MONOTONIC to CLOCK_BOOTTIME (it counts host suspend, as on Windows;

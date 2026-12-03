@@ -37,7 +37,7 @@ template <class F> F k32(const char *name)
 {
     return (F)tt_builtin_lookup("kernel32", name);
 }
-#define K32(var, type, name) static type var = k32<type>(name)
+#define K32(var, type, name) static void *var##_slot_; type const var = (type)tt_cached_builtin(&var##_slot_, "kernel32", name)
 
 DWORD set_error_ret(DWORD e, DWORD ret) { tt_set_last_error(e); return ret; }
 
@@ -665,7 +665,7 @@ static pid_t pid_of(HANDLE h)
 {
     if (h == (HANDLE)(LONG_PTR)-1) return getpid();
     typedef DWORD (WINAPI *gpid_t)(HANDLE);
-    static gpid_t gpid = (gpid_t)tt_builtin_lookup("kernel32", "GetProcessId");
+    static void *gpid_slot_; gpid_t const gpid = (gpid_t)tt_cached_builtin(&gpid_slot_, "kernel32", "GetProcessId");
     return (pid_t)gpid(h);
 }
 static bool is_self(HANDLE h) { return pid_of(h) == getpid(); }
@@ -1084,7 +1084,7 @@ static WINAPI void *tt_VirtualAllocExNuma(HANDLE p, void *a, SIZE_T n, DWORD typ
 {
     (void)node;
     typedef void *(WINAPI *vae_t)(HANDLE, void *, SIZE_T, DWORD, DWORD);
-    static vae_t vae = (vae_t)tt_builtin_lookup("kernel32", "VirtualAllocEx");
+    static void *vae_slot_; vae_t const vae = (vae_t)tt_cached_builtin(&vae_slot_, "kernel32", "VirtualAllocEx");
     return vae(p, a, n, type, prot);
 }
 
@@ -1138,7 +1138,7 @@ static int memory_state(void)
 static WINAPI HANDLE tt_CreateMemoryResourceNotification(int type)
 {
     typedef HANDLE (WINAPI *ce_t)(void *, BOOL, BOOL, const WCHAR *);
-    static ce_t ce = (ce_t)tt_builtin_lookup("kernel32", "CreateEventW");
+    static void *ce_slot_; ce_t const ce = (ce_t)tt_cached_builtin(&ce_slot_, "kernel32", "CreateEventW");
     if (type != 0 && type != 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     return ce(NULL, TRUE, memory_state() == type, NULL);
 }
@@ -1146,7 +1146,7 @@ static WINAPI BOOL tt_QueryMemoryResourceNotification(HANDLE h, BOOL *state)
 {
     if (!h || !state) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
-    static wfso_t w = (wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject");
+    static void *w_slot_; wfso_t const w = (wfso_t)tt_cached_builtin(&w_slot_, "kernel32", "WaitForSingleObject");
     *state = w(h, 0) == 0;
     return TRUE;
 }
@@ -1405,7 +1405,7 @@ static WINAPI BOOL tt_K32QueryWorkingSetEx(HANDLE p, void *buf, DWORD size)
          * protection was always PAGE_READWRITE, in the wrong bits (9). A page that is not resident: all zero. */
         struct { void *b, *ab; DWORD ap; TT_PAD64(p0) SIZE_T size; DWORD state, prot, type; TT_PAD64(p1) } mbi;
         typedef SIZE_T (WINAPI *vq_t)(const void *, void *, SIZE_T);
-        static vq_t vq = (vq_t)tt_builtin_lookup("kernel32", "VirtualQuery");
+        static void *vq_slot_; vq_t const vq = (vq_t)tt_cached_builtin(&vq_slot_, "kernel32", "VirtualQuery");
         bool resident = mincore(page, 4096, &vec) == 0 && (vec & 1);
         if (resident && vq(page, &mbi, sizeof mbi) && mbi.state == 0x1000 /* MEM_COMMIT */ && !(mbi.prot & 0x101) /* no access, guard */)
             e[i].attrs = 1 | (1ull << 1) | ((ULONG_PTR)(mbi.prot & 0x7FF) << 4) | (mbi.type != 0x20000 /* MEM_PRIVATE */ ? 1ull << 15 : 0);
@@ -1418,10 +1418,10 @@ static WINAPI HANDLE tt_CreateRemoteThreadEx(HANDLE p, void *sa, SIZE_T stack, v
 {
     (void)attrs;
     typedef DWORD (WINAPI *gpid_t)(HANDLE);
-    static gpid_t gpid = (gpid_t)tt_builtin_lookup("kernel32", "GetProcessId");
+    static void *gpid_slot_; gpid_t const gpid = (gpid_t)tt_cached_builtin(&gpid_slot_, "kernel32", "GetProcessId");
     if (gpid(p) != (DWORD)getpid()) return (HANDLE)(ULONG_PTR)set_error_ret(ERROR_ACCESS_DENIED, 0);
     typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, void *, void *, DWORD, DWORD *);
-    static ct_t ct = (ct_t)tt_builtin_lookup("kernel32", "CreateThread");
+    static void *ct_slot_; ct_t const ct = (ct_t)tt_cached_builtin(&ct_slot_, "kernel32", "CreateThread");
     return ct(sa, stack, start, param, flags, tid);
 }
 static WINAPI HANDLE tt_CreateRemoteThread(HANDLE p, void *sa, SIZE_T stack, void *start, void *param, DWORD flags, DWORD *tid)
@@ -1489,13 +1489,13 @@ static WINAPI LONG tt_AppPolicyGetWindowingModel(HANDLE tok, int *p) { (void)tok
 static WINAPI LONG tt_RoInitialize(int type)
 {
     typedef LONG (WINAPI *coinit_t)(void *, DWORD);
-    static coinit_t ci = (coinit_t)tt_builtin_lookup("ole32", "CoInitializeEx");
+    static void *ci_slot_; coinit_t const ci = (coinit_t)tt_cached_builtin(&ci_slot_, "ole32", "CoInitializeEx");
     return ci ? ci(NULL, type == 1 ? 0 /* COINIT_MULTITHREADED */ : 2 /* COINIT_APARTMENTTHREADED */) : 0;
 }
 static WINAPI void tt_RoUninitialize(void)
 {
     typedef void (WINAPI *couninit_t)(void);
-    static couninit_t cu = (couninit_t)tt_builtin_lookup("ole32", "CoUninitialize");
+    static void *cu_slot_; couninit_t const cu = (couninit_t)tt_cached_builtin(&cu_slot_, "ole32", "CoUninitialize");
     if (cu) cu();
 }
 
@@ -1581,8 +1581,8 @@ static WINAPI BOOL tt_CreateEnvironmentBlock(void **env, HANDLE token, BOOL inhe
     if (!env) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     typedef WCHAR *(WINAPI *ges_t)(void);
     typedef BOOL (WINAPI *fes_t)(WCHAR *);
-    static ges_t ges = (ges_t)tt_builtin_lookup("kernel32", "GetEnvironmentStringsW");
-    static fes_t fes = (fes_t)tt_builtin_lookup("kernel32", "FreeEnvironmentStringsW");
+    static void *ges_slot_; ges_t const ges = (ges_t)tt_cached_builtin(&ges_slot_, "kernel32", "GetEnvironmentStringsW");
+    static void *fes_slot_; fes_t const fes = (fes_t)tt_cached_builtin(&fes_slot_, "kernel32", "FreeEnvironmentStringsW");
     WCHAR *s = ges(), *p = s;
     while (*p) p += tt_wcslen(p) + 1;
     size_t n = (size_t)(p - s + 1) * 2;
@@ -1601,7 +1601,7 @@ static WINAPI BOOL tt_ExpandEnvironmentStringsForUserW(HANDLE token, const WCHAR
     (void)token;
     if (!src || !dst) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     typedef DWORD (WINAPI *exp_t)(const WCHAR *, WCHAR *, DWORD);
-    static exp_t ex = (exp_t)tt_builtin_lookup("kernel32", "ExpandEnvironmentStringsW");
+    static void *ex_slot_; exp_t const ex = (exp_t)tt_cached_builtin(&ex_slot_, "kernel32", "ExpandEnvironmentStringsW");
     DWORD need = ex(src, NULL, 0);
     if (!need) return FALSE;
     if (need > size) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
@@ -1612,7 +1612,7 @@ static WINAPI BOOL tt_ExpandEnvironmentStringsForUserA(HANDLE token, const char 
     (void)token;
     if (!src || !dst) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     typedef DWORD (WINAPI *exp_t)(const char *, char *, DWORD);
-    static exp_t ex = (exp_t)tt_builtin_lookup("kernel32", "ExpandEnvironmentStringsA");
+    static void *ex_slot_; exp_t const ex = (exp_t)tt_cached_builtin(&ex_slot_, "kernel32", "ExpandEnvironmentStringsA");
     DWORD need = ex(src, NULL, 0);   /* the A function counts one more than it needs */
     if (!need) return FALSE;
     if (need - 1 > size) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
@@ -1627,13 +1627,13 @@ static WINAPI HANDLE tt_EnterCriticalPolicySection(BOOL machine)
 {
     (void)machine;
     typedef HANDLE (WINAPI *ce_t)(void *, BOOL, BOOL, const WCHAR *);
-    static ce_t ce = (ce_t)tt_builtin_lookup("kernel32", "CreateEventW");
+    static void *ce_slot_; ce_t const ce = (ce_t)tt_cached_builtin(&ce_slot_, "kernel32", "CreateEventW");
     return ce(NULL, TRUE, TRUE, NULL);
 }
 static WINAPI BOOL tt_LeaveCriticalPolicySection(HANDLE h)
 {
     typedef BOOL (WINAPI *ch_t)(HANDLE);
-    static ch_t ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    static void *ch_slot_; ch_t const ch = (ch_t)tt_cached_builtin(&ch_slot_, "kernel32", "CloseHandle");
     return h ? ch(h) : set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
 }
 static WINAPI BOOL tt_GetUserProfileDirectoryW(HANDLE token, WCHAR *buf, DWORD *size)
@@ -1642,7 +1642,7 @@ static WINAPI BOOL tt_GetUserProfileDirectoryW(HANDLE token, WCHAR *buf, DWORD *
     if (!size) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     WCHAR tmp[MAX_PATH];
     typedef DWORD (WINAPI *gev_t)(const WCHAR *, WCHAR *, DWORD);
-    static gev_t gev = (gev_t)tt_builtin_lookup("kernel32", "GetEnvironmentVariableW");
+    static void *gev_slot_; gev_t const gev = (gev_t)tt_cached_builtin(&gev_slot_, "kernel32", "GetEnvironmentVariableW");
     static const WCHAR up[] = { 'U','S','E','R','P','R','O','F','I','L','E',0 };
     DWORD n = gev(up, tmp, MAX_PATH);
     if (!n || n >= MAX_PATH) return set_error_ret(ERROR_FILE_NOT_FOUND, FALSE);
@@ -1665,7 +1665,7 @@ static WINAPI LONG tt_DeriveAppContainerSidFromAppContainerName(const WCHAR *nam
     DWORD sub[8] = { 2 };
     memcpy(&sub[1], h, 28);
     typedef BOOL (WINAPI *aais_t)(const BYTE *, BYTE, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, void **);
-    static aais_t aais = (aais_t)tt_builtin_lookup("advapi32", "AllocateAndInitializeSid");
+    static void *aais_slot_; aais_t const aais = (aais_t)tt_cached_builtin(&aais_slot_, "advapi32", "AllocateAndInitializeSid");
     static const BYTE app_package_authority[6] = { 0, 0, 0, 0, 0, 15 };
     return aais(app_package_authority, 8, sub[0], sub[1], sub[2], sub[3], sub[4], sub[5], sub[6], sub[7], sid) ? 0 : (LONG)0x8007000E;
 }
@@ -1768,17 +1768,17 @@ typedef BOOL (WINAPI *gbt_getsize_fn)(HANDLE, int64_t *);
 typedef BOOL (WINAPI *gbt_close_fn)(HANDLE);
 static bool gbt_read(HANDLE h, uint64_t off, void *buf, DWORD n)
 {
-    static gbt_readfile_fn rf = (gbt_readfile_fn)tt_builtin_lookup("kernel32", "ReadFile");
-    static gbt_setfp_fn sfp = (gbt_setfp_fn)tt_builtin_lookup("kernel32", "SetFilePointerEx");
+    static void *rf_slot_; gbt_readfile_fn const rf = (gbt_readfile_fn)tt_cached_builtin(&rf_slot_, "kernel32", "ReadFile");
+    static void *sfp_slot_; gbt_setfp_fn const sfp = (gbt_setfp_fn)tt_cached_builtin(&sfp_slot_, "kernel32", "SetFilePointerEx");
     int64_t np; DWORD got = 0;
     return sfp(h, (int64_t)off, &np, 0) && rf(h, buf, n, &got, nullptr) && got == n;
 }
 static WINAPI BOOL tt_GetBinaryTypeW(const WCHAR *name, DWORD *type)
 {
     if (!name || !type) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return FALSE; }
-    static gbt_createfile_fn cf = (gbt_createfile_fn)tt_builtin_lookup("kernel32", "CreateFileW");
-    static gbt_getsize_fn gs = (gbt_getsize_fn)tt_builtin_lookup("kernel32", "GetFileSizeEx");
-    static gbt_close_fn cl = (gbt_close_fn)tt_builtin_lookup("kernel32", "CloseHandle");
+    static void *cf_slot_; gbt_createfile_fn const cf = (gbt_createfile_fn)tt_cached_builtin(&cf_slot_, "kernel32", "CreateFileW");
+    static void *gs_slot_; gbt_getsize_fn const gs = (gbt_getsize_fn)tt_cached_builtin(&gs_slot_, "kernel32", "GetFileSizeEx");
+    static void *cl_slot_; gbt_close_fn const cl = (gbt_close_fn)tt_cached_builtin(&cl_slot_, "kernel32", "CloseHandle");
     HANDLE h = cf(name, 0x80000000 /* GENERIC_READ */, 1 | 2 | 4 /* share all */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
     if (h == (HANDLE)(intptr_t)-1) return FALSE;   /* CreateFile's error */
     int64_t size = 0;

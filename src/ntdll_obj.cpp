@@ -42,7 +42,7 @@ struct OA { ULONG Length; HANDLE RootDirectory; UNICODE_STRING *ObjectName; ULON
 struct SA { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; };
 
 template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
-#define API(var, dll, name, ...) typedef __VA_ARGS__; static name##_t var = api<name##_t>(dll, #name)
+#define API(var, dll, name, ...) typedef __VA_ARGS__; static void *var##_slot_; name##_t var = (name##_t)tt_cached_builtin(&var##_slot_, dll, #name)
 
 bool ieq_prefix(const WCHAR *s, size_t n, const char *p, size_t *used)
 {

@@ -55,7 +55,7 @@ static std::u16string u8to16(const char *s) { std::u16string r; for (; *s; s++) 
 static WCHAR locale_sep(DWORD type, WCHAR dflt)
 {
     typedef int (WINAPI *gli_t)(DWORD, DWORD, WCHAR *, int);
-    static gli_t gli = (gli_t)tt_builtin_lookup("kernel32", "GetLocaleInfoW");
+    static void *gli_slot_; gli_t const gli = (gli_t)tt_cached_builtin(&gli_slot_, "kernel32", "GetLocaleInfoW");
     WCHAR b[8] = {};
     return gli && gli(0x400 /* LOCALE_USER_DEFAULT */, type, b, 8) > 1 ? b[0] : dflt;
 }
@@ -136,7 +136,7 @@ typedef int (WINAPI *vsnw_t)(WCHAR *, size_t, const WCHAR *, uint64_t *);   /* a
 typedef int (WINAPI *vsna_t)(char *, size_t, const char *, uint64_t *);
 static WINAPI int tt_wvnsprintfW(WCHAR *buf, int cap, const WCHAR *fmt, uint64_t *ap)
 {
-    static vsnw_t f = (vsnw_t)tt_builtin_lookup("msvcrt", "_vsnwprintf");
+    static void *f_slot_; vsnw_t const f = (vsnw_t)tt_cached_builtin(&f_slot_, "msvcrt", "_vsnwprintf");
     if (!buf || cap <= 0) return -1;
     int r = f(buf, (size_t)cap, fmt, ap);
     if (r < 0 || r >= cap) { buf[cap - 1] = 0; return -1; }
@@ -144,7 +144,7 @@ static WINAPI int tt_wvnsprintfW(WCHAR *buf, int cap, const WCHAR *fmt, uint64_t
 }
 static WINAPI int tt_wvnsprintfA(char *buf, int cap, const char *fmt, uint64_t *ap)
 {
-    static vsna_t f = (vsna_t)tt_builtin_lookup("msvcrt", "_vsnprintf");
+    static void *f_slot_; vsna_t const f = (vsna_t)tt_cached_builtin(&f_slot_, "msvcrt", "_vsnprintf");
     if (!buf || cap <= 0) return -1;
     int r = f(buf, (size_t)cap, fmt, ap);
     if (r < 0 || r >= cap) { buf[cap - 1] = 0; return -1; }

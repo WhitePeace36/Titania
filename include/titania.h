@@ -546,6 +546,15 @@ void tt_process_attach_all(void);
 void tt_thread_attach_all(tt_thread *t, DWORD reason);
 void tt_tls_alloc_for_thread(tt_thread *t);
 void *tt_builtin_lookup(const char *dll, const char *func);
+/* a builtin export looked up once into *slot (constant-initialised, no guard). The slow path is an ms_abi
+ * function: an export whose body only calls through the pointer spills no xmm6-15 (a guarded static's
+ * __cxa_guard_acquire, or tt_builtin_lookup, is SysV and would make it do so on every call) */
+WINAPI void *tt_builtin_lookup_slot(void **slot, const char *dll, const char *func);
+static inline void *tt_cached_builtin(void **slot, const char *dll, const char *func)
+{
+    void *f = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    return __builtin_expect(f != nullptr, 1) ? f : tt_builtin_lookup_slot(slot, dll, func);
+}
 
 /* ---- threads / process ---- */
 extern uint8_t *tt_peb;

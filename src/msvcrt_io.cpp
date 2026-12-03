@@ -70,7 +70,7 @@ struct file_crit { FILEm f; cs_t crit; };   /* msvcrt's _FILEX */
 /* ------------------------------------------------------------------ kernel32, keeping errno */
 struct SA { DWORD n; void *sd; BOOL inherit; };
 template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
-#define K32(name, ret, args) using name##_t = ret (WINAPI *) args; name##_t name##_p() { static name##_t f; if (!f) f = k32<name##_t>(#name); return f; }
+#define K32(name, ret, args) using name##_t = ret (WINAPI *) args; name##_t name##_p() { static void *slot; return (name##_t)tt_cached_builtin(&slot, "kernel32", #name); }
 K32(ReadFile, BOOL, (HANDLE, void *, DWORD, DWORD *, void *))
 K32(WriteFile, BOOL, (HANDLE, const void *, DWORD, DWORD *, void *))
 K32(SetFilePointerEx, BOOL, (HANDLE, int64_t, int64_t *, DWORD))

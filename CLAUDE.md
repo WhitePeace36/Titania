@@ -36,7 +36,8 @@ before changing a subsystem, read its file in `docs/arch/` (below). `README.md` 
 - Function-local statics are thread-safe (guards: `src/cxa_guard.cpp`). Compute a cached value in its
   initialiser (`static const T v = make();`), never assign it later. No dynamically initialised static in
   signal handlers or what they call (`constinit`/constant data or init at startup), and none in an `ms_abi`
-  hot path that has no other SysV call (the guard's slow path costs the xmm6-15 spill there).
+  hot path that has no other SysV call (the guard's slow path costs the xmm6-15 spill there; a looked-up
+  builtin there: `tt_cached_builtin`).
 
 ## Exports and loader
 - `TT_EXPORTS("dll", tag, TT_X(fn), ...)`. Ordinal-only exports are named `"#N"`.

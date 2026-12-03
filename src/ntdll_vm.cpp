@@ -52,7 +52,7 @@ struct EXT_PARAM { uint64_t Type; union { uint64_t ULong64; void *Pointer; SIZE_
 struct ADDR_REQ { void *LowestStartingAddress, *HighestEndingAddress; SIZE_T Alignment; };
 
 template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
-#define API(var, dll, name, ...) typedef __VA_ARGS__; static name##_t var = api<name##_t>(dll, #name)
+#define API(var, dll, name, ...) typedef __VA_ARGS__; static void *var##_slot_; name##_t var = (name##_t)tt_cached_builtin(&var##_slot_, dll, #name)
 struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
 
 bool is_self(HANDLE process)
