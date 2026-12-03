@@ -1795,6 +1795,63 @@ static int test_temp_file_name(void)
     return sfails != fails0;
 }
 
+/* a directory symlink is a reparse point, as on Windows (DIRECTORY | REPARSE_POINT, tag IO_REPARSE_TAG_SYMLINK), so
+ * recursive deletes do not enter it (bug: it looked like a plain directory; rd /s emptied the target);
+ * RemoveDirectory removes the link only, DeleteFile refuses it. A file symlink stays its target's file. */
+static int test_dir_symlink(void)
+{
+    int fails = 0;
+#define LCHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+    CreateDirectoryA("sl_out", NULL); CreateDirectoryA("sl_tree", NULL);
+    HANDLE h = CreateFileA("sl_out\\keep.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); DWORD w;
+    WriteFile(h, "keep", 4, &w, NULL); CloseHandle(h);
+    LCHECK(CreateSymbolicLinkA("sl_tree\\lnk", "..\\sl_out", SYMBOLIC_LINK_FLAG_DIRECTORY));
+    LCHECK(CreateSymbolicLinkA("sl_tree\\f.lnk", "..\\sl_out\\keep.txt", 0));
+    DWORD a = GetFileAttributesA("sl_tree\\lnk");
+    LCHECK(a != INVALID_FILE_ATTRIBUTES && (a & 0x410) == 0x410);
+    WIN32_FILE_ATTRIBUTE_DATA ad;
+    LCHECK(GetFileAttributesExA("sl_tree\\lnk", GetFileExInfoStandard, &ad) && (ad.dwFileAttributes & 0x410) == 0x410);
+    LCHECK(GetFileAttributesExA("sl_tree\\f.lnk", GetFileExInfoStandard, &ad) && !(ad.dwFileAttributes & 0x410) && ad.nFileSizeLow == 4);
+    LCHECK((GetFileAttributesA("sl_tree\\lnk\\keep.txt") & 0x410) == 0);   /* through the link: the file */
+    WIN32_FIND_DATAA fd; int seen = 0;
+    HANDLE f = FindFirstFileA("sl_tree\\*", &fd);
+    LCHECK(f != INVALID_HANDLE_VALUE);
+    if (f != INVALID_HANDLE_VALUE) {
+        do {
+            if (!strcmp(fd.cFileName, "lnk")) { seen++; LCHECK((fd.dwFileAttributes & 0x410) == 0x410 && fd.dwReserved0 == 0xA000000C); }
+            if (!strcmp(fd.cFileName, "f.lnk")) { seen++; LCHECK(!(fd.dwFileAttributes & 0x410) && fd.nFileSizeLow == 4); }
+        } while (FindNextFileA(f, &fd));
+        FindClose(f);
+    }
+    LCHECK(seen == 2);
+    typedef struct { union { LONG Status; void *Pointer; }; ULONG_PTR Information; } IOSB;
+    typedef LONG (WINAPI *qdf_fn)(HANDLE, HANDLE, void *, void *, IOSB *, void *, ULONG, int, BOOLEAN, void *, BOOLEAN);
+    qdf_fn qdf = (qdf_fn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryDirectoryFile");
+    HANDLE d = CreateFileA("sl_tree", FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    seen = 0;
+    if (qdf && d != INVALID_HANDLE_VALUE) {
+        static ULONG buf[4096]; IOSB io;
+        if (qdf(d, NULL, NULL, NULL, &io, buf, sizeof buf, 37 /* FileIdBothDirectoryInformation */, FALSE, NULL, TRUE) == 0)
+            for (BYTE *p = (BYTE *)buf;;) {
+                ULONG next = *(ULONG *)p, len = *(ULONG *)(p + 60);
+                if (len == 6 && !memcmp(p + 104, L"lnk", 6)) { seen++; LCHECK((*(ULONG *)(p + 56) & 0x410) == 0x410 && *(ULONG *)(p + 64) == 0xA000000C); }
+                if (len == 10 && !memcmp(p + 104, L"f.lnk", 10)) { seen++; LCHECK(!(*(ULONG *)(p + 56) & 0x400) && *(LONGLONG *)(p + 40) == 4); }
+                if (!next) break;
+                p += next;
+            }
+        CloseHandle(d);
+    }
+    LCHECK(seen == 2);
+    LCHECK(!DeleteFileA("sl_tree\\lnk") && GetLastError() == ERROR_ACCESS_DENIED);
+    LCHECK(SetFileAttributesA("sl_out", FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY));
+    LCHECK(RemoveDirectoryA("sl_tree\\lnk"));   /* the link only, also when its target is read-only */
+    SetFileAttributesA("sl_out", FILE_ATTRIBUTE_DIRECTORY);
+    LCHECK(GetFileAttributesA("sl_tree\\lnk") == INVALID_FILE_ATTRIBUTES && GetFileAttributesA("sl_out\\keep.txt") != INVALID_FILE_ATTRIBUTES);
+    LCHECK(DeleteFileA("sl_tree\\f.lnk") && GetFileAttributesA("sl_out\\keep.txt") != INVALID_FILE_ATTRIBUTES);
+    DeleteFileA("sl_out\\keep.txt"); RemoveDirectoryA("sl_out"); RemoveDirectoryA("sl_tree");
+#undef LCHECK
+    return fails;
+}
 int main(int argc, char **argv) {
     if (argc > 1 && (!strncmp(argv[1], "share-", 6) || !strcmp(argv[1], "lock-try") || !strcmp(argv[1], "io-try") || !strcmp(argv[1], "lock-hold") || !strcmp(argv[1], "susp-io") || !strcmp(argv[1], "lock-spin"))) return share_child(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "tempname")) {   /* this test alone */
@@ -1903,6 +1960,7 @@ int main(int argc, char **argv) {
     test_running_image();
     rf |= test_drive_types();
     rf |= test_temp_file_name();
+    rf |= test_dir_symlink();
     rf |= sfails;
     printf("%s\n", strcmp(buf, "hello file\n") == 0 && n >= 1 && ok2 && !rf ? "FILES OK" : "FILES FAIL");
     return 0;

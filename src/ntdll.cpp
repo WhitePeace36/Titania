@@ -611,6 +611,8 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
         if (used + size > len) { if (!used) { io->Status = ST_BUFFER_OVERFLOW; return io->Status; } break; }
         std::string full = std::string(o->u.file.path) + "/" + name;
         struct stat st; if (lstat(full.c_str(), &st)) memset(&st, 0, sizeof st);
+        ULONG rp = 0;   /* a directory symlink: REPARSE_POINT, its tag in EaSize; other links: their target (file_path.cpp) */
+        if (S_ISLNK(st.st_mode)) { extern int tt_link_stat(const char *path, struct stat *st); int r = tt_link_stat(full.c_str(), &st); rp = r > 0 ? (ULONG)r : 0; }
         uint8_t *e = p + used;
         memset(e, 0, size);
         if (cls == 12) { *(ULONG *)(e + 4) = (ULONG)c.pos; *(ULONG *)(e + 8) = nbytes; memcpy(e + 12, wn.data(), nbytes); }
@@ -620,8 +622,9 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
             memcpy(e + 8, &bi, 32);
             *(int64_t *)(e + 40) = S_ISDIR(st.st_mode) ? 0 : st.st_size;
             *(int64_t *)(e + 48) = (int64_t)st.st_blocks * 512;
-            *(ULONG *)(e + 56) = bi.Attributes;
+            *(ULONG *)(e + 56) = bi.Attributes | rp;
             *(ULONG *)(e + 60) = nbytes;
+            if (rp && cls != 1) *(ULONG *)(e + 64) = 0xA000000C;   /* EaSize: IO_REPARSE_TAG_SYMLINK */
             ULONG name_off = fixed;
             if (cls == 37) *(int64_t *)(e + 96) = (int64_t)st.st_ino;    /* FileId after ShortName[12] */
             if (cls == 38) *(int64_t *)(e + 72) = (int64_t)st.st_ino;

@@ -376,8 +376,13 @@ DWORD tt_share_delete_path(const char *path, bool dir)
     struct stat st;
     extern DWORD tt_path_error(const char *unix_path, int e);
     if (!path || lstat(path, &st)) return path ? tt_path_error(path, errno) : ERROR_FILE_NOT_FOUND;
-    if (dir != S_ISDIR(st.st_mode)) return dir ? ERROR_DIRECTORY_ : ERROR_ACCESS_DENIED;
-    if (readonly_file(st, path)) return ERROR_ACCESS_DENIED;
+    bool is_dir = S_ISDIR(st.st_mode);
+    if (S_ISLNK(st.st_mode)) {   /* a directory symlink: RemoveDirectory removes the link (never the target's contents), DeleteFile refuses it, as Windows */
+        struct stat t;
+        is_dir = !stat(path, &t) && S_ISDIR(t.st_mode);
+    }
+    if (dir != is_dir) return dir ? ERROR_DIRECTORY_ : ERROR_ACCESS_DENIED;
+    if (!S_ISLNK(st.st_mode) && readonly_file(st, path)) return ERROR_ACCESS_DENIED;   /* a link has no read-only attribute of its own (its target's is the target's) */
     Locked l;
     entry *e = attach(st.st_dev, st.st_ino);
     DWORD err = 0;
