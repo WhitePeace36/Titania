@@ -8,6 +8,7 @@
  * converts strings into the spare half of the buffer, as Windows does.
  */
 #include "titania.h"
+#include "fingerprint.h"
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -112,17 +113,66 @@ node str(const char16_t *k, const std::string &v)
     n.value.assign(p, p + (tt_wcslen(w.c_str()) + 1) * 2);
     return n;
 }
+/* FileDescription of the system32 file a builtin stands in for (Windows 10 22H2's strings); others: the
+ * upper-case file name, as several Microsoft DLLs have (OLEAUT32.DLL) */
+std::string description(const std::string &lfile)
+{
+    static const char *const known[][2] = {
+        { "kernel32.dll", "Windows NT BASE API Client DLL" }, { "kernelbase.dll", "Windows NT BASE API Client DLL" },
+        { "ntdll.dll", "NT Layer DLL" }, { "user32.dll", "Multi-User Windows USER API Client DLL" },
+        { "gdi32.dll", "GDI Client DLL" }, { "advapi32.dll", "Advanced Windows 32 Base API" },
+        { "shell32.dll", "Windows Shell Common Dll" }, { "ole32.dll", "Microsoft OLE for Windows" },
+        { "combase.dll", "Microsoft COM for Windows" }, { "comctl32.dll", "User Experience Controls Library" },
+        { "comdlg32.dll", "Common Dialogs DLL" }, { "shlwapi.dll", "Shell Light-weight Utility Library" },
+        { "ws2_32.dll", "Windows Socket 2.0 32-Bit DLL" }, { "wininet.dll", "Internet Extensions for Win32" },
+        { "winhttp.dll", "Windows HTTP Services" }, { "winmm.dll", "MCI API DLL" },
+        { "version.dll", "Version Checking and File Installation Libraries" }, { "msvcrt.dll", "Windows NT CRT DLL" },
+        { "ucrtbase.dll", "Microsoft\u00AE C Runtime Library" }, { "d3d9.dll", "Direct3D 9 Runtime" },
+        { "d3d10.dll", "Direct3D 10 Runtime" }, { "d3d10_1.dll", "Direct3D 10.1 Runtime" },
+        { "d3d10core.dll", "Direct3D 10 Runtime" }, { "d3d11.dll", "Direct3D 11 Runtime" },
+        { "d3d12.dll", "Direct3D 12 Runtime" }, { "dxgi.dll", "DirectX Graphics Infrastructure" },
+        { "ddraw.dll", "Microsoft DirectDraw" }, { "dsound.dll", "DirectSound" },
+        { "dinput.dll", "Microsoft DirectInput" }, { "dinput8.dll", "Microsoft DirectInput" },
+        { "xinput1_3.dll", "Microsoft Common Controller API" }, { "xinput1_4.dll", "Microsoft Common Controller API" },
+        { "xinput9_1_0.dll", "XNA Common Controller" }, { "crypt32.dll", "Crypto API32" },
+        { "bcrypt.dll", "Windows Cryptographic Primitives Library" }, { "secur32.dll", "Security Support Provider Interface" },
+        { "setupapi.dll", "Windows Setup API" }, { "imm32.dll", "Multi-User Windows IMM32 API Client DLL" },
+        { "dbghelp.dll", "Windows Image Helper" }, { "psapi.dll", "Process Status Helper" },
+        { "iphlpapi.dll", "IP Helper API" }, { "uxtheme.dll", "Microsoft UxTheme Library" },
+        { "dwmapi.dll", "Microsoft Desktop Window Manager API" }, { "mmdevapi.dll", "MMDevice API" },
+        { "xaudio2_9.dll", "XAudio2 Game Audio API" }, { "opengl32.dll", "OpenGL Client DLL" },
+        { "wintrust.dll", "Microsoft Trust Verification APIs" }, { "rpcrt4.dll", "Remote Procedure Call Runtime" },
+        { "userenv.dll", "Userenv" }, { "powrprof.dll", "Power Profile Helper DLL" }, { "hid.dll", "Hid User Library" },
+        { "msi.dll", "Windows Installer" }, { "quartz.dll", "DirectShow Runtime." },
+        { "mfplat.dll", "Media Foundation Platform DLL" }, { "dnsapi.dll", "DNS Client API DLL" },
+        { "netapi32.dll", "Net Win32 API DLL" }, { "gdiplus.dll", "Microsoft GDI+" },
+        { "urlmon.dll", "OLE32 Extensions for Win32" }, { "oleaut32.dll", "OLEAUT32.DLL" },
+    };
+    for (auto &k : known) if (lfile == k[0]) return k[1];
+    std::string u;
+    for (char c : lfile) u += (char)toupper((unsigned char)c);
+    return u;
+}
+
+/* the block a system32 file of the Windows build Titania reports has (bug: CompanyName/ProductName "Titania",
+ * FileVersion "... (Titania)", FileDescription "Titania builtin ..." told a program what it runs on) */
 std::vector<uint8_t> synth(const std::string &file)
 {
-    const uint32_t ms = (10u << 16) | 0, ls = (19041u << 16) | 3636;
+    const uint32_t ms = (TT_WIN_MAJOR << 16) | TT_WIN_MINOR, ls = (19041u << 16) | TT_WIN_UBR;   /* 22H2's files are 10.0.19041.UBR */
+    std::string lfile;
+    for (char c : file) lfile += (char)tolower((unsigned char)c);
+    bool exe = lfile.size() > 4 && lfile.compare(lfile.size() - 4, 4, ".exe") == 0;
     node root; root.key = u"VS_VERSION_INFO"; root.text = false;
-    uint32_t fixed[13] = { 0xFEEF04BD, 0x10000, ms, ls, ms, ls, 0x3F, 0, 0x40004 /* VOS_NT_WINDOWS32 */, 2 /* VFT_DLL */, 0, 0, 0 };
+    uint32_t fixed[13] = { 0xFEEF04BD, 0x10000, ms, ls, ms, ls, 0x3F, 0, 0x40004 /* VOS_NT_WINDOWS32 */,
+                           exe ? 1u /* VFT_APP */ : 2u /* VFT_DLL */, 0, 0, 0 };
     root.value.assign((uint8_t *)fixed, (uint8_t *)fixed + sizeof fixed);
     node sfi; sfi.key = u"StringFileInfo"; sfi.text = true;
     node table; table.key = u"040904B0"; table.text = true;
-    table.children = { str(u"CompanyName", "Titania"), str(u"FileDescription", "Titania builtin " + file),
-                       str(u"FileVersion", "10.0.19041.3636 (Titania)"), str(u"InternalName", file), str(u"OriginalFilename", file),
-                       str(u"ProductName", "Titania"), str(u"ProductVersion", "10.0.19041.3636") };
+    const std::string ver = "10.0.19041." TT_FP_STR(TT_WIN_UBR);
+    table.children = { str(u"CompanyName", "Microsoft Corporation"), str(u"FileDescription", description(lfile)),
+                       str(u"FileVersion", ver + " (WinBuild.160101.0800)"), str(u"InternalName", lfile),
+                       str(u"LegalCopyright", "\u00A9 Microsoft Corporation. All rights reserved."), str(u"OriginalFilename", lfile),
+                       str(u"ProductName", "Microsoft\u00AE Windows\u00AE Operating System"), str(u"ProductVersion", ver) };
     sfi.children = { table };
     node vfi; vfi.key = u"VarFileInfo"; vfi.text = true;
     node tr; tr.key = u"Translation"; tr.text = false;

@@ -512,6 +512,39 @@ int main(void)
     vb = malloc(vs);
     CHECK(GetFileVersionInfoW(L"kernel32.dll", 0, vs, vb) && VerQueryValueW(vb, L"\\", (void **)&ffi, &fl) && HIWORD(ffi->dwFileVersionMS) == 10);
     free(vb);
+    /* a builtin's block is a system32 file's: Microsoft's strings, the reported build's file version, no "Titania"
+     * anywhere (bug: CompanyName/ProductName "Titania", FileVersion "10.0.19041.3636 (Titania)") */
+    {
+        static const struct { const WCHAR *file, *desc; } sys[] = {
+            { L"kernel32.dll", L"Windows NT BASE API Client DLL" }, { L"user32.dll", L"Multi-User Windows USER API Client DLL" },
+            { L"gdi32.dll", L"GDI Client DLL" }, { L"ntdll.dll", L"NT Layer DLL" } };
+        OSVERSIONINFOW ov = { sizeof ov };
+        GetVersionExW(&ov);
+        for (int i = 0; i < 4; i++) {
+            vs = GetFileVersionInfoSizeW(sys[i].file, &vh);
+            CHECK(vs > 0);
+            vb = calloc(1, vs);
+            CHECK(GetFileVersionInfoW(sys[i].file, 0, vs, vb) && VerQueryValueW(vb, L"\\", (void **)&ffi, &fl));
+            CHECK(ffi->dwFileVersionMS == MAKELONG(ov.dwMinorVersion, ov.dwMajorVersion) && HIWORD(ffi->dwFileVersionLS) == 19041 &&
+                  ffi->dwProductVersionMS == ffi->dwFileVersionMS && ffi->dwProductVersionLS == ffi->dwFileVersionLS && ffi->dwFileType == VFT_DLL);
+            WCHAR want[64]; swprintf(want, 64, L"10.0.19041.%u", LOWORD(ffi->dwFileVersionLS));
+            WCHAR *v = NULL;
+            CHECK(VerQueryValueW(vb, L"\\StringFileInfo\\040904B0\\CompanyName", (void **)&v, &pl) && !wcscmp(v, L"Microsoft Corporation"));
+            CHECK(VerQueryValueW(vb, L"\\StringFileInfo\\040904B0\\ProductName", (void **)&v, &pl) &&
+                  !wcscmp(v, L"Microsoft\x00AE Windows\x00AE Operating System"));
+            CHECK(VerQueryValueW(vb, L"\\StringFileInfo\\040904B0\\FileDescription", (void **)&v, &pl) && !wcscmp(v, sys[i].desc));
+            CHECK(VerQueryValueW(vb, L"\\StringFileInfo\\040904B0\\ProductVersion", (void **)&v, &pl) && !wcscmp(v, want));
+            CHECK(VerQueryValueW(vb, L"\\StringFileInfo\\040904B0\\FileVersion", (void **)&v, &pl) && !wcsncmp(v, want, wcslen(want)) &&
+                  !wcsstr(v, L"Titania"));
+            CHECK(VerQueryValueW(vb, L"\\StringFileInfo\\040904B0\\OriginalFilename", (void **)&v, &pl) && !_wcsicmp(v, sys[i].file));
+            CHECK(VerQueryValueW(vb, L"\\StringFileInfo\\040904B0\\LegalCopyright", (void **)&v, &pl) && wcsstr(v, L"Microsoft Corporation"));
+            const char *raw = vb;   /* no "Titania" in the block, in any key */
+            int bad = 0;
+            for (DWORD j = 0; j + 14 <= vs; j += 2) if (!memcmp(raw + j, L"Titania", 14)) bad = 1;
+            CHECK(!bad);
+            free(vb);
+        }
+    }
     CHECK(!GetFileVersionInfoSizeW(L"C:\\no\\such\\file.dll", &vh));
 
     DestroyWindow(w);
