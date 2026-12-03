@@ -13,7 +13,8 @@
  *    Marshal data always carries a reference, also a proxy's data going back to the object's process.
  *    A client that dies loses its references (the listener watches it with a pidfd).
  *  - Apartments: objects exported from a single-threaded apartment are called on its thread: the call is
- *    queued, the apartment's message-only window ("OleMainThreadWndClass") gets a message, and a thread
+ *    queued, the apartment's message-only window ("OleMainThreadWndClass") gets a message per call (which
+ *    runs that call, in order with the thread's other posted messages), and a thread
  *    of that apartment that waits for its own outgoing call runs incoming ones meanwhile (callbacks,
  *    reentrancy). Multithreaded-apartment objects run on the dispatcher thread.
  *  - Activation: CoRegisterClassObject(CLSCTX_LOCAL_SERVER) publishes the class as com/class-{CLSID}
@@ -39,6 +40,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <deque>
 #include <vector>
 
 using namespace orpc;
@@ -199,10 +201,11 @@ bool read_msg(Conn &c, Hdr *h, Rd *r)
 
 /* ------------------------------------------------------------------ apartments (STA call queues) */
 
-struct Job { void (*fn)(void *); void *arg; bool done, started, async; };   /* async: nobody waits, drain frees it */
-struct Apt { long id; HWND hwnd; int efd; pthread_mutex_t lock; pthread_cond_t cond; std::vector<Job *> q; bool dead; int users;
+struct Job { void (*fn)(void *); void *arg; bool done, started, async; WPARAM seq; };   /* async: nobody waits, drain frees it */
+struct Apt { long id; HWND hwnd; int efd; pthread_mutex_t lock; pthread_cond_t cond; std::deque<Job *> q; bool dead; int users;
              int waits;            /* rpc() waits of the apartment's thread polling efd (nested calls) */
-             bool free_pending; };  /* ended inside such a wait: the outermost one frees it */
+             bool free_pending;     /* ended inside such a wait: the outermost one frees it */
+             WPARAM seq; };         /* the last queued job's number (its WM_ORPC's wParam) */
 pthread_mutex_t apts_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<Apt *> apts;
 __thread Apt *my_apt;
@@ -212,13 +215,17 @@ __thread bool tt_com_call_impersonating;   /* CoImpersonateClient in that call (
 namespace {
 constexpr UINT WM_ORPC = 0x0400 + 0x2C7;   /* WM_USER + n on the apartment window */
 
-void drain(Apt *a)
+/* runs the queued jobs: all of them (an rpc() wait: Windows' modal loop) or, for a WM_ORPC, those queued
+ * up to and including its own. Each call is a posted message as on Windows, in order with the thread's
+ * other posted messages (bug: a WM_ORPC ran every job queued meanwhile, so a call that came after a message
+ * the callee had posted ran before that message) */
+void drain(Apt *a, bool all, WPARAM upto = 0)
 {
-    uint64_t v; (void)!read(a->efd, &v, sizeof v);
+    if (all) { uint64_t v; (void)!read(a->efd, &v, sizeof v); }
     for (;;) {
         pthread_mutex_lock(&a->lock);
-        if (a->q.empty()) { pthread_mutex_unlock(&a->lock); return; }
-        Job *j = a->q.front(); a->q.erase(a->q.begin());
+        if (a->q.empty() || (!all && (LONG_PTR)(a->q.front()->seq - upto) > 0)) { pthread_mutex_unlock(&a->lock); return; }
+        Job *j = a->q.front(); a->q.pop_front();
         j->started = true;
         pthread_mutex_unlock(&a->lock);
         j->fn(j->arg);
@@ -231,7 +238,7 @@ void drain(Apt *a)
 }
 LRESULT WINAPI apt_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
-    if (msg == WM_ORPC) { if (my_apt) drain(my_apt); return 0; }
+    if (msg == WM_ORPC) { if (my_apt) drain(my_apt, false, wp); return 0; }
     return fn<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "DefWindowProcW")(h, msg, wp, lp);
 }
 /* the calling thread's STA record (made when the apartment first exports an object) */
@@ -240,7 +247,7 @@ Apt *sta_here(void)
     if (my_apt) return my_apt;
     long id = tt_com_apartment();
     if (id <= 0) return nullptr;
-    Apt *a = new Apt{ id, nullptr, eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, {}, false, 0, 0, false };
+    Apt *a = new Apt{ id, nullptr, eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, {}, false, 0, 0, false, 0 };
     static const WCHAR cls[] = { 'O','l','e','M','a','i','n','T','h','r','e','a','d','W','n','d','C','l','a','s','s',0 };
     static const WCHAR name[] = { 'O','l','e','M','a','i','n','T','h','r','e','a','d','W','n','d','N','a','m','e',0 };
     struct WNDCLASSW_ { UINT style; void *proc; int cbc, cbw; HINSTANCE inst; HICON icon; HCURSOR cur; HBRUSH bg; const WCHAR *menu, *name; } wc = {};
@@ -283,12 +290,13 @@ bool run_async(long apt, void (*f)(void *), void *arg)
     if (!a) return false;
     post_t post = __atomic_load_n(&post_message, __ATOMIC_ACQUIRE);
     if (!post) { post = fn<post_t>("user32", "PostMessageW"); __atomic_store_n(&post_message, post, __ATOMIC_RELEASE); }
-    Job *j = new Job{ f, arg, false, false, true };
+    Job *j = new Job{ f, arg, false, false, true, 0 };
     pthread_mutex_lock(&a->lock);
     bool dead = a->dead;
-    if (!dead) a->q.push_back(j);
+    if (!dead) { j->seq = ++a->seq; a->q.push_back(j); }
+    WPARAM seq = j->seq;
     pthread_mutex_unlock(&a->lock);
-    if (!dead) { uint64_t one = 1; (void)!write(a->efd, &one, sizeof one); post(a->hwnd, WM_ORPC, 0, 0); }
+    if (!dead) { uint64_t one = 1; (void)!write(a->efd, &one, sizeof one); post(a->hwnd, WM_ORPC, seq, 0); }
     else delete j;
     pthread_mutex_lock(&a->lock);
     if (!__atomic_sub_fetch(&a->users, 1, __ATOMIC_ACQ_REL) && a->dead) pthread_cond_broadcast(&a->cond);
@@ -308,14 +316,15 @@ HRESULT run_in(long apt, void (*f)(void *), void *arg)
     if (!a) return RPC_E_DISCONNECTED_;
     post_t post = __atomic_load_n(&post_message, __ATOMIC_ACQUIRE);
     if (!post) { post = fn<post_t>("user32", "PostMessageW"); __atomic_store_n(&post_message, post, __ATOMIC_RELEASE); }
-    Job j{ f, arg, false, false, false };
+    Job j{ f, arg, false, false, false, 0 };
     pthread_mutex_lock(&a->lock);
     bool dead = a->dead;
-    if (!dead) a->q.push_back(&j);
+    if (!dead) { j.seq = ++a->seq; a->q.push_back(&j); }
+    WPARAM seq = j.seq;
     pthread_mutex_unlock(&a->lock);
     if (!dead) {
         uint64_t one = 1; (void)!write(a->efd, &one, sizeof one);
-        post(a->hwnd, WM_ORPC, 0, 0);
+        post(a->hwnd, WM_ORPC, seq, 0);
     }
     pthread_mutex_lock(&a->lock);
     /* a job that started runs to its end even when it ends the apartment (CoUninitialize inside the call):
@@ -617,7 +626,7 @@ HRESULT rpc(DWORD pid, Wr &w, uint32_t type, uint64_t oid, const GUID &iid, uint
             bool live = !a->free_pending;
             pollfd pf[2] = { { c->c.fd, POLLIN, 0 }, { live ? a->efd : -1, POLLIN, 0 } };
             if (poll(pf, 2, -1) < 0) { if (errno == EINTR) continue; break; }
-            if (live && pf[1].revents) { drain(a); pump_sent(); }
+            if (live && pf[1].revents) { drain(a, true); pump_sent(); }
             if (pf[0].revents) break;
         }
         if (me && !a->free_pending) __atomic_store_n(&me->msg_wake_fd1, 0, __ATOMIC_SEQ_CST);

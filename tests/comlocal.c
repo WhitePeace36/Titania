@@ -602,6 +602,14 @@ int main(int argc, char **argv)
         BYTE buf[8] = { 0 };
         CHECK_HR(ITestCustom_Fill(c, 8, buf), S_OK); CHECK(buf[0] == 0 && buf[1] == 3 && buf[7] == 21);
         CHECK_HR(ITestCustom_Fill(c, 0, buf), S_FALSE);   /* success codes other than S_OK come through */
+        /* bug: an STA ran every call queued meanwhile for one posted call message, so a call that came after
+         * a message the previous call had posted ran before that message (Linger below: the queued Ping ran).
+         * Each call is a posted message on Windows, in order with the thread's other posted messages. */
+        LONG seen = -1, mark_bad = 0, first_mark = -1;
+        CHECK_HR(ITestCustom_Mark(c, 1, &first_mark), S_OK);
+        for (LONG k = 2; k <= 300; k++) if (ITestCustom_Mark(c, k, &seen) != S_OK || seen != k - 1) mark_bad++;
+        CHECK(mark_bad == 0);
+        if (mark_bad) printf("comlocal: %ld of 299 calls ran before the message the previous call posted\n", mark_bad);
         RECT rc = { 1, 2, 3, 4 }, ro = { 0 };
         CHECK_HR(ITestCustom_Rect(c, &rc, &ro), S_OK); CHECK(ro.left == 2 && ro.top == 4 && ro.right == 6 && ro.bottom == 8);
         LONG io = 21; LONGLONG h = 0;

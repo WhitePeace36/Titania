@@ -52,6 +52,8 @@ interface ITestCustom : IUnknown {
     /* the server's view of the call (CoGetCallContext): the caller's pid by ICallingProcessInfo, and a bit mask of
      * the IServerSecurity checks that held */
     HRESULT Caller([out] DWORD *pid, [out] DWORD *ok);
+    /* an STA server posts itself a thread message carrying n; seen: the last n its message loop handled */
+    HRESULT Mark([in] LONG n, [out] LONG *seen);
 }
 
 

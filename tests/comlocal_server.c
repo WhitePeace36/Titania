@@ -22,6 +22,8 @@ static void server_release(void)
 }
 
 #define WM_LINGER (WM_APP + 1)   /* ITestCustom::Linger: wParam ms, then CoUninitialize */
+#define WM_MARK (WM_APP + 2)     /* ITestCustom::Mark: wParam goes to marked */
+static volatile LONG marked;
 typedef struct { ITestAuto ITestAuto_iface; ITestCustom ITestCustom_iface; ITestTlb ITestTlb_iface; LONG ref; DWORD rot; } Obj;
 static Obj *from_auto(ITestAuto *i) { return CONTAINING_RECORD(i, Obj, ITestAuto_iface); }
 static Obj *from_custom(ITestCustom *i) { return CONTAINING_RECORD(i, Obj, ITestCustom_iface); }
@@ -136,6 +138,11 @@ static HRESULT WINAPI c_minus(ITestCustom *i, LONG n, BYTE *buf) { for (LONG k =
 static HRESULT WINAPI c_expr(ITestCustom *i, LONG n, BYTE *buf) { for (LONG k = 0; k < n + 2; k++) buf[k] = 1; return S_OK; }
 static HRESULT WINAPI c_sleep(ITestCustom *i, LONG ms) { Sleep((DWORD)ms); return S_OK; }
 static HRESULT WINAPI c_linger(ITestCustom *i, LONG ms) { return PostThreadMessageW(main_tid, WM_LINGER, (WPARAM)ms, 0) ? S_OK : E_FAIL; }
+static HRESULT WINAPI c_mark(ITestCustom *i, LONG n, LONG *seen)
+{
+    *seen = marked;
+    return PostThreadMessageW(main_tid, WM_MARK, (WPARAM)n, 0) ? S_OK : E_FAIL;
+}
 static HRESULT WINAPI c_getarr(ITestCustom *i, LONG *pc, LONG **pp)
 {
     *pc = 4;
@@ -193,7 +200,7 @@ static HRESULT WINAPI c_caller(ITestCustom *i, DWORD *pid, DWORD *ok)
     return S_OK;
 }
 static ITestCustomVtbl custom_vtbl = { c_qi, c_addref, c_release, c_sum, c_name, c_fill, c_rect, c_ping, c_getobj, c_twice, c_rot,
-                                       c_deref, c_half, c_dbl, c_plus, c_minus, c_expr, c_sleep, c_linger, c_getarr, c_putarr, c_names, c_caller };
+                                       c_deref, c_half, c_dbl, c_plus, c_minus, c_expr, c_sleep, c_linger, c_getarr, c_putarr, c_names, c_caller, c_mark };
 
 static HRESULT WINAPI t_qi(ITestTlb *i, REFIID iid, void **out) { return obj_qi(from_tlb(i), iid, out); }
 static ULONG WINAPI t_addref(ITestTlb *i) { return InterlockedIncrement(&from_tlb(i)->ref); }
@@ -255,6 +262,7 @@ int main(int argc, char **argv)
     if (FAILED(CoRegisterClassObject(&CLSID_TestSingle, (IUnknown *)&factory_single, CLSCTX_LOCAL_SERVER, REGCLS_SINGLEUSE | REGCLS_SUSPENDED, &c2))) return 5;
     if (FAILED(CoResumeClassObjects())) return 6;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (msg.message == WM_MARK && !msg.hwnd) { marked = (LONG)msg.wParam; continue; }
         if (msg.message == WM_LINGER && !msg.hwnd) {   /* a call queued meanwhile must fail, not run on a freed stub */
             Sleep((DWORD)msg.wParam);
             CoUninitialize();
