@@ -791,16 +791,30 @@ static void wow64_environment(void)
     tt_env_set("PROCESSOR_ARCHITEW6432", w32 ? "AMD64" : nullptr);
 }
 /* a process started by CreateProcess: the parent's environment block replaces the host's, and the
- * command line is exactly what the parent passed */
+ * command line is exactly what the parent passed. A service the SCM starts (its block names it: TITANIA_SERVICE,
+ * src/services.cpp) keeps the system environment instead, as services.exe gives it on Windows: the defaults
+ * here, then HKLM's variables (tt_registry_environment), none of the caller's (review 162 M4) */
+static bool spawn_service = false;
 static void spawn_environment(void)
 {
     const BYTE *base = (const BYTE *)tt_spawn_info;
-    pthread_mutex_lock(&tt_env_lock);
-    for (int i = 0; i < tt_env_n; i++) free(tt_env[i]);
-    tt_env_n = 0;
-    if (tt_env) tt_env[0] = NULL;
-    pthread_mutex_unlock(&tt_env_lock);
     const WCHAR *e = (const WCHAR *)(base + tt_spawn_info->env_off), *end = e + tt_spawn_info->env_chars;
+    static const char16_t svc[] = u"TITANIA_SERVICE=";
+    for (const WCHAR *p = e; p < end && *p; p += tt_wcslen(p) + 1)
+        if (end - p > 16 && !memcmp(p, svc, sizeof svc - 2)) {
+            char *v = tt_w2u(p + 16, -1);
+            tt_env_set("TITANIA_SERVICE", v);
+            free(v);
+            spawn_service = true;
+        }
+    if (spawn_service) e = end;
+    else {
+        pthread_mutex_lock(&tt_env_lock);
+        for (int i = 0; i < tt_env_n; i++) free(tt_env[i]);
+        tt_env_n = 0;
+        if (tt_env) tt_env[0] = NULL;
+        pthread_mutex_unlock(&tt_env_lock);
+    }
     while (e < end && *e) {
         size_t n = tt_wcslen(e);
         char *kv = tt_w2u(e, (int)n), *eq = strchr(kv + 1, '=');   /* "=C:=C:\x" entries start with '=' */
@@ -1003,9 +1017,10 @@ bool tt_registry_environment(bool path_only)
         { (LONG)0x80000002, u"System\\CurrentControlSet\\Control\\Session Manager\\Environment" },
         { (LONG)0x80000001, u"Environment" },
     };
+    const int nkeys = tt_service_name ? 1 : 2;   /* a service: the system environment, no user's (review 162 M4) */
     std::string sys_path, user_path;
     std::vector<WCHAR> name(16384), data(4096);
-    for (int k = 0; k < 2; k++) {
+    for (int k = 0; k < nkeys; k++) {
         HANDLE h;
         if (open((HANDLE)keys[k].root, (const WCHAR *)keys[k].path, 0, 0x20019 /* KEY_READ */, &h)) continue;
         std::vector<std::pair<std::string, std::string>> expand_later;
@@ -3766,7 +3781,7 @@ static void *win_main_thread(void *p)
     /* about 2 ms in a small prefix, 4-6 ms with a 2 MB system.reg, nearly all of it the registry's load, which a
      * program that touches the registry pays anyway (review 77-78 F7: hello.exe +2.0 / +5.7 ms, a registry
      * user +0.5 / +0.4 ms) */
-    if (!tt_spawn_info) tt_registry_environment(false);   /* a child has its parent's block */
+    if (!tt_spawn_info || spawn_service) tt_registry_environment(false);   /* a child has its parent's block; a service the system's */
     tt_module *m = tt_load_exe(exe_path);
     if (!m) {   /* a missing DLL: STATUS_DLL_NOT_FOUND, as a parent's GetExitCodeProcess sees it on Windows (review 120 L2) */
         extern DWORD tt_exe_load_status;

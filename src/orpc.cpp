@@ -257,6 +257,7 @@ __thread Apt *my_apt;
 }
 __thread DWORD tt_com_call_client;   /* the client process of the incoming call this thread runs, 0 outside one */
 __thread bool tt_com_call_impersonating;   /* CoImpersonateClient in that call (src/misc.cpp) */
+extern __thread bool tt_scm_system;   /* services.cpp: the SCM acts for RPCSS (service_class_object) */
 namespace {
 constexpr UINT WM_ORPC = 0x0400 + 0x2C7;   /* WM_USER + n on the apartment window */
 
@@ -1575,7 +1576,9 @@ void orpc::publish_class(const GUID &clsid, bool on)
 }
 
 namespace {
-/* the class's AppID names a service that serves it (AppID\{appid} LocalService): its name */
+/* the class's AppID names a service that serves it (AppID\{appid} LocalService): its name. Both from HKLM only, as
+ * Windows reads LocalService registrations (review 162 M2: an unelevated program's HKCU class could name any
+ * installed service, which activation then starts as the SCM, without SERVICE_START) */
 bool local_service(const GUID &clsid, WCHAR *out, DWORD bytes)
 {
     typedef LONG (WINAPI *rgv_t)(void *, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
@@ -1583,17 +1586,17 @@ bool local_service(const GUID &clsid, WCHAR *out, DWORD bytes)
         WCHAR key[160], name[32];
         tt_utf8_to_utf16(k.c_str(), -1, key, 160);
         tt_utf8_to_utf16(v, -1, name, 32);
-        DWORD n = size;   /* HKCR: the merged view, per-user registrations first */
-        return !fn<rgv_t>("advapi32", "RegGetValueW")((void *)(intptr_t)(LONG)0x80000000, key, name, 2 /* RRF_RT_REG_SZ */, nullptr, buf, &n) && buf[0];
+        DWORD n = size;
+        return !fn<rgv_t>("advapi32", "RegGetValueW")((void *)(intptr_t)(LONG)0x80000002 /* HKLM */, key, name, 2 /* RRF_RT_REG_SZ */, nullptr, buf, &n) && buf[0];
     };
     char g[40]; guid_str(clsid, g);
     WCHAR appid[64];
-    if (!get(std::string("CLSID\\") + g, "AppID", appid, sizeof appid) || appid[0] != '{') return false;
+    if (!get(std::string("Software\\Classes\\CLSID\\") + g, "AppID", appid, sizeof appid) || appid[0] != '{') return false;
     char a8[64];
     size_t i = 0;
     for (; appid[i] && i < 63; i++) a8[i] = (char)appid[i];
     a8[i] = 0;
-    return get(std::string("AppID\\") + a8, "LocalService", out, bytes);
+    return get(std::string("Software\\Classes\\AppID\\") + a8, "LocalService", out, bytes);
 }
 /* a class served by a Windows service (LocalService): start the service through the SCM unless it runs,
  * then wait for it to publish the class (CoRegisterClassObject), as long as it does not stop; two minutes
@@ -1605,7 +1608,9 @@ HRESULT service_class_object(const GUID &clsid, const WCHAR *svc_name, const GUI
     typedef BOOL (WINAPI *close_t)(HANDLE);
     struct Status { DWORD type, state, accepted, exit, svc_exit, checkpoint, wait_hint; };
     HANDLE scm = fn<open_scm_t>("advapi32", "OpenSCManagerW")(nullptr, nullptr, 1 /* SC_MANAGER_CONNECT */);
+    tt_scm_system = true;
     HANDLE svc = scm ? fn<open_svc_t>("advapi32", "OpenServiceW")(scm, svc_name, 0x14 /* SERVICE_QUERY_STATUS | SERVICE_START */) : nullptr;
+    tt_scm_system = false;
     if (scm) fn<close_t>("advapi32", "CloseServiceHandle")(scm);
     if (!svc) {
         TT_TRACE("COM: the service of {%08x-...} is not installed\n", clsid.d1);

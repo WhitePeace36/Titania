@@ -11,7 +11,8 @@
  *    (control_addr: Titania processes of this user only), calling the
  *    HandlerEx on the dispatcher's thread as Windows does. SetServiceStatus writes
  *    <name>.state, which every process reads; a service whose process is gone is stopped.
- * Services run as the user (elevated, like everything else under Titania), not as LocalSystem.
+ * Services run as the user, elevated whoever started them (the service token), not as LocalSystem. Access to
+ * the SCM and to services follows their security descriptors (service_grant).
  */
 #include "titania.h"
 #include <dirent.h>
@@ -48,10 +49,10 @@
 
 enum { SVC_STOPPED = 1, SVC_START_PENDING, SVC_STOP_PENDING, SVC_RUNNING, SVC_CONTINUE_PENDING, SVC_PAUSE_PENDING, SVC_PAUSED };
 
-template <class F> static F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
 bool tt_hb_peer_ok(int sock);   /* hbroker.cpp */
 const char *tt_rt_dir(void);
 
+template <class F> static F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
 template <class F> static F adv(const char *n) { return (F)tt_builtin_lookup("advapi32", n); }
 
 uint64_t tt_proc_start(pid_t pid);   /* hbroker.cpp: /proc/<pid>/stat's start time, 0: gone */
@@ -100,6 +101,8 @@ std::string dir(void) { std::string d = std::string(tt_prefix) + "/services"; mk
 std::string conf_path(const std::string &n) { return dir() + "/" + lower(n) + ".conf"; }
 std::string state_path(const std::string &n) { return dir() + "/" + lower(n) + ".state"; }
 std::string args_path(const std::string &n) { return dir() + "/" + lower(n) + ".args"; }
+/* a standard service's stored descriptor (SetServiceObjectSecurity; it has no .conf), as the SCM's scm.sd */
+std::string sd_path(const std::string &n) { return dir() + "/" + lower(n) + ".sd"; }
 void write_atomic(const std::string &path, const std::string &data)
 {
     std::string tmp = path + ".tmp" + std::to_string(getpid());
@@ -274,7 +277,7 @@ void registry_delete(const std::string &name)
 }
 
 /* ---- handles ---- */
-struct svc_handle { std::string name; int builtin; };
+struct svc_handle { std::string name; int builtin; DWORD access; };   /* access: the rights granted at open (service_grant) */
 void destroy_svc(void *p) { delete (svc_handle *)p; }
 void destroy_none(void *p) { (void)p; }
 HANDLE new_handle(int kind, void *data, void (*destroy)(void *))
@@ -322,43 +325,174 @@ void fill_status(const status &s, DWORD *out)   /* SERVICE_STATUS */
 {
     out[0] = s.type; out[1] = s.state; out[2] = s.controls; out[3] = s.exit; out[4] = s.specific; out[5] = s.checkpoint; out[6] = s.wait;
 }
+
+/* ---- rights (review 162), as Windows: a service handle has the rights its open asked for, granted by the service's
+ * security descriptor (SetServiceObjectSecurity's, else Windows' default for a service: SYSTEM and Administrators
+ * everything; interactive users and services query, interrogate and user-defined controls); the SCM grants
+ * administrators everything, others connect, enumerate, query the lock status and read its security. Only an
+ * unelevated, restricted or low-IL token (tt_caller_rights; TITANIA_UAC=1) is ever refused by the defaults. COM's activation of a LocalService starts the
+ * service as RPCSS would (tt_scm_system). */
+constexpr char DEFAULT_SVC_SD[] = "O:SYG:SYD:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
+constexpr DWORD SVC_ALL = 0xF01FF, SCM_ALL = 0xF003F, MAX_ALLOWED = 0x02000000;
+const DWORD svc_mapping[4] = { 0x2008D, 0x20002, 0x20170, SVC_ALL };   /* GENERIC_MAPPING: read, write, execute, all */
+DWORD map_svc(DWORD a)
+{
+    for (int i = 0; i < 4; i++) if (a & (0x80000000u >> i)) a |= svc_mapping[i];
+    return a & ~0xF0000000u;
+}
+std::string to_hex(const BYTE *p, size_t n)
+{
+    static const char hex[] = "0123456789abcdef";
+    std::string r;
+    for (size_t i = 0; i < n; i++) { r += hex[p[i] >> 4]; r += hex[p[i] & 15]; }
+    return r;
+}
+std::vector<BYTE> from_hex(const std::string &h)
+{
+    std::vector<BYTE> r;
+    if (h.size() & 1) return r;
+    for (size_t i = 0; i < h.size(); i += 2) r.push_back((BYTE)strtoul(h.substr(i, 2).c_str(), nullptr, 16));
+    return r;
+}
+std::vector<BYTE> sddl_bytes(const char *sddl)
+{
+    std::vector<BYTE> sd;
+    void *p = nullptr; ULONG n = 0;
+    if (adv<BOOL (WINAPI *)(const char *, DWORD, void **, ULONG *)>("ConvertStringSecurityDescriptorToSecurityDescriptorA")(sddl, 1, &p, &n) && p) {
+        sd.assign((BYTE *)p, (BYTE *)p + n);
+        k32<void *(WINAPI *)(void *)>("LocalFree")(p);
+    }
+    return sd;
+}
+/* a small file's text without trailing blanks ("" if absent) */
+std::string read_text(const std::string &path)
+{
+    std::string h;
+    if (FILE *f = fopen(path.c_str(), "r")) { char b[4096]; size_t n; while ((n = fread(b, 1, sizeof b, f)) > 0) h.append(b, n); fclose(f); }
+    while (!h.empty() && (h.back() == '\n' || h.back() == ' ')) h.pop_back();
+    return h;
+}
+/* the service's security descriptor, self-relative: the stored one, else the default */
+std::vector<BYTE> service_sd(const svc_handle &h, bool use_stored = true)
+{
+    std::vector<BYTE> sd;
+    config c;
+    if (use_stored && h.builtin < 0 && load_config(h.name, c)) sd = from_hex(c.sd);
+    else if (use_stored && h.builtin >= 0) sd = from_hex(read_text(sd_path(builtins[h.builtin].name)));
+    return sd.empty() ? sddl_bytes(DEFAULT_SVC_SD) : sd;
+}
+} // namespace
+__thread bool tt_scm_system;   /* orpc.cpp: the SCM acts for RPCSS (a LocalService COM server's start) */
+extern int tt_caller_rights(void);              /* security.cpp */
+extern bool tt_privilege_enabled(DWORD luid);   /* security.cpp */
+namespace {
+/* the caller's effective token (the thread's when it impersonates, else the process's) for AccessCheck; NULL: none */
+HANDLE caller_token(void)
+{
+    HANDLE cur = nullptr, tok = nullptr;
+    typedef BOOL (WINAPI *ott_t)(HANDLE, DWORD, BOOL, HANDLE *);
+    typedef BOOL (WINAPI *opt_t)(HANDLE, DWORD, HANDLE *);
+    typedef BOOL (WINAPI *dup_t)(HANDLE, int, HANDLE *);
+    if (adv<ott_t>("OpenThreadToken")((HANDLE)(LONG_PTR)-2, 0x8 /* TOKEN_QUERY */, TRUE, &tok)) return tok;   /* an impersonated client */
+    if (adv<opt_t>("OpenProcessToken")((HANDLE)(LONG_PTR)-1, 0xA /* TOKEN_DUPLICATE | TOKEN_QUERY */, &cur)) {
+        if (!adv<dup_t>("DuplicateToken")(cur, 1 /* SecurityIdentification */, &tok)) tok = nullptr;
+        k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(cur);
+    }
+    return tok;
+}
+/* AccessCheck of the caller's token against `sd` (then `fallback`, a descriptor AccessCheck cannot use: no owner, as
+ * an older Titania stored it); false: ERROR_ACCESS_DENIED (or AccessCheck's error: ERROR_PRIVILEGE_NOT_HELD) */
+bool caller_access(std::vector<BYTE> sd, const std::vector<BYTE> *fallback, const DWORD *mapping, DWORD desired, DWORD *granted)
+{
+    typedef BOOL (WINAPI *ac_t)(void *, HANDLE, DWORD, const DWORD *, void *, DWORD *, DWORD *, BOOL *);
+    HANDLE tok = caller_token();
+    BYTE privs[64]; DWORD plen = sizeof privs, got = 0; BOOL ok = FALSE;
+    bool checked = tok && !sd.empty() && adv<ac_t>("AccessCheck")(sd.data(), tok, desired, mapping, privs, &plen, &got, &ok);
+    if (tok && !checked && fallback) {
+        sd = *fallback; plen = sizeof privs;
+        checked = !sd.empty() && adv<ac_t>("AccessCheck")(sd.data(), tok, desired, mapping, privs, &plen, &got, &ok);
+    }
+    if (tok) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(tok);
+    if (!checked || !ok) { if (!checked || tt_get_last_error() != 1314) tt_set_last_error(ERROR_ACCESS_DENIED); return false; }
+    *granted = got;
+    return true;
+}
+/* ACCESS_SYSTEM_SECURITY (the SACL) is granted only with SeSecurityPrivilege enabled, else the open fails with
+ * ERROR_PRIVILEGE_NOT_HELD, as AccessCheck does on Windows; MAXIMUM_ALLOWED never includes it */
+constexpr DWORD SYS_SEC = 0x01000000;
+bool sys_sec_ok(DWORD desired)
+{
+    if (!(desired & SYS_SEC) || tt_privilege_enabled(8 /* SeSecurityPrivilege */)) return true;
+    tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */);
+    return false;
+}
+/* the rights to grant for `desired`; false (ERROR_ACCESS_DENIED) when the descriptor does not grant them all.
+ * Only a full administrator's token (tt_caller_rights: elevated, not restricted or filtered, High IL; the thread's
+ * when it impersonates) skips the check of a default descriptor (M1: not tt_elevated, the process's) */
+bool service_grant(const svc_handle &h, DWORD desired, DWORD *granted)
+{
+    desired = map_svc(desired) & (SVC_ALL | MAX_ALLOWED | SYS_SEC);
+    if (!sys_sec_ok(desired)) return false;
+    bool stored = false;
+    if (h.builtin < 0) { config c; stored = load_config(h.name, c) && !c.sd.empty(); }
+    else stored = !read_text(sd_path(builtins[h.builtin].name)).empty();
+    if (tt_scm_system || (!stored && tt_caller_rights() == 2)) { *granted = (desired & MAX_ALLOWED ? SVC_ALL : desired & SVC_ALL) | (desired & SYS_SEC); return true; }
+    std::vector<BYTE> dflt = stored ? service_sd(h, false) : std::vector<BYTE>();
+    return caller_access(service_sd(h), stored ? &dflt : nullptr, svc_mapping, desired, granted);
+}
+bool service_has(const svc_handle &h, DWORD right) { if (h.access & right) return true; tt_set_last_error(ERROR_ACCESS_DENIED); return false; }
 } // namespace
 
 /* ---- SCM: opening, creating, deleting ---- */
-/* the SCM handle keeps its granted rights (SC_MANAGER_CONNECT always; generic rights mapped):
- * enumerating needs SC_MANAGER_ENUMERATE_SERVICE */
+/* the SCM's descriptor: Windows' default (AU connect; IU and SU connect, enumerate, query the lock status, read
+ * it; SYSTEM also modify the boot configuration; Administrators all), or the one SetServiceObjectSecurity stored
+ * (`sc sdset scmanager`: <prefix>/services/scm.sd, self-relative in hex) */
+static const char SCM_SD[] = "O:SYG:SYD:(A;;CC;;;AU)(A;;CCLCRPRC;;;IU)(A;;CCLCRPRC;;;SU)(A;;CCLCRPWPRC;;;SY)(A;;KA;;;BA)";
+static const DWORD scm_mapping[4] = { 0x20014, 0x20022 /* CREATE_SERVICE | MODIFY_BOOT_CONFIG */, 0x20009, SCM_ALL };
+static std::string scm_sd_path(void) { return dir() + "/scm.sd"; }
+static std::vector<BYTE> scm_stored_sd(void) { return from_hex(read_text(scm_sd_path())); }
+static std::vector<BYTE> scm_sd(void) { std::vector<BYTE> s = scm_stored_sd(); return s.empty() ? sddl_bytes(SCM_SD) : s; }
+/* the SCM handle keeps its granted rights (SC_MANAGER_CONNECT always; generic rights mapped): the descriptor's
+ * AccessCheck for the caller's token; a full administrator (tt_caller_rights) skips the default one's */
 static HANDLE open_scm(DWORD access)
 {
-    if (access & 0x02000000 /* MAXIMUM_ALLOWED */) access |= 0xF003F;
-    if (access & 0x80000000) access |= 0x20014;   /* GENERIC_READ: READ_CONTROL | ENUMERATE_SERVICE | QUERY_LOCK_STATUS */
-    if (access & 0x40000000) access |= 0x20002;   /* GENERIC_WRITE: CREATE_SERVICE | MODIFY_BOOT_CONFIG */
-    if (access & 0x20000000) access |= 0x20009;   /* GENERIC_EXECUTE: CONNECT | LOCK */
-    if (access & 0x10000000) access |= 0xF003F;
-    access = (access & 0x00FFFFFF & ~0x02000000u) | 1 /* SC_MANAGER_CONNECT */;
+    for (int i = 0; i < 4; i++) if (access & (0x80000000u >> i)) access |= scm_mapping[i];
+    access = (access & ~0xF0000000u) | 1 /* SC_MANAGER_CONNECT */;
+    if (!sys_sec_ok(access)) return NULL;
+    DWORD granted = 0;
+    std::vector<BYTE> stored = scm_stored_sd();
+    if (tt_scm_system || (stored.empty() && tt_caller_rights() == 2))
+        granted = (access & 0x00FFFFFF) | (access & MAX_ALLOWED ? SCM_ALL : 0) | (access & SYS_SEC);
+    else if (!caller_access(stored.empty() ? sddl_bytes(SCM_SD) : stored, nullptr, scm_mapping, access & (0x00FFFFFF | MAX_ALLOWED | SYS_SEC), &granted)) {
+        TT_TRACE("OpenSCManager(%#x): access denied\n", access);
+        return NULL;
+    }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     o->u.custom.kind = 'M'; o->u.custom.destroy = destroy_none; o->u.custom.data = nullptr;
-    HANDLE h = tt_handle_alloc_access(o, access);
+    HANDLE h = tt_handle_alloc_access(o, granted);
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
     return h;
 }
 static WINAPI HANDLE tt_OpenSCManagerW(const WCHAR *machine, const WCHAR *db, DWORD access) { (void)machine; (void)db; return open_scm(access); }
 static WINAPI HANDLE tt_OpenSCManagerA(const char *machine, const char *db, DWORD access) { (void)machine; (void)db; return open_scm(access); }
-static HANDLE open_service(HANDLE scm, const std::string &name)
+static HANDLE open_service(HANDLE scm, const std::string &name, DWORD access)
 {
     if (!is_scm(scm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
     int b = find_builtin(name);
     config c;
     if (b < 0 && !load_config(name, c)) { TT_TRACE("OpenService(%s): no such service\n", name.c_str()); tt_set_last_error(ERROR_SERVICE_DOES_NOT_EXIST); return NULL; }
-    return new_handle('V', new svc_handle{ b >= 0 ? builtins[b].name : c.name, b }, destroy_svc);
+    svc_handle h{ b >= 0 ? builtins[b].name : c.name, b, 0 };
+    if (!service_grant(h, access, &h.access)) { TT_TRACE("OpenService(%s, %#x): access denied\n", name.c_str(), access); return NULL; }
+    return new_handle('V', new svc_handle(h), destroy_svc);
 }
-static WINAPI HANDLE tt_OpenServiceW(HANDLE scm, const WCHAR *name, DWORD access) { (void)access; return open_service(scm, w8(name)); }
-static WINAPI HANDLE tt_OpenServiceA(HANDLE scm, const char *name, DWORD access) { (void)access; return open_service(scm, a8(name)); }
+static WINAPI HANDLE tt_OpenServiceW(HANDLE scm, const WCHAR *name, DWORD access) { return open_service(scm, w8(name), access); }
+static WINAPI HANDLE tt_OpenServiceA(HANDLE scm, const char *name, DWORD access) { return open_service(scm, a8(name), access); }
 static std::string multi_sz(const WCHAR *p) { std::string r; while (p && *p) { r += w8(p) + ";"; p += tt_wcslen(p) + 1; } return r; }
 static std::string multi_sz_a(const char *p) { std::string r; while (p && *p) { r += a8(p) + ";"; p += strlen(p) + 1; } return r; }
-static HANDLE create_service(HANDLE scm, config c)
+static HANDLE create_service(HANDLE scm, config c, DWORD access)
 {
     if (!is_scm(scm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
-    if (!tt_elevated) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }   /* installing services needs administrator rights */
+    if (!(tt_handle_access(scm) & 2 /* SC_MANAGER_CREATE_SERVICE */) || (!tt_scm_system && tt_caller_rights() != 2)) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }   /* installing services needs a full administrator's token (M1: the caller's, also an impersonated one) */
     if (c.name.empty() || c.binary.empty() || c.name.find_first_of("/\\") != std::string::npos) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     config old;
     if (find_builtin(c.name) >= 0 || load_config(c.name, old)) { tt_set_last_error(ERROR_SERVICE_EXISTS); return NULL; }
@@ -367,27 +501,29 @@ static HANDLE create_service(HANDLE scm, config c)
     write_status(c.name, status{});
     registry_write(c);
     TT_TRACE("CreateService(%s): %s (type %#x, start %u)\n", c.name.c_str(), c.binary.c_str(), c.type, c.start);
-    return new_handle('V', new svc_handle{ c.name, -1 }, destroy_svc);
+    DWORD a = map_svc(access);   /* the creator gets what it asked for (an administrator: the default descriptor grants all) */
+    return new_handle('V', new svc_handle{ c.name, -1, a & MAX_ALLOWED ? SVC_ALL : a & SVC_ALL }, destroy_svc);
 }
 static WINAPI HANDLE tt_CreateServiceW(HANDLE scm, const WCHAR *n, const WCHAR *d, DWORD a, DWORD t, DWORD s, DWORD e, const WCHAR *p, const WCHAR *g, DWORD *tag, const WCHAR *dep, const WCHAR *u, const WCHAR *pw)
 {
-    (void)a; (void)pw;
+    (void)pw;
     if (tag) *tag = 0;
     config c; c.name = w8(n); c.display = w8(d); c.type = t; c.start = s; c.error = e; c.binary = w8(p); c.group = w8(g); c.deps = multi_sz(dep); c.account = w8(u);
-    return create_service(scm, c);
+    return create_service(scm, c, a);
 }
 static WINAPI HANDLE tt_CreateServiceA(HANDLE scm, const char *n, const char *d, DWORD a, DWORD t, DWORD s, DWORD e, const char *p, const char *g, DWORD *tag, const char *dep, const char *u, const char *pw)
 {
-    (void)a; (void)pw;
+    (void)pw;
     if (tag) *tag = 0;
     config c; c.name = a8(n); c.display = a8(d); c.type = t; c.start = s; c.error = e; c.binary = a8(p); c.group = a8(g);
     c.deps = multi_sz_a(dep); c.account = a8(u);
-    return create_service(scm, c);
+    return create_service(scm, c, a);
 }
 static WINAPI BOOL tt_DeleteService(HANDLE h)
 {
     svc_handle s;
     if (!service_of(h, s)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!service_has(s, 0x10000 /* DELETE */)) return FALSE;
     if (s.builtin >= 0) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     config c;
     if (!load_config(s.name, c)) { tt_set_last_error(ERROR_SERVICE_MARKED_FOR_DELETE); return FALSE; }
@@ -408,6 +544,7 @@ static WINAPI BOOL tt_QueryServiceStatus(HANDLE h, DWORD *st)
 {
     svc_handle s; view v;
     if (!service_of(h, s) || !view_of(s, v)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!service_has(s, 4 /* SERVICE_QUERY_STATUS */)) return FALSE;
     if (!st) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     fill_status(v.st, st);
     return TRUE;
@@ -416,6 +553,7 @@ static WINAPI BOOL tt_QueryServiceStatusEx(HANDLE h, int level, BYTE *buf, DWORD
 {
     svc_handle s; view v;
     if (!service_of(h, s) || !view_of(s, v)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!service_has(s, 4 /* SERVICE_QUERY_STATUS */)) return FALSE;
     if (level != 0 /* SC_STATUS_PROCESS_INFO */) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
     if (!need) { tt_set_last_error(487 /* ERROR_INVALID_ADDRESS (bug: a NULL size pointer was taken) */); return FALSE; }
     *need = 36;
@@ -430,6 +568,7 @@ template <class C> static BOOL query_config(HANDLE h, BYTE *buf, DWORD size, DWO
 {
     svc_handle s; view v;
     if (!service_of(h, s) || !view_of(s, v)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!service_has(s, 1 /* SERVICE_QUERY_CONFIG */)) return FALSE;
     std::string deps = v.deps; for (char &ch : deps) if (ch == ';') ch = '\0';
     std::string strs[5] = { v.binary, v.group, deps, v.account, v.display };   /* dependencies: a double-NUL list */
     struct qsc { DWORD type, start, error; void *binary, *group; DWORD tag; void *deps, *account, *display; };
@@ -478,6 +617,7 @@ template <class C> static BOOL query_config2(HANDLE h, DWORD level, BYTE *buf, D
 {
     svc_handle s; view v;
     if (!service_of(h, s) || !view_of(s, v)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!service_has(s, 1 /* SERVICE_QUERY_CONFIG */)) return FALSE;
     const size_t P = sizeof(void *);
     size_t total;
     switch (level) {
@@ -523,6 +663,7 @@ static BOOL change_config(HANDLE h, DWORD type, DWORD start, DWORD error, const 
 {
     svc_handle s;
     if (!service_of(h, s)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!service_has(s, 2 /* SERVICE_CHANGE_CONFIG */)) return FALSE;
     if (s.builtin >= 0) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     config c;
     if (!load_config(s.name, c)) { tt_set_last_error(ERROR_SERVICE_MARKED_FOR_DELETE); return FALSE; }
@@ -557,9 +698,15 @@ static BOOL change_config2(HANDLE h, DWORD level, void *info, bool wide)
 {
     svc_handle s;
     if (!service_of(h, s)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!service_has(s, 2 /* SERVICE_CHANGE_CONFIG */)) return FALSE;
     if (level < 1 || level > 12 || level == 10 || level == 11) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
     if (!info) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
     if (level == 3 && *(DWORD *)info > 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (level == 2) {   /* SERVICE_FAILURE_ACTIONS: an SC_ACTION_RESTART also needs SERVICE_START (review 162 L3) */
+        struct fa { DWORD reset; void *reboot, *command; DWORD n; const DWORD *actions; } const *f = (const fa *)info;
+        for (DWORD i = 0; f->actions && i < f->n; i++)
+            if (f->actions[2 * i] == 1 /* SC_ACTION_RESTART */ && !service_has(s, 0x10 /* SERVICE_START */)) return FALSE;
+    }
     if (s.builtin >= 0) return TRUE;
     config c;
     if (!load_config(s.name, c)) { tt_set_last_error(ERROR_SERVICE_MARKED_FOR_DELETE); return FALSE; }
@@ -684,6 +831,7 @@ static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
 {
     svc_handle s; view v;
     if (!service_of(h, s) || !view_of(s, v)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!service_has(s, 0x10 /* SERVICE_START */)) return FALSE;
     if (s.builtin >= 0 && builtins[s.builtin].host) {   /* it really starts (Low: StartService("Schedule") only marked it) */
         if (host_running(s.builtin)) { tt_set_last_error(ERROR_SERVICE_ALREADY_RUNNING); return FALSE; }
         if (tt_service_demand_start(builtins[s.builtin].name, args, sched_running, true)) return TRUE;
@@ -699,28 +847,25 @@ static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
     write_atomic(args_path(v.name), a);
     status st; st.type = v.type; st.state = SVC_START_PENDING; st.wait = 30000;
     write_status(v.name, st);
-    /* the image as a Windows process; TITANIA_SERVICE tells its dispatcher which service it is */
-    typedef WCHAR *(WINAPI *genv_t)(void);
-    typedef BOOL (WINAPI *fenv_t)(WCHAR *);
-    WCHAR *env = k32<genv_t>("GetEnvironmentStringsW")();
-    std::vector<WCHAR> block;
-    for (const WCHAR *p = env; p && *p; p += tt_wcslen(p) + 1) {
-        std::string e = w8(p);
-        if (!strncasecmp(e.c_str(), "TITANIA_SERVICE=", 16)) continue;
-        block.insert(block.end(), p, p + tt_wcslen(p) + 1);
-    }
-    k32<fenv_t>("FreeEnvironmentStringsW")(env);
+    /* the image as a Windows process; TITANIA_SERVICE tells its dispatcher which service it is. Its environment is
+     * the system's, as services.exe gives it (the process builds it at start: src/process.cpp, the machine variables
+     * and HKLM's, none of HKCU's), and it starts in System32: nothing of the caller's (review 162 M4: an unelevated
+     * caller with SERVICE_START chose PATH, DLL search and all, of a process that runs elevated) */
     tt::U16 mark(("TITANIA_SERVICE=" + v.name).c_str());
-    block.insert(block.end(), mark.c_str(), mark.c_str() + tt_wcslen(mark.c_str()) + 1);
+    std::vector<WCHAR> block(mark.c_str(), mark.c_str() + tt_wcslen(mark.c_str()) + 1);
     block.push_back(0);
     tt::U16 cmd(v.binary.c_str());
     std::vector<WCHAR> cmdline(cmd.c_str(), cmd.c_str() + tt_wcslen(cmd.c_str()) + 1);
     struct { DWORD cb; WCHAR *r, *desk, *title; DWORD x, y, w, h, cx, cy, fill, flags; WORD show, r2; void *r3; HANDLE in, out, err; } si = {};
     si.cb = sizeof si;
+    si.flags = 0x100;   /* STARTF_USESTDHANDLES, none (/dev/null): as services.exe's children, not the caller's fds 0-2 (a
+                         * pipe the caller reads `sc start` through would never see EOF while the service runs) */
     struct { HANDLE p, t; DWORD pid, tid; } pi = {};
     typedef BOOL (WINAPI *cp_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
+    tt_spawn_elevate = true;   /* a service runs with the service's token (LocalSystem's on Windows), whoever may start it */
     BOOL ok = k32<cp_t>("CreateProcessW")(nullptr, cmdline.data(), nullptr, nullptr, FALSE, 0x400 /* CREATE_UNICODE_ENVIRONMENT */ | 0x08000000 /* CREATE_NO_WINDOW */,
-                                          block.data(), nullptr, &si, &pi);
+                                          block.data(), (const WCHAR *)u"C:\\windows\\system32", &si, &pi);
+    tt_spawn_elevate = false;
     if (!ok) {
         DWORD err = tt_get_last_error();
         tt_log("StartService(%s): cannot run %s (error %u)\n", v.name.c_str(), v.binary.c_str(), err);
@@ -762,10 +907,24 @@ static WINAPI BOOL tt_StartServiceA(HANDLE h, DWORD argc, const char **argv)
     for (DWORD i = 0; i < argc && argv; i++) a.push_back(a8(argv[i]));
     return start_service(h, a);
 }
+/* the right a control needs (SERVICE_STOP, _PAUSE_CONTINUE, _INTERROGATE, _USER_DEFINED_CONTROL); 0: a control
+ * no caller may send (SHUTDOWN, PRESHUTDOWN and the others only the SCM sends; 11..127, above 255):
+ * ERROR_INVALID_PARAMETER, as Windows (review 162 H1: they went to the service without any right) */
+DWORD control_right(DWORD code)
+{
+    if (code == 1) return 0x20;
+    if (code == 2 || code == 3 || (code >= 6 && code <= 10)) return 0x40;   /* pause, continue, paramchange, netbind* */
+    if (code == 4) return 0x80;
+    if (code >= 128 && code <= 255) return 0x100;
+    return 0;
+}
 static BOOL control(HANDLE h, DWORD code, DWORD *out)
 {
     svc_handle s; view v;
     if (!service_of(h, s) || !view_of(s, v)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    DWORD need = control_right(code);
+    if (!need) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!service_has(s, need)) return FALSE;
     if (s.builtin >= 0) {
         if (out) fill_status(v.st, out);
         if (code == 4 /* INTERROGATE */) return TRUE;
@@ -773,8 +932,9 @@ static BOOL control(HANDLE h, DWORD code, DWORD *out)
         return FALSE;
     }
     if (v.st.state == SVC_STOPPED) { if (out) fill_status(v.st, out); tt_set_last_error(ERROR_SERVICE_NOT_ACTIVE); return FALSE; }
-    bool ok_code = code == 4 || (code == 1 && (v.st.controls & 1)) || ((code == 2 || code == 3) && (v.st.controls & 2)) ||
-                   (code == 5 && (v.st.controls & 4)) || (code >= 128 && code <= 255) || (code >= 6 && code <= 16);
+    bool ok_code = code == 4 || (code == 1 && (v.st.controls & 1 /* ACCEPT_STOP */)) || ((code == 2 || code == 3) && (v.st.controls & 2 /* ACCEPT_PAUSE_CONTINUE */)) ||
+                   (code == 6 && (v.st.controls & 8 /* ACCEPT_PARAMCHANGE */)) || (code >= 7 && code <= 10 && (v.st.controls & 0x10 /* ACCEPT_NETBINDCHANGE */)) ||
+                   (code >= 128 && code <= 255);
     if (!ok_code) { if (out) fill_status(v.st, out); tt_set_last_error(ERROR_INVALID_SERVICE_CONTROL); return FALSE; }
     if (v.st.state == SVC_START_PENDING || v.st.state == SVC_STOP_PENDING) {
         if (out) fill_status(v.st, out);
@@ -1090,55 +1250,50 @@ static WINAPI BOOL tt_SetServiceStatus(void *h, const DWORD *st)
     if (st[1] == SVC_STOPPED) r->stopped = true;
     return TRUE;
 }
-/* service security: owned by LocalSystem, a NULL DACL (everyone may control it), self-relative */
+/* service security (review 162): the service's descriptor (service_sd: stored or Windows' default), the SCM's default
+ * one; the parts `what` asks for, which need READ_CONTROL (the SACL: ACCESS_SYSTEM_SECURITY, never granted) */
+static bool sd_rights(DWORD granted, DWORD what, bool set)
+{
+    DWORD need = (what & 8 ? 0x01000000 : 0) | (set ? ((what & 4 ? 0x40000 : 0) | (what & 3 ? 0x80000 : 0)) : (what & 7 ? 0x20000 : 0));
+    if ((granted & need) == need) return true;
+    tt_set_last_error(ERROR_ACCESS_DENIED);
+    return false;
+}
 static WINAPI BOOL tt_QueryServiceObjectSecurity(HANDLE h, DWORD what, BYTE *sd, DWORD len, DWORD *need)
 {
-    (void)what;
-    svc_handle s;
-    if (!service_of(h, s) && !is_scm(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    config c;
-    if (s.builtin < 0 && !s.name.empty() && load_config(s.name, c) && !c.sd.empty()) {   /* what SetServiceObjectSecurity stored */
-        DWORD n = (DWORD)c.sd.size() / 2;
-        if (need) *need = n;
-        if (!sd || len < n) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
-        for (DWORD i = 0; i < n; i++) sd[i] = (BYTE)strtoul(c.sd.substr(i * 2, 2).c_str(), nullptr, 16);
-        return TRUE;
-    }
-    static const BYTE system_sid[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0 };   /* S-1-5-18 */
-    DWORD total = 20 + sizeof system_sid;
-    if (need) *need = total;
-    if (!sd || len < total) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
-    memset(sd, 0, total);
-    sd[0] = 1; *(WORD *)(sd + 2) = 0x8000 | 0x4;   /* SE_SELF_RELATIVE | SE_DACL_PRESENT (NULL DACL) */
-    *(DWORD *)(sd + 4) = 20; memcpy(sd + 20, system_sid, sizeof system_sid);
-    return TRUE;
+    svc_handle s{};
+    bool scm = is_scm(h);
+    if (!scm && !service_of(h, s)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!sd_rights(scm ? tt_handle_access(h) : s.access, what, false)) return FALSE;
+    std::vector<BYTE> cur = scm ? scm_sd() : service_sd(s);
+    if (cur.empty()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    DWORD dummy;
+    return adv<BOOL (WINAPI *)(void *, DWORD, BYTE *, DWORD, DWORD *)>("GetPrivateObjectSecurity")(cur.data(), what, sd, len, need ? need : &dummy);
 }
+/* the parts `what` names replace the SCM's or the service's (WRITE_DAC for the DACL, WRITE_OWNER for owner and group,
+ * an owner the caller's token may set), stored self-relative (a standard service's in <name>.sd, review 162 re-check) */
 static WINAPI BOOL tt_SetServiceObjectSecurity(HANDLE h, DWORD what, void *sd)
 {
-    (void)what;
-    svc_handle s;
-    if (!service_of(h, s) && !is_scm(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    svc_handle s{};
+    bool scm = is_scm(h);
+    if (!scm && !service_of(h, s)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!sd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!sd_rights(scm ? tt_handle_access(h) : s.access, what, true)) return FALSE;
     config c;
-    if (s.builtin >= 0 || s.name.empty() || !load_config(s.name, c)) return TRUE;
-    /* stored self-relative, the form QueryServiceObjectSecurity returns */
-    typedef BOOL (WINAPI *mk_t)(void *, void *, DWORD *);
-    typedef DWORD (WINAPI *len_t)(void *);
-    std::vector<BYTE> rel;
-    if (*(WORD *)((BYTE *)sd + 2) & 0x8000) {
-        DWORD n = adv<len_t>("GetSecurityDescriptorLength")(sd);
-        rel.assign((BYTE *)sd, (BYTE *)sd + n);
-    } else {
-        DWORD n = 0;
-        adv<mk_t>("MakeSelfRelativeSD")(sd, nullptr, &n);
-        rel.resize(n ? n : 1);
-        if (!n || !adv<mk_t>("MakeSelfRelativeSD")(sd, rel.data(), &n)) return FALSE;
-        rel.resize(n);
-    }
-    static const char hex[] = "0123456789abcdef";
-    c.sd.clear();
-    for (BYTE b : rel) { c.sd += hex[b >> 4]; c.sd += hex[b & 15]; }
-    save_config(c);
+    if (!scm && s.builtin < 0 && !load_config(s.name, c)) { tt_set_last_error(ERROR_SERVICE_MARKED_FOR_DELETE); return FALSE; }
+    std::vector<BYTE> cur = scm ? scm_sd() : service_sd(s);
+    void *obj = cur.empty() ? nullptr : tt_heap_alloc(cur.size(), false);
+    if (!obj) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    memcpy(obj, cur.data(), cur.size());
+    HANDLE tok = caller_token();
+    BOOL ok = adv<BOOL (WINAPI *)(DWORD, void *, void **, const DWORD *, HANDLE)>("SetPrivateObjectSecurity")(what, sd, &obj, scm ? scm_mapping : svc_mapping, tok);
+    if (tok) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(tok);
+    if (!ok) { tt_heap_free(obj); return FALSE; }
+    std::string hex = to_hex((BYTE *)obj, adv<DWORD (WINAPI *)(void *)>("GetSecurityDescriptorLength")(obj));
+    tt_heap_free(obj);
+    if (scm) write_atomic(scm_sd_path(), hex);
+    else if (s.builtin >= 0) write_atomic(sd_path(builtins[s.builtin].name), hex);
+    else { c.sd = hex; save_config(c); }
     return TRUE;
 }
 static WINAPI BOOL tt_SetServiceBits(void *h, DWORD bits, BOOL set, BOOL immediate) { (void)h; (void)bits; (void)set; (void)immediate; return TRUE; }

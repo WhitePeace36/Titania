@@ -118,7 +118,7 @@ static void access_check(const SD_ *sd, const token *tk, DWORD desired, const GE
         for (WORD i = 0; i < s->AceCount; i++, p += *(const WORD *)(p + 2))
             if (p[0] == 0x11 && !(p[1] & 0x08) && ((const BYTE *)p)[9] >= 1) { memcpy(&policy, p + 4, 4); memcpy(&label, p + 8 + 8 + 4 * (p[9] - 1), 4); break; }
     }
-    DWORD level = tk->elevated ? 12288 : 8192;
+    DWORD level = token_il(tk);   /* (review 162 M1: a level SetTokenInformation set counts; it was elevated or not) */
     if (tk->kind & IMP_ANONYMOUS) level = 0;
     if (label > level) {
         DWORD no = 0;
