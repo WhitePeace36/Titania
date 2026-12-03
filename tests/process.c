@@ -2394,9 +2394,135 @@ static void test_dup_null_target(void)
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
 }
 
+/* S1 (review): DuplicateHandle needs PROCESS_DUP_HANDLE on both process handles (Windows; Wine's server checks it in
+ * dup_handle). Bug: any process handle would do, and the other process's handle broker served anyone. */
+static void test_dup_access(void)
+{
+    HANDLE self_p = GetCurrentProcess(), ev = CreateEventW(NULL, TRUE, FALSE, NULL), d = (HANDLE)0x1234;
+    PROCESS_INFORMATION pi;
+    CHECK(spawn(L"sleep", 0, NULL, NULL, NULL, &pi));
+    HANDLE q = OpenProcess(PROCESS_QUERY_INFORMATION | SYNCHRONIZE, FALSE, pi.dwProcessId);
+    HANDLE dup = OpenProcess(PROCESS_DUP_HANDLE, FALSE, pi.dwProcessId);
+    HANDLE me_q = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
+    HANDLE me_dup = OpenProcess(PROCESS_DUP_HANDLE, FALSE, GetCurrentProcessId());
+    CHECK(q && dup && me_q && me_dup);
+    /* into another process: the target handle lacks the right */
+    SetLastError(0xdead);
+    CHECK(!DuplicateHandle(self_p, ev, q, &d, 0, FALSE, DUPLICATE_SAME_ACCESS) && GetLastError() == ERROR_ACCESS_DENIED && !d);
+    /* out of another process: the source handle lacks it (nothing is closed there or here) */
+    d = (HANDLE)0x1234; SetLastError(0xdead);
+    CHECK(!DuplicateHandle(q, (HANDLE)(ULONG_PTR)4, self_p, &d, 0, FALSE, DUPLICATE_SAME_ACCESS) && GetLastError() == ERROR_ACCESS_DENIED && !d);
+    /* a real handle to ourselves without the right fails too, with one it works */
+    SetLastError(0xdead);
+    CHECK(!DuplicateHandle(me_q, ev, self_p, &d, 0, FALSE, DUPLICATE_SAME_ACCESS) && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0xdead);
+    CHECK(!DuplicateHandle(self_p, ev, me_q, &d, 0, FALSE, DUPLICATE_SAME_ACCESS) && GetLastError() == ERROR_ACCESS_DENIED);
+    CHECK(DuplicateHandle(me_dup, ev, me_dup, &d, 0, FALSE, DUPLICATE_SAME_ACCESS) && d && d != ev);
+    if (d) CloseHandle(d);
+    /* NtDuplicateObject says STATUS_ACCESS_DENIED */
+    LONG (WINAPI *pNtDup)(HANDLE, HANDLE, HANDLE, HANDLE *, ACCESS_MASK, ULONG, ULONG) = (void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtDuplicateObject");
+    CHECK(pNtDup && pNtDup(self_p, ev, q, &d, 0, 0, DUPLICATE_SAME_ACCESS) == (LONG)0xC0000022);
+    /* without the right on the target, DUPLICATE_CLOSE_SOURCE still closes ours (Wine's server: "close the handle no
+     * matter what happened") */
+    HANDLE ev2 = CreateEventW(NULL, TRUE, FALSE, NULL); DWORD fl;
+    CHECK(!DuplicateHandle(self_p, ev2, q, &d, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE) && GetLastError() == ERROR_ACCESS_DENIED);
+    CHECK(!GetHandleInformation(ev2, &fl));
+    /* with PROCESS_DUP_HANDLE: there and back (the child's broker accepts us: we run the Titania runtime) */
+    HANDLE there = NULL, back = NULL;
+    CHECK(DuplicateHandle(self_p, ev, dup, &there, 0, FALSE, DUPLICATE_SAME_ACCESS) && there);
+    CHECK(DuplicateHandle(dup, there, self_p, &back, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE) && back);
+    CHECK(SetEvent(back) && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0);   /* the same event */
+    if (back) CloseHandle(back);
+    CloseHandle(q); CloseHandle(dup); CloseHandle(me_q); CloseHandle(me_dup); CloseHandle(ev);
+    TerminateProcess(pi.hProcess, 1);
+    WaitForSingleObject(pi.hProcess, 20000);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+}
+
+/* S1 (review): the handle broker serves Titania processes only. tests/run_tests.sh runs this with
+ * hbroker_intruder (a plain Linux program of the same user): we hold an event and a section with a secret, say
+ * their values, and the intruder asks our broker for the section (GET, closing it), plants a file (PUT) and closes
+ * the event (CLOSE). Afterwards both handles are still ours and no handle was added. */
+static int count_handles(void)
+{
+    int n = 0; DWORD fl;
+    for (ULONG_PTR h = 4; h < 0x10000; h += 4) if (GetHandleInformation((HANDLE)h, &fl)) n++;
+    return n;
+}
+
+/* review 141 R1 (run_tests.sh, with hbhold): fetch hbhold's section through its handle broker and read the secret.
+ * The runtimes run with test hooks: ours sends the request 100 ms after connecting, hbhold's listener sleeps 300 ms
+ * between accept and its check. Bug: the listener asked for the sender's credentials only after accept, so a request
+ * sent in between (the listener preempted under load) came without them and was refused (ERROR_BROKEN_PIPE). */
+static int hb_fetch(DWORD pid, ULONG_PTR section)
+{
+    HANDLE p = OpenProcess(PROCESS_DUP_HANDLE, FALSE, pid), sec = NULL;
+    CHECK(p != NULL);
+    SetLastError(0xdeadbeef);
+    BOOL ok = p && DuplicateHandle(p, (HANDLE)section, GetCurrentProcess(), &sec, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    if (!ok) printf("DuplicateHandle: %lu\n", GetLastError());
+    CHECK(ok && sec);
+    char *v = sec ? MapViewOfFile(sec, FILE_MAP_READ, 0, 0, 0) : NULL;
+    CHECK(v && !strcmp(v, "secret"));
+    if (v) UnmapViewOfFile(v);
+    if (sec) CloseHandle(sec);
+    if (p) CloseHandle(p);
+    printf(fails ? "PROCESS HBFETCH FAIL\n" : "PROCESS HBFETCH OK\n");
+    return fails;
+}
+
+static int hb_hold(void)
+{
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE sec = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, NULL);
+    char *v = sec ? MapViewOfFile(sec, FILE_MAP_WRITE, 0, 0, 0) : NULL;
+    CHECK(ev && v);
+    if (v) strcpy(v, "secret");
+    int before = count_handles();
+    FILE *f = fopen("hbhold.tmp", "w");
+    CHECK(f != NULL);
+    if (f) { fprintf(f, "%lu %lu %lu\n", GetCurrentProcessId(), (unsigned long)(ULONG_PTR)sec, (unsigned long)(ULONG_PTR)ev); fclose(f); }
+    CHECK(MoveFileExA("hbhold.tmp", "hbhold.txt", MOVEFILE_REPLACE_EXISTING));
+    int i;
+    for (i = 0; i < 1200 && GetFileAttributesA("hbhold.done") == INVALID_FILE_ATTRIBUTES; i++) Sleep(50);
+    CHECK(i < 1200);
+    DWORD fl;
+    CHECK(GetHandleInformation(ev, &fl) && GetHandleInformation(sec, &fl));   /* not closed by the intruder */
+    CHECK(WaitForSingleObject(ev, 0) == WAIT_TIMEOUT);
+    CHECK(count_handles() == before);   /* nothing planted */
+    DeleteFileA("hbhold.txt"); DeleteFileA("hbhold.done");
+    printf(fails ? "PROCESS HBHOLD FAIL\n" : "PROCESS HBHOLD OK\n");
+    return fails;
+}
+
+/* review 141 M1: a 64-bit runtime outside the standard layout (run_tests.sh: a copy elsewhere, TITANIA32 set) starts a
+ * 32-bit program suspended, resumes it (its handle broker serves our HB_THREAD) and duplicates a handle into it. Bug:
+ * the 32-bit runtime did not know where the 64-bit one was and its broker refused its own parent. exe32: the 32-bit
+ * process.exe (Windows path). */
+static int xarch(const WCHAR *exe32)
+{
+    WCHAR cmd[1024]; swprintf(cmd, 1024, L"\"%ls\" child sleep", exe32);
+    STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi);
+    CHECK(ok);
+    if (!ok) { printf("PROCESS XARCH FAIL\n"); return 1; }
+    CHECK(ResumeThread(pi.hThread) == 1);
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL), d = NULL;
+    CHECK(DuplicateHandle(GetCurrentProcess(), ev, pi.hProcess, &d, 0, FALSE, DUPLICATE_SAME_ACCESS) && d);
+    CHECK(WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT);
+    TerminateProcess(pi.hProcess, 1);
+    WaitForSingleObject(pi.hProcess, 20000);
+    CloseHandle(ev); CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    printf(fails ? "PROCESS XARCH FAIL\n" : "PROCESS XARCH OK\n");
+    return fails;
+}
+
 int wmain(int argc, wchar_t **argv)
 {
+    if (argc > 2 && !wcscmp(argv[1], L"xarch")) return xarch(argv[2]);
+    if (argc > 1 && !wcscmp(argv[1], L"hbhold")) return hb_hold();
     if (argc > 2 && !wcscmp(argv[1], L"child")) return child(argc, argv);
+    if (argc > 3 && !wcscmp(argv[1], L"hbfetch")) return hb_fetch(wcstoul(argv[2], NULL, 0), wcstoul(argv[3], NULL, 0));
     if (argc > 1 && !wcscmp(argv[1], L"robustchild")) return robust_child();
     if (argc > 1 && !wcscmp(argv[1], L"robust")) {   /* this test alone */
         GetModuleFileNameW(NULL, self, MAX_PATH);
@@ -2448,13 +2574,15 @@ int wmain(int argc, wchar_t **argv)
         printf(fails ? "PROCESS NTQIP FAIL\n" : "PROCESS NTQIP OK\n");
         return fails;
     }
-    if (argc > 1 && !wcscmp(argv[1], L"dupnull")) {   /* this test alone */
+    if (argc > 1 && !wcscmp(argv[1], L"dupnull")) {   /* these tests alone */
         test_dup_null_target();
+        test_dup_access();
         printf(fails ? "PROCESS DUPNULL FAIL\n" : "PROCESS DUPNULL OK\n");
         return fails;
     }
     test_ntqip_other();
     test_dup_null_target();
+    test_dup_access();
     PROCESS_INFORMATION pi; DWORD code = 0;
 
     /* stdout through a pipe, an explicit environment block, a working directory, a 32-bit exit code */

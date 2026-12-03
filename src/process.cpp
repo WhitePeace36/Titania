@@ -3788,7 +3788,24 @@ static char *wine_cli_dos_program(const char *exe)
  * programs to the 32-bit one (and back). .NET IL-only images stay in the 64-bit runtime, which
  * maps them as PE32+. Found through TITANIA32/TITANIA64, then in the installed layout
  * (<libdir>/titania/i386/titania next to <libdir>/titania/x86_64/titania, packaging/install.sh),
- * next to this binary ("titania32" / "titania"), then in the build tree (build32/titania, build/titania). */
+ * next to this binary ("titania32" / "titania"), then in the build tree (build32/titania, build/titania).
+ * tt_other_runtime_candidates: those paths (empty: unset); the handle broker accepts both runtimes as peers. */
+bool tt_other_runtime_candidates(char cand[4][PATH_MAX])
+{
+    const char *env = getenv(TT_64 ? "TITANIA32" : "TITANIA64");
+    char self[PATH_MAX];
+    ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (sl <= 0) return false;
+    self[sl] = 0;
+    char *slash = strrchr(self, '/');
+    if (!slash) return false;
+    *slash = 0;
+    snprintf(cand[0], PATH_MAX, "%s", env ? env : "");
+    snprintf(cand[1], PATH_MAX, "%s/%s", self, TT_64 ? "titania32" : "titania");
+    snprintf(cand[2], PATH_MAX, "%s/../%s/titania", self, TT_64 ? "i386" : "x86_64");
+    snprintf(cand[3], PATH_MAX, "%s/../%s/titania", self, TT_64 ? "build32" : "build");
+    return true;
+}
 static void run_in_other_runtime(char **argv, const char *exe)
 {
     int fd = open(exe, O_RDONLY | O_CLOEXEC);
@@ -3822,16 +3839,8 @@ static void run_in_other_runtime(char **argv, const char *exe)
      * runtime it stays (as on 32-bit Windows) */
     bool other = TT_64 ? (machine == 0x14C && !managed) : (machine == 0x8664 || managed);
     if (!other) return;
-    const char *env = getenv(TT_64 ? "TITANIA32" : "TITANIA64");
-    char self[PATH_MAX], cand[4][PATH_MAX];
-    ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
-    if (sl <= 0) return;
-    self[sl] = 0;
-    char *slash = strrchr(self, '/'); *slash = 0;
-    snprintf(cand[0], PATH_MAX, "%s", env ? env : "");
-    snprintf(cand[1], PATH_MAX, "%s/%s", self, TT_64 ? "titania32" : "titania");
-    snprintf(cand[2], PATH_MAX, "%s/../%s/titania", self, TT_64 ? "i386" : "x86_64");
-    snprintf(cand[3], PATH_MAX, "%s/../%s/titania", self, TT_64 ? "build32" : "build");
+    char cand[4][PATH_MAX];
+    if (!tt_other_runtime_candidates(cand)) return;
     struct stat me;
     bool have_me = !stat("/proc/self/exe", &me);
     for (auto &c : cand) {
@@ -3841,6 +3850,10 @@ static void run_in_other_runtime(char **argv, const char *exe)
          * 32-bit program starting a 64-bit one, such as msiexec.exe, never ran) */
         struct stat st;
         if (have_me && !stat(c, &st) && st.st_dev == me.st_dev && st.st_ino == me.st_ino) continue;
+        /* review 141 M1: the other runtime learns where this one is, so its handle broker accepts us (our parent: a
+         * resume of its suspended start, DuplicateHandle into it) when we are not where it would look */
+        char me_path[PATH_MAX];
+        if (realpath("/proc/self/exe", me_path)) setenv(TT_64 ? "TITANIA64" : "TITANIA32", me_path, 0);
         argv[0] = c;
         execv(c, argv);
     }

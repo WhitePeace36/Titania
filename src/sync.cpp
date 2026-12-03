@@ -315,6 +315,13 @@ static WINAPI BOOL tt_DuplicateHandle(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *
     };
     /* no target process: only closing, with no target handle (a NULL one: the close-only form) */
     if (!tpid && (tp || dst || !close_src)) return fail(ERROR_INVALID_HANDLE);
+    /* S1: both process handles need PROCESS_DUP_HANDLE (Windows; the pseudo handle has every right). Without it on the
+     * source nothing happens; without it on the target the source handle is still closed (Wine's server: "close the
+     * handle no matter what happened"). This is Windows' check, not a boundary: the other process's broker serves any
+     * request sent by a Titania process and trusts the runtime to have made it (hbroker.cpp); same-user code can open
+     * any same-user process with PROCESS_DUP_HANDLE, as on Windows. */
+    if (sp != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(sp, 0x40 /* PROCESS_DUP_HANDLE */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (tpid && tp != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(tp, 0x40)) return fail(ERROR_ACCESS_DENIED);
 
     /* the object: ours, or pulled out of the source process */
     tt_object *o = NULL; DWORD granted = 0;

@@ -274,6 +274,11 @@ $(BUILD)/tests/activeds.exe: TEST_LIBS += -lactiveds -ladsiid
 $(BUILD)/tests/usp10.exe: TEST_LIBS += -lusp10
 $(BUILD)/tests/%.exe: tests/%.c tests/vk_common.h | $(BUILD)/tests
 	$(MINGW) -O2 -static -Ithird_party/vulkan -o $@ $< $(TEST_LIBS)
+# review S1: a plain Linux program of the user that asks a Titania process's handle broker for handles (refused)
+$(BUILD)/tests/hbroker_intruder: tests/hbroker_intruder_unix.c | $(BUILD)/tests
+	$(CC) -O2 -o $@ $<
+$(BUILD)/tests/hbroker_stall.so: tests/hbroker_stall_unix.c | $(BUILD)/tests
+	$(UNIXCC) -O2 -shared -fPIC -o $@ $<
 # a Wine-style split DLL for the unix-library host (<arch>-windows/unixtest.dll + <arch>-unix/unixtest.so)
 UNIXARCH := $(if $(filter i386,$(ARCH)),i386,x86_64)
 UNIXCC   := $(CC) $(if $(filter i386,$(ARCH)),-m32,)
@@ -563,7 +568,7 @@ $(BUILD)/tests/user32ext.exe: tests/user32ext.c tests/user32ext.rc | $(BUILD)/te
 	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/user32ext_rc.o $(TEST_LIBS)
 $(BUILD)/tests/d3dbench.exe: tests/d3dbench.c tests/d3dbench_d3d8.c tests/d3dbench_d3d9.c tests/d3dbench.h tests/d3dbench_shaders.h | $(BUILD)/tests
 	$(MINGW) -O2 -static -Itests -o $@ tests/d3dbench.c tests/d3dbench_d3d8.c tests/d3dbench_d3d9.c -ldxguid -luuid
-$(BUILD)/tests/process.exe: tests/process.c $(BUILD)/tests/unload_dll.dll | $(BUILD)/tests
+$(BUILD)/tests/process.exe: tests/process.c $(BUILD)/tests/unload_dll.dll $(BUILD)/tests/hbroker_intruder $(BUILD)/tests/hbroker_stall.so | $(BUILD)/tests
 	$(MINGW) -O2 -static -municode -o $@ $< $(TEST_LIBS)
 $(BUILD)/tests/cxx.exe: tests/cxx.cpp | $(BUILD)/tests
 	$(MINGWXX) -O2 -static -o $@ $<

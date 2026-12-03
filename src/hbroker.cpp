@@ -6,7 +6,13 @@
  * process's identity: its PID namespace, pid and start time ("hb-<ns>-<pid>-<start>", hex), so a
  * pid of another sandbox or a reused pid never reaches it (bug: an abstract socket "titania-hb-<pid>"
  * was shared by every PID namespace of the network namespace: two sandboxes' pid 2 collided, and the
- * second one had no broker; it was reachable from any sandbox, too). Same-user peers only. A request carries an object the way handle inheritance does (a record
+ * second one had no broker; it was reachable from any sandbox, too). Every request is served only when the process that
+ * sent it (SCM_CREDENTIALS / SCM_PIDFD of the message, not the one that connected) is of the same user and runs a
+ * Titania runtime (peer_is_titania; review 141 S1/H1): a program that does not go through a Titania runtime gets
+ * nothing. Any same-user code can still run a Titania runtime itself and then gets what Windows' same-user model
+ * gives (OpenProcess + DuplicateHandle): this is a check of the caller's kind, not a boundary between same-user
+ * programs. One thread serves every client (a poll loop): a client that connects and sends nothing holds no one up
+ * (review 141 M2). A request carries an object the way handle inheritance does (a record
  * plus an fd, SCM_RIGHTS): PUT installs it as a new handle in the receiving process and returns
  * the value, GET exports one of the receiver's handles (optionally closing it), CLOSE closes one.
  * The listener is a native thread: it allocates handles and objects, which touch no TEB.
@@ -23,6 +29,8 @@
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <limits.h>
+#include <stdlib.h>
 #include <unistd.h>
 #include <string>
 
@@ -38,6 +46,7 @@ uint64_t tt_proc_start(pid_t pid);
 bool tt_proc_alive(pid_t pid, uint64_t start);
 bool tt_pid_alive(pid_t pid);
 uint64_t tt_pidns_id(void);
+bool tt_other_runtime_candidates(char cand[4][PATH_MAX]);   /* process.cpp */
 extern bool tt_xembed_serve(int sock, uint32_t child, uint32_t parent, pid_t peer);   /* xwindow.cpp */
 extern bool tt_xembed_serve_info(uint32_t child, void *out, size_t n);
 
@@ -95,18 +104,54 @@ bool send_msg(int s, const hb_msg &m, int fd)
     do r = sendmsg(s, &h, MSG_NOSIGNAL); while (r < 0 && errno == EINTR);
     return r == (ssize_t)sizeof m;
 }
-bool recv_msg(int s, hb_msg *m, int *fd)
+#ifndef SO_PEERPIDFD
+#define SO_PEERPIDFD 77
+#endif
+#ifndef SO_PASSPIDFD
+#define SO_PASSPIDFD 76
+#endif
+#ifndef SCM_PIDFD
+#define SCM_PIDFD 0x04
+#endif
+/* one request; *sender / *sender_pidfd (when asked for): the process that sent it, as the kernel stamped it (SO_PASSCRED,
+ * SO_PASSPIDFD on the socket), 0 / -1 when not given. Descriptors beyond the first SCM_RIGHTS one are closed. extra:
+ * the rest of the same record (HB_THREAD's CONTEXT), *extra_got bytes of it (a longer record is cut, as SEQPACKET does). */
+bool recv_msg(int s, hb_msg *m, int *fd, pid_t *sender = NULL, uid_t *sender_uid = NULL, int *sender_pidfd = NULL, int flags = 0,
+              void *extra = NULL, size_t extra_len = 0, size_t *extra_got = NULL)
 {
     *fd = -1;
-    iovec v = { m, sizeof *m };
-    msghdr h = {}; h.msg_iov = &v; h.msg_iovlen = 1;
-    char ctl[CMSG_SPACE(sizeof(int))];
+    if (sender) *sender = 0;
+    if (sender_uid) *sender_uid = (uid_t)-1;
+    if (sender_pidfd) *sender_pidfd = -1;
+    if (extra_got) *extra_got = 0;
+    iovec v[2] = { { m, sizeof *m }, { extra, extra_len } };
+    msghdr h = {}; h.msg_iov = v; h.msg_iovlen = extra ? 2 : 1;
+    alignas(cmsghdr) char ctl[CMSG_SPACE(4 * sizeof(int)) + CMSG_SPACE(sizeof(ucred)) + CMSG_SPACE(sizeof(int))];
     h.msg_control = ctl; h.msg_controllen = sizeof ctl;
     ssize_t r;
-    do r = recvmsg(s, &h, MSG_CMSG_CLOEXEC); while (r < 0 && errno == EINTR);
-    for (cmsghdr *c = CMSG_FIRSTHDR(&h); c; c = CMSG_NXTHDR(&h, c))
-        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) memcpy(fd, CMSG_DATA(c), sizeof(int));
-    if (r != (ssize_t)sizeof *m) { if (*fd >= 0) close(*fd); *fd = -1; return false; }
+    do r = recvmsg(s, &h, MSG_CMSG_CLOEXEC | flags); while (r < 0 && errno == EINTR);
+    int pfd = -1;
+    for (cmsghdr *c = r >= 0 ? CMSG_FIRSTHDR(&h) : NULL; c; c = CMSG_NXTHDR(&h, c)) {
+        if (c->cmsg_level != SOL_SOCKET) continue;
+        if (c->cmsg_type == SCM_RIGHTS) {
+            size_t n = (c->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+            for (size_t k = 0; k < n; k++) {
+                int f; memcpy(&f, CMSG_DATA(c) + k * sizeof(int), sizeof f);
+                if (*fd < 0) *fd = f; else close(f);
+            }
+        } else if (c->cmsg_type == SCM_CREDENTIALS && c->cmsg_len >= CMSG_LEN(sizeof(ucred))) {
+            ucred u; memcpy(&u, CMSG_DATA(c), sizeof u);
+            if (sender) *sender = u.pid;
+            if (sender_uid) *sender_uid = u.uid;
+        } else if (c->cmsg_type == SCM_PIDFD && c->cmsg_len >= CMSG_LEN(sizeof(int))) {
+            int f; memcpy(&f, CMSG_DATA(c), sizeof f);
+            if (pfd >= 0) close(pfd);
+            pfd = f;
+        }
+    }
+    if (r < (ssize_t)sizeof *m) { if (*fd >= 0) close(*fd); *fd = -1; if (pfd >= 0) close(pfd); return false; }
+    if (sender_pidfd) *sender_pidfd = pfd; else if (pfd >= 0) close(pfd);
+    if (extra_got) *extra_got = (size_t)r - sizeof *m;
     m->path[sizeof m->path - 1] = 0;
     return true;
 }
@@ -120,8 +165,83 @@ bool peer_same_ns(pid_t pid)
     if (stat(p, &st)) return tt_pidns_id() <= 1;   /* (no /proc of ours: the uid decides, as before) */
     return (uint64_t)st.st_ino == tt_pidns_id();
 }
-/* true: the connection was handed over (HB_WINPRESENT) and must stay open */
-bool serve(int c)
+/* The Titania runtimes a peer may run (S1): this one and the other architecture's (tt_other_runtime_candidates), by
+ * file (dev, inode: also the "wine64-preloader" hard link) and by path. Set up by the listener thread before it
+ * serves anyone, read by it alone. */
+struct rt_file { dev_t dev; ino_t ino; char path[PATH_MAX]; };
+rt_file runtimes[8];
+int n_runtimes;
+/* a /proc/<pid>/exe link target without the " (deleted)" a replaced file gets (a runtime that kept running across a
+ * package upgrade, and the new runtime it starts, are both the runtime at that path) */
+bool exe_path(const char *link, char *out)
+{
+    ssize_t n = readlink(link, out, PATH_MAX - 1);
+    if (n <= 0) return false;
+    out[n] = 0;
+    static const char del[] = " (deleted)";
+    if ((size_t)n > sizeof del - 1 && !strcmp(out + n - (sizeof del - 1), del)) out[n - (sizeof del - 1)] = 0;
+    return true;
+}
+void runtimes_init()
+{
+    auto add = [](const char *p, bool link) {
+        if (n_runtimes >= 8 || !p[0]) return;
+        rt_file &r = runtimes[n_runtimes];
+        struct stat st;
+        if (stat(p, &st)) return;
+        if (link) { if (!exe_path(p, r.path)) r.path[0] = 0; }
+        else if (!realpath(p, r.path)) r.path[0] = 0;
+        r.dev = st.st_dev; r.ino = st.st_ino;
+        n_runtimes++;
+    };
+    add("/proc/self/exe", true);
+    /* this runtime's directory under both names (L2: across an upgrade, "<dir>/wine64-preloader (deleted)" is the
+     * runtime as much as "<dir>/titania (deleted)", and a listener running as wine64-preloader knows "titania") */
+    static char cand[4][PATH_MAX], own[2][PATH_MAX];   /* (the listener's small stack) */
+    if (n_runtimes && runtimes[0].path[0]) {
+        const char *sl = strrchr(runtimes[0].path, '/');
+        int dl = sl ? (int)(sl - runtimes[0].path) : 0;
+        snprintf(own[0], PATH_MAX, "%.*s/titania", dl, runtimes[0].path);
+        snprintf(own[1], PATH_MAX, "%.*s/wine64-preloader", dl, runtimes[0].path);
+        for (char *o : { own[0], own[1] }) {
+            if (!strcmp(o, runtimes[0].path) || n_runtimes >= 8) continue;
+            rt_file &r = runtimes[n_runtimes++];   /* by path alone: the file there may be the new one of an upgrade */
+            snprintf(r.path, PATH_MAX, "%s", o); r.dev = (dev_t)-1; r.ino = (ino_t)-1;
+        }
+    }
+    if (tt_other_runtime_candidates(cand)) for (auto &c : cand) add(c, false);
+}
+/* S1: the peer is a Titania process. The broker exports, installs and closes handles and drives windows for whoever
+ * asks, so a request is served only for a process that runs a Titania runtime (its /proc/<pid>/exe is one of
+ * `runtimes`); Titania's own access checks (the PROCESS_DUP_HANDLE right of the caller's process handles:
+ * DuplicateHandle, sync.cpp; the creator alone for HB_THREAD) run in that process, whose handle tables are its own.
+ * A program that does not speak through a Titania runtime is refused. This is not a boundary between programs of one
+ * user (review 141 H1): such code can run a Titania runtime itself (a PE that calls OpenProcess and DuplicateHandle,
+ * as Windows allows a same-user process), or exec one right after sending. pidfd: the process's pidfd (SO_PEERPIDFD,
+ * SCM_PIDFD), so a process that ended before the check cannot have left its pid to another one; -1 with
+ * need_pidfd: refused (it was reaped), without: an old kernel, the pid alone. Without a /proc of this namespace
+ * nothing can be checked and the uid decides, as before. */
+bool peer_is_titania(pid_t pid, int pidfd, bool need_pidfd)
+{
+    if (pid <= 0) return false;
+    if (pid == getpid()) return true;
+    char p[48]; snprintf(p, sizeof p, "/proc/%d/exe", (int)pid);
+    struct stat st;
+    if (stat(p, &st)) return tt_pidns_id() <= 1;   /* (gone, or no /proc of ours) */
+    bool ok = false;
+    for (int i = 0; i < n_runtimes && !ok; i++) ok = runtimes[i].dev == st.st_dev && runtimes[i].ino == st.st_ino;
+    if (!ok) {
+        char path[PATH_MAX];
+        if (exe_path(p, path)) for (int i = 0; i < n_runtimes && !ok; i++) ok = runtimes[i].path[0] && !strcmp(runtimes[i].path, path);
+    }
+    if (!ok) return false;
+    if (pidfd < 0) return !need_pidfd;
+    pollfd x = { pidfd, POLLIN, 0 };
+    return poll(&x, 1, 0) == 0;   /* (readable: it has ended, the pid checked may be another process's) */
+}
+/* the process that connected (a first filter, so silent non-Titania clients go at once; every request is checked again
+ * by its sender) */
+bool connector_ok(int c)
 {
     ucred cr; socklen_t cl = sizeof cr;
     if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &cr, &cl) || cr.uid != getuid()) return false;
@@ -129,9 +249,36 @@ bool serve(int c)
      * that binds it, read-only even), and Titania shares nothing across namespaces (their tables are apart).
      * A peer of an outer namespace has no pid here (0), one of an inner namespace another nsfs inode. */
     if (!peer_same_ns(cr.pid)) return false;
-    set_timeouts(c, 250);   /* the one listener thread: a client that sends nothing (or reads nothing) holds it up 250 ms at most */
-    hb_msg m; int fd;
-    if (!recv_msg(c, &m, &fd)) return false;
+    int pfd = -1; socklen_t pl = sizeof pfd;
+    bool need = true;
+    if (getsockopt(c, SOL_SOCKET, SO_PEERPIDFD, &pfd, &pl)) { pfd = -1; need = errno != ENOPROTOOPT; }   /* L1: only an old kernel may say nothing */
+    bool ok = peer_is_titania(cr.pid, pfd, need);
+    if (pfd >= 0) close(pfd);
+    return ok;
+}
+/* one request on c (readable); true: the connection was handed over (WINPRESENT, WINEMBED, WINMSG) and must stay
+ * open. need_pidfd: the socket passes the sender's pidfd (SO_PASSPIDFD). */
+bool serve(int c, bool need_pidfd)
+{
+    hb_msg m; int fd; pid_t sender; uid_t suid; int spfd;
+    alignas(16) CONTEXT ctx;   /* HB_THREAD's CONTEXT, in the request's record (R2: was a second record, 50 ms later at most) */
+    size_t ctx_got;
+    if (!recv_msg(c, &m, &fd, &sender, &suid, &spfd, MSG_DONTWAIT, &ctx, sizeof ctx, &ctx_got)) return false;
+    /* H1: the process that sent this request, not the one that connected (it may have handed the socket on, or run
+     * Titania only to connect) */
+    bool ok = suid == getuid() && peer_same_ns(sender) && peer_is_titania(sender, spfd, need_pidfd);
+    if (spfd >= 0) close(spfd);
+    if (!ok) { if (fd >= 0) close(fd); return false; }
+    /* the credentials were for this check: a connection handed over (window channels) or reading HB_THREAD's context
+     * gets no SCM_CREDENTIALS/SCM_PIDFD with its messages (the channels' control buffers hold one fd: MSG_CTRUNC made
+     * xwindow drop every message, and a pidfd would be installed per message). The listening socket set both; its
+     * connections inherit them (review 141 R1). */
+    int zero = 0;
+    setsockopt(c, SOL_SOCKET, SO_PASSPIDFD, &zero, sizeof zero);
+    setsockopt(c, SOL_SOCKET, SO_PASSCRED, &zero, sizeof zero);
+    int fl = fcntl(c, F_GETFL);
+    if (fl >= 0 && (fl & O_NONBLOCK)) fcntl(c, F_SETFL, fl & ~O_NONBLOCK);
+    set_timeouts(c, 50);   /* (replies fit the socket buffer) */
     hb_msg r = {}; r.op = m.op;
     int out_fd = -1;
     switch (m.op) {
@@ -169,10 +316,10 @@ bool serve(int c)
         return tt_xwin_serve_present(c, m.handle);
     case HB_WINEMBED:   /* the peer's window m.handle is a child of our window m.access: the connection becomes its embed channel */
         if (fd >= 0) close(fd);
-        if (!tt_xembed_serve(-1, m.handle, m.access, cr.pid)) { r.status = 1400; send_msg(c, r, -1); return false; }
+        if (!tt_xembed_serve(-1, m.handle, m.access, sender)) { r.status = 1400; send_msg(c, r, -1); return false; }
         if (!send_msg(c, r, -1)) return false;
         set_timeouts(c, 0);   /* the channel polls (review 104b L10) */
-        return tt_xembed_serve(c, m.handle, m.access, cr.pid);
+        return tt_xembed_serve(c, m.handle, m.access, sender);
     case HB_WINMSG:   /* another process talks to our windows (messages, queries): the connection gets a thread of its own */
         if (fd >= 0) close(fd); fd = -1;
         if (!tt_xwin_msg_admit(c)) { r.status = 1816 /* ERROR_NOT_ENOUGH_QUOTA: too many connections of that peer */; break; }
@@ -180,15 +327,10 @@ bool serve(int c)
         set_timeouts(c, 0);
         return tt_xwin_serve_messages(c);
     case HB_THREAD: {
-        if (!tt_spawn_thread_caller_ok(cr.pid)) { r.status = ERROR_ACCESS_DENIED; break; }
-        alignas(16) CONTEXT ctx;
+        if (!tt_spawn_thread_caller_ok(sender)) { r.status = ERROR_ACCESS_DENIED; break; }
         bool has_ctx = m.handle == TT_MT_GETCTX || m.handle == TT_MT_SETCTX;
         if (has_ctx && m.access != (TT_64 ? 0x8664u : 0x14Cu)) { r.status = ERROR_NOT_SUPPORTED; break; }   /* the other runtime's CONTEXT */
-        if (has_ctx) {
-            ssize_t n;
-            do n = recv(c, &ctx, sizeof ctx, 0); while (n < 0 && errno == EINTR);
-            if (n != (ssize_t)sizeof ctx) { r.status = ERROR_INVALID_PARAMETER; break; }
-        }
+        if (ctx_got != (has_ctx ? sizeof ctx : 0)) { r.status = ERROR_INVALID_PARAMETER; break; }
         DWORD out = 0;
         r.status = (int32_t)tt_main_thread_op((int)m.handle, m.flags, has_ctx ? &ctx : NULL, &out);
         r.handle = out;
@@ -204,14 +346,60 @@ bool serve(int c)
     if (out_fd >= 0) close(out_fd);
     return false;
 }
+bool listen_pidfd;   /* the listening socket passes pidfds (SO_PASSPIDFD; not on old kernels); set before the listener starts */
+/* test hook (TITANIA_TEST_HOOKS=1): ms the variable names, slept where a loaded machine preempts (review 141 R1) */
+int test_delay(const char *var)
+{
+    const char *h = getenv("TITANIA_TEST_HOOKS"), *v = getenv(var);
+    return h && *h == '1' && v ? atoi(v) : 0;
+}
+/* M2: one thread, a poll loop over the listening socket and the clients that have not sent their request yet (each
+ * has 5 s; at most 64, the oldest goes). SOCK_SEQPACKET delivers a request whole, so a readable client is served at
+ * once and nobody waits for a client that sends nothing (it held every request to this process 250 ms before). */
 void *listener(void *arg)
 {
     int s = (int)(intptr_t)arg;
     pthread_setname_np(pthread_self(), "tt-hbroker");
+    runtimes_init();
+    const int accept_delay = test_delay("TITANIA_TEST_HB_ACCEPT_DELAY");   /* between accept and the connector's check */
+    enum { MAXC = 64 };
+    struct client { int fd; uint64_t deadline; } cl[MAXC];
+    int n = 0;
+    pollfd p[MAXC + 1];
+    auto now_ms = [] { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; };
+    uint64_t no_accept_until = 0;   /* L9: out of descriptors, the listening socket stays readable: wait before the next accept */
     for (;;) {
-        int c = accept4(s, NULL, NULL, SOCK_CLOEXEC);
-        if (c < 0) { if (errno == EINTR || errno == ECONNABORTED) continue; return NULL; }
-        if (!serve(c)) close(c);
+        uint64_t now = now_ms(), first = ~0ull;
+        bool accepting = now >= no_accept_until;
+        if (!accepting) first = no_accept_until;
+        p[0] = { accepting ? s : -1, POLLIN, 0 };
+        for (int i = 0; i < n; i++) { p[i + 1] = { cl[i].fd, POLLIN, 0 }; if (cl[i].deadline < first) first = cl[i].deadline; }
+        int wait = first != ~0ull ? (first > now ? (int)(first - now) : 0) : -1;
+        int r = poll(p, (nfds_t)n + 1, wait);
+        if (r < 0) { if (errno == EINTR) continue; return NULL; }
+        now = now_ms();
+        /* in the order they connected, as the listener took them before */
+        int kept = 0;
+        for (int i = 0; i < n; i++) {
+            if (!p[i + 1].revents && cl[i].deadline > now) { cl[kept++] = cl[i]; continue; }
+            if (!p[i + 1].revents || !serve(cl[i].fd, listen_pidfd)) close(cl[i].fd);
+        }
+        n = kept;
+        if (!(p[0].revents & POLLIN)) continue;
+        for (;;) {
+            int c = accept4(s, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+            if (c < 0) {
+                if (errno == EINTR || errno == ECONNABORTED) continue;
+                if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) no_accept_until = now_ms() + 100;
+                break;   /* (EAGAIN: all taken) */
+            }
+            if (accept_delay) usleep((useconds_t)accept_delay * 1000);
+            /* (no setsockopt here: c has SO_PASSCRED/SO_PASSPIDFD from the listening socket since accept, R1: set
+             * here, a request sent between accept and that setsockopt came without credentials and was refused) */
+            if (!connector_ok(c)) { close(c); continue; }
+            if (n == MAXC) { close(cl[0].fd); memmove(cl, cl + 1, (size_t)--n * sizeof *cl); }   /* full: the oldest goes */
+            cl[n++] = { c, now + 5000 };
+        }
     }
 }
 int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *keep = NULL)
@@ -239,6 +427,8 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
         }
         usleep(10000);
     }
+    static const int send_delay = test_delay("TITANIA_TEST_HB_SEND_DELAY");   /* (test hook: the listener accepts first) */
+    if (send_delay) usleep((useconds_t)send_delay * 1000);
     bool ok = send_msg(s, m, fd) && recv_msg(s, reply, reply_fd);
     if (keep && ok && !reply->status) { set_timeouts(s, 0); *keep = s; } else close(s);
     if (!ok) return win && (errno == EAGAIN || errno == EWOULDBLOCK) ? 1460 /* the setup timed out */ : 109 /* ERROR_BROKEN_PIPE */;
@@ -426,6 +616,16 @@ void tt_hbroker_start(void)
     int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (s < 0) return;
     unlink(a.sun_path);   /* the name is this process's alone: a file there is a dead namesake's */
+    fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK);
+    /* R1: every request carries its sender (SCM_CREDENTIALS, SCM_PIDFD; serve checks it). Set on the listening
+     * socket, so connections have it from their first message: the kernel stamps a message when it is sent, and
+     * accepted sockets inherit both flags (sockets not yet accepted are stamped anyway). Set per accepted socket,
+     * a client that sent between accept and that setsockopt (the listener preempted, load 13+) was refused. */
+    int one = 1;
+    listen_pidfd = !setsockopt(s, SOL_SOCKET, SO_PASSPIDFD, &one, sizeof one);
+    if ((!listen_pidfd && errno != ENOPROTOOPT) || setsockopt(s, SOL_SOCKET, SO_PASSCRED, &one, sizeof one)) {
+        tt_log("handle broker: SO_PASSCRED/SO_PASSPIDFD: %s\n", strerror(errno)); close(s); return;
+    }
     if (bind(s, (sockaddr *)&a, al) || listen(s, 64)) { tt_log("handle broker: %s: %s\n", a.sun_path, strerror(errno)); close(s); return; }
     pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 128 << 10);
@@ -525,7 +725,12 @@ DWORD tt_hbroker_thread_op(pid_t pid, int op, DWORD arg, CONTEXT *c, DWORD *out)
     alignas(16) CONTEXT tmp;
     if (has_ctx) memcpy(&tmp, c, sizeof tmp);
     hb_msg r; int fd = -1;
-    bool ok = send_msg(s, m, -1) && (!has_ctx || send(s, &tmp, sizeof tmp, MSG_NOSIGNAL) == (ssize_t)sizeof tmp) && recv_msg(s, &r, &fd);
+    /* R2: the request and its CONTEXT in one record (two records failed when we were preempted between them) */
+    iovec v[2] = { { &m, sizeof m }, { &tmp, sizeof tmp } };
+    msghdr h = {}; h.msg_iov = v; h.msg_iovlen = has_ctx ? 2 : 1;
+    ssize_t sent;
+    do sent = sendmsg(s, &h, MSG_NOSIGNAL); while (sent < 0 && errno == EINTR);
+    bool ok = sent == (ssize_t)(sizeof m + (has_ctx ? sizeof tmp : 0)) && recv_msg(s, &r, &fd);
     if (fd >= 0) close(fd);
     DWORD err = ok ? (DWORD)r.status : ERROR_ACCESS_DENIED;   /* (no answer: it is ending) */
     if (!err && op == TT_MT_GETCTX) {

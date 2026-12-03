@@ -1012,7 +1012,8 @@ static WINAPI NTSTATUS_ tt_NtQueryObject(HANDLE h, int cls, void *buf, ULONG len
 static WINAPI NTSTATUS_ tt_NtDuplicateObject(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst, DWORD access, ULONG attrs, ULONG opts)
 {
     FN(dh, "kernel32", DuplicateHandle, BOOL (WINAPI *DuplicateHandle_t)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD));
-    return dh(sp, src, tp, dst, access, (attrs & 2) != 0, opts) ? ST_SUCCESS : ST_INVALID_HANDLE;
+    if (dh(sp, src, tp, dst, access, (attrs & 2) != 0, opts)) return ST_SUCCESS;
+    return tt_get_last_error() == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : ST_INVALID_HANDLE;   /* S1: no PROCESS_DUP_HANDLE */
 }
 /* NT timeouts: NULL = infinite, negative = relative 100 ns, positive = absolute FILETIME */
 static DWORD timeout_ms(const LONGLONG *t)
