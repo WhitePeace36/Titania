@@ -154,6 +154,35 @@ int main(void)
         CHECK(CM_Get_DevNode_PropertyW(xbox->inst, &DEVPKEY_Device_ContainerId, &t, (BYTE *)&c2, &l, 0) == CR_SUCCESS && !IsEqualGUID(&c1, &c2), "the Xbox pad: a container of its own");
     }
 
+    /* CM_Open_Device_Interface_Key(_Ex)W: the interface's Device Parameters key (GameInput's per-device settings).
+     * Bug: missing (an i386 import stub that did not pop its arguments) */
+    {
+        HKEY k = (HKEY)1;
+        CHECK(CM_Open_Device_Interface_KeyW(xbox->path, KEY_READ, RegDisposition_OpenExisting, &k, 0) == CR_NO_SUCH_REGISTRY_KEY && !k, "interface key before it exists");
+        CHECK(CM_Open_Device_Interface_KeyW(xbox->path, KEY_ALL_ACCESS, RegDisposition_OpenAlways, &k, 0) == CR_SUCCESS && k, "interface key created");
+        DWORD v = 7;
+        CHECK(RegSetValueExW(k, L"TestValue", 0, REG_DWORD, (BYTE *)&v, 4) == 0, "write a value");
+        RegCloseKey(k);
+        HKEY k2 = NULL; DWORD got = 0, gl = 4;
+        CHECK(CM_Open_Device_Interface_Key_ExW(xbox->path, KEY_READ, RegDisposition_OpenExisting, &k2, 0, NULL) == CR_SUCCESS && k2, "Ex opens it");
+        CHECK(k2 && RegQueryValueExW(k2, L"TestValue", NULL, NULL, (BYTE *)&got, &gl) == 0 && got == 7, "the value is there");
+        if (k2) RegCloseKey(k2);
+        WCHAR rp[400]; swprintf(rp, 400, L"SYSTEM\\CurrentControlSet\\Control\\DeviceClasses\\{ec87f1e3-c13b-4100-b5f7-8b84d54260cb}\\##?#%ls\\#\\Device Parameters", xbox->path + 4);
+        k2 = NULL;
+        CHECK(RegOpenKeyExW(HKEY_LOCAL_MACHINE, rp, 0, KEY_READ, &k2) == 0, "where Windows keeps it");
+        if (k2) RegCloseKey(k2);
+        char pa[300]; WideCharToMultiByte(CP_ACP, 0, xbox->path, -1, pa, 300, NULL, NULL);
+        k2 = NULL;
+        CHECK(CM_Open_Device_Interface_KeyA(pa, KEY_READ, RegDisposition_OpenExisting, &k2, 0) == CR_SUCCESS && k2, "the A variant");
+        if (k2) RegCloseKey(k2);
+        k = (HKEY)1;
+        CHECK(CM_Open_Device_Interface_KeyW(L"\\\\?\\usb#vid_0000&pid_0000#1#{ec87f1e3-c13b-4100-b5f7-8b84d54260cb}", KEY_READ, RegDisposition_OpenAlways, &k, 0) == CR_NO_SUCH_DEVICE_INTERFACE && !k, "unknown interface");
+        CHECK(CM_Open_Device_Interface_KeyW(NULL, KEY_READ, RegDisposition_OpenAlways, &k, 0) == CR_INVALID_POINTER, "NULL path");
+        CHECK(CM_Open_Device_Interface_KeyW(xbox->path, KEY_READ, RegDisposition_OpenAlways, NULL, 0) == CR_INVALID_POINTER, "NULL key");
+        CHECK(CM_Open_Device_Interface_KeyW(xbox->path, KEY_READ, RegDisposition_OpenAlways, &k, 1) == CR_INVALID_FLAG, "flags");
+        CHECK(CM_Open_Device_Interface_KeyW(xbox->path, KEY_READ, 2, &k, 0) == CR_INVALID_DATA, "disposition 2");
+    }
+
     HANDLE h = CreateFileW(xbox->path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
     HANDLE hs = CreateFileW(xbox->path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     HANDLE ro = CreateFileW(xbox->path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);

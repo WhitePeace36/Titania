@@ -1219,6 +1219,46 @@ static WINAPI CONFIGRET tt_CM_Open_Class_Key_ExW(const GUID *cls, const WCHAR *n
     return r == 0 ? CR_SUCCESS : r == 2 ? CR_NO_SUCH_REGISTRY_KEY : CR_REGISTRY_ERROR;
 }
 
+/* the interface's "Device Parameters" key: Control\DeviceClasses\{class}\##?#<path>\#\Device Parameters (the "#" key
+ * is the empty reference string's), as SetupDiCreateDeviceInterfaceRegKey makes it; RegDisposition_OpenExisting (1)
+ * fails with CR_NO_SUCH_REGISTRY_KEY until something created it. GameInput reads its per-device settings there.
+ * Bug: missing; on i386 the import stub then returned without popping its arguments (GameInputRedist.dll jumped to 1). */
+static WINAPI CONFIGRET tt_CM_Open_Device_Interface_Key_ExW(const WCHAR *path, DWORD access, DWORD disp, HANDLE *key, ULONG flags, HANDLE machine)
+{
+    (void)machine;
+    if (!path || !key) return CR_INVALID_POINTER;
+    *key = NULL;
+    if (flags) return CR_INVALID_FLAG;
+    if (disp > 1) return CR_INVALID_DATA;
+    std::string p8 = w2s(path);
+    int ni = find_iface(p8.c_str(), false);
+    if (ni < 0) ni = find_iface(p8.c_str(), true);
+    if (ni < 0) return CR_NO_SUCH_DEVICE_INTERFACE;
+    Node n = node_copy(ni);
+    std::string ip = iface_path(n), cls = ip.substr(ip.rfind('#') + 1);
+    std::string path_key = "SYSTEM\\CurrentControlSet\\Control\\DeviceClasses\\" + cls + "\\##?#" + ip.substr(4) + "\\#\\Device Parameters";
+    typedef LONG (WINAPI *create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
+    typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+    tt::U16 wp(path_key.c_str());
+    LONG r;
+    if (disp == 1 /* RegDisposition_OpenExisting */) r = ((open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW"))((HANDLE)(ULONG_PTR)0x80000002, wp, 0, access, key);
+    else r = ((create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW"))((HANDLE)(ULONG_PTR)0x80000002, wp, 0, NULL, 0, access, NULL, key, NULL);
+    if (r) *key = NULL;
+    return r == 0 ? CR_SUCCESS : r == 2 ? CR_NO_SUCH_REGISTRY_KEY : r == 5 ? CR_ACCESS_DENIED : CR_REGISTRY_ERROR;
+}
+static WINAPI CONFIGRET tt_CM_Open_Device_Interface_KeyW(const WCHAR *path, DWORD access, DWORD disp, HANDLE *key, ULONG flags)
+{
+    return tt_CM_Open_Device_Interface_Key_ExW(path, access, disp, key, flags, NULL);
+}
+static WINAPI CONFIGRET tt_CM_Open_Device_Interface_KeyA(const char *path, DWORD access, DWORD disp, HANDLE *key, ULONG flags)
+{
+    if (!path) { if (key) *key = NULL; return CR_INVALID_POINTER; }
+    WCHAR *w = tt_acp2w(path, -1);
+    CONFIGRET r = tt_CM_Open_Device_Interface_Key_ExW(w, access, disp, key, flags, NULL);
+    free(w);
+    return r;
+}
+
 /* ================================================================== notifications */
 
 namespace {
@@ -1447,7 +1487,7 @@ static WINAPI BOOL tt_UnregisterDeviceNotification(HANDLE h)
     TT_X(CM_Get_DevNode_Property_ExW), TT_X(CM_Get_DevNode_Registry_PropertyW), TT_X(CM_Get_DevNode_Registry_PropertyA), \
     TT_X(CM_Get_Device_Interface_List_SizeW), TT_X(CM_Get_Device_Interface_List_SizeA), TT_X(CM_Get_Device_Interface_ListW), \
     TT_X(CM_Get_Device_Interface_ListA), TT_X(CM_Get_Device_Interface_PropertyW), TT_X(CM_MapCrToWin32Err), \
-    TT_X(CM_Enumerate_Classes), TT_X(CM_Get_Class_PropertyW), TT_X(CM_Open_Class_Key_ExW), \
+    TT_X(CM_Enumerate_Classes), TT_X(CM_Get_Class_PropertyW), TT_X(CM_Open_Class_Key_ExW), TT_X(CM_Open_Device_Interface_Key_ExW), TT_X(CM_Open_Device_Interface_KeyW), TT_X(CM_Open_Device_Interface_KeyA), \
     TT_X(CM_Register_Notification), TT_X(CM_Unregister_Notification)
 
 TT_EXPORTS("cfgmgr32", cfgmgr32, CM_EXPORTS)
