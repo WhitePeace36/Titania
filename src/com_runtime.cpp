@@ -241,11 +241,31 @@ GUID treat_as(const GUID &clsid)
     }
     return cur;
 }
+HRESULT server_class_object(WCHAR *path, const GUID &clsid, const GUID &iid, void **out);
+/* classes every Windows registers for its own system DLLs, served by Titania's builtin DLL or the native one that takes
+ * its place (DirectDraw: d7vk, src/proton.cpp), so activation goes through the DLL search like Windows' registry path:
+ * CLSID_DirectDraw, CLSID_DirectDraw7, CLSID_DirectDrawClipper */
+const char16_t *system_class_server(const GUID &c)
+{
+    static const GUID dd = { 0xd7b70ee0, 0x4340, 0x11cf, { 0xb0, 0x63, 0x00, 0x20, 0xaf, 0xc2, 0xcd, 0x35 } },
+                      dd7 = { 0x3c305196, 0x50db, 0x11d3, { 0x9c, 0xfe, 0x00, 0xc0, 0x4f, 0xd9, 0x30, 0xc5 } },
+                      clip = { 0x593817a0, 0x7db3, 0x11cf, { 0xa2, 0xde, 0x00, 0xaa, 0x00, 0xb9, 0x33, 0x56 } };
+    if (c == dd || c == dd7 || c == clip) return u"C:\\windows\\system32\\ddraw.dll";
+    return nullptr;
+}
 HRESULT inproc_from_registry(const GUID &clsid, DWORD ctx, const GUID &iid, void **out)
 {
     WCHAR path[1024];
     bool found = ((ctx & CLSCTX_INPROC_SERVER) && class_value(clsid, "\\InprocServer32", path, sizeof path)) ||
                  ((ctx & CLSCTX_INPROC_HANDLER) && class_value(clsid, "\\InprocHandler32", path, sizeof path));
+    if (!found && (ctx & CLSCTX_INPROC_SERVER)) {
+        if (const char16_t *sys = system_class_server(clsid)) {
+            size_t i = 0;
+            for (; sys[i] && i + 1 < sizeof path / sizeof *path; i++) path[i] = (WCHAR)sys[i];
+            path[i] = 0;
+            found = true;
+        }
+    }
     if (!found) {
         if (ctx & CLSCTX_LOCAL_SERVER) {
             HRESULT hr = orpc::local_class_object(clsid, iid, out);
@@ -255,6 +275,10 @@ HRESULT inproc_from_registry(const GUID &clsid, DWORD ctx, const GUID &iid, void
                  clsid.d4[0], clsid.d4[1], clsid.d4[2], clsid.d4[3], clsid.d4[4], clsid.d4[5], clsid.d4[6], clsid.d4[7], (unsigned)ctx);
         return REGDB_E_CLASSNOTREG;
     }
+    return server_class_object(path, clsid, iid, out);
+}
+HRESULT server_class_object(WCHAR *path, const GUID &clsid, const GUID &iid, void **out)
+{
     WCHAR *p = path;                                        /* "quoted path" */
     if (*p == '"') { p++; for (WCHAR *q = p; *q; q++) if (*q == '"') { *q = 0; break; } }
     typedef HMODULE (WINAPI *loadlib_t)(const WCHAR *, HANDLE, DWORD);
