@@ -155,11 +155,13 @@ static bool frame_ok(EXCEPTION_REGISTRATION_RECORD *f)
 
 /* ------------------------------------------------------------------ dispatch */
 
-static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx)
+/* region: the no-suspend state at the raise, back when the filter continues the code (bug: it stayed 0, the code's
+ * region left -1) */
+static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked)
 {
     EXCEPTION_POINTERS ep = { rec, ctx };
-    if (tt_dbg_on) { if (tt_dbg_exception(rec, ctx, false, false)) restore_context(ctx); }   /* the debugger's second chance (seh.cpp) */
-    else if (call_top_filter(&ep) == -1) restore_context(ctx);   /* EXCEPTION_CONTINUE_EXECUTION */
+    if (tt_dbg_on) { if (tt_dbg_exception(rec, ctx, false, false)) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx); } }   /* the debugger's second chance (seh.cpp) */
+    else if (call_top_filter(&ep) == -1) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx); }   /* EXCEPTION_CONTINUE_EXECUTION */
     tt_module *m = tt_find_module_by_addr(rec->ExceptionAddress);
     tt_log("unhandled exception %#x at %p (%s+%#lx)", rec->ExceptionCode, rec->ExceptionAddress, m ? m->name : "?",
            m ? (unsigned long)((uint8_t *)rec->ExceptionAddress - m->base) : 0ul);
@@ -178,6 +180,7 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
  * the top frame, and the next exception loops forever. A nested exception raised inside a
  * handler meets the record and is told which frame was being handled (ExceptionNestedException). */
 #define EXCEPTION_NESTED_CALL 0x10
+static __thread int dispatch_held;   /* tt_nosuspend at the raise of the dispatch calling a handler (guard_handler) */
 struct nest_record { EXCEPTION_REGISTRATION_RECORD r; EXCEPTION_REGISTRATION_RECORD *frame; };
 static EXCEPTION_DISPOSITION CDECL nested_handler(EXCEPTION_RECORD *rec, EXCEPTION_REGISTRATION_RECORD *frame, CONTEXT *ctx, void *dc)
 {
@@ -225,6 +228,7 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
     for (EXCEPTION_REGISTRATION_RECORD *f = chain_head(); f && f != REG_END; f = f->Next) {
         if (!frame_ok(f)) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
         void *dispatcher = nullptr;
+        dispatch_held = region.count;
         EXCEPTION_DISPOSITION r = call_handler(f, rec, ctx, &dispatcher);
         if (f == nested) { rec->ExceptionFlags &= ~EXCEPTION_NESTED_CALL; nested = nullptr; }
         if (r == ExceptionNestedException) {
@@ -243,7 +247,7 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
         if (r != ExceptionContinueSearch && r != ExceptionNestedException)
             tt_log("exception handler %p returned invalid disposition %d\n", (void *)f->Handler, r);
     }
-    unhandled(rec, ctx);
+    unhandled(rec, ctx, region.count, region.blocked);
 }
 
 extern "C" void __attribute__((noreturn)) tt_raise_exception_impl32(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx)
@@ -284,6 +288,43 @@ extern "C" void __attribute__((noreturn)) tt_rtl_unwind_impl32(void *end, void *
     }
     ctx->Eax = (DWORD)(uintptr_t)retval;
     restore_context(ctx);
+}
+
+/* tt_seh_guard: a registration record whose handler takes what reaches it (and its filter accepts) like an __except:
+ * RtlUnwind to it runs the handlers above it, then the jump back into tt_seh_guard. Rule (include/titania.h): no
+ * Titania lock or no-suspend region held between the guard and the program code; one held (the dispatch's count above
+ * the guard's) makes it decline, logged: the walk goes on as without the guard (bug: the jump left the lock held). */
+struct seh_guard { EXCEPTION_REGISTRATION_RECORD r; jmp_buf jb; tt_seh_filter_fn filter; void *fctx; DWORD code; int nosuspend, ns_blocked; };
+static EXCEPTION_DISPOSITION CDECL guard_handler(EXCEPTION_RECORD *rec, EXCEPTION_REGISTRATION_RECORD *frame, CONTEXT *ctx, void *dc)
+{
+    (void)ctx; (void)dc;
+    if (rec->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) return ExceptionContinueSearch;
+    seh_guard *g = (seh_guard *)frame;
+    if (g->filter && !g->filter(rec, g->fctx)) return ExceptionContinueSearch;
+    if (dispatch_held > g->nosuspend) {
+        static int logged;
+        if (!logged++) tt_log("tt_seh_guard: host frames hold a lock: exception %#x not caught\n", rec->ExceptionCode);
+        return ExceptionContinueSearch;
+    }
+    tt_RtlUnwind(frame, nullptr, rec, nullptr);
+    g->code = rec->ExceptionCode;
+    tt_nosuspend = g->nosuspend; tt_ns_blocked = g->ns_blocked;
+    longjmp(g->jb, 1);
+}
+bool __attribute__((noinline)) tt_seh_guard(void (*fn)(void *), void *arg, tt_seh_filter_fn filter, void *fctx, DWORD *code)
+{
+    seh_guard g;
+    g.r.Handler = guard_handler; g.r.Next = chain_head();
+    g.filter = filter; g.fctx = fctx; g.code = 0; g.nosuspend = tt_nosuspend; g.ns_blocked = tt_ns_blocked;
+    if (setjmp(g.jb)) {
+        chain_set(((volatile seh_guard *)&g)->r.Next);
+        if (code) *code = ((volatile seh_guard *)&g)->code;
+        return false;
+    }
+    chain_set(&g.r);
+    fn(arg);
+    chain_set(g.r.Next);
+    return true;
 }
 
 /* ------------------------------------------------------------------ signals */
@@ -538,6 +579,30 @@ static CDECL void tt___fastfail(unsigned code) { tt_log("__fastfail(%u)\n", code
 static WINAPI void tt_RaiseFailFastException(EXCEPTION_RECORD *r, CONTEXT *c, DWORD f)
 { (void)c; (void)f; tt_log("RaiseFailFastException(%#x)\n", r ? r->ExceptionCode : 0); tt_exit_process((int)0xC0000409); }
 
+/* tests/seh.c, seh32.c: tt_seh_guard around a program callback; only != 0: the one code it catches. 0: it returned.
+ * only == 0x7E570001 with TITANIA_TEST_HOOKS=1: any code, the callback runs inside a no-suspend region (a lock the
+ * host frames hold); without the hooks 0xFFFFFFFF */
+struct guard_test { void (WINAPI *cb)(void *); void *arg; bool held; };
+static void guard_test_call(void *p)
+{
+    guard_test *t = (guard_test *)p;
+    if (t->held) tt_nosuspend_enter();
+    t->cb(t->arg);
+    if (t->held) tt_nosuspend_leave();
+}
+static bool guard_test_filter(const EXCEPTION_RECORD *rec, void *ctx) { return rec->ExceptionCode == *(DWORD *)ctx; }
+static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg, DWORD only)
+{
+    guard_test t = { cb, arg, only == 0x7E570001 };
+    if (t.held) {
+        const char *h = getenv("TITANIA_TEST_HOOKS");
+        if (!h || strcmp(h, "1")) return 0xFFFFFFFF;
+        only = 0;
+    }
+    DWORD code = 0;
+    return tt_seh_guard(guard_test_call, &t, only ? guard_test_filter : nullptr, &only, &code) ? 0 : code;
+}
+
 TT_EXPORTS("kernel32", seh,
     { "RtlCaptureContext", (void *)tt_RtlCaptureContext },
     { "RaiseException", (void *)tt_RaiseException }, { "RtlRaiseException", (void *)tt_RtlRaiseException },
@@ -547,6 +612,7 @@ TT_EXPORTS("kernel32", seh,
     { "RtlAddVectoredExceptionHandler", (void *)tt_AddVectoredExceptionHandler },
     { "RtlRemoveVectoredExceptionHandler", (void *)tt_RemoveVectoredExceptionHandler },
     TT_X(RtlExitUserThread), TT_X(RaiseFailFastException))
+TT_EXPORTS("kernel32", seh_test, TT_X(TitaniaSehGuardTest))
 
 TT_EXPORTS("msvcrt", seh_crt,
     { "_setjmp", (void *)tt__setjmp }, { "_setjmp3", (void *)tt__setjmp3 }, { "setjmp", (void *)tt__setjmp },

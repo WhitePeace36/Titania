@@ -231,7 +231,146 @@ static int exec_faults(void)
     return ok;
 }
 
-int main(void) {
+/* tt_seh_guard (src/seh.cpp), the catch point builtins put around program callbacks (RPC server routines), through
+ * kernel32's TitaniaSehGuardTest(callback, arg, only code or 0): an exception the program does not handle becomes the
+ * guard's result after the frames in between are unwound (__finally runs), not the end of the process */
+typedef DWORD (WINAPI *guard_test_t)(void (WINAPI *)(void *), void *, DWORD);
+static guard_test_t guard_test;
+static int g_finally, g_after, g_count;
+static DWORD g_inner;
+static void WINAPI g_ok(void *p) { (*(int *)p)++; }
+static void WINAPI g_raise(void *p)
+{
+    __try {
+        __try { RaiseException((DWORD)(ULONG_PTR)p, 0, 0, NULL); g_after++; }
+        __except (EXCEPTION_CONTINUE_SEARCH) { g_after++; }   /* a program filter that declines it */
+    }
+    __finally { g_finally++; }
+}
+static void WINAPI g_fault(void *p) { (void)p; __try { poke((volatile int *)0x18, 1); g_after++; } __finally { g_finally++; } }
+static void WINAPI g_handled(void *p) { __try { RaiseException(0xE0000004, 0, 0, NULL); } __except (EXCEPTION_EXECUTE_HANDLER) { (*(int *)p)++; } }
+static void WINAPI g_nested(void *p)
+{
+    (void)p;
+    g_inner = guard_test(g_raise, (void *)0xE0000002, 0);   /* the inner guard takes its own */
+    RaiseException(0xE0000003, 0, 0, NULL);                 /* the outer one this */
+    g_after++;
+}
+static int g_in_filter(void)   /* a guard inside an __except filter: a nested dispatch */
+{
+    g_inner = guard_test(g_raise, (void *)0xE0000009, 0);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+/* review 165 H1: only the innermost guard, and only where the walk passed no program frame. The unhandled exception
+ * filter continues the code: a guard that took it would return its code instead */
+static int g_uef_n, g_p1_filter, g_p1_finally;
+static DWORD g_uef_code;
+static LONG WINAPI g_uef(EXCEPTION_POINTERS *ep) { g_uef_n++; g_uef_code = ep->ExceptionRecord->ExceptionCode; return EXCEPTION_CONTINUE_EXECUTION; }
+static int g_p1_filt(void) { g_p1_filter++; return EXCEPTION_CONTINUE_SEARCH; }
+static void WINAPI g_p2(void *p) { (void)p; RaiseException(0xE00000C3, 0, 0, NULL); }
+static void WINAPI g_p1(void *p)   /* outer guard -> P1 -> inner guard declining -> P2 raises */
+{
+    (void)p;
+    __try { __try { g_inner = guard_test(g_p2, NULL, 0xE00000D4); } __except (g_p1_filt()) { } }
+    __finally { g_p1_finally++; }
+}
+static BOOL WINAPI g_once_cb(INIT_ONCE *o, void *p, void **c) { (void)o; (void)p; (void)c; RaiseException(0xE00000C5, 0, 0, NULL); return TRUE; }
+static void WINAPI g_api(void *p)   /* guard -> P1 -> a Titania API -> a program callback raises */
+{
+    (void)p;
+    __try { __try { INIT_ONCE once = INIT_ONCE_STATIC_INIT; InitOnceExecuteOnce(&once, g_once_cb, NULL, NULL); } __except (g_p1_filt()) { } }
+    __finally { g_p1_finally++; }
+}
+/* review 165 M3: each fiber has its own guards. A's guard returns while B's is set; B's then still takes B's raise */
+static void *fb_main, *fb_b;
+static DWORD fb_code = 1;
+static void WINAPI fb_cb_b(void *p) { (void)p; SwitchToFiber(fb_main); RaiseException(0xE00000F1, 0, 0, NULL); }
+static void WINAPI fb_proc_b(void *p) { (void)p; fb_code = guard_test(fb_cb_b, NULL, 0); for (;;) SwitchToFiber(fb_main); }
+static void WINAPI fb_cb_a(void *p) { (void)p; SwitchToFiber(fb_b); }
+static DWORD WINAPI fb_thread(void *p)
+{
+    (void)p;
+    fb_main = ConvertThreadToFiber(NULL);
+    fb_b = CreateFiber(0, fb_proc_b, NULL);
+    DWORD a = guard_test(fb_cb_a, NULL, 0);
+    SwitchToFiber(fb_b);
+    DeleteFiber(fb_b);
+    ConvertFiberToThread();
+    return a;
+}
+static int guard_order_tests(void)
+{
+    int ok = 1;
+    LPTOP_LEVEL_EXCEPTION_FILTER old = SetUnhandledExceptionFilter(g_uef);
+    g_uef_n = g_p1_filter = g_p1_finally = 0; g_inner = 1;
+    DWORD c = guard_test(g_p1, NULL, 0);
+    if (c || g_uef_n != 1 || g_uef_code != 0xE00000C3 || g_inner || g_p1_finally != 1) {
+        printf("guard: an outer guard took what the inner declined: %#lx uef %d inner %#lx finally %d\n", c, g_uef_n, g_inner, g_p1_finally); ok = 0;
+    }
+    g_uef_n = g_p1_filter = g_p1_finally = 0;
+    c = guard_test(g_api, NULL, 0);
+    if (c || g_uef_n != 1 || g_uef_code != 0xE00000C5 || g_p1_finally != 1) {
+        printf("guard: taken past program frames above an API: %#lx uef %d finally %d\n", c, g_uef_n, g_p1_finally); ok = 0;
+    }
+    /* review 165 M2: a lock held between the guard and the program code (test hook): not taken */
+    g_uef_n = g_finally = g_after = 0;
+    c = guard_test(g_raise, (void *)0xE00000C7, 0x7E570001);
+    if (c == 0xFFFFFFFF) printf("guard: lock case skipped (TITANIA_TEST_HOOKS=1)\n");
+    else if (c || g_uef_n != 1 || g_finally != 1 || g_after != 1) { printf("guard: taken with a lock held: %#lx uef %d finally %d after %d\n", c, g_uef_n, g_finally, g_after); ok = 0; }
+    HANDLE t = CreateThread(NULL, 0, fb_thread, NULL, 0, NULL);
+    DWORD a = 1;
+    WaitForSingleObject(t, 20000); GetExitCodeThread(t, &a); CloseHandle(t);
+    if (a || fb_code != 0xE00000F1) { printf("guard: fibers %#lx %#lx\n", a, fb_code); ok = 0; }
+    SetUnhandledExceptionFilter(old);
+    return ok;
+}
+static int guard_tests(void)
+{
+    int ok = 1, n = 0;
+    guard_test = (guard_test_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaSehGuardTest");
+    if (!guard_test) { printf("guard: no TitaniaSehGuardTest\n"); return 0; }
+    if (guard_test(g_ok, &n, 0) != 0 || n != 1) { printf("guard: return %d\n", n); ok = 0; }
+    g_finally = g_after = 0;
+    DWORD c = guard_test(g_raise, (void *)0xE0000001, 0);
+    if (c != 0xE0000001 || g_finally != 1 || g_after) { printf("guard: raise %#lx finally %d after %d\n", c, g_finally, g_after); ok = 0; }
+    g_finally = g_after = 0;
+    c = guard_test(g_fault, NULL, 0);
+    if (c != 0xC0000005 || g_finally != 1 || g_after) { printf("guard: fault %#lx finally %d after %d\n", c, g_finally, g_after); ok = 0; }
+    n = 0;   /* the program's own handler comes first */
+    if ((c = guard_test(g_handled, &n, 0)) != 0 || n != 1) { printf("guard: handled %#lx %d\n", c, n); ok = 0; }
+    g_finally = g_after = 0; g_inner = 0;
+    c = guard_test(g_nested, NULL, 0);
+    if (c != 0xE0000003 || g_inner != 0xE0000002 || g_finally != 1 || g_after) { printf("guard: nested %#lx inner %#lx\n", c, g_inner); ok = 0; }
+    if ((c = guard_test(g_raise, (void *)0xE0000005, 0xE0000005)) != 0xE0000005) { printf("guard: filter %#lx\n", c); ok = 0; }
+    g_inner = 0; c = 0;
+    __try { RaiseException(0xE0000008, 0, 0, NULL); }
+    __except (g_in_filter()) { c = GetExceptionCode(); }
+    if (c != 0xE0000008 || g_inner != 0xE0000009) { printf("guard: in a filter %#lx inner %#lx\n", c, g_inner); ok = 0; }
+    /* afterwards the dispatcher is as before: an ordinary __except still takes a fault */
+    c = 0;
+    for (int i = 0; i < 100; i++) { __try { poke((volatile int *)0, i); } __except (EXCEPTION_EXECUTE_HANDLER) { g_count++; } }
+    if (g_count != 100) { printf("guard: later faults %d\n", g_count); ok = 0; }
+    if (!guard_order_tests()) ok = 0;
+    /* a code the filter declines is not taken: unhandled, the process ends with it */
+    char self[MAX_PATH], cmd[MAX_PATH + 32];
+    GetModuleFileNameA(NULL, self, MAX_PATH);
+    snprintf(cmd, sizeof cmd, "\"%s\" guardreject", self);
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi; DWORD code = 0;
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) { printf("guard: no child\n"); return 0; }
+    WaitForSingleObject(pi.hProcess, 20000);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    if (code != 0xE0000006) { printf("guard: declined, the child ended with %#lx\n", code); ok = 0; }
+    printf("guard: %s\n", ok ? "ok" : "FAIL");
+    return ok;
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "guardreject")) {
+        guard_test = (guard_test_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaSehGuardTest");
+        if (guard_test) guard_test(g_raise, (void *)0xE0000006, 0xE0000007);
+        return 1;
+    }
     AddVectoredExceptionHandler(1, veh);
     if (!dyn_tables()) { printf("SEH FAIL\n"); return 1; }
     int fp_ok = 1;
@@ -254,6 +393,7 @@ int main(void) {
     if (r != 1000) ok = 0;
     if (!fp_ok) ok = 0;
     if (!exec_faults()) ok = 0;
+    if (!guard_tests()) ok = 0;
 #ifdef _WIN64
     if (!jmp_faults()) ok = 0;
 #endif

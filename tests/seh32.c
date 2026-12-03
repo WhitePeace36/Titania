@@ -154,8 +154,95 @@ static void exec_fault(const char *what, void *target)
     CHECK(i.count == 1 && i.code == STATUS_ACCESS_VIOLATION && i.nparams == 2 && i.p0 == 8 && i.p1 == t && i.addr == t);
 }
 
-int main(void)
+/* tt_seh_guard (src/seh32.cpp), the catch point builtins put around program callbacks (RPC server routines), through
+ * kernel32's TitaniaSehGuardTest(callback, arg, only code or 0): an exception the program does not handle becomes the
+ * guard's result after the records in between are unwound, not the end of the process */
+typedef DWORD (WINAPI *guard_test_t)(void (WINAPI *)(void *), void *, DWORD);
+static guard_test_t guard_test;
+static int g_unwound, g_after;
+static DWORD g_inner;
+static EXCEPTION_DISPOSITION __cdecl count_unwind(EXCEPTION_RECORD *rec, void *fr, CONTEXT *ctx, void *disp)
 {
+    (void)fr; (void)ctx; (void)disp;
+    if (rec->ExceptionFlags & EXCEPTION_UNWINDING) g_unwound++;
+    return ExceptionContinueSearch;
+}
+static void WINAPI g_ok(void *p) { (*(int *)p)++; }
+static void WINAPI g_raise(void *p)   /* with a record of its own that declines and sees the unwind */
+{
+    EXCEPTION_REGISTRATION_RECORD r;
+    NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+    r.Handler = (PEXCEPTION_ROUTINE)count_unwind; r.Next = tib->ExceptionList; tib->ExceptionList = &r;
+    if (p) RaiseException((DWORD)(ULONG_PTR)p, 0, 0, NULL);
+    else *(volatile int *)0x18 = 1;
+    g_after++;
+    tib->ExceptionList = r.Next;
+}
+static void WINAPI g_handled(void *p)   /* the program's own handler continues it */
+{
+    struct frame f; struct info i; memset(&i, 0, sizeof i);
+    f.rec.Handler = (PEXCEPTION_ROUTINE)handler; f.info = &i;
+    NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+    f.rec.Next = tib->ExceptionList; tib->ExceptionList = &f.rec;
+    RaiseException(0xE0000004, 0, 0, NULL);
+    tib->ExceptionList = f.rec.Next;
+    if (i.count == 1) (*(int *)p)++;
+}
+static void WINAPI g_nested(void *p)
+{
+    (void)p;
+    g_inner = guard_test(g_raise, (void *)0xE0000002, 0);
+    RaiseException(0xE0000003, 0, 0, NULL);
+    g_after++;
+}
+static int g_uef_n;
+static LONG WINAPI g_uef(EXCEPTION_POINTERS *ep) { (void)ep; g_uef_n++; return EXCEPTION_CONTINUE_EXECUTION; }
+static void guard_tests(void)
+{
+    int n = 0;
+    guard_test = (guard_test_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaSehGuardTest");
+    CHECK(guard_test != NULL);
+    if (!guard_test) return;
+    NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+    void *head = tib->ExceptionList;
+    CHECK(guard_test(g_ok, &n, 0) == 0 && n == 1);
+    g_unwound = g_after = 0;
+    CHECK(guard_test(g_raise, (void *)0xE0000001, 0) == 0xE0000001 && g_unwound == 1 && !g_after);
+    CHECK(tib->ExceptionList == head);
+    g_unwound = g_after = 0;
+    CHECK(guard_test(g_raise, NULL, 0) == STATUS_ACCESS_VIOLATION && g_unwound == 1 && !g_after);
+    n = 0;
+    CHECK(guard_test(g_handled, &n, 0) == 0 && n == 1);
+    g_unwound = g_after = 0; g_inner = 0;
+    CHECK(guard_test(g_nested, NULL, 0) == 0xE0000003 && g_inner == 0xE0000002 && g_unwound == 1 && !g_after);
+    CHECK(guard_test(g_raise, (void *)0xE0000005, 0xE0000005) == 0xE0000005);
+    CHECK(tib->ExceptionList == head);
+    /* review 165 M2: a lock held between the guard and the program code (test hook): not taken, the walk goes on */
+    LPTOP_LEVEL_EXCEPTION_FILTER old = SetUnhandledExceptionFilter(g_uef);
+    g_unwound = g_after = g_uef_n = 0;
+    DWORD c = guard_test(g_raise, (void *)0xE00000C7, 0x7E570001);
+    if (c == 0xFFFFFFFF) printf("guard: lock case skipped (TITANIA_TEST_HOOKS=1)\n");
+    else CHECK(c == 0 && g_uef_n == 1 && g_after == 1 && !g_unwound);
+    SetUnhandledExceptionFilter(old);
+    CHECK(tib->ExceptionList == head);
+    /* a code the filter declines is not taken: unhandled, the process ends with it */
+    char self[MAX_PATH], cmd[MAX_PATH + 32];
+    GetModuleFileNameA(NULL, self, MAX_PATH);
+    snprintf(cmd, sizeof cmd, "\"%s\" guardreject", self);
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi; DWORD code = 0;
+    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+    WaitForSingleObject(pi.hProcess, 20000);
+    CHECK(GetExitCodeProcess(pi.hProcess, &code) && code == 0xE0000006);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && !strcmp(argv[1], "guardreject")) {
+        guard_test = (guard_test_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaSehGuardTest");
+        if (guard_test) guard_test(g_raise, (void *)0xE0000006, 0xE0000007);
+        return 1;
+    }
     struct info i;
     code_mem = VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     CHECK(code_mem != NULL);
@@ -211,6 +298,7 @@ int main(void)
         exec_fault("NULL", NULL);
     }
 
+    guard_tests();
     VirtualFree(code_mem, 0, MEM_RELEASE);
     if (!fails) printf("SEH32 OK\n");
     return fails;

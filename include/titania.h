@@ -1077,6 +1077,17 @@ bool tt_private_dir(const char *d);       /* made 0700 when missing; ours, 0700,
 bool tt_safe_parent_dir(const char *d);   /* ours or root's; sticky when others may write */
 /* without XDG_RUNTIME_DIR: a private /tmp/<name>-<uid>[.N] (the same for all our processes, whatever their TMPDIR); false, "" when none */
 bool tt_tmp_private_dir(const char *name, char *out, size_t n);
+/* A catch point for builtins that call program code (RPC server routines, other callbacks): runs fn(arg); an
+ * exception from the code it calls that the program's own handlers do not take, and that filter (NULL: any) accepts,
+ * is caught here as by an __except around the call: the program frames in between are unwound (their __finally
+ * blocks and destructors run), then it returns false with *code set. true: fn returned. Host frames between the
+ * guard and the program code are left by longjmp: they must hold no locks or resources while the program runs (a
+ * no-suspend region, which every tt lock is, held there makes the guard decline, logged: unhandled as without it).
+ * (seh.cpp: x64, a per-fiber catch frame the dispatcher honours where its walk reaches host code: only the innermost,
+ * and only when no program frame lies between that host code and the guard, else the exception is unhandled;
+ * seh32.cpp: a registration record on fs:[0]) */
+typedef bool (*tt_seh_filter_fn)(const EXCEPTION_RECORD *rec, void *ctx);
+bool tt_seh_guard(void (*fn)(void *), void *arg, tt_seh_filter_fn filter, void *fctx, DWORD *code);
 /* the Windows user name (C:\users\<name>, USERNAME, GetUserName): TITANIA_USERNAME when it is a valid
  * name (letters, digits, . _ -, at most 20, not starting or ending with .), else $USER (process.cpp) */
 const char *tt_user_name(void);

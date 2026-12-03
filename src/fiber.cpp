@@ -24,6 +24,7 @@ struct tt_fiber {
     void *param;                  /* first: GetFiberData() reads *(void **)GetCurrentFiber() */
     void *rsp;                    /* saved stack pointer while not running */
     void *seh;                    /* x86: the fiber's fs:[0] SEH chain while not running */
+    void *guards;                 /* x64: the fiber's tt_seh_guard frames while not running (seh.cpp) */
     void *stack_base, *stack_limit, *dealloc;
     size_t alloc_size;            /* 0 for a converted thread (its stack is not ours) */
     void (WINAPI *proc)(void *);
@@ -34,6 +35,7 @@ constexpr uint32_t FIBER_MAGIC = 0x52424946;   /* "FIBR" */
 
 extern "C" void tt_fiber_switch(void **save_rsp, void *new_rsp);
 extern "C" void tt_fiber_trampoline(void);
+extern "C" void *tt_seh_guard_swap(void *top);   /* seh.cpp, x64 */
 extern void **tt_fls_swap(void **values);
 extern void tt_fls_destroy(void **values);
 
@@ -201,6 +203,9 @@ static WINAPI void tt_SwitchToFiber(void *target)
 #ifndef __x86_64__   /* each fiber has its own SEH chain */
     from->seh = TEB_FIELD(void *, TEB_ExceptionList);
     TEB_FIELD(void *, TEB_ExceptionList) = to->seh;
+#else                /* and its own guards */
+    from->guards = tt_seh_guard_swap(to->guards);
+    to->guards = NULL;
 #endif
     tt_fiber_switch(&from->rsp, to->rsp);
 }

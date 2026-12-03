@@ -416,10 +416,24 @@ static bool on_this_stack(uintptr_t a)
     uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_DeallocationStack), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
     return !lo || !hi || (a >= lo && a < hi);
 }
+/* tt_seh_guard's catch frames (innermost first): where a phase-1 walk reaches host code inside a guarded call, the
+ * guard is the handler (Windows: the __except of the builtin, e.g. rpcrt4's around a server routine) */
+struct seh_guard {
+    jmp_buf jb;
+    uintptr_t sp;               /* tt_seh_guard's frame: the guarded call runs below it */
+    int ddepth;                 /* dispatcher contexts active when it was set: it catches only at that nesting */
+    int nosuspend, ns_blocked;  /* restored with the jump */
+    tt_seh_filter_fn filter; void *fctx;
+    DWORD code;
+    seh_guard *prev;
+};
+static __thread seh_guard *guard_top;
 extern "C" void tt_seh_frames_left(uintptr_t sp)
 {
     uintptr_t f = top_filter_frame;
     if (f && sp > f && on_this_stack(f)) top_filter_frame = 0;
+    /* guards whose frames the jump leaves (the program unwound or longjmp'ed out of a guarded call) */
+    while (guard_top && guard_top->sp < sp && on_this_stack(guard_top->sp)) guard_top = guard_top->prev;
 }
 static __attribute__((noinline)) LONG call_top_filter(EXCEPTION_POINTERS *ep)
 {
@@ -453,13 +467,15 @@ static LONG call_veh(veh *list, EXCEPTION_RECORD *rec, CONTEXT *ctx)
 
 /* ------------------------------------------------------------------ phase 1 */
 
-static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx)
+/* region: the no-suspend state at the raise, back when the filter continues the code (bug: it stayed 0, the code's
+ * region left -1) */
+static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked)
 {
     EXCEPTION_POINTERS ep = { rec, ctx };
     /* with a debugger: no top-level filter (UnhandledExceptionFilter says EXCEPTION_CONTINUE_SEARCH), the second chance
      * goes to the debugger; DBG_CONTINUE goes on at the context, anything else ends the process */
-    if (tt_dbg_on) { if (tt_dbg_exception(rec, ctx, false, false)) tt_RtlRestoreContext(ctx, NULL); }
-    else if (call_top_filter(&ep) == -1) tt_RtlRestoreContext(ctx, rec);   /* EXCEPTION_CONTINUE_EXECUTION */
+    if (tt_dbg_on) { if (tt_dbg_exception(rec, ctx, false, false)) { tt_nosuspend = region; tt_ns_blocked = blocked; tt_RtlRestoreContext(ctx, NULL); } }
+    else if (call_top_filter(&ep) == -1) { tt_nosuspend = region; tt_ns_blocked = blocked; tt_RtlRestoreContext(ctx, rec); }   /* EXCEPTION_CONTINUE_EXECUTION */
     tt_module *m = tt_find_module_by_addr(rec->ExceptionAddress);
     tt_log("unhandled exception %#x at %p (%s+%#lx)", rec->ExceptionCode, rec->ExceptionAddress, m ? m->name : "?",
            m ? (unsigned long)((uint8_t *)rec->ExceptionAddress - m->base) : 0ul);
@@ -468,6 +484,116 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
                (unsigned long long)rec->ExceptionInformation[1]);
     else tt_log("\n");
     tt_exit_process((int)rec->ExceptionCode);
+}
+
+/* a return address: the instruction before v is a call (E8 rel32, or FF /2 with any operand form) */
+static bool after_call(DWORD64 v)
+{
+    uint8_t b[8];   /* b[j]: the byte at v - 8 + j */
+    for (int j = 0; j < 8; j += 2) { uint16_t w; if (!tt_peek_u16((const void *)(v - 8 + j), &w)) return false; memcpy(b + j, &w, 2); }
+    if (b[3] == 0xE8) return true;
+    for (int k = 2; k <= 7; k++) {   /* FF at v - k, ModRM after it */
+        uint8_t m = b[9 - k];
+        int mod = m >> 6, rm = m & 7, len;
+        if (b[8 - k] != 0xFF || ((m >> 3) & 7) != 2) continue;
+        if (rm == 4 && mod != 3 && k < 3) continue;   /* a SIB byte would be at v */
+        if (mod == 3) len = 2;
+        else if (mod == 0) len = rm == 5 ? 6 : rm == 4 ? ((b[10 - k] & 7) == 5 ? 7 : 3) : 2;
+        else len = (mod == 1 ? 3 : 6) + (rm == 4);
+        if (len == k) return true;
+    }
+    return false;
+}
+/* the guard that takes an exception whose phase-1 walk reached host code at rsp, at dispatcher nesting level: only the
+ * innermost guard of this stack set at that nesting whose call is below it, when its filter accepts, the host frames
+ * between the stop and the guard are the guard's own call (no program return address among them: else the walk stopped
+ * in an API the guarded program code called, and the program frames above it would be skipped) and they hold no
+ * no-suspend region (a lock: the jump would leave it held). Bug: any guard took it at the first host stop, an outer one
+ * what the inner declined, past program frames whose filters were not asked and whose __finally did not run. */
+static seh_guard *guard_for(EXCEPTION_RECORD *rec, const CONTEXT *orig, DWORD64 rsp, int level, int held)
+{
+    for (seh_guard *g = guard_top; g; g = g->prev) {
+        if (!on_this_stack(g->sp) || g->sp < orig->Rsp) continue;   /* another fiber's, or left without a jump we saw */
+        if (g->ddepth > level) continue;                             /* inside a handler the walk has left */
+        if (g->ddepth < level || g->sp < rsp) return nullptr;
+        if (g->filter && !g->filter(rec, g->fctx)) return nullptr;
+        for (DWORD64 a = rsp & ~7ull; a < g->sp; a += 8) {
+            DWORD64 v = *(const DWORD64 *)a;
+            if (program_return(v) && after_call(v)) {
+                static int logged;
+                if (!logged++) tt_log("tt_seh_guard: exception %#x passes program frames above an API call: not caught\n", rec->ExceptionCode);
+                return nullptr;
+            }
+        }
+        if (held > g->nosuspend) {
+            static int logged;
+            if (!logged++) tt_log("tt_seh_guard: host frames hold a lock: exception %#x not caught\n", rec->ExceptionCode);
+            return nullptr;
+        }
+        return g;
+    }
+    return nullptr;
+}
+/* phase 2 for a guard: unwind the program frames from the raise point up to the host code where phase 1 met the
+ * guard (the same walk, through the same dispatcher contexts), then jump to the guard */
+static void __attribute__((noreturn)) guard_catch(seh_guard *g, EXCEPTION_RECORD *rec, const CONTEXT *orig, int level)
+{
+    rec->ExceptionFlags |= EXCEPTION_UNWINDING;
+    CONTEXT ctx = *orig;
+    for (;;) {
+        DISPATCHER_CONTEXT dc = { 0 };
+        CONTEXT next;
+        if (!unwind_step(UNW_FLAG_UHANDLER, &ctx, &next, &dc)) {
+            if (level > g->ddepth) { ctx = *dstack[--level]; continue; }
+            break;
+        }
+        if (!stack_ok(dc.EstablisherFrame)) break;
+        if (dc.LanguageHandler) {
+            dc.TargetIp = 0;
+            dc.ContextRecord = &ctx;
+            CONTEXT frame_ctx = ctx;   /* resume point for a nested walk from the handler */
+            ddepth = level;
+            if (ddepth < MAX_NEST) dstack[ddepth++] = &frame_ctx;
+            dc.LanguageHandler(rec, (void *)dc.EstablisherFrame, &ctx, &dc);
+            ddepth = level;
+            rec->ExceptionFlags &= ~(EXCEPTION_TARGET_UNWIND | EXCEPTION_COLLIDED_UNWIND);
+        }
+        ctx = next;
+    }
+    ddepth = g->ddepth;
+    tt_nosuspend = g->nosuspend; tt_ns_blocked = g->ns_blocked;
+    g->code = rec->ExceptionCode;
+    tt_seh_frames_left(g->sp);
+    tt_thread *t = tt_current();
+    if (t->sock_pins) tt_sock_unwound(t, g->sp);   /* Winsock calls below the guard end */
+    longjmp(g->jb, 1);
+}
+/* fiber.cpp: each fiber has its own guards (bug: thread-wide, a guard set on one fiber was unlinked by another's
+ * return and left dangling) */
+extern "C" void *tt_seh_guard_swap(void *top) { void *old = guard_top; guard_top = (seh_guard *)top; return old; }
+static void guard_unlink(seh_guard *g)
+{
+    for (seh_guard **p = &guard_top; *p; p = &(*p)->prev) if (*p == g) { *p = g->prev; return; }
+}
+/* TODO(153): rpcrt4's NDR server call path (wip/rpcndr, not on main yet) runs the server routine under this guard.
+ * Rule (include/titania.h): no Titania lock or no-suspend region held between here and the program code; one held
+ * makes the guard decline (logged), the exception is unhandled. */
+bool __attribute__((noinline)) tt_seh_guard(void (*fn)(void *), void *arg, tt_seh_filter_fn filter, void *fctx, DWORD *code)
+{
+    seh_guard g;
+    g.sp = (uintptr_t)__builtin_frame_address(0);
+    g.ddepth = ddepth; g.nosuspend = tt_nosuspend; g.ns_blocked = tt_ns_blocked;
+    g.filter = filter; g.fctx = fctx; g.code = 0;
+    g.prev = guard_top;
+    if (setjmp(g.jb)) {
+        guard_unlink(&g);
+        if (code) *code = ((volatile seh_guard *)&g)->code;
+        return false;
+    }
+    guard_top = &g;
+    fn(arg);
+    guard_unlink(&g);
+    return true;
 }
 
 static void pe_frames(CONTEXT ctx, char *line, int *len, int cap);
@@ -526,7 +652,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
     /* a debugger's first chance, before the vectored handlers (KiDispatchException); DBG_CONTINUE goes on at the context */
     if (tt_dbg_on && tt_dbg_exception(rec, orig, true, int3)) { tt_nosuspend = region.count; tt_ns_blocked = region.blocked; tt_RtlRestoreContext(orig, NULL); }
     if (call_veh(veh_list, rec, orig) == -1) { call_veh(vch_list, rec, orig); tt_nosuspend = region.count; tt_ns_blocked = region.blocked; tt_RtlRestoreContext(orig, rec); }
-    int level = ddepth;
+    int level = ddepth, start = ddepth;
     /* private copy: handlers may hand 'orig' to RtlUnwindEx as its scratch ContextRecord */
     CONTEXT raise_ctx = *orig;
     if (ddepth < MAX_NEST) dstack[ddepth++] = &raise_ctx;
@@ -536,6 +662,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
         bool ok_ = unwind_step(UNW_FLAG_EHANDLER, &ctx, &next, &dc);
         if (tt_debug > 1) tt_log("  p1 pc=%#llx ok=%d frame=%#llx handler=%p\n", (unsigned long long)ctx.Rip, ok_, (unsigned long long)dc.EstablisherFrame, (void *)dc.LanguageHandler);
         if (!ok_) {
+            if (seh_guard *g = guard_for(rec, orig, ctx.Rsp, level, region.count)) guard_catch(g, rec, orig, start);   /* a builtin's tt_seh_guard */
             if (level > 0) { ctx = *dstack[--level]; continue; }   /* nested raise inside a handler */
             break;
         }
@@ -559,7 +686,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
         ctx = next;
     }
     ddepth = level;
-    unhandled(rec, orig);
+    unhandled(rec, orig, region.count, region.blocked);
 }
 
 extern "C" WINAPI void tt_raise_exception_impl(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx)
@@ -1047,6 +1174,30 @@ static WINAPI void tt_RaiseFailFastException(EXCEPTION_RECORD *r, CONTEXT *c, DW
     tt_exit_process((int)0xC0000409);
 }
 
+/* tests/seh.c, seh32.c: tt_seh_guard around a program callback; only != 0: the one code it catches. 0: it returned.
+ * only == 0x7E570001 with TITANIA_TEST_HOOKS=1: any code, the callback runs inside a no-suspend region (a lock the
+ * host frames hold); without the hooks 0xFFFFFFFF */
+struct guard_test { void (WINAPI *cb)(void *); void *arg; bool held; };
+static void guard_test_call(void *p)
+{
+    guard_test *t = (guard_test *)p;
+    if (t->held) tt_nosuspend_enter();
+    t->cb(t->arg);
+    if (t->held) tt_nosuspend_leave();
+}
+static bool guard_test_filter(const EXCEPTION_RECORD *rec, void *ctx) { return rec->ExceptionCode == *(DWORD *)ctx; }
+static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg, DWORD only)
+{
+    guard_test t = { cb, arg, only == 0x7E570001 };
+    if (t.held) {
+        const char *h = getenv("TITANIA_TEST_HOOKS");
+        if (!h || strcmp(h, "1")) return 0xFFFFFFFF;
+        only = 0;
+    }
+    DWORD code = 0;
+    return tt_seh_guard(guard_test_call, &t, only ? guard_test_filter : nullptr, &only, &code) ? 0 : code;
+}
+
 TT_EXPORTS("kernel32", seh,
     { "RtlCaptureContext", (void *)tt_RtlCaptureContext }, { "RtlRestoreContext", (void *)tt_RtlRestoreContext },
     { "RaiseException", (void *)tt_RaiseException }, { "RtlRaiseException", (void *)tt_RtlRaiseException },
@@ -1059,6 +1210,7 @@ TT_EXPORTS("kernel32", seh,
     { "RtlRemoveVectoredExceptionHandler", (void *)tt_RemoveVectoredExceptionHandler },
     TT_X(RtlExitUserThread), TT_X(RaiseFailFastException), TT_X(__C_specific_handler))
 TT_EXPORTS("ntdll", seh_nt, TT_X(NtContinue), { "ZwContinue", (void *)tt_NtContinue })
+TT_EXPORTS("kernel32", seh_test, TT_X(TitaniaSehGuardTest))
 
 TT_EXPORTS("msvcrt", seh_crt,
     TT_X(__C_specific_handler), { "_setjmp", (void *)tt__setjmp }, { "_setjmpex", (void *)tt__setjmp },
