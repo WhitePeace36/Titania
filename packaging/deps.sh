@@ -4,12 +4,13 @@
 #   - DXVK built from source at a pinned master commit (after 3.2: the first one that starts the
 #     submission queue threads only after the queue is initialised; no release has that fix yet);
 #   - VKD3D-Proton 3.1, the release build (sha256-checked);
-#   - a minimal 32-bit FFmpeg (packaging/ffmpeg.sh, LGPL-2.1-or-later) from the release tarball
-#     (sha256-checked), for 32-bit programs when the system has no usable multilib FFmpeg (the
+#   - a minimal 32-bit FFmpeg (packaging/ffmpeg.sh, GPL-2.0-or-later with libx264) from the release
+#     tarball (sha256-checked) and x264 from its stable branch at a pinned commit (the commit's tree
+#     sha256-checked), for 32-bit programs when the system has no usable multilib FFmpeg (the
 #     system's is preferred: it gets the distribution's security updates). The 32-bit runtime is
 #     built against its headers (deps/ffmpeg/include), else the host's: keep the same major (9.x).
-#     Security: the pin follows FFmpeg's 9.1.x point releases; bump it (here, PKGBUILD, .SRCINFO)
-#     when one ships.
+#     Security: the pins follow FFmpeg's 9.1.x point releases and x264's stable branch; bump them
+#     (here, PKGBUILD, .SRCINFO) when one ships.
 #   - dxvk-nvapi 0.9.3 (MIT) built from source at its release tag (NVAPI for DXVK/VKD3D-Proton: DLSS,
 #     Reflex, used on NVIDIA GPUs only, src/proton.cpp): nvapi64.dll, nvofapi64.dll, nvapi.dll and its
 #     Vulkan Reflex layer (a host library, opt-in with DXVK_NVAPI_VKREFLEX=1). The commit's tree is
@@ -35,6 +36,9 @@ VKD3D_SHA256=b85ea8219b71093a3924913dd7aae6172333dc0c069983ed510816d67f02120b
 FFMPEG_VERSION=9.1
 FFMPEG_URL=https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz
 FFMPEG_SHA256=1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
+X264_COMMIT=b35605ace3ddf7c1a5d67a2eb553f034aef41d55   # stable, X264_BUILD 165
+X264_SHA256=e92edc35efe3f8c3effb0c04854de0f8428cc09a218b2062ec3fe44f8ad2aa4e   # git archive --format tar of the commit
+X264_URL=https://code.videolan.org/videolan/x264.git
 DXVK_NVAPI_VERSION=0.9.3
 DXVK_NVAPI_COMMIT=9c0f214cb66b543ed6604ef04c29fde98832dc77   # tag v0.9.3
 DXVK_NVAPI_SHA256=126ea036f3bd6b215c469f7dfdb80f7fcf212d5da09eef654a5494e2f504770c   # git archive --format tar of the commit
@@ -83,17 +87,25 @@ if want vkd3d && { [ ! -f "$out/vkd3d-proton/x64/d3d12.dll" ] || [ "$(cat "$out/
     echo "$VKD3D_SHA256" >"$out/vkd3d-proton/.sha256"
 fi
 
-# ---- 32-bit FFmpeg ----
-# rebuilt when the tarball or the configuration (packaging/ffmpeg.sh, FFMPEG_X86ASM) changes
-ffstamp="$FFMPEG_SHA256 $(sha256sum <"$top/packaging/ffmpeg.sh" | cut -d' ' -f1) x86asm=${FFMPEG_X86ASM:-0}"
+# ---- 32-bit FFmpeg (with x264) ----
+# rebuilt when the tarball, the x264 commit or the configuration (packaging/ffmpeg.sh, FFMPEG_X86ASM) changes
+ffstamp="$FFMPEG_SHA256 x264=$X264_COMMIT $(sha256sum <"$top/packaging/ffmpeg.sh" | cut -d' ' -f1) x86asm=${FFMPEG_X86ASM:-0}"
 if want ffmpeg && { [ ! -f "$out/ffmpeg/i386/VERSION" ] || [ "$(cat "$out/ffmpeg/.stamp" 2>/dev/null)" != "$ffstamp" ]; }; then
     tarball=$work/ffmpeg-$FFMPEG_VERSION.tar.xz
     if [ ! -f "$tarball" ]; then curl -sSfL -o "$tarball.part" "$FFMPEG_URL" && mv -f "$tarball.part" "$tarball"; fi
     echo "$FFMPEG_SHA256  $tarball" | sha256sum -c --quiet - || { rm -f "$tarball"; echo "deps.sh: FFmpeg checksum mismatch" >&2; exit 1; }
+    xsrc=$work/x264
+    if [ ! -d "$xsrc/.git" ]; then git clone --quiet "$X264_URL" "$xsrc"; fi
+    # the network only when the clone lacks the pinned commit
+    git -C "$xsrc" cat-file -e "$X264_COMMIT^{commit}" 2>/dev/null || git -C "$xsrc" fetch --quiet origin "$X264_COMMIT"
+    sum=$(git -c core.abbrev=no -C "$xsrc" archive --format tar "$X264_COMMIT" | sha256sum | cut -d' ' -f1)
+    [ "$sum" = "$X264_SHA256" ] || { echo "deps.sh: x264 checksum mismatch ($sum)" >&2; exit 1; }
+    git -C "$xsrc" checkout --quiet --force "$X264_COMMIT"
+    git -C "$xsrc" clean --quiet -fdx
     rm -rf "$work/ffmpeg" "$work/ffmpeg-out" "$work/ffmpeg-new"
     mkdir -p "$work/ffmpeg"
     tar -C "$work/ffmpeg" -xf "$tarball"
-    sh "$top/packaging/ffmpeg.sh" "$work/ffmpeg/ffmpeg-$FFMPEG_VERSION" "$work/ffmpeg-out"
+    sh "$top/packaging/ffmpeg.sh" "$work/ffmpeg/ffmpeg-$FFMPEG_VERSION" "$work/ffmpeg-out" "$xsrc"
     # the working copy stays until the new one is complete
     mkdir -p "$work/ffmpeg-new"
     mv "$work/ffmpeg-out/i386" "$work/ffmpeg-out/include" "$work/ffmpeg-new/"
@@ -150,7 +162,7 @@ fi
 {
     [ -d "$out/dxvk" ] && printf 'DXVK %s (%s)\n' "$DXVK_VERSION" "$DXVK_COMMIT"
     [ -d "$out/vkd3d-proton" ] && printf 'VKD3D-Proton %s (sha256 %s)\n' "$VKD3D_VERSION" "$VKD3D_SHA256"
-    [ -d "$out/ffmpeg" ] && printf 'FFmpeg %s i386 (sha256 %s, LGPL-2.1-or-later)\n' "$FFMPEG_VERSION" "$FFMPEG_SHA256"
+    [ -d "$out/ffmpeg" ] && printf 'FFmpeg %s i386 (sha256 %s) with x264 %s, GPL-2.0-or-later\n' "$FFMPEG_VERSION" "$FFMPEG_SHA256" "$X264_COMMIT"
     [ -d "$out/dxvk-nvapi" ] && printf 'dxvk-nvapi %s (%s, MIT)\n' "$DXVK_NVAPI_VERSION" "$DXVK_NVAPI_COMMIT"
     [ -d "$out/d7vk" ] && printf 'd7vk %s (sha256 %s, Zlib)\n' "$D7VK_VERSION" "$D7VK_SHA256"
     :

@@ -264,7 +264,8 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
   application's window. Not yet: amstream (its `IDirectDrawMediaStream` path needs ddraw), VMR-7
   renderless (DirectDraw), VMR mixing of several streams (extra pins), `IAMStreamSelect`, the
   WM ASF Reader, frame stepping, decoders as separate filters. 32-bit programs play through the same code
-  on the 32-bit FFmpeg (topic 131; its decoder set is in packaging/ffmpeg.sh).
+  on the 32-bit FFmpeg (topic 131; its decoder set is in packaging/ffmpeg.sh, with the sink writer's
+  encoders and muxers: libx264, AAC, AC-3, FLAC, MP2, MPEG-1/2/4, MJPEG, WMA 1/2, PCM).
 
 ## Windows Media Format SDK
 

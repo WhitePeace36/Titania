@@ -8,6 +8,7 @@ pkgbase = titania-git
 	license = GPL-2.0-only
 	license = Zlib
 	license = LGPL-2.1-or-later
+	license = GPL-2.0-or-later
 	license = MIT
 	makedepends = git
 	makedepends = meson
@@ -71,6 +72,7 @@ pkgbase = titania-git
 	source = dxbc-spirv::git+https://github.com/doitsujin/dxbc-spirv.git#commit=ffb2ce3d07acbeebcc0599a6de97c6972a5cea4e
 	source = https://github.com/HansKristian-Work/vkd3d-proton/releases/download/v3.1/vkd3d-proton-3.1.tar.zst
 	source = https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
+	source = x264::git+https://code.videolan.org/videolan/x264.git#commit=b35605ace3ddf7c1a5d67a2eb553f034aef41d55
 	source = dxvk-nvapi::git+https://github.com/jp7677/dxvk-nvapi.git#commit=9c0f214cb66b543ed6604ef04c29fde98832dc77
 	source = DirectX-Headers::git+https://github.com/microsoft/DirectX-Headers.git#commit=ea2799ce66647c69710a81338e828b19973e0370
 	source = nvapi::git+https://github.com/NVIDIA/nvapi.git#commit=87dca625e83fd89a983e19b904e5f3a580da90d2
@@ -86,6 +88,7 @@ pkgbase = titania-git
 	sha256sums = 7b4e43586a2c838edf0987d629e8f12aa330511da9374449358b56ca7d7e256f
 	sha256sums = b85ea8219b71093a3924913dd7aae6172333dc0c069983ed510816d67f02120b
 	sha256sums = 1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
+	sha256sums = e92edc35efe3f8c3effb0c04854de0f8428cc09a218b2062ec3fe44f8ad2aa4e
 	sha256sums = 126ea036f3bd6b215c469f7dfdb80f7fcf212d5da09eef654a5494e2f504770c
 	sha256sums = 3d69cfe0626e04f2b7d09e1837c1b842f8d94a89bfe2594ce9b04f043454caa1
 	sha256sums = 63c2e80374d8322640591b8ae9c30d84b8fc2d0df1f19ab256d888037a1306c4

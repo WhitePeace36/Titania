@@ -16,7 +16,7 @@
 #   Titania-<version>/titania/x86_64/wine64-preloader     a hard link of titania (EOS Easy Anti-Cheat, docs/ANTICHEAT.md)
 #   Titania-<version>/titania/i386/wine-preloader         the same for the 32-bit runtime
 #   Titania-<version>/titania/{dxvk,vkd3d-proton}  Titania's own Direct3D layers (make deps)
-#   Titania-<version>/titania/ffmpeg/i386          Titania's 32-bit FFmpeg, LGPL-2.1 (make deps)
+#   Titania-<version>/titania/ffmpeg/i386          Titania's 32-bit FFmpeg, GPL-2.0-or-later (make deps)
 #   Titania-<version>/titania/dxvk-nvapi           Titania's own dxvk-nvapi with its licence (make deps)
 #   Titania-<version>/titania/d7vk                 Titania's own d7vk (32-bit ddraw.dll) with its licence (make deps)
 #   Titania-<version>/version, LICENSE, VERSIONS-d3d

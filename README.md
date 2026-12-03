@@ -239,8 +239,10 @@ time with the sonames of the headers Titania was built with (at least their mino
 one directory): `TITANIA_FFMPEG_PATH` (an absolute directory) first, then the system's (for 32-bit
 programs its multilib FFmpeg: `lib32-ffmpeg`, `ffmpeg:i386`), then Titania's own minimal 32-bit
 FFmpeg 9.1 that `make deps` builds from the pinned release tarball (`packaging/ffmpeg.sh`: decoders,
-demuxers and parsers for game media only, AVI-era codecs included; LGPL-2.1-or-later, its
-`COPYING.LGPLv2.1` is installed with it under `$LIBDIR/titania/ffmpeg/i386`). `titania --ffmpeg`
+demuxers and parsers for game media only, AVI-era codecs included, and the sink writer's encoders and
+muxers, H.264 through a static libx264 from x264's pinned stable commit; GPL-2.0-or-later, its
+`COPYING.GPLv2`, `COPYING.LGPLv2.1` and `COPYING.x264` are installed with it under
+`$LIBDIR/titania/ffmpeg/i386`). `titania --ffmpeg`
 says which one a runtime uses; `TITANIA_FFMPEG=0` turns FFmpeg off. The bundled copy follows FFmpeg's
 9.1.x point releases; the system's is preferred because it gets the distribution's security updates.
 
@@ -339,7 +341,9 @@ Titania is licensed under the GNU General Public License, version 2 only (GPL-2.
 VKD3D-Proton (LGPL-2.1-or-later; source at
 [github.com/HansKristian-Work/vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton)),
 dxvk-nvapi (MIT) and d7vk (Zlib; source at [github.com/WinterSnowfall/d7vk](https://github.com/WinterSnowfall/d7vk));
-the last two have their `LICENSE` installed next to them.
+the last two have their `LICENSE` installed next to them. The 32-bit FFmpeg is built with libx264
+(`--enable-gpl`): GPL-2.0-or-later, compatible with Titania's GPL-2.0-only; its sources are the
+pinned FFmpeg release and x264 commit named in its `VERSION` file.
 
 ## Notes
 

@@ -5,9 +5,9 @@
 #   - DXVK built from source at a pinned master commit (the first with the upstream queue-thread
 #     fix, which no release has yet); its submodules are separate sources so every byte is checksummed;
 #   - VKD3D-Proton 3.1, the release build;
-#   - a minimal 32-bit FFmpeg 9.1 (LGPL-2.1-or-later, packaging/ffmpeg.sh) from the release tarball, for
-#     32-bit programs without a usable lib32-ffmpeg (which the runtime prefers); the pin follows
-#     FFmpeg's 9.1.x point releases.
+#   - a minimal 32-bit FFmpeg 9.1 (GPL-2.0-or-later with libx264, packaging/ffmpeg.sh) from the release
+#     tarball and x264 from its stable branch (linked statically), for 32-bit programs without a usable
+#     lib32-ffmpeg (which the runtime prefers); the pins follow FFmpeg's 9.1.x point releases and x264's stable branch.
 #   - dxvk-nvapi 0.9.3 built from source at its release tag (NVAPI on NVIDIA GPUs: DLSS, Reflex), its
 #     submodules as separate checksummed sources (its Vulkan-Headers commit is in DXVK's Vulkan-Headers source).
 #   - d7vk 2.4 (Direct3D 3/5/6/7 on Vulkan, a DXVK spin-off), the release build (32-bit ddraw.dll) and its LICENSE
@@ -21,9 +21,9 @@ pkgrel=1
 pkgdesc='Wayland-native Windows compatibility runtime (with its own DXVK, VKD3D-Proton, dxvk-nvapi, d7vk and 32-bit FFmpeg)'
 arch=('x86_64')
 url='https://github.com/WhitePeace36/Titania'
-# Titania is GPL-2.0-only; the bundled DXVK and d7vk are Zlib, the bundled VKD3D-Proton and FFmpeg
-# LGPL-2.1-or-later, dxvk-nvapi MIT
-license=('GPL-2.0-only' 'Zlib' 'LGPL-2.1-or-later' 'MIT')
+# Titania is GPL-2.0-only; the bundled DXVK and d7vk are Zlib, VKD3D-Proton LGPL-2.1-or-later, the
+# 32-bit FFmpeg with x264 GPL-2.0-or-later, dxvk-nvapi MIT
+license=('GPL-2.0-only' 'Zlib' 'LGPL-2.1-or-later' 'GPL-2.0-or-later' 'MIT')
 depends=(
   glibc gcc-libs wayland libxkbcommon libpipewire openssl libxml2 libxslt icu freetype2 harfbuzz fontconfig pixman libpng zlib libjpeg-turbo
   vulkan-icd-loader
@@ -62,6 +62,7 @@ source=(
   'dxbc-spirv::git+https://github.com/doitsujin/dxbc-spirv.git#commit=ffb2ce3d07acbeebcc0599a6de97c6972a5cea4e'
   "https://github.com/HansKristian-Work/vkd3d-proton/releases/download/v$_vkd3d_version/vkd3d-proton-$_vkd3d_version.tar.zst"
   "https://ffmpeg.org/releases/ffmpeg-$_ffmpeg_version.tar.xz"
+  'x264::git+https://code.videolan.org/videolan/x264.git#commit=b35605ace3ddf7c1a5d67a2eb553f034aef41d55'
   'dxvk-nvapi::git+https://github.com/jp7677/dxvk-nvapi.git#commit=9c0f214cb66b543ed6604ef04c29fde98832dc77'
   'DirectX-Headers::git+https://github.com/microsoft/DirectX-Headers.git#commit=ea2799ce66647c69710a81338e828b19973e0370'
   'nvapi::git+https://github.com/NVIDIA/nvapi.git#commit=87dca625e83fd89a983e19b904e5f3a580da90d2'
@@ -78,6 +79,7 @@ sha256sums=('SKIP'
             '7b4e43586a2c838edf0987d629e8f12aa330511da9374449358b56ca7d7e256f'
             'b85ea8219b71093a3924913dd7aae6172333dc0c069983ed510816d67f02120b'
             '1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433'
+            'e92edc35efe3f8c3effb0c04854de0f8428cc09a218b2062ec3fe44f8ad2aa4e'
             '126ea036f3bd6b215c469f7dfdb80f7fcf212d5da09eef654a5494e2f504770c'
             '3d69cfe0626e04f2b7d09e1837c1b842f8d94a89bfe2594ce9b04f043454caa1'
             '63c2e80374d8322640591b8ae9c30d84b8fc2d0df1f19ab256d888037a1306c4'
@@ -118,7 +120,7 @@ prepare() {
 build() {
   # the 32-bit FFmpeg first: without lib32-ffmpeg the 32-bit runtime is built against its headers
   rm -rf "$srcdir/deps"
-  sh "$srcdir/titania/packaging/ffmpeg.sh" "$srcdir/ffmpeg-$_ffmpeg_version" "$srcdir/deps/ffmpeg"
+  sh "$srcdir/titania/packaging/ffmpeg.sh" "$srcdir/ffmpeg-$_ffmpeg_version" "$srcdir/deps/ffmpeg" "$srcdir/x264"
 
   # Titania (64- and 32-bit runtimes) with its own flags: they are what it is tested with (ms_abi
   # code, signal handlers on Windows stacks), makepkg's hardening flags are not
@@ -150,8 +152,8 @@ build() {
   # d7vk: the release's 32-bit ddraw.dll (makepkg unpacked the zip) and its licence
   cp -r "$srcdir/d7vk-v$_d7vk_version/x32" "$srcdir/deps/d7vk/x32"
   cp "$srcdir/d7vk-LICENSE-$_d7vk_commit" "$srcdir/deps/d7vk/LICENSE"
-  printf 'DXVK %s (%s)\nVKD3D-Proton %s\nFFmpeg %s i386 (LGPL-2.1-or-later)\ndxvk-nvapi %s (%s, MIT)\nd7vk %s (Zlib)\n' \
-    "$_dxvk_version" "$(git -C "$srcdir/dxvk" rev-parse HEAD)" "$_vkd3d_version" "$_ffmpeg_version" \
+  printf 'DXVK %s (%s)\nVKD3D-Proton %s\nFFmpeg %s i386 with x264 %s, GPL-2.0-or-later\ndxvk-nvapi %s (%s, MIT)\nd7vk %s (Zlib)\n' \
+    "$_dxvk_version" "$(git -C "$srcdir/dxvk" rev-parse HEAD)" "$_vkd3d_version" "$_ffmpeg_version" "$(git -C "$srcdir/x264" rev-parse HEAD)" \
     "$_dxvk_nvapi_version" "$(git -C "$srcdir/dxvk-nvapi" rev-parse HEAD)" "$_d7vk_version" >"$srcdir/deps/VERSIONS"
 }
 

@@ -13,7 +13,7 @@
 #                                           wine-preloader (hard link, as above: a 32-bit EOS bootstrapper)
 #   $LIBDIR/titania/dxvk/{x64,x32}          Titania's own DXVK and VKD3D-Proton (deps/, make deps)
 #   $LIBDIR/titania/vkd3d-proton/{x64,x86}
-#   $LIBDIR/titania/ffmpeg/i386             Titania's 32-bit FFmpeg (LGPL-2.1, deps/ffmpeg, make deps):
+#   $LIBDIR/titania/ffmpeg/i386             Titania's 32-bit FFmpeg (GPL-2.0-or-later with libx264, deps/ffmpeg, make deps):
 #                                           used when the system has no 32-bit FFmpeg
 #   $LIBDIR/titania/dxvk-nvapi/{x64,x32,layer}  Titania's own dxvk-nvapi (NVIDIA GPUs) and its licence
 #   $LIBDIR/titania/d7vk/x32                Titania's own d7vk (Direct3D 3-7 for 32-bit programs) and its licence
