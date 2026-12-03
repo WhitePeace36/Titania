@@ -674,7 +674,8 @@ static const char *const sequence[][3] = {
     { "RemoveShortcuts", "", "3200" }, { "RemoveFiles", "", "3500" }, { "InstallFiles", "", "4000" }, { "CreateShortcuts", "", "4500" },
     { "WriteRegistryValues", "", "5000" }, { "SetMarkerData", "", "5500" }, { "WriteMarker", "NOT REMOVE", "5600" }, { "ProbeCA", "PROBECA", "5700" },
     { "RegisterUser", "", "6000" }, { "RegisterProduct", "", "6100" }, { "PublishFeatures", "", "6300" },
-    { "PublishProduct", "", "6400" }, { "RollbackMarker", "", "1550" }, { "FailLate", "FAILLATE", "6500" }, { "InstallFinalize", "", "6600" }, { NULL } };
+    { "PublishProduct", "", "6400" }, { "RollbackMarker", "", "1550" }, { "CommitMarker", "COMMITCA", "1560" }, { "FailLate", "FAILLATE", "6500" },
+    { "InstallFinalize", "", "6600" }, { NULL } };
 
 /* the test application package; v2 is a major upgrade with other text and no external cabinet */
 static void write_package(const char *p, int v2)
@@ -751,12 +752,18 @@ static void write_package(const char *p, int v2)
     /* test_rollback: a deferred EXE action that fails (FAILLATE) after everything else, and a rollback action (0x100) */
     sql(db, "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('FailLate', 1074, 'SELFEXE', 'cafail')");
     sql(db, "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('RollbackMarker', 1330, 'SELFEXE', 'camarker \"[TempFolder]msirollback.txt\"')");
+    /* test_disable_rollback: a commit action (0x200) */
+    sql(db, "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('CommitMarker', 1586, 'SELFEXE', 'camarker \"[TempFolder]msicommit.txt\"')");
     for (int i = 0; sequence[i][0]; i++)
         sqlf(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('%s', '%s', %s)", sequence[i][0], sequence[i][1], sequence[i][2]);
     /* test_nested_sequence: the sequence run inside the installation */
     sql(db, "CREATE TABLE `NestedSequence` (`Action` CHAR(72) NOT NULL, `Condition` CHAR(255), `Sequence` SHORT PRIMARY KEY `Action`)");
     sql(db, "INSERT INTO `NestedSequence` (`Action`, `Condition`, `Sequence`) VALUES ('SetByCA', '', 1)");
     sql(db, "INSERT INTO `NestedSequence` (`Action`, `Condition`, `Sequence`) VALUES ('FailIfAsked', 'NESTFAIL', 2)");
+    /* test_ui_install_rollback: a UI sequence whose first action's handler runs the installation */
+    sql(db, "CREATE TABLE `UiSequence` (`Action` CHAR(72) NOT NULL, `Condition` CHAR(255), `Sequence` SHORT PRIMARY KEY `Action`)");
+    sql(db, "INSERT INTO `UiSequence` (`Action`, `Condition`, `Sequence`) VALUES ('SetByCA', '', 1)");
+    sql(db, "INSERT INTO `UiSequence` (`Action`, `Condition`, `Sequence`) VALUES ('ValidateProductID', '', 2)");
     sql(db, "INSERT INTO `LaunchCondition` (`Condition`, `Description`) VALUES ('VersionNT >= 501', 'Windows XP or newer')");
     sql(db, "INSERT INTO `LaunchCondition` (`Condition`, `Description`) VALUES ('NOT BLOCKME', 'Blocked by BLOCKME=[BLOCKME]')");
     sql(db, "INSERT INTO `AppSearch` (`Property`, `Signature_`) VALUES ('FOUNDVAL', 'sig1')");
@@ -1975,6 +1982,144 @@ static void test_nested_sequence(const char *pkg)
     DeleteFileA(marker);
 }
 
+/* an INSTALL that a UI sequence runs (here from the handler of its first action) is rolled back when the execute
+ * script ends, before the UI sequence goes on (to its failure dialog) (bug, review 182 F3: at the end of the UI
+ * sequence) */
+static int ui_busy, ui_checked, ui_file_left;
+static UINT ui_result;
+static INT CALLBACK uiexec_handler(LPVOID ctx, UINT type, LPCSTR msg)
+{
+    if ((type & 0xFF000000) != INSTALLMESSAGE_ACTIONSTART || !msg) return 0;
+    if (strstr(msg, "SetByCA.") && !ui_busy) { ui_busy = 1; ui_result = MsiDoActionA(nest_pkg, "INSTALL"); }
+    else if (strstr(msg, "ValidateProductID.")) { ui_checked++; ui_file_left = exists(INSTDIR "\\readme.txt"); }
+    return 0;
+}
+static void test_ui_install_rollback(const char *pkg)
+{
+    char marker[MAX_PATH];
+    GetTempPathA(MAX_PATH, marker);
+    strcat(marker, "msirollback.txt");
+    cleanup_product(PRODUCT);
+    DeleteFileA(marker);
+    MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
+    MsiSetExternalUIA(uiexec_handler, INSTALLLOGMODE_ACTIONSTART, NULL);
+    CHECKR(MsiOpenPackageA(pkg, &nest_pkg), 0);
+    MsiSetPropertyA(nest_pkg, "FAILLATE", "1");
+    ui_busy = ui_checked = 0; ui_file_left = -1; ui_result = 0xdead;
+    CHECKR(MsiSequenceA(nest_pkg, "UiSequence", 0), 0);
+    MsiCloseHandle(nest_pkg);
+    MsiSetExternalUIA(NULL, 0, NULL);
+    CHECKR(ui_result, ERROR_INSTALL_FAILURE);
+    CHECK(ui_checked == 1 && ui_file_left == 0);   /* undone already */
+    CHECK(exists(marker));
+    check_nothing_installed(__LINE__);
+    DeleteFileA(marker);
+}
+
+/* DisableRollback: rollback (and rollback and commit actions) stop from the action's place in the script on (bug,
+ * review 182 F4: from when the sequence reached it, so for the whole script); the DISABLEROLLBACK property and the
+ * DisableRollback system policy disable it for the whole installation (bug: not read) */
+static void set_policy(HKEY root, const char *name, DWORD v, int set)
+{
+    HKEY k;
+    CHECKR(RegCreateKeyExA(root, "Software\\Policies\\Microsoft\\Windows\\Installer", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL), 0);
+    if (set) CHECKR(RegSetValueExA(k, name, 0, REG_DWORD, (const BYTE *)&v, 4), 0);
+    else RegDeleteValueA(k, name);
+    RegCloseKey(k);
+}
+static void test_disable_rollback(const char *pkg)
+{
+    char marker[MAX_PATH], commit[MAX_PATH], f[MAX_PATH], pkgd[MAX_PATH];
+    GetTempPathA(MAX_PATH, marker); strcpy(commit, marker);
+    strcat(marker, "msirollback.txt"); strcat(commit, "msicommit.txt");
+    snprintf(f, sizeof f, "%s\\readme.txt", INSTDIR);
+    MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
+    cleanup_product(PRODUCT);
+    DeleteFileA(marker); DeleteFileA(commit);
+    /* a commit action runs after a successful script, unless rollback is disabled */
+    CHECKR(MsiInstallProductA(pkg, "COMMITCA=1"), 0);
+    CHECK(exists(commit));
+    cleanup_product(PRODUCT);
+    DeleteFileA(commit);
+    CHECKR(MsiInstallProductA(pkg, "COMMITCA=1 DISABLEROLLBACK=1"), 0);
+    CHECK(!exists(commit));
+    cleanup_product(PRODUCT);
+    /* the property: a failure leaves everything as far as it got, no rollback action runs */
+    CHECKR(MsiInstallProductA(pkg, "FAILLATE=1 DISABLEROLLBACK=1"), ERROR_INSTALL_FAILURE);
+    CHECK(exists(f));
+    CHECK(!exists(marker));
+    cleanup_product(PRODUCT);
+    /* the machine and the user policy */
+    for (int i = 0; i < 2; i++) {
+        HKEY root = i ? HKEY_CURRENT_USER : HKEY_LOCAL_MACHINE;
+        set_policy(root, "DisableRollback", 1, 1);
+        CHECKR(MsiInstallProductA(pkg, "FAILLATE=1"), ERROR_INSTALL_FAILURE);
+        set_policy(root, "DisableRollback", 0, 0);
+        CHECK(exists(f));
+        CHECK(!exists(marker));
+        cleanup_product(PRODUCT);
+    }
+    /* the user's 0 does not hide the machine's 1 (review 189 L2) */
+    set_policy(HKEY_LOCAL_MACHINE, "DisableRollback", 1, 1);
+    set_policy(HKEY_CURRENT_USER, "DisableRollback", 0, 1);
+    CHECKR(MsiInstallProductA(pkg, "FAILLATE=1"), ERROR_INSTALL_FAILURE);
+    set_policy(HKEY_LOCAL_MACHINE, "DisableRollback", 0, 0);
+    set_policy(HKEY_CURRENT_USER, "DisableRollback", 0, 0);
+    CHECK(exists(f));
+    CHECK(!exists(marker));
+    cleanup_product(PRODUCT);
+    /* the action after the files and registry rows, before RegisterProduct: those are undone and the rollback action
+     * scheduled before it runs; the registration after it stays */
+    path(pkgd, "app_disrb.msi");
+    CHECK(CopyFileA(pkg, pkgd, FALSE));
+    MSIHANDLE db;
+    CHECKR(MsiOpenDatabaseA(pkgd, MSIDBOPEN_TRANSACT, &db), 0);
+    sql(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('DisableRollback', '', 6050)");
+    CHECKR(MsiDatabaseCommit(db), 0);
+    MsiCloseHandle(db);
+    CHECKR(MsiInstallProductA(pkgd, "FAILLATE=1"), ERROR_INSTALL_FAILURE);
+    CHECK(!exists(f));
+    CHECK(exists(marker));
+    CHECK(MsiQueryProductStateA(PRODUCT) != INSTALLSTATE_UNKNOWN);
+    cleanup_product(PRODUCT);
+    DeleteFileA(marker); DeleteFileA(pkgd);
+}
+
+/* a custom action that suspends the installation (1604): nothing is rolled back, it stays as far as it got (bug,
+ * review 182 F5: it was rolled back) */
+static void test_suspend(const char *pkg)
+{
+    char marker[MAX_PATH], f[MAX_PATH], pkgs[MAX_PATH], dll[MAX_PATH];
+    GetTempPathA(MAX_PATH, marker);
+    strcat(marker, "msirollback.txt");
+    snprintf(f, sizeof f, "%s\\readme.txt", INSTDIR);
+    snprintf(dll, sizeof dll, "%s\\%s", dir, sizeof(void *) == 8 ? "msi_ca64.dll" : "msi_ca32.dll");
+    path(pkgs, "app_suspend.msi");
+    CHECK(CopyFileA(pkg, pkgs, FALSE));
+    MSIHANDLE db, v, rec;
+    CHECKR(MsiOpenDatabaseA(pkgs, MSIDBOPEN_TRANSACT, &db), 0);
+    sql(db, "CREATE TABLE `Binary` (`Name` CHAR(72) NOT NULL, `Data` OBJECT NOT NULL PRIMARY KEY `Name`)");
+    sql(db, "INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES ('Suspend', 1025, 'CADLL', 'CaSuspend')");
+    sql(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('Suspend', '', 6450)");
+    CHECKR(MsiDatabaseOpenViewA(db, "INSERT INTO `Binary` (`Name`, `Data`) VALUES ('CADLL', ?)", &v), 0);
+    rec = MsiCreateRecord(1);
+    CHECKR(MsiRecordSetStreamA(rec, 1, dll), 0);
+    CHECKR(MsiViewExecute(v, rec), 0);
+    MsiCloseHandle(rec); MsiViewClose(v); MsiCloseHandle(v);
+    CHECKR(MsiDatabaseCommit(db), 0);
+    MsiCloseHandle(db);
+    MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
+    cleanup_product(PRODUCT);
+    DeleteFileA(marker);
+    CHECKR(MsiInstallProductA(pkgs, NULL), ERROR_INSTALL_SUSPEND);
+    CHECK(exists(f));
+    CHECK(MsiQueryProductStateA(PRODUCT) != INSTALLSTATE_UNKNOWN);
+    CHECK(!exists(marker));
+    CHECK(!exists("C:\\Config.Msi"));
+    cleanup_product(PRODUCT);
+    DeleteFileA(pkgs);
+}
+
 /* run filtered (msiexecuac): a per-user major upgrade that removed a per-machine product and then fails brings the
  * old product's HKLM rows and registration back, written with the rights they were removed with (bug, review 182
  * F6: the outer per-user run replayed them unelevated, the restores failed silently) */
@@ -2603,6 +2748,9 @@ int main(int argc, char **argv)
     test_upgrade_missing_package(pkg, pkg2);
     test_rollback(pkg, pkg2);
     test_nested_sequence(pkg);
+    test_ui_install_rollback(pkg);
+    test_disable_rollback(pkg);
+    test_suspend(pkg);
     test_disk_prompt(pkg);
     test_sources(pkg);
     test_wow64_install(pkg);

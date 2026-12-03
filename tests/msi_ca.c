@@ -164,6 +164,8 @@ UINT __stdcall CaDeferred(MSIHANDLE h)
 
 /* failure: the action's error fails the install */
 UINT __stdcall CaFail(MSIHANDLE h) { (void)h; return ERROR_INSTALL_FAILURE; }
+/* suspend: the installation stops as far as it got, nothing is rolled back (tests/msi.c test_suspend) */
+UINT __stdcall CaSuspend(MSIHANDLE h) { (void)h; return ERROR_INSTALL_SUSPEND; }
 /* "skip": ERROR_NO_MORE_ITEMS passes through to MsiDoAction */
 UINT __stdcall CaSkip(MSIHANDLE h) { (void)h; return ERROR_NO_MORE_ITEMS; }
 /* a crash in the server fails the action, not the installer */

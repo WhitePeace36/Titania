@@ -71,6 +71,18 @@ bool reg_get_str(HKEY_ root, const ustr &key, const ustr &name, ustr &v, DWORD v
     while (!v.empty() && !v.back()) v.pop_back();
     return true;
 }
+bool installer_policy(const ustr &name, ustr &v)
+{
+    const ustr key = u"Software\\Policies\\Microsoft\\Windows\\Installer";
+    return reg_get_str(reg_root(1), key, name, v) || reg_get_str(reg_root(2), key, name, v);
+}
+/* a policy that is on (1) in the machine or the user policy: the user's 0 does not hide the machine's 1 (review 189 L2) */
+bool installer_policy_on(const ustr &name)
+{
+    const ustr key = u"Software\\Policies\\Microsoft\\Windows\\Installer";
+    ustr v;
+    return (reg_get_str(reg_root(1), key, name, v) && v == u"1") || (reg_get_str(reg_root(2), key, name, v) && v == u"1");
+}
 bool reg_key_exists(HKEY_ root, const ustr &key, DWORD view)
 {
     HKEY_ h = nullptr;

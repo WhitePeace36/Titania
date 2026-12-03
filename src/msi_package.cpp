@@ -2213,7 +2213,7 @@ static UINT run_dll(Package *p, const ustr &dll_path, const ustr &entry, bool ig
         handle_close(hi);
         if (ran) p->log("Custom action: %s!%s returned %u", u8(dll_path).c_str(), u8(entry).c_str(), r);
         if (ignore) return ERROR_SUCCESS;
-        if (r == E_FUNCTION_NOT_CALLED || r == ERROR_NO_MORE_ITEMS || r == E_INSTALL_USEREXIT || r == ERROR_SUCCESS) return r;
+        if (r == E_FUNCTION_NOT_CALLED || r == ERROR_NO_MORE_ITEMS || r == E_INSTALL_USEREXIT || r == E_INSTALL_SUSPEND || r == ERROR_SUCCESS) return r;
         return E_INSTALL_FAILURE;
     }
     typedef void *(WINAPI *ll_t)(const WCHAR *);
@@ -2233,7 +2233,7 @@ static UINT run_dll(Package *p, const ustr &dll_path, const ustr &entry, bool ig
     } else p->log("Custom action: %s has no export %s", u8(dll_path).c_str(), e.c_str());
     k32<BOOL (WINAPI *)(void *)>("FreeLibrary")(h);
     if (ignore) return ERROR_SUCCESS;
-    if (r == E_FUNCTION_NOT_CALLED || r == ERROR_NO_MORE_ITEMS || r == E_INSTALL_USEREXIT || r == ERROR_SUCCESS) return r;
+    if (r == E_FUNCTION_NOT_CALLED || r == ERROR_NO_MORE_ITEMS || r == E_INSTALL_USEREXIT || r == E_INSTALL_SUSPEND || r == ERROR_SUCCESS) return r;
     return E_INSTALL_FAILURE;
 }
 
@@ -2477,24 +2477,43 @@ UINT Package::do_action(const ustr &a)
         rb_replay(rb, this);
         return ERROR_SUCCESS;
     }
-    if (a == u"DisableRollback") rb_off = true;
     ustr prev_action = current_action;
     current_action = a;
     struct Restore { ustr &v, old; ~Restore() { v = old; } } restore_{ current_action, prev_action };
     if (action_message(this, a) == 2 /* IDCANCEL */) return E_INSTALL_USEREXIT;
+    if (a == u"DisableRollback") {
+        /* from its place in the script: what the script does before it is still undone, its rollback actions run
+         * (bug, review 182 F4: rollback was off from scheduling on, so for the whole script) */
+        /* the property at once, as Windows sets it when the action runs in the sequence: conditions after it see it
+         * (review 189 L1) */
+        set_prop(u"RollbackDisabled", u"1");
+        auto off = [this]() { disable_rollback(); journal = nullptr; return (UINT)ERROR_SUCCESS; };
+        if (script_mode) script.push_back(off); else off();
+        return ERROR_SUCCESS;
+    }
     if (a == u"AppSearch") return act_app_search(this);
     if (a == u"LaunchConditions") return act_launch_conditions(this);
     if (a == u"FindRelatedProducts") return act_find_related(this);
     if (a == u"CostFinalize") return costing();
-    if (a == u"InstallInitialize") { script_mode = true; return ERROR_SUCCESS; }
+    if (a == u"InstallInitialize") {
+        script_mode = true;
+        if (!script_depth) script_depth = seq_depth;
+        /* the DISABLEROLLBACK property and the DisableRollback system policy: no rollback for the whole installation */
+        if (!prop(u"DISABLEROLLBACK").empty() || installer_policy_on(u"DisableRollback")) disable_rollback();
+        return ERROR_SUCCESS;
+    }
     if (a == u"InstallExecute" || a == u"InstallExecuteAgain") return run_script(this);
     if (a == u"InstallFinalize") {
+        /* in a nested INSTALL (an immediate action's MsiDoAction): its steps run, the outer sequence's InstallFinalize
+         * commits (review 189 L3: the nested one committed the outer installation's journal mid-install) */
+        if (script_depth && seq_depth != script_depth) return run_script(this);
         UINT r = run_script(this);
         script_mode = false;
         if (r) return r;
         rb_commit(rb);   /* the installation stands: commit actions run, rollback is over */
         std::vector<std::function<UINT()>> c;
         c.swap(commit_script);
+        if (rb_off) c.clear();   /* as Windows: "rollback and commit custom actions do not run when rollback is disabled" */
         {
             JournalScope none(nullptr);
             commit_mode = true;
@@ -2564,17 +2583,27 @@ UINT Package::sequence(const ustr &table)
         if (e) { result = e; break; }
     }
     /* a sequence a custom action runs inside the installation's own (MsiSequence, MsiDoAction("INSTALL")) only
-     * returns: the outer one commits or rolls back (bug, review 182 F3: it committed or undid the outer journal) */
-    if (seq_depth > 1) return result;
-    if (result) {
+     * returns: the outer one commits or rolls back (bug, review 182 F3: it committed or undid the outer journal).
+     * The sequence whose InstallInitialize began the script ends it, as Windows' execute script: an INSTALL a UI
+     * sequence runs is rolled back before the UI goes on to its failure dialog (bug, review 182 F3: at the end of the
+     * outermost sequence) */
+    if (seq_depth > 1 && seq_depth != script_depth) return result;
+    if (seq_depth == script_depth) script_depth = 0;
+    if (result == E_INSTALL_SUSPEND) {
+        /* suspended (1604): as Windows, nothing is undone, the installation stays as far as it got (Windows keeps
+         * its rollback script for a resume, Titania commits) (bug, review 182 F5: it was rolled back) */
+        script.clear();
+        commit_script.clear();
+        rb_commit(rb);
+    } else if (result) {
         /* failed or cancelled: what ran is undone (also after an immediate action that failed after InstallExecute).
          * The run's result is 1602 for a cancel, else 1603 (bug: an action's own error, such as 1612 from
          * RemoveExistingProducts, was the result) */
         do_action(u"Rollback");
-        if (result != E_INSTALL_USEREXIT && result != E_INSTALL_SUSPEND) result = E_INSTALL_FAILURE;
+        if (result != E_INSTALL_USEREXIT) result = E_INSTALL_FAILURE;
     } else rb_commit(rb);
-    /* terminal actions: -1 success, -2 user exit, -3 failure */
-    int term = result == ERROR_SUCCESS ? -1 : result == E_INSTALL_USEREXIT ? -2 : -3;
+    /* terminal actions: -1 success, -2 user exit, -3 failure, -4 suspend */
+    int term = result == ERROR_SUCCESS ? -1 : result == E_INSTALL_USEREXIT ? -2 : result == E_INSTALL_SUSPEND ? -4 : -3;
     std::vector<Ptr<Record>> fin;
     Ptr<Record> prm(new Record(1));
     prm->f[1] = Field::of(term);

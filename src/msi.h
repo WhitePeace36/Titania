@@ -364,7 +364,9 @@ struct Package : Obj {
     std::vector<ustr> folders_created;
     Journal rb;                              /* rollback of this run (DisableRollback: rb_off) */
     bool rb_off = false;
+    void disable_rollback() { rb_off = true; set_prop(u"RollbackDisabled", u"1"); }
     int seq_depth = 0;                       /* sequences running: MsiSequence/MsiDoAction("INSTALL") inside one nest */
+    int script_depth = 0;                    /* the sequence whose InstallInitialize began the script: it commits or rolls back */
     ustr current_action, script_action;      /* the action running / whose script steps run (its ActionStart was sent) */
     std::map<ustr, bool> dir_set;            /* directories whose property was set explicitly (command line, CA, MsiSetTargetPath) */
     int reboot = 0;                          /* 1: at end, 2: now */
@@ -435,6 +437,9 @@ bool reg_set_str(HKEY_ root, const ustr &key, const ustr &name, const ustr &v, D
 bool reg_set_dword(HKEY_ root, const ustr &key, const ustr &name, DWORD v, DWORD view = REG_VIEW64);
 bool reg_get_str(HKEY_ root, const ustr &key, const ustr &name, ustr &v, DWORD view = REG_VIEW64);
 bool reg_key_exists(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64);
+/* a Windows Installer system policy (Software\\Policies\\Microsoft\\Windows\\Installer): the user's, else the machine's */
+bool installer_policy(const ustr &name, ustr &v);
+bool installer_policy_on(const ustr &name);       /* 1 in the machine or the user policy */
 void reg_delete_tree(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64);
 void reg_delete_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view = REG_VIEW64);
 void reg_delete_key(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64);   /* the key only (not recorded) */
