@@ -85,9 +85,10 @@ resolves imports, applies section protections, and handles:
   in the fault handler: no malloc (mmap scratch), it cannot be suspended halfway, other first readers
   sleep on a futex. Every builtin image is `MEM_IMAGE` memory of its module; the base DLLs' header has
   a `.rdata` section over the directory. On x86-64 an RVA cannot reach the builtin functions, so each
-  name's RVA is an 8-byte thunk (`jmp [rip+disp]; ud2`) in a `.text` section of the image that jumps
-  through entry i of a function table (the image's last section, `.data`), so the code does not depend on
-  where the image or the functions are. **Known limit (review 88 M3):** on x86-64 the directory and GetProcAddress/imports disagree
+  name's RVA is a 16-byte thunk (`jmp [rip+disp]`, then 10 x `int3`) in a `.text` section of the image that
+  jumps through entry i of a function table (the image's last section, `.data`), so the code does not depend on
+  where the image or the functions are. 16 bytes leave room for a hook's 14-byte absolute jump
+  (`FF 25 00000000` + address) at an export without touching the next one (review 216 M1). **Known limit (review 88 M3):** on x86-64 the directory and GetProcAddress/imports disagree
   for every name (thunk vs. function; the thunk jumps to the same function). Integrity checks of the
   form "IAT entry == export-table address" see every import as hooked, and a hook patched into the
   export-table address is bypassed by imports. Making GetProcAddress and imports return the thunks
@@ -102,7 +103,22 @@ resolves imports, applies section protections, and handles:
   bytes as in memory; the thunks' table is zeros on disk. Protectors that find no Wine read ntdll's system
   call numbers from the file (AION 2). Gap: a 32-bit file's export directory is empty (its RVAs lead to the
   functions, outside the image, per process); other builtins' files are their header page (no resources:
-  GetFileVersionInfo synthesises the version). The loader never maps such a file (`tt_builtin_stub_file`).
+  GetFileVersionInfo synthesises the version, without reading the file). The loader never maps such a file
+  under its own name (`tt_builtin_stub_file`: the module is the builtin). Any other mapping of it (a
+  SEC_IMAGE view, a copy under another name loaded with LoadLibrary: "a clean ntdll") gets its thunks' table
+  filled from its own directory (`tt_builtin_image_view_fill`: each name's builtin function); a file whose
+  directory names a function this runtime lacks is refused (ERROR_BAD_EXE_FORMAT), never code jumping to 0
+  (review 216 M2). Writing: never over a file another program put there (link/RENAME_NOREPLACE as the stubs'
+  data files), fsync before the rename; one of ours left empty, zeroed or cut short by a crash is written
+  again (review 216 L1; a native installer that has just created the file empty and not written it yet would
+  lose it: one start per runtime update, accepted).
+  Open (review 216): L4 the file has the writing process's ntdll layout (system call stubs on; a process
+  with 0x7FFE1000 taken writes nothing, but its own memory layout then differs from the file); two
+  runtimes sharing a prefix rewrite the files at each alternating start. L5 a 32-bit file has an export
+  DataDirectory over an empty directory (`{0, 0}` and no `.rdata` would say "no exports" more cleanly).
+  L6 a 64-bit process loading SysWOW64\ntdll.dll by path gets the 64-bit builtin (Windows:
+  ERROR_BAD_EXE_FORMAT). Nits: `.data` is 0x40000040 (0x40000080 fits better), no DYNAMIC_BASE/NX_COMPAT,
+  CheckSum 0.
 - **LoadLibraryEx** search flags, as Windows, for the DLL and every DLL loaded for it (thread-local, the length of the
   load): `LOAD_WITH_ALTERED_SEARCH_PATH` (8) with a full path puts the DLL's directory in place of the program's;
   `LOAD_LIBRARY_SEARCH_*` (0x100 the DLL's directory, 0x200 the program's, 0x400 `AddDllDirectory`'s, 0x800 system32

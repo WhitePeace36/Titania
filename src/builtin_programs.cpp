@@ -272,6 +272,21 @@ bool write_file(const char *path, const std::vector<uint8_t> &want, const char *
     return true;
 }
 
+/* the written temporary file tmp becomes path when there is no file of that name; tmp is gone afterwards. Never over a
+ * file another process made meanwhile (true: that one stays); a filesystem without hard links (vfat, exFAT, some
+ * FUSE): renameat2(RENAME_NOREPLACE), else a plain rename (review 110 R7: the file was never written there, and the
+ * stub installation reran at every start) */
+bool place_new(const char *tmp, const char *path)
+{
+    bool ok = true;
+    if (link(tmp, path) && errno != EEXIST) {
+        ok = !renameat2(AT_FDCWD, tmp, AT_FDCWD, path, RENAME_NOREPLACE) || errno == EEXIST;
+        if (!ok && (errno == EINVAL || errno == ENOSYS)) ok = !rename(tmp, path);
+    }
+    unlink(tmp);
+    return ok;
+}
+
 /* a data file of the OS, written when there is no file of that name (an installed one, or one the user replaced, stays) */
 bool write_missing(const char *path, const uint8_t *b, size_t n)
 {
@@ -284,15 +299,7 @@ bool write_missing(const char *path, const uint8_t *b, size_t n)
     if (fd < 0) return false;
     bool ok = write(fd, b, n) == (ssize_t)n;
     close(fd);
-    /* never over a file another process made meanwhile; a filesystem without hard links (vfat, exFAT, some FUSE):
-     * renameat2(RENAME_NOREPLACE), else a plain rename (review 110 R7: the file was never written there, and the
-     * stub installation reran at every start) */
-    if (ok && link(tmp, path) && errno != EEXIST) {
-        ok = !renameat2(AT_FDCWD, tmp, AT_FDCWD, path, RENAME_NOREPLACE) || errno == EEXIST;
-        if (!ok && (errno == EINVAL || errno == ENOSYS)) ok = !rename(tmp, path);
-    }
-    unlink(tmp);
-    return ok;
+    return ok ? place_new(tmp, path) : (unlink(tmp), false);
 }
 
 /* the file name of an image DLL ("user32.dll", "winspool.drv") and its builtin's name ("user32", "winspool.drv") */
@@ -319,21 +326,33 @@ bool file_is_image(const char *path)
 }
 
 /* write the image want to path unless it is there already or another file (one installed by something else) has
- * that name. Sparse: most of a base DLL's 2 MB are the zeros after its directory and thunks. */
+ * that name. Sparse: most of a base DLL's 2 MB are the zeros after its directory and thunks. Review 216 L1: a file
+ * another program puts there meanwhile stays (no rename over it unless the file there was one of ours); the data
+ * reaches the disk before the rename (a crash right after it left a 0-byte file); one of ours left empty, all zeros
+ * or partial is written again. */
 bool write_image(const char *path, const std::vector<uint8_t> &want)
 {
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
+    bool ours = false;   /* a file of that name to replace: one of ours */
+    struct stat st;
+    if (!lstat(path, &st)) {
+        if (!S_ISREG(st.st_mode)) return true;   /* a symbolic link or anything else: not ours */
+        int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) return true;
         std::vector<uint8_t> have(want.size() + 1);
         size_t got = 0;
         for (ssize_t r; got < have.size() && (r = read(fd, have.data() + got, have.size() - got)) > 0; ) got += (size_t)r;
         close(fd);
         if (got == want.size() && !memcmp(have.data(), want.data(), want.size())) return true;
-        if (!image_of(have.data(), got)) return true;
+        static const uint8_t zero[0x1000] = {};
+        bool empty = !memcmp(have.data(), zero, std::min<size_t>(got, sizeof zero));   /* no header written: never a DLL */
+        bool cut = got < want.size() && !memcmp(have.data(), want.data(), got);           /* the start of this image */
+        if (!empty && !cut && !image_of(have.data(), got)) return true;
+        ours = true;
     }
     char tmp[4200];
     snprintf(tmp, sizeof tmp, "%s.tt-%d", path, (int)getpid());
-    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0) return false;
     bool ok = !ftruncate(fd, (off_t)want.size());
     static const uint8_t zero[0x1000] = {};
@@ -341,8 +360,11 @@ bool write_image(const char *path, const std::vector<uint8_t> &want)
         size_t n = std::min<size_t>(0x1000, want.size() - at);
         if (memcmp(want.data() + at, zero, n)) ok = pwrite(fd, want.data() + at, n, (off_t)at) == (ssize_t)n;
     }
+    ok = ok && !fsync(fd);
     close(fd);
-    if (!ok || rename(tmp, path)) { unlink(tmp); return false; }
+    if (!ok) { unlink(tmp); return false; }
+    if (!ours) return place_new(tmp, path);
+    if (rename(tmp, path)) { unlink(tmp); return false; }
     return true;
 }
 
@@ -473,6 +495,7 @@ bool tt_belauncher_install(const char *prefix)
     return write_stub(p, true, "belauncher", false);
 }
 
+bool tt_builtin_image_at(const char *unix_path);
 /* a stub DLL file or an image file of a builtin (never mapped as code: the loader serves the builtin) */
 bool tt_builtin_stub_file(const char *unix_path)
 {
@@ -485,10 +508,36 @@ bool tt_builtin_stub_file(const char *unix_path)
         if (!strncasecmp(base, d, n) && !strcasecmp(base + n, ".dll")) named = d;
     }
     if (named) return file_is_stub(unix_path, stub_file(named, true).c_str(), true);
-    for (const char *d : image_dlls)
-        if (!strcasecmp(base, image_file(d).c_str())) return file_is_image(unix_path);
+    return tt_builtin_image_at(unix_path);
+}
+/* an image file of a builtin (tt_builtin_image_file wrote it): only a file of one of their names is read */
+bool tt_builtin_image_at(const char *unix_path)
+{
+    const char *base = strrchr(unix_path, '/');
+    base = base ? base + 1 : unix_path;
+    for (const char *d : image_dlls) {   /* review 216 L3: image_file(d) without a string per name */
+        size_t n = strlen(d);
+        if (!strncasecmp(base, d, n) && (strchr(d, '.') ? !base[n] : !strcasecmp(base + n, ".dll"))) return file_is_image(unix_path);
+    }
     return false;
 }
+
+/* a builtin's image file (its first n bytes at b), as tt_builtin_image_file writes it */
+bool tt_builtin_image_header(const uint8_t *b, size_t n) { return image_of(b, n); }
+
+/* test hook (TITANIA_TEST_HOOKS=1, syscall.exe): the image of the builtin lname written to win_path as start-up writes
+ * the system32 files; 1: written or an existing file left alone, 0: failed */
+static WINAPI DWORD tt_TitaniaImageWriteTest(const char *win_path, const char *lname)
+{
+    extern bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out);   /* loader.cpp */
+    if (!win_path || !lname) return 0;
+    char *u = tt_win_to_unix(win_path);
+    std::vector<uint8_t> img;
+    bool ok = u && tt_builtin_image_file(lname, img) && write_image(u, img);
+    free(u);
+    return ok;
+}
+TT_EXPORTS("kernel32", builtin_images_test, TT_X(TitaniaImageWriteTest))
 
 /* the builtin entry point of a mapped program image (its file: unix_exe), or null when it is a real program */
 int (*tt_builtin_program_entry(const void *base, const char *unix_exe))(void)

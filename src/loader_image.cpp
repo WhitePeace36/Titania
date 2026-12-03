@@ -408,6 +408,7 @@ static bool pe_headers_intact(const uint8_t *base, size_t size, const uint8_t *f
     return mn->OptionalHeader.SizeOfHeaders <= size;   /* protect_sections mprotects that many bytes */
 }
 
+int tt_builtin_image_view_fill(uint8_t *base, size_t size);   /* loader.cpp */
 tt_module *tt_loader::map_pe(const char *path, DWORD *err)
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -481,6 +482,13 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
         return bad();
     }
     if (delta) ((IMAGE_NT_HEADERS_N *)(base + dos->e_lfanew))->OptionalHeader.ImageBase = (ULONGLONG)(uintptr_t)base;
+    {   /* a builtin's system32 file under another name: its thunks' table from its directory (loader.cpp, review 216 M2) */
+        if (tt_builtin_image_view_fill(base, size) < 0) {
+            tt_log("%s: a system DLL file of another runtime\n", path);
+            tt_vm_unmap(base, size);
+            return bad();
+        }
+    }
     tt_module *m = ((tt_module*)calloc(1, sizeof *m));
     m->base = base; m->size = size;
     m->unix_path = realpath(path, NULL);

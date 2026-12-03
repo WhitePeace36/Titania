@@ -186,8 +186,8 @@ void *tt_loader::module_base_by_addr(const void *addr)
  * handler; VirtualQuery, VirtualProtect, IsBadReadPtr and ReadProcessMemory build it first too).
  * The other builtins stay headers only. An RVA holds 32 bits. In a 32-bit process base + RVA wraps
  * around to the function itself: the directory gives GetProcAddress's address. On x86-64 the functions
- * (the Linux binary's text) are out of an image's reach, so each name's RVA is an 8-byte thunk inside
- * the image, "jmp [rip+disp]; ud2" through the image's function table, to the address GetProcAddress returns; the thunks
+ * (the Linux binary's text) are out of an image's reach, so each name's RVA is a 16-byte thunk inside
+ * the image, "jmp [rip+disp]" and int3 padding through the image's function table, to the address GetProcAddress returns; the thunks
  * (reserved after the directory, outside the data directory's range: an RVA inside it means a forwarder
  * string to every parser) are built together with the directory. A thunk is code only: data exports
  * (ntdll's __wine_unix_call_dispatcher, the CRT's variables) are left out of the 64-bit directory, and
@@ -258,7 +258,7 @@ static void dir_sort(const tt_export **ex, size_t *pos, size_t n)
 
 /* the reserved directories: [base + LAZY_DIR_AT, base + LAZY_DIR_END), on x86-64 followed by the thunks up to
  * base + LAZY_END; built once */
-enum : uint32_t { LAZY_DIR_AT = 0x1000, LAZY_DIR_END = 0x100000, LAZY_THUNK = 8, LAZY_END = TT_64 ? 0x200000 : LAZY_DIR_END,
+enum : uint32_t { LAZY_DIR_AT = 0x1000, LAZY_DIR_END = 0x100000, LAZY_THUNK = 16, LAZY_END = TT_64 ? 0x200000 : LAZY_DIR_END,
                   LAZY_TABLE = TT_64 ? 0x80000 : 0 };
 /* table: x86-64's function pointers the thunks jump through (base + the image's last section) */
 struct lazy_dir { uint8_t *base; const char *lname; uint8_t *table; int state; };   /* state: 0 reserved, 1 building, 2 built */
@@ -317,12 +317,16 @@ static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, ui
             uint16_t ord = (uint16_t)i;
             void *fn = sc.ex[i]->fn;
 #ifdef __x86_64__
-            /* jmp [rip + disp]; ud2: thunk i jumps through table entry i, the same displacement for every thunk (the
-             * code does not depend on where the image or the functions are: the system32 file has the same bytes) */
-            uint8_t jmp[8] = { 0xFF, 0x25, 0, 0, 0, 0, 0x0F, 0x0B };
-            int32_t disp = (int32_t)(table_rva - LAZY_DIR_END - 6);
+            /* jmp [rip + disp] and int3 padding: thunk i jumps through table entry i (the code does not depend on where
+             * the image or the functions are: the system32 file has the same bytes). 16 bytes, as Windows' export
+             * entries have room for: a hook that writes a 14-byte absolute jump (FF 25 0 + imm64) at an export stays
+             * inside its thunk (review 216 M1: 8-byte thunks made it overwrite the next export's) */
+            uint8_t jmp[LAZY_THUNK];
+            memset(jmp, 0xCC, sizeof jmp);
+            jmp[0] = 0xFF; jmp[1] = 0x25;
+            int32_t disp = (int32_t)((int64_t)table_rva + 8 * (int64_t)i - (LAZY_DIR_END + (int64_t)i * LAZY_THUNK + 6));
             memcpy(jmp + 2, &disp, 4);
-            memcpy(thunks + i * LAZY_THUNK, jmp, 8);
+            memcpy(thunks + i * LAZY_THUNK, jmp, LAZY_THUNK);
             if (table) memcpy(table + 8 * i, &fn, 8);
             f = LAZY_DIR_END + (uint32_t)(i * LAZY_THUNK);
             int sn = stubs ? tt_syscall_stub_index(sc.ex[i]->name) : -1;
@@ -482,6 +486,86 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
 #endif
     if (L.raise) raise_page_code(out.data() + L.raise_rva);
     return true;
+}
+
+/* Review 216 M2: another mapping of a builtin's system32 file than its module (a SEC_IMAGE view of it, a renamed copy
+ * loaded with LoadLibrary: "a clean copy of ntdll") has the file's thunks, which jump through a table that is zeros on
+ * disk. Its table is filled here from its own directory, as the module's is: the thunk of each name jumps to the
+ * builtin function of that name (the directory's Name, "ntdll.dll", names the builtin). base: the laid-out view of
+ * size bytes, writable, before the sections get their protection. 1: filled, 0: not a builtin's image file (nothing to
+ * do), -1: one that cannot be filled cleanly (the caller refuses it: ERROR_BAD_EXE_FORMAT, never code jumping to 0). */
+int tt_builtin_image_view_fill(uint8_t *base, size_t size)
+{
+    extern bool tt_builtin_image_header(const uint8_t *b, size_t n);   /* builtin_programs.cpp */
+    if (size < 0x1000 || !tt_builtin_image_header(base, size)) return 0;
+#ifdef __x86_64__
+    const IMAGE_NT_HEADERS_N *nt = (const IMAGE_NT_HEADERS_N *)(const void *)(base + 0x40);
+    if (nt->FileHeader.Machine != PE_MACHINE || nt->OptionalHeader.Magic != PE_MAGIC) return 0;   /* the loader refuses it */
+    if (nt->OptionalHeader.NumberOfRvaAndSizes <= DIR_EXPORT || !nt->OptionalHeader.DataDirectory[DIR_EXPORT].VirtualAddress)
+        return 0;   /* a header page: no thunks */
+    /* a builtin's file: a "Name" of ntdll, kernel32 or kernelbase and a table (.data without file data). Anything else
+     * with such a bare DOS header (programs and tests write minimal PE files too) is no business of this */
+    size_t sec_at = 0x40 + 24 + nt->FileHeader.SizeOfOptionalHeader;
+    if (sec_at + 40ull * nt->FileHeader.NumberOfSections > 0x1000) return 0;
+    const IMAGE_SECTION_HEADER *sec = (const IMAGE_SECTION_HEADER *)(const void *)(base + sec_at);
+    uint32_t table_rva = 0, table_size = 0;
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; i++)
+        if (!memcmp(sec[i].Name, ".data", 6) && !sec[i].SizeOfRawData) { table_rva = sec[i].VirtualAddress; table_size = sec[i].VirtualSize; }
+    uint32_t dir_rva = nt->OptionalHeader.DataDirectory[DIR_EXPORT].VirtualAddress;
+    if (!table_rva || dir_rva > size - sizeof(IMAGE_EXPORT_DIRECTORY)) return 0;
+    const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)(const void *)(base + dir_rva);
+    auto str_at = [&](uint32_t rva) -> const char * { return rva && rva < size && memchr(base + rva, 0, size - rva) ? (const char *)base + rva : nullptr; };
+    const char *dll = str_at(ed->Name);
+    char lname[16] = "";
+    size_t dl = dll ? strlen(dll) : 0;
+    if (dl > 4 && dl - 4 < sizeof lname && !strcasecmp(dll + dl - 4, ".dll"))
+        for (size_t i = 0; i < dl - 4; i++) lname[i] = (char)tolower((unsigned char)dll[i]);
+    if (!has_export_dir(lname)) return 0;
+    /* from here it is one: filled cleanly or refused */
+    if ((table_rva & 0xFFF) || table_rva > size || table_size > size - table_rva) return -1;
+    size_t n = ed->NumberOfNames;
+    if (!n) return 1;   /* an empty directory: nothing jumps */
+    if (n > ed->NumberOfFunctions || (uint64_t)ed->AddressOfNames + 4 * n > size || (uint64_t)ed->AddressOfNameOrdinals + 2 * n > size ||
+        (uint64_t)ed->AddressOfFunctions + 4ull * ed->NumberOfFunctions > size) return -1;
+    /* this process's directory and table of that builtin, in scratch memory (sorted by name) */
+    size_t span = LAZY_DIR_END - LAZY_DIR_AT, tspan = LAZY_END - LAZY_DIR_END;
+    uint8_t *dir = scratch_map(span), *thunks = scratch_map(tspan), *table = scratch_map(LAZY_TABLE);
+    int ret = dir && thunks && table && lazy_dir_fill(lname, nullptr, false, dir, span, thunks, table, LAZY_END) ? 1 : -1;
+    const IMAGE_EXPORT_DIRECTORY *fed = (const IMAGE_EXPORT_DIRECTORY *)(const void *)dir;
+    uint8_t *view_table = base + table_rva;
+    if (ret > 0) mprotect(view_table, (table_size + 0xFFF) & ~(size_t)0xFFF, PROT_READ | PROT_WRITE);
+    for (size_t i = 0; ret > 0 && i < n; i++) {
+        uint32_t name_rva, f;
+        uint16_t ord;
+        memcpy(&name_rva, base + ed->AddressOfNames + 4 * i, 4);
+        memcpy(&ord, base + ed->AddressOfNameOrdinals + 2 * i, 2);
+        const char *name = str_at(name_rva);
+        if (!name || ord >= ed->NumberOfFunctions) { ret = -1; break; }
+        memcpy(&f, base + ed->AddressOfFunctions + 4 * (size_t)ord, 4);
+        /* only a thunk ("jmp [rip + disp]" into the table) needs its entry; ntdll's system call stubs are self-contained */
+        if (f < LAZY_DIR_END || f >= LAZY_END || f > size - 6 || base[f] != 0xFF || base[f + 1] != 0x25) continue;
+        int32_t disp; memcpy(&disp, base + f + 2, 4);
+        int64_t slot = (int64_t)f + 6 + disp;
+        if (slot < table_rva || slot + 8 > (int64_t)table_rva + table_size || (slot - table_rva) % 8) { ret = -1; break; }
+        size_t lo = 0, hi = fed->NumberOfNames;   /* the name in this process's directory */
+        void *fn = nullptr;
+        while (lo < hi) {
+            size_t mid = (lo + hi) / 2;
+            uint32_t r; memcpy(&r, dir + (fed->AddressOfNames - LAZY_DIR_AT) + 4 * mid, 4);
+            int c = strcmp((const char *)dir + (r - LAZY_DIR_AT), name);
+            if (!c) { memcpy(&fn, table + 8 * mid, 8); break; }
+            if (c < 0) lo = mid + 1; else hi = mid;
+        }
+        if (!fn) { ret = -1; break; }   /* a name this runtime has no function for (a file of another runtime) */
+        memcpy(view_table + (slot - table_rva), &fn, 8);
+    }
+    if (dir) munmap(dir, span);
+    if (thunks) munmap(thunks, tspan);
+    if (table) munmap(table, LAZY_TABLE);
+    return ret;
+#else
+    return 0;   /* a 32-bit file's directory is empty: no thunks */
+#endif
 }
 
 /* A builtin module gets a small fake image (valid MZ/PE headers; the base DLLs an export

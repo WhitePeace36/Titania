@@ -512,6 +512,20 @@ int main(void)
     vb = malloc(vs);
     CHECK(GetFileVersionInfoW(L"kernel32.dll", 0, vs, vb) && VerQueryValueW(vb, L"\\", (void **)&ffi, &fl) && HIWORD(ffi->dwFileVersionMS) == 10);
     free(vb);
+    {   /* the system32 files of the base DLLs by full path (review 216 L2: answered without reading the 2 MB file), and
+         * one of a header page: the same block as by name */
+        static const WCHAR *const names[] = { L"ntdll.dll", L"kernel32.dll", L"kernelbase.dll", L"wtsapi32.dll" };
+        for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++) {
+            WCHAR full[MAX_PATH];
+            UINT l = GetSystemDirectoryW(full, MAX_PATH);
+            swprintf(full + l, MAX_PATH - l, L"\\%ls", names[i]);
+            DWORD h2 = 1, n1 = GetFileVersionInfoSizeW(full, &h2), n2 = GetFileVersionInfoSizeW(names[i], NULL);
+            CHECK(n1 > 0 && n1 == n2 && h2 == 0);
+            void *b1 = n1 ? malloc(n1) : NULL, *b2 = n2 ? malloc(n2) : NULL;
+            CHECK(b1 && b2 && GetFileVersionInfoW(full, 0, n1, b1) && GetFileVersionInfoW(names[i], 0, n2, b2) && !memcmp(b1, b2, n1));
+            free(b1); free(b2);
+        }
+    }
     /* a builtin's block is a system32 file's: Microsoft's strings, the reported build's file version, no "Titania"
      * anywhere (bug: CompanyName/ProductName "Titania", FileVersion "10.0.19041.3636 (Titania)") */
     {

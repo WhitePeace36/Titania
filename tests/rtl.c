@@ -1249,11 +1249,12 @@ static void test_env(void)
 static void *export_target(void *p)
 {
 #ifdef _WIN64
-    /* jmp [rip + disp]; ud2: the address is in a table of the image (the code is the same in the system32 file) */
+    /* jmp [rip + disp] and 10 x int3 (16 bytes: room for a 14-byte hook): the address is in a table of the image (the
+     * code is the same in the system32 file) */
     /* ntdll's Nt/Zw exports are Windows' system call stubs (src/syscall.cpp), not thunks: the export is the code */
     static const BYTE stub[4] = { 0x4C, 0x8B, 0xD1, 0xB8 };   /* mov r10, rcx; mov eax, n */
     if (p && (!memcmp(p, stub, 4) || ((BYTE *)p)[0] == 0xB8)) return p;   /* (0xB8: NtQuerySystemTime's "mov eax, n; jmp [table]") */
-    if (!p || ((BYTE *)p)[0] != 0xFF || ((BYTE *)p)[1] != 0x25 || ((BYTE *)p)[6] != 0x0F || ((BYTE *)p)[7] != 0x0B) return NULL;
+    if (!p || ((BYTE *)p)[0] != 0xFF || ((BYTE *)p)[1] != 0x25 || memcmp((BYTE *)p + 6, "\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", 10)) return NULL;
     INT32 disp;
     memcpy(&disp, (BYTE *)p + 2, 4);
     return *(void **)((BYTE *)p + 6 + disp);
@@ -1261,6 +1262,9 @@ static void *export_target(void *p)
     return p;
 #endif
 }
+#ifdef _WIN64
+static DWORD WINAPI hook_target(void) { return 0x216; }
+#endif
 static void *export_by_walk(HMODULE m, const char *name, DWORD *in_dir)
 {
     BYTE *b = (BYTE *)m;
@@ -1405,6 +1409,38 @@ static void test_builtin_export_dir(void)
         HMODULE (WINAPI *gmh)(const char *) = (HMODULE (WINAPI *)(const char *))export_by_walk(GetModuleHandleA("kernel32.dll"), "GetModuleHandleA", &d);
         CHECK(pid && pid() == GetCurrentProcessId());
         CHECK(gmh && gmh("ntdll.dll") == GetModuleHandleA("ntdll.dll") && !gmh("nosuchmodule.dll") && GetLastError() == ERROR_MOD_NOT_FOUND);
+#ifdef _WIN64
+        /* review 216 M1: a hook that writes a 14-byte absolute jump (jmp [rip+0] + address: PolyHook's abs mode, MinHook's
+         * fallback, overlays) at the export before GetCurrentProcessId in name order stays inside that export's entry:
+         * GetCurrentProcessId, called through its directory entry, still works (8-byte thunks: its first bytes became the
+         * high half of the hook's address) */
+        BYTE *kb = (BYTE *)GetModuleHandleA("kernel32.dll");
+        IMAGE_NT_HEADERS *kh2 = (IMAGE_NT_HEADERS *)(kb + ((IMAGE_DOS_HEADER *)kb)->e_lfanew);
+        IMAGE_EXPORT_DIRECTORY *ked = (IMAGE_EXPORT_DIRECTORY *)(kb + kh2->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress);
+        DWORD *kn = (DWORD *)(kb + ked->AddressOfNames), *kf = (DWORD *)(kb + ked->AddressOfFunctions);
+        WORD *ko = (WORD *)(kb + ked->AddressOfNameOrdinals);
+        DWORD at = 0;
+        while (at < ked->NumberOfNames && strcmp((char *)kb + kn[at], "GetCurrentProcessId")) at++;
+        CHECK(at > 0 && at < ked->NumberOfNames);
+        if (at > 0 && at < ked->NumberOfNames) {
+            BYTE *prev = kb + kf[ko[at - 1]], *next = kb + kf[ko[at]], saved[16], keep_next[16];
+            CHECK(next - prev >= 16);   /* the entries do not overlap: room for 16 bytes */
+            memcpy(saved, prev, 16); memcpy(keep_next, next, 16);
+            DWORD old = 0;
+            CHECK(VirtualProtect(prev, 14, PAGE_EXECUTE_READWRITE, &old));
+            BYTE hook[14] = { 0xFF, 0x25, 0, 0, 0, 0 };
+            void *to = (void *)hook_target;
+            memcpy(hook + 6, &to, 8);
+            memcpy(prev, hook, 14);
+            CHECK(!memcmp(next, keep_next, 16));
+            CHECK(pid && pid() == GetCurrentProcessId());
+            CHECK(((DWORD (WINAPI *)(void))prev)() == 0x216);   /* the hook itself runs */
+            memcpy(prev, saved, 16);
+            DWORD tmp;
+            CHECK(VirtualProtect(prev, 14, old, &tmp) && tmp == PAGE_EXECUTE_READWRITE);
+            CHECK(export_target(prev) == (void *)GetProcAddress((HMODULE)kb, (char *)kb + kn[at - 1]));
+        }
+#endif
         /* the helpers Proton's components look up by name are not names of Windows' DLLs: the directories do not
          * list them (review 88 M1), and GetProcAddress resolves the wine_* / __wine_* ones only for Wine's and
          * Proton's modules, the translation layers and anti-cheat processes (DECISIONS 46): this program gets NULL

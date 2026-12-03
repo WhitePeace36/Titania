@@ -20,6 +20,7 @@
 
 extern bool tt_is_builtin_dll(const char *lname);
 
+bool tt_builtin_image_at(const char *unix_path);   /* builtin_programs.cpp */
 namespace {
 /* ---- reading RT_VERSION from a PE file */
 bool read_file(const char *path, std::vector<uint8_t> &out)
@@ -203,6 +204,9 @@ bool block_of(LPCWSTR file, std::vector<uint8_t> &out)
     for (char c : base) lbase += (char)tolower((unsigned char)c);
     std::string stem = lbase.size() > 4 && lbase.compare(lbase.size() - 4, 4, ".dll") == 0 ? lbase.substr(0, lbase.size() - 4) : lbase;
     char *u = tt_win_to_unix(n.c_str());
+    /* a builtin's system32 file (review 216 L2: a base DLL's is 2 MB of mostly zeros, read per call): no resources,
+     * the synthesised block without reading it */
+    if (u && tt_builtin_image_at(u) && tt_is_builtin_dll(stem.c_str())) { free(u); out = synth(base); return true; }
     std::vector<uint8_t> f;
     bool have_file = u && read_file(u, f);
     free(u);

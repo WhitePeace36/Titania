@@ -474,6 +474,20 @@ static void *file_export(unsigned char *b, DWORD size, const char *name)
     for (DWORD i = 0; i < ed->NumberOfNames; i++) if (!strcmp((char *)b + names[i], name)) return b + funcs[ords[i]];
     return NULL;
 }
+#ifdef _WIN64
+/* the name `name` in the file's export directory changed to one no runtime has (its last letter); true: found */
+static int f1st_name_patch(unsigned char *b, DWORD size, const char *name)
+{
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
+    IMAGE_DATA_DIRECTORY *dd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!dd->VirtualAddress || dd->VirtualAddress >= size) return 0;
+    IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)(b + dd->VirtualAddress);
+    DWORD *names = (DWORD *)(b + ed->AddressOfNames);
+    for (DWORD i = 0; i < ed->NumberOfNames; i++)
+        if (!strcmp((char *)b + names[i], name)) { char *n = (char *)b + names[i]; n[strlen(n) - 1] = 'Q'; return 1; }
+    return 0;
+}
+#endif
 static void test_disk(void)
 {
     printf("disk\n");
@@ -535,11 +549,160 @@ static void test_disk(void)
     unsigned char *v = sec ? MapViewOfFile(sec, FILE_MAP_READ, 0, 0, 0) : NULL;
     CHECK(v != NULL);
     if (v && s && f) CHECK(!memcmp(v + (s - f), s, 32));
+    /* review 216 M2: the view's thunks work (their table is zeros in the file): an Rtl function called through the view */
+    typedef ULONG (WINAPI *status_fn)(LONG);
+    status_fn vs = v ? (status_fn)file_export(v, size, "RtlNtStatusToDosError") : NULL;
+    CHECK(vs && vs((LONG)0xC0000022) == ERROR_ACCESS_DENIED && vs(0) == 0);
     if (v) UnmapViewOfFile(v);
     if (sec) CloseHandle(sec);
     if (fh != INVALID_HANDLE_VALUE) CloseHandle(fh);
+    /* kernel32's file as an image section through NtMapViewOfSection's path (MapViewOfFile): a kernel32 function */
+    snprintf(path + l, sizeof path - l, "\\kernel32.dll");
+    fh = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    sec = fh != INVALID_HANDLE_VALUE ? CreateFileMappingA(fh, NULL, PAGE_READONLY | SEC_IMAGE, 0, 0, NULL) : NULL;
+    v = sec ? MapViewOfFile(sec, FILE_MAP_READ, 0, 0, 0) : NULL;
+    CHECK(v != NULL);
+    DWORD (WINAPI *kpid)(void) = v ? (DWORD (WINAPI *)(void))file_export(v, ((IMAGE_NT_HEADERS *)(v + 0x40))->OptionalHeader.SizeOfImage, "GetCurrentProcessId") : NULL;
+    CHECK(kpid && kpid() == GetCurrentProcessId());
+    if (v) UnmapViewOfFile(v);
+    if (sec) CloseHandle(sec);
+    if (fh != INVALID_HANDLE_VALUE) CloseHandle(fh);
+    /* "a clean copy of ntdll": the file copied under another name (in a directory with spaces) and loaded: its own module,
+     * whose exports work, Rtl thunks and Nt stubs */
+    char dir[MAX_PATH], copy[MAX_PATH];
+    GetTempPathA(MAX_PATH, dir);
+    snprintf(dir + strlen(dir), sizeof dir - strlen(dir), "tt sys copy %lu", GetCurrentProcessId());
+    CreateDirectoryA(dir, NULL);
+    snprintf(copy, sizeof copy, "%s\\clean ntdll.dll", dir);
+    snprintf(path + l, sizeof path - l, "\\ntdll.dll");
+    CHECK(CopyFileA(path, copy, FALSE));
+    HMODULE c = LoadLibraryA(copy);
+    CHECK(c != NULL && c != GetModuleHandleA("ntdll.dll"));
+    if (c) {
+        status_fn cs = (status_fn)GetProcAddress(c, "RtlNtStatusToDosError");
+        CHECK(cs && cs((LONG)0xC0000022) == ERROR_ACCESS_DENIED);
+        CHECK(cs && (BYTE *)cs > (BYTE *)c && (BYTE *)cs < (BYTE *)c + size);   /* the copy's thunk, not the builtin */
+        f1 cc = (f1)GetProcAddress(c, "NtClose");
+        CHECK(cc && cc((HANDLE)(ULONG_PTR)0x7FFFFFF0) == ST_INVALID_HANDLE);
+        CHECK(!GetProcAddress(c, "NoSuchExport") && GetLastError() == ERROR_PROC_NOT_FOUND);
+        CHECK(FreeLibrary(c));
+    }
+    /* a copy whose directory names a function this runtime does not have: refused (it would jump to 0) */
+    if (f && f1st_name_patch(f, size, "RtlNtStatusToDosError")) {
+        snprintf(copy, sizeof copy, "%s\\odd ntdll.dll", dir);
+        HANDLE w = CreateFileA(copy, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        DWORD put = 0;
+        CHECK(w != INVALID_HANDLE_VALUE && WriteFile(w, f, size, &put, NULL) && put == size);
+        if (w != INVALID_HANDLE_VALUE) CloseHandle(w);
+        SetLastError(0xdeadbeef);
+        HMODULE o = LoadLibraryA(copy);
+        CHECK(!o && GetLastError() == ERROR_BAD_EXE_FORMAT);
+        if (o) FreeLibrary(o);
+        /* the same file as an image section: refused too */
+        fh = CreateFileA(copy, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        sec = fh != INVALID_HANDLE_VALUE ? CreateFileMappingA(fh, NULL, PAGE_READONLY | SEC_IMAGE, 0, 0, NULL) : NULL;
+        SetLastError(0xdeadbeef);
+        v = sec ? MapViewOfFile(sec, FILE_MAP_READ, 0, 0, 0) : NULL;
+        CHECK(sec && !v && GetLastError() == ERROR_BAD_EXE_FORMAT);
+        if (v) UnmapViewOfFile(v);
+        if (sec) CloseHandle(sec);
+        if (fh != INVALID_HANDLE_VALUE) CloseHandle(fh);
+        CHECK(DeleteFileA(copy));
+    }
+    snprintf(copy, sizeof copy, "%s\\clean ntdll.dll", dir);
+    CHECK(DeleteFileA(copy));
+    CHECK(RemoveDirectoryA(dir));
     if (f) VirtualFree(f, 0, MEM_RELEASE);
 #endif
+}
+
+/* review 216 L1: writing a system DLL file (TitaniaImageWriteTest: as start-up writes system32's) never replaces a file
+ * another program put there, and replaces one of its own that a crash left empty, zeroed or cut short */
+static DWORD file_bytes(const char *p, unsigned char **out)
+{
+    HANDLE h = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) { *out = NULL; return 0; }
+    DWORD n = GetFileSize(h, NULL), got = 0;
+    *out = VirtualAlloc(NULL, n + 1, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!*out || !ReadFile(h, *out, n, &got, NULL) || got != n) n = 0;
+    CloseHandle(h);
+    return n;
+}
+static void put_bytes(const char *p, const void *b, DWORD n)
+{
+    HANDLE h = CreateFileA(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD put = 0;
+    CHECK(h != INVALID_HANDLE_VALUE && (!n || (WriteFile(h, b, n, &put, NULL) && put == n)));
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+}
+static void test_image_write(void)
+{
+    printf("image write\n");
+    typedef DWORD (WINAPI *iw_t)(const char *, const char *);
+    iw_t iw = (iw_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaImageWriteTest");
+    CHECK(iw != NULL);
+    if (!iw) return;
+    CHECK(!iw(NULL, "kernel32") && !iw("C:\\x.dll", NULL));
+    char dir[MAX_PATH], ref[MAX_PATH], p[MAX_PATH], tmp[MAX_PATH];
+    GetTempPathA(MAX_PATH, dir);
+    snprintf(dir + strlen(dir), sizeof dir - strlen(dir), "tt image write %lu", GetCurrentProcessId());
+    CHECK(CreateDirectoryA(dir, NULL));
+    snprintf(ref, sizeof ref, "%s\\ref kernel32.dll", dir);
+    snprintf(p, sizeof p, "%s\\kernel32.dll", dir);
+    CHECK(iw(ref, "kernel32"));   /* no file yet: written */
+    unsigned char *want = NULL, *have = NULL;
+    DWORD wn = file_bytes(ref, &want), hn;
+    CHECK(wn >= 0x1000 && want && want[0] == 'M' && want[1] == 'Z');
+    if (!want || wn < 0x1000) return;
+    CHECK(iw(ref, "kernel32"));   /* the same: left */
+    hn = file_bytes(ref, &have);
+    CHECK(hn == wn && have && !memcmp(have, want, wn));
+    if (have) VirtualFree(have, 0, MEM_RELEASE);
+    /* ours, broken by a crash: empty, the header page zeros, the first bytes only, the last byte missing */
+    static const unsigned char zeros[0x1000];
+    const struct { const void *b; DWORD n; const char *what; } broken[] = {
+        { "", 0, "empty" }, { zeros, sizeof zeros, "zeros" }, { want, 0x40, "cut after 64 bytes" }, { want, 0x200, "cut after 512 bytes" },
+        { want, wn - 1, "one byte short" } };
+    for (unsigned i = 0; i < sizeof broken / sizeof broken[0]; i++) {
+        put_bytes(p, broken[i].b, broken[i].n);
+        CHECK(iw(p, "kernel32"));
+        hn = file_bytes(p, &have);
+        if (hn != wn || !have || memcmp(have, want, wn)) { printf("FAIL: %s file not rewritten (%lu bytes)\n", broken[i].what, hn); fails++; }
+        if (have) VirtualFree(have, 0, MEM_RELEASE);
+    }
+    /* a stale temporary file of this process (a crash while writing) does not stop the next write */
+    snprintf(tmp, sizeof tmp, "%s.tt-%lu", p, GetCurrentProcessId());
+    put_bytes(tmp, "stale", 5);
+    put_bytes(p, "", 0);
+    CHECK(iw(p, "kernel32"));
+    hn = file_bytes(p, &have);
+    CHECK(hn == wn && have && !memcmp(have, want, wn));
+    if (have) VirtualFree(have, 0, MEM_RELEASE);
+    CHECK(GetFileAttributesA(tmp) == INVALID_FILE_ATTRIBUTES);
+    /* another program's DLL of that name (a linker's DOS header: stub bytes), also one being written (short): never replaced */
+    unsigned char native[0x400];
+    memcpy(native, want, sizeof native);
+    native[2] = 0x90; native[0x10] = 0xB8;   /* e_cblp, e_sp */
+    const DWORD sizes[] = { 3, 0x40, 0x48, sizeof native };
+    for (unsigned i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+        unsigned char one[0x400];
+        memcpy(one, native, sizeof one);
+        put_bytes(p, one, sizes[i]);
+        CHECK(iw(p, "kernel32"));
+        hn = file_bytes(p, &have);
+        if (hn != sizes[i] || !have || memcmp(have, one, sizes[i])) { printf("FAIL: a foreign file of %lu bytes was replaced\n", sizes[i]); fails++; }
+        if (have) VirtualFree(have, 0, MEM_RELEASE);
+    }
+    /* a directory of that name: left, and no file in it */
+    CHECK(DeleteFileA(p) && CreateDirectoryA(p, NULL));
+    CHECK(iw(p, "kernel32"));
+    CHECK(GetFileAttributesA(p) & FILE_ATTRIBUTE_DIRECTORY);
+    CHECK(RemoveDirectoryA(p));
+    /* a missing directory: fails, nothing left behind */
+    snprintf(tmp, sizeof tmp, "%s\\no such dir\\kernel32.dll", dir);
+    CHECK(!iw(tmp, "kernel32"));
+    CHECK(DeleteFileA(ref) && RemoveDirectoryA(dir));
+    VirtualFree(want, 0, MEM_RELEASE);
 }
 
 int main(void)
@@ -559,6 +722,7 @@ int main(void)
     test_calls("call fs:[0xC0]", raw_stub);
 #endif
     test_disk();
+    test_image_write();
     HANDLE t = CreateThread(NULL, 0, thread_calls, NULL, 0, NULL);
     DWORD ok = 0;
     CHECK(t && WaitForSingleObject(t, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &ok) && ok == 1);

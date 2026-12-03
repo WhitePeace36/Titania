@@ -12,6 +12,7 @@
 uintptr_t tt_max_app_address(void);
 void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags);   /* kernel32.cpp */
 void tt_vm_unmap(void *addr, size_t size);
+int tt_builtin_image_view_fill(uint8_t *base, size_t size);   /* loader.cpp */
 namespace {
 struct pe_layout { uint32_t image_size, headers, align; uint64_t image_base; bool pe64; };
 /* a valid PE image of either architecture (Windows maps any machine with SEC_IMAGE) */
@@ -111,6 +112,9 @@ void *map_image_view(int fd, void *want, DWORD *err)
             }
             at += bsz;
         }
+    }
+    {   /* a view of a builtin's system32 file: its thunks' table from its directory (loader.cpp, review 216 M2) */
+        if (tt_builtin_image_view_fill(base, size) < 0) { tt_vm_unmap(base, size); *err = 193 /* ERROR_BAD_EXE_FORMAT */; return NULL; }
     }
     /* protections: an image with sections below the page size is one copy-on-write executable block, as on Windows */
     if (l.align < 0x1000) {
