@@ -90,6 +90,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         if (sec[i].VirtualSize && raw > sec[i].VirtualSize) raw = sec[i].VirtualSize;
         if (raw && sec[i].PointerToRawData + raw <= mapped) memcpy(base + sec[i].VirtualAddress, file + sec[i].PointerToRawData, raw);
     }
+    /* map_pe refuses an image whose sections overwrite the headers it checked (pe_headers_intact) */
+    if (!pe_headers_intact(base, isize, file)) { free(base); return 0; }
     tt_module m = {};
     m.base = base; m.size = isize; m.tls_index = -1;
     snprintf(m.name, sizeof m.name, "fuzz.dll");

@@ -1597,6 +1597,28 @@ static size_t pe_image_size(const char *path, const uint8_t *file, size_t fsize)
     return size;
 }
 
+/* The headers the loader reads from the laid-out image (DOS and NT headers, the section table) must be the file's
+ * ones it checked: a section whose RVA lies in the header pages overwrites them (bug: a section over the header
+ * page gave e_lfanew a new value and pe_dir() read outside the image; found by tests/fuzz/pe_fuzz.cpp). Sections
+ * laid out over the headers with the same bytes (file alignment = section alignment) still load. */
+static bool pe_headers_intact(const uint8_t *base, size_t size, const uint8_t *file)
+{
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)file;
+    const IMAGE_NT_HEADERS_N *nt = (const IMAGE_NT_HEADERS_N *)(file + dos->e_lfanew);
+    size_t sec_end = (size_t)dos->e_lfanew + 24 + nt->FileHeader.SizeOfOptionalHeader + (size_t)nt->FileHeader.NumberOfSections * 40;
+    /* only what was copied as headers: a section table reaching past SizeOfHeaders loads as before */
+    if (memcmp(base, file, std::min<size_t>(sec_end, nt->OptionalHeader.SizeOfHeaders))) return false;   /* pe_image_size: inside both */
+    /* With a small SizeOfHeaders (0 is legal) little or nothing is compared, so the headers read from the image
+     * from here on (nt_headers, pe_dir, the section table) are bounded by the image itself, as RtlImageNtHeader
+     * does on Windows (bug, review 143 M1: SizeOfHeaders 0 and a section at VA 0 with e_lfanew 0x7ff00000 made
+     * pe_dir read outside the image). Headers anywhere in the image still load. */
+    uint32_t lf; memcpy(&lf, base + 0x3c, 4);   /* size >= one page */
+    if ((uint64_t)lf + sizeof(IMAGE_NT_HEADERS_N) > size) return false;   /* covers all 16 data directories */
+    const IMAGE_NT_HEADERS_N *mn = (const IMAGE_NT_HEADERS_N *)(base + lf);
+    if ((uint64_t)lf + 24 + mn->FileHeader.SizeOfOptionalHeader + 40ull * mn->FileHeader.NumberOfSections > size) return false;
+    return mn->OptionalHeader.SizeOfHeaders <= size;   /* protect_sections mprotects that many bytes */
+}
+
 static tt_module *map_pe(const char *path, DWORD *err)
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -1656,6 +1678,11 @@ static tt_module *map_pe(const char *path, DWORD *err)
         for (const img_sec &x : secs) memcpy(base + x.va, file + x.off, x.len);
     }
     map_headers_from_file(fd, file, base, oh->SizeOfHeaders, sec, nt->FileHeader.NumberOfSections);
+    if (!pe_headers_intact(base, size, file)) {
+        tt_log("%s: a section overwrites the headers\n", path);
+        tt_vm_unmap(base, size);
+        return bad();
+    }
     /* relocations: a malformed block fails the load with STATUS_INVALID_IMAGE_FORMAT (ERROR_BAD_EXE_FORMAT) instead of
      * writing outside the image. The TLS directory is checked where it is registered (tls_dir_ok). */
     int64_t delta = (int64_t)(uintptr_t)base - (int64_t)oh->ImageBase;
