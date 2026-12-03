@@ -1,0 +1,789 @@
+/*
+ * Titania: the Task Scheduler 2.0 type library ("TaskScheduler", {E34CB9F1-C7F7-424C-BE29-027DCC09363A} 1.0, LCID 0),
+ * the TYPELIB resource 1 of taskschd.dll.
+ *
+ * Written for Titania from the public declarations: the mingw-w64 / Windows SDK taskschd.h (interfaces, IIDs, method
+ * order, enums) and Microsoft's Task Scheduler 2.0 scripting documentation (which parameters scripts may leave out:
+ * ITaskService.Connect, the sddl of CreateFolder/RegisterTask/RegisterTaskDefinition). All interfaces are dual;
+ * collections have Item as their value (DISPID_VALUE) and _NewEnum (DISPID_NEWENUM). Windows' explicit DISPIDs are
+ * kept: ITaskService 0..8 and the default (DISPID_VALUE) members IRegisteredTask.Path, ITaskFolder.Path,
+ * IRunningTask.InstanceGuid and ITaskNamedValuePair.Name; the other members have widl's (= MIDL's) default DISPIDs. The method order is the vtable order of src/taskschd.cpp: IDispatch callers reach the methods
+ * through the type library (ITypeInfo::Invoke), so the two must not drift apart.
+ *
+ * The build makes both platforms' type libraries from it with widl (Makefile, TASKSCHD_TLB, `make taskschd-tlb`);
+ * src/builtin_programs.cpp builds them into the runtime as the resource of the taskschd.dll stub files, and
+ * src/registry.cpp registers them.
+ */
+import "oaidl.idl";
+
+[
+    uuid(e34cb9f1-c7f7-424c-be29-027dcc09363a),
+    version(1.0),
+    helpstring("TaskScheduler 1.1 Type Library")
+]
+library TaskScheduler
+{
+importlib("stdole2.tlb");
+
+    typedef enum _TASK_STATE
+    {
+        TASK_STATE_UNKNOWN = 0,
+        TASK_STATE_DISABLED = 1,
+        TASK_STATE_QUEUED = 2,
+        TASK_STATE_READY = 3,
+        TASK_STATE_RUNNING = 4
+    } TASK_STATE;
+
+    typedef enum _TASK_ENUM_FLAGS
+    {
+        TASK_ENUM_HIDDEN = 0x1
+    } TASK_ENUM_FLAGS;
+
+    typedef enum _TASK_LOGON_TYPE
+    {
+        TASK_LOGON_NONE = 0,
+        TASK_LOGON_PASSWORD = 1,
+        TASK_LOGON_S4U = 2,
+        TASK_LOGON_INTERACTIVE_TOKEN = 3,
+        TASK_LOGON_GROUP = 4,
+        TASK_LOGON_SERVICE_ACCOUNT = 5,
+        TASK_LOGON_INTERACTIVE_TOKEN_OR_PASSWORD = 6
+    } TASK_LOGON_TYPE;
+
+    typedef enum _TASK_RUNLEVEL
+    {
+        TASK_RUNLEVEL_LUA = 0,
+        TASK_RUNLEVEL_HIGHEST = 1
+    } TASK_RUNLEVEL_TYPE;
+
+    typedef enum _TASK_TRIGGER_TYPE2
+    {
+        TASK_TRIGGER_EVENT = 0,
+        TASK_TRIGGER_TIME = 1,
+        TASK_TRIGGER_DAILY = 2,
+        TASK_TRIGGER_WEEKLY = 3,
+        TASK_TRIGGER_MONTHLY = 4,
+        TASK_TRIGGER_MONTHLYDOW = 5,
+        TASK_TRIGGER_IDLE = 6,
+        TASK_TRIGGER_REGISTRATION = 7,
+        TASK_TRIGGER_BOOT = 8,
+        TASK_TRIGGER_LOGON = 9,
+        TASK_TRIGGER_SESSION_STATE_CHANGE = 11,
+        TASK_TRIGGER_CUSTOM_TRIGGER_01 = 12
+    } TASK_TRIGGER_TYPE2;
+
+    typedef enum _TASK_SESSION_STATE_CHANGE_TYPE
+    {
+        TASK_CONSOLE_CONNECT = 1,
+        TASK_CONSOLE_DISCONNECT = 2,
+        TASK_REMOTE_CONNECT = 3,
+        TASK_REMOTE_DISCONNECT = 4,
+        TASK_SESSION_LOCK = 7,
+        TASK_SESSION_UNLOCK = 8
+    } TASK_SESSION_STATE_CHANGE_TYPE;
+
+    typedef enum _TASK_ACTION_TYPE
+    {
+        TASK_ACTION_EXEC = 0,
+        TASK_ACTION_COM_HANDLER = 5,
+        TASK_ACTION_SEND_EMAIL = 6,
+        TASK_ACTION_SHOW_MESSAGE = 7
+    } TASK_ACTION_TYPE;
+
+    typedef enum _TASK_INSTANCES_POLICY
+    {
+        TASK_INSTANCES_PARALLEL = 0,
+        TASK_INSTANCES_QUEUE = 1,
+        TASK_INSTANCES_IGNORE_NEW = 2,
+        TASK_INSTANCES_STOP_EXISTING = 3
+    } TASK_INSTANCES_POLICY;
+
+    typedef enum _TASK_COMPATIBILITY
+    {
+        TASK_COMPATIBILITY_AT = 0,
+        TASK_COMPATIBILITY_V1 = 1,
+        TASK_COMPATIBILITY_V2 = 2,
+        TASK_COMPATIBILITY_V2_1 = 3,
+        TASK_COMPATIBILITY_V2_2 = 4,
+        TASK_COMPATIBILITY_V2_3 = 5,
+        TASK_COMPATIBILITY_V2_4 = 6
+    } TASK_COMPATIBILITY;
+
+    typedef enum _TASK_CREATION
+    {
+        TASK_VALIDATE_ONLY = 1,
+        TASK_CREATE = 2,
+        TASK_UPDATE = 4,
+        TASK_CREATE_OR_UPDATE = 6,
+        TASK_DISABLE = 8,
+        TASK_DONT_ADD_PRINCIPAL_ACE = 16,
+        TASK_IGNORE_REGISTRATION_TRIGGERS = 32
+    } TASK_CREATION;
+
+    interface ITaskService;
+    interface IRegisteredTask;
+    interface IRegisteredTaskCollection;
+    interface IRegistrationInfo;
+    interface ITaskFolder;
+    interface ITaskFolderCollection;
+    interface ITaskDefinition;
+    interface ITaskSettings;
+    interface IIdleSettings;
+    interface IRunningTask;
+    interface IRunningTaskCollection;
+    interface ITaskNamedValuePair;
+    interface ITaskNamedValueCollection;
+    interface ITrigger;
+    interface IIdleTrigger;
+    interface ILogonTrigger;
+    interface ISessionStateChangeTrigger;
+    interface IEventTrigger;
+    interface ITimeTrigger;
+    interface IDailyTrigger;
+    interface IWeeklyTrigger;
+    interface IMonthlyTrigger;
+    interface IMonthlyDOWTrigger;
+    interface IBootTrigger;
+    interface IRegistrationTrigger;
+    interface ITriggerCollection;
+    interface IRepetitionPattern;
+    interface IAction;
+    interface IActionCollection;
+    interface IExecAction;
+    interface IComHandlerAction;
+    interface INetworkSettings;
+    interface IPrincipal;
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(2faba4c7-4da9-4013-9697-20cc3fd40f85)
+    ]
+    interface ITaskService : IDispatch
+    {
+        [id(1)] HRESULT GetFolder([in] BSTR path, [out, retval] ITaskFolder **folder);
+        [id(2)] HRESULT GetRunningTasks([in] LONG flags, [out, retval] IRunningTaskCollection **tasks);
+        [id(3)] HRESULT NewTask([in] DWORD flags, [out, retval] ITaskDefinition **definition);
+        [id(4)] HRESULT Connect([in, optional] VARIANT server, [in, optional] VARIANT user, [in, optional] VARIANT domain, [in, optional] VARIANT password);
+        [propget, id(5)] HRESULT Connected([out, retval] VARIANT_BOOL *connected);
+        [propget, id(0)] HRESULT TargetServer([out, retval] BSTR *server);
+        [propget, id(6)] HRESULT ConnectedUser([out, retval] BSTR *user);
+        [propget, id(7)] HRESULT ConnectedDomain([out, retval] BSTR *domain);
+        [propget, id(8)] HRESULT HighestVersion([out, retval] DWORD *version);
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(9c86f320-dee3-4dd1-b972-a303f26b061e)
+    ]
+    interface IRegisteredTask : IDispatch
+    {
+        [propget] HRESULT Name([out, retval] BSTR *name);
+        [propget, id(DISPID_VALUE)] HRESULT Path([out, retval] BSTR *path);
+        [propget] HRESULT State([out, retval] TASK_STATE *state);
+        [propget] HRESULT Enabled([out, retval] VARIANT_BOOL *enabled);
+        [propput] HRESULT Enabled([in] VARIANT_BOOL enabled);
+        HRESULT Run([in] VARIANT params, [out, retval] IRunningTask **task);
+        HRESULT RunEx([in] VARIANT params, [in] LONG flags, [in] LONG sessionID, [in] BSTR user, [out, retval] IRunningTask **task);
+        HRESULT GetInstances([in] LONG flags, [out, retval] IRunningTaskCollection **tasks);
+        [propget] HRESULT LastRunTime([out, retval] DATE *date);
+        [propget] HRESULT LastTaskResult([out, retval] LONG *result);
+        [propget] HRESULT NumberOfMissedRuns([out, retval] LONG *runs);
+        [propget] HRESULT NextRunTime([out, retval] DATE *date);
+        [propget] HRESULT Definition([out, retval] ITaskDefinition **task);
+        [propget] HRESULT Xml([out, retval] BSTR *xml);
+        HRESULT GetSecurityDescriptor([in] LONG info, [out, retval] BSTR *sddl);
+        HRESULT SetSecurityDescriptor([in] BSTR sddl, [in] LONG flags);
+        HRESULT Stop([in] LONG flags);
+        HRESULT GetRunTimes([in] const LPSYSTEMTIME start, [in] const LPSYSTEMTIME end, [in, out] DWORD *count, [out] LPSYSTEMTIME *time);
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(86627eb4-42a7-41e4-a4d9-ac33a72f2d52)
+    ]
+    interface IRegisteredTaskCollection : IDispatch
+    {
+        [propget] HRESULT Count([out, retval] LONG *count);
+        [propget, id(DISPID_VALUE)] HRESULT Item([in] VARIANT index, [out, retval] IRegisteredTask **task);
+        [propget, id(DISPID_NEWENUM), hidden, restricted] HRESULT _NewEnum([out, retval] IUnknown **penum);
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(416d8b73-cb41-4ea1-805c-9be9a5ac4a74)
+    ]
+    interface IRegistrationInfo : IDispatch
+    {
+        [propget] HRESULT Description([out, retval] BSTR *description);
+        [propput] HRESULT Description([in] BSTR description);
+        [propget] HRESULT Author([out, retval] BSTR *author);
+        [propput] HRESULT Author([in] BSTR author);
+        [propget] HRESULT Version([out, retval] BSTR *version);
+        [propput] HRESULT Version([in] BSTR version);
+        [propget] HRESULT Date([out, retval] BSTR *date);
+        [propput] HRESULT Date([in] BSTR date);
+        [propget] HRESULT Documentation([out, retval] BSTR *doc);
+        [propput] HRESULT Documentation([in] BSTR doc);
+        [propget] HRESULT XmlText([out, retval] BSTR *xml);
+        [propput] HRESULT XmlText([in] BSTR xml);
+        [propget] HRESULT URI([out, retval] BSTR *uri);
+        [propput] HRESULT URI([in] BSTR uri);
+        [propget] HRESULT SecurityDescriptor([out, retval] VARIANT *sddl);
+        [propput] HRESULT SecurityDescriptor([in] VARIANT sddl);
+        [propget] HRESULT Source([out, retval] BSTR *source);
+        [propput] HRESULT Source([in] BSTR source);
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(8cfac062-a080-4c15-9a88-aa7c2af80dfc)
+    ]
+    interface ITaskFolder : IDispatch
+    {
+        [propget] HRESULT Name([out, retval] BSTR *name);
+        [propget, id(DISPID_VALUE)] HRESULT Path([out, retval] BSTR *path);
+        HRESULT GetFolder([in] BSTR path, [out, retval] ITaskFolder **folder);
+        HRESULT GetFolders([in] LONG flags, [out, retval] ITaskFolderCollection **folders);
+        HRESULT CreateFolder([in] BSTR name, [in, optional] VARIANT sddl, [out, retval] ITaskFolder **folder);
+        HRESULT DeleteFolder([in] BSTR name, [in] LONG flags);
+        HRESULT GetTask([in] BSTR path, [out, retval] IRegisteredTask **task);
+        HRESULT GetTasks([in] LONG flags, [out, retval] IRegisteredTaskCollection **tasks);
+        HRESULT DeleteTask([in] BSTR name, [in] LONG flags);
+        HRESULT RegisterTask([in] BSTR path, [in] BSTR xml, [in] LONG flags, [in] VARIANT user, [in] VARIANT password, [in] TASK_LOGON_TYPE logonType, [in, optional] VARIANT sddl, [out, retval] IRegisteredTask **task);
+        HRESULT RegisterTaskDefinition([in] BSTR path, [in] ITaskDefinition *definition, [in] LONG flags, [in] VARIANT user, [in] VARIANT password, [in] TASK_LOGON_TYPE logon, [in, optional] VARIANT sddl, [out, retval] IRegisteredTask **task);
+        HRESULT GetSecurityDescriptor([in] LONG info, [out, retval] BSTR *sddl);
+        HRESULT SetSecurityDescriptor([in] BSTR sddl, [in] LONG flags);
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(79184a66-8664-423f-97f1-637356a5d812)
+    ]
+    interface ITaskFolderCollection : IDispatch
+    {
+        [propget] HRESULT Count([out, retval] LONG *count);
+        [propget, id(DISPID_VALUE)] HRESULT Item([in] VARIANT index, [out, retval] ITaskFolder **folder);
+        [propget, id(DISPID_NEWENUM), hidden, restricted] HRESULT _NewEnum([out, retval] IUnknown **penum);
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(f5bc8fc5-536d-4f77-b852-fbc1356fdeb6)
+    ]
+    interface ITaskDefinition : IDispatch
+    {
+        [propget] HRESULT RegistrationInfo([out, retval] IRegistrationInfo **info);
+        [propput] HRESULT RegistrationInfo([in] IRegistrationInfo *info);
+        [propget] HRESULT Triggers([out, retval] ITriggerCollection **triggers);
+        [propput] HRESULT Triggers([in] ITriggerCollection *triggers);
+        [propget] HRESULT Settings([out, retval] ITaskSettings **settings);
+        [propput] HRESULT Settings([in] ITaskSettings *settings);
+        [propget] HRESULT Data([out, retval] BSTR *data);
+        [propput] HRESULT Data([in] BSTR data);
+        [propget] HRESULT Principal([out, retval] IPrincipal **principal);
+        [propput] HRESULT Principal([in] IPrincipal *principal);
+        [propget] HRESULT Actions([out, retval] IActionCollection **actions);
+        [propput] HRESULT Actions([in] IActionCollection *actions);
+        [propget] HRESULT XmlText([out, retval] BSTR *xml);
+        [propput] HRESULT XmlText([in] BSTR xml);
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(8fd4711d-2d02-4c8c-87e3-eff699de127e)
+    ]
+    interface ITaskSettings : IDispatch
+    {
+        [propget] HRESULT AllowDemandStart([out, retval] VARIANT_BOOL *allow);
+        [propput] HRESULT AllowDemandStart([in] VARIANT_BOOL allow);
+        [propget] HRESULT RestartInterval([out, retval] BSTR *interval);
+        [propput] HRESULT RestartInterval([in] BSTR interval);
+        [propget] HRESULT RestartCount([out, retval] INT *count);
+        [propput] HRESULT RestartCount([in] INT count);
+        [propget] HRESULT MultipleInstances([out, retval] TASK_INSTANCES_POLICY *policy);
+        [propput] HRESULT MultipleInstances([in] TASK_INSTANCES_POLICY policy);
+        [propget] HRESULT StopIfGoingOnBatteries([out, retval] VARIANT_BOOL *stop);
+        [propput] HRESULT StopIfGoingOnBatteries([in] VARIANT_BOOL stop);
+        [propget] HRESULT DisallowStartIfOnBatteries([out, retval] VARIANT_BOOL *disallow);
+        [propput] HRESULT DisallowStartIfOnBatteries([in] VARIANT_BOOL disallow);
+        [propget] HRESULT AllowHardTerminate([out, retval] VARIANT_BOOL *allow);
+        [propput] HRESULT AllowHardTerminate([in] VARIANT_BOOL allow);
+        [propget] HRESULT StartWhenAvailable([out, retval] VARIANT_BOOL *start);
+        [propput] HRESULT StartWhenAvailable([in] VARIANT_BOOL start);
+        [propget] HRESULT XmlText([out, retval] BSTR *xml);
+        [propput] HRESULT XmlText([in] BSTR xml);
+        [propget] HRESULT RunOnlyIfNetworkAvailable([out, retval] VARIANT_BOOL *run);
+        [propput] HRESULT RunOnlyIfNetworkAvailable([in] VARIANT_BOOL run);
+        [propget] HRESULT ExecutionTimeLimit([out, retval] BSTR *limit);
+        [propput] HRESULT ExecutionTimeLimit([in] BSTR limit);
+        [propget] HRESULT Enabled([out, retval] VARIANT_BOOL *enabled);
+        [propput] HRESULT Enabled([in] VARIANT_BOOL enabled);
+        [propget] HRESULT DeleteExpiredTaskAfter([out, retval] BSTR *delay);
+        [propput] HRESULT DeleteExpiredTaskAfter([in] BSTR delay);
+        [propget] HRESULT Priority([out, retval] INT *priority);
+        [propput] HRESULT Priority([in] INT priority);
+        [propget] HRESULT Compatibility([out, retval] TASK_COMPATIBILITY *level);
+        [propput] HRESULT Compatibility([in] TASK_COMPATIBILITY level);
+        [propget] HRESULT Hidden([out, retval] VARIANT_BOOL *hidden);
+        [propput] HRESULT Hidden([in] VARIANT_BOOL hidden);
+        [propget] HRESULT IdleSettings([out, retval] IIdleSettings **settings);
+        [propput] HRESULT IdleSettings([in] IIdleSettings *settings);
+        [propget] HRESULT RunOnlyIfIdle([out, retval] VARIANT_BOOL *run);
+        [propput] HRESULT RunOnlyIfIdle([in] VARIANT_BOOL run);
+        [propget] HRESULT WakeToRun([out, retval] VARIANT_BOOL *wake);
+        [propput] HRESULT WakeToRun([in] VARIANT_BOOL wake);
+        [propget] HRESULT NetworkSettings([out, retval] INetworkSettings **settings);
+        [propput] HRESULT NetworkSettings([in] INetworkSettings *settings);
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(84594461-0053-4342-a8fd-088fabf11f32)
+    ]
+    interface IIdleSettings : IDispatch
+    {
+        [propget] HRESULT IdleDuration([out, retval] BSTR *delay);
+        [propput] HRESULT IdleDuration([in] BSTR delay);
+        [propget] HRESULT WaitTimeout([out, retval] BSTR *timeout);
+        [propput] HRESULT WaitTimeout([in] BSTR timeout);
+        [propget] HRESULT StopOnIdleEnd([out, retval] VARIANT_BOOL *stop);
+        [propput] HRESULT StopOnIdleEnd([in] VARIANT_BOOL stop);
+        [propget] HRESULT RestartOnIdle([out, retval] VARIANT_BOOL *restart);
+        [propput] HRESULT RestartOnIdle([in] VARIANT_BOOL restart);
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(653758fb-7b9a-4f1e-a471-beeb8e9b834e)
+    ]
+    interface IRunningTask : IDispatch
+    {
+        [propget] HRESULT Name([out, retval] BSTR *name);
+        [propget, id(DISPID_VALUE)] HRESULT InstanceGuid([out, retval] BSTR *guid);
+        [propget] HRESULT Path([out, retval] BSTR *path);
+        [propget] HRESULT State([out, retval] TASK_STATE *state);
+        [propget] HRESULT CurrentAction([out, retval] BSTR *name);
+        HRESULT Stop();
+        HRESULT Refresh();
+        [propget] HRESULT EnginePID([out, retval] DWORD *pid);
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(6a67614b-6828-4fec-aa54-6d52e8f1f2db)
+    ]
+    interface IRunningTaskCollection : IDispatch
+    {
+        [propget] HRESULT Count([out, retval] LONG *count);
+        [propget, id(DISPID_VALUE)] HRESULT Item([in] VARIANT index, [out, retval] IRunningTask **task);
+        [propget, id(DISPID_NEWENUM), hidden, restricted] HRESULT _NewEnum([out, retval] IUnknown **penum);
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(39038068-2b46-4afd-8662-7bb6f868d221)
+    ]
+    interface ITaskNamedValuePair : IDispatch
+    {
+        [propget, id(DISPID_VALUE)] HRESULT Name([out, retval] BSTR *pName);
+        [propput, id(DISPID_VALUE)] HRESULT Name([in] BSTR name);
+        [propget] HRESULT Value([out, retval] BSTR *pValue);
+        [propput] HRESULT Value([in] BSTR value);
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(b4ef826b-63c3-46e4-a504-ef69e4f7ea4d)
+    ]
+    interface ITaskNamedValueCollection : IDispatch
+    {
+        [propget] HRESULT Count([out, retval] LONG *count);
+        [propget, id(DISPID_VALUE)] HRESULT Item([in] VARIANT index, [out, retval] ITaskNamedValuePair **pair);
+        [propget, id(DISPID_NEWENUM), hidden, restricted] HRESULT _NewEnum([out, retval] IUnknown **penum);
+        HRESULT Create([in] BSTR name, [in] BSTR value, [out, retval] ITaskNamedValuePair **pair);
+        HRESULT Remove([in] LONG index);
+        HRESULT Clear();
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(09941815-ea89-4b5b-89e0-2a773801fac3)
+    ]
+    interface ITrigger : IDispatch
+    {
+        [propget] HRESULT Type([out, retval] TASK_TRIGGER_TYPE2 *type);
+        [propget] HRESULT Id([out, retval] BSTR *id);
+        [propput] HRESULT Id([in] BSTR id);
+        [propget] HRESULT Repetition([out, retval] IRepetitionPattern **repeat);
+        [propput] HRESULT Repetition([in] IRepetitionPattern *repeat);
+        [propget] HRESULT ExecutionTimeLimit([out, retval] BSTR *limit);
+        [propput] HRESULT ExecutionTimeLimit([in] BSTR limit);
+        [propget] HRESULT StartBoundary([out, retval] BSTR *start);
+        [propput] HRESULT StartBoundary([in] BSTR start);
+        [propget] HRESULT EndBoundary([out, retval] BSTR *end);
+        [propput] HRESULT EndBoundary([in] BSTR end);
+        [propget] HRESULT Enabled([out, retval] VARIANT_BOOL *enabled);
+        [propput] HRESULT Enabled([in] VARIANT_BOOL enabled);
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(d537d2b0-9fb3-4d34-9739-1ff5ce7b1ef3)
+    ]
+    interface IIdleTrigger : ITrigger
+    {
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(72dade38-fae4-4b3e-baf4-5d009af02b1c)
+    ]
+    interface ILogonTrigger : ITrigger
+    {
+        [propget] HRESULT Delay([out, retval] BSTR *pDelay);
+        [propput] HRESULT Delay([in] BSTR delay);
+        [propget] HRESULT UserId([out, retval] BSTR *pUser);
+        [propput] HRESULT UserId([in] BSTR user);
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(754da71b-4385-4475-9dd9-598294fa3641)
+    ]
+    interface ISessionStateChangeTrigger : ITrigger
+    {
+        [propget] HRESULT Delay([out, retval] BSTR *pDelay);
+        [propput] HRESULT Delay([in] BSTR delay);
+        [propget] HRESULT UserId([out, retval] BSTR *pUser);
+        [propput] HRESULT UserId([in] BSTR user);
+        [propget] HRESULT StateChange([out, retval] TASK_SESSION_STATE_CHANGE_TYPE *pType);
+        [propput] HRESULT StateChange([in] TASK_SESSION_STATE_CHANGE_TYPE type);
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(d45b0167-9653-4eef-b94f-0732ca7af251)
+    ]
+    interface IEventTrigger : ITrigger
+    {
+        [propget] HRESULT Subscription([out, retval] BSTR *pQuery);
+        [propput] HRESULT Subscription([in] BSTR query);
+        [propget] HRESULT Delay([out, retval] BSTR *pDelay);
+        [propput] HRESULT Delay([in] BSTR delay);
+        [propget] HRESULT ValueQueries([out, retval] ITaskNamedValueCollection **ppNamedXPaths);
+        [propput] HRESULT ValueQueries([in] ITaskNamedValueCollection *pNamedXPaths);
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(b45747e0-eba7-4276-9f29-85c5bb300006)
+    ]
+    interface ITimeTrigger : ITrigger
+    {
+        [propget] HRESULT RandomDelay([out, retval] BSTR *delay);
+        [propput] HRESULT RandomDelay([in] BSTR delay);
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(126c5cd8-b288-41d5-8dbf-e491446adc5c)
+    ]
+    interface IDailyTrigger : ITrigger
+    {
+        [propget] HRESULT DaysInterval([out, retval] short *pDays);
+        [propput] HRESULT DaysInterval([in] short days);
+        [propget] HRESULT RandomDelay([out, retval] BSTR *pRandomDelay);
+        [propput] HRESULT RandomDelay([in] BSTR randomDelay);
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(5038fc98-82ff-436d-8728-a512a57c9dc1)
+    ]
+    interface IWeeklyTrigger : ITrigger
+    {
+        [propget] HRESULT DaysOfWeek([out, retval] short *pDays);
+        [propput] HRESULT DaysOfWeek([in] short days);
+        [propget] HRESULT WeeksInterval([out, retval] short *pWeeks);
+        [propput] HRESULT WeeksInterval([in] short weeks);
+        [propget] HRESULT RandomDelay([out, retval] BSTR *pRandomDelay);
+        [propput] HRESULT RandomDelay([in] BSTR randomDelay);
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(97c45ef1-6b02-4a1a-9c0e-1ebfba1500ac)
+    ]
+    interface IMonthlyTrigger : ITrigger
+    {
+        [propget] HRESULT DaysOfMonth([out, retval] short *pDays);
+        [propput] HRESULT DaysOfMonth([in] short days);
+        [propget] HRESULT MonthsOfYear([out, retval] short *pMonths);
+        [propput] HRESULT MonthsOfYear([in] short months);
+        [propget] HRESULT RunOnLastDayOfMonth([out, retval] VARIANT_BOOL *pLastDay);
+        [propput] HRESULT RunOnLastDayOfMonth([in] VARIANT_BOOL lastDay);
+        [propget] HRESULT RandomDelay([out, retval] BSTR *pRandomDelay);
+        [propput] HRESULT RandomDelay([in] BSTR randomDelay);
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(77d025a3-90fa-43aa-b52e-cda5499b946a)
+    ]
+    interface IMonthlyDOWTrigger : ITrigger
+    {
+        [propget] HRESULT DaysOfWeek([out, retval] short *pDays);
+        [propput] HRESULT DaysOfWeek([in] short days);
+        [propget] HRESULT WeeksOfMonth([out, retval] short *pWeeks);
+        [propput] HRESULT WeeksOfMonth([in] short weeks);
+        [propget] HRESULT MonthsOfYear([out, retval] short *pMonths);
+        [propput] HRESULT MonthsOfYear([in] short months);
+        [propget] HRESULT RunOnLastWeekOfMonth([out, retval] VARIANT_BOOL *pLastWeek);
+        [propput] HRESULT RunOnLastWeekOfMonth([in] VARIANT_BOOL lastWeek);
+        [propget] HRESULT RandomDelay([out, retval] BSTR *pRandomDelay);
+        [propput] HRESULT RandomDelay([in] BSTR randomDelay);
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(2a9c35da-d357-41f4-bbc1-207ac1b1f3cb)
+    ]
+    interface IBootTrigger : ITrigger
+    {
+        [propget] HRESULT Delay([out, retval] BSTR *pDelay);
+        [propput] HRESULT Delay([in] BSTR delay);
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(4c8fec3a-c218-4e0c-b23d-629024db91a2)
+    ]
+    interface IRegistrationTrigger : ITrigger
+    {
+        [propget] HRESULT Delay([out, retval] BSTR *pDelay);
+        [propput] HRESULT Delay([in] BSTR delay);
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(85df5081-1b24-4f32-878a-d9d14df4cb77)
+    ]
+    interface ITriggerCollection : IDispatch
+    {
+        [propget] HRESULT Count([out, retval] LONG *count);
+        [propget, id(DISPID_VALUE)] HRESULT Item([in] LONG index, [out, retval] ITrigger **trigger);
+        [propget, id(DISPID_NEWENUM), hidden, restricted] HRESULT _NewEnum([out, retval] IUnknown **penum);
+        HRESULT Create([in] TASK_TRIGGER_TYPE2 type, [out, retval] ITrigger **trigger);
+        HRESULT Remove([in] VARIANT index);
+        HRESULT Clear();
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(7fb9acf1-26be-400e-85b5-294b9c75dfd6)
+    ]
+    interface IRepetitionPattern : IDispatch
+    {
+        [propget] HRESULT Interval([out, retval] BSTR *interval);
+        [propput] HRESULT Interval([in] BSTR interval);
+        [propget] HRESULT Duration([out, retval] BSTR *duration);
+        [propput] HRESULT Duration([in] BSTR duration);
+        [propget] HRESULT StopAtDurationEnd([out, retval] VARIANT_BOOL *stop);
+        [propput] HRESULT StopAtDurationEnd([in] VARIANT_BOOL sop);
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(bae54997-48b1-4cbe-9965-d6be263ebea4)
+    ]
+    interface IAction : IDispatch
+    {
+        [propget] HRESULT Id([out, retval] BSTR *id);
+        [propput] HRESULT Id([in] BSTR id);
+        [propget] HRESULT Type([out, retval] TASK_ACTION_TYPE *type);
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(02820e19-7b98-4ed2-b2e8-fdccceff619b)
+    ]
+    interface IActionCollection : IDispatch
+    {
+        [propget] HRESULT Count([out, retval] LONG *count);
+        [propget, id(DISPID_VALUE)] HRESULT Item([in] LONG index, [out, retval] IAction **action);
+        [propget, id(DISPID_NEWENUM), hidden, restricted] HRESULT _NewEnum([out, retval] IUnknown **penum);
+        [propget] HRESULT XmlText([out, retval] BSTR *xml);
+        [propput] HRESULT XmlText([in] BSTR xml);
+        HRESULT Create([in] TASK_ACTION_TYPE Type, [out, retval] IAction **action);
+        HRESULT Remove([in] VARIANT index);
+        HRESULT Clear();
+        [propget] HRESULT Context([out, retval] BSTR *ctx);
+        [propput] HRESULT Context([in] BSTR ctx);
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(4c3d624d-fd6b-49a3-b9b7-09cb3cd3f047)
+    ]
+    interface IExecAction : IAction
+    {
+        [propget] HRESULT Path([out, retval] BSTR *path);
+        [propput] HRESULT Path([in] BSTR path);
+        [propget] HRESULT Arguments([out, retval] BSTR *argument);
+        [propput] HRESULT Arguments([in] BSTR argument);
+        [propget] HRESULT WorkingDirectory([out, retval] BSTR *directory);
+        [propput] HRESULT WorkingDirectory([in] BSTR directory);
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(6d2fd252-75c5-4f66-90ba-2a7d8cc3039f)
+    ]
+    interface IComHandlerAction : IAction
+    {
+        [propget] HRESULT ClassId([out, retval] BSTR *clsid);
+        [propput] HRESULT ClassId([in] BSTR clsid);
+        [propget] HRESULT Data([out, retval] BSTR *data);
+        [propput] HRESULT Data([in] BSTR data);
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(9f7dea84-c30b-4245-80b6-00e9f646f1b4)
+    ]
+    interface INetworkSettings : IDispatch
+    {
+        [propget] HRESULT Name([out, retval] BSTR *name);
+        [propput] HRESULT Name([in] BSTR name);
+        [propget] HRESULT Id([out, retval] BSTR *id);
+        [propput] HRESULT Id([in] BSTR id);
+    }
+
+    [
+        object,
+        dual,
+        oleautomation,
+        nonextensible,
+        uuid(d98d51e5-c9b4-496a-a9c1-18980261cf0f)
+    ]
+    interface IPrincipal : IDispatch
+    {
+        [propget] HRESULT Id([out, retval] BSTR *id);
+        [propput] HRESULT Id([in] BSTR id);
+        [propget] HRESULT DisplayName([out, retval] BSTR *name);
+        [propput] HRESULT DisplayName([in] BSTR name);
+        [propget] HRESULT UserId([out, retval] BSTR *user);
+        [propput] HRESULT UserId([in] BSTR user);
+        [propget] HRESULT LogonType([out, retval] TASK_LOGON_TYPE *logon);
+        [propput] HRESULT LogonType([in] TASK_LOGON_TYPE logon);
+        [propget] HRESULT GroupId([out, retval] BSTR *group);
+        [propput] HRESULT GroupId([in] BSTR group);
+        [propget] HRESULT RunLevel([out, retval] TASK_RUNLEVEL_TYPE *level);
+        [propput] HRESULT RunLevel([in] TASK_RUNLEVEL_TYPE level);
+    }
+
+    [
+        uuid(0f87369f-a4e5-4cfc-bd3e-73e6154572dd),
+        helpstring("Task Scheduler")
+    ]
+    coclass TaskScheduler
+    {
+        [default] interface ITaskService;
+    }
+}

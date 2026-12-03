@@ -1442,6 +1442,65 @@ void seed_defaults()
                 if (!has(lib, u"Version")) set_sz(lib, u"Version", "2.0");
             }
     }
+    /* the Task Scheduler type library: TYPELIB 1 of the taskschd.dll stub files (src/builtin_programs.cpp), registered
+     * as Windows has it; src/taskschd.cpp's IDispatch loads it with LoadRegTypeLib */
+    {
+        Key *tl = walk(m, u"Software\\Classes\\TypeLib\\{E34CB9F1-C7F7-424C-BE29-027DCC09363A}\\1.0", true);
+        if (!has(tl, u"")) set_sz(tl, u"", "TaskScheduler 1.1 Type Library");
+        Key *fl = walk(tl, u"FLAGS", true), *hd = walk(tl, u"HELPDIR", true);
+        if (!has(fl, u"")) set_sz(fl, u"", "0");
+        if (!has(hd, u"")) set_sz(hd, u"", "C:\\windows\\system32");
+        Key *w32 = walk(tl, u"0\\win32", true), *w64 = walk(tl, u"0\\win64", true);
+        if (!has(w32, u"")) set_sz(w32, u"", "C:\\windows\\SysWOW64\\taskschd.dll");
+        if (!has(w64, u"")) set_sz(w64, u"", "C:\\windows\\system32\\taskschd.dll");
+        /* its dual interfaces in both views, as RegisterTypeLib writes them: the type library marshaler (PSOAInterface)
+         * carries them across apartments (src/orpc_types.cpp, from_typelib) */
+        static const struct { const char *iid, *name; } itf[] = {
+            { "{2FABA4C7-4DA9-4013-9697-20CC3FD40F85}", "ITaskService" },
+            { "{9C86F320-DEE3-4DD1-B972-A303F26B061E}", "IRegisteredTask" },
+            { "{86627EB4-42A7-41E4-A4D9-AC33A72F2D52}", "IRegisteredTaskCollection" },
+            { "{416D8B73-CB41-4EA1-805C-9BE9A5AC4A74}", "IRegistrationInfo" },
+            { "{8CFAC062-A080-4C15-9A88-AA7C2AF80DFC}", "ITaskFolder" },
+            { "{79184A66-8664-423F-97F1-637356A5D812}", "ITaskFolderCollection" },
+            { "{F5BC8FC5-536D-4F77-B852-FBC1356FDEB6}", "ITaskDefinition" },
+            { "{8FD4711D-2D02-4C8C-87E3-EFF699DE127E}", "ITaskSettings" },
+            { "{84594461-0053-4342-A8FD-088FABF11F32}", "IIdleSettings" },
+            { "{653758FB-7B9A-4F1E-A471-BEEB8E9B834E}", "IRunningTask" },
+            { "{6A67614B-6828-4FEC-AA54-6D52E8F1F2DB}", "IRunningTaskCollection" },
+            { "{39038068-2B46-4AFD-8662-7BB6F868D221}", "ITaskNamedValuePair" },
+            { "{B4EF826B-63C3-46E4-A504-EF69E4F7EA4D}", "ITaskNamedValueCollection" },
+            { "{09941815-EA89-4B5B-89E0-2A773801FAC3}", "ITrigger" },
+            { "{D537D2B0-9FB3-4D34-9739-1FF5CE7B1EF3}", "IIdleTrigger" },
+            { "{72DADE38-FAE4-4B3E-BAF4-5D009AF02B1C}", "ILogonTrigger" },
+            { "{754DA71B-4385-4475-9DD9-598294FA3641}", "ISessionStateChangeTrigger" },
+            { "{D45B0167-9653-4EEF-B94F-0732CA7AF251}", "IEventTrigger" },
+            { "{B45747E0-EBA7-4276-9F29-85C5BB300006}", "ITimeTrigger" },
+            { "{126C5CD8-B288-41D5-8DBF-E491446ADC5C}", "IDailyTrigger" },
+            { "{5038FC98-82FF-436D-8728-A512A57C9DC1}", "IWeeklyTrigger" },
+            { "{97C45EF1-6B02-4A1A-9C0E-1EBFBA1500AC}", "IMonthlyTrigger" },
+            { "{77D025A3-90FA-43AA-B52E-CDA5499B946A}", "IMonthlyDOWTrigger" },
+            { "{2A9C35DA-D357-41F4-BBC1-207AC1B1F3CB}", "IBootTrigger" },
+            { "{4C8FEC3A-C218-4E0C-B23D-629024DB91A2}", "IRegistrationTrigger" },
+            { "{85DF5081-1B24-4F32-878A-D9D14DF4CB77}", "ITriggerCollection" },
+            { "{7FB9ACF1-26BE-400E-85B5-294B9C75DFD6}", "IRepetitionPattern" },
+            { "{BAE54997-48B1-4CBE-9965-D6BE263EBEA4}", "IAction" },
+            { "{02820E19-7B98-4ED2-B2E8-FDCCCEFF619B}", "IActionCollection" },
+            { "{4C3D624D-FD6B-49A3-B9B7-09CB3CD3F047}", "IExecAction" },
+            { "{6D2FD252-75C5-4F66-90BA-2A7D8CC3039F}", "IComHandlerAction" },
+            { "{9F7DEA84-C30B-4245-80B6-00E9F646F1B4}", "INetworkSettings" },
+            { "{D98D51E5-C9B4-496A-A9C1-18980261CF0F}", "IPrincipal" },
+        };
+        for (const char *view : { "Software\\Classes\\Interface\\", "Software\\Classes\\Wow6432Node\\Interface\\" })
+            for (auto &d : itf) {
+                Key *k = walk(m, utf16((std::string(view) + d.iid).c_str()).c_str(), true);
+                if (!has(k, u"")) set_sz(k, u"", d.name);
+                Key *ps32 = walk(k, u"ProxyStubClsid32", true), *ps = walk(k, u"ProxyStubClsid", true), *lib = walk(k, u"TypeLib", true);
+                if (!has(ps32, u"")) set_sz(ps32, u"", "{00020424-0000-0000-C000-000000000046}");
+                if (!has(ps, u"")) set_sz(ps, u"", "{00020424-0000-0000-C000-000000000046}");
+                if (!has(lib, u"")) set_sz(lib, u"", "{E34CB9F1-C7F7-424C-BE29-027DCC09363A}");
+                if (!has(lib, u"Version")) set_sz(lib, u"Version", "1.0");
+            }
+    }
     walk(m, u"System\\CurrentControlSet\\Control\\Session Manager\\Environment", true);
     walk(m, u"System\\CurrentControlSet\\Hardware Profiles\\Current", true);   /* HKEY_CURRENT_CONFIG */
     /* FIPS mode off, as BCryptGetFipsAlgorithmMode reports (Vista+ location) */

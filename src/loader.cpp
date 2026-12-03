@@ -138,7 +138,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "ws2_32", "user32" }, { "wsock32", "user32" }, { "mswsock", "user32" }, { "iphlpapi", "user32" }, { "sensapi", "user32" }, { "qwave", "user32" }, { "winhttp", "user32" },
     { "wininet", "user32" }, { "urlmon", "user32" }, { "rpcrt4", "user32" },
     /* XML */
-    { "xmllite", "user32" }, { "msxml3", "user32" }, { "msxml6", "user32" },
+    { "xmllite", "user32" }, { "msxml3", "user32" }, { "msxml6", "user32" }, { "taskschd", "user32" },
     /* directory services (src/activeds.cpp) */
     { "activeds", "user32" },
     { "lz32", "kernel32" }, { "icu", "kernel32" }, { "icuuc", "kernel32" }, { "icuin", "kernel32" }, { "normaliz", "kernel32" },

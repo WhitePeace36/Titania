@@ -176,11 +176,40 @@ WIDL ?= $(shell command -v x86_64-w64-mingw32-widl || command -v widl || echo wi
 # made by widl from Titania's own src/typelib/stdole2.idl and checked in next to it, so the runtime build needs no
 # widl; `make stdole2-tlb` regenerates them after a change to the IDL
 STDOLE2 := src/typelib/stdole2_win32.tlb src/typelib/stdole2_win64.tlb
+# $(1) = output directory
+define stdole2_gen
+	mkdir -p $(1)
+	$(WIDL) -m32 --win32 -t -T $(1)/stdole2_win32.tlb src/typelib/stdole2.idl
+	$(WIDL) -m64 --win64 -t -T $(1)/stdole2_win64.tlb src/typelib/stdole2.idl
+endef
 stdole2-tlb:
-	$(WIDL) -m32 --win32 -t -T src/typelib/stdole2_win32.tlb src/typelib/stdole2.idl
-	$(WIDL) -m64 --win64 -t -T src/typelib/stdole2_win64.tlb src/typelib/stdole2.idl
+	$(call stdole2_gen,src/typelib)
 .PHONY: stdole2-tlb
-$(BUILD)/builtin_programs.o: $(STDOLE2)
+# taskschd.dll's type library (TYPELIB 1 of the stub DLL files, src/builtin_programs.cpp), from src/typelib/taskschd.idl;
+# it imports stdole2.tlb (the checked-in one of each platform) and oaidl.idl from WIDLINC; `make taskschd-tlb` regenerates
+TASKSCHD_TLB := src/typelib/taskschd_win32.tlb src/typelib/taskschd_win64.tlb
+define taskschd_gen
+	rm -rf $(BUILD)/tlbgen && mkdir -p $(BUILD)/tlbgen/32 $(BUILD)/tlbgen/64 $(1)
+	cp src/typelib/stdole2_win32.tlb $(BUILD)/tlbgen/32/stdole2.tlb
+	cp src/typelib/stdole2_win64.tlb $(BUILD)/tlbgen/64/stdole2.tlb
+	$(WIDL) -I$(WIDLINC) -L$(BUILD)/tlbgen/32 -m32 --win32 -t -T $(1)/taskschd_win32.tlb src/typelib/taskschd.idl
+	$(WIDL) -I$(WIDLINC) -L$(BUILD)/tlbgen/64 -m64 --win64 -t -T $(1)/taskschd_win64.tlb src/typelib/taskschd.idl
+endef
+taskschd-tlb:
+	$(call taskschd_gen,src/typelib)
+.PHONY: taskschd-tlb
+# check-tlb: the checked-in type libraries match their .idl (regenerated to $(BUILD)/tlbcheck and compared); run by
+# check and check-affected, skipped without widl. Fix a mismatch with `make stdole2-tlb taskschd-tlb`.
+check-tlb:
+	@if ! command -v $(WIDL) >/dev/null 2>&1 || [ ! -d $(WIDLINC) ]; then echo "check-tlb: no widl, skipped"; exit 0; fi; \
+	mkdir -p $(BUILD); $(MAKE) --no-print-directory -s tlbcheck-gen >$(BUILD)/tlbcheck.log 2>&1 || { cat $(BUILD)/tlbcheck.log; exit 1; }; \
+	for t in $(STDOLE2) $(TASKSCHD_TLB); do cmp -s $$t $(BUILD)/tlbcheck/$${t##*/} || \
+	  { echo "check-tlb: $$t is stale (run make stdole2-tlb taskschd-tlb)"; exit 1; }; done
+tlbcheck-gen:
+	$(call stdole2_gen,$(BUILD)/tlbcheck)
+	$(call taskschd_gen,$(BUILD)/tlbcheck)
+.PHONY: check-tlb tlbcheck-gen
+$(BUILD)/builtin_programs.o: $(STDOLE2) $(TASKSCHD_TLB)
 $(BUILD)/builtin_programs.o: CXXFLAGS += -DTT_TYPELIB_DIR='"src/typelib"'
 $(BUILD)/msi_db.o $(BUILD)/msi_api.o $(BUILD)/msi_package.o $(BUILD)/msi_product.o $(BUILD)/msi_remote.o: src/msi.h src/cab.h
 $(BUILD)/cab.o $(BUILD)/cabinet.o: src/cab.h
@@ -669,7 +698,7 @@ $(BUILD)/tests/seh.exe: tests/seh.c | $(BUILD)/tests
 	  $(MINGW) -o $@ $(BUILD)/tests/seh.o; else echo "clang not found: skipping seh.exe"; fi
 $(BUILD)/tests:
 	mkdir -p $@
-check: runtime test-bins
+check: runtime test-bins check-tlb
 	TITANIA_TEST_BUILD=$(BUILD) $(if $(TT_QUIET),TITANIA_TEST_QUIET=1 )./tests/run_tests.sh
 check32:
 	$(MAKE) ARCH=i386 check
@@ -678,7 +707,7 @@ check32:
 # Quiet unless QUIET=0; nothing at all (no build) for a change no test sees, such as docs.
 BASE ?= origin/main
 CA_QUIET := $(if $(filter command line,$(origin QUIET)),$(filter-out 0,$(QUIET)),1)
-check-affected:
+check-affected: check-tlb
 	@sel=$$(python3 -I tests/affected.py --base '$(BASE)') || exit 1; [ "$$sel" = NONE ] && exit 0; \
 	$(MAKE) --no-print-directory $(if $(CA_QUIET),QUIET=1) runtime test-bins || exit 1; [ "$$sel" = FULL ] && sel=; \
 	TITANIA_TEST_BUILD=$(BUILD) TITANIA_TEST_ONLY="$$sel" $(if $(CA_QUIET),TITANIA_TEST_QUIET=1 )./tests/run_tests.sh

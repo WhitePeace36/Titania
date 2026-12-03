@@ -6,8 +6,9 @@
  *
  * Builtin DLLs that are OS files programs look at on disk get a stub DLL file the same way: today
  * mscoree.dll (the CLR shim; the .NET Framework installer's NGEN step checks the version of
- * system32\mscoree.dll). The stub carries the builtin's version resource and nothing else; the
- * loader never maps it as code (tt_builtin_stub_file) but serves the builtin, or treats the DLL
+ * system32\mscoree.dll) and taskschd.dll (its TYPELIB resource is the Task Scheduler type library, which
+ * scripts reach through LoadRegTypeLib). The stub carries the builtin's version resource (and that type library)
+ * and nothing else; the loader never maps it as code (tt_builtin_stub_file) but serves the builtin, or treats the DLL
  * as missing while the builtin is not available.
  *
  * OS data files: stdole2.tlb, the OLE Automation type library ({00020430-0000-0000-C000-000000000046} 2.0:
@@ -24,14 +25,19 @@
 #include <string.h>
 #include <string>
 #include <vector>
+#include <algorithm>
+#include <ctype.h>
 
 std::vector<uint8_t> tt_version_synth(const char *file);   /* version.cpp */
 
 asm(".pushsection .rodata\n.balign 16\n"
     ".type tt_stdole2_w32, @object\ntt_stdole2_w32:\n.incbin \"" TT_TYPELIB_DIR "/stdole2_win32.tlb\"\ntt_stdole2_w32_end:\n.balign 16\n"
-    ".type tt_stdole2_w64, @object\ntt_stdole2_w64:\n.incbin \"" TT_TYPELIB_DIR "/stdole2_win64.tlb\"\ntt_stdole2_w64_end:\n"
+    ".type tt_stdole2_w64, @object\ntt_stdole2_w64:\n.incbin \"" TT_TYPELIB_DIR "/stdole2_win64.tlb\"\ntt_stdole2_w64_end:\n.balign 16\n"
+    ".type tt_taskschd_w32, @object\ntt_taskschd_w32:\n.incbin \"" TT_TYPELIB_DIR "/taskschd_win32.tlb\"\ntt_taskschd_w32_end:\n.balign 16\n"
+    ".type tt_taskschd_w64, @object\ntt_taskschd_w64:\n.incbin \"" TT_TYPELIB_DIR "/taskschd_win64.tlb\"\ntt_taskschd_w64_end:\n"
     ".popsection");
 extern "C" const uint8_t tt_stdole2_w32[], tt_stdole2_w32_end[], tt_stdole2_w64[], tt_stdole2_w64_end[];
+extern "C" const uint8_t tt_taskschd_w32[], tt_taskschd_w32_end[], tt_taskschd_w64[], tt_taskschd_w64_end[];
 
 extern int tt_msiexec_main(void);   /* msi_product.cpp */
 extern int tt_netsh_main(void);     /* netsh.cpp */
@@ -57,31 +63,76 @@ const uint8_t DOS_STUB[] = { 0x0E, 0x1F, 0xBA, 0x0E, 0x00, 0xB4, 0x09, 0xCD, 0x2
                              'b', 'e', ' ', 'r', 'u', 'n', ' ', 'i', 'n', ' ', 'D', 'O', 'S', ' ', 'm', 'o', 'd', 'e', '.',
                              '\r', '\r', '\n', '$' };
 const size_t HDR = 0x400;   /* the headers' size in the file; .rsrc follows */
-const char *const stub_dlls[] = { "mscoree" };
+const char *const stub_dlls[] = { "mscoree", "taskschd" };
 struct Program { const char *name; int (*entry)(void); };
 const Program programs[] = { { "msiexec", tt_msiexec_main }, { "netsh", tt_netsh_main }, { "hostopen", tt_hostopen_main }, { "regsvr32", tt_regsvr32_main },
                              { "belauncher", tt_belauncher_main }, { "explorer", tt_explorer_main }, { "titaniasetup", tt_redist_ui_main },
                              { "svchost", tt_svchost_main }, { "schtasks", tt_schtasks_main } };
 
+/* a resource of a stub: a named type ("TYPELIB") or an id one (16, RT_VERSION), always name id 1, language 0x409 */
+struct Res { const char *type; uint16_t type_id; const uint8_t *data; size_t size; };
+
+/* the .rsrc section at rva of the resources res: root -> type -> id 1 -> language 0x409 -> data entry for each, then
+ * the type names, then the data (16-aligned). entries gets the offset of each data entry, tree the size of everything
+ * before the data (what stub_of compares) */
+std::vector<uint8_t> rsrc_section(std::vector<Res> res, uint32_t rva, std::vector<uint32_t> *entries, uint32_t *tree)
+{
+    auto upper = [](const char *t) { std::string u(t); for (char &c : u) c = (char)toupper((unsigned char)c); return u; };
+    std::sort(res.begin(), res.end(), [&](const Res &x, const Res &y) {   /* named types first, by name, then by id */
+        if (!x.type != !y.type) return x.type != nullptr;
+        return x.type ? upper(x.type) < upper(y.type) : x.type_id < y.type_id;
+    });
+    const uint32_t nt = (uint32_t)res.size();
+    uint32_t at = 16 + 8 * nt;   /* past the root */
+    std::vector<uint32_t> type_dir(nt), name_dir(nt), entry(nt), str(nt), data(nt);
+    for (uint32_t i = 0; i < nt; i++) { type_dir[i] = at; at += 24; name_dir[i] = at; at += 24; }
+    for (uint32_t i = 0; i < nt; i++) { entry[i] = at; at += 16; }
+    for (uint32_t i = 0; i < nt; i++) if (res[i].type) { str[i] = at; at += 2 + 2 * (uint32_t)strlen(res[i].type); }
+    *tree = at;
+    for (uint32_t i = 0; i < nt; i++) { at = (at + 15) & ~15u; data[i] = at; at += (uint32_t)res[i].size; }
+    std::vector<uint8_t> rs(at);
+    auto dir = [&](uint32_t d, uint32_t id, uint32_t next, bool leaf) {
+        rs[d + 14] = 1;                                           /* NumberOfIdEntries */
+        *(uint32_t *)&rs[d + 16] = id;
+        *(uint32_t *)&rs[d + 20] = leaf ? next : (next | 0x80000000u);
+    };
+    for (uint32_t i = 0; i < nt; i++) {
+        uint8_t *e = &rs[16 + 8 * i];
+        if (res[i].type) {
+            rs[12]++;                                             /* NumberOfNamedEntries */
+            *(uint32_t *)e = str[i] | 0x80000000u;
+            *(uint16_t *)&rs[str[i]] = (uint16_t)strlen(res[i].type);
+            for (size_t c = 0; res[i].type[c]; c++) *(uint16_t *)&rs[str[i] + 2 + 2 * c] = (uint8_t)res[i].type[c];
+        } else {
+            rs[14]++;                                             /* NumberOfIdEntries */
+            *(uint32_t *)e = res[i].type_id;
+        }
+        *(uint32_t *)(e + 4) = type_dir[i] | 0x80000000u;
+        dir(type_dir[i], 1, name_dir[i], false);
+        dir(name_dir[i], 0x409, entry[i], true);
+        *(uint32_t *)&rs[entry[i]] = rva + data[i];               /* OffsetToData (an RVA) */
+        *(uint32_t *)&rs[entry[i] + 4] = (uint32_t)res[i].size;
+        memcpy(&rs[data[i]], res[i].data, res[i].size);
+    }
+    if (entries) *entries = entry;
+    return rs;
+}
+
 /* the stub of a program (msiexec.exe) or DLL (mscoree.dll): headers as MSVC's link writes them, one .rsrc section with
- * the version resource of the system32 file (review 170 L3: programs had none) */
-std::vector<uint8_t> stub_pe(bool pe64, const char *file, bool dll)
+ * the version resource of the system32 file (review 170 L3: programs had none) and the file's other resources:
+ * taskschd.dll's TYPELIB 1 (the Task Scheduler type library, src/typelib/taskschd.idl), so that LoadTypeLib and
+ * LoadRegTypeLib find it where Windows has it. entries/tree: as rsrc_section (for stub_of) */
+std::vector<uint8_t> stub_pe(bool pe64, const char *file, bool dll, std::vector<uint32_t> *entries = nullptr, uint32_t *tree = nullptr)
 {
     std::vector<uint8_t> ver = tt_version_synth(file);
-    /* resource tree: type 16 (RT_VERSION) -> id 1 -> language 0x409 -> data */
-    const uint32_t rsrc_rva = 0x1000, tree = 3 * (16 + 8), data_entry = tree, data_at = (tree + 16 + 15) & ~15u;
-    std::vector<uint8_t> rs(data_at + ver.size());
-    auto dir = [&](uint32_t at, uint32_t id, uint32_t next, bool leaf) {
-        rs[at + 14] = 1;                                          /* NumberOfIdEntries */
-        *(uint32_t *)&rs[at + 16] = id;
-        *(uint32_t *)&rs[at + 20] = leaf ? next : (next | 0x80000000u);
-    };
-    dir(0, 16, 24, false);
-    dir(24, 1, 48, false);
-    dir(48, 0x409, data_entry, true);
-    *(uint32_t *)&rs[data_entry] = rsrc_rva + data_at;            /* OffsetToData (an RVA) */
-    *(uint32_t *)&rs[data_entry + 4] = (uint32_t)ver.size();
-    memcpy(&rs[data_at], ver.data(), ver.size());
+    std::vector<Res> res = { { nullptr, 16, ver.data(), ver.size() } };   /* RT_VERSION */
+    if (dll && !strcasecmp(file, "taskschd.dll"))
+        res.push_back({ "TYPELIB", 0, pe64 ? tt_taskschd_w64 : tt_taskschd_w32,
+                        (size_t)(pe64 ? tt_taskschd_w64_end - tt_taskschd_w64 : tt_taskschd_w32_end - tt_taskschd_w32) });
+    const uint32_t rsrc_rva = 0x1000;
+    uint32_t tree_size;
+    std::vector<uint8_t> rs = rsrc_section(res, rsrc_rva, entries, &tree_size);
+    if (tree) *tree = tree_size;
     uint32_t raw = ((uint32_t)rs.size() + 0x1FF) & ~0x1FFu;
 
     std::vector<uint8_t> v(HDR + raw);
@@ -128,8 +179,10 @@ std::vector<uint8_t> stub_pe(bool pe64, const char *file, bool dll)
 std::string stub_file(const char *name, bool dll) { return std::string(name) + (dll ? ".dll" : ".exe"); }
 
 /* whether b (the first n bytes of the file named file, the whole file when it is a stub) is our stub: what stub_pe
- * makes for that name, apart from the version resource's size (a runtime of another build reports another one); or a
- * stub with a marker from before. A file a program installed under that name never matches. */
+ * makes for that name, apart from the resources' sizes (a runtime of another build reports another version, or has
+ * another type library) and so the RVAs of all data but the first; or a stub with a marker from before. The headers and
+ * the whole resource tree (types, type names, ids, languages) are compared: a file a program installed under that name
+ * never matches. */
 bool stub_of(const uint8_t *b, size_t n, const char *file, bool dll)
 {
     if (n < 0x80 || b[0] != 'M' || b[1] != 'Z') return false;
@@ -138,14 +191,25 @@ bool stub_of(const uint8_t *b, size_t n, const char *file, bool dll)
     if (!memcmp(b + 0x28, dll ? OLD_DLL_TAG : OLD_TAG, 4) && !memcmp(b + 0x40, DOS_STUB, sizeof DOS_STUB)) return true;
     if (n < HDR + 0x50 || *(const uint32_t *)(b + 0x3C) != 0x80) return false;
     bool pe64 = *(const uint16_t *)(b + 0x84) == 0x8664;
-    std::vector<uint8_t> want = stub_pe(pe64, file, dll);
+    std::vector<uint32_t> entries;
+    uint32_t tree;
+    std::vector<uint8_t> want = stub_pe(pe64, file, dll, &entries, &tree);
     const size_t oh = 0x98, dd = oh + (pe64 ? 112 : 96), sh = oh + (pe64 ? 0xF0 : 0xE0);
-    const size_t vary[] = { oh + 56, dd + 2 * 8 + 4, sh + 8, sh + 16, HDR + 3 * 24 + 4 };   /* sizes that follow the block's */
+    std::vector<size_t> vary = { oh + 56, dd + 2 * 8 + 4, sh + 8, sh + 16 };   /* sizes that follow the resources' */
+    for (size_t i = 0; i < entries.size(); i++) {
+        if (i) vary.push_back(HDR + entries[i]);              /* OffsetToData: after data of another size */
+        vary.push_back(HDR + entries[i] + 4);                 /* Size */
+    }
+    std::sort(vary.begin(), vary.end());
     uint32_t raw = *(const uint32_t *)(b + sh + 16);
-    if (n != HDR + raw) return false;
-    for (size_t i = 0, k = 0; i < HDR + 0x50; i++) {   /* the headers and the resource tree */
-        if (k < sizeof vary / sizeof vary[0] && i == vary[k]) { i += 3; k++; continue; }
+    if (n != HDR + raw || n < HDR + tree) return false;
+    for (size_t i = 0, k = 0; i < HDR + tree; i++) {   /* the headers and the resource tree */
+        if (k < vary.size() && i == vary[k]) { i += 3; k++; continue; }
         if (b[i] != want[i]) return false;
+    }
+    for (size_t i = 0; i < entries.size(); i++) {      /* every data within the section */
+        uint32_t rva = *(const uint32_t *)(b + HDR + entries[i]), size = *(const uint32_t *)(b + HDR + entries[i] + 4);
+        if (rva < 0x1000 + tree || (uint64_t)rva - 0x1000 + size > raw) return false;
     }
     return true;
 }
