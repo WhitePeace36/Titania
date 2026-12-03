@@ -325,6 +325,10 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
             tt_set_last_error(997 /* ERROR_IO_PENDING */);
             return -1;
         }
+        /* FILE_FLAG_NO_BUFFERING: done from the page cache, but reported pending with its packet, as on Windows
+         * (the disk transfer never completes inside the call). Programs count on it: DirectStorage handled a read
+         * that returned TRUE at once and then its completion packet again, and freed its request twice */
+        if (o->u.file.unbuffered) { if (done) *done = 0; finish(&x, 0, (DWORD)r); tt_set_last_error(997 /* ERROR_IO_PENDING */); return -1; }
         if (apc) finish(&x, 0, (DWORD)r); else tt_overlapped_complete(o, ov, 0, (DWORD)r, true);
         return 1;
     }

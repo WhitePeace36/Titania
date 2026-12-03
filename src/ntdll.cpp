@@ -307,6 +307,7 @@ static WINAPI NTSTATUS_ tt_NtCreateFile(HANDLE *out, DWORD access, OBJECT_ATTRIB
     if ((opts & 0x1 /* FILE_DIRECTORY_FILE */) && exists && !is_dir) return io->Status = ST_NOT_A_DIRECTORY;
     DWORD flags = (attrs & 0x7fff) | 0x02000000 /* FILE_FLAG_BACKUP_SEMANTICS: directories open too */;
     if (opts & 0x1000) flags |= 0x04000000;   /* FILE_DELETE_ON_CLOSE */
+    if (opts & 0x8) flags |= 0x20000000;      /* FILE_NO_INTERMEDIATE_BUFFERING: FILE_FLAG_NO_BUFFERING */
     /* ObjectAttributes' security descriptor: what a new file or directory keeps */
     struct { DWORD n; void *sd; BOOL inherit; } sa = { sizeof sa, oa ? oa->SecurityDescriptor : NULL, oa && (oa->Attributes & 2 /* OBJ_INHERIT */) };
     if ((opts & 0x1) && !exists && (disp == 2 || disp == 3)) {   /* create a directory */

@@ -404,6 +404,8 @@ static WINAPI HANDLE tt_ReOpenFile(HANDLE h, DWORD acc, DWORD share, DWORD flags
     if (DWORD e = tt_share_open(n, rights, share, del)) { tt_object_release(n); tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
     n->u.file.delete_on_close = del;
     n->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
+    struct stat rs;   /* regular files only, as CreateFile */
+    n->u.file.unbuffered = (flags & 0x20000000 /* FILE_FLAG_NO_BUFFERING */) && !fstat(fd, &rs) && S_ISREG(rs.st_mode);
     n->u.file.append = (acc & 4 /* FILE_APPEND_DATA */) && !(acc & (0x40000000 /* GENERIC_WRITE */ | 2));
     tt_set_last_error(0);
     return tt_handle_alloc(n);

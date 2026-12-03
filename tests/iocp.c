@@ -405,9 +405,122 @@ static void test_waitable_port(void)
     CloseHandle(wport);
 }
 
+/* ---- FILE_FLAG_NO_BUFFERING: an overlapped transfer never completes inside the call (Windows sends it to the disk),
+ * so ReadFile returns ERROR_IO_PENDING and the one completion comes from the port; offsets and lengths are whole
+ * sectors, else ERROR_INVALID_PARAMETER. Bug: a read of cached data returned TRUE at once; DirectStorage, which
+ * counts on pending, handled it there and again from its packet, and freed its request twice ---- */
+static void test_unbuffered(void)
+{
+    enum { N = 64 << 10 };
+    unsigned char *wb = VirtualAlloc(NULL, N, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE), *rb = VirtualAlloc(NULL, N, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    for (int i = 0; i < N; i++) wb[i] = (unsigned char)(i * 13 + 1);
+    HANDLE w = CreateFileA("iocp_unbuf.bin", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD done = 0;
+    CHECK(w != INVALID_HANDLE_VALUE && WriteFile(w, wb, N, &done, NULL) && done == N);
+    CloseHandle(w);   /* the data is in the page cache now: a buffered read would complete at once */
+    HANDLE f = CreateFileA("iocp_unbuf.bin", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                           FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    HANDLE p = CreateIoCompletionPort(f, NULL, 0x55, 0);
+    DWORD b; ULONG_PTR k; OVERLAPPED *o;
+    int pending = 1, packets = 0;
+    for (int i = 0; i < 16; i++) {
+        OVERLAPPED ro = { 0 }; ro.Offset = (DWORD)(i * 4096);
+        done = 77;
+        SetLastError(0xdeadbeef);
+        BOOL r = ReadFile(f, rb + i * 4096, 4096, &done, &ro);
+        if (r || GetLastError() != ERROR_IO_PENDING) pending = 0;
+        if (GetQueuedCompletionStatus(p, &b, &k, &o, 5000) && o == &ro && k == 0x55 && b == 4096) packets++;
+        if (GetQueuedCompletionStatus(p, &b, &k, &o, 0)) packets += 100;   /* exactly one */
+    }
+    CHECK(pending);
+    CHECK(packets == 16);
+    CHECK(!memcmp(rb, wb, N));
+    /* writes pend too, and land */
+    OVERLAPPED wo = { 0 }; wo.Offset = 8192;
+    memset(wb, 0x3C, 512);
+    SetLastError(0xdeadbeef);
+    CHECK(!WriteFile(f, wb, 512, &done, &wo) && GetLastError() == ERROR_IO_PENDING);
+    CHECK(GetQueuedCompletionStatus(p, &b, &k, &o, 5000) && o == &wo && b == 512);
+    OVERLAPPED ro = { 0 }; ro.Offset = 8192; memset(rb, 0, 512);
+    CHECK(!ReadFile(f, rb, 512, &done, &ro) && GetLastError() == ERROR_IO_PENDING);
+    CHECK(GetQueuedCompletionStatus(p, &b, &k, &o, 5000) && o == &ro && b == 512 && rb[0] == 0x3C && rb[511] == 0x3C);
+    /* misaligned offset or length: ERROR_INVALID_PARAMETER at once, no packet, OVERLAPPED untouched */
+    memset(&ro, 0, sizeof ro); ro.Offset = 100; ro.Internal = 0x1234;
+    SetLastError(0xdeadbeef);
+    CHECK(!ReadFile(f, rb, 512, &done, &ro) && GetLastError() == ERROR_INVALID_PARAMETER);
+    memset(&ro, 0, sizeof ro);
+    SetLastError(0xdeadbeef);
+    CHECK(!ReadFile(f, rb, 100, &done, &ro) && GetLastError() == ERROR_INVALID_PARAMETER);
+    memset(&wo, 0, sizeof wo); wo.Offset = 512;
+    SetLastError(0xdeadbeef);
+    CHECK(!WriteFile(f, wb, 1000, &done, &wo) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!GetQueuedCompletionStatus(p, &b, &k, &o, 50) && GetLastError() == WAIT_TIMEOUT);
+    /* at the end of the file: pending, then ERROR_HANDLE_EOF */
+    memset(&ro, 0, sizeof ro); ro.Offset = N;
+    CHECK(!ReadFile(f, rb, 512, &done, &ro) && GetLastError() == ERROR_IO_PENDING);
+    CHECK(!GetQueuedCompletionStatus(p, &b, &k, &o, 5000) && o == &ro && GetLastError() == ERROR_HANDLE_EOF);
+    /* NtReadFile/NtWriteFile at an offset on this handle: synchronous for the caller, no packet (bug: the transfer
+     * pended on an OVERLAPPED in NtReadFile's frame, which returned STATUS_UNSUCCESSFUL; the completion later wrote
+     * into the dead frame and crashed) */
+    typedef struct { union { LONG Status; void *Pointer; }; ULONG_PTR Information; } KIOSB;
+    typedef LONG (WINAPI *ntrw_fn)(HANDLE, HANDLE, void *, void *, KIOSB *, void *, ULONG, LARGE_INTEGER *, ULONG *);
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    ntrw_fn ntread = (ntrw_fn)GetProcAddress(nt, "NtReadFile"), ntwrite = (ntrw_fn)GetProcAddress(nt, "NtWriteFile");
+    for (int i = 0; i < 8; i++) {
+        KIOSB io = { { 0x1234 }, 77 }; LARGE_INTEGER at; at.QuadPart = (i & 1) ? 16384 : 4096;
+        memset(rb, 0, 4096);
+        LONG st = ntread(f, NULL, NULL, NULL, &io, rb, 4096, &at, NULL);
+        CHECK(st == 0 && io.Status == 0 && io.Information == 4096);
+        int bad = 0;
+        for (int j = 0; j < 4096; j++) if (rb[j] != (unsigned char)((at.QuadPart + j) * 13 + 1)) bad++;
+        CHECK(!bad);
+    }
+    {
+        KIOSB io = { { 0x1234 }, 77 }; LARGE_INTEGER at; at.QuadPart = 12288;
+        memset(wb, 0x5A, 4096);
+        CHECK(ntwrite(f, NULL, NULL, NULL, &io, wb, 4096, &at, NULL) == 0 && io.Status == 0 && io.Information == 4096);
+        memset(rb, 0, 4096);
+        CHECK(ntread(f, NULL, NULL, NULL, &io, rb, 4096, &at, NULL) == 0 && io.Information == 4096 && rb[0] == 0x5A && rb[4095] == 0x5A);
+        at.QuadPart = N;   /* the end of the file */
+        CHECK(ntread(f, NULL, NULL, NULL, &io, rb, 4096, &at, NULL) == (LONG)0xC0000011 && io.Status == (LONG)0xC0000011 && io.Information == 0);
+        at.QuadPart = 100;   /* misaligned */
+        CHECK(ntread(f, NULL, NULL, NULL, &io, rb, 512, &at, NULL) == (LONG)0xC000000D);
+    }
+    CHECK(!GetQueuedCompletionStatus(p, &b, &k, &o, 50) && GetLastError() == WAIT_TIMEOUT);   /* no packets */
+    /* ReadFileEx/WriteFileEx: the same sector rule (bug: unchecked, a misaligned ReadFileEx succeeded) */
+    memset(&ro, 0, sizeof ro); ro.Offset = 100;
+    ex_calls = 0;
+    SetLastError(0xdeadbeef);
+    CHECK(!ReadFileEx(f, rb, 512, &ro, ex_done) && GetLastError() == ERROR_INVALID_PARAMETER);
+    memset(&ro, 0, sizeof ro);
+    SetLastError(0xdeadbeef);
+    CHECK(!WriteFileEx(f, wb, 100, &ro, ex_done) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(SleepEx(0, TRUE) == 0 && ex_calls == 0);
+    memset(&ro, 0, sizeof ro); ro.Offset = 4096;
+    CHECK(ReadFileEx(f, rb, 512, &ro, ex_done));
+    CHECK(SleepEx(5000, TRUE) == WAIT_IO_COMPLETION && ex_calls == 1 && ex_bytes == 512 && ex_err == 0);
+    CHECK(!GetQueuedCompletionStatus(p, &b, &k, &o, 0));   /* ReadFileEx: the routine, no packet */
+    CloseHandle(f); CloseHandle(p);
+    /* a synchronous unbuffered handle: the file pointer must sit on a sector too */
+    w = CreateFileA("iocp_unbuf2.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_NO_BUFFERING | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(w != INVALID_HANDLE_VALUE);
+    CHECK(WriteFile(w, wb, 1024, &done, NULL) && done == 1024);
+    SetLastError(0xdeadbeef);
+    CHECK(!WriteFile(w, wb, 10, &done, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(SetFilePointer(w, 10, NULL, FILE_BEGIN) == 10);
+    SetLastError(0xdeadbeef);
+    CHECK(!ReadFile(w, rb, 512, &done, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(SetFilePointer(w, 512, NULL, FILE_BEGIN) == 512);
+    CHECK(ReadFile(w, rb, 512, &done, NULL) && done == 512);
+    CloseHandle(w);
+    VirtualFree(wb, 0, MEM_RELEASE); VirtualFree(rb, 0, MEM_RELEASE);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) return 3;
+    if (argc > 1 && !strcmp(argv[1], "unbuffered")) { test_unbuffered(); if (!fails) printf("IOCP UNBUFFERED OK\n"); return fails != 0; }
     if (argc > 1 && !strcmp(argv[1], "async")) { test_async_files(); if (!fails) printf("IOCP ASYNC OK\n"); return fails != 0; }
     if (argc > 2 && !strcmp(argv[1], "partial")) {
         /* an overlapped read of a file only partly in the page cache (tests/run_tests.sh evicts it and reads its start
@@ -548,6 +661,7 @@ int main(int argc, char **argv)
     test_nt_remove();
     test_lifo();
     test_waitable_port();
+    test_unbuffered();
     test_async_files();
     test_tmpfs_files();
     if (!fails) printf("IOCP OK\n");

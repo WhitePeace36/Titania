@@ -1050,6 +1050,7 @@ fi
 run "sync (events, mutexes, semaphores, waits, SignalObjectAndWait, APCs; per-object lock stress)" "SYNC OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sync.exe 3
 run "iocp async files on io_uring (every request pends: TITANIA_IO_URING=always)" "IOCP ASYNC OK" env TITANIA_STRICT=1 TITANIA_IO_URING=always ../titania iocp.exe async
 run "iocp async files without io_uring (TITANIA_IO_URING=0)" "IOCP ASYNC OK" env TITANIA_STRICT=1 TITANIA_IO_URING=0 ../titania iocp.exe async
+run "iocp: FILE_FLAG_NO_BUFFERING without io_uring still pends, one packet each (TITANIA_IO_URING=0)" "IOCP UNBUFFERED OK" env TITANIA_STRICT=1 TITANIA_IO_URING=0 ../titania iocp.exe unbuffered
 run "iocp: CancelIoEx after part of a read: aborted, with the bytes read (TITANIA_IO_URING=short test hook)" "IOCP CANCELPART OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_IO_URING=short ../titania iocp.exe cancelpart
 # an overlapped read of a file whose start alone is in the page cache completes whole (RWF_NOWAIT reads the cached
 # part; the rest comes from the ring). GNU dd's nocache flags evict it (posix_fadvise DONTNEED).
