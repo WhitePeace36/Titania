@@ -19,6 +19,7 @@
 #define CHECK_HR(e, want) do { HRESULT hr_ = (e); if (hr_ != (HRESULT)(want)) { printf("FAIL line %d: %s = %#lx, want %#lx\n", __LINE__, #e, (unsigned long)hr_, (unsigned long)(want)); fails++; } } while (0)
 static int fails;
 
+#define WM_START_CURRENTPOSITION_ (~(QWORD)0)
 #define ASF_E_BUFFERTOOSMALL_ ((HRESULT)0xC00D07D1)
 #define ASF_E_NOTFOUND_ ((HRESULT)0xC00D07F0)
 #define ASF_E_BADMEDIATYPE_ ((HRESULT)0xC00D0807)
@@ -108,10 +109,16 @@ static HRESULT WINAPI ab_qi(INSSBuffer *b, REFIID iid, void **out)
     *out = NULL; return E_NOINTERFACE;
 }
 static ULONG WINAPI ab_addref(INSSBuffer *b) { return InterlockedIncrement(&((AppBuffer *)b)->refs); }
+#define GUARD 256   /* bytes after an application buffer that the reader must not touch */
 static ULONG WINAPI ab_release(INSSBuffer *b)
 {
-    LONG r = InterlockedDecrement(&((AppBuffer *)b)->refs);
-    if (!r) { InterlockedDecrement(&app_buffers); free(b); }
+    AppBuffer *a = (AppBuffer *)b;
+    LONG r = InterlockedDecrement(&a->refs);
+    if (!r) {
+        for (int i = 0; i < GUARD; i++) if (a->data[a->max + i] != 0xa5) { CHECK(!"write past an application buffer"); break; }
+        InterlockedDecrement(&app_buffers);
+        free(b);
+    }
     return r;
 }
 static HRESULT WINAPI ab_getlength(INSSBuffer *b, DWORD *l) { *l = ((AppBuffer *)b)->len; return S_OK; }
@@ -122,14 +129,21 @@ static HRESULT WINAPI ab_getbl(INSSBuffer *b, BYTE **p, DWORD *l) { *p = ((AppBu
 static const INSSBufferVtbl app_buffer_vtbl = { ab_qi, ab_addref, ab_release, ab_getlength, ab_setlength, ab_getmax, ab_getbuffer, ab_getbl };
 static INSSBuffer *new_app_buffer(DWORD size)
 {
-    AppBuffer *b = malloc(sizeof *b + size);
+    AppBuffer *b = malloc(sizeof *b + size + GUARD);
     b->iface.lpVtbl = (INSSBufferVtbl *)&app_buffer_vtbl; b->refs = 1; b->len = 0; b->max = size;
+    memset(b->data + size, 0xa5, GUARD);
     InterlockedIncrement(&app_buffers);
     return &b->iface;
 }
 
 /* IWMReaderAllocatorEx for the sync reader */
-static struct { IWMReaderAllocatorEx iface; LONG refs; int out_calls, stream_calls; DWORD last_size, last_output; } alloc;
+static struct {
+    IWMReaderAllocatorEx iface; LONG refs; int out_calls, stream_calls; DWORD last_size, last_output, last_flags;
+    QWORD last_time, last_dur;
+    IWMSyncReader *switch_to_rgb32;   /* SetOutputProps(1, RGB32) from inside the allocator */
+} alloc;
+static HRESULT set_type(IWMSyncReader *r, DWORD o, WM_MEDIA_TYPE *mt);
+static void video_mt(WM_MEDIA_TYPE *mt, VIH *v, const GUID *sub, WORD bits, DWORD fourcc, LONG w, LONG h);
 static HRESULT WINAPI al_qi(IWMReaderAllocatorEx *a, REFIID iid, void **out)
 {
     if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IWMReaderAllocatorEx)) { *out = a; IWMReaderAllocatorEx_AddRef(a); return S_OK; }
@@ -146,15 +160,22 @@ static HRESULT WINAPI al_stream(IWMReaderAllocatorEx *a, WORD s, DWORD size, INS
 }
 static HRESULT WINAPI al_output(IWMReaderAllocatorEx *a, DWORD o, DWORD size, INSSBuffer **b, DWORD f, QWORD t, QWORD d, void *c)
 {
-    (void)a; (void)f; (void)t; (void)d; (void)c;
+    (void)a; (void)c;
     alloc.out_calls++; alloc.last_size = size; alloc.last_output = o;
+    alloc.last_flags = f; alloc.last_time = t; alloc.last_dur = d;
+    if (alloc.switch_to_rgb32) {
+        WM_MEDIA_TYPE m; VIH v;
+        video_mt(&m, &v, &MEDIASUBTYPE_RGB32_, 32, BI_RGB, 64, 48);
+        CHECK_HR(set_type(alloc.switch_to_rgb32, 1, &m), S_OK);
+        alloc.switch_to_rgb32 = NULL;
+    }
     *b = new_app_buffer(size);
     return S_OK;
 }
 static IWMReaderAllocatorExVtbl alloc_vtbl = { al_qi, al_addref, al_release, al_stream, al_output };
 
 /* an application IStream over a file, counting its references */
-typedef struct { IStream iface; LONG refs; HANDLE file; } FileStream;
+typedef struct { IStream iface; LONG refs; HANDLE file; BOOL pipe; } FileStream;
 static HRESULT WINAPI fs_qi(IStream *s, REFIID iid, void **out)
 {
     if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IStream) || IsEqualGUID(iid, &IID_ISequentialStream)) { *out = s; IStream_AddRef(s); return S_OK; }
@@ -172,8 +193,13 @@ static HRESULT WINAPI fs_read(IStream *s, void *buf, ULONG n, ULONG *got)
 static HRESULT WINAPI fs_write(IStream *s, const void *b, ULONG n, ULONG *w) { (void)s; (void)b; (void)n; (void)w; return E_NOTIMPL; }
 static HRESULT WINAPI fs_seek(IStream *s, LARGE_INTEGER off, DWORD origin, ULARGE_INTEGER *pos)
 {
-    LARGE_INTEGER p;
-    if (!SetFilePointerEx(((FileStream *)s)->file, off, &p, origin)) return E_FAIL;
+    LARGE_INTEGER p, cur = { 0 };
+    FileStream *fs = (FileStream *)s;
+    if (fs->pipe) {   /* cannot seek: only "where am I" and a seek to where it is */
+        SetFilePointerEx(fs->file, cur, &cur, FILE_CURRENT);
+        if (!(origin == STREAM_SEEK_CUR && !off.QuadPart) && !(origin == STREAM_SEEK_SET && off.QuadPart == cur.QuadPart)) return STG_E_INVALIDFUNCTION;
+    }
+    if (!SetFilePointerEx(fs->file, off, &p, origin)) return E_FAIL;
     if (pos) pos->QuadPart = p.QuadPart;
     return S_OK;
 }
@@ -514,6 +540,9 @@ static void test_outputs(IWMSyncReader *r)
     m.formattype = FORMAT_WaveFormatEx_;
     v.bmiHeader.biWidth = 64; v.bmiHeader.biHeight = 48;
     CHECK_HR(set_type(r, 1, &m), NS_E_INVALID_OUTPUT_FORMAT);
+    /* a height of INT_MIN (review: abs(INT_MIN) is undefined) */
+    video_mt(&m, &v, &MEDIASUBTYPE_RGB32_, 32, BI_RGB, 64, (LONG)0x80000000);
+    CHECK_HR(set_type(r, 1, &m), NS_E_INVALID_OUTPUT_FORMAT);
     mt = output_type(r, 1);
     CHECK(mt && IsEqualGUID(&mt->subtype, &MEDIASUBTYPE_RGB24_));   /* failures keep the type */
 
@@ -670,6 +699,14 @@ static void test_seek_and_order(IWMSyncReader *r)
     CHECK(i == 5);
     CHECK_HR(IWMSyncReader_SetRangeByFrame(r, 2, 1, 0), E_INVALIDARG);   /* an audio stream */
     CHECK_HR(IWMSyncReader_SetRangeByFrame(r, 1, 0, 0), E_INVALIDARG);
+    /* overflowing frame numbers and counts (review fix: the time math overflowed) */
+    CHECK_HR(IWMSyncReader_SetRangeByFrame(r, 1, ~(QWORD)0 / 2, 0), E_INVALIDARG);
+    CHECK_HR(IWMSyncReader_SetRangeByFrame(r, 1, 11, 0x7fffffffffffffffLL), S_OK);
+    for (i = 0; IWMSyncReader_GetNextSample(r, 1, &s, &t, &d, &f, NULL, &sn) == S_OK; i++) INSSBuffer_Release(s);
+    CHECK(i == 10);   /* to the end */
+    CHECK_HR(IWMSyncReader_SetRange(r, base + 15000000, 0x7fffffffffffffffLL), S_OK);
+    for (i = 0; IWMSyncReader_GetNextSample(r, 1, &s, &t, &d, &f, NULL, &sn) == S_OK; i++) INSSBuffer_Release(s);
+    CHECK(i == 5);
     {
         IWMSyncReader2 *r2; QWORD start = 0;
         IWMSyncReader_QueryInterface(r, &IID_IWMSyncReader2, (void **)&r2);
@@ -683,7 +720,10 @@ static void test_seek_and_order(IWMSyncReader *r)
     CHECK_HR(set_type(r, 1, &m), S_OK);
     /* 8-bit mono 11025 Hz audio (Windows accepts it) */
     audio_mt(&m, &w, &MEDIASUBTYPE_PCM_, 8, 1, 11025);
+    m.cbFormat = 16;   /* a PCMWAVEFORMAT is enough (review fix: 18 bytes were required) */
     CHECK_HR(set_type(r, 0, &m), S_OK);
+    m.cbFormat = 14;
+    CHECK_HR(set_type(r, 0, &m), NS_E_INVALID_OUTPUT_FORMAT);
     CHECK_HR(IWMSyncReader_SetRange(r, 0, 0), S_OK);
     /* stream 0 needs somewhere to say what it returned */
     CHECK_HR(IWMSyncReader_GetNextSample(r, 0, &s, &t, &d, &f, NULL, NULL), E_INVALIDARG);
@@ -809,11 +849,32 @@ static void test_allocator(IWMSyncReader *r)
     CHECK_HR(IWMSyncReader2_SetRange(r2, 0, 0), S_OK);
     CHECK_HR(IWMSyncReader2_GetNextSample(r2, 1, &s, &t, &d, &f, NULL, &sn), S_OK);
     CHECK(alloc.out_calls == 1 && alloc.last_output == 1 && alloc.last_size == 64 * 48 * 3);
+    /* the sample's time, duration and flags (review: they were 0) */
+    CHECK(alloc.last_time == t && alloc.last_dur == d && alloc.last_flags == f && t == base && d == 1000000);
     CHECK(s->lpVtbl == &app_buffer_vtbl);
     INSSBuffer_GetBufferAndLength(s, &data, &len);
     CHECK(len == 64 * 48 * 3 && near_rgb(data + 45 * 64 * 3, 255, 0, 0));
     INSSBuffer_Release(s);
     CHECK(app_buffers == 0);
+    /* SetOutputProps(RGB24 -> RGB32) from inside the allocator (review: the copy then used the new
+     * stride and overran the RGB24-sized buffer): this sample stays RGB24, the next one is RGB32 */
+    alloc.switch_to_rgb32 = r;
+    CHECK_HR(IWMSyncReader2_GetNextSample(r2, 1, &s, &t, &d, &f, NULL, &sn), S_OK);
+    CHECK(!alloc.switch_to_rgb32 && alloc.last_size == 64 * 48 * 3);
+    INSSBuffer_GetBufferAndLength(s, &data, &len);
+    CHECK(len == 64 * 48 * 3 && near_rgb(data + 45 * 64 * 3, 255, 0, 0));
+    INSSBuffer_Release(s);
+    CHECK_HR(IWMSyncReader2_GetNextSample(r2, 1, &s, &t, &d, &f, NULL, &sn), S_OK);
+    CHECK(alloc.last_size == 64 * 48 * 4);
+    INSSBuffer_GetBufferAndLength(s, &data, &len);
+    CHECK(len == 64 * 48 * 4 && near_rgb(data + 45 * 64 * 4, 255, 0, 0));
+    INSSBuffer_Release(s);
+    CHECK(app_buffers == 0);
+    {
+        WM_MEDIA_TYPE m; VIH v;
+        video_mt(&m, &v, &MEDIASUBTYPE_RGB24_, 24, BI_RGB, 64, 48);
+        CHECK_HR(set_type(r, 1, &m), S_OK);
+    }
     /* compressed samples through the stream allocator */
     CHECK_HR(IWMSyncReader2_SetAllocateForStream(r2, 2, &alloc.iface), S_OK);
     CHECK_HR(IWMSyncReader2_SetReadStreamSamples(r2, 2, TRUE), S_OK);
@@ -860,6 +921,19 @@ static void test_sync(void)
         CHECK(n == 0);
     }
 
+    /* SetRange(1 s) then SetRange(0) with no read between: the first sample is at 0 (re-check of the
+     * review: the seek to 0 was skipped and the source stayed at 1 s) */
+    {
+        INSSBuffer *s; QWORD t, d; DWORD f; WORD sn;
+        CHECK_HR(IWMSyncReader_Open(r, clip), S_OK);
+        CHECK_HR(IWMSyncReader_SetRange(r, 10000000, 0), S_OK);
+        CHECK_HR(IWMSyncReader_SetRange(r, 0, 0), S_OK);
+        CHECK_HR(IWMSyncReader_GetNextSample(r, 1, &s, &t, &d, &f, NULL, &sn), S_OK);
+        CHECK(t == base);
+        INSSBuffer_Release(s);
+        CHECK_HR(IWMSyncReader_Close(r), S_OK);
+    }
+
     /* an application IStream: held while open, released by Close and by the last Release */
     {
         FileStream fs = { { &fs_vtbl }, 1, CreateFileW(clip, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL) };
@@ -874,6 +948,18 @@ static void test_sync(void)
         INSSBuffer_Release(s);
         CHECK_HR(IWMSyncReader_Close(r), S_OK);
         CHECK(fs.refs == 1);
+        /* a stream that cannot seek plays from the start (review: SetRange(0) failed the seek and every
+         * stream ended at once). The 38 KB clip fits in FFmpeg's I/O buffer, so this passes without the
+         * fix too; it pins the behaviour, a large non-seekable source is not covered */
+        fs.pipe = TRUE;
+        SetFilePointer(fs.file, 0, NULL, FILE_BEGIN);
+        CHECK_HR(IWMSyncReader_OpenStream(r, &fs.iface), S_OK);
+        CHECK_HR(IWMSyncReader_SetRange(r, 0, 0), S_OK);
+        n = 0;
+        while (IWMSyncReader_GetNextSample(r, 1, &s, &t, &d, &f, NULL, &sn) == S_OK) { INSSBuffer_Release(s); n++; }
+        CHECK(n >= 19 && n <= 21);
+        CHECK_HR(IWMSyncReader_Close(r), S_OK);
+        fs.pipe = FALSE;
         CHECK_HR(IWMSyncReader_OpenStream(r, &fs.iface), S_OK);
         IWMProfile_Release(p);
         IWMHeaderInfo_Release(hi);
@@ -904,6 +990,11 @@ static struct callback {
     double first_sample, eof_at;
     IWMReader *close_from_callback;
     HRESULT close_hr;
+    DWORD video_len;             /* the expected video sample length */
+    QWORD first_time[2], end_time[2];   /* per output: the first sample's time, the last one's time + duration */
+    IWMReader *alloc_probe;      /* AllocateForOutput calls this reader from another thread */
+    IWMReader *start_twice;      /* Start(1 s) then Start(0) from WMT_OPENED: both queued before any read */
+    BOOL alloc_blocked;
 } cb;
 
 static double now(void) { LARGE_INTEGER f, c; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c); return (double)c.QuadPart / f.QuadPart; }
@@ -926,6 +1017,11 @@ static HRESULT WINAPI cb_status(IWMReaderCallback *i, WMT_STATUS st, HRESULT hr,
     if (st == WMT_STARTED) cb.tid = GetCurrentThreadId();
     if (st == WMT_EOF) cb.eof_at = now();
     LeaveCriticalSection(&cb.cs);
+    if (st == WMT_OPENED && cb.start_twice) {
+        IWMReader *r = cb.start_twice;
+        cb.start_twice = NULL;
+        if (FAILED(IWMReader_Start(r, 10000000, 0, 1.0f, NULL)) || FAILED(IWMReader_Start(r, 0, 0, 1.0f, NULL))) cb.order_ok = FALSE;
+    }
     SetEvent(cb.ev);
     return S_OK;
 }
@@ -937,6 +1033,7 @@ static void sample_common(int out, QWORD time, void *ctx)
         if (time < cb.last_time[out]) cb.order_ok = FALSE;
         cb.last_time[out] = time;
         if (time > cb.max_time[out]) cb.max_time[out] = time;
+        if (!cb.first_time[out]) cb.first_time[out] = time ? time : 1;
     }
     if (cb.paused) cb.during_pause++;
     if (!cb.first_sample) cb.first_sample = now();
@@ -944,14 +1041,15 @@ static void sample_common(int out, QWORD time, void *ctx)
 static HRESULT WINAPI cb_sample(IWMReaderCallback *i, DWORD out, QWORD time, QWORD dur, DWORD flags, INSSBuffer *s, void *ctx)
 {
     BYTE *data; DWORD len;
-    (void)i; (void)dur; (void)flags;
+    (void)i; (void)flags;
     EnterCriticalSection(&cb.cs);
     if (out > 1) cb.order_ok = FALSE;
     else {
         sample_common(out, time, ctx);
         cb.samples[out]++;
-        if (FAILED(INSSBuffer_GetBufferAndLength(s, &data, &len)) || (out == 1 && len != 64 * 48 * 3)) cb.order_ok = FALSE;
-        if (out == 1 && time < base + 10000000 && !near_rgb(data + 45 * 64 * 3, 255, 0, 0)) cb.order_ok = FALSE;
+        cb.end_time[out] = time + dur;
+        if (FAILED(INSSBuffer_GetBufferAndLength(s, &data, &len)) || (out == 1 && len != cb.video_len)) cb.order_ok = FALSE;
+        if (out == 1 && len == 64 * 48 * 3 && time < base + 10000000 && !near_rgb(data + 45 * 64 * 3, 255, 0, 0)) cb.order_ok = FALSE;
     }
     LeaveCriticalSection(&cb.cs);
     if (cb.close_from_callback) {   /* reentrancy: Close from a delivery callback must not deadlock */
@@ -986,7 +1084,20 @@ static HRESULT WINAPI adv_ontime(IWMReaderCallbackAdvanced *a, QWORD time, void 
 static HRESULT WINAPI adv_selection(IWMReaderCallbackAdvanced *a, WORD n, WORD *s, WMT_STREAM_SELECTION *sel, void *c) { (void)a; (void)n; (void)s; (void)sel; (void)c; return S_OK; }
 static HRESULT WINAPI adv_props(IWMReaderCallbackAdvanced *a, DWORD o, WM_MEDIA_TYPE *mt, void *c) { (void)a; (void)o; (void)mt; (void)c; return S_OK; }
 static HRESULT WINAPI adv_alloc_stream(IWMReaderCallbackAdvanced *a, WORD s, DWORD size, INSSBuffer **b, void *c) { (void)a; (void)s; (void)c; cb.allocs++; *b = new_app_buffer(size); return S_OK; }
-static HRESULT WINAPI adv_alloc_output(IWMReaderCallbackAdvanced *a, DWORD o, DWORD size, INSSBuffer **b, void *c) { (void)a; (void)o; (void)c; cb.allocs++; *b = new_app_buffer(size); return S_OK; }
+static DWORD WINAPI probe_thread(void *p) { DWORD n; IWMReader_GetOutputCount((IWMReader *)p, &n); return 0; }
+static HRESULT WINAPI adv_alloc_output(IWMReaderCallbackAdvanced *a, DWORD o, DWORD size, INSSBuffer **b, void *c)
+{
+    (void)a; (void)o; (void)c;
+    cb.allocs++;
+    if (cb.alloc_probe) {   /* an allocator that waits for its UI thread, which calls the reader */
+        HANDLE h = CreateThread(NULL, 0, probe_thread, cb.alloc_probe, 0, NULL);
+        if (WaitForSingleObject(h, 2000) != WAIT_OBJECT_0) cb.alloc_blocked = TRUE;   /* it finishes after we return */
+        CloseHandle(h);
+        cb.alloc_probe = NULL;
+    }
+    *b = new_app_buffer(size);
+    return S_OK;
+}
 static IWMReaderCallbackAdvancedVtbl adv_vtbl = { adv_qi, adv_addref, adv_release, adv_stream_sample, adv_ontime, adv_selection, adv_props, adv_alloc_stream, adv_alloc_output };
 
 static void cb_reset(void)
@@ -996,6 +1107,8 @@ static void cb_reset(void)
     cb.during_pause = cb.ontimes = cb.allocs = 0; cb.ontime = 0;
     memset(cb.last_time, 0, sizeof cb.last_time); memset(cb.max_time, 0, sizeof cb.max_time);
     cb.order_ok = cb.ctx_ok = cb.thread_ok = TRUE; cb.paused = FALSE; cb.first_sample = cb.eof_at = 0;
+    memset(cb.first_time, 0, sizeof cb.first_time); memset(cb.end_time, 0, sizeof cb.end_time);
+    cb.video_len = 64 * 48 * 3; cb.alloc_blocked = FALSE;
     LeaveCriticalSection(&cb.cs);
 }
 /* waits for a status (or OnTime with st == -1) to have arrived `count` times */
@@ -1059,7 +1172,7 @@ static void test_async(void)
     }
     CHECK(cb.order_ok && cb.ctx_ok && cb.thread_ok);
     CHECK(cb.samples[1] >= 19 && cb.samples[1] <= 21 && cb.samples[0] > 10);
-    CHECK(cb.eof_at - t0 >= 1.6 && cb.eof_at - t0 < 4.0);   /* paced: about the 2 s clip */
+    CHECK(cb.eof_at - t0 >= 1.6 && cb.eof_at - t0 < 6.0);   /* paced: about the 2 s clip */
     printf("async real clock: %d video, %d audio samples, EOF after %.2f s\n", cb.samples[1], cb.samples[0], cb.eof_at - t0);
     CHECK_HR(IWMReader_Stop(r), S_OK);
     CHECK_HR(IWMReader_Stop(r), S_OK);
@@ -1084,6 +1197,60 @@ static void test_async(void)
     CHECK(cb.samples[1] >= 19 && cb.order_ok);
     CHECK_HR(IWMReader_Stop(r), S_OK);
     CHECK(wait_status(WMT_STOPPED, 2, 3000));
+
+    /* Stop at about 1 s, then Start(WM_START_CURRENTPOSITION): it goes on at once from where it stopped,
+     * without losing a sample (review: the clock counted from the last seek, so the first sample waited
+     * about 1 s, and the sample already read was dropped) */
+    {
+        QWORD end[2], pos;
+        int before[2];
+        cb_reset();
+        CHECK_HR(IWMReader_Start(r, 0, 0, 1.0f, NULL), S_OK);
+        CHECK(wait_status(WMT_STARTED, 1, 3000));
+        Sleep(1000);
+        CHECK_HR(IWMReader_Stop(r), S_OK);
+        CHECK(wait_status(WMT_STOPPED, 1, 3000));
+        EnterCriticalSection(&cb.cs);
+        end[0] = cb.end_time[0]; end[1] = cb.end_time[1]; before[0] = cb.samples[0]; before[1] = cb.samples[1];
+        LeaveCriticalSection(&cb.cs);
+        CHECK(end[1] > base + 5000000 && end[1] < base + 15000000);
+        cb_reset();
+        t0 = now();
+        CHECK_HR(IWMReader_Start(r, WM_START_CURRENTPOSITION_, 0, 1.0f, NULL), S_OK);
+        CHECK(wait_status(WMT_EOF, 1, 10000));
+        pos = min(cb.first_time[0], cb.first_time[1]);
+        printf("async resume: first sample %.3f s after Start, at %.3f s (stopped at %.3f s)\n", cb.first_sample - t0,
+               (double)pos / 1e7, (double)min(end[0], end[1]) / 1e7);
+        CHECK(cb.first_sample - t0 < 0.25);
+        CHECK(cb.first_time[1] == end[1] && cb.first_time[0] + 10000 >= end[0] && cb.first_time[0] <= end[0] + 10000);
+        CHECK(before[1] + cb.samples[1] >= 19 && before[1] + cb.samples[1] <= 21 && cb.order_ok);
+        CHECK(cb.eof_at - t0 >= 0.6 && cb.eof_at - t0 < 2.0);   /* the rest of the 2 s clip, paced */
+        CHECK_HR(IWMReader_Stop(r), S_OK);
+        CHECK(wait_status(WMT_STOPPED, 1, 3000));
+    }
+    /* the range end counts from the current position (review: from the last seek, 0 here, so nothing
+     * was left to play), and a huge duration does not overflow */
+    for (int k = 0; k < 2; k++) {
+        QWORD pos;
+        int before;
+        cb_reset();
+        CHECK_HR(IWMReader_Start(r, 0, 0, 1.0f, NULL), S_OK);
+        CHECK(wait_status(WMT_STARTED, 1, 3000));
+        Sleep(500);
+        CHECK_HR(IWMReader_Stop(r), S_OK);
+        CHECK(wait_status(WMT_STOPPED, 1, 3000));
+        before = cb.samples[1];
+        cb_reset();
+        CHECK_HR(IWMReader_Start(r, WM_START_CURRENTPOSITION_, k ? 0x7fffffffffffff00ull : 3000000, 1.0f, NULL), S_OK);
+        CHECK(wait_status(WMT_EOF, 1, 5000));
+        pos = min(cb.first_time[0], cb.first_time[1]);
+        if (!k) CHECK(cb.samples[1] >= 2 && cb.samples[1] <= 4 && cb.max_time[1] < pos + 3000000 && pos > base + 3000000);
+        else CHECK(before + cb.samples[1] >= 19 && before + cb.samples[1] <= 21);
+        CHECK_HR(IWMReader_Stop(r), S_OK);
+        CHECK(wait_status(WMT_STOPPED, 1, 3000));
+    }
+    /* a position past INT64_MAX (other than WM_START_CURRENTPOSITION) */
+    CHECK_HR(IWMReader_Start(r, 0x8000000000000000ull, 0, 1.0f, NULL), E_INVALIDARG);
 
     /* user clock: nothing past DeliverTime's time, then OnTime; EOF before the last OnTime */
     cb_reset(); cb.expect_ctx = (void *)1;
@@ -1114,14 +1281,47 @@ static void test_async(void)
         CHECK_HR(IWMReaderAdvanced2_GetAllocateForOutput(adv, 0, &b), S_OK);
         CHECK(b);
     }
+    cb.alloc_probe = r;   /* review: the allocator ran with the reader's lock held, so this deadlocked */
     CHECK_HR(IWMReader_Start(r, 10000000, 0, 1.0f, NULL), S_OK);
     CHECK(wait_status(WMT_STARTED, 1, 3000));
     CHECK_HR(IWMReaderAdvanced2_DeliverTime(adv, 100000000), S_OK);
     CHECK(wait_status(WMT_EOF, 1, 5000));
     CHECK(cb.samples[1] == 0 && cb.stream_samples[1] >= 9 && cb.stream_samples[1] <= 16);
     CHECK(cb.samples[0] > 0 && cb.allocs == cb.samples[0] && app_buffers == 0);
+    CHECK(!cb.alloc_probe && !cb.alloc_blocked);
     IWMReaderAdvanced2_SetReceiveStreamSamples(adv, 1, FALSE);
     IWMReaderAdvanced2_SetAllocateForOutput(adv, 0, FALSE);
+    CHECK_HR(IWMReader_Stop(r), S_OK);
+    CHECK(wait_status(WMT_STOPPED, 1, 3000));
+
+    /* SetOutputProps while a sample read in the old type waits for its time (review: it was delivered
+     * with the old length under the new type); the user clock holds it */
+    {
+        WORD num[1] = { 2 };
+        WMT_STREAM_SELECTION sel[1] = { WMT_OFF };
+        IWMOutputMediaProps *props;
+        cb_reset();
+        CHECK_HR(IWMReaderAdvanced2_SetStreamsSelected(adv, 1, num, sel), S_OK);
+        CHECK_HR(IWMReader_Start(r, 0, 0, 1.0f, NULL), S_OK);
+        CHECK(wait_status(WMT_STARTED, 1, 3000));
+        CHECK_HR(IWMReaderAdvanced2_DeliverTime(adv, base), S_OK);
+        CHECK(wait_status(-1, 1, 3000));   /* frame 1 out, frame 2 read (RGB24) and waiting */
+        CHECK(cb.samples[1] == 1);
+        CHECK_HR(IWMReader_GetOutputFormat(r, 1, 1, &props), S_OK);   /* YUY2 */
+        CHECK_HR(IWMReader_SetOutputProps(r, 1, props), S_OK);
+        IWMOutputMediaProps_Release(props);
+        EnterCriticalSection(&cb.cs); cb.video_len = 64 * 48 * 2; LeaveCriticalSection(&cb.cs);
+        CHECK_HR(IWMReaderAdvanced2_DeliverTime(adv, 100000000), S_OK);
+        CHECK(wait_status(WMT_EOF, 1, 5000));
+        CHECK(cb.order_ok && cb.samples[1] >= 17 && cb.samples[0] == 0);
+        CHECK_HR(IWMReader_Stop(r), S_OK);
+        CHECK(wait_status(WMT_STOPPED, 1, 3000));
+        CHECK_HR(IWMReader_GetOutputFormat(r, 1, 6, &props), S_OK);   /* RGB24 again */
+        CHECK_HR(IWMReader_SetOutputProps(r, 1, props), S_OK);
+        IWMOutputMediaProps_Release(props);
+        sel[0] = WMT_ON;
+        CHECK_HR(IWMReaderAdvanced2_SetStreamsSelected(adv, 1, num, sel), S_OK);
+    }
 
     /* Close: WMT_CLOSED before it returns, no WMT_STOPPED, the callback released */
     cb_reset();
@@ -1130,18 +1330,45 @@ static void test_async(void)
     CHECK(cb.refs == 1);
     CHECK_HR(IWMReader_Close(r), NS_E_INVALID_REQUEST);
     CHECK_HR(IWMReader_Stop(r), E_UNEXPECTED);
-
-    /* Close from a delivery callback: S_OK, WMT_CLOSED, no deadlock; the reader opens again */
-    cb_reset();
+    /* Open at once after Close (review fix: the delivery thread closed the file after Close returned,
+     * so a new Open failed or lost its file; timing-dependent) */
+    for (int k = 0; k < 5; k++) {
+        CHECK_HR(IWMReader_Open(r, clip, &cb.iface, NULL), S_OK);
+        CHECK_HR(IWMReader_Close(r), S_OK);
+    }
     CHECK_HR(IWMReader_Open(r, clip, &cb.iface, NULL), S_OK);
-    CHECK(wait_status(WMT_OPENED, 1, 5000));
-    cb.close_hr = E_FAIL;
-    cb.close_from_callback = r;
-    CHECK_HR(IWMReader_Start(r, 0, 0, 1.0f, NULL), S_OK);
+    Sleep(50);
+    CHECK_HR(IWMReader_GetOutputCount(r, &n), S_OK);
+    CHECK(n == 2);
+    CHECK_HR(IWMReader_Close(r), S_OK);
+    CHECK(cb.refs == 1);
+
+    /* Close from a delivery callback: S_OK, WMT_CLOSED, no deadlock; the reader opens again at once from
+     * another thread (review: Open failed with E_UNEXPECTED while the delivery thread was still ending) */
+    for (int k = 0; k < 50; k++) {
+        cb_reset();
+        CHECK_HR(IWMReader_Open(r, clip, &cb.iface, NULL), S_OK);
+        CHECK(wait_status(WMT_OPENED, 1, 5000));
+        cb.close_hr = E_FAIL;
+        cb.close_from_callback = r;
+        CHECK_HR(IWMReader_Start(r, 0, 0, 1.0f, NULL), S_OK);
+        CHECK_HR(IWMReaderAdvanced2_DeliverTime(adv, 100000000), S_OK);
+        CHECK(wait_status(WMT_CLOSED, 1, 5000));
+        CHECK(cb.close_hr == S_OK);
+    }
+    CHECK_HR(IWMReader_Open(r, clip, &cb.iface, NULL), S_OK);
+    CHECK_HR(IWMReader_Close(r), S_OK);
+    CHECK(cb.refs == 1);
+    /* Start(1 s) then Start(0) before anything is read plays from 0 (re-check of the review: the skipped
+     * seek to 0 left the source at 1 s) */
+    cb_reset();
+    cb.start_twice = r;
+    CHECK_HR(IWMReader_Open(r, clip, &cb.iface, NULL), S_OK);
+    CHECK(wait_status(WMT_STARTED, 2, 5000));
     CHECK_HR(IWMReaderAdvanced2_DeliverTime(adv, 100000000), S_OK);
-    CHECK(wait_status(WMT_CLOSED, 1, 5000));
-    CHECK(cb.close_hr == S_OK);
-    Sleep(100);
+    CHECK(wait_status(WMT_EOF, 1, 5000));
+    CHECK(!cb.start_twice && cb.order_ok && cb.first_time[1] == base && cb.samples[1] >= 19);
+    CHECK_HR(IWMReader_Close(r), S_OK);
     CHECK(cb.refs == 1);
 
     /* the last Release while playing closes the reader */

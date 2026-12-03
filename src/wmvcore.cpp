@@ -342,6 +342,8 @@ struct MediaType {
         return S_OK;
     }
     template <class T> const T *format() const { return fmt.size() >= sizeof(T) ? (const T *)fmt.data() : nullptr; }
+    /* WAVEFORMATEX or PCMWAVEFORMAT (16 bytes, no cbSize: only the fields before it are read) */
+    const WAVEFORMATEX_ *wave() const { return fmt.size() >= 16 ? (const WAVEFORMATEX_ *)fmt.data() : nullptr; }
 };
 
 /* the uncompressed video outputs, in GetOutputFormat order */
@@ -360,12 +362,16 @@ const VideoFormat *video_format(const GUID &sub)
     for (auto &f : video_formats) if (*f.sub == sub) return &f;
     return nullptr;
 }
-DWORD rgb_stride(int w, int bits) { return (DWORD)(((w * bits / 8) + 3) & ~3); }
+/* frame sizes; scan() limits streams to MAX_DIM (no overflow in 32 bits) */
+constexpr int MAX_DIM = 16384;
+DWORD rgb_stride(int w, int bits) { return (DWORD)((((uint64_t)w * (unsigned)bits / 8) + 3) & ~(uint64_t)3); }
 DWORD video_size(const VideoFormat &f, int w, int h)
 {
-    if (f.rgb) return rgb_stride(w, f.bits) * (DWORD)h;
-    if (f.bits == 16) return (DWORD)(((w + 1) & ~1) * 2 * h);
-    return (DWORD)(w * h + 2 * ((w + 1) / 2) * ((h + 1) / 2));
+    uint64_t W = (unsigned)w, H = (unsigned)h, n;
+    if (f.rgb) n = (uint64_t)rgb_stride(w, f.bits) * H;
+    else if (f.bits == 16) n = ((W + 1) & ~(uint64_t)1) * 2 * H;
+    else n = W * H + 2 * ((W + 1) / 2) * ((H + 1) / 2);
+    return n > UINT32_MAX ? UINT32_MAX : (DWORD)n;
 }
 
 /* ================================================================== output settings */
@@ -416,6 +422,7 @@ struct WmStream {
     bool cb_alloc_stream = false, cb_alloc_output = false;                   /* IWMReaderAdvanced */
     DWORD settings[NSETTINGS];
     std::string codec_name;
+    unsigned gen = 0;                /* bumped when the output type or compressed mode changes */
 };
 
 struct Attr { std::string name; int type; std::vector<BYTE> value; };
@@ -433,10 +440,10 @@ public:
     {
         DWORD max = 0, cur = 0;
         mb_ = mb; mb->AddRef();
-        mb->Lock(&data_, &max, &cur);
+        if (mb->Lock(&data_, &max, &cur) < 0) data_ = nullptr;
         len_ = cur; max_ = max;
     }
-    ~Buffer() { if (mb_) { mb_->Unlock(); mb_->Release(); } else free(data_); }
+    ~Buffer() { if (mb_) { if (data_) mb_->Unlock(); mb_->Release(); } else free(data_); }
     bool ok() const { return data_ != nullptr; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_INSSBuffer }); }
     HRESULT WINAPI GetLength(DWORD *len) override { if (!len) return E_INVALIDARG; *len = len_; return S_OK; }
@@ -458,7 +465,7 @@ class StreamBytes final : public tt::Com<StreamBytes, IMFByteStream_> {
 public:
     explicit StreamBytes(IStream_ *s) : s_(s) { s->AddRef(); }
     ~StreamBytes() { s_->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { if (out) *out = nullptr; (void)iid; return E_NOINTERFACE; }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, {}); }
     HRESULT WINAPI GetCapabilities(DWORD *caps) override { *caps = 1 | 2; return S_OK; }
     HRESULT WINAPI GetLength(QWORD *len) override
     {
@@ -505,13 +512,17 @@ public:
 
 /* ================================================================== the reader core (shared by both readers and the editor) */
 
+struct RawSample { IMFSample_ *smp = nullptr; WmStream *s = nullptr; LONGLONG ts = 0, dur = 0; DWORD flags = 0; unsigned gen = 0; };
+
+/* what make_buffer needs from a stream, copied under the core lock: the application's allocator runs
+ * without it and may change the stream (SetOutputProps) */
+struct OutFmt { bool compressed = false, rgb = false, topdown = false; int width = 0, height = 0, bits = 0; DWORD out_size = 0, out_num = 0; WORD number = 0; };
+
 /* how a sample buffer is obtained: from an application allocator or ours */
 struct Allocator {
-    HRESULT (*fn)(void *ctx, WmStream &s, bool compressed, DWORD size, INSSBuffer_ **out);
+    HRESULT (*fn)(void *ctx, const OutFmt &f, const RawSample &r, DWORD size, INSSBuffer_ **out);
     void *ctx;
 };
-
-struct RawSample { IMFSample_ *smp = nullptr; WmStream *s = nullptr; LONGLONG ts = 0, dur = 0; DWORD flags = 0; };
 
 class WmCore {
 public:
@@ -523,6 +534,7 @@ public:
     std::vector<Marker> markers;
     LONGLONG duration = 0, range_start = 0, range_end = -1;
     bool seekable = false, async = false;
+    bool moved = false;              /* the source left its start since open (read or seeked): a seek to 0 is needed */
 
     ~WmCore() { close(); }
     bool is_open() const { return mf != nullptr; }
@@ -538,7 +550,7 @@ public:
         streams.clear(); outputs.clear(); attrs.clear(); markers.clear();
         if (mf) mf->Release();
         mf = nullptr;
-        duration = range_start = 0; range_end = -1; seekable = false;
+        duration = range_start = 0; range_end = -1; seekable = false; moved = false;
     }
 
     /* a path (Unix, from tt_mf_unix_url) or an application stream; `decode` sets up the default outputs */
@@ -630,11 +642,11 @@ public:
             const VIDEOINFOHEADER_ *v = t.format<VIDEOINFOHEADER_>();
             if (!video_format(t.mt.subtype) || !(t.mt.formattype == FORMAT_VideoInfo) || !v) return NS_E_INVALID_OUTPUT_FORMAT;
             /* no scaling: the frame size is the stream's */
-            if (v->bmiHeader.biWidth != s.width || abs(v->bmiHeader.biHeight) != s.height) return NS_E_INVALID_OUTPUT_FORMAT;
+            if (v->bmiHeader.biWidth != s.width || (v->bmiHeader.biHeight != s.height && v->bmiHeader.biHeight != -s.height)) return NS_E_INVALID_OUTPUT_FORMAT;
             return S_OK;
         }
-        const WAVEFORMATEX_ *w = t.format<WAVEFORMATEX_>();
-        if (!(t.mt.formattype == FORMAT_WaveFormatEx) || t.fmt.size() < 16 || !w) return NS_E_INVALID_OUTPUT_FORMAT;
+        const WAVEFORMATEX_ *w = t.wave();
+        if (!(t.mt.formattype == FORMAT_WaveFormatEx) || !w) return NS_E_INVALID_OUTPUT_FORMAT;
         bool fl = t.mt.subtype == MFAudioFormat_Float;
         if (!fl && !(t.mt.subtype == MFAudioFormat_PCM)) return NS_E_AUDIO_CODEC_NOT_INSTALLED;
         int bits = w->wBitsPerSample;
@@ -657,7 +669,7 @@ public:
                 t->SetGUID(MF_MT_SUBTYPE, *f->mf);
                 t->SetUINT64(MF_MT_FRAME_SIZE, (ULONGLONG)s.width << 32 | (UINT)s.height);
             } else {
-                const WAVEFORMATEX_ *w = s.output.format<WAVEFORMATEX_>();
+                const WAVEFORMATEX_ *w = s.output.wave();
                 t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
                 t->SetGUID(MF_MT_SUBTYPE, s.output.mt.subtype == MFAudioFormat_Float ? MFAudioFormat_Float : MFAudioFormat_PCM);
                 t->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, w->wBitsPerSample);
@@ -686,6 +698,7 @@ public:
         MediaType old = s->output;
         s->output = t;
         derive(*s);
+        s->gen++;   /* samples read in the old type are not delivered (AsyncState::deliver) */
         if (s->compressed) return S_OK;   /* takes effect when the stream is read uncompressed again */
         if (apply(*s) < 0) {
             HRESULT err = s->type_hr;
@@ -713,7 +726,7 @@ public:
     DWORD max_output_size(const WmStream &s) const
     {
         if (s.video) return s.out_size;
-        const WAVEFORMATEX_ *w = s.output.format<WAVEFORMATEX_>();
+        const WAVEFORMATEX_ *w = s.output.wave();
         return w ? std::max<DWORD>(w->nAvgBytesPerSec, 4096) : 65536;   /* one second: more than any decoded frame */
     }
 
@@ -738,11 +751,21 @@ public:
         PROPVARIANT pv{};
         pv.vt = VT_I8; pv.hVal = start;
         static const GUID null_guid = {};
-        bool ok = mf->SetCurrentPosition(null_guid, pv) >= 0;
+        /* never read or seeked: already at the start (a source that cannot seek still plays from 0) */
+        bool ok = !start && !moved;
+        if (!ok) { moved = true; ok = mf->SetCurrentPosition(null_guid, pv) >= 0; }
         range_start = start;
-        range_end = dur ? start + dur : -1;
+        range_end = dur && dur <= INT64_MAX - start ? start + dur : -1;
         for (auto &s : streams) { s.eos = !ok; s.discont = true; s.next_ts = start; }
         return S_OK;
+    }
+    /* where playback is: the earliest next sample of the streams still playing */
+    LONGLONG position() const
+    {
+        LONGLONG p = -1;
+        for (auto &s : streams)
+            if (s.selection != WMT_OFF && !s.eos && s.type_hr >= 0 && (p < 0 || s.next_ts < p)) p = s.next_ts;
+        return p < 0 ? range_start : p;
     }
 
     /* ---- reading ---- */
@@ -763,6 +786,7 @@ public:
             }
             DWORD actual, fl = 0; LONGLONG ts = 0;
             IMFSample_ *smp = nullptr;
+            moved = true;
             HRESULT hr = mf->ReadSample(s->index, 0, &actual, &fl, &ts, &smp);
             if (hr < 0 || (fl & 2 /* ENDOFSTREAM */) || !smp) {
                 if (smp) smp->Release();
@@ -780,42 +804,50 @@ public:
             if (!s->compressed && ts + std::max<LONGLONG>(dur, 1) <= range_start) drop = true;   /* decoded from the key frame before the range */
             if (s->compressed && s->selection == WMT_CLEANPOINT_ONLY && !key) drop = true;
             if (drop) { smp->Release(); continue; }
-            out->smp = smp; out->s = s; out->ts = ts; out->dur = dur;
+            out->smp = smp; out->s = s; out->ts = ts; out->dur = dur; out->gen = s->gen;
             out->flags = s->compressed ? (key ? (DWORD)WM_SF_CLEANPOINT : 0u) : (DWORD)WM_SF_CLEANPOINT;
             if (s->discont) { out->flags |= WM_SF_DISCONTINUITY; s->discont = false; }
             return S_OK;
         }
     }
-    /* the sample as an INSSBuffer: RGB rows are flipped (bottom-up DIBs) and padded to DWORDs */
-    static HRESULT make_buffer(RawSample &r, Allocator *a, INSSBuffer_ **out)
+    static OutFmt out_fmt(const WmStream &s)
+    {
+        OutFmt f;
+        f.compressed = s.compressed; f.rgb = !s.compressed && s.rgb; f.topdown = s.topdown;
+        f.width = s.width; f.height = s.height; f.bits = s.bits; f.out_size = s.out_size;
+        f.out_num = s.out_num; f.number = s.number;
+        return f;
+    }
+    /* the sample as an INSSBuffer: RGB rows are flipped (bottom-up DIBs) and padded to DWORDs; uses only
+     * `f` (the stream may change while the application's allocator runs) */
+    static HRESULT make_buffer(RawSample &r, const OutFmt &f, Allocator *a, INSSBuffer_ **out)
     {
         *out = nullptr;
-        WmStream &s = *r.s;
         IMFMediaBuffer_ *mb = nullptr;
         if (r.smp->ConvertToContiguousBuffer(&mb) < 0 || !mb) return E_FAIL;
-        bool rgb = !s.compressed && s.rgb;
-        if (!rgb && !a) {   /* no copy */
+        if (!f.rgb && !a) {   /* no copy */
             Buffer *b = new Buffer(mb);
             mb->Release();
+            if (!b->ok()) { b->Release(); return E_OUTOFMEMORY; }
             *out = b;
             return S_OK;
         }
-        BYTE *src; DWORD max = 0, cur = 0;
-        mb->Lock(&src, &max, &cur);
-        DWORD size = rgb ? s.out_size : cur;
+        BYTE *src = nullptr; DWORD max = 0, cur = 0;
+        if (mb->Lock(&src, &max, &cur) < 0 || !src) { mb->Release(); return E_OUTOFMEMORY; }
+        DWORD size = f.rgb ? f.out_size : cur;
         INSSBuffer_ *b = nullptr;
         HRESULT hr;
-        if (a) hr = a->fn(a->ctx, s, s.compressed, size, &b);
+        if (a) hr = a->fn(a->ctx, f, r, size, &b);
         else { Buffer *own = new Buffer(size); hr = own->ok() ? S_OK : E_OUTOFMEMORY; b = own; }
         BYTE *dst = nullptr; DWORD cap = 0;
         if (hr >= 0 && (!b || b->GetBuffer(&dst) < 0 || !dst || b->GetMaxLength(&cap) < 0 || cap < size)) hr = E_INVALIDARG;
         if (hr >= 0) {
-            if (rgb) {
-                DWORD sstride = (DWORD)(s.width * s.bits / 8), dstride = rgb_stride(s.width, s.bits);
-                if ((uint64_t)sstride * (DWORD)s.height > cur) { memset(dst, 0, size); }
-                else for (int y = 0; y < s.height; y++) {
-                    BYTE *d = dst + (DWORD)(s.topdown ? y : s.height - 1 - y) * dstride;
-                    memcpy(d, src + (DWORD)y * sstride, sstride);
+            if (f.rgb) {
+                DWORD sstride = (DWORD)((uint64_t)f.width * (unsigned)f.bits / 8), dstride = rgb_stride(f.width, f.bits);
+                if ((uint64_t)sstride * (DWORD)f.height > cur || (uint64_t)dstride * (DWORD)f.height > size) { memset(dst, 0, size); }
+                else for (int y = 0; y < f.height; y++) {
+                    BYTE *d = dst + (size_t)(f.topdown ? y : f.height - 1 - y) * dstride;
+                    memcpy(d, src + (size_t)y * sstride, sstride);
                     if (dstride > sstride) memset(d + sstride, 0, dstride - sstride);
                 }
             } else memcpy(dst, src, size);
@@ -908,6 +940,7 @@ private:
             size_t nextra = cp->extradata ? (size_t)cp->extradata_size : 0;
             if (s.video) {
                 s.width = cp->width; s.height = cp->height;
+                if (s.width <= 0 || s.height <= 0 || s.width > MAX_DIM || s.height > MAX_DIM) { mf->SetStreamSelection(i, FALSE); continue; }
                 AVRational fr = st->avg_frame_rate.num ? st->avg_frame_rate : st->r_frame_rate;
                 s.frame_dur = fr.num && fr.den ? (LONGLONG)(1e7 * fr.den / fr.num) : 0;
                 DWORD fcc = cp->codec_tag;
@@ -921,7 +954,7 @@ private:
                 v.bmiHeader.biCompression = fcc ? fcc : sub.d1;
                 f.assign((BYTE *)&v, (BYTE *)(&v + 1));
                 m.majortype = MFMediaType_Video; m.subtype = sub; m.bTemporalCompression = 1; m.formattype = FORMAT_VideoInfo;
-                s.max_stream_size = (DWORD)std::max(s.width * s.height * 4, 65536);
+                s.max_stream_size = (DWORD)std::max<uint64_t>((uint64_t)s.width * (uint64_t)s.height * 4, 65536);
             } else {
                 s.channels = cp->ch_layout.nb_channels; s.rate = cp->sample_rate;
                 int bits;
@@ -934,8 +967,8 @@ private:
                 f.assign((BYTE *)&w, (BYTE *)(&w + 1));
                 m.majortype = MFMediaType_Audio; m.subtype = fourcc_guid(tag); m.bFixedSizeSamples = 1;
                 m.lSampleSize = (ULONG)cp->block_align; m.formattype = FORMAT_WaveFormatEx;
-                s.max_stream_size = (DWORD)std::max(cp->block_align * 16, 65536);
-                if (!s.channels || !s.rate) continue;
+                s.max_stream_size = (DWORD)std::clamp<int64_t>((int64_t)cp->block_align * 16, 65536, UINT32_MAX);
+                if (!s.channels || !s.rate) { mf->SetStreamSelection(i, FALSE); continue; }   /* not demuxed for nothing */
             }
             if (nextra) f.insert(f.end(), extra, extra + nextra);
             m.cbFormat = (ULONG)f.size(); m.pbFormat = f.data();
@@ -1336,6 +1369,7 @@ struct ReaderCommon {
         if (!s) return E_INVALIDARG;
         if (s->compressed == !!compressed) return S_OK;
         s->compressed = !!compressed;
+        s->gen++;
         c.apply(*s);
         return S_OK;
     }
@@ -1375,10 +1409,12 @@ class SyncReader final : public tt::Com<SyncReader, IWMSyncReader2_> {
     Profile profile_{ this, &core_ };
     HeaderInfo header_{ this, &core_ };
 
-    static HRESULT alloc(void *, WmStream &s, bool compressed, DWORD size, INSSBuffer_ **out)
+    static HRESULT alloc(void *ctx, const OutFmt &f, const RawSample &r, DWORD size, INSSBuffer_ **out)
     {
-        if (compressed) return s.alloc_stream->AllocateForStreamEx(s.number, size, out, 0, 0, 0, nullptr);
-        return s.alloc_output->AllocateForOutputEx(s.out_num, size, out, 0, 0, 0, nullptr);
+        IWMReaderAllocatorEx_ *a = (IWMReaderAllocatorEx_ *)ctx;
+        QWORD t = (QWORD)r.ts, d = (QWORD)std::max<LONGLONG>(r.dur, 0);
+        if (f.compressed) return a->AllocateForStreamEx(f.number, size, out, r.flags, t, d, nullptr);
+        return a->AllocateForOutputEx(f.out_num, size, out, r.flags, t, d, nullptr);
     }
     HRESULT open(const WCHAR *path, IStream_ *stm)
     {
@@ -1420,6 +1456,8 @@ public:
         /* frames count from 1 at the stream's first timestamp; times come from the frame rate */
         if (!s || !s->video || !frame || frames < 0) return E_INVALIDARG;
         if (!s->frame_dur) return NS_E_INVALID_REQUEST;
+        if (frame - 1 > (QWORD)((INT64_MAX - s->start_ts) / s->frame_dur)) return E_INVALIDARG;
+        if (frames > INT64_MAX / s->frame_dur) frames = 0;   /* to the end */
         LONGLONG t = s->start_ts + (LONGLONG)(frame - 1) * s->frame_dur;
         HRESULT hr = core_.seek(t, frames * s->frame_dur);
         if (hr >= 0 && start) *start = (QWORD)t;
@@ -1443,14 +1481,18 @@ public:
         RawSample r;
         HRESULT hr = core_.read(want, &r);
         if (hr < 0) return hr;
-        bool app = r.s->compressed ? r.s->alloc_stream != nullptr : r.s->alloc_output != nullptr;
-        Allocator a{ alloc, nullptr };
-        hr = WmCore::make_buffer(r, app ? &a : nullptr, sample);
+        /* the allocator runs on this thread with the (recursive) lock held: it may call the reader */
+        OutFmt f = WmCore::out_fmt(*r.s);
+        IWMReaderAllocatorEx_ *app = f.compressed ? r.s->alloc_stream : r.s->alloc_output;
+        if (app) app->AddRef();   /* it may unset itself */
+        Allocator a{ alloc, app };
+        hr = WmCore::make_buffer(r, f, app ? &a : nullptr, sample);
+        if (app) app->Release();
         r.smp->Release();
         if (hr < 0) return hr;
         *time = (QWORD)r.ts; *duration = (QWORD)std::max<LONGLONG>(r.dur, 0); *flags = r.flags;
-        if (output) *output = r.s->out_num;
-        if (stream_out) *stream_out = r.s->number;
+        if (output) *output = f.out_num;
+        if (stream_out) *stream_out = f.number;
         return S_OK;
     }
     HRESULT WINAPI SetStreamsSelected(WORD count, WORD *nums, int *sels) override { return ReaderCommon::set_selected(core_, count, nums, sels); }
@@ -1553,6 +1595,7 @@ struct AsyncState {
     IWMReaderCallbackAdvanced_ *cba = nullptr;
     void *ctx = nullptr;                     /* Open's, then the last Start's */
     bool thread = false;                     /* a delivery thread runs for this open */
+    bool closing = false;                    /* Close was called; the thread is ending */
     bool running = false, paused = false, eof = false;
     double clock_base = 0, paused_at = 0;    /* the real clock (seconds) at the start position */
     LONGLONG start_pos = 0;
@@ -1576,11 +1619,11 @@ struct AsyncState {
     void drop_pending() { if (pending.smp) pending.smp->Release(); pending = RawSample(); }
     void post(const Op &op) { tt::ScopedLock l(lock); ops.push_back(op); pthread_cond_broadcast(&cond); }
 
-    static HRESULT alloc(void *p, WmStream &s, bool compressed, DWORD size, INSSBuffer_ **out)
+    static HRESULT alloc(void *p, const OutFmt &f, const RawSample &, DWORD size, INSSBuffer_ **out)
     {
         AsyncState *st = (AsyncState *)p;
-        if (compressed) return st->cba->AllocateForStream(s.number, size, out, st->ctx);
-        return st->cba->AllocateForOutput(s.out_num, size, out, st->ctx);
+        if (f.compressed) return st->cba->AllocateForStream(f.number, size, out, st->ctx);
+        return st->cba->AllocateForOutput(f.out_num, size, out, st->ctx);
     }
     void status(int st, void *c)
     {
@@ -1593,12 +1636,18 @@ struct AsyncState {
         switch (op.type) {
         case OP_OPENED: status(WMT_OPENED, ctx); break;
         case OP_START: {
-            drop_pending();
+            /* WM_START_CURRENTPOSITION goes on where playback stopped: the clock starts at that position
+             * and the sample already read (pending) is kept */
+            bool here = op.pos == (LONGLONG)WM_START_CURRENTPOSITION;
+            if (!here) drop_pending();
             {
                 tt::ScopedLock c(core.lock);
-                if (op.pos != (LONGLONG)WM_START_CURRENTPOSITION) core.seek(op.pos, op.dur);
-                else core.range_end = op.dur ? core.range_start + op.dur : -1;
-                start_pos = op.pos != (LONGLONG)WM_START_CURRENTPOSITION ? op.pos : core.range_start;
+                if (!here) { core.seek(op.pos, op.dur); start_pos = op.pos; }
+                else {
+                    start_pos = pending.smp ? std::min(pending.ts, core.position()) : core.position();
+                    core.range_end = op.dur && op.dur <= INT64_MAX - start_pos ? start_pos + op.dur : -1;
+                    if (pending.smp && core.range_end >= 0 && pending.ts >= core.range_end) { pending.s->eos = true; drop_pending(); }
+                }
             }
             {
                 tt::ScopedLock l(lock);
@@ -1608,8 +1657,7 @@ struct AsyncState {
             status(WMT_STARTED, op.ctx);
             break;
         }
-        case OP_STOP:
-            drop_pending();
+        case OP_STOP:   /* the pending sample stays for Start(WM_START_CURRENTPOSITION) */
             { tt::ScopedLock l(lock); running = false; paused = false; }
             status(WMT_STOPPED, ctx);
             break;
@@ -1633,25 +1681,29 @@ struct AsyncState {
         }
         return true;
     }
-    /* delivers a due sample (lock not held) */
+    /* delivers a due sample (no lock held: the application's allocator and callbacks may call the reader
+     * from any thread, as on Windows) */
     void deliver(RawSample &r)
     {
-        WmStream &s = *r.s;
         INSSBuffer_ *b = nullptr;
-        bool compressed, app;
-        DWORD out; WORD num;
-        HRESULT hr;
+        OutFmt f;
+        bool app, stale;
         {
             tt::ScopedLock c(core.lock);
-            compressed = s.compressed; out = s.out_num; num = s.number;
-            app = cba && (compressed ? s.cb_alloc_stream : s.cb_alloc_output);
+            const WmStream &s = *r.s;
+            f = WmCore::out_fmt(s);
+            stale = r.gen != s.gen;   /* read before SetOutputProps/SetReceiveStreamSamples: dropped */
+            app = cba && (f.compressed ? s.cb_alloc_stream : s.cb_alloc_output);
+        }
+        HRESULT hr = E_FAIL;
+        if (!stale && (!f.compressed || cba)) {
             Allocator a{ alloc, this };
-            hr = (compressed && !cba) ? E_FAIL : WmCore::make_buffer(r, app ? &a : nullptr, &b);
+            hr = WmCore::make_buffer(r, f, app ? &a : nullptr, &b);
         }
         if (hr >= 0) {
             QWORD dur = (QWORD)std::max<LONGLONG>(r.dur, 0);
-            if (compressed) cba->OnStreamSample(num, (QWORD)r.ts, dur, r.flags, b, ctx);
-            else cb->OnSample(out, (QWORD)r.ts, dur, r.flags, b, ctx);
+            if (f.compressed) cba->OnStreamSample(f.number, (QWORD)r.ts, dur, r.flags, b, ctx);
+            else cb->OnSample(f.out_num, (QWORD)r.ts, dur, r.flags, b, ctx);
             b->Release();
         }
         r.smp->Release();
@@ -1719,15 +1771,18 @@ struct AsyncState {
             if (running && eof && user_clock && send_ontime()) continue;
             pthread_cond_wait(&cond, &lock);
         }
-        /* closed */
-        if (cba) cba->Release();
-        cb->Release();
+        /* closed: everything is released before Close returns (and before a new Open can start) */
+        IWMReaderCallback_ *c1 = cb;
+        IWMReaderCallbackAdvanced_ *c2 = cba;
         cba = nullptr; cb = nullptr;
-        thread = false;
+        pthread_mutex_unlock(&lock);
+        if (c2) c2->Release();
+        c1->Release();
+        { tt::ScopedLock c(core.lock); core.close(); }
+        pthread_mutex_lock(&lock);
+        thread = closing = false;
         pthread_cond_broadcast(&cond);
         pthread_mutex_unlock(&lock);
-        tt::ScopedLock c(core.lock);
-        core.close();
     }
     /* OnTime after DeliverTime once the samples up to its time are out (lock held; dropped around the call) */
     bool send_ontime()
@@ -1778,7 +1833,7 @@ class AsyncReader final : public tt::Com<AsyncReader, IWMReader_> {
         HRESULT WINAPI DeliverTime(QWORD t) override
         {
             tt::ScopedLock l(s_->lock);
-            if (!s_->user_clock || !s_->thread) return E_UNEXPECTED_;
+            if (!s_->user_clock || !s_->thread || s_->closing) return E_UNEXPECTED_;
             if ((LONGLONG)t < 0) t = (QWORD)INT64_MAX;
             Op op{ OP_DELIVER };
             op.pos = (LONGLONG)t;
@@ -1892,8 +1947,10 @@ public:
     {
         if ((!url && !stm) || !cb) return E_INVALIDARG;
         {
+            /* after a Close from a callback the thread is still ending: wait for it (not on that thread) */
             tt::ScopedLock l(st_->lock);
-            if (st_->thread) return E_UNEXPECTED_;
+            if (st_->thread && (!st_->closing || AsyncState::tl_state == st_)) return E_UNEXPECTED_;
+            while (st_->thread) pthread_cond_wait(&st_->cond, &st_->lock);
         }
         HRESULT hr;
         {
@@ -1934,8 +1991,10 @@ public:
     HRESULT start(QWORD t, QWORD dur, float rate, void *ctx)
     {
         if (!(rate > 0)) return E_INVALIDARG;
+        if ((LONGLONG)t < 0 && t != WM_START_CURRENTPOSITION) return E_INVALIDARG;
+        if ((LONGLONG)dur < 0) dur = 0;   /* past any end: to the end */
         tt::ScopedLock l(st_->lock);
-        if (!st_->thread) return NS_E_INVALID_REQUEST;
+        if (!st_->thread || st_->closing) return NS_E_INVALID_REQUEST;
         Op op{ OP_START };
         op.pos = (LONGLONG)t; op.dur = (LONGLONG)dur; op.rate = rate; op.ctx = ctx;
         st_->ops.push_back(op);
@@ -1947,11 +2006,14 @@ public:
     {
         tt::ScopedLock l(st_->lock);
         if (!st_->thread) return NS_E_INVALID_REQUEST;
-        st_->ops.push_back({ OP_CLOSE });
-        pthread_cond_broadcast(&st_->cond);
-        if (AsyncState::tl_state == st_) return S_OK;
-        while (st_->thread) pthread_cond_wait(&st_->cond, &st_->lock);
-        return S_OK;
+        bool again = st_->closing;
+        if (!again) {
+            st_->closing = true;
+            st_->ops.push_back({ OP_CLOSE });
+            pthread_cond_broadcast(&st_->cond);
+        }
+        if (AsyncState::tl_state != st_) while (st_->thread) pthread_cond_wait(&st_->cond, &st_->lock);
+        return again ? NS_E_INVALID_REQUEST : S_OK;
     }
     ~AsyncReader()
     {
@@ -1976,7 +2038,7 @@ public:
     HRESULT post(OpType t)
     {
         tt::ScopedLock l(st_->lock);
-        if (!st_->thread) return E_UNEXPECTED_;
+        if (!st_->thread || st_->closing) return E_UNEXPECTED_;
         st_->ops.push_back({ t });
         pthread_cond_broadcast(&st_->cond);
         return S_OK;
