@@ -104,6 +104,8 @@ tests/fake_sni.py       ^trayicon
 src/eventlog.cpp        ^eventlog
 src/session.cpp         ^(wtsapi|gameinput_os)
 tests/fake_logind.py    ^wtsapi
+src/oleaut32*.cpp        ^(oleaut32|typelib|comlocal|marshal|comrt|builtinprog)
+src/portal.cpp          ^(filedlg|shelldefaults)
 src/proclist.cpp        ^(process|shared|xwindow|steambridge|anticheat|comlocal|services)
 src/share.cpp           ^(files|ntdll|shared|process|dllpath)
 src/steam.cpp           ^(steam|anticheat)

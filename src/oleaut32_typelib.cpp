@@ -1,0 +1,2112 @@
+/*
+ * Type libraries (oleaut32): LoadTypeLib(Ex), LoadRegTypeLib, QueryPathOfRegTypeLib, RegisterTypeLib(ForUser),
+ * UnRegisterTypeLib(ForUser); ITypeLib2 / ITypeInfo2 / ITypeComp over MSFT type libraries (.tlb files and the
+ * TYPELIB resources of PE files); ITypeInfo::Invoke through DispCallFunc; DispInvoke, DispGetIDsOfNames,
+ * DispGetParam and CreateStdDispatch.
+ *
+ * Type libraries arrive inside untrusted installers: the reader checks every offset, length and count against
+ * the file and the segment it belongs to when the library is loaded, and every hreftype when it is used. Type
+ * descriptions are bounded in depth (a cycle is a broken file). A library that fails a check is not loaded
+ * (TYPE_E_CANTLOADLIBRARY). SLTG libraries (16-bit era tools) are not read.
+ *
+ * A dual interface is one MSFT entry (TKIND_DISPATCH with TYPEFLAG_FDUAL holding the interface's functions). As
+ * on Windows the library shows its dispatch view (the inherited IUnknown/IDispatch functions first, every one
+ * FUNC_DISPATCH, cbSizeVft of IDispatch) and GetRefTypeOfImplType(-1) leads to the interface view
+ * (TKIND_INTERFACE, its own functions with their vtable offsets).
+ *
+ * Out-of-process COM's type library marshaller (orpc_types.cpp) reads the registration RegisterTypeLib writes:
+ * Interface\{iid}\ProxyStubClsid32 = PSOAInterface / PSDispatch and Interface\{iid}\TypeLib.
+ */
+#include "titania.h"
+#include "oleauto.h"
+#include <pthread.h>
+#include <deque>
+#include <string>
+#include <vector>
+
+/* ------------------------------------------------------------------ the oaidl.h types (layouts as the SDK) */
+typedef LONG MEMBERID;
+typedef DWORD HREFTYPE;
+struct ARRAYDESC;
+struct TYPEDESC { union { TYPEDESC *lptdesc; ARRAYDESC *lpadesc; HREFTYPE hreftype; }; VARTYPE vt; };
+struct ARRAYDESC { TYPEDESC tdescElem; USHORT cDims; SAFEARRAYBOUND rgbounds[1]; };
+struct IDLDESC { ULONG_PTR dwReserved; USHORT wIDLFlags; };
+struct PARAMDESCEX { ULONG cBytes; VARIANT varDefaultValue; };
+struct PARAMDESC { PARAMDESCEX *pparamdescex; USHORT wParamFlags; };
+struct ELEMDESC { TYPEDESC tdesc; union { IDLDESC idldesc; PARAMDESC paramdesc; }; };
+struct TYPEATTR {
+    GUID guid; LCID lcid; DWORD dwReserved; MEMBERID memidConstructor, memidDestructor; WCHAR *lpstrSchema;
+    ULONG cbSizeInstance; int typekind; WORD cFuncs, cVars, cImplTypes, cbSizeVft, cbAlignment, wTypeFlags;
+    WORD wMajorVerNum, wMinorVerNum; TYPEDESC tdescAlias; IDLDESC idldescType;
+};
+struct FUNCDESC {
+    MEMBERID memid; SCODE *lprgscode; ELEMDESC *lprgelemdescParam; int funckind, invkind, callconv;
+    SHORT cParams, cParamsOpt, oVft, cScodes; ELEMDESC elemdescFunc; WORD wFuncFlags;
+};
+struct VARDESC { MEMBERID memid; WCHAR *lpstrSchema; union { ULONG oInst; VARIANT *lpvarValue; }; ELEMDESC elemdescVar; WORD wVarFlags; int varkind; };
+struct TLIBATTR { GUID guid; LCID lcid; int syskind; WORD wMajorVerNum, wMinorVerNum, wLibFlags; };
+struct CUSTDATAITEM { GUID guid; VARIANT varValue; };
+struct CUSTDATA { DWORD cCustData; CUSTDATAITEM *prgCustData; };
+static_assert(sizeof(TYPEDESC) == (TT_64 ? 16 : 8) && sizeof(ELEMDESC) == (TT_64 ? 32 : 16), "oaidl layouts");
+static_assert(sizeof(TYPEATTR) == (TT_64 ? 96 : 76) && sizeof(FUNCDESC) == (TT_64 ? 88 : 52), "oaidl layouts");
+static_assert(sizeof(VARDESC) == (TT_64 ? 64 : 36) && sizeof(PARAMDESCEX) == (TT_64 ? 32 : 24), "oaidl layouts");
+
+struct ITypeLib;
+struct ITypeComp;
+union BINDPTR { FUNCDESC *lpfuncdesc; VARDESC *lpvardesc; ITypeComp *lptcomp; };
+/* global (external linkage): Titania calls these on objects of other implementations too (CreateStdDispatch,
+ * RegisterTypeLib, DispInvoke get them from programs) */
+struct ITypeInfo : tt::IUnknown {
+    virtual HRESULT WINAPI GetTypeAttr(TYPEATTR **) = 0;
+    virtual HRESULT WINAPI GetTypeComp(ITypeComp **) = 0;
+    virtual HRESULT WINAPI GetFuncDesc(UINT, FUNCDESC **) = 0;
+    virtual HRESULT WINAPI GetVarDesc(UINT, VARDESC **) = 0;
+    virtual HRESULT WINAPI GetNames(MEMBERID, BSTR *, UINT, UINT *) = 0;
+    virtual HRESULT WINAPI GetRefTypeOfImplType(UINT, HREFTYPE *) = 0;
+    virtual HRESULT WINAPI GetImplTypeFlags(UINT, INT *) = 0;
+    virtual HRESULT WINAPI GetIDsOfNames(WCHAR **, UINT, MEMBERID *) = 0;
+    virtual HRESULT WINAPI Invoke(void *, MEMBERID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) = 0;
+    virtual HRESULT WINAPI GetDocumentation(MEMBERID, BSTR *, BSTR *, DWORD *, BSTR *) = 0;
+    virtual HRESULT WINAPI GetDllEntry(MEMBERID, int, BSTR *, BSTR *, WORD *) = 0;
+    virtual HRESULT WINAPI GetRefTypeInfo(HREFTYPE, ITypeInfo **) = 0;
+    virtual HRESULT WINAPI AddressOfMember(MEMBERID, int, void **) = 0;
+    virtual HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **) = 0;
+    virtual HRESULT WINAPI GetMops(MEMBERID, BSTR *) = 0;
+    virtual HRESULT WINAPI GetContainingTypeLib(ITypeLib **, UINT *) = 0;
+    virtual void WINAPI ReleaseTypeAttr(TYPEATTR *) = 0;
+    virtual void WINAPI ReleaseFuncDesc(FUNCDESC *) = 0;
+    virtual void WINAPI ReleaseVarDesc(VARDESC *) = 0;
+};
+struct ITypeInfo2 : ITypeInfo {
+    virtual HRESULT WINAPI GetTypeKind(int *) = 0;
+    virtual HRESULT WINAPI GetTypeFlags(ULONG *) = 0;
+    virtual HRESULT WINAPI GetFuncIndexOfMemId(MEMBERID, int, UINT *) = 0;
+    virtual HRESULT WINAPI GetVarIndexOfMemId(MEMBERID, UINT *) = 0;
+    virtual HRESULT WINAPI GetCustData(const GUID &, VARIANT *) = 0;
+    virtual HRESULT WINAPI GetFuncCustData(UINT, const GUID &, VARIANT *) = 0;
+    virtual HRESULT WINAPI GetParamCustData(UINT, UINT, const GUID &, VARIANT *) = 0;
+    virtual HRESULT WINAPI GetVarCustData(UINT, const GUID &, VARIANT *) = 0;
+    virtual HRESULT WINAPI GetImplTypeCustData(UINT, const GUID &, VARIANT *) = 0;
+    virtual HRESULT WINAPI GetDocumentation2(MEMBERID, LCID, BSTR *, DWORD *, BSTR *) = 0;
+    virtual HRESULT WINAPI GetAllCustData(CUSTDATA *) = 0;
+    virtual HRESULT WINAPI GetAllFuncCustData(UINT, CUSTDATA *) = 0;
+    virtual HRESULT WINAPI GetAllParamCustData(UINT, UINT, CUSTDATA *) = 0;
+    virtual HRESULT WINAPI GetAllVarCustData(UINT, CUSTDATA *) = 0;
+    virtual HRESULT WINAPI GetAllImplTypeCustData(UINT, CUSTDATA *) = 0;
+};
+struct ITypeLib : tt::IUnknown {
+    virtual UINT WINAPI GetTypeInfoCount() = 0;
+    virtual HRESULT WINAPI GetTypeInfo(UINT, ITypeInfo **) = 0;
+    virtual HRESULT WINAPI GetTypeInfoType(UINT, int *) = 0;
+    virtual HRESULT WINAPI GetTypeInfoOfGuid(const GUID &, ITypeInfo **) = 0;
+    virtual HRESULT WINAPI GetLibAttr(TLIBATTR **) = 0;
+    virtual HRESULT WINAPI GetTypeComp(ITypeComp **) = 0;
+    virtual HRESULT WINAPI GetDocumentation(INT, BSTR *, BSTR *, DWORD *, BSTR *) = 0;
+    virtual HRESULT WINAPI IsName(WCHAR *, ULONG, BOOL *) = 0;
+    virtual HRESULT WINAPI FindName(WCHAR *, ULONG, ITypeInfo **, MEMBERID *, USHORT *) = 0;
+    virtual void WINAPI ReleaseTLibAttr(TLIBATTR *) = 0;
+};
+struct ITypeLib2 : ITypeLib {
+    virtual HRESULT WINAPI GetCustData(const GUID &, VARIANT *) = 0;
+    virtual HRESULT WINAPI GetLibStatistics(ULONG *, ULONG *) = 0;
+    virtual HRESULT WINAPI GetDocumentation2(INT, LCID, BSTR *, DWORD *, BSTR *) = 0;
+    virtual HRESULT WINAPI GetAllCustData(CUSTDATA *) = 0;
+};
+struct ITypeComp : tt::IUnknown {
+    virtual HRESULT WINAPI Bind(WCHAR *, ULONG, WORD, ITypeInfo **, int *, BINDPTR *) = 0;
+    virtual HRESULT WINAPI BindType(WCHAR *, ULONG, ITypeInfo **, ITypeComp **) = 0;
+};
+struct IErrorInfo : tt::IUnknown {
+    virtual HRESULT WINAPI GetGUID(GUID *) = 0;
+    virtual HRESULT WINAPI GetSource(BSTR *) = 0;
+    virtual HRESULT WINAPI GetDescription(BSTR *) = 0;
+    virtual HRESULT WINAPI GetHelpFile(BSTR *) = 0;
+    virtual HRESULT WINAPI GetHelpContext(DWORD *) = 0;
+};
+
+namespace {
+template <class F> F fn(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+
+enum { TKIND_ENUM, TKIND_RECORD, TKIND_MODULE, TKIND_INTERFACE, TKIND_DISPATCH, TKIND_COCLASS, TKIND_ALIAS, TKIND_UNION };
+enum { FUNC_VIRTUAL, FUNC_PUREVIRTUAL, FUNC_NONVIRTUAL, FUNC_STATIC, FUNC_DISPATCH };
+enum { INVOKE_FUNC = 1, INVOKE_PROPERTYGET = 2, INVOKE_PROPERTYPUT = 4, INVOKE_PROPERTYPUTREF = 8 };
+enum { VAR_PERINSTANCE, VAR_STATIC, VAR_CONST, VAR_DISPATCH };
+enum { SYS_WIN16, SYS_WIN32, SYS_MAC, SYS_WIN64 };
+enum { DESCKIND_NONE, DESCKIND_FUNCDESC, DESCKIND_VARDESC, DESCKIND_TYPECOMP };
+enum { PARAMFLAG_FIN = 1, PARAMFLAG_FOUT = 2, PARAMFLAG_FLCID = 4, PARAMFLAG_FRETVAL = 8, PARAMFLAG_FOPT = 0x10, PARAMFLAG_FHASDEFAULT = 0x20 };
+enum { TYPEFLAG_FDUAL = 0x40, TYPEFLAG_FOLEAUTOMATION = 0x100, TYPEFLAG_FDISPATCHABLE = 0x1000, TYPEFLAG_FRESTRICTED = 0x200 };
+enum { CC_CDECL = 1, CC_STDCALL = 4 };
+constexpr MEMBERID MEMBERID_NIL = -1, DISPID_PROPERTYPUT = -3;
+constexpr HRESULT TYPE_E_ELEMENTNOTFOUND = (HRESULT)0x8002802B, TYPE_E_REGISTRYACCESS = (HRESULT)0x8002801C,
+    TYPE_E_BADMODULEKIND = (HRESULT)0x800288BD, TYPE_E_WRONGTYPEKIND = (HRESULT)0x8002802A, TYPE_E_TYPEMISMATCH = (HRESULT)0x80028CA0,
+    DISP_E_BADPARAMCOUNT = (HRESULT)0x8002000E, DISP_E_PARAMNOTOPTIONAL = (HRESULT)0x8002000F, DISP_E_PARAMNOTFOUND = (HRESULT)0x80020004,
+    DISP_E_EXCEPTION = (HRESULT)0x80020009, DISP_E_UNKNOWNINTERFACE = (HRESULT)0x80020001, TYPE_E_DLLFUNCTIONNOTFOUND = (HRESULT)0x8002802F;
+constexpr DWORD REGKIND_DEFAULT = 0, REGKIND_REGISTER = 1, REGKIND_NONE = 2;
+constexpr int MAX_DEPTH = 16;   /* aliases, pointers, imports */
+constexpr USHORT MAX_DIMS = 64;  /* of a C array */
+TT_GUID(IID_ITypeInfo, 0x00020401, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
+TT_GUID(IID_ITypeInfo2, 0x00020412, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
+TT_GUID(IID_ITypeLib, 0x00020402, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
+TT_GUID(IID_ITypeLib2, 0x00020411, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
+TT_GUID(IID_ITypeComp, 0x00020403, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
+TT_GUID(IID_IDispatch_, 0x00020400, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
+TT_GUID(CLSID_PSDispatch, 0x00020420, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
+TT_GUID(CLSID_PSOAInterface, 0x00020424, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
+/* answers with the Titania object behind an ITypeInfo (AddRef'd), so a library can follow its own types */
+TT_GUID(IID_TitaniaTypeInfo, 0x7d1e0b50, 0x6a43, 0x4b0e, 0x9a, 0x1f, 0x3c, 0x52, 0x8e, 0x61, 0x0d, 0x11);
+
+BSTR bstr(const WCHAR *s) { return s ? tt_SysAllocString(s) : nullptr; }
+bool wieq(const WCHAR *a, const WCHAR *b)
+{
+    for (;; a++, b++) {
+        WCHAR x = *a >= 'a' && *a <= 'z' ? *a - 32 : *a, y = *b >= 'a' && *b <= 'z' ? *b - 32 : *b;
+        if (x != y) return false;
+        if (!x) return true;
+    }
+}
+void *xalloc(size_t n) { return tt_heap_alloc(n ? n : 1, true); }
+
+/* ================================================================== the parsed library */
+struct Param { TYPEDESC td; USHORT flags; const WCHAR *name; VARIANT def; int32_t cust; };
+struct Func {
+    MEMBERID memid; int funckind, invkind, callconv; SHORT oVft; WORD flags; TYPEDESC ret;
+    std::vector<Param> params; SHORT nopt; const WCHAR *name, *doc, *entry; DWORD helpctx, helpstrctx; int32_t cust; int32_t entry_ord;
+};
+struct Var { MEMBERID memid; int varkind; TYPEDESC td; WORD flags; ULONG oInst; VARIANT value; const WCHAR *name, *doc; DWORD helpctx, helpstrctx; int32_t cust; };
+struct Impl { HREFTYPE href; INT flags; int32_t cust; };
+struct Type {
+    int kind = 0, index = 0; GUID guid{}; WORD flags = 0, major = 0, minor = 0, vft = 0, align = 0; ULONG size = 0;
+    TYPEDESC alias{}; const WCHAR *name = nullptr, *doc = nullptr; DWORD helpctx = 0, helpstrctx = 0; int32_t cust = -1;
+    std::vector<Func> funcs; std::vector<Var> vars; std::vector<Impl> impls;
+};
+struct Lib {
+    GUID guid{}; LCID lcid = 0; int syskind = 0; WORD major = 0, minor = 0, flags = 0;
+    const WCHAR *name = nullptr, *doc = nullptr, *helpfile = nullptr, *helpdll = nullptr; DWORD helpctx = 0, helpstrctx = 0;
+    int32_t cust = -1, dispatch_href = -1; ULONG nnames = 0, nchars = 0;
+    std::vector<Type> types;
+    std::deque<TYPEDESC> tds;                  /* type descriptions (stable addresses) */
+    std::deque<std::vector<uint8_t>> blobs;    /* ARRAYDESCs */
+    std::deque<std::basic_string<WCHAR>> strs;
+    std::vector<uint8_t> d;                    /* the file: import tables, custom data */
+    int32_t seg_off[15]{}, seg_len[15]{};
+};
+
+/* ------------------------------------------------------------------ MSFT reader */
+enum { S_TYPEINFO, S_IMPINFO, S_IMPFILES, S_REFTAB, S_GUIDHASH, S_GUID, S_NAMEHASH, S_NAME, S_STRING, S_TYPEDESC,
+       S_ARRAYDESC, S_CUSTDATA, S_CDGUIDS };
+struct Reader {
+    Lib &L;
+    bool bad = false;
+    /* parsed type descriptions by offset / 8 (review 110-2 F7: one lookup each, not a scan): the copy, how many
+     * levels it has below it (counted against MAX_DEPTH wherever it is reused), 0 unseen / 1 being read / 2 read */
+    struct Memo { TYPEDESC *td; uint8_t state, height; };
+    std::vector<Memo> memo;
+    explicit Reader(Lib &l) : L(l) {}
+    size_t n() const { return L.d.size(); }
+    bool in(int64_t off, int64_t len) const { return off >= 0 && len >= 0 && (uint64_t)off <= n() && (uint64_t)len <= n() - (uint64_t)off; }
+    int32_t i32(size_t off) const { int32_t v = 0; if (in((int64_t)off, 4)) memcpy(&v, &L.d[off], 4); return v; }
+    uint16_t u16(size_t off) const { uint16_t v = 0; if (in((int64_t)off, 2)) memcpy(&v, &L.d[off], 2); return v; }
+    /* off..off+len inside segment s */
+    bool seg(int s, int64_t off, int64_t len) const
+    {
+        return L.seg_off[s] >= 0 && off >= 0 && len >= 0 && off <= L.seg_len[s] && len <= L.seg_len[s] - off;
+    }
+    const WCHAR *keep(const char *a, size_t len)
+    {
+        L.strs.push_back(widen(a, len));
+        return L.strs.back().c_str();
+    }
+    /* the library's ANSI text as UTF-16 */
+    static std::basic_string<WCHAR> widen(const char *a, size_t len)
+    {
+        std::basic_string<WCHAR> w;
+        typedef int (WINAPI *mb_t)(UINT, DWORD, const char *, int, WCHAR *, int);
+        mb_t mb = fn<mb_t>("kernel32", "MultiByteToWideChar");
+        if (len && mb) {
+            w.resize(len);
+            int k = mb(0 /* CP_ACP */, 0, a, (int)len, &w[0], (int)len);
+            w.resize(k > 0 ? (size_t)k : 0);
+        }
+        return w;
+    }
+    const WCHAR *name(int32_t off)
+    {
+        if (off == -1) return nullptr;
+        if (!seg(S_NAME, off, 12)) { bad = true; return nullptr; }
+        size_t at = (size_t)L.seg_off[S_NAME] + (size_t)off;
+        size_t len = L.d[at + 8];
+        if (!seg(S_NAME, (int64_t)off + 12, (int64_t)len)) { bad = true; return nullptr; }
+        return keep((const char *)&L.d[at + 12], len);
+    }
+    const WCHAR *string(int32_t off)
+    {
+        if (off == -1) return nullptr;
+        if (!seg(S_STRING, off, 2)) { bad = true; return nullptr; }
+        size_t at = (size_t)L.seg_off[S_STRING] + (size_t)off, len = u16(at);
+        if (!seg(S_STRING, (int64_t)off + 2, (int64_t)len)) { bad = true; return nullptr; }
+        return keep((const char *)&L.d[at + 2], len);
+    }
+    bool guid(int32_t off, GUID *g) const
+    {
+        if (!seg(S_GUID, off, 16)) return false;
+        memcpy(g, &L.d[(size_t)L.seg_off[S_GUID] + (size_t)off], 16);
+        return true;
+    }
+    TYPEDESC *keep_td(const TYPEDESC &t) { L.tds.push_back(t); return &L.tds.back(); }
+    /* a type description: negative = a base type inline, else an offset into the type description table */
+    bool td(int32_t v, TYPEDESC &out, int depth, int *height = nullptr)
+    {
+        memset(&out, 0, sizeof out);
+        if (height) *height = 0;
+        if (v < 0) {
+            out.vt = (VARTYPE)(v & VT_TYPEMASK);
+            if (out.vt == VT_PTR || out.vt == VT_SAFEARRAY || out.vt == VT_CARRAY || out.vt == VT_USERDEFINED) return false;
+            return true;
+        }
+        if (depth > MAX_DEPTH || v % 8 || !seg(S_TYPEDESC, v, 8)) return false;
+        if (memo.empty()) memo.resize((size_t)L.seg_len[S_TYPEDESC] / 8 + 1, Memo{ nullptr, 0, 0 });
+        size_t mi = (size_t)v / 8, at = (size_t)L.seg_off[S_TYPEDESC] + (size_t)v;
+        if (memo[mi].state == 1) return false;   /* a cycle: broken */
+        if (memo[mi].state == 2) {
+            if (depth + memo[mi].height > MAX_DEPTH) return false;   /* too deep where it is used again */
+            out = *memo[mi].td;
+            if (height) *height = memo[mi].height;
+            return true;
+        }
+        memo[mi].state = 1;
+        int below = 0;
+        out.vt = (VARTYPE)(u16(at) & VT_TYPEMASK);
+        int32_t ref = i32(at + 4);
+        bool ok = true;
+        switch (out.vt) {
+        case VT_PTR: case VT_SAFEARRAY: {
+            TYPEDESC inner;
+            ok = td(ref < 0 ? (int32_t)(0x80000000u | (uint32_t)(ref & 0xFFFF)) : ref, inner, depth + 1, &below);
+            if (ok) out.lptdesc = keep_td(inner);
+            break;
+        }
+        case VT_CARRAY: {
+            if (!seg(S_ARRAYDESC, ref, 8)) { ok = false; break; }
+            size_t a = (size_t)L.seg_off[S_ARRAYDESC] + (size_t)ref;
+            USHORT dims = u16(a + 4);
+            /* at most 64 dimensions (review 110-2 F1: 65535 of them, nested, made descriptions of megabytes) */
+            if (!dims || dims > MAX_DIMS || !seg(S_ARRAYDESC, (int64_t)ref + 8, (int64_t)dims * 8)) { ok = false; break; }
+            TYPEDESC el;
+            if (!(ok = td(i32(a), el, depth + 1, &below))) break;
+            std::vector<uint8_t> b(sizeof(ARRAYDESC) + (size_t)dims * sizeof(SAFEARRAYBOUND));
+            ARRAYDESC *ad = (ARRAYDESC *)b.data();
+            ad->tdescElem = el; ad->cDims = dims;
+            for (USHORT k = 0; k < dims; k++) { ad->rgbounds[k].cElements = (ULONG)i32(a + 8 + k * 8u); ad->rgbounds[k].lLbound = i32(a + 12 + k * 8u); }
+            L.blobs.push_back(std::move(b));
+            out.lpadesc = (ARRAYDESC *)L.blobs.back().data();
+            break;
+        }
+        case VT_USERDEFINED: out.hreftype = (HREFTYPE)ref; break;
+        }
+        if (!ok) return false;
+        if (out.vt == VT_PTR || out.vt == VT_SAFEARRAY || out.vt == VT_CARRAY) below++;
+        memo[mi].td = keep_td(out);
+        memo[mi].height = (uint8_t)below;
+        memo[mi].state = 2;
+        if (height) *height = below;
+        return true;
+    }
+    /* a constant: negative = vt and a 26-bit value inline, else vt and data in the custom data segment */
+    bool value(int32_t v, VARIANT *out)
+    {
+        tt_VariantInit(out);
+        if (v < 0) {   /* inline: integer types only (review 110-2 F2: a pointer type made the payload a pointer) */
+            VARTYPE vt = (VARTYPE)(((uint32_t)v & 0x7C000000u) >> 26);
+            int32_t x = v & 0x3FFFFFF;
+            switch (vt) {
+            case VT_I1: case VT_UI1: case VT_I2: case VT_UI2: case VT_I4: case VT_UI4: case VT_INT: case VT_UINT: case VT_BOOL:
+            case VT_ERROR: case VT_HRESULT: break;
+            case VT_EMPTY: case VT_NULL: if (x) return false; break;
+            case VT_VARIANT: vt = VT_I4; break;   /* widl: an integer default of a VARIANT parameter */
+            default: return false;
+            }
+            out->vt = vt; out->lVal = x;
+            return true;
+        }
+        if (!seg(S_CUSTDATA, v, 2)) return false;
+        size_t at = (size_t)L.seg_off[S_CUSTDATA] + (size_t)v;
+        VARTYPE vt = u16(at);
+        int64_t sz;
+        switch (vt) {
+        case VT_I1: case VT_UI1: sz = 1; break;
+        case VT_I2: case VT_UI2: case VT_BOOL: sz = 2; break;
+        case VT_I4: case VT_UI4: case VT_INT: case VT_UINT: case VT_R4: case VT_ERROR: case VT_HRESULT: sz = 4; break;
+        case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE: sz = 8; break;
+        case VT_EMPTY: case VT_NULL: sz = 0; break;
+        case VT_BSTR: case VT_LPSTR: case VT_LPWSTR: {
+            if (!seg(S_CUSTDATA, (int64_t)v + 2, 4)) return false;
+            int32_t len = i32(at + 2);
+            out->vt = VT_BSTR;
+            if (len < 0) return true;   /* a NULL string */
+            if (!seg(S_CUSTDATA, (int64_t)v + 6, len)) return false;
+            /* converted here, not kept: value() also runs on a shared library from any thread (review 110-2 F8) */
+            std::basic_string<WCHAR> w = widen((const char *)&L.d[at + 6], (size_t)len);
+            out->bstrVal = tt_SysAllocStringLen(w.c_str(), (UINT)tt_wcslen(w.c_str()));
+            return true;
+        }
+        default: return false;
+        }
+        if (!seg(S_CUSTDATA, (int64_t)v + 2, sz)) return false;
+        out->vt = vt;
+        if (sz) memcpy(&out->llVal, &L.d[at + 2], (size_t)sz);
+        return true;
+    }
+    bool type(int idx, Type &t);
+    bool parse();
+};
+
+bool Reader::type(int idx, Type &t)
+{
+    size_t ti = (size_t)L.seg_off[S_TYPEINFO] + (size_t)idx * 0x64;
+    int32_t k = i32(ti);
+    t.index = idx;
+    t.kind = k & 0xF;
+    t.align = (WORD)((k >> 11) & 0x1F);
+    if (t.kind > TKIND_UNION) return false;
+    int32_t pg = i32(ti + 0x2C);
+    if (pg != -1 && !guid(pg, &t.guid)) return false;
+    t.flags = (WORD)i32(ti + 0x30);
+    t.name = name(i32(ti + 0x34));
+    int32_t ver = i32(ti + 0x38);
+    t.major = (WORD)ver; t.minor = (WORD)((uint32_t)ver >> 16);
+    t.doc = string(i32(ti + 0x3C));
+    t.helpstrctx = (DWORD)i32(ti + 0x40);
+    t.helpctx = (DWORD)i32(ti + 0x44);
+    t.cust = i32(ti + 0x48);
+    WORD nimpl = u16(ti + 0x4C);
+    t.vft = u16(ti + 0x4E);
+    t.size = (ULONG)i32(ti + 0x50);
+    int32_t dt1 = i32(ti + 0x54);
+    if (bad || !t.name) return false;
+    if (t.kind == TKIND_ALIAS && !td(dt1, t.alias, 0)) return false;
+    if (t.kind == TKIND_COCLASS) {   /* implemented interfaces: a chain of reference records */
+        int32_t r = dt1;
+        for (int i = 0; i < nimpl && r != -1; i++) {
+            if (r % 4 || !seg(S_REFTAB, r, 16)) return false;
+            size_t at = (size_t)L.seg_off[S_REFTAB] + (size_t)r;
+            t.impls.push_back(Impl{ (HREFTYPE)i32(at), i32(at + 4), i32(at + 8) });
+            r = i32(at + 12);
+        }
+    } else if ((t.kind == TKIND_INTERFACE || t.kind == TKIND_DISPATCH) && dt1 != -1) t.impls.push_back(Impl{ (HREFTYPE)dt1, 0, -1 });
+    int32_t cel = i32(ti + 0x18), nf = cel & 0xFFFF, nv = (int32_t)((uint32_t)cel >> 16);
+    if (!nf && !nv) return true;
+    int32_t mo = i32(ti + 4);
+    if (!in(mo, 4)) return false;
+    int32_t infolen = i32((size_t)mo);
+    int64_t rec = (int64_t)mo + 4, tot = nf + nv;
+    if (infolen < 0 || !in(rec, infolen) || !in(rec + infolen, tot * 12)) return false;
+    size_t tail = (size_t)(rec + infolen);
+    for (int64_t i = 0; i < tot; i++) {
+        int32_t off = i32(tail + 8 * (size_t)tot + 4 * (size_t)i);
+        if (off < 0 || off + 4 > infolen) return false;
+        size_t r = (size_t)rec + (size_t)off;
+        int32_t len = i32(r) & 0xFFFF;
+        if (len > infolen - off) return false;
+        MEMBERID memid = i32(tail + 4 * (size_t)i);
+        const WCHAR *nm = name(i32(tail + 4 * (size_t)tot + 4 * (size_t)i));
+        if (bad) return false;
+        if (i < nf) {
+            if (len < 24) return false;
+            Func f{};
+            f.memid = memid; f.name = nm;
+            int32_t fk = i32(r + 16);
+            f.funckind = fk & 7; f.invkind = (fk >> 3) & 0xF; f.callconv = (fk >> 8) & 0xF;
+            f.flags = (WORD)i32(r + 8);
+            f.oVft = (SHORT)u16(r + 12);
+            int nargs = u16(r + 20);
+            f.nopt = (SHORT)u16(r + 22);
+            bool defaults = fk & 0x1000;
+            int64_t fixed = 24 + (int64_t)nargs * 12 + (defaults ? (int64_t)nargs * 4 : 0);
+            if (fixed > len || f.nopt > nargs || f.funckind > FUNC_DISPATCH ||
+                !(f.invkind == 1 || f.invkind == 2 || f.invkind == 4 || f.invkind == 8)) return false;
+            if (!td(i32(r + 4), f.ret, 0)) return false;
+            int nopt = (int)((len - fixed) / 4);   /* the optional fields present */
+            f.helpctx = nopt > 0 ? (DWORD)i32(r + 24) : 0;
+            f.doc = nopt > 1 ? string(i32(r + 28)) : nullptr;
+            f.entry_ord = -1; f.entry = nullptr;
+            if (nopt > 2) {   /* a module's entry: a string offset, or an ordinal (fk 0x2000) */
+                int32_t e = i32(r + 32);
+                if (fk & 0x2000) f.entry_ord = e & 0xFFFF; else if (e != -1 && e != 0) f.entry = string(e);
+            }
+            f.helpstrctx = nopt > 5 ? (DWORD)i32(r + 44) : 0;
+            f.cust = nopt > 6 ? i32(r + 48) : -1;
+            size_t pi = r + (size_t)len - (size_t)nargs * 12, di = pi - (size_t)nargs * 4;
+            for (int a = 0; a < nargs; a++) {
+                Param p{};
+                if (!td(i32(pi + a * 12u), p.td, 0)) return false;
+                p.name = name(i32(pi + a * 12u + 4));
+                p.flags = (USHORT)i32(pi + a * 12u + 8);
+                p.cust = nopt > 6 + a ? i32(r + 52 + 4u * a) : -1;
+                tt_VariantInit(&p.def);
+                if (defaults && (p.flags & PARAMFLAG_FHASDEFAULT)) {
+                    int32_t dv = i32(di + a * 4u);
+                    if (dv != -1 && !value(dv, &p.def)) return false;
+                }
+                f.params.push_back(p);
+            }
+            if (bad) return false;
+            t.funcs.push_back(std::move(f));
+        } else {
+            if (len < 20) return false;
+            Var v{};
+            v.memid = memid; v.name = nm;
+            v.flags = (WORD)i32(r + 8);
+            v.varkind = u16(r + 12);
+            if (v.varkind > VAR_DISPATCH || !td(i32(r + 4), v.td, 0)) return false;
+            int32_t ov = i32(r + 16);
+            tt_VariantInit(&v.value);
+            if (v.varkind == VAR_CONST) { if (!value(ov, &v.value)) return false; }
+            else v.oInst = (ULONG)ov;
+            int nopt = (len - 20) / 4;
+            v.helpctx = nopt > 0 ? (DWORD)i32(r + 20) : 0;
+            v.doc = nopt > 1 ? string(i32(r + 24)) : nullptr;
+            v.cust = nopt > 3 ? i32(r + 32) : -1;
+            v.helpstrctx = nopt > 4 ? (DWORD)i32(r + 36) : 0;
+            if (bad) return false;
+            t.vars.push_back(v);
+        }
+    }
+    return true;
+}
+
+bool Reader::parse()
+{
+    if (n() < 0x54 || i32(0) != 0x5446534D) return false;   /* "MSFT" */
+    int32_t varflags = i32(0x14), ntypes = i32(0x20);
+    L.syskind = varflags & 0xF;
+    if (L.syskind > SYS_WIN64 || ntypes < 0 || ntypes > 0xFFFF) return false;
+    size_t seg0 = 0x54 + ((varflags & 0x100) ? 4 : 0) + (size_t)ntypes * 4;
+    if (!in((int64_t)seg0, 15 * 16)) return false;
+    for (int s = 0; s < 15; s++) {
+        int32_t o = i32(seg0 + s * 16u), l = i32(seg0 + s * 16u + 4);
+        if (o == -1 || l <= 0) { L.seg_off[s] = -1; L.seg_len[s] = 0; continue; }
+        if (!in(o, l)) return false;
+        L.seg_off[s] = o; L.seg_len[s] = l;
+    }
+    if (!seg(S_TYPEINFO, 0, (int64_t)ntypes * 0x64)) return false;
+    int32_t pg = i32(0x08);
+    if (pg != -1 && !guid(pg, &L.guid)) return false;
+    L.lcid = (LCID)i32(0x10);   /* the library's LCID (0x0C: the LCID its names were hashed with) */
+    int32_t ver = i32(0x18);
+    L.major = (WORD)ver; L.minor = (WORD)((uint32_t)ver >> 16);
+    L.flags = (WORD)i32(0x1C);
+    L.doc = string(i32(0x24));
+    L.helpstrctx = (DWORD)i32(0x28);
+    L.helpctx = (DWORD)i32(0x2C);
+    L.nnames = (ULONG)i32(0x30); L.nchars = (ULONG)i32(0x34);
+    L.name = name(i32(0x38));
+    L.helpfile = string(i32(0x3C));
+    L.cust = i32(0x40);
+    L.dispatch_href = i32(0x4C);
+    if (varflags & 0x100) L.helpdll = string(i32(0x54));
+    if (bad || !L.name) return false;
+    L.types.resize((size_t)ntypes);
+    for (int i = 0; i < ntypes; i++) if (!type(i, L.types[(size_t)i]) || bad) return false;
+    return true;
+}
+
+/* ------------------------------------------------------------------ files */
+HRESULT read_file(const WCHAR *path, std::vector<uint8_t> &out)
+{
+    char *u = tt_w2u(path, -1);
+    char *unix_path = u ? tt_win_to_unix(u) : nullptr;
+    free(u);
+    if (!unix_path) return TYPE_E_CANTLOADLIBRARY;
+    FILE *fp = fopen(unix_path, "rbe");
+    free(unix_path);
+    if (!fp) return TYPE_E_CANTLOADLIBRARY;
+    uint8_t buf[65536]; size_t k;
+    bool ok = true;
+    while ((k = fread(buf, 1, sizeof buf, fp)) > 0) {
+        if (out.size() + k > (256u << 20)) { ok = false; break; }   /* no type library is that big */
+        out.insert(out.end(), buf, buf + k);
+    }
+    fclose(fp);
+    return ok && !out.empty() ? S_OK : TYPE_E_CANTLOADLIBRARY;
+}
+/* the TYPELIB resource res of a PE file */
+HRESULT read_resource(const WCHAR *path, int res, std::vector<uint8_t> &out)
+{
+    typedef HMODULE (WINAPI *ll_t)(const WCHAR *, HANDLE, DWORD);
+    HMODULE m = fn<ll_t>("kernel32", "LoadLibraryExW")(path, nullptr, 0x22 /* AS_DATAFILE | AS_IMAGE_RESOURCE */);
+    out.clear();
+    if (!m) return TYPE_E_CANTLOADLIBRARY;
+    static const WCHAR type[] = { 'T', 'Y', 'P', 'E', 'L', 'I', 'B', 0 };
+    void *r = fn<void *(WINAPI *)(HMODULE, const WCHAR *, const WCHAR *)>("kernel32", "FindResourceW")(m, (const WCHAR *)(uintptr_t)res, type);
+    if (r) {
+        DWORD sz = fn<DWORD (WINAPI *)(HMODULE, void *)>("kernel32", "SizeofResource")(m, r);
+        void *h = fn<void *(WINAPI *)(HMODULE, void *)>("kernel32", "LoadResource")(m, r);
+        const uint8_t *p = (const uint8_t *)fn<void *(WINAPI *)(void *)>("kernel32", "LockResource")(h);
+        if (p && sz) out.assign(p, p + sz);
+    }
+    fn<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary")(m);
+    return out.empty() ? TYPE_E_CANTLOADLIBRARY : S_OK;
+}
+} // namespace
+
+/* ================================================================== COM objects */
+class TypeLibImpl;
+class TypeInfoImpl;
+HRESULT tt_load_typelib(const WCHAR *file, DWORD regkind, ITypeLib **out);
+static HRESULT load_reg_typelib(const GUID &g, WORD ma, WORD mi, LCID lcid, ITypeLib **out);
+
+namespace {
+/* one view of a type: the library's own entry, or the interface view of a dual interface */
+struct DispFunc { TypeInfoImpl *owner; size_t idx; };
+}
+
+class TypeCompImpl final : public ITypeComp {
+public:
+    tt::IUnknown *owner; TypeLibImpl *lib; TypeInfoImpl *ti;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (iid == IID_IUnknown || iid == IID_ITypeComp) { AddRef(); *out = this; return S_OK; }
+        *out = nullptr; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return owner->AddRef(); }
+    ULONG WINAPI Release() override { return owner->Release(); }
+    HRESULT WINAPI Bind(WCHAR *name, ULONG hash, WORD flags, ITypeInfo **ti_out, int *kind, BINDPTR *bp) override;
+    HRESULT WINAPI BindType(WCHAR *name, ULONG hash, ITypeInfo **ti_out, ITypeComp **tc) override;
+};
+
+class TypeInfoImpl final : public ITypeInfo2 {
+public:
+    TypeLibImpl *lib; Type *t; int kind; WORD flags, vft; bool iface_view;   /* iface_view: the interface side of a dual */
+    TypeCompImpl comp;
+    std::vector<DispFunc> disp;   /* a dual's dispatch view: inherited functions first (built on first use) */
+    std::vector<ITypeInfo *> held;  /* the bases disp refers to */
+    int disp_state = 0;
+    TypeInfoImpl(TypeLibImpl *l, Type *ty, bool iv);
+    ~TypeInfoImpl() { for (ITypeInfo *h : held) h->Release(); }
+    bool dual_disp() const { return kind == TKIND_DISPATCH && (t->flags & TYPEFLAG_FDUAL); }
+    void build_disp();
+    size_t nfuncs() { if (dual_disp()) { build_disp(); return disp.size(); } return t->funcs.size(); }
+    /* function i of this view and the type it belongs to */
+    const Func *func(size_t i, TypeInfoImpl **owner = nullptr)
+    {
+        if (dual_disp()) { build_disp(); if (i >= disp.size()) return nullptr; if (owner) *owner = disp[i].owner; return &disp[i].owner->t->funcs[disp[i].idx]; }
+        if (i >= t->funcs.size()) return nullptr;
+        if (owner) *owner = this;
+        return &t->funcs[i];
+    }
+    int funckind_of(const Func &f) const { return kind == TKIND_DISPATCH ? FUNC_DISPATCH : f.funckind; }
+    TypeInfoImpl *iface();   /* the interface view of a dual dispatch view */
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetTypeAttr(TYPEATTR **out) override;
+    HRESULT WINAPI GetTypeComp(ITypeComp **out) override { if (!out) return E_INVALIDARG; comp.AddRef(); *out = &comp; return S_OK; }
+    HRESULT WINAPI GetFuncDesc(UINT i, FUNCDESC **out) override;
+    HRESULT WINAPI GetVarDesc(UINT i, VARDESC **out) override;
+    HRESULT WINAPI GetNames(MEMBERID id, BSTR *names, UINT max, UINT *got) override;
+    HRESULT WINAPI GetRefTypeOfImplType(UINT i, HREFTYPE *out) override;
+    HRESULT WINAPI GetImplTypeFlags(UINT i, INT *out) override;
+    HRESULT WINAPI GetIDsOfNames(WCHAR **names, UINT n, MEMBERID *ids) override;
+    HRESULT WINAPI Invoke(void *inst, MEMBERID id, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override;
+    HRESULT WINAPI GetDocumentation(MEMBERID id, BSTR *name, BSTR *doc, DWORD *ctx, BSTR *file) override;
+    HRESULT WINAPI GetDllEntry(MEMBERID id, int ik, BSTR *dll, BSTR *name, WORD *ord) override;
+    HRESULT WINAPI GetRefTypeInfo(HREFTYPE h, ITypeInfo **out) override;
+    HRESULT WINAPI AddressOfMember(MEMBERID, int, void **pp) override { if (pp) *pp = nullptr; return kind == TKIND_MODULE ? TYPE_E_DLLFUNCTIONNOTFOUND : TYPE_E_BADMODULEKIND; }
+    HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override;
+    HRESULT WINAPI GetMops(MEMBERID, BSTR *m) override { if (!m) return E_INVALIDARG; *m = nullptr; return S_OK; }
+    HRESULT WINAPI GetContainingTypeLib(ITypeLib **tl, UINT *idx) override;
+    void WINAPI ReleaseTypeAttr(TYPEATTR *a) override { tt_heap_free(a); }
+    void WINAPI ReleaseFuncDesc(FUNCDESC *f) override;
+    void WINAPI ReleaseVarDesc(VARDESC *v) override;
+    HRESULT WINAPI GetTypeKind(int *k) override { if (!k) return E_INVALIDARG; *k = kind; return S_OK; }
+    HRESULT WINAPI GetTypeFlags(ULONG *f) override { if (!f) return E_INVALIDARG; *f = flags; return S_OK; }
+    HRESULT WINAPI GetFuncIndexOfMemId(MEMBERID id, int ik, UINT *idx) override;
+    HRESULT WINAPI GetVarIndexOfMemId(MEMBERID id, UINT *idx) override;
+    HRESULT WINAPI GetCustData(const GUID &g, VARIANT *v) override;
+    HRESULT WINAPI GetFuncCustData(UINT i, const GUID &g, VARIANT *v) override;
+    HRESULT WINAPI GetParamCustData(UINT i, UINT p, const GUID &g, VARIANT *v) override;
+    HRESULT WINAPI GetVarCustData(UINT i, const GUID &g, VARIANT *v) override;
+    HRESULT WINAPI GetImplTypeCustData(UINT i, const GUID &g, VARIANT *v) override;
+    HRESULT WINAPI GetDocumentation2(MEMBERID id, LCID, BSTR *hs, DWORD *ctx, BSTR *dll) override;
+    HRESULT WINAPI GetAllCustData(CUSTDATA *c) override;
+    HRESULT WINAPI GetAllFuncCustData(UINT i, CUSTDATA *c) override;
+    HRESULT WINAPI GetAllParamCustData(UINT i, UINT p, CUSTDATA *c) override;
+    HRESULT WINAPI GetAllVarCustData(UINT i, CUSTDATA *c) override;
+    HRESULT WINAPI GetAllImplTypeCustData(UINT i, CUSTDATA *c) override;
+    HRESULT invoke(void *inst, MEMBERID id, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *argerr);
+};
+
+namespace {
+pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
+TypeLibImpl *cache_head;
+}
+
+class TypeLibImpl final : public ITypeLib2 {
+public:
+    LONG refs = 1;
+    Lib L;
+    std::vector<TypeInfoImpl *> infos, ifaces;   /* ifaces[i]: the interface view of dual type i */
+    TypeCompImpl comp;
+    std::basic_string<WCHAR> key;   /* the cache key: full path (upper case) and resource */
+    TypeLibImpl *next = nullptr;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    TypeLibImpl() { comp.owner = this; comp.lib = this; comp.ti = nullptr; }
+    ~TypeLibImpl()
+    {
+        for (TypeInfoImpl *i : infos) delete i;
+        for (TypeInfoImpl *i : ifaces) delete i;
+        for (Type &t : L.types) {
+            for (Func &f : t.funcs) for (Param &p : f.params) tt_VariantClear(&p.def);
+            for (Var &v : t.vars) tt_VariantClear(&v.value);
+        }
+    }
+    void finish()
+    {
+        for (Type &t : L.types) {
+            infos.push_back(new TypeInfoImpl(this, &t, false));
+            ifaces.push_back(t.kind == TKIND_DISPATCH && (t.flags & TYPEFLAG_FDUAL) ? new TypeInfoImpl(this, &t, true) : nullptr);
+        }
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (iid == IID_IUnknown || iid == IID_ITypeLib || iid == IID_ITypeLib2) { AddRef(); *out = this; return S_OK; }
+        *out = nullptr; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+        if (r) return (ULONG)r;
+        {   /* out of the cache before it goes (a lookup takes a reference only while the count is not 0) */
+            tt::ScopedLock l(cache_lock);
+            for (TypeLibImpl **p = &cache_head; *p; p = &(*p)->next) if (*p == this) { *p = next; break; }
+        }
+        delete this;
+        return 0;
+    }
+    UINT WINAPI GetTypeInfoCount() override { return (UINT)infos.size(); }
+    HRESULT WINAPI GetTypeInfo(UINT i, ITypeInfo **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (i >= infos.size()) return TYPE_E_ELEMENTNOTFOUND;
+        infos[i]->AddRef(); *out = infos[i];
+        return S_OK;
+    }
+    HRESULT WINAPI GetTypeInfoType(UINT i, int *k) override
+    {
+        if (!k) return E_INVALIDARG;
+        if (i >= infos.size()) return TYPE_E_ELEMENTNOTFOUND;
+        *k = L.types[i].kind;
+        return S_OK;
+    }
+    HRESULT WINAPI GetTypeInfoOfGuid(const GUID &g, ITypeInfo **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        for (size_t i = 0; i < infos.size(); i++)
+            if (L.types[i].guid == g) { infos[i]->AddRef(); *out = infos[i]; return S_OK; }
+        return TYPE_E_ELEMENTNOTFOUND;
+    }
+    HRESULT WINAPI GetLibAttr(TLIBATTR **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        TLIBATTR *a = (TLIBATTR *)xalloc(sizeof *a);
+        if (!a) return E_OUTOFMEMORY;
+        a->guid = L.guid; a->lcid = L.lcid; a->syskind = L.syskind; a->wMajorVerNum = L.major; a->wMinorVerNum = L.minor; a->wLibFlags = L.flags;
+        *out = a;
+        return S_OK;
+    }
+    HRESULT WINAPI GetTypeComp(ITypeComp **out) override { if (!out) return E_INVALIDARG; comp.AddRef(); *out = &comp; return S_OK; }
+    HRESULT WINAPI GetDocumentation(INT i, BSTR *name, BSTR *doc, DWORD *ctx, BSTR *file) override
+    {
+        if (i < -1 || i >= (INT)infos.size()) return TYPE_E_ELEMENTNOTFOUND;
+        if (i >= 0) return infos[(size_t)i]->GetDocumentation(MEMBERID_NIL, name, doc, ctx, file);
+        if (name) *name = bstr(L.name);
+        if (doc) *doc = bstr(L.doc);
+        if (ctx) *ctx = L.helpctx;
+        if (file) *file = bstr(L.helpfile);
+        return S_OK;
+    }
+    HRESULT WINAPI IsName(WCHAR *name, ULONG hash, BOOL *found) override;
+    HRESULT WINAPI FindName(WCHAR *name, ULONG hash, ITypeInfo **tis, MEMBERID *ids, USHORT *n) override;
+    void WINAPI ReleaseTLibAttr(TLIBATTR *a) override { tt_heap_free(a); }
+    HRESULT WINAPI GetCustData(const GUID &g, VARIANT *v) override;
+    HRESULT WINAPI GetLibStatistics(ULONG *names, ULONG *chars) override
+    {
+        if (!names) return E_INVALIDARG;
+        *names = L.nnames;
+        if (chars) *chars = L.nchars;
+        return S_OK;
+    }
+    HRESULT WINAPI GetDocumentation2(INT i, LCID, BSTR *hs, DWORD *ctx, BSTR *dll) override
+    {
+        if (i < -1 || i >= (INT)infos.size()) return TYPE_E_ELEMENTNOTFOUND;
+        if (i >= 0) return infos[(size_t)i]->GetDocumentation2(MEMBERID_NIL, 0, hs, ctx, dll);
+        if (hs) *hs = bstr(L.doc);
+        if (ctx) *ctx = L.helpstrctx;
+        if (dll) *dll = bstr(L.helpdll);
+        return S_OK;
+    }
+    HRESULT WINAPI GetAllCustData(CUSTDATA *c) override;
+    /* the type behind an hreftype of this library */
+    HRESULT ref_info(HREFTYPE h, ITypeInfo **out, int depth);
+};
+
+/* ------------------------------------------------------------------ custom data */
+namespace {
+/* walks a custom data chain (CDGuids entries: guid, value, next); f(guid, value offset) returns false to stop */
+template <class F> void cust_walk(const Lib &L, int32_t head, F f)
+{
+    Reader rd(const_cast<Lib &>(L));
+    int32_t c = head;
+    for (int guard = 0; c != -1 && guard < 4096; guard++) {
+        if (!rd.seg(S_CDGUIDS, c, 12)) return;
+        size_t at = (size_t)L.seg_off[S_CDGUIDS] + (size_t)c;
+        GUID g;
+        if (!rd.guid(rd.i32(at), &g)) return;
+        if (!f(g, rd.i32(at + 4))) return;
+        c = rd.i32(at + 8);
+    }
+}
+HRESULT cust_get(TypeLibImpl *lib, int32_t head, const GUID &g, VARIANT *v)
+{
+    if (!v) return E_INVALIDARG;
+    tt_VariantInit(v);
+    cust_walk(lib->L, head, [&](const GUID &x, int32_t val) {
+        if (!(x == g)) return true;
+        Reader rd(lib->L);
+        rd.value(val, v);
+        return false;
+    });
+    return S_OK;   /* none: VT_EMPTY */
+}
+HRESULT cust_all(TypeLibImpl *lib, int32_t head, CUSTDATA *c)
+{
+    if (!c) return E_INVALIDARG;
+    std::vector<std::pair<GUID, int32_t>> items;
+    cust_walk(lib->L, head, [&](const GUID &g, int32_t val) { items.push_back({ g, val }); return true; });
+    c->cCustData = (DWORD)items.size();
+    c->prgCustData = items.empty() ? nullptr
+                                   : (CUSTDATAITEM *)fn<void *(WINAPI *)(SIZE_T)>("ole32", "CoTaskMemAlloc")(items.size() * sizeof(CUSTDATAITEM));
+    if (!items.empty() && !c->prgCustData) { c->cCustData = 0; return E_OUTOFMEMORY; }
+    Reader rd(lib->L);
+    for (size_t i = 0; i < items.size(); i++) { c->prgCustData[i].guid = items[i].first; rd.value(items[i].second, &c->prgCustData[i].varValue); }
+    return S_OK;
+}
+} // namespace
+HRESULT WINAPI TypeLibImpl::GetCustData(const GUID &g, VARIANT *v) { return cust_get(this, L.cust, g, v); }
+HRESULT WINAPI TypeLibImpl::GetAllCustData(CUSTDATA *c) { return cust_all(this, L.cust, c); }
+
+/* ------------------------------------------------------------------ hreftypes */
+TypeInfoImpl *our_info(ITypeInfo *ti)
+{
+    void *p = nullptr;
+    if (!ti || ti->QueryInterface(IID_TitaniaTypeInfo, &p) < 0) return nullptr;
+    return (TypeInfoImpl *)p;   /* AddRef'd */
+}
+
+/* hreftypes: an offset into the type table (a multiple of 0x64), that | 2 for the interface view of a dual
+ * (GetRefTypeOfImplType(-1)), or an offset into the import table | 1 (a type of another library) */
+HRESULT TypeLibImpl::ref_info(HREFTYPE h, ITypeInfo **out, int depth)
+{
+    *out = nullptr;
+    if (depth > MAX_DEPTH) return TYPE_E_ELEMENTNOTFOUND;
+    if (h == (HREFTYPE)-1) return TYPE_E_ELEMENTNOTFOUND;
+    if (!(h & 1)) {
+        bool view = h & 2;
+        HREFTYPE o = h & ~3u;
+        if (o % 0x64 || o / 0x64 >= infos.size()) return TYPE_E_ELEMENTNOTFOUND;
+        TypeInfoImpl *t = view ? ifaces[o / 0x64] : infos[o / 0x64];
+        if (!t) return TYPE_E_ELEMENTNOTFOUND;
+        t->AddRef(); *out = t;
+        return S_OK;
+    }
+    Reader rd(L);
+    int32_t ii = (int32_t)(h & ~3u);
+    if (!rd.seg(S_IMPINFO, ii, 12)) return TYPE_E_ELEMENTNOTFOUND;
+    size_t at = (size_t)L.seg_off[S_IMPINFO] + (size_t)ii;
+    int32_t flags = rd.i32(at), ofile = rd.i32(at + 4), oguid = rd.i32(at + 8);
+    if (!rd.seg(S_IMPFILES, ofile, 12)) return TYPE_E_ELEMENTNOTFOUND;
+    size_t fi = (size_t)L.seg_off[S_IMPFILES] + (size_t)ofile;
+    GUID libid;
+    if (!rd.guid(rd.i32(fi), &libid)) return TYPE_E_ELEMENTNOTFOUND;
+    LCID lcid = (LCID)rd.i32(fi + 4);
+    uint32_t ver = (uint32_t)rd.i32(fi + 8);
+    ITypeLib *other = nullptr;
+    HRESULT hr = libid == L.guid ? (AddRef(), other = this, S_OK) : load_reg_typelib(libid, (WORD)ver, (WORD)(ver >> 16), lcid, &other);
+    if (hr < 0) return hr;
+    if (flags & 0x10000) {   /* oGuid: the type's GUID */
+        GUID g;
+        hr = rd.guid(oguid, &g) ? other->GetTypeInfoOfGuid(g, out) : TYPE_E_ELEMENTNOTFOUND;
+    } else hr = other->GetTypeInfo((UINT)oguid, out);   /* oGuid: the type's index there */
+    other->Release();
+    return hr;
+}
+
+TypeInfoImpl::TypeInfoImpl(TypeLibImpl *l, Type *ty, bool iv) : lib(l), t(ty), iface_view(iv)
+{
+    kind = iv ? TKIND_INTERFACE : ty->kind;
+    flags = ty->flags;
+    vft = ty->vft;
+    if (kind == TKIND_DISPATCH) vft = (WORD)(7 * (l->L.syskind == SYS_WIN64 ? 8 : 4));   /* IDispatch's (Windows) */
+    comp.owner = this; comp.lib = nullptr; comp.ti = this;
+}
+HRESULT WINAPI TypeInfoImpl::QueryInterface(const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (iid == IID_IUnknown || iid == IID_ITypeInfo || iid == IID_ITypeInfo2 || iid == IID_TitaniaTypeInfo) { AddRef(); *out = this; return S_OK; }
+    *out = nullptr; return E_NOINTERFACE;
+}
+/* a type info lives as long as its library */
+ULONG WINAPI TypeInfoImpl::AddRef() { return lib->AddRef(); }
+ULONG WINAPI TypeInfoImpl::Release() { return lib->Release(); }
+TypeInfoImpl *TypeInfoImpl::iface() { return dual_disp() ? lib->ifaces[(size_t)t->index] : this; }
+
+/* the functions of a dual's dispatch view: those of its bases (interface views; IUnknown and IDispatch from stdole2)
+ * and then its own */
+void TypeInfoImpl::build_disp()
+{
+    if (__builtin_expect(__atomic_load_n(&disp_state, __ATOMIC_ACQUIRE), 1)) return;
+    tt::ScopedLock l(lib->lock);
+    if (disp_state) return;
+    std::vector<TypeInfoImpl *> chain;   /* from this interface to the root */
+    ITypeInfo *cur = iface();
+    cur->AddRef();
+    for (int depth = 0; cur && depth < MAX_DEPTH; depth++) {
+        TypeInfoImpl *o = our_info(cur);
+        cur->Release();
+        cur = nullptr;
+        if (!o) break;
+        if (o->lib == lib) o->Release();   /* (a reference to our own library would keep it alive for ever) */
+        else held.push_back(o);           /* keeps the other library alive */
+        o = o->iface();
+        chain.push_back(o);
+        HREFTYPE h;
+        ITypeInfo *b = nullptr;
+        if (!o->t->impls.empty() && o->GetRefTypeOfImplType(0, &h) >= 0 && o->GetRefTypeInfo(h, &b) >= 0) cur = b;
+    }
+    if (cur) cur->Release();
+    for (size_t k = chain.size(); k-- > 0;)
+        for (size_t i = 0; i < chain[k]->t->funcs.size(); i++) disp.push_back(DispFunc{ chain[k], i });
+    __atomic_store_n(&disp_state, 1, __ATOMIC_RELEASE);
+}
+
+/* ------------------------------------------------------------------ descriptions (one heap block each) */
+namespace {
+size_t td_extra(const TYPEDESC &t, int depth = 0)
+{
+    if (depth > MAX_DEPTH) return 0;
+    if (t.vt == VT_PTR || t.vt == VT_SAFEARRAY) return sizeof(TYPEDESC) + td_extra(*t.lptdesc, depth + 1);
+    if (t.vt == VT_CARRAY) return sizeof(ARRAYDESC) + t.lpadesc->cDims * sizeof(SAFEARRAYBOUND) + td_extra(t.lpadesc->tdescElem, depth + 1);
+    return 0;
+}
+void td_copy(TYPEDESC &dst, const TYPEDESC &src, uint8_t *&p, int depth = 0)
+{
+    dst = src;
+    if (depth > MAX_DEPTH) return;
+    if (src.vt == VT_PTR || src.vt == VT_SAFEARRAY) {
+        TYPEDESC *n = (TYPEDESC *)p; p += sizeof(TYPEDESC);
+        td_copy(*n, *src.lptdesc, p, depth + 1);
+        dst.lptdesc = n;
+    } else if (src.vt == VT_CARRAY) {
+        size_t sz = sizeof(ARRAYDESC) + src.lpadesc->cDims * sizeof(SAFEARRAYBOUND);
+        ARRAYDESC *a = (ARRAYDESC *)p; p += sz;
+        memcpy(a, src.lpadesc, sz);
+        td_copy(a->tdescElem, src.lpadesc->tdescElem, p, depth + 1);
+        dst.lpadesc = a;
+    }
+}
+constexpr size_t al(size_t n) { return (n + 15) & ~(size_t)15; }
+}
+
+HRESULT WINAPI TypeInfoImpl::GetTypeAttr(TYPEATTR **out)
+{
+    if (!out) return E_INVALIDARG;
+    size_t n = al(sizeof(TYPEATTR)) + td_extra(t->alias);
+    TYPEATTR *a = (TYPEATTR *)xalloc(n);
+    if (!a) return E_OUTOFMEMORY;
+    a->guid = t->guid; a->lcid = lib->L.lcid; a->memidConstructor = a->memidDestructor = MEMBERID_NIL;
+    a->cbSizeInstance = t->size; a->typekind = kind;
+    a->cFuncs = (WORD)nfuncs(); a->cVars = (WORD)t->vars.size();
+    a->cImplTypes = (WORD)t->impls.size();
+    if (kind == TKIND_DISPATCH) a->cImplTypes = 1;   /* IDispatch */
+    a->cbSizeVft = vft; a->cbAlignment = t->align; a->wTypeFlags = flags;
+    if (iface_view) a->wTypeFlags = (WORD)(flags | TYPEFLAG_FOLEAUTOMATION);
+    a->wMajorVerNum = t->major; a->wMinorVerNum = t->minor;
+    uint8_t *p = (uint8_t *)a + al(sizeof(TYPEATTR));
+    td_copy(a->tdescAlias, t->alias, p);
+    *out = a;
+    return S_OK;
+}
+HRESULT WINAPI TypeInfoImpl::GetFuncDesc(UINT i, FUNCDESC **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = nullptr;
+    const Func *f = func(i);
+    if (!f) return TYPE_E_ELEMENTNOTFOUND;
+    /* checked sums (review 110-2 F1); the parser bounds each description (MAX_DIMS, MAX_DEPTH) */
+    size_t np = f->params.size(), n = al(sizeof(FUNCDESC)) + al(np * sizeof(ELEMDESC)) + td_extra(f->ret);
+    for (const Param &p : f->params)
+        if (__builtin_add_overflow(n, td_extra(p.td) + (p.def.vt != VT_EMPTY ? al(sizeof(PARAMDESCEX)) + 16 : 0), &n)) return E_OUTOFMEMORY;
+    if (__builtin_add_overflow(n, (size_t)16, &n)) return E_OUTOFMEMORY;
+    FUNCDESC *d = (FUNCDESC *)xalloc(n);
+    if (!d) return E_OUTOFMEMORY;
+    uint8_t *p = (uint8_t *)d + al(sizeof(FUNCDESC));
+    d->memid = f->memid; d->funckind = funckind_of(*f); d->invkind = f->invkind; d->callconv = f->callconv;
+    d->cParams = (SHORT)np; d->cParamsOpt = f->nopt; d->oVft = f->oVft; d->wFuncFlags = f->flags;
+    d->lprgelemdescParam = np ? (ELEMDESC *)p : nullptr;
+    p += al(np * sizeof(ELEMDESC));
+    td_copy(d->elemdescFunc.tdesc, f->ret, p);
+    for (size_t k = 0; k < np; k++) {
+        const Param &pa = f->params[k];
+        ELEMDESC &e = d->lprgelemdescParam[k];
+        td_copy(e.tdesc, pa.td, p);
+        e.paramdesc.wParamFlags = pa.flags;
+        if (pa.def.vt != VT_EMPTY) {
+            p = (uint8_t *)(((uintptr_t)p + 15) & ~(uintptr_t)15);
+            PARAMDESCEX *x = (PARAMDESCEX *)p; p += al(sizeof(PARAMDESCEX));
+            x->cBytes = sizeof(PARAMDESCEX);
+            tt_VariantInit(&x->varDefaultValue);
+            tt_VariantCopy(&x->varDefaultValue, &pa.def);
+            e.paramdesc.pparamdescex = x;
+        }
+    }
+    *out = d;
+    return S_OK;
+}
+void WINAPI TypeInfoImpl::ReleaseFuncDesc(FUNCDESC *d)
+{
+    if (!d) return;
+    for (SHORT k = 0; k < d->cParams && d->lprgelemdescParam; k++) {
+        PARAMDESCEX *x = d->lprgelemdescParam[k].paramdesc.pparamdescex;
+        if ((d->lprgelemdescParam[k].paramdesc.wParamFlags & PARAMFLAG_FHASDEFAULT) && x) tt_VariantClear(&x->varDefaultValue);
+    }
+    tt_heap_free(d);
+}
+HRESULT WINAPI TypeInfoImpl::GetVarDesc(UINT i, VARDESC **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = nullptr;
+    if (i >= t->vars.size()) return TYPE_E_ELEMENTNOTFOUND;
+    const Var &v = t->vars[i];
+    VARDESC *d = (VARDESC *)xalloc(al(sizeof(VARDESC)) + al(sizeof(VARIANT)) + td_extra(v.td));
+    if (!d) return E_OUTOFMEMORY;
+    uint8_t *p = (uint8_t *)d + al(sizeof(VARDESC));
+    d->memid = v.memid; d->wVarFlags = v.flags; d->varkind = v.varkind;
+    if (v.varkind == VAR_CONST) {
+        d->lpvarValue = (VARIANT *)p;
+        tt_VariantInit(d->lpvarValue);
+        tt_VariantCopy(d->lpvarValue, &v.value);
+    } else d->oInst = v.oInst;
+    p += al(sizeof(VARIANT));
+    td_copy(d->elemdescVar.tdesc, v.td, p);
+    *out = d;
+    return S_OK;
+}
+void WINAPI TypeInfoImpl::ReleaseVarDesc(VARDESC *d)
+{
+    if (!d) return;
+    if (d->varkind == VAR_CONST && d->lpvarValue) tt_VariantClear(d->lpvarValue);
+    tt_heap_free(d);
+}
+
+/* ------------------------------------------------------------------ names and documentation */
+/* calls on a base type info: a damaged library may make a type its own base (directly or through others) */
+static thread_local int base_depth;
+struct BaseCall {
+    bool ok;
+    BaseCall() : ok(++base_depth <= MAX_DEPTH) {}
+    ~BaseCall() { base_depth--; }
+};
+HRESULT WINAPI TypeInfoImpl::GetNames(MEMBERID id, BSTR *names, UINT max, UINT *got)
+{
+    if (!names || !got) return E_INVALIDARG;
+    *got = 0;
+    for (size_t i = 0, n = nfuncs(); i < n; i++) {
+        const Func *f = func(i);
+        if (f->memid != id) continue;
+        if (max) names[(*got)++] = bstr(f->name);
+        for (size_t k = 0; k < f->params.size() && *got < max; k++) {
+            /* a property put's value has no name the caller may use (Windows leaves it out) */
+            if ((f->invkind & (INVOKE_PROPERTYPUT | INVOKE_PROPERTYPUTREF)) && k + 1 == f->params.size()) break;
+            names[(*got)++] = bstr(f->params[k].name);
+        }
+        return S_OK;
+    }
+    for (const Var &v : t->vars)
+        if (v.memid == id) { if (max) names[(*got)++] = bstr(v.name); return S_OK; }
+    BaseCall bc;
+    if (bc.ok && kind == TKIND_INTERFACE && !t->impls.empty()) {   /* inherited */
+        HREFTYPE h; ITypeInfo *b = nullptr;
+        if (GetRefTypeOfImplType(0, &h) >= 0 && GetRefTypeInfo(h, &b) >= 0) { HRESULT hr = b->GetNames(id, names, max, got); b->Release(); return hr; }
+    }
+    return TYPE_E_ELEMENTNOTFOUND;
+}
+HRESULT WINAPI TypeInfoImpl::GetIDsOfNames(WCHAR **names, UINT n, MEMBERID *ids)
+{
+    if (!names || !n || !ids) return E_INVALIDARG;
+    for (UINT i = 0; i < n; i++) ids[i] = MEMBERID_NIL;
+    if (!names[0]) return E_INVALIDARG;
+    for (size_t i = 0, nf = nfuncs(); i < nf; i++) {
+        const Func *f = func(i);
+        if (!f->name || !wieq(f->name, names[0])) continue;
+        ids[0] = f->memid;
+        HRESULT hr = S_OK;
+        for (UINT k = 1; k < n; k++) {   /* the arguments: their positions */
+            bool found = false;
+            for (size_t a = 0; a < f->params.size() && !found; a++)
+                if (names[k] && f->params[a].name && wieq(f->params[a].name, names[k])) { ids[k] = (MEMBERID)a; found = true; }
+            if (!found) hr = DISP_E_UNKNOWNNAME;
+        }
+        return hr;
+    }
+    for (const Var &v : t->vars)
+        if (v.name && wieq(v.name, names[0])) { ids[0] = v.memid; return n > 1 ? DISP_E_UNKNOWNNAME : S_OK; }
+    BaseCall bc;
+    if (bc.ok && kind == TKIND_INTERFACE && !t->impls.empty()) {
+        HREFTYPE h; ITypeInfo *b = nullptr;
+        if (GetRefTypeOfImplType(0, &h) >= 0 && GetRefTypeInfo(h, &b) >= 0) { HRESULT hr = b->GetIDsOfNames(names, n, ids); b->Release(); return hr; }
+    }
+    return DISP_E_UNKNOWNNAME;
+}
+HRESULT WINAPI TypeInfoImpl::GetDocumentation(MEMBERID id, BSTR *name, BSTR *doc, DWORD *ctx, BSTR *file)
+{
+    const WCHAR *nm = nullptr, *dc = nullptr; DWORD c = 0; bool found = false;
+    if (id == MEMBERID_NIL) { nm = t->name; dc = t->doc; c = t->helpctx; found = true; }
+    for (size_t i = 0, n = nfuncs(); i < n && !found; i++) {
+        const Func *f = func(i);
+        if (f->memid == id) { nm = f->name; dc = f->doc; c = f->helpctx; found = true; }
+    }
+    for (const Var &v : t->vars) if (!found && v.memid == id) { nm = v.name; dc = v.doc; c = v.helpctx; found = true; }
+    if (!found) {
+        BaseCall bc;
+        if (bc.ok && kind == TKIND_INTERFACE && !t->impls.empty()) {
+            HREFTYPE h; ITypeInfo *b = nullptr;
+            if (GetRefTypeOfImplType(0, &h) >= 0 && GetRefTypeInfo(h, &b) >= 0) { HRESULT hr = b->GetDocumentation(id, name, doc, ctx, file); b->Release(); return hr; }
+        }
+        return TYPE_E_ELEMENTNOTFOUND;
+    }
+    if (name) *name = bstr(nm);
+    if (doc) *doc = bstr(dc);
+    if (ctx) *ctx = c;
+    if (file) *file = bstr(lib->L.helpfile);
+    return S_OK;
+}
+HRESULT WINAPI TypeInfoImpl::GetDocumentation2(MEMBERID id, LCID, BSTR *hs, DWORD *ctx, BSTR *dll)
+{
+    const WCHAR *dc = nullptr; DWORD c = 0; bool found = false;
+    if (id == MEMBERID_NIL) { dc = t->doc; c = t->helpstrctx; found = true; }
+    for (size_t i = 0, n = nfuncs(); i < n && !found; i++) { const Func *f = func(i); if (f->memid == id) { dc = f->doc; c = f->helpstrctx; found = true; } }
+    for (const Var &v : t->vars) if (!found && v.memid == id) { dc = v.doc; c = v.helpstrctx; found = true; }
+    if (!found) return TYPE_E_ELEMENTNOTFOUND;
+    if (hs) *hs = bstr(dc);
+    if (ctx) *ctx = c;
+    if (dll) *dll = bstr(lib->L.helpdll);
+    return S_OK;
+}
+HRESULT WINAPI TypeInfoImpl::GetDllEntry(MEMBERID id, int ik, BSTR *dll, BSTR *name, WORD *ord)
+{
+    if (dll) *dll = nullptr;
+    if (name) *name = nullptr;
+    if (ord) *ord = 0;
+    if (kind != TKIND_MODULE) return TYPE_E_BADMODULEKIND;
+    for (const Func &f : t->funcs) {
+        if (f.memid != id || !(f.invkind & ik)) continue;
+        if (dll) *dll = bstr(t->doc ? t->doc : t->name);   /* (MSFT keeps a module's DLL name as its dllname string) */
+        if (f.entry_ord >= 0) { if (ord) *ord = (WORD)f.entry_ord; }
+        else if (name) *name = bstr(f.entry ? f.entry : f.name);
+        return S_OK;
+    }
+    return TYPE_E_ELEMENTNOTFOUND;
+}
+
+/* ------------------------------------------------------------------ implemented types */
+HRESULT WINAPI TypeInfoImpl::GetRefTypeOfImplType(UINT i, HREFTYPE *out)
+{
+    if (!out) return E_INVALIDARG;
+    if (dual_disp() && i == (UINT)-1) { *out = (HREFTYPE)(t->index * 0x64) | 2; return S_OK; }   /* the interface view */
+    if (kind == TKIND_DISPATCH) {
+        if (i) return TYPE_E_ELEMENTNOTFOUND;
+        /* always IDispatch (the library's own reference to it, or the dual's base when there is none) */
+        if (lib->L.dispatch_href != -1) { *out = (HREFTYPE)lib->L.dispatch_href; return S_OK; }
+        if (t->impls.empty()) return TYPE_E_ELEMENTNOTFOUND;
+        *out = t->impls[0].href;
+        return S_OK;
+    }
+    if (i >= t->impls.size()) return TYPE_E_ELEMENTNOTFOUND;
+    *out = t->impls[i].href;
+    return S_OK;
+}
+HRESULT WINAPI TypeInfoImpl::GetImplTypeFlags(UINT i, INT *out)
+{
+    if (!out) return E_INVALIDARG;
+    if (kind == TKIND_DISPATCH ? i != 0 : i >= t->impls.size()) { *out = 0; return TYPE_E_ELEMENTNOTFOUND; }
+    *out = kind == TKIND_COCLASS ? t->impls[i].flags : 0;
+    return S_OK;
+}
+HRESULT WINAPI TypeInfoImpl::GetRefTypeInfo(HREFTYPE h, ITypeInfo **out)
+{
+    if (!out) return E_INVALIDARG;
+    if (h == (HREFTYPE)-1 && dual_disp()) { TypeInfoImpl *v = iface(); v->AddRef(); *out = v; return S_OK; }   /* (Windows) */
+    return lib->ref_info(h, out, 0);
+}
+HRESULT WINAPI TypeInfoImpl::CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = nullptr;
+    if (kind != TKIND_COCLASS) return TYPE_E_WRONGTYPEKIND;
+    typedef HRESULT (WINAPI *cci_t)(const GUID &, tt::IUnknown *, DWORD, const GUID &, void **);
+    return fn<cci_t>("ole32", "CoCreateInstance")(t->guid, outer, 0x17 /* CLSCTX_ALL */, iid, out);
+}
+HRESULT WINAPI TypeInfoImpl::GetContainingTypeLib(ITypeLib **tl, UINT *idx)
+{
+    if (tl) { lib->AddRef(); *tl = lib; }
+    if (idx) *idx = (UINT)t->index;
+    return S_OK;
+}
+HRESULT WINAPI TypeInfoImpl::GetFuncIndexOfMemId(MEMBERID id, int ik, UINT *idx)
+{
+    if (!idx) return E_INVALIDARG;
+    for (size_t i = 0, n = nfuncs(); i < n; i++) { const Func *f = func(i); if (f->memid == id && (f->invkind & ik)) { *idx = (UINT)i; return S_OK; } }
+    return TYPE_E_ELEMENTNOTFOUND;
+}
+HRESULT WINAPI TypeInfoImpl::GetVarIndexOfMemId(MEMBERID id, UINT *idx)
+{
+    if (!idx) return E_INVALIDARG;
+    for (size_t i = 0; i < t->vars.size(); i++) if (t->vars[i].memid == id) { *idx = (UINT)i; return S_OK; }
+    return TYPE_E_ELEMENTNOTFOUND;
+}
+HRESULT WINAPI TypeInfoImpl::GetCustData(const GUID &g, VARIANT *v) { return cust_get(lib, t->cust, g, v); }
+HRESULT WINAPI TypeInfoImpl::GetFuncCustData(UINT i, const GUID &g, VARIANT *v)
+{
+    TypeInfoImpl *o; const Func *f = func(i, &o);
+    if (!f) return TYPE_E_ELEMENTNOTFOUND;
+    return cust_get(o->lib, f->cust, g, v);
+}
+HRESULT WINAPI TypeInfoImpl::GetParamCustData(UINT i, UINT p, const GUID &g, VARIANT *v)
+{
+    TypeInfoImpl *o; const Func *f = func(i, &o);
+    if (!f || p >= f->params.size()) return TYPE_E_ELEMENTNOTFOUND;
+    return cust_get(o->lib, f->params[p].cust, g, v);
+}
+HRESULT WINAPI TypeInfoImpl::GetVarCustData(UINT i, const GUID &g, VARIANT *v)
+{
+    if (i >= t->vars.size()) return TYPE_E_ELEMENTNOTFOUND;
+    return cust_get(lib, t->vars[i].cust, g, v);
+}
+HRESULT WINAPI TypeInfoImpl::GetImplTypeCustData(UINT i, const GUID &g, VARIANT *v)
+{
+    if (i >= t->impls.size()) return TYPE_E_ELEMENTNOTFOUND;
+    return cust_get(lib, t->impls[i].cust, g, v);
+}
+HRESULT WINAPI TypeInfoImpl::GetAllCustData(CUSTDATA *c) { return cust_all(lib, t->cust, c); }
+HRESULT WINAPI TypeInfoImpl::GetAllFuncCustData(UINT i, CUSTDATA *c)
+{
+    TypeInfoImpl *o; const Func *f = func(i, &o);
+    if (!f) return TYPE_E_ELEMENTNOTFOUND;
+    return cust_all(o->lib, f->cust, c);
+}
+HRESULT WINAPI TypeInfoImpl::GetAllParamCustData(UINT i, UINT p, CUSTDATA *c)
+{
+    TypeInfoImpl *o; const Func *f = func(i, &o);
+    if (!f || p >= f->params.size()) return TYPE_E_ELEMENTNOTFOUND;
+    return cust_all(o->lib, f->params[p].cust, c);
+}
+HRESULT WINAPI TypeInfoImpl::GetAllVarCustData(UINT i, CUSTDATA *c)
+{
+    if (i >= t->vars.size()) return TYPE_E_ELEMENTNOTFOUND;
+    return cust_all(lib, t->vars[i].cust, c);
+}
+HRESULT WINAPI TypeInfoImpl::GetAllImplTypeCustData(UINT i, CUSTDATA *c)
+{
+    if (i >= t->impls.size()) return TYPE_E_ELEMENTNOTFOUND;
+    return cust_all(lib, t->impls[i].cust, c);
+}
+
+/* ------------------------------------------------------------------ names in the library, ITypeComp */
+HRESULT WINAPI TypeLibImpl::IsName(WCHAR *name, ULONG, BOOL *found)
+{
+    if (!name || !found) return E_INVALIDARG;
+    *found = FALSE;
+    auto hit = [&](const WCHAR *n) {
+        if (!n || !wieq(n, name)) return false;
+        memcpy(name, n, (tt_wcslen(n) + 1) * sizeof(WCHAR));   /* the library's spelling (same length) */
+        *found = TRUE;
+        return true;
+    };
+    for (Type &t : L.types) {
+        if (hit(t.name)) return S_OK;
+        for (Func &f : t.funcs) { if (hit(f.name)) return S_OK; for (Param &p : f.params) if (hit(p.name)) return S_OK; }
+        for (Var &v : t.vars) if (hit(v.name)) return S_OK;
+    }
+    return S_OK;
+}
+HRESULT WINAPI TypeLibImpl::FindName(WCHAR *name, ULONG, ITypeInfo **tis, MEMBERID *ids, USHORT *n)
+{
+    if (!name || !tis || !ids || !n || !*n) return E_INVALIDARG;
+    USHORT got = 0;
+    for (size_t i = 0; i < L.types.size() && got < *n; i++) {
+        Type &t = L.types[i];
+        MEMBERID id = 0; bool hit = false;
+        if (t.name && wieq(t.name, name)) { id = MEMBERID_NIL; hit = true; }
+        for (Func &f : t.funcs) if (!hit && f.name && wieq(f.name, name)) { id = f.memid; hit = true; }
+        for (Var &v : t.vars) if (!hit && v.name && wieq(v.name, name)) { id = v.memid; hit = true; }
+        if (!hit) continue;
+        infos[i]->AddRef();
+        tis[got] = infos[i]; ids[got] = id; got++;
+    }
+    *n = got;
+    return S_OK;
+}
+HRESULT WINAPI TypeCompImpl::Bind(WCHAR *name, ULONG, WORD flags, ITypeInfo **ti_out, int *kind, BINDPTR *bp)
+{
+    if (!name || !ti_out || !kind || !bp) return E_INVALIDARG;
+    *ti_out = nullptr; *kind = DESCKIND_NONE; bp->lpfuncdesc = nullptr;
+    if (lib) {   /* the library: members of modules and enums, then the names of those types */
+        for (TypeInfoImpl *t : lib->infos) {
+            if (t->kind != TKIND_MODULE && t->kind != TKIND_ENUM) continue;
+            HRESULT hr = t->comp.Bind(name, 0, flags, ti_out, kind, bp);
+            if (hr < 0 || *kind != DESCKIND_NONE) return hr;
+        }
+        for (TypeInfoImpl *t : lib->infos)
+            if ((t->kind == TKIND_MODULE || t->kind == TKIND_ENUM) && t->t->name && wieq(t->t->name, name)) {
+                *kind = DESCKIND_TYPECOMP; t->comp.AddRef(); bp->lptcomp = &t->comp;
+                return S_OK;
+            }
+        return S_OK;
+    }
+    bool name_seen = false;
+    for (size_t i = 0, n = ti->nfuncs(); i < n; i++) {
+        const Func *f = ti->func(i);
+        if (!f->name || !wieq(f->name, name)) continue;
+        name_seen = true;
+        if (flags && !(f->invkind & flags)) continue;
+        HRESULT hr = ti->GetFuncDesc((UINT)i, &bp->lpfuncdesc);
+        if (hr < 0) return hr;
+        *kind = DESCKIND_FUNCDESC; ti->AddRef(); *ti_out = ti;
+        return S_OK;
+    }
+    for (size_t i = 0; i < ti->t->vars.size(); i++)
+        if (ti->t->vars[i].name && wieq(ti->t->vars[i].name, name)) {
+            HRESULT hr = ti->GetVarDesc((UINT)i, &bp->lpvardesc);
+            if (hr < 0) return hr;
+            *kind = DESCKIND_VARDESC; ti->AddRef(); *ti_out = ti;
+            return S_OK;
+        }
+    if (name_seen) return TYPE_E_TYPEMISMATCH;   /* the name, not with that invoke kind */
+    BaseCall bc;
+    if (bc.ok && ti->kind == TKIND_INTERFACE && !ti->t->impls.empty()) {   /* inherited */
+        HREFTYPE h; ITypeInfo *b = nullptr; ITypeComp *c = nullptr;
+        if (ti->GetRefTypeOfImplType(0, &h) >= 0 && ti->GetRefTypeInfo(h, &b) >= 0) {
+            HRESULT hr = b->GetTypeComp(&c);
+            b->Release();
+            if (hr >= 0) { hr = c->Bind(name, 0, flags, ti_out, kind, bp); c->Release(); return hr; }
+        }
+    }
+    return S_OK;
+}
+HRESULT WINAPI TypeCompImpl::BindType(WCHAR *name, ULONG, ITypeInfo **ti_out, ITypeComp **tc)
+{
+    if (!name || !ti_out || !tc) return E_INVALIDARG;
+    *ti_out = nullptr; *tc = nullptr;
+    if (!lib) return S_OK;   /* a type's members are no types */
+    for (TypeInfoImpl *t : lib->infos)
+        if (t->t->name && wieq(t->t->name, name)) { t->AddRef(); *ti_out = t; return S_OK; }
+    return S_OK;
+}
+
+/* ================================================================== DispCallFunc */
+/* calls fn with the argument slots (x64: 8 bytes each, the first four also in rcx/rdx/r8/r9 and xmm0-3; i386:
+ * 4-byte stack words, stdcall or cdecl); out[0] = rax (i386 edx:eax), out[1] = xmm0 (i386 st0 as a double when
+ * fpret) */
+extern "C" void tt_dispcall_asm(void *fn, const void *slots, size_t n, uint64_t *out, int fpret);
+#if TT_64
+asm(".text\n.p2align 4\n.globl tt_dispcall_asm\n.type tt_dispcall_asm, @function\ntt_dispcall_asm:\n"
+    ".cfi_startproc\n"   /* unwind information for host backtraces over this frame (review 110-2 F9) */
+    "pushq %rbp\n.cfi_def_cfa_offset 16\n.cfi_offset %rbp, -16\nmovq %rsp, %rbp\n.cfi_def_cfa_register %rbp\n"
+    "pushq %rbx\n.cfi_offset %rbx, -24\npushq %r12\n.cfi_offset %r12, -32\n"
+    "movq %rdi, %r10\nmovq %rcx, %r12\n"
+    "movq %rdx, %rax\ncmpq $4, %rax\njae 1f\nmovq $4, %rax\n"
+    "1:\nshlq $3, %rax\naddq $15, %rax\nandq $-16, %rax\nsubq %rax, %rsp\nandq $-16, %rsp\n"
+    "movq %rsp, %rdi\nmovq %rdx, %rcx\ncld\nrep movsq\n"
+    "movq (%rsp), %rcx\nmovq 8(%rsp), %rdx\nmovq 16(%rsp), %r8\nmovq 24(%rsp), %r9\n"
+    "movq %rcx, %xmm0\nmovq %rdx, %xmm1\nmovq %r8, %xmm2\nmovq %r9, %xmm3\n"
+    "call *%r10\n"
+    "movq %rax, (%r12)\nmovq %xmm0, 8(%r12)\n"
+    "leaq -16(%rbp), %rsp\npopq %r12\npopq %rbx\npopq %rbp\n.cfi_def_cfa %rsp, 8\nret\n"
+    ".cfi_endproc\n.size tt_dispcall_asm, .-tt_dispcall_asm\n");
+#else
+asm(".text\n.p2align 4\n.globl tt_dispcall_asm\n.type tt_dispcall_asm, @function\ntt_dispcall_asm:\n"
+    ".cfi_startproc\n"
+    "pushl %ebp\n.cfi_def_cfa_offset 8\n.cfi_offset %ebp, -8\nmovl %esp, %ebp\n.cfi_def_cfa_register %ebp\n"
+    "pushl %esi\n.cfi_offset %esi, -12\npushl %edi\n.cfi_offset %edi, -16\npushl %ebx\n.cfi_offset %ebx, -20\n"
+    "movl 16(%ebp), %ecx\nmovl 12(%ebp), %esi\nleal (,%ecx,4), %eax\nsubl %eax, %esp\nandl $-16, %esp\n"
+    "movl %esp, %edi\ncld\nrep movsl\n"
+    "call *8(%ebp)\n"
+    "movl 20(%ebp), %ebx\nmovl %eax, (%ebx)\nmovl %edx, 4(%ebx)\n"
+    "cmpl $0, 24(%ebp)\nje 2f\nfstpl 8(%ebx)\n"
+    "2:\nleal -12(%ebp), %esp\npopl %ebx\npopl %edi\npopl %esi\npopl %ebp\n.cfi_def_cfa %esp, 4\nret\n"
+    ".cfi_endproc\n.size tt_dispcall_asm, .-tt_dispcall_asm\n");
+#endif
+
+extern "C" WINAPI HRESULT tt_DispCallFunc(void *inst, ULONG_PTR ovft, int cc, VARTYPE rvt, UINT n, VARTYPE *vts, VARIANT **args, VARIANT *res)
+{
+    if ((n && (!vts || !args)) || (cc != CC_STDCALL && cc != CC_CDECL)) return E_INVALIDARG;
+    if (inst && ovft % sizeof(void *)) return E_INVALIDARG;
+    void *f = inst ? (*(void ***)inst)[ovft / sizeof(void *)] : (void *)ovft;
+    if (!f) return E_INVALIDARG;
+    bool hidden = rvt == VT_VARIANT || rvt == VT_DECIMAL;   /* returned in memory: a pointer after this */
+    if (hidden && !res) return E_INVALIDARG;
+    std::vector<uintptr_t> s;
+    s.reserve(n * (TT_64 ? 1 : 4) + 2);
+    if (inst) s.push_back((uintptr_t)inst);
+    if (hidden) { tt_VariantInit(res); s.push_back((uintptr_t)res); }
+    for (UINT i = 0; i < n; i++) {
+        VARIANT *a = args[i];
+        VARTYPE vt = vts[i];
+        if (!a) return E_INVALIDARG;
+        if (vt & (VT_BYREF | VT_ARRAY)) { s.push_back((uintptr_t)a->byref); continue; }
+        switch (vt) {
+        case VT_VARIANT: case VT_DECIMAL:   /* x64: by reference to the caller's copy; i386: 16 bytes on the stack */
+            if (TT_64) s.push_back((uintptr_t)a);
+            else for (int k = 0; k < 4; k++) s.push_back(((const uint32_t *)a)[k]);
+            break;
+        case VT_R8: case VT_DATE: case VT_CY: case VT_I8: case VT_UI8:
+            if (TT_64) s.push_back((uintptr_t)a->llVal);
+            else { s.push_back((uint32_t)a->llVal); s.push_back((uint32_t)((uint64_t)a->llVal >> 32)); }
+            break;
+        case VT_R4: { uint32_t b; memcpy(&b, &a->fltVal, 4); s.push_back(b); break; }
+        case VT_I1: s.push_back((uintptr_t)(intptr_t)a->cVal); break;
+        case VT_UI1: s.push_back(a->bVal); break;
+        case VT_I2: case VT_BOOL: s.push_back((uintptr_t)(intptr_t)a->iVal); break;
+        case VT_UI2: s.push_back(a->uiVal); break;
+        case VT_I4: case VT_INT: case VT_ERROR: case VT_HRESULT: s.push_back((uintptr_t)(intptr_t)a->lVal); break;
+        case VT_UI4: case VT_UINT: s.push_back(a->ulVal); break;
+        case VT_RECORD: s.push_back((uintptr_t)a->rec.pvRecord); break;
+        case VT_EMPTY: s.push_back(0); break;
+        default: s.push_back((uintptr_t)a->byref); break;   /* BSTR, interfaces, pointers, SAFEARRAY */
+        }
+    }
+    uint64_t out[2] = { 0, 0 };
+    tt_dispcall_asm(f, s.data(), s.size(), out, !TT_64 && (rvt == VT_R4 || rvt == VT_R8 || rvt == VT_DATE));
+    if (!res || hidden) return S_OK;
+    tt_VariantInit(res);
+    switch (rvt) {
+    case VT_EMPTY: case VT_VOID: return S_OK;
+    case VT_R4:
+        if (TT_64) memcpy(&res->fltVal, &out[1], 4);
+        else { double d; memcpy(&d, &out[1], 8); res->fltVal = (float)d; }
+        break;
+    case VT_R8: case VT_DATE: memcpy(&res->dblVal, &out[1], 8); break;
+    case VT_I8: case VT_UI8: case VT_CY: res->llVal = (LONGLONG)out[0]; break;
+    default: res->llVal = TT_64 ? (LONGLONG)out[0] : (LONGLONG)(uint32_t)out[0]; break;
+    }
+    res->vt = rvt;
+    return S_OK;
+}
+
+/* ================================================================== ITypeInfo::Invoke */
+namespace {
+/* what a type is passed as: a base vt (aliases followed, enums VT_I4), or an interface with its IID */
+struct RType { VARTYPE vt; GUID iid; bool iface; };
+HRESULT resolve(ITypeInfo *owner, const TYPEDESC &td, RType &r, int depth = 0)
+{
+    r.iface = false; r.iid = IID_IUnknown;
+    if (depth > MAX_DEPTH) return TYPE_E_ELEMENTNOTFOUND;
+    if (td.vt == VT_PTR && td.lptdesc->vt == VT_USERDEFINED) {   /* IFoo *: the interface */
+        HRESULT hr = resolve(owner, *td.lptdesc, r, depth + 1);
+        if (hr < 0 || r.iface) return hr;
+        r.vt = VT_PTR; r.iface = false;
+        return S_OK;
+    }
+    if (td.vt == VT_SAFEARRAY) {   /* SAFEARRAY(T): VT_ARRAY | T, as a VARIANT carries it (review 110-2 F3) */
+        RType e;
+        HRESULT hr = resolve(owner, *td.lptdesc, e, depth + 1);
+        if (hr < 0) return hr;
+        if (e.vt & (VT_ARRAY | VT_BYREF) || e.vt == VT_PTR || e.vt == VT_CARRAY || e.vt == VT_VOID) return DISP_E_BADVARTYPE;
+        r.vt = (VARTYPE)(VT_ARRAY | e.vt);
+        return S_OK;
+    }
+    if (td.vt != VT_USERDEFINED) {
+        r.vt = td.vt == VT_INT ? (VARTYPE)VT_I4 : td.vt == VT_UINT ? (VARTYPE)VT_UI4 : td.vt == VT_HRESULT ? (VARTYPE)VT_ERROR : td.vt;
+        if (td.vt == VT_UNKNOWN || td.vt == VT_DISPATCH) { r.iface = true; if (td.vt == VT_DISPATCH) r.iid = IID_IDispatch_; }
+        return S_OK;
+    }
+    ITypeInfo *ref = nullptr;
+    HRESULT hr = owner->GetRefTypeInfo(td.hreftype, &ref);
+    if (hr < 0) return hr;
+    TYPEATTR *a = nullptr;
+    if ((hr = ref->GetTypeAttr(&a)) < 0) { ref->Release(); return hr; }
+    switch (a->typekind) {
+    case TKIND_ALIAS: hr = resolve(ref, a->tdescAlias, r, depth + 1); break;
+    case TKIND_ENUM: r.vt = VT_I4; break;
+    case TKIND_INTERFACE: r.vt = (a->wTypeFlags & TYPEFLAG_FDISPATCHABLE) ? VT_DISPATCH : VT_UNKNOWN; r.iface = true; r.iid = a->guid; break;
+    case TKIND_DISPATCH: r.vt = VT_DISPATCH; r.iface = true; r.iid = a->guid; break;
+    case TKIND_COCLASS: r.vt = VT_UNKNOWN; r.iface = true; break;
+    case TKIND_RECORD: case TKIND_UNION: r.vt = VT_RECORD; break;
+    default: hr = DISP_E_BADVARTYPE; break;
+    }
+    ref->ReleaseTypeAttr(a);
+    ref->Release();
+    return hr;
+}
+struct Slot { VARIANT v, tmp; tt::IUnknown *qi; };
+/* the IUnknown in v (by value or by reference; empty and null: none) */
+bool unk_of(const VARIANT *v, tt::IUnknown **u)
+{
+    switch (v->vt) {
+    case VT_UNKNOWN: case VT_DISPATCH: *u = v->punkVal; return true;
+    case VT_UNKNOWN | VT_BYREF: case VT_DISPATCH | VT_BYREF: *u = v->byref ? *(tt::IUnknown **)v->byref : nullptr; return true;
+    case VT_EMPTY: case VT_NULL: *u = nullptr; return true;
+    case VT_VARIANT | VT_BYREF: return v->pvarVal && unk_of(v->pvarVal, u);
+    }
+    return false;
+}
+HRESULT change(VARIANT *dst, const VARIANT *src, VARTYPE vt)
+{
+    if (src->vt == (VT_VARIANT | VT_BYREF) && src->pvarVal) src = src->pvarVal;
+    if (src->vt == VT_ERROR && src->scode == DISP_E_PARAMNOTFOUND) { tt_VariantInit(dst); dst->vt = vt; return S_OK; }   /* a missing optional: zero */
+    return tt_VariantChangeType(dst, src, 0, vt);
+}
+/* one argument of the parameter type td from the caller's sv */
+HRESULT coerce(ITypeInfo *owner, const TYPEDESC &td, VARIANT *sv, Slot &s, VARTYPE &vt, bool own)
+{
+    RType r;
+    HRESULT hr;
+    if (td.vt == VT_PTR) {
+        if ((hr = resolve(owner, *td.lptdesc, r)) < 0) return hr;
+        if (!(r.iface && td.lptdesc->vt == VT_USERDEFINED)) {   /* (IFoo * is the interface itself, below) */
+            VARTYPE want = r.vt;
+            vt = (VARTYPE)(VT_BYREF | want);
+            if (want == VT_VARIANT) {
+                if (own) {   /* a default or "missing": a copy of the callee's own, not the library's (review 110-2 F4) */
+                    if ((hr = tt_VariantCopy(&s.tmp, sv)) < 0) return hr;
+                    s.v.byref = &s.tmp;
+                } else s.v.byref = sv->vt == (VT_BYREF | VT_VARIANT) ? (void *)sv->pvarVal : (void *)sv;
+                return S_OK;
+            }
+            if (sv->vt == (VT_BYREF | want) || (r.iface && (sv->vt == (VT_BYREF | VT_UNKNOWN) || sv->vt == (VT_BYREF | VT_DISPATCH)))) { s.v.byref = sv->byref; return S_OK; }
+            if (sv->vt == (VT_BYREF | VT_VARIANT) && sv->pvarVal && sv->pvarVal->vt == want) { s.v.byref = &sv->pvarVal->llVal; return S_OK; }
+            if ((want & VT_ARRAY) && sv->vt == want) { s.v.byref = &sv->parray; return S_OK; }   /* SAFEARRAY(T) * from an array */
+            if (want == VT_RECORD || want == VT_CARRAY || want == VT_PTR || want == VT_USERDEFINED) {
+                if (sv->vt == VT_RECORD) { s.v.byref = sv->rec.pvRecord; return S_OK; }
+                return DISP_E_TYPEMISMATCH;
+            }
+            if ((hr = change(&s.tmp, sv, want == VT_LPWSTR ? (VARTYPE)VT_BSTR : want)) < 0) return hr;   /* by value: a copy (not written back) */
+            s.v.byref = &s.tmp.llVal;
+            return S_OK;
+        }
+    } else if ((hr = resolve(owner, td, r)) < 0) return hr;
+    if (r.iface) {   /* an interface pointer: the object's interface of that IID */
+        tt::IUnknown *u;
+        if (!unk_of(sv, &u)) return DISP_E_TYPEMISMATCH;
+        vt = VT_UNKNOWN;
+        if (u && !(r.iid == IID_IUnknown)) {
+            if (u->QueryInterface(r.iid, (void **)&s.qi) < 0) return DISP_E_TYPEMISMATCH;
+            u = s.qi;
+        }
+        s.v.punkVal = u;
+        return S_OK;
+    }
+    if (r.vt & VT_ARRAY) {   /* SAFEARRAY(T) by value: the caller's array */
+        vt = r.vt;
+        if (sv->vt == (VT_BYREF | VT_VARIANT) && sv->pvarVal) sv = sv->pvarVal;
+        if (sv->vt == r.vt) { s.v.parray = sv->parray; return S_OK; }
+        if (sv->vt == (VT_BYREF | r.vt) && sv->byref) { s.v.parray = *(SAFEARRAY **)sv->byref; return S_OK; }
+        return DISP_E_TYPEMISMATCH;
+    }
+    switch (r.vt) {
+    case VT_VARIANT:   /* by value: the caller's variant (the callee gets a copy of the structure) */
+        s.v = sv->vt == (VT_BYREF | VT_VARIANT) && sv->pvarVal ? *sv->pvarVal : *sv;
+        vt = VT_VARIANT;
+        return S_OK;
+    case VT_LPWSTR:
+        if ((hr = change(&s.tmp, sv, VT_BSTR)) < 0) return hr;
+        s.v.byref = s.tmp.bstrVal; vt = VT_LPWSTR;
+        return S_OK;
+    case VT_RECORD: case VT_CARRAY: case VT_LPSTR: case VT_PTR: case VT_USERDEFINED: case VT_VOID: return DISP_E_BADVARTYPE;
+    }
+    if ((hr = change(&s.tmp, sv, r.vt)) < 0) return hr;
+    s.v = s.tmp;   /* (the copy owns nothing: s.tmp is cleared afterwards) */
+    vt = r.vt;
+    return S_OK;
+}
+void fill_excepinfo(EXCEPINFO *ei, HRESULT code)
+{
+    if (!ei) return;
+    memset(ei, 0, sizeof *ei);
+    ei->scode = code;
+    typedef HRESULT (WINAPI *gei_t)(ULONG, tt::IUnknown **);
+    tt::IUnknown *u = nullptr;
+    if (fn<gei_t>("oleaut32", "GetErrorInfo")(0, &u) != S_OK || !u) return;
+    IErrorInfo *e = (IErrorInfo *)u;   /* GetErrorInfo hands out an IErrorInfo */
+    e->GetSource(&ei->bstrSource);
+    e->GetDescription(&ei->bstrDescription);
+    e->GetHelpFile(&ei->bstrHelpFile);
+    e->GetHelpContext(&ei->dwHelpContext);
+    e->Release();
+}
+} // namespace
+
+HRESULT WINAPI TypeInfoImpl::Invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *argerr)
+{
+    return invoke(inst, id, wflags, dp, res, ei, argerr);
+}
+HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *argerr)
+{
+    if (!inst || !dp || dp->cNamedArgs > dp->cArgs || (dp->cArgs && !dp->rgvarg) || (dp->cNamedArgs && !dp->rgdispidNamedArgs)) return E_INVALIDARG;
+    TypeInfoImpl *ti = iface();   /* a dual's dispatch view calls through its interface */
+    const Func *f = nullptr;
+    bool seen = false;
+    for (const Func &x : ti->t->funcs) {
+        if (x.memid != id) continue;
+        seen = true;
+        if (x.invkind & wflags) { f = &x; break; }
+    }
+    if (!f) {
+        BaseCall bc;
+        if (bc.ok && !seen && ti->kind == TKIND_INTERFACE && !ti->t->impls.empty()) {   /* inherited */
+            HREFTYPE h; ITypeInfo *b = nullptr;
+            if (ti->GetRefTypeOfImplType(0, &h) >= 0 && ti->GetRefTypeInfo(h, &b) >= 0) {
+                HRESULT hr = b->Invoke(inst, id, wflags, dp, res, ei, argerr);
+                b->Release();
+                return hr;
+            }
+        }
+        return DISP_E_MEMBERNOTFOUND;
+    }
+    if (ti->kind == TKIND_DISPATCH || f->funckind == FUNC_DISPATCH) {   /* a dispinterface: through the object's IDispatch */
+        IDispatch *d = nullptr;
+        if (((tt::IUnknown *)inst)->QueryInterface(IID_IDispatch_, (void **)&d) < 0 || !d) return DISP_E_MEMBERNOTFOUND;
+        static const GUID null_iid{};
+        HRESULT hr = d->Invoke(id, null_iid, 0, wflags, dp, res, ei, argerr);
+        d->Release();
+        return hr;
+    }
+    if (ti->kind != TKIND_INTERFACE || (f->funckind != FUNC_PUREVIRTUAL && f->funckind != FUNC_VIRTUAL)) return DISP_E_MEMBERNOTFOUND;
+    size_t np = f->params.size();
+    auto is_in = [&](size_t a) { return !(f->params[a].flags & (PARAMFLAG_FRETVAL | PARAMFLAG_FLCID)); };
+    size_t nin = 0, last_in = np;
+    for (size_t a = 0; a < np; a++) if (is_in(a)) { nin++; last_in = a; }
+    if (dp->cArgs > nin) return DISP_E_BADPARAMCOUNT;
+    std::vector<int> src(np, -1);   /* the rgvarg index of each parameter */
+    for (UINT i = 0; i < dp->cNamedArgs; i++) {
+        DISPID nd = dp->rgdispidNamedArgs[i];
+        size_t a;
+        if (nd == DISPID_PROPERTYPUT && (wflags & (INVOKE_PROPERTYPUT | INVOKE_PROPERTYPUTREF)) && last_in < np) a = last_in;
+        else if (nd >= 0 && (size_t)nd < np && is_in((size_t)nd)) a = (size_t)nd;
+        else { if (argerr) *argerr = i; return DISP_E_PARAMNOTFOUND; }
+        if (src[a] != -1) { if (argerr) *argerr = i; return DISP_E_PARAMNOTFOUND; }
+        src[a] = (int)i;
+    }
+    UINT npos = dp->cArgs - dp->cNamedArgs, k = 0;
+    for (size_t a = 0; a < np && k < npos; a++)   /* positional arguments, last first in rgvarg */
+        if (is_in(a) && src[a] == -1) src[a] = (int)(dp->cArgs - 1 - k++);
+    if (k < npos) return DISP_E_BADPARAMCOUNT;
+    std::vector<Slot> sl(np);
+    std::vector<VARTYPE> vts(np);
+    std::vector<VARIANT *> ptrs(np);
+    VARIANT rv; tt_VariantInit(&rv);
+    VARTYPE rv_vt = VT_EMPTY;
+    bool rv_variant = false, has_rv = false;
+    HRESULT hr = S_OK;
+    for (size_t a = 0; a < np; a++) { tt_VariantInit(&sl[a].v); tt_VariantInit(&sl[a].tmp); sl[a].qi = nullptr; ptrs[a] = &sl[a].v; }
+    for (size_t a = 0; a < np && hr >= 0; a++) {
+        const Param &p = f->params[a];
+        Slot &s = sl[a];
+        if (p.flags & PARAMFLAG_FLCID) { vts[a] = VT_I4; s.v.lVal = 0x400 /* LOCALE_USER_DEFAULT */; continue; }
+        if (p.flags & PARAMFLAG_FRETVAL) {
+            RType r;
+            if (p.td.vt != VT_PTR) { hr = DISP_E_BADVARTYPE; break; }
+            if ((hr = resolve(ti, *p.td.lptdesc, r)) < 0) break;
+            has_rv = true;
+            vts[a] = VT_BYREF | VT_I4;
+            /* review 110-2 F3: a DECIMAL fills the whole VARIANT; a record has no storage here (no IRecordInfo yet):
+             * refused before the call instead of written over the stack */
+            if (r.vt == VT_VARIANT) { rv_variant = true; VARIANT *t = res ? res : &rv; tt_VariantInit(t); s.v.byref = t; }
+            else if (r.vt == VT_DECIMAL) { rv_vt = VT_DECIMAL; s.v.byref = &rv; }
+            else if (r.vt == VT_RECORD || r.vt == VT_CARRAY || r.vt == VT_PTR || r.vt == VT_VOID || r.vt == VT_USERDEFINED) { hr = DISP_E_BADVARTYPE; break; }
+            else { rv_vt = r.vt; s.v.byref = &rv.llVal; }
+            continue;
+        }
+        VARIANT missing; tt_VariantInit(&missing);
+        VARIANT *sv = src[a] >= 0 ? &dp->rgvarg[src[a]] : nullptr;
+        if (!sv) {
+            if ((p.flags & PARAMFLAG_FHASDEFAULT) && p.def.vt != VT_EMPTY) sv = const_cast<VARIANT *>(&p.def);
+            else if (p.flags & (PARAMFLAG_FOPT | PARAMFLAG_FHASDEFAULT)) { missing.vt = VT_ERROR; missing.scode = DISP_E_PARAMNOTFOUND; sv = &missing; }
+            else { hr = DISP_E_PARAMNOTOPTIONAL; break; }
+        }
+        if ((hr = coerce(ti, p.td, sv, s, vts[a], src[a] < 0)) < 0 && argerr && src[a] >= 0) *argerr = (UINT)src[a];
+    }
+    if (hr >= 0) {
+        RType rt;
+        VARTYPE rvt = VT_EMPTY;
+        if (f->ret.vt != VT_VOID && f->ret.vt != VT_HRESULT) {
+            hr = resolve(ti, f->ret, rt);
+            rvt = rt.vt;
+        } else if (f->ret.vt == VT_HRESULT) rvt = VT_ERROR;
+        VARIANT out; tt_VariantInit(&out);
+        if (hr >= 0) hr = tt_DispCallFunc(inst, (ULONG_PTR)(USHORT)f->oVft, f->callconv, rvt, (UINT)np, vts.data(), ptrs.data(), &out);
+        if (hr >= 0 && f->ret.vt == VT_HRESULT) {
+            if (out.scode < 0) {   /* the method failed: DISP_E_EXCEPTION with its error (and error object) */
+                fill_excepinfo(ei, out.scode);
+                if (!rv_variant) rv.vt = VT_EMPTY;
+                else if (!res) tt_VariantClear(&rv);
+                hr = DISP_E_EXCEPTION;
+            } else if (has_rv && !rv_variant) {
+                rv.vt = rv_vt;
+                if (res) *res = rv; else tt_VariantClear(&rv);
+            } else if (rv_variant && !res) tt_VariantClear(&rv);
+        } else if (hr >= 0) {
+            if (res && rvt != VT_EMPTY) *res = out;
+            else tt_VariantClear(&out);
+        }
+    }
+    for (Slot &s : sl) { tt_VariantClear(&s.tmp); if (s.qi) s.qi->Release(); }
+    return hr;
+}
+
+/* ================================================================== loading */
+namespace {
+bool full_path(const WCHAR *f) { return (f[0] == '\\' && f[1] == '\\') || (f[0] && f[1] == ':'); }
+/* the full path of an existing file: as given when it names a directory, else searched (program directory, system
+ * directories, PATH) */
+bool find_file(const WCHAR *name, WCHAR *out, DWORD n)
+{
+    bool dir = false;
+    for (const WCHAR *c = name; *c; c++) dir |= *c == '\\' || *c == '/' || *c == ':';
+    DWORD k;
+    if (dir) k = fn<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "GetFullPathNameW")(name, n, out, nullptr);
+    else k = fn<DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "SearchPathW")(nullptr, name, nullptr, n, out, nullptr);
+    if (!k || k >= n) return false;
+    DWORD a = fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW")(out);
+    return a != 0xFFFFFFFFu && !(a & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */);
+}
+HRESULT file_bytes(const WCHAR *path, int res, std::vector<uint8_t> &d)
+{
+    char *u = tt_w2u(path, -1);
+    char *unix_path = u ? tt_win_to_unix(u) : nullptr;
+    free(u);
+    if (!unix_path) return TYPE_E_CANTLOADLIBRARY;
+    FILE *fp = fopen(unix_path, "rbe");
+    free(unix_path);
+    if (!fp) return TYPE_E_CANTLOADLIBRARY;
+    char mz[2] = { 0, 0 };
+    bool pe = fread(mz, 1, 2, fp) == 2 && mz[0] == 'M' && mz[1] == 'Z';
+    fclose(fp);
+    if (pe) return read_resource(path, res, d);
+    if (res != 1) return TYPE_E_CANTLOADLIBRARY;   /* a resource number of a file that has none */
+    return read_file(path, d);
+}
+}
+
+HRESULT register_typelib(ITypeLib *tl, const WCHAR *path, const WCHAR *helpdir, bool user);
+static bool per_user_registration;
+
+HRESULT tt_load_typelib(const WCHAR *file, DWORD regkind, ITypeLib **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = nullptr;
+    if (!file || regkind > REGKIND_NONE) return E_INVALIDARG;
+    size_t n = tt_wcslen(file);
+    if (!n || n >= 1024) return TYPE_E_CANTLOADLIBRARY;
+    WCHAR name[1024], full[1024];
+    memcpy(name, file, (n + 1) * sizeof(WCHAR));
+    int res = 1;
+    if (!find_file(name, full, 1024)) {   /* "file.dll\2": the type library resource 2 */
+        WCHAR *bs = nullptr;
+        for (WCHAR *c = name; *c; c++) if (*c == '\\') bs = c;
+        if (!bs || !bs[1]) return TYPE_E_CANTLOADLIBRARY;
+        long v = 0;
+        for (WCHAR *c = bs + 1; *c; c++) { if (*c < '0' || *c > '9' || v > 0xFFFF) return TYPE_E_CANTLOADLIBRARY; v = v * 10 + (*c - '0'); }
+        if (!v || v > 0xFFFF) return TYPE_E_CANTLOADLIBRARY;
+        *bs = 0; res = (int)v;
+        if (!find_file(name, full, 1024)) return TYPE_E_CANTLOADLIBRARY;
+    }
+    std::basic_string<WCHAR> key;
+    for (const WCHAR *c = full; *c; c++) key.push_back(*c >= 'a' && *c <= 'z' ? (WCHAR)(*c - 32) : *c);
+    key.push_back('\\'); key.push_back((WCHAR)res);
+    TypeLibImpl *tl = nullptr;
+    {
+        tt::ScopedLock l(cache_lock);
+        for (TypeLibImpl *c = cache_head; c; c = c->next) {
+            if (c->key != key) continue;
+            LONG r = __atomic_load_n(&c->refs, __ATOMIC_ACQUIRE);
+            while (r > 0 && !__atomic_compare_exchange_n(&c->refs, &r, r + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+            if (r > 0) { tl = c; break; }   /* (0: on its way out) */
+        }
+    }
+    if (!tl) {
+        tl = new TypeLibImpl;
+        HRESULT hr = file_bytes(full, res, tl->L.d);
+        Reader rd(tl->L);
+        if (hr >= 0 && !rd.parse()) {
+            hr = TYPE_E_CANTLOADLIBRARY;
+            TT_TRACE("oleaut32: %s is no type library Titania can read\n", tt::U8(full).c_str());
+        }
+        if (hr < 0) { delete tl; return hr; }
+        tl->finish();
+        tl->key = key;
+        tt::ScopedLock l(cache_lock);
+        tl->next = cache_head;
+        cache_head = tl;
+    }
+    if (regkind == REGKIND_REGISTER || (regkind == REGKIND_DEFAULT && !full_path(file))) {
+        HRESULT hr = register_typelib(tl, full, nullptr, per_user_registration);
+        if (hr < 0) { tl->Release(); return hr; }
+    }
+    *out = tl;
+    return S_OK;
+}
+
+/* ================================================================== registration */
+namespace {
+typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+typedef LONG (WINAPI *create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
+typedef LONG (WINAPI *setv_t)(HANDLE, const WCHAR *, DWORD, DWORD, const void *, DWORD);
+typedef LONG (WINAPI *getv_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
+typedef LONG (WINAPI *enum_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
+typedef LONG (WINAPI *del_t)(HANDLE, const WCHAR *);
+typedef LONG (WINAPI *delex_t)(HANDLE, const WCHAR *, DWORD, DWORD);
+typedef LONG (WINAPI *close_t)(HANDLE);
+const WCHAR empty[1] = { 0 }, version_w[] = { 'V', 'e', 'r', 's', 'i', 'o', 'n', 0 };
+const HANDLE HKCR = (HANDLE)(ULONG_PTR)0x80000000, HKCU = (HANDLE)(ULONG_PTR)0x80000001;
+struct Reg {
+    HANDLE root; const char *prefix;   /* HKCR, or HKCU\Software\Classes */
+    DWORD view;                        /* 0, KEY_WOW64_32KEY or KEY_WOW64_64KEY */
+    explicit Reg(bool user, DWORD v = 0) : root(user ? HKCU : HKCR), prefix(user ? "Software\\Classes\\" : ""), view(v) {}
+    std::basic_string<WCHAR> k(const char *sub) const { std::string s = std::string(prefix) + sub; return std::basic_string<WCHAR>(tt::U16(s.c_str()).c_str()); }
+    bool set(const char *sub, const WCHAR *vname, const WCHAR *val) const
+    {
+        HANDLE h;
+        if (fn<create_t>("advapi32", "RegCreateKeyExW")(root, k(sub).c_str(), 0, nullptr, 0, 0xF003F | view, nullptr, &h, nullptr)) return false;
+        bool ok = !fn<setv_t>("advapi32", "RegSetValueExW")(h, vname, 0, 1 /* REG_SZ */, val ? val : empty, (DWORD)((val ? tt_wcslen(val) : 0) + 1) * 2);
+        fn<close_t>("advapi32", "RegCloseKey")(h);
+        return ok;
+    }
+    bool set(const char *sub, const char *val) const { return set(sub, nullptr, tt::U16(val).c_str()); }
+    bool get(const char *sub, WCHAR *out, DWORD bytes) const
+    {
+        out[0] = 0;
+        return !fn<getv_t>("advapi32", "RegGetValueW")(root, k(sub).c_str(), nullptr, 2 /* RRF_RT_REG_SZ */ | rrf_view(), nullptr, out, &bytes);
+    }
+    DWORD rrf_view() const { return view == 0x200 ? 0x20000 : view == 0x100 ? 0x10000 : 0; }   /* RRF_SUBKEY_WOW64xxKEY */
+    int subkeys(const char *sub) const   /* -1: no such key */
+    {
+        HANDLE h;
+        if (fn<open_t>("advapi32", "RegOpenKeyExW")(root, k(sub).c_str(), 0, 0x20019 | view, &h)) return -1;
+        int n = 0; WCHAR nm[256];
+        for (;; n++) { DWORD l = 256; if (fn<enum_t>("advapi32", "RegEnumKeyExW")(h, (DWORD)n, nm, &l, nullptr, nullptr, nullptr, nullptr)) break; }
+        fn<close_t>("advapi32", "RegCloseKey")(h);
+        return n;
+    }
+    void del(const char *sub) const { fn<delex_t>("advapi32", "RegDeleteKeyExW")(root, k(sub).c_str(), view, 0); }
+    void del_tree(const char *sub) const { if (!fn<del_t>("advapi32", "RegDeleteTreeW")(root, k(sub).c_str())) del(sub); }
+};
+void gstr(const GUID &g, char *b)
+{
+    snprintf(b, 40, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", (unsigned)g.d1, g.d2, g.d3, g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
+}
+const char *platform(int syskind) { return syskind == SYS_WIN64 ? "win64" : syskind == SYS_WIN32 ? "win32" : syskind == SYS_WIN16 ? "win16" : nullptr; }
+/* the automation interfaces of a library: (IID, name, dispinterface?) */
+template <class F> void each_oa_interface(ITypeLib *tl, F f)
+{
+    for (UINT i = 0, n = tl->GetTypeInfoCount(); i < n; i++) {
+        ITypeInfo *ti = nullptr; TYPEATTR *a = nullptr;
+        if (tl->GetTypeInfo(i, &ti) < 0) continue;
+        if (ti->GetTypeAttr(&a) >= 0) {
+            if ((a->typekind == TKIND_INTERFACE && (a->wTypeFlags & TYPEFLAG_FOLEAUTOMATION)) || a->typekind == TKIND_DISPATCH) {
+                BSTR nm = nullptr;
+                ti->GetDocumentation(MEMBERID_NIL, &nm, nullptr, nullptr, nullptr);
+                f(a->guid, nm, a->typekind == TKIND_DISPATCH && !(a->wTypeFlags & TYPEFLAG_FDUAL));
+                tt_SysFreeString(nm);
+            }
+            ti->ReleaseTypeAttr(a);
+        }
+        ti->Release();
+    }
+}
+} // namespace
+
+/* HKCR\TypeLib\{libid}\<maj>.<min> (its help string or name), its FLAGS and HELPDIR subkeys and <lcid>\win32|win64 =
+ * path; for every automation interface Interface\{iid} with ProxyStubClsid(32) = the type library marshaller
+ * (PSOAInterface; PSDispatch for a dispinterface) and TypeLib = the library and its version */
+HRESULT register_typelib(ITypeLib *tl, const WCHAR *path, const WCHAR *helpdir, bool user)
+{
+    if (!tl || !path) return E_INVALIDARG;
+    TLIBATTR *a = nullptr;
+    HRESULT hr = tl->GetLibAttr(&a);
+    if (hr < 0) return hr;
+    const char *plat = platform(a->syskind);
+    if (!plat) { tl->ReleaseTLibAttr(a); return TYPE_E_REGISTRYACCESS; }
+    Reg r(user);
+    char lib[40], ver[16], key[200];
+    gstr(a->guid, lib);
+    snprintf(ver, sizeof ver, "%x.%x", a->wMajorVerNum, a->wMinorVerNum);
+    BSTR name = nullptr, doc = nullptr;
+    tl->GetDocumentation(-1, &name, &doc, nullptr, nullptr);
+    bool ok = true;
+    snprintf(key, sizeof key, "TypeLib\\%s\\%s", lib, ver);
+    ok &= r.set(key, nullptr, doc && *doc ? doc : name);
+    snprintf(key, sizeof key, "TypeLib\\%s\\%s\\FLAGS", lib, ver);
+    char fl[16]; snprintf(fl, sizeof fl, "%u", a->wLibFlags);
+    ok &= r.set(key, fl);
+    snprintf(key, sizeof key, "TypeLib\\%s\\%s\\HELPDIR", lib, ver);
+    std::basic_string<WCHAR> dir;
+    if (helpdir) dir = helpdir;
+    else {   /* the library's directory */
+        dir = path;
+        size_t s = dir.find_last_of(u'\\');
+        dir.resize(s == std::basic_string<WCHAR>::npos ? 0 : s);
+    }
+    ok &= r.set(key, nullptr, dir.c_str());
+    snprintf(key, sizeof key, "TypeLib\\%s\\%s\\%lx\\%s", lib, ver, (unsigned long)a->lcid, plat);
+    ok &= r.set(key, nullptr, path);
+    tt_SysFreeString(name); tt_SysFreeString(doc);
+    /* Interface is a redirected key: the interfaces go into both registry views, so that a process of the other
+     * architecture marshals them too (Windows; the library's own key is shared) */
+    for (DWORD view : { 0u, TT_64 ? 0x200u /* KEY_WOW64_32KEY */ : 0x100u /* KEY_WOW64_64KEY */ }) {
+        Reg ri(user, view);
+        each_oa_interface(tl, [&](const GUID &iid, BSTR nm, bool disp) {
+            char g[40], ps[40]; gstr(iid, g); gstr(disp ? CLSID_PSDispatch : CLSID_PSOAInterface, ps);
+            snprintf(key, sizeof key, "Interface\\%s", g);
+            ok &= ri.set(key, nullptr, nm);
+            snprintf(key, sizeof key, "Interface\\%s\\ProxyStubClsid", g); ok &= ri.set(key, ps);
+            snprintf(key, sizeof key, "Interface\\%s\\ProxyStubClsid32", g); ok &= ri.set(key, ps);
+            snprintf(key, sizeof key, "Interface\\%s\\TypeLib", g);
+            ok &= ri.set(key, lib);
+            ok &= ri.set(key, version_w, tt::U16(ver).c_str());
+        });
+    }
+    tl->ReleaseTLibAttr(a);
+    return ok ? S_OK : TYPE_E_REGISTRYACCESS;
+}
+
+static HRESULT unregister_typelib(const GUID *g, WORD ma, WORD mi, LCID lcid, int syskind, bool user)
+{
+    if (!g) return E_INVALIDARG;
+    const char *plat = platform(syskind);
+    if (!plat) return E_INVALIDARG;
+    Reg r(user);
+    char lib[40], vkey[120], key[200];
+    gstr(*g, lib);
+    snprintf(vkey, sizeof vkey, "TypeLib\\%s\\%x.%x", lib, ma, mi);
+    if (r.subkeys(vkey) < 0) return TYPE_E_REGISTRYACCESS;
+    snprintf(key, sizeof key, "%s\\%lx\\%s", vkey, (unsigned long)lcid, plat);
+    WCHAR path[1024];
+    if (!r.get(key, path, sizeof path)) return TYPE_E_REGISTRYACCESS;
+    ITypeLib *tl = nullptr;
+    if (tt_load_typelib(path, REGKIND_NONE, &tl) >= 0) {   /* its interfaces, where they still name this library */
+        for (DWORD view : { 0u, TT_64 ? 0x200u : 0x100u }) {   /* both views, as registered */
+            Reg ri(user, view);
+            each_oa_interface(tl, [&](const GUID &iid, BSTR, bool) {
+                char ig[40], ik[120]; WCHAR v[64];
+                gstr(iid, ig);
+                snprintf(ik, sizeof ik, "Interface\\%s\\TypeLib", ig);
+                if (!ri.get(ik, v, sizeof v) || !wieq(v, tt::U16(lib).c_str())) return;
+                snprintf(ik, sizeof ik, "Interface\\%s\\ProxyStubClsid", ig); ri.del(ik);
+                snprintf(ik, sizeof ik, "Interface\\%s\\ProxyStubClsid32", ig); ri.del(ik);
+                snprintf(ik, sizeof ik, "Interface\\%s\\TypeLib", ig); ri.del(ik);
+                snprintf(ik, sizeof ik, "Interface\\%s", ig);
+                if (!ri.subkeys(ik)) ri.del(ik);
+            });
+        }
+        tl->Release();
+    }
+    r.del(key);
+    snprintf(key, sizeof key, "%s\\%lx", vkey, (unsigned long)lcid);
+    if (!r.subkeys(key)) r.del(key);
+    /* no LCID left: the version goes (with FLAGS and HELPDIR), then the library key when it is empty */
+    int left = r.subkeys(vkey);
+    snprintf(key, sizeof key, "%s\\FLAGS", vkey); left -= r.subkeys(key) >= 0;
+    snprintf(key, sizeof key, "%s\\HELPDIR", vkey); left -= r.subkeys(key) >= 0;
+    if (left <= 0) r.del_tree(vkey);
+    snprintf(key, sizeof key, "TypeLib\\%s", lib);
+    if (!r.subkeys(key)) r.del(key);
+    return S_OK;
+}
+
+/* HKCR\TypeLib\{guid}\<maj>.<min>\<lcid>\win32|win64: the version is the major one asked for with that minor, else the
+ * highest minor of that major, also one below the minor asked (review 110 R3; 0xFFFF.0xFFFF: the highest of all); the
+ * LCID, then its primary language, then 0; this process's platform first, then the other one */
+static HRESULT typelib_path(const GUID *g, WORD ma, WORD mi, LCID lcid, const char *plat, BSTR *path)
+{
+    char lib[40], k[80];
+    gstr(*g, lib);
+    snprintf(k, sizeof k, "TypeLib\\%s", lib);
+    HANDLE hk;
+    if (fn<open_t>("advapi32", "RegOpenKeyExW")(HKCR, tt::U16(k).c_str(), 0, 0x20019 /* KEY_READ */, &hk)) return TYPE_E_LIBNOTREGISTERED;
+    long best_ma = -1, best_mi = -1;
+    WCHAR name[64];
+    for (DWORD i = 0;; i++) {
+        DWORD n = 64;
+        if (fn<enum_t>("advapi32", "RegEnumKeyExW")(hk, i, name, &n, nullptr, nullptr, nullptr, nullptr)) break;
+        char a[64]; tt_utf16_to_utf8(name, -1, a, sizeof a);
+        char *e; unsigned long vma = strtoul(a, &e, 16), vmi;
+        if (*e != '.') continue;
+        vmi = strtoul(e + 1, &e, 16);
+        if (*e || vma > 0xFFFF || vmi > 0xFFFF) continue;
+        if (ma == 0xFFFF && mi == 0xFFFF) {
+            if ((long)vma > best_ma || ((long)vma == best_ma && (long)vmi > best_mi)) { best_ma = (long)vma; best_mi = (long)vmi; }
+        } else if (vma == ma) {
+            best_ma = (long)vma;
+            if (vmi == mi) { best_mi = (long)vmi; break; }
+            if ((long)vmi > best_mi) best_mi = (long)vmi;
+        }
+    }
+    HRESULT hr = TYPE_E_LIBNOTREGISTERED;
+    if (best_ma >= 0 && best_mi >= 0) {
+        LCID tries[3] = { lcid, lcid & 0x3FF, 0 };
+        for (int t = 0; t < 3 && hr != S_OK; t++) {
+            if (t && tries[t] == tries[t - 1]) continue;
+            char sub[64]; snprintf(sub, sizeof sub, "%lx.%lx\\%lx\\%s", best_ma, best_mi, (unsigned long)tries[t], plat);
+            WCHAR val[1024]; DWORD n = sizeof val;
+            if (!fn<getv_t>("advapi32", "RegGetValueW")(hk, tt::U16(sub).c_str(), nullptr, 2 /* RRF_RT_REG_SZ */, nullptr, val, &n) && val[0]) {
+                *path = tt_SysAllocString(val);
+                hr = *path ? S_OK : E_OUTOFMEMORY;
+            }
+        }
+    }
+    fn<close_t>("advapi32", "RegCloseKey")(hk);
+    return hr;
+}
+static WINAPI HRESULT tt_QueryPathOfRegTypeLib(const GUID *g, WORD ma, WORD mi, LCID l, BSTR *p)
+{
+    if (!g || !p) return E_INVALIDARG;
+    *p = NULL;
+    HRESULT hr = typelib_path(g, ma, mi, l, TT_64 ? "win64" : "win32", p);
+    return hr == TYPE_E_LIBNOTREGISTERED ? typelib_path(g, ma, mi, l, TT_64 ? "win32" : "win64", p) : hr;
+}
+static HRESULT load_reg_typelib(const GUID &g, WORD ma, WORD mi, LCID lcid, ITypeLib **out)
+{
+    BSTR path = nullptr;
+    HRESULT hr = tt_QueryPathOfRegTypeLib(&g, ma, mi, lcid, &path);
+    if (hr < 0) return hr;
+    hr = tt_load_typelib(path, REGKIND_NONE, out);
+    tt_SysFreeString(path);
+    return hr;
+}
+
+/* ================================================================== exports */
+static WINAPI HRESULT tt_LoadTypeLibEx(const WCHAR *f, DWORD kind, ITypeLib **tl) { return tt_load_typelib(f, kind, tl); }
+static WINAPI HRESULT tt_LoadTypeLib(const WCHAR *f, ITypeLib **tl) { return tt_load_typelib(f, REGKIND_DEFAULT, tl); }
+static WINAPI HRESULT tt_LoadRegTypeLib(const GUID *g, WORD ma, WORD mi, LCID l, ITypeLib **tl)
+{
+    if (!tl) return E_INVALIDARG;
+    *tl = nullptr;
+    if (!g) return E_INVALIDARG;
+    return load_reg_typelib(*g, ma, mi, l, tl);
+}
+static WINAPI HRESULT tt_RegisterTypeLib(ITypeLib *tl, const WCHAR *path, const WCHAR *help) { return register_typelib(tl, path, help, per_user_registration); }
+static WINAPI HRESULT tt_RegisterTypeLibForUser(ITypeLib *tl, WCHAR *path, WCHAR *help) { return register_typelib(tl, path, help, true); }
+static WINAPI HRESULT tt_UnRegisterTypeLib(const GUID *g, WORD ma, WORD mi, LCID l, int sk) { return unregister_typelib(g, ma, mi, l, sk, per_user_registration); }
+static WINAPI HRESULT tt_UnRegisterTypeLibForUser(const GUID *g, WORD ma, WORD mi, LCID l, int sk) { return unregister_typelib(g, ma, mi, l, sk, true); }
+/* RegisterTypeLib and UnRegisterTypeLib then write HKCU\Software\Classes (Vista+, for processes without admin rights) */
+static WINAPI void tt_OaEnablePerUserTLibRegistration(void) { per_user_registration = true; }
+static WINAPI void tt_ClearCustData(CUSTDATA *c)
+{
+    if (!c) return;
+    for (DWORD i = 0; i < c->cCustData && c->prgCustData; i++) tt_VariantClear(&c->prgCustData[i].varValue);
+    fn<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(c->prgCustData);
+    c->prgCustData = nullptr; c->cCustData = 0;
+}
+static WINAPI HRESULT tt_DispGetIDsOfNames(ITypeInfo *ti, WCHAR **names, UINT n, DISPID *ids)
+{
+    if (!ti) return E_INVALIDARG;
+    return ti->GetIDsOfNames(names, n, ids);
+}
+static WINAPI HRESULT tt_DispInvoke(void *self, ITypeInfo *ti, DISPID id, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *argerr)
+{
+    if (!ti) return E_INVALIDARG;
+    return ti->Invoke(self, id, flags, dp, res, ei, argerr);
+}
+/* argument `pos` (a named argument with that DISPID first, else the positional one) as vt */
+static WINAPI HRESULT tt_DispGetParam(DISPPARAMS *dp, UINT pos, VARTYPE vt, VARIANT *res, UINT *argerr)
+{
+    if (!dp || !res) return E_INVALIDARG;
+    if (dp->cNamedArgs > dp->cArgs || (dp->cArgs && !dp->rgvarg)) return E_INVALIDARG;
+    int idx = -1;
+    for (UINT i = 0; i < dp->cNamedArgs && dp->rgdispidNamedArgs; i++) if (dp->rgdispidNamedArgs[i] == (DISPID)pos) { idx = (int)i; break; }
+    if (idx < 0) {
+        UINT npos = dp->cArgs - dp->cNamedArgs;
+        if (pos >= npos) return DISP_E_PARAMNOTFOUND;
+        idx = (int)(dp->cArgs - 1 - pos);
+    }
+    HRESULT hr = tt_VariantChangeType(res, &dp->rgvarg[idx], 0, vt);
+    if ((hr == DISP_E_TYPEMISMATCH || hr == DISP_E_OVERFLOW) && argerr) *argerr = (UINT)idx;
+    return hr;
+}
+
+/* ------------------------------------------------------------------ CreateStdDispatch */
+class StdDispatch;
+struct StdDispInner final : tt::IUnknown {
+    StdDispatch *o;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+};
+class StdDispatch final : public IDispatch {
+public:
+    LONG refs = 1;
+    tt::IUnknown *outer;   /* the controlling unknown (the inner one when not aggregated) */
+    void *self; ITypeInfo *ti;
+    StdDispInner inner;
+    StdDispatch(tt::IUnknown *o, void *s, ITypeInfo *t) : outer(o ? o : &inner), self(s), ti(t) { inner.o = this; ti->AddRef(); }
+    ~StdDispatch() { ti->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return outer->QueryInterface(iid, out); }
+    ULONG WINAPI AddRef() override { return outer->AddRef(); }
+    ULONG WINAPI Release() override { return outer->Release(); }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n) return E_INVALIDARG; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (i) return DISP_E_BADINDEX;
+        ti->AddRef(); *out = ti;
+        return S_OK;
+    }
+    HRESULT WINAPI GetIDsOfNames(const GUID &iid, WCHAR **names, UINT n, LCID, DISPID *ids) override
+    {
+        static const GUID null_iid{};
+        if (!(iid == null_iid)) return DISP_E_UNKNOWNINTERFACE;
+        return ti->GetIDsOfNames(names, n, ids);
+    }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &iid, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override
+    {
+        static const GUID null_iid{};
+        if (!(iid == null_iid)) return DISP_E_UNKNOWNINTERFACE;
+        return ti->Invoke(self, id, flags, dp, res, ei, argerr);
+    }
+};
+HRESULT WINAPI StdDispInner::QueryInterface(const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (iid == IID_IUnknown) { AddRef(); *out = this; return S_OK; }
+    if (iid == IID_IDispatch_) { AddRef(); *out = static_cast<IDispatch *>(o); return S_OK; }
+    *out = nullptr;
+    return E_NOINTERFACE;
+}
+ULONG WINAPI StdDispInner::AddRef() { return (ULONG)__atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL); }
+ULONG WINAPI StdDispInner::Release()
+{
+    LONG r = __atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+    if (!r) delete o;
+    return (ULONG)r;
+}
+/* *out: the object's own (inner) IUnknown; its IDispatch calls ptinfo->Invoke on pvThis */
+static WINAPI HRESULT tt_CreateStdDispatch(tt::IUnknown *outer, void *self, ITypeInfo *ti, tt::IUnknown **out)
+{
+    if (!self || !ti || !out) { if (out) *out = nullptr; return E_INVALIDARG; }
+    StdDispatch *d = new StdDispatch(outer, self, ti);
+    *out = &d->inner;
+    return S_OK;
+}
+
+TT_EXPORTS("oleaut32", oleaut32_typelib,
+    TT_X(LoadTypeLib), TT_X(LoadTypeLibEx), TT_X(LoadRegTypeLib), TT_X(RegisterTypeLib), TT_X(RegisterTypeLibForUser),
+    TT_X(UnRegisterTypeLib), TT_X(UnRegisterTypeLibForUser), TT_X(QueryPathOfRegTypeLib), TT_X(OaEnablePerUserTLibRegistration),
+    TT_X(ClearCustData), TT_X(DispGetIDsOfNames), TT_X(DispInvoke), TT_X(DispGetParam), TT_X(DispCallFunc), TT_X(CreateStdDispatch))

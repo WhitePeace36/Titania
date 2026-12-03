@@ -241,6 +241,7 @@ _other=$([ "$B" = build32 ] && echo build || echo build32)
 if [ -e "$_other/tests/comlocal_server.exe" ] && [ -e "$_other/tests/comlocal_ps.dll" ]; then
     run "comlocal across architectures (32 <-> 64-bit client and server)" "COMLOCAL OK" env TITANIA_STRICT=1 ../titania comlocal.exe cross
 else skip "comlocal across architectures" "build the other architecture's test-bins"; fi
+run "typelib (LoadTypeLib(Ex), ITypeLib/ITypeInfo/ITypeComp, RegisterTypeLib keys, Invoke/CreateStdDispatch, hostile files)" "TYPELIB OK" env TITANIA_STRICT=1 ../titania typelib.exe
 run "comlocal: malformed messages from a peer (bounded fuzz) and the private runtime directory checks" "COMLOCAL FUZZ OK" env TITANIA_STRICT=1 taskset -c 0-3 python3 -I ../../tests/comlocal_fuzz.py ../titania
 # the parser harnesses (make fuzz, tests/fuzz/): every committed input once, when they are built and up to date
 # (stale harnesses would test old code, a build-fuzz/ from before a harness was added lacks it: make -q says so)

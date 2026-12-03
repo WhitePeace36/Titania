@@ -744,78 +744,7 @@ static WINAPI HRESULT tt_GetErrorInfo(ULONG reserved, IUnknown **out)
     return *out ? S_OK : S_FALSE;
 }
 static WINAPI HRESULT tt_CreateErrorInfo(void **out) { if (out) *out = NULL; return E_NOTIMPL; }
-static WINAPI HRESULT tt_LoadTypeLib(const WCHAR *f, void **tl) { (void)f; if (tl) *tl = NULL; return TYPE_E_CANTLOADLIBRARY; }
-static WINAPI HRESULT tt_LoadTypeLibEx(const WCHAR *f, int k, void **tl) { (void)k; return tt_LoadTypeLib(f, tl); }
-static WINAPI HRESULT tt_LoadRegTypeLib(const GUID *g, WORD ma, WORD mi, LCID l, void **tl) { (void)g; (void)ma; (void)mi; (void)l; if (tl) *tl = NULL; return TYPE_E_LIBNOTREGISTERED; }
-static WINAPI HRESULT tt_RegisterTypeLib(void *tl, const WCHAR *p, const WCHAR *h) { (void)tl; (void)p; (void)h; return S_OK; }
-static WINAPI HRESULT tt_UnRegisterTypeLib(const GUID *g, WORD ma, WORD mi, LCID l, int k) { (void)g; (void)ma; (void)mi; (void)l; (void)k; return S_OK; }
-/* HKCR\TypeLib\{guid}\<maj>.<min>\<lcid>\win32|win64: the version is the major one asked for with that minor, else the
- * highest minor of that major, also one below the minor asked (0xFFFF.0xFFFF: the highest of all); the LCID, then its primary
- * language, then 0; this process's platform first, then the other one (Wine's query_typelib_path) */
-static HRESULT typelib_path(const GUID *g, WORD ma, WORD mi, LCID lcid, const char *plat, BSTR *path)
-{
-    typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
-    typedef LONG (WINAPI *enum_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
-    typedef LONG (WINAPI *getv_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
-    typedef LONG (WINAPI *close_t)(HANDLE);
-    open_t ropen = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    enum_t renum = (enum_t)tt_builtin_lookup("advapi32", "RegEnumKeyExW");
-    getv_t rgv = (getv_t)tt_builtin_lookup("advapi32", "RegGetValueW");
-    close_t rclose = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
-    if (!ropen || !renum || !rgv || !rclose) return TYPE_E_LIBNOTREGISTERED;
-    char k[80];
-    snprintf(k, sizeof k, "TypeLib\\{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", (unsigned)g->d1, g->d2, g->d3,
-             g->d4[0], g->d4[1], g->d4[2], g->d4[3], g->d4[4], g->d4[5], g->d4[6], g->d4[7]);
-    WCHAR kw[80]; tt_utf8_to_utf16(k, -1, kw, 80);
-    HANDLE hk;
-    if (ropen((HANDLE)(ULONG_PTR)0x80000000, kw, 0, 0x20019 /* KEY_READ */, &hk)) return TYPE_E_LIBNOTREGISTERED;
-    long best_ma = -1, best_mi = -1;
-    WCHAR name[64];
-    for (DWORD i = 0;; i++) {
-        DWORD n = 64;
-        if (renum(hk, i, name, &n, nullptr, nullptr, nullptr, nullptr)) break;
-        char a[64]; tt_utf16_to_utf8(name, -1, a, sizeof a);
-        char *e; unsigned long vma = strtoul(a, &e, 16), vmi;
-        if (*e != '.') continue;
-        vmi = strtoul(e + 1, &e, 16);
-        if (*e || vma > 0xFFFF || vmi > 0xFFFF) continue;
-        if (ma == 0xFFFF && mi == 0xFFFF) {
-            if ((long)vma > best_ma || ((long)vma == best_ma && (long)vmi > best_mi)) { best_ma = (long)vma; best_mi = (long)vmi; }
-        } else if (vma == ma) {
-            best_ma = (long)vma;
-            if (vmi == mi) { best_mi = (long)vmi; break; }
-            if (best_mi != (long)mi && (long)vmi > best_mi) best_mi = (long)vmi;   /* review 110 R3: also below the one asked */
-        }
-    }
-    HRESULT hr = TYPE_E_LIBNOTREGISTERED;
-    if (best_ma >= 0 && best_mi >= 0) {
-        LCID tries[3] = { lcid, lcid & 0x3FF, 0 };
-        for (int t = 0; t < 3 && hr != S_OK; t++) {
-            if (t && tries[t] == tries[t - 1]) continue;
-            char sub[64]; snprintf(sub, sizeof sub, "%lx.%lx\\%lx\\%s", best_ma, best_mi, (unsigned long)tries[t], plat);
-            WCHAR sw[64]; tt_utf8_to_utf16(sub, -1, sw, 64);
-            WCHAR val[1024]; DWORD n = sizeof val;
-            if (!rgv(hk, sw, nullptr, 0x2 /* RRF_RT_REG_SZ */, nullptr, val, &n) && val[0]) {
-                *path = tt_SysAllocString(val);
-                hr = *path ? S_OK : E_OUTOFMEMORY;
-            }
-        }
-    }
-    rclose(hk);
-    return hr;
-}
-static WINAPI HRESULT tt_QueryPathOfRegTypeLib(const GUID *g, WORD ma, WORD mi, LCID l, BSTR *p)
-{
-    if (!g || !p) return E_INVALIDARG;
-    *p = NULL;
-    HRESULT hr = typelib_path(g, ma, mi, l, TT_64 ? "win64" : "win32", p);
-    return hr == TYPE_E_LIBNOTREGISTERED ? typelib_path(g, ma, mi, l, TT_64 ? "win32" : "win64", p) : hr;
-}
-static WINAPI HRESULT tt_DispGetIDsOfNames(void *ti, WCHAR **n, UINT c, DISPID *ids) { (void)ti; (void)n; for (UINT i = 0; i < c; i++) ids[i] = -1; return DISP_E_UNKNOWNNAME; }
-static WINAPI HRESULT tt_DispInvoke(void *t, void *ti, DISPID id, WORD f, DISPPARAMS *p, VARIANT *r, EXCEPINFO *e, UINT *a) { (void)t; (void)ti; (void)id; (void)f; (void)p; (void)r; (void)e; (void)a; return DISP_E_MEMBERNOTFOUND; }
-static WINAPI HRESULT tt_CreateStdDispatch(IUnknown *o, void *p, void *ti, IUnknown **d) { (void)o; (void)p; (void)ti; if (d) *d = NULL; return E_NOTIMPL; }
 static WINAPI ULONG tt_OaBuildVersion(void) { return 0x000A0000 | 22000; }
-static WINAPI void tt_OaEnablePerUserTLibRegistration(void) {}
 
 TT_EXPORTS("oleaut32", oleaut32,
     TT_X(SysAllocString), TT_X(SysAllocStringLen), TT_X(SysAllocStringByteLen), TT_X(SysReAllocString),
@@ -833,9 +762,6 @@ TT_EXPORTS("oleaut32", oleaut32,
     TT_X(SafeArrayUnlock), TT_X(SafeArrayAccessData), TT_X(SafeArrayUnaccessData), TT_X(SafeArrayPtrOfIndex),
     TT_X(SafeArrayPutElement), TT_X(SafeArrayGetElement), TT_X(SafeArrayCopy), TT_X(SafeArrayCopyData), TT_X(SafeArrayRedim),
     TT_X(SafeArraySetRecordInfo), TT_X(SafeArrayGetRecordInfo),
-    TT_X(CreateErrorInfo), TT_X(LoadTypeLib), TT_X(LoadTypeLibEx), TT_X(LoadRegTypeLib), TT_X(RegisterTypeLib),
-    TT_X(UnRegisterTypeLib), TT_X(QueryPathOfRegTypeLib), 
-    TT_X(DispGetIDsOfNames), TT_X(DispInvoke), TT_X(CreateStdDispatch), TT_X(OaBuildVersion),
-    TT_X(OaEnablePerUserTLibRegistration))
+    TT_X(CreateErrorInfo), TT_X(OaBuildVersion))
 /* ole32 owns the thread error object; oleaut32's exports of the same names resolve through the group */
 TT_EXPORTS("ole32", ole32_errorinfo, TT_X(SetErrorInfo), TT_X(GetErrorInfo))

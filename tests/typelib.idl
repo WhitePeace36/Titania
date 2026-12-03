@@ -1,0 +1,56 @@
+/* tests/typelib.c: the type library it loads, walks, registers and invokes through (widl makes the header and
+ * typelib_test.tlb; the test program also carries it as TYPELIB resources 1 and 2) */
+import "oaidl.idl";
+
+[uuid(5d9e2a10-3c4b-4f6e-8a71-2b3c4d5e6f01), version(1.2), helpstring("Titania type library test"), helpfile("tlbtest.hlp"), helpcontext(77)]
+library TitaniaTlbTest
+{
+    importlib("stdole2.tlb");
+
+    typedef [uuid(5d9e2a11-3c4b-4f6e-8a71-2b3c4d5e6f01)] enum TestShade { ShadeLight = 1, ShadeDark = 2, ShadeNeg = -5 } TestShade;
+    typedef struct TestPair { LONG a; LONG b; } TestPair;
+    typedef [public] LONG TestCount;
+
+    [object, uuid(5d9e2a12-3c4b-4f6e-8a71-2b3c4d5e6f01), dual, oleautomation, helpstring("dual interface")]
+    interface ITestDual : IDispatch
+    {
+        [id(1), helpstring("adds")] HRESULT Add([in] LONG a, [in] LONG b, [out, retval] LONG *sum);
+        [id(2), propget] HRESULT Name([out, retval] BSTR *name);
+        [id(2), propput] HRESULT Name([in] BSTR name);
+        [id(3)] HRESULT Opt([in, defaultvalue(7)] LONG d, [in, optional] VARIANT v, [out, retval] LONG *r);
+        [id(4)] HRESULT Mix([in] double x, [in] float y, [in] BSTR s, [in, out] LONG *io, [out, retval] double *r);
+        [id(5)] HRESULT Fail([in] LONG code);
+        [id(6)] HRESULT Shade([in] TestShade s, [in] TestCount c, [out, retval] LONG *r);
+        [id(7)] HRESULT Self([out, retval] ITestDual **me);
+        [id(8)] HRESULT Echo([in] VARIANT v, [out, retval] VARIANT *r);
+        [id(9)] HRESULT Big([in] LONGLONG a, [in] SHORT b, [in] BYTE c, [in] VARIANT_BOOL d, [in] double e, [in] LONG f, [out, retval] LONGLONG *r);
+        [id(10)] HRESULT Names([out, retval] SAFEARRAY(BSTR) *r);
+        [id(11)] HRESULT Sum([in, out] SAFEARRAY(LONG) *a, [out, retval] LONG *r);
+        [id(12)] HRESULT Dec([in] LONG x, [out, retval] DECIMAL *r);
+        [id(13)] HRESULT OptRef([in, out, optional, defaultvalue(5)] VARIANT *v, [out, retval] LONG *r);
+        [id(14)] HRESULT Rec([out, retval] TestPair *r);
+    }
+
+    [object, uuid(5d9e2a13-3c4b-4f6e-8a71-2b3c4d5e6f01), oleautomation]
+    interface ITestOle : IUnknown
+    {
+        HRESULT Ping([out, retval] LONG *r);
+    }
+
+    [uuid(5d9e2a14-3c4b-4f6e-8a71-2b3c4d5e6f01)]
+    dispinterface DTestEvents
+    {
+    properties:
+        [id(1)] LONG Count;
+    methods:
+        [id(2)] void Fired([in] LONG n);
+    }
+
+    [uuid(5d9e2a15-3c4b-4f6e-8a71-2b3c4d5e6f01)]
+    coclass TestThing
+    {
+        [default] interface ITestDual;
+        interface ITestOle;
+        [default, source] dispinterface DTestEvents;
+    }
+}
