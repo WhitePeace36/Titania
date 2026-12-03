@@ -24,9 +24,19 @@ bool tt_dir_is_empty(const char *path)
  * (ERROR_ACCESS_DENIED where unlink would succeed: it only needs a writable directory), an open
  * that does not share delete blocks it (ERROR_SHARING_VIOLATION), the name goes at once */
 extern DWORD tt_share_delete_path(const char *path, bool dir);
-static BOOL delete_path(const char *u, bool dir)
+extern bool tt_drive_root_path(const char *u);
+/* w names a drive root (u: its unix path): never deleted, as on Windows (ERROR_ACCESS_DENIED), so a drive's
+ * dosdevices link stays. Through Z:\ the host path of a dosdevices link is a link like any other (not Z:\ itself). */
+static bool drive_root_refused(const char *w, const char *u)
+{
+    if (!tt_drive_root_path(u)) return false;
+    if (w && (w[0] == '\\' || w[0] == '/') && (w[1] == '\\' || w[1] == '/') && (w[2] == '?' || w[2] == '.') && (w[3] == '\\' || w[3] == '/')) w += 4;
+    return strcmp(u, "/") == 0 || !w || !((w[0] == 'z' || w[0] == 'Z') && w[1] == ':');
+}
+static BOOL delete_path(const char *w, const char *u, bool dir)
 {
     if (!u || !*u) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+    if (drive_root_refused(w, u)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     DWORD e = tt_share_delete_path(u, dir);
     if (e) { tt_set_last_error(e); return FALSE; }
     return TRUE;
@@ -45,13 +55,13 @@ static bool device_refused(const char *wpath, DWORD err)
 static WINAPI BOOL u8_DeleteFile(LPCSTR p)
 {
     if (device_refused(p, ERROR_ACCESS_DENIED)) return FALSE;
-    char *u = tt_win_to_unix(p); BOOL r = delete_path(u, false); free(u); return r;
+    char *u = tt_win_to_unix(p); BOOL r = delete_path(p, u, false); free(u); return r;
 }
 PATH_API_W(DeleteFile)
 static WINAPI BOOL u8_RemoveDirectory(LPCSTR p)
 {
     if (device_refused(p, 267 /* ERROR_DIRECTORY: no directory */)) return FALSE;
-    char *u = tt_win_to_unix(p); BOOL r = delete_path(u, true); free(u); return r;
+    char *u = tt_win_to_unix(p); BOOL r = delete_path(p, u, true); free(u); return r;
 }
 PATH_API_W(RemoveDirectory)
 static WINAPI BOOL u8_CreateDirectory(LPCSTR p, void *sa)
@@ -144,7 +154,7 @@ static WINAPI BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
 {
     if (!a) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     if (device_refused(a, ERROR_ACCESS_DENIED) || (b && device_refused(b, ERROR_ACCESS_DENIED))) return FALSE;
-    if (!b) { char *ua = tt_win_to_unix(a); BOOL ok = delete_path(ua, false); free(ua); return ok; }
+    if (!b) { char *ua = tt_win_to_unix(a); BOOL ok = delete_path(a, ua, false); free(ua); return ok; }
     char *ua = tt_win_to_unix(a), *ub = tt_win_to_unix(b);
     NTSTATUS st = tt_share_rename(ua, NULL, ub, flags & 1 /* REPLACE_EXISTING */);
     free(ua); free(ub);
@@ -646,6 +656,43 @@ bool tt_dir_case_alias(const char *dir, const struct dirent *e)
     if (e->d_type == DT_UNKNOWN && (lstat(full, &st) || !S_ISLNK(st.st_mode))) return false;   /* no d_type (some FUSE, NFS) */
     return case_alias_target(full, e->d_name) && !stat(full, &st);   /* a dangling pair (Foo -> foo, foo -> Foo) stays */
 }
+/* the unix path inside the prefix, or NULL: "<prefix>" + rest, rest starting with '/' */
+static const char *in_prefix(const char *u)
+{
+    size_t l = tt_prefix ? strlen(tt_prefix) : 0;
+    while (l > 1 && tt_prefix[l - 1] == '/') l--;
+    return l && !strncmp(u, tt_prefix, l) && u[l] == '/' ? u + l : NULL;
+}
+/* a drive root as tt_win_to_unix maps it: Z:\ is "/", C:\ "<prefix>/drive_c", D:\ .. Y:\ "<prefix>/dosdevices/d:".
+ * Windows never reports a root as a reparse point (Wine prefixes link dosdevices/x:, Lutris may link drive_c) and
+ * never deletes one (ERROR_ACCESS_DENIED): RemoveDirectory would unlink the drive's dosdevices link. */
+bool tt_drive_root_path(const char *u)
+{
+    if (!u) return false;
+    if (!strcmp(u, "/")) return true;
+    const char *r = in_prefix(u);
+    if (!r) return false;
+    if (!strcmp(r, "/drive_c")) return true;
+    return !strncmp(r, "/dosdevices/", 12) && isalpha((unsigned char)r[12]) && r[13] == ':' && !r[14];
+}
+/* a directory link the prefix layout owns, which Windows has as a plain folder: a drive root, and the user profile
+ * links Wine-made prefixes have (users/<user>/Documents, Desktop, AppData, ... -> $HOME/..., Lutris' users/<login>
+ * -> steamuser), entries directly under drive_c/users or drive_c/users/<x>. Old games compare their save folder's
+ * attributes with FILE_ATTRIBUTE_DIRECTORY exactly. Trade-off: a recursive delete (rd /s) of such a folder enters it
+ * and empties the linked host folder, the data the program sees as that folder anyway. Decided by the path only, and
+ * only called for links. */
+static bool prefix_link(const char *u)
+{
+    if (tt_drive_root_path(u)) return true;
+    const char *r = in_prefix(u);
+    if (!r || strncmp(r, "/drive_c/", 9)) return false;
+    r += 9;
+    if (strncasecmp(r, "users/", 6)) return false;
+    r += 6;
+    const char *s = strchr(r, '/');
+    if (!s) return *r != 0;                     /* users/<x> */
+    return s > r && s[1] && !strchr(s + 1, '/');  /* users/<x>/<y> */
+}
 /* a symlink (lstat said so) as Windows programs see it. A link to a directory is a directory symlink: DIRECTORY |
  * REPARSE_POINT (tag IO_REPARSE_TAG_SYMLINK), which Windows' recursive walks (rd /s, Directory.Delete, robocopy /purge)
  * never enter, so they cannot reach the host data behind it (Z: is the host's /); RemoveDirectory removes the link
@@ -661,7 +708,7 @@ int tt_link_stat(const char *path, struct stat *st)
     *st = t;
     if (!S_ISDIR(t.st_mode)) return 0;
     const char *b = strrchr(path, '/');
-    return case_alias_target(path, b ? b + 1 : path) ? 0 : 0x400;
+    return case_alias_target(path, b ? b + 1 : path) || prefix_link(path) ? 0 : 0x400;
 }
 /* stat as Windows sees the last component (GetFileAttributes): a directory symlink keeps 0x400 in *rp */
 static int stat_win(const char *u, struct stat *st, DWORD *rp)

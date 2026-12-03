@@ -1852,6 +1852,70 @@ static int test_dir_symlink(void)
 #undef LCHECK
     return fails;
 }
+/* a drive root is never a reparse point and never deleted, also when the prefix's dosdevices link makes the drive
+ * (bug: D:\ reported 0x410 and RemoveDirectory("D:\\") unlinked the drive's link); the user profile links of a
+ * Wine-made prefix (users\<user>\Documents -> $HOME/Documents, Lutris' users\<login> -> steamuser) are plain folders
+ * as on Windows, links deeper down stay reparse points */
+static int test_prefix_links(void)
+{
+    int fails = 0;
+#define PCHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+    char pfx[MAX_PATH], link[MAX_PATH + 32], root[4] = "?:\\", tgt[MAX_PATH];
+    DWORD drives = GetLogicalDrives(), a;
+    char letter = 0;
+    for (char l = 'Q'; l <= 'Y' && !letter; l++) if (!(drives & (1u << (l - 'A')))) letter = l;
+    PCHECK(GetEnvironmentVariableA("TITANIA_PREFIX", pfx, sizeof pfx) && letter);
+    CreateDirectoryA("pl_drive", NULL); CreateDirectoryA("pl_drive\\sub", NULL);
+    GetFullPathNameA("pl_drive", sizeof tgt, tgt, NULL);
+    for (char *c = pfx; *c; c++) if (*c == '/') *c = '\\';
+    snprintf(link, sizeof link, "Z:%s\\dosdevices\\%c:", pfx, letter + 32);
+    root[0] = letter;
+    if (letter && pfx[0] && CreateSymbolicLinkA(link, tgt, SYMBOLIC_LINK_FLAG_DIRECTORY)) {
+        a = GetFileAttributesA(root);
+        PCHECK(a != INVALID_FILE_ATTRIBUTES && (a & 0x410) == 0x10);
+        WIN32_FILE_ATTRIBUTE_DATA ad;
+        PCHECK(GetFileAttributesExA(root, GetFileExInfoStandard, &ad) && (ad.dwFileAttributes & 0x410) == 0x10);
+        char p2[16]; snprintf(p2, sizeof p2, "\\\\?\\%c:\\", letter);
+        PCHECK((GetFileAttributesA(p2) & 0x410) == 0x10);
+        SetLastError(0);
+        PCHECK(!RemoveDirectoryA(root) && GetLastError() == ERROR_ACCESS_DENIED);
+        SetLastError(0);
+        PCHECK(!RemoveDirectoryA(p2) && GetLastError() == ERROR_ACCESS_DENIED);
+        SetLastError(0);
+        PCHECK(!DeleteFileA(root) && GetLastError() == ERROR_ACCESS_DENIED);
+        PCHECK(GetFileAttributesA(link) != INVALID_FILE_ATTRIBUTES);   /* the drive's link stays */
+        WIN32_FIND_DATAA fd; char pat[8]; snprintf(pat, sizeof pat, "%c:\\*", letter); int seen = 0;
+        HANDLE f = FindFirstFileA(pat, &fd);
+        if (f != INVALID_HANDLE_VALUE) { do seen += !strcmp(fd.cFileName, "sub") && (fd.dwFileAttributes & 0x410) == 0x10; while (FindNextFileA(f, &fd)); FindClose(f); }
+        PCHECK(seen == 1);
+        PCHECK(RemoveDirectoryA(link));   /* through Z: the host's dosdevices entry is a link like any other */
+    } else PCHECK(!"drive link");
+    RemoveDirectoryA("pl_drive\\sub"); RemoveDirectoryA("pl_drive");
+    SetLastError(0);
+    PCHECK(!RemoveDirectoryA("C:\\") && GetLastError() == ERROR_ACCESS_DENIED);
+    PCHECK(!RemoveDirectoryA("Z:\\") && GetLastError() == ERROR_ACCESS_DENIED);
+
+    CreateDirectoryA("pl_home", NULL); CreateDirectoryA("pl_home\\deep", NULL);
+    GetFullPathNameA("pl_home", sizeof tgt, tgt, NULL);
+    CreateDirectoryA("C:\\users\\pl_user", NULL);
+    PCHECK(CreateSymbolicLinkA("C:\\users\\pl_user\\Documents", tgt, SYMBOLIC_LINK_FLAG_DIRECTORY));
+    PCHECK(CreateSymbolicLinkA("C:\\users\\pl_login", "pl_user", SYMBOLIC_LINK_FLAG_DIRECTORY));
+    PCHECK(CreateSymbolicLinkA("C:\\users\\pl_user\\Documents\\deep_lnk", "deep", SYMBOLIC_LINK_FLAG_DIRECTORY));
+    PCHECK(GetFileAttributesA("C:\\users\\pl_user\\Documents") == FILE_ATTRIBUTE_DIRECTORY);
+    PCHECK(GetFileAttributesA("C:\\users\\pl_login") == FILE_ATTRIBUTE_DIRECTORY);
+    PCHECK(GetFileAttributesA("C:\\users\\pl_login\\Documents") == FILE_ATTRIBUTE_DIRECTORY);
+    PCHECK((GetFileAttributesA("C:\\users\\pl_user\\Documents\\deep_lnk") & 0x410) == 0x410);
+    WIN32_FIND_DATAA fd; int seen = 0;
+    HANDLE f = FindFirstFileA("C:\\users\\pl_user\\*", &fd);
+    if (f != INVALID_HANDLE_VALUE) { do seen += !strcmp(fd.cFileName, "Documents") && fd.dwFileAttributes == FILE_ATTRIBUTE_DIRECTORY && !fd.dwReserved0; while (FindNextFileA(f, &fd)); FindClose(f); }
+    PCHECK(seen == 1);
+    RemoveDirectoryA("C:\\users\\pl_user\\Documents\\deep_lnk"); RemoveDirectoryA("C:\\users\\pl_login");
+    RemoveDirectoryA("C:\\users\\pl_user\\Documents"); RemoveDirectoryA("C:\\users\\pl_user");
+    PCHECK(GetFileAttributesA("pl_home\\deep") != INVALID_FILE_ATTRIBUTES);
+    RemoveDirectoryA("pl_home\\deep"); RemoveDirectoryA("pl_home");
+#undef PCHECK
+    return fails;
+}
 /* C:\windows\syswow64 (the prefix's link to SysWOW64, Wine's name that winetricks tests for) is not a second
  * entry: listings show SysWOW64 once (bug: twice); paths through either name reach the same directory */
 static int test_syswow64_alias(void)
@@ -2006,6 +2070,7 @@ int main(int argc, char **argv) {
     rf |= test_temp_file_name();
     rf |= test_syswow64_alias();
     rf |= test_dir_symlink();
+    rf |= test_prefix_links();
     rf |= sfails;
     printf("%s\n", strcmp(buf, "hello file\n") == 0 && n >= 1 && ok2 && !rf ? "FILES OK" : "FILES FAIL");
     return 0;
