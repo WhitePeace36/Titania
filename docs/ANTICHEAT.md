@@ -116,6 +116,13 @@ mapped (`prctl(PR_SET_NAME, "game.exe")` on the process's original thread, befor
 every process: a 32-bit bootstrapper (BattleBit Remastered's) traces that thread and sets the anti-cheat up in the game
 at that call (traced under Proton 11); without it, it killed the game after a second ("Unexpected error. (#1)"). Every
 other process keeps the runtime's name.
+The module the bootstrapper loads into the game is a Linux library with its own static libstdc++ that exports
+`__once_proxy` (and `__cxa_*`) but keeps the `__once_call` it reads to itself. ELF symbol lookup tries the process's
+global scope first, so with the host `libstdc++.so` there its `std::call_once` ran the host's `__once_proxy` and called
+address 0 at the game's first `dlopen` afterwards (BattleBit Remastered, at DXVK's Vulkan start). Wine's `wine64` has
+no libstdc++ in that scope, and neither has Titania: the runtime links libstdc++ statically (unexported), and ICU and
+libxml2, which need `libstdc++.so`, load with `dlopen(RTLD_LOCAL)` on first use (`src/hostlibs.cpp`,
+`gen/gen_hostlibs.py`); nothing Titania loads with `RTLD_GLOBAL` needs libstdc++ (tests/unixcall checks the scope).
 `NtQueryInformationProcess` (`ProcessImageFileName`, `ProcessBasicInformation`) describes the process the handle
 names.
 

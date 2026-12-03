@@ -316,9 +316,13 @@ struct LoadPolicy {
     bool schema_imports;   /* only the main document of an xs:import/include; nothing it references */
 };
 static __thread const LoadPolicy *load_policy;
+/* the loader goes in with the first policy, not at start: libxml2 (and ICU and libstdc++ behind it) loads on first
+ * use (src/hostlibs.cpp), and a constructor here made every process load it (review 207b: ~2 ms per start) */
+static void msx_install_loader(void);
+static pthread_once_t loader_once = PTHREAD_ONCE_INIT;
 struct PolicyScope {
     const LoadPolicy *prev;
-    explicit PolicyScope(const LoadPolicy *p) : prev(load_policy) { load_policy = p; }
+    explicit PolicyScope(const LoadPolicy *p) : prev(load_policy) { pthread_once(&loader_once, msx_install_loader); load_policy = p; }
     ~PolicyScope() { load_policy = prev; }
 };
 static const LoadPolicy no_loads = { false, true };
@@ -342,7 +346,7 @@ static xmlParserInputPtr msx_entity_loader(const char *url, const char *id, xmlP
     std::string b = read_all(f);
     return xmlNewInputFromMemory(url, b.data(), b.size(), (xmlParserInputFlags)0);   /* copies the bytes */
 }
-__attribute__((constructor)) static void msx_install_loader(void)
+static void msx_install_loader(void)
 {
     host_loader = xmlGetExternalEntityLoader();
     xmlSetExternalEntityLoader(msx_entity_loader);

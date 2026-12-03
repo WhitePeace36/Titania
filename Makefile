@@ -61,7 +61,11 @@ COMMON  := -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -
            $(shell pkg-config --cflags wayland-client xkbcommon libcrypto libssl libxml-2.0 icu-uc icu-i18n freetype2 fontconfig pixman-1 libpng zlib)
 # C++20 subset: no exceptions/RTTI across the Windows ABI (see docs/LANGUAGE.md)
 CXXFLAGS += -std=gnu++20 -fno-exceptions -fno-rtti $(COMMON) $(SANFLAGS)
-LDLIBS  += $(ARCHFLAGS) $(SANFLAGS) -lpthread -lm -ldl $(shell $(PKGLIBS) --libs wayland-client xkbcommon libcrypto libssl libxml-2.0 icu-uc icu-i18n freetype2 fontconfig pixman-1 libpng zlib)
+# libstdc++ is linked statically, and ICU and libxml2 (which need libstdc++.so) load with dlopen(RTLD_LOCAL) through
+# generated stubs (gen/gen_hostlibs.py, src/hostlibs.cpp): no libstdc++ in the process's global symbol scope, as under
+# Wine (EOS Easy Anti-Cheat's module binds its call_once there, docs/ANTICHEAT.md)
+LDLIBS  += $(ARCHFLAGS) $(SANFLAGS) -static-libstdc++ -lpthread -lm -ldl $(shell $(PKGLIBS) --libs wayland-client xkbcommon libcrypto libssl freetype2 fontconfig pixman-1 libpng zlib)
+HOSTLIB_FILES = $(addprefix $(shell $(PKGLIBS) --variable=libdir icu-uc)/,libicuuc.so libicui18n.so) $(shell $(PKGLIBS) --variable=libdir libxml-2.0)/libxml2.so
 # PipeWire, the only audio backend (src/audio_pw.cpp): headers required, libpipewire is loaded with
 # dlopen (without it at run time audio uses the null endpoint)
 ifneq ($(filter-out clean uninstall steam-tool-uninstall,$(or $(MAKECMDGOALS),all)),)
@@ -157,8 +161,12 @@ all:
 	$(MAKE) ARCH=i386 runtime test-bins
 	$(MAKE) deps
 
-$(BUILD)/titania: $(OBJS) src/unixlib.dynlist
-	$(CXX) -o $@.tmp $(OBJS) -Wl,--dynamic-list=src/unixlib.dynlist $(LDLIBS)
+$(BUILD)/hostlibs_stubs.S: gen/gen_hostlibs.py $(OBJS)
+	python3 gen/gen_hostlibs.py $@ $(ARCH) nm $(HOSTLIB_FILES) -- $(OBJS)
+$(BUILD)/hostlibs_stubs.o: $(BUILD)/hostlibs_stubs.S
+	$(CC) $(ARCHFLAGS) -c -o $@ $<
+$(BUILD)/titania: $(OBJS) $(BUILD)/hostlibs_stubs.o src/unixlib.dynlist
+	$(CXX) -o $@.tmp $(OBJS) $(BUILD)/hostlibs_stubs.o -Wl,--dynamic-list=src/unixlib.dynlist $(LDLIBS)
 	@# glibc carves static TLS out of every thread stack: native threads with 64 KiB stacks
 	@# (spawn.cpp's exit monitor, kuser, iocp) fail to start once it grows too far (a 16 KiB
 	@# thread_local table, the GIF decoder's LZW codes, made every wait on a child process hang)
@@ -389,12 +397,14 @@ $(BUILD)/tests/stubpage_dll.dll: tests/stubpage_dll.c | $(BUILD)/tests
 # a Wine-style split DLL for the unix-library host (<arch>-windows/unixtest.dll + <arch>-unix/unixtest.so)
 UNIXARCH := $(if $(filter i386,$(ARCH)),i386,x86_64)
 UNIXCC   := $(CC) $(if $(filter i386,$(ARCH)),-m32,)
-$(BUILD)/tests/unixcall.exe: tests/unixcall.c $(BUILD)/tests/$(UNIXARCH)-windows/unixtest.dll $(BUILD)/tests/$(UNIXARCH)-unix/unixtest.so | $(BUILD)/tests
+$(BUILD)/tests/unixcall.exe: tests/unixcall.c $(BUILD)/tests/$(UNIXARCH)-windows/unixtest.dll $(BUILD)/tests/$(UNIXARCH)-unix/unixtest.so $(BUILD)/tests/$(UNIXARCH)-unix/oncelib.so | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
 $(BUILD)/tests/$(UNIXARCH)-windows/unixtest.dll: tests/unixtest_pe.c | $(BUILD)/tests
 	mkdir -p $(dir $@) && $(MINGW) -O2 -shared -static -o $@ $<
 $(BUILD)/tests/$(UNIXARCH)-unix/unixtest.so: tests/unixtest_unix.c $(BUILD)/ntdll.so | $(BUILD)/tests
-	mkdir -p $(dir $@) && $(UNIXCC) -O2 -shared -fPIC -o $@ $< -L$(BUILD) -l:ntdll.so -lpthread
+	mkdir -p $(dir $@) && $(UNIXCC) -O2 -shared -fPIC -o $@ $< -L$(BUILD) -l:ntdll.so -lpthread -ldl
+$(BUILD)/tests/$(UNIXARCH)-unix/oncelib.so: tests/unixtest_once.cpp tests/unixtest_once.map | $(BUILD)/tests
+	mkdir -p $(dir $@) && $(CXX) $(if $(filter i386,$(ARCH)),-m32,) -O2 -shared -fPIC -static-libstdc++ -Wl,--version-script=tests/unixtest_once.map -o $@ $<
 # a game's amd_ags DLL per AGS release (the builtin stands in for it and reads its version resource; 4.0.3 and
 # 6.0 have none: judged by their exports; "proton" is Proton's own DLL, which tells nothing)
 AGSFIX := $(BUILD)/tests/amdlibs

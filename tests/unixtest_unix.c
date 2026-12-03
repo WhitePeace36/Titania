@@ -1,6 +1,7 @@
 /* The Linux half of tests/unixtest_pe.c: a Wine-style unix library (built like Proton's lsteamclient.so:
  * DT_NEEDED ntdll.so, __wine_unix_call_funcs, Linux calling convention) that uses the host functions. */
 #define _GNU_SOURCE   /* REG_RIP, sysv_signal */
+#include <dlfcn.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <setjmp.h>
@@ -435,4 +436,23 @@ static NTSTATUS sig_call(void *args)
     return 0;
 }
 typedef NTSTATUS (*unixlib_entry_t)(void *);
-const unixlib_entry_t __wine_unix_call_funcs[] = { add, host, thread_call, jmp_call, jit_int80, ctx_call, sig_call };
+/* No libstdc++ in the runtime's global symbol scope (src/hostlibs.cpp), then a library with its own static libstdc++
+ * that exports __once_proxy runs std::call_once (oncelib.so beside this file: tests/unixtest_once.cpp) */
+struct scope_params { int once; char global[64]; };
+static NTSTATUS scope_call(void *args)
+{
+    struct scope_params *p = args;
+    static const char *const cxx[] = { "__once_proxy", "_ZSt9terminatev", "__cxa_guard_acquire", "_ZNSt6locale7classicEv" };
+    for (unsigned i = 0; i < sizeof cxx / sizeof *cxx; i++)
+        if (dlsym(RTLD_DEFAULT, cxx[i]) && !p->global[0]) snprintf(p->global, sizeof p->global, "%s", cxx[i]);
+    Dl_info di;
+    char path[4096];
+    if (!dladdr((void *)scope_call, &di) || !di.dli_fname || !strrchr(di.dli_fname, '/')) return 0xC0000001;
+    snprintf(path, sizeof path, "%.*s/oncelib.so", (int)(strrchr(di.dli_fname, '/') - di.dli_fname), di.dli_fname);
+    void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!h) return 0xC0000135;
+    int (*f)(void) = (int (*)(void))dlsym(h, "lib_once");
+    p->once = f ? f() : -1;
+    return 0;
+}
+const unixlib_entry_t __wine_unix_call_funcs[] = { add, host, thread_call, jmp_call, jit_int80, ctx_call, sig_call, scope_call };

@@ -128,6 +128,36 @@ __declspec(dllexport) int run_unix_tests(void)
      * Linux one; the second gave up the slot of the call it sat on and the read went on at a wild address) */
     struct { int left, inner_read; } jp = { 0, 0 };
     CHECK(dispatch(handle, 3, &jp) == 0 && jp.left == 1 && jp.inner_read == 1);
+
+    /* no libstdc++ in the global symbol scope once the runtime has loaded what it loads on demand (Vulkan, ICU,
+     * audio), and a library with its own static libstdc++ that exports __once_proxy runs std::call_once (bug: the
+     * host libstdc++ was global, its __once_proxy ran in place of the library's own and called address 0: EOS Easy
+     * Anti-Cheat's module, BattleBit Remastered died at DXVK's start) */
+    {
+        HMODULE vk = LoadLibraryA("vulkan-1.dll");
+        int (__stdcall *enum_version)(unsigned *) = vk ? (void *)GetProcAddress(vk, "vkEnumerateInstanceVersion") : NULL;
+        unsigned version = 0;
+        if (enum_version) enum_version(&version);
+        HMODULE icu = LoadLibraryA("icu.dll");
+        int (__cdecl *to_upper)(int) = icu ? (void *)GetProcAddress(icu, "u_toupper") : NULL;
+        CHECK(to_upper && to_upper('a') == 'A');   /* the host ICU, loaded now */
+        HMODULE ole = LoadLibraryA("ole32.dll");
+        HRESULT (WINAPI *co_init)(void *, DWORD) = ole ? (void *)GetProcAddress(ole, "CoInitializeEx") : NULL;
+        HRESULT (WINAPI *co_create)(const GUID *, void *, DWORD, const GUID *, void **) = ole ? (void *)GetProcAddress(ole, "CoCreateInstance") : NULL;
+        static const GUID clsid_enum = { 0xbcde0395, 0xe52f, 0x467c, { 0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e } };
+        static const GUID iid_enum = { 0xa95664d2, 0x9614, 0x4f35, { 0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6 } };
+        void **en = NULL, **dev = NULL;
+        CHECK(co_init && co_create && co_init(NULL, 0) >= 0);
+        if (co_create && co_create(&clsid_enum, NULL, 1 /* CLSCTX_INPROC_SERVER */, &iid_enum, (void **)&en) >= 0 && en) {
+            HRESULT (WINAPI *get_default)(void *, int, int, void ***) = ((void **)*en)[4];   /* GetDefaultAudioEndpoint */
+            if (get_default(en, 0, 0, &dev) >= 0 && dev) ((ULONG (WINAPI *)(void *))((void **)*dev)[2])(dev);
+            ((ULONG (WINAPI *)(void *))((void **)*en)[2])(en);
+        }
+        struct { int once; char global[64]; } sp7 = { 0, "" };
+        CHECK(dispatch(handle, 7, &sp7) == 0 && sp7.once == 42);
+        if (sp7.global[0]) printf("libstdc++ in the global scope: %s\n", sp7.global);
+        CHECK(!sp7.global[0]);
+    }
 #ifdef _WIN64
     {
         static const unsigned char yield[] = { 0x4C, 0x8B, 0xD1, 0xB8, 0x46, 0, 0, 0, 0x0F, 0x05, 0xC3 };   /* NtYieldExecution by its number */
