@@ -1,0 +1,919 @@
+/*
+ * Task Scheduler model (src/taskschd.h): task XML as an element tree (parse, schema check, write),
+ * the task store and the times time-based triggers fire at.
+ *
+ * Store, as on Windows: every task is a file of Task Scheduler XML (UTF-16 with BOM) under the prefix's
+ * C:\windows\system32\Tasks, folders are directories there. What Windows keeps in the registry's
+ * TaskCache (last run, last result, security descriptors) lives in <prefix>/tasksched/state, and the
+ * scheduler service's running instances in <prefix>/tasksched/run (src/taskschd_engine.cpp).
+ */
+#include "taskschd.h"
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#include <algorithm>
+
+namespace ts {
+
+pthread_mutex_t tree_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* ------------------------------------------------------------------ the tree */
+
+Node *node_new(const std::string &name) { Node *n = new Node; n->name = name; return n; }
+void node_ref(Node *n) { if (n) __atomic_add_fetch(&n->refs, 1, __ATOMIC_ACQ_REL); }
+void node_unref(Node *n)
+{
+    if (!n || __atomic_sub_fetch(&n->refs, 1, __ATOMIC_ACQ_REL)) return;
+    for (Node *k : n->kids) { k->parent = nullptr; node_unref(k); }
+    delete n;
+}
+Node *node_clone(const Node *n)
+{
+    Node *c = node_new(n->name);
+    c->text = n->text; c->attrs = n->attrs;
+    for (const Node *k : n->kids) { Node *kc = node_clone(k); kc->parent = c; c->kids.push_back(kc); }
+    return c;
+}
+
+/* schema order of the children of an element (the order Windows writes them in); others go last */
+static int rank(const std::string &parent, const std::string &kid)
+{
+    static const char *const task[] = { "RegistrationInfo", "Triggers", "Principals", "Settings", "Actions", "Data", nullptr };
+    static const char *const reg[] = { "Date", "Author", "Version", "Description", "Documentation", "URI", "SecurityDescriptor", "Source", nullptr };
+    static const char *const trig[] = { "Repetition", "StartBoundary", "EndBoundary", "ExecutionTimeLimit", "Enabled", "Subscription", "UserId",
+                                        "StateChange", "Delay", "RandomDelay", "ScheduleByDay", "ScheduleByWeek", "ScheduleByMonth",
+                                        "ScheduleByMonthDayOfWeek", "ValueQueries", nullptr };
+    static const char *const rep[] = { "Interval", "Duration", "StopAtDurationEnd", nullptr };
+    static const char *const exec[] = { "Command", "Arguments", "WorkingDirectory", nullptr };
+    static const char *const com[] = { "ClassId", "Data", nullptr };
+    static const char *const prin[] = { "UserId", "GroupId", "DisplayName", "LogonType", "RunLevel", nullptr };
+    static const char *const week[] = { "DaysOfWeek", "WeeksInterval", nullptr };
+    static const char *const days[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", nullptr };
+    static const char *const set[] = { "AllowStartOnDemand", "RestartOnFailure", "MultipleInstancesPolicy", "DisallowStartIfOnBatteries",
+                                       "StopIfGoingOnBatteries", "AllowHardTerminate", "StartWhenAvailable", "RunOnlyIfNetworkAvailable",
+                                       "NetworkSettings", "IdleSettings", "Enabled", "Hidden", "RunOnlyIfIdle", "WakeToRun",
+                                       "ExecutionTimeLimit", "Priority", "DeleteExpiredTaskAfter", nullptr };
+    static const char *const idle[] = { "Duration", "WaitTimeout", "StopOnIdleEnd", "RestartOnIdle", nullptr };
+    static const char *const restart[] = { "Interval", "Count", nullptr };
+    static const char *const bymonth[] = { "DaysOfMonth", "Months", nullptr };
+    static const char *const bydow[] = { "Weeks", "DaysOfWeek", "Months", nullptr };
+    static const char *const months[] = { "January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+                                          "November", "December", nullptr };
+    const char *const *t = nullptr;
+    if (parent == "Task") t = task;
+    else if (parent == "RegistrationInfo") t = reg;
+    else if (parent.size() > 7 && !parent.compare(parent.size() - 7, 7, "Trigger")) t = trig;
+    else if (parent == "Repetition") t = rep;
+    else if (parent == "Exec") t = exec;
+    else if (parent == "ComHandler") t = com;
+    else if (parent == "Principal") t = prin;
+    else if (parent == "ScheduleByWeek") t = week;
+    else if (parent == "DaysOfWeek") t = days;
+    else if (parent == "Settings") t = set;
+    else if (parent == "IdleSettings") t = idle;
+    else if (parent == "RestartOnFailure") t = restart;
+    else if (parent == "ScheduleByMonth") t = bymonth;
+    else if (parent == "ScheduleByMonthDayOfWeek") t = bydow;
+    else if (parent == "Months") t = months;
+    if (t) for (int i = 0; t[i]; i++) if (kid == t[i]) return i;
+    return 1000;
+}
+void insert(Node *parent, Node *kid)
+{
+    int r = rank(parent->name, kid->name);
+    size_t at = parent->kids.size();
+    if (r < 1000)
+        for (size_t i = 0; i < parent->kids.size(); i++) if (rank(parent->name, parent->kids[i]->name) > r) { at = i; break; }
+    parent->kids.insert(parent->kids.begin() + (long)at, kid);
+    kid->parent = parent;
+}
+void detach(Node *n)
+{
+    Node *p = n->parent;
+    if (!p) return;
+    auto it = std::find(p->kids.begin(), p->kids.end(), n);
+    if (it != p->kids.end()) p->kids.erase(it);
+    n->parent = nullptr;
+    node_unref(n);
+}
+static Node *kid(Node *n, const std::string &name, bool create)
+{
+    for (Node *k : n->kids) if (k->name == name) return k;
+    if (!create) return nullptr;
+    Node *k = node_new(name);
+    insert(n, k);
+    return k;
+}
+Node *find(Node *n, const std::string &path, bool create)
+{
+    size_t s = 0;
+    while (n && s <= path.size()) {
+        size_t e = path.find('/', s);
+        if (e == std::string::npos) e = path.size();
+        if (e > s) n = kid(n, path.substr(s, e - s), create);
+        s = e + 1;
+    }
+    return n;
+}
+std::string text(Node *n, const std::string &path, const char *def) { Node *k = find(n, path); return k ? k->text : def; }
+bool has(Node *n, const std::string &path) { return find(n, path) != nullptr; }
+void set_text(Node *n, const std::string &path, const std::string &v) { Node *k = find(n, path, true); k->text = v; }
+void remove(Node *n, const std::string &path) { if (Node *k = find(n, path)) detach(k); }
+const std::string *attr(const Node *n, const char *name)
+{
+    for (auto &a : n->attrs) if (a.first == name) return &a.second;
+    return nullptr;
+}
+void set_attr(Node *n, const char *name, const std::string &v)
+{
+    for (auto &a : n->attrs) if (a.first == name) { a.second = v; return; }
+    n->attrs.emplace_back(name, v);
+}
+
+/* ------------------------------------------------------------------ XML */
+
+namespace {
+/* H4: hostile task files (an installer may write anything into system32\Tasks, and the scheduler parses the store at
+ * every start): Windows task XML is a few KB and at most about 8 elements deep, so these bound the parse (and the
+ * recursion of the parser and the schema check) far above any real task */
+constexpr int MAX_DEPTH = 32, MAX_ATTRS = 32, MAX_NODES = 8192;
+struct Parser {
+    const std::string &s; size_t i = 0; int depth = 0, nodes = 0;
+    explicit Parser(const std::string &x) : s(x) {}
+    bool eof() const { return i >= s.size(); }
+    void ws() { while (!eof() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++; }
+    bool starts(const char *p) const { return !s.compare(i, strlen(p), p); }
+    bool skip_to(const char *end) { size_t e = s.find(end, i); if (e == std::string::npos) return false; i = e + strlen(end); return true; }
+    static bool name_char(char c) { return isalnum((unsigned char)c) || c == '_' || c == ':' || c == '-' || c == '.' || (unsigned char)c >= 0x80; }
+    std::string name()
+    {
+        size_t b = i;
+        if (eof() || !(isalpha((unsigned char)s[i]) || s[i] == '_' || s[i] == ':' || (unsigned char)s[i] >= 0x80)) return "";
+        while (!eof() && name_char(s[i])) i++;
+        return s.substr(b, i - b);
+    }
+    /* entity references in text and attribute values */
+    bool unescape(const std::string &in, std::string *out)
+    {
+        out->clear();
+        for (size_t k = 0; k < in.size(); k++) {
+            if (in[k] == '<') return false;
+            if (in[k] != '&') { *out += in[k]; continue; }
+            size_t e = in.find(';', k);
+            if (e == std::string::npos) return false;
+            std::string ent = in.substr(k + 1, e - k - 1);
+            if (ent == "lt") *out += '<'; else if (ent == "gt") *out += '>'; else if (ent == "amp") *out += '&';
+            else if (ent == "quot") *out += '"'; else if (ent == "apos") *out += '\'';
+            else if (ent.size() > 1 && ent[0] == '#') {
+                char *end; unsigned long c = ent[1] == 'x' ? strtoul(ent.c_str() + 2, &end, 16) : strtoul(ent.c_str() + 1, &end, 10);
+                if (*end || !c || c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF)) return false;   /* (a surrogate is no character) */
+                char u[5] = {};
+                if (c < 0x80) u[0] = (char)c;
+                else if (c < 0x800) { u[0] = (char)(0xC0 | c >> 6); u[1] = (char)(0x80 | (c & 63)); }
+                else if (c < 0x10000) { u[0] = (char)(0xE0 | c >> 12); u[1] = (char)(0x80 | ((c >> 6) & 63)); u[2] = (char)(0x80 | (c & 63)); }
+                else { u[0] = (char)(0xF0 | c >> 18); u[1] = (char)(0x80 | ((c >> 12) & 63)); u[2] = (char)(0x80 | ((c >> 6) & 63)); u[3] = (char)(0x80 | (c & 63)); }
+                *out += u;
+            } else return false;
+            k = e;
+        }
+        return true;
+    }
+    /* comments, processing instructions, a doctype */
+    bool misc()
+    {
+        for (;;) {
+            ws();
+            if (starts("<!--")) { if (!skip_to("-->")) return false; }
+            else if (starts("<?")) { if (!skip_to("?>")) return false; }
+            else if (starts("<!DOCTYPE")) { if (!skip_to(">")) return false; }
+            else return true;
+        }
+    }
+    Node *element()
+    {
+        if (eof() || s[i] != '<') return nullptr;
+        i++;
+        std::string n = name();
+        if (n.empty() || depth >= MAX_DEPTH || ++nodes > MAX_NODES) return nullptr;
+        Node *e = node_new(n);
+        for (;;) {
+            ws();
+            if (eof()) { node_unref(e); return nullptr; }
+            if (starts("/>")) { i += 2; return e; }
+            if (s[i] == '>') { i++; break; }
+            std::string an = name();
+            ws();
+            if (an.empty() || eof() || s[i] != '=') { node_unref(e); return nullptr; }
+            i++; ws();
+            if (eof() || (s[i] != '"' && s[i] != '\'')) { node_unref(e); return nullptr; }
+            char q = s[i++];
+            size_t end = s.find(q, i);
+            std::string v;
+            if (end == std::string::npos || e->attrs.size() >= MAX_ATTRS || !unescape(s.substr(i, end - i), &v) || attr(e, an.c_str())) { node_unref(e); return nullptr; }
+            e->attrs.emplace_back(an, v);
+            i = end + 1;
+        }
+        std::string txt;
+        for (;;) {
+            if (eof()) { node_unref(e); return nullptr; }
+            if (starts("</")) {
+                i += 2;
+                std::string close = name();
+                ws();
+                if (close != n || eof() || s[i] != '>') { node_unref(e); return nullptr; }
+                i++;
+                break;
+            }
+            if (starts("<!--")) { if (!skip_to("-->")) { node_unref(e); return nullptr; } continue; }
+            if (starts("<?")) { if (!skip_to("?>")) { node_unref(e); return nullptr; } continue; }
+            if (starts("<![CDATA[")) {
+                size_t b = i + 9, end = s.find("]]>", b);
+                if (end == std::string::npos) { node_unref(e); return nullptr; }
+                txt += s.substr(b, end - b); i = end + 3; continue;
+            }
+            if (s[i] == '<') {
+                depth++;
+                Node *k = element();
+                depth--;
+                if (!k) { node_unref(e); return nullptr; }
+                k->parent = e; e->kids.push_back(k);
+                continue;
+            }
+            size_t end = s.find('<', i);
+            if (end == std::string::npos) { node_unref(e); return nullptr; }
+            std::string v;
+            if (!unescape(s.substr(i, end - i), &v)) { node_unref(e); return nullptr; }
+            txt += v; i = end;
+        }
+        if (e->kids.empty()) e->text = txt;   /* whitespace between child elements is not content */
+        return e;
+    }
+};
+
+void escape(std::string &o, const std::string &v, bool in_attr)
+{
+    for (char c : v) {
+        if (c == '&') o += "&amp;"; else if (c == '<') o += "&lt;"; else if (c == '>') o += "&gt;";
+        else if (in_attr && c == '"') o += "&quot;"; else o += c;
+    }
+}
+void write_node(std::string &o, const Node *n, int depth)
+{
+    o.append((size_t)depth * 2, ' ');
+    o += '<'; o += n->name;
+    for (auto &a : n->attrs) { o += ' '; o += a.first; o += "=\""; escape(o, a.second, true); o += '"'; }
+    if (n->kids.empty() && n->text.empty()) { o += " />\r\n"; return; }
+    o += '>';
+    if (n->kids.empty()) escape(o, n->text, false);
+    else {
+        o += "\r\n";
+        for (const Node *k : n->kids) write_node(o, k, depth + 1);
+        o.append((size_t)depth * 2, ' ');
+    }
+    o += "</"; o += n->name; o += ">\r\n";
+}
+} // namespace
+
+static Node *parse_doc(const std::string &xml)
+{
+    if (xml.size() > MAX_TASK_FILE) return nullptr;
+    Parser p(xml);
+    if (p.starts("\xEF\xBB\xBF")) p.i = 3;
+    if (!p.misc()) return nullptr;
+    Node *root = p.element();
+    if (!root) return nullptr;
+    if (!p.misc() || !p.eof()) { node_unref(root); return nullptr; }
+    return root;
+}
+
+std::string write_xml(const Node *n, bool decl)
+{
+    std::string o = decl ? "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" : "";
+    write_node(o, n, 0);
+    return o;
+}
+
+std::string utf16_file_to_utf8(const std::vector<uint8_t> &b)
+{
+    if (b.size() >= 2 && ((b[0] == 0xFF && b[1] == 0xFE) || (b[0] == 0xFE && b[1] == 0xFF) || (b.size() >= 4 && b[1] == 0 && b[0] == '<') ||
+                          (b.size() >= 4 && b[0] == 0 && b[1] == '<'))) {   /* (UTF-16BE without a BOM, too) */
+        bool be = b[0] == 0xFE || b[0] == 0;
+        size_t start = (b[0] == 0xFF || b[0] == 0xFE) ? 2 : 0;
+        std::vector<WCHAR> w;
+        for (size_t i = start; i + 1 < b.size(); i += 2) w.push_back(be ? (WCHAR)(b[i] << 8 | b[i + 1]) : (WCHAR)(b[i] | b[i + 1] << 8));
+        w.push_back(0);
+        char *u = tt_w2u(w.data(), -1);
+        std::string r = u ? u : "";
+        free(u);
+        return r;
+    }
+    std::string r(b.begin(), b.end());
+    if (!r.compare(0, 3, "\xEF\xBB\xBF")) r.erase(0, 3);
+    return r;
+}
+
+/* ------------------------------------------------------------------ values */
+
+bool parse_bool(const std::string &s, bool *v)
+{
+    if (s == "true" || s == "1") { *v = true; return true; }
+    if (s == "false" || s == "0") { *v = false; return true; }
+    return false;
+}
+/* M6: every number is digits, a fraction only in the seconds (P1.2.3D was 1.2 days: atof stopped at the second dot),
+ * and the total stays far from int64 overflow (P999999999999Y overflowed it) */
+bool parse_duration(const std::string &s, int64_t *secs)
+{
+    if (s.size() < 2 || s[0] != 'P') return false;
+    double total = 0; bool in_time = false, any = false;
+    for (size_t i = 1; i < s.size();) {
+        if (s[i] == 'T') { if (in_time || i + 1 == s.size()) return false; in_time = true; i++; continue; }
+        size_t b = i, dots = 0;
+        while (i < s.size() && (isdigit((unsigned char)s[i]) || s[i] == '.')) dots += s[i++] == '.';
+        if (i == b || i >= s.size() || i - b > 18 || dots > 1 || s[b] == '.' || s[i - 1] == '.') return false;
+        char u = s[i++];
+        if (dots && !(in_time && u == 'S')) return false;
+        double v = strtod(s.substr(b, i - 1 - b).c_str(), nullptr);
+        int64_t mul;
+        if (!in_time) mul = u == 'Y' ? 365 * 86400LL : u == 'M' ? 30 * 86400LL : u == 'W' ? 7 * 86400LL : u == 'D' ? 86400 : -1;
+        else mul = u == 'H' ? 3600 : u == 'M' ? 60 : u == 'S' ? 1 : -1;
+        if (mul < 0) return false;
+        total += v * (double)mul;
+        if (total > 1e15) return false;
+        any = true;
+    }
+    if (!any) return false;
+    *secs = (int64_t)total;
+    return true;
+}
+static bool digits(const std::string &s, size_t at, size_t n)
+{
+    if (at + n > s.size()) return false;
+    for (size_t k = at; k < at + n; k++) if (!isdigit((unsigned char)s[k])) return false;
+    return true;
+}
+static int num(const std::string &s, size_t at, size_t n) { int v = 0; for (size_t k = at; k < at + n; k++) v = v * 10 + (s[k] - '0'); return v; }
+int days_in_month(int y, int m)
+{
+    static const int d[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    return m == 2 && ((y % 4 == 0 && y % 100) || y % 400 == 0) ? 29 : d[m - 1];
+}
+/* M6: digits only (%4d took a sign or a space), the day within its month (2026-02-31 was March 3), zone offsets in range */
+bool parse_time(const std::string &s, time_t *t)
+{
+    if (!digits(s, 0, 4) || s.size() < 10 || s[4] != '-' || !digits(s, 5, 2) || s[7] != '-' || !digits(s, 8, 2)) return false;
+    int Y = num(s, 0, 4), M = num(s, 5, 2), D = num(s, 8, 2), h = 0, m = 0, sec = 0;
+    size_t i = 10;
+    if (i < s.size() && s[i] == 'T') {
+        if (!digits(s, 11, 2) || s.size() < 19 || s[13] != ':' || !digits(s, 14, 2) || s[16] != ':' || !digits(s, 17, 2)) return false;
+        h = num(s, 11, 2); m = num(s, 14, 2); sec = num(s, 17, 2);
+        i = 19;
+        if (i < s.size() && s[i] == '.') { i++; size_t f = i; while (i < s.size() && isdigit((unsigned char)s[i])) i++; if (i == f) return false; }
+    }
+    if (M < 1 || M > 12 || D < 1 || D > days_in_month(Y, M) || h > 23 || m > 59 || sec > 59) return false;
+    struct tm tm = {};
+    tm.tm_year = Y - 1900; tm.tm_mon = M - 1; tm.tm_mday = D; tm.tm_hour = h; tm.tm_min = m; tm.tm_sec = sec; tm.tm_isdst = -1;
+    if (i == s.size()) { *t = mktime(&tm); return true; }
+    int off = 0;
+    if (s[i] == 'Z' && i + 1 == s.size()) off = 0;
+    else if ((s[i] == '+' || s[i] == '-') && s.size() - i == 6 && digits(s, i + 1, 2) && s[i + 3] == ':' && digits(s, i + 4, 2)) {
+        int oh = num(s, i + 1, 2), om = num(s, i + 4, 2);
+        if (oh > 14 || om > 59 || (oh == 14 && om)) return false;
+        off = (oh * 60 + om) * 60;
+        if (s[i] == '-') off = -off;
+    } else return false;
+    *t = timegm(&tm) - off;
+    return true;
+}
+std::string format_time(time_t t)
+{
+    struct tm tm; localtime_r(&t, &tm);
+    char b[32];
+    snprintf(b, sizeof b, "%04d-%02d-%02dT%02d:%02d:%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+    return b;
+}
+double to_date(time_t t)
+{
+    struct tm tm; localtime_r(&t, &tm);
+    return (double)timegm(&tm) / 86400.0 + 25569.0;   /* the local wall clock in days from 1899-12-30 */
+}
+
+/* ------------------------------------------------------------------ the schema check */
+
+namespace {
+enum Kind { K_TEXT, K_BOOL, K_DUR, K_TIME, K_INT, K_ENUM };
+struct Leaf { const char *name; Kind kind; const char *values; };
+const Leaf leaves[] = {
+    { "Enabled", K_BOOL, nullptr }, { "Hidden", K_BOOL, nullptr }, { "AllowStartOnDemand", K_BOOL, nullptr },
+    { "DisallowStartIfOnBatteries", K_BOOL, nullptr }, { "StopIfGoingOnBatteries", K_BOOL, nullptr }, { "AllowHardTerminate", K_BOOL, nullptr },
+    { "StartWhenAvailable", K_BOOL, nullptr }, { "RunOnlyIfNetworkAvailable", K_BOOL, nullptr }, { "RunOnlyIfIdle", K_BOOL, nullptr },
+    { "WakeToRun", K_BOOL, nullptr }, { "StopOnIdleEnd", K_BOOL, nullptr }, { "RestartOnIdle", K_BOOL, nullptr },
+    { "StopAtDurationEnd", K_BOOL, nullptr }, { "DisallowStartOnRemoteAppSession", K_BOOL, nullptr }, { "UseUnifiedSchedulingEngine", K_BOOL, nullptr },
+    { "ExecutionTimeLimit", K_DUR, nullptr }, { "DeleteExpiredTaskAfter", K_DUR, nullptr }, { "Interval", K_DUR, nullptr },
+    { "Duration", K_DUR, nullptr }, { "Delay", K_DUR, nullptr }, { "RandomDelay", K_DUR, nullptr }, { "WaitTimeout", K_DUR, nullptr },
+    { "StartBoundary", K_TIME, nullptr }, { "EndBoundary", K_TIME, nullptr },
+    { "Priority", K_INT, "0 10" }, { "Count", K_INT, "1 999" }, { "DaysInterval", K_INT, "1 365" }, { "WeeksInterval", K_INT, "1 52" },
+    { "MultipleInstancesPolicy", K_ENUM, "|Parallel|Queue|IgnoreNew|StopExisting|" },
+    { "LogonType", K_ENUM, "|S4U|Password|InteractiveToken|InteractiveTokenOrPassword|Group|ServiceAccount|None|" },
+    { "RunLevel", K_ENUM, "|LeastPrivilege|HighestAvailable|" },
+};
+const char *const task_kids[] = { "RegistrationInfo", "Triggers", "Settings", "Data", "Principals", "Actions", nullptr };
+const char *const trigger_names[] = { "BootTrigger", "RegistrationTrigger", "IdleTrigger", "TimeTrigger", "EventTrigger", "LogonTrigger",
+                                      "SessionStateChangeTrigger", "CalendarTrigger", "WnfStateChangeTrigger", nullptr };
+const char *const action_names[] = { "Exec", "ComHandler", "SendEmail", "ShowMessage", nullptr };
+bool in(const char *const *list, const std::string &n) { for (int i = 0; list[i]; i++) if (n == list[i]) return true; return false; }
+
+HRESULT check_leaves(const Node *n, bool in_data)
+{
+    if (in_data) return S_OK;
+    for (const Node *k : n->kids) {
+        if (k->name == "Data" && n->name == "ComHandler") continue;   /* free-form */
+        if (k->name == "ValueQueries" || k->name == "Subscription") continue;
+        if (k->kids.empty()) {
+            for (const Leaf &l : leaves) {
+                if (k->name != l.name) continue;
+                std::string v = k->text;
+                if (l.kind == K_TEXT) break;
+                /* whitespace around a value is allowed by the schema's collapse rule */
+                while (!v.empty() && isspace((unsigned char)v.back())) v.pop_back();
+                size_t b = 0; while (b < v.size() && isspace((unsigned char)v[b])) b++;
+                v = v.substr(b);
+                bool ok = true, bv; int64_t d; time_t t;
+                if (l.kind == K_BOOL) ok = parse_bool(v, &bv);
+                else if (l.kind == K_DUR) ok = parse_duration(v, &d);
+                else if (l.kind == K_TIME) ok = parse_time(v, &t);
+                else if (l.kind == K_INT) {
+                    int lo, hi; sscanf(l.values, "%d %d", &lo, &hi);
+                    char *e; long x = strtol(v.c_str(), &e, 10);
+                    ok = !v.empty() && !*e && x >= lo && x <= hi;
+                } else ok = strstr(l.values, ("|" + v + "|").c_str()) != nullptr;
+                if (!ok) return SCHED_E_INVALIDVALUE;
+                break;
+            }
+        } else if (HRESULT hr = check_leaves(k, false)) return hr;
+    }
+    return S_OK;
+}
+} // namespace
+
+HRESULT check_task(Node *task)
+{
+    if (task->name != "Task") return SCHED_E_UNEXPECTEDNODE;
+    const std::string *ns = attr(task, "xmlns");
+    if (!ns || *ns != TASK_NS) return SCHED_E_NAMESPACE;
+    for (Node *k : task->kids) if (!in(task_kids, k->name)) return SCHED_E_UNEXPECTEDNODE;
+    if (Node *t = find(task, "Triggers"))
+        for (Node *k : t->kids) if (!in(trigger_names, k->name)) return SCHED_E_UNEXPECTEDNODE;
+    Node *a = find(task, "Actions");
+    if (!a) return SCHED_E_MISSINGNODE;
+    int actions = 0;
+    for (Node *k : a->kids) { if (!in(action_names, k->name)) return SCHED_E_UNEXPECTEDNODE; actions++; }
+    if (!actions) return SCHED_E_MISSINGNODE;
+    if (actions > 32) return (HRESULT)0x8004131D;   /* SCHED_E_TOO_MANY_NODES */
+    for (Node *k : a->kids) if (k->name == "Exec" && !has(k, "Command")) return SCHED_E_MISSINGNODE;
+    for (Node *k : task->kids) {
+        if (k->name == "Data") continue;
+        if (HRESULT hr = check_leaves(k, false)) return hr;
+    }
+    return S_OK;
+}
+
+HRESULT parse_task(const std::string &xml, Node **out)
+{
+    Node *root = parse_doc(xml);
+    if (!root) return SCHED_E_MALFORMEDXML;
+    if (HRESULT hr = check_task(root)) { node_unref(root); return hr; }
+    *out = root;
+    return S_OK;
+}
+HRESULT parse_fragment(const std::string &xml, const char *root_name, Node **out)
+{
+    Node *root = parse_doc(xml);
+    if (!root) return SCHED_E_MALFORMEDXML;
+    if (root->name != root_name) { node_unref(root); return SCHED_E_UNEXPECTEDNODE; }
+    if (HRESULT hr = check_leaves(root, false)) { node_unref(root); return hr; }
+    *out = root;
+    return S_OK;
+}
+
+/* ------------------------------------------------------------------ triggers */
+
+int trigger_type(const Node *t)
+{
+    const std::string &n = t->name;
+    if (n == "TimeTrigger") return TT_TIME;
+    if (n == "BootTrigger") return TT_BOOT;
+    if (n == "LogonTrigger") return TT_LOGON;
+    if (n == "IdleTrigger") return TT_IDLE;
+    if (n == "RegistrationTrigger") return TT_REGISTRATION;
+    if (n == "EventTrigger") return TT_EVENT;
+    if (n == "SessionStateChangeTrigger") return TT_SESSION;
+    if (n == "CalendarTrigger") {
+        for (const Node *k : t->kids) {
+            if (k->name == "ScheduleByWeek") return TT_WEEKLY;
+            if (k->name == "ScheduleByMonth") return TT_MONTHLY;
+            if (k->name == "ScheduleByMonthDayOfWeek") return TT_MONTHLYDOW;
+        }
+        return TT_DAILY;
+    }
+    return TT_CUSTOM;
+}
+
+static int64_t day_number(time_t t) { struct tm tm; localtime_r(&t, &tm); return (int64_t)(timegm(&tm) / 86400); }
+/* the local wall-clock time `hms` (seconds of the day) on day number d */
+static time_t at_day(int64_t d, int hms)
+{
+    time_t u = (time_t)(d * 86400);
+    struct tm tm; gmtime_r(&u, &tm);
+    tm.tm_hour = hms / 3600; tm.tm_min = hms / 60 % 60; tm.tm_sec = hms % 60; tm.tm_isdst = -1;
+    return mktime(&tm);
+}
+
+time_t next_fire(Node *t, time_t after)
+{
+    bool on = true;
+    if (Node *e = find(t, "Enabled")) parse_bool(e->text, &on);
+    time_t start;
+    if (!on || !parse_time(text(t, "StartBoundary"), &start)) return 0;
+    time_t end = 0;
+    if (has(t, "EndBoundary") && !parse_time(text(t, "EndBoundary"), &end)) end = 0;
+    int64_t iv = 0, dur = 0;
+    if (Node *r = find(t, "Repetition")) {
+        if (!parse_duration(text(r, "Interval"), &iv) || iv < 60) iv = 0;
+        if (!parse_duration(text(r, "Duration"), &dur)) dur = 0;
+    }
+    /* the first time of one start's series after `after` */
+    auto series = [&](time_t a) -> time_t {
+        if (a > after) return a;
+        if (!iv) return 0;
+        time_t k = (after - a) / iv + 1, x = a + k * iv;
+        if (dur && x >= a + dur) return 0;
+        return x;
+    };
+    int type = trigger_type(t);
+    time_t best = 0;
+    if (type == TT_TIME) best = series(start);
+    else if (type == TT_DAILY || type == TT_WEEKLY) {
+        struct tm st; localtime_r(&start, &st);
+        int hms = st.tm_hour * 3600 + st.tm_min * 60 + st.tm_sec;
+        int64_t d0 = day_number(start), da = day_number(after);
+        int every = 1, mask = 0;
+        if (type == TT_DAILY) every = atoi(text(t, "ScheduleByDay/DaysInterval", "1").c_str());
+        else {
+            every = atoi(text(t, "ScheduleByWeek/WeeksInterval", "1").c_str());
+            static const char *const names[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+            for (int i = 0; i < 7; i++) if (has(t, std::string("ScheduleByWeek/DaysOfWeek/") + names[i])) mask |= 1 << i;
+            if (!mask) mask = 1 << st.tm_wday;
+        }
+        if (every < 1) every = 1;
+        int64_t back = (dur ? dur / 86400 + 2 : (type == TT_DAILY ? every : 7 * every)) + 1;
+        int64_t first = std::max(d0, da - back), sunday0 = d0 - st.tm_wday;
+        for (int64_t d = first; d <= da + 7 * every + 1 && d <= d0 + 366 * 50; d++) {
+            if (type == TT_DAILY) { if ((d - d0) % every) continue; }
+            else {
+                int wd = (int)(((d - sunday0) % 7 + 7) % 7);
+                if (!(mask & (1 << wd)) || ((d - sunday0) / 7) % every) continue;
+            }
+            time_t a = at_day(d, hms);
+            if (a < start) continue;
+            time_t x = series(a);
+            if (x && (!best || x < best)) best = x;
+            if (best && a > after) break;   /* later starts only come later */
+        }
+    }
+    else if (type == TT_MONTHLY || type == TT_MONTHLYDOW) {   /* M5 */
+        static const char *const months[] = { "January", "February", "March", "April", "May", "June", "July", "August", "September",
+                                              "October", "November", "December" };
+        static const char *const names[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+        struct tm st; localtime_r(&start, &st);
+        int hms = st.tm_hour * 3600 + st.tm_min * 60 + st.tm_sec;
+        std::string by = type == TT_MONTHLY ? "ScheduleByMonth/" : "ScheduleByMonthDayOfWeek/";
+        int mmask = 0, wmask = 0, dow = 0;
+        uint32_t dmask = 0;
+        bool last = false;
+        for (int i = 0; i < 12; i++) if (has(t, by + "Months/" + months[i])) mmask |= 1 << i;
+        if (!mmask) mmask = 0xFFF;
+        if (type == TT_MONTHLY) {
+            if (Node *dm = find(t, "ScheduleByMonth/DaysOfMonth"))
+                for (Node *k : dm->kids) {
+                    if (k->name != "Day") continue;
+                    int d = atoi(k->text.c_str());
+                    if (k->text == "Last") last = true; else if (d >= 1 && d <= 31) dmask |= 1u << d;
+                }
+            if (!dmask && !last) dmask = 1u << st.tm_mday;
+        } else {
+            if (Node *w = find(t, "ScheduleByMonthDayOfWeek/Weeks"))
+                for (Node *k : w->kids) {
+                    if (k->name != "Week") continue;
+                    int x = atoi(k->text.c_str());
+                    if (k->text == "Last") last = true; else if (x >= 1 && x <= 4) wmask |= 1 << x;
+                }
+            if (!wmask && !last) wmask = 0x1E;
+            for (int i = 0; i < 7; i++) if (has(t, by + "DaysOfWeek/" + names[i])) dow |= 1 << i;
+            if (!dow) dow = 1 << st.tm_wday;
+        }
+        int64_t d0 = day_number(start), da = day_number(after), back = (dur ? dur / 86400 + 2 : 0) + 1;
+        /* a day that exists only every 4 years (29 February) is within 8 */
+        for (int64_t d = std::max(d0, da - back); d <= da + 366 * 8 + 1; d++) {
+            time_t u = (time_t)(d * 86400);
+            struct tm g; gmtime_r(&u, &g);
+            int dim = days_in_month(g.tm_year + 1900, g.tm_mon + 1);
+            if (!(mmask & (1 << g.tm_mon))) { d += dim - g.tm_mday; continue; }   /* (the rest of the month) */
+            bool hit;
+            /* a day the month does not have (31 in a 30-day month) is skipped, as on Windows; Last is the month's last */
+            if (type == TT_MONTHLY) hit = (dmask & (1u << g.tm_mday)) || (last && g.tm_mday == dim);
+            else {
+                int wk = (g.tm_mday - 1) / 7 + 1;
+                hit = (dow & (1 << g.tm_wday)) && ((wk <= 4 && (wmask & (1 << wk))) || (last && g.tm_mday + 7 > dim));
+            }
+            if (!hit) continue;
+            time_t a = at_day(d, hms);
+            if (a < start) continue;
+            time_t x = series(a);
+            if (x && (!best || x < best)) best = x;
+            if (best && a > after) break;
+        }
+    }
+    if (best && end && best > end) return 0;
+    return best;
+}
+
+/* ------------------------------------------------------------------ the store */
+
+std::string tasks_dir(void)
+{
+    std::string d = std::string(tt_prefix) + "/drive_c/windows/system32/Tasks";
+    mkdir(d.c_str(), 0755);
+    return d;
+}
+std::string state_dir(const char *sub)
+{
+    std::string d = std::string(tt_prefix) + "/tasksched";
+    mkdir(d.c_str(), 0755);
+    if (sub && *sub) { d += "/"; d += sub; mkdir(d.c_str(), 0755); }
+    return d;
+}
+
+HRESULT split_path(const std::string &base, const std::string &path, std::vector<std::string> *parts)
+{
+    parts->clear();
+    std::string full = path;
+    if (full.empty() || full[0] != '\\') {
+        if (base.size() > 1) full = base + "\\" + full;
+        else full = "\\" + full;
+    }
+    size_t s = 1;
+    if (full == "\\") return S_OK;
+    while (s <= full.size()) {
+        size_t e = full.find('\\', s);
+        if (e == std::string::npos) e = full.size();
+        std::string c = full.substr(s, e - s);
+        if (c.empty() || c == "." || c == ".." || c.find_first_of("/:*?\"<>|") != std::string::npos) return TS_HR_WIN32(123);   /* ERROR_INVALID_NAME */
+        for (unsigned char ch : c) if (ch < 32) return TS_HR_WIN32(123);
+        if (c.size() > 238) return TS_HR_WIN32(206);   /* ERROR_FILENAME_EXCED_RANGE */
+        parts->push_back(c);
+        s = e + 1;
+        if (e == full.size()) break;
+        if (e + 1 == full.size()) return TS_HR_WIN32(123);   /* a trailing backslash */
+    }
+    return S_OK;
+}
+std::string join_path(const std::vector<std::string> &parts)
+{
+    if (parts.empty()) return "\\";
+    std::string r;
+    for (auto &p : parts) r += "\\" + p;
+    return r;
+}
+std::string host_path(std::vector<std::string> &parts, bool *is_dir)
+{
+    std::string p = tasks_dir();
+    *is_dir = true;
+    for (size_t i = 0; i < parts.size(); i++) {
+        DIR *d = opendir(p.c_str());
+        if (!d) return "";
+        std::string match;
+        while (dirent *e = readdir(d)) {
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+            if (!strcasecmp(e->d_name, parts[i].c_str())) { match = e->d_name; if (match == parts[i]) break; }
+        }
+        closedir(d);
+        if (match.empty()) return "";
+        parts[i] = match;
+        p += "/" + match;
+        struct stat st;   /* H5: a symlink in the store is no task or folder (it may point anywhere on the host) */
+        if (lstat(p.c_str(), &st) || !(S_ISDIR(st.st_mode) || S_ISREG(st.st_mode))) return "";
+        *is_dir = S_ISDIR(st.st_mode);
+        if (!*is_dir && i + 1 < parts.size()) return "";
+    }
+    return p;
+}
+/* a regular file of at most `cap` bytes, not through a symlink (H4/H5; a FIFO would block) */
+static bool read_all(const std::string &p, std::vector<uint8_t> *out, size_t cap = MAX_TASK_FILE)
+{
+    int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || (size_t)st.st_size > cap) { close(fd); return false; }
+    uint8_t b[16384]; ssize_t n;
+    while ((n = read(fd, b, sizeof b)) > 0) {
+        out->insert(out->end(), b, b + n);
+        if (out->size() > cap) { close(fd); return false; }   /* (grew while read) */
+    }
+    close(fd);
+    return true;
+}
+static bool write_atomic(const std::string &path, const void *data, size_t n)
+{
+    std::string tmp = path + ".tt-" + std::to_string(getpid());
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return false;
+    bool ok = write(fd, data, n) == (ssize_t)n;
+    close(fd);
+    if (!ok || rename(tmp.c_str(), path.c_str())) { unlink(tmp.c_str()); return false; }
+    return true;
+}
+/* a task file of the store: its tree once it is a valid task (H5: a file dropped by hand without the task namespace or
+ * with bad values never runs); a bad file is logged once per process */
+HRESULT load_task(const std::string &host, Node **out)
+{
+    std::vector<uint8_t> b;
+    struct stat st;
+    if (lstat(host.c_str(), &st)) return TS_HR_WIN32(2);
+    HRESULT hr = !S_ISREG(st.st_mode) || (size_t)st.st_size > MAX_TASK_FILE ? SCHED_E_MALFORMEDXML : S_OK;
+    if (!hr && !read_all(host, &b)) return TS_HR_WIN32(2);
+    Node *root = hr ? nullptr : parse_doc(utf16_file_to_utf8(b));
+    if (!hr && !root) hr = SCHED_E_MALFORMEDXML;
+    if (!hr && (hr = check_task(root))) { node_unref(root); root = nullptr; }
+    if (hr) {
+        static pthread_mutex_t l = PTHREAD_MUTEX_INITIALIZER;
+        static std::vector<std::string> *logged;
+        tt::ScopedLock g(l);
+        if (!logged) logged = new std::vector<std::string>;
+        if (std::find(logged->begin(), logged->end(), host) == logged->end() && logged->size() < 256) {
+            logged->push_back(host);
+            tt_log("Task Scheduler: %s is not a valid task (%#x), skipped\n", host.c_str(), (unsigned)hr);
+        }
+        return hr;
+    }
+    *out = root;
+    return S_OK;
+}
+bool save_task(const std::string &host, Node *task)
+{
+    std::string x = write_xml(task);
+    WCHAR *w = tt_u2w(x.c_str(), -1);
+    if (!w) return false;
+    size_t n = tt_wcslen(w);
+    std::vector<uint8_t> b = { 0xFF, 0xFE };
+    for (size_t i = 0; i < n; i++) { b.push_back((uint8_t)(w[i] & 0xFF)); b.push_back((uint8_t)(w[i] >> 8)); }
+    free(w);
+    return write_atomic(host, b.data(), b.size());
+}
+void list_dir(const std::string &host, std::vector<std::string> *dirs, std::vector<std::string> *files)
+{
+    DIR *d = opendir(host.c_str());
+    if (!d) return;
+    while (dirent *e = readdir(d)) {
+        if (e->d_name[0] == '.' && (!e->d_name[1] || (e->d_name[1] == '.' && !e->d_name[2]))) continue;
+        if (strstr(e->d_name, ".tt-")) continue;   /* a file being written */
+        struct stat st;   /* H5: lstat, symlinks are neither (a link to Z:\ walked the host; a cycle never ended) */
+        if (lstat((host + "/" + e->d_name).c_str(), &st)) continue;
+        if (S_ISDIR(st.st_mode)) { if (dirs) dirs->push_back(e->d_name); }
+        else if (S_ISREG(st.st_mode) && files) files->push_back(e->d_name);
+    }
+    closedir(d);
+    auto ci = [](const std::string &a, const std::string &b) { return strcasecmp(a.c_str(), b.c_str()) < 0; };
+    if (dirs) std::sort(dirs->begin(), dirs->end(), ci);
+    if (files) std::sort(files->begin(), files->end(), ci);
+}
+
+/* a task path as a file name of the state directory (case-insensitive, as task names are) */
+static std::string key(const std::string &path)
+{
+    std::string k;
+    for (unsigned char c : path) {
+        c = (unsigned char)tolower(c);
+        if (isalnum(c) || c == '-' || c == '_' || c == ' ') k += (char)c;
+        else { char b[4]; snprintf(b, sizeof b, "%%%02X", c); k += b; }
+    }
+    return k;
+}
+TaskState load_state(const std::string &path)
+{
+    TaskState s;
+    FILE *f = fopen((state_dir("state") + "/" + key(path)).c_str(), "r");
+    if (!f) return s;
+    char line[8192];
+    while (fgets(line, sizeof line, f)) {
+        std::string l = line; if (!l.empty() && l.back() == '\n') l.pop_back();
+        if (!l.compare(0, 8, "lastrun=")) s.last_run = (time_t)strtoll(l.c_str() + 8, nullptr, 10);
+        else if (!l.compare(0, 7, "result=")) s.result = (HRESULT)strtoul(l.c_str() + 7, nullptr, 16);
+        else if (!l.compare(0, 7, "missed=")) s.missed = atol(l.c_str() + 7);
+        else if (!l.compare(0, 3, "sd=")) s.sd = l.substr(3);
+        else if (!l.compare(0, 9, "elevated=")) s.elevated = l[9] == '1';
+        else if (!l.compare(0, 11, "registered=")) s.registered = (time_t)strtoll(l.c_str() + 11, nullptr, 10);
+    }
+    fclose(f);
+    return s;
+}
+void save_state(const std::string &path, const TaskState &s)
+{
+    char b[192];
+    snprintf(b, sizeof b, "lastrun=%lld\nresult=%08x\nmissed=%ld\nelevated=%d\nregistered=%lld\n", (long long)s.last_run, (unsigned)s.result, (long)s.missed,
+             s.elevated ? 1 : 0, (long long)s.registered);
+    std::string d = std::string(b) + "sd=" + s.sd + "\n";
+    write_atomic(state_dir("state") + "/" + key(path), d.data(), d.size());
+}
+void drop_state(const std::string &path) { unlink((state_dir("state") + "/" + key(path)).c_str()); }
+std::string folder_sd(const std::string &path)
+{
+    std::vector<uint8_t> b;
+    if (!read_all(state_dir("folders") + "/" + key(path), &b)) return "";
+    std::string s(b.begin(), b.end());
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+    return s;
+}
+void set_folder_sd(const std::string &path, const std::string &sddl)
+{
+    std::string f = state_dir("folders") + "/" + key(path);
+    if (sddl.empty()) unlink(f.c_str());
+    else write_atomic(f, sddl.data(), sddl.size());
+}
+
+std::vector<Instance> instances(const std::string &path)
+{
+    std::vector<Instance> r;
+    if (!engine_pid()) return r;   /* records of a scheduler that is gone are stale */
+    std::string d = state_dir("run");
+    DIR *dir = opendir(d.c_str());
+    if (!dir) return r;
+    while (dirent *e = readdir(dir)) {
+        if (e->d_name[0] != '{') continue;
+        FILE *f = fopen((d + "/" + e->d_name).c_str(), "r");
+        if (!f) continue;
+        Instance in; in.guid = e->d_name;
+        char line[8192];
+        while (fgets(line, sizeof line, f)) {
+            std::string l = line; if (!l.empty() && l.back() == '\n') l.pop_back();
+            if (!l.compare(0, 5, "path=")) in.path = l.substr(5);
+            else if (!l.compare(0, 4, "pid=")) in.pid = (DWORD)strtoul(l.c_str() + 4, nullptr, 10);
+            else if (!l.compare(0, 6, "start=")) in.start = (time_t)strtoll(l.c_str() + 6, nullptr, 10);
+            else if (!l.compare(0, 7, "action=")) in.action = l.substr(7);
+        }
+        fclose(f);
+        if (!in.path.empty() && (path.empty() || !strcasecmp(path.c_str(), in.path.c_str()))) r.push_back(in);
+    }
+    closedir(dir);
+    std::sort(r.begin(), r.end(), [](const Instance &a, const Instance &b) { return a.start < b.start || (a.start == b.start && a.guid < b.guid); });
+    return r;
+}
+
+static void walk(const std::string &host, std::vector<std::string> &parts, std::vector<std::pair<std::string, Node *>> *out)
+{
+    if (parts.size() >= 32) return;   /* H5 (Windows' paths end far earlier) */
+    std::vector<std::string> dirs, files;
+    list_dir(host, &dirs, &files);
+    for (auto &f : files) {
+        Node *t;
+        if (load_task(host + "/" + f, &t)) continue;
+        parts.push_back(f);
+        out->emplace_back(join_path(parts), t);
+        parts.pop_back();
+    }
+    for (auto &d : dirs) { parts.push_back(d); walk(host + "/" + d, parts, out); parts.pop_back(); }
+}
+void all_tasks(std::vector<std::pair<std::string, Node *>> *out)
+{
+    std::vector<std::string> parts;
+    walk(tasks_dir(), parts, out);
+}
+
+bool watched_trigger(Node *task)
+{
+    bool on = true;
+    if (Node *e = find(task, "Settings/Enabled")) parse_bool(e->text, &on);
+    if (!on) return false;
+    if (Node *tr = find(task, "Triggers"))
+        for (Node *k : tr->kids) {
+            int t = trigger_type(k);
+            bool kon = true;
+            if (Node *e = find(k, "Enabled")) parse_bool(e->text, &kon);
+            if (kon && (t == TT_TIME || t == TT_DAILY || t == TT_WEEKLY || t == TT_MONTHLY || t == TT_MONTHLYDOW || t == TT_LOGON || t == TT_BOOT)) return true;
+        }
+    return false;
+}
+void update_armed(void)
+{
+    std::vector<std::pair<std::string, Node *>> all;
+    all_tasks(&all);
+    bool armed = false;
+    for (auto &t : all) { if (!armed && watched_trigger(t.second)) armed = true; node_unref(t.second); }
+    std::string f = state_dir(nullptr) + "/armed";
+    if (armed) { int fd = open(f.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644); if (fd >= 0) close(fd); }
+    else unlink(f.c_str());
+}
+
+} // namespace ts

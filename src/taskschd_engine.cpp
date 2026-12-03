@@ -1,0 +1,998 @@
+/*
+ * The Task Scheduler service and schtasks.exe.
+ *
+ * Schedule is one of the standard services (src/services.cpp); here it is a real process, started on
+ * demand like Windows' trigger-start services: "svchost.exe -k netsvcs -p -s Schedule" (builtin program)
+ * runs it with StartServiceCtrlDispatcher. It is started (tt_service_demand_start: a top-level process of its
+ * own, not a child of whoever triggered it; elevated, with the prefix's default environment)
+ *  - by the Task Scheduler API when a task needs it (Run, a registration trigger, a newly watched trigger),
+ *    and by StartService("Schedule"),
+ *  - at process start while some enabled task has a time, calendar, logon or boot trigger
+ *    (<prefix>/tasksched/armed): a session of the prefix begins. Its boot and logon triggers fire once per
+ *    host boot and once per host login (first_since, first_logon), not at every session.
+ * It serves requests on a Unix socket in the user's private runtime directory (engine_addr; one versioned text
+ * line each way, Titania processes of this user only), fires the triggers, runs the exec actions as the user
+ * (the elevated token only for HighestAvailable and service-account tasks an administrator registered, else
+ * the filtered one), applies MultipleInstancesPolicy and ExecutionTimeLimit, records each run
+ * (src/taskschd_model.cpp state) and exits a few seconds after the last other process of the prefix: tasks run
+ * only while the prefix has a session, never through host cron or systemd.
+ */
+#include "taskschd.h"
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <algorithm>
+#include <map>
+
+struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
+std::vector<tt_procinfo> tt_proclist(void);   /* proclist.cpp */
+bool tt_service_demand_start(const char *name, const std::vector<std::string> &args, bool (*running)(void), bool wait);   /* services.cpp */
+bool tt_hb_peer_ok(int sock);                 /* hbroker.cpp */
+const char *tt_rt_dir(void);
+void tt_token_elevate_process(void);          /* security.cpp */
+
+using namespace ts;
+
+namespace {
+template <class F> F fn(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+std::string u8(const WCHAR *w) { if (!w) return ""; char *s = tt_w2u(w, -1); std::string r = s ? s : ""; free(s); return r; }
+
+/* H1/M3: the scheduler's socket is a file in the user's private runtime directory (tt_rt_dir: 0700, ours, as the handle
+ * broker's), named after the prefix's identity (device and inode: every spelling of its path is one scheduler). Both
+ * sides check the other with the broker's rule (tt_hb_peer_ok: this user, this PID namespace, a Titania runtime).
+ * (It was an abstract socket named after a hash of the prefix's path: any local user or sandbox of the network
+ * namespace could run tasks through it or squat the name.) */
+bool engine_addr(sockaddr_un *a, socklen_t *len)
+{
+    struct stat st;
+    const char *d = tt_rt_dir();
+    if (!tt_prefix || !*d || stat(tt_prefix, &st)) return false;
+    memset(a, 0, sizeof *a);
+    a->sun_family = AF_UNIX;
+    int n = snprintf(a->sun_path, sizeof a->sun_path, "%s/sched-%llx-%llx", d, (unsigned long long)st.st_dev, (unsigned long long)st.st_ino);
+    if (n <= 0 || n >= (int)sizeof a->sun_path) return false;
+    *len = (socklen_t)(offsetof(sockaddr_un, sun_path) + n + 1);
+    return true;
+}
+/* held (flock) by the prefix's scheduler while it runs: one per prefix, and a cheap "is it there" for process start */
+std::string engine_lock_path(void) { return state_dir(nullptr) + "/engine.lock"; }
+int engine_connect(void)
+{
+    sockaddr_un a; socklen_t l;
+    if (!engine_addr(&a, &l)) return -1;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    if (connect(fd, (sockaddr *)&a, l) || !tt_hb_peer_ok(fd)) { close(fd); return -1; }
+    return fd;
+}
+bool engine_running(void) { int fd = engine_connect(); if (fd < 0) return false; close(fd); return true; }
+bool read_line(int fd, std::string *out, int timeout_ms)
+{
+    out->clear();
+    char c;
+    for (;;) {
+        pollfd p = { fd, POLLIN, 0 };
+        if (poll(&p, 1, timeout_ms) <= 0) return false;
+        ssize_t n = read(fd, &c, 1);
+        if (n <= 0) return false;
+        if (c == '\n') return true;
+        *out += c;
+        if (out->size() > 65536) return false;
+    }
+}
+bool write_all(int fd, const std::string &s)
+{
+    size_t at = 0;
+    while (at < s.size()) { ssize_t n = write(fd, s.data() + at, s.size() - at); if (n <= 0) return false; at += (size_t)n; }
+    return true;
+}
+/* the request protocol: "tts<PROTO>\t<request>"; a scheduler of another Titania version (one prefix, two runtimes)
+ * answers "badproto\t<its version>" and the client reports SCHED_E_SERVICE_NOT_RUNNING instead of misreading replies */
+constexpr int PROTO = 2;
+constexpr const char *PROTO_TAG = "tts2";
+} // namespace
+
+bool tt_sched_running(void) { return engine_running(); }   /* services.cpp: StartService("Schedule") */
+
+std::string ts::request(const std::string &line, bool start)
+{
+    int fd = engine_connect();
+    if (fd < 0 && start) {
+        if (!tt_service_demand_start("Schedule", {}, engine_running, true)) return "";
+        fd = engine_connect();
+    }
+    if (fd < 0) return "";
+    std::string r;
+    if (!write_all(fd, std::string(PROTO_TAG) + "\t" + line + "\n") || !read_line(fd, &r, 30000)) r.clear();
+    close(fd);
+    if (!r.compare(0, 9, "badproto\t")) {
+        static bool said;
+        if (!said) tt_log("Task Scheduler: the scheduler of this prefix speaks protocol %s, not %d (another Titania version)\n", r.c_str() + 9, PROTO);
+        said = true;
+        r.clear();
+    }
+    return r;
+}
+DWORD ts::engine_pid(void)
+{
+    int fd = engine_connect();
+    if (fd < 0) return 0;
+    struct ucred c = {}; socklen_t l = sizeof c;
+    DWORD pid = getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &c, &l) ? 0 : (DWORD)c.pid;
+    close(fd);
+    return pid;
+}
+
+/* ================================================================== the service */
+namespace {
+struct STARTUPINFOW_ { DWORD cb; WCHAR *r, *desk, *title; DWORD x, y, w, h, cx, cy, fill, flags; WORD show, r2; void *r3; HANDLE in, out, err; };
+struct PROCINFO_ { HANDLE process, thread; DWORD pid, tid; };
+
+struct Inst {
+    std::string guid, path;
+    std::vector<std::string> args;
+    Node *task = nullptr;      /* the definition it started with */
+    size_t action = 0;
+    HANDLE proc = nullptr; DWORD pid = 0;
+    time_t start = 0; int64_t limit = 0;
+    HRESULT result = 0;
+    bool stopping = false;
+    bool admin = false;        /* registered by a full administrator (TaskState::elevated) */
+};
+struct Watch { std::string path; Node *task; std::vector<time_t> next; };
+struct Pending { std::string path; time_t due; };
+
+int listen_fd = -1;
+volatile bool stop_requested;
+std::vector<Inst *> running;
+std::vector<std::pair<std::string, std::vector<std::string>>> queued;
+std::vector<Watch> watched;
+std::vector<Pending> pending;   /* registration, logon and boot triggers waiting for their delay */
+time_t last_tick;
+
+std::string new_guid(void)
+{
+    struct { DWORD d1; WORD d2, d3; BYTE d4[8]; } g;
+    fn<LONG (WINAPI *)(void *)>("ole32", "CoCreateGuid")(&g);
+    char b[48];
+    snprintf(b, sizeof b, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", g.d1, g.d2, g.d3, g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4],
+             g.d4[5], g.d4[6], g.d4[7]);
+    return b;
+}
+bool setting(Node *t, const char *leaf, bool def) { bool v = def; if (Node *e = find(t, std::string("Settings/") + leaf)) parse_bool(e->text, &v); return v; }
+Node *load_path(const std::string &path)
+{
+    std::vector<std::string> p;
+    if (split_path("\\", path, &p)) return nullptr;
+    bool dir; std::string h = host_path(p, &dir);
+    Node *t;
+    if (h.empty() || dir || load_task(h, &t)) return nullptr;
+    return t;
+}
+void record(const Inst *in)
+{
+    std::string f = state_dir("run") + "/" + in->guid;
+    std::string d = "path=" + in->path + "\npid=" + std::to_string(in->pid) + "\nstart=" + std::to_string((long long)in->start) +
+                    "\naction=" + (in->action < 32 ? std::to_string(in->action + 1) : "") + "\n";
+    std::string tmp = f + ".tt";
+    if (FILE *o = fopen(tmp.c_str(), "w")) { fwrite(d.data(), 1, d.size(), o); fclose(o); rename(tmp.c_str(), f.c_str()); }
+}
+std::string expand(const std::string &s)
+{
+    tt::U16 w(s.c_str());
+    typedef DWORD (WINAPI *exp_t)(const WCHAR *, WCHAR *, DWORD);
+    exp_t e = fn<exp_t>("kernel32", "ExpandEnvironmentStringsW");
+    DWORD n = e(w.c_str(), nullptr, 0);
+    if (!n) return s;
+    std::vector<WCHAR> b(n + 1);
+    e(w.c_str(), b.data(), n + 1);
+    return u8(b.data());
+}
+/* $(Arg0) ... $(Arg31): the parameters Run was given */
+std::string substitute(std::string s, const std::vector<std::string> &args)
+{
+    for (int i = 31; i >= 0; i--) {
+        std::string k = "$(Arg" + std::to_string(i) + ")";
+        for (size_t at; (at = s.find(k)) != std::string::npos;) s.replace(at, k.size(), (size_t)i < args.size() ? args[(size_t)i] : "");
+    }
+    return s;
+}
+void close_handle(HANDLE h) { if (h) fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h); }
+
+/* the instance's current action; false when none could be started (the instance is over) */
+bool start_action(Inst *in)
+{
+    Node *acts = find(in->task, "Actions");
+    while (acts && in->action < acts->kids.size()) {
+        Node *a = acts->kids[in->action];
+        if (a->name != "Exec") {   /* COM handlers run in taskhostw.exe on Windows: not yet */
+            TT_FIXME("task %s: %s actions are not run\n", in->path.c_str(), a->name.c_str());
+            in->result = (HRESULT)0x80004001;   /* E_NOTIMPL */
+            in->action++;
+            continue;
+        }
+        std::string cmd = expand(substitute(text(a, "Command"), in->args));
+        while (!cmd.empty() && isspace((unsigned char)cmd.back())) cmd.pop_back();
+        std::string line = cmd.size() && cmd[0] == '"' ? cmd : "\"" + cmd + "\"";
+        std::string args = substitute(text(a, "Arguments"), in->args);
+        if (!args.empty()) line += " " + args;
+        std::string dir = expand(text(a, "WorkingDirectory"));
+        if (dir.size() > 1 && dir[0] == '"' && dir.back() == '"') dir = dir.substr(1, dir.size() - 2);
+        if (dir.empty()) dir = expand("%windir%\\system32");   /* Windows' default (M2: was the scheduler's, whoever started it) */
+        tt::U16 wl(line.c_str()), wd(dir.c_str());
+        std::vector<WCHAR> cl(wl.c_str(), wl.c_str() + tt_wcslen(wl.c_str()) + 1);
+        STARTUPINFOW_ si = {}; si.cb = sizeof si;
+        PROCINFO_ pi = {};
+        /* the principal in Titania's elevation model (src/security.cpp). H2/H3: the elevated token only for a task a full
+         * administrator registered, and then for HighestAvailable and for a service account (SYSTEM: an updater that
+         * writes Program Files); everything else, also a file dropped into the store by hand, gets the filtered token */
+        Node *pr = find(in->task, "Principals/Principal");
+        bool svc = pr && (service_account(text(pr, "UserId")) || text(pr, "LogonType") == "ServiceAccount");
+        bool elevate = in->admin && (svc || (pr && text(pr, "RunLevel") == "HighestAvailable"));
+        tt_spawn_elevate = elevate; tt_spawn_deelevate = !elevate;
+        typedef BOOL (WINAPI *cp_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
+        BOOL ok = fn<cp_t>("kernel32", "CreateProcessW")(nullptr, cl.data(), nullptr, nullptr, FALSE, 0x400 /* CREATE_UNICODE_ENVIRONMENT */, nullptr,
+                                                         dir.empty() ? nullptr : wd.c_str(), &si, &pi);
+        tt_spawn_elevate = tt_spawn_deelevate = false;
+        if (!ok) {
+            DWORD e = tt_get_last_error();
+            tt_log("task %s: cannot run %s (error %u)\n", in->path.c_str(), line.c_str(), e);
+            in->result = TS_HR_WIN32(e);
+            return false;   /* Windows stops at the first action that cannot start */
+        }
+        close_handle(pi.thread);
+        in->proc = pi.process; in->pid = pi.pid;
+        TT_TRACE("task %s: action %zu is pid %u: %s\n", in->path.c_str(), in->action + 1, pi.pid, line.c_str());
+        record(in);
+        return true;
+    }
+    return false;
+}
+void finish(Inst *in)
+{
+    TaskState s = load_state(in->path);
+    s.result = in->result;
+    save_state(in->path, s);
+    unlink((state_dir("run") + "/" + in->guid).c_str());
+    close_handle(in->proc);
+    node_unref(in->task);
+    TT_TRACE("task %s: finished, result %#x\n", in->path.c_str(), (unsigned)in->result);
+    std::string path = in->path;
+    running.erase(std::find(running.begin(), running.end(), in));
+    delete in;
+}
+void terminate(Inst *in, HRESULT why)
+{
+    if (in->proc) fn<BOOL (WINAPI *)(HANDLE, UINT)>("kernel32", "TerminateProcess")(in->proc, (UINT)why);
+    in->result = why; in->stopping = true;
+}
+
+enum { BY_TRIGGER, ON_DEMAND, QUEUED };
+/* how: a trigger, Run (flags: TASK_RUN_*), the queue of MultipleInstancesPolicy Queue (checked when it was asked) */
+HRESULT start_task(const std::string &path, const std::vector<std::string> &args, int how, LONG flags, std::string *guid_out)
+{
+    Node *t = load_path(path);
+    if (!t) return TS_HR_WIN32(2);
+    bool enabled = setting(t, "Enabled", true);
+    /* H1: the scheduler checks a Run itself (the client's checks are only the early answer) */
+    if (how == ON_DEMAND && !setting(t, "AllowStartOnDemand", true)) { node_unref(t); return SCHED_E_START_ON_DEMAND; }
+    if (!enabled && (how == BY_TRIGGER || (how == ON_DEMAND && !(flags & 2 /* TASK_RUN_IGNORE_CONSTRAINTS */)))) { node_unref(t); return SCHED_E_TASK_DISABLED; }
+    std::string policy = text(t, "Settings/MultipleInstancesPolicy", "IgnoreNew");
+    std::vector<Inst *> mine;
+    for (Inst *i : running) if (!strcasecmp(i->path.c_str(), path.c_str()) && !i->stopping) mine.push_back(i);
+    if (!mine.empty()) {
+        if (policy == "IgnoreNew") { node_unref(t); return (HRESULT)0x8004131F; }   /* SCHED_E_ALREADY_RUNNING */
+        if (policy == "Queue") {
+            queued.emplace_back(path, args);
+            node_unref(t);
+            if (guid_out) *guid_out = new_guid();
+            return S_OK;
+        }
+        if (policy == "StopExisting") for (Inst *i : mine) terminate(i, SCHED_S_TASK_TERMINATED);
+    }
+    Inst *in = new Inst;
+    in->guid = new_guid(); in->path = path; in->args = args; in->task = t; in->start = time(nullptr);
+    int64_t lim = 72 * 3600;
+    if (has(t, "Settings/ExecutionTimeLimit") && !parse_duration(text(t, "Settings/ExecutionTimeLimit"), &lim)) lim = 72 * 3600;
+    in->limit = lim;   /* PT0S: no limit */
+    TaskState s = load_state(path);
+    in->admin = s.elevated;
+    s.last_run = in->start; s.result = SCHED_S_TASK_RUNNING;
+    save_state(path, s);
+    running.push_back(in);
+    if (guid_out) *guid_out = in->guid;
+    if (!start_action(in)) finish(in);
+    return S_OK;
+}
+
+/* the time-based triggers of every enabled task, with the next time each fires after `base` */
+void reload(time_t base)
+{
+    for (Watch &w : watched) node_unref(w.task);
+    watched.clear();
+    std::vector<std::pair<std::string, Node *>> all;
+    all_tasks(&all);
+    for (auto &t : all) {
+        Watch w; w.path = t.first; w.task = t.second;
+        Node *tr = find(w.task, "Triggers");
+        if (!setting(w.task, "Enabled", true) || !tr) { node_unref(w.task); continue; }
+        time_t b = base;
+        /* StartWhenAvailable: a run missed while no session was there is made up now */
+        if (setting(w.task, "StartWhenAvailable", false)) {   /* (M6: never run: since its registration) */
+            TaskState s = load_state(w.path);
+            time_t since = s.last_run ? s.last_run : s.registered;
+            if (since && since < b) b = since;
+        }
+        for (Node *k : tr->kids) w.next.push_back(next_fire(k, b));
+        watched.push_back(w);
+    }
+}
+void fire_due(time_t now)
+{
+    for (Watch &w : watched) {
+        Node *tr = find(w.task, "Triggers");
+        bool due = false;
+        for (size_t i = 0; tr && i < tr->kids.size() && i < w.next.size(); i++)
+            if (w.next[i] && w.next[i] <= now) { due = true; w.next[i] = next_fire(tr->kids[i], now); }
+        if (due) { TT_TRACE("task %s: time trigger\n", w.path.c_str()); start_task(w.path, {}, BY_TRIGGER, 0, nullptr); }
+    }
+    for (size_t i = 0; i < pending.size();) {
+        if (pending[i].due > now) { i++; continue; }
+        std::string p = pending[i].path;
+        pending.erase(pending.begin() + (long)i);
+        start_task(p, {}, BY_TRIGGER, 0, nullptr);
+    }
+}
+/* logon / boot / registration triggers of tasks: their delays */
+void add_event_triggers(int type, const std::string &only)
+{
+    std::vector<std::pair<std::string, Node *>> all;
+    all_tasks(&all);
+    std::string me = tt_user_name();
+    for (auto &t : all) {
+        Node *tr = find(t.second, "Triggers");
+        bool want = tr && setting(t.second, "Enabled", true) && (only.empty() || !strcasecmp(only.c_str(), t.first.c_str()));
+        int64_t delay = -1;
+        for (size_t i = 0; want && i < tr->kids.size(); i++) {
+            Node *k = tr->kids[i];
+            bool on = true;
+            if (Node *e = find(k, "Enabled")) parse_bool(e->text, &on);
+            if (!on || trigger_type(k) != type) continue;
+            if (type == TT_LOGON) {   /* a trigger for another user does not fire (one user per prefix; SIDs are ours) */
+                std::string u = text(k, "UserId");
+                size_t bs = u.rfind('\\');
+                std::string name = bs == std::string::npos ? u : u.substr(bs + 1);
+                if (!u.empty() && u.compare(0, 4, "S-1-") && strcasecmp(name.c_str(), me.c_str())) continue;
+            }
+            int64_t d = 0;
+            if (has(k, "Delay")) parse_duration(text(k, "Delay"), &d);
+            if (delay < 0 || d < delay) delay = d;
+        }
+        if (delay >= 0) pending.push_back(Pending{ t.first, time(nullptr) + (time_t)delay });
+        node_unref(t.second);
+    }
+}
+
+void reap(time_t now)
+{
+    typedef DWORD (WINAPI *wait_t)(HANDLE, DWORD);
+    for (size_t k = 0; k < running.size();) {
+        Inst *in = running[k];
+        if (in->proc && fn<wait_t>("kernel32", "WaitForSingleObject")(in->proc, 0) == 0) {
+            DWORD code = 0;
+            fn<BOOL (WINAPI *)(HANDLE, DWORD *)>("kernel32", "GetExitCodeProcess")(in->proc, &code);
+            close_handle(in->proc); in->proc = nullptr;
+            if (!in->stopping) {
+                in->result = (HRESULT)code;
+                in->action++;
+                if (start_action(in)) { k++; continue; }
+            }
+            std::string path = in->path;
+            finish(in);
+            /* the queue (MultipleInstancesPolicy Queue): the next run of this task */
+            for (size_t q = 0; q < queued.size(); q++)
+                if (!strcasecmp(queued[q].first.c_str(), path.c_str())) {
+                    auto next = queued[q]; queued.erase(queued.begin() + (long)q);
+                    start_task(next.first, next.second, QUEUED, 0, nullptr);
+                    break;
+                }
+            k = 0;
+            continue;
+        }
+        if (!in->stopping && in->limit > 0 && now - in->start >= in->limit) {
+            TT_TRACE("task %s: execution time limit\n", in->path.c_str());
+            if (setting(in->task, "AllowHardTerminate", true)) terminate(in, SCHED_S_TASK_TERMINATED);
+            else in->limit = 0;
+        }
+        k++;
+    }
+}
+
+void serve(int c)
+{
+    if (!tt_hb_peer_ok(c)) { TT_TRACE("Schedule: a connection from another user or a program that is not Titania refused\n"); return; }   /* H1 */
+    std::string line;
+    if (!read_line(c, &line, 2000)) return;
+    std::vector<std::string> f;
+    size_t s = 0;
+    for (;;) { size_t e = line.find('\t', s); f.push_back(line.substr(s, e == std::string::npos ? std::string::npos : e - s)); if (e == std::string::npos) break; s = e + 1; }
+    char b[64];
+    if (f[0] != PROTO_TAG) { snprintf(b, sizeof b, "badproto\t%d\n", PROTO); write_all(c, b); return; }
+    f.erase(f.begin());
+    if (f.empty()) return;
+    std::string reply = "ok";
+    if (f[0] == "reload") reload(last_tick);
+    else if (f[0] == "registered" && f.size() > 1) { reload(last_tick); add_event_triggers(TT_REGISTRATION, f[1]); }
+    else if (f[0] == "run" && f.size() > 2) {
+        std::string guid;
+        HRESULT hr = start_task(f[1], std::vector<std::string>(f.begin() + 3, f.end()), ON_DEMAND, (LONG)strtol(f[2].c_str(), nullptr, 10), &guid);
+        if (hr) { snprintf(b, sizeof b, "err\t%08x", (unsigned)hr); reply = b; }
+        else reply = "ok\t" + guid;
+    } else if (f[0] == "stop" && f.size() > 1) {
+        for (Inst *i : running) if (!strcasecmp(i->path.c_str(), f[1].c_str()) && !i->stopping) terminate(i, SCHED_S_TASK_TERMINATED);
+        queued.erase(std::remove_if(queued.begin(), queued.end(), [&](auto &q) { return !strcasecmp(q.first.c_str(), f[1].c_str()); }), queued.end());
+    } else if (f[0] == "stopi" && f.size() > 1) {
+        bool found = false;
+        for (Inst *i : running) if (i->guid == f[1] && !i->stopping) { terminate(i, SCHED_S_TASK_TERMINATED); found = true; }
+        if (!found) { snprintf(b, sizeof b, "err\t%08x", (unsigned)SCHED_E_TASK_NOT_RUNNING); reply = b; }
+    } else { snprintf(b, sizeof b, "err\t%08x", (unsigned)E_INVALIDARG); reply = b; }
+    write_all(c, reply + "\n");
+}
+
+/* another process of the prefix is there (the session) */
+bool session_alive(void)
+{
+    DWORD me = (DWORD)getpid();
+    for (auto &p : tt_proclist()) if (p.pid != me) return true;
+    return false;
+}
+
+/* M4: what "boot" and "logon" are for a prefix. Boot: the first session since the host booted (its boot id, kept in
+ * the prefix). Logon: the first session since the user logged in to the host, once per login (a marker in the user's
+ * private runtime directory, which ends with the login), not every session: a logon-triggered updater (Edge, Google,
+ * EA, Ubisoft) does not run at every game start. Without a private runtime directory there is no logon. */
+std::string boot_id(void)
+{
+    char b[64] = "";
+    int fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
+    ssize_t n = fd >= 0 ? read(fd, b, sizeof b - 1) : -1;
+    if (fd >= 0) close(fd);
+    std::string r(b, n > 0 ? (size_t)n : 0);
+    while (!r.empty() && isspace((unsigned char)r.back())) r.pop_back();
+    return r;
+}
+/* the file `path` did not hold `id` (now it does) */
+bool first_in(const std::string &path, const std::string &id)
+{
+    if (id.empty()) return false;
+    char b[128] = "";
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    ssize_t n = fd >= 0 ? read(fd, b, sizeof b - 1) : -1;
+    if (fd >= 0) close(fd);
+    if (n > 0 && std::string(b, (size_t)n) == id) return false;
+    std::string tmp = path + ".tt";
+    fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return false;
+    bool ok = write(fd, id.data(), id.size()) == (ssize_t)id.size();
+    close(fd);
+    return ok && !rename(tmp.c_str(), path.c_str());
+}
+bool first_since(const char *name, const std::string &id) { return first_in(state_dir(nullptr) + "/" + name, id); }
+bool first_logon(void)
+{
+    sockaddr_un a; socklen_t l;
+    if (!engine_addr(&a, &l)) return false;
+    /* the marker holds the prefix's instance id: a prefix made again at the same inode is another prefix */
+    std::string idf = state_dir(nullptr) + "/instance", id;
+    {
+        char b[64] = "";
+        int fd = open(idf.c_str(), O_RDONLY | O_CLOEXEC);
+        ssize_t n = fd >= 0 ? read(fd, b, sizeof b - 1) : -1;
+        if (fd >= 0) close(fd);
+        if (n > 0) id.assign(b, (size_t)n);
+    }
+    if (id.empty()) {
+        id = new_guid();
+        int fd = open(idf.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        if (fd >= 0) { if (write(fd, id.data(), id.size()) != (ssize_t)id.size()) id.clear(); close(fd); }
+    }
+    return first_in(std::string(a.sun_path) + ".logon", id);
+}
+
+void *status_handle;
+void set_status(DWORD state, DWORD exit_code)
+{
+    DWORD st[7] = { 0x10, state, state == 4 ? 1u : 0u, exit_code, 0, 0, 0 };
+    fn<BOOL (WINAPI *)(void *, const DWORD *)>("advapi32", "SetServiceStatus")(status_handle, st);
+}
+WINAPI DWORD control(DWORD code, DWORD, void *, void *)
+{
+    if (code == 1 /* STOP */) { stop_requested = true; return 0; }
+    return code == 4 ? 0 : 120;   /* INTERROGATE; ERROR_CALL_NOT_IMPLEMENTED */
+}
+
+WINAPI void service_main(DWORD argc, WCHAR **argv)
+{
+    status_handle = fn<void *(WINAPI *)(const WCHAR *, void *, void *)>("advapi32", "RegisterServiceCtrlHandlerExW")((const WCHAR *)u"Schedule", (void *)control, nullptr);
+    set_status(4 /* RUNNING */, 0);
+    bool logon = false;
+    for (DWORD i = 1; i < argc; i++) if (u8(argv[i]) == "logon") logon = true;
+    /* records of an earlier instance: those runs are over */
+    std::string rd = state_dir("run");
+    std::vector<std::string> stale;
+    list_dir(rd, nullptr, &stale);
+    for (auto &f : stale) unlink((rd + "/" + f).c_str());
+    last_tick = time(nullptr);
+    reload(last_tick);
+    if (logon) {
+        if (first_since("booted", boot_id())) add_event_triggers(TT_BOOT, "");
+        if (first_logon()) add_event_triggers(TT_LOGON, "");
+    }
+    int idle = 0;
+    time_t last_check = 0;
+    while (!stop_requested) {
+        time_t now = time(nullptr);
+        /* sleep until the next trigger, a request, or (with runs going on) the next look at them */
+        time_t wake = now + 2;
+        for (Watch &w : watched) for (time_t x : w.next) if (x && x < wake) wake = x;
+        for (Pending &p : pending) if (p.due < wake) wake = p.due;
+        int ms = running.empty() ? (int)std::max<time_t>(0, wake - now) * 1000 : 100;
+        pollfd p = { listen_fd, POLLIN, 0 };
+        if (poll(&p, 1, std::min(ms, 2000)) > 0) {
+            int c = accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
+            if (c >= 0) { serve(c); close(c); }
+        }
+        now = time(nullptr);
+        reap(now);
+        fire_due(now);
+        last_tick = now;
+        if (now - last_check >= 1) {
+            last_check = now;
+            idle = session_alive() || !running.empty() || !pending.empty() || !queued.empty() ? 0 : idle + 1;
+            if (idle >= 3) break;   /* the session is over */
+        }
+    }
+    for (Inst *i : running) terminate(i, SCHED_S_TASK_TERMINATED);
+    while (!running.empty()) finish(running.back());
+    close(listen_fd);
+    { sockaddr_un a; socklen_t l; if (engine_addr(&a, &l)) unlink(a.sun_path); }   /* (still ours: the engine lock is held until exit) */
+    TT_TRACE("Schedule: stopped\n");
+    set_status(1 /* STOPPED */, 0);
+}
+} // namespace
+
+/* svchost.exe (builtin program): the service host of the standard services Titania runs as processes, started by
+ * tt_service_demand_start (services.cpp): a top-level runtime process, its start lock at TITANIA_SERVICE_LOCKFD */
+int tt_svchost_main(void)
+{
+    int start_lock = -1;
+    if (const char *v = getenv("TITANIA_SERVICE_LOCKFD")) { start_lock = atoi(v); if (start_lock < 3 || fcntl(start_lock, F_SETFD, FD_CLOEXEC)) start_lock = -1; }
+    unsetenv("TITANIA_SERVICE_LOCKFD"); tt_env_set("TITANIA_SERVICE_LOCKFD", nullptr);
+    std::string svc;
+    for (int i = 1; i + 1 < tt_argc; i++) if (!strcasecmp(tt_argv[i], "-s")) svc = tt_argv[i + 1];
+    /* only as started by tt_service_demand_start: the service name, -s Schedule and its start lock */
+    if (strcasecmp(svc.c_str(), "Schedule") || !tt_service_name || start_lock < 0) return 1;
+    tt_token_elevate_process();   /* M2: the service's own token, whoever started it */
+    /* one scheduler per prefix: the engine lock, then the socket (a crashed scheduler's file is replaced) */
+    int lk = open(engine_lock_path().c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (lk < 0 || flock(lk, LOCK_EX | LOCK_NB)) return 1;
+    sockaddr_un a; socklen_t l;
+    if (!engine_addr(&a, &l)) { tt_log("Schedule: no private runtime directory: the Task Scheduler cannot run\n"); return 1; }
+    unlink(a.sun_path);
+    listen_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    mode_t um = umask(077);
+    bool bound = listen_fd >= 0 && !bind(listen_fd, (sockaddr *)&a, l);
+    umask(um);
+    if (!bound || listen(listen_fd, 16)) return 1;
+    if (start_lock >= 0) close(start_lock);   /* it serves: starters waiting for the lock find it */
+    /* a service has no console: its tasks do not write into the terminal of whoever started it */
+    int nul = open("/dev/null", O_RDWR | O_CLOEXEC);
+    if (nul >= 0 && !getenv("TITANIA_SCHED_STDERR")) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
+    if (nul > 2) close(nul);
+    struct { const WCHAR *name; void *proc; } table[2] = { { (const WCHAR *)u"Schedule", (void *)service_main }, { nullptr, nullptr } };
+    return fn<BOOL (WINAPI *)(void *)>("advapi32", "StartServiceCtrlDispatcherW")(table) ? 0 : 1;
+}
+
+/* Process start (src/process.cpp, on the main thread before the entry point): a session begins when the scheduler has
+ * tasks to watch and is not running. M1: no thread of the program's (no DLL_THREAD_ATTACH, nothing to enumerate):
+ * the scheduler is started as a process of its own, fire and forget (tt_service_demand_start). Its cost while the
+ * scheduler runs: an access() and an open() + flock() + close() of the engine lock. */
+void tt_sched_process_start(void)
+{
+    if (tt_service_name || !tt_prefix) return;
+    char b[4200];
+    snprintf(b, sizeof b, "%s/tasksched/armed", tt_prefix);
+    if (access(b, F_OK)) return;
+    snprintf(b, sizeof b, "%s/tasksched/engine.lock", tt_prefix);
+    int fd = open(b, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        bool held = flock(fd, LOCK_SH | LOCK_NB) != 0;   /* (the scheduler holds it exclusively) */
+        close(fd);
+        if (held) return;
+    }
+    tt_service_demand_start("Schedule", { "logon" }, engine_running, false);
+}
+
+/* ================================================================== schtasks.exe */
+namespace {
+std::string out_buf;
+bool want_hresult;   /* /HRESULT: the exit code is the HRESULT of a failure (M7) */
+constexpr HRESULT E_INVALIDARG_ = (HRESULT)0x80070057;
+void say(const std::string &s) { out_buf += s; }
+void flush_out(int fd = 1)
+{
+    std::string o;
+    for (char c : out_buf) { if (c == '\n') o += '\r'; o += c; }
+    write_all(fd, o);
+    out_buf.clear();
+}
+int fail(const std::string &msg, HRESULT hr = E_INVALIDARG_)
+{
+    flush_out(); out_buf = "ERROR: " + msg + "\n"; flush_out(2);
+    return want_hresult ? (int)hr : 1;
+}
+std::string hr_text(HRESULT hr)
+{
+    switch ((DWORD)hr) {
+    case 0x80070002: return "The system cannot find the file specified.";
+    case 0x80070003: return "The system cannot find the path specified.";
+    case 0x80070005: return "Access is denied.";
+    case 0x800700B7: return "Cannot create a file when that file already exists.";
+    case 0x8004131F: return "An instance of this task is already running.";
+    case 0x80041326: return "The task is disabled.";
+    case 0x80041328: return "The task cannot be started on demand.";
+    case 0x8004131A: return "The task XML is malformed.";
+    case 0x80041316: return "The task XML contains an unexpected node.";
+    case 0x80041317: return "The task XML contains an element or attribute from an unexpected namespace.";
+    case 0x80041318: return "The task XML contains a value which is incorrectly formatted or out of range.";
+    case 0x80041319: return "The task XML is missing a required element or attribute.";
+    }
+    char b[64]; snprintf(b, sizeof b, "0x%08X", (unsigned)hr);
+    return b;
+}
+int fail_hr(HRESULT hr) { return fail(hr_text(hr), hr); }
+std::string task_name(const std::string &tn) { return tn.empty() || tn[0] == '\\' ? tn : "\\" + tn; }
+std::string upper(std::string s) { for (char &c : s) c = (char)toupper((unsigned char)c); return s; }
+/* "HH:mm" or "HH:mm:ss" */
+bool parse_hm(const std::string &s, int *h, int *m)
+{
+    int sec = 0, n = 0;
+    if (s.size() == 5 ? sscanf(s.c_str(), "%2d:%2d%n", h, m, &n) != 2 || n != 5
+                      : s.size() != 8 || sscanf(s.c_str(), "%2d:%2d:%2d%n", h, m, &sec, &n) != 3 || n != 8) return false;
+    for (char c : s) if (!isdigit((unsigned char)c) && c != ':') return false;
+    return *h >= 0 && *h < 24 && *m >= 0 && *m < 60 && sec >= 0 && sec < 60;
+}
+/* "mm/dd/yyyy", a day the month has */
+bool parse_mdy(const std::string &s, int *Y, int *M, int *D)
+{
+    int n = 0;
+    if (sscanf(s.c_str(), "%2d/%2d/%4d%n", M, D, Y, &n) != 3 || n != (int)s.size()) return false;
+    for (char c : s) if (!isdigit((unsigned char)c) && c != '/') return false;
+    return *Y >= 1601 && *M >= 1 && *M <= 12 && *D >= 1 && *D <= days_in_month(*Y, *M);
+}
+/* /TR as Windows splits it (M7: /change wrote it all into Command): the program up to the first blank outside quotes
+ * (quotes kept, as schtasks stores them), the rest its arguments */
+void split_tr(const std::string &tr, std::string *cmd, std::string *args)
+{
+    size_t i = 0;
+    while (i < tr.size() && tr[i] == ' ') i++;
+    size_t b = i;
+    bool q = false;
+    while (i < tr.size() && (q || tr[i] != ' ')) { if (tr[i] == '"') q = !q; i++; }
+    *cmd = tr.substr(b, i - b);
+    while (i < tr.size() && tr[i] == ' ') i++;
+    *args = tr.substr(i);
+}
+const char *const DAY3[] = { "SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT" };
+const char *const DAYS[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+const char *const MON3[] = { "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC" };
+const char *const MONTHS[] = { "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
+/* a list "MON,WED" / "*" of names: their bits, -1 when a name is unknown */
+int name_mask(const std::string &list, const char *const *names, int n)
+{
+    std::string l = upper(list);
+    if (l == "*") return (1 << n) - 1;
+    int mask = 0;
+    for (size_t i = 0; i <= l.size();) {
+        size_t e = l.find(',', i);
+        if (e == std::string::npos) e = l.size();
+        std::string w = l.substr(i, e - i);
+        int k = -1;
+        for (int j = 0; j < n; j++) if (w == names[j]) k = j;
+        if (k < 0) return -1;
+        mask |= 1 << k;
+        i = e + 1;
+    }
+    return mask;
+}
+
+/* /SC ... as a trigger of task t */
+bool make_trigger(Node *t, std::map<std::string, std::string> &o, std::string *err)
+{
+    std::string s = upper(o["/sc"]), mo = upper(o["/mo"]), days = o["/d"];
+    time_t now = time(nullptr);
+    struct tm tm; localtime_r(&now, &tm);
+    int h = tm.tm_hour, m = tm.tm_min;
+    if (o.count("/st") && !parse_hm(o["/st"], &h, &m)) { *err = "Invalid starttime value."; return false; }
+    int Y = tm.tm_year + 1900, M = tm.tm_mon + 1, D = tm.tm_mday;
+    if (o.count("/sd") && !parse_mdy(o["/sd"], &Y, &M, &D)) { *err = "Invalid Start Date (Date should be in \"mm/dd/yyyy\" format)."; return false; }
+    char start[40]; snprintf(start, sizeof start, "%04d-%02d-%02dT%02d:%02d:00", Y, M, D, h, m);
+    /* /MO: its range per schedule (M7) */
+    int every = 1;
+    bool numeric = !mo.empty() && mo.find_first_not_of("0123456789") == std::string::npos && mo.size() < 6;
+    int lo = 1, hi = 0;
+    if (s == "MINUTE") hi = 1439; else if (s == "HOURLY") hi = 23; else if (s == "DAILY") hi = 365; else if (s == "WEEKLY") hi = 52;
+    else if (s == "MONTHLY") hi = 12;
+    if (!mo.empty() && s != "MONTHLY") {
+        if (!hi) { *err = "Invalid syntax. /MO is not allowed for this schedule type."; return false; }
+        if (!numeric || atoi(mo.c_str()) < lo || atoi(mo.c_str()) > hi) { *err = "Invalid value for /MO option."; return false; }
+    }
+    if (numeric) every = atoi(mo.c_str());
+    Node *tr = find(t, "Triggers", true), *n;
+    if (s == "ONCE" || s == "MINUTE" || s == "HOURLY") {
+        n = node_new("TimeTrigger");
+        if (s != "ONCE") {
+            set_text(n, "Repetition/Interval", s == "MINUTE" ? "PT" + std::to_string(every) + "M" : "PT" + std::to_string(every) + "H");
+            set_text(n, "Repetition/StopAtDurationEnd", "false");
+        }
+    } else if (s == "DAILY") { n = node_new("CalendarTrigger"); set_text(n, "ScheduleByDay/DaysInterval", std::to_string(every)); }
+    else if (s == "WEEKLY") {
+        int mask = days.empty() ? 1 << tm.tm_wday : name_mask(days, DAY3, 7);
+        if (mask <= 0) { *err = "Invalid value for /D option."; return false; }
+        n = node_new("CalendarTrigger");
+        Node *dw = find(n, "ScheduleByWeek/DaysOfWeek", true);
+        for (int i = 0; i < 7; i++) if (mask & (1 << i)) find(dw, DAYS[i], true);
+        set_text(n, "ScheduleByWeek/WeeksInterval", std::to_string(every));
+    } else if (s == "MONTHLY") {   /* M5: /MO 1-12 with /D 1-31, /MO FIRST..LAST with /D MON..SUN, /MO LASTDAY; /M months */
+        static const char *const weeks[] = { "FIRST", "SECOND", "THIRD", "FOURTH", "LAST" };
+        int wk = -1;
+        for (int i = 0; i < 5; i++) if (mo == weeks[i]) wk = i;
+        if (!mo.empty() && !numeric && wk < 0 && mo != "LASTDAY") { *err = "Invalid value for /MO option."; return false; }
+        if (numeric && (every < 1 || every > 12)) { *err = "Invalid value for /MO option."; return false; }
+        int months = 0;
+        if (o.count("/m")) {
+            if (numeric && every > 1) { *err = "Invalid syntax. /M is not allowed with a numeric /MO."; return false; }
+            if ((months = name_mask(o["/m"], MON3, 12)) <= 0) { *err = "Invalid value for /M option."; return false; }
+        } else if (numeric || mo.empty()) for (int k = M - 1; k < M - 1 + 12; k += every) months |= 1 << (k % 12);
+        else months = 0xFFF;
+        n = node_new("CalendarTrigger");
+        if (wk >= 0) {
+            int dmask = days.empty() ? -1 : name_mask(days, DAY3, 7);
+            if (dmask <= 0 || (dmask & (dmask - 1))) { node_unref(n); *err = "Invalid value for /D option."; return false; }
+            Node *b = find(n, "ScheduleByMonthDayOfWeek", true);
+            set_text(b, "Weeks/Week", wk == 4 ? "Last" : std::to_string(wk + 1));
+            for (int i = 0; i < 7; i++) if (dmask & (1 << i)) find(b, std::string("DaysOfWeek/") + DAYS[i], true);
+        } else {
+            int day = 1;
+            if (mo == "LASTDAY") { if (!days.empty()) { node_unref(n); *err = "Invalid syntax. /D is not allowed with /MO LASTDAY."; return false; } }
+            else if (!days.empty()) {
+                day = days.find_first_not_of("0123456789") == std::string::npos && days.size() < 3 ? atoi(days.c_str()) : 0;
+                if (day < 1 || day > 31) { node_unref(n); *err = "Invalid value for /D option."; return false; }
+            }
+            set_text(n, "ScheduleByMonth/DaysOfMonth/Day", mo == "LASTDAY" ? "Last" : std::to_string(day));
+        }
+        Node *ms = find(n, std::string(wk >= 0 ? "ScheduleByMonthDayOfWeek" : "ScheduleByMonth") + "/Months", true);
+        for (int i = 0; i < 12; i++) if (months & (1 << i)) find(ms, MONTHS[i], true);
+    } else if (s == "ONLOGON") n = node_new("LogonTrigger");
+    else if (s == "ONSTART") n = node_new("BootTrigger");
+    else if (s == "ONIDLE") n = node_new("IdleTrigger");
+    else { *err = "Invalid value for /SC option."; return false; }
+    if (n->name == "TimeTrigger" || n->name == "CalendarTrigger") set_text(n, "StartBoundary", start);
+    if (o.count("/ed")) {
+        if (!parse_mdy(o["/ed"], &Y, &M, &D)) { node_unref(n); *err = "Invalid End Date (Date should be in \"mm/dd/yyyy\" format)."; return false; }
+        char end[40]; snprintf(end, sizeof end, "%04d-%02d-%02dT23:59:59", Y, M, D);
+        set_text(n, "EndBoundary", end);
+    }
+    set_text(n, "Enabled", "true");
+    insert(tr, n);
+    return true;
+}
+
+/* M7: a question on the console (Y/N); false for no and when there is no answer (stdin at its end: not interactive) */
+bool confirm(const std::string &q)
+{
+    say(q); flush_out();
+    std::string line; char c;
+    while (read(0, &c, 1) == 1 && c != '\n') line += c;
+    while (!line.empty() && isspace((unsigned char)line.back())) line.pop_back();
+    say("\n");
+    return !strcasecmp(line.c_str(), "y") || !strcasecmp(line.c_str(), "yes");
+}
+
+int sch_create(std::map<std::string, std::string> &o)
+{
+    std::string tn = task_name(o["/tn"]);
+    if (tn.empty()) return fail("Invalid syntax. Mandatory option '/tn' is missing.");
+    Node *t = nullptr;
+    if (o.count("/xml")) {
+        char *u = tt_win_to_unix(o["/xml"].c_str());
+        int fd = u ? open(u, O_RDONLY | O_CLOEXEC | O_NONBLOCK) : -1;
+        free(u);
+        struct stat st;
+        if (fd < 0) return fail("The system cannot find the file specified.", TS_HR_WIN32(2));
+        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || (size_t)st.st_size > MAX_TASK_FILE) { close(fd); return fail_hr(SCHED_E_MALFORMEDXML); }   /* H4 */
+        std::vector<uint8_t> b; uint8_t buf[8192]; ssize_t n;
+        while ((n = read(fd, buf, sizeof buf)) > 0 && b.size() <= MAX_TASK_FILE) b.insert(b.end(), buf, buf + n);
+        close(fd);
+        if (HRESULT hr = parse_task(utf16_file_to_utf8(b), &t)) return fail_hr(hr);
+    } else {
+        if (!o.count("/tr")) return fail("Invalid syntax. Mandatory option '/tr' is missing.");
+        if (!o.count("/sc")) return fail("Invalid syntax. Mandatory option '/sc' is missing.");
+        t = node_new("Task");
+        set_attr(t, "version", "1.2"); set_attr(t, "xmlns", TASK_NS);
+        set_text(t, "RegistrationInfo/Author", std::string(tt_user_name()));
+        std::string err;
+        if (!make_trigger(t, o, &err)) { node_unref(t); return fail(err); }
+        std::string cmd, args;
+        split_tr(o["/tr"], &cmd, &args);
+        if (cmd.empty() || cmd.size() > 261) { node_unref(t); return fail("Invalid value for /TR option."); }
+        Node *ex = find(t, "Actions/Exec", true);
+        set_attr(find(t, "Actions"), "Context", "Author");
+        set_text(ex, "Command", cmd);
+        if (!args.empty()) set_text(ex, "Arguments", args);
+        Node *pr = find(t, "Principals/Principal", true);
+        set_attr(pr, "id", "Author");
+        set_text(pr, "LogonType", "InteractiveToken");
+        std::string rl = upper(o["/rl"]);
+        if (!rl.empty() && rl != "LIMITED" && rl != "HIGHEST") { node_unref(t); return fail("Invalid value for /RL option."); }
+        set_text(pr, "RunLevel", rl == "HIGHEST" ? "HighestAvailable" : "LeastPrivilege");
+        if (o.count("/z")) set_text(t, "Settings/DeleteExpiredTaskAfter", "PT0S");
+        if (HRESULT hr = check_task(t)) { node_unref(t); return fail_hr(hr); }
+    }
+    std::string user = o["/ru"];
+    if (!strcasecmp(user.c_str(), "SYSTEM") || !strcasecmp(user.c_str(), "NT AUTHORITY\\SYSTEM")) user = "S-1-5-18";
+    LONG flags = 2 | (o.count("/f") ? 4 : 0);
+    HRESULT hr = register_task("\\", tn, t, flags, user, 0, "", nullptr);
+    if (hr == TS_HR_WIN32(183) && !o.count("/f")) {   /* Windows asks */
+        if (!confirm("WARNING: The task name \"" + tn.substr(1) + "\" already exists. Do you want to replace it (Y/N)? ")) {
+            node_unref(t);
+            return fail("Cannot create a file when that file already exists.", hr);
+        }
+        hr = register_task("\\", tn, t, 6, user, 0, "", nullptr);
+    }
+    node_unref(t);
+    if (hr) return fail_hr(hr);
+    say("SUCCESS: The scheduled task \"" + tn.substr(1) + "\" has successfully been created.\n");
+    flush_out();
+    return 0;
+}
+
+std::string status_of(const std::string &path, Node *t)
+{
+    bool on = true;
+    if (Node *e = find(t, "Settings/Enabled")) parse_bool(e->text, &on);
+    if (!on) return "Disabled";
+    return instances(path).empty() ? "Ready" : "Running";
+}
+std::string next_run(Node *t)
+{
+    time_t best = 0, now = time(nullptr);
+    if (Node *tr = find(t, "Triggers")) for (Node *k : tr->kids) { time_t x = next_fire(k, now); if (x && (!best || x < best)) best = x; }
+    if (!best) return "N/A";
+    struct tm tm; localtime_r(&best, &tm);
+    char b[40]; strftime(b, sizeof b, "%m/%d/%Y %I:%M:%S %p", &tm);
+    return b;
+}
+int sch_query(std::map<std::string, std::string> &o)
+{
+    bool xml = o.count("/xml") != 0;
+    std::vector<std::pair<std::string, Node *>> list;
+    if (o.count("/tn")) {
+        std::string tn = task_name(o["/tn"]);
+        std::vector<std::string> p;
+        if (split_path("\\", tn, &p)) return fail("The filename, directory name, or volume label syntax is incorrect.", TS_HR_WIN32(123));
+        bool dir; std::string h = host_path(p, &dir);
+        Node *t;
+        if (h.empty() || dir || load_task(h, &t)) return fail("The system cannot find the file specified.", TS_HR_WIN32(2));
+        list.emplace_back(join_path(p), t);
+    } else all_tasks(&list);
+    if (xml) {
+        if (list.size() > 1) say("<Tasks>\n");
+        for (auto &t : list) {
+            std::string x = write_xml(t.second, list.size() == 1);
+            if (list.size() > 1) say("<!-- " + t.first + " -->\n");
+            for (size_t i = 0; i < x.size(); i++) if (x[i] != '\r') out_buf += x[i];
+        }
+        if (list.size() > 1) say("</Tasks>\n");
+    } else {
+        std::string folder = "\x01";
+        for (auto &t : list) {
+            size_t s = t.first.rfind('\\');
+            std::string f = s ? t.first.substr(0, s) : "\\", n = t.first.substr(s + 1);
+            if (f != folder) {
+                folder = f;
+                say("\nFolder: " + f + "\nTaskName                                 Next Run Time          Status\n"
+                    "======================================== ====================== ===============\n");
+            }
+            char line[256];
+            snprintf(line, sizeof line, "%-40.40s %-22.22s %s\n", n.c_str(), next_run(t.second).c_str(), status_of(t.first, t.second).c_str());
+            say(line);
+        }
+    }
+    for (auto &t : list) node_unref(t.second);
+    flush_out();
+    return 0;
+}
+int sch_simple(const std::string &verb, std::map<std::string, std::string> &o)
+{
+    std::string tn = task_name(o["/tn"]);
+    if (tn.empty()) return fail("Invalid syntax. Mandatory option '/tn' is missing.");
+    std::vector<std::string> p;
+    if (split_path("\\", tn, &p)) return fail("The filename, directory name, or volume label syntax is incorrect.", TS_HR_WIN32(123));
+    bool dir; std::string h = host_path(p, &dir);
+    if (h.empty() || dir) return fail("The system cannot find the file specified.", TS_HR_WIN32(2));
+    std::string path = join_path(p), name = path.substr(1);
+    if (verb == "/delete") {
+        if (!o.count("/f") && !confirm("WARNING: Are you sure you want to remove the task \"" + name + "\" (Y/N)? "))
+            return fail("The task was not deleted.", TS_HR_WIN32(1223));   /* (ERROR_CANCELLED) */
+        if (HRESULT hr = delete_task("\\", path)) return fail_hr(hr);
+        say("SUCCESS: The scheduled task \"" + name + "\" was successfully deleted.\n");
+    } else if (verb == "/run") {
+        if (HRESULT hr = run_task(path, o.count("/i") ? 2 : 0, {}, nullptr)) return fail_hr(hr);
+        say("SUCCESS: Attempted to run the scheduled task \"" + name + "\".\n");
+    } else if (verb == "/end") {
+        if (HRESULT hr = may_change(path)) return fail_hr(hr);   /* R1: before "not running", as Windows' open fails */
+        if (instances(path).empty()) return fail("The task is not running.", SCHED_E_TASK_NOT_RUNNING);
+        if (HRESULT hr = stop_task(path)) return fail_hr(hr);
+        say("SUCCESS: The scheduled task \"" + name + "\" has been terminated successfully.\n");
+    } else {   /* /change: through register_task, with its checks (H2: /RL HIGHEST, a task an administrator registered) */
+        std::string rl = o.count("/rl") ? upper(o["/rl"]) : "";
+        if (o.count("/rl") && rl != "LIMITED" && rl != "HIGHEST") return fail("Invalid value for /RL option.");
+        if (o.count("/enable") && o.count("/disable")) return fail("Invalid syntax. /ENABLE and /DISABLE cannot be used together.");
+        Node *t;
+        if (HRESULT hr = load_task(h, &t)) return fail_hr(hr);
+        if (o.count("/enable")) set_text(t, "Settings/Enabled", "true");
+        if (o.count("/disable")) set_text(t, "Settings/Enabled", "false");
+        if (o.count("/tr")) {
+            std::string cmd, args;
+            split_tr(o["/tr"], &cmd, &args);
+            if (cmd.empty()) { node_unref(t); return fail("Invalid value for /TR option."); }
+            set_text(t, "Actions/Exec/Command", cmd);
+            if (args.empty()) remove(t, "Actions/Exec/Arguments"); else set_text(t, "Actions/Exec/Arguments", args);
+        }
+        if (o.count("/rl")) set_text(t, "Principals/Principal/RunLevel", rl == "HIGHEST" ? "HighestAvailable" : "LeastPrivilege");
+        HRESULT hr = register_task("\\", path, t, 4 /* TASK_UPDATE */, "", 0, "", nullptr);
+        node_unref(t);
+        if (hr) return fail_hr(hr);
+        say("SUCCESS: The parameters of scheduled task \"" + name + "\" have been changed.\n");
+    }
+    flush_out();
+    return 0;
+}
+} // namespace
+
+int tt_schtasks_main(void)
+{
+    std::string verb;
+    std::map<std::string, std::string> o;
+    want_hresult = false;
+    for (int i = 1; i < tt_argc; i++) if (!strcasecmp(tt_argv[i], "/hresult") || !strcasecmp(tt_argv[i], "-hresult")) want_hresult = true;
+    /* the options each verb takes: a flag, or one with a value; anything else is an error (M7) */
+    static const char *const flags[] = { "/f", "/z", "/it", "/np", "/hresult", "/v", "/enable", "/disable", "/i", "/nh", "/k", nullptr };
+    static const char *const valued[] = { "/tn", "/tr", "/sc", "/mo", "/d", "/m", "/st", "/sd", "/ed", "/et", "/du", "/ru", "/rp", "/s", "/u",
+                                          "/p", "/xml", "/rl", "/delay", "/fo", "/ri", nullptr };
+    auto in_list = [](const char *const *l, const std::string &k) { for (int j = 0; l[j]; j++) if (k == l[j]) return true; return false; };
+    for (int i = 1; i < tt_argc; i++) {
+        std::string a = tt_argv[i];
+        if (a.size() < 2 || (a[0] != '/' && a[0] != '-'))
+            return fail("Invalid argument/option - '" + a + "'.\nType \"SCHTASKS /?\" for usage.");
+        std::string k = "/";
+        for (size_t j = 1; j < a.size(); j++) k += (char)tolower((unsigned char)a[j]);
+        static const char *const verbs[] = { "/create", "/delete", "/query", "/run", "/end", "/change", nullptr };
+        if (in_list(verbs, k)) { if (!verb.empty()) return fail("Invalid syntax."); verb = k; continue; }
+        bool is_flag = in_list(flags, k) && !(k == "/i" && verb == "/create");   /* (/create /I idle minutes) */
+        if (k == "/xml" && (i + 1 >= tt_argc || tt_argv[i + 1][0] == '/') && verb == "/query") is_flag = true;   /* /query /xml [ONE] */
+        if (is_flag) { o[k] = ""; continue; }
+        if (!in_list(valued, k) && k != "/i")
+            return fail("Invalid argument/option - '" + a + "'.\nType \"SCHTASKS " + upper(verb.empty() ? std::string("/query") : verb) + " /?\" for usage.");
+        if (i + 1 >= tt_argc) return fail("Invalid syntax. Value expected for '" + a + "'.");
+        o[k] = tt_argv[++i];
+    }
+    if (verb.empty() || verb == "/query") return sch_query(o);
+    if (verb == "/create") return sch_create(o);
+    return sch_simple(verb, o);
+}

@@ -175,8 +175,8 @@ bool peer_same_ns(pid_t pid)
     return (uint64_t)st.st_ino == tt_pidns_id();
 }
 /* The Titania runtimes a peer may run (S1): this one and the other architecture's (tt_other_runtime_candidates), by
- * file (dev, inode: also the "wine64-preloader" hard link) and by path. Set up by the listener thread before it
- * serves anyone, read by it alone. */
+ * file (dev, inode: also the "wine64-preloader" hard link) and by path. Set up once (runtimes_once) before the first
+ * check, read-only after that. */
 struct rt_file { dev_t dev; ino_t ino; char path[PATH_MAX]; };
 rt_file runtimes[8];
 int n_runtimes;
@@ -220,6 +220,7 @@ void runtimes_init()
     }
     if (tt_other_runtime_candidates(cand)) for (auto &c : cand) add(c, false);
 }
+pthread_once_t runtimes_once = PTHREAD_ONCE_INIT;   /* the listener, and tt_hb_peer_ok on any thread */
 /* S1: the peer is a Titania process. The broker exports, installs and closes handles and drives windows for whoever
  * asks, so a request is served only for a process that runs a Titania runtime (its /proc/<pid>/exe is one of
  * `runtimes`); Titania's own access checks (the PROCESS_DUP_HANDLE right of the caller's process handles:
@@ -511,7 +512,7 @@ void *listener(void *arg)
 {
     int s = (int)(intptr_t)arg;
     pthread_setname_np(pthread_self(), "tt-hbroker");
-    runtimes_init();
+    pthread_once(&runtimes_once, runtimes_init);
     const int accept_delay = test_delay("TITANIA_TEST_HB_ACCEPT_DELAY");   /* between accept and the connector's check */
     enum { MAXC = 64 };
     struct client { int fd; uint64_t deadline; } cl[MAXC];
@@ -593,6 +594,14 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
 }
 }
 
+/* The broker's authorisation for another socket of the runtime directory (the Schedule service, src/taskschd_engine.cpp):
+ * the peer of the connected socket c is a Titania process of this user and PID namespace (connector_ok), whichever
+ * side connected. */
+bool tt_hb_peer_ok(int c)
+{
+    pthread_once(&runtimes_once, runtimes_init);
+    return connector_ok(c);
+}
 /* the directory for the brokers' sockets (see the top), "" when there is none */
 const char *tt_rt_dir(void)
 {

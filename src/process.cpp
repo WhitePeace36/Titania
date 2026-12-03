@@ -3672,6 +3672,7 @@ static void *win_main_thread(void *p)
     else tt_process_attach_all();
     extern int (*tt_builtin_program_entry(const void *base))(void);
     if (int (*builtin)(void) = tt_builtin_program_entry(m->base)) tt_exit_process((UINT)builtin());   /* msiexec.exe etc. */
+    { extern void tt_sched_process_start(void); tt_sched_process_start(); }   /* the Task Scheduler's session start (src/taskschd_engine.cpp) */
     if (!m->entry) {
         const uint8_t *b = (const uint8_t *)m->base;
         const uint8_t *nt = b + *(const uint32_t *)(b + 0x3C);

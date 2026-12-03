@@ -322,6 +322,23 @@ bool token_type_imp(const token *t) { return (t->kind >> 8 & 0xFF) == 2; }
 DWORD token_il(const token *t) { return t->il >= 0 ? (DWORD)t->il : t->elevated ? 12288u : 8192u; }
 }
 DWORD tt_process_il(void) { token *t = process_token(); tt::ScopedLock l(t->lock); return token_il(t); }
+/* what the caller's token (the thread's when it impersonates, else the process's) may do with the task store
+ * (src/taskschd.cpp): 2 a full administrator (elevated, not filtered or restricted, High IL or above: may register
+ * elevated and service-account tasks), 1 a standard user, 0 restricted or below Medium IL (no access at all) */
+int tt_caller_rights(void)
+{
+    DWORD e;
+    token *t = token_of((HANDLE)(LONG_PTR)-6, 0, &e);
+    if (!t) return 0;
+    int r;
+    {
+        tt::ScopedLock l(t->lock);
+        DWORD il = token_il(t);
+        r = t->nrestrict || il < 8192 ? 0 : t->elevated && !t->filtered && il >= 12288 ? 2 : 1;
+    }
+    token_unref(t);
+    return r;
+}
 namespace tt_sec {
 sid_buf token_integrity(const token *t) { return make_sid(16, { token_il(t) }); }
 /* the token's groups with what CreateRestrictedToken changed */
@@ -971,6 +988,7 @@ char *tt_sec::sid_string(const void *s)
     for (int i = 0; i < b[1]; i++) { DWORD v; memcpy(&v, b + 8 + 4 * i, 4); o += snprintf(buf + o, sizeof buf - o, "-%u", v); }
     return strdup(buf);
 }
+char *tt_user_sid_string(void) { sid_buf u = user_sid(); return sid_string(u.b); }   /* malloc'd */
 static WINAPI BOOL tt_ConvertSidToStringSidW(const void *s, WCHAR **out)
 {
     if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
