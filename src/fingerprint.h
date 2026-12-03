@@ -56,7 +56,6 @@ std::string product_id();                            /* Windows ProductId, 00330
 std::string host_computer_name();                    /* NetBIOS form of the host name: seeds the prefix's name */
 std::string host_dns_name();                         /* the host's DNS label: seeds the prefix's DNS host name */
 bool permanent_mac(const std::string &ifname, unsigned char out[8], unsigned *len);   /* burned-in MAC (ETHTOOL_GPERMADDR) */
-std::string host_name_live();                        /* the Linux host's current name (gethostname) */
 std::string cpu_identifier();                        /* "AMD64 Family 23 Model 113 Stepping 0" from CPUID 1 */
 std::string cpu_brand();                             /* CPUID's brand string, trimmed ("" without one) */
 unsigned cpu_mhz_host();                             /* the nominal (base) clock in MHz as the host shows it now */

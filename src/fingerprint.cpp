@@ -324,12 +324,6 @@ int volume_extent(const std::string &unix_path, unsigned long long *start, unsig
     *len = (unsigned long long)atoll(read_line(cls + "/size").c_str()) * 512;
     return idx;
 }
-std::string host_name_live()
-{
-    std::string h = read_line("/proc/sys/kernel/hostname");
-    if (h.empty() && fp_root().empty()) { char b[256] = ""; gethostname(b, sizeof b - 1); h = b; }
-    return h;
-}
 std::string cpu_identifier()
 {
     unsigned a = 0, b = 0, c = 0, d = 0;

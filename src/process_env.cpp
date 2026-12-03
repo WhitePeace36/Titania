@@ -541,6 +541,24 @@ static void service_marker(void)
     tt_env_set("TITANIA_SERVICE", nullptr);
     unsetenv("TITANIA_SERVICE");
 }
+/* PROCESSOR_IDENTIFIER, PROCESSOR_LEVEL, PROCESSOR_REVISION: Windows' system environment, the CPU as the registry's
+ * CentralProcessor Identifier and GetSystemInfo's wProcessorLevel/wProcessorRevision give it ("AMD64 Family 25 Model
+ * 97 Stepping 2, AuthenticAMD", "25", "6102"; bug: absent, so programs reading them saw no CPU) */
+static void cpu_environment(void)
+{
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0), "c"(0));
+    char vendor[13]; memcpy(vendor, &b, 4); memcpy(vendor + 4, &d, 4); memcpy(vendor + 8, &c, 4); vendor[12] = 0;
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
+    unsigned family = (a >> 8) & 0xF, model = (a >> 4) & 0xF;
+    if (family == 0xF) family += (a >> 20) & 0xFF;
+    if (family >= 6) model |= ((a >> 16) & 0xF) << 4;
+    std::string id = tt_fp::cpu_identifier() + ", " + vendor;
+    char buf[16];
+    tt_env_set("PROCESSOR_IDENTIFIER", id.c_str());
+    snprintf(buf, sizeof buf, "%u", family); tt_env_set("PROCESSOR_LEVEL", buf);
+    snprintf(buf, sizeof buf, "%04x", (model << 8 | (a & 0xF)) & 0xFFFF); tt_env_set("PROCESSOR_REVISION", buf);
+}
 static void wow64_environment(void)
 {
     service_marker();
@@ -553,6 +571,7 @@ static void wow64_environment(void)
     tt_env_set("CommonProgramW6432", "C:\\Program Files\\Common Files");
     tt_env_set("PROCESSOR_ARCHITECTURE", w32 ? "x86" : "AMD64");
     tt_env_set("PROCESSOR_ARCHITEW6432", w32 ? "AMD64" : nullptr);
+    cpu_environment();
 }
 /* a process started by CreateProcess: the parent's environment block replaces the host's, and the
  * command line is exactly what the parent passed. A service the SCM starts (its block names it: TITANIA_SERVICE,

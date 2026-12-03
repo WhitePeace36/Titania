@@ -356,14 +356,16 @@ static void dump(void)
       free(ab);
       struct hostent *he = gethostbyname(dns);
       CHECK(he != NULL);
-      if (he && lan && fake_host) {   /* (a host whose /etc/hosts names its name 127.0.1.1 keeps that, as before) */
+      /* also on a host whose /etc/hosts names its name 127.0.1.1 (Debian/Arch default; bug: Guild Wars 2 logged
+       * "IpAddr: 127.0.1.1": the Linux host's name was resolved first) */
+      if (he && lan) {
           int loop_only = 1;
           for (char **p = he->h_addr_list; *p; p++) if ((unsigned char)(*p)[0] != 127) loop_only = 0;
           CHECK(!loop_only);
       }
       struct addrinfo hints = { 0 }, *ai = NULL; hints.ai_family = AF_INET;
       CHECK(!getaddrinfo(dns, "80", &hints, &ai) && ai);
-      if (ai && lan && fake_host) CHECK(((struct sockaddr_in *)ai->ai_addr)->sin_port == htons(80) && ((unsigned char *)&((struct sockaddr_in *)ai->ai_addr)->sin_addr)[0] != 127);
+      if (ai && lan) CHECK(((struct sockaddr_in *)ai->ai_addr)->sin_port == htons(80) && ((unsigned char *)&((struct sockaddr_in *)ai->ai_addr)->sin_addr)[0] != 127);
       if (ai) freeaddrinfo(ai);
       WSACleanup(); }
     /* HKLM\HARDWARE: the CPU as CPUID and WMI say (bug: "Intel64 Family 6 Model 0 Stepping 0" on every CPU, ~MHz the
@@ -372,6 +374,21 @@ static void dump(void)
         char want[96]; cpu_ident(want, sizeof want);
         CHECK(reg_sz(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "Identifier", a, sizeof a) && !strcmp(a, want));
         out("reg.hw.Identifier", a);
+        /* the CPU in the environment, as Windows sets it: the Identifier with the vendor, GetSystemInfo's level and
+         * revision (bug: absent; Guild Wars 2 logged "AuthenticAMD:15" for a Zen CPU, its own CPUID base family) */
+        {
+            unsigned ca, cb, cc, cd; char v[13], e[128], x[160];
+            __cpuid(0, ca, cb, cc, cd); memcpy(v, &cb, 4); memcpy(v + 4, &cd, 4); memcpy(v + 8, &cc, 4); v[12] = 0;
+            snprintf(x, sizeof x, "%s, %s", want, v);
+            CHECK(GetEnvironmentVariableA("PROCESSOR_IDENTIFIER", e, sizeof e) && !strcmp(e, x));
+            SYSTEM_INFO s3; GetSystemInfo(&s3);
+            snprintf(x, sizeof x, "%u", s3.wProcessorLevel);
+            CHECK(GetEnvironmentVariableA("PROCESSOR_LEVEL", e, sizeof e) && !strcmp(e, x));
+            snprintf(x, sizeof x, "%04x", s3.wProcessorRevision);
+            CHECK(GetEnvironmentVariableA("PROCESSOR_REVISION", e, sizeof e) && !strcmp(e, x));
+            __cpuid(1, ca, cb, cc, cd);
+            if (((ca >> 8) & 0xF) == 0xF) CHECK(s3.wProcessorLevel == 0xF + ((ca >> 20) & 0xFF));   /* Zen: 23, 25, 26, never the base family 15 */
+        }
         DWORD mhz = reg_dword(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "~MHz");
         outu("reg.hw.~MHz", mhz);
         CHECK(mhz > 0 && mhz < 100000);

@@ -66,9 +66,34 @@ static ws_addrinfo *convert_ai(const addrinfo *res)
 
 /* The computer's own names (the prefix's persisted DNS host name and NetBIOS name, src/fingerprint.cpp) resolve
  * as the host itself, as Windows resolves its own name locally: they need not be the Linux host's current name.
- * When the host's name does not resolve either (no nss-myhostname, no hosts entry), the adapters' addresses, as
- * Windows answers for its own name: the connected (up and running), non-loopback ones (link-local IPv6 with its scope), loopback only on
+ * The adapters' addresses, as Windows answers for its own name: the connected (up and running), non-loopback ones (link-local IPv6 with its scope), loopback only on
  * a machine without any (bug: "localhost", so a LAN game host advertised 127.0.0.1 to its peers). */
+/* the interface of the default route with the lowest metric ("" if none): /proc/net/route (IPv4) or
+ * /proc/net/ipv6_route (IPv6; lo's unreachable default skipped) */
+static void default_route_if(bool v6, char name[IF_NAMESIZE])
+{
+    name[0] = 0;
+    FILE *f = fopen(v6 ? "/proc/net/ipv6_route" : "/proc/net/route", "re");
+    if (!f) return;
+    char line[512];
+    unsigned long best = ~0ul;
+    while (fgets(line, sizeof line, f)) {
+        char dev[IF_NAMESIZE + 1] = "";
+        unsigned long metric = 0, flags = 0;
+        bool dflt;
+        if (v6) {
+            char dst[33], src[33], hop[33]; unsigned plen, slen, ref, use;
+            if (sscanf(line, "%32s %x %32s %x %32s %lx %x %x %lx %16s", dst, &plen, src, &slen, hop, &metric, &ref, &use, &flags, dev) != 10) continue;
+            dflt = !plen && !strcmp(dst, "00000000000000000000000000000000") && strcmp(dev, "lo");
+        } else {
+            unsigned long dst, gw, mask; unsigned ref, use;
+            if (sscanf(line, "%16s %lx %lx %lx %u %u %lu %lx", dev, &dst, &gw, &flags, &ref, &use, &metric, &mask) != 8) continue;   /* the header line fails */
+            dflt = !dst && !mask;
+        }
+        if (dflt && (flags & 1 /* RTF_UP */) && metric < best) { best = metric; memcpy(name, dev, IF_NAMESIZE); name[IF_NAMESIZE - 1] = 0; }
+    }
+    fclose(f);
+}
 static int own_addresses(const char *service, const addrinfo *hints, addrinfo **res)
 {
     int fam = hints ? hints->ai_family : AF_UNSPEC;
@@ -76,29 +101,39 @@ static int own_addresses(const char *service, const addrinfo *hints, addrinfo **
     addrinfo *head = nullptr, **tail = &head;
     int last = EAI_NONAME;
     if (!getifaddrs(&ifs)) {
-        for (int pass6 = 1; pass6 >= 0; pass6--)   /* IPv6 first, as Windows orders its own addresses */
-            for (struct ifaddrs *i = ifs; i; i = i->ifa_next) {
-                /* connected only: up with a carrier (bug: a no-carrier docker0/virbr0 that is up was listed; Windows
-                 * skips disconnected adapters, iphlpapi.cpp up()) */
-                if (!i->ifa_addr || !(i->ifa_flags & IFF_UP) || !(i->ifa_flags & IFF_RUNNING) || (i->ifa_flags & IFF_LOOPBACK)) continue;
-                int f = i->ifa_addr->sa_family;
-                if ((f != AF_INET && f != AF_INET6) || (f == AF_INET6) != (bool)pass6 || (fam != AF_UNSPEC && fam != f)) continue;
-                char a[INET6_ADDRSTRLEN + IF_NAMESIZE + 2] = "";
-                if (f == AF_INET) inet_ntop(AF_INET, &((sockaddr_in *)i->ifa_addr)->sin_addr, a, sizeof a);
-                else {
-                    const sockaddr_in6 *s6 = (const sockaddr_in6 *)i->ifa_addr;
-                    inet_ntop(AF_INET6, &s6->sin6_addr, a, sizeof a);
-                    if (s6->sin6_scope_id && i->ifa_name) { strncat(a, "%", sizeof a - strlen(a) - 1); strncat(a, i->ifa_name, sizeof a - strlen(a) - 1); }
+        for (int pass6 = 1; pass6 >= 0; pass6--) {   /* IPv6 first, as Windows orders its own addresses */
+            /* the default route's adapter first, then the others in interface order: Windows orders by interface
+             * metric, which puts the adapter with the default route first (bug: a docker0/virbr0/wg0 with a lower
+             * index came first, gethostbyname(own name)[0] was its address) */
+            char dflt[IF_NAMESIZE];
+            default_route_if(pass6, dflt);
+            for (int rank = 0; rank < 2; rank++) {
+                if (!rank && !dflt[0]) continue;
+                for (struct ifaddrs *i = ifs; i; i = i->ifa_next) {
+                    if ((!rank) != (i->ifa_name && !strcmp(i->ifa_name, dflt))) continue;
+                    /* connected only: up with a carrier (bug: a no-carrier docker0/virbr0 that is up was listed; Windows
+                     * skips disconnected adapters, iphlpapi.cpp up()) */
+                    if (!i->ifa_addr || !(i->ifa_flags & IFF_UP) || !(i->ifa_flags & IFF_RUNNING) || (i->ifa_flags & IFF_LOOPBACK)) continue;
+                    int f = i->ifa_addr->sa_family;
+                    if ((f != AF_INET && f != AF_INET6) || (f == AF_INET6) != (bool)pass6 || (fam != AF_UNSPEC && fam != f)) continue;
+                    char a[INET6_ADDRSTRLEN + IF_NAMESIZE + 2] = "";
+                    if (f == AF_INET) inet_ntop(AF_INET, &((sockaddr_in *)i->ifa_addr)->sin_addr, a, sizeof a);
+                    else {
+                        const sockaddr_in6 *s6 = (const sockaddr_in6 *)i->ifa_addr;
+                        inet_ntop(AF_INET6, &s6->sin6_addr, a, sizeof a);
+                        if (s6->sin6_scope_id && i->ifa_name) { strncat(a, "%", sizeof a - strlen(a) - 1); strncat(a, i->ifa_name, sizeof a - strlen(a) - 1); }
+                    }
+                    addrinfo h = hints ? *hints : addrinfo{};
+                    h.ai_flags = (h.ai_flags | AI_NUMERICHOST) & ~(AI_CANONNAME | AI_ADDRCONFIG);
+                    h.ai_family = f; h.ai_addrlen = 0; h.ai_addr = nullptr; h.ai_canonname = nullptr; h.ai_next = nullptr;
+                    addrinfo *r = nullptr;
+                    last = getaddrinfo(a, service, &h, &r);
+                    if (last || !r) continue;
+                    *tail = r;   /* one chain: glibc's freeaddrinfo frees node by node */
+                    while (*tail) tail = &(*tail)->ai_next;
                 }
-                addrinfo h = hints ? *hints : addrinfo{};
-                h.ai_flags = (h.ai_flags | AI_NUMERICHOST) & ~(AI_CANONNAME | AI_ADDRCONFIG);
-                h.ai_family = f; h.ai_addrlen = 0; h.ai_addr = nullptr; h.ai_canonname = nullptr; h.ai_next = nullptr;
-                addrinfo *r = nullptr;
-                last = getaddrinfo(a, service, &h, &r);
-                if (last || !r) continue;
-                *tail = r;   /* one chain: glibc's freeaddrinfo frees node by node */
-                while (*tail) tail = &(*tail)->ai_next;
             }
+        }
         freeifaddrs(ifs);
     }
     if (head) { *res = head; return 0; }
@@ -106,11 +141,11 @@ static int own_addresses(const char *service, const addrinfo *hints, addrinfo **
 }
 int tt_ws2::host_getaddrinfo(const char *node, const char *service, const addrinfo *hints, addrinfo **res)
 {
-    if (node && *node && (!strcasecmp(node, tt_fp::dns_host_name().c_str()) || !strcasecmp(node, tt_fp::computer_name().c_str()))) {
-        std::string host = tt_fp::host_name_live();
-        if (!host.empty() && !getaddrinfo(host.c_str(), service, hints, res)) return 0;
+    /* the own names: the adapters' addresses, as Windows answers them (bug: the Linux host's name was resolved first,
+     * and /etc/hosts' "127.0.1.1 <hostname>" of Debian/Arch-style hosts made gethostbyname(own name) 127.0.1.1:
+     * Guild Wars 2 logged "IpAddr: 127.0.1.1", a LAN host advertised loopback to its peers) */
+    if (node && *node && (!strcasecmp(node, tt_fp::dns_host_name().c_str()) || !strcasecmp(node, tt_fp::computer_name().c_str())))
         return own_addresses(service, hints, res);
-    }
     return getaddrinfo(node, service, hints, res);
 }
 static WINAPI int tt_getaddrinfo(const char *node, const char *service, const ws_addrinfo *hints, ws_addrinfo **out)
