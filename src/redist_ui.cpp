@@ -244,7 +244,7 @@ struct Ui {
         api<BOOL (WINAPI *)(RECT *, DWORD, BOOL, DWORD)>("user32", "AdjustWindowRectEx")(&r, style, FALSE, 0);
         int sw = api<int (WINAPI *)(int)>("user32", "GetSystemMetrics")(0), sh = api<int (WINAPI *)(int)>("user32", "GetSystemMetrics")(1);
         int ww = r.right - r.left, wh = r.bottom - r.top;
-        wnd = w.create(0, tt::U16("TitaniaRedistSetup"), tt::U16("Titania: installing Microsoft components"), style,
+        wnd = w.create(0, tt::U16("RedistSetupWindow"), tt::U16("Titania: installing Microsoft components"), style,
                        sw > ww ? (sw - ww) / 2 : 0, sh > wh ? (sh - wh) / 3 : 0, ww, wh, nullptr, nullptr, nullptr, nullptr);
         if (!wnd) return;
         std::string head = model.program.empty() ? "These Microsoft components are installed into this prefix:"
@@ -529,7 +529,7 @@ int redist_ui_main()
     WNDCLASSEXW_ wc = {};
     wc.cbSize = sizeof wc;
     wc.proc = wndproc;
-    wc.name = (const WCHAR *)u"TitaniaRedistSetup";
+    wc.name = (const WCHAR *)u"RedistSetupWindow";
     wc.cursor = api<HCURSOR (WINAPI *)(HINSTANCE, const WCHAR *)>("user32", "LoadCursorW")(nullptr, (const WCHAR *)(uintptr_t)32512 /* IDC_ARROW */);
     wc.bg = api<HBRUSH (WINAPI *)(int)>("user32", "GetSysColorBrush")(15 /* COLOR_BTNFACE */);
     api<ATOM (WINAPI *)(const WNDCLASSEXW_ *)>("user32", "RegisterClassExW")(&wc);

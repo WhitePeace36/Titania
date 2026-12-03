@@ -532,6 +532,7 @@ static void test_rtf_formats(void)
     struct sink s;
     LRESULT r = stream_out(h, SF_RTF, &s);
     CHECK(r == s.len && s.len > 0 && !strncmp(s.buf, "{\\rtf1", 6) && strstr(s.buf, "\\fonttbl") && strstr(s.buf, "HYPERLINK"));
+    CHECK(strstr(s.buf, "{\\*\\generator Riched20 10.0.19041}") && !strstr(s.buf, "Titania"));   /* Windows' generator (bug: "Titania RichEdit 1.0") */
     HWND h2 = make_w(ML);
     CHECK(stream_in(h2, SF_RTF, s.buf, s.len, 0, &err) > 0 && err == 0);
     WCHAR wb2[512];

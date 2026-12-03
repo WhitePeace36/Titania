@@ -91,7 +91,7 @@ std::u16string res_string(HINSTANCE inst, LPCWSTR s)
     return std::u16string((const char16_t *)buf);
 }
 
-static const WCHAR *const BOX_PROP = (const WCHAR *)u"TitaniaMsgBox", *OLDPROC_PROP = (const WCHAR *)u"TitaniaMsgBoxProc";
+static const WCHAR *const BOX_PROP = (const WCHAR *)u"MsgBoxData", *OLDPROC_PROP = (const WCHAR *)u"MsgBoxOldProc";
 box *box_of(HWND h) { UI("user32", GetPropW, HANDLE (WINAPI *)(HWND, LPCWSTR)); return (box *)GetPropW_(h, BOX_PROP); }
 
 /* Windows' text form of a message box (Ctrl+C) */

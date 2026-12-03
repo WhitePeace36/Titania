@@ -182,7 +182,7 @@ struct sheet {
 sheet *sheet_of(HWND h)
 {
     UI("user32", GetPropW, HANDLE (WINAPI *)(HWND, const WCHAR *));
-    return (sheet *)GetPropW_(h, (const WCHAR *)u"TitaniaPropSheet");
+    return (sheet *)GetPropW_(h, (const WCHAR *)u"PropSheetData");
 }
 HWND item(HWND dlg, int id) { UI("user32", GetDlgItem, HWND (WINAPI *)(HWND, int)); return GetDlgItem_(dlg, id); }
 void enable(HWND h, bool on) { UI("user32", EnableWindow, BOOL (WINAPI *)(HWND, BOOL)); if (h) EnableWindow_(h, on); }
@@ -514,7 +514,7 @@ INT_PTR WINAPI sheet_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0110: {   /* WM_INITDIALOG */
         s = (sheet *)lp;
         UI("user32", SetPropW, BOOL (WINAPI *)(HWND, const WCHAR *, HANDLE));
-        SetPropW_(h, (const WCHAR *)u"TitaniaPropSheet", (HANDLE)s);
+        SetPropW_(h, (const WCHAR *)u"PropSheetData", (HANDLE)s);
         s->hwnd = h;
         s->tab = item(h, IDC_TABCONTROL);
         if (s->wizard97) {
@@ -568,7 +568,7 @@ INT_PTR WINAPI sheet_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!s) return FALSE;
         UI("user32", RemovePropW, HANDLE (WINAPI *)(HWND, const WCHAR *));
         UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE));
-        RemovePropW_(h, (const WCHAR *)u"TitaniaPropSheet");
+        RemovePropW_(h, (const WCHAR *)u"PropSheetData");
         if (s->header_font) DeleteObject_(s->header_font);
         for (sheet_page &sp : s->pages) if (sp.own) destroy_page(sp.pg);
         s->pages.clear();

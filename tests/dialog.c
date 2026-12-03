@@ -123,6 +123,7 @@ static struct {
     WCHAR text[256], cls[32], icon_seen;
     int has[12];               /* IDOK..IDCONTINUE present */
     WCHAR clip[512];
+    int titania_props;         /* window properties named "Titania..." on the box (bug: TitaniaMsgBox, TitaniaMsgBoxProc) */
 } mb;
 static HWND mb_hidden; static BOOL mb_hidden_disabled;
 static int td_seen, td_enabled;   /* the task-modal box's destruction: the thread's windows were enabled again */
@@ -147,6 +148,7 @@ static void CALLBACK mb_timer(HWND h, UINT msg, UINT_PTR id, DWORD t)
     if (!d || mb.seen) return;
     KillTimer(NULL, id);
     mb.seen = TRUE; mb.box = d;
+    mb.titania_props = (GetPropW(d, L"TitaniaMsgBox") != NULL) + (GetPropW(d, L"TitaniaMsgBoxProc") != NULL);
     mb.focus = GetFocus();
     mb.focus_id = mb.focus && GetParent(mb.focus) == d ? GetDlgCtrlID(mb.focus) : -1;
     mb.owner_disabled = mb.owner && !IsWindowEnabled(mb.owner);
@@ -215,6 +217,7 @@ static void test_msgbox(void)
      * disabled while it is up; Cancel gives IDCANCEL */
     CHECK(mb_run(L"Text", L"MB one", MB_OKCANCEL | MB_ICONQUESTION, owner, 0, IDCANCEL) == IDCANCEL);
     CHECK(mb.seen && !wcscmp(mb.cls, L"#32770") && !wcscmp(mb.text, L"Text") && mb.icon_seen);
+    CHECK(mb.titania_props == 0);
     CHECK(mb.has[IDOK] && mb.has[IDCANCEL] && !mb.has[IDYES] && !mb.has[IDNO] && !mb.has[IDABORT] && !mb.has[IDHELP]);
     CHECK((mb.exstyle & considered) == (WS_EX_CONTROLPARENT | WS_EX_WINDOWEDGE | WS_EX_DLGMODALFRAME));
     CHECK((mb.style & (WS_POPUP | WS_CAPTION | WS_SYSMENU)) == (WS_POPUP | WS_CAPTION | WS_SYSMENU));
