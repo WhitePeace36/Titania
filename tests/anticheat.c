@@ -210,6 +210,58 @@ static void cmd_winever(int on)
     CHECK(listed(k32, "wine_get_version") == 0);
 }
 
+/* hooks: the runtime's test hooks (Titania* exports of kernel32, user32, dwmapi, ole32, imm32, dcomp) exist only
+ * with TITANIA_TEST_HOOKS=1 (DECISIONS 35: no runtime-specific export an anti-cheat scan finds). Bug: GetProcAddress
+ * found them in every run, and kernel32's export directory listed TitaniaRegionTest and TitaniaTestWaitQueued. */
+static int titania_listed(HMODULE m)   /* names starting with "Titania" in the module's export directory */
+{
+    BYTE *b = (BYTE *)m;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
+    IMAGE_DATA_DIRECTORY *d = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!d->VirtualAddress) return 0;
+    IMAGE_EXPORT_DIRECTORY *e = (IMAGE_EXPORT_DIRECTORY *)(b + d->VirtualAddress);
+    DWORD *names = (DWORD *)(b + e->AddressOfNames);
+    int n = 0;
+    for (DWORD i = 0; i < e->NumberOfNames; i++) if (!strncmp((char *)b + names[i], "Titania", 7)) n++;
+    return n;
+}
+static void cmd_hooks(int on)
+{
+    static const struct { const char *dll, *fn; } hooks[] = {
+        { "kernel32.dll", "TitaniaRegionTest" }, { "kernel32.dll", "TitaniaTestWaitQueued" }, { "user32.dll", "TitaniaInjectKey" },
+        { "user32.dll", "TitaniaWlTestHints" }, { "dwmapi.dll", "TitaniaVblankTest" }, { "ole32.dll", "TitaniaInjectDrag" },
+        { "imm32.dll", "TitaniaInjectIme" }, { "dcomp.dll", "TitaniaDcompTest" } };
+    for (size_t i = 0; i < sizeof hooks / sizeof hooks[0]; i++) {
+        HMODULE m = LoadLibraryA(hooks[i].dll);
+        CHECK(m != NULL);
+        if (!m) continue;
+        SetLastError(0xdeadbeef);
+        FARPROC f = GetProcAddress(m, hooks[i].fn);
+        if (on) { if (!f) printf("FAIL: %s!%s not found with the hooks on\n", hooks[i].dll, hooks[i].fn); CHECK(f != NULL); }
+        else { if (f) printf("FAIL: %s!%s found\n", hooks[i].dll, hooks[i].fn); CHECK(!f && GetLastError() == ERROR_PROC_NOT_FOUND); }
+    }
+    /* the hook names never resolve through another DLL of the group or an ordinary function's DLL */
+    if (!on) CHECK(!GetProcAddress(GetModuleHandleA("kernelbase.dll"), "TitaniaRegionTest") && !GetProcAddress(GetModuleHandleA("ntdll.dll"), "TitaniaRegionTest"));
+    CHECK(!GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaNoSuchHook"));
+    /* every loaded module's export directory (ntdll, kernel32 and kernelbase have one): no Titania name without hooks */
+    CHECK(LoadLibraryA("kernelbase.dll") != NULL);
+    BOOL (WINAPI *enum_mods)(HANDLE, HMODULE *, DWORD, DWORD *) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "K32EnumProcessModules");
+    HMODULE mods[256]; DWORD need = 0;
+    CHECK(enum_mods && enum_mods(GetCurrentProcess(), mods, sizeof mods, &need));
+    int total = 0, dirs = 0;
+    for (DWORD i = 0; enum_mods && i < need / sizeof(HMODULE) && i < 256; i++) {
+        BYTE *b = (BYTE *)mods[i];
+        IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
+        if (nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress) dirs++;
+        int n = titania_listed(mods[i]);
+        if (n) { char name[MAX_PATH]; GetModuleFileNameA(mods[i], name, sizeof name); printf("%s lists %d Titania names\n", name, n); }
+        total += n;
+    }
+    CHECK(dirs >= 3);
+    if (on) CHECK(total >= 2);   /* kernel32's two (ntdll's directory lists its group's too) */
+    else CHECK(total == 0);
+}
+
 /* maps: /proc/self/maps names the image file at the program's image base (the header pages come from the file, as
  * under Windows and Wine; EOS Easy Anti-Cheat's Linux module finds the process's executable there). Bug: the
  * pages were anonymous. The content is the laid-out header: the file's first SizeOfHeaders bytes, zeros after. */
@@ -310,6 +362,7 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "load") && i + 2 < argc) { cmd_load(argv[i + 1], argv[i + 2]); i += 2; }
         else if (!strcmp(argv[i], "winever") && i + 1 < argc) { cmd_winever(argv[i + 1][0] == '1'); i++; }
+        else if (!strcmp(argv[i], "hooks") && i + 1 < argc) { cmd_hooks(argv[i + 1][0] == '1'); i++; }
         else if (!strcmp(argv[i], "maps") && i + 1 < argc) { cmd_maps(argv[i + 1][0] == '1'); i++; }
         else if (!strcmp(argv[i], "eacpid") && i + 1 < argc) { cmd_eacpid(argv[i + 1][0] == '1'); i++; }
         else if (!strcmp(argv[i], "eacpid-plant") && i + 1 < argc) { cmd_eacpid_plant(argv[i + 1]); i++; }

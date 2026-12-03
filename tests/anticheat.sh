@@ -15,7 +15,7 @@ trap '[ -n "$KEEP" ] || rm -rf "$T"' EXIT
 fails=0
 ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); printf '%s\n' "$out" | tail -6; tail -4 "$T/err"; fi; }
 export TITANIA_VCREDIST=0 TITANIA_SHORTCUTS=0 TITANIA_PROTON=0 TITANIA_BUNDLED=0 TITANIA_MSGBOX=auto
-unset WAYLAND_DISPLAY TITANIA_DLL_PATH TITANIA_ANTICHEAT TITANIA_EAC TITANIA_BATTLEYE EAC_LAUNCHERDIR TITANIA_LOG PROTON_EAC_RUNTIME PROTON_BATTLEYE_RUNTIME PROTON_EAC_LAUNCHER_PROCESS TITANIA_DLLOVERRIDES UPLAY_ARGUMENTS UPC_GAME_STARTER_RUNNING
+unset WAYLAND_DISPLAY TITANIA_TEST_HOOKS TITANIA_DLL_PATH TITANIA_ANTICHEAT TITANIA_EAC TITANIA_BATTLEYE EAC_LAUNCHERDIR TITANIA_LOG PROTON_EAC_RUNTIME PROTON_BATTLEYE_RUNTIME PROTON_EAC_LAUNCHER_PROCESS TITANIA_DLLOVERRIDES UPLAY_ARGUMENTS UPC_GAME_STARTER_RUNNING
 export TITANIA_PREFIX="$T/prefix"; mkdir -p "$TITANIA_PREFIX"
 FIX=$(cd "$B" && pwd)/tests/anticheat_fix
 X=x64; LIB=lib64; WARCH=x86_64; BE=BEClient_x64; BELIB=lib64
@@ -89,6 +89,14 @@ for v in "" TITANIA_ANTICHEAT=1; do
     out=$(run "$EMPTY" $v EAC_LAUNCHERDIR=/nowhere -- anticheat.exe winever 1)
     ck "wine_get_version in a process EOS Easy Anti-Cheat started (\"$v\"; ntdll only, not listed)" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
 done
+# 1c. the test hooks (Titania* exports, DECISIONS 35): without TITANIA_TEST_HOOKS=1 GetProcAddress does not find them and
+#     no export directory lists them; with it they resolve (kernel32's two listed)
+out=$(run "$EMPTY" -- anticheat.exe hooks 0)
+ck "no test-hook export without TITANIA_TEST_HOOKS" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+out=$(run "$EMPTY" TITANIA_TEST_HOOKS=0 -- anticheat.exe hooks 0)
+ck "no test-hook export with TITANIA_TEST_HOOKS=0" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+out=$(run "$EMPTY" TITANIA_TEST_HOOKS=1 -- anticheat.exe hooks 1)
+ck "the test hooks resolve with TITANIA_TEST_HOOKS=1" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
 # 2. on, runtime from PROTON_EAC_RUNTIME: the bridge, its Linux half beside it, the game's Linux library through it
 out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 PROTON_EAC_RUNTIME="$RT/" -- anticheat.exe load "$DLL" bridge)
 ck "bridge from PROTON_EAC_RUNTIME" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && grep -q "is served by the Proton EasyAntiCheat Runtime" "$T/err"'
