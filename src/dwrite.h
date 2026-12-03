@@ -30,6 +30,7 @@ typedef struct { DWORD dwLowDateTime, dwHighDateTime; } FILETIME;
 #define DWRITE_E_FILENOTFOUND ((HRESULT)0x88985003)
 #define DWRITE_E_ALREADYREGISTERED ((HRESULT)0x88985006)
 #define E_NOT_SUFFICIENT_BUFFER_ ((HRESULT)0x8007007A)
+#define E_NOT_VALID_STATE_ ((HRESULT)0x8007139F)   /* HRESULT_FROM_WIN32(ERROR_INVALID_STATE) */
 
 TT_GUID(IID_IDWriteFactory, 0xb859ee5a, 0xd838, 0x4b5b, 0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48);
 TT_GUID(IID_IDWriteFontCollection, 0xa84cee02, 0x3eea, 0x4eee, 0xa8, 0x27, 0x87, 0xc1, 0xa0, 0x2a, 0x0f, 0xcc);

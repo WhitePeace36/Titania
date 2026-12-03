@@ -661,6 +661,148 @@ static void test_layout_review139(IDWriteFactory *f, IDWriteTextFormat *fmt)
     }
 }
 
+/* ---- review 139 L5 (topic 174): a layout used from the renderer and from other threads */
+static IDWriteTextLayout *re_layout; static int re_calls; static FLOAT re_size[16]; static UINT32 re_lines;
+/* the first glyph run changes the layout being drawn and re-analyses it */
+static HRESULT STDMETHODCALLTYPE re_glyphs(IDWriteTextRenderer *r, void *c, FLOAT x, FLOAT y, DWRITE_MEASURING_MODE mode, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *d, IUnknown *e)
+{
+    (void)r; (void)c; (void)x; (void)y; (void)mode; (void)d; (void)e;
+    if (re_calls < 16) re_size[re_calls] = run->fontEmSize;
+    if (!re_calls++) {
+        DWRITE_TEXT_RANGE all = { 0, ~0u }; DWRITE_TEXT_METRICS m;
+        CHECK(IDWriteTextLayout_SetFontSize(re_layout, 40.0f, all) == S_OK);
+        CHECK(IDWriteTextLayout_SetMaxWidth(re_layout, 1000.0f) == S_OK);
+        CHECK(IDWriteTextLayout_GetMetrics(re_layout, &m) == S_OK);
+        re_lines = m.lineCount;
+    }
+    return S_OK;
+}
+static IDWriteTextRendererVtbl re_vtbl = { r_qi, r_ref, r_ref, r_snap, r_xform, r_ppd, re_glyphs, r_ul, r_st, r_obj };
+static IDWriteTextRenderer re_renderer = { &re_vtbl };
+/* an inline object whose GetMetrics asks the layout that measures it for its metrics (once) */
+static HRESULT re_inner = S_OK; static int re_asks;
+static HRESULT STDMETHODCALLTYPE re_io_metrics(IDWriteInlineObject *o, DWRITE_INLINE_OBJECT_METRICS *m)
+{
+    if (!re_asks++) { DWRITE_TEXT_METRICS tm; re_inner = IDWriteTextLayout_GetMetrics(re_layout, &tm); }
+    return io_metrics(o, m);
+}
+static IDWriteInlineObjectVtbl re_io_vtbl = { io_qi, io_ref, io_ref, io_draw, re_io_metrics, io_over, io_breaks };
+static IDWriteInlineObject re_inline = { &re_io_vtbl };
+/* threads: one draws, one changes the layout, one reads metrics and hit tests */
+static volatile LONG st_stop, st_draws, st_glyphs, st_changes, st_reads, st_errors;
+static IDWriteFactory *st_factory; static IDWriteTextFormat *st_fmt;
+static HRESULT STDMETHODCALLTYPE st_glyphrun(IDWriteTextRenderer *r, void *c, FLOAT x, FLOAT y, DWRITE_MEASURING_MODE mode, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *d, IUnknown *e)
+{
+    (void)r; (void)c; (void)x; (void)y; (void)mode; (void)e;
+    UINT32 sum = 0;   /* touch everything the run points to */
+    for (UINT32 i = 0; i < run->glyphCount; i++) sum += run->glyphIndices[i] + (UINT32)run->glyphAdvances[i];
+    for (UINT32 i = 0; i < d->stringLength; i++) sum += d->string[i] + d->clusterMap[i];
+    if (!run->glyphCount || !(run->fontEmSize == 12.0f || run->fontEmSize == 18.0f)) InterlockedIncrement(&st_errors);
+    InterlockedExchangeAdd(&st_glyphs, (LONG)(sum & 1) + 1);
+    return S_OK;
+}
+static IDWriteTextRendererVtbl st174_vtbl = { r_qi, r_ref, r_ref, r_snap, r_xform, r_ppd, st_glyphrun, r_ul, r_st, r_obj };
+static IDWriteTextRenderer st174_renderer = { &st174_vtbl };
+static DWORD WINAPI st_drawer(void *p)
+{
+    IDWriteTextLayout *l = p;
+    while (!st_stop) { if (IDWriteTextLayout_Draw(l, NULL, &st174_renderer, 0, 0) != S_OK) InterlockedIncrement(&st_errors); InterlockedIncrement(&st_draws); }
+    return 0;
+}
+static DWORD WINAPI st_changer(void *p)
+{
+    IDWriteTextLayout *l = p; DWRITE_TEXT_RANGE all = { 0, ~0u }, some = { 3, 20 }; DWRITE_TEXT_METRICS m;
+    for (UINT32 i = 0; !st_stop; i++) {
+        HRESULT hr = IDWriteTextLayout_SetFontSize(l, i & 1 ? 18.0f : 12.0f, all);
+        hr |= IDWriteTextLayout_SetMaxWidth(l, i & 2 ? 120.0f : 400.0f);
+        hr |= IDWriteTextLayout_SetUnderline(l, i & 4 ? TRUE : FALSE, some);
+        hr |= IDWriteTextLayout_SetTextAlignment(l, i & 8 ? DWRITE_TEXT_ALIGNMENT_CENTER : DWRITE_TEXT_ALIGNMENT_LEADING);
+        if (i & 1) hr |= IDWriteTextLayout_GetMetrics(l, &m);
+        if (!(i & 15)) {   /* a new layout with this one as its format */
+            IDWriteTextLayout *n = NULL;
+            hr |= IDWriteFactory_CreateTextLayout(st_factory, L"new layout", 10, (IDWriteTextFormat *)l, 100, 100, &n);
+            if (n) { hr |= IDWriteTextLayout_GetMetrics(n, &m); IDWriteTextLayout_Release(n); }
+        }
+        if (hr) InterlockedIncrement(&st_errors);
+        InterlockedIncrement(&st_changes);
+    }
+    return 0;
+}
+static DWORD WINAPI st_reader(void *p)
+{
+    IDWriteTextLayout *l = p; DWRITE_TEXT_METRICS m; DWRITE_LINE_METRICS lmx[64]; DWRITE_HIT_TEST_METRICS h; UINT32 n; BOOL tr, in; FLOAT x, y;
+    DWRITE_CLUSTER_METRICS *c = HeapAlloc(GetProcessHeap(), 0, 512 * sizeof *c);
+    while (!st_stop) {
+        HRESULT hr = IDWriteTextLayout_GetMetrics(l, &m);
+        hr |= IDWriteTextLayout_GetLineMetrics(l, lmx, 64, &n);
+        hr |= IDWriteTextLayout_GetClusterMetrics(l, c, 512, &n);
+        hr |= IDWriteTextLayout_HitTestPoint(l, 50, 20, &tr, &in, &h);
+        hr |= IDWriteTextLayout_HitTestTextPosition(l, 30, FALSE, &x, &y, &h);
+        FLOAT fs = 0; hr |= IDWriteTextLayout_GetFontSize(l, 5, &fs, NULL);
+        if (hr || !(fs == 12.0f || fs == 18.0f)) InterlockedIncrement(&st_errors);
+        InterlockedIncrement(&st_reads);
+    }
+    HeapFree(GetProcessHeap(), 0, c);
+    return 0;
+}
+static void test_layout_review174(IDWriteFactory *f, IDWriteTextFormat *fmt)
+{
+    IDWriteTextLayout *l; DWRITE_TEXT_METRICS m;
+
+    /* a renderer that changes the layout during Draw: the Draw goes on with what it started (no use
+     * after free of the lines and runs it walks), the next Draw has the change */
+    l = re_layout = layout(f, fmt, L"one two three four five six", 40, 1000);
+    m = tmetrics(l);
+    CHECK(m.lineCount >= 4);
+    UINT32 before = m.lineCount;
+    re_calls = 0; re_lines = 0;
+    CHECK(IDWriteTextLayout_Draw(l, NULL, &re_renderer, 0, 0) == S_OK);
+    CHECK(re_calls == (int)before && re_lines == 1);
+    for (int i = 0; i < re_calls && i < 16; i++) CHECK(re_size[i] == 16.0f);
+    re_calls = 0;
+    CHECK(IDWriteTextLayout_Draw(l, NULL, &re_renderer, 0, 0) == S_OK);
+    CHECK(re_calls == 1 && re_size[0] == 40.0f);
+    IDWriteTextLayout_Release(l);
+
+    /* an inline object asking the layout while the layout measures it: the inner call must not
+     * re-enter the analysis (Titania fails it with ERROR_INVALID_STATE; Windows is unverified, so
+     * success is accepted too); the outer call succeeds with the right metrics */
+    l = re_layout = layout(f, fmt, L"ab cd ef", 400, 100);
+    DWRITE_TEXT_RANGE r1 = { 3, 2 };
+    CHECK(IDWriteTextLayout_SetInlineObject(l, &re_inline, r1) == S_OK);
+    re_asks = 0; re_inner = S_OK;
+    m = tmetrics(l);
+    CHECK(re_asks >= 1 && (re_inner == S_OK || re_inner == HRESULT_FROM_WIN32(ERROR_INVALID_STATE)) && m.lineCount == 1 && m.width > 30);
+    m = tmetrics(l);   /* and the layout is fine afterwards */
+    CHECK(m.lineCount == 1);
+    IDWriteTextLayout_Release(l);
+
+    /* one layout drawn, changed and measured by three threads at once (1.5 s) */
+    WCHAR *t = repeat(L"Lorem ipsum dolor sit amet, consectetur. ", 12);
+    CHECK(IDWriteFactory_CreateTextLayout(f, t, (UINT32)wcslen(t), fmt, 400, 1000, &l) == S_OK && l);
+    DWRITE_TEXT_RANGE all = { 0, ~0u };
+    CHECK(IDWriteTextLayout_SetFontSize(l, 12.0f, all) == S_OK);
+    st_factory = f; st_fmt = fmt; st_stop = st_draws = st_glyphs = st_changes = st_reads = st_errors = 0;
+    HANDLE th[3];
+    th[0] = CreateThread(NULL, 0, st_drawer, l, 0, NULL);
+    th[1] = CreateThread(NULL, 0, st_changer, l, 0, NULL);
+    th[2] = CreateThread(NULL, 0, st_reader, l, 0, NULL);
+    Sleep(1500);
+    st_stop = 1;
+    CHECK(WaitForMultipleObjects(3, th, TRUE, 30000) == WAIT_OBJECT_0);
+    for (int i = 0; i < 3; i++) CloseHandle(th[i]);
+    CHECK(st_errors == 0 && st_draws > 10 && st_glyphs > 10 && st_changes > 10 && st_reads > 10);
+    if (st_errors) printf("note: %ld errors in %ld draws, %ld changes, %ld reads\n", st_errors, st_draws, st_changes, st_reads);
+    IDWriteTextLayout_Release(l);
+    HeapFree(GetProcessHeap(), 0, t);
+
+#ifndef _WIN64
+    /* L1: a text that cannot be copied is E_OUTOFMEMORY (it was abort(): -fno-exceptions) */
+    l = (IDWriteTextLayout *)(INT_PTR)1;
+    CHECK(IDWriteFactory_CreateTextLayout(f, L"abc", 0x7ffffff0, fmt, 100, 100, &l) == E_OUTOFMEMORY && !l);
+#endif
+}
+
 static void test_text_layout(IDWriteFactory *f)
 {
     /* ---- CreateTextFormat */
@@ -892,6 +1034,7 @@ static void test_text_layout(IDWriteFactory *f)
     if (asfmt) { CHECK(IDWriteTextFormat_GetFontSize(asfmt) == 16.0f); IDWriteTextFormat_Release(asfmt); }
     IDWriteTextLayout_Release(l);
     test_layout_review139(f, fmt);
+    test_layout_review174(f, fmt);
     if (sign) IDWriteInlineObject_Release(sign);
     IDWriteTextFormat_Release(fmt);
 }
