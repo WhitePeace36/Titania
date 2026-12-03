@@ -1,0 +1,768 @@
+/* gdi_blit.cpp: fills, blits, GradientFill (split from gdi.cpp) */
+#include "gdi_internal.h"
+
+/* ------------------------------------------------------------------ fills */
+
+static BOOL fill_region_dev(gdi_dc *dc, const pixman_region32_t *dev_rgn, gdi_paint *p)
+{
+    if (!dc->surface || dc->kind == 3 || dc->kind == 4) return TRUE;
+    pixman_region32_t clip, r;
+    gdi_clip_region(dc, &clip);
+    pixman_region32_init(&r); pixman_region32_copy(&r, (pixman_region32_t *)dev_rgn);
+    pixman_region32_translate(&r, dc->origin.x, dc->origin.y);
+    pixman_region32_intersect(&clip, &clip, &r);
+    pixman_region32_fini(&r);
+    int n; pixman_box32_t *b = pixman_region32_rectangles(&clip, &n);
+    pixman_box32_t *e = pixman_region32_extents(&clip);
+    RECT ch = { e->x1, e->y1, e->x2, e->y2 };
+    gdi_view v;
+    if (!n || !gdi_begin(dc, &v, &ch)) { pixman_region32_fini(&clip); return TRUE; }
+    for (int i = 0; i < n; i++) gdi_paint_box(&v, &clip, p, b[i].x1, b[i].y1, b[i].x2, b[i].y2);
+    pixman_region32_fini(&clip);
+    gdi_end(dc, &ch);
+    return TRUE;
+}
+static BOOL fill_rect_with(gdi_dc *dc, const RECT *lr, gdi_paint *p)
+{
+    RECT d = gdi_rect_to_dev(dc, lr);
+    if (d.right <= d.left || d.bottom <= d.top) return TRUE;
+    pixman_region32_t r; pixman_region32_init_rect(&r, d.left, d.top, (unsigned)(d.right - d.left), (unsigned)(d.bottom - d.top));
+    BOOL ok = fill_region_dev(dc, &r, p);
+    pixman_region32_fini(&r);
+    return ok;
+}
+/* a brush handle or (COLOR_* + 1) */
+static bool paint_for_brush(gdi_dc *dc, HGDIOBJ hb, gdi_paint *p)
+{
+    if ((uintptr_t)hb <= 31 && hb) {
+        typedef DWORD (WINAPI *gsc_t)(int);
+        static gsc_t gsc = (gsc_t)tt_builtin_lookup("user32", "GetSysColor");
+        *p = gdi_paint(); p->color = gdi_pixel(gsc ? gsc((int)(uintptr_t)hb - 1) : 0xFFFFFF); p->rop2 = 13;
+        return true;
+    }
+    HGDIOBJ old = dc->s.brush; int rop = dc->s.rop2;
+    dc->s.brush = hb; dc->s.rop2 = 13;
+    bool ok = gdi_brush_paint(dc, p);
+    dc->s.brush = old; dc->s.rop2 = rop;
+    return ok;
+}
+WINAPI int tt_gdi::tt_FillRect(HDC h, const RECT *r, HGDIOBJ hb)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || !r) return 0;
+    gdi_paint p;
+    if (!paint_for_brush(dc, hb, &p)) return 1;
+    fill_rect_with(dc, r, &p);
+    return 1;
+}
+WINAPI int tt_gdi::tt_FrameRect(HDC h, const RECT *r, HGDIOBJ hb)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || !r) return 0;
+    if (r->right <= r->left || r->bottom <= r->top) return 1;
+    gdi_paint p;
+    if (!paint_for_brush(dc, hb, &p)) return 1;
+    RECT sides[4] = { { r->left, r->top, r->right, r->top + 1 }, { r->left, r->bottom - 1, r->right, r->bottom },
+                      { r->left, r->top, r->left + 1, r->bottom }, { r->right - 1, r->top, r->right, r->bottom } };
+    for (RECT &s : sides) fill_rect_with(dc, &s, &p);
+    return 1;
+}
+static WINAPI BOOL tt_InvertRect(HDC h, const RECT *r)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || !r) return FALSE;
+    gdi_paint p; p.color = 0; p.rop2 = 6;   /* R2_NOT */
+    return fill_rect_with(dc, r, &p);
+}
+static WINAPI BOOL tt_DrawFocusRect(HDC h, const RECT *r)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || !r) return FALSE;
+    gdi_view v;
+    if (!gdi_begin(dc, &v)) return TRUE;
+    RECT d = gdi_rect_to_dev(dc, r);
+    pixman_region32_t clip; gdi_clip_region(dc, &clip);
+    gdi_paint p; p.color = 0xFFFFFF; p.rop2 = 7;   /* dotted, XOR */
+    int ox = dc->origin.x, oy = dc->origin.y;
+    for (int x = d.left; x < d.right; x++) if (!((x - d.left) & 1)) { gdi_paint_pixel(&v, &clip, &p, x + ox, d.top + oy); gdi_paint_pixel(&v, &clip, &p, x + ox, d.bottom - 1 + oy); }
+    for (int y = d.top + 1; y < d.bottom - 1; y++) if (!((y - d.top) & 1)) { gdi_paint_pixel(&v, &clip, &p, d.left + ox, y + oy); gdi_paint_pixel(&v, &clip, &p, d.right - 1 + ox, y + oy); }
+    pixman_region32_fini(&clip);
+    RECT ch = { d.left + ox, d.top + oy, d.right + ox, d.bottom + oy };
+    gdi_end(dc, &ch);
+    return TRUE;
+}
+static WINAPI BOOL tt_FillRgn(HDC h, HGDIOBJ rgn, HGDIOBJ hb)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h); gdi_region *r = get_region(rgn);
+    if (!dc || !r) return FALSE;
+    gdi_paint p;
+    if (!paint_for_brush(dc, hb, &p)) return TRUE;
+    p.rop2 = dc->s.rop2;
+    return fill_region_dev(dc, &r->r, &p);   /* region coordinates are device units */
+}
+static WINAPI BOOL tt_PaintRgn(HDC h, HGDIOBJ rgn) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc ? tt_FillRgn(h, rgn, dc->s.brush) : FALSE; }
+static WINAPI BOOL tt_InvertRgn(HDC h, HGDIOBJ rgn)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h); gdi_region *r = get_region(rgn);
+    if (!dc || !r) return FALSE;
+    gdi_paint p; p.rop2 = 6;
+    return fill_region_dev(dc, &r->r, &p);
+}
+static WINAPI BOOL tt_FrameRgn(HDC h, HGDIOBJ rgn, HGDIOBJ hb, int w, int hh)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h); gdi_region *r = get_region(rgn);
+    if (!dc || !r || w <= 0 || hh <= 0) return FALSE;
+    /* the frame: the region minus itself shrunk by (w, h) in every direction */
+    pixman_region32_t in, s;
+    pixman_region32_init(&in); pixman_region32_copy(&in, &r->r);
+    for (int dx = -w; dx <= w; dx += 2 * w) { pixman_region32_init(&s); pixman_region32_copy(&s, &r->r); pixman_region32_translate(&s, dx, 0); pixman_region32_intersect(&in, &in, &s); pixman_region32_fini(&s); }
+    for (int dy = -hh; dy <= hh; dy += 2 * hh) { pixman_region32_init(&s); pixman_region32_copy(&s, &r->r); pixman_region32_translate(&s, 0, dy); pixman_region32_intersect(&in, &in, &s); pixman_region32_fini(&s); }
+    pixman_region32_t frame; pixman_region32_init(&frame);
+    pixman_region32_subtract(&frame, &r->r, &in);
+    gdi_paint p;
+    BOOL ok = TRUE;
+    if (paint_for_brush(dc, hb, &p)) ok = fill_region_dev(dc, &frame, &p);
+    pixman_region32_fini(&in); pixman_region32_fini(&frame);
+    return ok;
+}
+
+/* ------------------------------------------------------------------ blits */
+
+static inline uint32_t rop3(uint8_t rop, uint32_t P, uint32_t S, uint32_t D)
+{
+    switch (rop) {
+    case 0xCC: return S;
+    case 0xF0: return P;
+    case 0x00: return 0;
+    case 0xFF: return 0xFFFFFFFF;
+    case 0x55: return ~D;
+    case 0x5A: return P ^ D;
+    case 0x66: return S ^ D;
+    case 0x88: return S & D;
+    case 0xEE: return S | D;
+    case 0x33: return ~S;
+    case 0x44: return S & ~D;
+    case 0xBB: return (~S | D);
+    case 0xC0: return P & S;
+    case 0xAA: return D;
+    }
+    uint32_t o = 0;
+    for (int i = 0; i < 8; i++)
+        if ((rop >> i) & 1) o |= ((i & 4) ? P : ~P) & ((i & 2) ? S : ~S) & ((i & 1) ? D : ~D);
+    return o;   /* all 32 bits, alpha too, as Windows' DIB engine */
+}
+static bool rop_uses_src(DWORD rop) { uint8_t r = (uint8_t)(rop >> 16); return ((r >> 2) ^ r) & 0x33; }
+static bool rop_uses_pat(DWORD rop) { uint8_t r = (uint8_t)(rop >> 16); return ((r >> 4) ^ r) & 0x0F; }
+/* source pixels for a blit. A 1:1 blit reads source rows directly (32 bpp sources without a copy);
+ * a stretch samples the source (nearest, or pixman's bilinear filter for HALFTONE). Every fetch
+ * covers only the destination area that is visible, never the whole rectangle the caller passed. */
+/* nearest sampling of the destination pixels [ax0, ax1) x [ay0, ay1) (relative to a dw x dh rectangle) */
+static void fetch_scaled(const src_info &s, double sx, double sy, double sw, double sh, int dw, int dh,
+                         int ax0, int ay0, int ax1, int ay1, std::vector<uint32_t> &out, bool keep_alpha)
+{
+    int aw = ax1 - ax0, ah = ay1 - ay0;
+    out.assign((size_t)aw * ah, 0);
+    const gdi_bitmap *b = s.b;
+    /* the source column of every destination column, once */
+    std::vector<int> cols((size_t)aw);
+    int cx0 = b->w, cx1 = -1;
+    for (int x = 0; x < aw; x++) {
+        int xx = (int)floor(sx + (ax0 + x + 0.5) * sw / dw);
+        cols[x] = xx;
+        if (xx >= 0 && xx < b->w) { cx0 = std::min(cx0, xx); cx1 = std::max(cx1, xx); }
+    }
+    if (cx1 < cx0) return;
+    std::vector<uint32_t> row((size_t)(cx1 - cx0 + 1));
+    int last_y = -1;
+    for (int y = 0; y < ah; y++) {
+        int yy = (int)floor(sy + (ay0 + y + 0.5) * sh / dh);
+        if (yy < 0 || yy >= b->h) continue;
+        if (yy != last_y) { bitmap_to32(b, cx0, yy, cx1 - cx0 + 1, 1, row.data(), 0); last_y = yy; }
+        uint32_t *o = out.data() + (size_t)y * aw;
+        for (int x = 0; x < aw; x++) {
+            int xx = cols[x];
+            if (xx < 0 || xx >= b->w) continue;
+            uint32_t v = row[xx - cx0];
+            if (s.mono_ddb) v = (v & 0xFFFFFF) ? s.bk : s.text;   /* 0 = text colour, 1 = background */
+            o[x] = keep_alpha ? v : v & 0xFFFFFF;
+        }
+    }
+}
+/* HALFTONE: a filtered scale (pixman bilinear) of the destination pixels [ax0, ax1) x [ay0, ay1).
+ * pixman works in 16.16 fixed point, so every composite covers one destination tile from (0, 0) with
+ * the source cropped to the columns and rows that tile reads: offsets, translations and source
+ * coordinates stay far below 32768. (The visible offset and the translation went to pixman directly:
+ * a zoomed image shown more than 32767 pixels in came out black.) False when the scale itself does
+ * not fit (the caller samples the nearest pixels instead). */
+static bool fetch_filtered(const src_info &s, double sx, double sy, double sw, double sh, int dw, int dh,
+                           int ax0, int ay0, int ax1, int ay1, std::vector<uint32_t> &out)
+{
+    const gdi_bitmap *b = s.b;
+    double kx = sw / dw, ky = sh / dh;
+    if (!(kx > 0 && ky > 0 && kx <= 1024 && ky <= 1024)) return false;
+    int aw = ax1 - ax0, ah = ay1 - ay0;
+    out.assign((size_t)aw * ah, 0);
+    /* tiles of at most 4096 destination pixels that read at most ~8192 source pixels per side */
+    int tw = (int)std::max(1.0, std::min(4096.0, 8192.0 / kx)), th = (int)std::max(1.0, std::min(4096.0, 8192.0 / ky));
+    std::vector<uint32_t> part;
+    for (int y = 0; y < ah; y += th) {
+        int hh = std::min(th, ah - y);
+        /* the source rows the filter reads (one extra on each side); outside the source: its edge,
+         * as the PAD repeat gives */
+        double v0 = sy + (ay0 + y) * ky, v1 = sy + (ay0 + y + hh) * ky;
+        int r0 = (int)std::max(0.0, std::min((double)b->h - 1, floor(v0) - 1)), r1 = (int)std::max((double)r0 + 1, std::min((double)b->h, ceil(v1) + 1));
+        for (int x = 0; x < aw; x += tw) {
+            int ww = std::min(tw, aw - x);
+            double u0 = sx + (ax0 + x) * kx, u1 = sx + (ax0 + x + ww) * kx;
+            int c0 = (int)std::max(0.0, std::min((double)b->w - 1, floor(u0) - 1)), c1 = (int)std::max((double)c0 + 1, std::min((double)b->w, ceil(u1) + 1));
+            const uint32_t *bits; long stride;
+            if (b->bpp == 32 && b->pitch > 0) { bits = (const uint32_t *)(b->top + (long)r0 * b->pitch) + c0; stride = b->pitch; }
+            else { part.resize((size_t)(c1 - c0) * (r1 - r0)); bitmap_to32(b, c0, r0, c1 - c0, r1 - r0, part.data(), c1 - c0); bits = part.data(); stride = (long)(c1 - c0) * 4; }
+            pixman_image_t *src = pixman_image_create_bits(PIXMAN_x8r8g8b8, c1 - c0, r1 - r0, (uint32_t *)bits, (int)stride);
+            pixman_image_t *dst = pixman_image_create_bits(PIXMAN_x8r8g8b8, ww, hh, out.data() + (size_t)y * aw + x, aw * 4);
+            pixman_transform_t t;
+            pixman_transform_init_scale(&t, pixman_double_to_fixed(kx), pixman_double_to_fixed(ky));
+            pixman_transform_translate(&t, nullptr, pixman_double_to_fixed(u0 - c0), pixman_double_to_fixed(v0 - r0));
+            pixman_image_set_transform(src, &t);
+            pixman_image_set_filter(src, PIXMAN_FILTER_BILINEAR, nullptr, 0);
+            pixman_image_set_repeat(src, PIXMAN_REPEAT_PAD);
+            pixman_image_composite32(PIXMAN_OP_SRC, src, nullptr, dst, 0, 0, 0, 0, 0, 0, ww, hh);
+            pixman_image_unref(src); pixman_image_unref(dst);
+        }
+    }
+    return true;
+}
+/* the visible part of a destination rectangle (surface pixels): false when nothing is; else 'clip' is
+ * the DC's clip region (the caller finishes it) */
+static bool blit_area(gdi_dc *dc, int ox, int oy, int dw, int dh, pixman_region32_t *clip, RECT *area)
+{
+    if (!dc->surface || dc->kind == 3 || dc->kind == 4) return false;
+    gdi_clip_region(dc, clip);
+    pixman_box32_t *e = pixman_region32_extents(clip);
+    long long a0 = std::max<long long>(ox, e->x1), b0 = std::max<long long>(oy, e->y1);
+    long long a1 = std::min<long long>((long long)ox + dw, e->x2), b1 = std::min<long long>((long long)oy + dh, e->y2);
+    if (a0 >= a1 || b0 >= b1) { pixman_region32_fini(clip); return false; }
+    *area = { (LONG)a0, (LONG)b0, (LONG)a1, (LONG)b1 };
+    return true;
+}
+/* a destination rectangle (x + w may not overflow) */
+static RECT blit_rect(int x, int y, int w, int h)
+{
+    auto sat = [](long long v) { return (LONG)std::max<long long>(INT_MIN, std::min<long long>(INT_MAX, v)); };
+    return { x, y, sat((long long)x + w), sat((long long)y + h) };
+}
+static thread_local std::vector<uint32_t> blit_row;
+/* the common blit: destination rectangle in logical units of dc, source in surface pixels of src */
+BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, double sx, double sy, double sw, double sh, DWORD rop, int mode)
+{
+    RECT lr = blit_rect(x, y, w, h);
+    RECT d = gdi_rect_to_dev(dc, &lr);
+    double dx0, dy0, dx1, dy1;
+    gdi_lp_to_dp(dc, lr.left, lr.top, &dx0, &dy0); gdi_lp_to_dp(dc, lr.right, lr.bottom, &dx1, &dy1);
+    bool flip_x = (dx1 < dx0) != (sw < 0), flip_y = (dy1 < dy0) != (sh < 0);
+    long long dwl = (long long)d.right - d.left, dhl = (long long)d.bottom - d.top;
+    if (dwl <= 0 || dhl <= 0 || !dc->surface || dc->kind == 3 || dc->kind == 4 || !dc->surface->top || dc->surface->w <= 0 || dc->surface->h <= 0) return TRUE;
+    int dw = (int)std::min<long long>(dwl, INT_MAX), dh = (int)std::min<long long>(dhl, INT_MAX);
+    long long oxl = (long long)d.left + dc->origin.x, oyl = (long long)d.top + dc->origin.y;
+    /* the destination area in surface pixels: the rectangle, the surface and the clip region */
+    pixman_region32_t clip; gdi_clip_region(dc, &clip);
+    pixman_box32_t *e = pixman_region32_extents(&clip);
+    long long a0 = std::max<long long>(oxl, e->x1), b0 = std::max<long long>(oyl, e->y1);
+    long long a1 = std::min<long long>(oxl + dw, e->x2), b1 = std::min<long long>(oyl + dh, e->y2);
+    double ax = 0, ay = 0, aw = 0, ah = 0;
+    bool scaled = false;
+    int sxi = 0, syi = 0;
+    if (src) {
+        ax = sw < 0 ? sx + sw : sx; ay = sh < 0 ? sy + sh : sy; aw = fabs(sw); ah = fabs(sh);
+        scaled = fabs(aw - dw) > 1e-6 || fabs(ah - dh) > 1e-6;
+        if (!scaled) {
+            /* a 1:1 blit leaves the destination alone where the source rectangle leaves the source
+             * bitmap, as Windows clips both rectangles */
+            sxi = (int)std::max(-1e9, std::min(1e9, floor(ax + 0.5))); syi = (int)std::max(-1e9, std::min(1e9, floor(ay + 0.5)));
+            long long lo_x = flip_x ? oxl + sxi + dw - src->b->w : oxl - sxi, lo_y = flip_y ? oyl + syi + dh - src->b->h : oyl - syi;
+            a0 = std::max(a0, lo_x); a1 = std::min(a1, lo_x + src->b->w);
+            b0 = std::max(b0, lo_y); b1 = std::min(b1, lo_y + src->b->h);
+        }
+    }
+    if (a0 >= a1 || b0 >= b1) { pixman_region32_fini(&clip); return TRUE; }
+    int ox = (int)oxl, oy = (int)oyl;   /* within reach of the surface from here on */
+    RECT area = { (LONG)a0, (LONG)b0, (LONG)a1, (LONG)b1 };
+    uint8_t r3 = (uint8_t)(rop >> 16);
+    gdi_bitmap *db = dc->surface;
+    bool dst_mono = db->bpp == 1 && !db->dib;
+    bool same = src && src->b == db;
+    gdi_paint pat; bool has_pat = rop_uses_pat(rop) && gdi_brush_paint(dc, &pat);
+    int n; pixman_box32_t *bx = pixman_region32_rectangles(&clip, &n);
+    /* paletted 1:1 copies between paletted bitmaps map indexes, without going through 32 bpp */
+    if (src && !scaled && !flip_x && !flip_y && r3 == 0xCC && !same && !src->mono_ddb && !dst_mono && db->bpp == 8 && src->b->bpp <= 8) {
+        uint8_t tmp[256], *map = tmp;
+        int nsrc = 1 << src->b->bpp;
+        if (src->b->pal_id && db->pal_id && db->map_src == src->b->pal_id && db->map_dst == db->pal_id) map = db->idx_map;   /* the same pair as last time */
+        else {
+            for (int i = 0; i < nsrc; i++) map[i] = (uint8_t)gdi_pal_index(db, src->b->pal[i] & 0xFFFFFF);
+            if (src->b->pal_id && db->pal_id) { memcpy(db->idx_map, tmp, (size_t)nsrc); db->map_src = src->b->pal_id; db->map_dst = db->pal_id; map = db->idx_map; }
+        }
+        const gdi_bitmap *sb = src->b;
+        for (int i = 0; i < n; i++) {
+            int x0 = std::max<int>(area.left, bx[i].x1), y0 = std::max<int>(area.top, bx[i].y1), x1 = std::min<int>(area.right, bx[i].x2), y1 = std::min<int>(area.bottom, bx[i].y2);
+            for (int yy = y0; yy < y1; yy++) {
+                uint8_t *drow = db->top + (long)yy * db->pitch;
+                const uint8_t *srow = sb->top + (long)(syi + yy - oy) * sb->pitch;
+                int s0 = sxi + x0 - ox;
+                if (sb->bpp == 8) for (int xx = x0; xx < x1; xx++) drow[xx] = map[srow[s0 + xx - x0]];
+                else for (int xx = x0, sx2 = s0; xx < x1; xx++, sx2++)
+                    drow[xx] = map[sb->bpp == 4 ? (srow[sx2 / 2] >> (sx2 & 1 ? 0 : 4)) & 15 : (srow[sx2 / 8] >> (7 - (sx2 & 7))) & 1];
+            }
+        }
+        pixman_region32_fini(&clip);
+        gdi_touched(dc, &area);
+        return TRUE;
+    }
+    /* a rop that does not read the destination over one clip box: no need to convert it first */
+    bool reads_dst = ((r3 >> 1) ^ r3) & 0x55;
+    bool whole = n == 1 && bx[0].x1 <= area.left && bx[0].y1 <= area.top && bx[0].x2 >= area.right && bx[0].y2 >= area.bottom;
+    gdi_view v;
+    if (!gdi_begin(dc, &v, &area, !reads_dst && whole)) { pixman_region32_fini(&clip); return TRUE; }
+    /* stretched (nearest) sources: gathered per row through a column table; HALFTONE, flipped 1:1 and
+     * overlapping sources: the visible part of the source first */
+    std::vector<uint32_t> s; int sax0 = 0, say0 = 0, saw = 0;
+    bool direct = src && !scaled && !flip_x && !flip_y && !same;
+    bool filtered = src && mode == 4 && scaled && !src->mono_ddb;
+    bool gather = src && scaled && !filtered && !same;
+    std::vector<int> cols; int gx0 = 0, gx1 = -1;
+    std::vector<uint32_t> srow;
+    if (gather) {
+        int aw2 = area.right - area.left;
+        cols.resize((size_t)aw2);
+        gx0 = src->b->w;
+        for (int k = 0; k < aw2; k++) {
+            int rel = area.left + k - ox; if (flip_x) rel = dw - 1 - rel;
+            int c = (int)floor(ax + (rel + 0.5) * aw / dw);
+            if (c < 0 || c >= src->b->w) c = -1; else { gx0 = std::min(gx0, c); gx1 = std::max(gx1, c); }
+            cols[k] = c;
+        }
+        if (gx1 >= gx0 && src->b->bpp != 32) srow.resize((size_t)(gx1 - gx0 + 1));
+    }
+    int last_sy = INT_MIN; const uint32_t *srcrow = nullptr;
+    if (src && !direct && !gather) {
+        int rx0 = area.left - ox, ry0 = area.top - oy, rx1 = area.right - ox, ry1 = area.bottom - oy;
+        if (flip_x) { int t = dw - rx1; rx1 = dw - rx0; rx0 = t; }
+        if (flip_y) { int t = dh - ry1; ry1 = dh - ry0; ry0 = t; }
+        if (!filtered || !fetch_filtered(*src, ax, ay, aw, ah, dw, dh, rx0, ry0, rx1, ry1, s))
+            fetch_scaled(*src, ax, ay, aw, ah, dw, dh, rx0, ry0, rx1, ry1, s, true);
+        sax0 = rx0; say0 = ry0; saw = rx1 - rx0;
+    }
+    bool convert = src && (src->mono_ddb || src->to_mono);
+    bool raw32 = direct && src->b->bpp == 32 && !convert;
+    if (blit_row.size() < (size_t)(area.right - area.left)) blit_row.resize((size_t)(area.right - area.left));
+    for (int i = 0; i < n; i++) {
+        int x0 = std::max<int>(area.left, bx[i].x1), y0 = std::max<int>(area.top, bx[i].y1), x1 = std::min<int>(area.right, bx[i].x2), y1 = std::min<int>(area.bottom, bx[i].y2);
+        if (x0 >= x1) continue;
+        int cnt = x1 - x0;
+        for (int yy = y0; yy < y1; yy++) {
+            uint32_t *row = v.px + (long)yy * v.pitch + x0;
+            const uint32_t *S = nullptr;
+            if (direct) {
+                int sy2 = syi + yy - oy, sx2 = sxi + x0 - ox;
+                if (raw32) S = (const uint32_t *)(src->b->top + (long)sy2 * src->b->pitch) + sx2;
+                else {
+                    bitmap_to32(src->b, sx2, sy2, cnt, 1, blit_row.data(), 0);
+                    S = blit_row.data();
+                }
+            } else if (gather) {
+                int ry = yy - oy; if (flip_y) ry = dh - 1 - ry;
+                int sy2 = (int)floor(ay + (ry + 0.5) * ah / dh);
+                uint32_t *t = blit_row.data();
+                if (sy2 < 0 || sy2 >= src->b->h || gx1 < gx0) memset(t, 0, (size_t)cnt * 4);
+                else {
+                    if (sy2 != last_sy) {
+                        last_sy = sy2;
+                        if (src->b->bpp == 32) srcrow = (const uint32_t *)(src->b->top + (long)sy2 * src->b->pitch) + gx0;
+                        else { bitmap_to32(src->b, gx0, sy2, gx1 - gx0 + 1, 1, srow.data(), 0); srcrow = srow.data(); }
+                    }
+                    const int *cc = cols.data() + (x0 - area.left);
+                    if (src->mono_ddb) for (int k = 0; k < cnt; k++) t[k] = cc[k] < 0 ? 0 : (srcrow[cc[k] - gx0] & 0xFFFFFF) ? src->bk : src->text;
+                    else for (int k = 0; k < cnt; k++) t[k] = cc[k] < 0 ? 0 : srcrow[cc[k] - gx0];
+                }
+                S = t;
+            } else if (src) {
+                int ry = yy - oy; if (flip_y) ry = dh - 1 - ry;
+                const uint32_t *sr = s.data() + (size_t)(ry - say0) * saw;
+                if (!flip_x) S = sr + (x0 - ox - sax0);
+                else { for (int k = 0; k < cnt; k++) blit_row[k] = sr[dw - 1 - (x0 + k - ox) - sax0]; S = blit_row.data(); }
+            }
+            if (convert && direct) {   /* the fetches above did the mono DDB mapping already */
+                uint32_t *t = blit_row.data();
+                if (S != t) { memcpy(t, S, (size_t)cnt * 4); S = t; }
+                if (src->mono_ddb) for (int k = 0; k < cnt; k++) t[k] = (t[k] & 0xFFFFFF) ? src->bk : src->text;   /* 0 = text colour, 1 = background */
+            }
+            if (src && src->to_mono) {   /* colour to mono: the background becomes white */
+                uint32_t *t = blit_row.data();
+                for (int k = 0; k < cnt; k++) t[k] = (S[k] & 0xFFFFFF) == src->src_bk ? 0xFFFFFF : 0;
+                S = t;
+            }
+            if (r3 == 0xCC) { memcpy(row, S, (size_t)cnt * 4); continue; }
+            if (!has_pat && !src) {   /* BLACKNESS, WHITENESS, DSTINVERT, ... */
+                for (int k = 0; k < cnt; k++) row[k] = rop3(r3, 0, 0, row[k]);
+                continue;
+            }
+            if (!has_pat && S) {   /* the common source rops, one loop each (on all 32 bits, as Windows) */
+                switch (r3) {
+                case 0x88: for (int k = 0; k < cnt; k++) row[k] = S[k] & row[k]; continue;      /* SRCAND */
+                case 0xEE: for (int k = 0; k < cnt; k++) row[k] = S[k] | row[k]; continue;      /* SRCPAINT */
+                case 0x66: for (int k = 0; k < cnt; k++) row[k] = S[k] ^ row[k]; continue;      /* SRCINVERT */
+                case 0x33: for (int k = 0; k < cnt; k++) row[k] = ~S[k]; continue;              /* NOTSRCCOPY */
+                case 0x44: for (int k = 0; k < cnt; k++) row[k] = S[k] & ~row[k]; continue;     /* SRCERASE */
+                case 0x11: for (int k = 0; k < cnt; k++) row[k] = ~(S[k] | row[k]); continue;   /* NOTSRCERASE */
+                case 0xBB: for (int k = 0; k < cnt; k++) row[k] = ~S[k] | row[k]; continue;     /* MERGEPAINT */
+                }
+            }
+            if (has_pat && pat.solid) {
+                uint32_t P = pat.color;
+                if (r3 == 0xF0) { for (int k = 0; k < cnt; k++) row[k] = P; continue; }
+                if (S) for (int k = 0; k < cnt; k++) row[k] = rop3(r3, P, S[k], row[k]);
+                else for (int k = 0; k < cnt; k++) row[k] = rop3(r3, P, 0, row[k]);
+                continue;
+            }
+            for (int k = 0; k < cnt; k++) {
+                uint32_t P = 0;
+                if (has_pat) { uint32_t c; P = brush_px(&pat, x0 + k, yy, &c) ? c : 0; }
+                row[k] = rop3(r3, P, S ? S[k] : 0, row[k]);
+            }
+        }
+    }
+    pixman_region32_fini(&clip);
+    gdi_end(dc, &area);
+    return TRUE;
+}
+static bool source_of(gdi_dc *dst, gdi_dc *sdc, src_info *si)
+{
+    if (!sdc->surface || sdc->kind == 3 || sdc->kind == 4) return false;
+    si->b = sdc->surface; si->ox = sdc->origin.x; si->oy = sdc->origin.y;
+    bool src_ddb1 = sdc->surface->bpp == 1 && !sdc->surface->dib, dst_ddb1 = dst->surface && dst->surface->bpp == 1 && !dst->surface->dib;
+    si->mono_ddb = src_ddb1 && !dst_ddb1;
+    si->to_mono = dst_ddb1 && !src_ddb1;   /* DDB to DDB copies the bits */
+    si->text = gdi_dc_pixel(dst, dst->s.text, false); si->bk = gdi_dc_pixel(dst, dst->s.bk, false);
+    si->src_bk = bitmap_repr(sdc->surface, gdi_dc_pixel(sdc, sdc->s.bk, false));
+    return true;
+}
+/* StretchDIBits/SetDIBitsToDevice: into a 1 bpp DDB what has the DC's background colour becomes 1 */
+src_info tt_gdi::dib_source(gdi_dc *dc, const gdi_bitmap *view)
+{
+    src_info si = { view, 0, 0, false, 0, 0, 0, false };
+    si.to_mono = dc->surface && dc->surface->bpp == 1 && !dc->surface->dib;
+    si.src_bk = bitmap_repr(view, gdi_dc_pixel(dc, dc->s.bk, false));
+    return si;
+}
+static WINAPI BOOL tt_PatBlt(HDC h, int x, int y, int w, int hh, DWORD rop)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) return FALSE;
+    if (rop_uses_src(rop)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (dc->mf) { tt_mf_patblt(dc, x, y, w, hh, rop); return TRUE; }
+    return blit(dc, x, y, w, hh, nullptr, 0, 0, 0, 0, rop, 0);
+}
+static WINAPI BOOL tt_StretchBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, int sw, int sh, DWORD rop)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(hd);
+    if (!dc) return FALSE;
+    if (dc->mf) { if (rop_uses_src(rop) && !gdi_get_dc(hs)) return FALSE; tt_mf_blt(dc, x, y, w, h, rop_uses_src(rop) ? hs : nullptr, sx, sy, sw, sh, rop); return TRUE; }
+    if (!rop_uses_src(rop)) return blit(dc, x, y, w, h, nullptr, 0, 0, 0, 0, rop, 0);
+    gdi_dc *sdc = gdi_get_dc(hs);
+    src_info si;
+    if (!sdc || !source_of(dc, sdc, &si)) return FALSE;
+    double ax, ay, bx, by;
+    gdi_lp_to_dp(sdc, sx, sy, &ax, &ay); gdi_lp_to_dp(sdc, sx + sw, sy + sh, &bx, &by);
+    return blit(dc, x, y, w, h, &si, ax + si.ox, ay + si.oy, bx - ax, by - ay, rop, dc->s.stretch);
+}
+static WINAPI BOOL tt_BitBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, DWORD rop)
+{
+    if (rop & 0x40000000 /* CAPTUREBLT */) rop &= ~0x40000000u;
+    if (rop & 0x80000000 /* NOMIRRORBITMAP */) rop &= ~0x80000000u;
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(hd);
+    if (!dc) return FALSE;
+    if (dc->mf) { if (rop_uses_src(rop) && !gdi_get_dc(hs)) return FALSE; tt_mf_blt(dc, x, y, w, h, rop_uses_src(rop) ? hs : nullptr, sx, sy, w, h, rop); return TRUE; }
+    if (!rop_uses_src(rop)) return blit(dc, x, y, w, h, nullptr, 0, 0, 0, 0, rop, 0);
+    gdi_dc *sdc = gdi_get_dc(hs);
+    src_info si;
+    if (!sdc || !source_of(dc, sdc, &si)) return FALSE;
+    /* BitBlt does not stretch: the source has the destination's device size */
+    RECT lr = { x, y, x + w, y + h }, d = gdi_rect_to_dev(dc, &lr);
+    double ax, ay; gdi_lp_to_dp(sdc, sx, sy, &ax, &ay);
+    return blit(dc, x, y, w, h, &si, ax + si.ox, ay + si.oy, d.right - d.left, d.bottom - d.top, rop, 1);
+}
+static WINAPI BOOL tt_MaskBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, HGDIOBJ mask, int mx, int my, DWORD rop)
+{
+    if (mx < 0) mx = 0;
+    if (my < 0) my = 0;
+    if (!mask) return tt_BitBlt(hd, x, y, w, h, hs, sx, sy, rop & 0xFFFFFF);
+    gdi_guard g;
+    gdi_dc *dc = gdi_get_dc(hd), *sdc = gdi_get_dc(hs);
+    gdi_bitmap *m = static_cast<gdi_bitmap *>(gdi_get(mask, G_BITMAP));
+    if (!dc || !m || m->bpp != 1) return FALSE;
+    /* foreground rop where the mask is 1, background rop (high byte) where it is 0: two passes through a memory copy
+     * of the visible destination area */
+    DWORD fg = rop & 0xFFFFFF, bg = ((rop >> 8) & 0xFF0000) | (rop & 0xFFFF);
+    RECT lr = blit_rect(x, y, w, h), d = gdi_rect_to_dev(dc, &lr);
+    long long ox = (long long)d.left + dc->origin.x, oy = (long long)d.top + dc->origin.y;
+    long long dwl = (long long)d.right - d.left, dhl = (long long)d.bottom - d.top;
+    if (dwl <= 0 || dhl <= 0 || ox < INT_MIN / 2 || oy < INT_MIN / 2 || ox > INT_MAX / 2 || oy > INT_MAX / 2) return TRUE;
+    pixman_region32_t clip; RECT area;
+    if (!blit_area(dc, (int)ox, (int)oy, (int)std::min<long long>(dwl, INT_MAX / 2), (int)std::min<long long>(dhl, INT_MAX / 2), &clip, &area)) return TRUE;
+    pixman_region32_fini(&clip);
+    int aw = area.right - area.left, ah = area.bottom - area.top;
+    std::vector<uint32_t> before((size_t)aw * ah), bgres((size_t)aw * ah);
+    gdi_view v;
+    if (!gdi_begin(dc, &v, &area)) return TRUE;
+    for (int yy = 0; yy < ah; yy++) memcpy(&before[(size_t)yy * aw], v.px + (long)(area.top + yy) * v.pitch + area.left, (size_t)aw * 4);
+    /* the inner blits' result is MaskBlt's (an invalid source DC with a rop that needs one returned TRUE) */
+    if (!tt_BitBlt(hd, x, y, w, h, hs, sx, sy, bg)) return FALSE;
+    gdi_begin(dc, &v, &area);
+    for (int yy = 0; yy < ah; yy++) {
+        uint32_t *row = v.px + (long)(area.top + yy) * v.pitch + area.left;
+        memcpy(&bgres[(size_t)yy * aw], row, (size_t)aw * 4);
+        memcpy(row, &before[(size_t)yy * aw], (size_t)aw * 4);
+    }
+    gdi_end(dc, &area);
+    if (!tt_BitBlt(hd, x, y, w, h, hs, sx, sy, fg)) return FALSE;
+    gdi_begin(dc, &v, &area);
+    for (int yy = 0; yy < ah; yy++) {   /* the mask from (mx, my) at the destination rectangle's origin */
+        long long my2 = my + (area.top + yy - oy);
+        uint32_t *row = v.px + (long)(area.top + yy) * v.pitch + area.left;
+        for (int xx = 0; xx < aw; xx++) {
+            long long mx2 = mx + (area.left + xx - ox);
+            if (my2 >= m->h || mx2 >= m->w) continue;   /* past the mask: the foreground result */
+            if (!((m->top[(long)my2 * m->pitch + mx2 / 8] >> (7 - mx2 % 8)) & 1)) row[xx] = bgres[(size_t)yy * aw + xx];
+        }
+    }
+    gdi_end(dc, &area);
+    (void)sdc;
+    return TRUE;
+}
+static WINAPI BOOL tt_PlgBlt(HDC hd, const POINT *pts, HDC hs, int sx, int sy, int w, int h, HGDIOBJ mask, int mx, int my)
+{
+    (void)mask; (void)mx; (void)my;
+    if (!pts) return FALSE;
+    /* the axis-aligned case; rotated parallelograms are not supported */
+    if (pts[0].y == pts[1].y && pts[0].x == pts[2].x) return tt_StretchBlt(hd, pts[0].x, pts[0].y, pts[1].x - pts[0].x, pts[2].y - pts[0].y, hs, sx, sy, w, h, 0xCC0020);
+    TT_FIXME("PlgBlt with rotation\n");
+    return FALSE;
+}
+typedef struct { BYTE BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; } BLENDFUNCTION_;
+static WINAPI BOOL tt_GdiAlphaBlend(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, int sw, int sh, BLENDFUNCTION_ bf)
+{
+    gdi_guard g;
+    gdi_dc *dc = gdi_get_dc(hd), *sdc = gdi_get_dc(hs);
+    src_info si;
+    if (!dc || !sdc || !source_of(dc, sdc, &si) || w < 0 || h < 0 || sw < 0 || sh < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    double ax, ay; gdi_lp_to_dp(sdc, sx, sy, &ax, &ay);
+    ax += si.ox; ay += si.oy;
+    if (ax < 0 || ay < 0 || ax + sw > si.b->w || ay + sh > si.b->h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    RECT lr = { x, y, x + w, y + h }, d = gdi_rect_to_dev(dc, &lr);
+    int dw = d.right - d.left, dh = d.bottom - d.top;
+    if (dw <= 0 || dh <= 0) return TRUE;
+    int ox = d.left + dc->origin.x, oy = d.top + dc->origin.y;
+    pixman_region32_t clip; RECT area;
+    if (!blit_area(dc, ox, oy, dw, dh, &clip, &area)) return TRUE;
+    gdi_view v;
+    if (!gdi_begin(dc, &v, &area)) { pixman_region32_fini(&clip); return TRUE; }
+    std::vector<uint32_t> s;
+    int aw = area.right - area.left;
+    fetch_scaled(si, ax, ay, sw, sh, dw, dh, area.left - ox, area.top - oy, area.right - ox, area.bottom - oy, s, true);
+    uint32_t ca = bf.SourceConstantAlpha;
+    bool per_pixel = bf.AlphaFormat & 1;   /* AC_SRC_ALPHA: premultiplied source */
+    if (!per_pixel && si.b->bpp != 32) for (uint32_t &p : s) p |= 0xFF000000;
+    int n; pixman_box32_t *b = pixman_region32_rectangles(&clip, &n);
+    for (int i = 0; i < n; i++) {
+        int x0 = std::max<int>(area.left, b[i].x1), y0 = std::max<int>(area.top, b[i].y1), x1 = std::min<int>(area.right, b[i].x2), y1 = std::min<int>(area.bottom, b[i].y2);
+        for (int yy = y0; yy < y1; yy++) {
+            uint32_t *row = v.px + (long)yy * v.pitch;
+            const uint32_t *sr = s.data() + (size_t)(yy - area.top) * aw - area.left;
+            for (int xx = x0; xx < x1; xx++) {
+                /* out = src * ca + dst * (1 - src_alpha * ca); without AC_SRC_ALPHA the source is opaque */
+                uint32_t S = sr[xx], D = row[xx], o = 0;
+                uint32_t sa8 = per_pixel ? S >> 24 : 255, sa = (sa8 * ca + 127) / 255;
+                for (int c = 0; c < 32; c += 8) {
+                    uint32_t sc = c == 24 ? sa8 : (S >> c) & 0xFF, dv = (D >> c) & 0xFF;
+                    uint32_t r = (sc * ca + 127) / 255 + (dv * (255 - sa) + 127) / 255;
+                    o |= (r > 255 ? 255 : r) << c;
+                }
+                row[xx] = o;
+            }
+        }
+    }
+    pixman_region32_fini(&clip);
+    gdi_end(dc, &area);
+    return TRUE;
+}
+static WINAPI BOOL tt_GdiTransparentBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, int sw, int sh, UINT key)
+{
+    gdi_guard g;
+    gdi_dc *dc = gdi_get_dc(hd), *sdc = gdi_get_dc(hs);
+    src_info si;
+    if (!dc || !sdc || !source_of(dc, sdc, &si) || w <= 0 || h <= 0 || sw <= 0 || sh <= 0) return FALSE;
+    double ax, ay; gdi_lp_to_dp(sdc, sx, sy, &ax, &ay);
+    RECT lr = { x, y, x + w, y + h }, d = gdi_rect_to_dev(dc, &lr);
+    int dw = d.right - d.left, dh = d.bottom - d.top;
+    if (dw <= 0 || dh <= 0) return TRUE;
+    int ox = d.left + dc->origin.x, oy = d.top + dc->origin.y;
+    pixman_region32_t clip; RECT area;
+    if (!blit_area(dc, ox, oy, dw, dh, &clip, &area)) return TRUE;
+    gdi_view v;
+    if (!gdi_begin(dc, &v, &area)) { pixman_region32_fini(&clip); return TRUE; }
+    std::vector<uint32_t> s;
+    int aw = area.right - area.left;
+    fetch_scaled(si, ax + si.ox, ay + si.oy, sw, sh, dw, dh, area.left - ox, area.top - oy, area.right - ox, area.bottom - oy, s, false);
+    uint32_t k = gdi_pixel(key);
+    int n; pixman_box32_t *b = pixman_region32_rectangles(&clip, &n);
+    for (int i = 0; i < n; i++) {
+        int x0 = std::max<int>(area.left, b[i].x1), y0 = std::max<int>(area.top, b[i].y1), x1 = std::min<int>(area.right, b[i].x2), y1 = std::min<int>(area.bottom, b[i].y2);
+        for (int yy = y0; yy < y1; yy++) for (int xx = x0; xx < x1; xx++) {
+            uint32_t S = s[(size_t)(yy - area.top) * aw + (xx - area.left)];
+            if ((S & 0xFFFFFF) != k) v.px[(long)yy * v.pitch + xx] = S;
+        }
+    }
+    pixman_region32_fini(&clip);
+    gdi_end(dc, &area);
+    return TRUE;
+}
+
+/* ---- GradientFill: Windows' interpolation (16-bit colours, truncated), rectangles and triangles in device space */
+typedef struct { LONG x, y; uint16_t Red, Green, Blue, Alpha; } TRIVERTEX_;
+static inline uint32_t grad_lin(const TRIVERTEX_ *v, long long pos, long long len)
+{
+    uint32_t r = (uint32_t)((v[0].Red * (len - pos) + v[1].Red * pos) / len / 256), g = (uint32_t)((v[0].Green * (len - pos) + v[1].Green * pos) / len / 256);
+    uint32_t b = (uint32_t)((v[0].Blue * (len - pos) + v[1].Blue * pos) / len / 256), a = (uint32_t)((v[0].Alpha * (len - pos) + v[1].Alpha * pos) / len / 256);
+    return a << 24 | r << 16 | g << 8 | b;
+}
+/* the x of an edge at row y (integers, right to left for Windows' rounding); long double when the
+ * products would overflow 64 bits (device coordinates near 2^31) */
+static inline long long grad_edge(long long y, long long x1, long long y1, long long x2, long long y2, bool big)
+{
+    if (big) {
+        long double x = x2 > x1 ? x2 + (long double)(y - y2) * (x2 - x1) / (y2 - y1) : x1 + (long double)(y - y1) * (x2 - x1) / (y2 - y1);
+        return (long long)std::max<long double>(-(long double)(1LL << 40), std::min<long double>((long double)(1LL << 40), x < 0 ? -floorl(-x) : floorl(x)));
+    }
+    if (x2 > x1) return x2 + (y - y2) * (x2 - x1) / (y2 - y1);
+    return x1 + (y - y1) * (x2 - x1) / (y2 - y1);
+}
+static inline uint32_t grad_pack(long long r, long long g, long long b, long long a) { return (uint32_t)(a & 0xFF) << 24 | (uint32_t)(r & 0xFF) << 16 | (uint32_t)(g & 0xFF) << 8 | (uint32_t)(b & 0xFF); }
+/* GdiGradientFill (msimg32 GradientFill): Wine's gdi32 tests, which pass on Windows, pin the API:
+ * an invalid DC, no vertices, no meshes (ngrad 0) or an unknown mode fail with
+ * ERROR_INVALID_PARAMETER; a vertex index past the array fails without an error code; enhanced
+ * metafiles record EMR_GRADIENTFILL; old-style metafile DCs are not DCs to it (Wine's get_dc_attr):
+ * FALSE with ERROR_INVALID_PARAMETER. A mesh with an empty box draws nothing and succeeds, a flat
+ * triangle that has a box to cover fails. Colours are 16-bit, interpolated in integers and
+ * truncated, as Windows' DIB engine (bit for bit with Wine's dibdrv). */
+static WINAPI BOOL tt_GdiGradientFill(HDC h, TRIVERTEX_ *vert, ULONG nvert, void *grad, ULONG ngrad, ULONG mode)
+{
+    gdi_guard g;
+    gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!vert || !nvert || !grad || !ngrad || mode > 2 || ngrad > 0x10000000u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    const ULONG *idx = (const ULONG *)grad;
+    ULONG per = mode == 2 ? 3 : 2;
+    for (ULONG i = 0; i < ngrad * per; i++) if (idx[i] >= nvert) return FALSE;
+    if (dc->mf) {
+        if (!tt_mf_gradient(dc, vert, nvert, idx, ngrad, mode)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        return TRUE;
+    }
+    if (!dc->surface || dc->kind == 3 || dc->kind == 4) return TRUE;
+    pixman_region32_t clip; gdi_clip_region(dc, &clip);
+    pixman_box32_t *e = pixman_region32_extents(&clip);
+    RECT area = { e->x1, e->y1, e->x2, e->y2 };
+    gdi_view v;
+    if (area.left >= area.right || !gdi_begin(dc, &v, &area)) { pixman_region32_fini(&clip); return TRUE; }
+    int n; pixman_box32_t *bx = pixman_region32_rectangles(&clip, &n);
+    int ox = dc->origin.x, oy = dc->origin.y;
+    BOOL ret = TRUE;
+    RECT touched = { INT_MAX, INT_MAX, INT_MIN, INT_MIN };
+    auto touch = [&](long long x0, long long y0, long long x1, long long y1) {
+        touched = { std::min<LONG>(touched.left, (LONG)x0), std::min<LONG>(touched.top, (LONG)y0), std::max<LONG>(touched.right, (LONG)x1), std::max<LONG>(touched.bottom, (LONG)y1) };
+    };
+    /* device coordinates, kept within +-2^40 (llround of a huge double is undefined; lround was 32-bit on i386) */
+    auto dev = [&](ULONG i, long long *x, long long *y) {
+        double dx, dy; gdi_lp_to_dp(dc, vert[i].x, vert[i].y, &dx, &dy);
+        const double lim = (double)(1LL << 40);
+        dx = dx > lim ? lim : dx < -lim ? -lim : dx; dy = dy > lim ? lim : dy < -lim ? -lim : dy;
+        *x = llround(dx) + ox; *y = llround(dy) + oy;
+    };
+    std::vector<uint32_t> line;
+    for (ULONG gi = 0; gi < ngrad; gi++) {
+        const ULONG *t = idx + gi * per;
+        TRIVERTEX_ tv[3]; long long X[3], Y[3];
+        if (mode < 2) {
+            ULONG a = t[0], b = t[1];
+            dev(a, &X[0], &Y[0]); dev(b, &X[1], &Y[1]);
+            bool horiz = mode == 0;
+            if (horiz ? X[1] < X[0] : Y[1] < Y[0]) { std::swap(a, b); std::swap(X[0], X[1]); std::swap(Y[0], Y[1]); }   /* the colours follow */
+            tv[0] = vert[a]; tv[1] = vert[b];
+            long long l = horiz ? X[0] : std::min(X[0], X[1]), r = horiz ? X[1] : std::max(X[0], X[1]);
+            long long tp = horiz ? std::min(Y[0], Y[1]) : Y[0], bt = horiz ? std::max(Y[0], Y[1]) : Y[1];
+            for (int i = 0; i < n; i++) {
+                long long x0 = std::max<long long>(l, bx[i].x1), x1 = std::min<long long>(r, bx[i].x2), y0 = std::max<long long>(tp, bx[i].y1), y1 = std::min<long long>(bt, bx[i].y2);
+                if (x0 >= x1 || y0 >= y1) continue;
+                if (horiz) {   /* one row of colours, copied to every row (four divisions per pixel per row before) */
+                    line.resize((size_t)(x1 - x0));
+                    for (long long x = x0; x < x1; x++) line[(size_t)(x - x0)] = grad_lin(tv, x - X[0], X[1] - X[0]);
+                    for (long long y = y0; y < y1; y++) memcpy(v.px + (long)y * v.pitch + x0, line.data(), (size_t)(x1 - x0) * 4);
+                } else
+                    for (long long y = y0; y < y1; y++) { uint32_t c = grad_lin(tv, y - Y[0], Y[1] - Y[0]); uint32_t *row = v.px + (long)y * v.pitch; for (long long x = x0; x < x1; x++) row[x] = c; }
+                touch(x0, y0, x1, y1);
+            }
+            continue;
+        }
+        /* a triangle: vertices sorted by y, spans between the edges, barycentric colours */
+        ULONG o[3] = { t[0], t[1], t[2] };
+        for (int k = 0; k < 3; k++) dev(o[k], &X[k], &Y[k]);
+        for (int a = 0; a < 2; a++) for (int b = 0; b < 2 - a; b++) if (Y[b] > Y[b + 1]) { std::swap(Y[b], Y[b + 1]); std::swap(X[b], X[b + 1]); std::swap(o[b], o[b + 1]); }
+        for (int k = 0; k < 3; k++) tv[k] = vert[o[k]];
+        /* an empty or invisible bounding box draws nothing and succeeds; a flat triangle with an area to cover fails */
+        long long bl = std::min({ X[0], X[1], X[2] }), br = std::max({ X[0], X[1], X[2] });
+        if (bl >= br || Y[0] >= Y[2] || br <= area.left || bl >= area.right || Y[2] <= area.top || Y[0] >= area.bottom) continue;
+        /* 64-bit integers while every product stays below 2^63: sides up to 2^22 give barycentric
+         * terms up to 2^45, times 16-bit colours 2^61. Larger triangles use long double (they
+         * overflowed into garbage colours). */
+        bool big = br - bl > (1 << 22) || Y[2] - Y[0] > (1 << 22);
+        long long det = 0; long double detf = 0;
+        if (!big) det = (Y[2] - Y[1]) * (X[2] - X[0]) - (X[2] - X[1]) * (Y[2] - Y[0]);
+        else detf = (long double)(Y[2] - Y[1]) * (X[2] - X[0]) - (long double)(X[2] - X[1]) * (Y[2] - Y[0]);
+        if (big ? detf == 0 : !det) { ret = FALSE; continue; }
+        for (int i = 0; i < n; i++) {
+            long long y0 = std::max<long long>(Y[0], bx[i].y1), y1 = std::min<long long>(Y[2], bx[i].y2);
+            for (long long y = y0; y < y1; y++) {
+                long long xa = y < Y[1] ? grad_edge(y, X[0], Y[0], X[1], Y[1], big) : grad_edge(y, X[1], Y[1], X[2], Y[2], big);
+                long long xb = grad_edge(y, X[0], Y[0], X[2], Y[2], big);
+                long long x0 = std::max<long long>(bx[i].x1, std::min(xa, xb)), x1 = std::min<long long>(bx[i].x2, std::max(xa, xb));
+                if (x0 >= x1) continue;
+                uint32_t *row = v.px + (long)y * v.pitch;
+                if (!big) {   /* the barycentric terms at x0, then stepped per pixel */
+                    long long l1 = (Y[1] - Y[2]) * (x0 - X[2]) - (X[1] - X[2]) * (y - Y[2]), l2 = (Y[2] - Y[0]) * (x0 - X[2]) - (X[2] - X[0]) * (y - Y[2]);
+                    long long d1 = Y[1] - Y[2], d2 = Y[2] - Y[0];
+                    for (long long x = x0; x < x1; x++, l1 += d1, l2 += d2) {
+                        long long l3 = det - l1 - l2;
+                        row[x] = grad_pack((tv[0].Red * l1 + tv[1].Red * l2 + tv[2].Red * l3) / det / 256, (tv[0].Green * l1 + tv[1].Green * l2 + tv[2].Green * l3) / det / 256,
+                                           (tv[0].Blue * l1 + tv[1].Blue * l2 + tv[2].Blue * l3) / det / 256, (tv[0].Alpha * l1 + tv[1].Alpha * l2 + tv[2].Alpha * l3) / det / 256);
+                    }
+                } else
+                    for (long long x = x0; x < x1; x++) {
+                        long double l1 = (long double)(Y[1] - Y[2]) * (x - X[2]) - (long double)(X[1] - X[2]) * (y - Y[2]);
+                        long double l2 = (long double)(Y[2] - Y[0]) * (x - X[2]) - (long double)(X[2] - X[0]) * (y - Y[2]), l3 = detf - l1 - l2;
+                        auto c = [&](uint16_t c0, uint16_t c1, uint16_t c2) { long double q = (c0 * l1 + c1 * l2 + c2 * l3) / detf / 256; return (long long)std::max<long double>(0, std::min<long double>(255, q)); };
+                        row[x] = grad_pack(c(tv[0].Red, tv[1].Red, tv[2].Red), c(tv[0].Green, tv[1].Green, tv[2].Green), c(tv[0].Blue, tv[1].Blue, tv[2].Blue), c(tv[0].Alpha, tv[1].Alpha, tv[2].Alpha));
+                    }
+                touch(x0, y, x1, y + 1);
+            }
+        }
+    }
+    pixman_region32_fini(&clip);
+    if (touched.left < touched.right) gdi_end(dc, &touched);
+    return ret;
+}
+
+TT_EXPORTS("gdi32", gdi32_core_blit, TT_X(FillRgn), TT_X(PaintRgn), TT_X(InvertRgn), TT_X(FrameRgn), TT_X(PatBlt), TT_X(StretchBlt), TT_X(BitBlt),
+    TT_X(MaskBlt), TT_X(PlgBlt), TT_X(GdiAlphaBlend), TT_X(GdiTransparentBlt), TT_X(GdiGradientFill))
+/* msimg32 forwards to gdi32 */
+TT_EXPORTS("msimg32", msimg32_blit, { "AlphaBlend", (void *)tt_GdiAlphaBlend }, { "TransparentBlt", (void *)tt_GdiTransparentBlt },
+    { "GradientFill", (void *)tt_GdiGradientFill })
+TT_EXPORTS("user32", user32_gdi_blit, TT_X(FillRect), TT_X(FrameRect), TT_X(InvertRect), TT_X(DrawFocusRect))

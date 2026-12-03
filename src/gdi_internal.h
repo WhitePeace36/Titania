@@ -1,0 +1,89 @@
+/* gdi_internal.h: declarations shared by the gdi.cpp group (gdi, gdi_dc, gdi_region, gdi_blit, gdi_misc; see gdi.cpp) */
+#pragma once
+
+#include "gdi.h"
+#include "xwindow.h"
+#include <math.h>
+#include <limits.h>
+#include <sys/mman.h>
+#include <algorithm>
+#include <limits.h>
+
+namespace tt_gdi {
+typedef struct { UINT lopnStyle; POINT lopnWidth; COLORREF lopnColor; } LOGPEN_;
+typedef struct { UINT lbStyle; COLORREF lbColor; ULONG_PTR lbHatch; } LOGBRUSH_;
+typedef struct { DWORD biSize; LONG biWidth, biHeight; WORD biPlanes, biBitCount; DWORD biCompression, biSizeImage; LONG biXPelsPerMeter, biYPelsPerMeter; DWORD biClrUsed, biClrImportant; } BIH;
+struct dib_info {
+    int w = 0, h = 0;              /* h > 0: bottom-up */
+    int bpp = 0; DWORD compression = 0, size_image = 0;
+    int stride = 0;
+    uint32_t pal[256] = {}; int ncolors = 0;
+    uint32_t masks[3] = {}; bool bitfields = false;
+    size_t info_size = 0;          /* header, masks and colour table: where packed bits start */
+    bool core = false;
+};
+typedef struct { float eM11, eM12, eM21, eM22, eDx, eDy; } XFORM_;
+/* mono_ddb: a 1 bpp DDB source (no colour table) into a colour destination: 0 is the destination's
+ * text colour, 1 its background. to_mono: a source of another format into a 1 bpp DDB: what has the
+ * source DC's background colour (src_bk, as the source can hold it) becomes 1, the rest 0. */
+struct src_info { const gdi_bitmap *b; int ox, oy; bool mono_ddb; uint32_t text, bk, src_bk; bool to_mono; };
+static const uint8_t hatches[6][8] = {
+    { 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00 },   /* HS_HORIZONTAL */
+    { 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08 },   /* HS_VERTICAL */
+    { 0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01 },   /* HS_FDIAGONAL */
+    { 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80 },   /* HS_BDIAGONAL */
+    { 0x08, 0x08, 0x08, 0xFF, 0x08, 0x08, 0x08, 0x08 },   /* HS_CROSS */
+    { 0x81, 0x42, 0x24, 0x18, 0x18, 0x24, 0x42, 0x81 },   /* HS_DIAGCROSS */
+};
+/* the brush colour at a surface pixel; false where a hatch background is transparent */
+static inline bool brush_px(const gdi_paint *p, int x, int y, uint32_t *out)
+{
+    if (p->solid) { *out = p->color; return true; }
+    const gdi_brush *b = p->brush;
+    int px = x - p->org_x, py = y - p->org_y;
+    if (b->style == 2) {
+        int hx = ((px % 8) + 8) % 8, hy = ((py % 8) + 8) % 8;
+        if ((hatches[b->hatch][hy] >> (7 - hx)) & 1) { *out = p->fg; return true; }
+        if (p->bg_transparent) return false;
+        *out = p->bg; return true;
+    }
+    int bx = ((px % b->pw) + b->pw) % b->pw, by = ((py % b->ph) + b->ph) % b->ph;
+    uint32_t v = b->pattern[(size_t)by * b->pw + bx];
+    *out = b->mono ? (v ? p->bg : p->fg) : v & 0xFFFFFF;
+    return true;
+}
+
+/* defined in one file of the gdi.cpp group and used by the others */
+void bitmap_from32(gdi_bitmap *b, int x, int y, int w, int h, const uint32_t *in, long ipitch);
+uint32_t bitmap_repr(const gdi_bitmap *b, uint32_t px);
+void bitmap_to32(const gdi_bitmap *b, int x, int y, int w, int h, uint32_t *out, long opitch);
+extern gdi_bitmap *default_bitmap;
+void deselect(gdi_obj *o);
+void destroy(gdi_obj *o);
+void ensure_stock();
+gdi_bitmap *new_bitmap(int w, int h, int bpp);
+void select_ref(HGDIOBJ h);
+extern HGDIOBJ stock[22];
+bool bitmap_size(long long w, long long h, int bpp, int *stride, size_t *size);
+void dc_free(gdi_dc *dc);
+gdi_dc *new_dc(int kind);
+gdi_region *region_copy(const gdi_region *r);
+long rnd(double v);
+HDC screen_dc(int kind, int monitor = 0);
+gdi_region *get_region(HGDIOBJ h);
+bool dib_parse(const BIH *bi, UINT usage, gdi_dc *dc, bool allow_rle, dib_info *d);
+void dib_to_view(const dib_info &d, const void *bits, gdi_bitmap *out);
+uint32_t gdi_new_pal_id();
+BOOL blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, double sx, double sy, double sw, double sh, DWORD rop, int mode);
+WINAPI HGDIOBJ tt_CreateDIBPatternBrushPt(const void *packed, UINT usage);
+WINAPI HGDIOBJ tt_CreateSolidBrush(COLORREF c);
+WINAPI BOOL tt_DeleteObject(HGDIOBJ h);
+WINAPI int tt_FillRect(HDC h, const RECT *r, HGDIOBJ hb);
+WINAPI int tt_FrameRect(HDC h, const RECT *r, HGDIOBJ hb);
+src_info dib_source(gdi_dc *dc, const gdi_bitmap *view);
+WINAPI UINT tt_GetDIBColorTable(HDC h, UINT start, UINT n, uint8_t *out);
+WINAPI UINT tt_SetDIBColorTable(HDC h, UINT start, UINT n, const uint8_t *in);
+WINAPI int tt_SelectClipRgn(HDC h, HGDIOBJ rgn);
+extern std::vector<gdi_obj *> table;
+} // namespace tt_gdi
+using namespace tt_gdi;

@@ -1,0 +1,454 @@
+/* gdi_misc.cpp: palette and brush odds and ends, DIB colour tables, bounds, metafiles, printing, system colours, the exports (split from gdi.cpp) */
+#include "gdi_internal.h"
+
+/* ---- palette and brush odds and ends */
+typedef struct { BYTE peRed, peGreen, peBlue, peFlags; } PALETTEENTRY_;
+/* AnimatePalette: only entries created with PC_RESERVED change */
+static WINAPI BOOL tt_AnimatePalette(HGDIOBJ hp, UINT start, UINT n, const PALETTEENTRY_ *e)
+{
+    gdi_guard g;
+    gdi_palette *p = static_cast<gdi_palette *>(gdi_get(hp, G_PAL));
+    if (!p || (e == nullptr && n) || hp == stock[15]) return FALSE;
+    if (start >= p->entries.size()) return FALSE;
+    n = (UINT)std::min<size_t>(n, p->entries.size() - start);
+    for (UINT i = 0; i < n; i++) {
+        uint32_t &cur = p->entries[start + i];
+        if (!((cur >> 24) & 1 /* PC_RESERVED */)) continue;
+        cur = (cur & 0xFF000000u) | (uint32_t)e[i].peBlue << 16 | (uint32_t)e[i].peGreen << 8 | e[i].peRed;
+    }
+    return TRUE;
+}
+static UINT system_palette_use = 1;   /* SYSPAL_STATIC */
+static WINAPI UINT tt_SetSystemPaletteUse(HDC h, UINT use)
+{
+    gdi_guard g;
+    if (!gdi_get_dc(h) || (use != 1 && use != 2 && use != 3)) return 0;   /* SYSPAL_ERROR */
+    UINT old = system_palette_use; system_palette_use = use;
+    return old;
+}
+static WINAPI HGDIOBJ tt_CreateDIBPatternBrush(HANDLE mem, UINT usage)
+{
+    typedef void *(WINAPI *lock_t)(HANDLE); typedef BOOL (WINAPI *unlock_t)(HANDLE);
+    void *p = mem ? ((lock_t)tt_builtin_lookup("kernel32", "GlobalLock"))(mem) : nullptr;
+    if (!p) return nullptr;
+    HGDIOBJ br = tt_CreateDIBPatternBrushPt(p, usage);
+    ((unlock_t)tt_builtin_lookup("kernel32", "GlobalUnlock"))(mem);
+    return br;
+}
+static WINAPI BOOL tt_FixBrushOrgEx(HDC h, int x, int y, POINT *old) { (void)h; (void)x; (void)y; (void)old; return FALSE; }   /* does nothing since Windows 2000 */
+static WINAPI BOOL tt_UpdateColors(HDC h) { return gdi_get_dc(h) != nullptr; }   /* a true colour display: nothing to remap */
+static WINAPI BOOL tt_GdiIsMetaFileDC(HDC h) { gdi_guard g; gdi_obj *o = gdi_get(h); return o && (o->type == G_METADC || o->type == G_ENHMETADC); }
+static WINAPI BOOL tt_GdiIsPlayMetafileDC(HDC h) { (void)h; return FALSE; }
+/* EnumObjects: the solid pens and the solid and hatched brushes a display offers */
+static WINAPI int tt_EnumObjects(HDC h, int type, int (WINAPI *proc)(void *, LPARAM), LPARAM l)
+{
+    static const COLORREF colors[16] = { 0x000000, 0xFFFFFF, 0x0000FF, 0x00FF00, 0xFF0000, 0x00FFFF, 0xFF00FF, 0xFFFF00,
+                                         0x000080, 0x008000, 0x008080, 0x800000, 0x800080, 0x808000, 0x808080, 0xC0C0C0 };
+    if (!gdi_get_dc(h) || !proc) return 0;
+    int ret = 0;
+    if (type == 1 /* OBJ_PEN */) {
+        for (COLORREF c : colors) { LOGPEN_ lp = { 0, { 1, 0 }, c }; if (!(ret = proc(&lp, l))) break; }
+    } else if (type == 2 /* OBJ_BRUSH */) {
+        for (COLORREF c : colors) { LOGBRUSH_ lb = { 0, c, 0 }; if (!(ret = proc(&lb, l))) return 0; }
+        for (int i = 0; i <= 5; i++) { LOGBRUSH_ lb = { 2, 0, (ULONG_PTR)i }; if (!(ret = proc(&lb, l))) break; }
+    }
+    return ret;
+}
+/* DIB coordinates: bottom-up DIBs count y from the bottom */
+static WINAPI int tt_StretchDIBits(HDC hd, int x, int y, int w, int h, int sx, int sy, int sw, int sh, const void *bits, const BIH *bi, UINT usage, DWORD rop)
+{
+    gdi_guard g;
+    gdi_dc *dc = gdi_get_dc(hd);
+    if (dc && dc->mf && bi) { tt_mf_dib(dc, x, y, w, h, sx, sy, sw, sh, bits, bi, usage, rop); return abs(sh); }
+    dib_info d;
+    if (!dc || !bits || !dib_parse(bi, usage, dc, false, &d)) return 0;
+    gdi_bitmap view; dib_to_view(d, bits, &view);
+    src_info si = dib_source(dc, &view);
+    double top_y = d.h > 0 ? (double)view.h - sy - sh : sy;
+    blit(dc, x, y, w, h, &si, sx, top_y, sw, sh, rop, dc->s.stretch);
+    view.top = nullptr;
+    return sh;
+}
+static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, int sx, int sy, UINT start, UINT lines, const void *bits, const BIH *bi, UINT usage)
+{
+    gdi_guard g;
+    gdi_dc *dc = gdi_get_dc(hd);
+    dib_info d;
+    if (!dc || !bits || !dib_parse(bi, usage, dc, false, &d)) return 0;
+    if (!lines) return 0;
+    /* 'bits' holds scan lines start..start+lines-1 (counted from the bottom for bottom-up DIBs) */
+    bool bottom_up = d.h > 0;
+    if (bottom_up) { if (start >= (UINT)d.h) return 0; lines = std::min<UINT>(lines, (UINT)d.h - start); }
+    if (lines > 0x7FFFFFFF) return 0;
+    dib_info part = d; part.h = bottom_up ? (int)lines : -(int)lines;
+    gdi_bitmap view; dib_to_view(part, bits, &view);
+    src_info si = dib_source(dc, &view);
+    /* the source rectangle inside the partial image */
+    double top_y = bottom_up ? (double)start + lines - sy - (double)h : (double)sy - start;
+    if (w > 0x7FFFFFFF || h > 0x7FFFFFFF) { view.top = nullptr; return (int)lines; }
+    blit(dc, x, y, (int)w, (int)h, &si, sx, top_y, w, h, 0xCC0020, 1);
+    view.top = nullptr;
+    return (int)lines;
+}
+static WINAPI COLORREF tt_GetPixel(HDC h, int x, int y)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || !dc->surface) return 0xFFFFFFFF;
+    double dx, dy; gdi_lp_to_dp(dc, x, y, &dx, &dy);
+    int px = (int)rnd(dx), py = (int)rnd(dy);
+    if (px < dc->vis.left || py < dc->vis.top || px >= dc->vis.right || py >= dc->vis.bottom) return 0xFFFFFFFF;
+    px += dc->origin.x; py += dc->origin.y;
+    if (px < 0 || py < 0 || px >= dc->surface->w || py >= dc->surface->h) return 0xFFFFFFFF;
+    uint32_t v; bitmap_to32(dc->surface, px, py, 1, 1, &v, 1);
+    return gdi_colorref(v);
+}
+static WINAPI COLORREF tt_SetPixel(HDC h, int x, int y, COLORREF c)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) return 0xFFFFFFFF;
+    if (dc->mf) { tt_mf_pixel(dc, x, y, c); return c; }
+    double dx, dy; gdi_lp_to_dp(dc, x, y, &dx, &dy);
+    int px = (int)rnd(dx) + dc->origin.x, py = (int)rnd(dy) + dc->origin.y;
+    RECT ch = { px, py, px + 1, py + 1 };
+    gdi_view v;
+    if (!gdi_begin(dc, &v, &ch)) return 0xFFFFFFFF;
+    pixman_region32_t clip; gdi_clip_region(dc, &clip);
+    gdi_paint p; p.color = gdi_dc_pixel(dc, c, false); p.rop2 = 13;
+    bool in = pixman_region32_contains_point(&clip, px, py, nullptr);
+    gdi_paint_pixel(&v, &clip, &p, px, py);
+    pixman_region32_fini(&clip);
+    if (!in) return 0xFFFFFFFF;
+    gdi_end(dc, &ch);
+    /* the colour the pixel got: the nearest one the bitmap can hold */
+    if (dc->surface->bpp == 32) return gdi_colorref(p.color);
+    uint32_t got; bitmap_to32(dc->surface, px, py, 1, 1, &got, 1);
+    return gdi_colorref(got);
+}
+static WINAPI BOOL tt_SetPixelV(HDC h, int x, int y, COLORREF c) { return tt_SetPixel(h, x, y, c) != 0xFFFFFFFF; }
+static WINAPI BOOL tt_ExtFloodFill(HDC h, int x, int y, COLORREF c, UINT type)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) return FALSE;
+    gdi_view v;
+    if (!gdi_begin(dc, &v)) return FALSE;
+    gdi_paint p;
+    if (!gdi_brush_paint(dc, &p)) { gdi_end(dc, nullptr); return FALSE; }
+    double dx, dy; gdi_lp_to_dp(dc, x, y, &dx, &dy);
+    int sx = (int)rnd(dx) + dc->origin.x, sy = (int)rnd(dy) + dc->origin.y;
+    pixman_region32_t clip; gdi_clip_region(dc, &clip);
+    if (!pixman_region32_contains_point(&clip, sx, sy, nullptr)) { pixman_region32_fini(&clip); gdi_end(dc, nullptr); return FALSE; }
+    uint32_t key = gdi_pixel(c);
+    auto inside = [&](int px, int py) {
+        uint32_t d = v.px[(long)py * v.pitch + px] & 0xFFFFFF;
+        return type == 1 /* FLOODFILLSURFACE */ ? d == key : d != key;
+    };
+    std::vector<uint8_t> seen((size_t)v.w * v.h);
+    std::vector<std::pair<int, int>> stack = { { sx, sy } };
+    while (!stack.empty()) {
+        auto [px, py] = stack.back(); stack.pop_back();
+        if (px < 0 || py < 0 || px >= v.w || py >= v.h || seen[(size_t)py * v.w + px]) continue;
+        if (!pixman_region32_contains_point(&clip, px, py, nullptr) || !inside(px, py)) continue;
+        seen[(size_t)py * v.w + px] = 1;
+        stack.push_back({ px + 1, py }); stack.push_back({ px - 1, py }); stack.push_back({ px, py + 1 }); stack.push_back({ px, py - 1 });
+    }
+    for (int py = 0; py < v.h; py++) for (int px = 0; px < v.w; px++) if (seen[(size_t)py * v.w + px]) gdi_paint_pixel(&v, &clip, &p, px, py);
+    pixman_region32_fini(&clip);
+    gdi_end(dc, nullptr);
+    return TRUE;
+}
+static WINAPI BOOL tt_FloodFill(HDC h, int x, int y, COLORREF c) { return tt_ExtFloodFill(h, x, y, c, 0 /* FLOODFILLBORDER */); }
+
+/* ---- colour tables of the DIB section selected into a memory DC */
+WINAPI UINT tt_gdi::tt_GetDIBColorTable(HDC h, UINT start, UINT n, uint8_t *out)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || dc->kind != 0 || !dc->surface || !dc->surface->dib || dc->surface->bpp > 8 || !out) return 0;
+    UINT c = 0;
+    for (; c < n && start + c < (UINT)dc->surface->ncolors; c++) {
+        uint32_t p = dc->surface->pal[start + c];
+        out[c * 4] = (uint8_t)p; out[c * 4 + 1] = (uint8_t)(p >> 8); out[c * 4 + 2] = (uint8_t)(p >> 16); out[c * 4 + 3] = 0;
+    }
+    return c;
+}
+WINAPI UINT tt_gdi::tt_SetDIBColorTable(HDC h, UINT start, UINT n, const uint8_t *in)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || dc->kind != 0 || !dc->surface || !dc->surface->dib || dc->surface->bpp > 8 || !in) return 0;
+    UINT c = 0, max = 1u << dc->surface->bpp;
+    dc->surface->inv_key.clear(); dc->surface->inv_idx.clear(); dc->surface->pal_id = gdi_new_pal_id();
+    for (; c < n && start + c < max; c++) dc->surface->pal[start + c] = in[c * 4] | (uint32_t)in[c * 4 + 1] << 8 | (uint32_t)in[c * 4 + 2] << 16;
+    if ((int)(start + c) > dc->surface->ncolors) dc->surface->ncolors = (int)(start + c);
+    return c;
+}
+
+/* ------------------------------------------------------------------ bounds, metafiles, printing, misc */
+
+static WINAPI UINT tt_SetBoundsRect(HDC h, const RECT *r, UINT flags)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) return 0;
+    UINT old = dc->track_bounds ? 4 /* DCB_ENABLE */ : 8 /* DCB_DISABLE */;
+    if (flags & 1 /* DCB_RESET */) dc->bounds = {};
+    if (flags & 2 /* DCB_ACCUMULATE */ && r) dc->bounds = *r;
+    if (flags & 4) dc->track_bounds = true;
+    if (flags & 8) dc->track_bounds = false;
+    return old | (dc->bounds.right > dc->bounds.left ? 2 /* DCB_SET */ : 1 /* DCB_RESET */);
+}
+static WINAPI UINT tt_GetBoundsRect(HDC h, RECT *r, UINT flags)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || !r) return 0;
+    *r = dc->bounds;
+    if (flags & 1) dc->bounds = {};
+    return r->right > r->left ? 2 : 1;
+}
+static WINAPI BOOL tt_GdiComment(HDC h, UINT n, const BYTE *data) { (void)n; (void)data; return gdi_get_dc(h) != nullptr; }
+static WINAPI int tt_StartDocW(HDC h, const void *di) { (void)h; (void)di; tt_set_last_error(ERROR_NOT_SUPPORTED); return -1; /* SP_ERROR: no printers */ }
+static WINAPI int tt_StartDocA(HDC h, const void *di) { return tt_StartDocW(h, di); }
+static WINAPI int tt_EndDoc(HDC h) { (void)h; return -1; }
+static WINAPI int tt_StartPage(HDC h) { (void)h; return -1; }
+static WINAPI int tt_EndPage(HDC h) { (void)h; return -1; }
+static WINAPI int tt_AbortDoc(HDC h) { (void)h; return -1; }
+static WINAPI int tt_SetAbortProc(HDC h, void *fn) { (void)h; (void)fn; return -1; }
+static WINAPI BOOL tt_CancelDC(HDC h) { return gdi_get_dc(h) != nullptr; }
+static WINAPI int tt_Escape(HDC h, int esc, int n, const void *in, void *out) { (void)h; (void)esc; (void)n; (void)in; (void)out; return 0; }
+static WINAPI int tt_ExtEscape(HDC h, int esc, int n, const void *in, int on, void *out) { (void)h; (void)esc; (void)n; (void)in; (void)on; (void)out; return 0; }
+static WINAPI BOOL tt_GetICMProfileW(HDC h, DWORD *n, LPWSTR name) { (void)h; (void)n; (void)name; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+static WINAPI BOOL tt_GetICMProfileA(HDC h, DWORD *n, LPSTR name) { (void)h; (void)n; (void)name; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+static WINAPI int tt_SetICMMode(HDC h, int m) { (void)h; return m == 1 ? 1 : 0; }
+static WINAPI BOOL tt_GetDeviceGammaRamp(HDC dc, WORD *r) { (void)dc; if (!r) return FALSE; for (int c = 0; c < 3; c++) for (int i = 0; i < 256; i++) r[c * 256 + i] = (WORD)(i * 257); return TRUE; }
+static WINAPI BOOL tt_SetDeviceGammaRamp(HDC dc, const WORD *r) { (void)dc; (void)r; return TRUE; }
+static WINAPI BOOL tt_GdiIsMetaPrintDC(HDC h) { (void)h; return FALSE; }
+
+static WINAPI BOOL tt_GetColorAdjustment(HDC h, void *ca) { (void)h; if (ca) memset(ca, 0, 24); return TRUE; }
+static WINAPI BOOL tt_SetColorAdjustment(HDC h, const void *ca) { (void)h; (void)ca; return TRUE; }
+
+/* user32 drawing that needs DC internals */
+static WINAPI BOOL tt_DrawEdge(HDC h, RECT *r, UINT edge, UINT flags)
+{
+    if (!r) return FALSE;
+    typedef DWORD (WINAPI *gsc_t)(int);
+    static gsc_t gsc = (gsc_t)tt_builtin_lookup("user32", "GetSysColor");
+    /* COLOR_3DHILIGHT 20, COLOR_3DLIGHT 22, COLOR_3DSHADOW 16, COLOR_3DDKSHADOW 21 */
+    COLORREF outer_tl, outer_br, inner_tl, inner_br;
+    bool raised_out = edge & 1, sunken_out = edge & 2, raised_in = edge & 4, sunken_in = edge & 8;
+    outer_tl = raised_out ? gsc(22) : gsc(16); outer_br = raised_out ? gsc(21) : gsc(20);
+    inner_tl = raised_in ? gsc(20) : gsc(21); inner_br = raised_in ? gsc(16) : gsc(22);
+    RECT rc = *r;
+    auto line = [&](COLORREF c, int l, int t, int rr, int b) { HGDIOBJ br = tt_CreateSolidBrush(c); RECT x = { l, t, rr, b }; tt_FillRect(h, &x, br); tt_DeleteObject(br); };
+    auto ring = [&](bool on, COLORREF tl, COLORREF bri) {
+        if (!on) return;
+        if (flags & 2 /* BF_TOP */) line(tl, rc.left, rc.top, rc.right, rc.top + 1);
+        if (flags & 1 /* BF_LEFT */) line(tl, rc.left, rc.top, rc.left + 1, rc.bottom);
+        if (flags & 8 /* BF_BOTTOM */) line(bri, rc.left, rc.bottom - 1, rc.right, rc.bottom);
+        if (flags & 4 /* BF_RIGHT */) line(bri, rc.right - 1, rc.top, rc.right, rc.bottom);
+        if (flags & 1) rc.left++;
+        if (flags & 2) rc.top++;
+        if (flags & 4) rc.right--;
+        if (flags & 8) rc.bottom--;
+    };
+    ring(raised_out || sunken_out, outer_tl, outer_br);
+    ring(raised_in || sunken_in, inner_tl, inner_br);
+    if (flags & 0x800 /* BF_MIDDLE */) line(gsc(15), rc.left, rc.top, rc.right, rc.bottom);
+    if (flags & 0x2000 /* BF_ADJUST */) *r = rc;
+    return TRUE;
+}
+/* a filled triangle pointing up (0), down (1), left (2) or right (3), `n` rows deep, its tip at the
+ * centre of r shifted by (dx, dy) */
+static void draw_arrow(HDC h, const RECT &r, int dir, int n, COLORREF c, int dx, int dy)
+{
+    HGDIOBJ br = tt_CreateSolidBrush(c);
+    int cx = (r.left + r.right) / 2 + dx, cy = (r.top + r.bottom) / 2 + dy;
+    for (int i = 0; i < n; i++) {
+        RECT x;
+        switch (dir) {
+        case 0: x = { cx - i, cy - n / 2 + i, cx + i + 1, cy - n / 2 + i + 1 }; break;
+        case 1: x = { cx - i, cy + (n - 1) / 2 - i, cx + i + 1, cy + (n - 1) / 2 - i + 1 }; break;
+        case 2: x = { cx - n / 2 + i, cy - i, cx - n / 2 + i + 1, cy + i + 1 }; break;
+        default: x = { cx + (n - 1) / 2 - i, cy - i, cx + (n - 1) / 2 - i + 1, cy + i + 1 }; break;
+        }
+        tt_FillRect(h, &x, br);
+    }
+    tt_DeleteObject(br);
+}
+/* DFC_BUTTON check boxes and radio buttons, drawn as Windows 10's themed glyphs (Titania's controls
+ * all have the Windows 10 look): a 1 px box or circle, the check mark, the mixed-state square or the
+ * radio dot in the frame's colour; DFCS_HOT, DFCS_PUSHED and DFCS_INACTIVE pick the hot, pressed and
+ * disabled colours. The glyph is square, centred in r and scaled with it (13 px at 96 dpi). */
+static void draw_button_glyph(HDC h, const RECT &r, bool radio, int check, UINT state)
+{
+    int w = r.right - r.left, hh = r.bottom - r.top, s = w < hh ? w : hh;
+    if (s < 4) return;
+    int x0 = r.left + (w - s) / 2, y0 = r.top + (hh - s) / 2;
+    bool hot = state & 0x1000 /* DFCS_HOT */, pushed = state & 0x200 /* DFCS_PUSHED */, inactive = state & 0x100 /* DFCS_INACTIVE */;
+    COLORREF frame = inactive ? 0xCCCCCC : pushed ? 0x995400 /* #005499 */ : hot ? 0xD77800 /* #0078D7 */ : 0x333333;
+    COLORREF fill = pushed && !inactive ? 0xF7E4CC /* #CCE4F7 */ : 0xFFFFFF;
+    COLORREF mark = inactive ? 0xCCCCCC : pushed ? 0x995400 : hot ? 0xD77800 : 0x000000;
+    HGDIOBJ fb = tt_CreateSolidBrush(frame), ib = tt_CreateSolidBrush(fill), mb = tt_CreateSolidBrush(mark);
+    auto px = [&](int x, int y, HGDIOBJ b) { RECT p = { x0 + x, y0 + y, x0 + x + 1, y0 + y + 1 }; tt_FillRect(h, &p, b); };
+    if (!radio) {
+        RECT box = { x0, y0, x0 + s, y0 + s }, in = { x0 + 1, y0 + 1, x0 + s - 1, y0 + s - 1 };
+        tt_FillRect(h, &box, fb); tt_FillRect(h, &in, ib);
+        if (check == 2) {   /* mixed: a square inside, 3 px from the frame at 13 px */
+            int m = (s * 3 + 6) / 13;
+            RECT q = { x0 + m, y0 + m, x0 + s - m, y0 + s - m };
+            tt_FillRect(h, &q, mb);
+        } else if (check == 1) {   /* the check mark: down from (3,6) to (5,8), then up to (10,3), 2 px thick at 13 px */
+            double k = s / 13.0, t = s >= 20 ? 2.0 * k : 1.6;
+            double ax = 2.5 * k, ay = 6.0 * k, bx = 5.0 * k, by = 8.5 * k, cx = 10.5 * k, cy = 3.0 * k;
+            for (int y = 1; y < s - 1; y++)
+                for (int x = 1; x < s - 1; x++) {
+                    double fx = x + 0.5, fy = y + 0.5, d = 1e9;
+                    const double seg[2][4] = { { ax, ay, bx, by }, { bx, by, cx, cy } };
+                    for (auto &g : seg) {
+                        double dx = g[2] - g[0], dy = g[3] - g[1], l = dx * dx + dy * dy;
+                        double u = l > 0 ? ((fx - g[0]) * dx + (fy - g[1]) * dy) / l : 0;
+                        if (u < 0) u = 0; else if (u > 1) u = 1;
+                        double ex = g[0] + u * dx - fx, ey = g[1] + u * dy - fy, e = sqrt(ex * ex + ey * ey);
+                        if (e < d) d = e;
+                    }
+                    if (d <= t / 2) px(x, y, mb);
+                }
+        }
+    } else {
+        double c = (s - 1) / 2.0, ro = s / 2.0, ri = ro - 1.0, rd = s * 3.0 / 13.0;   /* frame, inside, dot (6 px wide at 13 px) */
+        for (int y = 0; y < s; y++)
+            for (int x = 0; x < s; x++) {
+                double d = sqrt((x - c) * (x - c) + (y - c) * (y - c));
+                if (d > ro - 0.25) continue;
+                if (check && d < rd) px(x, y, mb);
+                else px(x, y, d >= ri - 0.25 ? fb : ib);
+            }
+    }
+    tt_DeleteObject(fb); tt_DeleteObject(ib); tt_DeleteObject(mb);
+}
+/* DrawFrameControl: buttons with their glyphs. DFC_BUTTON check boxes and radio buttons (above),
+ * DFC_SCROLL arrows, the combo box arrow and the size grip; DFC_MENU glyphs black on white (menus use
+ * them as masks); other types as plain buttons. */
+static WINAPI BOOL tt_DrawFrameControl(HDC h, RECT *r, UINT type, UINT state)
+{
+    if (!r || type < 1 || type > 5) return FALSE;
+    typedef DWORD (WINAPI *gsc_t)(int);
+    static gsc_t gsc = (gsc_t)tt_builtin_lookup("user32", "GetSysColor");
+    RECT rc = *r;
+    int w = rc.right - rc.left, hh = rc.bottom - rc.top, s = w < hh ? w : hh;
+    UINT kind = state & 0xFF;
+    if (type == 2 /* DFC_MENU */) {
+        HGDIOBJ white = tt_CreateSolidBrush(0xFFFFFF);
+        tt_FillRect(h, &rc, white); tt_DeleteObject(white);
+        int n = s / 3 > 1 ? s / 3 : 1;
+        if (kind == 0 /* DFCS_MENUARROW */) draw_arrow(h, rc, 3, n, 0, 0, 0);
+        else if (kind == 4 /* DFCS_MENUARROWRIGHT */) draw_arrow(h, rc, 2, n, 0, 0, 0);
+        else if (kind == 2 /* DFCS_MENUBULLET */) {
+            int d = s / 3 > 2 ? s / 3 : 2, cx = (rc.left + rc.right) / 2, cy = (rc.top + rc.bottom) / 2;
+            HGDIOBJ br = tt_CreateSolidBrush(0);
+            for (int y = -d / 2; y < (d + 1) / 2; y++) {   /* a small disc */
+                int half = (int)sqrt((double)(d * d) / 4.0 - (y + 0.5) * (y + 0.5));
+                RECT x = { cx - half, cy + y, cx + half + (d & 1), cy + y + 1 };
+                tt_FillRect(h, &x, br);
+            }
+            tt_DeleteObject(br);
+        } else if (kind == 1 /* DFCS_MENUCHECK */) {   /* a check mark: a short stroke down, a long one up, 3 px thick */
+            HGDIOBJ br = tt_CreateSolidBrush(0);
+            int u = s / 8 > 1 ? s / 8 : 1, x0 = rc.left + (w - 6 * u) / 2, y0 = rc.top + (hh - 6 * u) / 2;
+            for (int i = 0; i < 6 * u; i++) {   /* down for 2 units, then up for 4 */
+                int y = i < 2 * u ? 2 * u + i : 4 * u - (i - 2 * u);
+                RECT x = { x0 + i, y0 + y - u, x0 + i + 1, y0 + y + u };
+                tt_FillRect(h, &x, br);
+            }
+            tt_DeleteObject(br);
+        }
+        return TRUE;
+    }
+    if (type == 4 /* DFC_BUTTON */ && kind != 0x10 /* DFCS_BUTTONPUSH */) {
+        bool checked = state & 0x400 /* DFCS_CHECKED */;
+        if (kind == 2 /* DFCS_BUTTONRADIOMASK: black where the radio glyph is, on white */) {
+            HGDIOBJ white = tt_CreateSolidBrush(0xFFFFFF), black = tt_CreateSolidBrush(0);
+            tt_FillRect(h, &rc, white);
+            int x0 = rc.left + (w - s) / 2, y0 = rc.top + (hh - s) / 2;
+            double c = (s - 1) / 2.0, ro = s / 2.0;
+            for (int y = 0; y < s; y++)
+                for (int x = 0; x < s; x++)
+                    if (sqrt((x - c) * (x - c) + (y - c) * (y - c)) <= ro - 0.25) { RECT p = { x0 + x, y0 + y, x0 + x + 1, y0 + y + 1 }; tt_FillRect(h, &p, black); }
+            tt_DeleteObject(white); tt_DeleteObject(black);
+            return TRUE;
+        }
+        bool radio = kind == 4 /* DFCS_BUTTONRADIO */ || kind == 1 /* DFCS_BUTTONRADIOIMAGE */;
+        draw_button_glyph(h, rc, radio, !checked ? 0 : kind == 8 /* DFCS_BUTTON3STATE */ ? 2 : 1, state);
+        return TRUE;
+    }
+    bool pushed = state & 0x200 /* DFCS_PUSHED */, flat = state & 0x4000 /* DFCS_FLAT */, inactive = state & 0x100 /* DFCS_INACTIVE */;
+    if (type == 3 /* DFC_SCROLL */ && (kind == 8 || kind == 0x10) /* DFCS_SCROLLSIZEGRIP(RIGHT) */) {
+        HGDIOBJ face = tt_CreateSolidBrush(gsc(15));
+        tt_FillRect(h, &rc, face); tt_DeleteObject(face);
+        for (int k = 0; k < 3; k++) {   /* three diagonal ridges in the corner */
+            for (int i = 0; i < s; i++) {
+                int d = 4 * k + 2, x = rc.right - 1 - i, y = rc.bottom - 1 - (d - i);
+                if (d - i < 0 || d - i >= s) continue;
+                RECT a = { x, y, x + 1, y + 1 }, b2 = { x, y + 1, x + 1, y + 2 };
+                HGDIOBJ hi = tt_CreateSolidBrush(gsc(20)), sh = tt_CreateSolidBrush(gsc(16));
+                tt_FillRect(h, &a, hi); if (b2.bottom <= rc.bottom) tt_FillRect(h, &b2, sh);
+                tt_DeleteObject(hi); tt_DeleteObject(sh);
+            }
+        }
+        return TRUE;
+    }
+    if (pushed && flat) {   /* a pressed scroll bar arrow: flat, a shadow frame */
+        HGDIOBJ face = tt_CreateSolidBrush(gsc(15)), sh = tt_CreateSolidBrush(gsc(16));
+        tt_FillRect(h, &rc, face); tt_FrameRect(h, &rc, sh);
+        tt_DeleteObject(face); tt_DeleteObject(sh);
+    } else tt_DrawEdge(h, &rc, pushed ? 0xA /* EDGE_SUNKEN */ : 0x5 /* EDGE_RAISED */, 0x80F /* BF_RECT | BF_MIDDLE */);
+    if (type == 3 && (kind <= 3 || kind == 5)) {
+        int dir = kind == 5 ? 1 : (int)kind, n = s / 4 > 1 ? s / 4 : 1, off = pushed ? 1 : 0;
+        if (inactive) { draw_arrow(h, rc, dir, n, gsc(20), off + 1, off + 1); draw_arrow(h, rc, dir, n, gsc(16), off, off); }
+        else draw_arrow(h, rc, dir, n, gsc(18) /* COLOR_BTNTEXT */, off, off);
+    }
+    return TRUE;
+}
+/* DefWindowProc's WM_ERASEBKGND: the class background brush */
+extern "C++" bool tt_gdi_erase_background(HWND hwnd, HDC dc)
+{
+    tt_window *w = tt_window_get(hwnd);
+    if (!w || !w->cls || !w->cls->background) return false;
+    RECT r = { 0, 0, w->client.right - w->client.left, w->client.bottom - w->client.top };
+    tt_FillRect(dc, &r, (HGDIOBJ)w->cls->background);
+    return true;
+}
+
+/* ------------------------------------------------------------------ system colours (user32) */
+
+static COLORREF sys_colors[31] = {
+    0xC8C8C8, 0x000000, 0xD1B499, 0xDBCDBF, 0xF0F0F0, 0xFFFFFF, 0x646464, 0x000000, 0x000000, 0x000000, 0xB4B4B4,
+    0xFCF7F4, 0xABABAB, 0xD77800, 0xFFFFFF, 0xF0F0F0, 0xA0A0A0, 0x6D6D6D, 0x000000, 0x000000, 0xFFFFFF, 0x696969,
+    0xE3E3E3, 0x000000, 0xE1FFFF, 0xB5B5B5, 0xCC6600, 0xEAD1B9, 0xF2E4D7, 0xFF9933, 0xF0F0F0,
+};
+static HGDIOBJ sys_brushes[31];
+static WINAPI DWORD tt_GetSysColor(int i) { return i >= 0 && i < 31 ? sys_colors[i] : 0; }
+static WINAPI HGDIOBJ tt_GetSysColorBrush(int i)
+{
+    if (i < 0 || i >= 31) return nullptr;
+    gdi_guard g;
+    if (!sys_brushes[i]) {   /* stock-like: DeleteObject leaves them alone */
+        sys_brushes[i] = tt_CreateSolidBrush(sys_colors[i]);
+        if (gdi_obj *o = gdi_get(sys_brushes[i])) o->stock = true;
+    }
+    return sys_brushes[i];
+}
+static WINAPI BOOL tt_SetSysColors(int n, const INT *idx, const COLORREF *c)
+{
+    gdi_guard g;
+    for (int k = 0; k < n; k++) if (idx[k] >= 0 && idx[k] < 31) {
+        sys_colors[idx[k]] = c[k] & 0xFFFFFF;
+        if (gdi_brush *b = static_cast<gdi_brush *>(gdi_get(sys_brushes[idx[k]], G_BRUSH))) b->color = sys_colors[idx[k]];
+    }
+    return TRUE;
+}
+
+TT_EXPORTS("gdi32", gdi32_core, TT_X(GetDIBColorTable), TT_X(SetDIBColorTable), TT_X(StretchDIBits), TT_X(SetDIBitsToDevice), TT_X(GetPixel),
+    TT_X(SetPixel), TT_X(SetPixelV), TT_X(ExtFloodFill), TT_X(FloodFill), TT_X(SetBoundsRect), TT_X(GetBoundsRect), TT_X(GdiComment), TT_X(StartDocW),
+    TT_X(StartDocA), TT_X(EndDoc), TT_X(StartPage), TT_X(EndPage), TT_X(AbortDoc), TT_X(SetAbortProc), TT_X(CancelDC), TT_X(Escape), TT_X(ExtEscape),
+    TT_X(GetICMProfileW), TT_X(GetICMProfileA), TT_X(SetICMMode), TT_X(GetDeviceGammaRamp), TT_X(SetDeviceGammaRamp), TT_X(GdiIsMetaPrintDC),
+    TT_X(GetColorAdjustment), TT_X(SetColorAdjustment))
+TT_EXPORTS("gdi32", gdi32_more, TT_X(AnimatePalette), TT_X(SetSystemPaletteUse), TT_X(CreateDIBPatternBrush), TT_X(FixBrushOrgEx), TT_X(UpdateColors),
+    TT_X(GdiIsMetaFileDC), TT_X(GdiIsPlayMetafileDC), TT_X(EnumObjects))
+TT_EXPORTS("user32", user32_gdi, TT_X(DrawEdge), TT_X(DrawFrameControl), TT_X(GetSysColor), TT_X(GetSysColorBrush), TT_X(SetSysColors))
