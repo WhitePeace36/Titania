@@ -88,6 +88,7 @@ static void object_destroy(tt_object *o)
     if (o->type == TT_OBJ_THREAD) { extern void tt_thread_object_destroy(tt_object *o); tt_thread_object_destroy(o); }
     if (o->type == TT_OBJ_IOCP) tt_iocp_destroy(o);
     if (o->type == TT_OBJ_TIMER) { extern void tt_timer_destroy(tt_object *o); tt_timer_destroy(o); }
+    if (o->type == TT_OBJ_KEY) free(o->u.key.pend);
     if (o->port) tt_object_release(o->port);
     if (o->sh) tt_shobj_destroy(o);
     free(o->sd);
@@ -264,9 +265,13 @@ DWORD tt_file_access(DWORD a)
 /* the access a duplicate gets. Sections: never more than the source has. Regular files: what
  * was asked for, so a read-only duplicate of a read-write file reports (and is) read-only;
  * Chromium hands its code-cache files to renderers this way and checks NtQueryObject. */
-static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DWORD *want)
+static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DWORD *want, HANDLE own_src = NULL)
 {
     *want = 0;
+    if (o->type == TT_OBJ_KEY) {   /* registry.cpp: the source's rights, or a check against the key's descriptor */
+        extern bool tt_key_dup_access(HANDLE src, DWORD granted, DWORD access, DWORD opts, DWORD *want);
+        return tt_key_dup_access(own_src, granted, access, opts, want);
+    }
     if (o->type == TT_OBJ_FILE && o->u.file.fd >= 0 && !o->u.file.pipe && !o->u.file.sock && !o->u.file.is_dir) {
         if (opts & 2 || (access & 0x02000000)) { *want = granted; return true; }
         *want = tt_file_access(access);
@@ -363,7 +368,7 @@ static WINAPI BOOL tt_DuplicateHandle(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *
         close_src = false;   /* done over there */
     }
     DWORD want;
-    if (!dup_access(o, granted, access, opts, &want)) { tt_object_release(o); return fail(ERROR_ACCESS_DENIED); }
+    if (!dup_access(o, granted, access, opts, &want, spid == me ? src : NULL)) { tt_object_release(o); return fail(ERROR_ACCESS_DENIED); }
 
     if ((!dst && tpid == me) || !tpid) tt_object_release(o);
     else if (tpid == me) {

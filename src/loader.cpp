@@ -799,6 +799,12 @@ static bool has_export_dir(const char *lname)
 extern "C" char __executable_start[], etext[];   /* the Linux binary's code */
 static bool is_code(const void *fn) { return (const char *)fn >= __executable_start && (const char *)fn < etext; }
 #endif
+/* a return address inside Titania's own code (a registry call of Titania's, not the program's) */
+extern "C" char __executable_start[], etext[];
+bool tt_code_is_titania(const void *p)
+{
+    return (const char *)p >= __executable_start && (const char *)p < etext;
+}
 /* the unix-library and path helpers Proton's components look up by name (__wine_unix_call, wine_get_unix_file_name,
  * ...): GetProcAddress resolves them, a directory of Windows' DLLs does not list them */
 static bool wine_internal_name(const char *n) { return !strncmp(n, "wine_", 5) || !strncmp(n, "__wine_", 7) || !strncmp(n, "wglWine", 7); }

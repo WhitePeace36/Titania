@@ -38,6 +38,7 @@ DWORD tt_sec::map_generic(DWORD m, const GENERIC_MAPPING_ *g)
  * the filtered token (as Explorer on Windows would). */
 static bool uac_on(void) { const char *u = getenv("TITANIA_UAC"); return u && *u && strcmp(u, "0"); }
 bool tt_elevated = !uac_on();
+bool tt_sec_limited;   /* see tt_access_limited (titania.h) */
 __thread bool tt_spawn_elevate;
 __thread bool tt_spawn_deelevate;
 
@@ -62,6 +63,7 @@ int tt_manifest_run_level(const char *m, size_t len)
 /* the compatibility layers of the program at win_path: __COMPAT_LAYER and AppCompatFlags\Layers, lower case */
 static std::string compat_layers(const WCHAR *win_path)
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     char cl[256] = "";                                      /* the Windows environment (a child's is its parent's block) */
     typedef DWORD (WINAPI *gev_t)(const char *, char *, DWORD);
     DWORD n = ((gev_t)tt_builtin_lookup("kernel32", "GetEnvironmentVariableA"))("__COMPAT_LAYER", cl, sizeof cl);
@@ -262,6 +264,7 @@ void set_thread_token(tt_thread *t, token *k)   /* takes over the caller's refer
     {
         tt::ScopedLock l(imp_lock);
         old = (token *)t->imp_token;
+        if (k) tt_sec_limited = true;   /* an impersonating thread: its token decides (checks on for good) */
         /* a thread that has ended keeps no token (bug: SetThreadToken parked a reference on it for good) */
         if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) && k) { token *drop = k; k = nullptr; token_unref(drop); }
         __atomic_store_n(&t->imp_token, (void *)k, __ATOMIC_RELEASE);
@@ -767,6 +770,7 @@ static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD l
         tt::ScopedLock l(tk->lock);
         if (rid > token_il(tk.t) && !tcb) { tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */); return FALSE; }
         tk->il = (int)rid;
+        if (rid < 12288) tt_sec_limited = true;   /* (the process's token, or one a thread may use) */
         return TRUE;
     }
     case 1: case 2: case 3: case 7: case 8: case 9: case 10: case 11: case 13: case 14: case 15: case 16: case 18: case 20: case 21: case 22: case 23:

@@ -186,6 +186,22 @@ static NTSTATUS_S nt_access_check(const SD_ *sd, HANDLE token_h, DWORD desired, 
     *status = r.status;
     return 0;
 }
+/* an object Titania checks itself (registry keys): the caller's effective token (the thread's, else the process's)
+ * against sd; 0 with the granted rights (MAXIMUM_ALLOWED: all the descriptor grants), else ERROR_ACCESS_DENIED or
+ * ERROR_PRIVILEGE_NOT_HELD (ACCESS_SYSTEM_SECURITY) */
+DWORD tt_sec::object_access(const SD_ *sd, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted)
+{
+    *granted = 0;
+    TokRef t((HANDLE)(LONG_PTR)-6);
+    if (!t) return ERROR_ACCESS_DENIED;
+    DWORD want = map_generic(desired & ~0x02000000u, map) | (desired & 0x02000000u);
+    ac_out r;
+    access_check(sd, t.t, want, map, NULL, NULL, 0, r);   /* (as nt_access_check: token_priv_enabled locks) */
+    if (r.status == ST_PRIVILEGE_NOT_HELD_) return 1314;
+    if (r.status) return ERROR_ACCESS_DENIED;
+    *granted = r.granted;
+    return 0;
+}
 static DWORD nt_to_win(NTSTATUS_S st)
 {
     switch ((DWORD)st) {
@@ -413,6 +429,23 @@ int tt_token_blob_elevated(const uint8_t *blob, uint32_t size)
     memcpy(&b, blob, sizeof b);
     return b.magic != TOK_BLOB_MAGIC ? -1 : (b.flags & TB_ELEVATED) ? 1 : 0;
 }
+/* the integrity RID a token blob gives its process (0: not a blob) */
+DWORD tt_token_blob_il(const uint8_t *blob, uint32_t size)
+{
+    tok_blob b;
+    if (!blob || size < sizeof b) return 0;
+    memcpy(&b, blob, sizeof b);
+    if (b.magic != TOK_BLOB_MAGIC) return 0;
+    return b.il >= 0 ? (DWORD)b.il : (b.flags & TB_ELEVATED) ? 12288u : 8192u;
+}
+/* the integrity RID of the caller's effective token (the thread's when it impersonates) */
+DWORD tt_caller_il(void)
+{
+    TokRef t((HANDLE)(LONG_PTR)-6);
+    if (!t) return 8192;
+    tt::ScopedLock l(t->lock);
+    return token_il(t.t);
+}
 /* the child: its primary token, or (impersonation) its primary thread's token before the program starts */
 void tt_token_adopt(const uint8_t *blob, uint32_t size, bool impersonation)
 {
@@ -425,6 +458,7 @@ void tt_token_adopt(const uint8_t *blob, uint32_t size, bool impersonation)
          * user's filtered token gave a child whose token said "not elevated" while IsUserAnAdmin, CreateService and
          * its own children went by the creator's elevation) */
         tt_elevated = t->elevated;
+        if (t->nrestrict || t->deny_only || token_il(t) < 12288) tt_sec_limited = true;
         return;
     }
     token *t = token_new(imp_kind(2));
@@ -633,6 +667,7 @@ struct HW_PROFILE_INFOW_ { DWORD dwDockInfo; WCHAR szHwProfileGuid[39]; WCHAR sz
 struct HW_PROFILE_INFOA_ { DWORD dwDockInfo; char szHwProfileGuid[39]; char szHwProfileName[80]; };
 static void hw_profile(HW_PROFILE_INFOW_ *info)
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     typedef LONG (WINAPI *get_t)(HANDLE, const char16_t *, const char16_t *, DWORD, DWORD *, void *, DWORD *);
     get_t get = (get_t)tt_builtin_lookup("advapi32", "RegGetValueW");
     static const char16_t key[] = u"SYSTEM\\CurrentControlSet\\Control\\IDConfigDB\\Hardware Profiles\\0001";

@@ -362,6 +362,7 @@ uint64_t mono_ms() { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); re
 typedef LONG (WINAPI *reg_get_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
 bool auto_update_disabled()
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     DWORD v = 0, n = sizeof v;
     return !api<reg_get_t>("advapi32", "RegGetValueW")((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)u"Software\\Policies\\Microsoft\\SystemCertificates\\AuthRoot",
                                                      (const WCHAR *)u"DisableRootAutoUpdate", 0x10 /* RRF_RT_REG_DWORD */, nullptr, &v, &n) && v;
@@ -389,6 +390,7 @@ void auto_install(const BYTE *der, size_t n, const authroot_entry *a)
 /* RootDirUrl, without a trailing separator */
 std::string root_dir_url()
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     WCHAR dir[1024]; DWORD n = sizeof dir;
     std::string base = "http://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en";
     if (!api<reg_get_t>("advapi32", "RegGetValueW")((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)u"Software\\Microsoft\\SystemCertificates\\AuthRoot\\AutoUpdate",
@@ -550,6 +552,7 @@ int weak_hash(const CERT_CONTEXT *c)   /* 0, 2 (MD2/MD4), 5 (MD5) */
  * authentication / code signing flag when the chain asks for that usage */
 int md5_weak_everywhere(const CHAIN_PARA *para)
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     DWORD v = 0, n = sizeof v;
     if (api<reg_get_t>("advapi32", "RegGetValueW")((HANDLE)(ULONG_PTR)0x80000002,
             (const WCHAR *)u"Software\\Microsoft\\Cryptography\\OID\\EncodingType 0\\CertDllCreateCertificateChainEngine\\Config\\Default",

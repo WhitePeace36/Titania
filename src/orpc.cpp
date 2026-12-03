@@ -1581,6 +1581,7 @@ namespace {
  * installed service, which activation then starts as the SCM, without SERVICE_START) */
 bool local_service(const GUID &clsid, WCHAR *out, DWORD bytes)
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     typedef LONG (WINAPI *rgv_t)(void *, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
     auto get = [](const std::string &k, const char *v, WCHAR *buf, DWORD size) {
         WCHAR key[160], name[32];

@@ -53,6 +53,19 @@ The complete `Reg*` A/W API is exported, including `RegGetValue` type filtering 
 their own (`RegSaveKey`, `RegRestoreKey`, `RegLoadKey`, `RegLoadAppKey`, `RegReplaceKey`, and
 `NtSaveKey`/`NtLoadKey`) use the same text format; a loaded hive is written back to its file
 after each change and at unload.
+**Security** as Windows: a key's descriptor (`RegSetKeySecurity`, `SetSecurityInfo`, `RegCreateKeyEx`'s
+`SECURITY_ATTRIBUTES`) is stored with the key (`@sd` lines in the snapshot, `A` records in the log), shared by the
+prefix's processes; keys without one inherit their ancestors' DACL, else Windows' defaults (HKLM: Administrators and
+SYSTEM full, Users read; the user's hive: the user, SYSTEM and Administrators full, RESTRICTED read; `HKCU\Software\
+AppDataLow` labelled Low, no write up). The program's opens (`Reg*`, `NtOpenKey`/`NtCreateKey`, the subkey forms)
+are access-checked against the caller's effective token and the handle keeps the granted rights, which every call
+needs (query, set, enumerate, notify, delete, security; a new key needs `KEY_CREATE_SUB_KEY` on its parent;
+`RegSaveKey` and the hive loads `SeBackupPrivilege`/`SeRestorePrivilege` for a filtered token). So `TITANIA_UAC=1`
+gives unelevated programs a read-only HKLM (an HKCR class created there fails too), and a Low integrity process
+writes only below `AppDataLow`. Nothing is checked for the full administrator's token while no descriptor is stored
+(one flag), and Titania's own lookups (fonts, COM, time zones: the system's side on Windows) are never checked.
+Key handles cross processes (inheritance, `DuplicateHandle` through the broker) as their path, view and rights;
+a handle opened through HKCR has bit 1 set (`(h & 3) == 2`).
 
 ## Windows Installer (`src/msi_*.cpp`, `src/cab.cpp`, `src/cabinet.cpp`)
 

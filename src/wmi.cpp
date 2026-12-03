@@ -152,6 +152,7 @@ static std::string wmi_date(const std::string &mmddyyyy)   /* BIOS date "MM/DD/Y
 /* Windows NT\CurrentVersion values of the prefix */
 static std::string reg_nt_sz(const char16_t *v)
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     typedef LONG (WINAPI *get_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
     WCHAR b[128]; DWORD n = sizeof b;
     if (((get_t)tt_builtin_lookup("advapi32", "RegGetValueW"))((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)u"Software\\Microsoft\\Windows NT\\CurrentVersion",
@@ -160,6 +161,7 @@ static std::string reg_nt_sz(const char16_t *v)
 }
 static long long reg_nt_dword(const char16_t *v)
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     typedef LONG (WINAPI *get_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
     DWORD d = 0, n = sizeof d;
     if (((get_t)tt_builtin_lookup("advapi32", "RegGetValueW"))((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)u"Software\\Microsoft\\Windows NT\\CurrentVersion",

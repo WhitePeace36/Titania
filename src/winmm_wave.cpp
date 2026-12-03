@@ -1151,6 +1151,7 @@ bool read_file(const WCHAR *name, std::vector<BYTE> &out)
 /* the file the current sound scheme assigns to an alias */
 bool read_alias(const WCHAR *alias, std::vector<BYTE> &out)
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     WCHAR key[256], val[1024], exp[1024];
     const char *pre = "AppEvents\\Schemes\\Apps\\.Default\\";
     size_t k = 0;

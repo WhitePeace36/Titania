@@ -723,7 +723,7 @@ static void test_trees(void)
     CHECK(RegConnectRegistryA(comp, HKEY_LOCAL_MACHINE, &h) == 0 && RegConnectRegistryA(unc, HKEY_USERS, &h) == 0, "RegConnectRegistry by name");
     CHECK(RegConnectRegistryA("\\\\no-such-machine", HKEY_LOCAL_MACHINE, &h) == ERROR_BAD_NETPATH, "RegConnectRegistry remote");
     /* RegOpenUserClassesRoot: HKCU\Software\Classes */
-    CHECK(RegOpenUserClassesRoot(NULL, 0, KEY_READ, &h) == 0, "RegOpenUserClassesRoot");
+    CHECK(RegOpenUserClassesRoot(NULL, 0, KEY_READ | KEY_WRITE, &h) == 0, "RegOpenUserClassesRoot");   /* (its rights: the handle is checked once a descriptor is stored) */
     put_dword(h, NULL, "TitaniaUcr", 3);
     CHECK(get_dword(HKEY_CURRENT_USER, "Software\\Classes", "TitaniaUcr") == 3, "user classes root is HKCU\\Software\\Classes");
     RegDeleteValueA(h, "TitaniaUcr"); RegCloseKey(h);
@@ -1361,11 +1361,303 @@ static int bench(void)
     return 0;
 }
 
+
+/* ---- access checks (Windows' key security): per-handle granted rights, the descriptors stored with the keys,
+ * key handles across processes, HKCR's handle tag, RegNotifyChangeKeyValue on an HKCR half made later, the Low label
+ * of HKCU\Software\AppDataLow, mandatory integrity at OpenProcess, the broker's recorded child level */
+#include <sddl.h>
+#define ACL_KEY "Software\\TitaniaAcl"
+static HANDLE spawn_as(const char *args, HANDLE token, BOOL inherit)
+{
+    char self[MAX_PATH], cmd[MAX_PATH + 128];
+    GetModuleFileNameA(NULL, self, MAX_PATH);
+    snprintf(cmd, sizeof cmd, "\"%s\" %s", self, args);
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
+    WCHAR wself[MAX_PATH], wcmd[MAX_PATH + 128];
+    MultiByteToWideChar(CP_ACP, 0, self, -1, wself, MAX_PATH); MultiByteToWideChar(CP_ACP, 0, cmd, -1, wcmd, MAX_PATH + 128);
+    STARTUPINFOW wsi = { sizeof wsi };
+    BOOL ok2 = token ? CreateProcessAsUserW(token, wself, wcmd, NULL, NULL, inherit, 0, NULL, NULL, &wsi, &pi)
+                     : CreateProcessA(self, cmd, NULL, NULL, inherit, 0, NULL, NULL, &si, &pi);
+    if (!ok2) return NULL;
+    CloseHandle(pi.hThread);
+    return pi.hProcess;
+}
+static DWORD wait_code(HANDLE p)
+{
+    DWORD code = 0xdead;
+    if (!p) return 0xdead;
+    if (WaitForSingleObject(p, 30000) != WAIT_OBJECT_0 || !GetExitCodeProcess(p, &code)) code = 0xdead;
+    CloseHandle(p);
+    return code;
+}
+static HANDLE low_token(void)
+{
+    HANDLE t = NULL, nt = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &t)) return NULL;
+    DuplicateTokenEx(t, TOKEN_ALL_ACCESS, NULL, SecurityAnonymous, TokenPrimary, &nt);
+    CloseHandle(t);
+    PSID low = NULL; ConvertStringSidToSidA("S-1-16-4096", &low);
+    TOKEN_MANDATORY_LABEL tml = { { low, SE_GROUP_INTEGRITY } };
+    if (!nt || !SetTokenInformation(nt, TokenIntegrityLevel, &tml, sizeof tml + GetLengthSid(low))) { if (nt) CloseHandle(nt); nt = NULL; }
+    LocalFree(low);
+    return nt;
+}
+/* a child: bit i set = check i failed */
+static int access_child(int argc, char **argv)
+{
+    int bad = 0, bit = 0;
+#define T(c) do { if (!(c)) { bad |= 1 << bit; printf("access child %s: check %d failed\n", argv[1], bit); } bit++; } while (0)
+    HKEY k = NULL;
+    if (!strcmp(argv[1], "child-acl")) {   /* the descriptor the parent stored is the key's here too */
+        T(RegOpenKeyExA(HKEY_CURRENT_USER, ACL_KEY, 0, KEY_SET_VALUE, &k) == ERROR_ACCESS_DENIED);
+        T(RegOpenKeyExA(HKEY_CURRENT_USER, ACL_KEY, 0, KEY_QUERY_VALUE, &k) == 0); RegCloseKey(k);
+        return bad;
+    }
+    if (!strcmp(argv[1], "child-inherit") && argc > 2) {   /* an inherited key handle: argv[2] its value; KEY_QUERY_VALUE only */
+        HKEY h = (HKEY)(ULONG_PTR)strtoul(argv[2], NULL, 16);
+        DWORD v = 0, n = 4;
+        T(RegQueryValueExA(h, "v", NULL, NULL, (BYTE *)&v, &n) == 0 && v == 42);
+        T(RegSetValueExA(h, "w", 0, REG_DWORD, (BYTE *)&v, 4) == ERROR_ACCESS_DENIED);   /* its granted rights came along */
+        char nm[16]; T(RegEnumKeyA(h, 0, nm, sizeof nm) == ERROR_ACCESS_DENIED);
+        T(RegCloseKey(h) == 0);
+        return bad;
+    }
+    if (!strcmp(argv[1], "child-pull") && argc > 3) {   /* DuplicateHandle out of the parent (pid argv[2], HKCR key argv[3]) */
+        HANDLE par = OpenProcess(PROCESS_DUP_HANDLE, FALSE, strtoul(argv[2], NULL, 10)), h = NULL;
+        T(par != NULL);
+        T(DuplicateHandle(par, (HANDLE)(ULONG_PTR)strtoul(argv[3], NULL, 16), GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS));
+        char b[16] = ""; DWORD n = sizeof b;
+        T(RegQueryValueExA((HKEY)h, "v1", NULL, NULL, (BYTE *)b, &n) == 0 && !strcmp(b, "user"));   /* the user's half */
+        n = sizeof b;
+        T(RegQueryValueExA((HKEY)h, "v2", NULL, NULL, (BYTE *)b, &n) == 0 && !strcmp(b, "machine2"));   /* ... and the machine's */
+        CloseHandle(h); CloseHandle(par);
+        return bad;
+    }
+    if (!strcmp(argv[1], "child-low") && argc > 2) {   /* a Low integrity process (argv[2]: the parent's pid) */
+        DWORD disp, v = 1;
+        T(RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\TitaniaLowTest", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, &disp) == ERROR_ACCESS_DENIED);
+        T(RegOpenKeyExA(HKEY_CURRENT_USER, "Software", 0, KEY_WRITE, &k) == ERROR_ACCESS_DENIED);
+        T(RegOpenKeyExA(HKEY_CURRENT_USER, "Software", 0, KEY_READ, &k) == 0); RegCloseKey(k);
+        T(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Microsoft", 0, KEY_READ, &k) == 0); RegCloseKey(k);
+        T(RegSetKeyValueA(HKEY_CURRENT_USER, "Software\\TitaniaLowTest", "v", REG_DWORD, &v, 4) == ERROR_ACCESS_DENIED);
+        /* below AppDataLow (labelled Low): the user's keys of low integrity processes */
+        T(RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\AppDataLow\\TitaniaLowTest", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, &disp) == 0);
+        T(RegSetValueExA(k, "v", 0, REG_DWORD, (BYTE *)&v, 4) == 0);
+        RegCloseKey(k);
+        /* mandatory integrity at OpenProcess: a Medium/High process only for synchronizing and limited queries */
+        DWORD ppid = strtoul(argv[2], NULL, 10);
+        SetLastError(0xdeadbeef);
+        T(!OpenProcess(PROCESS_VM_READ, FALSE, ppid) && GetLastError() == ERROR_ACCESS_DENIED);
+        SetLastError(0xdeadbeef);
+        T(!OpenProcess(PROCESS_ALL_ACCESS, FALSE, ppid) && GetLastError() == ERROR_ACCESS_DENIED);
+        HANDLE p = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, ppid);
+        T(p != NULL); CloseHandle(p);
+        p = OpenProcess(MAXIMUM_ALLOWED, FALSE, ppid);
+        char b[4]; SIZE_T got = 0;
+        T(p && !ReadProcessMemory(p, (void *)GetModuleHandleA(NULL), b, 2, &got) && GetLastError() == ERROR_ACCESS_DENIED);
+        if (p) CloseHandle(p);
+        SetLastError(0xdeadbeef);
+        T(!OpenProcess(0, FALSE, GetCurrentProcessId()) && GetLastError() == ERROR_ACCESS_DENIED);   /* no rights asked for */
+        return bad;
+    }
+    if (!strcmp(argv[1], "child-vm") && argc > 2) {   /* Low, claiming High (TITANIA_TEST_HB_CLAIM_IL): argv[2] a full handle to the parent */
+        HANDLE par = (HANDLE)(ULONG_PTR)strtoul(argv[2], NULL, 16);
+        SetLastError(0xdeadbeef);
+        void *m = VirtualAllocEx(par, NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        T(!m && GetLastError() == ERROR_ACCESS_DENIED);   /* the parent recorded our level: the claim does not count */
+        return bad;
+    }
+    return -1;
+#undef T
+}
+static void test_access(void)
+{
+    HKEY k = NULL, r = NULL, q = NULL; DWORD disp, v = 42, n; LONG e;
+    RegDeleteTreeA(HKEY_CURRENT_USER, ACL_KEY);
+    CHECK(RegCreateKeyExA(HKEY_CURRENT_USER, ACL_KEY "\\Sub", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, &disp) == 0, "access: create");
+    RegCloseKey(k);
+    CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, ACL_KEY, 0, KEY_ALL_ACCESS, &k) == 0, "access: open");
+    RegSetValueExA(k, "v", 0, REG_DWORD, (BYTE *)&v, 4);
+    /* a DACL that denies setting values to everyone: stored with the key, enforced for every open (also the
+     * administrator's: Windows) */
+    PSECURITY_DESCRIPTOR sd = NULL;
+    CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(D;CI;0x2;;;WD)(A;CI;KA;;;WD)", SDDL_REVISION_1, &sd, NULL), "access: SDDL");
+    CHECK(RegSetKeySecurity(k, DACL_SECURITY_INFORMATION, sd) == 0, "access: RegSetKeySecurity");
+    LocalFree(sd);
+    CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, ACL_KEY, 0, KEY_SET_VALUE, &r) == ERROR_ACCESS_DENIED, "access: denied KEY_SET_VALUE");
+    CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, ACL_KEY, 0, KEY_ALL_ACCESS, &r) == ERROR_ACCESS_DENIED, "access: denied KEY_ALL_ACCESS");
+    CHECK(RegCreateKeyExA(HKEY_CURRENT_USER, ACL_KEY, 0, NULL, 0, KEY_WRITE, NULL, &r, &disp) == ERROR_ACCESS_DENIED, "access: RegCreateKeyEx of an existing key checks too");
+    CHECK(RegSetKeyValueA(HKEY_CURRENT_USER, ACL_KEY, "w", REG_DWORD, &v, 4) == ERROR_ACCESS_DENIED, "access: RegSetKeyValue");
+    CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, ACL_KEY, 0, KEY_READ, &r) == 0, "access: KEY_READ");
+    n = 4; CHECK(RegQueryValueExA(r, "v", NULL, NULL, (BYTE *)&v, &n) == 0 && v == 42, "access: query on KEY_READ");
+    CHECK(RegSetValueExA(r, "w", 0, REG_DWORD, (BYTE *)&v, 4) == ERROR_ACCESS_DENIED, "access: set on KEY_READ");
+    CHECK(RegDeleteValueA(r, "v") == ERROR_ACCESS_DENIED, "access: delete value on KEY_READ");
+    CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, ACL_KEY, 0, KEY_QUERY_VALUE, &q) == 0, "access: KEY_QUERY_VALUE");
+    char nm[16];
+    CHECK(RegEnumKeyA(q, 0, nm, sizeof nm) == ERROR_ACCESS_DENIED, "access: enumerate without KEY_ENUMERATE_SUB_KEYS");
+    CHECK(RegEnumKeyA(r, 0, nm, sizeof nm) == 0 && !strcmp(nm, "Sub"), "access: enumerate with KEY_READ");
+    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    CHECK(RegNotifyChangeKeyValue(q, FALSE, REG_NOTIFY_CHANGE_LAST_SET, ev, TRUE) == ERROR_ACCESS_DENIED, "access: notify without KEY_NOTIFY");
+    BYTE sdb[512]; DWORD sl = sizeof sdb;
+    CHECK(RegGetKeySecurity(q, DACL_SECURITY_INFORMATION, sdb, &sl) == ERROR_ACCESS_DENIED, "access: RegGetKeySecurity without READ_CONTROL");
+    sl = sizeof sdb;
+    CHECK(RegGetKeySecurity(r, DACL_SECURITY_INFORMATION, sdb, &sl) == 0, "access: RegGetKeySecurity with KEY_READ");
+    CHECK(RegSetKeySecurity(r, DACL_SECURITY_INFORMATION, sdb) == ERROR_ACCESS_DENIED, "access: RegSetKeySecurity without WRITE_DAC");
+    /* the subkey inherits the DACL (CI): setting its values is denied as well */
+    CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, ACL_KEY "\\Sub", 0, KEY_SET_VALUE, &k) == ERROR_ACCESS_DENIED, "access: inherited deny");
+    RegCloseKey(k);
+    /* a handle with the maximum the descriptor allows */
+    HKEY mx = NULL;
+    CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, ACL_KEY, 0, MAXIMUM_ALLOWED, &mx) == 0, "access: MAXIMUM_ALLOWED");
+    CHECK(RegSetValueExA(mx, "w", 0, REG_DWORD, (BYTE *)&v, 4) == ERROR_ACCESS_DENIED && RegEnumKeyA(mx, 0, nm, sizeof nm) == 0, "access: MAXIMUM_ALLOWED's rights");
+    RegCloseKey(mx);
+    /* DuplicateHandle: the same rights, fewer, or a check against the descriptor for more */
+    HANDLE d = NULL;
+    CHECK(DuplicateHandle(GetCurrentProcess(), q, GetCurrentProcess(), &d, KEY_SET_VALUE, FALSE, 0) == FALSE && GetLastError() == ERROR_ACCESS_DENIED, "access: dup with a denied right");
+    CHECK(DuplicateHandle(GetCurrentProcess(), r, GetCurrentProcess(), &d, KEY_QUERY_VALUE, FALSE, 0), "access: dup with fewer rights");
+    CHECK(RegEnumKeyA((HKEY)d, 0, nm, sizeof nm) == ERROR_ACCESS_DENIED, "access: the duplicate has only KEY_QUERY_VALUE");
+    CloseHandle(d);
+    /* the descriptor is the key's in another process too */
+    CHECK(wait_code(spawn_as("child-acl x", NULL, FALSE)) == 0, "access: descriptor in another process");
+    /* an inheritable key handle reaches a child with its rights (bug: keys never crossed processes) */
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HKEY ih = NULL;
+    CHECK(RegCreateKeyExA(HKEY_CURRENT_USER, ACL_KEY, 0, NULL, 0, KEY_QUERY_VALUE, &sa, &ih, &disp) == 0 && disp == REG_OPENED_EXISTING_KEY, "access: inheritable handle");
+    char arg[64]; snprintf(arg, sizeof arg, "child-inherit %lx", (unsigned long)(ULONG_PTR)ih);
+    DWORD code = wait_code(spawn_as(arg, NULL, TRUE));
+    CHECK(code == 0, "access: inherited key handle %#lx", code);
+    RegCloseKey(ih);
+    CloseHandle(ev);
+    RegCloseKey(q); RegCloseKey(r);
+    /* clean up: a DACL that allows everything, then the tree */
+    CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(A;CI;KA;;;WD)", SDDL_REVISION_1, &sd, NULL), "access: SDDL 2");
+    CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, ACL_KEY, 0, WRITE_DAC, &k) == 0 && RegSetKeySecurity(k, DACL_SECURITY_INFORMATION, sd) == 0, "access: reset DACL");
+    LocalFree(sd); RegCloseKey(k);
+    CHECK(RegDeleteTreeA(HKEY_CURRENT_USER, ACL_KEY) == 0, "access: delete tree");
+
+    /* HKCR: a handle opened through it has bit 1 set (Windows; Wine's test_classesroot_mask), one of HKCU's does not */
+    hkcr_clean();
+    put_sz(HKEY_CURRENT_USER, UCLS, "v1", "user");
+    HKEY cr = NULL, sub = NULL, plain = NULL;
+    CHECK(RegOpenKeyExA(HKEY_CLASSES_ROOT, "TitaniaCls", 0, KEY_READ | KEY_CREATE_SUB_KEY, &cr) == 0 && ((ULONG_PTR)cr & 3) == 2, "hkcr tag: %p", (void *)cr);
+    CHECK(RegCreateKeyExA(cr, "Sub", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &sub, &disp) == 0 && ((ULONG_PTR)sub & 3) == 2, "hkcr tag: subkey %p", (void *)sub);
+    CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, UCLS, 0, KEY_READ, &plain) == 0 && ((ULONG_PTR)plain & 3) == 0, "hkcr tag: not on HKCU's");
+    CHECK(RegCloseKey(sub) == 0 && RegCloseKey(plain) == 0, "hkcr tag: close");
+    /* a notification on an HKCR key watches a machine half made after the call (bug: only the halves there then) */
+    ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    CHECK(RegNotifyChangeKeyValue(cr, FALSE, REG_NOTIFY_CHANGE_LAST_SET, ev, TRUE) == 0, "hkcr notify");
+    put_sz(HKEY_LOCAL_MACHINE, UCLS, "v2", "machine2");
+    CHECK(WaitForSingleObject(ev, 5000) == WAIT_OBJECT_0, "hkcr notify: the later machine half's change");
+    CloseHandle(ev);
+    /* the HKCR handle pulled into another process keeps both halves */
+    snprintf(arg, sizeof arg, "child-pull %lu %lx", GetCurrentProcessId(), (unsigned long)(ULONG_PTR)cr);
+    code = wait_code(spawn_as(arg, NULL, FALSE));
+    CHECK(code == 0, "hkcr handle in another process %#lx", code);
+    RegCloseKey(cr);
+    hkcr_clean();
+
+    /* a Low integrity child: only HKCU\Software\AppDataLow is writable; OpenProcess under mandatory integrity */
+    RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\AppDataLow\\TitaniaLowTest");
+    HANDLE lt = low_token();
+    CHECK(lt != NULL, "low token");
+    snprintf(arg, sizeof arg, "child-low %lu", GetCurrentProcessId());
+    code = wait_code(spawn_as(arg, lt, FALSE));
+    CHECK(code == 0, "low child %#lx", code);
+    CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\TitaniaLowTest", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND, "low child made no key outside AppDataLow");
+    CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\AppDataLow\\TitaniaLowTest", 0, KEY_READ, &k) == 0, "low child's key below AppDataLow");
+    RegCloseKey(k);
+    /* AppDataLow's label: Low, no write up, inherited by containers */
+    sl = sizeof sdb;
+    CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\AppDataLow", 0, KEY_READ, &k) == 0 && RegGetKeySecurity(k, LABEL_SECURITY_INFORMATION, sdb, &sl) == 0, "AppDataLow label");
+    {
+        BOOL pres = FALSE, def; PACL sacl = NULL; ACE_HEADER *ace = NULL;
+        CHECK(GetSecurityDescriptorSacl(sdb, &pres, &sacl, &def) && pres && sacl && sacl->AceCount == 1 && GetAce(sacl, 0, (void **)&ace) &&
+              ace->AceType == SYSTEM_MANDATORY_LABEL_ACE_TYPE && *GetSidSubAuthority(&((SYSTEM_MANDATORY_LABEL_ACE *)ace)->SidStart, 0) == SECURITY_MANDATORY_LOW_RID, "AppDataLow: Low label");
+    }
+    RegCloseKey(k);
+    RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\AppDataLow\\TitaniaLowTest");
+    /* a Low child claiming High in its broker request is held to the level we started it with */
+    HANDLE self = NULL;
+    CHECK(DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &self, 0, TRUE, DUPLICATE_SAME_ACCESS), "dup self");
+    SetEnvironmentVariableA("TITANIA_TEST_HOOKS", "1");
+    SetEnvironmentVariableA("TITANIA_TEST_HB_CLAIM_IL", "16384");
+    snprintf(arg, sizeof arg, "child-vm %lx", (unsigned long)(ULONG_PTR)self);
+    code = wait_code(spawn_as(arg, lt, TRUE));
+    SetEnvironmentVariableA("TITANIA_TEST_HB_CLAIM_IL", NULL);
+    SetEnvironmentVariableA("TITANIA_TEST_HOOKS", NULL);
+    CHECK(code == 0, "low child's claimed level %#lx", code);
+    CloseHandle(self);
+    if (lt) CloseHandle(lt);
+    (void)e;
+}
+
+/* TITANIA_UAC=1: the filtered token. HKLM is Users-readable, Administrators-writable: unelevated writes fail as on
+ * Windows; HKCU is the user's; HKCR places a new class in HKLM, so that fails too */
+static int uac_tests(void)
+{
+    HKEY k = NULL; DWORD disp, v = 1, n;
+    RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\TitaniaUac");
+    CHECK(RegCreateKeyExA(HKEY_LOCAL_MACHINE, "Software\\TitaniaUac", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, &disp) == ERROR_ACCESS_DENIED, "uac: HKLM create");
+    CHECK(RegCreateKeyExA(HKEY_LOCAL_MACHINE, "Software\\Microsoft", 0, NULL, 0, KEY_WRITE, NULL, &k, &disp) == ERROR_ACCESS_DENIED, "uac: HKLM existing KEY_WRITE");
+    CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Microsoft", 0, KEY_ALL_ACCESS, &k) == ERROR_ACCESS_DENIED, "uac: HKLM KEY_ALL_ACCESS");
+    CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Microsoft", 0, KEY_READ, &k) == 0, "uac: HKLM KEY_READ");
+    CHECK(RegSetValueExA(k, "TitaniaUac", 0, REG_DWORD, (BYTE *)&v, 4) == ERROR_ACCESS_DENIED, "uac: set on a read handle");
+    RegCloseKey(k);
+    CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Microsoft", 0, MAXIMUM_ALLOWED, &k) == 0, "uac: HKLM MAXIMUM_ALLOWED");
+    CHECK(RegSetValueExA(k, "TitaniaUac", 0, REG_DWORD, (BYTE *)&v, 4) == ERROR_ACCESS_DENIED, "uac: MAXIMUM_ALLOWED is read only");
+    n = sizeof v; CHECK(RegQueryValueExA(k, "nope", NULL, NULL, (BYTE *)&v, &n) == ERROR_FILE_NOT_FOUND, "uac: query on MAXIMUM_ALLOWED");
+    RegCloseKey(k);
+    CHECK(RegSetValueExA(HKEY_LOCAL_MACHINE, "TitaniaUac", 0, REG_DWORD, (BYTE *)&v, 4) == ERROR_ACCESS_DENIED, "uac: set on HKLM itself");
+    CHECK(RegSetKeyValueA(HKEY_LOCAL_MACHINE, "Software\\Microsoft", "TitaniaUac", REG_DWORD, &v, 4) == ERROR_ACCESS_DENIED, "uac: RegSetKeyValue HKLM");
+    CHECK(RegDeleteKeyA(HKEY_LOCAL_MACHINE, "Software\\Classes\\.titaniauacnone") == ERROR_FILE_NOT_FOUND, "uac: delete of a missing key");
+    CHECK(RegCreateKeyExA(HKEY_CLASSES_ROOT, "TitaniaUacClass", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, &disp) == ERROR_ACCESS_DENIED, "uac: a new class through HKCR goes to HKLM");
+    /* the user's own keys */
+    CHECK(RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\TitaniaUac\\Sub", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, &disp) == 0, "uac: HKCU create");
+    CHECK(RegSetValueExA(k, "v", 0, REG_DWORD, (BYTE *)&v, 4) == 0, "uac: HKCU set");
+    RegCloseKey(k);
+    CHECK(RegSaveKeyA(HKEY_CURRENT_USER, "titania-uac.hiv", NULL) == ERROR_PRIVILEGE_NOT_HELD, "uac: RegSaveKey needs SeBackupPrivilege");
+    /* the Nt hive calls need the privileges too, whoever implements them (review 168 H2: NtSaveKey wrote HKCU to a file
+     * and NtRestoreKey replaced HKLM\Software\Microsoft through a KEY_READ handle) */
+    {
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        LONG (WINAPI *pNtSaveKey)(HANDLE, HANDLE) = (void *)GetProcAddress(nt, "NtSaveKey");
+        LONG (WINAPI *pNtRestoreKey)(HANDLE, HANDLE, ULONG) = (void *)GetProcAddress(nt, "NtRestoreKey");
+        HANDLE f = CreateFileA("titania-uac-nt.hiv", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+        HKEY u = NULL, m = NULL;
+        CHECK(f != INVALID_HANDLE_VALUE && RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\TitaniaUac", 0, KEY_ALL_ACCESS, &u) == 0, "uac: hive file, HKCU key");
+        LONG st = pNtSaveKey(u, f);
+        CHECK(st == (LONG)0xC0000061, "uac: NtSaveKey needs SeBackupPrivilege (%#lx)", st);
+        CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Microsoft", 0, KEY_READ, &m) == 0, "uac: HKLM KEY_READ");
+        st = pNtRestoreKey(m, f, 0);
+        CHECK(st == (LONG)0xC0000061, "uac: NtRestoreKey needs SeRestorePrivilege (%#lx)", st);
+        RegCloseKey(m); RegCloseKey(u); CloseHandle(f);
+    }
+    /* Titania's own wrappers act for the program: its calls, checked (review 168 H1: SHSetValue wrote HKLM) */
+    {
+        HMODULE sh = LoadLibraryA("shlwapi.dll");
+        DWORD (WINAPI *pSHSetValueW)(HKEY, LPCWSTR, LPCWSTR, DWORD, LPCVOID, DWORD) = (void *)GetProcAddress(sh, "SHSetValueW");
+        LONG (WINAPI *pSHRegSetUSValueW)(LPCWSTR, LPCWSTR, DWORD, LPCVOID, DWORD, DWORD) = (void *)GetProcAddress(sh, "SHRegSetUSValueW");
+        CHECK(pSHSetValueW && pSHRegSetUSValueW, "uac: shlwapi");
+        LONG e = pSHSetValueW(HKEY_LOCAL_MACHINE, L"Software\\TitaniaUacSh", L"x", REG_DWORD, &v, 4);
+        CHECK(e == ERROR_ACCESS_DENIED, "uac: SHSetValueW HKLM (%ld)", e);
+        e = pSHRegSetUSValueW(L"Software\\TitaniaUacSh", L"x", REG_DWORD, &v, 4, 0x8 /* SHREGSET_FORCE_HKLM */);
+        CHECK(e != ERROR_SUCCESS, "uac: SHRegSetUSValueW HKLM (%ld)", e);
+        CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\TitaniaUacSh", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND, "uac: no HKLM key made");
+        CHECK(pSHSetValueW(HKEY_CURRENT_USER, L"Software\\TitaniaUac\\Sh", L"x", REG_DWORD, &v, 4) == 0, "uac: SHSetValueW HKCU");
+    }
+    CHECK(RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\TitaniaUac") == 0, "uac: HKCU delete");
+    /* OpenProcess(0): no rights asked for, ERROR_ACCESS_DENIED */
+    SetLastError(0xdeadbeef);
+    CHECK(!OpenProcess(0, FALSE, GetCurrentProcessId()) && GetLastError() == ERROR_ACCESS_DENIED, "uac: OpenProcess(0)");
+    printf("%s\n", ok ? "REGISTRY UAC OK" : "REGISTRY UAC FAIL");
+    return !ok;
+}
 int main(int argc, char **argv) {
     HKEY k; DWORD disp, type, len; LONG r;
     if (argc > 1 && !strncmp(argv[1], "share", 5)) return share_tests(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "bench")) return bench();
-    if (argc > 2 && !strncmp(argv[1], "child-", 6)) return child_mode(argc, argv);
+    if (argc > 2 && !strncmp(argv[1], "child-", 6)) { int a = access_child(argc, argv); if (a >= 0) return a; return child_mode(argc, argv); }
+    if (argc > 1 && !strcmp(argv[1], "uac")) return uac_tests();
     if (argc > 1 && !strcmp(argv[1], "verify")) {   /* second process: values written by the first must persist */
         r = RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaTest", 0, KEY_READ, &k);
         CHECK(r == 0, "reopen persisted key: %ld", r);
@@ -1435,7 +1727,7 @@ int main(int argc, char **argv) {
         PSID owner = NULL, group = NULL; BOOL def, present = FALSE; PACL dacl = (PACL)1;
         CHECK(GetSecurityDescriptorOwner(sdb, &owner, &def) && owner && IsWellKnownSid(owner, WinBuiltinAdministratorsSid), "key owner");
         CHECK(GetSecurityDescriptorGroup(sdb, &group, &def) && group && IsWellKnownSid(group, WinLocalSystemSid), "key group");
-        CHECK(GetSecurityDescriptorDacl(sdb, &present, &dacl, &def) && present && dacl && dacl->AceCount == 3, "key DACL: SYSTEM, Administrators, Users");
+        CHECK(GetSecurityDescriptorDacl(sdb, &present, &dacl, &def) && present && dacl && dacl->AceCount == 4, "key DACL: the user, SYSTEM, Administrators, RESTRICTED (HKCU)");
         sl = sizeof sdb;
         r = RegGetKeySecurity(k, OWNER_SECURITY_INFORMATION, sdb, &sl);
         CHECK(r == 0 && GetSecurityDescriptorGroup(sdb, &group, &def) && !group && GetSecurityDescriptorOwner(sdb, &owner, &def) && owner, "owner only");
@@ -1445,6 +1737,19 @@ int main(int argc, char **argv) {
         CHECK(RegGetKeySecurity((HKEY)(ULONG_PTR)0x1234, OWNER_SECURITY_INFORMATION, sdb, &sl) == ERROR_INVALID_HANDLE, "RegGetKeySecurity bad key");
         CHECK(RegSetKeySecurity((HKEY)(ULONG_PTR)0x1234, DACL_SECURITY_INFORMATION, sdb) == ERROR_INVALID_HANDLE, "RegSetKeySecurity bad key");
         CHECK(RegSetKeySecurity(k, 0, sdb) == ERROR_INVALID_PARAMETER, "RegSetKeySecurity no information");
+    }
+    /* NtRestoreKey needs a handle that may write (review 168 H2); the descriptor just stored makes handles tracked */
+    {
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        LONG (WINAPI *pNtSaveKey)(HANDLE, HANDLE) = (void *)GetProcAddress(nt, "NtSaveKey");
+        LONG (WINAPI *pNtRestoreKey)(HANDLE, HANDLE, ULONG) = (void *)GetProcAddress(nt, "NtRestoreKey");
+        HANDLE f = CreateFileA("titania-nt.hiv", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+        HKEY ro = NULL;
+        CHECK(pNtSaveKey(k, f) == 0, "NtSaveKey");
+        CHECK(RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaTest", 0, KEY_READ, &ro) == 0, "open KEY_READ");
+        r = pNtRestoreKey(ro, f, 0);
+        CHECK(r == (LONG)0xC0000022, "NtRestoreKey through KEY_READ: %#lx", r);
+        RegCloseKey(ro); CloseHandle(f);
     }
     int seen = 0; WCHAR name[64]; DWORD nl;
     for (DWORD i = 0; nl = 64, RegEnumValueW(k, i, name, &nl, NULL, NULL, NULL, NULL) == 0; i++) seen++;
@@ -1477,6 +1782,7 @@ int main(int argc, char **argv) {
     test_hkcr();
     test_hkcr_halves();
     test_lookup_race();
+    test_access();
     printf("%s\n", ok ? "REGISTRY OK" : "REGISTRY FAIL");
     return !ok;
 }

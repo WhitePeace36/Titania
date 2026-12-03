@@ -85,6 +85,7 @@ DWORD steam_pid(void)
 
 void set_if(HANDLE k, const char *name, DWORD type, const void *data, DWORD size)
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     tt::U16 n(name);
     BYTE cur[1024]; DWORD ct = 0, cs = sizeof cur;
     if (!api<query_t>("RegQueryValueExW")(k, n, NULL, &ct, cur, &cs) && ct == type && cs == size && !memcmp(cur, data, size)) return;
@@ -97,6 +98,7 @@ void set_sz(HANDLE k, const char *name, const char *v)
 }
 HANDLE open_key(const char *path)
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     HANDLE k = NULL;
     tt::U16 p(path);
     return api<create_t>("RegCreateKeyExW")(HKCU_, p, 0, NULL, 0, 0xF003F /* KEY_ALL_ACCESS */, NULL, &k, NULL) ? NULL : k;

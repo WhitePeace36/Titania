@@ -54,6 +54,7 @@ const char16_t *const SVC = u"SYSTEM\\CurrentControlSet\\Services\\EventLog";
 HANDLE HKLM_() { return (HANDLE)(intptr_t)(int32_t)0x80000002; }
 std::vector<std::u16string> registry_logs()
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     std::vector<std::u16string> out;
     auto open = lookup<RegOpenKeyExW_t>("advapi32", "RegOpenKeyExW");
     auto en = lookup<RegEnumKeyExW_t>("advapi32", "RegEnumKeyExW");
@@ -67,6 +68,7 @@ std::vector<std::u16string> registry_logs()
 }
 bool log_has_source(const std::u16string &log, const std::u16string &src)
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     auto open = lookup<RegOpenKeyExW_t>("advapi32", "RegOpenKeyExW");
     auto close = lookup<RegCloseKey_t>("advapi32", "RegCloseKey");
     std::u16string path = std::u16string(SVC) + u"\\" + log + u"\\" + src;
@@ -102,6 +104,7 @@ bool local_server(const char16_t *s)
  * (offsets in the file are DWORDs) */
 void log_limits(const std::string &log, DWORD *max, DWORD *retention)
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     *max = 20u << 20; *retention = 0;
     typedef LONG (WINAPI *qv_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, void *, DWORD *);
     auto open = lookup<RegOpenKeyExW_t>("advapi32", "RegOpenKeyExW");

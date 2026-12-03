@@ -453,6 +453,7 @@ Entry *find(HANDLE h)   /* mm_lock held */
 /* the task's registry key (Windows reads the same one); false: no such task */
 bool read_task(const WCHAR *name, Task *t)
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     if (!*name) return false;
     for (const WCHAR *p = name; *p; p++) if (*p == '\\') return false;   /* a name, never a path below Tasks */
     std::u16string path = u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile\\Tasks\\";

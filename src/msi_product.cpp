@@ -30,8 +30,19 @@ typedef LONG (WINAPI *open_t)(HKEY_, const WCHAR *, DWORD, DWORD, HKEY_ *);
 typedef LONG (WINAPI *close_t)(HKEY_);
 static LONG close_key(HKEY_ h) { return api<close_t>("advapi32", "RegCloseKey")(h); }
 
+__thread int machine_writes;
+/* tt_reg_system (titania.h) for a per-machine package's action only (msi.h) */
+struct SysWrite {
+    bool on = machine_writes != 0;
+    SysWrite() { if (on) tt_reg_sys++; }
+    ~SysWrite() { if (on) tt_reg_sys--; }
+    SysWrite(const SysWrite &) = delete;
+    SysWrite &operator=(const SysWrite &) = delete;
+};
+
 bool reg_set(HKEY_ root, const ustr &key, const ustr &name, DWORD type, const void *data, DWORD size, DWORD view)
 {
+    SysWrite sys_;
     HKEY_ h = nullptr;
     if (api<create_t>("advapi32", "RegCreateKeyExW")(root, wc(key), 0, nullptr, 0, 0xF003F | view, nullptr, &h, nullptr)) return false;
     LONG e = 0;
@@ -69,6 +80,7 @@ bool reg_key_exists(HKEY_ root, const ustr &key, DWORD view)
 /* the key in that view: its contents through a handle of the view, then the key (RegDeleteTree has no view) */
 void reg_delete_tree(HKEY_ root, const ustr &key, DWORD view)
 {
+    SysWrite sys_;
     HKEY_ h = nullptr;
     if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0xF003F | view, &h)) return;
     api<LONG (WINAPI *)(HKEY_, const WCHAR *)>("advapi32", "RegDeleteTreeW")(h, nullptr);
@@ -77,6 +89,7 @@ void reg_delete_tree(HKEY_ root, const ustr &key, DWORD view)
 }
 void reg_delete_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view)
 {
+    SysWrite sys_;
     HKEY_ h = nullptr;
     if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0xF003F | view, &h)) return;
     api<LONG (WINAPI *)(HKEY_, const WCHAR *)>("advapi32", "RegDeleteValueW")(h, name.empty() ? nullptr : wc(name));

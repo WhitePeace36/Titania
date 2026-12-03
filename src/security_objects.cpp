@@ -356,17 +356,31 @@ static DWORD file_path(const char *path, char **u, int *is_dir = nullptr)
     if (is_dir) *is_dir = S_ISDIR(st.st_mode);
     return 0;
 }
-/* ---- registry keys (registry.cpp keeps each key's stored descriptor; not written to the hive) */
-bool tt_key_sd_chain(HANDLE k, std::vector<std::vector<BYTE>> *sds, std::vector<char> *dyn);   /* registry.cpp: the key's, then its ancestors' */
+/* ---- registry keys (registry.cpp keeps each key's stored descriptor in the hive) */
+/* the stored descriptors of a key and its ancestors (the key's first, up to its hive's root), whether each inherits
+ * live, and its kind: 0 HKLM, 1 the user's hive, 2 HKCU\Software\AppDataLow, 3 below it; false: not an open key */
+bool tt_key_sd_chain(HANDLE k, std::vector<std::vector<BYTE>> *sds, std::vector<char> *dyn, int *kind);   /* registry.cpp */
 bool tt_key_sd_put(HANDLE k, const std::vector<BYTE> &sd, bool dyn);
-/* a key's descriptor: stored parts over the defaults of tt_key_security; the DACL inherits from
- * the nearest ancestor with a stored DACL (keys are containers), else it is the default */
-std::vector<BYTE> tt_key_sd(HANDLE k, DWORD what, DWORD *err)
+DWORD tt_key_need(HANDLE k, DWORD rights);   /* registry.cpp: the handle grants them (0) or ERROR_ACCESS_DENIED */
+/* the rights Get/SetSecurityInfo of `what` need on the object (Windows: READ_CONTROL; WRITE_OWNER, WRITE_DAC,
+ * ACCESS_SYSTEM_SECURITY; a label is written with WRITE_OWNER) */
+DWORD tt_sec_info_rights(DWORD what, bool set)
+{
+    DWORD r = 0;
+    if (!set) return (what & 0x17 ? 0x20000 : 0) | (what & 8 ? 0x01000000 : 0);
+    if (what & 0x13) r |= 0x80000;
+    if (what & 4) r |= 0x40000;
+    if (what & 8) r |= 0x01000000;
+    return r;
+}
+/* a key's descriptor from its chain: stored parts over the defaults of tt_key_security; the DACL inherits from the
+ * nearest ancestor with a stored DACL (keys are containers), else it is the default. The mandatory label: its own,
+ * else an ancestor's container-inheritable one, else Low below HKCU\Software\AppDataLow (S:(ML;OICI;NW;;;LW), as
+ * Windows labels it), else none (Medium) */
+static std::vector<BYTE> key_sd_of(const std::vector<std::vector<BYTE>> &chain, const std::vector<char> &dyn, int kind, DWORD what, DWORD *err)
 {
     *err = 0;
-    std::vector<std::vector<BYTE>> chain; std::vector<char> dyn;
-    if (!tt_key_sd_chain(k, &chain, &dyn)) { *err = ERROR_INVALID_HANDLE; return {}; }
-    std::vector<BYTE> def = tt_key_security(7);
+    std::vector<BYTE> def = tt_key_security(7, kind != 0);
     sd_view v; view_sd((const SD_ *)def.data(), def.size(), v);
     sd_view own = {};
     bool have_own = !chain.empty() && !chain[0].empty() && view_sd((const SD_ *)chain[0].data(), chain[0].size(), own);
@@ -374,6 +388,33 @@ std::vector<BYTE> tt_key_sd(HANDLE k, DWORD what, DWORD *err)
         if (own.part[0]) v.part[0] = own.part[0];
         if (own.part[1]) v.part[1] = own.part[1];
         if (own.ctrl & 0x10) { v.part[2] = own.part[2]; v.ctrl |= own.ctrl & part_ctrl[2]; }
+    }
+    std::vector<BYTE> lab;
+    if ((what & 0x10) && !(what & 8) && !(have_own && (own.ctrl & 0x10) && own.part[2])) {
+        const BYTE *ace = nullptr;
+        for (size_t i = 1; i < chain.size() && !ace; i++) {
+            sd_view s = {};
+            if (chain[i].empty() || !view_sd((const SD_ *)chain[i].data(), chain[i].size(), s) || !(s.ctrl & 0x10) || !s.part[2]) continue;
+            const ACL_ *sacl = (const ACL_ *)s.part[2];
+            const BYTE *p = (const BYTE *)(sacl + 1);
+            for (WORD j = 0; j < sacl->AceCount; j++, p += *(const WORD *)(p + 2))
+                if (p[0] == 0x11 && (p[1] & 2 /* CONTAINER_INHERIT_ACE */)) { ace = p; break; }
+        }
+        sid_buf low = make_sid(16, { 4096 });
+        BYTE mine[8 + 12];
+        if (!ace && kind >= 2) {
+            mine[0] = 0x11; mine[1] = 3; *(WORD *)(mine + 2) = (WORD)sizeof mine; *(DWORD *)(mine + 4) = 1 /* NO_WRITE_UP */;
+            memcpy(mine + 8, low.b, 12);
+            ace = mine;
+        }
+        if (ace) {
+            WORD l = *(const WORD *)(ace + 2);
+            lab.assign(8, 0);
+            lab.insert(lab.end(), ace, ace + l);
+            lab[8 + 1] = (BYTE)((ace[1] & 3) | (kind == 2 && ace == mine ? 0 : 0x10 /* INHERITED_ACE */));
+            lab[0] = 2; *(WORD *)&lab[2] = (WORD)lab.size(); *(WORD *)&lab[4] = 1;
+            v.part[2] = lab.data(); v.ctrl |= 0x10;
+        }
     }
     eff_dacl d;
     int top = -1;
@@ -393,21 +434,46 @@ std::vector<BYTE> tt_key_sd(HANDLE k, DWORD what, DWORD *err)
     }
     return finish_sd(v, what, nullptr);
 }
+std::vector<BYTE> tt_key_sd(HANDLE k, DWORD what, DWORD *err)
+{
+    *err = 0;
+    std::vector<std::vector<BYTE>> chain; std::vector<char> dyn; int kind = 0;
+    if (!tt_key_sd_chain(k, &chain, &dyn, &kind)) { *err = ERROR_INVALID_HANDLE; return {}; }
+    if (DWORD e = tt_key_need(k, tt_sec_info_rights(what, false))) { *err = e; return {}; }
+    return key_sd_of(chain, dyn, kind, what, err);
+}
+/* the access check of a key (registry.cpp, its chain as tt_key_sd_chain): 0 with the granted rights, or the error */
+DWORD tt_key_access(const std::vector<std::vector<BYTE>> &chain, const std::vector<char> &dyn, int kind, DWORD desired, DWORD *granted)
+{
+    DWORD e;
+    std::vector<BYTE> sd = key_sd_of(chain, dyn, kind, 0x17, &e);
+    if (e) return e;
+    return object_access((const SD_ *)sd.data(), desired, &key_mapping, granted);
+}
 /* merges the parts in `what` into what the key has stored; autoinh as store_sd */
 DWORD tt_key_store(HANDLE k, DWORD what, const void *sdp, bool autoinh)
 {
     const SD_ *sd = (const SD_ *)sdp;
     sd_view in;
-    what &= 0xF;
-    if (DWORD e = check_set_sd(sd, what, in)) return e;
-    std::vector<std::vector<BYTE>> chain; std::vector<char> dyn;
-    if (!tt_key_sd_chain(k, &chain, &dyn)) return ERROR_INVALID_HANDLE;
+    what &= 0x1F;
+    if (DWORD e = check_set_sd(sd, what & 0xF, in)) return e;
+    std::vector<std::vector<BYTE>> chain; std::vector<char> dyn; int kind = 0;
+    if (!tt_key_sd_chain(k, &chain, &dyn, &kind)) return ERROR_INVALID_HANDLE;
     if (!what) return 0;
-    set_parts sp; prepare_parts(in, what, &key_mapping, autoinh, sp);
+    if (DWORD e = tt_key_need(k, tt_sec_info_rights(what, true))) return e;
+    set_parts sp; prepare_parts(in, what & 0xF, &key_mapping, autoinh, sp);
     sd_view v = {};
     bool d = !dyn.empty() && dyn[0];
     if (!chain[0].empty()) view_sd((const SD_ *)chain[0].data(), chain[0].size(), v), v.ctrl = ((const SD_ *)chain[0].data())->Control;
     for (int i = 0; i < 4; i++) if (what & info_bit(i)) { v.part[i] = sp.v.part[i]; v.ctrl = (WORD)((v.ctrl & ~part_ctrl[i]) | (sp.v.ctrl & part_ctrl[i])); }
+    /* LABEL_SECURITY_INFORMATION alone: the label ACEs (as store_sd) */
+    std::vector<BYTE> lab;
+    if ((what & 0x10) && !(what & 8)) {
+        acl_overflow = false;
+        lab = merge_labels((v.ctrl & 0x10) ? (const ACL_ *)v.part[2] : NULL, (in.ctrl & 0x10) ? (const ACL_ *)in.part[2] : NULL);
+        if (acl_overflow) return 1336 /* ERROR_INVALID_ACL */;
+        v.part[2] = lab.data(); v.ctrl |= 0x10;
+    }
     if (what & 4) d = sp.dyn;
     tt_key_sd_put(k, build_sd(v, 0xF), d);
     return 0;
@@ -420,7 +486,7 @@ void tt_key_created(HANDLE k, const void *sa)
     tt_key_sd_put(k, build_sd(sp.v, 0xF), sp.dyn);
 }
 /* "MACHINE\Software", "CURRENT_USER\...", "CLASSES_ROOT\...", "USERS\..." (GetNamedSecurityInfo's key names) */
-static HANDLE open_named_key(const char *n, DWORD *err)
+static HANDLE open_named_key(const char *n, DWORD access, DWORD *err)
 {
     static const struct { const char *p; uintptr_t k; } roots[] = { { "CLASSES_ROOT", 0x80000000 }, { "CURRENT_USER", 0x80000001 }, { "MACHINE", 0x80000002 },
                                                                      { "USERS", 0x80000003 }, { "CURRENT_CONFIG", 0x80000005 } };
@@ -433,7 +499,7 @@ static HANDLE open_named_key(const char *n, DWORD *err)
         if (strncasecmp(n, r.p, l) || (n[l] && n[l] != '\\')) continue;
         HANDLE h = NULL;
         tt::U16 sub(n[l] ? n + l + 1 : "");
-        LONG e = op ? op((HANDLE)(LONG_PTR)(LONG)r.k, sub, 0, 0x20019 /* KEY_READ */, &h) : ERROR_INVALID_FUNCTION;
+        LONG e = op ? op((HANDLE)(LONG_PTR)(LONG)r.k, sub, 0, access ? access : 0x20000 /* READ_CONTROL */, &h) : ERROR_INVALID_FUNCTION;
         if (e) { *err = (DWORD)e; return NULL; }
         return h;
     }
@@ -496,7 +562,7 @@ static DWORD named_security(const char *n, int type, DWORD what, void **o, void 
     std::vector<BYTE> k;
     if (is_registry_type(type)) {
         DWORD e = 0;
-        HANDLE key = open_named_key(n, &e);
+        HANDLE key = open_named_key(n, tt_sec_info_rights(what, false), &e);
         if (!key) return e;
         k = tt_key_sd(key, what & 0x1F, &e);
         typedef LONG (WINAPI *close_t)(HANDLE);
@@ -514,8 +580,8 @@ static DWORD named_security(const char *n, int type, DWORD what, void **o, void 
     return return_sd(k, what, o, g, d, s, sd);
 }
 static WINAPI DWORD tt_GetNamedSecurityInfoW(const WCHAR *n, int type, DWORD what, void **o, void **g, void **d, void **s, void **sd)
-{ char *a = n ? tt_w2u(n, -1) : nullptr; DWORD r = named_security(a, type, what, o, g, d, s, sd); free(a); return r; }
-static WINAPI DWORD tt_GetNamedSecurityInfoA(const char *n, int type, DWORD what, void **o, void **g, void **d, void **s, void **sd) { return named_security(tt::AU(n), type, what, o, g, d, s, sd); }
+{ TT_REG_CALL; char *a = n ? tt_w2u(n, -1) : nullptr; DWORD r = named_security(a, type, what, o, g, d, s, sd); free(a); return r; }
+static WINAPI DWORD tt_GetNamedSecurityInfoA(const char *n, int type, DWORD what, void **o, void **g, void **d, void **s, void **sd) { TT_REG_CALL; return named_security(tt::AU(n), type, what, o, g, d, s, sd); }
 /* the parts given separately, as an absolute descriptor; the PROTECTED/UNPROTECTED flags of the
  * SECURITY_INFORMATION set the P control bit */
 static SD_ sd_from_parts(DWORD what, void *o, void *g, void *d, void *s)
@@ -554,7 +620,7 @@ static DWORD set_named_security(const char *n, int type, DWORD what, void *o, vo
     SD_ sd = sd_from_parts(what, o, g, d, s);
     if (is_registry_type(type)) {
         DWORD e = 0;
-        HANDLE key = open_named_key(n, &e);
+        HANDLE key = open_named_key(n, tt_sec_info_rights(what, true), &e);
         if (!key) return e;
         e = tt_key_store(key, what, &sd, true);
         typedef LONG (WINAPI *close_t)(HANDLE);
@@ -569,8 +635,8 @@ static DWORD set_named_security(const char *n, int type, DWORD what, void *o, vo
     return e;
 }
 static WINAPI DWORD tt_SetNamedSecurityInfoW(WCHAR *n, int type, DWORD what, void *o, void *g, void *d, void *s)
-{ char *a = n ? tt_w2u(n, -1) : nullptr; DWORD r = set_named_security(a, type, what, o, g, d, s); free(a); return r; }
-static WINAPI DWORD tt_SetNamedSecurityInfoA(char *n, int type, DWORD what, void *o, void *g, void *d, void *s) { return set_named_security(tt::AU(n), type, what, o, g, d, s); }
+{ TT_REG_CALL; char *a = n ? tt_w2u(n, -1) : nullptr; DWORD r = set_named_security(a, type, what, o, g, d, s); free(a); return r; }
+static WINAPI DWORD tt_SetNamedSecurityInfoA(char *n, int type, DWORD what, void *o, void *g, void *d, void *s) { TT_REG_CALL; return set_named_security(tt::AU(n), type, what, o, g, d, s); }
 /* SetFileSecurity/SetKernelObjectSecurity: BOOL with the error in GetLastError */
 static BOOL set_file_security(const char *f, DWORD what, const SD_ *sd)
 {

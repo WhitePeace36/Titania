@@ -66,6 +66,14 @@ using u16 = std::u16string;
 #define HKEY_PERFORMANCE_DATA ((HANDLE)(ULONG_PTR)0x80000004)
 #define HKEY_CURRENT_CONFIG ((HANDLE)(ULONG_PTR)0x80000005)
 
+bool tt_privilege_enabled(DWORD luid);   /* security.cpp */
+__thread int tt_reg_depth;
+__thread int tt_reg_sys;
+__thread bool tt_reg_app;
+bool tt_reg_checks;
+/* security_objects.cpp: a key's access check from its descriptor chain (tt_key_sd_chain) */
+DWORD tt_key_access(const std::vector<std::vector<BYTE>> &chain, const std::vector<char> &dyn, int kind, DWORD desired, DWORD *granted);
+
 namespace {
 
 u16 lower(const u16 &s)
@@ -89,7 +97,7 @@ struct Key {
     uint64_t write_time = 0;
     bool deleted = false;
     bool vol = false;                    /* REG_OPTION_VOLATILE: never written to the hive file */
-    std::vector<uint8_t> sd;             /* the security descriptor set on it (security.cpp), this process only; empty: the defaults */
+    std::vector<uint8_t> sd;             /* the security descriptor set on it (security_objects.cpp), in the hive; empty: the defaults */
     bool sd_dyn = false;                 /* its DACL's inherited part follows the parent (TT_SD_DYNAMIC) */
     int hive = 0;                        /* 0 = HKLM, 1 = HKU (contains HKCU) */
 };
@@ -133,8 +141,9 @@ void touch(Key *k) { k->write_time = now_ft(); }
  * snapshot (tmp + rename) and a new, empty log, both carrying the next epoch, so a log that a crash
  * left behind next to a newer snapshot is ignored. Volatile keys live only in the log, which records
  * the boot it belongs to: after a reboot they are gone. ---- */
-enum OpKind { OP_CREATE, OP_SET, OP_DELVAL, OP_DELKEY, OP_CLEAR, OP_RENAME };
-struct Op { OpKind kind; bool vol = false; u16 path; Value val; uint64_t time = 0; };   /* OP_RENAME: val.name is the new name */
+enum OpKind { OP_CREATE, OP_SET, OP_DELVAL, OP_DELKEY, OP_CLEAR, OP_RENAME, OP_SD };
+/* OP_RENAME: val.name is the new name; OP_SD: val.data the key's security descriptor (empty: none), val.type its sd_dyn */
+struct Op { OpKind kind; bool vol = false; u16 path; Value val; uint64_t time = 0; };
 const off_t COMPACT_AT = 1 << 20;   /* a log this large is folded into the snapshot */
 
 /* the path of k below its hive's root (HKLM, or HKCU = HKU\.Default); false: not in a stored hive */
@@ -172,10 +181,12 @@ void record(OpKind kind, Key *k, const Value *v = nullptr)
 
 /* ---- change notifications (RegNotifyChangeKeyValue); reg.lock held ---- */
 enum : DWORD { NOTIFY_NAME = 1, NOTIFY_ATTRIBUTES = 2, NOTIFY_LAST_SET = 4, NOTIFY_SECURITY = 8 };
-struct Watch { Key *key, *key2; bool subtree; DWORD filter; tt_object *event; };   /* key2: an HKCR key's HKLM half */
+/* key2: an HKCR key's other half (cr); one created after the call is looked for again when keys were made (key_births) */
+struct Watch { Key *key, *key2; bool subtree; DWORD filter; tt_object *event; bool cr; uint32_t gen; };
 std::vector<Watch> watches;
 /* bumped by every change of a key's subkeys: an HKCR handle with a missing half looks for it again then */
 uint32_t key_births;
+Key *counterpart(Key *k, int hive);
 void fire(size_t i)
 {
     tt_object *ev = watches[i].event;
@@ -187,7 +198,11 @@ void notify(Key *k, DWORD what)
 {
     if (what & NOTIFY_NAME) key_births++;
     for (size_t i = 0; i < watches.size();) {
-        const Watch &w = watches[i];
+        Watch &w = watches[i];
+        if (w.cr && (!w.key2 || w.key2->deleted) && w.gen != key_births && !w.key->deleted) {
+            w.gen = key_births;
+            w.key2 = counterpart(w.key, w.key->hive ? 0 : 1);
+        }
         bool hit = false;
         if (w.filter & what) {
             if (w.key == k || w.key2 == k) hit = true;
@@ -343,32 +358,59 @@ bool parse_value(const char *p, Value &v)
     return false;
 }
 
+/* a key's descriptor in a hive file or log: "<dyn> <hex>" ("0 -": none) */
+std::string sd_text(const std::vector<uint8_t> &sd, bool dyn)
+{
+    std::string r = dyn ? "1 " : "0 ";
+    if (sd.empty()) return r + "-";
+    static const char hx[] = "0123456789abcdef";
+    for (uint8_t b : sd) { r += hx[b >> 4]; r += hx[b & 15]; }
+    return r;
+}
+bool parse_sd(const char *p, std::vector<uint8_t> &sd, bool *dyn)
+{
+    if ((p[0] != '0' && p[0] != '1') || p[1] != ' ') return false;
+    *dyn = p[0] == '1';
+    p += 2;
+    sd.clear();
+    if (*p == '-') return true;
+    auto nib = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; };
+    for (; p[0] && p[1]; p += 2) {
+        int a = nib(p[0]), b = nib(p[1]);
+        if (a < 0 || b < 0) return false;
+        sd.push_back((uint8_t)(a << 4 | b));
+    }
+    return !*p && sd.size() >= 20 && sd[0] == 1;
+}
+
 void write_key(FILE *f, Key *k, const u16 &path, bool keep_vol = false)
 {
     if (k->vol && !keep_vol) return;   /* volatile keys (and their subkeys, which must be volatile too) */
-    if (!k->values.empty() || k->children.empty()) {
+    if (!k->values.empty() || k->children.empty() || !k->sd.empty()) {
         fprintf(f, "\n[%s] %llu\n", escape(path).c_str(), (unsigned long long)k->write_time);
+        if (!k->sd.empty()) fprintf(f, "@sd %s\n", sd_text(k->sd, k->sd_dyn).c_str());
         for (auto &v : k->values) fprintf(f, "\"%s\"=%s\n", escape(v.second.name).c_str(), value_text(v.second).c_str());
     }
     for (auto &c : k->children) write_key(f, c.second, path.empty() ? c.second->name : path + u"\\" + c.second->name, keep_vol);
 }
 
 /* one log record per line: C vol time "path" | S time "path" "name"=value | V time "path" "name" |
- * D time "path" | X time "path" | R time "path" "new name" */
+ * D time "path" | X time "path" | R time "path" "new name" | A time "path" <dyn> <descriptor hex> */
 std::string op_text(const Op &op)
 {
-    static const char kinds[] = "CSVDXR";
+    static const char kinds[] = "CSVDXRA";
     char head[48];
     if (op.kind == OP_CREATE) snprintf(head, sizeof head, "C %d %llu \"", op.vol ? 1 : 0, (unsigned long long)op.time);
     else snprintf(head, sizeof head, "%c %llu \"", kinds[op.kind], (unsigned long long)op.time);
     std::string s = head + escape(op.path) + "\"";
     if (op.kind == OP_SET || op.kind == OP_DELVAL || op.kind == OP_RENAME) s += " \"" + escape(op.val.name) + "\"";
     if (op.kind == OP_SET) s += "=" + value_text(op.val);
+    if (op.kind == OP_SD) s += " " + sd_text(op.val.data, op.val.type != 0);
     return s + "\n";
 }
 bool parse_op(const char *p, Op &op)
 {
-    const char *kinds = "CSVDXR", *k = strchr(kinds, p[0]);
+    const char *kinds = "CSVDXRA", *k = strchr(kinds, p[0]);
     if (!p[0] || !k || p[1] != ' ') return false;
     op.kind = (OpKind)(k - kinds);
     char *e;
@@ -388,6 +430,7 @@ bool parse_op(const char *p, Op &op)
         op.val.name = unescape(&p);
     }
     if (op.kind == OP_SET) return *p == '=' && parse_value(p + 1, op.val);
+    if (op.kind == OP_SD) { bool dyn; if (*p != ' ' || !parse_sd(p + 1, op.val.data, &dyn)) return false; op.val.type = dyn; }
     return true;
 }
 
@@ -399,6 +442,11 @@ void apply(Key *root, const Op &op, bool live)
     if (!k) return;
     switch (op.kind) {
     case OP_CREATE: break;
+    case OP_SD:
+        k->sd = op.val.data; k->sd_dyn = op.val.type != 0;
+        if (!k->sd.empty()) tt_reg_checks = true;
+        if (live) notify(k, NOTIFY_SECURITY);
+        break;
     case OP_SET: {
         u16 l = lower(op.val.name);
         auto it = k->values.find(l);
@@ -468,6 +516,10 @@ uint64_t load_text(Key *root, const char *path)
             u16 kpath = utf16(unesc);
             cur = walk(root, kpath.c_str(), true);
             cur->write_time = strtoull(end + 1, nullptr, 10);
+        } else if (!strncmp(line, "@sd ", 4) && cur) {
+            bool dyn;
+            if (parse_sd(line + 4, cur->sd, &dyn)) { cur->sd_dyn = dyn; if (!cur->sd.empty()) tt_reg_checks = true; }
+            else cur->sd.clear();
         } else if (line[0] == '"' && cur) {
             const char *p = line + 1;
             Value v; v.name = unescape(&p);
@@ -602,6 +654,7 @@ void sync(Key *live, Key *fresh)
     if (!same_values(live, fresh)) { live->values = fresh->values; notify(live, NOTIFY_LAST_SET); }
     if (fresh->write_time) live->write_time = fresh->write_time;
     live->vol = fresh->vol;
+    if (live->sd != fresh->sd || live->sd_dyn != fresh->sd_dyn) { live->sd = fresh->sd; live->sd_dyn = fresh->sd_dyn; notify(live, NOTIFY_SECURITY); }
     std::vector<u16> gone;
     for (auto &c : live->children) if (!fresh->children.count(c.first)) gone.push_back(c.first);
     for (auto &g : gone) { Key *c = live->children[g]; live->children.erase(g); free_tree(c); notify(live, NOTIFY_NAME); }
@@ -760,6 +813,7 @@ void volatile_records(Key *k, const u16 &path, std::string &out)
         if (c.second->vol) {
             Op op; op.kind = OP_CREATE; op.vol = true; op.path = p; op.time = c.second->write_time;
             out += op_text(op);
+            if (!c.second->sd.empty()) { Op a; a.kind = OP_SD; a.path = p; a.time = op.time; a.val.data = c.second->sd; a.val.type = c.second->sd_dyn; out += op_text(a); }
             for (auto &v : c.second->values) { Op s; s.kind = OP_SET; s.path = p; s.val = v.second; s.time = c.second->write_time; out += op_text(s); }
         }
         volatile_records(c.second, p, out);
@@ -1384,6 +1438,7 @@ void seed_defaults()
     Key *desk = walk(reg.current_user, u"Control Panel\\Desktop", true);
     if (!has(desk, u"LogPixels")) set_dword(desk, u"LogPixels", 96);
     walk(reg.current_user, u"Software\\Classes", true);   /* HKCR's user half: Windows always has it */
+    walk(reg.current_user, u"Software\\AppDataLow", true);   /* Low integrity processes' keys (labelled Low: key_kind) */
     Key *intl = walk(reg.current_user, u"Control Panel\\International", true);
     if (!has(intl, u"LocaleName")) { set_sz(intl, u"LocaleName", "en-US"); set_sz(intl, u"sDecimal", "."); }
     /* the profile directory process.cpp gives USERPROFILE */
@@ -1487,8 +1542,7 @@ const int NATIVE_VIEW = 64;
  *   (values set, deleted; security; notifications watch both halves). A half created after the open
  *   (by any process) is found on the next call, as on Windows: key_births says when to look.
  * - A new key goes to the hive where the deepest existing part of its path is, HKLM on a tie
- *   (kernelbase's best ancestor). Keys are not access-checked here, so an unelevated process gets
- *   HKLM too, where Windows would deny it.
+ *   (kernelbase's best ancestor); an unelevated process is denied HKLM there, as on Windows (access checks).
  * - Delete removes the user's key first, then (a second delete) the machine's.
  * - With HKCR overridden (RegOverridePredefKey) the override is a plain key. */
 struct Cr { bool on = false; Key *user = nullptr, *mach = nullptr; };
@@ -1532,6 +1586,13 @@ Key *key_of(HANDLE h, int *view = nullptr, Cr *cr = nullptr)
     if (Key *r = root_key(h)) { if (view) *view = NATIVE_VIEW; return r; }
     tt::Ref o = tt::handle(h, TT_OBJ_KEY);
     if (!o) return nullptr;
+    if (o->u.key.pend) {   /* a key handle from another process (tt_key_import): its key, now that the registry is here */
+        const char *p = o->u.key.pend;
+        Key *k = walk(p[0] == 'M' ? &reg.machine : &reg.users, utf16(p + 1).c_str(), false);
+        free(o->u.key.pend); o->u.key.pend = nullptr;
+        if (o->u.key.cr_user || !o->u.key.cr) o->u.key.node = k; else o->u.key.mnode = k;
+        o->u.key.cr_gen = key_births - 1;   /* the other half: looked for below */
+    }
     if (view) *view = o->u.key.view ? o->u.key.view : NATIVE_VIEW;
     Key *k = (Key *)o->u.key.node;
     if (o->u.key.cr) {
@@ -1551,18 +1612,20 @@ Key *key_of(HANDLE h, int *view = nullptr, Cr *cr = nullptr)
         if (cr) { cr->on = true; cr->user = k; cr->mach = m; }
         return k ? k : m;
     }
-    if (k->deleted) { key_gone = true; return nullptr; }
+    if (!k || k->deleted) { key_gone = true; return nullptr; }
     return k;
 }
 
-HANDLE new_handle(Key *k, int view = NATIVE_VIEW)
+HANDLE new_handle(Key *k, int view = NATIVE_VIEW, DWORD access = 0)
 {
     tt_object *o = tt_object_new(TT_OBJ_KEY);
     o->u.key.node = k;
     o->u.key.view = view;
-    return tt_handle_alloc(o);
+    return tt_handle_alloc_access(o, access);
 }
-HANDLE new_cr_handle(Key *user, Key *mach, int view)
+/* a key opened through HKEY_CLASSES_ROOT: its value has bit 1 set ((h & 3) == 2, Windows; Wine's
+ * test_classesroot_mask), the tag bits every handle lookup ignores */
+HANDLE new_cr_handle(Key *user, Key *mach, int view, DWORD access = 0)
 {
     tt_object *o = tt_object_new(TT_OBJ_KEY);
     o->u.key.node = user;
@@ -1571,7 +1634,8 @@ HANDLE new_cr_handle(Key *user, Key *mach, int view)
     o->u.key.cr = true;
     o->u.key.cr_user = user != nullptr;   /* the half it is opened on: the user's when it has one */
     o->u.key.cr_gen = key_births;
-    return tt_handle_alloc(o);
+    HANDLE h = tt_handle_alloc_access(o, access);
+    return h ? (HANDLE)((uintptr_t)h | 2) : h;
 }
 
 /* the view of an open: its own KEY_WOW64_* flag, else the parent's. Both flags: the one that is not
@@ -1857,10 +1921,81 @@ LONG copy_out(const std::vector<uint8_t> &data, DWORD type, DWORD *ptype, BYTE *
 
 bool is_predefined(HANDLE h) { return ((ULONG_PTR)predefined(h) & 0xFFFFFFF0u) == 0x80000000u && (ULONG_PTR)predefined(h) <= 0x80000006u; }
 
-/* the key sub below p in a view, created (with its parents) when missing and create is set */
-LONG find_key(Key *p, const char16_t *sub, int view, bool create, bool vol, Key **out, bool *created)
+/* ---- access checks ---------------------------------------------------------------------------
+ * As Windows: an open (RegOpenKeyEx, RegCreateKeyEx, the calls that take a subkey) checks the caller's effective token
+ * against the key's descriptor (security_objects.cpp: the stored one, else Windows' defaults: HKLM writable by
+ * Administrators and SYSTEM and readable by Users, the user's hive the user's, HKCU\Software\AppDataLow labelled Low),
+ * and the handle keeps what was granted; each call then needs its right on the handle (query, set, enumerate, notify,
+ * delete, security). A new key needs KEY_CREATE_SUB_KEY on its parent. With the full administrator's token and no
+ * descriptor stored anywhere nothing is checked (tt_access_limited, tt_reg_checks: one flag test). Every Reg* and
+ * Nt*Key call is checked, Titania's wrappers' too, except Titania's own lookups inside a tt_reg_system scope (fonts,
+ * COM, the SCM: the kernel and the system's services); a handle the program opened is checked whoever uses it. KEY_TRACKED marks a handle with granted rights. */
+const DWORD KEY_TRACKED = 0x08000000, KEY_QUERY = 0x1, KEY_SET = 0x2, KEY_CREATE_SUB = 0x4, KEY_ENUM = 0x8, KEY_NOTIFY_ = 0x10, DELETE_ = 0x10000;
+bool checks_on() { return tt_access_limited() || tt_reg_checks; }
+/* generic rights as key rights (KEY_READ, KEY_WRITE, KEY_EXECUTE, KEY_ALL_ACCESS) */
+DWORD tt_key_map(DWORD a)
+{
+    DWORD r = a & 0x01FFFFFF & ~0x02000000u & ~KEY_TRACKED;
+    if (a & 0x80000000) r |= 0x20019;
+    if (a & 0x40000000) r |= 0x20006;
+    if (a & 0x20000000) r |= 0x20019;
+    if (a & 0x10000000) r |= 0xF003F;
+    return r & ~(DWORD)(KEY_WOW64_32KEY | KEY_WOW64_64KEY);
+}
+bool app_checks() { return tt_reg_depth > 0 && tt_reg_app && checks_on(); }
+/* 0 HKLM, 1 the user's hive, 2 HKCU\Software\AppDataLow, 3 below it (security_objects.cpp's kind) */
+int key_kind(Key *k)
+{
+    Key *top = k;
+    while (top->parent) top = top->parent;
+    if (top == &reg.machine) return 0;
+    Key *low = reg.current_user ? walk(reg.current_user, u"Software\\AppDataLow", false) : nullptr;
+    for (Key *a = k; a && low; a = a->parent) if (a == low) return a == k ? 2 : 3;
+    return 1;
+}
+/* the access check of k: 0 with the granted rights, else the error */
+DWORD key_check(Key *k, DWORD desired, DWORD *granted)
+{
+    std::vector<std::vector<BYTE>> chain; std::vector<char> dyn;
+    for (Key *a = k; a; a = a->parent) { chain.push_back(a->sd); dyn.push_back(a->sd_dyn); }
+    return tt_key_access(chain, dyn, key_kind(k), desired & ~(DWORD)(KEY_WOW64_32KEY | KEY_WOW64_64KEY), granted);
+}
+/* the handle h (standing for k) grants `rights`: 0, else ERROR_ACCESS_DENIED. A predefined key is checked against
+ * its descriptor for the program's calls (Windows opens it with MAXIMUM_ALLOWED) */
+LONG need(HANDLE h, Key *k, DWORD rights)
+{
+    if (!rights || !checks_on()) return 0;
+    if (is_predefined(h)) {
+        DWORD g;
+        return app_checks() && key_check(k, rights, &g) ? ERROR_ACCESS_DENIED : 0;
+    }
+    DWORD a = tt_handle_access(h);
+    return !(a & KEY_TRACKED) || (a & rights) == rights ? 0 : ERROR_ACCESS_DENIED;
+}
+/* an open below p by the program: the rights of a subkey reached without a handle (RegDeleteKey, RegGetValue's paths) */
+LONG need_key(Key *k, DWORD rights)
+{
+    DWORD g;
+    if (!rights || !app_checks()) return 0;
+    DWORD e = key_check(k, rights, &g);
+    return e ? (LONG)e : 0;
+}
+
+/* RegSaveKey (SeBackupPrivilege), RegRestoreKey/RegLoadKey/RegUnLoadKey/RegReplaceKey (SeRestorePrivilege): enabled in
+ * the caller's token (Windows), whoever calls (Titania never does for itself; NtSaveKey & co. go through these);
+ * ERROR_PRIVILEGE_NOT_HELD. Not for the full administrator, which holds both (Titania
+ * never asked it to enable them first, Windows does) */
+LONG need_privilege(DWORD luid)
+{
+    return tt_access_limited() && !tt_privilege_enabled(luid) ? 1314 /* ERROR_PRIVILEGE_NOT_HELD */ : 0;
+}
+
+/* the key sub below p in a view, created (with its parents) when missing and create is set; check: the program's
+ * create needs KEY_CREATE_SUB_KEY on the deepest existing key */
+LONG find_key(Key *p, const char16_t *sub, int view, bool create, bool vol, Key **out, bool *created, bool check = false, HANDLE ph = nullptr)
 {
     *out = nullptr; *created = false;
+    Key *p0 = p;
     u16 buf;
     resolve(p, sub, view, &p, &sub, buf);   /* the 32-bit view: where the path really leads */
     if ((*out = walk(p, sub, false)) || !create) return *out ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
@@ -1878,6 +2013,9 @@ LONG find_key(Key *p, const char16_t *sub, int view, bool create, bool vol, Key 
         a = c; s = e;
     }
     if (a->vol && !vol && !mount_of(a)) return ERROR_CHILD_MUST_BE_VOLATILE;
+    /* the handle's rights when the new key goes right below it (its creator's handle may have rights its descriptor
+     * does not give: Windows), else the descriptor of the deepest key on the way, which the kernel opens */
+    if (check) if (LONG e = a == p0 && ph && !is_predefined(ph) ? need(ph, a, KEY_CREATE_SUB) : need_key(a, KEY_CREATE_SUB)) return e;
     Key *k = walk(p, sub, true, created, vol);
     if (!k) return ERROR_FILE_NOT_FOUND;
     if (*created) touch(k);
@@ -1917,10 +2055,26 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
     Key *p = key_of(parent, &pview, &cr);
     if (!p) { *out = nullptr; return no_key(); }
     int view = open_view(sam, pview);
+    bool check = app_checks();
+    DWORD want = sam & ~(DWORD)(KEY_WOW64_32KEY | KEY_WOW64_64KEY);
+    /* the rights a handle to k gets: what the descriptor grants (a key just made: what was asked for, its creator's) */
+    auto grant = [&](Key *k, bool made, DWORD *g) -> LONG {
+        *g = 0;
+        if (!check) return 0;
+        if (made) *g = want & 0x02000000 ? 0xF003F : tt_key_map(want);
+        else if (want) if (DWORD e = key_check(k, want, g)) return (LONG)e;
+        *g |= KEY_TRACKED;
+        return 0;
+    };
+    DWORD g;
     if (sub && *sub == u'\\') {
         if (predefined(parent) != HKEY_CLASSES_ROOT) { *out = nullptr; return ERROR_BAD_PATHNAME; }
         while (*sub == u'\\') sub++;
-        if (!*sub && !create) { *out = cr.on ? new_cr_handle(cr.user, cr.mach, view) : new_handle(p, view); return ERROR_SUCCESS; }
+        if (!*sub && !create) {
+            if (LONG e = grant(p, false, &g)) { *out = nullptr; return e; }
+            *out = cr.on ? new_cr_handle(cr.user, cr.mach, view, g) : new_handle(p, view, g);
+            return ERROR_SUCCESS;
+        }
     }
     if (!create && (!sub || !*sub) && is_predefined(parent)) { *out = parent; return ERROR_SUCCESS; }
     Key *k = nullptr;
@@ -1932,22 +2086,25 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
         if (cr.user) find_key(cr.user, sub, view, false, false, &u, &created);
         if (cr.mach) find_key(cr.mach, sub, view, false, false, &m, &created);
         if (u || m) {
+            if (LONG e = grant(u ? u : m, false, &g)) { *out = nullptr; return e; }
             if (disp) *disp = 2 /* REG_OPENED_EXISTING_KEY */;
-            *out = new_cr_handle(u, m, view);
+            *out = new_cr_handle(u, m, view, g);
             return ERROR_SUCCESS;
         }
         if (!create) { *out = nullptr; return ERROR_FILE_NOT_FOUND; }
         bool user = existing_depth(cr.user, sub, view) > existing_depth(cr.mach, sub, view);
-        r = find_key(user ? cr.user : cr.mach, sub, view, true, vol, &k, &created);
+        r = find_key(user ? cr.user : cr.mach, sub, view, true, vol, &k, &created, check, parent);
+        if (!r) r = grant(k, created, &g);
         if (r) { *out = nullptr; return r; }
         if (disp) *disp = created ? 1 /* REG_CREATED_NEW_KEY */ : 2 /* REG_OPENED_EXISTING_KEY */;
-        *out = user ? new_cr_handle(k, nullptr, view) : new_cr_handle(nullptr, k, view);
+        *out = user ? new_cr_handle(k, nullptr, view, g) : new_cr_handle(nullptr, k, view, g);
         return ERROR_SUCCESS;
     }
-    r = find_key(p, sub, view, create, vol, &k, &created);
+    r = find_key(p, sub, view, create, vol, &k, &created, check, parent);
+    if (!r) r = grant(k, created, &g);
     if (r) { *out = nullptr; return r; }
     if (disp) *disp = created ? 1 /* REG_CREATED_NEW_KEY */ : 2 /* REG_OPENED_EXISTING_KEY */;
-    *out = new_handle(k, view);
+    *out = new_handle(k, view, g);
     return ERROR_SUCCESS;
 }
 /* ... and a key a program looks for a Microsoft runtime with (src/redist.cpp: WebView2Loader's EdgeUpdate key)
@@ -2105,6 +2262,7 @@ LONG query_value(HANDLE h, const char16_t *name, DWORD *type, BYTE *data, DWORD 
     Cr cr;
     Key *k = key_of(h, nullptr, &cr);
     if (!k) return no_key();
+    if (LONG e = need(h, k, KEY_QUERY)) return e;
     const Value *found = find_value(k, cr, name);
     if (!found) return ERROR_FILE_NOT_FOUND;
     const Value &v = *found;
@@ -2117,6 +2275,7 @@ LONG set_value(HANDLE h, const char16_t *name, DWORD type, const BYTE *data, DWO
     tt::ScopedLock l(reg.lock);
     Key *k = key_of(h);
     if (!k) return no_key();
+    if (LONG e = need(h, k, KEY_SET)) return e;
     Txn t(k->hive);
     if (k->deleted) return ERROR_KEY_DELETED;
     Value v; v.name = name ? u16(name) : u16(); v.type = type;
@@ -2155,7 +2314,7 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
     DWORD wow = flags & 0x30000;
     if (wow == 0x30000) return ERROR_INVALID_PARAMETER;
     DWORD sam = wow == 0x10000 ? KEY_WOW64_64KEY : wow == 0x20000 ? KEY_WOW64_32KEY : 0;
-    if (sub && *sub) { LONG r = open_key(h, sub, false, &opened, nullptr, false, sam); if (r) return r; k = opened; }
+    if (sub && *sub) { LONG r = open_key(h, sub, false, &opened, nullptr, false, sam | KEY_QUERY); if (r) return r; k = opened; }
     if (data && !len) { if (opened) tt_handle_close(opened); return ERROR_INVALID_PARAMETER; }
     /* the whole value first: strings get a terminator (stored data may lack one) and expansion */
     DWORD t = 0, n = 0;
@@ -2202,6 +2361,7 @@ LONG enum_key(HANDLE h, DWORD idx, char16_t *name, DWORD *nlen, uint64_t *ft, bo
     Cr cr;
     Key *k = key_of(h, nullptr, &cr);
     if (!k) return no_key();
+    if (LONG e = need(h, k, KEY_ENUM)) return e;
     Key *const *c = merged_at(k->children, cr.on && cr.mach ? &cr.mach->children : nullptr, idx);
     if (!c) return ERROR_NO_MORE_ITEMS;
     const u16 &n = (*c)->name;
@@ -2229,6 +2389,7 @@ LONG enum_value(HANDLE h, DWORD idx, char16_t *name, char *aname, DWORD *nlen, D
     Cr cr;
     Key *k = key_of(h, nullptr, &cr);
     if (!k) return no_key();
+    if (LONG e = need(h, k, KEY_QUERY)) return e;
     const Value *found = merged_at(k->values, cr.on && cr.mach ? &cr.mach->values : nullptr, idx);
     if (!found) return ERROR_NO_MORE_ITEMS;
     const Value &v = *found;
@@ -2263,6 +2424,9 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0)
     std::optional<Txn> t;
     Key *k;
     if (LONG r = locked_sub(p, cr, open_view(sam, view), sub, t, &k)) return r;
+    /* the key deleted needs DELETE (RegDeleteTree: and enumerating it); RegDeleteTree(h, NULL) empties h */
+    DWORD right = tree ? (sub && *sub ? DELETE_ | KEY_ENUM | KEY_QUERY : KEY_ENUM | KEY_SET) : DELETE_;
+    if (LONG e = sub && *sub ? need_key(k, right) : need(h, k, right)) return e;
     if (!tree && !k->children.empty()) return ERROR_ACCESS_DENIED;   /* RegDeleteKey requires no subkeys */
     if (tree && !(sub && *sub)) {   /* RegDeleteTree(h, NULL): delete contents, keep key */
         record(OP_CLEAR, k);
@@ -2379,9 +2543,12 @@ LONG copy_tree(HANDLE hsrc, const char16_t *sub, HANDLE hdst)
     Cr cr;
     Key *s = key_of(hsrc, &view, &cr);
     if (!s) return ERROR_INVALID_HANDLE;
+    if (LONG e = need(hsrc, s, sub && *sub ? 0 : KEY_QUERY | KEY_ENUM)) return e;
     if (sub && *sub && !(s = sub_key(s, cr, view, sub))) return ERROR_FILE_NOT_FOUND;
+    if (sub && *sub) if (LONG e = need_key(s, KEY_QUERY | KEY_ENUM)) return e;
     Key *d = key_of(hdst);
     if (!d) return ERROR_INVALID_HANDLE;
+    if (LONG e = need(hdst, d, KEY_SET | KEY_CREATE_SUB)) return e;
     Key *copy = clone(s);   /* the destination may lie inside the source */
     {
         Txn t(d->hive);
@@ -2402,6 +2569,7 @@ LONG rename_key(HANDLE h, const char16_t *sub, const char16_t *to)
     std::optional<Txn> t;
     Key *k;
     if (LONG r = locked_sub(p, cr, view, sub, t, &k)) return r;
+    if (LONG e = sub && *sub ? need_key(k, 0x20006 /* KEY_WRITE */) : need(h, k, 0x20006)) return e;
     if (!to || !*to) return ERROR_INVALID_PARAMETER;
     for (const char16_t *c = to; *c; c++) if (*c == u'\\') return ERROR_INVALID_PARAMETER;
     bool mounted = false;
@@ -2428,6 +2596,7 @@ LONG save_key(HANDLE h, const char16_t *file)
     tt::ScopedLock l(reg.lock);
     Key *k = key_of(h);
     if (!k) return ERROR_INVALID_HANDLE;
+    if (LONG e = need_privilege(17 /* SeBackupPrivilege */)) return e;
     struct stat st;
     if (!stat(path.c_str(), &st)) return ERROR_ALREADY_EXISTS;
     return save_tree(k, path, false) ? ERROR_SUCCESS : errno == ENOENT ? ERROR_PATH_NOT_FOUND : ERROR_ACCESS_DENIED;
@@ -2436,6 +2605,14 @@ LONG save_key(HANDLE h, const char16_t *file)
 LONG restore_key(HANDLE h, const char16_t *file, DWORD flags)
 {
     if (!file || !*file) return ERROR_INVALID_PARAMETER;
+    /* SeRestorePrivilege, then a handle that may write (one opened KEY_READ restores nothing), before the file is read */
+    if (LONG e = need_privilege(18 /* SeRestorePrivilege */)) return e;
+    {
+        tt::ScopedLock l(reg.lock);
+        Key *k = key_of(h);
+        if (!k) return ERROR_INVALID_HANDLE;
+        if (LONG e = need(h, k, KEY_SET)) return e;
+    }
     Key tree;
     LONG r = load_tree(host_path(file), &tree);
     if (r) return r;
@@ -2456,6 +2633,7 @@ LONG load_key(HANDLE h, const char16_t *sub, const char16_t *file)
     if (!file || !*file || !sub || !*sub) return ERROR_INVALID_PARAMETER;
     if (p != HKEY_LOCAL_MACHINE && p != HKEY_USERS) return ERROR_INVALID_PARAMETER;
     for (const char16_t *c = sub; *c; c++) if (*c == u'\\') return ERROR_INVALID_PARAMETER;   /* a direct subkey */
+    if (LONG e = need_privilege(18 /* SeRestorePrivilege */)) return e;
     std::string path = host_path(file);
     Key tree;
     LONG r = load_tree(path, &tree);
@@ -2473,6 +2651,7 @@ LONG load_key(HANDLE h, const char16_t *sub, const char16_t *file)
 
 LONG unload_key(HANDLE h, const char16_t *sub)
 {
+    if (LONG e = need_privilege(18 /* SeRestorePrivilege */)) return e;
     tt::ScopedLock l(reg.lock);
     Key *p = key_of(h);
     if (!p) return ERROR_INVALID_HANDLE;
@@ -2520,6 +2699,7 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD options, DWORD reserv
 LONG replace_key(HANDLE h, const char16_t *sub, const char16_t *newfile, const char16_t *oldfile)
 {
     if (!newfile || !*newfile || !oldfile || !*oldfile) return ERROR_INVALID_PARAMETER;
+    if (LONG e = need_privilege(18 /* SeRestorePrivilege */)) return e;
     std::string np = host_path(newfile), op = host_path(oldfile);
     Key tree;
     LONG r = load_tree(np, &tree);
@@ -2551,6 +2731,7 @@ LONG load_mui_string(HANDLE h, const char16_t *value, WCHAR *buf, DWORD bytes, D
         tt::ScopedLock l(reg.lock);
         Cr cr;
         Key *k = key_of(h, nullptr, &cr);
+        if (k) if (LONG e = need(h, k, KEY_QUERY)) return e;
         if (!k) return ERROR_INVALID_HANDLE;
         const Value *v = find_value(k, cr, value);
         if (!v || (v->type != REG_SZ && v->type != REG_EXPAND_SZ) || v->data.empty()) return ERROR_FILE_NOT_FOUND;
@@ -2600,23 +2781,83 @@ LONG load_mui_string(HANDLE h, const char16_t *value, WCHAR *buf, DWORD bytes, D
 
 } /* namespace */
 
-/* security.cpp: the stored descriptors of a key and its ancestors (the key's first, up to its hive's
- * root) and whether each inherits live; false: not an open key */
-bool tt_key_sd_chain(HANDLE k, std::vector<std::vector<BYTE>> *sds, std::vector<char> *dyn)
+/* security_objects.cpp: the stored descriptors of a key and its ancestors (the key's first, up to its hive's root),
+ * whether each inherits live, and the key's kind (key_kind); false: not an open key */
+bool tt_key_sd_chain(HANDLE k, std::vector<std::vector<BYTE>> *sds, std::vector<char> *dyn, int *kind)
 {
     tt::ScopedLock l(reg.lock);
     Key *key = key_of(k);
     if (!key) return false;
     for (Key *a = key; a; a = a->parent) { sds->push_back(a->sd); dyn->push_back(a->sd_dyn); }
+    *kind = key_kind(key);
     return true;
 }
+/* stored with the key in its hive (shared by the prefix's processes, as Windows keeps it in the hive) */
 bool tt_key_sd_put(HANDLE k, const std::vector<BYTE> &sd, bool dyn)
 {
     tt::ScopedLock l(reg.lock);
     Key *key = key_of(k);
     if (!key) return false;
+    Txn t(key->hive);
+    if (key->deleted) return false;
     key->sd = sd; key->sd_dyn = dyn;
-    notify(key, 8 /* REG_NOTIFY_CHANGE_SECURITY */);
+    if (!sd.empty()) tt_reg_checks = true;
+    Value v; v.type = dyn; v.data.assign(sd.begin(), sd.end());
+    record(OP_SD, key, &v);
+    notify(key, NOTIFY_SECURITY);
+    return true;
+}
+/* the handle k grants `rights` (RegGetKeySecurity, RegSetKeySecurity, Get/SetSecurityInfo) */
+DWORD tt_key_need(HANDLE k, DWORD rights)
+{
+    tt::ScopedLock l(reg.lock);
+    Key *key = key_of(k);
+    if (!key) return ERROR_INVALID_HANDLE;
+    return (DWORD)need(k, key, rights);
+}
+/* a key handle crossing to another process (spawn.cpp: inheritance, DuplicateHandle through the broker) travels as
+ * its path from HKLM ("M...") or HKEY_USERS ("U..."), the half an HKCR handle stands for, its view and flags (1 HKCR,
+ * 2 opened on the user's half); the other process finds the key on the handle's first use. false: a key that has no
+ * such path (RegLoadAppKey's) or is deleted */
+bool tt_key_export(tt_object *o, std::string *path, uint32_t *flags, int *view)
+{
+    tt::ScopedLock l(reg.lock);
+    *flags = (o->u.key.cr ? 1 : 0) | (o->u.key.cr_user ? 2 : 0);
+    *view = o->u.key.view;
+    if (o->u.key.pend) { *path = o->u.key.pend; return true; }
+    Key *k = (Key *)(o->u.key.cr && !o->u.key.cr_user ? o->u.key.mnode : o->u.key.node);
+    if (!k || k->deleted) return false;
+    u16 p;
+    Key *a = k;
+    for (; a->parent; a = a->parent) p = p.empty() ? a->name : a->name + u"\\" + p;
+    if (a != &reg.machine && a != &reg.users) return false;
+    *path = (a == &reg.machine ? "M" : "U") + utf8(p);
+    return true;
+}
+tt_object *tt_key_import(const char *path, uint32_t flags, int view)
+{
+    if (!path || (path[0] != 'M' && path[0] != 'U')) return nullptr;
+    tt_object *o = tt_object_new(TT_OBJ_KEY);
+    o->u.key.pend = strdup(path);
+    o->u.key.view = view;
+    o->u.key.cr = flags & 1;
+    o->u.key.cr_user = (flags & 2) != 0;
+    return o;
+}
+/* DuplicateHandle of a key (sync.cpp): the rights of the new handle. DUPLICATE_SAME_ACCESS or a subset of what the
+ * source has: those; more: an access check against the key's descriptor (Windows). false: denied */
+bool tt_key_dup_access(HANDLE src, DWORD granted, DWORD access, DWORD opts, DWORD *want)
+{
+    *want = granted;
+    if ((opts & 2 /* DUPLICATE_SAME_ACCESS */) || !(granted & KEY_TRACKED)) return true;
+    DWORD m = access & 0x02000000 ? granted & ~KEY_TRACKED : tt_key_map(access);
+    if (!(m & ~granted)) { *want = m | KEY_TRACKED; return true; }
+    if (!src) return false;   /* another process's handle: what it has */
+    tt::ScopedLock l(reg.lock);
+    Key *k = key_of(src);
+    DWORD g;
+    if (!k || key_check(k, access, &g)) return false;
+    *want = g | KEY_TRACKED;
     return true;
 }
 
@@ -2650,20 +2891,22 @@ void tt_registry_save(void)
 
 /* ------------------------------------------------------------------ exports */
 
-static WINAPI LONG tt_RegOpenKeyExW(HANDLE k, LPCWSTR sub, DWORD opt, DWORD sam, HANDLE *out) { (void)opt; return open_key(k, (const char16_t *)sub, false, out, nullptr, false, sam); }
-static WINAPI LONG tt_RegOpenKeyExA(HANDLE k, LPCSTR sub, DWORD opt, DWORD sam, HANDLE *out) { (void)opt; u16 s = from_a(sub); return open_key(k, sub ? s.c_str() : nullptr, false, out, nullptr, false, sam); }
+static WINAPI LONG tt_RegOpenKeyExW(HANDLE k, LPCWSTR sub, DWORD opt, DWORD sam, HANDLE *out) { TT_REG_CALL; (void)opt; return open_key(k, (const char16_t *)sub, false, out, nullptr, false, sam); }
+static WINAPI LONG tt_RegOpenKeyExA(HANDLE k, LPCSTR sub, DWORD opt, DWORD sam, HANDLE *out) { TT_REG_CALL; (void)opt; u16 s = from_a(sub); return open_key(k, sub ? s.c_str() : nullptr, false, out, nullptr, false, sam); }
 /* RegOpenKey without a subkey gives back the key it was passed (Windows) */
 static WINAPI LONG tt_RegOpenKeyW(HANDLE k, LPCWSTR sub, HANDLE *out)
 {
+    TT_REG_CALL;
     if (!out) return ERROR_INVALID_PARAMETER;
     if (!sub || !*sub) { *out = k; return ERROR_SUCCESS; }
-    return tt_RegOpenKeyExW(k, sub, 0, 0, out);
+    return tt_RegOpenKeyExW(k, sub, 0, 0x02000000 /* MAXIMUM_ALLOWED */, out);
 }
 static WINAPI LONG tt_RegOpenKeyA(HANDLE k, LPCSTR sub, HANDLE *out)
 {
+    TT_REG_CALL;
     if (!out) return ERROR_INVALID_PARAMETER;
     if (!sub || !*sub) { *out = k; return ERROR_SUCCESS; }
-    return tt_RegOpenKeyExA(k, sub, 0, 0, out);
+    return tt_RegOpenKeyExA(k, sub, 0, 0x02000000, out);
 }
 /* RegCreateKeyEx's SECURITY_ATTRIBUTES: the inherit flag, and a new key keeps the descriptor */
 static LONG create_key_sa(HANDLE k, const char16_t *sub, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
@@ -2678,19 +2921,21 @@ static LONG create_key_sa(HANDLE k, const char16_t *sub, DWORD opt, DWORD sam, v
     return r;
 }
 static WINAPI LONG tt_RegCreateKeyExW(HANDLE k, LPCWSTR sub, DWORD r, LPWSTR cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
-{ (void)r; (void)cls; return create_key_sa(k, (const char16_t *)sub, opt, sam, sa, out, disp); }
+{ TT_REG_CALL; (void)r; (void)cls; return create_key_sa(k, (const char16_t *)sub, opt, sam, sa, out, disp); }
 static WINAPI LONG tt_RegCreateKeyExA(HANDLE k, LPCSTR sub, DWORD r, LPSTR cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
-{ (void)r; (void)cls; u16 s = from_a(sub); return create_key_sa(k, s.c_str(), opt, sam, sa, out, disp); }
-static WINAPI LONG tt_RegCreateKeyW(HANDLE k, LPCWSTR sub, HANDLE *out) { return open_key(k, (const char16_t *)sub, true, out, nullptr); }
-static WINAPI LONG tt_RegCreateKeyA(HANDLE k, LPCSTR sub, HANDLE *out) { u16 s = from_a(sub); return open_key(k, s.c_str(), true, out, nullptr); }
+{ TT_REG_CALL; (void)r; (void)cls; u16 s = from_a(sub); return create_key_sa(k, s.c_str(), opt, sam, sa, out, disp); }
+static WINAPI LONG tt_RegCreateKeyW(HANDLE k, LPCWSTR sub, HANDLE *out) { TT_REG_CALL; return open_key(k, (const char16_t *)sub, true, out, nullptr, false, 0x02000000 /* MAXIMUM_ALLOWED */); }
+static WINAPI LONG tt_RegCreateKeyA(HANDLE k, LPCSTR sub, HANDLE *out) { TT_REG_CALL; u16 s = from_a(sub); return open_key(k, s.c_str(), true, out, nullptr, false, 0x02000000); }
 static WINAPI LONG tt_RegCloseKey(HANDLE k)
 {
+    TT_REG_CALL;
     if ((((ULONG_PTR)predefined(k)) & 0xFFFFFFF0u) == 0x80000000u) return ERROR_SUCCESS;   /* predefined keys */
     return tt_handle_close(k) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
 }
 /* the changes are in the log already: make them durable */
 static WINAPI LONG tt_RegFlushKey(HANDLE k)
 {
+    TT_REG_CALL;
     tt::ScopedLock l(reg.lock);
     Key *key = key_of(k);
     if (!key) return no_key();
@@ -2698,11 +2943,12 @@ static WINAPI LONG tt_RegFlushKey(HANDLE k)
     save_mounts();
     return ERROR_SUCCESS;
 }
-static WINAPI LONG tt_RegOpenCurrentUser(DWORD sam, HANDLE *out) { (void)sam; *out = HKEY_CURRENT_USER; return ERROR_SUCCESS; }
+static WINAPI LONG tt_RegOpenCurrentUser(DWORD sam, HANDLE *out) { TT_REG_CALL; (void)sam; *out = HKEY_CURRENT_USER; return ERROR_SUCCESS; }
 /* map a predefined key (HKCR, HKCU, HKLM, HKU, HKCC) to another open key for this process; NULL
  * restores it. Installers use it to capture what a DLL's self-registration writes. */
 static WINAPI LONG tt_RegOverridePredefKey(HANDLE k, HANDLE n)
 {
+    TT_REG_CALL;
     ULONG_PTR v = (ULONG_PTR)predefined(k);
     if (v < 0x80000000u || v > 0x80000005u || v == 0x80000004u /* HKEY_PERFORMANCE_DATA */) return ERROR_INVALID_HANDLE;
     tt::ScopedLock l(reg.lock);
@@ -2718,47 +2964,52 @@ static WINAPI LONG tt_RegOverridePredefKey(HANDLE k, HANDLE n)
     overrides[v - 0x80000000u] = to;
     return ERROR_SUCCESS;
 }
-static WINAPI LONG tt_RegDisablePredefinedCache(void) { return ERROR_SUCCESS; }
+static WINAPI LONG tt_RegDisablePredefinedCache(void) { TT_REG_CALL; return ERROR_SUCCESS; }
 
-static WINAPI LONG tt_RegQueryValueExW(HANDLE k, LPCWSTR n, DWORD *res, DWORD *t, BYTE *d, DWORD *l) { (void)res; return query_value(k, (const char16_t *)n, t, d, l, false); }
-static WINAPI LONG tt_RegQueryValueExA(HANDLE k, LPCSTR n, DWORD *res, DWORD *t, BYTE *d, DWORD *l) { (void)res; u16 s = from_a(n); return query_value(k, n ? s.c_str() : nullptr, t, d, l, true); }
+static WINAPI LONG tt_RegQueryValueExW(HANDLE k, LPCWSTR n, DWORD *res, DWORD *t, BYTE *d, DWORD *l) { TT_REG_CALL; (void)res; return query_value(k, (const char16_t *)n, t, d, l, false); }
+static WINAPI LONG tt_RegQueryValueExA(HANDLE k, LPCSTR n, DWORD *res, DWORD *t, BYTE *d, DWORD *l) { TT_REG_CALL; (void)res; u16 s = from_a(n); return query_value(k, n ? s.c_str() : nullptr, t, d, l, true); }
 static WINAPI LONG tt_RegQueryValueW(HANDLE k, LPCWSTR sub, LPWSTR d, LONG *l)
-{ DWORD n = l ? (DWORD)*l : 0; LONG r = get_value(k, (const char16_t *)sub, nullptr, 0x2, nullptr, d, l ? &n : nullptr, false); if (l) *l = (LONG)n; return r; }
+{ TT_REG_CALL; DWORD n = l ? (DWORD)*l : 0; LONG r = get_value(k, (const char16_t *)sub, nullptr, 0x2, nullptr, d, l ? &n : nullptr, false); if (l) *l = (LONG)n; return r; }
 static WINAPI LONG tt_RegQueryValueA(HANDLE k, LPCSTR sub, LPSTR d, LONG *l)
-{ u16 s = from_a(sub); DWORD n = l ? (DWORD)*l : 0; LONG r = get_value(k, s.c_str(), nullptr, 0x2, nullptr, d, l ? &n : nullptr, true); if (l) *l = (LONG)n; return r; }
-static WINAPI LONG tt_RegGetValueW(HANDLE k, LPCWSTR sub, LPCWSTR v, DWORD f, DWORD *t, void *d, DWORD *l) { return get_value(k, (const char16_t *)sub, (const char16_t *)v, f, t, d, l, false); }
+{ TT_REG_CALL; u16 s = from_a(sub); DWORD n = l ? (DWORD)*l : 0; LONG r = get_value(k, s.c_str(), nullptr, 0x2, nullptr, d, l ? &n : nullptr, true); if (l) *l = (LONG)n; return r; }
+static WINAPI LONG tt_RegGetValueW(HANDLE k, LPCWSTR sub, LPCWSTR v, DWORD f, DWORD *t, void *d, DWORD *l) { TT_REG_CALL; return get_value(k, (const char16_t *)sub, (const char16_t *)v, f, t, d, l, false); }
 static WINAPI LONG tt_RegGetValueA(HANDLE k, LPCSTR sub, LPCSTR v, DWORD f, DWORD *t, void *d, DWORD *l)
-{ u16 s = from_a(sub), n = from_a(v); return get_value(k, sub ? s.c_str() : nullptr, v ? n.c_str() : nullptr, f, t, d, l, true); }
-static WINAPI LONG tt_RegSetValueExW(HANDLE k, LPCWSTR n, DWORD r, DWORD t, const BYTE *d, DWORD l) { (void)r; return set_value(k, (const char16_t *)n, t, d, l, false); }
-static WINAPI LONG tt_RegSetValueExA(HANDLE k, LPCSTR n, DWORD r, DWORD t, const BYTE *d, DWORD l) { (void)r; u16 s = from_a(n); return set_value(k, n ? s.c_str() : nullptr, t, d, l, true); }
+{ TT_REG_CALL; u16 s = from_a(sub), n = from_a(v); return get_value(k, sub ? s.c_str() : nullptr, v ? n.c_str() : nullptr, f, t, d, l, true); }
+static WINAPI LONG tt_RegSetValueExW(HANDLE k, LPCWSTR n, DWORD r, DWORD t, const BYTE *d, DWORD l) { TT_REG_CALL; (void)r; return set_value(k, (const char16_t *)n, t, d, l, false); }
+static WINAPI LONG tt_RegSetValueExA(HANDLE k, LPCSTR n, DWORD r, DWORD t, const BYTE *d, DWORD l) { TT_REG_CALL; (void)r; u16 s = from_a(n); return set_value(k, n ? s.c_str() : nullptr, t, d, l, true); }
 /* RegSetValue: the default value of a subkey (created if needed), REG_SZ only; the length is the string's */
 static WINAPI LONG tt_RegSetValueW(HANDLE k, LPCWSTR sub, DWORD t, LPCWSTR d, DWORD l)
 {
+    TT_REG_CALL;
     (void)l;
     if (t != REG_SZ || !d) return ERROR_INVALID_PARAMETER;
-    HANDLE h; LONG r = open_key(k, (const char16_t *)sub, true, &h, nullptr); if (r) return r;
+    HANDLE h; LONG r = open_key(k, (const char16_t *)sub, true, &h, nullptr, false, KEY_SET); if (r) return r;
     r = set_value(h, nullptr, t, (const BYTE *)d, (DWORD)(tt_wcslen(d) + 1) * 2, false); tt_handle_close(h); return r;
 }
 static WINAPI LONG tt_RegSetValueA(HANDLE k, LPCSTR sub, DWORD t, LPCSTR d, DWORD l)
 {
+    TT_REG_CALL;
     (void)l;
     if (t != REG_SZ || !d) return ERROR_INVALID_PARAMETER;
     u16 s = from_a(sub);
-    HANDLE h; LONG r = open_key(k, sub ? s.c_str() : nullptr, true, &h, nullptr); if (r) return r;
+    HANDLE h; LONG r = open_key(k, sub ? s.c_str() : nullptr, true, &h, nullptr, false, KEY_SET); if (r) return r;
     r = set_value(h, nullptr, t, (const BYTE *)d, (DWORD)strlen(d) + 1, true); tt_handle_close(h); return r;
 }
 static WINAPI LONG tt_RegSetKeyValueW(HANDLE k, LPCWSTR sub, LPCWSTR n, DWORD t, const void *d, DWORD l)
 {
+    TT_REG_CALL;
     HANDLE h = k; bool opened = false;
-    if (sub && *sub) { LONG r = open_key(k, (const char16_t *)sub, true, &h, nullptr); if (r) return r; opened = true; }
+    if (sub && *sub) { LONG r = open_key(k, (const char16_t *)sub, true, &h, nullptr, false, KEY_SET); if (r) return r; opened = true; }
     LONG r = set_value(h, (const char16_t *)n, t, (const BYTE *)d, l, false);
     if (opened) tt_handle_close(h);
     return r;
 }
 static WINAPI LONG tt_RegDeleteValueW(HANDLE k, LPCWSTR n)
 {
+    TT_REG_CALL;
     tt::ScopedLock l(reg.lock);
     Key *key = key_of(k); if (!key) return no_key();
+    if (LONG e = need(k, key, KEY_SET)) return e;
     Txn t(key->hive);
     if (key->deleted) return ERROR_KEY_DELETED;
     Value gone; gone.name = n ? u16((const char16_t *)n) : u16();
@@ -2766,44 +3017,47 @@ static WINAPI LONG tt_RegDeleteValueW(HANDLE k, LPCWSTR n)
     record(OP_DELVAL, key, &gone);
     touch(key); notify(key, NOTIFY_LAST_SET); return ERROR_SUCCESS;
 }
-static WINAPI LONG tt_RegDeleteValueA(HANDLE k, LPCSTR n) { u16 s = from_a(n); return tt_RegDeleteValueW(k, (LPCWSTR)s.c_str()); }
+static WINAPI LONG tt_RegDeleteValueA(HANDLE k, LPCSTR n) { TT_REG_CALL; u16 s = from_a(n); return tt_RegDeleteValueW(k, (LPCWSTR)s.c_str()); }
 static WINAPI LONG tt_RegSetKeyValueA(HANDLE k, LPCSTR sub, LPCSTR n, DWORD t, const void *d, DWORD l)
 {
+    TT_REG_CALL;
     HANDLE h = k; bool opened = false;
     u16 s = from_a(sub), nn = from_a(n);
-    if (sub && *sub) { LONG r = open_key(k, s.c_str(), true, &h, nullptr); if (r) return r; opened = true; }
+    if (sub && *sub) { LONG r = open_key(k, s.c_str(), true, &h, nullptr, false, KEY_SET); if (r) return r; opened = true; }
     LONG r = set_value(h, n ? nn.c_str() : nullptr, t, (const BYTE *)d, l, true);
     if (opened) tt_handle_close(h);
     return r;
 }
 static WINAPI LONG tt_RegDeleteKeyValueW(HANDLE k, LPCWSTR sub, LPCWSTR n)
-{ HANDLE h; LONG r = open_key(k, (const char16_t *)sub, false, &h, nullptr); if (r) return r; r = tt_RegDeleteValueW(h, n); tt_handle_close(h); return r; }
-static WINAPI LONG tt_RegDeleteKeyValueA(HANDLE k, LPCSTR sub, LPCSTR n) { u16 s = from_a(sub), nn = from_a(n); return tt_RegDeleteKeyValueW(k, sub ? (LPCWSTR)s.c_str() : nullptr, n ? (LPCWSTR)nn.c_str() : nullptr); }
-static WINAPI LONG tt_RegDeleteKeyW(HANDLE k, LPCWSTR sub) { return delete_key(k, (const char16_t *)sub, false); }
-static WINAPI LONG tt_RegDeleteKeyA(HANDLE k, LPCSTR sub) { u16 s = from_a(sub); return delete_key(k, s.c_str(), false); }
-static WINAPI LONG tt_RegDeleteKeyExW(HANDLE k, LPCWSTR sub, DWORD sam, DWORD r) { (void)r; return delete_key(k, (const char16_t *)sub, false, sam); }
-static WINAPI LONG tt_RegDeleteKeyExA(HANDLE k, LPCSTR sub, DWORD sam, DWORD r) { (void)r; u16 s = from_a(sub); return delete_key(k, s.c_str(), false, sam); }
-static WINAPI LONG tt_RegDeleteTreeW(HANDLE k, LPCWSTR sub) { return delete_key(k, (const char16_t *)sub, true); }
-static WINAPI LONG tt_RegDeleteTreeA(HANDLE k, LPCSTR sub) { u16 s = from_a(sub); return delete_key(k, sub ? s.c_str() : nullptr, true); }
+{ TT_REG_CALL; HANDLE h; LONG r = open_key(k, (const char16_t *)sub, false, &h, nullptr, false, KEY_SET); if (r) return r; r = tt_RegDeleteValueW(h, n); tt_handle_close(h); return r; }
+static WINAPI LONG tt_RegDeleteKeyValueA(HANDLE k, LPCSTR sub, LPCSTR n) { TT_REG_CALL; u16 s = from_a(sub), nn = from_a(n); return tt_RegDeleteKeyValueW(k, sub ? (LPCWSTR)s.c_str() : nullptr, n ? (LPCWSTR)nn.c_str() : nullptr); }
+static WINAPI LONG tt_RegDeleteKeyW(HANDLE k, LPCWSTR sub) { TT_REG_CALL; return delete_key(k, (const char16_t *)sub, false); }
+static WINAPI LONG tt_RegDeleteKeyA(HANDLE k, LPCSTR sub) { TT_REG_CALL; u16 s = from_a(sub); return delete_key(k, s.c_str(), false); }
+static WINAPI LONG tt_RegDeleteKeyExW(HANDLE k, LPCWSTR sub, DWORD sam, DWORD r) { TT_REG_CALL; (void)r; return delete_key(k, (const char16_t *)sub, false, sam); }
+static WINAPI LONG tt_RegDeleteKeyExA(HANDLE k, LPCSTR sub, DWORD sam, DWORD r) { TT_REG_CALL; (void)r; u16 s = from_a(sub); return delete_key(k, s.c_str(), false, sam); }
+static WINAPI LONG tt_RegDeleteTreeW(HANDLE k, LPCWSTR sub) { TT_REG_CALL; return delete_key(k, (const char16_t *)sub, true); }
+static WINAPI LONG tt_RegDeleteTreeA(HANDLE k, LPCSTR sub) { TT_REG_CALL; u16 s = from_a(sub); return delete_key(k, sub ? s.c_str() : nullptr, true); }
 
 static WINAPI LONG tt_RegEnumKeyExW(HANDLE k, DWORD i, LPWSTR n, DWORD *nl, DWORD *r, LPWSTR c, DWORD *cl, void *ft)
-{ (void)r; return enum_key(k, i, (char16_t *)n, nl, (uint64_t *)ft, false, nullptr, c, cl); }
+{ TT_REG_CALL; (void)r; return enum_key(k, i, (char16_t *)n, nl, (uint64_t *)ft, false, nullptr, c, cl); }
 static WINAPI LONG tt_RegEnumKeyExA(HANDLE k, DWORD i, LPSTR n, DWORD *nl, DWORD *r, LPSTR c, DWORD *cl, void *ft)
-{ (void)r; return enum_key(k, i, nullptr, nl, (uint64_t *)ft, true, n, c, cl); }
-static WINAPI LONG tt_RegEnumKeyW(HANDLE k, DWORD i, LPWSTR n, DWORD l) { DWORD nl = l; return enum_key(k, i, (char16_t *)n, &nl, nullptr, false, nullptr); }
-static WINAPI LONG tt_RegEnumKeyA(HANDLE k, DWORD i, LPSTR n, DWORD l) { DWORD nl = l; return enum_key(k, i, nullptr, &nl, nullptr, true, n); }
+{ TT_REG_CALL; (void)r; return enum_key(k, i, nullptr, nl, (uint64_t *)ft, true, n, c, cl); }
+static WINAPI LONG tt_RegEnumKeyW(HANDLE k, DWORD i, LPWSTR n, DWORD l) { TT_REG_CALL; DWORD nl = l; return enum_key(k, i, (char16_t *)n, &nl, nullptr, false, nullptr); }
+static WINAPI LONG tt_RegEnumKeyA(HANDLE k, DWORD i, LPSTR n, DWORD l) { TT_REG_CALL; DWORD nl = l; return enum_key(k, i, nullptr, &nl, nullptr, true, n); }
 static WINAPI LONG tt_RegEnumValueW(HANDLE k, DWORD i, LPWSTR n, DWORD *nl, DWORD *r, DWORD *t, BYTE *d, DWORD *dl)
-{ (void)r; return enum_value(k, i, (char16_t *)n, nullptr, nl, t, d, dl, false); }
+{ TT_REG_CALL; (void)r; return enum_value(k, i, (char16_t *)n, nullptr, nl, t, d, dl, false); }
 static WINAPI LONG tt_RegEnumValueA(HANDLE k, DWORD i, LPSTR n, DWORD *nl, DWORD *r, DWORD *t, BYTE *d, DWORD *dl)
-{ (void)r; return enum_value(k, i, nullptr, n, nl, t, d, dl, true); }
+{ TT_REG_CALL; (void)r; return enum_value(k, i, nullptr, n, nl, t, d, dl, true); }
 
 static WINAPI LONG tt_RegQueryInfoKeyW(HANDLE k, LPWSTR cls, DWORD *cl, DWORD *res, DWORD *nsub, DWORD *maxsub, DWORD *maxcls,
                                        DWORD *nval, DWORD *maxvn, DWORD *maxvd, DWORD *sd, void *ft)
 {
+    TT_REG_CALL;
     (void)res;
     tt::ScopedLock l(reg.lock);
     Cr cr;
     Key *key = key_of(k, nullptr, &cr); if (!key) return no_key();
+    if (LONG e = need(k, key, KEY_QUERY)) return e;
     if (cls && cl && *cl) cls[0] = 0;
     if (cl) *cl = 0;
     DWORD ms = 0, mvn = 0, mvd = 0;
@@ -2827,20 +3081,20 @@ static WINAPI LONG tt_RegQueryInfoKeyW(HANDLE k, LPWSTR cls, DWORD *cl, DWORD *r
 }
 static WINAPI LONG tt_RegQueryInfoKeyA(HANDLE k, LPSTR cls, DWORD *cl, DWORD *res, DWORD *nsub, DWORD *maxsub, DWORD *maxcls,
                                        DWORD *nval, DWORD *maxvn, DWORD *maxvd, DWORD *sd, void *ft)
-{ if (cls && cl && *cl) cls[0] = 0; return tt_RegQueryInfoKeyW(k, nullptr, cl, res, nsub, maxsub, maxcls, nval, maxvn, maxvd, sd, ft); }
+{ TT_REG_CALL; if (cls && cl && *cl) cls[0] = 0; return tt_RegQueryInfoKeyW(k, nullptr, cl, res, nsub, maxsub, maxcls, nval, maxvn, maxvd, sd, ft); }
 
 /* transacted registry calls (Vista+): KTM transactions are not atomic here (see ktm.cpp), so these
  * operate directly on the keys */
 static WINAPI LONG tt_RegCreateKeyTransactedW(HANDLE k, LPCWSTR sub, DWORD r, LPWSTR cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp, HANDLE tx, void *ext)
-{ (void)tx; (void)ext; return tt_RegCreateKeyExW(k, sub, r, cls, opt, sam, sa, out, disp); }
+{ TT_REG_CALL; (void)tx; (void)ext; return tt_RegCreateKeyExW(k, sub, r, cls, opt, sam, sa, out, disp); }
 static WINAPI LONG tt_RegCreateKeyTransactedA(HANDLE k, LPCSTR sub, DWORD r, LPSTR cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp, HANDLE tx, void *ext)
-{ (void)tx; (void)ext; return tt_RegCreateKeyExA(k, sub, r, cls, opt, sam, sa, out, disp); }
+{ TT_REG_CALL; (void)tx; (void)ext; return tt_RegCreateKeyExA(k, sub, r, cls, opt, sam, sa, out, disp); }
 static WINAPI LONG tt_RegOpenKeyTransactedW(HANDLE k, LPCWSTR sub, DWORD opt, DWORD sam, HANDLE *out, HANDLE tx, void *ext)
-{ (void)tx; (void)ext; return tt_RegOpenKeyExW(k, sub, opt, sam, out); }
+{ TT_REG_CALL; (void)tx; (void)ext; return tt_RegOpenKeyExW(k, sub, opt, sam, out); }
 static WINAPI LONG tt_RegOpenKeyTransactedA(HANDLE k, LPCSTR sub, DWORD opt, DWORD sam, HANDLE *out, HANDLE tx, void *ext)
-{ (void)tx; (void)ext; return tt_RegOpenKeyExA(k, sub, opt, sam, out); }
+{ TT_REG_CALL; (void)tx; (void)ext; return tt_RegOpenKeyExA(k, sub, opt, sam, out); }
 static WINAPI LONG tt_RegDeleteKeyTransactedW(HANDLE k, LPCWSTR sub, DWORD sam, DWORD r, HANDLE tx, void *ext)
-{ (void)tx; (void)ext; return tt_RegDeleteKeyExW(k, sub, sam, r); }
+{ TT_REG_CALL; (void)tx; (void)ext; return tt_RegDeleteKeyExW(k, sub, sam, r); }
 /* Changes other processes make reach this process's watchers through a native thread that sleeps on
  * the futex word in registry.gen and applies them as soon as one is logged. */
 static int watcher_started;
@@ -2872,6 +3126,7 @@ static void start_watcher()
  * change, made by this process or another one */
 static WINAPI LONG tt_RegNotifyChangeKeyValue(HANDLE k, BOOL subtree, DWORD filter, HANDLE event, BOOL async)
 {
+    TT_REG_CALL;
     if ((filter & ~(0xFu | 0x10000000u /* REG_NOTIFY_THREAD_AGNOSTIC */)) || !(filter & 0xF)) return ERROR_INVALID_PARAMETER;
     if (async && !event) return ERROR_INVALID_PARAMETER;
     HANDLE own = nullptr;
@@ -2888,7 +3143,8 @@ static WINAPI LONG tt_RegNotifyChangeKeyValue(HANDLE k, BOOL subtree, DWORD filt
         Cr cr;
         Key *key = key_of(k, nullptr, &cr);
         if (!key || key->deleted) { if (own) tt_handle_close(own); return key ? ERROR_KEY_DELETED : ERROR_INVALID_HANDLE; }
-        watches.push_back({ key, cr.on && cr.mach != key ? cr.mach : nullptr, subtree != FALSE, filter & 0xF, ev.release() });
+        if (LONG e = need(k, key, KEY_NOTIFY_)) { if (own) tt_handle_close(own); return e; }
+        watches.push_back({ key, cr.on && cr.mach != key ? cr.mach : nullptr, subtree != FALSE, filter & 0xF, ev.release(), cr.on, key_births });
         start_watcher();
     }
     if (own) {
@@ -2899,13 +3155,13 @@ static WINAPI LONG tt_RegNotifyChangeKeyValue(HANDLE k, BOOL subtree, DWORD filt
     return ERROR_SUCCESS;
 }
 
-/* key security (security.cpp tt_key_sd/tt_key_store): a key reports what was set on it, what it
- * inherits from an ancestor that has a descriptor set, and otherwise what Windows reports for
- * HKLM\SOFTWARE (owner Administrators, group SYSTEM). Keys are not access-controlled; the
- * descriptors live in this process's tree (they are not written to the hive files). RegSetKeySecurity
- * stores the descriptor as given (no inheritance processing, as NtSetSecurityObject). */
+/* key security (security_objects.cpp tt_key_sd/tt_key_store): a key reports what was set on it, what it
+ * inherits from an ancestor that has a descriptor set, and otherwise Windows' defaults (see "access checks"); the
+ * descriptor is stored in the hive. RegSetKeySecurity stores it as given (no inheritance processing, as
+ * NtSetSecurityObject); both need the handle's READ_CONTROL / WRITE_DAC / WRITE_OWNER. */
 static WINAPI LONG tt_RegGetKeySecurity(HANDLE k, DWORD what, void *sd, DWORD *len)
 {
+    TT_REG_CALL;
     if (!len) return ERROR_INVALID_PARAMETER;   /* NOACCESS on Windows (the pointer is probed) */
     extern std::vector<BYTE> tt_key_sd(HANDLE k, DWORD what, DWORD *err);   /* security.cpp */
     extern bool tt_privilege_enabled(DWORD luid);
@@ -2921,6 +3177,7 @@ static WINAPI LONG tt_RegGetKeySecurity(HANDLE k, DWORD what, void *sd, DWORD *l
 }
 static WINAPI LONG tt_RegSetKeySecurity(HANDLE k, DWORD what, void *sd)
 {
+    TT_REG_CALL;
     if (!(what & 0xF)) return ERROR_INVALID_PARAMETER;
     if (!sd || ((BYTE *)sd)[0] != 1) return 1338 /* ERROR_INVALID_SECURITY_DESCR */;
     extern DWORD tt_key_store(HANDLE k, DWORD what, const void *sd, bool autoinh);   /* security.cpp */
@@ -2928,28 +3185,28 @@ static WINAPI LONG tt_RegSetKeySecurity(HANDLE k, DWORD what, void *sd)
 }
 
 /* whole trees and hive files */
-static WINAPI LONG tt_RegCopyTreeW(HANDLE s, LPCWSTR sub, HANDLE d) { return copy_tree(s, (const char16_t *)sub, d); }
-static WINAPI LONG tt_RegCopyTreeA(HANDLE s, LPCSTR sub, HANDLE d) { u16 w = from_a(sub); return copy_tree(s, sub ? w.c_str() : nullptr, d); }
-static WINAPI LONG tt_RegRenameKey(HANDLE k, LPCWSTR sub, LPCWSTR to) { return rename_key(k, (const char16_t *)sub, (const char16_t *)to); }
-static WINAPI LONG tt_RegSaveKeyW(HANDLE k, LPCWSTR file, void *sa) { (void)sa; return save_key(k, (const char16_t *)file); }
-static WINAPI LONG tt_RegSaveKeyA(HANDLE k, LPCSTR file, void *sa) { (void)sa; u16 w = from_a(file); return save_key(k, file ? w.c_str() : nullptr); }
+static WINAPI LONG tt_RegCopyTreeW(HANDLE s, LPCWSTR sub, HANDLE d) { TT_REG_CALL; return copy_tree(s, (const char16_t *)sub, d); }
+static WINAPI LONG tt_RegCopyTreeA(HANDLE s, LPCSTR sub, HANDLE d) { TT_REG_CALL; u16 w = from_a(sub); return copy_tree(s, sub ? w.c_str() : nullptr, d); }
+static WINAPI LONG tt_RegRenameKey(HANDLE k, LPCWSTR sub, LPCWSTR to) { TT_REG_CALL; return rename_key(k, (const char16_t *)sub, (const char16_t *)to); }
+static WINAPI LONG tt_RegSaveKeyW(HANDLE k, LPCWSTR file, void *sa) { TT_REG_CALL; (void)sa; return save_key(k, (const char16_t *)file); }
+static WINAPI LONG tt_RegSaveKeyA(HANDLE k, LPCSTR file, void *sa) { TT_REG_CALL; (void)sa; u16 w = from_a(file); return save_key(k, file ? w.c_str() : nullptr); }
 /* REG_STANDARD_FORMAT 1, REG_LATEST_FORMAT 2, REG_NO_COMPRESSION 4: one format here */
 static WINAPI LONG tt_RegSaveKeyExW(HANDLE k, LPCWSTR file, void *sa, DWORD flags)
-{ (void)sa; if (flags != 1 && flags != 2 && flags != 4) return ERROR_INVALID_PARAMETER; return save_key(k, (const char16_t *)file); }
+{ TT_REG_CALL; (void)sa; if (flags != 1 && flags != 2 && flags != 4) return ERROR_INVALID_PARAMETER; return save_key(k, (const char16_t *)file); }
 static WINAPI LONG tt_RegSaveKeyExA(HANDLE k, LPCSTR file, void *sa, DWORD flags)
-{ u16 w = from_a(file); (void)sa; if (flags != 1 && flags != 2 && flags != 4) return ERROR_INVALID_PARAMETER; return save_key(k, file ? w.c_str() : nullptr); }
-static WINAPI LONG tt_RegRestoreKeyW(HANDLE k, LPCWSTR file, DWORD flags) { return restore_key(k, (const char16_t *)file, flags); }
-static WINAPI LONG tt_RegRestoreKeyA(HANDLE k, LPCSTR file, DWORD flags) { u16 w = from_a(file); return restore_key(k, file ? w.c_str() : nullptr, flags); }
-static WINAPI LONG tt_RegLoadKeyW(HANDLE k, LPCWSTR sub, LPCWSTR file) { return load_key(k, (const char16_t *)sub, (const char16_t *)file); }
+{ TT_REG_CALL; u16 w = from_a(file); (void)sa; if (flags != 1 && flags != 2 && flags != 4) return ERROR_INVALID_PARAMETER; return save_key(k, file ? w.c_str() : nullptr); }
+static WINAPI LONG tt_RegRestoreKeyW(HANDLE k, LPCWSTR file, DWORD flags) { TT_REG_CALL; return restore_key(k, (const char16_t *)file, flags); }
+static WINAPI LONG tt_RegRestoreKeyA(HANDLE k, LPCSTR file, DWORD flags) { TT_REG_CALL; u16 w = from_a(file); return restore_key(k, file ? w.c_str() : nullptr, flags); }
+static WINAPI LONG tt_RegLoadKeyW(HANDLE k, LPCWSTR sub, LPCWSTR file) { TT_REG_CALL; return load_key(k, (const char16_t *)sub, (const char16_t *)file); }
 static WINAPI LONG tt_RegLoadKeyA(HANDLE k, LPCSTR sub, LPCSTR file)
-{ u16 s = from_a(sub), f = from_a(file); return load_key(k, sub ? s.c_str() : nullptr, file ? f.c_str() : nullptr); }
-static WINAPI LONG tt_RegUnLoadKeyW(HANDLE k, LPCWSTR sub) { return unload_key(k, (const char16_t *)sub); }
-static WINAPI LONG tt_RegUnLoadKeyA(HANDLE k, LPCSTR sub) { u16 s = from_a(sub); return unload_key(k, sub ? s.c_str() : nullptr); }
-static WINAPI LONG tt_RegLoadAppKeyW(LPCWSTR file, HANDLE *out, DWORD sam, DWORD opt, DWORD res) { (void)sam; return load_app_key((const char16_t *)file, out, opt, res); }
-static WINAPI LONG tt_RegLoadAppKeyA(LPCSTR file, HANDLE *out, DWORD sam, DWORD opt, DWORD res) { (void)sam; u16 f = from_a(file); return load_app_key(file ? f.c_str() : nullptr, out, opt, res); }
-static WINAPI LONG tt_RegReplaceKeyW(HANDLE k, LPCWSTR sub, LPCWSTR nf, LPCWSTR of) { return replace_key(k, (const char16_t *)sub, (const char16_t *)nf, (const char16_t *)of); }
+{ TT_REG_CALL; u16 s = from_a(sub), f = from_a(file); return load_key(k, sub ? s.c_str() : nullptr, file ? f.c_str() : nullptr); }
+static WINAPI LONG tt_RegUnLoadKeyW(HANDLE k, LPCWSTR sub) { TT_REG_CALL; return unload_key(k, (const char16_t *)sub); }
+static WINAPI LONG tt_RegUnLoadKeyA(HANDLE k, LPCSTR sub) { TT_REG_CALL; u16 s = from_a(sub); return unload_key(k, sub ? s.c_str() : nullptr); }
+static WINAPI LONG tt_RegLoadAppKeyW(LPCWSTR file, HANDLE *out, DWORD sam, DWORD opt, DWORD res) { TT_REG_CALL; (void)sam; return load_app_key((const char16_t *)file, out, opt, res); }
+static WINAPI LONG tt_RegLoadAppKeyA(LPCSTR file, HANDLE *out, DWORD sam, DWORD opt, DWORD res) { TT_REG_CALL; (void)sam; u16 f = from_a(file); return load_app_key(file ? f.c_str() : nullptr, out, opt, res); }
+static WINAPI LONG tt_RegReplaceKeyW(HANDLE k, LPCWSTR sub, LPCWSTR nf, LPCWSTR of) { TT_REG_CALL; return replace_key(k, (const char16_t *)sub, (const char16_t *)nf, (const char16_t *)of); }
 static WINAPI LONG tt_RegReplaceKeyA(HANDLE k, LPCSTR sub, LPCSTR nf, LPCSTR of)
-{ u16 s = from_a(sub), n = from_a(nf), o = from_a(of); return replace_key(k, sub ? s.c_str() : nullptr, nf ? n.c_str() : nullptr, of ? o.c_str() : nullptr); }
+{ TT_REG_CALL; u16 s = from_a(sub), n = from_a(nf), o = from_a(of); return replace_key(k, sub ? s.c_str() : nullptr, nf ? n.c_str() : nullptr, of ? o.c_str() : nullptr); }
 
 /* RegQueryMultipleValues: the values one after the other in the buffer; ERROR_MORE_DATA and the
  * total size when it is too small */
@@ -2975,19 +3232,20 @@ static LONG query_multiple(V *list, DWORD n, BYTE *buf, DWORD *total, Q query)
     return buf && *total <= max ? ERROR_SUCCESS : ERROR_MORE_DATA;
 }
 static WINAPI LONG tt_RegQueryMultipleValuesW(HANDLE k, VALENTW_ *list, DWORD n, LPWSTR buf, DWORD *total)
-{ return query_multiple(list, n, (BYTE *)buf, total, [k](WCHAR *name, DWORD *t, BYTE *d, DWORD *l) { return query_value(k, (const char16_t *)name, t, d, l, false); }); }
+{ TT_REG_CALL; return query_multiple(list, n, (BYTE *)buf, total, [k](WCHAR *name, DWORD *t, BYTE *d, DWORD *l) { return query_value(k, (const char16_t *)name, t, d, l, false); }); }
 static WINAPI LONG tt_RegQueryMultipleValuesA(HANDLE k, VALENTA_ *list, DWORD n, LPSTR buf, DWORD *total)
-{ return query_multiple(list, n, (BYTE *)buf, total, [k](char *name, DWORD *t, BYTE *d, DWORD *l) { u16 w = from_a(name); return query_value(k, name ? w.c_str() : nullptr, t, d, l, true); }); }
+{ TT_REG_CALL; return query_multiple(list, n, (BYTE *)buf, total, [k](char *name, DWORD *t, BYTE *d, DWORD *l) { u16 w = from_a(name); return query_value(k, name ? w.c_str() : nullptr, t, d, l, true); }); }
 
 static WINAPI LONG tt_RegLoadMUIStringW(HANDLE k, LPCWSTR value, LPWSTR buf, DWORD bytes, DWORD *needed, DWORD flags, LPCWSTR dir)
-{ return load_mui_string(k, (const char16_t *)value, buf, bytes, needed, flags, (const char16_t *)dir); }
+{ TT_REG_CALL; return load_mui_string(k, (const char16_t *)value, buf, bytes, needed, flags, (const char16_t *)dir); }
 /* not supported on Windows either */
 static WINAPI LONG tt_RegLoadMUIStringA(HANDLE k, LPCSTR v, LPSTR b, DWORD n, DWORD *need, DWORD f, LPCSTR d)
-{ (void)k; (void)v; (void)b; (void)n; (void)need; (void)f; (void)d; return ERROR_CALL_NOT_IMPLEMENTED; }
+{ TT_REG_CALL; (void)k; (void)v; (void)b; (void)n; (void)need; (void)f; (void)d; return ERROR_CALL_NOT_IMPLEMENTED; }
 
 /* the local machine only: no name, or this computer's name (with or without "\\") */
 static WINAPI LONG tt_RegConnectRegistryW(LPCWSTR machine, HANDLE k, HANDLE *out)
 {
+    TT_REG_CALL;
     if (!out) return ERROR_INVALID_PARAMETER;
     if (machine && *machine) {
         const WCHAR *m = machine;
@@ -3004,21 +3262,23 @@ static WINAPI LONG tt_RegConnectRegistryW(LPCWSTR machine, HANDLE k, HANDLE *out
     *out = k;
     return ERROR_SUCCESS;
 }
-static WINAPI LONG tt_RegConnectRegistryA(LPCSTR machine, HANDLE k, HANDLE *out) { u16 m = from_a(machine); return tt_RegConnectRegistryW(machine ? (LPCWSTR)m.c_str() : nullptr, k, out); }
+static WINAPI LONG tt_RegConnectRegistryA(LPCSTR machine, HANDLE k, HANDLE *out) { TT_REG_CALL; u16 m = from_a(machine); return tt_RegConnectRegistryW(machine ? (LPCWSTR)m.c_str() : nullptr, k, out); }
 /* HKCU\Software\Classes: the user's part of HKCR */
 static WINAPI LONG tt_RegOpenUserClassesRoot(HANDLE token, DWORD opt, DWORD sam, HANDLE *out)
 {
-    (void)token; (void)sam;
+    TT_REG_CALL;
+    (void)token;
     if (opt) return ERROR_INVALID_PARAMETER;
-    return open_key(HKEY_CURRENT_USER, u"Software\\Classes", true, out, nullptr);
+    return open_key(HKEY_CURRENT_USER, u"Software\\Classes", true, out, nullptr, false, sam);
 }
 /* registry reflection between the 32- and 64-bit views ended with Windows 7: the views are kept apart (see
  * "WOW64 registry views"), nothing is reflected */
 static LONG reflection_key(HANDLE k) { tt::ScopedLock l(reg.lock); return key_of(k) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE; }
-static WINAPI LONG tt_RegDisableReflectionKey(HANDLE k) { return reflection_key(k); }
-static WINAPI LONG tt_RegEnableReflectionKey(HANDLE k) { return reflection_key(k); }
+static WINAPI LONG tt_RegDisableReflectionKey(HANDLE k) { TT_REG_CALL; return reflection_key(k); }
+static WINAPI LONG tt_RegEnableReflectionKey(HANDLE k) { TT_REG_CALL; return reflection_key(k); }
 static WINAPI LONG tt_RegQueryReflectionKey(HANDLE k, BOOL *disabled)
 {
+    TT_REG_CALL;
     if (!disabled) return ERROR_INVALID_PARAMETER;
     LONG r = reflection_key(k);
     if (!r) *disabled = TRUE;

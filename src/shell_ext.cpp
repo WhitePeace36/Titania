@@ -123,6 +123,7 @@ template <class F> static F adv(const char *n) { return (F)tt_builtin_lookup("ad
 /* a string value of root\sub (REG_EXPAND_SZ expanded, as ShellExecute does); false when missing */
 static bool reg_str(HANDLE root, const std::u16string &sub, const char16_t *name, std::u16string *out)
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     std::vector<WCHAR> buf(512);
     for (int tries = 0; tries < 4; tries++) {
         DWORD len = (DWORD)(buf.size() * sizeof(WCHAR));
@@ -138,6 +139,7 @@ static bool reg_str(HANDLE root, const std::u16string &sub, const char16_t *name
  * exists), else "open", else the first verb (Windows' order) */
 static bool class_verb(HANDLE root, const std::u16string &base, const std::u16string &verb, std::u16string *cmd)
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     std::u16string shell = base.empty() ? u"shell" : base + u"\\shell";
     if (!verb.empty()) return reg_str(root, shell + u"\\" + verb + u"\\command", nullptr, cmd);
     std::u16string def;

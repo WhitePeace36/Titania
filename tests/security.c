@@ -1955,7 +1955,9 @@ static void test_creation_sd_r2(void)
         len = sizeof buf; CHECK(RegGetKeySecurity(k, DACL_SECURITY_INFORMATION, buf, &len) == 0 && SDDL_IS(sd_str(buf, DACL_SECURITY_INFORMATION), "D:(A;CI;KA;;;WD)(A;;KR;;;BU)"));
         CHECK(RegCreateKeyExA(k, "child", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &c, &disp) == 0);
         CHECK(SDDL_IS(handle_sd_str(c, SE_REGISTRY_KEY, DACL_SECURITY_INFORMATION), "D:AI(A;CIID;KA;;;WD)"));
-        CHECK(SDDL_IS(handle_sd_str(c, SE_REGISTRY_KEY, OWNER_SECURITY_INFORMATION), "O:BA"));
+        /* owned by Administrators for an elevated caller, by the user for the filtered token (Windows: the token's owner) */
+        { const char *o = handle_sd_str(c, SE_REGISTRY_KEY, OWNER_SECURITY_INFORMATION);
+          CHECK(uac ? !strncmp(o, "O:S-1-5-21-", 11) : SDDL_IS(o, "O:BA")); }
         { PSECURITY_DESCRIPTOR x = NULL; PACL d = NULL;
           CHECK(GetNamedSecurityInfoA("CURRENT_USER\\Software\\TitaniaSdTest\\child", SE_REGISTRY_KEY, DACL_SECURITY_INFORMATION, NULL, NULL, &d, NULL, &x) == 0);
           CHECK(SDDL_IS(sd_str(x, DACL_SECURITY_INFORMATION), "D:AI(A;CIID;KA;;;WD)")); LocalFree(x);
@@ -2188,11 +2190,20 @@ static void test_review_r2(void)
         CHECK(CreatePrivateObjectSecurity(&sd, NULL, &out, FALSE, imp, &map)); DestroyPrivateObjectSecurity(&out);   /* a non-container takes none of them */
         SECURITY_DESCRIPTOR ksd; InitializeSecurityDescriptor(&ksd, 1); SetSecurityDescriptorDacl(&ksd, TRUE, big, FALSE);   /* no owner: WD may not own a key */
         SECURITY_ATTRIBUTES sa = { sizeof sa, &ksd, FALSE }; HKEY k, ch; DWORD disp; BYTE buf[256]; DWORD len = sizeof buf;
+        { PSECURITY_DESCRIPTOR all = sddl_sd("D:(A;CI;KA;;;WD)");   /* left by an interrupted run */
+          if (!RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\TitaniaSdBig", 0, WRITE_DAC, &k)) { RegSetKeySecurity(k, DACL_SECURITY_INFORMATION, all); RegCloseKey(k); }
+          LocalFree(all); }
         RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\TitaniaSdBig");
         CHECK(RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\TitaniaSdBig", 0, NULL, 0, KEY_ALL_ACCESS, &sa, &k, &disp) == 0);
         CHECK(RegCreateKeyExA(k, "child", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &ch, &disp) == 0);
         CHECK(RegGetKeySecurity(ch, DACL_SECURITY_INFORMATION, buf, &len) == ERROR_INVALID_ACL);
-        RegCloseKey(ch); RegCloseKey(k); RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\TitaniaSdBig");
+        /* its DACL (CREATOR OWNER only, not substituted in an explicit one) grants nothing on the key itself: the
+         * owner's implicit WRITE_DAC lets it be deleted (Windows: RegDeleteTree is denied before) */
+        RegCloseKey(ch); RegCloseKey(k);
+        { PSECURITY_DESCRIPTOR all = sddl_sd("D:(A;CI;KA;;;WD)");
+          CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\TitaniaSdBig", 0, WRITE_DAC, &k) == 0 && RegSetKeySecurity(k, DACL_SECURITY_INFORMATION, all) == 0);
+          RegCloseKey(k); LocalFree(all); }
+        CHECK(RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\TitaniaSdBig") == 0);
         free(big);
     }
     /* M2: a condition token whose length would wrap a 32-bit bounds check */

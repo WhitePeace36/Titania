@@ -287,6 +287,7 @@ typedef LONG (WINAPI *RegEnumValueW_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *,
 typedef LONG (WINAPI *RegCloseKey_t)(HANDLE);
 template <class F> void enum_hklm_values(const char16_t *path, F fn)
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     auto open = (RegOpenKeyExW_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
     auto enumv = (RegEnumValueW_t)tt_builtin_lookup("advapi32", "RegEnumValueW");
     auto close = (RegCloseKey_t)tt_builtin_lookup("advapi32", "RegCloseKey");

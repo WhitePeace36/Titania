@@ -495,6 +495,8 @@ HANDLE reg_child(HANDLE k, const char *name, bool create)
     HANDLE h = nullptr;
     LONG r = create ? api<reg_create_t>("advapi32", "RegCreateKeyExW")(k, w.data(), 0, nullptr, 0, 0xF003F, nullptr, &h, nullptr)
                     : api<reg_open_t>("advapi32", "RegOpenKeyExW")(k, w.data(), 0, 0xF003F, &h);
+    /* a store the caller may only read (the machine's, unelevated): read it, as Windows does */
+    if (r == 5 /* ERROR_ACCESS_DENIED */ && !create) r = api<reg_open_t>("advapi32", "RegOpenKeyExW")(k, w.data(), 0, 0x20019 /* KEY_READ */, &h);
     return r ? nullptr : h;
 }
 std::string hex_upper(const BYTE *d, size_t n) { static const char hx[] = "0123456789ABCDEF"; std::string s; for (size_t i = 0; i < n; i++) { s += hx[d[i] >> 4]; s += hx[d[i] & 15]; } return s; }
@@ -562,9 +564,12 @@ store *reg_store(HANDLE key, DWORD flags)
     /* our own handle: the caller may close theirs */
     HANDLE dup = nullptr;
     WCHAR empty = 0;
-    if (api<reg_open_t>("advapi32", "RegOpenKeyExW")(key, &empty, 0, s->readonly ? 0x20019 : 0xF003F, &dup)) { delete s; return nullptr; }
+    LONG r = api<reg_open_t>("advapi32", "RegOpenKeyExW")(key, &empty, 0, s->readonly ? 0x20019 : 0xF003F, &dup);
+    bool ro = s->readonly;
+    if (r == 5 /* ERROR_ACCESS_DENIED: a store the caller may only read */ && !ro) { ro = true; r = api<reg_open_t>("advapi32", "RegOpenKeyExW")(key, &empty, 0, 0x20019, &dup); }
+    if (r) { delete s; return nullptr; }
     s->hkey = dup;
-    s->access = s->readonly ? 0 : 1;   /* CERT_ACCESS_STATE_WRITE_PERSIST_FLAG */
+    s->access = ro ? 0 : 1;   /* CERT_ACCESS_STATE_WRITE_PERSIST_FLAG */
     reg_load(s);
     return s;
 }
@@ -809,6 +814,8 @@ store *physical_store(DWORD loc, const std::string &name, DWORD flags, DWORD *er
     LONG r;
     if (flags & (OPEN_READONLY | OPEN_EXISTING)) r = api<reg_open_t>("advapi32", "RegOpenKeyExW")(loc_root(loc), w.data(), 0, flags & OPEN_READONLY ? 0x20019 : 0xF003F, &k);
     else r = api<reg_create_t>("advapi32", "RegCreateKeyExW")(loc_root(loc), w.data(), 0, nullptr, 0, 0xF003F, nullptr, &k, nullptr);
+    /* the machine's store, unelevated: opened for reading (Windows; adding to it then fails with ERROR_ACCESS_DENIED) */
+    if (r == 5 /* ERROR_ACCESS_DENIED */ && !(flags & OPEN_READONLY)) r = api<reg_open_t>("advapi32", "RegOpenKeyExW")(loc_root(loc), w.data(), 0, 0x20019, &k);
     if (r) { *err = (DWORD)r; return nullptr; }
     store *s = reg_store(k, flags);
     api<reg_close_t>("advapi32", "RegCloseKey")(k);

@@ -433,31 +433,42 @@ static WINAPI BOOL tt_AddAce(ACL_ *acl, DWORD rev, DWORD start, void *list, DWOR
     return TRUE;
 }
 static WINAPI BOOL tt_IsValidAcl(const ACL_ *acl) { return acl && (acl->AclRevision == 2 || acl->AclRevision == 4); }
-/* the security of a registry key as Windows reports it for HKLM\SOFTWARE: owned by Administrators,
- * group SYSTEM, a DACL with SYSTEM and Administrators full control and Users read access. Keys are
- * not access-controlled here; installers check these (MicrosoftEdgeUpdate.exe rolled its install
- * back when the key's owner was the user and its DACL NULL). Self-relative, only the parts asked for. */
-std::vector<BYTE> tt_key_security(DWORD what)
+/* the security of a registry key as Windows reports it for HKLM\SOFTWARE (user == false): owned by Administrators,
+ * group SYSTEM, a DACL with SYSTEM and Administrators full control and Users read access; installers check these
+ * (MicrosoftEdgeUpdate.exe rolled its install back when the key's owner was the user and its DACL NULL). In the
+ * user's hive (HKCU\Software): owned by the user (Administrators for an elevated caller, as the keys it makes), full control for the user, SYSTEM and Administrators, read access
+ * for RESTRICTED (sandboxed processes' restricting SID). Self-relative, only the parts asked for. */
+std::vector<BYTE> tt_key_security(DWORD what, bool user)
 {
     sid_buf admins = make_sid(5, { 32, 544 }), system = make_sid(5, { 18 }), users = make_sid(5, { 32, 545 });
+    sid_buf me = user_sid(), restricted = make_sid(5, { 12 });
     std::vector<BYTE> acl;
     if (what & 4) {
-        const struct { const sid_buf *sid; DWORD mask; } aces[] = { { &system, 0xF003F /* KEY_ALL_ACCESS */ }, { &admins, 0xF003F }, { &users, 0x20019 /* KEY_READ */ } };
+        struct ace_def { const sid_buf *sid; DWORD mask; };
+        const ace_def mach[] = { { &system, 0xF003F /* KEY_ALL_ACCESS */ }, { &admins, 0xF003F }, { &users, 0x20019 /* KEY_READ */ } };
+        const ace_def usr[] = { { &me, 0xF003F }, { &system, 0xF003F }, { &admins, 0xF003F }, { &restricted, 0x20019 } };
+        const ace_def *aces = user ? usr : mach;
+        int n = user ? 4 : 3;
         acl.assign(8, 0);
-        for (auto &a : aces) {
+        for (int i = 0; i < n; i++) {
+            const ace_def &a = aces[i];
             DWORD l = 8 + sid_len(a.sid->b);
             size_t at = acl.size(); acl.resize(at + l);
             acl[at] = 0; acl[at + 1] = 2 /* CONTAINER_INHERIT_ACE */; *(WORD *)&acl[at + 2] = (WORD)l; *(DWORD *)&acl[at + 4] = a.mask;
             memcpy(&acl[at + 8], a.sid->b, sid_len(a.sid->b));
         }
-        acl[0] = 2; *(WORD *)&acl[2] = (WORD)acl.size(); *(WORD *)&acl[4] = 3;
+        acl[0] = 2; *(WORD *)&acl[2] = (WORD)acl.size(); *(WORD *)&acl[4] = (WORD)n;
     }
     std::vector<BYTE> sd(20, 0);
     sd[0] = 1;
     WORD control = 0x8000 | ((what & 4) ? 0x4 : 0);   /* SE_SELF_RELATIVE, SE_DACL_PRESENT */
     *(WORD *)&sd[2] = control;
     auto put = [&](int slot, const BYTE *p, size_t n) { *(DWORD *)&sd[4 + 4 * slot] = (DWORD)sd.size(); sd.insert(sd.end(), p, p + n); };
-    if (what & 1) put(0, admins.b, sid_len(admins.b));
+    if (what & 1) {
+        sid_buf o = admins;
+        if (user) { TokRef t((HANDLE)(LONG_PTR)-6); o = t && t->elevated ? admins : me; }
+        put(0, o.b, sid_len(o.b));
+    }
     if (what & 2) put(1, system.b, sid_len(system.b));
     if (what & 4) put(3, acl.data(), acl.size());
     return sd;

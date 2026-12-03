@@ -209,6 +209,7 @@ NTSTATUS_ reg_status(LONG e)
     case 87: return ST_INVALID_PARAMETER;
     case 161: return (NTSTATUS_)0xC000003B;    /* ERROR_BAD_PATHNAME: STATUS_OBJECT_PATH_SYNTAX_BAD */
     case 183: return ST_OBJECT_NAME_COLLISION;
+    case 1314: return (NTSTATUS_)0xC0000061;   /* ERROR_PRIVILEGE_NOT_HELD: STATUS_PRIVILEGE_NOT_HELD */
     case 234: return ST_BUFFER_OVERFLOW;
     case 259: return ST_NO_MORE_ENTRIES;
     case 1009: return (NTSTATUS_)0xC000014C;   /* ERROR_BADDB: STATUS_REGISTRY_CORRUPT */
@@ -1240,6 +1241,7 @@ static DWORD nt_key_access(DWORD access)
 
 static WINAPI NTSTATUS_ tt_NtCreateKey(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, ULONG title, UNICODE_STRING *cls, ULONG opts, ULONG *disp)
 {
+    TT_REG_CALL;   /* the program's open, checked (registry.cpp) */
     (void)title; (void)cls;
     if (!out) return ST_INVALID_PARAMETER;
     HANDLE root; std::u16string sub;
@@ -1253,6 +1255,7 @@ static WINAPI NTSTATUS_ tt_NtCreateKey(HANDLE *out, DWORD access, OBJECT_ATTRIBU
 }
 static WINAPI NTSTATUS_ tt_NtOpenKeyEx(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, ULONG opts)
 {
+    TT_REG_CALL;
     (void)opts;
     if (!out) return ST_INVALID_PARAMETER;
     HANDLE root; std::u16string sub;
@@ -1265,7 +1268,7 @@ static WINAPI NTSTATUS_ tt_NtOpenKeyEx(HANDLE *out, DWORD access, OBJECT_ATTRIBU
     }
     return reg_status(rok(root, (const WCHAR *)sub.c_str(), 0, nt_key_access(access), out));
 }
-static WINAPI NTSTATUS_ tt_NtOpenKey(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa) { return tt_NtOpenKeyEx(out, access, oa, 0); }
+static WINAPI NTSTATUS_ tt_NtOpenKey(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa) { TT_REG_CALL; return tt_NtOpenKeyEx(out, access, oa, 0); }
 static WINAPI NTSTATUS_ tt_NtDeleteKey(HANDLE k)
 {
     FN(rdk, "advapi32", RegDeleteKeyW, LONG (WINAPI *RegDeleteKeyW_t)(HANDLE, const WCHAR *));
@@ -1432,9 +1435,9 @@ static WINAPI NTSTATUS_ tt_NtQueryKey(HANDLE k, int cls, void *buf, ULONG len, U
 }
 /* transactions are not atomic here (ktm.cpp): the transacted calls are the plain ones */
 static WINAPI NTSTATUS_ tt_NtCreateKeyTransacted(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, ULONG title, UNICODE_STRING *cls, ULONG opts, HANDLE tx, ULONG *disp)
-{ (void)tx; return tt_NtCreateKey(out, access, oa, title, cls, opts, disp); }
-static WINAPI NTSTATUS_ tt_NtOpenKeyTransacted(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, HANDLE tx) { (void)tx; return tt_NtOpenKeyEx(out, access, oa, 0); }
-static WINAPI NTSTATUS_ tt_NtOpenKeyTransactedEx(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, ULONG opts, HANDLE tx) { (void)tx; return tt_NtOpenKeyEx(out, access, oa, opts); }
+{ TT_REG_CALL; (void)tx; return tt_NtCreateKey(out, access, oa, title, cls, opts, disp); }
+static WINAPI NTSTATUS_ tt_NtOpenKeyTransacted(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, HANDLE tx) { TT_REG_CALL; (void)tx; return tt_NtOpenKeyEx(out, access, oa, 0); }
+static WINAPI NTSTATUS_ tt_NtOpenKeyTransactedEx(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, ULONG opts, HANDLE tx) { TT_REG_CALL; (void)tx; return tt_NtOpenKeyEx(out, access, oa, opts); }
 static WINAPI NTSTATUS_ tt_NtRenameKey(HANDLE k, UNICODE_STRING *name)
 {
     if (!name) return ST_INVALID_PARAMETER;

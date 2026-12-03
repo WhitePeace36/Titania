@@ -681,6 +681,7 @@ std::vector<MFT_REGISTER_TYPE_INFO_> types_of(const MftInfo &m, bool in)
 /* the registry entries MFTRegister wrote for a category */
 void registry_mfts(const GUID &category, std::vector<Candidate> *out)
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
     typedef LONG (WINAPI *enum_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
     typedef LONG (WINAPI *query_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);

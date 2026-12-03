@@ -997,6 +997,7 @@ static bool env_path_merge(const std::string &dirs)
  * removed. True when PATH changed. Needs a TEB. */
 bool tt_registry_environment(bool path_only)
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
     typedef LONG (WINAPI *enum_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *close_t)(HANDLE);

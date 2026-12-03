@@ -594,6 +594,7 @@ static bool vol_get(const std::u16string &name, uint32_t *v)
 /* stores v unless another process stored one first; returns what is stored */
 static uint32_t vol_put(const std::u16string &name, uint32_t v)
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     typedef LONG (WINAPI *create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
     typedef LONG (WINAPI *set_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
     typedef LONG (WINAPI *close_t)(HANDLE);
@@ -821,6 +822,7 @@ static pthread_mutex_t guid_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::string guid_cache[26];   /* (guid_lock) */
 std::string volume_guid(char letter)
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     letter = (char)toupper((unsigned char)letter);
     if (letter < 'A' || letter > 'Z') return "";
     {

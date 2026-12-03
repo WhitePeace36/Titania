@@ -1066,6 +1066,7 @@ bool tlb_load(const WCHAR *spec, Tlb &t)
 typedef LONG (WINAPI *reggetvalue_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
 bool reg_sz(const char *key, const WCHAR *value, WCHAR *out, DWORD bytes)
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     reggetvalue_t rgv = fn<reggetvalue_t>("advapi32", "RegGetValueW");
     WCHAR k[300]; tt_utf8_to_utf16(key, -1, k, 300);
     DWORD n = bytes;   /* HKCR: the merged view, per-user registrations first (src/registry.cpp) */

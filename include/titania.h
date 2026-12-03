@@ -636,7 +636,7 @@ typedef struct tt_object {
         /* registry key (registry.cpp): its node and WOW64 view (32/64); cr: opened through HKEY_CLASSES_ROOT, node is
          * the HKCU\Software\Classes half and mnode the HKLM one; cr_user: opened on the user's half (else the HKLM one); the
          * other half may be NULL or deleted, looked for again when cr_gen is stale */
-        struct { void *node; int view; void *mnode; uint32_t cr_gen; bool cr, cr_user; } key;
+        struct { void *node; int view; void *mnode; uint32_t cr_gen; bool cr, cr_user; char *pend; } key;   /* pend: an inherited/duplicated key's path, found on first use (registry.cpp) */
         struct { void *data; void (*destroy)(void *); int kind; } custom;
         struct { void *port; uint32_t queued; } iocp;   /* iocp.cpp; queued: packets waiting (a wait on the port: signaled) */
     } u;
@@ -956,6 +956,31 @@ static inline bool tt_spawn_claim_exit(struct tt_spawn_shared *sh, uint32_t code
 /* UAC emulation (security.cpp): processes started with ShellExecute's "runas" verb, and the children of
  * elevated processes, get an elevated token that includes BUILTIN\Administrators */
 extern bool tt_elevated;
+/* access checks of objects Titania checks (registry keys): off (no cost) for the full administrator's token; on for UAC's
+ * filtered token, restricted or lowered-integrity tokens and once a thread impersonates (security.cpp) */
+extern bool tt_sec_limited;
+static inline bool tt_access_limited(void) { return !tt_elevated || tt_sec_limited; }
+/* registry calls of the program: every Reg* and Nt*Key export is checked (Titania's wrappers that act for the program,
+ * SHSetValue, setupapi, msi's queries, are its calls too). Titania's own lookups that stand for the kernel and the
+ * system's services (fonts, COM activation, time zones, the SCM, the msi service) opt out with a scoped tt_reg_system
+ * around the registry calls alone (never around a call into the program's code); the outermost call is still the
+ * program's when its return address is outside Titania's code (registry.cpp) */
+extern __thread int tt_reg_depth;
+extern __thread int tt_reg_sys;
+extern __thread bool tt_reg_app;
+extern bool tt_reg_checks;   /* registry.cpp: a key has a stored descriptor (checked for the full administrator too) */
+bool tt_code_is_titania(const void *p);   /* loader.cpp: p is in Titania's own code */
+struct tt_reg_call {   /* (kept always: the registry is loaded, and descriptors found, inside the first call) */
+    explicit tt_reg_call(const void *ra) { if (!tt_reg_depth++) tt_reg_app = !tt_reg_sys || !tt_code_is_titania(ra); }
+    ~tt_reg_call() { tt_reg_depth--; }
+};
+struct tt_reg_system {
+    tt_reg_system() { tt_reg_sys++; }
+    ~tt_reg_system() { tt_reg_sys--; }
+    tt_reg_system(const tt_reg_system &) = delete;
+    tt_reg_system &operator=(const tt_reg_system &) = delete;
+};
+#define TT_REG_CALL tt_reg_call tt_reg_call_(__builtin_return_address(0))
 extern __thread bool tt_spawn_elevate;   /* set around CreateProcess by ShellExecute("runas") */
 extern __thread bool tt_spawn_deelevate; /* set around CreateProcess of Explorer (src/orpc.cpp): the filtered token */
 /* an inherited handle: fd-backed objects arrive at fd 4 + fd_slot in the child */

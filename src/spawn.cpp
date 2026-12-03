@@ -72,7 +72,7 @@ int pidfd_kill(int fd, int sig) { return (int)syscall(SYS_pidfd_send_signal, fd,
 
 static void monitor_add(tt_object *o);
 /* handles crossing a process boundary (inheritance, DuplicateHandle through the broker): an
- * object as a record plus an fd, and back. Threads, ports, keys and the like stay home. */
+ * object as a record plus an fd (a key: its path), and back. Threads, ports and the like stay home. */
 static void monitor_add(tt_object *o);
 bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *path)
 {
@@ -109,6 +109,13 @@ bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *p
         break;
     }
     case TT_OBJ_PROCESS: e->a = (uint64_t)o->u.process.pid; return true;
+    case TT_OBJ_KEY: {   /* no fd: the key's path (registry.cpp), the registry is the prefix's */
+        extern bool tt_key_export(tt_object *o, std::string *path, uint32_t *flags, int *view);
+        int view;
+        if (!tt_key_export(o.get(), path, &e->flags, &view) || path->size() >= 1000) { path->clear(); return false; }
+        e->a = (uint64_t)view;
+        return true;
+    }
     default: return false;
     }
     if (src < 0) return false;
@@ -145,6 +152,11 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
     case TT_OBJ_EVENT: case TT_OBJ_MUTEX: case TT_OBJ_SEMAPHORE: case TT_OBJ_TIMER:
         o = tt_shobj_attach(fd);
         break;
+    case TT_OBJ_KEY: {
+        extern tt_object *tt_key_import(const char *path, uint32_t flags, int view);
+        o = tt_key_import(path, e->flags, (int)e->a);
+        break;
+    }
     case TT_OBJ_PROCESS: {
         if ((pid_t)e->a == getpid()) { o = tt_object_new(TT_OBJ_PROCESS); o->u.process.pid = getpid(); o->u.process.pidfd = pidfd_open(getpid()); o->u.process.status = STILL_ACTIVE_; break; }
         int pfd = pidfd_open((pid_t)e->a);
@@ -223,7 +235,7 @@ void tt_spawn_child_init(void)
         if (efd >= 3) { main_end_fd = fcntl(efd, F_DUPFD_CLOEXEC, crt_count > 16 ? crt_count : 16); close(efd); }
     }
     for (uint32_t i = 0; tt_spawn_info->inherit_off && i < tt_spawn_info->inherit_count; i++, e++) {
-        int ifd = e->type == TT_OBJ_PROCESS ? -1 : 4 + (int)e->fd_slot;
+        int ifd = e->type == TT_OBJ_PROCESS || e->type == TT_OBJ_KEY ? -1 : 4 + (int)e->fd_slot;
         if (ifd >= 3 && ifd < crt_count && (crt[sizeof(int) + ifd] & 0x01)) {
             int nfd = fcntl(ifd, F_DUPFD_CLOEXEC, crt_count > 256 ? crt_count : 256);
             if (nfd >= 0) { close(ifd); ifd = nfd; }

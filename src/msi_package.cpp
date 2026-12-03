@@ -1482,6 +1482,12 @@ static void registry_value(const ustr &v, DWORD &type, std::vector<uint8_t> &dat
     put_sz(v);
 }
 
+/* Windows: error 1406, which ends a quiet install with 1603 (e.g. a per-user package's HKLM row, unelevated) */
+static UINT registry_error(Package *p, const ustr &key, const ustr &name)
+{
+    p->log("Registry: writing %s\\%s failed", u8(key).c_str(), u8(name).c_str());
+    return fail(p, u"Error 1406. Could not write value " + name + u" to key " + key + u". Verify that you have sufficient access to that key, or contact your support personnel.");
+}
 static UINT act_write_registry(Package *p)
 {
     if (!has_table(p, "Registry")) return ERROR_SUCCESS;
@@ -1497,13 +1503,13 @@ static UINT act_write_registry(Package *p)
         ustr value = p->format(r->str(4));
         if (!has_value && (name == u"+" || name == u"-" || name == u"*" || name.empty())) {
             if (name == u"-") continue;
-            schedule(p, [root, key, view]() { reg_set(root, key, ustr(), 0, nullptr, (DWORD)-1, view); return (UINT)ERROR_SUCCESS; });
+            schedule(p, [p, root, key, view]() { return reg_set(root, key, ustr(), 0, nullptr, (DWORD)-1, view) ? (UINT)ERROR_SUCCESS : registry_error(p, key, ustr()); });
             continue;
         }
         DWORD type; std::vector<uint8_t> data;
         registry_value(value, type, data);
         p->log("Registry: %s\\%s = %s", u8(key).c_str(), u8(name).c_str(), u8(value).c_str());
-        schedule(p, [root, key, name, type, data, view]() { reg_set(root, key, name, type, data.data(), (DWORD)data.size(), view); return (UINT)ERROR_SUCCESS; });
+        schedule(p, [p, root, key, name, type, data, view]() { return reg_set(root, key, name, type, data.data(), (DWORD)data.size(), view) ? (UINT)ERROR_SUCCESS : registry_error(p, key, name); });
     }
     return ERROR_SUCCESS;
 }
@@ -2245,6 +2251,7 @@ static UINT act_register_product(Package *p)
 UINT Package::do_action(const ustr &a)
 {
     ActionRedir redir;
+    MachineWrites machine_(per_machine());
     static const char *const nothing[] = {
         "CostInitialize", "FileCost", "InstallValidate", "ValidateProductID", "AllocateRegistrySpace", "ResolveSource", "ExecuteAction", "IsolateComponents",
         "MigrateFeatureStates", "RegisterUser", "PublishFeatures", "UnpublishFeatures", "PublishProduct", "UnpublishProduct", "CCPSearch", "RMCCPSearch",
@@ -2464,7 +2471,10 @@ UINT package_create(Database *db, const ustr &path, const ustr &cmdline, Ptr<Pac
             reg_get_str(reg_root(mach ? 2 : 1), (mach ? ustr(u"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData\\S-1-5-18\\Products\\") : u"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData\\" + user_sid() + u"\\Products\\") + squash_guid(pc) + u"\\InstallProperties", u"InstallSource", src) && !src.empty()) {
             p->props[u"SourceDir"] = with_bs(src); p->props[u"SOURCEDIR"] = with_bs(src);
         }
-        if (mach && !p->props.count(u"ALLUSERS")) { p->props[u"ALLUSERS"] = u"1"; user_folders(p.get()); }
+        /* maintenance runs in the context the product is registered in, whatever the package's ALLUSERS says
+         * (bug: a per-user product of an ALLUSERS=1 package was removed as per-machine; its HKCU keys and
+         * component registrations stayed) */
+        if (mach != p->per_machine()) { if (mach) p->props[u"ALLUSERS"] = u"1"; else p->props.erase(u"ALLUSERS"); user_folders(p.get()); }
     } else p->props[u"ProductState"] = u"-1";
     {
         tt::ScopedLock l(ui_lock);

@@ -34,6 +34,7 @@ const WCHAR *W(const ustr &s) { return (const WCHAR *)s.c_str(); }
 ustr lower(ustr s) { for (auto &c : s) c = (char16_t)towlower(c); return s; }
 bool reg_string(HKEY root, const ustr &key, const WCHAR *value, ustr *out)
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     FN("advapi32", RegGetValueW, LONG (WINAPI *)(HKEY, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *));
     WCHAR buf[520]; DWORD n = sizeof buf;
     if (RegGetValueW_(root, W(key), value, 0x2 | 0x4 /* REG_SZ, REG_EXPAND_SZ */, nullptr, buf, &n)) return false;
@@ -42,6 +43,7 @@ bool reg_string(HKEY root, const ustr &key, const WCHAR *value, ustr *out)
 }
 bool reg_dword(HKEY root, const ustr &key, const WCHAR *value, DWORD *out)
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     FN("advapi32", RegGetValueW, LONG (WINAPI *)(HKEY, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *));
     DWORD n = sizeof *out;
     return !RegGetValueW_(root, W(key), value, 0x10 /* RRF_RT_REG_DWORD */, nullptr, out, &n);

@@ -249,6 +249,7 @@ typedef LONG (WINAPI *RegDeleteTreeW_t)(HANDLE, const WCHAR *);
 const HANDLE HKLM = (HANDLE)(ULONG_PTR)0x80000002;
 void registry_write(const config &c)
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     RegCreateKeyExW_t create = adv<RegCreateKeyExW_t>("RegCreateKeyExW");
     RegSetValueExW_t set = adv<RegSetValueExW_t>("RegSetValueExW");
     RegCloseKey_t close = adv<RegCloseKey_t>("RegCloseKey");
@@ -270,6 +271,7 @@ void registry_write(const config &c)
 }
 void registry_delete(const std::string &name)
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     RegDeleteTreeW_t del = adv<RegDeleteTreeW_t>("RegDeleteTreeW");
     if (!del) return;
     tt::U16 path(("SYSTEM\\CurrentControlSet\\Services\\" + name).c_str());

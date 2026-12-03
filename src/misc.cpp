@@ -240,6 +240,7 @@ static void ensure_dir(const char *winpath)
  * expands the REG_EXPAND_SZ value. */
 static bool shell_folder_value(bool common, const char *name, char *out, size_t n)
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     typedef LONG (WINAPI *rgv_t)(HANDLE, LPCWSTR, LPCWSTR, DWORD, DWORD *, void *, DWORD *);
     static rgv_t rgv;
     if (!rgv) rgv = (rgv_t)tt_builtin_lookup("advapi32", "RegGetValueW");

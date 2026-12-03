@@ -124,6 +124,7 @@ typedef LONG (WINAPI *RegCloseKey_t)(HANDLE);
 /* the installed package's path from the package repository; false if it is not installed */
 bool installed_path(const std::u16string &full, std::u16string &path)
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     auto get = (RegGetValueW_t)tt_builtin_lookup("advapi32", "RegGetValueW");
     std::u16string sub = packages_key;
     sub += u'\\';

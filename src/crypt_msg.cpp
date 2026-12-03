@@ -748,6 +748,7 @@ struct verdict_entry { unsigned char key[32]; unsigned gen; uint64_t at; };
 uint64_t verdict_now_ms() { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000; }
 DWORD hklm_dword(const char16_t *key, const char16_t *name)
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     typedef LONG (WINAPI *reg_get_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
     DWORD v = 0, n = sizeof v;
     if (((reg_get_t)tt_builtin_lookup("advapi32", "RegGetValueW"))((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)key, (const WCHAR *)name, 0x10 /* RRF_RT_REG_DWORD */, nullptr, &v, &n)) return 0xFFFFFFFF;

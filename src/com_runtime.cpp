@@ -215,6 +215,7 @@ typedef LONG (WINAPI *reggetvalue_t)(HKEY, const WCHAR *, const WCHAR *, DWORD, 
 /* the default value of HKCR\CLSID\{clsid}\<sub>: the merged view, per-user registrations first (src/registry.cpp) */
 bool class_value(const GUID &clsid, const char *sub, WCHAR *out, DWORD bytes)
 {
+    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     static reggetvalue_t rgv;
     if (!rgv) rgv = api<reggetvalue_t>("advapi32", "RegGetValueW");
     WCHAR key[160];

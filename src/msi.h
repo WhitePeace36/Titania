@@ -402,6 +402,17 @@ bool reg_key_exists(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64);
 void reg_delete_tree(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64);
 void reg_delete_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view = REG_VIEW64);
 std::vector<ustr> reg_subkeys(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64);
+/* the writes above run as the system's own (tt_reg_system) only while a per-machine package's action runs:
+ * Windows does those in the installer service after consent; a per-user package's HKLM rows are the
+ * caller's own writes and fail unelevated (1406) */
+extern __thread int machine_writes;
+struct MachineWrites {
+    int prev;
+    explicit MachineWrites(bool on) : prev(machine_writes) { machine_writes = on; }
+    ~MachineWrites() { machine_writes = prev; }
+    MachineWrites(const MachineWrites &) = delete;
+    MachineWrites &operator=(const MachineWrites &) = delete;
+};
 std::vector<ustr> reg_values(HKEY_ root, const ustr &key, DWORD view = REG_VIEW64);
 /* whether the package is a 64-bit one (its Template summary property names a 64-bit platform) */
 bool package_64bit(Package *p);

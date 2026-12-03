@@ -897,6 +897,48 @@ static void test_msiexec_elevated(const char *pkg)
     WaitForSingleObject(pi.hProcess, 60000); GetExitCodeProcess(pi.hProcess, &ec); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
     CHECK(ec == 0);
 }
+/* MsiInstallProduct runs in the caller's process: a filtered program's per-user install writes the registry as
+ * that program, so its HKLM rows fail (Windows: error 1406, the install ends with 1603) and its HKCU rows work
+ * (bug, review 168 R1: the rows were written as the system's own, any HKLM key from the program's own .msi) */
+static BOOL hklm_test_key(REGSAM view)
+{
+    HKEY k;
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\TitaniaMsiTest", 0, KEY_READ | view, &k)) return FALSE;
+    RegCloseKey(k);
+    return TRUE;
+}
+static void test_inproc_per_user(const char *pkg)
+{
+    char user[MAX_PATH], buf[MAX_PATH], cl[MAX_PATH + 64];
+    MSIHANDLE db;
+    HKEY k;
+    DWORD n = sizeof buf;
+    MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
+    CHECK(!IsUserAnAdmin());
+    CHECK(!hklm_test_key(KEY_WOW64_64KEY) && !hklm_test_key(KEY_WOW64_32KEY));
+    /* files under the test directory: there is no rollback, the failed install leaves them */
+    path(buf, "peruser");
+    snprintf(cl, sizeof cl, "ALLUSERS=\"\" INSTALLDIR=\"%s\"", buf);
+    CHECKR(MsiInstallProductA(pkg, cl), 1603);
+    CHECK(!hklm_test_key(KEY_WOW64_64KEY) && !hklm_test_key(KEY_WOW64_32KEY));
+    cleanup_product(PRODUCT);
+    /* the same package with its rows under Root -1: HKCU for a per-user install */
+    path(user, "user.msi");
+    CHECK(CopyFileA(pkg, user, FALSE));
+    CHECKR(MsiOpenDatabaseA(user, MSIDBOPEN_TRANSACT, &db), 0);
+    CHECKR(sql(db, "UPDATE `Registry` SET `Root` = -1"), 0);
+    CHECKR(MsiDatabaseCommit(db), 0);
+    MsiCloseHandle(db);
+    CHECKR(MsiInstallProductA(user, cl), 0);
+    CHECK(!hklm_test_key(KEY_WOW64_64KEY) && !hklm_test_key(KEY_WOW64_32KEY));
+    CHECKR(RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\TitaniaMsiTest", 0, KEY_READ, &k), 0);
+    CHECKR(RegQueryValueExA(k, "Count", NULL, NULL, (BYTE *)buf, &n), 0);
+    RegCloseKey(k);
+    /* removed in the context it was installed in, though the package says ALLUSERS=1 */
+    CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
+    CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\TitaniaMsiTest", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND);
+    DeleteFileA(user);
+}
 static void test_install(const char *pkg, const char *pkg2)
 {
     char inst[MAX_PATH] = "C:\\Program Files (x86)\\Titania MSI Test", f[MAX_PATH], buf[512], cmd[1024];
@@ -2017,6 +2059,7 @@ int main(int argc, char **argv)
         path(pkg, "app.msi");
         write_package(pkg, 0);
         test_msiexec_elevated(pkg);
+        test_inproc_per_user(pkg);
         printf(fails ? "MSI MSIEXEC UAC FAILED (%d)\n" : "MSI MSIEXEC UAC OK\n", fails);
         return fails != 0;
     }

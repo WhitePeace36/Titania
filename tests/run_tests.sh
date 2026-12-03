@@ -491,9 +491,10 @@ run "threads (sync objects, SRW, CV, TLS, waits)"  "THREADS OK" env TITANIA_TICK
 run "files (paths, case-insensitivity, find, CRT)" "FILES OK"   ../titania files.exe
 run "comm (serial ports on a loopback pty: DCB, timeouts, queues, events, overlapped I/O, BuildCommDCB)" "COMM OK" env TITANIA_STRICT=1 python3 ../../tests/serial_loop.py "$TITANIA_PREFIX/dosdevices/com7" ../titania comm.exe
 run "cxx (C++ exceptions, std::thread)"             "CXX OK"     ../titania cxx.exe
-run "registry (A/W, enum, RegGetValue, defaults; running processes share changes and notifications, volatile keys, compaction, path rules)" "REGISTRY OK" ../titania registry.exe
+run "registry (A/W, enum, RegGetValue, defaults; running processes share changes and notifications, volatile keys, compaction, path rules; access checks, key handles across processes, Low integrity)" "REGISTRY OK" ../titania registry.exe
 run "registry persistence (second process)"        "REGISTRY PERSIST OK" ../titania registry.exe verify
 run "registry shared between processes (child sees parent, parent sees child, no lost writes)" "REGISTRY SHARE VERIFY OK" sh -c "../titania registry.exe share && ../titania registry.exe share-verify"
+run "registry with TITANIA_UAC=1 (access checks: HKLM read-only for the filtered token, HKCU the user's, HKCR placement, privileges)" "REGISTRY UAC OK" env TITANIA_UAC=1 ../titania registry.exe uac
 run "sockets (TCP v4/v6, select, UDP, WSAPoll, DNS)" "SOCKETS OK" ../titania sockets.exe
 run "async sockets (event select, overlapped/IOCP, AcceptEx/ConnectEx, APCs)" "SOCKASYNC OK" ../titania sockasync.exe
 run "message sockets (WSAAsyncSelect, WSAAsyncGetXByY, wsock32 ordinals)" "SOCKMSG OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania sockmsg.exe

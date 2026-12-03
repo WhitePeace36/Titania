@@ -902,23 +902,25 @@ static WINAPI HANDLE tt_SetupDiOpenDevRegKey(HANDLE h, SP_DEVINFO_DATA *dev, DWO
     else if (keytype == 2) { Info i; node_info(node_copy(ni), i); path = "SYSTEM\\CurrentControlSet\\Control\\Class\\" + guid_str(i.cls) + fmt("\\%04d", class_ordinal(ni)); }
     else { tt_set_last_error(ERROR_INVALID_FLAGS); return INVALID_HANDLE_VALUE; }
     typedef LONG (WINAPI *create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
-    create_t create = (create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
+    typedef LONG (WINAPI *set_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
+    typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+    typedef LONG (WINAPI *close_t)(HANDLE);
     tt::U16 wp(path.c_str());
-    HANDLE key = NULL;
-    LONG r = create ? create((HANDLE)(ULONG_PTR)0x80000002 /* HKLM */, wp, 0, NULL, 0, access, NULL, &key, NULL) : 2;
-    if (r) { tt_set_last_error((DWORD)r); return INVALID_HANDLE_VALUE; }
-    Node n = node_copy(ni);
-    if (keytype == 1 && n.kind == K_MONITOR && n.mon && n.mon->edid_ok) {   /* the monitor's EDID, where Windows keeps it */
-        typedef LONG (WINAPI *set_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
-        typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
-        typedef LONG (WINAPI *close_t)(HANDLE);
-        HANDLE w = NULL;
-        if (!((open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW"))((HANDLE)(ULONG_PTR)0x80000002, wp, 0, 0x20006 /* KEY_WRITE */, &w)) {
-            static const WCHAR edid_name[] = { 'E', 'D', 'I', 'D', 0 };
-            ((set_t)tt_builtin_lookup("advapi32", "RegSetValueExW"))(w, edid_name, 0, 3 /* REG_BINARY */, n.mon->edid, (DWORD)n.mon->edid_len);
+    HANDLE key = NULL, w = NULL;
+    {   /* the key as the system made it at enumeration (with the monitor's EDID, where Windows keeps it); then the
+         * caller's open, checked (an unelevated program reads it but may not write it) */
+        tt_reg_system reg_sys_;
+        if (!((create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW"))((HANDLE)(ULONG_PTR)0x80000002 /* HKLM */, wp, 0, NULL, 0, 0x20006 /* KEY_WRITE */, NULL, &w, NULL)) {
+            Node n = node_copy(ni);
+            if (keytype == 1 && n.kind == K_MONITOR && n.mon && n.mon->edid_ok) {
+                static const WCHAR edid_name[] = { 'E', 'D', 'I', 'D', 0 };
+                ((set_t)tt_builtin_lookup("advapi32", "RegSetValueExW"))(w, edid_name, 0, 3 /* REG_BINARY */, n.mon->edid, (DWORD)n.mon->edid_len);
+            }
             ((close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(w);
         }
     }
+    LONG r = ((open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW"))((HANDLE)(ULONG_PTR)0x80000002, wp, 0, access, &key);
+    if (r) { tt_set_last_error((DWORD)r); return INVALID_HANDLE_VALUE; }
     return key;
 }
 static BOOL class_guids_from_name(const std::string &name, GUID *out, DWORD size, DWORD *req)

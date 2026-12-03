@@ -180,7 +180,7 @@ static const GENERIC_MAPPING_ key_mapping = { 0x20019, 0x20006, 0x20019, 0xF003F
 struct eff_dacl { bool null = false; std::vector<BYTE> acl; WORD ctrl = 0; };
 /* what a file has stored (empty: nothing); dyn: its DACL's inherited part is live (TT_SD_DYNAMIC) */
 struct stored_t { std::vector<BYTE> sd; bool dyn = false; };
-std::vector<BYTE> tt_key_security(DWORD what);   /* (global namespace, security_sd.cpp) */
+std::vector<BYTE> tt_key_security(DWORD what, bool user = false);   /* (global namespace, security_sd.cpp) */
 /* defined in one security*.cpp file and used by the others */
 namespace tt_sec {
 sid_buf account_domain_sid(void);
@@ -210,6 +210,7 @@ uint32_t machine_part(int i);
 std::vector<BYTE> make_acl(const std::vector<BYTE> &aces, WORD n, BYTE rev = 2);
 sid_buf make_sid(uint64_t auth, std::initializer_list<DWORD> subs);
 DWORD map_generic(DWORD m, const GENERIC_MAPPING_ *g);
+DWORD object_access(const SD_ *sd, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted);
 std::vector<BYTE> mapped_acl(const ACL_ *acl, const GENERIC_MAPPING_ *map, bool drop_inherited = false, bool clear_inherited = false);
 uint32_t next_luid(void);
 const GENERIC_MAPPING_ *object_mapping(const tt_object *o);
