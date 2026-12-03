@@ -517,6 +517,8 @@ run "Winsock follow-ups (shared socket handles, network events, select checks, e
 run "Winsock robustness (bad pointers fail with WSAEFAULT, closesocket ends blocking calls, UDP and ICMP port unreachable)" "SOCKROBUST OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sockrobust.exe
 run "Directory change notifications (ReadDirectoryChangesW, FindFirstChangeNotification)" "DIRWATCH OK" ../titania dirwatch.exe
 run "IP helper (adapters, interface tables, LUIDs, notifications; DnsQuery against a loopback responder)" "IPHLPAPI OK" env TITANIA_TEST_HOOKS=1 ../titania iphlpapi.exe
+run "netprofm (Network List Manager: networks, connections, connectivity as iphlpapi reports it, connection points, cost)" "NETPROFM OK" ../titania netprofm.exe
+run "network carrier (in a network namespace: an adapter without a carrier is down in iphlpapi, absent from SIO_ADDRESS_LIST_QUERY, NLA and NLM; carrier changes fire NotifyAddrChange, SIO_ADDRESS_LIST_CHANGE, NotifyIpInterfaceChange, NLM events)" "NETCARRIER OK" sh ../../tests/netcarrier.sh "$PWD/$B"
 # HTTP(S) through libcurl: a local server on a free port (tests/http_server.py)
 #@ http
 if want http; then

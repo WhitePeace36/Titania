@@ -1767,6 +1767,7 @@ void orpc::apartment_ended(long apt)
 }
 
 void orpc::prepare_apartment(void) { sta_here(); }
+bool orpc::apartment_run_async(long apt, void (*f)(void *), void *arg) { return run_async(apt, f, arg); }
 const char *orpc::com_directory(void) { return com_ok() ? com_dir() : nullptr; }
 
 /* the class object exported for the apartment that registered it */

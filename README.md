@@ -40,7 +40,7 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | **Games: Godot 4.7.2** (official Windows build; Vulkan and D3D12 renderers). Faster than Wine 11 when CPU-bound, see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | ✅ |
 | Registry: persistent text hives, full `Reg*` A/W API, seeded Windows 10 / CPU / DirectX keys | ✅ |
 | Winsock: TCP/UDP, IPv4/IPv6, `select`/`WSAPoll`, `getaddrinfo`; `WSAEventSelect`, `WSAAsyncSelect` and the `WSAAsyncGetXByY` resolvers, wsock32 (own ordinals, Winsock 1.1), overlapped sockets on events/IOCP/APCs, `AcceptEx`/`ConnectEx`/`DisconnectEx` (epoll reactor) | ✅ |
-| IP Helper: adapters, interface tables, LUIDs, change notifications (netlink) | ✅ |
+| IP Helper: adapters, interface tables, LUIDs, change notifications (netlink); Network List Manager (netprofm) and NLA, one connected-adapter rule (carrier) across all of them | ✅ |
 | Audio: MMDevAPI/WASAPI (`IAudioClient3`, event/timer driven, clock, volume, capture, loopback, endpoint volume, sessions, hotplug) on PipeWire; waveOut/waveIn, PlaySound; builtin XAudio2 2.8/2.9 (with xWMA) and X3DAudio; DirectSound | ✅ |
 | Gamepads: XInput on evdev, hotplug, rumble, Xbox and PlayStation/Nintendo layouts, `XInputGetStateEx`; Windows.Gaming.Input, DirectInput | ✅ |
 | COM: `CoCreateInstance`/`CoGetClassObject` for builtin classes; OLE Automation (BSTR, VARIANT, SAFEARRAY) | ✅ |

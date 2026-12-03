@@ -112,6 +112,9 @@ HRESULT local_class_object(const GUID &clsid, const GUID &iid, void **out);
 void publish_class(const GUID &clsid, bool on);
 void apartment_ended(long apt);
 void prepare_apartment(void);   /* the calling STA can receive calls (CoRegisterClassObject for other processes) */
+/* runs f(arg) on apartment apt's thread (tt_com_apartment) through its message loop, in order, without waiting
+ * (now when that is the caller's or the MTA); false: the apartment is gone. f also runs when the apartment ends. */
+bool apartment_run_async(long apt, void (*f)(void *), void *arg);
 /* <runtime dir>/titania-<prefix hash>/com, a 0700 directory of this user; null: none that is safe
  * (out-of-process COM is off) */
 const char *com_directory(void);

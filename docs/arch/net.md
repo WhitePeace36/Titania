@@ -26,3 +26,12 @@ rest resolves through the group (ws2_32, mswsock). mswsock carries the NT4 name-
 (`EnumProtocols`, `GetTypeByName`/`GetNameByType` on `SVCID_TCP`/`SVCID_UDP` GUIDs from the services
 database, `GetAddressByName` as `CSADDR_INFO`) and the BSD extras (`dn_expand`, `rresvport`,
 `inet_network`). Blocking hooks answer Winsock 1.1 callers only, as on Windows.
+Network state (`src/netlist.h`): an adapter is connected when it is up with a carrier (`IFF_RUNNING`);
+iphlpapi (OperStatus), SIO_ADDRESS_LIST_QUERY, NLA (`WSALookupServiceBegin` on the NLA class) and
+netprofm (Network List Manager, one network and connection per connected adapter) all use that rule
+and the same connectivity (Internet when the kernel routes a public address through the adapter,
+RTM_GETROUTE; no NCSI probe). IP Helper's netlink monitor drives NotifyAddrChange, SIO_ADDRESS_LIST_CHANGE,
+NotifyIpInterfaceChange (the changed interface) and the NLM events (also on route changes); a link
+message counts only when an interface appears, goes or changes up/carrier state, an address message
+only when an address appears or goes (not IPv6 lifetime refreshes). NLM sinks of an STA are called on
+their thread through its message loop (orpc's apartment queue), other sinks on the monitor thread.
