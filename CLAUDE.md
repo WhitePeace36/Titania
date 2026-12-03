@@ -1,8 +1,10 @@
 # Titania: rules for AI coding sessions
 
 Titania is a Wayland-native Windows compatibility runtime for x86-64 Linux (no X11, no XWayland,
-no wineserver). Read `docs/LANGUAGE.md` and `docs/arch/README.md` first; before changing a subsystem,
-its `docs/arch/` file (map below). Testing detail: `docs/arch/testing.md`. `README.md` is for users.
+no wineserver). Before changing a subsystem, read the sections you need of its `docs/arch/` file (map
+below; `grep -n '^#' docs/arch/<file>.md` lists them). `docs/LANGUAGE.md`, `docs/arch/README.md`: background,
+only for tasks on the language rules or overall architecture (day-to-day rules are below). Testing detail:
+`docs/arch/testing.md`. `README.md` is for users.
 
 ## Source map (src/; `*_internal.h` = shared declarations of a split file group)
 - process.md: process, ntdll_thread, ntdll_vm, ntdll_sysinfo, ntdll_obj, kernel32*, seh*, codepage, nls, fiber, spawn
@@ -51,22 +53,38 @@ its `docs/arch/` file (map below). Testing detail: `docs/arch/testing.md`. `READ
   `src/authroot_*.h`, `build*/codepage_tables.inc`, `build*/vk_thunks.inc`, `build*/gl_thunks.inc`;
   also `third_party/`, `deps/`.
 
+## Reading and searching (token budget)
+- Never read a whole file in `src/` or `tests/`: `grep -n` (or Grep), then ~150 lines around the hit with
+  offset/limit; widen only if needed. Same for `tests/run_tests.sh`, `Makefile`, `README.md`,
+  `docs/arch/status.md`, `docs/IMPORT_GAPS.md`: grep a neighbouring entry (a similar `run "` line, `^TESTS`)
+  and edit there.
+- Scope every search to a directory or glob; if it may match many lines, count first (`grep -c`/`-l`), then
+  narrow. Pipe shell searches through `| head -50`.
+- Builds: `make check-affected` is quiet by default; parse compiler output with `LC_ALL=C`, for direct builds
+  `2>&1 | LC_ALL=C grep -E 'error|warning:' | head -50`.
+- Subagents: name the exact files and sections they need; paste the relevant rules into the prompt.
+
 ## Git
 - Never put a `Claude-Session` line or a session URL in commit messages.
 - Do not commit or push without the maintainer's go-ahead, unless the task explicitly asks for it.
 
 ## Language: C++20 subset (`docs/LANGUAGE.md`)
-- Every export is `WINAPI` (`ms_abi`). `TT_EXPORTS("dll", tag, TT_X(fn), ...)`; ordinal-only names are
+- `-fno-exceptions -fno-rtti`: SEH is the only unwinding across PE frames. Every export is `WINAPI`
+  (`ms_abi`); lambdas are never exported. `TT_EXPORTS("dll", tag, TT_X(fn), ...)`; ordinal-only names are
   `"#N"`. A DLL may have several tables (one per file); `titania --check-exports` finds duplicates. Groups
   share tables (`builtin_group`/`builtin_only` in loader.cpp; `api-ms-win-crt-*` -> msvcrt).
+- Startup: constructor functions only link nodes into lists; no TU reads another TU's globals.
 - COM: abstract classes with `WINAPI` virtuals, single inheritance, no virtual destructor, tear-offs
   for extra interfaces (`include/com.h`, `tt::Com<>`, `TT_COM_CLASS`).
 - Helpers in `include/titania.h`: `tt::ScopedLock`, `tt::Ref`, `tt::U8`/`tt::U16`.
 - Function-local statics are thread-safe (`src/cxa_guard.cpp`): compute a cached value in its
-  initialiser, never assign later. No dynamically initialised static in signal handlers or what they call,
-  nor in an `ms_abi` hot path without other SysV calls (use `tt_cached_builtin`).
-- An `ms_abi` function that may call SysV code spills xmm6-15: route rare slow paths through small
+  initialiser, never assign later. None dynamically initialised in an `ms_abi` hot path without other SysV
+  calls (use `tt_cached_builtin`). Signal handlers and what they call: plain code (no allocation, locks, STL
+  or dynamically initialised statics).
+- Hot paths: futex primitives stay hand-written; no STL inside `EnterCriticalSection` or a Vulkan thunk.
+  An `ms_abi` function that may call SysV code spills xmm6-15: route rare slow paths through small
   `noinline` trampolines (process.md).
+- C library headers and symbols referenced from assembly are `extern "C"`.
 
 ## Threads
 - Native threads (no TEB) never call TEB-touching functions (`SetLastError` etc.).
@@ -75,12 +93,15 @@ its `docs/arch/` file (map below). Testing detail: `docs/arch/testing.md`. `READ
   objects: `tt_shobj_lock`). Never write `tt_evs(o)->signaled` etc. without the lock.
 
 ## Verification
-- `make check-affected` (and `check32-affected`) rebuilds and runs the tests a change reaches; full
-  `make check` is the coordinator's. Never trust an old binary after a failed build. Parse compiler
-  output with `LC_ALL=C`. Open a failing test's full log only when its tail is not enough.
+- Iterating: `make check-affected` (64-bit) only. Before delivering: the test rules below,
+  `make check32-affected`, the whole-diff review. Full `make check` is the coordinator's. Never trust an
+  old binary after a failed build. Open a failing test's full log only when its tail is not enough.
 - Every API function you add or change: tests for success and failure (return value and
   `GetLastError()`/NTSTATUS/HRESULT), its misuse cases, in `tests/<subsystem>.c`. Every bug gets a
   regression test that fails without the fix. Details: docs/arch/testing.md.
+- New test program: its name in the Makefile's `TESTS` (`grep -n '^TESTS' Makefile`) and a `run "..."` line
+  next to a related test in `tests/run_tests.sh` (`grep -n 'run "<neighbour>'`); check the selection with
+  `AFFECTED_EXPLAIN=1 python3 -I tests/affected.py --files tests/<new>.c`.
 - Review your whole diff before delivering; report what the review covered and what is unverified.
 - Real implementations, not fakes. Direct3D via DXVK, VKD3D(-Proton) or Titania's code, never wined3d.
 - A commit that finishes a roadmap item updates `docs/arch/status.md`, `README.md` and, for imports,
