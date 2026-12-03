@@ -1184,6 +1184,7 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
         if (r) *r = 2;
         return TRUE;
     }
+    TT_TRACE("DeviceIoControl(%p, %#x, in %u, out %u): not supported\n", h, c, in, on);
     tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
 }
