@@ -14,6 +14,11 @@
  */
 #include "titania.h"
 #include <dirent.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/wait.h>
+#include <limits.h>
+#include <spawn.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -53,14 +58,17 @@ std::string ua(const std::string &u) { tt::UA a(u.c_str()); return a.c_str(); }
 std::string lower(std::string s) { for (char &c : s) c = (char)tolower((unsigned char)c); return s; }
 
 /* ---- the standard services ---- */
-struct std_svc { const char *name, *display; DWORD type, start; bool running; const char *binary; };
+/* host: the command line of a builtin that is a real process, started on demand (tt_service_demand_start): Windows
+ * runs it in its own svchost; it reports running while it is not (a trigger-start service) */
+struct std_svc { const char *name, *display; DWORD type, start; bool running; const char *binary; const char *host = nullptr; };
 const std_svc builtins[] = {
     { "seclogon", "Secondary Logon", 0x20, 3, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
     { "Winmgmt", "Windows Management Instrumentation", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
     { "RpcSs", "Remote Procedure Call (RPC)", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k rpcss -p" },
     { "EventLog", "Windows Event Log", 0x20, 2, true, "C:\\windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted -p" },
     { "Audiosrv", "Windows Audio", 0x20, 2, true, "C:\\windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted -p" },
-    { "Schedule", "Task Scheduler", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
+    { "Schedule", "Task Scheduler", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p",
+      "C:\\windows\\system32\\svchost.exe -k netsvcs -p -s Schedule" },   /* src/taskschd_engine.cpp */
     { "BITS", "Background Intelligent Transfer Service", 0x20, 3, true, "C:\\windows\\System32\\svchost.exe -k netsvcs -p" },
     { "wuauserv", "Windows Update", 0x20, 3, false, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
     { "CryptSvc", "Cryptographic Services", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k NetworkService -p" },
@@ -233,6 +241,7 @@ bool view_of(const svc_handle &h, view &v)
         bool run = b.running || builtin_started[h.builtin];
         v.st.state = run ? SVC_RUNNING : SVC_STOPPED; v.st.controls = run ? 1 : 0;
         v.st.pid = run ? 900 + (DWORD)h.builtin * 4 : 0;   /* a stable fake svchost PID */
+        if (b.host) { status real = read_status(b.name); if (real.state != SVC_STOPPED) { v.st = real; v.st.type = b.type; } }
         return true;
     }
     config c;
@@ -511,10 +520,111 @@ static WINAPI BOOL tt_ChangeServiceConfig2W(HANDLE h, DWORD level, void *info) {
 static WINAPI BOOL tt_ChangeServiceConfig2A(HANDLE h, DWORD level, void *info) { return change_config2(h, level, info, false); }
 
 /* ---- starting and controlling ---- */
+/* A builtin service that is a real process (std_svc::host): Windows starts it in its own svchost, whoever triggered
+ * the start. So it is not a child of the caller (M2): a top-level runtime process in a session of its own (no job, no
+ * console, no process group of the caller; not killed with a launcher's sandbox), with the prefix's default
+ * environment (the host's basic variables, none of a game's: tt_init_environment adds the Windows ones), elevated
+ * (the service's own token: svchost calls tt_token_elevate_process), stdio on /dev/null. One start at a time per
+ * prefix: <name>.lock, which the new process inherits and keeps until it serves (`running` is asked under it).
+ * wait: until it serves (the API, StartService); else fire and forget (the process-start hook: the lock taken
+ * without blocking, a start already under way is enough). Its exit is reaped by a small host thread. */
+static void *reaper(void *p) { waitpid((pid_t)(intptr_t)p, nullptr, 0); return nullptr; }
+static bool keep_env(const char *e)
+{
+    static const char *const keep[] = { "HOME=", "USER=", "LOGNAME=", "SHELL=", "PATH=", "LANG=", "LANGUAGE=", "LC_", "TZ=", "XDG_", "WAYLAND_DISPLAY=",
+                                        "DBUS_SESSION_BUS_ADDRESS=", "TMPDIR=",
+                                        /* only the runtime's own knobs a service needs (DLL lookup, token, logs, locale);
+                                         * none of a game's tuning */
+                                        "TITANIA_DLL_PATH=", "TITANIA_WINE_DLLS=", "TITANIA_DLLOVERRIDES=", "TITANIA_BUNDLED=",
+                                        "TITANIA_VCREDIST=", "TITANIA_UAC=", "TITANIA_DEBUG=", "TITANIA_LOG=", "TITANIA_STRICT=",
+                                        "TITANIA_USERNAME=", "TITANIA_LOCALE=", "TITANIA_UI_LANGUAGE=", "TITANIA_ACP=",
+                                        "TITANIA_IMAGE_CACHE", "TITANIA_SCHED_STDERR=", "TITANIA_TEST_HOOKS=" };
+    for (const char *k : keep) if (!strncmp(e, k, strlen(k))) return true;
+    return false;
+}
+bool tt_service_demand_start(const char *name, const std::vector<std::string> &args, bool (*running)(void), bool wait)
+{
+    int b = find_builtin(name);
+    if (b < 0 || !builtins[b].host) return false;
+    int fd = open((dir() + "/" + lower(name) + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd >= 0 && fd < 10) { int f2 = fcntl(fd, F_DUPFD_CLOEXEC, 10); close(fd); fd = f2; }   /* (never the child's 0-3) */
+    if (fd < 0) return false;
+    if (flock(fd, wait ? LOCK_EX : LOCK_EX | LOCK_NB)) { close(fd); return !wait; }   /* (no wait: another process starts it) */
+    if (running()) { close(fd); return true; }
+    /* the command line: the stub's Linux path and the arguments after it */
+    std::vector<std::string> words;
+    for (size_t i = 0, e; i < strlen(builtins[b].host); i = e + 1) {
+        const char *h = builtins[b].host;
+        e = i; while (h[e] && h[e] != ' ') e++;
+        words.emplace_back(h + i, e - i);
+        if (!h[e]) break;
+    }
+    char *exe = tt_win_to_unix(words[0].c_str());
+    char self[PATH_MAX]; ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (!exe || sl <= 0) { free(exe); close(fd); return false; }
+    self[sl] = 0;
+    std::string a;
+    for (const std::string &x : args) a += x + '\n';
+    write_atomic(args_path(name), a);
+    std::vector<std::string> av = { "titania", "--", exe };
+    free(exe);
+    av.insert(av.end(), words.begin() + 1, words.end());
+    extern char **environ;
+    std::vector<std::string> ev;
+    for (char **e = environ; *e; e++) if (keep_env(*e)) ev.push_back(*e);
+    ev.push_back(std::string("TITANIA_PREFIX=") + tt_prefix);
+    ev.push_back(std::string("TITANIA_SERVICE=") + builtins[b].name);
+    ev.push_back("TITANIA_SERVICE_LOCKFD=3");
+    std::vector<char *> argv, envp;
+    for (auto &x : av) argv.push_back(x.data());
+    for (auto &x : ev) envp.push_back(x.data());
+    argv.push_back(nullptr); envp.push_back(nullptr);
+    posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
+    bool quiet = !getenv("TITANIA_SCHED_STDERR");
+    for (int i = 0; i < 3; i++) if (i < 2 || quiet) posix_spawn_file_actions_addopen(&fa, i, "/dev/null", i ? O_WRONLY : O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&fa, fd, 3);
+    posix_spawn_file_actions_addclosefrom_np(&fa, 4);
+    posix_spawnattr_t at; posix_spawnattr_init(&at);
+    sigset_t none, all; sigemptyset(&none); sigfillset(&all);
+    posix_spawnattr_setsigmask(&at, &none); posix_spawnattr_setsigdefault(&at, &all);
+    posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+    pid_t pid;
+    int r = posix_spawn(&pid, self, &fa, &at, argv.data(), envp.data());
+    posix_spawn_file_actions_destroy(&fa); posix_spawnattr_destroy(&at);
+    status st; st.type = builtins[b].type; st.state = r ? SVC_STOPPED : SVC_START_PENDING; st.wait = r ? 0 : 30000; st.pid = r ? 0 : (DWORD)pid;
+    write_status(builtins[b].name, st);
+    if (r) { tt_log("%s: cannot start the service process (%s)\n", builtins[b].name, strerror(r)); close(fd); return false; }
+    TT_TRACE("%s: service process %d\n", builtins[b].name, (int)pid);
+    bool ok = true;
+    if (wait) {
+        ok = false;
+        for (int i = 0; i < 600 && !ok; i++) {
+            if (running()) { ok = true; break; }
+            int ws; if (waitpid(pid, &ws, WNOHANG) == pid) { pid = 0; break; }   /* it ended (another one serves, or it failed) */
+            usleep(50000);
+        }
+        if (!ok && pid) TT_TRACE("%s: the service process does not serve\n", builtins[b].name);
+        ok = ok || running();
+    }
+    close(fd);
+    pthread_t th; pthread_attr_t pa; pthread_attr_init(&pa); pthread_attr_setdetachstate(&pa, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&pa, 64 << 10);
+    if (pid && pthread_create(&th, &pa, reaper, (void *)(intptr_t)pid)) TT_TRACE("%s: no reaper thread\n", builtins[b].name);
+    pthread_attr_destroy(&pa);
+    return ok;
+}
+extern bool tt_sched_running(void) __attribute__((weak));   /* taskschd_engine.cpp */
+static bool sched_running(void) { return tt_sched_running && tt_sched_running(); }
+static bool host_running(int b) { return !strcasecmp(builtins[b].name, "Schedule") && sched_running(); }
 static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
 {
     svc_handle s; view v;
     if (!service_of(h, s) || !view_of(s, v)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (s.builtin >= 0 && builtins[s.builtin].host) {   /* it really starts (Low: StartService("Schedule") only marked it) */
+        if (host_running(s.builtin)) { tt_set_last_error(ERROR_SERVICE_ALREADY_RUNNING); return FALSE; }
+        if (tt_service_demand_start(builtins[s.builtin].name, args, sched_running, true)) return TRUE;
+        tt_set_last_error(ERROR_SERVICE_NEVER_STARTED);
+        return FALSE;
+    }
     if (v.st.state != SVC_STOPPED) { tt_set_last_error(ERROR_SERVICE_ALREADY_RUNNING); return FALSE; }
     if (s.builtin >= 0) { builtin_started[s.builtin] = true; return TRUE; }
     if (v.start == 4 /* SERVICE_DISABLED */) { tt_set_last_error(ERROR_SERVICE_DISABLED); return FALSE; }
