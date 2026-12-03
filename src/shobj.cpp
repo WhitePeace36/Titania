@@ -1,7 +1,7 @@
 /*
  * Kernel objects shared between Titania processes (there is no wineserver).
  *
- * An event, mutex or semaphore that another process can reach keeps its state in a page:
+ * An event, mutex, semaphore or waitable timer that another process can reach keeps its state in a page:
  *   - a memfd for an unnamed object inherited by a child (CreateProcess passes the fd)
  *   - a file in $XDG_RUNTIME_DIR/titania-<prefix hash>-<pid namespace>/ for a named object (tids and pids in the
  *     pages are the namespace's)
@@ -44,7 +44,7 @@ namespace {
 /* the page layout's version: "TSBJ" held a pthread mutex (another layout per architecture), "TSB2" a futex word.
  * A runtime that finds another version opens nothing (ERROR_INVALID_HANDLE, an inherited handle is dropped),
  * never another layout's words. */
-constexpr uint32_t PAGE_MAGIC = 0x32425354;   /* "TSB2" */
+constexpr uint32_t PAGE_MAGIC = 0x33425354;   /* "TSB3": TSB2 + the timer state (a 158 build does not wrap these pages) */
 constexpr size_t PAGE_SIZE_ = 4096;
 static_assert(sizeof(tt_shared_page) <= PAGE_SIZE_, "shared page");
 
@@ -202,6 +202,7 @@ void init_page(tt_shared_page *p, int type, const tt_object *init)
         if (type == TT_OBJ_EVENT) p->ev = init->u.event;
         else if (type == TT_OBJ_MUTEX) p->mx = init->u.mutex;
         else if (type == TT_OBJ_SEMAPHORE) p->sem = init->u.sem;
+        else if (type == TT_OBJ_TIMER) p->tm = init->u.timer.st;
     }
     __atomic_store_n(&p->magic, PAGE_MAGIC, __ATOMIC_RELEASE);
 }
@@ -216,6 +217,7 @@ tt_object *wrap(int fd, tt_shared_page *p, const char *path)   /* the caller hol
     tt_object *o = tt_object_new((int)p->type);
     o->sh = new tt_shobj{ p, fd, path ? strdup(path) : NULL, file_id(fd) };
     reg_add(o, o->sh);
+    if (o->type == TT_OBJ_TIMER) tt_timer_sync(o);   /* armed: due here too */
     return o;
 }
 
@@ -256,30 +258,85 @@ std::string ns_path(const char *kind, const char *name)
     }
     return ns_dir() + "/" + n;
 }
-/* open a namespace file and take our shared hold. *fresh: we (re)initialise it. -1 + *err on failure */
-int ns_open(const std::string &path, bool create, bool *fresh, DWORD *err)
+/* the descriptor still is the file its path names, not one its last holder unlinked meanwhile (exact: a name is
+ * linked only while absent and unlinked only under a hold, and a namespace file has no other name) */
+static bool ns_linked(int fd)
+{
+    struct stat st;
+    return !fstat(fd, &st) && st.st_nlink > 0;
+}
+/* give up a file nobody can use: a creator's that failed (it holds the exclusive lock) or one whose creator died
+ * or failed before initialising it (we hold a shared lock and no creator holds it any more). The name goes, so the
+ * next comer starts afresh (bug: a waiter got the uninitialised file: ERROR_INVALID_HANDLE, a 0-byte section or
+ * FILE_NOT_FOUND). The caller closes the descriptor. */
+static void ns_discard(int fd, const std::string &path)
+{
+    if (ns_linked(fd)) unlink(path.c_str());
+    flock(fd, LOCK_UN);
+}
+/* a new namespace file that appears under its name already locked exclusively: an anonymous file (O_TMPFILE, or a
+ * private temporary name) is locked, then linked to the name. Bug: the creator made the name with O_EXCL and locked
+ * it after; a second creator in between found an unlocked file, took it for a dead process's leftover and
+ * initialised it as well (both "created"), and the first then waited for its lock as long as the object lived.
+ * -1 + errno (EEXIST: the name exists).
+ * Test hook (TITANIA_TEST_HOOKS=1, TT_TEST_NS_CREATE_DELAY=ms): the creator waits that long with the name visible. */
+static int ns_create(const std::string &path)
+{
+    static const int delay_ms = [] { const char *h = getenv("TITANIA_TEST_HOOKS"), *d = getenv("TT_TEST_NS_CREATE_DELAY"); return h && h[0] == '1' && d ? atoi(d) : 0; }();
+    int fd = open(path.substr(0, path.rfind('/')).c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        flock(fd, LOCK_EX);
+        char p[40]; snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
+        if (!linkat(AT_FDCWD, p, AT_FDCWD, path.c_str(), AT_SYMLINK_FOLLOW)) { if (delay_ms) usleep(delay_ms * 1000); return fd; }
+        int e = errno; close(fd);
+        if (e == EEXIST) { errno = e; return -1; }
+    }
+    /* no O_TMPFILE (or no /proc): a private name, linked */
+    static unsigned seq;
+    char sfx[48];   /* '%' only appears escaped in an object's name: no Open meets this one */
+    snprintf(sfx, sizeof sfx, "%%tmp%ld.%u", (long)syscall(SYS_gettid), __atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
+    std::string tmp = path + sfx;
+    fd = open(tmp.c_str(), O_RDWR | O_CLOEXEC | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) return -1;
+    flock(fd, LOCK_EX);
+    int r = link(tmp.c_str(), path.c_str()), e = errno;
+    unlink(tmp.c_str());
+    if (r) { close(fd); errno = e; return -1; }
+    if (delay_ms) usleep(delay_ms * 1000);
+    return fd;
+}
+/* open a namespace file and take our shared hold. *fresh: we initialise it (under the exclusive lock, then
+ * downgrade); otherwise ready(fd) says its creator did. -1 + *err on failure */
+int ns_open(const std::string &path, bool create, bool *fresh, DWORD *err, bool (*ready)(int fd))
 {
     *fresh = false;
-    for (int attempt = 0; attempt < 4; attempt++) {
+    for (int attempt = 0; attempt < 16; attempt++) {
         int fd = open(path.c_str(), O_RDWR | O_CLOEXEC);
         if (fd < 0 && errno == ENOENT) {
             if (!create) { *err = ERROR_FILE_NOT_FOUND; return -1; }
-            fd = open(path.c_str(), O_RDWR | O_CLOEXEC | O_CREAT | O_EXCL, 0600);
+            fd = ns_create(path);
             if (fd < 0 && errno == EEXIST) continue;   /* lost a race: open the winner's */
             if (fd < 0) { *err = ERROR_ACCESS_DENIED; return -1; }
-            flock(fd, LOCK_EX);   /* initialise before anyone uses it */
             *fresh = true;
             return fd;
         }
         if (fd < 0) { *err = ERROR_ACCESS_DENIED; return -1; }
-        if (flock(fd, LOCK_EX | LOCK_NB) == 0) {   /* nobody holds it: left over from a dead process */
-            if (!create) { flock(fd, LOCK_UN); close(fd); *err = ERROR_FILE_NOT_FOUND; return -1; }
-            *fresh = true;
-            return fd;
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+            /* nobody holds it (a new name is locked): left over from a dead process, or its last holder is just
+             * removing it. A new object gets a new file: a process may still map this one's page. */
+            ns_discard(fd, path); close(fd);
+            if (!create) { *err = ERROR_FILE_NOT_FOUND; return -1; }
+            continue;
         }
         tt_ns_blocked++;      /* waits for a creator to finish, holding nothing: it may be stopped meanwhile (titania.h, no-suspend regions) */
-        flock(fd, LOCK_SH);
+        int r;
+        while ((r = flock(fd, LOCK_SH)) && errno == EINTR) {}   /* a handler without SA_RESTART (ws2_32's sockwake): no hold yet */
         tt_ns_blocked--;
+        if (r) { close(fd); *err = ERROR_ACCESS_DENIED; return -1; }
+        /* the holder we waited for was the last one and removed the name: the object is gone, start again (bug: we
+         * opened that orphan, which no later creator or opener of the name meets) */
+        if (!ns_linked(fd)) { flock(fd, LOCK_UN); close(fd); continue; }
+        if (!ready(fd)) { ns_discard(fd, path); close(fd); continue; }   /* its creator died or failed */
         return fd;
     }
     *err = ERROR_ACCESS_DENIED;
@@ -292,8 +349,7 @@ void ns_release(int fd, const char *path)
     tt_nosuspend_enter();
     flock(fd, LOCK_UN);
     if (path && flock(fd, LOCK_EX | LOCK_NB) == 0) {   /* we were the last holder */
-        struct stat a, b;
-        if (!fstat(fd, &a) && !stat(path, &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev) unlink(path);
+        if (ns_linked(fd)) unlink(path);
         flock(fd, LOCK_UN);
     }
     tt_nosuspend_leave();
@@ -458,7 +514,7 @@ void tt_shobj_notify(tt_object *o)
 bool tt_shobj_promote(tt_object *o)
 {
     if (o->sh) return true;
-    if (o->type != TT_OBJ_EVENT && o->type != TT_OBJ_MUTEX && o->type != TT_OBJ_SEMAPHORE) return false;
+    if (o->type != TT_OBJ_EVENT && o->type != TT_OBJ_MUTEX && o->type != TT_OBJ_SEMAPHORE && o->type != TT_OBJ_TIMER) return false;
     if (alive_token()) return false;
     int fd = memfd_create("titania-object", MFD_CLOEXEC);
     if (fd < 0 || ftruncate(fd, PAGE_SIZE_)) { if (fd >= 0) close(fd); return false; }
@@ -499,6 +555,15 @@ void tt_shobj_destroy(tt_object *o)
  * mutex: creating or opening a named object is a no-suspend region. (A thread stopped by SuspendThread between
  * ns_open and the downgrade blocked every other open of that name, in this process and in others.) */
 struct NoSuspend { NoSuspend() { tt_nosuspend_enter(); } ~NoSuspend() { tt_nosuspend_leave(); } };
+/* initialised by its creator: an object page has its magic (init_page writes it last), a section its size, a
+ * private namespace its creation id */
+static bool page_ready(int fd)
+{
+    uint32_t m = 0;
+    return pread(fd, &m, sizeof m, offsetof(tt_shared_page, magic)) == (ssize_t)sizeof m && m;
+}
+static bool section_ready(int fd) { struct stat st; return !fstat(fd, &st) && st.st_size > 0; }
+static bool pns_ready(int fd) { uint8_t id[16]; return pread(fd, id, sizeof id, 0) == (ssize_t)sizeof id; }
 tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, bool create, bool *existed, DWORD *err)
 {
     NoSuspend region;
@@ -506,11 +571,11 @@ tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, boo
     if (DWORD e = alive_token()) { *err = e; return NULL; }
     std::string path = ns_path("o.", name);
     bool fresh;
-    int fd = ns_open(path, create, &fresh, err);
+    int fd = ns_open(path, create, &fresh, err, page_ready);
     if (fd < 0) return NULL;
-    if (fresh && ftruncate(fd, PAGE_SIZE_)) { ns_release(fd, path.c_str()); close(fd); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+    if (fresh && ftruncate(fd, PAGE_SIZE_)) { ns_discard(fd, path); close(fd); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     tt_shared_page *p = (tt_shared_page *)mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (p == MAP_FAILED) { ns_release(fd, path.c_str()); close(fd); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+    if (p == MAP_FAILED) { if (fresh) ns_discard(fd, path); else ns_release(fd, path.c_str()); close(fd); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     if (fresh) {
         init_page(p, type, init);
         flock(fd, LOCK_SH);   /* downgrade: others may use it now */
@@ -539,10 +604,10 @@ int tt_named_section(const char *name, uint64_t size, bool create, bool *existed
     *existed = false;
     std::string path = ns_path("s.", name);
     bool fresh;
-    int fd = ns_open(path, create, &fresh, err);
+    int fd = ns_open(path, create, &fresh, err, section_ready);
     if (fd < 0) return -1;
     if (fresh) {
-        if (!size || ftruncate(fd, 0) || ftruncate(fd, (off_t)size)) { ns_release(fd, path.c_str()); close(fd); *err = size ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER; return -1; }
+        if (!size || ftruncate(fd, 0) || ftruncate(fd, (off_t)size)) { ns_discard(fd, path); close(fd); *err = size ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER; return -1; }
         flock(fd, LOCK_SH);
         *out_size = size;
     } else {
@@ -645,11 +710,11 @@ HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create)
     uint8_t id[16];
     {
         NoSuspend region;
-        fd = ns_open(path, create, &fresh, &err);
+        fd = ns_open(path, create, &fresh, &err, pns_ready);
         if (fd >= 0 && create && !fresh) { ns_release(fd, NULL); close(fd); fd = -1; err = ERROR_ALREADY_EXISTS; }   /* one creator */
         else if (fd >= 0 && fresh) {   /* this namespace's creation id, written under the exclusive hold */
             if (getrandom(id, sizeof id, 0) != (ssize_t)sizeof id || pwrite(fd, id, sizeof id, 0) != (ssize_t)sizeof id) {
-                ns_release(fd, path.c_str()); close(fd); fd = -1; err = ERROR_NOT_ENOUGH_MEMORY;
+                ns_discard(fd, path); close(fd); fd = -1; err = ERROR_NOT_ENOUGH_MEMORY;
             } else flock(fd, LOCK_SH);
         } else if (fd >= 0 && pread(fd, id, sizeof id, 0) != (ssize_t)sizeof id) { ns_release(fd, path.c_str()); close(fd); fd = -1; err = ERROR_FILE_NOT_FOUND; }
     }

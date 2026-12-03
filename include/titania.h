@@ -588,6 +588,9 @@ struct tt_wait_entry;   /* a waiting thread's link on one object (sync.cpp) */
 struct tt_event_state { bool manual, signaled; };
 struct tt_mutex_state { pid_t owner; DWORD recursion; bool abandoned; };
 struct tt_sem_state { LONG count, max; };
+/* waitable timers (sync.cpp): due in CLOCK_MONOTONIC ns (one clock for every process), period in ms; gen bumped by
+ * every set and cancel, fires by every expiry (the setter's completion routine runs once per expiry) */
+struct tt_timer_state { bool manual, signaled, armed; uint8_t pad_; uint32_t gen; int64_t due; int32_t period; uint32_t fires; };
 typedef struct tt_object {
     int type;
     int refs;
@@ -606,7 +609,9 @@ typedef struct tt_object {
         struct tt_event_state event;
         struct tt_mutex_state mutex;
         struct tt_sem_state sem;
-        struct { bool manual, signaled, armed; uint32_t gen; int64_t due; LONG period;   /* waitable timers (sync.cpp) */
+        struct { struct tt_timer_state st;   /* waitable timers (sync.cpp); st: in the page for shared ones (tt_tms) */
+                 int64_t ldue; bool listed;      /* this process's timer list: its key, and whether it is on it */
+                 uint32_t apc_gen, fires_seen;   /* the completion routine belongs to that set (gen), last expiry it ran for */
                  void *apc, *apc_arg; tt_thread *apc_thread; struct tt_object *next; } timer;
         /* t: a thread of this process. NULL with proc set: the primary thread of a child CreateProcess started,
          * which runs in that process (spawn.cpp): proc is its process object (a reference), tid its id, exit_code
@@ -633,7 +638,7 @@ typedef struct tt_object {
 } tt_object;
 
 /* ---- kernel objects shared between processes (shobj.cpp) ----
- * The state of a shared event/mutex/semaphore lives in a page (a memfd for inherited objects, a
+ * The state of a shared event/mutex/semaphore/timer lives in a page (a memfd for inherited objects, a
  * file in the runtime directory for named ones) guarded by a process-shared robust mutex. State
  * changes bump a shared futex word; relay threads (one per 31 objects) wait on all of them
  * (futex_waitv) and wake the local waiters, so tt_wait works unchanged. */
@@ -641,30 +646,40 @@ typedef struct tt_object {
  * types or pointers (bug, topic 158: a pthread_mutex_t here is 40 bytes on x86-64 and 24 on i386, so a 64-bit
  * process's SetEvent never woke a 32-bit waiter); magic is the layout's version (shobj.cpp) */
 struct tt_shared_page {
-    uint32_t magic, type;                     /* TT_OBJ_EVENT / MUTEX / SEMAPHORE */
+    uint32_t magic, type;                     /* TT_OBJ_EVENT / MUTEX / SEMAPHORE / TIMER */
     uint32_t seq;                             /* futex: bumped on every state change */
     uint32_t lock;                            /* futex: 0 or the owner's tid (| TT_PAGE_WAITERS), shobj.cpp */
     union { struct tt_event_state ev; struct tt_mutex_state mx; struct tt_sem_state sem; };
     uint32_t lock_pid;                        /* the lock owner's process (written right after it took the lock) */
+    struct tt_timer_state tm;                 /* TT_OBJ_TIMER (after the others: their offsets stay those of TSB2) */
 };
 static_assert(sizeof(struct tt_event_state) == 2 && sizeof(struct tt_mutex_state) == 12 && sizeof(struct tt_sem_state) == 8 &&
+              sizeof(struct tt_timer_state) == 24 && offsetof(struct tt_timer_state, due) == 8 && offsetof(struct tt_timer_state, fires) == 20 &&
               offsetof(struct tt_shared_page, ev) == 16 && offsetof(struct tt_shared_page, lock_pid) == 28 &&
-              sizeof(struct tt_shared_page) == 32, "tt_shared_page: one layout on i386 and x86-64");
+              offsetof(struct tt_shared_page, tm) == 32 && sizeof(struct tt_shared_page) == 56, "tt_shared_page: one layout on i386 and x86-64");
 /* group/slot: its relay registration; die_ms: test hook (shobj.cpp) */
 struct tt_shobj { struct tt_shared_page *p; int fd; char *path; uint64_t id; void *group; unsigned slot; int die_ms; };
 static inline struct tt_event_state *tt_evs(tt_object *o) { return o->sh ? &o->sh->p->ev : &o->u.event; }
 static inline struct tt_mutex_state *tt_mxs(tt_object *o) { return o->sh ? &o->sh->p->mx : &o->u.mutex; }
 static inline struct tt_sem_state *tt_sms(tt_object *o) { return o->sh ? &o->sh->p->sem : &o->u.sem; }
+static inline struct tt_timer_state *tt_tms(tt_object *o) { return o->sh ? &o->sh->p->tm : &o->u.timer.st; }
 void tt_shobj_lock(tt_object *o);             /* no-op for process-local objects */
 void tt_shobj_unlock(tt_object *o);
 bool tt_shobj_trylock(tt_object *o);          /* shared objects only */
 void tt_shobj_notify(tt_object *o);           /* bump the shared futex: other processes re-check */
+void tt_timer_sync(tt_object *o);             /* a shared timer changed elsewhere or arrived here: schedule it (sync.cpp) */
+void tt_timer_rundown(tt_thread *t);          /* t ended (NULL: the process exits): cancel the timers whose APC targets it */
 bool tt_shobj_promote(tt_object *o);          /* under tt_obj_lock(o): move the state into a memfd page */
 tt_object *tt_shobj_attach(int fd);           /* an inherited object: map its page */
 void tt_shobj_destroy(tt_object *o);
 void tt_shobj_unname(tt_object *o);     /* the last handle closed: the name hold goes (the page stays) */
 /* named events/mutexes/semaphores: init holds the initial state; *existed tells ERROR_ALREADY_EXISTS */
 tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, bool create, bool *existed, DWORD *err);
+/* "alias\\name" in a private namespace this process opened (CreatePrivateNamespace): the shared name it stands
+ * for (malloc'd), NULL for any other name; *err ERROR_PATH_NOT_FOUND for another name with a subdirectory
+ * (an unknown alias). tt_pns_prefix: a namespace handle's object -> the prefix of its objects' names (shobj.cpp) */
+char *tt_pns_translate(const char *name, DWORD *err);
+char *tt_pns_prefix(tt_object *o);
 /* named pagefile-backed sections: returns an fd (size from the creator) or -1 with *err */
 int tt_named_section(const char *name, uint64_t size, bool create, bool *existed, uint64_t *out_size, DWORD *err);
 /* Waitable-object locking (sync.cpp). Every object has its own lock; there is no global lock.
@@ -674,11 +689,6 @@ int tt_named_section(const char *name, uint64_t size, bool create, bool *existed
  * semantics). All of this is plain futex code: native threads without a TEB may call it. */
 void tt_obj_lock(tt_object *o);
 void tt_obj_unlock(tt_object *o);
-/* "alias\\name" in a private namespace this process opened (CreatePrivateNamespace): the shared name it stands
- * for (malloc'd), NULL for any other name; *err ERROR_PATH_NOT_FOUND for another name with a subdirectory
- * (an unknown alias). tt_pns_prefix: a namespace handle's object -> the prefix of its objects' names (shobj.cpp) */
-char *tt_pns_translate(const char *name, DWORD *err);
-char *tt_pns_prefix(tt_object *o);
 void tt_obj_wake_locked(tt_object *o);
 void tt_event_set(tt_object *o);              /* SetEvent: any thread, local or shared */
 void tt_event_reset(tt_object *o);            /* ResetEvent: any thread */
@@ -944,6 +954,7 @@ struct tt_inherit_entry {
     uint64_t a __attribute__((aligned(8))), b;   /* mapping: size, protection; process: pid (8-aligned: 32- and 64-bit processes share it) */
     uint32_t path_off, pad;                   /* file: UTF-8 unix path (0: none); pad: granted access (0: unrestricted) */
 };
+static_assert(sizeof(struct tt_inherit_entry) == 40 && offsetof(struct tt_inherit_entry, a) == 16 && offsetof(struct tt_inherit_entry, path_off) == 32, "one layout for 32- and 64-bit processes");
 int tt_topo_cpu_id(int index);   /* logical CPU index (Windows view) -> Linux CPU id, -1: none */
 extern uint64_t tt_proc_cpu_sets;   /* SetProcessDefaultCpuSets as logical indexes, 0: none (process.cpp) */
 void tt_thread_apply_affinity(tt_thread *t);   /* priority + hard affinity narrowed by the CPU sets */
@@ -956,7 +967,6 @@ void tt_spawn_main_started(DWORD tid, void *teb);
 void tt_spawn_publish_tid_early(DWORD tid);
 bool tt_spawn_child_wait_resume(const CONTEXT *init, CONTEXT *start);   /* before DLL init: honour CREATE_SUSPENDED */
 void tt_spawn_main_ended(DWORD code);
-static_assert(sizeof(struct tt_inherit_entry) == 40 && offsetof(struct tt_inherit_entry, a) == 16 && offsetof(struct tt_inherit_entry, path_off) == 32, "one layout for 32- and 64-bit processes");
 void tt_process_object_destroy(tt_object *o);
 static inline bool tt_thread_obj_remote(const tt_object *o) { return !o->u.thread.t && o->u.thread.proc; }
 /* operations on a child's primary thread (spawn.cpp): -1 / FALSE with the last error set */

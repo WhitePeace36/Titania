@@ -101,7 +101,7 @@ bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *p
         break;
     }
     case TT_OBJ_MAPPING: src = o->u.mapping.fd; e->a = o->u.mapping.size; e->b = o->u.mapping.prot; break;
-    case TT_OBJ_EVENT: case TT_OBJ_MUTEX: case TT_OBJ_SEMAPHORE: {
+    case TT_OBJ_EVENT: case TT_OBJ_MUTEX: case TT_OBJ_SEMAPHORE: case TT_OBJ_TIMER: {
         tt_obj_lock(o.get());
         bool ok = tt_shobj_promote(o.get());
         tt_obj_unlock(o.get());
@@ -136,7 +136,7 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         o = tt_object_new(TT_OBJ_MAPPING);
         o->u.mapping.fd = fd; o->u.mapping.size = e->a; o->u.mapping.prot = (DWORD)e->b;
         break;
-    case TT_OBJ_EVENT: case TT_OBJ_MUTEX: case TT_OBJ_SEMAPHORE:
+    case TT_OBJ_EVENT: case TT_OBJ_MUTEX: case TT_OBJ_SEMAPHORE: case TT_OBJ_TIMER:
         o = tt_shobj_attach(fd);
         break;
     case TT_OBJ_PROCESS: {

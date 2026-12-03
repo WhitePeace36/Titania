@@ -408,7 +408,7 @@ static WINAPI NTSTATUS tt_NtOpenTimer(HANDLE *out, ACCESS_MASK access, const OA 
     API(ot, "kernel32", OpenWaitableTimerW, HANDLE (WINAPI *OpenWaitableTimerW_t)(DWORD, BOOL, const WCHAR *));
     return opened(ot(access, (oa->Attributes & OBJ_INHERIT) != 0, wname(n)), out);
 }
-static bool timer_signaled(tt_object *o) { tt_obj_lock(o); bool s = o->u.timer.signaled; tt_obj_unlock(o); return s; }
+static bool timer_signaled(tt_object *o) { tt_obj_lock(o); tt_shobj_lock(o); bool s = tt_tms(o)->signaled; tt_shobj_unlock(o); tt_obj_unlock(o); return s; }
 /* the APC routine has the PTIMERAPCROUTINE signature; period in ms */
 static WINAPI NTSTATUS tt_NtSetTimer(HANDLE h, const LONGLONG *due, void *apc, void *ctx, BOOLEAN resume, LONG period, BOOLEAN *prev)
 {
@@ -440,10 +440,11 @@ static WINAPI NTSTATUS tt_NtQueryTimer(HANDLE h, int cls, void *buf, ULONG len, 
     if (len != 16) return ST_INFO_LENGTH_MISMATCH;
     tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_TIMER, r);
     if (st) return st;
-    tt_obj_lock(r.get());
-    bool armed = r->u.timer.armed, sig = r->u.timer.signaled;
-    int64_t due = r->u.timer.due;
-    tt_obj_unlock(r.get());
+    tt_obj_lock(r.get()); tt_shobj_lock(r.get());
+    tt_timer_state *ts = tt_tms(r.get());
+    bool armed = ts->armed, sig = ts->signaled;
+    int64_t due = ts->due;
+    tt_shobj_unlock(r.get()); tt_obj_unlock(r.get());
     int64_t left = armed ? (due - mono_ns()) / 100 : 0;
     memset(buf, 0, 16);
     *(LONGLONG *)buf = left > 0 ? left : 0;

@@ -620,7 +620,7 @@ static TT_AI bool obj_signaled(tt_object *o, pid_t tid)
 {
     switch (o->type) {
     case TT_OBJ_EVENT: return tt_evs(o)->signaled;
-    case TT_OBJ_TIMER: return o->u.timer.signaled;
+    case TT_OBJ_TIMER: return tt_tms(o)->signaled;
     case TT_OBJ_MUTEX: {
         tt_mutex_state *m = tt_mxs(o);
         if (o->sh && m->owner && m->owner != tid) ms_check_owner(m);
@@ -638,7 +638,7 @@ static TT_AI bool obj_has_more(tt_object *o)
 {
     switch (o->type) {
     case TT_OBJ_EVENT: return tt_evs(o)->signaled;
-    case TT_OBJ_TIMER: return o->u.timer.signaled;
+    case TT_OBJ_TIMER: return tt_tms(o)->signaled;
     case TT_OBJ_MUTEX: return tt_mxs(o)->owner == 0;
     case TT_OBJ_SEMAPHORE: return tt_sms(o)->count > 0;
     case TT_OBJ_IOCP: return __atomic_load_n(&o->u.iocp.queued, __ATOMIC_ACQUIRE) != 0;
@@ -651,7 +651,7 @@ static TT_AI bool obj_maybe_signaled(tt_object *o, pid_t tid)
 {
     switch (o->type) {
     case TT_OBJ_EVENT: return __atomic_load_n(&tt_evs(o)->signaled, __ATOMIC_RELAXED);
-    case TT_OBJ_TIMER: return __atomic_load_n(&o->u.timer.signaled, __ATOMIC_RELAXED);
+    case TT_OBJ_TIMER: return __atomic_load_n(&tt_tms(o)->signaled, __ATOMIC_RELAXED);
     case TT_OBJ_MUTEX: { pid_t ow = __atomic_load_n(&tt_mxs(o)->owner, __ATOMIC_RELAXED); return ow == 0 || ow == tid || o->sh; }
     case TT_OBJ_SEMAPHORE: return __atomic_load_n(&tt_sms(o)->count, __ATOMIC_RELAXED) > 0;
     case TT_OBJ_THREAD: return o->u.thread.t ? __atomic_load_n(&o->u.thread.t->finished, __ATOMIC_RELAXED) : tt_rthread_ended(o, NULL);
@@ -685,7 +685,7 @@ static TT_AI void satisfy(tt_object *o, pid_t tid, tt_thread *t)
 {
     switch (o->type) {
     case TT_OBJ_EVENT: if (!tt_evs(o)->manual) tt_evs(o)->signaled = false; break;
-    case TT_OBJ_TIMER: if (!o->u.timer.manual) o->u.timer.signaled = false; break;   /* synchronization timer */
+    case TT_OBJ_TIMER: if (!tt_tms(o)->manual) tt_tms(o)->signaled = false; break;   /* synchronization timer */
     case TT_OBJ_MUTEX: {
         tt_mutex_state *m = tt_mxs(o);
         m->abandoned = false;
@@ -755,6 +755,7 @@ void tt_obj_wake_locked(tt_object *o) { if (o->wait_head) wake_locked(o); }
 /* changes made by another process (the shobj relay thread) */
 void tt_obj_wake(tt_object *o)
 {
+    if (o->type == TT_OBJ_TIMER) tt_timer_sync(o);   /* set or cancelled there: this process's timer list follows */
     olock(o);
     if (o->wait_head) { plock(o); wake_locked(o); punlock(o); }
     ounlock(o);
@@ -1392,12 +1393,13 @@ void tt_thread_finished(tt_thread *t)
     abandon_mutexes(t);
     extern void tt_token_thread_exit(tt_thread *t);   /* security.cpp: its impersonation token (after finished: no token is set on it later) */
     tt_object *o = t->handle_obj;
-    if (!o) { __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE); tt_token_thread_exit(t); return; }
+    if (!o) { __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE); tt_token_thread_exit(t); tt_timer_rundown(t); return; }
     olock(o);
     __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE);
     if (o->wait_head) wake_locked(o);
     ounlock(o);
     tt_token_thread_exit(t);
+    tt_timer_rundown(t);
     tt_object_release(o);
 }
 /* ExitProcess stopped t for good (Windows terminates the other threads there): it ends with the
@@ -1465,7 +1467,6 @@ static HANDLE open_named_(const char *name, int type)
     return tt_handle_alloc(o);
 }
 
-static WINAPI HANDLE u8_CreateEvent(void *sa, BOOL manual, BOOL initial, LPCSTR name)
 /* "alias\\name": an object in a private namespace this process opened (shobj.cpp) */
 static HANDLE create_named(tt_object *o, const char *name, int type, const void *sa)
 {
@@ -1484,6 +1485,7 @@ static HANDLE open_named(const char *name, int type)
     return h;
 }
 
+static WINAPI HANDLE u8_CreateEvent(void *sa, BOOL manual, BOOL initial, LPCSTR name)
 {
     tt_object *o = tt_object_new(TT_OBJ_EVENT);
     tt_evs(o)->manual = manual; tt_evs(o)->signaled = initial;
@@ -1609,13 +1611,19 @@ static WINAPI BOOL tt_ReleaseSemaphore(HANDLE h, LONG n, LONG *prev)
 }
 
 /* ------------------------------------------------------------------ waitable timers
- * One native timer thread serves all armed timers: a list sorted by due time (CLOCK_MONOTONIC
- * ns) under timer_lock, and a futex it sleeps on with an absolute deadline. Lock order: object
- * lock, then timer_lock. The list holds no reference: a timer whose last reference goes away is
- * unlinked by object_destroy (closing a periodic timer stops it, as on Windows); the thread only
- * takes a reference while a timer is still alive. A re-arm or cancel bumps the timer's
- * generation, so an expiry that raced with it is dropped. Expiry signals the timer (handing it to
- * waiters) and queues the completion routine as an APC to the thread that armed it. */
+ * One native timer thread per process serves all armed timers: a list sorted by due time (CLOCK_MONOTONIC
+ * ns, the key copied to u.timer.ldue) under timer_lock, and a futex it sleeps on with an absolute deadline.
+ * Lock order: object lock, page lock (shared timers), timer_lock. The list holds no reference: a timer whose
+ * last reference goes away is unlinked by object_destroy (closing a periodic timer stops it, as on Windows);
+ * the thread only takes a reference while a timer is still alive. An expiry fires only if the timer is still
+ * armed and due (a re-arm or cancel that raced with it wins), signals the timer (handing it to waiters) and
+ * queues the completion routine as an APC to the thread that armed it.
+ * Named and inherited timers keep their state (tt_timer_state) in a shared page (shobj.cpp): every process
+ * holding one has it on its own list (a set or cancel elsewhere reaches it through the relay, tt_timer_sync),
+ * the first to see it due fires it under the page lock and the others find it fired, so a timer keeps running
+ * after the process that set it ended, as Windows' kernel timers do. The setter's process runs the
+ * completion routine for every expiry of its set (fires), whoever fired it. CLOCK_MONOTONIC is one clock for
+ * all processes. Unnamed timers stay process-local: no page, no extra cost. */
 static pthread_mutex_t timer_lock = PTHREAD_MUTEX_INITIALIZER;
 static tt_object *timer_list;
 static uint32_t timer_seq;
@@ -1623,20 +1631,43 @@ static bool timer_started;
 
 static int64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
 static uint64_t filetime_now(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (uint64_t)t.tv_sec * 10000000 + (uint64_t)t.tv_nsec / 100 + 116444736000000000ULL; }
+static void *timer_main(void *);
 
 /* timer_lock held */
 static void timer_unlink_locked(tt_object *o)
 {
+    if (!o->u.timer.listed) return;
     for (tt_object **pp = &timer_list; *pp; pp = &(*pp)->u.timer.next)
-        if (*pp == o) { *pp = o->u.timer.next; o->u.timer.next = NULL; return; }
+        if (*pp == o) { *pp = o->u.timer.next; break; }
+    o->u.timer.next = NULL; o->u.timer.listed = false;
 }
 static void timer_insert_locked(tt_object *o)
 {
+    if (!timer_started) {
+        timer_started = true;
+        pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+        pthread_attr_setstacksize(&a, 128 << 10);
+        pthread_create(&th, &a, timer_main, NULL);
+        pthread_attr_destroy(&a);
+    }
     tt_object **pp = &timer_list;
-    while (*pp && (*pp)->u.timer.due <= o->u.timer.due) pp = &(*pp)->u.timer.next;
-    o->u.timer.next = *pp; *pp = o;
+    while (*pp && (*pp)->u.timer.ldue <= o->u.timer.ldue) pp = &(*pp)->u.timer.next;
+    o->u.timer.next = *pp; *pp = o; o->u.timer.listed = true;
     __atomic_add_fetch(&timer_seq, 1, __ATOMIC_RELEASE);
     syscall(SYS_futex, &timer_seq, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+}
+/* object (and page) locked: put o on this process's list for its state's due time, or take it off */
+static void timer_sched_locked(tt_object *o)
+{
+    tt_timer_state *s = tt_tms(o);
+    pthread_mutex_lock(&timer_lock);
+    if (!s->armed) timer_unlink_locked(o);
+    else if (!o->u.timer.listed || o->u.timer.ldue != s->due) {
+        timer_unlink_locked(o);
+        o->u.timer.ldue = s->due;
+        timer_insert_locked(o);
+    }
+    pthread_mutex_unlock(&timer_lock);
 }
 void tt_timer_destroy(tt_object *o)   /* object_destroy: refs are 0 */
 {
@@ -1652,6 +1683,80 @@ static WINAPI void timer_apc_thunk(ULONG_PTR p)
     a->fn(a->arg, (DWORD)a->ft, (DWORD)(a->ft >> 32));   /* PTIMERAPCROUTINE(arg, low, high): when it fired */
     free(a);
 }
+/* object (and page) locked: an expiry of this process's set (another process may have fired it) owes its
+ * completion routine; queue it with timer_apc_queue once the locks are gone */
+static timer_apc *timer_apc_take_locked(tt_object *o, tt_thread **th)
+{
+    tt_timer_state *s = tt_tms(o);
+    if (!o->u.timer.apc || s->gen != o->u.timer.apc_gen || s->fires == o->u.timer.fires_seen) return NULL;
+    o->u.timer.fires_seen = s->fires;
+    if (!o->u.timer.apc_thread || o->u.timer.apc_thread->finished) return NULL;
+    timer_apc *apc = (timer_apc *)malloc(sizeof *apc);
+    if (!apc) return NULL;
+    apc->fn = (void (WINAPI *)(void *, DWORD, DWORD))o->u.timer.apc; apc->arg = o->u.timer.apc_arg; apc->ft = filetime_now();
+    *th = o->u.timer.apc_thread;
+    return apc;
+}
+/* a shared timer changed in another process (the relay, tt_obj_wake) or arrived here (shobj.cpp): follow it */
+void tt_timer_sync(tt_object *o)
+{
+    tt_thread *th = NULL;
+    tt_obj_lock(o); tt_shobj_lock(o);
+    timer_sched_locked(o);
+    timer_apc *apc = timer_apc_take_locked(o, &th);
+    tt_shobj_unlock(o); tt_obj_unlock(o);
+    if (apc) tt_queue_apc(th, timer_apc_thunk, (ULONG_PTR)apc);
+}
+
+/* object (and page) locked: ExTimerRundown. A timer whose completion routine targets a thread that ended is
+ * cancelled (an event-style timer, without a routine, runs on). true: it was, other processes must follow */
+static bool timer_ran_down_locked(tt_object *o)
+{
+    tt_thread *t = o->u.timer.apc_thread;
+    if (!t || !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return false;
+    tt_timer_state *s = tt_tms(o);
+    o->u.timer.apc_thread = NULL; o->u.timer.apc = NULL;
+    if (s->gen != o->u.timer.apc_gen || !s->armed) return false;   /* set again since (maybe elsewhere): not its timer */
+    s->armed = false;
+    s->gen++;
+    timer_sched_locked(o);
+    return true;
+}
+/* t ended (tt_thread_finished), or the process exits (NULL, ExitProcess): cancel the armed timers whose
+ * completion routine targets it (all with one, for NULL); a shared one stops in every process */
+void tt_timer_rundown(tt_thread *t)
+{
+    for (;;) {
+        tt_object *v[32]; int n = 0;
+        pthread_mutex_lock(&timer_lock);
+        for (tt_object *o = timer_list; o && n < 32; o = o->u.timer.next) {
+            tt_thread *at = __atomic_load_n(&o->u.timer.apc_thread, __ATOMIC_RELAXED);
+            if (!at || (t && at != t)) continue;
+            int r = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
+            while (r > 0 && !__atomic_compare_exchange_n(&o->refs, &r, r + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+            if (r > 0) v[n++] = o;
+        }
+        pthread_mutex_unlock(&timer_lock);
+        if (!n) return;
+        for (int i = 0; i < n; i++) {
+            tt_object *o = v[i];
+            tt_obj_lock(o); tt_shobj_lock(o);
+            bool changed = false;
+            tt_thread *at = o->u.timer.apc_thread;
+            if (at && (!t || at == t)) {
+                tt_timer_state *s = tt_tms(o);
+                o->u.timer.apc_thread = NULL; o->u.timer.apc = NULL;
+                if (s->gen == o->u.timer.apc_gen && s->armed) { s->armed = false; s->gen++; changed = true; }
+                timer_sched_locked(o);
+            }
+            tt_shobj_unlock(o);
+            if (changed) tt_shobj_notify(o);
+            tt_obj_unlock(o);
+            tt_object_release(o);
+        }
+        if (n < 32) return;   /* else more may match (those taken no longer do) */
+    }
+}
 
 static void *timer_main(void *)
 {
@@ -1660,40 +1765,54 @@ static void *timer_main(void *)
      * default 50 us timer slack makes every expiry late by about that much (a 280 Hz limiter
      * reached 274 fps) */
     prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);
+    /* test knob: TITANIA_TEST_TIMER_LAG_MS=N makes this thread N ms late for the first expiry it serves (a loaded
+     * or stopped process; tests/shared.c) */
+    char *lag_env = tt_env_get("TITANIA_TEST_TIMER_LAG_MS");   /* (the Windows environment: a test sets it for a child) */
+    int lag_ms = lag_env ? atoi(lag_env) : 0;
+    free(lag_env);
     for (;;) {
-        tt_object *fire[32]; uint32_t gens[32]; int n = 0;
+        tt_object *fire[32]; int n = 0;
         pthread_mutex_lock(&timer_lock);
+        if (__builtin_expect(lag_ms > 0, 0) && timer_list && timer_list->u.timer.ldue <= mono_ns()) {
+            pthread_mutex_unlock(&timer_lock);
+            usleep((useconds_t)lag_ms * 1000); lag_ms = 0;
+            continue;
+        }
         int64_t now = mono_ns();
-        while (timer_list && timer_list->u.timer.due <= now && n < 32) {
+        while (timer_list && timer_list->u.timer.ldue <= now && n < 32) {
             tt_object *o = timer_list;
-            timer_list = o->u.timer.next; o->u.timer.next = NULL;
+            timer_list = o->u.timer.next; o->u.timer.next = NULL; o->u.timer.listed = false;
             int r = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
             while (r > 0 && !__atomic_compare_exchange_n(&o->refs, &r, r + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
-            if (r > 0) { gens[n] = o->u.timer.gen; fire[n++] = o; }
+            if (r > 0) fire[n++] = o;
         }
-        int64_t next = timer_list ? timer_list->u.timer.due : -1;
+        int64_t next = timer_list ? timer_list->u.timer.ldue : -1;
         uint32_t seq = __atomic_load_n(&timer_seq, __ATOMIC_ACQUIRE);
         pthread_mutex_unlock(&timer_lock);
         for (int i = 0; i < n; i++) {
             tt_object *o = fire[i];
-            timer_apc *apc = NULL; tt_thread *apc_thread = NULL;
-            tt_obj_lock(o);
-            if (o->u.timer.armed && o->u.timer.gen == gens[i]) {
-                o->u.timer.signaled = true;
+            tt_thread *apc_thread = NULL;
+            bool fired = false;
+            tt_obj_lock(o); tt_shobj_lock(o);
+            tt_timer_state *s = tt_tms(o);
+            if (timer_ran_down_locked(o)) fired = true;   /* (notify) its APC thread ended while it was off the list */
+            else if (s->armed && s->due <= now) {   /* not re-armed, cancelled or fired elsewhere meanwhile */
+                s->signaled = true;
+                s->fires++;
+                if (s->period > 0) {   /* drift-free: from the previous due time */
+                    s->due += (int64_t)s->period * 1000000;
+                    /* late by a period or more (load, a stopped process): one period after this expiry, as
+                     * Windows re-queues it. Bug: due = now, which every holder (this one too) saw due at
+                     * once again: a burst of back-to-back expiries */
+                    if (s->due <= now) s->due = now + (int64_t)s->period * 1000000;
+                } else s->armed = false;
                 tt_obj_wake_locked(o);
-                if (o->u.timer.apc && o->u.timer.apc_thread && !o->u.timer.apc_thread->finished) {
-                    apc = (timer_apc *)malloc(sizeof *apc);
-                    apc->fn = (void (WINAPI *)(void *, DWORD, DWORD))o->u.timer.apc; apc->arg = o->u.timer.apc_arg; apc->ft = filetime_now();
-                    apc_thread = o->u.timer.apc_thread;
-                }
-                if (o->u.timer.period > 0) {   /* drift-free: from the previous due time */
-                    o->u.timer.due += (int64_t)o->u.timer.period * 1000000;
-                    if (o->u.timer.due < now) o->u.timer.due = now;   /* far behind (stopped process): no burst */
-                    pthread_mutex_lock(&timer_lock);
-                    timer_insert_locked(o);
-                    pthread_mutex_unlock(&timer_lock);
-                } else o->u.timer.armed = false;
+                fired = true;
             }
+            timer_sched_locked(o);   /* periodic, or moved by another process */
+            timer_apc *apc = timer_apc_take_locked(o, &apc_thread);
+            tt_shobj_unlock(o);
+            if (fired) tt_shobj_notify(o);
             tt_obj_unlock(o);
             if (apc) tt_queue_apc(apc_thread, timer_apc_thunk, (ULONG_PTR)apc);
             tt_object_release(o);
@@ -1706,55 +1825,26 @@ static void *timer_main(void *)
     return NULL;
 }
 
-/* Named timers live in this process's namespace index (not shared with other processes yet);
- * a name another type holds fails with ERROR_INVALID_HANDLE, an existing timer is opened with
- * ERROR_ALREADY_EXISTS */
+/* Named timers live in the shared namespace with events, mutexes and semaphores (create_named): a name another
+ * type holds fails with ERROR_INVALID_HANDLE, an existing timer is opened with ERROR_ALREADY_EXISTS */
 static WINAPI HANDLE tt_CreateWaitableTimerW(void *sa, BOOL manual, LPCWSTR name)
 {
-    if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return NULL; }
-    tt::U8 n(name && *name ? name : NULL);
-    tt_object *ex = NULL;
-    if (n) {
-        bool existed; DWORD err;
-        for (int type : { TT_OBJ_EVENT, TT_OBJ_MUTEX, TT_OBJ_SEMAPHORE })   /* the shared namespace: other types */
-            if ((ex = tt_shobj_named(type, n, NULL, false, &existed, &err))) break;
-    }
-    tt_object *o = NULL;
-    if (!ex) {
-        o = tt_object_new(TT_OBJ_TIMER);
-        o->u.timer.manual = manual;
-        if (n) { o->name = strdup(n); ex = tt_named_insert(o); }   /* atomic: two creators get one timer */
-        if (ex) { tt_object_release(o); o = NULL; }
-    }
-    if (ex) {
-        if (ex->type != TT_OBJ_TIMER) { tt_object_release(ex); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
-        HANDLE h = tt_handle_alloc_sa(ex, sa);
-        if (!h) { tt_object_release(ex); return NULL; }
-        tt_set_last_error(ERROR_ALREADY_EXISTS);
-        return h;
-    }
-    tt_object_created(o, sa);
-    HANDLE h = tt_handle_alloc_sa(o, sa);
-    if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    tt_set_last_error(0);
+    tt_object *o = tt_object_new(TT_OBJ_TIMER);
+    o->u.timer.st.manual = manual != 0;
+    char *n = tt_w2u(name, -1);
+    HANDLE h = create_named(o, n, TT_OBJ_TIMER, sa);
+    free(n);
     return h;
 }
 static WINAPI HANDLE tt_OpenWaitableTimerW(DWORD access, BOOL inherit, LPCWSTR name)
 {
     (void)access;
     if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    tt::U8 n(name);
-    tt_object *o = *n.c_str() ? named_find(n, 0) : NULL;
-    if (!o) {
-        bool existed; DWORD err;
-        for (int type : { TT_OBJ_EVENT, TT_OBJ_MUTEX, TT_OBJ_SEMAPHORE })
-            if (*n.c_str() && (o = tt_shobj_named(type, n, NULL, false, &existed, &err))) break;
-    }
-    if (!o) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
-    if (o->type != TT_OBJ_TIMER) { tt_object_release(o); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
-    HANDLE h = tt_handle_alloc(o);
-    if (!h) { tt_object_release(o); return NULL; }
-    if (inherit) tt_handle_set_flags(h, 1, 1);
+    if (!*name) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
+    char *n = tt_w2u(name, -1);
+    HANDLE h = open_named(n, TT_OBJ_TIMER);
+    free(n);
+    if (h && inherit) tt_handle_set_flags(h, 1, 1);
     return h;
 }
 static WINAPI HANDLE tt_OpenWaitableTimerA(DWORD access, BOOL inherit, LPCSTR name)
@@ -1781,26 +1871,20 @@ static WINAPI BOOL tt_SetWaitableTimer(HANDLE h, const LONGLONG *due, LONG perio
     int64_t now = mono_ns(), when;
     if (*due < 0) when = now + (-*due) * 100;
     else { int64_t d = *due - (int64_t)filetime_now(); when = now + (d > 0 ? d * 100 : 0); }
-    tt_obj_lock(o.get());
-    pthread_mutex_lock(&timer_lock);
-    if (!timer_started) {
-        timer_started = true;
-        pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-        pthread_attr_setstacksize(&a, 128 << 10);
-        pthread_create(&th, &a, timer_main, NULL);
-        pthread_attr_destroy(&a);
-    }
-    timer_unlink_locked(o.get());
-    o->u.timer.signaled = false;   /* setting a timer resets it */
-    o->u.timer.armed = true;
-    o->u.timer.gen++;
-    o->u.timer.due = when;
-    o->u.timer.period = period;
+    tt_obj_lock(o.get()); tt_shobj_lock(o.get());
+    tt_timer_state *s = tt_tms(o.get());
+    s->signaled = false;   /* setting a timer resets it */
+    s->armed = true;
+    s->gen++;
+    s->due = when;
+    s->period = period;
     o->u.timer.apc = cb; o->u.timer.apc_arg = arg;
+    o->u.timer.apc_gen = s->gen; o->u.timer.fires_seen = s->fires;
     if (cb) tt_thread_pin(tt_current());   /* the timer's APC goes to it for as long as the timer lives */
     o->u.timer.apc_thread = cb ? tt_current() : NULL;
-    timer_insert_locked(o.get());
-    pthread_mutex_unlock(&timer_lock);
+    timer_sched_locked(o.get());
+    tt_shobj_unlock(o.get());
+    tt_shobj_notify(o.get());   /* other processes' lists follow (tt_timer_sync) */
     tt_obj_unlock(o.get());
     if (resume) tt_set_last_error(ERROR_NOT_SUPPORTED);   /* no wake from suspend: still TRUE */
     return TRUE;
@@ -1812,12 +1896,13 @@ static WINAPI BOOL tt_CancelWaitableTimer(HANDLE h)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_TIMER);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt_obj_lock(o.get());
-    pthread_mutex_lock(&timer_lock);
-    timer_unlink_locked(o.get());
-    o->u.timer.armed = false;
-    o->u.timer.gen++;
-    pthread_mutex_unlock(&timer_lock);
+    tt_obj_lock(o.get()); tt_shobj_lock(o.get());
+    tt_timer_state *s = tt_tms(o.get());
+    s->armed = false;
+    s->gen++;
+    timer_sched_locked(o.get());
+    tt_shobj_unlock(o.get());
+    tt_shobj_notify(o.get());
     tt_obj_unlock(o.get());
     return TRUE;
 }

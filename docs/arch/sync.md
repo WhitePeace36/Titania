@@ -28,7 +28,11 @@
   - *Waitable timers* are their own object type, served by one native timer thread (a list
     sorted by due time, an absolute-deadline futex sleep): cancel, re-arm, periodic (drift-free)
     and completion routines (an APC to the arming thread) are exact; closing the last handle of
-    an armed timer stops it.
+    an armed timer stops it. Named and inherited timers keep their state in a shared page like
+    events: every process holding one schedules it, the first to see it due fires it under the
+    page lock, so it keeps running after the setter exits; unnamed ones stay process-local.
+  - *Private namespaces* (`CreatePrivateNamespace`): a namespace is a file named by a hash of its
+    boundary descriptor next to the named objects; `alias\name` becomes a name in it.
   - *SignalObjectAndWait* locks both objects and queues the waiter before the signal becomes
     visible, so a `PulseEvent` provoked by the signal always reaches it.
   - *Spinning before sleeping* (beyond Windows): a waiter about to sleep first watches its wait
