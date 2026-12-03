@@ -27,7 +27,7 @@ std::string user_container()
     typedef BOOL (WINAPI *gun_t)(char *, DWORD *);
     gun_t f = (gun_t)tt_builtin_lookup("advapi32", "GetUserNameA");
     if (f && f(name, &n)) return name;
-    return "titania";
+    return "user";
 }
 std::string container_dir(const std::string &name, bool machine) { return cr::key_dir("capi", machine) + "/" + cr::hex_name(name); }
 std::string key_file(capi_prov *p, DWORD spec) { return container_dir(p->container, p->machine) + "/" + (spec == AT_KEYEXCHANGE_ ? "1.key" : "2.key"); }

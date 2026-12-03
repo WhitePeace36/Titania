@@ -1937,6 +1937,10 @@ static void test_capi_rsa(void)
     CHECKERR(CryptAcquireContextW(NULL, cont, NULL, PROV_RSA_FULL, 0), ERROR_INVALID_PARAMETER);
     char name[64]; DWORD nl = sizeof name;
     CHECK(CryptGetProvParam(p, PP_CONTAINER, (BYTE *)name, &nl, 0) && !strcmp(name, "titania-capi-test"));
+    nl = sizeof name;
+    CHECK(CryptGetProvParam(p, PP_UNIQUE_CONTAINER, (BYTE *)name, &nl, 0) && !strcmp(name, "titania-capi-test"));
+    nl = sizeof name;   /* PP_CHANGE_PASSWORD is no query (bug: "titania") */
+    CHECKERR(CryptGetProvParam(p, 7, (BYTE *)name, &nl, 0), NTE_BAD_TYPE);
     /* algorithms */
     PROV_ENUMALGS ea; DWORD el = sizeof ea; int nalg = 0, have_rsa = 0;
     for (DWORD f = CRYPT_FIRST; CryptGetProvParam(p, PP_ENUMALGS, (BYTE *)&ea, &el, f); f = 0, el = sizeof ea) { nalg++; if (ea.aiAlgid == CALG_RSA_SIGN) have_rsa = 1; }

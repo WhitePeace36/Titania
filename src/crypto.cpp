@@ -249,7 +249,12 @@ static WINAPI BOOL sym_CryptGetProvParam(ULONG_PTR h, DWORD param, BYTE *out, DW
     const char *s = NULL; DWORD v = 0; bool dw = false;
     switch (param) {
     case 4: s = "Microsoft Enhanced RSA and AES Cryptographic Provider"; break;   /* PP_NAME */
-    case 6: case 7: s = "titania"; break;                                       /* PP_CONTAINER / PP_UNIQUE_CONTAINER */
+    case 6: case 36: {                                                          /* PP_CONTAINER / PP_UNIQUE_CONTAINER: the handle's */
+        capi_prov *p = as_prov(h);
+        if (p->verify) return fail(0x80090016 /* NTE_BAD_KEYSET */);
+        s = p->container.c_str();
+        break;
+    }
     case 3: v = 1; dw = true; break;                                            /* PP_IMPTYPE: software */
     case 5: v = 0x200; dw = true; break;                                        /* PP_VERSION 2.0 */
     case 16: v = 24; dw = true; break;                                          /* PP_PROVTYPE: PROV_RSA_AES */
