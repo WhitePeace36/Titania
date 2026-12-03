@@ -4,9 +4,14 @@
 # directory: clipnative.sh TITANIA. Prints CLIPNATIVE OK.
 #  - Titania -> native: text (LF, UTF-8), PNG and BMP, text/uri-list, gnome-copied-files and
 #    kde-cutselection for a cut, text/html without the Windows header, text/rtf, a delayed format
-#  - the focus rule: a clipboard set in the background reaches others when Titania gets the focus
+#  - the focus rule: a clipboard set in the background reaches others when Titania gets the focus (at once
+#    through our earlier selection while it is still the selection), and stays
+#    Titania's own (the stale selection sent with the focus is not someone else's copy); a newer copy in
+#    another program meanwhile wins; an EmptyClipboard in the background does not wipe another's selection
 #  - native -> Titania: the old owner gets WM_DESTROYCLIPBOARD even without the focus; text (CRLF),
 #    HTML Format with its header, RTF, CF_HDROP and the cut, CF_DIB from PNG
+#  - native -> Titania, hostile: a source that never ends (GetClipboardData fails in time), a tiny PNG that
+#    claims a huge image, text/uri-list with remote hosts and broken escapes
 #  - WM_RENDERALLFORMATS: delayed data rendered when the owner window goes stays readable
 TT=${1:-../titania}
 D=$(mktemp -d)
@@ -58,8 +63,9 @@ head -c 26 "$D/late" >"$D/late26"; same "$D/late26" "$D/want" "delayed format (W
 
 # ---- the focus rule: set without the focus, seen by others once Titania has it ----
 T bg
-P "get text/plain;charset=utf-8 $D/bgtext"; [ "$(cat "$D/bgtext" 2>/dev/null)" != background ] || fail "background clipboard taken without the focus"
+P "get text/plain;charset=utf-8 $D/bgtext"; [ "$(cat "$D/bgtext" 2>/dev/null)" = background ] || fail "our earlier selection does not serve the data set without the focus: '$(cat "$D/bgtext")'"
 T focus
+T owned
 P unmap; P map; [ "$R" = FOCUS ] || fail "peer remap: $R"
 P "get text/plain;charset=utf-8 $D/bgtext"; [ "$(cat "$D/bgtext")" = background ] || fail "queued clipboard not set at the focus: '$(cat "$D/bgtext")'"
 
@@ -72,6 +78,35 @@ P "set text/plain;charset=utf-8=$D/n.txt text/html=$D/n.html text/rtf=$D/n.rtf t
 T lost
 T focus
 T "read $(winpath "$D/native file.txt")"
+
+# ---- last writer wins: a queued set loses to a newer copy; a queued empty does not wipe another's ----
+P unmap; P map
+T bg
+printf newer >"$D/newer.txt"; P "set text/plain;charset=utf-8=$D/newer.txt"
+T focus
+T "newer newer"
+P unmap; P map; P "get text/plain;charset=utf-8 $D/got"; [ "$(cat "$D/got")" = newer ] || fail "the queued set beat a newer copy: '$(cat "$D/got")'"
+T bgempty
+T focus
+P unmap; P map; P "get text/plain;charset=utf-8 $D/got2"; [ "$(cat "$D/got2" 2>/dev/null)" = newer ] || fail "a queued EmptyClipboard wiped another program's selection: $R"
+
+# ---- hostile sources ----
+P "set text/plain;charset=utf-8=@drip"
+T focus
+T drip
+P unmap; P map
+python3 -I -c 'import struct, sys, zlib
+def chunk(t, d): return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+sys.stdout.buffer.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 8192, 8192, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(b"\0" * 64)) + chunk(b"IEND", b""))' >"$D/bomb.png"
+P "set image/png=$D/bomb.png"
+T focus
+T bomb
+P unmap; P map
+nfile="$D/native file.txt"
+printf 'file://elsewhere.invalid%s\r\nfile://%s/a%%00b\r\nfile://%s/bad%%zz\r\nfile://localhost%s\r\n' "${nuri#file://}" "$D" "$D" "${nuri#file://}" >"$D/hostile.uri"
+P "set text/uri-list=$D/hostile.uri"
+T focus
+T "uris $(winpath "$nfile")"
 
 # ---- WM_RENDERALLFORMATS: the owner window goes, its delayed text stays ----
 T delayed

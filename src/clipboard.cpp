@@ -18,13 +18,16 @@
  *    each other as on Windows. Listeners get WM_CLIPBOARDUPDATE, the viewer chain WM_DRAWCLIPBOARD.
  *  - The owner gets WM_DESTROYCLIPBOARD when someone else takes the selection, WM_RENDERALLFORMATS when it
  *    is destroyed with formats still delayed. A selection set without the keyboard focus waits for it
- *    (wayland.cpp); this process has the data at once.
+ *    (wayland.cpp): this process has the data at once, other clients (another Titania process too) get it
+ *    through our earlier selection if that still is the selection, else see the old one until the focus;
+ *    a newer selection of another program made meanwhile wins and the queued one is dropped.
  *  - Without a Wayland seat (headless) the clipboard is the process's own.
  */
 #include "user.h"
 #include <png.h>
 #include <string>
 #include <vector>
+#include <strings.h>
 #include <unistd.h>
 #include <wctype.h>
 
@@ -50,7 +53,9 @@ HWND clip_owner, clip_open_wnd, clip_viewer;
 tt_thread *clip_owner_thread;             /* renders delayed formats */
 DWORD clip_open_tid;
 DWORD clip_seq = 1;
-bool clip_changed, clip_rendering, clip_render_all;   /* clip_render_all: WM_RENDERALLFORMATS, data set again is not a change */
+bool clip_changed, clip_rendering;
+DWORD clip_render_all_tid;   /* the owner's thread in its WM_RENDERALLFORMATS: data it sets again is not a change */
+DWORD cur_tid() { return k32<DWORD (WINAPI *)(void)>("GetCurrentThreadId")(); }
 bool foreign_pending; std::vector<std::string> foreign_mimes;   /* from the event thread, applied by the next call */
 
 /* ---- memory ---- */
@@ -208,14 +213,6 @@ bool dib_pixels(const std::string &dib, int *w, int *h, std::vector<uint32_t> &p
     if (!any) for (uint32_t &p : px) p |= 0xFF000000;
     return true;
 }
-std::string dib_from_pixels(int w, int h, const std::vector<uint32_t> &px)   /* bottom-up 32-bit BI_RGB */
-{
-    BIH bh = { 40, w, h, 1, 32, 0, (DWORD)(w * h * 4), 0, 0, 0, 0 };
-    std::string d((const char *)&bh, sizeof bh);
-    d.resize(sizeof bh + (size_t)w * h * 4);
-    for (int y = 0; y < h; y++) memcpy(&d[sizeof bh + (size_t)(h - 1 - y) * w * 4], &px[(size_t)y * w], (size_t)w * 4);
-    return d;
-}
 std::string png_from_dib(const std::string &dib)
 {
     int w, h; std::vector<uint32_t> px;
@@ -238,12 +235,19 @@ std::string dib_from_png(const std::string &f)
     /* review R2: the size the PNG header claims, capped (it wrapped in a 32-bit process; in a 64-bit one the
      * failed allocation terminated the process) */
     const uint64_t max_px = sizeof(void *) == 8 ? (uint64_t)1 << 28 : (uint64_t)1 << 26;   /* 1 GiB / 256 MiB of pixels */
-    if (!img.width || !img.height || img.width > INT32_MAX / 4 || img.height > INT32_MAX || (uint64_t)img.width * img.height > max_px) {
+    /* a few bytes may claim a huge image: its rows (at least a filter byte and 1 bit per pixel) must fit what
+     * deflate can expand the file to (at most 1032:1), or the claim is a lie and nothing is allocated */
+    uint64_t raw_min = (uint64_t)img.height * (1 + ((uint64_t)img.width + 7) / 8);
+    if (!img.width || !img.height || img.width > INT32_MAX / 4 || img.height > INT32_MAX || (uint64_t)img.width * img.height > max_px ||
+        raw_min > (uint64_t)f.size() * 1032 + 4096) {
         png_image_free(&img); return std::string();
     }
-    std::vector<uint32_t> px((size_t)img.width * img.height);
-    if (!png_image_finish_read(&img, nullptr, px.data(), 0, nullptr)) { png_image_free(&img); return std::string(); }
-    return dib_from_pixels((int)img.width, (int)img.height, px);
+    /* straight into the DIB (bottom-up: a negative row stride) */
+    BIH bh = { 40, (LONG)img.width, (LONG)img.height, 1, 32, 0, (DWORD)((uint64_t)img.width * img.height * 4), 0, 0, 0, 0 };
+    std::string d((const char *)&bh, sizeof bh);
+    d.resize(sizeof bh + (size_t)img.width * img.height * 4);
+    if (!png_image_finish_read(&img, nullptr, &d[sizeof bh], -(png_int_32)(img.width * 4), nullptr)) { png_image_free(&img); return std::string(); }
+    return d;
 }
 /* CF_HDROP: DROPFILES { pFiles, pt, fNC, fWide } and the double-NUL list */
 std::string urilist_from_hdrop(const std::string &d)
@@ -270,6 +274,24 @@ std::string urilist_from_hdrop(const std::string &d)
     }
     return out;
 }
+int hex_digit(char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
+bool local_host(const std::string &h)
+{
+    if (h.empty() || !strcasecmp(h.c_str(), "localhost")) return true;
+    char me[256] = "";
+    return !gethostname(me, sizeof me - 1) && !strcasecmp(h.c_str(), me);
+}
+bool valid_utf8(const std::string &s)
+{
+    for (size_t i = 0; i < s.size();) {
+        unsigned char c = (unsigned char)s[i];
+        size_t n = c < 0x80 ? 0 : (c >> 5) == 6 ? 1 : (c >> 4) == 14 ? 2 : (c >> 3) == 30 ? 3 : 9;
+        if (n == 9 || i + n >= s.size()) return false;
+        for (size_t k = 1; k <= n; k++) if (((unsigned char)s[i + k] >> 6) != 2) return false;
+        i += n + 1;
+    }
+    return true;
+}
 std::string hdrop_from_urilist(const std::string &l)
 {
     std::u16string files;
@@ -281,12 +303,16 @@ std::string hdrop_from_urilist(const std::string &l)
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty() || line[0] == '#' || line.compare(0, 7, "file://")) continue;
         size_t s = line.find('/', 7);   /* file://host/path */
-        if (s == std::string::npos) continue;
+        if (s == std::string::npos || !local_host(line.substr(7, s - 7))) continue;   /* another machine's file is not ours */
         std::string path;
-        for (size_t i = s; i < line.size(); i++) {
-            if (line[i] == '%' && i + 2 < line.size()) { path += (char)strtol(line.substr(i + 1, 2).c_str(), nullptr, 16); i += 2; }
-            else path += line[i];
+        bool bad = false;
+        for (size_t i = s; i < line.size() && !bad; i++) {
+            if (line[i] != '%') { path += line[i]; continue; }
+            int hi = i + 2 < line.size() ? hex_digit(line[i + 1]) : -1, lo = hi >= 0 ? hex_digit(line[i + 2]) : -1;
+            bad = lo < 0 || (hi | lo) == 0;   /* a broken escape or %00 (it cut the path to another one) */
+            path += (char)(hi << 4 | lo); i += 2;
         }
+        if (bad || !valid_utf8(path)) continue;   /* skipped as a Windows shell does, not a wrong path */
         char *w = tt_unix_to_win(path.c_str());
         if (!w) continue;
         files += utf16(w); files += u'\0';
@@ -692,11 +718,11 @@ void tt_clip_owner_destroying(HWND h)
         tt::ScopedLock l(clip_lock);
         if (!h || h != clip_owner) return;
         for (clip_entry &e : clip) if (!e.data && e.mime.empty() && !e.synthesized) delayed = true;
-        if (delayed) clip_render_all = true;
+        if (delayed) clip_render_all_tid = cur_tid();
     }
     if (delayed) u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW")(h, 0x0306 /* WM_RENDERALLFORMATS */, 0, 0);
     tt::ScopedLock l(clip_lock);
-    clip_render_all = false;
+    clip_render_all_tid = 0;
     if (clip_owner != h) return;   /* emptied or taken meanwhile */
     for (export_item &x : exports) {   /* what was rendered is served from the snapshot now */
         if (!x.delayed) continue;
@@ -753,11 +779,18 @@ static WINAPI BOOL tt_CloseClipboard(void)
 }
 static WINAPI BOOL tt_EmptyClipboard(void)
 {
+    HWND old;
+    {
+        tt::ScopedLock l(clip_lock);
+        if (!clip_open_tid) { tt_set_last_error(1418); return FALSE; }
+        apply_foreign();
+        old = clip_owner != clip_open_wnd ? clip_owner : nullptr;
+    }
+    /* without the lock: an owner on another thread may be waiting for it in a clipboard call (deadlock) */
+    if (old && tt_window_get(old)) u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW")(old, 0x0307 /* WM_DESTROYCLIPBOARD */, 0, 0);
     tt::ScopedLock l(clip_lock);
     if (!clip_open_tid) { tt_set_last_error(1418); return FALSE; }
     apply_foreign();
-    if (clip_owner && clip_owner != clip_open_wnd && tt_window_get(clip_owner))
-        u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW")(clip_owner, 0x0307 /* WM_DESTROYCLIPBOARD */, 0, 0);
     for (clip_entry &e : clip) free_entry(e);
     clip.clear();
     clip_owner = clip_open_wnd; clip_seq++; clip_changed = true;
@@ -779,7 +812,7 @@ static WINAPI HANDLE tt_SetClipboardData(UINT fmt, HANDLE h)
     }
     clip.push_back({ fmt, h, false, std::string() });
     clip_seq++;
-    if (!clip_rendering && !clip_render_all) clip_changed = true;
+    if (!clip_rendering && (!clip_render_all_tid || clip_render_all_tid != cur_tid())) clip_changed = true;
     return h;
 }
 static WINAPI HANDLE tt_GetClipboardData(UINT fmt)

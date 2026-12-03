@@ -999,11 +999,14 @@ fi
 # newest toplevel; there is no pointer input, so drags are tested through the test hooks)
 if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null && want clipseat; then
     weston --backend=headless --renderer=pixman --fake-seat --width=1280 --height=720 --socket=titania-clip-$$ --idle-time=0 >/dev/null 2>&1 &
-    CPID=$!; sleep 2
+    CPID=$!   # waits on the socket and on the server's SERVING, not fixed sleeps (load)
+    timeout 20 sh -c 'until [ -S "$1" ] || ! kill -0 $2 2>/dev/null; do sleep 0.1; done' - "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/titania-clip-$$" $CPID
     if kill -0 $CPID 2>/dev/null; then
         if picked "clipboard across processes on a seat"; then
-            (cd $T && WAYLAND_DISPLAY=titania-clip-$$ exec ../titania clipboard.exe serve 9000 >/dev/null 2>&1) & cp=$!
-            sleep 3
+            sout=$(mktemp)
+            (cd $T && WAYLAND_DISPLAY=titania-clip-$$ exec ../titania clipboard.exe serve 9000 >"$sout" 2>&1) & cp=$!
+            timeout 30 sh -c 'until grep -q SERVING "$1" || ! kill -0 $2 2>/dev/null; do sleep 0.1; done' - "$sout" $cp
+            rm -f -- "$sout"
         fi
         run "clipboard across processes on a seat (wl_data_device: text, PNG, uri-list, cut, HTML Format, RTF, registered and delayed formats)" "CLIPBOARD CROSS OK" \
             env WAYLAND_DISPLAY=titania-clip-$$ TITANIA_STRICT=1 ../titania clipboard.exe read

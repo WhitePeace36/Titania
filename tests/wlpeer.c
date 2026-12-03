@@ -5,6 +5,7 @@
  *   map                     map a toplevel, wait for the keyboard focus      -> FOCUS | NOFOCUS
  *   unmap                   destroy it                                       -> UNMAPPED
  *   set MIME=FILE ...       set the selection (needs the focus)              -> SET
+ *                           (FILE @drip: a source that writes a byte every 50 ms and never ends)
  *   mimes [N]               wait for selection offer number N (default: any) -> MIMES m1|m2... | NOOFFER
  *   get MIME FILE           receive the selection in MIME into FILE          -> GOT bytes | NOGET
  *   cancelled               has our selection been replaced                  -> CANCELLED yes|no
@@ -70,6 +71,10 @@ static void src_send(void *d, struct wl_data_source *s, const char *m, int32_t f
     (void)d; (void)s;
     for (int i = 0; i < src_n; i++) {
         if (strcmp(src_mime[i], m)) continue;
+        if (!strcmp(src_file[i], "@drip")) {   /* a source that never finishes: a byte every 50 ms for 10 s */
+            if (fork() == 0) { for (int k = 0; k < 200 && write(fd, "x", 1) == 1; k++) usleep(50000); _exit(0); }
+            break;
+        }
         int f = open(src_file[i], O_RDONLY | O_CLOEXEC);
         char b[65536]; ssize_t n;
         while (f >= 0 && (n = read(f, b, sizeof b)) > 0) { ssize_t o = 0; while (o < n) { ssize_t w = write(fd, b + o, (size_t)(n - o)); if (w <= 0) break; o += w; } }

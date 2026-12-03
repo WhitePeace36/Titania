@@ -114,10 +114,21 @@
   delayed formats are rendered with WM_RENDERFORMAT on the owner's thread, and with WM_RENDERALLFORMATS when
   the owner window is destroyed. Others' selections read on demand and convert back (CRLF, DIBs from
   PNG/BMP, DROPFILES with Windows paths, the HTML header). A marker type tells our own selection apart; the
-  owner gets WM_DESTROYCLIPBOARD when someone else's selection (or the cancel of ours) arrives. Setting the
-  selection needs the compositor's keyboard focus (its serial): set without it, it is queued until a window
-  of the process gets the focus (the process sees its own data at once). Without a seat the clipboard stays
-  inside the process. Tests with a native client: `tests/wlpeer.c`, `tests/clipnative.sh` (Weston's
+  owner gets WM_DESTROYCLIPBOARD when the cancel of our source arrives (the only loss signal: a foreign
+  selection while our source lives is the stale one the compositor sends with the focus), or someone else's
+  selection while we own none. Setting the selection needs the compositor's keyboard focus (its serial): set
+  without it, it is queued until a window of the process gets the focus. Meanwhile the process sees its own
+  data at once; if our earlier source is still the selection, every other client (another Titania process
+  too) gets the new data through it, in the MIME types it offered (a source is never destroyed while it may
+  be the selection: clipboard managers such as Weston's or Klipper's would put up a copy as someone else's);
+  otherwise others see the selection as it was. Last writer wins, as on Windows: a cancel of that earlier
+  source while the set is queued means someone copied later, so the queued set is dropped; without one, the
+  selection the compositor sends with the focus decides: a foreign one that differs from what we saw when
+  queuing (MIME types) is newer and becomes ours, otherwise ours is set (a copy meanwhile with the same types
+  is not told apart). An EmptyClipboard is never queued: a NULL selection at the focus would wipe another
+  program's; it drops our sources, and another program's selection comes back at the focus.
+  Reads have a total deadline and a size cap (512 MiB, 256 MiB in 32-bit processes): GetClipboardData fails
+  rather than hang. Without a seat the clipboard stays inside the process. Tests with a native client: `tests/wlpeer.c`, `tests/clipnative.sh` (Weston's
   `--fake-seat`).
 - **OLE drag and drop** (`src/oledrag.cpp`): Wayland drags over a window with a registered
   IDropTarget reach it on its thread (DragEnter/Over/Leave/Drop) with an IDataObject that reads the

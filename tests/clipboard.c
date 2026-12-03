@@ -15,6 +15,16 @@ static int fails;
 static int clip_updates, render_requests, destroy_msgs, render_all_msgs;
 static UINT render_fmt;
 static BOOL render_all_owner;   /* GetClipboardOwner() was the window in its WM_RENDERALLFORMATS */
+static BOOL render_all_other;   /* WM_RENDERALLFORMATS: another thread sets a format meanwhile */
+static HGLOBAL global_of(const void *p, size_t n);
+static DWORD WINAPI other_set(void *p)
+{
+    (void)p;
+    if (!OpenClipboard(NULL)) return 1;
+    SetClipboardData(RegisterClipboardFormatW(L"Other Thread"), global_of("o", 2));
+    CloseClipboard();
+    return 0;
+}
 static HGLOBAL global_of(const void *p, size_t n) { HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, n); memcpy(GlobalLock(g), p, n); GlobalUnlock(g); return g; }
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
@@ -30,6 +40,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_DESTROYCLIPBOARD: destroy_msgs++; return 0;
     case WM_RENDERALLFORMATS: {   /* the owner is being destroyed: it renders what it still owes */
         render_all_msgs++;
+        if (render_all_other) { HANDLE t = CreateThread(NULL, 0, other_set, NULL, 0, NULL); WaitForSingleObject(t, 5000); CloseHandle(t); }
         if (!OpenClipboard(h)) return 0;
         render_all_owner = GetClipboardOwner() == h;
         if (render_all_owner) SetClipboardData(CF_UNICODETEXT, global_of(L"all rendered", 26));
@@ -105,6 +116,52 @@ static void test_render_all(void)
     CHECK(GetClipboardData(CF_DIB) == NULL);
     CHECK(CloseClipboard());
     pump();
+    /* another thread's Open/Set/Close while the owner renders all is a change of its own (bug: the flag was
+     * process-wide, the change was never announced nor exported) */
+    HWND lw = make_window(L"clip listen", FALSE);
+    CHECK(AddClipboardFormatListener(lw));
+    w = make_window(L"clip all 4", FALSE);
+    CHECK(OpenClipboard(w) && EmptyClipboard());
+    SetClipboardData(CF_UNICODETEXT, NULL);
+    CHECK(CloseClipboard());
+    pump();
+    clip_updates = 0; render_all_other = TRUE;
+    DestroyWindow(w);
+    render_all_other = FALSE;
+    pump();
+    CHECK(clip_updates == 1 && IsClipboardFormatAvailable(RegisterClipboardFormatW(L"Other Thread")));
+    RemoveClipboardFormatListener(lw);
+    DestroyWindow(lw);
+}
+
+/* EmptyClipboard with the owner on another thread that is busy in clipboard calls: WM_DESTROYCLIPBOARD is
+ * sent without the clipboard's lock (bug: sent under it, the owner waited for the lock, both hung) */
+static HANDLE owner_ready, owner_stop;
+static DWORD WINAPI owner_thread(void *p)
+{
+    (void)p;
+    HWND w = make_window(L"clip owner thread", FALSE);
+    if (OpenClipboard(w)) { EmptyClipboard(); SetClipboardData(CF_UNICODETEXT, global_of(L"t", 4)); CloseClipboard(); }
+    SetEvent(owner_ready);
+    DWORD end = GetTickCount() + 1500;
+    while ((int)(end - GetTickCount()) > 0) IsClipboardFormatAvailable(CF_TEXT);   /* not pumping meanwhile */
+    while (WaitForSingleObject(owner_stop, 0) != WAIT_OBJECT_0) { MsgWaitForMultipleObjects(0, NULL, FALSE, 20, QS_ALLINPUT); pump(); }
+    DestroyWindow(w);
+    return 0;
+}
+static DWORD WINAPI emptier(void *p) { (void)p; if (OpenClipboard(NULL)) { EmptyClipboard(); CloseClipboard(); } return 0; }
+static void test_empty_other_thread(void)
+{
+    int before = destroy_msgs;
+    owner_ready = CreateEventW(NULL, TRUE, FALSE, NULL); owner_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE o = CreateThread(NULL, 0, owner_thread, NULL, 0, NULL);
+    CHECK(WaitForSingleObject(owner_ready, 5000) == WAIT_OBJECT_0);
+    HANDLE e = CreateThread(NULL, 0, emptier, NULL, 0, NULL);
+    if (WaitForSingleObject(e, 8000) != WAIT_OBJECT_0) { printf("FAIL: EmptyClipboard deadlocked with the owner's thread\n"); TerminateProcess(GetCurrentProcess(), 1); }
+    SetEvent(owner_stop);
+    CHECK(WaitForSingleObject(o, 5000) == WAIT_OBJECT_0);
+    CHECK(destroy_msgs == before + 1);
+    CloseHandle(e); CloseHandle(o); CloseHandle(owner_ready); CloseHandle(owner_stop);
 }
 
 static void test_local(void)
@@ -392,10 +449,16 @@ static int read_other(void)
  *   focus          a new visible window, wait for the compositor's keyboard focus
  *   set PATH       our formats on the clipboard (PATH: a file for CF_HDROP)
  *   bg             CF_UNICODETEXT "background" while another program has the focus (queued until ours)
+ *   owned          after bg and focus: the queued clipboard is still ours (no WM_DESTROYCLIPBOARD, our text)
+ *   bgempty        EmptyClipboard while another program has the focus
  *   lost           someone else took the clipboard: WM_DESTROYCLIPBOARD, no owner, our data gone
+ *   newer TEXT     as lost, and their CF_UNICODETEXT is TEXT (a newer copy beat our queued set)
+ *   drip           their text never ends: GetClipboardData fails in time
+ *   bomb           their PNG claims a huge image: no CF_DIB, no big allocation
+ *   uris PATH      their text/uri-list: CF_HDROP has PATH only (remote hosts and broken escapes skipped)
  *   read PATH      the native program's selection: text, HTML, RTF, files (PATH must be among them), cut, PNG
  *   delayed        delayed CF_UNICODETEXT, then DestroyWindow of the owner (WM_RENDERALLFORMATS) */
-static HWND cur_win;
+static HWND cur_win, bg_win;
 static DWORD WINAPI stdin_reader(void *p)
 {
     char line[1024];
@@ -443,12 +506,88 @@ static void native_bg(void)
 {
     CHECK(GetForegroundWindow() != cur_win);   /* the native program has the focus */
     CHECK(OpenClipboard(cur_win) && EmptyClipboard());
+    bg_win = cur_win;
     CHECK(SetClipboardData(CF_UNICODETEXT, global_of(L"background", 22)) != NULL);
     CHECK(CloseClipboard());
     CHECK(OpenClipboard(cur_win));   /* this process has it at once */
     HANDLE t = GetClipboardData(CF_UNICODETEXT);
     CHECK(t && !wcscmp((WCHAR *)GlobalLock(t), L"background"));
     if (t) GlobalUnlock(t);
+    CHECK(CloseClipboard());
+}
+static BOOL text_is(const WCHAR *want)
+{
+    HANDLE t = GetClipboardData(CF_UNICODETEXT);
+    BOOL ok = t && !wcscmp((WCHAR *)GlobalLock(t), want);
+    if (t) GlobalUnlock(t);
+    return ok;
+}
+static void native_owned(int destroy_before)
+{
+    pump_for(500);   /* the compositor's selection event at the focus came (bug: it wiped our queued data) */
+    CHECK(destroy_msgs == destroy_before);
+    CHECK(GetClipboardOwner() == bg_win);
+    CHECK(OpenClipboard(cur_win));
+    CHECK(text_is(L"background"));
+    CHECK(CloseClipboard());
+}
+static void native_bgempty(void)
+{
+    CHECK(GetForegroundWindow() != cur_win);
+    CHECK(OpenClipboard(cur_win) && EmptyClipboard() && CloseClipboard());
+}
+static void native_newer(int destroy_before, const char *text)
+{
+    WCHAR want[64]; MultiByteToWideChar(CP_UTF8, 0, text, -1, want, 64);
+    DWORD end = GetTickCount() + 3000;
+    while ((int)(end - GetTickCount()) > 0 && destroy_msgs == destroy_before) { MsgWaitForMultipleObjects(0, NULL, FALSE, 20, QS_ALLINPUT); pump(); }
+    CHECK(destroy_msgs > destroy_before);   /* bug: our queued set replaced their newer copy */
+    CHECK(GetClipboardOwner() == NULL);
+    CHECK(OpenClipboard(cur_win));
+    CHECK(text_is(want));
+    CHECK(CloseClipboard());
+}
+static void wait_format(UINT f) { DWORD end = GetTickCount() + 4000; while ((int)(end - GetTickCount()) > 0 && !IsClipboardFormatAvailable(f)) { MsgWaitForMultipleObjects(0, NULL, FALSE, 20, QS_ALLINPUT); pump(); } }
+static void native_drip(void)
+{
+    wait_format(CF_UNICODETEXT);
+    CHECK(OpenClipboard(cur_win));
+    DWORD t0 = GetTickCount();
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    DWORD dt = GetTickCount() - t0;
+    CHECK(h == NULL && dt < 4000);   /* bug: each byte restarted the timeout, the call hung for as long as the peer wrote */
+    if (h || dt >= 4000) printf("drip: %p after %lu ms\n", h, (unsigned long)dt);
+    CHECK(CloseClipboard());
+}
+typedef struct { DWORD cb, faults; SIZE_T peak, ws, a, b, c, d, e, f, g; } pmc_t;
+static SIZE_T peak_ws(void)
+{
+    BOOL (WINAPI *get)(HANDLE, pmc_t *, DWORD) = (BOOL (WINAPI *)(HANDLE, pmc_t *, DWORD))GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "K32GetProcessMemoryInfo");
+    pmc_t c = { sizeof c };
+    return get && get(GetCurrentProcess(), &c, sizeof c) ? c.peak : 0;
+}
+static void native_bomb(void)
+{
+    wait_format(CF_DIB);
+    CHECK(IsClipboardFormatAvailable(CF_DIB));
+    SIZE_T before = peak_ws();
+    CHECK(OpenClipboard(cur_win));
+    CHECK(GetClipboardData(CF_DIB) == NULL);
+    CHECK(CloseClipboard());
+    SIZE_T after = peak_ws();
+    CHECK(before && after - before < (SIZE_T)64 << 20);   /* bug: a 100-byte PNG made it allocate 256 MiB */
+    if (after - before >= (SIZE_T)64 << 20) printf("bomb: peak +%lu MiB\n", (unsigned long)((after - before) >> 20));
+}
+static void native_uris(const char *path)
+{
+    wait_format(CF_HDROP);
+    CHECK(OpenClipboard(cur_win));
+    HANDLE h = GetClipboardData(CF_HDROP);
+    WCHAR want[MAX_PATH], got[MAX_PATH] = { 0 };
+    MultiByteToWideChar(CP_UTF8, 0, path, -1, want, MAX_PATH);
+    UINT n = h ? DragQueryFileW((HDROP)h, 0xFFFFFFFF, NULL, 0) : 0;
+    CHECK(n == 1 && DragQueryFileW((HDROP)h, 0, got, MAX_PATH) && !lstrcmpiW(got, want));
+    for (UINT i = 0; n != 1 && i < n; i++) { DragQueryFileW((HDROP)h, i, got, MAX_PATH); printf("uris: %ls\n", got); }
     CHECK(CloseClipboard());
 }
 static void native_lost(int destroy_before)
@@ -519,7 +658,13 @@ static int native(void)
             if (!strcmp(line, "focus")) CHECK(native_focus());
             else if (!strcmp(line, "set")) native_set(arg ? arg : "");
             else if (!strcmp(line, "bg")) { native_bg(); destroy_before = destroy_msgs; }
+            else if (!strcmp(line, "owned")) native_owned(destroy_before);
+            else if (!strcmp(line, "bgempty")) native_bgempty();
             else if (!strcmp(line, "lost")) native_lost(destroy_before);
+            else if (!strcmp(line, "newer")) native_newer(destroy_before, arg ? arg : "");
+            else if (!strcmp(line, "drip")) native_drip();
+            else if (!strcmp(line, "bomb")) native_bomb();
+            else if (!strcmp(line, "uris")) native_uris(arg ? arg : "");
             else if (!strcmp(line, "read")) native_read(arg ? arg : "");
             else if (!strcmp(line, "delayed")) native_delayed();
             else { printf("FAIL unknown command %s\n", line); fails++; }
@@ -669,6 +814,7 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "native")) return native();
     test_local();
     test_render_all();
+    test_empty_other_thread();
     test_drop();
     test_ole_clipboard();
     if (!fails) printf("CLIPBOARD OK\n");
