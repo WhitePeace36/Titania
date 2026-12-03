@@ -12,6 +12,7 @@
  */
 #include "titania.h"
 #include "fingerprint.h"
+#include "netlist.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <ifaddrs.h>
@@ -29,6 +30,8 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <algorithm>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -181,6 +184,19 @@ void win_addr(const sockaddr_storage &a, void *out)
 }
 bool family_ok(ULONG family, int host) { return !family || (family == AF_INET && host == AF_INET) || (family == WS_AF_INET6 && host == AF_INET6); }
 bool up(const ifc &i) { return (i.flags & IFF_UP) && ((i.flags & IFF_RUNNING) || i.iftype == 24); }
+unsigned internet_oif(int fam);
+/* NLM_CONNECTIVITY of one adapter (netlist.h); oif4/oif6: internet_oif's */
+unsigned connectivity_of(const ifc &i, unsigned oif4, unsigned oif6)
+{
+    if (i.iftype == 24 || !up(i)) return 0;
+    bool g6 = false;
+    for (const uaddr &u : i.v6) {
+        const uint8_t *b = ((const sockaddr_in6 *)&u.a)->sin6_addr.s6_addr;
+        if (!(b[0] == 0xfe && (b[1] & 0xc0) == 0x80) && !IN6_IS_ADDR_LOOPBACK((const in6_addr *)b)) g6 = true;
+    }
+    unsigned c = i.v4.empty() ? TT_NLM_IPV4_NOTRAFFIC : oif4 != i.index ? TT_NLM_IPV4_SUBNET : TT_NLM_IPV4_INTERNET;
+    return c | (!g6 ? TT_NLM_IPV6_NOTRAFFIC : oif6 != i.index ? TT_NLM_IPV6_SUBNET : TT_NLM_IPV6_INTERNET);
+}
 
 /* lays a result out twice: once to measure (base == NULL), once to write */
 struct bump {
@@ -677,6 +693,15 @@ route_info route_get(int fam, const uint8_t *dst, const uint8_t *src, unsigned o
     }
     return ri;
 }
+/* the adapter a packet to the Internet leaves by (0: none): the kernel's lookup of a public address (no packet
+ * is sent), so policy rules and default routes without a gateway (PPP, raw-ip WWAN, VPNs) count (bug: only
+ * main-table default routes with a gateway did, and NLM and NLA reported no Internet) */
+unsigned internet_oif(int fam)
+{
+    static const uint8_t v4[4] = { 1, 1, 1, 1 }, v6[16] = { 0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11 };
+    route_info r = route_get(fam, fam == AF_INET ? v4 : v6, nullptr, 0, false);
+    return r.ok && r.type == RTN_UNICAST ? r.oif : 0;
+}
 #pragma pack(push, 4)
 struct SOCKADDR_INET_ { uint16_t family; uint16_t port; union { struct { uint8_t a4[4]; uint8_t zero[8]; } v4; struct { uint32_t flow; uint8_t a6[16]; uint32_t scope; } v6; } u; };
 struct IPFORWARD_ROW2 {
@@ -763,6 +788,7 @@ std::vector<mib_sub *> subs;
 uint64_t note_gen;
 bool monitor_started;
 std::vector<std::pair<void (*)(void *), void *>> addr_hooks;   /* ws2_32's SIO_ADDRESS_LIST_CHANGE: called once at the next change */
+std::vector<std::pair<void (*)(void *), void *>> listeners;    /* netprofm: called at every change */
 HANDLE note_handle;
 
 void complete_waiters(std::vector<OV_ *> &w)
@@ -773,42 +799,118 @@ void complete_waiters(std::vector<OV_ *> &w)
     }
     w.clear();
 }
-void call_subs(int kind, int type, const ifc *i)
+/* one subscription kind's callbacks: the changed interface (and address) in the row's identifying fields */
+void call_subs(int kind, int type, const ifc *i, const sockaddr_storage *addr = nullptr)
 {
     std::vector<mib_sub> now;
     { tt::ScopedLock l(note_lock); for (mib_sub *s : subs) if (s->kind == kind) now.push_back(*s); }
     alignas(8) uint8_t row[256];   /* MIB_IPINTERFACE_ROW / MIB_UNICASTIPADDRESS_ROW / MIB_IPFORWARD_ROW2: the identifying fields */
     for (mib_sub &s : now) {
+        if (addr && !family_ok(s.family, addr->ss_family)) continue;   /* an AF_INET subscriber hears no IPv6 address */
         memset(row, 0, sizeof row);
         if (i) {
             if (kind == 0) { *(ULONG *)row = s.family ? s.family : AF_INET; *(ULONG64 *)(row + 8) = luid_of(*i); *(DWORD *)(row + 16) = i->index; }
-            else if (kind == 1) { ((uint16_t *)row)[0] = (uint16_t)(s.family ? s.family : AF_INET); *(ULONG64 *)(row + 32) = luid_of(*i); *(DWORD *)(row + 40) = i->index; }
+            else if (kind == 1) {
+                if (addr) win_addr(*addr, row); else ((uint16_t *)row)[0] = (uint16_t)(s.family ? s.family : AF_INET);
+                *(ULONG64 *)(row + 32) = luid_of(*i); *(DWORD *)(row + 40) = i->index;
+            }
             else { *(ULONG64 *)row = luid_of(*i); *(DWORD *)(row + 8) = i->index; }
         }
         s.cb(s.ctx, i ? row : nullptr, type);
     }
 }
-/* a Windows thread: callbacks are PE code */
+const ifc *find_index(const std::vector<ifc> &l, unsigned index)
+{
+    for (const ifc &i : l) if (i.index == index) return &i;
+    return nullptr;
+}
+std::string addr_key(unsigned index, const sockaddr_storage &a)   /* the interface index, then the address */
+{
+    std::string k((const char *)&index, 4);
+    if (a.ss_family == AF_INET) k.append((const char *)&((const sockaddr_in *)&a)->sin_addr, 4);
+    else k.append((const char *)&((const sockaddr_in6 *)&a)->sin6_addr, 16);
+    return k;
+}
+void known_addrs(const std::vector<ifc> &l, std::set<std::string> &known)
+{
+    known.clear();
+    for (const ifc &i : l)
+        for (const std::vector<uaddr> *v : { &i.v4, &i.v6 })
+            for (const uaddr &u : *v) known.insert(addr_key(i.index, u.a));
+}
+/* a Windows thread: callbacks are PE code. A link message counts only when an interface appears, goes or
+ * changes its connected state (up, carrier): the kernel also sends RTM_NEWLINK for statistics, wireless
+ * events and renames, which change nothing Windows reports (bug: every one completed NotifyAddrChange and
+ * SIO_ADDRESS_LIST_CHANGE, and NotifyIpInterfaceChange named the last interface instead of the changed one).
+ * An address message counts only when an address appears or goes: the kernel repeats RTM_NEWADDR for every
+ * IPv6 lifetime refresh (each router advertisement) and DAD flag change (bug: each one completed
+ * NotifyAddrChange and SIO_ADDRESS_LIST_CHANGE, and Chromium flushed its host cache and idle sockets). */
 WINAPI DWORD monitor(void *)
 {
     int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
     sockaddr_nl sa = {}; sa.nl_family = AF_NETLINK;
     sa.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE;
     if (fd < 0 || bind(fd, (sockaddr *)&sa, sizeof sa)) { if (fd >= 0) close(fd); return 1; }
-    char buf[8192];
+    const unsigned mask = IFF_UP | IFF_RUNNING;
+    std::vector<ifc> prev = interfaces();   /* after bind: no change is lost between the two */
+    std::map<unsigned, unsigned> state;     /* ifindex -> IFF_UP | IFF_RUNNING */
+    for (const ifc &i : prev) state[i.index] = i.flags & mask;
+    std::set<std::string> known;            /* addr_key of every address */
+    known_addrs(prev, known);
+    char buf[16384];
     for (;;) {
         ssize_t n = recv(fd, buf, sizeof buf, 0);
-        if (n < 0) { if (errno == EINTR || errno == ENOBUFS) continue; break; }
-        bool addr = false, link = false, route = false;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno != ENOBUFS) break;
+            n = 0;   /* messages lost: treat as a change of everything */
+        }
+        bool lost = n == 0, addr = lost, route = lost;
+        struct link_change { unsigned index; int type; };
+        struct addr_change { unsigned index; int type; sockaddr_storage a; };
+        std::vector<link_change> links; std::vector<addr_change> addrs, refreshed;
         for (nlmsghdr *h = (nlmsghdr *)buf; NLMSG_OK(h, (unsigned)n); h = NLMSG_NEXT(h, n)) {
-            if (h->nlmsg_type == RTM_NEWADDR || h->nlmsg_type == RTM_DELADDR) addr = true;
-            if (h->nlmsg_type == RTM_NEWLINK || h->nlmsg_type == RTM_DELLINK) link = true;
+            if ((h->nlmsg_type == RTM_NEWLINK || h->nlmsg_type == RTM_DELLINK) && h->nlmsg_len >= NLMSG_LENGTH(sizeof(ifinfomsg))) {
+                const ifinfomsg *ifi = (const ifinfomsg *)NLMSG_DATA(h);
+                unsigned idx = (unsigned)ifi->ifi_index, f = ifi->ifi_flags & mask;
+                auto it = state.find(idx);
+                if (h->nlmsg_type == RTM_DELLINK) {
+                    if (it != state.end()) { state.erase(it); links.push_back({ idx, 2 /* MibDeleteInstance */ }); }
+                    for (auto k = known.lower_bound(std::string((const char *)&idx, 4)); k != known.end() && !k->compare(0, 4, (const char *)&idx, 4);) k = known.erase(k);
+                }
+                else if (it == state.end()) { state[idx] = f; links.push_back({ idx, 1 /* MibAddInstance */ }); }
+                else if (it->second != f) { it->second = f; links.push_back({ idx, 0 /* MibParameterNotification */ }); }
+            }
+            if ((h->nlmsg_type == RTM_NEWADDR || h->nlmsg_type == RTM_DELADDR) && h->nlmsg_len >= NLMSG_LENGTH(sizeof(ifaddrmsg))) {
+                const ifaddrmsg *ia = (const ifaddrmsg *)NLMSG_DATA(h);
+                addr_change c = { ia->ifa_index, h->nlmsg_type == RTM_NEWADDR ? 1 : 2, {} };
+                int len = (int)IFA_PAYLOAD(h);
+                for (rtattr *rt = IFA_RTA(ia); RTA_OK(rt, len); rt = RTA_NEXT(rt, len)) {
+                    if (rt->rta_type != IFA_LOCAL && rt->rta_type != IFA_ADDRESS) continue;
+                    if (rt->rta_type == IFA_ADDRESS && c.a.ss_family) continue;   /* IFA_LOCAL wins (point-to-point) */
+                    if (ia->ifa_family == AF_INET && RTA_PAYLOAD(rt) >= 4) { sockaddr_in *s4 = (sockaddr_in *)&c.a; s4->sin_family = AF_INET; memcpy(&s4->sin_addr, RTA_DATA(rt), 4); }
+                    if (ia->ifa_family == AF_INET6 && RTA_PAYLOAD(rt) >= 16) { sockaddr_in6 *s6 = (sockaddr_in6 *)&c.a; s6->sin6_family = AF_INET6; memcpy(&s6->sin6_addr, RTA_DATA(rt), 16); s6->sin6_scope_id = (IN6_IS_ADDR_LINKLOCAL(&s6->sin6_addr)) ? ia->ifa_index : 0; }
+                }
+                if (!c.a.ss_family) continue;
+                std::string k = addr_key(c.index, c.a);
+                if (c.type == 1 ? known.insert(k).second : known.erase(k) != 0) { addr = true; addrs.push_back(c); }
+                else if (c.type == 1) { c.type = 0; refreshed.push_back(c); }   /* MibParameterNotification only */
+            }
             if (h->nlmsg_type == RTM_NEWROUTE || h->nlmsg_type == RTM_DELROUTE) route = true;
+        }
+        bool change = addr || !links.empty();
+        if (!change && !route) {
+            if (!refreshed.empty())
+                for (const addr_change &c : refreshed) if (const ifc *i = find_index(prev, c.index)) call_subs(1, 0, i, &c.a);
+            continue;
         }
         std::vector<std::pair<void (*)(void *), void *>> hooks;
         {
             tt::ScopedLock l(note_lock);
-            if (addr || link) { complete_waiters(addr_waiters); hooks.swap(addr_hooks); }
+            if (change) { complete_waiters(addr_waiters); hooks.swap(addr_hooks); }
+            /* netprofm also on routes: the Internet comes with the default route, which DHCP and SLAAC add after the
+             * address (bug: a launcher started before the network stayed offline) */
+            if (change || route) hooks.insert(hooks.end(), listeners.begin(), listeners.end());
             if (route) complete_waiters(route_waiters);
             note_gen++;
             pthread_cond_broadcast(&note_cond);
@@ -816,11 +918,23 @@ WINAPI DWORD monitor(void *)
         for (auto &hk : hooks) hk.first(hk.second);
         std::vector<ifc> list = interfaces();
         const ifc *any = list.empty() ? nullptr : &list.back();
-        if (link || addr) call_subs(0, 0 /* MibParameterNotification */, any);
-        if (addr) call_subs(1, 0, any);
+        for (const link_change &c : links)
+            if (const ifc *i = find_index(c.type == 2 ? prev : list, c.index)) call_subs(0, c.type, i);
+        for (const addr_change &c : addrs) {
+            const ifc *i = find_index(list, c.index);
+            if (!i) i = find_index(prev, c.index);
+            if (!i) continue;
+            if (links.empty()) call_subs(0, 0, i);   /* the interface's addresses changed */
+            call_subs(1, c.type, i, &c.a);
+        }
+        for (const addr_change &c : refreshed) if (const ifc *i = find_index(list, c.index)) call_subs(1, 0, i, &c.a);
+        if (lost) { state.clear(); for (const ifc &i : list) state[i.index] = i.flags & mask; known_addrs(list, known); call_subs(0, 0, any); call_subs(1, 0, any); }
         if (route) call_subs(2, 0, any);
+        prev.swap(list);
     }
     close(fd);
+    tt::ScopedLock l(note_lock);
+    monitor_started = false;   /* the next caller starts another (bug: notifications stopped for good) */
     return 0;
 }
 void start_monitor()
@@ -860,6 +974,26 @@ void tt_iphlp_on_addr_change(void (*fn)(void *), void *ctx)
     start_monitor();
     tt::ScopedLock l(note_lock);
     addr_hooks.push_back({ fn, ctx });
+}
+void tt_iphlp_listen(void (*fn)(void *), void *ctx)
+{
+    start_monitor();
+    tt::ScopedLock l(note_lock);
+    listeners.push_back({ fn, ctx });
+}
+std::vector<tt_netlist_if> tt_netlist_connected()
+{
+    std::vector<tt_netlist_if> out;
+    unsigned oif4 = internet_oif(AF_INET), oif6 = internet_oif(AF_INET6);
+    for (const ifc &i : interfaces()) {
+        unsigned c = connectivity_of(i, oif4, oif6);
+        if (!c) continue;
+        tt_netlist_if n; n.index = i.index; n.name = i.name; n.connectivity = c; n.iftype = i.iftype;
+        n.has_addr = !i.v4.empty() || !i.v6.empty();
+        IP_GUID g = guid_of(i.name); memcpy(n.guid, &g, 16);
+        out.push_back(n);
+    }
+    return out;
 }
 static WINAPI DWORD tt_NotifyRouteChange(HANDLE *h, OV_ *ov) { return notify(route_waiters, h, ov); }
 static WINAPI BOOL tt_CancelIPChangeNotify(OV_ *ov)
