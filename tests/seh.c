@@ -502,12 +502,13 @@ __asm__(".text\n"
     "\tcall col_raise\n\tnop\n\taddq $40, %rsp\n\tret\n\t.seh_endproc\n");
 void col_raise(void) { RaiseException(0xE0000C01, 0, 0, NULL); }
 static int col_f1, col_f2, col_f2_collided, col_m1, col_m2, col_g1, col_g2;
-static DWORD64 col_f_frame, col_f_seen_frame;
+static DWORD64 col_f_frame, col_f_seen_frame, col_f_frame2, col_f_seen_frame2;
+static int col_badstack;   /* child "colbad": phase 2 names a leaf frame whose stack cannot be read */
 EXCEPTION_DISPOSITION col_hf(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc)
 {
     (void)ctx; (void)dc;
     if (rec->ExceptionCode != 0xE0000C01) return ExceptionContinueSearch;
-    if (rec->ExceptionFlags & EXCEPTION_UNWINDING) { col_f2++; if (rec->ExceptionFlags & 0x40 /* EXCEPTION_COLLIDED_UNWIND */) col_f2_collided++; }
+    if (rec->ExceptionFlags & EXCEPTION_UNWINDING) { col_f2++; col_f_seen_frame2 = (DWORD64)frame; if (rec->ExceptionFlags & 0x40 /* EXCEPTION_COLLIDED_UNWIND */) col_f2_collided++; }
     else { col_f1++; col_f_seen_frame = (DWORD64)frame; }
     return ExceptionContinueSearch;
 }
@@ -538,6 +539,12 @@ EXCEPTION_DISPOSITION col_hg(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, D
     CONTEXT tmp = c;
     dc->LanguageHandler = RtlVirtualUnwind(UNW_FLAG_EHANDLER, dc->ImageBase, c.Rip, dc->FunctionEntry, &tmp, &dc->HandlerData, &dc->EstablisherFrame, NULL);
     col_f_frame = dc->EstablisherFrame;
+    if (rec->ExceptionFlags & EXCEPTION_UNWINDING) {
+        /* phase 2: the handler's EstablisherFrame is the one the frame's handler gets, as Windows' RtlUnwindEx keeps it
+         * (bug: the dispatcher's own virtual unwind replaced it) */
+        dc->EstablisherFrame -= 16; col_f_frame2 = dc->EstablisherFrame;
+        if (col_badstack) { dc->FunctionEntry = NULL; dc->ContextRecord->Rsp = 0x10; }
+    }
     return ExceptionCollidedUnwind;
 }
 static int collided_unwind(void)
@@ -546,9 +553,116 @@ static int collided_unwind(void)
     __try { col_f(); }
     __except (GetExceptionCode() == 0xE0000C01 ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { caught = 1; }
     int ok = caught && col_g1 == 1 && col_f1 == 1 && col_f_seen_frame == col_f_frame && col_m1 == 0
-             && col_g2 == 1 && col_f2 == 1 && col_f2_collided == 1 && col_m2 == 0;
-    printf("collided unwind: caught %d, phase 1 g %d f %d m %d, phase 2 g %d f %d (collided %d) m %d: %s\n", caught,
-           col_g1, col_f1, col_m1, col_g2, col_f2, col_f2_collided, col_m2, ok ? "ok" : "FAIL");
+             && col_g2 == 1 && col_f2 == 1 && col_f2_collided == 1 && col_m2 == 0 && col_f_seen_frame2 == col_f_frame2;
+    printf("collided unwind: caught %d, phase 1 g %d f %d m %d, phase 2 g %d f %d (collided %d) m %d, frame %s: %s\n", caught,
+           col_g1, col_f1, col_m1, col_g2, col_f2, col_f2_collided, col_m2, col_f_seen_frame2 == col_f_frame2 ? "kept" : "replaced", ok ? "ok" : "FAIL");
+    return ok;
+}
+static int child_colbad(void)
+{
+    col_badstack = 1;
+    __try { col_f(); }
+    __except (GetExceptionCode() == 0xE0000C01 ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { return 0; }
+    return 1;
+}
+static DWORD run_child(const char *mode, char *out, DWORD cap)
+{
+    char self[MAX_PATH], cmd[MAX_PATH + 32];
+    GetModuleFileNameA(NULL, self, MAX_PATH);
+    snprintf(cmd, sizeof cmd, "\"%s\" %s", self, mode);
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE rd = NULL, wr = NULL;
+    if (out && !CreatePipe(&rd, &wr, &sa, 0)) return 0xFFFFFFFF;
+    if (rd) SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi; DWORD code = 0xFFFFFFFF, got = 0, n;
+    if (out) { si.dwFlags = STARTF_USESTDHANDLES; si.hStdInput = GetStdHandle(STD_INPUT_HANDLE); si.hStdOutput = wr; si.hStdError = wr; }
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, out != NULL, 0, NULL, NULL, &si, &pi)) { if (out) { CloseHandle(rd); CloseHandle(wr); } return 0xFFFFFFFF; }
+    if (out) {
+        CloseHandle(wr);
+        while (got + 1 < cap && ReadFile(rd, out + got, cap - 1 - got, &n, NULL) && n) got += n;
+        out[got] = 0;
+        CloseHandle(rd);
+    }
+    if (WaitForSingleObject(pi.hProcess, 20000) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 0xDEAD);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    return code;
+}
+/* a collided unwind that names a leaf frame whose stack cannot be read: the process ends (STATUS_BAD_STACK). Bug:
+ * the unwind went on to the target with that frame's registers, the __except block ran on a stack at 0x10. */
+static int collided_bad_stack(void)
+{
+    DWORD code = run_child("colbad", NULL, 0);
+    printf("collided unwind, unreadable leaf stack: child ended with %#lx\n", code);
+    return code == 0xC0000028;
+}
+
+/* A collided jump past a nested dispatch: col_hm raises a second exception from its handler for the first; the
+ * second's handler (nj_hg) names nj_f's frame, above the first dispatch. The walk goes on from nj_f's caller, the
+ * guard's host code, where the guard takes it. Bug: the first dispatch's saved context stayed, the walk went back
+ * down into it and asked nj_m's and again nj_f's handler about the second exception. */
+void nj_f(void); void nj_m(void); void nj_g(void);
+__asm__(".text\n"
+    ".globl nj_f\n.def nj_f; .scl 2; .type 32; .endef\n.seh_proc nj_f\nnj_f:\n"
+    "\tsubq $40, %rsp\n\t.seh_stackalloc 40\n\t.seh_endprologue\n\t.seh_handler nj_hf, @except, @unwind\n"
+    "\tcall nj_m\n\tnop\n\taddq $40, %rsp\n\tret\n\t.seh_endproc\n"
+    ".globl nj_m\n.def nj_m; .scl 2; .type 32; .endef\n.seh_proc nj_m\nnj_m:\n"
+    "\tsubq $40, %rsp\n\t.seh_stackalloc 40\n\t.seh_endprologue\n\t.seh_handler nj_hm, @except, @unwind\n"
+    "\tcall nj_raise1\n\tnop\n\taddq $40, %rsp\n\tret\n\t.seh_endproc\n"
+    ".globl nj_g\n.def nj_g; .scl 2; .type 32; .endef\n.seh_proc nj_g\nnj_g:\n"
+    "\tsubq $40, %rsp\n\t.seh_stackalloc 40\n\t.seh_endprologue\n\t.seh_handler nj_hg, @except, @unwind\n"
+    "\tcall nj_raise2\n\tnop\n\taddq $40, %rsp\n\tret\n\t.seh_endproc\n");
+void nj_raise1(void) { RaiseException(0xE0000C11, 0, 0, NULL); }
+void nj_raise2(void) { RaiseException(0xE0000C12, 0, 0, NULL); }
+static int nj_f_e2, nj_m_e2, nj_g_e2;
+static CONTEXT nj_f_ctx;
+EXCEPTION_DISPOSITION nj_hf(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc)
+{
+    (void)frame; (void)ctx; (void)dc;
+    if (rec->ExceptionCode == 0xE0000C12 && !(rec->ExceptionFlags & EXCEPTION_UNWINDING)) nj_f_e2++;
+    return ExceptionContinueSearch;
+}
+EXCEPTION_DISPOSITION nj_hm(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc)
+{
+    (void)frame; (void)ctx;
+    if (rec->ExceptionFlags & EXCEPTION_UNWINDING) return ExceptionContinueSearch;
+    if (rec->ExceptionCode == 0xE0000C12) nj_m_e2++;
+    if (rec->ExceptionCode == 0xE0000C11) { nj_f_ctx = *dc->ContextRecord; nj_g(); }   /* nj_f's context: this frame's caller */
+    return ExceptionContinueSearch;
+}
+EXCEPTION_DISPOSITION nj_hg(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc)
+{
+    (void)frame; (void)ctx;
+    if (rec->ExceptionCode != 0xE0000C12 || (rec->ExceptionFlags & EXCEPTION_UNWINDING)) return ExceptionContinueSearch;
+    if (nj_g_e2++) return ExceptionContinueSearch;
+    CONTEXT c = nj_f_ctx;
+    *dc->ContextRecord = c;
+    dc->ControlPc = c.Rip;
+    dc->FunctionEntry = RtlLookupFunctionEntry(c.Rip, &dc->ImageBase, NULL);
+    CONTEXT tmp = c;
+    dc->LanguageHandler = RtlVirtualUnwind(UNW_FLAG_EHANDLER, dc->ImageBase, c.Rip, dc->FunctionEntry, &tmp, &dc->HandlerData, &dc->EstablisherFrame, NULL);
+    return ExceptionCollidedUnwind;
+}
+static void WINAPI nj_call(void *p) { (void)p; nj_f(); }
+static int collided_past_nested(void)
+{
+    if (!guard_test) guard_test = (guard_test_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaSehGuardTest");
+    if (!guard_test) { printf("collided past a nested dispatch: no hook\n"); return 0; }
+    DWORD code = guard_test(nj_call, NULL, 0xE0000C12);
+    int ok = code == 0xE0000C12 && nj_g_e2 == 1 && nj_f_e2 == 1 && nj_m_e2 == 0;
+    printf("collided past a nested dispatch: caught %#lx, g %d f %d m %d: %s\n", code, nj_g_e2, nj_f_e2, nj_m_e2, ok ? "ok" : "FAIL");
+    return ok;
+}
+
+/* the log names the code that called RaiseException, not only kernelbase's raise address */
+static int unhandled_names_caller(void)
+{
+    static char out[8192];
+    DWORD code = run_child("raiseunhandled", out, sizeof out);
+    const char *l = strstr(out, "unhandled exception 0xe0000c21");
+    int ok = code == 0xE0000C21 && l && strstr(l, ", raised by seh.exe+");
+    printf("unhandled raise: child ended with %#lx, log %s: %s\n", code, l ? "found" : "missing", ok ? "ok" : "FAIL");
+    if (!ok) printf("child output: %.600s\n", out);
     return ok;
 }
 
@@ -587,6 +701,10 @@ static int resume_in_unwind(void)
 #endif
 
 int main(int argc, char **argv) {
+#ifdef _WIN64
+    if (argc > 1 && !strcmp(argv[1], "colbad")) return child_colbad();
+    if (argc > 1 && !strcmp(argv[1], "raiseunhandled")) { SetErrorMode(SEM_NOGPFAULTERRORBOX); RaiseException(0xE0000C21, 0, 0, NULL); return 1; }
+#endif
     if (argc > 1 && !strcmp(argv[1], "guardreject")) {
         guard_test = (guard_test_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaSehGuardTest");
         if (guard_test) guard_test(g_raise, (void *)0xE0000006, 0xE0000007);
@@ -620,6 +738,9 @@ int main(int argc, char **argv) {
     if (!jmp_faults()) ok = 0;
     if (!raise_address()) ok = 0;
     if (!collided_unwind()) ok = 0;
+    if (!collided_bad_stack()) ok = 0;
+    if (!collided_past_nested()) ok = 0;
+    if (!unhandled_names_caller()) ok = 0;
     if (!resume_in_unwind()) ok = 0;
 #endif
     printf("%s\n", ok ? "SEH OK" : "SEH FAIL");

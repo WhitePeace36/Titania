@@ -500,6 +500,19 @@ static LONG call_veh(veh *list, EXCEPTION_RECORD *rec, CONTEXT *ctx)
 
 /* region: the no-suspend state at the raise, back when the filter continues the code (bug: it stayed 0, the code's
  * region left -1) */
+/* RaiseException raises from kernelbase's "ret" (tt_raise_exception_impl): the logs name the caller too, the
+ * return address on the context's stack (bug: every raised exception showed as kernelbase.dll+0x200000) */
+extern "C" uintptr_t tt_raise_return_pc;   /* src/loader.cpp */
+static void raise_caller(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, char *out, size_t n)
+{
+    out[0] = 0;
+    uintptr_t pc = __atomic_load_n(&tt_raise_return_pc, __ATOMIC_ACQUIRE);
+    size_t ret;
+    if (!pc || (uintptr_t)rec->ExceptionAddress != pc || ctx->Rip != pc || !tt_peek_word((const size_t *)ctx->Rsp, &ret)) return;
+    tt_module *m = tt_find_module_by_addr((const void *)ret);
+    if (m) snprintf(out, n, ", raised by %s+%#llx", m->name, (unsigned long long)(ret - (uintptr_t)m->base));
+    else snprintf(out, n, ", raised by %#llx", (unsigned long long)ret);
+}
 static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked)
 {
     EXCEPTION_POINTERS ep = { rec, ctx };
@@ -508,8 +521,9 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
     if (tt_dbg_on) { if (tt_dbg_exception(rec, ctx, false, false)) { tt_nosuspend = region; tt_ns_blocked = blocked; tt_RtlRestoreContext(ctx, NULL); } }
     else if (call_top_filter(&ep) == -1) { tt_nosuspend = region; tt_ns_blocked = blocked; tt_RtlRestoreContext(ctx, rec); }   /* EXCEPTION_CONTINUE_EXECUTION */
     tt_module *m = tt_find_module_by_addr(rec->ExceptionAddress);
-    tt_log("unhandled exception %#x at %p (%s+%#lx)", rec->ExceptionCode, rec->ExceptionAddress, m ? m->name : "?",
-           m ? (unsigned long)((uint8_t *)rec->ExceptionAddress - m->base) : 0ul);
+    char by[128]; raise_caller(rec, ctx, by, sizeof by);
+    tt_log("unhandled exception %#x at %p (%s+%#lx%s)", rec->ExceptionCode, rec->ExceptionAddress, m ? m->name : "?",
+           m ? (unsigned long)((uint8_t *)rec->ExceptionAddress - m->base) : 0ul, by);
     if (rec->ExceptionCode == (DWORD)STATUS_ACCESS_VIOLATION && rec->NumberParameters >= 2)
         tt_log("  %s of address %#llx\n", rec->ExceptionInformation[0] == 8 ? "execute" : rec->ExceptionInformation[0] ? "write" : "read",
                (unsigned long long)rec->ExceptionInformation[1]);
@@ -639,8 +653,9 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
     if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
     if (tt_debug) {
         tt_module *m = tt_find_module_by_addr(rec->ExceptionAddress);
-        char where[96] = "";
-        if (m) snprintf(where, sizeof where, " (%s+%#llx)", m->name, (unsigned long long)((uint8_t *)rec->ExceptionAddress - m->base));
+        char where[224] = "";
+        char by[128]; raise_caller(rec, orig, by, sizeof by);
+        if (m) snprintf(where, sizeof where, " (%s+%#llx%s)", m->name, (unsigned long long)((uint8_t *)rec->ExceptionAddress - m->base), by);
         if (rec->ExceptionCode == 0xC0000005 && rec->NumberParameters >= 2)
             tt_log("dispatching exception %#x at %p%s, %s %#llx\n", rec->ExceptionCode, rec->ExceptionAddress, where,
                    rec->ExceptionInformation[0] == 1 ? "write to" : rec->ExceptionInformation[0] == 8 ? "execute at" : "read of",
@@ -726,7 +741,10 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
                 next = *dc.ContextRecord;
                 if (dc.FunctionEntry) { void *hd; DWORD64 fr; virtual_unwind(UNW_FLAG_NHANDLER, dc.ImageBase, dc.ControlPc, dc.FunctionEntry, &next, &hd, &fr); }
                 else if (tt_peek_word((const size_t *)next.Rsp, (size_t *)&next.Rip)) next.Rsp += 8;   /* a leaf */
-                else break;
+                else { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }   /* (bug: the walk went on from the named frame's own context) */
+                /* the jump may leave nested dispatches below the named frame: their contexts are gone, as RtlRestoreContext
+                 * drops them (bug: a later host stop went back down into one and walked frames already passed) */
+                while (level > 0 && on_this_stack((uintptr_t)dstack_ctx(level - 1)) && (uintptr_t)dstack_ctx(level - 1) < next.Rsp) level--;
                 if (tt_debug > 1) tt_log("  p1 collided: pc=%#llx frame=%#llx handler=%p\n", (unsigned long long)dc.ControlPc, (unsigned long long)dc.EstablisherFrame, (void *)dc.LanguageHandler);
                 if (!stack_ok(dc.EstablisherFrame)) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
                 continue;
@@ -742,7 +760,6 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
     unhandled(rec, orig, region.count, region.blocked);
 }
 
-extern "C" uintptr_t tt_raise_return_pc;   /* src/loader.cpp: a "ret" in kernelbase's image */
 extern "C" WINAPI void tt_raise_exception_impl(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx)
 {
     /* raised from inside RaiseException, as on Windows, not from the caller: the context is at kernelbase's "ret"
@@ -819,8 +836,18 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
                 cur.Rip = dc.ControlPc;
                 *context = cur; next = cur;
                 void *hd = NULL;
-                if (dc.FunctionEntry) virtual_unwind(UNW_FLAG_NHANDLER, dc.ImageBase, dc.ControlPc, dc.FunctionEntry, &next, &hd, &dc.EstablisherFrame);
-                else { size_t ret; if (!tt_peek_word((const size_t *)cur.Rsp, &ret)) break; dc.EstablisherFrame = cur.Rsp; next.Rip = ret; next.Rsp += 8; }
+                /* the handler's EstablisherFrame stays, as Windows' RtlUnwindEx keeps it (bug: the unwound one replaced it) */
+                DWORD64 fr;
+                if (dc.FunctionEntry) virtual_unwind(UNW_FLAG_NHANDLER, dc.ImageBase, dc.ControlPc, dc.FunctionEntry, &next, &hd, &fr);
+                else {
+                    size_t ret;
+                    if (!tt_peek_word((const size_t *)cur.Rsp, &ret)) {   /* (bug: the unwind ended at the target with these registers) */
+                        tt_log("RtlUnwindEx: collided frame's stack %#llx is not readable\n", (unsigned long long)cur.Rsp);
+                        tt_exit_process((int)0xC0000028 /* STATUS_BAD_STACK */);
+                    }
+                    next.Rip = ret; next.Rsp += 8;
+                }
+                while (level > 0 && on_this_stack((uintptr_t)dstack_ctx(level - 1)) && (uintptr_t)dstack_ctx(level - 1) < next.Rsp) level--;   /* as phase 1 */
                 if (tt_debug > 1) tt_log("  p2 collided: pc=%#llx frame=%#llx handler=%p\n", (unsigned long long)dc.ControlPc, (unsigned long long)dc.EstablisherFrame, (void *)dc.LanguageHandler);
                 if (!stack_ok(dc.EstablisherFrame) || (end_frame && dc.EstablisherFrame > (DWORD64)end_frame)) {
                     tt_log("RtlUnwindEx: collided frame %#llx is not below the target %p\n", (unsigned long long)dc.EstablisherFrame, end_frame);
