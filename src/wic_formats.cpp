@@ -317,7 +317,7 @@ public:
                 uint16_t tag = g16(e), type = g16(e + 2); uint32_t c = g32(e + 4);
                 unsigned es = type == 3 ? 2 : type == 4 ? 4 : type == 5 ? 8 : 1;
                 const BYTE *v = (uint64_t)es * c <= 4 ? e + 8 : (g32(e + 8) + (uint64_t)es * c <= n ? p + g32(e + 8) : nullptr);
-                if (!v) continue;
+                if (!v) continue;   /* a RATIONAL needs c >= 1: with c = 0 v is the 4-byte inline field */
                 auto val = [&](uint32_t k) -> uint32_t { return type == 3 ? g16(v + 2 * k) : type == 4 ? g32(v + 4 * k) : v[k]; };
                 switch (tag) {
                 case 256: f.w = val(0); break;
@@ -329,8 +329,8 @@ public:
                 case 277: d.spp = val(0); break;
                 case 278: d.rps = val(0); break;
                 case 279: for (uint32_t k = 0; k < c; k++) d.counts.push_back(val(k)); break;
-                case 282: if (type == 5 && g32(v + 4)) xr = (double)g32(v) / g32(v + 4); break;
-                case 283: if (type == 5 && g32(v + 4)) yr = (double)g32(v) / g32(v + 4); break;
+                case 282: if (type == 5 && c && g32(v + 4)) xr = (double)g32(v) / g32(v + 4); break;
+                case 283: if (type == 5 && c && g32(v + 4)) yr = (double)g32(v) / g32(v + 4); break;
                 case 284: d.planar = val(0); break;
                 case 296: unit = val(0); break;
                 case 317: d.predictor = val(0); break;
