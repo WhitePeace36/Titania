@@ -53,7 +53,6 @@ class SourceReader final : public tt::Com<SourceReader, IMFSourceReader_> {
     IMFDXGIDeviceManager_ *dxgi_ = nullptr;          /* MF_SOURCE_READER_D3D_MANAGER: video into D3D11 textures */
     HANDLE dxgi_handle_ = nullptr;
     TtTexturePool *pool_ = nullptr;
-    void *protected_ = nullptr;                      /* the device last made multithread-protected (not a reference) */
     UINT bind_extra_ = 0;                            /* MF_SA_D3D11_BINDFLAGS */
 
     Stream *stream(DWORD i)
@@ -147,9 +146,10 @@ class SourceReader final : public tt::Com<SourceReader, IMFSourceReader_> {
         }
         if (hr < 0) return;
         /* the reader writes through the application's immediate context from its own thread, while the
-         * application renders with it: Windows' MF turns on the device's multithread protection (DXVK's
-         * context is unprotected otherwise) */
-        if (dev != protected_) { tt_d3d::protect(dev); protected_ = dev; }
+         * application renders with it. Microsoft's docs tell applications to turn on the device's multithread
+         * protection for this; games forget it, and DXVK's context is unprotected by default. A Titania
+         * safeguard: on every lock, because the application may turn it off again or reset the device. */
+        tt_d3d::protect(dev);
         IMFMediaBuffer_ *mem = nullptr, *tex = nullptr;
         BYTE *p; DWORD len = 0;
         if (smp->GetBufferByIndex(0, &mem) >= 0 && mem->Lock(&p, nullptr, &len) >= 0) {

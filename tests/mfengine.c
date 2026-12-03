@@ -1256,7 +1256,7 @@ static void test_reader_d3d_threads(void)
     if (!m) return;
     CHECKHR(IMFDXGIDeviceManager_ResetDevice(m, (IUnknown *)dev, token), S_OK);
     /* the reader writes through the immediate context from its thread: it makes the device
-     * multithread-protected, as Windows' MF (regression: it used the unprotected context) */
+     * multithread-protected (a Titania safeguard; regression: it used the unprotected context) */
     CHECKHR(ID3D11Device_QueryInterface(dev, &IID_ID3D10Multithread, (void **)&mt), S_OK);
     if (mt) ID3D10Multithread_SetMultithreadProtected(mt, FALSE);
     r = rgb_reader(m, 0);
@@ -1268,6 +1268,14 @@ static void test_reader_d3d_threads(void)
         CHECK(t1 != NULL);
         CHECK(ID3D10Multithread_GetMultithreadProtected(mt));
         if (t1) { D3D11_TEXTURE2D_DESC d; ID3D11Texture2D_GetDesc(t1, &d); CHECK(d.BindFlags == (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET)); ID3D11Texture2D_Release(t1); }
+        if (s1) IMFSample_Release(s1);
+        /* turned off again by the application: the next sample turns it back on (regression: only when
+         * the device changed) */
+        ID3D10Multithread_SetMultithreadProtected(mt, FALSE);
+        t1 = read_tex(r, &s1);
+        CHECK(t1 != NULL);
+        CHECK(ID3D10Multithread_GetMultithreadProtected(mt));
+        if (t1) ID3D11Texture2D_Release(t1);
         if (s1) IMFSample_Release(s1);
         /* a render thread and the reader on the context at once: frames stay correct */
         th = CreateThread(NULL, 0, render_thread, &rd, 0, NULL);
@@ -1327,14 +1335,6 @@ static void test_reader_d3d_threads(void)
 
 /* Unity's and Unreal's pattern: frame server with a DXGI manager, OnVideoStreamTick each frame, then
  * TransferVideoFrame into a render-target texture */
-static void test_engine_d3d(void)
-{
-    static Notify n;
-    IMFDXGIDeviceManager *m = NULL;
-    IMFMediaEngineEx *e;
-    ID3D11Texture2D *bgra, *wide, *rgba, *nv12, *dyn, *imm = NULL;
-    IWICBitmap *bmp;
-    LONGLONG pts = 0;
 /* TransferVideoFrame from a thread inside ID3D10Multithread::Enter() while another thread transfers */
 typedef struct { IMFMediaEngineEx *e; ID3D11Texture2D *t1, *t2; ID3D10Multithread *mt; HRESULT hr1, hr2; } XferLock;
 static DWORD WINAPI xfer_plain(void *p)
@@ -1357,6 +1357,14 @@ static DWORD WINAPI xfer_entered(void *p)
     return 0;
 }
 
+static void test_engine_d3d(void)
+{
+    static Notify n;
+    IMFDXGIDeviceManager *m = NULL;
+    IMFMediaEngineEx *e;
+    ID3D11Texture2D *bgra, *wide, *rgba, *nv12, *dyn, *imm = NULL;
+    IWICBitmap *bmp;
+    LONGLONG pts = 0;
     UINT token = 0;
     DWORD v;
     int i, k, frames = 0;
@@ -1400,14 +1408,6 @@ static DWORD WINAPI xfer_entered(void *p)
     readback(nv12, img);
     CHECK(CLOSE_(img[24 * 64 + 32], 81, 8));
     if (imm) { CHECKHR(IMFMediaEngineEx_TransferVideoFrame(e, (IUnknown *)imm, NULL, NULL, NULL), E_INVALIDARG); ID3D11Texture2D_Release(imm); }
-    /* play: a game's render loop ticks and transfers every frame */
-    nt_reset(&n);
-    CHECKHR(IMFMediaEngineEx_Play(e), S_OK);
-    for (k = 0; k < 500 && nt_find(&n, MF_MEDIA_ENGINE_EVENT_ENDED, 0) < 0; k++) {
-        if (IMFMediaEngineEx_OnVideoStreamTick(e, &pts) == S_OK) {
-            CHECKHR(IMFMediaEngineEx_TransferVideoFrame(e, (IUnknown *)bgra, NULL, NULL, NULL), S_OK);
-            frames++;
-        }
     /* regression: TransferVideoFrame held its scratch lock while it wrote through the context, so a thread
      * transferring inside ID3D10Multithread::Enter() and another transferring thread deadlocked */
     {
@@ -1425,6 +1425,14 @@ static DWORD WINAPI xfer_entered(void *p)
             ID3D10Multithread_Release(x.mt);
         }
     }
+    /* play: a game's render loop ticks and transfers every frame */
+    nt_reset(&n);
+    CHECKHR(IMFMediaEngineEx_Play(e), S_OK);
+    for (k = 0; k < 500 && nt_find(&n, MF_MEDIA_ENGINE_EVENT_ENDED, 0) < 0; k++) {
+        if (IMFMediaEngineEx_OnVideoStreamTick(e, &pts) == S_OK) {
+            CHECKHR(IMFMediaEngineEx_TransferVideoFrame(e, (IUnknown *)bgra, NULL, NULL, NULL), S_OK);
+            frames++;
+        }
         Sleep(10);
     }
     i = nt_wait(&n, MF_MEDIA_ENGINE_EVENT_ENDED, 0, 2000);
