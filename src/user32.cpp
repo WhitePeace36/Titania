@@ -3056,6 +3056,7 @@ static int xm_kind(UINT m, WPARAM wp, uint32_t *fixed)
 #define XM_MAX_CHARS (TT_XM_MAX / 2 - 2)   /* the largest text buffer a request may ask for */
 #define XMF_ITEMDATA (1u << 29)            /* reply of LB_GETTEXT / CB_GETLBTEXT: the item data (8 bytes), not text */
 struct xm_msgw { uint32_t hwnd, message; uint64_t wp, lp; uint32_t time; int32_t x, y, pad; };   /* MSG, one layout for 32/64 */
+static_assert(sizeof(xm_msgw) == 40 && offsetof(xm_msgw, wp) == 8 && offsetof(xm_msgw, time) == 24, "one layout for 32- and 64-bit processes");
 /* list and combo boxes that keep no strings take item data in the string messages (owner-drawn
  * without LBS_/CBS_HASSTRINGS): the value goes as it is */
 static bool xm_item_data(HWND h, UINT m)
@@ -3068,6 +3069,7 @@ static bool xm_item_data(HWND h, UINT m)
     return (xi.style & od) && !(xi.style & has);
 }
 struct xm_wpos { uint32_t hwnd, after; int32_t x, y, cx, cy; uint32_t flags; };   /* WINDOWPOS, one layout for 32/64 */
+static_assert(sizeof(xm_wpos) == 28, "one layout for 32- and 64-bit processes");
 static void wpos_out(const WINDOWPOS *p, xm_wpos *o) { *o = { (uint32_t)(uintptr_t)p->hwnd, (uint32_t)(uintptr_t)p->hwndInsertAfter, p->x, p->y, p->cx, p->cy, p->flags }; }
 static void wpos_in(const xm_wpos *o, WINDOWPOS *p)
 {
@@ -3688,6 +3690,7 @@ static BOOL xproc_callback(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, S
 /* Windows of other processes in lists: XM_LIST entries (top-level windows from top to bottom, or a
  * window's descendants depth-first) */
 struct xm_entry { uint32_t hwnd, tid, style, parent; uint16_t ncls, ntext; };
+static_assert(sizeof(xm_entry) == 20, "one layout for 32- and 64-bit processes");
 /* which prefix this process runs in: lists of windows (EnumWindows, FindWindow) show only the windows of
  * processes of the same prefix, a machine of its own (an application's second instance in another prefix
  * must not hand its command line to the first one); a known HWND works across prefixes */

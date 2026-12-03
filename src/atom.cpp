@@ -255,6 +255,7 @@ struct shared_entry { uint32_t refs; uint16_t len; uint16_t pinned; char16_t nam
 struct shared_table { uint32_t used, pad; uint32_t hash[MAX_ATOMS]; shared_entry e[MAX_ATOMS]; };
 struct shared_file { uint32_t magic, version, lock, pad; shared_table t[2]; };
 static_assert(sizeof(shared_entry) == 520 && offsetof(shared_file, t) == 16, "fixed layout");
+static_assert(offsetof(shared_table, e) == 8 + 4 * MAX_ATOMS && sizeof(shared_table) == 8 + 524 * MAX_ATOMS, "fixed layout");
 #define SHARED_MAGIC 0x6d6f7454u   /* 'Ttom' */
 shared_file *shared;
 int shared_state;   /* 0 not tried, 1 mapped */

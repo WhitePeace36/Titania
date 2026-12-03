@@ -71,6 +71,9 @@ struct hb_msg {
     tt_inherit_entry e;
     char path[1024];
 };
+static_assert(sizeof(tt_vm_mbi) == 40 && offsetof(tt_vm_mbi, alloc_prot) == 24 && sizeof(hb_vm) == 88 && offsetof(hb_vm, type) == 24 &&
+              offsetof(hb_vm, mbi) == 48 && sizeof(hb_vm) <= sizeof(hb_msg::path), "one layout for 32- and 64-bit processes");
+static_assert(sizeof(hb_msg) == 1088 && offsetof(hb_msg, status) == 16 && offsetof(hb_msg, e) == 24 && offsetof(hb_msg, path) == 64, "one layout for 32- and 64-bit processes");
 
 const char *rt_dir;   /* tt_rt_dir, "" when none is usable */
 pthread_mutex_t rt_lock = PTHREAD_MUTEX_INITIALIZER;

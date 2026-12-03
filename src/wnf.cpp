@@ -30,6 +30,7 @@ const NTSTATUS_ ST_SUCCESS = 0, ST_INVALID_PARAMETER = (NTSTATUS_)0xC000000D, ST
 const uint64_t WNF_SHEL_FOREGROUND = 0x0D83063EA3BC7875ull;   /* WNF_SHEL, sequence 15: the foreground process id */
 
 struct page { uint32_t magic, seq, cookie, pad; uint64_t fg; };
+static_assert(sizeof(page) == 24 && offsetof(page, fg) == 16, "one layout for 32- and 64-bit processes");
 const uint32_t MAGIC = 0x666e7754u;   /* 'Twnf' */
 page *shared;
 int shared_state;   /* 0 not tried, 1 mapped */

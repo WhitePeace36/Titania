@@ -86,6 +86,8 @@ enum { XPF_SYNCOBJ = 1 };   /* tt_xp_formats.flags */
 enum { XPF_SCANOUT = 1 };   /* tt_xp_formats.f[].flags, tt_dmabuf_fmt.flags */
 struct tt_dmabuf_fmt { uint32_t format, flags; uint64_t modifier; };
 struct tt_xp_formats { uint32_t op, count, flags, pad; tt_dmabuf_fmt f[TT_XP_MAX_FORMATS]; };
+static_assert(sizeof(tt_dmabuf_fmt) == 16 && offsetof(tt_dmabuf_fmt, modifier) == 8 && offsetof(tt_xp_formats, f) == 16 &&
+              sizeof(tt_xp_formats) == 16 + 16 * TT_XP_MAX_FORMATS, "one layout for 32- and 64-bit processes");
 /* the modifiers to allocate `format` with: those in `ours` (the device's) the owner's compositor
  * takes, in its order, the *nscan scan-out ones first; all of `ours` when the owner has no dmabuf
  * list at all. Returns how many were written to out (room for n). */

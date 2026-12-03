@@ -51,6 +51,8 @@ constexpr int NSLOTS = 256;
 enum { S_FREE, S_LISTENING, S_CONNECTED, S_DISCONNECTED };
 struct ns_slot { uint32_t state, server_pid, client_pid, open_mode; uint64_t gen, disc_gen; uint32_t out_size, in_size, sock_id, pad; };
 struct ns_page { uint32_t magic, seq, max_inst, pipe_mode, timeout, nslots /* slots ever used */; uint64_t next_gen; ns_slot slots[NSLOTS]; };
+static_assert(sizeof(ns_slot) == 48 && offsetof(ns_slot, gen) == 16 && offsetof(ns_slot, out_size) == 32 &&
+              offsetof(ns_page, next_gen) == 24 && offsetof(ns_page, slots) == 32 && sizeof(ns_page) == 32 + NSLOTS * 48, "one layout for 32- and 64-bit processes");
 constexpr uint32_t NS_MAGIC = 0x54504E32;   /* "TPN2" */
 constexpr DWORD ERROR_PIPE_BUSY_ = 231, ERROR_NO_DATA_ = 232, ERROR_PIPE_NOT_CONNECTED_ = 233, ERROR_PIPE_CONNECTED_ = 535,
                 ERROR_PIPE_LISTENING_ = 536, ERROR_BROKEN_PIPE_ = 109, ERROR_BAD_PIPE_ = 230, ERROR_SEM_TIMEOUT_ = 121,

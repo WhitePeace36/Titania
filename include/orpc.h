@@ -70,6 +70,7 @@ enum : uint8_t { REF_NOREF = 1, REF_UNCLAIMED = 2, REF_TABLE = 4 /* table-marsha
 #pragma pack(push, 4)
 struct ObjRef { DWORD pid; uint64_t oid; GUID iid; uint32_t flags; };
 #pragma pack(pop)
+static_assert(sizeof(ObjRef) == 32 && offsetof(ObjRef, oid) == 4 && offsetof(ObjRef, iid) == 12, "one layout for 32- and 64-bit processes (the wire and the ROT files)");
 
 /* ---- the wire ---- */
 constexpr unsigned MAX_DEPTH = 64;   /* nested VARIANTs / SAFEARRAYs in one value */

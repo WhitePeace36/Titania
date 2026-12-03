@@ -354,6 +354,7 @@ struct tok_blob {
     sid_buf group;
 };
 constexpr uint32_t TOK_BLOB_MAGIC = 0x424B5454;   /* "TTKB" */
+static_assert(sizeof(tok_blob) == 104 && offsetof(tok_blob, il) == 32 && offsetof(tok_blob, group) == 36, "one layout for 32- and 64-bit processes (the spawn page)");
 enum { TB_ELEVATED = 1, TB_FILTERED = 2, TB_OWNER_ADMINS = 4, TB_DACL = 8 };
 uint32_t token_blob(token *t, uint8_t *buf, uint32_t cap)
 {

@@ -951,6 +951,7 @@ void tt_spawn_main_started(DWORD tid, void *teb);
 void tt_spawn_publish_tid_early(DWORD tid);
 bool tt_spawn_child_wait_resume(const CONTEXT *init, CONTEXT *start);   /* before DLL init: honour CREATE_SUSPENDED */
 void tt_spawn_main_ended(DWORD code);
+static_assert(sizeof(struct tt_inherit_entry) == 40 && offsetof(struct tt_inherit_entry, a) == 16 && offsetof(struct tt_inherit_entry, path_off) == 32, "one layout for 32- and 64-bit processes");
 void tt_process_object_destroy(tt_object *o);
 static inline bool tt_thread_obj_remote(const tt_object *o) { return !o->u.thread.t && o->u.thread.proc; }
 /* operations on a child's primary thread (spawn.cpp): -1 / FALSE with the last error set */
