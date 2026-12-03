@@ -1,0 +1,970 @@
+/*
+ * DirectShow sources: the File Source (Async) (CLSID_AsyncReader: IFileSourceFilter, an output pin with
+ * IAsyncReader over a Win32 file handle) and Titania's FFmpeg splitter/decoder.
+ *
+ * The splitter's input pin takes any byte stream (MEDIATYPE_Stream) from a pin with IAsyncReader (the
+ * File Source, or an application's own source reading from its archives) and opens it with libavformat
+ * through that reader. Every audio and video stream FFmpeg can decode becomes an output pin ("Video",
+ * "Audio") that delivers uncompressed samples: RGB32/RGB24/RGB565/RGB555 (bottom-up DIBs unless the
+ * type's biHeight is negative, like Windows' decoders), YUY2/YV12/NV12/I420/IYUV video, 8/16-bit PCM or
+ * float audio. A demuxer thread queues packets per stream; each connected pin has its own thread that
+ * decodes, converts into the downstream allocator's buffers and delivers (so a renderer that blocks
+ * until a frame is due does not starve the other stream). Seeking (IMediaSeeking on the output pins)
+ * flushes downstream, seeks the container and starts a new segment: sample times are relative to the
+ * segment start and divided by the rate; frames before the target are decoded but not delivered.
+ */
+#include "dshow.h"
+#include "mf_ffmpeg.h"
+#include <deque>
+
+namespace ds {
+namespace {
+
+/* ================================================================== File Source (Async) */
+
+class AsyncReaderFilter;
+class AsyncPin;
+class AsyncReader final : public IAsyncReader_ {
+public:
+    AsyncPin *pin_;
+    explicit AsyncReader(AsyncPin *p) : pin_(p) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI RequestAllocator(IMemAllocator_ *preferred, ALLOCATOR_PROPERTIES *props, IMemAllocator_ **actual) override;
+    HRESULT WINAPI Request(IMediaSample_ *sample, DWORD_PTR user) override;
+    HRESULT WINAPI WaitForNext(DWORD timeout, IMediaSample_ **sample, DWORD_PTR *user) override;
+    HRESULT WINAPI SyncReadAligned(IMediaSample_ *sample) override;
+    HRESULT WINAPI SyncRead(LONGLONG pos, LONG len, BYTE *buf) override;
+    HRESULT WINAPI Length(LONGLONG *total, LONGLONG *avail) override;
+    HRESULT WINAPI BeginFlush() override;
+    HRESULT WINAPI EndFlush() override;
+};
+class AsyncPin final : public OutputPin {
+public:
+    AsyncReader reader_{ this };
+    AsyncPin(BaseFilter *f) : OutputPin(f, DSW("Output")) {}
+    HRESULT check_type(const AM_MEDIA_TYPE *mt) override;
+    HRESULT get_type(int i, AM_MEDIA_TYPE *mt) override;
+    HRESULT on_connect(IPin_ *) override { return S_OK; }   /* pull model: no allocator here */
+    HRESULT query_extra(const GUID &iid, void **out) override
+    {
+        if (iid == IID_IAsyncReader) { AddRef(); *out = &reader_; return S_OK; }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+};
+class FileSource final : public IFileSourceFilter_ {
+public:
+    AsyncReaderFilter *f_;
+    explicit FileSource(AsyncReaderFilter *f) : f_(f) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI Load(const WCHAR *file, const AM_MEDIA_TYPE *mt) override;
+    HRESULT WINAPI GetCurFile(WCHAR **file, AM_MEDIA_TYPE *mt) override;
+};
+class AsyncReaderFilter final : public BaseFilter {
+public:
+    AsyncPin *out_;
+    FileSource fs_{ this };
+    HANDLE file_ = nullptr;
+    WCHAR *path_ = nullptr;
+    AM_MEDIA_TYPE type_ = {};
+    pthread_mutex_t io_lock_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t io_cond_ = PTHREAD_COND_INITIALIZER;
+    std::deque<std::pair<IMediaSample_ *, DWORD_PTR>> done_;
+    bool flushing_ = false;
+    AsyncReaderFilter() : BaseFilter(CLSID_AsyncReader), out_(new AsyncPin(this)) { pins_.push_back(out_); }
+    ~AsyncReaderFilter()
+    {
+        for (auto &d : done_) d.first->Release();
+        if (file_) w32.CloseHandle(file_);
+        if (path_) tt_heap_free(path_);
+        mt_free(&type_);
+    }
+    HRESULT query_extra(const GUID &iid, void **out) override
+    {
+        if (iid == IID_IFileSourceFilter) { AddRef(); *out = &fs_; return S_OK; }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    HRESULT read(LONGLONG pos, LONG len, BYTE *buf, LONG *got)
+    {
+        tt::ScopedLock l(io_lock_);
+        *got = 0;
+        if (!file_) return E_UNEXPECTED;
+        if (pos < 0 || len < 0) return E_INVALIDARG;
+        if (!w32.SetFilePointerEx(file_, pos, nullptr, 0 /* FILE_BEGIN */)) return E_FAIL;
+        DWORD n = 0;
+        if (!w32.ReadFile(file_, buf, (DWORD)len, &n, nullptr)) return E_FAIL;
+        *got = (LONG)n;
+        return n == (DWORD)len ? S_OK : S_FALSE;
+    }
+    HRESULT load(const WCHAR *file, const AM_MEDIA_TYPE *mt)
+    {
+        if (!file) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (file_) return E_UNEXPECTED;   /* loaded once */
+        HANDLE h = w32.CreateFileW(file, 0x80000000 /* GENERIC_READ */, 1 | 2 /* FILE_SHARE_READ | FILE_SHARE_WRITE */, nullptr,
+                                   3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+        if (h == INVALID_HANDLE_VALUE || !h) {
+            DWORD e = w32.GetLastError();
+            return (HRESULT)(0x80070000 | (e ? e : 2));
+        }
+        file_ = h;
+        path_ = co_wcsdup(file);
+        memset(&type_, 0, sizeof type_);
+        if (mt) mt_copy(&type_, mt);
+        else {
+            type_.majortype = MEDIATYPE_Stream;
+            BYTE head[16] = {};
+            LONG got = 0;
+            read(0, 16, head, &got);
+            static const BYTE asf[16] = { 0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11, 0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce, 0x6c };
+            if (got >= 12 && !memcmp(head, "RIFF", 4) && !memcmp(head + 8, "AVI ", 4)) type_.subtype = MEDIASUBTYPE_Avi;
+            else if (got >= 12 && !memcmp(head, "RIFF", 4) && !memcmp(head + 8, "WAVE", 4)) type_.subtype = MEDIASUBTYPE_WAVE;
+            else if (got >= 16 && !memcmp(head, asf, 16)) type_.subtype = MEDIASUBTYPE_Asf;
+            else if (got >= 4 && head[0] == 0 && head[1] == 0 && head[2] == 1 && head[3] == 0xba) type_.subtype = MEDIASUBTYPE_MPEG1System;
+            type_.bTemporalCompression = TRUE;
+            type_.lSampleSize = 1;
+        }
+        return S_OK;
+    }
+};
+
+HRESULT AsyncPin::check_type(const AM_MEDIA_TYPE *mt)
+{
+    AsyncReaderFilter *f = (AsyncReaderFilter *)filter_;
+    return mt->majortype == f->type_.majortype && (mt->subtype == GUID_NULL_ || mt->subtype == f->type_.subtype) ? S_OK : S_FALSE;
+}
+HRESULT AsyncPin::get_type(int i, AM_MEDIA_TYPE *mt)
+{
+    AsyncReaderFilter *f = (AsyncReaderFilter *)filter_;
+    if (!f->file_ || i > 1) return VFW_S_NO_MORE_ITEMS;
+    if (i == 0) return mt_copy(mt, &f->type_);
+    memset(mt, 0, sizeof *mt);   /* then the generic byte stream */
+    mt->majortype = MEDIATYPE_Stream;
+    mt->bTemporalCompression = TRUE; mt->lSampleSize = 1;
+    return S_OK;
+}
+HRESULT AsyncReader::QueryInterface(const GUID &iid, void **out) { return pin_->QueryInterface(iid, out); }
+ULONG AsyncReader::AddRef() { return pin_->AddRef(); }
+ULONG AsyncReader::Release() { return pin_->Release(); }
+HRESULT AsyncReader::RequestAllocator(IMemAllocator_ *preferred, ALLOCATOR_PROPERTIES *props, IMemAllocator_ **actual)
+{
+    if (!props || !actual) return E_POINTER;
+    *actual = nullptr;
+    ALLOCATOR_PROPERTIES req = *props, got;
+    if (req.cbAlign < 1) req.cbAlign = 1;
+    if (preferred && preferred->SetProperties(&req, &got) >= 0) { preferred->AddRef(); *actual = preferred; return S_OK; }
+    IMemAllocator_ *a;
+    create_mem_allocator(&a);
+    HRESULT hr = a->SetProperties(&req, &got);
+    if (hr < 0) { a->Release(); return hr; }
+    *actual = a;
+    return S_OK;
+}
+static HRESULT sample_range(IMediaSample_ *s, LONGLONG *pos, LONG *len)
+{
+    REFERENCE_TIME st, en;
+    if (s->GetTime(&st, &en) < 0) return VFW_E_SAMPLE_TIME_NOT_SET_;
+    *pos = st / 10000000; *len = (LONG)((en - st) / 10000000);
+    if (*len > s->GetSize() || *len < 0) return VFW_E_BUFFER_OVERFLOW;
+    return S_OK;
+}
+HRESULT AsyncReader::Request(IMediaSample_ *s, DWORD_PTR user)
+{
+    if (!s) return E_POINTER;
+    AsyncReaderFilter *f = (AsyncReaderFilter *)pin_->filter_;
+    LONGLONG pos; LONG len, got = 0;
+    HRESULT hr = sample_range(s, &pos, &len);
+    if (hr < 0) return hr;
+    {
+        tt::ScopedLock l(f->io_lock_);
+        if (f->flushing_) return VFW_E_WRONG_STATE;
+    }
+    BYTE *p;
+    s->GetPointer(&p);
+    hr = f->read(pos, len, p, &got);
+    if (hr < 0) return hr;
+    s->SetActualDataLength(got);
+    s->AddRef();
+    tt::ScopedLock l(f->io_lock_);
+    f->done_.push_back({ s, user });
+    pthread_cond_broadcast(&f->io_cond_);
+    return S_OK;
+}
+HRESULT AsyncReader::WaitForNext(DWORD timeout, IMediaSample_ **s, DWORD_PTR *user)
+{
+    if (!s || !user) return E_POINTER;
+    *s = nullptr; *user = 0;
+    AsyncReaderFilter *f = (AsyncReaderFilter *)pin_->filter_;
+    pthread_mutex_lock(&f->io_lock_);
+    REFERENCE_TIME deadline = now_100ns() + (REFERENCE_TIME)timeout * 10000;
+    while (f->done_.empty() && !f->flushing_) {
+        REFERENCE_TIME n = now_100ns();
+        if (timeout != 0xFFFFFFFF && n >= deadline) break;
+        cond_wait_ms(&f->io_cond_, &f->io_lock_, timeout == 0xFFFFFFFF ? 100 : (DWORD)((deadline - n) / 10000 + 1));
+    }
+    HRESULT hr;
+    if (!f->done_.empty()) {
+        *s = f->done_.front().first; *user = f->done_.front().second;
+        f->done_.pop_front();
+        hr = (*s)->GetActualDataLength() < (*s)->GetSize() ? S_FALSE : S_OK;
+        if (f->flushing_) hr = VFW_E_WRONG_STATE;
+    } else hr = f->flushing_ ? VFW_E_WRONG_STATE : VFW_E_TIMEOUT;
+    pthread_mutex_unlock(&f->io_lock_);
+    return hr;
+}
+HRESULT AsyncReader::SyncReadAligned(IMediaSample_ *s)
+{
+    if (!s) return E_POINTER;
+    LONGLONG pos; LONG len, got = 0;
+    HRESULT hr = sample_range(s, &pos, &len);
+    if (hr < 0) return hr;
+    BYTE *p;
+    s->GetPointer(&p);
+    hr = ((AsyncReaderFilter *)pin_->filter_)->read(pos, len, p, &got);
+    if (hr >= 0) s->SetActualDataLength(got);
+    return hr;
+}
+HRESULT AsyncReader::SyncRead(LONGLONG pos, LONG len, BYTE *buf)
+{
+    if (!buf) return E_POINTER;
+    LONG got;
+    return ((AsyncReaderFilter *)pin_->filter_)->read(pos, len, buf, &got);
+}
+HRESULT AsyncReader::Length(LONGLONG *total, LONGLONG *avail)
+{
+    if (!total || !avail) return E_POINTER;
+    AsyncReaderFilter *f = (AsyncReaderFilter *)pin_->filter_;
+    tt::ScopedLock l(f->io_lock_);
+    if (!f->file_) return E_UNEXPECTED;
+    LONGLONG n = 0;
+    w32.GetFileSizeEx(f->file_, &n);
+    *total = *avail = n;
+    return S_OK;
+}
+HRESULT AsyncReader::BeginFlush()
+{
+    AsyncReaderFilter *f = (AsyncReaderFilter *)pin_->filter_;
+    tt::ScopedLock l(f->io_lock_);
+    f->flushing_ = true;
+    pthread_cond_broadcast(&f->io_cond_);
+    return S_OK;
+}
+HRESULT AsyncReader::EndFlush()
+{
+    AsyncReaderFilter *f = (AsyncReaderFilter *)pin_->filter_;
+    tt::ScopedLock l(f->io_lock_);
+    f->flushing_ = false;
+    return S_OK;
+}
+HRESULT FileSource::QueryInterface(const GUID &iid, void **out) { return f_->QueryInterface(iid, out); }
+ULONG FileSource::AddRef() { return f_->AddRef(); }
+ULONG FileSource::Release() { return f_->Release(); }
+HRESULT FileSource::Load(const WCHAR *file, const AM_MEDIA_TYPE *mt) { return f_->load(file, mt); }
+HRESULT FileSource::GetCurFile(WCHAR **file, AM_MEDIA_TYPE *mt)
+{
+    if (!file) return E_POINTER;
+    tt::ScopedLock l(f_->lock_);
+    if (!f_->path_) { *file = nullptr; if (mt) memset(mt, 0, sizeof *mt); return S_OK; }
+    *file = co_wcsdup(f_->path_);
+    if (mt) mt_copy(mt, &f_->type_);
+    return S_OK;
+}
+
+} // namespace
+
+HRESULT create_async_reader(const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    AsyncReaderFilter *f = new AsyncReaderFilter();
+    HRESULT hr = f->QueryInterface(iid, out);
+    f->Release();
+    return hr;
+}
+HRESULT async_reader_load(IBaseFilter_ *f, const WCHAR *file)
+{
+    IFileSourceFilter_ *fs = nullptr;
+    HRESULT hr = f->QueryInterface(IID_IFileSourceFilter, (void **)&fs);
+    if (hr < 0) return hr;
+    hr = fs->Load(file, nullptr);
+    fs->Release();
+    return hr;
+}
+
+/* ================================================================== the FFmpeg splitter */
+
+#ifdef TT_HAVE_FFMPEG
+namespace {
+
+struct OutFormat { const GUID *sub; AVPixelFormat pix; int bpp; DWORD compression; bool rgb; };
+const OutFormat video_formats[] = {
+    { &MEDIASUBTYPE_RGB32, AV_PIX_FMT_BGR0, 32, 0, true },
+    { &MEDIASUBTYPE_RGB24, AV_PIX_FMT_BGR24, 24, 0, true },
+    { &MEDIASUBTYPE_RGB565, AV_PIX_FMT_RGB565LE, 16, 3 /* BI_BITFIELDS */, true },
+    { &MEDIASUBTYPE_RGB555, AV_PIX_FMT_RGB555LE, 16, 0, true },
+    { &MEDIASUBTYPE_YUY2, AV_PIX_FMT_YUYV422, 16, 0x32595559, false },
+    { &MEDIASUBTYPE_YV12, AV_PIX_FMT_YUV420P, 12, 0x32315659, false },
+    { &MEDIASUBTYPE_NV12, AV_PIX_FMT_NV12, 12, 0x3231564E, false },
+    { &MEDIASUBTYPE_I420, AV_PIX_FMT_YUV420P, 12, 0x30323449, false },
+    { &MEDIASUBTYPE_IYUV, AV_PIX_FMT_YUV420P, 12, 0x56555949, false },
+    { &MEDIASUBTYPE_ARGB32, AV_PIX_FMT_BGRA, 32, 0, true },
+};
+const OutFormat *video_format(const GUID &sub) { for (auto &f : video_formats) if (*f.sub == sub) return &f; return nullptr; }
+/* the luma (or packed) stride of a frame w pixels wide; NV12's interleaved chroma rows need an even one */
+LONG plane_stride(const OutFormat *f, LONG w)
+{
+    if (f->rgb) return (w * f->bpp / 8 + 3) & ~3;
+    if (f->bpp == 16) return w * 2;
+    if (f->pix == AV_PIX_FMT_NV12) return (w + 1) & ~1;
+    return w;
+}
+/* 4:2:0 chroma planes are rounded up: (w + 1) / 2 x (h + 1) / 2 (bug: w / 2 x h / 2, so sws_scale wrote
+ * past the sample at odd sizes) */
+LONG image_size(const OutFormat *f, LONG w, LONG h)
+{
+    LONG s = plane_stride(f, w);
+    if (f->rgb || f->bpp == 16) return s * h;
+    if (f->pix == AV_PIX_FMT_NV12) return s * h + s * ((h + 1) / 2);
+    return s * h + 2 * ((s + 1) / 2) * ((h + 1) / 2);
+}
+
+class Splitter;
+class SplitOut;
+class SplitSeeking final : public IMediaSeeking_ {
+public:
+    Splitter *s_;
+    explicit SplitSeeking(Splitter *s) : s_(s) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetCapabilities(DWORD *c) override { if (!c) return E_POINTER; *c = 0x3F; return S_OK; }
+    HRESULT WINAPI CheckCapabilities(DWORD *c) override
+    {
+        if (!c) return E_POINTER;
+        DWORD want = *c; *c &= 0x3F;
+        return !*c ? E_FAIL : *c == want ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI IsFormatSupported(const GUID *f) override { if (!f) return E_POINTER; return *f == TIME_FORMAT_MEDIA_TIME ? S_OK : S_FALSE; }
+    HRESULT WINAPI QueryPreferredFormat(GUID *f) override { if (!f) return E_POINTER; *f = TIME_FORMAT_MEDIA_TIME; return S_OK; }
+    HRESULT WINAPI GetTimeFormat(GUID *f) override { if (!f) return E_POINTER; *f = TIME_FORMAT_MEDIA_TIME; return S_OK; }
+    HRESULT WINAPI IsUsingTimeFormat(const GUID *f) override { if (!f) return E_POINTER; return *f == TIME_FORMAT_MEDIA_TIME ? S_OK : S_FALSE; }
+    HRESULT WINAPI SetTimeFormat(const GUID *f) override { if (!f) return E_POINTER; return *f == TIME_FORMAT_MEDIA_TIME ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI GetDuration(LONGLONG *d) override;
+    HRESULT WINAPI GetStopPosition(LONGLONG *s) override;
+    HRESULT WINAPI GetCurrentPosition(LONGLONG *c) override;
+    HRESULT WINAPI ConvertTimeFormat(LONGLONG *t, const GUID *tf, LONGLONG src, const GUID *sf) override
+    {
+        if (!t) return E_POINTER;
+        if ((tf && !(*tf == TIME_FORMAT_MEDIA_TIME)) || (sf && !(*sf == TIME_FORMAT_MEDIA_TIME))) return E_INVALIDARG;
+        *t = src;
+        return S_OK;
+    }
+    HRESULT WINAPI SetPositions(LONGLONG *cur, DWORD cf, LONGLONG *stop, DWORD sf) override;
+    HRESULT WINAPI GetPositions(LONGLONG *cur, LONGLONG *stop) override
+    {
+        HRESULT hr = S_OK;
+        if (cur) hr = GetCurrentPosition(cur);
+        if (stop && hr >= 0) hr = GetStopPosition(stop);
+        return hr;
+    }
+    HRESULT WINAPI GetAvailable(LONGLONG *e, LONGLONG *l) override { if (e) *e = 0; if (l) GetDuration(l); return S_OK; }
+    HRESULT WINAPI SetRate(double r) override;
+    HRESULT WINAPI GetRate(double *r) override;
+    HRESULT WINAPI GetPreroll(LONGLONG *p) override { if (!p) return E_POINTER; *p = 0; return S_OK; }
+};
+
+class SplitIn final : public InputPin {
+public:
+    explicit SplitIn(BaseFilter *f) : InputPin(f, DSW("Input")) {}
+    bool uses_memory() override { return false; }   /* pull: IAsyncReader upstream */
+    HRESULT check_type(const AM_MEDIA_TYPE *mt) override { return mt->majortype == MEDIATYPE_Stream ? S_OK : S_FALSE; }
+    HRESULT on_connect(IPin_ *peer) override;
+    void on_disconnect() override;
+};
+
+class SplitOut final : public OutputPin {
+public:
+    Splitter *s_;
+    int index_;
+    AVStream *st_;
+    bool video_;
+    AVCodecContext *dec_ = nullptr;
+    std::deque<AVPacket *> q_;
+    bool eof_ = false;
+    HANDLE thread_ = nullptr;
+    bool discont_ = true;
+    /* the output format */
+    const OutFormat *of_ = nullptr; LONG ow_ = 0, oh_ = 0, ostride_ = 0, osize_ = 0; bool bottom_up_ = false;
+    SwsContext *sws_ = nullptr; int sws_w_ = 0, sws_h_ = 0, sws_f_ = -1;
+    SwrContext *swr_ = nullptr; AVSampleFormat ofmt_ = AV_SAMPLE_FMT_S16; int orate_ = 0, och_ = 0, oblock_ = 0;
+    LONGLONG next_audio_ = -1;
+    SplitOut(Splitter *s, int index, AVStream *st, const WCHAR *name);
+    ~SplitOut() { reset(); }
+    void reset()
+    {
+        if (dec_) av.avcodec_free_context(&dec_);
+        if (sws_) { av.sws_freeContext(sws_); sws_ = nullptr; }
+        if (swr_) av.swr_free(&swr_);
+        for (auto *p : q_) av.av_packet_free(&p);
+        q_.clear();
+        st_ = nullptr;   /* the format context goes: a pin the application still holds offers nothing */
+    }
+    HRESULT check_type(const AM_MEDIA_TYPE *mt) override;
+    HRESULT get_type(int i, AM_MEDIA_TYPE *mt) override;
+    void buffer_props(ALLOCATOR_PROPERTIES *p) override;
+    HRESULT query_extra(const GUID &iid, void **out) override;
+    HRESULT on_connect(IPin_ *peer) override;
+    bool open_decoder();
+    static void thread(void *p);
+    int process(AVFrame *f);   /* 0 ok, 1 delivery stopped, 2 past the stop position */
+    int deliver_video(AVFrame *f, LONGLONG t, LONGLONG dur);
+    int deliver_audio(AVFrame *f, LONGLONG t);
+};
+
+class Splitter final : public BaseFilter {
+public:
+    SplitIn *in_;
+    SplitSeeking seeking_{ this };
+    std::vector<SplitOut *> outs_, dead_;
+    IAsyncReader_ *reader_ = nullptr;
+    LONGLONG io_pos_ = 0, io_len_ = 0;
+    AVFormatContext *fmt_ = nullptr;
+    AVIOContext *io_ = nullptr;
+    LONGLONG t0_ = 0;                       /* the container's start time (100 ns) */
+    LONGLONG duration_ = 0;
+    /* streaming */
+    pthread_mutex_t q_lock_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t q_cond_ = PTHREAD_COND_INITIALIZER;
+    bool quit_ = false, streaming_ = false;
+    HANDLE demux_ = nullptr;
+    std::vector<SplitOut *> streams_;       /* the pins being streamed (connected, decoder open) */
+    LONGLONG start_ = 0, stop_ = 0;         /* media times of the segment */
+    double rate_ = 1.0;
+    LONGLONG position_ = 0;                 /* media time of the last delivered sample */
+    LONG delivered_ = 0;                    /* samples delivered since the segment started */
+    bool has_video_ = false;                /* a connected video pin sets the position */
+    Splitter() : BaseFilter(CLSID_TtFFmpegSplitter), in_(new SplitIn(this)) { pins_.push_back(in_); }
+    ~Splitter()
+    {
+        for (auto *p : dead_) delete p;
+        close();
+    }
+    void destroy() override { stop_streaming(); }
+    void close()
+    {
+        tt_av_close(&fmt_, &io_);
+        if (reader_) { reader_->Release(); reader_ = nullptr; }
+    }
+    static int io_read(void *opaque, uint8_t *buf, int n)
+    {
+        Splitter *s = (Splitter *)opaque;
+        if (s->io_pos_ >= s->io_len_) return AVERROR_EOF;
+        LONG len = (LONG)(s->io_len_ - s->io_pos_ < n ? s->io_len_ - s->io_pos_ : n);
+        HRESULT hr = s->reader_->SyncRead(s->io_pos_, len, buf);
+        if (hr < 0) return AVERROR(EIO);
+        if (hr != S_OK) return AVERROR_EOF;   /* short: the file shrank, the buffer holds no valid count */
+        s->io_pos_ += len;
+        return len;
+    }
+    static int64_t io_seek(void *opaque, int64_t off, int whence)
+    {
+        Splitter *s = (Splitter *)opaque;
+        if (whence & AVSEEK_SIZE) return s->io_len_;
+        whence &= ~AVSEEK_FORCE;
+        if (whence == SEEK_CUR) off += s->io_pos_;
+        else if (whence == SEEK_END) off += s->io_len_;
+        if (off < 0) return -1;
+        s->io_pos_ = off;
+        return off;
+    }
+    HRESULT open(IAsyncReader_ *r)
+    {
+        if (!tt_av_load()) return VFW_E_TYPE_NOT_ACCEPTED;
+        LONGLONG avail;
+        if (r->Length(&io_len_, &avail) < 0) return VFW_E_TYPE_NOT_ACCEPTED;
+        reader_ = r; r->AddRef();
+        io_pos_ = 0;
+        fmt_ = av.avformat_alloc_context();
+        unsigned char *buf = (unsigned char *)av.av_malloc(65536);
+        io_ = av.avio_alloc_context(buf, 65536, 0, this, io_read, nullptr, io_seek);
+        fmt_->pb = io_;
+        if (av.avformat_open_input(&fmt_, nullptr, nullptr, nullptr) < 0) { fmt_ = nullptr; close(); return VFW_E_UNSUPPORTED_STREAM; }
+        if (av.avformat_find_stream_info(fmt_, nullptr) < 0) { close(); return VFW_E_UNSUPPORTED_STREAM; }
+        t0_ = fmt_->start_time != AV_NOPTS_VALUE ? fmt_->start_time * 10 : 0;
+        duration_ = fmt_->duration != AV_NOPTS_VALUE ? fmt_->duration * 10 : 0;
+        int nv = 0, na = 0;
+        for (unsigned i = 0; i < fmt_->nb_streams; i++) {
+            AVStream *st = fmt_->streams[i];
+            AVCodecParameters *cp = st->codecpar;
+            if (st->disposition & AV_DISPOSITION_ATTACHED_PIC) continue;
+            bool v = cp->codec_type == AVMEDIA_TYPE_VIDEO, a = cp->codec_type == AVMEDIA_TYPE_AUDIO;
+            if ((!v && !a) || !av.avcodec_find_decoder(cp->codec_id)) continue;
+            if (v && (cp->width <= 0 || cp->height <= 0)) continue;
+            if (a && (cp->sample_rate <= 0 || cp->ch_layout.nb_channels <= 0)) continue;
+            WCHAR name[16];
+            const char *base = v ? "Video" : "Audio";
+            int k = v ? nv++ : na++;
+            int j = 0;
+            for (; base[j]; j++) name[j] = (WCHAR)base[j];
+            if (k) { name[j++] = ' '; name[j++] = (WCHAR)('0' + (k + 1) % 10); }
+            name[j] = 0;
+            SplitOut *o = new SplitOut(this, (int)i, st, name);
+            outs_.push_back(o);
+            pins_.push_back(o);
+        }
+        if (outs_.empty()) { close(); return VFW_E_UNSUPPORTED_STREAM; }
+        stop_ = duration_;
+        return S_OK;
+    }
+    void remove_outputs()
+    {
+        for (auto *o : outs_) {
+            IPin_ *peer = o->peer_;
+            if (peer) { peer->AddRef(); peer->Disconnect(); o->Disconnect(); peer->Release(); }
+            o->reset();
+            dead_.push_back(o);   /* the application may still hold the pin */
+        }
+        outs_.clear();
+        pins_.resize(1);
+        close();
+    }
+    std::vector<SplitOut *> active()
+    {
+        std::vector<SplitOut *> v;
+        for (auto *o : outs_) if (o->peer_) v.push_back(o);
+        return v;
+    }
+    LONGLONG media_time(int64_t pts, AVRational tb) { return tt_av_to_100ns(pts, tb) - t0_; }
+    static void demux(void *p)
+    {
+        Splitter *s = (Splitter *)p;
+        std::vector<SplitOut *> act = s->streams_;
+        for (;;) {
+            pthread_mutex_lock(&s->q_lock_);
+            for (;;) {
+                if (s->quit_) break;
+                size_t total = 0;
+                bool starving = false;
+                for (auto *o : act) { total += o->q_.size(); if (o->q_.empty() && !o->eof_) starving = true; }
+                if ((!starving && total >= 64) || total >= 4096) pthread_cond_wait(&s->q_cond_, &s->q_lock_);
+                else break;
+            }
+            if (s->quit_) { pthread_mutex_unlock(&s->q_lock_); break; }
+            pthread_mutex_unlock(&s->q_lock_);
+            AVPacket *pkt = av.av_packet_alloc();
+            int r = av.av_read_frame(s->fmt_, pkt);
+            pthread_mutex_lock(&s->q_lock_);
+            if (r < 0) {
+                for (auto *o : act) o->eof_ = true;
+                pthread_cond_broadcast(&s->q_cond_);
+                pthread_mutex_unlock(&s->q_lock_);
+                av.av_packet_free(&pkt);
+                break;
+            }
+            SplitOut *dst = nullptr;
+            for (auto *o : act) if (o->index_ == pkt->stream_index && !o->eof_) dst = o;
+            if (dst) { dst->q_.push_back(pkt); pkt = nullptr; pthread_cond_broadcast(&s->q_cond_); }
+            pthread_mutex_unlock(&s->q_lock_);
+            if (pkt) av.av_packet_free(&pkt);
+        }
+    }
+    /* starts delivering from start_ (filter lock held) */
+    void start_streaming()
+    {
+        if (streaming_ || !fmt_) return;
+        std::vector<SplitOut *> act = active();
+        if (act.empty()) return;
+        LONGLONG target = start_ + t0_;
+        av.av_seek_frame(fmt_, -1, target / 10, AVSEEK_FLAG_BACKWARD);
+        streams_.clear();
+        std::vector<SplitOut *> dead;
+        for (auto *o : act) {
+            /* a stream whose decoder does not open ends at once (bug: its thread ran with no decoder) */
+            if (!o->dec_ && !o->open_decoder()) { dead.push_back(o); continue; }
+            streams_.push_back(o);
+            av.avcodec_flush_buffers(o->dec_);
+            if (o->swr_) av.swr_free(&o->swr_);
+            o->next_audio_ = -1;
+            o->eof_ = false;
+            o->discont_ = true;
+            o->deliver_new_segment(start_, stop_, rate_);
+        }
+        quit_ = false;
+        has_video_ = false;
+        for (auto *o : streams_) has_video_ = has_video_ || o->video_;
+        delivered_ = 0;
+        position_ = start_;
+        streaming_ = true;
+        if (!streams_.empty()) demux_ = thread_start(demux, this);
+        for (auto *o : streams_) o->thread_ = thread_start(SplitOut::thread, o);
+        /* the end of stream from the pin's own thread: a paused renderer holds EndOfStream until Run */
+        for (auto *o : dead) {
+            tt_log("dshow: no decoder for stream %d of the splitter\n", o->index_);
+            o->deliver_new_segment(start_, stop_, rate_);
+            o->thread_ = thread_start(SplitOut::thread, o);
+        }
+    }
+    void stop_streaming()
+    {
+        if (!streaming_) return;
+        pthread_mutex_lock(&q_lock_);
+        quit_ = true;
+        pthread_cond_broadcast(&q_cond_);
+        pthread_mutex_unlock(&q_lock_);
+        thread_join(demux_); demux_ = nullptr;
+        for (auto *o : outs_) {
+            thread_join(o->thread_); o->thread_ = nullptr;
+            for (auto *p : o->q_) av.av_packet_free(&p);
+            o->q_.clear();
+        }
+        streaming_ = false;
+    }
+    HRESULT on_pause() override
+    {
+        if (state_ == State_Stopped) start_streaming();
+        return S_OK;
+    }
+    HRESULT on_stop() override { stop_streaming(); return S_OK; }
+    /* a new position while streaming: flush, seek, new segment */
+    void restart()
+    {
+        if (state_ == State_Stopped || !streaming_) return;
+        std::vector<SplitOut *> act = active();
+        for (auto *o : act) o->deliver_begin_flush();
+        stop_streaming();
+        for (auto *o : act) o->deliver_end_flush();
+        start_streaming();
+    }
+};
+
+SplitOut::SplitOut(Splitter *s, int index, AVStream *st, const WCHAR *name)
+    : OutputPin(s, name), s_(s), index_(index), st_(st), video_(st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {}
+HRESULT SplitOut::query_extra(const GUID &iid, void **out)
+{
+    if (iid == IID_IMediaSeeking) { AddRef(); *out = &s_->seeking_; return S_OK; }
+    *out = nullptr;
+    return E_NOINTERFACE;
+}
+HRESULT SplitOut::get_type(int i, AM_MEDIA_TYPE *mt)
+{
+    memset(mt, 0, sizeof *mt);
+    if (!st_) return VFW_S_NO_MORE_ITEMS;
+    AVCodecParameters *cp = st_->codecpar;
+    if (video_) {
+        if (i < 0 || i >= (int)(sizeof video_formats / sizeof *video_formats)) return VFW_S_NO_MORE_ITEMS;
+        const OutFormat *f = &video_formats[i];
+        struct { VIDEOINFOHEADER_ v; DWORD masks[3]; } vi = {};
+        AVRational fr = st_->avg_frame_rate.num ? st_->avg_frame_rate : st_->r_frame_rate;
+        if (fr.num > 0 && fr.den > 0) vi.v.AvgTimePerFrame = (REFERENCE_TIME)(1e7 * fr.den / fr.num);
+        vi.v.dwBitRate = (DWORD)(cp->bit_rate > 0 ? cp->bit_rate : 0);
+        BITMAPINFOHEADER_ &b = vi.v.bmiHeader;
+        /* planar formats: biWidth is the stride (even for NV12), rcSource the picture */
+        b.biSize = sizeof b; b.biWidth = f->rgb || f->bpp == 16 ? cp->width : plane_stride(f, cp->width); b.biHeight = cp->height;
+        if (b.biWidth != cp->width) vi.v.rcSource = vi.v.rcTarget = { 0, 0, cp->width, cp->height }; b.biPlanes = 1; b.biBitCount = (WORD)f->bpp;
+        b.biCompression = f->compression; b.biSizeImage = (DWORD)image_size(f, cp->width, cp->height);
+        ULONG size = sizeof vi.v;
+        if (f->compression == 3) { vi.masks[0] = 0xF800; vi.masks[1] = 0x07E0; vi.masks[2] = 0x001F; size = sizeof vi; }
+        mt->majortype = MEDIATYPE_Video; mt->subtype = *f->sub;
+        mt->bFixedSizeSamples = TRUE; mt->lSampleSize = b.biSizeImage;
+        mt_set_format(mt, FORMAT_VideoInfo, &vi, size);
+        return S_OK;
+    }
+    if (i != 0) return VFW_S_NO_MORE_ITEMS;
+    WAVEFORMATEX_DS wf = {};
+    int ch = cp->ch_layout.nb_channels > 2 ? 2 : cp->ch_layout.nb_channels;
+    wf.wFormatTag = 1; wf.nChannels = (WORD)ch; wf.nSamplesPerSec = (DWORD)cp->sample_rate; wf.wBitsPerSample = 16;
+    wf.nBlockAlign = (WORD)(2 * ch); wf.nAvgBytesPerSec = wf.nBlockAlign * wf.nSamplesPerSec;
+    mt->majortype = MEDIATYPE_Audio; mt->subtype = MEDIASUBTYPE_PCM;
+    mt->bFixedSizeSamples = TRUE; mt->lSampleSize = wf.nBlockAlign;
+    mt_set_format(mt, FORMAT_WaveFormatEx, &wf, sizeof wf);
+    return S_OK;
+}
+HRESULT SplitOut::check_type(const AM_MEDIA_TYPE *mt)
+{
+    if (!st_) return S_FALSE;
+    AVCodecParameters *cp = st_->codecpar;
+    if (video_) {
+        if (!(mt->majortype == MEDIATYPE_Video)) return S_FALSE;
+        const OutFormat *f = video_format(mt->subtype);
+        const BITMAPINFOHEADER_ *b = mt_bih(mt);
+        if (!f || !b) return S_FALSE;
+        LONG h = b->biHeight < 0 ? -b->biHeight : b->biHeight;
+        if (h != cp->height || b->biWidth < cp->width) return S_FALSE;
+        if (b->biBitCount != f->bpp) return S_FALSE;
+        return S_OK;
+    }
+    if (!(mt->majortype == MEDIATYPE_Audio) || !(mt->formattype == FORMAT_WaveFormatEx) || mt->cbFormat < 16 || !mt->pbFormat) return S_FALSE;
+    const WAVEFORMATEX_DS *wf = (const WAVEFORMATEX_DS *)mt->pbFormat;
+    bool pcm = mt->subtype == MEDIASUBTYPE_PCM && wf->wFormatTag == 1 && (wf->wBitsPerSample == 8 || wf->wBitsPerSample == 16);
+    bool fl = mt->subtype == MEDIASUBTYPE_IEEE_FLOAT && wf->wFormatTag == 3 && wf->wBitsPerSample == 32;
+    if (!pcm && !fl) return S_FALSE;
+    if (wf->nChannels < 1 || wf->nChannels > 8 || !wf->nSamplesPerSec || wf->nBlockAlign != wf->nChannels * wf->wBitsPerSample / 8) return S_FALSE;
+    return S_OK;
+}
+void SplitOut::buffer_props(ALLOCATOR_PROPERTIES *p)
+{
+    p->cbAlign = 1; p->cbPrefix = 0;
+    if (video_) {
+        /* the connected format's real size (an application's type may leave lSampleSize 0) */
+        const OutFormat *f = video_format(mt_.subtype);
+        const BITMAPINFOHEADER_ *b = mt_bih(&mt_);
+        LONG need = f && b ? image_size(f, b->biWidth, b->biHeight < 0 ? -b->biHeight : b->biHeight) : 0;
+        p->cBuffers = 4;
+        p->cbBuffer = (LONG)mt_.lSampleSize > need ? (LONG)mt_.lSampleSize : need;
+        return;
+    }
+    const WAVEFORMATEX_DS *wf = (const WAVEFORMATEX_DS *)mt_.pbFormat;
+    p->cBuffers = 8;
+    p->cbBuffer = (LONG)(wf->nAvgBytesPerSec / 10);   /* 100 ms */
+    if (p->cbBuffer < 4096) p->cbBuffer = 4096;
+    p->cbBuffer -= p->cbBuffer % wf->nBlockAlign;
+}
+HRESULT SplitOut::on_connect(IPin_ *peer)
+{
+    HRESULT hr = OutputPin::on_connect(peer);
+    if (hr < 0) return hr;
+    if (video_) {
+        const BITMAPINFOHEADER_ *b = mt_bih(&mt_);
+        of_ = video_format(mt_.subtype);
+        ow_ = st_->codecpar->width; oh_ = st_->codecpar->height;
+        bottom_up_ = of_->rgb && b->biHeight > 0;
+        ostride_ = plane_stride(of_, b->biWidth);
+        osize_ = image_size(of_, b->biWidth, oh_);
+    } else {
+        const WAVEFORMATEX_DS *wf = (const WAVEFORMATEX_DS *)mt_.pbFormat;
+        ofmt_ = wf->wFormatTag == 3 ? AV_SAMPLE_FMT_FLT : wf->wBitsPerSample == 8 ? AV_SAMPLE_FMT_U8 : AV_SAMPLE_FMT_S16;
+        orate_ = (int)wf->nSamplesPerSec; och_ = wf->nChannels; oblock_ = wf->nBlockAlign;
+    }
+    return S_OK;
+}
+bool SplitOut::open_decoder()
+{
+    if (const char *f = getenv("TITANIA_TEST_DSHOW_DECODER_FAIL"))   /* tests: "video" or "audio" does not open */
+        if (!strcmp(f, video_ ? "video" : "audio")) return false;
+    const AVCodec *c = av.avcodec_find_decoder(st_->codecpar->codec_id);
+    if (!c) return false;
+    dec_ = av.avcodec_alloc_context3(c);
+    if (!dec_ || av.avcodec_parameters_to_context(dec_, st_->codecpar) < 0) { if (dec_) av.avcodec_free_context(&dec_); return false; }
+    dec_->pkt_timebase = st_->time_base;
+    if (av.avcodec_open2(dec_, c, nullptr) < 0) { av.avcodec_free_context(&dec_); return false; }
+    return true;
+}
+int SplitOut::deliver_video(AVFrame *f, LONGLONG t, LONGLONG dur)
+{
+    if (sws_ && (sws_w_ != f->width || sws_h_ != f->height || sws_f_ != f->format)) { av.sws_freeContext(sws_); sws_ = nullptr; }
+    if (!sws_) {
+        const char *tf = getenv("TITANIA_TEST_DSHOW_DECODER_FAIL");   /* tests: "scaler" is not created */
+        if (!tf || strcmp(tf, "scaler"))
+            sws_ = av.sws_getContext(f->width, f->height, (AVPixelFormat)f->format, (int)ow_, (int)oh_, of_->pix, SWS_BILINEAR, nullptr, nullptr, nullptr);
+        sws_w_ = f->width; sws_h_ = f->height; sws_f_ = f->format;
+        if (!sws_) {
+            /* an error, and the end of this stream (bug: the thread just stopped, the graph never completed) */
+            s_->notify(EC_ERRORABORT, E_FAIL, 0);
+            return 2;
+        }
+    }
+    IMediaSample_ *smp = nullptr;
+    if (get_buffer(&smp) < 0 || !smp) return 1;
+    BYTE *p;
+    smp->GetPointer(&p);
+    LONG h = oh_, s = ostride_, need = osize_;
+    if (need > smp->GetSize()) {
+        /* the downstream allocator's buffers are too small: an error, and the end of this stream (bug: the
+         * thread just stopped, so the graph never completed) */
+        smp->Release();
+        s_->notify(EC_ERRORABORT, VFW_E_BUFFER_OVERFLOW, 0);
+        return 2;
+    }
+    uint8_t *planes[4] = {}; int lines[4] = {};
+    if (of_->rgb || of_->bpp == 16) {
+        if (bottom_up_) { planes[0] = p + (size_t)s * (h - 1); lines[0] = -s; }
+        else { planes[0] = p; lines[0] = s; }
+    } else if (of_->pix == AV_PIX_FMT_NV12) {
+        planes[0] = p; lines[0] = s; planes[1] = p + (size_t)s * h; lines[1] = s;
+    } else {
+        LONG cs = (s + 1) / 2, ch = (h + 1) / 2;
+        uint8_t *a = p + (size_t)s * h, *b = a + (size_t)cs * ch;
+        bool yv12 = *of_->sub == MEDIASUBTYPE_YV12;
+        planes[0] = p; lines[0] = s;
+        planes[1] = yv12 ? b : a; planes[2] = yv12 ? a : b; lines[1] = lines[2] = cs;
+    }
+    av.sws_scale(sws_, f->data, f->linesize, 0, f->height, planes, lines);
+    smp->SetActualDataLength(need);
+    REFERENCE_TIME st = (REFERENCE_TIME)((t - s_->start_) / s_->rate_), en = (REFERENCE_TIME)((t + dur - s_->start_) / s_->rate_);
+    smp->SetTime(&st, &en);
+    LONGLONG ms = t, me = t + dur;
+    smp->SetMediaTime(&ms, &me);
+    smp->SetSyncPoint(TRUE);
+    smp->SetDiscontinuity(discont_);
+    discont_ = false;
+    HRESULT hr = deliver(smp);
+    smp->Release();
+    __atomic_store_n(&s_->position_, t, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&s_->delivered_, 1, __ATOMIC_RELAXED);
+    return hr == S_OK ? 0 : 1;
+}
+int SplitOut::deliver_audio(AVFrame *f, LONGLONG t)
+{
+    if (!swr_) {
+        AVChannelLayout out;
+        av.av_channel_layout_default(&out, och_);
+        int r = av.swr_alloc_set_opts2(&swr_, &out, ofmt_, orate_, &f->ch_layout, (AVSampleFormat)f->format, f->sample_rate, 0, nullptr);
+        av.av_channel_layout_uninit(&out);
+        if (r < 0 || av.swr_init(swr_) < 0) { if (swr_) av.swr_free(&swr_); s_->notify(EC_ERRORABORT, E_FAIL, 0); return 2; }   /* as for the scaler */
+    }
+    int max = av.swr_get_out_samples(swr_, f->nb_samples) + 32;
+    std::vector<uint8_t> tmp((size_t)max * oblock_);
+    uint8_t *o = tmp.data();
+    int got = av.swr_convert(swr_, &o, max, (const uint8_t **)f->extended_data, f->nb_samples);
+    if (got <= 0) return 0;
+    if (next_audio_ < 0 || t >= 0) next_audio_ = t >= 0 ? t : next_audio_;
+    size_t bytes = (size_t)got * oblock_, off = 0;
+    while (off < bytes) {
+        IMediaSample_ *smp = nullptr;
+        if (get_buffer(&smp) < 0 || !smp) return 1;
+        BYTE *p;
+        smp->GetPointer(&p);
+        size_t n = (size_t)smp->GetSize();
+        n -= n % oblock_;
+        if (n > bytes - off) n = bytes - off;
+        memcpy(p, tmp.data() + off, n);
+        smp->SetActualDataLength((LONG)n);
+        LONGLONG ts = next_audio_, dur = (LONGLONG)((double)(n / oblock_) * 1e7 / orate_);
+        REFERENCE_TIME st = (REFERENCE_TIME)((ts - s_->start_) / s_->rate_), en = (REFERENCE_TIME)((ts + dur - s_->start_) / s_->rate_);
+        smp->SetTime(&st, &en);
+        smp->SetSyncPoint(TRUE);
+        smp->SetDiscontinuity(discont_);
+        discont_ = false;
+        HRESULT hr = deliver(smp);
+        smp->Release();
+        next_audio_ = ts + dur;
+        off += n;
+        if (!s_->has_video_) __atomic_store_n(&s_->position_, ts, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&s_->delivered_, 1, __ATOMIC_RELAXED);
+        if (hr != S_OK) return 1;
+    }
+    return 0;
+}
+int SplitOut::process(AVFrame *f)
+{
+    int64_t pts = f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts;
+    LONGLONG t = pts != AV_NOPTS_VALUE ? s_->media_time(pts, st_->time_base) : -1;
+    if (video_) {
+        LONGLONG dur = f->duration > 0 ? tt_av_to_100ns(f->duration, st_->time_base) : 0;
+        if (dur <= 0) { REFERENCE_TIME ft = mt_frame_time(&mt_); dur = ft > 0 ? ft : 333333; }
+        if (t < 0) t = __atomic_load_n(&s_->position_, __ATOMIC_RELAXED) + dur;
+        if (s_->stop_ > 0 && t >= s_->stop_) return 2;
+        if (t + dur <= s_->start_) return 0;   /* before the seek target */
+        return deliver_video(f, t, dur);
+    }
+    LONGLONG dur = (LONGLONG)((double)f->nb_samples * 1e7 / (f->sample_rate > 0 ? f->sample_rate : 1));
+    if (t >= 0 && s_->stop_ > 0 && t >= s_->stop_) return 2;
+    if (t >= 0 && t + dur <= s_->start_) return 0;
+    return deliver_audio(f, t);
+}
+void SplitOut::thread(void *p)
+{
+    SplitOut *o = (SplitOut *)p;
+    Splitter *s = o->s_;
+    if (!o->dec_) { o->deliver_eos(); return; }   /* no decoder: nothing to stream */
+    AVFrame *f = av.av_frame_alloc();
+    bool eos = false;
+    for (;;) {
+        pthread_mutex_lock(&s->q_lock_);
+        while (!s->quit_ && o->q_.empty() && !o->eof_) pthread_cond_wait(&s->q_cond_, &s->q_lock_);
+        if (s->quit_) { pthread_mutex_unlock(&s->q_lock_); break; }
+        AVPacket *pkt = nullptr;
+        if (!o->q_.empty()) { pkt = o->q_.front(); o->q_.pop_front(); pthread_cond_broadcast(&s->q_cond_); }
+        pthread_mutex_unlock(&s->q_lock_);
+        bool drain = !pkt;
+        int r = av.avcodec_send_packet(o->dec_, pkt);   /* nullptr: drain */
+        if (pkt) av.av_packet_free(&pkt);   /* (sets pkt to nullptr) */
+        int res = 0;
+        while (res == 0 && av.avcodec_receive_frame(o->dec_, f) >= 0) {
+            res = o->process(f);
+            av.av_frame_unref(f);
+        }
+        (void)r;
+        if (res == 1) break;           /* downstream stopped taking samples */
+        if (res == 2 || drain) { eos = true; break; }
+    }
+    if (eos) o->deliver_eos();
+    av.av_frame_free(&f);
+}
+
+HRESULT SplitIn::on_connect(IPin_ *peer)
+{
+    IAsyncReader_ *r = nullptr;
+    if (peer->QueryInterface(IID_IAsyncReader, (void **)&r) < 0 || !r) return E_NOINTERFACE;
+    HRESULT hr = ((Splitter *)filter_)->open(r);
+    r->Release();
+    return hr;
+}
+void SplitIn::on_disconnect() { ((Splitter *)filter_)->remove_outputs(); }
+
+HRESULT SplitSeeking::QueryInterface(const GUID &iid, void **out) { return s_->QueryInterface(iid, out); }
+ULONG SplitSeeking::AddRef() { return s_->AddRef(); }
+ULONG SplitSeeking::Release() { return s_->Release(); }
+HRESULT SplitSeeking::GetDuration(LONGLONG *d) { if (!d) return E_POINTER; *d = s_->duration_; return S_OK; }
+HRESULT SplitSeeking::GetStopPosition(LONGLONG *st) { if (!st) return E_POINTER; tt::ScopedLock l(s_->lock_); *st = s_->stop_; return S_OK; }
+HRESULT SplitSeeking::GetCurrentPosition(LONGLONG *c)
+{
+    if (!c) return E_POINTER;
+    *c = __atomic_load_n(&s_->position_, __ATOMIC_RELAXED);
+    return S_OK;
+}
+HRESULT SplitSeeking::SetPositions(LONGLONG *cur, DWORD cf, LONGLONG *stop, DWORD sf)
+{
+    DWORD cp = cf & AM_SEEKING_PositioningBitsMask, sp = sf & AM_SEEKING_PositioningBitsMask;
+    if ((cp && !cur) || (sp && !stop)) return E_POINTER;
+    tt::ScopedLock l(s_->lock_);
+    LONGLONG nc = s_->start_, ns = s_->stop_;
+    if (cp == AM_SEEKING_AbsolutePositioning) nc = *cur;
+    else if (cp == AM_SEEKING_RelativePositioning) nc = __atomic_load_n(&s_->position_, __ATOMIC_RELAXED) + *cur;
+    else if (cp) return E_INVALIDARG;
+    if (sp == AM_SEEKING_AbsolutePositioning) ns = *stop;
+    else if (sp == AM_SEEKING_RelativePositioning) ns = s_->stop_ + *stop;
+    else if (sp == AM_SEEKING_IncrementalPositioning) ns = nc + *stop;
+    if (nc < 0) nc = 0;
+    if (s_->duration_ > 0 && nc > s_->duration_) nc = s_->duration_;
+    if (ns > s_->duration_ && s_->duration_ > 0) ns = s_->duration_;
+    bool seek = cp != 0;
+    /* the same seek through another renderer (video and audio both pass it up): done once */
+    if (seek && nc == s_->start_ && __atomic_load_n(&s_->delivered_, __ATOMIC_RELAXED) == 0 && ns == s_->stop_) seek = false;
+    s_->start_ = nc; s_->stop_ = ns;
+    if (seek) { __atomic_store_n(&s_->position_, nc, __ATOMIC_RELAXED); s_->restart(); }
+    if (cp && (cf & AM_SEEKING_ReturnTime)) *cur = nc;
+    if (sp && (sf & AM_SEEKING_ReturnTime)) *stop = ns;
+    return S_OK;
+}
+HRESULT SplitSeeking::SetRate(double r)
+{
+    if (r <= 0) return E_INVALIDARG;
+    tt::ScopedLock l(s_->lock_);
+    s_->rate_ = r;
+    return S_OK;
+}
+HRESULT SplitSeeking::GetRate(double *r) { if (!r) return E_POINTER; tt::ScopedLock l(s_->lock_); *r = s_->rate_; return S_OK; }
+
+} // namespace
+
+HRESULT create_ffmpeg_splitter(const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    Splitter *s = new Splitter();
+    HRESULT hr = s->QueryInterface(iid, out);
+    s->Release();
+    return hr;
+}
+#else
+HRESULT create_ffmpeg_splitter(const GUID &, void **out) { if (out) *out = nullptr; return REGDB_E_CLASSNOTREG; }
+#endif
+
+} // namespace ds
+
+TT_COM_CLASS(AsyncReader, CLSID_AsyncReader, ds::create_async_reader)
+TT_COM_CLASS(TtFFmpegSplitter, CLSID_TtFFmpegSplitter, ds::create_ffmpeg_splitter)

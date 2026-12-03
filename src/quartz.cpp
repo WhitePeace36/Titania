@@ -1,0 +1,1315 @@
+/*
+ * DirectShow filter graph manager (quartz.dll: CLSID_FilterGraph, CLSID_FilterGraphNoThread).
+ *
+ * IFilterGraph2 keeps the filters (AddFilter/RemoveFilter, unique names, EnumFilters in reverse order of
+ * addition) and connects them: ConnectDirect, and intelligent connect (Connect, Render, RenderFile,
+ * AddSourceFilter) that first tries the filters already in the graph (an application's VMR-9 or sample
+ * grabber), then Titania's own: the File Source (Async), the FFmpeg splitter for byte streams, the
+ * default video renderer and the DirectSound renderer.
+ *
+ * State changes (IMediaControl, IMediaFilter) go to the filters downstream first. Stream time 0 is
+ * the position the graph started from: Run gives the filters tStart = clock + 10 ms - the stream time
+ * of a pause; a seek while running pauses, seeks and runs again from the new position; Stop keeps the
+ * position (the next run resumes there). The clock is the system clock unless the application sets
+ * another one or none (SetSyncSource(NULL): the renderers present at once).
+ *
+ * IMediaSeeking/IMediaPosition fan out to the renderers (which pass seeks upstream to the splitter);
+ * IBasicAudio, IBasicVideo and IVideoWindow forward to the first filter that has them. Events from the
+ * filters (IMediaEventSink) are queued for IMediaEventEx with Windows' default handling: EC_COMPLETE
+ * reaches the application once every renderer has finished, EC_REPAINT/EC_ACTIVATE/... are handled here.
+ */
+#include "dshow.h"
+#include <deque>
+#include <math.h>
+
+namespace ds {
+namespace {
+
+constexpr LONG AM_MEDIAEVENT_NONOTIFY = 1;
+constexpr REFERENCE_TIME START_DELAY = 100000;   /* 10 ms between Run and stream time 0 */
+
+class Graph;
+
+#define DS_GRAPH_UNKNOWN DS_DELEGATE_UNKNOWN(u)
+
+class MediaControl final : public IMediaControl_ {
+public:
+    Graph *g; tt::IUnknown *u;
+    MediaControl(Graph *g_, tt::IUnknown *u_) : g(g_), u(u_) {}
+    DS_GRAPH_UNKNOWN
+    DS_DISPATCH_STUBS
+    HRESULT WINAPI Run() override;
+    HRESULT WINAPI Pause() override;
+    HRESULT WINAPI Stop() override;
+    HRESULT WINAPI GetState(LONG ms, OAFilterState *state) override;
+    HRESULT WINAPI RenderFile(BSTR file) override;
+    HRESULT WINAPI AddSourceFilter(BSTR file, IDispatch **out) override { (void)file; if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_FilterCollection(IDispatch **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_RegFilterCollection(IDispatch **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI StopWhenReady() override;
+};
+class MediaEvent final : public IMediaEventEx_ {
+public:
+    Graph *g; tt::IUnknown *u;
+    MediaEvent(Graph *g_, tt::IUnknown *u_) : g(g_), u(u_) {}
+    DS_GRAPH_UNKNOWN
+    DS_DISPATCH_STUBS
+    HRESULT WINAPI GetEventHandle(OAEVENT *h) override;
+    HRESULT WINAPI GetEvent(LONG *code, LONG_PTR *p1, LONG_PTR *p2, LONG ms) override;
+    HRESULT WINAPI WaitForCompletion(LONG ms, LONG *code) override;
+    HRESULT WINAPI CancelDefaultHandling(LONG code) override;
+    HRESULT WINAPI RestoreDefaultHandling(LONG code) override;
+    HRESULT WINAPI FreeEventParams(LONG, LONG_PTR, LONG_PTR) override { return S_OK; }
+    HRESULT WINAPI SetNotifyWindow(OAHWND hwnd, LONG msg, LONG_PTR inst) override;
+    HRESULT WINAPI SetNotifyFlags(LONG flags) override;
+    HRESULT WINAPI GetNotifyFlags(LONG *flags) override;
+};
+class EventSink final : public IMediaEventSink_ {
+public:
+    Graph *g; tt::IUnknown *u;
+    EventSink(Graph *g_, tt::IUnknown *u_) : g(g_), u(u_) {}
+    DS_GRAPH_UNKNOWN
+    HRESULT WINAPI Notify(LONG code, LONG_PTR p1, LONG_PTR p2) override;
+};
+class Seeking final : public IMediaSeeking_ {
+public:
+    Graph *g; tt::IUnknown *u;
+    Seeking(Graph *g_, tt::IUnknown *u_) : g(g_), u(u_) {}
+    DS_GRAPH_UNKNOWN
+    HRESULT WINAPI GetCapabilities(DWORD *caps) override;
+    HRESULT WINAPI CheckCapabilities(DWORD *caps) override;
+    HRESULT WINAPI IsFormatSupported(const GUID *fmt) override;
+    HRESULT WINAPI QueryPreferredFormat(GUID *fmt) override { if (!fmt) return E_POINTER; *fmt = TIME_FORMAT_MEDIA_TIME; return S_OK; }
+    HRESULT WINAPI GetTimeFormat(GUID *fmt) override { if (!fmt) return E_POINTER; *fmt = TIME_FORMAT_MEDIA_TIME; return S_OK; }
+    HRESULT WINAPI IsUsingTimeFormat(const GUID *fmt) override { if (!fmt) return E_POINTER; return *fmt == TIME_FORMAT_MEDIA_TIME ? S_OK : S_FALSE; }
+    HRESULT WINAPI SetTimeFormat(const GUID *fmt) override;
+    HRESULT WINAPI GetDuration(LONGLONG *d) override;
+    HRESULT WINAPI GetStopPosition(LONGLONG *stop) override;
+    HRESULT WINAPI GetCurrentPosition(LONGLONG *cur) override;
+    HRESULT WINAPI ConvertTimeFormat(LONGLONG *target, const GUID *tf, LONGLONG src, const GUID *sf) override;
+    HRESULT WINAPI SetPositions(LONGLONG *cur, DWORD cf, LONGLONG *stop, DWORD sf) override;
+    HRESULT WINAPI GetPositions(LONGLONG *cur, LONGLONG *stop) override;
+    HRESULT WINAPI GetAvailable(LONGLONG *early, LONGLONG *late) override;
+    HRESULT WINAPI SetRate(double rate) override;
+    HRESULT WINAPI GetRate(double *rate) override;
+    HRESULT WINAPI GetPreroll(LONGLONG *p) override { if (!p) return E_POINTER; *p = 0; return S_OK; }
+};
+class Position final : public IMediaPosition_ {
+public:
+    Graph *g; tt::IUnknown *u;
+    Position(Graph *g_, tt::IUnknown *u_) : g(g_), u(u_) {}
+    DS_GRAPH_UNKNOWN
+    DS_DISPATCH_STUBS
+    HRESULT WINAPI get_Duration(REFTIME *t) override;
+    HRESULT WINAPI put_CurrentPosition(REFTIME t) override;
+    HRESULT WINAPI get_CurrentPosition(REFTIME *t) override;
+    HRESULT WINAPI get_StopTime(REFTIME *t) override;
+    HRESULT WINAPI put_StopTime(REFTIME t) override;
+    HRESULT WINAPI get_PrerollTime(REFTIME *t) override { if (!t) return E_POINTER; *t = 0; return S_OK; }
+    HRESULT WINAPI put_PrerollTime(REFTIME) override { return S_OK; }
+    HRESULT WINAPI put_Rate(double r) override;
+    HRESULT WINAPI get_Rate(double *r) override;
+    HRESULT WINAPI CanSeekForward(LONG *v) override;
+    HRESULT WINAPI CanSeekBackward(LONG *v) override;
+};
+class GraphMediaFilter final : public IMediaFilter_ {
+public:
+    Graph *g; tt::IUnknown *u;
+    GraphMediaFilter(Graph *g_, tt::IUnknown *u_) : g(g_), u(u_) {}
+    DS_GRAPH_UNKNOWN
+    HRESULT WINAPI GetClassID(GUID *clsid) override { if (!clsid) return E_POINTER; *clsid = CLSID_FilterGraph; return S_OK; }
+    HRESULT WINAPI Stop() override;
+    HRESULT WINAPI Pause() override;
+    HRESULT WINAPI Run(REFERENCE_TIME start) override;
+    HRESULT WINAPI GetState(DWORD ms, FILTER_STATE *state) override;
+    HRESULT WINAPI SetSyncSource(IReferenceClock_ *clock) override;
+    HRESULT WINAPI GetSyncSource(IReferenceClock_ **clock) override;
+};
+
+/* forwarders to the first filter with the interface */
+template <class I> I *find_iface(Graph *g, const GUID &iid);
+#define DS_FWD(I, iid, missing, name, decl, args) \
+    HRESULT WINAPI name decl override { I *i = find_iface<I>(g, iid); if (!i) return missing; HRESULT hr = i->name args; i->Release(); return hr; }
+class BasicAudio final : public IBasicAudio_ {
+public:
+    Graph *g; tt::IUnknown *u;
+    BasicAudio(Graph *g_, tt::IUnknown *u_) : g(g_), u(u_) {}
+    DS_GRAPH_UNKNOWN
+    DS_DISPATCH_STUBS
+#define F(name, decl, args) DS_FWD(IBasicAudio_, IID_IBasicAudio, E_NOTIMPL, name, decl, args)
+    F(put_Volume, (LONG v), (v)) F(get_Volume, (LONG *v), (v)) F(put_Balance, (LONG v), (v)) F(get_Balance, (LONG *v), (v))
+#undef F
+};
+class BasicVideo final : public IBasicVideo_ {
+public:
+    Graph *g; tt::IUnknown *u;
+    BasicVideo(Graph *g_, tt::IUnknown *u_) : g(g_), u(u_) {}
+    DS_GRAPH_UNKNOWN
+    DS_DISPATCH_STUBS
+#define F(name, decl, args) DS_FWD(IBasicVideo_, IID_IBasicVideo, E_NOINTERFACE, name, decl, args)
+    F(get_AvgTimePerFrame, (REFTIME *t), (t)) F(get_BitRate, (LONG *v), (v)) F(get_BitErrorRate, (LONG *v), (v))
+    F(get_VideoWidth, (LONG *v), (v)) F(get_VideoHeight, (LONG *v), (v))
+    F(put_SourceLeft, (LONG v), (v)) F(get_SourceLeft, (LONG *v), (v)) F(put_SourceWidth, (LONG v), (v)) F(get_SourceWidth, (LONG *v), (v))
+    F(put_SourceTop, (LONG v), (v)) F(get_SourceTop, (LONG *v), (v)) F(put_SourceHeight, (LONG v), (v)) F(get_SourceHeight, (LONG *v), (v))
+    F(put_DestinationLeft, (LONG v), (v)) F(get_DestinationLeft, (LONG *v), (v)) F(put_DestinationWidth, (LONG v), (v))
+    F(get_DestinationWidth, (LONG *v), (v)) F(put_DestinationTop, (LONG v), (v)) F(get_DestinationTop, (LONG *v), (v))
+    F(put_DestinationHeight, (LONG v), (v)) F(get_DestinationHeight, (LONG *v), (v))
+    F(SetSourcePosition, (LONG l, LONG t, LONG w, LONG h), (l, t, w, h)) F(GetSourcePosition, (LONG *l, LONG *t, LONG *w, LONG *h), (l, t, w, h))
+    F(SetDefaultSourcePosition, (), ()) F(SetDestinationPosition, (LONG l, LONG t, LONG w, LONG h), (l, t, w, h))
+    F(GetDestinationPosition, (LONG *l, LONG *t, LONG *w, LONG *h), (l, t, w, h)) F(SetDefaultDestinationPosition, (), ())
+    F(GetVideoSize, (LONG *w, LONG *h), (w, h)) F(GetVideoPaletteEntries, (LONG s, LONG n, LONG *got, LONG *p), (s, n, got, p))
+    F(GetCurrentImage, (LONG *size, LONG *img), (size, img)) F(IsUsingDefaultSource, (), ()) F(IsUsingDefaultDestination, (), ())
+    F(GetPreferredAspectRatio, (LONG *x, LONG *y), (x, y))
+#undef F
+};
+class VideoWindow final : public IVideoWindow_ {
+public:
+    Graph *g; tt::IUnknown *u;
+    VideoWindow(Graph *g_, tt::IUnknown *u_) : g(g_), u(u_) {}
+    DS_GRAPH_UNKNOWN
+    DS_DISPATCH_STUBS
+#define F(name, decl, args) DS_FWD(IVideoWindow_, IID_IVideoWindow, E_NOINTERFACE, name, decl, args)
+#define P(name, T) F(put_##name, (T v), (v)) F(get_##name, (T *v), (v))
+    P(Caption, BSTR) P(WindowStyle, LONG) P(WindowStyleEx, LONG) P(AutoShow, LONG) P(WindowState, LONG) P(BackgroundPalette, LONG)
+    P(Visible, LONG) P(Left, LONG) P(Width, LONG) P(Top, LONG) P(Height, LONG) P(Owner, OAHWND) P(MessageDrain, OAHWND)
+    F(get_BorderColor, (LONG *v), (v)) F(put_BorderColor, (LONG v), (v)) F(get_FullScreenMode, (LONG *v), (v)) F(put_FullScreenMode, (LONG v), (v))
+    F(SetWindowForeground, (LONG f), (f)) F(NotifyOwnerMessage, (OAHWND h, LONG m, LONG_PTR w, LONG_PTR l), (h, m, w, l))
+    F(SetWindowPosition, (LONG l, LONG t, LONG w, LONG h), (l, t, w, h)) F(GetWindowPosition, (LONG *l, LONG *t, LONG *w, LONG *h), (l, t, w, h))
+    F(GetMinIdealImageSize, (LONG *w, LONG *h), (w, h)) F(GetMaxIdealImageSize, (LONG *w, LONG *h), (w, h))
+    F(GetRestorePosition, (LONG *l, LONG *t, LONG *w, LONG *h), (l, t, w, h)) F(HideCursor, (LONG h), (h)) F(IsCursorHidden, (LONG *h), (h))
+#undef P
+#undef F
+};
+
+struct Entry { IBaseFilter_ *f; WCHAR name[128]; };
+struct Event { LONG code; LONG_PTR p1, p2; };
+struct RenderResult { int ok = 0, failed = 0, failed_audio = 0, failed_video = 0; bool unsupported = false; };
+
+class EnumFilters final : public tt::Com<EnumFilters, IEnumFilters_> {
+    std::vector<IBaseFilter_ *> f_;
+    size_t pos_;
+public:
+    EnumFilters(const std::vector<IBaseFilter_ *> &f, size_t pos) : f_(f), pos_(pos) { for (auto *x : f_) x->AddRef(); }
+    ~EnumFilters() { for (auto *x : f_) x->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumFilters }); }
+    HRESULT WINAPI Next(ULONG n, IBaseFilter_ **out, ULONG *got) override
+    {
+        if (!out || (n > 1 && !got)) return E_POINTER;
+        ULONG i = 0;
+        for (; i < n && pos_ < f_.size(); i++) { out[i] = f_[pos_++]; out[i]->AddRef(); }
+        if (got) *got = i;
+        return i == n ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG n) override { if (pos_ + n > f_.size()) { pos_ = f_.size(); return S_FALSE; } pos_ += n; return S_OK; }
+    HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
+    HRESULT WINAPI Clone(IEnumFilters_ **out) override { if (!out) return E_POINTER; *out = new EnumFilters(f_, pos_); return S_OK; }
+};
+
+std::vector<IPin_ *> filter_pins(IBaseFilter_ *f, int dir /* -1: all */)
+{
+    std::vector<IPin_ *> v;
+    IEnumPins_ *e = nullptr;
+    if (f->EnumPins(&e) < 0 || !e) return v;
+    IPin_ *p; ULONG got;
+    while (e->Next(1, &p, &got) == S_OK && got == 1) {
+        PIN_DIRECTION d;
+        if (dir < 0 || (p->QueryDirection(&d) >= 0 && (int)d == dir)) v.push_back(p);
+        else p->Release();
+    }
+    e->Release();
+    return v;
+}
+void release_all(std::vector<IPin_ *> &v) { for (auto *p : v) p->Release(); v.clear(); }
+IBaseFilter_ *pin_filter(IPin_ *p)
+{
+    PIN_INFO i = {};
+    if (p->QueryPinInfo(&i) < 0) return nullptr;
+    if (i.pFilter) i.pFilter->Release();   /* the graph holds it */
+    return i.pFilter;
+}
+bool is_connected(IPin_ *p) { IPin_ *x = nullptr; p->ConnectedTo(&x); if (x) { x->Release(); return true; } return false; }
+
+/* the other codes the graph handles by default: one bit each */
+static uint32_t other_bit(LONG code)
+{
+    static const LONG codes[] = { EC_ACTIVATE, EC_DISPLAY_CHANGED, EC_CLOCK_CHANGED, EC_NEED_RESTART, EC_STARVATION,
+                                  EC_WINDOW_DESTROYED, EC_VMR_RENDERDEVICE_SET, EC_CLOCK_UNSET };
+    for (uint32_t i = 0; i < sizeof codes / sizeof *codes; i++)
+        if (codes[i] == code) return 1u << i;
+    return 0;
+}
+
+class Graph final : public IFilterGraph2_ {
+public:
+    LONG refs_ = 1;
+    pthread_mutex_t lock_;
+    pthread_mutex_t ev_lock_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t ev_cond_ = PTHREAD_COND_INITIALIZER;
+    MediaControl mc_{ this, this };
+    MediaEvent me_{ this, this };
+    EventSink es_{ this, this };
+    Seeking ms_{ this, this };
+    Position mp_{ this, this };
+    BasicAudio ba_{ this, this };
+    BasicVideo bv_{ this, this };
+    VideoWindow vw_{ this, this };
+    GraphMediaFilter mf_{ this, this };
+    std::vector<Entry> filters_;     /* in order of addition */
+    IReferenceClock_ *clock_ = nullptr;
+    bool clock_chosen_ = false;      /* the application set a clock (or none) */
+    FILTER_STATE state_ = State_Stopped;
+    REFERENCE_TIME start_ = 0, pause_stream_ = 0;
+    REFERENCE_TIME resume_pos_ = -1; /* where the next start begins (after Stop) */
+    LONGLONG seg_start_ = 0;         /* media time of stream time 0 */
+    double rate_ = 1.0;
+    /* events */
+    std::deque<Event> events_;
+    HANDLE ev_handle_ = nullptr;
+    HWND notify_hwnd_ = nullptr; LONG notify_msg_ = 0; LONG_PTR notify_inst_ = 0; LONG notify_flags_ = 0;
+    bool handle_complete_ = true, handle_repaint_ = true;
+    uint32_t cancelled_other_ = 0;   /* per code, other_bit() (bug: one flag, so cancelling one code cancelled them all) */
+    int renderers_ = 0, completed_ = 0;
+    std::vector<IBaseFilter_ *> pending_;   /* the renderers whose EC_COMPLETE is still due (not referenced) */
+    LONG completion_ = 0;            /* the code that ended playback, 0 while it runs */
+    bool complete_ = false;          /* every renderer has finished */
+
+    Graph()
+    {
+        pthread_mutexattr_t a;
+        pthread_mutexattr_init(&a);
+        pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+        pthread_mutex_init(&lock_, &a);
+        pthread_mutexattr_destroy(&a);
+        w32_load();
+        ev_handle_ = w32.CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    }
+    ~Graph()
+    {
+        stop_filters();
+        /* break connections first: filters may hold pins of each other */
+        for (auto &e : filters_) {
+            std::vector<IPin_ *> pins = filter_pins(e.f, -1);
+            for (auto *p : pins) p->Disconnect();
+            release_all(pins);
+        }
+        for (auto &e : filters_) { e.f->JoinFilterGraph(nullptr, nullptr); e.f->Release(); }
+        if (clock_) clock_->Release();
+        if (ev_handle_) w32.CloseHandle(ev_handle_);
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        void *p = nullptr;
+        if (iid == IID_IUnknown || iid == IID_IFilterGraph || iid == IID_IGraphBuilder || iid == IID_IFilterGraph2) p = static_cast<IFilterGraph2_ *>(this);
+        else if (iid == IID_IMediaControl) p = static_cast<IMediaControl_ *>(&mc_);
+        else if (iid == IID_IMediaEvent || iid == IID_IMediaEventEx) p = static_cast<IMediaEventEx_ *>(&me_);
+        else if (iid == IID_IMediaEventSink) p = static_cast<IMediaEventSink_ *>(&es_);
+        else if (iid == IID_IMediaSeeking) p = static_cast<IMediaSeeking_ *>(&ms_);
+        else if (iid == IID_IMediaPosition) p = static_cast<IMediaPosition_ *>(&mp_);
+        else if (iid == IID_IBasicAudio) p = static_cast<IBasicAudio_ *>(&ba_);
+        else if (iid == IID_IBasicVideo || iid == IID_IBasicVideo2) p = static_cast<IBasicVideo_ *>(&bv_);
+        else if (iid == IID_IVideoWindow) p = static_cast<IVideoWindow_ *>(&vw_);
+        else if (iid == IID_IMediaFilter || iid == IID_IPersist) p = static_cast<IMediaFilter_ *>(&mf_);
+        if (!p) { *out = nullptr; return E_NOINTERFACE; }
+        AddRef();
+        *out = p;
+        return S_OK;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+
+    /* ---- filters ---- */
+    Entry *find(IBaseFilter_ *f) { for (auto &e : filters_) if (e.f == f) return &e; return nullptr; }
+    bool name_taken(const WCHAR *n) { for (auto &e : filters_) if (weq(e.name, n)) return true; return false; }
+    HRESULT WINAPI AddFilter(IBaseFilter_ *filter, const WCHAR *name) override
+    {
+        if (!filter) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (find(filter)) return E_INVALIDARG;   /* already in this graph */
+        Entry e;
+        e.f = filter;
+        HRESULT ret = S_OK;
+        if (name && *name) {
+            wcopy(e.name, 128, name);
+            if (name_taken(e.name)) {   /* "name 0001" */
+                size_t n = 0; while (n < 122 && e.name[n]) n++;
+                for (int i = 1; i < 10000; i++) {
+                    WCHAR suffix[6] = { ' ', (WCHAR)('0' + i / 1000), (WCHAR)('0' + i / 100 % 10), (WCHAR)('0' + i / 10 % 10), (WCHAR)('0' + i % 10), 0 };
+                    memcpy(e.name + n, suffix, sizeof suffix);
+                    if (!name_taken(e.name)) break;
+                }
+                ret = VFW_S_DUPLICATE_NAME;
+            }
+        } else {
+            for (int i = 1; i < 10000; i++) {
+                WCHAR gen[5] = { (WCHAR)('0' + i / 1000), (WCHAR)('0' + i / 100 % 10), (WCHAR)('0' + i / 10 % 10), (WCHAR)('0' + i % 10), 0 };
+                wcopy(e.name, 128, gen);
+                if (!name_taken(e.name)) break;
+            }
+        }
+        HRESULT hr = filter->JoinFilterGraph(this, e.name);
+        if (hr < 0) return hr;
+        filter->AddRef();
+        if (clock_chosen_ || clock_) filter->SetSyncSource(clock_);
+        filters_.push_back(e);
+        return ret;
+    }
+    void disconnect_all(IBaseFilter_ *f)
+    {
+        std::vector<IPin_ *> pins = filter_pins(f, -1);
+        for (auto *p : pins) {
+            IPin_ *peer = nullptr;
+            p->ConnectedTo(&peer);
+            if (peer) { peer->Disconnect(); peer->Release(); }
+            p->Disconnect();
+        }
+        release_all(pins);
+    }
+    HRESULT WINAPI RemoveFilter(IBaseFilter_ *filter) override
+    {
+        if (!filter) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        for (size_t i = 0; i < filters_.size(); i++) {
+            if (filters_[i].f != filter) continue;
+            if (state_ != State_Stopped) filter->Stop();
+            disconnect_all(filter);
+            filter->JoinFilterGraph(nullptr, nullptr);
+            filters_.erase(filters_.begin() + (long)i);
+            filter->Release();
+            return S_OK;
+        }
+        return E_FAIL;
+    }
+    HRESULT WINAPI EnumFilters(IEnumFilters_ **out) override
+    {
+        if (!out) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        std::vector<IBaseFilter_ *> v;
+        for (size_t i = filters_.size(); i-- > 0;) v.push_back(filters_[i].f);   /* the newest first */
+        *out = new class EnumFilters(v, 0);
+        return S_OK;
+    }
+    HRESULT WINAPI FindFilterByName(const WCHAR *name, IBaseFilter_ **filter) override
+    {
+        if (!name || !filter) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        for (auto &e : filters_) if (weq(e.name, name)) { *filter = e.f; e.f->AddRef(); return S_OK; }
+        *filter = nullptr;
+        return VFW_E_NOT_FOUND;
+    }
+    HRESULT WINAPI ConnectDirect(IPin_ *out, IPin_ *in, const AM_MEDIA_TYPE *mt) override
+    {
+        if (!out || !in) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (state_ != State_Stopped) return VFW_E_NOT_STOPPED;
+        PIN_DIRECTION d;
+        if (out->QueryDirection(&d) < 0 || d != PINDIR_OUTPUT) return VFW_E_INVALID_DIRECTION;
+        if (in->QueryDirection(&d) < 0 || d != PINDIR_INPUT) return VFW_E_INVALID_DIRECTION;
+        IBaseFilter_ *fo = pin_filter(out), *fi = pin_filter(in);
+        if (!fo || !fi || !find(fo) || !find(fi)) return VFW_E_NOT_IN_GRAPH;
+        if (fo == fi) return VFW_E_CANNOT_CONNECT;
+        return out->Connect(in, mt);
+    }
+    HRESULT WINAPI Reconnect(IPin_ *pin) override { return ReconnectEx(pin, nullptr); }
+    HRESULT WINAPI ReconnectEx(IPin_ *pin, const AM_MEDIA_TYPE *mt) override
+    {
+        if (!pin) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (state_ != State_Stopped) return VFW_E_NOT_STOPPED;
+        IPin_ *peer = nullptr;
+        if (pin->ConnectedTo(&peer) < 0 || !peer) return VFW_E_NOT_CONNECTED;
+        PIN_DIRECTION d;
+        pin->QueryDirection(&d);
+        IPin_ *out = d == PINDIR_OUTPUT ? pin : peer, *in = d == PINDIR_OUTPUT ? peer : pin;
+        AM_MEDIA_TYPE cur = {};
+        out->ConnectionMediaType(&cur);
+        out->Disconnect(); in->Disconnect();
+        HRESULT hr = out->Connect(in, mt ? mt : &cur);
+        if (hr < 0 && mt) hr = out->Connect(in, &cur);
+        mt_free(&cur);
+        peer->Release();
+        return hr;
+    }
+    HRESULT WINAPI Disconnect(IPin_ *pin) override
+    {
+        if (!pin) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        return pin->Disconnect();
+    }
+    HRESULT WINAPI SetDefaultSyncSource() override
+    {
+        tt::ScopedLock l(lock_);
+        IReferenceClock_ *c = nullptr;
+        HRESULT hr = create_system_clock(IID_IReferenceClock, (void **)&c);
+        if (hr < 0) return hr;
+        hr = set_clock(c);
+        c->Release();
+        return hr;
+    }
+    HRESULT set_clock(IReferenceClock_ *c)
+    {
+        for (auto &e : filters_) e.f->SetSyncSource(c);
+        if (c) c->AddRef();
+        if (clock_) clock_->Release();
+        clock_ = c;
+        clock_chosen_ = true;
+        return S_OK;
+    }
+
+    /* ---- intelligent connect ---- */
+    HRESULT add_new(HRESULT (*create)(const GUID &, void **), const WCHAR *name, IBaseFilter_ **out)
+    {
+        IBaseFilter_ *f = nullptr;
+        HRESULT hr = create(IID_IBaseFilter, (void **)&f);
+        if (hr < 0) return hr;
+        hr = AddFilter(f, name);
+        if (hr < 0) { f->Release(); return hr; }
+        *out = f;   /* the caller's reference */
+        return S_OK;
+    }
+    void remove_new(IBaseFilter_ *f) { RemoveFilter(f); f->Release(); }
+    /* the first unconnected input pin of `f` that `out` connects to */
+    HRESULT connect_to_filter(IPin_ *out, IBaseFilter_ *f, IPin_ *only_in)
+    {
+        std::vector<IPin_ *> ins = filter_pins(f, PINDIR_INPUT);
+        HRESULT hr = VFW_E_CANNOT_CONNECT;
+        for (auto *in : ins) {
+            if (is_connected(in)) continue;
+            if (only_in && in != only_in) continue;
+            if ((hr = out->Connect(in, nullptr)) >= 0) break;
+        }
+        release_all(ins);
+        return hr;
+    }
+    void render_outputs(IBaseFilter_ *f, RenderResult *r, int depth)
+    {
+        std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
+        for (auto *o : outs) {
+            if (is_connected(o)) continue;
+            WCHAR *id = nullptr;
+            o->QueryId(&id);
+            if (id && id[0] == '~') { tt_heap_free(id); continue; }   /* "~" pins are not rendered (Windows) */
+            if (id) tt_heap_free(id);
+            render_pin(o, r, depth);
+        }
+        release_all(outs);
+    }
+    bool pin_major(IPin_ *p, GUID *major)
+    {
+        AM_MEDIA_TYPE mt = {};
+        if (p->ConnectionMediaType(&mt) >= 0) { *major = mt.majortype; mt_free(&mt); return true; }
+        IEnumMediaTypes_ *e = nullptr;
+        bool ok = false;
+        if (p->EnumMediaTypes(&e) >= 0 && e) {
+            AM_MEDIA_TYPE *t; ULONG got;
+            if (e->Next(1, &t, &got) == S_OK && got == 1) { *major = t->majortype; mt_delete(t); ok = true; }
+            e->Release();
+        }
+        return ok;
+    }
+    /* renders the output pin `out`: filters already in the graph first, then new ones */
+    void render_pin(IPin_ *out, RenderResult *r, int depth)
+    {
+        GUID major = {};
+        pin_major(out, &major);
+        bool video = major == MEDIATYPE_Video, audio = major == MEDIATYPE_Audio;
+        if (depth > 8) { r->failed++; return; }
+        IBaseFilter_ *self = pin_filter(out);
+        /* filters in the graph (an application's renderer or grabber) */
+        std::vector<IBaseFilter_ *> existing;
+        for (auto &e : filters_) if (e.f != self) existing.push_back(e.f);
+        for (auto *f : existing) {
+            if (!find(f)) continue;
+            if (connect_to_filter(out, f, nullptr) < 0) continue;
+            RenderResult sub;
+            render_outputs(f, &sub, depth + 1);
+            r->ok++;
+            return;
+        }
+        /* Titania's filters for the type */
+        struct Cand { HRESULT (*create)(const GUID &, void **); const WCHAR *name; };
+        std::vector<Cand> cands;
+        if (major == MEDIATYPE_Stream) cands.push_back({ create_ffmpeg_splitter, DSW("Titania FFmpeg Splitter") });
+        else if (video) cands.push_back({ create_vmr7, DSW("Video Renderer") });
+        else if (audio) { cands.push_back({ create_dsound_renderer, DSW("Default DirectSound Device") }); cands.push_back({ create_waveout_renderer, DSW("Default WaveOut Device") }); }
+        else cands.push_back({ create_ffmpeg_splitter, DSW("Titania FFmpeg Splitter") });   /* any stream FFmpeg may read */
+        for (auto &c : cands) {
+            IBaseFilter_ *f = nullptr;
+            if (add_new(c.create, c.name, &f) < 0) continue;
+            if (connect_to_filter(out, f, nullptr) < 0) { remove_new(f); continue; }
+            std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
+            bool has_outputs = !outs.empty();
+            release_all(outs);
+            if (!has_outputs) { f->Release(); r->ok++; return; }
+            RenderResult sub;
+            render_outputs(f, &sub, depth + 1);
+            if (!sub.ok) { disconnect_all(f); remove_new(f); r->failed += sub.failed ? sub.failed : 1; continue; }
+            r->ok += sub.ok; r->failed += sub.failed; r->failed_audio += sub.failed_audio; r->failed_video += sub.failed_video;
+            f->Release();
+            return;
+        }
+        if (major == MEDIATYPE_Stream) r->unsupported = true;
+        r->failed++;
+        if (video) r->failed_video++;
+        if (audio) r->failed_audio++;
+    }
+    HRESULT result_of(const RenderResult &r)
+    {
+        if (!r.ok) return r.unsupported ? VFW_E_UNSUPPORTED_STREAM : VFW_E_CANNOT_RENDER;
+        if (!r.failed) return S_OK;
+        if (r.failed == r.failed_audio) return VFW_S_AUDIO_NOT_RENDERED;
+        if (r.failed == r.failed_video) return VFW_S_VIDEO_NOT_RENDERED;
+        return VFW_S_PARTIAL_RENDER;
+    }
+    HRESULT WINAPI Connect(IPin_ *out, IPin_ *in) override
+    {
+        if (!out || !in) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (state_ != State_Stopped) return VFW_E_NOT_STOPPED;
+        PIN_DIRECTION d;
+        if (out->QueryDirection(&d) < 0 || d != PINDIR_OUTPUT || in->QueryDirection(&d) < 0 || d != PINDIR_INPUT) return VFW_E_INVALID_DIRECTION;
+        if (is_connected(out) || is_connected(in)) return VFW_E_ALREADY_CONNECTED;
+        if (out->Connect(in, nullptr) >= 0) return S_OK;
+        /* through the splitter/decoder */
+        IBaseFilter_ *f = nullptr;
+        if (add_new(create_ffmpeg_splitter, DSW("Titania FFmpeg Splitter"), &f) < 0) return VFW_E_CANNOT_CONNECT;
+        if (connect_to_filter(out, f, nullptr) >= 0) {
+            std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
+            for (auto *o : outs)
+                if (o->Connect(in, nullptr) >= 0) { release_all(outs); f->Release(); return S_OK; }
+            release_all(outs);
+        }
+        disconnect_all(f);
+        remove_new(f);
+        return VFW_E_CANNOT_CONNECT;
+    }
+    HRESULT WINAPI Render(IPin_ *out) override
+    {
+        if (!out) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (state_ != State_Stopped) return VFW_E_NOT_STOPPED;
+        PIN_DIRECTION d;
+        if (out->QueryDirection(&d) < 0 || d != PINDIR_OUTPUT) return VFW_E_INVALID_DIRECTION;
+        if (is_connected(out)) return VFW_E_ALREADY_CONNECTED;
+        RenderResult r;
+        render_pin(out, &r, 0);
+        return result_of(r);
+    }
+    HRESULT WINAPI RenderEx(IPin_ *pin, DWORD flags, DWORD *ctx) override
+    {
+        (void)ctx;
+        if (flags & ~1u) return E_INVALIDARG;
+        if (!(flags & 1 /* AM_RENDEREX_RENDERTOEXISTINGRENDERERS */)) return Render(pin);
+        if (!pin) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        IBaseFilter_ *self = pin_filter(pin);
+        for (auto &e : filters_)
+            if (e.f != self && connect_to_filter(pin, e.f, nullptr) >= 0) return S_OK;
+        return VFW_E_CANNOT_RENDER;
+    }
+    HRESULT WINAPI AddSourceFilter(const WCHAR *file, const WCHAR *name, IBaseFilter_ **filter) override
+    {
+        if (!file || !filter) return E_POINTER;
+        *filter = nullptr;
+        tt::ScopedLock l(lock_);
+        IBaseFilter_ *f = nullptr;
+        HRESULT hr = create_async_reader(IID_IBaseFilter, (void **)&f);
+        if (hr < 0) return hr;
+        if ((hr = async_reader_load(f, file)) < 0) { f->Release(); return hr; }
+        if ((hr = AddFilter(f, name ? name : file)) < 0) { f->Release(); return hr; }
+        *filter = f;
+        return S_OK;
+    }
+    HRESULT WINAPI RenderFile(const WCHAR *file, const WCHAR *playlist) override
+    {
+        (void)playlist;
+        if (!file) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (state_ != State_Stopped) return VFW_E_NOT_STOPPED;
+        IBaseFilter_ *src = nullptr;
+        HRESULT hr = AddSourceFilter(file, file, &src);
+        if (hr < 0) return hr;
+        RenderResult r;
+        render_outputs(src, &r, 0);
+        hr = result_of(r);
+        if (hr < 0) { disconnect_all(src); RemoveFilter(src); }
+        src->Release();
+        return hr;
+    }
+    HRESULT WINAPI SetLogFile(DWORD_PTR) override { return S_OK; }
+    HRESULT WINAPI Abort() override { return S_OK; }
+    HRESULT WINAPI ShouldOperationContinue() override { return S_OK; }
+    HRESULT WINAPI AddSourceFilterForMoniker(tt::IUnknown *, tt::IUnknown *, const WCHAR *, IBaseFilter_ **f) override { if (f) *f = nullptr; return E_NOTIMPL; }
+
+    /* ---- state ---- */
+    /* downstream filters first */
+    std::vector<IBaseFilter_ *> ordered()
+    {
+        std::vector<IBaseFilter_ *> out, seen;
+        struct V {
+            static void visit(Graph *g, IBaseFilter_ *f, std::vector<IBaseFilter_ *> &seen, std::vector<IBaseFilter_ *> &out)
+            {
+                for (auto *s : seen) if (s == f) return;
+                seen.push_back(f);
+                std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
+                for (auto *o : outs) {
+                    IPin_ *peer = nullptr;
+                    o->ConnectedTo(&peer);
+                    if (!peer) continue;
+                    IBaseFilter_ *d = pin_filter(peer);
+                    peer->Release();
+                    if (d && g->find(d)) visit(g, d, seen, out);
+                }
+                release_all(outs);
+                out.push_back(f);
+            }
+        };
+        for (auto &e : filters_) V::visit(this, e.f, seen, out);
+        return out;
+    }
+    bool is_renderer(IBaseFilter_ *f)
+    {
+        IAMFilterMiscFlags_ *m = nullptr;
+        if (f->QueryInterface(IID_IAMFilterMiscFlags, (void **)&m) >= 0 && m) {
+            ULONG fl = m->GetMiscFlags();
+            m->Release();
+            if (fl & 1) return true;
+        }
+        std::vector<IPin_ *> ins = filter_pins(f, PINDIR_INPUT), outs = filter_pins(f, PINDIR_OUTPUT);
+        bool conn = false;
+        for (auto *p : ins) conn = conn || is_connected(p);
+        bool r = conn && outs.empty();
+        release_all(ins); release_all(outs);
+        return r;
+    }
+    /* the renderers' IMediaSeeking (only renderers with a connected input count) */
+    std::vector<IMediaSeeking_ *> seekers()
+    {
+        std::vector<IMediaSeeking_ *> v;
+        for (auto &e : filters_) {
+            if (!is_renderer(e.f)) continue;
+            IMediaSeeking_ *s = nullptr;
+            if (e.f->QueryInterface(IID_IMediaSeeking, (void **)&s) >= 0 && s) v.push_back(s);
+        }
+        return v;
+    }
+    void reset_completion()
+    {
+        tt::ScopedLock l(ev_lock_);
+        completed_ = 0; complete_ = false; completion_ = 0;
+        renderers_ = 0;
+        pending_.clear();
+        for (auto &e : filters_) {
+            if (!is_renderer(e.f)) continue;
+            std::vector<IPin_ *> ins = filter_pins(e.f, PINDIR_INPUT);
+            bool conn = false;
+            for (auto *p : ins) conn = conn || is_connected(p);
+            release_all(ins);
+            if (conn) { renderers_++; pending_.push_back(e.f); }
+        }
+    }
+    REFERENCE_TIME clock_now()
+    {
+        REFERENCE_TIME t = now_100ns();
+        if (clock_) clock_->GetTime(&t);
+        return t;
+    }
+    /* the stream time now (running: from the clock) */
+    REFERENCE_TIME stream_time()
+    {
+        if (state_ == State_Running && clock_) return clock_now() - start_;
+        return pause_stream_;
+    }
+    void seek_all(LONGLONG pos)
+    {
+        std::vector<IMediaSeeking_ *> s = seekers();
+        for (auto *x : s) { LONGLONG p = pos; x->SetPositions(&p, AM_SEEKING_AbsolutePositioning, nullptr, AM_SEEKING_NoPositioning); x->Release(); }
+    }
+    HRESULT pause()
+    {
+        tt::ScopedLock l(lock_);
+        if (state_ == State_Paused) return S_OK;
+        if (state_ == State_Stopped) {
+            if (!clock_ && !clock_chosen_) SetDefaultSyncSource();
+            if (resume_pos_ >= 0) { seek_all(resume_pos_); seg_start_ = resume_pos_; resume_pos_ = -1; }
+            pause_stream_ = 0;
+            reset_completion();
+        } else pause_stream_ = stream_time();
+        HRESULT ret = S_OK;
+        for (auto *f : ordered()) {
+            HRESULT hr = f->Pause();
+            if (hr < 0) { stop_filters(); return hr; }
+            if (hr == S_FALSE) ret = S_FALSE;
+        }
+        state_ = State_Paused;
+        return ret;
+    }
+    HRESULT run(REFERENCE_TIME start /* -1: now */)
+    {
+        tt::ScopedLock l(lock_);
+        if (state_ == State_Running) return S_OK;
+        HRESULT ret = S_OK;
+        if (state_ == State_Stopped) { HRESULT hr = pause(); if (hr < 0) return hr; ret = hr; }
+        start_ = start >= 0 ? start : clock_now() + START_DELAY - pause_stream_;
+        for (auto *f : ordered()) {
+            HRESULT hr = f->Run(start_);
+            if (hr < 0) { stop_filters(); return hr; }
+            if (hr == S_FALSE) ret = S_FALSE;
+        }
+        state_ = State_Running;
+        return ret;
+    }
+    void stop_filters()
+    {
+        for (auto *f : ordered()) f->Stop();
+    }
+    HRESULT stop()
+    {
+        tt::ScopedLock l(lock_);
+        if (state_ == State_Stopped) return S_OK;
+        LONGLONG pos = 0;
+        ms_.GetCurrentPosition(&pos);
+        stop_filters();
+        state_ = State_Stopped;
+        resume_pos_ = pos;
+        pause_stream_ = 0;
+        return S_OK;
+    }
+    HRESULT get_state(DWORD ms, FILTER_STATE *st)
+    {
+        if (!st) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        *st = state_;
+        REFERENCE_TIME deadline = now_100ns() + (REFERENCE_TIME)ms * 10000;
+        HRESULT ret = S_OK;
+        for (auto &e : filters_) {
+            REFERENCE_TIME left = (deadline - now_100ns()) / 10000;
+            FILTER_STATE fs;
+            HRESULT hr = e.f->GetState(ms == 0xFFFFFFFF ? 0xFFFFFFFF : (DWORD)(left > 0 ? left : 0), &fs);
+            if (hr == VFW_S_STATE_INTERMEDIATE) ret = hr;
+            else if (hr < 0) return hr;
+        }
+        return ret;
+    }
+
+    /* ---- events ---- */
+    void post(LONG code, LONG_PTR p1, LONG_PTR p2)
+    {
+        HWND hwnd; LONG msg; LONG_PTR inst; bool notify;
+        {
+            tt::ScopedLock l(ev_lock_);
+            events_.push_back({ code, p1, p2 });
+            if (code == EC_COMPLETE || code == EC_ERRORABORT || code == EC_USERABORT) { if (!completion_) completion_ = code; }
+            notify = !(notify_flags_ & AM_MEDIAEVENT_NONOTIFY);
+            hwnd = notify_hwnd_; msg = notify_msg_; inst = notify_inst_;
+            if (notify) w32.SetEvent(ev_handle_);
+            pthread_cond_broadcast(&ev_cond_);
+        }
+        if (notify && hwnd) w32.PostMessageW(hwnd, (UINT)msg, 0, inst);
+    }
+    void notify(LONG code, LONG_PTR p1, LONG_PTR p2)
+    {
+        switch (code) {
+        case EC_COMPLETE:
+            if (handle_complete_) {
+                bool all;
+                {
+                    tt::ScopedLock l(ev_lock_);
+                    /* only the renderers counted at the start, each once (bug: any filter's EC_COMPLETE,
+                     * such as a one-shot Sample Grabber's, completed the graph early) */
+                    bool counted = !renderers_;
+                    for (size_t i = 0; i < pending_.size(); i++)
+                        if (pending_[i] == (IBaseFilter_ *)p2) { pending_.erase(pending_.begin() + (long)i); counted = true; break; }
+                    if (!counted && !p2 && !pending_.empty()) { pending_.pop_back(); counted = true; }   /* a renderer that does not name itself */
+                    if (counted) ++completed_;
+                    all = completed_ >= renderers_ && !complete_ && counted;
+                    if (all) complete_ = true;
+                }
+                if (all) post(EC_COMPLETE, S_OK, 0);
+                return;
+            }
+            break;
+        case EC_REPAINT:
+            if (handle_repaint_) return;
+            break;
+        default:
+            if (uint32_t b = other_bit(code)) if (!(cancelled_other_ & b)) return;
+            break;
+        }
+        post(code, p1, p2);
+    }
+};
+
+template <class I> I *find_iface(Graph *g, const GUID &iid)
+{
+    tt::ScopedLock l(g->lock_);
+    I *first = nullptr;
+    for (auto &e : g->filters_) {
+        I *i = nullptr;
+        if (e.f->QueryInterface(iid, (void **)&i) < 0 || !i) continue;
+        std::vector<IPin_ *> ins = filter_pins(e.f, PINDIR_INPUT);
+        bool conn = false;
+        for (auto *p : ins) conn = conn || is_connected(p);
+        release_all(ins);
+        if (conn) { if (first) first->Release(); return i; }
+        if (!first) first = i; else i->Release();
+    }
+    return first;
+}
+
+/* ---- IMediaControl ---- */
+HRESULT MediaControl::Run() { return g->run(-1); }
+HRESULT MediaControl::Pause() { return g->pause(); }
+HRESULT MediaControl::Stop() { return g->stop(); }
+HRESULT MediaControl::GetState(LONG ms, OAFilterState *state)
+{
+    if (!state) return E_POINTER;
+    FILTER_STATE s;
+    HRESULT hr = g->get_state((DWORD)ms, &s);
+    *state = s;
+    return hr;
+}
+HRESULT MediaControl::RenderFile(BSTR file) { return g->RenderFile(file, nullptr); }
+HRESULT MediaControl::StopWhenReady()
+{
+    HRESULT hr = g->pause();
+    if (hr < 0) return hr;
+    FILTER_STATE s;
+    g->get_state(10000, &s);
+    return g->stop();
+}
+
+/* ---- IMediaFilter ---- */
+HRESULT GraphMediaFilter::Stop() { return g->stop(); }
+HRESULT GraphMediaFilter::Pause() { return g->pause(); }
+HRESULT GraphMediaFilter::Run(REFERENCE_TIME start) { return g->run(start); }
+HRESULT GraphMediaFilter::GetState(DWORD ms, FILTER_STATE *state) { return g->get_state(ms, state); }
+HRESULT GraphMediaFilter::SetSyncSource(IReferenceClock_ *clock)
+{
+    tt::ScopedLock l(g->lock_);
+    if (g->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
+    return g->set_clock(clock);
+}
+HRESULT GraphMediaFilter::GetSyncSource(IReferenceClock_ **clock)
+{
+    if (!clock) return E_POINTER;
+    tt::ScopedLock l(g->lock_);
+    *clock = g->clock_;
+    if (g->clock_) g->clock_->AddRef();
+    return g->clock_ ? S_OK : S_FALSE;
+}
+
+/* ---- events ---- */
+HRESULT EventSink::Notify(LONG code, LONG_PTR p1, LONG_PTR p2) { g->notify(code, p1, p2); return S_OK; }
+HRESULT MediaEvent::GetEventHandle(OAEVENT *h)
+{
+    if (!h) return E_POINTER;
+    *h = (OAEVENT)g->ev_handle_;
+    return S_OK;
+}
+HRESULT MediaEvent::GetEvent(LONG *code, LONG_PTR *p1, LONG_PTR *p2, LONG ms)
+{
+    if (!code || !p1 || !p2) return E_POINTER;
+    pthread_mutex_lock(&g->ev_lock_);
+    REFERENCE_TIME deadline = now_100ns() + (REFERENCE_TIME)(DWORD)ms * 10000;
+    while (g->events_.empty()) {
+        REFERENCE_TIME n = now_100ns();
+        if (ms != -1 && n >= deadline) break;
+        cond_wait_ms(&g->ev_cond_, &g->ev_lock_, ms == -1 ? 100 : (DWORD)((deadline - n) / 10000 + 1));
+    }
+    if (g->events_.empty()) {
+        pthread_mutex_unlock(&g->ev_lock_);
+        *code = 0; *p1 = *p2 = 0;
+        return E_ABORT;
+    }
+    Event e = g->events_.front();
+    g->events_.pop_front();
+    if (g->events_.empty()) w32.ResetEvent(g->ev_handle_);
+    pthread_mutex_unlock(&g->ev_lock_);
+    *code = e.code; *p1 = e.p1; *p2 = e.p2;
+    return S_OK;
+}
+HRESULT MediaEvent::WaitForCompletion(LONG ms, LONG *code)
+{
+    if (!code) return E_POINTER;
+    *code = 0;
+    {
+        tt::ScopedLock l(g->lock_);
+        if (g->state_ != State_Running) return VFW_E_WRONG_STATE;
+    }
+    pthread_mutex_lock(&g->ev_lock_);
+    REFERENCE_TIME deadline = now_100ns() + (REFERENCE_TIME)(DWORD)ms * 10000;
+    while (!g->completion_) {
+        REFERENCE_TIME n = now_100ns();
+        if (ms != -1 && n >= deadline) break;
+        cond_wait_ms(&g->ev_cond_, &g->ev_lock_, ms == -1 ? 100 : (DWORD)((deadline - n) / 10000 + 1));
+    }
+    LONG c = g->completion_;
+    pthread_mutex_unlock(&g->ev_lock_);
+    if (!c) return E_ABORT;
+    *code = c;
+    return S_OK;
+}
+HRESULT MediaEvent::CancelDefaultHandling(LONG code)
+{
+    tt::ScopedLock l(g->ev_lock_);
+    switch (code) {
+    case EC_COMPLETE: g->handle_complete_ = false; return S_OK;
+    case EC_REPAINT: g->handle_repaint_ = false; return S_OK;
+    default:
+        if (uint32_t b = other_bit(code)) { g->cancelled_other_ |= b; return S_OK; }
+        return E_INVALIDARG;
+    }
+}
+HRESULT MediaEvent::RestoreDefaultHandling(LONG code)
+{
+    tt::ScopedLock l(g->ev_lock_);
+    switch (code) {
+    case EC_COMPLETE: g->handle_complete_ = true; return S_OK;
+    case EC_REPAINT: g->handle_repaint_ = true; return S_OK;
+    default:
+        if (uint32_t b = other_bit(code)) { g->cancelled_other_ &= ~b; return S_OK; }
+        return E_INVALIDARG;
+    }
+}
+HRESULT MediaEvent::SetNotifyWindow(OAHWND hwnd, LONG msg, LONG_PTR inst)
+{
+    tt::ScopedLock l(g->ev_lock_);
+    g->notify_hwnd_ = (HWND)hwnd; g->notify_msg_ = msg; g->notify_inst_ = inst;
+    return S_OK;
+}
+HRESULT MediaEvent::SetNotifyFlags(LONG flags)
+{
+    if (flags & ~AM_MEDIAEVENT_NONOTIFY) return E_INVALIDARG;
+    tt::ScopedLock l(g->ev_lock_);
+    g->notify_flags_ = flags;
+    if (flags & AM_MEDIAEVENT_NONOTIFY) w32.ResetEvent(g->ev_handle_);
+    else if (!g->events_.empty()) w32.SetEvent(g->ev_handle_);
+    return S_OK;
+}
+HRESULT MediaEvent::GetNotifyFlags(LONG *flags)
+{
+    if (!flags) return E_POINTER;
+    tt::ScopedLock l(g->ev_lock_);
+    *flags = g->notify_flags_;
+    return S_OK;
+}
+
+/* ---- IMediaSeeking ---- */
+HRESULT Seeking::GetCapabilities(DWORD *caps)
+{
+    if (!caps) return E_POINTER;
+    tt::ScopedLock l(g->lock_);
+    std::vector<IMediaSeeking_ *> s = g->seekers();
+    DWORD c = s.empty() ? 0 : 0xFFFFFFFF;
+    for (auto *x : s) { DWORD v = 0; if (x->GetCapabilities(&v) >= 0) c &= v; else c = 0; x->Release(); }
+    *caps = c;
+    return S_OK;
+}
+HRESULT Seeking::CheckCapabilities(DWORD *caps)
+{
+    if (!caps) return E_POINTER;
+    DWORD have;
+    GetCapabilities(&have);
+    DWORD want = *caps;
+    *caps &= have;
+    if (!*caps) return E_FAIL;
+    return *caps == want ? S_OK : S_FALSE;
+}
+HRESULT Seeking::IsFormatSupported(const GUID *fmt)
+{
+    if (!fmt) return E_POINTER;
+    return *fmt == TIME_FORMAT_MEDIA_TIME ? S_OK : S_FALSE;
+}
+HRESULT Seeking::SetTimeFormat(const GUID *fmt)
+{
+    if (!fmt) return E_POINTER;
+    tt::ScopedLock l(g->lock_);
+    if (g->state_ != State_Stopped) return VFW_E_WRONG_STATE;
+    return *fmt == TIME_FORMAT_MEDIA_TIME ? S_OK : E_INVALIDARG;
+}
+HRESULT Seeking::GetDuration(LONGLONG *d)
+{
+    if (!d) return E_POINTER;
+    tt::ScopedLock l(g->lock_);
+    std::vector<IMediaSeeking_ *> s = g->seekers();
+    if (s.empty()) return E_NOTIMPL;
+    HRESULT ret = E_NOTIMPL;
+    *d = 0;
+    for (auto *x : s) { LONGLONG v; if (x->GetDuration(&v) >= 0) { if (v > *d) *d = v; ret = S_OK; } x->Release(); }
+    return ret;
+}
+HRESULT Seeking::GetStopPosition(LONGLONG *stop)
+{
+    if (!stop) return E_POINTER;
+    tt::ScopedLock l(g->lock_);
+    std::vector<IMediaSeeking_ *> s = g->seekers();
+    HRESULT ret = E_NOTIMPL;
+    *stop = 0;
+    for (auto *x : s) { LONGLONG v; if (x->GetStopPosition(&v) >= 0) { if (v > *stop) *stop = v; ret = S_OK; } x->Release(); }
+    return ret;
+}
+HRESULT Seeking::GetCurrentPosition(LONGLONG *cur)
+{
+    if (!cur) return E_POINTER;
+    tt::ScopedLock l(g->lock_);
+    if (g->state_ == State_Stopped && g->resume_pos_ >= 0) { *cur = g->resume_pos_; return S_OK; }
+    LONGLONG pos;
+    if (g->clock_) {   /* (stream time is negative until the start a run schedules slightly ahead) */
+        REFERENCE_TIME st = g->stream_time();
+        pos = g->seg_start_ + (st > 0 ? (LONGLONG)(st * g->rate_) : 0);
+    }
+    else {   /* no clock: what the renderers' upstream has delivered */
+        pos = g->seg_start_;
+        std::vector<IMediaSeeking_ *> s = g->seekers();
+        for (auto *x : s) { LONGLONG v; if (x->GetCurrentPosition(&v) >= 0 && v > pos) pos = v; x->Release(); }
+    }
+    LONGLONG stop = 0;
+    bool complete;
+    { tt::ScopedLock e(g->ev_lock_); complete = g->complete_; }
+    if (GetStopPosition(&stop) >= 0 && stop > 0 && (pos > stop || complete)) pos = stop;
+    if (pos < 0) pos = 0;
+    *cur = pos;
+    return S_OK;
+}
+HRESULT Seeking::ConvertTimeFormat(LONGLONG *target, const GUID *tf, LONGLONG src, const GUID *sf)
+{
+    if (!target) return E_POINTER;
+    bool t_media = !tf || *tf == TIME_FORMAT_MEDIA_TIME, s_media = !sf || *sf == TIME_FORMAT_MEDIA_TIME;
+    if (t_media && s_media) { *target = src; return S_OK; }
+    return E_INVALIDARG;
+}
+HRESULT Seeking::SetPositions(LONGLONG *cur, DWORD cf, LONGLONG *stop, DWORD sf)
+{
+    DWORD cpos = cf & AM_SEEKING_PositioningBitsMask, spos = sf & AM_SEEKING_PositioningBitsMask;
+    if ((cpos && !cur) || (spos && !stop)) return E_POINTER;
+    if (cpos == AM_SEEKING_IncrementalPositioning) return E_INVALIDARG;
+    tt::ScopedLock l(g->lock_);
+    std::vector<IMediaSeeking_ *> s = g->seekers();
+    if (s.empty()) return E_NOTIMPL;
+    LONGLONG newcur = 0;
+    if (cpos) {
+        LONGLONG now = 0;
+        if (cpos == AM_SEEKING_RelativePositioning) GetCurrentPosition(&now);
+        newcur = cpos == AM_SEEKING_RelativePositioning ? now + *cur : *cur;
+        if (newcur < 0) newcur = 0;
+    }
+    LONGLONG newstop = 0;
+    if (spos) {
+        LONGLONG st = 0;
+        if (spos == AM_SEEKING_RelativePositioning) GetStopPosition(&st);
+        newstop = spos == AM_SEEKING_RelativePositioning ? st + *stop : spos == AM_SEEKING_IncrementalPositioning ? newcur + *stop : *stop;
+    }
+    FILTER_STATE was = g->state_;
+    if (cpos && was == State_Running) g->pause();
+    HRESULT ret = E_FAIL;
+    for (auto *x : s) {
+        LONGLONG c = newcur, st = newstop;
+        HRESULT hr = x->SetPositions(cpos ? &c : nullptr, cpos ? (DWORD)AM_SEEKING_AbsolutePositioning : 0, spos ? &st : nullptr, spos ? (DWORD)AM_SEEKING_AbsolutePositioning : 0);
+        if (hr >= 0) ret = S_OK; else if (ret < 0) ret = hr;
+        x->Release();
+    }
+    if (cpos && ret >= 0) {
+        g->seg_start_ = newcur;
+        g->pause_stream_ = 0;
+        if (g->state_ == State_Stopped) g->resume_pos_ = newcur;
+        else g->reset_completion();
+    }
+    if (cpos && was == State_Running) g->run(-1);
+    if (ret >= 0) {
+        if (cpos && (cf & AM_SEEKING_ReturnTime)) *cur = newcur;
+        if (spos && (sf & AM_SEEKING_ReturnTime)) *stop = newstop;
+    }
+    return ret;
+}
+HRESULT Seeking::GetPositions(LONGLONG *cur, LONGLONG *stop)
+{
+    if (!cur && !stop) return E_POINTER;
+    HRESULT hr = S_OK;
+    if (cur) hr = GetCurrentPosition(cur);
+    if (stop && hr >= 0) hr = GetStopPosition(stop);
+    return hr;
+}
+HRESULT Seeking::GetAvailable(LONGLONG *early, LONGLONG *late)
+{
+    if (early) *early = 0;
+    if (late) { LONGLONG d = 0; GetDuration(&d); *late = d; }
+    return S_OK;
+}
+HRESULT Seeking::SetRate(double rate)
+{
+    if (rate <= 0) return E_INVALIDARG;
+    tt::ScopedLock l(g->lock_);
+    std::vector<IMediaSeeking_ *> s = g->seekers();
+    if (s.empty()) return E_NOTIMPL;
+    HRESULT ret = S_OK;
+    FILTER_STATE was = g->state_;
+    LONGLONG pos = 0;
+    GetCurrentPosition(&pos);
+    if (was == State_Running) g->pause();
+    for (auto *x : s) { HRESULT hr = x->SetRate(rate); if (hr < 0) ret = hr; x->Release(); }
+    if (ret >= 0) {
+        g->rate_ = rate;
+        if (was != State_Stopped) { s = g->seekers(); for (auto *x : s) { LONGLONG p = pos; x->SetPositions(&p, AM_SEEKING_AbsolutePositioning, nullptr, 0); x->Release(); } g->seg_start_ = pos; g->pause_stream_ = 0; }
+    }
+    if (was == State_Running) g->run(-1);
+    return ret;
+}
+HRESULT Seeking::GetRate(double *rate)
+{
+    if (!rate) return E_POINTER;
+    tt::ScopedLock l(g->lock_);
+    *rate = g->rate_;
+    return S_OK;
+}
+
+/* ---- IMediaPosition ---- */
+HRESULT Position::get_Duration(REFTIME *t)
+{
+    if (!t) return E_POINTER;
+    LONGLONG d;
+    HRESULT hr = g->ms_.GetDuration(&d);
+    if (hr >= 0) *t = d / 1e7;
+    return hr;
+}
+HRESULT Position::put_CurrentPosition(REFTIME t)
+{
+    LONGLONG p = (LONGLONG)(t * 1e7);
+    return g->ms_.SetPositions(&p, AM_SEEKING_AbsolutePositioning, nullptr, AM_SEEKING_NoPositioning);
+}
+HRESULT Position::get_CurrentPosition(REFTIME *t)
+{
+    if (!t) return E_POINTER;
+    LONGLONG p;
+    HRESULT hr = g->ms_.GetCurrentPosition(&p);
+    if (hr >= 0) *t = p / 1e7;
+    return hr;
+}
+HRESULT Position::get_StopTime(REFTIME *t)
+{
+    if (!t) return E_POINTER;
+    LONGLONG p;
+    HRESULT hr = g->ms_.GetStopPosition(&p);
+    if (hr >= 0) *t = p / 1e7;
+    return hr;
+}
+HRESULT Position::put_StopTime(REFTIME t)
+{
+    LONGLONG p = (LONGLONG)(t * 1e7);
+    return g->ms_.SetPositions(nullptr, AM_SEEKING_NoPositioning, &p, AM_SEEKING_AbsolutePositioning);
+}
+HRESULT Position::put_Rate(double r) { return g->ms_.SetRate(r); }
+HRESULT Position::get_Rate(double *r) { return g->ms_.GetRate(r); }
+HRESULT Position::CanSeekForward(LONG *v)
+{
+    if (!v) return E_POINTER;
+    DWORD c = AM_SEEKING_CanSeekForwards;
+    *v = g->ms_.CheckCapabilities(&c) == S_OK ? -1 : 0;
+    return S_OK;
+}
+HRESULT Position::CanSeekBackward(LONG *v)
+{
+    if (!v) return E_POINTER;
+    DWORD c = AM_SEEKING_CanSeekBackwards;
+    *v = g->ms_.CheckCapabilities(&c) == S_OK ? -1 : 0;
+    return S_OK;
+}
+
+} // namespace
+
+HRESULT create_filter_graph(const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    Graph *g = new Graph();
+    HRESULT hr = g->QueryInterface(iid, out);
+    g->Release();
+    return hr;
+}
+
+} // namespace ds
+
+/* ================================================================== quartz.dll exports */
+
+static const struct { HRESULT hr; const char *text; } error_texts[] = {
+    { (HRESULT)0x80040200, "An invalid media type was specified." },
+    { (HRESULT)0x80040204, "The pin is already connected." },
+    { (HRESULT)0x80040207, "No combination of intermediate filters could be found to make the connection." },
+    { (HRESULT)0x80040209, "The operation cannot be performed because the pins are not connected." },
+    { (HRESULT)0x80040216, "The requested object was not found." },
+    { (HRESULT)0x80040217, "No combination of intermediate filters could be found to make the connection." },
+    { (HRESULT)0x80040218, "No combination of filters could be found to render the stream." },
+    { (HRESULT)0x80040224, "The operation could not be performed because the filter graph is not stopped." },
+    { (HRESULT)0x80040227, "The operation could not be performed because the filter is in the wrong state." },
+    { (HRESULT)0x8004022A, "The specified media type is not accepted." },
+    { (HRESULT)0x80040240, "The media type of this file is not recognized." },
+    { (HRESULT)0x80040256, "An audio device error has occurred. The sound card might be in use by another application." },
+    { (HRESULT)0x80040265, "Cannot play back the file. The format is not supported." },
+    { (HRESULT)0x00040257, "Some of the streams in this movie are in an unsupported format." },
+    { (HRESULT)0x00040258, "Some of the streams in this movie are in an unsupported format." },
+    { (HRESULT)0x00040242, "Some of the streams in this movie are in an unsupported format." },
+    { (HRESULT)0x80070002, "The system cannot find the file specified." },
+    { (HRESULT)0x80004005, "Unspecified error." },
+    { (HRESULT)0x80070057, "The parameter is incorrect." },
+};
+static const char *error_text(HRESULT hr)
+{
+    for (auto &e : error_texts) if (e.hr == hr) return e.text;
+    return nullptr;
+}
+static WINAPI DWORD tt_AMGetErrorTextA(HRESULT hr, char *buf, DWORD max)
+{
+    const char *t = error_text(hr);
+    if (!t || !buf) return 0;
+    DWORD n = (DWORD)strlen(t);
+    if (max <= n) return 0;
+    memcpy(buf, t, n + 1);
+    return n;
+}
+static WINAPI DWORD tt_AMGetErrorTextW(HRESULT hr, WCHAR *buf, DWORD max)
+{
+    const char *t = error_text(hr);
+    if (!t || !buf) return 0;
+    DWORD n = (DWORD)strlen(t);
+    if (max <= n) return 0;
+    for (DWORD i = 0; i <= n; i++) buf[i] = (WCHAR)(unsigned char)t[i];
+    return n;
+}
+/* the gain of an amplitude factor (0..65536) in 1/100 dB and back (quartz's volume helpers) */
+static WINAPI LONG tt_AmpFactorToDB(LONG amp)
+{
+    if (amp <= 0) return -10000;
+    if (amp >= 65536) return 0;
+    double db = 2000.0 * log10((double)amp / 65536.0);
+    return db < -10000 ? -10000 : (LONG)db;
+}
+static WINAPI LONG tt_DBToAmpFactor(LONG db)
+{
+    if (db >= 0) return 65536;
+    if (db <= -10000) return 0;
+    return (LONG)(65536.0 * pow(10.0, db / 2000.0));
+}
+static WINAPI HRESULT tt_quartz_DllCanUnloadNow(void) { return S_FALSE; }
+static WINAPI HRESULT tt_quartz_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
+{
+    typedef HRESULT (WINAPI *gco_t)(const GUID *, DWORD, void *, const GUID *, void **);
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    HRESULT hr = ((gco_t)tt_builtin_lookup("ole32", "CoGetClassObject"))(clsid, 1 /* CLSCTX_INPROC_SERVER */, nullptr, iid, out);
+    if (hr == (HRESULT)0x80040154) hr = (HRESULT)0x80040111;   /* CLASS_E_CLASSNOTAVAILABLE */
+    return hr;
+}
+static WINAPI HRESULT tt_quartz_DllRegisterServer(void) { return S_OK; }
+
+TT_COM_CLASS(FilterGraph, CLSID_FilterGraph, ds::create_filter_graph)
+TT_COM_CLASS(FilterGraphNoThread, CLSID_FilterGraphNoThread, ds::create_filter_graph)
+
+TT_EXPORTS("quartz", quartz, TT_X(AMGetErrorTextA), TT_X(AMGetErrorTextW), TT_X(AmpFactorToDB), TT_X(DBToAmpFactor),
+    { "DllCanUnloadNow", (void *)tt_quartz_DllCanUnloadNow }, { "DllGetClassObject", (void *)tt_quartz_DllGetClassObject },
+    { "DllRegisterServer", (void *)tt_quartz_DllRegisterServer }, { "DllUnregisterServer", (void *)tt_quartz_DllRegisterServer })
+TT_EXPORTS("qedit", qedit, { "DllCanUnloadNow", (void *)tt_quartz_DllCanUnloadNow }, { "DllGetClassObject", (void *)tt_quartz_DllGetClassObject },
+    { "DllRegisterServer", (void *)tt_quartz_DllRegisterServer }, { "DllUnregisterServer", (void *)tt_quartz_DllRegisterServer })

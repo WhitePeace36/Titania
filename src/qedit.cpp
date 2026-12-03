@@ -1,0 +1,270 @@
+/*
+ * The Sample Grabber (qedit.dll: CLSID_SampleGrabber, ISampleGrabber): a transform that passes samples
+ * through unchanged and lets the application see them, by a callback (ISampleGrabberCB::SampleCB or
+ * BufferCB, on the streaming thread) or by copying the last one (SetBufferSamples, GetCurrentBuffer).
+ * SetMediaType restricts what the input accepts (games set MEDIATYPE_Video/RGB24 or RGB32 and get frames
+ * from the FFmpeg splitter as bottom-up DIBs); one-shot mode stops after the first sample (Receive
+ * returns S_FALSE, the end of stream goes downstream). Samples are copied into the downstream
+ * allocator's buffers when the output is connected (Null Renderer, a video renderer).
+ */
+#include "dshow.h"
+
+struct ISampleGrabberCB_ : tt::IUnknown {
+    virtual HRESULT WINAPI SampleCB(double time, IMediaSample_ *s) = 0;
+    virtual HRESULT WINAPI BufferCB(double time, BYTE *buf, LONG len) = 0;
+};
+struct ISampleGrabber_ : tt::IUnknown {
+    virtual HRESULT WINAPI SetOneShot(BOOL one) = 0;
+    virtual HRESULT WINAPI SetMediaType(const AM_MEDIA_TYPE *mt) = 0;
+    virtual HRESULT WINAPI GetConnectedMediaType(AM_MEDIA_TYPE *mt) = 0;
+    virtual HRESULT WINAPI SetBufferSamples(BOOL buffer) = 0;
+    virtual HRESULT WINAPI GetCurrentBuffer(LONG *size, LONG *buf) = 0;
+    virtual HRESULT WINAPI GetCurrentSample(IMediaSample_ **s) = 0;
+    virtual HRESULT WINAPI SetCallback(ISampleGrabberCB_ *cb, LONG which) = 0;
+};
+
+namespace ds {
+namespace {
+
+class Grabber;
+class GrabIn final : public InputPin {
+public:
+    explicit GrabIn(BaseFilter *f) : InputPin(f, DSW("Input")) {}
+    HRESULT check_type(const AM_MEDIA_TYPE *mt) override;
+    HRESULT on_connect(IPin_ *peer) override;
+};
+class GrabOut final : public OutputPin {
+public:
+    PassThruSeeking seeking_;
+    GrabOut(BaseFilter *f, BasePin *in) : OutputPin(f, DSW("Output")), seeking_(f, in) {}
+    HRESULT check_type(const AM_MEDIA_TYPE *mt) override;
+    HRESULT get_type(int i, AM_MEDIA_TYPE *mt) override;
+    void buffer_props(ALLOCATOR_PROPERTIES *p) override;
+    HRESULT query_extra(const GUID &iid, void **out) override
+    {
+        if (iid == IID_IMediaSeeking) { AddRef(); *out = &seeking_; return S_OK; }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+};
+class GrabberImpl final : public ISampleGrabber_ {
+public:
+    Grabber *g;
+    explicit GrabberImpl(Grabber *x) : g(x) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI SetOneShot(BOOL one) override;
+    HRESULT WINAPI SetMediaType(const AM_MEDIA_TYPE *mt) override;
+    HRESULT WINAPI GetConnectedMediaType(AM_MEDIA_TYPE *mt) override;
+    HRESULT WINAPI SetBufferSamples(BOOL buffer) override;
+    HRESULT WINAPI GetCurrentBuffer(LONG *size, LONG *buf) override;
+    HRESULT WINAPI GetCurrentSample(IMediaSample_ **s) override { if (s) *s = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI SetCallback(ISampleGrabberCB_ *cb, LONG which) override;
+};
+
+class Grabber final : public BaseFilter {
+public:
+    GrabIn *in_;
+    GrabOut *out_;
+    GrabberImpl sg_{ this };
+    AM_MEDIA_TYPE want_ = {};
+    bool one_shot_ = false, buffer_ = false, done_ = false, have_ = false, flushing_ = false;
+    std::vector<BYTE> buf_;
+    pthread_mutex_t cb_lock_ = PTHREAD_MUTEX_INITIALIZER;
+    ISampleGrabberCB_ *cb_ = nullptr;
+    LONG which_ = 0;
+    Grabber() : BaseFilter(CLSID_SampleGrabber), in_(new GrabIn(this)), out_(new GrabOut(this, in_))
+    {
+        pins_.push_back(in_);
+        pins_.push_back(out_);
+    }
+    ~Grabber()
+    {
+        mt_free(&want_);
+        if (cb_) cb_->Release();
+    }
+    HRESULT query_extra(const GUID &iid, void **out) override
+    {
+        if (iid == IID_ISampleGrabber) { AddRef(); *out = static_cast<ISampleGrabber_ *>(&sg_); return S_OK; }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    HRESULT on_pause() override
+    {
+        if (state_ == State_Stopped) { done_ = false; flushing_ = false; }
+        return S_OK;
+    }
+    HRESULT receive(InputPin *, IMediaSample_ *s) override
+    {
+        {
+            tt::ScopedLock l(lock_);
+            if (state_ == State_Stopped) return VFW_E_WRONG_STATE;
+            if (flushing_) return S_FALSE;
+            if (done_) return S_FALSE;
+        }
+        BYTE *p = nullptr;
+        s->GetPointer(&p);
+        LONG n = s->GetActualDataLength();
+        if (buffer_ && p && n >= 0) {
+            tt::ScopedLock l(lock_);
+            buf_.assign(p, p + n);
+            have_ = true;
+        }
+        REFERENCE_TIME st = 0, en = 0;
+        s->GetTime(&st, &en);
+        ISampleGrabberCB_ *cb;
+        LONG which;
+        {
+            tt::ScopedLock l(cb_lock_);
+            cb = cb_; which = which_;
+            if (cb) cb->AddRef();
+        }
+        if (cb) {
+            if (which == 0) cb->SampleCB(st / 1e7, s);
+            else cb->BufferCB(st / 1e7, p, n);
+            cb->Release();
+        }
+        HRESULT hr = S_OK;
+        if (out_->connected()) {
+            IMediaSample_ *o = nullptr;
+            hr = out_->get_buffer(&o);
+            if (hr >= 0 && o) {
+                BYTE *q = nullptr;
+                o->GetPointer(&q);
+                LONG k = n < o->GetSize() ? n : o->GetSize();
+                if (q && p && k > 0) memcpy(q, p, (size_t)k);
+                o->SetActualDataLength(k > 0 ? k : 0);
+                if (s->GetTime(&st, &en) >= 0) o->SetTime(&st, &en);
+                LONGLONG ms, me;
+                if (s->GetMediaTime(&ms, &me) >= 0) o->SetMediaTime(&ms, &me);
+                o->SetSyncPoint(s->IsSyncPoint() == S_OK);
+                o->SetDiscontinuity(s->IsDiscontinuity() == S_OK);
+                o->SetPreroll(s->IsPreroll() == S_OK);
+                hr = out_->deliver(o);
+                o->Release();
+            } else if (hr == VFW_E_NOT_COMMITTED) hr = VFW_E_WRONG_STATE;
+        }
+        if (one_shot_) {
+            {
+                tt::ScopedLock l(lock_);
+                done_ = true;
+            }
+            if (out_->connected()) out_->deliver_eos();
+            else notify(EC_COMPLETE, S_OK, (LONG_PTR)static_cast<IBaseFilter_ *>(this));
+            return S_FALSE;
+        }
+        return hr;
+    }
+    HRESULT end_of_stream(InputPin *) override { return out_->connected() ? out_->deliver_eos() : S_OK; }
+    HRESULT begin_flush(InputPin *) override
+    {
+        { tt::ScopedLock l(lock_); flushing_ = true; }
+        return out_->connected() ? out_->deliver_begin_flush() : S_OK;
+    }
+    HRESULT end_flush(InputPin *) override
+    {
+        { tt::ScopedLock l(lock_); flushing_ = false; done_ = false; }
+        return out_->connected() ? out_->deliver_end_flush() : S_OK;
+    }
+    HRESULT new_segment(InputPin *, REFERENCE_TIME a, REFERENCE_TIME b, double r) override
+    {
+        return out_->connected() ? out_->deliver_new_segment(a, b, r) : S_OK;
+    }
+};
+
+HRESULT GrabIn::check_type(const AM_MEDIA_TYPE *mt)
+{
+    Grabber *g = (Grabber *)filter_;
+    if (!mt_match(&g->want_, mt)) return S_FALSE;
+    if (g->out_->peer_ && g->out_->peer_->QueryAccept(mt) != S_OK) return S_FALSE;
+    return S_OK;
+}
+HRESULT GrabIn::on_connect(IPin_ *) { return S_OK; }
+HRESULT GrabOut::check_type(const AM_MEDIA_TYPE *mt)
+{
+    Grabber *g = (Grabber *)filter_;
+    if (g->in_->connected()) {
+        const AM_MEDIA_TYPE &in = g->in_->mt_;
+        return mt->majortype == in.majortype && mt->subtype == in.subtype && mt->formattype == in.formattype ? S_OK : S_FALSE;
+    }
+    return mt_match(&g->want_, mt) ? S_OK : S_FALSE;
+}
+HRESULT GrabOut::get_type(int i, AM_MEDIA_TYPE *mt)
+{
+    Grabber *g = (Grabber *)filter_;
+    if (i != 0 || !g->in_->connected()) return VFW_S_NO_MORE_ITEMS;
+    return mt_copy(mt, &g->in_->mt_);
+}
+void GrabOut::buffer_props(ALLOCATOR_PROPERTIES *p)
+{
+    Grabber *g = (Grabber *)filter_;
+    p->cBuffers = 2; p->cbAlign = 1; p->cbPrefix = 0;
+    p->cbBuffer = (LONG)mt_.lSampleSize;
+    const BITMAPINFOHEADER_ *b = mt_bih(&mt_);
+    if (b && (LONG)b->biSizeImage > p->cbBuffer) p->cbBuffer = (LONG)b->biSizeImage;
+    ALLOCATOR_PROPERTIES up = {};
+    if (g->in_->alloc_ && g->in_->alloc_->GetProperties(&up) >= 0) {
+        if (up.cbBuffer > p->cbBuffer) p->cbBuffer = up.cbBuffer;
+        if (up.cBuffers > p->cBuffers) p->cBuffers = up.cBuffers;
+    }
+    if (p->cbBuffer < 65536) p->cbBuffer = 65536;
+}
+
+HRESULT GrabberImpl::QueryInterface(const GUID &iid, void **out) { return g->QueryInterface(iid, out); }
+ULONG GrabberImpl::AddRef() { return g->AddRef(); }
+ULONG GrabberImpl::Release() { return g->Release(); }
+HRESULT GrabberImpl::SetOneShot(BOOL one) { tt::ScopedLock l(g->lock_); g->one_shot_ = one != 0; return S_OK; }
+HRESULT GrabberImpl::SetMediaType(const AM_MEDIA_TYPE *mt)
+{
+    if (!mt) return E_POINTER;
+    tt::ScopedLock l(g->lock_);
+    mt_free(&g->want_);
+    mt_copy(&g->want_, mt);
+    return S_OK;
+}
+HRESULT GrabberImpl::GetConnectedMediaType(AM_MEDIA_TYPE *mt)
+{
+    if (!mt) return E_POINTER;
+    tt::ScopedLock l(g->lock_);
+    if (!g->in_->connected()) return VFW_E_NOT_CONNECTED;
+    return mt_copy(mt, &g->in_->mt_);
+}
+HRESULT GrabberImpl::SetBufferSamples(BOOL buffer) { tt::ScopedLock l(g->lock_); g->buffer_ = buffer != 0; return S_OK; }
+HRESULT GrabberImpl::GetCurrentBuffer(LONG *size, LONG *buf)
+{
+    if (!size) return E_POINTER;
+    tt::ScopedLock l(g->lock_);
+    if (!g->buffer_) return E_INVALIDARG;
+    if (!g->have_) return VFW_E_WRONG_STATE;
+    if (!buf) { *size = (LONG)g->buf_.size(); return S_OK; }
+    if (*size < (LONG)g->buf_.size()) return E_OUTOFMEMORY;
+    memcpy(buf, g->buf_.data(), g->buf_.size());
+    *size = (LONG)g->buf_.size();
+    return S_OK;
+}
+HRESULT GrabberImpl::SetCallback(ISampleGrabberCB_ *cb, LONG which)
+{
+    if (which != 0 && which != 1) return E_INVALIDARG;
+    tt::ScopedLock l(g->cb_lock_);
+    if (cb) cb->AddRef();
+    if (g->cb_) g->cb_->Release();
+    g->cb_ = cb;
+    g->which_ = which;
+    return S_OK;
+}
+
+} // namespace
+
+HRESULT create_sample_grabber(const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    Grabber *g = new Grabber();
+    HRESULT hr = g->QueryInterface(iid, out);
+    g->Release();
+    return hr;
+}
+
+} // namespace ds
+
+TT_COM_CLASS(SampleGrabber, CLSID_SampleGrabber, ds::create_sample_grabber)
