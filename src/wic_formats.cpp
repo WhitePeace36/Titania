@@ -306,12 +306,13 @@ public:
         if (n < 8 || !((p[0] == 'I' && p[1] == 'I' && p[2] == 42 && !p[3]) || (p[0] == 'M' && p[1] == 'M' && !p[2] && p[3] == 42))) return WINCODEC_ERR_UNKNOWNIMAGEFORMAT;
         le = p[0] == 'I';
         uint32_t off = g32(p + 4);
-        for (int guard = 0; off && off + 2 <= n && guard < 1024; guard++) {
+        /* offsets in 64 bits: an IFD offset near 4 GiB wrapped the bounds checks (bug: read at p + 0xffffffff) */
+        for (int guard = 0; off && (uint64_t)off + 2 <= n && guard < 1024; guard++) {
             Ifd d; d.off = off;
             wic_frame_info f;
             unsigned cnt = g16(p + off);
             double xr = 0, yr = 0; unsigned unit = 2;
-            for (unsigned i = 0; i < cnt && off + 2 + 12 * (i + 1) <= n; i++) {
+            for (unsigned i = 0; i < cnt && (uint64_t)off + 2 + 12 * (uint64_t)(i + 1) <= n; i++) {
                 const BYTE *e = p + off + 2 + 12 * i;
                 uint16_t tag = g16(e), type = g16(e + 2); uint32_t c = g32(e + 4);
                 unsigned es = type == 3 ? 2 : type == 4 ? 4 : type == 5 ? 8 : 1;
@@ -353,7 +354,7 @@ public:
             } else if (d.photo == 5 && d.spp == 4 && d.bps == 8) fmt = &GUID_WICPixelFormat32bppCMYK;
             if (!f.w || !f.h || !fmt) { if (frames.empty() && ifds.empty() && !fmt && f.w) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT; }
             else { f.fmt = fmt; frames.push_back(f); ifds.push_back(d); }
-            uint32_t next = off + 2 + 12 * (size_t)cnt + 4 <= n ? g32(p + off + 2 + 12 * cnt) : 0;
+            uint32_t next = (uint64_t)off + 2 + 12 * (uint64_t)cnt + 4 <= n ? g32(p + off + 2 + 12 * cnt) : 0;
             if (next <= off) break;
             off = next;
         }
