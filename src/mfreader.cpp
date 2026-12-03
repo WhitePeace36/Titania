@@ -13,6 +13,7 @@
  * MF_E_UNSUPPORTED_BYTESTREAM_TYPE. The FFmpeg plumbing is in src/mfav.cpp.
  */
 #include "mf_ffmpeg.h"
+#include "mf_d3d.h"
 #include <pthread.h>
 #include <deque>
 #include <string>
@@ -49,6 +50,11 @@ class SourceReader final : public tt::Com<SourceReader, IMFSourceReader_> {
     IMFSourceReaderCallback_ *callback_ = nullptr;   /* asynchronous mode */
     std::deque<ReadRequest> requests_;
     bool worker_ = false;
+    IMFDXGIDeviceManager_ *dxgi_ = nullptr;          /* MF_SOURCE_READER_D3D_MANAGER: video into D3D11 textures */
+    HANDLE dxgi_handle_ = nullptr;
+    TtTexturePool *pool_ = nullptr;
+    void *protected_ = nullptr;                      /* the device last made multithread-protected (not a reference) */
+    UINT bind_extra_ = 0;                            /* MF_SA_D3D11_BINDFLAGS */
 
     Stream *stream(DWORD i)
     {
@@ -106,6 +112,7 @@ class SourceReader final : public tt::Com<SourceReader, IMFSourceReader_> {
             if (r == 0) {
                 HRESULT hr = tt_av_convert(*s.out, f, s.st->time_base, fps(s), out);
                 av.av_frame_free(&f);
+                if (hr >= 0 && dxgi_ && s.out->video) to_texture(*s.out, *out);
                 return hr;
             }
             if (r == AVERROR_EOF) { av.av_frame_free(&f); s.eos = true; return S_FALSE; }
@@ -119,6 +126,46 @@ class SourceReader final : public tt::Com<SourceReader, IMFSourceReader_> {
             } else if (!s.flushed) { av.avcodec_send_packet(s.dec, nullptr); s.flushed = true; }
             else { av.av_frame_free(&f); s.eos = true; return S_FALSE; }
         }
+    }
+
+    /* with a DXGI device manager: the decoded frame moves into a texture of the manager's D3D11 device
+     * (a DXGI buffer replaces the memory buffer). Formats without a texture format, odd NV12 sizes and
+     * a D3D12 device keep the memory buffer. */
+    void to_texture(const TtAvOut &o, IMFSample_ *smp)
+    {
+        UINT fmt = o.pix == AV_PIX_FMT_NV12 ? (UINT)DXGI_NV12_ : o.pix == AV_PIX_FMT_BGR0 ? (UINT)DXGI_B8G8R8X8_UNORM_
+                 : o.pix == AV_PIX_FMT_BGRA ? (UINT)DXGI_B8G8R8A8_UNORM_ : 0;
+        if (!fmt || (fmt == DXGI_NV12_ && ((o.w | o.h) & 1))) return;
+        if (!dxgi_handle_ && dxgi_->OpenDeviceHandle(&dxgi_handle_) < 0) return;
+        void *dev = nullptr;
+        HRESULT hr = dxgi_->LockDevice(dxgi_handle_, IID_ID3D11Device, &dev, TRUE);
+        if (hr == MF_E_DXGI_NEW_VIDEO_DEVICE) {   /* the application reset the device: a handle on the new one */
+            dxgi_->CloseDeviceHandle(dxgi_handle_);
+            dxgi_handle_ = nullptr;
+            if (dxgi_->OpenDeviceHandle(&dxgi_handle_) < 0) return;
+            hr = dxgi_->LockDevice(dxgi_handle_, IID_ID3D11Device, &dev, TRUE);
+        }
+        if (hr < 0) return;
+        /* the reader writes through the application's immediate context from its own thread, while the
+         * application renders with it: Windows' MF turns on the device's multithread protection (DXVK's
+         * context is unprotected otherwise) */
+        if (dev != protected_) { tt_d3d::protect(dev); protected_ = dev; }
+        IMFMediaBuffer_ *mem = nullptr, *tex = nullptr;
+        BYTE *p; DWORD len = 0;
+        if (smp->GetBufferByIndex(0, &mem) >= 0 && mem->Lock(&p, nullptr, &len) >= 0) {
+            UINT pitch = fmt == DXGI_NV12_ ? (UINT)o.w : (UINT)o.w * 4;
+            if (!pool_) pool_ = tt_mf_texture_pool_create();
+            UINT bind = bind_extra_ ? bind_extra_ : D3D11_BIND_SHADER_RESOURCE_ | (fmt == DXGI_NV12_ ? 0u : (UINT)D3D11_BIND_RENDER_TARGET_);
+            tt_mf_texture_pool_buffer(pool_, dev, (UINT)o.w, (UINT)o.h, fmt, bind, p, pitch, &tex);
+            mem->Unlock();
+        }
+        dxgi_->UnlockDevice(dxgi_handle_, FALSE);
+        tt_d3d::unk(dev)->Release();
+        if (mem) mem->Release();
+        if (!tex) return;
+        smp->RemoveAllBuffers();
+        smp->AddBuffer(tex);
+        tex->Release();
     }
 
     HRESULT read_locked(DWORD index, DWORD flags, DWORD *actual, DWORD *sflags, LONGLONG *ts, IMFSample_ **sample)
@@ -179,10 +226,15 @@ public:
         tt_av_close(&fmt_, &io_);
         if (bytes_) bytes_->Release();
         if (callback_) callback_->Release();
+        tt_mf_texture_pool_release(pool_);
+        if (dxgi_) { if (dxgi_handle_) dxgi_->CloseDeviceHandle(dxgi_handle_); dxgi_->Release(); }
     }
     HRESULT open(const std::string &url, IMFByteStream_ *bs, IMFAttributes_ *attrs)
     {
         if (attrs) attrs->GetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, IID_IMFSourceReaderCallback, (void **)&callback_);
+        /* an IDirect3DDeviceManager9 (D3D9 surfaces) is not taken: those readers get memory samples */
+        if (attrs) attrs->GetUnknown(MF_SOURCE_READER_D3D_MANAGER, IID_IMFDXGIDeviceManager, (void **)&dxgi_);
+        if (attrs) attrs->GetUINT32(MF_SA_D3D11_BINDFLAGS, &bind_extra_);   /* the textures' bind flags (default: shader resource, + render target for RGB) */
         if (bs) { bytes_ = bs; bs->AddRef(); }
         HRESULT hr = tt_av_open(url.c_str(), bs, &fmt_, &io_);
         if (hr < 0) return hr;
@@ -258,6 +310,8 @@ public:
         s->native->GetGUID(MF_MT_MAJOR_TYPE, &nmajor);
         s->native->GetGUID(MF_MT_SUBTYPE, &nsub);
         if (!guid_eq(major, nmajor)) return MF_E_INVALIDMEDIATYPE;
+        UINT bind = 0;
+        if (dxgi_ && guid_eq(major, MFMediaType_Video) && type->GetUINT32(MF_SA_D3D11_BINDFLAGS, &bind) >= 0 && bind) bind_extra_ = bind;   /* on the output type too */
         IMFMediaType_ *t;
         if (guid_eq(sub, nsub)) {   /* the native type */
             tt_mf_create_media_type(&t);
