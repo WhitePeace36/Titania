@@ -1243,7 +1243,7 @@ if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/
 elif [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ]; then skip "keyboard and wlhints on KWin (pointer warp, content type, shortcuts inhibitor, icons, owned windows)" "kwin_wayland not installed"
 fi
 #@ kwinde
-run "xaudio2 (builtin XAudio2 2.9: voices, buffers, loops, rate conversion, matrices, filters, XAPOs; X3DAudio; no 2.7 builtin)" "XAUDIO2 OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania xaudio2.exe
+run "xaudio2 (builtin XAudio2 2.9: voices, buffers, loops, rate conversion, matrices, filters, XAPOs; X3DAudio; hrtfapo; no 2.7 builtin)" "XAUDIO2 OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania xaudio2.exe
 run "dsound (DirectSound on WASAPI: buffers, cursors, looping, notifications, duplicates, primary buffer, cooperative levels, 3D, effects and their DMO interfaces; capture/duplex without devices)" "DSOUND OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania dsound.exe
 #@ dsoundsrv
 if want dsoundsrv; then

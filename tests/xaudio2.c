@@ -10,6 +10,7 @@
 #include <xapo.h>
 #include <x3daudio.h>
 #include <xapofx.h>
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -867,6 +868,344 @@ static void test_xapofx(cfx_t cfx)
     if (x) IXAPO_Release(x);
 }
 
+/* ------------------------------------------------------------------ hrtfapo (Windows Sonic's HRTF XAPO) */
+typedef struct { float x, y, z; } HRTF_POS;
+typedef struct { float element[9]; } HRTF_ORIENT;
+typedef struct { int type; float scaling; } HRTF_DIR;
+typedef struct { HRTF_DIR directivity; float order; } HRTF_DIR_CARDIOID;
+typedef struct { HRTF_DIR directivity; float innerAngle, outerAngle; } HRTF_DIR_CONE;
+typedef struct { int type; float maxGain, minGain, unityGainDistance, cutoffDistance; } HRTF_DECAY;
+typedef struct { HRTF_DECAY *distanceDecay; HRTF_DIR *directivity; } HRTF_INIT;
+typedef struct IHrtfParams IHrtfParams;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(IHrtfParams *, REFIID, void **);
+    ULONG (WINAPI *AddRef)(IHrtfParams *);
+    ULONG (WINAPI *Release)(IHrtfParams *);
+    HRESULT (WINAPI *SetSourcePosition)(IHrtfParams *, const HRTF_POS *);
+    HRESULT (WINAPI *SetSourceOrientation)(IHrtfParams *, const HRTF_ORIENT *);
+    HRESULT (WINAPI *SetSourceGain)(IHrtfParams *, float);
+    HRESULT (WINAPI *SetEnvironment)(IHrtfParams *, int);
+} IHrtfParamsVtbl;
+struct IHrtfParams { const IHrtfParamsVtbl *lpVtbl; };
+DEFINE_GUID(IID_IXAPOHrtfParameters_, 0x15b3cd66, 0xe9de, 0x4464, 0xb6, 0xe6, 0x2b, 0xc3, 0xcf, 0x63, 0xd4, 0x55);
+#ifndef XAPO_E_FORMAT_UNSUPPORTED
+#define XAPO_E_FORMAT_UNSUPPORTED ((HRESULT)0x88970001)
+#endif
+typedef HRESULT (WINAPI *hrtf_create_t)(const HRTF_INIT *, IXAPO **);
+static float hrtf_in[4800], hrtf_out[4800 * 2];
+
+static int hrtf_lock_rate(IXAPO *x, int out_ch, UINT32 rate)
+{
+    WAVEFORMATEX fi = { WAVE_FORMAT_IEEE_FLOAT, 1, rate, rate * 4, 4, 32, 0 }, fo = fi;
+    fo.nChannels = (WORD)out_ch; fo.nBlockAlign = (WORD)(4 * out_ch); fo.nAvgBytesPerSec = rate * 4 * out_ch;
+    XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS li = { &fi, 480 }, lo = { &fo, 480 };
+    return (int)IXAPO_LockForProcess(x, 1, &li, 1, &lo);
+}
+static int hrtf_lock(IXAPO *x, int out_ch) { return hrtf_lock_rate(x, out_ch, 48000); }
+/* an app thread changing the position all the time: the parameter lock is often busy when Process runs */
+static volatile LONG hrtf_spin_stop;
+static DWORD WINAPI hrtf_spin(void *arg)
+{
+    IHrtfParams *p = arg;
+    HRTF_POS pos = { 0, 0, -1 };
+    while (!hrtf_spin_stop) p->lpVtbl->SetSourcePosition(p, &pos);
+    return 0;
+}
+/* an impulse at frame 0 through 10 quanta; energy and first peak of each ear */
+static void hrtf_run(IXAPO *x, BOOL enabled, double *el, double *er, int *pl, int *pr)
+{
+    memset(hrtf_in, 0, sizeof hrtf_in);
+    hrtf_in[0] = 1.0f;
+    IXAPO_Reset(x);
+    for (int i = 0; i < 4800; i += 480) {
+        XAPO_PROCESS_BUFFER_PARAMETERS bi = { hrtf_in + i, XAPO_BUFFER_VALID, 480 }, bo = { hrtf_out + 2 * i, XAPO_BUFFER_SILENT, 0 };
+        IXAPO_Process(x, 1, &bi, 1, &bo, enabled);
+        CHECK(bo.ValidFrameCount == 480 && bo.BufferFlags == XAPO_BUFFER_VALID);
+    }
+    float ml = 0, mr = 0;
+    *el = *er = 0; *pl = *pr = -1;
+    for (int i = 0; i < 4800; i++) {
+        float l = hrtf_out[2 * i], r = hrtf_out[2 * i + 1];
+        *el += (double)l * l; *er += (double)r * r;
+        if (fabsf(l) > ml) { ml = fabsf(l); *pl = i; }
+        if (fabsf(r) > mr) { mr = fabsf(r); *pr = i; }
+    }
+}
+static IXAPO *hrtf_new(hrtf_create_t create, const HRTF_INIT *init, IHrtfParams **par)
+{
+    IXAPO *x = NULL;
+    *par = NULL;
+    CHECK(create(init, &x) == S_OK && x);
+    if (!x) return NULL;
+    CHECK(IXAPO_QueryInterface(x, &IID_IXAPOHrtfParameters_, (void **)par) == S_OK && *par);
+    if (*par) CHECK((*par)->lpVtbl->SetEnvironment(*par, 3 /* Outdoors: no room */) == S_OK);
+    CHECK(hrtf_lock(x, 2) == S_OK);
+    return x;
+}
+static void hrtf_pos(IHrtfParams *p, float x, float y, float z)
+{
+    HRTF_POS pos = { x, y, z };
+    CHECK(p->lpVtbl->SetSourcePosition(p, &pos) == S_OK);
+}
+
+static void test_hrtfapo(HMODULE dll, create_t xcreate)
+{
+    hrtf_create_t create = (hrtf_create_t)GetProcAddress(dll, "CreateHrtfApo");
+    CHECK(create != NULL);
+    if (!create) return;
+    IXAPO *x = (IXAPO *)1;
+    IHrtfParams *par = NULL;
+    /* CreateHrtfApo: argument checks */
+    CHECK(create(NULL, NULL) == E_POINTER);
+    HRTF_DECAY dd = { 0, 12.0f, -96.0f, 1.0f, FLT_MAX };
+    HRTF_INIT init = { &dd, NULL };
+    dd.maxGain = 13.0f;
+    CHECK(create(&init, &x) == E_INVALIDARG && !x);
+    dd.maxGain = 12.0f; dd.minGain = -97.0f;
+    CHECK(create(&init, &x) == E_INVALIDARG);
+    dd.minGain = 0; dd.maxGain = -6.0f;   /* min above max */
+    CHECK(create(&init, &x) == E_INVALIDARG);
+    dd.minGain = -96.0f; dd.maxGain = 12.0f; dd.unityGainDistance = 0.01f;   /* below HRTF_MIN_UNITY_GAIN_DISTANCE */
+    CHECK(create(&init, &x) == E_INVALIDARG);
+    dd.unityGainDistance = 1.0f; dd.cutoffDistance = 0.5f;
+    CHECK(create(&init, &x) == E_INVALIDARG);
+    dd.cutoffDistance = FLT_MAX; dd.type = 2;
+    CHECK(create(&init, &x) == E_INVALIDARG);
+    dd.type = 0;
+    HRTF_DIR_CARDIOID card = { { 1, 2.0f }, 1.0f };
+    init.directivity = &card.directivity;
+    CHECK(create(&init, &x) == E_INVALIDARG);   /* scaling above 1 */
+    card.directivity.scaling = 1.0f; card.order = 0;
+    CHECK(create(&init, &x) == E_INVALIDARG);
+    card.order = 33.0f;   /* documented: 0 < order <= 32 */
+    CHECK(create(&init, &x) == E_INVALIDARG);
+    HRTF_DIR_CONE cone = { { 2, 1.0f }, 2.0f, 1.0f };
+    init.directivity = &cone.directivity;
+    CHECK(create(&init, &x) == E_INVALIDARG);   /* inner wider than outer */
+    HRTF_DIR bad = { 3, 0 };
+    init.directivity = &bad;
+    CHECK(create(&init, &x) == E_INVALIDARG);
+    init.directivity = NULL;
+    /* the XAPO: registration, mono in, stereo out */
+    CHECK(create(&init, &x) == S_OK && x);
+    if (!x) return;
+    XAPO_REGISTRATION_PROPERTIES *rp = NULL;
+    CHECK(IXAPO_GetRegistrationProperties(x, &rp) == S_OK && rp && !(rp->Flags & XAPO_FLAG_CHANNELS_MUST_MATCH) && (rp->Flags & XAPO_FLAG_BITSPERSAMPLE_MUST_MATCH) &&
+          (rp->Flags & XAPO_FLAG_FRAMERATE_MUST_MATCH) && rp->MaxInputBufferCount == 1);
+    CoTaskMemFree(rp);
+    WAVEFORMATEX mono = { WAVE_FORMAT_IEEE_FLOAT, 1, 48000, 48000 * 4, 4, 32, 0 }, st = { WAVE_FORMAT_IEEE_FLOAT, 2, 48000, 48000 * 8, 8, 32, 0 };
+    WAVEFORMATEX *sup = (WAVEFORMATEX *)1;
+    CHECK(IXAPO_IsInputFormatSupported(x, &st, &mono, &sup) == S_OK && !sup);
+    CHECK(IXAPO_IsInputFormatSupported(x, &st, &st, &sup) == XAPO_E_FORMAT_UNSUPPORTED);
+    /* an unsupported format gets the nearest supported one (float32, mono in / stereo out, the other side's rate) */
+    CHECK(sup && sup->wFormatTag == WAVE_FORMAT_IEEE_FLOAT && sup->nChannels == 1 && sup->nSamplesPerSec == 48000 && sup->wBitsPerSample == 32);
+    CoTaskMemFree(sup);
+    WAVEFORMATEX st44 = st; st44.nSamplesPerSec = 44100; st44.nAvgBytesPerSec = 44100 * 8;
+    sup = NULL;
+    CHECK(IXAPO_IsInputFormatSupported(x, &st44, &mono, &sup) == XAPO_E_FORMAT_UNSUPPORTED);   /* the rates must match */
+    CHECK(sup && sup->nChannels == 1 && sup->nSamplesPerSec == 44100);
+    CoTaskMemFree(sup);
+    sup = NULL;
+    CHECK(IXAPO_IsOutputFormatSupported(x, &mono, &mono, &sup) == XAPO_E_FORMAT_UNSUPPORTED && sup && sup->nChannels == 2 && sup->nBlockAlign == 8);
+    CoTaskMemFree(sup);
+    CHECK(IXAPO_IsOutputFormatSupported(x, &mono, &st, &sup) == S_OK);
+    CHECK(IXAPO_IsOutputFormatSupported(x, &mono, &mono, &sup) == XAPO_E_FORMAT_UNSUPPORTED);
+    CHECK(hrtf_lock(x, 1) == XAPO_E_FORMAT_UNSUPPORTED);   /* mono out: not an HRTF */
+    {   /* Process before a successful LockForProcess (bug guard: indexed the room's unallocated delay lines): the dry source */
+        float i1[4] = { 0.5f, -0.25f, 0, 1 }, o2[8];
+        XAPO_PROCESS_BUFFER_PARAMETERS bi = { i1, XAPO_BUFFER_VALID, 4 }, bo = { o2, XAPO_BUFFER_SILENT, 0 };
+        IXAPO_Process(x, 1, &bi, 1, &bo, TRUE);
+        CHECK(bo.ValidFrameCount == 4 && o2[0] == 0.5f && o2[1] == 0.5f && o2[6] == 1.0f && o2[7] == 1.0f);
+    }
+    CHECK(IXAPO_QueryInterface(x, &IID_IXAPOParameters, (void **)&par) == E_NOINTERFACE && !par);
+    CHECK(IXAPO_QueryInterface(x, &IID_IXAPOHrtfParameters_, (void **)&par) == S_OK && par);
+    if (par) {
+        /* IXAPOHrtfParameters: argument checks */
+        HRTF_POS nan_pos = { 0, NAN, 0 };
+        CHECK(par->lpVtbl->SetSourcePosition(par, NULL) == E_POINTER);
+        CHECK(par->lpVtbl->SetSourcePosition(par, &nan_pos) == E_INVALIDARG);
+        CHECK(par->lpVtbl->SetSourceOrientation(par, NULL) == E_POINTER);
+        CHECK(par->lpVtbl->SetSourceGain(par, 12.5f) == E_INVALIDARG);
+        CHECK(par->lpVtbl->SetSourceGain(par, -96.5f) == E_INVALIDARG);
+        CHECK(par->lpVtbl->SetSourceGain(par, -6.0f) == S_OK);
+        CHECK(par->lpVtbl->SetEnvironment(par, 4) == E_INVALIDARG);
+        CHECK(par->lpVtbl->SetEnvironment(par, -1) == E_INVALIDARG);
+        IXAPO *back = NULL;
+        CHECK(par->lpVtbl->QueryInterface(par, &IID_IXAPO, (void **)&back) == S_OK && back);
+        if (back) IXAPO_Release(back);
+        par->lpVtbl->Release(par);
+    }
+    IXAPO_Release(x);
+
+    double el, er, el2, er2;
+    int pl, pr;
+    x = hrtf_new(create, &init, &par);
+    if (x && par) {
+        /* a source to the right: louder and earlier at the right ear (interaural level and time differences) */
+        hrtf_pos(par, 1, 0, 0);
+        hrtf_run(x, TRUE, &el, &er, &pl, &pr);
+        CHECK(er > el * 2 && pl > pr && pl - pr >= 20 && pl - pr <= 40);
+        hrtf_pos(par, -1, 0, 0);   /* mirrored */
+        hrtf_run(x, TRUE, &el2, &er2, &pl, &pr);
+        CHECK(fabs(el2 - er) < er * 1e-3 && fabs(er2 - el) < el * 1e-3 && pr - pl >= 20);
+        /* in front: both ears alike; at the unity distance the gain is 1 (0 dB) */
+        hrtf_pos(par, 0, 0, -1);
+        hrtf_run(x, TRUE, &el, &er, &pl, &pr);
+        CHECK(fabs(el - er) < el * 1e-4 && pl == pr && el > 0.2 && el < 2.0);
+        /* natural decay: twice the distance, -6 dB (a quarter of the energy) */
+        hrtf_pos(par, 0, 0, -2);
+        hrtf_run(x, TRUE, &el2, &er2, &pl, &pr);
+        CHECK(fabs(el2 / el - 0.25) < 0.01);
+        /* natural decay: the source gain (the CustomDecay curve) does not apply on top of the distance */
+        hrtf_pos(par, 0, 0, -1);
+        CHECK(par->lpVtbl->SetSourceGain(par, -6.0206f) == S_OK);
+        hrtf_run(x, TRUE, &el2, &er2, &pl, &pr);
+        CHECK(fabs(el2 / el - 1.0) < 0.001);
+        CHECK(par->lpVtbl->SetSourceGain(par, 0) == S_OK);
+        /* the room: a Large environment adds a tail after the direct sound, Outdoors none */
+        double tail0 = 0, tail1 = 0;
+        hrtf_run(x, TRUE, &el2, &er2, &pl, &pr);
+        for (int i = 2 * 200; i < 2 * 4800; i++) tail0 += hrtf_out[i] * hrtf_out[i];
+        CHECK(par->lpVtbl->SetEnvironment(par, 2) == S_OK);
+        hrtf_run(x, TRUE, &el2, &er2, &pl, &pr);
+        for (int i = 2 * 200; i < 2 * 4800; i++) tail1 += hrtf_out[i] * hrtf_out[i];
+        CHECK(tail0 < 1e-6 && tail1 > 1e-4);
+        /* the room's tail dies away to exact zero (no denormals left circulating in the combs) */
+        memset(hrtf_in, 0, sizeof hrtf_in);
+        float last = 1;
+        for (int q = 0; q < 1500; q++) {   /* 15 s of silence */
+            XAPO_PROCESS_BUFFER_PARAMETERS bi = { hrtf_in, XAPO_BUFFER_SILENT, 480 }, bo = { hrtf_out, XAPO_BUFFER_SILENT, 0 };
+            IXAPO_Process(x, 1, &bi, 1, &bo, TRUE);
+        }
+        last = 0;
+        for (int i = 0; i < 960; i++) last += fabsf(hrtf_out[i]);
+        CHECK(last == 0);
+        /* re-lock at a lower rate while the app keeps the parameter lock busy (bug guard: the room kept the old rate's
+         * delay lengths and ran past its delay lines) */
+        hrtf_spin_stop = 0;
+        HANDLE th = CreateThread(NULL, 0, hrtf_spin, par, 0, NULL);
+        int tail_at_ok = 1;
+        for (int k = 0; k < 40; k++) {
+            CHECK(hrtf_lock_rate(x, 2, 192000) == S_OK);
+            hrtf_run(x, TRUE, &el2, &er2, &pl, &pr);
+            CHECK(hrtf_lock_rate(x, 2, 48000) == S_OK);
+            hrtf_run(x, TRUE, &el2, &er2, &pl, &pr);
+            /* the Large room's first comb echo comes after 3 * 11.3 ms at 48 kHz (1627 frames), not after 192 kHz lengths */
+            int at = -1;
+            for (int i = 400; i < 4800 && at < 0; i++) if (fabsf(hrtf_out[2 * i]) > 1e-6f || fabsf(hrtf_out[2 * i + 1]) > 1e-6f) at = i;
+            if (at < 1600 || at > 1660 || !(el2 > 0 && el2 < 100)) tail_at_ok = 0;
+        }
+        hrtf_spin_stop = 1;
+        if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
+        CHECK(tail_at_ok);        /* disabled: the dry mono source on both ears */
+        hrtf_run(x, FALSE, &el, &er, &pl, &pr);
+        CHECK(hrtf_out[0] == 1.0f && hrtf_out[1] == 1.0f && el == 1.0 && er == 1.0);
+    }
+    if (par) par->lpVtbl->Release(par);
+    if (x) IXAPO_Release(x);
+    /* cutoff distance: silence beyond it; the gain limits clamp the decay */
+    dd.cutoffDistance = 5.0f; dd.maxGain = 0; dd.minGain = -20.0f;
+    x = hrtf_new(create, &init, &par);
+    if (x && par) {
+        hrtf_pos(par, 0, 0, -0.25f);   /* +12 dB by distance, clamped to 0 dB */
+        hrtf_run(x, TRUE, &el, &er, &pl, &pr);
+        hrtf_pos(par, 0, 0, -1);
+        hrtf_run(x, TRUE, &el2, &er2, &pl, &pr);
+        CHECK(fabs(el / el2 - 1.0) < 0.01);
+        hrtf_pos(par, 0, 0, -4.5f);    /* -13 dB: above minGain */
+        hrtf_run(x, TRUE, &el, &er, &pl, &pr);
+        CHECK(el > el2 * 0.03 && el < el2 * 0.07);
+        hrtf_pos(par, 0, 0, -6);
+        hrtf_run(x, TRUE, &el, &er, &pl, &pr);
+        CHECK(el == 0 && er == 0);
+    }
+    if (par) par->lpVtbl->Release(par);
+    if (x) IXAPO_Release(x);
+    /* CustomDecay: the app's direct-path gain (SetSourceGain, within the gain limits) instead of the distance curve */
+    dd.cutoffDistance = 10.0f; dd.maxGain = 6.0f; dd.minGain = -96.0f; dd.type = 1;
+    x = hrtf_new(create, &init, &par);
+    if (x && par) {
+        hrtf_pos(par, 0, 0, -1);
+        hrtf_run(x, TRUE, &el, &er, &pl, &pr);
+        hrtf_pos(par, 0, 0, -4);   /* no distance term */
+        hrtf_run(x, TRUE, &el2, &er2, &pl, &pr);
+        CHECK(fabs(el2 / el - 1.0) < 0.001);
+        CHECK(par->lpVtbl->SetSourceGain(par, -6.0206f) == S_OK);
+        hrtf_run(x, TRUE, &el2, &er2, &pl, &pr);
+        CHECK(fabs(el2 / el - 0.25) < 0.01);
+        CHECK(par->lpVtbl->SetSourceGain(par, 12.0f) == S_OK);   /* clamped to maxGain: +6 dB */
+        hrtf_run(x, TRUE, &el2, &er2, &pl, &pr);
+        CHECK(fabs(el2 / el - 3.981) < 0.05);
+        hrtf_pos(par, 0, 0, -11);   /* the cutoff still holds */
+        hrtf_run(x, TRUE, &el2, &er2, &pl, &pr);
+        CHECK(el2 == 0 && er2 == 0);
+    }
+    if (par) par->lpVtbl->Release(par);
+    if (x) IXAPO_Release(x);
+    dd.type = 0;
+    /* a full cardioid faces its -z axis: facing away from the listener it is silent, turned around it is full */
+    dd.cutoffDistance = FLT_MAX; dd.maxGain = 12.0f; dd.minGain = -96.0f;
+    card.directivity.scaling = 1.0f; card.order = 1.0f;
+    init.directivity = &card.directivity;
+    x = hrtf_new(create, &init, &par);
+    if (x && par) {
+        hrtf_pos(par, 0, 0, -1);
+        hrtf_run(x, TRUE, &el, &er, &pl, &pr);
+        CHECK(el < 1e-9 && er < 1e-9);
+        HRTF_ORIENT turned = { { -1, 0, 0, 0, 1, 0, 0, 0, -1 } };
+        CHECK(par->lpVtbl->SetSourceOrientation(par, &turned) == S_OK);
+        hrtf_run(x, TRUE, &el, &er, &pl, &pr);
+        CHECK(el > 0.2 && fabs(el - er) < el * 1e-4);
+    }
+    if (par) par->lpVtbl->Release(par);
+    if (x) IXAPO_Release(x);
+
+    /* end to end: a mono source voice through the HRTF (OutputChannels 2) into a stereo mastering voice */
+    IXAudio2 *xa = NULL;
+    CHECK(xcreate && xcreate(&xa, 0, XAUDIO2_DEFAULT_PROCESSOR) == S_OK && xa);
+    if (!xa) return;
+    IXAudio2MasteringVoice *master = NULL;
+    XAUDIO2_EFFECT_DESCRIPTOR tapd = { (IUnknown *)&tap, TRUE, 2 };
+    XAUDIO2_EFFECT_CHAIN tapc = { 1, &tapd };
+    CHECK(IXAudio2_CreateMasteringVoice(xa, &master, 2, 48000, 0, NULL, &tapc, AudioCategory_GameEffects) == S_OK && master);
+    WAVEFORMATEX f32 = { WAVE_FORMAT_IEEE_FLOAT, 1, 48000, 48000 * 4, 4, 32, 0 };
+    IXAudio2SourceVoice *src = NULL;
+    init.directivity = NULL;
+    x = NULL;
+    CHECK(create(&init, &x) == S_OK && x);
+    if (master && x && IXAudio2_CreateSourceVoice(xa, &src, &f32, 0, 2.0f, &vcb, NULL, NULL) == S_OK) {
+        XAUDIO2_EFFECT_DESCRIPTOR hd = { (IUnknown *)x, TRUE, 1 };
+        XAUDIO2_EFFECT_CHAIN hc = { 1, &hd };
+        CHECK(IXAudio2SourceVoice_SetEffectChain(src, &hc) == XAUDIO2_E_INVALID_CALL);   /* mono out: LockForProcess refuses */
+        hd.OutputChannels = 2;
+        CHECK(IXAudio2SourceVoice_SetEffectChain(src, &hc) == S_OK);
+        CHECK(IXAPO_QueryInterface(x, &IID_IXAPOHrtfParameters_, (void **)&par) == S_OK && par);
+        if (par) {
+            CHECK(par->lpVtbl->SetEnvironment(par, 3) == S_OK);
+            hrtf_pos(par, 2, 0, 0);   /* to the right */
+            par->lpVtbl->Release(par);
+        }
+        for (int i = 0; i < 9600; i++) src_f[i] = (float)(0.5 * sin(2 * M_PI * 1000 * i / 48000.0));
+        XAUDIO2_BUFFER b = { XAUDIO2_END_OF_STREAM, 9600 * 4, (const BYTE *)src_f, 0, 0, 0, 0, 0, NULL };
+        cb_reset();
+        CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(src, &b, NULL) == S_OK);
+        tap_start();
+        CHECK(IXAudio2SourceVoice_Start(src, 0, XAUDIO2_COMMIT_NOW) == S_OK);
+        CHECK(wait_for(&n_stream, 1, 3000));
+        Sleep(40);
+        tap_stop();
+        double l = 0, rr = 0;
+        CHECK(tap_ch == 2);
+        for (LONG i = 0; i < tap_frames; i++) { l += tap_buf[2 * i] * tap_buf[2 * i]; rr += tap_buf[2 * i + 1] * tap_buf[2 * i + 1]; }
+        CHECK(rr > 0.5 && rr > l * 2);   /* the right ear louder (a quarter of the unity gain at 2 m, 9600 frames) */
+        printf("hrtf end to end: %ld frames, L %.3f R %.3f\n", tap_frames, l, rr);
+        IXAudio2SourceVoice_DestroyVoice(src);
+    }
+    if (x) IXAPO_Release(x);
+    if (master) IXAudio2MasteringVoice_DestroyVoice(master);
+    IXAudio2_Release(xa);
+}
+
 int main(int argc, char **argv)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -891,6 +1230,9 @@ int main(int argc, char **argv)
     if (xa) test_xaudio29(xa);
     if (xa) test_starve29((create_t)GetProcAddress(xa, "XAudio2Create"));
     if (xa) test_x3daudio(xa);   /* X3DAudio is part of xaudio2_8/2_9 */
+    HMODULE hrtf = LoadLibraryA("hrtfapo.dll");
+    CHECK(hrtf != NULL);
+    if (hrtf) test_hrtfapo(hrtf, xa ? (create_t)GetProcAddress(xa, "XAudio2Create") : NULL);
     CoUninitialize();
     if (!fails) printf("XAUDIO2 OK\n");
     return fails;
