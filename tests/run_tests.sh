@@ -244,6 +244,7 @@ if [ -n "$fsl" ]; then
     run "midi on FluidSynth (a generated SoundFont: pitch, bend, volume, SysEx, resets, streams)" "MIDI OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_MIDI_SYNTH=fluidsynth TITANIA_SOUNDFONT=midi_test.sf2 TITANIA_MIDI_DUMP=midi_dump_fs.wav ../titania midi.exe sound
 else skip "midi on FluidSynth" "install fluidsynth (libfluidsynth.so.3) for this architecture"; fi
 run "winmm timers raise the KUSER_SHARED_DATA tick for their lifetime (TITANIA_TICK_MS=15.625, a 1 ms timeSetEvent)" "WINMM KUSER OK" env TITANIA_STRICT=1 TITANIA_TICK_MS=15.625 ../titania winmm.exe kuser
+run "d3d10 (state-block mask helpers in d3d10 and d3d10_1)" "D3D10 OK" env TITANIA_STRICT=1 ../titania d3d10.exe
 # d3dcompiler needs vkd3d's libvkd3d-utils.so.1 for this runtime's architecture
 if [ "$B" = build32 ]; then VKU=/usr/lib32/libvkd3d-utils.so.1; else VKU=/usr/lib/libvkd3d-utils.so.1; fi
 if [ -e "$VKU" ]; then

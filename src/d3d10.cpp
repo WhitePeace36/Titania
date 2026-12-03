@@ -7,7 +7,7 @@
  * chain through the factory. The ID3D10Device1 variants query the device for the newer
  * interface (DXVK's device implements both).
  *
- * Also here: D3D10CreateBlob and the shader-profile queries. The effects framework
+ * Also here: D3D10CreateBlob, the shader-profile queries and the state-block mask helpers. The effects framework
  * (D3D10CreateEffectFromMemory) and the shader compiler entry points are not implemented and
  * fail honestly.
  */
@@ -134,6 +134,90 @@ static WINAPI const char *tt_D3D10GetVertexShaderProfile(void *dev) { return pro
 static WINAPI const char *tt_D3D10GetPixelShaderProfile(void *dev) { return profile("p", dev); }
 static WINAPI const char *tt_D3D10GetGeometryShaderProfile(void *dev) { return profile("g", dev); }
 
+/* D3D10_STATE_BLOCK_MASK (d3d10effect.h): one bit per state slot, per-type byte arrays sized by the
+ * slot count. The set operations work bytewise on the whole struct; the capture functions address a
+ * range of slots of one D3D10_DEVICE_STATE_TYPES entry and refuse ranges past its slot count. */
+struct D3D10_STATE_BLOCK_MASK_ {
+    BYTE VS, VSSamplers[2], VSShaderResources[16], VSConstantBuffers[2];
+    BYTE GS, GSSamplers[2], GSShaderResources[16], GSConstantBuffers[2];
+    BYTE PS, PSSamplers[2], PSShaderResources[16], PSConstantBuffers[2];
+    BYTE IAVertexBuffers[2], IAIndexBuffer, IAInputLayout, IAPrimitiveTopology;
+    BYTE OMRenderTargets, OMDepthStencilState, OMBlendState;
+    BYTE RSViewports, RSScissorRects, RSRasterizerState, SOBuffers, Predication;
+};
+static_assert(sizeof(D3D10_STATE_BLOCK_MASK_) == 76, "D3D10_STATE_BLOCK_MASK layout");
+
+/* the byte field of a D3D10_DEVICE_STATE_TYPES value (1 = D3D10_DST_SO_BUFFERS .. 24 = D3D10_DST_PREDICATION) and its slot count */
+static BYTE *mask_field(D3D10_STATE_BLOCK_MASK_ *m, UINT type, UINT *bits)
+{
+#define F(member, n) { (unsigned short)__builtin_offsetof(D3D10_STATE_BLOCK_MASK_, member), n }
+    static const struct { unsigned short off, bits; } fields[] = {
+        F(SOBuffers, 1), F(OMRenderTargets, 1), F(OMDepthStencilState, 1), F(OMBlendState, 1),
+        F(VS, 1), F(VSSamplers, 16), F(VSShaderResources, 128), F(VSConstantBuffers, 14),
+        F(GS, 1), F(GSSamplers, 16), F(GSShaderResources, 128), F(GSConstantBuffers, 14),
+        F(PS, 1), F(PSSamplers, 16), F(PSShaderResources, 128), F(PSConstantBuffers, 14),
+        F(IAVertexBuffers, 16), F(IAIndexBuffer, 1), F(IAInputLayout, 1), F(IAPrimitiveTopology, 1),
+        F(RSViewports, 1), F(RSScissorRects, 1), F(RSRasterizerState, 1), F(Predication, 1),
+    };
+#undef F
+    if (type < 1 || type > sizeof(fields) / sizeof(fields[0])) return nullptr;
+    *bits = fields[type - 1].bits;
+    return (BYTE *)m + fields[type - 1].off;
+}
+
+static HRESULT mask_capture(D3D10_STATE_BLOCK_MASK_ *m, UINT type, UINT start, UINT count, bool on)
+{
+    UINT bits;
+    BYTE *f = m ? mask_field(m, type, &bits) : nullptr;
+    if (!f || start >= bits || count > bits - start) return E_INVALIDARG;
+    for (UINT i = start; i < start + count; i++) {
+        if (on) f[i >> 3] |= (BYTE)(1u << (i & 7));
+        else f[i >> 3] &= (BYTE)~(1u << (i & 7));
+    }
+    return S_OK;
+}
+
+enum mask_op { MASK_XOR, MASK_AND, MASK_OR };
+static HRESULT mask_combine(const D3D10_STATE_BLOCK_MASK_ *x, const D3D10_STATE_BLOCK_MASK_ *y, D3D10_STATE_BLOCK_MASK_ *r, mask_op op)
+{
+    if (!x || !y || !r) return E_INVALIDARG;
+    const BYTE *a = (const BYTE *)x, *b = (const BYTE *)y;
+    BYTE *o = (BYTE *)r;
+    for (size_t i = 0; i < sizeof(*r); i++) o[i] = op == MASK_XOR ? a[i] ^ b[i] : op == MASK_AND ? a[i] & b[i] : a[i] | b[i];
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_D3D10StateBlockMaskDifference(D3D10_STATE_BLOCK_MASK_ *x, D3D10_STATE_BLOCK_MASK_ *y, D3D10_STATE_BLOCK_MASK_ *r)
+{ return mask_combine(x, y, r, MASK_XOR); }
+static WINAPI HRESULT tt_D3D10StateBlockMaskIntersect(D3D10_STATE_BLOCK_MASK_ *x, D3D10_STATE_BLOCK_MASK_ *y, D3D10_STATE_BLOCK_MASK_ *r)
+{ return mask_combine(x, y, r, MASK_AND); }
+static WINAPI HRESULT tt_D3D10StateBlockMaskUnion(D3D10_STATE_BLOCK_MASK_ *x, D3D10_STATE_BLOCK_MASK_ *y, D3D10_STATE_BLOCK_MASK_ *r)
+{ return mask_combine(x, y, r, MASK_OR); }
+static WINAPI HRESULT tt_D3D10StateBlockMaskDisableAll(D3D10_STATE_BLOCK_MASK_ *m)
+{
+    if (!m) return E_INVALIDARG;
+    memset(m, 0, sizeof(*m));
+    return S_OK;
+}
+static WINAPI HRESULT tt_D3D10StateBlockMaskEnableAll(D3D10_STATE_BLOCK_MASK_ *m)
+{
+    if (!m) return E_INVALIDARG;
+    memset(m, 0xff, sizeof(*m));   /* whole bytes, unused bits included, as on Windows */
+    return S_OK;
+}
+static WINAPI HRESULT tt_D3D10StateBlockMaskDisableCapture(D3D10_STATE_BLOCK_MASK_ *m, UINT type, UINT start, UINT count)
+{ return mask_capture(m, type, start, count, false); }
+static WINAPI HRESULT tt_D3D10StateBlockMaskEnableCapture(D3D10_STATE_BLOCK_MASK_ *m, UINT type, UINT start, UINT count)
+{ return mask_capture(m, type, start, count, true); }
+/* returns the slot's bit itself (slot 3 of a byte gives 8), not a normalised TRUE */
+static WINAPI BOOL tt_D3D10StateBlockMaskGetSetting(D3D10_STATE_BLOCK_MASK_ *m, UINT type, UINT idx)
+{
+    UINT bits;
+    BYTE *f = m ? mask_field(m, type, &bits) : nullptr;
+    if (!f || idx >= bits) return FALSE;
+    return f[idx >> 3] & (1u << (idx & 7));
+}
+
 /* the effects framework and the compiler: not implemented, and they say so */
 #define NOTIMPL(name, ...) static WINAPI HRESULT tt_##name(__VA_ARGS__) { TT_FIXME(#name " is not implemented\n"); return E_NOTIMPL; }
 NOTIMPL(D3D10CreateEffectFromMemory, void *, SIZE_T, UINT, void *, void *, void **)
@@ -154,9 +238,15 @@ TT_EXPORTS("d3d10", d3d10,
     TT_X(D3D10GetPixelShaderProfile), TT_X(D3D10GetGeometryShaderProfile), TT_X(D3D10CreateEffectFromMemory),
     TT_X(D3D10CreateEffectPoolFromMemory), TT_X(D3D10CompileEffectFromMemory), TT_X(D3D10CompileShader), TT_X(D3D10ReflectShader),
     TT_X(D3D10DisassembleShader), TT_X(D3D10CreateStateBlock), TT_X(D3D10PreprocessShader), TT_X(D3D10GetInputSignatureBlob),
-    TT_X(D3D10GetOutputSignatureBlob), TT_X(D3D10GetInputAndOutputSignatureBlob), TT_X(D3D10GetShaderDebugInfo))
+    TT_X(D3D10GetOutputSignatureBlob), TT_X(D3D10GetInputAndOutputSignatureBlob), TT_X(D3D10GetShaderDebugInfo),
+    TT_X(D3D10StateBlockMaskDifference), TT_X(D3D10StateBlockMaskDisableAll), TT_X(D3D10StateBlockMaskDisableCapture),
+    TT_X(D3D10StateBlockMaskEnableAll), TT_X(D3D10StateBlockMaskEnableCapture), TT_X(D3D10StateBlockMaskGetSetting),
+    TT_X(D3D10StateBlockMaskIntersect), TT_X(D3D10StateBlockMaskUnion))
 TT_EXPORTS("d3d10_1", d3d10_1,
     TT_X(D3D10CreateDevice1), TT_X(D3D10CreateDeviceAndSwapChain1), TT_X(D3D10CreateBlob), TT_X(D3D10GetVertexShaderProfile),
     TT_X(D3D10GetPixelShaderProfile), TT_X(D3D10GetGeometryShaderProfile), TT_X(D3D10CreateEffectFromMemory),
     TT_X(D3D10CreateEffectPoolFromMemory), TT_X(D3D10CompileEffectFromMemory), TT_X(D3D10CompileShader), TT_X(D3D10ReflectShader),
-    TT_X(D3D10DisassembleShader), TT_X(D3D10CreateStateBlock))
+    TT_X(D3D10DisassembleShader), TT_X(D3D10CreateStateBlock), TT_X(D3D10StateBlockMaskDifference),
+    TT_X(D3D10StateBlockMaskDisableAll), TT_X(D3D10StateBlockMaskDisableCapture), TT_X(D3D10StateBlockMaskEnableAll),
+    TT_X(D3D10StateBlockMaskEnableCapture), TT_X(D3D10StateBlockMaskGetSetting), TT_X(D3D10StateBlockMaskIntersect),
+    TT_X(D3D10StateBlockMaskUnion))
