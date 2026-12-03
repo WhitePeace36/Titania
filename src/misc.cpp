@@ -776,18 +776,6 @@ static WINAPI LONG tt_CLSIDFromString(LPCWSTR s, GUID *g)
     for (int i = 0; i < 8; i++) g->d4[i] = (BYTE)d4[i];
     return r == 11 ? S_OK : (LONG)0x800401F3;
 }
-static WINAPI LONG tt_PropVariantClear(PROPVARIANT *p)
-{
-    if (!p) return S_OK;
-    /* the values are CoTaskMemAlloc'd: the process heap, not malloc (free() on a heap block aborts) */
-    if (p->vt == VT_LPWSTR) tt_heap_free(p->pwszVal);
-    else if (p->vt == VT_BLOB || p->vt == (VT_VECTOR | VT_UI1)) tt_heap_free(p->blob.pBlobData);
-    else if (p->vt == VT_CLSID) tt_heap_free(p->puuid);
-    else if ((p->vt == VT_UNKNOWN || p->vt == VT_DISPATCH) && p->punkVal) ((tt::IUnknown *)p->punkVal)->Release();
-    else if (p->vt == VT_BSTR && p->pwszVal) ((void (WINAPI *)(WCHAR *))tt_builtin_lookup("oleaut32", "SysFreeString"))(p->pwszVal);
-    memset(p, 0, sizeof *p);
-    return S_OK;
-}
 
 static WINAPI LONG tt_CoInitializeSecurity(void *a, LONG b, void *c, void *d, DWORD e, DWORD f, void *g, DWORD h, void *i) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i; return S_OK; }
 static WINAPI LONG tt_CoSetProxyBlanket(void *a, DWORD b, DWORD c, void *d, DWORD e, DWORD f, void *g, DWORD h) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; return S_OK; }
@@ -962,7 +950,7 @@ static WINAPI LONG tt_CoGetObject(const WCHAR *name, void *bind_opts, const GUID
 TT_EXPORTS("ole32", ole32,
     TT_X(CoInitializeEx), TT_X(CoInitialize), TT_X(CoUninitialize), TT_X(OleInitialize), TT_X(OleUninitialize),
     TT_X(CoIncrementMTAUsage), TT_X(CoDecrementMTAUsage), TT_X(CoTaskMemAlloc), TT_X(CoTaskMemRealloc), TT_X(CoTaskMemFree), TT_X(CoCreateGuid),
-    TT_X(StringFromGUID2), TT_X(CLSIDFromString), { "IIDFromString", (void *)tt_CLSIDFromString }, TT_X(PropVariantClear),
+    TT_X(StringFromGUID2), TT_X(CLSIDFromString), { "IIDFromString", (void *)tt_CLSIDFromString },
     TT_X(CoInitializeSecurity), TT_X(CoSetProxyBlanket), TT_X(CoRegisterMessageFilter), TT_X(CoGetCallContext), TT_X(CoImpersonateClient),
     TT_X(CoRevertToSelf), TT_X(CoAddRefServerProcess), TT_X(CoReleaseServerProcess), TT_X(WriteClassStm), TT_X(ReadClassStm), TT_X(OleSaveToStream),
     TT_X(OleLockRunning), TT_X(CoGetObject))

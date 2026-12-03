@@ -1,0 +1,1242 @@
+/*
+ * ole32 property sets ([MS-OLEPS]): IPropertySetStorage on a compound file storage, IPropertyStorage,
+ * StgCreatePropSetStg, StgCreatePropStg / StgOpenPropStg, FmtIdToPropStgName / PropStgNameToFmtId,
+ * PropVariantClear / PropVariantCopy / FreePropVariantArray.
+ *
+ * A simple property set is a stream ("\5SummaryInformation", "\5" + the FMTID in base 32), a
+ * non-simple one a storage holding the stream "CONTENTS". FMTID_UserDefinedProperties is the second
+ * section of "\5DocumentSummaryInformation"; other sections of a stream are kept as they are.
+ * A property storage reads its section when opened and writes it on Commit, on the last Release, or
+ * after every change with PROPSETFLAG_UNBUFFERED. Strings: VT_LPSTR is in the program's ANSI code
+ * page and stored in the set's code page (1200: UTF-16; the default unless PROPSETFLAG_ANSI), as are
+ * BSTRs and dictionary names. Everything read is bounds-checked; sizes come from what the stream holds.
+ */
+#include "ole32_storage.h"
+#include <pthread.h>
+#include <string.h>
+#include <map>
+#include <string>
+#include <vector>
+
+using namespace tt_stg;
+using cfb::ustr;
+
+template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+
+namespace {
+
+TT_GUID(FMTID_SummaryInformation_, 0xF29F85E0, 0x4FF9, 0x1068, 0xAB, 0x91, 0x08, 0x00, 0x2B, 0x27, 0xB3, 0xD9);
+TT_GUID(FMTID_DocSummaryInformation_, 0xD5CDD502, 0x2E9C, 0x101B, 0x93, 0x97, 0x08, 0x00, 0x2B, 0x2C, 0xF9, 0xAE);
+TT_GUID(FMTID_UserDefinedProperties_, 0xD5CDD505, 0x2E9C, 0x101B, 0x93, 0x97, 0x08, 0x00, 0x2B, 0x2C, 0xF9, 0xAE);
+
+enum : DWORD { PROPSETFLAG_NONSIMPLE = 1, PROPSETFLAG_ANSI = 2, PROPSETFLAG_UNBUFFERED = 4, PROPSETFLAG_CASE_SENSITIVE = 8 };
+enum : DWORD { PID_DICTIONARY = 0, PID_CODEPAGE = 1, PID_FIRST_USABLE = 2, PID_LOCALE = 0x80000000, PID_MODIFY_TIME = 0x80000001,
+               PID_SECURITY = 0x80000002, PID_BEHAVIOR = 0x80000003, PID_ILLEGAL = 0xFFFFFFFF };
+enum : ULONG { PRSPEC_LPWSTR = 0, PRSPEC_PROPID = 1 };
+enum : USHORT { VT_FILETIME_ = 64, VT_CF_ = 71, VT_STREAM_ = 66, VT_STORAGE_ = 67, VT_VERSIONED_STREAM_ = 73 };
+constexpr UINT CP_UNICODE = 1200;
+constexpr size_t MAX_SET = 64u << 20;   /* a property set stream larger than this is refused (no huge allocations) */
+
+struct CLIPDATA_ { ULONG cbSize; LONG ulClipFmt; BYTE *pClipData; };
+struct PV {
+    USHORT vt, r1, r2, r3;
+    union {
+        char cVal; BYTE bVal; short iVal; USHORT uiVal; LONG lVal; ULONG ulVal; int64_t hVal; uint64_t uhVal;
+        float fltVal; double dblVal; char *pszVal; WCHAR *pwszVal; GUID *puuid; CLIPDATA_ *pclipdata; void *punk;
+        struct { ULONG n; void *p; } ca;
+        struct { ULONG cb; BYTE *p; } blob;
+    };
+};
+static_assert(sizeof(PV) == (TT_64 ? 24 : 16));
+struct PROPSPEC_ { ULONG ulKind; union { ULONG propid; WCHAR *lpwstr; }; };
+struct STATPROPSTG_ { WCHAR *lpwstrName; ULONG propid; USHORT vt; };
+struct STATPROPSETSTG_ { GUID fmtid, clsid; DWORD grfFlags; FILETIME_ mtime, ctime, atime; DWORD dwOSVersion; };
+
+void *co_alloc(size_t n) { return tt_heap_alloc(n ? n : 1, false); }
+void co_free(void *p) { if (p) tt_heap_free(p); }
+typedef WCHAR *(WINAPI *sas_t)(const WCHAR *, UINT);
+typedef void (WINAPI *sfs_t)(WCHAR *);
+WCHAR *bstr_alloc(const WCHAR *s, UINT n) { static const sas_t f = api<sas_t>("oleaut32", "SysAllocStringLen"); return f(s, n); }
+void bstr_free(WCHAR *s) { static const sfs_t f = api<sfs_t>("oleaut32", "SysFreeString"); if (s) f(s); }
+UINT bstr_len(const WCHAR *s) { return s ? ((const UINT *)s)[-1] / 2 : 0; }
+
+/* the in-memory size of one vector element */
+/* the fewest bytes an element of a vector takes in the stream */
+size_t min_wire(USHORT vt)
+{
+    switch (vt) {
+    case VT_I1: case VT_UI1: return 1;
+    case VT_I2: case VT_UI2: case VT_BOOL: return 2;
+    case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE: case VT_FILETIME_: return 8;
+    case VT_CLSID: return 16;
+    case VT_CF_: return 8;
+    default: return 4;   /* 4-byte values; strings and variants start with a 4-byte count or type */
+    }
+}
+size_t elem_size(USHORT vt)
+{
+    switch (vt) {
+    case VT_I1: case VT_UI1: return 1;
+    case VT_I2: case VT_UI2: case VT_BOOL: return 2;
+    case VT_I4: case VT_UI4: case VT_R4: case VT_ERROR: case VT_INT: case VT_UINT: return 4;
+    case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE: case VT_FILETIME_: return 8;
+    case VT_LPSTR: case VT_LPWSTR: case VT_BSTR: return sizeof(void *);
+    case VT_CLSID: return 16;
+    case VT_VARIANT: return sizeof(PV);
+    case VT_CF_: return sizeof(CLIPDATA_);
+    default: return 0;
+    }
+}
+bool scalar_ok(USHORT vt)
+{
+    switch (vt) {
+    case VT_EMPTY: case VT_NULL: case VT_I1: case VT_UI1: case VT_I2: case VT_UI2: case VT_BOOL: case VT_I4: case VT_UI4:
+    case VT_R4: case VT_ERROR: case VT_INT: case VT_UINT: case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE:
+    case VT_FILETIME_: case VT_LPSTR: case VT_LPWSTR: case VT_BSTR: case VT_CLSID: case VT_CF_: case VT_BLOB:
+        return true;
+    default: return false;
+    }
+}
+bool vt_ok(USHORT vt)
+{
+    if (vt & VT_VECTOR) { USHORT b = vt & ~VT_VECTOR; return b != VT_EMPTY && b != VT_NULL && b != VT_BLOB && (scalar_ok(b) || b == VT_VARIANT); }
+    return scalar_ok(vt);
+}
+
+HRESULT pv_clear(PV *p);
+/* frees what one element owns */
+void elem_clear(USHORT vt, void *e)
+{
+    switch (vt) {
+    case VT_LPSTR: case VT_LPWSTR: co_free(*(void **)e); break;
+    case VT_BSTR: bstr_free(*(WCHAR **)e); break;
+    case VT_CF_: co_free(((CLIPDATA_ *)e)->pClipData); break;
+    case VT_VARIANT: pv_clear((PV *)e); break;
+    default: break;
+    }
+}
+HRESULT elem_copy(USHORT vt, void *d, const void *s);
+
+HRESULT pv_clear(PV *p)
+{
+    if (!p) return S_OK;
+    USHORT vt = p->vt;
+    if (vt & VT_VECTOR) {
+        USHORT b = vt & ~VT_VECTOR;
+        size_t es = elem_size(b);
+        if (!es && b != VT_UI1) return (HRESULT)0x80020008;   /* DISP_E_BADVARTYPE */
+        if (p->ca.p) { for (ULONG i = 0; i < p->ca.n; i++) elem_clear(b, (uint8_t *)p->ca.p + i * es); co_free(p->ca.p); }
+    } else switch (vt) {
+    case VT_LPSTR: case VT_LPWSTR: co_free(p->pszVal); break;
+    case VT_BSTR: bstr_free(p->pwszVal); break;
+    case VT_CLSID: co_free(p->puuid); break;
+    case VT_BLOB: case 70 /* VT_BLOB_OBJECT */: co_free(p->blob.p); break;
+    case VT_CF_: if (p->pclipdata) { co_free(p->pclipdata->pClipData); co_free(p->pclipdata); } break;
+    case VT_UNKNOWN: case VT_DISPATCH: case VT_STREAM_: case VT_STORAGE_: case 68 /* STREAMED_OBJECT */: case 69 /* STORED_OBJECT */:
+        if (p->punk) ((tt::IUnknown *)p->punk)->Release();
+        break;
+    case VT_EMPTY: case VT_NULL: case VT_I1: case VT_UI1: case VT_I2: case VT_UI2: case VT_BOOL: case VT_I4: case VT_UI4:
+    case VT_R4: case VT_ERROR: case VT_INT: case VT_UINT: case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE:
+    case VT_FILETIME_: case VT_DECIMAL: case VT_HRESULT:
+        break;
+    default:
+        if (vt & (VT_ARRAY | VT_BYREF)) break;   /* SAFEARRAYs and references: not ours to free here */
+        return (HRESULT)0x80020008;
+    }
+    memset(p, 0, sizeof *p);
+    return S_OK;
+}
+
+HRESULT pv_copy(PV *d, const PV *s);
+HRESULT elem_copy(USHORT vt, void *d, const void *s)
+{
+    switch (vt) {
+    case VT_LPSTR: {
+        const char *x = *(char *const *)s;
+        char *r = nullptr;
+        if (x) { size_t n = strlen(x) + 1; r = (char *)co_alloc(n); if (!r) return E_OUTOFMEMORY; memcpy(r, x, n); }
+        *(char **)d = r;
+        return S_OK;
+    }
+    case VT_LPWSTR: {
+        const WCHAR *x = *(WCHAR *const *)s;
+        WCHAR *r = nullptr;
+        if (x) { size_t n = (tt_wcslen(x) + 1) * 2; r = (WCHAR *)co_alloc(n); if (!r) return E_OUTOFMEMORY; memcpy(r, x, n); }
+        *(WCHAR **)d = r;
+        return S_OK;
+    }
+    case VT_BSTR: {
+        const WCHAR *x = *(WCHAR *const *)s;
+        *(WCHAR **)d = x ? bstr_alloc(x, bstr_len(x)) : nullptr;
+        return x && !*(WCHAR **)d ? E_OUTOFMEMORY : S_OK;
+    }
+    case VT_CF_: {
+        const CLIPDATA_ *c = (const CLIPDATA_ *)s;
+        CLIPDATA_ *o = (CLIPDATA_ *)d;
+        *o = *c;
+        o->pClipData = nullptr;
+        if (c->pClipData && c->cbSize > 4) {
+            if (!(o->pClipData = (BYTE *)co_alloc(c->cbSize - 4))) return E_OUTOFMEMORY;
+            memcpy(o->pClipData, c->pClipData, c->cbSize - 4);
+        }
+        return S_OK;
+    }
+    case VT_VARIANT: return pv_copy((PV *)d, (const PV *)s);
+    default: memcpy(d, s, elem_size(vt)); return S_OK;
+    }
+}
+HRESULT pv_copy(PV *d, const PV *s)
+{
+    PV t = *s;
+    USHORT vt = s->vt;
+    HRESULT hr = S_OK;
+    if (vt & VT_VECTOR) {
+        USHORT b = vt & ~VT_VECTOR;
+        size_t es = elem_size(b);
+        if (!es) return (HRESULT)0x80020008;
+        t.ca.p = nullptr;
+        if (s->ca.n && s->ca.p) {
+            if ((uint64_t)s->ca.n * es > (uint64_t)PTRDIFF_MAX / 2 || !(t.ca.p = co_alloc((size_t)s->ca.n * es))) return E_OUTOFMEMORY;
+            memset(t.ca.p, 0, (size_t)s->ca.n * es);
+            for (ULONG i = 0; i < s->ca.n && hr >= 0; i++) hr = elem_copy(b, (uint8_t *)t.ca.p + i * es, (const uint8_t *)s->ca.p + i * es);
+            if (hr < 0) { t.ca.n = s->ca.n; pv_clear(&t); return hr; }
+        }
+        *d = t;
+        return S_OK;
+    }
+    switch (vt) {
+    case VT_LPSTR: case VT_LPWSTR: case VT_BSTR: if ((hr = elem_copy(vt, &t.pszVal, &s->pszVal)) < 0) return hr; break;
+    case VT_CLSID: if (s->puuid) { if (!(t.puuid = (GUID *)co_alloc(16))) return E_OUTOFMEMORY; *t.puuid = *s->puuid; } break;
+    case VT_BLOB: case 70:
+        t.blob.p = nullptr;
+        if (s->blob.cb && s->blob.p) { if (!(t.blob.p = (BYTE *)co_alloc(s->blob.cb))) return E_OUTOFMEMORY; memcpy(t.blob.p, s->blob.p, s->blob.cb); }
+        break;
+    case VT_CF_:
+        if (s->pclipdata) {
+            if (!(t.pclipdata = (CLIPDATA_ *)co_alloc(sizeof(CLIPDATA_)))) return E_OUTOFMEMORY;
+            if ((hr = elem_copy(VT_CF_, t.pclipdata, s->pclipdata)) < 0) { co_free(t.pclipdata); return hr; }
+        }
+        break;
+    case VT_UNKNOWN: case VT_DISPATCH: case VT_STREAM_: case VT_STORAGE_: case 68: case 69:
+        if (s->punk) ((tt::IUnknown *)s->punk)->AddRef();
+        break;
+    case VT_EMPTY: case VT_NULL: case VT_I1: case VT_UI1: case VT_I2: case VT_UI2: case VT_BOOL: case VT_I4: case VT_UI4:
+    case VT_R4: case VT_ERROR: case VT_INT: case VT_UINT: case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE:
+    case VT_FILETIME_: case VT_DECIMAL: case VT_HRESULT:
+        break;
+    default: return (HRESULT)0x80020008;
+    }
+    *d = t;
+    return S_OK;
+}
+
+/* ------------------------------------------------------------------ code pages */
+
+typedef int (WINAPI *mbwc_t)(UINT, DWORD, const char *, int, WCHAR *, int);
+typedef int (WINAPI *wcmb_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
+UINT acp() { static const UINT cp = api<UINT (WINAPI *)()>("kernel32", "GetACP")(); return cp; }
+ustr mb_to_u(const char *s, size_t n, UINT cp)
+{
+    static const mbwc_t f = api<mbwc_t>("kernel32", "MultiByteToWideChar");
+    if (!n) return ustr();
+    int k = f(cp, 0, s, (int)n, nullptr, 0);
+    if (k <= 0) { ustr r; for (size_t i = 0; i < n; i++) r += (char16_t)(uint8_t)s[i]; return r; }
+    ustr r((size_t)k, 0);
+    f(cp, 0, s, (int)n, (WCHAR *)r.data(), k);
+    return r;
+}
+std::string u_to_mb(const ustr &s, UINT cp)
+{
+    static const wcmb_t f = api<wcmb_t>("kernel32", "WideCharToMultiByte");
+    if (s.empty()) return std::string();
+    int k = f(cp, 0, (const WCHAR *)s.data(), (int)s.size(), nullptr, 0, nullptr, nullptr);
+    if (k <= 0) return std::string();
+    std::string r((size_t)k, 0);
+    f(cp, 0, (const WCHAR *)s.data(), (int)s.size(), r.data(), k, nullptr, nullptr);
+    return r;
+}
+ustr wz(const WCHAR *s) { ustr r; if (s) while (*s) r += (char16_t)*s++; return r; }
+WCHAR *co_wstr(const ustr &s)
+{
+    WCHAR *r = (WCHAR *)co_alloc((s.size() + 1) * 2);
+    if (!r) return nullptr;
+    memcpy(r, s.data(), s.size() * 2);
+    r[s.size()] = 0;
+    return r;
+}
+char *co_str(const std::string &s)
+{
+    char *r = (char *)co_alloc(s.size() + 1);
+    if (!r) return nullptr;
+    memcpy(r, s.data(), s.size());
+    r[s.size()] = 0;
+    return r;
+}
+
+/* ------------------------------------------------------------------ serialisation */
+
+struct Out {
+    std::vector<uint8_t> b;
+    void u16(uint16_t v) { b.push_back((uint8_t)v); b.push_back((uint8_t)(v >> 8)); }
+    void u32(uint32_t v) { for (int i = 0; i < 4; i++) b.push_back((uint8_t)(v >> (8 * i))); }
+    void u64(uint64_t v) { u32((uint32_t)v); u32((uint32_t)(v >> 32)); }
+    void raw(const void *p, size_t n) { b.insert(b.end(), (const uint8_t *)p, (const uint8_t *)p + n); }
+    void pad() { while (b.size() & 3) b.push_back(0); }
+    void put32(size_t at, uint32_t v) { for (int i = 0; i < 4; i++) b[at + i] = (uint8_t)(v >> (8 * i)); }
+};
+struct In {
+    const uint8_t *p; size_t n, at = 0; bool bad = false;
+    In(const uint8_t *d, size_t len) : p(d), n(len) {}
+    bool have(size_t k) { if (bad || k > n - at) { bad = true; return false; } return true; }
+    uint16_t u16() { if (!have(2)) return 0; uint16_t v = (uint16_t)(p[at] | p[at + 1] << 8); at += 2; return v; }
+    uint32_t u32() { if (!have(4)) return 0; uint32_t v = p[at] | p[at + 1] << 8 | p[at + 2] << 16 | (uint32_t)p[at + 3] << 24; at += 4; return v; }
+    uint64_t u64() { uint64_t lo = u32(); return lo | (uint64_t)u32() << 32; }
+    const uint8_t *take(size_t k) { if (!have(k)) return nullptr; const uint8_t *r = p + at; at += k; return r; }
+    void pad() { size_t k = (4 - (at & 3)) & 3; if (k <= n - at) at += k; else at = n; }
+};
+
+/* a CodePageString in the set's code page from the program's ANSI string */
+void put_cpstr(Out &o, const char *s, UINT cp)
+{
+    std::string a = s ? s : "";
+    if (cp == CP_UNICODE) {
+        ustr u = mb_to_u(a.data(), a.size(), acp());
+        o.u32((uint32_t)(u.size() + 1) * 2);
+        for (char16_t c : u) o.u16(c);
+        o.u16(0);
+    } else {
+        std::string x = cp == acp() ? a : u_to_mb(mb_to_u(a.data(), a.size(), acp()), cp);
+        o.u32((uint32_t)x.size() + 1);
+        o.raw(x.data(), x.size());
+        o.b.push_back(0);
+    }
+    o.pad();
+}
+void put_wstr(Out &o, const WCHAR *s, size_t len)
+{
+    o.u32((uint32_t)len + 1);
+    for (size_t i = 0; i < len; i++) o.u16(s[i]);
+    o.u16(0);
+    o.pad();
+}
+void put_bstr(Out &o, const WCHAR *s, UINT cp)
+{
+    ustr u(s ? (const char16_t *)s : u"", bstr_len(s));
+    if (cp == CP_UNICODE) { o.u32((uint32_t)(u.size() + 1) * 2); for (char16_t c : u) o.u16(c); o.u16(0); }
+    else { std::string x = u_to_mb(u, cp); o.u32((uint32_t)x.size() + 1); o.raw(x.data(), x.size()); o.b.push_back(0); }
+    o.pad();
+}
+
+void put_elem(Out &o, USHORT vt, const void *e, UINT cp, bool packed);
+void put_value(Out &o, const PV &v, UINT cp)
+{
+    o.u16(v.vt); o.u16(0);
+    if (v.vt & VT_VECTOR) {
+        USHORT b = v.vt & ~VT_VECTOR;
+        size_t es = elem_size(b);
+        o.u32(v.ca.n);
+        for (ULONG i = 0; i < v.ca.n; i++) put_elem(o, b, (const uint8_t *)v.ca.p + i * es, cp, true);
+        o.pad();
+        return;
+    }
+    switch (v.vt) {
+    case VT_EMPTY: case VT_NULL: break;
+    case VT_BLOB: o.u32(v.blob.cb); if (v.blob.cb) o.raw(v.blob.p, v.blob.cb); o.pad(); break;
+    case VT_CLSID: { GUID z = {}; o.raw(v.puuid ? v.puuid : &z, 16); break; }
+    case VT_CF_: { CLIPDATA_ z = {}; put_elem(o, VT_CF_, v.pclipdata ? v.pclipdata : &z, cp, false); break; }
+    default: put_elem(o, v.vt, &v.cVal, cp, false); o.pad(); break;
+    }
+}
+void put_elem(Out &o, USHORT vt, const void *e, UINT cp, bool packed)
+{
+    (void)packed;
+    switch (vt) {
+    case VT_I1: case VT_UI1: o.b.push_back(*(const uint8_t *)e); break;
+    case VT_I2: case VT_UI2: case VT_BOOL: o.u16(*(const uint16_t *)e); break;
+    case VT_I4: case VT_UI4: case VT_R4: case VT_ERROR: case VT_INT: case VT_UINT: o.u32(*(const uint32_t *)e); break;
+    case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE: case VT_FILETIME_: { uint64_t v; memcpy(&v, e, 8); o.u64(v); break; }
+    case VT_LPSTR: put_cpstr(o, *(char *const *)e, cp); break;
+    case VT_LPWSTR: { const WCHAR *s = *(WCHAR *const *)e; put_wstr(o, s ? s : (const WCHAR *)u"", s ? tt_wcslen(s) : 0); break; }
+    case VT_BSTR: put_bstr(o, *(WCHAR *const *)e, cp); break;
+    case VT_CLSID: o.raw(e, 16); break;
+    case VT_CF_: {
+        const CLIPDATA_ *c = (const CLIPDATA_ *)e;
+        ULONG n = c->cbSize >= 4 && c->pClipData ? c->cbSize - 4 : 0;
+        o.u32(n + 4); o.u32((uint32_t)c->ulClipFmt);
+        if (n) o.raw(c->pClipData, n);
+        o.pad();
+        break;
+    }
+    case VT_VARIANT: put_value(o, *(const PV *)e, cp); break;
+    }
+}
+
+/* the inverse: false on anything malformed */
+bool get_cpstr(In &r, UINT cp, char **out, WCHAR **bout, bool bstr)
+{
+    uint32_t n = r.u32();
+    const uint8_t *s = r.take(n);
+    if (!s) return false;
+    ustr u;
+    if (cp == CP_UNICODE) { for (uint32_t i = 0; i + 1 < n; i += 2) u += (char16_t)(s[i] | s[i + 1] << 8); }
+    else u = mb_to_u((const char *)s, n, cp);
+    while (!u.empty() && !u.back()) u.pop_back();
+    r.pad();
+    if (bstr) { *bout = bstr_alloc((const WCHAR *)u.data(), (UINT)u.size()); return *bout != nullptr; }
+    *out = co_str(u_to_mb(u, acp()));
+    return *out != nullptr;
+}
+bool get_value(In &r, PV &v, UINT cp, int depth);
+bool get_elem(In &r, USHORT vt, void *e, UINT cp, int depth)
+{
+    switch (vt) {
+    case VT_I1: case VT_UI1: { const uint8_t *p = r.take(1); if (!p) return false; *(uint8_t *)e = *p; return true; }
+    case VT_I2: case VT_UI2: case VT_BOOL: *(uint16_t *)e = r.u16(); return !r.bad;
+    case VT_I4: case VT_UI4: case VT_R4: case VT_ERROR: case VT_INT: case VT_UINT: *(uint32_t *)e = r.u32(); return !r.bad;
+    case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE: case VT_FILETIME_: { uint64_t x = r.u64(); memcpy(e, &x, 8); return !r.bad; }
+    case VT_LPSTR: return get_cpstr(r, cp, (char **)e, nullptr, false);
+    case VT_BSTR: return get_cpstr(r, cp, nullptr, (WCHAR **)e, true);
+    case VT_LPWSTR: {
+        uint32_t n = r.u32();
+        if (r.bad || n > (r.n - r.at) / 2) { r.bad = true; return false; }
+        const uint8_t *s = r.take((size_t)n * 2);
+        ustr u;
+        for (uint32_t i = 0; i < n; i++) u += (char16_t)(s[i * 2] | s[i * 2 + 1] << 8);
+        while (!u.empty() && !u.back()) u.pop_back();
+        r.pad();
+        return (*(WCHAR **)e = co_wstr(u)) != nullptr;
+    }
+    case VT_CLSID: { const uint8_t *p = r.take(16); if (!p) return false; memcpy(e, p, 16); return true; }
+    case VT_CF_: {
+        CLIPDATA_ *c = (CLIPDATA_ *)e;
+        uint32_t n = r.u32();
+        if (r.bad || n < 4) { r.bad = true; return false; }
+        c->cbSize = n;
+        c->ulClipFmt = (LONG)r.u32();
+        const uint8_t *d = r.take(n - 4);
+        if (!d) return false;
+        c->pClipData = nullptr;
+        if (n > 4) { if (!(c->pClipData = (BYTE *)co_alloc(n - 4))) return false; memcpy(c->pClipData, d, n - 4); }
+        r.pad();
+        return true;
+    }
+    case VT_VARIANT: return get_value(r, *(PV *)e, cp, depth + 1);
+    default: return false;
+    }
+}
+bool get_value(In &r, PV &v, UINT cp, int depth)
+{
+    memset(&v, 0, sizeof v);
+    USHORT vt = r.u16();
+    r.u16();
+    if (r.bad || depth > 2 || !vt_ok(vt)) return false;
+    if (vt & VT_VECTOR) {
+        USHORT b = vt & ~VT_VECTOR;
+        if (b == VT_VARIANT && depth) return false;   /* a variant vector inside one */
+        size_t es = elem_size(b);
+        uint32_t n = r.u32();
+        /* every element takes at least its smallest encoding in the stream: that bounds the allocation */
+        if (r.bad || !es || n > (r.n - r.at) / min_wire(b)) return false;
+        v.vt = vt;
+        if (n) {
+            if (!(v.ca.p = co_alloc((size_t)n * es))) return false;
+            memset(v.ca.p, 0, (size_t)n * es);
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            if (!get_elem(r, b, (uint8_t *)v.ca.p + i * es, cp, depth)) { v.ca.n = i; pv_clear(&v); return false; }
+            v.ca.n = i + 1;
+        }
+        r.pad();
+        return true;
+    }
+    v.vt = vt;
+    switch (vt) {
+    case VT_EMPTY: case VT_NULL: return true;
+    case VT_BLOB: {
+        uint32_t n = r.u32();
+        const uint8_t *d = r.take(n);
+        if (!d) { v.vt = 0; return false; }
+        v.blob.cb = n;
+        if (n && !(v.blob.p = (BYTE *)co_alloc(n))) { v.vt = 0; return false; }
+        if (n) memcpy(v.blob.p, d, n);
+        r.pad();
+        return true;
+    }
+    case VT_CLSID:
+        if (!(v.puuid = (GUID *)co_alloc(16)) || !get_elem(r, VT_CLSID, v.puuid, cp, depth)) { co_free(v.puuid); v.vt = 0; return false; }
+        return true;
+    case VT_CF_:
+        if (!(v.pclipdata = (CLIPDATA_ *)co_alloc(sizeof(CLIPDATA_))) || !get_elem(r, VT_CF_, v.pclipdata, cp, depth)) { co_free(v.pclipdata); v.vt = 0; return false; }
+        return true;
+    default:
+        if (!get_elem(r, vt, &v.cVal, cp, depth)) { v.vt = 0; return false; }
+        r.pad();
+        return true;
+    }
+}
+
+/* ------------------------------------------------------------------ names */
+
+const char B32[] = "abcdefghijklmnopqrstuvwxyz012345";
+static const char16_t SUMMARY_NAME[] = u"\5SummaryInformation", DOCSUM_NAME[] = u"\5DocumentSummaryInformation";
+ustr fmtid_name(const GUID &g)
+{
+    if (g == FMTID_SummaryInformation_) return SUMMARY_NAME;
+    if (g == FMTID_DocSummaryInformation_ || g == FMTID_UserDefinedProperties_) return DOCSUM_NAME;
+    ustr r = u"\5";
+    const uint8_t *b = (const uint8_t *)&g;
+    for (int bit = 0; bit < 128; bit += 5) {
+        unsigned v = 0;
+        for (int k = 0; k < 5 && bit + k < 128; k++) v |= ((b[(bit + k) / 8] >> ((bit + k) % 8)) & 1u) << k;
+        char16_t c = (char16_t)B32[v];
+        if (!(bit % 8) && c >= u'a' && c <= u'z') c -= 32;   /* a character that starts a byte is upper case (as Windows writes) */
+        r += c;
+    }
+    return r;
+}
+HRESULT name_fmtid(const ustr &n, GUID *g)
+{
+    if (!cfb::name_cmp(n, SUMMARY_NAME)) { *g = FMTID_SummaryInformation_; return S_OK; }
+    if (!cfb::name_cmp(n, DOCSUM_NAME)) { *g = FMTID_DocSummaryInformation_; return S_OK; }
+    if (n.size() != 27 || n[0] != 5) return cfb::STG_E_INVALIDNAME;
+    uint8_t b[17] = {};
+    for (int i = 0; i < 26; i++) {
+        char16_t c = n[1 + i];
+        if (c >= u'A' && c <= u'Z') c += 32;
+        const char *p = c < 0x80 ? strchr(B32, (char)c) : nullptr;
+        if (!p || !c) return cfb::STG_E_INVALIDNAME;
+        unsigned v = (unsigned)(p - B32);
+        for (int k = 0; k < 5; k++) { int bit = i * 5 + k; if (bit < 136 && (v >> k & 1)) b[bit / 8] |= (uint8_t)(1u << (bit % 8)); }
+    }
+    memcpy(g, b, 16);
+    return S_OK;
+}
+
+/* ------------------------------------------------------------------ a property set stream */
+
+struct Section { GUID fmtid; std::vector<uint8_t> raw; };
+
+/* parse the stream header and the sections */
+HRESULT parse_stream(const std::vector<uint8_t> &d, std::vector<Section> &secs, GUID *clsid, DWORD *osver)
+{
+    In r(d.data(), d.size());
+    if (r.u16() != 0xFFFE) return cfb::STG_E_INVALIDHEADER;
+    uint16_t ver = r.u16();
+    *osver = r.u32();
+    const uint8_t *c = r.take(16);
+    uint32_t n = r.u32();
+    if (r.bad || ver > 1 || !n || n > 16) return cfb::STG_E_INVALIDHEADER;
+    memcpy(clsid, c, 16);
+    std::vector<std::pair<GUID, uint32_t>> list;
+    for (uint32_t i = 0; i < n; i++) {
+        GUID g; const uint8_t *p = r.take(16); uint32_t off = r.u32();
+        if (r.bad) return cfb::STG_E_INVALIDHEADER;
+        memcpy(&g, p, 16);
+        list.push_back({ g, off });
+    }
+    for (auto &l : list) {
+        if (l.second > d.size() || d.size() - l.second < 8) return cfb::STG_E_INVALIDHEADER;
+        uint32_t size = d[l.second] | d[l.second + 1] << 8 | d[l.second + 2] << 16 | (uint32_t)d[l.second + 3] << 24;
+        if (size < 8 || size > d.size() - l.second) return cfb::STG_E_INVALIDHEADER;
+        Section s; s.fmtid = l.first;
+        s.raw.assign(d.begin() + l.second, d.begin() + l.second + size);
+        secs.push_back(std::move(s));
+    }
+    return S_OK;
+}
+
+/* ------------------------------------------------------------------ IPropertyStorage */
+
+struct IEnumSTATPROPSTG_ : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG n, STATPROPSTG_ *out, ULONG *fetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG n) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IEnumSTATPROPSTG_ **out) = 0;
+};
+struct IPropertyStorage_ : tt::IUnknown {
+    virtual HRESULT WINAPI ReadMultiple(ULONG n, const PROPSPEC_ *spec, PV *out) = 0;
+    virtual HRESULT WINAPI WriteMultiple(ULONG n, const PROPSPEC_ *spec, const PV *in, ULONG first) = 0;
+    virtual HRESULT WINAPI DeleteMultiple(ULONG n, const PROPSPEC_ *spec) = 0;
+    virtual HRESULT WINAPI ReadPropertyNames(ULONG n, const ULONG *ids, WCHAR **names) = 0;
+    virtual HRESULT WINAPI WritePropertyNames(ULONG n, const ULONG *ids, WCHAR *const *names) = 0;
+    virtual HRESULT WINAPI DeletePropertyNames(ULONG n, const ULONG *ids) = 0;
+    virtual HRESULT WINAPI Commit(DWORD flags) = 0;
+    virtual HRESULT WINAPI Revert() = 0;
+    virtual HRESULT WINAPI Enum(IEnumSTATPROPSTG_ **out) = 0;
+    virtual HRESULT WINAPI SetTimes(const FILETIME_ *c, const FILETIME_ *a, const FILETIME_ *m) = 0;
+    virtual HRESULT WINAPI SetClass(const GUID &clsid) = 0;
+    virtual HRESULT WINAPI Stat(STATPROPSETSTG_ *st) = 0;
+};
+struct IEnumSTATPROPSETSTG_ : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG n, STATPROPSETSTG_ *out, ULONG *fetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG n) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IEnumSTATPROPSETSTG_ **out) = 0;
+};
+struct IPropertySetStorage_ : tt::IUnknown {
+    virtual HRESULT WINAPI Create(const GUID &fmtid, const GUID *clsid, DWORD flags, DWORD mode, IPropertyStorage_ **out) = 0;
+    virtual HRESULT WINAPI Open(const GUID &fmtid, DWORD mode, IPropertyStorage_ **out) = 0;
+    virtual HRESULT WINAPI Delete(const GUID &fmtid) = 0;
+    virtual HRESULT WINAPI Enum(IEnumSTATPROPSETSTG_ **out) = 0;
+};
+
+class PropEnum final : public tt::Com<PropEnum, IEnumSTATPROPSTG_> {
+public:
+    struct Item { ustr name; bool named; ULONG id; USHORT vt; };
+    std::shared_ptr<std::vector<Item>> items;
+    size_t at = 0;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumSTATPROPSTG }); }
+    HRESULT WINAPI Next(ULONG n, STATPROPSTG_ *out, ULONG *fetched) override
+    {
+        if (fetched) *fetched = 0;
+        if (!out || (n != 1 && !fetched)) return E_INVALIDARG;
+        ULONG k = 0;
+        for (; k < n && at < items->size(); k++, at++) {
+            const Item &it = (*items)[at];
+            out[k].lpwstrName = it.named ? co_wstr(it.name) : nullptr;
+            out[k].propid = it.id; out[k].vt = it.vt;
+        }
+        if (fetched) *fetched = k;
+        return k == n ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG n) override { size_t left = items->size() - at; if (n > left) { at = items->size(); return S_FALSE; } at += n; return S_OK; }
+    HRESULT WINAPI Reset() override { at = 0; return S_OK; }
+    HRESULT WINAPI Clone(IEnumSTATPROPSTG_ **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        PropEnum *e = new PropEnum(); e->items = items; e->at = at; *out = e; return S_OK;
+    }
+};
+
+class PropStg final : public tt::Com<PropStg, IPropertyStorage_> {
+public:
+    IStream *stm;
+    IStorage *holder = nullptr;      /* a non-simple set: its storage */
+    GUID fmtid, clsid = {};
+    DWORD flags, mode, osver = 0x00020A00;
+    UINT cp = CP_UNICODE;
+    bool have_locale = false, dirty = false, found = false;   /* found: load() saw our section */
+    ULONG locale = 0;
+    std::map<ULONG, PV> props;
+    std::map<ULONG, ustr> names;
+    std::vector<Section> others;     /* the stream's other sections, kept */
+    size_t index = 0;                /* where ours goes among them */
+    pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+
+    PropStg(IStream *s, IStorage *h, const GUID &f, DWORD fl, DWORD m) : stm(s), holder(h), fmtid(f), flags(fl), mode(m)
+    {
+        stm->AddRef();
+        if (holder) holder->AddRef();
+    }
+    ~PropStg()
+    {
+        if (dirty && writable()) save();
+        clear();
+        stm->Release();
+        if (holder) holder->Release();
+    }
+    bool writable() const { return (mode & 3) != STGM_READ; }
+    void clear() { for (auto &p : props) pv_clear(&p.second); props.clear(); names.clear(); others.clear(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IPropertyStorage }); }
+
+    HRESULT load()
+    {
+        clear();
+        std::vector<uint8_t> d;
+        STATSTG st = {};
+        HRESULT hr = stm->Stat(&st, STATFLAG_NONAME);
+        if (hr < 0) return hr;
+        if (st.cbSize > MAX_SET) return cfb::STG_E_INSUFFICIENTMEMORY;
+        d.resize((size_t)st.cbSize);
+        ULONG got = 0;
+        if ((hr = stm->Seek(0, 0, nullptr)) < 0 || (d.size() && (hr = stm->Read(d.data(), (ULONG)d.size(), &got)) < 0)) return hr;
+        d.resize(got);
+        std::vector<Section> secs;
+        if ((hr = parse_stream(d, secs, &clsid, &osver)) < 0) return hr;
+        size_t mine = secs.size();
+        for (size_t i = 0; i < secs.size(); i++) if (secs[i].fmtid == fmtid) { mine = i; break; }
+        if (mine == secs.size()) {
+            /* the user-defined properties are the second section of the document summary stream */
+            if (fmtid != FMTID_UserDefinedProperties_) return cfb::STG_E_FILENOTFOUND;
+            found = false;
+            others = std::move(secs);
+            index = others.size();
+            return S_OK;
+        }
+        hr = parse_section(secs[mine].raw);
+        found = true;
+        secs.erase(secs.begin() + (ptrdiff_t)mine);
+        others = std::move(secs);
+        index = mine;
+        return hr;
+    }
+    HRESULT parse_section(const std::vector<uint8_t> &s)
+    {
+        In r(s.data(), s.size());
+        r.u32();
+        uint32_t n = r.u32();
+        if (n > (s.size() - 8) / 8) return cfb::STG_E_INVALIDHEADER;
+        std::vector<std::pair<uint32_t, uint32_t>> ids;
+        for (uint32_t i = 0; i < n; i++) { uint32_t id = r.u32(), off = r.u32(); ids.push_back({ id, off }); }
+        if (r.bad) return cfb::STG_E_INVALIDHEADER;
+        cp = CP_UNICODE;
+        bool have_cp = false;
+        for (auto &x : ids) if (x.first == PID_CODEPAGE && x.second <= s.size() && s.size() - x.second >= 8) {   /* no uint32 wrap */
+            In v(s.data() + x.second, s.size() - x.second);
+            if (v.u16() == VT_I2) { v.u16(); cp = v.u16(); have_cp = true; }
+        }
+        (void)have_cp;
+        for (auto &x : ids) {
+            if (x.second >= s.size()) return cfb::STG_E_INVALIDHEADER;
+            In v(s.data() + x.second, s.size() - x.second);
+            if (x.first == PID_CODEPAGE) continue;
+            if (x.first == PID_DICTIONARY) { if (!parse_dict(v)) return cfb::STG_E_INVALIDHEADER; continue; }
+            if (x.first == PID_LOCALE) { if (v.u16() == VT_UI4) { v.u16(); locale = v.u32(); have_locale = true; } continue; }
+            if (x.first == PID_BEHAVIOR) { if (v.u16() == VT_UI4) { v.u16(); if (v.u32() & 1) flags |= PROPSETFLAG_CASE_SENSITIVE; } continue; }
+            PV val;
+            if (!get_value(v, val, cp, 0)) return cfb::STG_E_INVALIDHEADER;
+            auto it = props.find(x.first);
+            if (it != props.end()) pv_clear(&it->second);
+            props[x.first] = val;
+        }
+        return S_OK;
+    }
+    bool parse_dict(In &r)
+    {
+        uint32_t n = r.u32();
+        if (r.bad || n > (r.n - r.at) / 8) return false;
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t id = r.u32(), len = r.u32();
+            if (r.bad) return false;
+            ustr nm;
+            if (cp == CP_UNICODE) {
+                if (len > (r.n - r.at) / 2) return false;
+                const uint8_t *s = r.take((size_t)len * 2);
+                for (uint32_t k = 0; k < len; k++) nm += (char16_t)(s[k * 2] | s[k * 2 + 1] << 8);
+                r.pad();
+            } else {
+                const uint8_t *s = r.take(len);
+                if (!s) return false;
+                nm = mb_to_u((const char *)s, len, cp);
+            }
+            while (!nm.empty() && !nm.back()) nm.pop_back();
+            names[id] = nm;
+        }
+        return true;
+    }
+    std::vector<uint8_t> build_section()
+    {
+        Out o;
+        std::vector<std::pair<ULONG, std::vector<uint8_t>>> vals;
+        if (!names.empty()) {
+            Out d;
+            d.u32((uint32_t)names.size());
+            for (auto &n : names) {
+                d.u32(n.first);
+                if (cp == CP_UNICODE) { d.u32((uint32_t)n.second.size() + 1); for (char16_t c : n.second) d.u16(c); d.u16(0); d.pad(); }
+                else { std::string a = u_to_mb(n.second, cp); d.u32((uint32_t)a.size() + 1); d.raw(a.data(), a.size()); d.b.push_back(0); }
+            }
+            d.pad();
+            vals.push_back({ PID_DICTIONARY, d.b });
+        }
+        { Out c; c.u16(VT_I2); c.u16(0); c.u16((uint16_t)cp); c.u16(0); vals.push_back({ PID_CODEPAGE, c.b }); }
+        for (auto &p : props) { Out v; put_value(v, p.second, cp); vals.push_back({ p.first, v.b }); }
+        if (have_locale) { Out c; c.u16(VT_UI4); c.u16(0); c.u32(locale); vals.push_back({ PID_LOCALE, c.b }); }
+        if (flags & PROPSETFLAG_CASE_SENSITIVE) { Out c; c.u16(VT_UI4); c.u16(0); c.u32(1); vals.push_back({ PID_BEHAVIOR, c.b }); }
+        o.u32(0); o.u32((uint32_t)vals.size());
+        size_t off = 8 + vals.size() * 8;
+        for (auto &v : vals) { o.u32(v.first); o.u32((uint32_t)off); off += v.second.size(); }
+        for (auto &v : vals) o.raw(v.second.data(), v.second.size());
+        o.put32(0, (uint32_t)o.b.size());
+        return o.b;
+    }
+    HRESULT save()
+    {
+        std::vector<Section> secs = others;
+        Section me; me.fmtid = fmtid; me.raw = build_section();
+        if (fmtid == FMTID_UserDefinedProperties_ && secs.empty()) {
+            /* the document summary section comes first, even empty */
+            Section ds; ds.fmtid = FMTID_DocSummaryInformation_;
+            Out e; e.u32(16); e.u32(1); e.u32(PID_CODEPAGE); e.u32(16);
+            e.u16(VT_I2); e.u16(0); e.u16((uint16_t)cp); e.u16(0);
+            e.put32(0, (uint32_t)e.b.size());
+            ds.raw = e.b;
+            secs.push_back(ds);
+        }
+        secs.insert(secs.begin() + (ptrdiff_t)std::min(index, secs.size()), me);
+        bool v1 = (flags & PROPSETFLAG_CASE_SENSITIVE) != 0;
+        for (auto &n : names) if (n.second.size() > 255) v1 = true;
+        Out o;
+        o.u16(0xFFFE); o.u16(v1 ? 1 : 0); o.u32(osver); o.raw(&clsid, 16); o.u32((uint32_t)secs.size());
+        size_t off = 28 + secs.size() * 20;
+        for (auto &s : secs) { o.raw(&s.fmtid, 16); o.u32((uint32_t)off); off += s.raw.size(); }
+        for (auto &s : secs) o.raw(s.raw.data(), s.raw.size());
+        HRESULT hr = stm->Seek(0, 0, nullptr);
+        ULONG w = 0;
+        if (hr >= 0) hr = stm->Write(o.b.data(), (ULONG)o.b.size(), &w);
+        if (hr >= 0) hr = stm->SetSize(o.b.size());
+        if (hr >= 0) { stm->Commit(0); dirty = false; }
+        return hr;
+    }
+    HRESULT changed()
+    {
+        dirty = true;
+        return (flags & PROPSETFLAG_UNBUFFERED) ? save() : S_OK;
+    }
+    bool find_name(const WCHAR *w, ULONG *id)
+    {
+        ustr n = wz(w);
+        for (auto &x : names) {
+            bool eq = (flags & PROPSETFLAG_CASE_SENSITIVE) ? x.second == n : !cfb::name_cmp(x.second, n) ;
+            if (eq) { *id = x.first; return true; }
+        }
+        return false;
+    }
+
+    HRESULT WINAPI ReadMultiple(ULONG n, const PROPSPEC_ *spec, PV *out) override
+    {
+        if (!n) return S_FALSE;
+        if (!spec || !out) return E_INVALIDARG;
+        tt::ScopedLock l(lock);
+        bool any = false;
+        for (ULONG i = 0; i < n; i++) {
+            memset(&out[i], 0, sizeof out[i]);
+            ULONG id;
+            if (spec[i].ulKind == PRSPEC_LPWSTR) { if (!spec[i].lpwstr || !find_name(spec[i].lpwstr, &id)) continue; }
+            else if (spec[i].ulKind == PRSPEC_PROPID) id = spec[i].propid;
+            else { for (ULONG k = 0; k < i; k++) pv_clear(&out[k]); return E_INVALIDARG; }
+            if (id == PID_CODEPAGE) { out[i].vt = VT_I2; out[i].iVal = (short)cp; any = true; continue; }
+            if (id == PID_LOCALE && have_locale) { out[i].vt = VT_UI4; out[i].ulVal = locale; any = true; continue; }
+            auto it = props.find(id);
+            if (it == props.end()) continue;
+            HRESULT hr = pv_copy(&out[i], &it->second);
+            if (hr < 0) { for (ULONG k = 0; k < i; k++) pv_clear(&out[k]); return hr; }
+            any = true;
+        }
+        return any ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI WriteMultiple(ULONG n, const PROPSPEC_ *spec, const PV *in, ULONG first) override
+    {
+        if (!n) return S_OK;
+        if (!spec || !in) return E_INVALIDARG;
+        tt::ScopedLock l(lock);
+        if (!writable()) return cfb::STG_E_ACCESSDENIED;
+        for (ULONG i = 0; i < n; i++) {
+            ULONG id;
+            if (spec[i].ulKind == PRSPEC_LPWSTR) {
+                if (!spec[i].lpwstr) return E_INVALIDARG;
+                if (!find_name(spec[i].lpwstr, &id)) {
+                    if (first < PID_FIRST_USABLE || first >= PID_LOCALE) return cfb::STG_E_INVALIDPARAMETER;
+                    for (id = first; id < PID_LOCALE && (props.count(id) || names.count(id)); id++) {}
+                    if (id >= PID_LOCALE) return cfb::STG_E_INVALIDPARAMETER;
+                    names[id] = wz(spec[i].lpwstr);
+                }
+            } else if (spec[i].ulKind == PRSPEC_PROPID) id = spec[i].propid;
+            else return E_INVALIDARG;
+            const PV &v = in[i];
+            if (id == PID_DICTIONARY || id == PID_BEHAVIOR || id == PID_ILLEGAL || id == PID_MODIFY_TIME || id == PID_SECURITY)
+                return cfb::STG_E_INVALIDPARAMETER;
+            if (id == PID_CODEPAGE) {
+                if (v.vt != VT_I2 || !props.empty() || !names.empty()) return cfb::STG_E_INVALIDPARAMETER;
+                cp = (USHORT)v.iVal;
+                continue;
+            }
+            if (id == PID_LOCALE) {
+                if (v.vt != VT_UI4 || !props.empty()) return cfb::STG_E_INVALIDPARAMETER;
+                locale = v.ulVal; have_locale = true;
+                continue;
+            }
+            if (!vt_ok(v.vt)) return cfb::STG_E_INVALIDPARAMETER;
+            PV c;
+            HRESULT hr = pv_copy(&c, &v);
+            if (hr < 0) return hr;
+            auto it = props.find(id);
+            if (it != props.end()) pv_clear(&it->second);
+            props[id] = c;
+        }
+        return changed();
+    }
+    HRESULT WINAPI DeleteMultiple(ULONG n, const PROPSPEC_ *spec) override
+    {
+        if (!n) return S_OK;
+        if (!spec) return E_INVALIDARG;
+        tt::ScopedLock l(lock);
+        if (!writable()) return cfb::STG_E_ACCESSDENIED;
+        for (ULONG i = 0; i < n; i++) {
+            ULONG id;
+            if (spec[i].ulKind == PRSPEC_LPWSTR) { if (!spec[i].lpwstr) return E_INVALIDARG; if (!find_name(spec[i].lpwstr, &id)) continue; }
+            else if (spec[i].ulKind == PRSPEC_PROPID) id = spec[i].propid;
+            else return E_INVALIDARG;
+            if (id == PID_DICTIONARY || id == PID_CODEPAGE) return cfb::STG_E_INVALIDPARAMETER;
+            auto it = props.find(id);
+            if (it != props.end()) { pv_clear(&it->second); props.erase(it); }
+        }
+        return changed();
+    }
+    HRESULT WINAPI ReadPropertyNames(ULONG n, const ULONG *ids, WCHAR **out) override
+    {
+        if (!n) return S_FALSE;
+        if (!ids || !out) return E_INVALIDARG;
+        tt::ScopedLock l(lock);
+        bool any = false;
+        for (ULONG i = 0; i < n; i++) {
+            auto it = names.find(ids[i]);
+            out[i] = it == names.end() ? nullptr : co_wstr(it->second);
+            any = any || out[i];
+        }
+        return any ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI WritePropertyNames(ULONG n, const ULONG *ids, WCHAR *const *nm) override
+    {
+        if (!n) return S_OK;
+        if (!ids || !nm) return E_INVALIDARG;
+        tt::ScopedLock l(lock);
+        if (!writable()) return cfb::STG_E_ACCESSDENIED;
+        for (ULONG i = 0; i < n; i++) {
+            if (ids[i] == PID_DICTIONARY || ids[i] == PID_CODEPAGE || ids[i] >= PID_LOCALE || !nm[i]) return cfb::STG_E_INVALIDPARAMETER;
+            ULONG other;
+            if (find_name(nm[i], &other) && other != ids[i]) return cfb::STG_E_INVALIDPARAMETER;
+            names[ids[i]] = wz(nm[i]);
+        }
+        return changed();
+    }
+    HRESULT WINAPI DeletePropertyNames(ULONG n, const ULONG *ids) override
+    {
+        if (!n) return S_OK;
+        if (!ids) return E_INVALIDARG;
+        tt::ScopedLock l(lock);
+        if (!writable()) return cfb::STG_E_ACCESSDENIED;
+        for (ULONG i = 0; i < n; i++) names.erase(ids[i]);
+        return changed();
+    }
+    HRESULT WINAPI Commit(DWORD f) override
+    {
+        if (f & ~0xFu) return cfb::STG_E_INVALIDFLAG;
+        tt::ScopedLock l(lock);
+        if (!writable()) return S_OK;
+        HRESULT hr = dirty ? save() : S_OK;
+        if (hr >= 0 && holder) hr = holder->Commit(f);
+        return hr;
+    }
+    HRESULT WINAPI Revert() override
+    {
+        tt::ScopedLock l(lock);
+        dirty = false;
+        HRESULT hr = load();
+        return hr == cfb::STG_E_FILENOTFOUND ? S_OK : hr;
+    }
+    HRESULT WINAPI Enum(IEnumSTATPROPSTG_ **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        tt::ScopedLock l(lock);
+        PropEnum *e = new PropEnum();
+        e->items = std::make_shared<std::vector<PropEnum::Item>>();
+        for (auto &p : props) {
+            auto it = names.find(p.first);
+            e->items->push_back({ it == names.end() ? ustr() : it->second, it != names.end(), p.first, p.second.vt });
+        }
+        *out = e;
+        return S_OK;
+    }
+    HRESULT WINAPI SetTimes(const FILETIME_ *, const FILETIME_ *, const FILETIME_ *) override { return S_OK; }
+    HRESULT WINAPI SetClass(const GUID &c) override
+    {
+        tt::ScopedLock l(lock);
+        if (!writable()) return cfb::STG_E_ACCESSDENIED;
+        clsid = c;
+        return changed();
+    }
+    HRESULT WINAPI Stat(STATPROPSETSTG_ *st) override
+    {
+        if (!st) return E_INVALIDARG;
+        tt::ScopedLock l(lock);
+        memset(st, 0, sizeof *st);
+        st->fmtid = fmtid; st->clsid = clsid;
+        st->grfFlags = (cp == CP_UNICODE ? 0u : (DWORD)PROPSETFLAG_ANSI) | (flags & (PROPSETFLAG_NONSIMPLE | PROPSETFLAG_CASE_SENSITIVE));
+        st->dwOSVersion = osver;
+        return S_OK;
+    }
+};
+
+/* a new, empty property set in `stm` */
+PropStg *new_set(IStream *stm, IStorage *holder, const GUID &fmtid, const GUID *clsid, DWORD flags, DWORD mode, bool keep_others)
+{
+    PropStg *p = new PropStg(stm, holder, fmtid, flags, mode);
+    if (clsid) p->clsid = *clsid;
+    p->cp = (flags & PROPSETFLAG_ANSI) ? acp() : CP_UNICODE;
+    if (keep_others) {
+        /* the user-defined section next to an existing document summary section */
+        PropStg probe(stm, nullptr, fmtid, 0, STGM_READ);
+        if (probe.load() >= 0) { p->others = std::move(probe.others); p->index = p->others.size(); p->clsid = probe.clsid; }
+        probe.others.clear();
+    }
+    p->save();
+    return p;
+}
+
+/* ------------------------------------------------------------------ IPropertySetStorage */
+
+class SetEnum final : public tt::Com<SetEnum, IEnumSTATPROPSETSTG_> {
+public:
+    std::shared_ptr<std::vector<STATPROPSETSTG_>> items;
+    size_t at = 0;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumSTATPROPSETSTG }); }
+    HRESULT WINAPI Next(ULONG n, STATPROPSETSTG_ *out, ULONG *fetched) override
+    {
+        if (fetched) *fetched = 0;
+        if (!out || (n != 1 && !fetched)) return E_INVALIDARG;
+        ULONG k = 0;
+        for (; k < n && at < items->size(); k++, at++) out[k] = (*items)[at];
+        if (fetched) *fetched = k;
+        return k == n ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG n) override { size_t left = items->size() - at; if (n > left) { at = items->size(); return S_FALSE; } at += n; return S_OK; }
+    HRESULT WINAPI Reset() override { at = 0; return S_OK; }
+    HRESULT WINAPI Clone(IEnumSTATPROPSETSTG_ **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        SetEnum *e = new SetEnum(); e->items = items; e->at = at; *out = e; return S_OK;
+    }
+};
+
+class PropSetStg final : public tt::Com<PropSetStg, IPropertySetStorage_> {
+public:
+    IStorage *stg;
+    explicit PropSetStg(IStorage *s) : stg(s) { stg->AddRef(); }
+    ~PropSetStg() { stg->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (iid == IID_IPropertySetStorage) { AddRef(); *out = this; return S_OK; }
+        return stg->QueryInterface(iid, out);   /* the storage's identity */
+    }
+    HRESULT WINAPI Create(const GUID &fmtid, const GUID *clsid, DWORD flags, DWORD mode, IPropertyStorage_ **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (flags & ~(PROPSETFLAG_NONSIMPLE | PROPSETFLAG_ANSI | PROPSETFLAG_UNBUFFERED | PROPSETFLAG_CASE_SENSITIVE)) return cfb::STG_E_INVALIDFLAG;
+        if ((mode & 0x70) != STGM_SHARE_EXCLUSIVE || (mode & 3) == STGM_READ || (mode & ~(0x73u | STGM_CREATE | STGM_TRANSACTED | STGM_DIRECT)))
+            return cfb::STG_E_INVALIDFLAG;
+        if (fmtid == FMTID_UserDefinedProperties_ && (flags & PROPSETFLAG_NONSIMPLE)) return cfb::STG_E_INVALIDPARAMETER;
+        ustr name = fmtid_name(fmtid);
+        DWORD sm = STGM_READWRITE | STGM_SHARE_EXCLUSIVE;
+        HRESULT hr;
+        if (flags & PROPSETFLAG_NONSIMPLE) {
+            IStorage *sub = nullptr;
+            if ((hr = stg->CreateStorage((const WCHAR *)name.c_str(), sm | (mode & STGM_CREATE), 0, 0, &sub)) < 0) return hr;
+            IStream *s = nullptr;
+            static const WCHAR contents[] = { 'C', 'O', 'N', 'T', 'E', 'N', 'T', 'S', 0 };
+            hr = sub->CreateStream(contents, sm | STGM_CREATE, 0, 0, &s);
+            if (hr >= 0) { *out = new_set(s, sub, fmtid, clsid, flags, mode, false); s->Release(); }
+            sub->Release();
+            return hr < 0 ? hr : S_OK;
+        }
+        IStream *s = nullptr;
+        bool keep = false;
+        if (fmtid == FMTID_UserDefinedProperties_ || fmtid == FMTID_DocSummaryInformation_) {
+            /* the two share a stream: creating one keeps the other */
+            if (stg->OpenStream((const WCHAR *)name.c_str(), nullptr, sm, 0, &s) >= 0) {
+                PropStg probe(s, nullptr, fmtid, 0, STGM_READ);
+                if (probe.load() >= 0 && probe.found && !(mode & STGM_CREATE)) { s->Release(); return cfb::STG_E_FILEALREADYEXISTS; }
+                keep = true;
+            }
+        }
+        if (!s && (hr = stg->CreateStream((const WCHAR *)name.c_str(), sm | (mode & STGM_CREATE), 0, 0, &s)) < 0) return hr;
+        PropStg *p = keep ? new_set(s, nullptr, fmtid, clsid, flags, mode, true) : new_set(s, nullptr, fmtid, clsid, flags, mode, false);
+        if (keep && fmtid == FMTID_DocSummaryInformation_) {
+            /* the document summary section goes first */
+            p->index = 0;
+            for (size_t i = 0; i < p->others.size(); i++) if (p->others[i].fmtid == FMTID_DocSummaryInformation_) { p->others.erase(p->others.begin() + (ptrdiff_t)i); break; }
+            p->save();
+        }
+        s->Release();
+        *out = p;
+        return S_OK;
+    }
+    HRESULT WINAPI Open(const GUID &fmtid, DWORD mode, IPropertyStorage_ **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if ((mode & 0x70) != STGM_SHARE_EXCLUSIVE || (mode & ~(0x73u | STGM_TRANSACTED | STGM_DIRECT))) return cfb::STG_E_INVALIDFLAG;
+        ustr name = fmtid_name(fmtid);
+        DWORD sm = (mode & 3) | STGM_SHARE_EXCLUSIVE;
+        IStream *s = nullptr;
+        IStorage *sub = nullptr;
+        HRESULT hr = stg->OpenStream((const WCHAR *)name.c_str(), nullptr, sm, 0, &s);
+        DWORD flags = 0;
+        if (hr == cfb::STG_E_FILENOTFOUND && fmtid != FMTID_UserDefinedProperties_) {
+            /* non-simple: a storage with the CONTENTS stream */
+            static const WCHAR contents[] = { 'C', 'O', 'N', 'T', 'E', 'N', 'T', 'S', 0 };
+            if (stg->OpenStorage((const WCHAR *)name.c_str(), nullptr, sm, nullptr, 0, &sub) >= 0) {
+                hr = sub->OpenStream(contents, nullptr, sm, 0, &s);
+                flags = PROPSETFLAG_NONSIMPLE;
+                if (hr < 0) { sub->Release(); sub = nullptr; }
+            }
+        }
+        if (hr < 0) return hr;
+        PropStg *p = new PropStg(s, sub, fmtid, flags, mode);
+        s->Release();
+        if (sub) sub->Release();
+        if ((hr = p->load()) < 0 || !p->found) { p->Release(); return hr < 0 ? hr : cfb::STG_E_FILENOTFOUND; }
+        *out = p;
+        return S_OK;
+    }
+    HRESULT WINAPI Delete(const GUID &fmtid) override
+    {
+        ustr name = fmtid_name(fmtid);
+        if (fmtid == FMTID_UserDefinedProperties_) {
+            /* only its section goes */
+            IStream *s = nullptr;
+            HRESULT hr = stg->OpenStream((const WCHAR *)name.c_str(), nullptr, STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, &s);
+            if (hr < 0) return hr;
+            PropStg *p = new PropStg(s, nullptr, FMTID_DocSummaryInformation_, 0, STGM_READWRITE);
+            s->Release();
+            hr = p->load();
+            if (hr >= 0) {
+                bool had = false;
+                for (size_t i = 0; i < p->others.size(); i++) if (p->others[i].fmtid == FMTID_UserDefinedProperties_) { p->others.erase(p->others.begin() + (ptrdiff_t)i); had = true; break; }
+                hr = had ? p->save() : cfb::STG_E_FILENOTFOUND;
+            }
+            p->dirty = false;
+            p->Release();
+            return hr;
+        }
+        return stg->DestroyElement((const WCHAR *)name.c_str());
+    }
+    HRESULT WINAPI Enum(IEnumSTATPROPSETSTG_ **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        IEnumSTATSTG *e = nullptr;
+        HRESULT hr = stg->EnumElements(0, nullptr, 0, &e);
+        if (hr < 0) return hr;
+        auto items = std::make_shared<std::vector<STATPROPSETSTG_>>();
+        STATSTG st;
+        ULONG got;
+        while (e->Next(1, &st, &got) == S_OK) {
+            GUID g;
+            ustr n = wz(st.pwcsName);
+            co_free(st.pwcsName);
+            if (n.empty() || n[0] != 5 || name_fmtid(n, &g) < 0) continue;
+            IPropertyStorage_ *ps = nullptr;
+            if (Open(g, STGM_READ | STGM_SHARE_EXCLUSIVE, &ps) < 0) continue;
+            STATPROPSETSTG_ s;
+            ps->Stat(&s);
+            items->push_back(s);
+            PropStg *p = static_cast<PropStg *>(ps);
+            bool user = false;
+            for (auto &o : p->others) if (o.fmtid == FMTID_UserDefinedProperties_) user = true;
+            ps->Release();
+            if (g == FMTID_DocSummaryInformation_ && user) { s.fmtid = FMTID_UserDefinedProperties_; items->push_back(s); }
+        }
+        e->Release();
+        SetEnum *se = new SetEnum();
+        se->items = items;
+        *out = se;
+        return S_OK;
+    }
+};
+
+} // namespace
+
+namespace tt_stg {
+HRESULT propset_create(IStorage *stg, void **out)
+{
+    *out = new PropSetStg(stg);
+    return S_OK;
+}
+}
+
+/* ------------------------------------------------------------------ exports */
+
+static WINAPI HRESULT tt_StgCreatePropSetStg(IStorage *stg, DWORD reserved, void **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = nullptr;
+    if (!stg) return E_INVALIDARG;
+    if (reserved) return cfb::STG_E_INVALIDPARAMETER;
+    return stg->QueryInterface(IID_IPropertySetStorage, out);
+}
+
+/* the stream of a set on `unk`: itself (simple) or the "CONTENTS" stream of a storage */
+static HRESULT set_stream(tt::IUnknown *unk, DWORD flags, bool create, IStream **s, IStorage **holder)
+{
+    *s = nullptr; *holder = nullptr;
+    if (flags & PROPSETFLAG_NONSIMPLE) {
+        IStorage *st = nullptr;
+        HRESULT hr = unk->QueryInterface(IID_IStorage, (void **)&st);
+        if (hr < 0) return hr;
+        static const WCHAR contents[] = { 'C', 'O', 'N', 'T', 'E', 'N', 'T', 'S', 0 };
+        hr = create ? st->CreateStream(contents, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, 0, s)
+                    : st->OpenStream(contents, nullptr, STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, s);
+        if (hr < 0) { st->Release(); return hr; }
+        *holder = st;
+        return S_OK;
+    }
+    return unk->QueryInterface(IID_IStream, (void **)s);
+}
+
+static WINAPI HRESULT tt_StgCreatePropStg(tt::IUnknown *unk, const GUID *fmtid, const GUID *clsid, DWORD flags, DWORD reserved, void **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = nullptr;
+    if (!unk || !fmtid) return E_INVALIDARG;
+    if (reserved) return cfb::STG_E_INVALIDPARAMETER;
+    if (flags & ~(PROPSETFLAG_NONSIMPLE | PROPSETFLAG_ANSI | PROPSETFLAG_UNBUFFERED | PROPSETFLAG_CASE_SENSITIVE)) return cfb::STG_E_INVALIDFLAG;
+    IStream *s; IStorage *h;
+    HRESULT hr = set_stream(unk, flags, true, &s, &h);
+    if (hr < 0) return hr;
+    *out = static_cast<IPropertyStorage_ *>(new_set(s, h, *fmtid, clsid, flags, STGM_READWRITE | STGM_SHARE_EXCLUSIVE, false));
+    s->Release();
+    if (h) h->Release();
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_StgOpenPropStg(tt::IUnknown *unk, const GUID *fmtid, DWORD flags, DWORD reserved, void **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = nullptr;
+    if (!unk || !fmtid) return E_INVALIDARG;
+    if (reserved) return cfb::STG_E_INVALIDPARAMETER;
+    IStream *s; IStorage *h;
+    HRESULT hr = set_stream(unk, flags, false, &s, &h);
+    if (hr < 0) return hr;
+    PropStg *p = new PropStg(s, h, *fmtid, flags & (PROPSETFLAG_NONSIMPLE | PROPSETFLAG_UNBUFFERED), STGM_READWRITE | STGM_SHARE_EXCLUSIVE);
+    s->Release();
+    if (h) h->Release();
+    if ((hr = p->load()) < 0) { p->Release(); return hr; }
+    *out = static_cast<IPropertyStorage_ *>(p);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_FmtIdToPropStgName(const GUID *fmtid, WCHAR *name)
+{
+    if (!fmtid || !name) return E_INVALIDARG;
+    ustr n = fmtid_name(*fmtid);
+    memcpy(name, n.c_str(), (n.size() + 1) * 2);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_PropStgNameToFmtId(const WCHAR *name, GUID *fmtid)
+{
+    if (!fmtid) return E_INVALIDARG;
+    if (!name) return cfb::STG_E_INVALIDNAME;
+    return name_fmtid(wz(name), fmtid);
+}
+
+static WINAPI HRESULT tt_PropVariantClear(PV *p) { return pv_clear(p); }
+static WINAPI HRESULT tt_PropVariantCopy(PV *d, const PV *s)
+{
+    if (!d || !s) return E_INVALIDARG;
+    return pv_copy(d, s);
+}
+static WINAPI HRESULT tt_FreePropVariantArray(ULONG n, PV *v)
+{
+    if (!v) return E_INVALIDARG;
+    for (ULONG i = 0; i < n; i++) pv_clear(&v[i]);
+    return S_OK;
+}
+
+TT_EXPORTS("ole32", ole32_propset, TT_X(StgCreatePropSetStg), TT_X(StgCreatePropStg), TT_X(StgOpenPropStg),
+           TT_X(FmtIdToPropStgName), TT_X(PropStgNameToFmtId), TT_X(PropVariantClear), TT_X(PropVariantCopy),
+           TT_X(FreePropVariantArray))

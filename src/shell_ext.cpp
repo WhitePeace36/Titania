@@ -673,37 +673,6 @@ static WINAPI HANDLE tt_OleDuplicateData(HANDLE src, WORD fmt, UINT flags)
 typedef struct { WORD vt, r1, r2, r3; union { struct { void *p; ULONG_PTR n; }; uint8_t raw[2 * sizeof(void *)]; }; } PROPVARIANT_;
 static_assert(sizeof(PROPVARIANT_) == (TT_64 ? 24 : 16), "PROPVARIANT layout");
 static void *co_alloc(size_t n) { return ((void *(WINAPI *)(SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemAlloc"))(n); }
-static WINAPI HRESULT tt_PropVariantCopy(PROPVARIANT_ *dst, const PROPVARIANT_ *src)
-{
-    if (!dst || !src) return E_INVALIDARG_;
-    PROPVARIANT_ t = *src;
-    switch (src->vt) {
-    case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 10: case 11: case 14:   /* EMPTY NULL I2 I4 R4 R8 CY DATE ERROR BOOL DECIMAL */
-    case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23: case 64:             /* I1 UI1 UI2 UI4 I8 UI8 INT UINT FILETIME */
-        break;
-    case 8: {   /* VT_BSTR */
-        typedef void *(WINAPI *sas_t)(const WCHAR *, UINT);
-        UINT len = src->p ? ((const UINT *)src->p)[-1] / 2 : 0;
-        t.p = src->p ? ((sas_t)tt_builtin_lookup("oleaut32", "SysAllocStringLen"))((const WCHAR *)src->p, len) : nullptr;
-        break;
-    }
-    case 30: { if (src->p) { size_t n = strlen((const char *)src->p) + 1; t.p = co_alloc(n); memcpy(t.p, src->p, n); } break; }        /* VT_LPSTR */
-    case 31: { if (src->p) { size_t n = (tt_wcslen((const WCHAR *)src->p) + 1) * 2; t.p = co_alloc(n); memcpy(t.p, src->p, n); } break; }   /* VT_LPWSTR */
-    case 72: { if (src->p) { t.p = co_alloc(16); memcpy(t.p, src->p, 16); } break; }                                          /* VT_CLSID */
-    case 9: case 13: if (src->p) ((tt::IUnknown *)src->p)->AddRef(); break;                                                      /* DISPATCH UNKNOWN */
-    case 65: {   /* VT_BLOB: { ULONG cbSize; BYTE *pBlobData } */
-        const size_t P = sizeof(void *);   /* the pointer follows cbSize at pointer alignment */
-        ULONG n; memcpy(&n, src->raw, 4); void *d; memcpy(&d, src->raw + P, P);
-        void *c = n && d ? co_alloc(n) : nullptr; if (c) memcpy(c, d, n); memcpy(t.raw + P, &c, P);
-        break;
-    }
-    default:
-        TT_FIXME("PropVariantCopy: VT %#x\n", src->vt);
-        return (HRESULT)0x80020008;   /* DISP_E_BADVARTYPE */
-    }
-    *dst = t;
-    return 0;
-}
 static WINAPI HRESULT tt_StringFromCLSID(const GUID *g, WCHAR **out)
 {
     if (!g || !out) return E_INVALIDARG_;
@@ -941,7 +910,7 @@ TT_EXPORTS("shell32", shell_ext,
     TT_X(SetCurrentProcessExplicitAppUserModelID), TT_X(GetCurrentProcessExplicitAppUserModelID))
 TT_EXPORTS("ole32", ole32_ext,
     TT_X(CoGetMalloc), TT_X(ReleaseStgMedium), TT_X(OleDuplicateData),
-    TT_X(PropVariantCopy), TT_X(StringFromCLSID), TT_X(CoRegisterInitializeSpy), TT_X(CoRevokeInitializeSpy), TT_X(CoAllowSetForegroundWindow),
+    TT_X(StringFromCLSID), TT_X(CoRegisterInitializeSpy), TT_X(CoRevokeInitializeSpy), TT_X(CoAllowSetForegroundWindow),
     TT_X(RoGetAgileReference))
 TT_EXPORTS("uxtheme", uxtheme,
     TT_X(OpenThemeData), TT_X(OpenThemeDataForDpi), TT_X(CloseThemeData), TT_X(IsThemeActive), TT_X(IsAppThemed), TT_X(SetWindowTheme),
