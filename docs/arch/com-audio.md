@@ -78,6 +78,12 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
   device in Plasma or pavucontrol. The lists follow the server: new devices are added, removed
   ones become `DEVICE_STATE_NOTPRESENT`, and `IMMNotificationClient` hears about both and about
   default-device changes.
+- `mmdevapi.dll` (`src/mmdevapi.cpp`, on the public interfaces above): `ActivateAudioInterfaceAsync`
+  resolves `{DEVINTERFACE_AUDIO_RENDER/CAPTURE}` (the default endpoint, following changes), MediaDevice's
+  `\\?\SWD#MMDEVAPI#<id>#{class}` paths and endpoint ids, activates on a thread-pool thread and calls the
+  completion handler there; process loopback (`VAD\Process_Loopback`) answers E_NOTIMPL.
+  `Windows.Media.Devices.MediaDevice`: default ids, AQS selectors, default-change events (eConsole ->
+  Default, eCommunications -> Communications) from an `IMMNotificationClient`.
 - `IAudioClient3` covers shared mode (any well-formed PCM/float format; the server resamples
   and remaps) and emulated exclusive mode, in both event-driven and timer-driven styles,
   with Windows' period and buffer rules and error codes.

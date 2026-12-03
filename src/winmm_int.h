@@ -1,5 +1,6 @@
 /*
- * The slices of the MMDevAPI/WASAPI interfaces winmm uses (src/winmm_wave.cpp, src/winmm_midi.cpp),
+ * The slices of the MMDevAPI/WASAPI interfaces winmm and mmdevapi use (src/winmm_wave.cpp, src/winmm_midi.cpp,
+ * src/mmdevapi.cpp),
  * vtable order as in the SDK. Outside an anonymous namespace: Titania calls them on objects it did
  * not define here (CLAUDE.md, "Known gotchas").
  */
@@ -28,9 +29,20 @@ struct IMMDeviceCollection_ : IUnk {
     virtual HRESULT WINAPI GetCount(UINT *n) = 0;
     virtual HRESULT WINAPI Item(UINT i, IMMDevice_ **out) = 0;
 };
+struct IMMNotificationClient_;
 struct IMMDeviceEnumerator_ : IUnk {
     virtual HRESULT WINAPI EnumAudioEndpoints(int flow, DWORD mask, IMMDeviceCollection_ **out) = 0;
     virtual HRESULT WINAPI GetDefaultAudioEndpoint(int flow, int role, IMMDevice_ **out) = 0;
+    virtual HRESULT WINAPI GetDevice(const WCHAR *id, IMMDevice_ **out) = 0;
+    virtual HRESULT WINAPI RegisterEndpointNotificationCallback(IMMNotificationClient_ *cb) = 0;
+    virtual HRESULT WINAPI UnregisterEndpointNotificationCallback(IMMNotificationClient_ *cb) = 0;
+};
+struct IMMNotificationClient_ : IUnk {
+    virtual HRESULT WINAPI OnDeviceStateChanged(const WCHAR *id, DWORD state) = 0;
+    virtual HRESULT WINAPI OnDeviceAdded(const WCHAR *id) = 0;
+    virtual HRESULT WINAPI OnDeviceRemoved(const WCHAR *id) = 0;
+    virtual HRESULT WINAPI OnDefaultDeviceChanged(int flow, int role, const WCHAR *id) = 0;
+    virtual HRESULT WINAPI OnPropertyValueChanged(const WCHAR *id, const PROPERTYKEY key) = 0;
 };
 struct IAudioClient_ : IUnk {
     virtual HRESULT WINAPI Initialize(int mode, DWORD flags, int64_t dur, int64_t period, const WAVEFORMATEX_ *fmt, const GUID *session) = 0;

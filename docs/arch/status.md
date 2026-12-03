@@ -11,7 +11,8 @@ checks on Weston; `make check32` runs the suite as 32-bit programs):
 - Persistent registry.
 - Winsock TCP/UDP/IPv6/DNS; IP Helper, NLA and the Network List Manager agree on the network state (carrier) and its change events.
 - Audio ([com-audio.md](com-audio.md)) on PipeWire (the only backend): WASAPI render,
-  capture, loopback, endpoint volume, sessions and device hotplug; waveOut/waveIn and
+  capture, loopback, endpoint volume, sessions and device hotplug; ActivateAudioInterfaceAsync and
+  Windows.Media.Devices.MediaDevice; waveOut/waveIn and
   PlaySound; builtin XAudio2 2.8/2.9 and X3DAudio (2.0-2.7: Microsoft's DirectX runtime). Verified by recording the sink.
 - XInput with hotplug and rumble.
 - Win32 windows and message loops, Wayland toplevels. user32 draws the non-client area (frames,

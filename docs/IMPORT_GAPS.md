@@ -136,9 +136,9 @@ GradientFill 1/6, iphlpapi 8/6, winmm 13/4, usp10 7/4, cfgmgr32 1/5.
 
 DLLs not served at all that corpus binaries import: gdiplus (from Wine's PE build when present;
 it needs gdi32's metafile functions), mscoree (managed assemblies only), winusb, bthprops.cpl,
-ndfapi, mmdevapi (`ActivateAudioInterfaceAsync`), fontsub, tbs, msdmo, imagehlp (steamclient),
+ndfapi, fontsub, tbs, msdmo, imagehlp (steamclient),
 bluetoothapis, mantle32/64 (GameOverlayRenderer, delay-loaded).
-quartz and qedit (DirectShow) are builtins since G6; amstream is not served yet (needs ddraw).
+mmdevapi (`ActivateAudioInterfaceAsync`) is a builtin. quartz and qedit (DirectShow) are builtins since G6; amstream is not served yet (needs ddraw).
 VMR-9 renderless on a Direct3D 9 device created without D3DCREATE_MULTITHREADED (Windows requires the
 flag) uploads frames from the streaming thread unsynchronised with the game's rendering under DXVK (logged once).
 

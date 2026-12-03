@@ -632,6 +632,11 @@ run "audio: a PipeWire server that never answers -> null endpoint within the 2 s
     case "$out" in *"does not answer; using the null endpoint"*"AUDIO OK"*) [ $extra -lt 3500 ] && echo "HUNG SERVER OK" ;; esac' sh "$HUNG/sock"
 kill $HUNGP 2>/dev/null; wait $HUNGP 2>/dev/null; rm -rf "$HUNG"
 run "audio: TITANIA_AUDIO=null -> null endpoint without connecting" "AUDIO OK" env TITANIA_AUDIO=null PIPEWIRE_REMOTE=titania-no-such-server ../titania audio.exe
+run "mmdevapi (ActivateAudioInterfaceAsync, DllGetClassObject; MediaDevice ids, selectors, events)" "MMDEVAPI OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania mmdevapi.exe
+# the default source changes only on the private server: the desktop's default device is never touched
+if [ -n "$PW_DIR" ] && command -v wpctl >/dev/null && command -v pw-cli >/dev/null; then
+    run "mmdevapi: DefaultAudioCaptureDeviceChanged follows the server's default source" "MMDEVAPI DEFCHANGE OK" env TITANIA_STRICT=1 PIPEWIRE_REMOTE="$PW_DIR/pipewire-0" sh ../../tests/audio_default.sh ../titania mmdevapi.exe defchange
+else skip "mmdevapi: DefaultAudioCaptureDeviceChanged" "needs the private PipeWire server (no server reachable, pipewire and wireplumber installed)"; fi
 fi
 #@ audio
 PADDIR=$(mktemp -d)
