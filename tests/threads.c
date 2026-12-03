@@ -392,6 +392,28 @@ static int yield_tests(void)
     return fails;
 }
 
+/* The stack at a thread's start routine, as Wine lays it out (x86: RtlUserThreadStart aligns to 16, BaseThreadInitThunk
+ * pushes five values and calls: esp = 4 mod 16 at the entry; x64: rsp = 8 mod 16, any call). Bug: x86 entered it with
+ * esp = 12 mod 16; Easy Anti-Cheat's 32-bit EOS bootstrapper runs its Linux module on such a thread, whose fork() in a
+ * host libc using movaps on the stack took a general protection fault (BattleBit Remastered on CachyOS). */
+DWORD WINAPI start_sp_probe(void *arg);
+#ifdef _WIN64
+__asm__(".globl start_sp_probe\nstart_sp_probe:\n    movq %rsp, %rax\n    andl $15, %eax\n    ret\n");
+#else
+__asm__(".globl _start_sp_probe@4\n_start_sp_probe@4:\n    movl %esp, %eax\n    andl $15, %eax\n    ret $4\n");
+#endif
+static int start_stack_tests(void)
+{
+    DWORD want = sizeof(void *) == 8 ? 8 : 4, code[3] = { 99, 99, 99 };
+    for (int i = 0; i < 3; i++) {   /* the same on every thread, whatever the host stack */
+        HANDLE t = CreateThread(NULL, i ? 65536u * i : 0, start_sp_probe, NULL, 0, NULL);
+        PCHECK(t && WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code[i]));
+        if (t) CloseHandle(t);
+        PCHECK(code[i] == want);
+    }
+    printf("start routine stack: %lu %lu %lu mod 16\n", code[0], code[1], code[2]);
+    return pfails;
+}
 int main(void) {
     int sus_ok = suspend_tests() & tls_free_tests() & thread_description_tests();
     InitializeCriticalSection(&cs); tls = TlsAlloc();
@@ -418,6 +440,7 @@ int main(void) {
     ok = ok && sus_ok && counter == 400000 && plain == 400000 && srw_plain == 400000;
     if (test_priority_affinity()) ok = 0;
     if (yield_tests()) ok = 0;
+    if (start_stack_tests()) ok = 0;
     printf("%s\n", ok ? "THREADS OK" : "THREADS FAIL");
     return ok ? 0 : 1;
 }

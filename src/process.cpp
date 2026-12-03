@@ -792,6 +792,29 @@ __asm__(".pushsection .text\n.type tt_call_at_sp,@function\ntt_call_at_sp:\n    
         "    movl 8(%ebp), %eax\n    movl 12(%ebp), %ecx\n    movl 16(%ebp), %esp\n    subl $12, %esp\n    pushl %ecx\n    call *%eax\n"
         "    movl %ebp, %esp\n    popl %ebp\n    .cfi_def_cfa %esp, 4\n    ret\n    .cfi_endproc\n.size tt_call_at_sp,.-tt_call_at_sp\n.popsection\n");
 #endif
+/* A thread's start routine (and the program's entry point): x86-64 calls it as any call (rsp = 8 mod 16 at its
+ * entry, as on Windows). x86 enters it with esp = 4 mod 16, Wine's layout (RtlUserThreadStart aligns to 16 and
+ * BaseThreadInitThunk pushes ebp, ebx, its return address twice and the argument; Proton 11's i386 kernel32), not
+ * the 12 mod 16 a plain call from Titania's code gives. Windows only promises 4-byte alignment, but Linux code that
+ * a Windows program runs itself depends on the stack it inherits: Easy Anti-Cheat's EOS bootstrapper
+ * (EasyAntiCheat.exe, 32-bit) calls into the Linux module it loaded on a thread it created, and the module's
+ * fork() reached the host libc with the stack 8 bytes off Wine's; a libc that keeps SSE values on the stack
+ * (movaps) took a general protection fault in the child, and the launcher gave up with "Unexpected error (#1)"
+ * (BattleBit Remastered, CachyOS lib32-glibc 2.44). */
+#ifdef __x86_64__
+static inline DWORD call_thread_start(DWORD (WINAPI *fn)(void *), void *arg) { return fn(arg); }
+#else
+extern "C" DWORD tt_call_thread_start(DWORD (WINAPI *fn)(void *), void *arg);
+__asm__(".pushsection .text\n.globl tt_call_thread_start\n.hidden tt_call_thread_start\n.type tt_call_thread_start,@function\n"
+        "tt_call_thread_start:\n    .cfi_startproc\n"
+        "    pushl %ebp\n    .cfi_def_cfa_offset 8\n    .cfi_offset %ebp, -8\n    movl %esp, %ebp\n    .cfi_def_cfa_register %ebp\n"
+        "    pushl %ebx\n    pushl %esi\n    pushl %edi\n    .cfi_offset %ebx, -12\n    .cfi_offset %esi, -16\n    .cfi_offset %edi, -20\n"
+        "    movl 8(%ebp), %eax\n    movl 12(%ebp), %ecx\n"
+        "    andl $-16, %esp\n    subl $4, %esp\n    pushl %ecx\n    call *%eax\n"   /* at the entry: esp = 4 mod 16 */
+        "    leal -12(%ebp), %esp\n    popl %edi\n    popl %esi\n    popl %ebx\n"
+        "    popl %ebp\n    .cfi_def_cfa %esp, 4\n    ret\n    .cfi_endproc\n.size tt_call_thread_start,.-tt_call_thread_start\n.popsection\n");
+static inline DWORD call_thread_start(DWORD (WINAPI *fn)(void *), void *arg) { return tt_call_thread_start(fn, arg); }
+#endif
 static void *thread_trampoline(void *p)
 {
     tt_thread *t = ((tt_thread*)p);
@@ -852,7 +875,7 @@ static void *thread_trampoline(void *p)
                 thread_start_at(ic);
             }
         }
-        code = start(arg);
+        code = call_thread_start(start, arg);
     }
     else { extern void tt_syscall_pc_set(uintptr_t pc); tt_syscall_pc_set(0); code = t->exit_code; }   /* (selector at BLOCK: DLL_THREAD_DETACH runs the program's code) */
     t->exit_code = code;
@@ -1117,7 +1140,7 @@ static void *win_main_thread(void *p)
             thread_start_at(ic);
         }
     }
-    int code = entry(entry_arg);
+    int code = (int)call_thread_start((DWORD (WINAPI *)(void *))entry, entry_arg);
     tt_process_shutdown((UINT)code);   /* returning from the entry point: ExitProcess, as the CRT's exit() does */
 }
 
