@@ -293,8 +293,10 @@ void local_unwind3(ULONG64 frame, DISPATCHER_CONTEXT *dc, const cxx_function_des
     if (level == -2) level = ip_to_state3(d, dc->ControlPc, dc->ImageBase);
     while (level > last) {
         if (level < 0 || level >= (int)d->unwind_count) terminate_now();
+        int prev = tab[level].prev;
+        help[0] = prev;   /* before the destructor, as vcruntime: a collided unwind (it raised) goes on after it */
         if (tab[level].handler) tt_cxx_call_funclet(rva<void>(dc->ImageBase, tab[level].handler), frame, 0x100);
-        level = tab[level].prev;
+        level = prev;
     }
     help[0] = level;
 }
@@ -461,18 +463,25 @@ int ip_to_state4(const descr4 *d, DISPATCHER_CONTEXT *dc, ULONG64 ip)
     }
     return r;
 }
-void local_unwind4(ULONG64 frame, DISPATCHER_CONTEXT *dc, const descr4 *d, int level, int last)
+/* FH4 has no state slot in the frame: the progress of an unwind is kept in dc->ScopeIndex (position in the unwind
+ * map + 2), which a collided unwind (a destructor raised) hands back, so it goes on after that destructor */
+void local_unwind4(ULONG64 frame, DISPATCHER_CONTEXT *dc, const descr4 *d, int level, int last, bool collided)
 {
-    if (level == -2) level = ip_to_state4(d, dc, dc->ControlPc);
-    if (level < -1 || level >= (int)d->unwind_count) terminate_now();
-    if (level <= last) return;
-    const BYTE *data = rva<BYTE>(dc->ImageBase, d->unwind_map), *stop = data - 1;
+    const BYTE *map = rva<BYTE>(dc->ImageBase, d->unwind_map), *data = map, *stop = map - 1;
+    bool resume = collided && dc->ScopeIndex;
+    if (!resume) {
+        if (level == -2) level = ip_to_state4(d, dc, dc->ControlPc);
+        if (level < -1 || level >= (int)d->unwind_count) terminate_now();
+        if (level <= last) return;
+    } else level = last + 1;
     unwind4 u;
     for (int i = 0; i < level; i++) { const BYTE *at = data; read_unwind4(&data, &u); if (i == last) stop = at; }
+    if (resume) data = map + dc->ScopeIndex - 2;
     while (data > stop) {
         read_unwind4(&data, &u);
         data = u.prev;
         if (!u.handler) continue;
+        dc->ScopeIndex = (DWORD)(data - map + 2);
         void *obj = (void *)(frame + u.object);
         if (u.type == 2) obj = *(void **)obj;
         ((void (WINAPI *)(void *, ULONG64))(dc->ImageBase + u.handler))(obj, frame);
@@ -577,7 +586,7 @@ EXCEPTION_DISPOSITION frame_handler4(EXCEPTION_RECORD *rec, ULONG64 frame, CONTE
             last = ip_to_state4(&d, &t, dc->TargetIp);
         }
         if (count) processing_throw++;
-        local_unwind4(orig_frame, dc, &d, level, last);
+        local_unwind4(orig_frame, dc, &d, level, last, rec->ExceptionFlags & EXCEPTION_COLLIDED_UNWIND);
         if (count) processing_throw--;
         return ExceptionContinueSearch;
     }
