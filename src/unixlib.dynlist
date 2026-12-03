@@ -4,6 +4,6 @@
     NtWaitForSingleObject; NtQueryPerformanceCounter; NtQueryInformationToken; NtQueryInformationProcess; NtOpenProcess;
     NtCurrentTeb; RtlUTF8ToUnicodeN; ntdll_umbstowcs; ntdll_wcstoumbs; ntdll_get_unix_file_name; ntdll_get_dos_file_name;
     __wine_dbg_get_channel_flags; __wine_dbg_header; __wine_dbg_output; __wine_dbg_strdup; KeUserModeCallback;
-    /* x86-64: the longjmp family, for host libraries too (syscall.cpp: a host handler leaving a host system call) */
-    longjmp; _longjmp; siglongjmp; __longjmp_chk;
+    /* x86-64: the longjmp family, setcontext and swapcontext, for host libraries too (syscall.cpp: a host handler leaving a host system call) */
+    longjmp; _longjmp; siglongjmp; __longjmp_chk; setcontext; swapcontext;
 };

@@ -241,6 +241,8 @@ __attribute__((visibility("hidden"))) __thread uintptr_t tt_sud_resume32 __attri
 /* the host code's stack pointer at the system call of each slot (and of the int 0x80 form's, 0 when none): a longjmp
  * of a host signal handler leaves the window only when it goes above it (sud_longjmp_leave) */
 static __thread uintptr_t tt_sud_rsp[SUD_NEST] __attribute__((tls_model("local-exec")));
+/* the thread's own stack (tt_syscall_thread_init) */
+static __thread uintptr_t sud_stk_lo, sud_stk_hi;
 __attribute__((visibility("hidden"))) __thread uintptr_t tt_sud_rsp32 __attribute__((tls_model("local-exec")));
 extern char tt_sud_nt_entry[], tt_sud_host_entry[], tt_sud_host_entry_end[], tt_sud_host_syscall[], tt_sud_host_block[],
     tt_sud_host_popped[], tt_sud_host_entry32[], tt_sud_host_entry32_end[], tt_sud_host_int80[], tt_sud_host_block32[];
@@ -385,6 +387,7 @@ void tt_syscall_context_moved(uintptr_t old_pc, uintptr_t new_pc)
 }
 /* tests (process.cpp TitaniaRegionTest op 43): the calling thread's resume slots in use */
 long tt_syscall_resume_depth(void) { return tt_sud_sp ? (long)(tt_sud_sp - tt_sud_resume) : 0; }
+uintptr_t tt_syscall_host_syscall_pc(void) { return sud_on ? (uintptr_t)tt_sud_host_syscall : 0; }
 /* A host signal handler that interrupted tt_sud_host_entry's window (a host system call outside libc, the selector at
  * ALLOW) and leaves by longjmp: the selector goes back to BLOCK and the interrupted call's slot is given up (review
  * 127: the selector stayed at ALLOW, and every later "syscall" of the program ran as a Linux system call). Titania's
@@ -422,27 +425,45 @@ __asm__(".pushsection .text\n"
         "    ret\n"
         ".size tt_jb_probe, .-tt_jb_probe\n"
         ".popsection\n");
-static void sud_longjmp_leave(const struct __jmp_buf_tag *env)
+/* A non-local exit of the calling thread to stack pointer to (known: jb_sp_ok, or a ucontext) and pc (0: not known):
+ * the windows whose frames it drops give up their slots, the selector goes to BLOCK. BLOCK is right for every pc
+ * outside the windows, and a window that is still held finds its own system call at BLOCK and makes it again at
+ * ALLOW (sigsys_handler). A target inside a window (a handler's setcontext to its own signal context) keeps all. */
+static void sud_leave(uintptr_t to, bool sp_known, uintptr_t pc)
 {
-    if (!sud_on || __atomic_load_n(&tt_sud_selector, __ATOMIC_RELAXED)) return;
-    bool left = false;
-    if (!jb_sp_ok) {   /* (a libc whose jmp_buf is not known: as before, the innermost window is left) */
+    if (!sud_on || !tt_sud_sp) return;   /* (a thread without dispatch) */
+    if (__atomic_load_n(&tt_sud_selector, __ATOMIC_RELAXED) && tt_sud_sp == tt_sud_resume && !tt_sud_rsp32) return;
+    if (in_span(pc, tt_sud_host_entry, tt_sud_host_popped) || in_span(pc, tt_sud_host_entry32, tt_sud_host_entry32_end)) {
+        tt_syscall_pc_set(pc);
+        return;
+    }
+    if (!sp_known) {   /* (a libc whose jmp_buf is not known: as before, the innermost window is left) */
+        if (__atomic_load_n(&tt_sud_selector, __ATOMIC_RELAXED)) return;
         if (tt_sud_sp && tt_sud_sp > tt_sud_resume) tt_sud_sp--;
-        left = true;
     } else {
-        uintptr_t to = jb_sp(env);
         stack_t ss;
         bool on_alt = !sigaltstack(NULL, &ss) && (ss.ss_flags & SS_ONSTACK);
-        auto alt = [&](uintptr_t x) { return on_alt && x - (uintptr_t)ss.ss_sp < ss.ss_size; };
-        /* a window whose frames the jump drops: on the same stack below the target, or on the signal stack when the
-         * target is not */
-        auto gone = [&](uintptr_t w) { return alt(w) == alt(to) ? w <= to : alt(w); };
+        /* which stack: 1 the signal stack, 2 the thread's own, 3 the current fiber's (the TEB's bounds), 0 another
+         * (a coroutine's: the frames left there may come back) */
+        uintptr_t flo = *(uintptr_t *)(tt_teb() + TEB_DeallocationStack), fhi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
+        auto which = [&](uintptr_t x) {
+            if (on_alt && x - (uintptr_t)ss.ss_sp < ss.ss_size) return 1;
+            if (x - sud_stk_lo < sud_stk_hi - sud_stk_lo) return 2;
+            if (fhi > flo && x - flo < fhi - flo) return 3;
+            return 0;
+        };
+        int wt = which(to);
+        /* a window whose frames the jump drops: on the same known stack below the target, or on the signal stack when
+         * the target is on a thread or fiber stack. A target anywhere else gives up none (review 185 M1: a coroutine
+         * stack above the thread's took a window's slot that was still in use) */
+        auto gone = [&](uintptr_t w) { int ww = which(w); return ww && (ww == wt ? w <= to : ww == 1 && wt > 1); };
         /* innermost first */
-        while (tt_sud_sp && tt_sud_sp > tt_sud_resume && gone(tt_sud_rsp[tt_sud_sp - tt_sud_resume - 1])) { tt_sud_sp--; left = true; }
-        if (tt_sud_rsp32 && gone(tt_sud_rsp32)) { tt_sud_rsp32 = 0; left = true; }
+        while (tt_sud_sp && tt_sud_sp > tt_sud_resume && gone(tt_sud_rsp[tt_sud_sp - tt_sud_resume - 1])) tt_sud_sp--;
+        if (tt_sud_rsp32 && gone(tt_sud_rsp32)) tt_sud_rsp32 = 0;
     }
-    if (left) __atomic_store_n(&tt_sud_selector, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&tt_sud_selector, 1, __ATOMIC_RELAXED);
 }
+static void sud_longjmp_leave(const struct __jmp_buf_tag *env) { sud_leave(jb_sp_ok ? jb_sp(env) : 0, jb_sp_ok, 0); }
 typedef void (*jmp_fn)(struct __jmp_buf_tag *, int);
 static const char *const jmp_names[4] = { "longjmp", "_longjmp", "siglongjmp", "__longjmp_chk" };
 static jmp_fn real_jmp[4];   /* libc's longjmp, _longjmp, siglongjmp, __longjmp_chk: resolved before main (signal handlers call them) */
@@ -455,10 +476,17 @@ static bool jb_check(void)
     jb_guard = ror17(b[6]) ^ known[0];
     return (ror17(b[7]) ^ jb_guard) == known[1];   /* JB_PC */
 }
+static void *real_setctx, *real_swapctx;   /* libc's setcontext and swapcontext */
+static void load_ctx_fns(void)
+{
+    if (!real_setctx) real_setctx = dlsym(RTLD_NEXT, "setcontext");
+    if (!real_swapctx) real_swapctx = dlsym(RTLD_NEXT, "swapcontext");
+}
 __attribute__((constructor)) static void load_jmp_fns(void)
 {
     for (int i = 0; i < 4; i++) if (!real_jmp[i]) real_jmp[i] = (jmp_fn)dlsym(RTLD_NEXT, jmp_names[i]);
     jb_sp_ok = jb_check();
+    load_ctx_fns();
 }
 /* libc's function i; before the constructor ran (a library constructor's SIGILL probe that longjmps): looked up now
  * (review 172 M2: it aborted). That thread holds the dynamic linker's recursive load lock already. */
@@ -482,6 +510,32 @@ __attribute__((visibility("default"))) void _longjmp(struct __jmp_buf_tag *env, 
 __attribute__((visibility("default"))) void siglongjmp(struct __jmp_buf_tag *env, int val) noexcept { jump(2, env, val); }
 __attribute__((visibility("default"))) void __longjmp_chk(struct __jmp_buf_tag *env, int val) noexcept { jump(3, env, val); }
 void tt_real_siglongjmp(struct __jmp_buf_tag *env, int val) { real_jmp_fn(2)(env, val); __builtin_unreachable(); }
+}
+/* setcontext and swapcontext, the same for a host signal handler that leaves by them (review 172 L2: the selector stayed
+ * at ALLOW). swapcontext keeps the frames it leaves (it may come back): it gives up no slot. */
+typedef int (*setctx_fn)(const ucontext_t *);
+typedef int (*swapctx_fn)(ucontext_t *, const ucontext_t *);
+static void *real_ctx_fn(void **slot, const char *name)
+{
+    void *f = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    if (!f) { f = dlsym(RTLD_NEXT, name); if (!f) abort(); __atomic_store_n(slot, f, __ATOMIC_RELAXED); }
+    return f;
+}
+extern "C" {
+__attribute__((visibility("default"))) int setcontext(const ucontext_t *ucp) noexcept
+{
+    sud_leave((uintptr_t)ucp->uc_mcontext.gregs[REG_RSP], true, (uintptr_t)ucp->uc_mcontext.gregs[REG_RIP]);
+    return ((setctx_fn)real_ctx_fn(&real_setctx, "setcontext"))(ucp);
+}
+__attribute__((visibility("default"))) int swapcontext(ucontext_t *oucp, const ucontext_t *ucp) noexcept
+{
+    if (sud_on && tt_sud_sp) {
+        uintptr_t pc = (uintptr_t)ucp->uc_mcontext.gregs[REG_RIP];
+        if (in_span(pc, tt_sud_host_entry, tt_sud_host_popped) || in_span(pc, tt_sud_host_entry32, tt_sud_host_entry32_end)) tt_syscall_pc_set(pc);
+        else __atomic_store_n(&tt_sud_selector, 1, __ATOMIC_RELAXED);
+    }
+    return ((swapctx_fn)real_ctx_fn(&real_swapctx, "swapcontext"))(oucp, ucp);
+}
 }
 /* For SuspendThread's stop (process.cpp pc_no_stop) on the calling thread: 0 not in the host entries; 1 on their
  * system call (about to make it, put back on it to restart it, or just returned from it), *caller the host code
@@ -520,6 +574,50 @@ void tt_syscall_redirect(void *ucv, uintptr_t resume)
     g[REG_R11] = (greg_t)resume;
     g[REG_RIP] = (greg_t)(uintptr_t)tt_sud_nt_entry;
 }
+/* host code's system call made inside the SIGSYS handler: what goes on after it is pc, its result in rax (rcx and r11
+ * as the instruction leaves them). rt_sigprocmask acts on the mask the handler's return puts back; a new thread or
+ * a vfork cannot be made from here */
+static void sud_call_here(ucontext_t *uc, uintptr_t pc)
+{
+    greg_t *g = uc->uc_mcontext.gregs;
+    static int once;
+    if (!__atomic_exchange_n(&once, 1, __ATOMIC_RELAXED)) {
+        static const char msg[] = "titania: syscall: host system calls nested too deeply: made in the SIGSYS handler\n";
+        ssize_t w = write(2, msg, sizeof msg - 1); (void)w;
+    }
+    long nr = (long)g[REG_RAX], r;
+    if (nr == SYS_clone || nr == SYS_clone3 || nr == SYS_vfork) {
+        static const char msg[] = "titania: syscall: clone nested too deeply (tt_sud_resume overflow): abort\n";
+        ssize_t w = write(2, msg, sizeof msg - 1); (void)w;
+        abort();
+    }
+    if (nr == SYS_rt_sigprocmask) {
+        int how = (int)g[REG_RDI];
+        const uint64_t *set = (const uint64_t *)g[REG_RSI];
+        uint64_t *old = (uint64_t *)g[REG_RDX], m;
+        memcpy(&m, &uc->uc_sigmask, sizeof m);
+        r = 0;
+        if (g[REG_R10] != 8) r = -EINVAL;
+        else if (set && how != SIG_BLOCK && how != SIG_UNBLOCK && how != SIG_SETMASK) r = -EINVAL;
+        else {
+            if (old) *old = m;
+            if (set) {
+                uint64_t n = how == SIG_BLOCK ? m | *set : how == SIG_UNBLOCK ? m & ~*set : *set;
+                n &= ~((1ull << (SIGKILL - 1)) | (1ull << (SIGSTOP - 1)));
+                memcpy(&uc->uc_sigmask, &n, sizeof n);
+            }
+        }
+    } else {
+        int e = errno;
+        r = syscall(nr, g[REG_RDI], g[REG_RSI], g[REG_RDX], g[REG_R10], g[REG_R8], g[REG_R9]);
+        if (r == -1) r = -errno;
+        errno = e;
+    }
+    g[REG_RAX] = (greg_t)r;
+    g[REG_RCX] = (greg_t)pc;
+    g[REG_R11] = g[REG_EFL];
+    g[REG_RIP] = (greg_t)pc;
+}
 static void sigsys_handler(int sig, siginfo_t *si, void *ucv)
 {
     ucontext_t *uc = (ucontext_t *)ucv;
@@ -533,6 +631,26 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ucv)
     }
     greg_t *g = uc->uc_mcontext.gregs;
     uintptr_t pc = (uintptr_t)g[REG_RIP];   /* after the instruction (2 bytes, either form) */
+    /* a window's own system call at BLOCK: a host handler that interrupted it left by setcontext, swapcontext or a
+     * longjmp inside itself and reset the selector. The window still holds its slot: ALLOW, and again (repeated
+     * through the entry the int 0x80 form would jump to itself for ever) */
+    if (pc - 2 == (uintptr_t)tt_sud_host_syscall || pc - 2 == (uintptr_t)tt_sud_host_int80) {
+        /* the window never moves rsp: its rsp is the one its slot recorded. Anything else (the program jumped there
+         * with its own registers, two windows left out of order) never runs at ALLOW nor as host code's call: an
+         * execute access violation there, which the program gets when it called it (review 185 M2) */
+        uintptr_t rsp = (uintptr_t)g[REG_RSP];
+        bool held = pc - 2 == (uintptr_t)tt_sud_host_syscall
+            ? tt_sud_sp && tt_sud_sp > tt_sud_resume && tt_sud_rsp[tt_sud_sp - tt_sud_resume - 1] == rsp
+            : tt_sud_rsp32 && tt_sud_rsp32 == rsp;
+        g[REG_RIP] = (greg_t)(pc - 2);
+        if (held) { __atomic_store_n(&tt_sud_selector, 0, __ATOMIC_RELAXED); return; }
+        extern void tt_fault_exec(void *ucv);   /* seh.cpp */
+        tt_fault_exec(ucv);
+        if ((uintptr_t)g[REG_RIP] != pc - 2) return;
+        static const char msg[] = "titania: syscall: a host system call entry reached without its slot: abort\n";
+        ssize_t w = write(2, msg, sizeof msg - 1); (void)w;
+        abort();
+    }
     if (si->si_arch != 0xC000003E) {        /* int 0x80 (AUDIT_ARCH_I386) */
         /* in the program's code a #GP on Windows: the access violation (bug: it ran as a Linux system call). Host code's,
          * or a fault nobody takes (the instruction would come back here): a Linux system call */
@@ -555,11 +673,11 @@ static void sigsys_handler(int sig, siginfo_t *si, void *ucv)
     uintptr_t *sp = tt_sud_sp;
     if (!sp) sp = tt_sud_resume;
     if (sp >= tt_sud_resume + SUD_NEST) {
-        /* nested deeper than any signal handler goes: a leak, never a wild jump (review 127: the 9th level overwrote the
-         * 8th's slot, which then went on at the 7th's address) */
-        static const char msg[] = "titania: syscall: host system calls nested too deeply (tt_sud_resume overflow): abort\n";
-        ssize_t w = write(2, msg, sizeof msg - 1); (void)w;
-        abort();
+        /* nested deeper than any signal handler goes (slots leaked by windows left for good): never a wild jump (review
+         * 127: the 9th level overwrote the 8th's slot, which then went on at the 7th's address). The call is made
+         * here, through libc's syscall() (in the range), and the code goes on after it (review 185 L1) */
+        sud_call_here(uc, pc);
+        return;
     }
     *sp = pc;
     tt_sud_rsp[sp - tt_sud_resume] = (uintptr_t)g[REG_RSP];
@@ -642,6 +760,12 @@ void tt_syscall_thread_init(void)
      * the process (the kernel forces the signal, at its default action) */
     sigset_t s; sigemptyset(&s); sigaddset(&s, SIGSYS);
     pthread_sigmask(SIG_UNBLOCK, &s, NULL);
+    pthread_attr_t a;
+    if (pthread_getattr_np(pthread_self(), &a) == 0) {
+        void *lo; size_t sz;
+        if (!pthread_attr_getstack(&a, &lo, &sz)) { sud_stk_lo = (uintptr_t)lo; sud_stk_hi = (uintptr_t)lo + sz; }
+        pthread_attr_destroy(&a);
+    }
     tt_sud_sp = tt_sud_resume;
     tt_sud_selector = 1;   /* SYSCALL_DISPATCH_FILTER_BLOCK, for the thread's life */
     if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, sud_lo, sud_len, &tt_sud_selector)) {
@@ -710,6 +834,7 @@ void tt_syscall_thread_init(void) {}
 void tt_syscall_pc_set(uintptr_t) {}
 void tt_syscall_context_moved(uintptr_t, uintptr_t) {}
 long tt_syscall_resume_depth(void) { return 0; }
+uintptr_t tt_syscall_host_syscall_pc(void) { return 0; }
 int tt_syscall_host_entry_pc(uintptr_t, uintptr_t *) { return 0; }
 bool tt_syscall_dispatch_active(void) { return false; }
 /* (no longjmp of the executable's own on i386: libc's) */

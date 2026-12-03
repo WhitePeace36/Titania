@@ -2870,6 +2870,7 @@ static WINAPI LONG tt_TitaniaRegionTest(int op, DWORD arg)
     }
     if (op == 42) { extern char tt_sud_host_entry[]; return (LONG)(uint32_t)(uintptr_t)tt_sud_host_entry; }
     if (op == 43) { extern long tt_syscall_resume_depth(void); return (LONG)tt_syscall_resume_depth(); }   /* resume slots in use */
+    if (op == 44) { extern uintptr_t tt_syscall_host_syscall_pc(void); return (LONG)(uint32_t)(tt_syscall_host_syscall_pc() >> (arg ? 32 : 0)); }   /* the host entry's syscall (arg 0 low, 1 high half) */
     if (op == 44) {   /* stops in the host entry answer "busy" and fault under tt_unwind_guard (arg 1) or not (0): the faults so far */
         __atomic_store_n(&guard_fault_test, arg ? 1 : 0, __ATOMIC_RELAXED);
         return __atomic_load_n(&guard_faults, __ATOMIC_RELAXED);

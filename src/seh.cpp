@@ -1097,6 +1097,23 @@ void tt_fault_gp(void *ucv, uint16_t err)
     fault_handler(SIGSEGV, &si, ucv);
 }
 
+/* syscall.cpp: the runtime's own system call instruction reached without the state that goes with it (the program
+ * jumped there): the execute access violation Windows gives for a jump into memory that is not the program's, the
+ * program's when it called it (fault_handler decides by the return address at [rsp]) */
+void tt_fault_exec(void *ucv)
+{
+    ucontext_t *uc = (ucontext_t *)ucv;
+    unsigned long gs = 0;
+    syscall(SYS_arch_prctl, ARCH_GET_GS, &gs);
+    if (!gs) return;
+    siginfo_t si;
+    memset(&si, 0, sizeof si);
+    si.si_signo = SIGSEGV; si.si_code = SEGV_MAPERR;   /* (not ACCERR: no guard page or stack zone of the runtime's) */
+    si.si_addr = (void *)uc->uc_mcontext.gregs[REG_RIP];
+    uc->uc_mcontext.gregs[REG_ERR] = 0x14;   /* user, instruction fetch */
+    uc->uc_mcontext.gregs[REG_TRAPNO] = 14;
+    fault_handler(SIGSEGV, &si, ucv);
+}
 /* ------------------------------------------------------------------ stack dumps (hang debugging) */
 /* Each Titania thread, on SIG_STACKDUMP, logs its Windows-side stack: module+offset per frame,
  * walked with the same unwinder exceptions use. Host frames (Titania itself) end a walk. */
