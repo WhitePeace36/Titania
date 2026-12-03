@@ -1115,8 +1115,8 @@ void tt_thread_unref(tt_thread *t)
 {
     if (__atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL)) return;
     tt_dr_clear(t);   /* its breakpoints' descriptors, also when it did not end by itself (TerminateThread; review 157 L7) */
-    free(t->susp_ctx); free(t->init_ctx); free(t->description);
-    t->susp_ctx = NULL; t->init_ctx = NULL; t->description = NULL;
+    free(t->susp_ctx); free(t->susp_shown); free(t->init_ctx); free(t->description);
+    t->susp_ctx = NULL; t->susp_shown = NULL; t->init_ctx = NULL; t->description = NULL;
     tt_nosuspend_enter();
     pthread_mutex_lock(&thread_pool_lock);
     t->reap_next = thread_pool; thread_pool = t;
@@ -2269,6 +2269,59 @@ static bool so_show_return(tt_thread *t, void *uc)
     CTX_PC(t->susp_ctx) = (uintptr_t)t->so_ret;
     return true;
 }
+/* susp_ctx and susp_shown are written by the stopping thread's handler and by context calls on other threads: each
+ * side holds this for the copy (the context calls inside a no-suspend region, so a holder is never stopped).
+ * 0 free, 1 held, 2 held with a sleeper. A short spin, then the futex (async-signal-safe): a waiter of higher
+ * priority (an SCHED_RR thread) on the holder's CPU must not spin forever on a holder it keeps from running. */
+static void susp_ctx_lock(tt_thread *t)
+{
+    uint32_t c = 0;
+    for (int i = 0; i < 100; i++, c = 0) {
+        if (__atomic_compare_exchange_n(&t->susp_ctx_busy, &c, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+        __builtin_ia32_pause();
+    }
+    while (__atomic_exchange_n(&t->susp_ctx_busy, 2, __ATOMIC_ACQUIRE) != 0) futex_op(&t->susp_ctx_busy, FUTEX_WAIT_PRIVATE, 2, NULL);
+}
+static void susp_ctx_unlock(tt_thread *t)
+{
+    if (__atomic_exchange_n(&t->susp_ctx_busy, 0, __ATOMIC_RELEASE) == 2) futex_op(&t->susp_ctx_busy, FUTEX_WAKE_PRIVATE, 1, NULL);
+}
+/* A SetThreadContext on a thread whose context was taken inside a no-suspend region takes effect where the thread
+ * really stops, when it leaves the region (as Windows applies one made while the thread is in a system call on its
+ * return to user mode): only the registers the program changed from what it was shown go into the stop's context.
+ * Bug: the whole context taken inside the region was applied there, a GetThreadContext/SetThreadContext round trip
+ * sent the thread back into the region with a stack that had moved on and a region count already down: it jumped
+ * to a stale return address (i386 process test under load: "execute of address 0") or ran on unprotected. */
+/* an FXSAVE image, field by field: the x87 control/status/tag words, the instruction and operand pointers, MXCSR,
+ * then each ST and XMM register (16 bytes each). (Bug: compared as one block, changing one XMM register also
+ * applied every other floating-point register taken inside the region.) */
+static void fx_merge(uint8_t *now, const uint8_t *set, const uint8_t *shown)
+{
+    static const uint8_t span[][2] = { {0, 2}, {2, 2}, {4, 2}, {6, 2}, {8, 8}, {16, 8}, {24, 4}, {28, 4} };
+    for (auto &f : span) if (memcmp(set + f[0], shown + f[0], f[1])) memcpy(now + f[0], set + f[0], f[1]);
+    for (unsigned o = 32; o < 416; o += 16) if (memcmp(set + o, shown + o, 16)) memcpy(now + o, set + o, 16);
+}
+static void context_merge(CONTEXT *now, const CONTEXT *set, const CONTEXT *shown)
+{
+#define CM_REG(f) if (set->f != shown->f) now->f = set->f
+#ifdef __x86_64__
+    static_assert(sizeof now->FltSave == 512, "FXSAVE image");
+    CM_REG(Rax); CM_REG(Rcx); CM_REG(Rdx); CM_REG(Rbx); CM_REG(Rsp); CM_REG(Rbp); CM_REG(Rsi); CM_REG(Rdi);
+    CM_REG(R8); CM_REG(R9); CM_REG(R10); CM_REG(R11); CM_REG(R12); CM_REG(R13); CM_REG(R14); CM_REG(R15);
+    CM_REG(Rip); CM_REG(EFlags); CM_REG(MxCsr);
+    fx_merge((uint8_t *)&now->FltSave, (const uint8_t *)&set->FltSave, (const uint8_t *)&shown->FltSave);
+#else
+    CM_REG(Eax); CM_REG(Ecx); CM_REG(Edx); CM_REG(Ebx); CM_REG(Esp); CM_REG(Ebp); CM_REG(Esi); CM_REG(Edi);
+    CM_REG(Eip); CM_REG(EFlags);
+    CM_REG(FloatSave.ControlWord); CM_REG(FloatSave.StatusWord); CM_REG(FloatSave.TagWord); CM_REG(FloatSave.ErrorOffset);
+    CM_REG(FloatSave.ErrorSelector); CM_REG(FloatSave.DataOffset); CM_REG(FloatSave.DataSelector); CM_REG(FloatSave.Cr0NpxState);
+    for (unsigned o = 0; o < sizeof now->FloatSave.RegisterArea; o += 10)   /* ST0-7, 10 bytes each */
+        if (memcmp(set->FloatSave.RegisterArea + o, shown->FloatSave.RegisterArea + o, 10))
+            memcpy(now->FloatSave.RegisterArea + o, set->FloatSave.RegisterArea + o, 10);
+    fx_merge(now->ExtendedRegisters, set->ExtendedRegisters, shown->ExtendedRegisters);
+#endif
+#undef CM_REG
+}
 /* tt_thread.susp_in: 0 running; 1 stopped in the handler, susp_ctx saved; 2 saw the request inside a no-suspend
  * region and stops when it leaves it; 3 busy inside libc, signal again; 4 counted as stopped while it waits
  * inside a region holding more than what it waits for (it stops itself when it comes out) */
@@ -2284,7 +2337,12 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
          * it leaves it. */
         if (!(tt_ns_blocked && tt_nosuspend == 1 && in_waiting_syscall(ucv))) {
             tt_suspend_pending = 1;
-            if (!t->susp_dirty) { tt_ucontext_to_context(ucv, t->susp_ctx); so_show_return(t, ucv); }   /* what GetThreadContext shows if it never gets out */
+            susp_ctx_lock(t);
+            if (!t->susp_dirty && !t->susp_seen) {   /* what GetThreadContext shows if it never gets out */
+                tt_ucontext_to_context(ucv, t->susp_ctx); so_show_return(t, ucv);
+                if (t->susp_shown) { memcpy(t->susp_shown, t->susp_ctx, sizeof *t->susp_shown); t->susp_rgn = true; }
+            }
+            susp_ctx_unlock(t);
             __atomic_store_n(&t->susp_in, tt_ns_blocked ? 4 : 2, __ATOMIC_RELEASE);
             if (tt_ns_blocked)   /* runs none of the program's code before it stops itself; the suspender may hold what it waits for */
                 __atomic_store_n(&t->susp_ack, __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
@@ -2305,8 +2363,15 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         return;
     }
     int saved_errno = errno;
-    if (!t->susp_dirty) tt_ucontext_to_context(ucv, t->susp_ctx);   /* (dirty: SetThreadContext came while it was on its way here) */
-    bool at_overflow_return = !t->susp_dirty && so_show_return(t, ucv);
+    susp_ctx_lock(t);
+    /* (dirty: SetThreadContext came while it was on its way here. Seen: a GetThreadContext showed the context taken
+     * inside the region; it stays what the program sees, and a SetThreadContext is merged against it. Bug: the real
+     * stop replaced it but kept the merge, so two GetThreadContext calls returned different contexts and a register
+     * set to a value equal to the stale one (often 0) was dropped.) */
+    bool fresh = !t->susp_dirty && !t->susp_seen;
+    if (fresh) { tt_ucontext_to_context(ucv, t->susp_ctx); t->susp_rgn = false; }
+    bool at_overflow_return = fresh && so_show_return(t, ucv);
+    susp_ctx_unlock(t);
     __atomic_store_n(&t->susp_in, 1, __ATOMIC_SEQ_CST);
     /* declared terminated while it was still inside a region (tt_thread_terminated_at_exit): out of it now (this is
      * its own stop, outside every lock), it leaves its waits and abandons its mutexes itself */
@@ -2323,8 +2388,17 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0) break;
         futex_op(&t->susp_req, FUTEX_WAIT_PRIVATE, (int)r, NULL);
     }
-    if (t->susp_dirty) {
-        tt_context_to_ucontext(t->susp_ctx, ucv); t->susp_dirty = false;
+    susp_ctx_lock(t);
+    bool dirty = t->susp_dirty;
+    if (dirty && t->susp_rgn) {   /* set while it was inside a region: the changes, onto where it stopped */
+        CONTEXT now;
+        tt_ucontext_to_context(ucv, &now);
+        context_merge(&now, t->susp_ctx, t->susp_shown);
+        tt_context_to_ucontext(&now, ucv);
+    } else if (dirty) tt_context_to_ucontext(t->susp_ctx, ucv);
+    t->susp_dirty = t->susp_rgn = t->susp_seen = false;
+    susp_ctx_unlock(t);
+    if (dirty) {
         /* (moved out of tt_sud_host_entry's window: the selector must not stay at ALLOW) */
         { extern void tt_syscall_pc_set(uintptr_t pc); tt_syscall_pc_set(UC_PC(ucv)); }
         /* a context written back with the program counter it was shown: the overflow is still to come */
@@ -2431,6 +2505,7 @@ static DWORD resume_thread(tt_thread *t)
         if (c > 0) {
             DWORD prev_all = (DWORD)c + (t->suspended ? 1 : 0);
             if (__atomic_sub_fetch(&t->susp_count, 1, __ATOMIC_ACQ_REL) == 0) {
+                t->susp_slow = false;   /* (the next suspension waits for its stop again) */
                 __atomic_add_fetch(&t->susp_req, 1, __ATOMIC_ACQ_REL);
                 futex_op(&t->susp_req, FUTEX_WAKE_PRIVATE, 1, NULL);
             }
@@ -2479,6 +2554,7 @@ static bool suspend_begin(tt_thread *t, uint32_t *gen)
 {
     if (__atomic_fetch_add(&t->susp_count, 1, __ATOMIC_ACQ_REL) != 0 || t->suspended) return false;
     if (!t->susp_ctx) t->susp_ctx = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15);
+    if (!t->susp_shown) t->susp_shown = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15);
     t->susp_slow = false;
     *gen = __atomic_add_fetch(&t->susp_req, 1, __ATOMIC_ACQ_REL);
     futex_op(&t->susp_req, FUTEX_WAKE_PRIVATE, 1, NULL);   /* a thread still in the handler acks again */
@@ -2541,7 +2617,8 @@ static DWORD suspend_thread(tt_thread *t, bool locked, DWORD *err)
     return prev;
 }
 /* The test hook (TITANIA_TEST_HOOKS=1) for the no-suspend regions; -1: hooks off or unknown op.
- * op 0: the calling thread stays inside a region for arg ms (what blocking I/O under a lock would do); 0.
+ * op 0: the calling thread stays inside a region for arg ms (what blocking I/O under a lock would do); its region count
+ *       afterwards: 0.
  * op 1: locks and unlocks a recursive mutex that is no region arg times; the number of lookups in the table of
  *       named regions that took (0: the filter in tt_mutex_is_region kept them all away).
  * op 2: how many stops were taken at the return from a libc call; op 3: how often a thread answered "busy".
@@ -2682,7 +2759,7 @@ static WINAPI LONG tt_TitaniaRegionTest(int op, DWORD arg)
         struct timespec ts = { (time_t)(arg / 1000), (long)(arg % 1000) * 1000000 };
         while (nanosleep(&ts, &ts) < 0 && errno == EINTR) { }
         tt_nosuspend_leave();
-        return 0;
+        return tt_nosuspend;   /* 0: the region count came back to where it was */
     }
     if (op == 1) {
         static pthread_mutex_t pool[64];
@@ -2753,6 +2830,21 @@ static WINAPI LONG tt_TitaniaRegionTest(int op, DWORD arg)
     }
     if (op == 42) { extern char tt_sud_host_entry[]; return (LONG)(uint32_t)(uintptr_t)tt_sud_host_entry; }
 #endif
+    if (op == 43) {   /* context_merge: one XMM register changed, every other register keeps its live value */
+        static CONTEXT now, set, shown, live;
+        memset(&shown, 0x11, sizeof shown); memset(&live, 0x22, sizeof live);
+        set = shown; now = live;
+#ifdef __x86_64__
+        memset(&set.FltSave.XmmRegisters[3], 0x33, 16);
+        context_merge(&now, &set, &shown);
+        CONTEXT want = live; memset(&want.FltSave.XmmRegisters[3], 0x33, 16);
+#else
+        memset(set.ExtendedRegisters + 160 + 3 * 16, 0x33, 16);
+        context_merge(&now, &set, &shown);
+        CONTEXT want = live; memset(want.ExtendedRegisters + 160 + 3 * 16, 0x33, 16);
+#endif
+        return memcmp(&now, &want, sizeof now) ? 1 : 0;
+    }
     return -1;
 }
 static WINAPI BOOL tt_GetThreadPriorityBoost(HANDLE h, BOOL *disabled)
@@ -2825,16 +2917,26 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set)
         struct timespec nap = { 0, 50000 };
         nanosleep(&nap, NULL);
     }
-    if (!set) { DWORD f = c->ContextFlags; memcpy(c, t->susp_ctx, sizeof *c); c->ContextFlags = f; }
+    /* (the program's buffer is copied outside the lock: a fault there must not leave it held. In a region: the handler
+     * of a thread that stops now waits for the copy, and its holder is not stopped meanwhile.) */
+    DWORD f = c->ContextFlags;
+    CONTEXT mine;
+    if (set) memcpy(&mine, c, sizeof mine);   /* (memcpy: the program's may be less aligned) */
+    tt_nosuspend_enter();
+    susp_ctx_lock(t);
+    if (!set) { mine = *t->susp_ctx; if (t->susp_rgn) t->susp_seen = true; }
     else {
-        DWORD f = c->ContextFlags; CONTEXT *s = t->susp_ctx;
+        CONTEXT *s = t->susp_ctx;
         extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
         DWORD had = t->susp_dirty ? s->ContextFlags : 0;
-        tt_context_copy(s, c, f);
+        tt_context_copy(s, &mine, f);
         /* (bug: a second call with other flags replaced the first one's, whose registers were then not applied) */
         s->ContextFlags = had | f;
         t->susp_dirty = true;
     }
+    susp_ctx_unlock(t);
+    tt_nosuspend_leave();
+    if (!set) { memcpy(c, &mine, sizeof mine); c->ContextFlags = f; }
     if (temp) resume_thread(t);
     return 0;
 }

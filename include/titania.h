@@ -364,6 +364,10 @@ typedef struct tt_thread {
     uint32_t susp_in;               /* 1 while the thread sits in the suspend handler with susp_ctx saved */
     CONTEXT *susp_ctx;              /* its registers while suspended (16-byte aligned) */
     bool susp_dirty;                /* SetThreadContext changed susp_ctx: apply on resume */
+    bool susp_rgn;                  /* this suspension's context was taken inside a no-suspend region (susp_shown) */
+    bool susp_seen;                 /* a GetThreadContext returned this suspension's in-region context (it stays the view) */
+    uint32_t susp_ctx_busy;         /* lock (spin, then futex): susp_ctx/susp_shown being read or written (the handler and context calls) */
+    CONTEXT *susp_shown;            /* the context taken inside the region, as GetThreadContext showed it (16-byte aligned) */
     bool susp_slow;                 /* a context call waited 250 ms for the real stop of this suspension in vain */
     bool susp_dl;                   /* its last "busy" answer was for a dynamic-linker lock it holds (suspend_wait backs off) */
     CONTEXT *init_ctx;              /* created suspended, not started: the initial context after a SetThreadContext (suspend_lock) */
