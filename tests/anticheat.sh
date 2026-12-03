@@ -372,6 +372,31 @@ if [ "$WARCH" = x86_64 ] && [ -x "$B32/titania" ] && [ -f "$B32/tests/anticheat.
     EXE32=$(w "$(cd "$B32/tests" && pwd)/anticheat.exe")
     out=$(cd "$T" && HOME="$EMPTY" TITANIA_SYSCALL_DISPATCH=0 "$B32/wine-preloader" "$B32/wine" "$EXE" launch "\"$EXE32\" cmdline" 2>"$T/err" | tr -d '\r')
     ck "a 32-bit child of that game runs as the 32-bit titania" 'printf "%s" "$out" | grep -q "^SELF $B32/titania$" && ! printf "%s" "$out" | grep -q "^SELF .*preloader$"'
+    # 15c. What a 32-bit bootstrapper really runs for a 64-bit game (traced with BattleBit Remastered): "<i386>/wine64-preloader
+    #     <i386>/wine64 Z:\...\game.exe", as Proton's i386-unix holds its 64-bit preloader too (bug: no such file, the
+    #     launcher waited forever). It is the 64-bit runtime, and its unix libraries get the 64-bit ntdll.so, not the
+    #     32-bit one beside it (bug: "wrong ELF class", no unix library loaded).
+    out=$(cd "$T" && HOME="$EMPTY" TITANIA_SYSCALL_DISPATCH=0 "$B32/wine64-preloader" "$B32/wine64" "$EXE" cmdline one 2>"$T/err" | tr -d '\r')
+    ck "32-bit dir's wine64-preloader wine64 Z:\\...\\x64.exe: runs in the 64-bit runtime under that name" 'printf "%s" "$out" | grep -q "^SELF $B32/wine64-preloader$" && printf "%s" "$out" | grep -qi "^MODULE Z:.*anticheat.exe$" && printf "%s" "$out" | grep -q "^ARGC 1$"'
+    if [ -f "$B/tests/unixcall.exe" ]; then
+        UC=$(w "$(cd "$B/tests" && pwd)/unixcall.exe")
+        out=$(cd "$B/tests" && HOME="$EMPTY" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 "$B32/wine64-preloader" "$B32/wine64" "$UC" 2>"$T/err" | tr -d '\r')
+        ck "... and its unix libraries load (the 64-bit ntdll.so)" 'printf "%s" "$out" | grep -q "^UNIXCALL OK"'
+        # the same with a copy, not a hard link (a tool directory copied without links): the 64-bit ntdll.so by
+        # its ELF class (review 207 M1: the 32-bit one beside it loaded)
+        CP=$T/Copied; mkdir -p "$CP/i386" "$CP/x86_64"
+        cp "$B/titania" "$CP/i386/wine64-preloader"; cp "$B32/ntdll.so" "$CP/i386/"
+        cp "$B/titania" "$CP/x86_64/titania"; cp "$B/ntdll.so" "$CP/x86_64/"
+        out=$(cd "$B/tests" && HOME="$EMPTY" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 "$CP/i386/wine64-preloader" "$CP/i386/wine64" "$UC" 2>"$T/err" | tr -d '\r')
+        ck "... and from a copied tool directory (no hard link)" 'printf "%s" "$out" | grep -q "^UNIXCALL OK"'
+    fi
+    # ... and a 64-bit program that game's 32-bit child starts runs as the 64-bit titania, not as the 32-bit
+    # directory's wine64-preloader (review 207 L1)
+    if [ -f "$B32/tests/anticheat.exe" ]; then
+        EXE32=$(w "$(cd "$B32/tests" && pwd)/anticheat.exe")
+        out=$(cd "$T" && HOME="$EMPTY" TITANIA_SYSCALL_DISPATCH=0 "$B32/wine64-preloader" "$B32/wine64" "$EXE" launch "\"$EXE32\" launch \"\\\"$EXE\\\" cmdline\"" 2>"$T/err" | tr -d '\r')
+        ck "a 64-bit grandchild through a 32-bit child of that game runs as the 64-bit titania" 'printf "%s" "$out" | grep -q "^SELF $R$" && ! printf "%s" "$out" | grep -q "^SELF .*preloader$"'
+    fi
 fi
 # 16. Processes running under a preloader name, or as this runtime's file under another name, stay in the process
 #     list in a dev tree whose path has no "titania" (review 117 M2: .../Titania/build/wine64-preloader counted as

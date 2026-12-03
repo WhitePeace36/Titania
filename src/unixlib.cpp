@@ -27,6 +27,9 @@
  */
 #include "titania.h"
 #include <dlfcn.h>
+#include <elf.h>
+#include <fcntl.h>
+#include <string.h>
 #include <setjmp.h>
 #include <stdarg.h>
 #include <sys/stat.h>
@@ -54,17 +57,50 @@ template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_
 bool exists(const std::string &p) { struct stat st; return !stat(p.c_str(), &st) && S_ISREG(st.st_mode); }
 std::string dir_of(const std::string &p) { size_t s = p.find_last_of('/'); return s == std::string::npos ? "." : p.substr(0, s); }
 
-/* the directory of the titania binary: our ntdll.so lives there */
+/* The directory of this architecture's titania binary: our ntdll.so lives there. Usually that of /proc/self/exe; but
+ * the 64-bit runtime also runs as the 32-bit directory's wine64-preloader (a hard link, or a copy where the tool
+ * directory was copied without links: a 32-bit EOS bootstrapper starts its 64-bit game as "<its directory>/wine64-preloader",
+ * docs/ANTICHEAT.md), where ntdll.so is the 32-bit one (bug: no unix library loaded in that game, "wrong ELF class").
+ * So the directory is the one whose "titania" is this file; else (a copy) the first whose ntdll.so is of this
+ * runtime's ELF class (review 207 M1). The 32-bit runtime runs only from its own directory. */
+static bool ntdll_class_ok(const std::string &d)
+{
+    unsigned char id[EI_NIDENT];
+    int fd = open((d + "/ntdll.so").c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    bool ok = read(fd, id, sizeof id) == (ssize_t)sizeof id && !memcmp(id, ELFMAG, SELFMAG) && id[EI_CLASS] == (TT_64 ? ELFCLASS64 : ELFCLASS32);
+    close(fd);
+    return ok;
+}
+} // namespace
+std::string tt_runtime_dir()
+{
+    char self[4096];
+    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (n <= 0) return "";
+    self[n] = 0;
+    std::string dir = dir_of(self);
+    if (!TT_64) return dir;
+    std::string base = dir.substr(dir.find_last_of('/') + 1);
+    std::string cands[3] = { dir, dir + "/../x86_64" };
+    if (!base.compare(0, 7, "build32")) cands[2] = dir + "/../build" + base.substr(7);   /* build32 -> build, build32-asan -> build-asan */
+    struct stat me, st;
+    if (!stat("/proc/self/exe", &me))
+        for (auto &d : cands)
+            if (!d.empty() && !stat((d + "/titania").c_str(), &st) && st.st_dev == me.st_dev && st.st_ino == me.st_ino) return d;
+    for (auto &d : cands)
+        if (!d.empty() && ntdll_class_ok(d)) return d;
+    return dir;
+}
+namespace {
 bool load_shim()
 {
     static int state;                      /* 0 untried, 1 ok, -1 failed (under libs_lock) */
     if (state) return state > 0;
-    char self[4096];
-    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
     state = -1;
-    if (n <= 0) return false;
-    self[n] = 0;
-    std::string shim = dir_of(self) + "/ntdll.so";
+    std::string dir = tt_runtime_dir();
+    if (dir.empty()) return false;
+    std::string shim = dir + "/ntdll.so";
     if (dlopen(shim.c_str(), RTLD_NOW | RTLD_GLOBAL)) state = 1;
     else tt_log("unixlib: %s: %s\n", shim.c_str(), dlerror());
     return state > 0;

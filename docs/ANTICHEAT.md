@@ -125,10 +125,13 @@ follows the new process with ptrace and sets up the anti-cheat in it. When `/pro
 - `make` (`build/wine64-preloader`), `make install` (`<libdir>/titania/x86_64/wine64-preloader`) and the Steam tool
   (`titania/x86_64/wine64-preloader`) put a hard link of the 64-bit runtime under that name next to it (a hard link:
   `/proc/self/exe` resolves symbolic links). It is the same file; nothing else is installed. The 32-bit runtime has
-  `wine-preloader` the same way (`build32/`, `i386/`): a 32-bit bootstrapper runs under Proton as
-  `.../i386-unix/wine-preloader` and starts its game as `<that> <same directory>/wine ...` (from Proton's i386-unix
-  layout; not traced live); it is handed to the 32-bit runtime first, then runs as that link (a 64-bit game it starts
-  is handed back to the 64-bit runtime, which runs that game's own children as `titania`).
+  `wine-preloader` the same way (`build32/`, `i386/`): a 32-bit bootstrapper (BattleBit Remastered's `EasyAntiCheat.exe`)
+  is handed to the 32-bit runtime first, then runs as that link, as under Proton as `.../i386-unix/wine-preloader`. It
+  starts a 64-bit game as `<same directory>/wine64-preloader <same directory>/wine64 Z:\...\game.exe` (traced live with
+  BattleBit, 2026-12-03; Proton's `i386-unix` holds its 64-bit preloader too), so `build32/` and `i386/` also hold the
+  64-bit runtime as `wine64-preloader` (a hard link; `make` of either architecture makes it when both runtimes exist).
+  Run from there it takes its `ntdll.so` from the directory whose `titania` is this file (`src/unixlib.cpp`), not the
+  32-bit one beside it (its 32-bit children run as `i386/titania`).
 - With `TITANIA_EAC` on (the default), a process whose program is the EOS bootstrapper re-executes itself through that link
   before anything is set up (`src/process.cpp`, `eos_bootstrapper_as_preloader`; only a file with the same inode as
   the running runtime is used; without it Titania says so and the bootstrapper runs as before). Every other program,

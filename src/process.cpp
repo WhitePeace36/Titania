@@ -1292,11 +1292,13 @@ static void run_in_other_runtime(char **argv, const char *exe)
              * children run as titania, not as Wine's preloader (review 184 L1) */
             char *sl = strrchr(me_path, '/');
             size_t bl = sl ? strlen(sl) : 0, k = strlen("-preloader");
-            struct stat ts;
-            if (sl && bl > k && !strcmp(sl + bl - k, "-preloader") && (size_t)(sl - me_path) + sizeof "/titania" <= sizeof me_path) {
-                char own[PATH_MAX];
-                snprintf(own, sizeof own, "%.*s/titania", (int)(sl - me_path), me_path);
-                if (have_me && !stat(own, &ts) && ts.st_dev == me.st_dev && ts.st_ino == me.st_ino) strcpy(me_path, own);
+            /* the runtime's own directory, not the preloader's: the 64-bit runtime also runs as the 32-bit
+             * directory's wine64-preloader, whose "titania" is the 32-bit runtime (review 207 L1) */
+            if (sl && bl > k && !strcmp(sl + bl - k, "-preloader")) {
+                extern std::string tt_runtime_dir();
+                std::string own = tt_runtime_dir() + "/titania";
+                char rp[PATH_MAX];
+                if (own.size() > 8 && !access(own.c_str(), X_OK) && realpath(own.c_str(), rp)) strcpy(me_path, rp);
             }
             setenv(TT_64 ? "TITANIA64" : "TITANIA32", me_path, 0);
         }

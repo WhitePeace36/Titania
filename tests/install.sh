@@ -38,6 +38,7 @@ ck "binary symlink" '[ -L "$D/usr/bin/titania" ] && [ "$(readlink "$D/usr/bin/ti
 ck "runtime and ntdll.so installed" '[ -x "$D/usr/lib/titania/x86_64/titania" ] && [ -f "$D/usr/lib/titania/x86_64/ntdll.so" ]'
 ck "wine64-preloader: a hard link of the runtime (EOS Easy Anti-Cheat)" '[ "$(stat -c %i "$D/usr/lib/titania/x86_64/titania")" = "$(stat -c %i "$D/usr/lib/titania/x86_64/wine64-preloader")" ] && grep -qx /usr/lib/titania/x86_64/wine64-preloader "$M"'
 [ -x "${B}32/titania" ] && ck "i386/wine-preloader: a hard link of the 32-bit runtime (32-bit EOS bootstrapper)" '[ "$(stat -c %i "$D/usr/lib/titania/i386/titania")" = "$(stat -c %i "$D/usr/lib/titania/i386/wine-preloader")" ] && grep -qx /usr/lib/titania/i386/wine-preloader "$M"'
+[ -x "${B}32/titania" ] && ck "i386/wine64-preloader: a hard link of the 64-bit runtime (the 64-bit game of a 32-bit EOS bootstrapper)" '[ "$(stat -c %i "$D/usr/lib/titania/x86_64/titania")" = "$(stat -c %i "$D/usr/lib/titania/i386/wine64-preloader")" ] && grep -qx /usr/lib/titania/i386/wine64-preloader "$M"'
 # every installed file and link is in the manifest, every manifest entry exists
 (cd "$D" && find . \( -type f -o -type l \) | sed 's|^\.||' | grep -v '^/usr/bin/other-tool$' | LC_ALL=C sort) >"$T/files"
 grep -v '/$' "$M" | LC_ALL=C sort >"$T/listed"

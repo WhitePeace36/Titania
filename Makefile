@@ -35,6 +35,9 @@ endif
 ifneq ($(SAN),)
 BUILD   := $(BUILD)-$(SAN)
 endif
+# both architectures' build directories (for the one link between them, below)
+BUILD_64 := build$(if $(SAN),-$(SAN))
+BUILD_32 := build32$(if $(SAN),-$(SAN))
 ifeq ($(SAN),ubsan)
 # alignment: x86 needs none and the runtime reads packed structures in place; vptr needs RTTI; nonnull-attribute:
 # memcpy(d, NULL, 0) (an empty buffer: programs pass it, Windows allows it)
@@ -137,7 +140,11 @@ OBJS := $(SRCS:src/%.cpp=$(BUILD)/%.o) $(BUILD)/seh_asm.o $(PROTO_C:%.c=%.o)
 
 # plain `make` builds the runtime for $(ARCH) (default x86_64); `make all` builds everything
 .DEFAULT_GOAL := runtime
-runtime: $(BUILD)/titania $(BUILD)/ntdll.so $(BUILD)/$(if $(filter i386,$(ARCH)),wine,wine64)-preloader
+PRELOADER := $(if $(filter i386,$(ARCH)),wine,wine64)-preloader
+# the 32-bit build directory also holds the 64-bit runtime as wine64-preloader (below), made by whichever build runs
+# when both runtimes exist
+PRE64_IN32 := $(if $(filter i386,$(ARCH)),$(if $(wildcard $(BUILD_64)/titania),$(BUILD)/wine64-preloader),$(if $(wildcard $(BUILD_32)/titania),$(BUILD_32)/wine64-preloader))
+runtime: $(BUILD)/titania $(BUILD)/ntdll.so $(BUILD)/$(PRELOADER) $(PRE64_IN32)
 ubsan asan:
 	$(MAKE) SAN=$@ runtime test-bins
 all32:
@@ -161,7 +168,11 @@ $(BUILD)/titania: $(OBJS) src/unixlib.dynlist
 
 # the runtime under the name of Wine's preloader (64-bit wine64-preloader, 32-bit wine-preloader), for EOS Easy
 # Anti-Cheat (src/process.cpp eos_bootstrapper_as_preloader): a hard link, /proc/self/exe must name it
-$(BUILD)/wine64-preloader $(BUILD)/wine-preloader: $(BUILD)/titania
+$(BUILD)/$(PRELOADER): $(BUILD)/titania
+	ln -f $< $@
+# a 32-bit EOS bootstrapper starts a 64-bit game as "<its directory>/wine64-preloader <its directory>/wine64 Z:\...\game.exe"
+# (traced with BattleBit Remastered; Proton's i386-unix holds its 64-bit preloader too): the 64-bit runtime, hard linked
+$(BUILD_32)/wine64-preloader: $(BUILD_64)/titania
 	ln -f $< $@
 
 # Wine/Proton unix libraries need "ntdll.so": an empty library with that soname (src/unixlib.cpp)
