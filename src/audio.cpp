@@ -1,5 +1,5 @@
 /*
- * MMDevAPI + WASAPI on PulseAudio's native protocol, which PipeWire serves through pipewire-pulse.
+ * MMDevAPI + WASAPI on PipeWire (src/audio_pw.cpp; Titania has no PulseAudio or ALSA path).
  * This is the audio path Windows games use directly, and also the one native XAudio2/X3DAudio
  * redistributables, Titania's builtin XAudio2/DirectSound/winmm and middleware (FMOD, Wwise,
  * Unity, Unreal) sit on.
@@ -316,7 +316,7 @@ template <class F> void notify_post(F f)
 using tt_audio_be::Volume;
 struct Device {
     int flow = eRender;
-    std::string name;      /* the server's device name (PipeWire node.name = PulseAudio sink/source name); empty: null endpoint */
+    std::string name;      /* the server's device name (PipeWire node.name); empty: null endpoint */
     std::string desc;      /* friendly name */
     std::string id;        /* "{0.0.0.00000000}.{guid}" (render) / "{0.0.1.00000000}.{guid}" (capture), like Windows */
     std::string guid;
@@ -373,6 +373,7 @@ void post_device_event(int kind, const std::string &id, DWORD state, int flow)
             case 0: c->OnDeviceAdded(w); break;
             case 1: c->OnDeviceStateChanged(w, state); break;
             case 2: for (int role = 0; role < 3; role++) c->OnDefaultDeviceChanged(flow, role, w); break;
+            case 3: c->OnPropertyValueChanged(w, PKEY_AudioEngine_DeviceFormat); break;
             }
             c->Release();
         }
@@ -435,8 +436,12 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
     }
     d->desc = desc && *desc ? desc : name;
     d->index = index;
+    unsigned old_rate = d->rate, old_ch = d->channels;
+    DWORD old_mask = d->mask;
     if (rate) d->rate = rate;
     d->channels = ch; d->mask = mask && (unsigned)__builtin_popcount(mask) == ch ? mask : default_mask(ch);
+    /* the engine format changed (the sink now runs at another rate): apps that cache the mix format re-query */
+    bool fmt_changed = !added && be.ready && (d->rate != old_rate || d->channels != old_ch || d->mask != old_mask);
     std::string id = d->id;
     pthread_mutex_unlock(&be.lock);
     bool changed = false;
@@ -455,6 +460,7 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
     }
     if (added) post_device_event(0, id, DEVICE_STATE_ACTIVE, flow);
     if (revived) post_device_event(1, id, DEVICE_STATE_ACTIVE, flow);
+    if (fmt_changed) post_device_event(3, id, 0, flow);
     if (changed && be.ready && !added) post_volume_event(d, GUID_NULL_);
 }
 
@@ -484,21 +490,26 @@ void be_defaults(const char *sink, const char *source)
 
 namespace {
 
-/* Backend choice: native PipeWire, else the PulseAudio protocol, else the null endpoint.
- * TITANIA_AUDIO=pipewire|pulse|null forces one; a forced server that is unreachable leaves the
- * null endpoint, so the program still runs. */
+/* PipeWire, else the null endpoint: without a reachable server (or with TITANIA_AUDIO=null) the
+ * program still runs, on one silent real-time render endpoint and no capture endpoints. */
 void backend_init()
 {
     pthread_mutex_lock(&be.init_lock);
     if (be.inited) { pthread_mutex_unlock(&be.init_lock); return; }
     be.inited = true;
     const char *mode = getenv("TITANIA_AUDIO");
-    bool want_pw = !mode || !*mode || !strcmp(mode, "pipewire"), want_pulse = !mode || !*mode || !strcmp(mode, "pulse");
-    if (mode && *mode && !want_pw && !want_pulse && strcmp(mode, "null")) tt_log("audio: unknown TITANIA_AUDIO=%s; using the null endpoint\n", mode);
+    bool want_pw = !mode || strcmp(mode, "null");
+    if (mode && *mode && want_pw) tt_log("audio: unknown TITANIA_AUDIO=%s (only \"null\"); using PipeWire\n", mode);
     tt_audio_be::Backend *b = nullptr;
-    if (want_pw && (b = tt_audio_be::make_pipewire_backend()) && !b->init()) { delete b; b = nullptr; }
-    if (!b && want_pulse && (b = tt_audio_be::make_pulse_backend()) && !b->init()) { delete b; b = nullptr; }
-    if (!b && (want_pw || want_pulse)) tt_log("audio: no sound server reachable%s; using the null endpoint\n", mode && *mode ? " for TITANIA_AUDIO" : "");
+    if (want_pw && !(b = tt_audio_be::make_pipewire_backend())->init()) {
+        tt_log("audio: %s; using the null endpoint\n", b->fail ? b->fail : "no PipeWire server reachable");
+        delete b; b = nullptr;
+        /* devices a server reported before it stopped answering are not reachable (nothing has
+         * handed them out yet: this runs before the first enumerator exists) */
+        pthread_mutex_lock(&be.lock);
+        for (int f = 0; f < 2; f++) { be.devs[f].clear(); be.default_name[f].clear(); }
+        pthread_mutex_unlock(&be.lock);
+    }
     be.impl = b;
     be.ok = b != nullptr;
     pthread_mutex_lock(&be.lock);
@@ -822,16 +833,23 @@ public:
          * applications that ask pick the format that needs no conversion (bug: S_OK for every
          * format; Wine's render.c test_formats). Initialize still takes them: the server converts,
          * as Windows does with AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM. */
-        if (mode == AUDCLNT_SHAREMODE_SHARED && (f.rate != dev_->rate || f.channels != dev_->channels)) {
-            *closest = &make_float_format(dev_->rate, dev_->channels, dev_->mask)->Format;
+        MixFmt m = mix_format();
+        if (mode == AUDCLNT_SHAREMODE_SHARED && (f.rate != m.rate || f.channels != m.channels)) {
+            *closest = &make_float_format(m.rate, m.channels, m.mask)->Format;
             return S_FALSE;
         }
         return S_OK;
     }
+    /* the device's mix format, one consistent snapshot: the backend thread updates it (the node's
+     * negotiated Format) at any time (bug: read without be.lock, a reader could pair a new rate with
+     * the old channel count) */
+    struct MixFmt { unsigned rate, channels; DWORD mask; };
+    MixFmt mix_format() { tt::ScopedLock l(be.lock); return { dev_->rate, dev_->channels, dev_->mask }; }
     HRESULT WINAPI GetMixFormat(WAVEFORMATEX **out) override
     {
         if (!out) return E_POINTER;
-        *out = &make_float_format(dev_->rate, dev_->channels, dev_->mask)->Format;
+        MixFmt m = mix_format();
+        *out = &make_float_format(m.rate, m.channels, m.mask)->Format;
         return S_OK;
     }
     HRESULT WINAPI GetDevicePeriod(REFERENCE_TIME *def, REFERENCE_TIME *min) override
@@ -930,8 +948,9 @@ public:
     HRESULT WINAPI GetCurrentSharedModeEnginePeriod(WAVEFORMATEX **wf, UINT32 *period) override
     {
         if (!wf || !period) return E_POINTER;
-        *wf = &make_float_format(dev_->rate, dev_->channels, dev_->mask)->Format;
-        *period = (UINT32)((UINT64)dev_->rate * DEF_PERIOD / 10000000);
+        MixFmt m = mix_format();
+        *wf = &make_float_format(m.rate, m.channels, m.mask)->Format;
+        *period = (UINT32)((UINT64)m.rate * DEF_PERIOD / 10000000);
         return S_OK;
     }
     HRESULT WINAPI InitializeSharedAudioStream(DWORD flags, UINT32 period, const WAVEFORMATEX *wf, const GUID *session) override
@@ -1871,8 +1890,8 @@ class EndpointVolume final : public tt::Com<EndpointVolume, IAudioEndpointVolume
         bool mute;
         {
             tt::ScopedLock l(be.vlock);
-            /* one request in flight at a time: pipewire-pulse compares a request with the state the node
-             * last reported, so mute on + mute off sent back to back would leave the device muted */
+            /* one request in flight at a time: PipeWire answers a request with the state the node last
+             * reported, so mute on + mute off sent back to back would leave the device muted */
             if (be.ok) {
                 struct timespec dl;
                 clock_gettime(CLOCK_REALTIME, &dl);

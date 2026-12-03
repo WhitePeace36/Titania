@@ -1,8 +1,8 @@
 /*
- * The sound-server boundary below WASAPI (src/audio.cpp). Two implementations: native PipeWire
- * (src/audio_pw.cpp, libpipewire loaded with dlopen) and PulseAudio's protocol (src/audio_pulse.cpp,
- * also served by pipewire-pulse). Everything above, MMDevAPI/WASAPI and the APIs built on it
- * (winmm, DirectSound, XAudio2), sees only this interface.
+ * The sound-server boundary below WASAPI (src/audio.cpp), implemented by native PipeWire
+ * (src/audio_pw.cpp, libpipewire loaded with dlopen). Titania is PipeWire only: no PulseAudio or
+ * ALSA path. Everything above, MMDevAPI/WASAPI and the APIs built on it (winmm, DirectSound,
+ * XAudio2), sees only this interface.
  *
  * Threads: backends call the be_* hooks from their own native threads (no TEB): the hooks never
  * call Windows-facing functions there. Stream methods are called from WASAPI's period threads.
@@ -45,6 +45,7 @@ struct Stream {
 
 struct Backend {
     const char *name;
+    const char *fail = nullptr;   /* why init failed (for the one log line), nullptr: no server reachable */
     virtual ~Backend() {}
     virtual bool init() = 0;   /* connect and report the devices through the hooks; false: no server */
     virtual Stream *open(const std::string &device, int flow, bool follow_default, bool loopback, const StreamFormat &f,
@@ -52,8 +53,7 @@ struct Backend {
     virtual void set_volume(const std::string &device, int flow, const Volume &v) = 0;
     virtual void set_mute(const std::string &device, int flow, bool mute) = 0;
 };
-Backend *make_pulse_backend();
-Backend *make_pipewire_backend();   /* nullptr when built without PipeWire headers */
+Backend *make_pipewire_backend();
 
 } // namespace tt_audio_be
 

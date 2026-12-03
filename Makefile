@@ -33,16 +33,20 @@ CFLAGS  ?= -O2 -g
 CXXFLAGS ?= $(CFLAGS)
 COMMON  := -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-misleading-indentation -Wno-missing-braces -Wno-format-truncation -fno-strict-aliasing \
            -Iinclude -Ithird_party/vulkan -I$(BUILD) -I$(BUILD)/proto -D_GNU_SOURCE -U_FORTIFY_SOURCE $(ARCHFLAGS) -fasynchronous-unwind-tables \
-           $(shell pkg-config --cflags wayland-client xkbcommon libpulse libcrypto libssl libxml-2.0 icu-uc icu-i18n freetype2 fontconfig pixman-1 libpng zlib)
+           $(shell pkg-config --cflags wayland-client xkbcommon libcrypto libssl libxml-2.0 icu-uc icu-i18n freetype2 fontconfig pixman-1 libpng zlib)
 # C++20 subset: no exceptions/RTTI across the Windows ABI (see docs/LANGUAGE.md)
 CXXFLAGS += -std=gnu++20 -fno-exceptions -fno-rtti -fno-threadsafe-statics $(COMMON)
-LDLIBS  += $(ARCHFLAGS) -lpthread -lm -ldl $(shell $(PKGLIBS) --libs wayland-client xkbcommon libpulse libcrypto libssl libxml-2.0 icu-uc icu-i18n freetype2 fontconfig pixman-1 libpng zlib)
+LDLIBS  += $(ARCHFLAGS) -lpthread -lm -ldl $(shell $(PKGLIBS) --libs wayland-client xkbcommon libcrypto libssl libxml-2.0 icu-uc icu-i18n freetype2 fontconfig pixman-1 libpng zlib)
+# PipeWire, the only audio backend (src/audio_pw.cpp): headers required, libpipewire is loaded with
+# dlopen (without it at run time audio uses the null endpoint)
+ifneq ($(filter-out clean uninstall steam-tool-uninstall,$(or $(MAKECMDGOALS),all)),)
+ifneq ($(shell $(PKGLIBS) --exists libpipewire-0.3 && echo y),y)
+$(error libpipewire-0.3 headers not found for $(ARCH): install PipeWire's development files (Arch: $(if $(filter i386,$(ARCH)),lib32-libpipewire,libpipewire); Debian/Ubuntu: libpipewire-0.3-dev$(if $(filter i386,$(ARCH)),:i386); Fedora: pipewire-devel$(if $(filter i386,$(ARCH)),.i686)))
+endif
+endif
+CXXFLAGS += $(shell $(PKGLIBS) --cflags libpipewire-0.3)
 # Media Foundation's source reader decodes with FFmpeg when this architecture has it (opened at run
 # time with the sonames of these headers, so the runtime also works without it)
-# native PipeWire audio (src/audio_pw.cpp): headers only, libpipewire is loaded with dlopen
-ifeq ($(shell $(PKGLIBS) --exists libpipewire-0.3 && echo y),y)
-CXXFLAGS += -DTT_HAVE_PIPEWIRE $(shell $(PKGLIBS) --cflags libpipewire-0.3)
-endif
 FFMPEG := libavformat libavcodec libswscale libswresample libavutil
 ifeq ($(shell $(PKGLIBS) --exists $(FFMPEG) && echo y),y)
 CXXFLAGS += -DTT_HAVE_FFMPEG $(shell $(PKGLIBS) --cflags $(FFMPEG))
@@ -115,7 +119,7 @@ $(BUILD)/wine64-preloader: $(BUILD)/titania
 $(BUILD)/ntdll.so: | $(BUILD)
 	$(CC) $(ARCHFLAGS) -shared -nostdlib -Wl,-soname,ntdll.so -o $@ -x c /dev/null
 
-$(BUILD)/audio.o $(BUILD)/audio_pulse.o $(BUILD)/audio_pw.o: src/audio_be.h
+$(BUILD)/audio.o $(BUILD)/audio_pw.o: src/audio_be.h
 $(BUILD)/loader.o: src/ordinals.inc
 $(BUILD)/msi_db.o $(BUILD)/msi_api.o $(BUILD)/msi_package.o $(BUILD)/msi_product.o $(BUILD)/msi_remote.o: src/msi.h src/cab.h
 $(BUILD)/cab.o $(BUILD)/cabinet.o: src/cab.h

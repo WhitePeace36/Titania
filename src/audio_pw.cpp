@@ -1,23 +1,21 @@
 /*
- * The native PipeWire backend of WASAPI (src/audio_be.h), the default when libpipewire-0.3 loads
- * (dlopen: Titania runs without it) and a server answers.
+ * The PipeWire backend of WASAPI (src/audio_be.h), Titania's only sound-server backend. libpipewire
+ * is loaded with dlopen (Titania still runs without it, on the null endpoint) when a server answers.
  *
  * Devices are the registry's Audio/Sink and Audio/Source nodes, keyed by node.name (stable across
- * restarts, and the name pipewire-pulse gives the same device, so endpoint ids are the same under
- * both backends). The "default" metadata (default.audio.sink/source) names the defaults. Volume
- * and mute are the nodes' Props (channelVolumes is linear; the desktop's percentage, and our
- * scale, is its cube root).
+ * restarts and the name the desktop's mixers show, so endpoint ids stay the same). The "default"
+ * metadata (default.audio.sink/source) names the defaults. Volume and mute are the nodes' Props
+ * (channelVolumes is linear; the desktop's percentage, and our scale, is its cube root). The mix
+ * format's rate is the node's negotiated Format when it has one (audio.rate, else 48 kHz).
  *
  * Streams: pw_stream with node.latency set to the WASAPI period, so the graph runs at that
  * quantum when it can (IAudioClient3's 3 ms included). WASAPI's period thread and the stream's
  * process callback meet in a lock-free single-producer/single-consumer ring; the process
  * callback runs on PipeWire's real-time data thread (PW_STREAM_FLAG_RT_PROCESS): it only copies
  * between the ring and PipeWire's buffers, never locks, allocates or touches a TEB. Render keeps
- * about one period plus one quantum queued, against the PulseAudio path's three periods.
+ * about one period plus one quantum queued.
  */
 #include "audio_be.h"
-
-#ifdef TT_HAVE_PIPEWIRE
 #include <dlfcn.h>
 #include <math.h>
 #include <pipewire/pipewire.h>
@@ -34,20 +32,23 @@ namespace {
 
 /* libpipewire, resolved at run time */
 #define PW_FUNCS(X) X(pw_init) X(pw_thread_loop_new) X(pw_thread_loop_start) X(pw_thread_loop_lock) X(pw_thread_loop_unlock) \
-    X(pw_thread_loop_signal) X(pw_thread_loop_wait) X(pw_thread_loop_timed_wait) X(pw_thread_loop_get_loop) X(pw_thread_loop_stop) \
+    X(pw_thread_loop_signal) X(pw_thread_loop_wait) X(pw_thread_loop_timed_wait_full) X(pw_thread_loop_get_time) X(pw_thread_loop_get_loop) X(pw_thread_loop_stop) \
     X(pw_thread_loop_destroy) X(pw_context_new) X(pw_context_connect) X(pw_context_destroy) X(pw_core_disconnect) X(pw_proxy_destroy) \
     X(pw_stream_new) X(pw_stream_add_listener) X(pw_stream_connect) X(pw_stream_destroy) X(pw_stream_dequeue_buffer) \
     X(pw_stream_queue_buffer) X(pw_stream_set_active) X(pw_stream_flush) X(pw_stream_get_time_n) X(pw_stream_get_state) \
-    X(pw_properties_new) X(pw_properties_set) X(pw_properties_setf)
+    X(pw_properties_new) X(pw_properties_set) X(pw_properties_setf) X(pw_deinit)
 #define PW_DECL(n) decltype(&::n) p_##n;
 struct { PW_FUNCS(PW_DECL) } pw;
-bool load_pw()
+/* nullptr, or why libpipewire is unusable */
+void *pw_lib;
+const char *load_pw()
 {
     void *h = dlopen("libpipewire-0.3.so.0", RTLD_NOW | RTLD_LOCAL);
-    if (!h) return false;
-#define PW_LOAD(n) if (!(pw.p_##n = (decltype(pw.p_##n))dlsym(h, #n))) { tt_log("audio: libpipewire lacks " #n "\n"); return false; }
+    if (!h) return "libpipewire-0.3.so.0 not found (install PipeWire)";
+#define PW_LOAD(n) if (!(pw.p_##n = (decltype(pw.p_##n))dlsym(h, #n))) { dlclose(h); return "libpipewire-0.3.so.0 lacks " #n; }
     PW_FUNCS(PW_LOAD)
-    return true;
+    pw_lib = h;
+    return nullptr;
 }
 
 pw_thread_loop *loop;
@@ -97,6 +98,7 @@ struct Node {
     int flow;
     std::string name, desc;
     unsigned rate = 48000, channels = 2;
+    unsigned fmt_rate = 0, prop_rate = 0;   /* the negotiated Format's rate (0: none yet), audio.rate (0: unset) */
     DWORD mask = 0x3;
     pw_proxy *proxy = nullptr;
     spa_hook listener;
@@ -105,15 +107,34 @@ struct Node {
     bool mute = false;
 };
 std::vector<Node *> nodes;   /* loop thread only */
-pw_proxy *metadata;
-spa_hook metadata_listener;
+pw_proxy *metadata, *settings;
+spa_hook metadata_listener, settings_listener;
+unsigned clock_rate;         /* the graph's clock.rate ("settings" metadata), 0: not known */
 
 void report(Node *n) { be_device_update(n->flow, n->name.c_str(), n->desc.c_str(), n->id, n->rate, n->channels, n->mask, n->have_vol ? &n->vol : nullptr, n->mute); }
+/* The mix rate: the negotiated Format while the device runs; a suspended device has none, so then
+ * audio.rate, else the graph's clock.rate, else 48 kHz (bug: an idle sink on a 44.1/96 kHz graph
+ * showed 48000 until it first ran). True when it changed. */
+bool update_rate(Node *n)
+{
+    unsigned r = n->fmt_rate ? n->fmt_rate : n->prop_rate ? n->prop_rate : clock_rate ? clock_rate : 48000;
+    if (r == n->rate) return false;
+    n->rate = r;
+    return true;
+}
 
 void node_param(void *data, int, uint32_t id, uint32_t, uint32_t, const spa_pod *param)
 {
     Node *n = (Node *)data;
-    if (id != SPA_PARAM_Props || !param || !spa_pod_is_object(param)) return;
+    if (!param || !spa_pod_is_object(param)) return;
+    if (id == SPA_PARAM_Format) {   /* the device's negotiated format: its real rate */
+        uint32_t mt, mst;
+        spa_audio_info_raw info = {};
+        if (spa_format_parse(param, &mt, &mst) >= 0 && mt == SPA_MEDIA_TYPE_audio && mst == SPA_MEDIA_SUBTYPE_raw &&
+            spa_format_audio_raw_parse(param, &info) >= 0 && info.rate) { n->fmt_rate = info.rate; if (update_rate(n)) report(n); }
+        return;
+    }
+    if (id != SPA_PARAM_Props) return;
     const spa_pod_prop *prop;
     const spa_pod_object *obj = (const spa_pod_object *)param;
     bool got = false;
@@ -160,6 +181,17 @@ int metadata_property(void *, uint32_t subject, const char *key, const char *, c
     return 0;
 }
 const pw_metadata_events metadata_events = { PW_VERSION_METADATA_EVENTS, metadata_property };
+/* settings: clock.rate = "48000" */
+int settings_property(void *, uint32_t subject, const char *key, const char *, const char *value)
+{
+    if (subject != PW_ID_CORE || !key || strcmp(key, "clock.rate")) return 0;
+    unsigned r = value ? (unsigned)atoi(value) : 0;
+    if (r == clock_rate) return 0;
+    clock_rate = r;
+    for (Node *n : nodes) if (update_rate(n)) report(n);
+    return 0;
+}
+const pw_metadata_events settings_events = { PW_VERSION_METADATA_EVENTS, settings_property };
 
 void registry_global(void *, uint32_t id, uint32_t, const char *type, uint32_t, const spa_dict *props)
 {
@@ -169,6 +201,9 @@ void registry_global(void *, uint32_t id, uint32_t, const char *type, uint32_t, 
         if (mn && !strcmp(mn, "default") && !metadata) {
             metadata = (pw_proxy *)pw_registry_bind(registry, id, PW_TYPE_INTERFACE_Metadata, PW_VERSION_METADATA, 0);
             if (metadata) pw_metadata_add_listener((pw_metadata *)metadata, &metadata_listener, &metadata_events, nullptr);
+        } else if (mn && !strcmp(mn, "settings") && !settings) {
+            settings = (pw_proxy *)pw_registry_bind(registry, id, PW_TYPE_INTERFACE_Metadata, PW_VERSION_METADATA, 0);
+            if (settings) pw_metadata_add_listener((pw_metadata *)settings, &settings_listener, &settings_events, nullptr);
         }
         return;
     }
@@ -184,7 +219,8 @@ void registry_global(void *, uint32_t id, uint32_t, const char *type, uint32_t, 
     const char *d = spa_dict_lookup(props, PW_KEY_NODE_DESCRIPTION);
     n->desc = d ? d : name;
     if (const char *ch = spa_dict_lookup(props, PW_KEY_AUDIO_CHANNELS)) { unsigned c = atoi(ch); if (c) n->channels = c > 8 ? 8 : c; }
-    if (const char *r = spa_dict_lookup(props, PW_KEY_AUDIO_RATE)) { unsigned rr = atoi(r); if (rr) n->rate = rr; }
+    if (const char *r = spa_dict_lookup(props, PW_KEY_AUDIO_RATE)) n->prop_rate = (unsigned)atoi(r);
+    update_rate(n);
     uint32_t pos[32];
     unsigned np = parse_positions(spa_dict_lookup(props, SPA_KEY_AUDIO_POSITION), pos);
     if (np) { n->channels = np > 8 ? 8 : np; n->mask = mask_of(pos, n->channels); }
@@ -194,8 +230,8 @@ void registry_global(void *, uint32_t id, uint32_t, const char *type, uint32_t, 
     n->proxy = (pw_proxy *)pw_registry_bind(registry, id, PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, 0);
     if (n->proxy) {
         pw_node_add_listener((pw_node *)n->proxy, &n->listener, &node_events, n);
-        uint32_t ids[1] = { SPA_PARAM_Props };
-        pw_node_subscribe_params((pw_node *)n->proxy, ids, 1);
+        uint32_t ids[2] = { SPA_PARAM_Props, SPA_PARAM_Format };
+        pw_node_subscribe_params((pw_node *)n->proxy, ids, 2);
     }
 }
 void registry_global_remove(void *, uint32_t id)
@@ -222,12 +258,45 @@ void core_error(void *, uint32_t id, int, int res, const char *msg)
 }
 const pw_core_events core_events = { PW_VERSION_CORE_EVENTS, nullptr, core_done, nullptr, core_error, nullptr, nullptr, nullptr };
 
-/* a round trip to the server (loop locked) */
-void roundtrip()
+/* the absolute time `sec` seconds from now, for waits bounded as a whole: any signal of the loop
+ * (another stream's state change, a core error) wakes a waiter, which then must not start a new
+ * timeout (bug: a relative 2 s per wakeup) */
+timespec deadline(int sec)
+{
+    timespec t = {};
+    pw.p_pw_thread_loop_get_time(loop, &t, (int64_t)sec * SPA_NSEC_PER_SEC);
+    return t;
+}
+/* a round trip to the server (loop locked); false: no answer before the deadline */
+bool roundtrip(const timespec &until)
 {
     sync_done = false;
     sync_seq = pw_core_sync(core, PW_ID_CORE, 0);
-    while (!sync_done) if (pw.p_pw_thread_loop_timed_wait(loop, 2) != 0) break;
+    while (!sync_done) if (pw.p_pw_thread_loop_timed_wait_full(loop, &until) != 0) return false;
+    return true;
+}
+/* after a failed init (loop unlocked): the thread, the connection, the context and the library go
+ * (the loop thread is stopped first, so nothing runs the callbacks while this frees) */
+void teardown()
+{
+    if (loop) pw.p_pw_thread_loop_stop(loop);
+    for (Node *n : nodes) { if (n->proxy) spa_hook_remove(&n->listener); delete n; }
+    nodes.clear();
+    if (metadata) { spa_hook_remove(&metadata_listener); metadata = nullptr; }
+    if (settings) { spa_hook_remove(&settings_listener); settings = nullptr; }
+    if (core) {
+        if (registry) spa_hook_remove(&registry_listener);
+        spa_hook_remove(&core_listener);
+        pw.p_pw_core_disconnect(core);   /* destroys the registry and the bound proxies */
+    }
+    core = nullptr; registry = nullptr;
+    if (context) pw.p_pw_context_destroy(context);
+    context = nullptr;
+    if (loop) pw.p_pw_thread_loop_destroy(loop);
+    loop = nullptr;
+    pw.p_pw_deinit();
+    dlclose(pw_lib);
+    pw_lib = nullptr;
 }
 
 Node *find_node(const std::string &name, int flow)
@@ -422,25 +491,28 @@ public:
     PwBackend() { name = "pipewire"; }
     bool init() override
     {
-        if (!load_pw()) return false;
+        if ((fail = load_pw())) return false;
         pw.p_pw_init(nullptr, nullptr);
         loop = pw.p_pw_thread_loop_new("titania-pw", nullptr);
-        if (!loop) return false;
-        context = pw.p_pw_context_new(pw.p_pw_thread_loop_get_loop(loop), nullptr, 0);
-        if (!context) return false;
-        if (pw.p_pw_thread_loop_start(loop) < 0) return false;
-        LoopLock l;
-        core = pw.p_pw_context_connect(context, nullptr, 0);
-        if (!core) {
-            tt_log("audio: no PipeWire server reachable\n");
-            return false;   /* the loop and context stay: harmless, and libpipewire may not like unloading */
+        context = loop ? pw.p_pw_context_new(pw.p_pw_thread_loop_get_loop(loop), nullptr, 0) : nullptr;
+        if (!context || pw.p_pw_thread_loop_start(loop) < 0) { fail = "cannot start a PipeWire client loop"; teardown(); return false; }
+        pw.p_pw_thread_loop_lock(loop);
+        bool ok = false;
+        core = pw.p_pw_context_connect(context, nullptr, 0);   /* nullptr: no server (fails at once) */
+        if (core) {
+            pw_core_add_listener(core, &core_listener, &core_events, nullptr);
+            registry = pw_core_get_registry(core, PW_VERSION_REGISTRY, 0);
+            if (registry) pw_registry_add_listener(registry, &registry_listener, &registry_events, nullptr);
+            /* 2 s for both: a server that accepts but never answers must not stall the app's first
+             * MMDevAPI call (bug: 4 s, then success with no devices and no log line) */
+            timespec until = deadline(2);
+            ok = registry && roundtrip(until)   /* the globals */
+                 && roundtrip(until);           /* the bound nodes' Props and the metadata */
+            if (!ok) fail = "the PipeWire server does not answer";
         }
-        pw_core_add_listener(core, &core_listener, &core_events, nullptr);
-        registry = pw_core_get_registry(core, PW_VERSION_REGISTRY, 0);
-        pw_registry_add_listener(registry, &registry_listener, &registry_events, nullptr);
-        roundtrip();   /* the globals */
-        roundtrip();   /* the bound nodes' Props and the metadata */
-        return true;
+        pw.p_pw_thread_loop_unlock(loop);
+        if (!ok) teardown();
+        return ok;
     }
     Stream *open(const std::string &device, int flow, bool follow_default, bool loopback, const StreamFormat &f, uint32_t period,
                  const char *app) override
@@ -471,8 +543,9 @@ public:
         int r = pw.p_pw_stream_connect(s->s_, capture ? PW_DIRECTION_INPUT : PW_DIRECTION_OUTPUT, PW_ID_ANY,
                                        (pw_stream_flags)(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS |
                                                          PW_STREAM_FLAG_INACTIVE), params, 1);
+        timespec until = deadline(2);   /* in all: other streams' state changes wake this wait too */
         while (r >= 0 && s->state_ != PW_STREAM_STATE_PAUSED && s->state_ != PW_STREAM_STATE_STREAMING && s->state_ != PW_STREAM_STATE_ERROR)
-            if (pw.p_pw_thread_loop_timed_wait(loop, 2) != 0) break;
+            if (pw.p_pw_thread_loop_timed_wait_full(loop, &until) != 0) break;
         if (r < 0 || s->state_ == PW_STREAM_STATE_ERROR || s->state_ == PW_STREAM_STATE_CONNECTING) {
             pw.p_pw_thread_loop_unlock(loop);
             delete s;
@@ -510,6 +583,3 @@ public:
 } // namespace
 
 Backend *tt_audio_be::make_pipewire_backend() { return new PwBackend(); }
-#else
-tt_audio_be::Backend *tt_audio_be::make_pipewire_backend() { return nullptr; }   /* built without the PipeWire headers */
-#endif
