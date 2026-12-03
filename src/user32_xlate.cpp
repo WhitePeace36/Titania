@@ -12,8 +12,7 @@
  * (w->proc_unicode); Titania's own control procedures take characters as UTF-16 whatever their kind,
  * text in the kind of the window (w->unicode, which their code reads). */
 static __thread uint8_t map_lead[MAP_N];      /* per path: a DBCS lead byte waiting for its trail byte */
-static __thread MSG get_trail;                /* GetMessageA/PeekMessageA: the trail byte of a double-byte WM_CHAR */
-static __thread bool get_trail_set;
+static __thread MSG get_trail;                /* GetMessageA/PeekMessageA: the trail byte of a double-byte WM_CHAR (message 0: none) */
 bool tt_user32::value_char_msg(UINT m) { return is_char_msg(m) || m == 0x0286 || m == 0x002F || m == 0x0120 || m == 0x00CC; }
 /* does procedure p of kind `unicode` take message m in UTF-16 when it runs for window w (may be NULL)?
  * An application procedure: its kind. Titania's own: the A/W default procedures take their own kind;
@@ -80,7 +79,7 @@ void tt_user32::msg_wtoa(MSG *m, bool remove)
     unsigned char b[2];
     if (m->message == WM_CHAR && !(m->wParam >> 16)) {
         int n = char_acp((WCHAR)m->wParam, b);
-        if (n == 2 && remove) { get_trail = *m; get_trail.wParam = b[1]; get_trail_set = true; }
+        if (n == 2 && remove) { get_trail = *m; get_trail.wParam = b[1]; }
         m->wParam = b[0];
         return;
     }
@@ -92,11 +91,11 @@ void tt_user32::msg_wtoa(MSG *m, bool remove)
  * hWnd filter was ignored) */
 bool tt_user32::get_trail_take(MSG *m, HWND h, UINT first, UINT last, bool remove)
 {
-    if (!get_trail_set || !m) return false;
+    if (!get_trail.message || !m) return false;
     if ((first || last) && (first > WM_CHAR || last < WM_CHAR)) return false;
     if (!hwnd_matches(h, get_trail.hwnd)) return false;
     *m = get_trail;
-    if (remove) get_trail_set = false;
+    if (remove) get_trail.message = 0;
     return true;
 }
 /* LB_/CB_ string messages carry strings only for list boxes with strings (else item data) */
