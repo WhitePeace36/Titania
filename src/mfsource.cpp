@@ -14,6 +14,7 @@
 #include "mf_ffmpeg.h"
 #include "mf_attr.h"
 #include <deque>
+#include "istream.h"
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -324,6 +325,251 @@ static WINAPI HRESULT tt_MFCreateFile(DWORD access, DWORD mode, DWORD flags, con
     HRESULT hr = open_file(path, access, mode, out);
     free(path);
     return hr;
+}
+
+/* ------------------------------------------------------------------ byte streams over an IStream */
+
+namespace {
+constexpr HRESULT MF_E_UNEXPECTED_ = (HRESULT)0xC00D36BB, MF_E_OPERATION_CANCELLED_ = (HRESULT)0xC00D36ED;
+/* MFCreateMFByteStreamOnStream: the IStream's position is the byte stream's, set before every call */
+class StreamByteStream final : public tt::Com<StreamByteStream, IMFByteStream_> {
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    IStream_ *s_;
+    QWORD pos_ = 0;
+    HRESULT complete(HRESULT hr, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state)
+    {
+        ByteCount *c = new ByteCount(n);
+        IMFAsyncResult_ *r;
+        tt_mf_create_async_result(c, cb, state, &r);
+        c->Release();
+        r->SetStatus(hr);
+        tt_mf_invoke(r);
+        r->Release();
+        return S_OK;
+    }
+    HRESULT seek_locked() { return s_->Seek((int64_t)pos_, 0 /* STREAM_SEEK_SET */, nullptr); }
+public:
+    explicit StreamByteStream(IStream_ *s) : s_(s) { s->AddRef(); s->Seek(0, 0, nullptr); }
+    ~StreamByteStream() { s_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFByteStream }); }
+    HRESULT WINAPI GetCapabilities(DWORD *caps) override
+    {
+        if (!caps) return E_POINTER;
+        STATSTG_ st = {};
+        HRESULT hr = s_->Stat(&st, 1 /* STATFLAG_NONAME */);
+        if (hr < 0) return hr;
+        *caps = 1 /* READABLE */ | 4 /* SEEKABLE */ | ((st.grfMode & 3) ? 2 /* WRITABLE: STGM_WRITE or STGM_READWRITE */ : 0);
+        return S_OK;
+    }
+    HRESULT WINAPI GetLength(QWORD *len) override
+    {
+        if (!len) return E_INVALIDARG;
+        STATSTG_ st = {};
+        HRESULT hr = s_->Stat(&st, 1);
+        if (hr >= 0) *len = st.cbSize;
+        return hr;
+    }
+    HRESULT WINAPI SetLength(QWORD len) override { tt::ScopedLock l(lock_); return s_->SetSize(len); }
+    HRESULT WINAPI GetCurrentPosition(QWORD *pos) override { if (!pos) return E_INVALIDARG; tt::ScopedLock l(lock_); *pos = pos_; return S_OK; }
+    HRESULT WINAPI SetCurrentPosition(QWORD pos) override { tt::ScopedLock l(lock_); pos_ = pos; return S_OK; }
+    HRESULT WINAPI IsEndOfStream(BOOL *eos) override
+    {
+        if (!eos) return E_INVALIDARG;
+        QWORD len = 0;
+        HRESULT hr = GetLength(&len);
+        if (hr < 0) return hr;
+        tt::ScopedLock l(lock_);
+        *eos = pos_ >= len;
+        return S_OK;
+    }
+    HRESULT WINAPI Read(BYTE *buf, ULONG n, ULONG *got) override
+    {
+        if (!buf) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        ULONG done = 0;
+        HRESULT hr = seek_locked();
+        if (hr >= 0) hr = s_->Read(buf, n, &done);
+        if (hr < 0) { if (got) *got = 0; return hr; }
+        pos_ += done;
+        if (got) *got = done;
+        return S_OK;   /* a short read (S_FALSE from the stream) is not an error */
+    }
+    HRESULT WINAPI BeginRead(BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
+    {
+        if (!buf || !cb) return E_INVALIDARG;
+        ULONG got = 0;
+        HRESULT hr = Read(buf, n, &got);
+        return complete(hr, got, cb, state);
+    }
+    HRESULT WINAPI EndRead(IMFAsyncResult_ *r, ULONG *got) override { return end_count(r, got); }
+    HRESULT WINAPI Write(const BYTE *buf, ULONG n, ULONG *written) override
+    {
+        if (!buf) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        ULONG done = 0;
+        HRESULT hr = seek_locked();
+        if (hr >= 0) hr = s_->Write(buf, n, &done);
+        if (hr < 0) { if (written) *written = 0; return hr; }
+        pos_ += done;
+        if (written) *written = done;
+        return S_OK;
+    }
+    HRESULT WINAPI BeginWrite(const BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
+    {
+        if (!buf || !cb) return E_INVALIDARG;
+        ULONG done = 0;
+        HRESULT hr = Write(buf, n, &done);
+        return complete(hr, done, cb, state);
+    }
+    HRESULT WINAPI EndWrite(IMFAsyncResult_ *r, ULONG *written) override { return end_count(r, written); }
+    HRESULT WINAPI Seek(int origin, LONGLONG off, DWORD flags, QWORD *pos) override
+    {
+        (void)flags;
+        tt::ScopedLock l(lock_);
+        LONGLONG base = origin == 0 ? 0 : origin == 1 ? (LONGLONG)pos_ : -1;
+        if (base < 0 || base + off < 0) return E_INVALIDARG;
+        pos_ = (QWORD)(base + off);
+        if (pos) *pos = pos_;
+        return S_OK;
+    }
+    HRESULT WINAPI Flush() override { return S_OK; }
+    HRESULT WINAPI Close() override { return S_OK; }
+};
+
+/* MFBeginCreateFile requests: the result the caller's callback gets, and the stream once opened */
+struct CreateFileJob {
+    IMFAsyncResult_ *r;
+    IMFByteStream_ *stream;
+    DWORD access, mode, flags;
+    WCHAR *path;
+    bool done, cancelled;
+};
+pthread_mutex_t create_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<CreateFileJob *> create_jobs;
+}   /* namespace */
+
+static WINAPI HRESULT tt_MFCreateMFByteStreamOnStream(IStream_ *stream, IMFByteStream_ **out)
+{
+    if (!stream || !out) return E_POINTER;
+    *out = new StreamByteStream(stream);
+    return S_OK;
+}
+
+/* a file in the temporary directory that goes away when the byte stream is released */
+static WINAPI HRESULT tt_MFCreateTempFile(DWORD access, DWORD mode, DWORD flags, IMFByteStream_ **out)
+{
+    (void)flags;
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!(access & 3) || access > 3) return E_INVALIDARG;
+    typedef DWORD (WINAPI *tmp_t)(DWORD, WCHAR *);
+    static tmp_t get_temp = (tmp_t)tt_builtin_lookup("kernel32", "GetTempPathW");
+    WCHAR dir[300];
+    DWORD n = get_temp ? get_temp(260, dir) : 0;
+    if (!n || n >= 260) return E_FAIL;
+    ULONGLONG rnd = 0;
+    if (getentropy(&rnd, sizeof rnd) < 0) rnd = tt_monotonic_100ns() ^ ((ULONGLONG)getpid() << 32);
+    char name[32];
+    snprintf(name, sizeof name, "MFP%llX.TMP", (unsigned long long)rnd);
+    for (size_t i = 0; name[i]; i++) dir[n++] = (WCHAR)name[i];
+    dir[n] = 0;
+    char *path = tt_mf_unix_url(dir);
+    HRESULT hr = open_file(path, access, mode, out);
+    if (hr >= 0) unlink(path);   /* delete on close: the open descriptor keeps the data */
+    free(path);
+    return hr;
+}
+
+static void create_file_job(void *p)
+{
+    CreateFileJob *j = (CreateFileJob *)p;
+    IMFByteStream_ *s = nullptr;
+    HRESULT hr = tt_MFCreateFile(j->access, j->mode, j->flags, j->path, &s);
+    free(j->path);
+    j->path = nullptr;
+    IMFAsyncResult_ *r;
+    {   /* once done is set, MFCancelCreateFile or MFEndCreateFile may free j: take r first */
+        tt::ScopedLock l(create_lock);
+        j->done = true;
+        if (j->cancelled) { if (s) s->Release(); s = nullptr; hr = MF_E_OPERATION_CANCELLED_; }
+        j->stream = s;
+        r = j->r;
+        r->AddRef();
+        r->SetStatus(hr);
+    }
+    tt_mf_invoke(r);
+    r->Release();
+}
+
+static WINAPI HRESULT tt_MFBeginCreateFile(DWORD access, DWORD mode, DWORD flags, const WCHAR *url, IMFAsyncCallback_ *cb,
+                                           tt::IUnknown *state, tt::IUnknown **cancel)
+{
+    if (cancel) *cancel = nullptr;
+    if (!url || !cb) return E_INVALIDARG;
+    IMFAsyncResult_ *r = nullptr;
+    HRESULT hr = tt_mf_create_async_result(nullptr, cb, state, &r);
+    if (hr < 0) return hr;
+    size_t n = tt_wcslen(url) + 1;
+    CreateFileJob *j = new CreateFileJob{ r, nullptr, access, mode, flags, (WCHAR *)malloc(n * 2), false, false };
+    memcpy(j->path, url, n * 2);
+    {
+        tt::ScopedLock l(create_lock);
+        create_jobs.push_back(j);
+    }
+    if (cancel) { *cancel = r; r->AddRef(); }
+    tt_mf_queue_work(create_file_job, j);
+    return S_OK;
+}
+
+/* takes the finished job for a result off the list; a pending one stays on it */
+static CreateFileJob *take_job(tt::IUnknown *unk)
+{
+    tt::ScopedLock l(create_lock);
+    for (size_t i = 0; i < create_jobs.size(); i++) {
+        CreateFileJob *j = create_jobs[i];
+        if ((tt::IUnknown *)j->r != unk) continue;
+        if (!j->done) return nullptr;
+        create_jobs.erase(create_jobs.begin() + (long)i);
+        return j;
+    }
+    return nullptr;
+}
+static void free_job(CreateFileJob *j) { if (j->stream) j->stream->Release(); j->r->Release(); delete j; }
+
+static WINAPI HRESULT tt_MFEndCreateFile(IMFAsyncResult_ *result, IMFByteStream_ **out)
+{
+    if (!result || !out) return E_INVALIDARG;
+    *out = nullptr;
+    CreateFileJob *j = take_job(result);
+    if (!j) return MF_E_UNEXPECTED_;
+    HRESULT hr = j->r->GetStatus();
+    *out = j->stream;
+    j->stream = nullptr;
+    free_job(j);
+    return hr;
+}
+
+/* One lock hold: a pending job is marked (its callback still comes, with MF_E_OPERATION_CANCELLED) and
+   stays listed until MFEndCreateFile; an app that never calls End after cancelling leaks the job, as the
+   result it holds keeps the callback alive anyway. A finished job is taken off and freed. */
+static WINAPI HRESULT tt_MFCancelCreateFile(tt::IUnknown *cookie)
+{
+    if (!cookie) return E_INVALIDARG;
+    CreateFileJob *j = nullptr;
+    {
+        tt::ScopedLock l(create_lock);
+        for (size_t i = 0; i < create_jobs.size(); i++) {
+            CreateFileJob *c = create_jobs[i];
+            if ((tt::IUnknown *)c->r != cookie) continue;
+            if (!c->done) { c->cancelled = true; return S_OK; }
+            create_jobs.erase(create_jobs.begin() + (long)i);
+            j = c;
+            break;
+        }
+    }
+    if (!j) return MF_E_UNEXPECTED_;
+    free_job(j);
+    return S_OK;
 }
 
 /* ================================================================== the media source */
@@ -821,4 +1067,5 @@ static HRESULT create_resolver(const GUID &iid, void **out)
 TT_COM_CLASS(MFSourceResolver, CLSID_MFSourceResolver, create_resolver)
 
 TT_EXPORTS("mfplat", mfplat_source,
-    TT_X(MFCreateSourceResolver), TT_X(MFCreateFile), TT_X(MFCreatePresentationDescriptor), TT_X(MFCreateStreamDescriptor))
+    TT_X(MFCreateSourceResolver), TT_X(MFCreateFile), TT_X(MFCreatePresentationDescriptor), TT_X(MFCreateStreamDescriptor),
+    TT_X(MFCreateMFByteStreamOnStream), TT_X(MFCreateTempFile), TT_X(MFBeginCreateFile), TT_X(MFEndCreateFile), TT_X(MFCancelCreateFile))

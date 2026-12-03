@@ -1046,6 +1046,125 @@ static void test_work_items(void)
     CHECK(MFRemovePeriodicCallback(self_remove_key) == MF_E_NOT_FOUND);
 }
 
+/* ------------------------------------------------------------------ byte streams over IStream, temp files, async file creation */
+typedef HRESULT (WINAPI *onstream_t)(IStream *, IMFByteStream **);
+static HANDLE created;
+static HRESULT created_hr;
+static IMFByteStream *created_stream;
+static HRESULT WINAPI cf_invoke(IMFAsyncCallback *t, IMFAsyncResult *r)
+{
+    (void)t;
+    created_hr = MFEndCreateFile(r, &created_stream);
+    SetEvent(created);
+    return S_OK;
+}
+static IMFAsyncCallbackVtbl cf_vtbl = { cb_qi, cb_addref, cb_release, cb_params, cf_invoke };
+static IMFAsyncCallback cf_callback = { &cf_vtbl };
+/* MFBeginCreateFile: MFCancelCreateFile racing completion and MFEndCreateFile in the callback */
+static HANDLE race_done;
+static volatile LONG race_bad;
+static HRESULT WINAPI race_invoke(IMFAsyncCallback *t, IMFAsyncResult *r)
+{
+    (void)t;
+    IMFByteStream *bs = NULL;
+    HRESULT hr = MFEndCreateFile(r, &bs);
+    if (hr != S_OK && hr != MF_E_OPERATION_CANCELLED && hr != MF_E_UNEXPECTED) InterlockedIncrement(&race_bad);
+    if (bs) IMFByteStream_Release(bs);
+    SetEvent(race_done);
+    return S_OK;
+}
+static IMFAsyncCallbackVtbl race_vtbl = { cb_qi, cb_addref, cb_release, cb_params, race_invoke };
+static IMFAsyncCallback race_callback = { &race_vtbl };
+static void test_create_file_race(void)
+{
+    WCHAR path[MAX_PATH + 32];
+    GetTempPathW(MAX_PATH, path);
+    lstrcatW(path, L"mfplat_race.tmp");
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    CloseHandle(h);
+    race_done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    int timeouts = 0, bad_cancel = 0;
+    for (int i = 0; i < 3000 && timeouts < 3; i++) {
+        IUnknown *cookie = NULL;
+        if (MFBeginCreateFile(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_NONE, path, &race_callback, NULL, &cookie) != S_OK) { bad_cancel++; break; }
+        /* cancel until the job is gone: freed by this cancel or by MFEndCreateFile in the callback */
+        HRESULT hr;
+        while ((hr = MFCancelCreateFile(cookie)) == S_OK) if (i & 1) SwitchToThread();
+        if (hr != MF_E_UNEXPECTED) bad_cancel++;
+        if (WaitForSingleObject(race_done, 5000) != WAIT_OBJECT_0) timeouts++;
+        IUnknown_Release(cookie);
+    }
+    CHECK(!timeouts && !bad_cancel && !race_bad);
+    CloseHandle(race_done);
+    CHECK(DeleteFileW(path));
+}
+
+static void test_byte_streams(void)
+{
+    test_create_file_race();
+    onstream_t onstream = (onstream_t)GetProcAddress(GetModuleHandleA("mfplat.dll"), "MFCreateMFByteStreamOnStream");
+    CHECK(onstream != NULL);
+    if (!onstream) return;
+    IStream *stm = NULL;
+    CHECK(CreateStreamOnHGlobal(NULL, TRUE, &stm) == S_OK);
+    ULONG n = 0;
+    IStream_Write(stm, "hello world", 11, &n);   /* the stream's position is at its end */
+    IMFByteStream *bs = NULL;
+    CHECK(onstream(NULL, &bs) == E_POINTER);
+    CHECK(onstream(stm, &bs) == S_OK);
+    DWORD caps = 0; QWORD len = 0, pos = 1;
+    BYTE buf[16];
+    CHECK(IMFByteStream_GetCapabilities(bs, &caps) == S_OK && (caps & (MFBYTESTREAM_IS_READABLE | MFBYTESTREAM_IS_SEEKABLE)) == (MFBYTESTREAM_IS_READABLE | MFBYTESTREAM_IS_SEEKABLE));
+    CHECK(IMFByteStream_GetLength(bs, &len) == S_OK && len == 11);
+    CHECK(IMFByteStream_GetCurrentPosition(bs, &pos) == S_OK && pos == 0);
+    CHECK(IMFByteStream_Read(bs, buf, 5, &n) == S_OK && n == 5 && !memcmp(buf, "hello", 5));
+    CHECK(IMFByteStream_Seek(bs, msoCurrent, 1, 0, &pos) == S_OK && pos == 6);
+    CHECK(IMFByteStream_Read(bs, buf, 10, &n) == S_OK && n == 5 && !memcmp(buf, "world", 5));   /* short read at the end */
+    BOOL eos = FALSE;
+    CHECK(IMFByteStream_IsEndOfStream(bs, &eos) == S_OK && eos);
+    CHECK(IMFByteStream_Seek(bs, msoCurrent, -100, 0, &pos) == E_INVALIDARG);
+    /* the byte stream's position, not the IStream's, decides where writes go */
+    LARGE_INTEGER zero = { 0 };
+    IStream_Seek(stm, zero, STREAM_SEEK_END, NULL);
+    CHECK(IMFByteStream_SetCurrentPosition(bs, 0) == S_OK && IMFByteStream_Write(bs, (const BYTE *)"J", 1, &n) == S_OK && n == 1);
+    IStream_Seek(stm, zero, STREAM_SEEK_SET, NULL);
+    CHECK(IStream_Read(stm, buf, 5, &n) == S_OK && !memcmp(buf, "Jello", 5));
+    IMFByteStream_Release(bs);
+    IStream_Release(stm);
+
+    /* MFCreateTempFile */
+    CHECK(MFCreateTempFile(0, MF_OPENMODE_DELETE_IF_EXIST, 0, &bs) == E_INVALIDARG);
+    CHECK(MFCreateTempFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_DELETE_IF_EXIST, MF_FILEFLAGS_NONE, &bs) == S_OK);
+    CHECK(IMFByteStream_Write(bs, (const BYTE *)"temp", 4, &n) == S_OK && n == 4);
+    CHECK(IMFByteStream_SetCurrentPosition(bs, 0) == S_OK && IMFByteStream_Read(bs, buf, 8, &n) == S_OK && n == 4 && !memcmp(buf, "temp", 4));
+    CHECK(IMFByteStream_GetLength(bs, &len) == S_OK && len == 4);
+    IMFByteStream_Release(bs);
+
+    /* MFBeginCreateFile / MFEndCreateFile / MFCancelCreateFile */
+    WCHAR path[MAX_PATH + 32];
+    GetTempPathW(MAX_PATH, path);
+    lstrcatW(path, L"mfplat_begin.tmp");
+    created = CreateEventW(NULL, FALSE, FALSE, NULL);
+    IUnknown *cookie = NULL;
+    CHECK(MFBeginCreateFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_RESET_IF_EXIST, MF_FILEFLAGS_NONE, NULL, &cf_callback, NULL, &cookie) == E_INVALIDARG);
+    CHECK(MFBeginCreateFile(MF_ACCESSMODE_READWRITE, MF_OPENMODE_RESET_IF_EXIST, MF_FILEFLAGS_NONE, path, &cf_callback, NULL, &cookie) == S_OK && cookie);
+    CHECK(WaitForSingleObject(created, 3000) == WAIT_OBJECT_0 && created_hr == S_OK && created_stream);
+    if (created_stream) {
+        CHECK(IMFByteStream_Write(created_stream, (const BYTE *)"abc", 3, &n) == S_OK && n == 3);
+        IMFByteStream_Release(created_stream);
+    }
+    CHECK(GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES);
+    CHECK(MFCancelCreateFile(cookie) == MF_E_UNEXPECTED);   /* already ended */
+    IUnknown_Release(cookie);
+    /* a failing open reaches the callback through MFEndCreateFile */
+    created_stream = (IMFByteStream *)1;
+    CHECK(MFBeginCreateFile(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_EXIST, MF_FILEFLAGS_NONE, path, &cf_callback, NULL, NULL) == S_OK);
+    CHECK(WaitForSingleObject(created, 3000) == WAIT_OBJECT_0 && created_hr == HRESULT_FROM_WIN32(ERROR_FILE_EXISTS) && !created_stream);
+    CHECK(DeleteFileW(path));
+    CloseHandle(created);
+}
+
 int main(int argc, char **argv)
 {
     IMFSourceReader *r = (IMFSourceReader *)1;
@@ -1061,6 +1180,7 @@ int main(int argc, char **argv)
     test_blobs();
     test_formats();
     test_work_items();
+    test_byte_streams();
     if (argc > 1 && !strcmp(argv[1], "media")) test_reader();
     CHECK(MFShutdown() == S_OK);
     if (!fails) printf(argc > 1 ? "MFPLAT MEDIA OK\n" : "MFPLAT OK\n");
