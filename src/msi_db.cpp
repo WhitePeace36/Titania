@@ -142,7 +142,7 @@ static uint32_t rd32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | 
 static void wr16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 static void wr32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
 
-Storage::~Storage() { if (map && !borrowed) munmap((void *)map, map_size); if (fd >= 0) close(fd); }
+Storage::~Storage() { if (map) munmap((void *)map, map_size); if (fd >= 0) close(fd); }
 
 bool Storage::open(const char *path)
 {
@@ -152,269 +152,39 @@ bool Storage::open(const char *path)
     if (fstat(fd, &st) || st.st_size < 512) return false;
     map_size = (size_t)st.st_size;
     void *m = mmap(nullptr, map_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (m == MAP_FAILED) { map = nullptr; return false; }
+    if (m == MAP_FAILED) return false;
     map = (const uint8_t *)m;
-    return parse();
+    mem.reset(new cfb::MemBacking(map, map_size));
+    return cfb::File::open(mem.get(), false) >= 0;
 }
 bool Storage::open_mem(const uint8_t *data, size_t size)
 {
     if (!data || size < 512) return false;
-    map = data; map_size = size; borrowed = true;
-    return parse();
-}
-bool Storage::parse()
-{
-    static const uint8_t sig[8] = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
-    if (memcmp(map, sig, 8) || rd16(map + 0x1C) != 0xFFFE) return false;
-    shift = rd16(map + 0x1E);
-    if (shift != 9 && shift != 12) return false;
-    mini_cutoff = rd32(map + 0x38);
-    uint32_t nfat = rd32(map + 0x2C), dir_start = rd32(map + 0x30), mf_start = rd32(map + 0x3C), difat_start = rd32(map + 0x44);
-    size_t ss = (size_t)1 << shift, per = ss / 4;
-    /* 64-bit offsets: with a 32-bit size_t, sector 0x7FFFFE << 9 + ss wraps to 0 and passes the bound */
-    auto sector = [&](uint32_t s) -> const uint8_t * { uint64_t off = ((uint64_t)s + 1) << shift; return off + ss <= map_size ? map + off : nullptr; };
-    /* a FAT sector count the file cannot hold (each would be a sector of the file) would make a
-     * small file ask for gigabytes of FAT */
-    if (nfat > map_size >> shift) return false;
-    std::vector<uint32_t> fat_secs;
-    for (int i = 0; i < 109 && fat_secs.size() < nfat; i++) fat_secs.push_back(rd32(map + 0x4C + i * 4));
-    std::vector<bool> difat_seen;
-    for (uint32_t d = difat_start; fat_secs.size() < nfat && d < DIFSECT;) {
-        const uint8_t *p = sector(d);
-        if (!p) return false;
-        if (difat_seen.size() <= d) difat_seen.resize((size_t)d + 1);
-        if (difat_seen[d]) return false;   /* a DIFAT chain that loops */
-        difat_seen[d] = true;
-        for (size_t i = 0; i + 1 < per && fat_secs.size() < nfat; i++) fat_secs.push_back(rd32(p + i * 4));
-        d = rd32(p + (per - 1) * 4);
-    }
-    fat.clear();
-    for (uint32_t s : fat_secs) {
-        const uint8_t *p = sector(s);
-        if (!p) return false;
-        for (size_t i = 0; i < per; i++) fat.push_back(rd32(p + i * 4));
-    }
-    auto chain = [&](uint32_t s, std::vector<uint32_t> &out) {
-        out.clear();
-        while (s < fat.size() && out.size() <= fat.size()) { out.push_back(s); s = fat[s]; }
-        return s == ENDOFCHAIN;
-    };
-    std::vector<uint32_t> secs;
-    if (!chain(dir_start, secs)) return false;
-    for (uint32_t s : secs) {
-        const uint8_t *p = sector(s);
-        if (!p) return false;
-        for (size_t e = 0; e < ss / 128; e++) {
-            const uint8_t *d = p + e * 128;
-            Entry en;
-            size_t nl = rd16(d + 64);
-            if (nl > 64) nl = 64;
-            for (size_t i = 0; i + 1 < nl; i += 2) en.name += (char16_t)rd16(d + i);
-            while (!en.name.empty() && !en.name.back()) en.name.pop_back();
-            en.type = d[66];
-            en.left = rd32(d + 68); en.right = rd32(d + 72); en.child = rd32(d + 76);
-            memcpy(en.clsid, d + 80, 16);
-            memcpy(en.meta, d + 96, 20);
-            en.start = rd32(d + 116);
-            en.size = rd32(d + 120) | (shift == 12 ? (uint64_t)rd32(d + 124) << 32 : 0);
-            dir.push_back(en);
-        }
-    }
-    if (dir.empty() || dir[0].type != 5) return false;
-    if (chain(mf_start, secs) || mf_start == ENDOFCHAIN) {
-        for (uint32_t s : secs) {
-            const uint8_t *p = sector(s);
-            if (!p) return false;
-            for (size_t i = 0; i < per; i++) minifat.push_back(rd32(p + i * 4));
-        }
-    }
-    if (dir[0].start < fat.size() && dir[0].size) chain(dir[0].start, ministream_secs);
-    return true;
+    mem.reset(new cfb::MemBacking(data, size));
+    return cfb::File::open(mem.get(), false) >= 0;
 }
 
-std::vector<uint32_t> Storage::children(uint32_t idx) const
+bool storage_write(const char *path, const std::vector<std::pair<ustr, const std::vector<uint8_t> *>> &streams, const uint8_t clsid[16])
 {
-    std::vector<uint32_t> out, stack;
-    std::vector<bool> seen(dir.size());
-    if (idx < dir.size() && dir[idx].child < dir.size()) stack.push_back(dir[idx].child);
-    while (!stack.empty()) {
-        uint32_t i = stack.back(); stack.pop_back();
-        if (i >= dir.size() || seen[i]) continue;
-        seen[i] = true;
-        out.push_back(i);
-        if (dir[i].left < dir.size()) stack.push_back(dir[i].left);
-        if (dir[i].right < dir.size()) stack.push_back(dir[i].right);
+    cfb::VecBacking img;
+    cfb::File f;
+    if (f.create(&img, 3) < 0) return false;
+    for (auto &s : streams) {
+        uint32_t i;
+        if (f.create(0, s.first, cfb::T_STREAM, &i) < 0) return false;
+        if (!s.second->empty() && f.write(i, 0, s.second->data(), s.second->size()) < 0) return false;
     }
-    return out;
-}
-
-bool Storage::stream_sectors(uint32_t idx, std::vector<uint32_t> &secs) const
-{
-    secs.clear();
-    if (idx >= dir.size() || dir[idx].size < mini_cutoff) return false;
-    uint32_t s = dir[idx].start;
-    uint64_t need = (dir[idx].size + (1u << shift) - 1) >> shift;
-    while (s < fat.size() && secs.size() < need) { secs.push_back(s); s = fat[s]; }
-    return secs.size() == need;
-}
-bool Storage::read_at(const std::vector<uint32_t> &secs, uint64_t off, void *buf, size_t n) const
-{
-    uint8_t *o = (uint8_t *)buf;
-    size_t ss = (size_t)1 << shift;
-    while (n) {
-        uint64_t si = off >> shift;
-        if (si >= secs.size()) return false;
-        size_t in = (size_t)(off & (ss - 1)), take = std::min(n, ss - in);
-        uint64_t fo = (((uint64_t)secs[si] + 1) << shift) + in;
-        if (fo > map_size || take > map_size - fo) return false;
-        memcpy(o, map + fo, take);
-        o += take; off += take; n -= take;
-    }
-    return true;
-}
-bool Storage::read_stream(uint32_t idx, std::vector<uint8_t> &out) const
-{
-    out.clear();
-    if (idx >= dir.size()) return false;
-    const Entry &e = dir[idx];
-    /* never more than the file holds: a damaged size must not allocate gigabytes first */
-    if (e.size > (1ull << 31) || e.size > map_size) return false;
-    out.resize((size_t)e.size);
-    if (!e.size) return true;
-    if (e.size >= mini_cutoff) {
-        std::vector<uint32_t> secs;
-        return stream_sectors(idx, secs) && read_at(secs, 0, out.data(), out.size());
-    }
-    /* mini stream: 64-byte sectors inside the root entry's stream */
-    uint32_t s = e.start;
-    size_t done = 0;
-    while (done < out.size()) {
-        if (s >= minifat.size()) return false;
-        size_t take = std::min<size_t>(64, out.size() - done);
-        if (!read_at(ministream_secs, (uint64_t)s * 64, out.data() + done, take)) return false;
-        done += take;
-        s = minifat[s];
-    }
-    return true;
-}
-
-/* CFB directory order: shorter names first, then by upper-cased UTF-16 */
-static bool cfb_less(const ustr &a, const ustr &b)
-{
-    if (a.size() != b.size()) return a.size() < b.size();
-    for (size_t i = 0; i < a.size(); i++) {
-        char16_t x = a[i] >= u'a' && a[i] <= u'z' ? a[i] - 32 : a[i], y = b[i] >= u'a' && b[i] <= u'z' ? b[i] - 32 : b[i];
-        if (x != y) return x < y;
-    }
-    return false;
-}
-
-bool storage_write(const char *path, const std::vector<std::pair<ustr, const std::vector<uint8_t> *>> &streams_in, const uint8_t clsid[16])
-{
-    const size_t SS = 512, PER = 128;
-    std::vector<std::pair<ustr, const std::vector<uint8_t> *>> streams = streams_in;
-    std::sort(streams.begin(), streams.end(), [](const auto &a, const auto &b) { return cfb_less(a.first, b.first); });
-    size_t n = streams.size();
-    /* small streams go to the mini stream */
-    std::vector<uint8_t> mini;
-    std::vector<uint32_t> minifat;
-    std::vector<uint32_t> start(n, ENDOFCHAIN);
-    for (size_t i = 0; i < n; i++) {
-        const auto &d = *streams[i].second;
-        if (d.empty() || d.size() >= 4096) continue;
-        uint32_t first = (uint32_t)(mini.size() / 64), cnt = (uint32_t)((d.size() + 63) / 64);
-        start[i] = first;
-        mini.insert(mini.end(), d.begin(), d.end());
-        mini.resize((size_t)(first + cnt) * 64);
-        for (uint32_t k = 0; k < cnt; k++) minifat.push_back(k + 1 < cnt ? first + k + 1 : ENDOFCHAIN);
-    }
-    auto nsec = [&](size_t bytes) { return (uint32_t)((bytes + SS - 1) / SS); };
-    uint32_t ndir = nsec((n + 1) * 128), nminifat = nsec(minifat.size() * 4), nmini = nsec(mini.size());
-    uint32_t data = ndir + nminifat + nmini;
-    for (size_t i = 0; i < n; i++) if (streams[i].second->size() >= 4096) data += nsec(streams[i].second->size());
-    /* FAT and DIFAT sectors to cover everything including themselves */
-    uint32_t nfat = 0, ndifat = 0;
-    for (;;) {
-        uint32_t total = data + nfat + ndifat;
-        uint32_t need_fat = (uint32_t)((total + PER - 1) / PER);
-        uint32_t need_difat = need_fat > 109 ? (uint32_t)((need_fat - 109 + PER - 2) / (PER - 1)) : 0;
-        if (need_fat == nfat && need_difat == ndifat) break;
-        nfat = need_fat; ndifat = need_difat;
-    }
-    uint32_t total = data + nfat + ndifat;
-    std::vector<uint32_t> fat((size_t)nfat * PER, FREESECT);
-    uint32_t s = 0;
-    for (uint32_t k = 0; k < nfat; k++) fat[s++] = FATSECT;
-    uint32_t difat0 = s;
-    for (uint32_t k = 0; k < ndifat; k++) fat[s++] = DIFSECT;
-    auto alloc = [&](uint32_t cnt) -> uint32_t {
-        if (!cnt) return ENDOFCHAIN;
-        uint32_t first = s;
-        for (uint32_t k = 0; k < cnt; k++, s++) fat[s] = k + 1 < cnt ? s + 1 : ENDOFCHAIN;
-        return first;
-    };
-    uint32_t dir_start = alloc(ndir), mf_start = alloc(nminifat), mini_start = alloc(nmini);
-    std::vector<uint32_t> big_start(n, ENDOFCHAIN);
-    for (size_t i = 0; i < n; i++) if (streams[i].second->size() >= 4096) big_start[i] = alloc(nsec(streams[i].second->size()));
-    if (s != total) return false;
-    std::vector<uint8_t> img(SS + (size_t)total * SS, 0);
-    uint8_t *h = img.data();
-    static const uint8_t sig[8] = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
-    memcpy(h, sig, 8);
-    wr16(h + 0x18, 0x3E); wr16(h + 0x1A, 3); wr16(h + 0x1C, 0xFFFE); wr16(h + 0x1E, 9); wr16(h + 0x20, 6);
-    wr32(h + 0x2C, nfat); wr32(h + 0x30, dir_start); wr32(h + 0x38, 4096);
-    wr32(h + 0x3C, nminifat ? mf_start : ENDOFCHAIN); wr32(h + 0x40, nminifat);
-    wr32(h + 0x44, ndifat ? difat0 : ENDOFCHAIN); wr32(h + 0x48, ndifat);
-    for (int i = 0; i < 109; i++) wr32(h + 0x4C + i * 4, (uint32_t)i < nfat ? (uint32_t)i : FREESECT);
-    auto sec = [&](uint32_t x) { return img.data() + SS + (size_t)x * SS; };
-    for (uint32_t k = 0; k < nfat; k++) for (size_t i = 0; i < PER; i++) wr32(sec(k) + i * 4, fat[k * PER + i]);
-    for (uint32_t k = 0; k < ndifat; k++) {
-        uint8_t *p = sec(difat0 + k);
-        for (size_t i = 0; i + 1 < PER; i++) { uint32_t fi = 109 + k * (uint32_t)(PER - 1) + (uint32_t)i; wr32(p + i * 4, fi < nfat ? fi : FREESECT); }
-        wr32(p + (PER - 1) * 4, k + 1 < ndifat ? difat0 + k + 1 : ENDOFCHAIN);
-    }
-    auto put = [&](uint32_t first, const uint8_t *d, size_t len) {
-        for (uint32_t x = first; len; x++) { size_t take = std::min(len, SS); memcpy(sec(x), d, take); d += take; len -= take; }
-    };
-    std::vector<uint8_t> mf(minifat.size() * 4);
-    for (size_t i = 0; i < minifat.size(); i++) wr32(mf.data() + i * 4, minifat[i]);
-    if (nminifat) { put(mf_start, mf.data(), mf.size()); for (size_t i = minifat.size(); i < (size_t)nminifat * PER; i++) wr32(sec(mf_start) + i * 4, FREESECT); }
-    if (nmini) put(mini_start, mini.data(), mini.size());
-    for (size_t i = 0; i < n; i++) if (big_start[i] != ENDOFCHAIN) put(big_start[i], streams[i].second->data(), streams[i].second->size());
-    /* directory: root (0) + streams 1..n as a balanced tree under the root */
-    std::vector<uint8_t> dirb((size_t)ndir * SS, 0);
-    for (size_t i = n + 1; i < (size_t)ndir * 4; i++) { uint8_t *d = dirb.data() + i * 128; wr32(d + 68, NOSTREAM); wr32(d + 72, NOSTREAM); wr32(d + 76, NOSTREAM); }
-    std::vector<uint32_t> left(n + 1, NOSTREAM), right(n + 1, NOSTREAM);
-    std::function<uint32_t(int, int)> build = [&](int lo, int hi) -> uint32_t {
-        if (lo > hi) return NOSTREAM;
-        int mid = (lo + hi) / 2;
-        left[mid + 1] = build(lo, mid - 1); right[mid + 1] = build(mid + 1, hi);
-        return (uint32_t)mid + 1;
-    };
-    uint32_t top = build(0, (int)n - 1);
-    auto entry = [&](size_t i, const ustr &name, int type, uint32_t l, uint32_t r, uint32_t c, uint32_t st, uint64_t size) {
-        uint8_t *d = dirb.data() + i * 128;
-        size_t nl = std::min<size_t>(name.size(), 31);
-        for (size_t k = 0; k < nl; k++) wr16(d + k * 2, name[k]);
-        wr16(d + 64, (uint16_t)((nl + 1) * 2));
-        d[66] = (uint8_t)type; d[67] = 1;   /* black */
-        wr32(d + 68, l); wr32(d + 72, r); wr32(d + 76, c);
-        wr32(d + 116, st); wr32(d + 120, (uint32_t)size);
-    };
-    entry(0, u"Root Entry", 5, NOSTREAM, NOSTREAM, top, nmini ? mini_start : ENDOFCHAIN, mini.size());
-    if (clsid) memcpy(dirb.data() + 80, clsid, 16);
-    for (size_t i = 0; i < n; i++) {
-        size_t sz = streams[i].second->size();
-        entry(i + 1, streams[i].first, 2, left[i + 1], right[i + 1], NOSTREAM, sz >= 4096 ? big_start[i] : sz ? start[i] : ENDOFCHAIN, sz);
-    }
-    put(dir_start, dirb.data(), dirb.size());
+    cfb::InfoSet is;
+    is.clsid = clsid;
+    if (clsid && f.set_info(0, is) < 0) return false;
+    if (f.flush() < 0) return false;
     std::string tmp = std::string(path) + ".tt-tmp";
     int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) return false;
     size_t done = 0;
-    while (done < img.size()) { ssize_t w = write(fd, img.data() + done, img.size() - done); if (w <= 0) break; done += (size_t)w; }
+    while (done < img.v.size()) { ssize_t w = write(fd, img.v.data() + done, img.v.size() - done); if (w <= 0) break; done += (size_t)w; }
     close(fd);
-    if (done != img.size() || rename(tmp.c_str(), path)) { unlink(tmp.c_str()); return false; }
+    if (done != img.v.size() || rename(tmp.c_str(), path)) { unlink(tmp.c_str()); return false; }
     return true;
 }
 

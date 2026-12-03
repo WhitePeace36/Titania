@@ -1,0 +1,1256 @@
+/*
+ * Compound file engine ([MS-CFB]); see src/cfb.h for the layers.
+ *
+ * Layout reminders: the header is sector -1 (512 bytes, padded to 4096 in version 4); sector s
+ * starts at (s + 1) << shift. The FAT links sectors; the header's 109 DIFAT slots and the DIFAT
+ * chain list the FAT's own sectors. Streams below the cutoff (4096) live in 64-byte mini sectors
+ * inside the root entry's stream, linked by the mini FAT. Directory entries are 128 bytes; each
+ * storage's children form a red-black tree (left/right) hanging off its `child`.
+ */
+#include "cfb.h"
+#include <algorithm>
+#include <stdlib.h>
+#include <string.h>
+
+namespace cfb {
+
+/* vectors sized from file contents: a sparse file or a program's ILockBytes can claim terabytes */
+bool can_alloc(uint64_t n)
+{
+    if (n > (1ull << 30) || n > SIZE_MAX / 2) return false;
+    void *p = malloc((size_t)n ? (size_t)n : 1);
+    if (!p) return false;
+    free(p);
+    return true;
+}
+
+static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
+static uint32_t rd32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+static uint64_t rd64(const uint8_t *p) { return rd32(p) | (uint64_t)rd32(p + 4) << 32; }
+static void wr16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void wr32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (i * 8)); }
+static void wr64(uint8_t *p, uint64_t v) { wr32(p, (uint32_t)v); wr32(p + 4, (uint32_t)(v >> 32)); }
+static const uint8_t SIG[8] = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
+/* the sector that holds file offset 0x7FFFFF00 (Windows' lock bytes) is never allocated */
+static constexpr uint64_t LOCK_OFF = 0x7FFFFF00;
+
+/* ------------------------------------------------------------------ buffers, backings */
+
+bool Buf::resize(uint64_t len)
+{
+    if (len > (uint64_t)PTRDIFF_MAX / 2) return false;
+    if (len > cap) {
+        size_t nc = std::max<size_t>((size_t)len, cap + cap / 2);
+        uint8_t *q = (uint8_t *)realloc(p, nc ? nc : 1);
+        if (!q) { nc = (size_t)len; q = (uint8_t *)realloc(p, nc ? nc : 1); }
+        if (!q) return false;
+        p = q; cap = nc;
+    }
+    if (len > n) memset(p + n, 0, (size_t)len - n);
+    n = (size_t)len;
+    return true;
+}
+HRESULT MemBacking::read(uint64_t off, void *buf, size_t len, size_t *got)
+{
+    size_t k = off >= n ? 0 : (size_t)std::min<uint64_t>(len, n - off);
+    if (k) memcpy(buf, p + off, k);
+    *got = k;
+    return S_OK;
+}
+HRESULT VecBacking::read(uint64_t off, void *buf, size_t len, size_t *got)
+{
+    size_t k = off >= v.n ? 0 : (size_t)std::min<uint64_t>(len, v.n - off);
+    if (k) memcpy(buf, v.p + off, k);
+    *got = k;
+    return S_OK;
+}
+HRESULT VecBacking::write(uint64_t off, const void *buf, size_t len)
+{
+    if (off + len < off) return STG_E_MEDIUMFULL;
+    if (off + len > v.n && !v.resize(off + len)) return STG_E_MEDIUMFULL;
+    if (len) memcpy(v.p + off, buf, len);
+    return S_OK;
+}
+HRESULT VecBacking::set_size(uint64_t len) { return v.resize(len) ? S_OK : STG_E_MEDIUMFULL; }
+
+/* ------------------------------------------------------------------ names */
+
+typedef WCHAR (WINAPI *upcase_t)(WCHAR);
+static upcase_t upcase_fn() { static const upcase_t f = (upcase_t)tt_builtin_lookup("ntdll", "RtlUpcaseUnicodeChar"); return f; }
+static char16_t up(char16_t c)
+{
+    if (c < 0x80) return c >= u'a' && c <= u'z' ? (char16_t)(c - 32) : c;
+    upcase_t f = upcase_fn();
+    return f ? (char16_t)f((WCHAR)c) : c;
+}
+int name_cmp(const ustr &a, const ustr &b)
+{
+    if (a.size() != b.size()) return a.size() < b.size() ? -1 : 1;
+    for (size_t i = 0; i < a.size(); i++) {
+        char16_t x = up(a[i]), y = up(b[i]);
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return 0;
+}
+bool name_valid(const ustr &n)
+{
+    if (n.empty() || n.size() > 31) return false;
+    for (char16_t c : n) if (c == u'\\' || c == u'/' || c == u':' || c == u'!' || !c) return false;
+    return true;
+}
+uint64_t filetime_now()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (uint64_t)ts.tv_sec * 10000000ull + (uint64_t)ts.tv_nsec / 100 + 116444736000000000ull;
+}
+
+/* ------------------------------------------------------------------ File: open, create */
+
+HRESULT File::follow(uint32_t s, std::vector<uint32_t> &out, uint64_t max, bool exact_end)
+{
+    out.clear();
+    uint64_t lim = std::min<uint64_t>(fat.size(), max);
+    while (s != ENDOFCHAIN) {
+        if (out.size() >= max) { if (exact_end) return STG_E_DOCFILECORRUPT; break; }
+        if (s >= fat.size() || out.size() >= lim + 1) return STG_E_DOCFILECORRUPT;
+        out.push_back(s);
+        s = fat[s];
+    }
+    if (out.size() < 2) return S_OK;
+    /* a chain that loops visits a sector twice */
+    std::vector<uint32_t> sorted = out;
+    std::sort(sorted.begin(), sorted.end());
+    for (size_t i = 1; i < sorted.size(); i++) if (sorted[i] == sorted[i - 1]) return STG_E_DOCFILECORRUPT;
+    return S_OK;
+}
+
+static HRESULT read_full(Backing *b, uint64_t off, void *buf, size_t n)
+{
+    size_t got = 0;
+    HRESULT hr = b->read(off, buf, n, &got);
+    if (hr < 0) return hr;
+    if (got < n) memset((uint8_t *)buf + got, 0, n - got);   /* a short last sector reads as zeros */
+    return S_OK;
+}
+
+HRESULT File::open(Backing *b, bool wr)
+{
+    bk = b; writable = wr;
+    uint64_t fsize = 0;
+    HRESULT hr = b->size(&fsize);
+    if (hr < 0) return hr;
+    uint8_t h[512];
+    if (fsize < 512) return STG_E_FILEALREADYEXISTS;
+    if ((hr = read_full(b, 0, h, 512)) < 0) return hr;
+    if (memcmp(h, SIG, 8)) return STG_E_FILEALREADYEXISTS;
+    uint16_t major = rd16(h + 0x1A);
+    shift = rd16(h + 0x1E);
+    if (rd16(h + 0x1C) != 0xFFFE || rd16(h + 0x20) != 6 || !((major == 3 && shift == 9) || (major == 4 && shift == 12)))
+        return STG_E_INVALIDHEADER;
+    ss = 1u << shift; per = ss / 4;
+    memcpy(hdr_clsid, h + 8, 16);
+    txsig = rd32(h + 0x34);
+    mini_cutoff = rd32(h + 0x38);
+    if (mini_cutoff != 4096) return STG_E_INVALIDHEADER;   /* [MS-CFB] 2.2; other readers place streams by it */
+    if (fsize <= ss) return STG_E_DOCFILECORRUPT;
+    file_secs = (fsize - ss + ss - 1) >> shift;
+    if (file_secs > 0xFFFFFFF0ull) return STG_E_DOCFILECORRUPT;
+    uint32_t nfat = rd32(h + 0x2C), dir_start = rd32(h + 0x30), mf_start = rd32(h + 0x3C), nmf = rd32(h + 0x40);
+    uint32_t difat_start = rd32(h + 0x44);
+    (void)nmf;
+    /* every FAT sector is a sector of the file: a count the file cannot hold is a lie */
+    if (!nfat || nfat > file_secs) return STG_E_DOCFILECORRUPT;
+    std::vector<uint8_t> sec(ss);
+    fat_secs.clear(); difat_secs.clear();
+    for (int i = 0; i < 109 && fat_secs.size() < nfat; i++) fat_secs.push_back(rd32(h + 0x4C + i * 4));
+    for (uint32_t d = difat_start; fat_secs.size() < nfat;) {
+        if (d >= file_secs || difat_secs.size() >= file_secs) return STG_E_DOCFILECORRUPT;
+        for (uint32_t x : difat_secs) if (x == d) return STG_E_DOCFILECORRUPT;   /* a DIFAT chain that loops (short: nfat bounds it) */
+        difat_secs.push_back(d);
+        if ((hr = read_full(b, sec_off(d), sec.data(), ss)) < 0) return hr;
+        for (uint32_t i = 0; i + 1 < per && fat_secs.size() < nfat; i++) fat_secs.push_back(rd32(&sec[i * 4]));
+        d = rd32(&sec[(per - 1) * 4]);
+    }
+    {
+        std::vector<uint32_t> s = fat_secs;
+        std::sort(s.begin(), s.end());
+        for (size_t i = 0; i < s.size(); i++) if (s[i] >= file_secs || (i && s[i] == s[i - 1])) return STG_E_DOCFILECORRUPT;
+    }
+    /* the FAT in memory is as large as its sectors (i386: nfat * per must not wrap) */
+    if (!can_alloc((uint64_t)nfat << shift)) return STG_E_INSUFFICIENTMEMORY;
+    fat.assign((size_t)nfat * per, FREESECT);
+    for (size_t k = 0; k < fat_secs.size(); k++) {
+        if ((hr = read_full(b, sec_off(fat_secs[k]), sec.data(), ss)) < 0) return hr;
+        for (uint32_t i = 0; i < per; i++) fat[k * per + i] = rd32(&sec[i * 4]);
+    }
+    /* directory */
+    if ((hr = follow(dir_start, dir_secs, file_secs, true)) < 0 || dir_secs.empty()) return STG_E_DOCFILECORRUPT;
+    uint32_t epp = ss / 128;
+    if (!can_alloc((uint64_t)dir_secs.size() * epp * (sizeof(Entry) + 16))) return STG_E_INSUFFICIENTMEMORY;
+    dir.assign(dir_secs.size() * epp, Entry());
+    for (size_t k = 0; k < dir_secs.size(); k++) {
+        if ((hr = read_full(b, sec_off(dir_secs[k]), sec.data(), ss)) < 0) return hr;
+        for (uint32_t e = 0; e < epp; e++) {
+            const uint8_t *d = &sec[e * 128];
+            Entry &en = dir[k * epp + e];
+            en.type = d[66];
+            if (en.type != T_STORAGE && en.type != T_STREAM && en.type != T_ROOT) { en.type = T_EMPTY; continue; }
+            /* the name up to its terminator; an odd or overlong length is read as far as it goes
+             * (as the old MSI reader did and other writers' files need) */
+            size_t nl = std::min<size_t>(rd16(d + 64), 64) & ~(size_t)1;
+            for (size_t i = 0; i < nl; i += 2) {
+                char16_t c = (char16_t)rd16(d + i);
+                if (!c) break;
+                en.name += c;
+            }
+            en.color = d[67];
+            en.left = rd32(d + 68); en.right = rd32(d + 72); en.child = rd32(d + 76);
+            memcpy(en.clsid, d + 80, 16);
+            en.state = rd32(d + 96); en.ctime = rd64(d + 100); en.mtime = rd64(d + 108);
+            en.start = rd32(d + 116);
+            en.size = major == 3 ? rd32(d + 120) : rd64(d + 120);   /* version 3: the high half is not used */
+        }
+    }
+    if (dir[0].type != T_ROOT) return STG_E_DOCFILECORRUPT;
+    /* walk the tree from the root: every entry once, a storage's subtree only below it */
+    parent.assign(dir.size(), NOSTREAM);
+    std::vector<uint8_t> seen(dir.size());
+    seen[0] = 1;
+    std::vector<uint32_t> storages = { 0 }, stack;
+    while (!storages.empty()) {
+        uint32_t st = storages.back(); storages.pop_back();
+        stack.clear();
+        if (dir[st].child != NOSTREAM) stack.push_back(dir[st].child);
+        while (!stack.empty()) {
+            uint32_t i = stack.back(); stack.pop_back();
+            if (i >= dir.size() || seen[i]) return STG_E_DOCFILECORRUPT;
+            seen[i] = 1;
+            Entry &e = dir[i];
+            if ((e.type != T_STORAGE && e.type != T_STREAM) || e.name.empty() || e.name.size() > 31) return STG_E_DOCFILECORRUPT;
+            parent[i] = st;
+            if (e.left != NOSTREAM) stack.push_back(e.left);
+            if (e.right != NOSTREAM) stack.push_back(e.right);
+            if (e.type == T_STORAGE) storages.push_back(i);
+            else if (e.child != NOSTREAM) return STG_E_DOCFILECORRUPT;
+        }
+    }
+    for (size_t i = 1; i < dir.size(); i++) if (!seen[i]) dir[i] = Entry();   /* unreachable: free */
+    /* mini FAT and mini stream */
+    if ((hr = follow(mf_start, minifat_secs, file_secs, true)) < 0) return hr;
+    if (!can_alloc((uint64_t)minifat_secs.size() << shift)) return STG_E_INSUFFICIENTMEMORY;
+    minifat.assign(minifat_secs.size() * per, FREESECT);
+    for (size_t k = 0; k < minifat_secs.size(); k++) {
+        if ((hr = read_full(b, sec_off(minifat_secs[k]), sec.data(), ss)) < 0) return hr;
+        for (uint32_t i = 0; i < per; i++) minifat[k * per + i] = rd32(&sec[i * 4]);
+    }
+    /* no stream is larger than the file (a v4 size near 2^64 must not reach a reader) */
+    for (size_t i = 0; i < dir.size(); i++)
+        if ((dir[i].type == T_STREAM || dir[i].type == T_ROOT) && dir[i].size > file_secs << shift) return STG_E_DOCFILECORRUPT;
+    const std::vector<uint32_t> *c;
+    chains.clear();
+    if ((hr = get_chain(0, c)) < 0) return hr;
+    egen.assign(dir.size(), 0);
+    for (auto &g : egen) g = gen_next++;
+    fat_dirty.assign(fat_secs.size(), false);
+    minifat_dirty.assign(minifat_secs.size(), false);
+    dir_dirty.assign(dir_secs.size(), false);
+    hdr_dirty = modified = shadow = false;
+    disk_used.clear();
+    free_hint = mini_free_hint = 0;
+    if (wr && (hr = check_writable()) < 0) return hr;
+    return S_OK;
+}
+
+/* before writing: every sector in use is marked so in the FAT and belongs to one owner, so that
+ * allocation never hands out a sector something still uses and flush() can trim the file */
+HRESULT File::check_writable()
+{
+    std::vector<uint8_t> owner(fat.size());
+    auto claim = [&](uint32_t s) { if (s >= owner.size() || owner[s] || fat[s] == FREESECT) return false; owner[s] = 1; return true; };
+    for (uint32_t s : fat_secs) if (s >= fat.size() || fat[s] != FATSECT || !claim(s)) return STG_E_DOCFILECORRUPT;
+    for (uint32_t s : difat_secs) if (s >= fat.size() || fat[s] != DIFSECT || !claim(s)) return STG_E_DOCFILECORRUPT;
+    for (uint32_t s : dir_secs) if (!claim(s)) return STG_E_DOCFILECORRUPT;
+    for (uint32_t s : minifat_secs) if (!claim(s)) return STG_E_DOCFILECORRUPT;
+    std::vector<uint8_t> mini_owner(minifat.size());
+    for (uint32_t i = 0; i < dir.size(); i++) {
+        if (dir[i].type != T_STREAM && dir[i].type != T_ROOT) continue;
+        const std::vector<uint32_t> *c;
+        if (get_chain(i, c) < 0) return STG_E_DOCFILECORRUPT;
+        if (is_mini(i, dir[i].size)) {
+            for (uint32_t m : *c) { if (m >= mini_owner.size() || mini_owner[m] || minifat[m] == FREESECT) return STG_E_DOCFILECORRUPT; mini_owner[m] = 1; }
+        } else for (uint32_t x : *c) if (!claim(x)) return STG_E_DOCFILECORRUPT;
+    }
+    return S_OK;
+}
+
+HRESULT File::reload(const std::vector<uint32_t> &gens)
+{
+    uint32_t g = gen_next;
+    for (uint32_t x : gens) if (x >= g) g = x + 1;
+    /* all or nothing: parsed into a new File, which replaces this one only when it opened. On failure
+     * this one is emptied (no entry alive: every element is reverted), never left half reloaded */
+    Backing *b = bk;
+    bool wr = writable;
+    File t;
+    HRESULT hr = t.open(b, wr);
+    if (hr < 0) { *this = File(); bk = b; return hr; }
+    *this = std::move(t);
+    for (size_t i = 0; i < egen.size(); i++) egen[i] = i < gens.size() ? gens[i] : g++;
+    gen_next = g;
+    return S_OK;
+}
+
+bool File::changed_on_disk()
+{
+    uint8_t h[0x3C];
+    size_t got = 0;
+    if (bk->read(0, h, sizeof h, &got) < 0 || got != sizeof h) return true;
+    return rd32(h + 0x34) != txsig;
+}
+
+void File::begin_shadow()
+{
+    disk_used.assign(fat.size(), 0);
+    for (size_t i = 0; i < fat.size(); i++) disk_used[i] = fat[i] != FREESECT;
+    shadow = true;
+}
+
+/* shadow mode: sector k of entry idx's (regular) chain becomes a new sector holding the same bytes */
+HRESULT File::fresh(uint32_t idx, size_t k)
+{
+    std::vector<uint32_t> &c = chains[idx];
+    uint32_t old = c[k], s;
+    if (!on_disk(old)) return S_OK;
+    HRESULT hr = alloc_sector(&s);
+    if (hr < 0) return hr;
+    std::vector<uint8_t> buf(ss);
+    if ((hr = read_full(bk, sec_off(old), buf.data(), ss)) < 0 || (hr = write_sector_data(s, buf.data(), ss)) < 0) { set_fat(s, FREESECT); return hr; }
+    set_fat(s, fat[old]);
+    if (k) set_fat(c[k - 1], s);
+    else { dir[idx].start = s; mark_dir(idx); }
+    set_fat(old, FREESECT);
+    c[k] = s;
+    return S_OK;
+}
+
+/* shadow mode: metadata sector secs[k] moves to a new sector; mark: FATSECT, DIFSECT, or 0 for a chained one */
+HRESULT File::relocate(std::vector<uint32_t> &secs, size_t k, uint32_t mark)
+{
+    uint32_t old = secs[k], s;
+    HRESULT hr = alloc_sector(&s);
+    if (hr < 0) return hr;
+    if (mark) set_fat(s, mark);
+    else {
+        set_fat(s, fat[old]);
+        if (k) set_fat(secs[k - 1], s);
+    }
+    set_fat(old, FREESECT);
+    secs[k] = s;
+    hdr_dirty = true;
+    return S_OK;
+}
+
+HRESULT File::create(Backing *b, int version)
+{
+    bk = b; writable = true;
+    shift = version == 4 ? 12 : 9; ss = 1u << shift; per = ss / 4; mini_cutoff = 4096;
+    HRESULT hr = b->set_size(0);
+    if (hr < 0) return hr;
+    fat.assign(per, FREESECT); fat[0] = FATSECT;
+    fat_secs = { 0 }; difat_secs.clear(); minifat.clear(); minifat_secs.clear();
+    fat[1] = ENDOFCHAIN; dir_secs = { 1 };
+    file_secs = 2;
+    dir.assign(ss / 128, Entry());
+    dir[0].type = T_ROOT; dir[0].name = u"Root Entry"; dir[0].color = 1;
+    parent.assign(dir.size(), NOSTREAM);
+    egen.assign(dir.size(), 0);
+    for (auto &g : egen) g = gen_next++;
+    fat_dirty = { true }; minifat_dirty.clear(); dir_dirty = { true };
+    hdr_dirty = true;
+    chains.clear();
+    return flush();
+}
+
+/* ------------------------------------------------------------------ File: chains, allocation */
+
+HRESULT File::get_chain(uint32_t idx, const std::vector<uint32_t> *&out)
+{
+    auto it = chains.find(idx);
+    if (it != chains.end()) { out = &it->second; return S_OK; }
+    const Entry &e = dir[idx];
+    std::vector<uint32_t> c;
+    if (e.size) {
+        bool mini = is_mini(idx, e.size);
+        uint64_t unit = mini ? 64 : ss, need = e.size / unit + (e.size % unit != 0);   /* no wrap near 2^64 */
+        if (mini) {
+            /* the mini sectors the mini stream holds bound the chain */
+            uint64_t nmini = std::min<uint64_t>(minifat.size(), dir[0].size / 64);
+            if (need > nmini) return STG_E_DOCFILECORRUPT;
+            uint32_t s = e.start;
+            for (uint64_t k = 0; k < need; k++) {
+                if (s >= nmini) return STG_E_DOCFILECORRUPT;
+                c.push_back(s);
+                s = minifat[s];
+            }
+            if (c.size() > 1) {
+                std::vector<uint32_t> sorted = c;
+                std::sort(sorted.begin(), sorted.end());
+                for (size_t i = 1; i < sorted.size(); i++) if (sorted[i] == sorted[i - 1]) return STG_E_DOCFILECORRUPT;
+            }
+        } else {
+            if (need > fat.size()) return STG_E_DOCFILECORRUPT;
+            HRESULT hr = follow(e.start, c, need, false);
+            if (hr < 0) return hr;
+            if (c.size() != need) return STG_E_DOCFILECORRUPT;
+        }
+    }
+    out = &(chains[idx] = std::move(c));
+    return S_OK;
+}
+
+void File::set_fat(uint32_t s, uint32_t v) { fat[s] = v; fat_dirty[s / per] = true; modified = true; }
+void File::set_minifat(uint32_t s, uint32_t v) { minifat[s] = v; minifat_dirty[s / per] = true; modified = true; }
+
+HRESULT File::alloc_sector(uint32_t *out)
+{
+    uint64_t lock = (LOCK_OFF >> shift) - 1;   /* the sector holding the lock bytes */
+    for (;;) {
+        for (uint32_t s = free_hint; s < fat.size(); s++) {
+            if (fat[s] != FREESECT || on_disk(s)) continue;
+            if (s == lock) { set_fat(s, ENDOFCHAIN); continue; }
+            if (shift == 9 && s > lock) return STG_E_DOCFILETOOLARGE;   /* version 3 stays below 2 GB */
+            set_fat(s, ENDOFCHAIN);
+            free_hint = s + 1;
+            if (s >= file_secs) file_secs = (uint64_t)s + 1;
+            *out = s;
+            return S_OK;
+        }
+        /* a new FAT sector covers itself and the entries after it */
+        uint32_t f = (uint32_t)fat.size();
+        if (fat.size() + per > 0xFFFFFFF0ull) return STG_E_MEDIUMFULL;
+        fat.resize(fat.size() + per, FREESECT);
+        fat_secs.push_back(f);
+        fat_dirty.push_back(true);
+        set_fat(f, FATSECT);
+        if (fat_secs.size() > 109 + (uint64_t)difat_secs.size() * (per - 1)) {
+            uint32_t d = f + 1;
+            set_fat(d, DIFSECT);
+            difat_secs.push_back(d);
+        }
+        free_hint = f;
+        hdr_dirty = true;
+    }
+}
+
+HRESULT File::alloc_mini(uint32_t *out)
+{
+    for (;;) {
+        for (uint32_t s = mini_free_hint; s < minifat.size(); s++) {
+            if (minifat[s] != FREESECT) continue;
+            set_minifat(s, ENDOFCHAIN);
+            mini_free_hint = s + 1;
+            /* the mini stream covers it */
+            uint64_t need = ((uint64_t)s + 1) * 64;
+            if (dir[0].size < need) {
+                uint64_t old = dir[0].size;
+                HRESULT hr = resize(0, need, old, old);
+                if (hr < 0) { set_minifat(s, FREESECT); return hr; }
+            }
+            *out = s;
+            return S_OK;
+        }
+        uint32_t sec;
+        HRESULT hr = alloc_sector(&sec);
+        if (hr < 0) return hr;
+        if (!minifat_secs.empty()) set_fat(minifat_secs.back(), sec);
+        minifat_secs.push_back(sec);
+        minifat.resize(minifat.size() + per, FREESECT);
+        minifat_dirty.push_back(true);
+        hdr_dirty = true;
+    }
+}
+
+HRESULT File::write_sector_data(uint32_t s, const void *p, size_t n) { return bk->write(sec_off(s), p, n); }
+
+/* chain of entry idx to n bytes; bytes in [zero_from, zero_to) are cleared */
+HRESULT File::resize(uint32_t idx, uint64_t n, uint64_t zero_from, uint64_t zero_to)
+{
+    Entry &e0 = dir[idx];
+    uint64_t old = e0.size;
+    if (n == old) return S_OK;
+    if (shift == 9 && n > 0x7FFFFFFF) return STG_E_DOCFILETOOLARGE;
+    /* v4: at most MAXREGSECT sectors (a size near 2^64 wrapped the sector count to 0 and freed the stream) */
+    if (n > ((uint64_t)MAXREGSECT + 1) << shift) return STG_E_MEDIUMFULL;
+    const std::vector<uint32_t> *cp;
+    HRESULT hr = get_chain(idx, cp);
+    if (hr < 0) return hr;
+    bool omini = is_mini(idx, old), nmini = is_mini(idx, n);
+    if (old && n && omini != nmini) {
+        /* moving between the mini stream and the FAT: one side is below the cutoff */
+        uint64_t keep = std::min(old, n);
+        std::vector<uint8_t> tmp((size_t)keep);
+        if ((hr = io(idx, 0, tmp.data(), tmp.size(), false)) < 0) return hr;
+        if ((hr = resize(idx, 0, 0, 0)) < 0) return hr;
+        if ((hr = resize(idx, n, keep, zero_to > keep ? zero_to : keep)) < 0) return hr;
+        return io(idx, 0, tmp.data(), tmp.size(), true);
+    }
+    bool mini = old ? omini : nmini;
+    uint64_t unit = mini ? 64 : ss;
+    uint64_t on = old / unit + (old % unit != 0), nn = n / unit + (n % unit != 0);
+    std::vector<uint32_t> c = *cp;
+    if (nn < on) {
+        for (uint64_t k = nn; k < on; k++) {
+            if (mini) { set_minifat(c[k], FREESECT); if (c[k] < mini_free_hint) mini_free_hint = c[k]; }
+            else { set_fat(c[k], FREESECT); if (c[k] < free_hint) free_hint = c[k]; }
+        }
+        c.resize((size_t)nn);
+        if (nn) { if (mini) set_minifat(c.back(), ENDOFCHAIN); else set_fat(c.back(), ENDOFCHAIN); }
+        else dir[idx].start = ENDOFCHAIN;
+    } else if (nn > on) {
+        if (!mini && nn > 0xFFFFFFF0ull) return STG_E_MEDIUMFULL;
+        for (uint64_t k = on; k < nn; k++) {
+            uint32_t s;
+            hr = mini ? alloc_mini(&s) : alloc_sector(&s);
+            if (hr < 0) {
+                /* give back what this call took */
+                for (uint64_t j = on; j < c.size(); j++) { if (mini) set_minifat(c[j], FREESECT); else set_fat(c[j], FREESECT); }
+                c.resize((size_t)on);
+                if (on) { if (mini) set_minifat(c.back(), ENDOFCHAIN); else set_fat(c.back(), ENDOFCHAIN); }
+                chains[idx] = c;
+                return hr;
+            }
+            if (c.empty()) dir[idx].start = s;
+            else if (mini) set_minifat(c.back(), s);
+            else set_fat(c.back(), s);
+            c.push_back(s);
+        }
+    }
+    chains[idx] = std::move(c);
+    dir[idx].size = n;
+    mark_dir(idx);
+    if (zero_to > zero_from && zero_from < n) {
+        static const uint8_t zeros[4096] = {};
+        uint64_t at = zero_from, end = std::min(zero_to, n);
+        while (at < end) {
+            size_t k = (size_t)std::min<uint64_t>(sizeof zeros, end - at);
+            if ((hr = io(idx, at, (void *)zeros, k, true)) < 0) return hr;
+            at += k;
+        }
+    }
+    /* a stream's last sector reads as written: clear the tail of a freshly allocated last sector */
+    return S_OK;
+}
+
+/* read or write within the current size */
+HRESULT File::io(uint32_t idx, uint64_t off, void *buf, size_t len, bool wr)
+{
+    const std::vector<uint32_t> *cp;
+    HRESULT hr = get_chain(idx, cp);
+    if (hr < 0) return hr;
+    const std::vector<uint32_t> &c = *cp;
+    bool mini = is_mini(idx, dir[idx].size);
+    uint8_t *p = (uint8_t *)buf;
+    const std::vector<uint32_t> *rc = nullptr;
+    if (mini && (hr = get_chain(0, rc)) < 0) return hr;
+    while (len) {
+        uint64_t unit = mini ? 64 : ss, k = off / unit, in = off % unit;
+        if (k >= c.size()) return STG_E_DOCFILECORRUPT;
+        size_t take = (size_t)std::min<uint64_t>(len, unit - in);
+        uint64_t fo;
+        if (mini) {
+            uint64_t mo = (uint64_t)c[k] * 64 + in, rk = mo >> shift;
+            if (rk >= rc->size()) return STG_E_DOCFILECORRUPT;
+            if (wr && (hr = fresh(0, (size_t)rk)) < 0) return hr;   /* shadow mode: never over what the file on disk uses */
+            fo = sec_off((*rc)[rk]) + (mo & (ss - 1));
+        } else {
+            if (wr && (hr = fresh(idx, (size_t)k)) < 0) return hr;
+            fo = sec_off(c[k]) + in;
+        }
+        if (wr) { hr = bk->write(fo, p, take); modified = true; }
+        else hr = read_full(bk, fo, p, take);
+        if (hr < 0) return hr;
+        p += take; off += take; len -= take;
+    }
+    return S_OK;
+}
+
+/* ------------------------------------------------------------------ File: directory */
+
+HRESULT File::alloc_entry(uint32_t *out)
+{
+    for (uint32_t i = 1; i < dir.size(); i++) if (dir[i].type == T_EMPTY) { *out = i; return S_OK; }
+    uint32_t s;
+    HRESULT hr = alloc_sector(&s);
+    if (hr < 0) return hr;
+    set_fat(dir_secs.back(), s);
+    dir_secs.push_back(s);
+    dir_dirty.push_back(true);
+    uint32_t first = (uint32_t)dir.size(), epp = ss / 128;
+    dir.resize(dir.size() + epp);
+    parent.resize(dir.size(), NOSTREAM);
+    egen.resize(dir.size());
+    for (uint32_t i = first; i < dir.size(); i++) egen[i] = gen_next++;
+    hdr_dirty = true;
+    *out = first;
+    return S_OK;
+}
+
+/* the children of a storage as a red-black tree again: balanced, the incomplete last level red */
+void File::rebuild(uint32_t st)
+{
+    std::vector<uint32_t> k;
+    kids(st, k);
+    struct B { File *f; std::vector<uint32_t> &k; int full;
+        uint32_t go(int lo, int hi, int depth) {
+            if (lo > hi) return NOSTREAM;
+            int mid = lo + (hi - lo + 1) / 2;
+            uint32_t i = k[(size_t)mid];
+            f->dir[i].left = go(lo, mid - 1, depth + 1);
+            f->dir[i].right = go(mid + 1, hi, depth + 1);
+            f->dir[i].color = depth >= full ? 0 : 1;   /* 0 red, 1 black */
+            f->mark_dir(i);
+            return i;
+        } };
+    int n = (int)k.size(), full = 0;
+    while ((2 << full) - 1 <= n) full++;   /* levels 0..full-1 are complete */
+    B b = { this, k, full };
+    dir[st].child = b.go(0, n - 1, 0);
+    mark_dir(st);
+}
+
+HRESULT File::info(uint32_t n, Info &out)
+{
+    if (n >= dir.size() || dir[n].type == T_EMPTY) return STG_E_FILENOTFOUND;
+    out = dir[n];
+    if (n == 0) { out.size = 0; out.type = T_STORAGE; }
+    else if (dir[n].type == T_STORAGE) out.size = 0;
+    return S_OK;
+}
+
+HRESULT File::kids(uint32_t n, std::vector<uint32_t> &out)
+{
+    out.clear();
+    if (n >= dir.size() || (dir[n].type != T_STORAGE && dir[n].type != T_ROOT)) return STG_E_FILENOTFOUND;
+    std::vector<uint32_t> stack;
+    if (dir[n].child != NOSTREAM) stack.push_back(dir[n].child);
+    while (!stack.empty() && out.size() < dir.size()) {   /* open() made it a tree; the bound is for safety */
+        uint32_t i = stack.back(); stack.pop_back();
+        if (i >= dir.size() || dir[i].type == T_EMPTY) continue;
+        out.push_back(i);
+        if (dir[i].left != NOSTREAM) stack.push_back(dir[i].left);
+        if (dir[i].right != NOSTREAM) stack.push_back(dir[i].right);
+    }
+    std::sort(out.begin(), out.end(), [&](uint32_t a, uint32_t b) { return name_cmp(dir[a].name, dir[b].name) < 0; });
+    return S_OK;
+}
+
+HRESULT File::find(uint32_t p, const ustr &name, uint32_t *out)
+{
+    /* every node of the sibling tree, unsorted (the file's tree need not be ordered) */
+    if (p >= dir.size() || (dir[p].type != T_STORAGE && dir[p].type != T_ROOT)) return STG_E_FILENOTFOUND;
+    std::vector<uint32_t> stack;
+    size_t visited = 0;
+    if (dir[p].child != NOSTREAM) stack.push_back(dir[p].child);
+    while (!stack.empty() && visited++ < dir.size()) {
+        uint32_t i = stack.back(); stack.pop_back();
+        if (i >= dir.size() || dir[i].type == T_EMPTY) continue;
+        if (dir[i].name.size() == name.size() && !name_cmp(dir[i].name, name)) { *out = i; return S_OK; }
+        if (dir[i].left != NOSTREAM) stack.push_back(dir[i].left);
+        if (dir[i].right != NOSTREAM) stack.push_back(dir[i].right);
+    }
+    return STG_E_FILENOTFOUND;
+}
+
+HRESULT File::create(uint32_t p, const ustr &name, uint8_t type, uint32_t *out)
+{
+    if (!writable) return STG_E_ACCESSDENIED;
+    if (name.empty() || name.size() > 31) return STG_E_INVALIDNAME;   /* the entry holds 31 characters */
+    uint32_t x;
+    if (find(p, name, &x) >= 0) return STG_E_FILEALREADYEXISTS;
+    uint32_t i;
+    HRESULT hr = alloc_entry(&i);
+    if (hr < 0) return hr;
+    Entry &e = dir[i];
+    e = Entry();
+    e.name = name; e.type = type;
+    if (type == T_STORAGE) e.ctime = e.mtime = filetime_now();
+    parent[i] = p;
+    chains.erase(i);
+    /* hang it in, then balance */
+    e.left = e.right = NOSTREAM;
+    e.right = dir[p].child;   /* any shape: rebuild() collects through left/right */
+    dir[p].child = i;
+    rebuild(p);
+    *out = i;
+    return S_OK;
+}
+
+void File::free_entry(uint32_t i)
+{
+    if (dir[i].type == T_STREAM && dir[i].size) resize(i, 0, 0, 0);
+    chains.erase(i);
+    dir[i] = Entry();
+    parent[i] = NOSTREAM;
+    egen[i] = gen_next++;
+    mark_dir(i);
+}
+
+HRESULT File::destroy(uint32_t n)
+{
+    if (!writable) return STG_E_ACCESSDENIED;
+    if (n == 0 || n >= dir.size() || dir[n].type == T_EMPTY) return STG_E_FILENOTFOUND;
+    uint32_t p = parent[n];
+    /* everything below, then the entry */
+    std::vector<uint32_t> todo = { n }, all;
+    while (!todo.empty()) {
+        uint32_t i = todo.back(); todo.pop_back();
+        all.push_back(i);
+        if (dir[i].type == T_STORAGE) { std::vector<uint32_t> k; kids(i, k); todo.insert(todo.end(), k.begin(), k.end()); }
+    }
+    /* unlink from the parent's tree first: rebuild() collects the remaining siblings */
+    std::vector<uint32_t> sib;
+    kids(p, sib);
+    for (uint32_t i : all) free_entry(i);
+    sib.erase(std::remove(sib.begin(), sib.end(), n), sib.end());
+    for (uint32_t i : sib) { dir[i].left = dir[i].right = NOSTREAM; }
+    /* chain the survivors to let rebuild() find them */
+    dir[p].child = NOSTREAM;
+    for (uint32_t i : sib) { dir[i].right = dir[p].child; dir[p].child = i; }
+    rebuild(p);
+    if (dir[p].type == T_STORAGE) { dir[p].mtime = filetime_now(); mark_dir(p); }
+    return S_OK;
+}
+
+HRESULT File::rename(uint32_t n, const ustr &name)
+{
+    if (!writable) return STG_E_ACCESSDENIED;
+    if (n == 0 || n >= dir.size() || dir[n].type == T_EMPTY) return STG_E_FILENOTFOUND;
+    if (name.empty() || name.size() > 31) return STG_E_INVALIDNAME;
+    uint32_t x;
+    if (find(parent[n], name, &x) >= 0 && x != n) return STG_E_FILEALREADYEXISTS;
+    dir[n].name = name;
+    mark_dir(n);
+    rebuild(parent[n]);
+    return S_OK;
+}
+
+HRESULT File::set_info(uint32_t n, const InfoSet &s)
+{
+    if (!writable) return STG_E_ACCESSDENIED;
+    if (n >= dir.size() || dir[n].type == T_EMPTY) return STG_E_FILENOTFOUND;
+    Entry &e = dir[n];
+    if (s.clsid) memcpy(e.clsid, s.clsid, 16);
+    e.state = (e.state & ~s.state_mask) | (s.state_bits & s.state_mask);
+    if (s.ctime) e.ctime = *s.ctime;
+    if (s.mtime) e.mtime = *s.mtime;
+    mark_dir(n);
+    return S_OK;
+}
+
+HRESULT File::read(uint32_t n, uint64_t off, void *buf, size_t len, size_t *got)
+{
+    *got = 0;
+    if (n == 0 || n >= dir.size() || dir[n].type != T_STREAM) return STG_E_FILENOTFOUND;
+    if (off >= dir[n].size) return S_OK;
+    size_t k = (size_t)std::min<uint64_t>(len, dir[n].size - off);
+    HRESULT hr = io(n, off, buf, k, false);
+    if (hr >= 0) *got = k;
+    return hr;
+}
+
+HRESULT File::write(uint32_t n, uint64_t off, const void *buf, size_t len)
+{
+    if (!writable) return STG_E_ACCESSDENIED;
+    if (n == 0 || n >= dir.size() || dir[n].type != T_STREAM) return STG_E_FILENOTFOUND;
+    if (!len) return S_OK;
+    if (off + len < off) return STG_E_MEDIUMFULL;
+    HRESULT hr;
+    uint64_t old = dir[n].size;
+    if (off + len > old && (hr = resize(n, off + len, old, off)) < 0) return hr;
+    return io(n, off, (void *)buf, len, true);
+}
+
+HRESULT File::set_size(uint32_t n, uint64_t size)
+{
+    if (!writable) return STG_E_ACCESSDENIED;
+    if (n == 0 || n >= dir.size() || dir[n].type != T_STREAM) return STG_E_FILENOTFOUND;
+    return resize(n, size, dir[n].size, size);
+}
+
+/* ------------------------------------------------------------------ File: flush */
+
+HRESULT File::flush()
+{
+    if (!writable) return S_OK;
+    if (!modified && !hdr_dirty) { shadow = false; disk_used.clear(); return S_OK; }   /* nothing changed: the file stays as it is */
+    HRESULT hr;
+    if (shadow) {
+        /* every metadata sector about to be written moves to a sector the file on disk does not use;
+         * moving one changes FAT entries, so repeat until nothing more moves (each moves once) */
+        for (bool moved = true; moved;) {
+            moved = false;
+            for (size_t k = 0; k < fat_secs.size(); k++)
+                if (fat_dirty[k] && on_disk(fat_secs[k])) { if ((hr = relocate(fat_secs, k, FATSECT)) < 0) return hr; moved = true; }
+            if (hdr_dirty)
+                for (size_t k = 0; k < difat_secs.size(); k++)
+                    if (on_disk(difat_secs[k])) { if ((hr = relocate(difat_secs, k, DIFSECT)) < 0) return hr; moved = true; }
+            for (size_t k = 0; k < minifat_secs.size(); k++)
+                if (minifat_dirty[k] && on_disk(minifat_secs[k])) { if ((hr = relocate(minifat_secs, k, 0)) < 0) return hr; moved = true; }
+            for (size_t k = 0; k < dir_secs.size(); k++)
+                if (dir_dirty[k] && on_disk(dir_secs[k])) { if ((hr = relocate(dir_secs, k, 0)) < 0) return hr; moved = true; }
+        }
+        txsig++;
+        hdr_dirty = true;
+    }
+    std::vector<uint8_t> sec(ss);
+    /* DIFAT sectors: FAT sector numbers after the header's 109, chained */
+    if (hdr_dirty)
+        for (size_t k = 0; k < difat_secs.size(); k++) {
+            for (uint32_t i = 0; i + 1 < per; i++) {
+                size_t fi = 109 + k * (per - 1) + i;
+                wr32(&sec[i * 4], fi < fat_secs.size() ? fat_secs[fi] : FREESECT);
+            }
+            wr32(&sec[(per - 1) * 4], k + 1 < difat_secs.size() ? difat_secs[k + 1] : ENDOFCHAIN);
+            if ((hr = write_sector_data(difat_secs[k], sec.data(), ss)) < 0) return hr;
+        }
+    for (size_t k = 0; k < minifat_secs.size(); k++) {
+        if (!minifat_dirty[k]) continue;
+        for (uint32_t i = 0; i < per; i++) wr32(&sec[i * 4], minifat[k * per + i]);
+        if ((hr = write_sector_data(minifat_secs[k], sec.data(), ss)) < 0) return hr;
+    }
+    uint32_t epp = ss / 128;
+    for (size_t k = 0; k < dir_secs.size(); k++) {
+        if (!dir_dirty[k]) continue;
+        memset(sec.data(), 0, ss);
+        for (uint32_t e = 0; e < epp; e++) {
+            const Entry &en = dir[k * epp + e];
+            uint8_t *d = &sec[e * 128];
+            if (en.type == T_EMPTY) { wr32(d + 68, NOSTREAM); wr32(d + 72, NOSTREAM); wr32(d + 76, NOSTREAM); continue; }
+            size_t nl = std::min<size_t>(en.name.size(), 31);   /* create() refuses longer names */
+            for (size_t i = 0; i < nl; i++) wr16(d + i * 2, en.name[i]);
+            wr16(d + 64, (uint16_t)((nl + 1) * 2));
+            d[66] = en.type; d[67] = en.color;
+            wr32(d + 68, en.left); wr32(d + 72, en.right); wr32(d + 76, en.child);
+            memcpy(d + 80, en.clsid, 16);
+            wr32(d + 96, en.state);
+            if (en.type != T_STREAM) { wr64(d + 100, en.ctime); wr64(d + 108, en.mtime); }
+            wr32(d + 116, en.size ? en.start : (en.type == T_STORAGE ? 0u : (uint32_t)ENDOFCHAIN));
+            if (shift == 9) wr32(d + 120, (uint32_t)en.size); else wr64(d + 120, en.size);
+        }
+        if ((hr = write_sector_data(dir_secs[k], sec.data(), ss)) < 0) return hr;
+    }
+    for (size_t k = 0; k < fat_secs.size(); k++) {
+        if (!fat_dirty[k]) continue;
+        for (uint32_t i = 0; i < per; i++) wr32(&sec[i * 4], fat[k * per + i]);
+        if ((hr = write_sector_data(fat_secs[k], sec.data(), ss)) < 0) return hr;
+    }
+    /* whole sectors up to the last used one (a stream's last sector may be partly written) */
+    uint64_t last = 0;
+    for (size_t s = fat.size(); s-- > 0;) if (fat[s] != FREESECT) { last = s + 1; break; }
+    uint64_t want = (last + 1) << shift, have = 0;
+    if ((hr = bk->size(&have)) < 0) return hr;
+    if (have < want && (hr = bk->set_size(want)) < 0) return hr;
+    /* everything the header points to is on the medium before the header changes */
+    if ((hr = bk->flush()) < 0) return hr;
+    std::vector<uint8_t> h(ss, 0);
+    memcpy(h.data(), SIG, 8);
+    memcpy(&h[8], hdr_clsid, 16);
+    wr16(&h[0x18], 0x3E); wr16(&h[0x1A], shift == 12 ? 4 : 3); wr16(&h[0x1C], 0xFFFE); wr16(&h[0x1E], (uint16_t)shift); wr16(&h[0x20], 6);
+    wr32(&h[0x28], shift == 12 ? (uint32_t)dir_secs.size() : 0);
+    wr32(&h[0x2C], (uint32_t)fat_secs.size());
+    wr32(&h[0x30], dir_secs[0]);
+    wr32(&h[0x34], txsig);
+    wr32(&h[0x38], mini_cutoff);
+    wr32(&h[0x3C], minifat_secs.empty() ? ENDOFCHAIN : minifat_secs[0]);
+    wr32(&h[0x40], (uint32_t)minifat_secs.size());
+    wr32(&h[0x44], difat_secs.empty() ? ENDOFCHAIN : difat_secs[0]);
+    wr32(&h[0x48], (uint32_t)difat_secs.size());
+    for (int i = 0; i < 109; i++) wr32(&h[0x4C + i * 4], (size_t)i < fat_secs.size() ? fat_secs[i] : FREESECT);
+    if ((hr = bk->write(0, h.data(), ss)) < 0) return hr;
+    if ((hr = bk->flush()) < 0) return hr;
+    /* written: the sectors the old version used are free now */
+    std::fill(fat_dirty.begin(), fat_dirty.end(), false);
+    std::fill(minifat_dirty.begin(), minifat_dirty.end(), false);
+    std::fill(dir_dirty.begin(), dir_dirty.end(), false);
+    hdr_dirty = modified = shadow = false;
+    disk_used.clear();
+    free_hint = 0;
+    /* the file ends after its last used sector (what the old version used beyond it is free now) */
+    if (have > want) bk->set_size(want);
+    file_secs = last;
+    return S_OK;
+}
+
+/* ------------------------------------------------------------------ File: read-only helpers */
+
+bool File::read_stream(uint32_t idx, std::vector<uint8_t> &out) const
+{
+    File *self = const_cast<File *>(this);
+    out.clear();
+    if (idx >= dir.size() || dir[idx].type != T_STREAM) return false;
+    const std::vector<uint32_t> *c;
+    if (self->get_chain(idx, c) < 0) return false;   /* the chain covers the size: the size is bounded by the file */
+    if (!can_alloc(dir[idx].size)) return false;
+    out.resize((size_t)dir[idx].size);
+    return !out.size() || self->io(idx, 0, out.data(), out.size(), false) >= 0;
+}
+bool File::stream_sectors(uint32_t idx, std::vector<uint32_t> &secs) const
+{
+    File *self = const_cast<File *>(this);
+    secs.clear();
+    if (idx >= dir.size() || dir[idx].type != T_STREAM || is_mini(idx, dir[idx].size)) return false;
+    const std::vector<uint32_t> *c;
+    if (self->get_chain(idx, c) < 0) return false;
+    secs = *c;
+    return true;
+}
+bool File::read_at(const std::vector<uint32_t> &secs, uint64_t off, void *buf, size_t n) const
+{
+    uint8_t *o = (uint8_t *)buf;
+    while (n) {
+        uint64_t k = off >> shift;
+        if (k >= secs.size()) return false;
+        size_t in = (size_t)(off & (ss - 1)), take = std::min<size_t>(n, ss - in);
+        if (read_full(bk, sec_off(secs[k]) + in, o, take) < 0) return false;
+        o += take; off += take; n -= take;
+    }
+    return true;
+}
+
+/* ------------------------------------------------------------------ Overlay */
+
+Overlay::Overlay(Tree *b, uint32_t bn) : base(b), base_root(bn), base_gen(b->gen(bn))
+{
+    revert();
+}
+
+void Overlay::revert()
+{
+    uint32_t root_gen = nodes.empty() ? gen_next++ : nodes[0].gen;
+    nodes.clear();
+    Node r;
+    base->info(base_root, r.inf);
+    r.b = base_root;
+    r.gen = root_gen;
+    nodes.push_back(std::move(r));
+}
+
+HRESULT Overlay::load(uint32_t n)
+{
+    Node &o = nodes[n];
+    if (o.loaded) return S_OK;
+    std::vector<uint32_t> k;
+    HRESULT hr = base->kids(o.b, k);
+    if (hr < 0) return hr;
+    nodes[n].loaded = true;
+    for (uint32_t b : k) {
+        Node c;
+        if ((hr = base->info(b, c.inf)) < 0) return hr;
+        c.b = b; c.up = n; c.gen = gen_next++;
+        nodes.push_back(std::move(c));
+        nodes[n].kids.push_back((uint32_t)nodes.size() - 1);
+    }
+    return S_OK;
+}
+
+HRESULT Overlay::info(uint32_t n, Info &out)
+{
+    if (n >= nodes.size() || nodes[n].dead) return STG_E_FILENOTFOUND;
+    out = nodes[n].inf;
+    return S_OK;
+}
+
+HRESULT Overlay::kids(uint32_t n, std::vector<uint32_t> &out)
+{
+    out.clear();
+    if (n >= nodes.size() || nodes[n].dead || nodes[n].inf.type == T_STREAM) return STG_E_FILENOTFOUND;
+    HRESULT hr = load(n);
+    if (hr < 0) return hr;
+    out = nodes[n].kids;
+    std::sort(out.begin(), out.end(), [&](uint32_t a, uint32_t b) { return name_cmp(nodes[a].inf.name, nodes[b].inf.name) < 0; });
+    return S_OK;
+}
+
+HRESULT Overlay::find(uint32_t p, const ustr &name, uint32_t *out)
+{
+    if (p >= nodes.size() || nodes[p].dead || nodes[p].inf.type == T_STREAM) return STG_E_FILENOTFOUND;
+    HRESULT hr = load(p);
+    if (hr < 0) return hr;
+    for (uint32_t k : nodes[p].kids) if (!name_cmp(nodes[k].inf.name, name)) { *out = k; return S_OK; }
+    return STG_E_FILENOTFOUND;
+}
+
+HRESULT Overlay::create(uint32_t p, const ustr &name, uint8_t type, uint32_t *out)
+{
+    uint32_t x;
+    if (find(p, name, &x) >= 0) return STG_E_FILEALREADYEXISTS;
+    if (p >= nodes.size() || nodes[p].dead) return STG_E_FILENOTFOUND;
+    Node c;
+    c.inf.name = name; c.inf.type = type;
+    if (type == T_STORAGE) c.inf.ctime = c.inf.mtime = filetime_now();
+    c.up = p; c.loaded = true; c.dirty = true; c.gen = gen_next++;
+    if (type == T_STREAM) { c.own = true; c.data = std::make_shared<Buf>(); }
+    nodes.push_back(std::move(c));
+    *out = (uint32_t)nodes.size() - 1;
+    nodes[p].kids.push_back(*out);
+    return S_OK;
+}
+
+HRESULT Overlay::destroy(uint32_t n)
+{
+    if (n == 0 || n >= nodes.size() || nodes[n].dead) return STG_E_FILENOTFOUND;
+    auto &sib = nodes[nodes[n].up].kids;
+    sib.erase(std::remove(sib.begin(), sib.end(), n), sib.end());
+    /* below a storage, iteratively: kill() recursion depth is bounded by what load() made (the file's own nesting) */
+    std::vector<uint32_t> todo = { n };
+    while (!todo.empty()) {
+        uint32_t i = todo.back(); todo.pop_back();
+        nodes[i].dead = true;
+        nodes[i].data.reset();
+        todo.insert(todo.end(), nodes[i].kids.begin(), nodes[i].kids.end());
+    }
+    return S_OK;
+}
+
+HRESULT Overlay::rename(uint32_t n, const ustr &name)
+{
+    if (n == 0 || n >= nodes.size() || nodes[n].dead) return STG_E_FILENOTFOUND;
+    uint32_t x;
+    if (find(nodes[n].up, name, &x) >= 0 && x != n) return STG_E_FILEALREADYEXISTS;
+    nodes[n].inf.name = name;
+    nodes[n].dirty = true;
+    return S_OK;
+}
+
+HRESULT Overlay::set_info(uint32_t n, const InfoSet &s)
+{
+    if (n >= nodes.size() || nodes[n].dead) return STG_E_FILENOTFOUND;
+    Info &e = nodes[n].inf;
+    if (s.clsid) memcpy(e.clsid, s.clsid, 16);
+    e.state = (e.state & ~s.state_mask) | (s.state_bits & s.state_mask);
+    if (s.ctime) e.ctime = *s.ctime;
+    if (s.mtime) e.mtime = *s.mtime;
+    nodes[n].dirty = true;
+    return S_OK;
+}
+
+HRESULT Overlay::read(uint32_t n, uint64_t off, void *buf, size_t len, size_t *got)
+{
+    *got = 0;
+    if (n >= nodes.size() || nodes[n].dead || nodes[n].inf.type != T_STREAM) return STG_E_FILENOTFOUND;
+    Node &o = nodes[n];
+    if (!o.own) return base->read(o.b, off, buf, len, got);
+    if (off >= o.data->size()) return S_OK;
+    size_t k = (size_t)std::min<uint64_t>(len, o.data->size() - off);
+    memcpy(buf, o.data->data() + off, k);
+    *got = k;
+    return S_OK;
+}
+
+HRESULT Overlay::cow(uint32_t n)
+{
+    Node &o = nodes[n];
+    if (o.own) return S_OK;
+    auto d = std::make_shared<Buf>();
+    if (!d->resize(o.inf.size)) return STG_E_INSUFFICIENTMEMORY;
+    size_t got = 0;
+    HRESULT hr = o.inf.size ? base->read(o.b, 0, d->data(), d->size(), &got) : S_OK;
+    if (hr < 0) return hr;
+    if (got != d->size()) return STG_E_READFAULT;
+    o.data = d; o.own = true;
+    return S_OK;
+}
+
+HRESULT Overlay::write(uint32_t n, uint64_t off, const void *buf, size_t len)
+{
+    if (n >= nodes.size() || nodes[n].dead || nodes[n].inf.type != T_STREAM) return STG_E_FILENOTFOUND;
+    if (!len) return S_OK;
+    HRESULT hr = cow(n);
+    if (hr < 0) return hr;
+    Node &o = nodes[n];
+    if (off + len < off) return STG_E_MEDIUMFULL;
+    if (off + len > o.data->size() && !o.data->resize(off + len)) return STG_E_MEDIUMFULL;
+    memcpy(o.data->data() + off, buf, len);
+    o.inf.size = o.data->size();
+    return S_OK;
+}
+
+HRESULT Overlay::set_size(uint32_t n, uint64_t size)
+{
+    if (n >= nodes.size() || nodes[n].dead || nodes[n].inf.type != T_STREAM) return STG_E_FILENOTFOUND;
+    Node &o0 = nodes[n];
+    if (!o0.own && size == o0.inf.size) return S_OK;
+    if (!o0.own && size < o0.inf.size) {
+        /* shrinking: copy only what stays */
+        auto d = std::make_shared<Buf>();
+        if (!d->resize(size)) return STG_E_MEDIUMFULL;
+        size_t got = 0;
+        HRESULT hr = size ? base->read(o0.b, 0, d->data(), d->size(), &got) : S_OK;
+        if (hr < 0) return hr;
+        o0.data = d; o0.own = true; o0.inf.size = size;
+        return S_OK;
+    }
+    HRESULT hr = cow(n);
+    if (hr < 0) return hr;
+    Node &o = nodes[n];
+    if (!o.data->resize(size)) return STG_E_MEDIUMFULL;
+    o.inf.size = size;
+    return S_OK;
+}
+
+static InfoSet full_set(const Info &i)
+{
+    InfoSet s;
+    s.clsid = i.clsid; s.state_bits = i.state; s.state_mask = ~0u; s.ctime = &i.ctime; s.mtime = &i.mtime;
+    return s;
+}
+
+/* a new element (and all below it) into storage bparent of the base */
+HRESULT Overlay::commit_new(uint32_t on, uint32_t bparent, int depth)
+{
+    if (depth > MAX_DEPTH) return STG_E_INSUFFICIENTMEMORY;
+    Node &o = nodes[on];
+    uint32_t bn;
+    HRESULT hr = base->create(bparent, o.inf.name, o.inf.type, &bn);
+    if (hr < 0) return hr;
+    nodes[on].b = bn;
+    if ((hr = base->set_info(bn, full_set(nodes[on].inf))) < 0) return hr;
+    if (nodes[on].inf.type == T_STREAM) {
+        Node &s = nodes[on];
+        if (s.own && s.data->size() && (hr = base->write(bn, 0, s.data->data(), s.data->size())) < 0) return hr;
+    } else {
+        std::vector<uint32_t> k = nodes[on].kids;
+        for (uint32_t c : k) if (!nodes[c].dead && (hr = commit_new(c, bn, depth + 1)) < 0) return hr;
+    }
+    return S_OK;
+}
+
+/* the changes below node on into base storage bn; the overlay keeps them until finish() */
+HRESULT Overlay::commit_dir(uint32_t on, uint32_t bn, int depth)
+{
+    HRESULT hr;
+    if (depth > MAX_DEPTH) return STG_E_INSUFFICIENTMEMORY;
+    if (nodes[on].dirty && (hr = base->set_info(bn, full_set(nodes[on].inf))) < 0) return hr;
+    if (!nodes[on].loaded) return S_OK;
+    std::vector<uint32_t> bk, keep;
+    if ((hr = base->kids(bn, bk)) < 0) return hr;
+    std::vector<uint32_t> k = nodes[on].kids;
+    for (uint32_t c : k) if (nodes[c].b != NOSTREAM) keep.push_back(nodes[c].b);
+    for (uint32_t b : bk) if (std::find(keep.begin(), keep.end(), b) == keep.end() && (hr = base->destroy(b)) < 0) return hr;
+    /* renames through unique names first: A->B and B->A must not collide */
+    std::vector<uint32_t> ren;
+    for (uint32_t c : k) {
+        if (nodes[c].b == NOSTREAM) continue;
+        Info bi;
+        if ((hr = base->info(nodes[c].b, bi)) < 0) return hr;
+        if (bi.name != nodes[c].inf.name) ren.push_back(c);
+    }
+    for (size_t i = 0; i < ren.size(); i++) {
+        char16_t tmp[16]; int l = 0;
+        tmp[l++] = 0x7F; tmp[l++] = u't'; tmp[l++] = u't';
+        for (size_t v = i;; v /= 16) { tmp[l++] = (char16_t)(u'a' + v % 16); if (v < 16) break; }
+        if ((hr = base->rename(nodes[ren[i]].b, ustr(tmp, (size_t)l))) < 0) return hr;
+    }
+    for (uint32_t c : ren) if ((hr = base->rename(nodes[c].b, nodes[c].inf.name)) < 0) return hr;
+    for (uint32_t c : k) {
+        if (nodes[c].dead) continue;
+        if (nodes[c].b == NOSTREAM) { if ((hr = commit_new(c, bn, depth + 1)) < 0) return hr; continue; }
+        if (nodes[c].inf.type == T_STREAM) {
+            Node &s = nodes[c];
+            if (s.own) {
+                if ((hr = base->set_size(s.b, s.data->size())) < 0) return hr;
+                if (s.data->size() && (hr = base->write(s.b, 0, s.data->data(), s.data->size())) < 0) return hr;
+            }
+            if (s.dirty && (hr = base->set_info(s.b, full_set(s.inf))) < 0) return hr;
+        } else if ((hr = commit_dir(c, nodes[c].b, depth + 1)) < 0) return hr;
+    }
+    return S_OK;
+}
+
+HRESULT Overlay::apply()
+{
+    if (!base_alive()) return STG_E_REVERTED;
+    return commit_dir(0, base_root, 0);
+}
+
+/* committed: the base holds the data now */
+void Overlay::finish()
+{
+    for (Node &n : nodes) {
+        n.dirty = false;
+        if (n.own && !n.dead && n.b != NOSTREAM) { n.own = false; n.data.reset(); }
+    }
+    base_gen = base->gen(base_root);
+}
+
+void Overlay::undo(const std::vector<uint32_t> &b)
+{
+    for (size_t i = 0; i < nodes.size() && i < b.size(); i++) nodes[i].b = b[i];
+    base_gen = base->gen(base_root);
+}
+
+HRESULT Overlay::detach()
+{
+    /* everything in memory: every storage loaded, every stream copied */
+    for (size_t i = 0; i < nodes.size(); i++) {
+        if (nodes[i].dead) continue;
+        HRESULT hr = nodes[i].inf.type == T_STREAM ? cow((uint32_t)i) : load((uint32_t)i);
+        if (hr < 0) return hr;
+    }
+    for (size_t i = 1; i < nodes.size(); i++) { nodes[i].b = NOSTREAM; nodes[i].dirty = true; }
+    nodes[0].dirty = true;
+    return S_OK;
+}
+
+HRESULT Overlay::commit()
+{
+    std::vector<uint32_t> b = saved();
+    HRESULT hr = apply();
+    if (hr < 0) { undo(b); return hr; }   /* (an in-memory base: what was applied stays, as in direct mode) */
+    finish();
+    return S_OK;
+}
+
+/* ------------------------------------------------------------------ copying between trees */
+
+HRESULT copy_element(Tree *src, uint32_t from, Tree *dst, uint32_t to, const std::vector<ustr> *skip, bool skip_storages, bool skip_streams, int depth)
+{
+    if (depth > MAX_DEPTH) return STG_E_INSUFFICIENTMEMORY;
+    Info si;
+    HRESULT hr = src->info(from, si);
+    if (hr < 0) return hr;
+    if (si.type == T_STREAM) {
+        if ((hr = dst->set_size(to, 0)) < 0) return hr;
+        std::vector<uint8_t> buf(65536);
+        for (uint64_t off = 0;;) {
+            size_t got = 0;
+            if ((hr = src->read(from, off, buf.data(), buf.size(), &got)) < 0) return hr;
+            if (!got) break;
+            if ((hr = dst->write(to, off, buf.data(), got)) < 0) return hr;
+            off += got;
+        }
+        return S_OK;
+    }
+    InfoSet s;
+    s.clsid = si.clsid; s.state_bits = si.state; s.state_mask = ~0u;
+    if ((hr = dst->set_info(to, s)) < 0) return hr;
+    std::vector<uint32_t> k;
+    if ((hr = src->kids(from, k)) < 0) return hr;
+    for (uint32_t c : k) {
+        Info ci;
+        if ((hr = src->info(c, ci)) < 0) return hr;
+        if (skip) { bool sk = false; for (auto &n : *skip) if (!name_cmp(n, ci.name)) sk = true; if (sk) continue; }
+        if ((ci.type == T_STORAGE && skip_storages) || (ci.type == T_STREAM && skip_streams)) continue;
+        uint32_t d;
+        if (dst->find(to, ci.name, &d) >= 0) {
+            Info di;
+            dst->info(d, di);
+            if (di.type != ci.type) { if ((hr = dst->destroy(d)) < 0) return hr; if ((hr = dst->create(to, ci.name, ci.type, &d)) < 0) return hr; }
+        } else if ((hr = dst->create(to, ci.name, ci.type, &d)) < 0) return hr;
+        if ((hr = copy_element(src, c, dst, d, nullptr, false, false, depth + 1)) < 0) return hr;
+    }
+    return S_OK;
+}
+
+} // namespace cfb

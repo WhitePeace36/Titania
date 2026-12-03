@@ -386,8 +386,11 @@ void cfb_meta(const msi::Storage &st, uint32_t i, EVP_MD_CTX *c)
     if (e.type != 5) for (char16_t ch : e.name) { unsigned char b[2] = { (unsigned char)(ch & 0xFF), (unsigned char)(ch >> 8) }; EVP_DigestUpdate(c, b, 2); }
     if (e.type != 2) EVP_DigestUpdate(c, e.clsid, 16);
     else { unsigned char b[4] = { (unsigned char)e.size, (unsigned char)(e.size >> 8), (unsigned char)(e.size >> 16), (unsigned char)(e.size >> 24) }; EVP_DigestUpdate(c, b, 4); }
-    EVP_DigestUpdate(c, e.meta, 4);
-    if (e.type != 5) EVP_DigestUpdate(c, e.meta + 4, 16);
+    unsigned char meta[20];   /* state bits, creation and modification time, as stored */
+    for (int k = 0; k < 4; k++) meta[k] = (unsigned char)(e.state >> (k * 8));
+    for (int k = 0; k < 8; k++) { meta[4 + k] = (unsigned char)(e.ctime >> (k * 8)); meta[12 + k] = (unsigned char)(e.mtime >> (k * 8)); }
+    EVP_DigestUpdate(c, meta, 4);
+    if (e.type != 5) EVP_DigestUpdate(c, meta + 4, 16);
 }
 /* `budget` counts entry visits: storages that share children (a DAG, no cycle) would otherwise be
  * walked 2^depth times; an honest file visits each entry once */
