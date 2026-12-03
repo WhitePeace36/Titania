@@ -1047,6 +1047,9 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
                 tt_log("  called from %#llx (%s+%#llx)\n", (unsigned long long)ret, m ? m->name : "?", m ? (unsigned long long)(ret - (DWORD64)m->base) : 0ull);
             }
         }
+        /* a host library's handler of its own faults (recorded by syscall.cpp's sigaction: Titania's stays first) */
+        extern bool tt_signal_host_chain(int sig, siginfo_t *si, void *ucv);
+        if (tt_signal_host_chain(sig, si, ucv)) return;
         sigaction(sig, &prev_actions[sig], NULL);
         return;
     }
@@ -1223,9 +1226,10 @@ static void pe_frames(CONTEXT ctx, char *line, int *len, int cap)
         ctx = next;
     }
 }
+extern bool tt_signal_foreign(int sig, siginfo_t *si, void *ucv);   /* syscall.cpp: a host handler took a delivery from outside */
 static void stackdump_handler(int sig, siginfo_t *si, void *ucv)
 {
-    (void)sig; (void)si;
+    if (tt_signal_foreign(sig, si, ucv)) return;
     unsigned long gs = 0;
     syscall(SYS_arch_prctl, ARCH_GET_GS, &gs);
     if (!gs) return;

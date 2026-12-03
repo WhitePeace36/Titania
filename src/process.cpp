@@ -2831,9 +2831,10 @@ extern "C" bool tt_pe_ret_apply(void *uc)
 /* tt_thread.susp_in: 0 running; 1 stopped in the handler, susp_ctx saved; 2 saw the request inside a no-suspend
  * region and stops when it leaves it; 3 busy inside libc, signal again; 4 counted as stopped while it waits
  * inside a region holding more than what it waits for (it stops itself when it comes out) */
+extern bool tt_signal_foreign(int sig, siginfo_t *si, void *ucv);   /* syscall.cpp: a host handler took a delivery from outside */
 static void suspend_handler(int sig, siginfo_t *si, void *ucv)
 {
-    (void)sig;
+    if (si && tt_signal_foreign(sig, si, ucv)) return;
     if (!tt_thread_has_teb()) return;   /* not a Titania thread */
     tt_thread *t = tt_current();
     bool force = si && si->si_code == SI_QUEUE && si->si_value.sival_int == SUSP_FORCE;

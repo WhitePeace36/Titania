@@ -537,6 +537,237 @@ __attribute__((visibility("default"))) int swapcontext(ucontext_t *oucp, const u
     return ((swapctx_fn)real_ctx_fn(&real_swapctx, "swapcontext"))(oucp, ucp);
 }
 }
+/* Host libraries' signal handlers (review 185 L4). One that interrupts a window and returns by sigreturn with another
+ * saved pc (a GC safepoint, a libunwind-style redirect) used to leave the selector at ALLOW: every later "syscall" of
+ * the program ran as a Linux system call, and the slot leaked. libc's __restore_rt is in the range, so the return is
+ * never seen: the executable exports sigaction and the signal family (src/unixlib.dynlist) and installs host
+ * handlers behind host_sig_entry, which runs them at BLOCK and, when they return to another pc, gives up the windows
+ * the new context left with sud_leave's rules (a frame pushed below the window, an injected call that returns into
+ * it, keeps it). Titania's own calls (from its executable) go to libc unchanged. On the signals Titania's handlers
+ * own (SIGSYS, the faults, the suspend, stack dump and socket wake signals) a host's action is only recorded:
+ * Titania's handler stays first and hands the signal on (tt_signal_host_chain) where it would have gone to the
+ * previous action. sigaction's old action is always the program-visible one, never host_sig_entry. */
+typedef int (*sigaction_fn)(int, const struct sigaction *, struct sigaction *);
+typedef void (*sa_fn)(int, siginfo_t *, void *);
+static void *real_sigact;
+static struct sigaction hact[_NSIG];   /* host libraries' actions (the handler is read by host_sig_entry) */
+static int hact_lock;
+extern "C" char __ehdr_start[], etext[];
+static int real_sigaction(int sig, const struct sigaction *act, struct sigaction *old)
+{
+    return ((sigaction_fn)real_ctx_fn(&real_sigact, "sigaction"))(sig, act, old);
+}
+/* (a fork while another thread held hact_lock: the child's only thread would spin on it in its first sigaction) */
+static void hact_unlock_child(void) { __atomic_store_n(&hact_lock, 0, __ATOMIC_RELAXED); }
+__attribute__((constructor)) static void load_sig_fns(void)
+{
+    real_ctx_fn(&real_sigact, "sigaction");
+    pthread_atfork(NULL, NULL, hact_unlock_child);
+}
+static bool own_code(const void *ra) { return in_span((uintptr_t)ra, __ehdr_start, etext); }
+static void *act_fn(const struct sigaction *a) { return (void *)a->sa_sigaction; }
+static bool is_fn(void *h) { return h != (void *)SIG_DFL && h != (void *)SIG_IGN && h != (void *)SIG_ERR; }
+/* the host handler h with sig's delivery; a window it interrupted is left at BLOCK while it runs (a way out the
+ * interposers do not see, a C++ throw, stays safe), then the selector follows the pc it returns to */
+static void host_sig_call(int sig, siginfo_t *si, void *ucv, void *h)
+{
+    greg_t *g = ((ucontext_t *)ucv)->uc_mcontext.gregs;
+    uintptr_t pc = (uintptr_t)g[REG_RIP], rsp = (uintptr_t)g[REG_RSP];
+    if (!sud_on || !tt_sud_sp ||
+        (__atomic_load_n(&tt_sud_selector, __ATOMIC_RELAXED) && !in_span(pc, tt_sud_host_entry, tt_sud_host_popped) &&
+         !in_span(pc, tt_sud_host_entry32, tt_sud_host_entry32_end))) {
+        ((sa_fn)h)(sig, si, ucv);   /* (no window: three arguments whatever the flags, as the kernel passes them) */
+        return;
+    }
+    __atomic_store_n(&tt_sud_selector, 1, __ATOMIC_RELAXED);
+    ((sa_fn)h)(sig, si, ucv);
+    uintptr_t npc = (uintptr_t)g[REG_RIP], nsp = (uintptr_t)g[REG_RSP];
+    int e = errno;
+    if (npc == pc && nsp == rsp) tt_syscall_pc_set(pc);
+    else sud_leave(nsp, true, npc);
+    errno = e;
+}
+/* the kernel's forced delivery of a fault (an ignored or blocked one is reset to the default and still delivered) */
+static bool forced_sig(int sig, const siginfo_t *si)
+{
+    return si->si_code > 0 && (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP || sig == SIGSYS);
+}
+static void host_sig_entry(int sig, siginfo_t *si, void *ucv)
+{
+    void *h = __atomic_load_n((void **)&hact[sig].sa_sigaction, __ATOMIC_ACQUIRE);
+    if (is_fn(h)) { host_sig_call(sig, si, ucv, h); return; }
+    /* The program's action is the default or ignore (a stale host_sig_entry: seh.cpp's prev_actions, prev_sigsys,
+     * a raw rt_sigaction; SIG_DFL is set kernel first otherwise). Bug: it returned, and a host crash handler's
+     * signal(SIGSEGV, SIG_DFL) turned the crash into an endless fault loop. */
+    if (h == (void *)SIG_IGN && !forced_sig(sig, si)) return;
+    struct sigaction d;
+    memset(&d, 0, sizeof d);
+    d.sa_handler = SIG_DFL;
+    real_sigaction(sig, &d, NULL);
+    /* a fault the instruction makes again ends there; anything else is sent again (blocked here unless SA_NODEFER) */
+    if (!forced_sig(sig, si) || sig == SIGTRAP || sig == SIGSYS) syscall(SYS_tgkill, getpid(), (pid_t)syscall(SYS_gettid), sig);
+}
+/* Titania's handler of an owned signal hands it on (where it went to the previous action): true when a host
+ * library's handler took it */
+bool tt_signal_host_chain(int sig, siginfo_t *si, void *ucv)
+{
+    if (sig <= 0 || sig >= _NSIG) return false;
+    void *h = __atomic_load_n((void **)&hact[sig].sa_sigaction, __ATOMIC_ACQUIRE);
+    if (h == (void *)SIG_IGN && si->si_code <= 0) return true;   /* a raised one (glib's G_BREAKPOINT): ignored */
+    if (!is_fn(h)) return false;
+    int flags = hact[sig].sa_flags;
+    if (flags & SA_RESETHAND) __atomic_store_n((void **)&hact[sig].sa_sigaction, (void *)SIG_DFL, __ATOMIC_RELEASE);
+    /* the mask the kernel would have applied: the interrupted one, sa_mask and sig (Titania's handler may block
+     * everything: SIGSYS's). Never SIGSYS: a host system call in the handler would kill the process. */
+    sigset_t m, old;
+    sigemptyset(&m);
+    memcpy(&m, &((ucontext_t *)ucv)->uc_sigmask, 8);   /* (the kernel's 64 bits) */
+    sigorset(&m, &m, &hact[sig].sa_mask);
+    if (!(flags & SA_NODEFER)) sigaddset(&m, sig);
+    sigdelset(&m, SIGSYS);
+    pthread_sigmask(SIG_SETMASK, &m, &old);
+    host_sig_call(sig, si, ucv, h);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    return true;
+}
+/* Titania's realtime signals (suspend, stack dump, socket wake): a delivery that is not Titania's own (a tgkill or
+ * rt_tgsigqueueinfo from this process) goes to a host handler recorded on it. true when one took it. */
+bool tt_signal_foreign(int sig, siginfo_t *si, void *ucv)
+{
+    if ((si->si_code == SI_TKILL || si->si_code == SI_QUEUE) && si->si_pid == getpid()) return false;
+    return tt_signal_host_chain(sig, si, ucv);
+}
+/* Titania's handler stays first on sig: it is installed and is one of these */
+static bool owned_sig(int sig, const struct sigaction *k)
+{
+    bool first = sig == SIGSYS || sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE || sig == SIGTRAP ||
+                 sig == SIGRTMIN + 4 /* SIG_SUSPEND */ || sig == SIGRTMIN + 6 /* SIG_STACKDUMP */ || sig == SIGRTMIN + 7 /* SIG_SOCKWAKE */;
+    void *h = act_fn(k);
+    return first && is_fn(h) && h != (void *)host_sig_entry && own_code(h);
+}
+/* (under hact_lock) the handler last: host_sig_entry reads it at any time */
+static void set_hact(int sig, const struct sigaction *a)
+{
+    hact[sig].sa_mask = a->sa_mask;
+    hact[sig].sa_flags = a->sa_flags;
+    hact[sig].sa_restorer = a->sa_restorer;
+    __atomic_store_n((void **)&hact[sig].sa_sigaction, act_fn(a), __ATOMIC_RELEASE);
+}
+static int host_sigaction(int sig, const struct sigaction *act, struct sigaction *old)
+{
+    if (sig <= 0 || sig >= _NSIG || sig == SIGKILL || sig == SIGSTOP) return real_sigaction(sig, act, old);
+    /* every signal but the synchronous ones (a handler that calls sigaction on this thread would spin) */
+    sigset_t all, mask;
+    sigfillset(&all);
+    for (int s : { SIGSYS, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP }) sigdelset(&all, s);
+    pthread_sigmask(SIG_BLOCK, &all, &mask);
+    while (__atomic_exchange_n(&hact_lock, 1, __ATOMIC_ACQUIRE)) sched_yield();
+    struct sigaction k, prev = hact[sig];
+    int r = real_sigaction(sig, NULL, &k);
+    if (!r && owned_sig(sig, &k)) {   /* recorded only */
+        if (act) set_hact(sig, act);
+        static bool rt_told;
+        if (act && is_fn(act_fn(act)) && sig >= SIGRTMIN && !rt_told) {
+            rt_told = true;
+            TT_TRACE("syscall: a host library's handler on signal %d (Titania's): it gets only deliveries from outside\n", sig);
+        }
+        if (old) *old = prev;
+    } else if (!r) {
+        if (act && is_fn(act_fn(act))) {   /* the handler first, then host_sig_entry */
+            set_hact(sig, act);
+            struct sigaction a = *act;
+            a.sa_sigaction = host_sig_entry;
+            a.sa_flags |= SA_SIGINFO;
+            sigdelset(&a.sa_mask, SIGSYS);   /* (a host system call in it would kill the process: kernel's forced SIGSYS) */
+            r = real_sigaction(sig, &a, NULL);
+            if (r) set_hact(sig, &prev);
+        } else if (act) {                  /* SIG_DFL, SIG_IGN: the kernel first (a delivery in between runs the old handler) */
+            r = real_sigaction(sig, act, NULL);
+            if (!r) set_hact(sig, act);
+        }
+        if (!r && old) {
+            *old = k;
+            if (act_fn(&k) == (void *)host_sig_entry) {
+                old->sa_sigaction = prev.sa_sigaction;
+                old->sa_mask = prev.sa_mask;
+                old->sa_flags = (k.sa_flags & ~SA_SIGINFO) | (prev.sa_flags & SA_SIGINFO);
+            }
+        }
+    }
+    __atomic_store_n(&hact_lock, 0, __ATOMIC_RELEASE);
+    int e = errno;
+    pthread_sigmask(SIG_SETMASK, &mask, NULL);
+    errno = e;
+    return r;
+}
+static int any_sigaction(const void *ra, int sig, const struct sigaction *act, struct sigaction *old)
+{
+    return own_code(ra) ? real_sigaction(sig, act, old) : host_sigaction(sig, act, old);
+}
+/* signal (BSD: SA_RESTART, sig blocked in it) and System V's (one shot, not blocked) on top */
+static sighandler_t any_signal(const void *ra, int sig, sighandler_t h, int flags, bool self_mask)
+{
+    struct sigaction a, o;
+    if (h == SIG_ERR || sig <= 0 || sig >= _NSIG) { errno = EINVAL; return SIG_ERR; }
+    memset(&a, 0, sizeof a);
+    a.sa_handler = h;
+    sigemptyset(&a.sa_mask);
+    if (self_mask) sigaddset(&a.sa_mask, sig);
+    a.sa_flags = flags;
+    return any_sigaction(ra, sig, &a, &o) ? SIG_ERR : o.sa_handler;
+}
+extern "C" {
+extern sighandler_t bsd_signal(int, sighandler_t) noexcept;
+extern sighandler_t __sysv_signal(int, sighandler_t) noexcept;
+extern int __sigaction(int, const struct sigaction *, struct sigaction *) noexcept;
+__attribute__((visibility("default"), noinline, noclone)) int sigaction(int sig, const struct sigaction *act, struct sigaction *old) noexcept
+{
+    return any_sigaction(__builtin_return_address(0), sig, act, old);
+}
+__attribute__((visibility("default"), noinline, noclone)) int __sigaction(int sig, const struct sigaction *act, struct sigaction *old) noexcept
+{
+    return any_sigaction(__builtin_return_address(0), sig, act, old);
+}
+__attribute__((visibility("default"), noinline, noclone)) sighandler_t signal(int sig, sighandler_t h) noexcept
+{
+    return any_signal(__builtin_return_address(0), sig, h, SA_RESTART, true);
+}
+__attribute__((visibility("default"), noinline, noclone)) sighandler_t bsd_signal(int sig, sighandler_t h) noexcept
+{
+    return any_signal(__builtin_return_address(0), sig, h, SA_RESTART, true);
+}
+__attribute__((visibility("default"), noinline, noclone)) sighandler_t ssignal(int sig, sighandler_t h) noexcept
+{
+    return any_signal(__builtin_return_address(0), sig, h, SA_RESTART, true);
+}
+__attribute__((visibility("default"), noinline, noclone)) sighandler_t sysv_signal(int sig, sighandler_t h) noexcept
+{
+    return any_signal(__builtin_return_address(0), sig, h, SA_RESETHAND | SA_NODEFER, false);
+}
+__attribute__((visibility("default"), noinline, noclone)) sighandler_t __sysv_signal(int sig, sighandler_t h) noexcept
+{
+    return any_signal(__builtin_return_address(0), sig, h, SA_RESETHAND | SA_NODEFER, false);
+}
+/* glibc's: SIG_HOLD blocks sig, anything else is installed (no flags) and unblocks it; SIG_HOLD back when it was blocked */
+__attribute__((visibility("default"), noinline, noclone)) sighandler_t sigset(int sig, sighandler_t h) noexcept
+{
+    const void *ra = __builtin_return_address(0);
+    sigset_t s, os;
+    struct sigaction a, o;
+    if (h == SIG_ERR || sig <= 0 || sig >= _NSIG) { errno = EINVAL; return SIG_ERR; }
+    sigemptyset(&s); sigaddset(&s, sig);
+    if (h == SIG_HOLD) {
+        if (sigprocmask(SIG_BLOCK, &s, &os) < 0) return SIG_ERR;
+        if (sigismember(&os, sig)) return SIG_HOLD;
+        return any_sigaction(ra, sig, NULL, &o) ? SIG_ERR : o.sa_handler;
+    }
+    memset(&a, 0, sizeof a);
+    a.sa_handler = h;
+    sigemptyset(&a.sa_mask);
+    if (any_sigaction(ra, sig, &a, &o) || sigprocmask(SIG_UNBLOCK, &s, &os) < 0) return SIG_ERR;
+    return sigismember(&os, sig) ? SIG_HOLD : o.sa_handler;
+}
+}
 /* For SuspendThread's stop (process.cpp pc_no_stop) on the calling thread: 0 not in the host entries; 1 on their
  * system call (about to make it, put back on it to restart it, or just returned from it), *caller the host code
  * that made it; 2 anywhere else in them (a few instructions: ask again). */
@@ -621,11 +852,17 @@ static void sud_call_here(ucontext_t *uc, uintptr_t pc)
 static void sigsys_handler(int sig, siginfo_t *si, void *ucv)
 {
     ucontext_t *uc = (ucontext_t *)ucv;
-    if (si->si_code != SYS_USER_DISPATCH) {   /* not ours (seccomp, kill): what was there before */
+    if (si->si_code != SYS_USER_DISPATCH) {   /* not ours (seccomp, kill): a host library's handler, or what was there before */
+        if (tt_signal_host_chain(sig, si, ucv)) return;
         if ((prev_sigsys.sa_flags & SA_SIGINFO) && prev_sigsys.sa_sigaction) { prev_sigsys.sa_sigaction(sig, si, ucv); return; }
         if (prev_sigsys.sa_handler != SIG_DFL && prev_sigsys.sa_handler != SIG_IGN) { prev_sigsys.sa_handler(sig); return; }
         if (prev_sigsys.sa_handler == SIG_IGN) return;
-        signal(SIGSYS, SIG_DFL);
+        /* (libc's, not the exported signal: in this file GCC inlined it with the handler's return address, libc's
+         * __restore_rt, as a host library's caller. SIG_DFL was only recorded, and raise looped for ever.) */
+        struct sigaction d;
+        memset(&d, 0, sizeof d);
+        d.sa_handler = SIG_DFL;
+        real_sigaction(SIGSYS, &d, NULL);
         raise(SIGSYS);
         return;
     }
@@ -725,17 +962,17 @@ static void sud_init(const char *exe)
     sa.sa_sigaction = sigsys_handler;
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK;   /* SA_ONSTACK: the program's stack may be at its end */
     sigfillset(&sa.sa_mask);                 /* nothing nests into the few instructions of the handler */
-    if (sigaction(SIGSYS, &sa, &prev_sigsys)) return;
+    if (real_sigaction(SIGSYS, &sa, &prev_sigsys)) return;   /* (libc's: Titania's own) */
     /* The range: the code of the library that holds the signal return trampoline (libc's __restore_rt: a
      * sigreturn from outside the range would be dispatched itself) and the system call wrappers. */
     struct sigaction now;
     seg_find f = { 0, 0, 0 };
-    if (!sigaction(SIGSYS, NULL, &now) && now.sa_restorer) { f.addr = (uintptr_t)now.sa_restorer; dl_iterate_phdr(seg_cb, &f); }
+    if (!real_sigaction(SIGSYS, NULL, &now) && now.sa_restorer) { f.addr = (uintptr_t)now.sa_restorer; dl_iterate_phdr(seg_cb, &f); }
     seg_find g = { (uintptr_t)(void *)&syscall, 0, 0 };
     dl_iterate_phdr(seg_cb, &g);
     if (!f.lo || g.lo != f.lo) {
         TT_TRACE("syscall: libc's code not found (restorer %p, syscall %p): no Syscall User Dispatch\n", (void *)f.addr, (void *)g.addr);
-        sigaction(SIGSYS, &prev_sigsys, NULL);
+        real_sigaction(SIGSYS, &prev_sigsys, NULL);
         return;
     }
     sud_lo = f.lo; sud_len = f.hi - f.lo; sud_restorer = f.addr;
@@ -744,7 +981,7 @@ static void sud_init(const char *exe)
     static uint8_t probe = 0;   /* ALLOW */
     if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, sud_lo, sud_len, &probe)) {
         TT_TRACE("syscall: no Syscall User Dispatch (Linux 5.11+: %s): system calls the program makes itself run as Linux system calls\n", strerror(errno));
-        sigaction(SIGSYS, &prev_sigsys, NULL);
+        real_sigaction(SIGSYS, &prev_sigsys, NULL);
         return;
     }
     prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
@@ -836,6 +1073,8 @@ void tt_syscall_context_moved(uintptr_t, uintptr_t) {}
 long tt_syscall_resume_depth(void) { return 0; }
 uintptr_t tt_syscall_host_syscall_pc(void) { return 0; }
 int tt_syscall_host_entry_pc(uintptr_t, uintptr_t *) { return 0; }
+bool tt_signal_host_chain(int, siginfo_t *, void *) { return false; }
+bool tt_signal_foreign(int, siginfo_t *, void *) { return false; }
 bool tt_syscall_dispatch_active(void) { return false; }
 /* (no longjmp of the executable's own on i386: libc's) */
 extern "C" void tt_real_siglongjmp(struct __jmp_buf_tag *env, int val) { siglongjmp(env, val); }
