@@ -1,0 +1,515 @@
+/* wayland_input.cpp: the pointer, SetCursorPos (pointer warp), the keyboard, the input method (text-input-v3) (split from wayland.cpp) */
+#include "wayland_internal.h"
+
+/* ------------------------------------------------------------------ pointer */
+
+static int idc_to_shape(int idc)
+{
+    switch (idc) {
+    case 32512: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT;     /* IDC_ARROW */
+    case 32513: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT;        /* IDC_IBEAM */
+    case 32514: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_WAIT;        /* IDC_WAIT */
+    case 32515: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CROSSHAIR;   /* IDC_CROSS */
+    case 32516: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT;     /* IDC_UPARROW */
+    case 32642: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NWSE_RESIZE; /* IDC_SIZENWSE */
+    case 32643: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NESW_RESIZE; /* IDC_SIZENESW */
+    case 32644: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_EW_RESIZE;   /* IDC_SIZEWE */
+    case 32645: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NS_RESIZE;   /* IDC_SIZENS */
+    case 32646: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_MOVE;        /* IDC_SIZEALL */
+    case 32648: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NOT_ALLOWED; /* IDC_NO */
+    case 32649: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER;     /* IDC_HAND */
+    case 32650: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_PROGRESS;    /* IDC_APPSTARTING */
+    case 32651: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_HELP;        /* IDC_HELP */
+    default: return WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT;
+    }
+}
+
+/* custom cursor images (src/cursoricon.cpp): a cursor surface with a premultiplied ARGB buffer */
+static struct { struct wl_surface *surface; struct wl_buffer *buffer; int hx, hy; bool on; } ccur;
+static void apply_cursor(void)
+{
+    if (!wl.pointer || !wl.pointer_serial) return;
+    if (ccur.on && ccur.surface) wl_pointer_set_cursor(wl.pointer, wl.pointer_serial, ccur.surface, ccur.hx, ccur.hy);
+    else if (wl.cursor_idc == 0) wl_pointer_set_cursor(wl.pointer, wl.pointer_serial, NULL, 0, 0);
+    else if (wl.cursor_dev) wp_cursor_shape_device_v1_set_shape(wl.cursor_dev, wl.pointer_serial, idc_to_shape(wl.cursor_idc));
+    /* without cursor-shape-v1 the compositor keeps its last cursor for system cursors */
+}
+
+void tt_wl_set_cursor_shape(int idc)
+{
+    tt_wl_lock();
+    if (wl.cursor_idc != idc || ccur.on) { wl.cursor_idc = idc; ccur.on = false; apply_cursor(); }
+    tt_wl_unlock();
+    flush();
+}
+void tt_wl_set_cursor_image(const uint32_t *premul, int w, int h, int hx, int hy)
+{
+    if (!tt_wl_available() || w <= 0 || h <= 0) return;
+    tt_wl_lock();
+    if (wl.shm && wl.compositor) {
+        size_t stride = (size_t)w * 4, size = stride * (size_t)h;
+        int fd = memfd_create("titania-cursor", MFD_CLOEXEC);
+        void *map = fd >= 0 && ftruncate(fd, (off_t)size) == 0 ? mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+        if (map != MAP_FAILED) {
+            memcpy(map, premul, size);
+            munmap(map, size);
+            struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, (int32_t)size);
+            struct wl_buffer *b = wl_shm_pool_create_buffer(pool, 0, w, h, (int32_t)stride, WL_SHM_FORMAT_ARGB8888);
+            wl_shm_pool_destroy(pool);
+            if (!ccur.surface) ccur.surface = wl_compositor_create_surface(wl.compositor);
+            wl_surface_attach(ccur.surface, b, 0, 0);
+            wl_surface_damage(ccur.surface, 0, 0, w, h);
+            wl_surface_commit(ccur.surface);
+            if (ccur.buffer) wl_buffer_destroy(ccur.buffer);
+            ccur.buffer = b;
+            ccur.hx = hx; ccur.hy = hy; ccur.on = true;
+            wl.cursor_idc = -1;
+            apply_cursor();
+        }
+        if (fd >= 0) close(fd);
+    }
+    tt_wl_unlock();
+    flush();
+}
+
+static void locked_locked(void *d, struct zwp_locked_pointer_v1 *l) {}
+static void locked_unlocked(void *d, struct zwp_locked_pointer_v1 *l) {}
+static const struct zwp_locked_pointer_v1_listener locked_listener = { locked_locked, locked_unlocked };
+
+/* ------------------------------------------------------------------ SetCursorPos: wp_pointer_warp_v1
+ *
+ * Windows moves the cursor at once and GetCursorPos reads the new place back (user32 keeps that
+ * position itself). The real pointer follows through wp_pointer_warp_v1 when our surface has the
+ * pointer; while the pointer is locked (mouse-look) the locked pointer's cursor position hint says
+ * where it reappears, and the warp repeats it after the unlock. Without the global nothing is sent.
+ *
+ * The compositor answers a warp with a motion event to the new place, and motion it sent before it
+ * handled the warp is still on its way: either would move user32's cursor back (a mouse-look game
+ * recentring every frame would see that as movement). So after a warp, motion is dropped until the
+ * last warp's own motion came or a wl_display.sync sent behind the warp returns. Warps in flight are
+ * matched in order: a motion to an older warp's place only ends that one (alternating warps between
+ * two places would otherwise take the echo of the one before last for the last one's). The syncs come on a queue
+ * of their own, dispatched under the Wayland lock, so a reply can never beat its listener.
+ * That queue is dispatched after the default queue of the same read, so real motion that arrived in
+ * the same batch behind the sync is dropped too (the order between the two queues is lost after the
+ * read; motion events carry no serial to tell). That errs on the safe side: positions are absolute,
+ * the next motion corrects user32's cursor, whereas letting stale motion through would move the
+ * cursor back to where it was before the warp. */
+static void map_pointer(struct tt_wl_window *ww, wl_fixed_t fx, wl_fixed_t fy, double *ax, double *ay);
+struct tt_wl_pw_t tt_wl::pw;
+static void warp_done(void *d, struct wl_callback *cb, uint32_t t)
+{
+    (void)d; (void)t;
+    wl_callback_destroy(cb);
+    /* under the lock (warp_dispatch): the oldest warp is over */
+    if (!pw.fifo.empty()) { pw.fifo.pop_front(); if (pw.echoed) pw.echoed--; }
+    if (__atomic_sub_fetch(&pw.pending, 1, __ATOMIC_ACQ_REL) <= 0) {
+        __atomic_store_n(&pw.pending, 0, __ATOMIC_RELEASE); __atomic_store_n(&pw.seen, false, __ATOMIC_RELEASE);
+        pw.fifo.clear(); pw.echoed = 0;
+    }
+}
+static const struct wl_callback_listener warp_done_listener = { warp_done };
+/* application coordinates of a window's surface -> surface-local coordinates of its surface (vk:
+ * of the content subsurface); false when the point is not on it */
+static bool app_to_surface(struct tt_wl_window *ww, double ax, double ay, bool vk, double *sx, double *sy)
+{
+    int w = ww->vk_w > 0 ? ww->vk_w : ww->surf_w, h = ww->vk_h > 0 ? ww->vk_h : ww->surf_h;
+    double x = ax * w / (ww->app_w > 0 ? ww->app_w : 1), y = ay * h / (ww->app_h > 0 ? ww->app_h : 1);
+    if (!vk) { x += ww->vk_x; y += ww->vk_y; w = ww->surf_w; h = ww->surf_h; }
+    *sx = x; *sy = y;
+    return x >= 0 && y >= 0 && x < w && y < h;
+}
+/* under the lock: warp the pointer onto ww at application coordinates (ax, ay) */
+static bool warp_send(struct tt_wl_window *ww, double ax, double ay)
+{
+    double sx, sy;
+    if (!pw.mgr || !wl.pointer || !wl.pointer_serial || !wl.pointer_focus || wl.locked) return false;
+    if (!ww->surface || !ww->shown || !ww->configured || !app_to_surface(ww, ax, ay, false, &sx, &sy)) return false;
+    wp_pointer_warp_v1_warp_pointer(pw.mgr, ww->surface, wl.pointer, wl_fixed_from_double(sx), wl_fixed_from_double(sy), wl.pointer_serial);
+    struct wl_callback *cb = wl_display_sync(pw.wrapper);
+    wl_callback_add_listener(cb, &warp_done_listener, NULL);
+    pw.fifo.push_back({ ww, ax, ay });
+    __atomic_store_n(&pw.seen, false, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&pw.pending, 1, __ATOMIC_ACQ_REL);
+    pw.warps++;
+    return true;
+}
+/* SetCursorPos and the cursor moves Windows makes itself (ClipCursor): the cursor is now at (ax, ay)
+ * of ww's surface, in the application's coordinates. true: a warp or a lock hint was sent. */
+bool tt_wl_warp_pointer(struct tt_wl_window *ww, double ax, double ay)
+{
+    if (!ww || !wl.ok || (!pw.mgr && !wl.locked)) return false;
+    tt_wl_lock();
+    bool sent = false;
+    if (wl.locked) {
+        double sx, sy;
+        if (ww == pw.lock_ww && ww->surface) {
+            pw.hint_ww = ww; pw.hint_x = ax; pw.hint_y = ay;
+            if (app_to_surface(ww, ax, ay, pw.lock_vk, &sx, &sy)) {
+                zwp_locked_pointer_v1_set_cursor_position_hint(wl.locked, wl_fixed_from_double(sx), wl_fixed_from_double(sy));
+                /* double-buffered: the content surface's next frame applies it (Mesa's WSI owns its
+                 * commits); our own surface is committed here */
+                if (!pw.lock_vk && ww->configured && ww->shown) wl_surface_commit(ww->surface);
+                else if (pw.lock_vk) pw.hint_vk_pending = true;
+                pw.hints++;
+                sent = true;
+            }
+        }
+    } else sent = warp_send(ww, ax, ay);
+    tt_wl_unlock();
+    if (sent) flush();
+    return sent;
+}
+/* pointer motion (and enter) on ww while a warp is in flight: true drops it */
+static bool warp_swallow(struct tt_wl_window *ww, wl_fixed_t x, wl_fixed_t y)
+{
+    if (!__atomic_load_n(&pw.pending, __ATOMIC_ACQUIRE) || __atomic_load_n(&pw.seen, __ATOMIC_ACQUIRE)) return false;
+    double ax, ay; map_pointer(ww, x, y, &ax, &ay);
+    tt_wl_lock();
+    for (size_t i = pw.echoed; i < pw.fifo.size(); i++)   /* the motion of warp i (the ones before it gave none) */
+        if (pw.fifo[i].ww == ww && fabs(ax - pw.fifo[i].x) < 1.0 && fabs(ay - pw.fifo[i].y) < 1.0) {
+            pw.echoed = i + 1;
+            if (pw.echoed == pw.fifo.size()) __atomic_store_n(&pw.seen, true, __ATOMIC_RELEASE);   /* the last warp's own motion */
+            break;
+        }
+    tt_wl_unlock();
+    return true;
+}
+void tt_wl::warp_dispatch(void)
+{
+    if (!pw.queue) return;
+    tt_wl_lock();
+    wl_display_dispatch_queue_pending(wl.display, pw.queue);
+    tt_wl_unlock();
+}
+void tt_wl::warp_forget(struct tt_wl_window *ww)
+{
+    for (decltype(pw.fifo)::value_type &r : pw.fifo) if (r.ww == ww) r.ww = NULL;
+    if (pw.lock_ww == ww) pw.lock_ww = NULL;
+    if (pw.hint_ww == ww) pw.hint_ww = NULL;
+}
+/* test hooks: warps and lock hints sent so far, warps still in flight */
+int tt_wl_test_warps(int *hints, int *pending) { if (hints) *hints = pw.hints; if (pending) *pending = __atomic_load_n(&pw.pending, __ATOMIC_ACQUIRE); return pw.warps; }
+
+void tt_wl::update_lock(void)
+{
+    /* event thread (enter, keyboard focus) and application threads (tt_wl_pointer_lock): decided and
+     * done under the lock, a second lock_pointer for the surface is the fatal already_constrained */
+    tt_wl_lock();
+    struct tt_wl_window *f = wl.pointer_focus ? wl.pointer_focus : wl.keyboard_focus;
+    /* a seat without a pointer has nothing to lock (the NULL wl_pointer was a marshalling error that
+     * closed the connection: KWin's virtual backend has no pointer) */
+    bool want = wl.want_lock && f && f->surface && wl.constraints && wl.pointer;
+    if (want && !wl.locked) {
+        pw.lock_ww = f; pw.lock_vk = f->vk_surface != NULL; pw.hint_ww = NULL; pw.hint_vk_pending = false;
+        wl.locked_surface = f->vk_surface ? f->vk_surface : f->surface;
+        wl.locked = zwp_pointer_constraints_v1_lock_pointer(wl.constraints, wl.locked_surface, wl.pointer, NULL,
+                                                          ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
+        zwp_locked_pointer_v1_add_listener(wl.locked, &locked_listener, NULL);
+    } else if (!want && wl.locked) {
+        /* a hint on the content surface waits for its next commit, which Mesa's WSI makes with the next
+         * frame: without pointer-warp nothing else puts the pointer there, so it is committed now (desync
+         * subsurface: only pending state, a frame Mesa attached is shown a moment earlier at most) */
+        if (pw.hint_vk_pending && !pw.mgr && pw.lock_ww && pw.lock_ww->vk_surface) wl_surface_commit(pw.lock_ww->vk_surface);
+        pw.hint_vk_pending = false;
+        zwp_locked_pointer_v1_destroy(wl.locked);
+        wl.locked = NULL;
+        /* the hint may never have been committed (no frame since): the warp puts the pointer there */
+        if (pw.hint_ww && pw.hint_ww == pw.lock_ww) warp_send(pw.hint_ww, pw.hint_x, pw.hint_y);
+        pw.lock_ww = pw.hint_ww = NULL;
+    }
+    tt_wl_unlock();
+}
+void tt_wl_pointer_lock(bool lock)
+{
+    tt_wl_lock();
+    if (wl.want_lock != lock) { wl.want_lock = lock; update_lock(); }
+    tt_wl_unlock();
+    flush();
+}
+void tt_wl_pointer_confine(tt_window *w, bool on)
+{
+    tt_wl_lock();
+    if (on && !wl.confined && w && w->wl && w->wl->surface && wl.constraints && wl.pointer) {
+        wl.confined_surface = w->wl->surface;
+        wl.confined = zwp_pointer_constraints_v1_confine_pointer(wl.constraints, w->wl->surface, wl.pointer, NULL, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
+    } else if (!on && wl.confined) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; }
+    tt_wl_unlock();
+    flush();
+}
+
+static struct wl_surface *pointer_surface;
+/* surface-local pointer position -> application client coordinates */
+static void map_pointer(struct tt_wl_window *ww, wl_fixed_t fx, wl_fixed_t fy, double *ax, double *ay)
+{
+    double x = wl_fixed_to_double(fx), y = wl_fixed_to_double(fy);
+    if (pointer_surface != ww->vk_surface) { x -= ww->vk_x; y -= ww->vk_y; }   /* events on the parent (letterbox bars) */
+    int w = ww->vk_w > 0 ? ww->vk_w : ww->surf_w, h = ww->vk_h > 0 ? ww->vk_h : ww->surf_h;
+    *ax = x * ww->app_w / (w ? w : 1); *ay = y * ww->app_h / (h ? h : 1);
+}
+
+/* the compositor's move/resize ended: the pointer is ours again (or never left: it refused) */
+void tt_wl::grab_end(void)
+{
+    struct tt_wl_window *g = wl.grab_ww;
+    if (!g) return;
+    wl.grab_ww = NULL;
+    if (g->win) tt_user_on_grab_end(g->win);
+}
+/* the current wl_pointer.frame group had an absolute position the program got (we had not asked for a
+ * lock when it was dispatched: ptr_motion drops positions from then on), and the group's relative_motion
+ * (KWin sends it after the motion) is the same motion. It must not move the locked virtual cursor once more: a program that saw the motion and
+ * then hid the cursor and called SetCursorPos (mouse-look start) found the cursor one motion off the place
+ * it set when the relative part was dispatched after the lock (bug, topic 108). Frames need wl_pointer v5. */
+static bool frame_abs_seen;
+static unsigned rel_delay_ms;   /* test hook: the event thread waits this long before each relative motion */
+static void abs_seen(struct wl_pointer *p) { if (wl_pointer_get_version(p) >= 5) frame_abs_seen = true; }
+static void ptr_enter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y)
+{
+    struct tt_wl_window *ww = surface_window(s);
+    if (wl.grab_ww && wl.grab_left) grab_end();
+    if (!ww) return;
+    wl.pointer_serial = serial;
+    wl.pointer_focus = ww;
+    pointer_surface = s;
+    apply_cursor();
+    update_lock();
+    if (ww->win) {
+        tt_user_on_pointer_enter(ww->win, true);
+        if (!warp_swallow(ww, x, y)) { double ax, ay; map_pointer(ww, x, y, &ax, &ay); tt_user_on_pointer_motion(ww->win, ax, ay); abs_seen(p); }
+    }
+}
+static void ptr_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s)
+{
+    struct tt_wl_window *ww = surface_window(s);
+    if (ww && ww->win) tt_user_on_pointer_enter(ww->win, false);
+    if (wl.pointer_focus == ww) wl.pointer_focus = NULL;
+    wl.buttons_down = 0;
+    if (wl.grab_ww) wl.grab_left = true;
+    else if (ww && ww->win) tt_user_on_pointer_buttons_lost();   /* the releases go elsewhere */
+}
+static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y)
+{
+    struct tt_wl_window *ww = wl.pointer_focus;
+    if (!ww || !ww->win || wl.locked || warp_swallow(ww, x, y)) return;
+    double ax, ay; map_pointer(ww, x, y, &ax, &ay);
+    tt_user_on_pointer_motion(ww->win, ax, ay);
+    abs_seen(p);
+}
+void tt_wl::ptr_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t t, uint32_t button, uint32_t state)
+{
+    wl.last_serial = serial;
+    if (state != WL_POINTER_BUTTON_STATE_PRESSED) drag_refused();
+    if (state == WL_POINTER_BUTTON_STATE_PRESSED) { wl.button_serial = serial; wl.buttons_down++; }
+    else if (wl.buttons_down > 0) wl.buttons_down--;
+    if (wl.grab_ww) grab_end();   /* the compositor did not take the drag (or gave it back) */
+    struct tt_wl_window *ww = wl.pointer_focus;
+    if (ww && ww->win) tt_user_on_pointer_button(ww->win, button, state == WL_POINTER_BUTTON_STATE_PRESSED);
+}
+static int axis_acc[2];
+static bool axis_have120;
+static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t value)
+{
+    if (axis_have120) return;
+    /* fallback for compositors without value120: 10 units ~= one notch */
+    struct tt_wl_window *ww = wl.pointer_focus;
+    if (ww && ww->win) tt_user_on_pointer_axis(ww->win, axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL, (int)(-wl_fixed_to_double(value) * 12));
+}
+static void ptr_frame(void *d, struct wl_pointer *p) { axis_have120 = false; frame_abs_seen = false; }
+static void ptr_axis_source(void *d, struct wl_pointer *p, uint32_t s) {}
+static void ptr_axis_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t a) {}
+static void ptr_axis_discrete(void *d, struct wl_pointer *p, uint32_t a, int32_t v) {}
+static void ptr_axis_value120(void *d, struct wl_pointer *p, uint32_t axis, int32_t v120)
+{
+    /* value120 maps 1:1 to WHEEL_DELTA (120 per notch); Wayland down = positive, Win32 down = negative */
+    axis_have120 = true;
+    struct tt_wl_window *ww = wl.pointer_focus;
+    axis_acc[axis] += v120;
+    if (ww && ww->win && axis_acc[axis]) { tt_user_on_pointer_axis(ww->win, axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL, axis == WL_POINTER_AXIS_VERTICAL_SCROLL ? -axis_acc[axis] : axis_acc[axis]); axis_acc[axis] = 0; }
+}
+static void ptr_axis_rel_dir(void *d, struct wl_pointer *p, uint32_t a, uint32_t dir) {}
+const struct wl_pointer_listener tt_wl::pointer_listener = {
+    ptr_enter, ptr_leave, ptr_motion, ptr_button, ptr_axis, ptr_frame, ptr_axis_source, ptr_axis_stop, ptr_axis_discrete,
+    ptr_axis_value120, ptr_axis_rel_dir };
+
+static void rel_motion(void *d, struct zwp_relative_pointer_v1 *r, uint32_t hi, uint32_t lo, wl_fixed_t dx, wl_fixed_t dy, wl_fixed_t udx, wl_fixed_t udy)
+{
+    if (unsigned ms = __atomic_load_n(&rel_delay_ms, __ATOMIC_RELAXED)) usleep(ms * 1000);
+    tt_user_on_pointer_relative(wl_fixed_to_double(dx), wl_fixed_to_double(dy), wl_fixed_to_double(udx), wl_fixed_to_double(udy), frame_abs_seen);
+}
+void tt_wl_test_rel_delay(unsigned ms) { __atomic_store_n(&rel_delay_ms, ms, __ATOMIC_RELAXED); }
+const struct zwp_relative_pointer_v1_listener tt_wl::relptr_listener = { rel_motion };
+
+/* ------------------------------------------------------------------ keyboard */
+
+static void kb_keymap(void *d, struct wl_keyboard *k, uint32_t fmt, int32_t fd, uint32_t size)
+{
+    if (fmt != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1) { close(fd); return; }
+    char *map = ((char*)mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0));
+    close(fd);
+    if (map == MAP_FAILED) return;
+    struct xkb_keymap *km = xkb_keymap_new_from_string(wl.xkb, map, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    munmap(map, size);
+    if (!km) return;
+    if (wl.xkb_state) xkb_state_unref(wl.xkb_state);
+    if (wl.keymap) xkb_keymap_unref(wl.keymap);
+    wl.keymap = km;
+    wl.xkb_state = xkb_state_new(km);
+    tt_kbd_set_keymap(km);   /* the Windows layouts (HKL, virtual keys, characters) */
+}
+bool tt_wl::clip_pending;   /* the clipboard: our selection waits for the keyboard focus */
+bool tt_wl::clip_awaiting; uint32_t tt_wl::clip_await_serial;   /* the focus came: the queued set waits for its selection event */
+static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s, struct wl_array *keys)
+{
+    struct tt_wl_window *ww = surface_window(s);
+    wl.last_serial = serial;
+    if (ww && ww->is_popup) {   /* our grabbing menu has the keyboard: keys still go to its owner */
+        while (ww->is_popup && ww->parent) ww = ww->parent;
+        wl.keyboard_focus = ww;
+        clip_set_pending(serial);
+        return;
+    }
+    wl.keyboard_focus = ww;
+    clip_set_pending(serial);   /* a selection set without the focus */
+    update_inhibit(ww);
+    if (keyboard_grabbed_away && ww) { keyboard_grabbed_away = false; update_lock(); return; }   /* back from our popup: still active */
+    if (ww && ww->win) tt_user_on_focus(ww->win, true);
+    update_lock();
+}
+void tt_wl::stop_repeat(void) { struct itimerspec its = { 0 }; if (wl.repeat_fd >= 0) timerfd_settime(wl.repeat_fd, 0, &its, NULL); wl.repeat_key = 0; }
+static void kb_leave(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s)
+{
+    struct tt_wl_window *ww = surface_window(s);
+    stop_repeat();
+    if (ww && ww->is_popup) return;
+    if (ngrab) { keyboard_grabbed_away = true; return; }   /* to our own menu: the window stays active */
+    if (ww && ww->win) tt_user_on_focus(ww->win, false);
+    if (wl.keyboard_focus == ww) wl.keyboard_focus = NULL;
+    tt_wl_lock(); ksi_focus_lost(ww); tt_wl_unlock();
+    update_inhibit(ww);
+    update_lock();
+}
+void tt_wl::key_event(uint32_t key, bool down, bool repeat)
+{
+    struct tt_wl_window *ww = wl.keyboard_focus;
+    uint32_t sym = 0, utf = 0;
+    if (wl.keymap) {
+        const xkb_keysym_t *syms;
+        xkb_layout_index_t layout = wl.xkb_state ? xkb_state_key_get_layout(wl.xkb_state, key + 8) : 0;
+        if (xkb_keymap_key_get_syms_by_level(wl.keymap, key + 8, layout == XKB_LAYOUT_INVALID ? 0 : layout, 0, &syms) > 0) sym = syms[0];
+        if (down && wl.xkb_state) utf = xkb_state_key_get_utf32(wl.xkb_state, key + 8);
+    }
+    tt_user_on_key(ww ? ww->win : NULL, key, down, sym, utf, repeat);
+}
+static void kb_key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t t, uint32_t key, uint32_t state)
+{
+    if (wl.grab_ww && wl.grab_left) grab_end();
+    bool down = state == WL_KEYBOARD_KEY_STATE_PRESSED;
+    wl.last_serial = serial;
+    key_event(key, down, false);
+    if (down && wl.keymap && xkb_keymap_key_repeats(wl.keymap, key + 8) && wl.repeat_rate > 0 && wl.repeat_fd >= 0) {
+        wl.repeat_key = key;
+        struct itimerspec its = { { 0, 1000000000L / wl.repeat_rate }, { wl.repeat_delay / 1000, (wl.repeat_delay % 1000) * 1000000L } };
+        timerfd_settime(wl.repeat_fd, 0, &its, NULL);
+    } else if (!down && key == wl.repeat_key) stop_repeat();
+}
+static void sync_locks(void)
+{
+    if (!wl.xkb_state) return;
+    tt_user_on_kb_locks(xkb_state_serialize_layout(wl.xkb_state, XKB_STATE_LAYOUT_EFFECTIVE),
+                        xkb_state_mod_name_is_active(wl.xkb_state, XKB_MOD_NAME_CAPS, XKB_STATE_MODS_LOCKED) > 0,
+                        xkb_state_mod_name_is_active(wl.xkb_state, XKB_MOD_NAME_NUM, XKB_STATE_MODS_LOCKED) > 0);
+}
+static void kb_modifiers(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t group)
+{
+    if (wl.xkb_state) xkb_state_update_mask(wl.xkb_state, dep, lat, lock, 0, 0, group);
+    sync_locks();
+}
+/* test hook: a key as the compositor delivers it (the key event, then the modifiers it changes) */
+bool tt_wl_test_key(uint32_t evdev, bool down)
+{
+    if (!wl.keymap || !wl.xkb_state) return false;
+    key_event(evdev, down, false);
+    xkb_state_update_key(wl.xkb_state, evdev + 8, down ? XKB_KEY_DOWN : XKB_KEY_UP);
+    sync_locks();
+    return true;
+}
+static void kb_repeat_info(void *d, struct wl_keyboard *k, int32_t rate, int32_t delay) { wl.repeat_rate = rate; wl.repeat_delay = delay; }
+const struct wl_keyboard_listener tt_wl::keyboard_listener = { kb_keymap, kb_enter, kb_leave, kb_key, kb_modifiers, kb_repeat_info };
+
+/* ------------------------------------------------------------------ the input method: text-input-v3
+ *
+ * imm32 enables text input for the focus window's toplevel and reports the text cursor; the input
+ * method's preedit, commit and delete_surrounding of one "done" go to imm32 together. */
+static struct {
+    struct tt_wl_window *entered, *want;   /* the surface with text-input focus, the one imm32 enabled */
+    bool enabled;
+    int cx, cy, cw, ch;
+    std::u16string preedit, commit; int cbegin = -1, cend = -1; unsigned before, after; bool pending;
+} ti;
+static std::u16string u16_of(const char *s) { std::u16string o; if (!s) return o; tt::U16 w(s); o = (const char16_t *)w.c_str(); return o; }
+/* UTF-8 byte offset -> UTF-16 index */
+static int u16_index(const char *s, int byte)
+{
+    if (!s || byte < 0) return -1;
+    std::string pre(s, (size_t)byte < strlen(s) ? (size_t)byte : strlen(s));
+    return (int)u16_of(pre.c_str()).size();
+}
+static void ti_apply_state(void)
+{
+    if (!wl.text_input) return;
+    bool on = ti.want && ti.entered == ti.want;
+    if (on) {
+        zwp_text_input_v3_enable(wl.text_input);
+        zwp_text_input_v3_set_content_type(wl.text_input, ZWP_TEXT_INPUT_V3_CONTENT_HINT_NONE, ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL);
+        zwp_text_input_v3_set_cursor_rectangle(wl.text_input, ti.cx, ti.cy, ti.cw, ti.ch);
+        zwp_text_input_v3_commit(wl.text_input);
+    } else if (ti.enabled) {
+        zwp_text_input_v3_disable(wl.text_input);
+        zwp_text_input_v3_commit(wl.text_input);
+    }
+    ti.enabled = on;
+}
+static void ti_enter(void *d, struct zwp_text_input_v3 *t, struct wl_surface *s) { tt_wl_lock(); ti.entered = surface_window(s); ti_apply_state(); tt_wl_unlock(); flush(); }
+static void ti_leave(void *d, struct zwp_text_input_v3 *t, struct wl_surface *s) { tt_wl_lock(); ti.entered = NULL; ti_apply_state(); tt_wl_unlock(); flush(); }
+static void ti_preedit(void *d, struct zwp_text_input_v3 *t, const char *text, int32_t b, int32_t e)
+{
+    ti.preedit = u16_of(text); ti.cbegin = b < 0 ? -1 : u16_index(text, b); ti.cend = e < 0 ? -1 : u16_index(text, e); ti.pending = true;
+}
+static void ti_commit(void *d, struct zwp_text_input_v3 *t, const char *text) { ti.commit = u16_of(text); ti.pending = true; }
+static void ti_delete(void *d, struct zwp_text_input_v3 *t, uint32_t before, uint32_t after) { ti.before = before; ti.after = after; ti.pending = true; }
+static void ti_done(void *d, struct zwp_text_input_v3 *t, uint32_t serial)
+{
+    /* the state of this done replaces the preedit: a done without preedit_string clears it */
+    std::u16string pre = ti.preedit, com = ti.commit;
+    int b = ti.cbegin, e = ti.cend; unsigned bf = ti.before, af = ti.after;
+    ti.preedit.clear(); ti.commit.clear(); ti.cbegin = ti.cend = -1; ti.before = ti.after = 0; ti.pending = false;
+    tt_imm_on_text_input(pre.c_str(), b, e, com.c_str(), bf, af);
+}
+static const struct zwp_text_input_v3_listener ti_listener = { ti_enter, ti_leave, ti_preedit, ti_commit, ti_delete, ti_done };
+bool tt_wl_text_input_available(void) { return tt_wl_available() && wl.ti_mgr; }
+void tt_wl::ensure_text_input(void)
+{
+    if (wl.text_input || !wl.ti_mgr || !wl.seat) return;
+    wl.text_input = zwp_text_input_manager_v3_get_text_input(wl.ti_mgr, wl.seat);
+    zwp_text_input_v3_add_listener(wl.text_input, &ti_listener, NULL);
+}
+void tt_wl_text_input_enable(struct tt_wl_window *ww, bool on)
+{
+    if (!tt_wl_text_input_available()) return;
+    tt_wl_lock();
+    ti.want = on ? ww : NULL;
+    ti_apply_state();
+    tt_wl_unlock();
+    flush();
+}
+void tt_wl_text_input_cursor(struct tt_wl_window *ww, int x, int y, int w, int h)
+{
+    if (!tt_wl_text_input_available()) return;
+    tt_wl_lock();
+    ti.cx = x; ti.cy = y; ti.cw = w; ti.ch = h;
+    if (ti.enabled && ti.want == ww) { zwp_text_input_v3_set_cursor_rectangle(wl.text_input, x, y, w, h); zwp_text_input_v3_commit(wl.text_input); }
+    tt_wl_unlock();
+    flush();
+}
+

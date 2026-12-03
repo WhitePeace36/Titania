@@ -1,0 +1,852 @@
+/* wayland_surface.cpp: the shm background buffer, keyboard-shortcuts-inhibit, xdg-toplevel-icon, owned windows (xdg parent, xdg-dialog), attention, the xdg shell (split from wayland.cpp) */
+#include "wayland_internal.h"
+
+/* ------------------------------------------------------------------ shm background buffer */
+
+static struct wl_buffer *solid_buffer(uint32_t argb, int w, int h)
+{
+    int stride = w * 4, size = stride * h;
+    int fd = memfd_create("titania-bg", MFD_CLOEXEC);
+    if (fd < 0 || ftruncate(fd, size) < 0) { if (fd >= 0) close(fd); return NULL; }
+    uint32_t *px = ((uint32_t*)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    for (int i = 0; i < w * h; i++) px[i] = argb;
+    munmap(px, size);
+    struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, size);
+    struct wl_buffer *b = wl_shm_pool_create_buffer(pool, 0, w, h, stride, WL_SHM_FORMAT_XRGB8888);
+    wl_shm_pool_destroy(pool);
+    close(fd);
+    return b;
+}
+
+/* Declare the opaque region whenever buffers switch between XRGB and ARGB: compositors (Weston)
+ * recompute a surface's opacity only when its size or opaque region changes, so an ARGB buffer
+ * replacing an opaque one of the same size would otherwise keep being drawn opaque. */
+static void declare_opaque(struct tt_wl_window *ww, bool alpha)
+{
+    int want = alpha ? 0 : 1;
+    if (ww->opaque_state == want || !ww->surface) return;
+    ww->opaque_state = want;
+    ww->opaque_decls++;
+    if (alpha) { wl_surface_set_opaque_region(ww->surface, NULL); return; }
+    struct wl_region *r = wl_compositor_create_region(wl.compositor);
+    wl_region_add(r, 0, 0, INT32_MAX, INT32_MAX);
+    wl_surface_set_opaque_region(ww->surface, r);
+    wl_region_destroy(r);
+}
+
+static void apply_alpha_modifier(struct tt_wl_window *ww);
+void tt_wl::attach_background(struct tt_wl_window *ww)
+{
+    if (!ww->surface || ww->surf_w <= 0 || ww->surf_h <= 0) return;
+    if (ww->gdi_last >= 0 && ww->gdi[ww->gdi_last].b) {   /* what GDI drew last, scaled to the surface */
+        declare_opaque(ww, ww->gdi[ww->gdi_last].alpha);
+        apply_alpha_modifier(ww);
+        wl_surface_attach(ww->surface, ww->gdi[ww->gdi_last].b, 0, 0);
+        if (ww->viewport) wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
+        wl_surface_damage_buffer(ww->surface, 0, 0, INT32_MAX, INT32_MAX);
+        return;
+    }
+    declare_opaque(ww, false);
+    if (wl.viewporter) {
+        if (!ww->bg) ww->bg = solid_buffer(0xFF000000, 1, 1);
+        wl_surface_attach(ww->surface, ww->bg, 0, 0);
+        wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
+    } else {
+        if (ww->bg) wl_buffer_destroy(ww->bg);
+        ww->bg = solid_buffer(0xFF000000, ww->surf_w, ww->surf_h);
+        wl_surface_attach(ww->surface, ww->bg, 0, 0);
+    }
+    wl_surface_damage_buffer(ww->surface, 0, 0, INT32_MAX, INT32_MAX);
+}
+
+/* GDI window content: copied into one of three shm buffers (a free one: the compositor releases
+ * them) and committed with its damage */
+void tt_wl::gdi_buf_free(tt_wl_window::gdi_buf *g)
+{
+    if (g->b) wl_buffer_destroy(g->b);
+    if (g->px) munmap(g->px, g->size);
+    struct tt_wl_window *owner = g->owner;
+    memset(g, 0, sizeof *g);
+    g->owner = owner;
+}
+static bool gdi_buf_create(tt_wl_window::gdi_buf *g, int w, int h, bool alpha);
+/* commit a buffer holding a frame with its damage (NULL: all of it) */
+/* a frame as a layered window or a window with a region shows it: colour key and region outside become
+ * transparent, the constant alpha is multiplied in when the compositor cannot do it (premultiplied ARGB,
+ * as Windows composes it); content without per-pixel alpha counts as opaque */
+/* a layered window's constant alpha goes with the next commit (wp_alpha_modifier_v1). Under the lock. */
+static void apply_alpha_modifier(struct tt_wl_window *ww)
+{
+    if (!wl.alpha_mgr || !ww->surface) return;
+    uint32_t want = ww->c_alpha >= 255 ? UINT32_MAX : (uint32_t)(((uint64_t)ww->c_alpha * UINT32_MAX) / 255);
+    if (want == ww->amod_sent || (!ww->amod && want == UINT32_MAX)) return;
+    if (!ww->amod) { ww->amod = wp_alpha_modifier_v1_get_surface(wl.alpha_mgr, ww->surface); ww->amod_for = ww->surface; }
+    wp_alpha_modifier_surface_v1_set_multiplier(ww->amod, want);
+    ww->amod_sent = want;
+}
+static void compose_frame(struct tt_wl_window *ww, uint32_t *px, int w, int h)
+{
+    if (!ww->alpha) return;
+    uint32_t ca = ww->c_alpha < 255 && !wl.alpha_mgr ? (uint32_t)ww->c_alpha : 255;
+    if (ca == 255 && ww->c_pixel_alpha && !ww->c_key_on && !ww->c_clip_on) return;   /* UpdateLayeredWindow's pixels as they are */
+    int nb = 0;
+    pixman_box32_t *bx = ww->c_clip_on ? pixman_region32_rectangles(&ww->c_clip, &nb) : nullptr;
+    int bi = 0;
+    for (int y = 0; y < h; y++) {
+        uint32_t *row = px + (size_t)y * w;
+        for (int x = 0; x < w; x++) {
+            uint32_t p = row[x];
+            if (ww->c_key_on && (p & 0xFFFFFF) == ww->c_key) { row[x] = 0; continue; }
+            if (!ww->c_pixel_alpha) p |= 0xFF000000u;
+            if (ca < 255) {
+                uint32_t a = (p >> 24) * ca, r = ((p >> 16) & 0xFF) * ca, g = ((p >> 8) & 0xFF) * ca, b = (p & 0xFF) * ca;
+                p = ((a + 127) / 255) << 24 | ((r + 127) / 255) << 16 | ((g + 127) / 255) << 8 | (b + 127) / 255;
+            }
+            row[x] = p;
+        }
+        if (ww->c_clip_on) {   /* the region's bands (y-x banded rectangles): everything outside the spans of row y goes */
+            while (bi < nb && bx[bi].y2 <= y) bi++;
+            int x0 = 0;
+            for (int k = bi; k < nb && bx[k].y1 <= y; k++) {
+                if (bx[k].y2 <= y) continue;
+                int a = std::max(0, std::min(w, (int)bx[k].x1)), b = std::max(0, std::min(w, (int)bx[k].x2));
+                if (a > x0) memset(row + x0, 0, (size_t)(a - x0) * 4);
+                if (b > x0) x0 = b;
+            }
+            if (x0 < w) memset(row + x0, 0, (size_t)(w - x0) * 4);
+        }
+    }
+}
+static void gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const RECT *damage)
+{
+    g->busy = true;
+    declare_opaque(ww, g->alpha);
+    apply_alpha_modifier(ww);
+    wl_surface_attach(ww->surface, g->b, 0, 0);
+    if (ww->viewport) wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
+    if (damage && (ww->surf_w == g->w && ww->surf_h == g->h)) wl_surface_damage_buffer(ww->surface, damage->left, damage->top, damage->right - damage->left, damage->bottom - damage->top);
+    else wl_surface_damage_buffer(ww->surface, 0, 0, INT32_MAX, INT32_MAX);
+    if (!pace_commit(ww)) pres_request(ww, false);
+    wl_surface_commit(ww->surface);
+    if (ww->probe_x >= 0) {
+        int i = ww->nframes++;
+        if (i < 64) {
+            ww->frame_px[i] = ww->probe_x < g->w && ww->probe_y < g->h ? g->px[(size_t)ww->probe_y * g->w + ww->probe_x] & 0xFFFFFF : 0xFFFFFFFF;
+            ww->frame_damage[i] = damage ? *damage : RECT{ 0, 0, g->w, g->h };
+        }
+    }
+    tt_milestone(TT_MS_FRAME_GDI, "frame (GDI)");
+}
+/* the compositor gave a buffer back: a frame that found no free buffer goes out now. Compositors may
+ * hold several buffers at once (KWin keeps them until it has drawn its next frame); such a frame used
+ * to be dropped, and the window showed stale content until something else repainted it (Inno
+ * Setup's wizard pages after Next stayed white or half-drawn on KWin). */
+static void gdi_buf_release(void *d, struct wl_buffer *b)
+{
+    (void)b;
+    tt_wl_window::gdi_buf *g = (tt_wl_window::gdi_buf *)d;
+    tt_wl_lock();
+    g->busy = false;
+    struct tt_wl_window *ww = g->owner;
+    bool sent = false;
+    if (ww && ww->pend) {
+        if (g->w != ww->pend_w || g->h != ww->pend_h || g->alpha != ww->pend_alpha) { gdi_buf_free(g); gdi_buf_create(g, ww->pend_w, ww->pend_h, ww->pend_alpha); }
+        if (g->b) {
+            memcpy(g->px, ww->pend, (size_t)g->w * g->h * 4);
+            compose_frame(ww, g->px, g->w, g->h);
+            free(ww->pend); ww->pend = NULL;
+            ww->gdi_last = (int)(g - ww->gdi);
+            if (ww->configured && ww->shown && ww->surface) { gdi_commit(ww, g, ww->pend_full ? NULL : &ww->pend_damage); sent = true; }
+        }
+    }
+    tt_wl_unlock();
+    if (sent) flush();
+}
+static const struct wl_buffer_listener gdi_buf_listener = { gdi_buf_release };
+static bool gdi_buf_create(tt_wl_window::gdi_buf *g, int w, int h, bool alpha)
+{
+    size_t size = (size_t)w * h * 4;
+    int fd = memfd_create("titania-gdi", MFD_CLOEXEC);
+    if (fd < 0 || ftruncate(fd, (off_t)size) < 0) { if (fd >= 0) close(fd); return false; }
+    void *px = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (px == MAP_FAILED) { close(fd); return false; }
+    struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, (int32_t)size);
+    g->b = wl_shm_pool_create_buffer(pool, 0, w, h, w * 4, alpha ? WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888);
+    wl_shm_pool_destroy(pool);
+    close(fd);
+    g->px = (uint32_t *)px; g->w = w; g->h = h; g->size = size; g->busy = false; g->alpha = alpha;
+    wl_buffer_add_listener(g->b, &gdi_buf_listener, g);
+    return true;
+}
+/* test hooks (TITANIA_TEST_HOOKS=1, user32's TitaniaWlTestHold/TitaniaWlFramePixel): hold = the
+ * compositor keeps every GDI buffer; letting go releases them as wl_buffer.release would */
+bool tt_wl_test_hold(struct tt_wl_window *ww, bool hold)
+{
+    if (!ww || !wl.ok || !ww->surface) return false;
+    if (hold) { tt_wl_lock(); for (int i = 0; i < 3; i++) ww->gdi[i].busy = true; tt_wl_unlock(); }
+    else for (int i = 0; i < 3; i++) gdi_buf_release(&ww->gdi[i], ww->gdi[i].b);
+    return true;
+}
+/* a pixel of the frame committed last (0xFFFFFFFF: none) */
+uint32_t tt_wl_test_frame_pixel(struct tt_wl_window *ww, int x, int y)
+{
+    uint32_t r = 0xFFFFFFFF;
+    if (!ww) return r;
+    tt_wl_lock();
+    if (ww->gdi_last >= 0) { tt_wl_window::gdi_buf *g = &ww->gdi[ww->gdi_last]; if (g->px && x >= 0 && y >= 0 && x < g->w && y < g->h) r = g->px[(size_t)y * g->w + x] & 0xFFFFFF; }
+    tt_wl_unlock();
+    return r;
+}
+/* the frames committed since the last call (their probe pixels and damage); x >= 0 moves the probe */
+int tt_wl_test_shown(struct tt_wl_window *ww) { tt_wl_lock(); int r = ww->shown ? 1 : 0; tt_wl_unlock(); return r; }
+int tt_wl_test_frames(struct tt_wl_window *ww, int x, int y, uint32_t *px, RECT *damage, int max)
+{
+    if (!ww) return -1;
+    tt_wl_lock();
+    int n = ww->nframes;
+    for (int i = 0; i < n && i < max && i < 64; i++) { if (px) px[i] = ww->frame_px[i]; if (damage) damage[i] = ww->frame_damage[i]; }
+    ww->nframes = 0;
+    if (x >= 0) { ww->probe_x = x; ww->probe_y = y; }
+    tt_wl_unlock();
+    return n;
+}
+/* test hooks: pointer input through the compositor itself, as a mouse would send it: KWin's
+ * org_kde_kwin_fake_input on a connection of its own (another client). Its seat gains a pointer while
+ * the device exists (KWin's virtual backend has none). op 0: absolute motion (compositor
+ * coordinates), 1: relative motion, 2/3: left button down/up. false: no such global. Only the request
+ * opcodes and signatures are needed, so the interface is spelled out here (requests 0-9 of v3). */
+static const struct wl_message fake_input_requests[] = {
+    { "authenticate", "ss", NULL }, { "pointer_motion", "ff", NULL }, { "button", "uu", NULL }, { "axis", "uf", NULL },
+    { "touch_down", "2uff", NULL }, { "touch_motion", "2uff", NULL }, { "touch_up", "2u", NULL }, { "touch_cancel", "2", NULL },
+    { "touch_frame", "2", NULL }, { "pointer_motion_absolute", "3ff", NULL } };
+static const struct wl_interface fake_input_interface = { "org_kde_kwin_fake_input", 3, 10, fake_input_requests, 0, NULL };
+static struct { struct wl_display *d; struct wl_proxy *fi; bool tried; } fake;
+static void fake_global(void *d, struct wl_registry *r, uint32_t name, const char *iface, uint32_t v)
+{
+    (void)d;
+    if (!strcmp(iface, fake_input_interface.name) && v >= 3) fake.fi = (struct wl_proxy *)wl_registry_bind(r, name, &fake_input_interface, 3);
+}
+static void fake_global_remove(void *d, struct wl_registry *r, uint32_t name) { (void)d; (void)r; (void)name; }
+static const struct wl_registry_listener fake_registry_listener = { fake_global, fake_global_remove };
+bool tt_wl_test_fake_pointer(int op, double x, double y)
+{
+    if (!tt_wl_available()) return false;
+    tt_wl_lock();
+    if (!fake.tried) {
+        fake.tried = true;
+        if ((fake.d = wl_display_connect(NULL))) {
+            struct wl_registry *r = wl_display_get_registry(fake.d);
+            wl_registry_add_listener(r, &fake_registry_listener, NULL);
+            wl_display_roundtrip(fake.d);
+            if (fake.fi) wl_proxy_marshal_flags(fake.fi, 0, NULL, 3, 0, "titania-tests", "pointer input for the Wayland tests");
+        }
+    }
+    bool ok = fake.fi != NULL && op >= 0 && op <= 3;
+    if (ok) {
+        if (op == 0) wl_proxy_marshal_flags(fake.fi, 9, NULL, 3, 0, wl_fixed_from_double(x), wl_fixed_from_double(y));
+        else if (op == 1) wl_proxy_marshal_flags(fake.fi, 1, NULL, 3, 0, wl_fixed_from_double(x), wl_fixed_from_double(y));
+        else wl_proxy_marshal_flags(fake.fi, 2, NULL, 3, 0, 0x110 /* BTN_LEFT */, op == 2 ? 1u : 0u);
+        ok = wl_display_roundtrip(fake.d) >= 0;
+    }
+    tt_wl_unlock();
+    return ok;
+}
+void tt_wl_set_alpha(struct tt_wl_window *ww, bool on) { if (ww) ww->alpha = on; }
+/* layered windows (SetLayeredWindowAttributes, UpdateLayeredWindow) and window regions: see compose_frame.
+ * key: COLORREF, or ~0u for none; clip: buffer pixels, NULL for none. The next presented frame shows it. */
+void tt_wl_set_compose(struct tt_wl_window *ww, int const_alpha, uint32_t key, const pixman_region32_t *clip, bool pixel_alpha)
+{
+    if (!ww) return;
+    tt_wl_lock();
+    ww->c_alpha = const_alpha < 0 ? 0 : const_alpha > 255 ? 255 : const_alpha;
+    ww->c_key_on = key != ~0u;
+    ww->c_key = ((key & 0xFF) << 16) | (key & 0xFF00) | ((key >> 16) & 0xFF);
+    if (ww->c_clip_on) pixman_region32_fini(&ww->c_clip);
+    ww->c_clip_on = clip != nullptr;
+    if (clip) { pixman_region32_init(&ww->c_clip); pixman_region32_copy(&ww->c_clip, (pixman_region32_t *)clip); }
+    ww->c_pixel_alpha = pixel_alpha;
+    ww->alpha = pixel_alpha || ww->c_key_on || ww->c_clip_on || (ww->c_alpha < 255 && !wl.alpha_mgr);
+    tt_wl_unlock();
+}
+/* SetLayeredWindowAttributes changing only the constant alpha: when the compositor applies it
+ * (wp_alpha_modifier_v1) and the surface shows a frame, a commit with the new multiplier is all it takes,
+ * no repaint (Windows does not repaint either). false: the pixels must be composed again. */
+bool tt_wl_commit_alpha(struct tt_wl_window *ww)
+{
+    if (!ww || !wl.ok || !wl.alpha_mgr) return false;
+    tt_wl_lock();
+    bool done = ww->surface && ww->configured && ww->gdi_last >= 0 && ww->gdi[ww->gdi_last].b;
+    if (done) {
+        uint32_t before = ww->amod_sent;
+        apply_alpha_modifier(ww);
+        if (ww->amod_sent != before) wl_surface_commit(ww->surface);
+    }
+    tt_wl_unlock();
+    if (done) flush();
+    return done;
+}
+/* SetWindowRgn: where the window takes pointer input (buffer pixels; NULL: everywhere). Under the lock. */
+static void send_input_region(struct tt_wl_window *ww)
+{
+    if (!ww->surface || ww->popup) return;
+    int n = 0;
+    if (!ww->in_on) wl_surface_set_input_region(ww->surface, NULL);
+    else {
+        struct wl_region *r = wl_compositor_create_region(wl.compositor);
+        pixman_box32_t *b = pixman_region32_rectangles(&ww->in_rgn, &n);
+        /* surface coordinates: the buffer may be scaled to the surface (viewport) */
+        double sx = ww->app_w > 0 && ww->surf_w > 0 ? (double)ww->surf_w / ww->app_w : 1.0, sy = ww->app_h > 0 && ww->surf_h > 0 ? (double)ww->surf_h / ww->app_h : 1.0;
+        for (int i = 0; i < n; i++) {
+            int x1 = (int)floor(b[i].x1 * sx), y1 = (int)floor(b[i].y1 * sy), x2 = (int)ceil(b[i].x2 * sx), y2 = (int)ceil(b[i].y2 * sy);
+            wl_region_add(r, x1, y1, x2 - x1, y2 - y1);
+        }
+        wl_surface_set_input_region(ww->surface, r);
+        wl_region_destroy(r);
+    }
+    ww->input_rects = ww->in_on ? n : -1;
+}
+void tt_wl_set_input_region(struct tt_wl_window *ww, const pixman_region32_t *rgn)
+{
+    if (!ww || !wl.ok) return;
+    tt_wl_lock();
+    if (ww->in_on) pixman_region32_fini(&ww->in_rgn);
+    ww->in_on = rgn != nullptr;
+    if (rgn) { pixman_region32_init(&ww->in_rgn); pixman_region32_copy(&ww->in_rgn, (pixman_region32_t *)rgn); }
+    bool sent = ww->surface && !ww->popup;
+    send_input_region(ww);
+    if (sent && ww->configured) wl_surface_commit(ww->surface);
+    tt_wl_unlock();
+    if (sent) flush();
+}
+/* test hook: the last frame's pixel with its alpha, the multiplier sent to the compositor (UINT32_MAX:
+ * none) and the input region's rectangles (-1: whole surface); false: no surface yet */
+bool tt_wl_test_compose(struct tt_wl_window *ww, int x, int y, uint32_t *argb, uint32_t *mult, int *input_rects)
+{
+    if (!ww) return false;
+    tt_wl_lock();
+    *argb = 0xDEADBEEF;
+    if (ww->gdi_last >= 0) { tt_wl_window::gdi_buf *g = &ww->gdi[ww->gdi_last]; if (g->px && x >= 0 && y >= 0 && x < g->w && y < g->h) *argb = g->px[(size_t)y * g->w + x]; }
+    *mult = ww->amod && ww->amod_for != ww->surface ? 0 : ww->amod_sent;   /* 0: an object of another (given up) surface */
+    *input_rects = ww->input_rects;
+    bool r = ww->surface != nullptr;
+    tt_wl_unlock();
+    return r;
+}
+void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, int h, long pitch, const RECT *damage)
+{
+    if (!ww || !wl.ok || !wl.shm || w <= 0 || h <= 0) return;
+    tt_wl_lock();
+    int pick = -1;
+    for (int i = 0; i < 3 && pick < 0; i++) if (!ww->gdi[i].busy && ww->gdi[i].b && ww->gdi[i].w == w && ww->gdi[i].h == h && ww->gdi[i].alpha == ww->alpha) pick = i;
+    for (int i = 0; i < 3 && pick < 0; i++) if (!ww->gdi[i].busy) { gdi_buf_free(&ww->gdi[i]); if (gdi_buf_create(&ww->gdi[i], w, h, ww->alpha)) pick = i; }
+    if (pick < 0) {   /* all three still with the compositor: the next release commits this frame */
+        /* the damage of every frame held back adds up: the compositor still shows the last one committed */
+        if (!ww->pend) { ww->pend_full = !damage; if (damage) ww->pend_damage = *damage; }
+        else if (!damage || ww->pend_w != w || ww->pend_h != h) ww->pend_full = true;
+        else if (!ww->pend_full) {
+            RECT &u = ww->pend_damage;
+            u.left = std::min(u.left, damage->left); u.top = std::min(u.top, damage->top); u.right = std::max(u.right, damage->right); u.bottom = std::max(u.bottom, damage->bottom);
+        }
+        if (!ww->pend || ww->pend_w != w || ww->pend_h != h) { free(ww->pend); ww->pend = (uint32_t *)malloc((size_t)w * h * 4); }
+        if (ww->pend) {
+            for (int y = 0; y < h; y++) memcpy(ww->pend + (size_t)y * w, px + (long)y * pitch, (size_t)w * 4);
+            ww->pend_w = w; ww->pend_h = h; ww->pend_alpha = ww->alpha;
+        }
+        tt_wl_unlock();
+        return;
+    }
+    RECT both;
+    if (ww->pend) {   /* this frame replaces a held one, whose damage was never sent */
+        free(ww->pend); ww->pend = NULL;
+        if (ww->pend_full || !damage || ww->pend_w != w || ww->pend_h != h) damage = NULL;
+        else {
+            both = { std::min(damage->left, ww->pend_damage.left), std::min(damage->top, ww->pend_damage.top), std::max(damage->right, ww->pend_damage.right), std::max(damage->bottom, ww->pend_damage.bottom) };
+            damage = &both;
+        }
+    }
+    tt_wl_window::gdi_buf *g = &ww->gdi[pick];
+    for (int y = 0; y < h; y++) memcpy(g->px + (size_t)y * w, px + (long)y * pitch, (size_t)w * 4);
+    compose_frame(ww, g->px, w, h);
+    ww->gdi_last = pick;
+    if (ww->alpha && tt_debug > 1) {   /* layered window: what the corners and the centre carry */
+        static int shown;
+        if (shown++ < 1) TT_TRACE("ARGB present %dx%d buf-alpha %d corner %08x edge %08x centre %08x\n", w, h, (int)g->alpha, px[0], px[(long)(h / 2) * pitch + 2], px[(long)(h / 2) * pitch + w / 2]);
+    }
+    if (ww->configured && ww->shown && ww->surface) gdi_commit(ww, g, damage);
+    tt_wl_unlock();
+    flush();
+}
+
+/* Vulkan subsurface: scale the app-sized swapchain to the on-screen size when they differ
+ * (mode emulation / DPI-unaware scaling). */
+static void compute_placement(struct tt_wl_window *ww)
+{
+    ww->vk_x = ww->vk_y = 0; ww->vk_w = ww->surf_w; ww->vk_h = ww->surf_h;
+    if (ww->app_w == ww->surf_w && ww->app_h == ww->surf_h) { ww->vk_x = ww->content_x; ww->vk_y = ww->content_y; return; }
+    const char *mode = getenv("TITANIA_SCALING");
+    if (mode && !strcmp(mode, "stretch")) return;
+    /* aspect-preserving fit (the default GPU-scaling mode on Windows drivers) */
+    double sx = (double)ww->surf_w / ww->app_w, sy = (double)ww->surf_h / ww->app_h, s = sx < sy ? sx : sy;
+    if (mode && !strcmp(mode, "integer") && s >= 1.0) s = floor(s);
+    ww->vk_w = (int)lround(ww->app_w * s); ww->vk_h = (int)lround(ww->app_h * s);
+    if (ww->vk_w < 1) ww->vk_w = 1;
+    if (ww->vk_h < 1) ww->vk_h = 1;
+    ww->vk_x = (ww->surf_w - ww->vk_w) / 2; ww->vk_y = (ww->surf_h - ww->vk_h) / 2;
+}
+
+void tt_wl::update_vk_viewport(struct tt_wl_window *ww)
+{
+    compute_placement(ww);
+    if (!ww->vk_viewport) return;
+    if (ww->vk_sub) wl_subsurface_set_position(ww->vk_sub, ww->vk_x, ww->vk_y);
+    if (ww->app_w != ww->surf_w || ww->app_h != ww->surf_h) {
+        wp_viewport_set_source(ww->vk_viewport, wl_fixed_from_int(0), wl_fixed_from_int(0), wl_fixed_from_int(ww->app_w), wl_fixed_from_int(ww->app_h));
+        wp_viewport_set_destination(ww->vk_viewport, ww->vk_w, ww->vk_h);
+    } else {
+        wp_viewport_set_source(ww->vk_viewport, wl_fixed_from_int(-1), wl_fixed_from_int(-1), wl_fixed_from_int(-1), wl_fixed_from_int(-1));
+        wp_viewport_set_destination(ww->vk_viewport, -1, -1);
+    }
+}
+
+/* ------------------------------------------------------------------ keyboard-shortcuts-inhibit-unstable-v1
+ *
+ * Off by default: Alt+Tab, the Windows key and the compositor's other shortcuts keep working in a
+ * fullscreen game, as on Windows (where only a game's own low-level keyboard hook takes them).
+ * TITANIA_INHIBIT_SHORTCUTS=1 opts in: a fullscreen window with the keyboard (exclusive or borderless
+ * fullscreen: a game) then gets every key instead of the compositor. The inhibitor goes when the
+ * window loses the keyboard, leaves fullscreen or is hidden, and comes back with the keyboard. The
+ * compositor may deactivate it while the window has the keyboard (an escape shortcut or dialog of
+ * the compositor; KWin 6.8 has none): that is the user's choice for the rest of this fullscreen
+ * session, so no inhibitor is made again on later focus changes until the window leaves fullscreen. */
+struct tt_wl_ks_t tt_wl::ks;
+void tt_wl::ksi_active(void *d, struct zwp_keyboard_shortcuts_inhibitor_v1 *i)
+{
+    struct tt_wl_window *ww = (struct tt_wl_window *)d;
+    tt_wl_lock(); if (ww->ksi == i) ww->ksi_active = true; tt_wl_unlock();
+}
+static void ksi_inactive(void *d, struct zwp_keyboard_shortcuts_inhibitor_v1 *i)
+{
+    struct tt_wl_window *ww = (struct tt_wl_window *)d;
+    if (!ww) return;
+    tt_wl_lock();
+    if (ww->ksi == i) {
+        /* taken back while active and focused: the user's deactivation (not the initial state); a
+         * leave in the same read makes it the focus change instead (ksi_focus_lost) */
+        if (ww->ksi_active && wl.keyboard_focus == ww && ww->fullscreen) { ww->ksi_revoked = true; ww->ksi_revoke_batch = wl.batch; }
+        ww->ksi_active = false;
+        update_inhibit(ww);
+    }
+    tt_wl_unlock();
+}
+static const struct zwp_keyboard_shortcuts_inhibitor_v1_listener ksi_listener = { ksi_active, ksi_inactive };
+/* the inhibitor ww should have now (its keyboard focus, fullscreen state or visibility changed) */
+void tt_wl::update_inhibit(struct tt_wl_window *ww)
+{
+    if (!ww || !ks.mgr) return;
+    tt_wl_lock();
+    if (!ks.parsed) {
+        const char *e = getenv("TITANIA_INHIBIT_SHORTCUTS");
+        ks.on = e && !strcmp(e, "1");
+        ks.parsed = true;
+    }
+    if (!ww->fullscreen) ww->ksi_revoked = false;   /* a new fullscreen session asks again */
+    bool want = ks.on && wl.seat && wl.keyboard && ww->surface && ww->shown && !ww->is_popup && ww->win
+                && wl.keyboard_focus == ww && ww->fullscreen && !ww->ksi_revoked;
+    if (want && !ww->ksi) {
+        ww->ksi = zwp_keyboard_shortcuts_inhibit_manager_v1_inhibit_shortcuts(ks.mgr, ww->surface, wl.seat);
+        ww->ksi_active = false;
+        zwp_keyboard_shortcuts_inhibitor_v1_add_listener(ww->ksi, &ksi_listener, ww);
+    } else if (!want && ww->ksi) {
+        zwp_keyboard_shortcuts_inhibitor_v1_destroy(ww->ksi);
+        ww->ksi = NULL; ww->ksi_active = false;
+    }
+    tt_wl_unlock();
+    flush();
+}
+/* test hooks: 0 no inhibitor, 1 inhibitor the compositor has not activated (yet), 2 active, 3 none: the
+ * user deactivated it in this fullscreen session */
+int tt_wl_test_inhibit(struct tt_wl_window *ww) { return !ww ? 0 : ww->ksi ? (ww->ksi_active ? 2 : 1) : ww->ksi_revoked ? 3 : 0; }
+/* under the lock: ww lost the keyboard. A deactivation that came in the same read was part of the
+ * focus change (a compositor may send it before the leave), not the user's choice */
+void tt_wl::ksi_focus_lost(struct tt_wl_window *ww)
+{
+    if (ww && ww->ksi_revoked && ww->ksi_revoke_batch == wl.batch) ww->ksi_revoked = false;
+}
+/* test hook: the compositor deactivates ww's inhibitor (what its escape shortcut does), then the state;
+ * leave: and the keyboard leaves ww in the same read */
+int tt_wl_test_inhibit_deactivate(struct tt_wl_window *ww, bool leave)
+{
+    if (!ww) return 0;
+    tt_wl_lock();
+    if (ww->ksi) ksi_inactive(ww, ww->ksi);
+    if (leave) { ksi_focus_lost(ww); update_inhibit(ww); }
+    tt_wl_unlock();
+    return tt_wl_test_inhibit(ww);
+}
+
+/* ------------------------------------------------------------------ xdg-toplevel-icon-v1
+ *
+ * The window's icon (WM_SETICON, else the class icon) as the compositor shows it in its task bar and
+ * window switcher. user32 hands over square premultiplied images, at their own sizes and the sizes
+ * the compositor prefers (icon_size events); they are kept, and every mapping of the toplevel (its
+ * role objects are made again) carries them again. Without the global the default icon stays. */
+struct tt_wl_ti_icon_t tt_wl::ti_icon;
+static void icon_size(void *d, struct xdg_toplevel_icon_manager_v1 *m, int32_t size) { (void)d; (void)m; if (size > 0 && size <= 1024) ti_icon.pending.push_back(size); }
+static void icon_done(void *d, struct xdg_toplevel_icon_manager_v1 *m) { (void)d; (void)m; tt_wl_lock(); ti_icon.sizes = ti_icon.pending; ti_icon.pending.clear(); tt_wl_unlock(); }
+const struct xdg_toplevel_icon_manager_v1_listener tt_wl::icon_manager_listener = { icon_size, icon_done };
+bool tt_wl_icon_supported(void) { return tt_wl_available() && ti_icon.mgr; }
+std::vector<int> tt_wl_icon_sizes(void) { tt_wl_lock(); std::vector<int> v = ti_icon.sizes; tt_wl_unlock(); return v; }
+void tt_wl::icon_release(struct xdg_toplevel_icon_v1 *icon, std::vector<struct wl_buffer *> *bufs)
+{
+    if (icon) xdg_toplevel_icon_v1_destroy(icon);   /* first: the buffers must outlive it */
+    if (bufs) { for (struct wl_buffer *b : *bufs) wl_buffer_destroy(b); delete bufs; }
+}
+/* under the lock: put the kept images on ww's current toplevel (none: back to the default icon) */
+static void apply_icon(struct tt_wl_window *ww)
+{
+    if (!ti_icon.mgr || !ww->top || !wl.shm) return;
+    std::vector<tt_wl_icon_image> *imgs = ww->icon_images;
+    if (!imgs || imgs->empty()) {
+        bool sent = ww->icon_on_top;
+        if (sent) { xdg_toplevel_icon_manager_v1_set_icon(ti_icon.mgr, ww->top, NULL); ww->icon_requests++; }
+        ww->icon_on_top = false;
+        icon_release(ww->icon, ww->icon_bufs); ww->icon = NULL; ww->icon_bufs = NULL;
+        if (!sent) return;   /* nothing changed on the toplevel: no commit */
+    } else {
+        size_t total = 0;
+        for (const tt_wl_icon_image &i : *imgs) total += (size_t)i.size * i.size * 4;
+        int fd = memfd_create("titania-icon", MFD_CLOEXEC);
+        void *map = fd >= 0 && total <= INT32_MAX && ftruncate(fd, (off_t)total) == 0 ? mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+        if (map == MAP_FAILED) { if (fd >= 0) close(fd); return; }
+        struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, (int32_t)total);
+        struct xdg_toplevel_icon_v1 *icon = xdg_toplevel_icon_manager_v1_create_icon(ti_icon.mgr);
+        std::vector<struct wl_buffer *> *bufs = new std::vector<struct wl_buffer *>;
+        size_t off = 0;
+        for (const tt_wl_icon_image &i : *imgs) {
+            size_t n = (size_t)i.size * i.size;
+            memcpy((char *)map + off, i.px.data(), n * 4);
+            struct wl_buffer *b = wl_shm_pool_create_buffer(pool, (int32_t)off, i.size, i.size, i.size * 4, WL_SHM_FORMAT_ARGB8888);
+            xdg_toplevel_icon_v1_add_buffer(icon, b, 1);
+            bufs->push_back(b);
+            off += n * 4;
+        }
+        wl_shm_pool_destroy(pool);
+        munmap(map, total);
+        close(fd);
+        xdg_toplevel_icon_manager_v1_set_icon(ti_icon.mgr, ww->top, icon);
+        ww->icon_requests++;
+        icon_release(ww->icon, ww->icon_bufs);   /* the old icon's turn is over */
+        ww->icon = icon; ww->icon_bufs = bufs; ww->icon_on_top = true;
+    }
+    if (ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);   /* double-buffered */
+}
+bool tt_wl_icon_known(struct tt_wl_window *ww) { return ww && ww->icon_images; }
+int tt_wl::icon_sets;   /* image sets alive (test hook: freed with their window) */
+void tt_wl_set_icon(struct tt_wl_window *ww, const std::vector<tt_wl_icon_image> &images)
+{
+    if (!ww || !wl.ok) return;
+    tt_wl_lock();
+    if (!ww->icon_images) { ww->icon_images = new std::vector<tt_wl_icon_image>; icon_sets++; }
+    *ww->icon_images = images;
+    apply_icon(ww);
+    tt_wl_unlock();
+    flush();
+}
+/* test hooks: 0 images on the toplevel now, 1 set_icon requests so far, 2 image sets alive in the
+ * process (ww may be NULL), 0x100 + size: the centre pixel of the image of that size (0 none) */
+int tt_wl_test_icon(struct tt_wl_window *ww, int what)
+{
+    if (what == 2) { tt_wl_lock(); int n = icon_sets; tt_wl_unlock(); return n; }
+    if (!ww) return -1;
+    tt_wl_lock();
+    int r = 0;
+    if (what == 0) r = ww->icon_on_top && ww->icon_images ? (int)ww->icon_images->size() : 0;
+    else if (what == 1) r = ww->icon_requests;
+    else if (what >= 0x100 && ww->icon_on_top && ww->icon_images)
+        for (const tt_wl_icon_image &i : *ww->icon_images) if (i.size == what - 0x100) r = (int)i.px[(size_t)(i.size / 2) * i.size + i.size / 2];
+    tt_wl_unlock();
+    return r;
+}
+
+/* ------------------------------------------------------------------ owned windows: xdg parent, xdg-dialog-v1
+ *
+ * A toplevel with an owner (dialog boxes, message boxes, tool windows) is a child of the owner's
+ * toplevel (xdg_toplevel.set_parent: it stays above its owner and goes with it, as on Windows). A
+ * dialog (class #32770) or a window whose owner is disabled (DialogBox, MessageBox, any modal loop)
+ * also gets an xdg_dialog_v1, modal while the owner stays disabled, so the compositor treats it as a
+ * dialog. Without xdg_wm_dialog_v1 only the parent is set. */
+struct tt_wl_dlg_t tt_wl::dlg;
+/* a toplevel that can be a parent: xdg-shell takes a parent that is not mapped for none */
+static bool toplevel_mapped(struct tt_wl_window *p) { return p && p->top && !p->is_popup && p->shown && p->configured; }
+static void apply_left_out(void);
+/* under the lock: the parent and dialog state on ww's current toplevel */
+static void apply_dialog(struct tt_wl_window *ww)
+{
+    if (!ww->top || ww->is_popup) return;
+    bool changed = false;
+    struct tt_wl_window *p = ww->owner_ww != ww && toplevel_mapped(ww->owner_ww) ? ww->owner_ww : NULL;
+    /* never a cycle (the fatal invalid_parent). user32 refuses owner cycles as Windows does, but an owner
+     * given as a child control still makes one here (B owned by a control of A, A owned by B): the
+     * link that would close it is left out, and sent once the chain no longer cycles. The chain is
+     * what the compositor has now. */
+    int depth = 0;
+    for (struct tt_wl_window *a = p; a; a = a->parent_sent)
+        if (a == ww || ++depth > 64) { p = NULL; break; }
+    unsigned gen = p ? p->map_gen : 0;
+    bool reparented = false;
+    if (p != ww->parent_sent || gen != ww->parent_gen) {   /* by mapping, not by proxy address (reused) */
+        xdg_toplevel_set_parent(ww->top, p ? p->top : NULL);
+        ww->parent_sent = p; ww->parent_gen = gen; changed = reparented = true;
+    }
+    bool want = dlg.mgr && (ww->want_dialog || ww->want_modal) && p;
+    if (want && !ww->dialog) { ww->dialog = xdg_wm_dialog_v1_get_xdg_dialog(dlg.mgr, ww->top); ww->modal_sent = false; changed = true; }
+    else if (!want && ww->dialog) { xdg_dialog_v1_destroy(ww->dialog); ww->dialog = NULL; ww->modal_sent = false; changed = true; }
+    if (ww->dialog && ww->want_modal != ww->modal_sent) {
+        if (ww->want_modal) xdg_dialog_v1_set_modal(ww->dialog); else xdg_dialog_v1_unset_modal(ww->dialog);
+        ww->modal_sent = ww->want_modal; changed = true;
+    }
+    if (changed && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
+    if (reparented) apply_left_out();
+}
+/* under the lock: a parent changed, so a link left out for a cycle may be possible now */
+static void apply_left_out(void)
+{
+    static bool busy;
+    if (busy) return;
+    busy = true;
+    for (int round = 0; round < 8; round++) {
+        bool any = false;
+        for (struct tt_wl_window *c : dlg.owned)
+            if (c->top && c->owner_ww != c && toplevel_mapped(c->owner_ww) && c->parent_sent != c->owner_ww) {
+                struct tt_wl_window *was = c->parent_sent;
+                apply_dialog(c);
+                any |= c->parent_sent != was;
+            }
+        if (!any) break;
+    }
+    busy = false;
+}
+/* under the lock: the toplevel goes (hidden, destroyed); the dialog object must go first */
+void tt_wl::drop_dialog(struct tt_wl_window *ww)
+{
+    if (ww->dialog) { xdg_dialog_v1_destroy(ww->dialog); ww->dialog = NULL; }
+    ww->modal_sent = false;
+}
+/* under the lock: ww's toplevel was mapped (its first configure is acked and committed with a
+ * buffer): the windows it owns take it as parent now; a parent set before was not mapped (none) or
+ * an older toplevel of ww, whose children xdg-shell does not give back */
+static void owner_mapped(struct tt_wl_window *ww)
+{
+    ww->map_gen++;
+    for (struct tt_wl_window *c : dlg.owned) if (c->owner_ww == ww) apply_dialog(c);
+}
+/* under the lock: ww's toplevel is unmapped and destroyed: its children went to its own parent
+ * (xdg-shell), then they are left without one while ww is not mapped */
+void tt_wl::owner_gone(struct tt_wl_window *ww)
+{
+    for (struct tt_wl_window *c : dlg.owned)
+        if (c->parent_sent == ww) { c->parent_sent = ww->parent_sent; c->parent_gen = ww->parent_gen; apply_dialog(c); }
+}
+void tt_wl_set_owner(struct tt_wl_window *ww, struct tt_wl_window *owner, bool dialog, bool modal)
+{
+    if (!ww || !wl.ok) return;
+    tt_wl_lock();
+    ww->owner_ww = owner; ww->want_dialog = dialog; ww->want_modal = modal;
+    if (owner && std::find(dlg.owned.begin(), dlg.owned.end(), ww) == dlg.owned.end()) dlg.owned.push_back(ww);
+    apply_dialog(ww);
+    tt_wl_unlock();
+    flush();
+}
+/* test hooks: bit 0 a parent is set, bit 1 an xdg_dialog_v1 exists, bit 2 it is modal */
+int tt_wl_test_dialog(struct tt_wl_window *ww)
+{
+    if (!ww) return -1;
+    tt_wl_lock();
+    int r = (ww->parent_sent ? 1 : 0) | (ww->dialog ? 2 : 0) | (ww->dialog && ww->modal_sent ? 4 : 0);
+    tt_wl_unlock();
+    return r;
+}
+
+static void attn_done(void *d, struct xdg_activation_token_v1 *t, const char *token)
+{
+    attention *a = (attention *)d;
+    tt_wl_lock();
+    if (a->ww && a->ww->surface && wl.activation) { xdg_activation_v1_activate(wl.activation, token, a->ww->surface); a->ww->attn_sent++; }
+    if (a->ww) a->ww->attn = NULL;
+    tt_wl_unlock();
+    xdg_activation_token_v1_destroy(t);
+    delete a;
+    flush();
+}
+static const struct xdg_activation_token_v1_listener attn_listener = { attn_done };
+bool tt_wl_request_attention(struct tt_wl_window *ww)
+{
+    if (!ww || !wl.ok) return false;
+    tt_wl_lock();
+    ww->attn_requests++;
+    bool ok = wl.activation && ww->surface && ww->top;
+    if (ok && !ww->attn) {   /* one token at a time: the window demands attention already */
+        attention *a = new attention{ ww, xdg_activation_v1_get_activation_token(wl.activation) };
+        ww->attn = a;
+        xdg_activation_token_v1_add_listener(a->token, &attn_listener, a);
+        xdg_activation_token_v1_set_surface(a->token, ww->surface);
+        xdg_activation_token_v1_set_app_id(a->token, "titania");   /* the toplevels' app_id */
+        xdg_activation_token_v1_commit(a->token);
+    }
+    tt_wl_unlock();
+    flush();
+    return ok;
+}
+/* test hook: [0] requests, [1] activate requests sent with a token, [2] the compositor has xdg_activation_v1 */
+int tt_wl_test_attention(struct tt_wl_window *ww, int what)
+{
+    if (!ww) return -1;
+    tt_wl_lock();
+    int r = what == 0 ? ww->attn_requests : what == 1 ? ww->attn_sent : wl.activation != NULL;
+    tt_wl_unlock();
+    return r;
+}
+
+/* ------------------------------------------------------------------ xdg shell */
+
+static void wm_ping(void *d, struct xdg_wm_base *b, uint32_t serial) { xdg_wm_base_pong(b, serial); }
+const struct xdg_wm_base_listener tt_wl::wm_base_listener = { wm_ping };
+
+/* A resize the compositor runs ends with the first configure without the resizing state: the pointer
+ * may be outside the window then (no wl_pointer.enter comes back), and the modal loop must still end. */
+void tt_wl::grab_resize_state(struct tt_wl_window *ww, bool resizing)
+{
+    if (wl.grab_ww != ww || !wl.grab_edges) return;
+    if (resizing) wl.grab_resizing = true;
+    else if (wl.grab_resizing) grab_end();
+}
+static void top_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *states)
+{
+    struct tt_wl_window *ww = ((tt_wl_window*)d);
+    ww->pending_w = w; ww->pending_h = h;
+    ww->pending_fs = ww->pending_max = ww->pending_act = false;
+    bool resizing = false;
+    for (uint32_t *s = (uint32_t *)states->data; (const char *)s < (const char *)states->data + states->size; s++) {
+        if (*s == XDG_TOPLEVEL_STATE_FULLSCREEN) ww->pending_fs = true;
+        else if (*s == XDG_TOPLEVEL_STATE_MAXIMIZED) ww->pending_max = true;
+        else if (*s == XDG_TOPLEVEL_STATE_ACTIVATED) ww->pending_act = true;
+        else if (*s == XDG_TOPLEVEL_STATE_RESIZING) resizing = true;
+    }
+    grab_resize_state(ww, resizing);
+}
+static void top_close(void *d, struct xdg_toplevel *t) { struct tt_wl_window *ww = ((tt_wl_window*)d); tt_user_on_close(ww->win); }
+static void top_bounds(void *d, struct xdg_toplevel *t, int32_t w, int32_t h) {}
+static void top_caps(void *d, struct xdg_toplevel *t, struct wl_array *c) {}
+static const struct xdg_toplevel_listener toplevel_listener = { top_configure, top_close, top_bounds, top_caps };
+
+/* An xdg_surface.configure is dispatched on the event thread; meanwhile the window's thread may have
+ * hidden the window (new role objects) or destroyed it. Under the Wayland lock the event's
+ * xdg_surface must still be the window's current one, with its surface, else the proxy is dead and
+ * acking it or committing the surface is a protocol error or a crash. tt_wl_destroy clears them. */
+bool tt_wl::configure_current(struct tt_wl_window *ww, struct xdg_surface *x) { return ww->xdg == x && ww->surface; }
+static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
+{
+    struct tt_wl_window *ww = ((tt_wl_window*)d);
+    tt_wl_lock();
+    if (!configure_current(ww, x)) { tt_wl_unlock(); return; }
+    xdg_surface_ack_configure(x, serial);
+    ww->fullscreen = ww->pending_fs; ww->maximized = ww->pending_max; ww->activated = ww->pending_act;
+    if (ww->pending_w > 0 && ww->pending_h > 0) { ww->surf_w = ww->pending_w; ww->surf_h = ww->pending_h; }
+    else { ww->surf_w = ww->app_w; ww->surf_h = ww->app_h; }
+    /* a floating window follows the app's size; tiled/maximized/fullscreen follows the compositor */
+    bool compositor_sized = ww->pending_w > 0 && ww->pending_h > 0 && (ww->fullscreen || ww->maximized);
+    int report_w = compositor_sized ? ww->surf_w : ww->app_w, report_h = compositor_sized ? ww->surf_h : ww->app_h;
+    if (ww->fullscreen && ww->win) {
+        tt_monitor *m = tt_wl_monitor(ww->win->fs_monitor);
+        if (m->emu_w) { report_w = m->emu_w; report_h = m->emu_h; }   /* mode emulation: app keeps its mode */
+    }
+    bool sized = compositor_sized;
+    if (!compositor_sized && !ww->fullscreen && ww->pending_w > 0) {
+        /* compositor suggested a size for a floating window (e.g. interactive resize) */
+        if (ww->resizable) { report_w = ww->pending_w; report_h = ww->pending_h; sized = true; }
+        else { ww->surf_w = ww->app_w; ww->surf_h = ww->app_h; }
+    }
+    ww->app_w = report_w; ww->app_h = report_h;
+    update_vk_viewport(ww);
+    attach_background(ww);
+    pres_request(ww, false);
+    wl_surface_commit(ww->surface);
+    bool mapped_now = !ww->configured;
+    ww->configured = true;
+    if (mapped_now) owner_mapped(ww);
+    tt_window *w = ww->win;
+    bool fs = ww->fullscreen, mx = ww->maximized, act = ww->activated;
+    uint32_t settled = fs_settled(ww);
+    update_inhibit(ww);
+    tt_wl_unlock();
+    if (w) tt_user_on_configure(w, report_w, report_h, fs, mx, act, sized, settled);
+}
+const struct xdg_surface_listener tt_wl::xdg_surface_listener = { xdg_configure };
+
+static void deco_configure(void *d, struct zxdg_toplevel_decoration_v1 *dc, uint32_t mode) {}
+static const struct zxdg_toplevel_decoration_v1_listener deco_listener = { deco_configure };
+
+static void fscale_preferred(void *d, struct wp_fractional_scale_v1 *f, uint32_t scale120) { struct tt_wl_window *ww = ((tt_wl_window*)d); ww->scale = scale120 / 120.0; }
+static const struct wp_fractional_scale_v1_listener fscale_listener = { fscale_preferred };
+
+void tt_wl::create_surfaces(struct tt_wl_window *ww)
+{
+    if (ww->surface || !wl.ok) return;
+    ww->surface = wl_compositor_create_surface(wl.compositor);
+    static uint64_t serials;   /* under tt_wl_lock */
+    ww->surf_serial = ++serials;
+    wl_surface_add_listener(ww->surface, &surface_listener, ww);
+    if (wl.viewporter) ww->viewport = wp_viewporter_get_viewport(wl.viewporter, ww->surface);
+    if (wl.fscale_mgr) { ww->fscale = wp_fractional_scale_manager_v1_get_fractional_scale(wl.fscale_mgr, ww->surface); wp_fractional_scale_v1_add_listener(ww->fscale, &fscale_listener, ww); }
+    if (ww->in_on) send_input_region(ww);   /* SetWindowRgn before the first show */
+    pace_attach(ww);
+    create_roles(ww);
+    tt_milestone(TT_MS_WINDOW, "window");
+}
+/* The role objects of a toplevel surface, with everything they carry: app_id, title, the
+ * decoration mode, fixed size limits, fullscreen, maximized. At the first show and again after each hide
+ * (xdg needs new role objects to map again), whichever way the hide went (replace_surface or the
+ * same surface), so a window shown again looks as before. Under the lock. */
+void tt_wl::create_roles(struct tt_wl_window *ww)
+{
+    ww->xdg = xdg_wm_base_get_xdg_surface(wl.wm_base, ww->surface);
+    xdg_surface_add_listener(ww->xdg, &xdg_surface_listener, ww);
+    ww->top = xdg_surface_get_toplevel(ww->xdg);
+    xdg_toplevel_add_listener(ww->top, &toplevel_listener, ww);
+    xdg_toplevel_set_app_id(ww->top, "titania");
+    if (wl.deco_mgr) {
+        ww->deco = zxdg_decoration_manager_v1_get_toplevel_decoration(wl.deco_mgr, ww->top);
+        zxdg_toplevel_decoration_v1_add_listener(ww->deco, &deco_listener, ww);
+        zxdg_toplevel_decoration_v1_set_mode(ww->deco, ww->decorated ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+    }
+    if (ww->win && ww->win->title) { char *t = tt_w2u(ww->win->title, -1); xdg_toplevel_set_title(ww->top, t); free(t); }
+    if (!ww->resizable) { xdg_toplevel_set_min_size(ww->top, ww->app_w, ww->app_h); xdg_toplevel_set_max_size(ww->top, ww->app_w, ww->app_h); }
+    if (ww->fullscreen) {
+        tt_monitor *m = tt_wl_monitor(ww->win ? ww->win->fs_monitor : 0);
+        xdg_toplevel_set_fullscreen(ww->top, ((wl_output*)m->output));
+    }
+    if (ww->maximized) xdg_toplevel_set_maximized(ww->top);   /* also under fullscreen: back to it after */
+    ww->icon_on_top = false;   /* a new toplevel: the icon goes on it again */
+    apply_icon(ww);
+    ww->parent_sent = NULL; ww->parent_gen = 0; ww->dialog = NULL; ww->modal_sent = false;   /* and its parent and dialog state */
+    apply_dialog(ww);
+}
+
+struct tt_wl_window *tt_wl_create_toplevel(tt_window *w)
+{
+    struct tt_wl_window *ww = ((tt_wl_window*)calloc(1, sizeof *ww));
+    ww->win = w;
+    ww->scale = 1.0;
+    ww->gdi_last = -1;
+    ww->c_alpha = 255; ww->amod_sent = UINT32_MAX; ww->input_rects = -1;   /* not layered, no region */
+    for (int i = 0; i < 3; i++) ww->gdi[i].owner = ww;
+    RECT sr; tt_window_surface_rect(w, &sr);   /* client area plus menu bar and scroll bars */
+    ww->app_w = ww->surf_w = sr.right - sr.left;
+    ww->app_h = ww->surf_h = sr.bottom - sr.top;
+    if (ww->app_w <= 0) ww->app_w = ww->surf_w = 1;
+    if (ww->app_h <= 0) ww->app_h = ww->surf_h = 1;
+    ww->decorated = (w->style & 0x00C00000) == 0x00C00000;   /* WS_CAPTION */
+    ww->resizable = (w->style & 0x00040000) != 0;            /* WS_THICKFRAME */
+    return ww;
+}
+

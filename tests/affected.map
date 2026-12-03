@@ -54,7 +54,7 @@ packaging/*             ^(install|steam tool|shortcuts|nvapi|d7vk)
 src/proton.cpp          ^(install|steam tool|nvapi|d7vk|proton|anticheat)|DXVK|PROTON_NO_D3D11
 
 # no exports a test calls: who uses them (WL = everything that runs on a compositor or presents)
-src/wayland.cpp         Wayland|Weston|KWin|on screen|remote swapchain|vkclear|d3d1[12]clear|d3dbench|DXVK|PROTON_NO_D3D11|^pace|^dwm|^dpi|^wlhints|^gdiwl|^opengl|^clipboard|^ime|^oledrag|^keyboard|^xwindow|^nonclient|^repaint
+src/wayland*.cpp        Wayland|Weston|KWin|on screen|remote swapchain|vkclear|d3d1[12]clear|d3dbench|DXVK|PROTON_NO_D3D11|^pace|^dwm|^dpi|^wlhints|^gdiwl|^opengl|^clipboard|^ime|^oledrag|^keyboard|^xwindow|^nonclient|^repaint
 src/vblank.cpp          ^dwm|^pace|^vkinfo|^vkclear|^d3d|^opengl|remote swapchain|Weston at 144
 src/xembed.cpp          ^xwindow|embedded|remote swapchain
 src/xwindow.cpp         ^xwindow|embedded|remote swapchain|^clipboard across

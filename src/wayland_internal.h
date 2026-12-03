@@ -1,0 +1,346 @@
+/* wayland_internal.h: declarations shared by the wayland.cpp group (wayland, wayland_surface, wayland_popup,
+ * wayland_foreign, wayland_input, wayland_clipboard; see wayland.cpp) */
+#pragma once
+
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <limits.h>
+#include "user.h"
+#include <wayland-client.h>
+#include <xkbcommon/xkbcommon.h>
+#include "kbdlayout.h"
+#include <sys/mman.h>
+#include <sys/timerfd.h>
+#include <sys/stat.h>
+#include <poll.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <math.h>
+#include "xdg-shell-client-protocol.h"
+#include "text-input-unstable-v3-client-protocol.h"
+#include <string>
+#include <vector>
+#include "viewporter-client-protocol.h"
+#include "xdg-decoration-unstable-v1-client-protocol.h"
+#include "relative-pointer-unstable-v1-client-protocol.h"
+#include "pointer-constraints-unstable-v1-client-protocol.h"
+#include "idle-inhibit-unstable-v1-client-protocol.h"
+#include "xdg-output-unstable-v1-client-protocol.h"
+#include "fractional-scale-v1-client-protocol.h"
+#include "cursor-shape-v1-client-protocol.h"
+#include "tearing-control-v1-client-protocol.h"
+#include "xdg-activation-v1-client-protocol.h"
+#include "kde-output-order-v1-client-protocol.h"   /* optional, KWin only */
+#include "ext-idle-notify-v1-client-protocol.h"
+#include "presentation-time-client-protocol.h"
+#include "fifo-v1-client-protocol.h"
+#include "commit-timing-v1-client-protocol.h"
+#include "pointer-warp-v1-client-protocol.h"
+#include "content-type-v1-client-protocol.h"
+#include "keyboard-shortcuts-inhibit-unstable-v1-client-protocol.h"
+#include "xdg-toplevel-icon-v1-client-protocol.h"
+#include "xdg-dialog-v1-client-protocol.h"
+#include "alpha-modifier-v1-client-protocol.h"
+#include <algorithm>
+#include <deque>
+#include "linux-dmabuf-unstable-v1-client-protocol.h"
+#include "linux-drm-syncobj-v1-client-protocol.h"
+#include "xwindow.h"
+
+struct attention;
+struct tt_wl_window {
+    tt_window *win;
+    struct attention *attn;    /* an xdg_activation token on its way for FlashWindow (NULL: none) */
+    int attn_requests, attn_sent;   /* test hooks: FlashWindow requests, activate requests made from them */
+    struct wl_surface *surface;
+    struct xdg_surface *xdg;
+    struct xdg_toplevel *top;
+    struct zxdg_toplevel_decoration_v1 *deco;
+    struct wp_viewport *viewport;
+    struct wp_fractional_scale_v1 *fscale;
+    struct wl_surface *vk_surface;
+    struct wl_subsurface *vk_sub;
+    struct wp_viewport *vk_viewport;
+    struct wp_tearing_control_v1 *tearing;
+    struct wp_linux_drm_syncobj_surface_v1 *syncobj = NULL;   /* explicit sync for other processes' frames on vk_surface */
+    int local_presenters = 0;   /* Vulkan surfaces and GL on vk_surface: they own its syncobj object */
+    struct dmabuf_fb *content_fb = NULL;   /* linux-dmabuf feedback for vk_surface (frames of other processes) */
+    struct wl_buffer *bg;
+    int app_w, app_h;       /* client size as the application sees it */
+    int surf_w, surf_h;     /* logical size of the surface on screen */
+    int vk_x, vk_y, vk_w, vk_h;   /* placement of the scaled client area (letterboxing) */
+    int content_x, content_y;     /* the client area's offset in the surface (menu bar, left scroll bar) */
+    double scale;
+    bool configured, shown, fullscreen, maximized, activated, resizable, decorated;
+    int pending_w, pending_h;
+    bool pending_fs, pending_max, pending_act;
+    uint32_t fs_req = 0;      /* the last set_(un)fullscreen request (fs_seq), 0 none */
+    int64_t fs_req_ns = 0;    /* when it was sent (CLOCK_MONOTONIC) */
+    struct gdi_buf { struct wl_buffer *b; uint32_t *px; int w, h; size_t size; bool busy, alpha; struct tt_wl_window *owner; } gdi[3];   /* GDI content (tt_wl_present_surface) */
+    int gdi_last;           /* the buffer holding the latest frame, -1 none */
+    uint32_t *pend;         /* a frame that came while the compositor held all three buffers: committed on the next release */
+    int pend_w, pend_h;
+    bool pend_alpha;
+    RECT pend_damage;       /* what changed since the frame committed last (pend_full: all of it) */
+    bool pend_full;
+    bool alpha;             /* per-pixel alpha (layered windows): ARGB8888 buffers, premultiplied like GDI's */
+    /* layered windows and window regions (tt_wl_set_compose): what a presented frame becomes. c_alpha: the
+     * constant alpha (wp_alpha_modifier_v1 when the compositor has it, else multiplied into the pixels);
+     * c_key: a colour key (0x00RRGGBB) whose pixels become transparent; c_clip: the window region (buffer
+     * pixels); c_pixel_alpha: the content carries premultiplied alpha (UpdateLayeredWindow ULW_ALPHA) */
+    int c_alpha;                       /* (the fields here are set in tt_wl_create_toplevel: the struct is calloc'd) */
+    bool c_key_on, c_clip_on, c_pixel_alpha;
+    uint32_t c_key;
+    pixman_region32_t c_clip;
+    struct wp_alpha_modifier_surface_v1 *amod;
+    struct wl_surface *amod_for;       /* the surface amod was made for (test hook: replace_surface must make a new one) */
+    uint32_t amod_sent;                /* the multiplier the compositor has (UINT32_MAX: opaque, none set) */
+    int input_rects;                   /* the input region sent last: its rectangle count (-1: the whole surface) */
+    bool in_on;                        /* SetWindowRgn: the input region (buffer pixels), sent again for a new surface */
+    bool test_replace;                 /* test hook: the next hide gives up the surface (replace_surface) */
+    pixman_region32_t in_rgn;
+    int opaque_state = -1;  /* opaque region last declared: 1 whole surface, 0 none (ARGB), -1 not yet */
+    unsigned opaque_decls;  /* test hook: opaque regions declared on the current surface */
+    /* xdg_popup (menus, tooltips): its parent and place relative to it; grabbing popups take the input */
+    struct xdg_popup *popup;
+    struct tt_wl_window *parent;
+    bool is_popup, grab, mapped_parent_fallback;
+    uint32_t reposition_token, repositioned_token;   /* the last reposition asked for, and the last one the compositor applied */
+    struct wp_content_type_v1 *ctype;   /* content-type-v1: "game" once the window has a swapchain */
+    int ctype_value;
+    struct zwp_keyboard_shortcuts_inhibitor_v1 *ksi;   /* compositor shortcuts inhibited while fullscreen and focused */
+    bool ksi_active;                                   /* the compositor's last word: active or inactive */
+    bool ksi_revoked;                                  /* deactivated by the user in this fullscreen session */
+    unsigned ksi_revoke_batch;                         /* the event-thread read that brought the deactivation */
+    /* xdg-toplevel-icon-v1: the images user32 made (kept for every mapping), the icon object and its
+     * buffers (alive until the next icon replaces them), whether this toplevel carries one */
+    std::vector<tt_wl_icon_image> *icon_images;
+    struct xdg_toplevel_icon_v1 *icon;
+    std::vector<struct wl_buffer *> *icon_bufs;
+    bool icon_on_top;
+    int icon_requests;
+    /* owned windows: the owner's toplevel as xdg parent, xdg-dialog-v1 for dialogs and modal windows */
+    struct tt_wl_window *owner_ww;
+    struct tt_wl_window *parent_sent;    /* the window whose toplevel is this toplevel's parent now, */
+    unsigned parent_gen;                 /* as of that window's mapping number parent_gen */
+    unsigned map_gen;                    /* this toplevel's mappings so far (a new toplevel each time) */
+    struct xdg_dialog_v1 *dialog;
+    bool want_dialog, want_modal, modal_sent;
+    /* test hooks: every committed GDI frame's damage and the pixel at a probe point */
+    int probe_x = -1, probe_y = 0, nframes = 0;
+    uint32_t frame_px[64];
+    RECT frame_damage[64];
+    /* vblank timing (vblank.cpp): one outstanding wp_presentation feedback per surface, and the
+     * outputs the toplevel surface is on (wl_surface.enter/leave) */
+    struct pres_req *fb_main, *fb_content;
+    struct wl_output *out_last;    /* the output entered last and not left since */
+    uint32_t out_mask;             /* bit i: on wl.monitors[i] */
+    /* commit pacing of the GDI frames on the toplevel surface (pace.cpp); the objects exist only
+     * where the compositor has the protocols (and wp_presentation, which the bookkeeping needs) */
+    struct wp_fifo_v1 *fifo;
+    struct wp_commit_timer_v1 *timer;
+    tt_pace pace;
+    int pace_waiting;              /* commits sent with a constraint and not resolved yet: still queued in the compositor, or just shown */
+    unsigned pace_gen;             /* bumped when the surface is replaced: feedback for the old one no longer counts */
+    /* test hook (TITANIA_TEST_HOOKS=1 only, allocated with the first feedback, freed with the window):
+     * the last frames (present_ns 0: discarded) */
+    struct pace_frame { int64_t commit_ns, present_ns; int flags; } *pace_log;
+    unsigned pace_nlog;
+    unsigned pace_replaced;        /* toplevel surfaces given up on hide because a frame was still queued */
+    uint64_t surf_serial;          /* which toplevel surface this is (a new one per create_surfaces): embedded children compare it */
+    int pace_hide_waiting;         /* test hook: pace_waiting as the last hide found it */
+    /* a wait_barrier went out on this surface. Weston 15 keeps it for every later commit of the
+     * surface whenever such a commit was applied at once (the barrier was clear):
+     * weston_surface_apply_state resets fifo_barrier but not fifo_wait. Any later commit, the
+     * unmapping one of a hide included, then queues behind the next barrier, which nothing that
+     * pace_waiting counts tells (replace_surface) */
+    bool pace_wait_sent, pace_hide_wait_sent;
+    unsigned pace_stale;           /* test hook: constrained feedback that came for a replaced surface */
+};
+
+struct tt_wl_state {
+    struct wl_display *display;
+    struct wl_registry *registry;
+    struct wl_compositor *compositor;
+    struct wl_subcompositor *subcompositor;
+    struct wl_shm *shm;
+    struct wl_seat *seat;
+    struct wl_pointer *pointer;
+    struct wl_keyboard *keyboard;
+    struct xdg_wm_base *wm_base;
+    struct zxdg_decoration_manager_v1 *deco_mgr;
+    struct wp_viewporter *viewporter;
+    struct wp_fractional_scale_manager_v1 *fscale_mgr;
+    struct zwp_relative_pointer_manager_v1 *relptr_mgr;
+    struct zwp_relative_pointer_v1 *relptr;
+    struct zwp_pointer_constraints_v1 *constraints;
+    struct zwp_locked_pointer_v1 *locked;
+    unsigned batch;                 /* event-thread reads so far (events of one read came together) */
+    struct zwp_confined_pointer_v1 *confined;
+    struct wl_surface *locked_surface, *confined_surface;   /* what they were made for (replace_surface) */
+    struct wp_cursor_shape_manager_v1 *cursor_mgr;
+    struct wp_cursor_shape_device_v1 *cursor_dev;
+    struct zwp_idle_inhibit_manager_v1 *idle_mgr;
+    struct zwp_idle_inhibitor_v1 *idle_inhibitor;
+    struct wl_surface *inhibit_surface;
+    struct zxdg_output_manager_v1 *xdg_output_mgr;
+    struct wp_tearing_control_manager_v1 *tearing_mgr;
+    struct wp_alpha_modifier_v1 *alpha_mgr;   /* layered windows' constant alpha without touching the pixels */
+    bool allow_tearing;     /* TITANIA_ALLOW_TEARING set (not empty, not "0") and the manager bound */
+    struct zwp_linux_dmabuf_v1 *dmabuf;      /* other processes' frames in our windows (xwindow.cpp) */
+    struct wp_linux_drm_syncobj_manager_v1 *syncobj_mgr;   /* their explicit synchronisation */
+    uint32_t dmabuf_version;                 /* 4: feedback objects instead of modifier events */
+    int test_scanout; uint64_t test_scanout_mod;   /* test hook (tt_wl_test_dmabuf_scanout): what counts as scan-out, the list's order */
+    struct xdg_activation_v1 *activation;
+    struct zwp_text_input_manager_v3 *ti_mgr;
+    struct zwp_text_input_v3 *text_input;     /* the input method (imm.cpp) */
+    struct wl_data_device_manager *data_device_mgr;
+    struct wl_data_device *data_device;      /* the clipboard (selection) */
+    struct kde_output_order_v1 *kde_order;   /* KDE-specific: user's primary output */
+    struct ext_idle_notifier_v1 *idle_notifier;   /* optional: the seat's input idle/resume (GetLastInputInfo) */
+    struct ext_idle_notification_v1 *idle_note;
+    struct wp_presentation *presentation;    /* vblank timing (vblank.cpp) */
+    struct wp_fifo_manager_v1 *fifo_mgr;     /* commit pacing (pace.cpp) */
+    struct wp_commit_timing_manager_v1 *timing_mgr;
+    unsigned pace_avail;                     /* TT_PACE_* the compositor advertises (bound only when asked for) */
+    bool test_hooks;                         /* TITANIA_TEST_HOOKS=1: keep the pacing frame log */
+    unsigned pace_modes;                     /* TITANIA_COMMIT_PACING: what Titania may ask for (default: nothing) */
+    bool pace_track;                         /* "track": ask for nothing, but keep the bookkeeping (measurements, tests) */
+    clockid_t pres_clock = CLOCK_MONOTONIC;
+    char order_first[64], order_pending[64];
+    struct xkb_context *xkb;
+    struct xkb_keymap *keymap;
+    struct xkb_state *xkb_state;
+    uint32_t pointer_serial, last_serial, button_serial;
+    int buttons_down;                        /* pointer buttons held (a drag can start) */
+    /* an interactive move or resize the compositor runs for us (xdg_toplevel.move/resize) */
+    struct tt_wl_window *grab_ww;
+    bool grab_left;                          /* the compositor took the pointer (wl_pointer.leave) */
+    int grab_edges;                          /* 0 move, else the resize edges */
+    bool grab_resizing;                      /* a configure with the resizing state came for the resize */
+    uint32_t test_serial;                    /* test hooks: serial and edges of the last request */
+    int test_edges;
+    int test_grabs;
+    struct tt_wl_window *pointer_focus, *keyboard_focus;
+    int cursor_idc = 32512;
+    bool want_lock;
+    int repeat_rate, repeat_delay, repeat_fd = -1;
+    uint32_t repeat_key;
+    tt_monitor monitors[16];
+    struct zxdg_output_v1 *xdg_outputs[16];
+    int nmonitors;
+    pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    pthread_t thread;
+    bool ok;
+};
+
+
+/* wp_presentation feedback: one outstanding request per surface. The toplevel surface asks with
+ * each commit Titania makes; the content subsurface (committed by the Vulkan WSI, EGL or Titania)
+ * asks again whenever the previous request completes, so a presenting game keeps the vblank
+ * timing phase-locked. A request ends with presented or discarded (also when its surface goes):
+ * the listener frees it, the window struct is never freed (see tt_wl_destroy). */
+struct pres_req { struct tt_wl_window *ww; bool content; struct wl_output *out; };
+/* ------------------------------------------------------------------ attention (FlashWindow)
+ * Asking for activation with a token that carries no input serial is how a Wayland client asks for
+ * attention: the compositor does not raise the window, it marks it as demanding attention (the
+ * task bar entry flashes) until the user goes to it. The token arrives later; a window gone by then
+ * gets nothing. */
+struct attention { struct tt_wl_window *ww; struct xdg_activation_token_v1 *token; };
+struct dmabuf_fb {
+    struct zwp_linux_dmabuf_feedback_v1 *obj;
+    void *table; size_t table_size;
+    std::vector<tt_dmabuf_fmt> tranche, pending, current;
+    uint32_t tranche_flags;
+    bool done;
+};
+struct tt_wl_ks_t { struct zwp_keyboard_shortcuts_inhibit_manager_v1 *mgr; bool on, parsed; };
+struct tt_wl_ti_icon_t { struct xdg_toplevel_icon_manager_v1 *mgr; std::vector<int> sizes, pending; };
+struct tt_wl_dlg_t { struct xdg_wm_dialog_v1 *mgr; std::vector<struct tt_wl_window *> owned; };
+struct tt_wl_ct_t { struct wp_content_type_manager_v1 *mgr; int type; bool parsed; };
+struct tt_wl_pw_t {
+    struct wp_pointer_warp_v1 *mgr;
+    struct wl_event_queue *queue;     /* the syncs behind warps */
+    struct wl_display *wrapper;       /* the display on that queue */
+    int pending;                      /* warps whose sync has not returned (atomic) */
+    bool seen;                        /* the last warp's own motion came (atomic) */
+    struct warp_rec { struct tt_wl_window *ww; double x, y; };
+    std::deque<warp_rec> fifo;        /* the warps in flight, oldest first (window, application coordinates) */
+    size_t echoed;                    /* the first `echoed` of them had their motion */
+    struct tt_wl_window *lock_ww;     /* the locked pointer's window, whether it locks the content surface */
+    bool lock_vk;
+    struct tt_wl_window *hint_ww;     /* the cursor position while locked: where the pointer goes on unlock */
+    double hint_x, hint_y;
+    bool hint_vk_pending;             /* a hint on the content surface not committed by us */
+    int warps, hints;                 /* test hooks: requests sent */
+};
+
+namespace tt_wl {
+/* defined in one file of the wayland.cpp group and used by the others */
+extern struct tt_wl_state wl;
+void attach_background(struct tt_wl_window *ww);
+void clip_confirm_locked(uint32_t gen);
+extern char clip_marker[64];
+extern bool clip_pending;
+void clip_set_locked(uint32_t serial);
+void clip_set_pending(uint32_t serial);
+bool configure_current(struct tt_wl_window *ww, struct xdg_surface *x);
+void create_roles(struct tt_wl_window *ww);
+void create_surfaces(struct tt_wl_window *ww);
+extern const struct wl_data_device_listener data_device_listener;
+extern const struct zwp_linux_dmabuf_feedback_v1_listener dfb_listener;
+extern dmabuf_fb dmabuf_default;
+void dmabuf_fb_end(struct dmabuf_fb *f);
+extern const struct zwp_linux_dmabuf_v1_listener dmabuf_listener;
+extern std::string drag_marker;
+void drag_refused(void);
+void drop_dialog(struct tt_wl_window *ww);
+void embeds_detach(struct wl_surface *s);
+void ensure_text_input(void);
+void ensure_vk_surface(struct tt_wl_window *ww);
+uint32_t fs_settled(struct tt_wl_window *ww);
+void gdi_buf_free(tt_wl_window::gdi_buf *g);
+void grab_end(void);
+void grab_resize_state(struct tt_wl_window *ww, bool resizing);
+extern const struct xdg_toplevel_icon_manager_v1_listener icon_manager_listener;
+void icon_release(struct xdg_toplevel_icon_v1 *icon, std::vector<struct wl_buffer *> *bufs);
+extern int icon_sets;
+extern bool keyboard_grabbed_away;
+extern const struct wl_keyboard_listener keyboard_listener;
+void key_event(uint32_t key, bool down, bool repeat);
+void ksi_active(void *d, struct zwp_keyboard_shortcuts_inhibitor_v1 *i);
+void ksi_focus_lost(struct tt_wl_window *ww);
+extern int ngrab;
+void owner_gone(struct tt_wl_window *ww);
+void own_tearing(struct tt_wl_window *ww, bool mine);
+void pace_attach(struct tt_wl_window *ww);
+bool pace_commit(struct tt_wl_window *ww);
+void pace_detach(struct tt_wl_window *ww);
+extern const struct wl_pointer_listener pointer_listener;
+void pres_request(struct tt_wl_window *ww, bool content);
+void ptr_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t t, uint32_t button, uint32_t state);
+extern const struct zwp_relative_pointer_v1_listener relptr_listener;
+void stop_repeat(void);
+extern const struct wl_surface_listener surface_listener;
+void update_inhibit(struct tt_wl_window *ww);
+void update_lock(void);
+void update_vk_viewport(struct tt_wl_window *ww);
+void warp_dispatch(void);
+void warp_forget(struct tt_wl_window *ww);
+extern const struct xdg_wm_base_listener wm_base_listener;
+extern const struct xdg_surface_listener xdg_surface_listener;
+extern struct tt_wl_ks_t ks;
+extern struct tt_wl_ti_icon_t ti_icon;
+extern struct tt_wl_dlg_t dlg;
+extern struct tt_wl_ct_t ct;
+extern struct tt_wl_pw_t pw;
+extern bool clip_awaiting;
+extern uint32_t clip_await_serial;
+} // namespace tt_wl
+using namespace tt_wl;
+
+/* hot helpers, inline in every file */
+static inline void flush(void) { if (wl.display) wl_display_flush(wl.display); }
+static inline int64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
+static inline struct tt_wl_window *surface_window(struct wl_surface *s) { return s ? (struct tt_wl_window *)wl_surface_get_user_data(s) : NULL; }

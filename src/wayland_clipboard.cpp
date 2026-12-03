@@ -1,0 +1,560 @@
+/* wayland_clipboard.cpp: the clipboard and drag and drop (wl_data_device) (split from wayland.cpp) */
+#include "wayland_internal.h"
+
+/* ------------------------------------------------------------------ clipboard: wl_data_device
+ *
+ * The selection is the Windows clipboard shared with every Wayland client. Offers from others
+ * (data_device.selection) are kept with their MIME types and read on demand (receive into a pipe);
+ * our own selection is a wl_data_source offering the MIME types user32 derived from its formats,
+ * and the data is written on the clipboard owner's thread (user32: tt_user_on_clip_send). Our own
+ * sources carry a marker type, so a selection event for our own data is not taken for a change by
+ * someone else; the marker carries the source's generation, the only sign of which source of ours is the
+ * selection: Weston and Mutter ignore a set whose serial is not newer than the selection's (two sets with no
+ * input between them) and do not cancel the old source, so the old one stays the selection and serves the
+ * current data, and only its cancel means another program took the selection. */
+static struct tt_wl_window *surface_window(struct wl_surface *s);
+struct clip_offer { struct wl_data_offer *offer; std::vector<std::string> mimes; uint32_t src_actions = 0, action = 0; };
+static std::vector<clip_offer *> clip_offers;        /* offers announced, not yet the selection or dropped */
+static clip_offer *clip_sel;                          /* the current selection (others'), or NULL */
+static struct wl_data_source *clip_source;            /* our newest source: the selection, set and unanswered, refused or queued */
+char tt_wl::clip_marker[64];                           /* our drags; our selections add ";gen=N" */
+/* every source of ours alive: earlier ones stay until the compositor cancels them or confirms a newer one.
+ * done: the compositor has processed its set; refused: then, with the focus, no selection event named it */
+struct clip_src { struct wl_data_source *s; uint32_t gen; bool done, refused, confirmed; };
+static std::vector<clip_src> clip_srcs;
+static uint32_t clip_gen, clip_conf_gen;   /* the newest source made; the newest the compositor named the selection */
+static bool clip_conf_lost;                /* that one was cancelled while clip_source's set had no answer yet */
+static struct wl_data_source *clip_over;                 /* the one that was the selection when a set was queued */
+static bool clip_seen_foreign; static std::vector<std::string> clip_seen_mimes;   /* else the foreign one we saw then */
+static clip_src *src_find(struct wl_data_source *s) { for (clip_src &r : clip_srcs) if (r.s == s) return &r; return NULL; }
+static void src_drop(struct wl_data_source *s)
+{
+    for (size_t i = 0; i < clip_srcs.size(); i++) if (clip_srcs[i].s == s) { clip_srcs.erase(clip_srcs.begin() + (long)i); break; }
+    wl_data_source_destroy(s);
+}
+static bool is_marker(const char *m) { size_t n = strlen(clip_marker); return n && !strncmp(m, clip_marker, n) && (!m[n] || m[n] == ';'); }
+static bool is_ours(const clip_offer *c) { if (c) for (const std::string &m : c->mimes) if (is_marker(m.c_str())) return true; return false; }
+static uint32_t offer_gen(const clip_offer *c)
+{
+    size_t n = strlen(clip_marker);
+    if (c) for (const std::string &m : c->mimes) if (is_marker(m.c_str()) && !strncmp(m.c_str() + n, ";gen=", 5)) return (uint32_t)strtoul(m.c_str() + n + 5, NULL, 10);
+    return 0;
+}
+static clip_offer *find_offer(struct wl_data_offer *o) { for (clip_offer *c : clip_offers) if (c->offer == o) return c; return clip_sel && clip_sel->offer == o ? clip_sel : NULL; }
+static void offer_free(clip_offer *c)
+{
+    if (!c) return;
+    for (size_t i = 0; i < clip_offers.size(); i++) if (clip_offers[i] == c) { clip_offers.erase(clip_offers.begin() + (long)i); break; }
+    if (c->offer) wl_data_offer_destroy(c->offer);
+    delete c;
+}
+static void offer_offer(void *d, struct wl_data_offer *o, const char *mime) { clip_offer *c = find_offer(o); if (c) c->mimes.push_back(mime); }
+static void offer_source_actions(void *d, struct wl_data_offer *o, uint32_t a) { clip_offer *c = find_offer(o); if (c) c->src_actions = a; }
+static void offer_action(void *d, struct wl_data_offer *o, uint32_t a) { clip_offer *c = find_offer(o); if (c) c->action = a; }
+static const struct wl_data_offer_listener offer_listener = { offer_offer, offer_source_actions, offer_action };
+static void dd_data_offer(void *d, struct wl_data_device *dev, struct wl_data_offer *o)
+{
+    clip_offer *c = new clip_offer{ o, {} };
+    clip_offers.push_back(c);
+    wl_data_offer_add_listener(o, &offer_listener, NULL);
+}
+/* drag and drop from other clients: files (text/uri-list) dropped on a window that accepts them
+ * (WS_EX_ACCEPTFILES) arrive as WM_DROPFILES; the data is read on a helper thread, since the drag
+ * source may be in this process and its send event needs this thread */
+static struct { struct wl_data_offer *offer; uint32_t serial; struct tt_wl_window *ww; double x, y; HWND target; HWND ole; uint64_t id; } dnd;
+static uint64_t dnd_gen;
+/* dropped offers an IDropTarget is reading (oledrag.cpp), until tt_wl_dnd_finish */
+struct dropped_offer { uint64_t id; struct wl_data_offer *offer; clip_offer *rec; };
+static std::vector<dropped_offer> dnd_dropped;
+static bool offer_has(struct wl_data_offer *o, const char *mime)
+{
+    clip_offer *c = find_offer(o);
+    if (c) for (const std::string &m : c->mimes) if (m == mime) return true;
+    return false;
+}
+static std::vector<std::string> dnd_mimes(void) { clip_offer *c = find_offer(dnd.offer); return c ? c->mimes : std::vector<std::string>(); }
+static uint32_t dnd_src_actions(void) { clip_offer *c = find_offer(dnd.offer); return c ? c->src_actions : 0; }
+/* a registered IDropTarget under the pointer gets the drag (enter / motion; it answers through
+ * tt_wl_dnd_feedback); returns false when there is none */
+static bool dnd_route_ole(void)
+{
+    POINT pt = {};
+    HWND ole = dnd.offer && dnd.ww && dnd.ww->win ? tt_ole_drop_target_at(dnd.ww->win, dnd.x, dnd.y, &pt) : NULL;
+    if (dnd.ole && dnd.ole != ole) tt_ole_on_dnd(2, dnd.id, dnd.ole, pt, std::vector<std::string>(), 0);
+    if (!ole) {
+        if (dnd.ole) { wl_data_offer_accept(dnd.offer, dnd.serial, NULL); dnd.ole = NULL; }
+        return false;
+    }
+    tt_ole_on_dnd(dnd.ole == ole ? 1 : 0, dnd.id, ole, pt, dnd_mimes(), dnd_src_actions());
+    dnd.ole = ole; dnd.target = nullptr;
+    return true;
+}
+static void dnd_update(void)
+{
+    if (!dnd.offer) return;
+    dnd.target = nullptr;
+    if (dnd_route_ole()) return;
+    if (dnd.ww && dnd.ww->win && offer_has(dnd.offer, "text/uri-list")) dnd.target = tt_user_drop_target(dnd.ww->win, dnd.x, dnd.y);
+    wl_data_offer_accept(dnd.offer, dnd.serial, dnd.target ? "text/uri-list" : NULL);
+    if (wl_data_offer_get_version(dnd.offer) >= 3)
+        wl_data_offer_set_actions(dnd.offer, dnd.target ? WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY | WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE : 0,
+                                  dnd.target ? WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY : 0);
+}
+static void dnd_forget(void)
+{
+    if (!dnd.offer) return;
+    if (dnd.ole) { POINT pt = {}; tt_ole_on_dnd(2, dnd.id, dnd.ole, pt, std::vector<std::string>(), 0); dnd.ole = NULL; }
+    clip_offer *c = find_offer(dnd.offer);
+    if (c) offer_free(c); else wl_data_offer_destroy(dnd.offer);
+    dnd.offer = NULL; dnd.target = nullptr;
+}
+static void dd_enter(void *d, struct wl_data_device *dev, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *o)
+{
+    tt_wl_lock();
+    if (dnd.offer && dnd.offer != o) dnd_forget();
+    dnd.offer = o; dnd.serial = serial; dnd.ww = surface_window(s); dnd.id = ++dnd_gen; dnd.ole = NULL;
+    dnd.x = wl_fixed_to_double(x); dnd.y = wl_fixed_to_double(y);
+    dnd_update();
+    tt_wl_unlock();
+    flush();
+}
+static void dd_leave(void *d, struct wl_data_device *dev) { tt_wl_lock(); dnd_forget(); tt_wl_unlock(); }
+static void dd_motion(void *d, struct wl_data_device *dev, uint32_t t, wl_fixed_t x, wl_fixed_t y)
+{
+    tt_wl_lock();
+    dnd.x = wl_fixed_to_double(x); dnd.y = wl_fixed_to_double(y);
+    HWND before = dnd.target;
+    if (dnd.offer && (dnd.ole || (dnd.ww && dnd.ww->win && tt_ole_drop_target_at(dnd.ww->win, dnd.x, dnd.y, NULL)))) dnd_update();
+    else if (dnd.offer && dnd.ww && dnd.ww->win && offer_has(dnd.offer, "text/uri-list")) {
+        HWND now = tt_user_drop_target(dnd.ww->win, dnd.x, dnd.y);
+        if (now != before) dnd_update();
+    }
+    tt_wl_unlock();
+    flush();
+}
+struct drop_job { struct wl_data_offer *offer; int fd; HWND target; POINT pt; clip_offer *rec; };
+static void *drop_reader(void *p)
+{
+    drop_job *j = (drop_job *)p;
+    std::string data; char buf[16384];
+    for (;;) {
+        struct pollfd pf = { j->fd, POLLIN, 0 };
+        if (poll(&pf, 1, 5000) <= 0) break;
+        ssize_t n = read(j->fd, buf, sizeof buf);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        data.append(buf, (size_t)n);
+    }
+    close(j->fd);
+    tt_wl_lock();
+    if (wl_data_offer_get_version(j->offer) >= 3) wl_data_offer_finish(j->offer);
+    if (j->rec) offer_free(j->rec); else wl_data_offer_destroy(j->offer);
+    tt_wl_unlock();
+    flush();
+    if (!data.empty()) tt_user_on_drop_files(j->target, data, j->pt);
+    delete j;
+    return NULL;
+}
+static void dd_drop(void *d, struct wl_data_device *dev)
+{
+    tt_wl_lock();
+    if (dnd.offer && dnd.ole) {   /* an IDropTarget: it reads what it wants, then tt_wl_dnd_finish */
+        POINT pt = {};
+        HWND ole = dnd.ww && dnd.ww->win ? tt_ole_drop_target_at(dnd.ww->win, dnd.x, dnd.y, &pt) : NULL;
+        clip_offer *c = find_offer(dnd.offer);
+        if (c) for (size_t i = 0; i < clip_offers.size(); i++) if (clip_offers[i] == c) { clip_offers.erase(clip_offers.begin() + (long)i); break; }
+        dnd_dropped.push_back({ dnd.id, dnd.offer, c });
+        std::vector<std::string> mimes = c ? c->mimes : std::vector<std::string>();
+        uint32_t sa = c ? c->src_actions : 0;
+        HWND target = ole ? ole : dnd.ole;
+        uint64_t id = dnd.id;
+        dnd.offer = NULL; dnd.target = nullptr; dnd.ole = NULL;
+        tt_wl_unlock();
+        tt_ole_on_dnd(3, id, target, pt, mimes, sa);
+        return;
+    }
+    int p[2];
+    if (!dnd.offer || !dnd.target || !dnd.ww || !dnd.ww->win || pipe2(p, O_CLOEXEC) < 0) { dnd_forget(); tt_wl_unlock(); return; }
+    RECT sr; tt_window_surface_rect(dnd.ww->win, &sr);
+    drop_job *j = new drop_job{ dnd.offer, p[0], dnd.target, { sr.left + (LONG)dnd.x, sr.top + (LONG)dnd.y }, find_offer(dnd.offer) };
+    if (j->rec) for (size_t i = 0; i < clip_offers.size(); i++) if (clip_offers[i] == j->rec) { clip_offers.erase(clip_offers.begin() + (long)i); clip_offers.push_back(j->rec); break; }
+    wl_data_offer_receive(dnd.offer, "text/uri-list", p[1]);
+    close(p[1]);
+    dnd.offer = NULL; dnd.target = nullptr;   /* the reader owns the offer now */
+    tt_wl_unlock();
+    flush();
+    pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&t, &a, drop_reader, j)) { close(j->fd); delete j; }
+    pthread_attr_destroy(&a);
+}
+
+/* OLE drag and drop (oledrag.cpp): the drop target's answer, reading a (dropped) offer, the end */
+static uint32_t preferred_action(uint32_t a) { return a & WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY ? (uint32_t)WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY : (a & WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE); }
+void tt_wl_dnd_feedback(uint64_t id, uint32_t actions, const char *mime)
+{
+    tt_wl_lock();
+    if (dnd.offer && dnd.id == id) {
+        wl_data_offer_accept(dnd.offer, dnd.serial, actions ? mime : NULL);
+        if (wl_data_offer_get_version(dnd.offer) >= 3) wl_data_offer_set_actions(dnd.offer, actions, preferred_action(actions));
+    }
+    tt_wl_unlock();
+    flush();
+}
+/* the whole answer of a peer within timeout_ms and a size cap: a peer that never stops writing fails the read
+ * (GetClipboardData returns NULL) instead of hanging the caller and growing without limit */
+static bool read_answer(int fd, std::string &out, int timeout_ms)
+{
+    const size_t cap = sizeof(void *) == 8 ? (size_t)512 << 20 : (size_t)128 << 20, step = (size_t)16 << 20;
+    const int64_t end = mono_ns() + (int64_t)timeout_ms * 1000000;
+    char buf[65536];
+    out.clear();
+    for (;;) {
+        int64_t left = (end - mono_ns()) / 1000000;
+        struct pollfd pf = { fd, POLLIN, 0 };
+        int r = left > 0 ? poll(&pf, 1, (int)left) : 0;
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;   /* the owner does not answer in time */
+        ssize_t n = read(fd, buf, sizeof buf);
+        if (n < 0 && errno == EINTR) continue;
+        if (n == 0) { close(fd); return true; }
+        if (n < 0 || out.size() + (size_t)n > cap) break;
+        /* past 16 MiB grow in steps, not by doubling: no allocation far past the cap (bad_alloc aborts, 32-bit) */
+        if (out.size() + (size_t)n > out.capacity() && out.size() >= step) out.reserve(out.size() + step);
+        out.append(buf, (size_t)n);
+    }
+    close(fd);
+    out.clear();
+    return false;
+}
+bool tt_wl_dnd_read(uint64_t id, const char *mime, std::string &out, int timeout_ms)
+{
+    int p[2];
+    tt_wl_lock();
+    struct wl_data_offer *o = dnd.offer && dnd.id == id ? dnd.offer : NULL;
+    for (dropped_offer &d : dnd_dropped) if (d.id == id) o = d.offer;
+    if (!o || pipe2(p, O_CLOEXEC) < 0) { tt_wl_unlock(); return false; }
+    wl_data_offer_receive(o, mime, p[1]);
+    close(p[1]);
+    tt_wl_unlock();
+    flush();
+    return read_answer(p[0], out, timeout_ms) && !out.empty();
+}
+void tt_wl_dnd_finish(uint64_t id, uint32_t action)
+{
+    tt_wl_lock();
+    for (size_t i = 0; i < dnd_dropped.size(); i++) {
+        if (dnd_dropped[i].id != id) continue;
+        dropped_offer d = dnd_dropped[i];
+        dnd_dropped.erase(dnd_dropped.begin() + (long)i);
+        /* finish only for an accepted drop with an action (anything else is a protocol error) */
+        if (action && wl_data_offer_get_version(d.offer) >= 3 && d.rec && d.rec->action) wl_data_offer_finish(d.offer);
+        wl_data_offer_destroy(d.offer);
+        if (d.rec) { d.rec->offer = NULL; delete d.rec; }
+        break;
+    }
+    tt_wl_unlock();
+    flush();
+}
+/* our DoDragDrop: a drag source with the data object's MIME types */
+static struct { struct wl_data_source *src; void (*cb)(int ev, const char *mime, int fd, uint32_t action); bool engaged; } drag;
+std::string tt_wl::drag_marker;
+static bool drag_ignore_test;   /* test hook: start_drag is not sent, as a compositor that ignores it without a cancel */
+void tt_wl_test_ignore_drag(bool on) { tt_wl_lock(); drag_ignore_test = on; tt_wl_unlock(); }
+const std::string &tt_wl_drag_marker(void) { return drag_marker; }
+static void drag_target(void *d, struct wl_data_source *s, const char *mime) { if (s == drag.src) drag.engaged = true; }
+/* a button released to us while our drag should hold the pointer: the compositor did not start the drag
+ * (a stale serial, the button already up); without this DoDragDrop waited for a drop that never comes */
+void tt_wl::drag_refused(void)
+{
+    tt_wl_lock();
+    void (*cb)(int, const char *, int, uint32_t) = drag.src && !drag.engaged ? drag.cb : NULL;
+    tt_wl_unlock();
+    if (cb) cb(TT_DRAG_CANCELLED, NULL, -1, 0);
+}
+static void drag_send(void *d, struct wl_data_source *s, const char *mime, int32_t fd)
+{
+    if (s != drag.src || !drag.cb || !strcmp(mime, clip_marker)) { close(fd); return; }
+    drag.cb(TT_DRAG_SEND, mime, fd, 0);
+}
+static void drag_cancelled(void *d, struct wl_data_source *s) { if (s == drag.src && drag.cb) drag.cb(TT_DRAG_CANCELLED, NULL, -1, 0); }
+static void drag_dropped(void *d, struct wl_data_source *s) { if (s == drag.src) drag.engaged = true; if (s == drag.src && drag.cb) drag.cb(TT_DRAG_DROPPED, NULL, -1, 0); }
+static void drag_finished(void *d, struct wl_data_source *s) { if (s == drag.src && drag.cb) drag.cb(TT_DRAG_FINISHED, NULL, -1, 0); }
+static void drag_action(void *d, struct wl_data_source *s, uint32_t a) { if (s == drag.src) drag.engaged = true; if (s == drag.src && drag.cb) drag.cb(TT_DRAG_ACTION, NULL, -1, a); }
+static const struct wl_data_source_listener drag_listener = { drag_target, drag_send, drag_cancelled, drag_dropped, drag_finished, drag_action };
+/* the drag icon: a surface with the image, the pointer at its hot spot */
+static struct { struct wl_surface *surface; struct wl_buffer *buf; int last; } drag_icon;
+static void drag_icon_free_locked(void)
+{
+    if (drag_icon.surface) wl_surface_destroy(drag_icon.surface);
+    if (drag_icon.buf) wl_buffer_destroy(drag_icon.buf);
+    drag_icon.surface = NULL; drag_icon.buf = NULL;
+}
+static void drag_icon_make_locked(const tt_drag_icon *icon)
+{
+    drag_icon.last = 0;
+    if (!icon || !icon->px || icon->w <= 0 || icon->h <= 0 || icon->w > 1024 || icon->h > 1024 || !wl.shm || !wl.compositor) return;
+    size_t size = (size_t)icon->w * icon->h * 4;
+    int fd = memfd_create("titania-drag-icon", MFD_CLOEXEC);
+    if (fd < 0) return;
+    void *map = ftruncate(fd, (off_t)size) ? MAP_FAILED : mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) { close(fd); return; }
+    uint32_t *out = (uint32_t *)map;
+    for (size_t i = 0; i < (size_t)icon->w * icon->h; i++) {   /* wl_shm ARGB8888 is premultiplied */
+        uint32_t p = icon->px[i], a = p >> 24;
+        out[i] = a << 24 | (((p >> 16) & 0xFF) * a / 255) << 16 | (((p >> 8) & 0xFF) * a / 255) << 8 | ((p & 0xFF) * a / 255);
+    }
+    munmap(map, size);
+    struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, (int32_t)size);
+    drag_icon.buf = wl_shm_pool_create_buffer(pool, 0, icon->w, icon->h, icon->w * 4, WL_SHM_FORMAT_ARGB8888);
+    wl_shm_pool_destroy(pool);
+    close(fd);
+    drag_icon.surface = wl_compositor_create_surface(wl.compositor);
+    if (wl_surface_get_version(drag_icon.surface) >= 5) { wl_surface_attach(drag_icon.surface, drag_icon.buf, 0, 0); wl_surface_offset(drag_icon.surface, -icon->hx, -icon->hy); }
+    else wl_surface_attach(drag_icon.surface, drag_icon.buf, -icon->hx, -icon->hy);
+    wl_surface_damage(drag_icon.surface, 0, 0, icon->w, icon->h);   /* committed after start_drag gave it its role */
+    drag_icon.last = icon->w << 16 | icon->h;
+}
+int tt_wl_test_drag_icon(void) { return drag_icon.last; }
+bool tt_wl_drag_start(const std::vector<std::string> &mimes, uint32_t actions, void (*cb)(int, const char *, int, uint32_t), const tt_drag_icon *icon)
+{
+    if (!tt_wl_available() || !actions) return false;
+    tt_wl_lock();
+    struct tt_wl_window *ww = wl.pointer_focus;
+    if (!wl.data_device || !wl.data_device_mgr || !ww || !ww->surface || wl.buttons_down <= 0 || drag.src) { tt_wl_unlock(); return false; }
+    drag.src = wl_data_device_manager_create_data_source(wl.data_device_mgr);
+    drag.cb = cb; drag.engaged = false;
+    wl_data_source_add_listener(drag.src, &drag_listener, NULL);
+    for (const std::string &m : mimes) wl_data_source_offer(drag.src, m.c_str());
+    wl_data_source_offer(drag.src, clip_marker);
+    if (wl_data_source_get_version(drag.src) >= 3) wl_data_source_set_actions(drag.src, actions);
+    drag_icon_make_locked(icon);
+    if (!drag_ignore_test) wl_data_device_start_drag(wl.data_device, drag.src, ww->surface, drag_icon.surface, wl.button_serial);
+    /* the buffer goes in with a commit after start_drag: Weston maps a drag icon only from the commit hook
+     * the role installs (a commit before it left the icon unmapped), as GTK does it */
+    if (drag_icon.surface) wl_surface_commit(drag_icon.surface);
+    wl.buttons_down = 0;   /* the compositor has the pointer until the drop */
+    tt_wl_unlock();
+    flush();
+    return true;
+}
+void tt_wl_drag_cancel(void) { tt_wl_drag_end(); }
+void tt_wl_drag_end(void)
+{
+    tt_wl_lock();
+    if (drag.src) wl_data_source_destroy(drag.src);
+    drag.src = NULL; drag.cb = NULL;
+    drag_icon_free_locked();
+    tt_wl_unlock();
+    flush();
+}
+static void dd_selection(void *d, struct wl_data_device *dev, struct wl_data_offer *o)
+{
+    tt_wl_lock();
+    clip_offer *c = o ? find_offer(o) : NULL;
+    if (c) for (size_t i = 0; i < clip_offers.size(); i++) if (clip_offers[i] == c) { clip_offers.erase(clip_offers.begin() + (long)i); break; }
+    if (clip_sel && clip_sel != c) offer_free(clip_sel);
+    clip_sel = c;
+    bool ours = is_ours(c), tell = !ours, set = false;
+    if (uint32_t gen = ours ? offer_gen(c) : 0) clip_confirm_locked(gen);
+    if (clip_awaiting && clip_pending) {
+        /* the selection the compositor sends with our focus decides a queued set: a foreign one other than
+         * the one we saw before queuing was made after our set (last writer wins, as on Windows), so the
+         * queued set goes; otherwise ours replaces it */
+        clip_awaiting = false;
+        if (c && !ours && (clip_over || !clip_seen_foreign || c->mimes != clip_seen_mimes)) {
+            src_drop(clip_source); clip_source = NULL; clip_pending = false;
+            TT_TRACE("clipboard: queued selection dropped, another program set a newer one\n");
+        } else { clip_set_locked(clip_await_serial); tell = false; set = true; }
+    } else if (clip_source && !ours) {
+        clip_src *r = src_find(clip_source);
+        if (clip_conf_lost && !clip_pending && r && r->done && !r->confirmed) {
+            /* our confirmed source was cancelled and the newer set, answered while we had no focus, is not the
+             * selection either: this one is theirs */
+            src_drop(clip_source); clip_source = NULL; clip_conf_lost = false;
+        } else tell = false;   /* stale (sent with the focus): only our source's cancel means we lost it */
+    }
+    std::vector<std::string> mimes;
+    if (c && tell) mimes = c->mimes;
+    tt_wl_unlock();
+    if (set) flush();
+    if (tell) tt_user_on_clip_offer(mimes);
+}
+const struct wl_data_device_listener tt_wl::data_device_listener = { dd_data_offer, dd_enter, dd_leave, dd_motion, dd_drop, dd_selection };
+
+/* replaced by someone else: the only sign that we lost the selection (foreign offers while our source lives
+ * are stale, dd_selection). With the focus, a new offer that came first is theirs; without it we have not
+ * seen whose, so the clipboard is empty here until the focus brings it. Called locked, unlocks. */
+static void clip_lost_unlock(void)
+{
+    bool theirs = wl.keyboard_focus && clip_sel && !is_ours(clip_sel);
+    std::vector<std::string> mimes;
+    if (theirs) mimes = clip_sel->mimes;
+    tt_wl_unlock();
+    if (theirs) tt_user_on_clip_offer(mimes);
+    else tt_user_on_clip_lost();
+}
+/* the compositor named our source gen the selection: the older ones were cancelled or never taken */
+void tt_wl::clip_confirm_locked(uint32_t gen)
+{
+    clip_src *r = NULL;
+    for (clip_src &x : clip_srcs) if (x.gen == gen) r = &x;
+    if (gen <= clip_conf_gen || !r) return;
+    r->confirmed = true; clip_conf_gen = gen; clip_conf_lost = false;
+    struct wl_data_source *keep = r->s;
+    for (size_t i = 0; i < clip_srcs.size();) {
+        if (clip_srcs[i].gen >= gen) { i++; continue; }
+        if (clip_srcs[i].s == clip_over) clip_over = keep;
+        wl_data_source_destroy(clip_srcs[i].s);
+        clip_srcs.erase(clip_srcs.begin() + (long)i);
+    }
+}
+/* the compositor has processed the set of source gen: with the focus and no selection event naming it, it was
+ * refused (a serial not newer than the selection's). A refused one that is superseded goes; one that is still
+ * clip_source keeps the data, served through the confirmed one, unless that one was cancelled meanwhile */
+static void clip_settled(void *d, struct wl_callback *cb, uint32_t t)
+{
+    wl_callback_destroy(cb);
+    uint32_t gen = (uint32_t)(uintptr_t)d;
+    tt_wl_lock();
+    clip_src *r = NULL;
+    for (clip_src &x : clip_srcs) if (x.gen == gen) r = &x;
+    bool lost = false;
+    if (r) r->done = true;
+    if (r && !r->confirmed && wl.keyboard_focus) {
+        r->refused = true;
+        if (r->s != clip_source) src_drop(r->s);
+        else if (clip_conf_lost) { src_drop(clip_source); clip_source = NULL; clip_conf_lost = false; lost = true; }
+    }
+    if (lost) clip_lost_unlock(); else tt_wl_unlock();
+}
+static const struct wl_callback_listener clip_settled_listener = { clip_settled };
+static void source_target(void *d, struct wl_data_source *s, const char *mime) {}
+static void source_send(void *d, struct wl_data_source *s, const char *mime, int32_t fd)
+{
+    /* an earlier selection of ours that is still the selection (a set queued) serves the current data */
+    if (!src_find(s) || is_marker(mime)) { close(fd); return; }
+    tt_user_on_clip_send(mime, fd);   /* user32 writes and closes it on the owner's thread */
+}
+static void source_cancelled(void *d, struct wl_data_source *s)
+{
+    tt_wl_lock();
+    bool cur = s == clip_source;
+    clip_src *r = src_find(s), *n = clip_source ? src_find(clip_source) : NULL;
+    if (!cur && r && r->gen == clip_conf_gen && n && !clip_pending) {
+        /* the selection was this one, the newer set was not taken (yet): refused, we lost it; unanswered, its
+         * answer decides (clip_settled) */
+        if (n->refused) { src_drop(clip_source); clip_source = NULL; cur = true; }
+        else clip_conf_lost = true;
+    }
+    if (s == clip_over) {
+        clip_over = NULL;
+        /* the selection we had when a set was queued was replaced: someone copied after that set, theirs wins */
+        if (clip_pending) { src_drop(clip_source); clip_source = NULL; cur = true; TT_TRACE("clipboard: queued selection dropped, another program set a newer one\n"); }
+    }
+    if (cur) { clip_source = NULL; clip_pending = false; clip_awaiting = false; clip_conf_lost = false; }
+    src_drop(s);
+    if (cur) clip_lost_unlock(); else tt_wl_unlock();
+}
+static void source_dnd_drop(void *d, struct wl_data_source *s) {}
+static void source_dnd_finished(void *d, struct wl_data_source *s) {}
+static void source_action(void *d, struct wl_data_source *s, uint32_t a) {}
+static const struct wl_data_source_listener source_listener = { source_target, source_send, source_cancelled, source_dnd_drop, source_dnd_finished, source_action };
+
+bool tt_wl_clip_available(void) { return tt_wl_available() && wl.data_device; }
+/* become the selection owner with these MIME types (none: give the selection up). Compositors take a
+ * selection only from the client with the keyboard focus, with a serial of its input: a program that sets
+ * the clipboard in the background (no focus) has it queued until one of its windows gets the focus, as Wine
+ * and the X11 bridges do; meanwhile the clipboard is this process's own (docs/arch/window.md). At the focus
+ * the compositor's selection event decides (dd_selection; a sync if none comes). An empty clipboard is not
+ * queued: a NULL selection at the focus would wipe another program's newer one. */
+void tt_wl::clip_set_locked(uint32_t serial)
+{
+    wl_data_device_set_selection(wl.data_device, clip_source, serial);
+    if (clip_src *r = clip_source ? src_find(clip_source) : NULL)
+        wl_callback_add_listener(wl_display_sync(wl.display), &clip_settled_listener, (void *)(uintptr_t)r->gen);
+    clip_pending = clip_awaiting = false;
+    clip_over = NULL;
+}
+static void clip_sync_done(void *d, struct wl_callback *cb, uint32_t t)
+{
+    wl_callback_destroy(cb);
+    tt_wl_lock();
+    bool go = clip_awaiting && clip_pending && wl.keyboard_focus;   /* no selection event came with the focus */
+    clip_awaiting = false;
+    if (go) clip_set_locked(clip_await_serial);
+    tt_wl_unlock();
+    if (go) flush();
+}
+static const struct wl_callback_listener clip_sync_listener = { clip_sync_done };
+void tt_wl::clip_set_pending(uint32_t serial)
+{
+    tt_wl_lock();
+    bool go = clip_pending && wl.data_device;
+    if (go) {
+        clip_await_serial = serial;
+        if (!clip_awaiting) { clip_awaiting = true; wl_callback_add_listener(wl_display_sync(wl.display), &clip_sync_listener, NULL); }
+    }
+    tt_wl_unlock();
+    if (go) { TT_TRACE("clipboard: queued selection, focus (serial %u)\n", serial); flush(); }
+}
+bool tt_wl_clip_set(const std::vector<std::string> &mimes)
+{
+    if (!tt_wl_clip_available()) return false;
+    tt_wl_lock();
+    bool queued = !wl.keyboard_focus;
+    /* a set one stays until the compositor cancels it: destroyed, compositors with a clipboard manager (Weston,
+     * Klipper) put a copy of it up as someone else's selection */
+    if (clip_source && !clip_pending) {
+        clip_src *r = src_find(clip_source);
+        struct wl_data_source *sel = clip_source;
+        if (r && r->refused) {   /* never the selection: the confirmed one is */
+            src_drop(clip_source); sel = NULL;
+            for (clip_src &x : clip_srcs) if (x.gen == clip_conf_gen) sel = x.s;
+        }
+        if (queued) clip_over = sel;
+    } else if (clip_source) src_drop(clip_source);
+    clip_source = NULL; clip_conf_lost = false;
+    if (queued && mimes.empty()) {   /* emptied without the focus: what we offered goes */
+        for (clip_src &x : clip_srcs) wl_data_source_destroy(x.s);
+        clip_srcs.clear(); clip_over = NULL;
+    }
+    if (!mimes.empty()) {
+        clip_source = wl_data_device_manager_create_data_source(wl.data_device_mgr);
+        wl_data_source_add_listener(clip_source, &source_listener, NULL);
+        for (const std::string &m : mimes) wl_data_source_offer(clip_source, m.c_str());
+        char mark[96];
+        snprintf(mark, sizeof mark, "%s;gen=%u", clip_marker, ++clip_gen);
+        wl_data_source_offer(clip_source, mark);
+        clip_srcs.push_back({ clip_source, clip_gen, false, false, false });
+    }
+    if (queued) {
+        if (!clip_pending && !clip_over) {   /* the selection as we last saw it: a different one at the focus is newer */
+            clip_seen_foreign = clip_sel && !is_ours(clip_sel);
+            clip_seen_mimes = clip_seen_foreign ? clip_sel->mimes : std::vector<std::string>();
+        }
+        clip_pending = clip_source != NULL;
+        if (!clip_pending) clip_awaiting = false;
+    } else clip_set_locked(wl.last_serial);
+    tt_wl_unlock();
+    if (queued) {
+        static bool told;
+        if (!told) { told = true; tt_log("clipboard: set without the keyboard focus; other programs see it when a window of this process gets the focus\n"); }
+    } else flush();
+    return true;
+}
+/* read the current foreign selection in one MIME type */
+bool tt_wl_clip_read(const char *mime, std::string &out, int timeout_ms)
+{
+    out.clear();
+    if (!tt_wl_clip_available()) return false;
+    int p[2];
+    tt_wl_lock();
+    if (!clip_sel || pipe2(p, O_CLOEXEC) < 0) { tt_wl_unlock(); return false; }
+    wl_data_offer_receive(clip_sel->offer, mime, p[1]);
+    tt_wl_unlock();
+    flush();
+    close(p[1]);
+    return read_answer(p[0], out, timeout_ms);
+}
+
+

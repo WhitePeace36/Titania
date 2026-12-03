@@ -1,0 +1,634 @@
+/* wayland_popup.cpp: popups (menus and tooltips), content-type-v1 (split from wayland.cpp) */
+#include "wayland_internal.h"
+
+/* ------------------------------------------------------------------ popups: menus and tooltips
+ *
+ * A popup window (class #32768 or tooltips_class32) owned by a shown window becomes an xdg_popup of
+ * its owner's surface, so it can extend beyond the owner. Its place is relative to the parent surface:
+ * the anchor is the window's top-left corner (as user32 computed it), the compositor may slide or flip
+ * it to keep it on screen and reports the result (popup_configure), which user32 takes over. Menus
+ * grab the pointer and keyboard (a click elsewhere dismisses them: popup_done); a nested menu must be
+ * the child of the topmost grabbing popup, so it is parented there. */
+static struct tt_wl_window *grab_stack[16];
+int tt_wl::ngrab;
+bool tt_wl::keyboard_grabbed_away;   /* the toplevel lost the keyboard to our own grabbing popup */
+static void grab_remove(struct tt_wl_window *ww)
+{
+    for (int i = 0; i < ngrab; i++) if (grab_stack[i] == ww) { memmove(&grab_stack[i], &grab_stack[i + 1], (size_t)(ngrab - i - 1) * sizeof *grab_stack); ngrab--; break; }
+}
+static void popup_configure(void *d, struct xdg_popup *p, int32_t x, int32_t y, int32_t w, int32_t h)
+{
+    struct tt_wl_window *ww = (tt_wl_window *)d;
+    tt_wl_lock();
+    /* a configure for an older placement than the last one asked for is stale; tooltips (no input)
+     * keep the place the application gave them: a quickly moved tooltip (tracking) could otherwise
+     * take an earlier configure's position */
+    if (ww->popup == p && ww->win && ww->parent && ww->parent->win && ww->repositioned_token == ww->reposition_token && ww->grab) {
+        if (w > 0 && h > 0) { ww->surf_w = w; ww->surf_h = h; }
+        RECT pr; tt_window_surface_rect(ww->parent->win, &pr);
+        tt_user_on_popup_configure(ww->win, pr.left + x, pr.top + y, w, h);
+    }
+    tt_wl_unlock();
+}
+static void popup_done(void *d, struct xdg_popup *p)
+{
+    struct tt_wl_window *ww = (tt_wl_window *)d;
+    tt_wl_lock();
+    if (ww->popup == p && ww->win) tt_user_on_popup_done(ww->win);
+    tt_wl_unlock();
+}
+static void popup_repositioned(void *d, struct xdg_popup *p, uint32_t token) { struct tt_wl_window *ww = (tt_wl_window *)d; tt_wl_lock(); if (ww->popup == p) ww->repositioned_token = token; tt_wl_unlock(); }
+static const struct xdg_popup_listener popup_listener = { popup_configure, popup_done, popup_repositioned };
+static void popup_xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
+{
+    struct tt_wl_window *ww = (tt_wl_window *)d;
+    tt_wl_lock();
+    if (!configure_current(ww, x)) { tt_wl_unlock(); return; }
+    xdg_surface_ack_configure(x, serial);
+    ww->configured = true;
+    attach_background(ww);
+    wl_surface_commit(ww->surface);
+    tt_wl_unlock();
+}
+static const struct xdg_surface_listener popup_surface_listener = { popup_xdg_configure };
+
+static struct xdg_positioner *popup_positioner(struct tt_wl_window *ww)
+{
+    RECT me, pr;
+    tt_window_surface_rect(ww->win, &me);
+    tt_window_surface_rect(ww->parent->win, &pr);
+    int pw = ww->parent->surf_w > 0 ? ww->parent->surf_w : 1, ph = ww->parent->surf_h > 0 ? ww->parent->surf_h : 1;
+    int x = me.left - pr.left, y = me.top - pr.top;
+    /* the anchor point must lie on the parent; past its edges the offset carries the rest */
+    int ax = x < 0 ? 0 : x >= pw ? pw - 1 : x, ay = y < 0 ? 0 : y >= ph ? ph - 1 : y;
+    struct xdg_positioner *pos = xdg_wm_base_create_positioner(wl.wm_base);
+    xdg_positioner_set_size(pos, ww->app_w > 0 ? ww->app_w : 1, ww->app_h > 0 ? ww->app_h : 1);
+    /* a drop-down right below its owner (a combo box's list, a menu bar's menu): anchored to the
+     * owner's rectangle, so a flip for lack of room puts it above the owner instead of over it */
+    if (ww->grab && ww->win->owner) {
+        typedef BOOL (WINAPI *gwr_t)(HWND, RECT *);
+        static gwr_t gwr = (gwr_t)tt_builtin_lookup("user32", "GetWindowRect");
+        RECT o;
+        if (gwr && gwr(ww->win->owner, &o)) {
+            int ox = o.left - pr.left, oy = o.top - pr.top, ow = o.right - o.left, oh = o.bottom - o.top;
+            if (abs(x - ox) <= 4 && abs(y - (oy + oh)) <= 4 && ow > 0 && oh > 0 && ox >= 0 && oy >= 0 && ox + ow <= pw && oy + oh <= ph) {
+                xdg_positioner_set_anchor_rect(pos, ox, oy, ow, oh);
+                xdg_positioner_set_anchor(pos, XDG_POSITIONER_ANCHOR_BOTTOM_LEFT);
+                xdg_positioner_set_gravity(pos, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+                xdg_positioner_set_constraint_adjustment(pos, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X | XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y | XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y);
+                return pos;
+            }
+        }
+    }
+    xdg_positioner_set_anchor_rect(pos, ax, ay, 1, 1);
+    xdg_positioner_set_anchor(pos, XDG_POSITIONER_ANCHOR_TOP_LEFT);
+    xdg_positioner_set_gravity(pos, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+    if (x != ax || y != ay) xdg_positioner_set_offset(pos, x - ax, y - ay);
+    xdg_positioner_set_constraint_adjustment(pos, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X | XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y |
+        (ww->grab ? XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_X | XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y : 0));
+    return pos;
+}
+struct tt_wl_window *tt_wl_create_popup(tt_window *w, struct tt_wl_window *parent, bool grab)
+{
+    struct tt_wl_window *ww = tt_wl_create_toplevel(w);
+    ww->is_popup = true;
+    ww->grab = grab;
+    ww->parent = parent;
+    ww->decorated = false;
+    return ww;
+}
+static void popup_map(struct tt_wl_window *ww)
+{
+    if (!ww->parent || !ww->parent->xdg) return;
+    if (ww->grab && ngrab && grab_stack[ngrab - 1] != ww) ww->parent = grab_stack[ngrab - 1];   /* nested menus */
+    if (!ww->surface) {
+        ww->surface = wl_compositor_create_surface(wl.compositor);
+        wl_surface_set_user_data(ww->surface, ww);
+        if (wl.viewporter) ww->viewport = wp_viewporter_get_viewport(wl.viewporter, ww->surface);
+    }
+    if (!ww->grab) {   /* tooltips take no input */
+        struct wl_region *none = wl_compositor_create_region(wl.compositor);
+        wl_surface_set_input_region(ww->surface, none);
+        wl_region_destroy(none);
+    }
+    ww->xdg = xdg_wm_base_get_xdg_surface(wl.wm_base, ww->surface);
+    xdg_surface_add_listener(ww->xdg, &popup_surface_listener, ww);
+    struct xdg_positioner *pos = popup_positioner(ww);
+    ww->repositioned_token = ww->reposition_token;   /* a new popup: its first configure is current */
+    ww->popup = xdg_surface_get_popup(ww->xdg, ww->parent->xdg, pos);
+    xdg_positioner_destroy(pos);
+    xdg_popup_add_listener(ww->popup, &popup_listener, ww);
+    if (ww->grab && wl.seat) {
+        xdg_popup_grab(ww->popup, wl.seat, wl.last_serial);
+        if (ngrab < 16) grab_stack[ngrab++] = ww;
+    }
+    ww->shown = true;
+    ww->configured = false;
+    wl_surface_commit(ww->surface);
+}
+static void popup_unmap(struct tt_wl_window *ww)
+{
+    ww->shown = false;
+    ww->configured = false;
+    grab_remove(ww);
+    if (ww->popup) { xdg_popup_destroy(ww->popup); ww->popup = NULL; }
+    if (ww->xdg) { xdg_surface_destroy(ww->xdg); ww->xdg = NULL; }
+    if (ww->surface) { wl_surface_attach(ww->surface, NULL, 0, 0); wl_surface_commit(ww->surface); }
+}
+void tt_wl_popup_update(struct tt_wl_window *ww)
+{
+    if (!ww || !ww->is_popup || !ww->win) return;
+    tt_wl_lock();
+    RECT sr; tt_window_surface_rect(ww->win, &sr);
+    int w = sr.right - sr.left, h = sr.bottom - sr.top;
+    ww->app_w = w > 0 ? w : 1; ww->app_h = h > 0 ? h : 1;
+    ww->surf_w = ww->app_w; ww->surf_h = ww->app_h;
+    if (ww->shown && ww->popup && ww->parent && ww->parent->win) {
+        if (xdg_popup_get_version(ww->popup) >= XDG_POPUP_REPOSITION_SINCE_VERSION) {
+            struct xdg_positioner *pos = popup_positioner(ww);
+            xdg_popup_reposition(ww->popup, pos, ++ww->reposition_token);
+            xdg_positioner_destroy(pos);
+        } else if (!ww->grab) { popup_unmap(ww); popup_map(ww); }   /* old compositors: map it again */
+    }
+    tt_wl_unlock();
+    flush();
+}
+
+/* A toplevel surface given up on hide (replace_surface), destroyed once the compositor has sent
+ * what it had for it: the leave events of the unmap come before the sync's done. Its fifo/timer and
+ * viewport/fractional-scale objects go with it; feedback still pending for it ends as discarded. */
+struct old_surface { struct wl_surface *s; struct wp_fifo_v1 *fifo; struct wp_commit_timer_v1 *timer; struct wp_viewport *vp; struct wp_fractional_scale_v1 *fs; };
+static void old_surface_done(void *d, struct wl_callback *cb, uint32_t t)
+{
+    (void)t;
+    old_surface *o = (old_surface *)d;
+    wl_callback_destroy(cb);
+    tt_wl_lock();
+    if (o->fifo) wp_fifo_v1_destroy(o->fifo);
+    if (o->timer) wp_commit_timer_v1_destroy(o->timer);
+    if (o->vp) wp_viewport_destroy(o->vp);
+    if (o->fs) wp_fractional_scale_v1_destroy(o->fs);
+    wl_surface_destroy(o->s);
+    tt_wl_unlock();
+    delete o;
+}
+static const struct wl_callback_listener old_surface_listener = { old_surface_done };
+/* Under the lock, on hide, the role objects already destroyed (that unmaps), when a paced commit
+ * may still wait in the compositor (fifo barrier, commit timestamp). The unmapping commit would
+ * queue behind it, and xdg_wm_base.get_xdg_surface on the same surface would meet its buffer: a
+ * protocol error on Weston ("xdg_surface must not have a buffer at creation"). Waiting for it is no
+ * answer: a minimised window's frames wait for a refresh that may never take them (100 ms per hide
+ * on KWin), and letting go of the lock meanwhile let a concurrent show slip in. So the window gets
+ * a fresh wl_surface with its own objects and role objects, ready for the next show (also once a
+ * wait_barrier went out on the surface at all: Weston 15 may keep it for every later commit, see
+ * pace_wait_sent; a hide then met its own unmapping commit queued, under load); the queued
+ * commits go with the old surface. Mapped state that hangs off the surface moves along: the
+ * content subsurface, a pointer lock or confinement, an idle inhibitor, the content type. The window loses pointer
+ * and keyboard focus here, not by the compositor's leave events (they may come after the old
+ * surface is gone, naming no surface); the old surface names no window from now on, so late
+ * events for it change nothing. Returns what focus was lost: 1 pointer, 2 keyboard (the caller
+ * tells user32 once it has let go of the lock). */
+static void content_type_swapchain(struct tt_wl_window *ww);
+static int replace_surface(struct tt_wl_window *ww)
+{
+    struct wl_surface *old = ww->surface;
+    embeds_detach(old);   /* embedded children of other processes: their subsurfaces go with it (placed anew on the new one) */
+    int lost = (wl.pointer_focus == ww ? 1 : 0) | (wl.keyboard_focus == ww ? 2 : 0);
+    if (lost & 1) { wl.pointer_focus = NULL; wl.buttons_down = 0; }
+    if (lost & 2) { wl.keyboard_focus = NULL; stop_repeat(); }
+    wl_surface_set_user_data(old, NULL);
+    old_surface *o = new old_surface{ old, ww->fifo, ww->timer, ww->viewport, ww->fscale };
+    ww->surface = NULL; ww->fifo = NULL; ww->timer = NULL; ww->viewport = NULL; ww->fscale = NULL;
+    ww->out_mask = 0; ww->out_last = NULL;     /* the new surface reports its own outputs */
+    ww->fb_main = NULL;                        /* that request ends with the old surface (fb_finish lets it go) */
+    ww->opaque_state = -1; ww->opaque_decls = 0;   /* the new surface has no opaque region yet */
+    /* the alpha multiplier belongs to the old surface: a request on it once that is destroyed is the
+     * protocol error no_surface (the connection ends), and the new surface has no multiplier yet; the next
+     * commit makes one (apply_alpha_modifier). Bug (review 99 H1): kept, a hidden and shown layered window
+     * came back opaque and its next alpha change ended the program's Wayland connection. */
+    if (ww->amod) wp_alpha_modifier_surface_v1_destroy(ww->amod);
+    ww->amod = NULL; ww->amod_for = NULL; ww->amod_sent = UINT32_MAX;
+    ww->pace_waiting = 0; ww->pace_gen++;      /* nothing of the new surface is queued */
+    ww->pace_wait_sent = false;
+    tt_pace_restart(&ww->pace);
+    ww->pace_replaced++;
+    /* the content surface stays the same wl_surface (only its subsurface role object is made anew
+     * below), so what hangs off it stays valid: the linux-drm-syncobj-v1 object and dmabuf feedback
+     * for other processes' frames, tearing control, a WSI's own objects */
+    if (ww->vk_sub) { wl_subsurface_destroy(ww->vk_sub); ww->vk_sub = NULL; }
+    create_surfaces(ww);
+    if (ww->surface && ww->vk_surface) {
+        ww->vk_sub = wl_subcompositor_get_subsurface(wl.subcompositor, ww->vk_surface, ww->surface);
+        wl_subsurface_set_position(ww->vk_sub, ww->vk_x, ww->vk_y);
+        wl_subsurface_set_desync(ww->vk_sub);
+    }
+    if (wl.idle_inhibitor && wl.inhibit_surface == old) {
+        zwp_idle_inhibitor_v1_destroy(wl.idle_inhibitor);
+        wl.inhibit_surface = ww->surface;
+        wl.idle_inhibitor = ww->surface ? zwp_idle_inhibit_manager_v1_create_inhibitor(wl.idle_mgr, ww->surface) : NULL;
+    }
+    if (wl.confined && wl.confined_surface == old) {
+        zwp_confined_pointer_v1_destroy(wl.confined);
+        wl.confined_surface = ww->surface;
+        wl.confined = ww->surface ? zwp_pointer_constraints_v1_confine_pointer(wl.constraints, ww->surface, wl.pointer, NULL, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT) : NULL;
+    }
+    if (wl.locked && wl.locked_surface == old) { zwp_locked_pointer_v1_destroy(wl.locked); wl.locked = NULL; wl.locked_surface = NULL; }
+    update_lock();   /* follows the focus (and the lock's surface) */
+    if (ww->ctype) { wp_content_type_v1_destroy(ww->ctype); ww->ctype = NULL; content_type_swapchain(ww); }   /* the content type moves too */
+    wl_callback_add_listener(wl_display_sync(wl.display), &old_surface_listener, o);
+    return lost;
+}
+
+void tt_wl_show(struct tt_wl_window *ww, bool show)
+{
+    if (!ww || !wl.ok) return;
+    TT_TRACE("wayland: %s window %p (%s)\n", show ? "show" : "hide", ww->win ? ww->win->hwnd : NULL, ww->is_popup ? "popup" : "toplevel");
+    if (ww->is_popup) {
+        tt_wl_lock();
+        if (show && !ww->shown) popup_map(ww);
+        else if (!show && ww->shown) popup_unmap(ww);
+        tt_wl_unlock();
+        flush();
+        return;
+    }
+    int lost = 0;
+    tt_wl_lock();
+    if (show && !ww->shown) {
+        create_surfaces(ww);
+        ww->shown = true;
+        ww->configured = false;
+        wl_surface_commit(ww->surface);    /* initial commit without buffer -> configure */
+    } else if (!show && ww->shown) {
+        ww->shown = false;
+        ww->configured = false;   /* the new role objects get their own first configure */
+        /* a paced frame may still wait in the compositor: the unmapping commit would queue behind it
+         * and the new xdg_surface would meet its buffer (replace_surface) */
+        update_inhibit(ww);
+        bool queued = ww->surface && (ww->pace_waiting > 0 || ww->pace_wait_sent || ww->test_replace);
+        ww->test_replace = false;
+        ww->pace_hide_waiting = ww->pace_waiting;
+        ww->pace_hide_wait_sent = ww->pace_wait_sent;
+        if (ww->surface && !queued) { wl_surface_attach(ww->surface, NULL, 0, 0); wl_surface_commit(ww->surface); }
+        /* xdg requires re-creating the role objects to map again (destroying the toplevel unmaps) */
+        drop_dialog(ww);
+        if (ww->deco) { zxdg_toplevel_decoration_v1_destroy(ww->deco); ww->deco = NULL; }
+        if (ww->top) { xdg_toplevel_destroy(ww->top); ww->top = NULL; }
+        owner_gone(ww);
+        if (ww->xdg) { xdg_surface_destroy(ww->xdg); ww->xdg = NULL; }
+        if (queued) lost = replace_surface(ww);
+        else if (ww->surface) create_roles(ww);
+    }
+    tt_window *w = ww->win;
+    tt_wl_unlock();
+    flush();
+    /* what the leave events of a replaced surface would have said (replace_surface) */
+    if (w && (lost & 1)) { tt_user_on_pointer_enter(w, false); tt_user_on_pointer_buttons_lost(); }
+    if (w && (lost & 2)) tt_user_on_focus(w, false);
+}
+
+void tt_wl_destroy(struct tt_wl_window *ww)
+{
+    if (!ww) return;
+    tt_wl_lock();
+    if (wl.pointer_focus == ww) wl.pointer_focus = NULL;
+    if (wl.keyboard_focus == ww) wl.keyboard_focus = NULL;
+    if (ww->attn) { ww->attn->ww = NULL; ww->attn = NULL; }   /* its token comes for nobody */
+    warp_forget(ww);
+    /* a compositor move/resize of this window ends with it: later pointer events must not take the dead
+     * window for the grab's owner, and user32 learns that the drag is over (its hand drag state) */
+    tt_window *grab_win = wl.grab_ww == ww ? ww->win : NULL;
+    if (wl.grab_ww == ww) wl.grab_ww = NULL;
+    /* a confinement, idle inhibitor or pointer lock made for its surfaces ends with them: kept, it
+     * blocked the next one (each is made only while none exists), and its surface pointer could
+     * match a later surface at the same address (replace_surface would move it there) */
+    if (ww->surface || ww->vk_surface) {
+        auto mine = [ww](struct wl_surface *s) { return s && (s == ww->surface || s == ww->vk_surface); };
+        if (wl.confined && mine(wl.confined_surface)) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; }
+        if (wl.idle_inhibitor && mine(wl.inhibit_surface)) { zwp_idle_inhibitor_v1_destroy(wl.idle_inhibitor); wl.idle_inhibitor = NULL; }
+        if (wl.locked && mine(wl.locked_surface)) { zwp_locked_pointer_v1_destroy(wl.locked); wl.locked = NULL; }
+        if (mine(wl.confined_surface)) wl.confined_surface = NULL;
+        if (mine(wl.inhibit_surface)) wl.inhibit_surface = NULL;
+        if (mine(wl.locked_surface)) wl.locked_surface = NULL;
+    }
+    ww->win = NULL;
+    if (ww->surface) embeds_detach(ww->surface);
+    for (int i = 0; i < 3; i++) { gdi_buf_free(&ww->gdi[i]); ww->gdi[i].owner = NULL; }
+    free(ww->pend); ww->pend = NULL;
+    if (ww->tearing) wp_tearing_control_v1_destroy(ww->tearing);
+    if (ww->ctype) { wp_content_type_v1_destroy(ww->ctype); ww->ctype = NULL; }
+    if (ww->ksi) { zwp_keyboard_shortcuts_inhibitor_v1_destroy(ww->ksi); ww->ksi = NULL; }
+    if (ww->syncobj) wp_linux_drm_syncobj_surface_v1_destroy(ww->syncobj);
+    ww->syncobj = NULL;
+    dmabuf_fb_end(ww->content_fb);
+    if (ww->vk_viewport) wp_viewport_destroy(ww->vk_viewport);
+    if (ww->vk_sub) wl_subsurface_destroy(ww->vk_sub);
+    /* vk_surface belongs to the Vulkan swapchain's lifetime; destroyed with the window */
+    if (ww->vk_surface) wl_surface_destroy(ww->vk_surface);
+    if (ww->deco) zxdg_toplevel_decoration_v1_destroy(ww->deco);
+    grab_remove(ww);
+    if (ww->popup) xdg_popup_destroy(ww->popup);
+    drop_dialog(ww);
+    if (ww->top) { xdg_toplevel_destroy(ww->top); ww->top = NULL; }
+    owner_gone(ww);
+    ww->parent_sent = NULL; ww->owner_ww = NULL;
+    dlg.owned.erase(std::remove(dlg.owned.begin(), dlg.owned.end(), ww), dlg.owned.end());
+    icon_release(ww->icon, ww->icon_bufs); ww->icon = NULL; ww->icon_bufs = NULL; ww->icon_on_top = false;
+    if (ww->icon_images) { delete ww->icon_images; ww->icon_images = NULL; icon_sets--; }   /* the struct is kept, its pixels not */
+    if (ww->xdg) xdg_surface_destroy(ww->xdg);
+    if (ww->fscale) wp_fractional_scale_v1_destroy(ww->fscale);
+    if (ww->viewport) wp_viewport_destroy(ww->viewport);
+    if (ww->amod) wp_alpha_modifier_surface_v1_destroy(ww->amod);
+    ww->amod = NULL; ww->amod_for = NULL; ww->amod_sent = UINT32_MAX; ww->input_rects = -1;
+    if (ww->c_clip_on) pixman_region32_fini(&ww->c_clip);
+    if (ww->in_on) pixman_region32_fini(&ww->in_rgn);
+    ww->c_clip_on = ww->in_on = false;
+    pace_detach(ww);
+    free(ww->pace_log); ww->pace_log = NULL; ww->pace_nlog = 0;
+    if (ww->surface) wl_surface_destroy(ww->surface);
+    if (ww->bg) wl_buffer_destroy(ww->bg);
+    /* in-flight events (configure_current) see a dead window: nothing left to use */
+    ww->tearing = NULL; ww->vk_viewport = NULL; ww->vk_sub = NULL; ww->vk_surface = NULL; ww->deco = NULL; ww->popup = NULL; ww->top = NULL;
+    ww->xdg = NULL; ww->fscale = NULL; ww->viewport = NULL; ww->surface = NULL; ww->bg = NULL; ww->shown = false;
+    tt_wl_unlock();
+    if (grab_win) tt_user_on_grab_end(grab_win);
+    flush();
+    /* listeners may still reference ww for in-flight events; leak the small struct */
+}
+
+void tt_wl_set_title(struct tt_wl_window *ww, const char *title)
+{
+    if (!ww || !ww->top) return;
+    xdg_toplevel_set_title(ww->top, title);
+    flush();
+}
+
+void tt_wl_set_app_size(struct tt_wl_window *ww, int w, int h, bool resizable)
+{
+    if (!ww) return;
+    tt_wl_lock();
+    if (w <= 0) w = 1;
+    if (h <= 0) h = 1;
+    ww->app_w = w; ww->app_h = h;
+    ww->resizable = resizable;
+    if (!ww->fullscreen && !ww->maximized) { ww->surf_w = w; ww->surf_h = h; }
+    if (ww->top && !resizable) { xdg_toplevel_set_min_size(ww->top, w, h); xdg_toplevel_set_max_size(ww->top, w, h); }
+    if (ww->configured && ww->shown && ww->surface) {
+        update_vk_viewport(ww);
+        attach_background(ww);
+        wl_surface_commit(ww->surface);
+    }
+    tt_wl_unlock();
+    flush();
+}
+
+void tt_wl_get_client_size(struct tt_wl_window *ww, int *w, int *h) { *w = ww->app_w; *h = ww->app_h; }
+void tt_wl_set_content_offset(struct tt_wl_window *ww, int x, int y)
+{
+    if (!ww || (ww->content_x == x && ww->content_y == y)) return;
+    tt_wl_lock();
+    ww->content_x = x; ww->content_y = y;
+    if (ww->configured && ww->shown && ww->surface && ww->vk_sub) { update_vk_viewport(ww); wl_surface_commit(ww->surface); }
+    tt_wl_unlock();
+    flush();
+}
+
+/* The compositor's answer to a set_(un)fullscreen request: a wl_display.sync sent after it is answered after the
+ * compositor handled the request, so a configure that arrives after its done (or 500 ms after the request, a
+ * compositor that never answers) is no longer one that predates the request, whatever its state: a compositor
+ * may refuse the request (a KWin window rule) and user32 must not wait for a state that never comes (review 138
+ * F2). Requests are numbered (fs_seq, under the Wayland lock); fs_done is the latest one answered (syncs are
+ * answered in order). */
+static uint32_t fs_seq, fs_done;
+static bool fs_refuse_test;   /* test hook: the compositor ignores set_(un)fullscreen */
+static void fs_sync_done(void *d, struct wl_callback *cb, uint32_t t)
+{
+    (void)t;
+    wl_callback_destroy(cb);
+    __atomic_store_n(&fs_done, (uint32_t)(uintptr_t)d, __ATOMIC_RELEASE);
+}
+static const struct wl_callback_listener fs_sync_listener = { fs_sync_done };
+/* under the lock: the request a configure arriving now answers (the low 28 bits, never 0), 0 none or not yet */
+uint32_t tt_wl::fs_settled(struct tt_wl_window *ww)
+{
+    if (!ww->fs_req) return 0;
+    bool done = (int32_t)(__atomic_load_n(&fs_done, __ATOMIC_ACQUIRE) - ww->fs_req) >= 0 || mono_ns() - ww->fs_req_ns > 500000000;
+    return done ? ww->fs_req & 0x0FFFFFFF : 0;
+}
+uint32_t tt_wl_set_fullscreen(struct tt_wl_window *ww, bool fs, int monitor)
+{
+    if (!ww) return 0;
+    tt_wl_lock();
+    ww->fullscreen = fs;
+    if (ww->top && !fs_refuse_test) {
+        if (fs) xdg_toplevel_set_fullscreen(ww->top, (struct wl_output *)tt_wl_monitor(monitor)->output);
+        else xdg_toplevel_unset_fullscreen(ww->top);
+    }
+    do fs_seq++; while (!(fs_seq & 0x0FFFFFFF));
+    ww->fs_req = fs_seq; ww->fs_req_ns = mono_ns();
+    if (wl.ok) wl_callback_add_listener(wl_display_sync(wl.display), &fs_sync_listener, (void *)(uintptr_t)fs_seq);
+    uint32_t r = fs_seq & 0x0FFFFFFF;
+    update_inhibit(ww);
+    tt_wl_unlock();
+    flush();
+    return r;
+}
+void tt_wl_test_refuse_fullscreen(bool on) { tt_wl_lock(); fs_refuse_test = on; tt_wl_unlock(); }
+/* test hook: a configure from the compositor (flags as tt_user_on_configure's: 1 fullscreen, 2 maximized, 4 sized),
+ * sent only once the window's last fullscreen request is answered (false: not yet) */
+bool tt_wl_test_configure(struct tt_wl_window *ww, int w, int h, int flags)
+{
+    if (!ww) return false;
+    tt_wl_lock();
+    uint32_t settled = fs_settled(ww);
+    tt_window *win = ww->win;
+    tt_wl_unlock();
+    if (!settled || !win) return false;
+    tt_user_on_configure(win, w, h, flags & 1, flags & 2, true, flags & 4, settled);
+    return true;
+}
+void tt_wl_set_maximized(struct tt_wl_window *ww, bool m)
+{
+    if (!ww) return;
+    tt_wl_lock();
+    ww->maximized = m;   /* until the compositor's configure says otherwise; a later mapping asks again */
+    if (ww->top) { if (m) xdg_toplevel_set_maximized(ww->top); else xdg_toplevel_unset_maximized(ww->top); }
+    tt_wl_unlock();
+    flush();
+}
+/* SC_MOVE / SC_SIZE (WM_NCLBUTTONDOWN on a caption or border, or an application dragging its
+ * borderless window): the compositor moves or resizes the toplevel, started with the serial of the
+ * button press that is still held. edges: 0 move, else an xdg_toplevel resize edge. false: no button
+ * is held (keyboard SC_MOVE, a click already over), nothing happens. */
+bool tt_wl_begin_grab(struct tt_wl_window *ww, int edges)
+{
+    if (!ww || !ww->top || !wl.ok) return false;
+    tt_wl_lock();
+    bool test = wl.test_serial == wl.button_serial && wl.test_serial;   /* an injected press (test hooks) */
+    bool ok = wl.buttons_down > 0 && wl.button_serial && (wl.seat || test);
+    if (ok) {
+        wl.grab_ww = ww; wl.grab_left = false; wl.grab_edges = edges; wl.grab_resizing = false;
+        wl.test_edges = edges; wl.test_grabs++;
+        if (wl.seat && !test) {
+            if (edges) xdg_toplevel_resize(ww->top, wl.seat, wl.button_serial, (uint32_t)edges);
+            else xdg_toplevel_move(ww->top, wl.seat, wl.button_serial);
+        }
+    }
+    tt_wl_unlock();
+    if (ok) flush();
+    return ok;
+}
+bool tt_wl_grab_active(struct tt_wl_window *ww) { return ww && wl.grab_ww == ww; }
+/* test hooks: a pointer button as the compositor would send it (serial given), and the last grab */
+void tt_wl_test_button(struct tt_wl_window *ww, uint32_t button, bool down, uint32_t serial)
+{
+    if (!ww) return;
+    tt_wl_lock();
+    wl.test_serial = serial;
+    if (down && !wl.pointer_focus) wl.pointer_focus = ww;
+    tt_wl_unlock();
+    ptr_button(NULL, NULL, serial, 0, button, down ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
+}
+/* test hooks: the compositor's move ends as it does on KWin: the pointer left when it started, comes
+ * back now, and the release went to the compositor */
+/* test hooks: a configure with (true) or without (false) the resizing state */
+void tt_wl_test_resizing(struct tt_wl_window *ww, bool resizing) { if (ww) grab_resize_state(ww, resizing); }
+void tt_wl_test_reenter(struct tt_wl_window *ww)
+{
+    (void)ww;
+    tt_wl_lock();
+    wl.buttons_down = 0;
+    if (wl.grab_ww) wl.grab_left = true;
+    tt_wl_unlock();
+    if (wl.grab_ww) grab_end();
+}
+int tt_wl_test_grab(uint32_t *serial, int *edges) { *serial = wl.button_serial; *edges = wl.test_edges; return wl.test_grabs; }
+void tt_wl_set_minimized(struct tt_wl_window *ww) { if (ww && ww->top) { xdg_toplevel_set_minimized(ww->top); flush(); } }
+void tt_wl_set_decorated(struct tt_wl_window *ww, bool deco)
+{
+    if (!ww) return;
+    ww->decorated = deco;
+    if (ww->deco) { zxdg_toplevel_decoration_v1_set_mode(ww->deco, deco ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE); flush(); }
+}
+void tt_wl_activate(struct tt_wl_window *ww) { (void)ww; /* needs an activation token from a user action; see docs */ }
+
+/* the content subsurface (Vulkan swapchains, frames from other processes); under the lock */
+void tt_wl::ensure_vk_surface(struct tt_wl_window *ww)
+{
+    create_surfaces(ww);
+    if (!ww->vk_surface) {
+        ww->vk_surface = wl_compositor_create_surface(wl.compositor);
+        wl_surface_set_user_data(ww->vk_surface, ww);
+        ww->vk_sub = wl_subcompositor_get_subsurface(wl.subcompositor, ww->vk_surface, ww->surface);
+        wl_subsurface_set_position(ww->vk_sub, 0, 0);
+        wl_subsurface_set_desync(ww->vk_sub);
+        if (wl.viewporter) ww->vk_viewport = wp_viewporter_get_viewport(wl.viewporter, ww->vk_surface);
+        update_vk_viewport(ww);
+        if (ww->configured && ww->shown) wl_surface_commit(ww->surface);
+        pres_request(ww, true);
+    }
+}
+/* TITANIA_ALLOW_TEARING: async presentation for what Titania presents itself on the content surface
+ * (OpenGL through EGL, frames from other processes). A Vulkan WSI owns the hint on its surface (Mesa
+ * creates a wp_tearing_control for IMMEDIATE) and a second one is a protocol error that killed the
+ * connection, so a Vulkan surface drops ours. Under the lock. */
+void tt_wl::own_tearing(struct tt_wl_window *ww, bool mine)
+{
+    if (mine && !ww->tearing && wl.allow_tearing) {
+        ww->tearing = wp_tearing_control_manager_v1_get_tearing_control(wl.tearing_mgr, ww->vk_surface);
+        wp_tearing_control_v1_set_presentation_hint(ww->tearing, WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC);
+    } else if (!mine && ww->tearing) {
+        wp_tearing_control_v1_destroy(ww->tearing);   /* the hint reverts to vsync until the WSI sets its own */
+        ww->tearing = NULL;
+    }
+}
+/* ------------------------------------------------------------------ content-type-v1
+ *
+ * A window that presents through a swapchain (a Vulkan surface: DXVK, VKD3D-Proton, native Vulkan;
+ * or an OpenGL window surface) is a game to the compositor: KWin's adaptive-sync policy and HDMI ALLM
+ * key off the "game" content type. GDI-only windows keep the default (no object). The type goes on
+ * the toplevel's own surface (the window the compositor knows), never on the content subsurface,
+ * which Mesa's WSI owns. TITANIA_CONTENT_TYPE=none|game|video|photo replaces "game" (none: no hint). */
+struct tt_wl_ct_t tt_wl::ct;
+static int content_type_wanted(void)
+{
+    if (!ct.parsed) {
+        const char *e = getenv("TITANIA_CONTENT_TYPE");
+        ct.type = WP_CONTENT_TYPE_V1_TYPE_GAME;
+        if (e && !strcmp(e, "none")) ct.type = WP_CONTENT_TYPE_V1_TYPE_NONE;
+        else if (e && !strcmp(e, "video")) ct.type = WP_CONTENT_TYPE_V1_TYPE_VIDEO;
+        else if (e && !strcmp(e, "photo")) ct.type = WP_CONTENT_TYPE_V1_TYPE_PHOTO;
+        else if (e && *e && strcmp(e, "game")) tt_log("TITANIA_CONTENT_TYPE=%s: not none, game, video or photo; using game\n", e);
+        ct.parsed = true;
+    }
+    return ct.type;
+}
+/* under the lock: ww got a swapchain */
+static void content_type_swapchain(struct tt_wl_window *ww)
+{
+    int t = content_type_wanted();
+    if (!ct.mgr || !ww->surface || ww->ctype || t == WP_CONTENT_TYPE_V1_TYPE_NONE) return;
+    ww->ctype = wp_content_type_manager_v1_get_surface_content_type(ct.mgr, ww->surface);
+    wp_content_type_v1_set_content_type(ww->ctype, (uint32_t)t);
+    ww->ctype_value = t;
+    if (ww->configured && ww->shown) wl_surface_commit(ww->surface);   /* double-buffered */
+}
+/* test hooks: the content type sent for ww (0 none/no object) */
+int tt_wl_test_content_type(struct tt_wl_window *ww) { return ww && ww->ctype ? ww->ctype_value : 0; }
+
+static void *content_surface(struct tt_wl_window *ww, void **display, bool wsi)
+{
+    if (!ww || !wl.ok) return NULL;
+    tt_wl_lock();
+    ensure_vk_surface(ww);
+    own_tearing(ww, !wsi);
+    content_type_swapchain(ww);
+    /* a presenter of our own on the content surface: the surface's one syncobj object is its to
+     * create (Mesa's WSI does), and a commit of its buffer without points while ours exists would be
+     * a protocol error. GL surfaces are never given back, so they count for good. */
+    ww->local_presenters++;   /* the channels of other processes on the window see it (xwindow.cpp) */
+    if (ww->syncobj) { wp_linux_drm_syncobj_surface_v1_destroy(ww->syncobj); ww->syncobj = NULL; }
+    *display = wl.display;
+    struct wl_surface *s = ww->vk_surface;
+    tt_wl_unlock();
+    flush();
+    return s;
+}
+void *tt_wl_vulkan_surface(struct tt_wl_window *ww, void **display) { return content_surface(ww, display, true); }
+void *tt_wl_content_surface(struct tt_wl_window *ww, void **display) { return content_surface(ww, display, false); }
+/* the Vulkan surface made with tt_wl_vulkan_surface is destroyed */
+void tt_wl_vulkan_surface_gone(struct tt_wl_window *ww)
+{
+    if (!ww) return;
+    tt_wl_lock();
+    if (ww->local_presenters > 0) ww->local_presenters--;
+    tt_wl_unlock();
+}
+
+/* OpenGL frame pacing: a frame callback on the content subsurface, requested before the commit
+ * eglSwapBuffers makes. *flag becomes 1 (futex-woken) when the compositor wants the next frame.
+ * `flag` must stay valid until then (opengl.cpp never frees its surface records). */
+static void content_frame_done(void *data, struct wl_callback *cb, uint32_t t)
+{
+    (void)t;
+    uint32_t *f = (uint32_t *)data;
+    __atomic_store_n(f, 1, __ATOMIC_RELEASE);
+    syscall(SYS_futex, f, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+    wl_callback_destroy(cb);
+}
+static const struct wl_callback_listener content_frame_listener = { content_frame_done };
+bool tt_wl_content_frame(struct tt_wl_window *ww, uint32_t *flag)
+{
+    if (!ww || !wl.ok) return false;
+    tt_wl_lock();
+    bool ok = ww->vk_surface != NULL;
+    if (ok) {
+        __atomic_store_n(flag, 0, __ATOMIC_RELEASE);
+        struct wl_callback *cb = wl_surface_frame(ww->vk_surface);
+        wl_callback_add_listener(cb, &content_frame_listener, flag);
+    }
+    tt_wl_unlock();
+    return ok;
+}
+
+bool tt_wl_has_tearing_control(void) { return wl.tearing_mgr != NULL; }
+

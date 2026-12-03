@@ -1,0 +1,531 @@
+/* wayland_foreign.cpp: dmabufs from other processes, child windows of other processes (split from wayland.cpp) */
+#include "wayland_internal.h"
+
+/* ------------------------------------------------------------------ dmabufs from other processes */
+
+static std::vector<std::pair<uint32_t, uint64_t>> dmabuf_mods;   /* (DRM format, modifier) the compositor takes: v3 modifier events */
+static void dmabuf_format(void *d, struct zwp_linux_dmabuf_v1 *z, uint32_t f) { (void)d; (void)z; (void)f; }   /* v3 sends modifier events */
+static void dmabuf_modifier(void *d, struct zwp_linux_dmabuf_v1 *z, uint32_t f, uint32_t hi, uint32_t lo)
+{
+    (void)d; (void)z;
+    tt_wl_lock(); dmabuf_mods.push_back({ f, ((uint64_t)hi << 32) | lo }); tt_wl_unlock();
+}
+const struct zwp_linux_dmabuf_v1_listener tt_wl::dmabuf_listener = { dmabuf_format, dmabuf_modifier };
+
+/* linux-dmabuf v4: feedback objects (the default one, and one per content surface that gets
+ * frames of another process). A feedback is a format table (an fd to map: 16-byte entries of
+ * format, padding, modifier) and tranches of indices into it, best first, each with flags; `done`
+ * makes the tranches received since the last one current. State under the lock; the structs are
+ * never freed (an event may be on its way to the listener). */
+dmabuf_fb tt_wl::dmabuf_default;
+static void dfb_done(void *d, struct zwp_linux_dmabuf_feedback_v1 *o)
+{
+    (void)o; dmabuf_fb *f = (dmabuf_fb *)d;
+    tt_wl_lock();
+    f->current.swap(f->pending); f->pending.clear(); f->tranche.clear(); f->tranche_flags = 0;
+    f->done = true;
+    tt_wl_unlock();
+}
+static void dfb_table(void *d, struct zwp_linux_dmabuf_feedback_v1 *o, int32_t fd, uint32_t size)
+{
+    (void)o; dmabuf_fb *f = (dmabuf_fb *)d;
+    void *m = size ? mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    close(fd);
+    tt_wl_lock();
+    if (f->table) munmap(f->table, f->table_size);
+    f->table = m == MAP_FAILED ? NULL : m; f->table_size = f->table ? size : 0;
+    tt_wl_unlock();
+}
+static void dfb_device(void *d, struct zwp_linux_dmabuf_feedback_v1 *o, struct wl_array *dev) { (void)d; (void)o; (void)dev; }
+static void dfb_tranche_done(void *d, struct zwp_linux_dmabuf_feedback_v1 *o)
+{
+    (void)o; dmabuf_fb *f = (dmabuf_fb *)d;
+    tt_wl_lock();
+    for (tt_dmabuf_fmt e : f->tranche) {   /* a pair keeps the place (and flags) of the first, best tranche that has it */
+        bool have = false;
+        for (const tt_dmabuf_fmt &p : f->pending) if (p.format == e.format && p.modifier == e.modifier) { have = true; break; }
+        e.flags = (f->tranche_flags & ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT) ? XPF_SCANOUT : 0;
+        if (!have) f->pending.push_back(e);
+    }
+    f->tranche.clear(); f->tranche_flags = 0;
+    tt_wl_unlock();
+}
+static void dfb_tranche_formats(void *d, struct zwp_linux_dmabuf_feedback_v1 *o, struct wl_array *idx)
+{
+    (void)o; dmabuf_fb *f = (dmabuf_fb *)d;
+    tt_wl_lock();
+    for (size_t i = 0; i + 2 <= idx->size; i += 2) {
+        uint16_t k; memcpy(&k, (const char *)idx->data + i, 2);
+        if (((size_t)k + 1) * 16 > f->table_size) continue;   /* beyond the table (or no table): not a format */
+        tt_dmabuf_fmt e = {};
+        memcpy(&e.format, (const char *)f->table + (size_t)k * 16, 4);
+        memcpy(&e.modifier, (const char *)f->table + (size_t)k * 16 + 8, 8);
+        f->tranche.push_back(e);
+    }
+    tt_wl_unlock();
+}
+static void dfb_tranche_flags(void *d, struct zwp_linux_dmabuf_feedback_v1 *o, uint32_t flags)
+{
+    (void)o; dmabuf_fb *f = (dmabuf_fb *)d;
+    tt_wl_lock(); f->tranche_flags = flags; tt_wl_unlock();
+}
+const struct zwp_linux_dmabuf_feedback_v1_listener tt_wl::dfb_listener = { dfb_done, dfb_table, dfb_device, dfb_tranche_done, dfb_device, dfb_tranche_formats, dfb_tranche_flags };
+/* the feedback's surface goes; under the lock */
+void tt_wl::dmabuf_fb_end(struct dmabuf_fb *f)
+{
+    if (!f) return;
+    if (f->obj) zwp_linux_dmabuf_feedback_v1_destroy(f->obj);
+    f->obj = NULL;
+    if (f->table) munmap(f->table, f->table_size);
+    f->table = NULL; f->table_size = 0;
+    f->tranche.clear(); f->pending.clear(); f->current.clear(); f->done = false;
+}
+uint64_t tt_wl_dmabuf_window_formats(tt_window *w, std::vector<tt_dmabuf_fmt> *out, bool wait)
+{
+    out->clear();
+    if (!tt_wl_available() || !wl.dmabuf) return 0;
+    tt_wl_lock();
+    struct tt_wl_window *ww = (w && !w->destroyed && w->wl && w->wl->surface) ? w->wl : NULL;
+    dmabuf_fb *sf = NULL;
+    if (ww && wl.dmabuf_version >= 4) {
+        if (!ww->content_fb && wait) {
+            ensure_vk_surface(ww);
+            ww->content_fb = new dmabuf_fb{};
+            ww->content_fb->obj = zwp_linux_dmabuf_v1_get_surface_feedback(wl.dmabuf, ww->vk_surface);
+            zwp_linux_dmabuf_feedback_v1_add_listener(ww->content_fb->obj, &dfb_listener, ww->content_fb);
+            flush();
+        }
+        sf = ww->content_fb;
+        /* the first feedback comes with the compositor's next events: a moment, not on the event thread */
+        for (int i = 0; wait && sf && sf->obj && !sf->done && i < 100; i++) { tt_wl_unlock(); usleep(5000); tt_wl_lock(); }
+        if (sf && (ww->win != w || !sf->done)) sf = NULL;   /* the window went meanwhile, or no answer: the default list */
+    }
+    if (sf) *out = sf->current;
+    else if (wl.dmabuf_version >= 4) *out = dmabuf_default.current;
+    else for (auto &p : dmabuf_mods) out->push_back({ p.first, 0, p.second });
+    /* scan-out only means something while the window covers its output */
+    bool fs = sf && ww->fullscreen;
+    uint64_t key = 0xcbf29ce484222325ull;
+    if (wl.test_scanout & 4) std::reverse(out->begin(), out->end());
+    for (tt_dmabuf_fmt &e : *out) {
+        if (fs && (wl.test_scanout & 3) == 1) e.flags = XPF_SCANOUT;
+        if (fs && (wl.test_scanout & 3) == 2) e.flags = e.modifier != wl.test_scanout_mod ? XPF_SCANOUT : 0;
+        if (!fs) e.flags = 0;
+        key = (key ^ e.format) * 0x100000001b3ull; key = (key ^ e.flags) * 0x100000001b3ull; key = (key ^ e.modifier) * 0x100000001b3ull;
+    }
+    tt_wl_unlock();
+    return key ? key : 1;
+}
+void tt_wl_test_dmabuf_scanout(int mode, uint64_t modifier) { tt_wl_lock(); wl.test_scanout = mode; wl.test_scanout_mod = modifier; tt_wl_unlock(); }
+int tt_wl_test_dmabuf_feedback(const void *table, uint32_t size, const void *scan, uint32_t nscan, const void *rest, uint32_t nrest, tt_dmabuf_fmt *out, int max)
+{
+    static dmabuf_fb f;   /* one test at a time */
+    int fd = memfd_create("titania-dmabuf-test", MFD_CLOEXEC);
+    if (fd < 0) return -1;
+    if (size && write(fd, table, size) != (ssize_t)size) { close(fd); return -1; }
+    dfb_table(&f, NULL, fd, size);
+    struct wl_array a = { nscan, nscan, (void *)scan }, b = { nrest, nrest, (void *)rest };
+    dfb_tranche_formats(&f, NULL, &a); dfb_tranche_flags(&f, NULL, ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT); dfb_tranche_done(&f, NULL);
+    dfb_tranche_formats(&f, NULL, &b); dfb_tranche_done(&f, NULL);
+    dfb_done(&f, NULL);
+    tt_wl_lock();
+    int n = 0;
+    for (const tt_dmabuf_fmt &e : f.current) if (n < max) out[n++] = e;
+    dmabuf_fb_end(&f);
+    tt_wl_unlock();
+    return n;
+}
+struct dmabuf_rel { void (*cb)(void *); void *data; };
+static void dmabuf_release(void *d, struct wl_buffer *b) { (void)b; dmabuf_rel *r = (dmabuf_rel *)d; r->cb(r->data); }
+static const struct wl_buffer_listener dmabuf_buffer_listener = { dmabuf_release };
+struct wl_buffer *tt_wl_dmabuf_create(int fd, int w, int h, uint32_t format, uint64_t modifier, uint32_t offset, uint32_t stride,
+                                      void (*release)(void *), void *data)
+{
+    if (!tt_wl_available() || !wl.dmabuf) return NULL;
+    tt_wl_lock();
+    struct zwp_linux_buffer_params_v1 *p = zwp_linux_dmabuf_v1_create_params(wl.dmabuf);
+    zwp_linux_buffer_params_v1_add(p, fd, 0, offset, stride, (uint32_t)(modifier >> 32), (uint32_t)modifier);
+    struct wl_buffer *b = zwp_linux_buffer_params_v1_create_immed(p, w, h, format, 0);
+    zwp_linux_buffer_params_v1_destroy(p);
+    /* the listener data lives as long as the buffer could still be released: leaked with it */
+    wl_buffer_add_listener(b, &dmabuf_buffer_listener, new dmabuf_rel{ release, data });
+    tt_wl_unlock();
+    flush();
+    return b;
+}
+void tt_wl_buffer_destroy(struct wl_buffer *b)
+{
+    if (!b) return;
+    tt_wl_lock(); wl_buffer_destroy(b); tt_wl_unlock();
+    flush();
+}
+struct remote_frame { void (*cb)(void *); void *data; };
+static void remote_frame_done(void *d, struct wl_callback *cb, uint32_t t)
+{
+    (void)t;
+    remote_frame *f = (remote_frame *)d;
+    wl_callback_destroy(cb);
+    tt_wl_lock(); f->cb(f->data); tt_wl_unlock();
+    delete f;
+}
+static const struct wl_callback_listener remote_frame_listener = { remote_frame_done };
+/* linux-drm-syncobj-v1 for those frames */
+bool tt_wl_syncobj_usable(tt_window *w)
+{
+    if (!tt_wl_available() || !wl.syncobj_mgr || !wl.dmabuf || !w) return false;
+    tt_wl_lock();
+    struct tt_wl_window *ww = (!w->destroyed && w->wl) ? w->wl : NULL;
+    bool ok = ww && ww->local_presenters == 0;
+    tt_wl_unlock();
+    return ok;
+}
+bool tt_wl_syncobj_available(void) { return tt_wl_available() && wl.syncobj_mgr && wl.dmabuf; }
+bool tt_wl_remote_blocked(tt_window *w)
+{
+    if (!tt_wl_available() || !wl.syncobj_mgr || !w) return false;
+    tt_wl_lock();
+    struct tt_wl_window *ww = (!w->destroyed && w->wl) ? w->wl : NULL;
+    bool blocked = ww && ww->local_presenters > 0;
+    tt_wl_unlock();
+    return blocked;
+}
+struct wp_linux_drm_syncobj_timeline_v1 *tt_wl_syncobj_import(int fd)
+{
+    if (!tt_wl_available() || !wl.syncobj_mgr || fd < 0) return NULL;
+    /* importing anything but a DRM syncobj is a protocol error (invalid_timeline) that ends the
+     * connection: another process's mistake must not cost this one its windows */
+    char path[40], link[64];
+    snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(path, link, sizeof link - 1);
+    if (n <= 0) return NULL;
+    link[n] = 0;
+    if (strcmp(link, "anon_inode:syncobj_file")) return NULL;
+    tt_wl_lock();
+    struct wp_linux_drm_syncobj_timeline_v1 *t = wp_linux_drm_syncobj_manager_v1_import_timeline(wl.syncobj_mgr, fd);
+    tt_wl_unlock();
+    flush();
+    return t;
+}
+void tt_wl_syncobj_timeline_destroy(struct wp_linux_drm_syncobj_timeline_v1 *t)
+{
+    if (!t) return;
+    tt_wl_lock(); wp_linux_drm_syncobj_timeline_v1_destroy(t); tt_wl_unlock();
+    flush();
+}
+/* wp_presentation feedback for one such commit (tt_wl_frame.shown) */
+struct remote_shown { void (*cb)(void *, int64_t); void *data; };
+static void remote_shown_output(void *d, struct wp_presentation_feedback *f, struct wl_output *o) { (void)d; (void)f; (void)o; }
+static void remote_shown_presented(void *d, struct wp_presentation_feedback *f, uint32_t sec_hi, uint32_t sec_lo, uint32_t nsec,
+                                   uint32_t refresh, uint32_t seq_hi, uint32_t seq_lo, uint32_t flags)
+{
+    (void)refresh; (void)seq_hi; (void)seq_lo; (void)flags;
+    remote_shown *r = (remote_shown *)d;
+    int64_t ns = (int64_t)(((uint64_t)sec_hi << 32) | sec_lo) * 1000000000 + nsec;
+    if (wl.pres_clock != CLOCK_MONOTONIC) {   /* as fb_presented: shift by the clocks' offset now */
+        struct timespec a, b;
+        clock_gettime(wl.pres_clock, &a); clock_gettime(CLOCK_MONOTONIC, &b);
+        ns += ((int64_t)b.tv_sec - a.tv_sec) * 1000000000 + (b.tv_nsec - a.tv_nsec);
+    }
+    wp_presentation_feedback_destroy(f);
+    r->cb(r->data, ns > 0 ? ns : 1);
+    delete r;
+}
+static void remote_shown_discarded(void *d, struct wp_presentation_feedback *f)
+{
+    remote_shown *r = (remote_shown *)d;
+    wp_presentation_feedback_destroy(f);
+    r->cb(r->data, 0);
+    delete r;
+}
+static const struct wp_presentation_feedback_listener remote_shown_listener = { remote_shown_output, remote_shown_presented, remote_shown_discarded };
+bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, void (*frame_done)(void *), void *data, const tt_wl_frame *f)
+{
+    if (!wl.ok || !b) return false;
+    tt_wl_lock();
+    struct tt_wl_window *ww = (!w->destroyed && w->wl) ? w->wl : NULL;   /* DestroyWindow marks the window before taking this lock */
+    bool on = ww && ww->configured && ww->shown;
+    bool sync = f && f->point;
+    /* points need the timelines and the protocol; and with the protocol, a presenter of our own owns the
+     * surface's one syncobj object (Mesa's WSI makes it with its swapchain): a commit of ours without
+     * points would then be the protocol error no_acquire_point, with points we would need the object */
+    if (on && sync && (!wl.syncobj_mgr || !f->acquire || !f->release)) on = false;
+    if (on && wl.syncobj_mgr && ww->local_presenters > 0) on = false;
+    if (on) {
+        ensure_vk_surface(ww);
+        own_tearing(ww, true);
+        if (sync) {
+            if (!ww->syncobj) ww->syncobj = wp_linux_drm_syncobj_manager_v1_get_surface(wl.syncobj_mgr, ww->vk_surface);
+            wp_linux_drm_syncobj_surface_v1_set_acquire_point(ww->syncobj, f->acquire, (uint32_t)(f->point >> 32), (uint32_t)f->point);
+            wp_linux_drm_syncobj_surface_v1_set_release_point(ww->syncobj, f->release, (uint32_t)(f->point >> 32), (uint32_t)f->point);
+        } else if (ww->syncobj) {   /* an implicitly synchronised frame (a second swapchain without it): no points, so no object */
+            wp_linux_drm_syncobj_surface_v1_destroy(ww->syncobj); ww->syncobj = NULL;
+        }
+        wl_surface_attach(ww->vk_surface, b, 0, 0);
+        wl_surface_damage_buffer(ww->vk_surface, 0, 0, bw, bh);
+        if (frame_done) wl_callback_add_listener(wl_surface_frame(ww->vk_surface), &remote_frame_listener, new remote_frame{ frame_done, data });
+        if (f && f->shown && wl.presentation)
+            wp_presentation_feedback_add_listener(wp_presentation_feedback(wl.presentation, ww->vk_surface), &remote_shown_listener, new remote_shown{ f->shown, f->shown_data });
+        wl_surface_commit(ww->vk_surface);
+    }
+    bool told = on && f && f->shown && wl.presentation;
+    tt_wl_unlock();
+    if (on) flush();
+    if (on && f && f->shown && !told) f->shown(f->shown_data, 0);   /* no wp_presentation: never known */
+    return on;
+}
+
+/* ------------------------------------------------------------------ child windows of other processes
+ *
+ * An embedded child (xwindow.cpp) is a desynchronised wl_subsurface of its host toplevel's surface,
+ * above the toplevel's own content: frames of the child's process commit on it directly, paced by its
+ * frame callbacks; the place changes with a commit of the toplevel surface. Clipping by the ancestors is
+ * the viewport's source rectangle; the input region is empty, so pointer events stay with the toplevel,
+ * whose process hit-tests and forwards them. A hide that replaces the toplevel surface (replace_surface)
+ * leaves the subsurface inert: the next placement makes a new one on the new surface. Under tt_wl_lock. */
+struct tt_wl_embed {
+    struct wl_surface *surface;
+    struct wl_subsurface *sub;
+    struct wp_viewport *vp;
+    struct wl_surface *parent;          /* the toplevel surface the subsurface belongs to (NULL: none any more) */
+    uint64_t parent_serial;             /* its surf_serial: a new surface at the same address is another one */
+    struct wp_linux_drm_syncobj_surface_v1 *syncobj;
+    RECT pos, vis;                      /* surface pixels of the host (app units); vis relative to pos */
+    double sx, sy;                      /* app units -> surface coordinates of the host */
+    int px, py;                         /* the subsurface position sent last */
+    struct wl_buffer *buf; int bw, bh;  /* attached now */
+    bool placed, mapped;
+    bool keep, kept;                    /* the attached frame is a swapchain's / it is kept while unmapped (embed_unmap) */
+    unsigned reshown;                   /* kept frames shown again (test hook) */
+    unsigned gen;                       /* subsurfaces made for it: a new one goes on top of its siblings */
+    unsigned above_gen;                 /* nested (topic 107): the gen of the embed it was placed above */
+};
+static std::vector<struct tt_wl_embed *> wl_embeds;   /* live ones, under tt_wl_lock */
+static void embed_unmap(struct tt_wl_embed *e);
+/* the toplevel surface s is given up (replace_surface) or destroyed: subsurfaces of embedded children on
+ * it go now (review 104b M4: a later surface at the same address looked like the same one, and the
+ * child never appeared again); the next placement makes new ones. Under tt_wl_lock. */
+void tt_wl::embeds_detach(struct wl_surface *s)
+{
+    if (!s) return;
+    for (struct tt_wl_embed *e : wl_embeds) {
+        if (e->parent != s) continue;
+        embed_unmap(e);
+        if (e->sub) wl_subsurface_destroy(e->sub);
+        e->sub = NULL; e->parent = NULL; e->parent_serial = 0;
+        e->placed = false;
+    }
+}
+struct tt_wl_embed *tt_wl_embed_create(void)
+{
+    if (!tt_wl_available() || !wl.compositor || !wl.subcompositor) return NULL;
+    struct tt_wl_embed *e = new tt_wl_embed();
+    tt_wl_lock();
+    e->surface = wl_compositor_create_surface(wl.compositor);
+    struct wl_region *none = wl_compositor_create_region(wl.compositor);   /* the toplevel takes the pointer */
+    wl_surface_set_input_region(e->surface, none);
+    wl_region_destroy(none);
+    if (wl.viewporter) e->vp = wp_viewporter_get_viewport(wl.viewporter, e->surface);
+    wl_embeds.push_back(e);
+    tt_wl_unlock();
+    return e;
+}
+void tt_wl_embed_destroy(struct tt_wl_embed *e)
+{
+    if (!e) return;
+    tt_wl_lock();
+    wl_embeds.erase(std::remove(wl_embeds.begin(), wl_embeds.end(), e), wl_embeds.end());
+    if (e->syncobj) wp_linux_drm_syncobj_surface_v1_destroy(e->syncobj);
+    if (e->vp) wp_viewport_destroy(e->vp);
+    if (e->sub) wl_subsurface_destroy(e->sub);
+    wl_surface_destroy(e->surface);
+    tt_wl_unlock();
+    flush();
+    delete e;
+}
+/* the viewport for the attached buffer: the visible part, scaled to the host's surface coordinates */
+static bool embed_view(struct tt_wl_embed *e)
+{
+    int pw = e->pos.right - e->pos.left, ph = e->pos.bottom - e->pos.top;
+    int vw = e->vis.right - e->vis.left, vh = e->vis.bottom - e->vis.top;
+    if ((!e->buf && !e->mapped) || !e->placed || pw <= 0 || ph <= 0 || vw <= 0 || vh <= 0) return false;
+    /* both edges rounded once, as the position is (review 104b L3: width rounded on its own left a seam) */
+    int dw = (int)(lround((e->pos.left + e->vis.right) * e->sx) - lround((e->pos.left + e->vis.left) * e->sx));
+    int dh = (int)(lround((e->pos.top + e->vis.bottom) * e->sy) - lround((e->pos.top + e->vis.top) * e->sy));
+    if (dw < 1 || dh < 1) return false;
+    if (e->vp) {
+        /* the source in buffer pixels (a swapchain's extent may differ from the window's size) */
+        double fx = (double)e->bw / pw, fy = (double)e->bh / ph;
+        double x0 = e->vis.left * fx, y0 = e->vis.top * fy, x1 = e->vis.right * fx, y1 = e->vis.bottom * fy;
+        x0 = std::max(0.0, std::min(x0, (double)e->bw)); x1 = std::max(x0, std::min(x1, (double)e->bw));
+        y0 = std::max(0.0, std::min(y0, (double)e->bh)); y1 = std::max(y0, std::min(y1, (double)e->bh));
+        if (x1 - x0 < 1.0 / 256 || y1 - y0 < 1.0 / 256) return false;
+        wp_viewport_set_source(e->vp, wl_fixed_from_double(x0), wl_fixed_from_double(y0), wl_fixed_from_double(x1 - x0), wl_fixed_from_double(y1 - y0));
+        wp_viewport_set_destination(e->vp, dw, dh);
+    } else if (vw != pw || vh != ph || e->bw != pw || e->bh != ph) return false;   /* no clipping without wp_viewport: only whole frames */
+    return true;
+}
+/* true: the child is visible here but nothing is attached (hidden before, or new): its process must
+ * send a frame (XE_EXPOSE) */
+/* Not on screen any more. A swapchain's frame stays attached (review 104b M3): the subsurface role goes
+ * instead, which unmaps the surface without giving the buffer back, and the frame is shown again when
+ * the child is (a presenter that only draws on damage has nothing else to show; with explicit sync the
+ * compositor would signal its release point and the image would be reused). GDI frames are detached
+ * (the child's process sends the whole frame again on XE_EXPOSE). Under tt_wl_lock. */
+static void embed_unmap(struct tt_wl_embed *e)
+{
+    if (!e->mapped) return;
+    if (e->keep && e->buf) {
+        if (e->sub) wl_subsurface_destroy(e->sub);
+        e->sub = NULL; e->parent = NULL; e->parent_serial = 0;
+        e->kept = true;
+    } else {
+        wl_surface_attach(e->surface, NULL, 0, 0); wl_surface_commit(e->surface);
+        e->buf = NULL;
+    }
+    e->mapped = false;
+}
+/* a nested child's subsurface stays above its outer one's: a sibling made later (the outer's, after a new
+ * toplevel surface) would cover it. Under tt_wl_lock; true: restacked (the parent's next commit applies it) */
+static bool embed_restack(struct tt_wl_embed *e, struct tt_wl_embed *above, bool force)
+{
+    if (!above || !e->sub || !above->sub || above->parent != e->parent || (!force && above->gen == e->above_gen)) return false;
+    wl_subsurface_place_above(e->sub, above->surface);
+    e->above_gen = above->gen;
+    return true;
+}
+bool tt_wl_embed_place(struct tt_wl_embed *e, tt_window *top, RECT pos, RECT vis, struct tt_wl_embed *above)
+{
+    if (!e) return false;
+    tt_wl_lock();
+    struct tt_wl_window *ww = top && !top->destroyed ? top->wl : NULL;
+    bool on = ww && ww->surface && ww->shown && !ww->is_popup;
+    bool want = on && vis.right > vis.left && vis.bottom > vis.top;
+    e->pos = pos; e->vis = vis;
+    e->sx = ww && ww->app_w > 0 ? (double)ww->surf_w / ww->app_w : 1.0;
+    e->sy = ww && ww->app_h > 0 ? (double)ww->surf_h / ww->app_h : 1.0;
+    if (!want) embed_unmap(e);
+    /* first placement, or the toplevel has a new surface (a kept frame gets its role back only when it
+     * is to be seen: with a role on a mapped parent it would be shown) */
+    if (on && (!e->parent || e->parent_serial != ww->surf_serial) && (want || !e->kept)) {
+        embed_unmap(e);
+        if (e->sub) wl_subsurface_destroy(e->sub);
+        e->sub = wl_subcompositor_get_subsurface(wl.subcompositor, e->surface, ww->surface);
+        wl_subsurface_set_desync(e->sub);
+        if (ww->vk_surface) wl_subsurface_place_above(e->sub, ww->vk_surface);
+        e->parent = ww->surface; e->parent_serial = ww->surf_serial;
+        e->px = e->py = INT_MIN;
+        e->gen++;
+        e->above_gen = 0;
+    }
+    e->placed = on;
+    if (on && e->sub) {
+        int x = (int)lround((pos.left + vis.left) * e->sx), y = (int)lround((pos.top + vis.top) * e->sy);
+        bool moved = x != e->px || y != e->py;
+        moved |= embed_restack(e, above, e->above_gen == 0);
+        if (moved) { wl_subsurface_set_position(e->sub, x, y); e->px = x; e->py = y; }
+        if (e->mapped) {
+            if (!embed_view(e)) embed_unmap(e);   /* clipped away */
+            else wl_surface_commit(e->surface);
+        } else if (e->kept && want) {   /* the swapchain's frame kept through the hide */
+            if (embed_view(e)) {
+                /* attached again with full damage: a commit that attaches nothing on a surface that kept
+                 * its buffer through a role change may or may not map it (review 104b R1). With explicit
+                 * sync the commit carries no new buffer (a second attach would need new points, and the
+                 * old release point would be signalled while the frame is on screen). */
+                if (!e->syncobj) { wl_surface_attach(e->surface, e->buf, 0, 0); wl_surface_damage_buffer(e->surface, 0, 0, INT32_MAX, INT32_MAX); }
+                wl_surface_commit(e->surface); e->mapped = true; e->kept = false; e->reshown++;
+            }
+        }
+        if (moved && ww->configured) wl_surface_commit(ww->surface);   /* the position is the parent's state */
+    }
+    bool need = want && !e->mapped;
+    tt_wl_unlock();
+    flush();
+    return need;
+}
+bool tt_wl_embed_stale(struct tt_wl_embed *e, tt_window *top, struct tt_wl_embed *above)
+{
+    if (!e) return false;
+    tt_wl_lock();
+    struct tt_wl_window *ww = top && !top->destroyed ? top->wl : NULL;
+    bool on = ww && ww->surface && ww->shown && !ww->is_popup, stale = on != e->placed;
+    if (on && !stale) {
+        double sx = ww->app_w > 0 ? (double)ww->surf_w / ww->app_w : 1.0, sy = ww->app_h > 0 ? (double)ww->surf_h / ww->app_h : 1.0;
+        stale = !e->parent || e->parent_serial != ww->surf_serial || sx != e->sx || sy != e->sy;
+        if (above && above->sub && above->parent == e->parent && above->gen != e->above_gen) stale = true;   /* restack */
+    }
+    tt_wl_unlock();
+    return stale;
+}
+bool tt_wl_embed_placed(struct tt_wl_embed *e) { if (!e) return false; tt_wl_lock(); bool p = e->placed; tt_wl_unlock(); return p; }
+unsigned tt_wl_embed_reshown(struct tt_wl_embed *e) { if (!e) return 0; tt_wl_lock(); unsigned n = e->reshown; tt_wl_unlock(); return n; }
+int tt_wl_test_cursor_idc(void) { tt_wl_lock(); int i = wl.cursor_idc; tt_wl_unlock(); return i; }
+bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int bh, const RECT *damage, void (*frame_done)(void *), void *data, const tt_wl_frame *f)
+{
+    if (!e || !b || !wl.ok) return false;
+    bool sync = f && f->point;
+    tt_wl_lock();
+    int obw = e->bw, obh = e->bh;
+    bool was = e->mapped;
+    e->buf = b; e->bw = bw; e->bh = bh;
+    bool on = embed_view(e);
+    if (on && sync && (!wl.syncobj_mgr || !f->acquire || !f->release)) on = false;
+    if (!on) {   /* not on screen (the frame goes back): nothing stays attached */
+        if (was || e->kept) { wl_surface_attach(e->surface, NULL, 0, 0); wl_surface_commit(e->surface); }
+        e->mapped = false; e->buf = NULL; e->kept = false;
+        tt_wl_unlock();
+        if (was) flush();
+        return false;
+    }
+    if (sync) {
+        if (!e->syncobj) e->syncobj = wp_linux_drm_syncobj_manager_v1_get_surface(wl.syncobj_mgr, e->surface);
+        wp_linux_drm_syncobj_surface_v1_set_acquire_point(e->syncobj, f->acquire, (uint32_t)(f->point >> 32), (uint32_t)f->point);
+        wp_linux_drm_syncobj_surface_v1_set_release_point(e->syncobj, f->release, (uint32_t)(f->point >> 32), (uint32_t)f->point);
+    } else if (e->syncobj) { wp_linux_drm_syncobj_surface_v1_destroy(e->syncobj); e->syncobj = NULL; }
+    wl_surface_attach(e->surface, b, 0, 0);
+    RECT d = damage ? *damage : RECT{};   /* inside the buffer (another process's numbers) */
+    d.left = std::max(0L, std::min((long)bw, (long)d.left)); d.right = std::max((long)d.left, std::min((long)bw, (long)d.right));
+    d.top = std::max(0L, std::min((long)bh, (long)d.top)); d.bottom = std::max((long)d.top, std::min((long)bh, (long)d.bottom));
+    if (damage && d.right > d.left && d.bottom > d.top && bw == obw && bh == obh && was)
+        wl_surface_damage_buffer(e->surface, d.left, d.top, d.right - d.left, d.bottom - d.top);
+    else wl_surface_damage_buffer(e->surface, 0, 0, INT32_MAX, INT32_MAX);
+    if (frame_done) wl_callback_add_listener(wl_surface_frame(e->surface), &remote_frame_listener, new remote_frame{ frame_done, data });
+    bool told = f && f->shown && wl.presentation;
+    if (told) wp_presentation_feedback_add_listener(wp_presentation_feedback(wl.presentation, e->surface), &remote_shown_listener, new remote_shown{ f->shown, f->shown_data });
+    wl_surface_commit(e->surface);
+    e->mapped = true; e->kept = false;
+    e->keep = !damage;   /* a swapchain's frame (GDI frames have their damage) */
+    tt_wl_unlock();
+    flush();
+    if (f && f->shown && !told) f->shown(f->shown_data, 0);
+    return true;
+}
+/* a buffer goes away (its process freed it): it is no longer what is attached (the surface keeps its
+ * contents; only the record must not point at it) */
+void tt_wl_embed_forget(struct tt_wl_embed *e, struct wl_buffer *b)
+{
+    if (!e) return;
+    tt_wl_lock();
+    if (e->buf == b) {
+        /* a kept frame's buffer goes: the role-less surface must not show it when it gets a role again */
+        if (e->kept) { wl_surface_attach(e->surface, NULL, 0, 0); wl_surface_commit(e->surface); }
+        e->buf = NULL; e->kept = false;
+    }
+    tt_wl_unlock();
+}
+struct wl_buffer *tt_wl_shm_create(int fd, int w, int h, int stride, uint32_t format, void (*release)(void *), void *data)
+{
+    if (!tt_wl_available() || !wl.shm || fd < 0 || w <= 0 || h <= 0 || stride < w * 4) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) || (uint64_t)st.st_size < (uint64_t)stride * (uint64_t)h || (uint64_t)stride * h > INT32_MAX) return NULL;   /* the compositor would kill our connection */
+    if (format != WL_SHM_FORMAT_XRGB8888 && format != WL_SHM_FORMAT_ARGB8888) return NULL;
+    tt_wl_lock();
+    struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, stride * h);
+    struct wl_buffer *b = wl_shm_pool_create_buffer(pool, 0, w, h, stride, format);
+    wl_shm_pool_destroy(pool);
+    wl_buffer_add_listener(b, &dmabuf_buffer_listener, new dmabuf_rel{ release, data });
+    tt_wl_unlock();
+    flush();
+    return b;
+}
+
