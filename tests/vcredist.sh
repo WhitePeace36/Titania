@@ -354,6 +354,11 @@ ck "directx installs both architectures from one installer" '[ $rc -eq 0 ] && gr
 ck "directx: the archive unpacks into C:\windows\temp, DXSETUP.exe /silent runs, the unpacked files go" 'grep -q "^directx_Jun2010_redist.x86.exe: /Q /T:C:.windows.temp.redist-directx /C .$" "$P/drive_c/directxfake.txt" &&
     grep -q "^DXSETUP.exe: /silent .$" "$P/drive_c/directxfake.txt" && [ ! -e "$P/drive_c/windows/temp/redist-directx" ] && [ -f "$C/directx_Jun2010_redist.x86.exe" ] && [ ! -e "$C/directx_Jun2010_redist.x64.exe" ]'
 ck "directx: one download, one install (no x64 installer)" '[ "$(grep -c "downloading" "$T/out")" -eq 1 ] && [ "$(grep -c "^DXSETUP" "$P/drive_c/directxfake.txt")" -eq 1 ]'
+# Plutonium (214c): WEXTRACT's "Command line option syntax error" box could not be traced: the install's log has the
+# command line Titania passes and the one each program of the install parses, with its TMP/TEMP
+ck "directx: the log has the expanded arguments and each program's own command line and TMP" 'grep -q "x86: running .*directx_Jun2010_redist.x86.exe /Q /T:C:.windows.temp.redist-directx /C\$" "$P/redist-directx.log" &&
+    grep -q "directx_Jun2010_redist.x86.exe started: command line \[C:.windows.temp.titania-redist.[^ ]*.directx_Jun2010_redist.x86.exe /Q /T:C:.windows.temp.redist-directx /C\], TMP=C:.users.[^,]*.Temp, TEMP=" "$P/redist-directx.log" &&
+    grep -q "DXSETUP.exe started: command line \[C:.windows.temp.redist-directx.DXSETUP.exe /silent\]" "$P/redist-directx.log" || { grep started "$P/redist-directx.log"; false; }'
 dx "$P"; rc=$?
 ck "directx: a second run finds both architectures and installs nothing" '[ $rc -eq 0 ] && grep -q "x64 and x86: 9.29.1962 is already installed" "$T/out" && [ "$(grep -c "^DXSETUP" "$P/drive_c/directxfake.txt")" -eq 1 ]'
 rm -f "$P/drive_c/windows/SysWOW64/d3dx11_43.dll"
@@ -375,7 +380,7 @@ ck "directx: C:\\windows\\temp as a link out of the prefix: refused" '[ $rc -ne 
 rm "$P/drive_c/windows/temp"; mv "$P/drive_c/windows/temp.real" "$P/drive_c/windows/temp"
 P=$T/dx2; oldp "$P"
 dx "$P" DXFAKE_NOSETUP=1; rc=$?
-ck "directx: an archive without DXSETUP.exe is a failure with its reason" '[ $rc -ne 0 ] && grep -q "x86 installer did not unpack DXSETUP.exe" "$T/out" && lstate "$P" directx failed && [ ! -e "$P/drive_c/windows/temp/redist-directx" ]'
+ck "directx: an archive without DXSETUP.exe is a failure with its reason" '[ $rc -ne 0 ] && grep -q "x86 installer did not unpack DXSETUP.exe; see $P/redist-directx.log" "$T/out" && lstate "$P" directx failed && [ ! -e "$P/drive_c/windows/temp/redist-directx" ]'
 dx "$P" VCFAKE_EXIT=247; rc=$?
 ck "directx: DXSETUP failing (-9) is a failure" '[ $rc -ne 0 ] && grep -q "x86 installer failed with exit code 247" "$T/out" && ! dxdlls "$P"'
 dx "$P" "VCFAKE_DLL=Z:$(printf %s "$(cd "$B" && pwd)/tests/redist_fix/redist_fix.dll" | tr / '\\')"; rc=$?

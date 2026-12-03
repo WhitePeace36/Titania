@@ -1647,6 +1647,8 @@ std::string log_activity(const std::string &path, bool burn)
     return t.substr(at, end - at);
 }
 
+std::string log_path(const Entry &e, const std::string &prefix);
+
 /* run the installer in the prefix; true when Windows would call it installed */
 bool install_one(const Entry &e, const std::string &prefix, int ai, const Installer &inst, Out &out, bool background, std::string &why)
 {
@@ -1664,8 +1666,13 @@ bool install_one(const Entry &e, const std::string &prefix, int ai, const Instal
         const char *sp = strchr(p, ' ');
         size_t n = sp ? (size_t)(sp - p) : strlen(p);
         std::string arg(p, n);
-        size_t at = arg.find("%TMP%");
-        if (at != std::string::npos) arg.replace(at, 5, wtmp);
+        /* %TMP%: the directory made above, a Windows path (WEXTRACT's /T: and the .NET installer's /x: want a full
+         * one: an empty, Unix or unexpanded path is IExpress's "Command line option syntax error" box). One with a
+         * space would be quoted whole ("/T:C:\a b"), which WEXTRACT takes too. */
+        for (size_t at; (at = arg.find("%TMP%")) != std::string::npos;) {
+            if (!e.tmpdir) { why = std::string(arch) + " installer: its arguments name %TMP% but the entry has no directory for it"; return false; }
+            arg.replace(at, 5, wtmp);
+        }
         if (n) a.push_back(arg);
         p += n + (sp ? 1 : 0);
     }
@@ -1677,7 +1684,10 @@ bool install_one(const Entry &e, const std::string &prefix, int ai, const Instal
         o.set_env.push_back(std::string("TITANIA_RAW_ARGS=") + e.args + (e.log_opt ? std::string(" ") + e.log_opt + " " + winlog : ""));
     }
     if (background) o.unset_env = { "WAYLAND_DISPLAY" };   /* quiet: no window should appear anyway */
-    if (out.log) o.out_fd = fileno(out.log);
+    if (out.log) {
+        o.out_fd = fileno(out.log);
+        o.set_env.push_back("TITANIA_REDIST_CMDLINE_LOG=1");   /* each program of the install logs its command line (process.cpp) */
+    }
     o.timeout = INSTALL_TIMEOUT;
     /* review 73a F8: what runs is a private copy made from one read of the verified file, whose SHA-256
      * and signature are checked again: a cache file replaced after the check is not run */
@@ -1700,6 +1710,12 @@ bool install_one(const Entry &e, const std::string &prefix, int ai, const Instal
     }
     a[2] = copy;
     out.step(arch, "install", "%s: installing (%s %s)", arch, inst.path.c_str(), e.args);
+    {   /* what runs, as it is passed on (the program's own command line follows in its "started" line) */
+        std::string r;
+        if (strchr(e.args, '"')) r = std::string(" ") + e.args + " (verbatim)";
+        else for (size_t i = 3; i < a.size(); i++) r += " " + a[i];
+        out.say("%s: running %s%s", arch, copy.c_str(), r.c_str());
+    }
     unlink(unixlog.c_str());
     /* what the installer is at, from its log: a Burn bundle's package, a Windows Installer package's action */
     std::string at;
@@ -1741,7 +1757,7 @@ bool install_one(const Entry &e, const std::string &prefix, int ai, const Instal
         }
         if (!is_file(b[2])) {
             remove_temp(prefix, e.tmpdir);
-            why = std::string(arch) + " installer did not unpack " + exe;
+            why = std::string(arch) + " installer did not unpack " + exe + "; see " + log_path(e, prefix);   /* its command line is there */
             return false;
         }
         if (e.log_opt && e.then_log) { b.push_back(e.log_opt); b.push_back(winlog); }

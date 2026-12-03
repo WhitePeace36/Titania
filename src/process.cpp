@@ -1585,6 +1585,14 @@ int main(int argc, char **argv)
     tt_spawn_child_init();
     { extern void tt_hbroker_start(void); tt_hbroker_start(); }   /* after the inherited handles took their values */
     tt_init_environment(argc - ai, argv + ai, exe_path);
+    /* a redistributable's installer (src/redist.cpp sets this for the installers it runs; their children inherit it):
+     * the command line the program parses and its temp directories, into the install's log (its stderr) */
+    if (const char *rl = getenv("TITANIA_REDIST_CMDLINE_LOG"); rl && !strcmp(rl, "1")) {
+        char *t = tt_env_get("TMP"), *t2 = tt_env_get("TEMP"), cwd[PATH_MAX];
+        fprintf(stderr, "titania: %s started: command line [%s], TMP=%s, TEMP=%s, directory %s\n", exe_path, tt_cmdline_a ? tt_cmdline_a : "",
+                t ? t : "(unset)", t2 ? t2 : "(unset)", getcwd(cwd, sizeof cwd) ? cwd : "?");
+        free(t); free(t2);
+    }
     { extern void tt_proton_process_init(void); tt_proton_process_init(); }
     {   /* the process affinity is final now (PROTON_CPU_TOPOLOGY): the CPUs Windows reports, what an unpinned thread runs on */
         extern void tt_affinity_snapshot(void); tt_affinity_snapshot();
