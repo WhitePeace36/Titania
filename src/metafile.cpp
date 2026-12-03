@@ -1090,11 +1090,12 @@ static WINAPI UINT tt_GetWinMetaFileBits(HGDIOBJ hemf, UINT n, BYTE *out, int ma
         mf_obj *m = get_mf(hemf, G_ENHMETAFILE);
         if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
         const uint8_t *hdr = m->data.data();
-        b = { s32(hdr + 8), s32(hdr + 12), s32(hdr + 16) + 1, s32(hdr + 20) + 1 };
+        b = { s32(hdr + 8), s32(hdr + 12), (LONG)((uint32_t)s32(hdr + 16) + 1), (LONG)((uint32_t)s32(hdr + 20) + 1) };
     }
+    /* the header's bounds are the file's: sizes wrap in 32 bits (bug: signed overflow on extreme bounds) */
     HDC rec = tt_CreateMetaFileW(nullptr);
     fns().SetWindowOrgEx(rec, b.left, b.top, nullptr);
-    fns().SetWindowExtEx(rec, b.right - b.left, b.bottom - b.top, nullptr);
+    fns().SetWindowExtEx(rec, (int)((uint32_t)b.right - (uint32_t)b.left), (int)((uint32_t)b.bottom - (uint32_t)b.top), nullptr);
     tt_PlayEnhMetaFile(rec, hemf, &b);
     HGDIOBJ wmf = tt_CloseMetaFile(rec);
     UINT r = tt_GetMetaFileBitsEx(wmf, n, out);
