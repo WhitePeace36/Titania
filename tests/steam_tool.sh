@@ -58,7 +58,7 @@ vdf_ok() {   # file: prints key=value pairs as path/key=value, fails on a syntax
 ck "compatibilitytool.vdf parses" 'vdf_ok "$P/compatibilitytool.vdf" >"$T/ct"'
 ck "compatibilitytool.vdf: internal name, install_path ., display name, windows->linux" '
     grep -qx "compatibilitytools/compat_tools/Titania-9.9-test/install_path=." "$T/ct" &&
-    grep -qx "compatibilitytools/compat_tools/Titania-9.9-test/display_name=Titania" "$T/ct" &&
+    grep -qx "compatibilitytools/compat_tools/Titania-9.9-test/display_name=Titania 9.9-test" "$T/ct" &&
     grep -qx "compatibilitytools/compat_tools/Titania-9.9-test/from_oslist=windows" "$T/ct" &&
     grep -qx "compatibilitytools/compat_tools/Titania-9.9-test/to_oslist=linux" "$T/ct"'
 ck "toolmanifest.vdf parses" 'vdf_ok "$P/toolmanifest.vdf" >"$T/tm"'
@@ -76,6 +76,12 @@ ck "DISPLAY_NAME with a newline refused" '! BUILD=$B VERSION=1 DISPLAY_NAME="$(p
 ck "DISPLAY_NAME with & and | written literally" 'BUILD=$B BUILD32=$B32 DEPS=$T/deps VERSION=9.9-amp DISPLAY_NAME="A & B | C" sh packaging/steam/build.sh build "$T/amp" >/dev/null 2>&1 &&
     vdf_ok "$T/amp/Titania-9.9-amp/compatibilitytool.vdf" | grep -qx "compatibilitytools/compat_tools/Titania-9.9-amp/display_name=A & B | C"'
 # bug (review F9): a relative $0 with CDPATH set made cd print the directory into $top / $tool
+# maintainer request: Steam's menu showed only "Titania" for every installed Titania-<version> directory
+ck "display name carries version and commit (VERSION x-g<hex>)" 'BUILD=$B BUILD32=$B32 DEPS=$T/deps VERSION=1.2.3-gabc1234 sh packaging/steam/build.sh build "$T/ver" >/dev/null 2>&1 &&
+    vdf_ok "$T/ver/Titania-1.2.3-gabc1234/compatibilitytool.vdf" | grep -qx "compatibilitytools/compat_tools/Titania-1.2.3-gabc1234/display_name=Titania 1.2.3 (gabc1234)"'
+ck "default VERSION: display name matches the tool directory" 'BUILD=$B BUILD32=$B32 DEPS=$T/deps sh packaging/steam/build.sh build "$T/def" >/dev/null 2>&1 &&
+    d=$(ls "$T/def") && v=${d#Titania-} && case $v in *-g*) want="Titania ${v%-g*} (g${v##*-g})" ;; *) want="Titania $v" ;; esac &&
+    vdf_ok "$T/def/$d/compatibilitytool.vdf" | grep -qxF "compatibilitytools/compat_tools/$d/display_name=$want"'
 ck "build.sh with CDPATH and a relative path" '(CDPATH=$PWD BUILD=$B BUILD32=$B32 DEPS=$T/deps VERSION=9.9-cdp sh packaging/steam/build.sh build "$T/cdp" >/dev/null 2>&1) && [ -x "$T/cdp/Titania-9.9-cdp/proton" ]'
 ck "missing runtime refused" '! BUILD=$T/nothing VERSION=1 sh packaging/steam/build.sh build "$T/out" 2>/dev/null'
 

@@ -1,7 +1,7 @@
 # Titania in Steam, umu-launcher and Lutris
 
 Titania ships as a Steam compatibility tool, like Valve's Proton or GE-Proton: a self-contained
-directory `Titania-<version>/` in Steam's `compatibilitytools.d`. Steam then offers "Titania" per
+directory `Titania-<version>/` in Steam's `compatibilitytools.d`. Steam then offers "Titania <version> (g<commit>)" per
 game (Properties > Compatibility > "Force the use of a specific Steam Play compatibility tool").
 The same directory works as `PROTONPATH` for umu-launcher and Lutris.
 
@@ -20,7 +20,10 @@ another Steam (Flatpak: `~/.var/app/com.valvesoftware.Steam/data/Steam/compatibi
 new directory; `make steam-tool-uninstall VERSION=<old>` removes an older one). Install names the
 older `Titania-*` tool directories it finds next to the new one (they show under the same name in
 Steam); `make steam-tool-install STEAM_TOOL_REPLACE=1` removes them, but only ones carrying the
-build's marker. `DISPLAY_NAME` changes what Steam's menu shows (default `Titania`).
+build's marker. `DISPLAY_NAME` changes what Steam's menu shows (default `Titania <version> (g<commit>)`, e.g.
+`Titania 0.1.0 (g54192bd)`; `Titania <VERSION>` for a `VERSION=` without a commit). Steam keeps a
+game's tool choice by the internal name `Titania-<version>`: a new build is a new entry, and a game
+set to an older build keeps it while that directory is installed (removed: Steam's default).
 
 Removing is deleting the directory: the tool installs nothing outside it. Install and uninstall
 replace or delete only a directory the build made (it carries a `.titania-steam-tool` marker); they
@@ -32,7 +35,7 @@ Layout:
 | Path | What |
 |---|---|
 | `proton` | entry point (POSIX `sh`): Steam's verbs, see below |
-| `compatibilitytool.vdf` | registers internal name `Titania-<version>`, display name `Titania`, windows -> linux |
+| `compatibilitytool.vdf` | registers internal name `Titania-<version>`, display name `Titania <version> (g<commit>)`, windows -> linux |
 | `toolmanifest.vdf` | `"/proton %verb%"`, layer `proton`; no `require_tool_appid` (see "Steam Linux Runtime") |
 | `titania/{x86_64,i386}/` | the runtimes with their `ntdll.so` (the `make install` layout) |
 | `titania/{dxvk,vkd3d-proton}/` | Titania's own DXVK and VKD3D-Proton (`make deps`) |

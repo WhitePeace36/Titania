@@ -9,7 +9,7 @@
 # The tool directory is self-contained, so removing it removes everything (Steam then falls back to
 # its default tool for games that used it; their compatdata stays):
 #   Titania-<version>/proton                       entry point (Steam verbs, also umu-launcher)
-#   Titania-<version>/compatibilitytool.vdf        registers the tool with Steam ("Titania")
+#   Titania-<version>/compatibilitytool.vdf        registers the tool with Steam ("Titania 0.1.0 (g54192bd)")
 #   Titania-<version>/toolmanifest.vdf             "/proton %verb%", no Steam Linux Runtime (docs/STEAM.md)
 #   Titania-<version>/titania/x86_64/{titania,ntdll.so}   the runtimes (the layout of make install,
 #   Titania-<version>/titania/i386/{titania,ntdll.so}     so they find their DXVK / VKD3D-Proton at ../)
@@ -23,7 +23,7 @@
 #
 # Variables: VERSION (default: the runtime's version + git commit), BUILD (build), BUILD32 (build32),
 # DEPS (deps), NAME (Titania-$VERSION: the directory and Steam's internal tool name),
-# DISPLAY_NAME (Titania: what Steam's compatibility menu shows), STRIP (0 keeps the runtimes' debug info),
+# DISPLAY_NAME (what Steam's compatibility menu shows; default "Titania <version> (g<commit>)", from VERSION), STRIP (0 keeps the runtimes' debug info),
 # STEAM_TOOL_REPLACE (1: install removes the other Titania-* tool directories this script installed).
 set -eu
 
@@ -43,7 +43,16 @@ fi
 case $VERSION in *[!A-Za-z0-9._+-]*|"") die "VERSION '$VERSION': only letters, digits and . _ + -" ;; esac
 NAME=${NAME:-Titania-$VERSION}
 case $NAME in *[!A-Za-z0-9._+-]*|""|.*) die "NAME '$NAME': only letters, digits and . _ + -, not starting with ." ;; esac
-DISPLAY_NAME=${DISPLAY_NAME:-Titania}
+# the menu shows the build too (several Titania-<version> directories can be installed side by side):
+# VERSION 0.1.0-g54192bd -> "Titania 0.1.0 (g54192bd)", any other VERSION -> "Titania <VERSION>"
+if [ -z "${DISPLAY_NAME:-}" ]; then
+    rev=${VERSION##*-}
+    case $rev in
+        g|g*[!0-9a-f]*|"$VERSION") DISPLAY_NAME="Titania $VERSION" ;;
+        g*) DISPLAY_NAME="Titania ${VERSION%-*} ($rev)" ;;
+        *) DISPLAY_NAME="Titania $VERSION" ;;
+    esac
+fi
 nl='
 '
 case $DISPLAY_NAME in *[\"\\]*|*"$nl"*|*[[:cntrl:]]*|"") die "DISPLAY_NAME must not be empty or contain \", \\ or control characters" ;; esac
