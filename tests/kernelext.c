@@ -3157,6 +3157,86 @@ static void test_tempfile_race(void)
     for (int t = 0; t < TMPRACE_THREADS; t++) for (int i = 0; i < TMPRACE_CALLS; i++) if (tmprace_ids[t][i]) CHECK(DeleteFileA(tmprace_names[t][i]));
 }
 
+/* WriteProcessMemory and NtWriteVirtualMemory against page protections in our own process, as Windows (Wine's kernel32
+ * virtual tests; topic 179: every page was written through its protection, PAGE_NOACCESS and PAGE_READONLY ones too):
+ * WriteProcessMemory goes by the first page: writable ones as they are, PAGE_EXECUTE(_READ) through the protection (to
+ * the end of its region), anything else ERROR_NOACCESS with nothing written and the count untouched;
+ * NtWriteVirtualMemory writes what the protections allow, STATUS_PARTIAL_COPY at the first page it cannot write */
+static void test_write_protections(void)
+{
+    LONG (WINAPI *nwrite)(HANDLE, void *, const void *, SIZE_T, SIZE_T *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtWriteVirtualMemory");
+    HANDLE me = GetCurrentProcess();
+    char *p = VirtualAlloc(NULL, 0x4000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    char buf[0x2000]; SIZE_T n; DWORD oldp; MEMORY_BASIC_INFORMATION m;
+    memset(buf, 'x', sizeof buf);
+    CHECK(p != NULL);
+    if (!p) return;
+    strcpy(p, "old"); strcpy(p + 0x1000, "old"); strcpy(p + 0x2000, "old");
+    CHECK(VirtualProtect(p, 0x1000, PAGE_READONLY, &oldp) && VirtualProtect(p + 0x1000, 0x1000, PAGE_EXECUTE_READ, &oldp));
+    CHECK(VirtualProtect(p + 0x2000, 0x1000, PAGE_NOACCESS, &oldp) && VirtualProtect(p + 0x3000, 0x1000, PAGE_READWRITE | PAGE_GUARD, &oldp));
+    /* PAGE_READONLY, PAGE_NOACCESS, free memory: not written. A writable guard page: the guard does not count (Wine's
+     * kernelbase masks it), the write uses it up and fails with nothing written (review 179 L2: ERROR_NOACCESS, the guard
+     * kept; what Windows does here is not pinned by Wine's tests) */
+    n = 0xdead; SetLastError(0xdeadbeef);
+    CHECK(!WriteProcessMemory(me, p, "new", 4, &n) && GetLastError() == ERROR_NOACCESS && n == 0xdead && !strcmp(p, "old"));
+    n = 0xdead; SetLastError(0xdeadbeef);
+    CHECK(!WriteProcessMemory(me, p + 0x2000, "new", 4, &n) && GetLastError() == ERROR_NOACCESS && n == 0xdead);
+    n = 0xdead; SetLastError(0xdeadbeef);
+    CHECK(!WriteProcessMemory(me, p + 0x3000, "new", 4, &n) && GetLastError() == ERROR_PARTIAL_COPY && n == 0);
+    char *fr = VirtualAlloc(NULL, 0x1000, MEM_RESERVE, PAGE_NOACCESS);
+    n = 0xdead; SetLastError(0xdeadbeef);
+    CHECK(fr && !WriteProcessMemory(me, fr, "new", 4, &n) && GetLastError() == ERROR_NOACCESS && n == 0xdead);
+    VirtualFree(fr, 0, MEM_RELEASE);
+    CHECK(VirtualProtect(p + 0x2000, 0x1000, PAGE_READWRITE, &oldp) && !strcmp(p + 0x2000, "old"));   /* not written */
+    CHECK(VirtualProtect(p + 0x3000, 0x1000, PAGE_READWRITE, &oldp) && oldp == PAGE_READWRITE && !strcmp(p + 0x3000, ""));   /* the guard used up */
+    /* PAGE_EXECUTE_READ: written, the protection stays */
+    CHECK(WriteProcessMemory(me, p + 0x1000, "new", 4, &n) && n == 4 && !strcmp(p + 0x1000, "new"));
+    CHECK(VirtualQuery(p + 0x1000, &m, sizeof m) && m.Protect == PAGE_EXECUTE_READ && m.RegionSize == 0x1000);
+    /* from PAGE_EXECUTE_READ into the read-write page after it: both */
+    CHECK(WriteProcessMemory(me, p + 0x1ffe, "ab", 3, &n) && n == 3 && !strcmp(p + 0x1ffe, "ab") && !strcmp(p + 0x2000, ""));
+    /* from a read-write page into a read-only one: what fits, then ERROR_PARTIAL_COPY */
+    CHECK(VirtualProtect(p + 0x3000, 0x1000, PAGE_READONLY, &oldp));
+    n = 0xdead; SetLastError(0xdeadbeef);
+    CHECK(!WriteProcessMemory(me, p + 0x2000, buf, 0x2000, &n) && GetLastError() == ERROR_PARTIAL_COPY && n == 0x1000 && p[0x2fff] == 'x' && p[0x3000] == 0);
+    /* from PAGE_EXECUTE_READ into a read-only page: that region made writable, not the next */
+    p[0x2000] = 'y';
+    CHECK(VirtualProtect(p + 0x2000, 0x1000, PAGE_READONLY, &oldp));
+    n = 0xdead; SetLastError(0xdeadbeef);
+    CHECK(!WriteProcessMemory(me, p + 0x1000, buf, 0x2000, &n) && GetLastError() == ERROR_PARTIAL_COPY && n == 0x1000 && p[0x1fff] == 'x' && p[0x2000] == 'y');
+    CHECK(VirtualQuery(p + 0x1000, &m, sizeof m) && m.Protect == PAGE_EXECUTE_READ);
+    /* PAGE_EXECUTE_READ with a guard: written through the protection, which comes back with its guard (as Wine's kernelbase) */
+    CHECK(VirtualProtect(p + 0x1000, 0x1000, PAGE_EXECUTE_READ | PAGE_GUARD, &oldp));
+    CHECK(WriteProcessMemory(me, p + 0x1800, "gd", 3, &n) && n == 3);
+    CHECK(VirtualQuery(p + 0x1000, &m, sizeof m) && m.Protect == (PAGE_EXECUTE_READ | PAGE_GUARD));
+    CHECK(VirtualProtect(p + 0x1000, 0x1000, PAGE_EXECUTE_READ, &oldp) && !strcmp(p + 0x1800, "gd"));
+    /* a source that cannot be read to its end: ERROR_PARTIAL_COPY with 0 written reported, as Windows checks the whole source
+     * first (Wine's kernel32 virtual tests; review 179 L1: the bytes before the fault were reported); NtWriteVirtualMemory too */
+    char *src = VirtualAlloc(NULL, 0x3000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE), *dst = VirtualAlloc(NULL, 0x3000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(src && dst && VirtualProtect(src + 0x2000, 0x1000, PAGE_NOACCESS, &oldp));
+    n = 0xdead; SetLastError(0xdeadbeef);
+    CHECK(!WriteProcessMemory(me, dst, src, 0x3000, &n) && GetLastError() == ERROR_PARTIAL_COPY && n == 0);
+    n = 0xdead;
+    CHECK(nwrite(me, dst, src, 0x3000, &n) == (LONG)0x8000000D && n == 0);
+    n = 0xdead;   /* a source unreadable from its first byte */
+    CHECK(!WriteProcessMemory(me, dst, src + 0x2000, 0x10, &n) && GetLastError() == ERROR_PARTIAL_COPY && n == 0);
+    CHECK(WriteProcessMemory(me, dst, src, 0x2000, &n) && n == 0x2000);   /* the readable part */
+    VirtualFree(src, 0, MEM_RELEASE); VirtualFree(dst, 0, MEM_RELEASE);
+    /* 0 bytes: nothing to write */
+    n = 0xdead;
+    CHECK(WriteProcessMemory(me, p + 0x1000, buf, 0, &n) && n == 0);
+    /* NtWriteVirtualMemory: no protection changes */
+    n = 0xdead;
+    CHECK(nwrite(me, p, "nt", 3, &n) == (LONG)0x8000000D /* STATUS_PARTIAL_COPY */ && n == 0 && !strcmp(p, "old"));
+    n = 0xdead;
+    CHECK(nwrite(me, p + 0x1000, "nt", 3, &n) == (LONG)0x8000000D && n == 0 && p[0x1000] == 'x');
+    CHECK(VirtualProtect(p + 0x2000, 0x1000, PAGE_READWRITE, &oldp));
+    n = 0xdead;
+    CHECK(nwrite(me, p + 0x2000, "nt", 3, &n) == 0 && n == 3 && !strcmp(p + 0x2000, "nt"));
+    n = 0xdead;
+    CHECK(nwrite(me, p + 0x2ffe, "nt", 3, &n) == (LONG)0x8000000D && n == 2);
+    CHECK(nwrite(NULL, p + 0x2000, "nt", 3, &n) == (LONG)0xC0000008 /* STATUS_INVALID_HANDLE */);
+    VirtualFree(p, 0, MEM_RELEASE);
+}
 int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "ctrl")) return ctrl_child(argv[2]);
@@ -3326,14 +3406,11 @@ int main(int argc, char **argv)
     CHECK(GetFileAttributesW(L"ke_dir\\sym2.txt") == INVALID_FILE_ATTRIBUTES);
     DeleteFileA("ke_dir\\a.txt"); DeleteFileA("ke_dir\\b.dat"); DeleteFileA("ke_dir\\hard.txt"); DeleteFileA("ke_dir\\sym.txt"); RemoveDirectoryA("ke_dir");
 
-    /* process memory: own buffers, faults reported, writes into read-only pages allowed */
+    /* process memory: own buffers, faults reported */
     char src[16] = "titania", dst[16] = { 0 }; SIZE_T n;
     CHECK(ReadProcessMemory(GetCurrentProcess(), src, dst, 8, &n) && n == 8 && !strcmp(dst, "titania"));
     CHECK(!ReadProcessMemory(GetCurrentProcess(), (void *)16, dst, 8, &n) && GetLastError() == ERROR_PARTIAL_COPY);
-    char *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE); DWORD oldp;
-    strcpy(ro, "old"); VirtualProtect(ro, 4096, PAGE_READONLY, &oldp);
-    CHECK(WriteProcessMemory(GetCurrentProcess(), ro, "new", 4, &n) && n == 4 && !strcmp(ro, "new"));
-    VirtualFree(ro, 0, MEM_RELEASE);
+    test_write_protections();
 
     /* misc */
     WCHAR drives[64];

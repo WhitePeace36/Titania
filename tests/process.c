@@ -2323,9 +2323,50 @@ static void test_remote_vm(void)
     CHECK(ReadProcessMemory(pi.hProcess, want, &r, 4, &n) && n == 4 && r == v);
     CHECK(VirtualProtectEx(pi.hProcess, want, 0x1000, PAGE_READONLY, &old) && old == PAGE_READWRITE);
     CHECK(VirtualQueryEx(pi.hProcess, want, &m, sizeof m) == sizeof m && m.Protect == PAGE_READONLY && m.RegionSize == 0x1000);
-    v = 0x5a5a1234;   /* a read-only page: written through its protection, as Windows does (the child checks it) */
+    /* topic 179, as Windows (Wine's kernel32 virtual tests): a PAGE_READONLY page is not written (nothing written, the count
+     * untouched); a PAGE_EXECUTE_READ one is, through its protection, which stays (the child checks the value);
+     * NtWriteVirtualMemory writes neither (bug: both were written through their protection) */
+    LONG (WINAPI *nwrite)(HANDLE, void *, const void *, SIZE_T, SIZE_T *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtWriteVirtualMemory");
+    v = 0x5a5a1234; n = 0xdead; SetLastError(0xdeadbeef);
+    CHECK(!WriteProcessMemory(pi.hProcess, want, &v, 4, &n) && GetLastError() == ERROR_NOACCESS && n == 0xdead);
+    n = 0xdead;
+    CHECK(nwrite(pi.hProcess, want, &v, 4, &n) == (LONG)0x8000000D /* STATUS_PARTIAL_COPY */ && n == 0);
+    CHECK(VirtualProtectEx(pi.hProcess, want, 0x1000, PAGE_EXECUTE_READ, &old) && old == PAGE_READONLY);
+    n = 0xdead;
+    CHECK(nwrite(pi.hProcess, want, &v, 4, &n) == (LONG)0x8000000D && n == 0);
+    CHECK(ReadProcessMemory(pi.hProcess, want, &r, 4, &n) && r == 0x11111111);
     CHECK(WriteProcessMemory(pi.hProcess, want, &v, 4, &n) && n == 4);
-    CHECK(VirtualQueryEx(pi.hProcess, want, &m, sizeof m) == sizeof m && m.Protect == PAGE_READONLY);
+    CHECK(VirtualQueryEx(pi.hProcess, want, &m, sizeof m) == sizeof m && m.Protect == PAGE_EXECUTE_READ);
+    /* a source that cannot be read to its end: ERROR_PARTIAL_COPY with 0 reported, as Windows checks the source first
+     * (review 179 L1: the bytes before the fault were reported) */
+    BYTE *src = VirtualAlloc(NULL, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    DWORD sold;
+    CHECK(src && VirtualProtect(src + 0x1000, 0x1000, PAGE_NOACCESS, &sold));
+    n = 0xdead; SetLastError(0xdeadbeef);
+    CHECK(!WriteProcessMemory(pi.hProcess, (BYTE *)want + 0x1000, src + 0x800, 0x1000, &n) && GetLastError() == ERROR_PARTIAL_COPY && n == 0);
+    n = 0xdead;
+    CHECK(nwrite(pi.hProcess, (BYTE *)want + 0x1000, src + 0x800, 0x1000, &n) == (LONG)0x8000000D && n == 0);
+    VirtualFree(src, 0, MEM_RELEASE);
+    /* stopped as a whole (NtSuspendProcess; its broker cannot answer): a code patch works at once, as on Windows, and the
+     * protection stays (review 168 P1: each write waited for the broker's timeout, then could not write PAGE_EXECUTE_READ) */
+    LONG (WINAPI *nsuspend)(HANDLE) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtSuspendProcess");
+    LONG (WINAPI *nresume)(HANDLE) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtResumeProcess");
+    CHECK(nsuspend(pi.hProcess) == 0);
+    DWORD t0 = GetTickCount();
+    v = 0x77777777; n = 0;
+    CHECK(WriteProcessMemory(pi.hProcess, want, &v, 4, &n) && n == 4);
+    CHECK(ReadProcessMemory(pi.hProcess, want, &r, 4, &n) && r == 0x77777777);
+    v = 0x5a5a1234;
+    CHECK(WriteProcessMemory(pi.hProcess, want, &v, 4, &n) && n == 4);
+    CHECK(WriteProcessMemory(pi.hProcess, (BYTE *)want + 0x1000, &v, 4, &n) && n == 4);   /* the read-write page */
+    n = 0xdead;
+    CHECK(nwrite(pi.hProcess, want, &v, 4, &n) == (LONG)0x8000000D && n == 0);   /* no protection change */
+    DWORD took = GetTickCount() - t0;
+    CHECK(took < 1000);
+    if (took >= 1000) printf("  writes to a stopped process took %lu ms\n", took);
+    CHECK(nresume(pi.hProcess) == 0);
+    CHECK(VirtualQueryEx(pi.hProcess, want, &m, sizeof m) == sizeof m && m.Protect == PAGE_EXECUTE_READ);
+    CHECK(VirtualProtectEx(pi.hProcess, want, 0x1000, PAGE_READONLY, &old) && old == PAGE_EXECUTE_READ);
     /* the second page: given back */
     CHECK(VirtualFreeEx(pi.hProcess, (BYTE *)want + 0x1000, 0x1000, MEM_DECOMMIT));
     CHECK(VirtualQueryEx(pi.hProcess, (BYTE *)want + 0x1000, &m, sizeof m) == sizeof m && m.State == MEM_RESERVE);

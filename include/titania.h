@@ -947,6 +947,10 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
 /* the process a memory call names (kernel32.cpp): 0 and *pid (0: this process), or the Win32 error (not a process
  * handle, `need` not granted) */
 DWORD tt_vm_target(HANDLE process, DWORD need, pid_t *pid);
+/* writes process memory (kernel32_ext.cpp): 0 or the Win32 error; unprotect: WriteProcessMemory's PAGE_EXECUTE(_READ)
+ * handling, else NtWriteVirtualMemory's */
+DWORD tt_vm_write(HANDLE process, void *addr, const void *buf, SIZE_T n, SIZE_T *done, bool unprotect);
+bool tt_proc_stopped(pid_t pid);   /* kernel32_ext.cpp: stopped as a whole (NtSuspendProcess) */
 NTSTATUS tt_vm_status(DWORD err, int op);   /* a memory call's Win32 error as the Nt call's status (kernel32.cpp) */
 bool tt_vm_mbi_native(const struct tt_vm_mbi &v, void *mbi);   /* as our MEMORY_BASIC_INFORMATION: false beyond our reach */
 DWORD tt_process_il(void);                    /* the integrity RID of this process's token (security.cpp) */

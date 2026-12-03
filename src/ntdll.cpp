@@ -17,6 +17,7 @@
 #include "hid.h"
 #include <dirent.h>
 #include <signal.h>
+#include <poll.h>
 #include <sys/syscall.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1739,6 +1740,14 @@ static WINAPI NTSTATUS_ process_signal(HANDLE h, int sig)
     if (pid == getpid()) return ST_NOT_SUPPORTED;
     int fd = (int)syscall(SYS_pidfd_open, pid, 0);
     int r = fd >= 0 ? (int)syscall(SYS_pidfd_send_signal, fd, sig, NULL, 0) : kill(pid, sig);
+    /* suspended when it returns, as on Windows (a stop is delivered asynchronously: a WriteProcessMemory right after it
+     * took the broker's path and waited for its timeout, review 179); at most 100 ms */
+    if (!r && sig == SIGSTOP)
+        for (int i = 0; i < 200 && !tt_proc_stopped(pid); i++) {
+            pollfd x = { fd, POLLIN, 0 };
+            if (fd >= 0 && poll(&x, 1, 0) > 0) break;   /* (ended) */
+            usleep(500);
+        }
     if (fd >= 0) close(fd);
     return r ? ST_ACCESS_DENIED : ST_SUCCESS;
 }
@@ -1751,12 +1760,16 @@ static WINAPI NTSTATUS_ tt_NtReadVirtualMemory(HANDLE h, const void *addr, void 
     if (rpm(h, addr, buf, n, done)) return ST_SUCCESS;
     return tt_get_last_error() == ERROR_PARTIAL_COPY ? (NTSTATUS_)0x8000000D /* STATUS_PARTIAL_COPY */ : ST_ACCESS_DENIED;
 }
+/* no protection changes (WriteProcessMemory's are its own): a page it cannot write is STATUS_PARTIAL_COPY with what was
+ * written (topic 179: it was WriteProcessMemory, which writes PAGE_EXECUTE_READ pages and ACCESS_DENIED for everything else) */
 static WINAPI NTSTATUS_ tt_NtWriteVirtualMemory(HANDLE h, void *addr, const void *buf, SIZE_T n, SIZE_T *done)
 {
-    typedef BOOL (WINAPI *wpm_t)(HANDLE, void *, const void *, SIZE_T, SIZE_T *);
-    static void *wpm_slot_; wpm_t const wpm = (wpm_t)tt_cached_builtin(&wpm_slot_, "kernel32", "WriteProcessMemory");
-    if (wpm(h, addr, buf, n, done)) return ST_SUCCESS;
-    return tt_get_last_error() == ERROR_PARTIAL_COPY ? (NTSTATUS_)0x8000000D : ST_ACCESS_DENIED;
+    switch (tt_vm_write(h, addr, buf, n, done, false)) {
+    case 0: return ST_SUCCESS;
+    case ERROR_PARTIAL_COPY: return (NTSTATUS_)0x8000000D;   /* STATUS_PARTIAL_COPY */
+    case ERROR_INVALID_HANDLE: return ST_INVALID_HANDLE;
+    default: return ST_ACCESS_DENIED;
+    }
 }
 
 TT_EXPORTS("ntdll", ntdll_section, TT_X(NtQuerySection), { "ZwQuerySection", (void *)tt_NtQuerySection },
