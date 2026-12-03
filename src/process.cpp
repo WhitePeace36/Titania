@@ -4057,11 +4057,12 @@ static void *win_main_thread_early(void *p)
 /* EOS Easy Anti-Cheat's bootstrapper starts its game the way it would under Proton: its Linux module reads
  * /proc/self/exe, takes it for Wine's preloader and runs "<exe> <dir>/<exe without -preloader> Z:\...\game.exe"
  * (traced under Proton 11: .../wine64-preloader .../wine64 ...). With the runtime under its own name it gives up
- * and the game never starts. So the bootstrapper's process runs as "wine64-preloader": the runtime's hard link
- * beside it (make, packaging/install.sh and the Steam tool ship it; a different file under that name is never
- * run). Only for the bootstrapper with TITANIA_EAC on (the default; tt_anticheat_launcher: 2), in the 64-bit runtime once a
- * 32-bit image has been handed on (review 117 L3: the 32-bit runtime has no wine64-preloader, it re-exec'd for nothing
- * and said it was missing), before anything is set up; the game it starts arrives through wine_cli_drop_loader.
+ * and the game never starts. So the bootstrapper's process runs under the preloader name of its runtime: the
+ * runtime's hard link beside it, "wine64-preloader" (64-bit) or "wine-preloader" (32-bit, as Proton's
+ * i386-unix/wine-preloader runs a 32-bit bootstrapper; make, packaging/install.sh and the Steam tool ship both; a
+ * different file under that name is never run). Only for the bootstrapper with TITANIA_EAC on (the default;
+ * tt_anticheat_launcher: 2), in the runtime of its image (a 32-bit image is handed on first: review 117 L3), before
+ * anything is set up; the game it starts arrives through wine_cli_drop_loader.
  * The file checked is the file run: execveat on the descriptor (review 117 L4: no stat-then-exec race). */
 /* a byte-identical copy of this runtime (review 117 L5: a Steam tool unpacked from a zip, or copied with cp -r or rsync
  * without -H, has a copy, not the hard link). fd: the copy, read with pread (its offset stays for execveat) */
@@ -4089,7 +4090,7 @@ static void eos_bootstrapper_as_preloader(char **argv)
     const char *base = strrchr(self, '/');
     if (!base || strstr(base, "-preloader")) return;   /* already */
     std::string pre(self, (size_t)(base - self));
-    pre += "/wine64-preloader";
+    pre += TT_64 ? "/wine64-preloader" : "/wine-preloader";
     struct stat me, st;
     int fd = open(pre.c_str(), O_RDONLY | O_CLOEXEC);
     if (stat("/proc/self/exe", &me) || fd < 0 || fstat(fd, &st) || ((st.st_dev != me.st_dev || st.st_ino != me.st_ino) && !same_bytes(fd, st, me))) {
@@ -4208,7 +4209,19 @@ static void run_in_other_runtime(char **argv, const char *exe)
         /* review 141 M1: the other runtime learns where this one is, so its handle broker accepts us (our parent: a
          * resume of its suspended start, DuplicateHandle into it) when we are not where it would look */
         char me_path[PATH_MAX];
-        if (realpath("/proc/self/exe", me_path)) setenv(TT_64 ? "TITANIA64" : "TITANIA32", me_path, 0);
+        if (realpath("/proc/self/exe", me_path)) {
+            /* under a preloader name (the EOS bootstrapper and the game it starts) the runtime's own name: later
+             * children run as titania, not as Wine's preloader (review 184 L1) */
+            char *sl = strrchr(me_path, '/');
+            size_t bl = sl ? strlen(sl) : 0, k = strlen("-preloader");
+            struct stat ts;
+            if (sl && bl > k && !strcmp(sl + bl - k, "-preloader") && (size_t)(sl - me_path) + sizeof "/titania" <= sizeof me_path) {
+                char own[PATH_MAX];
+                snprintf(own, sizeof own, "%.*s/titania", (int)(sl - me_path), me_path);
+                if (have_me && !stat(own, &ts) && ts.st_dev == me.st_dev && ts.st_ino == me.st_ino) strcpy(me_path, own);
+            }
+            setenv(TT_64 ? "TITANIA64" : "TITANIA32", me_path, 0);
+        }
         argv[0] = c;
         execv(c, argv);
     }
@@ -4392,7 +4405,7 @@ int main(int argc, char **argv)
         }
     }
     run_in_other_runtime(argv, exe_path);
-    if (TT_64 && launcher == 2) eos_bootstrapper_as_preloader(argv);   /* the image stays in this runtime */
+    if (launcher == 2) eos_bootstrapper_as_preloader(argv);   /* the image stays in this runtime */
     { extern void tt_address_space_init(const char *exe, char **argv); tt_address_space_init(exe_path, argv); }   /* before anything is mapped for the program */
     /* The program's main thread starts now and waits until the process is set up: its id is what a parent's
      * CreateProcess reports, and the parent waits for it (the setup below takes 3-6 ms, the start before it 7) */

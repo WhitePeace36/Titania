@@ -369,7 +369,7 @@ int tt_anticheat_launcher(const char *unix_exe)
 }
 
 /* ---- Easy Anti-Cheat for EOS: which processes are its, and the game process's record of its Windows process id
- * The EOS pieces (ntdll's wine_get_version, the reserved page, the run as wine64-preloader, the pid record) are for the
+ * The EOS pieces (ntdll's wine_get_version, the reserved page, the run as wine64-preloader / wine-preloader, the pid record) are for the
  * bootstrapper and the processes it starts (EAC_LAUNCHERDIR in their environment) only; every other program keeps
  * "Titania is not Wine" (maintainer decisions 19, 33). process.cpp names the program's kind once, before anything is
  * set up for it. */

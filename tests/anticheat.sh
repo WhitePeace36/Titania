@@ -305,34 +305,43 @@ ck "preloader + a program that is not Wine's loader runs that program" 'printf "
 out=$(cd "$B/tests" && HOME="$EMPTY" "$R" "Z:\\no\\such\\dir\\x.exe" 2>"$T/err"; echo "rc=$?")
 ck "a DOS path that names no file: cannot read" 'printf "%s" "$out" | grep -q "rc=2" && grep -q "cannot read" "$T/err"'
 # 15. ... which works only when the bootstrapper's own /proc/self/exe is a preloader: with the switch on it runs as
-#     the runtime's hard link "wine64-preloader" beside it (bug: it ran as .../titania, EAC's module exited instead
-#     of starting the game and the launcher hung). Never without the switch, never another program, never a
+#     the runtime's hard link beside it, "wine64-preloader" (64-bit) or "wine-preloader" (32-bit, as Proton's
+#     i386-unix/wine-preloader; bug: it ran as .../titania, EAC's module exited instead of starting the game and the
+#     launcher hung; a 32-bit bootstrapper always did). Never without the switch, never another program, never a
 #     different file under that name.
 BOOT=$T/game/start_protected_game.exe
+PRE=wine64-preloader; [ "$WARCH" = x86_64 ] || PRE=wine-preloader
 out=$(cd "$T/game" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 "$R" "$BOOT" cmdline a 2>"$T/err" | tr -d '\r')
-if [ "$WARCH" = x86_64 ]; then
-    ck "EOS bootstrapper with the switch: runs as wine64-preloader, same program and arguments" 'printf "%s" "$out" | grep -q "^SELF $(dirname "$R")/wine64-preloader$" && printf "%s" "$out" | grep -q "^ARGC 1$" && printf "%s" "$out" | grep -qi "^MODULE Z:.*start_protected_game.exe$"'
-fi
+ck "EOS bootstrapper with the switch: runs as $PRE, same program and arguments" 'printf "%s" "$out" | grep -q "^SELF $(dirname "$R")/$PRE$" && printf "%s" "$out" | grep -q "^ARGC 1$" && printf "%s" "$out" | grep -qi "^MODULE Z:.*start_protected_game.exe$"'
 out=$(cd "$T/game" && HOME="$EMPTY" "$R" "$BOOT" cmdline a 2>"$T/err" | tr -d '\r')
-if [ "$WARCH" = x86_64 ]; then
-    ck "EOS bootstrapper with no variable set: runs as wine64-preloader" 'printf "%s" "$out" | grep -q "^SELF $(dirname "$R")/wine64-preloader$" && printf "%s" "$out" | grep -q "^ARGC 1$"'
-fi
+ck "EOS bootstrapper with no variable set: runs as $PRE" 'printf "%s" "$out" | grep -q "^SELF $(dirname "$R")/$PRE$" && printf "%s" "$out" | grep -q "^ARGC 1$"'
 out=$(cd "$T/game" && HOME="$EMPTY" TITANIA_EAC=0 TITANIA_SYSCALL_DISPATCH=0 "$R" "$BOOT" cmdline 2>"$T/err" | tr -d '\r')
 ck "EOS bootstrapper with TITANIA_EAC=0: the runtime's own name" 'printf "%s" "$out" | grep -q "^SELF $R$"'
 out=$(cd "$B/tests" && HOME="$EMPTY" TITANIA_SYSCALL_DISPATCH=0 "$R" anticheat.exe cmdline 2>"$T/err" | tr -d '\r')
 ck "another program (Easy Anti-Cheat on by default): the runtime's own name" 'printf "%s" "$out" | grep -q "^SELF $R$"'
 RD=$T/rt; mkdir -p "$RD"; cp "$R" "$RD/titania"; cp "$(dirname "$R")/ntdll.so" "$RD/"
 out=$(cd "$T/game" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 "$RD/titania" "$BOOT" cmdline 2>"$T/err" | tr -d '\r')
-if [ "$WARCH" = x86_64 ]; then
-    ck "no wine64-preloader beside the runtime: said, the bootstrapper runs as it is" 'printf "%s" "$out" | grep -q "^SELF $RD/titania$" && grep -q "wine64-preloader is missing" "$T/err"'
-    printf '#!/bin/sh\necho IMPOSTOR\n' >"$RD/wine64-preloader"; chmod +x "$RD/wine64-preloader"
-    out=$(cd "$T/game" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 "$RD/titania" "$BOOT" cmdline 2>"$T/err" | tr -d '\r')
-    ck "a different file named wine64-preloader is not run" '! printf "%s" "$out" | grep -q IMPOSTOR && printf "%s" "$out" | grep -q "^SELF $RD/titania$" && grep -q "not this runtime" "$T/err"'
-    rm -f "$RD/wine64-preloader"; cp "$RD/titania" "$RD/wine64-preloader"   # review 117 L5: a copy (zip, cp -r), not a link
-    out=$(cd "$T/game" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 "$RD/titania" "$BOOT" cmdline 2>"$T/err" | tr -d '\r')
-    ck "a byte-identical copy named wine64-preloader is run" 'printf "%s" "$out" | grep -q "^SELF $RD/wine64-preloader$" && ! grep -q "not this runtime" "$T/err"'
-else   # the 32-bit runtime has no wine64-preloader: no attempt, no message (review 117 L3: "missing" on every start)
-    ck "32-bit runtime: the bootstrapper runs as it is, nothing said" 'printf "%s" "$out" | grep -q "^SELF $RD/titania$" && ! grep -q "wine64-preloader" "$T/err"'
+ck "no $PRE beside the runtime: said, the bootstrapper runs as it is" 'printf "%s" "$out" | grep -q "^SELF $RD/titania$" && grep -q "$PRE is missing" "$T/err"'
+printf '#!/bin/sh\necho IMPOSTOR\n' >"$RD/$PRE"; chmod +x "$RD/$PRE"
+out=$(cd "$T/game" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 "$RD/titania" "$BOOT" cmdline 2>"$T/err" | tr -d '\r')
+ck "a different file named $PRE is not run" '! printf "%s" "$out" | grep -q IMPOSTOR && printf "%s" "$out" | grep -q "^SELF $RD/titania$" && grep -q "not this runtime" "$T/err"'
+rm -f "$RD/$PRE"; cp "$RD/titania" "$RD/$PRE"   # review 117 L5: a copy (zip, cp -r), not a link
+out=$(cd "$T/game" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 "$RD/titania" "$BOOT" cmdline 2>"$T/err" | tr -d '\r')
+ck "a byte-identical copy named $PRE is run" 'printf "%s" "$out" | grep -q "^SELF $RD/$PRE$" && ! grep -q "not this runtime" "$T/err"'
+# 15b. A 32-bit bootstrapper started through the 64-bit runtime (Steam's entry point) is handed to the 32-bit runtime
+#     and runs as its wine-preloader there (review 117 L3: it ran as i386/titania), and the game it starts from there
+#     ("<i386>/wine-preloader <i386>/wine Z:\...\game.exe", here a 64-bit one) goes on to the 64-bit runtime.
+B32=$(dirname "$R")32
+if [ "$WARCH" = x86_64 ] && [ -x "$B32/titania" ] && [ -f "$B32/tests/anticheat.exe" ]; then
+    mkdir -p "$T/game32"; cp "$B32/tests/anticheat.exe" "$T/game32/start_protected_game.exe"
+    out=$(cd "$T/game32" && HOME="$EMPTY" "$R" "$T/game32/start_protected_game.exe" cmdline a 2>"$T/err" | tr -d '\r')
+    ck "32-bit EOS bootstrapper through the 64-bit runtime: runs as the 32-bit wine-preloader" 'printf "%s" "$out" | grep -q "^SELF $B32/wine-preloader$" && printf "%s" "$out" | grep -q "^ARGC 1$" && printf "%s" "$out" | grep -qi "^MODULE Z:.*start_protected_game.exe$"'
+    out=$(cd "$T" && HOME="$EMPTY" TITANIA_SYSCALL_DISPATCH=0 "$B32/wine-preloader" "$B32/wine" "$EXE" cmdline one 2>"$T/err" | tr -d '\r')
+    ck "32-bit wine-preloader wine Z:\\...\\x64.exe: the 64-bit program runs in the 64-bit runtime" 'printf "%s" "$out" | grep -q "^SELF $R$" && printf "%s" "$out" | grep -qi "^MODULE Z:.*anticheat.exe$" && printf "%s" "$out" | grep -q "^ARGC 1$"'
+    # ... and a 32-bit program that game starts runs as the 32-bit titania, not as Wine's preloader (review 184 L1)
+    EXE32=$(w "$(cd "$B32/tests" && pwd)/anticheat.exe")
+    out=$(cd "$T" && HOME="$EMPTY" TITANIA_SYSCALL_DISPATCH=0 "$B32/wine-preloader" "$B32/wine" "$EXE" launch "\"$EXE32\" cmdline" 2>"$T/err" | tr -d '\r')
+    ck "a 32-bit child of that game runs as the 32-bit titania" 'printf "%s" "$out" | grep -q "^SELF $B32/titania$" && ! printf "%s" "$out" | grep -q "^SELF .*preloader$"'
 fi
 # 16. Processes running under a preloader name, or as this runtime's file under another name, stay in the process
 #     list in a dev tree whose path has no "titania" (review 117 M2: .../Titania/build/wine64-preloader counted as

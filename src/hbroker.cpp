@@ -183,7 +183,7 @@ bool peer_same_ns(pid_t pid)
     return (uint64_t)st.st_ino == tt_pidns_id();
 }
 /* The Titania runtimes a peer may run (S1): this one and the other architecture's (tt_other_runtime_candidates), by
- * file (dev, inode: also the "wine64-preloader" hard link) and by path. Set up once (runtimes_once) before the first
+ * file (dev, inode: also the "wine64-preloader"/"wine-preloader" hard link) and by path. Set up once (runtimes_once) before the first
  * check, read-only after that. */
 struct rt_file { dev_t dev; ino_t ino; char path[PATH_MAX]; };
 rt_file runtimes[8];
@@ -212,15 +212,20 @@ void runtimes_init()
         n_runtimes++;
     };
     add("/proc/self/exe", true);
-    /* this runtime's directory under both names (L2: across an upgrade, "<dir>/wine64-preloader (deleted)" is the
-     * runtime as much as "<dir>/titania (deleted)", and a listener running as wine64-preloader knows "titania") */
-    static char cand[4][PATH_MAX], own[2][PATH_MAX];   /* (the listener's small stack) */
+    /* this runtime's directory under both names (L2: across an upgrade, "<dir>/wine64-preloader (deleted)" or
+     * ".../wine-preloader (deleted)" is the runtime as much as "<dir>/titania (deleted)", and a listener running as a
+     * preloader knows "titania") */
+    static char cand[4][PATH_MAX], own[3][PATH_MAX];   /* (the listener's small stack) */
     if (n_runtimes && runtimes[0].path[0]) {
         const char *sl = strrchr(runtimes[0].path, '/');
         int dl = sl ? (int)(sl - runtimes[0].path) : 0;
         snprintf(own[0], PATH_MAX, "%.*s/titania", dl, runtimes[0].path);
-        snprintf(own[1], PATH_MAX, "%.*s/wine64-preloader", dl, runtimes[0].path);
-        for (char *o : { own[0], own[1] }) {
+        snprintf(own[1], PATH_MAX, "%.*s/%s", dl, runtimes[0].path, TT_64 ? "wine64-preloader" : "wine-preloader");
+        /* and the other runtime's preloader in the installed layout (review 184 L3; its titania is a candidate) */
+        int pl = dl;   /* the parent of this runtime's directory: compared with /proc/<pid>/exe, so no ".." */
+        while (pl > 0 && runtimes[0].path[pl - 1] != '/') pl--;
+        snprintf(own[2], PATH_MAX, "%.*s%s", pl, runtimes[0].path, TT_64 ? "i386/wine-preloader" : "x86_64/wine64-preloader");
+        for (char *o : { own[0], own[1], own[2] }) {
             if (!strcmp(o, runtimes[0].path) || n_runtimes >= 8) continue;
             rt_file &r = runtimes[n_runtimes++];   /* by path alone: the file there may be the new one of an upgrade */
             snprintf(r.path, PATH_MAX, "%s", o); r.dev = (dev_t)-1; r.ino = (ino_t)-1;
