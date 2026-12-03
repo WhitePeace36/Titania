@@ -14,7 +14,11 @@ process exit, are folded into a new snapshot (temp file + rename) with the next 
 epoch is older than its snapshot (a crash between the two renames) is ignored. Volatile keys
 (`REG_OPTION_VOLATILE`, `HKLM\HARDWARE`) never reach a snapshot: they stay in the log, which
 records the boot it belongs to, so they are gone after a reboot.
-`HKCR` is `HKLM\Software\Classes`, `HKCU` is `HKU\.Default`; sign-extended predefined
+`HKCR` is Windows' merged view of `HKCU\Software\Classes` over `HKLM\Software\Classes`: a key
+opened through it has both halves (either may be missing; a half created later, or re-created, is found; the handle is deleted only when the half it was opened on is); values
+and subkeys are the union with the user's winning, writes go to the user's key when it exists, a
+new key goes where the deepest existing part of its path is (HKLM on a tie), a delete takes the
+user's key first. `HKCU` is `HKU\.Default`; sign-extended predefined
 handles (`0xFFFFFFFF80000002`, as 64-bit code passes them) are normalised.
 **WOW64 views** as on Windows 7 and later: a 32-bit process sees `HKLM\Software` through
 `Software\Wow6432Node`, except the keys Microsoft lists as shared (Policies, Clients, Fonts,

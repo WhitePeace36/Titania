@@ -10,8 +10,8 @@
  *   into a new snapshot (tmp + rename). See "the change log" below.
  * - Volatile keys (REG_OPTION_VOLATILE, HKLM\HARDWARE) are shared but never written to a snapshot;
  *   the log they are in belongs to one boot.
- * - HKCR is HKLM\Software\Classes (the per-user merge is not modelled), and HKCU maps
- *   to HKEY_USERS\.Default.
+ * - HKCR is Windows' merged view of HKCU\Software\Classes over HKLM\Software\Classes (see "HKEY_CLASSES_ROOT"),
+ *   and HKCU maps to HKEY_USERS\.Default.
  * - WOW64 views: 32-bit processes see HKLM\Software through Software\Wow6432Node (shared keys
  *   apart), as on Windows 7+; see "WOW64 registry views".
  * - Open keys are real kernel-object handles (TT_OBJ_KEY), so CloseHandle works too.
@@ -25,6 +25,7 @@
 #include "titania.h"
 #include "fingerprint.h"
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 #include <wctype.h>
@@ -171,8 +172,10 @@ void record(OpKind kind, Key *k, const Value *v = nullptr)
 
 /* ---- change notifications (RegNotifyChangeKeyValue); reg.lock held ---- */
 enum : DWORD { NOTIFY_NAME = 1, NOTIFY_ATTRIBUTES = 2, NOTIFY_LAST_SET = 4, NOTIFY_SECURITY = 8 };
-struct Watch { Key *key; bool subtree; DWORD filter; tt_object *event; };
+struct Watch { Key *key, *key2; bool subtree; DWORD filter; tt_object *event; };   /* key2: an HKCR key's HKLM half */
 std::vector<Watch> watches;
+/* bumped by every change of a key's subkeys: an HKCR handle with a missing half looks for it again then */
+uint32_t key_births;
 void fire(size_t i)
 {
     tt_object *ev = watches[i].event;
@@ -182,18 +185,19 @@ void fire(size_t i)
 }
 void notify(Key *k, DWORD what)
 {
+    if (what & NOTIFY_NAME) key_births++;
     for (size_t i = 0; i < watches.size();) {
         const Watch &w = watches[i];
         bool hit = false;
         if (w.filter & what) {
-            if (w.key == k) hit = true;
-            else if (w.subtree) for (Key *a = k->parent; a && !hit; a = a->parent) hit = a == w.key;
+            if (w.key == k || w.key2 == k) hit = true;
+            else if (w.subtree) for (Key *a = k->parent; a && !hit; a = a->parent) hit = a == w.key || (w.key2 && a == w.key2);
         }
         if (hit) fire(i); else i++;
     }
 }
 /* a deleted key completes every notification pending on it */
-void notify_deleted(Key *k) { for (size_t i = 0; i < watches.size();) if (watches[i].key == k) fire(i); else i++; }
+void notify_deleted(Key *k) { for (size_t i = 0; i < watches.size();) if (watches[i].key == k || watches[i].key2 == k) fire(i); else i++; }
 
 Key *child(Key *k, const u16 &name, bool create, bool *created = nullptr, bool vol = false)
 {
@@ -1379,7 +1383,7 @@ void seed_defaults()
     walk(m, u"System\\CurrentControlSet\\Services\\Dnscache\\Parameters", true);
     Key *desk = walk(reg.current_user, u"Control Panel\\Desktop", true);
     if (!has(desk, u"LogPixels")) set_dword(desk, u"LogPixels", 96);
-    walk(reg.current_user, u"Software", true);
+    walk(reg.current_user, u"Software\\Classes", true);   /* HKCR's user half: Windows always has it */
     Key *intl = walk(reg.current_user, u"Control Panel\\International", true);
     if (!has(intl, u"LocaleName")) { set_sz(intl, u"LocaleName", "en-US"); set_sz(intl, u"sDecimal", "."); }
     /* the profile directory process.cpp gives USERPROFILE */
@@ -1452,7 +1456,6 @@ Key *root_key(HANDLE h)
     if (h == HKEY_LOCAL_MACHINE) return &reg.machine;
     if (h == HKEY_CURRENT_USER) return reg.current_user;
     if (h == HKEY_USERS) return &reg.users;
-    if (h == HKEY_CLASSES_ROOT) return walk(&reg.machine, u"Software\\Classes", true);
     if (h == HKEY_CURRENT_CONFIG) return walk(&reg.machine, u"System\\CurrentControlSet\\Hardware Profiles\\Current", true);
     return nullptr;
 }
@@ -1475,16 +1478,81 @@ const int NATIVE_VIEW = 32;
 const int NATIVE_VIEW = 64;
 #endif
 
-/* resolve an HKEY (predefined or opened) to a node and its view; caller holds reg.lock */
-Key *key_of(HANDLE h, int *view = nullptr)
+/* ---- HKEY_CLASSES_ROOT -------------------------------------------------------------------
+ * Windows' merged view: HKCU\Software\Classes over HKLM\Software\Classes. A key opened through HKCR
+ * (or a key below one) has two halves at the same path below each Classes key, the user's and the
+ * machine's, either of them missing; the 32-bit view's Wow6432Node redirection applies to each half.
+ * - Reads: values and subkeys are the union, the user's half winning a name both have.
+ * - Writes go to the key the handle stands for: the user's half when it exists, else the machine's
+ *   (values set, deleted; security; notifications watch both halves). A half created after the open
+ *   (by any process) is found on the next call, as on Windows: key_births says when to look.
+ * - A new key goes to the hive where the deepest existing part of its path is, HKLM on a tie
+ *   (kernelbase's best ancestor). Keys are not access-checked here, so an unelevated process gets
+ *   HKLM too, where Windows would deny it.
+ * - Delete removes the user's key first, then (a second delete) the machine's.
+ * - With HKCR overridden (RegOverridePredefKey) the override is a plain key. */
+struct Cr { bool on = false; Key *user = nullptr, *mach = nullptr; };
+
+/* HKLM\Software\Classes (made when missing), HKCU\Software\Classes (nullptr when missing) */
+Key *classes_cache[2];
+Key *classes_of(int hive)
 {
+    Key *&c = classes_cache[hive];
+    if (c && !c->deleted) return c;
+    c = walk(hive ? reg.current_user : &reg.machine, u"Software\\Classes", hive == 0);
+    return c;
+}
+/* the key at k's path below the other hive's Classes key (nullptr: none) */
+Key *counterpart(Key *k, int hive)
+{
+    Key *from = classes_of(k->hive), *to = classes_of(hive);
+    if (!from || !to) return nullptr;
+    std::vector<Key *> chain;
+    for (Key *a = k; a != from; a = a->parent) { if (!a) return nullptr; chain.push_back(a); }
+    Key *cur = to;
+    for (size_t i = chain.size(); i-- > 0 && cur; ) cur = child(cur, chain[i]->name, false);
+    return cur;
+}
+bool hkcr_overridden() { return overrides[0] && !overrides[0]->deleted; }
+
+/* resolve an HKEY (predefined or opened) to a node and its view; caller holds reg.lock. An HKCR key
+ * resolves to the key it stands for (the user's half if there is one); cr gets both halves. */
+bool key_gone;   /* key_of found an open key that was deleted */
+LONG no_key() { return key_gone ? ERROR_KEY_DELETED : ERROR_INVALID_HANDLE; }
+Key *key_of(HANDLE h, int *view = nullptr, Cr *cr = nullptr)
+{
+    key_gone = false;
     refresh_all();   /* other processes' changes first */
+    if (predefined(h) == HKEY_CLASSES_ROOT && !hkcr_overridden()) {
+        if (view) *view = NATIVE_VIEW;
+        Key *u = classes_of(1), *m = classes_of(0);
+        if (cr) { cr->on = true; cr->user = u; cr->mach = m; }
+        return u ? u : m;
+    }
     if (Key *r = root_key(h)) { if (view) *view = NATIVE_VIEW; return r; }
     tt::Ref o = tt::handle(h, TT_OBJ_KEY);
     if (!o) return nullptr;
-    Key *k = (Key *)o->u.key.node;
     if (view) *view = o->u.key.view ? o->u.key.view : NATIVE_VIEW;
-    return k->deleted ? nullptr : k;
+    Key *k = (Key *)o->u.key.node;
+    if (o->u.key.cr) {
+        /* the half the handle was opened on decides whether the key is deleted; the other half is
+         * looked for again when it is missing or deleted (re-registered: deleted, then created again) */
+        Key *m = (Key *)o->u.key.mnode;
+        Key *prim = o->u.key.cr_user ? k : m;
+        if (!prim || prim->deleted) { key_gone = true; return nullptr; }
+        Key *&other = o->u.key.cr_user ? m : k;
+        if ((!other || other->deleted) && o->u.key.cr_gen != key_births) {
+            o->u.key.cr_gen = key_births;
+            other = counterpart(prim, o->u.key.cr_user ? 0 : 1);
+            if (o->u.key.cr_user) o->u.key.mnode = m; else o->u.key.node = k;
+        }
+        if (k && k->deleted) k = nullptr;
+        if (m && m->deleted) m = nullptr;
+        if (cr) { cr->on = true; cr->user = k; cr->mach = m; }
+        return k ? k : m;
+    }
+    if (k->deleted) { key_gone = true; return nullptr; }
+    return k;
 }
 
 HANDLE new_handle(Key *k, int view = NATIVE_VIEW)
@@ -1492,6 +1560,17 @@ HANDLE new_handle(Key *k, int view = NATIVE_VIEW)
     tt_object *o = tt_object_new(TT_OBJ_KEY);
     o->u.key.node = k;
     o->u.key.view = view;
+    return tt_handle_alloc(o);
+}
+HANDLE new_cr_handle(Key *user, Key *mach, int view)
+{
+    tt_object *o = tt_object_new(TT_OBJ_KEY);
+    o->u.key.node = user;
+    o->u.key.mnode = mach;
+    o->u.key.view = view;
+    o->u.key.cr = true;
+    o->u.key.cr_user = user != nullptr;   /* the half it is opened on: the user's when it has one */
+    o->u.key.cr_gen = key_births;
     return tt_handle_alloc(o);
 }
 
@@ -1778,34 +1857,15 @@ LONG copy_out(const std::vector<uint8_t> &data, DWORD type, DWORD *ptype, BYTE *
 
 bool is_predefined(HANDLE h) { return ((ULONG_PTR)predefined(h) & 0xFFFFFFF0u) == 0x80000000u && (ULONG_PTR)predefined(h) <= 0x80000006u; }
 
-/* RegOpenKeyEx/RegCreateKeyEx. A subkey starting with a backslash is ERROR_BAD_PATHNAME (HKCR, a
- * merged view on Windows, skips it); RegOpenKeyEx of a predefined key without a subkey returns the
- * predefined key itself; a non-volatile key cannot be created below a volatile one. */
-LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWORD *disp, bool vol, DWORD sam)
+/* the key sub below p in a view, created (with its parents) when missing and create is set */
+LONG find_key(Key *p, const char16_t *sub, int view, bool create, bool vol, Key **out, bool *created)
 {
-    if (!out) return ERROR_INVALID_PARAMETER;
-    tt::ScopedLock l(reg.lock);
-    int pview;
-    Key *p = key_of(parent, &pview);
-    if (!p) { *out = nullptr; return ERROR_INVALID_HANDLE; }
-    int view = open_view(sam, pview);
-    if (sub && *sub == u'\\') {
-        if (predefined(parent) != HKEY_CLASSES_ROOT) { *out = nullptr; return ERROR_BAD_PATHNAME; }
-        while (*sub == u'\\') sub++;
-        if (!*sub && !create) { *out = new_handle(p, view); return ERROR_SUCCESS; }
-    }
-    if (!create && (!sub || !*sub) && is_predefined(parent)) { *out = parent; return ERROR_SUCCESS; }
+    *out = nullptr; *created = false;
     u16 buf;
     resolve(p, sub, view, &p, &sub, buf);   /* the 32-bit view: where the path really leads */
-    Key *k = walk(p, sub, false);
-    if (k || !create) {
-        if (!k) { *out = nullptr; return ERROR_FILE_NOT_FOUND; }
-        if (disp) *disp = 2 /* REG_OPENED_EXISTING_KEY */;
-        *out = new_handle(k, view);
-        return ERROR_SUCCESS;
-    }
+    if ((*out = walk(p, sub, false)) || !create) return *out ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
     Txn t(p->hive);
-    if (p->deleted) { *out = nullptr; return ERROR_KEY_DELETED; }
+    if (p->deleted) return ERROR_KEY_DELETED;
     /* the deepest key that exists: a volatile one takes only volatile subkeys */
     Key *a = p;
     for (const char16_t *s = sub; *s;) {
@@ -1817,11 +1877,75 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
         if (!c) break;
         a = c; s = e;
     }
-    if (a->vol && !vol && !mount_of(a)) { *out = nullptr; return ERROR_CHILD_MUST_BE_VOLATILE; }
+    if (a->vol && !vol && !mount_of(a)) return ERROR_CHILD_MUST_BE_VOLATILE;
+    Key *k = walk(p, sub, true, created, vol);
+    if (!k) return ERROR_FILE_NOT_FOUND;
+    if (*created) touch(k);
+    *out = k;
+    return ERROR_SUCCESS;
+}
+/* how deep below its Classes key the deepest existing key on the way from p to sub lies (-1: p is gone) */
+int existing_depth(Key *p, const char16_t *sub, int view)
+{
+    if (!p) return -1;
+    u16 buf;
+    resolve(p, sub, view, &p, &sub, buf);
+    Key *a = p;
+    for (const char16_t *s = sub; s && *s;) {
+        while (*s == u'\\') s++;
+        if (!*s) break;
+        const char16_t *e = s;
+        while (*e && *e != u'\\') e++;
+        Key *c = child(a, u16(s, e - s), false);
+        if (!c) break;
+        a = c; s = e;
+    }
+    int d = 0;
+    for (Key *root = classes_of(a->hive); a && a != root; a = a->parent) d++;
+    return d;
+}
+
+/* RegOpenKeyEx/RegCreateKeyEx. A subkey starting with a backslash is ERROR_BAD_PATHNAME (HKCR, a
+ * merged view on Windows, skips it); RegOpenKeyEx of a predefined key without a subkey returns the
+ * predefined key itself; a non-volatile key cannot be created below a volatile one. */
+LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWORD *disp, bool vol, DWORD sam)
+{
+    if (!out) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock l(reg.lock);
+    int pview;
+    Cr cr;
+    Key *p = key_of(parent, &pview, &cr);
+    if (!p) { *out = nullptr; return no_key(); }
+    int view = open_view(sam, pview);
+    if (sub && *sub == u'\\') {
+        if (predefined(parent) != HKEY_CLASSES_ROOT) { *out = nullptr; return ERROR_BAD_PATHNAME; }
+        while (*sub == u'\\') sub++;
+        if (!*sub && !create) { *out = cr.on ? new_cr_handle(cr.user, cr.mach, view) : new_handle(p, view); return ERROR_SUCCESS; }
+    }
+    if (!create && (!sub || !*sub) && is_predefined(parent)) { *out = parent; return ERROR_SUCCESS; }
+    Key *k = nullptr;
     bool created = false;
-    k = walk(p, sub, true, &created, vol);
-    if (!k) { *out = nullptr; return ERROR_FILE_NOT_FOUND; }
-    if (created) touch(k);
+    LONG r;
+    if (cr.on) {
+        /* HKCR: both halves; a new key where the deepest existing part of its path is (HKLM on a tie) */
+        Key *u = nullptr, *m = nullptr;
+        if (cr.user) find_key(cr.user, sub, view, false, false, &u, &created);
+        if (cr.mach) find_key(cr.mach, sub, view, false, false, &m, &created);
+        if (u || m) {
+            if (disp) *disp = 2 /* REG_OPENED_EXISTING_KEY */;
+            *out = new_cr_handle(u, m, view);
+            return ERROR_SUCCESS;
+        }
+        if (!create) { *out = nullptr; return ERROR_FILE_NOT_FOUND; }
+        bool user = existing_depth(cr.user, sub, view) > existing_depth(cr.mach, sub, view);
+        r = find_key(user ? cr.user : cr.mach, sub, view, true, vol, &k, &created);
+        if (r) { *out = nullptr; return r; }
+        if (disp) *disp = created ? 1 /* REG_CREATED_NEW_KEY */ : 2 /* REG_OPENED_EXISTING_KEY */;
+        *out = user ? new_cr_handle(k, nullptr, view) : new_cr_handle(nullptr, k, view);
+        return ERROR_SUCCESS;
+    }
+    r = find_key(p, sub, view, create, vol, &k, &created);
+    if (r) { *out = nullptr; return r; }
     if (disp) *disp = created ? 1 /* REG_CREATED_NEW_KEY */ : 2 /* REG_OPENED_EXISTING_KEY */;
     *out = new_handle(k, view);
     return ERROR_SUCCESS;
@@ -1899,15 +2023,91 @@ Key *sub_key(Key *p, int view, const char16_t *sub)
     resolve(p, sub, view, &p, &sub, buf);
     return walk(p, sub, false);
 }
+/* ... below an opened key, through HKCR's halves (the user's first) */
+Key *sub_key(Key *p, const Cr &cr, int view, const char16_t *sub)
+{
+    if (!cr.on) return sub_key(p, view, sub);
+    Key *k = cr.user ? sub_key(cr.user, view, sub) : nullptr;
+    return k ? k : cr.mach ? sub_key(cr.mach, view, sub) : nullptr;
+}
+/* HKCR: a half again once its hive is caught up (another process may have made or deleted it) */
+void cr_recheck(Cr &cr, int hive)
+{
+    Key *&h = hive ? cr.user : cr.mach;
+    Key *o = hive ? cr.mach : cr.user;
+    if (h && h->deleted) h = nullptr;
+    if (!h && o && !o->deleted) h = counterpart(o, hive);
+}
+/* the key sub names below p (p itself when empty), with the lock of the hive it lives in taken (t) so
+ * the lookup sees other processes' changes. Plain keys lock p's hive first. An HKCR key may be the
+ * user's or the machine's, so look it up, lock its hive, look it up again, and retry when it moved. */
+LONG locked_sub(Key *p, Cr &cr, int view, const char16_t *sub, std::optional<Txn> &t, Key **out)
+{
+    if (!cr.on) {
+        t.emplace(p->hive);
+        if (p->deleted) return ERROR_KEY_DELETED;
+        *out = sub && *sub ? sub_key(p, view, sub) : p;
+        return *out ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
+    }
+    auto look = [&] { return sub && *sub ? sub_key(p, cr, view, sub) : cr.user ? cr.user : cr.mach; };
+    for (int i = 0; i < 3; i++) {
+        Key *k = look();
+        if (!k) return ERROR_FILE_NOT_FOUND;
+        t.reset();
+        t.emplace(k->hive);
+        cr_recheck(cr, k->hive);
+        if (!cr.user && !cr.mach) return ERROR_KEY_DELETED;
+        Key *again = look();
+        if (!again) return ERROR_FILE_NOT_FOUND;
+        if (again->hive == k->hive) { *out = again; return ERROR_SUCCESS; }
+    }
+    return ERROR_FILE_NOT_FOUND;
+}
+/* a value of k, or of the HKLM half of an HKCR key (the user's half wins) */
+const Value *find_value(Key *k, const Cr &cr, const char16_t *name)
+{
+    u16 l = lower(name ? u16(name) : u16());
+    auto it = k->values.find(l);
+    if (it != k->values.end()) return &it->second;
+    if (cr.on && cr.mach && cr.mach != k) {
+        it = cr.mach->values.find(l);
+        if (it != cr.mach->values.end()) return &it->second;
+    }
+    return nullptr;
+}
+/* the idx-th entry of the union of two maps by lowercase name (a's entry where both have one): HKCR's
+ * subkeys and values. b may be nullptr. Returns nullptr past the end; *count (if set) gets the size. */
+template <class T>
+const T *merged_at(const std::map<u16, T> &a, const std::map<u16, T> *b, size_t idx, size_t *count = nullptr)
+{
+    if (!b || b == &a) {
+        if (count) *count = a.size();
+        if (idx >= a.size()) return nullptr;
+        auto it = a.begin(); std::advance(it, idx); return &it->second;
+    }
+    auto ia = a.begin(), ib = b->begin();
+    size_t n = 0;
+    const T *hit = nullptr;
+    while (ia != a.end() || ib != b->end()) {
+        const T *cur;
+        if (ib == b->end() || (ia != a.end() && ia->first < ib->first)) cur = &(ia++)->second;
+        else if (ia == a.end() || ib->first < ia->first) cur = &(ib++)->second;
+        else { cur = &ia->second; ++ia; ++ib; }
+        if (n++ == idx) { hit = cur; if (!count) return hit; }
+    }
+    if (count) *count = n;
+    return hit;
+}
 
 LONG query_value(HANDLE h, const char16_t *name, DWORD *type, BYTE *data, DWORD *len, bool ansi)
 {
     tt::ScopedLock l(reg.lock);
-    Key *k = key_of(h);
-    if (!k) return ERROR_INVALID_HANDLE;
-    auto it = k->values.find(lower(name ? u16(name) : u16()));
-    if (it == k->values.end()) return ERROR_FILE_NOT_FOUND;
-    const Value &v = it->second;
+    Cr cr;
+    Key *k = key_of(h, nullptr, &cr);
+    if (!k) return no_key();
+    const Value *found = find_value(k, cr, name);
+    if (!found) return ERROR_FILE_NOT_FOUND;
+    const Value &v = *found;
     if (ansi && is_string_type(v.type)) return copy_out(to_ansi(v.data), v.type, type, data, len);
     return copy_out(v.data, v.type, type, data, len);
 }
@@ -1916,7 +2116,7 @@ LONG set_value(HANDLE h, const char16_t *name, DWORD type, const BYTE *data, DWO
 {
     tt::ScopedLock l(reg.lock);
     Key *k = key_of(h);
-    if (!k) return ERROR_INVALID_HANDLE;
+    if (!k) return no_key();
     Txn t(k->hive);
     if (k->deleted) return ERROR_KEY_DELETED;
     Value v; v.name = name ? u16(name) : u16(); v.type = type;
@@ -1999,15 +2199,15 @@ LONG enum_key(HANDLE h, DWORD idx, char16_t *name, DWORD *nlen, uint64_t *ft, bo
 {
     if (!nlen) return ERROR_INVALID_PARAMETER;
     tt::ScopedLock l(reg.lock);
-    Key *k = key_of(h);
-    if (!k) return ERROR_INVALID_HANDLE;
-    if (idx >= k->children.size()) return ERROR_NO_MORE_ITEMS;
-    auto it = k->children.begin();
-    std::advance(it, idx);
-    const u16 &n = it->second->name;
+    Cr cr;
+    Key *k = key_of(h, nullptr, &cr);
+    if (!k) return no_key();
+    Key *const *c = merged_at(k->children, cr.on && cr.mach ? &cr.mach->children : nullptr, idx);
+    if (!c) return ERROR_NO_MORE_ITEMS;
+    const u16 &n = (*c)->name;
     /* too small (for the name, or a class buffer of size 0: keys have no class here): nothing is
      * written and the length stays as passed (Windows); the write time is reported */
-    if (ft) *ft = it->second->write_time;
+    if (ft) *ft = (*c)->write_time;
     if (ansi) {
         std::string s = ansi_of(n);
         if (*nlen <= s.size() || (cls_buf && cls_len && !*cls_len)) return ERROR_MORE_DATA;
@@ -2026,12 +2226,12 @@ LONG enum_key(HANDLE h, DWORD idx, char16_t *name, DWORD *nlen, uint64_t *ft, bo
 LONG enum_value(HANDLE h, DWORD idx, char16_t *name, char *aname, DWORD *nlen, DWORD *type, BYTE *data, DWORD *dlen, bool ansi)
 {
     tt::ScopedLock l(reg.lock);
-    Key *k = key_of(h);
-    if (!k) return ERROR_INVALID_HANDLE;
-    if (idx >= k->values.size()) return ERROR_NO_MORE_ITEMS;
-    auto it = k->values.begin();
-    std::advance(it, idx);
-    const Value &v = it->second;
+    Cr cr;
+    Key *k = key_of(h, nullptr, &cr);
+    if (!k) return no_key();
+    const Value *found = merged_at(k->values, cr.on && cr.mach ? &cr.mach->values : nullptr, idx);
+    if (!found) return ERROR_NO_MORE_ITEMS;
+    const Value &v = *found;
     if (data && !dlen) return ERROR_INVALID_PARAMETER;
     std::string s = ansi ? ansi_of(v.name) : std::string();
     size_t nsz = ansi ? s.size() : v.name.size();
@@ -2056,14 +2256,15 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0)
 {
     tt::ScopedLock l(reg.lock);
     int view;
-    Key *p = key_of(h, &view);
-    if (!p) return ERROR_INVALID_HANDLE;
-    Txn t(p->hive);
-    if (p->deleted) return ERROR_KEY_DELETED;
-    Key *k = sub && *sub ? sub_key(p, open_view(sam, view), sub) : p;
-    if (!k) return ERROR_FILE_NOT_FOUND;
+    Cr cr;
+    Key *p = key_of(h, &view, &cr);
+    if (!p) return no_key();
+    /* HKCR: the user's key if there is one, else the machine's */
+    std::optional<Txn> t;
+    Key *k;
+    if (LONG r = locked_sub(p, cr, open_view(sam, view), sub, t, &k)) return r;
     if (!tree && !k->children.empty()) return ERROR_ACCESS_DENIED;   /* RegDeleteKey requires no subkeys */
-    if (tree && k == p) {   /* RegDeleteTree(h, NULL): delete contents, keep key */
+    if (tree && !(sub && *sub)) {   /* RegDeleteTree(h, NULL): delete contents, keep key */
         record(OP_CLEAR, k);
         for (auto &c : k->children) free_tree(c.second);
         k->children.clear(); k->values.clear(); touch(k);
@@ -2175,9 +2376,10 @@ LONG copy_tree(HANDLE hsrc, const char16_t *sub, HANDLE hdst)
 {
     tt::ScopedLock l(reg.lock);
     int view;
-    Key *s = key_of(hsrc, &view);
+    Cr cr;
+    Key *s = key_of(hsrc, &view, &cr);
     if (!s) return ERROR_INVALID_HANDLE;
-    if (sub && *sub && !(s = sub_key(s, view, sub))) return ERROR_FILE_NOT_FOUND;
+    if (sub && *sub && !(s = sub_key(s, cr, view, sub))) return ERROR_FILE_NOT_FOUND;
     Key *d = key_of(hdst);
     if (!d) return ERROR_INVALID_HANDLE;
     Key *copy = clone(s);   /* the destination may lie inside the source */
@@ -2194,12 +2396,12 @@ LONG rename_key(HANDLE h, const char16_t *sub, const char16_t *to)
     if (!h && !sub && !to) return ERROR_INVALID_PARAMETER;
     tt::ScopedLock l(reg.lock);
     int view;
-    Key *p = key_of(h, &view);
-    if (!p) return ERROR_INVALID_HANDLE;
-    Txn t(p->hive);
-    if (p->deleted) return ERROR_KEY_DELETED;
-    Key *k = sub && *sub ? sub_key(p, view, sub) : p;
-    if (!k) return ERROR_FILE_NOT_FOUND;
+    Cr cr;
+    Key *p = key_of(h, &view, &cr);
+    if (!p) return no_key();
+    std::optional<Txn> t;
+    Key *k;
+    if (LONG r = locked_sub(p, cr, view, sub, t, &k)) return r;
     if (!to || !*to) return ERROR_INVALID_PARAMETER;
     for (const char16_t *c = to; *c; c++) if (*c == u'\\') return ERROR_INVALID_PARAMETER;
     bool mounted = false;
@@ -2347,12 +2549,12 @@ LONG load_mui_string(HANDLE h, const char16_t *value, WCHAR *buf, DWORD bytes, D
     std::vector<uint8_t> raw;
     {
         tt::ScopedLock l(reg.lock);
-        Key *k = key_of(h);
+        Cr cr;
+        Key *k = key_of(h, nullptr, &cr);
         if (!k) return ERROR_INVALID_HANDLE;
-        auto it = k->values.find(lower(value ? u16(value) : u16()));
-        if (it == k->values.end()) return ERROR_FILE_NOT_FOUND;
-        if ((it->second.type != REG_SZ && it->second.type != REG_EXPAND_SZ) || it->second.data.empty()) return ERROR_FILE_NOT_FOUND;
-        raw = it->second.data;
+        const Value *v = find_value(k, cr, value);
+        if (!v || (v->type != REG_SZ && v->type != REG_EXPAND_SZ) || v->data.empty()) return ERROR_FILE_NOT_FOUND;
+        raw = v->data;
     }
     raw.push_back(0); raw.push_back(0);
     const WCHAR *s = (const WCHAR *)raw.data();
@@ -2491,7 +2693,7 @@ static WINAPI LONG tt_RegFlushKey(HANDLE k)
 {
     tt::ScopedLock l(reg.lock);
     Key *key = key_of(k);
-    if (!key) return ERROR_INVALID_HANDLE;
+    if (!key) return no_key();
     if (reg.hv[key->hive].log_fd >= 0) fdatasync(reg.hv[key->hive].log_fd);
     save_mounts();
     return ERROR_SUCCESS;
@@ -2556,7 +2758,7 @@ static WINAPI LONG tt_RegSetKeyValueW(HANDLE k, LPCWSTR sub, LPCWSTR n, DWORD t,
 static WINAPI LONG tt_RegDeleteValueW(HANDLE k, LPCWSTR n)
 {
     tt::ScopedLock l(reg.lock);
-    Key *key = key_of(k); if (!key) return ERROR_INVALID_HANDLE;
+    Key *key = key_of(k); if (!key) return no_key();
     Txn t(key->hive);
     if (key->deleted) return ERROR_KEY_DELETED;
     Value gone; gone.name = n ? u16((const char16_t *)n) : u16();
@@ -2600,16 +2802,23 @@ static WINAPI LONG tt_RegQueryInfoKeyW(HANDLE k, LPWSTR cls, DWORD *cl, DWORD *r
 {
     (void)res;
     tt::ScopedLock l(reg.lock);
-    Key *key = key_of(k); if (!key) return ERROR_INVALID_HANDLE;
+    Cr cr;
+    Key *key = key_of(k, nullptr, &cr); if (!key) return no_key();
     if (cls && cl && *cl) cls[0] = 0;
     if (cl) *cl = 0;
     DWORD ms = 0, mvn = 0, mvd = 0;
-    for (auto &c : key->children) if (c.second->name.size() > ms) ms = (DWORD)c.second->name.size();
-    for (auto &v : key->values) { if (v.second.name.size() > mvn) mvn = (DWORD)v.second.name.size(); if (v.second.data.size() > mvd) mvd = (DWORD)v.second.data.size(); }
-    if (nsub) *nsub = (DWORD)key->children.size();
+    Key *other = cr.on && cr.mach && cr.mach != key ? cr.mach : nullptr;   /* HKCR: the union of both halves */
+    for (Key *h : { key, other }) {
+        if (!h) continue;
+        for (auto &c : h->children) if (c.second->name.size() > ms) ms = (DWORD)c.second->name.size();
+        for (auto &v : h->values) { if (v.second.name.size() > mvn) mvn = (DWORD)v.second.name.size(); if (v.second.data.size() > mvd) mvd = (DWORD)v.second.data.size(); }
+    }
+    size_t nk = key->children.size(), nv = key->values.size();
+    if (other) { merged_at(key->children, &other->children, SIZE_MAX, &nk); merged_at(key->values, &other->values, SIZE_MAX, &nv); }
+    if (nsub) *nsub = (DWORD)nk;
     if (maxsub) *maxsub = ms;
     if (maxcls) *maxcls = 0;
-    if (nval) *nval = (DWORD)key->values.size();
+    if (nval) *nval = (DWORD)nv;
     if (maxvn) *maxvn = mvn;
     if (maxvd) *maxvd = mvd;
     if (sd) *sd = 0;
@@ -2676,9 +2885,10 @@ static WINAPI LONG tt_RegNotifyChangeKeyValue(HANDLE k, BOOL subtree, DWORD filt
     if (!ev) return ERROR_INVALID_HANDLE;
     {
         tt::ScopedLock l(reg.lock);
-        Key *key = key_of(k);
+        Cr cr;
+        Key *key = key_of(k, nullptr, &cr);
         if (!key || key->deleted) { if (own) tt_handle_close(own); return key ? ERROR_KEY_DELETED : ERROR_INVALID_HANDLE; }
-        watches.push_back({ key, subtree != FALSE, filter & 0xF, ev.release() });
+        watches.push_back({ key, cr.on && cr.mach != key ? cr.mach : nullptr, subtree != FALSE, filter & 0xF, ev.release() });
         start_watcher();
     }
     if (own) {

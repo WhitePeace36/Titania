@@ -611,7 +611,10 @@ typedef struct tt_object {
         struct { int pidfd; pid_t pid, ppid; DWORD status; bool exited, peb_gave_up, setup_gave_up; struct tt_spawn_shared *shared; uint32_t job_id;
                  uint32_t ctrl_group; bool ctrl_console; struct tt_object *main_thread; } process;   /* spawn.cpp; ppid: the parent, taken while the process lived; ctrl_*: our child's console process group, attached to our console;
                  * main_thread: the primary thread's object while it waits for the process end to learn its exit code (the monitor's reference) */
-        struct { void *node; int view; } key; /* registry key (registry.cpp): its node and WOW64 view (32/64) */
+        /* registry key (registry.cpp): its node and WOW64 view (32/64); cr: opened through HKEY_CLASSES_ROOT, node is
+         * the HKCU\Software\Classes half and mnode the HKLM one; cr_user: opened on the user's half (else the HKLM one); the
+         * other half may be NULL or deleted, looked for again when cr_gen is stale */
+        struct { void *node; int view; void *mnode; uint32_t cr_gen; bool cr, cr_user; } key;
         struct { void *data; void (*destroy)(void *); int kind; } custom;
         struct { void *port; uint32_t queued; } iocp;   /* iocp.cpp; queued: packets waiting (a wait on the port: signaled) */
     } u;

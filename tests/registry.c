@@ -132,6 +132,14 @@ static int child_mode(int argc, char **argv)
         if (!r) RegCloseKey(k);
         return (r == 0) == (argv[2][0] == '1') ? 0 : 1;
     }
+    if (!strcmp(argv[1], "child-restore")) {   /* restores SHARED from argv[3] for argv[2] ms (test_lookup_race) */
+        DWORD end = GetTickCount() + (DWORD)atoi(argv[2]);
+        HKEY k;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, SHARED, 0, KEY_ALL_ACCESS, &k)) return 1;
+        while ((int)(end - GetTickCount()) > 0) RegRestoreKeyA(k, argv[3], 0);
+        RegCloseKey(k);
+        return 0;
+    }
     if (!strcmp(argv[1], "child-delkey")) { swprintf(name, 64, SHARED L"\\%hs", argv[2]); return RegDeleteKeyW(HKEY_LOCAL_MACHINE, name) ? 1 : 0; }
     if (!strcmp(argv[1], "child-loaded")) {   /* a loaded hive is part of every process's registry */
         DWORD d = 0, l = 4;
@@ -377,8 +385,56 @@ static void test_live(void)
     DWORD v = 1;
     LONG e = RegSetValueExW(k, L"x", 0, REG_DWORD, (BYTE *)&v, 4);
     CHECK(e == ERROR_KEY_DELETED || e == ERROR_INVALID_HANDLE, "write to a key another process deleted: %ld", e);
+    /* the rest of what a deleted key answers ERROR_KEY_DELETED (Wine test_deleted_key; was ERROR_INVALID_HANDLE) */
+    HKEY k2;
+    CHECK(RegOpenKeyExW(k, L"x", 0, KEY_READ, &k2) == ERROR_KEY_DELETED, "open below a deleted key");
+    CHECK(RegCreateKeyExW(k, L"x", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k2, NULL) == ERROR_KEY_DELETED, "create below a deleted key");
+    CHECK(RegFlushKey(k) == ERROR_KEY_DELETED, "flush a deleted key");
+    CHECK(RegDeleteKeyW(k, L"x") == ERROR_KEY_DELETED, "delete below a deleted key");
+    CHECK(RegRenameKey(k, L"x", L"y") == ERROR_KEY_DELETED, "rename below a deleted key");
     RegCloseKey(k);
     RegDeleteTreeW(HKEY_LOCAL_MACHINE, SHARED); RegDeleteKeyW(HKEY_LOCAL_MACHINE, SHARED);
+}
+
+/* delete and rename look their key up under the hive lock (review 152 R1: the lookup ran before the
+ * lock, so a key another process deleted while it held the lock was renamed as a dead node:
+ * ERROR_KEY_DELETED from RegRenameKey on a live parent, which Windows never answers). The other
+ * process holds the lock for long: RegRestoreKey of a few thousand keys, which also deletes X. */
+static void test_lookup_race(void)
+{
+    HKEY k, src, s2; char file[MAX_PATH], tmp[MAX_PATH], arg[MAX_PATH + 32];
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, SHARED); RegDeleteKeyW(HKEY_LOCAL_MACHINE, SHARED);
+    RegDeleteTreeA(HKEY_LOCAL_MACHINE, "Software\\TitaniaRaceSrc"); RegDeleteKeyA(HKEY_LOCAL_MACHINE, "Software\\TitaniaRaceSrc");
+    CHECK(RegCreateKeyA(HKEY_LOCAL_MACHINE, "Software\\TitaniaRaceSrc", &src) == 0, "race: source key");
+    for (int i = 0; i < 50; i++) { snprintf(arg, sizeof arg, "a%d", i); if (!RegCreateKeyA(src, arg, &s2)) RegCloseKey(s2); }
+    CHECK(RegCreateKeyA(HKEY_LOCAL_MACHINE, "Software\\TitaniaRaceTmp", &s2) == 0 && RegCopyTreeA(src, NULL, s2) == 0, "race: copy");
+    for (int i = 0; i < 40; i++) { snprintf(arg, sizeof arg, "c%d", i); HKEY d; if (!RegCreateKeyA(src, arg, &d)) { RegCopyTreeA(s2, NULL, d); RegCloseKey(d); } }
+    RegCloseKey(s2); RegDeleteTreeA(HKEY_LOCAL_MACHINE, "Software\\TitaniaRaceTmp"); RegDeleteKeyA(HKEY_LOCAL_MACHINE, "Software\\TitaniaRaceTmp");
+    GetTempPathA(MAX_PATH, tmp);
+    snprintf(file, sizeof file, "%stitania_race.dat", tmp);
+    DeleteFileA(file);
+    CHECK(RegSaveKeyA(src, file, NULL) == 0, "race: save the source tree");
+    RegCloseKey(src);
+    CHECK(RegCreateKeyExW(HKEY_LOCAL_MACHINE, SHARED, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL) == 0, "race: parent key");
+    snprintf(arg, sizeof arg, "child-restore 1500 %s", file);
+    HANDLE c = spawn_self(arg);
+    CHECK(c != NULL, "race: spawn child-restore");
+    int bad = 0, ok_n = 0, nf = 0;
+    while (c && WaitForSingleObject(c, 0) == WAIT_TIMEOUT) {
+        HKEY x;
+        if (!RegCreateKeyW(k, L"X", &x)) RegCloseKey(x);
+        LONG r = RegRenameKey(k, L"X", L"X");
+        if (r == 0) ok_n++; else if (r == ERROR_FILE_NOT_FOUND) nf++; else bad++;
+        if (!RegCreateKeyW(k, L"X", &x)) RegCloseKey(x);
+        r = RegDeleteKeyW(k, L"X");
+        if (r && r != ERROR_FILE_NOT_FOUND) bad++;
+    }
+    if (c) CloseHandle(c);
+    CHECK(!bad, "race: rename/delete while another process restores the parent: %d bad, %d ok, %d not found", bad, ok_n, nf);
+    RegCloseKey(k);
+    DeleteFileA(file);
+    RegDeleteTreeW(HKEY_LOCAL_MACHINE, SHARED); RegDeleteKeyW(HKEY_LOCAL_MACHINE, SHARED);
+    RegDeleteTreeA(HKEY_LOCAL_MACHINE, "Software\\TitaniaRaceSrc"); RegDeleteKeyA(HKEY_LOCAL_MACHINE, "Software\\TitaniaRaceSrc");
 }
 
 /* the prefix's files, through Z: */
@@ -1035,6 +1091,226 @@ static void test_wow64_migration(void)
 
 /* registry.exe bench: ns per RegOpenKeyEx+RegCloseKey (HKLM path, and relative below an open key) and
  * per RegQueryValueEx (best of 5 rounds) */
+/* ---- HKEY_CLASSES_ROOT as Windows merges it: HKCU\Software\Classes over HKLM\Software\Classes (review
+ * K2.6: HKCR was HKLM\Software\Classes alone, so per-user file associations and COM servers, what
+ * unelevated installers write, were invisible through HKCR) ---- */
+#define UCLS "Software\\Classes\\TitaniaCls"
+static char *sz(HKEY k, const char *sub, const char *name, char *buf, DWORD size)
+{
+    buf[0] = 0;
+    if (RegGetValueA(k, sub, name, RRF_RT_REG_SZ, NULL, buf, &size)) strcpy(buf, "<none>");
+    return buf;
+}
+static void put_sz(HKEY k, const char *sub, const char *name, const char *v) { RegSetKeyValueA(k, sub, name, REG_SZ, v, (DWORD)strlen(v) + 1); }
+static void hkcr_clean(void)
+{
+    RegDeleteTreeA(HKEY_CURRENT_USER, UCLS); RegDeleteTreeA(HKEY_LOCAL_MACHINE, UCLS);
+    RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\Classes\\Wow6432Node\\CLSID\\{0C7B1D7E-2A9F-4E8B-8C21-5B3A6D9E1F47}");
+    RegDeleteTreeA(HKEY_LOCAL_MACHINE, "Software\\Classes\\Wow6432Node\\CLSID\\{0C7B1D7E-2A9F-4E8B-8C21-5B3A6D9E1F47}");
+    RegDeleteKeyExA(HKEY_CURRENT_USER, "Software\\Classes\\CLSID\\{0C7B1D7E-2A9F-4E8B-8C21-5B3A6D9E1F47}", KEY_WOW64_64KEY, 0);
+    RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\Classes\\CLSID\\{0C7B1D7E-2A9F-4E8B-8C21-5B3A6D9E1F47}", KEY_WOW64_64KEY, 0);
+}
+/* an HKCR handle's halves (review 152 R2): the half it was opened on decides ERROR_KEY_DELETED, the
+ * other one is looked for again when it is missing or deleted */
+static void test_hkcr_halves(void)
+{
+    HKEY cr, k; char b[64]; DWORD n;
+    hkcr_clean();
+    /* HKCU\Software\Classes is there in every process, as on Windows (R3: it was not seeded, so HKCR
+     * re-walked it on every call); a process that starts without it makes it */
+    CHECK(RegRenameKey(HKEY_CURRENT_USER, L"Software\\Classes", L"TitaniaClassesSaved") == 0, "halves: set the user classes aside");
+    CHECK(run_self("child-nop x") == 0, "halves: child-nop");
+    CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Classes", 0, KEY_READ, &k) == 0, "halves: a new process seeds HKCU\\Software\\Classes");
+    RegCloseKey(k);
+    RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\Classes"); RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\Classes");
+    CHECK(RegRenameKey(HKEY_CURRENT_USER, L"Software\\TitaniaClassesSaved", L"Classes") == 0, "halves: user classes back");
+
+    /* both halves; the machine's is re-registered (deleted, then created again) under the open handle */
+    put_sz(HKEY_CURRENT_USER, UCLS, "u", "1");
+    put_sz(HKEY_LOCAL_MACHINE, UCLS, "m", "1");
+    CHECK(RegOpenKeyExA(HKEY_CLASSES_ROOT, "TitaniaCls", 0, KEY_READ, &cr) == 0, "halves: open both");
+    CHECK(!strcmp(sz(cr, NULL, "m", b, sizeof b), "1"), "halves: machine value '%s'", b);
+    RegDeleteTreeA(HKEY_LOCAL_MACHINE, UCLS); RegDeleteKeyA(HKEY_LOCAL_MACHINE, UCLS);
+    CHECK(!strcmp(sz(cr, NULL, "m", b, sizeof b), "<none>"), "halves: machine half deleted '%s'", b);
+    put_sz(HKEY_LOCAL_MACHINE, UCLS, "m", "2");
+    CHECK(!strcmp(sz(cr, NULL, "m", b, sizeof b), "2"), "halves: the re-registered machine half is seen '%s'", b);
+    CHECK(!strcmp(sz(cr, NULL, "u", b, sizeof b), "1"), "halves: user value kept '%s'", b);
+    RegCloseKey(cr);
+    hkcr_clean();
+
+    /* opened on the machine half; a user half made later, then deleted: the handle still has the
+     * machine key (it returned ERROR_KEY_DELETED) */
+    put_sz(HKEY_LOCAL_MACHINE, UCLS, "m", "1");
+    CHECK(RegOpenKeyExA(HKEY_CLASSES_ROOT, "TitaniaCls", 0, KEY_READ, &cr) == 0, "halves: open machine only");
+    put_sz(HKEY_CURRENT_USER, UCLS, "u", "1");
+    CHECK(!strcmp(sz(cr, NULL, "u", b, sizeof b), "1"), "halves: later user half seen '%s'", b);
+    RegDeleteTreeA(HKEY_CURRENT_USER, UCLS); RegDeleteKeyA(HKEY_CURRENT_USER, UCLS);
+    CHECK(!strcmp(sz(cr, NULL, "m", b, sizeof b), "1"), "halves: machine value after the user half went '%s'", b);
+    n = sizeof b;
+    CHECK(RegEnumValueA(cr, 0, b, &n, NULL, NULL, NULL, NULL) == 0 && !strcmp(b, "m"), "halves: enum after the user half went");
+    /* ... and the key it was opened on deleted: ERROR_KEY_DELETED */
+    RegDeleteKeyA(HKEY_LOCAL_MACHINE, UCLS);
+    n = sizeof b;
+    CHECK(RegEnumValueA(cr, 0, b, &n, NULL, NULL, NULL, NULL) == ERROR_KEY_DELETED, "halves: machine half deleted");
+    RegCloseKey(cr);
+    hkcr_clean();
+}
+static void test_hkcr(void)
+{
+    HKEY cr, sub, k; char b[64]; LONG r; DWORD disp, n, nsub, nval, maxsub;
+    hkcr_clean();
+    CHECK(RegOpenKeyExA(HKEY_CLASSES_ROOT, "TitaniaCls", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND, "hkcr: missing key");
+
+    /* a per-user class only: HKCR shows it, writes through HKCR land in HKCU */
+    put_sz(HKEY_CURRENT_USER, UCLS, "v1", "user");
+    r = RegOpenKeyExA(HKEY_CLASSES_ROOT, "TitaniaCls", 0, KEY_READ | KEY_WRITE, &cr);
+    CHECK(r == 0, "hkcr: a per-user class opens through HKCR: %ld", r);
+    if (r) { hkcr_clean(); return; }
+    CHECK(!strcmp(sz(cr, NULL, "v1", b, sizeof b), "user"), "hkcr: user value '%s'", b);
+    CHECK(!strcmp(sz(HKEY_CLASSES_ROOT, "TitaniaCls", "v1", b, sizeof b), "user"), "hkcr: RegGetValue through HKCR '%s'", b);
+    CHECK(RegSetValueExA(cr, "v0", 0, REG_SZ, (const BYTE *)"cr", 3) == 0, "hkcr: set value");
+    CHECK(!strcmp(sz(HKEY_CURRENT_USER, UCLS, "v0", b, sizeof b), "cr"), "hkcr: the value went to HKCU '%s'", b);
+    CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, UCLS, 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND, "hkcr: nothing in HKLM");
+
+    /* the machine half appears later (the handle finds it): values and subkeys are the union, the user's win */
+    put_sz(HKEY_LOCAL_MACHINE, UCLS, "v1", "machine");
+    put_sz(HKEY_LOCAL_MACHINE, UCLS, "v2", "machine2");
+    CHECK(!strcmp(sz(cr, NULL, "v1", b, sizeof b), "user"), "hkcr: the user's value hides the machine's: '%s'", b);
+    CHECK(!strcmp(sz(cr, NULL, "v2", b, sizeof b), "machine2"), "hkcr: a value only the machine half has: '%s'", b);
+    CHECK(!strcmp(sz(HKEY_CLASSES_ROOT, "TitaniaCls", "v2", b, sizeof b), "machine2"), "hkcr: ... through HKCR '%s'", b);
+    CHECK(!strcmp(sz(cr, NULL, "nope", b, sizeof b), "<none>"), "hkcr: a value neither half has");
+    RegCreateKeyA(HKEY_CURRENT_USER, UCLS "\\A", &k); RegCloseKey(k);
+    RegCreateKeyA(HKEY_CURRENT_USER, UCLS "\\B", &k); RegCloseKey(k);
+    RegCreateKeyA(HKEY_LOCAL_MACHINE, UCLS "\\A", &k); RegCloseKey(k);
+    RegCreateKeyA(HKEY_LOCAL_MACHINE, UCLS "\\Cee", &k); RegCloseKey(k);
+    {
+        const char *want_keys[] = { "A", "B", "Cee" }, *want_vals[] = { "v0", "v1", "v2" };
+        for (DWORD i = 0; i < 3; i++) {
+            CHECK(!RegEnumKeyA(cr, i, b, sizeof b) && !strcmp(b, want_keys[i]), "hkcr: subkey %lu '%s'", i, b);
+            n = sizeof b;
+            CHECK(!RegEnumValueA(cr, i, b, &n, NULL, NULL, NULL, NULL) && !strcmp(b, want_vals[i]) && n == 2, "hkcr: value %lu '%s'", i, b);
+        }
+        CHECK(RegEnumKeyA(cr, 3, b, sizeof b) == ERROR_NO_MORE_ITEMS, "hkcr: no 4th subkey (A only once)");
+        n = sizeof b;
+        CHECK(RegEnumValueA(cr, 3, b, &n, NULL, NULL, NULL, NULL) == ERROR_NO_MORE_ITEMS, "hkcr: no 4th value (v1 only once)");
+        /* the value the union reports for v1 is the user's */
+        DWORD type, dl = sizeof b; char nm[8]; n = sizeof nm;
+        CHECK(!RegEnumValueA(cr, 1, nm, &n, NULL, &type, (BYTE *)b, &dl) && !strcmp(b, "user"), "hkcr: enumerated v1 is the user's '%s'", b);
+        nsub = nval = maxsub = 0;
+        CHECK(!RegQueryInfoKeyA(cr, NULL, NULL, NULL, &nsub, &maxsub, NULL, &nval, NULL, NULL, NULL, NULL) && nsub == 3 && nval == 3 && maxsub == 3,
+              "hkcr: RegQueryInfoKey counts the union: %lu subkeys (max %lu), %lu values", nsub, maxsub, nval);
+    }
+
+    /* writes: an existing value goes to the user's key; a new key where its parent is (HKLM on a tie) */
+    CHECK(RegSetValueExA(cr, "v2", 0, REG_SZ, (const BYTE *)"cr", 3) == 0, "hkcr: overwrite v2");
+    CHECK(!strcmp(sz(HKEY_CURRENT_USER, UCLS, "v2", b, sizeof b), "cr"), "hkcr: v2 written to HKCU '%s'", b);
+    CHECK(!strcmp(sz(HKEY_LOCAL_MACHINE, UCLS, "v2", b, sizeof b), "machine2"), "hkcr: HKLM's v2 kept '%s'", b);
+    r = RegCreateKeyExA(cr, "New", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &sub, &disp);
+    CHECK(r == 0 && disp == REG_CREATED_NEW_KEY, "hkcr: create below a key both halves have: %ld disp %lu", r, disp);
+    if (!r) { RegSetValueExA(sub, "x", 0, REG_SZ, (const BYTE *)"new", 4); RegCloseKey(sub); }
+    CHECK(!strcmp(sz(HKEY_LOCAL_MACHINE, UCLS "\\New", "x", b, sizeof b), "new"), "hkcr: the new key is in HKLM '%s'", b);
+    CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, UCLS "\\New", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND, "hkcr: ... not in HKCU");
+    r = RegCreateKeyExA(HKEY_CLASSES_ROOT, "TitaniaCls\\B\\Deep\\er", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &sub, &disp);
+    CHECK(r == 0 && disp == REG_CREATED_NEW_KEY, "hkcr: create below a user-only key: %ld", r);
+    if (!r) RegCloseKey(sub);
+    CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, UCLS "\\B\\Deep\\er", 0, KEY_READ, &k) == 0, "hkcr: it is in HKCU (its parent is only there)");
+    RegCloseKey(k);
+    CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, UCLS "\\B", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND, "hkcr: ... and HKLM got no B");
+    r = RegCreateKeyExA(HKEY_CLASSES_ROOT, "TitaniaCls\\A", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &sub, &disp);
+    CHECK(r == 0 && disp == REG_OPENED_EXISTING_KEY, "hkcr: create of an existing key opens it: %ld disp %lu", r, disp);
+    if (!r) RegCloseKey(sub);
+
+    /* a key opened from the machine half alone finds the user half created later */
+    CHECK(RegOpenKeyExA(cr, "Cee", 0, KEY_READ | KEY_WRITE, &sub) == 0, "hkcr: open machine-only Cee");
+    put_sz(HKEY_LOCAL_MACHINE, UCLS "\\Cee", "who", "machine");
+    CHECK(!strcmp(sz(sub, NULL, "who", b, sizeof b), "machine"), "hkcr: Cee machine value '%s'", b);
+    put_sz(HKEY_CURRENT_USER, UCLS "\\Cee", "who", "user");
+    CHECK(!strcmp(sz(sub, NULL, "who", b, sizeof b), "user"), "hkcr: the later user half wins '%s'", b);
+    CHECK(RegSetValueExA(sub, "w", 0, REG_SZ, (const BYTE *)"1", 2) == 0, "hkcr: set through Cee");
+    CHECK(!strcmp(sz(HKEY_CURRENT_USER, UCLS "\\Cee", "w", b, sizeof b), "1"), "hkcr: ... went to the user half '%s'", b);
+    RegCloseKey(sub);
+
+    /* RegDeleteKey through HKCR: the user's key first, then the machine's */
+    CHECK(RegDeleteKeyA(cr, "A") == 0, "hkcr: delete A (user)");
+    CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, UCLS "\\A", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND, "hkcr: HKCU A gone");
+    CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, UCLS "\\A", 0, KEY_READ, &k) == 0, "hkcr: HKLM A kept"); RegCloseKey(k);
+    CHECK(RegOpenKeyExA(cr, "A", 0, KEY_READ, &k) == 0, "hkcr: A still visible (machine)"); RegCloseKey(k);
+    CHECK(RegDeleteKeyA(cr, "A") == 0, "hkcr: delete A again (machine)");
+    CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, UCLS "\\A", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND, "hkcr: HKLM A gone");
+    CHECK(RegDeleteKeyA(cr, "A") == ERROR_FILE_NOT_FOUND, "hkcr: a third delete finds nothing");
+    CHECK(RegDeleteKeyA(cr, "B") == ERROR_ACCESS_DENIED, "hkcr: RegDeleteKey of a key with subkeys");
+
+    /* change notifications on an HKCR key see both halves */
+    {
+        HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+        CHECK(RegNotifyChangeKeyValue(cr, FALSE, REG_NOTIFY_CHANGE_LAST_SET, ev, TRUE) == 0, "hkcr: notify");
+        put_sz(HKEY_LOCAL_MACHINE, UCLS, "v9", "m");
+        CHECK(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0, "hkcr: a machine half change signals");
+        CloseHandle(ev);
+    }
+
+    /* the key a handle stood for was deleted: ERROR_KEY_DELETED; a new open sees the machine's key */
+    RegDeleteTreeA(HKEY_CURRENT_USER, UCLS);
+    CHECK(RegEnumKeyA(cr, 0, b, sizeof b) == ERROR_KEY_DELETED, "hkcr: enum on a deleted user half");
+    n = sizeof b;
+    CHECK(RegEnumValueA(cr, 0, b, &n, NULL, NULL, NULL, NULL) == ERROR_KEY_DELETED, "hkcr: enum values on a deleted user half");
+    RegCloseKey(cr);
+    CHECK(RegOpenKeyExA(HKEY_CLASSES_ROOT, "TitaniaCls", 0, KEY_READ, &cr) == 0, "hkcr: reopen");
+    CHECK(!strcmp(sz(cr, NULL, "v1", b, sizeof b), "machine"), "hkcr: machine v1 now '%s'", b);
+    CHECK(!RegEnumKeyA(cr, 0, b, sizeof b) && !strcmp(b, "Cee") && RegEnumKeyA(cr, 1, b, sizeof b) == 0 && !strcmp(b, "New") &&
+          RegEnumKeyA(cr, 2, b, sizeof b) == ERROR_NO_MORE_ITEMS, "hkcr: machine subkeys only");
+    RegCloseKey(cr);
+
+    /* RegOverridePredefKey(HKCR): a plain key until restored */
+    CHECK(RegCreateKeyA(HKEY_CURRENT_USER, "Software\\TitaniaCrOverride", &k) == 0, "hkcr: override target");
+    CHECK(RegOverridePredefKey(HKEY_CLASSES_ROOT, k) == 0, "hkcr: override");
+    CHECK(RegOpenKeyExA(HKEY_CLASSES_ROOT, "TitaniaCls", 0, KEY_READ, &sub) == ERROR_FILE_NOT_FOUND, "hkcr: overridden HKCR is the override key");
+    put_sz(HKEY_CLASSES_ROOT, "Captured", "v", "1");
+    CHECK(RegOverridePredefKey(HKEY_CLASSES_ROOT, NULL) == 0, "hkcr: restore");
+    CHECK(!strcmp(sz(k, "Captured", "v", b, sizeof b), "1"), "hkcr: the write went below the override");
+    CHECK(RegOpenKeyExA(HKEY_CLASSES_ROOT, "TitaniaCls", 0, KEY_READ, &sub) == 0, "hkcr: merged again"); RegCloseKey(sub);
+    RegCloseKey(k);
+    RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\TitaniaCrOverride"); RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\TitaniaCrOverride");
+
+    /* RegOpenUserClassesRoot: the user's half alone */
+    put_sz(HKEY_CURRENT_USER, UCLS, "u", "1");
+    CHECK(RegOpenUserClassesRoot(NULL, 0, KEY_READ, &k) == 0, "hkcr: RegOpenUserClassesRoot");
+    CHECK(!strcmp(sz(k, "TitaniaCls", "u", b, sizeof b), "1"), "hkcr: user classes root has the user's value");
+    CHECK(!strcmp(sz(k, "TitaniaCls", "v1", b, sizeof b), "<none>"), "hkcr: ... but not the machine's");
+    RegCloseKey(k);
+    CHECK(RegOpenUserClassesRoot(NULL, 1, KEY_READ, &k) == ERROR_INVALID_PARAMETER, "hkcr: RegOpenUserClassesRoot options");
+
+    /* WOW64: both halves redirect CLSID to Classes\Wow6432Node in the 32-bit view */
+    {
+        const char *g = "CLSID\\{0C7B1D7E-2A9F-4E8B-8C21-5B3A6D9E1F47}";
+        put_sz(HKEY_CURRENT_USER, "Software\\Classes\\Wow6432Node\\CLSID\\{0C7B1D7E-2A9F-4E8B-8C21-5B3A6D9E1F47}", "who", "user32");
+        put_sz(HKEY_LOCAL_MACHINE, "Software\\Classes\\Wow6432Node\\CLSID\\{0C7B1D7E-2A9F-4E8B-8C21-5B3A6D9E1F47}", "m", "machine32");
+        RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\Classes\\CLSID\\{0C7B1D7E-2A9F-4E8B-8C21-5B3A6D9E1F47}", 0, NULL, 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, NULL, &k, NULL);
+        RegSetValueExA(k, "who", 0, REG_SZ, (const BYTE *)"user64", 7); RegCloseKey(k);
+        CHECK(RegOpenKeyExA(HKEY_CLASSES_ROOT, g, 0, KEY_READ | KEY_WOW64_32KEY, &k) == 0, "hkcr: 32-bit CLSID");
+        CHECK(!strcmp(sz(k, NULL, "who", b, sizeof b), "user32"), "hkcr: 32-bit view user half '%s'", b);
+        CHECK(!strcmp(sz(k, NULL, "m", b, sizeof b), "machine32"), "hkcr: 32-bit view machine half '%s'", b);
+        RegCloseKey(k);
+        CHECK(RegOpenKeyExA(HKEY_CLASSES_ROOT, g, 0, KEY_READ | KEY_WOW64_64KEY, &k) == 0, "hkcr: 64-bit CLSID");
+        CHECK(!strcmp(sz(k, NULL, "who", b, sizeof b), "user64"), "hkcr: 64-bit view user half '%s'", b);
+        CHECK(!strcmp(sz(k, NULL, "m", b, sizeof b), "<none>"), "hkcr: the 64-bit view lacks the 32-bit machine value");
+        RegCloseKey(k);
+        /* a new 32-bit class key below HKCR goes to HKLM's Wow6432Node */
+        CHECK(RegCreateKeyExA(HKEY_CLASSES_ROOT, "CLSID\\{0C7B1D7E-2A9F-4E8B-8C21-5B3A6D9E1F47}\\InprocServer32", 0, NULL, 0, KEY_ALL_ACCESS | KEY_WOW64_32KEY, NULL, &k, &disp) == 0 &&
+              disp == REG_CREATED_NEW_KEY, "hkcr: create 32-bit InprocServer32");
+        RegCloseKey(k);
+        CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Classes\\Wow6432Node\\CLSID\\{0C7B1D7E-2A9F-4E8B-8C21-5B3A6D9E1F47}\\InprocServer32", 0, KEY_READ, &k) == 0,
+              "hkcr: ... in HKLM's Wow6432Node (its parent exists in both: HKLM)");
+        RegCloseKey(k);
+    }
+
+    /* failing cases */
+    CHECK(RegOpenKeyExA(HKEY_CLASSES_ROOT, "TitaniaCls\\NoSuch", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND, "hkcr: missing subkey");
+    CHECK(RegDeleteKeyA(HKEY_CLASSES_ROOT, "TitaniaCls\\NoSuch") == ERROR_FILE_NOT_FOUND, "hkcr: delete a missing subkey");
+    CHECK(RegQueryValueExA(HKEY_CLASSES_ROOT, "no such value", NULL, NULL, NULL, NULL) == ERROR_FILE_NOT_FOUND, "hkcr: missing value at the root");
+    hkcr_clean();
+}
+
 static int bench(void)
 {
     LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f);
@@ -1060,6 +1336,27 @@ static int bench(void)
     }
     printf("BENCH %d-bit: RegOpenKeyEx(HKLM\\...\\CurrentVersion)+Close %.0f ns, relative open+Close %.0f ns, RegQueryValueEx %.0f ns\n",
            (int)(sizeof(void *) * 8), best_open, best_rel, best_query);
+    /* COM activation's lookups: HKCR\CLSID\{clsid}\InprocServer32 (a machine registration) */
+    {
+        const WCHAR *path = L"CLSID\\{7D1A0C3E-5B2F-4C6A-9E8D-0A1B2C3D4E5F}\\InprocServer32";
+        RegSetKeyValueW(HKEY_LOCAL_MACHINE, L"Software\\Classes\\CLSID\\{7D1A0C3E-5B2F-4C6A-9E8D-0A1B2C3D4E5F}\\InprocServer32", NULL, REG_SZ, L"bench.dll", 20);
+        double best_cr = 1e30, best_crget = 1e30;
+        for (int round = 0; round < 5; round++) {
+            HKEY k;
+            QueryPerformanceCounter(&a);
+            for (int i = 0; i < N; i++) {
+                if (!RegOpenKeyExW(HKEY_CLASSES_ROOT, path, 0, KEY_READ, &k)) { WCHAR v[64]; DWORD n = sizeof v; RegQueryValueExW(k, NULL, NULL, NULL, (BYTE *)v, &n); RegCloseKey(k); }
+            }
+            QueryPerformanceCounter(&b);
+            double t = (double)(b.QuadPart - a.QuadPart) * 1e9 / f.QuadPart / N; if (t < best_cr) best_cr = t;
+            QueryPerformanceCounter(&a);
+            for (int i = 0; i < N; i++) { WCHAR v[64]; DWORD n = sizeof v; RegGetValueW(HKEY_CLASSES_ROOT, path, NULL, RRF_RT_REG_SZ, NULL, v, &n); }
+            QueryPerformanceCounter(&b);
+            t = (double)(b.QuadPart - a.QuadPart) * 1e9 / f.QuadPart / N; if (t < best_crget) best_crget = t;
+        }
+        printf("BENCH %d-bit: HKCR CLSID open+query+Close %.0f ns, RegGetValue(HKCR CLSID) %.0f ns\n", (int)(sizeof(void *) * 8), best_cr, best_crget);
+        RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"Software\\Classes\\CLSID\\{7D1A0C3E-5B2F-4C6A-9E8D-0A1B2C3D4E5F}");
+    }
     RegCloseKey(sw); RegCloseKey(nt);
     return 0;
 }
@@ -1177,6 +1474,9 @@ int main(int argc, char **argv) {
     test_override();
     test_wow64();
     test_wow64_migration();
+    test_hkcr();
+    test_hkcr_halves();
+    test_lookup_race();
     printf("%s\n", ok ? "REGISTRY OK" : "REGISTRY FAIL");
     return !ok;
 }
