@@ -8,7 +8,7 @@
  * fastest in memory. Type libraries and IDispatch helpers report "not available". DECIMAL, CY and
  * date text convert exactly in src/oleaut32_num.cpp.
  */
-#include "oleauto.h"
+#include "oaidl.h"
 #include <math.h>
 #include <wchar.h>
 #include <wctype.h>
@@ -137,6 +137,27 @@ static WINAPI HRESULT tt_SafeArrayDestroy(SAFEARRAY *psa);
 static WINAPI HRESULT tt_SafeArrayCopy(SAFEARRAY *psa, SAFEARRAY **out);
 
 #define E_UNEXPECTED_ ((HRESULT)0x8000FFFF)
+template <class F> static F ole32(const char *n) { return (F)tt_builtin_lookup("ole32", n); }
+static void *task_alloc(size_t n) { return ole32<void *(WINAPI *)(SIZE_T)>("CoTaskMemAlloc")(n); }
+static void task_free(void *p) { if (p) ole32<void (WINAPI *)(void *)>("CoTaskMemFree")(p); }
+/* a VT_RECORD's own copy of src's record (Windows: GetSize, CoTaskMemAlloc, RecordCopy; not RecordCreate) */
+static HRESULT record_copy(const VARIANT *src, VARIANT *out)
+{
+    IRecordInfo *ri = (IRecordInfo *)src->rec.pRecInfo;
+    out->rec.pvRecord = nullptr; out->rec.pRecInfo = nullptr;
+    if (!ri) return src->rec.pvRecord ? E_INVALIDARG : S_OK;
+    ULONG size = 0;
+    HRESULT hr = ri->GetSize(&size);
+    if (hr < 0) return hr;
+    void *p = task_alloc(size ? size : 1);
+    if (!p) return E_OUTOFMEMORY;
+    memset(p, 0, size ? size : 1);
+    if ((hr = ri->RecordCopy(src->rec.pvRecord, p)) < 0) { task_free(p); return hr; }
+    ri->AddRef();
+    out->rec.pvRecord = p; out->rec.pRecInfo = ri;
+    return S_OK;
+}
+
 /* base types a VARIANT may hold (15 is reserved) */
 static bool vt_valid(VARTYPE vt)
 {
@@ -154,7 +175,14 @@ extern "C" WINAPI HRESULT tt_VariantClear(VARIANT *v)
         else switch (v->vt) {
         case VT_BSTR: tt_SysFreeString(v->bstrVal); break;
         case VT_UNKNOWN: case VT_DISPATCH: if (v->punkVal) v->punkVal->Release(); break;
-        case VT_RECORD: if (v->rec.pRecInfo) v->rec.pRecInfo->Release(); break;
+        case VT_RECORD:   /* the record's contents, then its memory (CoTaskMem, as VariantCopy and RecordCreate) */
+            if (v->rec.pRecInfo) {
+                IRecordInfo *ri = (IRecordInfo *)v->rec.pRecInfo;
+                ri->RecordClear(v->rec.pvRecord);
+                task_free(v->rec.pvRecord);
+                ri->Release();
+            }
+            break;
         default: if (!vt_valid(v->vt)) return DISP_E_BADVARTYPE;
         }
     }
@@ -173,7 +201,7 @@ extern "C" WINAPI HRESULT tt_VariantCopy(VARIANT *dst, const VARIANT *src)
         else switch (src->vt) {
         case VT_BSTR: if (src->bstrVal && !(tmp.bstrVal = tt_SysAllocStringByteLen((const char *)src->bstrVal, tt_SysStringByteLen(src->bstrVal)))) return E_OUTOFMEMORY; break;
         case VT_UNKNOWN: case VT_DISPATCH: if (src->punkVal) src->punkVal->AddRef(); break;
-        case VT_RECORD: if (src->rec.pRecInfo) src->rec.pRecInfo->AddRef(); break;
+        case VT_RECORD: { HRESULT hr = record_copy(src, &tmp); if (hr < 0) return hr; break; }
         default: if (!vt_valid(src->vt)) return DISP_E_BADVARTYPE;
         }
     }
@@ -198,6 +226,7 @@ static WINAPI HRESULT tt_VariantCopyInd(VARIANT *dst, const VARIANT *src)
     case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE: v.llVal = *(LONGLONG *)src->byref; break;
     case VT_BSTR: case VT_UNKNOWN: case VT_DISPATCH: v.byref = *(void **)src->byref; break;
     case VT_DECIMAL: v.decVal = *(DECIMAL_ *)src->byref; v.vt = VT_DECIMAL; break;
+    case VT_RECORD: v.rec = src->rec; break;   /* (a by-reference record: the record in place) */
     default: return DISP_E_BADVARTYPE;
     }
     return tt_VariantCopy(dst, &v);   /* deep copy of the referenced value */
@@ -440,7 +469,8 @@ static bool sa_bytes(const SAFEARRAY *psa, ULONG first, size_t *out)
     *out = (size_t)n;
     return true;
 }
-/* 16 bytes in front of the descriptor hold the IID (FADF_HAVEIID) or the VARTYPE at -4 */
+/* 16 bytes in front of the descriptor hold the IID (FADF_HAVEIID), the IRecordInfo (FADF_RECORD) or the VARTYPE at -4 */
+static IRecordInfo *sa_rec(SAFEARRAY *psa) { return *(IRecordInfo **)((uint8_t *)psa - 16); }
 static WINAPI HRESULT tt_SafeArrayAllocDescriptor(UINT dims, SAFEARRAY **out)
 {
     if (!out || !dims || dims > 65535) return E_INVALIDARG;
@@ -472,6 +502,7 @@ static WINAPI HRESULT tt_SafeArrayDestroyDescriptor(SAFEARRAY *psa)
 {
     if (!psa) return S_OK;
     if (psa->cLocks) return DISP_E_ARRAYISLOCKED;
+    if ((psa->fFeatures & FADF_RECORD) && sa_rec(psa)) sa_rec(psa)->Release();
     tt_heap_free((uint8_t *)psa - 16);
     return S_OK;
 }
@@ -479,6 +510,10 @@ static void sa_clear_elements(SAFEARRAY *psa)
 {
     if (!psa->pvData) return;
     ULONG64 n = sa_count(psa);
+    if (psa->fFeatures & FADF_RECORD) {
+        if (IRecordInfo *ri = sa_rec(psa)) for (ULONG64 i = 0; i < n; i++) ri->RecordClear((uint8_t *)psa->pvData + i * psa->cbElements);
+        return;
+    }
     if (psa->fFeatures & FADF_BSTR) for (ULONG64 i = 0; i < n; i++) { BSTR *b = (BSTR *)psa->pvData + i; tt_SysFreeString(*b); *b = NULL; }
     else if (psa->fFeatures & (FADF_UNKNOWN | FADF_DISPATCH)) for (ULONG64 i = 0; i < n; i++) { IUnknown **u = (IUnknown **)psa->pvData + i; if (*u) (*u)->Release(); *u = NULL; }
     else if (psa->fFeatures & FADF_VARIANT) for (ULONG64 i = 0; i < n; i++) tt_VariantClear((VARIANT *)psa->pvData + i);
@@ -500,9 +535,14 @@ static WINAPI HRESULT tt_SafeArrayDestroy(SAFEARRAY *psa)
 }
 static WINAPI SAFEARRAY *tt_SafeArrayCreateEx(VARTYPE vt, UINT dims, const SAFEARRAYBOUND *bounds, void *extra)
 {
-    if (!bounds || !vt_elemsize(vt)) return NULL;
+    ULONG rsize = 0;
+    if (vt == VT_RECORD) {   /* records: the element size of the IRecordInfo in extra */
+        if (!extra || ((IRecordInfo *)extra)->GetSize(&rsize) < 0 || !rsize) return NULL;
+    }
+    if (!bounds || (!vt_elemsize(vt) && !rsize)) return NULL;
     SAFEARRAY *psa;
     if (tt_SafeArrayAllocDescriptorEx(vt, dims, &psa) < 0) return NULL;
+    if (rsize) { psa->cbElements = rsize; ((IRecordInfo *)extra)->AddRef(); *(IRecordInfo **)((uint8_t *)psa - 16) = (IRecordInfo *)extra; }
     for (UINT i = 0; i < dims; i++) psa->rgsabound[i] = bounds[dims - 1 - i];   /* stored reversed */
     if ((psa->fFeatures & FADF_HAVEIID) && extra) memcpy((uint8_t *)psa - 16, extra, 16);
     if (tt_SafeArrayAllocData(psa) < 0) { tt_SafeArrayDestroyDescriptor(psa); return NULL; }
@@ -608,6 +648,7 @@ static WINAPI HRESULT tt_SafeArrayPutElement(SAFEARRAY *psa, LONG *idx, void *va
     if (hr < 0) return hr;
     uint8_t *cell = (uint8_t *)psa->pvData + off;
     if (psa->fFeatures & FADF_VARIANT) return tt_VariantCopy((VARIANT *)cell, (VARIANT *)val);
+    if (psa->fFeatures & FADF_RECORD) return sa_rec(psa) ? sa_rec(psa)->RecordCopy(val, cell) : E_INVALIDARG;
     if (psa->fFeatures & FADF_BSTR) {
         BSTR s = (BSTR)val, n = s ? tt_SysAllocStringByteLen((const char *)s, tt_SysStringByteLen(s)) : NULL;
         if (s && !n) return E_OUTOFMEMORY;
@@ -631,6 +672,11 @@ static WINAPI HRESULT tt_SafeArrayGetElement(SAFEARRAY *psa, LONG *idx, void *ou
     if (!out) return E_INVALIDARG;
     uint8_t *cell = (uint8_t *)psa->pvData + off;
     if (psa->fFeatures & FADF_VARIANT) { tt_VariantInit((VARIANT *)out); return tt_VariantCopy((VARIANT *)out, (VARIANT *)cell); }
+    if (psa->fFeatures & FADF_RECORD) {   /* out: the caller's record (initialised by the copy) */
+        if (!sa_rec(psa)) return E_INVALIDARG;
+        memset(out, 0, psa->cbElements);
+        return sa_rec(psa)->RecordCopy(cell, out);
+    }
     if (psa->fFeatures & FADF_BSTR) {
         BSTR s = *(BSTR *)cell;
         *(BSTR *)out = s ? tt_SysAllocStringByteLen((const char *)s, tt_SysStringByteLen(s)) : NULL;
@@ -651,7 +697,13 @@ static WINAPI HRESULT tt_SafeArrayCopyData(SAFEARRAY *src, SAFEARRAY *dst)
     for (USHORT i = 0; i < src->cDims; i++) if (src->rgsabound[i].cElements != dst->rgsabound[i].cElements) return E_INVALIDARG;
     sa_clear_elements(dst);
     ULONG64 n = sa_count(src);
-    if (src->fFeatures & FADF_VARIANT) {
+    if ((src->fFeatures & FADF_RECORD) && sa_rec(src)) {
+        memset(dst->pvData, 0, n * src->cbElements);
+        for (ULONG64 i = 0; i < n; i++) {
+            HRESULT hr = sa_rec(src)->RecordCopy((uint8_t *)src->pvData + i * src->cbElements, (uint8_t *)dst->pvData + i * src->cbElements);
+            if (hr < 0) return hr;
+        }
+    } else if (src->fFeatures & FADF_VARIANT) {
         for (ULONG64 i = 0; i < n; i++) { VARIANT *d = (VARIANT *)dst->pvData + i; tt_VariantInit(d); HRESULT hr = tt_VariantCopy(d, (VARIANT *)src->pvData + i); if (hr < 0) return hr; }
     } else if (src->fFeatures & FADF_BSTR) {
         for (ULONG64 i = 0; i < n; i++) { BSTR s = ((BSTR *)src->pvData)[i]; ((BSTR *)dst->pvData)[i] = s ? tt_SysAllocStringByteLen((const char *)s, tt_SysStringByteLen(s)) : NULL; }
@@ -670,7 +722,8 @@ static WINAPI HRESULT tt_SafeArrayCopy(SAFEARRAY *psa, SAFEARRAY **out)
     SAFEARRAY *n;
     HRESULT hr = tt_SafeArrayAllocDescriptor(psa->cDims, &n);
     if (hr < 0) return hr;
-    memcpy((uint8_t *)n - 16, (uint8_t *)psa - 16, 16);          /* IID / VARTYPE */
+    memcpy((uint8_t *)n - 16, (uint8_t *)psa - 16, 16);          /* IID / VARTYPE / IRecordInfo */
+    if ((psa->fFeatures & FADF_RECORD) && sa_rec(n)) sa_rec(n)->AddRef();
     n->fFeatures = psa->fFeatures & ~(FADF_STATIC | FADF_EMBEDDED | FADF_AUTO);
     n->cbElements = psa->cbElements;
     memcpy(n->rgsabound, psa->rgsabound, sizeof(SAFEARRAYBOUND) * psa->cDims);

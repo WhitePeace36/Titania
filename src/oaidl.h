@@ -1,4 +1,5 @@
-/* oaidl.h types (layouts as the SDK) shared by the type library code (oleaut32_typelib.cpp, oleaut32_hash.cpp) */
+/* oaidl.h types (layouts as the SDK) shared by the type library code (oleaut32_typelib.cpp, oleaut32_hash.cpp) and
+ * IRecordInfo (oleaut32_record.cpp, oleaut32.cpp) */
 #pragma once
 #include "oleauto.h"
 
@@ -101,4 +102,25 @@ struct IErrorInfo : tt::IUnknown {
     virtual HRESULT WINAPI GetHelpContext(DWORD *) = 0;
 };
 
+/* IRecordInfo (oleaut32_record.cpp): a record (user-defined type) of a type library */
+struct IRecordInfo : tt::IUnknown {
+    virtual HRESULT WINAPI RecordInit(void *) = 0;
+    virtual HRESULT WINAPI RecordClear(void *) = 0;
+    virtual HRESULT WINAPI RecordCopy(void *, void *) = 0;
+    virtual HRESULT WINAPI GetGuid(GUID *) = 0;
+    virtual HRESULT WINAPI GetName(BSTR *) = 0;
+    virtual HRESULT WINAPI GetSize(ULONG *) = 0;
+    virtual HRESULT WINAPI GetTypeInfo(ITypeInfo **) = 0;
+    virtual HRESULT WINAPI GetField(void *, const WCHAR *, VARIANT *) = 0;
+    virtual HRESULT WINAPI GetFieldNoCopy(void *, const WCHAR *, VARIANT *, void **) = 0;
+    virtual HRESULT WINAPI PutField(ULONG, void *, const WCHAR *, VARIANT *) = 0;
+    virtual HRESULT WINAPI PutFieldNoCopy(ULONG, void *, const WCHAR *, VARIANT *) = 0;
+    virtual HRESULT WINAPI GetFieldNames(ULONG *, BSTR *) = 0;
+    virtual BOOL WINAPI IsMatchingType(IRecordInfo *) = 0;
+    virtual void *WINAPI RecordCreate() = 0;
+    virtual HRESULT WINAPI RecordCreateCopy(void *, void **) = 0;
+    virtual HRESULT WINAPI RecordDestroy(void *) = 0;
+};
+extern "C" WINAPI HRESULT tt_GetRecordInfoFromTypeInfo(ITypeInfo *ti, IRecordInfo **out);
+bool tt_record_fits(IRecordInfo *src, ITypeInfo *dti, IRecordInfo *dri = nullptr);   /* oleaut32_record.cpp (review 164 F4) */
 extern "C" WINAPI ULONG tt_LHashValOfNameSysA(int syskind, LCID lcid, const char *s);   /* oleaut32_hash.cpp */

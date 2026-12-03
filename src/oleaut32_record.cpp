@@ -1,0 +1,432 @@
+/*
+ * oleaut32: IRecordInfo (GetRecordInfoFromTypeInfo, GetRecordInfoFromGuids): a record (UDT) of a type library,
+ * as VT_RECORD VARIANTs, SAFEARRAYs of records and ITypeInfo::Invoke's [out, retval] UDTs carry it.
+ *
+ * The fields come from the TKIND_RECORD's VARDESCs (aliases followed, enums VT_I4, interfaces VT_UNKNOWN /
+ * VT_DISPATCH, nested records with their own IRecordInfo). Records own their BSTRs, interfaces, VARIANTs,
+ * SAFEARRAYs and nested records: RecordClear frees them (and nulls them), RecordCopy clears the destination and
+ * deep-copies. RecordCreate memory is CoTaskMemAlloc'ed (VariantClear frees a VT_RECORD's data with
+ * CoTaskMemFree after RecordClear, as Windows). IsMatchingType compares the GUIDs only (Windows: same GUID with
+ * other fields matches, other GUIDs do not). Fixed arrays and pointers inside a record are plain bytes.
+ */
+#include "oaidl.h"
+#include <algorithm>
+#include <atomic>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+template <class F> F fn(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+enum { TKIND_ENUM, TKIND_RECORD, TKIND_MODULE, TKIND_INTERFACE, TKIND_DISPATCH, TKIND_COCLASS, TKIND_ALIAS, TKIND_UNION };
+enum { VAR_PERINSTANCE, VAR_STATIC, VAR_CONST, VAR_DISPATCH };
+constexpr WORD TYPEFLAG_FDISPATCHABLE = 0x1000, INVOKE_PROPERTYPUT = 4, INVOKE_PROPERTYPUTREF = 8;
+constexpr int MAX_NEST = 16;
+TT_GUID(IID_IRecordInfo, 0x0000002F, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
+
+void *task_alloc(size_t n) { return fn<void *(WINAPI *)(SIZE_T)>("ole32", "CoTaskMemAlloc")(n); }
+void task_free(void *p) { if (p) fn<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(p); }
+BSTR bstr_copy(BSTR s)
+{
+    if (!s) return nullptr;
+    UINT n = fn<UINT (WINAPI *)(BSTR)>("oleaut32", "SysStringByteLen")(s);
+    return fn<BSTR (WINAPI *)(const char *, UINT)>("oleaut32", "SysAllocStringByteLen")((const char *)s, n);
+}
+HRESULT sa_copy(void *sa, void **out) { return fn<HRESULT (WINAPI *)(void *, void **)>("oleaut32", "SafeArrayCopy")(sa, out); }
+void sa_destroy(void *sa) { if (sa) fn<HRESULT (WINAPI *)(void *)>("oleaut32", "SafeArrayDestroy")(sa); }
+
+UINT vt_size(VARTYPE vt)
+{
+    if (vt & VT_ARRAY) return sizeof(void *);
+    switch (vt) {
+    case VT_I1: case VT_UI1: return 1;
+    case VT_I2: case VT_UI2: case VT_BOOL: return 2;
+    case VT_I4: case VT_UI4: case VT_INT: case VT_UINT: case VT_R4: case VT_ERROR: case VT_HRESULT: return 4;
+    case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE: return 8;
+    case VT_BSTR: case VT_UNKNOWN: case VT_DISPATCH: case VT_PTR: case VT_LPSTR: case VT_LPWSTR:
+    case VT_INT_PTR: case VT_UINT_PTR: return sizeof(void *);
+    case VT_VARIANT: return sizeof(VARIANT);
+    case VT_DECIMAL: return sizeof(DECIMAL_);
+    }
+    return 0;
+}
+
+class RecordInfo final : public IRecordInfo {
+public:
+    struct Field { std::basic_string<WCHAR> name; ULONG off, size; VARTYPE vt; IRecordInfo *sub; };
+    std::atomic<LONG> ref{1};
+    ITypeInfo *ti = nullptr;
+    GUID guid{};
+    BSTR name = nullptr;
+    ULONG size = 0;
+    std::vector<Field> fields;
+
+    ~RecordInfo()
+    {
+        for (Field &f : fields) if (f.sub) f.sub->Release();
+        tt_SysFreeString(name);
+        if (ti) ti->Release();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (iid == IID_IUnknown || iid == IID_IRecordInfo) { AddRef(); *out = this; return S_OK; }
+        *out = nullptr; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)++ref; }
+    ULONG WINAPI Release() override { LONG r = --ref; if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI RecordInit(void *p) override
+    {
+        if (!p) return E_INVALIDARG;
+        memset(p, 0, size);
+        return S_OK;
+    }
+    static void clear_field(const Field &f, uint8_t *p)
+    {
+        if (f.vt & VT_ARRAY) { sa_destroy(*(void **)p); *(void **)p = nullptr; return; }
+        switch (f.vt) {
+        case VT_BSTR: tt_SysFreeString(*(BSTR *)p); *(BSTR *)p = nullptr; break;
+        case VT_UNKNOWN: case VT_DISPATCH: if (*(tt::IUnknown **)p) (*(tt::IUnknown **)p)->Release(); *(void **)p = nullptr; break;
+        case VT_VARIANT: tt_VariantClear((VARIANT *)p); break;
+        case VT_RECORD: f.sub->RecordClear(p); break;
+        }
+    }
+    HRESULT WINAPI RecordClear(void *p) override
+    {
+        if (!p) return E_INVALIDARG;
+        for (const Field &f : fields) clear_field(f, (uint8_t *)p + f.off);
+        return S_OK;
+    }
+    /* a deep copy of field f from s over d (d holds raw bytes of s: nothing of its own) */
+    static HRESULT copy_field(const Field &f, const uint8_t *s, uint8_t *d)
+    {
+        if (f.vt & VT_ARRAY) {
+            *(void **)d = nullptr;
+            return *(void *const *)s ? sa_copy(*(void *const *)s, (void **)d) : S_OK;
+        }
+        switch (f.vt) {
+        case VT_BSTR: if (*(BSTR const *)s && !(*(BSTR *)d = bstr_copy(*(BSTR const *)s))) return E_OUTOFMEMORY; break;
+        case VT_UNKNOWN: case VT_DISPATCH: if (*(tt::IUnknown *const *)s) (*(tt::IUnknown *const *)s)->AddRef(); break;
+        case VT_VARIANT: tt_VariantInit((VARIANT *)d); return tt_VariantCopy((VARIANT *)d, (const VARIANT *)s);
+        case VT_RECORD: memset(d, 0, f.size); return f.sub->RecordCopy(const_cast<uint8_t *>(s), d);
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI RecordCopy(void *src, void *dst) override
+    {
+        if (!src || !dst) return E_INVALIDARG;
+        if (src == dst) return S_OK;
+        RecordClear(dst);
+        memcpy(dst, src, size);
+        HRESULT res = S_OK;
+        for (const Field &f : fields) {   /* every owned field gets its own copy (none left shared on failure) */
+            uint8_t *d = (uint8_t *)dst + f.off;
+            if (res < 0) { if (f.vt & VT_ARRAY || f.vt == VT_BSTR || f.vt == VT_UNKNOWN || f.vt == VT_DISPATCH) memset(d, 0, f.size);
+                           else if (f.vt == VT_VARIANT) tt_VariantInit((VARIANT *)d); else if (f.vt == VT_RECORD) memset(d, 0, f.size);
+                           continue; }
+            HRESULT hr = copy_field(f, (const uint8_t *)src + f.off, d);
+            if (hr < 0) res = hr;
+        }
+        return res;
+    }
+    HRESULT WINAPI GetGuid(GUID *g) override { if (!g) return E_INVALIDARG; *g = guid; return S_OK; }
+    HRESULT WINAPI GetName(BSTR *n) override
+    {
+        if (!n) return E_INVALIDARG;
+        *n = name ? tt_SysAllocString(name) : nullptr;
+        return name && !*n ? E_OUTOFMEMORY : S_OK;
+    }
+    HRESULT WINAPI GetSize(ULONG *n) override { if (!n) return E_INVALIDARG; *n = size; return S_OK; }
+    HRESULT WINAPI GetTypeInfo(ITypeInfo **out) override { if (!out) return E_INVALIDARG; ti->AddRef(); *out = ti; return S_OK; }
+    const Field *find(const WCHAR *n) const
+    {
+        if (!n) return nullptr;
+        for (const Field &f : fields) if (f.name == n) return &f;
+        return nullptr;
+    }
+    HRESULT WINAPI GetField(void *data, const WCHAR *n, VARIANT *v) override
+    {
+        if (!data || !n || !v) return E_INVALIDARG;
+        const Field *f = find(n);
+        if (!f) return DISP_E_UNKNOWNNAME;
+        HRESULT hr = tt_VariantClear(v);
+        if (hr < 0) return hr;
+        const uint8_t *p = (const uint8_t *)data + f->off;
+        if (f->vt == VT_VARIANT) return tt_VariantCopy(v, (const VARIANT *)p);
+        if (f->vt == VT_RECORD) {
+            void *r = nullptr;
+            if ((hr = f->sub->RecordCreateCopy(const_cast<uint8_t *>(p), &r)) < 0) return hr;
+            f->sub->AddRef();
+            v->rec.pvRecord = r; v->rec.pRecInfo = (tt::IUnknown *)f->sub; v->vt = VT_RECORD;
+            return S_OK;
+        }
+        if (f->vt == VT_PTR || f->vt == VT_CARRAY || f->vt == VT_LPSTR || f->vt == VT_LPWSTR) return DISP_E_BADVARTYPE;
+        VARIANT t; tt_VariantInit(&t);
+        if (f->vt == VT_DECIMAL) memcpy(&t, p, sizeof(DECIMAL_));   /* the DECIMAL is the whole VARIANT (vt in wReserved) */
+        else {   /* review 164 F1: the rest fit the union after vt (a 16-byte DECIMAL there overran i386's 16-byte VARIANT) */
+            if (f->size > sizeof(VARIANT) - offsetof(VARIANT, llVal)) return DISP_E_BADVARTYPE;
+            memcpy(&t.llVal, p, f->size);
+            if ((hr = copy_field(*f, p, (uint8_t *)&t.llVal)) < 0) return hr;
+        }
+        t.vt = f->vt;
+        *v = t;
+        return S_OK;
+    }
+    HRESULT WINAPI GetFieldNoCopy(void *data, const WCHAR *n, VARIANT *v, void **carray) override
+    {
+        if (!data || !n || !v || !carray) return E_INVALIDARG;
+        const Field *f = find(n);
+        if (!f) return DISP_E_UNKNOWNNAME;
+        HRESULT hr = tt_VariantClear(v);
+        if (hr < 0) return hr;
+        uint8_t *p = (uint8_t *)data + f->off;
+        *carray = nullptr;
+        if (f->vt == VT_RECORD) {   /* the nested record in place */
+            v->rec.pvRecord = p; v->rec.pRecInfo = (tt::IUnknown *)f->sub; v->vt = VT_RECORD | VT_BYREF;
+            return S_OK;
+        }
+        if (f->vt == VT_CARRAY) { *carray = p; v->byref = p; v->vt = VT_CARRAY | VT_BYREF; return S_OK; }
+        if (f->vt == VT_PTR) return DISP_E_BADVARTYPE;
+        v->byref = p; v->vt = (VARTYPE)(f->vt | VT_BYREF);
+        return S_OK;
+    }
+    /* field f = v: a copy (PutField) or v's own data (PutFieldNoCopy; v of the field's type is moved) */
+    HRESULT put(ULONG flags, void *data, const WCHAR *n, VARIANT *v, bool copy)
+    {
+        if (!data || !n || !v) return E_INVALIDARG;
+        if (!(flags & (INVOKE_PROPERTYPUT | INVOKE_PROPERTYPUTREF))) return E_INVALIDARG;
+        const Field *f = find(n);
+        if (!f) return DISP_E_UNKNOWNNAME;
+        uint8_t *p = (uint8_t *)data + f->off;
+        const VARIANT *src = v->vt == (VT_VARIANT | VT_BYREF) && v->pvarVal ? v->pvarVal : v;
+        HRESULT hr;
+        if (f->vt == VT_VARIANT) {
+            if (!copy) { tt_VariantClear((VARIANT *)p); *(VARIANT *)p = *src; return S_OK; }
+            VARIANT t; tt_VariantInit(&t);
+            if ((hr = fn<HRESULT (WINAPI *)(VARIANT *, const VARIANT *)>("oleaut32", "VariantCopyInd")(&t, src)) < 0) return hr;
+            tt_VariantClear((VARIANT *)p); *(VARIANT *)p = t;
+            return S_OK;
+        }
+        if (f->vt == VT_RECORD) {
+            if ((src->vt & ~VT_BYREF) != VT_RECORD || !src->rec.pvRecord) return DISP_E_TYPEMISMATCH;
+            RecordInfo *sub = (RecordInfo *)f->sub;
+            if (!tt_record_fits((IRecordInfo *)src->rec.pRecInfo, sub->ti, sub)) return DISP_E_TYPEMISMATCH;   /* review 164 F4 */
+            return f->sub->RecordCopy(src->rec.pvRecord, p);
+        }
+        if (f->vt == VT_PTR || f->vt == VT_CARRAY || f->vt == VT_LPSTR || f->vt == VT_LPWSTR) return DISP_E_BADVARTYPE;
+        if (f->vt != VT_DECIMAL && f->size > sizeof(VARIANT) - offsetof(VARIANT, llVal)) return DISP_E_BADVARTYPE;
+        VARIANT t; tt_VariantInit(&t);
+        bool moved = !copy && src == v && v->vt == f->vt;
+        if (moved) t = *v;
+        else if (src->vt == f->vt && (f->vt & VT_ARRAY)) { if ((hr = sa_copy(src->parray, (void **)&t.parray)) < 0) return hr; t.vt = f->vt; }
+        else if ((hr = tt_VariantChangeType(&t, src, 0, f->vt)) < 0) return hr;
+        clear_field(*f, p);
+        if (f->vt == VT_DECIMAL) { DECIMAL_ d = t.decVal; d.wReserved = 0; memcpy(p, &d, sizeof d); }
+        else memcpy(p, &t.llVal, f->size);
+        if (moved) { v->vt = VT_EMPTY; }   /* the field owns the data now */
+        return S_OK;
+    }
+    HRESULT WINAPI PutField(ULONG flags, void *data, const WCHAR *n, VARIANT *v) override { return put(flags, data, n, v, true); }
+    HRESULT WINAPI PutFieldNoCopy(ULONG flags, void *data, const WCHAR *n, VARIANT *v) override { return put(flags, data, n, v, false); }
+    HRESULT WINAPI GetFieldNames(ULONG *count, BSTR *names) override
+    {
+        if (!count) return E_INVALIDARG;
+        if (!names) { *count = (ULONG)fields.size(); return S_OK; }
+        ULONG n = *count < fields.size() ? *count : (ULONG)fields.size();
+        for (ULONG i = 0; i < n; i++) names[i] = tt_SysAllocString(fields[i].name.c_str());
+        *count = n;
+        return S_OK;
+    }
+    BOOL WINAPI IsMatchingType(IRecordInfo *o) override
+    {
+        GUID g{};
+        return o && o->GetGuid(&g) >= 0 && g == guid;
+    }
+    void *WINAPI RecordCreate() override
+    {
+        void *p = task_alloc(size ? size : 1);
+        if (p) memset(p, 0, size ? size : 1);
+        return p;
+    }
+    HRESULT WINAPI RecordCreateCopy(void *src, void **out) override
+    {
+        if (!src || !out) return E_INVALIDARG;
+        *out = RecordCreate();
+        if (!*out) return E_OUTOFMEMORY;
+        HRESULT hr = RecordCopy(src, *out);
+        if (hr < 0) { RecordDestroy(*out); *out = nullptr; }
+        return hr;
+    }
+    HRESULT WINAPI RecordDestroy(void *p) override
+    {
+        if (!p) return S_OK;
+        HRESULT hr = RecordClear(p);
+        task_free(p);
+        return hr;
+    }
+};
+
+/* one GetRecordInfoFromTypeInfo (review 164 F3): the records built so far, shared by every field of their type (a
+ * DAG of k fields of the next type cost k^depth objects), and the fields made in all, bounded */
+struct Build {
+    std::unordered_map<ITypeInfo *, IRecordInfo *> done;
+    size_t fields = 0;
+    ~Build() { for (auto &d : done) d.second->Release(); }
+};
+constexpr size_t MAX_FIELDS = 1u << 20;
+HRESULT make(Build &b, ITypeInfo *ti, IRecordInfo **out, int depth);
+/* the vt a field of type td is stored as; *sub: a nested record's IRecordInfo (sub null: only the vt and size, for
+ * array elements, so a hostile library's records of arrays of themselves cost one level each) */
+HRESULT field_vt(Build &b, ITypeInfo *owner, const TYPEDESC &td, VARTYPE *vt, ULONG *sz, IRecordInfo **sub, int depth)
+{
+    if (depth > MAX_NEST) return TYPE_E_CANTLOADLIBRARY;
+    if (td.vt == VT_SAFEARRAY) { *vt = VT_ARRAY | VT_VARIANT; *sz = sizeof(void *);   /* the array carries its own type */
+        VARTYPE e; ULONG es;
+        if (field_vt(b, owner, *td.lptdesc, &e, &es, nullptr, depth + 1) >= 0 && !(e & VT_ARRAY) && e != VT_PTR && e != VT_CARRAY) *vt = (VARTYPE)(VT_ARRAY | e);
+        return S_OK; }
+    if (td.vt == VT_CARRAY) {
+        const ARRAYDESC *a = td.lpadesc;
+        VARTYPE e; ULONG es;
+        HRESULT hr = field_vt(b, owner, a->tdescElem, &e, &es, nullptr, depth + 1);
+        if (hr < 0) return hr;
+        uint64_t n = es;
+        for (USHORT i = 0; i < a->cDims; i++) n *= a->rgbounds[i].cElements;
+        if (n > 0x7FFFFFFF) return TYPE_E_CANTLOADLIBRARY;
+        *vt = VT_CARRAY; *sz = (ULONG)n;
+        return S_OK;
+    }
+    if (td.vt != VT_USERDEFINED) {
+        *vt = td.vt == VT_INT ? (VARTYPE)VT_I4 : td.vt == VT_UINT ? (VARTYPE)VT_UI4 : td.vt == VT_HRESULT ? (VARTYPE)VT_ERROR : td.vt;
+        *sz = vt_size(*vt);
+        return *sz ? S_OK : DISP_E_BADVARTYPE;
+    }
+    ITypeInfo *ref = nullptr;
+    HRESULT hr = owner->GetRefTypeInfo(td.hreftype, &ref);
+    if (hr < 0) return hr;
+    TYPEATTR *a = nullptr;
+    if ((hr = ref->GetTypeAttr(&a)) < 0) { ref->Release(); return hr; }
+    switch (a->typekind) {
+    case TKIND_ALIAS: hr = field_vt(b, ref, a->tdescAlias, vt, sz, sub, depth + 1); break;
+    case TKIND_ENUM: *vt = VT_I4; *sz = 4; break;
+    case TKIND_INTERFACE: *vt = (a->wTypeFlags & TYPEFLAG_FDISPATCHABLE) ? VT_DISPATCH : VT_UNKNOWN; *sz = sizeof(void *); break;
+    case TKIND_DISPATCH: *vt = VT_DISPATCH; *sz = sizeof(void *); break;
+    case TKIND_COCLASS: *vt = VT_UNKNOWN; *sz = sizeof(void *); break;
+    case TKIND_RECORD:
+        if (!sub) { *vt = VT_RECORD; *sz = a->cbSizeInstance; }
+        else if ((hr = make(b, ref, sub, depth + 1)) >= 0) { *vt = VT_RECORD; (*sub)->GetSize(sz); }
+        break;
+    case TKIND_UNION: *vt = VT_CARRAY; *sz = a->cbSizeInstance; break;   /* plain bytes */
+    default: hr = DISP_E_BADVARTYPE; break;
+    }
+    ref->ReleaseTypeAttr(a);
+    ref->Release();
+    return hr;
+}
+bool owned(VARTYPE vt) { return (vt & VT_ARRAY) || vt == VT_BSTR || vt == VT_UNKNOWN || vt == VT_DISPATCH || vt == VT_VARIANT || vt == VT_RECORD; }
+/* review 164 F7: a field RecordClear frees or releases must not share bytes with another field (MIDL never emits that;
+ * a hostile library's BSTR over an I4 would free whatever integer the program stores) */
+bool overlaps(std::vector<RecordInfo::Field> fs)
+{
+    std::sort(fs.begin(), fs.end(), [](const RecordInfo::Field &x, const RecordInfo::Field &y) { return x.off < y.off; });
+    uint64_t end = 0, owned_end = 0;
+    for (const RecordInfo::Field &f : fs) {
+        if (!f.size) continue;
+        bool o = owned(f.vt);
+        if (f.off < owned_end || (o && f.off < end)) return true;
+        uint64_t e = (uint64_t)f.off + f.size;
+        if (e > end) end = e;
+        if (o && e > owned_end) owned_end = e;
+    }
+    return false;
+}
+HRESULT make(Build &b, ITypeInfo *ti, IRecordInfo **out, int depth)
+{
+    *out = nullptr;
+    if (depth > MAX_NEST) return TYPE_E_CANTLOADLIBRARY;
+    if (auto d = b.done.find(ti); d != b.done.end()) { d->second->AddRef(); *out = d->second; return S_OK; }
+    TYPEATTR *a = nullptr;
+    HRESULT hr = ti->GetTypeAttr(&a);
+    if (hr < 0) return hr;
+    if (a->typekind == TKIND_ALIAS && a->tdescAlias.vt == VT_USERDEFINED) {   /* typedef struct tagX X: the record */
+        ITypeInfo *ref = nullptr;
+        hr = ti->GetRefTypeInfo(a->tdescAlias.hreftype, &ref);
+        ti->ReleaseTypeAttr(a);
+        if (hr < 0) return hr;
+        hr = make(b, ref, out, depth + 1);
+        ref->Release();
+        return hr;
+    }
+    if (a->typekind != TKIND_RECORD) { ti->ReleaseTypeAttr(a); return E_INVALIDARG; }
+    RecordInfo *r = new RecordInfo;
+    ti->AddRef(); r->ti = ti;
+    r->guid = a->guid; r->size = a->cbSizeInstance;
+    WORD nvars = a->cVars;
+    ti->ReleaseTypeAttr(a);
+    if ((b.fields += nvars) > MAX_FIELDS) { r->Release(); return TYPE_E_CANTLOADLIBRARY; }
+    ti->GetDocumentation(-1 /* MEMBERID_NIL */, &r->name, nullptr, nullptr, nullptr);
+    for (WORD i = 0; i < nvars && hr >= 0; i++) {
+        VARDESC *vd = nullptr;
+        if ((hr = ti->GetVarDesc(i, &vd)) < 0) break;
+        if (vd->varkind == VAR_PERINSTANCE) {
+            RecordInfo::Field f{};
+            f.off = vd->oInst;
+            hr = field_vt(b, ti, vd->elemdescVar.tdesc, &f.vt, &f.size, &f.sub, depth);
+            if (hr >= 0 && (f.off > r->size || f.size > r->size - f.off)) hr = TYPE_E_CANTLOADLIBRARY;   /* inside the record */
+            BSTR nm = nullptr; UINT got = 0;
+            if (hr >= 0 && ti->GetNames(vd->memid, &nm, 1, &got) >= 0 && got && nm) { f.name = nm; tt_SysFreeString(nm); }
+            if (hr >= 0) r->fields.push_back(f); else if (f.sub) f.sub->Release();
+        }
+        ti->ReleaseVarDesc(vd);
+    }
+    if (hr >= 0 && overlaps(r->fields)) hr = TYPE_E_CANTLOADLIBRARY;
+    if (hr < 0) { r->Release(); return hr; }
+    r->AddRef(); b.done.emplace(ti, r);
+    *out = r;
+    return S_OK;
+}
+}
+
+extern "C" WINAPI HRESULT tt_GetRecordInfoFromTypeInfo(ITypeInfo *ti, IRecordInfo **out)
+{
+    if (!ti || !out) return E_INVALIDARG;
+    Build b;
+    return make(b, ti, out, 0);
+}
+/* review 164 F4: a record src may stand for one of type dti (dri: that type's IRecordInfo, if any): Windows'
+ * IsMatchingType compares the GUIDs only, so records without one (GUID_NULL) all match; here the record must be at
+ * least as large and of the same GUID, or for GUID_NULL of the same type (object) */
+bool tt_record_fits(IRecordInfo *src, ITypeInfo *dti, IRecordInfo *dri)
+{
+    if (!src || !dti) return false;
+    if (src == dri) return true;
+    TYPEATTR *a = nullptr;
+    if (dti->GetTypeAttr(&a) < 0) return false;
+    GUID g = a->guid; ULONG need = a->cbSizeInstance;
+    dti->ReleaseTypeAttr(a);
+    ULONG have = 0;
+    if (src->GetSize(&have) < 0 || have < need) return false;
+    if (!(g == GUID{})) { GUID sg{}; return src->GetGuid(&sg) >= 0 && sg == g; }
+    ITypeInfo *sti = nullptr;
+    if (src->GetTypeInfo(&sti) < 0 || !sti) return false;
+    bool same = sti == dti;
+    sti->Release();
+    return same;
+}
+static WINAPI HRESULT tt_GetRecordInfoFromGuids(const GUID &lib, ULONG major, ULONG minor, LCID lcid, const GUID &type, IRecordInfo **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = nullptr;
+    ITypeLib *tl = nullptr;
+    HRESULT hr = fn<HRESULT (WINAPI *)(const GUID &, WORD, WORD, LCID, ITypeLib **)>("oleaut32", "LoadRegTypeLib")(lib, (WORD)major, (WORD)minor, lcid, &tl);
+    if (hr < 0) return hr;
+    ITypeInfo *ti = nullptr;
+    hr = tl->GetTypeInfoOfGuid(type, &ti);
+    tl->Release();
+    if (hr < 0) return hr;
+    hr = tt_GetRecordInfoFromTypeInfo(ti, out);
+    ti->Release();
+    return hr;
+}
+
+TT_EXPORTS("oleaut32", oleaut32_record, TT_X(GetRecordInfoFromTypeInfo), TT_X(GetRecordInfoFromGuids))
