@@ -2064,7 +2064,7 @@ static WINAPI BOOL tt_ShowWindow(HWND h, int cmd)
     } else if (cmd == SW_RESTORE) { w->minimized = false; if (w->maximized) { w->maximized = false; tt_wl_set_maximized(w->wl, false); } }
     if (show != was) window_event(show ? EVENT_OBJECT_SHOW_ : EVENT_OBJECT_HIDE_, w);
     if (w->minimized != was_min) window_event(w->minimized ? EVENT_SYSTEM_MINIMIZESTART_ : EVENT_SYSTEM_MINIMIZEEND_, w);
-    if (w->wl) {
+    if (w->wl && !w->wl_parked) {   /* (a parked surface: embedded elsewhere, review 107 R-L4) */
         if (show) { sync_backend(w); tt_wlhints_before_show(w); }
         tt_wl_show(w->wl, show);
     }
@@ -4253,6 +4253,7 @@ static WINAPI DWORD tt_TitaniaWlFramePixel(HWND h, int x, int y)
 static WINAPI int tt_TitaniaWlTestFrames(HWND h, int x, int y, DWORD *px, RECT *damage, int max)
 {
     tt_window *w = test_hooks_on() ? tt_window_get(h) : nullptr;
+    if (max == -1) return w && w->wl ? tt_wl_test_shown(w->wl) : -1;   /* whether its own surface is mapped (asked) */
     return w && w->wl ? tt_wl_test_frames(w->wl, x, y, (uint32_t *)px, damage, max) : -1;
 }
 /* test hook: commit pacing (wayland.cpp tt_wl_test_pace). h NULL: the pacing logic alone on the
@@ -4308,12 +4309,14 @@ static WINAPI int tt_TitaniaWlTestGrab(UINT *serial, int *edges)
 static WINAPI int tt_TitaniaXpTest(HWND h, int what) { return test_hooks_on() ? tt_xp_test(h, what) : -1; }
 /* test hook: what another process's embedded child shows at a point of top's surface (tt_xembed_test);
  * top NULL, x -1: the cursor shape last given to the compositor; top NULL, x -2: a crafted embed
- * channel of this process (tt_xembed_test_raw: y the scenario, out[0] the child, out[1] the parent) */
+ * channel of this process (tt_xembed_test_raw: y the scenario, out[0] the child, out[1] the parent); x -5: our
+ * broker answers "did you ask" (HB_WINASK) with "no" y ms late */
 static WINAPI int64_t tt_TitaniaXembedTest(HWND top, int x, int y, uint64_t *out)
 {
     if (!test_hooks_on()) return -3;
     if (!top && x == -1) return tt_wl_test_cursor_idc();
     if (!top && x == -2) return out ? tt_xembed_test_raw((HWND)(uintptr_t)out[0], (HWND)(uintptr_t)out[1], y, out) : -3;
+    if (!top && x == -5) { extern int tt_hb_test_winask_delay; __atomic_store_n(&tt_hb_test_winask_delay, y, __ATOMIC_RELAXED); return 0; }   /* our HB_WINASK answers y ms late */
     uint64_t o[4]; int64_t r = tt_xembed_test(top, x, y, o);
     if (out) memcpy(out, o, sizeof o);
     return r;
@@ -7945,6 +7948,7 @@ static void sync_toplevel(tt_window *w)
         if (tt_vk_window_has_wayland_surface(w->hwnd)) {
             TT_TRACE("window %p: embedded in another process's window, its surface (a Vulkan surface's) unmapped\n", w->hwnd);
             tt_wl_show(w->wl, false);
+            w->wl_parked = true;   /* and stays unmapped across ShowWindow (review 107 R-L4: the black toplevel came back) */
             return;
         }
         TT_TRACE("window %p: embedded in another process's window, its own surface goes\n", w->hwnd);
@@ -7952,8 +7956,13 @@ static void sync_toplevel(tt_window *w)
         tt_wlhints_destroyed(w);
         tt_wl_destroy(w->wl);
         w->wl = NULL;
+        w->wl_parked = false;   /* (a surface made later is shown and hidden again: review 107 R2-L3) */
         if (wl_focus_hwnd == w->hwnd) __atomic_store_n(&wl_focus_hwnd, (HWND)NULL, __ATOMIC_RELAXED);
         if (pointer_window == w) pointer_window = NULL;   /* no leave event comes for the surface that went */
+    } else if (!embedded && w->wl && w->wl_parked && (!w->parent || foreign)) {   /* a top-level window again: its kept surface maps again
+                                                                                  * (not under a window of its own process: stays parked, R2-L4) */
+        w->wl_parked = false;
+        if (w->visible) { sync_backend(w); tt_wlhints_before_show(w); tt_wl_show(w->wl, true); }
     } else if (!embedded && !w->wl && (!w->parent || foreign) && tt_wl_available()) {
         /* review 107 L1: a top-level window again, also with WS_CHILD left set (SetParent(h, NULL): the desktop's
          * child), or a non-child window under another process's window */

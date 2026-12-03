@@ -59,6 +59,7 @@ typedef struct tt_window {
     bool message_only;         /* created with HWND_MESSAGE: hidden from EnumWindows, FindWindow and hit-testing */
     bool no_redraw;            /* WM_SETREDRAW FALSE: shown, but nothing is painted until WM_SETREDRAW TRUE */
     bool needs_ncpaint;        /* the non-client area needs WM_NCPAINT (sent by BeginPaint) */
+    bool wl_parked;            /* wl kept unmapped: a Vulkan surface's, while the window is a child of another process's (topic 107) */
     bool overlay;              /* a popup drawn into its owner's surface (menus): no Wayland surface of its own */
     bool wl_popup;             /* a menu or tooltip shown as an xdg_popup of its owner's surface */
     /* the update region (client coordinates; NULL: empty) and what else a WM_PAINT is owed for:
@@ -229,6 +230,7 @@ void  tt_wl_test_reenter(struct tt_wl_window *ww);
 void  tt_wl_test_rel_delay(unsigned ms);
 void  tt_wl_test_resizing(struct tt_wl_window *ww, bool resizing);
 int   tt_wl_test_frames(struct tt_wl_window *ww, int x, int y, uint32_t *px, RECT *damage, int max);
+int   tt_wl_test_shown(struct tt_wl_window *ww);
 LRESULT tt_call_proc_raw(WNDPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp);   /* CallWindowProc without translation */
 /* CreateWindowExW with the window kind of the A or W API (dialog.cpp: DialogBox*A makes ANSI controls) */
 HWND  tt_create_window_kind(DWORD ex, LPCWSTR cls, LPCWSTR title, DWORD style, int x, int y, int cx, int cy, HWND parent, HMENU menu, HINSTANCE inst, void *param, bool unicode);

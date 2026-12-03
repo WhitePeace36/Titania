@@ -753,6 +753,7 @@ uint32_t tt_wl_test_frame_pixel(struct tt_wl_window *ww, int x, int y)
     return r;
 }
 /* the frames committed since the last call (their probe pixels and damage); x >= 0 moves the probe */
+int tt_wl_test_shown(struct tt_wl_window *ww) { tt_wl_lock(); int r = ww->shown ? 1 : 0; tt_wl_unlock(); return r; }
 int tt_wl_test_frames(struct tt_wl_window *ww, int x, int y, uint32_t *px, RECT *damage, int max)
 {
     if (!ww) return -1;

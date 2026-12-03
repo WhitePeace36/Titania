@@ -679,6 +679,7 @@ remote_tests() {
     remote_test "remote swapchain: an idle presenter with a full socket and a changing list of formats does not block the owner (a second swapchain works)" flood $rs
     remote_test "remote swapchain on a child window embedded in another process's window (dmabufs on the host's subsurface for that child)" embed any
     remote_test "remote swapchain of a third process on a child of an embedded child (topic 107: the host composes it, above the embedded child)" nested any
+    run "vkclear remote reparent: a window with a Vulkan surface re-parented into another process's window stays unmapped across ShowWindow, maps again on the desktop (review 107 R-L4)" "VKCLEAR REMOTE OK" env TITANIA_TEST_HOOKS=1 ../titania vkclear.exe 10 remote reparent
     remote_test "remote swapchain on an embedded child that stops presenting: its last frame comes back after the host hides and shows it" embedidle any
     remote_test "remote swapchain: the window goes fullscreen: VK_SUBOPTIMAL_KHR once, a new swapchain is quiet (scan-out modifiers that are not the swapchain's)" fullscreen $rs
     remote_test "remote swapchain: a changed list of formats that a new swapchain gains nothing from is not VK_SUBOPTIMAL_KHR" samechoice $rs

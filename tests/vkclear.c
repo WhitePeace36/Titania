@@ -67,7 +67,8 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
  *             own, with a VkPresentIdKHR: the own swapchain must get its id (vkWaitForPresentKHR)
  *   mixed2    the same with the own swapchain first, present fences and present modes per swapchain
  *   lost      the window is destroyed while the presenter runs: it must see VK_ERROR_SURFACE_LOST_KHR
- *   kill      the owning process dies instead */
+ *   kill      the owning process dies instead
+ *   reparent  the presenter's own Vulkan window re-parented into the window: stays unmapped (review 107 R-L4) */
 static DWORD remote_child(int frames, HWND hwnd, const char *mode, int wait_ms, HANDLE *process)
 {
     char cmd[MAX_PATH + 96]; GetModuleFileNameA(NULL, cmd, MAX_PATH);
@@ -522,6 +523,48 @@ int main(int argc, char **argv)
             if (!e) return 1;
             printf("a third process presents into a child of our child %p of that window\n", (void *)e);
             return (int)remote_child(frames_wanted, e, "embed", -1, NULL);
+        }
+        if (argc > 4 && !strcmp(argv[4], "reparent")) {
+            /* review 107 R-L4: a top-level window of ours with a Vulkan surface, made a child of that window (as
+             * Chromium does with its browser window): its own surface stays unmapped, also across the program's
+             * next ShowWindow (bug: ShowWindow mapped it again, a black toplevel over the host); back on the
+             * desktop it maps again */
+            int (WINAPI *shown)(HWND, int, int, DWORD *, RECT *, int) = (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "TitaniaWlTestFrames");
+            HWND t = CreateWindowExW(0, L"VkClear", L"reparented", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 200, 150, NULL, NULL, wc.hInstance, NULL);
+            struct owner_vk o = { 0 };
+            if (!t || owner_present(t, &o, 0)) return 1;
+            pump(100);
+            int s0 = shown ? shown(t, 0, 0, NULL, NULL, -1) : -2;
+            SetWindowLongW(t, GWL_STYLE, WS_CHILD | WS_CLIPSIBLINGS);
+            SetParent(t, foreign);
+            int s1 = shown ? shown(t, 0, 0, NULL, NULL, -1) : -2;
+            ShowWindow(t, SW_SHOW);
+            SetWindowPos(t, NULL, 10, 10, 100, 80, SWP_NOZORDER | SWP_SHOWWINDOW);
+            pump(100);
+            int s2 = shown ? shown(t, 0, 0, NULL, NULL, -1) : -2;
+            /* R2-L4: moved on under a window of our own, it stays parked (bug: mapped as a toplevel of its own) */
+            HWND mine = CreateWindowExW(0, L"VkClear", L"local parent", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 200, 150, NULL, NULL, wc.hInstance, NULL);
+            SetParent(t, mine);
+            pump(100);
+            int s2l = shown ? shown(t, 0, 0, NULL, NULL, -1) : -2;
+            /* R2-L3: the Vulkan surface goes, a re-parent into the other process's window takes the parked surface
+             * away; the one made back on the desktop is shown and hidden by ShowWindow again */
+            owner_done(&o);
+            SetParent(t, foreign);
+            pump(50);
+            int s2f = shown ? shown(t, 0, 0, NULL, NULL, -1) : -2;   /* -1: no surface of its own */
+            SetParent(t, NULL);   /* (the desktop's child: WS_CHILD kept, no style change after it to sync it again) */
+            pump(100);
+            int s3 = shown ? shown(t, 0, 0, NULL, NULL, -1) : -2;
+            ShowWindow(t, SW_HIDE);
+            pump(100);
+            int s4 = shown ? shown(t, 0, 0, NULL, NULL, -1) : -2;
+            printf("reparent: own surface mapped %d, under the other process's window %d, after ShowWindow %d, under a window of ours %d, "
+                   "in the other process's again %d, back on the desktop %d, hidden %d\n", s0, s1, s2, s2l, s2f, s3, s4);
+            DestroyWindow(t);
+            DestroyWindow(mine);
+            if (s0 == -1) { printf("VKCLEAR SKIP: no test hooks\n"); return 0; }
+            return s0 == 1 && s1 == 0 && s2 == 0 && s2l == 0 && s3 == 1 && s4 == 0 ? 0 : 1;
         }
         if (argc > 4 && (!strcmp(argv[4], "embed") || !strcmp(argv[4], "embedidle"))) {   /* into a child of ours in that window */
             hwnd = CreateWindowExW(0, L"VkClear", L"embedded", WS_CHILD | WS_VISIBLE, 10, 10, 320, 240, foreign, NULL, wc.hInstance, NULL);
