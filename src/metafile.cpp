@@ -562,7 +562,7 @@ static WINAPI UINT tt_GetEnhMetaFileDescriptionW(HGDIOBJ h, UINT n, WCHAR *out)
     mf_obj *m = get_mf(h, G_ENHMETAFILE);
     if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return (UINT)-1 /* GDI_ERROR */; }
     UINT nd = get32(&m->data[60]), off = get32(&m->data[64]);
-    if (!nd || !off || off + nd * 2 > m->data.size()) return 0;
+    if (!nd || !off || (uint64_t)off + (uint64_t)nd * 2 > m->data.size()) return 0;   /* 64-bit: a huge count must not wrap past the check */
     if (!out) return nd;
     UINT c = n < nd ? n : nd; memcpy(out, &m->data[off], c * 2);
     return c;
@@ -775,9 +775,11 @@ static WINAPI BOOL tt_PlayMetaFileRecord(HDC h, HGDIOBJ *table, const BYTE *rec,
     case 0x0F43: {   /* STRETCHDIB: rop, usage, sh, sw, sy, sx, h, w, y, x, BITMAPINFO, bits */
         if (np < 11 + 20) return FALSE;
         const BIH_ *bi = (const BIH_ *)(p + 22);
-        int colors = bi->biBitCount <= 8 ? (bi->biClrUsed ? (int)bi->biClrUsed : 1 << bi->biBitCount) : bi->biCompression == 3 ? 3 : 0;
-        const uint8_t *bits = p + 22 + bi->biSize + colors * (P(2) == 1 ? 2 : 4);
-        if (bits < p || (size_t)(bits - p) > np * 2 || !dib_fits(bi, np * 2 - (size_t)(bits - p))) return FALSE;
+        /* the offset in 64 bits, checked before it makes a pointer (bug: a huge biClrUsed overflowed int) */
+        uint64_t colors = bi->biBitCount <= 8 ? (bi->biClrUsed ? bi->biClrUsed : 1u << bi->biBitCount) : bi->biCompression == 3 ? 3 : 0;
+        uint64_t boff = 22 + (uint64_t)bi->biSize + colors * (P(2) == 1 ? 2 : 4);
+        if (boff > np * 2 || !dib_fits(bi, np * 2 - (size_t)boff)) return FALSE;
+        const uint8_t *bits = p + boff;
         g.StretchDIBits(h, P(10), P(9), P(8), P(7), P(6), P(5), P(4), P(3), bits, bi, (UINT)P(2), D(0));
         break;
     }
@@ -785,9 +787,10 @@ static WINAPI BOOL tt_PlayMetaFileRecord(HDC h, HGDIOBJ *table, const BYTE *rec,
         bool stretch = fn == 0x0B41; size_t k = stretch ? 10 : 8;
         if (np <= k + 20) { /* no bitmap: a PatBlt */ g.PatBlt(h, P(k - 1), P(k - 2), P(k - 3), P(k - 4), D(0)); break; }
         const BIH_ *bi = (const BIH_ *)(p + k * 2);
-        int colors = bi->biBitCount <= 8 ? (bi->biClrUsed ? (int)bi->biClrUsed : 1 << bi->biBitCount) : bi->biCompression == 3 ? 3 : 0;
-        const uint8_t *bits = p + k * 2 + bi->biSize + colors * 4;
-        if ((size_t)(bits - p) > np * 2 || !dib_fits(bi, np * 2 - (size_t)(bits - p))) return FALSE;
+        uint64_t colors = bi->biBitCount <= 8 ? (bi->biClrUsed ? bi->biClrUsed : 1u << bi->biBitCount) : bi->biCompression == 3 ? 3 : 0;
+        uint64_t boff = k * 2 + (uint64_t)bi->biSize + colors * 4;   /* as STRETCHDIB: 64 bits, checked first */
+        if (boff > np * 2 || !dib_fits(bi, np * 2 - (size_t)boff)) return FALSE;
+        const uint8_t *bits = p + boff;
         int sw = stretch ? P(3) : P(5), sh = stretch ? P(2) : P(4), sx = stretch ? P(5) : P(3), sy = stretch ? P(4) : P(2);
         g.StretchDIBits(h, P(k - 1), P(k - 2), P(k - 3), P(k - 4), sx, sy, sw, sh, bits, bi, 0, D(0));
         break;
