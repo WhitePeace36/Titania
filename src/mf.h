@@ -440,8 +440,20 @@ struct IMFTransform_ : tt::IUnknown {
     virtual HRESULT WINAPI ProcessOutput(DWORD flags, DWORD n, MFT_OUTPUT_DATA_BUFFER_ *bufs, DWORD *status) = 0;
 };
 
+TT_GUID(IID_IMFTrackedSample, 0x245bf8e9, 0x0755, 0x40f7, 0x88, 0xa5, 0xae, 0x0f, 0x18, 0xd5, 0x5e, 0x17);
+struct IMFTrackedSample_ : tt::IUnknown {
+    virtual HRESULT WINAPI SetAllocator(IMFAsyncCallback_ *cb, tt::IUnknown *state) = 0;
+};
+
 /* mfplat.cpp */
 HRESULT tt_mf_create_attributes(IMFAttributes_ **out);
+/* MFCreateTrackedSample, as its IMFSample */
+HRESULT tt_mf_create_tracked_sample(IMFSample_ **out);
+/* mfformat.cpp: bytes of the first plane's row of an uncompressed fourcc/D3DFORMAT video format (0: not
+ * one); *yuv tells whether it is a YUV format */
+UINT tt_mf_video_stride(DWORD code, UINT width, bool *yuv);
+/* mfbuffer.cpp: MFCreate2DMediaBuffer (MF_E_INVALIDMEDIATYPE for unknown formats and bottom-up YUV) */
+HRESULT tt_mf_create_2d_buffer(DWORD width, DWORD height, DWORD fourcc, bool bottom_up, IMFMediaBuffer_ **out);
 struct IMFPresentationTimeSource_;
 IMFPresentationTimeSource_ *tt_mf_audio_time_source(void);   /* mfsession.cpp */
 HRESULT tt_mf_create_event_queue(IMFMediaEventQueue_ **out);

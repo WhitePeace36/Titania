@@ -1,0 +1,616 @@
+/*
+ * Media Foundation video buffers and their allocator: 2D buffers in system memory
+ * (MFCreate2DMediaBuffer: IMF2DBuffer2 with Windows' row alignment of 64 bytes, 128 for the planar
+ * 4:2:0 formats, and the contiguous copy that Lock hands out), MFCreateMediaBufferFromMediaType, and
+ * the video sample allocator (MFCreateVideoSampleAllocatorEx in mfplat, MFCreateVideoSampleAllocator in
+ * evr): tracked samples (src/mfplat.cpp) in a pool, over 2D buffers or, with a DXGI device manager,
+ * over textures of its device (MFCreateDXGISurfaceBuffer's buffers, src/mfdxgi.cpp).
+ */
+#include "mf_d3d.h"
+#include "mf_attr.h"
+#include <vector>
+
+using namespace tt_mfattr;
+
+TT_GUID(IID_IMFVideoSampleAllocator, 0x86cbc910, 0xe533, 0x4751, 0x8e, 0x3b, 0xf1, 0x9b, 0x5b, 0x80, 0x6a, 0x03);
+TT_GUID(IID_IMFVideoSampleAllocatorEx, 0x545b3a48, 0x3283, 0x4f62, 0x86, 0x6f, 0xa6, 0x2d, 0x8f, 0x59, 0x8f, 0x9f);
+TT_GUID(IID_IMFVideoSampleAllocatorCallback, 0x992388b4, 0x3372, 0x4f67, 0x8b, 0x6f, 0xc8, 0x4c, 0x07, 0x1f, 0x47, 0x51);
+TT_GUID(MF_SA_BUFFERS_PER_SAMPLE, 0x873c5171, 0x1e3d, 0x4e25, 0x98, 0x8d, 0xb4, 0x33, 0xce, 0x04, 0x19, 0x83);
+TT_GUID(MF_SA_D3D11_USAGE, 0xe85fe442, 0x2ca3, 0x486e, 0xa9, 0xc7, 0x10, 0x9d, 0xda, 0x60, 0x98, 0x80);
+constexpr HRESULT MF_E_SAMPLEALLOCATOR_EMPTY = (HRESULT)0xC00D4A3E;
+
+/* applications implement these (IMFVideoSampleAllocatorNotify(Ex)): outside the anonymous namespace */
+struct IMFVideoSampleAllocatorNotify_ : tt::IUnknown {
+    virtual HRESULT WINAPI NotifyRelease() = 0;
+};
+struct IMFVideoSampleAllocator_ : tt::IUnknown {
+    virtual HRESULT WINAPI SetDirectXManager(tt::IUnknown *manager) = 0;
+    virtual HRESULT WINAPI UninitializeSampleAllocator() = 0;
+    virtual HRESULT WINAPI InitializeSampleAllocator(DWORD count, IMFMediaType_ *type) = 0;
+    virtual HRESULT WINAPI AllocateSample(IMFSample_ **out) = 0;
+};
+struct IMFVideoSampleAllocatorEx_ : IMFVideoSampleAllocator_ {
+    virtual HRESULT WINAPI InitializeSampleAllocatorEx(DWORD initial, DWORD max, IMFAttributes_ *attrs, IMFMediaType_ *type) = 0;
+};
+struct IMFVideoSampleAllocatorCallback_ : tt::IUnknown {
+    virtual HRESULT WINAPI SetCallback(IMFVideoSampleAllocatorNotify_ *notify) = 0;
+    virtual HRESULT WINAPI GetFreeSampleCount(LONG *n) = 0;
+};
+
+namespace {
+constexpr DWORD fcc(char a, char b, char c, char d) { return (DWORD)(BYTE)a | (DWORD)(BYTE)b << 8 | (DWORD)(BYTE)c << 16 | (DWORD)(BYTE)d << 24; }
+enum : DWORD { LOCK_READ = 1, LOCK_WRITE = 2, LOCK_READWRITE = 3 };   /* MF2DBuffer_LockFlags */
+
+/* ================================================================== 2D buffers in system memory */
+
+class Buffer2D;
+class TwoD final : public IMF2DBuffer2_ {
+public:
+    Buffer2D *b;
+    explicit TwoD(Buffer2D *o) : b(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI Lock2D(BYTE **scanline0, LONG *pitch) override;
+    HRESULT WINAPI Unlock2D() override;
+    HRESULT WINAPI GetScanline0AndPitch(BYTE **scanline0, LONG *pitch) override;
+    HRESULT WINAPI IsContiguousFormat(BOOL *contiguous) override;
+    HRESULT WINAPI GetContiguousLength(DWORD *len) override;
+    HRESULT WINAPI ContiguousCopyTo(BYTE *dst, DWORD len) override;
+    HRESULT WINAPI ContiguousCopyFrom(const BYTE *src, DWORD len) override;
+    HRESULT WINAPI Lock2DSize(DWORD flags, BYTE **scanline0, LONG *pitch, BYTE **start, DWORD *len) override;
+    HRESULT WINAPI Copy2DTo(IMF2DBuffer2_ *dst) override;
+};
+
+class Buffer2D final : public tt::Com<Buffer2D, IMFMediaBuffer_> {
+public:
+    pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    TwoD twod_{ this };
+    BYTE *raw_ = nullptr, *data_ = nullptr;   /* data_: the first byte in memory (the last row if bottom-up) */
+    DWORD max_ = 0, cur_ = 0;
+    UINT width_ = 0, height_ = 0;       /* row bytes of the first plane, rows of it */
+    UINT pitch_ = 0;                    /* bytes from one row to the next in memory */
+    bool bottom_up_ = false, planar420_ = false;
+    DWORD plane_size_ = 0;              /* the contiguous image */
+    BYTE *linear_ = nullptr;            /* Lock() on a non-contiguous layout: a contiguous copy */
+    unsigned linear_locks_ = 0, locks_ = 0;
+    DWORD lock_flags_ = 0;
+
+    ~Buffer2D() { free(linear_); free(raw_); }
+    bool contiguous() const { return pitch_ == width_ && !bottom_up_; }
+    BYTE *scanline0() const { return bottom_up_ ? data_ + (size_t)pitch_ * (height_ - 1) : data_; }
+    /* the image between two layouts given by the first plane's pitch (memory order: rows start at
+     * `dst`/`src`); planar 4:2:0 chroma rows are half as wide at half the pitch */
+    void copy_image(BYTE *dst, UINT dpitch, const BYTE *src, UINT spitch) const
+    {
+        UINT rows = height_;
+        if (!planar420_) rows = plane_size_ / (width_ ? width_ : 1);
+        for (UINT i = 0; i < rows; i++) memcpy(dst + (size_t)i * dpitch, src + (size_t)i * spitch, width_);
+        if (!planar420_) return;
+        dst += (size_t)dpitch * height_; src += (size_t)spitch * height_;
+        for (UINT i = 0; i < height_; i++) memcpy(dst + (size_t)i * (dpitch / 2), src + (size_t)i * (spitch / 2), width_ / 2);
+    }
+    HRESULT lock2d(DWORD flags, BYTE **scan0, LONG *pitch, BYTE **start, DWORD *len)
+    {
+        tt::ScopedLock l(lock_);
+        if (linear_locks_) return MF_E_UNEXPECTED;
+        if (!locks_) lock_flags_ = flags;
+        else if (lock_flags_ == LOCK_WRITE && flags != LOCK_WRITE) return HRESULT_ERROR_WAS_LOCKED;   /* the first lock's flags count */
+        locks_++;
+        *scan0 = scanline0();
+        *pitch = bottom_up_ ? -(LONG)pitch_ : (LONG)pitch_;
+        if (start) *start = data_;
+        if (len) *len = max_;
+        return S_OK;
+    }
+    HRESULT unlock2d()
+    {
+        tt::ScopedLock l(lock_);
+        if (!locks_) return HRESULT_ERROR_WAS_UNLOCKED;
+        if (!--locks_) lock_flags_ = 0;
+        return S_OK;
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (out && (guid_eq(iid, IID_IMF2DBuffer) || guid_eq(iid, IID_IMF2DBuffer2))) { *out = &twod_; AddRef(); return S_OK; }
+        return qi(iid, out, { &IID_IMFMediaBuffer });
+    }
+    /* the contiguous image: the memory itself when the rows are packed top-down, else a copy that
+     * Unlock writes back */
+    HRESULT WINAPI Lock(BYTE **data, DWORD *max, DWORD *cur) override
+    {
+        if (!data) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (!linear_locks_) {
+            if (locks_) return MF_E_INVALIDREQUEST;   /* locked with Lock2D */
+            if (!contiguous()) {
+                linear_ = (BYTE *)malloc(plane_size_ ? plane_size_ : 1);
+                if (!linear_) return E_OUTOFMEMORY;
+                copy_image(linear_, width_, data_, pitch_);
+            }
+        }
+        linear_locks_++;
+        *data = linear_ ? linear_ : data_;
+        if (max) *max = plane_size_;
+        if (cur) *cur = plane_size_;
+        return S_OK;
+    }
+    HRESULT WINAPI Unlock() override
+    {
+        tt::ScopedLock l(lock_);
+        if (!linear_locks_) return HRESULT_ERROR_WAS_UNLOCKED;
+        if (!--linear_locks_ && linear_) {
+            copy_image(data_, pitch_, linear_, width_);
+            free(linear_);
+            linear_ = nullptr;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI GetCurrentLength(DWORD *len) override { if (!len) return E_INVALIDARG; *len = cur_; return S_OK; }
+    HRESULT WINAPI SetCurrentLength(DWORD len) override { if (len > max_) return E_INVALIDARG; cur_ = len; return S_OK; }
+    HRESULT WINAPI GetMaxLength(DWORD *len) override { if (!len) return E_INVALIDARG; *len = max_; return S_OK; }
+};
+
+HRESULT WINAPI TwoD::QueryInterface(const GUID &iid, void **out) { return b->QueryInterface(iid, out); }
+ULONG WINAPI TwoD::AddRef() { return b->AddRef(); }
+ULONG WINAPI TwoD::Release() { return b->Release(); }
+HRESULT WINAPI TwoD::Lock2D(BYTE **scan0, LONG *pitch)
+{
+    if (!scan0 || !pitch) return E_POINTER;
+    return b->lock2d(LOCK_READWRITE, scan0, pitch, nullptr, nullptr);
+}
+HRESULT WINAPI TwoD::Unlock2D() { return b->unlock2d(); }
+HRESULT WINAPI TwoD::GetScanline0AndPitch(BYTE **scan0, LONG *pitch)
+{
+    if (!scan0 || !pitch) return E_POINTER;
+    tt::ScopedLock l(b->lock_);
+    if (!b->locks_) { *scan0 = nullptr; *pitch = 0; return HRESULT_ERROR_WAS_UNLOCKED; }
+    *scan0 = b->scanline0();
+    *pitch = b->bottom_up_ ? -(LONG)b->pitch_ : (LONG)b->pitch_;
+    return S_OK;
+}
+HRESULT WINAPI TwoD::IsContiguousFormat(BOOL *contiguous) { if (!contiguous) return E_POINTER; *contiguous = b->contiguous(); return S_OK; }
+HRESULT WINAPI TwoD::GetContiguousLength(DWORD *len) { if (!len) return E_POINTER; *len = b->plane_size_; return S_OK; }
+HRESULT WINAPI TwoD::ContiguousCopyTo(BYTE *dst, DWORD len)
+{
+    if (!dst) return E_POINTER;
+    if (len < b->plane_size_) return E_INVALIDARG;
+    BYTE *p, *start; LONG pitch;
+    HRESULT hr = b->lock2d(LOCK_READ, &p, &pitch, &start, nullptr);
+    if (hr < 0) return hr;
+    b->copy_image(dst, b->width_, start, b->pitch_);
+    b->unlock2d();
+    return S_OK;
+}
+HRESULT WINAPI TwoD::ContiguousCopyFrom(const BYTE *src, DWORD len)
+{
+    if (!src) return E_POINTER;
+    if (len < b->plane_size_) return E_INVALIDARG;
+    BYTE *p, *start; LONG pitch;
+    HRESULT hr = b->lock2d(LOCK_WRITE, &p, &pitch, &start, nullptr);
+    if (hr < 0) return hr;
+    b->copy_image(start, b->pitch_, src, b->width_);
+    b->unlock2d();
+    return S_OK;
+}
+HRESULT WINAPI TwoD::Lock2DSize(DWORD flags, BYTE **scan0, LONG *pitch, BYTE **start, DWORD *len)
+{
+    if (!scan0 || !pitch || !start || !len) return E_POINTER;
+    if (flags < LOCK_READ || flags > LOCK_READWRITE) return E_INVALIDARG;
+    return b->lock2d(flags, scan0, pitch, start, len);
+}
+/* into another 2D buffer of the same format and size, whatever its pitch */
+HRESULT WINAPI TwoD::Copy2DTo(IMF2DBuffer2_ *dst)
+{
+    if (!dst) return E_POINTER;
+    DWORD dlen = 0;
+    if (dst->GetContiguousLength(&dlen) < 0 || dlen != b->plane_size_) return E_INVALIDARG;
+    BYTE *s, *sstart, *d, *dstart; LONG sp, dp; DWORD n;
+    HRESULT hr = b->lock2d(LOCK_READ, &s, &sp, &sstart, nullptr);
+    if (hr < 0) return hr;
+    if ((hr = dst->Lock2DSize(LOCK_WRITE, &d, &dp, &dstart, &n)) >= 0) {
+        if ((sp < 0) == (dp < 0)) b->copy_image(dstart, (UINT)(dp < 0 ? -dp : dp), sstart, b->pitch_);
+        else for (UINT i = 0; i < b->height_; i++) memcpy(d + (LONGLONG)dp * i, s + (LONGLONG)sp * i, b->width_);   /* flips: RGB only */
+        dst->Unlock2D();
+    }
+    b->unlock2d();
+    return hr;
+}
+}   /* namespace */
+
+HRESULT tt_mf_create_2d_buffer(DWORD width, DWORD height, DWORD code, bool bottom_up, IMFMediaBuffer_ **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    bool yuv = false;
+    UINT stride = tt_mf_video_stride(code, width, &yuv);
+    if (!stride) return MF_E_INVALIDMEDIATYPE;
+    if (yuv && bottom_up) return MF_E_INVALIDMEDIATYPE;
+    bool planar = code == fcc('Y','V','1','2') || code == fcc('I','4','2','0') || code == fcc('I','Y','U','V');
+    UINT align = planar || code == fcc('I','M','C','1') || code == fcc('I','M','C','2') || code == fcc('I','M','C','3') ||
+                 code == fcc('I','M','C','4') || code == fcc('N','V','1','1') ? 127 : 63;
+    uint64_t pitch = ((uint64_t)stride + align) & ~(uint64_t)align, plane, max;
+    switch (code) {   /* the contiguous image, and the allocation at the aligned pitch */
+    case fcc('I','M','C','1'): case fcc('I','M','C','3'):
+        plane = (uint64_t)stride * height * 2; max = pitch * height * 2; break;
+    case fcc('N','V','1','2'): case fcc('Y','V','1','2'): case fcc('I','4','2','0'): case fcc('I','Y','U','V'):
+    case fcc('I','M','C','2'): case fcc('I','M','C','4'): case fcc('N','V','1','1'): case fcc('P','0','1','0'):
+        plane = (uint64_t)stride * height * 3 / 2; max = pitch * height * 3 / 2; break;
+    default:
+        plane = (uint64_t)stride * height; max = pitch * height; break;
+    }
+    if (max > 0xFFFFFFF0u) return E_INVALIDARG;
+    Buffer2D *b = new Buffer2D;
+    b->raw_ = (BYTE *)calloc(1, (size_t)max + 128);
+    if (!b->raw_) { b->Release(); return E_OUTOFMEMORY; }
+    b->data_ = (BYTE *)(((uintptr_t)b->raw_ + align) & ~(uintptr_t)align);
+    b->max_ = (DWORD)max; b->plane_size_ = (DWORD)plane;
+    b->width_ = stride; b->height_ = height; b->pitch_ = (UINT)pitch;
+    b->bottom_up_ = bottom_up; b->planar420_ = planar;
+    *out = b;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_MFCreate2DMediaBuffer(DWORD width, DWORD height, DWORD code, BOOL bottom_up, IMFMediaBuffer_ **out)
+{
+    return tt_mf_create_2d_buffer(width, height, code, bottom_up != 0, out);
+}
+
+/* a buffer for one sample of a media type: video frames in 2D buffers (bottom-up for RGB with a
+ * negative default stride), audio for `duration` at the type's byte rate in whole blocks */
+static WINAPI HRESULT tt_MFCreateMediaBufferFromMediaType(IMFMediaType_ *type, LONGLONG duration, DWORD min_length, DWORD align,
+                                                          IMFMediaBuffer_ **out)
+{
+    if (!type) return E_INVALIDARG;
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    GUID major, sub;
+    HRESULT hr = type->GetMajorType(&major);
+    if (hr < 0) return hr;
+    if (guid_eq(major, MFMediaType_Audio)) {
+        UINT block = 0, rate = 0;
+        uint64_t len = 0;
+        if (align < 16) align = 16;
+        if (type->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &block) >= 0 && block) {
+            uint64_t avg = 0;
+            if (duration > 0 && type->GetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &rate) >= 0) avg = (uint64_t)rate * (uint64_t)duration / 10000000;
+            len = (avg + 1 + align - 1) / align * align;
+            len = (len + block - 1) / block * block;
+        }
+        if (len < min_length) len = min_length;
+        if (len > 0xFFFFFFF0u) return E_INVALIDARG;
+        IMFMediaBuffer_ *b = nullptr;
+        typedef HRESULT (WINAPI *aligned_t)(DWORD, DWORD, IMFMediaBuffer_ **);
+        static aligned_t create = (aligned_t)tt_builtin_lookup("mfplat", "MFCreateAlignedMemoryBuffer");
+        hr = create ? create((DWORD)len, align - 1, &b) : tt_mf_create_memory_buffer((DWORD)len, &b);
+        *out = b;
+        return hr;
+    }
+    if (!guid_eq(major, MFMediaType_Video)) return E_NOTIMPL;
+    ULONGLONG size = 0;
+    if ((hr = type->GetGUID(MF_MT_SUBTYPE, &sub)) < 0 || (hr = type->GetUINT64(MF_MT_FRAME_SIZE, &size)) < 0) return hr;
+    bool yuv = false;
+    if (!tt_mf_video_stride(sub.d1, (UINT)(size >> 32), &yuv)) return MF_E_INVALIDMEDIATYPE;
+    UINT stride = 0;
+    bool bottom_up = !yuv && type->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride) >= 0 && (int)stride < 0;
+    return tt_mf_create_2d_buffer((DWORD)(size >> 32), (DWORD)size, sub.d1, bottom_up, out);
+}
+
+/* ================================================================== the video sample allocator */
+
+namespace {
+class Allocator;
+class AllocCallback final : public IMFVideoSampleAllocatorCallback_ {
+public:
+    Allocator *a;
+    explicit AllocCallback(Allocator *o) : a(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI SetCallback(IMFVideoSampleAllocatorNotify_ *notify) override;
+    HRESULT WINAPI GetFreeSampleCount(LONG *n) override;
+};
+/* the tracked samples' owner: called when the application released a sample */
+class Tracking final : public IMFAsyncCallback_ {
+public:
+    Allocator *a;
+    explicit Tracking(Allocator *o) : a(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetParameters(DWORD *, DWORD *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Invoke(IMFAsyncResult_ *r) override;
+};
+
+/* DXGI formats of the D3D9 formats/fourccs the allocator puts in textures */
+UINT dxgi_format(DWORD code)
+{
+    switch (code) {
+    case 21: return DXGI_B8G8R8A8_UNORM_;   /* D3DFMT_A8R8G8B8 */
+    case 22: return DXGI_B8G8R8X8_UNORM_;   /* D3DFMT_X8R8G8B8 */
+    case 31: return DXGI_R10G10B10A2_UNORM_;
+    case 113: return DXGI_R16G16B16A16_FLOAT_;
+    case fcc('N','V','1','2'): return DXGI_NV12_;
+    case fcc('P','0','1','0'): return DXGI_P010_;
+    case fcc('Y','U','Y','2'): return DXGI_YUY2_;
+    case fcc('A','Y','U','V'): return DXGI_AYUV_;
+    }
+    return 0;
+}
+
+class Allocator final : public tt::Com<Allocator, IMFVideoSampleAllocatorEx_> {
+public:
+    pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    AllocCallback callback_{ this };
+    Tracking tracking_{ this };
+    bool ex_;                                   /* mfplat's (IMFVideoSampleAllocatorEx) or evr's */
+    IMFDXGIDeviceManager_ *dxgi_ = nullptr;
+    IMFVideoSampleAllocatorNotify_ *notify_ = nullptr;
+    IMFMediaType_ *type_ = nullptr;
+    UINT width_ = 0, height_ = 0;
+    DWORD code_ = 0;
+    UINT buffers_ = 1, usage_ = D3D11_USAGE_DEFAULT_, bind_ = 0;
+    std::vector<IMFSample_ *> free_, used_;    /* free_ holds a reference, used_ does not */
+    DWORD cold_ = 0;                            /* samples still to create on demand */
+
+    explicit Allocator(bool ex) : ex_(ex) {}
+    ~Allocator() { release_samples(); if (type_) type_->Release(); if (dxgi_) dxgi_->Release(); if (notify_) notify_->Release(); }
+    void release_samples()
+    {
+        for (auto *s : free_) s->Release();
+        free_.clear(); used_.clear(); cold_ = 0;
+    }
+    HRESULT make_buffer(void *device, IMFMediaBuffer_ **out)
+    {
+        if (!device) return tt_mf_create_2d_buffer(width_, height_, code_, false, out);
+        D3D11_TEXTURE2D_DESC_ d = { width_, height_, 1, 1, dxgi_format(code_), 1, 0, usage_, bind_, 0, 0 };
+        if (usage_ == D3D11_USAGE_DYNAMIC_) d.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE_;
+        else if (usage_ == D3D11_USAGE_STAGING_) d.CPUAccessFlags = D3D11_CPU_ACCESS_READ_ | D3D11_CPU_ACCESS_WRITE_;
+        void *tex = nullptr;
+        HRESULT hr = tt_d3d::create_tex2d(device, &d, &tex);
+        if (hr < 0) return hr;
+        hr = tt_mf_create_dxgi_buffer((tt::IUnknown *)tex, 0, false, out);
+        tt_d3d::unk(tex)->Release();
+        return hr;
+    }
+    HRESULT make_sample(void *device, IMFSample_ **out)
+    {
+        IMFSample_ *s;
+        HRESULT hr = tt_mf_create_tracked_sample(&s);
+        if (hr < 0) return hr;
+        for (UINT i = 0; i < buffers_ && hr >= 0; i++) {
+            IMFMediaBuffer_ *b = nullptr;
+            if ((hr = make_buffer(device, &b)) >= 0) { s->AddBuffer(b); b->Release(); }
+        }
+        if (hr < 0) { s->Release(); return hr; }
+        *out = s;
+        return S_OK;
+    }
+    /* a manager's device while it is locked; nullptr: system memory */
+    static HRESULT lock_device(IMFDXGIDeviceManager_ *m, HANDLE *h, void **device)
+    {
+        *h = nullptr; *device = nullptr;
+        if (!m) return S_OK;
+        HRESULT hr = m->OpenDeviceHandle(h);
+        if (hr < 0) return hr;
+        if ((hr = m->LockDevice(*h, IID_ID3D11Device, device, TRUE)) < 0) { m->CloseDeviceHandle(*h); *h = nullptr; }
+        return hr;
+    }
+    static void unlock_device(IMFDXGIDeviceManager_ *m, HANDLE h, void *device)
+    {
+        if (!h) return;
+        if (device) tt_d3d::unk(device)->Release();
+        m->UnlockDevice(h, FALSE);
+        m->CloseDeviceHandle(h);
+    }
+    /* Locks lock_, with the current manager's device locked first when `need()` (evaluated under
+     * lock_) says samples are to be made: device, then lock_, as an application holding the device
+     * lock while it calls in takes them. Undo with unlock_all. */
+    template <class F> HRESULT lock_all(F need, IMFDXGIDeviceManager_ **m, HANDLE *h, void **dev)
+    {
+        *m = nullptr; *h = nullptr; *dev = nullptr;
+        for (;;) {
+            pthread_mutex_lock(&lock_);
+            if (!need() || dxgi_ == *m) return S_OK;
+            IMFDXGIDeviceManager_ *now = dxgi_;
+            if (now) now->AddRef();
+            pthread_mutex_unlock(&lock_);
+            unlock_device(*m, *h, *dev);
+            if (*m) (*m)->Release();
+            *m = now;
+            HRESULT hr = lock_device(now, h, dev);
+            if (hr < 0) { if (now) now->Release(); *m = nullptr; return hr; }
+        }
+    }
+    void unlock_all(IMFDXGIDeviceManager_ *m, HANDLE h, void *dev)
+    {
+        pthread_mutex_unlock(&lock_);
+        unlock_device(m, h, dev);
+        if (m) m->Release();
+    }
+    HRESULT init(DWORD initial, DWORD max, IMFAttributes_ *attrs, IMFMediaType_ *type)
+    {
+        GUID major, sub;
+        ULONGLONG size = 0;
+        HRESULT hr;
+        if ((hr = type->GetMajorType(&major)) < 0) return hr;
+        if (!guid_eq(major, MFMediaType_Video)) return MF_E_INVALIDMEDIATYPE;
+        if ((hr = type->GetUINT64(MF_MT_FRAME_SIZE, &size)) < 0) return hr;
+        if ((hr = type->GetGUID(MF_MT_SUBTYPE, &sub)) < 0) return hr;
+        if (initial > max) return E_INVALIDARG;
+        UINT buffers = 1, usage = D3D11_USAGE_DEFAULT_;
+        if (attrs) {
+            attrs->GetUINT32(MF_SA_BUFFERS_PER_SAMPLE, &buffers);
+            attrs->GetUINT32(MF_SA_D3D11_USAGE, &usage);
+        }
+        if (usage == D3D11_USAGE_IMMUTABLE_ || usage > D3D11_USAGE_STAGING_) return E_INVALIDARG;
+        IMFDXGIDeviceManager_ *m; HANDLE h; void *dev;
+        if ((hr = lock_all([&] { return initial > 0; }, &m, &h, &dev)) < 0) return hr;
+        hr = init_locked(initial, max, sub, size, usage, buffers, attrs, type, dev);
+        unlock_all(m, h, dev);
+        return hr;
+    }
+    HRESULT init_locked(DWORD initial, DWORD max, const GUID &sub, ULONGLONG size, UINT usage, UINT buffers, IMFAttributes_ *attrs,
+                        IMFMediaType_ *type, void *dev)
+    {
+        HRESULT hr = S_OK;
+        UINT bind = 0;
+        bool yuv;
+        if (dxgi_ ? !dxgi_format(sub.d1) : !tt_mf_video_stride(sub.d1, (UINT)(size >> 32), &yuv)) return MF_E_INVALIDMEDIATYPE;
+        bool rgb = sub.d1 == 21 || sub.d1 == 22;
+        if (usage == D3D11_USAGE_DEFAULT_) bind = rgb ? D3D11_BIND_SHADER_RESOURCE_ | D3D11_BIND_RENDER_TARGET_ : 0;
+        else if (usage == D3D11_USAGE_DYNAMIC_) bind = D3D11_BIND_SHADER_RESOURCE_;
+        if (attrs) attrs->GetUINT32(MF_SA_D3D11_BINDFLAGS, &bind);
+        release_samples();
+        if (type_) type_->Release();
+        type_ = type; type->AddRef();
+        width_ = (UINT)(size >> 32); height_ = (UINT)size; code_ = sub.d1;
+        buffers_ = buffers ? buffers : 1; usage_ = usage; bind_ = bind;
+        for (DWORD i = 0; i < initial && hr >= 0; i++) {
+            IMFSample_ *s;
+            if ((hr = make_sample(dev, &s)) >= 0) free_.push_back(s);
+        }
+        if (hr < 0) { release_samples(); return hr; }
+        cold_ = max - initial;
+        return S_OK;
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (out && guid_eq(iid, IID_IMFVideoSampleAllocatorCallback)) { *out = &callback_; AddRef(); return S_OK; }
+        if (ex_) return qi(iid, out, { &IID_IMFVideoSampleAllocator, &IID_IMFVideoSampleAllocatorEx });
+        return qi(iid, out, { &IID_IMFVideoSampleAllocator });
+    }
+    HRESULT WINAPI SetDirectXManager(tt::IUnknown *manager) override
+    {
+        IMFDXGIDeviceManager_ *m = nullptr;
+        if (manager) {
+            HRESULT hr = manager->QueryInterface(IID_IMFDXGIDeviceManager, (void **)&m);
+            if (hr < 0) return hr;   /* Direct3D 9 device managers: Titania has none */
+        }
+        tt::ScopedLock l(lock_);
+        if (m != dxgi_) release_samples();   /* the samples hold the old device's textures */
+        if (dxgi_) dxgi_->Release();
+        dxgi_ = m;
+        return S_OK;
+    }
+    HRESULT WINAPI UninitializeSampleAllocator() override
+    {
+        tt::ScopedLock l(lock_);
+        release_samples();
+        if (type_) { type_->Release(); type_ = nullptr; }
+        return S_OK;
+    }
+    HRESULT WINAPI InitializeSampleAllocator(DWORD count, IMFMediaType_ *type) override
+    {
+        if (!count) return E_INVALIDARG;
+        if (!type) return E_POINTER;
+        return init(count, count, nullptr, type);
+    }
+    HRESULT WINAPI InitializeSampleAllocatorEx(DWORD initial, DWORD max, IMFAttributes_ *attrs, IMFMediaType_ *type) override
+    {
+        if (!type) return E_POINTER;
+        return init(initial, max, attrs, type);
+    }
+    /* the sample is the application's until its last Release: then it returns to the free list */
+    HRESULT WINAPI AllocateSample(IMFSample_ **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        IMFDXGIDeviceManager_ *m; HANDLE h; void *dev;
+        HRESULT hr = lock_all([&] { return type_ && free_.empty() && cold_; }, &m, &h, &dev);
+        if (hr < 0) return hr;
+        hr = allocate_locked(dev, out);
+        unlock_all(m, h, dev);
+        return hr;
+    }
+    HRESULT allocate_locked(void *dev, IMFSample_ **out)
+    {
+        if (!type_) return MF_E_NOT_INITIALIZED;
+        IMFSample_ *s = nullptr;
+        HRESULT hr;
+        if (!free_.empty()) { s = free_.front(); free_.erase(free_.begin()); }
+        else if (!cold_) return MF_E_SAMPLEALLOCATOR_EMPTY;
+        else {
+            if ((hr = make_sample(dev, &s)) < 0) return hr;
+            cold_--;
+        }
+        IMFTrackedSample_ *t;
+        s->QueryInterface(IID_IMFTrackedSample, (void **)&t);
+        hr = t->SetAllocator(&tracking_, nullptr);
+        t->Release();
+        if (hr < 0) { free_.insert(free_.begin(), s); return hr; }
+        used_.push_back(s);
+        *out = s;   /* the free list's reference */
+        return S_OK;
+    }
+};
+
+HRESULT WINAPI AllocCallback::QueryInterface(const GUID &iid, void **out) { return a->QueryInterface(iid, out); }
+ULONG WINAPI AllocCallback::AddRef() { return a->AddRef(); }
+ULONG WINAPI AllocCallback::Release() { return a->Release(); }
+HRESULT WINAPI AllocCallback::SetCallback(IMFVideoSampleAllocatorNotify_ *notify)
+{
+    tt::ScopedLock l(a->lock_);
+    if (notify) notify->AddRef();
+    if (a->notify_) a->notify_->Release();
+    a->notify_ = notify;
+    return S_OK;
+}
+HRESULT WINAPI AllocCallback::GetFreeSampleCount(LONG *n)
+{
+    if (!n) return E_POINTER;
+    tt::ScopedLock l(a->lock_);
+    *n = (LONG)a->free_.size();
+    return S_OK;
+}
+HRESULT WINAPI Tracking::QueryInterface(const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (guid_eq(iid, IID_IUnknown) || guid_eq(iid, IID_IMFAsyncCallback)) { *out = this; AddRef(); return S_OK; }
+    *out = nullptr;
+    return E_NOINTERFACE;
+}
+ULONG WINAPI Tracking::AddRef() { return a->AddRef(); }
+ULONG WINAPI Tracking::Release() { return a->Release(); }
+HRESULT WINAPI Tracking::Invoke(IMFAsyncResult_ *r)
+{
+    tt::IUnknown *obj = nullptr;
+    if (r->GetObject(&obj) < 0 || !obj) return E_UNEXPECTED_;
+    IMFSample_ *s = nullptr;
+    HRESULT hr = obj->QueryInterface(IID_IMFSample, (void **)&s);
+    obj->Release();
+    if (hr < 0) return E_UNEXPECTED_;
+    IMFVideoSampleAllocatorNotify_ *notify = nullptr;
+    {
+        tt::ScopedLock l(a->lock_);
+        for (size_t i = 0; i < a->used_.size(); i++)
+            if (a->used_[i] == s) {   /* back to the free list with a reference of its own */
+                a->used_.erase(a->used_.begin() + (ptrdiff_t)i);
+                a->free_.push_back(s);
+                s->AddRef();
+                if ((notify = a->notify_)) notify->AddRef();
+                break;
+            }
+    }
+    s->Release();
+    if (notify) { notify->NotifyRelease(); notify->Release(); }   /* not for orphans of an old initialization */
+    return S_OK;
+}
+}   /* namespace */
+
+static HRESULT create_allocator(bool ex, const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    Allocator *a = new Allocator(ex);
+    HRESULT hr = a->QueryInterface(iid, out);
+    a->Release();
+    return hr;
+}
+static WINAPI HRESULT tt_MFCreateVideoSampleAllocatorEx(const GUID &iid, void **out) { return create_allocator(true, iid, out); }
+static WINAPI HRESULT tt_MFCreateVideoSampleAllocator(const GUID &iid, void **out) { return create_allocator(false, iid, out); }
+
+TT_EXPORTS("mfplat", mfplat_buffer, TT_X(MFCreate2DMediaBuffer), TT_X(MFCreateMediaBufferFromMediaType), TT_X(MFCreateVideoSampleAllocatorEx))
+TT_EXPORTS("evr", evr_buffer, TT_X(MFCreateVideoSampleAllocator))

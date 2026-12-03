@@ -263,6 +263,14 @@ static WINAPI HRESULT tt_MFGetStrideForBitmapInfoHeader(DWORD code, DWORD width,
     return S_OK;
 }
 
+UINT tt_mf_video_stride(DWORD code, UINT width, bool *yuv)
+{
+    const VideoFormat *f = find_code(code);
+    if (!f) return 0;
+    *yuv = f->yuv;
+    return stride_for(f, width);
+}
+
 static WINAPI HRESULT tt_MFCalculateImageSize(const GUID *sub, UINT w, UINT h, UINT *size)
 {
     if (!sub || !size) return E_POINTER;

@@ -144,14 +144,37 @@ public:
     HRESULT WINAPI GetMaxLength(DWORD *len) override { if (!len) return E_INVALIDARG; *len = max_; return S_OK; }
 };
 
+class Sample;
+/* IMFTrackedSample (MFCreateTrackedSample): a tear-off of the sample */
+class TrackedIface final : public IMFTrackedSample_ {
+public:
+    Sample *s;
+    explicit TrackedIface(Sample *o) : s(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI SetAllocator(IMFAsyncCallback_ *cb, tt::IUnknown *state) override;
+};
 class Sample final : public Attributes<Sample, IMFSample_> {
     DWORD flags_ = 0;
     LONGLONG time_ = 0, duration_ = 0;
     bool has_time_ = false, has_duration_ = false;
     std::vector<IMFMediaBuffer_ *> buffers_;
 public:
+    /* tracked samples: once only the async result's references are left (it holds the sample, and
+     * the state when that is the sample), the allocator's callback runs with it on a work queue */
+    bool tracked_ = false;
+    TrackedIface tracked_iface_{ this };
+    IMFAsyncResult_ *tracked_result_ = nullptr;
+    ULONG tracked_refs_ = 0;
     ~Sample() { for (auto *b : buffers_) b->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAttributes, &IID_IMFSample }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (tracked_ && out && guid_eq(iid, IID_IMFTrackedSample)) { *out = &tracked_iface_; AddRef(); return S_OK; }
+        return qi(iid, out, { &IID_IMFAttributes, &IID_IMFSample });
+    }
+    ULONG WINAPI Release() override;
+    HRESULT set_allocator(IMFAsyncCallback_ *cb, tt::IUnknown *state);
     HRESULT WINAPI GetSampleFlags(DWORD *flags) override { if (!flags) return E_POINTER; *flags = flags_; return S_OK; }
     HRESULT WINAPI SetSampleFlags(DWORD flags) override { flags_ = flags; return S_OK; }
     HRESULT WINAPI GetSampleTime(LONGLONG *t) override { if (!t) return E_POINTER; if (!has_time_) return MF_E_NO_SAMPLE_TIMESTAMP; *t = time_; return S_OK; }
@@ -287,6 +310,32 @@ void invoke_result(void *p)
     r->Release();
 }
 
+ULONG WINAPI Sample::Release()
+{
+    if (!tracked_) return Attributes::Release();
+    pthread_mutex_lock(&lock_);
+    if (!tracked_result_) { pthread_mutex_unlock(&lock_); return Attributes::Release(); }
+    ULONG n = Attributes::Release();   /* the result still holds a reference: the sample outlives this */
+    IMFAsyncResult_ *r = nullptr;
+    if (n == tracked_refs_) { r = tracked_result_; tracked_result_ = nullptr; tracked_refs_ = 0; }
+    pthread_mutex_unlock(&lock_);
+    if (r) tt_mf_queue_work(invoke_result, r);   /* the work item owns the result (and so the sample) */
+    return n;
+}
+HRESULT Sample::set_allocator(IMFAsyncCallback_ *cb, tt::IUnknown *state)
+{
+    tt::ScopedLock l(lock_);
+    if (tracked_result_) return MF_E_NOTACCEPTING;
+    if (!cb) return E_INVALIDARG;
+    tracked_result_ = new AsyncResult(static_cast<IMFSample_ *>(this), cb, state);
+    tracked_refs_ = 1 + (state == static_cast<tt::IUnknown *>(&tracked_iface_) || state == static_cast<tt::IUnknown *>(static_cast<IMFSample_ *>(this)));
+    return S_OK;
+}
+HRESULT WINAPI TrackedIface::QueryInterface(const GUID &iid, void **out) { return s->QueryInterface(iid, out); }
+ULONG WINAPI TrackedIface::AddRef() { return s->AddRef(); }
+ULONG WINAPI TrackedIface::Release() { return s->Release(); }
+HRESULT WINAPI TrackedIface::SetAllocator(IMFAsyncCallback_ *cb, tt::IUnknown *state) { return s->set_allocator(cb, state); }
+
 /* work queues allocated by the application; the standard ones always exist */
 pthread_mutex_t queues_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<DWORD> user_queues;
@@ -318,6 +367,15 @@ static WINAPI HRESULT tt_MFCreateAttributes(IMFAttributes_ **out, UINT size) { (
 static WINAPI HRESULT tt_MFCreateMediaType(IMFMediaType_ **out) { return tt_mf_create_media_type(out); }
 static WINAPI HRESULT tt_MFCreateSample(IMFSample_ **out) { return tt_mf_create_sample(out); }
 static WINAPI HRESULT tt_MFCreateMemoryBuffer(DWORD max, IMFMediaBuffer_ **out) { return tt_mf_create_memory_buffer(max, out); }
+static WINAPI HRESULT tt_MFCreateTrackedSample(IMFTrackedSample_ **out)
+{
+    if (!out) return E_POINTER;
+    Sample *s = new Sample;
+    s->tracked_ = true;
+    *out = &s->tracked_iface_;
+    return S_OK;
+}
+HRESULT tt_mf_create_tracked_sample(IMFSample_ **out) { if (!out) return E_POINTER; Sample *s = new Sample; s->tracked_ = true; *out = s; return S_OK; }
 static WINAPI HRESULT tt_MFCreateAlignedMemoryBuffer(DWORD max, DWORD align, IMFMediaBuffer_ **out)
 {
     if (!out) return E_POINTER;
@@ -1092,7 +1150,7 @@ static WINAPI HRESULT tt_PropVariantToBoolean(const PROPVARIANT *p, BOOL *out)
 
 TT_EXPORTS("mfplat", mfplat,
     TT_X(MFStartup), TT_X(MFShutdown), TT_X(MFLockPlatform), TT_X(MFUnlockPlatform), TT_X(MFCreateAttributes), TT_X(MFCreateMediaType),
-    TT_X(MFCreateSample), TT_X(MFCreateMemoryBuffer), TT_X(MFCreateAlignedMemoryBuffer), TT_X(MFCreateAsyncResult), TT_X(MFInvokeCallback),
+    TT_X(MFCreateSample), TT_X(MFCreateTrackedSample), TT_X(MFCreateMemoryBuffer), TT_X(MFCreateAlignedMemoryBuffer), TT_X(MFCreateAsyncResult), TT_X(MFInvokeCallback),
     TT_X(MFPutWorkItem), TT_X(MFPutWorkItem2), TT_X(MFPutWorkItemEx), TT_X(MFAllocateWorkQueue), TT_X(MFAllocateWorkQueueEx),
     TT_X(MFUnlockWorkQueue), TT_X(MFLockWorkQueue), TT_X(MFPutWorkItemEx2), TT_X(MFScheduleWorkItem), TT_X(MFScheduleWorkItemEx),
     TT_X(MFPutWaitingWorkItem), TT_X(MFCancelWorkItem), TT_X(MFAddPeriodicCallback), TT_X(MFRemovePeriodicCallback), TT_X(MFGetTimerPeriodicity), TT_X(MFCreateMediaEvent), TT_X(MFCreateEventQueue),
