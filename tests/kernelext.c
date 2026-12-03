@@ -3616,7 +3616,47 @@ int main(int argc, char **argv)
             SetLastError(0xbeef);
             pRtlVerifyVersionInfo(&r, VER_MAJORVERSION | VER_MINORVERSION, ge);
             CHECK(GetLastError() == 0xbeef);                                              /* an Rtl function leaves the last error */
+            /* the suite: GetVersionEx and RtlGetVersion report Windows 10 Pro's VER_SUITE_SINGLEUSERTS, which the comparison
+             * uses; VER_OR with no suite bits named passes (Windows, Wine); a condition other than VER_AND/VER_OR is
+             * invalid. Bug: wSuiteMask 0, VER_OR of 0 failed, any other condition was taken for VER_AND. */
+            OSVERSIONINFOEXW g = { sizeof g }; g.wSuiteMask = 0xFFFF;
+            CHECK(GetVersionExW((OSVERSIONINFOW *)&g) && g.wSuiteMask == VER_SUITE_SINGLEUSERTS && g.wProductType == VER_NT_WORKSTATION);
+            OSVERSIONINFOEXA ga = { sizeof ga };
+            CHECK(GetVersionExA((OSVERSIONINFOA *)&ga) && ga.wSuiteMask == VER_SUITE_SINGLEUSERTS);
+            LONG (WINAPI *pRtlGetVersion)(OSVERSIONINFOEXW *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlGetVersion");
+            OSVERSIONINFOEXW rg = { sizeof rg };
+            CHECK(pRtlGetVersion && pRtlGetVersion(&rg) == 0 && rg.wSuiteMask == VER_SUITE_SINGLEUSERTS);
+            OSVERSIONINFOEXW su = { sizeof su };
+            su.wSuiteMask = g.wSuiteMask;
+            CHECK(pRtlVerifyVersionInfo(&su, VER_SUITENAME, VerSetConditionMask(0, VER_SUITENAME, VER_AND)) == 0);
+            CHECK(pRtlVerifyVersionInfo(&su, VER_SUITENAME, VerSetConditionMask(0, VER_SUITENAME, VER_OR)) == 0);
+            su.wSuiteMask = 0;
+            CHECK(pRtlVerifyVersionInfo(&su, VER_SUITENAME, VerSetConditionMask(0, VER_SUITENAME, VER_OR)) == 0);
+            CHECK(pRtlVerifyVersionInfo(&su, VER_SUITENAME, VerSetConditionMask(0, VER_SUITENAME, VER_AND)) == 0);
+            su.wSuiteMask = VER_SUITE_ENTERPRISE;
+            CHECK(pRtlVerifyVersionInfo(&su, VER_SUITENAME, VerSetConditionMask(0, VER_SUITENAME, VER_AND)) == (LONG)0xC0000059);
+            CHECK(pRtlVerifyVersionInfo(&su, VER_SUITENAME, VerSetConditionMask(0, VER_SUITENAME, VER_OR)) == (LONG)0xC0000059);
+            su.wSuiteMask = VER_SUITE_ENTERPRISE | VER_SUITE_SINGLEUSERTS;
+            CHECK(pRtlVerifyVersionInfo(&su, VER_SUITENAME, VerSetConditionMask(0, VER_SUITENAME, VER_OR)) == 0);
+            CHECK(pRtlVerifyVersionInfo(&su, VER_SUITENAME, VerSetConditionMask(0, VER_SUITENAME, VER_AND)) == (LONG)0xC0000059);
+            CHECK(pRtlVerifyVersionInfo(&su, VER_SUITENAME, VerSetConditionMask(0, VER_SUITENAME, VER_EQUAL)) == (LONG)0xC000000D);
+            CHECK(pRtlVerifyVersionInfo(&su, VER_SUITENAME | VER_MAJORVERSION,
+                  VerSetConditionMask(VerSetConditionMask(0, VER_SUITENAME, VER_GREATER_EQUAL), VER_MAJORVERSION, VER_GREATER_EQUAL)) == (LONG)0xC000000D);
+            SetLastError(0);
+            CHECK(!VerifyVersionInfoW(&su, VER_SUITENAME, VerSetConditionMask(0, VER_SUITENAME, VER_EQUAL)) && GetLastError() == ERROR_BAD_ARGUMENTS);
         }
+        /* ntdll's own names are not kernel32's: GetProcAddress(kernel32) finds only the Rtl forwarders Windows' kernel32
+         * has. Bug: kernel32 shares Titania's table, RtlVerifyVersionInfo, RtlGetVersion, NtDelayExecution resolved. */
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        CHECK(!GetProcAddress(k32, "RtlVerifyVersionInfo") && !GetProcAddress(k32, "RtlGetVersion") && !GetProcAddress(k32, "RtlAllocateHeap"));
+        CHECK(!GetProcAddress(k32, "NtDelayExecution") && !GetProcAddress(k32, "RtlNtStatusToDosError") && !GetProcAddress(k32, "RtlEncodePointer"));
+        CHECK(GetProcAddress(k32, "RtlUnwind") && GetProcAddress(k32, "RtlZeroMemory") && GetProcAddress(k32, "RtlMoveMemory") &&
+              GetProcAddress(k32, "RtlFillMemory") && GetProcAddress(k32, "RtlCaptureStackBackTrace") && GetProcAddress(k32, "VerSetConditionMask"));
+#ifdef _WIN64
+        CHECK(GetProcAddress(k32, "RtlCaptureContext") && GetProcAddress(k32, "RtlLookupFunctionEntry") && GetProcAddress(k32, "RtlVirtualUnwind") &&
+              GetProcAddress(k32, "RtlUnwindEx") && GetProcAddress(k32, "RtlRestoreContext") && GetProcAddress(k32, "RtlAddFunctionTable"));
+#endif
+        CHECK(GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlVerifyVersionInfo") && GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlGetVersion"));
     }
 
     /* RtlCaptureStackBackTrace: this program's frames */

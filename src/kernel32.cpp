@@ -3143,14 +3143,14 @@ static WINAPI BOOL tt_GetVersionExA(OSVERSIONINFOEXA *v)
 {
     DWORD sz = v->dwOSVersionInfoSize; memset(v, 0, sz); v->dwOSVersionInfoSize = sz;
     v->dwMajorVersion = TT_WIN_MAJOR; v->dwMinorVersion = TT_WIN_MINOR; v->dwBuildNumber = TT_WIN_BUILD; v->dwPlatformId = 2;
-    if (sz >= sizeof *v) v->wProductType = 1;
+    if (sz >= sizeof *v) { v->wSuiteMask = 0x100 /* VER_SUITE_SINGLEUSERTS, as Windows 10 Pro */; v->wProductType = 1; }
     return TRUE;
 }
 static WINAPI BOOL tt_GetVersionExW(OSVERSIONINFOEXW *v)
 {
     DWORD sz = v->dwOSVersionInfoSize; memset(v, 0, sz); v->dwOSVersionInfoSize = sz;
     v->dwMajorVersion = TT_WIN_MAJOR; v->dwMinorVersion = TT_WIN_MINOR; v->dwBuildNumber = TT_WIN_BUILD; v->dwPlatformId = 2;
-    if (sz >= sizeof *v) v->wProductType = 1;
+    if (sz >= sizeof *v) { v->wSuiteMask = 0x100 /* VER_SUITE_SINGLEUSERTS, as Windows 10 Pro */; v->wProductType = 1; }
     return TRUE;
 }
 static WINAPI NTSTATUS tt_RtlGetVersion(OSVERSIONINFOEXW *v) { tt_GetVersionExW(v); return 0; }
@@ -3194,10 +3194,11 @@ static NTSTATUS verify_version(const OSVERSIONINFOEXW_ *v, DWORD types, ULONGLON
     if (types & 0x4) ok &= ver_cmp(have_build, v->build, cond(2));
     if (types & 0x8) ok &= ver_cmp(have_platform, v->platform, cond(3));
     if (types & 0x80) ok &= ver_cmp(have_product, v->product, cond(7));
-    if (types & 0x40) {                                    /* suite: AND = all named bits present, OR = any */
-        const WORD have_suite = 0x100 /* VER_SUITE_SINGLEUSERTS */;
+    if (types & 0x40) {   /* suite: VER_AND = all named bits present, VER_OR = any (none named: passes); others invalid */
+        const WORD have_suite = 0x100 /* VER_SUITE_SINGLEUSERTS, what GetVersionEx reports */;
         int c = cond(6);
-        ok &= c == 7 ? (have_suite & v->suite) != 0 : (have_suite & v->suite) == v->suite;
+        if (c != 6 && c != 7) return (NTSTATUS)0xC000000D;
+        ok &= c == 7 ? (!v->suite || (have_suite & v->suite) != 0) : (have_suite & v->suite) == v->suite;
     }
     return ok ? 0 : (NTSTATUS)0xC0000059;
 }

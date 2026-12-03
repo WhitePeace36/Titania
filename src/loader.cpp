@@ -842,7 +842,8 @@ static void scan_order(const char *lname, dir_scratch &sc, bool (*keep)(const ch
             }
         }
 }
-static bool not_kernelbase_only(const char *n) { return !is_kernelbase_only(n); }
+static bool is_ntdll_only(const char *name);
+static bool not_kernelbase_only(const char *n) { return !is_kernelbase_only(n) && !is_ntdll_only(n); }
 static bool ntdll_crt_name(const char *n) { return n[0] == '_' || (n[0] >= 'a' && n[0] <= 'z'); }
 /* by name; equal names keep their scan order (the first is the one GetProcAddress takes): shell sort on (name, position) */
 static bool dir_before(const tt_export *a, size_t ia, const tt_export *b, size_t ib) { int c = strcmp(a->name, b->name); return c < 0 || (!c && ia < ib); }
@@ -2503,9 +2504,24 @@ static bool is_kernelbase_only(const char *name)
  * difference). Bug: GetProcAddress(advapi32, "CheckTokenMembershipEx") succeeded; Windows has it in kernelbase
  * and api-ms-win-security-base-l1-2-0 only. */
 static bool advapi32_lacks(const char *name) { return !strcmp(name, "CheckTokenMembershipEx"); }
+/* ntdll's names (Rtl, Nt, Zw, Ldr, Dbg, Etw, Tp, Csr) that kernel32 shares Titania's table with: Windows' kernel32
+ * exports only these Rtl forwarders (bug: GetProcAddress(kernel32, "RtlVerifyVersionInfo") succeeded) */
+static bool is_ntdll_only(const char *name)
+{
+    static const char *const prefixes[] = { "Rtl", "Nt", "Zw", "Ldr", "Dbg", "Etw", "Tp", "Csr" };
+    bool hit = false;
+    for (const char *p : prefixes) { size_t n = strlen(p); if (!strncmp(name, p, n) && name[n] >= 'A' && name[n] <= 'Z') { hit = true; break; } }
+    if (!hit) return false;
+    static const char *const kernel32_rtl[] = { "RtlAddFunctionTable", "RtlCaptureContext", "RtlCaptureStackBackTrace", "RtlCompareMemory",
+        "RtlCopyMemory", "RtlDeleteFunctionTable", "RtlFillMemory", "RtlInstallFunctionTableCallback", "RtlLookupFunctionEntry",
+        "RtlMoveMemory", "RtlPcToFileHeader", "RtlRaiseException", "RtlRestoreContext", "RtlUnwind", "RtlUnwindEx", "RtlVirtualUnwind",
+        "RtlZeroMemory" };
+    for (const char *k : kernel32_rtl) if (!strcmp(name, k)) return false;
+    return true;
+}
 void *tt_get_proc_address(tt_module *m, const char *name, WORD ordinal)
 {
-    if (name && m->builtin && !strcmp(m->name, "kernel32.dll") && is_kernelbase_only(name)) return NULL;
+    if (name && m->builtin && !strcmp(m->name, "kernel32.dll") && (is_kernelbase_only(name) || is_ntdll_only(name))) return NULL;
     if (name && m->builtin && !strcmp(m->name, "advapi32.dll") && advapi32_lacks(name)) return NULL;
     return find_export(m, name, ordinal, 0);
 }
