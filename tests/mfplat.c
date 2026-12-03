@@ -859,6 +859,193 @@ static void test_formats(void)
     }
 }
 
+/* ------------------------------------------------------------------ scheduled, waiting, periodic work items */
+static volatile LONG periodic_calls, self_remove_calls;
+static DWORD self_remove_key;
+static void periodic_fn(IUnknown *ctx) { (void)ctx; InterlockedIncrement(&periodic_calls); }
+static void self_remove_fn(IUnknown *ctx)
+{
+    (void)ctx;
+    /* removing a periodic callback from inside it must not deadlock */
+    if (InterlockedIncrement(&self_remove_calls) == 2) CHECK(MFRemovePeriodicCallback(self_remove_key) == S_OK);
+}
+/* an application's own result, derived from MFASYNCRESULT as Windows requires */
+typedef struct { MFASYNCRESULT base; LONG ref; LONG getstatus_calls; } AppResult;
+static HRESULT WINAPI ar_qi(IMFAsyncResult *t, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IMFAsyncResult)) { *out = t; IMFAsyncResult_AddRef(t); return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI ar_addref(IMFAsyncResult *t) { return InterlockedIncrement(&((AppResult *)t)->ref); }
+static ULONG WINAPI ar_release(IMFAsyncResult *t) { return InterlockedDecrement(&((AppResult *)t)->ref); }
+static HRESULT WINAPI ar_getstate(IMFAsyncResult *t, IUnknown **s) { (void)t; *s = NULL; return E_POINTER; }
+static HRESULT WINAPI ar_getstatus(IMFAsyncResult *t) { InterlockedIncrement(&((AppResult *)t)->getstatus_calls); return ((AppResult *)t)->base.hrStatusResult; }
+static HRESULT WINAPI ar_setstatus(IMFAsyncResult *t, HRESULT hr) { ((AppResult *)t)->base.hrStatusResult = hr; return S_OK; }
+static HRESULT WINAPI ar_getobject(IMFAsyncResult *t, IUnknown **o) { (void)t; *o = NULL; return E_POINTER; }
+static IUnknown *WINAPI ar_getstatenoaddref(IMFAsyncResult *t) { (void)t; return NULL; }
+static IMFAsyncResultVtbl ar_vtbl = { ar_qi, ar_addref, ar_release, ar_getstate, ar_getstatus, ar_setstatus, ar_getobject, ar_getstatenoaddref };
+static void test_app_results(void)
+{
+    AppResult ar;
+    memset(&ar, 0xcc, sizeof ar);   /* garbage wherever Titania's own result keeps its fields */
+    ar.base.AsyncResult.lpVtbl = &ar_vtbl;
+    memset(&ar.base.overlapped, 0, sizeof ar.base.overlapped);
+    ar.base.pCallback = &callback;
+    ar.base.hrStatusResult = E_ABORT;
+    ar.ref = 1;
+    IMFAsyncResult *r = &ar.base.AsyncResult;
+    ResetEvent(invoked);
+    CHECK(MFInvokeCallback(r) == S_OK && WaitForSingleObject(invoked, 3000) == WAIT_OBJECT_0 && invoked_status == E_ABORT);
+    CHECK(MFPutWorkItemEx(MFASYNC_CALLBACK_QUEUE_STANDARD, r) == S_OK && WaitForSingleObject(invoked, 3000) == WAIT_OBJECT_0);
+    ar.base.hrStatusResult = S_OK;
+    CHECK(MFScheduleWorkItemEx(r, -10, NULL) == S_OK && WaitForSingleObject(invoked, 3000) == WAIT_OBJECT_0 && invoked_status == S_OK);
+    /* a cancelled waiting item sets the cancel status through the application's SetStatus */
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    MFWORKITEM_KEY key = 0;
+    CHECK(MFPutWaitingWorkItem(ev, 0, r, &key) == S_OK && MFCancelWorkItem(key) == S_OK);
+    CHECK(WaitForSingleObject(invoked, 3000) == WAIT_OBJECT_0 && invoked_status == MF_E_OPERATION_CANCELLED);
+    CHECK(ar.base.hrStatusResult == MF_E_OPERATION_CANCELLED);
+    CloseHandle(ev);
+    Sleep(50);   /* the queue drops its references after the callbacks */
+    CHECK(ar.ref == 1);
+}
+
+/* MFRemovePeriodicCallback never waits for a running callback: the application may hold the lock it wants */
+static CRITICAL_SECTION periodic_cs;
+static HANDLE periodic_entered;
+static volatile LONG locked_calls, shutdown_running, shutdown_calls;
+static void locked_fn(IUnknown *ctx)
+{
+    (void)ctx;
+    InterlockedIncrement(&locked_calls);
+    SetEvent(periodic_entered);
+    EnterCriticalSection(&periodic_cs);
+    LeaveCriticalSection(&periodic_cs);
+}
+static DWORD remove_key;
+static DWORD WINAPI remove_thread(void *p) { (void)p; return (DWORD)MFRemovePeriodicCallback(remove_key); }
+static void slow_fn(IUnknown *ctx)
+{
+    (void)ctx;
+    InterlockedIncrement(&shutdown_calls);
+    InterlockedExchange(&shutdown_running, 1);
+    Sleep(30);
+    InterlockedExchange(&shutdown_running, 0);
+}
+static void test_periodic_remove_shutdown(void)
+{
+    InitializeCriticalSection(&periodic_cs);
+    periodic_entered = CreateEventW(NULL, FALSE, FALSE, NULL);
+    EnterCriticalSection(&periodic_cs);
+    CHECK(MFAddPeriodicCallback(locked_fn, NULL, &remove_key) == S_OK);
+    CHECK(WaitForSingleObject(periodic_entered, 3000) == WAIT_OBJECT_0);   /* now blocked on periodic_cs */
+    HANDLE th = CreateThread(NULL, 0, remove_thread, NULL, 0, NULL);
+    DWORD w = WaitForSingleObject(th, 2000);
+    CHECK(w == WAIT_OBJECT_0);   /* a deadlock before */
+    LeaveCriticalSection(&periodic_cs);
+    WaitForSingleObject(th, INFINITE);
+    DWORD code = 0;
+    GetExitCodeThread(th, &code);
+    CHECK((HRESULT)code == S_OK);
+    CloseHandle(th);
+    Sleep(50);
+    LONG calls = locked_calls;
+    Sleep(100);
+    CHECK(locked_calls == calls);   /* none started after the removal */
+    CloseHandle(periodic_entered);
+    DeleteCriticalSection(&periodic_cs);
+
+    /* the last MFShutdown drops pending items: no callback runs after it returns */
+    CHECK(MFStartup(MF_VERSION, MFSTARTUP_FULL) == S_OK);   /* nested: this shutdown keeps the platform */
+    CHECK(MFShutdown() == S_OK);
+    DWORD pk = 0;
+    CHECK(MFAddPeriodicCallback(slow_fn, NULL, &pk) == S_OK);
+    MFWORKITEM_KEY skey = 0, wkey = 0;
+    CHECK(MFScheduleWorkItem(&callback, NULL, -300, &skey) == S_OK);
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    IMFAsyncResult *r = NULL;
+    MFCreateAsyncResult(NULL, &callback, NULL, &r);
+    CHECK(MFPutWaitingWorkItem(ev, 0, r, &wkey) == S_OK);
+    Sleep(100);
+    CHECK(shutdown_calls > 0);
+    ResetEvent(invoked);
+    CHECK(MFShutdown() == S_OK);
+    CHECK(!shutdown_running);   /* a running callback finished before MFShutdown returned */
+    LONG n = shutdown_calls;
+    SetEvent(ev);
+    Sleep(400);
+    CHECK(shutdown_calls == n);
+    CHECK(WaitForSingleObject(invoked, 0) == WAIT_TIMEOUT);   /* neither the scheduled nor the waiting item ran */
+    CHECK(MFRemovePeriodicCallback(pk) == MF_E_SHUTDOWN && MFCancelWorkItem(skey) == MF_E_SHUTDOWN);
+    IMFAsyncResult_Release(r);
+    CloseHandle(ev);
+    CHECK(MFStartup(MF_VERSION, MFSTARTUP_FULL) == S_OK);
+    CHECK(MFRemovePeriodicCallback(pk) == MF_E_NOT_FOUND && MFCancelWorkItem(wkey) == MF_E_NOT_FOUND);
+}
+
+static void test_work_items(void)
+{
+    test_app_results();
+    test_periodic_remove_shutdown();
+    DWORD period = 0;
+    CHECK(MFGetTimerPeriodicity(&period) == S_OK && period == 10);
+    /* MFScheduleWorkItem: runs after the (relative, negative) timeout */
+    MFWORKITEM_KEY key = 0, key2 = 0;
+    ResetEvent(invoked);
+    CHECK(MFScheduleWorkItem(NULL, NULL, -10, &key) == E_INVALIDARG);
+    DWORD t0 = GetTickCount();
+    CHECK(MFScheduleWorkItem(&callback, NULL, -100, &key) == S_OK && key);
+    CHECK(WaitForSingleObject(invoked, 3000) == WAIT_OBJECT_0 && GetTickCount() - t0 >= 80);
+    CHECK(invoked_status == S_OK);
+    CHECK(MFCancelWorkItem(key) == MF_E_NOT_FOUND);   /* already ran */
+    /* a cancelled scheduled item never runs */
+    CHECK(MFScheduleWorkItem(&callback, NULL, -10000, &key) == S_OK);
+    CHECK(MFScheduleWorkItem(&callback, NULL, -10000, &key2) == S_OK && key2 != key);
+    CHECK(MFCancelWorkItem(key) == S_OK && MFCancelWorkItem(key2) == S_OK);
+    CHECK(MFCancelWorkItem(key) == MF_E_NOT_FOUND);
+    CHECK(WaitForSingleObject(invoked, 200) == WAIT_TIMEOUT);
+    /* MFScheduleWorkItemEx without a key */
+    IMFAsyncResult *r = NULL;
+    MFCreateAsyncResult(NULL, &callback, NULL, &r);
+    CHECK(MFScheduleWorkItemEx(NULL, -10, NULL) == E_INVALIDARG);
+    CHECK(MFScheduleWorkItemEx(r, -20, NULL) == S_OK && WaitForSingleObject(invoked, 3000) == WAIT_OBJECT_0);
+    /* MFPutWorkItemEx2 */
+    CHECK(MFPutWorkItemEx2(0x9999, 0, r) == MF_E_INVALID_WORKQUEUE);
+    CHECK(MFPutWorkItemEx2(MFASYNC_CALLBACK_QUEUE_STANDARD, 0, r) == S_OK && WaitForSingleObject(invoked, 3000) == WAIT_OBJECT_0);
+    IMFAsyncResult_Release(r);
+    /* MFPutWaitingWorkItem: runs when the event is set; a cancelled one completes with MF_E_OPERATION_CANCELLED */
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    MFCreateAsyncResult(NULL, &callback, NULL, &r);
+    CHECK(MFPutWaitingWorkItem(ev, 0, NULL, &key) == E_INVALIDARG);
+    CHECK(MFPutWaitingWorkItem(ev, 0, r, &key) == S_OK);
+    CHECK(WaitForSingleObject(invoked, 100) == WAIT_TIMEOUT);
+    SetEvent(ev);
+    CHECK(WaitForSingleObject(invoked, 3000) == WAIT_OBJECT_0 && invoked_status == S_OK);
+    CHECK(MFCancelWorkItem(key) == MF_E_NOT_FOUND);
+    ResetEvent(ev);
+    CHECK(MFPutWaitingWorkItem(ev, 0, r, &key) == S_OK);
+    CHECK(MFCancelWorkItem(key) == S_OK);
+    CHECK(WaitForSingleObject(invoked, 3000) == WAIT_OBJECT_0 && invoked_status == MF_E_OPERATION_CANCELLED);
+    IMFAsyncResult_Release(r);
+    CloseHandle(ev);
+    /* MFAddPeriodicCallback / MFRemovePeriodicCallback */
+    DWORD pk = 0;
+    CHECK(MFAddPeriodicCallback(NULL, NULL, &pk) == E_INVALIDARG);
+    CHECK(MFAddPeriodicCallback(periodic_fn, NULL, &pk) == S_OK);
+    Sleep(200);
+    CHECK(MFRemovePeriodicCallback(pk) == S_OK);
+    LONG calls = periodic_calls;
+    CHECK(calls >= 3);
+    Sleep(100);
+    CHECK(periodic_calls == calls);
+    CHECK(MFRemovePeriodicCallback(pk) == MF_E_NOT_FOUND);
+    CHECK(MFCancelWorkItem(pk) == MF_E_NOT_FOUND);   /* periodic keys are not work item keys */
+    CHECK(MFAddPeriodicCallback(self_remove_fn, NULL, &self_remove_key) == S_OK);
+    Sleep(200);
+    CHECK(self_remove_calls == 2);
+    CHECK(MFRemovePeriodicCallback(self_remove_key) == MF_E_NOT_FOUND);
+}
+
 int main(int argc, char **argv)
 {
     IMFSourceReader *r = (IMFSourceReader *)1;
@@ -873,6 +1060,7 @@ int main(int argc, char **argv)
     test_mft_propsys();
     test_blobs();
     test_formats();
+    test_work_items();
     if (argc > 1 && !strcmp(argv[1], "media")) test_reader();
     CHECK(MFShutdown() == S_OK);
     if (!fails) printf(argc > 1 ? "MFPLAT MEDIA OK\n" : "MFPLAT OK\n");
