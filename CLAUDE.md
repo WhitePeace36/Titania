@@ -38,7 +38,9 @@ only for tasks on the language rules or overall architecture (day-to-day rules a
   surfaces/DCs), gdi_blit (fills, blits, GradientFill), gdi_misc (palette odds, bounds, metafiles,
   printing, system colours, exports), gdi_draw (lines, shapes, paths), gdi_text (fonts, text);
   winspool, comdlg_print (printing)
-- crt.md: msvcrt*, crt_*, cxx_*, vcruntime, redist*, mscoree
+- crt.md: msvcrt (errno, startup/exit, memory, smaller functions, math, export tables), msvcrt_file (stdio,
+  descriptors), msvcrt_str (narrow/wide strings, ctype), msvcrt_time (time, zones, strftime), msvcrt_*, crt_*,
+  cxx_*, vcruntime, redist*, mscoree
 - registry.md: registry, shreg, msi*, cab*, lzx | setupapi.md: setupapi_inf, advpack, regsvr32
 - net.md: ws2_32 (core: helpers, startup, reactor, overlapped ops, socket lookup), ws2_32_sock (BSD API,
   sockopts, select/poll, WSASend/Recv), ws2_32_ext (AcceptEx & co, WSAIoctl, WSAEventSelect, catalog),

@@ -24,6 +24,10 @@ src/hbroker.cpp         FULL
 src/kuser.cpp           FULL
 src/syscall*            FULL
 src/msvcrt.cpp          FULL
+src/msvcrt_file.cpp     FULL
+src/msvcrt_str.cpp      FULL
+src/msvcrt_time.cpp     FULL
+src/msvcrt_internal.h   FULL
 src/unixlib*            FULL
 gen/*                   FULL
 third_party/*           FULL

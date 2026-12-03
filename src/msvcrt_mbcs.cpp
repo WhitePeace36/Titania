@@ -83,7 +83,7 @@ __attribute__((constructor)) void mb_startup(void) { build_table(65001); }
 }
 void tt_crt_mbcs_startup(void) { build_table(acp()); }
 
-/* a lead byte of a double-byte code page (mbrlen in such a locale, src/msvcrt.cpp) */
+/* a lead byte of a double-byte code page (mbrlen in such a locale, src/msvcrt_str.cpp) */
 extern "C" bool tt_crt_cp_lead(unsigned cp, unsigned char c)
 {
     for (auto &p : dbcs_pages)

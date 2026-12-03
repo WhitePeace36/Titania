@@ -1,0 +1,450 @@
+/* msvcrt_file.cpp: files: stdio and the descriptors (the rest is in msvcrt_io.cpp) (split from msvcrt.cpp) */
+#include "msvcrt_internal.h"
+
+/* ------------------------------------------------------------------ files (stdio and the descriptors: msvcrt_io.cpp) */
+
+/* remove/_unlink delete files only (DeleteFile's rules): a directory or a read-only file is EACCES
+ * (bug: Linux's remove() deleted read-only files and empty directories) */
+/* a device name ("nul", "C:\\dir\\nul", "con"; the Win32 rules, tt_path_device): the calls that change the namespace
+ * fail with EACCES (ENOENT for a missing directory) and leave a host file of that name alone (review 100 R3) */
+bool tt_crt::crt_device(const char *p)
+{
+    char dev[8];
+    int k = tt_path_device(p, dev);
+    if (k) errno = k == TT_PATH_DEVICE_NODIR ? ENOENT : EACCES;
+    return k != 0;
+}
+static CDECL int u8_remove(const char *p)
+{
+    if (!p) { errno = EINVAL; return -1; }
+    if (crt_device(p)) return -1;
+    char *u = tt_win_to_unix(p);
+    struct stat st;
+    int r;
+    if (u && !lstat(u, &st) && (S_ISDIR(st.st_mode) || (!S_ISLNK(st.st_mode) && !(st.st_mode & S_IWUSR)))) { errno = EACCES; r = -1; }
+    else r = unlink(u);
+    free(u);
+    return r;
+}
+static CDECL int tt__wremove(const WCHAR *p) { char *a = tt_w2u(p, -1); int r = u8_remove(a); free(a); return r; }
+static CDECL int tt__unlink(const char *p) { return u8_remove(tt::AU(p)); }
+static CDECL int u8_rename(const char *a, const char *b)
+{
+    if (a && b && (crt_device(a) || crt_device(b))) return -1;
+    char *x = tt_win_to_unix(a), *y = tt_win_to_unix(b); int r = rename(x, y); free(x); free(y); return r;
+}
+static CDECL int tt__wrename(const WCHAR *a, const WCHAR *b) { char *x = tt_w2u(a, -1), *y = tt_w2u(b, -1); int r = u8_rename(x, y); free(x); free(y); return r; }
+
+static CDECL int u8_access(const char *p, int m)
+{
+    char dev[8];
+    if (int k = tt_path_device(p, dev)) { if (k == TT_PATH_DEVICE) return 0; errno = ENOENT; return -1; }   /* a device exists, read and write */
+    char *u = tt_win_to_unix(p); int r = access(u, m & 6); free(u); return r;
+}
+static CDECL int tt__waccess(const WCHAR *p, int m) { char *a = tt_w2u(p, -1); int r = u8_access(a, m); free(a); return r; }
+static CDECL int u8_mkdir(const char *p) { if (p && crt_device(p)) return -1; char *u = tt_win_to_unix(p); int r = mkdir(u, 0755); free(u); return r; }
+static CDECL int tt__wmkdir(const WCHAR *p) { char *a = tt_w2u(p, -1); int r = u8_mkdir(a); free(a); return r; }
+static CDECL int tt__rmdir(const char *p) { if (p && crt_device(tt::AU(p))) return -1; char *u = tt_win_to_unix(tt::AU(p)); int r = rmdir(u); free(u); return r; }
+/* As the Windows CRT: after the change, a drive-letter directory is also recorded in the "=X:" variable, which
+ * RtlGetFullPathName_U reads for "X:foo" once another drive is current (SetCurrentDirectory itself does not set it,
+ * on Windows neither). (Review 100 F10: nothing set them, "D:foo" after leaving D: resolved to D:'s root.) */
+CDECL int tt_crt::u8_chdir(const char *p)
+{
+    /* through SetCurrentDirectoryW: a 32-bit process keeps the Windows name (C:\windows\system32, not the SysWOW64
+     * that redirection makes of it). (Bug: a host chdir, so _getcwd and "=C:" named SysWOW64 there.) */
+    typedef BOOL (WINAPI *scd_t)(const WCHAR *);
+    static scd_t scd;
+    if (!__atomic_load_n(&scd, __ATOMIC_ACQUIRE)) __atomic_store_n(&scd, (scd_t)tt_builtin_lookup("kernel32", "SetCurrentDirectoryW"), __ATOMIC_RELEASE);
+    if (!p) { errno = EINVAL; return -1; }
+    WCHAR *w = tt_u2w(p, -1);
+    int r = w && scd && scd(w) ? 0 : -1;
+    free(w);
+    if (r) errno = tt_get_last_error() == ERROR_ACCESS_DENIED ? EACCES : ENOENT;   /* (_dosmaperr) */
+    if (r == 0) {
+        char *w = tt_cwd_get();
+        if (w && ((w[0] | 0x20) >= 'a' && (w[0] | 0x20) <= 'z') && w[1] == ':') {
+            char var[4] = { '=', (char)(w[0] & ~0x20), ':', 0 };
+            tt_env_set(var, w);
+        }
+        free(w);
+    }
+    return r;
+}
+/* the Win32 current directory (GetCurrentDirectory's): a 32-bit process sees C:\windows\system32, not the SysWOW64
+ * redirection made of it (review 100 R5: a host getcwd, while "=C:" and GetCurrentDirectory said system32) */
+CDECL char *tt_crt::u8_getcwd(char *b, int n) { char *w = tt_cwd_get(); if (!w) return NULL; if (!b) return w; snprintf(b, n, "%s", w); free(w); return b; }
+/* the narrow functions: paths in the ANSI code page (the u8_ forms take UTF-8, for the wide ones) */
+static CDECL int tt_remove(const char *p) { return u8_remove(tt::AU(p)); }
+static CDECL int tt_rename(const char *a, const char *b) { tt::AU x(a), y(b); return u8_rename(x, y); }
+static CDECL int tt__access(const char *p, int m) { return u8_access(tt::AU(p), m); }
+static CDECL int tt__mkdir(const char *p) { return u8_mkdir(tt::AU(p)); }
+static CDECL int tt__chdir(const char *p) { return u8_chdir(tt::AU(p)); }
+static CDECL char *tt__getcwd(char *b, int n)
+{
+    char *u = u8_getcwd(NULL, 0);
+    if (!u) return NULL;
+    char *a = tt_u2a(u, -1, tt_acp); free(u);
+    if (!b) return a;                                        /* caller frees (malloc) */
+    snprintf(b, n, "%s", a); free(a);
+    return b;
+}
+/* _chmod: only _S_IWRITE matters on Windows (the read-only attribute) */
+static CDECL int u8_chmod(const char *path, int mode)
+{
+    char *u = tt_win_to_unix(path);
+    struct stat st;
+    if (!u || stat(u, &st)) { free(u); errno = ENOENT; return -1; }
+    mode_t m = st.st_mode & 07777;
+    m = (mode & 0x80 /* _S_IWRITE */) ? (m | S_IWUSR) : (m & ~(mode_t)(S_IWUSR | S_IWGRP | S_IWOTH));
+    int r = chmod(u, m);
+    free(u);
+    return r;
+}
+static CDECL int tt__chmod(const char *path, int mode) { return u8_chmod(tt::AU(path), mode); }
+static CDECL int tt__wchmod(const WCHAR *path, int mode) { char *a = tt_w2u(path, -1); int r = u8_chmod(a, mode); free(a); return r; }
+/* abort() behaviour flags (_WRITE_ABORT_MSG 1, _CALL_REPORTFAULT 2): kept, abort always just ends the process */
+static unsigned crt_abort_flags = 3;
+static CDECL unsigned tt__set_abort_behavior(unsigned flags, unsigned mask) { unsigned o = crt_abort_flags; crt_abort_flags = (o & ~mask) | (flags & mask); return o; }
+
+std::vector<BYTE> tt_crt_fd_table(void);   /* msvcrt_io.cpp */
+static BOOL tt_CloseHandle(HANDLE h) { typedef BOOL (WINAPI *ch_t)(HANDLE); static ch_t f; if (!f) f = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle"); return f(h); }
+/* _spawn* / _cwait: CreateProcessW. Like the CRT, the arguments are joined with spaces as given (callers
+ * quote them); _P_WAIT returns the exit code, _P_NOWAIT(O) the process handle, _P_OVERLAY exits with
+ * the child's code, _P_DETACH returns 0. The p variants search PATH (CreateProcess's search). */
+typedef BOOL (WINAPI *crt_cp_t)(LPCWSTR, LPWSTR, void *, void *, BOOL, DWORD, void *, LPCWSTR, void *, void *);
+typedef DWORD (WINAPI *crt_wait_t)(HANDLE, DWORD);
+typedef BOOL (WINAPI *crt_gec_t)(HANDLE, DWORD *);
+/* CreateProcess's error as the CRT's _dosmaperr reports it for the spawn family (bug: always ENOENT) */
+static int spawn_errno(void)
+{
+    DWORD e = ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetLastError"))();
+    switch (e) {
+    case 5: case 32: case 33: case 19: return EACCES;                       /* access denied, sharing/lock violation, write protect */
+    case 191: case 193: case 11: case 216: return ENOEXEC;                  /* bad exe format */
+    case 87: case 206: return E2BIG;                                        /* command line too long */
+    case 8: case 14: return ENOMEM;
+    default: return ENOENT;
+    }
+}
+static intptr_t spawn_w(int mode, const WCHAR *path, const WCHAR *const *argv, const WCHAR *const *envp, bool search)
+{
+    if (!path || !argv) { errno = EINVAL; return -1; }
+    std::u16string cmd;
+    for (int i = 0; argv[i]; i++) { if (i) cmd += u' '; cmd += (const char16_t *)argv[i]; }
+    std::u16string env;
+    if (envp) { for (int i = 0; envp[i]; i++) { env += (const char16_t *)envp[i]; env += u'\0'; } env += u'\0'; if (env.size() == 1) env += u'\0'; }
+    struct { DWORD cb; WCHAR *r, *desk, *title; DWORD x, y, w, h, cx, cy, fill, flags; WORD show, r2; void *r3; HANDLE in, out, err; } si = {};
+    si.cb = sizeof si;
+    std::vector<BYTE> fdtab = tt_crt_fd_table();
+    if (!fdtab.empty()) { si.r2 = (WORD)fdtab.size(); si.r3 = fdtab.data(); }
+    struct { HANDLE p, t; DWORD pid, tid; } pi = {};
+    std::vector<char16_t> buf(cmd.begin(), cmd.end()); buf.push_back(0);
+    DWORD flags = 0x400 /* CREATE_UNICODE_ENVIRONMENT */ | (mode == 4 /* _P_DETACH */ ? 0x8 /* DETACHED_PROCESS */ : 0);
+    crt_cp_t cp = (crt_cp_t)tt_builtin_lookup("kernel32", "CreateProcessW");
+    bool has_sep = false;
+    for (const WCHAR *c = path; *c; c++) if (*c == '\\' || *c == '/' || *c == ':') has_sep = true;
+    if (!cp((search && !has_sep) ? NULL : path, (LPWSTR)buf.data(), NULL, NULL, TRUE, flags, envp ? (void *)env.data() : NULL, NULL, &si, &pi)) {
+        errno = spawn_errno(); return -1;
+    }
+    tt_CloseHandle(pi.t);
+    /* _P_OVERLAY (_exec*): the caller ends at once with 0, as the CRT's _exit(0) after CreateProcess (bug:
+     * it waited for the child and exited with its code, keeping its windows, locks and mutexes) */
+    if (mode == 2) { tt_CloseHandle(pi.p); tt_exit_process(0); }
+    if (mode == 0 /* _P_WAIT */) {
+        ((crt_wait_t)tt_builtin_lookup("kernel32", "WaitForSingleObject"))(pi.p, 0xFFFFFFFF);
+        DWORD code = 0;
+        ((crt_gec_t)tt_builtin_lookup("kernel32", "GetExitCodeProcess"))(pi.p, &code);
+        tt_CloseHandle(pi.p);
+        return (intptr_t)code;
+    }
+    if (mode == 4) { tt_CloseHandle(pi.p); return 0; }
+    return (intptr_t)pi.p;
+}
+static WCHAR **argv_w(const char *const *a)
+{
+    if (!a) return NULL;
+    int n = 0; while (a[n]) n++;
+    WCHAR **w = (WCHAR **)calloc((size_t)n + 1, sizeof *w);
+    for (int i = 0; i < n; i++) w[i] = tt_acp2w(a[i], -1);   /* the ANSI code page */
+    return w;
+}
+static void argv_w_free(WCHAR **w) { if (!w) return; for (int i = 0; w[i]; i++) free(w[i]); free(w); }
+static intptr_t spawn_a(int mode, const char *path, const char *const *argv, const char *const *envp, bool search)
+{
+    WCHAR *p = path ? tt_acp2w(path, -1) : NULL;
+    WCHAR **a = argv_w(argv), **e = argv_w(envp);
+    intptr_t r = spawn_w(mode, p, a, e, search);
+    free(p); argv_w_free(a); argv_w_free(e);
+    return r;
+}
+static CDECL intptr_t tt__wspawnv(int m, const WCHAR *p, const WCHAR *const *a) { return spawn_w(m, p, a, NULL, false); }
+static CDECL intptr_t tt__wspawnve(int m, const WCHAR *p, const WCHAR *const *a, const WCHAR *const *e) { return spawn_w(m, p, a, e, false); }
+static CDECL intptr_t tt__wspawnvp(int m, const WCHAR *p, const WCHAR *const *a) { return spawn_w(m, p, a, NULL, true); }
+static CDECL intptr_t tt__wspawnvpe(int m, const WCHAR *p, const WCHAR *const *a, const WCHAR *const *e) { return spawn_w(m, p, a, e, true); }
+static CDECL intptr_t tt__spawnv(int m, const char *p, const char *const *a) { return spawn_a(m, p, a, NULL, false); }
+static CDECL intptr_t tt__spawnve(int m, const char *p, const char *const *a, const char *const *e) { return spawn_a(m, p, a, e, false); }
+static CDECL intptr_t tt__spawnvp(int m, const char *p, const char *const *a) { return spawn_a(m, p, a, NULL, true); }
+static CDECL intptr_t tt__spawnvpe(int m, const char *p, const char *const *a, const char *const *e) { return spawn_a(m, p, a, e, true); }
+/* the l variants: argument lists ending with NULL (and the environment after it for le/lpe) */
+static CDECL intptr_t tt__spawnl(int m, const char *p, const char *a0, ...)
+{
+    const char *args[256]; int n = 0; args[n++] = a0;
+    tt_va_list ap; tt_va_start(ap, a0);
+    while (n < 255 && (args[n] = __builtin_va_arg(ap, const char *))) n++;
+    tt_va_end(ap); args[n] = NULL;
+    return spawn_a(m, p, args, NULL, false);
+}
+static CDECL intptr_t tt__spawnlp(int m, const char *p, const char *a0, ...)
+{
+    const char *args[256]; int n = 0; args[n++] = a0;
+    tt_va_list ap; tt_va_start(ap, a0);
+    while (n < 255 && (args[n] = __builtin_va_arg(ap, const char *))) n++;
+    tt_va_end(ap); args[n] = NULL;
+    return spawn_a(m, p, args, NULL, true);
+}
+static CDECL intptr_t tt__cwait(int *status, intptr_t h, int action)
+{
+    (void)action;
+    if (((crt_wait_t)tt_builtin_lookup("kernel32", "WaitForSingleObject"))((HANDLE)h, 0xFFFFFFFF) != 0) { errno = ECHILD; return -1; }
+    DWORD code = 0;
+    ((crt_gec_t)tt_builtin_lookup("kernel32", "GetExitCodeProcess"))((HANDLE)h, &code);
+    if (status) *status = (int)code;
+    tt_CloseHandle((HANDLE)h);
+    return h;
+}
+
+/* ---- the command interpreter: system, _wsystem, _popen, _wpopen, _pclose ----
+ * As the CRT: "%ComSpec% /c command" (cmd.exe on the search path without ComSpec). system(NULL) says
+ * whether the interpreter exists (0 and ENOENT if not); system returns the interpreter's exit code, or
+ * -1 with errno when it cannot run. _popen connects the child's stdout ("r") or stdin ("w") to a pipe
+ * and returns the other end as a stream; _pclose closes it, waits and returns the exit code.
+ * (bugs: system was a stub returning -1; _wsystem, _popen, _wpopen and _pclose did not exist) */
+static std::u16string crt_comspec(void)
+{
+    char *v = tt_env_get("ComSpec");
+    std::u16string r = u"cmd.exe";
+    if (v && *v) { WCHAR *w = tt_u2w(v, -1); r = (const char16_t *)w; free(w); }
+    free(v);
+    return r;
+}
+static bool crt_comspec_exists(const std::u16string &cs)
+{
+    typedef DWORD (WINAPI *sp_t)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **);
+    WCHAR b[4];
+    return ((sp_t)tt_builtin_lookup("kernel32", "SearchPathW"))(NULL, (const WCHAR *)cs.c_str(), NULL, 4, b, NULL) != 0;
+}
+static int system_w(const WCHAR *cmd)
+{
+    std::u16string cs = crt_comspec();
+    if (!cmd) { if (crt_comspec_exists(cs)) return 1; errno = ENOENT; return 0; }
+    const WCHAR *argv[] = { (const WCHAR *)cs.c_str(), (const WCHAR *)u"/c", cmd, NULL };
+    int r = (int)spawn_w(0 /* _P_WAIT */, argv[0], argv, NULL, true);
+    if (r == -1 && (errno == ENOENT || errno == EACCES) && cs != u"cmd.exe") {   /* as the CRT: cmd.exe on the search path */
+        argv[0] = (const WCHAR *)u"cmd.exe";
+        r = (int)spawn_w(0, argv[0], argv, NULL, true);
+    }
+    return r;
+}
+static CDECL int tt__wsystem(const WCHAR *c) { return system_w(c); }
+static CDECL int tt_system(const char *c) { WCHAR *w = c ? tt_acp2w(c, -1) : NULL; int r = system_w(w); free(w); return r; }   /* the ANSI code page */
+
+struct popen_ent { void *file; HANDLE proc; };
+static std::vector<popen_ent> popen_list;
+static pthread_mutex_t popen_lock = PTHREAD_MUTEX_INITIALIZER;
+static void *popen_w(const WCHAR *cmd, const WCHAR *mode)
+{
+    if (!cmd || !mode) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
+    /* as the CRT: blanks, 'r' or 'w', blanks, then optionally 't' or 'b' (bug: any order was taken) */
+    const WCHAR *m = mode;
+    while (*m == ' ') m++;
+    bool rd = *m == 'r', bin = false;
+    if (*m != 'r' && *m != 'w') { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
+    m++;
+    while (*m == ' ') m++;
+    if (*m && *m != 't' && *m != 'b') { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
+    bin = *m == 'b';
+    typedef BOOL (WINAPI *cpipe_t)(HANDLE *, HANDLE *, void *, DWORD);
+    typedef BOOL (WINAPI *shi_t)(HANDLE, DWORD, DWORD);
+    typedef HANDLE (WINAPI *gsh_t)(DWORD);
+    HANDLE r, w;
+    /* one _popen at a time from pipe creation to the close of the child's end: a concurrent child must not
+     * inherit this one's end (bug: a reader then waited for both children to end) */
+    pthread_mutex_lock(&popen_lock);
+    if (!((cpipe_t)tt_builtin_lookup("kernel32", "CreatePipe"))(&r, &w, NULL, 0)) { pthread_mutex_unlock(&popen_lock); errno = EMFILE; return NULL; }
+    HANDLE child = rd ? w : r, parent = rd ? r : w;
+    ((shi_t)tt_builtin_lookup("kernel32", "SetHandleInformation"))(child, 1 /* HANDLE_FLAG_INHERIT */, 1);
+    gsh_t gsh = (gsh_t)tt_builtin_lookup("kernel32", "GetStdHandle");
+    struct { DWORD cb; WCHAR *r, *desk, *title; DWORD x, y, w, h, cx, cy, fill, flags; WORD show, r2; void *r3; HANDLE in, out, err; } si = {};
+    si.cb = sizeof si;
+    si.flags = 0x100 /* STARTF_USESTDHANDLES */;
+    si.in = rd ? gsh((DWORD)-10) : child; si.out = rd ? child : gsh((DWORD)-11); si.err = gsh((DWORD)-12);
+    std::u16string cs = crt_comspec(), line = cs + u" /c " + (const char16_t *)cmd;
+    std::vector<char16_t> buf(line.begin(), line.end()); buf.push_back(0);
+    bool has_sep = cs.find_first_of(u"\\/:") != std::u16string::npos;
+    struct { HANDLE p, t; DWORD pid, tid; } pi = {};
+    crt_cp_t cp = (crt_cp_t)tt_builtin_lookup("kernel32", "CreateProcessW");
+    BOOL ok = cp(has_sep ? (LPCWSTR)cs.c_str() : NULL, (LPWSTR)buf.data(), NULL, NULL, TRUE, 0x400, NULL, NULL, &si, &pi);
+    int cp_errno = ok ? 0 : spawn_errno();
+    tt_CloseHandle(child);
+    pthread_mutex_unlock(&popen_lock);
+    if (!ok) { tt_CloseHandle(parent); errno = cp_errno; return NULL; }
+    tt_CloseHandle(pi.t);
+    int fd = ((int (CDECL *)(intptr_t, int))tt_builtin_lookup("msvcrt", "_open_osfhandle"))((intptr_t)parent, (rd ? 0 : 1) | (bin ? 0x8000 : 0x4000));
+    void *f = fd < 0 ? NULL : ((void *(CDECL *)(int, const char *))tt_builtin_lookup("msvcrt", "_fdopen"))(fd, rd ? (bin ? "rb" : "rt") : (bin ? "wb" : "wt"));
+    if (!f) {
+        if (fd >= 0) ((int (CDECL *)(int))tt_builtin_lookup("msvcrt", "_close"))(fd); else tt_CloseHandle(parent);
+        tt_CloseHandle(pi.p);
+        errno = EMFILE;
+        return NULL;
+    }
+    pthread_mutex_lock(&popen_lock);
+    popen_list.push_back({ f, pi.p });
+    pthread_mutex_unlock(&popen_lock);
+    return f;
+}
+static CDECL void *tt__wpopen(const WCHAR *c, const WCHAR *m) { return popen_w(c, m); }
+static CDECL void *tt__popen(const char *c, const char *m)
+{
+    WCHAR *wc = c ? tt_acp2w(c, -1) : NULL, *wm = m ? tt_u2w(m, -1) : NULL;   /* the command: the ANSI code page */
+    void *f = popen_w(wc, wm);
+    free(wc); free(wm);
+    return f;
+}
+static CDECL int tt__pclose(void *f)
+{
+    if (!f) { tt_crt_invalid_parameter(); errno = EINVAL; return -1; }
+    HANDLE proc = NULL;
+    pthread_mutex_lock(&popen_lock);
+    for (size_t i = 0; i < popen_list.size(); i++) if (popen_list[i].file == f) { proc = popen_list[i].proc; popen_list.erase(popen_list.begin() + (long)i); break; }
+    pthread_mutex_unlock(&popen_lock);
+    if (!proc) { errno = EBADF; return -1; }                                   /* not a _popen stream */
+    ((int (CDECL *)(void *))tt_builtin_lookup("msvcrt", "fclose"))(f);
+    ((crt_wait_t)tt_builtin_lookup("kernel32", "WaitForSingleObject"))(proc, 0xFFFFFFFF);
+    DWORD code = 0;
+    ((crt_gec_t)tt_builtin_lookup("kernel32", "GetExitCodeProcess"))(proc, &code);
+    tt_CloseHandle(proc);
+    return (int)code;
+}
+/* _exec*: _spawn* with _P_OVERLAY (the process ends with 0 once the program started); -1 and errno when
+ * the program cannot be started (bug: none existed) */
+static CDECL intptr_t tt__execv(const char *p, const char *const *a) { return spawn_a(2, p, a, NULL, false); }
+static CDECL intptr_t tt__execve(const char *p, const char *const *a, const char *const *e) { return spawn_a(2, p, a, e, false); }
+static CDECL intptr_t tt__execvp(const char *p, const char *const *a) { return spawn_a(2, p, a, NULL, true); }
+static CDECL intptr_t tt__execvpe(const char *p, const char *const *a, const char *const *e) { return spawn_a(2, p, a, e, true); }
+static CDECL intptr_t tt__wexecv(const WCHAR *p, const WCHAR *const *a) { return spawn_w(2, p, a, NULL, false); }
+static CDECL intptr_t tt__wexecve(const WCHAR *p, const WCHAR *const *a, const WCHAR *const *e) { return spawn_w(2, p, a, e, false); }
+static CDECL intptr_t tt__wexecvp(const WCHAR *p, const WCHAR *const *a) { return spawn_w(2, p, a, NULL, true); }
+static CDECL intptr_t tt__wexecvpe(const WCHAR *p, const WCHAR *const *a, const WCHAR *const *e) { return spawn_w(2, p, a, e, true); }
+#define EXEC_L(name, C, fn, search, env)                                                               \
+    static CDECL intptr_t name(const C *p, const C *a0, ...)                                           \
+    {                                                                                                  \
+        const C *args[256]; int n = 0; args[n++] = a0;                                                 \
+        tt_va_list ap; tt_va_start(ap, a0);                                                            \
+        bool many = false;                                                                             \
+        if (a0) for (const C *x; (x = __builtin_va_arg(ap, const C *)); ) { if (n < 255) args[n++] = x; else many = true; } \
+        args[n] = NULL;                                                                                \
+        const C *const *e = env ? __builtin_va_arg(ap, const C *const *) : NULL;                       \
+        tt_va_end(ap);                                                                                 \
+        if (many) { errno = E2BIG; return -1; }       /* all arguments read first: the environment follows them */ \
+        return fn(2, p, args, e, search);                                                              \
+    }
+EXEC_L(tt__execl, char, spawn_a, false, false) EXEC_L(tt__execle, char, spawn_a, false, true)
+EXEC_L(tt__execlp, char, spawn_a, true, false) EXEC_L(tt__execlpe, char, spawn_a, true, true)
+EXEC_L(tt__wexecl, WCHAR, spawn_w, false, false) EXEC_L(tt__wexecle, WCHAR, spawn_w, false, true)
+EXEC_L(tt__wexeclp, WCHAR, spawn_w, true, false) EXEC_L(tt__wexeclpe, WCHAR, spawn_w, true, true)
+
+static_assert(sizeof(ms_stat64) == 56, "struct _stat64");
+/* Windows' st_mode: readable always, writable unless read-only, executable for directories and
+ * .exe/.com/.bat/.cmd files, the owner bits copied to group and other (bug: the host's permission
+ * bits came through, so a 0644 file was not writable for group/other and directories not 0777) */
+static uint16_t win_mode(uint16_t type, bool readonly, bool exec)
+{
+    uint16_t m = type | 0444;
+    if (!readonly) m |= 0222;
+    if (exec) m |= 0111;
+    return m;
+}
+static bool exec_ext(const WCHAR *p, size_t n)
+{
+    if (n < 5 || p[n - 4] != '.') return false;
+    char e[4]; for (int i = 0; i < 3; i++) { WCHAR c = p[n - 3 + i]; e[i] = (char)(c < 0x80 ? tolower(c) : 0); } e[3] = 0;
+    return !strcmp(e, "exe") || !strcmp(e, "com") || !strcmp(e, "bat") || !strcmp(e, "cmd");
+}
+int64_t tt_crt::ft_to_time(const DWORD *ft) { uint64_t v = ((uint64_t)ft[1] << 32) | ft[0]; return v ? (int64_t)(v / 10000000ULL) - 11644473600LL : -1; }
+/* _stat on a path, as Windows: GetFileAttributesEx's view of the file (read-only flag, Windows path
+ * rules: trailing spaces do not count), "X:" alone is not a file, and msvcrt.dll (not the UCRT) refuses
+ * a trailing slash except on a root ("C:\"). st_dev and st_rdev are the drive number (C: = 2). */
+extern "C" int tt_crt_stat_path(const WCHAR *path, ms_stat64 *m, bool ucrt)
+{
+    if (!path || !m) { errno = EINVAL; return -1; }
+    size_t n = 0; while (path[n]) n++;
+    while (n && path[n - 1] == ' ') n--;
+    if (n == 2 && path[1] == ':') { errno = ENOENT; return -1; }
+    if (!ucrt && n >= 2 && path[n - 2] != ':' && (path[n - 1] == '\\' || path[n - 1] == '/')) { errno = ENOENT; return -1; }
+    WCHAR *p = (WCHAR *)malloc((n + 1) * sizeof(WCHAR));
+    memcpy(p, path, n * sizeof(WCHAR)); p[n] = 0;
+    struct { DWORD attrs; DWORD ftc[2], fta[2], ftw[2]; DWORD size_hi, size_lo; } fa;
+    typedef BOOL (WINAPI *gfaex_t)(const WCHAR *, int, void *);
+    static gfaex_t gfaex = (gfaex_t)tt_builtin_lookup("kernel32", "GetFileAttributesExW");
+    BOOL ok = gfaex(p, 0 /* GetFileExInfoStandard */, &fa);
+    if (!ok) { free(p); errno = ENOENT; return -1; }
+    memset(m, 0, sizeof *m);
+    WCHAR d = p[0] >= 'a' && p[0] <= 'z' ? (WCHAR)(p[0] - 32) : p[0];
+    m->st_dev = m->st_rdev = (n >= 2 && p[1] == ':' && d >= 'A' && d <= 'Z') ? (uint32_t)(d - 'A') : tt__getdrive() - 1;
+    bool dir = fa.attrs & 0x10;
+    m->st_mode = win_mode(dir ? 0x4000 : 0x8000, fa.attrs & 0x01, dir || exec_ext(p, n));
+    m->st_nlink = 1;
+    m->st_size = dir ? 0 : (int64_t)(((uint64_t)fa.size_hi << 32) | fa.size_lo);
+    m->st_mtime_ = ft_to_time(fa.ftw);
+    m->st_atime_ = fa.fta[0] | fa.fta[1] ? ft_to_time(fa.fta) : m->st_mtime_;
+    m->st_ctime_ = fa.ftc[0] | fa.ftc[1] ? ft_to_time(fa.ftc) : m->st_mtime_;
+    free(p);
+    return 0;
+}
+/* _fstat on a descriptor: pipes are _S_IFIFO and character devices _S_IFCHR with the descriptor as
+ * st_dev/st_rdev and no permission bits; files have st_dev 0 */
+extern "C" int tt_crt_fd_host_stat(int fd, struct stat *st, int *kind, int64_t *avail);   /* msvcrt_io.cpp */
+extern "C" int tt_crt_stat_fd(int fd, ms_stat64 *m)
+{
+    if (!m) { errno = EINVAL; return -1; }
+    struct stat s;
+    int kind; int64_t avail;
+    if (tt_crt_fd_host_stat(fd, &s, &kind, &avail)) return -1;
+    memset(m, 0, sizeof *m);
+    m->st_nlink = 1;
+    if (kind != 1) {   /* pipes and character devices */
+        m->st_mode = kind == 2 ? 0x2000 : 0x1000;
+        m->st_dev = m->st_rdev = (uint32_t)fd;
+        m->st_size = avail;
+        return 0;
+    }
+    bool dir = S_ISDIR(s.st_mode);
+    m->st_mode = win_mode(dir ? 0x4000 : 0x8000, !(s.st_mode & 0222), dir);
+    m->st_size = dir ? 0 : s.st_size;
+    m->st_atime_ = s.st_atime; m->st_mtime_ = s.st_mtime; m->st_ctime_ = s.st_ctime;
+    return 0;
+}
+static CDECL int tt__wstat64(const WCHAR *p, ms_stat64 *m) { return tt_crt_stat_path(p, m, false); }
+static CDECL int tt__stat64(const char *p, ms_stat64 *m) { if (!p) { errno = EINVAL; return -1; } WCHAR *w = tt_acp2w(p, -1); int r = tt_crt_stat_path(w, m, false); free(w); return r; }
+CDECL int tt_crt::tt__fstat64(int fd, ms_stat64 *m) { return tt_crt_stat_fd(fd, m); }
+/* _fstat32i64: 32-bit times, 64-bit size */
+typedef struct { uint32_t st_dev; uint16_t st_ino, st_mode; int16_t st_nlink, st_uid, st_gid; uint32_t st_rdev; ms_i64 st_size; int32_t st_atime_, st_mtime_, st_ctime_; } ms_stati64;
+static_assert(sizeof(ms_stati64) == 48, "struct _stat32i64");
+static CDECL int tt__fstat32i64(int fd, ms_stati64 *m)
+{
+    ms_stat64 t; int r = tt__fstat64(fd, &t);
+    if (r) return r;
+    memset(m, 0, sizeof *m);
+    m->st_dev = t.st_dev; m->st_ino = t.st_ino; m->st_mode = t.st_mode; m->st_nlink = t.st_nlink; m->st_uid = t.st_uid; m->st_gid = t.st_gid;
+    m->st_rdev = t.st_rdev; m->st_size = t.st_size;
+    m->st_atime_ = (int32_t)t.st_atime_; m->st_mtime_ = (int32_t)t.st_mtime_; m->st_ctime_ = (int32_t)t.st_ctime_;
+    return 0;
+}
+
+TT_EXPORTS("msvcrt", crt_file, TT_X(_fstat32i64), { "_fstati64", TT_64 ? (void *)tt__fstat64 : (void *)tt__fstat32i64 }, TT_X(remove), TT_X(_wremove),
+    TT_X(_unlink), TT_X(rename), TT_X(_wrename), TT_X(_access), TT_X(_waccess), TT_X(_mkdir), TT_X(_wmkdir), TT_X(_rmdir), TT_X(_chdir),
+    TT_X(_getcwd), TT_X(_stat64), TT_X(_wstat64), TT_X(_fstat64), TT_X(_set_abort_behavior), TT_X(_wspawnv), TT_X(_wspawnve), TT_X(_wspawnvp),
+    TT_X(_wspawnvpe), TT_X(_spawnv), TT_X(_spawnve), TT_X(_spawnvp), TT_X(_spawnvpe), TT_X(_spawnl), TT_X(_spawnlp), TT_X(_cwait), TT_X(_wsystem),
+    TT_X(_popen), TT_X(_wpopen), TT_X(_pclose), TT_X(_execv), TT_X(_execve), TT_X(_execvp), TT_X(_execvpe), TT_X(_wexecv), TT_X(_wexecve),
+    TT_X(_wexecvp), TT_X(_wexecvpe), TT_X(_execl), TT_X(_execle), TT_X(_execlp), TT_X(_execlpe), TT_X(_wexecl), TT_X(_wexecle), TT_X(_wexeclp),
+    TT_X(_wexeclpe), TT_X(_chmod), TT_X(_wchmod), TT_X(system))

@@ -2,7 +2,7 @@
 
 ## msvcrt and UCRT
 
-`src/msvcrt.cpp` implements the msvcrt/UCRT subset mingw-w64 and MSVC programs import. That
+`src/msvcrt.cpp` (with `msvcrt_file.cpp`, `msvcrt_str.cpp`, `msvcrt_time.cpp` and the other `msvcrt_*.cpp`) implements the msvcrt/UCRT subset mingw-w64 and MSVC programs import. That
 covers LLP64-correct printf/scanf (including `__stdio_common_*`), msvcrt's 48-byte `FILE`
 and 20-entry `_iob` (mingw's `_lock_file` depends on both), startup and exit tables,
 16-bit `wchar_t` string functions, and `ms_abi` libm wrappers (libm clobbers xmm6–15).

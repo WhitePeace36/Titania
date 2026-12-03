@@ -22,7 +22,7 @@
 #include <limits.h>
 #include <strings.h>
 
-const WORD *tt_crt_pctype(void);   /* msvcrt.cpp: the "C" ctype table */
+const WORD *tt_crt_pctype(void);   /* msvcrt_str.cpp: the "C" ctype table */
 
 namespace {
 struct crt_refcount { char *locale; WCHAR *wlocale; int32_t *refcount, *wrefcount; };   /* Windows long: 32 bits */

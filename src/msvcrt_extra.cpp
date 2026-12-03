@@ -50,7 +50,7 @@ struct ms_stat32i64 { uint32_t dev; uint16_t ino, mode; int16_t nlink, uid, gid;
 struct ms_stat64i32 { uint32_t dev; uint16_t ino, mode; int16_t nlink, uid, gid; uint32_t rdev; int32_t size; I64 atime_; I64 mtime_; I64 ctime_; };
 static_assert(sizeof(ms_stat64) == 56 && sizeof(ms_stat32) == 36 && sizeof(ms_stat32i64) == 48 && sizeof(ms_stat64i32) == 48, "stat layouts");
 template <class T> static void hdr(T *d, const ms_stat64 &s) { d->dev = s.dev; d->ino = s.ino; d->mode = s.mode; d->nlink = s.nlink; d->uid = s.uid; d->gid = s.gid; d->rdev = s.rdev; }
-extern "C" int tt_crt_stat_path(const WCHAR *path, ms_stat64 *m, bool ucrt);   /* msvcrt.cpp */
+extern "C" int tt_crt_stat_path(const WCHAR *path, ms_stat64 *m, bool ucrt);   /* msvcrt_file.cpp */
 extern "C" int tt_crt_stat_fd(int fd, ms_stat64 *m);
 /* one stat in every layout and for every name. msvcrt.dll refuses "dir\" (a trailing slash on anything
  * but a root), the UCRT accepts it. */
@@ -464,8 +464,8 @@ static CDECL char *ucrt__mktemp(char *t) { return ucrt_mktemp(t); }
 static CDECL WCHAR *ucrt__wmktemp(WCHAR *t) { return ucrt_mktemp(t); }
 
 /* ================================================================== time */
-extern "C" void tt_crt_local_breakdown(int64_t t, void *out);   /* src/msvcrt.cpp */
-extern "C" void tt_crt_ftime_zone(int64_t t, int16_t *tz, int16_t *dst);   /* src/msvcrt.cpp */
+extern "C" void tt_crt_local_breakdown(int64_t t, void *out);   /* src/msvcrt_time.cpp */
+extern "C" void tt_crt_ftime_zone(int64_t t, int16_t *tz, int16_t *dst);   /* src/msvcrt_time.cpp */
 struct timeb64_ { I64 time_; uint16_t millitm; int16_t timezone_, dstflag; };
 struct timeb32_ { int32_t time_; uint16_t millitm; int16_t timezone_, dstflag; };
 static void now_timeb(int64_t *t, uint16_t *ms, int16_t *tz, int16_t *dst)

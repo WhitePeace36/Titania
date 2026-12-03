@@ -1,0 +1,99 @@
+/* msvcrt_internal.h: declarations shared by the msvcrt.cpp group (msvcrt, msvcrt_file, msvcrt_str, msvcrt_time;
+ * see msvcrt.cpp) */
+#pragma once
+
+#include "titania.h"
+#include "fingerprint.h"
+#include "codepage.h"
+#include "crt_locale.h"
+#include <string>
+#include <limits>
+#include <type_traits>
+#include <vector>
+#include <math.h>
+#include <fenv.h>
+#include <errno.h>
+#include <time.h>
+#include <ctype.h>
+#include <wctype.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <strings.h>
+#include <malloc.h>
+#include <locale.h>
+#include <signal.h>
+#include <sys/ioctl.h>
+
+/* MS struct _stat64. MSVC aligns 64-bit members to 8 bytes on i386 too (GCC would use 4). */
+typedef int64_t ms_i64 __attribute__((aligned(8)));
+typedef struct { uint32_t st_dev; uint16_t st_ino, st_mode; int16_t st_nlink, st_uid, st_gid; uint32_t st_rdev; ms_i64 st_size, st_atime_, st_mtime_, st_ctime_; } ms_stat64;
+/* The MSVC struct tm is the 9 int fields (36 bytes); glibc's adds tm_gmtoff and tm_zone, so every
+ * function converts (writing the host struct into the caller's would overrun it). */
+struct ms_tm { int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, tm_yday, tm_isdst; };
+#define CRT_EINVAL 22
+static const int64_t MAX_TIME64 = 32535215999LL;       /* _MAX__TIME64_T: 3000-12-31 23:59:59 UTC */
+static const int64_t MAX_TIME32 = 0x7fffd27fLL;         /* _MAX__TIME32_T: 2038-01-18 23:59:59 UTC */
+extern "C" void tt_crt_invalid_parameter(void);
+
+namespace tt_crt {
+/* defined in one file of the msvcrt.cpp group and used by the others */
+bool crt_device(const char *p);
+ms_tm *crt_time_conv(int64_t t, int64_t max, bool local, ms_tm *out);
+extern WORD *ctype_ptr;
+int64_t ft_to_time(const DWORD *ft);
+bool is_leap(int64_t y);
+extern WORD *pwctype_ptr;
+CDECL long long tt_atoll(const char *s);
+CDECL int tt__fstat64(int fd, ms_stat64 *m);
+CDECL unsigned tt__getdrive(void);
+CDECL int tt_isalnum(int c);
+CDECL int tt_isalpha(int c);
+CDECL int tt_iscntrl(int c);
+CDECL int tt_isdigit(int c);
+CDECL int tt_isgraph(int c);
+CDECL int tt_islower(int c);
+CDECL int tt_isprint(int c);
+CDECL int tt_isspace(int c);
+CDECL int tt_isupper(int c);
+CDECL int tt_iswalnum(WCHAR c);
+CDECL int tt_iswctype(WCHAR c, WORD m);
+CDECL int tt_iswgraph(WCHAR c);
+CDECL int tt_isxdigit(int c);
+CDECL ms_tm *tt__localtime32(const int32_t *t);
+CDECL ms_tm *tt__localtime64(const int64_t *t);
+CDECL size_t tt_mbstowcs(WCHAR *d, const char *s, size_t n);
+CDECL int tt_mbtowc(WCHAR *d, const char *s, size_t n);
+CDECL int64_t tt__strtoi64(const char *s, char **e, int b);
+CDECL LONG tt_strtol(const char *s, char **e, int b);
+CDECL uint64_t tt__strtoui64(const char *s, char **e, int b);
+CDECL ULONG tt_strtoul(const char *s, char **e, int b);
+CDECL int tt__wcsicmp(const WCHAR *a, const WCHAR *b);
+size_t tt_wcslen_impl(const WCHAR *s);
+CDECL int tt__wcsnicmp(const WCHAR *a, const WCHAR *b, size_t n);
+CDECL int64_t tt__wcstoi64(const WCHAR *s, WCHAR **e, int b);
+CDECL LONG tt_wcstol(const WCHAR *s, WCHAR **e, int b);
+CDECL size_t tt_wcstombs(char *d, const WCHAR *s, size_t n);
+CDECL uint64_t tt__wcstoui64(const WCHAR *s, WCHAR **e, int b);
+CDECL ULONG tt_wcstoul(const WCHAR *s, WCHAR **e, int b);
+CDECL int tt_wctomb(char *d, WCHAR c);
+CDECL WCHAR *tt__wgetenv(const WCHAR *n);
+CDECL int u8_chdir(const char *p);
+CDECL char *u8_getcwd(char *b, int n);
+CDECL int u8_putenv(const char *s);
+CDECL int u8_putenv_s(const char *n, const char *v);
+CDECL int ucrt_atoi(const char *s);
+CDECL ULONG ucrt_strtoul(const char *s, char **e, int b);
+CDECL ULONG ucrt_strtoul_l(const char *s, char **e, int b, void *);
+CDECL uint64_t ucrt_strtoull(const char *s, char **e, int b);
+CDECL uint64_t ucrt_strtoull_l(const char *s, char **e, int b, void *);
+CDECL ULONG ucrt_wcstoul(const WCHAR *s, WCHAR **e, int b);
+CDECL ULONG ucrt_wcstoul_l(const WCHAR *s, WCHAR **e, int b, void *);
+CDECL uint64_t ucrt_wcstoull(const WCHAR *s, WCHAR **e, int b);
+CDECL uint64_t ucrt_wcstoull_l(const WCHAR *s, WCHAR **e, int b, void *);
+CDECL int ucrt__wtoi(const WCHAR *s);
+CDECL int64_t ucrt__wtoi64(const WCHAR *s);
+extern int32_t crt_timezone, crt_dstbias, crt_daylight;
+extern char *crt_tzname[2];
+} // namespace tt_crt
+using namespace tt_crt;

@@ -1,0 +1,371 @@
+/* msvcrt_time.cpp: time, time zones, strftime (split from msvcrt.cpp) */
+#include "msvcrt_internal.h"
+
+/* ------------------------------------------------------------------ time */
+
+static CDECL int64_t tt__time64(int64_t *t) { int64_t v = time(NULL); if (t) *t = v; return v; }
+static CDECL int32_t tt__time32(int32_t *t) { int32_t v = (int32_t)time(NULL); if (t) *t = v; return v; }
+/* clock(): milliseconds (CLOCKS_PER_SEC is 1000) of QueryPerformanceCounter's clock since the first call. The
+ * UCRT's is QPC since the CRT started, msvcrt.dll's the system time since the process started: both keep
+ * counting while the machine is suspended, like QPC and GetTickCount (bug: CLOCK_MONOTONIC, which stops; a
+ * program timing with clock() and QPC disagreed by the suspended time after a resume). One function serves
+ * both CRTs here; neither follows wall clock changes.
+ * Bug: the start was a plain static written without synchronisation (two first calls from two threads could
+ * take different starts). */
+static CDECL int32_t tt_clock(void)
+{
+    static uint64_t start;   /* 0: not taken yet; QPC is never 0 */
+    uint64_t now = tt_qpc_100ns(), s = __atomic_load_n(&start, __ATOMIC_RELAXED);
+    if (__builtin_expect(!s, 0)) {
+        uint64_t expect = 0;
+        s = __atomic_compare_exchange_n(&start, &expect, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED) ? now : expect;
+        if (now < s) now = s;
+    }
+    return (int32_t)((now - s) / 10000);
+}
+/* ---- the time zone, as the Windows CRT keeps it ----
+ * Until the first _tzset (or the first conversion that needs it: localtime, mktime, strftime %Z, _ftime)
+ * the globals hold the CRT's built-in Pacific defaults, as in msvcrt.dll and the UCRT. _tzset reads TZ
+ * from the program's environment, "tzn[+|-]hh[:mm[:ss]][dzn]": the first three characters name standard
+ * time, _daylight becomes the first character after the offset (non-zero: summer time by the US rules,
+ * 2007's from 2007 on), _dstbias is left as it was. Without TZ it reads GetTimeZoneInformation: the full
+ * Windows names ("W. Europe Standard Time"), and local times come from the host's zone database.
+ * The globals are 32-bit (Windows long) on both architectures: programs read and write them directly.
+ * (bugs: _tzset only called the host's tzset, so a TZ the program set changed nothing; the globals held
+ * the host's abbreviations; _timezone and _dstbias were 64-bit longs on x64, so a program's 4-byte store
+ * left a stale upper half, and _get_timezone/_get_dstbias wrote 8 bytes into a 4-byte long) */
+int32_t tt_crt::crt_timezone = 28800, tt_crt::crt_dstbias = -3600, tt_crt::crt_daylight = 1;
+static char crt_tzname0[64] = "PST", crt_tzname1[64] = "PDT"; char *tt_crt::crt_tzname[2] = { crt_tzname0, crt_tzname1 };
+static pthread_mutex_t crt_tz_lock = PTHREAD_MUTEX_INITIALIZER;
+static int crt_tz_ready;          /* _tzset ran once */
+static bool crt_tz_env;           /* the zone came from TZ: US rules */
+struct crt_systime { WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds; };
+typedef struct { LONG Bias; WCHAR StandardName[32]; crt_systime StandardDate; LONG StandardBias; WCHAR DaylightName[32]; crt_systime DaylightDate; LONG DaylightBias; } crt_tzi;
+/* the CRT's atol: blanks, a sign, digits; 32-bit arithmetic as on Windows */
+static int32_t tz_atol(const char *p)
+{
+    while (*p == ' ' || (*p >= '\t' && *p <= '\r')) p++;
+    bool neg = *p == '-';
+    if (*p == '-' || *p == '+') p++;
+    uint32_t v = 0;
+    for (; *p >= '0' && *p <= '9'; p++) { v = v * 10 + (uint32_t)(*p - '0'); if (v > 0x7fffffffu + neg) { v = 0x7fffffffu + neg; while (p[1] >= '0' && p[1] <= '9') p++; } }
+    return (int32_t)(neg ? 0u - v : v);
+}
+static void tz_name(char *dst, const WCHAR *src)
+{
+    char *u = tt_w2acp(src, -1);
+    size_t l = u ? strlen(u) : 0;
+    if (u && l < 63) memcpy(dst, u, l + 1); else dst[0] = 0;   /* WideCharToMultiByte into 63 bytes: too long -> empty */
+    free(u);
+}
+static void tz_read_locked(void)
+{
+    char *e = tt_env_get("TZ");
+    if (e && *e) {
+        crt_tz_env = true;
+        snprintf(crt_tzname0, sizeof crt_tzname0, "%.3s", e);
+        const char *p = e + strnlen(e, 3);            /* Windows steps over 3 characters even past a shorter string's end */
+        char minus = *p;
+        if (minus == '-') p++;
+        uint32_t tz = (uint32_t)tz_atol(p) * 3600u;
+        while (*p == '+' || (*p >= '0' && *p <= '9')) p++;
+        if (*p == ':') {
+            tz += (uint32_t)tz_atol(++p) * 60u;
+            while (*p >= '0' && *p <= '9') p++;
+            if (*p == ':') {
+                tz += (uint32_t)tz_atol(++p);
+                while (*p >= '0' && *p <= '9') p++;
+            }
+        }
+        crt_timezone = (int32_t)(minus == '-' ? 0u - tz : tz);
+        crt_daylight = (signed char)*p;                 /* the character itself, as the CRT stores it */
+        if (*p) snprintf(crt_tzname1, sizeof crt_tzname1, "%.3s", p); else crt_tzname1[0] = 0;
+    } else {
+        typedef DWORD (WINAPI *gtzi_t)(crt_tzi *);
+        static gtzi_t gtzi;
+        if (!gtzi) gtzi = (gtzi_t)tt_builtin_lookup("kernel32", "GetTimeZoneInformation");
+        crt_tzi z;
+        crt_tz_env = false;
+        if (gtzi && gtzi(&z) != 0xFFFFFFFF) {
+            crt_timezone = z.Bias * 60;
+            if (z.StandardDate.wMonth) crt_timezone += z.StandardBias * 60;
+            if (z.DaylightDate.wMonth && z.DaylightBias) { crt_daylight = 1; crt_dstbias = (z.DaylightBias - z.StandardBias) * 60; }
+            else { crt_daylight = 0; crt_dstbias = 0; }
+            tz_name(crt_tzname0, z.StandardName);
+            tz_name(crt_tzname1, z.DaylightName);
+        }
+    }
+    free(e);
+}
+static void tz_lazy(void)
+{
+    if (__atomic_load_n(&crt_tz_ready, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&crt_tz_lock);
+    if (!crt_tz_ready) { tz_read_locked(); __atomic_store_n(&crt_tz_ready, 1, __ATOMIC_RELEASE); }
+    pthread_mutex_unlock(&crt_tz_lock);
+}
+/* an explicit _tzset reads the zone but leaves the CRT's "first time" flag alone: the first local conversion
+ * after it reads TZ again (bug: it set the flag, so a TZ changed between _tzset and the first localtime
+ * was ignored, unlike Windows; Wine's time.c test__tzset followed by test_mktime) */
+static CDECL void tt__tzset(void)
+{
+    pthread_mutex_lock(&crt_tz_lock);
+    tz_read_locked();
+    pthread_mutex_unlock(&crt_tz_lock);
+}
+static_assert(sizeof(ms_tm) == 36, "MSVC struct tm");
+static void tm_from_ms(const ms_tm *m, struct tm *h, bool local)
+{
+    memset(h, 0, sizeof *h);
+    h->tm_sec = m->tm_sec; h->tm_min = m->tm_min; h->tm_hour = m->tm_hour; h->tm_mday = m->tm_mday; h->tm_mon = m->tm_mon;
+    h->tm_year = m->tm_year; h->tm_wday = m->tm_wday; h->tm_yday = m->tm_yday; h->tm_isdst = m->tm_isdst;
+    if (local) {   /* %Z is _tzname[tm_isdst != 0], %z (UCRT) -(_timezone + _dstbias in summer time) */
+        tz_lazy();
+        h->tm_zone = crt_tzname[m->tm_isdst ? 1 : 0];
+        h->tm_gmtoff = -(long)(crt_timezone + (m->tm_isdst ? crt_dstbias : 0));
+    } else h->tm_zone = "UTC";
+}
+/* Times are __time64_t internally. 32-bit Linux has a 32-bit time_t here, so the calendar is
+ * computed directly (days from 1970-01-01, proleptic Gregorian) and the host only answers "what is
+ * the UTC offset and is it summer time" -- for times past 2038 at the same date and weekday in an
+ * equivalent year the host can represent. */
+static int64_t days_from_civil(int64_t y, int m /* 1-12 */, int d)
+{
+    y -= m <= 2;
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    int64_t yoe = y - era * 400;
+    int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+bool tt_crt::is_leap(int64_t y) { return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0; }
+static void gm_breakdown(int64_t t, ms_tm *o)
+{
+    int64_t days = t / 86400, secs = t % 86400;
+    if (secs < 0) { secs += 86400; days--; }
+    o->tm_hour = (int)(secs / 3600); o->tm_min = (int)(secs / 60 % 60); o->tm_sec = (int)(secs % 60);
+    o->tm_wday = (int)(((days % 7) + 11) % 7);   /* 1970-01-01 was a Thursday */
+    int64_t z = days + 719468, era = (z >= 0 ? z : z - 146096) / 146097, doe = z - era * 146097;
+    int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365, y = yoe + era * 400;
+    int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
+    int d = (int)(doy - (153 * mp + 2) / 5 + 1), m = (int)(mp < 10 ? mp + 3 : mp - 9);
+    y += m <= 2;
+    o->tm_year = (int)(y - 1900); o->tm_mon = m - 1; o->tm_mday = d;
+    o->tm_yday = (int)(days - days_from_civil(y, 1, 1));
+    o->tm_isdst = 0;
+}
+/* the host's UTC offset (seconds east) and summer-time flag at UTC time t */
+static int host_offset(int64_t t, int *isdst)
+{
+    time_t ht = (time_t)t;
+    if ((int64_t)ht != t) {   /* past the host's time_t: the same moment of an equivalent year in range */
+        ms_tm u; gm_breakdown(t, &u);
+        int64_t y = u.tm_year + 1900;
+        int64_t jan1 = (days_from_civil(y, 1, 1) % 7 + 11) % 7;
+        int64_t ey = 2012;
+        for (int64_t c = 2009; c <= 2036; c++)
+            if (is_leap(c) == is_leap(y) && (days_from_civil(c, 1, 1) % 7 + 11) % 7 == jan1) ey = c;
+        ht = (time_t)(t + (days_from_civil(ey, 1, 1) - days_from_civil(y, 1, 1)) * 86400);
+    }
+    struct tm h;
+    if (!localtime_r(&ht, &h)) { *isdst = 0; return 0; }
+    *isdst = h.tm_isdst > 0;
+    return (int)h.tm_gmtoff;
+}
+/* day of the year (0-based) of the week-th Sunday of mon (week 5: the last) */
+static int64_t nth_sunday_yday(int64_t y, int mon, int week)
+{
+    static const int mdays[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    int64_t first = days_from_civil(y, mon, 1);
+    int dow = (int)(((first % 7) + 11) % 7);
+    int64_t d = first + (7 - dow) % 7 + (int64_t)(week - 1) * 7;
+    if (d >= first + mdays[mon - 1] + (mon == 2 && is_leap(y))) d -= 7;
+    return d - days_from_civil(y, 1, 1);
+}
+/* the CRT's _isindst for a TZ zone: tb is local standard time; summer time from 02:00 standard time on
+ * the start day until 02:00 summer time (02:00 + _dstbias standard time) on the end day */
+static bool tz_us_isindst(const ms_tm *tb)
+{
+    int64_t y = (int64_t)tb->tm_year + 1900;
+    int smon = 3, sweek = 2, emon = 11, eweek = 1;
+    if (tb->tm_year < 107) { smon = 4; sweek = tb->tm_year < 87 ? 5 : 1; emon = 10; eweek = 5; }
+    int64_t syd = nth_sunday_yday(y, smon, sweek), eyd = nth_sunday_yday(y, emon, eweek);
+    int64_t sms = 2 * 3600000LL, ems = 2 * 3600000LL + (int64_t)crt_dstbias * 1000;
+    while (ems < 0) { ems += 86400000; eyd--; }
+    while (ems >= 86400000) { ems -= 86400000; eyd++; }
+    if (tb->tm_yday < syd || tb->tm_yday > eyd) return false;
+    if (tb->tm_yday > syd && tb->tm_yday < eyd) return true;
+    int64_t ms = 1000LL * (tb->tm_sec + 60 * tb->tm_min + 3600 * tb->tm_hour);
+    return tb->tm_yday == syd ? ms >= sms : ms < ems;
+}
+static bool local_breakdown(int64_t t, ms_tm *o)
+{
+    tz_lazy();
+    if (crt_tz_env) {
+        gm_breakdown(t - crt_timezone, o);
+        if (crt_daylight && tz_us_isindst(o)) { gm_breakdown(t - crt_timezone - crt_dstbias, o); o->tm_isdst = 1; }
+        return true;
+    }
+    int dst, off = host_offset(t, &dst);
+    gm_breakdown(t + off, o);
+    o->tm_isdst = dst;
+    return true;
+}
+/* localtime_s (src/msvcrt_extra.cpp): the same conversion as localtime */
+extern "C" void tt_crt_local_breakdown(int64_t t, void *out) { local_breakdown(t, (ms_tm *)out); }
+/* _ftime's zone fields: minutes west in standard time, and whether t is summer time */
+/* _ftime's zone fields: minutes west in standard time (_timezone, so TZ counts), and the summer-time flag,
+ * which the Windows CRT takes from GetTimeZoneInformation (the system zone, whatever TZ says: daylight
+ * now, with a DST rule and bias), asked again once a minute (bug: TZ's rules were applied) */
+static int64_t ftime_dst_cache;                       /* (minute + 1) << 1 | flag */
+extern "C" void tt_crt_ftime_zone(int64_t t, int16_t *tz, int16_t *dst)
+{
+    tz_lazy();
+    *tz = (int16_t)(crt_timezone / 60);
+    int64_t key = (t / 60 + 1) << 1, v = __atomic_load_n(&ftime_dst_cache, __ATOMIC_RELAXED);
+    if ((v & ~(int64_t)1) != key) {
+        typedef DWORD (WINAPI *gtzi_t)(crt_tzi *);
+        static gtzi_t gtzi;
+        if (!gtzi) gtzi = (gtzi_t)tt_builtin_lookup("kernel32", "GetTimeZoneInformation");
+        crt_tzi z;
+        DWORD id = gtzi ? gtzi(&z) : 0xFFFFFFFF;
+        v = key | (id == 2 /* TIME_ZONE_ID_DAYLIGHT */ && z.DaylightDate.wMonth && z.DaylightBias);
+        __atomic_store_n(&ftime_dst_cache, v, __ATOMIC_RELAXED);
+    }
+    *dst = (int16_t)(v & 1);
+}
+static __thread ms_tm tm_buf;
+ms_tm *tt_crt::crt_time_conv(int64_t t, int64_t max, bool local, ms_tm *out)
+{
+    if (t < 0 || t > max) { errno = EINVAL; return NULL; }
+    if (local) local_breakdown(t, out); else gm_breakdown(t, out);
+    return out;
+}
+static int crt_time_conv_s(ms_tm *o, const int64_t *t, int64_t max, bool local)
+{
+    if (!o) { errno = EINVAL; return CRT_EINVAL; }
+    if (!t || *t < 0 || *t > max) { memset(o, 0xFF, sizeof *o); errno = EINVAL; return CRT_EINVAL; }
+    if (local) local_breakdown(*t, o); else gm_breakdown(*t, o);
+    return 0;
+}
+CDECL ms_tm *tt_crt::tt__localtime64(const int64_t *t) { if (!t) { errno = EINVAL; return NULL; } return crt_time_conv(*t, MAX_TIME64, true, &tm_buf); }
+static CDECL ms_tm *tt__gmtime64(const int64_t *t) { if (!t) { errno = EINVAL; return NULL; } return crt_time_conv(*t, MAX_TIME64, false, &tm_buf); }
+static CDECL int tt__gmtime64_s(ms_tm *o, const int64_t *t) { return crt_time_conv_s(o, t, MAX_TIME64, false); }
+CDECL ms_tm *tt_crt::tt__localtime32(const int32_t *t) { if (!t) { errno = EINVAL; return NULL; } return crt_time_conv(*t, MAX_TIME32, true, &tm_buf); }
+static CDECL ms_tm *tt__gmtime32(const int32_t *t) { if (!t) { errno = EINVAL; return NULL; } return crt_time_conv(*t, MAX_TIME32, false, &tm_buf); }
+static CDECL int tt__gmtime32_s(ms_tm *o, const int32_t *t) { int64_t v = t ? *t : -1; return crt_time_conv_s(o, t ? &v : NULL, MAX_TIME32, false); }
+/* the fields as a count of seconds from 1970 (any out-of-range field carries over), normalised back */
+static int64_t fields_to_utc(const ms_tm *t)
+{
+    int64_t mon = t->tm_mon, y = (int64_t)t->tm_year + 1900 + mon / 12;
+    mon %= 12; if (mon < 0) { mon += 12; y--; }
+    return (days_from_civil(y, (int)mon + 1, 1) + t->tm_mday - 1) * 86400 + (int64_t)t->tm_hour * 3600 + (int64_t)t->tm_min * 60 + t->tm_sec;
+}
+/* mktime: local fields to a time, the caller's struct normalised in place. tm_isdst > 0 says the fields
+ * are summer time, 0 standard time, < 0 "find out". Results before 1970 or past max are -1. */
+static int64_t crt_mktime(ms_tm *t, int64_t max, bool local)
+{
+    if (!t) { errno = EINVAL; return -1; }
+    int64_t f = fields_to_utc(t), r = f;
+    if (local) tz_lazy();
+    if (local && crt_tz_env) {   /* the CRT's arithmetic: the fields plus _timezone, plus _dstbias in summer time */
+        ms_tm n; gm_breakdown(f, &n);
+        r = f + crt_timezone;
+        if (t->tm_isdst > 0 || (t->tm_isdst < 0 && crt_daylight && tz_us_isindst(&n))) r += crt_dstbias;
+    } else if (local) {
+        int dst, off = host_offset(f, &dst);
+        r = f - off;
+        int dst2, off2 = host_offset(r, &dst2);   /* the offset at the result decides (DST edges) */
+        r = f - off2;
+        /* the caller's flag wins: summer-time fields in winter are an hour earlier, and the other way round */
+        if (t->tm_isdst == 0 && dst2) r += 3600;
+        else if (t->tm_isdst > 0 && !dst2) r -= 3600;
+        (void)dst;
+    }
+    if (r < 0 || r > max) return -1;
+    ms_tm n;
+    if (local) local_breakdown(r, &n); else gm_breakdown(r, &n);
+    *t = n;
+    return r;
+}
+static CDECL int64_t tt__mktime64(ms_tm *t) { return crt_mktime(t, MAX_TIME64, true); }
+static CDECL int32_t tt__mktime32(ms_tm *t) { return (int32_t)crt_mktime(t, MAX_TIME32, true); }
+static CDECL int64_t tt__mkgmtime64(ms_tm *t) { return crt_mktime(t, MAX_TIME64, false); }
+static CDECL int32_t tt__mkgmtime32(ms_tm *t) { return (int32_t)crt_mktime(t, MAX_TIME32, false); }
+/* strftime with the LC_TIME names and pictures of td (NULL: the current locale's); c99: the UCRT */
+static size_t format_time(char *b, size_t n, const char *f, const ms_tm *t, const crt_lc_time_data *td, bool c99)
+{
+    if (!b || !f || !n) { errno = EINVAL; return 0; }
+    struct tm h; if (t) tm_from_ms(t, &h, true);
+    return crt_format_time(b, n, f, t ? &h : nullptr, td, c99);
+}
+/* the narrow forms: format and result in LC_TIME's code page (the engine works in UTF-8; bug: UTF-8 out) */
+static size_t format_time_cp(char *b, size_t n, const char *f, const ms_tm *t, const crt_lc_time_data *td, bool c99, void *loc)
+{
+    unsigned cp = crt_time_cp(loc);
+    if (cp == 65001 || !b || !f || !n) return format_time(b, n, f, t, td, c99);
+    std::u16string wf = crt_to_wide(cp, f, strlen(f));
+    char *fu = tt_w2u((const WCHAR *)wf.c_str(), -1), out[4096];
+    size_t r = format_time(out, sizeof out, fu ? fu : "", t, td, c99);
+    free(fu);
+    if (!r) { b[0] = 0; return 0; }
+    std::u16string wo((size_t)tt_utf8_to_utf16(out, (int)r, nullptr, 0), u'\0');
+    if (!wo.empty()) tt_utf8_to_utf16(out, (int)r, (WCHAR *)wo.data(), (int)wo.size());
+    std::string a = crt_to_narrow(cp, (const WCHAR *)wo.data(), wo.size());
+    if (a.size() + 1 > n) { b[0] = 0; errno = ERANGE; return 0; }
+    memcpy(b, a.c_str(), a.size() + 1);
+    return a.size();
+}
+/* cp: the code page of td's narrow strings (65001: the locale's own block; a _Gettnames copy: LC_TIME's) */
+static size_t wformat_time(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t, const crt_lc_time_data *td, bool c99, unsigned cp = 65001)
+{
+    if (!b || !f || !n) { errno = EINVAL; return 0; }
+    char out[4096];
+    std::string fa = crt_to_narrow(cp, f, tt_wcslen(f));
+    size_t r = format_time(out, sizeof out, fa.c_str(), t, td, c99);
+    if (!r) { b[0] = 0; return 0; }
+    std::u16string w = crt_to_wide(cp, out, r);
+    if (w.size() + 1 > n) { b[0] = 0; errno = ERANGE; return 0; }
+    memcpy(b, w.data(), w.size() * 2);
+    b[w.size()] = 0;
+    return w.size();
+}
+static CDECL size_t tt_strftime(char *b, size_t n, const char *f, const ms_tm *t) { return format_time_cp(b, n, f, t, nullptr, false, nullptr); }
+static CDECL size_t tt_wcsftime(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t) { return wformat_time(b, n, f, t, nullptr, false); }
+static CDECL size_t tt__strftime_l(char *b, size_t n, const char *f, const ms_tm *t, void *l) { return format_time_cp(b, n, f, t, crt_time_data(l), false, l); }
+static CDECL size_t tt__wcsftime_l(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t, void *l) { return wformat_time(b, n, f, t, crt_time_data(l), false); }
+/* the UCRT's: C99 conversions (table "ucrtbase") */
+static CDECL size_t ucrt_strftime(char *b, size_t n, const char *f, const ms_tm *t) { return format_time_cp(b, n, f, t, nullptr, true, nullptr); }
+static CDECL size_t ucrt_wcsftime(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t) { return wformat_time(b, n, f, t, nullptr, true); }
+static CDECL size_t ucrt__strftime_l(char *b, size_t n, const char *f, const ms_tm *t, void *l) { return format_time_cp(b, n, f, t, crt_time_data(l), true, l); }
+static CDECL size_t ucrt__wcsftime_l(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t, void *l) { return wformat_time(b, n, f, t, crt_time_data(l), true); }
+/* the UCRT's strncmp says -1/0/1 on x86 too */
+static CDECL int ucrt_strncmp(const char *a, const char *b, size_t n)
+{
+    if (!n) return 0;
+    while (--n && *a && *a == *b) { a++; b++; }
+    return (unsigned char)*a > (unsigned char)*b ? 1 : (unsigned char)*a < (unsigned char)*b ? -1 : 0;
+}
+TT_EXPORTS("ucrtbase", ucrt_ato, { "_wtoi", (void *)ucrt__wtoi }, { "_wtol", (void *)ucrt__wtoi }, { "_wtoi64", (void *)ucrt__wtoi64 },
+    { "atoi", (void *)ucrt_atoi }, { "atol", (void *)ucrt_atoi }, { "_atoi64", (void *)tt_atoll },
+    { "strtoul", (void *)ucrt_strtoul }, { "strtoull", (void *)ucrt_strtoull }, { "_strtoui64", (void *)ucrt_strtoull },
+    { "wcstoul", (void *)ucrt_wcstoul }, { "wcstoull", (void *)ucrt_wcstoull }, { "_wcstoui64", (void *)ucrt_wcstoull },
+    { "_strtoul_l", (void *)ucrt_strtoul_l }, { "_strtoull_l", (void *)ucrt_strtoull_l }, { "_strtoui64_l", (void *)ucrt_strtoull_l },
+    { "_wcstoul_l", (void *)ucrt_wcstoul_l }, { "_wcstoull_l", (void *)ucrt_wcstoull_l }, { "_wcstoui64_l", (void *)ucrt_wcstoull_l },
+    { "strtoumax", (void *)ucrt_strtoull }, { "wcstoumax", (void *)ucrt_wcstoull })
+TT_EXPORTS("ucrtbase", ucrt_strftime, { "strftime", (void *)ucrt_strftime }, { "wcsftime", (void *)ucrt_wcsftime },
+    { "_strftime_l", (void *)ucrt__strftime_l }, { "_wcsftime_l", (void *)ucrt__wcsftime_l }, { "strncmp", (void *)ucrt_strncmp })
+
+/* the C++ library passes the time names it got from _Gettnames */
+static CDECL size_t tt__Strftime(char *b, size_t n, const char *f, const ms_tm *t, void *lc) { return format_time(b, n, f, t, (const crt_lc_time_data *)lc, true); }
+static CDECL size_t tt__Wcsftime(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t, void *lc) { return wformat_time(b, n, f, t, (const crt_lc_time_data *)lc, true, lc ? crt_time_cp(nullptr) : 65001); }
+
+/* msvcrt.dll's names without a size take 32-bit times on x86 (bug: they were the 64-bit functions
+ * there, and time(&t32) wrote 8 bytes) */
+TT_EXPORTS("msvcrt", crt_time, TT_X(_Strftime), TT_X(_Wcsftime), TT_X(_strftime_l), TT_X(_wcsftime_l), TT_X(_time64), TT_X(_time32),
+    { "time", TT_64 ? (void *)tt__time64 : (void *)tt__time32 }, TT_X(clock), TT_X(_localtime64), TT_X(_gmtime64), TT_X(_gmtime64_s),
+    TT_X(_localtime32), { "localtime", TT_64 ? (void *)tt__localtime64 : (void *)tt__localtime32 },
+    { "gmtime", TT_64 ? (void *)tt__gmtime64 : (void *)tt__gmtime32 }, { "gmtime_s", TT_64 ? (void *)tt__gmtime64_s : (void *)tt__gmtime32_s },
+    TT_X(_gmtime32), TT_X(_gmtime32_s), TT_X(_mktime32), TT_X(_mkgmtime32), TT_X(wcsftime), TT_X(_mktime64),
+    { "mktime", TT_64 ? (void *)tt__mktime64 : (void *)tt__mktime32 }, TT_X(_mkgmtime64),
+    { "_mkgmtime", TT_64 ? (void *)tt__mkgmtime64 : (void *)tt__mkgmtime32 }, TT_X(strftime), TT_X(_tzset))
