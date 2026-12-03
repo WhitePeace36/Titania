@@ -189,6 +189,32 @@ static int child_freeze(void)
     /* 1: the late thread never ran; 3: it ran, but not the start routine its changed initial context named */
     return frz_late_ran == 2 ? frz_redirected ? 0 : 2 : frz_late_ran ? 3 : 1;
 }
+/* waitstep: a thread waits inside a call into the runtime; the debugger sets the trap flag in its context (review 178) */
+void dbg_wait_call(HANDLE h);
+void dbg_wait_ret(void);
+#ifdef _WIN64
+__asm__(".text\n.globl dbg_wait_call\ndbg_wait_call:\n    subq $40, %rsp\n    movl $-1, %edx\n    call *__imp_WaitForSingleObject(%rip)\n"
+        ".globl dbg_wait_ret\ndbg_wait_ret:\n    nop\n    addq $40, %rsp\n    ret\n");
+#else
+__asm__(".text\n.globl _dbg_wait_call\n_dbg_wait_call:\n    movl 4(%esp), %eax\n    pushl $-1\n    pushl %eax\n    call *__imp__WaitForSingleObject@8\n"
+        ".globl _dbg_wait_ret\n_dbg_wait_ret:\n    nop\n    ret\n");
+#endif
+static volatile LONG dbg_in;
+static DWORD WINAPI dbg_waiter(void *h) { dbg_in = 1; dbg_wait_call(h); return 61; }
+static int child_waitstep(void)
+{
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    DWORD tid = 0;
+    HANDLE t = CreateThread(NULL, 0, dbg_waiter, ev, 0, &tid);
+    while (!dbg_in) Sleep(1);
+    Sleep(100);
+    ULONG_PTR args[2] = { tid, (ULONG_PTR)dbg_wait_ret };
+    RaiseException(0xE0000030, 0, 2, args);   /* the debugger sets the trap flag of the waiting thread */
+    SetEvent(ev);
+    DWORD code = 0;
+    WaitForSingleObject(t, 5000); GetExitCodeThread(t, &code);
+    return code == 61 ? 0 : 1;
+}
 /* a debugger that ends without detaching */
 static int mid(int kill)
 {
@@ -961,6 +987,55 @@ static void test_freeze(void)
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
 }
 
+/* 178: a thread stopped inside a call into the runtime (a wait) shows the program's return point, and the trap flag
+ * set there gives one single step after the first instruction behind the call (bug: it trapped in host code: "fatal
+ * signal 5"; with 157, the step was lost) */
+struct ws { DWORD tid; ULONG_PTR ret; int set, steps, other; };
+static DWORD ws_ev(DEBUG_EVENT *ev, void *p)
+{
+    struct ws *w = p;
+    if (ev->dwDebugEventCode != EXCEPTION_DEBUG_EVENT) return 0;
+    EXCEPTION_RECORD *r = &ev->u.Exception.ExceptionRecord;
+    if (r->ExceptionCode == 0xE0000030 && r->NumberParameters == 2) {
+        w->tid = (DWORD)r->ExceptionInformation[0]; w->ret = r->ExceptionInformation[1];
+        HANDLE th = OpenThread(THREAD_ALL_ACCESS, FALSE, w->tid);
+        CHECK(th != NULL);
+        if (!th) return DBG_CONTINUE;
+        DWORD prev = SuspendThread(th);
+        CHECK(prev != (DWORD)-1);
+        CONTEXT c = { 0 };
+        c.ContextFlags = CONTEXT_FULL;
+        CHECK(GetThreadContext(th, &c));
+        CHECK(PC(c) == w->ret);   /* where the wait returns to the program */
+        if (PC(c) != w->ret) printf("waitstep: pc %p, want %p\n", (void *)PC(c), (void *)w->ret);
+        c.EFlags |= 0x100;
+        CHECK(SetThreadContext(th, &c));
+        DWORD r = ResumeThread(th);
+        CHECK(r == prev + 1);
+        if (r != prev + 1) printf("waitstep: suspend %lu resume %lu\n", prev, r);
+        CloseHandle(th);
+        w->set++;
+        return DBG_CONTINUE;
+    }
+    if (r->ExceptionCode == EXCEPTION_SINGLE_STEP) {
+        if (ev->dwThreadId == w->tid && (ULONG_PTR)r->ExceptionAddress == w->ret + 1) w->steps++;   /* after the nop */
+        else { w->other++; printf("waitstep: single step of thread %lu at %p\n", ev->dwThreadId, r->ExceptionAddress); }
+        return DBG_CONTINUE;
+    }
+    return 0;
+}
+static void test_wait_single_step(void)
+{
+    PROCESS_INFORMATION pi;
+    struct ws w = { 0 };
+    CHECK(start_child("child waitstep", DEBUG_ONLY_THIS_PROCESS, &pi) != NULL);
+    if (!pi.hProcess) return;
+    DWORD code = debug_loop(&pi, ws_ev, &w);
+    CHECK(w.set == 1 && w.steps == 1 && !w.other && code == 0);
+    if (code != 0 || w.steps != 1) printf("waitstep: set %d, steps %d, exit %lx\n", w.set, w.steps, code);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+}
+
 /* L4: OpenThread of another process's thread gets the rights asked for (bug: every handle could do everything) */
 static void test_open_thread_access(void)
 {
@@ -1118,6 +1193,7 @@ int main(int argc, char **argv)
         if (!strcmp(argv[2], "breakfail")) return child_breakfail();
         if (!strcmp(argv[2], "replylater")) return child_replylater();
         if (!strcmp(argv[2], "freeze")) return child_freeze();
+        if (!strcmp(argv[2], "waitstep")) return child_waitstep();
         return 99;
     }
     if (argc >= 3 && !strcmp(argv[1], "mid")) return mid(atoi(argv[2]));
@@ -1134,6 +1210,7 @@ int main(int argc, char **argv)
     test_breakin_fails();
     test_reply_later_suspended();
     test_freeze();
+    test_wait_single_step();
     test_open_thread_access();
     if (find_other()) test_cross(); else printf("(no %s debugapi.exe beside this one: cross-architecture skipped)\n", sizeof(void *) == 8 ? "32-bit" : "64-bit");
     CHECK(!IsDebuggerPresent());
