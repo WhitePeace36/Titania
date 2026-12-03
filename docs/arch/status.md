@@ -75,6 +75,12 @@ checks on Weston; `make check32` runs the suite as 32-bit programs):
   certificate verification against the system CA store). Windowed, the GPU process composites
   on the GPU (ANGLE/D3D11/DXVK) into the browser's window (session-wide HWNDs, [window.md](window.md)).
 - Credential Manager (`credman.cpp`) on the Secret Service (libsecret), encrypted file fallback.
+- Task Scheduler 2.0 (`taskschd*.cpp`): the COM object model over task XML stored in the prefix's
+  `system32\Tasks` (UTF-16, schema 1.2-1.4, import/export round trip); the Schedule service runs on demand
+  (svchost.exe) while the prefix has a session: time, daily, weekly, monthly, registration, logon (once per host
+  login) and boot (once per host boot) triggers; elevated runs only for tasks an administrator registered,
+  Run/Stop, MultipleInstancesPolicy, ExecutionTimeLimit, RunLevel; `schtasks.exe` /create /delete /query /run
+  /end /change. Open: Task Scheduler 1.0 (mstask), COM handler actions, event/idle triggers, IDispatch.
 - Vulkan presentation via `VK_KHR_win32_surface`, display-mode emulation,
   **Direct3D 11 through DXVK** and **Direct3D 12 through VKD3D-Proton** (validated on a
   GCN1 GPU with RADV, on headless Weston and in a Plasma session on a physical DisplayPort

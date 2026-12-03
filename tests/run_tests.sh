@@ -360,6 +360,19 @@ run "security with TITANIA_UAC=1 (UAC: the filtered administrator token, run lev
 run "security: RunAsInvoker starts a program with the filtered token in the default (elevated) mode" "UACCHILD FILTERED" sh -c '__COMPAT_LAYER=RunAsInvoker TITANIA_STRICT=1 ../titania uacchild.exe; [ $? = 1 ] && echo UACCHILD FILTERED' 
 run "security: Wine's user.wine.sd file security xattr (read what Wine wrote, ignore malformed ones, write Wine's layout)" "SDXATTR WINE LAYOUT OK" env TITANIA_UAC=0 python3 ../../tests/sd_xattr.py run   # owner BUILTIN\Administrators: elevated
 run "services (CreateService, a real service process, controls, DeleteService)" "SERVICES OK" env TITANIA_STRICT=1 ../titania services.exe
+TSP=$PWD/$B/tasksched-prefix; rm -rf "$TSP"; mkdir -p "$TSP"   # the Schedule service lives and ends with this prefix's processes
+run "tasksched (Task Scheduler 2.0: folders, XML registration and round trip, Run, time and registration triggers, the Schedule service, schtasks.exe)" "TASKSCHED OK" env TITANIA_STRICT=1 TITANIA_PREFIX="$TSP" ../titania tasksched.exe
+run "tasksched logon and boot triggers (the next session's first process starts the Schedule service, once per host login)" "LOGON AGAIN OK" env TITANIA_STRICT=1 TITANIA_PREFIX="$TSP" sh -c '../titania tasksched.exe logon-setup && sleep 6 && ../titania tasksched.exe logon-check && sleep 6 && ../titania tasksched.exe logon-again'
+run "tasksched run times (GetRunTimes: DST in Europe/Berlin, weekly masks, month ends, monthly triggers, repetition)" "TASKSCHED RUNTIMES OK" env TITANIA_STRICT=1 TITANIA_PREFIX="$TSP" TZ=Europe/Berlin ../titania tasksched.exe runtimes
+# H1: the scheduler's socket (in the private runtime directory, named after the prefix's device and inode) serves Titania processes only
+run "tasksched: the scheduler refuses a program that is not Titania" "H1 OK" env TITANIA_STRICT=1 TITANIA_PREFIX="$TSP" sh -c 'd="$XDG_RUNTIME_DIR/titania"; [ -n "$XDG_RUNTIME_DIR" ] && [ -d "$d" ] || d=/tmp/titania-$(id -u); ../titania tasksched.exe h1-setup && r=$(python3 ../../tests/tasksched_peer.py "$(printf "%s/sched-%x-%x" "$d" $(stat -L -c "%d %i" "$TITANIA_PREFIX"))"); echo "$r"; [ "$r" = "PEER REFUSED" ] && ../titania tasksched.exe h1-check'
+TSU=$PWD/$B/tasksched-uac; rm -rf "$TSU"; mkdir -p "$TSU"
+run "tasksched with TITANIA_UAC=1 (who may register elevated and SYSTEM tasks, what they run with)" "TASKSCHED UAC OK" env TITANIA_STRICT=1 TITANIA_UAC=1 TITANIA_PREFIX="$TSU" ../titania tasksched.exe uac
+TSH=$PWD/$B/tasksched-hostile; rm -rf "$TSH"; mkdir -p "$TSH/drive_c/windows/system32/Tasks/Evil"
+ln -s / "$TSH/drive_c/windows/system32/Tasks/Evil/Root"; ln -s . "$TSH/drive_c/windows/system32/Tasks/Evil/Loop"
+printf '<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Actions><Exec><Command>a</Command></Exec></Actions></Task>' >"$TSH/outside.xml"
+ln -s "$TSH/outside.xml" "$TSH/drive_c/windows/system32/Tasks/Evil/Linked"
+run "tasksched with hostile files in the store (symlinks out of it and in a loop, a nesting bomb, a file over 1 MiB)" "TASKSCHED HOSTILE OK" env TITANIA_STRICT=1 TITANIA_PREFIX="$TSH" ../titania tasksched.exe hostile
 # TITANIA_SYSCALL_DISPATCH=0: the affinity checks read the Linux affinity with Linux system calls from the program
 # (with dispatch on, the program's "syscall" is a Windows system call: syscall.exe)
 run "ntdll (Nt file/directory/volume, system, process, thread, registry, waits)" "NTDLL OK" env TITANIA_STRICT=1 TITANIA_SYSCALL_DISPATCH=0 ../titania ntdll.exe

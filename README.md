@@ -66,6 +66,7 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | DirectX End-User Runtime (June 2010: D3DX 9/10/11, D3DCompiler 33-43, XAudio2 2.0-2.7, X3DAudio 1.x, XAPOFX, XACT): Microsoft's package installed before a program that asks for one of its DLLs or COM classes runs (`titania --install-redist directx`); no builtins of them | ✅ |
 | .NET Framework 4.8: .NET programs and CLR hosts start through `mscoree.dll` (Titania's shim, forwarding to the framework's `mscoreei.dll`); Microsoft's framework is installed on demand from its offline installer (`titania --install-redist dotnet48`); console, crypto, sockets, WinForms programs run on x64 and x86 | ✅ (no NGEN images, `HttpListener` and .NET 3.5: roadmap) |
 | .NET 6, 8, 9, 10 (Desktop and ASP.NET Core runtimes, x64 and x86): installed on demand when an apphost or `dotnet app.dll` needs one (runtimeconfig.json and roll-forward rules); `dotnet --list-runtimes`, console and WinForms programs run | 🟡 (WPF: DirectWrite text analyzer missing) |
+| Task Scheduler 2.0 (launcher and browser updaters): tasks registered through the API or `schtasks.exe` as Windows task XML in the prefix; time, daily, weekly, monthly, logon (once per host login), boot (once per host boot) and registration triggers run while the prefix has a session (no host cron/systemd) | ✅ |
 | IME on `text-input-v3` | ✅ |
 
 ## Build

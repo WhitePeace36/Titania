@@ -1,0 +1,1274 @@
+/* Task Scheduler 2.0 (src/taskschd.cpp, src/taskschd_model.cpp) and the Schedule service / schtasks.exe
+ * (src/taskschd_engine.cpp): folders, registration through XML and the object model, the XML round trip
+ * and the files in system32\Tasks, enumeration, error codes, Run with the result recorded, a time trigger
+ * and a registration trigger fired by the service, Stop and the execution time limit, deletion.
+ * Run in a prefix of its own (the service starts there and ends with the last process).
+ * "tasksched.exe child <marker> <code> [args]" is the program the tasks run: it writes its arguments to
+ * <marker> and exits with <code>. */
+#define COBJMACROS
+#include <initguid.h>
+#include <windows.h>
+#include <taskschd.h>
+#include <stdio.h>
+#include <wchar.h>
+#include <shellapi.h>
+#include <tlhelp32.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+#define HR(call, want) do { HRESULT h_ = (call); if (h_ != (HRESULT)(want)) { printf("FAIL line %d: %s: %#lx (want %#lx)\n", __LINE__, #call, (unsigned long)h_, (unsigned long)(want)); fails++; } } while (0)
+
+#ifndef SCHED_E_MALFORMEDXML
+#define SCHED_E_UNEXPECTEDNODE 0x80041316
+#define SCHED_E_NAMESPACE 0x80041317
+#define SCHED_E_INVALIDVALUE 0x80041318
+#define SCHED_E_MISSINGNODE 0x80041319
+#define SCHED_E_MALFORMEDXML 0x8004131A
+#endif
+#define SCHED_E_TASK_DISABLED_ 0x80041326
+#define SCHED_E_START_ON_DEMAND_ 0x80041328
+#define SCHED_E_ALREADY_RUNNING_ 0x8004131F
+#define W32(e) HRESULT_FROM_WIN32(e)
+
+static WCHAR self[MAX_PATH], tmp[MAX_PATH];
+static VARIANT vnull;
+
+static BSTR B(const WCHAR *s) { return SysAllocString(s); }
+static int bstr_eq(BSTR b, const WCHAR *s) { int r = b && !wcscmp(b, s); SysFreeString(b); return r; }
+
+static void marker(const WCHAR *name, WCHAR *out) { swprintf(out, MAX_PATH, L"%ls%ls", tmp, name); }
+/* wait for a marker file (the task ran), up to ms */
+static int wait_file(const WCHAR *path, int ms, char *content, int size)
+{
+    for (int t = 0; t < ms; t += 50) {
+        HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+        if (f != INVALID_HANDLE_VALUE) {
+            DWORD n = 0;
+            ReadFile(f, content, size - 1, &n, NULL);
+            content[n] = 0;
+            CloseHandle(f);
+            if (n) return 1;
+        }
+        Sleep(50);
+    }
+    return 0;
+}
+static LONG wait_result(IRegisteredTask *t, LONG not_this, int ms)
+{
+    LONG r = not_this;
+    for (int i = 0; i < ms && r == not_this; i += 50) { Sleep(50); IRegisteredTask_get_LastTaskResult(t, &r); }
+    return r;
+}
+
+/* XML of a task running "self child <marker> <code> <args>" */
+static WCHAR *task_xml(const WCHAR *triggers, const WCHAR *settings, const WCHAR *mark, int code, const WCHAR *args)
+{
+    static WCHAR x[8192];
+    swprintf(x, 8192,
+        L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"
+        L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n"
+        L"  <RegistrationInfo><Description>Titania &amp; test</Description><Author>tester</Author></RegistrationInfo>\r\n"
+        L"  <Triggers>%ls</Triggers>\r\n"
+        L"  <Settings>%ls<ExecutionTimeLimit>PT1H</ExecutionTimeLimit></Settings>\r\n"
+        L"  <Actions Context=\"Author\"><Exec><Command>%ls</Command><Arguments>child \"%ls\" %d %ls</Arguments><WorkingDirectory>%ls</WorkingDirectory></Exec></Actions>\r\n"
+        L"  <Data><![CDATA[keep <me>]]></Data>\r\n"
+        L"</Task>\r\n", triggers, settings, self, mark, code, args, tmp);
+    return x;
+}
+
+/* the store as a 32-bit program reaches it (system32 is SysWOW64 for it) */
+#ifdef _WIN64
+#define TASKS_DIR L"\\system32\\Tasks"
+#else
+#define TASKS_DIR L"\\Sysnative\\Tasks"
+#endif
+static ITaskFolder *root;
+static DWORD run_io(const WCHAR *cmdline, const char *input, char *out, int size);
+static IRegisteredTask *reg(const WCHAR *path, const WCHAR *xml, LONG flags, HRESULT want)
+{
+    IRegisteredTask *t = NULL;
+    BSTR p = B(path), x = B(xml);
+    HR(ITaskFolder_RegisterTask(root, p, x, flags, vnull, vnull, TASK_LOGON_INTERACTIVE_TOKEN, vnull, &t), want);
+    SysFreeString(p); SysFreeString(x);
+    return t;
+}
+
+static void test_connect(ITaskService *s)
+{
+    ITaskFolder *f = (ITaskFolder *)0xdead;
+    VARIANT_BOOL b = 7;
+    BSTR str;
+    HR(ITaskService_GetFolder(s, NULL, &f), W32(ERROR_ONLY_IF_CONNECTED));
+    CHECK(f == NULL);
+    HR(ITaskService_get_Connected(s, NULL), E_POINTER);
+    HR(ITaskService_get_Connected(s, &b), S_OK); CHECK(b == VARIANT_FALSE);
+    HR(ITaskService_get_TargetServer(s, &str), W32(ERROR_ONLY_IF_CONNECTED));
+    /* only the local machine */
+    VARIANT remote; remote.vt = VT_BSTR; remote.bstrVal = B(L"0.0.0.0");
+    HR(ITaskService_Connect(s, remote, vnull, vnull, vnull), W32(RPC_S_INVALID_NET_ADDR));
+    HR(ITaskService_get_Connected(s, &b), S_OK); CHECK(b == VARIANT_FALSE);
+    SysFreeString(remote.bstrVal);
+    WCHAR comp[64]; DWORD n = 64; GetComputerNameW(comp, &n);
+    remote.bstrVal = B(comp);
+    HR(ITaskService_Connect(s, remote, vnull, vnull, vnull), S_OK);
+    SysFreeString(remote.bstrVal);
+    HR(ITaskService_Connect(s, vnull, vnull, vnull, vnull), S_OK);
+    HR(ITaskService_get_Connected(s, &b), S_OK); CHECK(b == VARIANT_TRUE);
+    HR(ITaskService_get_TargetServer(s, &str), S_OK); CHECK(bstr_eq(str, comp));
+    WCHAR user[64]; n = 64; GetUserNameW(user, &n);
+    HR(ITaskService_get_ConnectedUser(s, &str), S_OK); CHECK(bstr_eq(str, user));
+    DWORD v = 0;
+    HR(ITaskService_get_HighestVersion(s, &v), S_OK); CHECK(v >= 0x10002);
+}
+
+static void test_folders(ITaskService *s)
+{
+    ITaskFolder *f = NULL, *sub = NULL;
+    BSTR str;
+    BSTR bs = B(L"\\"), empty = B(L""), dotted = B(L"Titania\\A\\"), nested = B(L"Titania\\A\\B"), titania = B(L"Titania"), missing = B(L"\\Nope\\Deeper"), missing1 = B(L"\\Nope");
+    HR(ITaskService_GetFolder(s, bs, NULL), E_POINTER);
+    HR(ITaskService_GetFolder(s, empty, &f), S_OK); ITaskFolder_Release(f);
+    HR(ITaskService_GetFolder(s, bs, &root), S_OK);
+    HR(ITaskFolder_get_Name(root, NULL), E_POINTER);
+    HR(ITaskFolder_get_Name(root, &str), S_OK); CHECK(bstr_eq(str, L"\\"));
+    HR(ITaskFolder_get_Path(root, &str), S_OK); CHECK(bstr_eq(str, L"\\"));
+
+    /* CreateFolder */
+    HR(ITaskFolder_CreateFolder(root, NULL, vnull, &sub), E_INVALIDARG);
+    HR(ITaskFolder_CreateFolder(root, bs, vnull, &sub), E_INVALIDARG);
+    HR(ITaskFolder_CreateFolder(root, dotted, vnull, &sub), W32(ERROR_INVALID_NAME));
+    HR(ITaskService_GetFolder(s, missing, &f), W32(ERROR_PATH_NOT_FOUND));
+    HR(ITaskService_GetFolder(s, missing1, &f), W32(ERROR_FILE_NOT_FOUND));
+    HR(ITaskFolder_CreateFolder(root, nested, vnull, &sub), S_OK);   /* the folders on the way too */
+    HR(ITaskFolder_get_Path(sub, &str), S_OK); CHECK(bstr_eq(str, L"\\Titania\\A\\B"));
+    HR(ITaskFolder_get_Name(sub, &str), S_OK); CHECK(bstr_eq(str, L"B"));
+    ITaskFolder_Release(sub);
+    HR(ITaskFolder_CreateFolder(root, titania, vnull, NULL), W32(ERROR_ALREADY_EXISTS));
+    BSTR upper = B(L"\\TITANIA\\a");   /* names are case-insensitive */
+    HR(ITaskFolder_CreateFolder(root, upper, vnull, &sub), W32(ERROR_ALREADY_EXISTS));
+    HR(ITaskService_GetFolder(s, upper, &f), S_OK);
+    HR(ITaskFolder_get_Path(f, &str), S_OK); CHECK(bstr_eq(str, L"\\Titania\\A"));   /* the case it was made with */
+    /* relative names below a folder; the security descriptor given is kept */
+    VARIANT sd; sd.vt = VT_BSTR; sd.bstrVal = B(L"D:(A;;FA;;;BA)");
+    BSTR c = B(L"C");
+    HR(ITaskFolder_CreateFolder(f, c, sd, &sub), S_OK);
+    HR(ITaskFolder_get_Path(sub, &str), S_OK); CHECK(bstr_eq(str, L"\\Titania\\A\\C"));
+    HR(ITaskFolder_GetSecurityDescriptor(sub, 4, &str), S_OK); CHECK(bstr_eq(str, L"D:(A;;FA;;;BA)"));
+    ITaskFolder_Release(sub);
+    SysFreeString(sd.bstrVal);
+
+    /* GetFolders */
+    ITaskFolderCollection *fc;
+    LONG n = 0;
+    HR(ITaskFolder_GetFolders(f, 1, &fc), E_INVALIDARG);
+    HR(ITaskFolder_GetFolders(f, 0, &fc), S_OK);
+    HR(ITaskFolderCollection_get_Count(fc, &n), S_OK); CHECK(n == 2);
+    VARIANT idx; idx.vt = VT_I4; idx.lVal = 2;
+    HR(ITaskFolderCollection_get_Item(fc, idx, &sub), S_OK);
+    HR(ITaskFolder_get_Name(sub, &str), S_OK); CHECK(bstr_eq(str, L"C"));
+    ITaskFolder_Release(sub);
+    idx.lVal = 0; HR(ITaskFolderCollection_get_Item(fc, idx, &sub), E_INVALIDARG);
+    idx.lVal = 3; HR(ITaskFolderCollection_get_Item(fc, idx, &sub), E_INVALIDARG);
+    idx.vt = VT_BSTR; idx.bstrVal = B(L"b");
+    HR(ITaskFolderCollection_get_Item(fc, idx, &sub), S_OK); ITaskFolder_Release(sub);
+    SysFreeString(idx.bstrVal);
+    IUnknown *u; IEnumVARIANT *ev; VARIANT items[3]; ULONG got = 0;
+    HR(ITaskFolderCollection_get__NewEnum(fc, &u), S_OK);
+    HR(IUnknown_QueryInterface(u, &IID_IEnumVARIANT, (void **)&ev), S_OK);
+    HR(IEnumVARIANT_Next(ev, 3, items, &got), S_FALSE); CHECK(got == 2 && items[0].vt == VT_DISPATCH);
+    for (ULONG i = 0; i < got; i++) VariantClear(&items[i]);
+    HR(IEnumVARIANT_Reset(ev), S_OK);
+    HR(IEnumVARIANT_Skip(ev, 3), S_FALSE);
+    IEnumVARIANT_Release(ev); IUnknown_Release(u);
+    ITaskFolderCollection_Release(fc);
+
+    /* DeleteFolder */
+    HR(ITaskFolder_DeleteFolder(root, titania, 0), W32(ERROR_DIR_NOT_EMPTY));
+    HR(ITaskFolder_DeleteFolder(root, bs, 0), E_ACCESSDENIED);
+    HR(ITaskFolder_DeleteFolder(root, missing1, 0), W32(ERROR_FILE_NOT_FOUND));
+    HR(ITaskFolder_DeleteFolder(f, c, 0), S_OK);
+    HR(ITaskFolder_DeleteFolder(root, nested, 0), S_OK);
+    HR(ITaskFolder_GetFolders(f, 0, &fc), S_OK);
+    HR(ITaskFolderCollection_get_Count(fc, &n), S_OK); CHECK(n == 0);
+    ITaskFolderCollection_Release(fc);
+    ITaskFolder_Release(f);
+    SysFreeString(bs); SysFreeString(empty); SysFreeString(dotted); SysFreeString(nested); SysFreeString(titania);
+    SysFreeString(missing); SysFreeString(missing1); SysFreeString(upper); SysFreeString(c);
+}
+
+static void test_bad_xml(ITaskService *s)
+{
+    static const WCHAR *const bad[][2] = {
+        { L"", (const WCHAR *)SCHED_E_MALFORMEDXML },
+        { L"<Task xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><Actions><Exec><Command>a</Command></Exec></Actions>", (const WCHAR *)SCHED_E_MALFORMEDXML },
+        { L"<Task><Actions><Exec><Command>a</Command></Exec></Actions></Task>", (const WCHAR *)SCHED_E_NAMESPACE },
+        { L"<TASK><Actions><Exec><Command>a</Command></Exec></Actions></TASK>", (const WCHAR *)SCHED_E_UNEXPECTEDNODE },
+        { L"<Task xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><Actions/></Task>", (const WCHAR *)SCHED_E_MISSINGNODE },
+        { L"<Task xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><Settings/></Task>", (const WCHAR *)SCHED_E_MISSINGNODE },
+        { L"<Task xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><Settings><Enabled>FALSE</Enabled></Settings>"
+          L"<Actions><Exec><Command>a</Command></Exec></Actions></Task>", (const WCHAR *)SCHED_E_INVALIDVALUE },
+        { L"<Task xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><Settings><Priority>11</Priority></Settings>"
+          L"<Actions><Exec><Command>a</Command></Exec></Actions></Task>", (const WCHAR *)SCHED_E_INVALIDVALUE },
+        { L"<Task xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><Bogus/><Actions><Exec><Command>a</Command></Exec></Actions></Task>",
+          (const WCHAR *)SCHED_E_UNEXPECTEDNODE },
+        { L"<Task xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><Triggers><TimeTrigger><StartBoundary>tomorrow</StartBoundary>"
+          L"</TimeTrigger></Triggers><Actions><Exec><Command>a</Command></Exec></Actions></Task>", (const WCHAR *)SCHED_E_INVALIDVALUE },
+    };
+    ITaskDefinition *d;
+    HR(ITaskService_NewTask(s, 1, &d), E_INVALIDARG);
+    HR(ITaskService_NewTask(s, 0, &d), S_OK);
+    HR(ITaskDefinition_put_XmlText(d, NULL), E_INVALIDARG);
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        BSTR x = B(bad[i][0]);
+        HRESULT want = (HRESULT)(ULONG_PTR)bad[i][1];
+        HRESULT hr = ITaskDefinition_put_XmlText(d, x);
+        if (hr != want) { printf("FAIL bad xml %u: put_XmlText %#lx (want %#lx)\n", (unsigned)i, (unsigned long)hr, (unsigned long)want); fails++; }
+        reg(L"\\Titania\\Bad", bad[i][0], TASK_CREATE, want);
+        SysFreeString(x);
+    }
+    /* RegisterTask: no XML; nothing was stored by the failures (the folder is there: a missing task) */
+    BSTR p = B(L"\\Titania\\Bad");
+    IRegisteredTask *t;
+    HR(ITaskFolder_RegisterTask(root, p, NULL, TASK_CREATE, vnull, vnull, TASK_LOGON_NONE, vnull, &t), W32(RPC_X_NULL_REF_POINTER));
+    HR(ITaskFolder_GetTask(root, p, &t), W32(ERROR_FILE_NOT_FOUND));
+    BSTR p2 = B(L"\\NoFolder\\Bad");
+    HR(ITaskFolder_GetTask(root, p2, &t), W32(ERROR_PATH_NOT_FOUND));
+    SysFreeString(p2);
+    SysFreeString(p);
+    ITaskDefinition_Release(d);
+}
+
+static void test_register_xml(void)
+{
+    WCHAR m[MAX_PATH]; marker(L"never.txt", m);
+    const WCHAR *xml = task_xml(L"", L"", m, 0, L"");
+    IRegisteredTask *t, *t2;
+    BSTR str;
+
+    reg(L"\\Titania\\Xml", xml, TASK_UPDATE, W32(ERROR_FILE_NOT_FOUND));
+    t = reg(L"\\Titania\\Xml", xml, TASK_VALIDATE_ONLY, S_OK);
+    CHECK(t == NULL);
+    t = reg(L"\\Titania\\Xml", xml, TASK_CREATE, S_OK);
+    CHECK(t != NULL);
+    reg(L"\\Titania\\Xml", xml, TASK_CREATE, W32(ERROR_ALREADY_EXISTS));
+    reg(L"\\Titania\\Xml", xml, 0, W32(ERROR_ALREADY_EXISTS));
+    reg(L"\\titania\\XML", xml, TASK_CREATE, W32(ERROR_ALREADY_EXISTS));   /* case-insensitive */
+    reg(L"\\Titania", xml, TASK_CREATE_OR_UPDATE, W32(ERROR_ACCESS_DENIED));   /* a folder */
+    reg(L"\\Titania\\Xml\\", xml, TASK_CREATE, W32(ERROR_INVALID_NAME));
+    t2 = reg(L"\\Titania\\Xml", xml, TASK_CREATE_OR_UPDATE, S_OK);
+    if (t2) IRegisteredTask_Release(t2);
+
+    HR(IRegisteredTask_get_Name(t, NULL), E_POINTER);
+    HR(IRegisteredTask_get_Name(t, &str), S_OK); CHECK(bstr_eq(str, L"Xml"));
+    HR(IRegisteredTask_get_Path(t, &str), S_OK); CHECK(bstr_eq(str, L"\\Titania\\Xml"));
+    TASK_STATE st; VARIANT_BOOL en; DATE date = 1; LONG res = 0;
+    HR(IRegisteredTask_get_State(t, NULL), E_POINTER);
+    HR(IRegisteredTask_get_State(t, &st), S_OK); CHECK(st == TASK_STATE_READY);
+    HR(IRegisteredTask_get_Enabled(t, &en), S_OK); CHECK(en == VARIANT_TRUE);
+    HR(IRegisteredTask_get_LastRunTime(t, &date), SCHED_S_TASK_HAS_NOT_RUN); CHECK(date == 0);
+    HR(IRegisteredTask_get_LastTaskResult(t, &res), S_OK); CHECK(res == SCHED_S_TASK_HAS_NOT_RUN);
+    HR(IRegisteredTask_get_NextRunTime(t, &date), SCHED_S_TASK_NO_MORE_RUNS);
+
+    /* the file in system32\Tasks: UTF-16 with a BOM, as on Windows */
+    WCHAR file[MAX_PATH];
+    GetSystemDirectoryW(file, MAX_PATH);
+    wcscat(file, L"\\Tasks\\Titania\\Xml");
+    HANDLE h = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (GetLastError() == ERROR_FILE_NOT_FOUND || h == INVALID_HANDLE_VALUE) {   /* 32-bit: system32 is SysWOW64; the service's 64-bit path */
+        GetWindowsDirectoryW(file, MAX_PATH);
+        wcscat(file, L"\\Sysnative\\Tasks\\Titania\\Xml");
+        h = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    }
+    CHECK(h != INVALID_HANDLE_VALUE);
+    if (h != INVALID_HANDLE_VALUE) {
+        static BYTE buf[16384]; DWORD n = 0;
+        ReadFile(h, buf, sizeof buf - 2, &n, NULL);
+        CloseHandle(h);
+        buf[n] = buf[n + 1] = 0;
+        CHECK(n > 2 && buf[0] == 0xFF && buf[1] == 0xFE);
+        CHECK(wcsstr((WCHAR *)(buf + 2), L"<URI>\\Titania\\Xml</URI>") != NULL);
+        CHECK(wcsstr((WCHAR *)(buf + 2), L"Titania &amp; test") != NULL);
+    }
+
+    /* the XML round trip: what the service stored goes into a new definition and comes back the same */
+    BSTR x1, x2;
+    HR(IRegisteredTask_get_Xml(t, NULL), E_POINTER);
+    HR(IRegisteredTask_get_Xml(t, &x1), S_OK);
+    CHECK(x1 && wcsstr(x1, L"<![CDATA[") == NULL && wcsstr(x1, L"keep &lt;me&gt;") != NULL);   /* CDATA content kept as text */
+    ITaskDefinition *d;
+    HR(IRegisteredTask_get_Definition(t, &d), S_OK);
+    HR(ITaskDefinition_get_XmlText(d, &x2), S_OK);
+    CHECK(x1 && x2 && !wcscmp(x1, x2));
+    SysFreeString(x2);
+    IRegistrationInfo *ri;
+    HR(ITaskDefinition_get_RegistrationInfo(d, &ri), S_OK);
+    HR(IRegistrationInfo_get_Description(ri, &str), S_OK); CHECK(bstr_eq(str, L"Titania & test"));
+    HR(IRegistrationInfo_get_Author(ri, &str), S_OK); CHECK(bstr_eq(str, L"tester"));
+    HR(IRegistrationInfo_get_Version(ri, &str), S_OK); CHECK(str == NULL);
+    IRegistrationInfo_Release(ri);
+    HR(ITaskDefinition_get_Data(d, &str), S_OK); CHECK(bstr_eq(str, L"keep <me>"));
+    t2 = NULL;
+    BSTR p2 = B(L"\\Titania\\Copy");
+    HR(ITaskFolder_RegisterTaskDefinition(root, p2, d, TASK_CREATE, vnull, vnull, TASK_LOGON_NONE, vnull, &t2), S_OK);
+    HR(IRegisteredTask_get_Xml(t2, &x2), S_OK);
+    /* the same but for the URI */
+    CHECK(x2 && wcsstr(x2, L"<URI>\\Titania\\Copy</URI>") && wcslen(x1) + 1 == wcslen(x2));
+    SysFreeString(x2); SysFreeString(p2);
+    IRegisteredTask_Release(t2);
+    ITaskDefinition_Release(d);
+    SysFreeString(x1);
+
+    /* put_Enabled is stored */
+    HR(IRegisteredTask_put_Enabled(t, VARIANT_FALSE), S_OK);
+    HR(ITaskFolder_GetTask(root, (str = B(L"Titania\\Xml")), &t2), S_OK); SysFreeString(str);
+    HR(IRegisteredTask_get_Enabled(t2, &en), S_OK); CHECK(en == VARIANT_FALSE);
+    HR(IRegisteredTask_get_State(t2, &st), S_OK); CHECK(st == TASK_STATE_DISABLED);
+    HR(IRegisteredTask_Run(t2, vnull, NULL), SCHED_E_TASK_DISABLED_);
+    IRegisteredTask_Release(t2);
+    IRegisteredTask_Release(t);
+}
+
+static void test_definition(ITaskService *s)
+{
+    ITaskDefinition *d;
+    ITriggerCollection *tc; ITrigger *tr; IDailyTrigger *dt; IWeeklyTrigger *wt;
+    IActionCollection *ac; IAction *a; IExecAction *ea;
+    ITaskSettings *set; IPrincipal *pr;
+    BSTR str; LONG n; short sh; VARIANT_BOOL vb; int iv;
+    TASK_TRIGGER_TYPE2 type;
+
+    HR(ITaskService_NewTask(s, 0, &d), S_OK);
+    /* settings: the schema's defaults */
+    HR(ITaskDefinition_get_Settings(d, &set), S_OK);
+    HR(ITaskSettings_get_AllowDemandStart(set, &vb), S_OK); CHECK(vb == VARIANT_TRUE);
+    HR(ITaskSettings_get_ExecutionTimeLimit(set, &str), S_OK); CHECK(bstr_eq(str, L"PT72H"));
+    TASK_INSTANCES_POLICY mi;
+    HR(ITaskSettings_get_MultipleInstances(set, &mi), S_OK); CHECK(mi == TASK_INSTANCES_IGNORE_NEW);
+    HR(ITaskSettings_get_Priority(set, &iv), S_OK); CHECK(iv == 7);
+    HR(ITaskSettings_put_Priority(set, 11), E_INVALIDARG);
+    TASK_COMPATIBILITY comp;
+    HR(ITaskSettings_get_Compatibility(set, &comp), S_OK); CHECK(comp == TASK_COMPATIBILITY_V2);
+    HR(ITaskSettings_put_MultipleInstances(set, TASK_INSTANCES_PARALLEL), S_OK);
+    HR(ITaskSettings_put_MultipleInstances(set, (TASK_INSTANCES_POLICY)9), E_INVALIDARG);
+    HR(ITaskSettings_put_Hidden(set, VARIANT_TRUE), S_OK);
+    ITaskSettings_Release(set);
+    /* principal */
+    HR(ITaskDefinition_get_Principal(d, &pr), S_OK);
+    HR(IPrincipal_put_RunLevel(pr, TASK_RUNLEVEL_HIGHEST), S_OK);
+    TASK_RUNLEVEL_TYPE rl;
+    HR(IPrincipal_get_RunLevel(pr, &rl), S_OK); CHECK(rl == TASK_RUNLEVEL_HIGHEST);
+    HR(IPrincipal_put_LogonType(pr, TASK_LOGON_S4U), S_OK);
+    TASK_LOGON_TYPE lt;
+    HR(IPrincipal_get_LogonType(pr, &lt), S_OK); CHECK(lt == TASK_LOGON_S4U);
+    IPrincipal_Release(pr);
+    /* triggers */
+    HR(ITaskDefinition_get_Triggers(d, &tc), S_OK);
+    HR(ITriggerCollection_Create(tc, (TASK_TRIGGER_TYPE2)99, &tr), E_INVALIDARG);
+    HR(ITriggerCollection_Create(tc, TASK_TRIGGER_DAILY, &tr), S_OK);
+    HR(ITrigger_get_Type(tr, &type), S_OK); CHECK(type == TASK_TRIGGER_DAILY);
+    HR(ITrigger_QueryInterface(tr, &IID_IDailyTrigger, (void **)&dt), S_OK);
+    HR(IDailyTrigger_get_DaysInterval(dt, &sh), S_OK); CHECK(sh == 1);
+    HR(IDailyTrigger_put_DaysInterval(dt, 0), E_INVALIDARG);
+    HR(IDailyTrigger_put_DaysInterval(dt, 3), S_OK);
+    HR(IDailyTrigger_put_StartBoundary(dt, (str = B(L"2030-01-02T03:04:05"))), S_OK); SysFreeString(str);
+    HR(ITrigger_QueryInterface(tr, &IID_IWeeklyTrigger, (void **)&wt), E_NOINTERFACE);
+    IDailyTrigger_Release(dt); ITrigger_Release(tr);
+    HR(ITriggerCollection_Create(tc, TASK_TRIGGER_WEEKLY, &tr), S_OK);
+    HR(ITrigger_QueryInterface(tr, &IID_IWeeklyTrigger, (void **)&wt), S_OK);
+    HR(IWeeklyTrigger_put_DaysOfWeek(wt, 2 | 32), S_OK);   /* Monday, Friday */
+    HR(IWeeklyTrigger_get_DaysOfWeek(wt, &sh), S_OK); CHECK(sh == (2 | 32));
+    HR(IWeeklyTrigger_put_StartBoundary(wt, (str = B(L"2030-01-01T10:00:00"))), S_OK); SysFreeString(str);
+    IWeeklyTrigger_Release(wt); ITrigger_Release(tr);
+    HR(ITriggerCollection_Create(tc, TASK_TRIGGER_LOGON, &tr), S_OK);
+    HR(ITrigger_put_Id(tr, (str = B(L"logon1"))), S_OK); SysFreeString(str);
+    ITrigger_Release(tr);
+    HR(ITriggerCollection_get_Count(tc, &n), S_OK); CHECK(n == 3);
+    HR(ITriggerCollection_get_Item(tc, 0, &tr), E_INVALIDARG);
+    HR(ITriggerCollection_get_Item(tc, 4, &tr), E_INVALIDARG);
+    VARIANT idx; idx.vt = VT_BSTR; idx.bstrVal = B(L"logon1");
+    HR(ITriggerCollection_Remove(tc, idx), S_OK);
+    HR(ITriggerCollection_Remove(tc, idx), E_INVALIDARG);
+    SysFreeString(idx.bstrVal);
+    HR(ITriggerCollection_get_Count(tc, &n), S_OK); CHECK(n == 2);
+    ITriggerCollection_Release(tc);
+    /* actions */
+    HR(ITaskDefinition_get_Actions(d, &ac), S_OK);
+    HR(IActionCollection_Create(ac, (TASK_ACTION_TYPE)3, &a), E_INVALIDARG);
+    HR(IActionCollection_Create(ac, TASK_ACTION_EXEC, &a), S_OK);
+    HR(IAction_QueryInterface(a, &IID_IExecAction, (void **)&ea), S_OK);
+    HR(IExecAction_put_Path(ea, (str = B(L"C:\\x.exe"))), S_OK); SysFreeString(str);
+    HR(IExecAction_get_Path(ea, &str), S_OK); CHECK(bstr_eq(str, L"C:\\x.exe"));
+    HR(IExecAction_get_Arguments(ea, &str), S_OK); CHECK(str == NULL);
+    IExecAction_Release(ea); IAction_Release(a);
+    HR(IActionCollection_get_Count(ac, &n), S_OK); CHECK(n == 1);
+    HR(IActionCollection_get_Context(ac, &str), S_OK); CHECK(bstr_eq(str, L"Author"));
+    HR(IActionCollection_get_XmlText(ac, &str), S_OK);
+    CHECK(str && !wcsncmp(str, L"<Actions Context=\"Author\">", 26) && wcsstr(str, L"<Command>C:\\x.exe</Command>"));
+    SysFreeString(str);
+    IActionCollection_Release(ac);
+    /* a part's XML: its element, replaced by put_XmlText (bug: the element was looked for below itself) */
+    IRegistrationInfo *ri;
+    HR(ITaskDefinition_get_RegistrationInfo(d, &ri), S_OK);
+    HR(IRegistrationInfo_put_XmlText(ri, (str = B(L"<RegistrationInfo><Author>me</Author></RegistrationInfo>"))), S_OK); SysFreeString(str);
+    HR(IRegistrationInfo_get_Author(ri, &str), S_OK); CHECK(bstr_eq(str, L"me"));
+    HR(IRegistrationInfo_get_XmlText(ri, &str), S_OK); CHECK(str && !wcsncmp(str, L"<RegistrationInfo>", 18) && !wcsstr(str + 1, L"<RegistrationInfo"));
+    SysFreeString(str);
+    HR(IRegistrationInfo_put_XmlText(ri, (str = B(L"<Settings/>"))), SCHED_E_UNEXPECTEDNODE); SysFreeString(str);
+    HR(IRegistrationInfo_put_XmlText(ri, (str = B(L"<RegistrationInfo>"))), SCHED_E_MALFORMEDXML); SysFreeString(str);
+    IRegistrationInfo_Release(ri);
+    /* registered, then read back through the stored XML */
+    IRegisteredTask *t = NULL;
+    BSTR p = B(L"\\Titania\\Def");
+    HR(ITaskFolder_RegisterTaskDefinition(root, p, NULL, TASK_CREATE, vnull, vnull, TASK_LOGON_NONE, vnull, &t), E_INVALIDARG);
+    HR(ITaskFolder_RegisterTaskDefinition(root, p, d, TASK_CREATE | TASK_DISABLE, vnull, vnull, TASK_LOGON_NONE, vnull, &t), S_OK);
+    ITaskDefinition_Release(d);
+    HR(IRegisteredTask_get_Definition(t, &d), S_OK);
+    HR(ITaskDefinition_get_Triggers(d, &tc), S_OK);
+    HR(ITriggerCollection_get_Item(tc, 1, &tr), S_OK);
+    HR(ITrigger_QueryInterface(tr, &IID_IDailyTrigger, (void **)&dt), S_OK);
+    HR(IDailyTrigger_get_DaysInterval(dt, &sh), S_OK); CHECK(sh == 3);
+    HR(IDailyTrigger_get_StartBoundary(dt, &str), S_OK); CHECK(bstr_eq(str, L"2030-01-02T03:04:05"));
+    IDailyTrigger_Release(dt); ITrigger_Release(tr);
+    ITriggerCollection_Release(tc);
+    HR(ITaskDefinition_get_Settings(d, &set), S_OK);
+    HR(ITaskSettings_get_Enabled(set, &vb), S_OK); CHECK(vb == VARIANT_FALSE);   /* TASK_DISABLE */
+    HR(ITaskSettings_get_MultipleInstances(set, &mi), S_OK); CHECK(mi == TASK_INSTANCES_PARALLEL);
+    ITaskSettings_Release(set);
+    HR(ITaskDefinition_get_Principal(d, &pr), S_OK);
+    HR(IPrincipal_get_RunLevel(pr, &rl), S_OK); CHECK(rl == TASK_RUNLEVEL_HIGHEST);
+    IPrincipal_Release(pr);
+    ITaskDefinition_Release(d);
+    /* run times: the daily trigger (every 3 days from 2030-01-02 03:04:05) and Monday/Friday 10:00 */
+    SYSTEMTIME from = { 2030, 1, 0, 1, 0, 0, 0, 0 }, to = { 2030, 1, 0, 8, 0, 0, 0, 0 }, *times = NULL;
+    DWORD count = 0;
+    HR(IRegisteredTask_GetRunTimes(t, &from, &to, &count, &times), S_OK);
+    CHECK(count == 4);   /* Jan 2 03:04, Jan 4 10:00 (Fri), Jan 5 03:04, Jan 7 10:00 (Mon); Jan 8 03:04 is after `to` */
+    if (count == 4) CHECK(times[0].wDay == 2 && times[0].wHour == 3 && times[1].wDay == 4 && times[1].wHour == 10 && times[2].wDay == 5 && times[3].wDay == 7);
+    CoTaskMemFree(times);
+    /* hidden: GetTasks shows it only with TASK_ENUM_HIDDEN */
+    ITaskFolder *f; IRegisteredTaskCollection *rc;
+    HR(ITaskFolder_GetFolder(root, (str = B(L"Titania")), &f), S_OK); SysFreeString(str);
+    LONG all = 0, shown = 0;
+    HR(ITaskFolder_GetTasks(f, TASK_ENUM_HIDDEN, &rc), S_OK);
+    HR(IRegisteredTaskCollection_get_Count(rc, &all), S_OK);
+    idx.vt = VT_BSTR; idx.bstrVal = B(L"def");
+    IRegisteredTask *t2;
+    HR(IRegisteredTaskCollection_get_Item(rc, idx, &t2), S_OK); IRegisteredTask_Release(t2);
+    SysFreeString(idx.bstrVal);
+    IRegisteredTaskCollection_Release(rc);
+    HR(ITaskFolder_GetTasks(f, 0, &rc), S_OK);
+    HR(IRegisteredTaskCollection_get_Count(rc, &shown), S_OK);
+    CHECK(all == 3 && shown == 2);   /* Xml, Copy, Def (hidden) */
+    IRegisteredTaskCollection_Release(rc);
+    ITaskFolder_Release(f);
+    IRegisteredTask_Release(t);
+    SysFreeString(p);
+}
+
+static void test_run(void)
+{
+    WCHAR m[MAX_PATH]; char got[512];
+    marker(L"run.txt", m);
+    DeleteFileW(m);
+    IRegisteredTask *t = reg(L"\\Titania\\Run", task_xml(L"", L"", m, 42, L"$(Arg0)"), TASK_CREATE, S_OK);
+    if (!t) return;
+    IRunningTask *rt = NULL;
+    VARIANT arg; arg.vt = VT_BSTR; arg.bstrVal = B(L"hello");
+    HR(IRegisteredTask_Run(t, arg, &rt), S_OK);
+    SysFreeString(arg.bstrVal);
+    CHECK(rt != NULL);
+    CHECK(wait_file(m, 10000, got, sizeof got));
+    CHECK(strstr(got, "hello") != NULL);
+    LONG r = wait_result(t, SCHED_S_TASK_RUNNING, 10000);
+    CHECK(r == 42);
+    DATE date = 0;
+    HR(IRegisteredTask_get_LastRunTime(t, &date), S_OK);
+    SYSTEMTIME now; double dnow; GetLocalTime(&now); SystemTimeToVariantTime(&now, &dnow);
+    CHECK(date > 0 && dnow - date < 60.0 / 86400 && dnow - date > -2.0 / 86400);
+    if (rt) {
+        TASK_STATE st;
+        HR(IRunningTask_get_State(rt, &st), S_OK); CHECK(st == TASK_STATE_READY);   /* it is over */
+        HR(IRunningTask_Stop(rt), SCHED_E_TASK_NOT_RUNNING);
+        IRunningTask_Release(rt);
+    }
+    IRegisteredTask_Release(t);
+
+    /* a long run: GetInstances, IgnoreNew, the time limit ends it */
+    marker(L"long.txt", m);
+    DeleteFileW(m);
+    t = reg(L"\\Titania\\Long", task_xml(L"", L"", m, 7, L"sleep"), TASK_CREATE, S_OK);
+    if (!t) return;
+    HR(IRegisteredTask_Run(t, vnull, &rt), S_OK);
+    CHECK(wait_file(m, 10000, got, sizeof got));
+    IRunningTaskCollection *rc;
+    LONG n = 0;
+    HR(IRegisteredTask_GetInstances(t, 0, &rc), S_OK);
+    HR(IRunningTaskCollection_get_Count(rc, &n), S_OK); CHECK(n == 1);
+    IRunningTaskCollection_Release(rc);
+    TASK_STATE st;
+    HR(IRegisteredTask_get_State(t, &st), S_OK); CHECK(st == TASK_STATE_RUNNING);
+    HR(IRegisteredTask_Run(t, vnull, NULL), SCHED_E_ALREADY_RUNNING_);   /* MultipleInstancesPolicy IgnoreNew */
+    if (rt) {
+        DWORD pid = 0;
+        HR(IRunningTask_get_EnginePID(rt, &pid), S_OK); CHECK(pid != 0 && pid != GetCurrentProcessId());
+        HR(IRunningTask_Stop(rt), S_OK);
+        IRunningTask_Release(rt);
+    }
+    r = wait_result(t, SCHED_S_TASK_RUNNING, 10000);
+    CHECK(r == SCHED_S_TASK_TERMINATED);
+    IRegisteredTask_Release(t);
+
+    marker(L"limit.txt", m);
+    DeleteFileW(m);
+    WCHAR *x = task_xml(L"", L"", m, 7, L"sleep");
+    WCHAR *lim = wcsstr(x, L"PT1H");
+    if (lim) memcpy(lim, L"PT2S", 4 * sizeof(WCHAR));
+    t = reg(L"\\Titania\\Limit", x, TASK_CREATE, S_OK);
+    if (!t) return;
+    HR(IRegisteredTask_Run(t, vnull, NULL), S_OK);
+    r = wait_result(t, SCHED_S_TASK_RUNNING, 15000);
+    CHECK(r == SCHED_S_TASK_TERMINATED);
+    IRegisteredTask_Release(t);
+
+    /* AllowStartOnDemand false; a command that does not exist records its error */
+    t = reg(L"\\Titania\\NoDemand", task_xml(L"", L"<AllowStartOnDemand>false</AllowStartOnDemand>", m, 0, L""), TASK_CREATE, S_OK);
+    if (t) { HR(IRegisteredTask_Run(t, vnull, NULL), SCHED_E_START_ON_DEMAND_); IRegisteredTask_Release(t); }
+    WCHAR bad[8192]; wcscpy(bad, task_xml(L"", L"", m, 0, L""));
+    WCHAR *cmd = wcsstr(bad, L"<Command>");
+    if (cmd) { WCHAR *e = wcsstr(cmd, L"</Command>"); WCHAR rest[8192]; wcscpy(rest, e); wcscpy(cmd + 9, L"C:\\no\\such.exe"); wcscat(bad, rest); }
+    t = reg(L"\\Titania\\Missing", bad, TASK_CREATE, S_OK);
+    if (t) {
+        HR(IRegisteredTask_Run(t, vnull, NULL), S_OK);
+        r = wait_result(t, SCHED_S_TASK_RUNNING, 10000);
+        CHECK(r == (LONG)W32(ERROR_FILE_NOT_FOUND) || r == (LONG)W32(ERROR_PATH_NOT_FOUND));
+        IRegisteredTask_Release(t);
+    }
+}
+
+static void test_triggers(void)
+{
+    WCHAR m[MAX_PATH], trig[512]; char got[512];
+    /* a time trigger a few seconds from now (local time, as StartBoundary without a zone is) */
+    SYSTEMTIME at; FILETIME ft; ULARGE_INTEGER u;
+    GetLocalTime(&at); SystemTimeToFileTime(&at, &ft);
+    u.LowPart = ft.dwLowDateTime; u.HighPart = ft.dwHighDateTime; u.QuadPart += 3 * 10000000ull;
+    ft.dwLowDateTime = u.LowPart; ft.dwHighDateTime = u.HighPart; FileTimeToSystemTime(&ft, &at);
+    swprintf(trig, 512, L"<TimeTrigger><StartBoundary>%04d-%02d-%02dT%02d:%02d:%02d</StartBoundary><Enabled>true</Enabled></TimeTrigger>",
+             at.wYear, at.wMonth, at.wDay, at.wHour, at.wMinute, at.wSecond);
+    marker(L"time.txt", m);
+    DeleteFileW(m);
+    IRegisteredTask *t = reg(L"\\Titania\\Time", task_xml(trig, L"", m, 3, L"fromtime"), TASK_CREATE, S_OK);
+    if (t) {
+        DATE next = 0;
+        HR(IRegisteredTask_get_NextRunTime(t, &next), S_OK); CHECK(next > 0);
+        DWORD t0 = GetTickCount();
+        CHECK(wait_file(m, 15000, got, sizeof got));
+        CHECK(GetTickCount() - t0 >= 1000);   /* not at registration */
+        CHECK(strstr(got, "fromtime") != NULL);
+        CHECK(wait_result(t, SCHED_S_TASK_RUNNING, 10000) == 3);
+        HR(IRegisteredTask_get_NextRunTime(t, &next), SCHED_S_TASK_NO_MORE_RUNS);
+        IRegisteredTask_Release(t);
+    }
+    /* a registration trigger fires when the task is registered; TASK_IGNORE_REGISTRATION_TRIGGERS keeps it from firing */
+    marker(L"regt.txt", m);
+    DeleteFileW(m);
+    t = reg(L"\\Titania\\Quiet", task_xml(L"<RegistrationTrigger/>", L"", m, 0, L"quiet"), TASK_CREATE | TASK_IGNORE_REGISTRATION_TRIGGERS, S_OK);
+    if (t) IRegisteredTask_Release(t);
+    t = reg(L"\\Titania\\Registration", task_xml(L"<RegistrationTrigger><Delay>PT1S</Delay></RegistrationTrigger>", L"", m, 5, L"registered"), TASK_CREATE, S_OK);
+    if (t) {
+        CHECK(wait_file(m, 15000, got, sizeof got));
+        CHECK(strstr(got, "registered") != NULL);
+        CHECK(wait_result(t, SCHED_S_TASK_HAS_NOT_RUN, 10000) != SCHED_S_TASK_HAS_NOT_RUN);
+        IRegisteredTask_Release(t);
+    }
+}
+
+static DWORD run_wait(const WCHAR *cmdline)
+{
+    STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
+    WCHAR cl[1024]; wcscpy(cl, cmdline);
+    if (!CreateProcessW(NULL, cl, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return 0xFFFF;
+    WaitForSingleObject(pi.hProcess, 30000);
+    DWORD code = 0xFFFE; GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    return code;
+}
+
+static void test_schtasks(void)
+{
+    WCHAR cl[1024], m[MAX_PATH]; char got[512];
+    marker(L"sch.txt", m);
+    DeleteFileW(m);
+    swprintf(cl, 1024, L"schtasks.exe /Create /TN Titania\\Sch /TR \"\\\"%ls\\\" child \\\"%ls\\\" 9 viaschtasks\" /SC ONCE /ST 23:59 /RL HIGHEST /F", self, m);
+    CHECK(run_wait(cl) == 0);
+    CHECK(run_wait(L"schtasks /Query /TN \\Titania\\Sch") == 0);
+    CHECK(run_wait(L"schtasks /Query /TN \\Titania\\Nope") == 1);
+    CHECK(run_wait(L"schtasks /Create /TN Titania\\Sch2 /TR x.exe /SC SOMETIMES") == 1);
+    CHECK(run_wait(L"schtasks /Run /TN Titania\\Sch") == 0);
+    CHECK(wait_file(m, 10000, got, sizeof got) && strstr(got, "viaschtasks"));
+    CHECK(run_wait(L"schtasks /Change /TN Titania\\Sch /DISABLE") == 0);
+    CHECK(run_wait(L"schtasks /Run /TN Titania\\Sch") == 1);
+    /* /Create /XML: an exported task comes back */
+    WCHAR xf[MAX_PATH]; marker(L"task.xml", xf);
+    HANDLE h = CreateFileW(xf, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    const WCHAR *x = task_xml(L"", L"", m, 0, L"");
+    DWORD n; WORD bom = 0xFEFF;
+    WriteFile(h, &bom, 2, &n, NULL); WriteFile(h, x, (DWORD)(wcslen(x) * 2), &n, NULL); CloseHandle(h);
+    swprintf(cl, 1024, L"schtasks /Create /TN \\Titania\\FromXml /XML \"%ls\"", xf);
+    CHECK(run_wait(cl) == 0);
+    { char o[512]; CHECK(run_io(cl, NULL, o, sizeof o) == 1); }   /* exists, no /F, no answer to the question */
+    IRegisteredTask *t;
+    BSTR p = B(L"\\Titania\\FromXml");
+    HR(ITaskFolder_GetTask(root, p, &t), S_OK);
+    if (t == NULL) t = NULL; else IRegisteredTask_Release(t);
+    SysFreeString(p);
+    CHECK(run_wait(L"schtasks /Delete /TN \\Titania\\FromXml /F") == 0);
+    CHECK(run_wait(L"schtasks /Delete /TN Titania\\Sch /F") == 0);
+    CHECK(run_wait(L"schtasks /Delete /TN Titania\\Sch /F") == 1);
+}
+
+static void test_delete(void)
+{
+    static const WCHAR *const names[] = { L"Xml", L"Copy", L"Def", L"Run", L"Long", L"Limit", L"NoDemand", L"Missing", L"Time", L"Quiet", L"Registration" };
+    ITaskFolder *f;
+    BSTR str;
+    HR(ITaskFolder_GetFolder(root, (str = B(L"\\Titania")), &f), S_OK); SysFreeString(str);
+    HR(ITaskFolder_DeleteTask(f, NULL, 0), E_INVALIDARG);
+    HR(ITaskFolder_DeleteTask(f, (str = B(L"NoSuchTask")), 0), W32(ERROR_FILE_NOT_FOUND)); SysFreeString(str);
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        BSTR n = B(names[i]);
+        HRESULT hr = ITaskFolder_DeleteTask(f, n, 0);
+        if (hr) { printf("FAIL DeleteTask %ls: %#lx\n", names[i], (unsigned long)hr); fails++; }
+        IRegisteredTask *t = (IRegisteredTask *)0xdead;
+        HR(ITaskFolder_GetTask(f, n, &t), W32(ERROR_FILE_NOT_FOUND));
+        CHECK(t == NULL);
+        SysFreeString(n);
+    }
+    IRegisteredTaskCollection *rc; LONG c = -1;
+    HR(ITaskFolder_GetTasks(f, TASK_ENUM_HIDDEN, &rc), S_OK);
+    HR(IRegisteredTaskCollection_get_Count(rc, &c), S_OK); CHECK(c == 0);
+    IRegisteredTaskCollection_Release(rc);
+    ITaskFolder_Release(f);
+    HR(ITaskFolder_DeleteFolder(root, (str = B(L"Titania\\A")), 0), S_OK); SysFreeString(str);
+    HR(ITaskFolder_DeleteFolder(root, (str = B(L"Titania")), 0), S_OK); SysFreeString(str);
+}
+
+/* ---- review 155 fixes ---- */
+
+/* a task running "self <args>" with the principal given (XML inside <Principals>) and the triggers */
+static WCHAR *ptask(const WCHAR *principal, const WCHAR *triggers, const WCHAR *args)
+{
+    static WCHAR x[8192];
+    swprintf(x, 8192,
+        L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">"
+        L"<Triggers>%ls</Triggers><Principals>%ls</Principals><Settings><ExecutionTimeLimit>PT1H</ExecutionTimeLimit></Settings>"
+        L"<Actions><Exec><Command>%ls</Command><Arguments>%ls</Arguments></Exec></Actions></Task>", triggers, principal, self, args);
+    return x;
+}
+/* a command line with stdin `input` (NULL: at its end at once); its exit code, stdout+stderr in out */
+static DWORD run_io(const WCHAR *cmdline, const char *input, char *out, int size)
+{
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE ir, iw, orr, ow;
+    CreatePipe(&ir, &iw, &sa, 0); CreatePipe(&orr, &ow, &sa, 0);
+    SetHandleInformation(iw, HANDLE_FLAG_INHERIT, 0); SetHandleInformation(orr, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
+    si.dwFlags = STARTF_USESTDHANDLES; si.hStdInput = ir; si.hStdOutput = ow; si.hStdError = ow;
+    WCHAR cl[1024]; wcscpy(cl, cmdline);
+    DWORD code = 0xFFFF, n;
+    if (CreateProcessW(NULL, cl, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+        CloseHandle(ir); CloseHandle(ow);
+        if (input) WriteFile(iw, input, (DWORD)strlen(input), &n, NULL);
+        CloseHandle(iw);
+        int got = 0;
+        while (got < size - 1 && ReadFile(orr, out + got, (DWORD)(size - 1 - got), &n, NULL) && n) got += (int)n;
+        out[got] = 0;
+        WaitForSingleObject(pi.hProcess, 30000);
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    } else { CloseHandle(ir); CloseHandle(iw); CloseHandle(ow); out[0] = 0; }
+    CloseHandle(orr);
+    return code;
+}
+static int task_exists(const WCHAR *path)
+{
+    IRegisteredTask *t = NULL; BSTR p = B(path);
+    HRESULT hr = ITaskFolder_GetTask(root, p, &t);
+    SysFreeString(p);
+    if (t) IRegisteredTask_Release(t);
+    return hr == S_OK;
+}
+static void del(const WCHAR *path) { BSTR p = B(path); ITaskFolder_DeleteTask(root, p, 0); SysFreeString(p); }
+
+/* Low: StartService("Schedule") starts the scheduler (it only marked it as started); M2: the scheduler does not take
+ * the environment of the process that started it (a task's program saw the variables of whatever game started it) */
+static void test_start_service(void)
+{
+    SetEnvironmentVariableW(L"TT_SCHED_LEAK", L"leaked");
+    SC_HANDLE m = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    SC_HANDLE h = m ? OpenServiceW(m, L"Schedule", SERVICE_START | SERVICE_QUERY_STATUS) : NULL;
+    CHECK(h != NULL);
+    if (!h) return;
+    SetLastError(0xdeadbeef);
+    BOOL ok = StartServiceW(h, 0, NULL);
+    if (!ok) printf("FAIL StartService(Schedule): %lu\n", GetLastError()), fails++;
+    SERVICE_STATUS_PROCESS st = {}; DWORD n;
+    CHECK(QueryServiceStatusEx(h, SC_STATUS_PROCESS_INFO, (BYTE *)&st, sizeof st, &n) && st.dwCurrentState == SERVICE_RUNNING && st.dwProcessId >= 1000);
+    SetLastError(0xdeadbeef);
+    CHECK(!StartServiceW(h, 0, NULL) && GetLastError() == ERROR_SERVICE_ALREADY_RUNNING);
+    CloseServiceHandle(h); CloseServiceHandle(m);
+    WCHAR mk[MAX_PATH]; char got[512];
+    marker(L"env.txt", mk); DeleteFileW(mk);
+    IRegisteredTask *t = reg(L"\\Titania\\Env", task_xml(L"", L"", mk, 0, L"env"), TASK_CREATE, S_OK);
+    IRunningTask *rt = NULL;
+    if (t) { HR(IRegisteredTask_Run(t, vnull, &rt), S_OK); if (rt) IRunningTask_Release(rt); IRegisteredTask_Release(t); }
+    CHECK(wait_file(mk, 10000, got, sizeof got) && strstr(got, "env TT_SCHED_LEAK=-"));
+    if (!strstr(got, "TT_SCHED_LEAK=-")) printf("      env task wrote: %s", got);
+    SetEnvironmentVariableW(L"TT_SCHED_LEAK", NULL);
+    del(L"\\Titania\\Env");
+    /* Schedule.Service: the ProgID of scripts and installers */
+    CLSID c = {};
+    HR(CLSIDFromProgID(L"Schedule.Service", &c), S_OK);
+    CHECK(IsEqualCLSID(&c, &CLSID_TaskScheduler));
+}
+
+/* H4/M6: hostile and out-of-range XML is refused */
+static void test_hostile_values(void)
+{
+    static WCHAR x[8192], deep[4096];
+    const WCHAR *head = L"<Task xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">";
+    const WCHAR *act = L"<Actions><Exec><Command>a</Command></Exec></Actions></Task>";
+    /* H4: nesting deeper than any task (it overflowed the parser's stack in a file of the store) */
+    deep[0] = 0;
+    for (int i = 0; i < 40; i++) wcscat(deep, L"<a>");
+    for (int i = 0; i < 40; i++) wcscat(deep, L"</a>");
+    swprintf(x, 8192, L"%ls<Data>%ls</Data>%ls", head, deep, act);
+    reg(L"\\Titania\\Bad", x, TASK_CREATE, SCHED_E_MALFORMEDXML);
+    /* H4: an element with very many attributes, a surrogate as a character reference, a DTD with an internal subset */
+    wcscpy(x, head); wcscat(x, L"<Data><a");
+    for (int i = 0; i < 40; i++) { WCHAR b[16]; swprintf(b, 16, L" a%d=\"1\"", i); wcscat(x, b); }
+    wcscat(x, L"/></Data>"); wcscat(x, act);
+    reg(L"\\Titania\\Bad", x, TASK_CREATE, SCHED_E_MALFORMEDXML);
+    swprintf(x, 8192, L"%ls<RegistrationInfo><Description>&#xD800;</Description></RegistrationInfo>%ls", head, act);
+    reg(L"\\Titania\\Bad", x, TASK_CREATE, SCHED_E_MALFORMEDXML);
+    swprintf(x, 8192, L"<!DOCTYPE Task [<!ENTITY e \"x\">]>%ls%ls", head, act);
+    reg(L"\\Titania\\Bad", x, TASK_CREATE, SCHED_E_MALFORMEDXML);
+    /* H4: more than 1 MiB */
+    size_t big = 1100000;
+    WCHAR *h = (WCHAR *)malloc((big + 4096) * sizeof(WCHAR));
+    swprintf(h, 4096, L"%ls<RegistrationInfo><Description>", head);
+    size_t at = wcslen(h);
+    for (size_t i = 0; i < big; i++) h[at + i] = L'x';
+    h[at + big] = 0;
+    wcscat(h, L"</Description></RegistrationInfo>"); wcscat(h, act);
+    reg(L"\\Titania\\Bad", h, TASK_CREATE, SCHED_E_MALFORMEDXML);
+    free(h);
+    /* M6: values */
+    static const WCHAR *const bad[] = {
+        L"<Settings><ExecutionTimeLimit>P999999999999Y</ExecutionTimeLimit></Settings>",            /* int64 overflow */
+        L"<Settings><ExecutionTimeLimit>P1.2.3D</ExecutionTimeLimit></Settings>",                   /* was 1.2 days */
+        L"<Settings><ExecutionTimeLimit>PT1.5M</ExecutionTimeLimit></Settings>",                    /* a fraction only in seconds */
+        L"<Settings><ExecutionTimeLimit>PT</ExecutionTimeLimit></Settings>",
+        L"<Triggers><TimeTrigger><StartBoundary>2026-02-31T00:00:00</StartBoundary></TimeTrigger></Triggers>",   /* was March 3 */
+        L"<Triggers><TimeTrigger><StartBoundary>2027-02-29T00:00:00</StartBoundary></TimeTrigger></Triggers>",
+        L"<Triggers><TimeTrigger><StartBoundary>+026-01-01T00:00:00</StartBoundary></TimeTrigger></Triggers>",   /* %4d took a sign */
+        L"<Triggers><TimeTrigger><StartBoundary>2026-01-01T 1:00:00</StartBoundary></TimeTrigger></Triggers>",
+        L"<Triggers><TimeTrigger><StartBoundary>2026-01-01T01:00:00+25:00</StartBoundary></TimeTrigger></Triggers>",
+        L"<Triggers><TimeTrigger><StartBoundary>2026-01-01T01:00:00+01:75</StartBoundary></TimeTrigger></Triggers>",
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        swprintf(x, 8192, L"%ls%ls%ls", head, bad[i], act);
+        IRegisteredTask *t = reg(L"\\Titania\\Bad", x, TASK_CREATE, SCHED_E_INVALIDVALUE);
+        if (t) { printf("      (value %u)\n", (unsigned)i); IRegisteredTask_Release(t); del(L"\\Titania\\Bad"); }
+    }
+    static const WCHAR *const good[] = {
+        L"<Settings><ExecutionTimeLimit>PT1.5S</ExecutionTimeLimit></Settings>",
+        L"<Triggers><TimeTrigger><StartBoundary>2028-02-29T00:00:00-14:00</StartBoundary></TimeTrigger></Triggers>",
+    };
+    for (size_t i = 0; i < sizeof good / sizeof good[0]; i++) {
+        swprintf(x, 8192, L"%ls%ls%ls", head, good[i], act);
+        IRegisteredTask *t = reg(L"\\Titania\\Good", x, TASK_CREATE, S_OK);
+        if (t) IRegisteredTask_Release(t);
+        del(L"\\Titania\\Good");
+    }
+}
+
+/* M7: schtasks.exe as Windows: /TR split for /CHANGE, unknown options, /HRESULT, /ST and /SD values, /MO ranges,
+ * MONTHLY (M5), the Y/N questions of /CREATE and /DELETE without /F */
+static void test_schtasks2(void)
+{
+    WCHAR cl[1024], m[MAX_PATH]; char got[2048];
+    marker(L"sch2.txt", m); DeleteFileW(m);
+    swprintf(cl, 1024, L"schtasks /Create /TN Titania\\Sch2 /TR \"\\\"%ls\\\" child \\\"%ls\\\" 0 first\" /SC ONCE /ST 23:59 /F", self, m);
+    CHECK(run_io(cl, NULL, got, sizeof got) == 0);
+    swprintf(cl, 1024, L"schtasks /Change /TN Titania\\Sch2 /TR \"\\\"%ls\\\" child \\\"%ls\\\" 0 changed\"", self, m);
+    CHECK(run_io(cl, NULL, got, sizeof got) == 0);
+    CHECK(run_io(L"schtasks /Run /TN Titania\\Sch2", NULL, got, sizeof got) == 0);
+    CHECK(wait_file(m, 10000, got, sizeof got) && strstr(got, "changed"));   /* (the whole /TR was the program) */
+    CHECK(run_io(L"schtasks /Create /TN Titania\\Sch3 /TR x.exe /SC ONCE /ST 10:00 /BOGUS 1", NULL, got, sizeof got) == 1);
+    CHECK(strstr(got, "Invalid argument/option - '/BOGUS'") != NULL);
+    CHECK(run_io(L"schtasks /Query /TN \\Titania\\Nope /HRESULT", NULL, got, sizeof got) == 0x80070002);
+    CHECK(run_io(L"schtasks /Create /TN Titania\\Sch3 /TR x.exe /SC ONCE /ST 25:99", NULL, got, sizeof got) == 1);
+    CHECK(strstr(got, "Invalid starttime value.") != NULL);
+    CHECK(run_io(L"schtasks /Create /TN Titania\\Sch3 /TR x.exe /SC ONCE /ST 10:00 /SD 02/31/2027", NULL, got, sizeof got) == 1);
+    CHECK(strstr(got, "Invalid Start Date") != NULL);
+    static const WCHAR *const badmo[] = { L"/SC MINUTE /MO 1440", L"/SC HOURLY /MO 24", L"/SC DAILY /MO 366", L"/SC WEEKLY /MO 53", L"/SC DAILY /MO 0",
+                                          L"/SC MONTHLY /MO 13", L"/SC MONTHLY /D 32", L"/SC MONTHLY /MO FIRST", L"/SC MONTHLY /MO LAST /D XYZ",
+                                          L"/SC MONTHLY /M JANUARY", L"/SC ONCE /MO 2" };
+    for (size_t i = 0; i < sizeof badmo / sizeof badmo[0]; i++) {
+        swprintf(cl, 1024, L"schtasks /Create /TN Titania\\Sch3 /TR x.exe %ls /ST 10:00 /F", badmo[i]);
+        DWORD r = run_io(cl, NULL, got, sizeof got);
+        if (r != 1) printf("FAIL schtasks %ls: %lu\n", badmo[i], r), fails++;
+    }
+    CHECK(run_io(L"schtasks /Create /TN Titania\\Sch3 /TR x.exe /SC MINUTE /MO 1439 /ST 10:00 /F", NULL, got, sizeof got) == 0);
+    /* MONTHLY: /MO 2 /D 15 from January: 15 January, March, May */
+    CHECK(run_io(L"schtasks /Create /TN Titania\\Mon /TR x.exe /SC MONTHLY /MO 2 /D 15 /ST 10:00 /SD 01/01/2027 /F", NULL, got, sizeof got) == 0);
+    BSTR p = B(L"\\Titania\\Mon"); IRegisteredTask *t = NULL;
+    HR(ITaskFolder_GetTask(root, p, &t), S_OK); SysFreeString(p);
+    SYSTEMTIME from = { 2027, 1, 0, 1, 0, 0, 0, 0 }, to = { 2027, 6, 0, 30, 0, 0, 0, 0 }, *times = NULL;
+    DWORD count = 0;
+    if (t) {
+        HR(IRegisteredTask_GetRunTimes(t, &from, &to, &count, &times), S_OK);
+        CHECK(count == 3 && times[0].wMonth == 1 && times[1].wMonth == 3 && times[2].wMonth == 5 && times[2].wDay == 15 && times[2].wHour == 10);
+        CoTaskMemFree(times); IRegisteredTask_Release(t);
+    }
+    CHECK(run_io(L"schtasks /Create /TN Titania\\Mon /TR x.exe /SC MONTHLY /MO LAST /D FRI /ST 10:00 /SD 01/01/2027 /F", NULL, got, sizeof got) == 0);
+    p = B(L"\\Titania\\Mon"); t = NULL;
+    HR(ITaskFolder_GetTask(root, p, &t), S_OK); SysFreeString(p);
+    if (t) {
+        count = 0;
+        HR(IRegisteredTask_GetRunTimes(t, &from, &to, &count, &times), S_OK);   /* the last Fridays: 29 Jan, 26 Feb, ... */
+        CHECK(count == 6 && times[0].wDay == 29 && times[1].wDay == 26 && times[0].wDayOfWeek == 5);
+        CoTaskMemFree(times); IRegisteredTask_Release(t);
+    }
+    CHECK(run_io(L"schtasks /Create /TN Titania\\Mon /TR x.exe /SC MONTHLY /MO LASTDAY /M FEB,APR /ST 10:00 /SD 01/01/2027 /F", NULL, got, sizeof got) == 0);
+    p = B(L"\\Titania\\Mon"); t = NULL;
+    HR(ITaskFolder_GetTask(root, p, &t), S_OK); SysFreeString(p);
+    if (t) {
+        count = 0;
+        HR(IRegisteredTask_GetRunTimes(t, &from, &to, &count, &times), S_OK);
+        CHECK(count == 2 && times[0].wMonth == 2 && times[0].wDay == 28 && times[1].wMonth == 4 && times[1].wDay == 30);
+        CoTaskMemFree(times); IRegisteredTask_Release(t);
+    }
+    /* the questions: /CREATE of an existing task and /DELETE without /F */
+    CHECK(run_io(L"schtasks /Create /TN Titania\\Sch3 /TR y.exe /SC ONCE /ST 10:00", NULL, got, sizeof got) == 1);   /* no answer */
+    CHECK(strstr(got, "already exists") != NULL);
+    CHECK(run_io(L"schtasks /Create /TN Titania\\Sch3 /TR y.exe /SC ONCE /ST 10:00", "y\r\n", got, sizeof got) == 0);
+    CHECK(strstr(got, "(Y/N)") != NULL && strstr(got, "SUCCESS") != NULL);
+    CHECK(run_io(L"schtasks /Delete /TN Titania\\Sch3", "n\r\n", got, sizeof got) == 1);
+    CHECK(task_exists(L"\\Titania\\Sch3"));   /* (it was deleted without asking) */
+    CHECK(run_io(L"schtasks /Delete /TN Titania\\Sch3", NULL, got, sizeof got) == 1);
+    CHECK(task_exists(L"\\Titania\\Sch3"));
+    CHECK(run_io(L"schtasks /Delete /TN Titania\\Sch3", "y\r\n", got, sizeof got) == 0);
+    CHECK(!task_exists(L"\\Titania\\Sch3"));
+    del(L"\\Titania\\Sch2"); del(L"\\Titania\\Mon");
+}
+
+/* deterministic trigger math through GetRunTimes (run with TZ=Europe/Berlin): DST, weekly masks and intervals, month
+ * ends, monthly (M5), a repetition across midnight, EndBoundary */
+static int runtimes(const WCHAR *name, const WCHAR *trigger, SYSTEMTIME from, SYSTEMTIME to, SYSTEMTIME *out, int max)
+{
+    WCHAR path[64]; swprintf(path, 64, L"\\Titania\\RT%ls", name);
+    IRegisteredTask *t = reg(path, ptask(L"", trigger, L"x"), TASK_CREATE_OR_UPDATE, S_OK);
+    if (!t) return -1;
+    DWORD count = 0; SYSTEMTIME *times = NULL;
+    HRESULT hr = IRegisteredTask_GetRunTimes(t, &from, &to, &count, &times);
+    int n = hr == S_OK || hr == S_FALSE ? (int)count : -1;
+    for (int i = 0; i < n && i < max; i++) out[i] = times[i];
+    CoTaskMemFree(times);
+    IRegisteredTask_Release(t);
+    del(path);
+    return n;
+}
+static void test_runtimes(void)
+{
+    SYSTEMTIME r[32];
+    int n;
+    /* daily 10:00 across the change to summer time (Berlin, 28 March 2027): 10:00 local every day, 23 hours apart once */
+    n = runtimes(L"Dst", L"<CalendarTrigger><StartBoundary>2027-03-26T10:00:00</StartBoundary><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>",
+                 (SYSTEMTIME){ 2027, 3, 0, 26, 0, 0, 0, 0 }, (SYSTEMTIME){ 2027, 3, 0, 30, 0, 0, 0, 0 }, r, 32);
+    CHECK(n == 4);
+    for (int i = 0; i < n && i < 4; i++) if (r[i].wHour != 10 || r[i].wDay != 26 + i) printf("FAIL dst run %d: %d %02d:%02d\n", i, r[i].wDay, r[i].wHour, r[i].wMinute), fails++;
+    /* and back (31 October 2027) */
+    n = runtimes(L"Dst2", L"<CalendarTrigger><StartBoundary>2027-10-30T02:30:00</StartBoundary><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>",
+                 (SYSTEMTIME){ 2027, 10, 0, 30, 0, 0, 0, 0 }, (SYSTEMTIME){ 2027, 11, 0, 2, 0, 0, 0, 0 }, r, 32);
+    CHECK(n == 3 && r[1].wDay == 31 && r[1].wHour == 2 && r[1].wMinute == 30);   /* once, not twice */
+    /* weekly Monday + Friday every 2nd week from Monday 4 January 2027 */
+    n = runtimes(L"Week", L"<CalendarTrigger><StartBoundary>2027-01-04T09:00:00</StartBoundary><ScheduleByWeek><DaysOfWeek><Monday/><Friday/></DaysOfWeek>"
+                 L"<WeeksInterval>2</WeeksInterval></ScheduleByWeek></CalendarTrigger>",
+                 (SYSTEMTIME){ 2027, 1, 0, 1, 0, 0, 0, 0 }, (SYSTEMTIME){ 2027, 1, 0, 31, 23, 0, 0, 0 }, r, 32);
+    CHECK(n == 4 && r[0].wDay == 4 && r[1].wDay == 8 && r[2].wDay == 18 && r[3].wDay == 22);
+    /* monthly: day 31 skips the shorter months; Last is every month's last day; 29 February comes in leap years only */
+    n = runtimes(L"M31", L"<CalendarTrigger><StartBoundary>2027-01-01T08:00:00</StartBoundary><ScheduleByMonth><DaysOfMonth><Day>31</Day></DaysOfMonth></ScheduleByMonth></CalendarTrigger>",
+                 (SYSTEMTIME){ 2027, 1, 0, 1, 0, 0, 0, 0 }, (SYSTEMTIME){ 2027, 6, 0, 30, 23, 0, 0, 0 }, r, 32);
+    CHECK(n == 3 && r[0].wMonth == 1 && r[1].wMonth == 3 && r[2].wMonth == 5 && r[2].wHour == 8);
+    n = runtimes(L"MLast", L"<CalendarTrigger><StartBoundary>2027-01-01T08:00:00</StartBoundary><ScheduleByMonth><DaysOfMonth><Day>Last</Day></DaysOfMonth></ScheduleByMonth></CalendarTrigger>",
+                 (SYSTEMTIME){ 2027, 1, 0, 1, 0, 0, 0, 0 }, (SYSTEMTIME){ 2027, 6, 0, 30, 23, 0, 0, 0 }, r, 32);
+    CHECK(n == 6 && r[1].wDay == 28 && r[3].wDay == 30 && r[5].wDay == 30);
+    n = runtimes(L"M29", L"<CalendarTrigger><StartBoundary>2027-01-01T08:00:00</StartBoundary><ScheduleByMonth><DaysOfMonth><Day>29</Day></DaysOfMonth>"
+                 L"<Months><February/></Months></ScheduleByMonth></CalendarTrigger>",
+                 (SYSTEMTIME){ 2027, 1, 0, 1, 0, 0, 0, 0 }, (SYSTEMTIME){ 2033, 1, 0, 1, 0, 0, 0, 0 }, r, 32);
+    CHECK(n == 2 && r[0].wYear == 2028 && r[1].wYear == 2032 && r[0].wDay == 29);
+    /* monthly by weekday: the second Monday and the last Friday of January to March */
+    n = runtimes(L"Dow", L"<CalendarTrigger><StartBoundary>2027-01-01T07:00:00</StartBoundary><ScheduleByMonthDayOfWeek><Weeks><Week>2</Week><Week>Last</Week></Weeks>"
+                 L"<DaysOfWeek><Monday/><Friday/></DaysOfWeek><Months><January/><February/><March/></Months></ScheduleByMonthDayOfWeek></CalendarTrigger>",
+                 (SYSTEMTIME){ 2027, 1, 0, 1, 0, 0, 0, 0 }, (SYSTEMTIME){ 2027, 12, 0, 31, 0, 0, 0, 0 }, r, 32);
+    /* Jan: Fri 8, Mon 11, Mon 25, Fri 29; Feb: Mon 8, Fri 12, Fri 26, Mon 22; Mar: Mon 8, Fri 12, Fri 26, Mon 29 */
+    CHECK(n == 12 && r[0].wDay == 8 && r[1].wDay == 11 && r[2].wDay == 25 && r[3].wDay == 29 && r[11].wMonth == 3 && r[11].wDay == 29);
+    /* a repetition across midnight: 23:00 every 30 minutes for 2 hours */
+    n = runtimes(L"Rep", L"<CalendarTrigger><Repetition><Interval>PT30M</Interval><Duration>PT2H</Duration></Repetition><StartBoundary>2027-01-01T23:00:00</StartBoundary>"
+                 L"<ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>",
+                 (SYSTEMTIME){ 2027, 1, 0, 1, 0, 0, 0, 0 }, (SYSTEMTIME){ 2027, 1, 0, 2, 23, 0, 0, 0 }, r, 32);
+    CHECK(n == 5 && r[2].wDay == 2 && r[2].wHour == 0 && r[2].wMinute == 0 && r[3].wMinute == 30 && r[4].wHour == 23);
+    /* EndBoundary */
+    n = runtimes(L"End", L"<CalendarTrigger><StartBoundary>2027-01-01T08:00:00</StartBoundary><EndBoundary>2027-01-03T12:00:00</EndBoundary>"
+                 L"<ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>",
+                 (SYSTEMTIME){ 2027, 1, 0, 1, 0, 0, 0, 0 }, (SYSTEMTIME){ 2027, 2, 0, 1, 0, 0, 0, 0 }, r, 32);
+    CHECK(n == 3);
+}
+
+/* H2/H3 under TITANIA_UAC=1 (this process has the filtered token): what an unelevated caller may not register, what
+ * an administrator's tasks run with ("probe" writes its elevation) */
+static void probe_check(const WCHAR *path, const WCHAR *mark, const char *want)
+{
+    char got[256];
+    DeleteFileW(mark);
+    BSTR p = B(path); IRegisteredTask *t = NULL; IRunningTask *rt = NULL;
+    HR(ITaskFolder_GetTask(root, p, &t), S_OK); SysFreeString(p);
+    if (!t) return;
+    HR(IRegisteredTask_Run(t, vnull, &rt), S_OK);
+    if (rt) IRunningTask_Release(rt);
+    IRegisteredTask_Release(t);
+    if (!wait_file(mark, 10000, got, sizeof got) || !strstr(got, want)) printf("FAIL %ls ran with %s (want %s)\n", path, got, want), fails++;
+}
+static int uac_admin(void)
+{
+    WCHAR a[512], m[MAX_PATH];
+    marker(L"sys.txt", m); swprintf(a, 512, L"probe \"%ls\"", m);
+    IRegisteredTask *t = reg(L"\\Titania\\Sys", ptask(L"<Principal id=\"Author\"><UserId>S-1-5-18</UserId><LogonType>ServiceAccount</LogonType></Principal>", L"", a),
+                             TASK_CREATE_OR_UPDATE, S_OK);
+    if (t) IRegisteredTask_Release(t);
+    marker(L"high.txt", m); swprintf(a, 512, L"probe \"%ls\"", m);
+    t = reg(L"\\Titania\\High", ptask(L"<Principal id=\"Author\"><RunLevel>HighestAvailable</RunLevel></Principal>", L"", a), TASK_CREATE_OR_UPDATE, S_OK);
+    if (t) IRegisteredTask_Release(t);
+    marker(L"low.txt", m); swprintf(a, 512, L"probe \"%ls\"", m);
+    t = reg(L"\\Titania\\Low", ptask(L"<Principal id=\"Author\"><RunLevel>LeastPrivilege</RunLevel></Principal>", L"", a), TASK_CREATE_OR_UPDATE, S_OK);
+    if (t) IRegisteredTask_Release(t);
+    /* what they run with (only an administrator may run them: R1) */
+    marker(L"sys.txt", m); probe_check(L"\\Titania\\Sys", m, "elevated=1");     /* H3: was the filtered token */
+    marker(L"high.txt", m); probe_check(L"\\Titania\\High", m, "elevated=1");
+    marker(L"low.txt", m); probe_check(L"\\Titania\\Low", m, "elevated=0");
+    return fails;
+}
+static void test_uac(void)
+{
+    WCHAR m[MAX_PATH], a[512];
+    marker(L"uac.txt", m); swprintf(a, 512, L"probe \"%ls\"", m);
+    static const WCHAR *const refused[] = {
+        L"<Principal id=\"Author\"><RunLevel>HighestAvailable</RunLevel></Principal>",
+        L"<Principal id=\"Author\"><UserId>S-1-5-18</UserId></Principal>",
+        L"<Principal id=\"Author\"><UserId>NT AUTHORITY\\LOCAL SERVICE</UserId></Principal>",
+        L"<Principal id=\"Author\"><UserId>S-1-5-20</UserId></Principal>",
+        L"<Principal id=\"Author\"><UserId>someoneelse</UserId></Principal>",
+        L"<Principal id=\"Author\"><LogonType>ServiceAccount</LogonType></Principal>",
+        L"<Principal id=\"Author\"><LogonType>Password</LogonType></Principal>",
+    };
+    for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++) {
+        BSTR rp = B(L"\\Titania\\Refused"), rx = B(ptask(refused[i], L"", a));
+        IRegisteredTask *t = NULL;
+        HRESULT hr = ITaskFolder_RegisterTask(root, rp, rx, TASK_CREATE, vnull, vnull, TASK_LOGON_NONE, vnull, &t);
+        if (hr != E_ACCESSDENIED) printf("FAIL principal %u: %#lx\n", (unsigned)i, (unsigned long)hr), fails++;
+        if (t) IRegisteredTask_Release(t);
+        SysFreeString(rp); SysFreeString(rx);
+    }
+    /* the user given to RegisterTask */
+    BSTR p = B(L"\\Titania\\Refused"), x = B(ptask(L"", L"", a));
+    VARIANT u; u.vt = VT_BSTR; u.bstrVal = B(L"SYSTEM");
+    IRegisteredTask *t = NULL;
+    HR(ITaskFolder_RegisterTask(root, p, x, TASK_CREATE, u, vnull, TASK_LOGON_SERVICE_ACCOUNT, vnull, &t), E_ACCESSDENIED);
+    if (t) IRegisteredTask_Release(t);
+    SysFreeString(u.bstrVal); SysFreeString(x); SysFreeString(p);
+    WCHAR cl[1024]; char got[1024];
+    swprintf(cl, 1024, L"schtasks /Create /TN Titania\\Refused /TR \"%ls\" /SC ONCE /ST 10:00 /RL HIGHEST /F", self);
+    CHECK(run_io(cl, NULL, got, sizeof got) == 1 && strstr(got, "Access is denied."));
+    swprintf(cl, 1024, L"schtasks /Create /TN Titania\\Refused /TR \"%ls\" /SC ONCE /ST 10:00 /RU SYSTEM /F", self);
+    CHECK(run_io(cl, NULL, got, sizeof got) == 1 && strstr(got, "Access is denied."));
+    CHECK(!task_exists(L"\\Titania\\Refused"));
+    /* what a standard user may: its own task, least privilege (it runs with the filtered token) */
+    t = reg(L"\\Titania\\Mine", ptask(L"<Principal id=\"Author\"><RunLevel>LeastPrivilege</RunLevel></Principal>", L"", a), TASK_CREATE, S_OK);
+    if (t) IRegisteredTask_Release(t);
+    probe_check(L"\\Titania\\Mine", m, "elevated=0");
+    /* an administrator registers a SYSTEM, a HighestAvailable and a LeastPrivilege task */
+    SHELLEXECUTEINFOW se = { sizeof se };
+    se.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI; se.lpVerb = L"runas"; se.lpFile = self; se.lpParameters = L"uac-admin"; se.nShow = SW_HIDE;
+    DWORD code = 0xFFFF;
+    if (ShellExecuteExW(&se) && se.hProcess) { WaitForSingleObject(se.hProcess, 30000); GetExitCodeProcess(se.hProcess, &code); CloseHandle(se.hProcess); }
+    CHECK(code == 0);
+    WCHAR m2[MAX_PATH];
+    /* R1: a standard user may not run or stop an administrator's tasks (with chosen $(ArgN): an elevated child) */
+    static const WCHAR *const admin_only[] = { L"\\Titania\\Sys", L"\\Titania\\High", L"\\Titania\\Low" };
+    for (size_t i = 0; i < 3; i++) {
+        p = B(admin_only[i]); t = NULL;
+        HR(ITaskFolder_GetTask(root, p, &t), S_OK);
+        if (t) {
+            IRunningTask *rt = NULL;
+            VARIANT args; args.vt = VT_BSTR; args.bstrVal = B(L"x");
+            HR(IRegisteredTask_Run(t, args, &rt), E_ACCESSDENIED);
+            HR(IRegisteredTask_RunEx(t, vnull, 0, 0, NULL, &rt), E_ACCESSDENIED);
+            CHECK(!rt);
+            HR(IRegisteredTask_Stop(t, 0), E_ACCESSDENIED);
+            SysFreeString(args.bstrVal); IRegisteredTask_Release(t);
+        }
+        SysFreeString(p);
+    }
+    CHECK(run_io(L"schtasks /Run /TN Titania\\High", NULL, got, sizeof got) == 1 && strstr(got, "Access is denied."));
+    CHECK(run_io(L"schtasks /End /TN Titania\\Sys", NULL, got, sizeof got) == 1 && strstr(got, "Access is denied."));
+    /* its own task: it still runs and stops */
+    marker(L"uac.txt", m); probe_check(L"\\Titania\\Mine", m, "elevated=0");
+    p = B(L"\\Titania\\Mine"); t = NULL;
+    HR(ITaskFolder_GetTask(root, p, &t), S_OK);
+    if (t) { HR(IRegisteredTask_Stop(t, 0), S_OK); IRegisteredTask_Release(t); }
+    SysFreeString(p);
+    /* the administrator's tasks: a standard user may not change or delete them */
+    p = B(L"\\Titania\\High"); t = NULL;
+    HR(ITaskFolder_GetTask(root, p, &t), S_OK);
+    if (t) { HR(IRegisteredTask_put_Enabled(t, VARIANT_FALSE), E_ACCESSDENIED); IRegisteredTask_Release(t); }
+    HR(ITaskFolder_DeleteTask(root, p, 0), E_ACCESSDENIED);
+    SysFreeString(p);
+    CHECK(run_io(L"schtasks /Change /TN Titania\\High /DISABLE", NULL, got, sizeof got) == 1);
+    CHECK(run_io(L"schtasks /Change /TN Titania\\Mine /RL HIGHEST", NULL, got, sizeof got) == 1);
+    /* H2: a HighestAvailable task dropped into the store by hand (no registration) runs with the filtered token */
+    WCHAR f[MAX_PATH]; GetWindowsDirectoryW(f, MAX_PATH); wcscat(f, TASKS_DIR L"\\Titania\\Dropped");
+    marker(L"drop.txt", m2); swprintf(a, 512, L"probe \"%ls\"", m2);
+    const WCHAR *dx = ptask(L"<Principal id=\"Author\"><RunLevel>HighestAvailable</RunLevel></Principal>", L"", a);
+    HANDLE h = CreateFileW(f, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD n; WORD bom = 0xFEFF;
+    CHECK(h != INVALID_HANDLE_VALUE);
+    WriteFile(h, &bom, 2, &n, NULL); WriteFile(h, dx, (DWORD)(wcslen(dx) * 2), &n, NULL); CloseHandle(h);
+    probe_check(L"\\Titania\\Dropped", m2, "elevated=0");
+}
+
+/* H4/H5: hostile files in the store (the runner made Tasks\Evil with a symlink to the host's / ("Root"), one to its
+ * own folder ("Loop") and one to a valid task outside the store ("Linked")): nothing of them is a task or a folder,
+ * a nesting bomb and a file over 1 MiB are skipped, and the scheduler (which reads the store at its start) still runs
+ * a task */
+static void write_file(const WCHAR *path, const char *a, size_t n)
+{
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD w;
+    CHECK(h != INVALID_HANDLE_VALUE);
+    WriteFile(h, a, (DWORD)n, &w, NULL);
+    CloseHandle(h);
+}
+static void test_hostile_store(void)
+{
+    WCHAR dir[MAX_PATH], f[MAX_PATH], m[MAX_PATH]; char got[4096];
+    GetWindowsDirectoryW(dir, MAX_PATH); wcscat(dir, TASKS_DIR L"\\Evil");
+    /* a nesting bomb (it overflowed the stack of every process that listed the store) and a file over 1 MiB */
+    size_t n = 120000;
+    char *b = (char *)malloc(n * 3 + 2048);
+    for (size_t i = 0; i < n; i++) memcpy(b + i * 3, "<a>", 3);
+    swprintf(f, MAX_PATH, L"%ls\\Bomb", dir); write_file(f, b, n * 3);
+    size_t big = 1200000;
+    int h = sprintf(b, "<Task xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"><RegistrationInfo><Description>");
+    b = (char *)realloc(b, big + 1024);
+    memset(b + h, 'x', big); h += (int)big;
+    h += sprintf(b + h, "</Description></RegistrationInfo><Actions><Exec><Command>a</Command></Exec></Actions></Task>");
+    swprintf(f, MAX_PATH, L"%ls\\Huge", dir); write_file(f, b, (size_t)h);
+    /* a file without the task namespace: never a task */
+    const char *nons = "<Task><Actions><Exec><Command>a</Command></Exec></Actions></Task>";
+    swprintf(f, MAX_PATH, L"%ls\\NoNs", dir); write_file(f, nons, strlen(nons));
+    free(b);
+    ITaskFolder *ev = NULL; BSTR p = B(L"\\Evil");
+    HR(ITaskFolder_GetFolder(root, p, &ev), S_OK); SysFreeString(p);
+    if (ev) {
+        ITaskFolderCollection *fc = NULL; IRegisteredTaskCollection *tc = NULL; LONG c = -1;
+        HR(ITaskFolder_GetFolders(ev, 0, &fc), S_OK);
+        if (fc) { HR(ITaskFolderCollection_get_Count(fc, &c), S_OK); CHECK(c == 0); ITaskFolderCollection_Release(fc); }
+        c = -1;
+        HR(ITaskFolder_GetTasks(ev, TASK_ENUM_HIDDEN, &tc), S_OK);
+        if (tc) { HR(IRegisteredTaskCollection_get_Count(tc, &c), S_OK); CHECK(c == 0); IRegisteredTaskCollection_Release(tc); }
+        ITaskFolder_Release(ev);
+    }
+    static const WCHAR *const none[] = { L"\\Evil\\Linked", L"\\Evil\\Root", L"\\Evil\\Loop\\Linked", L"\\Evil\\Bomb", L"\\Evil\\Huge", L"\\Evil\\NoNs" };
+    for (size_t i = 0; i < sizeof none / sizeof none[0]; i++) if (task_exists(none[i])) printf("FAIL %ls is a task\n", none[i]), fails++;
+    CHECK(run_io(L"schtasks /Query", NULL, got, sizeof got) == 0);
+    CHECK(!strstr(got, "Linked"));
+    /* the scheduler reads the whole store when it starts: it runs, and runs this task */
+    marker(L"hostile.txt", m); DeleteFileW(m);
+    IRegisteredTask *t = reg(L"\\Fine", task_xml(L"", L"", m, 0, L"fine"), TASK_CREATE_OR_UPDATE, S_OK);
+    IRunningTask *rt = NULL;
+    if (t) { HR(IRegisteredTask_Run(t, vnull, &rt), S_OK); if (rt) IRunningTask_Release(rt); IRegisteredTask_Release(t); }
+    CHECK(wait_file(m, 10000, got, sizeof got) && strstr(got, "fine"));
+    del(L"\\Fine");
+}
+
+/* M1: the process-start hook starts the scheduler without a thread in the program (Toolhelp sees one thread here) */
+static int windows_threads(void)
+{
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    THREADENTRY32 te = { sizeof te };
+    int n = 0;
+    if (s == INVALID_HANDLE_VALUE) return -1;
+    for (BOOL ok = Thread32First(s, &te); ok; ok = Thread32Next(s, &te)) if (te.th32OwnerProcessID == GetCurrentProcessId()) n++;
+    CloseHandle(s);
+    return n;
+}
+
+int main(void)
+{
+    int argc;
+    WCHAR **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argc >= 4 && !wcscmp(argv[1], L"child")) {
+        HANDLE h = CreateFileW(argv[2], GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
+        char line[512] = "";
+        for (int i = 4; i < argc; i++) { char a[128]; WideCharToMultiByte(CP_UTF8, 0, argv[i], -1, a, sizeof a, NULL, NULL); strcat(line, a); strcat(line, " "); }
+        if (argc >= 5 && !wcscmp(argv[4], L"env")) {   /* the task's environment (M2) */
+            char v[64] = "-";
+            if (!GetEnvironmentVariableA("TT_SCHED_LEAK", v, sizeof v)) strcpy(v, "-");
+            strcat(line, "TT_SCHED_LEAK="); strcat(line, v);
+        }
+        strcat(line, "\n");
+        DWORD n; WriteFile(h, line, (DWORD)strlen(line), &n, NULL); CloseHandle(h);
+        if (argc >= 5 && !wcscmp(argv[4], L"sleep")) Sleep(60000);
+        return _wtoi(argv[3]);
+    }
+    int threads_at_start = windows_threads();
+    if (argc >= 3 && !wcscmp(argv[1], L"probe")) {   /* a task's program: its token's elevation */
+        HANDLE tok; TOKEN_ELEVATION el = { 0 }; DWORD l;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) { GetTokenInformation(tok, TokenElevation, &el, sizeof el, &l); CloseHandle(tok); }
+        HANDLE h = CreateFileW(argv[2], GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, 0, NULL);
+        char line[64]; DWORD n;
+        snprintf(line, sizeof line, "elevated=%lu\n", (unsigned long)el.TokenIsElevated);
+        WriteFile(h, line, (DWORD)strlen(line), &n, NULL); CloseHandle(h);
+        return 0;
+    }
+    if (argc >= 2 && !wcscmp(argv[1], L"linger")) { Sleep(5000); return 0; }   /* keeps the prefix's session (h1) */
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    GetTempPathW(MAX_PATH, tmp);
+    vnull.vt = VT_NULL;
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    ITaskService *s = NULL;
+    HR(CoCreateInstance(&CLSID_TaskScheduler, NULL, CLSCTX_INPROC_SERVER, &IID_ITaskService, (void **)&s), S_OK);
+    if (!s) { printf("FAIL: no CLSID_TaskScheduler\n"); return 1; }
+    BSTR bs = B(L"\\");
+    if (argc >= 2) HR(ITaskService_Connect(s, vnull, vnull, vnull, vnull), S_OK);
+    if (argc >= 2 && !wcscmp(argv[1], L"logon-setup")) {
+        /* a logon and a boot trigger: they fire when a later process starts the prefix's next session */
+        WCHAR m1[MAX_PATH], m2[MAX_PATH], x[16384];
+        HR(ITaskService_GetFolder(s, bs, &root), S_OK);
+        marker(L"logon.txt", m1); marker(L"boot.txt", m2);
+        DeleteFileW(m1); DeleteFileW(m2);
+        /* a new host login and boot for this prefix (the processes of the tests before may have been its logon session):
+         * the prefix's instance id and boot record go */
+        char pfx[1024];
+        if (GetEnvironmentVariableA("TITANIA_PREFIX", pfx, sizeof pfx)) {
+            for (char *c = pfx; *c; c++) if (*c == '/') *c = '\\';
+            char f[1100];
+            snprintf(f, sizeof f, "Z:%s\\tasksched\\instance", pfx); DeleteFileA(f);
+            snprintf(f, sizeof f, "Z:%s\\tasksched\\booted", pfx); DeleteFileA(f);
+        }
+        IRegisteredTask *t = reg(L"\\Titania\\Logon", task_xml(L"<LogonTrigger/>", L"", m1, 0, L"logon"), TASK_CREATE, S_OK);
+        if (t) IRegisteredTask_Release(t);
+        wcscpy(x, task_xml(L"<BootTrigger><Delay>PT1S</Delay></BootTrigger>", L"", m2, 0, L"boot"));
+        t = reg(L"\\Titania\\Boot", x, TASK_CREATE, S_OK);
+        if (t) IRegisteredTask_Release(t);
+        Sleep(1500);
+        CHECK(GetFileAttributesW(m1) == INVALID_FILE_ATTRIBUTES && GetFileAttributesW(m2) == INVALID_FILE_ATTRIBUTES);   /* not at registration */
+        if (!fails) printf("LOGON SETUP OK\n");
+        return fails;
+    }
+    if (argc >= 2 && !wcscmp(argv[1], L"logon-check")) {
+        WCHAR m[MAX_PATH]; char got[512];
+        HR(ITaskService_GetFolder(s, bs, &root), S_OK);
+        marker(L"logon.txt", m);
+        CHECK(wait_file(m, 15000, got, sizeof got) && strstr(got, "logon"));
+        marker(L"boot.txt", m);
+        CHECK(wait_file(m, 15000, got, sizeof got) && strstr(got, "boot"));
+        /* M1: the hook that started the scheduler made no thread in this program (it was a Windows thread) */
+        if (threads_at_start != 1) printf("FAIL: %d threads at the entry point\n", threads_at_start), fails++;
+        marker(L"logon.txt", m); DeleteFileW(m);
+        marker(L"boot.txt", m); DeleteFileW(m);
+        if (!fails) printf("LOGON OK\n");
+        return fails;
+    }
+    if (argc >= 2 && !wcscmp(argv[1], L"logon-again")) {
+        /* M4: the next session of the same host login is no logon (and no boot): the triggers do not fire again */
+        WCHAR m1[MAX_PATH], m2[MAX_PATH]; char got[512];
+        HR(ITaskService_GetFolder(s, bs, &root), S_OK);
+        marker(L"logon.txt", m1); marker(L"boot.txt", m2);
+        CHECK(!wait_file(m1, 4000, got, sizeof got));
+        CHECK(GetFileAttributesW(m2) == INVALID_FILE_ATTRIBUTES);
+        BSTR n1 = B(L"\\Titania\\Logon"), n2 = B(L"\\Titania\\Boot"), f = B(L"\\Titania");
+        HR(ITaskFolder_DeleteTask(root, n1, 0), S_OK); HR(ITaskFolder_DeleteTask(root, n2, 0), S_OK);
+        HR(ITaskFolder_DeleteFolder(root, f, 0), S_OK);
+        if (!fails) printf("LOGON AGAIN OK\n");
+        return fails;
+    }
+    if (argc >= 2 && !wcscmp(argv[1], L"uac")) {   /* TITANIA_UAC=1, own prefix */
+        HR(ITaskService_GetFolder(s, bs, &root), S_OK);
+        test_uac();
+        if (!fails) printf("TASKSCHED UAC OK\n");
+        return fails;
+    }
+    if (argc >= 2 && !wcscmp(argv[1], L"uac-admin")) {
+        HR(ITaskService_GetFolder(s, bs, &root), S_OK);
+        return uac_admin();
+    }
+    if (argc >= 2 && !wcscmp(argv[1], L"runtimes")) {   /* TZ=Europe/Berlin */
+        HR(ITaskService_GetFolder(s, bs, &root), S_OK);
+        test_runtimes();
+        if (!fails) printf("TASKSCHED RUNTIMES OK\n");
+        return fails;
+    }
+    if (argc >= 2 && !wcscmp(argv[1], L"hostile")) {   /* own prefix; the runner put symlinks into Tasks\\Evil */
+        HR(ITaskService_GetFolder(s, bs, &root), S_OK);
+        test_hostile_store();
+        if (!fails) printf("TASKSCHED HOSTILE OK\n");
+        return fails;
+    }
+    if (argc >= 2 && !wcscmp(argv[1], L"h1-setup")) {
+        /* a task the scheduler watches (so it runs), and a process that keeps the session for a few seconds */
+        WCHAR m[MAX_PATH], cl[MAX_PATH + 16];
+        HR(ITaskService_GetFolder(s, bs, &root), S_OK);
+        marker(L"h1.txt", m); DeleteFileW(m);
+        IRegisteredTask *t = reg(L"\\Titania\\H1", task_xml(L"<TimeTrigger><StartBoundary>2099-01-01T00:00:00</StartBoundary></TimeTrigger>", L"", m, 0, L"h1"),
+                                 TASK_CREATE_OR_UPDATE, S_OK);
+        if (t) IRegisteredTask_Release(t);
+        STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
+        swprintf(cl, MAX_PATH + 16, L"\"%ls\" linger", self);
+        if (CreateProcessW(NULL, cl, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) { CloseHandle(pi.hProcess); CloseHandle(pi.hThread); }
+        CHECK(run_wait(L"schtasks /Query /TN \\Titania\\H1") == 0);
+        if (!fails) printf("H1 SETUP OK\n");
+        return fails;
+    }
+    if (argc >= 2 && !wcscmp(argv[1], L"h1-check")) {
+        /* the request of a program that is not Titania did not run the task; one of Titania does */
+        WCHAR m[MAX_PATH]; char got[512];
+        HR(ITaskService_GetFolder(s, bs, &root), S_OK);
+        marker(L"h1.txt", m);
+        CHECK(GetFileAttributesW(m) == INVALID_FILE_ATTRIBUTES);
+        CHECK(run_wait(L"schtasks /Run /TN \\Titania\\H1") == 0);
+        CHECK(wait_file(m, 10000, got, sizeof got) && strstr(got, "h1"));
+        del(L"\\Titania\\H1");
+        if (!fails) printf("H1 OK\n");
+        return fails;
+    }
+    test_connect(s);
+    test_folders(s);
+    test_start_service();
+    test_bad_xml(s);
+    test_hostile_values();
+    test_register_xml();
+    test_definition(s);
+    test_run();
+    test_triggers();
+    test_schtasks();
+    test_schtasks2();
+    test_delete();
+    ITaskFolder_Release(root);
+    ITaskService_Release(s);
+    CoUninitialize();
+    if (!fails) printf("TASKSCHED OK\n");
+    return fails;
+}
