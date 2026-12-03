@@ -26,6 +26,28 @@ BUILD   := build
 ARCHFLAGS := -mcx16
 PKGLIBS := pkg-config
 endif
+# SAN=ubsan / SAN=asan (make ubsan, make asan, tests/san/run_san.sh): the runtime built with GCC's UndefinedBehavior-
+# or AddressSanitizer into $(BUILD)-$(SAN) (build-ubsan, build32-asan, ...); docs/arch/sanitizers.md
+# only make ubsan/asan or SAN=... on the command line set it: an exported SAN is ignored
+ifneq ($(origin SAN),command line)
+SAN     :=
+endif
+ifneq ($(SAN),)
+BUILD   := $(BUILD)-$(SAN)
+endif
+ifeq ($(SAN),ubsan)
+# alignment: x86 needs none and the runtime reads packed structures in place; vptr needs RTTI; nonnull-attribute:
+# memcpy(d, NULL, 0) (an empty buffer: programs pass it, Windows allows it)
+SANFLAGS := -fsanitize=undefined -fno-sanitize=alignment,vptr,nonnull-attribute -fno-omit-frame-pointer
+else ifeq ($(SAN),asan)
+SANFLAGS := -fsanitize=address -fno-omit-frame-pointer
+else ifneq ($(SAN),)
+$(error SAN=$(SAN): ubsan or asan)
+endif
+ifeq ($(SAN),asan)
+# exception dispatch leaves frames by jumps on stacks ASan does not know (its no-return hook fails a CHECK)
+$(BUILD)/seh.o: CXXFLAGS += -fno-sanitize=address
+endif
 WLPROTO := $(shell pkg-config --variable=pkgdatadir wayland-protocols)
 WLSCAN  := $(shell pkg-config --variable=wayland_scanner wayland-scanner 2>/dev/null || echo wayland-scanner)
 
@@ -35,8 +57,8 @@ COMMON  := -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -
            -Iinclude -Ithird_party/vulkan -I$(BUILD) -I$(BUILD)/proto -D_GNU_SOURCE -U_FORTIFY_SOURCE $(ARCHFLAGS) -fasynchronous-unwind-tables \
            $(shell pkg-config --cflags wayland-client xkbcommon libcrypto libssl libxml-2.0 icu-uc icu-i18n freetype2 fontconfig pixman-1 libpng zlib)
 # C++20 subset: no exceptions/RTTI across the Windows ABI (see docs/LANGUAGE.md)
-CXXFLAGS += -std=gnu++20 -fno-exceptions -fno-rtti $(COMMON)
-LDLIBS  += $(ARCHFLAGS) -lpthread -lm -ldl $(shell $(PKGLIBS) --libs wayland-client xkbcommon libcrypto libssl libxml-2.0 icu-uc icu-i18n freetype2 fontconfig pixman-1 libpng zlib)
+CXXFLAGS += -std=gnu++20 -fno-exceptions -fno-rtti $(COMMON) $(SANFLAGS)
+LDLIBS  += $(ARCHFLAGS) $(SANFLAGS) -lpthread -lm -ldl $(shell $(PKGLIBS) --libs wayland-client xkbcommon libcrypto libssl libxml-2.0 icu-uc icu-i18n freetype2 fontconfig pixman-1 libpng zlib)
 # PipeWire, the only audio backend (src/audio_pw.cpp): headers required, libpipewire is loaded with
 # dlopen (without it at run time audio uses the null endpoint)
 ifneq ($(filter-out clean uninstall steam-tool-uninstall,$(or $(MAKECMDGOALS),all)),)
@@ -113,6 +135,8 @@ OBJS := $(SRCS:src/%.cpp=$(BUILD)/%.o) $(BUILD)/seh_asm.o $(PROTO_C:%.c=%.o)
 # plain `make` builds the runtime for $(ARCH) (default x86_64); `make all` builds everything
 .DEFAULT_GOAL := runtime
 runtime: $(BUILD)/titania $(BUILD)/ntdll.so $(if $(filter i386,$(ARCH)),,$(BUILD)/wine64-preloader)
+ubsan asan:
+	$(MAKE) SAN=$@ runtime test-bins
 all32:
 	$(MAKE) ARCH=i386 runtime
 
@@ -651,5 +675,5 @@ compile-commands: $(PROTO_H) $(BUILD)/codepage_tables.inc $(BUILD)/vk_thunks.inc
 
 clean:
 	rm -rf $(BUILD)
-.PHONY: all runtime all32 clean compile-commands d2d1-shaders check check32 check-affected check32-affected test-bins install uninstall deps steam-tool steam-tool-install steam-tool-uninstall
+.PHONY: all runtime ubsan asan all32 clean compile-commands d2d1-shaders check check32 check-affected check32-affected test-bins install uninstall deps steam-tool steam-tool-install steam-tool-uninstall
 include tests/fuzz/fuzz.mk

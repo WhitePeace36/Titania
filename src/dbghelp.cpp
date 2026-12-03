@@ -799,6 +799,10 @@ struct dump_writer {
 };
 struct thread_dump { DWORD id; ULONG64 teb; CONTEXT ctx; ULONG64 stack_lo; std::vector<uint8_t> stack; };
 void cpuid(unsigned leaf, unsigned r[4]) { __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(0)); }
+#if defined(__SANITIZE_ADDRESS__)
+/* a thread's raw stack, red zones of make asan's instrumented frames included: copied byte by byte without ASan */
+__attribute__((no_sanitize_address)) void copy_raw(uint8_t *d, const uint8_t *s, size_t n) { for (size_t i = 0; i < n; i++) d[i] = ((const volatile uint8_t *)s)[i]; }
+#endif
 void read_stack(thread_dump &t, ULONG64 sp, ULONG64 base)
 {
     if (!sp || sp > base) return;
@@ -806,7 +810,11 @@ void read_stack(thread_dump &t, ULONG64 sp, ULONG64 base)
     if (len > (1u << 20)) len = 1u << 20;                               /* at most 1 MiB per thread */
     t.stack_lo = lo;
     t.stack.resize((size_t)len);
+#if defined(__SANITIZE_ADDRESS__)
+    if (tt_mem_readable((void *)lo, (size_t)len)) copy_raw(t.stack.data(), (const uint8_t *)lo, (size_t)len);
+#else
     if (tt_mem_readable((void *)lo, (size_t)len)) memcpy(t.stack.data(), (void *)lo, (size_t)len);
+#endif
     else t.stack.clear();
 }
 } // namespace
