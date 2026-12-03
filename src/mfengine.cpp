@@ -61,6 +61,7 @@ enum : USHORT { NET_EMPTY, NET_IDLE, NET_LOADING, NET_NO_SOURCE };
 enum : USHORT { READY_NOTHING, READY_METADATA, READY_CURRENT, READY_FUTURE, READY_ENOUGH };
 enum : DWORD { CREATE_AUDIOONLY = 1, CREATE_WAITFORSTABLE = 2, CREATE_FORCEMUTE = 4, CREATE_REAL_TIME = 8, CREATE_MASK = 0x1f };
 constexpr LONGLONG NO_PTS = (LONGLONG)0x8000000000000000ULL;
+constexpr long SCRUB_TIMEOUT_MS = 400;   /* a paused seek waits this long for its frame after its start */
 
 /* interfaces of application objects (external linkage: CLAUDE.md gotchas) */
 struct IMFMediaEngineNotify_ : tt::IUnknown { virtual HRESULT WINAPI EventNotify(DWORD ev, DWORD_PTR p1, DWORD p2) = 0; };
@@ -282,7 +283,7 @@ public:
 
 enum Mode { MODE_AUDIO, MODE_FRAME_SERVER, MODE_RENDERING };
 enum SessionState { SS_NONE, SS_STOPPED, SS_RUNNING, SS_PAUSED };
-enum CmdKind { C_LOAD, C_PLAY, C_PAUSE, C_SEEK, C_EVENT, C_VOLUME, C_RATE, C_DEFRATE, C_BALANCE, C_APPLY_STREAMS, C_FRAMESTEP, C_UNLOAD, C_SHUTDOWN };
+enum CmdKind { C_LOAD, C_PLAY, C_PAUSE, C_SEEK, C_SCRUB_DONE, C_SCRUB_TIMEOUT, C_EVENT, C_VOLUME, C_RATE, C_DEFRATE, C_BALANCE, C_APPLY_STREAMS, C_FRAMESTEP, C_UNLOAD, C_SHUTDOWN };
 struct Cmd { CmdKind kind; unsigned gen; LONGLONG arg; IMFMediaEvent_ *ev; };
 
 struct SwsSlot { void *ctx = nullptr; int sw = 0, sh = 0, sf = -1, dw = 0, dh = 0, df = -1; };
@@ -332,12 +333,22 @@ public:
     bool playing_ = false;       /* the session runs for the application (not a scrub) */
     bool want_playing_ = false, play_pending_ = false, scrub_ = false, step_ = false;
     int scrub_starts_ = 0;      /* session starts issued for scrubs whose MESessionStarted is still to come */
+    /* the newest scrub (a seek while paused): it ends with the frame that shows scrub_target_ (or, with no
+     * such frame, the first one after it). scrub_started_: its own MESessionStarted came, so every newer
+     * frame is from its start; scrub_done_: its frame is presented, newer ones are dropped until the pause */
+    LONGLONG scrub_target_ = 0;
+    unsigned scrub_seq_ = 0;
+    bool scrub_started_ = false, scrub_done_ = false;
+    struct timespec scrub_deadline_ = {};   /* scrub_started_ and no frame by then: show the last one before the target */
+    bool resume_at_pos_ = false;   /* a timed-out scrub paused the session past pos_: Play starts at pos_ */
     /* the newest video frame (BGRX), filled by the grabber at presentation time. Buffers are reference
      * counted: TransferVideoFrame scales one without frame_lock_ while the grabber stores the next.
      * Lock order: lock_ may be held when taking frame_lock_, never the other way round. */
     struct FrameBuf { std::vector<uint8_t> px; UINT w = 0, h = 0; int refs = 0; };
     pthread_mutex_t frame_lock_ = PTHREAD_MUTEX_INITIALIZER;
     FrameBuf *frame_ = nullptr;
+    FrameBuf *held_ = nullptr;   /* a scrub's newest frame before its target, presented only if the clip ends first */
+    LONGLONG held_pts_ = NO_PTS;
     std::vector<FrameBuf *> spare_;
     LONGLONG frame_pts_ = NO_PTS;
     unsigned frame_serial_ = 0, ticked_serial_ = 0;
@@ -357,6 +368,7 @@ public:
 #endif
         for (auto &c : cmds_) if (c.ev) c.ev->Release();
         delete frame_;
+        delete held_;
         for (FrameBuf *b : spare_) delete b;
         if (notify_) notify_->Release();
         if (dxgi_) dxgi_->Release();
@@ -388,6 +400,15 @@ public:
                 long ms = ticking ? 250 : 1000;
                 ts.tv_sec += ms / 1000; ts.tv_nsec += (ms % 1000) * 1000000L;
                 if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+                bool scrub_wait = scrub_ && scrub_started_ && !scrub_done_;
+                if (scrub_wait) {
+                    struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
+                    if (now.tv_sec > scrub_deadline_.tv_sec || (now.tv_sec == scrub_deadline_.tv_sec && now.tv_nsec >= scrub_deadline_.tv_nsec)) {
+                        cmds_.push_back({ C_SCRUB_TIMEOUT, gen_, (LONGLONG)scrub_seq_, nullptr });
+                        continue;
+                    }
+                    if (scrub_deadline_.tv_sec < ts.tv_sec || (scrub_deadline_.tv_sec == ts.tv_sec && scrub_deadline_.tv_nsec < ts.tv_nsec)) ts = scrub_deadline_;
+                }
                 int r = pthread_cond_timedwait(&cond_, &lock_, &ts);
                 if (r && cmds_.empty() && playing_ && !shutdown_) {
                     double now = current_time_locked();
@@ -428,6 +449,8 @@ public:
         case C_PLAY: do_play(); break;
         case C_PAUSE: do_pause(); break;
         case C_SEEK: do_seek(c.arg); break;
+        case C_SCRUB_DONE: { bool now; { tt::ScopedLock l(lock_); now = (unsigned)c.arg == scrub_seq_; } if (now) finish_scrub(false); break; }
+        case C_SCRUB_TIMEOUT: { bool now; { tt::ScopedLock l(lock_); now = (unsigned)c.arg == scrub_seq_ && scrub_ && scrub_started_ && !scrub_done_; } if (now) finish_scrub(false, true); break; }
         case C_EVENT: session_event(c.ev); break;
         case C_VOLUME: apply_volume(); notify(EV_VOLUMECHANGE); break;
         case C_RATE: apply_rate(); notify(EV_RATECHANGE); break;
@@ -550,7 +573,7 @@ public:
         if (b->Lock(&p, nullptr, &len) >= 0) { store_frame(p, len, ts); b->Unlock(); }
         b->Release();
     }
-    void store_frame(const BYTE *p, DWORD len, LONGLONG ts)
+    void store_frame(const BYTE *p, DWORD len, LONGLONG ts, bool hold = false)
     {
         UINT w, h;
         { tt::ScopedLock l(lock_); w = vw_; h = vh_; }
@@ -564,6 +587,13 @@ public:
         b->px.assign(p, p + (size_t)w * h * 4);   /* outside the lock */
         b->w = w; b->h = h; b->refs = 1;
         tt::ScopedLock l(frame_lock_);
+        if (hold) { put_frame_locked(held_); held_ = b; held_pts_ = ts; return; }
+        put_frame_locked(held_);
+        held_ = nullptr;
+        publish_locked(b, ts);
+    }
+    void publish_locked(FrameBuf *b, LONGLONG ts)
+    {
         put_frame_locked(frame_);
         frame_ = b;
         frame_pts_ = ts;
@@ -580,7 +610,8 @@ public:
     {
         tt::ScopedLock l(frame_lock_);
         put_frame_locked(frame_);
-        frame_ = nullptr; frame_pts_ = NO_PTS; frame_serial_ = ticked_serial_ = 0;
+        put_frame_locked(held_);
+        frame_ = held_ = nullptr; frame_pts_ = NO_PTS; frame_serial_ = ticked_serial_ = 0;
     }
 
     void load(unsigned gen)
@@ -755,7 +786,8 @@ public:
         tt::ScopedLock l(lock_);
         if (!session_) { play_pending_ = true; return; }
         PROPVARIANT pv; memset(&pv, 0, sizeof pv);
-        if (ss_ != SS_PAUSED || at_pos) { pv.vt = VT_I8; pv.hVal = pos_; }
+        if (ss_ != SS_PAUSED || at_pos || resume_at_pos_) { pv.vt = VT_I8; pv.hVal = pos_; }
+        resume_at_pos_ = false;
         want_playing_ = true;
         ss_ = SS_RUNNING;
         session_->Start(&GUID_NULL_, &pv);
@@ -763,17 +795,26 @@ public:
     void do_play()
     {
         notify(EV_PLAY);
-        bool scrubbing;
+        bool scrubbing, started = false, restart_at = false;
         {
             tt::ScopedLock l(lock_);
             if (paused_) return;   /* paused again before the worker got here */
             if (!loaded_) { play_pending_ = true; return; }
-            scrubbing = scrub_;
-            if (scrubbing) { scrub_ = false; scrub_starts_ = 0; want_playing_ = true; }   /* the scrub's start becomes the playback */
+            /* the scrub's start becomes the playback, unless the session is no longer running or its clock is past
+             * the target with the frame still to come (the clip has a gap or no video there) */
+            scrubbing = scrub_ && ss_ == SS_RUNNING && !(scrub_started_ && !scrub_done_);
+            if (scrub_ && !scrubbing) { scrub_ = false; scrub_starts_ = 0; restart_at = true; }
+            if (scrubbing) {
+                started = scrub_started_;   /* its MESessionStarted came already: playing now */
+                scrub_ = false; scrub_starts_ = 0;
+                if (started) playing_ = true;
+                else want_playing_ = true;
+            }
         }
-        if (scrubbing) { apply_volume(); return; }
+        if (scrubbing) { apply_volume(); if (started) notify(EV_PLAYING); return; }
+        if (restart_at) apply_volume();
         bool restart;
-        { tt::ScopedLock l(lock_); restart = ss_ == SS_STOPPED || ss_ == SS_NONE; }
+        { tt::ScopedLock l(lock_); restart = restart_at || ss_ == SS_STOPPED || ss_ == SS_NONE; }
         start_session(restart);
     }
     void do_pause()
@@ -781,7 +822,9 @@ public:
         notify(EV_PAUSE);
         tt::ScopedLock l(lock_);
         if (!paused_ || !session_ || ss_ != SS_RUNNING) return;
-        if (clock_) { LONGLONG t = 0; if (clock_->GetTime(&t) >= 0) pos_ = t; }
+        if (scrub_) { playing_ = want_playing_ = false; return; }   /* a paused seek runs (muted) and pauses itself */
+        /* with a start still pending the clock is not there yet: pos_ is */
+        if (clock_ && !want_playing_) { LONGLONG t = 0; if (clock_->GetTime(&t) >= 0) pos_ = t; }
         playing_ = false; want_playing_ = false;
         ss_ = SS_PAUSED;
         session_->Pause();
@@ -790,6 +833,7 @@ public:
     {
         tt::ScopedLock l(lock_);
         if (!session_) return;
+        resume_at_pos_ = false;
         PROPVARIANT pv; memset(&pv, 0, sizeof pv);
         pv.vt = VT_I8; pv.hVal = pos;
         if (playing_ || (!paused_ && ss_ == SS_RUNNING)) {
@@ -801,6 +845,8 @@ public:
         /* paused: run the session just long enough to present the frame at the new position (muted) */
         scrub_ = true;
         scrub_starts_++;
+        scrub_target_ = pos; scrub_seq_++;
+        scrub_started_ = scrub_done_ = false;
         ss_ = SS_RUNNING;
         l.unlock();
         apply_volume();
@@ -851,18 +897,28 @@ public:
                 seeked = seeking_; seeking_ = false;
                 scrub = scrub_;
                 if (scrub && scrub_starts_ > 0 && --scrub_starts_ > 0) break;   /* a later scrub's start follows */
+                if (scrub) {
+                    scrub_started_ = true;
+                    if (!scrub_done_ && has_video_ && mode_ == MODE_FRAME_SERVER) {   /* on_sample finishes it, or the worker's timeout */
+                        clock_gettime(CLOCK_REALTIME, &scrub_deadline_);
+                        scrub_deadline_.tv_nsec += SCRUB_TIMEOUT_MS * 1000000L;
+                        if (scrub_deadline_.tv_nsec >= 1000000000) { scrub_deadline_.tv_sec++; scrub_deadline_.tv_nsec -= 1000000000; }
+                        pthread_cond_broadcast(&cond_);
+                        break;
+                    }
+                }
                 playing = want_playing_ && !scrub; want_playing_ = false;
                 if (!scrub && !paused_) playing_ = true;
             }
-            if (scrub) { finish_scrub(); break; }
+            if (scrub) { finish_scrub(false); break; }
             if (seeked) { notify(EV_SEEKED); notify(EV_TIMEUPDATE); }
             if (playing) notify(EV_PLAYING);
             break;
         }
         case MESessionEnded: {
-            bool loop, scrub;
-            { tt::ScopedLock l(lock_); loop = loop_; scrub = scrub_; }
-            if (scrub) { finish_scrub(); break; }
+            bool loop, scrub, later;
+            { tt::ScopedLock l(lock_); loop = loop_; scrub = scrub_; later = scrub_starts_ > 0; }
+            if (scrub) { if (!later) finish_scrub(true); break; }   /* later: an older start's end, a newer start follows */
             if (loop) {
                 notify(EV_SEEKING);
                 tt::ScopedLock l(lock_);
@@ -886,28 +942,22 @@ public:
         default: break;
         }
     }
-    /* the scrub's session started: wait for the frame at the new position, then pause */
-    void finish_scrub()
+    /* the scrub's frame is presented (or its session ended first, or no frame came in time): pause there */
+    void finish_scrub(bool ended, bool timeout = false)
     {
-        bool video;
-        unsigned serial;
-        { tt::ScopedLock l(frame_lock_); serial = frame_serial_; }
-        { tt::ScopedLock l(lock_); video = has_video_ && mode_ == MODE_FRAME_SERVER; }
-        if (video) {
-                /* up to 500 ms, in short steps */
-            for (int i = 0; i < 100; i++) {
-                { tt::ScopedLock l(frame_lock_); if (frame_serial_ != serial) break; }
-                struct timespec d = { 0, 5 * 1000000L };
-                nanosleep(&d, nullptr);
-            }
-        }
         bool step;
         {
             tt::ScopedLock l(lock_);
             if (!scrub_) return;   /* Play took the scrub over */
+            if ((ended || timeout) && !scrub_done_) {   /* nothing at or after the target (yet): the last frame before it */
+                tt::ScopedLock fl(frame_lock_);
+                if (held_) { publish_locked(held_, held_pts_); held_ = nullptr; }
+            }
             scrub_ = false; scrub_starts_ = 0;
             step = step_; step_ = false;
-            if (session_ && ss_ == SS_RUNNING) { ss_ = SS_PAUSED; session_->Pause(); }
+            resume_at_pos_ = timeout && !scrub_done_;   /* the clock ran on past the target */
+            if (ended) ss_ = SS_STOPPED;   /* the session stopped itself; a Pause now would fail */
+            else if (session_ && ss_ == SS_RUNNING) { ss_ = SS_PAUSED; session_->Pause(); }
         }
         apply_volume();
         if (step) notify(EV_FRAMESTEPCOMPLETED);
@@ -1234,13 +1284,29 @@ public:
     }
 
     /* ---- frames ---- */
-    void on_sample(unsigned gen, LONGLONG t, const BYTE *buf, DWORD size)
+    void on_sample(unsigned gen, LONGLONG t, LONGLONG d, const BYTE *buf, DWORD size)
     {
+        bool scrub, mark = false;
+        unsigned seq = 0;
         {
             tt::ScopedLock l(lock_);
             if (gen != gen_ || shutdown_) return;
+            if (!scrub_ && ss_ == SS_PAUSED) return;   /* in flight while the session pauses: the paused frame stays */
+            scrub = scrub_;
+            if (scrub) {   /* a paused seek: only the frame at the target is presented (as Windows) */
+                if (scrub_done_) return;   /* it is there already; this one is past it */
+                LONGLONG dur = d > 0 ? d : frame_dur_ > 0 ? frame_dur_ : 1;
+                /* before the scrub's own start, a frame past the target may be an older start's */
+                mark = t <= scrub_target_ ? t + dur > scrub_target_ : scrub_started_;
+                seq = scrub_seq_;
+            }
         }
-        store_frame(buf, size, t);
+        store_frame(buf, size, t, scrub && !mark);
+        if (!mark) return;
+        tt::ScopedLock l(lock_);
+        if (!scrub_ || seq != scrub_seq_ || scrub_done_) return;
+        scrub_done_ = true;
+        if (scrub_started_) { cmds_.push_back({ C_SCRUB_DONE, gen_, (LONGLONG)seq, nullptr }); pthread_cond_broadcast(&cond_); }
     }
     HRESULT WINAPI OnVideoStreamTick(LONGLONG *pts) override
     {
@@ -1631,9 +1697,9 @@ HRESULT WINAPI SessionEvents::Invoke(IMFAsyncResult_ *r)
 }
 FrameSink::FrameSink(Engine *eng, unsigned g) : e(eng), gen(g) { e->ref(); }
 FrameSink::~FrameSink() { e->unref(); }
-HRESULT WINAPI FrameSink::OnProcessSample(const GUID &, DWORD, LONGLONG t, LONGLONG, const BYTE *buf, DWORD size)
+HRESULT WINAPI FrameSink::OnProcessSample(const GUID &, DWORD, LONGLONG t, LONGLONG d, const BYTE *buf, DWORD size)
 {
-    e->on_sample(gen, t, buf, size);
+    e->on_sample(gen, t, d, buf, size);
     return S_OK;
 }
 

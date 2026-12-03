@@ -8,7 +8,7 @@
  *   mfengine.exe d3d      the same into DXVK's D3D11 textures (frame server with MF_MEDIA_ENGINE_DXGI_MANAGER,
  *                         TransferVideoFrame, OnVideoStreamTick), the DXGI device manager and surface buffers,
  *                         the source reader with MF_SOURCE_READER_D3D_MANAGER
- * mfeng.mp4: 64x48, 10 fps, 1 s red then 1 s blue, H.264 + AAC sine. */
+ * mfeng.mp4: 64x48, 10 fps, 1 s red then 1 s blue, H.264 + AAC sine; mfeng_short.mp4: 1 s red, 4 s sine. */
 #define COBJMACROS
 #define INITGUID
 #define _WIN32_WINNT 0x0A00
@@ -501,6 +501,26 @@ static DWORD WINAPI hammer_stats(void *p)
     return 0;
 }
 
+/* waits (by OnVideoStreamTick, up to `ms`) for the frame that shows time `t` (seconds): its pts */
+static LONGLONG wait_frame_at(IMFMediaEngineEx *e, double t, DWORD ms)
+{
+    LONGLONG want = (LONGLONG)(t * 1e7), pts = -1;
+    DWORD end = GetTickCount() + ms;
+    do {
+        if (IMFMediaEngineEx_OnVideoStreamTick(e, &pts) == S_OK && pts <= want && pts + 1000000 > want) return pts;
+        Sleep(5);
+    } while ((LONG)(end - GetTickCount()) > 0);
+    printf("  (no frame for %.2f s; last pts %lld)\n", t, (long long)pts);
+    return -1;
+}
+static ULONG frames_rendered(IMFMediaEngineEx *e)
+{
+    PROPVARIANT pv;
+    PropVariantInit(&pv);
+    CHECKHR(IMFMediaEngineEx_GetStatistics(e, MF_MEDIA_ENGINE_STATISTIC_FRAMES_RENDERED, &pv), S_OK);
+    return pv.vt == VT_UI4 ? pv.ulVal : 0;
+}
+
 /* frame-server mode into WIC bitmaps (no DXGI manager): the frame before Play, letterboxing, seek, loop */
 static void test_frame_server_wic(void)
 {
@@ -509,6 +529,7 @@ static void test_frame_server_wic(void)
     IWICBitmap *bmp, *wide, *rgba;
     LONGLONG pts = 1;
     DWORD cx = 0, cy = 0, v;
+    ULONG frames;
     int i, k;
     nt_init(&n);
     e = engine(&n, DXGI_FORMAT_B8G8R8A8_UNORM, NULL, 0);
@@ -580,14 +601,8 @@ static void test_frame_server_wic(void)
      * seek, and a total that counted the frames before; when the seek had not finished, Play rendered none of the blue
      * part) */
     CHECKHR(IMFMediaEngineEx_SetCurrentTime(e, 1.5), S_OK);
-    for (k = 0; k < 250 && !(IMFMediaEngineEx_OnVideoStreamTick(e, &pts) == S_OK && pts >= 13000000); k++) Sleep(20);
-    CHECK(k < 250 && pts >= 13000000 && pts <= 16000000);
-    ULONG frames_before = 0;
-    {
-        PROPVARIANT pv;
-        CHECKHR(IMFMediaEngineEx_GetStatistics(e, MF_MEDIA_ENGINE_STATISTIC_FRAMES_RENDERED, &pv), S_OK);
-        frames_before = pv.ulVal;
-    }
+    CHECK(wait_frame_at(e, 1.5, 3000) == 15000000);
+    frames = frames_rendered(e);
     nt_reset(&n);
     CHECKHR(IMFMediaEngineEx_Play(e), S_OK);
     CHECK(nt_wait(&n, MF_MEDIA_ENGINE_EVENT_PLAYING, 0, 5000) >= 0);
@@ -596,12 +611,9 @@ static void test_frame_server_wic(void)
     CHECK(nt_find(&n, MF_MEDIA_ENGINE_EVENT_PAUSE, 0) >= 0 && nt_find(&n, MF_MEDIA_ENGINE_EVENT_PAUSE, 0) < i);
     CHECKHR(IMFMediaEngineEx_TransferVideoFrame(e, (IUnknown *)bmp, NULL, NULL, NULL), S_OK);
     v = wic_pixel(bmp, 32, 24); CHECK(IS_BLUE(v));
-    {
-        PROPVARIANT pv;
-        CHECKHR(IMFMediaEngineEx_GetStatistics(e, MF_MEDIA_ENGINE_STATISTIC_FRAMES_RENDERED, &pv), S_OK);
-        CHECK(pv.vt == VT_UI4 && pv.ulVal - frames_before >= 3);   /* 1.6 ... 1.9 at 10 fps: the frame sink drops none */
-        if (pv.ulVal - frames_before < 3) printf("  frames rendered %lu, %lu before Play\n", pv.ulVal, frames_before);
-    }
+    /* 1.6 .. 1.9 (regression: after two seeks back to back while paused the session delivered no frames) */
+    k = (int)(frames_rendered(e) - frames);
+    if (k < 3) { printf("FAIL: %d frames rendered from 1.5 to the end\n", k); fails++; }
     /* Play after the end starts over: the red part again */
     nt_reset(&n);
     CHECKHR(IMFMediaEngineEx_SetLoop(e, TRUE), S_OK);
@@ -648,6 +660,150 @@ static void test_frame_server_wic(void)
     IMFMediaEngineEx_Shutdown(e);
     IMFMediaEngineEx_Release(e);
     IWICBitmap_Release(bmp); IWICBitmap_Release(wide); IWICBitmap_Release(rgba);
+}
+
+/* seeks while paused, two back to back (regression: the second seek's frame was sometimes lost, and Play
+ * afterwards rendered nothing): the last one wins, its frame is presented while paused, Play continues there */
+static void test_paused_seeks(void)
+{
+    static Notify n;
+    static const double pairs[][2] = { { 0.3, 1.5 }, { 1.7, 0.2 }, { -5.0, 1.5 }, { 1.2, 1.8 }, { 0.5, 0.9 }, { 0.5, 5.0 }, { 1.9, 0.0 }, { 0.4, 1.3 } };
+    IMFMediaEngineEx *e;
+    IWICBitmap *bmp;
+    DWORD v;
+    ULONG before;
+    int i, k, ticks = 0;
+    nt_init(&n);
+    e = engine(&n, DXGI_FORMAT_B8G8R8A8_UNORM, NULL, 0);
+    bmp = wic_bitmap(64, 48, &GUID_WICPixelFormat32bppBGRA);
+    if (!e || !bmp) return;
+    CHECKHR(set_source(e, full(L"mfeng.mp4")), S_OK);
+    CHECK(nt_wait(&n, MF_MEDIA_ENGINE_EVENT_CANPLAY, 0, 10000) >= 0);
+    for (i = 0; i < (int)(sizeof pairs / sizeof pairs[0]); i++) {
+        double b = pairs[i][1], dur = IMFMediaEngineEx_GetDuration(e);
+        double t = b < 0 ? 0 : b > dur ? dur : b, shown = t > 1.95 ? 1.95 : t;   /* past the end: the last frame */
+        int s1, s2;
+        nt_reset(&n);
+        CHECKHR(IMFMediaEngineEx_SetCurrentTime(e, pairs[i][0]), S_OK);
+        CHECKHR(IMFMediaEngineEx_SetCurrentTime(e, b), S_OK);
+        /* each seek: SEEKING from inside the call, SEEKED after it */
+        s1 = nt_find(&n, MF_MEDIA_ENGINE_EVENT_SEEKING, 0);
+        s2 = s1 >= 0 ? nt_find(&n, MF_MEDIA_ENGINE_EVENT_SEEKING, s1 + 1) : -1;
+        CHECK(s1 == 0 && s2 > s1 && nt_wait(&n, MF_MEDIA_ENGINE_EVENT_SEEKED, s2, 3000) > s2);
+        CHECK(fabs(IMFMediaEngineEx_GetCurrentTime(e) - t) < 0.01);
+        if (wait_frame_at(e, shown, 3000) < 0) { printf("FAIL: pair %d: no frame at %.2f\n", i, shown); fails++; continue; }
+        CHECKHR(IMFMediaEngineEx_TransferVideoFrame(e, (IUnknown *)bmp, NULL, NULL, NULL), S_OK);
+        v = wic_pixel(bmp, 32, 24); CHECK(b < 1.0 ? IS_RED(v) : IS_BLUE(v));
+        CHECK(IMFMediaEngineEx_IsPaused(e));
+    }
+    /* paused at 1.3: Play presents 1.4 .. 1.9 (six frames; a margin for load), then ENDED */
+    before = frames_rendered(e);
+    nt_reset(&n);
+    CHECKHR(IMFMediaEngineEx_Play(e), S_OK);
+    for (k = 0; k < 600 && nt_find(&n, MF_MEDIA_ENGINE_EVENT_ENDED, 0) < 0; k++) {
+        LONGLONG pts;
+        if (IMFMediaEngineEx_OnVideoStreamTick(e, &pts) == S_OK) ticks++;
+        Sleep(5);
+    }
+    CHECK(nt_wait(&n, MF_MEDIA_ENGINE_EVENT_ENDED, 0, 3000) >= 0);
+    k = (int)(frames_rendered(e) - before);
+    if (k < 4 || !ticks) { printf("FAIL: %d frames rendered, %d ticks after Play\n", k, ticks); fails++; }
+    IMFMediaEngineEx_Shutdown(e);
+    IMFMediaEngineEx_Release(e);
+    IWICBitmap_Release(bmp);
+}
+
+/* waits up to `ms` for IsSeeking to turn FALSE */
+static BOOL wait_not_seeking(IMFMediaEngineEx *e, DWORD ms)
+{
+    DWORD end = GetTickCount() + ms;
+    while (IMFMediaEngineEx_IsSeeking(e)) {
+        if ((LONG)(end - GetTickCount()) <= 0) return FALSE;
+        Sleep(5);
+    }
+    return TRUE;
+}
+
+/* Play and Pause back to back while a paused seek runs (regression: the seek never ended, IsSeeking stayed
+ * TRUE and a later Play sent PLAYING with the session still paused) */
+static void test_paused_seek_play_pause(void)
+{
+    static Notify n;
+    IMFMediaEngineEx *e;
+    ULONG before;
+    int i, k, ticks;
+    nt_init(&n);
+    e = engine(&n, DXGI_FORMAT_B8G8R8A8_UNORM, NULL, 0);
+    if (!e) return;
+    CHECKHR(set_source(e, full(L"mfeng.mp4")), S_OK);
+    CHECK(nt_wait(&n, MF_MEDIA_ENGINE_EVENT_CANPLAY, 0, 10000) >= 0);
+    for (i = 0; i < 6; i++) {
+        double t = i & 1 ? 0.4 : 1.2;
+        nt_reset(&n);
+        CHECKHR(IMFMediaEngineEx_SetCurrentTime(e, t), S_OK);
+        CHECKHR(IMFMediaEngineEx_Play(e), S_OK);
+        CHECKHR(IMFMediaEngineEx_Pause(e), S_OK);
+        CHECK(nt_wait(&n, MF_MEDIA_ENGINE_EVENT_SEEKED, 0, 3000) >= 0);
+        if (!wait_not_seeking(e, 3000)) { printf("FAIL: round %d: still seeking\n", i); fails++; }
+        CHECK(IMFMediaEngineEx_IsPaused(e));
+        CHECK(fabs(IMFMediaEngineEx_GetCurrentTime(e) - t) < 0.01);
+    }
+    /* paused at 0.4 (or near it): Play presents frames up to the end */
+    before = frames_rendered(e);
+    nt_reset(&n);
+    CHECKHR(IMFMediaEngineEx_Play(e), S_OK);
+    CHECK(nt_wait(&n, MF_MEDIA_ENGINE_EVENT_PLAYING, 0, 3000) >= 0);
+    for (k = ticks = 0; k < 600 && nt_find(&n, MF_MEDIA_ENGINE_EVENT_ENDED, 0) < 0; k++) {
+        LONGLONG pts;
+        if (IMFMediaEngineEx_OnVideoStreamTick(e, &pts) == S_OK) ticks++;
+        Sleep(5);
+    }
+    CHECK(nt_wait(&n, MF_MEDIA_ENGINE_EVENT_ENDED, 0, 3000) >= 0);
+    k = (int)(frames_rendered(e) - before);
+    if (k < 8 || !ticks) { printf("FAIL: %d frames rendered, %d ticks after Play\n", k, ticks); fails++; }
+    IMFMediaEngineEx_Shutdown(e);
+    IMFMediaEngineEx_Release(e);
+}
+
+/* a paused seek past the end of a shorter video track (mfeng_short.mp4: 1 s red video, 4 s audio): no frame
+ * comes, so the seek ends after a short wait with the last frame, paused, and Play starts at the target
+ * (regression: the session played on muted until the audio ended, and Play resumed that far) */
+static void test_paused_seek_no_frame(void)
+{
+    static Notify n;
+    IMFMediaEngineEx *e;
+    IWICBitmap *bmp;
+    DWORD start, took, v;
+    double now;
+    nt_init(&n);
+    e = engine(&n, DXGI_FORMAT_B8G8R8A8_UNORM, NULL, 0);
+    bmp = wic_bitmap(64, 48, &GUID_WICPixelFormat32bppBGRA);
+    if (!e || !bmp) return;
+    CHECKHR(set_source(e, full(L"mfeng_short.mp4")), S_OK);
+    CHECK(nt_wait(&n, MF_MEDIA_ENGINE_EVENT_CANPLAY, 0, 10000) >= 0);
+    nt_reset(&n);
+    start = GetTickCount();
+    CHECKHR(IMFMediaEngineEx_SetCurrentTime(e, 2.0), S_OK);
+    CHECK(nt_wait(&n, MF_MEDIA_ENGINE_EVENT_SEEKED, 0, 3000) >= 0);
+    CHECK(wait_not_seeking(e, 3000));
+    took = GetTickCount() - start;
+    if (took > 1500) { printf("FAIL: the seek took %lu ms\n", (unsigned long)took); fails++; }
+    CHECK(IMFMediaEngineEx_IsPaused(e));
+    CHECK(fabs(IMFMediaEngineEx_GetCurrentTime(e) - 2.0) < 0.01);
+    CHECK(wait_frame_at(e, 0.9, 1000) == 9000000);   /* the last frame, before the target */
+    CHECKHR(IMFMediaEngineEx_TransferVideoFrame(e, (IUnknown *)bmp, NULL, NULL, NULL), S_OK);
+    v = wic_pixel(bmp, 32, 24); CHECK(IS_RED(v));
+    Sleep(300);
+    CHECK(fabs(IMFMediaEngineEx_GetCurrentTime(e) - 2.0) < 0.01);
+    nt_reset(&n);
+    CHECKHR(IMFMediaEngineEx_Play(e), S_OK);
+    CHECK(nt_wait(&n, MF_MEDIA_ENGINE_EVENT_PLAYING, 0, 3000) >= 0);
+    now = IMFMediaEngineEx_GetCurrentTime(e);
+    if (now < 1.99 || now > 2.25) { printf("FAIL: Play started at %.3f, not 2.0\n", now); fails++; }
+    CHECK(nt_wait(&n, MF_MEDIA_ENGINE_EVENT_ENDED, 0, 5000) >= 0);
+    IMFMediaEngineEx_Shutdown(e);
+    IMFMediaEngineEx_Release(e);
+    IWICBitmap_Release(bmp);
 }
 
 /* SetSourceFromByteStream, autoplay, and Shutdown from inside a callback */
@@ -1276,6 +1432,9 @@ int main(int argc, char **argv)
             test_audio_mode();
             test_bad_source();
             test_frame_server_wic();
+            test_paused_seeks();
+            test_paused_seek_play_pause();
+            test_paused_seek_no_frame();
             test_byte_stream_autoplay();
         }
     }

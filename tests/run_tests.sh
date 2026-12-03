@@ -1298,6 +1298,8 @@ if want mfengine; then
 if command -v ffmpeg >/dev/null && [ -n "$HAVE_AV" ]; then
     (cd $T && ffmpeg -loglevel error -y -f lavfi -i "color=c=red:s=64x48:r=10:d=1[r];color=c=blue:s=64x48:r=10:d=1[b];[r][b]concat=n=2:v=1:a=0" \
         -f lavfi -i sine=frequency=440:sample_rate=44100 -t 2 -ac 2 -c:v libx264 -g 5 -pix_fmt yuv420p -c:a aac mfeng.mp4 \
+        && ffmpeg -loglevel error -y -f lavfi -i color=c=red:s=64x48:r=10:d=1 -f lavfi -i sine=frequency=440:sample_rate=44100:duration=4 \
+            -ac 2 -c:v libx264 -g 5 -pix_fmt yuv420p -c:a aac mfeng_short.mp4 \
         && echo "not a media file" > notmedia.txt)
     run "mfengine playback (FFmpeg: load events in order on the engine's thread, audio mode to the end, frame server into WIC bitmaps with letterboxing, paused seek, loop, autoplay from a byte stream, bad sources)" "MFENGINE MEDIA OK" \
         env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania mfengine.exe media
