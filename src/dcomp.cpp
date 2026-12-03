@@ -9,14 +9,16 @@
  *
  * Content: DirectComposition surfaces (IDCompositionSurface / IDCompositionVirtualSurface: a D3D11 texture
  * of ours on the device's rendering device, drawn between BeginDraw and EndDraw, kept between draws) and
- * DXGI swapchains made for composition (IDXGIFactory2::CreateSwapChainForComposition: DXVK's "dummy"
- * composition swapchains, which present to no window; src/proton.cpp turns them on). A swapchain's frames
- * reach the screen when it presents: its Present/Present1 go through this file (the swapchain object gets
- * a copy of its vtable with those two entries replaced while it is the content of a visual; the copy keeps
- * every other entry, including the destructors, and the original goes back when it is no visual's content
- * any more), which composes the targets that show it, on the presenting thread (the device may be
- * single-threaded, as Chromium's is). A Commit composes every target of the device.
- *
+ * DXGI swapchains made for composition (IDXGIFactory2::CreateSwapChainForComposition: DXVK has none, so the
+ * first DComp device puts ours into that one entry of the loaded dxgi.dll's factory class vtable, once per
+ * process; every other entry, and devices that are not D3D11, stay DXGI's). Such a swapchain presents to no
+ * window: its Present copies the frame into a front texture and composes the targets that show it, on the
+ * presenting thread (the device may be single-threaded, as Chromium's is). A Commit composes the device's
+ * targets changed since (or whose window was resized). One compose + present per target at a time, in order.
+ * The hook goes in when a running program loads dcomp.dll (Godot makes its swapchain before its DComp device), else
+ * at the first DComp device (a load-time import: Chromium and ANGLE make the device first). D3D12 command
+ * queues get a swapchain of their own (D12: copied into a window swapchain of the queue's). Composing uses the content device's immediate context: Commit
+ * on the rendering thread, or with multithread protection on (ID3D11Multithread), as for any D3D11 use.
  * Composition (below, "composition"): 2D affine transforms and offsets, rectangle clips (as bounding boxes in
  * the target; IDCompositionRectangleClip objects without rounded corners), inherited opacity, premultiplied
  * alpha, the visual order of AddVisual; copies where they suffice, quads drawn otherwise. Not done: 3D
@@ -237,6 +239,7 @@ TT_GUID(IID_tt_dcomp_swapchain, 0x7a1e0d0c, 0x5b9e, 0x4c61, 0x9f, 0x2d, 0x10, 0x
 constexpr HRESULT DXGI_ERROR_INVALID_CALL_ = (HRESULT)0x887A0001;
 constexpr HRESULT DXGI_ERROR_NOT_FOUND_ = (HRESULT)0x887A0002;
 constexpr HRESULT DXGI_ERROR_FRAME_STATISTICS_DISJOINT_ = (HRESULT)0x887A000B;
+constexpr HRESULT DXGI_ERROR_WAS_STILL_DRAWING_ = (HRESULT)0x887A000A;
 struct Rational { UINT num, den; };
 struct ModeDesc { UINT w, h; Rational rate; UINT format, scanline, scaling; };
 struct SwapDesc { ModeDesc mode; UINT count_s, quality_s, usage, buffers; HWND window; BOOL windowed; UINT effect, flags; };
@@ -285,7 +288,22 @@ struct IDXGISwapChain4_ : tt::IUnknown {
     virtual HRESULT WINAPI SetHDRMetaData(UINT type, UINT size, void *data) = 0;
 };
 struct SwapChain;
-void compose_showing(SwapChain *sc, UINT sync);
+bool compose_showing(SwapChain *sc, UINT sync, bool nowait);
+/* a composition swapchain of a D3D12 command queue (VKD3D-Proton): its buffers are resources of ours on the
+ * queue's device; a present copies the current one, on the program's queue, into a window swapchain (made through
+ * dxgi.dll for that queue: VKD3D-Proton's) on the window of the target that shows it, at the visual's offset
+ * (translations only; opaque: a window swapchain has no alpha). Godot 4.4/4.5's D3D12 driver needs it (it has no
+ * other path once DirectComposition is there; H2 regression of topic 107). Limit: one D3D12 swapchain per target and
+ * nothing else in it (a second window swapchain on the same HWND is refused or takes the surface) */
+struct D12 {
+    void *queue = NULL, *dev = NULL, *bufs[16] = {}, *alloc[3] = {}, *list = NULL, *fence = NULL;   /* referenced */
+    uint64_t fv = 0, slot_fv[3] = {}; UINT index = 0, frame = 0; HANDLE ev = NULL;
+    void *win = NULL; HWND hwnd = NULL; UINT ww = 0, wh = 0, wfmt = 0; bool warned = false;   /* wfmt: win's format */
+};
+void d12_free(D12 *d);
+HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags);
+HRESULT d12_resize(SwapChain *sc, UINT count, UINT w, UINT h, UINT fmt, UINT flags);
+bool shown_busy(SwapChain *sc);
 template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
 bool fmt_composable(UINT f) { return f == 87 /* B8G8R8A8 */ || f == 28 /* R8G8B8A8 */ || f == 10 /* R16G16B16A16_FLOAT */ || f == 24 /* R10G10B10A2 */; }
 /* a texture for a swapchain buffer: render target and shader resource (+ unordered access if asked) */
@@ -305,6 +323,7 @@ struct SwapChain final : IDXGISwapChain4_ {
     M3x2 matrix = { 1, 0, 0, 1, 0, 0 };
     RGBA bg = { 0, 0, 0, 0 };
     HANDLE waitable = NULL;   /* the frame latency semaphore (DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) */
+    D12 *d12 = NULL;          /* made with a D3D12 command queue (dev, back, front: NULL) */
     struct Priv { GUID g; std::vector<uint8_t> data; tt::IUnknown *u; };
     std::vector<Priv> priv;
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -313,6 +332,7 @@ struct SwapChain final : IDXGISwapChain4_ {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
         if (!r) {
             for (Priv &p : priv) if (p.u) p.u->Release();
+            if (d12) d12_free(d12);
             rel(back); rel(front); rel(output); rel(factory); rel(dev);
             if (waitable) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(waitable);
             delete this;
@@ -367,11 +387,16 @@ struct SwapChain final : IDXGISwapChain4_ {
         return S_OK;
     }
     HRESULT WINAPI GetParent(const GUID &iid, void **out) override { if (!out) return E_INVALIDARG; return qi(factory, iid, out); }
-    HRESULT WINAPI GetDevice(const GUID &iid, void **out) override { if (!out) return E_INVALIDARG; return qi(dev, iid, out); }
+    HRESULT WINAPI GetDevice(const GUID &iid, void **out) override { if (!out) return E_INVALIDARG; return qi(d12 ? d12->queue : dev, iid, out); }   /* (D3D12: the queue, as DXGI answers) */
     HRESULT present(UINT sync, UINT flags, const PresentParams *p)
     {
         if (sync > 4) return DXGI_ERROR_INVALID_CALL_;
+        /* tearing: only with sync 0 and a swapchain made for it, as DXGI checks (review 107 R-L8) */
+        if ((flags & 0x200 /* DXGI_PRESENT_ALLOW_TEARING */) && (sync || !(desc.flags & 0x800 /* DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING */))) return DXGI_ERROR_INVALID_CALL_;
         if (flags & 1 /* DXGI_PRESENT_TEST */) return S_OK;
+        if (d12) return d12_present(this, sync, flags);
+        bool nowait = flags & 8 /* DXGI_PRESENT_DO_NOT_WAIT */;
+        if (nowait && shown_busy(this)) return DXGI_ERROR_WAS_STILL_DRAWING_;   /* a window it is shown in is being presented by another thread: it would wait */
         void *ctx = NULL;
         vf<void (WINAPI *)(void *, void **)>(dev, DEV_GetImmediateContext)(dev, &ctx);
         if (!ctx) return DXGI_ERROR_INVALID_CALL_;
@@ -391,7 +416,7 @@ struct SwapChain final : IDXGISwapChain4_ {
             presents++;
         }
         rel(ctx);
-        compose_showing(this, sync);
+        compose_showing(this, sync, nowait);   /* (a target that turned busy since the check above: composed by its presenter) */
         if (waitable) k32<BOOL (WINAPI *)(HANDLE, LONG, LONG *)>("ReleaseSemaphore")(waitable, 1, NULL);
         return S_OK;
     }
@@ -403,6 +428,7 @@ struct SwapChain final : IDXGISwapChain4_ {
         *out = NULL;
         /* flip model on D3D11: buffer 0 is the one the program draws into */
         if (i >= desc.buffers) return DXGI_ERROR_INVALID_CALL_;
+        if (d12) return qi(d12->bufs[i], iid, out);   /* D3D12: every buffer, the program draws into GetCurrentBackBufferIndex's */
         if (i) return DXGI_ERROR_INVALID_CALL_;
         Lock l;
         return qi(back, iid, out);
@@ -419,6 +445,7 @@ struct SwapChain final : IDXGISwapChain4_ {
     HRESULT WINAPI ResizeBuffers(UINT count, UINT w, UINT h, UINT fmt, UINT flags) override
     {
         if (count == 1 || count > 16 || (fmt && !fmt_composable(fmt)) || w > 16384 || h > 16384) return DXGI_ERROR_INVALID_CALL_;
+        if (d12) return d12_resize(this, count, w, h, fmt, flags);
         Lock l;
         /* the program must have let go of buffer 0 (as DXGI requires) */
         ref(back);
@@ -480,7 +507,7 @@ struct SwapChain final : IDXGISwapChain4_ {
         Lock l; matrix = *m; return S_OK;
     }
     HRESULT WINAPI GetMatrixTransform(M3x2 *m) override { if (!m) return E_INVALIDARG; Lock l; *m = matrix; return S_OK; }
-    UINT WINAPI GetCurrentBackBufferIndex() override { return 0; }
+    UINT WINAPI GetCurrentBackBufferIndex() override { return d12 ? d12->index : 0; }
     HRESULT WINAPI CheckColorSpaceSupport(UINT cs, UINT *support) override
     {
         if (!support) return E_INVALIDARG;
@@ -503,6 +530,81 @@ SwapChain *as_swapchain(tt::IUnknown *p)
     ((tt::IUnknown *)o)->Release();
     return static_cast<SwapChain *>((IDXGISwapChain4_ *)o);
 }
+/* ------------------------------------------------------------------ D3D12 (see D12) */
+TT_GUID(IID_ID3D12CommandQueue, 0x0ec870a6, 0x5d7e, 0x4c22, 0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed);
+TT_GUID(IID_ID3D12Device, 0x189819f1, 0x1db6, 0x4b57, 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7);
+TT_GUID(IID_ID3D12Resource, 0x696442be, 0xa72e, 0x4059, 0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad);
+TT_GUID(IID_ID3D12CommandAllocator, 0x6102dee4, 0xaf59, 0x4b09, 0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24);
+TT_GUID(IID_ID3D12GraphicsCommandList, 0x5b160d0f, 0xac1b, 0x4185, 0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55);
+TT_GUID(IID_ID3D12Fence, 0x0a753dcf, 0xc4d8, 0x4b91, 0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76);
+/* vtable slots (d3d12.h, checked against mingw's headers) */
+enum { Q_GetDevice = 7, Q_ExecuteCommandLists = 10, Q_Signal = 14, D12_CreateCommandAllocator = 9, D12_CreateCommandList = 12,
+       D12_CreateCommittedResource = 27, D12_CreateFence = 36, CL_Close = 9, CL_Reset = 10, CL_CopyTextureRegion = 16,
+       CL_ResourceBarrier = 26, CA_Reset = 8, FN_GetCompletedValue = 8, FN_SetEventOnCompletion = 9, SC3_GetCurrentBackBufferIndex = 36 };
+struct HeapProps { UINT type, cpu_page, pool, creation_mask, visible_mask; };
+struct ResDesc { UINT dim; alignas(8) uint64_t align; alignas(8) uint64_t width; UINT height; uint16_t depth, mips; UINT format, count, quality, layout, flags; };
+struct Barrier { UINT type, flags; void *res; UINT sub, before, after; };
+struct CopyLoc { void *res; UINT type; alignas(8) UINT sub; UINT pad[7]; };
+static_assert(sizeof(ResDesc) == 56 && sizeof(HeapProps) == 20 && sizeof(Barrier) == (sizeof(void *) == 8 ? 32 : 24) && sizeof(CopyLoc) == (sizeof(void *) == 8 ? 48 : 40));
+enum { RS_PRESENT = 0, RS_COPY_DEST = 0x400, RS_COPY_SOURCE = 0x800 };
+int d12_fail_at = -1;   /* test hook: the next d12_buffers fails at this buffer */
+bool d12_buffers(SwapChain *sc)
+{
+    D12 *d = sc->d12;
+    HeapProps hp = { 1 /* DEFAULT */, 0, 0, 0, 0 };
+    ResDesc rd = { 3 /* TEXTURE2D */, 0, sc->desc.w, sc->desc.h, 1, 1, sc->desc.format, 1, 0, 0, 1u /* ALLOW_RENDER_TARGET */ | (sc->desc.usage & 0x400 ? 4u : 0u) };
+    for (UINT i = 0; i < sc->desc.buffers; i++)
+        if (vf<HRESULT (WINAPI *)(void *, const HeapProps *, UINT, const ResDesc *, UINT, const void *, const GUID *, void **)>(d->dev, D12_CreateCommittedResource)(d->dev, &hp, 0, &rd, RS_PRESENT, NULL, &IID_ID3D12Resource, &d->bufs[i]) < 0
+            || ((int)i == __atomic_load_n(&d12_fail_at, __ATOMIC_RELAXED) && __atomic_exchange_n(&d12_fail_at, -1, __ATOMIC_RELAXED) == (int)i)) {
+            for (void *&b : d->bufs) { rel(b); b = NULL; }   /* none or all: Present and GetBuffer refuse without them */
+            return false;
+        }
+    return true;
+}
+bool d12_init(SwapChain *sc)
+{
+    D12 *d = sc->d12;
+    if (vf<HRESULT (WINAPI *)(void *, const GUID *, void **)>(d->queue, Q_GetDevice)(d->queue, &IID_ID3D12Device, &d->dev) < 0 || !d->dev) { d->dev = NULL; return false; }
+    if (vf<HRESULT (WINAPI *)(void *, uint64_t, UINT, const GUID *, void **)>(d->dev, D12_CreateFence)(d->dev, 0, 0, &IID_ID3D12Fence, &d->fence) < 0) { d->fence = NULL; return false; }
+    for (void *&a : d->alloc)
+        if (vf<HRESULT (WINAPI *)(void *, UINT, const GUID *, void **)>(d->dev, D12_CreateCommandAllocator)(d->dev, 0 /* DIRECT */, &IID_ID3D12CommandAllocator, &a) < 0) { a = NULL; return false; }
+    if (vf<HRESULT (WINAPI *)(void *, UINT, UINT, void *, void *, const GUID *, void **)>(d->dev, D12_CreateCommandList)(d->dev, 0, 0, d->alloc[0], NULL, &IID_ID3D12GraphicsCommandList, &d->list) < 0) { d->list = NULL; return false; }
+    vf<HRESULT (WINAPI *)(void *)>(d->list, CL_Close)(d->list);
+    d->ev = k32<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("CreateEventW")(NULL, FALSE, FALSE, NULL);
+    return d->ev && d12_buffers(sc);
+}
+/* the queue is done with our copies up to value v */
+void d12_wait(D12 *d, uint64_t v)
+{
+    if (!d->fence || !v || vf<uint64_t (WINAPI *)(void *)>(d->fence, FN_GetCompletedValue)(d->fence) >= v) return;
+    if (vf<HRESULT (WINAPI *)(void *, uint64_t, HANDLE)>(d->fence, FN_SetEventOnCompletion)(d->fence, v, d->ev) >= 0)
+        k32<DWORD (WINAPI *)(HANDLE, DWORD)>("WaitForSingleObject")(d->ev, 5000);
+}
+void d12_free(D12 *d)
+{
+    d12_wait(d, d->fv);
+    for (void *b : d->bufs) rel(b);
+    for (void *a : d->alloc) rel(a);
+    rel(d->list); rel(d->win); rel(d->fence); rel(d->dev); rel(d->queue);
+    if (d->ev) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(d->ev);
+    delete d;
+}
+HRESULT d12_resize(SwapChain *sc, UINT count, UINT w, UINT h, UINT fmt, UINT flags)
+{
+    D12 *d = sc->d12;
+    d12_wait(d, d->fv);   /* (up to 5 s: not under the lock) */
+    Lock l;
+    for (UINT i = 0; i < sc->desc.buffers; i++) if (d->bufs[i]) { ref(d->bufs[i]); if (rel(d->bufs[i]) > 1) return DXGI_ERROR_INVALID_CALL_; }   /* the program must have let go of them */
+    for (void *&b : d->bufs) { rel(b); b = NULL; }
+    if (count) sc->desc.buffers = count;
+    if (w) sc->desc.w = w;
+    if (h) sc->desc.h = h;
+    if (fmt) sc->desc.format = fmt;
+    sc->desc.flags = (sc->desc.flags & 0x40) | (flags & ~0x40u);
+    sc->src_w = sc->desc.w; sc->src_h = sc->desc.h;
+    d->index = 0;
+    return d12_buffers(sc) ? S_OK : E_OUTOFMEMORY;
+}
 typedef HRESULT (WINAPI *create_for_composition_t)(void *, tt::IUnknown *, const SwapDesc1 *, void *, void **);
 create_for_composition_t dxvk_create_for_composition;   /* DXVK's own entry (for devices that are not D3D11) */
 enum { FAC_CreateSwapChainForComposition = 24 };
@@ -511,21 +613,27 @@ HRESULT WINAPI hk_create_for_composition(void *factory, tt::IUnknown *device, co
     if (!out) return DXGI_ERROR_INVALID_CALL_;
     *out = NULL;
     if (!device || !d) return DXGI_ERROR_INVALID_CALL_;
-    void *d3d = NULL;
-    if (qi(device, IID_ID3D11Device, &d3d) < 0 || !d3d)   /* a D3D12 command queue: DXVK's answer (E_NOTIMPL) */
-        return dxvk_create_for_composition(factory, device, d, output, out);
+    void *d3d = NULL, *queue = NULL;
+    if ((qi(device, IID_ID3D11Device, &d3d) < 0 || !d3d) && (qi(device, IID_ID3D12CommandQueue, &queue) < 0 || !queue))
+        return dxvk_create_for_composition(factory, device, d, output, out);   /* neither: DXGI's answer */
     /* as DXGI checks a composition swapchain: flip model, stretch, 2-16 buffers, a size, no multisampling */
     bool ok = (d->effect == 3 /* FLIP_SEQUENTIAL */ || d->effect == 4 /* FLIP_DISCARD */) && d->scaling == 0 /* STRETCH */
         && d->buffers >= 2 && d->buffers <= 16 && d->w && d->h && d->w <= 16384 && d->h <= 16384 && d->count_s == 1 && !d->quality_s
         && !d->stereo && d->alpha != 2 /* STRAIGHT */ && d->alpha <= 3 && fmt_composable(d->format);
-    if (!ok) { rel(d3d); TT_TRACE("dcomp: CreateSwapChainForComposition %ux%u format %u effect %u buffers %u refused\n", d->w, d->h, d->format, d->effect, d->buffers); return DXGI_ERROR_INVALID_CALL_; }
+    if (!ok) { rel(d3d); rel(queue); TT_TRACE("dcomp: CreateSwapChainForComposition %ux%u format %u effect %u buffers %u refused\n", d->w, d->h, d->format, d->effect, d->buffers); return DXGI_ERROR_INVALID_CALL_; }
     SwapChain *sc = new SwapChain();
     sc->dev = d3d; sc->factory = factory; ref(factory); sc->output = output; ref(output);
     sc->desc = *d; sc->src_w = d->w; sc->src_h = d->h;
-    sc->back = sc_texture(d3d, d->w, d->h, d->format, d->usage);
-    sc->front = sc->back ? sc_texture(d3d, d->w, d->h, d->format, 0) : NULL;
+    if (queue) {
+        sc->d12 = new D12(); sc->d12->queue = queue;
+        if (!d12_init(sc)) { sc->Release(); return E_OUTOFMEMORY; }
+    } else {
+        sc->back = sc_texture(d3d, d->w, d->h, d->format, d->usage);
+        sc->front = sc->back ? sc_texture(d3d, d->w, d->h, d->format, 0) : NULL;
+        if (!sc->back || !sc->front) { sc->Release(); return E_OUTOFMEMORY; }
+    }
     if (d->flags & 0x40) sc->waitable = k32<HANDLE (WINAPI *)(void *, LONG, LONG, const WCHAR *)>("CreateSemaphoreW")(NULL, 1, 16, NULL);
-    if (!sc->back || !sc->front || ((d->flags & 0x40) && !sc->waitable)) { sc->Release(); return E_OUTOFMEMORY; }
+    if ((d->flags & 0x40) && !sc->waitable) { sc->Release(); return E_OUTOFMEMORY; }
     *out = static_cast<IDXGISwapChain4_ *>(sc);
     TT_TRACE("dcomp: composition swapchain %p %ux%u format %u\n", (void *)sc, d->w, d->h, d->format);
     return S_OK;
@@ -835,6 +943,11 @@ struct Target final : Obj<IDCompTarget> {
     void *bb = NULL, *rtv = NULL;            /* chain's buffer 0 and its render target view (kept: review 107 M3) */
     UINT cw = 0, ch = 0;
     uint64_t composed_gen = 0;               /* core->gen when last composed */
+    /* one compose + present of chain at a time, in order (review 107 R-M2): set under the lock when compose hands the
+     * chain out, cleared under the lock after its Present; others wait (idle_cv). pending: a compose that could not
+     * wait (DO_NOT_WAIT, or the wait timed out), done by the presenting thread after its present. */
+    bool presenting = false, pending = false;
+    LONG in_present = 0;   /* presents of chain under way (test hook: never more than one) */
     using Obj::Obj;
     void destroy() override
     {
@@ -878,7 +991,7 @@ HRESULT WINAPI Visual::SetClipO(tt::IUnknown *c)
         if (c->QueryInterface(IID_IDCompositionRectangleClip, &x) < 0 || !x) return E_INVALIDARG;
         ((tt::IUnknown *)x)->Release();
         rc = static_cast<RectClip *>(ours<IDCompRectClip>(c));
-        if (!rc) return E_INVALIDARG;
+        if (!rc || rc->core != core) return E_INVALIDARG;   /* another device's clip: refused, as on Windows (review 107 R-L5) */
         rc->AddRef();
     }
     if (clipobj) clipobj->Release();
@@ -892,7 +1005,7 @@ HRESULT WINAPI Visual::SetContent(tt::IUnknown *c)
     if (c) {
         void *x = NULL;
         Surface *s = NULL;
-        if (c->QueryInterface(IID_IDCompositionSurface, &x) >= 0 && x) { ((tt::IUnknown *)x)->Release(); s = static_cast<Surface *>(ours<IDCompVirtualSurface>(c)); if (!s) return E_INVALIDARG; }
+        if (c->QueryInterface(IID_IDCompositionSurface, &x) >= 0 && x) { ((tt::IUnknown *)x)->Release(); s = static_cast<Surface *>(ours<IDCompVirtualSurface>(c)); if (!s || s->core != core) return E_INVALIDARG; }   /* (R-L5) */
         else if (as_swapchain(c)) sc = true;
         else return E_INVALIDARG;   /* a swapchain not made for composition (a window's, or another DXGI's): shown by nobody (review 107 H2) */
     }
@@ -985,7 +1098,7 @@ void collect(Visual *v, const Aff &parent, RECT clip, float opacity, std::vector
         UINT w = 0, h = 0;
         if (v->content_sc) {
             SwapChain *sc = as_swapchain(v->content);
-            if (sc && sc->presents) {   /* nothing presented yet: nothing shown */
+            if (sc && sc->presents && !sc->d12) {   /* nothing presented yet: nothing shown (D3D12: presented by d12_present) */
                 tex = sc->front; ref(tex); d = sc->dev; ref(d);
                 opaque = sc->desc.alpha != 1 /* PREMULTIPLIED */;
                 w = sc->src_w; h = sc->src_h;
@@ -1107,18 +1220,20 @@ bool target_chain(Target *t, void *dev)
     }
     return true;
 }
-uint64_t composed, drawn;   /* frames composed, items drawn as quads (test hook) */
+uint64_t composed, drawn, d12_made;   /* frames composed, items drawn as quads, D3D12 window swapchains made (test hook) */
 bool plain(const Item &it) { return it.m.a == 1 && it.m.d == 1 && it.m.b == 0 && it.m.c == 0 && it.m.e == floorf(it.m.e) && it.m.f == floorf(it.m.f); }
 bool is_bgra(UINT f) { return f == DXGI_FORMAT_B8G8R8A8_UNORM || f == 91 /* B8G8R8A8_UNORM_SRGB */; }
-/* under the lock: t's tree into its swapchain; the swapchain to present (referenced, outside the lock: its
- * present may wait for a refresh, review 107 M3), NULL: nothing composed (t stays as it was) */
+/* under the lock, t not presenting: t's tree into its swapchain; the swapchain to present (referenced, outside the
+ * lock: its present may wait for a refresh, review 107 M3), NULL: nothing composed (t stays as it was). A tree
+ * that became empty (or shows nothing) is cleared once (review 107 R-L6). */
 void *compose(Target *t)
 {
-    if (!t->root) return NULL;
+    if (!t->root && !t->chain) return NULL;
     std::vector<Item> items;
     void *dev = NULL, *out = NULL;
     bool busy = false;
-    collect(t->root, Aff{ 1, 0, 0, 1, 0, 0 }, everything, 1.0f, items, &dev, 0, &busy);
+    if (t->root) collect(t->root, Aff{ 1, 0, 0, 1, 0, 0 }, everything, 1.0f, items, &dev, 0, &busy);
+    if (!busy && !dev && t->chain) { dev = t->chain_dev; ref(dev); }
     if (busy) TT_TRACE("dcomp: target %p: a surface is being drawn, composed at the next commit\n", (void *)t);
     if (!busy && dev && target_chain(t, dev)) {
         void *bb = t->bb, *rtv = t->rtv, *ctx = NULL;
@@ -1192,10 +1307,6 @@ void *compose(Target *t)
     rel(dev);
     return out;
 }
-void present_chains(std::vector<void *> &chains, UINT sync)
-{
-    for (void *c : chains) { vf<HRESULT (WINAPI *)(void *, UINT, UINT)>(c, SC_Present)(c, sync, 0); rel(c); }
-}
 bool shows(Visual *v, void *sc, int depth)
 {
     if (depth > 256) return false;
@@ -1203,30 +1314,172 @@ bool shows(Visual *v, void *sc, int depth)
     for (Visual *k : v->kids) if (shows(k, sc, depth + 1)) return true;
     return false;
 }
-/* a composition swapchain presented: the targets showing it, with its sync interval */
-void compose_showing(SwapChain *sc, UINT sync)
+/* one compose + present per target at a time (review 107 R-M2): a second thread composing, presenting or resizing
+ * the same target waits for the first one's present (so frames reach the window in order and nobody draws into or
+ * resizes a chain being presented), up to 0.5 s (a present that hangs); one that cannot wait leaves its compose to
+ * the presenting thread (pending): deferred, not dropped. */
+pthread_cond_t idle_cv = PTHREAD_COND_INITIALIZER;
+uint64_t waited, overlaps;   /* test hook: waits for another thread's present; presents of one target at once (must stay 0) */
+struct Out { Target *t; void *chain; };
+/* under the lock, held once (the wait releases it): the targets pick() chooses, composed */
+template <class P> std::vector<Out> compose_targets(P pick, bool nowait)
 {
-    std::vector<void *> chains;
+    std::vector<Target *> v;
+    struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl);
+    dl.tv_nsec += 500000000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
+    for (bool counted = false;;) {
+        v.clear();   /* again after every wait: targets may have gone (destroyed) or changed meanwhile */
+        bool busy = false;
+        for (Target *t : targets) if (pick(t)) { v.push_back(t); busy |= t->presenting; }
+        if (!busy || nowait) break;
+        if (!counted) { waited++; counted = true; }
+        if (pthread_cond_timedwait(&idle_cv, &lock, &dl)) break;
+    }
+    std::vector<Out> out;
+    for (Target *t : v) {
+        if (t->presenting) { t->pending = true; continue; }
+        if (void *c = compose(t)) { t->presenting = true; t->AddRef(); out.push_back({ t, c }); }
+    }
+    return out;
+}
+/* outside the lock: the composed chains presented, the program's sync interval for the first only (one wait for a
+ * refresh, review 107 R-L8); then each target is free again, or composed again if a compose was left to it */
+void present_targets(std::vector<Out> &out, UINT sync)
+{
+    for (Out &o : out) {
+        void *c = o.chain;
+        for (int n = 0; c; n++) {
+            if (__atomic_add_fetch(&o.t->in_present, 1, __ATOMIC_ACQ_REL) > 1) __atomic_add_fetch(&overlaps, 1, __ATOMIC_RELAXED);
+            vf<HRESULT (WINAPI *)(void *, UINT, UINT)>(c, SC_Present)(c, sync, 0);
+            __atomic_sub_fetch(&o.t->in_present, 1, __ATOMIC_ACQ_REL);
+            sync = 0;
+            rel(c); c = NULL;
+            Lock l;
+            o.t->presenting = false;
+            if (o.t->pending && n < 8) { o.t->pending = false; if ((c = compose(o.t))) o.t->presenting = true; }
+            if (!c) pthread_cond_broadcast(&idle_cv);
+        }
+        o.t->Release();
+    }
+}
+/* a composition swapchain presented: the targets showing it, with its sync interval; nowait (DXGI_PRESENT_DO_NOT_WAIT):
+ * false when one of them is being presented by another thread (nothing done: DXGI_ERROR_WAS_STILL_DRAWING) */
+bool shown_busy(SwapChain *sc)
+{
+    Lock l;
+    tt::IUnknown *me = static_cast<IDXGISwapChain4_ *>(sc);
+    for (Target *t : targets) if (t->presenting && t->root && shows(t->root, me, 0)) return true;
+    return false;
+}
+bool compose_showing(SwapChain *sc, UINT sync, bool nowait)
+{
+    std::vector<Out> out;
     {
         Lock l;
         tt::IUnknown *me = static_cast<IDXGISwapChain4_ *>(sc);
-        std::vector<Target *> v = targets;
-        for (Target *t : v) if (t->root && shows(t->root, me, 0)) if (void *c = compose(t)) chains.push_back(c);
+        out = compose_targets([me](Target *t) { return t->root && shows(t->root, me, 0); }, nowait);
     }
-    present_chains(chains, sync);
+    present_targets(out, sync);
+    return true;
 }
-/* the device's targets that changed since they were composed (a present of a swapchain shown there composed
- * them already: review 107 M3) */
-HRESULT core_commit(Core *c)
+/* the client size of t's window differs from its chain's (resized with an unchanged tree: review 107 R-L6) */
+bool resized(Target *t)
 {
-    std::vector<void *> chains;
+    if (!t->chain) return false;
+    tt_window *w = tt_window_get(t->hwnd);
+    if (!w || w->destroyed) return false;
+    return (UINT)std::max(0L, (long)(w->client.right - w->client.left)) != t->cw || (UINT)std::max(0L, (long)(w->client.bottom - w->client.top)) != t->ch;
+}
+/* where visual tree v shows swapchain sc: its offset in the target (translations only, see D12) */
+bool offset_of(Visual *v, void *sc, float x, float y, float *ox, float *oy, int depth)
+{
+    if (depth > 256 || !v->visible) return false;
+    x += v->m.dx + v->ox; y += v->m.dy + v->oy;
+    if (v->content == sc) { *ox = x; *oy = y; return true; }
+    for (Visual *k : v->kids) if (offset_of(k, sc, x, y, ox, oy, depth + 1)) return true;
+    return false;
+}
+/* a present of a D3D12 composition swapchain (on the program's thread; see D12) */
+HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
+{
+    D12 *d = sc->d12;
+    UINT slot = d->frame % 3;
+    if (!d->bufs[d->index]) return DXGI_ERROR_INVALID_CALL_;   /* a failed ResizeBuffers left none */
+    if ((flags & 8 /* DO_NOT_WAIT */) && d->fence && vf<uint64_t (WINAPI *)(void *)>(d->fence, FN_GetCompletedValue)(d->fence) < d->slot_fv[slot]) return DXGI_ERROR_WAS_STILL_DRAWING_;
+    HWND h = NULL; float fx = 0, fy = 0;
+    UINT cw = 0, ch = 0;
     {
         Lock l;
-        std::vector<Target *> v;
-        for (Target *t : targets) if (t->core == c && t->composed_gen != c->gen) v.push_back(t);
-        for (Target *t : v) if (void *ch = compose(t)) chains.push_back(ch);
+        tt::IUnknown *me = static_cast<IDXGISwapChain4_ *>(sc);
+        for (Target *t : targets) if (t->root && offset_of(t->root, me, 0, 0, &fx, &fy, 0)) { h = t->hwnd; break; }
+        tt_window *w = h ? tt_window_get(h) : NULL;
+        if (w && !w->destroyed) { cw = (UINT)std::max(0L, (long)(w->client.right - w->client.left)); ch = (UINT)std::max(0L, (long)(w->client.bottom - w->client.top)); }
+        fx += sc->matrix.dx; fy += sc->matrix.dy;
     }
-    present_chains(chains, 0);
+    if (!cw || !ch) h = NULL;
+    if (d->win && (d->hwnd != h || d->wfmt != sc->desc.format)) { d12_wait(d, d->fv); rel(d->win); d->win = NULL; d->hwnd = NULL; }   /* (shown elsewhere, or nowhere, or the format changed: a copy needs the same format) */
+    if (h && !d->win) {
+        SwapDesc1 wd = { cw, ch, sc->desc.format, FALSE, 1, 0, 0x20 /* RENDER_TARGET_OUTPUT */, std::max(2u, std::min(sc->desc.buffers, 3u)), 0 /* STRETCH */, 4 /* FLIP_DISCARD */, 0, sc->desc.flags & 0x800 /* ALLOW_TEARING */ };
+        HRESULT hr = vf<HRESULT (WINAPI *)(void *, void *, HWND, const SwapDesc1 *, const void *, void *, void **)>(sc->factory, FAC_CreateSwapChainForHwnd)(sc->factory, d->queue, h, &wd, NULL, NULL, &d->win);
+        if (hr < 0 || !d->win) {
+            d->win = NULL;
+            if (!d->warned) { d->warned = true; TT_TRACE("dcomp: no D3D12 swapchain on window %p: %#x\n", h, (unsigned)hr); }
+            h = NULL;
+        } else { d->hwnd = h; d->ww = cw; d->wh = ch; d->wfmt = sc->desc.format; __atomic_add_fetch(&d12_made, 1, __ATOMIC_RELAXED); TT_TRACE("dcomp: D3D12 composition swapchain %p shown in window %p (%ux%u)\n", (void *)sc, h, cw, ch); }
+    } else if (h && (cw != d->ww || ch != d->wh)) {
+        d12_wait(d, d->fv);
+        if (vf<HRESULT (WINAPI *)(void *, UINT, UINT, UINT, UINT, UINT)>(d->win, SC_ResizeBuffers)(d->win, 0, cw, ch, 0, sc->desc.flags & 0x800) >= 0) { d->ww = cw; d->wh = ch; }
+    }
+    HRESULT hr = S_OK;
+    void *dst = NULL;
+    if (h && d->win) {
+        void *sc3 = NULL;
+        UINT bi = 0;
+        if (qi(d->win, IID_IDXGISwapChain3, &sc3) >= 0 && sc3) { bi = vf<UINT (WINAPI *)(void *)>(sc3, SC3_GetCurrentBackBufferIndex)(sc3); rel(sc3); }
+        vf<HRESULT (WINAPI *)(void *, UINT, const GUID *, void **)>(d->win, SC_GetBuffer)(d->win, bi, &IID_ID3D12Resource, &dst);
+    }
+    if (dst) {
+        d12_wait(d, d->slot_fv[slot]);
+        void *src = d->bufs[d->index], *list = d->list;
+        vf<HRESULT (WINAPI *)(void *)>(d->alloc[slot], CA_Reset)(d->alloc[slot]);
+        vf<HRESULT (WINAPI *)(void *, void *, void *)>(list, CL_Reset)(list, d->alloc[slot], NULL);
+        Barrier b[2] = { { 0, 0, src, 0xFFFFFFFFu, RS_PRESENT, RS_COPY_SOURCE }, { 0, 0, dst, 0xFFFFFFFFu, RS_PRESENT, RS_COPY_DEST } };
+        vf<void (WINAPI *)(void *, UINT, const Barrier *)>(list, CL_ResourceBarrier)(list, 2, b);
+        /* the part of the buffer (its source size) that lands in the window */
+        LONG ox = (LONG)floorf(fx), oy = (LONG)floorf(fy);
+        LONG sx = std::max(0L, (long)-ox), sy = std::max(0L, (long)-oy), dx = std::max(0L, (long)ox), dy = std::max(0L, (long)oy);
+        LONG w = std::min((LONG)sc->src_w - sx, (LONG)d->ww - dx), hh = std::min((LONG)sc->src_h - sy, (LONG)d->wh - dy);
+        if (w > 0 && hh > 0) {
+            CopyLoc dl = { dst, 0 /* SUBRESOURCE_INDEX */, 0, {} }, sl = { src, 0, 0, {} };
+            Box box = { (UINT)sx, (UINT)sy, 0, (UINT)(sx + w), (UINT)(sy + hh), 1 };
+            vf<void (WINAPI *)(void *, const CopyLoc *, UINT, UINT, UINT, const CopyLoc *, const Box *)>(list, CL_CopyTextureRegion)(list, &dl, (UINT)dx, (UINT)dy, 0, &sl, &box);
+        }
+        std::swap(b[0].before, b[0].after); std::swap(b[1].before, b[1].after);
+        vf<void (WINAPI *)(void *, UINT, const Barrier *)>(list, CL_ResourceBarrier)(list, 2, b);
+        vf<HRESULT (WINAPI *)(void *)>(list, CL_Close)(list);
+        vf<void (WINAPI *)(void *, UINT, void *const *)>(d->queue, Q_ExecuteCommandLists)(d->queue, 1, &list);
+        vf<HRESULT (WINAPI *)(void *, void *, uint64_t)>(d->queue, Q_Signal)(d->queue, d->fence, ++d->fv);
+        d->slot_fv[slot] = d->fv;
+        d->frame++;
+        rel(dst);
+        hr = vf<HRESULT (WINAPI *)(void *, UINT, UINT)>(d->win, SC_Present)(d->win, sync, flags & 0x200 /* ALLOW_TEARING */);
+        __atomic_add_fetch(&composed, 1, __ATOMIC_RELAXED);
+    }
+    d->index = (d->index + 1) % sc->desc.buffers;
+    __atomic_add_fetch(&sc->presents, 1, __ATOMIC_RELAXED);
+    if (sc->waitable) k32<BOOL (WINAPI *)(HANDLE, LONG, LONG *)>("ReleaseSemaphore")(sc->waitable, 1, NULL);
+    return hr == (HRESULT)0x887A0005 /* DEVICE_REMOVED */ || hr == (HRESULT)0x887A0007 /* DEVICE_RESET */ ? hr : S_OK;
+}
+/* the device's targets that changed since they were composed (a present of a swapchain shown there composed
+ * them already: review 107 M3), or whose window was resized */
+HRESULT core_commit(Core *c)
+{
+    std::vector<Out> out;
+    {
+        Lock l;
+        out = compose_targets([c](Target *t) { return t->core == c && (t->composed_gen != c->gen || resized(t)); }, false);
+    }
+    present_targets(out, 0);
     return S_OK;
 }
 /* the refresh of the output of this process's focus window (the first one without), 60 Hz without outputs
@@ -1323,12 +1576,23 @@ HRESULT create(tt::IUnknown *dev, const GUID *iid, void **out)
 }
 }
 
-/* test hook (TITANIA_TEST_HOOKS=1): frames composed in this process; -3 without test hooks */
-static WINAPI int64_t tt_TitaniaDcompTest(void)
+/* the loader: dcomp.dll was loaded (a program that makes its composition swapchain before its DComp device: Godot's
+ * D3D12 driver; review 107 R-L7) */
+void tt_dcomp_attach(void)
+{
+    const char *env = getenv("TITANIA_DCOMP");
+    if (!env || strcmp(env, "0")) pthread_once(&hook_once, install_factory_hook);
+}
+
+/* test hook (TITANIA_TEST_HOOKS=1): 0: frames composed | items drawn << 32; 1: see below; -3 without test hooks */
+static WINAPI int64_t tt_TitaniaDcompTest(int what)
 {
     const char *v = getenv("TITANIA_TEST_HOOKS");
     if (!v || v[0] != '1') return -3;
     Lock l;
+    if (what == 1) return (int64_t)(waited | __atomic_load_n(&overlaps, __ATOMIC_RELAXED) << 32);   /* waits for another present, overlapping presents */
+    if (what >= 100) { __atomic_store_n(&d12_fail_at, what - 100, __ATOMIC_RELAXED); return 0; }
+    if (what == 2) return (int64_t)__atomic_load_n(&d12_made, __ATOMIC_RELAXED);
     return (int64_t)(composed | drawn << 32);
 }
 

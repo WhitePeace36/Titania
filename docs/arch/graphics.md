@@ -336,13 +336,25 @@ inherited opacity: plain BGRA ones (whole pixels, no scale, opaque or at the bot
 rest (and other formats) drawn as quads with premultiplied blending in a device context state of
 dcomp's own (`SwapDeviceContextState`; shaders precompiled to DXBC, `src/dcomp_quad.inc`).
 - Composition swapchains are dcomp's: DXVK has none (E_NOTIMPL, or a "dummy" one nobody shows), so
-  the first `DCompositionCreateDevice*` puts dcomp's `CreateSwapChainForComposition` into that one
-  entry of the loaded `dxgi.dll` factory class's vtable (only when the entry is dxgi.dll's own). With
+  dcomp puts its `CreateSwapChainForComposition` into that one entry of the loaded `dxgi.dll` factory
+  class's vtable (only when the entry is dxgi.dll's own) when a running program loads dcomp.dll (Godot
+  makes its swapchain before its DComp device), else at the first `DCompositionCreateDevice*`. With
   a D3D11 device it makes an `IDXGISwapChain4` whose buffer 0 is a texture of ours; `Present`/`Present1`
   copy it (the dirty rectangles) to a front texture and compose the targets showing the swapchain on
-  the presenting thread, with its sync interval. Other devices (a D3D12 queue) get DXVK's answer. A
-  visual takes only these swapchains as content (a window's swapchain is refused).
-- `Commit` composes the targets whose tree changed since they were composed; the target's present
+  the presenting thread, with its sync interval. With a D3D12 command queue (VKD3D-Proton) the buffers
+  are resources of ours on the queue's device; a present copies the current one on the program's queue
+  into a window swapchain of that queue on the showing target's window (translations only, opaque;
+  remade when the format changes): Godot 4.4/4.5's D3D12 driver has no other path. One D3D12 swapchain
+  per target and nothing else in that target: a second one, or D3D11 content beside it, makes a second
+  swapchain on the same window (refused, or it takes the window's surface). A visual takes only these swapchains as content (a
+  window's swapchain is refused).
+- One compose + present per target at a time (review 107 R-M2): a second thread composing, presenting
+  or resizing the same target waits for the first present (0.5 s at most, then the presenting thread
+  composes for it); `DXGI_PRESENT_DO_NOT_WAIT` gets `DXGI_ERROR_WAS_STILL_DRAWING` instead. Composing
+  uses the content device's immediate context: Commit on the rendering thread or with multithread
+  protection on.
+- `Commit` composes the targets whose tree changed since they were composed or whose window was
+  resized (an emptied tree is cleared once); the target's present
   runs outside dcomp's lock; a surface between `BeginDraw` and `EndDraw` holds its target's compose
   back to the next `Commit`. Frame statistics follow the focus window's output.
 - `TITANIA_DCOMP=0`: `DCompositionCreateDevice*` return E_NOTIMPL (Chromium then presents to its window).

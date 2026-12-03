@@ -80,6 +80,7 @@ typedef void (WINAPI *tls_cb_t)(PVOID, DWORD, PVOID);
 tt_module *tt_modules, *tt_main_module;
 unsigned tt_modlist_epoch, tt_modlist_readers[2];
 pthread_mutex_t tt_loader_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+static bool processes_attached;   /* tt_process_attach_all has run (the program runs) */
 static tt_export_table *export_tables;
 static tt_module *tls_modules[64];
 static int tls_module_count;
@@ -2130,6 +2131,10 @@ tt_module *tt_load_library(const char *name, DWORD *err)
         extern void tt_richedit_attach(const char *lname);
         tt_richedit_attach(lname);
     }
+    /* dcomp.dll loaded by a running program: composition swapchains are ours from now on (Godot makes its swapchain
+     * before its DComp device: review 107 R-L7). A load-time import (or a load from a DllMain at process start: this
+     * runs inside the start's pthread_once, LoadLibrary would wait for it): at its first DComp device. */
+    if (new_builtin && !strcmp(lname, "dcomp") && __atomic_load_n(&processes_attached, __ATOMIC_ACQUIRE)) { extern void tt_dcomp_attach(void); tt_dcomp_attach(); }
     return m;
 }
 
@@ -2672,6 +2677,7 @@ void tt_process_attach_all(void)
     loader_mirror_enter();
     for (tt_module *m = tt_modules; m; m = m->next) init_module(m);
     loader_mirror_leave();
+    __atomic_store_n(&processes_attached, true, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&tt_loader_lock);
 }
 
