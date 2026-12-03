@@ -635,13 +635,25 @@ static void wow64_migrate(const char *prefix, bool fresh)
     close(mfd);
 }
 
-static void prefix_init(void)
+/* the prefix's path as given: TITANIA_PREFIX, unset or empty the default (review 117 L7: one lookup for prefix_init,
+ * --native-path, the .msi and BattlEye paths and Wine's DOS program paths; "" meant "" in prefix_init alone) */
+static const char *prefix_path(char *buf, size_t n)
 {
     const char *p = getenv("TITANIA_PREFIX");
+    if (p && *p) return p;
+    const char *h = getenv("HOME");
+    snprintf(buf, n, "%s/.local/share/titania/default", h ? h : "/tmp");
+    return buf;
+}
+
+static void prefix_init(void)
+{
     char buf[PATH_MAX];
-    if (!p) { const char *h = getenv("HOME"); snprintf(buf, sizeof buf, "%s/.local/share/titania/default", h ? h : "/tmp"); p = buf; }
+    const char *p = prefix_path(buf, sizeof buf);
     mkdirs(p);
+    char *old = tt_prefix;   /* set early by a DOS program path (wine_cli_dos_program) */
     tt_prefix = realpath(p, NULL);
+    free(old);
     bool fresh = true;   /* a new prefix: no registry and no VC++ runtime state yet (src/redist.cpp) */
     for (const char *f : { "system.reg", "user.reg", "registry.gen", "vcredist.state" }) {
         snprintf(buf, sizeof buf, "%s/%s", tt_prefix, f);
@@ -4049,9 +4061,8 @@ static char *wine_cli_dos_program(const char *exe)
 {
     if (!isalpha((unsigned char)exe[0]) || exe[1] != ':' || (exe[2] != '\\' && exe[2] != '/') || !access(exe, F_OK)) return NULL;
     if (!tt_prefix) {
-        const char *p = getenv("TITANIA_PREFIX");
         char buf[PATH_MAX];
-        if (!p || !*p) { const char *h = getenv("HOME"); snprintf(buf, sizeof buf, "%s/.local/share/titania/default", h ? h : "/tmp"); p = buf; }
+        const char *p = prefix_path(buf, sizeof buf);
         char *rp = realpath(p, NULL);
         tt_prefix = rp ? rp : strdup(p);
     }
@@ -4201,9 +4212,8 @@ int main(int argc, char **argv)
             /* the Linux path of a Windows path in TITANIA_PREFIX, case resolved as a program's file
              * calls do; creates nothing (the Steam tool's getnativepath and run with C:\... paths) */
             if (ai + 1 >= argc) { fprintf(stderr, "titania: --native-path needs a path\n"); return 2; }
-            const char *p = getenv("TITANIA_PREFIX");
             char buf[PATH_MAX];
-            if (!p || !*p) { const char *h = getenv("HOME"); snprintf(buf, sizeof buf, "%s/.local/share/titania/default", h ? h : "/tmp"); p = buf; }
+            const char *p = prefix_path(buf, sizeof buf);
             char *rp = realpath(p, NULL);
             tt_prefix = rp ? rp : strdup(p);
             char *r = tt_win_to_unix(argv[ai + 1]);
@@ -4257,9 +4267,8 @@ int main(int argc, char **argv)
     /* a Windows Installer package runs in msiexec.exe (the builtin stub in the prefix's system32) */
     if (strlen(exe_path) > 4 && !strcasecmp(exe_path + strlen(exe_path) - 4, ".msi") && !access(exe_path, R_OK)) {
         extern void tt_builtin_programs_install(const char *prefix);
-        const char *p = getenv("TITANIA_PREFIX");
         char buf[PATH_MAX], stub[PATH_MAX + 64], pkg[PATH_MAX];
-        if (!p) { const char *h = getenv("HOME"); snprintf(buf, sizeof buf, "%s/.local/share/titania/default", h ? h : "/tmp"); p = buf; }
+        const char *p = prefix_path(buf, sizeof buf);
         mkdirs(p);
         snprintf(stub, sizeof stub, "%s/drive_c/windows/system32", p);
         mkdirs(stub);
@@ -4291,9 +4300,8 @@ int main(int argc, char **argv)
         launcher = tt_anticheat_launcher(exe_path);   /* 0 at once with both switches off; else one stat() for most programs */
         tt_anticheat_main_program(launcher);          /* the EOS pieces are scoped by it (anticheat.cpp) */
         if (!getenv("PROTON_ORIG_LAUNCHER_NAME") && !getenv("TITANIA_SPAWN_FD") && launcher == 3 && realpath(exe_path, real)) {
-            const char *p = getenv("TITANIA_PREFIX");
             char buf[PATH_MAX], stub[PATH_MAX + 64];
-            if (!p) { const char *h = getenv("HOME"); snprintf(buf, sizeof buf, "%s/.local/share/titania/default", h ? h : "/tmp"); p = buf; }
+            const char *p = prefix_path(buf, sizeof buf);
             mkdirs(p);
             snprintf(stub, sizeof stub, "%s/drive_c/windows/system32", p);
             mkdirs(stub);
