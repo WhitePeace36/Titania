@@ -11,9 +11,9 @@ pacman -Syu --noconfirm --needed --noprogressbar \
     openssl icu zlib curl libglvnd ffmpeg pipewire wireplumber libpipewire \
     weston wayland-utils mesa vulkan-swrast vulkan-icd-loader \
     msitools desktop-file-utils iproute2 bubblewrap util-linux dbus ttf-liberation ttf-dejavu \
-    lib32-glibc lib32-gcc-libs lib32-wayland lib32-libxkbcommon lib32-libpipewire lib32-openssl lib32-libxml2 lib32-libxslt \
+    lib32-glibc lib32-gcc-libs lib32-wayland lib32-libxkbcommon lib32-libpipewire lib32-openssl lib32-libxml2 \
     lib32-icu lib32-freetype2 lib32-fontconfig lib32-pixman lib32-libpng lib32-zlib lib32-libjpeg-turbo lib32-harfbuzz \
     lib32-vulkan-icd-loader lib32-vulkan-swrast lib32-mesa lib32-libglvnd lib32-curl >/tmp/pacman.log 2>&1 ||
-    { tail -40 /tmp/pacman.log; exit 1; }
+    { tail -40 /tmp/pacman.log; echo "::error title=pacman::$(grep -m3 -iE 'error|not found|conflict' /tmp/pacman.log | tr '\n' ' ' | cut -c1-600)"; exit 1; }
 locale-gen >/dev/null || true
 id ci >/dev/null 2>&1 || useradd -m ci
