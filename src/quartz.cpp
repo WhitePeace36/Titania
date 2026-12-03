@@ -534,10 +534,10 @@ public:
         /* Titania's filters for the type */
         struct Cand { HRESULT (*create)(const GUID &, void **); const WCHAR *name; };
         std::vector<Cand> cands;
-        if (major == MEDIATYPE_Stream) cands.push_back({ create_ffmpeg_splitter, DSW("Titania FFmpeg Splitter") });
+        if (major == MEDIATYPE_Stream) cands.push_back({ create_ffmpeg_splitter, DSW("Splitter") });
         else if (video) cands.push_back({ create_vmr7, DSW("Video Renderer") });
         else if (audio) { cands.push_back({ create_dsound_renderer, DSW("Default DirectSound Device") }); cands.push_back({ create_waveout_renderer, DSW("Default WaveOut Device") }); }
-        else cands.push_back({ create_ffmpeg_splitter, DSW("Titania FFmpeg Splitter") });   /* any stream FFmpeg may read */
+        else cands.push_back({ create_ffmpeg_splitter, DSW("Splitter") });   /* any stream FFmpeg may read */
         for (auto &c : cands) {
             IBaseFilter_ *f = nullptr;
             if (add_new(c.create, c.name, &f) < 0) continue;
@@ -577,7 +577,7 @@ public:
         if (out->Connect(in, nullptr) >= 0) return S_OK;
         /* through the splitter/decoder */
         IBaseFilter_ *f = nullptr;
-        if (add_new(create_ffmpeg_splitter, DSW("Titania FFmpeg Splitter"), &f) < 0) return VFW_E_CANNOT_CONNECT;
+        if (add_new(create_ffmpeg_splitter, DSW("Splitter"), &f) < 0) return VFW_E_CANNOT_CONNECT;
         if (connect_to_filter(out, f, nullptr) >= 0) {
             std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
             for (auto *o : outs)

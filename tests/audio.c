@@ -960,7 +960,7 @@ int main(int argc, char **argv) {
     IPropertyStore_GetValue(ps, &PKEY_Device_FriendlyName, &pv);
     CHECK(pv.vt == VT_LPWSTR, "FriendlyName vt=%d", pv.vt);
     printf("endpoint: %ls  id=%ls  (%u render, %u capture)\n", pv.vt == VT_LPWSTR ? pv.pwszVal : L"?", id, n, nc);
-    null_mode = pv.vt == VT_LPWSTR && !wcscmp(pv.pwszVal, L"Titania Null Output");
+    null_mode = pv.vt == VT_LPWSTR && !wcscmp(pv.pwszVal, L"Speakers (High Definition Audio Device)");   /* the null endpoint's Windows-style name */
     if (null_mode) printf("null endpoint\n");
     PropVariantClear(&pv); CoTaskMemFree(id);
     IPropertyStore_GetValue(ps, &PKEY_AudioEngine_DeviceFormat, &pv);

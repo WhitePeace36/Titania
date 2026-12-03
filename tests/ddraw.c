@@ -674,6 +674,11 @@ static void test_windowed(void)
     DDDEVICEIDENTIFIER2 id;
     hr_is(IDirectDraw7_GetDeviceIdentifier(dd, &id, 0), DD_OK);
     ok(id.szDescription[0] != 0, "device description");
+    /* a Windows driver's names (bug: "titania.dll", "Titania Display Adapter") */
+    ok(!strstr(id.szDriver, "titania") && !strstr(id.szDescription, "Titania") && strstr(id.szDriver, ".dll"), "driver %s, %s", id.szDriver, id.szDescription);
+    /* AMD's and Intel's of this process's bitness, as DXVK's D3D9 reports them in the same process (review 170 L4) */
+    ok((!strstr(id.szDriver, "aticfx") && !strstr(id.szDriver, "igdumd")) || strstr(id.szDriver, sizeof(void *) == 8 ? "64.dll" : "32.dll"),
+       "driver %s", id.szDriver);
     hr_is(IDirectDraw7_GetDeviceIdentifier(dd, NULL, 0), DDERR_INVALIDPARAMS);
     /* a 32-bit surface the application's memory backs (SetSurfaceDesc) */
     DWORD mem[16 * 4] = {0};

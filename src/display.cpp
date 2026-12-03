@@ -191,7 +191,7 @@ void tt_display_adapter_info(tt_display_adapter *a)
         break;
     }
     if (a->pci) pci_names(a->ven, a->dev, a->vendor, sizeof a->vendor, a->name, sizeof a->name);
-    if (!a->name[0]) snprintf(a->name, sizeof a->name, a->pci ? "Display adapter %04X:%04X" : "Titania display adapter", a->ven, a->dev);
+    if (!a->name[0]) snprintf(a->name, sizeof a->name, "Microsoft Basic Display Adapter");   /* a GPU without a name: as Windows without its driver */
     if (!a->vendor[0]) snprintf(a->vendor, sizeof a->vendor, "(Standard display types)");
     if (!a->pci) { a->cls = 0x030000; a->hash = 0x54540001; }
 }

@@ -2765,8 +2765,11 @@ HRESULT DD7Iface::GetDeviceIdentifier(DDDEVICEIDENTIFIER2 *id, DWORD flags)
     tt_display_adapter_info(&a);
     size_t n = ver == 7 ? sizeof(DDDEVICEIDENTIFIER2) : offsetof(DDDEVICEIDENTIFIER2, dwWHQLLevel);
     DDDEVICEIDENTIFIER2 o = {};
-    snprintf(o.szDriver, sizeof o.szDriver, "titania.dll");
-    snprintf(o.szDescription, sizeof o.szDescription, "%s", a.name[0] ? a.name : "Titania Display Adapter");
+    /* the vendor's user-mode driver, as DXVK names it for D3D9 in a process of this bitness, and the adapter's name (bug: "titania.dll",
+     * "Titania Display Adapter") */
+    snprintf(o.szDriver, sizeof o.szDriver, "%s", a.ven == 0x10DE ? "nvd3dum.dll" : a.ven == 0x1002 ? (TT_64 ? "aticfx64.dll" : "aticfx32.dll") :
+             a.ven == 0x8086 ? (TT_64 ? "igdumd64.dll" : "igdumd32.dll") : "vga.dll");
+    snprintf(o.szDescription, sizeof o.szDescription, "%s", a.name[0] ? a.name : "Microsoft Basic Display Adapter");
     o.liDriverVersion[0] = 0x00010000; o.liDriverVersion[1] = 0x0006000E;   /* 14.1.0.0 style, low/high */
     o.dwVendorId = a.ven; o.dwDeviceId = a.dev; o.dwSubSysId = (DWORD)a.sdev << 16 | a.sven; o.dwRevision = a.rev;
     o.guidDeviceIdentifier = { 0xD7B71E3E, 0x4340, 0x11CF, { 0xA0, 0x5B, 0x5E, 0x84, (BYTE)(a.ven >> 8), (BYTE)a.ven, (BYTE)(a.dev >> 8), (BYTE)a.dev } };

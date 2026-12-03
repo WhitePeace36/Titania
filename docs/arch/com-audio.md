@@ -204,7 +204,7 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
   `IMediaPosition`, and `IBasicAudio`/`IBasicVideo`/`IVideoWindow` forwarded to its renderers),
   `RenderFile`/`AddSourceFilter`/`Render`/`Connect` with intelligent connect (filters already in the
   graph first, then the splitter, the default video renderer, DirectSound then WaveOut), the system
-  clock, the memory allocator. The File Source (Async) feeds the "Titania FFmpeg Splitter"
+  clock, the memory allocator. The File Source (Async) feeds the "Splitter" (FFmpeg)
   (`CLSID_TtFFmpegSplitter`), which demuxes and decodes with FFmpeg and exposes decoded pins
   ("Video": RGB32/24/565/555, YUY2, YV12, NV12, I420; "Audio": PCM 16 bit) with `IMediaSeeking`;
   applications enumerate and connect them to their own filters. Renderers: the Video Renderer and

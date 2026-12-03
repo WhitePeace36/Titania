@@ -515,7 +515,7 @@ void backend_init()
     pthread_mutex_lock(&be.lock);
     if (be.devs[eRender].empty()) {
         Device *d = new Device();
-        d->desc = "Titania Null Output";
+        d->desc = "Speakers (High Definition Audio Device)";   /* a Windows-style name (bug: "Titania Null Output") */
         d->guid = endpoint_guid("render:");
         d->id = "{0.0.0.00000000}." + d->guid;
         d->vol.channels = 2; d->vol.v[0] = d->vol.v[1] = tt_audio_be::VOL_NORM;
