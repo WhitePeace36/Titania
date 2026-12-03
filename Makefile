@@ -638,14 +638,17 @@ $(BUILD)/tests/uacchild_%.exe: tests/uacchild.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/uacchild_$*_rc.o -ladvapi32
 # out-of-process COM: widl makes the header, the type library and the proxy/stub DLL from tests/comlocal.idl
 WIDLINC ?= /usr/include/wine/windows
-# importlib("stdole2.tlb") in the test IDLs resolves to Titania's checked-in one (-L.), not to a Wine install's
-$(BUILD)/tests/stdole2.tlb: src/typelib/stdole2_$(if $(filter i386,$(ARCH)),win32,win64).tlb | $(BUILD)/tests
+# importlib("stdole2.tlb") in the test IDLs resolves to Titania's checked-in one (-Lwidl), not to a Wine install's;
+# in a subdirectory, not beside the tests, where LoadTypeLibEx("stdole2.tlb") would find it before system32's (typelib test)
+$(BUILD)/tests/widl/stdole2.tlb: src/typelib/stdole2_$(if $(filter i386,$(ARCH)),win32,win64).tlb | $(BUILD)/tests
+	mkdir -p $(@D)
+	rm -f $(BUILD)/tests/stdole2.tlb   # the copy d800a457 put beside the tests
 	cp $< $@
 CLT := $(BUILD)/tests/comlocal
 $(CLT)_imp.h $(CLT)_imp.tlb &: tests/comlocal_imp.idl | $(BUILD)/tests
 	cd $(BUILD)/tests && $(WIDL) -I$(WIDLINC) $(if $(filter i386,$(ARCH)),-m32 --win32,-m64 --win64) -h -H comlocal_imp.h -t -T comlocal_imp.tlb $(CURDIR)/$<
-$(CLT).h $(CLT)_p.c $(CLT)_i.c $(CLT).tlb &: tests/comlocal.idl tests/comlocal_imp.idl $(CLT)_imp.tlb $(BUILD)/tests/stdole2.tlb | $(BUILD)/tests
-	cd $(BUILD)/tests && $(WIDL) -I$(WIDLINC) -I$(CURDIR)/tests -L. $(if $(filter i386,$(ARCH)),-m32 --win32,-m64 --win64) -h -H comlocal.h -p -P comlocal_p.c -u -U comlocal_i.c -t -T comlocal.tlb $(CURDIR)/$<
+$(CLT).h $(CLT)_p.c $(CLT)_i.c $(CLT).tlb &: tests/comlocal.idl tests/comlocal_imp.idl $(CLT)_imp.tlb $(BUILD)/tests/widl/stdole2.tlb | $(BUILD)/tests
+	cd $(BUILD)/tests && $(WIDL) -I$(WIDLINC) -I$(CURDIR)/tests -L. -Lwidl $(if $(filter i386,$(ARCH)),-m32 --win32,-m64 --win64) -h -H comlocal.h -p -P comlocal_p.c -u -U comlocal_i.c -t -T comlocal.tlb $(CURDIR)/$<
 $(BUILD)/tests/comlocal_ps.dll: $(CLT)_p.c tests/comlocal_dlldata.c $(CLT)_i.c
 	printf 'EXPORTS\nDllGetClassObject\nDllCanUnloadNow\n' > $(CLT)_ps.def
 	$(MINGW) -O2 -shared -static -Wl,--kill-at -I$(BUILD)/tests -DPROXY_DELEGATION -DPROXY_CLSID_IS='{0x7a3c1e24,0x5b2d,0x4c8e,{0x9f,0x61,0x0d,0x2b,0x3a,0x4c,0x5e,0x01}}' \
@@ -658,8 +661,8 @@ $(BUILD)/tests/comlocal.exe: tests/comlocal.c $(CLT).h $(CLT)_i.c $(BUILD)/tests
 	$(MINGW) -O2 -static -I$(BUILD)/tests -o $@ $< $(CLT)_i.c $(TEST_LIBS)
 # type libraries: tests/typelib.idl as a .tlb next to the test and as its TYPELIB resources 1 and 2
 TLT := $(BUILD)/tests/typelib_test
-$(TLT).h $(TLT).tlb &: tests/typelib.idl $(BUILD)/tests/stdole2.tlb | $(BUILD)/tests
-	cd $(BUILD)/tests && $(WIDL) -I$(WIDLINC) -L. $(if $(filter i386,$(ARCH)),-m32 --win32,-m64 --win64) -h -H typelib_test.h -u -U typelib_test_i.c -t -T typelib_test.tlb $(CURDIR)/$<
+$(TLT).h $(TLT).tlb &: tests/typelib.idl $(BUILD)/tests/widl/stdole2.tlb | $(BUILD)/tests
+	cd $(BUILD)/tests && $(WIDL) -I$(WIDLINC) -Lwidl $(if $(filter i386,$(ARCH)),-m32 --win32,-m64 --win64) -h -H typelib_test.h -u -U typelib_test_i.c -t -T typelib_test.tlb $(CURDIR)/$<
 $(BUILD)/tests/typelib.exe: tests/typelib.c $(TLT).h $(TLT).tlb
 	printf '1 TYPELIB "typelib_test.tlb"\n2 TYPELIB "typelib_test.tlb"\n' > $(TLT).rc
 	$(WINDRES) -I $(BUILD)/tests -o $(TLT)_rc.o $(TLT).rc
