@@ -1468,6 +1468,12 @@ static int nest_b(int argc, char **argv)
     ShowWindow(e, SW_SHOWNA); UpdateWindow(e);
     SetEvent(ready);
     CHECK(wait_event(go, 30000));
+    /* review 107 L1: back on the desktop with WS_CHILD left set (Windows shows it as a top-level window): a surface
+     * of its own again (it had none until its style changed) */
+    CHECK(SetParent(e2, NULL) == p);
+    HWND probe = CreateWindowExW(0, L"xwnest", NULL, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 20, 20, NULL, NULL, NULL, NULL);
+    if (frames && frames(probe, 0, 0, NULL, NULL, 0) != -1) CHECK(frames(e2, 0, 0, NULL, NULL, 0) != -1);   /* (with a compositor) */
+    DestroyWindow(probe);
     DestroyWindow(e);                         /* E gone: so is W (its channel to A closes) */
     DestroyWindow(e2);
     SetEvent(nest_ev("xwnest-c-go"));

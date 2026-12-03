@@ -2014,7 +2014,7 @@ static BOOL destroy_window(tt_window *w, destroy_how how)
         pthread_mutex_unlock(&tt_wrgn_lock);
         pixman_region32_fini(r); free(r);
     }
-    { extern void tt_gl_window_destroyed(HWND); tt_gl_window_destroyed(w->hwnd); }   /* its EGL surface, before the Wayland one goes */
+    { extern void tt_gl_window_destroyed(HWND, bool); tt_gl_window_destroyed(w->hwnd, false); }   /* its EGL surface, before the Wayland one goes */
     { extern void tt_gdi_window_destroyed(tt_window *); tt_gdi_window_destroyed(w); }   /* its surface and own DC */
     if (w->wl) { tt_wl_destroy(w->wl); w->wl = NULL; }
     tt_wlhints_destroyed(w);
@@ -7931,18 +7931,32 @@ bool tt_user_sub_geometry(HWND h, HWND root, RECT *client, RECT *clip, bool *vis
  * processes: Chromium makes its browser window a top-level one and re-parents it into the WebView2 host)
  * has no surface of its own any more: it is composed by the parent's process (embed_sync). Bug: it kept
  * its xdg_toplevel; ShowWindow mapped it as a window of its own (a black rectangle over the host) and its
- * GDI frames went there instead of to the host. Made a top-level window again, it gets a surface again. */
+ * GDI frames went there instead of to the host. Made a top-level window again, it gets a surface again.
+ * The surface goes as in destroy_window (review 107 M4): its EGL surface first (the pixel format stays), the
+ * pointer's window. A Vulkan surface made on it uses the Wayland surface: then it stays, unmapped (the
+ * swapchain on it presents to nothing; a swapchain made after the re-parent goes to the host). */
 static void sync_toplevel(tt_window *w)
 {
     if (!w || w->destroyed || w->overlay || w->wl_popup || w->message_only) return;
-    bool embedded = tt_is_child(w) && w->parent && w->parent != HWND_MESSAGE && !tt_window_get(w->parent) && tt_xwin_owner(w->parent, NULL);
+    bool foreign = w->parent && w->parent != HWND_MESSAGE && !tt_window_get(w->parent) && tt_xwin_owner(w->parent, NULL);
+    bool embedded = tt_is_child(w) && foreign;
     if (embedded && w->wl) {
+        extern bool tt_vk_window_has_wayland_surface(HWND);
+        if (tt_vk_window_has_wayland_surface(w->hwnd)) {
+            TT_TRACE("window %p: embedded in another process's window, its surface (a Vulkan surface's) unmapped\n", w->hwnd);
+            tt_wl_show(w->wl, false);
+            return;
+        }
         TT_TRACE("window %p: embedded in another process's window, its own surface goes\n", w->hwnd);
+        { extern void tt_gl_window_destroyed(HWND, bool); tt_gl_window_destroyed(w->hwnd, true); }
         tt_wlhints_destroyed(w);
         tt_wl_destroy(w->wl);
         w->wl = NULL;
         if (wl_focus_hwnd == w->hwnd) __atomic_store_n(&wl_focus_hwnd, (HWND)NULL, __ATOMIC_RELAXED);
-    } else if (!embedded && !w->wl && !w->parent && !(w->style & WS_CHILD) && tt_wl_available()) {
+        if (pointer_window == w) pointer_window = NULL;   /* no leave event comes for the surface that went */
+    } else if (!embedded && !w->wl && (!w->parent || foreign) && tt_wl_available()) {
+        /* review 107 L1: a top-level window again, also with WS_CHILD left set (SetParent(h, NULL): the desktop's
+         * child), or a non-child window under another process's window */
         w->wl = tt_wl_create_toplevel(w);
         if (w->wl && w->visible) { sync_backend(w); tt_wlhints_before_show(w); tt_wl_show(w->wl, true); }
     }

@@ -357,12 +357,13 @@ static BOOL swap_buffers(HDC dc)
     return ok;
 }
 
-/* user32 DestroyWindow */
-void tt_gl_window_destroyed(HWND hwnd)
+/* user32 DestroyWindow; keep_format: the window lives on without its Wayland surface (re-parented into another
+ * process's window, review 107 M4): its EGL surface goes, its pixel format stays */
+void tt_gl_window_destroyed(HWND hwnd, bool keep_format)
 {
     if (!gl_ok) return;
     pthread_mutex_lock(&gl_lock);
-    win_format.erase(hwnd);
+    if (!keep_format) win_format.erase(hwnd);
     auto it = surfaces.find(hwnd);
     if (it != surfaces.end()) {
         glsurf *s = it->second;

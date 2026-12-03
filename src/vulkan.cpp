@@ -115,6 +115,8 @@ static void surface_map(VkSurfaceKHR s, HWND h, bool wayland, bool remote = fals
 /* a surface on another process's window (xwindow.cpp): presented through Titania's own swapchains */
 static __attribute__((unused)) bool surface_is_remote(VkSurfaceKHR s) { bool r = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { r = surfaces[i].remote; break; } pthread_mutex_unlock(&vk_lock); return r; }
 static bool surface_is_wayland(VkSurfaceKHR s) { bool r = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { r = surfaces[i].wayland; break; } pthread_mutex_unlock(&vk_lock); return r; }
+/* user32 (a window that loses its own Wayland surface, review 107 M4): a Vulkan surface on it uses that surface */
+bool tt_vk_window_has_wayland_surface(HWND h) { bool r = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface && surfaces[i].hwnd == h && surfaces[i].wayland) { r = true; break; } pthread_mutex_unlock(&vk_lock); return r; }
 static HWND surface_hwnd(VkSurfaceKHR s) { HWND h = NULL; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { h = surfaces[i].hwnd; break; } pthread_mutex_unlock(&vk_lock); return h; }
 static void surface_unmap(VkSurfaceKHR s) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) surfaces[i].surface = 0; pthread_mutex_unlock(&vk_lock); }
 
