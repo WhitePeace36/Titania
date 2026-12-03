@@ -746,11 +746,53 @@ static WINAPI BOOL tt_SetEndOfFile(HANDLE h)
     int r = ftruncate(fd, lseek(fd, 0, SEEK_CUR));
     return r == 0;
 }
+/* a Unix time as a FILETIME: before 1601 (a file stamped with a huge negative mtime) is 0, after 30828 (tmpfs and
+ * ext4 store 64-bit seconds) 0x7FFFFFFFFFFFFFFF, never a negative FILETIME (GW2 asserted on one) */
+int64_t tt_unix_ft64(const struct timespec *ts)
+{
+    int64_t s = (int64_t)ts->tv_sec, n = ts->tv_nsec >= 0 && ts->tv_nsec < 1000000000 ? ts->tv_nsec / 100 : 0;
+    if (s < -11644473600LL) return 0;
+    if (s > 910692730085LL) return INT64_MAX;   /* (INT64_MAX / 10^7) - 11644473600 */
+    int64_t t = (s + 11644473600LL) * 10000000LL;
+    return t > INT64_MAX - n ? INT64_MAX : t + n;
+}
 void tt_file::unix_to_ft(const struct timespec *ts, FILETIME *ft)
 {
-    /* a Unix time before 1601 (a file stamped with a huge negative mtime) is 0, never a negative FILETIME */
-    int64_t t = (int64_t)ts->tv_sec < -11644473600LL ? 0 : ((int64_t)ts->tv_sec + 11644473600LL) * 10000000LL + ts->tv_nsec / 100;
+    int64_t t = tt_unix_ft64(ts);
     ft->dwLowDateTime = (DWORD)t; ft->dwHighDateTime = (DWORD)(t >> 32);
+}
+/* fstatat (AT_EMPTY_PATH: of the fd) plus the creation time, in one statx call. Windows' creation time is
+ * fixed at create and the same through every API; the inode change time (ctime: moves on chmod, rename,
+ * xattr writes such as user.DOSATTRIB) is not it (bug: GetFileTime gave ctime, NtQueryInformationFile mtime).
+ * File systems without a birth time (some FUSE, NFS, older exFAT drivers) fall back to min(mtime, ctime). birth may be NULL. */
+/* a statx time in time_t: i386 has a 32-bit one, so 1901..2038 (saturated, not wrapped: no time is ever on the
+ * wrong side of another) */
+static time_t stx_time(int64_t s)
+{
+    if (sizeof(time_t) < 8) return s > 0x7FFFFFFFLL ? (time_t)0x7FFFFFFFLL : s < -0x80000000LL ? (time_t)-0x80000000LL : (time_t)s;
+    return (time_t)s;
+}
+int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, struct timespec *birth)
+{
+    struct statx x;
+    /* STATX_BTIME only when wanted: on FUSE a requested but uncached btime forces a round trip to the server */
+    if (statx(dirfd, path, flags, birth ? STATX_BASIC_STATS | STATX_BTIME : STATX_BASIC_STATS, &x)) {
+        if (errno != ENOSYS && errno != EPERM) return -1;   /* EPERM: old seccomp profiles (Docker < 18.04) deny statx */
+        if (fstatat(dirfd, path, st, flags)) return -1;
+        if (birth) *birth = st->st_mtim.tv_sec < st->st_ctim.tv_sec || (st->st_mtim.tv_sec == st->st_ctim.tv_sec && st->st_mtim.tv_nsec < st->st_ctim.tv_nsec) ? st->st_mtim : st->st_ctim;
+        return 0;
+    }
+    memset(st, 0, sizeof *st);
+    st->st_dev = makedev(x.stx_dev_major, x.stx_dev_minor); st->st_rdev = makedev(x.stx_rdev_major, x.stx_rdev_minor);
+    st->st_ino = x.stx_ino; st->st_mode = x.stx_mode; st->st_nlink = x.stx_nlink; st->st_uid = x.stx_uid; st->st_gid = x.stx_gid;
+    st->st_size = (off_t)x.stx_size; st->st_blksize = x.stx_blksize; st->st_blocks = (blkcnt_t)x.stx_blocks;
+    st->st_atim.tv_sec = stx_time(x.stx_atime.tv_sec); st->st_atim.tv_nsec = x.stx_atime.tv_nsec;
+    st->st_mtim.tv_sec = stx_time(x.stx_mtime.tv_sec); st->st_mtim.tv_nsec = x.stx_mtime.tv_nsec;
+    st->st_ctim.tv_sec = stx_time(x.stx_ctime.tv_sec); st->st_ctim.tv_nsec = x.stx_ctime.tv_nsec;
+    if (!birth) return 0;
+    if ((x.stx_mask & STATX_BTIME) && (x.stx_btime.tv_sec || x.stx_btime.tv_nsec)) { birth->tv_sec = stx_time(x.stx_btime.tv_sec); birth->tv_nsec = x.stx_btime.tv_nsec; }
+    else *birth = st->st_mtim.tv_sec < st->st_ctim.tv_sec || (st->st_mtim.tv_sec == st->st_ctim.tv_sec && st->st_mtim.tv_nsec < st->st_ctim.tv_nsec) ? st->st_mtim : st->st_ctim;
+    return 0;
 }
 /* DOS attributes beyond what the mode bits say live in the "user.DOSATTRIB" extended attribute as
  * "0x%x", where Wine and Samba keep them, so prefixes stay interchangeable */
@@ -784,9 +826,10 @@ static WINAPI BOOL tt_GetFileInformationByHandle(HANDLE h, BY_HANDLE_FILE_INFORM
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
     if (fd < 0) return FALSE;
-    struct stat st; fstat(fd, &st);
+    struct stat st; struct timespec birth;
+    if (tt_stat_birth(fd, "", AT_EMPTY_PATH, &st, &birth)) { tt_set_last_error(tt_path_error(o->u.file.path, errno)); return FALSE; }
     fi->dwFileAttributes = attrs_from_stat(&st, o->u.file.path);
-    unix_to_ft(&st.st_ctim, &fi->ftCreationTime); unix_to_ft(&st.st_atim, &fi->ftLastAccessTime); unix_to_ft(&st.st_mtim, &fi->ftLastWriteTime);
+    unix_to_ft(&birth, &fi->ftCreationTime); unix_to_ft(&st.st_atim, &fi->ftLastAccessTime); unix_to_ft(&st.st_mtim, &fi->ftLastWriteTime);
     fi->dwVolumeSerialNumber = tt_fp::volume_serial(st.st_dev, fd, o->u.file.path); fi->nFileSizeHigh = (DWORD)(st.st_size >> 32); fi->nFileSizeLow = (DWORD)st.st_size;
     fi->nNumberOfLinks = (DWORD)st.st_nlink; fi->nFileIndexHigh = (DWORD)(st.st_ino >> 32); fi->nFileIndexLow = (DWORD)st.st_ino;
     return TRUE;
@@ -830,11 +873,13 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
     /* a known class with a buffer below its fixed part: ERROR_BAD_LENGTH (was ERROR_NOT_SUPPORTED) */
     static const DWORD min_size[19] = { 40, 24, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24 };
     if (cls >= 0 && cls < 19 && min_size[cls] && (!buf || size < min_size[cls])) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
-    struct stat st; fstat(fd, &st);
+    struct stat st; struct timespec birth;
+    if (tt_stat_birth(fd, "", AT_EMPTY_PATH, &st, &birth)) { tt_set_last_error(tt_path_error(o->u.file.path, errno)); return FALSE; }
     if (cls == 0 && size >= 40) {          /* FileBasicInfo */
         uint8_t *b = ((uint8_t*)buf); FILETIME ft;
-        unix_to_ft(&st.st_ctim, &ft); memcpy(b, &ft, 8); unix_to_ft(&st.st_atim, &ft); memcpy(b + 8, &ft, 8);
-        unix_to_ft(&st.st_mtim, &ft); memcpy(b + 16, &ft, 8); memcpy(b + 24, &ft, 8);
+        unix_to_ft(&birth, &ft); memcpy(b, &ft, 8); unix_to_ft(&st.st_atim, &ft); memcpy(b + 8, &ft, 8);
+        unix_to_ft(&st.st_mtim, &ft); memcpy(b + 16, &ft, 8);
+        unix_to_ft(&st.st_ctim, &ft); memcpy(b + 24, &ft, 8);   /* ChangeTime: the inode change time (bug: the write time) */
         *(DWORD *)(b + 32) = attrs_from_stat(&st, o->u.file.path);
     } else if (cls == 1 && size >= 24) {   /* FileStandardInfo */
         uint8_t *b = ((uint8_t*)buf);

@@ -4,6 +4,7 @@
 #include <string.h>
 #include <windows.h>
 #include <io.h>
+#include <sys/stat.h>
 #include <lzexpand.h>
 #include <fcntl.h>
 
@@ -1960,8 +1961,165 @@ static int test_syswow64_alias(void)
 #undef ACHECK
     return fails;
 }
+/* one creation time through every API, fixed at create (bug: GetFileTime & co. gave the inode change time,
+ * which SetFileAttributes (user.DOSATTRIB xattr) and renames move, NtQueryInformationFile the write time);
+ * FileBasicInfo.ChangeTime is the change time (bug: the write time) */
+typedef LONG (WINAPI *nqif_t)(HANDLE, void *, void *, ULONG, int);
+static ULONGLONG ft64(FILETIME f) { return (ULONGLONG)f.dwHighDateTime << 32 | f.dwLowDateTime; }
+static int test_creation_time(void)
+{
+    int f0 = rfails;
+    nqif_t nqif = (nqif_t)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationFile");
+    DeleteFileA("ctime_a.bin"); DeleteFileA("ctime_b.bin");
+    HANDLE h = CreateFileA("ctime_a.bin", GENERIC_READ | GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+    RCHECK(h != INVALID_HANDLE_VALUE);
+    Sleep(30);
+    DWORD n; RCHECK(WriteFile(h, "data", 4, &n, NULL)); CloseHandle(h);
+    FILETIME c0, a0, w0;
+    h = CreateFileA("ctime_a.bin", GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+    RCHECK(GetFileTime(h, &c0, &a0, &w0) && ft64(c0) && ft64(c0) <= ft64(w0));
+    CloseHandle(h);
+    Sleep(30);
+    RCHECK(SetFileAttributesA("ctime_a.bin", FILE_ATTRIBUTE_HIDDEN));
+    RCHECK(MoveFileA("ctime_a.bin", "ctime_b.bin"));
+    RCHECK(SetFileAttributesA("ctime_b.bin", FILE_ATTRIBUTE_NORMAL));
+    h = CreateFileA("ctime_b.bin", GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+    FILETIME c, a, w;
+    RCHECK(GetFileTime(h, &c, &a, &w) && ft64(c) == ft64(c0) && ft64(w) == ft64(w0));
+    BY_HANDLE_FILE_INFORMATION bh;
+    RCHECK(GetFileInformationByHandle(h, &bh) && ft64(bh.ftCreationTime) == ft64(c0));
+    FILE_BASIC_INFO bi;
+    RCHECK(GetFileInformationByHandleEx(h, FileBasicInfo, &bi, sizeof bi) && (ULONGLONG)bi.CreationTime.QuadPart == ft64(c0) &&
+           (ULONGLONG)bi.LastWriteTime.QuadPart == ft64(w0) && (ULONGLONG)bi.ChangeTime.QuadPart > ft64(w0));
+    struct { LONGLONG c, a, w, chg; ULONG attr, pad; } nb; ULONG_PTR iosb[2];
+    RCHECK(nqif && !nqif(h, iosb, &nb, sizeof nb, 4 /* FileBasicInformation */) && (ULONGLONG)nb.c == ft64(c0) &&
+           (ULONGLONG)nb.w == ft64(w0) && nb.chg == bi.ChangeTime.QuadPart);
+    CloseHandle(h);
+    WIN32_FILE_ATTRIBUTE_DATA ad;
+    RCHECK(GetFileAttributesExA("ctime_b.bin", GetFileExInfoStandard, &ad) && ft64(ad.ftCreationTime) == ft64(c0));
+    WIN32_FIND_DATAW fd; HANDLE fh = FindFirstFileW(L"ctime_b.bin", &fd);
+    RCHECK(fh != INVALID_HANDLE_VALUE && ft64(fd.ftCreationTime) == ft64(c0) && ft64(fd.ftLastWriteTime) == ft64(w0));
+    if (fh != INVALID_HANDLE_VALUE) FindClose(fh);
+    /* failing case: a missing file */
+    SetLastError(0);
+    RCHECK(!GetFileAttributesExA("ctime_none.bin", GetFileExInfoStandard, &ad) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    /* the CRT: _stat and _fstat give the same st_ctime, the creation time (bug: _fstat gave the inode change time) */
+    struct _stat64 sp, sf;
+    int cfd = _open("ctime_b.bin", _O_RDONLY | _O_BINARY);
+    RCHECK(cfd >= 0 && !_stat64("ctime_b.bin", &sp) && !_fstat64(cfd, &sf));
+    RCHECK(sp.st_ctime == sf.st_ctime && sp.st_mtime == sf.st_mtime && (ULONGLONG)sf.st_ctime == ft64(c0) / 10000000ULL - 11644473600ULL);
+    if (cfd >= 0) _close(cfd);
+    /* not a file: GetFileInformationByHandle fails with ERROR_INVALID_HANDLE */
+    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    SetLastError(0);
+    RCHECK(!GetFileInformationByHandle(ev, &bh) && GetLastError() == ERROR_INVALID_HANDLE);
+    CloseHandle(ev);
+    DeleteFileA("ctime_b.bin");
+    /* FindNextFile, NtQueryDirectoryFile and symlinks (a file and a directory: the target's) after attribute churn */
+    CreateDirectoryA("ctime_d", NULL);
+    static const char *names[] = { "ctime_d\\f1.bin", "ctime_d\\f2 sp.bin" };
+    FILETIME cr[2];
+    for (int i = 0; i < 2; i++) {
+        h = CreateFileA(names[i], GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+        RCHECK(h != INVALID_HANDLE_VALUE && GetFileTime(h, &cr[i], NULL, NULL));
+        CloseHandle(h);
+    }
+    RCHECK(CreateSymbolicLinkA("ctime_d\\flnk", "f1.bin", 0));
+    RCHECK(CreateSymbolicLinkA("ctime_dl", "ctime_d", SYMBOLIC_LINK_FLAG_DIRECTORY));
+    Sleep(30);
+    for (int i = 0; i < 2; i++) { RCHECK(SetFileAttributesA(names[i], FILE_ATTRIBUTE_HIDDEN)); RCHECK(SetFileAttributesA(names[i], FILE_ATTRIBUTE_NORMAL)); }
+    int seen = 0;
+    fh = FindFirstFileW(L"ctime_d\\*", &fd);
+    RCHECK(fh != INVALID_HANDLE_VALUE);
+    if (fh != INVALID_HANDLE_VALUE) {
+        do {
+            if (!wcscmp(fd.cFileName, L"f1.bin") || !wcscmp(fd.cFileName, L"flnk")) { seen++; RCHECK(ft64(fd.ftCreationTime) == ft64(cr[0])); }
+            if (!wcscmp(fd.cFileName, L"f2 sp.bin")) { seen++; RCHECK(ft64(fd.ftCreationTime) == ft64(cr[1])); }
+        } while (FindNextFileW(fh, &fd));
+        FindClose(fh);
+    }
+    RCHECK(seen == 3);
+    typedef struct { union { LONG Status; void *Pointer; }; ULONG_PTR Information; } IOSB;
+    typedef LONG (WINAPI *qdf_fn)(HANDLE, HANDLE, void *, void *, IOSB *, void *, ULONG, int, BOOLEAN, void *, BOOLEAN);
+    qdf_fn qdf = (qdf_fn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryDirectoryFile");
+    HANDLE dh = CreateFileA("ctime_d", FILE_LIST_DIRECTORY, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    seen = 0;
+    if (qdf && dh != INVALID_HANDLE_VALUE) {
+        static ULONG buf[4096]; IOSB io;
+        if (qdf(dh, NULL, NULL, NULL, &io, buf, sizeof buf, 3 /* FileBothDirectoryInformation */, FALSE, NULL, TRUE) == 0)
+            for (BYTE *p = (BYTE *)buf;;) {
+                ULONG next = *(ULONG *)p, len = *(ULONG *)(p + 60);
+                LONGLONG ct = *(LONGLONG *)(p + 8);
+                if ((len == 12 && !memcmp(p + 94, L"f1.bin", 12)) || (len == 8 && !memcmp(p + 94, L"flnk", 8))) { seen++; RCHECK((ULONGLONG)ct == ft64(cr[0])); }
+                if (len == 18 && !memcmp(p + 94, L"f2 sp.bin", 18)) { seen++; RCHECK((ULONGLONG)ct == ft64(cr[1])); }
+                if (!next) break;
+                p += next;
+            }
+    }
+    RCHECK(seen == 3);
+    if (dh != INVALID_HANDLE_VALUE) CloseHandle(dh);
+    /* through the directory link: its target's creation time, the same in every API */
+    FILETIME dc;
+    dh = CreateFileA("ctime_dl", GENERIC_READ, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    RCHECK(dh != INVALID_HANDLE_VALUE && GetFileTime(dh, &dc, NULL, NULL));
+    if (dh != INVALID_HANDLE_VALUE) CloseHandle(dh);
+    RCHECK(GetFileAttributesExA("ctime_dl", GetFileExInfoStandard, &ad) && ft64(ad.ftCreationTime) == ft64(dc));
+    fh = FindFirstFileW(L"ctime_dl", &fd);
+    RCHECK(fh != INVALID_HANDLE_VALUE && ft64(fd.ftCreationTime) == ft64(dc));
+    if (fh != INVALID_HANDLE_VALUE) FindClose(fh);
+    RCHECK(GetFileAttributesExA("ctime_dl\\f2 sp.bin", GetFileExInfoStandard, &ad) && ft64(ad.ftCreationTime) == ft64(cr[1]));
+    RemoveDirectoryA("ctime_dl");
+    DeleteFileA("ctime_d\\flnk"); DeleteFileA(names[0]); DeleteFileA(names[1]); RemoveDirectoryA("ctime_d");
+    return rfails != f0;
+}
+/* file times the host set out of FILETIME's range (tmpfs stores 64-bit seconds): after 30828 the maximum, before
+ * 1601 zero, never negative (bug: past 30828 the FILETIME overflowed to a negative value, which GW2 asserts on) */
+#ifdef _WIN64
+#define FT_EQ(a, b) ((a) == (b))
+#else
+#define FT_EQ(a, b) ((a) / 10000000ULL == (b) / 10000000ULL)
+#endif
+static int test_far_times(const char *dir)
+{
+    int f0 = rfails;
+    char p[MAX_PATH];
+    typedef LONG (WINAPI *nqif_t2)(HANDLE, void *, void *, ULONG, int);
+    nqif_t2 nqif = (nqif_t2)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationFile");
+#ifdef _WIN64
+    static const struct { const char *name; ULONGLONG want; } f[] = { { "far", 0x7FFFFFFFFFFFFFFFULL }, { "edge", 0x7FFFFFFFFFFFFFFFULL }, { "old", 0 } };
+#else   /* the i386 host has a 32-bit time_t: saturated at 2038-01-19 03:14:07 and 1901-12-13 20:45:52 (whole seconds) */
+    static const struct { const char *name; ULONGLONG want; } f[] = { { "far", (0x7FFFFFFFULL + 11644473600ULL) * 10000000ULL },
+        { "edge", (0x7FFFFFFFULL + 11644473600ULL) * 10000000ULL }, { "old", (11644473600ULL - 0x80000000ULL) * 10000000ULL } };
+#endif
+    for (int i = 0; i < 3; i++) {
+        snprintf(p, sizeof p, "%s\\%s", dir, f[i].name);
+        WIN32_FILE_ATTRIBUTE_DATA ad;
+        RCHECK(GetFileAttributesExA(p, GetFileExInfoStandard, &ad) && FT_EQ(ft64(ad.ftLastWriteTime), f[i].want));
+        WIN32_FIND_DATAA fd; HANDLE fh = FindFirstFileA(p, &fd);
+        RCHECK(fh != INVALID_HANDLE_VALUE && FT_EQ(ft64(fd.ftLastWriteTime), f[i].want));
+        if (fh != INVALID_HANDLE_VALUE) FindClose(fh);
+        HANDLE h = CreateFileA(p, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+        FILETIME w;
+        RCHECK(h != INVALID_HANDLE_VALUE && GetFileTime(h, NULL, NULL, &w) && FT_EQ(ft64(w), f[i].want));
+        struct { LONGLONG c, a, w, chg; ULONG attr, pad; } nb; ULONG_PTR iosb[2];
+        RCHECK(nqif && !nqif(h, iosb, &nb, sizeof nb, 4 /* FileBasicInformation */) && FT_EQ((ULONGLONG)nb.w, f[i].want));
+        SYSTEMTIME st;
+#ifdef _WIN64
+        RCHECK(FileTimeToSystemTime(&w, &st) && (f[i].want ? st.wYear == 30828 : st.wYear == 1601));
+#else
+        RCHECK(FileTimeToSystemTime(&w, &st) && (i < 2 ? st.wYear == 2038 : st.wYear == 1901));
+#endif
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    }
+    return rfails != f0;
+}
 int main(int argc, char **argv) {
     if (argc > 1 && (!strncmp(argv[1], "share-", 6) || !strcmp(argv[1], "lock-try") || !strcmp(argv[1], "io-try") || !strcmp(argv[1], "lock-hold") || !strcmp(argv[1], "susp-io") || !strcmp(argv[1], "lock-spin"))) return share_child(argc, argv);
+    if (argc > 2 && !strcmp(argv[1], "fartime")) {   /* run_tests.sh: a directory with host-set far times */
+        int r = test_far_times(argv[2]);
+        printf(r ? "FILES FARTIME FAIL\n" : "FILES FARTIME OK\n");
+        return r;
+    }
     if (argc > 1 && !strcmp(argv[1], "tempname")) {   /* this test alone */
         int r = test_temp_file_name();
         printf(r ? "FILES TEMPNAME FAIL\n" : "FILES TEMPNAME OK\n");
@@ -2071,6 +2229,7 @@ int main(int argc, char **argv) {
     rf |= test_syswow64_alias();
     rf |= test_dir_symlink();
     rf |= test_prefix_links();
+    rf |= test_creation_time();
     rf |= sfails;
     printf("%s\n", strcmp(buf, "hello file\n") == 0 && n >= 1 && ok2 && !rf ? "FILES OK" : "FILES FAIL");
     return 0;

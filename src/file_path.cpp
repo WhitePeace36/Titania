@@ -8,7 +8,7 @@
 #define PATH_API_W(name) static WINAPI BOOL tt_##name##W(LPCWSTR p) { char *a = tt_w2u(p, -1); BOOL r = u8_##name(a); free(a); return r; }
 
 static BOOL set_err(int ok) { if (!ok) tt_set_last_error(tt_errno_to_win(errno)); return ok; }
-static int stat_win(const char *u, struct stat *st, DWORD *rp);
+static int stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birth = nullptr);
 /* share.cpp's view of attributes and directories */
 DWORD tt_file_attributes(const struct stat *st, const char *path) { return attrs_from_stat(st, path); }
 bool tt_dir_is_empty(const char *path)
@@ -135,10 +135,10 @@ static WINAPI BOOL u8_GetFileAttributesEx(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUT
         memset(d, 0, sizeof *d); d->dwFileAttributes = FILE_ATTRIBUTE_ARCHIVE;
         return TRUE;
     }
-    char *u = tt_win_to_unix(p); struct stat st; DWORD rp;
-    if (stat_win(u, &st, &rp) != 0) { TT_TRACE("GetFileAttributesEx(%s -> %s) failed: %s\n", p, u, strerror(errno)); tt_set_last_error(tt_path_error(u, errno)); free(u); return FALSE; }
+    char *u = tt_win_to_unix(p); struct stat st; DWORD rp; struct timespec birth;
+    if (stat_win(u, &st, &rp, &birth) != 0) { TT_TRACE("GetFileAttributesEx(%s -> %s) failed: %s\n", p, u, strerror(errno)); tt_set_last_error(tt_path_error(u, errno)); free(u); return FALSE; }
     d->dwFileAttributes = attrs_from_stat(&st, u) | rp; free(u);
-    unix_to_ft(&st.st_ctim, &d->ftCreationTime); unix_to_ft(&st.st_atim, &d->ftLastAccessTime); unix_to_ft(&st.st_mtim, &d->ftLastWriteTime);
+    unix_to_ft(&birth, &d->ftCreationTime); unix_to_ft(&st.st_atim, &d->ftLastAccessTime); unix_to_ft(&st.st_mtim, &d->ftLastWriteTime);
     d->nFileSizeHigh = (DWORD)(st.st_size >> 32); d->nFileSizeLow = (DWORD)st.st_size;
     return TRUE;
 }
@@ -700,28 +700,30 @@ static bool prefix_link(const char *u)
  * installation artefacts (DLLs Lutris or a Wine-style prefix links in, deduplicated game files) whose programs must
  * see the real file, and deleting one only ever removes the link. A case alias (tt_dir_case_alias) is the directory
  * it names. *st becomes the target's stat; returns the attributes to add (0 or 0x400), -1 for a dangling link (*st
- * unchanged). */
-int tt_link_stat(const char *path, struct stat *st)
+ * unchanged). birth (optional): the target's creation time. */
+int tt_link_stat(const char *path, struct stat *st, struct timespec *birth)
 {
-    struct stat t;
-    if (stat(path, &t)) return -1;
+    struct stat t; struct timespec bt;
+    if (tt_stat_birth(AT_FDCWD, path, 0, &t, birth ? &bt : nullptr)) return -1;
     *st = t;
+    if (birth) *birth = bt;
     if (!S_ISDIR(t.st_mode)) return 0;
     const char *b = strrchr(path, '/');
     return case_alias_target(path, b ? b + 1 : path) || prefix_link(path) ? 0 : 0x400;
 }
 /* stat as Windows sees the last component (GetFileAttributes): a directory symlink keeps 0x400 in *rp */
-static int stat_win(const char *u, struct stat *st, DWORD *rp)
+static int stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birth)
 {
     *rp = 0;
-    if (lstat(u, st)) return -1;
+    if (tt_stat_birth(AT_FDCWD, u, AT_SYMLINK_NOFOLLOW, st, birth)) return -1;
     if (!S_ISLNK(st->st_mode)) return 0;
-    int r = tt_link_stat(u, st);
+    int r = tt_link_stat(u, st, birth);
     if (r < 0) { errno = ENOENT; return -1; }   /* dangling: as before (the stat that followed it failed) */
     *rp = (DWORD)r;
     return 0;
 }
 static __thread DWORD find_reparse;   /* the entry find_next returned: 0x400 for a directory symlink */
+static __thread struct timespec find_birth;   /* the creation time of find_next's entry */
 static bool find_next(tt_object *o, char *name, size_t n, struct stat *st)
 {
     struct dirent *de;
@@ -734,9 +736,9 @@ static bool find_next(tt_object *o, char *name, size_t n, struct stat *st)
         char full[PATH_MAX]; snprintf(full, sizeof full, "%s/%s", o->u.find.dirpath, de->d_name);
         find_reparse = 0;
         if (de->d_type == DT_LNK || de->d_type == DT_UNKNOWN) {
-            if (lstat(full, st)) memset(st, 0, sizeof *st);
-            else if (S_ISLNK(st->st_mode)) { int r = tt_link_stat(full, st); find_reparse = r > 0 ? (DWORD)r : 0; }
-        } else if (stat(full, st) != 0) memset(st, 0, sizeof *st);
+            if (tt_stat_birth(AT_FDCWD, full, AT_SYMLINK_NOFOLLOW, st, &find_birth)) { memset(st, 0, sizeof *st); find_birth = st->st_ctim; }
+            else if (S_ISLNK(st->st_mode)) { int r = tt_link_stat(full, st, &find_birth); find_reparse = r > 0 ? (DWORD)r : 0; }
+        } else if (tt_stat_birth(AT_FDCWD, full, 0, st, &find_birth) != 0) { memset(st, 0, sizeof *st); find_birth = st->st_ctim; }
         snprintf(find_full_path, sizeof find_full_path, "%s", full);
         return true;
     }
@@ -747,7 +749,7 @@ static void fill_find_meta(WIN32_FIND_DATAA *fd, const char *name, const struct 
     memset(fd, 0, sizeof *fd);
     fd->dwFileAttributes = attrs_from_stat(st, name, find_full_path);
     if (find_full_path[0] && find_reparse) { fd->dwFileAttributes |= find_reparse; fd->dwReserved0 = 0xA000000C; /* IO_REPARSE_TAG_SYMLINK */ }
-    unix_to_ft(&st->st_ctim, &fd->ftCreationTime); unix_to_ft(&st->st_atim, &fd->ftLastAccessTime); unix_to_ft(&st->st_mtim, &fd->ftLastWriteTime);
+    unix_to_ft(find_full_path[0] ? &find_birth : &st->st_ctim, &fd->ftCreationTime); unix_to_ft(&st->st_atim, &fd->ftLastAccessTime); unix_to_ft(&st->st_mtim, &fd->ftLastWriteTime);
     fd->nFileSizeHigh = (DWORD)(st->st_size >> 32); fd->nFileSizeLow = (DWORD)st->st_size;
 }
 /* the name in the file functions' code page (characters it lacks become best fit or '?', as on Windows) */

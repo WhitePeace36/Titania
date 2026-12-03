@@ -403,13 +403,13 @@ extern "C" int tt_crt_stat_path(const WCHAR *path, ms_stat64 *m, bool ucrt)
 }
 /* _fstat on a descriptor: pipes are _S_IFIFO and character devices _S_IFCHR with the descriptor as
  * st_dev/st_rdev and no permission bits; files have st_dev 0 */
-extern "C" int tt_crt_fd_host_stat(int fd, struct stat *st, int *kind, int64_t *avail);   /* msvcrt_io.cpp */
+extern "C" int tt_crt_fd_host_stat(int fd, struct stat *st, struct timespec *birth, int *kind, int64_t *avail);   /* msvcrt_io.cpp */
 extern "C" int tt_crt_stat_fd(int fd, ms_stat64 *m)
 {
     if (!m) { errno = EINVAL; return -1; }
-    struct stat s;
+    struct stat s; struct timespec birth;
     int kind; int64_t avail;
-    if (tt_crt_fd_host_stat(fd, &s, &kind, &avail)) return -1;
+    if (tt_crt_fd_host_stat(fd, &s, &birth, &kind, &avail)) return -1;
     memset(m, 0, sizeof *m);
     m->st_nlink = 1;
     if (kind != 1) {   /* pipes and character devices */
@@ -421,7 +421,7 @@ extern "C" int tt_crt_stat_fd(int fd, ms_stat64 *m)
     bool dir = S_ISDIR(s.st_mode);
     m->st_mode = win_mode(dir ? 0x4000 : 0x8000, !(s.st_mode & 0222), dir);
     m->st_size = dir ? 0 : s.st_size;
-    m->st_atime_ = s.st_atime; m->st_mtime_ = s.st_mtime; m->st_ctime_ = s.st_ctime;
+    m->st_atime_ = s.st_atime; m->st_mtime_ = s.st_mtime; m->st_ctime_ = birth.tv_sec;   /* MS st_ctime: creation */
     return 0;
 }
 static CDECL int tt__wstat64(const WCHAR *p, ms_stat64 *m) { return tt_crt_stat_path(p, m, false); }

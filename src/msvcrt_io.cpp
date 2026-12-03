@@ -21,6 +21,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <fcntl.h>   /* AT_EMPTY_PATH */
 #include <sys/ioctl.h>
 #include <stdio.h>
 #include <time.h>
@@ -1004,7 +1005,9 @@ static CDECL int tt__pipe(int *fds, unsigned size, int mode)
 }
 
 /* _fstat: the host file behind the handle (pipes and devices by type) */
-extern "C" int tt_crt_fd_host_stat(int fd, struct stat *st, int *kind, int64_t *avail)
+int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, struct timespec *birth);   /* file.cpp */
+/* birth: the creation time, the same one GetFileTime and _stat report (not the inode change time) */
+extern "C" int tt_crt_fd_host_stat(int fd, struct stat *st, struct timespec *birth, int *kind, int64_t *avail)
 {
     ioinfo *i = get_ioinfo_nolock(fd);
     if (i == &badioinfo || i->handle == INVALID_H || !(i->wxflag & WX_OPEN)) { errno = EBADF_; return -1; }
@@ -1020,7 +1023,7 @@ extern "C" int tt_crt_fd_host_stat(int fd, struct stat *st, int *kind, int64_t *
     tt_object *o = tt_handle_get(i->handle, TT_OBJ_FILE);
     if (!o) { errno = EBADF_; return -1; }
     int r;
-    { KeepErrno k; r = o->u.file.fd >= 0 ? fstat(o->u.file.fd, st) : -1; }
+    { KeepErrno k; r = o->u.file.fd >= 0 ? tt_stat_birth(o->u.file.fd, "", AT_EMPTY_PATH, st, birth) : -1; }
     tt_object_release(o);
     if (r) { errno = EBADF_; return -1; }
     *kind = 1;
