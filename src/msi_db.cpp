@@ -469,17 +469,17 @@ bool SummaryInfo::load(const std::vector<uint8_t> &d)
     if (d.size() < 48 || rd16(d.data()) != 0xFFFE) return false;
     uint32_t nsec = rd32(d.data() + 24);
     for (uint32_t k = 0; k < nsec; k++) {
-        size_t fo = 28 + k * 20;
+        size_t fo = 28 + (size_t)k * 20;   /* offsets in size_t: a 32-bit sum wrapped the checks */
         if (fo + 20 > d.size()) return false;
         if (memcmp(d.data() + fo, FMTID_SummaryInformation, 16)) continue;
         uint32_t so = rd32(d.data() + fo + 16);
-        if (so + 8 > d.size()) return false;
+        if ((size_t)so + 8 > d.size()) return false;
         uint32_t count = rd32(d.data() + so + 4);
         for (uint32_t i = 0; i < count; i++) {
-            size_t po = so + 8 + i * 8;
+            size_t po = (size_t)so + 8 + (size_t)i * 8;
             if (po + 8 > d.size()) return false;
             uint32_t pid = rd32(d.data() + po), off = rd32(d.data() + po + 4);
-            size_t vo = so + off;
+            size_t vo = (size_t)so + off;
             if (vo + 8 > d.size()) continue;
             Prop p;
             p.type = rd32(d.data() + vo) & 0xFFFF;
@@ -487,10 +487,10 @@ bool SummaryInfo::load(const std::vector<uint8_t> &d)
             switch (p.type) {
             case 2: p.i = (int16_t)rd16(v); break;
             case 3: p.i = (int32_t)rd32(v); break;
-            case 64: p.ft = rd32(v) | (uint64_t)rd32(v + 4) << 32; break;
+            case 64: if (vo + 12 > d.size()) continue; p.ft = rd32(v) | (uint64_t)rd32(v + 4) << 32; break;   /* 8 bytes of FILETIME */
             case 30: {
                 uint32_t len = rd32(v);
-                if (vo + 8 + len > d.size()) continue;
+                if (vo + 8 + (size_t)len > d.size()) continue;
                 p.s.assign((const char *)v + 4, len);
                 while (!p.s.empty() && !p.s.back()) p.s.pop_back();
                 break;
