@@ -884,7 +884,7 @@ static LONG document_properties(HWND owner, HANDLE hp, const WCHAR *device, void
         merge_devmode(&dm, &w);
     }
     LONG r = 1 /* IDOK */;
-    if (mode & DM_IN_PROMPT) { (void)owner; TT_FIXME("DocumentProperties: no printer properties dialog yet\n"); }
+    if (mode & DM_IN_PROMPT) r = tt_printer_properties_dialog(owner, &dm);
     if (mode & DM_OUT_BUFFER && r == 1) {
         if (wide) memcpy(out, &dm, sizeof(dm));
         else { tt_devmodea a; tt_devmode_w_to_a(&dm, &a); memcpy(out, &a, sizeof(a)); }

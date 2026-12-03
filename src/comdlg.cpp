@@ -760,6 +760,9 @@ HRESULT create_save(const GUID &iid, void **out) { SaveDialog *d = new SaveDialo
 TT_COM_CLASS(FileOpenDialog, CLSID_FileOpenDialog, create_open)
 TT_COM_CLASS(FileSaveDialog, CLSID_FileSaveDialog, create_save)
 
+/* comdlg_print.cpp: the print dialogs report errors through the same CommDlgExtendedError */
+void tt_comdlg_set_error(DWORD e) { dlg_error = e; }
+
 TT_EXPORTS("comdlg32", comdlg32,
     TT_X(GetOpenFileNameW), TT_X(GetOpenFileNameA), TT_X(GetSaveFileNameW), TT_X(GetSaveFileNameA), TT_X(CommDlgExtendedError),
     TT_X(GetFileTitleW), TT_X(GetFileTitleA))

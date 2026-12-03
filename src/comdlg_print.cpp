@@ -1,0 +1,765 @@
+/*
+ * comdlg32's print dialogs: PrintDlg (with PD_PRINTSETUP the Print Setup dialog), PrintDlgEx and
+ * PageSetupDlg, A and W; and the printer properties dialog DocumentProperties(DM_IN_PROMPT) shows.
+ *
+ * Titania's own Win32 dialogs (in-memory templates, Windows' control IDs: cmb4 printer, rad1-3 range,
+ * edt1/edt2 pages, edt3 copies, chx1 print to file, chx2 collate, cmb2 paper, edt4-7 margins), so
+ * they look and behave like the rest of the program's windows. PD_RETURNDEFAULT / PSD_RETURNDEFAULT
+ * answer without a dialog. Hooks and custom templates are not supported (a FIXME, the dialog shows
+ * without them). The printers, DEVMODEs and forms come from winspool.cpp.
+ */
+#include "print.h"
+#include "ui.h"
+#include "com.h"
+
+void tt_comdlg_set_error(DWORD e);
+
+namespace {
+
+#if !TT_64
+#pragma pack(push, 1)   /* commdlg.h packs these structures to 1 byte on 32-bit Windows */
+#endif
+struct PRINTDLG_ {
+    DWORD lStructSize; HWND hwndOwner; HANDLE hDevMode, hDevNames; HDC hDC; DWORD Flags;
+    WORD nFromPage, nToPage, nMinPage, nMaxPage, nCopies;
+    HINSTANCE hInstance; LPARAM lCustData; void *lpfnPrintHook, *lpfnSetupHook; const void *lpPrintTemplateName, *lpSetupTemplateName;
+    HANDLE hPrintTemplate, hSetupTemplate;
+};
+struct PRINTPAGERANGE_ { DWORD nFromPage, nToPage; };
+struct PRINTDLGEX_ {
+    DWORD lStructSize; HWND hwndOwner; HANDLE hDevMode, hDevNames; HDC hDC; DWORD Flags, Flags2, ExclusionFlags, nPageRanges, nMaxPageRanges;
+    PRINTPAGERANGE_ *lpPageRanges; DWORD nMinPage, nMaxPage, nCopies; HINSTANCE hInstance; const void *lpPrintTemplateName; void *lpCallback;
+    DWORD nPropertyPages; void **lphPropertyPages; DWORD nStartPage, dwResultAction;
+};
+struct PAGESETUPDLG_ {
+    DWORD lStructSize; HWND hwndOwner; HANDLE hDevMode, hDevNames; DWORD Flags; POINT ptPaperSize; RECT rtMinMargin, rtMargin;
+    HINSTANCE hInstance; LPARAM lCustData; void *lpfnPageSetupHook, *lpfnPagePaintHook; const void *lpPageSetupTemplateName; HANDLE hPageSetupTemplate;
+};
+#if !TT_64
+#pragma pack(pop)
+#endif
+static_assert(sizeof(PRINTDLG_) == (TT_64 ? 120 : 66), "PRINTDLG");
+static_assert(sizeof(PRINTDLGEX_) == (TT_64 ? 136 : 84), "PRINTDLGEX");
+static_assert(sizeof(PAGESETUPDLG_) == (TT_64 ? 128 : 84), "PAGESETUPDLG");
+
+enum : DWORD {
+    PD_SELECTION = 0x1, PD_PAGENUMS = 0x2, PD_NOSELECTION = 0x4, PD_NOPAGENUMS = 0x8, PD_COLLATE = 0x10, PD_PRINTTOFILE = 0x20,
+    PD_PRINTSETUP = 0x40, PD_RETURNDC = 0x100, PD_RETURNIC = 0x200, PD_RETURNDEFAULT = 0x400, PD_ENABLEPRINTHOOK = 0x1000,
+    PD_ENABLESETUPHOOK = 0x2000, PD_ENABLEPRINTTEMPLATE = 0x4000, PD_ENABLESETUPTEMPLATE = 0x8000, PD_ENABLEPRINTTEMPLATEHANDLE = 0x10000,
+    PD_ENABLESETUPTEMPLATEHANDLE = 0x20000, PD_USEDEVMODECOPIESANDCOLLATE = 0x40000, PD_DISABLEPRINTTOFILE = 0x80000,
+    PD_HIDEPRINTTOFILE = 0x100000, PD_CURRENTPAGE = 0x400000, PD_NOCURRENTPAGE = 0x800000,
+};
+enum : DWORD {
+    PSD_MINMARGINS = 0x1, PSD_MARGINS = 0x2, PSD_INTHOUSANDTHSOFINCHES = 0x4, PSD_INHUNDREDTHSOFMILLIMETERS = 0x8, PSD_DISABLEMARGINS = 0x10,
+    PSD_DISABLEPRINTER = 0x20, PSD_DISABLEORIENTATION = 0x100, PSD_DISABLEPAPER = 0x200, PSD_RETURNDEFAULT = 0x400,
+    PSD_ENABLEPAGESETUPHOOK = 0x2000, PSD_ENABLEPAGESETUPTEMPLATE = 0x8000, PSD_ENABLEPAGESETUPTEMPLATEHANDLE = 0x20000, PSD_ENABLEPAGEPAINTHOOK = 0x40000,
+};
+enum : DWORD {
+    CDERR_STRUCTSIZE = 1, CDERR_INITIALIZATION = 2, CDERR_MEMALLOCFAILURE = 9, CDERR_NOHOOK = 0xB,
+    PDERR_RETDEFFAILURE = 0x1003, PDERR_CREATEICFAILURE = 0x100A, PDERR_PRINTERNOTFOUND = 0x100B,
+};
+#define E_INVALIDARG_ ((HRESULT)0x80070057)
+#define E_HANDLE_ ((HRESULT)0x80070006)
+#define E_OUTOFMEMORY_ ((HRESULT)0x8007000E)
+
+/* control IDs (dlgs.h) */
+enum { IDOK_ = 1, IDCANCEL_ = 2, psh2 = 0x401, chx1 = 0x410, chx2 = 0x411, chx3 = 0x412, rad1 = 0x420, rad2 = 0x421, rad3 = 0x422, rad4 = 0x423,
+       stc11 = 0x44A, stc12 = 0x44B, stc13 = 0x44C, stc14 = 0x44D, cmb1 = 0x470, cmb2 = 0x471, cmb4 = 0x473,
+       edt1 = 0x480, edt2 = 0x481, edt3 = 0x482, edt4 = 0x483, edt5 = 0x484, edt6 = 0x485, edt7 = 0x486 };
+
+/* ---- calls into user32/kernel32/gdi32 */
+LRESULT dlg_send(HWND d, int id, UINT m, WPARAM w, LPARAM l) { UI("user32", SendDlgItemMessageW, LRESULT (WINAPI *)(HWND, int, UINT, WPARAM, LPARAM)); return SendDlgItemMessageW_(d, id, m, w, l); }
+void set_text(HWND d, int id, const tt_wstr &s) { UI("user32", SetDlgItemTextW, BOOL (WINAPI *)(HWND, int, const WCHAR *)); SetDlgItemTextW_(d, id, s.c_str()); }
+tt_wstr get_text(HWND d, int id)
+{
+    UI("user32", GetDlgItemTextW, UINT (WINAPI *)(HWND, int, WCHAR *, int));
+    WCHAR b[512] = {};
+    GetDlgItemTextW_(d, id, b, 512);
+    return b;
+}
+void set_check(HWND d, int id, bool on) { dlg_send(d, id, 0xF1 /* BM_SETCHECK */, on ? 1 : 0, 0); }
+bool checked(HWND d, int id) { return dlg_send(d, id, 0xF0 /* BM_GETCHECK */, 0, 0) == 1; }
+void enable(HWND d, int id, bool on)
+{
+    UI("user32", GetDlgItem, HWND (WINAPI *)(HWND, int));
+    UI("user32", EnableWindow, BOOL (WINAPI *)(HWND, BOOL));
+    if (HWND c = GetDlgItem_(d, id)) EnableWindow_(c, on);
+}
+void end_dialog(HWND d, INT_PTR r) { UI("user32", EndDialog, BOOL (WINAPI *)(HWND, INT_PTR)); EndDialog_(d, r); }
+void *get_user(HWND d)
+{
+#if TT_64
+    UI("user32", GetWindowLongPtrW, LONG_PTR (WINAPI *)(HWND, int));
+    return (void *)GetWindowLongPtrW_(d, 2 * (int)sizeof(LRESULT));
+#else
+    UI("user32", GetWindowLongW, LONG (WINAPI *)(HWND, int));
+    return (void *)(ULONG_PTR)GetWindowLongW_(d, 2 * (int)sizeof(LRESULT));
+#endif
+}
+void set_user(HWND d, void *p)
+{
+#if TT_64
+    UI("user32", SetWindowLongPtrW, LONG_PTR (WINAPI *)(HWND, int, LONG_PTR));
+    SetWindowLongPtrW_(d, 2 * (int)sizeof(LRESULT), (LONG_PTR)p);
+#else
+    UI("user32", SetWindowLongW, LONG (WINAPI *)(HWND, int, LONG));
+    SetWindowLongW_(d, 2 * (int)sizeof(LRESULT), (LONG)(ULONG_PTR)p);
+#endif
+}
+void warn(HWND d, const char16_t *text)
+{
+    UI("user32", MessageBoxW, int (WINAPI *)(HWND, const WCHAR *, const WCHAR *, UINT));
+    MessageBoxW_(d, (const WCHAR *)text, (const WCHAR *)u"Print", 0x30 /* MB_ICONWARNING */);
+}
+HANDLE galloc(size_t n) { UI("kernel32", GlobalAlloc, HANDLE (WINAPI *)(UINT, size_t)); return GlobalAlloc_(0x42 /* GMEM_MOVEABLE | GMEM_ZEROINIT */, n); }
+void *glock(HANDLE h) { UI("kernel32", GlobalLock, void *(WINAPI *)(HANDLE)); return h ? GlobalLock_(h) : nullptr; }
+void gunlock(HANDLE h) { UI("kernel32", GlobalUnlock, BOOL (WINAPI *)(HANDLE)); GlobalUnlock_(h); }
+void gfree(HANDLE h) { UI("kernel32", GlobalFree, HANDLE (WINAPI *)(HANDLE)); if (h) GlobalFree_(h); }
+size_t gsize(HANDLE h) { UI("kernel32", GlobalSize, size_t (WINAPI *)(HANDLE)); return h ? GlobalSize_(h) : 0; }
+
+tt_wstr wstr_of(const char16_t *s) { return tt_wstr((const WCHAR *)s); }
+tt_wstr from_acp(const char *s) { tt::A16 w(s); return w.c_str() ? tt_wstr(w.c_str()) : tt_wstr(); }
+std::string to_acp(const tt_wstr &s) { tt::A8 a(s.c_str()); return a.c_str() ? a.c_str() : ""; }
+tt_wstr num(long v) { char b[24]; snprintf(b, sizeof(b), "%ld", v); return from_acp(b); }
+bool parse_num(const tt_wstr &s, long *v)
+{
+    if (s.empty()) return false;
+    long r = 0;
+    for (WCHAR c : s) { if (c < '0' || c > '9') return false; r = r * 10 + (c - '0'); if (r > 0xFFFFFFF) return false; }
+    *v = r;
+    return true;
+}
+
+/* ---- the state a dialog edits */
+struct choice {
+    bool wide = true;
+    tt_wstr printer;
+    tt_devmodew dm;
+    bool to_file = false;
+};
+
+/* the printer and DEVMODE the program's hDevNames / hDevMode name (the default printer otherwise) */
+bool choice_from_handles(choice *c, HANDLE devmode, HANDLE devnames, bool wide)
+{
+    c->wide = wide;
+    tt_wstr name;
+    if (const WORD *dn = (const WORD *)glock(devnames)) {
+        /* the offsets (in characters) and the strings must lie within the block; a bad one is ignored */
+        size_t size = gsize(devnames), cs = wide ? sizeof(WCHAR) : 1;
+        auto str = [&](WORD off, tt_wstr *out) {
+            if (size < 4 * sizeof(WORD) || !off || (size_t)off * cs >= size) return false;
+            size_t max = (size - (size_t)off * cs) / cs, k = 0;
+            if (wide) { const WCHAR *t = (const WCHAR *)dn + off; while (k < max && t[k]) k++; if (k < max) out->assign(t, k); }
+            else { const char *t = (const char *)dn + off; k = strnlen(t, max); if (k < max) *out = from_acp(std::string(t, k).c_str()); }
+            return k < max;
+        };
+        tt_wstr out;
+        if (str(dn[1], &name) && str(dn[2], &out)) c->to_file = out == wstr_of(u"FILE:");
+        gunlock(devnames);
+    }
+    const void *in = glock(devmode);
+    size_t in_size = gsize(devmode);
+    /* dmSize + dmDriverExtra within the block (IsValidDevmode's rule), else the DEVMODE is ignored */
+    if (in) {
+        size_t at = wide ? sizeof(WCHAR) * 32 + 4 : 32 + 4;   /* dmSize, dmDriverExtra after dmDeviceName and the versions */
+        bool valid = in_size >= at + 4;
+        if (valid) { WORD sz, extra; memcpy(&sz, (const char *)in + at, 2); memcpy(&extra, (const char *)in + at + 2, 2); valid = sz >= at + 4 && (size_t)sz + extra <= in_size; }
+        if (!valid) { gunlock(devmode); in = nullptr; }
+    }
+    if (name.empty() && in) {
+        if (wide) { const WCHAR *n = (const WCHAR *)in; size_t k = 0; while (k < 32 && n[k]) k++; name.assign(n, k); }
+        else { const char *n = (const char *)in; name = from_acp(std::string(n, strnlen(n, 32)).c_str()); }
+    }
+    tt_printer_desc d;
+    if (name.empty() || !tt_printer_find(name.c_str(), &d)) d.name = tt_printer_default();
+    c->printer = d.name;
+    bool ok = tt_printer_devmode(c->printer.c_str(), in, wide, &c->dm);
+    if (in) gunlock(devmode);
+    return ok;
+}
+/* new hDevMode / hDevNames for the choice (the old ones freed); false: out of memory */
+bool choice_to_handles(const choice &c, HANDLE *devmode, HANDLE *devnames)
+{
+    size_t dmn = c.wide ? sizeof(tt_devmodew) : sizeof(tt_devmodea);
+    HANDLE hm = galloc(dmn);
+    tt_printer_desc d;
+    if (!tt_printer_find(c.printer.c_str(), &d)) d.name = c.printer, d.port = wstr_of(u"PORTPROMPT:");
+    tt_wstr out = c.to_file ? wstr_of(u"FILE:") : d.port;
+    tt_wstr drv = wstr_of(u"winspool");
+    size_t chars = 4 + drv.size() + 1 + d.name.size() + 1 + out.size() + 1;
+    std::string a_drv, a_name, a_out;
+    if (!c.wide) { a_drv = to_acp(drv); a_name = to_acp(d.name); a_out = to_acp(out); chars = 8 + a_drv.size() + 1 + a_name.size() + 1 + a_out.size() + 1; }
+    HANDLE hn = galloc(c.wide ? chars * 2 : chars);
+    if (!hm || !hn) { gfree(hm); gfree(hn); return false; }
+    void *m = glock(hm);
+    if (c.wide) memcpy(m, &c.dm, dmn); else { tt_devmodea a; tt_devmode_w_to_a(&c.dm, &a); memcpy(m, &a, dmn); }
+    gunlock(hm);
+    WORD *n = (WORD *)glock(hn);
+    if (c.wide) {
+        WCHAR *s = (WCHAR *)n;
+        WORD o = 4;
+        n[0] = o; memcpy(s + o, drv.c_str(), (drv.size() + 1) * 2); o += (WORD)(drv.size() + 1);
+        n[1] = o; memcpy(s + o, d.name.c_str(), (d.name.size() + 1) * 2); o += (WORD)(d.name.size() + 1);
+        n[2] = o; memcpy(s + o, out.c_str(), (out.size() + 1) * 2);
+    } else {
+        char *s = (char *)n;
+        WORD o = 8;
+        n[0] = o; memcpy(s + o, a_drv.c_str(), a_drv.size() + 1); o += (WORD)(a_drv.size() + 1);
+        n[1] = o; memcpy(s + o, a_name.c_str(), a_name.size() + 1); o += (WORD)(a_name.size() + 1);
+        n[2] = o; memcpy(s + o, a_out.c_str(), a_out.size() + 1);
+    }
+    n[3] = d.name == tt_printer_default() ? 1 /* DN_DEFAULTPRN */ : 0;
+    gunlock(hn);
+    if (*devmode && *devmode != hm) gfree(*devmode);
+    if (*devnames && *devnames != hn) gfree(*devnames);
+    *devmode = hm; *devnames = hn;
+    return true;
+}
+HDC choice_dc(const choice &c, bool ic)
+{
+    if (c.wide) {
+        UI("gdi32", CreateDCW, HDC (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, const void *));
+        UI("gdi32", CreateICW, HDC (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, const void *));
+        return (ic ? CreateICW_ : CreateDCW_)(nullptr, c.printer.c_str(), nullptr, &c.dm);
+    }
+    UI("gdi32", CreateDCA, HDC (WINAPI *)(const char *, const char *, const char *, const void *));
+    UI("gdi32", CreateICA, HDC (WINAPI *)(const char *, const char *, const char *, const void *));
+    tt_devmodea a; tt_devmode_w_to_a(&c.dm, &a);
+    std::string n = to_acp(c.printer);
+    return (ic ? CreateICA_ : CreateDCA_)(nullptr, n.c_str(), nullptr, &a);
+}
+
+/* ---- in-memory dialog templates */
+enum : WORD { C_BUTTON = 0x80, C_EDIT = 0x81, C_STATIC = 0x82, C_COMBO = 0x85 };
+enum : DWORD { TAB = 0x10000, GROUP = 0x20000, GROUPBOX = 7, RADIO = 9, CHECK = 3, DEFPUSH = 1, DROPLIST = 0x200003 /* CBS_DROPDOWNLIST | WS_VSCROLL */,
+               EDIT = 0x800080 /* WS_BORDER | ES_AUTOHSCROLL */ };
+struct tpl {
+    std::vector<WORD> t;
+    void w(const char16_t *s) { do t.push_back(*s); while (*s++); }
+    tpl(const char16_t *title, short cx, short cy)
+    {
+        DWORD style = 0x80000000 | 0x00C00000 | 0x00080000 | 0x80 | 0x800 | 0x40;   /* WS_POPUP WS_CAPTION WS_SYSMENU DS_MODALFRAME DS_CENTER DS_SETFONT */
+        t = { (WORD)style, (WORD)(style >> 16), 0, 0, 0, 0, 0, (WORD)cx, (WORD)cy, 0, 0 };
+        w(title);
+        t.push_back(8); w(u"MS Shell Dlg");
+    }
+    void item(DWORD style, short x, short y, short cx, short cy, WORD id, WORD cls, const char16_t *text)
+    {
+        while (t.size() & 1) t.push_back(0);
+        style |= 0x50000000;   /* WS_CHILD | WS_VISIBLE */
+        t.insert(t.end(), { (WORD)style, (WORD)(style >> 16), 0, 0, (WORD)x, (WORD)y, (WORD)cx, (WORD)cy, id, 0xFFFF, cls });
+        w(text);
+        t.push_back(0);
+        t[4]++;
+    }
+};
+INT_PTR run_dialog(HWND owner, const tpl &t, INT_PTR (WINAPI *proc)(HWND, UINT, WPARAM, LPARAM), void *state)
+{
+    UI("user32", DialogBoxIndirectParamW, INT_PTR (WINAPI *)(HINSTANCE, const void *, HWND, void *, LPARAM));
+    return DialogBoxIndirectParamW_(nullptr, t.t.data(), owner, (void *)proc, (LPARAM)state);
+}
+
+/* ---- the paper / orientation part (properties, print setup, page setup) */
+void fill_papers(HWND d, const tt_devmodew &dm)
+{
+    dlg_send(d, cmb2, 0x14B /* CB_RESETCONTENT */, 0, 0);
+    int n; const tt_form *f = tt_forms(&n);
+    int sel = -1;
+    for (int i = 0; i < n; i++) {
+        LRESULT k = dlg_send(d, cmb2, 0x143 /* CB_ADDSTRING */, 0, (LPARAM)f[i].name);
+        dlg_send(d, cmb2, 0x151 /* CB_SETITEMDATA */, (WPARAM)k, f[i].id);
+        if (f[i].id == dm.dmPaperSize) sel = (int)k;
+    }
+    if (sel >= 0) dlg_send(d, cmb2, 0x14E /* CB_SETCURSEL */, (WPARAM)sel, 0);
+    set_check(d, rad1, dm.dmOrientation != 2);
+    set_check(d, rad2, dm.dmOrientation == 2);
+}
+void read_papers(HWND d, tt_devmodew *dm)
+{
+    LRESULT k = dlg_send(d, cmb2, 0x147 /* CB_GETCURSEL */, 0, 0);
+    if (k >= 0) {
+        int id = (int)dlg_send(d, cmb2, 0x150 /* CB_GETITEMDATA */, (WPARAM)k, 0);
+        if (const tt_form *f = tt_form_by_id(id)) {
+            dm->dmPaperSize = (short)id; dm->dmFields |= 0x2 | 0x10000;
+            dm->dmFields &= ~(DWORD)(0x4 | 0x8);
+            memset(dm->dmFormName, 0, sizeof(dm->dmFormName));
+            for (int i = 0; i < 31 && f->name[i]; i++) dm->dmFormName[i] = f->name[i];
+        }
+    }
+    dm->dmOrientation = checked(d, rad2) ? 2 : 1;
+}
+void fill_printers(HWND d, int id, const tt_wstr &cur)
+{
+    dlg_send(d, id, 0x14B, 0, 0);
+    int sel = 0, i = 0;
+    for (const tt_printer_desc &p : tt_printers()) {
+        dlg_send(d, id, 0x143, 0, (LPARAM)p.name.c_str());
+        if (p.name == cur) sel = i;
+        i++;
+    }
+    dlg_send(d, id, 0x14E, (WPARAM)sel, 0);
+}
+tt_wstr selected_printer(HWND d, int id)
+{
+    LRESULT k = dlg_send(d, id, 0x147, 0, 0);
+    if (k < 0) return tt_wstr();
+    LRESULT n = dlg_send(d, id, 0x149 /* CB_GETLBTEXTLEN */, (WPARAM)k, 0);
+    if (n <= 0 || n > 1024) return tt_wstr();
+    std::vector<WCHAR> b((size_t)n + 1);
+    dlg_send(d, id, 0x148 /* CB_GETLBTEXT */, (WPARAM)k, (LPARAM)b.data());
+    return b.data();
+}
+
+/* ---- the printer properties dialog */
+INT_PTR WINAPI props_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == 0x110 /* WM_INITDIALOG */) {
+        tt_devmodew *dm = (tt_devmodew *)lp;
+        set_user(d, dm);
+        fill_papers(d, *dm);
+        set_check(d, chx1, dm->dmColor != 1);
+        return TRUE;
+    }
+    if (msg == 0x111 /* WM_COMMAND */) {
+        tt_devmodew *dm = (tt_devmodew *)get_user(d);
+        WORD id = (WORD)wp;
+        if (id == IDOK_ && dm) { read_papers(d, dm); dm->dmColor = checked(d, chx1) ? 2 : 1; dm->dmFields |= 0x800 | 0x1; }
+        if (id == IDOK_ || id == IDCANCEL_) { end_dialog(d, id); return TRUE; }
+    }
+    return FALSE;
+}
+
+}   /* namespace */
+
+int tt_printer_properties_dialog(HWND owner, tt_devmodew *dm)
+{
+    tt_wstr title = tt_wstr(dm->dmDeviceName) + wstr_of(u" Document Properties");
+    std::u16string t16((const char16_t *)title.c_str());
+    tpl t(t16.c_str(), 230, 96);
+    t.item(GROUPBOX, 6, 4, 140, 34, 0xFFFF, C_BUTTON, u"Paper");
+    t.item(0, 12, 20, 24, 8, 0xFFFF, C_STATIC, u"Si&ze:");
+    t.item(DROPLIST | TAB, 38, 18, 102, 120, cmb2, C_COMBO, u"");
+    t.item(GROUPBOX, 152, 4, 72, 34, 0xFFFF, C_BUTTON, u"Orientation");
+    t.item(RADIO | TAB | GROUP, 158, 14, 62, 10, rad1, C_BUTTON, u"P&ortrait");
+    t.item(RADIO, 158, 25, 62, 10, rad2, C_BUTTON, u"L&andscape");
+    t.item(CHECK | TAB | GROUP, 8, 46, 100, 10, chx1, C_BUTTON, u"&Color");
+    t.item(DEFPUSH | TAB | GROUP, 116, 76, 50, 14, IDOK_, C_BUTTON, u"OK");
+    t.item(TAB, 174, 76, 50, 14, IDCANCEL_, C_BUTTON, u"Cancel");
+    tt_devmodew copy = *dm;
+    INT_PTR r = run_dialog(owner, t, props_proc, &copy);
+    if (r == IDOK_) *dm = copy;
+    return r == IDOK_ ? IDOK_ : IDCANCEL_;
+}
+
+namespace {
+
+/* ---- the Print dialog (PrintDlg and PrintDlgEx) */
+struct print_state {
+    choice c;
+    bool ex = false;
+    DWORD flags = 0;
+    DWORD min_page = 1, max_page = 1;
+    WORD from = 1, to = 1;                        /* PrintDlg */
+    std::vector<PRINTPAGERANGE_> ranges; DWORD max_ranges = 0;   /* PrintDlgEx */
+    long copies = 1; bool collate = false;
+};
+
+void show_printer_info(HWND d, const tt_wstr &name)
+{
+    tt_printer_desc p;
+    if (!tt_printer_find(name.c_str(), &p)) return;
+    set_text(d, stc12, p.status & 0x1 ? wstr_of(u"Paused") : p.status & 0x400 ? wstr_of(u"Printing") : wstr_of(u"Ready"));
+    set_text(d, stc11, p.driver);
+    set_text(d, stc14, p.port);
+    set_text(d, stc13, p.comment);
+}
+tt_wstr ranges_text(const std::vector<PRINTPAGERANGE_> &r)
+{
+    tt_wstr s;
+    for (const PRINTPAGERANGE_ &x : r) {
+        if (!s.empty()) s += wstr_of(u",");
+        s += num((long)x.nFromPage);
+        if (x.nToPage != x.nFromPage) { s += wstr_of(u"-"); s += num((long)x.nToPage); }
+    }
+    return s;
+}
+/* "1-3, 5": false when malformed, out of [min, max] or more than max_ranges */
+bool parse_ranges(const tt_wstr &text, DWORD min, DWORD max, DWORD max_ranges, std::vector<PRINTPAGERANGE_> *out)
+{
+    out->clear();
+    tt_wstr s;
+    for (WCHAR c : text) if (c != ' ') s += c;
+    size_t i = 0;
+    while (i < s.size()) {
+        size_t e = s.find(',', i); if (e == tt_wstr::npos) e = s.size();
+        tt_wstr part = s.substr(i, e - i);
+        size_t dash = part.find('-');
+        long a, b;
+        if (dash == tt_wstr::npos) { if (!parse_num(part, &a)) return false; b = a; }
+        else if (!parse_num(part.substr(0, dash), &a) || !parse_num(part.substr(dash + 1), &b)) return false;
+        if (a > b || (DWORD)a < min || (DWORD)b > max) return false;
+        out->push_back({ (DWORD)a, (DWORD)b });
+        i = e + 1;
+    }
+    return !out->empty() && out->size() <= max_ranges;
+}
+INT_PTR WINAPI print_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == 0x110) {
+        print_state *s = (print_state *)lp;
+        set_user(d, s);
+        fill_printers(d, cmb4, s->c.printer);
+        show_printer_info(d, s->c.printer);
+        DWORD f = s->flags;
+        set_check(d, rad1, !(f & (PD_SELECTION | PD_PAGENUMS | PD_CURRENTPAGE)));
+        set_check(d, rad2, f & PD_SELECTION);
+        set_check(d, rad3, f & PD_PAGENUMS);
+        set_check(d, rad4, f & PD_CURRENTPAGE);
+        enable(d, rad2, !(f & PD_NOSELECTION));
+        enable(d, rad3, !(f & PD_NOPAGENUMS));
+        enable(d, rad4, s->ex && !(f & PD_NOCURRENTPAGE));
+        if (s->ex) set_text(d, edt1, ranges_text(s->ranges));
+        else { set_text(d, edt1, num(s->from)); set_text(d, edt2, num(s->to)); }
+        enable(d, edt1, !(f & PD_NOPAGENUMS)); enable(d, edt2, !(f & PD_NOPAGENUMS));
+        set_text(d, edt3, num(s->copies));
+        set_check(d, chx2, s->collate);
+        set_check(d, chx1, s->c.to_file || (f & PD_PRINTTOFILE));
+        enable(d, chx1, !(f & PD_DISABLEPRINTTOFILE));
+        if (f & PD_HIDEPRINTTOFILE) {
+            UI("user32", GetDlgItem, HWND (WINAPI *)(HWND, int));
+            UI("user32", ShowWindow, BOOL (WINAPI *)(HWND, int));
+            if (HWND c = GetDlgItem_(d, chx1)) ShowWindow_(c, 0);
+        }
+        return TRUE;
+    }
+    if (msg != 0x111) return FALSE;
+    print_state *s = (print_state *)get_user(d);
+    if (!s) return FALSE;
+    WORD id = (WORD)wp, code = (WORD)(wp >> 16);
+    if (id == cmb4 && code == 1 /* CBN_SELCHANGE */) {
+        tt_wstr p = selected_printer(d, cmb4);
+        tt_devmodew dm;
+        if (!p.empty() && tt_printer_devmode(p.c_str(), nullptr, true, &dm)) { s->c.printer = p; s->c.dm = dm; show_printer_info(d, p); }
+        return TRUE;
+    }
+    if (id == psh2) { tt_printer_properties_dialog(d, &s->c.dm); return TRUE; }
+    if ((id == edt1 || id == edt2) && code == 0x100 /* EN_SETFOCUS */) { set_check(d, rad1, false); set_check(d, rad2, false); set_check(d, rad4, false); set_check(d, rad3, true); return TRUE; }
+    if (id == IDCANCEL_) { end_dialog(d, IDCANCEL_); return TRUE; }
+    if (id != IDOK_) return FALSE;
+    long copies;
+    if (!parse_num(get_text(d, edt3), &copies) || copies < 1 || copies > 9999) { warn(d, u"The number of copies must be between 1 and 9999."); return TRUE; }
+    DWORD range = checked(d, rad2) ? PD_SELECTION : checked(d, rad3) ? PD_PAGENUMS : checked(d, rad4) ? PD_CURRENTPAGE : (DWORD)0;
+    if (range == PD_PAGENUMS) {
+        if (s->ex) {
+            std::vector<PRINTPAGERANGE_> r;
+            if (!parse_ranges(get_text(d, edt1), s->min_page, s->max_page, s->max_ranges, &r)) { warn(d, u"Enter page numbers and/or page ranges separated by commas, within the document's pages."); return TRUE; }
+            s->ranges = r;
+        } else {
+            long a, b;
+            if (!parse_num(get_text(d, edt1), &a) || !parse_num(get_text(d, edt2), &b) || a > b || (DWORD)a < s->min_page || (DWORD)b > s->max_page) {
+                warn(d, u"This value is not in the range of the document's pages."); return TRUE;
+            }
+            s->from = (WORD)a; s->to = (WORD)b;
+        }
+    }
+    s->flags = (s->flags & ~(DWORD)(PD_SELECTION | PD_PAGENUMS | PD_CURRENTPAGE | PD_PRINTTOFILE | PD_COLLATE)) | range;
+    s->c.to_file = checked(d, chx1);
+    if (s->c.to_file) s->flags |= PD_PRINTTOFILE;
+    s->copies = copies; s->collate = checked(d, chx2);
+    end_dialog(d, IDOK_);
+    return TRUE;
+}
+tpl print_template(bool ex)
+{
+    tpl t(u"Print", 280, 186);
+    t.item(GROUPBOX, 8, 4, 264, 88, 0xFFFF, C_BUTTON, u"Printer");
+    t.item(0, 16, 20, 36, 8, 0xFFFF, C_STATIC, u"&Name:");
+    t.item(DROPLIST | TAB | GROUP, 52, 18, 152, 152, cmb4, C_COMBO, u"");
+    t.item(TAB, 212, 17, 56, 14, psh2, C_BUTTON, u"P&roperties...");
+    t.item(0, 16, 38, 36, 8, 0xFFFF, C_STATIC, u"Status:"); t.item(0x80, 60, 38, 140, 8, stc12, C_STATIC, u"");
+    t.item(0, 16, 50, 36, 8, 0xFFFF, C_STATIC, u"Type:"); t.item(0x80, 60, 50, 140, 8, stc11, C_STATIC, u"");
+    t.item(0, 16, 62, 36, 8, 0xFFFF, C_STATIC, u"Where:"); t.item(0x80, 60, 62, 140, 8, stc14, C_STATIC, u"");
+    t.item(0, 16, 74, 36, 8, 0xFFFF, C_STATIC, u"Comment:"); t.item(0x80, 60, 74, 140, 8, stc13, C_STATIC, u"");
+    t.item(CHECK | TAB, 208, 74, 60, 10, chx1, C_BUTTON, u"Print to fi&le");
+    t.item(GROUPBOX, 8, 96, 152, 66, 0xFFFF, C_BUTTON, u"Page range");
+    t.item(RADIO | TAB | GROUP, 16, 108, 60, 10, rad1, C_BUTTON, u"&All");
+    t.item(RADIO, 16, 120, 60, 10, rad4, C_BUTTON, u"Curr&ent page");
+    t.item(RADIO, 16, 132, 38, 10, rad3, C_BUTTON, u"Pa&ges:");
+    if (ex) t.item(EDIT | TAB, 56, 131, 96, 12, edt1, C_EDIT, u"");
+    else {
+        t.item(EDIT | TAB, 56, 131, 30, 12, edt1, C_EDIT, u"");
+        t.item(0, 90, 133, 12, 8, 0xFFFF, C_STATIC, u"to");
+        t.item(EDIT | TAB, 104, 131, 30, 12, edt2, C_EDIT, u"");
+    }
+    t.item(RADIO, 16, 146, 60, 10, rad2, C_BUTTON, u"&Selection");
+    t.item(GROUPBOX, 166, 96, 106, 66, 0xFFFF, C_BUTTON, u"Copies");
+    t.item(0, 174, 110, 60, 8, 0xFFFF, C_STATIC, u"Number of &copies:");
+    t.item(EDIT | TAB | GROUP | 0x2000 /* ES_NUMBER */, 236, 108, 28, 12, edt3, C_EDIT, u"");
+    t.item(CHECK | TAB, 174, 130, 60, 10, chx2, C_BUTTON, u"C&ollate");
+    t.item(DEFPUSH | TAB | GROUP, 164, 168, 50, 14, IDOK_, C_BUTTON, ex ? u"&Print" : u"OK");
+    t.item(TAB, 222, 168, 50, 14, IDCANCEL_, C_BUTTON, u"Cancel");
+    return t;
+}
+
+/* ---- Print Setup (PD_PRINTSETUP) and Page Setup */
+struct setup_state {
+    choice c;
+    bool page = false, metric = true;
+    DWORD flags = 0;
+    RECT margin = {};   /* page setup, in the units of 'metric' (1/100 mm, 1/1000 in) */
+};
+tt_wstr margin_text(long v, bool metric)
+{
+    /* millimetres with one decimal, inches with two */
+    char b[32];
+    if (metric) snprintf(b, sizeof(b), "%ld.%ld", v / 100, (v % 100) / 10);
+    else snprintf(b, sizeof(b), "%ld.%02ld", v / 1000, (v % 1000) / 10);
+    return from_acp(b);
+}
+bool parse_margin(const tt_wstr &s, bool metric, LONG *out)
+{
+    long whole = 0, frac = 0, scale = 1; bool dot = false, any = false;
+    for (WCHAR c : s) {
+        if (c == '.' || c == ',') { if (dot) return false; dot = true; continue; }
+        if (c < '0' || c > '9') return false;
+        any = true;
+        if (!dot) { whole = whole * 10 + (c - '0'); if (whole > 100000) return false; }
+        else if (scale < 1000) { frac = frac * 10 + (c - '0'); scale *= 10; }
+    }
+    if (!any) return false;
+    long unit = metric ? 100 : 1000;
+    *out = (LONG)(whole * unit + frac * unit / scale);
+    return true;
+}
+INT_PTR WINAPI setup_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == 0x110) {
+        setup_state *s = (setup_state *)lp;
+        set_user(d, s);
+        fill_printers(d, cmb1, s->c.printer);
+        fill_papers(d, s->c.dm);
+        if (s->page) {
+            set_text(d, edt4, margin_text(s->margin.left, s->metric)); set_text(d, edt5, margin_text(s->margin.top, s->metric));
+            set_text(d, edt6, margin_text(s->margin.right, s->metric)); set_text(d, edt7, margin_text(s->margin.bottom, s->metric));
+            for (int id : { edt4, edt5, edt6, edt7 }) enable(d, id, !(s->flags & PSD_DISABLEMARGINS));
+            enable(d, rad1, !(s->flags & PSD_DISABLEORIENTATION)); enable(d, rad2, !(s->flags & PSD_DISABLEORIENTATION));
+            enable(d, cmb2, !(s->flags & PSD_DISABLEPAPER));
+            enable(d, cmb1, !(s->flags & PSD_DISABLEPRINTER));
+        }
+        return TRUE;
+    }
+    if (msg != 0x111) return FALSE;
+    setup_state *s = (setup_state *)get_user(d);
+    if (!s) return FALSE;
+    WORD id = (WORD)wp, code = (WORD)(wp >> 16);
+    if (id == cmb1 && code == 1) {
+        tt_wstr p = selected_printer(d, cmb1);
+        tt_devmodew dm;
+        if (!p.empty() && tt_printer_devmode(p.c_str(), &s->c.dm, true, &dm)) { s->c.printer = p; s->c.dm = dm; fill_papers(d, dm); }
+        return TRUE;
+    }
+    if (id == psh2) { read_papers(d, &s->c.dm); tt_printer_properties_dialog(d, &s->c.dm); fill_papers(d, s->c.dm); return TRUE; }
+    if (id == IDCANCEL_) { end_dialog(d, IDCANCEL_); return TRUE; }
+    if (id != IDOK_) return FALSE;
+    if (s->page) {
+        RECT m;
+        if (!parse_margin(get_text(d, edt4), s->metric, &m.left) || !parse_margin(get_text(d, edt5), s->metric, &m.top) ||
+            !parse_margin(get_text(d, edt6), s->metric, &m.right) || !parse_margin(get_text(d, edt7), s->metric, &m.bottom)) {
+            warn(d, u"The margins are not valid numbers."); return TRUE;
+        }
+        s->margin = m;
+    }
+    read_papers(d, &s->c.dm);
+    end_dialog(d, IDOK_);
+    return TRUE;
+}
+tpl setup_template(bool page, bool metric)
+{
+    tpl t(page ? u"Page Setup" : u"Print Setup", 280, page ? 170 : 118);
+    short y = 4;
+    t.item(GROUPBOX, 8, y, 264, 34, 0xFFFF, C_BUTTON, u"Printer");
+    t.item(0, 16, y + 16, 30, 8, 0xFFFF, C_STATIC, u"&Name:");
+    t.item(DROPLIST | TAB | GROUP, 48, y + 14, 156, 152, cmb1, C_COMBO, u"");
+    t.item(TAB, 212, y + 13, 54, 14, psh2, C_BUTTON, u"P&roperties...");
+    y += 40;
+    t.item(GROUPBOX, 8, y, 180, 36, 0xFFFF, C_BUTTON, u"Paper");
+    t.item(0, 16, y + 16, 24, 8, 0xFFFF, C_STATIC, u"Si&ze:");
+    t.item(DROPLIST | TAB | GROUP, 42, y + 14, 140, 120, cmb2, C_COMBO, u"");
+    t.item(GROUPBOX, 196, y, 76, 36, 0xFFFF, C_BUTTON, u"Orientation");
+    t.item(RADIO | TAB | GROUP, 204, y + 11, 64, 10, rad1, C_BUTTON, u"P&ortrait");
+    t.item(RADIO, 204, y + 23, 64, 10, rad2, C_BUTTON, u"L&andscape");
+    y += 42;
+    if (page) {
+        t.item(GROUPBOX, 8, y, 264, 46, 0xFFFF, C_BUTTON, metric ? u"Margins (millimetres)" : u"Margins (inches)");
+        t.item(0, 16, y + 14, 30, 8, 0xFFFF, C_STATIC, u"&Left:"); t.item(EDIT | TAB | GROUP, 50, y + 12, 40, 12, edt4, C_EDIT, u"");
+        t.item(0, 140, y + 14, 30, 8, 0xFFFF, C_STATIC, u"&Right:"); t.item(EDIT | TAB, 174, y + 12, 40, 12, edt6, C_EDIT, u"");
+        t.item(0, 16, y + 30, 30, 8, 0xFFFF, C_STATIC, u"&Top:"); t.item(EDIT | TAB, 50, y + 28, 40, 12, edt5, C_EDIT, u"");
+        t.item(0, 140, y + 30, 30, 8, 0xFFFF, C_STATIC, u"&Bottom:"); t.item(EDIT | TAB, 174, y + 28, 40, 12, edt7, C_EDIT, u"");
+        y += 52;
+    }
+    t.item(DEFPUSH | TAB | GROUP, 164, y + 4, 50, 14, IDOK_, C_BUTTON, u"OK");
+    t.item(TAB, 222, y + 4, 50, 14, IDCANCEL_, C_BUTTON, u"Cancel");
+    return t;
+}
+
+/* ================================================================== PrintDlg */
+
+BOOL print_dlg(PRINTDLG_ *pd, bool wide)
+{
+    tt_comdlg_set_error(0);
+    if (!pd) { tt_comdlg_set_error(CDERR_INITIALIZATION); return FALSE; }
+    if (pd->lStructSize != sizeof(PRINTDLG_)) { tt_comdlg_set_error(CDERR_STRUCTSIZE); return FALSE; }
+    DWORD f = pd->Flags;
+    if ((f & PD_ENABLEPRINTHOOK && !pd->lpfnPrintHook) || (f & PD_ENABLESETUPHOOK && !pd->lpfnSetupHook)) { tt_comdlg_set_error(CDERR_NOHOOK); return FALSE; }
+    if (f & PD_RETURNDEFAULT) {
+        if (pd->hDevMode || pd->hDevNames) { tt_comdlg_set_error(PDERR_RETDEFFAILURE); return FALSE; }
+        choice c;
+        if (!choice_from_handles(&c, nullptr, nullptr, wide)) { tt_comdlg_set_error(PDERR_PRINTERNOTFOUND); return FALSE; }
+        if (!choice_to_handles(c, &pd->hDevMode, &pd->hDevNames)) { tt_comdlg_set_error(CDERR_MEMALLOCFAILURE); return FALSE; }
+        if (f & (PD_RETURNDC | PD_RETURNIC)) {
+            pd->hDC = choice_dc(c, !(f & PD_RETURNDC));
+            if (!pd->hDC) { tt_comdlg_set_error(PDERR_CREATEICFAILURE); return FALSE; }
+        }
+        return TRUE;
+    }
+    if (f & (PD_ENABLEPRINTHOOK | PD_ENABLESETUPHOOK | PD_ENABLEPRINTTEMPLATE | PD_ENABLESETUPTEMPLATE | PD_ENABLEPRINTTEMPLATEHANDLE | PD_ENABLESETUPTEMPLATEHANDLE))
+        TT_FIXME("PrintDlg hooks/templates are not supported: the builtin dialog shows without them\n");
+    choice c;
+    if (!choice_from_handles(&c, pd->hDevMode, pd->hDevNames, wide)) { tt_comdlg_set_error(PDERR_PRINTERNOTFOUND); return FALSE; }
+    INT_PTR r;
+    if (f & PD_PRINTSETUP) {
+        setup_state s; s.c = c;
+        r = run_dialog(pd->hwndOwner, setup_template(false, true), setup_proc, &s);
+        c = s.c;
+    } else {
+        print_state s; s.c = c; s.flags = f;
+        s.min_page = pd->nMinPage; s.max_page = pd->nMaxPage < pd->nMinPage ? pd->nMinPage : pd->nMaxPage;
+        s.from = pd->nFromPage; s.to = pd->nToPage;
+        s.copies = pd->hDevMode && c.dm.dmCopies > 0 ? c.dm.dmCopies : pd->nCopies ? pd->nCopies : 1;
+        s.collate = (f & PD_COLLATE) || (pd->hDevMode && (f & PD_USEDEVMODECOPIESANDCOLLATE) && c.dm.dmCollate == 1);
+        r = run_dialog(pd->hwndOwner, print_template(false), print_proc, &s);
+        if (r == IDOK_) {
+            c = s.c;
+            pd->Flags = s.flags;
+            pd->nFromPage = s.from; pd->nToPage = s.to;
+            if (f & PD_USEDEVMODECOPIESANDCOLLATE) { c.dm.dmCopies = (short)s.copies; c.dm.dmCollate = s.collate ? 1 : 0; pd->nCopies = 1; }
+            else { c.dm.dmCopies = 1; pd->nCopies = (WORD)s.copies; if (s.collate) pd->Flags |= PD_COLLATE; }
+        }
+    }
+    if (r != IDOK_) return FALSE;   /* cancelled: CommDlgExtendedError 0 */
+    if (!choice_to_handles(c, &pd->hDevMode, &pd->hDevNames)) { tt_comdlg_set_error(CDERR_MEMALLOCFAILURE); return FALSE; }
+    if (f & (PD_RETURNDC | PD_RETURNIC)) {
+        pd->hDC = choice_dc(c, !(f & PD_RETURNDC));
+        if (!pd->hDC) { tt_comdlg_set_error(PDERR_CREATEICFAILURE); return FALSE; }
+    }
+    return TRUE;
+}
+
+/* ================================================================== PrintDlgEx */
+
+HRESULT print_dlg_ex(PRINTDLGEX_ *pd, bool wide)
+{
+    tt_comdlg_set_error(0);
+    if (!pd || pd->lStructSize != sizeof(PRINTDLGEX_)) return E_INVALIDARG_;
+    DWORD f = pd->Flags;
+    if (f & PD_RETURNDEFAULT) {
+        if (pd->hDevMode || pd->hDevNames) { tt_comdlg_set_error(PDERR_RETDEFFAILURE); return E_INVALIDARG_; }
+        choice c;
+        if (!choice_from_handles(&c, nullptr, nullptr, wide)) return E_INVALIDARG_;
+        if (!choice_to_handles(c, &pd->hDevMode, &pd->hDevNames)) return E_OUTOFMEMORY_;
+        if (f & (PD_RETURNDC | PD_RETURNIC)) pd->hDC = choice_dc(c, !(f & PD_RETURNDC));
+        return S_OK;
+    }
+    UI("user32", IsWindow, BOOL (WINAPI *)(HWND));
+    if (!pd->hwndOwner || !IsWindow_(pd->hwndOwner)) return E_HANDLE_;
+    if (!(f & PD_NOPAGENUMS) && (pd->nPageRanges > pd->nMaxPageRanges || (pd->nMaxPageRanges && !pd->lpPageRanges) || !pd->nMaxPageRanges)) return E_INVALIDARG_;
+    if (pd->lpCallback || pd->nPropertyPages || f & (PD_ENABLEPRINTTEMPLATE | PD_ENABLEPRINTTEMPLATEHANDLE))
+        TT_FIXME("PrintDlgEx callbacks/property pages/templates are not supported: the builtin dialog shows without them\n");
+    choice c;
+    if (!choice_from_handles(&c, pd->hDevMode, pd->hDevNames, wide)) return E_INVALIDARG_;
+    print_state s; s.c = c; s.flags = f; s.ex = true;
+    s.min_page = pd->nMinPage; s.max_page = pd->nMaxPage < pd->nMinPage ? pd->nMinPage : pd->nMaxPage;
+    s.max_ranges = pd->nMaxPageRanges;
+    if (!(f & PD_NOPAGENUMS))   /* only then are nPageRanges and the array checked (above) */
+        for (DWORD i = 0; i < pd->nPageRanges && i < pd->nMaxPageRanges && pd->lpPageRanges; i++) s.ranges.push_back(pd->lpPageRanges[i]);
+    s.copies = pd->hDevMode && c.dm.dmCopies > 0 ? c.dm.dmCopies : pd->nCopies ? pd->nCopies : 1;
+    s.collate = (f & PD_COLLATE) || (pd->hDevMode && (f & PD_USEDEVMODECOPIESANDCOLLATE) && c.dm.dmCollate == 1);
+    INT_PTR r = run_dialog(pd->hwndOwner, print_template(true), print_proc, &s);
+    if (r != IDOK_) { pd->dwResultAction = 0 /* PD_RESULT_CANCEL */; return S_OK; }
+    c = s.c;
+    pd->Flags = s.flags;
+    if ((s.flags & PD_PAGENUMS) && !(f & PD_NOPAGENUMS) && pd->lpPageRanges) {
+        pd->nPageRanges = (DWORD)s.ranges.size();
+        for (size_t i = 0; i < s.ranges.size(); i++) pd->lpPageRanges[i] = s.ranges[i];
+    }
+    if (f & PD_USEDEVMODECOPIESANDCOLLATE) { c.dm.dmCopies = (short)s.copies; c.dm.dmCollate = s.collate ? 1 : 0; pd->nCopies = 1; }
+    else { c.dm.dmCopies = 1; pd->nCopies = (DWORD)s.copies; if (s.collate) pd->Flags |= PD_COLLATE; }
+    if (!choice_to_handles(c, &pd->hDevMode, &pd->hDevNames)) return E_OUTOFMEMORY_;
+    if (f & (PD_RETURNDC | PD_RETURNIC)) pd->hDC = choice_dc(c, !(f & PD_RETURNDC));
+    pd->dwResultAction = 1 /* PD_RESULT_PRINT */;
+    return S_OK;
+}
+
+/* ================================================================== PageSetupDlg */
+
+bool locale_metric()
+{
+    UI("kernel32", GetLocaleInfoW, int (WINAPI *)(DWORD, DWORD, WCHAR *, int));
+    WCHAR b[4] = {};
+    return !(GetLocaleInfoW_ && GetLocaleInfoW_(0x400, 0xD /* LOCALE_IMEASURE */, b, 4) > 0 && b[0] == '1');
+}
+/* the oriented sheet in the dialog's units */
+POINT paper_size(const tt_devmodew &dm, bool metric)
+{
+    int w, h;
+    if (dm.dmPaperSize == 256 && dm.dmPaperWidth > 0 && dm.dmPaperLength > 0) { w = dm.dmPaperWidth * 100; h = dm.dmPaperLength * 100; }
+    else { const tt_form *f = tt_form_by_id(dm.dmPaperSize); if (!f) f = tt_form_by_id(9); w = f->w; h = f->h; }
+    if (dm.dmOrientation == 2) { int t = w; w = h; h = t; }
+    if (metric) return { (w + 5) / 10, (h + 5) / 10 };                       /* 1/100 mm */
+    return { (LONG)((w * 10LL + 127) / 254), (LONG)((h * 10LL + 127) / 254) };   /* 1/1000 in */
+}
+BOOL page_setup_dlg(PAGESETUPDLG_ *ps, bool wide)
+{
+    tt_comdlg_set_error(0);
+    if (!ps) { tt_comdlg_set_error(CDERR_INITIALIZATION); return FALSE; }
+    if (ps->lStructSize != sizeof(PAGESETUPDLG_)) { tt_comdlg_set_error(CDERR_STRUCTSIZE); return FALSE; }
+    DWORD f = ps->Flags;
+    if ((f & PSD_ENABLEPAGESETUPHOOK && !ps->lpfnPageSetupHook) || (f & PSD_ENABLEPAGEPAINTHOOK && !ps->lpfnPagePaintHook)) { tt_comdlg_set_error(CDERR_NOHOOK); return FALSE; }
+    bool metric = f & PSD_INHUNDREDTHSOFMILLIMETERS ? true : f & PSD_INTHOUSANDTHSOFINCHES ? false : locale_metric();
+    if (!(f & (PSD_INHUNDREDTHSOFMILLIMETERS | PSD_INTHOUSANDTHSOFINCHES))) ps->Flags |= metric ? PSD_INHUNDREDTHSOFMILLIMETERS : PSD_INTHOUSANDTHSOFINCHES;
+    LONG def = metric ? 2500 : 1000;   /* 25 mm / 1 inch */
+    RECT margin = f & PSD_MARGINS ? ps->rtMargin : RECT { def, def, def, def };
+    if (f & PSD_RETURNDEFAULT) {
+        if (ps->hDevMode || ps->hDevNames) { tt_comdlg_set_error(PDERR_RETDEFFAILURE); return FALSE; }
+        choice c;
+        if (!choice_from_handles(&c, nullptr, nullptr, wide)) { tt_comdlg_set_error(PDERR_PRINTERNOTFOUND); return FALSE; }
+        if (!choice_to_handles(c, &ps->hDevMode, &ps->hDevNames)) { tt_comdlg_set_error(CDERR_MEMALLOCFAILURE); return FALSE; }
+        ps->ptPaperSize = paper_size(c.dm, metric);
+        ps->rtMinMargin = {};   /* the printers print the whole sheet */
+        if (!(f & PSD_MARGINS)) ps->rtMargin = margin;
+        return TRUE;
+    }
+    if (f & (PSD_ENABLEPAGESETUPHOOK | PSD_ENABLEPAGESETUPTEMPLATE | PSD_ENABLEPAGESETUPTEMPLATEHANDLE | PSD_ENABLEPAGEPAINTHOOK))
+        TT_FIXME("PageSetupDlg hooks/templates are not supported: the builtin dialog shows without them\n");
+    setup_state s;
+    if (!choice_from_handles(&s.c, ps->hDevMode, ps->hDevNames, wide)) { tt_comdlg_set_error(PDERR_PRINTERNOTFOUND); return FALSE; }
+    s.page = true; s.metric = metric; s.flags = f; s.margin = margin;
+    if (run_dialog(ps->hwndOwner, setup_template(true, metric), setup_proc, &s) != IDOK_) return FALSE;
+    if (!choice_to_handles(s.c, &ps->hDevMode, &ps->hDevNames)) { tt_comdlg_set_error(CDERR_MEMALLOCFAILURE); return FALSE; }
+    ps->ptPaperSize = paper_size(s.c.dm, metric);
+    ps->rtMinMargin = {};
+    ps->rtMargin = s.margin;
+    return TRUE;
+}
+
+}   /* namespace */
+
+static WINAPI BOOL tt_PrintDlgW(void *pd) { return print_dlg((PRINTDLG_ *)pd, true); }
+static WINAPI BOOL tt_PrintDlgA(void *pd) { return print_dlg((PRINTDLG_ *)pd, false); }
+static WINAPI HRESULT tt_PrintDlgExW(void *pd) { return print_dlg_ex((PRINTDLGEX_ *)pd, true); }
+static WINAPI HRESULT tt_PrintDlgExA(void *pd) { return print_dlg_ex((PRINTDLGEX_ *)pd, false); }
+static WINAPI BOOL tt_PageSetupDlgW(void *ps) { return page_setup_dlg((PAGESETUPDLG_ *)ps, true); }
+static WINAPI BOOL tt_PageSetupDlgA(void *ps) { return page_setup_dlg((PAGESETUPDLG_ *)ps, false); }
+
+TT_EXPORTS("comdlg32", comdlg32_print,
+    TT_X(PrintDlgW), TT_X(PrintDlgA), TT_X(PrintDlgExW), TT_X(PrintDlgExA), TT_X(PageSetupDlgW), TT_X(PageSetupDlgA))
