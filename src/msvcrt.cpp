@@ -1064,7 +1064,18 @@ static CDECL WCHAR *tt_wcscat(WCHAR *d, const WCHAR *s) { tt_wcscpy(d + tt_wcsle
 static CDECL WCHAR *tt_wcsncat(WCHAR *d, const WCHAR *s, size_t n) { WCHAR *e = d + tt_wcslen_impl(d); size_t i = 0; for (; i < n && s[i]; i++) e[i] = s[i]; e[i] = 0; return d; }
 static CDECL WCHAR *tt_wcschr(const WCHAR *s, WCHAR c) { for (;; s++) { if (*s == c) return (WCHAR *)s; if (!*s) return NULL; } }
 static CDECL WCHAR *tt_wcsrchr(const WCHAR *s, WCHAR c) { const WCHAR *r = NULL; for (;; s++) { if (*s == c) r = s; if (!*s) return (WCHAR *)r; } }
-static CDECL WCHAR *tt_wcsstr(const WCHAR *s, const WCHAR *n) { size_t l = tt_wcslen_impl(n); if (!l) return (WCHAR *)s; for (; *s; s++) if (!memcmp(s, n, l * 2)) return (WCHAR *)s; return NULL; }
+/* compares character by character: memcmp of the needle's length read past the end of a shorter rest of s
+ * (bug: a heap read past a BSTR, make asan) */
+static CDECL WCHAR *tt_wcsstr(const WCHAR *s, const WCHAR *n)
+{
+    if (!*n) return (WCHAR *)s;
+    for (; *s; s++) {
+        size_t i = 0;
+        while (n[i] && s[i] == n[i]) i++;   /* stops at the end of s: n[i] != 0 there */
+        if (!n[i]) return (WCHAR *)s;
+    }
+    return NULL;
+}
 static CDECL WCHAR *tt_wcspbrk(const WCHAR *s, const WCHAR *a) { for (; *s; s++) for (const WCHAR *p = a; *p; p++) if (*s == *p) return (WCHAR *)s; return NULL; }
 static CDECL size_t tt_wcsspn(const WCHAR *s, const WCHAR *a) { size_t n = 0; for (; s[n]; n++) { const WCHAR *p = a; while (*p && *p != s[n]) p++; if (!*p) break; } return n; }
 static CDECL size_t tt_wcscspn(const WCHAR *s, const WCHAR *a) { size_t n = 0; for (; s[n]; n++) for (const WCHAR *p = a; *p; p++) if (*p == s[n]) return n; return n; }
