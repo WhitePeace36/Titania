@@ -243,7 +243,133 @@ static WINAPI HRESULT tt_mmdevapi_DllGetClassObject(const GUID *clsid, const GUI
 static WINAPI HRESULT tt_mmdevapi_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_mmdevapi_DllRegisterServer(void) { return S_OK; }
 
-TT_EXPORTS("mmdevapi", mmdevapi, TT_X(ActivateAudioInterfaceAsync),
+/* ------------------------------------------------------------------ winmm driver entry points
+ *
+ * mmdevapi.dll is also the winmm audio driver: DriverProc answers the installable-driver messages,
+ * modMessage/midMessage/auxMessage the MIDI out, MIDI in and auxiliary device messages. MIDI out
+ * goes to winmm's own MIDI devices (the instance word holds the midiOut handle; callbacks go to the
+ * MIDIOPENDESC's callback with its handle and instance, as DriverCallback would); there are no MIDI
+ * in or auxiliary devices. */
+namespace {
+
+enum : UINT {
+    DRV_LOAD_ = 1, DRV_REMOVE_ = 10, DRVM_INIT_ = 100, DRVM_EXIT_ = 101, DRVM_DISABLE_ = 102, DRVM_ENABLE_ = 103,
+    MMSYSERR_NOERROR_ = 0, MMSYSERR_BADDEVICEID_ = 2, MMSYSERR_NOTSUPPORTED_ = 8, MMSYSERR_INVALHANDLE_ = 5, MMSYSERR_INVALPARAM_ = 11,
+    MMSYSERR_NOMEM_ = 7,
+    MODM_GETNUMDEVS = 1, MODM_GETDEVCAPS = 2, MODM_OPEN = 3, MODM_CLOSE = 4, MODM_PREPARE = 5, MODM_UNPREPARE = 6, MODM_DATA = 7,
+    MODM_LONGDATA = 8, MODM_RESET = 9, MODM_GETVOLUME = 10, MODM_SETVOLUME = 11,
+    MIDM_GETNUMDEVS = 53, MIDM_GETDEVCAPS = 54, MIDM_OPEN = 55,
+    AUXDM_GETNUMDEVS = 3, AUXDM_GETDEVCAPS = 4, AUXDM_GETVOLUME = 5, AUXDM_SETVOLUME = 6,
+    CALLBACK_TYPEMASK_ = 0x70000, CALLBACK_WINDOW_ = 0x10000, CALLBACK_THREAD_ = 0x20000, CALLBACK_FUNCTION_ = 0x30000,
+    CALLBACK_EVENT_ = 0x50000,
+};
+struct MidiOpenDesc { HANDLE hMidi; DWORD_PTR callback, instance, devnode; };
+
+struct DrvMidi {
+    static constexpr DWORD MAGIC = 0x6D6F6464;
+    DWORD magic = MAGIC;
+    HANDLE out = nullptr;   /* winmm's midiOut handle */
+    MidiOpenDesc desc;
+    DWORD flags;
+};
+
+/* DriverCallback for the program's MIDIOPENDESC */
+void WINAPI drv_midi_cb(HANDLE, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PTR p2)
+{
+    DrvMidi *m = (DrvMidi *)inst;
+    switch (m->flags & CALLBACK_TYPEMASK_) {
+    case CALLBACK_FUNCTION_:
+        if (m->desc.callback)
+            ((void (WINAPI *)(HANDLE, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR))m->desc.callback)(m->desc.hMidi, msg, m->desc.instance, p1, p2);
+        break;
+    case CALLBACK_WINDOW_:
+        api<BOOL (WINAPI *)(HANDLE, UINT, UINT_PTR, LONG_PTR)>("user32", "PostMessageW")((HANDLE)m->desc.callback, msg, (UINT_PTR)m->desc.hMidi, (LONG_PTR)p1);
+        break;
+    case CALLBACK_THREAD_:
+        api<BOOL (WINAPI *)(DWORD, UINT, UINT_PTR, LONG_PTR)>("user32", "PostThreadMessageW")((DWORD)m->desc.callback, msg, (UINT_PTR)m->desc.hMidi, (LONG_PTR)p1);
+        break;
+    case CALLBACK_EVENT_:
+        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")((HANDLE)m->desc.callback);
+        break;
+    default: break;
+    }
+}
+
+DrvMidi *drv_midi(DWORD_PTR user)
+{
+    DrvMidi *m = (DrvMidi *)user;
+    return m && m->magic == DrvMidi::MAGIC ? m : nullptr;
+}
+
+} // namespace
+
+static WINAPI LRESULT tt_DriverProc(DWORD_PTR, HANDLE, UINT msg, LPARAM, LPARAM)
+{
+    /* DRV_LOAD .. DRV_REMOVE: load, enable, open, close, disable, free, query configure, configure, install, remove;
+     * anything else is DefDriverProc's: 0 */
+    return msg >= DRV_LOAD_ && msg <= DRV_REMOVE_ ? 1 : 0;
+}
+static WINAPI DWORD tt_auxMessage(UINT, UINT msg, DWORD_PTR, DWORD_PTR, DWORD_PTR)
+{
+    switch (msg) {
+    case DRVM_INIT_: case DRVM_EXIT_: case DRVM_ENABLE_: case DRVM_DISABLE_: return MMSYSERR_NOERROR_;
+    case AUXDM_GETNUMDEVS: return 0;   /* no auxiliary devices (CD audio, line in) */
+    case AUXDM_GETDEVCAPS: case AUXDM_GETVOLUME: case AUXDM_SETVOLUME: return MMSYSERR_BADDEVICEID_;
+    default: return MMSYSERR_NOTSUPPORTED_;
+    }
+}
+static WINAPI DWORD tt_midMessage(UINT, UINT msg, DWORD_PTR, DWORD_PTR, DWORD_PTR)
+{
+    switch (msg) {
+    case DRVM_INIT_: case DRVM_EXIT_: case DRVM_ENABLE_: case DRVM_DISABLE_: return MMSYSERR_NOERROR_;
+    case MIDM_GETNUMDEVS: return 0;   /* no MIDI inputs */
+    case MIDM_GETDEVCAPS: case MIDM_OPEN: return MMSYSERR_BADDEVICEID_;
+    default: return MMSYSERR_NOTSUPPORTED_;
+    }
+}
+static WINAPI DWORD tt_modMessage(UINT dev, UINT msg, DWORD_PTR user, DWORD_PTR p1, DWORD_PTR p2)
+{
+    switch (msg) {
+    case DRVM_INIT_: case DRVM_EXIT_: case DRVM_ENABLE_: case DRVM_DISABLE_: return MMSYSERR_NOERROR_;
+    case MODM_GETNUMDEVS: return api<UINT (WINAPI *)(void)>("winmm", "midiOutGetNumDevs")();
+    case MODM_GETDEVCAPS:
+        if (dev >= api<UINT (WINAPI *)(void)>("winmm", "midiOutGetNumDevs")()) return MMSYSERR_BADDEVICEID_;
+        return api<UINT (WINAPI *)(UINT_PTR, void *, UINT)>("winmm", "midiOutGetDevCapsW")(dev, (void *)p1, (UINT)p2);
+    case MODM_OPEN: {
+        const MidiOpenDesc *d = (const MidiOpenDesc *)p1;
+        if (!user || !d) return MMSYSERR_INVALPARAM_;
+        if (dev >= api<UINT (WINAPI *)(void)>("winmm", "midiOutGetNumDevs")()) return MMSYSERR_BADDEVICEID_;
+        DrvMidi *m = new DrvMidi;
+        m->desc = *d;
+        m->flags = (DWORD)p2;
+        /* stored before winmm's MOM_OPEN arrives: the program may send from its callback */
+        *(DWORD_PTR *)user = (DWORD_PTR)m;
+        DWORD r = api<UINT (WINAPI *)(HANDLE *, UINT, DWORD_PTR, DWORD_PTR, DWORD)>("winmm", "midiOutOpen")(
+            &m->out, dev, (DWORD_PTR)drv_midi_cb, (DWORD_PTR)m, CALLBACK_FUNCTION_ | (DWORD)(p2 & ~(DWORD_PTR)CALLBACK_TYPEMASK_));
+        if (r) { *(DWORD_PTR *)user = 0; m->magic = 0; delete m; }
+        return r;
+    }
+    case MODM_PREPARE: case MODM_UNPREPARE: return MMSYSERR_NOTSUPPORTED_;   /* winmm prepares the headers itself */
+    default: break;
+    }
+    DrvMidi *m = drv_midi(user);
+    if (!m) return msg >= MODM_CLOSE && msg <= MODM_SETVOLUME ? MMSYSERR_INVALHANDLE_ : MMSYSERR_NOTSUPPORTED_;
+    switch (msg) {
+    case MODM_CLOSE: {
+        DWORD r = api<UINT (WINAPI *)(HANDLE)>("winmm", "midiOutClose")(m->out);   /* MOM_CLOSE goes out from here */
+        if (!r) { m->magic = 0; delete m; }
+        return r;
+    }
+    case MODM_DATA: return api<UINT (WINAPI *)(HANDLE, DWORD)>("winmm", "midiOutShortMsg")(m->out, (DWORD)p1);
+    case MODM_LONGDATA: return api<UINT (WINAPI *)(HANDLE, void *, UINT)>("winmm", "midiOutLongMsg")(m->out, (void *)p1, (UINT)p2);
+    case MODM_RESET: return api<UINT (WINAPI *)(HANDLE)>("winmm", "midiOutReset")(m->out);
+    case MODM_GETVOLUME: return api<UINT (WINAPI *)(HANDLE, DWORD *)>("winmm", "midiOutGetVolume")(m->out, (DWORD *)p1);
+    case MODM_SETVOLUME: return api<UINT (WINAPI *)(HANDLE, DWORD)>("winmm", "midiOutSetVolume")(m->out, (DWORD)p1);
+    default: return MMSYSERR_NOTSUPPORTED_;
+    }
+}
+
+TT_EXPORTS("mmdevapi", mmdevapi, TT_X(ActivateAudioInterfaceAsync), TT_X(DriverProc), TT_X(auxMessage), TT_X(midMessage), TT_X(modMessage),
     { "DllGetClassObject", (void *)tt_mmdevapi_DllGetClassObject }, { "DllCanUnloadNow", (void *)tt_mmdevapi_DllCanUnloadNow },
     { "DllRegisterServer", (void *)tt_mmdevapi_DllRegisterServer }, { "DllUnregisterServer", (void *)tt_mmdevapi_DllRegisterServer })
 

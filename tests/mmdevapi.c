@@ -12,6 +12,7 @@
 #include <roapi.h>
 #include <winstring.h>
 #include <windows.media.devices.h>
+#include <mmddk.h>
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
@@ -392,6 +393,158 @@ static void test_default_change(Statics *st)
     CloseHandle(eh.ev);
 }
 
+
+/* ------------------------------------------------------------------ IMMDeviceActivator */
+static void test_device_activator(void)
+{
+    IMMDeviceEnumerator *en = NULL; IMMDevice *d = NULL; IMMDeviceActivator *act = NULL;
+    CHECK(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&en) == S_OK, "enumerator");
+    if (!en) return;
+    CHECK(IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &d) == S_OK, "default render endpoint");
+    if (!d) { IMMDeviceEnumerator_Release(en); return; }
+    CHECK(IMMDevice_QueryInterface(d, &IID_IMMDeviceActivator, (void **)&act) == S_OK && act, "IMMDevice -> IMMDeviceActivator");
+    if (act) {
+        IAudioClient *ac = (void *)1;
+        CHECK(IMMDeviceActivator_Activate(act, &IID_IAudioClient, d, NULL, (void **)&ac) == S_OK && ac, "activator: IAudioClient");
+        if (ac && ac != (void *)1) {
+            WAVEFORMATEX *mix = NULL;
+            CHECK(IAudioClient_GetMixFormat(ac, &mix) == S_OK && mix, "activated client works");
+            CoTaskMemFree(mix);
+            IAudioClient_Release(ac);
+        }
+        void *o = (void *)1;
+        CHECK(IMMDeviceActivator_Activate(act, &IID_IAudioClient, NULL, NULL, &o) == E_POINTER && !o, "activator: no device -> E_POINTER, out cleared");
+        CHECK(IMMDeviceActivator_Activate(act, &IID_IAudioClient, d, NULL, NULL) == E_POINTER, "activator: no out -> E_POINTER");
+        o = (void *)1;
+        CHECK(IMMDeviceActivator_Activate(act, &CLSID_ShellLink_, d, NULL, &o) == E_NOINTERFACE && !o, "activator: unknown interface -> E_NOINTERFACE");
+        /* COM identity (review 213 L4: the activator answered only itself, its IUnknown was not the
+         * device's and it could not get back to IMMDevice): a tear-off of the device */
+        IUnknown *u = NULL, *du = NULL;
+        IMMDevice *back = NULL;
+        IMMDeviceActivator *act2 = NULL;
+        CHECK(IMMDeviceActivator_QueryInterface(act, &IID_IUnknown, (void **)&u) == S_OK && u, "activator: IUnknown");
+        CHECK(IMMDevice_QueryInterface(d, &IID_IUnknown, (void **)&du) == S_OK && du == u, "activator: IUnknown is the device's");
+        CHECK(IMMDeviceActivator_QueryInterface(act, &IID_IMMDevice, (void **)&back) == S_OK && back == d, "activator -> IMMDevice: the same device");
+        CHECK(IMMDeviceActivator_QueryInterface(act, &IID_IMMDeviceActivator, (void **)&act2) == S_OK && act2 == act, "activator -> itself");
+        void *none = (void *)1;
+        CHECK(IMMDeviceActivator_QueryInterface(act, &IID_IAudioClient, &none) == E_NOINTERFACE && !none, "activator: no IAudioClient by QI");
+        if (u) IUnknown_Release(u);
+        if (du) IUnknown_Release(du);
+        if (back) IMMDevice_Release(back);
+        if (act2) IMMDeviceActivator_Release(act2);
+        IMMDeviceActivator_Release(act);
+    }
+    IMMDevice_Release(d);
+    IMMDeviceEnumerator_Release(en);
+}
+
+/* ------------------------------------------------------------------ winmm driver entry points */
+typedef LRESULT (WINAPI *driverproc_fn)(DWORD_PTR, HDRVR, UINT, LPARAM, LPARAM);
+typedef DWORD (WINAPI *drvmsg_fn)(UINT, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR);
+typedef struct { HMIDI hMidi; DWORD_PTR dwCallback, dwInstance, dnDevNode; DWORD cIds; } MIDIOPENDESC_;
+static UINT drv_msgs[8]; static HMIDI drv_cb_h[8]; static DWORD_PTR drv_cb_inst[8], drv_cb_p1[8]; static int drv_ncb;
+static void CALLBACK drv_cb(HMIDI h, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PTR p2)
+{
+    if (drv_ncb < 8) { drv_msgs[drv_ncb] = msg; drv_cb_h[drv_ncb] = h; drv_cb_inst[drv_ncb] = inst; drv_cb_p1[drv_ncb] = p1; drv_ncb++; }
+}
+static void test_driver(void)
+{
+    HMODULE m = LoadLibraryA("mmdevapi.dll");
+    driverproc_fn dp = (driverproc_fn)GetProcAddress(m, "DriverProc");
+    drvmsg_fn aux = (drvmsg_fn)GetProcAddress(m, "auxMessage"), mid = (drvmsg_fn)GetProcAddress(m, "midMessage"),
+              mod = (drvmsg_fn)GetProcAddress(m, "modMessage");
+    CHECK(dp && aux && mid && mod, "mmdevapi exports DriverProc, auxMessage, midMessage, modMessage");
+    if (!dp || !aux || !mid || !mod) return;
+    CHECK(dp(0, 0, DRV_LOAD, 0, 0) == 1 && dp(0, 0, DRV_OPEN, 0, 0) == 1 && dp(0, 0, DRV_CLOSE, 0, 0) == 1 && dp(0, 0, DRV_FREE, 0, 0) == 1,
+          "DriverProc: load/open/close/free");
+    CHECK(dp(0, 0, DRV_ENABLE, 0, 0) == 1 && dp(0, 0, DRV_INSTALL, 0, 0) == 1 && dp(0, 0, DRV_REMOVE, 0, 0) == 1, "DriverProc: enable/install/remove");
+    CHECK(dp(0, 0, DRV_USER, 0, 0) == 0 && dp(0, 0, 0, 0, 0) == 0, "DriverProc: other messages -> 0 (DefDriverProc)");
+
+    CHECK(aux(0, DRVM_INIT, 0, 0, 0) == MMSYSERR_NOERROR && aux(0, DRVM_EXIT, 0, 0, 0) == MMSYSERR_NOERROR, "auxMessage: DRVM_INIT/EXIT");
+    CHECK(aux(0, AUXDM_GETNUMDEVS, 0, 0, 0) == 0, "auxMessage: no auxiliary devices");
+    AUXCAPSW ac;
+    CHECK(aux(0, AUXDM_GETDEVCAPS, 0, (DWORD_PTR)&ac, sizeof ac) == MMSYSERR_BADDEVICEID, "auxMessage: GETDEVCAPS -> BADDEVICEID");
+    CHECK(aux(0, 0x7777, 0, 0, 0) == MMSYSERR_NOTSUPPORTED, "auxMessage: unknown -> NOTSUPPORTED");
+
+    CHECK(mid(0, DRVM_INIT, 0, 0, 0) == MMSYSERR_NOERROR, "midMessage: DRVM_INIT");
+    CHECK(mid(0, MIDM_GETNUMDEVS, 0, 0, 0) == 0, "midMessage: no MIDI inputs (midiInGetNumDevs %u)", midiInGetNumDevs());
+    DWORD_PTR inst = 0;
+    MIDIOPENDESC_ desc = { (HMIDI)0x1234, (DWORD_PTR)drv_cb, 0x5678, 0, 0 };
+    CHECK(mid(0, MIDM_OPEN, (DWORD_PTR)&inst, (DWORD_PTR)&desc, CALLBACK_FUNCTION) == MMSYSERR_BADDEVICEID && !inst, "midMessage: OPEN -> BADDEVICEID");
+    CHECK(mid(0, 0x7777, 0, 0, 0) == MMSYSERR_NOTSUPPORTED, "midMessage: unknown -> NOTSUPPORTED");
+
+    UINT n = midiOutGetNumDevs();
+    CHECK(mod(0, DRVM_INIT, 0, 0, 0) == MMSYSERR_NOERROR, "modMessage: DRVM_INIT");
+    CHECK(mod(0, MODM_GETNUMDEVS, 0, 0, 0) == n && n > 0, "modMessage: GETNUMDEVS %u (midiOutGetNumDevs %u)", (UINT)mod(0, MODM_GETNUMDEVS, 0, 0, 0), n);
+    MIDIOUTCAPSW c1, c2;
+    memset(&c1, 0, sizeof c1); memset(&c2, 0, sizeof c2);
+    CHECK(mod(0, MODM_GETDEVCAPS, 0, (DWORD_PTR)&c1, sizeof c1) == MMSYSERR_NOERROR && midiOutGetDevCapsW(0, &c2, sizeof c2) == MMSYSERR_NOERROR &&
+          !wcscmp(c1.szPname, c2.szPname) && c1.wTechnology == c2.wTechnology, "modMessage: GETDEVCAPS = midiOutGetDevCaps");
+    CHECK(mod(n, MODM_GETDEVCAPS, 0, (DWORD_PTR)&c1, sizeof c1) == MMSYSERR_BADDEVICEID, "modMessage: GETDEVCAPS of no device");
+    CHECK(mod(n, MODM_OPEN, (DWORD_PTR)&inst, (DWORD_PTR)&desc, CALLBACK_FUNCTION) == MMSYSERR_BADDEVICEID && !inst, "modMessage: OPEN of no device");
+    CHECK(mod(0, MODM_OPEN, 0, (DWORD_PTR)&desc, CALLBACK_FUNCTION) == MMSYSERR_INVALPARAM, "modMessage: OPEN without instance word");
+    CHECK(mod(0, MODM_DATA, 0, 0x403C90, 0) == MMSYSERR_INVALHANDLE, "modMessage: DATA without an open device");
+    CHECK(mod(0, MODM_DATA, (DWORD_PTR)&desc, 0x403C90, 0) == MMSYSERR_INVALHANDLE, "modMessage: DATA with a foreign instance word");
+    drv_ncb = 0;
+    CHECK(mod(0, MODM_OPEN, (DWORD_PTR)&inst, (DWORD_PTR)&desc, CALLBACK_FUNCTION) == MMSYSERR_NOERROR && inst, "modMessage: OPEN");
+    CHECK(drv_ncb == 1 && drv_msgs[0] == MOM_OPEN && drv_cb_h[0] == (HMIDI)0x1234 && drv_cb_inst[0] == 0x5678,
+          "modMessage: MOM_OPEN to the desc's callback with its handle and instance (%d callbacks)", drv_ncb);
+    CHECK(mod(0, MODM_PREPARE, inst, 0, 0) == MMSYSERR_NOTSUPPORTED, "modMessage: PREPARE left to winmm");
+    CHECK(mod(0, MODM_DATA, inst, 0x403C90, 0) == MMSYSERR_NOERROR, "modMessage: DATA (note on)");
+    BYTE sysex[] = { 0xF0, 0x7E, 0x7F, 0x09, 0x01, 0xF7 };
+    MIDIHDR hdr; memset(&hdr, 0, sizeof hdr);
+    hdr.lpData = (LPSTR)sysex; hdr.dwBufferLength = sizeof sysex; hdr.dwFlags = MHDR_PREPARED;   /* as winmm's default prepare */
+    CHECK(mod(0, MODM_LONGDATA, inst, (DWORD_PTR)&hdr, sizeof hdr) == MMSYSERR_NOERROR && (hdr.dwFlags & MHDR_DONE), "modMessage: LONGDATA");
+    CHECK(drv_ncb == 2 && drv_msgs[1] == MOM_DONE && drv_cb_p1[1] == (DWORD_PTR)&hdr, "modMessage: MOM_DONE with the header");
+    CHECK(mod(0, MODM_RESET, inst, 0, 0) == MMSYSERR_NOERROR, "modMessage: RESET");
+    CHECK(mod(0, MODM_CLOSE, inst, 0, 0) == MMSYSERR_NOERROR, "modMessage: CLOSE");
+    CHECK(drv_ncb >= 3 && drv_msgs[drv_ncb - 1] == MOM_CLOSE && drv_cb_h[drv_ncb - 1] == (HMIDI)0x1234, "modMessage: MOM_CLOSE");
+    CHECK(mod(0, 0x7777, 0, 0, 0) == MMSYSERR_NOTSUPPORTED, "modMessage: unknown -> NOTSUPPORTED");
+}
+
+/* ------------------------------------------------------------------ ksuser: no kernel-streaming objects */
+typedef DWORD (WINAPI *kscreate3_fn)(HANDLE, void *, HANDLE *);
+typedef DWORD (WINAPI *kscreate4_fn)(HANDLE, void *, ACCESS_MASK, HANDLE *);
+typedef HRESULT (WINAPI *kscreate4hr_fn)(HANDLE, void *, ACCESS_MASK, HANDLE *);
+static void test_ksuser(void)
+{
+    HMODULE m = LoadLibraryA("ksuser.dll");
+    CHECK(m != NULL, "ksuser.dll loads");
+    if (!m) return;
+    kscreate4_fn pin = (kscreate4_fn)GetProcAddress(m, "KsCreatePin"), node = (kscreate4_fn)GetProcAddress(m, "KsCreateTopologyNode");
+    kscreate3_fn alloc = (kscreate3_fn)GetProcAddress(m, "KsCreateAllocator"), clock = (kscreate3_fn)GetProcAddress(m, "KsCreateClock");
+    kscreate4hr_fn pin2 = (kscreate4hr_fn)GetProcAddress(m, "KsCreatePin2");
+    CHECK(pin && node && alloc && clock && pin2, "ksuser exports");
+    if (!pin || !node || !alloc || !clock || !pin2) return;
+    BYTE params[128] = { 0 };
+    HANDLE out = (HANDLE)0x99;
+    WCHAR path[MAX_PATH];
+    GetModuleFileNameW(NULL, path, MAX_PATH);
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    CHECK(file != INVALID_HANDLE_VALUE, "open a file");
+    SetLastError(0xbeef);
+    CHECK(pin(NULL, params, GENERIC_READ, &out) == ERROR_INVALID_HANDLE && out == (HANDLE)0x99, "KsCreatePin: NULL filter");
+    CHECK(pin(INVALID_HANDLE_VALUE, params, GENERIC_READ, &out) == ERROR_INVALID_HANDLE && out == (HANDLE)0x99, "KsCreatePin: INVALID_HANDLE_VALUE");
+    CHECK(pin((HANDLE)0x7ff0, params, GENERIC_READ, &out) == ERROR_INVALID_HANDLE && out == (HANDLE)0x99, "KsCreatePin: closed handle");
+    CHECK(pin(ev, params, GENERIC_READ, &out) == ERROR_INVALID_HANDLE && out == (HANDLE)0x99, "KsCreatePin: an event is no filter");
+    /* review 213 L6: a disk file is no device; the file system resolves "{GUID}\..." below it */
+    CHECK(pin(file, params, GENERIC_READ, &out) == ERROR_PATH_NOT_FOUND && out == (HANDLE)0x99, "KsCreatePin: a plain file -> ERROR_PATH_NOT_FOUND");
+    HANDLE rd = NULL, wr = NULL;
+    CHECK(CreatePipe(&rd, &wr, NULL, 0), "CreatePipe");
+    CHECK(pin(rd, params, GENERIC_READ, &out) == ERROR_INVALID_FUNCTION && out == (HANDLE)0x99, "KsCreatePin: a pipe does not stream");
+    CloseHandle(rd); CloseHandle(wr);
+    CHECK(pin(file, NULL, GENERIC_READ, &out) == ERROR_INVALID_PARAMETER, "KsCreatePin: no connect");
+    CHECK(pin(file, params, GENERIC_READ, NULL) == ERROR_INVALID_PARAMETER, "KsCreatePin: no out handle");
+    CHECK(GetLastError() == 0xbeef, "the last error stays (%lu)", GetLastError());
+    CHECK(alloc(file, params, &out) == ERROR_PATH_NOT_FOUND && alloc(NULL, params, &out) == ERROR_INVALID_HANDLE && out == (HANDLE)0x99, "KsCreateAllocator");
+    CHECK(clock(file, params, &out) == ERROR_PATH_NOT_FOUND && clock(ev, params, &out) == ERROR_INVALID_HANDLE && out == (HANDLE)0x99, "KsCreateClock");
+    CHECK(node(file, params, GENERIC_READ, &out) == ERROR_PATH_NOT_FOUND && node(NULL, params, GENERIC_READ, &out) == ERROR_INVALID_HANDLE, "KsCreateTopologyNode");
+    CHECK(pin2(file, params, GENERIC_READ, &out) == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND) && pin2(NULL, params, 0, &out) == HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE),
+          "KsCreatePin2: HRESULTs");
+    CloseHandle(file); CloseHandle(ev);
+}
+
 int main(int argc, char **argv)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -405,6 +558,9 @@ int main(int argc, char **argv)
     test_dll();
     test_activate(st);
     test_media_device(st);
+    test_device_activator();
+    test_driver();
+    test_ksuser();
     st->lpVtbl->Release(st);
     printf(ok ? "MMDEVAPI OK\n" : "MMDEVAPI FAILED\n");
     return !ok;
