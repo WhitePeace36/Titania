@@ -396,7 +396,12 @@ public:
             else return false;
             size_t l = std::min(entry.size(), want - got);
             memcpy(o + got, entry.data(), l); got += l;
-            if (old >= 0 && dict.size() < 4096) { std::vector<BYTE> ne = dict[old]; ne.push_back(entry[0]); dict.push_back(std::move(ne)); }
+            if (old >= 0 && dict.size() < 4096) {
+                /* sized up front: GCC 13 flagged copy + push_back with a false -Wstringop-overflow */
+                std::vector<BYTE> ne(dict[old].size() + 1);
+                memcpy(ne.data(), dict[old].data(), dict[old].size()); ne.back() = entry[0];
+                dict.push_back(std::move(ne));
+            }
             old = code;
             /* TIFF LZW switches code width one code early */
             if (dict.size() + 1 >= (1u << csize) && csize < 12) csize++;

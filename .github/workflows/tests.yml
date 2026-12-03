@@ -1,0 +1,108 @@
+# The full test suite (make check, make check32), started by hand (workflow_dispatch), in an Arch container: headless Weston,
+# a private PipeWire, lavapipe for Vulkan, DXVK/VKD3D-Proton from `make deps` (cached). What a runner cannot do
+# (hardware; Microsoft's redistributables if CI_REDISTS is set to 0) SKIPs through tests/ci_skip.list. Each failure is
+# an ::error annotation, each job ends with a ::notice "N passed, F failed, S skipped" (tests/ci_annotate.py);
+# annotations are public through the check-runs API (titania-patches/tools/ci-result.sh <sha> reads them).
+name: tests
+on:
+  workflow_dispatch:   # manual only for now (maintainer, 2026-12-04): Actions tab -> tests -> Run workflow
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+env:
+  CI_REDISTS: "1"   # the tests on Microsoft's VC++/DirectX/DirectStorage redistributables (downloaded once, cached); 0 skips them
+
+jobs:
+  deps:
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    timeout-minutes: 60
+    steps:
+      - run: pacman -Sy --noconfirm --needed git >/dev/null
+      - uses: actions/checkout@v4
+      - id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: deps
+          key: deps-${{ hashFiles('packaging/deps.sh', 'packaging/ffmpeg.sh') }}
+          lookup-only: true
+      - if: steps.cache.outputs.cache-hit != 'true'
+        name: make deps
+        run: |
+          .github/ci/arch-setup.sh
+          git config --global --add safe.directory '*'
+          make deps >/tmp/deps.log 2>&1 || { tail -60 /tmp/deps.log; echo "::error title=make deps::$(grep -m1 -iE 'error|failed' /tmp/deps.log | cut -c1-300)"; exit 1; }
+          rm -rf deps/.work
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: deps
+          key: deps-${{ hashFiles('packaging/deps.sh', 'packaging/ffmpeg.sh') }}
+
+  check:
+    needs: deps
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, i386]
+    name: check ${{ matrix.arch }}
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:latest
+      # io_uring, namespaces and realtime scheduling as on a desktop; /dev/shm holds Titania's session tables
+      options: --privileged --shm-size=2g
+    timeout-minutes: 150
+    steps:
+      - run: pacman -Sy --noconfirm --needed git >/dev/null
+      - uses: actions/checkout@v4
+      - run: .github/ci/arch-setup.sh
+      - uses: actions/cache/restore@v4
+        with:
+          path: deps
+          key: deps-${{ hashFiles('packaging/deps.sh', 'packaging/ffmpeg.sh') }}
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-${{ matrix.arch }}-${{ github.sha }}
+          restore-keys: ccache-${{ matrix.arch }}-
+      - if: env.CI_REDISTS == '1'
+        id: redist
+        uses: actions/cache/restore@v4
+        with:
+          path: .redist
+          key: redist-${{ hashFiles('src/redist.cpp', 'tests/redist_dstorage.sh') }}
+          restore-keys: redist-
+      - name: build
+        run: .github/ci/run-check.sh build ${{ matrix.arch }}
+      - if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-${{ matrix.arch }}-${{ github.sha }}
+      - name: make check
+        run: .github/ci/run-check.sh check ${{ matrix.arch }}
+      # keyed on the installers' URLs and SHA-256 pins (src/redist.cpp, tests/redist_dstorage.sh): saved once per change of them
+      - if: always() && env.CI_REDISTS == '1' && steps.redist.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .redist
+          key: redist-${{ hashFiles('src/redist.cpp', 'tests/redist_dstorage.sh') }}
+      # GitHub keeps 10 error annotations per step: failures 1-40 in four steps, the rest named in the summary
+      - run: python3 -I tests/ci_annotate.py ${{ matrix.arch == 'i386' && 'build32' || 'build' }}/test-logs/run.log ${{ matrix.arch }} --part 0
+      - run: python3 -I tests/ci_annotate.py ${{ matrix.arch == 'i386' && 'build32' || 'build' }}/test-logs/run.log ${{ matrix.arch }} --part 1
+      - run: python3 -I tests/ci_annotate.py ${{ matrix.arch == 'i386' && 'build32' || 'build' }}/test-logs/run.log ${{ matrix.arch }} --part 2
+      - run: python3 -I tests/ci_annotate.py ${{ matrix.arch == 'i386' && 'build32' || 'build' }}/test-logs/run.log ${{ matrix.arch }} --part 3
+      - name: summary
+        run: python3 -I tests/ci_annotate.py ${{ matrix.arch == 'i386' && 'build32' || 'build' }}/test-logs/run.log ${{ matrix.arch }} --summary
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs-${{ matrix.arch }}
+          path: |
+            build*/test-logs/
+            /tmp/ci-run/*.log
+          retention-days: 7
+          if-no-files-found: ignore

@@ -32,6 +32,16 @@
 #include <sys/wait.h>
 #include <drm/drm.h>
 #include <drm/amdgpu_drm.h>
+/* older kernel/libdrm uapi headers (Ubuntu 24.04) lack the newest ids: values from the kernel's amdgpu_drm.h */
+#ifndef AMDGPU_FAMILY_GC_12_0_0
+#define AMDGPU_FAMILY_GC_12_0_0 152
+#endif
+#ifndef AMDGPU_VRAM_TYPE_HBM3E
+#define AMDGPU_VRAM_TYPE_HBM3E 13
+#endif
+#ifndef AMDGPU_VRAM_TYPE_HBM4
+#define AMDGPU_VRAM_TYPE_HBM4 14
+#endif
 #include <algorithm>
 #include <vector>
 
