@@ -546,6 +546,14 @@ static WINAPI NTSTATUS tt_LdrGetProcedureAddress(HMODULE m, const ANSI_STRING_ *
     auto gpa = k32<void *(WINAPI *)(HMODULE, const char *)>("GetProcAddress");
     if (name && name->Buffer) {
         std::string n(name->Buffer, name->Length);
+        /* the Wine-named exports only for the callers loader_api.cpp names (DECISIONS 46): the check here, with this
+         * caller (GetProcAddress, called from here, sees Titania's code) */
+        extern bool tt_is_wine_name(const char *n);
+        extern bool tt_wine_name_allowed(const void *caller);
+        if (tt_is_wine_name(n.c_str()) && !tt_wine_name_allowed(__builtin_return_address(0))) {
+            tt_module *tm = tt_find_module_by_addr(m);
+            if (tm && tm->builtin) return ST_PROCEDURE_NOT_FOUND;
+        }
         *out = gpa(m, n.c_str());
         return *out ? ST_SUCCESS : ST_PROCEDURE_NOT_FOUND;
     }

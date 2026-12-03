@@ -1300,6 +1300,39 @@ static void export_dir_matches_getprocaddress(HMODULE m)
     CHECK(ed->NumberOfNames > 500 && !bad);
     if (bad) printf("  %lu names of the directory differ from GetProcAddress, first %s\n", bad, first);
 }
+/* a GetProcAddress hook (Steam's overlay, ReShade, RTSS) is the caller of every lookup it forwards: a wine name
+ * resolves when a frame above the hook is an allowed module's, and stays hidden when only the program's code and the
+ * hook are on the stack (bug: DXVK's lookups behind an overlay's hook got NULL). gpahook.dll stands for the hook, its
+ * copy in a Wine-layout directory (<arch>-windows) for an allowed layer. */
+typedef FARPROC (WINAPI *gpa_fn)(HMODULE, const char *);
+typedef FARPROC (WINAPI *via_fn)(gpa_fn, HMODULE, const char *);
+static void test_wine_name_hooks(void)
+{
+    char tmp[MAX_PATH], top[MAX_PATH], dir[MAX_PATH], path[MAX_PATH];
+    GetTempPathA(sizeof tmp, tmp);
+    snprintf(top, sizeof top, "%stt_gpahook_%lu", tmp, GetCurrentProcessId());
+    snprintf(dir, sizeof dir, "%s\\%s", top, sizeof(void *) == 8 ? "x86_64-windows" : "i386-windows");
+    snprintf(path, sizeof path, "%s\\gpalayer.dll", dir);
+    CreateDirectoryA(top, NULL); CreateDirectoryA(dir, NULL);
+    CHECK(CopyFileA("gpahook.dll", path, FALSE));
+    HMODULE hook = LoadLibraryA("gpahook.dll"), layer = LoadLibraryA(path);
+    CHECK(hook && layer && hook != layer);
+    if (hook && layer) {
+        gpa_fn hook_gpa = (gpa_fn)GetProcAddress(hook, "hook_gpa"), layer_gpa = (gpa_fn)GetProcAddress(layer, "hook_gpa");
+        via_fn hook_via = (via_fn)GetProcAddress(hook, "via"), layer_via = (via_fn)GetProcAddress(layer, "via");
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        const char *nm = "wine_get_unix_file_name";
+        CHECK(layer_gpa(k32, nm) != NULL);                     /* the layer's own lookup */
+        CHECK(layer_via(hook_gpa, k32, nm) != NULL);           /* layer -> hook -> GetProcAddress */
+        SetLastError(0xdeadbeef);
+        CHECK(!hook_gpa(k32, nm) && GetLastError() == ERROR_PROC_NOT_FOUND);   /* program -> hook */
+        CHECK(!hook_via(hook_gpa, k32, nm));                   /* program -> hook -> hook */
+        CHECK(hook_gpa(k32, "GetCurrentProcessId") == GetProcAddress(k32, "GetCurrentProcessId"));
+    }
+    if (layer) FreeLibrary(layer);
+    if (hook) FreeLibrary(hook);
+    DeleteFileA(path); RemoveDirectoryA(dir); RemoveDirectoryA(top);
+}
 static void test_builtin_export_dir(void)
 {
     /* review 73b M1: the directory is built on first access. Before any read it must not look unreadable to
@@ -1370,15 +1403,30 @@ static void test_builtin_export_dir(void)
         HMODULE (WINAPI *gmh)(const char *) = (HMODULE (WINAPI *)(const char *))export_by_walk(GetModuleHandleA("kernel32.dll"), "GetModuleHandleA", &d);
         CHECK(pid && pid() == GetCurrentProcessId());
         CHECK(gmh && gmh("ntdll.dll") == GetModuleHandleA("ntdll.dll") && !gmh("nosuchmodule.dll") && GetLastError() == ERROR_MOD_NOT_FOUND);
-        /* the helpers Proton's components look up by name are not names of Windows' DLLs: GetProcAddress resolves
-         * them, the directories do not list them (review 88 M1) */
+        /* the helpers Proton's components look up by name are not names of Windows' DLLs: the directories do not
+         * list them (review 88 M1), and GetProcAddress resolves the wine_* / __wine_* ones only for Wine's and
+         * Proton's modules, the translation layers and anti-cheat processes (DECISIONS 46): this program gets NULL
+         * and ERROR_PROC_NOT_FOUND, as on Windows, also through LdrGetProcedureAddress (bug: they resolved for every
+         * program; Guild Wars 2 took the process for Wine and logged "OSVersion: Wine 0.0-unknown") */
         static const struct { const char *dll, *name; } hidden[] = { { "ntdll.dll", "__wine_unix_call_dispatcher" }, { "ntdll.dll", "__wine_unix_call" },
-            { "kernel32.dll", "wine_get_unix_file_name" }, { "ntdll.dll", "__wine_get_unix_env" },
+            { "kernel32.dll", "wine_get_unix_file_name" }, { "kernel32.dll", "wine_get_dos_file_name" }, { "ntdll.dll", "__wine_get_unix_env" },
+            { "ntdll.dll", "wine_nt_to_unix_file_name" }, { "kernelbase.dll", "wine_get_unix_file_name" },
             { "kernelbase.dll", "wglWineExportDmaBufWINE" } };   /* re-check 88: the wglWine names were still listed */
+        typedef struct { USHORT Length, MaximumLength; char *Buffer; } ansi_str;
+        NTSTATUS (WINAPI *ldr_gpa)(HMODULE, const ansi_str *, ULONG, void **) =
+            (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "LdrGetProcedureAddress");
         for (unsigned i = 0; i < sizeof hidden / sizeof hidden[0]; i++) {
             HMODULE m = GetModuleHandleA(hidden[i].dll);
-            CHECK(GetProcAddress(m, hidden[i].name) != NULL && !export_by_walk(m, hidden[i].name, &d));
+            CHECK(!export_by_walk(m, hidden[i].name, &d));
+            if (!strncmp(hidden[i].name, "wgl", 3)) { CHECK(GetProcAddress(m, hidden[i].name) != NULL); continue; }
+            SetLastError(0xdeadbeef);
+            CHECK(GetProcAddress(m, hidden[i].name) == NULL && GetLastError() == ERROR_PROC_NOT_FOUND);
+            ansi_str as = { (USHORT)strlen(hidden[i].name), (USHORT)strlen(hidden[i].name) + 1, (char *)hidden[i].name };
+            void *out = (void *)1;
+            CHECK(ldr_gpa && ldr_gpa(m, &as, 0, &out) == (NTSTATUS)0xC000007A /* STATUS_PROCEDURE_NOT_FOUND */ && !out);
         }
+        /* a name that only starts like one is no Wine name (a CRT function through ntdll: unaffected) */
+        CHECK(GetProcAddress(GetModuleHandleA("ntdll.dll"), "wcslen") != NULL);
         /* a data export (the CRT's variables in ntdll): the 32-bit directory has it; a 64-bit thunk cannot stand
          * for data, so it is left out there */
         void *data = export_by_walk(GetModuleHandleA("ntdll.dll"), "_fltused", &d);
@@ -1691,6 +1739,7 @@ int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "race")) return export_dir_race();
     test_builtin_export_dir();
+    test_wine_name_hooks();
     nt = GetModuleHandleA("ntdll.dll");
     LoadLibraryA("advapi32.dll");
     NTFN(NTSTATUS, LdrGetDllHandle, const WCHAR *, ULONG *, const USTR *, HMODULE *);

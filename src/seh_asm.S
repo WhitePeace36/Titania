@@ -338,6 +338,29 @@ tt_RtlCaptureStackBackTrace:
     call tt_backtrace_from
     addq $0x508, %rsp
     ret
+
+/* FARPROC tt_gpa_wine_entry(HMODULE, LPCSTR): GetProcAddress's wine-name path (loader_api.cpp), reached by a tail
+ * call, so the registers are GetProcAddress's caller's: its context (Rip = return address, Rsp = after the
+ * return) -> tt_gpa_wine(h, name, &context), which walks the frames above a GetProcAddress hook */
+    .globl tt_gpa_wine_entry
+    .type tt_gpa_wine_entry, @function
+tt_gpa_wine_entry:
+    subq $0x508, %rsp                  /* shadow 0x20, CONTEXT at 0x30 (16-aligned) */
+    movq %rcx, 0x510(%rsp)             /* the caller's home slots keep our arguments */
+    movq %rdx, 0x518(%rsp)
+    leaq 0x30(%rsp), %rcx
+    call tt_RtlCaptureContext
+    leaq 0x508(%rsp), %rax
+    movq (%rax), %rdx
+    movq %rdx, 0x30+0xf8(%rsp)         /* Rip */
+    addq $8, %rax
+    movq %rax, 0x30+0x98(%rsp)         /* Rsp */
+    movq 0x510(%rsp), %rcx
+    movq 0x518(%rsp), %rdx
+    leaq 0x30(%rsp), %r8
+    call tt_gpa_wine
+    addq $0x508, %rsp
+    ret
 #else   /* ======================================================================= i386 */
 /*
  * x86: stdcall entry points that capture their caller's context and continue in C.
@@ -597,6 +620,48 @@ tt_RtlCaptureStackBackTrace:
     call tt_backtrace_from             /* stdcall: pops its 20 bytes */
     addl $8, %esp
     ret $16
+
+/* FARPROC __stdcall tt_gpa_wine_entry(HMODULE, LPCSTR): GetProcAddress's wine-name path, reached by a tail call
+ * (EBP and the return address are GetProcAddress's caller's) -> tt_gpa_wine(h, name, {ebp, ret}) */
+    .globl tt_gpa_wine_entry
+    .type tt_gpa_wine_entry, @function
+tt_gpa_wine_entry:
+    movl (%esp), %eax                  /* return address */
+    pushl %eax
+    pushl %ebp                         /* the caller's frame */
+    movl %esp, %ecx                    /* {ebp, ret} */
+    pushl %ecx
+    pushl 20(%esp)                     /* name */
+    pushl 20(%esp)                     /* h */
+    call tt_gpa_wine                   /* stdcall: pops its 12 bytes */
+    addl $8, %esp
+    ret $8
+
+/* FARPROC __stdcall tt_gpa_entry32(HMODULE, LPCSTR name): GetProcAddress (loader_api.cpp): a name that starts with
+ * "wine_" or "__wine_" goes to tt_gpa_wine_entry with the caller's registers, the rest to tt_GetProcAddress. Byte
+ * compares: the name may end at the end of a page. */
+    .globl tt_gpa_entry32
+    .type tt_gpa_entry32, @function
+tt_gpa_entry32:
+    movl 8(%esp), %eax
+    cmpl $0xffff, %eax
+    jbe 1f                             /* an ordinal */
+    cmpb $'_', (%eax)
+    jne 2f
+    cmpb $'_', 1(%eax)
+    jne 1f
+    addl $2, %eax
+2:  cmpb $'w', (%eax)
+    jne 1f
+    cmpb $'i', 1(%eax)
+    jne 1f
+    cmpb $'n', 2(%eax)
+    jne 1f
+    cmpb $'e', 3(%eax)
+    jne 1f
+    cmpb $'_', 4(%eax)
+    je tt_gpa_wine_entry
+1:  jmp tt_GetProcAddress
 #endif
 
     .section .note.GNU-stack,"",@progbits

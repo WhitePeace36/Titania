@@ -139,7 +139,8 @@ streams (the interface had internal linkage, so GCC devirtualised the calls; now
 
 Not exported on purpose: `wine_get_version` (Titania is not Wine; programs that detect Wine change
 behaviour); ntdll's GetProcAddress resolves it only in EOS Easy Anti-Cheat's bootstrapper and the processes it
-starts (`TITANIA_EAC`, on by default; docs/ANTICHEAT.md). The `wglWineHwndDmaBuf*` producer channel answers "no channel": it is the wire protocol
+starts (`TITANIA_EAC`, on by default; docs/ANTICHEAT.md). The other `wine_*`/`__wine_*` helpers resolve through
+GetProcAddress only for Wine's/Proton's modules, the shipped translation layers and anti-cheat processes (decision 46). The `wglWineHwndDmaBuf*` producer channel answers "no channel": it is the wire protocol
 between Proton's wined3d and its Wayland driver, and Titania composes GL/Vulkan windows itself.
 
 ## Next, by census weight (import references / missing functions)

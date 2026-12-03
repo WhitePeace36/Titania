@@ -499,6 +499,7 @@ typedef struct tt_module {
     bool pinned;              /* GetModuleHandleEx(PIN): never unloaded */
     bool steam_redirected;    /* loader.cpp steam_redirect: a Windows Steam client whose exports jump into lsteamclient */
     bool imports_bound;       /* resolve_imports checked its import directory and loaded what it names */
+    signed char wine_names;   /* GetProcAddress of wine_* / __wine_* names from this module's code: 1 resolves, -1 not, 0 not known yet (loader_api.cpp) */
     int refcount;
     LDR_DATA_TABLE_ENTRY *ldr;
     struct tt_module **fwd_deps;  /* targets of its forwarded exports: one reference each, released at unload */

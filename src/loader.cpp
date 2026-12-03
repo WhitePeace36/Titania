@@ -1027,6 +1027,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
             /* the module is the game's DLL to the program (GetModuleFileName: the bridge finds the game's Linux
              * library next to that name); its file, and with it its Linux half, is the runtime's */
             if (char *wp = tt_unix_to_win(stands_for)) { free(m->win_path); m->win_path = tt_u2w(wp, -1); free(wp); }
+            m->wine_names = 1;   /* a Proton runtime's module: GetProcAddress resolves the wine_* names for it (loader_api.cpp) */
         }
         free(stands_for);
         if (m) {

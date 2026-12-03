@@ -97,9 +97,23 @@ both look for ntdll's `wine_get_version`. Without it the bootstrapper takes its 
 the EAC Windows service and kernel driver, and that cannot work. So (maintainer decisions 19 and 33), with
 `TITANIA_EAC` on (the default) and only in the bootstrapper (detected by its file name `start_protected_game.exe`, or by
 its version resource when an `EasyAntiCheat` directory is beside it) and in the processes it starts (`EAC_LAUNCHERDIR` in
-their environment), `GetProcAddress(ntdll, "wine_get_version")` resolves to a function that returns `"10.0 (Titania)"`;
-it is never listed in an export directory and kernel32 does not resolve it. Every other program keeps "Titania is not
-Wine": ntdll returns NULL for that name. The same scope holds for everything else in this section: the reserved page,
+their environment), `GetProcAddress(ntdll, "wine_get_version")` resolves to a function that returns `"10.0 (Titania)"`
+(and `wine_get_build_id` to `"wine-10.0 (Titania)"`, the form `wine --version` prints);
+neither is ever listed in an export directory and kernel32 does not resolve them. Every other program keeps "Titania is not
+Wine": ntdll returns NULL for those names.
+
+The other Wine-named exports (`wine_*`, `__wine_*`: kernel32's `wine_get_unix_file_name`/`wine_get_dos_file_name`,
+ntdll's `__wine_unix_call`, `__wine_get_unix_env`, `wine_nt_to_unix_file_name`, ...) exist for Proton's components.
+GetProcAddress and LdrGetProcedureAddress resolve them only (decision 46, src/loader_api.cpp) for code of a module loaded from a
+Wine/Proton directory (Wine's `<arch>-windows` layout, `TITANIA_WINE_DLLS`), for the translation layers Titania ships
+(DXVK, VKD3D-Proton, dxvk-nvapi, d7vk, winevulkan: by module name, as before), for Titania's own code, and for every
+caller in an anti-cheat process (EOS Easy Anti-Cheat, BattlEye). Any other program gets NULL and
+`ERROR_PROC_NOT_FOUND`, as on Windows: a program that tests `kernel32!wine_get_unix_file_name` for Wine does not find
+it (Guild Wars 2 logged "OSVersion: Wine 0.0-unknown" before). Behind a GetProcAddress hook (Steam's overlay, ReShade,
+RTSS, Discord's overlay) the hook DLL is the caller: up to 8 frames above a caller DLL that is not allowed are walked, and a
+frame in an allowed module allows the lookup (never for a caller in the main executable). Delay-load imports
+(ResolveDelayLoadedAPI) are decided on the module whose descriptor it is. Static imports of these names still bind (a Windows
+program does not have them). The same scope holds for everything else in this section: the reserved page,
 the run as `wine64-preloader` / `wine-preloader`, the pid record.
 
 

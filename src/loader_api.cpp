@@ -364,8 +364,137 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
     }
     return p;
 }
+/* ---- Wine-named exports (wine_*, __wine_*): Proton's component helpers (proton_ntdll.cpp, unixcall.cpp) and, in
+ * EOS Easy Anti-Cheat's processes, wine_get_version/wine_get_build_id. Windows has none of them, and programs test
+ * for Wine with GetProcAddress (kernel32!wine_get_unix_file_name, ntdll!wine_get_version): Guild Wars 2 logged
+ * "OSVersion: Wine 0.0-unknown" (it found a Wine export, then no version). GetProcAddress resolves them only for
+ *   (a) code of a module loaded from a Wine/Proton directory (Wine's layout ".../x86_64-windows/", ".../i386-windows/",
+ *       or under TITANIA_WINE_DLLS: lsteamclient, Wine's PE DLLs, unix-call split DLLs), an anti-cheat runtime's
+ *       bridge DLL (loader.cpp marks it), and Titania's own code,
+ *   (b) every caller in an anti-cheat process (EOS Easy Anti-Cheat, BattlEye: anticheat.cpp, DECISIONS 19/33/35),
+ *   (c) the translation layers Titania ships, by name (DXVK d3d8/9/10core/11, dxgi; VKD3D-Proton d3d12, d3d12core;
+ *       dxvk-nvapi nvapi/nvapi64, d7vk ddraw, winevulkan), which look up __wine_dbg_output, __wine_set_unix_env and
+ *       wine_get_host_version as before;
+ * everything else gets NULL and ERROR_PROC_NOT_FOUND, as on Windows. Export directories never list them
+ * (loader.cpp wine_internal_name). The caller is the return address; its module's answer is kept in the module
+ * (wine_names), so only the first lookup per module looks at its path. A GetProcAddress hook (Steam's
+ * gameoverlayrenderer64, ReShade, RTSS, Discord's overlay) is the return address of every lookup it forwards: when
+ * the caller is a DLL that is not allowed, up to 8 frames above it are walked (tt_backtrace_from: PE unwind tables,
+ * the EBP chain on i386, inside the thread's stack, stops at code outside any module) and one frame in an allowed
+ * module allows the lookup. Not for a caller in the main executable (its own code asking, not a hook forwarding).
+ * Delay-load imports (ResolveDelayLoadedAPI) are decided on the module whose descriptor it is, static imports
+ * resolve as before (docs/ANTICHEAT.md). (DECISIONS 46) */
+static bool wine_caller_module(tt_module *c)
+{
+    static const char *const layers[] = { "d3d8.dll", "d3d9.dll", "d3d10core.dll", "d3d10.dll", "d3d10_1.dll", "d3d11.dll", "dxgi.dll",
+        "d3d12.dll", "d3d12core.dll", "nvapi.dll", "nvapi64.dll", "nvofapi.dll", "nvofapi64.dll", "ddraw.dll", "winevulkan.dll", NULL };
+    for (int i = 0; layers[i]; i++) if (!strcmp(c->name, layers[i])) return true;
+    const char *p = c->unix_path;
+    if (!p) return false;
+    if (strstr(p, "/x86_64-windows/") || strstr(p, "/i386-windows/")) return true;   /* Wine's layout (lib/wine/<arch>-windows) */
+    const char *env = getenv("TITANIA_WINE_DLLS");
+    if (env && *env) {
+        for (const char *d = env; *d;) {
+            const char *e = strchr(d, ':'); size_t l = e ? (size_t)(e - d) : strlen(d);
+            while (l > 1 && d[l - 1] == '/') l--;   /* "/opt/wine/" names the same directory as "/opt/wine" */
+            if (l && !strncmp(p, d, l) && p[l] == '/') return true;
+            if (!e) break;
+            d = e + 1;
+        }
+    }
+    return false;
+}
+/* the answer for the module at code address a: 1 allowed, -1 not, 0 no module. Inside one module list read section
+ * (FreeLibrary on another thread frees the module once it ends; wine_caller_module only reads strings and getenv) */
+static int wine_module_answer(const void *a, bool *main_exe)
+{
+    tt::ModListRead rd;
+    tt_module *c = tt_find_module_by_addr(a);
+    if (!c) return 0;
+    if (main_exe) *main_exe = c == tt_main_module;
+    signed char w = __atomic_load_n(&c->wine_names, __ATOMIC_RELAXED);
+    if (!w) { w = wine_caller_module(c) ? 1 : -1; __atomic_store_n(&c->wine_names, w, __ATOMIC_RELAXED); }
+    return w;
+}
+static bool wine_name_process_allowed(void)
+{
+    extern int tt_anticheat_main_launcher(void);
+    extern bool tt_anticheat_eos_process(void);
+    return tt_anticheat_main_launcher() || tt_anticheat_eos_process();
+}
+bool tt_wine_name_allowed(const void *caller)
+{
+    if (tt_code_is_titania(caller) || wine_name_process_allowed()) return true;
+    return wine_module_answer(caller, nullptr) > 0;
+}
+extern "C" WINAPI USHORT tt_backtrace_from(void *ctxp, ULONG skip, ULONG n, void **frames, ULONG *hash);   /* kernel32.cpp */
+/* the caller and the frames above it (ctx: seh_asm.S tt_gpa_wine_entry, the form tt_backtrace_from takes) */
+static bool wine_name_allowed_stack(void *ctx)
+{
+#ifdef __x86_64__
+    const void *caller = (const void *)((CONTEXT *)ctx)->Rip;
+#else
+    const void *caller = (const void *)((ULONG_PTR *)ctx)[1];
+#endif
+    if (tt_code_is_titania(caller) || wine_name_process_allowed()) return true;
+    bool main_exe = false;
+    int w = wine_module_answer(caller, &main_exe);
+    if (w > 0) return true;
+    if (!w || main_exe) return false;
+    void *fr[9];
+    USHORT n = tt_backtrace_from(ctx, 1, 8, fr, nullptr);   /* skip 1: the caller, checked above */
+    for (USHORT i = 0; i < n; i++)
+        if (wine_module_answer(fr[i], nullptr) > 0) return true;
+    return false;
+}
+static inline bool wine_name(const char *n)   /* inline: no SysV call on the hot path */
+{
+    if (n[0] == '_' && n[1] == '_') n += 2;
+    return n[0] == 'w' && n[1] == 'i' && n[2] == 'n' && n[3] == 'e' && n[4] == '_';
+}
+bool tt_is_wine_name(const char *n) { return (uintptr_t)n >> 16 && wine_name(n); }
+static bool wine_name_denied(HMODULE h, const void *caller, void *ctx)   /* only the builtins have them */
+{
+    {
+        tt::ModListRead rd;
+        tt_module *m = h ? tt_find_module_by_addr(h) : tt_main_module;
+        if (!m || !m->builtin) return false;
+    }
+    return ctx ? !wine_name_allowed_stack(ctx) : !tt_wine_name_allowed(caller);
+}
+static FARPROC gpa_wine(HMODULE h, LPCSTR name, const void *caller, void *ctx)
+{
+    if (wine_name_denied(h, caller, ctx)) {
+        TT_TRACE("GetProcAddress(%p, %s) from %p -> NULL (a Wine name)\n", (void *)h, name, caller);
+        tt_set_last_error(ERROR_PROC_NOT_FOUND);
+        return NULL;
+    }
+    return gpa_slow(h, name);
+}
+/* GetProcAddress's wine-name path: seh_asm.S tt_gpa_wine_entry, reached by a tail call (the registers are
+ * GetProcAddress's caller's), captures that caller's context and calls this */
+extern "C" WINAPI FARPROC tt_gpa_wine(HMODULE h, LPCSTR name, void *ctx)
+{
+#ifdef __x86_64__
+    const void *caller = (const void *)((CONTEXT *)ctx)->Rip;
+#else
+    const void *caller = (const void *)((ULONG_PTR *)ctx)[1];
+#endif
+    return gpa_wine(h, name, caller, ctx);
+}
+extern "C" __attribute__((visibility("hidden"))) WINAPI FARPROC tt_gpa_wine_entry(HMODULE h, LPCSTR name);   /* seh_asm.S */
+#ifdef __x86_64__
 static WINAPI FARPROC tt_GetProcAddress(HMODULE h, LPCSTR name)
 {
+    if ((uintptr_t)name >> 16 && __builtin_expect(wine_name(name), 0)) __attribute__((musttail)) return tt_gpa_wine_entry(h, name);
+#else
+/* i386: the export is seh_asm.S tt_gpa_entry32, which tests for a wine name and jumps here or to tt_gpa_wine_entry
+ * (GCC makes no tail calls with -mincoming-stack-boundary=2); this is the rest. Titania's own calls of it are
+ * Titania's code, allowed anyway. */
+extern "C" WINAPI FARPROC tt_gpa_entry32(HMODULE h, LPCSTR name);
+extern "C" WINAPI FARPROC tt_GetProcAddress(HMODULE h, LPCSTR name)
+{
+#endif
     tt_module *m = gpa_last;
     if (m && (HMODULE)m->base == h) {
         builtin_exports *x = (builtin_exports *)__atomic_load_n(&m->exports, __ATOMIC_ACQUIRE);
@@ -430,7 +559,9 @@ static WINAPI void *tt_ResolveDelayLoadedAPI(void *base, const delay_desc *d, de
         }
     }
     info.mod = m;
-    void *p = (void *)tt_GetProcAddress(m, proc);
+    /* a Wine name: decided on the module whose delay-load descriptor this is (base), as if it had called
+     * GetProcAddress itself; this code is Titania's and would always be allowed (DECISIONS 46) */
+    void *p = tt_is_wine_name(proc) ? (void *)gpa_wine(m, proc, base, nullptr) : (void *)tt_GetProcAddress(m, proc);
     if (!p) {
         info.error = ERROR_PROC_NOT_FOUND;
         p = dll_hook ? dll_hook(4 /* dliFailGetProc */, &info) : nullptr;
@@ -831,9 +962,14 @@ static WINAPI PVOID tt_LockResource(HANDLE h) { return h; }
 static WINAPI DWORD tt_SizeofResource(HMODULE h, HANDLE res) { (void)h; return res ? ((RES_DATA *)res)->Size : 0; }
 static WINAPI BOOL tt_FreeResource(HANDLE h) { (void)h; return FALSE; }
 
+#ifdef __x86_64__
+#define GPA_EXPORT TT_X(GetProcAddress)
+#else
+#define GPA_EXPORT { "GetProcAddress", (void *)tt_gpa_entry32 }   /* the wine-name test in front (seh_asm.S) */
+#endif
 TT_EXPORTS("kernel32", loader, TT_X(LoadLibraryA), TT_X(LoadLibraryW), TT_X(LoadLibraryExA), TT_X(LoadLibraryExW), TT_X(FreeLibrary),
     TT_X(ResolveDelayLoadedAPI), TT_X(DelayLoadFailureHook), TT_X(GetModuleHandleA), TT_X(GetModuleHandleW), TT_X(GetModuleHandleExA),
-    TT_X(GetModuleHandleExW), TT_X(GetProcAddress), TT_X(GetModuleFileNameA), TT_X(GetModuleFileNameW), TT_X(QueryFullProcessImageNameA),
+    TT_X(GetModuleHandleExW), GPA_EXPORT, TT_X(GetModuleFileNameA), TT_X(GetModuleFileNameW), TT_X(QueryFullProcessImageNameA),
     TT_X(QueryFullProcessImageNameW), TT_X(DisableThreadLibraryCalls), TT_X(RtlPcToFileHeader), TT_X(RtlImageNtHeader), TT_X(FindResourceA),
     TT_X(FindResourceW), TT_X(FindResourceExW), TT_X(LoadResource), TT_X(LockResource), TT_X(EnumResourceTypesW), TT_X(EnumResourceTypesA),
     TT_X(EnumResourceNamesW), TT_X(EnumResourceNamesA), TT_X(EnumResourceLanguagesW), TT_X(EnumResourceLanguagesA), TT_X(EnumResourceLanguagesExW),

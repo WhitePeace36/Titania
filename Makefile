@@ -514,8 +514,9 @@ $(BUILD)/tests/fakedll.dll: tests/fakedll_dll.c | $(BUILD)/tests
 # files: a loaded DLL is a running image (share modes, tests/files.c)
 $(BUILD)/tests/files.exe: tests/files.c $(BUILD)/tests/fakedll.dll | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
-# rtl: resources for the Ldr resource calls; unload_dep.dll for the DLL notifications
-$(BUILD)/tests/rtl.exe: tests/rtl.c tests/rtl.rc $(BUILD)/tests/unload_dep.dll | $(BUILD)/tests
+# rtl: resources for the Ldr resource calls; unload_dep.dll for the DLL notifications; gpahook.dll for the wine names
+# behind a GetProcAddress hook
+$(BUILD)/tests/rtl.exe: tests/rtl.c tests/rtl.rc $(BUILD)/tests/unload_dep.dll $(BUILD)/tests/gpahook.dll | $(BUILD)/tests
 	$(WINDRES) -o $(BUILD)/tests/rtl_rc.o tests/rtl.rc
 	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/rtl_rc.o $(TEST_LIBS)
 # codepage.exe with a manifest that asks for the UTF-8 ANSI code page
@@ -611,6 +612,8 @@ $(BUILD)/tests/redist_msxml.exe: tests/redist_msxml.c tests/redist_msxml_srv.c |
 # DLL unloading: a DLL importing another one, a DLL forwarding exports to it
 $(BUILD)/tests/unload.exe: tests/unload.c $(BUILD)/tests/unload_dll.dll $(BUILD)/tests/unload_fwd.dll | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
+$(BUILD)/tests/gpahook.dll: tests/gpahook_dll.c | $(BUILD)/tests
+	$(MINGW) -O2 -fno-omit-frame-pointer -shared -static -Wl,--kill-at -o $@ $<
 $(BUILD)/tests/unload_dep.dll: tests/unload_dep.c | $(BUILD)/tests
 	$(MINGW) -O2 -shared -static -o $@ $< -Wl,--out-implib,$(BUILD)/tests/libunload_dep.a
 $(BUILD)/tests/unload_dll.dll: tests/unload_dll.c $(BUILD)/tests/unload_dep.dll | $(BUILD)/tests
