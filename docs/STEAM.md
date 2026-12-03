@@ -150,7 +150,8 @@ then pick it as the game's Wine version. What Lutris then does with it:
 - winetricks (Lutris' own or the system's) runs with `WINE=<tool>/files/bin/wine`: verbs that only import registry
   settings (checked: `fontsmooth=rgb`, `sound=alsa`) work through Titania's `cmd`, `reg` and `regedit`; it reaches
   C: through `$WINEPREFIX/dosdevices/c:`, which the tool makes as Wine does (not when Titania's prefix is a
-  `titania-pfx` inside `WINEPREFIX`). The Windows version verbs (`win10`, ...) run `winecfg -v`, which does nothing
+  `titania-pfx` inside `WINEPREFIX`), and tells a 64-bit prefix by `windows/syswow64` there: each prefix has that
+  name as a link to `SysWOW64` (Windows programs' directory listings do not show it). The Windows version verbs (`win10`, ...) run `winecfg -v`, which does nothing
   (Titania's prefix reports Windows 10); verbs that install DLLs or runtimes are not checked (Titania installs
   runtimes itself).
 - Lutris' `WINEDLLOVERRIDES` is not read (Titania's is `TITANIA_DLLOVERRIDES`).

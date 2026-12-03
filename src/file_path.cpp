@@ -626,19 +626,42 @@ typedef struct {
     DWORD nFileSizeHigh, nFileSizeLow, dwReserved0, dwReserved1; WCHAR cFileName[MAX_PATH]; WCHAR cAlternateFileName[14];
 } WIN32_FIND_DATAW;
 
+/* a case alias: a symlink named as a case variant of the sibling it points to (the prefix's windows/syswow64 ->
+ * SysWOW64, which winetricks looks for): Windows has one directory there, so listings leave the alias out (opening
+ * a path through it still works). Only a symlink entry costs anything (readlink, and a stat of its target). */
+static bool case_alias_target(const char *full, const char *name)
+{
+    char t[256];
+    ssize_t n = readlink(full, t, sizeof t - 1);
+    if (n <= 0) return false;
+    t[n] = 0;
+    return !strchr(t, '/') && !strcasecmp(t, name) && strcmp(t, name);
+}
+bool tt_dir_case_alias(const char *dir, const struct dirent *e)
+{
+    if (e->d_type != DT_LNK && e->d_type != DT_UNKNOWN) return false;
+    char full[PATH_MAX];
+    snprintf(full, sizeof full, "%s/%s", dir, e->d_name);
+    struct stat st;
+    if (e->d_type == DT_UNKNOWN && (lstat(full, &st) || !S_ISLNK(st.st_mode))) return false;   /* no d_type (some FUSE, NFS) */
+    return case_alias_target(full, e->d_name) && !stat(full, &st);   /* a dangling pair (Foo -> foo, foo -> Foo) stays */
+}
 /* a symlink (lstat said so) as Windows programs see it. A link to a directory is a directory symlink: DIRECTORY |
  * REPARSE_POINT (tag IO_REPARSE_TAG_SYMLINK), which Windows' recursive walks (rd /s, Directory.Delete, robocopy /purge)
  * never enter, so they cannot reach the host data behind it (Z: is the host's /); RemoveDirectory removes the link
  * only. A link to a file is that file: Windows would report REPARSE_POINT and size 0, but on Linux file links are
  * installation artefacts (DLLs Lutris or a Wine-style prefix links in, deduplicated game files) whose programs must
- * see the real file, and deleting one only ever removes the link. *st becomes the target's stat; returns the
- * attributes to add (0 or 0x400), -1 for a dangling link (*st unchanged). */
+ * see the real file, and deleting one only ever removes the link. A case alias (tt_dir_case_alias) is the directory
+ * it names. *st becomes the target's stat; returns the attributes to add (0 or 0x400), -1 for a dangling link (*st
+ * unchanged). */
 int tt_link_stat(const char *path, struct stat *st)
 {
     struct stat t;
     if (stat(path, &t)) return -1;
     *st = t;
-    return S_ISDIR(t.st_mode) ? 0x400 : 0;
+    if (!S_ISDIR(t.st_mode)) return 0;
+    const char *b = strrchr(path, '/');
+    return case_alias_target(path, b ? b + 1 : path) ? 0 : 0x400;
 }
 /* stat as Windows sees the last component (GetFileAttributes): a directory symlink keeps 0x400 in *rp */
 static int stat_win(const char *u, struct stat *st, DWORD *rp)
@@ -659,6 +682,7 @@ static bool find_next(tt_object *o, char *name, size_t n, struct stat *st)
     while ((de = readdir(((DIR*)o->u.find.dir)))) {
         if (fnmatch(o->u.find.pattern, de->d_name, FNM_CASEFOLD) != 0 &&
             !(!strcmp(o->u.find.pattern, "*.*")) ) continue;
+        if (tt_dir_case_alias(o->u.find.dirpath, de)) continue;
         snprintf(name, n, "%s", de->d_name);
         char full[PATH_MAX]; snprintf(full, sizeof full, "%s/%s", o->u.find.dirpath, de->d_name);
         find_reparse = 0;

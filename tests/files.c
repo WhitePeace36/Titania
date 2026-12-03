@@ -1852,6 +1852,50 @@ static int test_dir_symlink(void)
 #undef LCHECK
     return fails;
 }
+/* C:\windows\syswow64 (the prefix's link to SysWOW64, Wine's name that winetricks tests for) is not a second
+ * entry: listings show SysWOW64 once (bug: twice); paths through either name reach the same directory */
+static int test_syswow64_alias(void)
+{
+    int fails = 0;
+#define ACHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+    WIN32_FIND_DATAA fd; int n = 0, exact = 0;
+    HANDLE f = FindFirstFileA("C:\\windows\\*", &fd);
+    ACHECK(f != INVALID_HANDLE_VALUE);
+    if (f != INVALID_HANDLE_VALUE) {
+        do if (!_stricmp(fd.cFileName, "syswow64")) { n++; exact += !strcmp(fd.cFileName, "SysWOW64"); } while (FindNextFileA(f, &fd));
+        FindClose(f);
+    }
+    ACHECK(n == 1 && exact == 1);
+    typedef struct { union { LONG Status; void *Pointer; }; ULONG_PTR Information; } IOSB;
+    typedef LONG (WINAPI *qdf_fn)(HANDLE, HANDLE, void *, void *, IOSB *, void *, ULONG, int, BOOLEAN, void *, BOOLEAN);
+    qdf_fn qdf = (qdf_fn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryDirectoryFile");
+    HANDLE d = CreateFileA("C:\\windows", FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    ACHECK(qdf && d != INVALID_HANDLE_VALUE);
+    n = 0;
+    if (qdf && d != INVALID_HANDLE_VALUE) {
+        static ULONG buf[16384]; IOSB io; BOOLEAN first = TRUE;
+        while (qdf(d, NULL, NULL, NULL, &io, buf, sizeof buf, 12 /* FileNamesInformation */, FALSE, NULL, first) == 0) {
+            first = FALSE;
+            for (BYTE *p = (BYTE *)buf;;) {
+                ULONG next = *(ULONG *)p, len = *(ULONG *)(p + 8);
+                if (len == 16 && !_wcsnicmp((WCHAR *)(p + 12), L"syswow64", 8)) n++;
+                if (!next) break;
+                p += next;
+            }
+        }
+        CloseHandle(d);
+    }
+    ACHECK(n == 1);
+    DWORD a = GetFileAttributesA("C:\\windows\\syswow64");
+    ACHECK(a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY));
+    HANDLE h = CreateFileA("C:\\windows\\syswow64\\tt_alias.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    ACHECK(h != INVALID_HANDLE_VALUE);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    ACHECK(GetFileAttributesA("C:\\windows\\SysWOW64\\tt_alias.txt") != INVALID_FILE_ATTRIBUTES);
+    ACHECK(DeleteFileA("C:\\windows\\SysWOW64\\tt_alias.txt"));
+#undef ACHECK
+    return fails;
+}
 int main(int argc, char **argv) {
     if (argc > 1 && (!strncmp(argv[1], "share-", 6) || !strcmp(argv[1], "lock-try") || !strcmp(argv[1], "io-try") || !strcmp(argv[1], "lock-hold") || !strcmp(argv[1], "susp-io") || !strcmp(argv[1], "lock-spin"))) return share_child(argc, argv);
     if (argc > 1 && !strcmp(argv[1], "tempname")) {   /* this test alone */
@@ -1960,6 +2004,7 @@ int main(int argc, char **argv) {
     test_running_image();
     rf |= test_drive_types();
     rf |= test_temp_file_name();
+    rf |= test_syswow64_alias();
     rf |= test_dir_symlink();
     rf |= sfails;
     printf("%s\n", strcmp(buf, "hello file\n") == 0 && n >= 1 && ok2 && !rf ? "FILES OK" : "FILES FAIL");

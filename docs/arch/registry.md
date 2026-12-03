@@ -3,7 +3,7 @@
 ## Hives
 
 Two hives, `$PREFIX/system.reg` (HKLM, HKU) and `$PREFIX/user.reg` (HKCU), in a small text
-format (`TITANIA REGISTRY 1 <epoch>`; `[escaped\\path] filetime` key lines, `"name"=value` lines; strings in
+format (`TITANIA REGISTRY 1 <epoch>`, then Wine's `#arch=win64`, which Lutris reads; `[escaped\\path] filetime` key lines, `"name"=value` lines; strings in
 Wine's syntax, which Lutris reads: `"..."`, `str(2):"..."`, `str(7):"..."` with Wine's escapes, `\xhhhh` for non-ASCII;
 then `dword:`, `hex(type):`. The log keeps Titania's `sz:"..."`/`expand:"..."`; both, Wine's `hex:` and `@=`, are read). Key metadata
 is in Wine-style meta lines after the key line (`#sd=`, and `#titania-epoch=<epoch>` under the root key `[]`):

@@ -596,7 +596,8 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
         if (mask && mask->Buffer) c.mask = ustr(mask);
         DIR *d = opendir(o->u.file.path);
         if (!d) return io->Status = ST_NOT_A_DIRECTORY;
-        for (struct dirent *e; (e = readdir(d));) if (wild_match(c.mask, e->d_name)) c.names.push_back(e->d_name);
+        extern bool tt_dir_case_alias(const char *dir, const struct dirent *e);   /* file_path.cpp: windows/syswow64 */
+        for (struct dirent *e; (e = readdir(d));) if (wild_match(c.mask, e->d_name) && !tt_dir_case_alias(o->u.file.path, e)) c.names.push_back(e->d_name);
         closedir(d);
         /* "." and ".." first, like NTFS */
         std::sort(c.names.begin(), c.names.end(), [](const std::string &a, const std::string &b) { int ra = a == "." ? 0 : a == ".." ? 1 : 2, rb = b == "." ? 0 : b == ".." ? 1 : 2; return ra != rb ? ra < rb : strcasecmp(a.c_str(), b.c_str()) < 0; });

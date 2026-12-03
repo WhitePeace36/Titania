@@ -413,6 +413,10 @@ static void prefix_init(void)
     const char *dirs[] = { "drive_c/windows/system32", "drive_c/windows/SysWOW64", "drive_c/windows/temp", "drive_c/ProgramData",
                            "drive_c/Program Files", "drive_c/Program Files (x86)", "dosdevices", NULL };
     for (int i = 0; dirs[i]; i++) { snprintf(buf, sizeof buf, "%s/%s", tt_prefix, dirs[i]); mkdirs(buf); }
+    /* windows/syswow64 -> SysWOW64: Wine's name, by which winetricks tells a 64-bit prefix (and copies 32-bit DLLs
+     * there); hidden from directory listings (tt_dir_case_alias) */
+    snprintf(buf, sizeof buf, "%s/drive_c/windows/syswow64", tt_prefix);
+    if (symlink("SysWOW64", buf) && errno != EEXIST && errno != EPERM) tt_log("prefix: cannot create %s\n", buf);
     wow64_migrate(tt_prefix, fresh);
     /* win.ini and system.ini as a fresh Windows 10 has them (programs read them through the profile API);
      * created once, never overwritten */

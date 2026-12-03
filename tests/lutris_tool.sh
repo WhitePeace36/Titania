@@ -134,6 +134,8 @@ ck "wineserver/winepath/wineboot -k on a missing prefix create nothing" 'env WIN
     env WINEPREFIX="$X" "$W/wineboot" -k && env WINEPREFIX="$X" "$W/winepath" -w /tmp >/dev/null && [ ! -e "$X" ]'
 ck "wineboot -u sets the prefix up (WINEPREFIX itself, Titania's registry)" 'env WINEPREFIX="$X" "$W/wineboot" -u && head -1 "$X/system.reg" | grep -q "^TITANIA REGISTRY" &&
     [ -f "$X/user.reg" ] && [ -f "$X/drive_c/windows/system32/msiexec.exe" ] && [ -f "$X/.titania-prefix" ]'
+ck "a 64-bit prefix as winetricks and Lutris tell it: windows/syswow64, #arch=win64 in system.reg and user.reg" '[ -d "$X/dosdevices/c:/windows/syswow64" ] &&
+    grep -qx "#arch=win64" "$X/system.reg" && grep -qx "#arch=win64" "$X/user.reg"'
 ck "wine wineboot -k from files/bin: Wine's wineboot, not the file there" '(cd "$W" && env WINEPREFIX="$X" "$W/wine" wineboot -k)'
 ck "wineboot with an unknown option fails" '! env WINEPREFIX="$X" "$W/wineboot" --frob 2>/dev/null'
 if [ -f "$B/tests/hello.exe" ]; then

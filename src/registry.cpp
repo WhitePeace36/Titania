@@ -918,7 +918,9 @@ void compact(int hive)
     FILE *f = fopen(tmp.c_str(), "w");
     bool ok = f != nullptr;
     if (f) {
-        fprintf(f, "TITANIA REGISTRY 1 %llu\n", (unsigned long long)epoch);
+        /* "#arch=": Wine's line, which Lutris reads (cabinstall: where a cab's DLLs go) and keeps when it rewrites
+         * user.reg; a Titania prefix is always Wine's win64 layout (system32 64-bit, SysWOW64 32-bit) */
+        fprintf(f, "TITANIA REGISTRY 1 %llu\n\n#arch=win64\n", (unsigned long long)epoch);
         write_key(f, &fresh, u16(), false, epoch);
         ok = !ferror(f) && !fflush(f) && !fsync(fileno(f));
         ok = !fclose(f) && ok;
