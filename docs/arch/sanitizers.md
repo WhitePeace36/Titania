@@ -5,7 +5,8 @@ libFuzzer harnesses (clang, ASan + UBSan, x86-64) call the parsers of untrusted 
 Windows startup: `cab` (+LZX), `lzx`, `msi_db` (CFB, tables, streams, summary info), `msi_sql`, `inf`,
 `rtf`, `lnk`, `asn1` (every crypt32 coder, names), `cmsg` (PKCS#7), `authenticode` (PE/CAB/MSI digests and
 signatures), `wic` (PNG, BMP, GIF, ICO, TIFF, DDS), `metafile` (WMF/EMF), `registry` (snapshot + log),
-`pe` (loader checks, layout, relocations, exports, imports, resources).
+`pe` (loader checks, layout, relocations, exports, imports, resources), `zip` (NuGet packages), `dotnet`
+(runtimeconfig.json, single-file bundle header).
 - A harness `#include`s the source (or links its object) with `tests/fuzz/fuzz_stubs.cpp`: weak stand-ins for
   the runtime (a fake TEB at `%gs`, malloc heap, Latin-1 code pages, a builtin lookup a harness can hook).
   `FUZZ_NO_EXPORTS`/`FUZZ_NO_COM` drop export tables and COM registrations so `--gc-sections` keeps only what

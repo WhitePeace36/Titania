@@ -37,6 +37,9 @@ src/crypt_cmsg.cpp      ^fuzz-regress
 src/wic*.cpp            ^fuzz-regress
 src/metafile.cpp        ^fuzz-regress
 src/registry.cpp        ^fuzz-regress
+src/redist.cpp          ^fuzz-regress
+src/redist_dotnet.cpp   ^fuzz-regress
+src/loader.cpp          ^fuzz-regress
 
 # no test sees these
 *.md                    NONE
