@@ -20,5 +20,3 @@ static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, vo
 }
 TT_EXPORTS("shell32", hresult_shell32, TT_X(SHGetPropertyStoreForWindow))
 /* structured storage (compound files) is not implemented */
-static WINAPI HRESULT tt_StgCreateDocfileOnILockBytes(void *lb, DWORD mode, DWORD r, void **out) { (void)lb; (void)mode; (void)r; if (out) *out = NULL; return E_NOTIMPL; }
-TT_EXPORTS("ole32", hresult_ole32, TT_X(StgCreateDocfileOnILockBytes))   /* ILockBytes on HGLOBAL: src/ole32_lockbytes.cpp */
