@@ -319,7 +319,7 @@ else skip "wtsapi" "dbus-run-session or python3-dbus/gi missing"; fi
 run "filedlg without a portal (dialogs fail cleanly)" "FILEDLG NOPORTAL OK" env DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent TITANIA_STRICT=1 ../titania filedlg.exe noportal
 run "marshal (CoMarshalInterface, free-threaded marshaller, BSTR/VARIANT/SAFEARRAY/handle wire formats, proxy/stub DLLs)" "MARSHAL OK" env TITANIA_STRICT=1 ../titania marshal.exe
 run "mfplat (Media Foundation attributes, media types, buffers, samples, async results, events, MFTs, PropVariantTo*)" "MFPLAT OK" env TITANIA_STRICT=1 ../titania mfplat.exe
-run "mfwriter (2D buffers, MFCreateMediaBufferFromMediaType, tracked samples, video sample allocator)" "MFWRITER OK" env TITANIA_STRICT=1 ../titania mfwriter.exe
+run "mfwriter (2D buffers, MFCreateMediaBufferFromMediaType, tracked samples, video sample allocator, sink writer arguments)" "MFWRITER OK" env TITANIA_STRICT=1 ../titania mfwriter.exe
 # where FFmpeg comes from: TITANIA_FFMPEG=0, TITANIA_FFMPEG_PATH (the 32-bit deps, or the 64-bit system's directory), no half sets
 FFDIR=${TITANIA_FFMPEG_PATH:-}; [ -z "$FFDIR" ] && [ "$B" = build ] && [ -n "$HAVE_AV" ] && [ -d /usr/lib ] && ls /usr/lib/libavcodec.so.* >/dev/null 2>&1 && FFDIR=/usr/lib
 run "ffmpeg libraries (titania --ffmpeg: TITANIA_FFMPEG=0, TITANIA_FFMPEG_PATH first, fall-through, never a half set)" "FFMPEG LIBS OK" sh ../../tests/ffmpeg_libs.sh "$PWD/$RT" "$FFDIR"
@@ -330,6 +330,7 @@ elif command -v ffmpeg >/dev/null && [ -n "$HAVE_AV" ]; then
     (cd $T && ffmpeg -loglevel error -y -f lavfi -i color=c=red:s=64x48:r=10 -f lavfi -i sine=frequency=440:sample_rate=44100 -t 1 -ac 2 -c:v libx264 -pix_fmt yuv420p -c:a aac mftest.mp4 \
         && ffmpeg -loglevel error -y -f lavfi -i sine=frequency=1000:sample_rate=8000 -t 0.5 -ac 1 -c:a pcm_s16le mftest.wav)
     run "mfplat source reader (FFmpeg: native types, RGB32/NV12/PCM output, seeking, async, byte streams)" "MFPLAT MEDIA OK" env TITANIA_STRICT=1 ../titania mfplat.exe media
+    run "mfwriter sink writer (FFmpeg: H.264/AAC MP4 from RGB32/NV12/PCM read back, async callback on a byte stream, sample grabber sink)" "MFWRITER MEDIA OK" env TITANIA_STRICT=1 ../titania mfwriter.exe media
 else skip "mfplat source reader" "no ffmpeg(1), or no FFmpeg for this runtime (titania --ffmpeg; 32-bit: lib32-ffmpeg or make deps)"; fi
 #@ mfmedia
 run "exelib (LoadLibrary of a program file: no entry point, imports or TLS; a DLL that wipes its header still gets thread/detach calls)" "EXELIB OK" env TITANIA_STRICT=1 ../titania exelib.exe

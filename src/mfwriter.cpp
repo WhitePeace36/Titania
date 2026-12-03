@@ -1,0 +1,1429 @@
+/*
+ * Media Foundation sink writer (mfreadwrite.dll) on FFmpeg: MFCreateSinkWriterFromURL writes a
+ * container libavformat muxes (MP4/M4A/3GP, ASF, MP3, ADTS, WAV, AVI, FLAC, AC3; from
+ * MF_TRANSCODE_CONTAINERTYPE or the URL's extension) to the URL's file or the application's byte
+ * stream; MFCreateSinkWriterFromMediaSink delivers to the stream sinks of an application's media sink
+ * (on their MEStreamSinkRequestSample, under a presentation clock the writer runs, finalizing
+ * IMFFinalizableMediaSink sinks). Each stream takes its input type as is (passthrough), encodes it
+ * with libavcodec (H.264 with libx264/OpenH264, HEVC, MPEG-4, AAC, MP3, FLAC, Opus, PCM: what the
+ * FFmpeg at hand provides; MF_E_TOPO_CODEC_NOT_FOUND otherwise) after converting it with
+ * libswscale/libswresample (RGB32/ARGB32/RGB24/NV12/YUY2/I420/IYUV/YV12, PCM/float), or, for a media
+ * sink that takes uncompressed samples, only converts it.
+ *
+ * Samples are queued to a worker thread (a Windows thread) that converts, encodes and muxes them in
+ * order, so WriteSample costs the game a copy at most; it blocks while a stream has more than a few
+ * samples queued unless MF_SINK_WRITER_DISABLE_THROTTLING is set. With MF_SINK_WRITER_ASYNC_CALLBACK
+ * markers and DoFinalize complete through IMFSinkWriterCallback (IMFSinkWriterCallback2's
+ * OnStreamError on encoding errors). Encoding parameters: MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
+ * MF_MT_MPEG2_PROFILE, CODECAPI_AVEncCommonRateControlMode/MeanBitRate/Quality, AVEncMPVGOPSize,
+ * AVEncMPVDefaultBPictureCount, MF_LOW_LATENCY/CODECAPI_AVLowLatencyMode.
+ */
+#include "mf_ffmpeg.h"
+#include "mf_d3d.h"
+#include <pthread.h>
+#include <dlfcn.h>
+#include <deque>
+#include <string>
+#include <vector>
+#include <time.h>
+
+TT_GUID(IID_IMFSinkWriter, 0x3137f1cd, 0xfe5e, 0x4805, 0xa5, 0xd8, 0xfb, 0x47, 0x74, 0x48, 0xcb, 0x3d);
+TT_GUID(IID_IMFSinkWriterEx, 0x588d72ab, 0x5bc1, 0x496a, 0x87, 0x14, 0xb7, 0x06, 0x17, 0x14, 0x1b, 0x25);
+TT_GUID(IID_IMFSinkWriterEncoderConfig, 0x17c3779e, 0x3cde, 0x4ede, 0x8c, 0x60, 0x38, 0x99, 0xf5, 0xf5, 0x3a, 0xd6);
+TT_GUID(IID_IMFSinkWriterCallback, 0x666f76de, 0x33d2, 0x41b9, 0xa4, 0x58, 0x29, 0xed, 0x0a, 0x97, 0x2c, 0x58);
+TT_GUID(IID_IMFSinkWriterCallback2, 0x2456bd58, 0xc067, 0x4513, 0x84, 0xfe, 0x8d, 0x0c, 0x88, 0xff, 0xdc, 0x61);
+TT_GUID(IID_IMFFinalizableMediaSink, 0xeaecb74a, 0x9a50, 0x42ce, 0x95, 0x41, 0x6a, 0x7f, 0x57, 0xaa, 0x4a, 0xd7);
+TT_GUID(MF_SINK_WRITER_ASYNC_CALLBACK, 0x48cb183e, 0x7b0b, 0x46f4, 0x82, 0x2e, 0x5e, 0x1d, 0x2d, 0xda, 0x43, 0x54);
+TT_GUID(MF_SINK_WRITER_DISABLE_THROTTLING, 0x08b845d8, 0x2b74, 0x4afe, 0x9d, 0x53, 0xbe, 0x16, 0xd2, 0xd5, 0xae, 0x4f);
+TT_GUID(MF_READWRITE_DISABLE_CONVERTERS, 0x98d5b065, 0x1374, 0x4847, 0x8d, 0x5d, 0x31, 0x52, 0x0f, 0xee, 0x71, 0x56);
+TT_GUID(MF_TRANSCODE_CONTAINERTYPE, 0x150ff23f, 0x4abc, 0x478b, 0xac, 0x4f, 0xe1, 0x91, 0x6f, 0xba, 0x1c, 0xca);
+TT_GUID(MFTranscodeContainerType_ASF, 0x430f6f6e, 0xb6bf, 0x4fc1, 0xa0, 0xbd, 0x9e, 0xe4, 0x6e, 0xee, 0x2a, 0xfb);
+TT_GUID(MFTranscodeContainerType_MPEG4, 0xdc6cd05d, 0xb9d0, 0x40ef, 0xbd, 0x35, 0xfa, 0x62, 0x2c, 0x1a, 0xb2, 0x8a);
+TT_GUID(MFTranscodeContainerType_MP3, 0xe438b912, 0x83f1, 0x4de6, 0x9e, 0x3a, 0x9f, 0xfb, 0xc6, 0xdd, 0x24, 0xd1);
+TT_GUID(MFTranscodeContainerType_FLAC, 0x31344aa3, 0x05a9, 0x42b5, 0x90, 0x1b, 0x8e, 0x9d, 0x42, 0x57, 0xf7, 0x5e);
+TT_GUID(MFTranscodeContainerType_3GP, 0x34c50167, 0x4472, 0x4f34, 0x9e, 0xa0, 0xc4, 0x9f, 0xba, 0xcf, 0x03, 0x7d);
+TT_GUID(MFTranscodeContainerType_AC3, 0x6d8d91c3, 0x8c91, 0x4ed1, 0x87, 0x42, 0x8c, 0x34, 0x7d, 0x5b, 0x44, 0xd0);
+TT_GUID(MFTranscodeContainerType_ADTS, 0x132fd27d, 0x0f02, 0x43de, 0xa3, 0x01, 0x38, 0xfb, 0xbb, 0xb3, 0x83, 0x4e);
+TT_GUID(MFTranscodeContainerType_WAVE, 0x64c3453c, 0x0f26, 0x4741, 0xbe, 0x63, 0x87, 0xbd, 0xf8, 0xbb, 0x93, 0x5b);
+TT_GUID(MFTranscodeContainerType_AVI, 0x7edfe8af, 0x402f, 0x4d76, 0xa3, 0x3c, 0x61, 0x9f, 0xd1, 0x57, 0xd0, 0xf1);
+TT_GUID(MFTranscodeContainerType_FMPEG4, 0x9ba876f1, 0x419f, 0x4b77, 0xa1, 0xe0, 0x35, 0x95, 0x9d, 0x9d, 0x40, 0x04);
+TT_GUID(CODECAPI_AVEncCommonRateControlMode, 0x1c0608e9, 0x370c, 0x4710, 0x8a, 0x58, 0xcb, 0x61, 0x81, 0xc4, 0x24, 0x23);
+TT_GUID(CODECAPI_AVEncCommonQuality, 0xfcbf57a3, 0x7ea5, 0x4b0c, 0x96, 0x44, 0x69, 0xb4, 0x0c, 0x39, 0xc3, 0x91);
+TT_GUID(CODECAPI_AVEncCommonMeanBitRate, 0xf7222374, 0x2144, 0x4815, 0xb5, 0x50, 0xa3, 0x7f, 0x8e, 0x12, 0xee, 0x52);
+TT_GUID(CODECAPI_AVEncMPVGOPSize, 0x95f31b26, 0x95a4, 0x41aa, 0x93, 0x03, 0x24, 0x6a, 0x7f, 0xc6, 0xee, 0xf1);
+TT_GUID(CODECAPI_AVEncMPVDefaultBPictureCount, 0x8d390aac, 0xdc5c, 0x4200, 0xb5, 0x7f, 0x81, 0x4d, 0x04, 0xba, 0xba, 0xb2);
+TT_GUID(CODECAPI_AVLowLatencyMode, 0x9c27891a, 0xed7a, 0x40e1, 0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee);
+
+constexpr DWORD ALL_STREAMS = 0xFFFFFFFE, MEDIASINK = 0xFFFFFFFF;
+enum : DWORD { MEDIASINK_FIXED_STREAMS = 1 };
+enum : DWORD { MF_ACCESSMODE_READWRITE = 3, MF_OPENMODE_DELETE_IF_EXIST = 4 };
+
+/* mfreadwrite.h / mfidl.h layouts; the callbacks are the application's (outside anonymous namespaces) */
+struct MF_SINK_WRITER_STATISTICS_ {
+    DWORD cb;
+    alignas(8) LONGLONG llLastTimestampReceived, llLastTimestampEncoded, llLastTimestampProcessed, llLastStreamTickReceived,
+        llLastSinkSampleRequest;
+    alignas(8) QWORD qwNumSamplesReceived, qwNumSamplesEncoded, qwNumSamplesProcessed, qwNumStreamTicksReceived;
+    DWORD dwByteCountQueued;
+    alignas(8) QWORD qwByteCountProcessed;
+    DWORD dwNumOutstandingSinkSampleRequests, dwAverageSampleRateReceived, dwAverageSampleRateEncoded, dwAverageSampleRateProcessed;
+};
+struct IMFSinkWriterCallback_ : tt::IUnknown {
+    virtual HRESULT WINAPI OnFinalize(HRESULT status) = 0;
+    virtual HRESULT WINAPI OnMarker(DWORD index, void *context) = 0;
+};
+struct IMFSinkWriterCallback2_ : IMFSinkWriterCallback_ {
+    virtual HRESULT WINAPI OnTransformChange() = 0;
+    virtual HRESULT WINAPI OnStreamError(DWORD index, HRESULT status) = 0;
+};
+struct IMFFinalizableMediaSink_ : IMFMediaSink_ {
+    virtual HRESULT WINAPI BeginFinalize(IMFAsyncCallback_ *cb, tt::IUnknown *state) = 0;
+    virtual HRESULT WINAPI EndFinalize(IMFAsyncResult_ *result) = 0;
+};
+struct IMFSinkWriter_ : tt::IUnknown {
+    virtual HRESULT WINAPI AddStream(IMFMediaType_ *type, DWORD *index) = 0;
+    virtual HRESULT WINAPI SetInputMediaType(DWORD index, IMFMediaType_ *type, IMFAttributes_ *params) = 0;
+    virtual HRESULT WINAPI BeginWriting() = 0;
+    virtual HRESULT WINAPI WriteSample(DWORD index, IMFSample_ *sample) = 0;
+    virtual HRESULT WINAPI SendStreamTick(DWORD index, LONGLONG time) = 0;
+    virtual HRESULT WINAPI PlaceMarker(DWORD index, void *context) = 0;
+    virtual HRESULT WINAPI NotifyEndOfSegment(DWORD index) = 0;
+    virtual HRESULT WINAPI Flush(DWORD index) = 0;
+    virtual HRESULT WINAPI DoFinalize() = 0;
+    virtual HRESULT WINAPI GetServiceForStream(DWORD index, const GUID &service, const GUID &iid, void **out) = 0;
+    virtual HRESULT WINAPI GetStatistics(DWORD index, MF_SINK_WRITER_STATISTICS_ *stats) = 0;
+};
+struct IMFSinkWriterEx_ : IMFSinkWriter_ {
+    virtual HRESULT WINAPI GetTransformForStream(DWORD index, DWORD tindex, GUID *category, IMFTransform_ **out) = 0;
+};
+struct IMFSinkWriterEncoderConfig_ : tt::IUnknown {
+    virtual HRESULT WINAPI SetTargetMediaType(DWORD index, IMFMediaType_ *type, IMFAttributes_ *params) = 0;
+    virtual HRESULT WINAPI PlaceEncodingParameters(DWORD index, IMFAttributes_ *params) = 0;
+};
+
+static bool guid_eq(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }
+
+/* the muxer of a container type: the FFmpeg name, nullptr if Windows has no sink for it */
+static const char *container_muxer(const GUID &c)
+{
+    static const struct { const GUID *g; const char *name; } map[] = {
+        { &MFTranscodeContainerType_MPEG4, "mp4" }, { &MFTranscodeContainerType_FMPEG4, "mp4" }, { &MFTranscodeContainerType_3GP, "3gp" },
+        { &MFTranscodeContainerType_ASF, "asf" }, { &MFTranscodeContainerType_MP3, "mp3" }, { &MFTranscodeContainerType_ADTS, "adts" },
+        { &MFTranscodeContainerType_WAVE, "wav" }, { &MFTranscodeContainerType_AVI, "avi" }, { &MFTranscodeContainerType_FLAC, "flac" },
+        { &MFTranscodeContainerType_AC3, "ac3" },
+    };
+    for (auto &m : map) if (guid_eq(*m.g, c)) return m.name;
+    return nullptr;
+}
+/* the container type of a file name's extension (Windows' sink class map) */
+static const GUID *extension_container(const WCHAR *url)
+{
+    const WCHAR *dot = nullptr;
+    for (const WCHAR *p = url; *p; p++) {
+        if (*p == '.') dot = p;
+        else if (*p == '\\' || *p == '/') dot = nullptr;
+    }
+    if (!dot || !dot[1]) return nullptr;
+    char ext[8] = {};
+    for (int i = 0; i < 7; i++) {
+        WCHAR c = dot[1 + i];
+        if (!c) break;
+        if (c > 127) return nullptr;
+        ext[i] = (char)(c >= 'A' && c <= 'Z' ? c + 32 : c);
+        if (i == 6 && dot[8]) return nullptr;
+    }
+    static const struct { const char *ext; const GUID *g; } map[] = {
+        { "mp4", &MFTranscodeContainerType_MPEG4 }, { "m4a", &MFTranscodeContainerType_MPEG4 }, { "m4v", &MFTranscodeContainerType_MPEG4 },
+        { "mp4v", &MFTranscodeContainerType_MPEG4 }, { "3gp", &MFTranscodeContainerType_3GP }, { "3gpp", &MFTranscodeContainerType_3GP },
+        { "3g2", &MFTranscodeContainerType_3GP }, { "3gp2", &MFTranscodeContainerType_3GP }, { "asf", &MFTranscodeContainerType_ASF },
+        { "wma", &MFTranscodeContainerType_ASF }, { "wmv", &MFTranscodeContainerType_ASF }, { "mp3", &MFTranscodeContainerType_MP3 },
+        { "aac", &MFTranscodeContainerType_ADTS }, { "adts", &MFTranscodeContainerType_ADTS }, { "wav", &MFTranscodeContainerType_WAVE },
+        { "avi", &MFTranscodeContainerType_AVI }, { "flac", &MFTranscodeContainerType_FLAC }, { "ac3", &MFTranscodeContainerType_AC3 },
+    };
+    for (auto &m : map) if (!strcmp(m.ext, ext)) return m.g;
+    return nullptr;
+}
+
+#ifdef TT_HAVE_FFMPEG
+namespace {
+constexpr AVRational TB_100NS = { 1, 10000000 };
+constexpr DWORD THROTTLE = 4;   /* samples a stream may have queued before WriteSample waits */
+
+/* avcodec_get_supported_config (FFmpeg 7.1+); older ones list the formats in AVCodec */
+typedef int (*supported_config_t)(const AVCodecContext *, const AVCodec *, int, unsigned, const void **, int *);
+supported_config_t supported_config()
+{
+    static supported_config_t fn = [] {
+        void *const *l = tt_av_libs(TT_AV_NLIBS);
+        return l ? (supported_config_t)dlsym(l[TT_AVC], "avcodec_get_supported_config") : nullptr;
+    }();
+    return fn;
+}
+template <class T> bool config_has(AVCodecContext *c, int what, T v, T end, T *first)
+{
+    const void *list = nullptr;
+    int n = 0;
+    if (!supported_config() || supported_config()(c, nullptr, what, 0, &list, &n) < 0 || !list) return false;
+    const T *p = (const T *)list;
+    if (n > 0) *first = p[0];
+    for (int i = 0; i < n && p[i] != end; i++) if (p[i] == v) return true;
+    return false;
+}
+
+const AVCodec *find_encoder(AVCodecID id)
+{
+    static const struct { AVCodecID id; const char *names[3]; } prefer[] = {
+        { AV_CODEC_ID_H264, { "libx264", "libopenh264", nullptr } }, { AV_CODEC_ID_HEVC, { "libx265", nullptr, nullptr } },
+        { AV_CODEC_ID_AAC, { "aac", "libfdk_aac", nullptr } }, { AV_CODEC_ID_MP3, { "libmp3lame", nullptr, nullptr } },
+        { AV_CODEC_ID_OPUS, { "libopus", "opus", nullptr } }, { AV_CODEC_ID_VP9, { "libvpx-vp9", nullptr, nullptr } },
+    };
+    for (auto &p : prefer)
+        if (p.id == id)
+            for (const char *n : p.names)
+                if (n) if (const AVCodec *c = av.avcodec_find_encoder_by_name(n)) return c;
+    return av.avcodec_find_encoder(id);
+}
+AVCodecID pcm_codec(const GUID &sub, UINT bits)
+{
+    if (guid_eq(sub, MFAudioFormat_Float)) return bits == 64 ? AV_CODEC_ID_PCM_F64LE : AV_CODEC_ID_PCM_F32LE;
+    if (!guid_eq(sub, MFAudioFormat_PCM)) return AV_CODEC_ID_NONE;
+    return bits == 8 ? AV_CODEC_ID_PCM_U8 : bits == 24 ? AV_CODEC_ID_PCM_S24LE : bits == 32 ? AV_CODEC_ID_PCM_S32LE : AV_CODEC_ID_PCM_S16LE;
+}
+AVSampleFormat pcm_format(const GUID &sub, UINT bits)
+{
+    if (guid_eq(sub, MFAudioFormat_Float)) return bits == 64 ? AV_SAMPLE_FMT_DBL : bits == 32 || !bits ? AV_SAMPLE_FMT_FLT : AV_SAMPLE_FMT_NONE;
+    if (!guid_eq(sub, MFAudioFormat_PCM)) return AV_SAMPLE_FMT_NONE;
+    return bits == 8 ? AV_SAMPLE_FMT_U8 : bits == 16 || !bits ? AV_SAMPLE_FMT_S16 : bits == 32 ? AV_SAMPLE_FMT_S32 : AV_SAMPLE_FMT_NONE;
+}
+UINT get_u32(IMFAttributes_ *a, const GUID &k, UINT def) { UINT v; return a && a->GetUINT32(k, &v) >= 0 ? v : def; }
+
+/* the planes of an uncompressed frame whose first row is at scan0, `pitch` bytes apart (negative:
+ * bottom-up, single-plane formats only) */
+void fill_planes(AVPixelFormat pix, bool swap_uv, BYTE *scan0, LONG pitch, int h, uint8_t *data[4], int lines[4])
+{
+    memset(data, 0, 4 * sizeof *data); memset(lines, 0, 4 * sizeof *lines);
+    data[0] = scan0; lines[0] = (int)pitch;
+    if (pix == AV_PIX_FMT_NV12) { data[1] = scan0 + (size_t)pitch * h; lines[1] = (int)pitch; }
+    else if (pix == AV_PIX_FMT_YUV420P) {
+        data[1] = scan0 + (size_t)pitch * h; lines[1] = (int)pitch / 2;
+        data[2] = data[1] + (size_t)(pitch / 2) * ((h + 1) / 2); lines[2] = (int)pitch / 2;
+        if (swap_uv) { uint8_t *x = data[1]; data[1] = data[2]; data[2] = x; }
+    }
+}
+
+enum OpKind { OP_SAMPLE, OP_TICK, OP_MARKER, OP_ENDSEG, OP_FLUSH, OP_FINALIZE, OP_QUIT };
+struct Op { OpKind kind; DWORD stream; IMFSample_ *sample; LONGLONG time; void *ctx; };
+
+class Writer;
+/* a stream sink's events, for the writer while it lives */
+class SinkEvents final : public tt::Com<SinkEvents, IMFAsyncCallback_> {
+public:
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    Writer *w_;
+    IMFStreamSink_ *sink_;
+    DWORD index_;
+    SinkEvents(Writer *w, IMFStreamSink_ *s, DWORD i) : w_(w), sink_(s), index_(i) { s->AddRef(); }
+    ~SinkEvents() { sink_->Release(); }
+    void detach() { tt::ScopedLock l(lock_); w_ = nullptr; }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAsyncCallback }); }
+    HRESULT WINAPI GetParameters(DWORD *, DWORD *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Invoke(IMFAsyncResult_ *r) override;
+};
+/* waits for an IMFFinalizableMediaSink's BeginFinalize */
+class FinalizeWait final : public tt::Com<FinalizeWait, IMFAsyncCallback_> {
+public:
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cond_ = PTHREAD_COND_INITIALIZER;
+    IMFAsyncResult_ *result_ = nullptr;
+    ~FinalizeWait() { if (result_) result_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAsyncCallback }); }
+    HRESULT WINAPI GetParameters(DWORD *, DWORD *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Invoke(IMFAsyncResult_ *r) override
+    {
+        tt::ScopedLock l(lock_);
+        r->AddRef();
+        result_ = r;
+        pthread_cond_broadcast(&cond_);
+        return S_OK;
+    }
+};
+
+struct Stream {
+    IMFMediaType_ *target = nullptr, *input = nullptr;
+    IMFAttributes_ *params = nullptr;
+    bool video = false;
+    enum Mode { NONE, PASS, ENCODE, CONVERT } mode = NONE;
+    AVCodecContext *enc = nullptr;
+    AVStream *st = nullptr;
+    /* input layout */
+    AVPixelFormat in_pix = AV_PIX_FMT_NONE; bool in_swap = false; int in_w = 0, in_h = 0; LONG in_stride = 0;
+    AVSampleFormat in_sfmt = AV_SAMPLE_FMT_NONE; int in_rate = 0, in_ch = 0, in_block = 0;
+    AVRational fps = { 30, 1 };
+    SwsContext *sws = nullptr;
+    SwrContext *swr = nullptr;
+    AVAudioFifo *fifo = nullptr;
+    int64_t next_apts = AV_NOPTS_VALUE, last_vpts = AV_NOPTS_VALUE;
+    int64_t apts_floor = AV_NOPTS_VALUE;   /* after a Flush: where the audio written so far ends */
+    int64_t last_dts = AV_NOPTS_VALUE;     /* PASS into a file: the muxer needs increasing DTS */
+    bool resync = false;                   /* a tick or discontinuity: audio restarts at the next sample's time */
+    TtAvOut conv;                   /* CONVERT */
+    MF_SINK_WRITER_STATISTICS_ stats = {};
+    DWORD queued = 0;               /* samples waiting for the worker */
+    /* media sink */
+    IMFStreamSink_ *sink = nullptr;
+    SinkEvents *events = nullptr;
+    DWORD requests = 0;
+    std::deque<IMFSample_ *> out;
+    bool marker_seen = false;
+
+    void close_codec()
+    {
+        if (enc) av.avcodec_free_context(&enc);
+        if (sws) { av.sws_freeContext(sws); sws = nullptr; }
+        if (swr) av.swr_free(&swr);
+        if (fifo) { av.av_audio_fifo_free(fifo); fifo = nullptr; }
+        conv.reset();
+        next_apts = last_vpts = AV_NOPTS_VALUE;
+        mode = NONE;
+    }
+    ~Stream()
+    {
+        close_codec();
+        for (auto *s : out) s->Release();
+        if (target) target->Release();
+        if (input) input->Release();
+        if (params) params->Release();
+        if (sink) sink->Release();
+    }
+};
+
+class Writer;
+class EncoderConfig final : public IMFSinkWriterEncoderConfig_ {
+public:
+    Writer *w;
+    explicit EncoderConfig(Writer *o) : w(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI SetTargetMediaType(DWORD index, IMFMediaType_ *type, IMFAttributes_ *params) override;
+    HRESULT WINAPI PlaceEncodingParameters(DWORD index, IMFAttributes_ *params) override;
+};
+
+class Writer final : public tt::Com<Writer, IMFSinkWriterEx_> {
+public:
+    enum State { INITIAL, WRITING, FINALIZING, FINALIZED, FAILED };   /* FAILED: BeginWriting failed halfway */
+    pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    pthread_cond_t cond_ = PTHREAD_COND_INITIALIZER;   /* ops, throttling, sink requests, finalization */
+    EncoderConfig config_{ this };
+    State state_ = INITIAL;
+    std::vector<Stream *> streams_;
+    std::deque<Op> ops_;
+    HRESULT error_ = S_OK, final_hr_ = S_OK;
+    bool worker_ = false, exited_ = false, quit_ = false;
+    pthread_t worker_tid_{};
+    bool *dead_ = nullptr;   /* the worker's flag: the writer was destroyed in a callback on the worker */
+    IMFSinkWriterCallback_ *callback_ = nullptr;
+    IMFSinkWriterCallback2_ *callback2_ = nullptr;
+    bool throttle_ = true, low_latency_ = false, no_converters_ = false;
+    /* file */
+    AVFormatContext *fmt_ = nullptr;
+    AVIOContext *io_ = nullptr;
+    IMFByteStream_ *bs_ = nullptr;
+    bool own_bs_ = false;
+    /* media sink */
+    IMFMediaSink_ *sink_ = nullptr;
+    IMFPresentationClock_ *clock_ = nullptr;
+
+    ~Writer()
+    {
+        pthread_mutex_lock(&lock_);
+        if (on_worker() && !exited_) *dead_ = true;   /* the last Release in a callback: the worker stops when it returns */
+        else if (worker_ && !exited_) {   /* released without DoFinalize: stop the worker, leave the file as it is */
+            quit_ = true;
+            ops_.push_front(Op{ OP_QUIT, 0, nullptr, 0, nullptr });
+            pthread_cond_broadcast(&cond_);
+            while (!exited_) pthread_cond_wait(&cond_, &lock_);
+        }
+        pthread_mutex_unlock(&lock_);
+        for (auto &op : ops_) if (op.sample) op.sample->Release();
+        for (auto *s : streams_) { if (s->events) { s->events->detach(); s->events->Release(); } delete s; }
+        if (fmt_) av.avformat_free_context(fmt_);
+        if (io_) { av.av_free(io_->buffer); av.avio_context_free(&io_); }
+        if (bs_) { if (own_bs_) bs_->Close(); bs_->Release(); }
+        if (clock_) { clock_->Stop(); clock_->Release(); }
+        if (sink_) sink_->Release();
+        if (callback2_) callback2_->Release();
+        if (callback_) callback_->Release();
+    }
+
+    /* ---------------------------------------------------------------- creation */
+    void read_attributes(IMFAttributes_ *attrs)
+    {
+        if (!attrs) return;
+        attrs->GetUnknown(MF_SINK_WRITER_ASYNC_CALLBACK, IID_IMFSinkWriterCallback, (void **)&callback_);
+        if (callback_) callback_->QueryInterface(IID_IMFSinkWriterCallback2, (void **)&callback2_);
+        throttle_ = !get_u32(attrs, MF_SINK_WRITER_DISABLE_THROTTLING, 0);
+        low_latency_ = get_u32(attrs, MF_LOW_LATENCY, 0) != 0;
+        no_converters_ = get_u32(attrs, MF_READWRITE_DISABLE_CONVERTERS, 0) != 0;
+    }
+    static int io_write(void *opaque, const uint8_t *buf, int n)
+    {
+        ULONG done = 0;
+        if (((IMFByteStream_ *)opaque)->Write(buf, (ULONG)n, &done) < 0 || done != (ULONG)n) return AVERROR(EIO);
+        return n;
+    }
+    static int64_t io_seek(void *opaque, int64_t off, int whence)
+    {
+        IMFByteStream_ *b = (IMFByteStream_ *)opaque;
+        QWORD len = 0, pos = 0;
+        if (whence & AVSEEK_SIZE) return b->GetLength(&len) >= 0 ? (int64_t)len : -1;
+        whence &= ~AVSEEK_FORCE;
+        if (whence == SEEK_CUR) { b->GetCurrentPosition(&pos); off += (int64_t)pos; }
+        else if (whence == SEEK_END) { if (b->GetLength(&len) < 0) return -1; off += (int64_t)len; }
+        if (off < 0 || b->SetCurrentPosition((QWORD)off) < 0) return -1;
+        return off;
+    }
+    HRESULT open_file(const char *muxer, const GUID &container, IMFByteStream_ *bs, bool own)
+    {
+        bs_ = bs; own_bs_ = own;
+        if (av.avformat_alloc_output_context2(&fmt_, nullptr, muxer, nullptr) < 0 || !fmt_) { fmt_ = nullptr; return MF_E_TOPO_CODEC_NOT_FOUND; }
+        unsigned char *buf = (unsigned char *)av.av_malloc(65536);
+        io_ = av.avio_alloc_context(buf, 65536, 1, bs, nullptr, (decltype(AVIOContext::write_packet))io_write, io_seek);
+        fmt_->pb = io_;
+        fmt_->flags |= AVFMT_FLAG_CUSTOM_IO;
+        if (guid_eq(container, MFTranscodeContainerType_FMPEG4)) av.av_opt_set(fmt_->priv_data, "movflags", "frag_keyframe+empty_moov+default_base_moof", 0);
+        return S_OK;
+    }
+    HRESULT open_sink(IMFMediaSink_ *sink)
+    {
+        sink_ = sink; sink->AddRef();
+        DWORD caps = 0, n = 0;
+        sink->GetCharacteristics(&caps);
+        if (!(caps & MEDIASINK_FIXED_STREAMS)) return S_OK;
+        sink->GetStreamSinkCount(&n);   /* fixed streams are the writer's streams, in order */
+        for (DWORD i = 0; i < n; i++) {
+            IMFStreamSink_ *ss = nullptr;
+            if (sink->GetStreamSinkByIndex(i, &ss) < 0) continue;
+            Stream *s = new Stream;
+            s->sink = ss;
+            IMFMediaTypeHandler_ *h = nullptr;
+            if (ss->GetMediaTypeHandler(&h) >= 0) {   /* the current type, else the first it takes */
+                if (h->GetCurrentMediaType(&s->target) < 0) h->GetMediaTypeByIndex(0, &s->target);
+                h->Release();
+            }
+            GUID major;
+            s->video = s->target && s->target->GetGUID(MF_MT_MAJOR_TYPE, &major) >= 0 && guid_eq(major, MFMediaType_Video);
+            streams_.push_back(s);
+        }
+        return S_OK;
+    }
+
+    Stream *stream(DWORD i) { return i < streams_.size() ? streams_[i] : nullptr; }
+    /* on the worker thread (lock_ held): application callbacks run there */
+    bool on_worker() const { return worker_ && pthread_equal(pthread_self(), worker_tid_); }
+
+    /* ---------------------------------------------------------------- stream configuration */
+    /* sets up `s` to take `in` (stream locked, state INITIAL) */
+    HRESULT configure(Stream *s, IMFMediaType_ *in, IMFAttributes_ *params)
+    {
+        GUID tmajor, tsub, imajor, isub;
+        if (!s->target || s->target->GetGUID(MF_MT_MAJOR_TYPE, &tmajor) < 0 || s->target->GetGUID(MF_MT_SUBTYPE, &tsub) < 0) return MF_E_INVALIDMEDIATYPE;
+        if (in->GetGUID(MF_MT_MAJOR_TYPE, &imajor) < 0 || in->GetGUID(MF_MT_SUBTYPE, &isub) < 0) return MF_E_INVALIDMEDIATYPE;
+        if (!guid_eq(tmajor, imajor)) return MF_E_INVALIDMEDIATYPE;
+        bool video = guid_eq(tmajor, MFMediaType_Video);
+        if (!video && !guid_eq(tmajor, MFMediaType_Audio)) return MF_E_INVALIDMEDIATYPE;
+        s->close_codec();
+        s->video = video;
+        if (params) params->AddRef();
+        if (s->params) s->params->Release();
+        s->params = params;
+        HRESULT hr = S_OK;
+        ULONGLONG fs = 0, fr = 0;
+        if (s->target->GetUINT64(MF_MT_FRAME_RATE, &fr) >= 0 || in->GetUINT64(MF_MT_FRAME_RATE, &fr) >= 0)
+            if ((UINT)fr && (fr >> 32)) s->fps = AVRational{ (int)(fr >> 32), (int)(UINT)fr };
+        UINT tbits = get_u32(s->target, MF_MT_AUDIO_BITS_PER_SAMPLE, 0);
+        bool target_pcm = !video && pcm_format(tsub, tbits) != AV_SAMPLE_FMT_NONE;
+        bool target_raw = video ? tt_av_pixel_format(tsub, &s->in_swap) != AV_PIX_FMT_NONE : target_pcm;
+        bool same = video || (get_u32(in, MF_MT_AUDIO_BITS_PER_SAMPLE, 0) == tbits
+                              && get_u32(in, MF_MT_AUDIO_SAMPLES_PER_SECOND, 0) == get_u32(s->target, MF_MT_AUDIO_SAMPLES_PER_SECOND, 0)
+                              && get_u32(in, MF_MT_AUDIO_NUM_CHANNELS, 0) == get_u32(s->target, MF_MT_AUDIO_NUM_CHANNELS, 0));
+        if (guid_eq(tsub, isub) && same) {
+            s->mode = Stream::PASS;
+            if (fmt_ && video && target_raw) return MF_E_TOPO_CODEC_NOT_FOUND;   /* no raw video in the containers Windows writes */
+            return S_OK;
+        }
+        /* the input must be uncompressed */
+        if (video) {
+            s->in_pix = tt_av_pixel_format(isub, &s->in_swap);
+            if (s->in_pix == AV_PIX_FMT_NONE) return MF_E_INVALIDMEDIATYPE;
+            if (in->GetUINT64(MF_MT_FRAME_SIZE, &fs) < 0 || !(fs >> 32) || !(UINT)fs) return MF_E_INVALIDMEDIATYPE;
+            s->in_w = (int)(fs >> 32); s->in_h = (int)(UINT)fs;
+            s->in_stride = (LONG)get_u32(in, MF_MT_DEFAULT_STRIDE, 0);
+        } else {
+            UINT bits = get_u32(in, MF_MT_AUDIO_BITS_PER_SAMPLE, guid_eq(isub, MFAudioFormat_Float) ? 32 : 16);
+            s->in_sfmt = pcm_format(isub, bits);
+            s->in_rate = (int)get_u32(in, MF_MT_AUDIO_SAMPLES_PER_SECOND, 0);
+            s->in_ch = (int)get_u32(in, MF_MT_AUDIO_NUM_CHANNELS, 0);
+            if (s->in_sfmt == AV_SAMPLE_FMT_NONE || !s->in_rate || !s->in_ch || s->in_ch > 64) return MF_E_INVALIDMEDIATYPE;
+            s->in_block = (int)get_u32(in, MF_MT_AUDIO_BLOCK_ALIGNMENT, (UINT)(bits / 8 * s->in_ch));
+            if (s->in_block != (int)(bits / 8) * s->in_ch) return MF_E_INVALIDMEDIATYPE;
+        }
+        if (target_raw && !(fmt_ && target_pcm)) {
+            if (fmt_) return MF_E_TOPO_CODEC_NOT_FOUND;
+            if (no_converters_) return MF_E_TOPO_CODEC_NOT_FOUND;
+            /* a media sink taking another uncompressed format: only convert */
+            IMFMediaType_ *full = nullptr;
+            if ((hr = tt_av_output_type(s->target, in, &s->conv, &full)) < 0) return hr;
+            full->Release();
+            s->mode = Stream::CONVERT;
+            return S_OK;
+        }
+        if ((hr = open_encoder(s, tsub, tbits, in)) < 0) { s->close_codec(); return hr; }
+        s->mode = Stream::ENCODE;
+        return S_OK;
+    }
+
+    HRESULT open_encoder(Stream *s, const GUID &tsub, UINT tbits, IMFMediaType_ *in)
+    {
+        AVCodecID id = s->video ? tt_av_codec_of(MFMediaType_Video, tsub)
+                                : pcm_codec(tsub, tbits) != AV_CODEC_ID_NONE ? pcm_codec(tsub, tbits) : tt_av_codec_of(MFMediaType_Audio, tsub);
+        if (id == AV_CODEC_ID_NONE) return MF_E_TOPO_CODEC_NOT_FOUND;
+        const AVCodec *codec = find_encoder(id);
+        if (!codec) return MF_E_TOPO_CODEC_NOT_FOUND;
+        AVCodecContext *c = s->enc = av.avcodec_alloc_context3(codec);
+        if (!c) return E_OUTOFMEMORY;
+        IMFAttributes_ *p = s->params;
+        UINT bitrate = get_u32(s->target, MF_MT_AVG_BITRATE, 0);
+        bitrate = get_u32(p, CODECAPI_AVEncCommonMeanBitRate, bitrate);
+        if (fmt_ && (fmt_->oformat->flags & AVFMT_GLOBALHEADER)) c->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+        if (s->video) {
+            ULONGLONG fs = 0;
+            if (s->target->GetUINT64(MF_MT_FRAME_SIZE, &fs) < 0 || !(fs >> 32) || !(UINT)fs) fs = (ULONGLONG)s->in_w << 32 | (UINT)s->in_h;
+            c->width = (int)(fs >> 32); c->height = (int)(UINT)fs;
+            c->framerate = s->fps;
+            c->time_base = id == AV_CODEC_ID_MPEG4 ? AVRational{ 1, 30000 } : AVRational{ 1, 90000 };   /* MPEG-4 part 2: < 2^16 */
+            ULONGLONG par = 0;
+            if (s->target->GetUINT64(MF_MT_PIXEL_ASPECT_RATIO, &par) >= 0 && (UINT)par && (par >> 32)) c->sample_aspect_ratio = AVRational{ (int)(par >> 32), (int)(UINT)par };
+            /* the input's own format when the encoder takes it, else 4:2:0 */
+            AVPixelFormat first = AV_PIX_FMT_YUV420P;
+            c->pix_fmt = config_has<AVPixelFormat>(c, AV_CODEC_CONFIG_PIX_FORMAT, s->in_pix, AV_PIX_FMT_NONE, &first) && !s->in_swap ? s->in_pix
+                       : config_has<AVPixelFormat>(c, AV_CODEC_CONFIG_PIX_FORMAT, AV_PIX_FMT_YUV420P, AV_PIX_FMT_NONE, &first) ? AV_PIX_FMT_YUV420P : first;
+            if (no_converters_ && (c->pix_fmt != s->in_pix || s->in_w != c->width || s->in_h != c->height)) {
+                /* Windows' encoders take YUV only: RGB needs the converter the application disabled */
+                bool yuv = s->in_pix == AV_PIX_FMT_NV12 || s->in_pix == AV_PIX_FMT_YUV420P || s->in_pix == AV_PIX_FMT_YUYV422;
+                if (!yuv || s->in_w != c->width || s->in_h != c->height) return MF_E_TOPO_CODEC_NOT_FOUND;
+            }
+            UINT gop = get_u32(p, CODECAPI_AVEncMPVGOPSize, 0);
+            if (gop) c->gop_size = (int)gop;
+            else if (s->fps.den) c->gop_size = (s->fps.num + s->fps.den - 1) / s->fps.den * 2;   /* a key frame every 2 s: seekable captures */
+            c->max_b_frames = (int)get_u32(p, CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+            UINT rc = get_u32(p, CODECAPI_AVEncCommonRateControlMode, 1);
+            if (rc == 3 /* eAVEncCommonRateControlMode_Quality */) {
+                UINT q = get_u32(p, CODECAPI_AVEncCommonQuality, 70);
+                if (q > 100) q = 100;
+                av.av_opt_set(c->priv_data, "crf", q >= 100 ? "0" : std::to_string(51 - (int)q * 51 / 100).c_str(), 0);
+            } else if (bitrate) {
+                c->bit_rate = bitrate;
+                if (rc == 0 /* CBR */) { c->rc_max_rate = bitrate; c->rc_buffer_size = (int)bitrate; }
+            }
+            if (id == AV_CODEC_ID_H264) {
+                UINT profile = get_u32(s->target, MF_MT_MPEG2_PROFILE, 0);
+                const char *name = profile == 66 || profile == 256 ? "baseline" : profile == 77 ? "main" : profile == 100 ? "high" : nullptr;
+                if (name) av.av_opt_set(c->priv_data, "profile", name, 0);
+                av.av_opt_set(c->priv_data, "preset", "veryfast", 0);   /* real time, like the hardware encoders Windows uses */
+            }
+            if (low_latency_ || get_u32(p, CODECAPI_AVLowLatencyMode, 0)) {
+                av.av_opt_set(c->priv_data, "tune", "zerolatency", 0);
+                c->max_b_frames = 0;
+            }
+        } else {
+            UINT rate = get_u32(s->target, MF_MT_AUDIO_SAMPLES_PER_SECOND, (UINT)s->in_rate);
+            UINT ch = get_u32(s->target, MF_MT_AUDIO_NUM_CHANNELS, (UINT)s->in_ch);
+            if (!rate || !ch || ch > 64) return MF_E_INVALIDMEDIATYPE;
+            c->sample_rate = (int)rate;
+            av.av_channel_layout_default(&c->ch_layout, (int)ch);
+            c->time_base = AVRational{ 1, (int)rate };
+            UINT bytes = get_u32(s->target, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 0);
+            if (bytes && !bitrate) bitrate = bytes * 8;
+            if (bitrate && pcm_format(tsub, tbits) == AV_SAMPLE_FMT_NONE) c->bit_rate = bitrate;   /* AAC types carry 16 bits too */
+            AVSampleFormat want = pcm_format(tsub, tbits), first = AV_SAMPLE_FMT_NONE;
+            if (want == AV_SAMPLE_FMT_NONE) want = id == AV_CODEC_ID_AAC || id == AV_CODEC_ID_OPUS ? AV_SAMPLE_FMT_FLTP : AV_SAMPLE_FMT_S16;
+            if (!config_has<AVSampleFormat>(c, AV_CODEC_CONFIG_SAMPLE_FORMAT, want, AV_SAMPLE_FMT_NONE, &first) && first != AV_SAMPLE_FMT_NONE) want = first;
+            c->sample_fmt = want;
+        }
+        if (av.avcodec_open2(c, codec, nullptr) < 0) return MF_E_INVALIDMEDIATYPE;
+        if (!s->video) {
+            AVChannelLayout in_layout;
+            av.av_channel_layout_default(&in_layout, s->in_ch);
+            int r = av.swr_alloc_set_opts2(&s->swr, &c->ch_layout, c->sample_fmt, c->sample_rate, &in_layout, s->in_sfmt, s->in_rate, 0, nullptr);
+            av.av_channel_layout_uninit(&in_layout);
+            if (r < 0 || av.swr_init(s->swr) < 0) return MF_E_INVALIDMEDIATYPE;
+            s->fifo = av.av_audio_fifo_alloc(c->sample_fmt, c->ch_layout.nb_channels, 4096);
+            if (!s->fifo) return E_OUTOFMEMORY;
+        }
+        return S_OK;
+    }
+
+    /* the muxer's stream for a passthrough stream: the codec from the target type */
+    HRESULT pass_stream(Stream *s, AVStream *st)
+    {
+        GUID major, sub;
+        s->target->GetGUID(MF_MT_MAJOR_TYPE, &major);
+        s->target->GetGUID(MF_MT_SUBTYPE, &sub);
+        AVCodecParameters *cp = st->codecpar;
+        UINT bits = get_u32(s->target, MF_MT_AUDIO_BITS_PER_SAMPLE, 0);
+        cp->codec_type = s->video ? AVMEDIA_TYPE_VIDEO : AVMEDIA_TYPE_AUDIO;
+        cp->codec_id = s->video ? tt_av_codec_of(major, sub) : pcm_codec(sub, bits) != AV_CODEC_ID_NONE ? pcm_codec(sub, bits) : tt_av_codec_of(major, sub);
+        if (cp->codec_id == AV_CODEC_ID_NONE) return MF_E_INVALIDMEDIATYPE;
+        UINT32 size = 0;
+        const GUID &key = s->video && (cp->codec_id == AV_CODEC_ID_H264 || cp->codec_id == AV_CODEC_ID_HEVC) ? MF_MT_MPEG_SEQUENCE_HEADER : MF_MT_USER_DATA;
+        if (s->target->GetBlobSize(key, &size) >= 0 && size) {
+            std::vector<BYTE> blob(size);
+            s->target->GetBlob(key, blob.data(), size, &size);
+            UINT skip = cp->codec_id == AV_CODEC_ID_AAC && size > 12 ? 12 : 0;   /* HEAACWAVEINFO's fields, then AudioSpecificConfig */
+            cp->extradata = (uint8_t *)av.av_mallocz(size - skip + AV_INPUT_BUFFER_PADDING_SIZE);
+            memcpy(cp->extradata, blob.data() + skip, size - skip);
+            cp->extradata_size = (int)(size - skip);
+        }
+        if (s->video) {
+            ULONGLONG fs = 0;
+            s->target->GetUINT64(MF_MT_FRAME_SIZE, &fs);
+            cp->width = (int)(fs >> 32); cp->height = (int)(UINT)fs;
+            st->avg_frame_rate = s->fps;
+        } else {
+            cp->sample_rate = (int)get_u32(s->target, MF_MT_AUDIO_SAMPLES_PER_SECOND, 0);
+            av.av_channel_layout_default(&cp->ch_layout, (int)get_u32(s->target, MF_MT_AUDIO_NUM_CHANNELS, 0));
+            cp->block_align = (int)get_u32(s->target, MF_MT_AUDIO_BLOCK_ALIGNMENT, 0);
+            if (bits) cp->bits_per_coded_sample = (int)bits;
+        }
+        cp->bit_rate = get_u32(s->target, MF_MT_AVG_BITRATE, get_u32(s->target, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 0) * 8);
+        st->time_base = s->video ? AVRational{ 1, 90000 } : AVRational{ 1, cp->sample_rate ? cp->sample_rate : 1 };
+        return S_OK;
+    }
+
+    /* ---------------------------------------------------------------- the worker */
+    static void worker_thunk(void *p) { ((Writer *)p)->worker(); }
+    void worker()
+    {
+        bool dead = false;
+        pthread_mutex_lock(&lock_);
+        worker_tid_ = pthread_self();
+        dead_ = &dead;
+        pthread_mutex_unlock(&lock_);
+        for (;;) {
+            pthread_mutex_lock(&lock_);
+            while (ops_.empty()) pthread_cond_wait(&cond_, &lock_);
+            Op op = ops_.front();
+            ops_.pop_front();
+            if (op.kind == OP_QUIT) { exited_ = true; pthread_cond_broadcast(&cond_); pthread_mutex_unlock(&lock_); return; }
+            Stream *s = op.kind == OP_FINALIZE || op.kind == OP_FLUSH ? nullptr : stream(op.stream);
+            if (op.kind == OP_SAMPLE && s) {
+                s->queued--;
+                DWORD n = 0;
+                op.sample->GetTotalLength(&n);
+                s->stats.dwByteCountQueued -= n < s->stats.dwByteCountQueued ? n : s->stats.dwByteCountQueued;
+                pthread_cond_broadcast(&cond_);
+            }
+            HRESULT err = error_;
+            pthread_mutex_unlock(&lock_);
+            HRESULT hr = S_OK;
+            switch (op.kind) {
+            case OP_SAMPLE:
+                if (err >= 0 && s) hr = process_sample(s, op.sample);
+                op.sample->Release();
+                break;
+            case OP_TICK:
+                if (s && s->mode == Stream::ENCODE && !s->video) s->resync = true;   /* a gap: the next sample's time counts */
+                if (s && s->sink && (hr = deliver(s, true)) >= 0) {
+                    PROPVARIANT v = {}; v.vt = VT_I8; v.hVal = op.time;
+                    s->sink->PlaceMarker(MFSTREAMSINK_MARKER_TICK, &v, nullptr);
+                }
+                break;
+            case OP_MARKER:
+                if (s && s->sink) hr = deliver(s, true);
+                if (callback_) { callback_->OnMarker(op.stream, op.ctx); if (dead) return; }
+                break;
+            case OP_FLUSH:
+                for (DWORD i = 0; i < streams_.size(); i++)
+                    if (op.stream == ALL_STREAMS || op.stream == i) flush_stream(streams_[i]);
+                break;
+            case OP_ENDSEG:
+                if (s && s->sink) {
+                    if ((hr = deliver(s, true)) >= 0) s->sink->PlaceMarker(MFSTREAMSINK_MARKER_ENDOFSEGMENT, nullptr, nullptr);
+                }
+                break;
+            case OP_FINALIZE: {
+                hr = err < 0 ? err : finish();
+                pthread_mutex_lock(&lock_);
+                final_hr_ = hr;
+                state_ = FINALIZED;
+                for (auto &o : ops_) if (o.sample) { o.sample->Release(); o.sample = nullptr; }
+                ops_.clear();
+                exited_ = true;   /* DoFinalize's reference keeps the writer until the callback returned */
+                pthread_cond_broadcast(&cond_);
+                pthread_mutex_unlock(&lock_);
+                if (callback_) callback_->OnFinalize(hr);
+                Release();
+                return;
+            }
+            default: break;
+            }
+            if (hr < 0 && op.kind != OP_FINALIZE) {
+                pthread_mutex_lock(&lock_);
+                bool first = error_ >= 0;
+                if (first) error_ = hr;
+                pthread_mutex_unlock(&lock_);
+                if (first && callback2_) { callback2_->OnStreamError(op.stream, hr); if (dead) return; }
+            }
+        }
+    }
+
+    /* the samples of one buffer, locked as a 2D image where it is one */
+    HRESULT process_sample(Stream *s, IMFSample_ *smp)
+    {
+        LONGLONG t = 0, d = 0;
+        smp->GetSampleTime(&t);
+        if (smp->GetSampleDuration(&d) < 0) d = 0;
+        if (s->mode == Stream::PASS || s->mode == Stream::NONE) return pass(s, smp, t, d);
+        UINT disc = 0;
+        if (!s->video && smp->GetUINT32(MFSampleExtension_Discontinuity, &disc) >= 0 && disc) s->resync = true;
+        IMFMediaBuffer_ *b = nullptr;
+        DWORD n = 0;
+        smp->GetBufferCount(&n);
+        HRESULT hr = n == 1 ? smp->GetBufferByIndex(0, &b) : smp->ConvertToContiguousBuffer(&b);
+        if (hr < 0) return hr;
+        if (s->video) hr = video_sample(s, b, t, d);
+        else hr = audio_sample(s, b, t, d);
+        b->Release();
+        if (hr >= 0) { tt::ScopedLock l(lock_); s->stats.llLastTimestampEncoded = t; s->stats.qwNumSamplesEncoded++; }
+        return hr;
+    }
+    HRESULT pass(Stream *s, IMFSample_ *smp, LONGLONG t, LONGLONG d)
+    {
+        if (s->sink) {
+            smp->AddRef();
+            { tt::ScopedLock l(lock_); s->out.push_back(smp); }
+            return deliver(s, false);
+        }
+        IMFMediaBuffer_ *b = nullptr;
+        HRESULT hr = smp->ConvertToContiguousBuffer(&b);
+        if (hr < 0) return hr;
+        BYTE *p; DWORD len = 0;
+        if ((hr = b->Lock(&p, nullptr, &len)) < 0) { b->Release(); return hr; }
+        AVPacket *pkt = av.av_packet_alloc();
+        if (pkt && av.av_new_packet(pkt, (int)len) >= 0) {
+            memcpy(pkt->data, p, len);
+            UINT clean = 0;
+            if (!s->video || (smp->GetUINT32(MFSampleExtension_CleanPoint, &clean) >= 0 && clean)) pkt->flags |= AV_PKT_FLAG_KEY;
+            /* B-frames: the encoder's decode time (hardware MFTs set it), increasing; never after the PTS */
+            UINT64 dt = 0;
+            pkt->pts = av.av_rescale_q(t, TB_100NS, s->st->time_base);
+            pkt->dts = smp->GetUINT64(MFSampleExtension_DecodeTimestamp, &dt) >= 0 ? av.av_rescale_q((LONGLONG)dt, TB_100NS, s->st->time_base) : pkt->pts;
+            if (s->last_dts != AV_NOPTS_VALUE && pkt->dts <= s->last_dts) pkt->dts = s->last_dts + 1;
+            if (pkt->pts < pkt->dts) pkt->pts = pkt->dts;
+            s->last_dts = pkt->dts;
+            pkt->duration = av.av_rescale_q(d, TB_100NS, s->st->time_base);
+            pkt->stream_index = s->st->index;
+            if (av.av_interleaved_write_frame(fmt_, pkt) < 0) hr = E_FAIL;
+        } else hr = E_OUTOFMEMORY;
+        if (pkt) av.av_packet_free(&pkt);
+        b->Unlock();
+        b->Release();
+        if (hr >= 0) processed(s, t, len);
+        return hr;
+    }
+    void processed(Stream *s, LONGLONG t, DWORD bytes)
+    {
+        tt::ScopedLock l(lock_);
+        s->stats.llLastTimestampProcessed = t;
+        s->stats.qwNumSamplesProcessed++;
+        s->stats.qwByteCountProcessed += bytes;
+    }
+    HRESULT video_sample(Stream *s, IMFMediaBuffer_ *b, LONGLONG t, LONGLONG d)
+    {
+        IMF2DBuffer_ *b2 = nullptr;
+        BYTE *scan0 = nullptr; LONG pitch = 0;
+        bool locked2d = b->QueryInterface(IID_IMF2DBuffer, (void **)&b2) >= 0 && b2->Lock2D(&scan0, &pitch) >= 0;
+        HRESULT hr;
+        if (locked2d) {   /* a buffer of another frame size (an allocator for another type) */
+            int lines[4];
+            DWORD clen = 0;
+            av.av_image_fill_linesizes(lines, s->in_pix, s->in_w);
+            uint64_t want = (uint64_t)lines[0] * s->in_h;
+            if (s->in_pix == AV_PIX_FMT_NV12 || s->in_pix == AV_PIX_FMT_YUV420P) want = want * 3 / 2;
+            if (b2->GetContiguousLength(&clen) < 0 || clen < want || (pitch < 0 ? -pitch : pitch) < lines[0]) {
+                b2->Unlock2D(); b2->Release();
+                return E_INVALIDARG;
+            }
+        }
+        if (!locked2d) {
+            BYTE *p; DWORD len = 0;
+            if ((hr = b->Lock(&p, nullptr, &len)) < 0) { if (b2) b2->Release(); return hr; }
+            int lines[4];
+            av.av_image_fill_linesizes(lines, s->in_pix, s->in_w);
+            LONG stride = s->in_stride ? (s->in_stride < 0 ? -s->in_stride : s->in_stride) : lines[0];
+            int need = av.av_image_get_buffer_size(s->in_pix, s->in_w, s->in_h, 1);
+            /* what fill_planes reads at this stride: the chroma planes of 4:2:0 too */
+            uint64_t rows = (uint64_t)s->in_h + (s->in_pix == AV_PIX_FMT_NV12 || s->in_pix == AV_PIX_FMT_YUV420P ? (s->in_h + 1) / 2 : 0);
+            if (stride < lines[0] || (DWORD)need > len || (uint64_t)stride * rows > len) { b->Unlock(); if (b2) b2->Release(); return E_INVALIDARG; }
+            scan0 = p; pitch = stride;
+            if (s->in_stride < 0 && s->in_pix != AV_PIX_FMT_NV12 && s->in_pix != AV_PIX_FMT_YUV420P) { scan0 = p + (size_t)stride * (s->in_h - 1); pitch = -stride; }
+        }
+        uint8_t *data[4]; int lines[4];
+        fill_planes(s->in_pix, s->in_swap, scan0, pitch, s->in_h, data, lines);
+        AVFrame *f = av.av_frame_alloc();
+        if (!f) { if (locked2d) b2->Unlock2D(); else b->Unlock(); if (b2) b2->Release(); return E_OUTOFMEMORY; }
+        if (s->mode == Stream::CONVERT) {
+            for (int i = 0; i < 4; i++) { f->data[i] = data[i]; f->linesize[i] = lines[i]; }
+            f->width = s->in_w; f->height = s->in_h; f->format = s->in_pix; f->pts = t; f->duration = d;
+            IMFSample_ *out = nullptr;
+            hr = tt_av_convert(s->conv, f, TB_100NS, s->fps, &out);
+            if (hr >= 0) {
+                if (d > 0) out->SetSampleDuration(d);
+                { tt::ScopedLock l(lock_); s->out.push_back(out); }
+            }
+        } else {
+            AVCodecContext *c = s->enc;
+            bool direct = s->in_pix == c->pix_fmt && s->in_w == c->width && s->in_h == c->height && pitch > 0;
+            if (direct) {   /* the encoder copies non-refcounted frames itself */
+                for (int i = 0; i < 4; i++) { f->data[i] = data[i]; f->linesize[i] = lines[i]; }
+                hr = S_OK;
+            } else {
+                f->format = c->pix_fmt; f->width = c->width; f->height = c->height;
+                hr = av.av_frame_get_buffer(f, 0) < 0 ? E_OUTOFMEMORY : S_OK;
+                if (hr >= 0 && !s->sws)
+                    s->sws = av.sws_getContext(s->in_w, s->in_h, s->in_pix, c->width, c->height, c->pix_fmt, SWS_BILINEAR, nullptr, nullptr, nullptr);
+                if (hr >= 0 && !s->sws) hr = E_FAIL;
+                if (hr >= 0) av.sws_scale(s->sws, data, lines, 0, s->in_h, f->data, f->linesize);
+            }
+            f->format = c->pix_fmt; f->width = c->width; f->height = c->height;
+            int64_t pts = av.av_rescale_q(t, TB_100NS, c->time_base);
+            if (s->last_vpts != AV_NOPTS_VALUE && pts <= s->last_vpts) pts = s->last_vpts + 1;   /* strictly increasing */
+            s->last_vpts = pts;
+            f->pts = pts;
+            if (d > 0) f->duration = av.av_rescale_q(d, TB_100NS, c->time_base);
+            if (hr >= 0 && av.avcodec_send_frame(c, f) < 0) hr = E_FAIL;
+        }
+        av.av_frame_free(&f);
+        if (locked2d) b2->Unlock2D(); else b->Unlock();
+        if (b2) b2->Release();
+        if (hr < 0) return hr;
+        return s->mode == Stream::CONVERT ? deliver(s, false) : drain(s, false);
+    }
+    HRESULT audio_sample(Stream *s, IMFMediaBuffer_ *b, LONGLONG t, LONGLONG d)
+    {
+        BYTE *p; DWORD len = 0;
+        HRESULT hr = b->Lock(&p, nullptr, &len);
+        if (hr < 0) return hr;
+        int n = (int)(len / (DWORD)s->in_block);
+        if (s->mode == Stream::CONVERT) {
+            AVFrame *f = av.av_frame_alloc();
+            if (!f) { b->Unlock(); return E_OUTOFMEMORY; }
+            f->data[0] = p; f->extended_data = f->data; f->linesize[0] = (int)len;
+            f->nb_samples = n; f->format = s->in_sfmt; f->sample_rate = s->in_rate; f->pts = t;
+            av.av_channel_layout_default(&f->ch_layout, s->in_ch);
+            IMFSample_ *out = nullptr;
+            hr = n ? tt_av_convert(s->conv, f, TB_100NS, AVRational{ 0, 1 }, &out) : S_OK;
+            av.av_channel_layout_uninit(&f->ch_layout);
+            f->extended_data = nullptr;
+            av.av_frame_free(&f);
+            b->Unlock();
+            if (hr < 0) return hr;
+            if (out) { tt::ScopedLock l(lock_); s->out.push_back(out); }
+            return deliver(s, false);
+        }
+        AVCodecContext *c = s->enc;
+        int64_t tin = av.av_rescale_q(t, TB_100NS, c->time_base);
+        (void)d;
+        if (s->next_apts == AV_NOPTS_VALUE) s->next_apts = s->apts_floor != AV_NOPTS_VALUE && s->apts_floor > tin ? s->apts_floor : tin;
+        else {
+            /* where this sample starts by the samples counted so far; a gap (loopback capture is silent
+             * while nothing plays, ticks) or an overlap of more than a frame resyncs to its own time */
+            int fs = c->frame_size > 0 ? c->frame_size : 1024;
+            int64_t diff = tin - (s->next_apts + av.av_audio_fifo_size(s->fifo) + av.swr_get_delay(s->swr, c->sample_rate));
+            if (diff > fs || (s->resync && diff > 0)) hr = fill_gap(s, tin);
+            else if (diff < -fs) {   /* already covered: drop what overlaps */
+                int64_t drop = -diff * s->in_rate / c->sample_rate;
+                if (drop >= n) n = 0;
+                else { p += drop * s->in_block; n -= (int)drop; }
+            }
+        }
+        s->resync = false;
+        if (hr >= 0 && n) hr = resample(s, (const uint8_t **)&p, n);
+        b->Unlock();
+        if (hr < 0) return hr;
+        return pump_audio(s, false);
+    }
+    /* ends the audio before a gap: the resampler's rest and silence to a whole encoder frame (only
+     * the last frame may be short), then the next one starts at `tin` */
+    HRESULT fill_gap(Stream *s, int64_t tin)
+    {
+        AVCodecContext *c = s->enc;
+        int fs = c->frame_size > 0 ? c->frame_size : 1024;
+        HRESULT hr = resample(s, nullptr, 0);
+        int left = av.av_audio_fifo_size(s->fifo) % fs;
+        if (hr >= 0 && left) {
+            AVFrame *f = av.av_frame_alloc();
+            if (!f) return E_OUTOFMEMORY;
+            f->format = c->sample_fmt; f->nb_samples = fs - left;
+            av.av_channel_layout_copy(&f->ch_layout, &c->ch_layout);
+            if (av.av_frame_get_buffer(f, 0) < 0) hr = E_OUTOFMEMORY;
+            else {
+                av.av_samples_set_silence(f->extended_data, 0, fs - left, c->ch_layout.nb_channels, c->sample_fmt);
+                if (av.av_audio_fifo_write(s->fifo, (void **)f->extended_data, fs - left) < fs - left) hr = E_OUTOFMEMORY;
+            }
+            av.av_frame_free(&f);
+        }
+        if (hr >= 0) hr = pump_audio(s, false);
+        if (s->next_apts < tin) s->next_apts = tin;
+        return hr;
+    }
+    /* Flush on the worker: the samples not yet given to the sink, and a new encoder (its buffered
+     * frames, the resampler and the FIFO are dropped); the timestamps written stay the floor */
+    void flush_stream(Stream *s)
+    {
+        std::deque<IMFSample_ *> out;
+        { tt::ScopedLock l(lock_); out.swap(s->out); }
+        for (auto *x : out) x->Release();
+        if (s->sink) s->sink->Flush();
+        tt::ScopedLock l(lock_);   /* against PlaceEncodingParameters */
+        if (s->mode != Stream::ENCODE || !s->input) return;
+        int64_t vpts = s->last_vpts, end = s->next_apts != AV_NOPTS_VALUE ? s->next_apts : s->apts_floor;
+        HRESULT hr = configure(s, s->input, s->params);
+        s->last_vpts = vpts;
+        s->apts_floor = end;
+        s->resync = false;
+        if (hr < 0 && error_ >= 0) error_ = hr;
+    }
+    /* converts n input samples (none: the resampler's rest) into the FIFO */
+    HRESULT resample(Stream *s, const uint8_t **in, int n)
+    {
+        AVCodecContext *c = s->enc;
+        int max = av.swr_get_out_samples(s->swr, n) + 32;
+        AVFrame *tmp = av.av_frame_alloc();
+        if (!tmp) return E_OUTOFMEMORY;
+        tmp->format = c->sample_fmt; tmp->nb_samples = max;
+        av.av_channel_layout_copy(&tmp->ch_layout, &c->ch_layout);
+        HRESULT hr = S_OK;
+        if (av.av_frame_get_buffer(tmp, 0) < 0) hr = E_OUTOFMEMORY;
+        else {
+            int got = av.swr_convert(s->swr, tmp->extended_data, max, n ? in : nullptr, n);
+            if (got < 0) hr = E_FAIL;
+            else if (got && av.av_audio_fifo_write(s->fifo, (void **)tmp->extended_data, got) < got) hr = E_OUTOFMEMORY;
+        }
+        av.av_frame_free(&tmp);
+        return hr;
+    }
+    /* whole encoder frames from the FIFO (at the end also the last, shorter one) */
+    HRESULT pump_audio(Stream *s, bool end)
+    {
+        AVCodecContext *c = s->enc;
+        int fs = c->frame_size > 0 ? c->frame_size : 1024;
+        while (av.av_audio_fifo_size(s->fifo) >= fs || (end && av.av_audio_fifo_size(s->fifo) > 0)) {
+            int n = av.av_audio_fifo_size(s->fifo);
+            if (n > fs) n = fs;
+            AVFrame *f = av.av_frame_alloc();
+            if (!f) return E_OUTOFMEMORY;
+            f->format = c->sample_fmt; f->nb_samples = n; f->sample_rate = c->sample_rate;
+            av.av_channel_layout_copy(&f->ch_layout, &c->ch_layout);
+            HRESULT hr = S_OK;
+            if (av.av_frame_get_buffer(f, 0) < 0) hr = E_OUTOFMEMORY;
+            else {
+                av.av_audio_fifo_read(s->fifo, (void **)f->extended_data, n);
+                f->pts = s->next_apts;
+                s->next_apts += n;
+                if (av.avcodec_send_frame(c, f) < 0) hr = E_FAIL;
+            }
+            av.av_frame_free(&f);
+            if (hr < 0) return hr;
+            if ((hr = drain(s, false)) < 0) return hr;
+        }
+        return S_OK;
+    }
+    /* the encoder's packets into the muxer or the stream sink's queue */
+    HRESULT drain(Stream *s, bool end)
+    {
+        AVCodecContext *c = s->enc;
+        if (end && av.avcodec_send_frame(c, nullptr) < 0) return E_FAIL;
+        AVPacket *pkt = av.av_packet_alloc();
+        if (!pkt) return E_OUTOFMEMORY;
+        HRESULT hr = S_OK;
+        for (;;) {
+            int r = av.avcodec_receive_packet(c, pkt);
+            if (r == AVERROR(EAGAIN) || r == AVERROR_EOF) break;
+            if (r < 0) { hr = E_FAIL; break; }
+            LONGLONG t = av.av_rescale_q(pkt->pts, c->time_base, TB_100NS);
+            DWORD bytes = (DWORD)pkt->size;
+            if (s->sink) {
+                IMFSample_ *out = nullptr;
+                hr = tt_av_sample(pkt->data, (size_t)pkt->size, t, av.av_rescale_q(pkt->duration, c->time_base, TB_100NS), &out);
+                if (hr < 0 || !out) { hr = hr < 0 ? hr : E_OUTOFMEMORY; break; }
+                if (pkt->flags & AV_PKT_FLAG_KEY) out->SetUINT32(MFSampleExtension_CleanPoint, 1);
+                if (pkt->dts != AV_NOPTS_VALUE && pkt->dts != pkt->pts)
+                    out->SetUINT64(MFSampleExtension_DecodeTimestamp, (UINT64)av.av_rescale_q(pkt->dts, c->time_base, TB_100NS));
+                av.av_packet_unref(pkt);
+                tt::ScopedLock l(lock_);
+                s->out.push_back(out);
+            } else {
+                av.av_packet_rescale_ts(pkt, c->time_base, s->st->time_base);
+                pkt->stream_index = s->st->index;
+                if (av.av_interleaved_write_frame(fmt_, pkt) < 0) { hr = E_FAIL; break; }
+                processed(s, t, bytes);
+            }
+        }
+        av.av_packet_free(&pkt);
+        if (hr >= 0 && s->sink) hr = deliver(s, end);
+        return hr;
+    }
+    /* hands queued samples to the stream sink as it requests them; `all`: waits until none is left */
+    HRESULT deliver(Stream *s, bool all)
+    {
+        struct timespec until = {};
+        pthread_mutex_lock(&lock_);
+        for (;;) {
+            while (s->requests && !s->out.empty()) {
+                IMFSample_ *smp = s->out.front();
+                s->out.pop_front();
+                s->requests--;
+                pthread_mutex_unlock(&lock_);
+                LONGLONG t = 0;
+                DWORD n = 0;
+                smp->GetSampleTime(&t);
+                smp->GetTotalLength(&n);
+                HRESULT hr = s->sink->ProcessSample(smp);
+                smp->Release();
+                if (hr < 0) return hr;
+                processed(s, t, n);
+                pthread_mutex_lock(&lock_);
+            }
+            /* without requests: wait unless enough is queued to throttle the application anyway */
+            if (s->out.empty() || (!all && s->out.size() < THROTTLE)) break;
+            if (!s->sink || quit_) break;
+            if (!all) { pthread_cond_wait(&cond_, &lock_); continue; }
+            if (!until.tv_sec) { clock_gettime(CLOCK_REALTIME, &until); until.tv_sec += 10; }   /* a sink that stopped requesting */
+            if (pthread_cond_timedwait(&cond_, &lock_, &until)) break;
+        }
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+    void on_sink_event(DWORD index, MediaEventType type)
+    {
+        tt::ScopedLock l(lock_);
+        Stream *s = stream(index);
+        if (!s) return;
+        if (type == MEStreamSinkRequestSample) { s->requests++; s->stats.dwNumOutstandingSinkSampleRequests = s->requests; }
+        else if (type == MEStreamSinkMarker) s->marker_seen = true;
+        pthread_cond_broadcast(&cond_);
+    }
+    /* DoFinalize on the worker: drain every stream, then the trailer or the sink's end */
+    HRESULT finish()
+    {
+        HRESULT hr = S_OK;
+        for (auto *s : streams_) {
+            HRESULT r = S_OK;
+            if (s->mode == Stream::ENCODE) {
+                if (!s->video) {
+                    if ((r = resample(s, nullptr, 0)) >= 0) r = pump_audio(s, true);
+                }
+                if (r >= 0) r = drain(s, true);
+            } else if (s->sink) r = deliver(s, true);
+            if (r < 0 && hr >= 0) hr = r;
+        }
+        if (fmt_) {
+            if (av.av_write_trailer(fmt_) < 0 && hr >= 0) hr = E_FAIL;
+            if (bs_) { own_bs_ ? bs_->Close() : bs_->Flush(); own_bs_ = false; }
+            return hr;
+        }
+        /* a media sink: end the segment of each stream, wait for the sink to answer, finalize it */
+        for (auto *s : streams_) {
+            { tt::ScopedLock l(lock_); s->marker_seen = false; }
+            s->sink->PlaceMarker(MFSTREAMSINK_MARKER_ENDOFSEGMENT, nullptr, nullptr);
+        }
+        pthread_mutex_lock(&lock_);
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        until.tv_sec += 10;
+        for (;;) {
+            bool all = true;
+            for (auto *s : streams_) all = all && s->marker_seen;
+            if (all || pthread_cond_timedwait(&cond_, &lock_, &until)) break;
+        }
+        pthread_mutex_unlock(&lock_);
+        IMFFinalizableMediaSink_ *fin = nullptr;
+        if (sink_->QueryInterface(IID_IMFFinalizableMediaSink, (void **)&fin) >= 0 && fin) {
+            FinalizeWait *wait = new FinalizeWait;
+            HRESULT r = fin->BeginFinalize(wait, nullptr);
+            if (r >= 0) {
+                pthread_mutex_lock(&wait->lock_);
+                while (!wait->result_) pthread_cond_wait(&wait->cond_, &wait->lock_);
+                pthread_mutex_unlock(&wait->lock_);
+                r = fin->EndFinalize(wait->result_);
+            }
+            if (r < 0 && hr >= 0) hr = r;
+            wait->Release();
+            fin->Release();
+        }
+        if (clock_) clock_->Stop();
+        return hr;
+    }
+
+    HRESULT check_writing(DWORD index, Stream **s)
+    {
+        if (state_ != WRITING) return MF_E_INVALIDREQUEST;
+        if (!(*s = stream(index))) return MF_E_INVALIDSTREAMNUMBER;
+        return S_OK;
+    }
+    void enqueue(const Op &op)
+    {
+        ops_.push_back(op);
+        pthread_cond_broadcast(&cond_);
+    }
+
+    /* ---------------------------------------------------------------- IMFSinkWriter */
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (out && guid_eq(iid, IID_IMFSinkWriterEncoderConfig)) { *out = &config_; AddRef(); return S_OK; }
+        return qi(iid, out, { &IID_IMFSinkWriter, &IID_IMFSinkWriterEx });
+    }
+    HRESULT WINAPI AddStream(IMFMediaType_ *type, DWORD *index) override
+    {
+        if (!type) return E_INVALIDARG;
+        if (!index) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (state_ != INITIAL) return MF_E_INVALIDREQUEST;
+        GUID major, sub;
+        if (type->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || type->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return MF_E_INVALIDMEDIATYPE;
+        bool video = guid_eq(major, MFMediaType_Video);
+        if (!video && !guid_eq(major, MFMediaType_Audio)) return MF_E_INVALIDMEDIATYPE;
+        Stream *s = new Stream;
+        s->video = video;
+        if (sink_) {
+            IMFStreamSink_ *ss = nullptr;
+            HRESULT hr = sink_->AddStreamSink((DWORD)streams_.size() + 1, type, &ss);
+            if (hr < 0) { delete s; return hr; }
+            s->sink = ss;
+        } else if (tt_av_codec_of(major, sub) == AV_CODEC_ID_NONE && pcm_codec(sub, get_u32(type, MF_MT_AUDIO_BITS_PER_SAMPLE, 0)) == AV_CODEC_ID_NONE) {
+            delete s;
+            return MF_E_INVALIDMEDIATYPE;   /* nothing a container can hold */
+        }
+        tt_mf_create_media_type(&s->target);
+        type->CopyAllItems(s->target);
+        *index = (DWORD)streams_.size();
+        streams_.push_back(s);
+        return S_OK;
+    }
+    HRESULT WINAPI SetInputMediaType(DWORD index, IMFMediaType_ *type, IMFAttributes_ *params) override
+    {
+        if (!type) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        Stream *s = stream(index);
+        if (!s) return MF_E_INVALIDSTREAMNUMBER;
+        if (state_ != INITIAL) return MF_E_INVALIDREQUEST;
+        HRESULT hr = configure(s, type, params);
+        if (hr < 0) { s->close_codec(); return hr; }
+        if (s->input) s->input->Release();
+        tt_mf_create_media_type(&s->input);
+        type->CopyAllItems(s->input);
+        return S_OK;
+    }
+    HRESULT WINAPI BeginWriting() override
+    {
+        tt::ScopedLock l(lock_);
+        if (streams_.empty() || state_ != INITIAL) return MF_E_INVALIDREQUEST;
+        for (auto *s : streams_) if (s->mode == Stream::NONE && !s->target) return MF_E_INVALIDMEDIATYPE;
+        HRESULT hr = begin();
+        if (hr < 0) state_ = FAILED;   /* the muxer's streams or the sink subscriptions are half set up: no retry */
+        return hr;
+    }
+    HRESULT begin()
+    {
+        HRESULT hr = S_OK;
+        for (auto *s : streams_)
+            if (s->mode == Stream::NONE) s->mode = Stream::PASS;   /* no input type: the samples are already in the target type */
+        if (fmt_) {
+            for (auto *s : streams_) {
+                s->st = av.avformat_new_stream(fmt_, nullptr);
+                if (!s->st) return E_OUTOFMEMORY;
+                if (s->mode == Stream::ENCODE) {
+                    av.avcodec_parameters_from_context(s->st->codecpar, s->enc);
+                    s->st->time_base = s->enc->time_base;
+                    if (s->video) s->st->avg_frame_rate = s->fps;
+                } else if ((hr = pass_stream(s, s->st)) < 0) return hr;
+            }
+            if (av.avformat_write_header(fmt_, nullptr) < 0) return MF_E_INVALIDMEDIATYPE;   /* a codec the container does not hold */
+        } else {
+            /* the writer's clock on the sink's own time source, or the system's */
+            typedef HRESULT (WINAPI *clock_t_)(IMFPresentationClock_ **);
+            typedef HRESULT (WINAPI *source_t)(IMFPresentationTimeSource_ **);
+            clock_t_ create_clock = (clock_t_)tt_builtin_lookup("mf", "MFCreatePresentationClock");
+            source_t create_source = (source_t)tt_builtin_lookup("mfplat", "MFCreateSystemTimeSource");
+            IMFPresentationTimeSource_ *ts = nullptr;
+            if (!create_clock || (hr = create_clock(&clock_)) < 0) return hr < 0 ? hr : E_FAIL;
+            if (sink_->QueryInterface(IID_IMFPresentationTimeSource, (void **)&ts) < 0 && create_source) create_source(&ts);
+            if (ts) { clock_->SetTimeSource(ts); ts->Release(); }
+            if ((hr = sink_->SetPresentationClock(clock_)) < 0) return hr;
+            for (DWORD i = 0; i < streams_.size(); i++) {
+                Stream *s = streams_[i];
+                IMFMediaTypeHandler_ *h = nullptr;
+                if (s->target && s->sink->GetMediaTypeHandler(&h) >= 0) { h->SetCurrentMediaType(s->target); h->Release(); }
+                s->events = new SinkEvents(this, s->sink, i);
+                s->events->AddRef();   /* one for the pending request, one for the writer */
+                if (s->sink->BeginGetEvent(s->events, nullptr) < 0) s->events->Release();
+            }
+            if ((hr = clock_->Start(0)) < 0) return hr;
+        }
+        if (!tt_mf_thread(worker_thunk, this)) return E_OUTOFMEMORY;
+        worker_ = true;
+        state_ = WRITING;
+        return S_OK;
+    }
+    HRESULT WINAPI WriteSample(DWORD index, IMFSample_ *sample) override
+    {
+        if (!sample) return E_INVALIDARG;
+        LONGLONG t;
+        DWORD len = 0, n = 0;
+        tt::ScopedLock l(lock_);
+        Stream *s;
+        HRESULT hr = check_writing(index, &s);
+        if (hr < 0) return hr;
+        if (error_ < 0) return error_;
+        if ((hr = sample->GetSampleTime(&t)) < 0) return hr;
+        sample->GetBufferCount(&n);
+        sample->GetTotalLength(&len);
+        if (!n || !len) return E_INVALIDARG;
+        s->stats.llLastTimestampReceived = t;
+        s->stats.qwNumSamplesReceived++;
+        /* never on the worker (WriteSample from OnMarker): it would wait for itself */
+        while (throttle_ && !on_worker() && s->queued >= THROTTLE && state_ == WRITING && error_ >= 0) pthread_cond_wait(&cond_, &lock_);
+        if (state_ != WRITING) return MF_E_INVALIDREQUEST;
+        sample->AddRef();
+        s->queued++;
+        s->stats.dwByteCountQueued += len;
+        enqueue(Op{ OP_SAMPLE, index, sample, t, nullptr });
+        return S_OK;
+    }
+    HRESULT WINAPI SendStreamTick(DWORD index, LONGLONG time) override
+    {
+        tt::ScopedLock l(lock_);
+        Stream *s;
+        HRESULT hr = check_writing(index, &s);
+        if (hr < 0) return hr;
+        s->stats.llLastStreamTickReceived = time;
+        s->stats.qwNumStreamTicksReceived++;
+        enqueue(Op{ OP_TICK, index, nullptr, time, nullptr });
+        return S_OK;
+    }
+    HRESULT WINAPI PlaceMarker(DWORD index, void *context) override
+    {
+        tt::ScopedLock l(lock_);
+        if (!callback_) return MF_E_INVALIDREQUEST;   /* the marker is answered through the callback */
+        Stream *s;
+        HRESULT hr = check_writing(index, &s);
+        if (hr < 0) return hr;
+        enqueue(Op{ OP_MARKER, index, nullptr, 0, context });
+        return S_OK;
+    }
+    HRESULT WINAPI NotifyEndOfSegment(DWORD index) override
+    {
+        tt::ScopedLock l(lock_);
+        if (state_ != WRITING) return MF_E_INVALIDREQUEST;
+        if (index == ALL_STREAMS) {
+            for (DWORD i = 0; i < streams_.size(); i++) enqueue(Op{ OP_ENDSEG, i, nullptr, 0, nullptr });
+            return S_OK;
+        }
+        if (!stream(index)) return MF_E_INVALIDSTREAMNUMBER;
+        enqueue(Op{ OP_ENDSEG, index, nullptr, 0, nullptr });
+        return S_OK;
+    }
+    /* drops the samples still queued, then (on the worker) what the encoders and sinks hold */
+    HRESULT WINAPI Flush(DWORD index) override
+    {
+        tt::ScopedLock l(lock_);
+        if (state_ != WRITING) return MF_E_INVALIDREQUEST;
+        if (index != ALL_STREAMS && !stream(index)) return MF_E_INVALIDSTREAMNUMBER;
+        for (auto it = ops_.begin(); it != ops_.end();) {
+            if (it->kind == OP_SAMPLE && (index == ALL_STREAMS || it->stream == index)) {
+                Stream *s = stream(it->stream);
+                s->queued--;
+                DWORD n = 0;
+                it->sample->GetTotalLength(&n);
+                s->stats.dwByteCountQueued -= n < s->stats.dwByteCountQueued ? n : s->stats.dwByteCountQueued;
+                it->sample->Release();
+                it = ops_.erase(it);
+            } else ++it;
+        }
+        enqueue(Op{ OP_FLUSH, index, nullptr, 0, nullptr });   /* after the sample the worker may be on */
+        return S_OK;
+    }
+    HRESULT WINAPI DoFinalize() override
+    {
+        pthread_mutex_lock(&lock_);
+        if (state_ != WRITING) { pthread_mutex_unlock(&lock_); return MF_E_INVALIDREQUEST; }
+        state_ = FINALIZING;
+        AddRef();   /* the worker's until it is done: the application may release the writer before OnFinalize */
+        enqueue(Op{ OP_FINALIZE, 0, nullptr, 0, nullptr });
+        if (callback_) { pthread_mutex_unlock(&lock_); return S_OK; }   /* OnFinalize tells the result */
+        while (state_ != FINALIZED) pthread_cond_wait(&cond_, &lock_);
+        HRESULT hr = final_hr_;
+        pthread_mutex_unlock(&lock_);
+        return hr;
+    }
+    HRESULT WINAPI GetServiceForStream(DWORD index, const GUID &service, const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        tt::ScopedLock l(lock_);
+        if (index == MEDIASINK) {
+            if (!sink_) return MF_E_UNSUPPORTED_SERVICE;   /* the URL writers' sink is not an object here */
+            if (guid_eq(service, GUID_NULL_)) return sink_->QueryInterface(iid, out);
+            IMFGetService_ *gs = nullptr;
+            HRESULT hr = sink_->QueryInterface(IID_IMFGetService, (void **)&gs);
+            if (hr < 0) return hr;
+            hr = gs->GetService(service, iid, out);
+            gs->Release();
+            return hr;
+        }
+        if (!stream(index)) return MF_E_INVALIDSTREAMNUMBER;
+        return MF_E_UNSUPPORTED_SERVICE;   /* the encoders are FFmpeg's, not MFTs */
+    }
+    HRESULT WINAPI GetStatistics(DWORD index, MF_SINK_WRITER_STATISTICS_ *stats) override
+    {
+        if (!stats) return E_POINTER;
+        if (stats->cb != sizeof *stats) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        if (index == ALL_STREAMS) {
+            MF_SINK_WRITER_STATISTICS_ sum = {};
+            for (auto *s : streams_) {
+                const auto &x = s->stats;
+                sum.qwNumSamplesReceived += x.qwNumSamplesReceived; sum.qwNumSamplesEncoded += x.qwNumSamplesEncoded;
+                sum.qwNumSamplesProcessed += x.qwNumSamplesProcessed; sum.qwNumStreamTicksReceived += x.qwNumStreamTicksReceived;
+                sum.dwByteCountQueued += x.dwByteCountQueued; sum.qwByteCountProcessed += x.qwByteCountProcessed;
+                sum.dwNumOutstandingSinkSampleRequests += x.dwNumOutstandingSinkSampleRequests;
+            }
+            sum.cb = stats->cb;
+            *stats = sum;
+            return S_OK;
+        }
+        Stream *s = stream(index);
+        if (!s) return MF_E_INVALIDSTREAMNUMBER;
+        *stats = s->stats;
+        stats->cb = sizeof *stats;
+        stats->dwNumOutstandingSinkSampleRequests = s->requests;
+        return S_OK;
+    }
+    HRESULT WINAPI GetTransformForStream(DWORD index, DWORD, GUID *, IMFTransform_ **out) override
+    {
+        if (out) *out = nullptr;
+        tt::ScopedLock l(lock_);
+        if (!stream(index)) return MF_E_INVALIDSTREAMNUMBER;
+        return MF_E_INVALIDINDEX;   /* FFmpeg encodes inside the writer: no MFT objects */
+    }
+
+    /* IMFSinkWriterEncoderConfig */
+    HRESULT set_target(DWORD index, IMFMediaType_ *type, IMFAttributes_ *params)
+    {
+        if (!type) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        Stream *s = stream(index);
+        if (!s) return MF_E_INVALIDSTREAMNUMBER;
+        if (state_ != INITIAL) return MF_E_INVALIDREQUEST;
+        GUID a, b;
+        if (type->GetGUID(MF_MT_MAJOR_TYPE, &a) < 0 || !s->target || s->target->GetGUID(MF_MT_MAJOR_TYPE, &b) < 0 || !guid_eq(a, b)) return MF_E_INVALIDMEDIATYPE;
+        IMFMediaType_ *old = s->target;
+        IMFAttributes_ *old_params = s->params;
+        if (old_params) old_params->AddRef();
+        tt_mf_create_media_type(&s->target);
+        type->CopyAllItems(s->target);
+        HRESULT hr = s->input ? configure(s, s->input, params ? params : s->params) : S_OK;
+        if (hr < 0) {   /* back to the old type with the old parameters (configure replaced them) */
+            s->target->Release(); s->target = old;
+            if (s->input) configure(s, s->input, old_params);
+        } else old->Release();
+        if (old_params) old_params->Release();
+        return hr;
+    }
+    HRESULT place_params(DWORD index, IMFAttributes_ *params)
+    {
+        if (!params) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        Stream *s = stream(index);
+        if (!s) return MF_E_INVALIDSTREAMNUMBER;
+        if (state_ == INITIAL && s->input) return configure(s, s->input, params);
+        params->AddRef();
+        if (s->params) s->params->Release();
+        s->params = params;   /* FFmpeg's encoders take no parameter changes mid-stream */
+        return S_OK;
+    }
+};
+
+HRESULT WINAPI EncoderConfig::QueryInterface(const GUID &iid, void **out) { return w->QueryInterface(iid, out); }
+ULONG WINAPI EncoderConfig::AddRef() { return w->AddRef(); }
+ULONG WINAPI EncoderConfig::Release() { return w->Release(); }
+HRESULT WINAPI EncoderConfig::SetTargetMediaType(DWORD index, IMFMediaType_ *type, IMFAttributes_ *params) { return w->set_target(index, type, params); }
+HRESULT WINAPI EncoderConfig::PlaceEncodingParameters(DWORD index, IMFAttributes_ *params) { return w->place_params(index, params); }
+
+HRESULT WINAPI SinkEvents::Invoke(IMFAsyncResult_ *r)
+{
+    IMFMediaEvent_ *ev = nullptr;
+    if (sink_->EndGetEvent(r, &ev) < 0 || !ev) { Release(); return S_OK; }
+    MediaEventType type = 0;
+    ev->GetType(&type);
+    ev->Release();
+    pthread_mutex_lock(&lock_);
+    bool alive = w_ != nullptr;
+    if (alive) w_->on_sink_event(index_, type);
+    pthread_mutex_unlock(&lock_);
+    if (!alive || sink_->BeginGetEvent(this, nullptr) < 0) Release();   /* the pending request's reference */
+    return S_OK;
+}
+}   /* namespace */
+
+static HRESULT create_writer(const WCHAR *url, IMFByteStream_ *bs, IMFMediaSink_ *sink, IMFAttributes_ *attrs, IMFSinkWriter_ **out)
+{
+    if (!tt_mf_started()) return MF_E_PLATFORM_NOT_INITIALIZED;
+    if (!tt_av_load()) return MF_E_TOPO_CODEC_NOT_FOUND;
+    Writer *w = new Writer;
+    w->read_attributes(attrs);
+    HRESULT hr;
+    if (sink) hr = w->open_sink(sink);
+    else {
+        GUID container;
+        const GUID *c = attrs && attrs->GetGUID(MF_TRANSCODE_CONTAINERTYPE, &container) >= 0 ? &container : url ? extension_container(url) : nullptr;
+        const char *muxer = c ? container_muxer(*c) : nullptr;
+        if (!muxer) { w->Release(); return E_INVALIDARG; }
+        bool own = !bs;
+        if (own && (hr = tt_mf_create_file(MF_ACCESSMODE_READWRITE, MF_OPENMODE_DELETE_IF_EXIST, url, &bs)) < 0) { w->Release(); return hr; }
+        if (!own) bs->AddRef();
+        hr = w->open_file(muxer, *c, bs, own);
+    }
+    if (hr < 0) { w->Release(); return hr; }
+    *out = w;
+    return S_OK;
+}
+#else
+static HRESULT create_writer(const WCHAR *, IMFByteStream_ *, IMFMediaSink_ *, IMFAttributes_ *, IMFSinkWriter_ **)
+{
+    return tt_mf_started() ? MF_E_TOPO_CODEC_NOT_FOUND : MF_E_PLATFORM_NOT_INITIALIZED;
+}
+#endif
+
+static WINAPI HRESULT tt_MFCreateSinkWriterFromURL(const WCHAR *url, IMFByteStream_ *bs, IMFAttributes_ *attrs, IMFSinkWriter_ **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = nullptr;
+    if (!url && !bs) return E_INVALIDARG;
+    GUID container;
+    const GUID *c = attrs && attrs->GetGUID(MF_TRANSCODE_CONTAINERTYPE, &container) >= 0 ? &container : url ? extension_container(url) : nullptr;
+    if (!c || !container_muxer(*c))
+        return E_INVALIDARG;   /* no sink for that container (or nothing to tell it) */
+    return create_writer(url, bs, nullptr, attrs, out);
+}
+static WINAPI HRESULT tt_MFCreateSinkWriterFromMediaSink(IMFMediaSink_ *sink, IMFAttributes_ *attrs, IMFSinkWriter_ **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!sink) return E_INVALIDARG;
+    return create_writer(nullptr, nullptr, sink, attrs, out);
+}
+
+TT_EXPORTS("mfreadwrite", mfreadwrite_writer, TT_X(MFCreateSinkWriterFromURL), TT_X(MFCreateSinkWriterFromMediaSink))

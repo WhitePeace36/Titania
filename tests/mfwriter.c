@@ -1,7 +1,10 @@
-/* Media Foundation video buffers (src/mfbuffer.cpp, src/mfplat.cpp):
+/* Media Foundation sink writer and video buffers (src/mfwriter.cpp, src/mfbuffer.cpp, src/mfplat.cpp):
  * MFCreate2DMediaBuffer (IMF2DBuffer2: pitch alignment, contiguous copies, lock rules, bottom-up),
  * MFCreateMediaBufferFromMediaType, MFCreateTrackedSample (the release callback), the video sample
- * allocator (MFCreateVideoSampleAllocatorEx, evr's MFCreateVideoSampleAllocator). */
+ * allocator (MFCreateVideoSampleAllocatorEx, evr's MFCreateVideoSampleAllocator) and the sink writer's
+ * argument checks; with "mfwriter.exe media" (FFmpeg with an H.264 and an AAC encoder) the sink writer
+ * writing MP4 files (RGB32/NV12/PCM in, H.264/AAC out) read back with the source reader, the
+ * asynchronous callback (markers, OnFinalize) on a byte stream, and a media sink (the sample grabber). */
 #define COBJMACROS
 #define INITGUID
 #define _WIN32_WINNT 0x0A00
@@ -17,6 +20,8 @@
 #include <d3d9types.h>
 
 static int fails;
+static const GUID null_guid = { 0 };
+typedef HRESULT (WINAPI *onstream_t)(IStream *, IMFByteStream **);
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 #define WAS_UNLOCKED HRESULT_FROM_WIN32(ERROR_WAS_UNLOCKED)
 
@@ -366,7 +371,710 @@ static void test_allocator(void)
     IMFMediaType_Release(v); IMFMediaType_Release(au);
 }
 
-int main(void)
+/* ------------------------------------------------------------------ sink writer: arguments */
+static void test_writer_args(void)
+{
+    IMFSinkWriter *w = (IMFSinkWriter *)1;
+    IMFAttributes *attrs;
+    CHECK(MFCreateSinkWriterFromURL(L"out.mp4", NULL, NULL, NULL) == E_INVALIDARG);
+    CHECK(MFCreateSinkWriterFromURL(NULL, NULL, NULL, &w) == E_INVALIDARG && !w);
+    w = (IMFSinkWriter *)1;
+    CHECK(MFCreateSinkWriterFromURL(L"out.xyz", NULL, NULL, &w) == E_INVALIDARG && !w);
+    CHECK(MFCreateSinkWriterFromURL(L"noext", NULL, NULL, &w) == E_INVALIDARG && !w);
+    MFCreateAttributes(&attrs, 1);
+    IMFAttributes_SetGUID(attrs, &MF_TRANSCODE_CONTAINERTYPE, &MFMediaType_Video);   /* not a container type */
+    CHECK(MFCreateSinkWriterFromURL(L"out.mp4", NULL, attrs, &w) == E_INVALIDARG && !w);
+    IMFAttributes_Release(attrs);
+    CHECK(MFCreateSinkWriterFromMediaSink(NULL, NULL, &w) == E_INVALIDARG && !w);
+    CHECK(MFCreateSinkWriterFromMediaSink(NULL, NULL, NULL) == E_POINTER);
+}
+
+/* ------------------------------------------------------------------ sink writer: MP4 files */
+static IMFSample *make_sample(IMFMediaBuffer *b, LONGLONG t, LONGLONG d)
+{
+    IMFSample *s;
+    MFCreateSample(&s);
+    IMFSample_AddBuffer(s, b);
+    IMFSample_SetSampleTime(s, t);
+    IMFSample_SetSampleDuration(s, d);
+    return s;
+}
+/* a red RGB32 frame (BGRX), in a 2D buffer or a plain one */
+static IMFSample *red_frame(int i, BOOL twod)
+{
+    IMFMediaBuffer *b;
+    BYTE *p; LONG pitch;
+    if (twod) {
+        IMF2DBuffer *b2;
+        p2d(64, 48, D3DFMT_X8R8G8B8, FALSE, &b);
+        IMFMediaBuffer_QueryInterface(b, &IID_IMF2DBuffer, (void **)&b2);
+        IMF2DBuffer_Lock2D(b2, &p, &pitch);
+        for (int y = 0; y < 48; y++) for (int x = 0; x < 64; x++) { BYTE *q = p + y * pitch + x * 4; q[0] = 0; q[1] = 0; q[2] = 255; q[3] = 0; }
+        IMF2DBuffer_Unlock2D(b2);
+        IMF2DBuffer_Release(b2);
+        IMFMediaBuffer_SetCurrentLength(b, 64 * 48 * 4);
+    } else {
+        MFCreateMemoryBuffer(64 * 48 * 4, &b);
+        IMFMediaBuffer_Lock(b, &p, NULL, NULL);
+        for (int k = 0; k < 64 * 48; k++) { p[k * 4] = 0; p[k * 4 + 1] = 0; p[k * 4 + 2] = 255; p[k * 4 + 3] = 0; }
+        IMFMediaBuffer_Unlock(b);
+        IMFMediaBuffer_SetCurrentLength(b, 64 * 48 * 4);
+    }
+    IMFSample *s = make_sample(b, (LONGLONG)i * 333333, 333333);
+    IMFMediaBuffer_Release(b);
+    return s;
+}
+static IMFSample *nv12_frame(int i)
+{
+    IMFMediaBuffer *b;
+    BYTE *p;
+    MFCreateMemoryBuffer(64 * 48 * 3 / 2, &b);
+    IMFMediaBuffer_Lock(b, &p, NULL, NULL);
+    memset(p, 128, 64 * 48 * 3 / 2);
+    IMFMediaBuffer_Unlock(b);
+    IMFMediaBuffer_SetCurrentLength(b, 64 * 48 * 3 / 2);
+    IMFSample *s = make_sample(b, (LONGLONG)i * 333333, 333333);
+    IMFMediaBuffer_Release(b);
+    return s;
+}
+static IMFSample *tone(int i, int frames)
+{
+    IMFMediaBuffer *b;
+    short *p;
+    MFCreateMemoryBuffer(frames * 4, &b);
+    IMFMediaBuffer_Lock(b, (BYTE **)&p, NULL, NULL);
+    for (int k = 0; k < frames * 2; k++) p[k] = (short)((k / 2 % 100) * 300 - 15000);
+    IMFMediaBuffer_Unlock(b);
+    IMFMediaBuffer_SetCurrentLength(b, frames * 4);
+    IMFSample *s = make_sample(b, (LONGLONG)i * frames * 10000000 / 44100, (LONGLONG)frames * 10000000 / 44100);
+    IMFMediaBuffer_Release(b);
+    return s;
+}
+static IMFSample *tone_at(LONGLONG t, int frames)
+{
+    IMFSample *s = tone(0, frames);
+    IMFSample_SetSampleTime(s, t);
+    return s;
+}
+static IMFMediaType *h264_type(void)
+{
+    IMFMediaType *t = video_type(&MFVideoFormat_H264, 64, 48);
+    IMFMediaType_SetUINT32(t, &MF_MT_AVG_BITRATE, 300000);
+    IMFMediaType_SetUINT32(t, &MF_MT_MPEG2_PROFILE, 77 /* eAVEncH264VProfile_Main */);
+    return t;
+}
+static IMFMediaType *aac_type(void)
+{
+    IMFMediaType *t = audio_type(&MFAudioFormat_AAC, 44100, 2, 16);
+    IMFMediaType_SetUINT32(t, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 16000);
+    return t;
+}
+
+/* counts the samples of a stream in its native (compressed) type */
+static LONGLONG first_ts;   /* count_samples: the first sample's time */
+static int count_samples(IMFSourceReader *r, DWORD stream, LONGLONG *last)
+{
+    int n = 0;
+    first_ts = -1;
+    for (;;) {
+        DWORD flags = 0, actual; LONGLONG ts = 0;
+        IMFSample *s = NULL;
+        if (FAILED(IMFSourceReader_ReadSample(r, stream, 0, &actual, &flags, &ts, &s))) break;
+        if (s) { if (!n++) first_ts = ts; if (last) *last = ts; IMFSample_Release(s); }
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
+    }
+    return n;
+}
+
+static void test_writer_mp4(void)
+{
+    WCHAR path[MAX_PATH];
+    GetFullPathNameW(L"mfwriter_out.mp4", MAX_PATH, path, NULL);
+    IMFSinkWriter *w = NULL;
+    DWORD vi = 9, ai = 9;
+    CHECK(MFCreateSinkWriterFromURL(path, NULL, NULL, &w) == S_OK && w);
+    if (!w) return;
+    IMFSinkWriterEx *wx = NULL;
+    IMFSinkWriterEncoderConfig *ec = NULL;
+    CHECK(IMFSinkWriter_QueryInterface(w, &IID_IMFSinkWriterEx, (void **)&wx) == S_OK);
+    CHECK(IMFSinkWriter_QueryInterface(w, &IID_IMFSinkWriterEncoderConfig, (void **)&ec) == S_OK);
+    IMFMediaType *h264 = h264_type(), *aac = aac_type(), *rgb = video_type(&MFVideoFormat_RGB32, 64, 48);
+    IMFMediaType *pcm = audio_type(&MFAudioFormat_PCM, 44100, 2, 16);
+    IMFSample *s = red_frame(0, FALSE);
+    CHECK(IMFSinkWriter_WriteSample(w, 0, s) == MF_E_INVALIDREQUEST);   /* before BeginWriting */
+    CHECK(IMFSinkWriter_BeginWriting(w) == MF_E_INVALIDREQUEST);         /* no streams */
+    CHECK(IMFSinkWriter_Finalize(w) == MF_E_INVALIDREQUEST);
+    CHECK(IMFSinkWriter_AddStream(w, NULL, &vi) == E_INVALIDARG);
+    CHECK(IMFSinkWriter_AddStream(w, h264, NULL) == E_POINTER);
+    CHECK(IMFSinkWriter_AddStream(w, h264, &vi) == S_OK && vi == 0);
+    CHECK(IMFSinkWriter_AddStream(w, aac, &ai) == S_OK && ai == 1);
+    CHECK(IMFSinkWriter_SetInputMediaType(w, 0, NULL, NULL) == E_INVALIDARG);
+    CHECK(IMFSinkWriter_SetInputMediaType(w, 5, rgb, NULL) == MF_E_INVALIDSTREAMNUMBER);
+    CHECK(IMFSinkWriter_SetInputMediaType(w, 0, pcm, NULL) == MF_E_INVALIDMEDIATYPE);   /* audio into video */
+    CHECK(IMFSinkWriter_SetInputMediaType(w, 0, h264, NULL) == S_OK);   /* compressed: passthrough */
+    CHECK(IMFSinkWriter_SetInputMediaType(w, 0, rgb, NULL) == S_OK);
+    CHECK(IMFSinkWriter_SetInputMediaType(w, 1, pcm, NULL) == S_OK);
+    CHECK(IMFSinkWriterEncoderConfig_SetTargetMediaType(ec, 3, h264, NULL) == MF_E_INVALIDSTREAMNUMBER);
+    CHECK(IMFSinkWriterEncoderConfig_SetTargetMediaType(ec, 0, aac, NULL) == MF_E_INVALIDMEDIATYPE);
+    CHECK(IMFSinkWriterEncoderConfig_SetTargetMediaType(ec, 0, h264, NULL) == S_OK);
+    CHECK(IMFSinkWriter_BeginWriting(w) == S_OK);
+    CHECK(IMFSinkWriter_BeginWriting(w) == MF_E_INVALIDREQUEST);
+    CHECK(IMFSinkWriter_AddStream(w, h264, &vi) == MF_E_INVALIDREQUEST);
+    CHECK(IMFSinkWriter_SetInputMediaType(w, 0, rgb, NULL) == MF_E_INVALIDREQUEST);
+    CHECK(IMFSinkWriter_WriteSample(w, 0, NULL) == E_INVALIDARG);
+    CHECK(IMFSinkWriter_WriteSample(w, 7, s) == MF_E_INVALIDSTREAMNUMBER);
+    CHECK(IMFSinkWriter_PlaceMarker(w, 0, NULL) == MF_E_INVALIDREQUEST);   /* no callback to answer it */
+    IMFSample *empty, *untimed;
+    MFCreateSample(&empty); IMFSample_SetSampleTime(empty, 0);
+    CHECK(IMFSinkWriter_WriteSample(w, 0, empty) == E_INVALIDARG);
+    IMFSample_Release(empty);
+    IMFMediaBuffer *ub; MFCreateMemoryBuffer(16, &ub); IMFMediaBuffer_SetCurrentLength(ub, 16);
+    MFCreateSample(&untimed); IMFSample_AddBuffer(untimed, ub); IMFMediaBuffer_Release(ub);
+    CHECK(IMFSinkWriter_WriteSample(w, 0, untimed) == MF_E_NO_SAMPLE_TIMESTAMP);
+    IMFSample_Release(untimed);
+    /* 1 s: 30 frames, from plain and 2D buffers, and 10 audio chunks */
+    IMFSample_Release(s);
+    for (int i = 0; i < 30; i++) {
+        s = red_frame(i, i & 1);
+        CHECK(IMFSinkWriter_WriteSample(w, 0, s) == S_OK);
+        IMFSample_Release(s);
+        if (i % 3 == 0) { s = tone(i / 3, 4410); CHECK(IMFSinkWriter_WriteSample(w, 1, s) == S_OK); IMFSample_Release(s); }
+    }
+    CHECK(IMFSinkWriter_SendStreamTick(w, 0, 10000000) == S_OK);
+    CHECK(IMFSinkWriter_SendStreamTick(w, 4, 10000000) == MF_E_INVALIDSTREAMNUMBER);
+    CHECK(IMFSinkWriter_NotifyEndOfSegment(w, 6) == MF_E_INVALIDSTREAMNUMBER);
+    MF_SINK_WRITER_STATISTICS st;
+    memset(&st, 0, sizeof st);
+    CHECK(IMFSinkWriter_GetStatistics(w, 0, NULL) == E_POINTER);
+    CHECK(IMFSinkWriter_GetStatistics(w, 0, &st) == E_INVALIDARG);   /* cb not set */
+    st.cb = sizeof st;
+    CHECK(IMFSinkWriter_GetStatistics(w, 9, &st) == MF_E_INVALIDSTREAMNUMBER);
+    CHECK(IMFSinkWriter_GetStatistics(w, 0, &st) == S_OK && st.qwNumSamplesReceived == 30 && st.llLastTimestampReceived == 29 * 333333
+          && st.qwNumStreamTicksReceived == 1);
+    GUID cat; IMFTransform *mft = (IMFTransform *)1;
+    CHECK(IMFSinkWriterEx_GetTransformForStream(wx, 5, 0, &cat, &mft) == MF_E_INVALIDSTREAMNUMBER);
+    void *svc = (void *)1;
+    CHECK(IMFSinkWriter_GetServiceForStream(w, 9, &null_guid, &IID_IUnknown, &svc) == MF_E_INVALIDSTREAMNUMBER && !svc);
+    CHECK(IMFSinkWriter_Finalize(w) == S_OK);
+    CHECK(IMFSinkWriter_GetStatistics(w, 0, &st) == S_OK && st.qwNumSamplesEncoded == 30 && st.qwNumSamplesProcessed > 0 && st.qwByteCountProcessed > 0);
+    CHECK(IMFSinkWriter_Finalize(w) == MF_E_INVALIDREQUEST);
+    s = red_frame(30, FALSE);
+    CHECK(IMFSinkWriter_WriteSample(w, 0, s) == MF_E_INVALIDREQUEST);
+    IMFSample_Release(s);
+    IMFSinkWriterEncoderConfig_Release(ec);
+    IMFSinkWriterEx_Release(wx);
+    CHECK(IMFSinkWriter_Release(w) == 0);
+
+    /* read it back */
+    IMFSourceReader *r = NULL;
+    CHECK(MFCreateSourceReaderFromURL(path, NULL, &r) == S_OK && r);
+    if (r) {
+        IMFMediaType *t = NULL;
+        GUID sub; UINT64 v64; UINT32 v32;
+        CHECK(IMFSourceReader_GetNativeMediaType(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &t) == S_OK);
+        CHECK(t && IMFMediaType_GetGUID(t, &MF_MT_SUBTYPE, &sub) == S_OK && IsEqualGUID(&sub, &MFVideoFormat_H264));
+        CHECK(t && IMFMediaType_GetUINT64(t, &MF_MT_FRAME_SIZE, &v64) == S_OK && v64 == ((UINT64)64 << 32 | 48));
+        if (t) IMFMediaType_Release(t);
+        CHECK(IMFSourceReader_GetNativeMediaType(r, MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, &t) == S_OK);
+        CHECK(t && IMFMediaType_GetGUID(t, &MF_MT_SUBTYPE, &sub) == S_OK && IsEqualGUID(&sub, &MFAudioFormat_AAC));
+        CHECK(t && IMFMediaType_GetUINT32(t, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &v32) == S_OK && v32 == 44100);
+        CHECK(t && IMFMediaType_GetUINT32(t, &MF_MT_AUDIO_NUM_CHANNELS, &v32) == S_OK && v32 == 2);
+        if (t) IMFMediaType_Release(t);
+        PROPVARIANT pv; PropVariantInit(&pv);
+        CHECK(IMFSourceReader_GetPresentationAttribute(r, MF_SOURCE_READER_MEDIASOURCE, &MF_PD_DURATION, &pv) == S_OK);
+        CHECK(pv.uhVal.QuadPart >= 9500000 && pv.uhVal.QuadPart <= 11500000);
+        LONGLONG last = 0;
+        IMFSourceReader_SetStreamSelection(r, MF_SOURCE_READER_ALL_STREAMS, FALSE);
+        IMFSourceReader_SetStreamSelection(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
+        int n = count_samples(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, &last);
+        CHECK(n == 30);
+        CHECK(last >= 29 * 333333 - 20000 && last <= 29 * 333333 + 20000);
+        /* the first frame is still red */
+        IMFMediaType *want = video_type(&MFVideoFormat_RGB32, 64, 48);
+        PROPVARIANT zero; PropVariantInit(&zero); zero.vt = VT_I8; zero.hVal.QuadPart = 0;
+        CHECK(IMFSourceReader_SetCurrentMediaType(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, want) == S_OK);
+        CHECK(IMFSourceReader_SetCurrentPosition(r, &null_guid, &zero) == S_OK);
+        IMFMediaType_Release(want);
+        DWORD flags = 0; LONGLONG ts;
+        IMFSample *f = NULL;
+        CHECK(IMFSourceReader_ReadSample(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, NULL, &flags, &ts, &f) == S_OK && f);
+        if (f) {
+            IMFMediaBuffer *b; BYTE *p; DWORD len;
+            IMFSample_ConvertToContiguousBuffer(f, &b);
+            IMFMediaBuffer_Lock(b, &p, NULL, &len);
+            BYTE *px = p + (24 * 64 + 32) * 4;
+            CHECK(len >= 64 * 48 * 4 && px[2] > 200 && px[1] < 50 && px[0] < 50);
+            IMFMediaBuffer_Unlock(b);
+            IMFMediaBuffer_Release(b);
+            IMFSample_Release(f);
+        }
+        IMFSourceReader_SetStreamSelection(r, MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE);
+        IMFSourceReader_SetCurrentPosition(r, &null_guid, &zero);
+        IMFSourceReader_SetStreamSelection(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, FALSE);
+        n = count_samples(r, MF_SOURCE_READER_FIRST_AUDIO_STREAM, &last);
+        CHECK(n >= 43 && n <= 45);   /* 44100 samples in AAC frames of 1024 */
+        IMFSourceReader_Release(r);
+    }
+    IMFMediaType_Release(h264); IMFMediaType_Release(aac); IMFMediaType_Release(rgb); IMFMediaType_Release(pcm);
+    DeleteFileW(path);
+}
+
+/* MF_READWRITE_DISABLE_CONVERTERS: RGB needs a converter; releasing an unfinalized writer */
+static void test_writer_converters(void)
+{
+    IMFAttributes *attrs;
+    IMFSinkWriter *w = NULL;
+    DWORD i;
+    WCHAR path[MAX_PATH];
+    GetFullPathNameW(L"mfwriter_conv.mp4", MAX_PATH, path, NULL);
+    MFCreateAttributes(&attrs, 1);
+    IMFAttributes_SetUINT32(attrs, &MF_READWRITE_DISABLE_CONVERTERS, TRUE);
+    CHECK(MFCreateSinkWriterFromURL(path, NULL, attrs, &w) == S_OK && w);
+    IMFAttributes_Release(attrs);
+    if (!w) return;
+    IMFMediaType *h264 = h264_type(), *rgb = video_type(&MFVideoFormat_RGB32, 64, 48), *nv12 = video_type(&MFVideoFormat_NV12, 64, 48);
+    CHECK(IMFSinkWriter_AddStream(w, h264, &i) == S_OK);
+    CHECK(IMFSinkWriter_SetInputMediaType(w, i, rgb, NULL) == MF_E_TOPO_CODEC_NOT_FOUND);
+    CHECK(IMFSinkWriter_SetInputMediaType(w, i, nv12, NULL) == S_OK);
+    CHECK(IMFSinkWriter_BeginWriting(w) == S_OK);
+    for (int k = 0; k < 3; k++) { IMFSample *s = nv12_frame(k); CHECK(IMFSinkWriter_WriteSample(w, i, s) == S_OK); IMFSample_Release(s); }
+    CHECK(IMFSinkWriter_Flush(w, 8) == MF_E_INVALIDSTREAMNUMBER);
+    CHECK(IMFSinkWriter_Flush(w, MF_SINK_WRITER_ALL_STREAMS) == S_OK);
+    CHECK(IMFSinkWriter_Release(w) == 0);   /* no DoFinalize: the worker stops, nothing hangs */
+    IMFMediaType_Release(h264); IMFMediaType_Release(rgb); IMFMediaType_Release(nv12);
+    DeleteFileW(path);
+}
+
+/* the asynchronous callback, on a byte stream with the container type as an attribute */
+typedef struct {
+    IMFSinkWriterCallback iface;
+    LONG ref, markers;
+    void *marker_ctx;
+    HRESULT final_hr;
+    HANDLE finalized;
+} WriterCb;
+static WriterCb *wcb_of(IMFSinkWriterCallback *i) { return (WriterCb *)i; }
+static HRESULT WINAPI wcb_qi(IMFSinkWriterCallback *i, REFIID iid, void **out)
+{
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IMFSinkWriterCallback)) { *out = i; IMFSinkWriterCallback_AddRef(i); return S_OK; }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI wcb_addref(IMFSinkWriterCallback *i) { return InterlockedIncrement(&wcb_of(i)->ref); }
+static ULONG WINAPI wcb_release(IMFSinkWriterCallback *i) { return InterlockedDecrement(&wcb_of(i)->ref); }
+static HRESULT WINAPI wcb_finalize(IMFSinkWriterCallback *i, HRESULT hr) { wcb_of(i)->final_hr = hr; SetEvent(wcb_of(i)->finalized); return S_OK; }
+static HRESULT WINAPI wcb_marker(IMFSinkWriterCallback *i, DWORD stream, void *ctx) { (void)stream; wcb_of(i)->marker_ctx = ctx; InterlockedIncrement(&wcb_of(i)->markers); return S_OK; }
+static IMFSinkWriterCallbackVtbl wcb_vtbl = { wcb_qi, wcb_addref, wcb_release, wcb_finalize, wcb_marker };
+
+static void test_writer_async(void)
+{
+    WriterCb cb = { { &wcb_vtbl }, 1, 0, NULL, E_FAIL, CreateEventW(NULL, TRUE, FALSE, NULL) };
+    IMFAttributes *attrs;
+    IMFByteStream *bs = NULL;
+    IMFSinkWriter *w = NULL;
+    IStream *stm = NULL;
+    DWORD i;
+    CreateStreamOnHGlobal(NULL, TRUE, &stm);
+    onstream_t onstream = (onstream_t)(void *)GetProcAddress(GetModuleHandleA("mfplat.dll"), "MFCreateMFByteStreamOnStream");
+    CHECK(onstream && onstream(stm, &bs) == S_OK);
+    if (!bs) { IStream_Release(stm); return; }
+    MFCreateAttributes(&attrs, 2);
+    IMFAttributes_SetUnknown(attrs, &MF_SINK_WRITER_ASYNC_CALLBACK, (IUnknown *)&cb.iface);
+    CHECK(MFCreateSinkWriterFromURL(NULL, bs, attrs, &w) == E_INVALIDARG && !w);   /* no container type */
+    IMFAttributes_SetGUID(attrs, &MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4);
+    CHECK(MFCreateSinkWriterFromURL(NULL, bs, attrs, &w) == S_OK && w);
+    IMFAttributes_Release(attrs);
+    if (!w) { IMFByteStream_Release(bs); IStream_Release(stm); return; }
+    IMFMediaType *h264 = h264_type(), *nv12 = video_type(&MFVideoFormat_NV12, 64, 48);
+    CHECK(IMFSinkWriter_AddStream(w, h264, &i) == S_OK);
+    CHECK(IMFSinkWriter_SetInputMediaType(w, i, nv12, NULL) == S_OK);
+    CHECK(IMFSinkWriter_BeginWriting(w) == S_OK);
+    for (int k = 0; k < 10; k++) { IMFSample *s = nv12_frame(k); CHECK(IMFSinkWriter_WriteSample(w, i, s) == S_OK); IMFSample_Release(s); }
+    CHECK(IMFSinkWriter_PlaceMarker(w, 3, (void *)0x1234) == MF_E_INVALIDSTREAMNUMBER);
+    CHECK(IMFSinkWriter_PlaceMarker(w, i, (void *)0x1234) == S_OK);
+    CHECK(IMFSinkWriter_NotifyEndOfSegment(w, MF_SINK_WRITER_ALL_STREAMS) == S_OK);
+    CHECK(IMFSinkWriter_Finalize(w) == S_OK);   /* returns at once */
+    CHECK(WaitForSingleObject(cb.finalized, 10000) == WAIT_OBJECT_0 && cb.final_hr == S_OK);
+    CHECK(cb.markers == 1 && cb.marker_ctx == (void *)0x1234);
+    CHECK(IMFSinkWriter_Finalize(w) == MF_E_INVALIDREQUEST);
+    IMFSinkWriter_Release(w);
+    CHECK(cb.ref == 1);
+
+    QWORD len = 0;
+    CHECK(IMFByteStream_GetLength(bs, &len) == S_OK && len > 1000);
+    IMFSourceReader *r = NULL;
+    CHECK(MFCreateSourceReaderFromByteStream(bs, NULL, &r) == S_OK && r);
+    if (r) {
+        CHECK(count_samples(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL) == 10);
+        IMFSourceReader_Release(r);
+    }
+    IMFByteStream_Release(bs);
+    IStream_Release(stm);
+    IMFMediaType_Release(h264); IMFMediaType_Release(nv12);
+    CloseHandle(cb.finalized);
+}
+
+/* a media sink: the sample grabber takes RGB32 converted from NV12 */
+typedef struct { IMFSampleGrabberSinkCallback iface; LONG ref, samples; DWORD size; LONGLONG last; } Grabber;
+static Grabber *gb_of(IMFSampleGrabberSinkCallback *i) { return (Grabber *)i; }
+static HRESULT WINAPI gb_qi(IMFSampleGrabberSinkCallback *i, REFIID iid, void **out)
+{
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IMFClockStateSink) || IsEqualGUID(iid, &IID_IMFSampleGrabberSinkCallback)) {
+        *out = i; IMFSampleGrabberSinkCallback_AddRef(i); return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI gb_addref(IMFSampleGrabberSinkCallback *i) { return InterlockedIncrement(&gb_of(i)->ref); }
+static ULONG WINAPI gb_release(IMFSampleGrabberSinkCallback *i) { return InterlockedDecrement(&gb_of(i)->ref); }
+static HRESULT WINAPI gb_start(IMFSampleGrabberSinkCallback *i, MFTIME s, LONGLONG o) { (void)i; (void)s; (void)o; return S_OK; }
+static HRESULT WINAPI gb_stop(IMFSampleGrabberSinkCallback *i, MFTIME s) { (void)i; (void)s; return S_OK; }
+static HRESULT WINAPI gb_pause(IMFSampleGrabberSinkCallback *i, MFTIME s) { (void)i; (void)s; return S_OK; }
+static HRESULT WINAPI gb_restart(IMFSampleGrabberSinkCallback *i, MFTIME s) { (void)i; (void)s; return S_OK; }
+static HRESULT WINAPI gb_rate(IMFSampleGrabberSinkCallback *i, MFTIME s, float r) { (void)i; (void)s; (void)r; return S_OK; }
+static HRESULT WINAPI gb_setclock(IMFSampleGrabberSinkCallback *i, IMFPresentationClock *c) { (void)i; (void)c; return S_OK; }
+static HRESULT WINAPI gb_sample(IMFSampleGrabberSinkCallback *i, REFGUID major, DWORD flags, LONGLONG t, LONGLONG d, const BYTE *buf, DWORD size)
+{
+    (void)major; (void)flags; (void)d; (void)buf;
+    Grabber *g = gb_of(i);
+    g->size = size; g->last = t;
+    InterlockedIncrement(&g->samples);
+    return S_OK;
+}
+static HRESULT WINAPI gb_shutdown(IMFSampleGrabberSinkCallback *i) { (void)i; return S_OK; }
+static IMFSampleGrabberSinkCallbackVtbl gb_vtbl = { gb_qi, gb_addref, gb_release, gb_start, gb_stop, gb_pause, gb_restart, gb_rate, gb_setclock, gb_sample, gb_shutdown };
+
+static void test_writer_media_sink(void)
+{
+    Grabber g = { { &gb_vtbl }, 1, 0, 0, 0 };
+    IMFMediaType *rgb = video_type(&MFVideoFormat_RGB32, 64, 48), *nv12 = video_type(&MFVideoFormat_NV12, 64, 48);
+    IMFActivate *act = NULL;
+    IMFMediaSink *sink = NULL;
+    IMFSinkWriter *w = NULL;
+    DWORD i = 7;
+    CHECK(MFCreateSampleGrabberSinkActivate(rgb, &g.iface, &act) == S_OK);
+    IMFActivate_SetUINT32(act, &MF_SAMPLEGRABBERSINK_IGNORE_CLOCK, TRUE);
+    CHECK(IMFActivate_ActivateObject(act, &IID_IMFMediaSink, (void **)&sink) == S_OK && sink);
+    if (!sink) { IMFActivate_Release(act); return; }
+    CHECK(MFCreateSinkWriterFromMediaSink(sink, NULL, &w) == S_OK && w);
+    if (w) {
+        /* the grabber's one fixed stream is stream 0 */
+        CHECK(IMFSinkWriter_AddStream(w, rgb, &i) == MF_E_STREAMSINKS_FIXED);
+        CHECK(IMFSinkWriter_SetInputMediaType(w, 1, nv12, NULL) == MF_E_INVALIDSTREAMNUMBER);
+        CHECK(IMFSinkWriter_SetInputMediaType(w, 0, nv12, NULL) == S_OK);
+        IMFMediaSink *got = NULL;
+        CHECK(IMFSinkWriter_GetServiceForStream(w, MF_SINK_WRITER_MEDIASINK, &null_guid, &IID_IMFMediaSink, (void **)&got) == S_OK && got == sink);
+        if (got) IMFMediaSink_Release(got);
+        CHECK(IMFSinkWriter_BeginWriting(w) == S_OK);
+        for (int k = 0; k < 5; k++) { IMFSample *s = nv12_frame(k); CHECK(IMFSinkWriter_WriteSample(w, 0, s) == S_OK); IMFSample_Release(s); }
+        CHECK(IMFSinkWriter_Finalize(w) == S_OK);
+        CHECK(g.samples == 5 && g.size == 64 * 48 * 4 && g.last == 4 * 333333);
+        IMFSinkWriter_Release(w);
+    }
+    IMFMediaSink_Shutdown(sink);
+    IMFMediaSink_Release(sink);
+    IMFActivate_Release(act);
+    IMFMediaType_Release(rgb); IMFMediaType_Release(nv12);
+}
+
+/* ------------------------------------------------------------------ review 205 regressions */
+/* IMFSinkWriterCallback2 (mingw only declares it) */
+typedef struct WriterCb2 WriterCb2;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(WriterCb2 *, REFIID, void **);
+    ULONG (WINAPI *AddRef)(WriterCb2 *);
+    ULONG (WINAPI *Release)(WriterCb2 *);
+    HRESULT (WINAPI *OnFinalize)(WriterCb2 *, HRESULT);
+    HRESULT (WINAPI *OnMarker)(WriterCb2 *, DWORD, void *);
+    HRESULT (WINAPI *OnTransformChange)(WriterCb2 *);
+    HRESULT (WINAPI *OnStreamError)(WriterCb2 *, DWORD, HRESULT);
+} WriterCb2Vtbl;
+struct WriterCb2 {
+    const WriterCb2Vtbl *vtbl;
+    LONG ref;
+    IMFSinkWriter *writer;   /* released in OnStreamError; written to in OnMarker */
+    HRESULT error, write_hr;
+    int writes;
+    HANDLE done, finalized;
+};
+static HRESULT WINAPI w2_qi(WriterCb2 *c, REFIID iid, void **out)
+{
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IMFSinkWriterCallback) || IsEqualGUID(iid, &IID_IMFSinkWriterCallback2)) {
+        *out = c; InterlockedIncrement(&c->ref); return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI w2_addref(WriterCb2 *c) { return InterlockedIncrement(&c->ref); }
+static ULONG WINAPI w2_release(WriterCb2 *c) { return InterlockedDecrement(&c->ref); }
+static HRESULT WINAPI w2_finalize(WriterCb2 *c, HRESULT hr) { (void)hr; SetEvent(c->finalized); return S_OK; }
+static HRESULT WINAPI w2_marker(WriterCb2 *c, DWORD stream, void *ctx)
+{
+    (void)ctx;
+    c->write_hr = S_OK;
+    for (int k = 0; k < c->writes && SUCCEEDED(c->write_hr); k++) {   /* more than the throttle lets queue */
+        IMFSample *s = nv12_frame(10 + k);
+        c->write_hr = IMFSinkWriter_WriteSample(c->writer, stream, s);
+        IMFSample_Release(s);
+    }
+    SetEvent(c->done);
+    return S_OK;
+}
+static HRESULT WINAPI w2_change(WriterCb2 *c) { (void)c; return S_OK; }
+static HRESULT WINAPI w2_error(WriterCb2 *c, DWORD stream, HRESULT hr)
+{
+    (void)stream;
+    c->error = hr;
+    IMFSinkWriter_Release(c->writer);   /* "abort the recording": the last reference */
+    c->writer = NULL;
+    SetEvent(c->done);
+    return S_OK;
+}
+static const WriterCb2Vtbl w2_vtbl = { w2_qi, w2_addref, w2_release, w2_finalize, w2_marker, w2_change, w2_error };
+
+static IMFSinkWriter *cb_writer(const WCHAR *name, WriterCb2 *cb, DWORD *stream)
+{
+    WCHAR path[MAX_PATH];
+    IMFAttributes *attrs;
+    IMFSinkWriter *w = NULL;
+    GetFullPathNameW(name, MAX_PATH, path, NULL);
+    MFCreateAttributes(&attrs, 1);
+    IMFAttributes_SetUnknown(attrs, &MF_SINK_WRITER_ASYNC_CALLBACK, (IUnknown *)cb);
+    CHECK(MFCreateSinkWriterFromURL(path, NULL, attrs, &w) == S_OK && w);
+    IMFAttributes_Release(attrs);
+    if (!w) return NULL;
+    IMFMediaType *h264 = h264_type(), *nv12 = video_type(&MFVideoFormat_NV12, 64, 48);
+    CHECK(IMFSinkWriter_AddStream(w, h264, stream) == S_OK);
+    CHECK(IMFSinkWriter_SetInputMediaType(w, *stream, nv12, NULL) == S_OK);
+    CHECK(IMFSinkWriter_BeginWriting(w) == S_OK);
+    IMFMediaType_Release(h264); IMFMediaType_Release(nv12);
+    return w;
+}
+
+/* review 205 M1: callbacks run on the writer's worker; the application may release the writer or
+ * write samples in them */
+static void test_writer_callback_reentry(void)
+{
+    WCHAR path[MAX_PATH];
+    DWORD i = 0;
+    WriterCb2 cb = { &w2_vtbl, 1, NULL, S_OK, E_FAIL, 0, CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL) };
+    /* the last Release in OnStreamError (a frame too short for NV12 64x48): no self-deadlock */
+    cb.writer = cb_writer(L"mfwriter_err.mp4", &cb, &i);
+    if (cb.writer) {
+        IMFMediaBuffer *b;
+        MFCreateMemoryBuffer(16, &b);
+        IMFMediaBuffer_SetCurrentLength(b, 16);
+        IMFSample *s = make_sample(b, 0, 333333);
+        IMFMediaBuffer_Release(b);
+        CHECK(IMFSinkWriter_WriteSample(cb.writer, i, s) == S_OK);
+        IMFSample_Release(s);
+        CHECK(WaitForSingleObject(cb.done, 10000) == WAIT_OBJECT_0);
+        CHECK(cb.error == E_INVALIDARG);
+        Sleep(100);
+        CHECK(cb.ref == 1);   /* the writer is gone and released its callback */
+    }
+    GetFullPathNameW(L"mfwriter_err.mp4", MAX_PATH, path, NULL);
+    DeleteFileW(path);
+
+    /* WriteSample from OnMarker with throttling on: the worker must not wait for itself */
+    ResetEvent(cb.done);
+    cb.writes = 8;
+    IMFSinkWriter *w = cb.writer = cb_writer(L"mfwriter_mark.mp4", &cb, &i);
+    if (w) {
+        for (int k = 0; k < 3; k++) { IMFSample *s = nv12_frame(k); CHECK(IMFSinkWriter_WriteSample(w, i, s) == S_OK); IMFSample_Release(s); }
+        CHECK(IMFSinkWriter_PlaceMarker(w, i, NULL) == S_OK);
+        CHECK(WaitForSingleObject(cb.done, 10000) == WAIT_OBJECT_0 && cb.write_hr == S_OK);
+        CHECK(IMFSinkWriter_Finalize(w) == S_OK);
+        CHECK(WaitForSingleObject(cb.finalized, 20000) == WAIT_OBJECT_0);
+        IMFSinkWriter_Release(w);
+        GetFullPathNameW(L"mfwriter_mark.mp4", MAX_PATH, path, NULL);
+        IMFSourceReader *r = NULL;
+        CHECK(MFCreateSourceReaderFromURL(path, NULL, &r) == S_OK && r);
+        if (r) { CHECK(count_samples(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL) == 11); IMFSourceReader_Release(r); }
+        DeleteFileW(path);
+    }
+    CloseHandle(cb.done); CloseHandle(cb.finalized);
+}
+
+/* review 205 M2: compressed video with B-frames passes through with its decode timestamps */
+static void test_writer_passthrough_dts(void)
+{
+    WCHAR path[MAX_PATH];
+    IMFSinkWriter *w = NULL;
+    DWORD i;
+    GetFullPathNameW(L"mfwriter_dts.mp4", MAX_PATH, path, NULL);
+    CHECK(MFCreateSinkWriterFromURL(path, NULL, NULL, &w) == S_OK && w);
+    if (!w) return;
+    IMFMediaType *h264 = h264_type();
+    CHECK(IMFSinkWriter_AddStream(w, h264, &i) == S_OK);   /* no input type: the samples are H.264 */
+    CHECK(IMFSinkWriter_BeginWriting(w) == S_OK);
+    static const int pts[] = { 1, 3, 2, 5, 4 }, dts[] = { 0, 1, 2, 3, 4 };   /* I P B P B */
+    for (int k = 0; k < 5; k++) {
+        IMFMediaBuffer *b;
+        BYTE *p;
+        MFCreateMemoryBuffer(16, &b);
+        IMFMediaBuffer_Lock(b, &p, NULL, NULL);
+        static const BYTE nal[16] = { 0, 0, 0, 12, 0x65, 0x88, 0x84, 0x00, 0x33, 0xff, 1, 2, 3, 4, 5, 6 };
+        memcpy(p, nal, 16);
+        IMFMediaBuffer_Unlock(b);
+        IMFMediaBuffer_SetCurrentLength(b, 16);
+        IMFSample *s = make_sample(b, (LONGLONG)pts[k] * 333333, 333333);
+        IMFMediaBuffer_Release(b);
+        IMFSample_SetUINT64(s, &MFSampleExtension_DecodeTimestamp, (UINT64)dts[k] * 333333);
+        if (!k) IMFSample_SetUINT32(s, &MFSampleExtension_CleanPoint, 1);
+        CHECK(IMFSinkWriter_WriteSample(w, i, s) == S_OK);
+        IMFSample_Release(s);
+    }
+    CHECK(IMFSinkWriter_Finalize(w) == S_OK);
+    MF_SINK_WRITER_STATISTICS st = { sizeof st };
+    CHECK(IMFSinkWriter_GetStatistics(w, i, &st) == S_OK && st.qwNumSamplesProcessed == 5);
+    IMFSinkWriter_Release(w);
+    IMFMediaType_Release(h264);
+    DeleteFileW(path);
+}
+
+/* review 205 M3: audio timestamps follow the input across gaps and ticks; Flush drops what the
+ * encoders hold */
+static void test_writer_audio_gaps(void)
+{
+    WCHAR path[MAX_PATH];
+    IMFSinkWriter *w = NULL;
+    DWORD i;
+    GetFullPathNameW(L"mfwriter_gap.mp4", MAX_PATH, path, NULL);
+    CHECK(MFCreateSinkWriterFromURL(path, NULL, NULL, &w) == S_OK && w);
+    if (!w) return;
+    IMFMediaType *aac = aac_type(), *pcm = audio_type(&MFAudioFormat_PCM, 44100, 2, 16);
+    CHECK(IMFSinkWriter_AddStream(w, aac, &i) == S_OK);
+    CHECK(IMFSinkWriter_SetInputMediaType(w, i, pcm, NULL) == S_OK);
+    CHECK(IMFSinkWriter_BeginWriting(w) == S_OK);
+    IMFSample *s = tone_at(0, 4410);   /* 0-0.1 s, nothing until 1 s (a silent loopback capture) */
+    CHECK(IMFSinkWriter_WriteSample(w, i, s) == S_OK); IMFSample_Release(s);
+    s = tone_at(10000000, 4410);
+    CHECK(IMFSinkWriter_WriteSample(w, i, s) == S_OK); IMFSample_Release(s);
+    CHECK(IMFSinkWriter_SendStreamTick(w, i, 11000000) == S_OK);
+    s = tone_at(15000000, 4410);
+    CHECK(IMFSinkWriter_WriteSample(w, i, s) == S_OK); IMFSample_Release(s);
+    CHECK(IMFSinkWriter_Finalize(w) == S_OK);
+    IMFSinkWriter_Release(w);
+    IMFSourceReader *r = NULL;
+    CHECK(MFCreateSourceReaderFromURL(path, NULL, &r) == S_OK && r);
+    if (r) {
+        LONGLONG last = 0;
+        int n = count_samples(r, MF_SOURCE_READER_FIRST_AUDIO_STREAM, &last);
+        CHECK(n >= 12 && n <= 18);
+        CHECK(first_ts >= -300000 && first_ts <= 300000);
+        CHECK(last >= 15000000 && last <= 16200000);   /* the third chunk ends at 1.6 s, not 0.3 s */
+        IMFSourceReader_Release(r);
+    }
+    DeleteFileW(path);
+    IMFMediaType_Release(aac); IMFMediaType_Release(pcm);
+
+    /* Flush: the frames the H.264 encoder holds (its look-ahead) do not come out later */
+    GetFullPathNameW(L"mfwriter_flush.mp4", MAX_PATH, path, NULL);
+    CHECK(MFCreateSinkWriterFromURL(path, NULL, NULL, &w) == S_OK && w);
+    if (!w) return;
+    IMFMediaType *h264 = h264_type(), *nv12 = video_type(&MFVideoFormat_NV12, 64, 48);
+    CHECK(IMFSinkWriter_AddStream(w, h264, &i) == S_OK);
+    CHECK(IMFSinkWriter_SetInputMediaType(w, i, nv12, NULL) == S_OK);
+    CHECK(IMFSinkWriter_BeginWriting(w) == S_OK);
+    for (int k = 0; k < 5; k++) { s = nv12_frame(k); CHECK(IMFSinkWriter_WriteSample(w, i, s) == S_OK); IMFSample_Release(s); }
+    MF_SINK_WRITER_STATISTICS st = { sizeof st };
+    for (int t = 0; t < 500 && IMFSinkWriter_GetStatistics(w, i, &st) == S_OK && st.qwNumSamplesEncoded < 5; t++) Sleep(10);
+    CHECK(st.qwNumSamplesEncoded == 5);   /* all in the encoder */
+    CHECK(IMFSinkWriter_Flush(w, i) == S_OK);
+    for (int k = 10; k < 15; k++) { s = nv12_frame(k); CHECK(IMFSinkWriter_WriteSample(w, i, s) == S_OK); IMFSample_Release(s); }
+    CHECK(IMFSinkWriter_Finalize(w) == S_OK);
+    IMFSinkWriter_Release(w);
+    r = NULL;
+    CHECK(MFCreateSourceReaderFromURL(path, NULL, &r) == S_OK && r);
+    if (r) {
+        CHECK(count_samples(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL) == 5);
+        CHECK(first_ts >= 10 * 333333 - 20000);
+        IMFSourceReader_Release(r);
+    }
+    DeleteFileW(path);
+    IMFMediaType_Release(h264); IMFMediaType_Release(nv12);
+}
+
+/* review 205 Lows: AAC bit rate with 16-bit types, PCM rate conversion, padded NV12 strides,
+ * a failed BeginWriting */
+static void test_writer_lows(void)
+{
+    WCHAR path[MAX_PATH];
+    IMFSinkWriter *w = NULL;
+    DWORD i;
+    MF_SINK_WRITER_STATISTICS st = { sizeof st };
+    /* L1: MF_MT_AUDIO_AVG_BYTES_PER_SECOND sets the AAC bit rate although the type has 16 bits */
+    GetFullPathNameW(L"mfwriter_rate.mp4", MAX_PATH, path, NULL);
+    CHECK(MFCreateSinkWriterFromURL(path, NULL, NULL, &w) == S_OK && w);
+    if (w) {
+        IMFMediaType *aac = aac_type(), *pcm = audio_type(&MFAudioFormat_PCM, 44100, 2, 16);
+        IMFMediaType_SetUINT32(aac, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 4000);   /* 32 kbit/s */
+        CHECK(IMFSinkWriter_AddStream(w, aac, &i) == S_OK);
+        CHECK(IMFSinkWriter_SetInputMediaType(w, i, pcm, NULL) == S_OK);
+        CHECK(IMFSinkWriter_BeginWriting(w) == S_OK);
+        for (int k = 0; k < 20; k++) { IMFSample *s = tone(k, 4410); CHECK(IMFSinkWriter_WriteSample(w, i, s) == S_OK); IMFSample_Release(s); }
+        CHECK(IMFSinkWriter_Finalize(w) == S_OK);
+        CHECK(IMFSinkWriter_GetStatistics(w, i, &st) == S_OK);
+        CHECK(st.qwByteCountProcessed > 2000 && st.qwByteCountProcessed < 12000);
+        IMFSinkWriter_Release(w);
+        IMFMediaType_Release(aac); IMFMediaType_Release(pcm);
+        DeleteFileW(path);
+    }
+    /* L8: 44.1 kHz PCM into a 48 kHz PCM WAVE file is converted, not relabelled */
+    GetFullPathNameW(L"mfwriter_rate.wav", MAX_PATH, path, NULL);
+    CHECK(MFCreateSinkWriterFromURL(path, NULL, NULL, &w) == S_OK && w);
+    if (w) {
+        IMFMediaType *out = audio_type(&MFAudioFormat_PCM, 48000, 2, 16), *pcm = audio_type(&MFAudioFormat_PCM, 44100, 2, 16);
+        CHECK(IMFSinkWriter_AddStream(w, out, &i) == S_OK);
+        CHECK(IMFSinkWriter_SetInputMediaType(w, i, pcm, NULL) == S_OK);
+        CHECK(IMFSinkWriter_BeginWriting(w) == S_OK);
+        for (int k = 0; k < 10; k++) { IMFSample *s = tone(k, 4410); CHECK(IMFSinkWriter_WriteSample(w, i, s) == S_OK); IMFSample_Release(s); }
+        CHECK(IMFSinkWriter_Finalize(w) == S_OK);
+        CHECK(IMFSinkWriter_GetStatistics(w, i, &st) == S_OK);
+        CHECK(st.qwByteCountProcessed >= 48000 * 4 - 4096 && st.qwByteCountProcessed <= 48000 * 4 + 4096);   /* 1 s at 48 kHz */
+        IMFSinkWriter_Release(w);
+        IMFMediaType_Release(out); IMFMediaType_Release(pcm);
+        DeleteFileW(path);
+    }
+    /* L5: NV12 with a padded stride needs the chroma rows at that stride too */
+    GetFullPathNameW(L"mfwriter_stride.mp4", MAX_PATH, path, NULL);
+    CHECK(MFCreateSinkWriterFromURL(path, NULL, NULL, &w) == S_OK && w);
+    if (w) {
+        IMFMediaType *h264 = h264_type(), *nv12 = video_type(&MFVideoFormat_NV12, 64, 48);
+        IMFMediaType_SetUINT32(nv12, &MF_MT_DEFAULT_STRIDE, 128);
+        CHECK(IMFSinkWriter_AddStream(w, h264, &i) == S_OK);
+        CHECK(IMFSinkWriter_SetInputMediaType(w, i, nv12, NULL) == S_OK);
+        CHECK(IMFSinkWriter_BeginWriting(w) == S_OK);
+        IMFMediaBuffer *b;
+        MFCreateMemoryBuffer(128 * 48 + 100, &b);   /* the luma rows, not the chroma ones */
+        IMFMediaBuffer_SetCurrentLength(b, 128 * 48 + 100);
+        IMFSample *s = make_sample(b, 0, 333333);
+        IMFMediaBuffer_Release(b);
+        CHECK(IMFSinkWriter_WriteSample(w, i, s) == S_OK);
+        IMFSample_Release(s);
+        CHECK(IMFSinkWriter_Finalize(w) == E_INVALIDARG);
+        IMFSinkWriter_Release(w);
+        IMFMediaType_Release(h264); IMFMediaType_Release(nv12);
+        DeleteFileW(path);
+    }
+    /* L3: BeginWriting that failed in the muxer (H.264 in ADTS) is not retried with duplicate streams */
+    GetFullPathNameW(L"mfwriter_fail.aac", MAX_PATH, path, NULL);
+    CHECK(MFCreateSinkWriterFromURL(path, NULL, NULL, &w) == S_OK && w);
+    if (w) {
+        IMFMediaType *pcm = h264_type();
+        CHECK(IMFSinkWriter_AddStream(w, pcm, &i) == S_OK);
+        HRESULT hr = IMFSinkWriter_BeginWriting(w);
+        CHECK(FAILED(hr));
+        if (FAILED(hr)) CHECK(IMFSinkWriter_BeginWriting(w) == MF_E_INVALIDREQUEST);
+        CHECK(IMFSinkWriter_Finalize(w) == MF_E_INVALIDREQUEST);
+        IMFSinkWriter_Release(w);
+        IMFMediaType_Release(pcm);
+        DeleteFileW(path);
+    }
+}
+
+int main(int argc, char **argv)
 {
     HMODULE mfplat = LoadLibraryA("mfplat.dll"), evr = LoadLibraryA("evr.dll");
     p2d = (create2d_t)(void *)GetProcAddress(mfplat, "MFCreate2DMediaBuffer");
@@ -374,13 +1082,26 @@ int main(void)
     ptracked = (tracked_t)(void *)GetProcAddress(mfplat, "MFCreateTrackedSample");
     pallocex = (allocator_t)(void *)GetProcAddress(mfplat, "MFCreateVideoSampleAllocatorEx");
     pallocevr = evr ? (allocator_t)(void *)GetProcAddress(evr, "MFCreateVideoSampleAllocator") : NULL;
+    IMFSinkWriter *w = (IMFSinkWriter *)1;
+    CHECK(MFCreateSinkWriterFromURL(L"mfwriter_early.mp4", NULL, NULL, &w) == MF_E_PLATFORM_NOT_INITIALIZED && !w);   /* before MFStartup */
     CHECK(MFStartup(MF_VERSION, MFSTARTUP_FULL) == S_OK);
     setvbuf(stdout, NULL, _IONBF, 0);
     test_2d_buffer();
     test_buffer_from_type();
     test_tracked_sample();
     test_allocator();
+    test_writer_args();
+    if (argc > 1 && !strcmp(argv[1], "media")) {
+        test_writer_mp4();
+        test_writer_converters();
+        test_writer_async();
+        test_writer_media_sink();
+        test_writer_callback_reentry();
+        test_writer_passthrough_dts();
+        test_writer_audio_gaps();
+        test_writer_lows();
+    }
     CHECK(MFShutdown() == S_OK);
-    if (!fails) printf("MFWRITER OK\n");
+    if (!fails) printf(argc > 1 ? "MFWRITER MEDIA OK\n" : "MFWRITER OK\n");
     return fails;
 }

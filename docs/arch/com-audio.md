@@ -213,7 +213,15 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
   grabber (callback at presentation time, or at once with `MF_SAMPLEGRABBERSINK_IGNORE_CLOCK`), the
   audio renderer on WASAPI (writes so each sample is heard at its time, volume and per-channel volume,
   end marker after the device drained) and the EVR painting RGB32 frames into the window with GDI
-  (letterboxed, `IMFVideoDisplayControl`). Not yet: the sink writer, D3D-aware MFTs and DXVA, the
+  (letterboxed, `IMFVideoDisplayControl`). The sink writer (`src/mfwriter.cpp`) encodes with libavcodec
+  (H.264 through libx264/OpenH264, AAC, ...; RGB/YUV/PCM input converted first) on a worker thread per
+  writer and muxes with libavformat into the URL's file or the application's byte stream (container
+  from `MF_TRANSCODE_CONTAINERTYPE` or the extension), or feeds an application's media sink on its
+  sample requests under the writer's clock; markers and `DoFinalize` complete through
+  `MF_SINK_WRITER_ASYNC_CALLBACK`. `src/mfbuffer.cpp`: system-memory 2D buffers (64/128-byte pitch,
+  contiguous copies), `MFCreateMediaBufferFromMediaType`, the video sample allocator over tracked
+  samples (textures of the DXGI manager's device, or 2D buffers). Not yet: the sink writer's encoders
+  as MFT objects (`GetTransformForStream`, `ICodecAPI`), hardware encoders, D3D-aware MFTs and DXVA, the
   presentation clock's `IMFTimer`, time-stretched audio at rates other than 1 (muted), tee nodes,
   custom EVR presenters/mixers, the audio renderer as time source (drift against the system clock).
 

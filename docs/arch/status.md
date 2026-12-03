@@ -116,7 +116,8 @@ checks on Weston; `make check32` runs the suite as 32-bit programs):
   xapofx; `IAudioMeterInformation`.
 - Windows.Gaming.Input (`wgi.cpp`), DirectInput (`dinput.cpp`), winmm joysticks (`winmm_joy.cpp`).
 - Media Foundation media session, sink writer and MFTs (`mfsession.cpp`, `mfsinks.cpp`,
-  `mftransform.cpp`).
+  `mftransform.cpp`, `mfwriter.cpp`); 2D buffers, tracked samples and the video sample allocator
+  (`mfbuffer.cpp`).
 - Media Foundation for game cutscenes: the DXGI device manager, DXGI surface buffers, the source reader
   into D3D11 textures and the media engine in frame-server mode (`mfdxgi.cpp`, `mfengine.cpp`).
 - DirectShow: filter graph manager, FFmpeg splitter, VMR-7/9 and EVR renderers, audio renderers,

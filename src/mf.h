@@ -465,6 +465,8 @@ HRESULT tt_mf_create_stream_descriptor(DWORD id, DWORD ntypes, IMFMediaType_ **t
 HRESULT tt_mf_create_presentation_descriptor(DWORD n, IMFStreamDescriptor_ **sds, IMFPresentationDescriptor_ **out);
 /* if `source` is a Titania media source: its URL (malloc'ed) or byte stream, to open a reader on */
 bool tt_mf_source_origin(tt::IUnknown *source, char **url, IMFByteStream_ **bs);
+/* MFCreateFile (MF_ACCESSMODE_*, MF_OPENMODE_*) */
+HRESULT tt_mf_create_file(DWORD access, DWORD mode, const WCHAR *url, IMFByteStream_ **out);
 /* mfreader.cpp: "file:///C:/a.mp4", "C:\\a.mp4" or a network URL -> what FFmpeg opens (malloc'ed) */
 char *tt_mf_unix_url(const WCHAR *url);
 /* a source reader on a Unix path/URL or a byte stream without MFStartup (wmvcore); its streams are the

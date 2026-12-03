@@ -327,6 +327,8 @@ static WINAPI HRESULT tt_MFCreateFile(DWORD access, DWORD mode, DWORD flags, con
     return hr;
 }
 
+HRESULT tt_mf_create_file(DWORD access, DWORD mode, const WCHAR *url, IMFByteStream_ **out) { return tt_MFCreateFile(access, mode, 0, url, out); }
+
 /* ------------------------------------------------------------------ byte streams over an IStream */
 
 namespace {

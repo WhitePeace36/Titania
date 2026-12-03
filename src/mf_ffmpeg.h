@@ -17,6 +17,8 @@ extern "C" {
 #include <libswresample/swresample.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/opt.h>
+#include <libavutil/audio_fifo.h>
 }
 #include <vector>
 
@@ -30,7 +32,13 @@ extern "C" {
     X(avu, av_mallocz) X(avu, av_channel_layout_default) X(avu, av_channel_layout_uninit) X(avu, av_channel_layout_copy) \
     X(avu, av_image_get_buffer_size) X(avu, av_image_fill_arrays) X(avu, av_image_fill_linesizes) X(avu, av_get_bytes_per_sample) \
     X(sws, sws_getContext) X(sws, sws_scale) X(sws, sws_freeContext) \
-    X(swr, swr_alloc_set_opts2) X(swr, swr_init) X(swr, swr_convert) X(swr, swr_free) X(swr, swr_get_out_samples)
+    X(swr, swr_alloc_set_opts2) X(swr, swr_init) X(swr, swr_convert) X(swr, swr_free) X(swr, swr_get_out_samples) X(swr, swr_get_delay) \
+    X(avf, avformat_alloc_output_context2) X(avf, avformat_new_stream) X(avf, avformat_write_header) \
+    X(avf, av_interleaved_write_frame) X(avf, av_write_trailer) X(avf, avformat_free_context) \
+    X(avc, avcodec_find_encoder) X(avc, avcodec_find_encoder_by_name) X(avc, avcodec_send_frame) X(avc, avcodec_receive_packet) \
+    X(avc, avcodec_parameters_from_context) X(avc, av_packet_rescale_ts) \
+    X(avu, av_frame_get_buffer) X(avu, av_opt_set) X(avu, av_rescale_q) X(avu, av_audio_fifo_alloc) X(avu, av_audio_fifo_write) \
+    X(avu, av_audio_fifo_read) X(avu, av_audio_fifo_size) X(avu, av_audio_fifo_free) X(avu, av_samples_set_silence)
 struct TtAv {
 #define TT_AV_DECL(lib, fn) decltype(&::fn) fn;
     TT_AV_FUNCS(TT_AV_DECL)
