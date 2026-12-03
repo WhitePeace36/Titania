@@ -1685,7 +1685,7 @@ static tt_module *map_pe(const char *path, DWORD *err)
     }
     /* relocations: a malformed block fails the load with STATUS_INVALID_IMAGE_FORMAT (ERROR_BAD_EXE_FORMAT) instead of
      * writing outside the image. The TLS directory is checked where it is registered (tls_dir_ok). */
-    int64_t delta = (int64_t)(uintptr_t)base - (int64_t)oh->ImageBase;
+    int64_t delta = (int64_t)((uint64_t)(uintptr_t)base - (uint64_t)oh->ImageBase);   /* wraps: an ImageBase past INT64_MAX (found by pe_fuzz) */
     if (delta && !apply_relocations(base, size, pe_dir(base, DIR_BASERELOC), (INT_PTR)delta)) {
         tt_log("%s: relocations outside the image\n", path);
         tt_vm_unmap(base, size);

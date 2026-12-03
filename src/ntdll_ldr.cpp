@@ -176,7 +176,7 @@ WINAPI USHORT *tt_LdrProcessRelocationBlock(void *page, UINT count, USHORT *relo
         case 0: break;                                                                     /* ABSOLUTE */
         case 1: *(SHORT *)(p + off) += (SHORT)(((ULONG_PTR)delta >> 16) & 0xFFFF); break;  /* HIGH */
         case 2: *(SHORT *)(p + off) += (SHORT)(delta & 0xFFFF); break;                     /* LOW */
-        case 3: *(LONG *)(p + off) += (LONG)delta; break;                                  /* HIGHLOW */
+        case 3: *(ULONG *)(p + off) += (ULONG)delta; break;                                /* HIGHLOW */
         case 4: {                                                                          /* HIGHADJ: the next entry is the low half */
             if (!count) return NULL;
             ULONG v = ((ULONG)*(USHORT *)(p + off) << 16) + (ULONG)(LONG)(SHORT)relocs[1] + (ULONG)delta + 0x8000;
@@ -184,7 +184,7 @@ WINAPI USHORT *tt_LdrProcessRelocationBlock(void *page, UINT count, USHORT *relo
             relocs++; count--;
             break;
         }
-        case 10: *(LONGLONG *)(p + off) += delta; break;                                   /* DIR64 */
+        case 10: *(ULONGLONG *)(p + off) += (ULONGLONG)delta; break;                       /* DIR64 */
         default: return NULL;
         }
         relocs++;

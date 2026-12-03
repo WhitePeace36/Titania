@@ -95,7 +95,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     tt_module m = {};
     m.base = base; m.size = isize; m.tls_index = -1;
     snprintf(m.name, sizeof m.name, "fuzz.dll");
-    INT_PTR delta = (INT_PTR)(uintptr_t)base - (INT_PTR)oh->ImageBase;
+    INT_PTR delta = (INT_PTR)((uintptr_t)base - (uintptr_t)oh->ImageBase);   /* as map_pe: wraps */
     if (apply_relocations(base, isize, pe_dir(base, DIR_BASERELOC), delta)) {
         tls_dir_ok(base, isize, pe_dir(base, DIR_TLS));
         exports(&m);
