@@ -141,6 +141,14 @@ SendNotifyMessage/SendMessageCallback (no waiting, FIFO sent-message queue), Get
 (Windows names per layout), StrFormatByteSize/KBSize families (exact digits, locale separators,
 StrFormatByteSizeA DWORD fix), OleTranslateColor, LineDDA, ResizePalette, SetMapperFlags.
 
+Since the census (N3, .NET 6-10): a builtin `activeds.dll` (ADs memory/string helpers, ADsSetLastError/
+ADsGetLastError, ADsEncodeBinaryData, ADsBuildVarArray*, ADsBuild/Free/EnumerateNext enumerators,
+ADsOpenObject/ADsGetObject through registered providers: the WiX 4 util custom action imports it), gdi32
+`GdiEntry13` (DdQueryDisplaySettingsUniqueness, WPF's renderer).
+Open (review 135 F7): on x64 the icu.dll functions that take callbacks (ucnv_setToUCallBack, u_enumCharTypes,
+ubidi_setClassCallback, utrace_setFunctions, u_setMemoryFunctions) pass the program's ms_abi callbacks to SysV ICU
+unwrapped; .NET does not use them.
+
 ## Ranked list for the next rounds
 
 1. crypt32 chains/CRLs/private keys + advapi32 CryptSetProvParam/CryptSignHashA (rows 2, 5)

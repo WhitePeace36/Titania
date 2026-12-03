@@ -47,8 +47,9 @@ src/cab.cpp             ^(msi|setupapi|redist|vcredist|Authenticode of Windows I
 src/lzx.cpp             ^(msi|setupapi|redist|vcredist|Authenticode of Windows Installer|compat)
 src/redist.cpp          ^(vcredist|redist|detach|msvcp140 shipped|install)
 src/redist_ui.cpp       ^(redist ui|builtinprog)
+src/activeds.cpp        ^(activeds)
 src/http.cpp            ^(WinINet|WinHTTP|msxml|crypt32|vcredist|redist)
-src/icu.cpp             ^(codepage|kernelext|usp10|crtconf|crtext|rtl|compat)
+src/icu.cpp             ^(codepage|kernelext|usp10|crtconf|crtext|rtl|compat|icu)
 src/kbdlayout.cpp       ^(keyboard|codepage editchar|rawinput|window|dinput|ime|wlhints)
 src/hotkey.cpp          ^comctl32
 src/listview.cpp        ^comctl32

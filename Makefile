@@ -195,7 +195,7 @@ DLLTOOL ?= x86_64-w64-mingw32-dlltool
 CLANG_TARGET := x86_64-w64-mingw32
 endif
 CLANG   ?= clang
-TESTS   := hello ansicompat codepage codepage_utf8 appmodel rtl dialog winmm midi mci d3dcompiler proton unixcall steamclient crtext crtconf console comrt dinput cursoricon winhier dbghelp compat atom dirwatch crt pathcch oleaut32 kernelext security msxml ntdll addrspace vm rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdifont gdiwl opengl threads files comm cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync sockmsg sockext sockrobust iphlpapi winhttpws wininet winhttp schannel authenticode services audio avrt msacm xinput hid display dwm pace combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink shelldefaults credman httpapi crypt32 bcrypt ncrypt xwindow msi msi_patch builtinprog wic richedit keyboard rawinput wlhints vcredist_fake webview2_fake vcredist_check redist_load redist_import redist_clr redist_physx redist_vc140 redist_sxsdll regenv redist_dx setupapi sxs redist_sxs redist_msxml exelib dpi dpi_pm dpi_sys msgqueue usp10 anticheat steambridge heapexec syscall perflib webview2 comlocal qwave mfengine amdlibs dshow wmvcore
+TESTS   := hello ansicompat codepage codepage_utf8 appmodel rtl dialog winmm midi mci d3dcompiler proton unixcall steamclient crtext crtconf console comrt dinput cursoricon winhier dbghelp compat atom dirwatch crt pathcch oleaut32 kernelext security msxml ntdll addrspace vm rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdifont gdiwl opengl threads files comm cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync sockmsg sockext sockrobust iphlpapi winhttpws wininet winhttp schannel authenticode services audio avrt msacm xinput hid display dwm pace combobox filedlg unload mfplat marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink shelldefaults credman httpapi crypt32 bcrypt ncrypt xwindow msi msi_patch builtinprog wic richedit keyboard rawinput wlhints vcredist_fake webview2_fake vcredist_check redist_load redist_import redist_clr redist_physx redist_vc140 redist_sxsdll regenv redist_dx setupapi sxs redist_sxs redist_msxml exelib dpi dpi_pm dpi_sys msgqueue usp10 anticheat steambridge heapexec syscall perflib webview2 comlocal qwave mfengine amdlibs dshow wmvcore activeds icu
 TEST_LIBS := -lqwave -llz32 -lshell32 -limm32 -lwininet -lwinhttp -lsecur32 -lwintrust -lopengl32 -lpdh -lversion -lmsimg32 -lmswsock -liphlpapi -lcomctl32 -ldwrite -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -lcrypt32 -ladvapi32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lhttpapi -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -lwbemuuid -luuid
 test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(if $(filter i386,$(ARCH)),$(BUILD)/tests/msvceh32.exe $(BUILD)/tests/seh32.exe $(BUILD)/tests/addrspace_laa.exe $(BUILD)/tests/addrspace_gui.exe,$(BUILD)/tests/seh.exe $(BUILD)/tests/vm_lowva.exe $(BUILD)/tests/msvceh64.exe $(BUILD)/tests/msvcp.exe $(BUILD)/tests/msvcp_native/msvcp_native.exe)
 # MSVC-ABI exception handling through msvcrt's x86 helpers: clang for i686-pc-windows-msvc + lld-link, no CRT
@@ -255,6 +255,7 @@ $(BUILD)/tests/ncrypt.exe: TEST_LIBS += -lncrypt
 $(BUILD)/tests/wic.exe: TEST_LIBS += -lwindowscodecs
 $(BUILD)/tests/gameinput.exe: TEST_LIBS += -lruntimeobject
 $(BUILD)/tests/redist_dx.exe: TEST_LIBS += -ld3dx9_43 -ld3dcompiler_43
+$(BUILD)/tests/activeds.exe: TEST_LIBS += -lactiveds -ladsiid
 $(BUILD)/tests/usp10.exe: TEST_LIBS += -lusp10
 $(BUILD)/tests/%.exe: tests/%.c tests/vk_common.h | $(BUILD)/tests
 	$(MINGW) -O2 -static -Ithird_party/vulkan -o $@ $< $(TEST_LIBS)
@@ -353,8 +354,14 @@ $(BUILD)/tests/imgcache.exe: tests/imgcache.c $(BUILD)/tests/imgcache_dll.dll | 
 $(BUILD)/tests/imgcache_dll.dll: tests/imgcache_dll.c | $(BUILD)/tests
 	$(MINGW) -O2 -shared -static -o $@ $<
 # loader search order: an empty DLL copied under system DLL names (tests/install.sh)
-$(BUILD)/tests/dllpath.exe: tests/dllpath.c $(BUILD)/tests/fakedll.dll | $(BUILD)/tests
+$(BUILD)/tests/dllpath.exe: tests/dllpath.c $(BUILD)/tests/fakedll.dll $(BUILD)/tests/altdir/altmain.dll | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
+# LoadLibraryEx(LOAD_WITH_ALTERED_SEARCH_PATH): a DLL and the DLL it imports, outside the program's directory
+$(BUILD)/tests/altdir/altmain.dll: tests/altsearch.c $(BUILD)/tests/fakedll.dll | $(BUILD)/tests
+	mkdir -p $(BUILD)/tests/altdir
+	$(MINGW) -O2 -shared -static -DDEP -o $(BUILD)/tests/altdir/altdep.dll $<
+	$(MINGW) -O2 -shared -static -o $@ $< $(BUILD)/tests/altdir/altdep.dll
+	$(MINGW) -O2 -shared -static -DAPP -o $(BUILD)/tests/altdir/altapp.dll $< $(BUILD)/tests/fakedll.dll
 $(BUILD)/tests/fakedll.dll: tests/fakedll_dll.c | $(BUILD)/tests
 	$(MINGW) -O2 -shared -static -o $@ $<
 # files: a loaded DLL is a running image (share modes, tests/files.c)

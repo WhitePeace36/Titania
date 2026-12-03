@@ -131,6 +131,8 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "wininet", "user32" }, { "urlmon", "user32" }, { "rpcrt4", "user32" },
     /* XML */
     { "xmllite", "user32" }, { "msxml3", "user32" }, { "msxml6", "user32" },
+    /* directory services (src/activeds.cpp) */
+    { "activeds", "user32" },
     { "lz32", "kernel32" }, { "icu", "kernel32" }, { "icuuc", "kernel32" }, { "icuin", "kernel32" }, { "normaliz", "kernel32" },
     /* graphics bridge */
     { "vulkan-1", "vulkan-1" }, { "winevulkan", "vulkan-1" },
@@ -987,17 +989,32 @@ bool tt_anticheat_bridge(const char *lname, const char *found, char *out, size_t
 /* the program's static imports are being resolved (tt_load_exe): an install that failed recently is shown
  * with Retry then (review 73b M2); a running program's LoadLibrary of it fails at once */
 static bool loading_exe_imports;
+/* The search of one LoadLibraryEx, for the DLL and every DLL loaded for it (thread-local, for the length of the load;
+ * a DllMain's own loads come after it and search as usual). load_flags 0: the standard search.
+ * LOAD_WITH_ALTERED_SEARCH_PATH (8): load_dir, the DLL's directory (host path), in place of the program's directory.
+ * LOAD_LIBRARY_SEARCH_* (0x100 DLL_LOAD_DIR: load_dir; 0x200 APPLICATION_DIR; 0x400 USER_DIRS: AddDllDirectory's;
+ * 0x800 SYSTEM32; 0x1000 DEFAULT_DIRS: the three): only those directories, not the current directory or PATH. System
+ * DLLs that are builtins are found whatever the flags, as Windows' KnownDLLs are; TITANIA_DLL_PATH and Proton's DXVK
+ * stand for system32. Bug: the flags were ignored, so .NET's WPF (wpfgfx_cor3.dll, loaded with ALTERED from the
+ * WindowsDesktop runtime's directory) did not find D3DCompiler_47_cor3.dll beside it (review N3). */
+static __thread const char *load_dir;
+static __thread DWORD load_flags;
 static bool search_dll(const char *name, char *out, size_t outsz)
 {
     char fname[128];
     snprintf(fname, sizeof fname, "%s", name);
     if (!strchr(fname, '.')) strncat(fname, ".dll", sizeof fname - strlen(fname) - 1);
-    if (tt_main_module && tt_main_module->unix_path) {
+    DWORD lf = load_flags & 0x1f00;
+    if (lf & 0x1000) lf |= 0xe00;
+    bool app_dir = lf ? (lf & 0x200) : !(load_flags & 8), user_dirs = !lf || (lf & 0x400), sys_dirs = !lf || (lf & 0x800);
+    if (load_dir && file_exists_ci(load_dir, fname, out, outsz)) return true;
+    if (tt_main_module && tt_main_module->unix_path && app_dir) {
         char dir[4096]; snprintf(dir, sizeof dir, "%s", tt_main_module->unix_path);
         char *sl = strrchr(dir, '/'); if (sl) *sl = 0;
         if (file_exists_ci(dir, fname, out, outsz)) return true;
     }
-    for (char *d : user_dll_dirs) if (d && file_exists_ci(d, fname, out, outsz)) return true;
+    if (user_dirs) for (char *d : user_dll_dirs) if (d && file_exists_ci(d, fname, out, outsz)) return true;
+    if (!sys_dirs) return false;
     if (tt_dll_path) {
         char *copy = strdup(tt_dll_path), *save = NULL;
         for (char *d = strtok_r(copy, ":", &save); d; d = strtok_r(NULL, ":", &save))
@@ -1012,6 +1029,7 @@ static bool search_dll(const char *name, char *out, size_t outsz)
      * x86 VC++ runtime live there, the 64-bit ones in system32 */
     char sys[4096]; snprintf(sys, sizeof sys, "%s/drive_c/windows/%s", tt_prefix, TT_64 ? "system32" : "SysWOW64");
     if (file_exists_ci(sys, fname, out, outsz)) return true;
+    if (lf) return search_wine_dll(fname, out, outsz);   /* no current directory, no PATH */
     if (file_exists_ci(".", fname, out, outsz)) return true;
     /* the standard search order ends with the directories in PATH (programs put their own bin there) */
     if (char *path = tt_env_get("PATH")) {
@@ -2529,10 +2547,17 @@ tt_module *tt_load_exe(const char *unix_path)
 
 /* ------------------------------------------------------------------ kernel32 module exports */
 
-static WINAPI HMODULE u8_LoadLibrary(LPCSTR name)
+/* dir (malloc'd, taken over) and flags: load_dir and load_flags for this load (LoadLibraryEx); NULL and 0 for the
+ * standard search, also when a DllMain loads another DLL after a load with flags */
+static WINAPI HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD flags = 0)
 {
     DWORD err = 0;
+    const char *prev_dir = load_dir;
+    DWORD prev_flags = load_flags;
+    load_dir = dir; load_flags = flags;
     tt_module *m = tt_load_library(name, &err);
+    load_dir = prev_dir; load_flags = prev_flags;
+    free(dir);
     if (!m) { TT_TRACE("LoadLibrary(%s) failed: %u\n", name ? name : "(null)", err); tt_set_last_error(err); return NULL; }
     pthread_mutex_lock(&tt_loader_lock);   /* recursive: m stays while its result is checked */
     tt_process_attach_all();
@@ -2615,7 +2640,22 @@ static bool free_datafile(HMODULE h)
 static WINAPI HMODULE u8_LoadLibraryEx(LPCSTR name, HANDLE f, DWORD flags) { (void)f;
     TT_TRACE("LoadLibraryEx(%s, %#x)\n", name ? name : "(null)", flags);
     if (name && (flags & 0x62 /* AS_DATAFILE(_EXCLUSIVE), AS_IMAGE_RESOURCE */)) return load_datafile(name, flags);
-    return u8_LoadLibrary(name); }
+    /* the search (see load_flags). As Windows (Wine's kernel32 module tests, which pass there): ALTERED with a
+     * LOAD_LIBRARY_SEARCH_* flag, and DLL_LOAD_DIR with a relative name ("x.dll", "foo\x.dll", "C:x.dll"), are
+     * ERROR_INVALID_PARAMETER; a name rooted on the current drive ("\dir\x.dll") is a full path for it, as are
+     * "C:\..." and UNC names (review 135 R2). ALTERED with a relative path is the standard search. */
+    bool qualified = name && ((isalpha((unsigned char)name[0]) && name[1] == ':' && (name[2] == '\\' || name[2] == '/')) ||
+                              name[0] == '\\' || name[0] == '/');
+    if (((flags & 8) && (flags & 0x1f00)) || ((flags & 0x100) && !qualified)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    char *dir = nullptr;
+    if (qualified && (flags & 0x108)) {
+        dir = tt_win_to_unix(name);
+        char *sl = dir ? strrchr(dir, '/') : nullptr;
+        if (sl && sl != dir) *sl = 0;
+        else { free(dir); dir = nullptr; }
+    }
+    return u8_LoadLibrary(name, dir, flags & (dir ? 0x1f08 : 0x1f00));
+}
 static WINAPI HMODULE tt_LoadLibraryExW(LPCWSTR name, HANDLE f, DWORD flags) { char *s = tt_w2u(name, -1); HMODULE h = u8_LoadLibraryEx(s, f, flags); free(s); return h; }
 /* LdrRegisterDllNotification: callbacks for DLLs loaded (after mapping and imports, before
  * DllMain) and unloaded (after DLL_PROCESS_DETACH, before the unmap), called with the loader lock

@@ -136,6 +136,25 @@ run "oleaut32 (BSTR, VARIANT, SAFEARRAY, dates)" "OLEAUT32 OK" env TITANIA_STRIC
 [ -f "$T/msvcp_native/msvcp_native.exe" ] && run "TITANIA_DLLOVERRIDES: names with .dll, any case, trailing *" "MSVCP OVERRIDE OK" env TITANIA_STRICT=1 "TITANIA_DLLOVERRIDES=d3d11=n;MSVCP140*.DLL,vcruntime140=B" ../titania msvcp_native/msvcp_native.exe builtin
 run "TITANIA_DLLOVERRIDES=...=n: no builtin fallback" "FAILED 126" env TITANIA_DLLOVERRIDES=d3dcompiler_47=n ../titania dllpath.exe d3dcompiler_47.dll
 run "TITANIA_DLLOVERRIDES does not affect system DLLs" "LOADED" env TITANIA_DLLOVERRIDES=kernel32=n ../titania dllpath.exe kernel32.dll
+# LoadLibraryEx(path, LOAD_WITH_ALTERED_SEARCH_PATH): the DLL's imports from its own directory (bug: the flag was ignored,
+# .NET's WPF did not find D3DCompiler_47_cor3.dll beside wpfgfx_cor3.dll, review N3); without the flag they are not found
+ALTD="Z:$(printf %s "$PWD/$T/altdir" | tr / '\\')"
+run "LoadLibraryEx LOAD_WITH_ALTERED_SEARCH_PATH: imports from the DLL's directory" "LOADED .*altdir.altmain.dll" ../titania dllpath.exe -x 8 "$ALTD\\altmain.dll"
+run "LoadLibraryEx LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: the same" "LOADED .*altdir.altmain.dll" ../titania dllpath.exe -x 100 "$ALTD\\altmain.dll"
+run "LoadLibrary without the flag: its import is not found" "FAILED 126" ../titania dllpath.exe "$ALTD\\altmain.dll"
+# as Windows (review 135): LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR searches only the DLL's directory (and the directories of the
+# other LOAD_LIBRARY_SEARCH_* flags given); ALTERED with a SEARCH flag, and DLL_LOAD_DIR with a relative name, are
+# ERROR_INVALID_PARAMETER
+run "LoadLibraryEx LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: not the program's directory" "FAILED 126" ../titania dllpath.exe -x 100 "$ALTD\\altapp.dll"
+run "LoadLibraryEx DLL_LOAD_DIR|DEFAULT_DIRS: the program's directory too" "LOADED .*altdir.altapp.dll" ../titania dllpath.exe -x 1100 "$ALTD\\altapp.dll"
+run "LoadLibraryEx DLL_LOAD_DIR|APPLICATION_DIR: the program's directory too" "LOADED .*altdir.altapp.dll" ../titania dllpath.exe -x 300 "$ALTD\\altapp.dll"
+run "LoadLibraryEx ALTERED|DLL_LOAD_DIR: ERROR_INVALID_PARAMETER" "FAILED 87" ../titania dllpath.exe -x 108 "$ALTD\\altmain.dll"
+run "LoadLibraryEx ALTERED|SEARCH_SYSTEM32: ERROR_INVALID_PARAMETER" "FAILED 87" ../titania dllpath.exe -x 808 kernel32.dll
+run "LoadLibraryEx DLL_LOAD_DIR with a relative name: ERROR_INVALID_PARAMETER" "FAILED 87" ../titania dllpath.exe -x 100 fakedll.dll
+run "LoadLibraryEx DLL_LOAD_DIR with a relative path or drive-relative name: ERROR_INVALID_PARAMETER" "FAILED 87.*FAILED 87" sh -c "../titania dllpath.exe -x 100 'altdir\\altmain.dll' 'C:altmain.dll' | tr -d '\\r' | tr '\\n' ."
+# a name rooted on the current drive is a full path for DLL_LOAD_DIR, as Windows (review 135 R2: Wine's module tests)
+run "LoadLibraryEx DLL_LOAD_DIR with a rooted name (\\dir\\x.dll): loaded, a missing one not found" "LOADED .*altdir.altmain.dll.*FAILED 126" sh -c "../titania dllpath.exe -x 100 '${ALTD#Z:}\\altmain.dll' '\\nonexistent\\nothere.dll' | tr -d '\\r' | tr '\\n' ."
+run "LoadLibraryEx SEARCH_SYSTEM32: not the program's directory" "FAILED 126" ../titania dllpath.exe -x 800 fakedll.dll
 # the fake D-Bus/sysfs services below say when they are ready (FAKE ... READY in their log): a fixed sleep
 # was too short on a loaded machine (filedlg: the portal was not on the bus yet, ~15 checks failed)
 # Microsoft's VC++ redistributable: the download/verify/cache/install logic on signed fixtures, then the real
@@ -380,6 +399,8 @@ run "sockets (TCP v4/v6, select, UDP, WSAPoll, DNS)" "SOCKETS OK" ../titania soc
 run "async sockets (event select, overlapped/IOCP, AcceptEx/ConnectEx, APCs)" "SOCKASYNC OK" ../titania sockasync.exe
 run "message sockets (WSAAsyncSelect, WSAAsyncGetXByY, wsock32 ordinals)" "SOCKMSG OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania sockmsg.exe
 run "qwave (qWAVE flows: handles, flow ids, DSCP marking through IP_TOS/IPV6_TCLASS, error codes)" "QWAVE OK" env TITANIA_STRICT=1 ../titania qwave.exe
+run "activeds (ADSI helpers: ordinals, memory and strings, per-thread last error, binary encoding, variant arrays, enumerators, no provider for a path)" "ACTIVEDS OK" env TITANIA_STRICT=1 ../titania activeds.exe
+run "icu (icu.dll: __cdecl on x86, casing, collation, default time zone)" "ICU OK" env TITANIA_STRICT=1 ../titania icu.exe
 run "Winsock follow-ups (shared socket handles, network events, select checks, extension functions)" "SOCKEXT OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sockext.exe
 run "Winsock robustness (bad pointers fail with WSAEFAULT, closesocket ends blocking calls, UDP and ICMP port unreachable)" "SOCKROBUST OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sockrobust.exe
 run "Directory change notifications (ReadDirectoryChangesW, FindFirstChangeNotification)" "DIRWATCH OK" ../titania dirwatch.exe

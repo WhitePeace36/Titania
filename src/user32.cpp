@@ -6503,6 +6503,13 @@ static WINAPI BOOL tt_EnumDisplaySettingsA(LPCSTR dev, DWORD idx, DEVMODEA *dm)
 }
 static WINAPI BOOL tt_EnumDisplaySettingsExA(LPCSTR dev, DWORD idx, DEVMODEA *dm, DWORD f) { (void)f; return tt_EnumDisplaySettingsA(dev, idx, dm); }
 
+/* gdi32 GdiEntry13 (DdQueryDisplaySettingsUniqueness, exported under that name only): a value that changes with every
+ * display mode change; WPF's renderer (wpfgfx) calls it unchecked, through GetProcAddress (bug: no export, a call of
+ * NULL, review N3) */
+static ULONG display_uniqueness = 1;
+static WINAPI ULONG tt_GdiEntry13(void) { return __atomic_load_n(&display_uniqueness, __ATOMIC_RELAXED); }
+TT_EXPORTS("gdi32", gdi_ddraw, TT_X(GdiEntry13))
+
 static WINAPI LONG tt_ChangeDisplaySettingsExW(LPCWSTR dev, DEVMODEW *dm, HWND h, DWORD flags, void *p)
 {
     (void)h; (void)p;
@@ -6516,6 +6523,7 @@ static WINAPI LONG tt_ChangeDisplaySettingsExW(LPCWSTR dev, DEVMODEW *dm, HWND h
     if (w == nw && hh == nh) w = hh = 0;
     if (m->emu_w == w && m->emu_h == hh) return 0;
     m->emu_w = w; m->emu_h = hh;
+    __atomic_add_fetch(&display_uniqueness, 1, __ATOMIC_RELAXED);
     TT_TRACE("display mode on %s: %dx%d (emulated via viewport)\n", m->name, w ? w : nw, hh ? hh : nh);
     /* notify all top-level windows */
     RECT r = monitor_rect(mon);

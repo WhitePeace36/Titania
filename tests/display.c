@@ -290,8 +290,36 @@ static void test_refresh_rates(void)
     CHECK(GetDeviceCaps((HDC)(ULONG_PTR)0xdead0, VREFRESH) == 0);
 }
 
+/* gdi32 GdiEntry13 (DdQueryDisplaySettingsUniqueness): WPF's renderer calls it unchecked through GetProcAddress (bug: no
+ * export, a call of NULL, review N3). The value changes with each display mode change, not with a CDS_TEST one.
+ * Windows exports it as GdiEntry13 only: the other name is not found. */
+static void test_display_uniqueness(void)
+{
+    HMODULE g = GetModuleHandleA("gdi32.dll");
+    ULONG (WINAPI *uniq)(void) = (ULONG (WINAPI *)(void))GetProcAddress(g, "GdiEntry13");
+    CHECK(uniq != NULL);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetProcAddress(g, "DdQueryDisplaySettingsUniqueness") && GetLastError() == ERROR_PROC_NOT_FOUND);
+    if (!uniq) return;
+    ULONG u = uniq();
+    CHECK(u != 0 && u == uniq());
+    DEVMODEA dm = { 0 };
+    dm.dmSize = sizeof dm;
+    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+    dm.dmPelsWidth = 640; dm.dmPelsHeight = 480;
+    CHECK(ChangeDisplaySettingsExA(NULL, &dm, NULL, CDS_TEST, NULL) == DISP_CHANGE_SUCCESSFUL);
+    CHECK(uniq() == u);
+    if (ChangeDisplaySettingsExA(NULL, &dm, NULL, 0, NULL) == DISP_CHANGE_SUCCESSFUL) {
+        ULONG v = uniq();
+        CHECK(v != u);
+        CHECK(ChangeDisplaySettingsExA(NULL, NULL, NULL, 0, NULL) == DISP_CHANGE_SUCCESSFUL);   /* back to the registry mode */
+        CHECK(uniq() != v);
+    }
+}
+
 int main(void)
 {
+    test_display_uniqueness();
     test_enum_display_devices();
     test_setupapi();
     test_display_config();
