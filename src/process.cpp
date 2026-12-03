@@ -1236,6 +1236,12 @@ static void thread_bind(tt_thread *t)
     /* signal alt stack: fault handlers build the SEH frame on the thread's own stack */
     stack_t ss = {}; ss.ss_sp = t->teb - ALTSTACK_SIZE; ss.ss_size = ALTSTACK_SIZE;
     sigaltstack(&ss, NULL);
+    /* system calls the program makes itself (syscall.cpp): Syscall User Dispatch on x86-64, after the alt stack
+     * (its SIGSYS handler runs there); WOW64's "call fs:[0xC0]" (WOW32Reserved) on i386 */
+    { extern void tt_syscall_thread_init(void); tt_syscall_thread_init(); }
+#ifndef __x86_64__
+    { extern void *tt_syscall_wow64_transition(void); *(void **)(t->teb + 0xC0) = tt_syscall_wow64_transition(); }
+#endif
     __atomic_store_n(&t->tid, (pid_t)syscall(SYS_gettid), __ATOMIC_RELEASE);   /* after GS: SuspendThread signals once it sees the tid */
     if (__builtin_expect(bind_delay_ms, 0)) {   /* the test hook (TitaniaRegionTest op 20): widen the window after the tid store */
         int ms = __atomic_exchange_n(&bind_delay_ms, 0, __ATOMIC_ACQ_REL);
@@ -1483,7 +1489,7 @@ static void *thread_trampoline(void *p)
         }
         code = start(arg);
     }
-    else code = t->exit_code;
+    else { extern void tt_syscall_pc_set(uintptr_t pc); tt_syscall_pc_set(0); code = t->exit_code; }   /* (selector at BLOCK: DLL_THREAD_DETACH runs the program's code) */
     t->exit_code = code;
     drop_live(t, code);
     tt_fls_thread_exit(t);
@@ -1934,6 +1940,10 @@ static bool pc_no_stop(void *uc)
      * modules; stopped there, the thread kept that lock and the suspender's next dlopen waited for good).
      * Still open: the constructors of the library being loaded run under that lock with the PC in the library. */
     if (at_syscall(uc, &caller)) return in_ranges(nostop, nnostop, caller) && (in_ranges(memcalls, nmemcalls, caller) || in_ranges(ldso_text, nldso_text, caller));
+    /* host code's system call repeated by tt_sud_host_entry (syscall.cpp), whose selector says ALLOW: on the
+     * call itself the same rule for the code that made it (ld.so's); anywhere else in it, a few instructions */
+    extern int tt_syscall_host_entry_pc(uintptr_t pc, uintptr_t *caller);
+    if (int h = tt_syscall_host_entry_pc(pc, &caller)) return h == 2 || in_ranges(memcalls, nmemcalls, caller) || in_ranges(ldso_text, nldso_text, caller);
 #ifndef __x86_64__
     /* in the vDSO's system-call stub, before or after the call itself (its pushes and pops): whoever called it
      * is not known from here. (Found by the suspend test: stopped on the way into malloc's munmap.) */
@@ -2263,6 +2273,8 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     }
     if (t->susp_dirty) {
         tt_context_to_ucontext(t->susp_ctx, ucv); t->susp_dirty = false;
+        /* (moved out of tt_sud_host_entry's window: the selector must not stay at ALLOW) */
+        { extern void tt_syscall_pc_set(uintptr_t pc); tt_syscall_pc_set(UC_PC(ucv)); }
         /* a context written back with the program counter it was shown: the overflow is still to come */
         if (at_overflow_return && t->so_slot && UC_PC(ucv) == (uintptr_t)t->so_ret) UC_PC_LV(ucv) = (greg_t)tt_stack_overflow_magic();
     }
@@ -2654,6 +2666,35 @@ static WINAPI LONG tt_TitaniaRegionTest(int op, DWORD arg)
         return (LONG)e;
     }
     if (op == 22) { __atomic_store_n(&create_fail_ms, (int)(arg > 5000 ? 5000 : arg ? arg : -1), __ATOMIC_RELEASE); return 0; }
+#ifdef __x86_64__
+    /* ops 40-42, direct system calls (syscall.cpp, tests/syscall.c). 40: a host thread started with every signal
+     * blocked gets a TEB (as a GL/Vulkan debug callback's thread does), then makes system calls outside libc (an
+     * inline one, ld.so's in a dlopen): 1 if it lived. 41: arg ms of host system calls outside libc (each one
+     * repeated by tt_sud_host_entry). 42: the low 32 bits of tt_sud_host_entry's address. */
+    if (op == 40) {
+        pthread_t th; sigset_t all, old; sigfillset(&all);
+        pthread_sigmask(SIG_SETMASK, &all, &old);
+        int ok = pthread_create(&th, NULL, [](void *) -> void * {
+            tt_ensure_thread();
+            long r;
+            __asm__ volatile("syscall" : "=a"(r) : "a"((long)SYS_getpid) : "rcx", "r11", "memory");
+            void *h = (dlopen)(dl_test_lib(), RTLD_NOW | RTLD_LOCAL);
+            if (h) (dlclose)(h);
+            return (void *)(uintptr_t)(r == getpid() && h);
+        }, NULL);
+        pthread_sigmask(SIG_SETMASK, &old, NULL);
+        void *res = NULL;
+        if (ok || pthread_join(th, &res)) return -1;
+        return (LONG)(uintptr_t)res;
+    }
+    if (op == 41) {
+        LONG n = 0;
+        for (uint64_t end = tt_monotonic_100ns() + (uint64_t)arg * 10000; tt_monotonic_100ns() < end; n++)
+            for (int k = 0; k < 64; k++) { long r; __asm__ volatile("syscall" : "=a"(r) : "a"((long)SYS_getppid) : "rcx", "r11", "memory"); }
+        return n;
+    }
+    if (op == 42) { extern char tt_sud_host_entry[]; return (LONG)(uint32_t)(uintptr_t)tt_sud_host_entry; }
+#endif
     return -1;
 }
 static WINAPI BOOL tt_GetThreadPriorityBoost(HANDLE h, BOOL *disabled)
@@ -3989,6 +4030,7 @@ int main(int argc, char **argv)
         char n[16]; snprintf(n, sizeof n, "%d", tt_ncpus()); tt_env_set("NUMBER_OF_PROCESSORS", n);
         *(ULONG *)(tt_peb + PEB_NumberOfProcessors) = (ULONG)tt_ncpus();
     }
+    { extern void tt_syscall_init(const char *exe); tt_syscall_init(exe_path); }   /* after KUSER_SHARED_DATA, before the first Windows thread */
     __atomic_store_n(&main_go, 1, __ATOMIC_RELEASE);
     tt_futex_wake(&main_go, 1);
     pthread_join(th, NULL);

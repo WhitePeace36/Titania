@@ -46,6 +46,7 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | I/O completion ports, overlapped file/pipe/socket I/O with cancel, named pipes (also across processes) | ✅ |
 | Directory change notifications: `ReadDirectoryChangesW` (sync, overlapped, IOCP, completion routines, subtrees), `FindFirstChangeNotification` on inotify | ✅ |
 | ntdll system calls (`Nt*` file, directory, registry, process, thread, memory classes); `SuspendThread`, `Get/SetThreadContext` | ✅ |
+| Direct system calls from game code and DRM (`syscall` with Windows numbers, ntdll stub bytes, WOW64 `fs:[0xC0]`; Linux 5.11+) | ✅ |
 | Security: tokens, SIDs, ACLs/aclapi, `AccessCheck`; CNG, CryptoAPI, crypt32 (system CA store), DPAPI | ✅ |
 | shlwapi `Path*`/`Str*`/`SH*`, rpcrt4 UUIDs, window stations/desktops | ✅ |
 | **GDI**: DCs, DIBs, blits/ROPs, shapes, regions, paths, mapping modes, alpha, FreeType text; window DCs presented through `wl_shm` | ✅ |

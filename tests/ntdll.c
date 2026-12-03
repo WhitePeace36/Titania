@@ -96,7 +96,7 @@ static DWORD WINAPI alert_thread(void *arg)
     return 0;
 }
 /* ---- the Linux affinity Titania leaves alone (src/process.cpp apply_thread) ----
- * raw Linux syscalls from the program (Titania does not intercept them): what taskset/gamemode would do */
+ * raw Linux syscalls from the program (run with TITANIA_SYSCALL_DISPATCH=0, run_tests.sh: otherwise a Windows system call): what taskset/gamemode would do */
 typedef struct { unsigned long long w[16]; } linux_cpus;   /* 1024 CPUs */
 static long long raw_sys3(long long n, long long a, long long b, long long c)
 {

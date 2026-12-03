@@ -124,7 +124,9 @@ static void cmd_eos_boot(int on, int own_dir)
     /* /proc/self/environ is the environment this process was started with, CreateProcess's own variable included:
      * the game below inherits it, with some other file at that descriptor number */
     CHECK(linux_env("TITANIA_SPAWN_FD") && atoi(linux_env("TITANIA_SPAWN_FD")) == 3);
-    /* a Linux system call from this Windows code runs as one */
+    /* a Linux system call from this Windows code runs as one (the bootstrapper has no Syscall User Dispatch; an
+     * ordinary program runs here with TITANIA_SYSCALL_DISPATCH=0, anticheat.sh: with it, the instruction is a Windows
+     * system call, tests/syscall.c) */
     CHECK((DWORD)raw(NR_getpid, 0, 0, 0, 0, 0, 0) == GetCurrentProcessId());
 #ifdef _WIN64
     /* ... and from a page the program maps for it high in the address space, as the real bootstrapper does: one

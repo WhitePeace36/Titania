@@ -813,6 +813,14 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
      * names the gate (0x29 << 3 | IDT); the code is read only to confirm, fault-safe (bug: a plain read of an
      * execute fault's pc faulted inside this handler and the process died instead of getting the violation). */
     uint16_t insn;
+    /* "int 0x2e" (#GP, error code 0x2e << 3 | IDT): Windows' other way into the kernel, a system call (syscall.cpp;
+     * Windows' stubs take it when KUSER_SHARED_DATA.SystemCall is set, as Titania's is) */
+    if (sig == SIGSEGV && si->si_code == SI_KERNEL && uc->uc_mcontext.gregs[REG_ERR] == 0x172
+        && tt_peek_u16((const void *)pc, &insn) && insn == 0x2ECD) {
+        extern void tt_syscall_redirect(void *uc, uintptr_t resume);
+        tt_syscall_redirect(uc, (uintptr_t)pc + 2);
+        return;
+    }
     if (sig == SIGSEGV && si->si_code == SI_KERNEL && uc->uc_mcontext.gregs[REG_ERR] == 0x14a
         && tt_peek_u16((const void *)pc, &insn) && insn == 0x29CD) {
         char msg[96] = "titania: __fastfail(0x", *p = msg + 22;
@@ -971,6 +979,19 @@ static WINAPI void __attribute__((noreturn)) tt_RtlExitUserThread(DWORD code)
     et(code);
     __builtin_unreachable();
 }
+/* NtContinue: the thread goes on with ctx (RtlRestoreContext's restore); alert: user APCs first, as NtTestAlert.
+ * Programs call it through a direct system call too (syscall.cpp). Bad pointer: STATUS_ACCESS_VIOLATION, as the
+ * kernel's probe of the record answers. */
+static WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert)
+{
+    size_t w;
+    if (!ctx || !tt_peek_word((const size_t *)ctx, &w) || !tt_peek_word((const size_t *)((const uint8_t *)ctx + sizeof *ctx - 8), &w))
+        return (NTSTATUS)0xC0000005;
+    if (alert) { typedef NTSTATUS (WINAPI *test_t)(void); if (test_t t = (test_t)tt_builtin_lookup("ntdll", "NtTestAlert")) t(); }
+    extern void tt_syscall_pc_set(uintptr_t pc);   /* syscall.cpp: the dispatch selector that goes with the new PC */
+    tt_syscall_pc_set((uintptr_t)ctx->Rip);
+    tt_RtlRestoreContext(ctx, NULL);
+}
 static CDECL void tt___fastfail(unsigned code) { tt_log("__fastfail(%u)\n", code); tt_exit_process((int)0xC0000409); }
 static WINAPI void tt_RaiseFailFastException(EXCEPTION_RECORD *r, CONTEXT *c, DWORD f) { (void)c; (void)f; tt_log("RaiseFailFastException(%#x)\n", r ? r->ExceptionCode : 0); tt_exit_process((int)0xC0000409); }
 
@@ -985,6 +1006,7 @@ TT_EXPORTS("kernel32", seh,
     { "RtlAddVectoredExceptionHandler", (void *)tt_AddVectoredExceptionHandler },
     { "RtlRemoveVectoredExceptionHandler", (void *)tt_RemoveVectoredExceptionHandler },
     TT_X(RtlExitUserThread), TT_X(RaiseFailFastException), TT_X(__C_specific_handler))
+TT_EXPORTS("ntdll", seh_nt, TT_X(NtContinue), { "ZwContinue", (void *)tt_NtContinue })
 
 TT_EXPORTS("msvcrt", seh_crt,
     TT_X(__C_specific_handler), { "_setjmp", (void *)tt__setjmp }, { "_setjmpex", (void *)tt__setjmp },

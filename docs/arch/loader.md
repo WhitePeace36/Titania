@@ -75,6 +75,8 @@ resolves imports, applies section protections, and handles:
   form "IAT entry == export-table address" see every import as hooked, and a hook patched into the
   export-table address is bypassed by imports. Making GetProcAddress and imports return the thunks
   would put an extra indirect jump on every call into the base DLLs, so it is not done.
+  Exception: ntdll's `Nt`/`Zw` system calls, which resolve everywhere to Windows-style stubs in the image
+  ([process.md](process.md#direct-system-calls-srcsyscallcpp)).
   Wine-internal names (`wine_*`, `__wine_*`, `wglWine*`) are resolved but never listed.
 - **Side-by-side assemblies** (`src/actctx.cpp`). A manifest's `dependentAssembly` entries bind
   DLL names to assemblies. An activation context (the program's `RT_MANIFEST` 1 or

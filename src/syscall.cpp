@@ -1,0 +1,589 @@
+/*
+ * Direct system calls: Windows programs that make system calls themselves (review G5).
+ *
+ * Games, launchers and DRM (Red Dead Redemption 2 and its launcher, Detroit: Become Human, Arxan- and
+ * Denuvo-protected code) execute the x86-64 "syscall" instruction with Windows' system call numbers instead of
+ * calling ntdll, read the numbers out of ntdll's Nt* stubs, copy a stub and run the copy, or jump to the
+ * "syscall" inside ntdll's stub ("indirect" system calls). Without help the instruction is a Linux system call
+ * with a wrong number. Three parts, all here (docs/arch/process.md "Direct system calls"):
+ *
+ *  - Syscall User Dispatch (Linux 5.11, prctl PR_SET_SYSCALL_USER_DISPATCH) on every thread that runs Windows
+ *    code (thread_bind: the main thread, CreateThread, the thread pool, host threads that get a TEB). A system
+ *    call made from outside the one address range the kernel lets through raises SIGSYS while the thread's
+ *    selector byte says BLOCK. The range is libc's code: nearly every system call of the runtime and of the host
+ *    libraries comes from there (Titania's own code makes none itself), so it costs the runtime nothing but the
+ *    kernel's check (measured +3-11 ns per Linux system call), and no builtin entry or return flips the selector:
+ *    it says BLOCK for the thread's whole life. The handler tells the two other kinds apart by the address:
+ *      * host code is an ELF object ld.so loaded or the vDSO; anything else is the program's (a PE module, a
+ *        builtin's image, any memory it runs code from): a Windows system call.
+ *        The thread leaves the handler into tt_sud_nt_entry, which calls the builtin Nt function of that number
+ *        with the Windows x64 convention (r10 = rcx, rdx, r8, r9, stack arguments as the stub's caller left them)
+ *        and continues after the instruction with the NTSTATUS in rax, as Windows' kernel does;
+ *      * host code that made its own system call (ld.so while it loads a library, the vDSO's fallback, a host
+ *        library's inline system call): tt_sud_host_entry repeats it with the selector at ALLOW for that one
+ *        instruction. About 0.7 us instead of 0.2 (steady state of a D3D11 game: none). Not with a clocksource the
+ *        vDSO cannot read (hpet, acpi_pm): every clock read is then a fallback, QueryPerformanceCounter included.
+ *        The selector follows the PC: a thread moved out of that window (SetThreadContext, NtContinue, exit)
+ *        gets BLOCK again (tt_syscall_pc_set), and SuspendThread stops there only on the call itself.
+ *    The handler only rewrites registers (async-signal-safe); the call itself runs on the thread's stack after
+ *    the signal returned, like a call the program made, with the program's signal mask.
+ *  - Stubs: ntdll's Nt and Zw exports (x86-64) are Windows' stubs at 32-byte steps, in number order:
+ *      00 4C 8B D1                   mov r10, rcx
+ *      03 B8 nn nn 00 00             mov eax, <number>
+ *      08 F6 04 25 08 03 FE 7F 01    test byte ptr [0x7FFE0308], 1     (KUSER_SHARED_DATA.SystemCall)
+ *      10 75 03                      jne 0x15
+ *      12 0F 05                      syscall
+ *      14 C3                         ret
+ *      15 EB 01                      jmp 0x18                          (Windows: int 0x2e)
+ *      17 C3                         ret
+ *      18 FF 24 25 <0x7FFE1000+8n>   jmp qword ptr [0x7FFE1000 + 8 * number]
+ *      1F C3                         ret
+ *    SystemCall is 1, as under Wine (whose stubs these follow), so a call takes the jne and jumps through the
+ *    table page at 0x7FFE1000 (in KUSER_SHARED_DATA's 64 KiB) straight into the builtin: two extra jumps, no
+ *    signal. The bytes up to 0x15 are Windows', where anti-tamper code reads the number and looks for the
+ *    "syscall; ret"; every jump is absolute, so a copied stub runs the same way, and an indirect system call
+ *    (a jump to stub + 0x12) takes the SIGSYS path. "int 0x2e" in the program's code is a system call too
+ *    (seh.cpp's fault handler sends it to tt_sud_nt_entry).
+ *  - The table: syscall_table.inc, Windows 10 2004-22H2's numbers (Titania reports 10.0.19045) with the argument
+ *    counts; a number Titania does not implement answers STATUS_NOT_IMPLEMENTED (logged once), an unknown
+ *    number or the second service table (win32k, bit 12) STATUS_INVALID_SYSTEM_SERVICE, as on Windows.
+ *
+ * Stubs exist for every number with a name (Windows has them all): unimplemented ones answer STATUS_NOT_IMPLEMENTED.
+ * Without Syscall User Dispatch (Linux before 5.11, TITANIA_SYSCALL_DISPATCH=0, the EOS anti-cheat bootstrapper,
+ * which makes Linux system calls of its own) the stubs still serve every call; only a "syscall" the program
+ * executes itself runs as a Linux system call, as before (one log line under TITANIA_DEBUG).
+ * 32-bit programs: WOW64's "call fs:[0xC0]" (TEB->WOW32Reserved, Wow64Transition) goes to tt_wow64_transition
+ * with the same table (their numbers are the 64-bit kernel's). 32-bit ntdll keeps plain exports.
+ */
+#include "titania.h"
+#include <dlfcn.h>
+#include <elf.h>
+#include <link.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <sys/auxv.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+#ifndef PR_SET_SYSCALL_USER_DISPATCH
+#define PR_SET_SYSCALL_USER_DISPATCH 59
+#define PR_SYS_DISPATCH_OFF 0
+#define PR_SYS_DISPATCH_ON 1
+#endif
+#ifndef SYS_USER_DISPATCH
+#define SYS_USER_DISPATCH 2   /* si_code of a SIGSYS from Syscall User Dispatch */
+#endif
+
+namespace {
+struct sc_entry { uint16_t num; int8_t nargs; bool stub; const char *name; };
+constexpr sc_entry sc_list[] = {
+#define TT_SYSCALL(n, name, a) { n, a, true, #name },
+#define TT_SYSCALL_NOSTUB(n, name, a) { n, a, false, #name },
+#include "syscall_table.inc"
+#undef TT_SYSCALL
+#undef TT_SYSCALL_NOSTUB
+};
+constexpr unsigned NSYS = sizeof sc_list / sizeof sc_list[0];
+constexpr bool numbered_in_order()
+{
+    for (unsigned i = 0; i < NSYS; i++) if (sc_list[i].num != i) return false;
+    return true;
+}
+static_assert(numbered_in_order(), "syscall_table.inc: one line per number, in order, from 0");
+static_assert(NSYS * 8 <= 0x1000, "the table page holds one pointer per number");
+constexpr NTSTATUS ST_NOT_IMPLEMENTED = (NTSTATUS)0xC0000002;
+}
+
+/* the dispatch table (tt_sud_nt_entry, tt_wow64_transition): the builtin of each number, NULL where there is none */
+extern "C" {
+__attribute__((visibility("hidden"))) void *tt_nt_syscall_fn[NSYS];
+__attribute__((visibility("hidden"))) uint8_t tt_nt_syscall_nargs[NSYS];
+__attribute__((visibility("hidden"))) extern const uint32_t tt_nt_syscall_count;
+const uint32_t tt_nt_syscall_count = NSYS;
+}
+static uint16_t by_name[NSYS];   /* sc_list indices sorted by name (tt_syscall_stub_index: no locks, no allocation) */
+static bool table_ready;
+
+/* a number without a builtin: STATUS_NOT_IMPLEMENTED, logged once per number */
+extern "C" __attribute__((visibility("hidden"))) WINAPI NTSTATUS tt_syscall_unimplemented(ULONG num)
+{
+    static uint64_t seen[(NSYS + 63) / 64];
+    if (num < NSYS && !(__atomic_fetch_or(&seen[num / 64], 1ull << (num % 64), __ATOMIC_RELAXED) & (1ull << (num % 64))))
+        tt_log("fixme: system call %#x (%s) is not implemented\n", num, sc_list[num].name);
+    return ST_NOT_IMPLEMENTED;
+}
+
+static void table_init(void)
+{
+    if (table_ready) return;
+    for (unsigned i = 0; i < NSYS; i++) {
+        tt_nt_syscall_fn[i] = tt_builtin_lookup("ntdll", sc_list[i].name);
+        int a = sc_list[i].nargs;
+        if (tt_nt_syscall_fn[i] && a < 0) { tt_log("syscall_table.inc: %s has no argument count\n", sc_list[i].name); a = 17; }
+        tt_nt_syscall_nargs[i] = (uint8_t)(a < 0 ? 0 : a);
+        by_name[i] = (uint16_t)i;
+    }
+    qsort(by_name, NSYS, sizeof by_name[0], [](const void *a, const void *b) {
+        return strcmp(sc_list[*(const uint16_t *)a].name, sc_list[*(const uint16_t *)b].name); });
+    table_ready = true;
+}
+
+/* The number of an Nt or Zw export (its stub in ntdll: every number with a name has one, as on Windows, so tools
+ * that sort the Zw exports by address get the numbers right), else -1. Async-signal-safe (the export directory is
+ * built in a fault handler). */
+int tt_syscall_stub_index(const char *name)
+{
+    if (!table_ready || !name || (strncmp(name, "Nt", 2) && strncmp(name, "Zw", 2))) return -1;
+    unsigned lo = 0, hi = NSYS;
+    while (lo < hi) {
+        unsigned mid = (lo + hi) / 2;
+        const char *n = sc_list[by_name[mid]].name;
+        int c = strcmp(n + 2, name + 2);   /* every name starts with "Nt" */
+        if (!c) return (int)by_name[mid];
+        if (c < 0) lo = mid + 1; else hi = mid;
+    }
+    return -1;
+}
+
+#ifdef __x86_64__
+/* ---- the stubs (x86-64) ---- */
+static const uintptr_t TABLE_PAGE = 0x7FFE1000;
+static bool stubs_on;
+bool tt_syscall_stubs_active(void) { return stubs_on; }
+size_t tt_syscall_stub_span(void) { return (NSYS * 32 + 0xFFF) & ~(size_t)0xFFF; }
+/* the stubs of every number into at (tt_syscall_stub_span() bytes). A number whose export is not a system call
+ * stub on Windows (NtQuerySystemTime) keeps its place with "mov eax, n; jmp [table]". */
+void tt_syscall_write_stubs(uint8_t *at)
+{
+    memset(at, 0xCC, tt_syscall_stub_span());
+    for (unsigned i = 0; i < NSYS; i++) {
+        uint8_t *s = at + i * 32;
+        static const uint8_t head[] = { 0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0, 0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01,
+                                        0x75, 0x03, 0x0F, 0x05, 0xC3, 0xEB, 0x01, 0xC3, 0xFF, 0x24, 0x25, 0, 0, 0, 0, 0xC3 };
+        static const uint8_t plain[] = { 0xB8, 0, 0, 0, 0, 0xFF, 0x24, 0x25, 0, 0, 0, 0 };
+        uint32_t n = i, slot = (uint32_t)(TABLE_PAGE + 8 * i);
+        if (sc_list[i].stub) { memcpy(s, head, 32); memcpy(s + 4, &n, 4); memcpy(s + 27, &slot, 4); }
+        else { memcpy(s, plain, sizeof plain); memcpy(s + 1, &n, 4); memcpy(s + 8, &slot, 4); }
+    }
+}
+/* the table's entry for a number without a builtin: the stubs leave the number in eax */
+extern "C" char tt_syscall_unimpl_stub[];
+__asm__(".pushsection .text\n"
+        ".globl tt_syscall_unimpl_stub\n.hidden tt_syscall_unimpl_stub\n.type tt_syscall_unimpl_stub,@function\n"
+        "tt_syscall_unimpl_stub:\n"
+        "    movl %eax, %ecx\n"
+        "    jmp tt_syscall_unimplemented\n"
+        ".size tt_syscall_unimpl_stub, .-tt_syscall_unimpl_stub\n"
+        ".popsection\n");
+/* ntdll's Nt and Zw names that no builtin exports: listed in the export directory (their stubs answer
+ * STATUS_NOT_IMPLEMENTED), as Windows has every one. The function only stands for the name: GetProcAddress, imports
+ * and the directory give the stub (loader.cpp). */
+static WINAPI NTSTATUS tt_syscall_unnamed(void) { return ST_NOT_IMPLEMENTED; }
+constexpr size_t names_len()
+{
+    size_t n = 0;
+    for (unsigned i = 0; i < NSYS; i++) { size_t l = 0; while (sc_list[i].name[l]) l++; n += 2 * (l + 1); }
+    return n;
+}
+static void unnamed_register(void)
+{
+    static char names[names_len()];
+    static tt_export ex[2 * NSYS];
+    static tt_export_table tab = { "ntdll", ex, 0, NULL };
+    size_t n = 0, at = 0;
+    for (unsigned i = 0; i < NSYS; i++)
+        for (char pre : { 'N', 'Z' }) {
+            char *nm = names + at;
+            size_t l = strlen(sc_list[i].name);
+            memcpy(nm, sc_list[i].name, l + 1);
+            nm[0] = pre; nm[1] = pre == 'N' ? 't' : 'w';
+            at += l + 1;
+            if (!tt_builtin_lookup("ntdll", nm)) ex[n++] = (tt_export){ nm, (void *)tt_syscall_unnamed };
+        }
+    tab.count = n;
+    if (n) tt_register_exports(&tab);
+}
+/* the table page at 0x7FFE1000 and KUSER_SHARED_DATA.SystemCall = 1; needs the page at 0x7FFE0000 */
+static void stubs_init(void)
+{
+    extern bool tt_kuser_page(void);
+    extern void tt_kuser_put32(size_t off, uint32_t v);
+    extern bool tt_kuser_reserved;   /* kernel32.cpp: the 64 KiB at 0x7FFE0000 are ours */
+    if (!tt_kuser_page()) return;
+    void *p = mmap((void *)TABLE_PAGE, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | (tt_kuser_reserved ? MAP_FIXED : MAP_FIXED_NOREPLACE), -1, 0);
+    if (p != (void *)TABLE_PAGE) {
+        if (p != MAP_FAILED) munmap(p, 0x1000);
+        TT_TRACE("syscall: 0x7FFE1000 not available: ntdll's Nt exports are the functions themselves\n");
+        return;
+    }
+    void **t = (void **)p;
+    for (unsigned i = 0; i < NSYS; i++) t[i] = tt_nt_syscall_fn[i] ? tt_nt_syscall_fn[i] : (void *)tt_syscall_unimpl_stub;
+    mprotect(p, 0x1000, PROT_READ);
+    tt_kuser_put32(0x308, 1);   /* SystemCall: the stubs take the jne */
+    unnamed_register();
+    stubs_on = true;
+}
+
+/* ---- Syscall User Dispatch (x86-64) ---- */
+/* tt_sud_resume: where host code goes on after its system call, a small stack (a signal delivered right after the
+ * SIGSYS handler returned, at the first instruction of tt_sud_host_entry, may make a host system call of its own:
+ * that SIGSYS nests); tt_sud_sp: its next free slot. The int 0x80 form keeps every register, so it has one slot. */
+enum { SUD_NEST = 8 };
+extern "C" {
+__attribute__((visibility("hidden"))) __thread uint8_t tt_sud_selector __attribute__((tls_model("local-exec")));
+__attribute__((visibility("hidden"))) __thread uintptr_t tt_sud_resume[SUD_NEST] __attribute__((tls_model("local-exec")));
+__attribute__((visibility("hidden"))) __thread uintptr_t *tt_sud_sp __attribute__((tls_model("local-exec")));
+__attribute__((visibility("hidden"))) __thread uintptr_t tt_sud_resume32 __attribute__((tls_model("local-exec")));
+extern char tt_sud_nt_entry[], tt_sud_host_entry[], tt_sud_host_entry_end[], tt_sud_host_syscall[], tt_sud_host_block[],
+    tt_sud_host_entry32[], tt_sud_host_entry32_end[], tt_sud_host_int80[], tt_sud_host_block32[];
+}
+/* tt_sud_nt_entry: a Windows system call, entered from the SIGSYS handler (or the fault handler for int 0x2e)
+ * with the program's registers: eax the number, rcx (= r10) rdx r8 r9 the first arguments, the rest at
+ * [rsp + 0x28] (the stub's caller's frame), r11 where the program continues. The resume address is pushed as a
+ * return address (the CFI shows the program's code as the caller), the stack arguments are copied below an
+ * aligned frame, the builtin is called (ms_abi: it keeps rbx, rbp, rdi, rsi, r12-r15, xmm6-15), rax holds its
+ * NTSTATUS on return. Windows' kernel takes the table from bit 12 and the index from bits 0-11. */
+__asm__(".pushsection .text\n"
+        ".globl tt_sud_nt_entry\n.hidden tt_sud_nt_entry\n.type tt_sud_nt_entry,@function\n"
+        "tt_sud_nt_entry:\n"
+        "    .cfi_startproc\n"
+        "    .cfi_def_cfa %rsp, 0\n"             /* the caller's frame is at rsp, its return address in r11 */
+        "    .cfi_register %rip, %r11\n"
+        "    pushq %r11\n"                       /* from here [rsp] is the return address */
+        "    .cfi_def_cfa_offset 8\n"
+        "    .cfi_offset %rip, -8\n"
+        "    pushq %rbp\n"
+        "    .cfi_adjust_cfa_offset 8\n"
+        "    .cfi_rel_offset %rbp, 0\n"
+        "    movq %rsp, %rbp\n"
+        "    .cfi_def_cfa_register %rbp\n"
+        "    testl $0x1000, %eax\n"              /* the second table (win32k): none */
+        "    jnz 3f\n"
+        "    movl %eax, %r10d\n"
+        "    andl $0xFFF, %r10d\n"
+        "    cmpl tt_nt_syscall_count(%rip), %r10d\n"
+        "    jae 3f\n"
+        "    leaq tt_nt_syscall_fn(%rip), %r11\n"
+        "    movq (%r11,%r10,8), %r11\n"
+        "    testq %r11, %r11\n"
+        "    jz 4f\n"
+        "    leaq tt_nt_syscall_nargs(%rip), %rax\n"
+        "    movzbl (%rax,%r10), %eax\n"
+        "    subl $4, %eax\n"                    /* stack arguments */
+        "    jbe 2f\n"
+        "    leaq 0x20(,%rax,8), %r10\n"
+        "    subq %r10, %rsp\n"
+        "    andq $-16, %rsp\n"
+        "1:  movq 0x30(%rbp,%rax,8), %r10\n"     /* argument 4+n: [entry rsp + 0x28 + 8 (n-1)] */
+        "    movq %r10, 0x18(%rsp,%rax,8)\n"
+        "    decl %eax\n"
+        "    jnz 1b\n"
+        "    jmp 5f\n"
+        "2:  subq $0x20, %rsp\n"
+        "    andq $-16, %rsp\n"
+        "5:  call *%r11\n"
+        "    movq %rbp, %rsp\n"
+        "    popq %rbp\n"
+        "    .cfi_def_cfa %rsp, 8\n"
+        "    ret\n"
+        "    .cfi_def_cfa %rbp, 16\n"
+        "3:  movl $0xC000001C, %eax\n"          /* STATUS_INVALID_SYSTEM_SERVICE */
+        "    popq %rbp\n"
+        "    .cfi_def_cfa %rsp, 8\n"
+        "    ret\n"
+        "    .cfi_def_cfa %rbp, 16\n"
+        "4:  movl %r10d, %ecx\n"
+        "    subq $0x20, %rsp\n"
+        "    andq $-16, %rsp\n"
+        "    call tt_syscall_unimplemented\n"
+        "    movq %rbp, %rsp\n"
+        "    popq %rbp\n"
+        "    .cfi_def_cfa %rsp, 8\n"
+        "    ret\n"
+        "    .cfi_endproc\n"
+        ".size tt_sud_nt_entry, .-tt_sud_nt_entry\n"
+        /* host code's own system call, again, with the selector at ALLOW from tt_sud_host_syscall up to
+         * tt_sud_host_block (the selector is a function of the PC: tt_syscall_pc_set). rcx and r11 are the syscall
+         * instruction's anyway; the flags and the stack (a leaf's red zone) are left alone. The resume address is
+         * read before the slot is given up, so a nested SIGSYS in between takes the next one. No caller to unwind
+         * to (rip undefined). The int 0x80 form keeps every register but its result: it jumps through the slot. */
+        ".globl tt_sud_host_entry\n.hidden tt_sud_host_entry\n.type tt_sud_host_entry,@function\n"
+        ".globl tt_sud_host_syscall\n.hidden tt_sud_host_syscall\n.globl tt_sud_host_block\n.hidden tt_sud_host_block\n"
+        ".globl tt_sud_host_entry_end\n.hidden tt_sud_host_entry_end\n"
+        "tt_sud_host_entry:\n"
+        "    .cfi_startproc\n"
+        "    .cfi_undefined %rip\n"
+        "    movb $0, %fs:tt_sud_selector@tpoff\n"
+        "tt_sud_host_syscall:\n"
+        "    syscall\n"
+        "    movq %fs:tt_sud_sp@tpoff, %r11\n"
+        "    movq -8(%r11), %rcx\n"
+        "    leaq -8(%r11), %r11\n"
+        "    movq %r11, %fs:tt_sud_sp@tpoff\n"
+        "tt_sud_host_block:\n"
+        "    movb $1, %fs:tt_sud_selector@tpoff\n"
+        "    jmp *%rcx\n"
+        "tt_sud_host_entry_end:\n"
+        "    .cfi_endproc\n"
+        ".size tt_sud_host_entry, .-tt_sud_host_entry\n"
+        ".globl tt_sud_host_entry32\n.hidden tt_sud_host_entry32\n.type tt_sud_host_entry32,@function\n"
+        ".globl tt_sud_host_int80\n.hidden tt_sud_host_int80\n.globl tt_sud_host_block32\n.hidden tt_sud_host_block32\n"
+        ".globl tt_sud_host_entry32_end\n.hidden tt_sud_host_entry32_end\n"
+        "tt_sud_host_entry32:\n"
+        "    .cfi_startproc\n"
+        "    .cfi_undefined %rip\n"
+        "    movb $0, %fs:tt_sud_selector@tpoff\n"
+        "tt_sud_host_int80:\n"
+        "    int $0x80\n"
+        "tt_sud_host_block32:\n"
+        "    movb $1, %fs:tt_sud_selector@tpoff\n"
+        "    jmp *%fs:tt_sud_resume32@tpoff\n"
+        "tt_sud_host_entry32_end:\n"
+        "    .cfi_endproc\n"
+        ".size tt_sud_host_entry32, .-tt_sud_host_entry32\n"
+        ".popsection\n");
+
+static bool sud_on;
+static uintptr_t sud_lo, sud_len;     /* the range the kernel lets through: libc's code */
+static uintptr_t vdso_lo, vdso_len;   /* the vDSO's code */
+static uintptr_t sud_restorer;        /* libc's __restore_rt */
+static struct sigaction prev_sigsys;
+
+static inline bool in_span(uintptr_t pc, const char *lo, const char *hi) { return pc - (uintptr_t)lo < (uintptr_t)(hi - lo); }
+/* The selector for a thread that goes on at pc: ALLOW only inside tt_sud_host_entry's window. A stopped thread
+ * whose context is replaced (SetThreadContext, a stop taken there by force), NtContinue, an exit through exit_jmp:
+ * the selector must not stay at ALLOW, or every later "syscall" of the program runs as a Linux system call with
+ * a Windows number. Async-signal-safe; the calling thread's own selector. */
+void tt_syscall_pc_set(uintptr_t pc)
+{
+    if (!sud_on) return;
+    bool allow = in_span(pc, tt_sud_host_syscall, tt_sud_host_block + 1) || in_span(pc, tt_sud_host_int80, tt_sud_host_block32 + 1);
+    __atomic_store_n(&tt_sud_selector, allow ? 0 : 1, __ATOMIC_RELAXED);
+}
+/* For SuspendThread's stop (process.cpp pc_no_stop) on the calling thread: 0 not in the host entries; 1 on their
+ * system call (about to make it, put back on it to restart it, or just returned from it), *caller the host code
+ * that made it; 2 anywhere else in them (a few instructions: ask again). */
+int tt_syscall_host_entry_pc(uintptr_t pc, uintptr_t *caller)
+{
+    if (in_span(pc, tt_sud_host_entry, tt_sud_host_entry_end)) {
+        if (pc != (uintptr_t)tt_sud_host_syscall && pc != (uintptr_t)tt_sud_host_syscall + 2) return 2;
+        uintptr_t *sp = tt_sud_sp;
+        *caller = sp && sp > tt_sud_resume ? sp[-1] - 2 : 0;
+        return 1;
+    }
+    if (in_span(pc, tt_sud_host_entry32, tt_sud_host_entry32_end)) {
+        if (pc != (uintptr_t)tt_sud_host_int80 && pc != (uintptr_t)tt_sud_host_int80 + 2) return 2;
+        *caller = tt_sud_resume32 - 2;
+        return 1;
+    }
+    return 0;
+}
+
+/* host code: an ELF object ld.so has loaded (Titania, libc, ld.so, host libraries; _dl_find_object takes no lock
+ * and is async-signal-safe) or the vDSO. Anything else is the program's: its modules, builtin images (ntdll's
+ * stubs), memory it allocated, the process heap, host memory it made executable. */
+static bool host_code(uintptr_t pc)
+{
+    if (pc - vdso_lo < vdso_len) return true;
+    struct dl_find_object o;
+    return _dl_find_object((void *)pc, &o) == 0;
+}
+/* Windows' system call from the program's code at pc (the address after the instruction): continue in
+ * tt_sud_nt_entry. Also the fault handler's way for "int 0x2e". */
+void tt_syscall_redirect(void *ucv, uintptr_t resume)
+{
+    greg_t *g = ((ucontext_t *)ucv)->uc_mcontext.gregs;
+    g[REG_RCX] = g[REG_R10];   /* argument 1: the stub's "mov r10, rcx" */
+    g[REG_R11] = (greg_t)resume;
+    g[REG_RIP] = (greg_t)(uintptr_t)tt_sud_nt_entry;
+}
+static void sigsys_handler(int sig, siginfo_t *si, void *ucv)
+{
+    ucontext_t *uc = (ucontext_t *)ucv;
+    if (si->si_code != SYS_USER_DISPATCH) {   /* not ours (seccomp, kill): what was there before */
+        if ((prev_sigsys.sa_flags & SA_SIGINFO) && prev_sigsys.sa_sigaction) { prev_sigsys.sa_sigaction(sig, si, ucv); return; }
+        if (prev_sigsys.sa_handler != SIG_DFL && prev_sigsys.sa_handler != SIG_IGN) { prev_sigsys.sa_handler(sig); return; }
+        if (prev_sigsys.sa_handler == SIG_IGN) return;
+        signal(SIGSYS, SIG_DFL);
+        raise(SIGSYS);
+        return;
+    }
+    greg_t *g = uc->uc_mcontext.gregs;
+    uintptr_t pc = (uintptr_t)g[REG_RIP];   /* after the instruction (2 bytes, either form) */
+    if (si->si_arch != 0xC000003E) {        /* int 0x80 (AUDIT_ARCH_I386): host code */
+        tt_sud_resume32 = pc;
+        g[REG_RIP] = (greg_t)(uintptr_t)tt_sud_host_entry32;
+        return;
+    }
+    if (!host_code(pc - 2)) { tt_syscall_redirect(ucv, pc); return; }
+    /* a host signal handler's own return (its restorer outside libc): libc's, which is inside the range and
+     * leaves the stack as it is (repeated in tt_sud_host_entry the call would never come back to reset the
+     * selector) */
+    if (g[REG_RAX] == SYS_rt_sigreturn && sud_restorer) { g[REG_RIP] = (greg_t)sud_restorer; return; }
+    uintptr_t *sp = tt_sud_sp;
+    if (!sp) sp = tt_sud_resume;
+    if (sp == tt_sud_resume + SUD_NEST) sp--;   /* (nested deeper than any signal handler goes: the newest wins) */
+    *sp = pc;
+    tt_sud_sp = sp + 1;
+    g[REG_RIP] = (greg_t)(uintptr_t)tt_sud_host_entry;
+}
+/* the executable segment of the object that holds addr */
+struct seg_find { uintptr_t addr, lo, hi; };
+static int seg_cb(struct dl_phdr_info *info, size_t, void *arg)
+{
+    seg_find *f = (seg_find *)arg;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X)) continue;
+        uintptr_t lo = info->dlpi_addr + ph->p_vaddr, hi = lo + ph->p_memsz;
+        if (f->addr >= lo && f->addr < hi) { f->lo = lo; f->hi = hi; return 1; }
+    }
+    return 0;
+}
+/* the vDSO's executable segment (its fallback system calls are host code) */
+static void vdso_range(void)
+{
+    const uint8_t *b = (const uint8_t *)getauxval(AT_SYSINFO_EHDR);
+    if (!b) return;
+    const ElfW(Ehdr) *eh = (const ElfW(Ehdr) *)b;
+    const ElfW(Phdr) *ph = (const ElfW(Phdr) *)(b + eh->e_phoff);
+    uintptr_t load = 0, lo = 0, hi = 0;
+    for (int i = 0; i < eh->e_phnum; i++) if (ph[i].p_type == PT_LOAD) { load = (uintptr_t)b - ph[i].p_vaddr + ph[i].p_offset; break; }
+    for (int i = 0; i < eh->e_phnum; i++) {
+        if (ph[i].p_type != PT_LOAD || !(ph[i].p_flags & PF_X)) continue;
+        uintptr_t l = load + ph[i].p_vaddr, h = l + ph[i].p_memsz;
+        if (!lo || l < lo) lo = l;
+        if (h > hi) hi = h;
+    }
+    vdso_lo = lo; vdso_len = hi - lo;
+}
+static void sud_init(const char *exe)
+{
+    const char *e = getenv("TITANIA_SYSCALL_DISPATCH");
+    if (e && !strcmp(e, "0")) { TT_TRACE("syscall: TITANIA_SYSCALL_DISPATCH=0: no Syscall User Dispatch\n"); return; }
+    extern int tt_anticheat_launcher(const char *unix_exe);   /* anticheat.cpp */
+    if (exe && tt_anticheat_launcher(exe) == 2) { TT_TRACE("syscall: the EOS bootstrapper makes Linux system calls: no Syscall User Dispatch\n"); return; }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = sigsys_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;   /* SA_ONSTACK: the program's stack may be at its end */
+    sigfillset(&sa.sa_mask);                 /* nothing nests into the few instructions of the handler */
+    if (sigaction(SIGSYS, &sa, &prev_sigsys)) return;
+    /* The range: the code of the library that holds the signal return trampoline (libc's __restore_rt: a
+     * sigreturn from outside the range would be dispatched itself) and the system call wrappers. */
+    struct sigaction now;
+    seg_find f = { 0, 0, 0 };
+    if (!sigaction(SIGSYS, NULL, &now) && now.sa_restorer) { f.addr = (uintptr_t)now.sa_restorer; dl_iterate_phdr(seg_cb, &f); }
+    seg_find g = { (uintptr_t)(void *)&syscall, 0, 0 };
+    dl_iterate_phdr(seg_cb, &g);
+    if (!f.lo || g.lo != f.lo) {
+        TT_TRACE("syscall: libc's code not found (restorer %p, syscall %p): no Syscall User Dispatch\n", (void *)f.addr, (void *)g.addr);
+        sigaction(SIGSYS, &prev_sigsys, NULL);
+        return;
+    }
+    sud_lo = f.lo; sud_len = f.hi - f.lo; sud_restorer = f.addr;
+    vdso_range();
+    /* Linux 5.11+: probe on this (host) thread, then off again */
+    static uint8_t probe = 0;   /* ALLOW */
+    if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, sud_lo, sud_len, &probe)) {
+        TT_TRACE("syscall: no Syscall User Dispatch (Linux 5.11+: %s): system calls the program makes itself run as Linux system calls\n", strerror(errno));
+        sigaction(SIGSYS, &prev_sigsys, NULL);
+        return;
+    }
+    prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+    sud_on = true;
+    TT_TRACE("syscall: Syscall User Dispatch on, libc's code %#lx-%#lx\n", (unsigned long)sud_lo, (unsigned long)(sud_lo + sud_len));
+}
+/* thread_bind (process.cpp): the calling thread runs Windows code from now on */
+void tt_syscall_thread_init(void)
+{
+    if (!sud_on) return;
+    /* A host thread given a TEB (a GL/Vulkan debug callback, unixlib) may have started with every signal blocked:
+     * with SIGSYS blocked, its next system call outside libc (ld.so in a dlopen, the vDSO's fallback) would kill
+     * the process (the kernel forces the signal, at its default action) */
+    sigset_t s; sigemptyset(&s); sigaddset(&s, SIGSYS);
+    pthread_sigmask(SIG_UNBLOCK, &s, NULL);
+    tt_sud_sp = tt_sud_resume;
+    tt_sud_selector = 1;   /* SYSCALL_DISPATCH_FILTER_BLOCK, for the thread's life */
+    if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, sud_lo, sud_len, &tt_sud_selector)) {
+        static int once;
+        if (!__atomic_exchange_n(&once, 1, __ATOMIC_RELAXED)) TT_TRACE("syscall: Syscall User Dispatch failed on a thread: %s\n", strerror(errno));
+    }
+}
+bool tt_syscall_dispatch_active(void) { return sud_on; }
+#else
+/* ---- WOW64's transition (i386): "call dword ptr fs:[0xC0]" with eax = the number, [esp] the return into the
+ * stub, [esp + 4] the stub's caller and the arguments from [esp + 8]. The builtins are stdcall: the arguments
+ * are pushed again, the builtin pops them, and the transition returns into the stub (which pops the originals). */
+extern "C" char tt_wow64_transition[];
+__asm__(".pushsection .text\n"
+        ".globl tt_wow64_transition\n.hidden tt_wow64_transition\n.type tt_wow64_transition,@function\n"
+        "tt_wow64_transition:\n"
+        "    .cfi_startproc\n"
+        "    pushl %ebp\n"
+        "    .cfi_adjust_cfa_offset 4\n"
+        "    .cfi_rel_offset %ebp, 0\n"
+        "    movl %esp, %ebp\n"
+        "    .cfi_def_cfa_register %ebp\n"
+        "    pushl %ebx\n"
+        "    .cfi_offset %ebx, -12\n"
+        "    call 6f\n"
+        "6:  popl %ebx\n"
+        "    addl $_GLOBAL_OFFSET_TABLE_+(.-6b), %ebx\n"
+        "    testl $0x1000, %eax\n"
+        "    jnz 3f\n"
+        "    andl $0xFFF, %eax\n"
+        "    cmpl tt_nt_syscall_count@GOTOFF(%ebx), %eax\n"
+        "    jae 3f\n"
+        "    movl tt_nt_syscall_fn@GOTOFF(%ebx,%eax,4), %edx\n"
+        "    testl %edx, %edx\n"
+        "    jz 4f\n"
+        "    movzbl tt_nt_syscall_nargs@GOTOFF(%ebx,%eax), %ecx\n"
+        "    andl $-16, %esp\n"
+        "    leal (,%ecx,4), %eax\n"
+        "    subl %eax, %esp\n"
+        "    andl $-16, %esp\n"
+        "    testl %ecx, %ecx\n"
+        "    jz 5f\n"
+        "1:  movl 8(%ebp,%ecx,4), %eax\n"       /* argument n: [ebp + 12 + 4 (n-1)] */
+        "    movl %eax, -4(%esp,%ecx,4)\n"
+        "    decl %ecx\n"
+        "    jnz 1b\n"
+        "5:  call *%edx\n"
+        "    jmp 7f\n"
+        "3:  movl $0xC000001C, %eax\n"          /* STATUS_INVALID_SYSTEM_SERVICE */
+        "    jmp 7f\n"
+        "4:  pushl %eax\n"
+        "    call tt_syscall_unimplemented\n"
+        "7:  movl -4(%ebp), %ebx\n"
+        "    movl %ebp, %esp\n"
+        "    popl %ebp\n"
+        "    .cfi_def_cfa %esp, 4\n"
+        "    ret\n"
+        "    .cfi_endproc\n"
+        ".size tt_wow64_transition, .-tt_wow64_transition\n"
+        ".popsection\n");
+void *tt_syscall_wow64_transition(void) { return tt_wow64_transition; }
+/* ntdll!Wow64Transition: the pointer Windows 10's WOW64 stubs call through (code that makes its own stubs reads it) */
+static void *wow64_transition_ptr = tt_wow64_transition;
+TT_EXPORTS("ntdll", syscall_wow64, { "Wow64Transition", (void *)&wow64_transition_ptr })
+void tt_syscall_thread_init(void) {}
+void tt_syscall_pc_set(uintptr_t) {}
+int tt_syscall_host_entry_pc(uintptr_t, uintptr_t *) { return 0; }
+bool tt_syscall_dispatch_active(void) { return false; }
+#endif
+
+/* process start (main, before the first Windows thread binds), after KUSER_SHARED_DATA */
+void tt_syscall_init(const char *exe)
+{
+    table_init();
+#ifdef __x86_64__
+    stubs_init();
+    sud_init(exe);
+#else
+    (void)exe;
+#endif
+}

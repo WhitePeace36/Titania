@@ -44,6 +44,9 @@ checks on Weston; `make check32` runs the suite as 32-bit programs):
   files directly (no share check).
 - `SuspendThread`: a real-time signal stops the thread in a handler that saves its CONTEXT
   (`GetThreadContext`/`SetThreadContext` work on it) until `ResumeThread`.
+- System calls the program makes itself (`syscall.cpp`): a `syscall`/`int 0x2e` with Windows 10's numbers
+  in the program's code (Syscall User Dispatch, Linux 5.11+), ntdll's `Nt`/`Zw` exports as Windows' stubs
+  (numbers readable, copies and indirect calls work), WOW64's `call fs:[0xC0]` in 32-bit programs.
 - ntdll system calls (`ntdll.cpp`), MSXML (`msxml.cpp`), OLE Automation, security, CNG,
   crypt32, DPAPI, shlwapi, rpcrt4. `GetProcAddress(kernel32, ...)` refuses names Windows
   exports only from kernelbase/API sets (`kernelbase_only.inc`, generated from Wine's specs).

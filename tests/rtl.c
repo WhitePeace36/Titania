@@ -1217,6 +1217,9 @@ static void *export_target(void *p)
 {
 #ifdef _WIN64
     static const BYTE jmp[8] = { 0xFF, 0x25, 0x02, 0x00, 0x00, 0x00, 0x0F, 0x0B };   /* jmp [rip+2]; ud2; then the address */
+    /* ntdll's Nt/Zw exports are Windows' system call stubs (src/syscall.cpp), not thunks: the export is the code */
+    static const BYTE stub[4] = { 0x4C, 0x8B, 0xD1, 0xB8 };   /* mov r10, rcx; mov eax, n */
+    if (p && (!memcmp(p, stub, 4) || ((BYTE *)p)[0] == 0xB8)) return p;   /* (0xB8: NtQuerySystemTime's "mov eax, n; jmp [table]") */
     if (!p || memcmp(p, jmp, 8)) return NULL;
     return *(void **)((BYTE *)p + 8);
 #else

@@ -118,6 +118,41 @@
   assuming the 64 KiB under `StackLimit` are writable; the zone is opened again when the thread ends
   (glibc reuses the stack).
 
+## Direct system calls (`src/syscall.cpp`)
+
+Games, launchers and DRM (RDR2, Detroit: Become Human) execute `syscall` with Windows' numbers, read the
+numbers from ntdll's stubs, run copies of them or jump to the `syscall` inside one.
+- **Syscall User Dispatch** (Linux 5.11) on every Windows thread (`thread_bind`). The one range the kernel lets
+  through is libc's code, where every Linux system call of the runtime comes from (Titania makes none itself;
+  the range must hold libc's signal return trampoline). The selector byte (local-exec TLS) says BLOCK for the
+  thread's life: no flip at builtin entries, so a builtin call costs nothing extra and a Linux system call the
+  kernel's check (+3-11 ns). Rejected: a flip at every PE/runtime transition (thousands of exports, callbacks,
+  APCs, exception dispatch; Wine has one dispatcher where Titania has none).
+- **SIGSYS**: from the program's code (anything but an ELF object ld.so loaded, `_dl_find_object`, and the vDSO;
+  no locks) the handler sends the
+  thread to `tt_sud_nt_entry`: the builtin of `eax & 0xFFF` with the Windows x64 convention (`r10`, `rdx`, `r8`,
+  `r9`, stack arguments copied by count), NTSTATUS in `rax`, back after the instruction. Bit 12 (win32k) and
+  unknown numbers: `STATUS_INVALID_SYSTEM_SERVICE`; known but unimplemented: `STATUS_NOT_IMPLEMENTED` (logged).
+  From host code (ld.so, the vDSO's fallback, a library's inline system call): `tt_sud_host_entry` repeats it
+  with the selector at ALLOW for one instruction (~0.7 us; a resume stack of 8 for nested SIGSYS). The selector
+  is a function of the PC (`tt_syscall_pc_set`): a stopped thread whose context is replaced, NtContinue and the
+  exit_jmp path reset it; SuspendThread stops in the host entry only on the call itself (ld.so's: busy). A host
+  `rt_sigreturn` goes to libc's `__restore_rt`. SIGSYS is unblocked on every bound thread (host threads given a
+  TEB may start with all signals blocked; a blocked SUD SIGSYS kills the process). `int 0x2e` in the program's
+  code takes the same way (seh.cpp). The handler only rewrites registers.
+- **Stubs**: ntdll's `Nt`/`Zw` exports (x86-64; imports, GetProcAddress and the export directory agree) are
+  32-byte stubs after the thunks, one per number (unimplemented ones too, exported, so sorting the Zw exports by
+  address gives the numbers), with Windows' bytes up to `syscall; ret`;
+  `KUSER_SHARED_DATA.SystemCall` is 1, so the `jne` leads to `jmp [0x7FFE1000 + 8n]` (a table page next to
+  KUSER_SHARED_DATA) into the builtin. Absolute, so a copy runs the same way.
+- **Numbers**: `src/syscall_table.inc`, Windows 10 2004-22H2 (Titania reports 19045), with argument counts.
+- **WOW64**: 32-bit `call fs:[0xC0]` (`WOW32Reserved`, also exported as `ntdll!Wow64Transition`) goes to
+  `tt_wow64_transition` (same table, stdcall).
+- Off: `TITANIA_SYSCALL_DISPATCH=0`, a kernel without it (one `TITANIA_DEBUG` line), the EOS anti-cheat
+  bootstrapper (it makes Linux system calls itself). Limits: a thread-creating `clone` outside libc on a Windows
+  thread is not supported; a host library that installs its own SIGSYS handler later takes dispatch over (as in
+  Wine); with a clocksource the vDSO cannot read every clock read pays the host round trip.
+
 ## Calling-convention bridging
 
 All exports are `__attribute__((ms_abi))`. Two details matter for performance:

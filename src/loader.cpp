@@ -690,6 +690,11 @@ static void dir_sort(const tt_export **ex, size_t *pos, size_t n)
 enum : uint32_t { LAZY_DIR_AT = 0x1000, LAZY_DIR_END = 0x100000, LAZY_THUNK = 16, LAZY_END = TT_64 ? 0x200000 : LAZY_DIR_END };
 struct lazy_dir { uint8_t *base; const char *lname; int state; };   /* state: 0 reserved, 1 building, 2 built */
 static lazy_dir lazy_dirs[3];
+#ifdef __x86_64__
+/* ntdll's system call stubs (base + LAZY_END, syscall.cpp), once its module has them */
+static uint8_t *ntdll_stubs;
+#endif
+int tt_syscall_stub_index(const char *name);
 static int lazy_dir_count;
 static uint8_t *scratch_map(size_t n) { void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); return p == MAP_FAILED ? NULL : (uint8_t *)p; }
 /* a private mapping p of `span` bytes, filled by the caller, moves over [at, at + span) in one step: a reader on
@@ -740,6 +745,8 @@ static bool lazy_dir_fill(const char *lname, const uint8_t *base, uint8_t *dir, 
             memcpy(thunks + i * LAZY_THUNK, jmp, 8);
             memcpy(thunks + i * LAZY_THUNK + 8, &fn, 8);
             f = LAZY_DIR_END + (uint32_t)(i * LAZY_THUNK);
+            int sn = base + LAZY_END == __atomic_load_n(&ntdll_stubs, __ATOMIC_ACQUIRE) ? tt_syscall_stub_index(sc.ex[i]->name) : -1;
+            if (sn >= 0) f = LAZY_END + 32u * (uint32_t)sn;   /* the system call stub, the address GetProcAddress gives */
 #else
             (void)thunks;
             f = (uint32_t)(uintptr_t)fn - (uint32_t)(uintptr_t)base;   /* base + RVA wraps around to the function */
@@ -808,6 +815,12 @@ static tt_module *builtin_module(const char *lname_noext)
     m->builtin_group = builtin_group(lname_noext);
     bool dir = has_export_dir(lname_noext) && lazy_dir_count < 3;
     m->size = dir ? (size_t)LAZY_END : 0x1000;
+#ifdef __x86_64__
+    /* ntdll's system call stubs after the thunks (syscall.cpp): built now, they are what Nt and Zw resolve to */
+    extern bool tt_syscall_stubs_active(void); extern size_t tt_syscall_stub_span(void); extern void tt_syscall_write_stubs(uint8_t *at);
+    bool stubs = dir && !strcmp(lname_noext, "ntdll") && tt_syscall_stubs_active();
+    if (stubs) m->size += tt_syscall_stub_span();
+#endif
     /* the header page (and the reservation for the directory): a module handle like any other (64 KiB boundary,
      * high, where Windows loads its system DLLs) and an image to VirtualQuery (bug: MEM_PRIVATE at any page address) */
     m->base = (uint8_t *)tt_vm_map(NULL, m->size, dir ? PROT_NONE : PROT_READ | PROT_WRITE, TT_VM_TOP_DOWN);
@@ -840,6 +853,18 @@ static tt_module *builtin_module(const char *lname_noext)
             nt->OptionalHeader.BaseOfCode = LAZY_DIR_END; nt->OptionalHeader.SizeOfCode = sec[1].VirtualSize;
             nt->FileHeader.NumberOfSections = 2;
             tt_memory_register(m->base + LAZY_DIR_END, LAZY_END - LAZY_DIR_END, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base);
+#ifdef __x86_64__
+            if (stubs) {
+                size_t span = tt_syscall_stub_span();
+                uint8_t *at = m->base + LAZY_END;
+                mprotect(at, span, PROT_READ | PROT_WRITE);
+                tt_syscall_write_stubs(at);
+                mprotect(at, span, PROT_READ | PROT_EXEC);
+                sec[1].VirtualSize += (DWORD)span; nt->OptionalHeader.SizeOfCode = sec[1].VirtualSize;
+                tt_memory_register(at, span, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base);
+                __atomic_store_n(&ntdll_stubs, at, __ATOMIC_RELEASE);
+            }
+#endif
         }
         nt->OptionalHeader.NumberOfRvaAndSizes = 16;
         nt->OptionalHeader.DataDirectory[DIR_EXPORT].VirtualAddress = LAZY_DIR_AT;
@@ -2062,6 +2087,14 @@ static bool steam_redirect(tt_module *m, const char *path)
 static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth)
 {
     if (m->builtin) {   /* builtin ordinal exports are registered as "#N" */
+#ifdef __x86_64__
+        if (name && m->base + LAZY_END == __atomic_load_n(&ntdll_stubs, __ATOMIC_ACQUIRE)) {   /* ntdll's Nt and Zw: their stubs */
+            void *fn = tt_builtin_lookup(m->name, name);   /* (NULL for a number without a builtin: its stub) */
+            int i = !fn || relay_wrap(fn, m->name, name, 0) == fn ? tt_syscall_stub_index(name) : -1;
+            if (i >= 0) return m->base + LAZY_END + 32 * i;
+            return relay_wrap(fn, m->name, name, 0);
+        }
+#endif
         if (name) return relay_wrap(tt_builtin_lookup(m->name, name), m->name, name, 0);
         char ord[8], *c = ord + sizeof ord; *--c = 0;   /* "#N" without snprintf */
         unsigned v = ordinal; do { *--c = (char)('0' + v % 10); v /= 10; } while (v);

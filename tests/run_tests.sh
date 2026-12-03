@@ -290,7 +290,9 @@ run "security with TITANIA_UAC=1 (UAC: the filtered administrator token, run lev
 run "security: RunAsInvoker starts a program with the filtered token in the default (elevated) mode" "UACCHILD FILTERED" sh -c '__COMPAT_LAYER=RunAsInvoker TITANIA_STRICT=1 ../titania uacchild.exe; [ $? = 1 ] && echo UACCHILD FILTERED' 
 run "security: Wine's user.wine.sd file security xattr (read what Wine wrote, ignore malformed ones, write Wine's layout)" "SDXATTR WINE LAYOUT OK" env TITANIA_UAC=0 python3 ../../tests/sd_xattr.py run   # owner BUILTIN\Administrators: elevated
 run "services (CreateService, a real service process, controls, DeleteService)" "SERVICES OK" env TITANIA_STRICT=1 ../titania services.exe
-run "ntdll (Nt file/directory/volume, system, process, thread, registry, waits)" "NTDLL OK" env TITANIA_STRICT=1 ../titania ntdll.exe
+# TITANIA_SYSCALL_DISPATCH=0: the affinity checks read the Linux affinity with Linux system calls from the program
+# (with dispatch on, the program's "syscall" is a Windows system call: syscall.exe)
+run "ntdll (Nt file/directory/volume, system, process, thread, registry, waits)" "NTDLL OK" env TITANIA_STRICT=1 TITANIA_SYSCALL_DISPATCH=0 ../titania ntdll.exe
 run "vm (64-bit layout: bottom-up placement below 8 TB, heaps, views, stacks; guard pages; image regions; placeholders)" "VM OK" env TITANIA_STRICT=1 ../titania vm.exe
 if [ -f vm_lowva.exe ]; then
     run "vm without /HIGHENTROPYVA (allocations start below 4 GiB)" "VM OK" env TITANIA_STRICT=1 ../titania vm_lowva.exe
@@ -313,6 +315,7 @@ if [ "$B" = build32 ]; then
     run "addrspace: the same for a GUI program on its own (no import of a graphics DLL, no TITANIA_PRELOAD_GPU)" "ADDRSPACE HOSTLIBS \(OK\|SKIP\)" ../titania addrspace_gui.exe hostlibs
 fi
 run "heapexec (HeapCreate(HEAP_CREATE_ENABLE_EXECUTE): blocks run code, as Mono's JIT needs for dynamic methods; other heaps stay non-executable)" "HEAPEXEC OK" env TITANIA_STRICT=1 ../titania heapexec.exe
+run "syscall (Windows system calls the program makes itself: syscall/int 0x2e with Windows numbers, ntdll's Nt stubs, copies, indirect calls; WOW64 call fs:[0xC0])" "SYSCALL OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania syscall.exe
 run "perflib (performance counter providers v2: counter sets, instances, values by reference and direct; error codes)" "PERFLIB OK" env TITANIA_STRICT=1 ../titania perflib.exe
 run "rpcrt4 (UUIDs, kernel32/kernelbase GetProcAddress split)" "RPCRT4 OK" env TITANIA_STRICT=1 ../titania rpcrt4.exe
 run "shlwapi (Path*, Str*, Url*, SH* registry, user-specific and shell keys, MIME database, file and memory streams, IStream_/IUnknown_ helpers, connection points, colors, wsprintf)" "SHLWAPI OK" env TITANIA_STRICT=1 ../titania shlwapi.exe

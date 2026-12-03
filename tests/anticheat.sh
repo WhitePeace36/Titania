@@ -157,19 +157,21 @@ for boot in start_protected_game.exe eos_by_resource.exe; do
 done
 out=$(run "$H" TITANIA_ANTICHEAT=1 -- anticheat.exe eos-parent "\"$(w "$T/game/start_protected_game.exe")\" eos-boot 1 0" "$(w "$T/elsewhere")")
 ck "EOS bootstrapper: a directory the caller names stays (review 88 L3)" '[ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
-out=$(run "$H" TITANIA_EAC=0 -- anticheat.exe eos-parent "\"$(w "$T/game/start_protected_game.exe")\" eos-boot 0 0" -)
+# an ordinary program's "syscall" is a Windows system call (src/syscall.cpp): the ordinary-program runs below make
+# Linux ones as test tooling, with Syscall User Dispatch off (the bootstrapper itself has it off by itself)
+out=$(run "$H" TITANIA_EAC=0 TITANIA_SYSCALL_DISPATCH=0 -- anticheat.exe eos-parent "\"$(w "$T/game/start_protected_game.exe")\" eos-boot 0 0" -)
 ck "EOS bootstrapper with TITANIA_EAC=0: an ordinary program" '[ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
-out=$(run "$H" TITANIA_ANTICHEAT=1 -- anticheat.exe eos-parent "\"$(w "$T/game/anticheat_other.exe")\" eos-boot 0 0" -)
+out=$(run "$H" TITANIA_ANTICHEAT=1 TITANIA_SYSCALL_DISPATCH=0 -- anticheat.exe eos-parent "\"$(w "$T/game/anticheat_other.exe")\" eos-boot 0 0" -)
 ck "another program is not the bootstrapper" '[ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
 # on by default: the bootstrapper by its version resource with no variable set; only BattlEye on: an ordinary program
 out=$(run "$H" -- anticheat.exe eos-parent "\"$(w "$T/game/eos_by_resource.exe")\" eos-boot 1 1" -)
 ck "EOS bootstrapper with no variable set" '[ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
-out=$(run "$H" TITANIA_EAC=0 TITANIA_BATTLEYE=1 -- anticheat.exe eos-parent "\"$(w "$T/game/eos_by_resource.exe")\" eos-boot 0 0" -)
+out=$(run "$H" TITANIA_EAC=0 TITANIA_BATTLEYE=1 TITANIA_SYSCALL_DISPATCH=0 -- anticheat.exe eos-parent "\"$(w "$T/game/eos_by_resource.exe")\" eos-boot 0 0" -)
 ck "EOS bootstrapper with only BattlEye on: an ordinary program" '[ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
 # a bootstrapper by version resource without the "EasyAntiCheat" directory beside it (all its real ones have it) is
 # not looked at: an ordinary program pays one stat(), not a read of its resources
 mkdir -p "$T/game-nodir"; cp "$FIX/anticheat_eos.exe" "$T/game-nodir/eos_by_resource.exe"
-out=$(run "$H" -- anticheat.exe eos-parent "\"$(w "$T/game-nodir/eos_by_resource.exe")\" eos-boot 0 0" -)
+out=$(run "$H" TITANIA_SYSCALL_DISPATCH=0 -- anticheat.exe eos-parent "\"$(w "$T/game-nodir/eos_by_resource.exe")\" eos-boot 0 0" -)
 ck "a bootstrapper image without the EasyAntiCheat directory: an ordinary program" '[ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
 # 10. BattlEye: the runtime's beclient bridge (laid out like Steam app 1161040: v1/lib64/wine/beclient_x64.dll and
 #     .so, the Linux client at the top) is preferred whenever the runtime is there (Proton's beclient=b,n); its Linux
@@ -249,7 +251,8 @@ else echo "  (skipped: no unprivileged mount namespace for the noexec case)"; fi
 out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere -- anticheat.exe eacpid 1); f=$(printf "%s" "$out" | sed -n 's/^EACPID //p')
 ck "EOS game: the pid record exists while it runs and is gone after the exit" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && [ -n "$f" ] && [ ! -e "$f" ]'
 for what in fifo link; do   # review 102 F4: a FIFO or a hard link under the record's name
-    out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere -- anticheat.exe eacpid-plant $what)
+    # (the planting is done with Linux system calls from the test program: Syscall User Dispatch off)
+    out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere TITANIA_SYSCALL_DISPATCH=0 -- anticheat.exe eacpid-plant $what)
     ck "EOS game: a $what under the record's name is replaced, nothing hangs, nothing else is written" '! printf "%s" "$out" | grep -q FAIL && [ "$(printf "%s" "$out" | grep -c "^ANTICHEAT OK")" -eq 2 ]'
 done
 out=$(run "$EMPTY" EAC_LAUNCHERDIR=/nowhere -- anticheat.exe eacpid 1); f=$(printf "%s" "$out" | sed -n 's/^EACPID //p')
@@ -264,10 +267,11 @@ ck "no pid record for a program the bootstrapper did not start" 'printf "%s" "$o
 #     argument is skipped and the DOS path names the program (bug: "cannot read .../wine64", the game never started)
 WL=$T/wine/lib/wine/$WARCH-unix; mkdir -p "$WL"; ln "$R" "$WL/wine64-preloader" 2>/dev/null || cp "$R" "$WL/wine64-preloader"; cp "$(dirname "$R")/ntdll.so" "$WL/"
 EXE=$(w "$(cd "$B/tests" && pwd)/anticheat.exe")
-out=$(cd "$T" && HOME="$EMPTY" "$WL/wine64-preloader" "$WL/wine64" "$EXE" cmdline one "two words" 2>"$T/err" | tr -d '\r')
+# (cmdline reads /proc/self/exe with a Linux system call from the program: Syscall User Dispatch off for ordinary programs)
+out=$(cd "$T" && HOME="$EMPTY" TITANIA_SYSCALL_DISPATCH=0 "$WL/wine64-preloader" "$WL/wine64" "$EXE" cmdline one "two words" 2>"$T/err" | tr -d '\r')
 ck "wine64-preloader wine64 Z:\\...\\x.exe: the program runs with its own arguments" 'printf "%s" "$out" | grep -qi "^MODULE Z:.*anticheat.exe$" && printf "%s" "$out" | grep -q "^ARGC 2$" && ! printf "%s" "$out" | grep -q "wine64[^-]"'
 for l in wine wine64; do
-    out=$(cd "$B/tests" && HOME="$EMPTY" "$WL/wine64-preloader" "$WL/$l" anticheat.exe cmdline x 2>"$T/err" | tr -d '\r')
+    out=$(cd "$B/tests" && HOME="$EMPTY" TITANIA_SYSCALL_DISPATCH=0 "$WL/wine64-preloader" "$WL/$l" anticheat.exe cmdline x 2>"$T/err" | tr -d '\r')
     ck "preloader + $l + a Linux path" 'printf "%s" "$out" | grep -q "^ARGC 1$"'
 done
 # only a preloader name drops a loader argument; "titania wine64 ..." still names a program called wine64
@@ -290,9 +294,9 @@ out=$(cd "$T/game" && HOME="$EMPTY" "$R" "$BOOT" cmdline a 2>"$T/err" | tr -d '\
 if [ "$WARCH" = x86_64 ]; then
     ck "EOS bootstrapper with no variable set: runs as wine64-preloader" 'printf "%s" "$out" | grep -q "^SELF $(dirname "$R")/wine64-preloader$" && printf "%s" "$out" | grep -q "^ARGC 1$"'
 fi
-out=$(cd "$T/game" && HOME="$EMPTY" TITANIA_EAC=0 "$R" "$BOOT" cmdline 2>"$T/err" | tr -d '\r')
+out=$(cd "$T/game" && HOME="$EMPTY" TITANIA_EAC=0 TITANIA_SYSCALL_DISPATCH=0 "$R" "$BOOT" cmdline 2>"$T/err" | tr -d '\r')
 ck "EOS bootstrapper with TITANIA_EAC=0: the runtime's own name" 'printf "%s" "$out" | grep -q "^SELF $R$"'
-out=$(cd "$B/tests" && HOME="$EMPTY" "$R" anticheat.exe cmdline 2>"$T/err" | tr -d '\r')
+out=$(cd "$B/tests" && HOME="$EMPTY" TITANIA_SYSCALL_DISPATCH=0 "$R" anticheat.exe cmdline 2>"$T/err" | tr -d '\r')
 ck "another program (Easy Anti-Cheat on by default): the runtime's own name" 'printf "%s" "$out" | grep -q "^SELF $R$"'
 RD=$T/rt; mkdir -p "$RD"; cp "$R" "$RD/titania"; cp "$(dirname "$R")/ntdll.so" "$RD/"
 out=$(cd "$T/game" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 "$RD/titania" "$BOOT" cmdline 2>"$T/err" | tr -d '\r')

@@ -235,6 +235,10 @@ static void suspend_test_init(void)
     pthread_attr_destroy(&a);
 }
 
+/* syscall.cpp: the page is there (tt_kuser_init mapped it), and a field set once at start (SystemCall) */
+bool tt_kuser_page(void) { return rw != nullptr; }
+void tt_kuser_put32(size_t off, uint32_t v) { if (rw && off + 4 <= 4096) __atomic_store_n((uint32_t *)(rw + off), v, __ATOMIC_RELEASE); }
+
 /* process start, before the image is loaded */
 void tt_kuser_init(void)
 {

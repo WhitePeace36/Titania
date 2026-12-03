@@ -17,6 +17,7 @@ src/kernel32.cpp        FULL
 src/process.cpp         FULL
 src/hbroker.cpp         FULL
 src/kuser.cpp           FULL
+src/syscall*            FULL
 src/msvcrt.cpp          FULL
 src/unixlib*            FULL
 gen/*                   FULL

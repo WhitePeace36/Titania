@@ -1,0 +1,354 @@
+/* System calls a program makes itself, bypassing ntdll's functions (review G5; src/syscall.cpp).
+ * Games, launchers and DRM (Red Dead Redemption 2, Detroit: Become Human) execute "syscall" with Windows'
+ * system call numbers, read the numbers from ntdll's Nt* stubs, run copies of the stubs or jump to the
+ * "syscall" inside a stub. 32-bit programs do the same through WOW64's "call dword ptr fs:[0xC0]".
+ * Bug: the instruction ran as a Linux system call with the Windows number (0x19, NtQueryInformationProcess, is
+ * Linux's mremap), ntdll's exports were Titania's functions without stub bytes, and fs:[0xC0] was NULL. */
+#include <windows.h>
+#include <stdio.h>
+#include <string.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+#define CHECKX(v, want) do { ULONG_PTR v_ = (ULONG_PTR)(v), w_ = (ULONG_PTR)(want); if (v_ != w_) { printf("FAIL line %d: %s = %#lx, want %#lx\n", __LINE__, #v, (unsigned long)v_, (unsigned long)w_); fails++; } } while (0)
+
+typedef LONG NTSTATUS;
+#define ST_SUCCESS 0
+#define ST_INVALID_HANDLE ((NTSTATUS)0xC0000008)
+#define ST_INVALID_SYSTEM_SERVICE ((NTSTATUS)0xC000001C)
+#define ST_NOT_IMPLEMENTED ((NTSTATUS)0xC0000002)
+#define ST_INFO_LENGTH_MISMATCH ((NTSTATUS)0xC0000004)
+typedef struct { NTSTATUS ExitStatus; void *PebBaseAddress; ULONG_PTR AffinityMask; LONG BasePriority; ULONG_PTR UniqueProcessId, InheritedFrom; } PBI;
+typedef struct { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; SIZE_T RegionSize; DWORD State, Protect, Type; } MBI;
+
+/* Windows 10 2004-22H2 numbers (the same on every x64 build since Windows 8 for these) */
+enum { N_WAIT_SINGLE = 0x04, N_CLOSE = 0x0F, N_ALLOC = 0x18, N_QUERY_PROCESS = 0x19, N_FREE = 0x1E, N_QUERY_VM = 0x23,
+       N_ACCEPT_CONNECT_PORT = 0x02, N_YIELD = 0x46 };
+
+static unsigned char *code;   /* RWX scratch for generated stubs */
+static void *emit(size_t at, const unsigned char *b, size_t n)
+{
+    memcpy(code + at, b, n);
+    FlushInstructionCache(GetCurrentProcess(), code + at, n);
+    return code + at;
+}
+
+typedef NTSTATUS (WINAPI *f0)(void);
+typedef NTSTATUS (WINAPI *f1)(HANDLE);
+typedef NTSTATUS (WINAPI *f3)(HANDLE, BOOLEAN, void *);
+typedef NTSTATUS (WINAPI *f4)(HANDLE, void **, SIZE_T *, ULONG);
+typedef NTSTATUS (WINAPI *f5)(HANDLE, ULONG, void *, ULONG, ULONG *);
+typedef NTSTATUS (WINAPI *f6)(HANDLE, void **, ULONG_PTR, SIZE_T *, ULONG, ULONG);
+typedef NTSTATUS (WINAPI *f6q)(HANDLE, void *, ULONG, void *, SIZE_T, SIZE_T *);
+
+#ifdef _WIN64
+/* mov r10, rcx; mov eax, n; syscall; ret: a program's own stub (SysWhispers, Hell's Gate) */
+static void *raw_stub(size_t slot, DWORD n)
+{
+    unsigned char b[] = { 0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0, 0x0F, 0x05, 0xC3 };
+    memcpy(b + 4, &n, 4);
+    return emit(slot * 64, b, sizeof b);
+}
+/* ... with "int 0x2e" instead (Windows' stubs' other way into the kernel) */
+static void *int2e_stub(size_t slot, DWORD n)
+{
+    unsigned char b[] = { 0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0, 0xCD, 0x2E, 0xC3 };
+    memcpy(b + 4, &n, 4);
+    return emit(slot * 64, b, sizeof b);
+}
+/* an indirect system call: registers set up here, then a jump to the "syscall; ret" inside ntdll's stub */
+static void *indirect_stub(size_t slot, DWORD n, const unsigned char *target)
+{
+    unsigned char b[] = { 0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0, 0x49, 0xBB, 0, 0, 0, 0, 0, 0, 0, 0, 0x41, 0xFF, 0xE3 };
+    memcpy(b + 4, &n, 4); memcpy(b + 10, &target, 8);
+    return emit(slot * 64, b, sizeof b);
+}
+/* a system call in the middle of the program's code: what follows the instruction must run (no "ret" after it),
+ * and the registers Windows' ABI keeps are kept */
+static NTSTATUS inline_close(HANDLE h, ULONG_PTR *rbx_out)
+{
+    NTSTATUS r;
+    register HANDLE r10 __asm__("r10") = h;
+    ULONG_PTR rbx = 0x1122334455667788ull;
+    __asm__ volatile("xchgq %%rbx, %2\n\tsyscall\n\tnop\n\txchgq %%rbx, %2" : "=a"(r), "+r"(r10), "+r"(rbx) : "a"(N_CLOSE)
+                     : "rcx", "rdx", "r8", "r9", "r11", "memory");
+    *rbx_out = rbx;
+    return r;
+}
+#else
+/* Windows 10's WOW64 stub: mov eax, n; call dword ptr fs:[0xC0]; ret 4*args (stdcall) */
+static void *raw_stub_args(size_t slot, DWORD n, int args)
+{
+    unsigned char b[] = { 0xB8, 0, 0, 0, 0, 0x64, 0xFF, 0x15, 0xC0, 0, 0, 0, 0xC2, 0, 0 };
+    memcpy(b + 1, &n, 4); b[13] = (unsigned char)(4 * args);
+    return emit(slot * 64, b, sizeof b);
+}
+static const int nargs_of[] = { [N_WAIT_SINGLE] = 3, [N_CLOSE] = 1, [N_ALLOC] = 6, [N_QUERY_PROCESS] = 5, [N_FREE] = 4,
+                                 [N_QUERY_VM] = 6, [N_ACCEPT_CONNECT_PORT] = 0 /* called without */, [N_YIELD] = 0 };
+/* the stub pops what the test's call passes: nothing for the numbers that must fail */
+static void *raw_stub(size_t slot, DWORD n) { return raw_stub_args(slot, n, !(n & 0x1000) && (n & 0xFFF) < sizeof nargs_of / sizeof nargs_of[0] ? nargs_of[n & 0xFFF] : 0); }
+#endif
+
+static void test_calls(const char *how, void *(*make)(size_t, DWORD))
+{
+    printf("%s\n", how);
+    /* NtQueryInformationProcess(ProcessBasicInformation): 5 arguments, one on the stack */
+    PBI pbi; memset(&pbi, 0xAB, sizeof pbi); ULONG len = 0;
+    NTSTATUS st = ((f5)make(0, N_QUERY_PROCESS))(GetCurrentProcess(), 0, &pbi, sizeof pbi, &len);
+    CHECKX(st, ST_SUCCESS);
+    CHECKX(len, sizeof pbi);
+    CHECKX(pbi.UniqueProcessId, GetCurrentProcessId());
+#ifdef _WIN64
+    CHECKX(pbi.PebBaseAddress, ((void **)NtCurrentTeb())[12]);   /* TEB+0x60 */
+#else
+    CHECKX(pbi.PebBaseAddress, ((void **)NtCurrentTeb())[12]);   /* TEB+0x30 */
+#endif
+    /* ... too small: STATUS_INFO_LENGTH_MISMATCH, as from ntdll */
+    st = ((f5)make(0, N_QUERY_PROCESS))(GetCurrentProcess(), 0, &pbi, 4, &len);
+    CHECKX(st, ST_INFO_LENGTH_MISMATCH);
+    /* NtClose: an invalid handle (failing case), a real one (success) */
+    CHECKX(((f1)make(1, N_CLOSE))((HANDLE)(ULONG_PTR)0x7FFFFFF0), ST_INVALID_HANDLE);
+    HANDLE ev = CreateEventA(NULL, TRUE, TRUE, NULL);
+    CHECKX(((f3)make(2, N_WAIT_SINGLE))(ev, FALSE, NULL), 0);   /* NtWaitForSingleObject: signalled */
+    CHECKX(((f1)make(1, N_CLOSE))(ev), ST_SUCCESS);
+    CHECKX(((f1)make(1, N_CLOSE))(ev), ST_INVALID_HANDLE);      /* closed already */
+    /* NtAllocateVirtualMemory: 6 arguments (2 on the stack), the memory usable, NtQueryVirtualMemory sees it,
+     * NtFreeVirtualMemory takes it back */
+    void *base = NULL; SIZE_T size = 0x12345;
+    st = ((f6)make(3, N_ALLOC))(GetCurrentProcess(), &base, 0, &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECKX(st, ST_SUCCESS);
+    CHECK(base != NULL && ((ULONG_PTR)base & 0xFFFF) == 0);
+    CHECKX(size, 0x13000);
+    if (base) {
+        memset(base, 0x5A, size);
+        MBI m; SIZE_T ret = 0;
+        st = ((f6q)make(4, N_QUERY_VM))(GetCurrentProcess(), base, 0, &m, sizeof m, &ret);
+        CHECKX(st, ST_SUCCESS);
+        CHECKX(ret, sizeof m);
+        CHECKX(m.State, MEM_COMMIT); CHECKX(m.Protect, PAGE_READWRITE); CHECKX(m.RegionSize, 0x13000);
+        SIZE_T fs = 0;
+        CHECKX(((f4)make(5, N_FREE))(GetCurrentProcess(), &base, &fs, MEM_RELEASE), ST_SUCCESS);
+        CHECK(VirtualQuery(base, (MEMORY_BASIC_INFORMATION *)&m, sizeof m) && m.State == MEM_FREE);
+    }
+    /* failing: a size of 0 */
+    base = NULL; size = 0;
+    CHECK(((f6)make(3, N_ALLOC))(GetCurrentProcess(), &base, 0, &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) != ST_SUCCESS);
+    /* NtYieldExecution: no arguments */
+    st = ((f0)make(6, N_YIELD))();
+    CHECK(st == ST_SUCCESS || st == 0x40000024 /* STATUS_NO_YIELD_PERFORMED */);
+    /* a number past the table, the second service table (win32k): STATUS_INVALID_SYSTEM_SERVICE */
+    CHECKX(((f0)make(7, 0x0FFF))(), ST_INVALID_SYSTEM_SERVICE);
+    CHECKX(((f0)make(7, 0x1000 | N_CLOSE))(), ST_INVALID_SYSTEM_SERVICE);
+    /* bits above 13 are not the number's (Windows' kernel looks at bits 0-12) */
+    CHECKX(((f1)make(8, 0x30000 | N_CLOSE))((HANDLE)(ULONG_PTR)0x7FFFFFF0), ST_INVALID_HANDLE);
+    /* a Windows system call Titania does not implement (NtAcceptConnectPort): STATUS_NOT_IMPLEMENTED */
+    CHECKX(((f0)make(7, N_ACCEPT_CONNECT_PORT))(), ST_NOT_IMPLEMENTED);
+}
+
+static DWORD WINAPI thread_calls(void *p)
+{
+    (void)p;
+    /* every thread: Syscall User Dispatch is per thread (CreateThread) */
+    PBI pbi; ULONG len = 0;
+    return ((f5)raw_stub(9, N_QUERY_PROCESS))(GetCurrentProcess(), 0, &pbi, sizeof pbi, &len) == ST_SUCCESS && pbi.UniqueProcessId == GetCurrentProcessId();
+}
+
+#ifdef _WIN64
+/* ntdll's export directory by hand: the address of a name */
+static void *dir_lookup(HMODULE m, const char *name)
+{
+    unsigned char *b = (unsigned char *)m;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
+    IMAGE_DATA_DIRECTORY *dd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!dd->VirtualAddress) return NULL;
+    IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)(b + dd->VirtualAddress);
+    DWORD *names = (DWORD *)(b + ed->AddressOfNames), *funcs = (DWORD *)(b + ed->AddressOfFunctions);
+    WORD *ords = (WORD *)(b + ed->AddressOfNameOrdinals);
+    for (DWORD i = 0; i < ed->NumberOfNames; i++) if (!strcmp((char *)b + names[i], name)) return b + funcs[ords[i]];
+    return NULL;
+}
+static void test_stubs(void)
+{
+    printf("stubs\n");
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    CHECK(nt != NULL);
+    /* KUSER_SHARED_DATA.SystemCall: 1 (the stubs take the "int 0x2e" branch, which jumps on to the builtin) */
+    CHECKX(*(volatile ULONG *)0x7FFE0308, 1);
+    static const struct { const char *name; DWORD num; } want[] = {
+        { "NtClose", N_CLOSE }, { "ZwClose", N_CLOSE }, { "NtQueryInformationProcess", N_QUERY_PROCESS },
+        { "NtAllocateVirtualMemory", N_ALLOC }, { "NtProtectVirtualMemory", 0x50 }, { "NtCreateFile", 0x55 },
+        { "NtReadVirtualMemory", 0x3F }, { "NtDelayExecution", 0x34 }, { "NtContinue", 0x43 } };
+    for (size_t i = 0; i < sizeof want / sizeof want[0]; i++) {
+        unsigned char *p = (unsigned char *)GetProcAddress(nt, want[i].name);
+        CHECK(p != NULL);
+        if (!p) continue;
+        /* Windows' bytes: mov r10, rcx; mov eax, n; test byte [0x7FFE0308], 1; jne; syscall; ret (Hell's Gate's check) */
+        static const unsigned char head[] = { 0x4C, 0x8B, 0xD1, 0xB8 }, mid[] = { 0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01, 0x75, 0x03, 0x0F, 0x05, 0xC3 };
+        if (memcmp(p, head, 4) || memcmp(p + 8, mid, sizeof mid)) { printf("FAIL: %s: not Windows' stub bytes\n", want[i].name); fails++; }
+        DWORD n; memcpy(&n, p + 4, 4);
+        if (n != want[i].num) { printf("FAIL: %s: number %#lx, want %#lx\n", want[i].name, (unsigned long)n, (unsigned long)want[i].num); fails++; }
+        /* the export directory says the same (review 88 M3 for these names: import, GetProcAddress, directory agree) */
+        if (dir_lookup(nt, want[i].name) != p) { printf("FAIL: %s: directory %p, GetProcAddress %p\n", want[i].name, dir_lookup(nt, want[i].name), p); fails++; }
+        MEMORY_BASIC_INFORMATION m;
+        CHECK(VirtualQuery(p, &m, sizeof m) && m.Type == MEM_IMAGE && m.AllocationBase == nt && m.Protect == PAGE_EXECUTE_READ);
+    }
+    /* the stubs lie in number order, 32 bytes apart (FreshyCalls sorts Zw exports by address) */
+    unsigned char *c0 = (unsigned char *)GetProcAddress(nt, "NtClose"), *c1 = (unsigned char *)GetProcAddress(nt, "NtQueryInformationProcess");
+    CHECKX(c1 - c0, 32 * (N_QUERY_PROCESS - N_CLOSE));
+    /* a call through the stub: the builtin */
+    CHECKX(((f1)c0)((HANDLE)(ULONG_PTR)0x7FFFFFF0), ST_INVALID_HANDLE);
+    /* the number read from the stub, in a stub of the program's own */
+    DWORD n; memcpy(&n, c0 + 4, 4);
+    CHECKX(((f1)raw_stub(10, n))((HANDLE)(ULONG_PTR)0x7FFFFFF0), ST_INVALID_HANDLE);
+    /* a copy of the whole stub, run elsewhere */
+    f1 copy = (f1)emit(11 * 64, c0, 32);
+    CHECKX(copy((HANDLE)(ULONG_PTR)0x7FFFFFF0), ST_INVALID_HANDLE);
+    HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    CHECKX(copy(ev), ST_SUCCESS);
+    /* an indirect system call: the "syscall" at stub + 0x12 */
+    CHECKX(((f1)indirect_stub(12, N_CLOSE, c0 + 0x12))((HANDLE)(ULONG_PTR)0x7FFFFFF0), ST_INVALID_HANDLE);
+    PBI pbi; ULONG len = 0;
+    unsigned char *q = (unsigned char *)GetProcAddress(nt, "NtQueryInformationProcess");
+    CHECKX(((f5)indirect_stub(13, N_QUERY_PROCESS, q + 0x12))(GetCurrentProcess(), 0, &pbi, sizeof pbi, &len), ST_SUCCESS);
+    CHECKX(pbi.UniqueProcessId, GetCurrentProcessId());
+    /* a system call in the middle of code: it goes on after the instruction, rbx kept */
+    ULONG_PTR rbx = 0;
+    CHECKX(inline_close((HANDLE)(ULONG_PTR)0x7FFFFFF0, &rbx), ST_INVALID_HANDLE);
+    CHECKX(rbx, 0x1122334455667788ull);
+    /* NtContinue through a system call: the thread goes on with the context */
+    static volatile int continued;
+    CONTEXT ctx; continued = 0;
+    RtlCaptureContext(&ctx);
+    if (!continued) {
+        continued = 1;
+        ((NTSTATUS (WINAPI *)(CONTEXT *, BOOLEAN))raw_stub(14, 0x43))(&ctx, FALSE);
+        printf("FAIL: NtContinue returned\n"); fails++;
+    }
+    /* NtContinue with a NULL context: STATUS_ACCESS_VIOLATION */
+    CHECKX(((NTSTATUS (WINAPI *)(CONTEXT *, BOOLEAN))GetProcAddress(nt, "NtContinue"))(NULL, FALSE), (NTSTATUS)0xC0000005);
+    /* a number Titania does not implement has its export and stub too (NtAcceptConnectPort, 0x02), as on Windows */
+    unsigned char *a = (unsigned char *)GetProcAddress(nt, "ZwAcceptConnectPort");
+    CHECK(a != NULL && a == (unsigned char *)GetProcAddress(nt, "NtAcceptConnectPort") && dir_lookup(nt, "ZwAcceptConnectPort") == a);
+    if (a) {
+        CHECK(!memcmp(a, "\x4C\x8B\xD1\xB8\x02\x00\x00\x00", 8));
+        CHECKX(((f0)a)(), ST_NOT_IMPLEMENTED);
+    }
+    /* SysWhispers2 / FreshyCalls: the Zw exports sorted by address, the index is the number (every number up to
+     * the last has one; NtQuerySystemTime's export, 0x5A, is not a stub but keeps its place) */
+    unsigned char *b = (unsigned char *)nt;
+    IMAGE_NT_HEADERS *nh = (IMAGE_NT_HEADERS *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
+    IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)(b + nh->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress);
+    DWORD *names = (DWORD *)(b + ed->AddressOfNames), *funcs = (DWORD *)(b + ed->AddressOfFunctions);
+    WORD *ords = (WORD *)(b + ed->AddressOfNameOrdinals);
+    static unsigned char *zw[1024]; size_t nz = 0;
+    for (DWORD i = 0; i < ed->NumberOfNames && nz < 1024; i++)
+        if (!strncmp((char *)b + names[i], "Zw", 2)) zw[nz++] = b + funcs[ords[i]];
+    for (size_t i = 1; i < nz; i++) for (size_t j = i; j && zw[j - 1] > zw[j]; j--) { unsigned char *t = zw[j]; zw[j] = zw[j - 1]; zw[j - 1] = t; }
+    CHECK(nz > 0x1C0);   /* Windows 10 19041: 0x1D6 numbers */
+    int bad = 0;
+    for (size_t i = 0; i < nz; i++) {
+        DWORD num;
+        if (!memcmp(zw[i], "\x4C\x8B\xD1\xB8", 4)) memcpy(&num, zw[i] + 4, 4);
+        else if (zw[i][0] == 0xB8) memcpy(&num, zw[i] + 1, 4);
+        else { num = 0xFFFF; }
+        if (num != i && bad++ < 3) printf("FAIL: Zw export %u by address says number %#lx\n", (unsigned)i, (unsigned long)num);
+    }
+    CHECK(!bad);
+    CHECK(nz > 0x5A && zw[0x5A] == (unsigned char *)GetProcAddress(nt, "ZwQuerySystemTime"));
+    LARGE_INTEGER now = { 0 };
+    CHECKX(((NTSTATUS (WINAPI *)(LARGE_INTEGER *))GetProcAddress(nt, "NtQuerySystemTime"))(&now), ST_SUCCESS);
+    CHECK(now.QuadPart > 0x01D0000000000000ll);
+}
+
+/* review 127 */
+typedef LONG (WINAPI *region_t)(int, DWORD);
+static region_t region;
+static volatile LONG hijack_result;
+/* where a hijacked thread goes on: a Windows system call of its own, then the end */
+static void hijack_target(void)
+{
+    NTSTATUS st = ((f1)raw_stub(15, N_CLOSE))((HANDLE)(ULONG_PTR)0x7FFFFFF0);
+    hijack_result = st == ST_INVALID_HANDLE ? 1 : 2;
+    ExitThread(0);
+}
+static DWORD WINAPI host_loop(void *p) { (void)p; region(41, 10000); return 0; }
+static void test_review(void)
+{
+    printf("review\n");
+    /* M2: a system call from memory that is neither a module nor allocated with VirtualAlloc (the process heap,
+     * made executable) is the program's: a Windows system call (bug: host code, so 0x19 ran as Linux's mremap) */
+    unsigned char *h = HeapAlloc(GetProcessHeap(), 0, 0x3000);
+    unsigned char *pg = (unsigned char *)(((ULONG_PTR)h + 0xFFF) & ~(ULONG_PTR)0xFFF);
+    DWORD old;
+    CHECK(h && VirtualProtect(pg, 0x1000, PAGE_EXECUTE_READWRITE, &old));
+    if (h) {
+        static const unsigned char st[] = { 0x4C, 0x8B, 0xD1, 0xB8, N_QUERY_PROCESS, 0, 0, 0, 0x0F, 0x05, 0xC3 };
+        memcpy(pg + 0x100, st, sizeof st);
+        FlushInstructionCache(GetCurrentProcess(), pg, 0x1000);
+        PBI pbi; ULONG len = 0;
+        CHECKX(((f5)(pg + 0x100))(GetCurrentProcess(), 0, &pbi, sizeof pbi, &len), ST_SUCCESS);
+        CHECKX(pbi.UniqueProcessId, GetCurrentProcessId());
+        VirtualProtect(pg, 0x1000, old, &old);
+        HeapFree(GetProcessHeap(), 0, h);
+    }
+    region = (region_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
+    if (!region || region(2, 0) < 0) { printf("(no TITANIA_TEST_HOOKS: host-thread checks skipped)\n"); return; }
+    /* H1: a host thread with every signal blocked gets a TEB, then makes system calls outside libc (bug: exit 159) */
+    CHECKX(region(40, 0), 1);
+    /* M1: a thread stopped while host code's system call is repeated with the selector at ALLOW, moved elsewhere by
+     * SetThreadContext: its own "syscall" later is still a Windows one (bug: it stayed at ALLOW, NtClose 0xF ran as
+     * Linux's rt_sigreturn) */
+    DWORD entry = (DWORD)region(42, 0);
+    int hits = 0, tries = 0;
+    for (; tries < 400 && hits < 5; tries++) {
+        HANDLE t = CreateThread(NULL, 0, host_loop, NULL, 0, NULL);
+        Sleep(2);
+        CHECK(SuspendThread(t) == 0);
+        CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL;
+        CHECK(GetThreadContext(t, &c));
+        if ((DWORD)c.Rip - entry < 64) hits++;
+        c.Rsp = ((c.Rsp - 0x4000) & ~(DWORD64)15) - 8;
+        c.Rip = (DWORD64)(ULONG_PTR)hijack_target;
+        hijack_result = 0;
+        CHECK(SetThreadContext(t, &c));
+        ResumeThread(t);
+        CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0);
+        CloseHandle(t);
+        if (hijack_result != 1) { printf("FAIL: try %d (rip %#llx): the hijacked thread's system call: %ld\n", tries, (unsigned long long)c.Rip, (long)hijack_result); fails++; break; }
+    }
+    printf("stops in the host entry: %d of %d\n", hits, tries);
+    CHECK(hits > 0);
+}
+#else
+static void test_wow64(void)
+{
+    printf("wow64\n");
+    void *tr = ((void **)NtCurrentTeb())[0xC0 / 4];   /* WOW32Reserved: Wow64Transition */
+    CHECK(tr != NULL);
+    /* ntdll!Wow64Transition: the same pointer, for code that builds its own stubs */
+    void **w = (void **)GetProcAddress(GetModuleHandleA("ntdll.dll"), "Wow64Transition");
+    CHECK(w != NULL && *w == tr);
+}
+#endif
+
+int main(void)
+{
+    code = VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    CHECK(code != NULL);
+    if (!code) return 1;
+#ifdef _WIN64
+    test_calls("syscall", raw_stub);
+    test_calls("int 0x2e", int2e_stub);
+    test_stubs();
+    test_review();
+#else
+    test_wow64();
+    test_calls("call fs:[0xC0]", raw_stub);
+#endif
+    HANDLE t = CreateThread(NULL, 0, thread_calls, NULL, 0, NULL);
+    DWORD ok = 0;
+    CHECK(t && WaitForSingleObject(t, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &ok) && ok == 1);
+    if (fails) { printf("%d failures\n", fails); return 1; }
+    printf("SYSCALL OK\n");
+    return 0;
+}
