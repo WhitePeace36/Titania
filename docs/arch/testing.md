@@ -49,6 +49,9 @@ the review covered and what is still unverified.
   blaming Titania; restart KWin; Weston (GL) is the reference.
 - Titania hangs can't be debugged with gdb (`ptrace_scope=1`, and the runtime uses SIGTRAP).
   `kill -ABRT` + `coredumpctl info <pid>` gives host stacks of all threads.
+- CI (`.github/workflows/tests.yml`, pushes to main): `make check`/`check32` in an Arch container (headless
+  Weston, lavapipe, private PipeWire); `TITANIA_CI=1` skips what `tests/ci_skip.list` names (one reason
+  each); failures are `::error` annotations, the counts a `::notice` (`tests/ci_annotate.py`).
 
 ## Benchmarks
 `docs/BENCHMARKS.md` has the Titania-vs-Wine method and numbers; re-measure after changing hot
