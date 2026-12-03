@@ -104,19 +104,47 @@ static HRESULT WINAPI d_optref(ITestDual *i, VARIANT *v, LONG *r)   /* overwrite
     return S_OK;
 }
 static HRESULT WINAPI d_rec(ITestDual *i, TestPair *r) { r->a = 1; r->b = 2; return S_OK; }
+static HRESULT WINAPI d_recbig(ITestDual *i, LONG n, TestRec *r)   /* a record with every kind of owned field */
+{
+    r->n = n; r->s = SysAllocString(L"rec"); r->u = (IUnknown *)i; thing(i)->ref++;
+    V_VT(&r->v) = VT_I4; V_I4(&r->v) = n * 2; r->p.a = n; r->p.b = -n;
+    r->arr = SafeArrayCreateVector(VT_I4, 0, 3); r->e = ShadeDark; r->d = 1.5;
+    r->m.scale = 2; r->m.sign = DECIMAL_NEG; r->m.Hi32 = 0; r->m.Lo64 = 12345;
+    return n < 0 ? E_FAIL : S_OK;
+}
+static HRESULT WINAPI d_wstr(ITestDual *i, LPWSTR *r) { *r = CoTaskMemAlloc(10); memcpy(*r, L"wide", 10); return S_OK; }
+static HRESULT WINAPI d_astr(ITestDual *i, LPSTR *r) { *r = CoTaskMemAlloc(7); memcpy(*r, "narrow", 7); return S_OK; }
+static HRESULT WINAPI d_recin(ITestDual *i, TestRec *r, LONG *n) { *n = r->n + r->p.b; return S_OK; }
 static ITestDualVtbl d_vtbl = { d_qi, d_addref, d_release, d_gtic, d_gti, d_gidon, d_invoke, d_add, d_get_name, d_put_name,
-                                d_opt, d_mix, d_fail, d_shade, d_self, d_echo, d_big, d_names, d_sum, d_dec, d_optref, d_rec };
+                                d_opt, d_mix, d_fail, d_shade, d_self, d_echo, d_big, d_names, d_sum, d_dec, d_optref, d_rec, d_recbig, d_wstr, d_astr, d_recin };
 static HRESULT WINAPI o_qi(ITestOle *i, REFIID iid, void **out) { return d_qi((ITestDual *)((Thing *)((char *)i - sizeof(void *))), iid, out); }
 static ULONG WINAPI o_addref(ITestOle *i) { return 2; }
 static ULONG WINAPI o_release(ITestOle *i) { return 1; }
 static HRESULT WINAPI o_ping(ITestOle *i, LONG *r) { *r = 99; return S_OK; }
 static ITestOleVtbl o_vtbl = { o_qi, o_addref, o_release, o_ping };
+/* ITestRaw: a string returned by value (its own buffer, not CoTaskMem's) */
+static int raw_calls;
+static WCHAR raw_buf[] = L"raw";
+static HRESULT WINAPI r_qi(ITestRaw *i, REFIID iid, void **out) { *out = i; return S_OK; }
+static ULONG WINAPI r_addref(ITestRaw *i) { return 2; }
+static ULONG WINAPI r_release(ITestRaw *i) { return 1; }
+static LPWSTR WINAPI r_wret(ITestRaw *i) { raw_calls++; return raw_buf; }
+static ITestRawVtbl r_vtbl = { r_qi, r_addref, r_release, r_wret };
 
 /* ------------------------------------------------------------------ helpers */
 static ITypeInfo *info_of(ITypeLib *tl, const GUID *g)
 {
     ITypeInfo *ti = NULL;
     CHECK_HR(ITypeLib_GetTypeInfoOfGuid(tl, g, &ti), S_OK);
+    return ti;
+}
+static ITypeInfo *info_named(ITypeLib *tl, const WCHAR *n)
+{
+    ITypeComp *tc = NULL, *tc2 = NULL; ITypeInfo *ti = NULL;
+    if (ITypeLib_GetTypeComp(tl, &tc) != S_OK) return NULL;
+    CHECK_HR(ITypeComp_BindType(tc, (LPOLESTR)n, 0, &ti, &tc2), S_OK);
+    if (tc2) ITypeComp_Release(tc2);
+    ITypeComp_Release(tc);
     return ti;
 }
 static TYPEKIND kind_of(ITypeInfo *ti) { TYPEATTR *a; TYPEKIND k = TKIND_MAX; if (ITypeInfo_GetTypeAttr(ti, &a) == S_OK) { k = a->typekind; ITypeInfo_ReleaseTypeAttr(ti, a); } return k; }
@@ -228,7 +256,7 @@ static void test_walk(ITypeLib *tl)
     CHECK(name && !wcscmp(name, L"TitaniaTlbTest") && doc && !wcscmp(doc, L"Titania type library test") && ctx == 77 && file && !wcscmp(file, L"tlbtest.hlp"));
     SysFreeString(name); SysFreeString(doc); SysFreeString(file);
     UINT n = ITypeLib_GetTypeInfoCount(tl);
-    CHECK(n == 7);
+    CHECK(n == 24);
     ITypeInfo *ti = (ITypeInfo *)1;
     CHECK_HR(ITypeLib_GetTypeInfo(tl, n, &ti), TYPE_E_ELEMENTNOTFOUND); CHECK(!ti);
     CHECK_HR(ITypeLib_GetTypeInfo(tl, 0, NULL), E_INVALIDARG);
@@ -269,7 +297,7 @@ static void test_walk(ITypeLib *tl)
     ITypeInfo *disp = info_of(tl, &IID_ITestDual), *itf = NULL;
     if (!disp) return;
     CHECK_HR(ITypeInfo_GetTypeAttr(disp, &a), S_OK);
-    CHECK(a->typekind == TKIND_DISPATCH && (a->wTypeFlags & TYPEFLAG_FDUAL) && a->cFuncs == 7 + 15 && a->cbSizeVft == 7 * sizeof(void *) && a->cImplTypes == 1);
+    CHECK(a->typekind == TKIND_DISPATCH && (a->wTypeFlags & TYPEFLAG_FDUAL) && a->cFuncs == 7 + 19 && a->cbSizeVft == 7 * sizeof(void *) && a->cImplTypes == 1);
     ITypeInfo_ReleaseTypeAttr(disp, a);
     FUNCDESC *fd;
     CHECK_HR(ITypeInfo_GetFuncDesc(disp, 0, &fd), S_OK);
@@ -283,7 +311,7 @@ static void test_walk(ITypeLib *tl)
     CHECK(fd->memid == 1 && fd->funckind == FUNC_DISPATCH && fd->invkind == INVOKE_FUNC && fd->cParams == 3);
     ITypeInfo_ReleaseFuncDesc(disp, fd);
     fd = (FUNCDESC *)1;
-    CHECK_HR(ITypeInfo_GetFuncDesc(disp, 22, &fd), TYPE_E_ELEMENTNOTFOUND); CHECK(!fd);
+    CHECK_HR(ITypeInfo_GetFuncDesc(disp, 26, &fd), TYPE_E_ELEMENTNOTFOUND); CHECK(!fd);
     HREFTYPE h;
     CHECK_HR(ITypeInfo_GetRefTypeOfImplType(disp, 0, &h), S_OK);
     CHECK_HR(ITypeInfo_GetRefTypeInfo(disp, h, &ti), S_OK);
@@ -294,7 +322,7 @@ static void test_walk(ITypeLib *tl)
     CHECK_HR(ITypeInfo_GetRefTypeInfo(disp, 0x7FFFFFF0, &ti), TYPE_E_ELEMENTNOTFOUND);   /* no such type */
     if (itf) {
         CHECK_HR(ITypeInfo_GetTypeAttr(itf, &a), S_OK);
-        CHECK(a->typekind == TKIND_INTERFACE && a->cFuncs == 15 && a->cbSizeVft == 22 * sizeof(void *) && a->cImplTypes == 1);
+        CHECK(a->typekind == TKIND_INTERFACE && a->cFuncs == 19 && a->cbSizeVft == 26 * sizeof(void *) && a->cImplTypes == 1);
         ITypeInfo_ReleaseTypeAttr(itf, a);
         CHECK_HR(ITypeInfo_GetFuncDesc(itf, 0, &fd), S_OK);
         CHECK(fd->memid == 1 && fd->funckind == FUNC_PUREVIRTUAL && fd->oVft == 7 * sizeof(void *) && fd->cParams == 3 &&
@@ -341,7 +369,7 @@ static void test_walk(ITypeLib *tl)
         }
         ITypeLib *owner = NULL;
         CHECK_HR(ITypeInfo_GetContainingTypeLib(itf, &owner, &idx), S_OK);
-        CHECK(owner == tl && idx == 3);
+        CHECK(owner == tl && idx == 4);
         if (owner) ITypeLib_Release(owner);
         /* ITypeComp of a type: a member by name and invoke kind */
         ITypeComp *tc = NULL; DESCKIND dk; BINDPTR bp; ITypeInfo *bti = NULL;
@@ -564,6 +592,214 @@ static void test_register(void)
     if (tl) ITypeLib_Release(tl);
 }
 
+/* ------------------------------------------------------------------ records: IRecordInfo, VT_RECORD results */
+static const GUID GUID_TestRec = { 0x5d9e2a16, 0x3c4b, 0x4f6e, { 0x8a, 0x71, 0x2b, 0x3c, 0x4d, 0x5e, 0x6f, 0x01 } };
+static HRESULT inv(ITypeInfo *ti, void *obj, DISPID id, WORD flags, VARIANT *args, UINT n, DISPID *named, UINT nn, VARIANT *res, EXCEPINFO *ei, UINT *argerr);
+static void test_records(ITypeLib *tl, ITypeInfo *itf, Thing *t)
+{
+    ITestDual *obj = &t->ITestDual_iface;
+    VARIANT a[2], r, c; UINT ae = 99; IRecordInfo *ri = NULL, *pri = NULL;
+    LONG ref0 = t->ref;
+    /* review 110-2 F3: [out, retval] UDTs come back as VT_RECORD (they were refused while no IRecordInfo existed) */
+    VariantInit(&r);
+    CHECK_HR(inv(itf, obj, 14, DISPATCH_METHOD, a, 0, NULL, 0, &r, NULL, &ae), S_OK);
+    CHECK(V_VT(&r) == VT_RECORD && V_RECORD(&r) && V_RECORDINFO(&r));
+    if (V_VT(&r) == VT_RECORD) {
+        ULONG sz = 0; pri = V_RECORDINFO(&r); IRecordInfo_AddRef(pri);
+        CHECK(((TestPair *)V_RECORD(&r))->a == 1 && ((TestPair *)V_RECORD(&r))->b == 2);
+        CHECK_HR(IRecordInfo_GetSize(pri, &sz), S_OK); CHECK(sz == sizeof(TestPair));
+    }
+    CHECK_HR(VariantClear(&r), S_OK);
+    V_VT(&a[0]) = VT_I4; V_I4(&a[0]) = 7;
+    CHECK_HR(inv(itf, obj, 15, DISPATCH_METHOD, a, 1, NULL, 0, &r, NULL, &ae), S_OK);
+    CHECK(V_VT(&r) == VT_RECORD && t->ref == ref0 + 1);
+    if (V_VT(&r) == VT_RECORD) {
+        TestRec *x = V_RECORD(&r); ri = V_RECORDINFO(&r);
+        CHECK(x->n == 7 && !wcscmp(x->s, L"rec") && V_I4(&x->v) == 14 && x->p.b == -7 && x->arr && x->e == ShadeDark && x->d == 1.5);
+        /* VariantCopy: a deep copy (its own memory, strings, references) */
+        VariantInit(&c);
+        CHECK_HR(VariantCopy(&c, &r), S_OK);
+        CHECK(V_VT(&c) == VT_RECORD && V_RECORD(&c) != V_RECORD(&r) && V_RECORDINFO(&c) == ri);
+        if (V_VT(&c) == VT_RECORD) { TestRec *y = V_RECORD(&c); CHECK(y->s != x->s && !wcscmp(y->s, L"rec") && y->arr != x->arr && y->u == x->u); }
+        CHECK(t->ref == ref0 + 2);
+        CHECK_HR(VariantClear(&c), S_OK); CHECK(t->ref == ref0 + 1);
+        /* the record as an [in] argument (by reference to it) */
+        a[0] = r;
+        CHECK_HR(inv(itf, obj, 18, DISPATCH_METHOD, a, 1, NULL, 0, &c, NULL, &ae), S_OK); CHECK(V_VT(&c) == VT_I4 && V_I4(&c) == 0);
+        V_VT(&a[0]) = VT_I4; V_I4(&a[0]) = 1;
+        CHECK_HR(inv(itf, obj, 18, DISPATCH_METHOD, a, 1, NULL, 0, &c, NULL, &ae), DISP_E_TYPEMISMATCH);
+        /* IRecordInfo */
+        BSTR nm = NULL; GUID g; ULONG cnt = 0; BSTR names[8] = { 0 };
+        CHECK_HR(IRecordInfo_GetName(ri, &nm), S_OK); CHECK(nm && !wcscmp(nm, L"TestRec")); SysFreeString(nm);
+        CHECK_HR(IRecordInfo_GetGuid(ri, &g), S_OK); CHECK(IsEqualGUID(&g, &GUID_TestRec));
+        CHECK_HR(IRecordInfo_GetFieldNames(ri, &cnt, NULL), S_OK); CHECK(cnt == 9);
+        cnt = 2; CHECK_HR(IRecordInfo_GetFieldNames(ri, &cnt, names), S_OK);
+        CHECK(cnt == 2 && names[0] && !wcscmp(names[0], L"n") && names[1] && !wcscmp(names[1], L"s"));
+        SysFreeString(names[0]); SysFreeString(names[1]);
+        CHECK_HR(IRecordInfo_GetFieldNames(ri, NULL, NULL), E_INVALIDARG);
+        CHECK(IRecordInfo_IsMatchingType(ri, ri) && (!pri || !IRecordInfo_IsMatchingType(ri, pri)));
+        VariantInit(&c);
+        CHECK_HR(IRecordInfo_GetField(ri, x, L"s", &c), S_OK); CHECK(V_VT(&c) == VT_BSTR && V_BSTR(&c) != x->s && !wcscmp(V_BSTR(&c), L"rec")); VariantClear(&c);
+        CHECK_HR(IRecordInfo_GetField(ri, x, L"v", &c), S_OK); CHECK(V_VT(&c) == VT_I4 && V_I4(&c) == 14);
+        CHECK_HR(IRecordInfo_GetField(ri, x, L"e", &c), S_OK); CHECK(V_VT(&c) == VT_I4 && V_I4(&c) == 2);
+        CHECK_HR(IRecordInfo_GetField(ri, x, L"d", &c), S_OK); CHECK(V_VT(&c) == VT_R8 && V_R8(&c) == 1.5);
+        /* review 164 F1: a DECIMAL field is the whole VARIANT (copied to its union first, it overran i386's 16 bytes) */
+        memset(&c, 0x55, sizeof c); V_VT(&c) = VT_EMPTY;
+        CHECK_HR(IRecordInfo_GetField(ri, x, L"m", &c), S_OK);
+        CHECK(V_VT(&c) == VT_DECIMAL && V_DECIMAL(&c).Lo64 == 12345 && V_DECIMAL(&c).Hi32 == 0 && V_DECIMAL(&c).scale == 2 && V_DECIMAL(&c).sign == DECIMAL_NEG);
+        V_DECIMAL(&c).Lo64 = 777; V_VT(&c) = VT_DECIMAL;
+        CHECK_HR(IRecordInfo_PutField(ri, INVOKE_PROPERTYPUT, x, L"m", &c), S_OK);
+        CHECK(x->m.Lo64 == 777 && x->m.scale == 2 && x->m.sign == DECIMAL_NEG && x->m.wReserved == 0);
+        { void *ca2 = (void *)1; CHECK_HR(IRecordInfo_GetFieldNoCopy(ri, x, L"m", &c, &ca2), S_OK);
+          CHECK(V_VT(&c) == (VT_DECIMAL | VT_BYREF) && V_DECIMALREF(&c) == &x->m && !ca2); }
+        VariantInit(&c);
+        CHECK_HR(IRecordInfo_GetField(ri, x, L"arr", &c), S_OK); CHECK(V_VT(&c) == (VT_ARRAY | VT_I4) && V_ARRAY(&c) != x->arr); VariantClear(&c);
+        CHECK_HR(IRecordInfo_GetField(ri, x, L"u", &c), S_OK); CHECK(V_VT(&c) == VT_UNKNOWN && t->ref == ref0 + 2); VariantClear(&c);
+        CHECK_HR(IRecordInfo_GetField(ri, x, L"p", &c), S_OK);
+        CHECK(V_VT(&c) == VT_RECORD && V_RECORD(&c) != &x->p && ((TestPair *)V_RECORD(&c))->b == -7); VariantClear(&c);
+        CHECK_HR(IRecordInfo_GetField(ri, x, L"nope", &c), DISP_E_UNKNOWNNAME);
+        CHECK_HR(IRecordInfo_GetField(ri, NULL, L"n", &c), E_INVALIDARG);
+        void *ca = (void *)1;
+        CHECK_HR(IRecordInfo_GetFieldNoCopy(ri, x, L"s", &c, &ca), S_OK);
+        CHECK(V_VT(&c) == (VT_BSTR | VT_BYREF) && V_BSTRREF(&c) == &x->s && !ca);
+        V_VT(&c) = VT_BSTR; V_BSTR(&c) = SysAllocString(L"42");
+        CHECK_HR(IRecordInfo_PutField(ri, INVOKE_PROPERTYPUT, x, L"n", &c), S_OK); CHECK(x->n == 42);
+        CHECK_HR(IRecordInfo_PutField(ri, INVOKE_PROPERTYPUT, x, L"s", &c), S_OK); CHECK(x->s != V_BSTR(&c) && !wcscmp(x->s, L"42"));
+        CHECK_HR(IRecordInfo_PutField(ri, 0, x, L"n", &c), E_INVALIDARG);
+        CHECK_HR(IRecordInfo_PutField(ri, INVOKE_PROPERTYPUT, x, L"nope", &c), DISP_E_UNKNOWNNAME);
+        CHECK_HR(IRecordInfo_PutField(ri, INVOKE_PROPERTYPUT, x, L"p", &c), DISP_E_TYPEMISMATCH);
+        /* review 164 F4: IsMatchingType compares the GUIDs only (two GUID-less records match, as Windows), but
+         * PutField and Invoke want a record of the type: a 4-byte TestWYTiny was read as an 8-byte TestPair */
+        {
+            ITypeInfo *tyti = info_named(tl, L"TestWYTiny"), *pti = info_named(tl, L"TestPair");
+            IRecordInfo *tri = NULL, *pri2 = NULL; VARIANT w, rr; VariantInit(&rr);
+            if (tyti) CHECK_HR(GetRecordInfoFromTypeInfo(tyti, &tri), S_OK);
+            if (pti) CHECK_HR(GetRecordInfoFromTypeInfo(pti, &pri2), S_OK);
+            if (tri && pri2) {
+                V_VT(&w) = VT_RECORD; V_RECORDINFO(&w) = tri; V_RECORD(&w) = IRecordInfo_RecordCreate(tri);
+                CHECK(IRecordInfo_IsMatchingType(pri2, tri));
+                CHECK_HR(IRecordInfo_PutField(ri, INVOKE_PROPERTYPUT, x, L"p", &w), DISP_E_TYPEMISMATCH);
+                CHECK(x->p.a == 7 && x->p.b == -7);
+                a[0] = w;   /* a TestWYTiny for TestRec * */
+                CHECK_HR(inv(itf, obj, 18, DISPATCH_METHOD, a, 1, NULL, 0, &rr, NULL, &ae), DISP_E_TYPEMISMATCH);
+                V_VT(&a[0]) = VT_RECORD | VT_BYREF;   /* by reference: the same check */
+                CHECK_HR(inv(itf, obj, 18, DISPATCH_METHOD, a, 1, NULL, 0, &rr, NULL, &ae), DISP_E_TYPEMISMATCH);
+                IRecordInfo_RecordDestroy(tri, V_RECORD(&w));
+                TestPair pp = { 5, 6 };
+                V_RECORDINFO(&w) = pri2; V_RECORD(&w) = &pp;   /* the same type through another IRecordInfo: taken */
+                CHECK_HR(IRecordInfo_PutField(ri, INVOKE_PROPERTYPUT, x, L"p", &w), S_OK); CHECK(x->p.a == 5 && x->p.b == 6);
+                a[0] = w;   /* a TestPair (GUID_NULL, 8 bytes) for TestRec * */
+                CHECK_HR(inv(itf, obj, 18, DISPATCH_METHOD, a, 1, NULL, 0, &rr, NULL, &ae), DISP_E_TYPEMISMATCH);
+                V_RECORDINFO(&w) = ri; V_RECORD(&w) = x; a[0] = w;   /* the record itself: taken */
+                CHECK_HR(inv(itf, obj, 18, DISPATCH_METHOD, a, 1, NULL, 0, &rr, NULL, &ae), S_OK); CHECK(V_VT(&rr) == VT_I4 && V_I4(&rr) == 42 + 6);
+                VARIANT in; in = w; V_VT(&a[0]) = VT_VARIANT | VT_BYREF; V_VARIANTREF(&a[0]) = &in;   /* in a VARIANT * */
+                CHECK_HR(inv(itf, obj, 18, DISPATCH_METHOD, a, 1, NULL, 0, &rr, NULL, &ae), S_OK); CHECK(V_VT(&rr) == VT_I4 && V_I4(&rr) == 42 + 6);
+            }
+            if (tri) IRecordInfo_Release(tri);
+            if (pri2) IRecordInfo_Release(pri2);
+            if (tyti) ITypeInfo_Release(tyti);
+            if (pti) ITypeInfo_Release(pti);
+        }
+        CHECK_HR(IRecordInfo_PutFieldNoCopy(ri, INVOKE_PROPERTYPUT, x, L"s", &c), S_OK);   /* the field owns the string now */
+        CHECK(x->s && !wcscmp(x->s, L"42"));
+        /* RecordCreateCopy / RecordDestroy / RecordInit / RecordClear / RecordCopy */
+        void *cp = NULL;
+        CHECK_HR(IRecordInfo_RecordCreateCopy(ri, x, &cp), S_OK);
+        CHECK(cp && ((TestRec *)cp)->s != x->s && t->ref == ref0 + 2);
+        CHECK_HR(IRecordInfo_RecordDestroy(ri, cp), S_OK); CHECK(t->ref == ref0 + 1);
+        CHECK_HR(IRecordInfo_RecordCreateCopy(ri, NULL, &cp), E_INVALIDARG);
+        TestRec loc; memset(&loc, 0x77, sizeof loc);
+        CHECK_HR(IRecordInfo_RecordInit(ri, &loc), S_OK); CHECK(!loc.s && !loc.u && !loc.n && V_VT(&loc.v) == VT_EMPTY);
+        CHECK_HR(IRecordInfo_RecordCopy(ri, x, &loc), S_OK); CHECK(loc.s != x->s && t->ref == ref0 + 2);
+        CHECK_HR(IRecordInfo_RecordClear(ri, &loc), S_OK); CHECK(!loc.s && !loc.u && !loc.arr && t->ref == ref0 + 1);
+        CHECK_HR(IRecordInfo_RecordInit(ri, NULL), E_INVALIDARG);
+        /* SAFEARRAYs of records: element size, deep put/get/copy, cleared on destroy */
+        SAFEARRAY *sa = SafeArrayCreateVectorEx(VT_RECORD, 0, 2, ri);
+        CHECK(sa && sa->cbElements == sizeof(TestRec) && (sa->fFeatures & FADF_RECORD));
+        CHECK(!SafeArrayCreateVectorEx(VT_RECORD, 0, 2, NULL));
+        if (sa) {
+            LONG k = 1; IRecordInfo *got = NULL; VARTYPE vt = 0; SAFEARRAY *sa2 = NULL;
+            CHECK_HR(SafeArrayGetRecordInfo(sa, &got), S_OK); CHECK(got == ri); if (got) IRecordInfo_Release(got);
+            CHECK_HR(SafeArrayGetVartype(sa, &vt), S_OK); CHECK(vt == VT_RECORD);
+            CHECK_HR(SafeArrayPutElement(sa, &k, x), S_OK); CHECK(t->ref == ref0 + 2);
+            CHECK(((TestRec *)sa->pvData)[1].s != x->s);
+            CHECK_HR(SafeArrayCopy(sa, &sa2), S_OK); CHECK(t->ref == ref0 + 3);
+            CHECK_HR(SafeArrayGetElement(sa2, &k, &loc), S_OK); CHECK(!wcscmp(loc.s, L"42") && t->ref == ref0 + 4);
+            IRecordInfo_RecordClear(ri, &loc);
+            CHECK_HR(SafeArrayDestroy(sa2), S_OK);
+            CHECK_HR(SafeArrayDestroy(sa), S_OK); CHECK(t->ref == ref0 + 1);
+        }
+    }
+    CHECK_HR(VariantClear(&r), S_OK); CHECK(t->ref == ref0);
+    /* a failing method: no record handed out, nothing leaked into the result */
+    V_VT(&a[0]) = VT_I4; V_I4(&a[0]) = -1;
+    CHECK_HR(inv(itf, obj, 15, DISPATCH_METHOD, a, 1, NULL, 0, &r, NULL, &ae), DISP_E_EXCEPTION); CHECK(V_VT(&r) == VT_EMPTY);
+    CHECK(t->ref == ref0);   /* review 164 F6: the record the failing callee filled is cleared (its reference released) */
+    /* review 164 F5: a string returned by value has no known allocator (here the object's own buffer): refused (as
+     * Wine), not called and freed with CoTaskMemFree */
+    {
+        ITestRaw raw = { &r_vtbl };
+        ITypeInfo *rti0 = info_of(tl, &IID_ITestRaw);
+        OLECHAR *nm = (OLECHAR *)L"WRet"; MEMBERID id = -1;
+        if (rti0) {
+            CHECK_HR(ITypeInfo_GetIDsOfNames(rti0, &nm, 1, &id), S_OK);
+            CHECK_HR(inv(rti0, &raw, id, DISPATCH_METHOD, a, 0, NULL, 0, &r, NULL, &ae), DISP_E_BADVARTYPE);
+            CHECK(!raw_calls && V_VT(&r) == VT_EMPTY);
+            ITypeInfo_Release(rti0);
+        }
+    }
+    /* review 110 N10: LPWSTR / LPSTR results come back as BSTRs (VT_LPWSTR is no VARIANT type) */
+    CHECK_HR(inv(itf, obj, 16, DISPATCH_METHOD, a, 0, NULL, 0, &r, NULL, &ae), S_OK);
+    CHECK(V_VT(&r) == VT_BSTR && !wcscmp(V_BSTR(&r), L"wide") && SysStringLen(V_BSTR(&r)) == 4);
+    CHECK_HR(VariantClear(&r), S_OK);
+    CHECK_HR(inv(itf, obj, 17, DISPATCH_METHOD, a, 0, NULL, 0, &r, NULL, &ae), S_OK);
+    CHECK(V_VT(&r) == VT_BSTR && !wcscmp(V_BSTR(&r), L"narrow") && SysStringLen(V_BSTR(&r)) == 6);
+    CHECK_HR(VariantClear(&r), S_OK);
+    /* GetRecordInfoFromTypeInfo / FromGuids */
+    ITypeInfo *rti = info_of(tl, &GUID_TestRec);
+    IRecordInfo *ri2 = (IRecordInfo *)1;
+    CHECK_HR(GetRecordInfoFromTypeInfo(NULL, &ri2), E_INVALIDARG);
+    CHECK_HR(GetRecordInfoFromTypeInfo(rti, NULL), E_INVALIDARG);
+    CHECK_HR(GetRecordInfoFromTypeInfo(itf, &ri2), E_INVALIDARG);   /* not a record */
+    if (rti) {
+        ri2 = NULL;
+        CHECK_HR(GetRecordInfoFromTypeInfo(rti, &ri2), S_OK);
+        ITypeInfo *back = NULL;
+        if (ri2) { CHECK_HR(IRecordInfo_GetTypeInfo(ri2, &back), S_OK); CHECK(back == rti); if (back) ITypeInfo_Release(back); IRecordInfo_Release(ri2); }
+        ITypeInfo_Release(rti);
+    }
+    ri2 = (IRecordInfo *)1;
+    static const GUID nolib = { 0x5d9e2aff, 0x3c4b, 0x4f6e, { 0x8a, 0x71, 0x2b, 0x3c, 0x4d, 0x5e, 0x6f, 0x01 } };
+    CHECK(GetRecordInfoFromGuids(&nolib, 1, 0, 0, &GUID_TestRec, &ri2) < 0);
+    CHECK_HR(GetRecordInfoFromGuids(&nolib, 1, 0, 0, &GUID_TestRec, NULL), E_INVALIDARG);
+    /* review 164 F3: records nested 12 deep with 4 fields of the next type each: one IRecordInfo per type (4^12 when
+     * every field built its own) */
+    static const GUID GUID_TestN12 = { 0x5d9e2a18, 0x3c4b, 0x4f6e, { 0x8a, 0x71, 0x2b, 0x3c, 0x4d, 0x5e, 0x6f, 0x01 } };
+    ITypeInfo *n12 = info_of(tl, &GUID_TestN12), *n1 = info_named(tl, L"TestN1");
+    IRecordInfo *nri = NULL;
+    DWORD t0 = GetTickCount();
+    if (n12) {
+        CHECK_HR(GetRecordInfoFromTypeInfo(n12, &nri), S_OK);
+        if (nri) { ULONG sz = 0; CHECK_HR(IRecordInfo_GetSize(nri, &sz), S_OK); CHECK(sz == sizeof(TestN12)); IRecordInfo_Release(nri); nri = NULL; }
+        ITypeInfo_Release(n12);
+    }
+    CHECK(GetTickCount() - t0 < 2000);
+    if (n1) {
+        CHECK_HR(GetRecordInfoFromTypeInfo(n1, &nri), S_OK);
+        if (nri) {
+            TestN1 v; VARIANT f1, f2; memset(&v, 0, sizeof v); VariantInit(&f1); VariantInit(&f2);
+            v.d.x = 9;
+            CHECK_HR(IRecordInfo_GetField(nri, &v, L"a", &f1), S_OK);
+            CHECK_HR(IRecordInfo_GetField(nri, &v, L"d", &f2), S_OK);
+            CHECK(V_VT(&f1) == VT_RECORD && V_VT(&f2) == VT_RECORD && V_RECORDINFO(&f1) == V_RECORDINFO(&f2) && ((TestN0 *)V_RECORD(&f2))->x == 9);
+            VariantClear(&f1); VariantClear(&f2);
+            IRecordInfo_Release(nri);
+        }
+        ITypeInfo_Release(n1);
+    }
+    if (pri) IRecordInfo_Release(pri);
+}
+
 /* ------------------------------------------------------------------ invoking */
 static HRESULT inv(ITypeInfo *ti, void *obj, DISPID id, WORD flags, VARIANT *args, UINT n, DISPID *named, UINT nn, VARIANT *res, EXCEPINFO *ei, UINT *argerr)
 {
@@ -680,7 +916,7 @@ static void test_invoke(ITypeLib *tl)
     CHECK_HR(inv(itf, obj, 12, DISPATCH_METHOD, a, 1, NULL, 0, &guard[0], NULL, &ae), S_OK);
     CHECK(V_VT(&guard[0]) == VT_DECIMAL && V_DECIMAL(&guard[0]).Lo64 == 123 && V_DECIMAL(&guard[0]).scale == 1);
     CHECK(((BYTE *)&guard[1])[0] == 0x5A && ((BYTE *)&guard[1])[sizeof(VARIANT) - 1] == 0x5A);
-    CHECK_HR(inv(itf, obj, 14, DISPATCH_METHOD, a, 0, NULL, 0, &r, NULL, &ae), DISP_E_BADVARTYPE);
+    test_records(tl, itf, &t);
     /* review 110-2 F4: a defaulted [in, out] VARIANT * is the callee's own copy: overwriting it leaves the library's
      * default (5) for the next call */
     optref_calls = 0;
@@ -910,6 +1146,39 @@ static void test_hostile(void)
         if (try_bytes(g, len)) { printf("FAIL: a %u-level type description chain loaded (order %d)\n", (unsigned)chain, order); fails++; }
         free(g);
     }
+    /* review 164 F7: TestOvl { LONG n; LONG m; BSTR s; } with a field moved: two integers may share bytes, a BSTR over an
+     * integer (RecordClear would free what the program stored there) makes no IRecordInfo */
+    {
+        static const GUID GUID_TestOvl = { 0x5d9e2a17, 0x3c4b, 0x4f6e, { 0x8a, 0x71, 0x2b, 0x3c, 0x4d, 0x5e, 0x6f, 0x01 } };
+        static const struct { int field; LONG off; HRESULT want; } mv[] = {
+            { -1, 0, S_OK }, { 1, 0, S_OK }, { 2, 4, TYPE_E_CANTLOADLIBRARY }, { 2, 2, TYPE_E_CANTLOADLIBRARY }, { 0, 6, TYPE_E_CANTLOADLIBRARY },
+        };
+        ITypeLib *tl0 = NULL; ITypeInfo *oti = NULL; UINT idx = 0;
+        CHECK_HR(LoadTypeLibEx(tlb, REGKIND_NONE, &tl0), S_OK);
+        if (tl0 && ITypeLib_GetTypeInfoOfGuid(tl0, &GUID_TestOvl, &oti) == S_OK) { ITypeInfo_GetContainingTypeLib(oti, NULL, &idx); ITypeInfo_Release(oti); }
+        if (tl0) ITypeLib_Release(tl0);
+        LONG omo = rd32(orig, ti_off + idx * 0x64 + 4), olen = rd32(orig, omo);
+        CHECK(idx > 0 && omo > 0);
+        for (size_t i = 0; i < sizeof mv / sizeof *mv && idx > 0 && omo > 0; i++) {
+            memcpy(b, orig, orig_len);
+            if (mv[i].field >= 0) {   /* the offset table follows the records: memids, names, offsets of the 3 vars */
+                LONG roff = rd32(orig, omo + 4 + olen + 8 * 3 + 4 * mv[i].field);
+                wr32(b, omo + 4 + roff + 16, mv[i].off);
+            }
+            HANDLE f = CreateFileW(bad_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+            DWORD put = 0;
+            WriteFile(f, b, orig_len, &put, NULL); CloseHandle(f);
+            ITypeLib *tl1 = NULL; ITypeInfo *ti1 = NULL; IRecordInfo *ri1 = (IRecordInfo *)1;
+            CHECK_HR(LoadTypeLibEx(bad_path, REGKIND_NONE, &tl1), S_OK);
+            if (tl1 && ITypeLib_GetTypeInfoOfGuid(tl1, &GUID_TestOvl, &ti1) == S_OK) {
+                HRESULT hr = GetRecordInfoFromTypeInfo(ti1, &ri1);
+                if (hr != mv[i].want) { printf("FAIL: TestOvl field %d at %ld: %#lx\n", mv[i].field, (long)mv[i].off, (unsigned long)hr); fails++; }
+                if (hr == S_OK) IRecordInfo_Release(ri1); else CHECK(!ri1);
+                ITypeInfo_Release(ti1);
+            } else CHECK(!"TestOvl in the moved copy");
+            if (tl1) ITypeLib_Release(tl1);
+        }
+    }
     /* random damage: bytes flipped (deterministic); every result loads and walks or is refused */
     unsigned seed = 0x7174;
     int ok = 0, refused = 0;
@@ -964,12 +1233,69 @@ static void test_hash(void)
     CHECK(LHashValOfName(0x409, L"IElevator") == 0x00106b95);
 }
 
+/* review 164 F2: a library of LCID 0 (MIDL's default without lcid()) hashed its names with the build machine's table
+ * (Western: W folds to V, Y to U); a Spanish or Russian user's hash of such a name has the library's table (both LCID
+ * 0) but another low word: found by name. tests/run_tests.sh: TITANIA_LOCALE=ru-RU / es-ES typelib.exe lcid0 */
+static void test_lcid0(void)
+{
+    BYTE *o = NULL; DWORD n = 0;
+    if (!read_all(tlb, &o, &n) || n < 0x200) { CHECK(!"read the test library"); return; }
+    wr32(o, 0x0C, 0);
+    GetTempPathW(MAX_PATH, bad_path); wcscat(bad_path, L"tt_typelib_lcid0.tlb");
+    HANDLE f = CreateFileW(bad_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD put = 0;
+    WriteFile(f, o, n, &put, NULL); CloseHandle(f);
+    ITypeLib *tl = NULL; TLIBATTR *la = NULL;
+    CHECK_HR(LoadTypeLibEx(bad_path, REGKIND_NONE, &tl), S_OK);
+    if (!tl) return;
+    SYSKIND sk = SYS_WIN32;
+    if (ITypeLib_GetLibAttr(tl, &la) == S_OK) { sk = la->syskind; ITypeLib_ReleaseTLibAttr(tl, la); }
+    ULONG h = LHashValOfNameSys(sk, 0, L"WStr"), ht = LHashValOfNameSys(sk, 0, L"TestWYTiny");
+    /* the premise: the user's table hashes these names otherwise than the build machine's */
+    CHECK((USHORT)h != (USHORT)LHashValOfNameSys(sk, 0x409, L"WStr") && (USHORT)ht != (USHORT)LHashValOfNameSys(sk, 0x409, L"TestWYTiny"));
+    WCHAR buf[32]; BOOL found = FALSE; ITypeInfo *tis[4]; MEMBERID mids[4]; USHORT cnt = 4;
+    wcscpy(buf, L"wstr");
+    CHECK_HR(ITypeLib_IsName(tl, buf, h, &found), S_OK); CHECK(found && !wcscmp(buf, L"WStr"));
+    wcscpy(buf, L"WStr");
+    CHECK_HR(ITypeLib_FindName(tl, buf, h, tis, mids, &cnt), S_OK); CHECK(cnt == 1);
+    for (USHORT i = 0; i < cnt; i++) ITypeInfo_Release(tis[i]);
+    ITypeComp *lc = NULL, *tc2 = NULL; ITypeInfo *bti = NULL;
+    CHECK_HR(ITypeLib_GetTypeComp(tl, &lc), S_OK);
+    if (lc) {
+        CHECK_HR(ITypeComp_BindType(lc, (LPOLESTR)L"TestWYTiny", ht, &bti, &tc2), S_OK); CHECK(bti != NULL);
+        if (bti) ITypeInfo_Release(bti);
+        if (tc2) ITypeComp_Release(tc2);
+        ITypeComp_Release(lc);
+    }
+    ITypeInfo *d = NULL;
+    if (ITypeLib_GetTypeInfoOfGuid(tl, &IID_ITestDual, &d) == S_OK) {
+        ITypeComp *tc = NULL; DESCKIND dk = DESCKIND_NONE; BINDPTR bp;
+        CHECK_HR(ITypeInfo_GetTypeComp(d, &tc), S_OK);
+        if (tc) {
+            bti = NULL;
+            CHECK_HR(ITypeComp_Bind(tc, (LPOLESTR)L"WStr", h, INVOKE_FUNC, &bti, &dk, &bp), S_OK);
+            CHECK(dk == DESCKIND_FUNCDESC && bti);
+            if (bti) { ITypeInfo_ReleaseFuncDesc(bti, bp.lpfuncdesc); ITypeInfo_Release(bti); }
+            ITypeComp_Release(tc);
+        }
+        ITypeInfo_Release(d);
+    }
+    ITypeLib_Release(tl);
+    DeleteFileW(bad_path);
+}
+
 int main(int argc, char **argv)
 {
     GetModuleFileNameW(NULL, exe, MAX_PATH);
     wcscpy(dir, exe); *wcsrchr(dir, '\\') = 0;
     swprintf(tlb, MAX_PATH, L"%ls\\typelib_test.tlb", dir);
     CoInitialize(NULL);
+    if (argc > 1 && !strcmp(argv[1], "lcid0")) {
+        test_lcid0();
+        CoUninitialize();
+        if (!fails) printf("TYPELIB LCID0 OK\n");
+        return fails;
+    }
     test_hash();
     test_stdole2();
     test_load();

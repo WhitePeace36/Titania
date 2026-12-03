@@ -1329,7 +1329,7 @@ extern "C" WINAPI HRESULT tt_DispCallFunc(void *inst, ULONG_PTR ovft, int cc, VA
 namespace {
 /* what a type is passed as: a base vt (aliases followed, enums VT_I4), or an interface with its IID */
 struct RType { VARTYPE vt; GUID iid; bool iface; };
-HRESULT resolve(ITypeInfo *owner, const TYPEDESC &td, RType &r, int depth = 0)
+HRESULT resolve(ITypeInfo *owner, const TYPEDESC &td, RType &r, int depth = 0, ITypeInfo **rec = nullptr)
 {
     r.iface = false; r.iid = IID_IUnknown;
     if (depth > MAX_DEPTH) return TYPE_E_ELEMENTNOTFOUND;
@@ -1358,12 +1358,15 @@ HRESULT resolve(ITypeInfo *owner, const TYPEDESC &td, RType &r, int depth = 0)
     TYPEATTR *a = nullptr;
     if ((hr = ref->GetTypeAttr(&a)) < 0) { ref->Release(); return hr; }
     switch (a->typekind) {
-    case TKIND_ALIAS: hr = resolve(ref, a->tdescAlias, r, depth + 1); break;
+    case TKIND_ALIAS: hr = resolve(ref, a->tdescAlias, r, depth + 1, rec); break;
     case TKIND_ENUM: r.vt = VT_I4; break;
     case TKIND_INTERFACE: r.vt = (a->wTypeFlags & TYPEFLAG_FDISPATCHABLE) ? VT_DISPATCH : VT_UNKNOWN; r.iface = true; r.iid = a->guid; break;
     case TKIND_DISPATCH: r.vt = VT_DISPATCH; r.iface = true; r.iid = a->guid; break;
     case TKIND_COCLASS: r.vt = VT_UNKNOWN; r.iface = true; break;
-    case TKIND_RECORD: case TKIND_UNION: r.vt = VT_RECORD; break;
+    case TKIND_RECORD: case TKIND_UNION:
+        r.vt = VT_RECORD;
+        if (rec && a->typekind == TKIND_RECORD && !*rec) { ref->AddRef(); *rec = ref; }   /* the record's type, for IRecordInfo */
+        break;
     default: hr = DISP_E_BADVARTYPE; break;
     }
     ref->ReleaseTypeAttr(a);
@@ -1394,7 +1397,10 @@ HRESULT coerce(ITypeInfo *owner, const TYPEDESC &td, VARIANT *sv, Slot &s, VARTY
     RType r;
     HRESULT hr;
     if (td.vt == VT_PTR) {
-        if ((hr = resolve(owner, *td.lptdesc, r)) < 0) return hr;
+        ITypeInfo *rti = nullptr;
+        hr = resolve(owner, *td.lptdesc, r, 0, &rti);
+        tt::ComPtr<ITypeInfo> rti_ref(rti);
+        if (hr < 0) return hr;
         if (!(r.iface && td.lptdesc->vt == VT_USERDEFINED)) {   /* (IFoo * is the interface itself, below) */
             VARTYPE want = r.vt;
             vt = (VARTYPE)(VT_BYREF | want);
@@ -1405,13 +1411,18 @@ HRESULT coerce(ITypeInfo *owner, const TYPEDESC &td, VARIANT *sv, Slot &s, VARTY
                 } else s.v.byref = sv->vt == (VT_BYREF | VT_VARIANT) ? (void *)sv->pvarVal : (void *)sv;
                 return S_OK;
             }
+            /* review 164 F4: a record (also VT_RECORD | VT_BYREF, or in a VARIANT *: the by-reference matches below took
+             * those as they were) only for a record parameter of its type (or GUID) and at least its size */
+            const VARIANT *rs = sv->vt == (VT_BYREF | VT_VARIANT) && sv->pvarVal ? sv->pvarVal : sv;
+            if ((rs->vt & ~VT_BYREF) == VT_RECORD) {
+                if (want != VT_RECORD || !rs->rec.pvRecord || !tt_record_fits((IRecordInfo *)rs->rec.pRecInfo, rti)) return DISP_E_TYPEMISMATCH;
+                s.v.byref = rs->rec.pvRecord;
+                return S_OK;
+            }
             if (sv->vt == (VT_BYREF | want) || (r.iface && (sv->vt == (VT_BYREF | VT_UNKNOWN) || sv->vt == (VT_BYREF | VT_DISPATCH)))) { s.v.byref = sv->byref; return S_OK; }
             if (sv->vt == (VT_BYREF | VT_VARIANT) && sv->pvarVal && sv->pvarVal->vt == want) { s.v.byref = &sv->pvarVal->llVal; return S_OK; }
             if ((want & VT_ARRAY) && sv->vt == want) { s.v.byref = &sv->parray; return S_OK; }   /* SAFEARRAY(T) * from an array */
-            if (want == VT_RECORD || want == VT_CARRAY || want == VT_PTR || want == VT_USERDEFINED) {
-                if (sv->vt == VT_RECORD) { s.v.byref = sv->rec.pvRecord; return S_OK; }
-                return DISP_E_TYPEMISMATCH;
-            }
+            if (want == VT_RECORD || want == VT_CARRAY || want == VT_PTR || want == VT_USERDEFINED) return DISP_E_TYPEMISMATCH;
             if ((hr = change(&s.tmp, sv, want == VT_LPWSTR ? (VARTYPE)VT_BSTR : want)) < 0) return hr;   /* by value: a copy (not written back) */
             s.v.byref = &s.tmp.llVal;
             return S_OK;
@@ -1450,6 +1461,23 @@ HRESULT coerce(ITypeInfo *owner, const TYPEDESC &td, VARIANT *sv, Slot &s, VARTY
     s.v = s.tmp;   /* (the copy owns nothing: s.tmp is cleared afterwards) */
     vt = r.vt;
     return S_OK;
+}
+/* review 110 N10: an LPWSTR / LPSTR result is no VARIANT type (VariantClear refuses it, the string leaked): it
+ * comes back as a BSTR, and the callee's CoTaskMem string is freed */
+HRESULT automation_string(VARIANT *v)
+{
+    if (v->vt != VT_LPWSTR && v->vt != VT_LPSTR) return S_OK;
+    void *p = v->byref;
+    BSTR b = nullptr;
+    if (p && v->vt == VT_LPWSTR) b = tt_SysAllocString((const WCHAR *)p);
+    else if (p) {
+        auto a2w = fn<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("kernel32", "MultiByteToWideChar");
+        int n = a2w(0 /* CP_ACP */, 0, (const char *)p, -1, nullptr, 0);
+        if (n > 0 && (b = tt_SysAllocStringLen(nullptr, (UINT)(n - 1)))) a2w(0, 0, (const char *)p, -1, b, n);
+    }
+    fn<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(p);
+    v->vt = VT_BSTR; v->bstrVal = b;
+    return p && !b ? E_OUTOFMEMORY : S_OK;
 }
 void fill_excepinfo(EXCEPINFO *ei, HRESULT code)
 {
@@ -1528,6 +1556,7 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
     std::vector<VARIANT *> ptrs(np);
     VARIANT rv; tt_VariantInit(&rv);
     VARTYPE rv_vt = VT_EMPTY;
+    IRecordInfo *rv_rec = nullptr;   /* a record retval's type (rv.rec.pvRecord: its memory) */
     bool rv_variant = false, has_rv = false;
     HRESULT hr = S_OK;
     for (size_t a = 0; a < np; a++) { tt_VariantInit(&sl[a].v); tt_VariantInit(&sl[a].tmp); sl[a].qi = nullptr; ptrs[a] = &sl[a].v; }
@@ -1538,14 +1567,21 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
         if (p.flags & PARAMFLAG_FRETVAL) {
             RType r;
             if (p.td.vt != VT_PTR) { hr = DISP_E_BADVARTYPE; break; }
-            if ((hr = resolve(ti, *p.td.lptdesc, r)) < 0) break;
+            ITypeInfo *rti = nullptr;
+            hr = resolve(ti, *p.td.lptdesc, r, 0, &rti);
+            if (hr >= 0 && r.vt == VT_RECORD) {   /* a UDT: the callee fills a record of the type's size (review 110-2 F3) */
+                hr = rti ? tt_GetRecordInfoFromTypeInfo(rti, &rv_rec) : DISP_E_BADVARTYPE;   /* (a union has none) */
+                if (hr >= 0 && !(rv.rec.pvRecord = rv_rec->RecordCreate())) hr = E_OUTOFMEMORY;
+            }
+            if (rti) rti->Release();
+            if (hr < 0) break;
             has_rv = true;
             vts[a] = VT_BYREF | VT_I4;
-            /* review 110-2 F3: a DECIMAL fills the whole VARIANT; a record has no storage here (no IRecordInfo yet):
-             * refused before the call instead of written over the stack */
+            /* review 110-2 F3: a DECIMAL fills the whole VARIANT */
             if (r.vt == VT_VARIANT) { rv_variant = true; VARIANT *t = res ? res : &rv; tt_VariantInit(t); s.v.byref = t; }
             else if (r.vt == VT_DECIMAL) { rv_vt = VT_DECIMAL; s.v.byref = &rv; }
-            else if (r.vt == VT_RECORD || r.vt == VT_CARRAY || r.vt == VT_PTR || r.vt == VT_VOID || r.vt == VT_USERDEFINED) { hr = DISP_E_BADVARTYPE; break; }
+            else if (r.vt == VT_RECORD) { rv_vt = VT_RECORD; s.v.byref = rv.rec.pvRecord; }
+            else if (r.vt == VT_CARRAY || r.vt == VT_PTR || r.vt == VT_VOID || r.vt == VT_USERDEFINED) { hr = DISP_E_BADVARTYPE; break; }
             else { rv_vt = r.vt; s.v.byref = &rv.llVal; }
             continue;
         }
@@ -1564,6 +1600,11 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
         if (f->ret.vt != VT_VOID && f->ret.vt != VT_HRESULT) {
             hr = resolve(ti, f->ret, rt);
             rvt = rt.vt;
+            /* a UDT returned by value: a hidden pointer DispCallFunc does not pass */
+            if (hr >= 0 && (rvt == VT_RECORD || rvt == VT_CARRAY || rvt == VT_USERDEFINED)) hr = DISP_E_BADVARTYPE;
+            /* review 164 F5: a string returned by value has no known allocator (an object's own buffer): refused, as
+             * Wine does ([out, retval] LPWSTR * is CoTaskMem's by the COM rules, above) */
+            if (hr >= 0 && (rvt == VT_LPWSTR || rvt == VT_LPSTR)) hr = DISP_E_BADVARTYPE;
         } else if (f->ret.vt == VT_HRESULT) rvt = VT_ERROR;
         VARIANT out; tt_VariantInit(&out);
         if (hr >= 0) hr = tt_DispCallFunc(inst, (ULONG_PTR)(USHORT)f->oVft, f->callconv, rvt, (UINT)np, vts.data(), ptrs.data(), &out);
@@ -1574,13 +1615,20 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
                 else if (!res) tt_VariantClear(&rv);
                 hr = DISP_E_EXCEPTION;
             } else if (has_rv && !rv_variant) {
+                if (rv_vt == VT_RECORD) { rv.rec.pRecInfo = (tt::IUnknown *)rv_rec; rv_rec = nullptr; }   /* the VARIANT owns both */
                 rv.vt = rv_vt;
-                if (res) *res = rv; else tt_VariantClear(&rv);
+                if ((hr = automation_string(&rv)) < 0) tt_VariantClear(&rv);
+                else if (res) *res = rv; else tt_VariantClear(&rv);
             } else if (rv_variant && !res) tt_VariantClear(&rv);
         } else if (hr >= 0) {
-            if (res && rvt != VT_EMPTY) *res = out;
+            if ((hr = automation_string(&out)) < 0) tt_VariantClear(&out);
+            else if (res && rvt != VT_EMPTY) *res = out;
             else tt_VariantClear(&out);
         }
+    }
+    if (rv_rec) {   /* not handed out: the (cleared) record goes */
+        rv_rec->RecordDestroy(rv.rec.pvRecord);   /* review 164 F6: what a failed callee left in it, too */
+        rv_rec->Release();
     }
     for (Slot &s : sl) { tt_VariantClear(&s.tmp); if (s.qi) s.qi->Release(); }
     return hr;

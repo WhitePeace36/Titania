@@ -10,6 +10,9 @@ library TitaniaTlbTest
     typedef [uuid(5d9e2a11-3c4b-4f6e-8a71-2b3c4d5e6f01)] enum TestShade { ShadeLight = 1, ShadeDark = 2, ShadeNeg = -5 } TestShade;
     typedef struct TestPair { LONG a; LONG b; } TestPair;
     typedef [public] LONG TestCount;
+    typedef [uuid(5d9e2a16-3c4b-4f6e-8a71-2b3c4d5e6f01)] struct TestRec {
+        LONG n; BSTR s; IUnknown *u; VARIANT v; TestPair p; SAFEARRAY(LONG) arr; TestShade e; double d; DECIMAL m;
+    } TestRec;
 
     [object, uuid(5d9e2a12-3c4b-4f6e-8a71-2b3c4d5e6f01), dual, oleautomation, helpstring("dual interface")]
     interface ITestDual : IDispatch
@@ -29,6 +32,10 @@ library TitaniaTlbTest
         [id(12)] HRESULT Dec([in] LONG x, [out, retval] DECIMAL *r);
         [id(13)] HRESULT OptRef([in, out, optional, defaultvalue(5)] VARIANT *v, [out, retval] LONG *r);
         [id(14)] HRESULT Rec([out, retval] TestPair *r);
+        [id(15)] HRESULT RecBig([in] LONG n, [out, retval] TestRec *r);
+        [id(16)] HRESULT WStr([out, retval] LPWSTR *r);
+        [id(17)] HRESULT AStr([out, retval] LPSTR *r);
+        [id(18)] HRESULT RecIn([in] TestRec *r, [out, retval] LONG *n);
     }
 
     [object, uuid(5d9e2a13-3c4b-4f6e-8a71-2b3c4d5e6f01), oleautomation]
@@ -52,5 +59,30 @@ library TitaniaTlbTest
         [default] interface ITestDual;
         interface ITestOle;
         [default, source] dispinterface DTestEvents;
+    }
+
+    /* review 164 (after the types the hostile tests count by index): a GUID-less record of another size (F4) whose
+     * name has W and Y (F2), a record whose field offsets the hostile test moves (F7), a chain of records of 4
+     * fields of the next (F3: 4^12 nested IRecordInfos when not shared), a string returned by value (F5) */
+    typedef struct TestWYTiny { LONG a; } TestWYTiny;
+    typedef [uuid(5d9e2a17-3c4b-4f6e-8a71-2b3c4d5e6f01)] struct TestOvl { LONG n; LONG m; BSTR s; } TestOvl;
+    typedef struct TestN0 { LONG x; } TestN0;
+    typedef struct TestN1 { LONG x; TestN0 a, b, c, d; } TestN1;
+    typedef struct TestN2 { LONG x; TestN1 a, b, c, d; } TestN2;
+    typedef struct TestN3 { LONG x; TestN2 a, b, c, d; } TestN3;
+    typedef struct TestN4 { LONG x; TestN3 a, b, c, d; } TestN4;
+    typedef struct TestN5 { LONG x; TestN4 a, b, c, d; } TestN5;
+    typedef struct TestN6 { LONG x; TestN5 a, b, c, d; } TestN6;
+    typedef struct TestN7 { LONG x; TestN6 a, b, c, d; } TestN7;
+    typedef struct TestN8 { LONG x; TestN7 a, b, c, d; } TestN8;
+    typedef struct TestN9 { LONG x; TestN8 a, b, c, d; } TestN9;
+    typedef struct TestN10 { LONG x; TestN9 a, b, c, d; } TestN10;
+    typedef struct TestN11 { LONG x; TestN10 a, b, c, d; } TestN11;
+    typedef [uuid(5d9e2a18-3c4b-4f6e-8a71-2b3c4d5e6f01)] struct TestN12 { LONG x; TestN11 a, b, c, d; } TestN12;
+
+    [object, uuid(5d9e2a19-3c4b-4f6e-8a71-2b3c4d5e6f01)]
+    interface ITestRaw : IUnknown
+    {
+        LPWSTR WRet();
     }
 }
