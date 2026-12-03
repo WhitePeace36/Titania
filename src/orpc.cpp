@@ -201,7 +201,8 @@ bool read_msg(Conn &c, Hdr *h, Rd *r)
 
 /* ------------------------------------------------------------------ apartments (STA call queues) */
 
-struct Job { void (*fn)(void *); void *arg; bool done, started, async; WPARAM seq; };   /* async: nobody waits, drain frees it */
+struct Job { void (*fn)(void *); void *arg; bool done, started, async; WPARAM seq;   /* async: nobody waits, drain frees it */
+             void (*fail)(void *); };   /* run instead of fn when the apartment ends first (answers a queued call) */
 struct Apt { long id; HWND hwnd; int efd; pthread_mutex_t lock; pthread_cond_t cond; std::deque<Job *> q; bool dead; int users;
              int waits;            /* rpc() waits of the apartment's thread polling efd (nested calls) */
              bool free_pending;     /* ended inside such a wait: the outermost one frees it */
@@ -290,7 +291,7 @@ bool run_async(long apt, void (*f)(void *), void *arg)
     if (!a) return false;
     post_t post = __atomic_load_n(&post_message, __ATOMIC_ACQUIRE);
     if (!post) { post = fn<post_t>("user32", "PostMessageW"); __atomic_store_n(&post_message, post, __ATOMIC_RELEASE); }
-    Job *j = new Job{ f, arg, false, false, true, 0 };
+    Job *j = new Job{ f, arg, false, false, true, 0, nullptr };
     pthread_mutex_lock(&a->lock);
     bool dead = a->dead;
     if (!dead) { j->seq = ++a->seq; a->q.push_back(j); }
@@ -304,7 +305,7 @@ bool run_async(long apt, void (*f)(void *), void *arg)
     return !dead;
 }
 /* runs fn on apartment apt's thread (now when that is us or the MTA), waiting for it */
-HRESULT run_in(long apt, void (*f)(void *), void *arg)
+HRESULT run_in(long apt, void (*f)(void *), void *arg, void (*fail)(void *) = nullptr)
 {
     if (apt <= 0 || apt == tt_com_apartment()) { f(arg); return S_OK; }
     Apt *a = nullptr;
@@ -316,7 +317,7 @@ HRESULT run_in(long apt, void (*f)(void *), void *arg)
     if (!a) return RPC_E_DISCONNECTED_;
     post_t post = __atomic_load_n(&post_message, __ATOMIC_ACQUIRE);
     if (!post) { post = fn<post_t>("user32", "PostMessageW"); __atomic_store_n(&post_message, post, __ATOMIC_RELEASE); }
-    Job j{ f, arg, false, false, false, 0 };
+    Job j{ f, arg, false, false, false, 0, fail };
     pthread_mutex_lock(&a->lock);
     bool dead = a->dead;
     if (!dead) { j.seq = ++a->seq; a->q.push_back(&j); }
@@ -999,6 +1000,15 @@ void call_and_reply(void *arg)
     send_msg(j.fd, *j.out, M_REPLY, j.oid, j.iid, j.idx, 0, j.st);
     j.replied = true;
 }
+/* a queued call whose apartment ended: never run, answered by the apartment's thread */
+void disconnect_and_reply(void *arg)
+{
+    CallJob &j = *(CallJob *)arg;
+    j.st = RPC_E_DISCONNECTED_;
+    msg_start(*j.out);
+    send_msg(j.fd, *j.out, M_REPLY, j.oid, j.iid, j.idx, 0, j.st);
+    j.replied = true;
+}
 }
 
 HRESULT tt_orpc_export_class(tt::IUnknown *obj, const GUID &iid, DWORD dest, long apt, ObjRef *out);
@@ -1029,7 +1039,7 @@ void serve(Conn &c, DWORD client)
             bool replied = false;
             if (x) {
                 CallJob j{ x, h.method, &r, &w, client, S_OK, c.fd, h.oid, h.iid, false };
-                HRESULT hr = run_in(apt, call_and_reply, &j);
+                HRESULT hr = run_in(apt, call_and_reply, &j, disconnect_and_reply);
                 st = hr < 0 ? hr : j.st;
                 replied = j.replied;
             } else st = CO_E_OBJNOTCONNECTED_;
@@ -1451,16 +1461,22 @@ void orpc::apartment_ended(long apt)
     }
     if (!a) return;
     /* posted releases of this apartment's objects run now, on its thread; the queued calls fail with
-     * RPC_E_DISCONNECTED: they never run */
+     * RPC_E_DISCONNECTED: they never run. Those calls are answered here, before CoUninitialize returns (a
+     * server that exits right after it cut off the answer its dispatcher was still to send) */
     for (;;) {
         Job *j = nullptr;
         pthread_mutex_lock(&a->lock);
-        for (size_t i = 0; i < a->q.size(); i++) if (a->q[i]->async) { j = a->q[i]; a->q.erase(a->q.begin() + (long)i); break; }
+        for (size_t i = 0; i < a->q.size(); i++) if (a->q[i]->async || a->q[i]->fail) { j = a->q[i]; a->q.erase(a->q.begin() + (long)i); break; }
         if (!j) { a->dead = true; pthread_cond_broadcast(&a->cond); }   /* with the lock: nothing is posted after the last check */
+        else j->started = true;
         pthread_mutex_unlock(&a->lock);
         if (!j) break;
-        j->fn(j->arg);
-        delete j;
+        if (j->async) { j->fn(j->arg); delete j; continue; }
+        j->fail(j->arg);
+        pthread_mutex_lock(&a->lock);
+        j->done = true;
+        pthread_cond_broadcast(&a->cond);
+        pthread_mutex_unlock(&a->lock);
     }
     /* Windows disconnects the apartment's objects: their stubs go, clients see RPC_E_DISCONNECTED. A
      * dispatcher that holds one for a call (queued here, failing now) frees the record when it is done. */
