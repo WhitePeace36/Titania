@@ -1,0 +1,536 @@
+/*
+ * reg.exe (builtin program, src/builtin_programs.cpp; system32 and SysWOW64): Windows' registry console tool.
+ *   reg query  KEY [/v NAME | /ve] [/s] [/reg:32 | /reg:64]
+ *   reg add    KEY [/v NAME | /ve] [/t TYPE] [/s SEPARATOR] [/d DATA] [/f] [/reg:32 | /reg:64]
+ *   reg delete KEY [/v NAME | /ve | /va] [/f] [/reg:32 | /reg:64]
+ *   reg copy   KEY1 KEY2 [/s] [/f] [/reg:32 | /reg:64]
+ *   reg import FILE [/reg:32 | /reg:64]
+ *   reg export KEY FILE [/y] [/reg:32 | /reg:64]
+ * KEY is ROOT\path with ROOT one of HKLM, HKCU, HKCR, HKU, HKCC or their full names; remote keys (\\machine\...) are
+ * not supported. Without /f (/y) a change to something that exists asks on the console (Yes/No; end of input is No).
+ * Output, messages and exit codes are Windows': 0 done (also when the user declined), 1 an error. query /f, save,
+ * restore, load, unload, compare and flags are not implemented: they print an error and exit 1.
+ */
+#include "cli_internal.h"
+#include <string.h>
+
+namespace cli {
+namespace {
+
+ws op_name;   /* "ADD", ... for the usage hint */
+
+int syntax(const ws &extra = ws())
+{
+    err(u"ERROR: Invalid syntax." + extra + u"\nType \"REG " + op_name + u" /?\" for usage.\n");
+    return 1;
+}
+int not_found() { err(u"ERROR: The system was unable to find the specified registry key or value.\n"); return 1; }
+int done() { out(u"The operation completed successfully.\n"); return 0; }
+
+/* a question ending in "(Yes/No)?" on the console: true for yes; the end of input is no */
+bool ask(const ws &q)
+{
+    HANDLE in = GetStdHandle_()((DWORD)-10);
+    for (;;) {
+        out(q + u" ");
+        std::string line;
+        char c; DWORD n;
+        bool eof = true;
+        while (ReadFile_()(in, &c, 1, &n, nullptr) && n) { eof = false; if (c == '\n') break; line += c; }
+        size_t i = line.find_first_not_of(" \t\r");
+        if (i != std::string::npos && (line[i] == 'y' || line[i] == 'Y')) return true;
+        if (i != std::string::npos && (line[i] == 'n' || line[i] == 'N')) return false;
+        if (eof) { out(u"\n"); return false; }
+    }
+}
+int canceled() { out(u"The operation was canceled by the user.\n"); return 0; }
+
+struct Key { HANDLE root = nullptr; ws full, rest; ws display() const { return rest.empty() ? full : full + u"\\" + rest; } };
+bool parse_key(const ws &arg, Key &k)
+{
+    if (arg.size() >= 2 && arg[0] == '\\' && arg[1] == '\\') return false;   /* remote */
+    k.root = parse_root(arg, true, &k.full, &k.rest);
+    return k.root != nullptr;
+}
+int bad_key() { err(u"ERROR: Invalid key name.\nType \"REG " + op_name + u" /?\" for usage.\n"); return 1; }
+
+bool is_opt(const ws &a) { return !a.empty() && (a[0] == '/' || a[0] == '-'); }
+bool opt(const ws &a, const char16_t *o) { return is_opt(a) && ieq(a.substr(1), o); }
+
+/* /reg:32 and /reg:64, each at most once and not both; false: invalid syntax */
+bool view_opt(const ws &a, DWORD &sam, bool &bad)
+{
+    DWORD f = opt(a, u"reg:32") ? (DWORD)K_WOW64_32 : opt(a, u"reg:64") ? (DWORD)K_WOW64_64 : 0;
+    if (!f) return false;
+    if (sam) bad = true;
+    sam |= f;
+    return true;
+}
+
+const char16_t *type_name(DWORD t)
+{
+    switch (t) {
+    case 0: return u"REG_NONE"; case R_SZ: return u"REG_SZ"; case R_EXPAND_SZ: return u"REG_EXPAND_SZ";
+    case R_BINARY: return u"REG_BINARY"; case R_DWORD: return u"REG_DWORD"; case R_DWORD_BE: return u"REG_DWORD_BIG_ENDIAN";
+    case R_LINK: return u"REG_LINK"; case R_MULTI_SZ: return u"REG_MULTI_SZ"; case R_QWORD: return u"REG_QWORD";
+    default: return nullptr;
+    }
+}
+
+ws format_data(DWORD type, const std::vector<BYTE> &d)
+{
+    ws r;
+    switch (type) {
+    case R_SZ: case R_EXPAND_SZ: {
+        ws s((const char16_t *)d.data(), d.size() / 2);
+        size_t z = s.find(u'\0');
+        return z == ws::npos ? s : s.substr(0, z);
+    }
+    case R_MULTI_SZ: {
+        ws s((const char16_t *)d.data(), d.size() / 2);
+        while (!s.empty() && s.back() == 0) s.pop_back();
+        for (char16_t c : s) { if (c) r += c; else r += u"\\0"; }
+        return r;
+    }
+    case R_DWORD: case R_DWORD_BE:
+        if (d.size() == 4) {
+            uint32_t v = *(const uint32_t *)d.data();
+            if (type == R_DWORD_BE) v = __builtin_bswap32(v);
+            return u"0x" + num(v, true);
+        }
+        break;
+    case R_QWORD:
+        if (d.size() == 8) return u"0x" + num(*(const uint64_t *)d.data(), true);
+        break;
+    }
+    static const char hx[] = "0123456789ABCDEF";
+    for (BYTE b : d) { r += (char16_t)hx[b >> 4]; r += (char16_t)hx[b & 15]; }
+    return r;
+}
+
+void print_value(const ws &name, DWORD type, const std::vector<BYTE> &d)
+{
+    const char16_t *tn = type_name(type);
+    out(u"    " + (name.empty() ? ws(u"(Default)") : name) + u"    " + (tn ? ws(tn) : u"0x" + num(type, true)) + u"    " + format_data(type, d) + u"\n");
+}
+
+bool get_value(HANDLE k, const ws *name, DWORD &type, std::vector<BYTE> &d)
+{
+    d.resize(256);
+    for (;;) {
+        DWORD l = (DWORD)d.size();
+        LONG r = RegQueryValueExW_()(k, name ? W(*name) : nullptr, nullptr, &type, d.data(), &l);
+        if (r == 234) { d.resize(l); continue; }
+        if (r) return false;
+        d.resize(l);
+        return true;
+    }
+}
+
+std::vector<ws> subkeys(HANDLE k)
+{
+    std::vector<ws> r;
+    std::vector<WCHAR> n(16384);
+    for (DWORD i = 0;; i++) {
+        DWORD l = (DWORD)n.size();
+        if (RegEnumKeyExW_()(k, i, n.data(), &l, nullptr, nullptr, nullptr, nullptr)) break;
+        r.emplace_back((const char16_t *)n.data(), l);
+    }
+    return r;
+}
+
+struct Val { ws name; DWORD type; std::vector<BYTE> data; };
+std::vector<Val> values(HANDLE k)
+{
+    std::vector<Val> r;
+    std::vector<WCHAR> n(16384);
+    std::vector<BYTE> d(4096);
+    for (DWORD i = 0;; ) {
+        DWORD nl = (DWORD)n.size(), dl = (DWORD)d.size(), t = 0;
+        LONG e = RegEnumValueW_()(k, i, n.data(), &nl, nullptr, &t, d.data(), &dl);
+        if (e == 234) { d.resize(dl > d.size() ? dl : d.size() * 2); continue; }
+        if (e) break;
+        r.push_back({ ws((const char16_t *)n.data(), nl), t, std::vector<BYTE>(d.begin(), d.begin() + dl) });
+        i++;
+    }
+    return r;
+}
+
+/* ---------------------------------------------------------------- query */
+
+void query_all(HANDLE k, const ws &path, bool recurse, bool nested, DWORD sam)
+{
+    std::vector<Val> vs = values(k);
+    if (!vs.empty() || nested) out(path + u"\n");
+    for (const Val &v : vs) print_value(v.name, v.type, v.data);
+    if (!vs.empty() || nested) out(u"\n");
+    for (const ws &s : subkeys(k)) {
+        if (!recurse) { out(path + u"\\" + s + u"\n"); continue; }
+        HANDLE c;
+        if (RegOpenKeyExW_()(k, W(s), 0, K_READ | sam, &c)) continue;
+        query_all(c, path + u"\\" + s, true, true, sam);
+        RegCloseKey_()(c);
+    }
+}
+
+unsigned query_value(HANDLE k, const ws &path, const ws *name, bool recurse, DWORD sam)
+{
+    unsigned found = 0;
+    DWORD type; std::vector<BYTE> d;
+    if (get_value(k, name, type, d)) {
+        out(path + u"\n");
+        print_value(name ? *name : ws(), type, d);
+        out(u"\n");
+        found++;
+    }
+    if (!recurse) return found;
+    for (const ws &s : subkeys(k)) {
+        HANDLE c;
+        if (RegOpenKeyExW_()(k, W(s), 0, K_READ | sam, &c)) continue;
+        found += query_value(c, path + u"\\" + s, name, true, sam);
+        RegCloseKey_()(c);
+    }
+    return found;
+}
+
+int reg_query(const std::vector<ws> &a)
+{
+    if (a.size() < 3) return syntax();
+    Key key;
+    if (!parse_key(a[2], key)) return bad_key();
+    bool ve = false, recurse = false, have_v = false, bad = false;
+    ws name;
+    DWORD sam = 0;
+    for (size_t i = 3; i < a.size(); i++) {
+        if (view_opt(a[i], sam, bad)) continue;
+        if (opt(a[i], u"v")) { if (have_v || i + 1 >= a.size()) return syntax(); have_v = true; name = a[++i]; }
+        else if (opt(a[i], u"ve")) { if (ve) return syntax(); ve = true; }
+        else if (opt(a[i], u"s")) { if (recurse) return syntax(); recurse = true; }
+        else if (opt(a[i], u"f") || opt(a[i], u"k") || opt(a[i], u"d") || opt(a[i], u"c") || opt(a[i], u"e") ||
+                 opt(a[i], u"t") || opt(a[i], u"z") || opt(a[i], u"se")) {
+            err(u"ERROR: reg query " + a[i] + u" is not supported.\n");
+            return 1;
+        } else return syntax();
+    }
+    if (bad || (have_v && ve)) return syntax();
+    HANDLE k = key.root;
+    if (!key.rest.empty() && RegOpenKeyExW_()(key.root, W(key.rest), 0, K_READ | sam, &k)) return not_found();
+    out(u"\n");
+    int rc = 0;
+    if (have_v || ve) {
+        unsigned n = query_value(k, key.display(), have_v ? &name : nullptr, recurse, sam);
+        if (recurse) out(u"End of search: " + num(n) + u" match(es) found.\n");
+        else if (!n && have_v && !name.empty()) rc = not_found();
+        else if (!n) { out(key.display() + u"\n    (Default)    REG_SZ    (value not set)\n\n"); }
+    } else query_all(k, key.display(), recurse, false, sam);
+    if (k != key.root) RegCloseKey_()(k);
+    return rc;
+}
+
+/* ---------------------------------------------------------------- add */
+
+/* a number for /d of REG_DWORD / REG_QWORD: decimal (leading zeros allowed) or 0x hex; a minus sign only for QWORD
+ * decimal numbers, as Windows' reg.exe */
+bool parse_num(const ws &s, bool q, uint64_t &v)
+{
+    size_t i = 0;
+    bool neg = false;
+    if (q && i < s.size() && s[i] == '-') { neg = true; i++; }
+    bool hex = s.size() > i + 1 && s[i] == '0' && (s[i + 1] == 'x' || s[i + 1] == 'X');
+    if (hex) { if (neg) return false; i += 2; }
+    if (i >= s.size()) return false;
+    uint64_t x = 0;
+    const uint64_t lim = q ? ~0ull : 0xFFFFFFFFull;
+    const unsigned base = hex ? 16 : 10;
+    for (; i < s.size(); i++) {
+        unsigned d;
+        char16_t c = s[i];
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (hex && c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (hex && c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else return false;
+        if (x > (lim - d) / base) return false;
+        x = x * base + d;
+    }
+    v = neg ? 0 - x : x;
+    return true;
+}
+
+int reg_add(const std::vector<ws> &a)
+{
+    if (a.size() < 3) return syntax();
+    Key key;
+    if (!parse_key(a[2], key)) return bad_key();
+    bool ve = false, have_v = false, have_t = false, have_s = false, have_d = false, force = false, bad = false;
+    ws name, tname = u"REG_SZ", sep = u"\\0", data;
+    DWORD sam = 0;
+    for (size_t i = 3; i < a.size(); i++) {
+        if (view_opt(a[i], sam, bad)) continue;
+        bool has_next = i + 1 < a.size();
+        if (opt(a[i], u"v")) { if (have_v || !has_next) return syntax(); have_v = true; name = a[++i]; }
+        else if (opt(a[i], u"ve")) { if (ve) return syntax(); ve = true; }
+        else if (opt(a[i], u"t")) { if (have_t || !has_next) return syntax(); have_t = true; tname = a[++i]; }
+        else if (opt(a[i], u"s")) { if (have_s || !has_next) return syntax(); have_s = true; sep = a[++i]; }
+        else if (opt(a[i], u"d")) { if (have_d || !has_next) return syntax(); have_d = true; data = a[++i]; }
+        else if (opt(a[i], u"f")) { if (force) return syntax(); force = true; }
+        else return syntax();
+    }
+    if (bad || (have_v && ve)) return syntax();
+    DWORD type;
+    if (ieq(tname, u"REG_SZ")) type = R_SZ;
+    else if (ieq(tname, u"REG_EXPAND_SZ")) type = R_EXPAND_SZ;
+    else if (ieq(tname, u"REG_MULTI_SZ")) type = R_MULTI_SZ;
+    else if (ieq(tname, u"REG_DWORD") || ieq(tname, u"REG_DWORD_LITTLE_ENDIAN")) type = R_DWORD;
+    else if (ieq(tname, u"REG_DWORD_BIG_ENDIAN")) type = R_DWORD_BE;
+    else if (ieq(tname, u"REG_QWORD")) type = R_QWORD;
+    else if (ieq(tname, u"REG_BINARY")) type = R_BINARY;
+    else if (ieq(tname, u"REG_NONE")) type = 0;
+    else { err(u"ERROR: Invalid syntax. Specify a valid value type for /t.\nType \"REG ADD /?\" for usage.\n"); return 1; }
+    if (have_s && (type != R_MULTI_SZ || sep.size() != 1)) return syntax();
+
+    std::vector<BYTE> bytes;
+    auto put = [&](const void *p, size_t n) { bytes.insert(bytes.end(), (const BYTE *)p, (const BYTE *)p + n); };
+    switch (type) {
+    case R_DWORD: case R_DWORD_BE: case R_QWORD: {
+        uint64_t v = 0;
+        if ((type != R_QWORD || have_d) && !parse_num(data, type == R_QWORD, v)) return syntax(u" Specify a valid numeric value.");
+        if (type == R_QWORD) put(&v, 8);
+        else { uint32_t x = (uint32_t)v; if (type == R_DWORD_BE) x = __builtin_bswap32(x); put(&x, 4); }
+        break;
+    }
+    case R_BINARY: {
+        ws h = data;
+        if (h.size() % 2) h.insert(h.begin(), u'0');
+        for (size_t i = 0; i < h.size(); i += 2) {
+            unsigned v = 0;
+            for (int j = 0; j < 2; j++) {
+                char16_t c = h[i + j];
+                unsigned d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : 99;
+                if (d == 99) return syntax(u" Specify valid hexadecimal data.");
+                v = v << 4 | d;
+            }
+            bytes.push_back((BYTE)v);
+        }
+        break;
+    }
+    case R_MULTI_SZ: {
+        /* separator: one character, or the two characters \0 (the default); no empty string but a lone trailing one */
+        ws s;
+        size_t step = sep.size();
+        bool only_sep = data == sep;
+        for (size_t i = 0; i < data.size(); ) {
+            if (!data.compare(i, step, sep)) {
+                if (s.empty() && !only_sep && (i == 0 || i + step < data.size())) return syntax();
+                put(s.c_str(), (s.size() + 1) * 2);
+                s.clear(); i += step;
+                if (only_sep) break;
+                continue;
+            }
+            s += data[i++];
+        }
+        if (!s.empty()) put(s.c_str(), (s.size() + 1) * 2);
+        char16_t z = 0;
+        put(&z, 2);
+        break;
+    }
+    default:
+        put(data.c_str(), (data.size() + 1) * 2);
+    }
+
+    HANDLE k;
+    if (RegCreateKeyExW_()(key.root, W(key.rest), 0, nullptr, 0, K_ALL | sam, nullptr, &k, nullptr)) {
+        err(u"ERROR: Access is denied.\n");
+        return 1;
+    }
+    int rc = 0;
+    if (have_v || ve || have_t || have_d) {
+        DWORD t; std::vector<BYTE> old;
+        if (!force && get_value(k, &name, t, old) && !ask(u"Value " + (name.empty() ? ws(u"(Default)") : name) + u" exists, overwrite(Yes/No)?")) rc = -1;
+        else if (RegSetValueExW_()(k, W(name), 0, type, bytes.data(), (DWORD)bytes.size())) { err(u"ERROR: Access is denied.\n"); rc = 1; }
+    }
+    RegCloseKey_()(k);
+    return rc < 0 ? canceled() : rc ? rc : done();
+}
+
+/* ---------------------------------------------------------------- delete */
+
+int reg_delete(const std::vector<ws> &a)
+{
+    if (a.size() < 3) return syntax();
+    Key key;
+    if (!parse_key(a[2], key)) return bad_key();
+    bool ve = false, va = false, have_v = false, force = false, bad = false;
+    ws name;
+    DWORD sam = 0;
+    for (size_t i = 3; i < a.size(); i++) {
+        if (view_opt(a[i], sam, bad)) continue;
+        if (opt(a[i], u"v")) { if (have_v || i + 1 >= a.size()) return syntax(); have_v = true; name = a[++i]; }
+        else if (opt(a[i], u"ve")) { if (ve) return syntax(); ve = true; }
+        else if (opt(a[i], u"va")) { if (va) return syntax(); va = true; }
+        else if (opt(a[i], u"f")) { if (force) return syntax(); force = true; }
+        else return syntax();
+    }
+    if (bad || have_v + ve + va > 1) return syntax();
+    if (key.rest.empty() && !(have_v || ve || va)) return bad_key();   /* a root key is never deleted */
+    HANDLE k;
+    if (RegOpenKeyExW_()(key.root, W(key.rest), 0, K_ALL | sam, &k)) return not_found();
+    int rc = 0;
+    if (!(have_v || ve || va)) {
+        RegCloseKey_()(k);
+        if (!force && !ask(u"Permanently delete the registry key " + key.display() + u" (Yes/No)?")) return canceled();
+        size_t bs = key.rest.find_last_of(u'\\');
+        HANDLE p = key.root;
+        if (bs != ws::npos && RegOpenKeyExW_()(key.root, W(key.rest.substr(0, bs)), 0, K_ALL | sam, &p)) return not_found();
+        LONG r = RegDeleteTreeW_()(p, W(bs == ws::npos ? key.rest : key.rest.substr(bs + 1)));
+        if (p != key.root) RegCloseKey_()(p);
+        if (r) { err(u"ERROR: Access is denied.\n"); return 1; }
+        return done();
+    }
+    if (va) {
+        if (!force && !ask(u"Delete all values under the registry key " + key.display() + u" (Yes/No)?")) rc = -1;
+        else for (const Val &v : values(k)) RegDeleteValueW_()(k, W(v.name));
+    } else {
+        DWORD t; std::vector<BYTE> d;
+        if (!get_value(k, &name, t, d)) { RegCloseKey_()(k); return not_found(); }
+        if (!force && !ask(u"Delete the registry value " + (name.empty() ? ws(u"(Default)") : name) + u" (Yes/No)?")) rc = -1;
+        else if (RegDeleteValueW_()(k, W(name))) { err(u"ERROR: Access is denied.\n"); rc = 1; }
+    }
+    RegCloseKey_()(k);
+    return rc < 0 ? canceled() : rc ? rc : done();
+}
+
+/* ---------------------------------------------------------------- copy, import, export */
+
+bool copy_key(HANDLE from, HANDLE to, bool recurse, bool force, DWORD sam, bool &canceled_any)
+{
+    bool ok = true;
+    for (const Val &v : values(from)) {
+        DWORD t; std::vector<BYTE> d;
+        if (!force && get_value(to, &v.name, t, d) && !ask(u"Value " + (v.name.empty() ? ws(u"(Default)") : v.name) + u" exists, overwrite(Yes/No)?")) { canceled_any = true; continue; }
+        if (RegSetValueExW_()(to, W(v.name), 0, v.type, v.data.data(), (DWORD)v.data.size())) ok = false;
+    }
+    if (!recurse) return ok;
+    for (const ws &s : subkeys(from)) {
+        HANDLE c, dst;
+        if (RegOpenKeyExW_()(from, W(s), 0, K_READ | sam, &c)) { ok = false; continue; }
+        if (RegCreateKeyExW_()(to, W(s), 0, nullptr, 0, K_ALL | sam, nullptr, &dst, nullptr)) { ok = false; RegCloseKey_()(c); continue; }
+        ok &= copy_key(c, dst, true, force, sam, canceled_any);
+        RegCloseKey_()(dst); RegCloseKey_()(c);
+    }
+    return ok;
+}
+
+int reg_copy(const std::vector<ws> &a)
+{
+    if (a.size() < 4) return syntax();
+    Key src, dst;
+    if (!parse_key(a[2], src) || !parse_key(a[3], dst)) return bad_key();
+    bool recurse = false, force = false, bad = false;
+    DWORD sam = 0;
+    for (size_t i = 4; i < a.size(); i++) {
+        if (view_opt(a[i], sam, bad)) continue;
+        if (opt(a[i], u"s")) { if (recurse) return syntax(); recurse = true; }
+        else if (opt(a[i], u"f")) { if (force) return syntax(); force = true; }
+        else return syntax();
+    }
+    if (bad) return syntax();
+    /* the same key, or with /s a destination inside the source (bug: it was created there, then copied into itself
+     * without end) */
+    bool inside = recurse && (src.rest.empty() || (dst.rest.size() > src.rest.size() && dst.rest[src.rest.size()] == '\\' &&
+                                                   ieq(dst.rest.substr(0, src.rest.size()), src.rest)));
+    if (src.root == dst.root && (ieq(src.rest, dst.rest) || inside)) { err(u"ERROR: The source and destination keys cannot be the same.\n"); return 1; }
+    HANDLE from, to;
+    if (RegOpenKeyExW_()(src.root, W(src.rest), 0, K_READ | sam, &from)) return not_found();
+    if (RegCreateKeyExW_()(dst.root, W(dst.rest), 0, nullptr, 0, K_ALL | sam, nullptr, &to, nullptr)) { RegCloseKey_()(from); err(u"ERROR: Access is denied.\n"); return 1; }
+    bool cancel = false;
+    bool ok = copy_key(from, to, recurse, force, sam, cancel);
+    RegCloseKey_()(to); RegCloseKey_()(from);
+    if (!ok) { err(u"ERROR: Access is denied.\n"); return 1; }
+    return done();
+}
+
+int reg_import_cmd(const std::vector<ws> &a)
+{
+    if (a.size() < 3) return syntax();
+    DWORD sam = 0;
+    bool bad = false;
+    for (size_t i = 3; i < a.size(); i++) if (!view_opt(a[i], sam, bad)) return syntax();
+    if (bad) return syntax();
+    ws text;
+    if (!read_text_file(a[2], text)) { err(u"ERROR: Error opening the file. There may be a disk or file system error.\n"); return 1; }
+    RegImport ri;
+    ri.sam = sam;
+    if (!reg_import(text, ri) || ri.keys_failed) { err(u"ERROR: Error accessing the registry.\n"); return 1; }
+    return done();
+}
+
+int reg_export_cmd(const std::vector<ws> &a)
+{
+    if (a.size() < 4) return syntax();
+    Key key;
+    if (!parse_key(a[2], key)) return bad_key();
+    bool yes = false, bad = false;
+    DWORD sam = 0;
+    for (size_t i = 4; i < a.size(); i++) {
+        if (view_opt(a[i], sam, bad)) continue;
+        if (opt(a[i], u"y")) { if (yes) return syntax(); yes = true; }
+        else return syntax();
+    }
+    if (bad) return syntax();
+    ws text;
+    if (!reg_export(key.display(), true, sam, text)) return not_found();
+    HANDLE f = CreateFileW_()(W(a[3]), 0x80000000, 3, nullptr, 3, 0, nullptr);
+    if (f != (HANDLE)(LONG_PTR)-1) {
+        CloseHandle_()(f);
+        if (!yes && !ask(u"File " + a[3] + u" already exists. Overwrite (Yes/No)?")) return canceled();
+    }
+    if (!write_text_file(a[3], text, true)) { err(u"ERROR: Error opening the file. There may be a disk or file system error.\n"); return 1; }
+    return done();
+}
+
+int usage(const ws &op)
+{
+    if (op.empty())
+        out(u"\nREG Operation [Parameter List]\n\n  Operation  [ QUERY   | ADD    | DELETE  | COPY    |\n"
+            u"               SAVE    | LOAD   | UNLOAD  | RESTORE |\n               COMPARE | EXPORT | IMPORT  | FLAGS ]\n\n"
+            u"Return Code: (Except for REG COMPARE)\n\n  0 - Successful\n  1 - Failed\n\nFor help on a specific operation type:\n\n  REG Operation /?\n\n");
+    else if (op == u"QUERY") out(u"\nREG QUERY KeyName [/v [ValueName] | /ve] [/s] [/reg:32 | /reg:64]\n\n");
+    else if (op == u"ADD") out(u"\nREG ADD KeyName [{/v ValueName | /ve}] [/t Type] [/s Separator] [/d Data] [/f] [/reg:32 | /reg:64]\n\n");
+    else if (op == u"DELETE") out(u"\nREG DELETE KeyName [/v ValueName | /ve | /va] [/f] [/reg:32 | /reg:64]\n\n");
+    else if (op == u"COPY") out(u"\nREG COPY KeyName1 KeyName2 [/s] [/f] [/reg:32 | /reg:64]\n\n");
+    else if (op == u"IMPORT") out(u"\nREG IMPORT FileName [/reg:32 | /reg:64]\n\n");
+    else if (op == u"EXPORT") out(u"\nREG EXPORT KeyName FileName [/y] [/reg:32 | /reg:64]\n\n");
+    return 0;
+}
+
+int reg_main()
+{
+    int argc = 0;
+    WCHAR **argv = CommandLineToArgvW_()(GetCommandLineW_()(), &argc);
+    if (!argv) return 1;
+    std::vector<ws> a;
+    for (int i = 0; i < argc; i++) a.emplace_back((const char16_t *)argv[i]);
+    LocalFree_()(argv);
+    if (a.size() < 2) { err(u"ERROR: Invalid syntax.\nType \"REG /?\" for usage.\n"); return 1; }
+    auto help = [](const ws &s) { return s == u"/?" || s == u"-?" || ieq(s, u"/h") || ieq(s, u"-h"); };
+    if (help(a[1])) return usage(ws());
+    op_name = upper(a[1]);
+    if (a.size() == 3 && help(a[2])) return usage(op_name);
+    if (op_name == u"QUERY") return reg_query(a);
+    if (op_name == u"ADD") return reg_add(a);
+    if (op_name == u"DELETE") return reg_delete(a);
+    if (op_name == u"COPY") return reg_copy(a);
+    if (op_name == u"IMPORT") return reg_import_cmd(a);
+    if (op_name == u"EXPORT") return reg_export_cmd(a);
+    if (op_name == u"SAVE" || op_name == u"RESTORE" || op_name == u"LOAD" || op_name == u"UNLOAD" || op_name == u"COMPARE" || op_name == u"FLAGS") {
+        err(u"ERROR: REG " + op_name + u" is not supported.\n");
+        return 1;
+    }
+    err(u"ERROR: Invalid syntax.\nType \"REG /?\" for usage.\n");
+    return 1;
+}
+
+} // namespace
+} // namespace cli
+
+int tt_reg_main(void) { return cli::reg_main(); }
