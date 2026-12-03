@@ -85,6 +85,7 @@ static WCHAR *task_xml(const WCHAR *triggers, const WCHAR *settings, const WCHAR
 #endif
 static ITaskFolder *root;
 static DWORD run_io(const WCHAR *cmdline, const char *input, char *out, int size);
+static void del(const WCHAR *path);
 static IRegisteredTask *reg(const WCHAR *path, const WCHAR *xml, LONG flags, HRESULT want)
 {
     IRegisteredTask *t = NULL;
@@ -920,6 +921,43 @@ static void test_triggers(void)
         HR(IRegisteredTask_get_NextRunTime(t, &next), SCHED_S_TASK_NO_MORE_RUNS);
         IRegisteredTask_Release(t);
     }
+    /* RandomDelay: each firing starts up to that much later; the test hooks (TITANIA_TEST_HOOKS=1, set by the runner)
+     * pick the whole delay. Bug (review 155): RandomDelay was ignored, every hourly updater fired in the same second. */
+    GetLocalTime(&at); SystemTimeToFileTime(&at, &ft);
+    u.LowPart = ft.dwLowDateTime; u.HighPart = ft.dwHighDateTime; u.QuadPart += 2 * 10000000ull;
+    ft.dwLowDateTime = u.LowPart; ft.dwHighDateTime = u.HighPart; FileTimeToSystemTime(&ft, &at);
+    swprintf(trig, 512, L"<TimeTrigger><StartBoundary>%04d-%02d-%02dT%02d:%02d:%02d</StartBoundary><RandomDelay>PT4S</RandomDelay></TimeTrigger>",
+             at.wYear, at.wMonth, at.wDay, at.wHour, at.wMinute, at.wSecond);
+    marker(L"random.txt", m);
+    DeleteFileW(m);
+    DWORD t0 = GetTickCount();
+    t = reg(L"\\Titania\\Random", task_xml(trig, L"", m, 4, L"random"), TASK_CREATE, S_OK);
+    if (t) {
+        CHECK(wait_file(m, 20000, got, sizeof got));
+        DWORD took = GetTickCount() - t0;
+        CHECK(took >= 4500);   /* the boundary (~2 s) plus the delay (4 s), less the boundary's sub-second rounding */
+        CHECK(took < 12000);
+        CHECK(strstr(got, "random") != NULL);
+        CHECK(wait_result(t, SCHED_S_TASK_RUNNING, 10000) == 4);
+        IRegisteredTask_Release(t);
+    }
+    /* a delayed firing of a task re-registered with another schedule within the delay does not run. Bug (review 180
+     * L2): it survived the reload and ran once. */
+    GetLocalTime(&at); SystemTimeToFileTime(&at, &ft);
+    u.LowPart = ft.dwLowDateTime; u.HighPart = ft.dwHighDateTime; u.QuadPart += 1 * 10000000ull;
+    ft.dwLowDateTime = u.LowPart; ft.dwHighDateTime = u.HighPart; FileTimeToSystemTime(&ft, &at);
+    swprintf(trig, 512, L"<TimeTrigger><StartBoundary>%04d-%02d-%02dT%02d:%02d:%02d</StartBoundary><RandomDelay>PT5S</RandomDelay></TimeTrigger>",
+             at.wYear, at.wMonth, at.wDay, at.wHour, at.wMinute, at.wSecond);
+    marker(L"redelay.txt", m);
+    DeleteFileW(m);
+    t = reg(L"\\Titania\\Redelay", task_xml(trig, L"", m, 6, L"redelay"), TASK_CREATE, S_OK);
+    if (t) IRegisteredTask_Release(t);
+    Sleep(3000);   /* the boundary has passed: the firing waits for its delay */
+    t = reg(L"\\Titania\\Redelay", task_xml(L"<TimeTrigger><StartBoundary>2099-01-01T00:00:00</StartBoundary></TimeTrigger>", L"", m, 6,
+                                         L"redelay"), TASK_CREATE_OR_UPDATE, S_OK);
+    if (t) IRegisteredTask_Release(t);
+    CHECK(!wait_file(m, 6000, got, sizeof got));
+    del(L"\\Titania\\Redelay");
     /* a registration trigger fires when the task is registered; TASK_IGNORE_REGISTRATION_TRIGGERS keeps it from firing */
     marker(L"regt.txt", m);
     DeleteFileW(m);
@@ -980,7 +1018,7 @@ static void test_schtasks(void)
 
 static void test_delete(void)
 {
-    static const WCHAR *const names[] = { L"Xml", L"Copy", L"Def", L"Run", L"Long", L"Limit", L"NoDemand", L"Missing", L"Expand", L"Time", L"Quiet", L"Registration" };
+    static const WCHAR *const names[] = { L"Xml", L"Copy", L"Def", L"Run", L"Long", L"Limit", L"NoDemand", L"Missing", L"Expand", L"Time", L"Random", L"Quiet", L"Registration" };
     ITaskFolder *f;
     BSTR str;
     HR(ITaskFolder_GetFolder(root, (str = B(L"\\Titania")), &f), S_OK); SysFreeString(str);

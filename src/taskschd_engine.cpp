@@ -21,6 +21,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/file.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -143,15 +144,17 @@ struct Inst {
     bool stopping = false;
     bool admin = false;        /* registered by a full administrator (TaskState::elevated) */
 };
-struct Watch { std::string path; Node *task; std::vector<time_t> next; };
-struct Pending { std::string path; time_t due; };
+/* delay: per trigger, the RandomDelay drawn at its last start (-1: none yet); its repetitions follow that start.
+ * xml: the definition, to keep the delays and the delayed firings of a task that reload() finds unchanged */
+struct Watch { std::string path, xml; Node *task; std::vector<time_t> next, delay; };
+struct Pending { std::string path; time_t due; bool timed; };   /* timed: a time trigger's RandomDelay */
 
 int listen_fd = -1;
 volatile bool stop_requested;
 std::vector<Inst *> running;
 std::vector<std::pair<std::string, std::vector<std::string>>> queued;
 std::vector<Watch> watched;
-std::vector<Pending> pending;   /* registration, logon and boot triggers waiting for their delay */
+std::vector<Pending> pending;   /* registration, logon, boot and (RandomDelay) time triggers waiting for their delay */
 time_t last_tick;
 
 std::string new_guid(void)
@@ -316,8 +319,8 @@ HRESULT start_task(const std::string &path, const std::vector<std::string> &args
 /* the time-based triggers of every enabled task, with the next time each fires after `base` */
 void reload(time_t base)
 {
-    for (Watch &w : watched) node_unref(w.task);
-    watched.clear();
+    std::vector<Watch> old;
+    old.swap(watched);
     std::vector<std::pair<std::string, Node *>> all;
     all_tasks(&all);
     for (auto &t : all) {
@@ -332,8 +335,41 @@ void reload(time_t base)
             if (since && since < b) b = since;
         }
         for (Node *k : tr->kids) w.next.push_back(next_fire(k, b));
+        w.delay.assign(w.next.size(), -1);
+        w.xml = write_xml(w.task, false);
         watched.push_back(w);
     }
+    /* a task re-registered with other triggers, disabled or deleted: its delayed time trigger firings and the delays
+     * drawn for it go (bug, review 180 L2: they still ran once); an unchanged one keeps them */
+    auto same = [&](const std::string &path) -> Watch * {
+        Watch *n = nullptr;
+        for (Watch &w : watched) if (w.path == path) n = &w;
+        if (!n) return nullptr;
+        for (Watch &o : old) if (o.path == path && o.xml == n->xml) return n;
+        return nullptr;
+    };
+    for (Watch &o : old)
+        if (Watch *n = same(o.path)) n->delay = o.delay;
+    for (size_t i = 0; i < pending.size();) {
+        if (pending[i].timed && !same(pending[i].path)) pending.erase(pending.begin() + (long)i);
+        else i++;
+    }
+    for (Watch &w : old) node_unref(w.task);
+}
+/* the RandomDelay of a time trigger: a delay picked uniformly from [0, RandomDelay] at each start of the trigger (its
+ * repetitions keep it, as on Windows: the delay moves the start), so that the updaters of many machines (and of one
+ * launcher's tasks) do not all start in the same second. The test hooks (TITANIA_TEST_HOOKS=1) pick the whole delay,
+ * so a test sees a fixed one. */
+time_t random_delay(Node *k)
+{
+    int64_t d = 0;
+    if (!has(k, "RandomDelay") || !parse_duration(text(k, "RandomDelay"), &d) || d <= 0) return 0;
+    if (d > 366 * 86400) d = 366 * 86400;
+    const char *h = getenv("TITANIA_TEST_HOOKS");
+    if (h && !strcmp(h, "1")) return (time_t)d;
+    uint64_t r = 0;
+    if (getrandom(&r, sizeof r, 0) != (ssize_t)sizeof r) r = (uint64_t)time(nullptr) * 2654435761u;
+    return (time_t)(r % (uint64_t)(d + 1));
 }
 void fire_due(time_t now)
 {
@@ -341,7 +377,18 @@ void fire_due(time_t now)
         Node *tr = find(w.task, "Triggers");
         bool due = false;
         for (size_t i = 0; tr && i < tr->kids.size() && i < w.next.size(); i++)
-            if (w.next[i] && w.next[i] <= now) { due = true; w.next[i] = next_fire(tr->kids[i], now); }
+            if (w.next[i] && w.next[i] <= now) {
+                Node *k = tr->kids[i];
+                time_t x = w.next[i];
+                w.next[i] = next_fire(k, now);
+                /* a new draw at a start (not a repetition) or when none was drawn yet (bug, review 180 L1: every repetition
+                 * drew its own, so the intervals jittered and firings piled up out of order) */
+                if (w.delay[i] < 0 || next_fire(k, x - 1, true) == x) w.delay[i] = random_delay(k);
+                if (time_t d = w.delay[i]) {
+                    TT_TRACE("task %s: time trigger, random delay %llds\n", w.path.c_str(), (long long)d);
+                    pending.push_back(Pending{ w.path, x + d, true });
+                } else due = true;
+            }
         if (due) { TT_TRACE("task %s: time trigger\n", w.path.c_str()); start_task(w.path, {}, BY_TRIGGER, 0, nullptr); }
     }
     for (size_t i = 0; i < pending.size();) {
@@ -376,7 +423,7 @@ void add_event_triggers(int type, const std::string &only)
             if (has(k, "Delay")) parse_duration(text(k, "Delay"), &d);
             if (delay < 0 || d < delay) delay = d;
         }
-        if (delay >= 0) pending.push_back(Pending{ t.first, time(nullptr) + (time_t)delay });
+        if (delay >= 0) pending.push_back(Pending{ t.first, time(nullptr) + (time_t)delay, false });
         node_unref(t.second);
     }
 }

@@ -533,7 +533,7 @@ static time_t at_day(int64_t d, int hms)
     return mktime(&tm);
 }
 
-time_t next_fire(Node *t, time_t after)
+time_t next_fire(Node *t, time_t after, bool starts_only)
 {
     bool on = true;
     if (Node *e = find(t, "Enabled")) parse_bool(e->text, &on);
@@ -546,6 +546,7 @@ time_t next_fire(Node *t, time_t after)
         if (!parse_duration(text(r, "Interval"), &iv) || iv < 60) iv = 0;
         if (!parse_duration(text(r, "Duration"), &dur)) dur = 0;
     }
+    if (starts_only) iv = 0;
     /* the first time of one start's series after `after` */
     auto series = [&](time_t a) -> time_t {
         if (a > after) return a;

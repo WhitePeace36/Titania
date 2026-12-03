@@ -79,7 +79,7 @@ enum { TT_EVENT = 0, TT_TIME = 1, TT_DAILY = 2, TT_WEEKLY = 3, TT_MONTHLY = 4, T
        TT_REGISTRATION = 7, TT_BOOT = 8, TT_LOGON = 9, TT_SESSION = 11, TT_CUSTOM = 12 };
 int trigger_type(const Node *t);
 /* the first time the trigger fires after `after` (time and calendar triggers), 0 when never */
-time_t next_fire(Node *trigger, time_t after);
+time_t next_fire(Node *trigger, time_t after, bool starts_only = false);   /* starts_only: without the repetitions */
 
 /* ---- the store: <prefix>/drive_c/windows/system32/Tasks, state in <prefix>/tasksched ---- */
 std::string tasks_dir(void);
