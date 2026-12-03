@@ -169,3 +169,18 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
   (letterboxed, `IMFVideoDisplayControl`). Not yet: the sink writer, D3D-aware MFTs and DXVA, the
   presentation clock's `IMFTimer`, time-stretched audio at rates other than 1 (muted), tee nodes,
   custom EVR presenters/mixers, the audio renderer as time source (drift against the system clock).
+- **Media Foundation video for games** (`src/mfdxgi.cpp`, `src/mfengine.cpp`, `src/mf_d3d.h`). The
+  DXGI device manager (`MFCreateDXGIDeviceManager`, `MFLockDXGIDeviceManager`) holds the application's
+  D3D11 device (DXVK) with Windows' handle, lock and reset rules; `MFCreateDXGISurfaceBuffer` wraps a
+  texture (`IMF2DBuffer2`, `IMFDXGIBuffer`; the linear lock goes through a staging copy). With
+  `MF_SOURCE_READER_D3D_MANAGER` the source reader still decodes on the CPU and uploads each frame
+  (NV12, RGB32, ARGB32) into pooled textures on that device. The media engine
+  (`CLSID_MFMediaEngineClassFactory`, `IMFMediaEngine`/`Ex`, Unity's and Unreal's video players) runs a
+  media session: audio to the audio renderer, video to a sample grabber (frame-server mode) or the EVR
+  (`MF_MEDIA_ENGINE_PLAYBACK_HWND`). A source reader probes metadata and the first frame before the
+  session starts. The engine's own thread sends every `IMFMediaEngineNotify` event (SEEKING from inside
+  `SetCurrentTime`, as Windows); a paused seek briefly runs the session muted to present the new frame.
+  `TransferVideoFrame` letterboxes the newest frame with libswscale into BGRA/RGBA/NV12 textures
+  (`UpdateSubresource` or `Map`) or, without a DXGI manager, 32bpp WIC bitmaps. Not yet: the
+  windowless swap chain mode, effects, media source extensions and media keys, D3D12 textures, GPU
+  decoding (DXVA/D3D11 video decoder), balance and stereo 3D.

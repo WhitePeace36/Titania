@@ -1027,6 +1027,23 @@ if command -v ffmpeg >/dev/null && [ "$B" != build32 ]; then
 else skip "mfsession playback" "no ffmpeg(1), or the 32-bit runtime (no 32-bit FFmpeg)"; fi
 fi
 #@ mfsession
+run "mfengine (media engine class factory, time ranges, errors, engine state and Shutdown without media)" "MFENGINE OK" env TITANIA_STRICT=1 ../titania mfengine.exe
+#@ mfengine
+if want mfengine; then
+# mfeng.mp4: 64x48 H.264 + AAC, 1 s red then 1 s blue, a keyframe every 0.5 s (64-bit runtime only: FFmpeg)
+if command -v ffmpeg >/dev/null && [ "$B" != build32 ]; then
+    (cd $T && ffmpeg -loglevel error -y -f lavfi -i "color=c=red:s=64x48:r=10:d=1[r];color=c=blue:s=64x48:r=10:d=1[b];[r][b]concat=n=2:v=1:a=0" \
+        -f lavfi -i sine=frequency=440:sample_rate=44100 -t 2 -ac 2 -c:v libx264 -g 5 -pix_fmt yuv420p -c:a aac mfeng.mp4 \
+        && echo "not a media file" > notmedia.txt)
+    run "mfengine playback (FFmpeg: load events in order on the engine's thread, audio mode to the end, frame server into WIC bitmaps with letterboxing, paused seek, loop, autoplay from a byte stream, bad sources)" "MFENGINE MEDIA OK" \
+        env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania mfengine.exe media
+    if have_dll d3d11.dll && have_dll dxgi.dll; then
+        run "mfengine D3D11 (DXVK: DXGI device manager, DXGI surface buffers, source reader into textures, media engine frame server with TransferVideoFrame into BGRA/RGBA/NV12 textures)" "MFENGINE D3D OK" \
+            env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_AUDIO=null DXVK_LOG_LEVEL=warn ../titania mfengine.exe d3d
+    else skip "mfengine D3D11" "set TITANIA_DLL_PATH to a DXVK build"; fi
+else skip "mfengine playback" "no ffmpeg(1), or the 32-bit runtime (no 32-bit FFmpeg)"; fi
+fi
+#@ mfengine
 run "formatmsg (FormatMessage: system/ntdll/module message tables, inserts, formats, wrapping, languages, errors)" "FORMATMSG OK" env TITANIA_STRICT=1 ../titania formatmsg.exe
 run "richedit (riched20/msftedit/riched32: classes, text and RTF in/out, selections, formats, links and EN_LINK, read-only license display with scrolling, lines, find, undo, notifications)" "RICHEDIT OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania richedit.exe
 run "usp10 (Uniscribe: itemization and bidi levels, shaping with HarfBuzz and the cmap fallback, placement, drawing, carets, breaks, digit substitution, OpenType tags, script caches, ScriptString)" "USP10 OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania usp10.exe

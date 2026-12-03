@@ -78,6 +78,8 @@ checks on Weston; `make check32` runs the suite as 32-bit programs):
 - Windows.Gaming.Input (`wgi.cpp`), DirectInput (`dinput.cpp`), winmm joysticks (`winmm_joy.cpp`).
 - Media Foundation media session, sink writer and MFTs (`mfsession.cpp`, `mfsinks.cpp`,
   `mftransform.cpp`).
+- Media Foundation for game cutscenes: the DXGI device manager, DXGI surface buffers, the source reader
+  into D3D11 textures and the media engine in frame-server mode (`mfdxgi.cpp`, `mfengine.cpp`).
 - IME on `text-input-v3` (`imm.cpp`); the clipboard on `wl_data_device` (`clipboard.cpp`);
   custom cursor images.
 - io_uring for overlapped file I/O (`uring.cpp`); per-object locks for waits and signals

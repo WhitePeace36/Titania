@@ -60,6 +60,8 @@ src/treeview.cpp        ^comctl32
 src/lnk.cpp             ^(shelllink|shortcuts|shelldefaults)
 src/shortcuts.cpp       ^(shortcuts|shelllink|install)
 src/mfav.cpp            ^mf
+src/mf_d3d.h            ^mf
+src/mfdxgi.cpp          ^mf(engine|plat|session)
 src/mscms.cpp           ^(gdi|cursoricon)
 src/msvcrt_cxx.cpp      ^(cxx|msvceh|msvcp|crt)
 src/cxx_throw.*         ^(cxx|msvceh|crt)
