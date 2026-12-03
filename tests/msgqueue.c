@@ -661,10 +661,12 @@ static void test_stolen_slot(void)
 #define WEV_MAX 64
 static struct wev_rec { HWINEVENTHOOK hook; DWORD ev; HWND hwnd; LONG obj, child; DWORD tid, time, on; } wev[WEV_MAX];
 static volatile LONG nwev;
+static HANDLE wev_seen;   /* set after a call's record is complete: another thread's hook is waited for on it */
 static void CALLBACK wev_proc(HWINEVENTHOOK hk, DWORD ev, HWND h, LONG obj, LONG child, DWORD tid, DWORD time)
 {
     LONG i = InterlockedIncrement(&nwev) - 1;
     if (i < WEV_MAX) { wev[i].hook = hk; wev[i].ev = ev; wev[i].hwnd = h; wev[i].obj = obj; wev[i].child = child; wev[i].tid = tid; wev[i].time = time; wev[i].on = GetCurrentThreadId(); }
+    if (wev_seen) SetEvent(wev_seen);
 }
 static int wev_find(DWORD ev, HWND h)   /* index of the first such event, -1: none */
 {
@@ -692,7 +694,7 @@ static DWORD WINAPI hook_thread(void *p)   /* a thread with its own hook and mes
     MSG m; PeekMessageW(&m, NULL, 0, 0, PM_NOREMOVE);
     hook_thread_hook = SetWinEventHook(EVENT_OBJECT_VALUECHANGE, EVENT_OBJECT_VALUECHANGE, NULL, wev_proc, 0, 0, WINEVENT_OUTOFCONTEXT);
     SetEvent(hook_thread_ready);
-    while (MsgWaitForMultipleObjects(1, &hook_thread_quit, FALSE, 5000, QS_ALLINPUT) == WAIT_OBJECT_0 + 1)
+    while (MsgWaitForMultipleObjects(1, &hook_thread_quit, FALSE, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0 + 1)
         while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
     return 0;   /* (its hook is still installed: it goes with the thread) */
 }
@@ -847,9 +849,13 @@ static void test_winevents(void)
     HANDLE ht = CreateThread(NULL, 0, hook_thread, NULL, 0, NULL);
     WaitForSingleObject(hook_thread_ready, 5000);
     DWORD htid = GetThreadId(ht);
+    /* waited for on an event the hook sets once its record is written (bug, a flake under load: a timed poll of nwev,
+     * which the hook raises before it writes the record, and a hook thread that left its loop after 5 s idle) */
     nwev = 0;
+    wev_seen = CreateEventW(NULL, TRUE, FALSE, NULL);
     NotifyWinEvent(EVENT_OBJECT_VALUECHANGE, g_hwnd, OBJID_CLIENT, 9);
-    for (int i = 0; i < 500 && !nwev; i++) Sleep(10);   /* (5 s: a loaded machine) */
+    CHECK(WaitForSingleObject(wev_seen, 30000) == WAIT_OBJECT_0);
+    CloseHandle(wev_seen); wev_seen = NULL;
     CHECK(nwev == 1 && wev[0].on == htid && wev[0].tid == wev_main_tid && wev[0].child == 9 && wev[0].hook == hook_thread_hook);
     /* the hooking thread ends: its hook goes with it */
     SetEvent(hook_thread_quit); WaitForSingleObject(ht, 5000); CloseHandle(ht);
