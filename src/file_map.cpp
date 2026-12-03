@@ -193,10 +193,27 @@ WINAPI HANDLE tt_file::u8_CreateFileMapping(HANDLE file, void *sa, DWORD prot, D
         /* no host file behind the handle (a disk or volume device, diskdev.cpp: opened without data access): as a
          * section on a handle without FILE_READ_DATA (bug, review 136 L2: dup(-1), a mapping whose views failed) */
         if (f->u.file.fd < 0) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
+        struct stat st;
+        if (fstat(f->u.file.fd, &st)) { tt_set_last_error(tt_errno_to_win(errno)); return NULL; }
+        /* an empty file without a size: ERROR_FILE_INVALID (STATUS_MAPPED_FILE_SIZE_ZERO); a size beyond the file on a
+         * section that cannot grow it (only PAGE_READWRITE/PAGE_EXECUTE_READWRITE do): ERROR_NOT_ENOUGH_MEMORY
+         * (STATUS_SECTION_TOO_BIG), as NtCreateSection (ntdll_vm.cpp). Bug: both made a section, the first one whose
+         * every view failed, the second one whose views past the end of the file took the program down (SIGBUS)
+         * when touched. */
+        bool grows = (prot & 0xFF) == 0x04 || (prot & 0xFF) == 0x40;
+        if (!size && !st.st_size) { tt_set_last_error(1006 /* ERROR_FILE_INVALID */); return NULL; }
+        if (size > (uint64_t)st.st_size && !grows) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
         fd = dup(f->u.file.fd);
-        struct stat st; fstat(fd, &st);
+        if (fd < 0) { tt_set_last_error(tt_errno_to_win(errno)); return NULL; }
         if (!size) size = st.st_size;
-        else if ((off_t)size > st.st_size && ((prot & 0xFF) == 0x04 || (prot & 0xFF) == 0x40)) { if (ftruncate(fd, (off_t)size)) {} }
+        else if (size > (uint64_t)st.st_size && ftruncate(fd, (off_t)size)) {
+            /* growing the file through a handle without write access: ERROR_ACCESS_DENIED, as Windows (bug: the
+             * section kept the size, its views past the end of the file took the program down when touched) */
+            int e = errno;
+            close(fd);
+            tt_set_last_error(e == EBADF || e == EINVAL ? ERROR_ACCESS_DENIED : tt_errno_to_win(e));
+            return NULL;
+        }
     }
     tt_object *o = tt_object_new(TT_OBJ_MAPPING);
     o->u.mapping.fd = fd; o->u.mapping.size = size; o->u.mapping.prot = prot;
@@ -227,6 +244,16 @@ static WINAPI void *tt_MapViewOfFileEx(HANDLE h, DWORD access, DWORD hi, DWORD l
     tt::Ref o = tt::handle(h, TT_OBJ_MAPPING);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
     off_t off = ((off_t)hi << 32) | lo;
+    /* (not an image section): the offset on the 64 KiB allocation granularity (ERROR_MAPPED_ALIGNMENT), the view
+     * inside the section (ERROR_ACCESS_DENIED: STATUS_INVALID_VIEW_SIZE), as NtMapViewOfSection (ntdll_vm.cpp
+     * map_view). Bug: an offset on a page but off the granularity was mapped, an offset past the end made a size of
+     * 2^64 - x with a view size of 0, and a view past the end of the section was mapped: touching it beyond the
+     * file's last page took the program down (SIGBUS). (Pagefile-backed sections round up to pages.) */
+    if (!(o->u.mapping.prot & 0x1000000 /* SEC_IMAGE */)) {
+        if (off & 0xFFFF) { tt_set_last_error(1132 /* ERROR_MAPPED_ALIGNMENT */); return NULL; }
+        uint64_t total = o->u.mapping.size, limit = (total + 0xFFF) & ~(uint64_t)0xFFF;
+        if ((uint64_t)off >= total || (n && ((uint64_t)n > limit - (uint64_t)off))) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
+    }
     if (!n) n = o->u.mapping.size - off;
     {   /* Bug: a view address beyond user space was tried like any other. Windows: STATUS_INVALID_PARAMETER_3 */
         extern uintptr_t tt_max_app_address(void);

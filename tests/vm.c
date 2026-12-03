@@ -835,6 +835,72 @@ static void bench(void)
     }
 }
 
+/* file mappings at the edges: a section and its views stay inside the file and on the allocation granularity, as on
+ * Windows (bug: an empty file and a read-only section larger than its file were accepted, a view off the 64 KiB
+ * granularity, past the end of the section or at an offset past it was mapped; touching such a view beyond the
+ * file's last page was SIGBUS) */
+static void test_mapping_edges(void)
+{
+    WCHAR tmp[MAX_PATH], file[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp); GetTempFileNameW(tmp, L"vme", 0, file);
+    HANDLE fh = CreateFileW(file, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(fh != INVALID_HANDLE_VALUE);
+    /* an empty file without a size: ERROR_FILE_INVALID */
+    SetLastError(0xdeadbeef);
+    CHECK(CreateFileMappingW(fh, NULL, PAGE_READONLY, 0, 0, NULL) == NULL && GetLastError() == ERROR_FILE_INVALID);
+    static char data[0x23456];
+    for (int i = 0; i < (int)sizeof data; i++) data[i] = (char)(i * 7);
+    DWORD wr; CHECK(WriteFile(fh, data, sizeof data, &wr, NULL) && wr == sizeof data);
+    /* a read-only section larger than the file: ERROR_NOT_ENOUGH_MEMORY, the file unchanged */
+    SetLastError(0xdeadbeef);
+    CHECK(CreateFileMappingW(fh, NULL, PAGE_READONLY, 0, sizeof data + 1, NULL) == NULL && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+    LARGE_INTEGER fs; CHECK(GetFileSizeEx(fh, &fs) && fs.QuadPart == (LONGLONG)sizeof data);
+    HANDLE map = CreateFileMappingW(fh, NULL, PAGE_READONLY, 0, 0, NULL);
+    CHECK(map != NULL);
+    /* views: the whole file, one at a granular offset to the end, a sized one ending at the end */
+    BYTE *v = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
+    CHECK(v && !memcmp(v, data, sizeof data)); if (v) UnmapViewOfFile(v);
+    v = MapViewOfFile(map, FILE_MAP_READ, 0, 0x20000, 0);
+    CHECK(v && !memcmp(v, data + 0x20000, sizeof data - 0x20000)); if (v) UnmapViewOfFile(v);
+    v = MapViewOfFile(map, FILE_MAP_READ, 0, 0x10000, sizeof data - 0x10000);
+    CHECK(v && v[0] == data[0x10000]); if (v) UnmapViewOfFile(v);
+    /* an offset off the 64 KiB granularity (on a page): ERROR_MAPPED_ALIGNMENT */
+    SetLastError(0xdeadbeef);
+    CHECK(MapViewOfFile(map, FILE_MAP_READ, 0, 0x1000, 0x1000) == NULL && GetLastError() == ERROR_MAPPED_ALIGNMENT);
+    /* past the end: a size beyond the section, an offset at or past its end, a 64-bit offset (ERROR_ACCESS_DENIED) */
+    SetLastError(0xdeadbeef);
+    CHECK(MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0x30000) == NULL && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0xdeadbeef);
+    CHECK(MapViewOfFile(map, FILE_MAP_READ, 0, 0x30000, 0) == NULL && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0xdeadbeef);
+    CHECK(MapViewOfFile(map, FILE_MAP_READ, 0, 0x20000, 0x10000) == NULL && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0xdeadbeef);
+    CHECK(MapViewOfFile(map, FILE_MAP_READ, 1, 0, 0) == NULL && GetLastError() == ERROR_ACCESS_DENIED);
+    CloseHandle(map);
+    /* a writable section larger than the file grows it */
+    map = CreateFileMappingW(fh, NULL, PAGE_READWRITE, 0, 0x40000, NULL);
+    CHECK(map != NULL && GetFileSizeEx(fh, &fs) && fs.QuadPart == 0x40000);
+    v = map ? MapViewOfFile(map, FILE_MAP_WRITE, 0, 0x30000, 0x10000) : NULL;
+    CHECK(v != NULL); if (v) { v[0xFFFF] = 1; UnmapViewOfFile(v); }
+    if (map) CloseHandle(map);
+    CloseHandle(fh);
+    /* a writable section larger than the file through a read-only handle: ERROR_ACCESS_DENIED, the file unchanged
+     * (bug: the grow failed silently, the section kept its size and a view past the end was SIGBUS) */
+    GetTempFileNameW(tmp, L"vmr", 0, file);
+    fh = CreateFileW(file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(fh != INVALID_HANDLE_VALUE && WriteFile(fh, data, 0x1000, &wr, NULL));
+    CloseHandle(fh);
+    fh = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(fh != INVALID_HANDLE_VALUE);
+    SetLastError(0xdeadbeef);
+    map = CreateFileMappingW(fh, NULL, PAGE_READWRITE, 0, 0x20000, NULL);
+    CHECK(map == NULL && GetLastError() == ERROR_ACCESS_DENIED);
+    if (map) CloseHandle(map);
+    CHECK(GetFileSizeEx(fh, &fs) && fs.QuadPart == 0x1000);
+    CloseHandle(fh);
+    DeleteFileW(file);
+}
+
 int main(int argc, char **argv)
 {
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
@@ -852,6 +918,7 @@ int main(int argc, char **argv)
     test_thread_exit_stack();
     test_ranges();
     test_image();
+    test_mapping_edges();
     test_stack_overflow(argv[0]);
     printf(fails ? "VM FAILED (%d)\n" : "VM OK\n", fails);
     return fails != 0;

@@ -53,7 +53,10 @@ void tt_gdi::destroy(gdi_obj *o)
     if (o->type == G_BITMAP) {
         gdi_bitmap *b = static_cast<gdi_bitmap *>(o);
         if (b->map) munmap(b->map, b->map_len);
-        else if (b->owned) free(b->mem);
+        else if (b->view) {
+            typedef BOOL (WINAPI *uv_t)(const void *);
+            static void *uv_slot; ((uv_t)tt_cached_builtin(&uv_slot, "kernel32", "UnmapViewOfFile"))(b->view);
+        } else if (b->owned) free(b->mem);
     }
     delete o;
 }
@@ -592,11 +595,17 @@ static WINAPI HGDIOBJ tt_CreateDIBSection(HDC hdc, const BIH *bi, UINT usage, vo
     b->w = d.w; b->h = d.h < 0 ? -d.h : d.h; b->bpp = d.bpp; b->stride = d.stride;
     size_t n = (size_t)b->stride * b->h;
     uint8_t *mem = nullptr;
-    if (section) {   /* a file mapping: map our own view of it */
+    if (section) {
+        /* a file mapping: GDI's own view, unmapped by DeleteObject. Windows takes any offset that is a multiple of 4;
+         * the view starts at the allocation-granularity boundary below it (MapViewOfFile wants that) */
+        if (offset & 3) { delete b; tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
         typedef void *(WINAPI *mv_t)(HANDLE, DWORD, DWORD, DWORD, SIZE_T);
-        mem = (uint8_t *)((mv_t)tt_builtin_lookup("kernel32", "MapViewOfFile"))(section, 2 /* FILE_MAP_WRITE */, 0, offset, n);
-        if (!mem) { delete b; return nullptr; }
-        b->map = nullptr;   /* unmapped with UnmapViewOfFile by the owner of the section */
+        static void *mv_slot; mv_t const mv = (mv_t)tt_cached_builtin(&mv_slot, "kernel32", "MapViewOfFile");
+        DWORD base = offset & ~0xffffu, delta = offset - base;
+        uint8_t *view = (uint8_t *)mv(section, 2 /* FILE_MAP_WRITE */, 0, base, n + delta);
+        if (!view) { delete b; return nullptr; }
+        b->view = view;
+        mem = view + delta;
     } else {
         mem = (uint8_t *)mmap(nullptr, n ? n : 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (mem == MAP_FAILED) { delete b; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }

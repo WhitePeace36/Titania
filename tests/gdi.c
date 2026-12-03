@@ -526,6 +526,42 @@ static void test_mono(void)
     DeleteDC(m); DeleteDC(src); DeleteObject(mono); DeleteObject(pat);
 }
 
+/* CreateDIBSection on a file mapping: the bits at any offset that is a multiple of 4 (12, 4096: not on the 64 KiB
+ * allocation granularity, which MapViewOfFile wants; bug: such offsets failed), shared with the program's own view;
+ * an offset that is not a multiple of 4 fails. DeleteObject unmaps GDI's view (it was never unmapped). */
+static void test_dib_section_mapping(void)
+{
+    HANDLE sec = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x30000, NULL);
+    BYTE *own = sec ? (BYTE *)MapViewOfFile(sec, FILE_MAP_WRITE, 0, 0, 0) : NULL;
+    CHECK(sec && own);
+    if (!own) return;
+    BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), 4, -4, 1, 32, BI_RGB } };
+    static const DWORD offs[] = { 0, 12, 4096, 0x10000 + 8, 0x20000 };
+    for (unsigned i = 0; i < sizeof offs / sizeof offs[0]; i++) {
+        void *bits = NULL;
+        HBITMAP b = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &bits, sec, offs[i]);
+        CHECK(b && bits);
+        if (!b || !bits) continue;
+        ((DWORD *)(own + offs[i]))[0] = 0x00123456 + i;   /* written through the program's view, read through GDI's */
+        CHECK(((DWORD *)bits)[0] == 0x00123456 + i);
+        HDC dc = CreateCompatibleDC(NULL);
+        HGDIOBJ old = SelectObject(dc, b);
+        CHECK(GetPixel(dc, 0, 0) == RGB(0x12, 0x34, 0x56 + i));
+        SetPixel(dc, 1, 0, RGB(1, 2, 3));                  /* drawn by GDI, seen in the program's view */
+        CHECK(((DWORD *)(own + offs[i]))[1] == 0x00010203);
+        DIBSECTION ds;
+        CHECK(GetObjectA(b, sizeof ds, &ds) == sizeof ds && ds.dsBm.bmBits == bits);
+        SelectObject(dc, old); DeleteDC(dc);
+        MEMORY_BASIC_INFORMATION mbi;
+        CHECK(DeleteObject(b));
+        CHECK(VirtualQuery(bits, &mbi, sizeof mbi) && mbi.State == MEM_FREE);   /* GDI's view is gone */
+    }
+    void *bits = (void *)1;
+    SetLastError(0xdeadbeef);
+    CHECK(!CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &bits, sec, 6) && !bits);
+    UnmapViewOfFile(own); CloseHandle(sec);
+}
+
 /* ---- BITMAPINFO checking and the DIB functions' row mapping ---- */
 static void test_dib_info(void)
 {
@@ -1259,6 +1295,7 @@ int main(void)
     test_blits();
     test_mono();
     test_dib_info();
+    test_dib_section_mapping();
     test_palette_objects();
     test_gradient();
     test_gdi_odds();
