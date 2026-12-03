@@ -9,7 +9,8 @@
 #   $LIBDIR/titania/x86_64/titania          64-bit runtime, with its ntdll.so (Wine unix libraries)
 #   $LIBDIR/titania/x86_64/wine64-preloader the same file (hard link): EOS Easy Anti-Cheat's bootstrapper runs
 #                                           under that name, as under Proton (docs/ANTICHEAT.md)
-#   $LIBDIR/titania/i386/titania            32-bit runtime (when build32/titania exists), its ntdll.so
+#   $LIBDIR/titania/i386/titania            32-bit runtime (when build32/titania exists), its ntdll.so and
+#                                           wine-preloader (hard link, as above: a 32-bit EOS bootstrapper)
 #   $LIBDIR/titania/dxvk/{x64,x32}          Titania's own DXVK and VKD3D-Proton (deps/, make deps)
 #   $LIBDIR/titania/vkd3d-proton/{x64,x86}
 #   $LIBDIR/titania/ffmpeg/i386             Titania's 32-bit FFmpeg (LGPL-2.1, deps/ffmpeg, make deps):
@@ -104,6 +105,7 @@ do_install() {
         own_dir "$TTLIB/i386"
         file 755 "$BUILD32/titania" "$TTLIB/i386/titania"
         file 755 "$BUILD32/ntdll.so" "$TTLIB/i386/ntdll.so"
+        hardlink "$TTLIB/i386/titania" "$TTLIB/i386/wine-preloader"
     else
         echo "install.sh: $BUILD32/titania not built (make all32): 32-bit programs will not run" >&2
     fi

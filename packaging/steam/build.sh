@@ -14,6 +14,7 @@
 #   Titania-<version>/titania/x86_64/{titania,ntdll.so}   the runtimes (the layout of make install,
 #   Titania-<version>/titania/i386/{titania,ntdll.so}     so they find their DXVK / VKD3D-Proton at ../)
 #   Titania-<version>/titania/x86_64/wine64-preloader     a hard link of titania (EOS Easy Anti-Cheat, docs/ANTICHEAT.md)
+#   Titania-<version>/titania/i386/wine-preloader         the same for the 32-bit runtime
 #   Titania-<version>/titania/{dxvk,vkd3d-proton}  Titania's own Direct3D layers (make deps)
 #   Titania-<version>/titania/ffmpeg/i386          Titania's 32-bit FFmpeg, LGPL-2.1 (make deps)
 #   Titania-<version>/titania/dxvk-nvapi           Titania's own dxvk-nvapi with its licence (make deps)
@@ -91,6 +92,7 @@ do_build() {
     # the 64-bit runtime under the name of Wine's preloader, for EOS Easy Anti-Cheat (docs/ANTICHEAT.md): a hard link
     # (/proc/self/exe must name it), made after strip (which writes a new file); install's cp -a keeps it one
     ln -f "$tmp/titania/x86_64/titania" "$tmp/titania/x86_64/wine64-preloader"
+    [ -f "$tmp/titania/i386/titania" ] && ln -f "$tmp/titania/i386/titania" "$tmp/titania/i386/wine-preloader"   # 32-bit bootstrapper
     cpf "$here/proton" "$tmp/proton" 755
     cpf "$here/toolmanifest.vdf" "$tmp/toolmanifest.vdf" 644
     # literal substitution (no sed: & | and the like in DISPLAY_NAME stay as they are)

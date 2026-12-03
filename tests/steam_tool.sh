@@ -31,6 +31,7 @@ ck "layout: entry point, manifests, runtime, deps" '[ -x "$P/proton" ] && [ -f "
     [ -f "$P/titania/vkd3d-proton/x86/d3d12.dll" ] && [ "$(cat "$P/version")" = 9.9-test ] && [ -f "$P/LICENSE" ]'
 same() { [ -f "$1" ] && [ -f "$2" ] && [ "$(stat -c %d:%i "$1")" = "$(stat -c %d:%i "$2")" ]; }
 ck "wine64-preloader is a hard link of the stripped 64-bit runtime (EOS Easy Anti-Cheat)" 'same "$P/titania/x86_64/titania" "$P/titania/x86_64/wine64-preloader"'
+[ -x "$B32/titania" ] && ck "i386/wine-preloader is a hard link of the stripped 32-bit runtime (32-bit EOS bootstrapper)" 'same "$P/titania/i386/titania" "$P/titania/i386/wine-preloader"'
 ck "dxvk-nvapi packaged with its licence" '[ -f "$P/titania/dxvk-nvapi/x64/nvapi64.dll" ] && [ -f "$P/titania/dxvk-nvapi/x32/nvapi.dll" ] && [ -f "$P/titania/dxvk-nvapi/LICENSE" ]'
 ck "no hidden build leftovers copied from deps/" '[ ! -e "$P/titania/dxvk/.work" ]'
 ck "32-bit FFmpeg packaged with its licence, without headers" '[ -f "$P/titania/ffmpeg/i386/libavcodec.so.63" ] && [ -f "$P/titania/ffmpeg/i386/COPYING.LGPLv2.1" ] && [ ! -e "$P/titania/ffmpeg/include" ]'
@@ -234,6 +235,7 @@ BUILD=$T/out-build; mkdir -p "$BUILD" && command cp -a "$T/out" "$BUILD/steam"
 it() { BUILD=$T/out-build VERSION=9.9-test sh packaging/steam/build.sh "$@"; }
 ck "install" 'it install "$TD" >/dev/null && [ -x "$TD/Titania-9.9-test/proton" ] && [ -x "$TD/Titania-9.9-test/titania/x86_64/titania" ]'
 ck "install keeps wine64-preloader a hard link" 'same "$TD/Titania-9.9-test/titania/x86_64/titania" "$TD/Titania-9.9-test/titania/x86_64/wine64-preloader"'
+[ -x "$B32/titania" ] && ck "install keeps i386/wine-preloader a hard link" 'same "$TD/Titania-9.9-test/titania/i386/titania" "$TD/Titania-9.9-test/titania/i386/wine-preloader"'
 ck "install again replaces it" 'it install "$TD" >/dev/null && [ ! -e "$TD/.Titania-9.9-test.tmp" ]'
 ck "default tools dir is XDG_DATA_HOME/Steam/compatibilitytools.d" 'it install >/dev/null && [ -x "$XDG_DATA_HOME/Steam/compatibilitytools.d/Titania-9.9-test/proton" ] && it uninstall >/dev/null'
 mkdir -p "$T/td2/Titania-9.9-test" && echo mine >"$T/td2/Titania-9.9-test/x"
