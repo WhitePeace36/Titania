@@ -1,0 +1,83 @@
+#!/bin/bash
+# The clipboard between Titania and a native Wayland program (tests/wlpeer) on the compositor in
+# $WAYLAND_DISPLAY (a private headless Weston with --fake-seat: run_tests.sh). Run from the test
+# directory: clipnative.sh TITANIA. Prints CLIPNATIVE OK.
+#  - Titania -> native: text (LF, UTF-8), PNG and BMP, text/uri-list, gnome-copied-files and
+#    kde-cutselection for a cut, text/html without the Windows header, text/rtf, a delayed format
+#  - the focus rule: a clipboard set in the background reaches others when Titania gets the focus
+#  - native -> Titania: the old owner gets WM_DESTROYCLIPBOARD even without the focus; text (CRLF),
+#    HTML Format with its header, RTF, CF_HDROP and the cut, CF_DIB from PNG
+#  - WM_RENDERALLFORMATS: delayed data rendered when the owner window goes stays readable
+TT=${1:-../titania}
+D=$(mktemp -d)
+fails=0
+fail() { echo "FAIL: $*"; fails=$((fails+1)); }
+mkfifo "$D/tin" "$D/tout" "$D/pin" "$D/pout"
+./wlpeer <"$D/pin" >"$D/pout" 2>"$D/peer.err" & PP=$!
+env TITANIA_STRICT=1 $TT clipboard.exe native <"$D/tin" >"$D/tout" 2>"$D/tt.err" & TP=$!
+exec 3>"$D/pin" 4<"$D/pout" 5>"$D/tin" 6<"$D/tout"
+cleanup() { kill $PP $TP 2>/dev/null; wait $PP $TP 2>/dev/null; rm -rf -- "$D"; }
+trap cleanup EXIT
+# peer: one command, one reply line
+P() { echo "$1" >&3; R=; read -t 15 -r R <&4 || R=TIMEOUT; }
+# Titania: one command, lines up to "DONE cmd n"; FAIL lines count
+T() {
+    echo "$1" >&5; local l
+    while read -t 30 -r l <&6; do
+        l=${l%$'\r'}
+        case "$l" in FAIL*) echo "titania $1: $l"; fails=$((fails+1));; DONE*) return 0;; esac
+    done
+    fail "titania $1: no answer"; return 1
+}
+read -t 15 -r R <&4; [ "$R" = READY ] || { echo "FAIL: wlpeer: $R $(cat "$D/peer.err")"; exit 1; }
+read -t 30 -r R <&6; R=${R%$'\r'}; [ "$R" = READY ] || { echo "FAIL: titania: $R"; exit 1; }
+winpath() { printf 'Z:%s' "$1" | tr / '\\'; }
+has() { case "|$MIMES|" in *"|$1|"*) ;; *) fail "offer lacks $1 ($MIMES)";; esac; }
+same() { cmp -s "$1" "$2" || fail "$3: got '$(head -c 200 "$1" | od -c | head -3)'"; }
+
+# ---- Titania -> native ----
+printf x >"$D/titania clip file.txt"
+T focus
+T "set $(winpath "$D/titania clip file.txt")"
+P map; [ "$R" = FOCUS ] || fail "peer map: $R"
+P mimes; MIMES=${R#MIMES }
+for m in 'text/plain;charset=utf-8' UTF8_STRING text/plain image/png image/bmp text/uri-list x-special/gnome-copied-files \
+         application/x-kde-cutselection text/html text/rtf 'application/x-titania-cf;name=Titania Late'; do has "$m"; done
+P "get text/plain;charset=utf-8 $D/text"; printf 'line1\nline2 \xc3\xbc' >"$D/want"; same "$D/text" "$D/want" "text (UTF-8, LF)"
+P "get UTF8_STRING $D/text2"; same "$D/text2" "$D/want" UTF8_STRING
+P "get image/png $D/png"; [ "$(head -c 4 "$D/png" | od -An -tx1 | tr -d ' ')" = 89504e47 ] || fail "image/png is no PNG"
+P "get image/bmp $D/bmp"; [ "$(head -c 2 "$D/bmp")" = BM ] || fail "image/bmp is no BMP"
+uri="file://$(printf '%s' "$D/titania clip file.txt" | sed 's/ /%20/g')"
+P "get text/uri-list $D/uris"; printf '%s\r\n' "$uri" >"$D/want"; same "$D/uris" "$D/want" text/uri-list
+P "get x-special/gnome-copied-files $D/gnome"; printf 'cut\n%s' "$uri" >"$D/want"; same "$D/gnome" "$D/want" gnome-copied-files
+P "get application/x-kde-cutselection $D/kde"; printf 1 >"$D/want"; same "$D/kde" "$D/want" kde-cutselection
+P "get text/html $D/html"; printf '<html><body>\r\n<!--StartFragment--><b>bold</b><!--EndFragment-->\r\n</body></html>' >"$D/want"; same "$D/html" "$D/want" "text/html (no header)"
+P "get text/rtf $D/rtf"; printf '{\\rtf1 hi}' >"$D/want"; same "$D/rtf" "$D/want" text/rtf
+P "get application/x-titania-cf;name=Titania Late $D/late"; printf 'rendered late' | iconv -f utf-8 -t utf-16le >"$D/want"
+head -c 26 "$D/late" >"$D/late26"; same "$D/late26" "$D/want" "delayed format (WM_RENDERFORMAT)"
+
+# ---- the focus rule: set without the focus, seen by others once Titania has it ----
+T bg
+P "get text/plain;charset=utf-8 $D/bgtext"; [ "$(cat "$D/bgtext" 2>/dev/null)" != background ] || fail "background clipboard taken without the focus"
+T focus
+P unmap; P map; [ "$R" = FOCUS ] || fail "peer remap: $R"
+P "get text/plain;charset=utf-8 $D/bgtext"; [ "$(cat "$D/bgtext")" = background ] || fail "queued clipboard not set at the focus: '$(cat "$D/bgtext")'"
+
+# ---- native -> Titania ----
+printf x >"$D/native file.txt"
+nuri="file://$(printf '%s' "$D/native file.txt" | sed 's/ /%20/g')"
+printf 'n1\nn2 \xc3\xa9' >"$D/n.txt"; printf '<i>it</i>' >"$D/n.html"; printf '{\\rtf1 native}' >"$D/n.rtf"
+printf '%s\r\n' "$nuri" >"$D/n.uri"; printf 'cut\n%s' "$nuri" >"$D/n.gnome"
+P "set text/plain;charset=utf-8=$D/n.txt text/html=$D/n.html text/rtf=$D/n.rtf text/uri-list=$D/n.uri x-special/gnome-copied-files=$D/n.gnome image/png=$D/png"
+T lost
+T focus
+T "read $(winpath "$D/native file.txt")"
+
+# ---- WM_RENDERALLFORMATS: the owner window goes, its delayed text stays ----
+T delayed
+P unmap; P map; P "get text/plain;charset=utf-8 $D/all"; [ "$(cat "$D/all")" = "all rendered" ] || fail "WM_RENDERALLFORMATS data: '$(cat "$D/all")'"
+
+T quit
+P quit
+[ $fails = 0 ] && echo "CLIPNATIVE OK"
+exit $fails

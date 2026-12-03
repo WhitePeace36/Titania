@@ -994,6 +994,27 @@ if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null && want wayland
     else skip "Wayland tests on Weston" "weston failed to start"; fi
 fi
 #@ wayland
+#@ clipseat
+# the clipboard and drag and drop on a seat with a keyboard: headless Weston's fake seat (the focus follows the
+# newest toplevel; there is no pointer input, so drags are tested through the test hooks)
+if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null && want clipseat; then
+    weston --backend=headless --renderer=pixman --fake-seat --width=1280 --height=720 --socket=titania-clip-$$ --idle-time=0 >/dev/null 2>&1 &
+    CPID=$!; sleep 2
+    if kill -0 $CPID 2>/dev/null; then
+        if picked "clipboard across processes on a seat"; then
+            (cd $T && WAYLAND_DISPLAY=titania-clip-$$ exec ../titania clipboard.exe serve 9000 >/dev/null 2>&1) & cp=$!
+            sleep 3
+        fi
+        run "clipboard across processes on a seat (wl_data_device: text, PNG, uri-list, cut, HTML Format, RTF, registered and delayed formats)" "CLIPBOARD CROSS OK" \
+            env WAYLAND_DISPLAY=titania-clip-$$ TITANIA_STRICT=1 ../titania clipboard.exe read
+        [ -n "$cp" ] && { kill $cp 2>/dev/null; wait $cp 2>/dev/null; cp=; }
+        run "clipboard with a native Wayland client (tests/wlpeer: MIME types both ways, focus rule, WM_DESTROYCLIPBOARD, WM_RENDERALLFORMATS)" "CLIPNATIVE OK" \
+            env WAYLAND_DISPLAY=titania-clip-$$ ../../tests/clipnative.sh ../titania
+        run "oledrag on a Wayland seat (injected offers, a drag the compositor refuses ends)" "OLEDRAG OK" env WAYLAND_DISPLAY=titania-clip-$$ OLEDRAG_SEAT=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania oledrag.exe
+        kill $CPID 2>/dev/null; wait $CPID 2>/dev/null
+    else skip "clipboard with a native Wayland client" "weston --fake-seat failed to start"; fi
+fi
+#@ clipseat
 #@ wayland
 if [ -n "$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/dev/null && want wayland; then
     # KDE's compositor on its virtual backend (also exercises kde_output_order_v1), on a private D-Bus:
