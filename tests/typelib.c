@@ -479,6 +479,7 @@ static void test_load(void)
     if (tl2) ITypeLib_Release(tl2);
     /* failing loads */
     CHECK_HR(LoadTypeLibEx(L"C:\\no\\such\\file.tlb", REGKIND_NONE, &bad), TYPE_E_CANTLOADLIBRARY);
+    CHECK_HR(LoadTypeLibEx(dir, REGKIND_NONE, &bad), TYPE_E_CANTLOADLIBRARY);   /* a directory (review 110-2 F10: fstat) */
     CHECK_HR(LoadTypeLib(L"no_such_library.tlb", &bad), TYPE_E_CANTLOADLIBRARY);
     CHECK_HR(LoadTypeLib(L"", &bad), TYPE_E_CANTLOADLIBRARY);
     CHECK_HR(LoadTypeLib(NULL, &bad), E_INVALIDARG);
@@ -509,6 +510,13 @@ static void test_register(void)
     swprintf(key, 200, L"TypeLib\\%ls\\1.2\\FLAGS", lib);
     CHECK(reg_sz(HKEY_CLASSES_ROOT, key, NULL, v, sizeof v) && !wcscmp(v, L"0"));
     swprintf(key, 200, L"TypeLib\\%ls\\1.2\\HELPDIR", lib);
+    CHECK(reg_sz(HKEY_CLASSES_ROOT, key, NULL, v, sizeof v) && !_wcsicmp(v, dir));
+    /* review 110-2 N2: registering again keeps an existing HELPDIR; a given help directory replaces it */
+    swprintf(key, 200, L"TypeLib\\%ls\\1.2\\HELPDIR", lib);
+    CHECK(!RegSetValueW(HKEY_CLASSES_ROOT, key, REG_SZ, L"C:\\kept", 0));
+    CHECK_HR(RegisterTypeLib(tl, tlb, NULL), S_OK);
+    CHECK(reg_sz(HKEY_CLASSES_ROOT, key, NULL, v, sizeof v) && !wcscmp(v, L"C:\\kept"));
+    CHECK_HR(RegisterTypeLib(tl, tlb, dir), S_OK);
     CHECK(reg_sz(HKEY_CLASSES_ROOT, key, NULL, v, sizeof v) && !_wcsicmp(v, dir));
     swprintf(key, 200, L"TypeLib\\%ls\\1.2\\0\\%ls", lib, plat);
     CHECK(reg_sz(HKEY_CLASSES_ROOT, key, NULL, v, sizeof v) && !_wcsicmp(v, tlb));

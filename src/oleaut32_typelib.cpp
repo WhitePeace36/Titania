@@ -20,6 +20,7 @@
 #include "titania.h"
 #include "oaidl.h"
 #include <pthread.h>
+#include <sys/stat.h>
 #include <deque>
 #include <string>
 #include <vector>
@@ -169,7 +170,7 @@ struct Reader {
     bool td(int32_t v, TYPEDESC &out, int depth, int *height = nullptr)
     {
         memset(&out, 0, sizeof out);
-        if (height) *height = 0;
+        if (height) *height = -1;   /* an inline description: no level of the segment */
         if (v < 0) {
             out.vt = (VARTYPE)(v & VT_TYPEMASK);
             if (out.vt == VT_PTR || out.vt == VT_SAFEARRAY || out.vt == VT_CARRAY || out.vt == VT_USERDEFINED) return false;
@@ -180,13 +181,16 @@ struct Reader {
         size_t mi = (size_t)v / 8, at = (size_t)L.seg_off[S_TYPEDESC] + (size_t)v;
         if (memo[mi].state == 1) return false;   /* a cycle: broken */
         if (memo[mi].state == 2) {
-            if (depth + memo[mi].height > MAX_DEPTH) return false;   /* too deep where it is used again */
+            /* too deep where it is used again: height is how far below it its deepest description lies, exactly
+             * what the first use checked (review 110 N7: the reuse was one level stricter, so a description that
+             * loaded used once failed the whole library used twice) */
+            if (depth + memo[mi].height > MAX_DEPTH) return false;
             out = *memo[mi].td;
             if (height) *height = memo[mi].height;
             return true;
         }
         memo[mi].state = 1;
-        int below = 0;
+        int below = -1;
         out.vt = (VARTYPE)(u16(at) & VT_TYPEMASK);
         int32_t ref = i32(at + 4);
         bool ok = true;
@@ -216,11 +220,11 @@ struct Reader {
         case VT_USERDEFINED: out.hreftype = (HREFTYPE)ref; break;
         }
         if (!ok) return false;
-        if (out.vt == VT_PTR || out.vt == VT_SAFEARRAY || out.vt == VT_CARRAY) below++;
+        int span = below + 1;   /* the levels of the segment below this one */
         memo[mi].td = keep_td(out);
-        memo[mi].height = (uint8_t)below;
+        memo[mi].height = (uint8_t)span;
         memo[mi].state = 2;
-        if (height) *height = below;
+        if (height) *height = span;
         return true;
     }
     /* a constant: negative = vt and a 26-bit value inline, else vt and data in the custom data segment */
@@ -315,7 +319,7 @@ bool Reader::type(int idx, Type &t)
     size_t tail = (size_t)(rec + infolen);
     for (int64_t i = 0; i < tot; i++) {
         int32_t off = i32(tail + 8 * (size_t)tot + 4 * (size_t)i);
-        if (off < 0 || off + 4 > infolen) return false;
+        if (off < 0 || (int64_t)off + 4 > infolen) return false;   /* (review 110-2 N1: no int32 overflow) */
         size_t r = (size_t)rec + (size_t)off;
         int32_t len = i32(r) & 0xFFFF;
         if (len > infolen - off) return false;
@@ -435,14 +439,17 @@ HRESULT read_file(const WCHAR *path, std::vector<uint8_t> &out)
     FILE *fp = fopen(unix_path, "rbe");
     free(unix_path);
     if (!fp) return TYPE_E_CANTLOADLIBRARY;
-    uint8_t buf[65536]; size_t k;
-    bool ok = true;
-    while ((k = fread(buf, 1, sizeof buf, fp)) > 0) {
-        if (out.size() + k > (256u << 20)) { ok = false; break; }   /* no type library is that big */
-        out.insert(out.end(), buf, buf + k);
+    /* review 110-2 F10: sized by fstat (one allocation, no growth to 256 MB); no type library is that big */
+    struct stat st;
+    bool ok = !fstat(fileno(fp), &st) && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= (256 << 20);
+    if (ok) {
+        out.resize((size_t)st.st_size);
+        size_t got = fread(out.data(), 1, out.size(), fp);
+        out.resize(got);   /* (a file that shrank meanwhile: what was there) */
+        ok = got > 0;
     }
     fclose(fp);
-    return ok && !out.empty() ? S_OK : TYPE_E_CANTLOADLIBRARY;
+    return ok ? S_OK : TYPE_E_CANTLOADLIBRARY;
 }
 /* the TYPELIB resource res of a PE file */
 HRESULT read_resource(const WCHAR *path, int res, std::vector<uint8_t> &out)
@@ -1744,10 +1751,12 @@ struct Reg {
     DWORD view;                        /* 0, KEY_WOW64_32KEY or KEY_WOW64_64KEY */
     explicit Reg(bool user, DWORD v = 0) : root(user ? HKCU : HKCR), prefix(user ? "Software\\Classes\\" : ""), view(v) {}
     std::basic_string<WCHAR> k(const char *sub) const { std::string s = std::string(prefix) + sub; return std::basic_string<WCHAR>(tt::U16(s.c_str()).c_str()); }
-    bool set(const char *sub, const WCHAR *vname, const WCHAR *val) const
+    /* only_new: only when the key did not exist yet */
+    bool set(const char *sub, const WCHAR *vname, const WCHAR *val, bool only_new = false) const
     {
-        HANDLE h;
-        if (fn<create_t>("advapi32", "RegCreateKeyExW")(root, k(sub).c_str(), 0, nullptr, 0, 0xF003F | view, nullptr, &h, nullptr)) return false;
+        HANDLE h; DWORD disp = 0;
+        if (fn<create_t>("advapi32", "RegCreateKeyExW")(root, k(sub).c_str(), 0, nullptr, 0, 0xF003F | view, nullptr, &h, &disp)) return false;
+        if (only_new && disp != 1 /* REG_CREATED_NEW_KEY */) { fn<close_t>("advapi32", "RegCloseKey")(h); return true; }
         bool ok = !fn<setv_t>("advapi32", "RegSetValueExW")(h, vname, 0, 1 /* REG_SZ */, val ? val : empty, (DWORD)((val ? tt_wcslen(val) : 0) + 1) * 2);
         fn<close_t>("advapi32", "RegCloseKey")(h);
         return ok;
@@ -1827,7 +1836,8 @@ HRESULT register_typelib(ITypeLib *tl, const WCHAR *path, const WCHAR *helpdir, 
         size_t s = dir.find_last_of(u'\\');
         dir.resize(s == std::basic_string<WCHAR>::npos ? 0 : s);
     }
-    ok &= r.set(key, nullptr, dir.c_str());
+    /* review 110-2 N2: an existing HELPDIR stays unless a help directory is given (Windows) */
+    ok &= r.set(key, nullptr, dir.c_str(), !helpdir);
     snprintf(key, sizeof key, "TypeLib\\%s\\%s\\%lx\\%s", lib, ver, (unsigned long)a->lcid, plat);
     ok &= r.set(key, nullptr, path);
     tt_SysFreeString(name); tt_SysFreeString(doc);
