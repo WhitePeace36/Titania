@@ -6,6 +6,7 @@
 #include <string.h>
 #include <windows.h>
 #include <stdint.h>
+#include <winternl.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -133,6 +134,264 @@ static void test_die_locked(void)
     UnmapViewOfFile((void *)c); CloseHandle(s); CloseHandle(m); CloseHandle(ready);
 }
 
+/* ---- waitable timers and a private namespace between two processes (same or other architecture) ----
+ * A creates a manual timer TM, an auto-reset timer TA, events R (B -> A) and Q (A -> B), an inheritable unnamed
+ * timer TI, and a private namespace (alias "xa") holding the event "xa\Inst". B (child) opens them and checks the
+ * names; A sets TM, TA (periodic, with a completion routine) and TI, B sees them fire; B sets TM, A sees it; A
+ * cancels TA, B sees it stop; B sets TM and exits, A sees it fire after the setter ended.
+ * Named timers were process-local (a SetWaitableTimer never woke another process: topic 161). */
+static void xt_name(char *b, size_t n, const char *pfx, const char *kind) { snprintf(b, n, "%sTitaniaXTimer_%s", pfx, kind); }
+static HANDLE xt_boundary(void)
+{
+    HANDLE bd = CreateBoundaryDescriptorW(L"TitaniaXBoundary", 0);
+    BYTE sid[SECURITY_MAX_SID_SIZE]; DWORD sl = sizeof sid;
+    if (!bd || !CreateWellKnownSid(WinWorldSid, NULL, sid, &sl) || !AddSIDToBoundaryDescriptor(&bd, sid)) return NULL;
+    return bd;
+}
+static volatile LONG xt_apcs;
+static void CALLBACK xt_apc(void *arg, DWORD lo, DWORD hi) { (void)lo; (void)hi; InterlockedIncrement((volatile LONG *)arg); }
+static BOOL xt_due(HANDLE t, LONG ms, LONG period, PTIMERAPCROUTINE f, void *arg)
+{
+    LARGE_INTEGER d; d.QuadPart = -(LONGLONG)ms * 10000;
+    return SetWaitableTimer(t, &d, period, f, arg, FALSE);
+}
+static int xt_a(const char *pfx, BOOL spawn_b)
+{
+    char nm[80], na[80], nr[80], nq[80];
+    xt_name(nm, sizeof nm, pfx, "M"); xt_name(na, sizeof na, pfx, "A"); xt_name(nr, sizeof nr, pfx, "R"); xt_name(nq, sizeof nq, pfx, "Q");
+    SECURITY_ATTRIBUTES inh = { sizeof inh, NULL, TRUE };
+    HANDLE tm = CreateWaitableTimerA(NULL, TRUE, nm); if (!tm || GetLastError()) return 300;
+    HANDLE ta = CreateWaitableTimerExA(NULL, na, 0, TIMER_ALL_ACCESS); if (!ta || GetLastError()) return 301;
+    HANDLE r = CreateEventA(NULL, FALSE, FALSE, nr), q = CreateEventA(NULL, FALSE, FALSE, nq);
+    if (!r || !q) return 302;
+    HANDLE ti = CreateWaitableTimerW(&inh, FALSE, NULL); if (!ti) return 303;
+    HANDLE bd = xt_boundary(); if (!bd) return 304;
+    HANDLE ns = CreatePrivateNamespaceW(NULL, bd, L"xa"); if (!ns) return 305;
+    HANDLE inst = CreateEventW(NULL, TRUE, TRUE, L"xa\\Inst"); if (!inst || GetLastError()) return 306;
+    DWORD ph = 0;
+    if (spawn_b) { char args[120]; snprintf(args, sizeof args, "xt b %s %p", *pfx ? pfx : "-", ti); ph = run(args, TRUE, NULL, 0); if (ph == 0xDEAD) return 307; }
+    int rc = 0;
+    xt_apcs = 0;
+    if (WaitForSingleObject(r, 10000) != WAIT_OBJECT_0) rc = 308;                 /* B opened everything */
+    else if (!xt_due(tm, 50, 0, NULL, NULL) || !xt_due(ta, 30, 30, xt_apc, (void *)&xt_apcs) || !xt_due(ti, 50, 0, NULL, NULL) || !SetEvent(q)) rc = 309;
+    else {
+        for (int i = 0; i < 300 && xt_apcs < 3; i++) SleepEx(10, TRUE);            /* our routine, whoever fires TA */
+        if (xt_apcs < 3) rc = 310;
+        else if (WaitForSingleObject(r, 10000) != WAIT_OBJECT_0) rc = 311;        /* B saw TM, 3 x TA and TI; set TM again */
+        else if (WaitForSingleObject(tm, 0) != WAIT_TIMEOUT) rc = 312;            /* B's set reset it */
+        else if (WaitForSingleObject(tm, 5000) != WAIT_OBJECT_0) rc = 313;        /* B's set fired here */
+        else if (!CancelWaitableTimer(ta) || !SetEvent(q)) rc = 314;
+        else if (WaitForSingleObject(r, 10000) != WAIT_OBJECT_0) rc = 315;        /* TA stayed quiet there; B set TM and ends */
+    }
+    if (spawn_b) { DWORD c = finish(ph); if (!rc && c) rc = (int)c; }
+    if (!rc && WaitForSingleObject(tm, 5000) != WAIT_OBJECT_0) rc = 316;          /* set by a process that has ended */
+    while (SleepEx(0, TRUE) == WAIT_IO_COMPLETION) {}
+    CloseHandle(tm); CloseHandle(ta); CloseHandle(r); CloseHandle(q); CloseHandle(ti); CloseHandle(inst);
+    ClosePrivateNamespace(ns, 0);
+    DeleteBoundaryDescriptor(bd);
+    return rc;
+}
+static int xt_b(const char *pfx, HANDLE ti)
+{
+    char nm[80], na[80], nr[80], nq[80], bad[80];
+    xt_name(nm, sizeof nm, pfx, "M"); xt_name(na, sizeof na, pfx, "A"); xt_name(nr, sizeof nr, pfx, "R"); xt_name(nq, sizeof nq, pfx, "Q"); xt_name(bad, sizeof bad, pfx, "None");
+    HANDLE r = NULL;
+    for (int i = 0; i < 1000 && !r; i++) if (!(r = OpenEventA(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, nr))) Sleep(10);   /* A may start later */
+    if (!r) return 320;
+    HANDLE q = OpenEventA(SYNCHRONIZE, FALSE, nq); if (!q) return 321;
+    HANDLE tm = OpenWaitableTimerA(TIMER_ALL_ACCESS, FALSE, nm); if (!tm) return 322;
+    HANDLE ta = CreateWaitableTimerA(NULL, TRUE, na); if (!ta || GetLastError() != ERROR_ALREADY_EXISTS) return 323;   /* A's: still auto-reset */
+    if (CreateEventA(NULL, FALSE, FALSE, nm) || GetLastError() != ERROR_INVALID_HANDLE) return 324;              /* one name, one type */
+    if (OpenWaitableTimerA(TIMER_ALL_ACCESS, FALSE, nr) || GetLastError() != ERROR_INVALID_HANDLE) return 325;
+    if (OpenWaitableTimerA(TIMER_ALL_ACCESS, FALSE, bad) || GetLastError() != ERROR_FILE_NOT_FOUND) return 326;
+    if (WaitForSingleObject(tm, 0) != WAIT_TIMEOUT || WaitForSingleObject(ti, 0) != WAIT_TIMEOUT) return 327;
+    /* A's private namespace: one creator; opened under our own alias */
+    HANDLE bd = xt_boundary(); if (!bd) return 328;
+    if (CreatePrivateNamespaceW(NULL, bd, L"nb") || GetLastError() != ERROR_ALREADY_EXISTS) return 329;
+    HANDLE ns = OpenPrivateNamespaceW(bd, L"nb"); if (!ns) return 330;
+    HANDLE inst = OpenEventW(SYNCHRONIZE, FALSE, L"nb\\Inst"); if (!inst || WaitForSingleObject(inst, 0) != WAIT_OBJECT_0) return 331;
+    HANDLE i2 = CreateEventW(NULL, TRUE, FALSE, L"nb\\Inst"); if (!i2 || GetLastError() != ERROR_ALREADY_EXISTS) return 332;
+    if (OpenEventW(SYNCHRONIZE, FALSE, L"Inst") || GetLastError() != ERROR_FILE_NOT_FOUND) return 333;          /* not in the plain namespace */
+    if (CreateMutexW(NULL, FALSE, L"nb\\Inst") || GetLastError() != ERROR_INVALID_HANDLE) return 334;
+    if (!SetEvent(r)) return 335;
+    if (WaitForSingleObject(q, 10000) != WAIT_OBJECT_0) return 336;              /* A set TM, TA and TI */
+    if (WaitForSingleObject(tm, 5000) != WAIT_OBJECT_0 || WaitForSingleObject(tm, 0) != WAIT_OBJECT_0) return 337;   /* manual: stays */
+    for (int i = 0; i < 3; i++) if (WaitForSingleObject(ta, 5000) != WAIT_OBJECT_0) return 338;                     /* periodic */
+    if (WaitForSingleObject(ti, 5000) != WAIT_OBJECT_0) return 339;              /* inherited */
+    if (!xt_due(tm, 400, 0, NULL, NULL) || WaitForSingleObject(tm, 0) != WAIT_TIMEOUT) return 340;
+    if (!SetEvent(r)) return 341;
+    if (WaitForSingleObject(q, 10000) != WAIT_OBJECT_0) return 342;              /* A cancelled TA */
+    WaitForSingleObject(ta, 0);                                                  /* an expiry before the cancel */
+    if (WaitForSingleObject(ta, 300) != WAIT_TIMEOUT) return 343;
+    if (!xt_due(tm, 300, 0, NULL, NULL)) return 344;
+    if (!SetEvent(r)) return 345;
+    CloseHandle(inst); CloseHandle(i2); ClosePrivateNamespace(ns, 0); DeleteBoundaryDescriptor(bd);
+    return 0;   /* (the other handles end with the process) */
+}
+
+/* ---- boundary descriptors and private namespaces in one process ---- */
+static void test_private_namespaces(void)
+{
+    BYTE sid[SECURITY_MAX_SID_SIZE], il[SECURITY_MAX_SID_SIZE]; DWORD sl = sizeof sid, ill = sizeof il;
+    CHECK(CreateWellKnownSid(WinWorldSid, NULL, sid, &sl) && CreateWellKnownSid(WinMediumLabelSid, NULL, il, &ill));
+    SetLastError(0);
+    CHECK(CreateBoundaryDescriptorW(NULL, 0) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(CreateBoundaryDescriptorW(L"x", 0x10) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);   /* unknown flag */
+    HANDLE bd = CreateBoundaryDescriptorW(L"TitaniaNsTest", 0), bd2 = CreateBoundaryDescriptorA("TitaniaNsTest", 0);
+    CHECK(bd && bd2);
+    BYTE badsid[12] = { 9, 1 };
+    CHECK(!AddSIDToBoundaryDescriptor(&bd, badsid) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!AddSIDToBoundaryDescriptor(NULL, sid) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(AddSIDToBoundaryDescriptor(&bd, sid) && AddSIDToBoundaryDescriptor(&bd2, sid));
+    CHECK(!AddIntegrityLabelToBoundaryDescriptor(&bd, sid) && GetLastError() == ERROR_INVALID_PARAMETER);    /* not a label */
+    CHECK(CreatePrivateNamespaceW(NULL, NULL, L"p") == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(CreatePrivateNamespaceW(NULL, bd, NULL) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(OpenPrivateNamespaceW(bd, L"p") == NULL && GetLastError() == ERROR_FILE_NOT_FOUND);              /* none yet */
+    HANDLE ns = CreatePrivateNamespaceW(NULL, bd, L"p");
+    CHECK(ns && GetLastError() == 0);
+    CHECK(CreatePrivateNamespaceA(NULL, bd2, "q") == NULL && GetLastError() == ERROR_ALREADY_EXISTS);    /* the same boundary */
+    HANDLE e = CreateEventW(NULL, TRUE, FALSE, L"p\\obj"), plain = CreateEventW(NULL, TRUE, FALSE, L"obj");
+    CHECK(e && plain && plain != e && GetLastError() == 0);   /* "obj" is another object */
+    CHECK(SetEvent(e) && WaitForSingleObject(plain, 0) == WAIT_TIMEOUT);
+    HANDLE ns2 = OpenPrivateNamespaceA(bd2, "q");             /* a second alias in this process */
+    CHECK(ns2 != NULL);
+    HANDLE e2 = OpenEventW(SYNCHRONIZE, FALSE, L"q\\obj");
+    CHECK(e2 && WaitForSingleObject(e2, 0) == WAIT_OBJECT_0);
+    HANDLE s = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, L"p\\sec");
+    CHECK(s && GetLastError() == 0);
+    HANDLE s2 = OpenFileMappingW(FILE_MAP_READ, FALSE, L"q\\sec"), s3 = OpenFileMappingW(FILE_MAP_READ, FALSE, L"sec");
+    CHECK(s2 && !s3 && GetLastError() == ERROR_FILE_NOT_FOUND);
+    /* another boundary (one more SID) is another namespace */
+    HANDLE bd3 = CreateBoundaryDescriptorW(L"TitaniaNsTest", 0);
+    CHECK(AddSIDToBoundaryDescriptor(&bd3, sid) && AddIntegrityLabelToBoundaryDescriptor(&bd3, il));
+    CHECK(!AddIntegrityLabelToBoundaryDescriptor(&bd3, il) && GetLastError() == ERROR_INVALID_PARAMETER);   /* one label */
+    HANDLE ns3 = CreatePrivateNamespaceW(NULL, bd3, L"r");
+    CHECK(ns3 != NULL);
+    CHECK(OpenEventW(SYNCHRONIZE, FALSE, L"r\\obj") == NULL && GetLastError() == ERROR_FILE_NOT_FOUND);
+    CHECK(ClosePrivateNamespace(ns3, 0));
+    CHECK(!ClosePrivateNamespace(ns3, 0) && GetLastError() == ERROR_INVALID_HANDLE);   /* closed */
+    CHECK(!ClosePrivateNamespace(e, 0) && GetLastError() == ERROR_INVALID_HANDLE);     /* not a namespace */
+    CHECK(!ClosePrivateNamespace(NULL, 0) && GetLastError() == ERROR_INVALID_HANDLE);
+    /* PRIVATE_NAMESPACE_FLAG_DESTROY: nobody opens it any more, a new one can be made; its objects stay */
+    CHECK(ClosePrivateNamespace(ns, PRIVATE_NAMESPACE_FLAG_DESTROY));
+    CHECK(OpenPrivateNamespaceW(bd, L"p") == NULL && GetLastError() == ERROR_FILE_NOT_FOUND);
+    CHECK(WaitForSingleObject(e, 0) == WAIT_OBJECT_0);
+    HANDLE e3 = OpenEventW(SYNCHRONIZE, FALSE, L"q\\obj");   /* q: still open here */
+    CHECK(e3 != NULL); CloseHandle(e3);
+    HANDLE ns4 = CreatePrivateNamespaceW(NULL, bd, L"p");
+    CHECK(ns4 != NULL);
+    /* the new namespace starts empty (bug: it showed the destroyed one's objects); q is still the old one */
+    SetLastError(0);
+    CHECK(OpenEventW(SYNCHRONIZE, FALSE, L"p\\obj") == NULL && GetLastError() == ERROR_FILE_NOT_FOUND);
+    HANDLE e4 = CreateEventW(NULL, TRUE, FALSE, L"p\\obj");
+    CHECK(e4 && GetLastError() == 0 && WaitForSingleObject(e4, 0) == WAIT_TIMEOUT);
+    e3 = OpenEventW(SYNCHRONIZE, FALSE, L"q\\obj");
+    CHECK(e3 && WaitForSingleObject(e3, 0) == WAIT_OBJECT_0); CloseHandle(e3);
+    /* ntdll: a namespace handle as RootDirectory */
+    NTSTATUS (WINAPI *pNtCreateEvent)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, int, BOOLEAN) =
+        (NTSTATUS (WINAPI *)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, int, BOOLEAN))(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtCreateEvent");
+    WCHAR ntn[] = L"nt"; UNICODE_STRING us = { 4, 6, ntn };
+    OBJECT_ATTRIBUTES oa = { 0 }; oa.Length = sizeof oa; oa.RootDirectory = ns4; oa.ObjectName = &us;
+    HANDLE ne = NULL;
+    CHECK(pNtCreateEvent && pNtCreateEvent(&ne, EVENT_ALL_ACCESS, &oa, 0, TRUE) == 0 && ne);
+    HANDLE ne2 = OpenEventW(SYNCHRONIZE, FALSE, L"p\\nt");
+    CHECK(ne2 && WaitForSingleObject(ne2, 0) == WAIT_OBJECT_0);
+    CloseHandle(ne); CloseHandle(ne2); CloseHandle(e4);
+    CHECK(ClosePrivateNamespace(ns4, 0) && ClosePrivateNamespace(ns2, 0));
+    /* no subdirectories but Global\, Local\, Session\<n>\: an unknown or closed alias is a missing path */
+    static const WCHAR *const badn[] = { L"zz\\obj", L"q\\obj", L"Global\\zz\\obj" };
+    for (int i = 0; i < 3; i++) {
+        SetLastError(0);
+        CHECK(OpenEventW(SYNCHRONIZE, FALSE, badn[i]) == NULL && GetLastError() == ERROR_PATH_NOT_FOUND);
+        CHECK(CreateEventW(NULL, TRUE, FALSE, badn[i]) == NULL && GetLastError() == ERROR_PATH_NOT_FOUND);
+        CHECK(CreateWaitableTimerW(NULL, TRUE, badn[i]) == NULL && GetLastError() == ERROR_PATH_NOT_FOUND);
+        CHECK(CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, badn[i]) == NULL && GetLastError() == ERROR_PATH_NOT_FOUND);
+        CHECK(OpenFileMappingW(FILE_MAP_READ, FALSE, badn[i]) == NULL && GetLastError() == ERROR_PATH_NOT_FOUND);
+    }
+    HANDLE gl = CreateEventW(NULL, TRUE, FALSE, L"Global\\TitaniaNsPlain");
+    CHECK(gl != NULL); CloseHandle(gl);
+    /* closed with CloseHandle: the hold goes too, the name is free again */
+    HANDLE ns5 = CreatePrivateNamespaceW(NULL, bd, L"p");
+    CHECK(ns5 && CloseHandle(ns5));
+    HANDLE ns6 = CreatePrivateNamespaceW(NULL, bd, L"p");
+    CHECK(ns6 && ClosePrivateNamespace(ns6, 0));
+    CloseHandle(e); CloseHandle(e2); CloseHandle(plain); CloseHandle(s); CloseHandle(s2);
+    DeleteBoundaryDescriptor(bd); DeleteBoundaryDescriptor(bd2); DeleteBoundaryDescriptor(bd3);
+}
+
+/* ---- ExTimerRundown: a timer whose completion routine targets a thread that ends is cancelled ---- */
+static volatile LONG rd_apcs;
+static DWORD WINAPI rd_setter(void *p) { return !xt_due((HANDLE)p, 40, 40, xt_apc, (void *)&rd_apcs); }
+static DWORD WINAPI rd_setter_noapc(void *p) { return !xt_due((HANDLE)p, 40, 40, NULL, NULL); }
+static void test_timer_rundown(void)
+{
+    HANDLE t = CreateWaitableTimerW(NULL, FALSE, L"TitaniaRundownA"), u = CreateWaitableTimerW(NULL, FALSE, NULL);
+    HANDLE v = CreateWaitableTimerW(NULL, FALSE, L"TitaniaRundownB");
+    CHECK(t && u && v);
+    for (int i = 0; i < 3; i++) {
+        HANDLE th = CreateThread(NULL, 0, i < 2 ? rd_setter : rd_setter_noapc, i == 1 ? u : i ? v : t, 0, NULL);
+        DWORD c = 1;
+        CHECK(th && WaitForSingleObject(th, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(th, &c) && c == 0);
+        CloseHandle(th);
+    }
+    CHECK(WaitForSingleObject(t, 300) == WAIT_TIMEOUT);    /* named (shared) */
+    CHECK(WaitForSingleObject(u, 300) == WAIT_TIMEOUT);    /* unnamed */
+    CHECK(WaitForSingleObject(v, 300) == WAIT_OBJECT_0);   /* no routine: it runs on */
+    CHECK(rd_apcs == 0);
+    /* the process that set it ends: it stops here as well */
+    CHECK(finish(run("rundown", FALSE, NULL, 0)) == 0);
+    WaitForSingleObject(t, 0);
+    CHECK(WaitForSingleObject(t, 300) == WAIT_TIMEOUT);
+    CloseHandle(t); CloseHandle(u); CloseHandle(v);
+}
+
+/* ---- a late periodic timer (TITANIA_TEST_TIMER_LAG_MS in both holders): the next expiry one period after the
+ * late one, no burst of back-to-back expiries (bug: due = now, which every holder saw due at once again) ---- */
+#define LAG_PERIOD 40
+typedef struct { volatile LONG n; LONG pad; LONGLONG start, freq, t[512]; } lag_shm;
+static int lag_child(BOOL setter)
+{
+    HANDLE m = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, L"TitaniaLagShm");
+    HANDLE go = OpenEventW(SYNCHRONIZE | EVENT_MODIFY_STATE, FALSE, L"TitaniaLagGo"), t;
+    lag_shm *sh = m ? (lag_shm *)MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, 0) : NULL;
+    if (!sh || !go) return 130;
+    if (setter) {   /* (the test process does not hold the timer: its timer thread is not late) */
+        if (!(t = CreateWaitableTimerW(NULL, FALSE, L"TitaniaLagTimer"))) return 131;
+        LARGE_INTEGER q; QueryPerformanceCounter(&q); sh->start = q.QuadPart;
+        if (!xt_due(t, 20, LAG_PERIOD, NULL, NULL) || !SetEvent(go)) return 131;
+    } else if (WaitForSingleObject(go, 10000) != WAIT_OBJECT_0 || !(t = OpenWaitableTimerW(TIMER_ALL_ACCESS, FALSE, L"TitaniaLagTimer"))) return 132;
+    for (;;) {
+        DWORD w = WaitForSingleObject(t, 20);
+        LARGE_INTEGER q; QueryPerformanceCounter(&q);
+        if (w == WAIT_OBJECT_0) { LONG i = InterlockedIncrement(&sh->n) - 1; if (i < 512) sh->t[i] = q.QuadPart; }
+        if ((q.QuadPart - sh->start) * 1000 / sh->freq > 800) break;
+    }
+    if (setter) CancelWaitableTimer(t);
+    return 0;
+}
+static int cmp_ll(const void *a, const void *b);
+static void test_timer_lag(void)
+{
+    HANDLE m = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof(lag_shm), L"TitaniaLagShm");
+    HANDLE go = CreateEventW(NULL, TRUE, FALSE, L"TitaniaLagGo");
+    lag_shm *sh = m ? (lag_shm *)MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, 0) : NULL;
+    CHECK(sh && go);
+    if (!sh || !go) return;
+    LARGE_INTEGER f; QueryPerformanceFrequency(&f); sh->freq = f.QuadPart;
+    SetEnvironmentVariableA("TITANIA_TEST_TIMER_LAG_MS", "150");
+    DWORD hold = run("lag hold", FALSE, NULL, 0), set = run("lag set", FALSE, NULL, 0);
+    SetEnvironmentVariableA("TITANIA_TEST_TIMER_LAG_MS", NULL);
+    CHECK(finish(set) == 0 && finish(hold) == 0);
+    LONG n = sh->n < 512 ? sh->n : 512;
+    qsort(sh->t, n, sizeof sh->t[0], cmp_ll);
+    LONGLONG mingap = 1000;
+    for (LONG i = 1; i < n; i++) { LONGLONG g = (sh->t[i] - sh->t[i - 1]) * 1000 / f.QuadPart; if (g < mingap) mingap = g; }
+    /* 150 ms late at first, then every 40 ms until 800 ms: about 16 */
+    if (n < 8 || n > 20 || mingap < LAG_PERIOD / 4) printf("late periodic timer: %ld expiries, closest %lld ms apart\n", (long)n, mingap);
+    CHECK(n >= 8 && n <= 20 && mingap >= LAG_PERIOD / 4);
+    UnmapViewOfFile(sh); CloseHandle(m); CloseHandle(go);
+}
+
 static DWORD WINAPI xa_toggle(void *p) { for (;;) { SetEvent((HANDLE)p); ResetEvent((HANDLE)p); } }
 static DWORD WINAPI xa_setreset(void *p)
 {
@@ -240,6 +499,12 @@ static int child(int argc, char **argv)
         return 121;   /* not reached with TITANIA_TEST_HOOKS=1 (exit code 3) */
     }
     if (!strcmp(mode, "hammer")) { int r = die_hammer(); return r; }
+    if (!strcmp(mode, "lag") && argc >= 4) return lag_child(!strcmp(argv[3], "set"));
+    if (!strcmp(mode, "rundown")) {   /* sets the parent's timer with a routine, and ends */
+        HANDLE t = OpenWaitableTimerW(TIMER_ALL_ACCESS, FALSE, L"TitaniaRundownA");
+        return t && xt_due(t, 40, 40, xt_apc, (void *)&rd_apcs) ? 0 : 140;
+    }
+    if (!strcmp(mode, "xt") && argc >= 6) return xt_b(argv[4][0] == '-' ? "" : argv[4], H(argv[5]));
     if (!strcmp(mode, "xa") && argc >= 5) return !strcmp(argv[3], "a") ? xa_a(argv[4][0] == '-' ? "" : argv[4], FALSE) : xa_b(argv[4][0] == '-' ? "" : argv[4]);
     if (!strcmp(mode, "relay") && argc >= 7) return relay_child(H(argv[3]), H(argv[4]), H(argv[5]), (DWORD)strtoul(argv[6], NULL, 10));
     return 99;
@@ -470,6 +735,62 @@ static void test_no_token(void)
     if (n) CloseHandle(n);
     CloseHandle(l);
 }
+/* two creators of one name while the first is still initialising it (run with TITANIA_TEST_HOOKS=1
+ * TT_TEST_NS_CREATE_DELAY=300: a creator waits 300 ms with its new name visible). The second gets the first's
+ * object and ERROR_ALREADY_EXISTS. Bug: the name appeared before its creator locked it; the second creator took
+ * the unlocked file for a dead process's leftover and initialised it too (both "created"), and the first waited
+ * for its lock until the object was gone (tests/ntdll.c test_named_create_race: a NULL handle now and then). */
+typedef struct { int kind; const WCHAR *name; HANDLE h; DWORD err; } nsr_slot;
+static HANDLE nsr_create(int kind, const WCHAR *n)
+{
+    switch (kind) {
+    case 0: return CreateWaitableTimerW(NULL, TRUE, n);
+    case 1: return CreateEventW(NULL, TRUE, FALSE, n);
+    case 2: return CreateMutexW(NULL, FALSE, n);
+    case 3: return CreateSemaphoreW(NULL, 0, 4, n);
+    default: return CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, n);
+    }
+}
+static DWORD WINAPI nsr_thread(void *p)
+{
+    nsr_slot *r = p;
+    SetLastError(99);
+    r->h = nsr_create(r->kind, r->name);
+    r->err = GetLastError();
+    return 0;
+}
+static void test_ns_create_race(void)
+{
+    static const WCHAR *const names[] = { L"TitaniaNsRaceTimer", L"TitaniaNsRaceEvent", L"TitaniaNsRaceMutex", L"TitaniaNsRaceSem", L"TitaniaNsRaceSection" };
+    for (int k = 0; k < 5; k++) {
+        nsr_slot r[2] = { { k, names[k], NULL, 99 }, { k, names[k], NULL, 99 } };
+        HANDLE t0 = CreateThread(NULL, 0, nsr_thread, &r[0], 0, NULL);
+        Sleep(100);   /* the first creator now waits with its name visible */
+        HANDLE t1 = CreateThread(NULL, 0, nsr_thread, &r[1], 0, NULL);
+        DWORD w0 = WaitForSingleObject(t0, 3000), w1 = WaitForSingleObject(t1, 3000);
+        printf("ns create race %d: first %p/%lu, second %p/%lu\n", k, r[0].h, r[0].err, r[1].h, r[1].err);
+        CHECK(w0 == WAIT_OBJECT_0 && w1 == WAIT_OBJECT_0);   /* never hangs */
+        CHECK(r[0].h && r[0].err == 0);
+        CHECK(r[1].h && r[1].err == ERROR_ALREADY_EXISTS);
+        if (r[0].h && r[1].h) {   /* one object */
+            if (k == 0) {
+                LARGE_INTEGER due; due.QuadPart = -1;
+                CHECK(SetWaitableTimer(r[1].h, &due, 0, NULL, NULL, FALSE) && WaitForSingleObject(r[0].h, 2000) == WAIT_OBJECT_0);
+            } else if (k == 1) CHECK(SetEvent(r[1].h) && WaitForSingleObject(r[0].h, 0) == WAIT_OBJECT_0);
+            else if (k == 2) CHECK(WaitForSingleObject(r[1].h, 0) == WAIT_OBJECT_0 && ReleaseMutex(r[0].h));   /* owned through one, released through the other */
+            else if (k == 3) CHECK(ReleaseSemaphore(r[1].h, 1, NULL) && WaitForSingleObject(r[0].h, 0) == WAIT_OBJECT_0);
+            else {
+                volatile LONG *a = MapViewOfFile(r[0].h, FILE_MAP_ALL_ACCESS, 0, 0, 0), *b = MapViewOfFile(r[1].h, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+                CHECK(a && b);
+                if (a && b) { a[0] = 0x5EC7; CHECK(b[0] == 0x5EC7); }
+                if (a) UnmapViewOfFile((void *)a);
+                if (b) UnmapViewOfFile((void *)b);
+            }
+        }
+        for (int i = 0; i < 2; i++) if (r[i].h) CloseHandle(r[i].h);
+        CloseHandle(t0); CloseHandle(t1);
+    }
+}
 static void test_many_shared(void)
 {
     LONG64 med[4], worst[4], cpu[4], idle = -1;
@@ -508,6 +829,11 @@ int main(int argc, char **argv)
         if (!fails) printf("SHARED RELAYFAIL OK\n");
         return fails;
     }
+    if (argc > 1 && !strcmp(argv[1], "nsrace")) {
+        test_ns_create_race();
+        if (!fails) printf("SHARED NSRACE OK\n");
+        return fails;
+    }
     if (argc > 1 && !strcmp(argv[1], "notoken")) {
         test_no_token();
         if (!fails) printf("SHARED NOTOKEN OK\n");
@@ -535,6 +861,11 @@ int main(int argc, char **argv)
             if (rc || c) printf("xarch '%s' created there: %d, child %lu\n", pfx[i], rc, c);
             CHECK(rc == 0 && c == 0);
         }
+        for (int i = 0; i < 3; i++) {   /* timers and a private namespace: we create, the other architecture opens */
+            int rc = xt_a(pfx[i], TRUE);
+            if (rc) printf("xarch timers '%s': %d\n", pfx[i], rc);
+            CHECK(rc == 0);
+        }
         /* the other architecture is killed while it changes a named event (holding its page lock, now and then):
          * the lock goes to the next locker, here */
         HANDLE ev = CreateEventW(NULL, TRUE, FALSE, L"TitaniaXArchToggle");
@@ -553,6 +884,15 @@ int main(int argc, char **argv)
         }
         CHECK(ev != NULL);
         CloseHandle(ev);
+    }
+
+    if (!*run_exe) {
+        test_private_namespaces();
+        test_timer_rundown();
+        test_timer_lag();
+        int rc = xt_a("", TRUE);   /* timers and a private namespace with a child of this architecture */
+        if (rc) printf("timers: %d\n", rc);
+        CHECK(rc == 0);
     }
 
     /* a named mutex owned here is seen as existing and owned by the other process */

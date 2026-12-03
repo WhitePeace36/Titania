@@ -453,6 +453,7 @@ if [ -e "$_other/tests/shared.exe" ]; then
 else skip "shared across architectures" "build the other architecture's test-bins"; fi
 run "shared relay start failures (TT_TEST_RELAY_STARTS=1: objects share the one running relay, none unwatched)" "SHARED RELAYFAIL OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TT_TEST_RELAY_STARTS=1 ../titania shared.exe relayfail
 run "shared without a liveness token (TT_TEST_NO_TOKEN=5: named objects fail with ERROR_TOO_MANY_OPEN_FILES, no lock, the retry recovers)" "SHARED NOTOKEN OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TT_TEST_NO_TOKEN=5 ../titania shared.exe notoken
+run "shared: two creators of one name while the first initialises it (TT_TEST_NS_CREATE_DELAY=300: the second gets the same object and ERROR_ALREADY_EXISTS, nobody hangs)" "SHARED NSRACE OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TT_TEST_NS_CREATE_DELAY=300 ../titania shared.exe nsrace
 run "fiber (switching, fiber data, per-fiber FLS, FP state, stacks, deletion)" "FIBER OK" env TITANIA_STRICT=1 ../titania fiber.exe
 # HarfBuzz for this architecture (the runtime loads it at run time; without it the cmap shaper)
 case $B in build32) hb_pat='libharfbuzz.so.0 (libc6)' ;; *) hb_pat='libharfbuzz.so.0 (libc6,x86-64)' ;; esac
