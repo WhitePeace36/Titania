@@ -57,6 +57,9 @@ export TITANIA_MSGBOX=auto
 export TITANIA_LOCALE="${TITANIA_TEST_LOCALE:-en-US}"
 export TITANIA_UI_LANGUAGE="${TITANIA_TEST_UI_LANGUAGE:-en-US}"   # the display language (else LC_MESSAGES/LANG)
 export TITANIA_PREFIX="${TITANIA_PREFIX:-$PWD/$B/test-prefix}"
+# the tests read the runner's TITANIA_* settings through GetEnvironmentVariable: only with TITANIA_TEST_ENV=1 does
+# Titania copy them into a program's environment block (src/process.cpp tt_init_environment)
+export TITANIA_TEST_ENV=1
 # FFmpeg for the media tests (src/ffmpeg_libs.h): the 32-bit runtime takes TITANIA_FFMPEG_PATH, else Titania's own
 # 32-bit build next to the DXVK in TITANIA_DLL_PATH (<deps>/dxvk/x32 -> <deps>/ffmpeg/i386: make deps' layout, the
 # shared titania-built deps), else what the runtime finds itself (the system's multilib FFmpeg, deps/ffmpeg/i386).
@@ -422,6 +425,7 @@ run "shlwapi (Path*, Str*, Url*, SH* registry, user-specific and shell keys, MIM
 run "shlwapi ShellMessageBoxA/W: FormatMessage inserts (ANSI strings for A)" "MessageBox \[CapA\]: ansi abcdef n=42" env TITANIA_STRICT=1 ../titania shlwapi.exe msgbox
 run "shlwapi ShellMessageBoxW inserts" "MessageBox \[CapW\]: wide uvwxyz n=7" env TITANIA_STRICT=1 ../titania shlwapi.exe msgbox
 run "process (CreateProcess, pipes, environment, suspended start, TerminateProcess, jobs, Nt thread and job calls)" "PROCESS OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania process.exe
+run "process: no TITANIA_* host setting in the environment block, the child's either (anti-cheat parity: as Windows)" "PROCESS NOENV OK" env -u TITANIA_TEST_ENV TITANIA_STRICT=1 ../titania process.exe noenv
 run "process: unimplemented-import stubs are never writable and executable (review S2)" "PROCESS STUBPAGE OK" ../titania process.exe stubpage
 run "process: an unimplemented-import stub aborts under TITANIA_STRICT" "TITANIA_STRICT set, aborting" env TITANIA_STRICT=1 ../titania process.exe stubpage
 run "process: the handle broker refuses a non-Titania program of the user (GET, PUT, CLOSE; review S1)" "HBROKER INTRUDER OK" sh -c "rm -f hbhold.txt hbhold.done; TITANIA_STRICT=1 ../titania process.exe hbhold >../hbhold.log 2>&1 & P=\$!; i=0; until [ -s hbhold.txt ] || [ \$i -ge 300 ]; do sleep 0.1; i=\$((i+1)); done; ./hbroker_intruder \$(cat hbhold.txt); R=\$?; : >hbhold.done; wait \$P; H=\$?; cat ../hbhold.log; [ \$R = 0 ] && [ \$H = 0 ] && echo HBROKER INTRUDER OK"
@@ -767,6 +771,7 @@ wayland_tests() {  # compositor-label
     run "window on Wayland"                          "WINDOW OK"  ../titania window.exe
     run "MessageBox on Wayland (a modal xdg dialog of its owner)" "MSGBOX OK" env TITANIA_STRICT=1 TITANIA_MSGBOX=dialog ../titania dialog.exe msgbox
     run "MessageBox with TITANIA_MSGBOX=auto on Wayland: answered at once" "MSGBOX AUTO OK" env TITANIA_STRICT=1 TITANIA_MSGBOX=auto ../titania dialog.exe msgbox-auto
+    run "MessageBox with a host TITANIA_MSGBOX=auto (not in the environment block) on Wayland: answered at once (review 170 M2)" "MSGBOX AUTO OK" env -u TITANIA_TEST_ENV TITANIA_STRICT=1 TITANIA_MSGBOX=auto ../titania dialog.exe msgbox-auto
     run "combobox on Wayland (the drop-down list as an xdg_popup)" "COMBOBOX OK" env TITANIA_STRICT=1 ../titania combobox.exe
     run "windows shown, hidden and shown again, painted at once (no buffer before the configure)" "^RESHOW CLEAN" sh -c 'o=$(../titania repaint.exe reshow 2>&1); echo "$o"; echo "$o" | grep -q "RESHOW OK" && ! echo "$o" | grep -q "error 3\|connection lost\|never been configured" && echo RESHOW CLEAN'
     run "repaint on Wayland (invalidation, keys to the focus window)" "REPAINT OK" env TITANIA_TEST_HOOKS=1 ../titania repaint.exe

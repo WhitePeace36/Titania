@@ -3003,8 +3003,46 @@ static int xarch(const WCHAR *exe32)
     return fails;
 }
 
+/* "noenv": Titania's TITANIA_* settings never reach a program's environment block (bug: tt_init_environment
+ * copied the whole host environment, TITANIA_PREFIX, TITANIA_DLL_PATH, ... included); the runner starts this
+ * mode without TITANIA_TEST_ENV and with TITANIA_PREFIX set. "noenv child": the same in a CreateProcess child,
+ * which must still run (the child's runtime takes its settings from the Linux environment it inherits). */
+static int no_titania_env(int child)
+{
+    WCHAR *env = GetEnvironmentStringsW();
+    int hits = 0;
+    for (WCHAR *p = env; p && *p; p += wcslen(p) + 1) if (!_wcsnicmp(p, L"TITANIA", 7)) { printf("  env: %ls\n", p); hits++; }
+    FreeEnvironmentStringsW(env);
+    CHECK(hits == 0);
+    char v[MAX_PATH];
+    SetLastError(0xdeadbeef);
+    CHECK(!GetEnvironmentVariableA("TITANIA_PREFIX", v, sizeof v) && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+    CHECK(GetEnvironmentVariableA("SystemRoot", v, sizeof v) && GetEnvironmentVariableA("USERPROFILE", v, sizeof v));
+    /* a variable the program sets itself is its own: kept, and passed on */
+    CHECK(SetEnvironmentVariableA("TITANIA_MINE", "1"));
+    CHECK(GetEnvironmentVariableA("TITANIA_MINE", v, sizeof v) == 1);
+    SetEnvironmentVariableA("TITANIA_MINE", NULL);
+    if (!child) {
+        WCHAR self[MAX_PATH], cmd[MAX_PATH + 32];
+        GetModuleFileNameW(NULL, self, MAX_PATH);
+        swprintf(cmd, MAX_PATH + 32, L"\"%ls\" noenv child", self);
+        STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
+        DWORD code = 99;
+        CHECK(CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+        if (pi.hProcess) {
+            WaitForSingleObject(pi.hProcess, 20000);
+            GetExitCodeProcess(pi.hProcess, &code);
+            CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        }
+        CHECK(code == 0);
+        printf(fails ? "PROCESS NOENV FAIL\n" : "PROCESS NOENV OK\n");
+    }
+    return fails;
+}
+
 int wmain(int argc, wchar_t **argv)
 {
+    if (argc > 1 && !wcscmp(argv[1], L"noenv")) return no_titania_env(argc > 2);
     if (argc > 2 && !wcscmp(argv[1], L"xarch")) return xarch(argv[2]);
     if (argc > 1 && !wcscmp(argv[1], L"stubpage")) return stub_page();
     if (argc > 1 && !wcscmp(argv[1], L"hbhold")) return hb_hold();

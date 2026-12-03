@@ -848,10 +848,17 @@ void tt_init_environment(int argc, char **argv, const char *exe_unix)
     { extern void tt_kuser_init(void); tt_kuser_init(); }   /* KUSER_SHARED_DATA at 0x7FFE0000 */
     tt_dll_path = getenv("TITANIA_DLL_PATH");
     extern char **environ;
+    const char *te = getenv("TITANIA_TEST_ENV");
+    const bool test_env = te && !strcmp(te, "1");
     for (char **e = environ; *e; e++) {
         /* TZ names the host's zone in POSIX/tzdata form ("Europe/Berlin"); Windows programs see that zone
          * through GetTimeZoneInformation, and the CRT would misread the host form as "Eur" at UTC+0 */
         if (!strncmp(*e, "PATH=", 5) || !strncmp(*e, "TEMP=", 5) || !strncmp(*e, "TMP=", 4) || !strncmp(*e, "TZ=", 3)) continue;
+        /* Titania's own settings stay in the Linux environment (children inherit that; the runtime reads them with
+         * getenv): a Windows program never sees them (bug: GetEnvironmentStrings listed TITANIA_PREFIX, TITANIA_DLL_PATH, ...).
+         * TITANIA_SERVICE is the exception: service_marker takes it out of the block right away. The test runner's
+         * TITANIA_TEST_ENV=1 keeps them (the tests read their settings with GetEnvironmentVariable). */
+        if (!strncmp(*e, "TITANIA_", 8) && strncmp(*e, "TITANIA_SERVICE=", 16) && !test_env) continue;
         char *eq = strchr(*e, '=');
         if (!eq) continue;
         char name[256]; snprintf(name, sizeof name, "%.*s", (int)(eq - *e), *e);
