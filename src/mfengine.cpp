@@ -1,0 +1,1722 @@
+/*
+ * The Media Foundation media engine (mfmediaengine.dll: CLSID_MFMediaEngineClassFactory ->
+ * IMFMediaEngineClassFactory(Ex) -> IMFMediaEngine/IMFMediaEngineEx, IMFMediaError,
+ * IMFMediaTimeRange), the HTML5-style player Unity's and Unreal's video players use on Windows.
+ *
+ * Like Windows' it sits on a media session: the source resolver opens Titania's FFmpeg media source,
+ * the topology sends audio to the streaming audio renderer (WASAPI -> PipeWire/Pulse) and video to a
+ * sample grabber (frame-server mode: MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, optionally with
+ * MF_MEDIA_ENGINE_DXGI_MANAGER) or to the EVR (rendering mode: MF_MEDIA_ENGINE_PLAYBACK_HWND);
+ * without either the engine plays audio only. The presentation clock keeps audio and video in sync;
+ * the grabber hands each frame over at its presentation time and the engine keeps the newest one.
+ * OnVideoStreamTick reports a frame not yet reported; TransferVideoFrame scales/letterboxes it
+ * (libswscale) into the application's D3D11 texture (BGRA/RGBA/NV12 formats, any usage but
+ * immutable) or, without a DXGI manager, a 32bpp WIC bitmap. Loading probes the clip with a source
+ * reader first (metadata and the first frame, so a frame is there before Play, as on Windows).
+ *
+ * Threads: the engine has its own worker (a Windows thread). Every IMFMediaEngineNotify callback
+ * comes from it, in order, except MF_MEDIA_ENGINE_EVENT_SEEKING (and, when paused, SEEKED and
+ * TIMEUPDATE), which Windows sends from inside SetCurrentTime. API calls change the state at once and
+ * queue the work; Shutdown waits for the worker unless called from a callback.
+ *
+ * Not yet: the windowless swap chain mode, effects (InsertVideoEffect/InsertAudioEffect), media
+ * source extensions and media keys, balance (stored, not applied), stereo 3D, D3D12 textures.
+ */
+#include "mf_d3d.h"
+#include "mf_attr.h"
+#include "wic.h"
+#ifdef TT_HAVE_FFMPEG
+#include "mf_ffmpeg.h"
+#endif
+#include "oleauto.h"
+#include <deque>
+#include <math.h>
+#include <string>
+#include <vector>
+
+using namespace tt_mfattr;
+
+TT_GUID(CLSID_MFMediaEngineClassFactory, 0xb44392da, 0x499b, 0x446b, 0xa4, 0xcb, 0x00, 0x5f, 0xea, 0xd0, 0xe6, 0xd5);
+TT_GUID(IID_IMFMediaEngine, 0x98a1b0bb, 0x03eb, 0x4935, 0xae, 0x7c, 0x93, 0xc1, 0xfa, 0x0e, 0x1c, 0x93);
+TT_GUID(IID_IMFMediaEngineEx, 0x83015ead, 0xb1e6, 0x40d0, 0xa9, 0x8a, 0x37, 0x14, 0x5f, 0xfe, 0x1a, 0xd1);
+TT_GUID(IID_IMFMediaEngineClassFactory, 0x4d645ace, 0x26aa, 0x4688, 0x9b, 0xe1, 0xdf, 0x35, 0x16, 0x99, 0x0b, 0x93);
+TT_GUID(IID_IMFMediaEngineClassFactoryEx, 0xc56156c6, 0xea5b, 0x48a5, 0x9d, 0xf8, 0xfb, 0xe0, 0x35, 0xd0, 0x92, 0x9e);
+TT_GUID(IID_IMFMediaEngineNotify, 0xfee7c112, 0xe776, 0x42b5, 0x9b, 0xbf, 0x00, 0x48, 0x52, 0x4e, 0x2b, 0xd5);
+TT_GUID(IID_IMFMediaError, 0xfc0e10d2, 0xab2a, 0x4501, 0xa9, 0x51, 0x06, 0xbb, 0x10, 0x75, 0x18, 0x4c);
+TT_GUID(IID_IMFMediaTimeRange, 0xdb71a2fc, 0x078a, 0x414e, 0x9d, 0xf9, 0x8c, 0x25, 0x31, 0xb0, 0xaa, 0x6c);
+TT_GUID(MF_MEDIA_ENGINE_CALLBACK, 0xc60381b8, 0x83a4, 0x41f8, 0xa3, 0xd0, 0xde, 0x05, 0x07, 0x68, 0x49, 0xa9);
+TT_GUID(MF_MEDIA_ENGINE_DXGI_MANAGER, 0x065702da, 0x1094, 0x486d, 0x86, 0x17, 0xee, 0x7c, 0xc4, 0xee, 0x46, 0x48);
+TT_GUID(MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, 0x5066893c, 0x8cf9, 0x42bc, 0x8b, 0x8a, 0x47, 0x22, 0x12, 0xe5, 0x27, 0x26);
+TT_GUID(MF_MEDIA_ENGINE_PLAYBACK_HWND, 0xd988879b, 0x67c9, 0x4d92, 0xba, 0xa7, 0x6e, 0xad, 0xd4, 0x46, 0x03, 0x9d);
+TT_GUID(MF_MEDIA_ENGINE_AUDIO_CATEGORY, 0xc8d4c51d, 0x350e, 0x41f2, 0xba, 0x46, 0xfa, 0xeb, 0xbb, 0x08, 0x57, 0xf6);
+TT_GUID(MF_MEDIA_ENGINE_AUDIO_ENDPOINT_ROLE, 0xd2cb93d1, 0x116a, 0x44f2, 0x93, 0x85, 0xf7, 0xd0, 0xfd, 0xa2, 0xfb, 0x46);
+
+enum : DWORD { EV_LOADSTART = 1, EV_PROGRESS, EV_SUSPEND, EV_ABORT, EV_ERROR, EV_EMPTIED, EV_STALLED, EV_PLAY, EV_PAUSE,
+               EV_LOADEDMETADATA, EV_LOADEDDATA, EV_WAITING, EV_PLAYING, EV_CANPLAY, EV_CANPLAYTHROUGH, EV_SEEKING, EV_SEEKED,
+               EV_TIMEUPDATE, EV_ENDED, EV_RATECHANGE, EV_DURATIONCHANGE, EV_VOLUMECHANGE,
+               EV_FORMATCHANGE = 1000, EV_TIMELINE_MARKER = 1002, EV_BALANCECHANGE = 1003, EV_FRAMESTEPCOMPLETED = 1007,
+               EV_FIRSTFRAMEREADY = 1009 };
+enum : USHORT { ERR_NOERROR, ERR_ABORTED, ERR_NETWORK, ERR_DECODE, ERR_SRC_NOT_SUPPORTED, ERR_ENCRYPTED };
+enum : USHORT { NET_EMPTY, NET_IDLE, NET_LOADING, NET_NO_SOURCE };
+enum : USHORT { READY_NOTHING, READY_METADATA, READY_CURRENT, READY_FUTURE, READY_ENOUGH };
+enum : DWORD { CREATE_AUDIOONLY = 1, CREATE_WAITFORSTABLE = 2, CREATE_FORCEMUTE = 4, CREATE_REAL_TIME = 8, CREATE_MASK = 0x1f };
+constexpr LONGLONG NO_PTS = (LONGLONG)0x8000000000000000ULL;
+
+/* interfaces of application objects (external linkage: CLAUDE.md gotchas) */
+struct IMFMediaEngineNotify_ : tt::IUnknown { virtual HRESULT WINAPI EventNotify(DWORD ev, DWORD_PTR p1, DWORD p2) = 0; };
+struct IMFMediaEngineSrcElements_ : tt::IUnknown {
+    virtual DWORD WINAPI GetLength() = 0;
+    virtual HRESULT WINAPI GetURL(DWORD i, BSTR *url) = 0;
+    virtual HRESULT WINAPI GetType(DWORD i, BSTR *type) = 0;
+    virtual HRESULT WINAPI GetMedia(DWORD i, BSTR *media) = 0;
+    virtual HRESULT WINAPI AddElement(BSTR url, BSTR type, BSTR media) = 0;
+    virtual HRESULT WINAPI RemoveAllElements() = 0;
+};
+struct IMFMediaError_ : tt::IUnknown {
+    virtual USHORT WINAPI GetErrorCode() = 0;
+    virtual HRESULT WINAPI GetExtendedErrorCode() = 0;
+    virtual HRESULT WINAPI SetErrorCode(DWORD code) = 0;
+    virtual HRESULT WINAPI SetExtendedErrorCode(HRESULT hr) = 0;
+};
+struct IMFMediaTimeRange_ : tt::IUnknown {
+    virtual DWORD WINAPI GetLength() = 0;
+    virtual HRESULT WINAPI GetStart(DWORD i, double *start) = 0;
+    virtual HRESULT WINAPI GetEnd(DWORD i, double *end) = 0;
+    virtual BOOL WINAPI ContainsTime(double t) = 0;
+    virtual HRESULT WINAPI AddRange(double start, double end) = 0;
+    virtual HRESULT WINAPI Clear() = 0;
+};
+struct MFARGB_ { BYTE rgbBlue, rgbGreen, rgbRed, rgbAlpha; };
+struct IMFMediaEngine_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetError(IMFMediaError_ **error) = 0;
+    virtual HRESULT WINAPI SetErrorCode(DWORD code) = 0;
+    virtual HRESULT WINAPI SetSourceElements(IMFMediaEngineSrcElements_ *elements) = 0;
+    virtual HRESULT WINAPI SetSource(BSTR url) = 0;
+    virtual HRESULT WINAPI GetCurrentSource(BSTR *url) = 0;
+    virtual USHORT WINAPI GetNetworkState() = 0;
+    virtual DWORD WINAPI GetPreload() = 0;
+    virtual HRESULT WINAPI SetPreload(DWORD preload) = 0;
+    virtual HRESULT WINAPI GetBuffered(IMFMediaTimeRange_ **range) = 0;
+    virtual HRESULT WINAPI Load() = 0;
+    virtual HRESULT WINAPI CanPlayType(BSTR type, DWORD *answer) = 0;
+    virtual USHORT WINAPI GetReadyState() = 0;
+    virtual BOOL WINAPI IsSeeking() = 0;
+    virtual double WINAPI GetCurrentTime() = 0;
+    virtual HRESULT WINAPI SetCurrentTime(double t) = 0;
+    virtual double WINAPI GetStartTime() = 0;
+    virtual double WINAPI GetDuration() = 0;
+    virtual BOOL WINAPI IsPaused() = 0;
+    virtual double WINAPI GetDefaultPlaybackRate() = 0;
+    virtual HRESULT WINAPI SetDefaultPlaybackRate(double rate) = 0;
+    virtual double WINAPI GetPlaybackRate() = 0;
+    virtual HRESULT WINAPI SetPlaybackRate(double rate) = 0;
+    virtual HRESULT WINAPI GetPlayed(IMFMediaTimeRange_ **range) = 0;
+    virtual HRESULT WINAPI GetSeekable(IMFMediaTimeRange_ **range) = 0;
+    virtual BOOL WINAPI IsEnded() = 0;
+    virtual BOOL WINAPI GetAutoPlay() = 0;
+    virtual HRESULT WINAPI SetAutoPlay(BOOL autoplay) = 0;
+    virtual BOOL WINAPI GetLoop() = 0;
+    virtual HRESULT WINAPI SetLoop(BOOL loop) = 0;
+    virtual HRESULT WINAPI Play() = 0;
+    virtual HRESULT WINAPI Pause() = 0;
+    virtual BOOL WINAPI GetMuted() = 0;
+    virtual HRESULT WINAPI SetMuted(BOOL muted) = 0;
+    virtual double WINAPI GetVolume() = 0;
+    virtual HRESULT WINAPI SetVolume(double v) = 0;
+    virtual BOOL WINAPI HasVideo() = 0;
+    virtual BOOL WINAPI HasAudio() = 0;
+    virtual HRESULT WINAPI GetNativeVideoSize(DWORD *cx, DWORD *cy) = 0;
+    virtual HRESULT WINAPI GetVideoAspectRatio(DWORD *cx, DWORD *cy) = 0;
+    virtual HRESULT WINAPI Shutdown() = 0;
+    virtual HRESULT WINAPI TransferVideoFrame(tt::IUnknown *surface, const MFVideoNormalizedRect_ *src, const RECT *dst, const MFARGB_ *border) = 0;
+    virtual HRESULT WINAPI OnVideoStreamTick(LONGLONG *pts) = 0;
+};
+struct IMFMediaEngineEx_ : IMFMediaEngine_ {
+    virtual HRESULT WINAPI SetSourceFromByteStream(IMFByteStream_ *bs, BSTR url) = 0;
+    virtual HRESULT WINAPI GetStatistics(DWORD id, PROPVARIANT *value) = 0;
+    virtual HRESULT WINAPI UpdateVideoStream(const MFVideoNormalizedRect_ *src, const RECT *dst, const MFARGB_ *border) = 0;
+    virtual double WINAPI GetBalance() = 0;
+    virtual HRESULT WINAPI SetBalance(double balance) = 0;
+    virtual BOOL WINAPI IsPlaybackRateSupported(double rate) = 0;
+    virtual HRESULT WINAPI FrameStep(BOOL forward) = 0;
+    virtual HRESULT WINAPI GetResourceCharacteristics(DWORD *flags) = 0;
+    virtual HRESULT WINAPI GetPresentationAttribute(const GUID &key, PROPVARIANT *value) = 0;
+    virtual HRESULT WINAPI GetNumberOfStreams(DWORD *n) = 0;
+    virtual HRESULT WINAPI GetStreamAttribute(DWORD i, const GUID &key, PROPVARIANT *value) = 0;
+    virtual HRESULT WINAPI GetStreamSelection(DWORD i, BOOL *enabled) = 0;
+    virtual HRESULT WINAPI SetStreamSelection(DWORD i, BOOL enabled) = 0;
+    virtual HRESULT WINAPI ApplyStreamSelections() = 0;
+    virtual HRESULT WINAPI IsProtected(BOOL *prot) = 0;
+    virtual HRESULT WINAPI InsertVideoEffect(tt::IUnknown *effect, BOOL optional) = 0;
+    virtual HRESULT WINAPI InsertAudioEffect(tt::IUnknown *effect, BOOL optional) = 0;
+    virtual HRESULT WINAPI RemoveAllEffects() = 0;
+    virtual HRESULT WINAPI SetTimelineMarkerTimer(double t) = 0;
+    virtual HRESULT WINAPI GetTimelineMarkerTimer(double *t) = 0;
+    virtual HRESULT WINAPI CancelTimelineMarkerTimer() = 0;
+    virtual BOOL WINAPI IsStereo3D() = 0;
+    virtual HRESULT WINAPI GetStereo3DFramePackingMode(DWORD *mode) = 0;
+    virtual HRESULT WINAPI SetStereo3DFramePackingMode(DWORD mode) = 0;
+    virtual HRESULT WINAPI GetStereo3DRenderMode(DWORD *mode) = 0;
+    virtual HRESULT WINAPI SetStereo3DRenderMode(DWORD mode) = 0;
+    virtual HRESULT WINAPI EnableWindowlessSwapchainMode(BOOL enable) = 0;
+    virtual HRESULT WINAPI GetVideoSwapchainHandle(HANDLE *swapchain) = 0;
+    virtual HRESULT WINAPI EnableHorizontalMirrorMode(BOOL enable) = 0;
+    virtual HRESULT WINAPI GetAudioStreamCategory(UINT *category) = 0;
+    virtual HRESULT WINAPI SetAudioStreamCategory(UINT category) = 0;
+    virtual HRESULT WINAPI GetAudioEndpointRole(UINT *role) = 0;
+    virtual HRESULT WINAPI SetAudioEndpointRole(UINT role) = 0;
+    virtual HRESULT WINAPI GetRealTimeMode(BOOL *enabled) = 0;
+    virtual HRESULT WINAPI SetRealTimeMode(BOOL enable) = 0;
+    virtual HRESULT WINAPI SetCurrentTimeEx(double t, DWORD mode) = 0;
+    virtual HRESULT WINAPI EnableTimeUpdateTimer(BOOL enable) = 0;
+};
+struct IMFMediaEngineClassFactoryEx_ : tt::IUnknown {
+    virtual HRESULT WINAPI CreateInstance(DWORD flags, IMFAttributes_ *attrs, IMFMediaEngine_ **out) = 0;
+    virtual HRESULT WINAPI CreateTimeRange(IMFMediaTimeRange_ **out) = 0;
+    virtual HRESULT WINAPI CreateError(IMFMediaError_ **out) = 0;
+    virtual HRESULT WINAPI CreateMediaSourceExtension(DWORD flags, IMFAttributes_ *attrs, tt::IUnknown **out) = 0;
+    virtual HRESULT WINAPI CreateMediaKeys(BSTR system, BSTR store, tt::IUnknown **out) = 0;
+    virtual HRESULT WINAPI IsTypeSupported(BSTR type, BSTR system, BOOL *supported) = 0;
+};
+
+/* builtin MF entry points used here (they live in the session/source/sink files) */
+template <class F> static F mfapi(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
+static BSTR bstr_dup(const WCHAR *s) { return s ? tt_SysAllocString(s) : nullptr; }
+
+namespace {
+
+/* ================================================================== IMFMediaError, IMFMediaTimeRange */
+
+class MediaError final : public tt::Com<MediaError, IMFMediaError_> {
+    USHORT code_ = ERR_NOERROR;
+    HRESULT ext_ = S_OK;
+public:
+    MediaError() = default;
+    MediaError(USHORT c, HRESULT e) : code_(c), ext_(e) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFMediaError }); }
+    USHORT WINAPI GetErrorCode() override { return code_; }
+    HRESULT WINAPI GetExtendedErrorCode() override { return ext_; }
+    HRESULT WINAPI SetErrorCode(DWORD c) override { if (c > ERR_ENCRYPTED) return E_INVALIDARG; code_ = (USHORT)c; return S_OK; }
+    HRESULT WINAPI SetExtendedErrorCode(HRESULT e) override { ext_ = e; return S_OK; }
+};
+
+class TimeRange final : public tt::Com<TimeRange, IMFMediaTimeRange_> {
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<std::pair<double, double>> r_;
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFMediaTimeRange }); }
+    DWORD WINAPI GetLength() override { tt::ScopedLock l(lock_); return (DWORD)r_.size(); }
+    HRESULT WINAPI GetStart(DWORD i, double *t) override
+    {
+        if (!t) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (i >= r_.size()) return E_INVALIDARG;
+        *t = r_[i].first;
+        return S_OK;
+    }
+    HRESULT WINAPI GetEnd(DWORD i, double *t) override
+    {
+        if (!t) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (i >= r_.size()) return E_INVALIDARG;
+        *t = r_[i].second;
+        return S_OK;
+    }
+    BOOL WINAPI ContainsTime(double t) override
+    {
+        tt::ScopedLock l(lock_);
+        for (auto &x : r_) if (t >= x.first && t <= x.second) return TRUE;
+        return FALSE;
+    }
+    /* Windows' merging (Wine's tests): a range inside an existing one changes nothing, one around an
+     * existing one replaces it, an overlapping one extends it, anything else is appended */
+    HRESULT WINAPI AddRange(double s, double e) override
+    {
+        tt::ScopedLock l(lock_);
+        for (auto &c : r_) {
+            if (c.first <= s && c.second >= e) return S_OK;
+            if (c.first >= s && c.second <= e) { c.first = s; c.second = e; return S_OK; }
+            if ((s >= c.first && s <= c.second) || (e >= c.first && e <= c.second)) {
+                c.first = fmin(c.first, s); c.second = fmax(c.second, e);
+                return S_OK;
+            }
+        }
+        r_.push_back({ s, e });
+        return S_OK;
+    }
+    HRESULT WINAPI Clear() override { tt::ScopedLock l(lock_); r_.clear(); return S_OK; }
+};
+
+/* ================================================================== the engine */
+
+class Engine;
+/* the session's event callback and the video grabber's callback: separate objects with an internal
+ * reference on the engine, so the session (which holds them) never keeps the application's object alive */
+class SessionEvents final : public tt::Com<SessionEvents, IMFAsyncCallback_> {
+public:
+    Engine *e;
+    IMFMediaSession_ *session;
+    unsigned gen;
+    SessionEvents(Engine *eng, IMFMediaSession_ *s, unsigned g);
+    ~SessionEvents();
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAsyncCallback }); }
+    HRESULT WINAPI GetParameters(DWORD *, DWORD *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Invoke(IMFAsyncResult_ *r) override;
+};
+class FrameSink final : public tt::Com<FrameSink, IMFSampleGrabberSinkCallback_> {
+public:
+    Engine *e;
+    unsigned gen;
+    FrameSink(Engine *eng, unsigned g);
+    ~FrameSink();
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFClockStateSink, &IID_IMFSampleGrabberSinkCallback }); }
+    HRESULT WINAPI OnClockStart(LONGLONG, LONGLONG) override { return S_OK; }
+    HRESULT WINAPI OnClockStop(LONGLONG) override { return S_OK; }
+    HRESULT WINAPI OnClockPause(LONGLONG) override { return S_OK; }
+    HRESULT WINAPI OnClockRestart(LONGLONG) override { return S_OK; }
+    HRESULT WINAPI OnClockSetRate(LONGLONG, float) override { return S_OK; }
+    HRESULT WINAPI OnSetPresentationClock(IMFPresentationClock_ *) override { return S_OK; }
+    HRESULT WINAPI OnProcessSample(const GUID &major, DWORD flags, LONGLONG t, LONGLONG d, const BYTE *buf, DWORD size) override;
+    HRESULT WINAPI OnShutdown() override { return S_OK; }
+};
+
+enum Mode { MODE_AUDIO, MODE_FRAME_SERVER, MODE_RENDERING };
+enum SessionState { SS_NONE, SS_STOPPED, SS_RUNNING, SS_PAUSED };
+enum CmdKind { C_LOAD, C_PLAY, C_PAUSE, C_SEEK, C_EVENT, C_VOLUME, C_RATE, C_DEFRATE, C_BALANCE, C_APPLY_STREAMS, C_FRAMESTEP, C_UNLOAD, C_SHUTDOWN };
+struct Cmd { CmdKind kind; unsigned gen; LONGLONG arg; IMFMediaEvent_ *ev; };
+
+struct SwsSlot { void *ctx = nullptr; int sw = 0, sh = 0, sf = -1, dw = 0, dh = 0, df = -1; };
+
+class Engine final : public IMFMediaEngineEx_ {
+public:
+    LONG app_refs_ = 1, refs_ = 1;   /* the application's COM references; internal references (+1 while app_refs_) */
+    pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    pthread_cond_t cond_ = PTHREAD_COND_INITIALIZER;
+    /* configuration */
+    Mode mode_ = MODE_AUDIO;
+    DWORD flags_ = 0;
+    IMFMediaEngineNotify_ *notify_ = nullptr;
+    IMFDXGIDeviceManager_ *dxgi_ = nullptr;
+    HWND hwnd_ = nullptr;
+    UINT out_format_ = 0, category_ = 0, role_ = 0;
+    /* HTML media element state */
+    bool shutdown_ = false, worker_done_ = false;
+    DWORD worker_tid_ = 0;
+    std::u16string url_;
+    bool have_url_ = false;
+    IMFByteStream_ *bytes_ = nullptr;
+    USHORT net_ = NET_EMPTY, ready_ = READY_NOTHING, err_code_ = ERR_NOERROR;
+    HRESULT err_ext_ = S_OK;
+    DWORD preload_ = 0;
+    bool autoplay_ = false, loop_ = false, muted_ = false, paused_ = true, ended_ = false, seeking_ = false;
+    bool real_time_ = false, timeupdate_timer_ = true, mirror_ = false;
+    double volume_ = 1.0, balance_ = 0.0, rate_ = 1.0, default_rate_ = 1.0, marker_ = NAN;
+    DWORD packing_ = 0, render3d_ = 0;
+    double duration_ = NAN;
+    LONGLONG pos_ = 0;           /* the current position while not playing (100 ns) */
+    LONGLONG played_end_ = 0;
+    bool loaded_ = false, has_video_ = false, has_audio_ = false, seekable_ = false;
+    UINT vw_ = 0, vh_ = 0, par_n_ = 1, par_d_ = 1;
+    LONGLONG frame_dur_ = 0;
+    DWORD characteristics_ = 0;
+    unsigned gen_ = 0;           /* bumped by every load: events of older sessions are dropped */
+    std::deque<Cmd> cmds_;
+    /* the playback graph (worker thread) */
+    IMFMediaSession_ *session_ = nullptr;
+    IMFMediaSource_ *source_ = nullptr;
+    IMFPresentationDescriptor_ *pd_ = nullptr;
+    IMFPresentationClock_ *clock_ = nullptr;
+    IMFSimpleAudioVolume_ *vol_ = nullptr;
+    IMFRateControl_ *ratectl_ = nullptr;
+    SessionState ss_ = SS_NONE;
+    bool playing_ = false;       /* the session runs for the application (not a scrub) */
+    bool want_playing_ = false, play_pending_ = false, scrub_ = false, step_ = false;
+    int scrub_starts_ = 0;      /* session starts issued for scrubs whose MESessionStarted is still to come */
+    /* the newest video frame (BGRX), filled by the grabber at presentation time. Buffers are reference
+     * counted: TransferVideoFrame scales one without frame_lock_ while the grabber stores the next.
+     * Lock order: lock_ may be held when taking frame_lock_, never the other way round. */
+    struct FrameBuf { std::vector<uint8_t> px; UINT w = 0, h = 0; int refs = 0; };
+    pthread_mutex_t frame_lock_ = PTHREAD_MUTEX_INITIALIZER;
+    FrameBuf *frame_ = nullptr;
+    std::vector<FrameBuf *> spare_;
+    LONGLONG frame_pts_ = NO_PTS;
+    unsigned frame_serial_ = 0, ticked_serial_ = 0;
+    ULONG frames_ = 0;           /* atomic */
+    /* TransferVideoFrame scratch */
+    pthread_mutex_t xfer_lock_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<uint8_t> img_, img2_;
+    SwsSlot sws_scale_, sws_nv12_;
+
+    void ref() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    void unref() { if (!__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL)) delete this; }
+    ~Engine()
+    {
+#ifdef TT_HAVE_FFMPEG
+        if (sws_scale_.ctx) av.sws_freeContext((SwsContext *)sws_scale_.ctx);
+        if (sws_nv12_.ctx) av.sws_freeContext((SwsContext *)sws_nv12_.ctx);
+#endif
+        for (auto &c : cmds_) if (c.ev) c.ev->Release();
+        delete frame_;
+        for (FrameBuf *b : spare_) delete b;
+        if (notify_) notify_->Release();
+        if (dxgi_) dxgi_->Release();
+        if (bytes_) bytes_->Release();
+    }
+
+    /* ---- worker ---- */
+    void queue(CmdKind k, LONGLONG arg = 0, IMFMediaEvent_ *ev = nullptr, unsigned gen = 0)
+    {
+        tt::ScopedLock l(lock_);
+        cmds_.push_back({ k, gen ? gen : gen_, arg, ev });
+        pthread_cond_broadcast(&cond_);
+    }
+    /* nothing reaches the application after Shutdown (also when it is called from a callback) */
+    void notify(DWORD ev, DWORD_PTR p1 = 0, DWORD p2 = 0)
+    {
+        { tt::ScopedLock l(lock_); if (shutdown_) return; }
+        notify_->EventNotify(ev, p1, p2);
+    }
+    static void worker_main(void *p) { ((Engine *)p)->worker(); }
+    void worker()
+    {
+        pthread_mutex_lock(&lock_);
+        worker_tid_ = ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentThreadId"))();
+        for (;;) {
+            if (cmds_.empty()) {
+                bool ticking = playing_ && timeupdate_timer_;
+                struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+                long ms = ticking ? 250 : 1000;
+                ts.tv_sec += ms / 1000; ts.tv_nsec += (ms % 1000) * 1000000L;
+                if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+                int r = pthread_cond_timedwait(&cond_, &lock_, &ts);
+                if (r && cmds_.empty() && playing_ && !shutdown_) {
+                    double now = current_time_locked();
+                    bool marker = !isnan(marker_) && now >= marker_;
+                    if (marker) marker_ = NAN;
+                    pthread_mutex_unlock(&lock_);
+                    if (timeupdate_timer_) notify(EV_TIMEUPDATE);
+                    if (marker) notify(EV_TIMELINE_MARKER);
+                    pthread_mutex_lock(&lock_);
+                }
+                continue;
+            }
+            Cmd c = cmds_.front();
+            cmds_.pop_front();
+            bool stale = c.kind == C_EVENT && c.gen != gen_;
+            pthread_mutex_unlock(&lock_);
+            if (!stale) handle(c);
+            if (c.ev) c.ev->Release();
+            pthread_mutex_lock(&lock_);
+            if (c.kind == C_SHUTDOWN) break;
+        }
+        worker_done_ = true;
+        pthread_cond_broadcast(&cond_);
+        pthread_mutex_unlock(&lock_);
+        unref();
+    }
+    double current_time_locked()
+    {
+        if (ended_) return isnan(duration_) ? (double)pos_ / 1e7 : duration_;
+        if (playing_ && clock_) { LONGLONG t = 0; if (clock_->GetTime(&t) >= 0) return (double)t / 1e7; }
+        return (double)pos_ / 1e7;
+    }
+
+    void handle(const Cmd &c)
+    {
+        switch (c.kind) {
+        case C_LOAD: load(c.gen); break;
+        case C_PLAY: do_play(); break;
+        case C_PAUSE: do_pause(); break;
+        case C_SEEK: do_seek(c.arg); break;
+        case C_EVENT: session_event(c.ev); break;
+        case C_VOLUME: apply_volume(); notify(EV_VOLUMECHANGE); break;
+        case C_RATE: apply_rate(); notify(EV_RATECHANGE); break;
+        case C_DEFRATE: notify(EV_RATECHANGE); break;
+        case C_BALANCE: notify(EV_BALANCECHANGE); break;
+        case C_APPLY_STREAMS: apply_streams(); break;
+        case C_FRAMESTEP: do_seek(c.arg); step_ = true; break;
+        case C_UNLOAD: unload(); break;
+        case C_SHUTDOWN: teardown(); break;
+        }
+    }
+
+    void apply_volume()
+    {
+        tt::ScopedLock l(lock_);
+        if (!vol_) return;
+        vol_->SetMasterVolume((float)(volume_ < 0 ? 0 : volume_ > 1 ? 1 : volume_));
+        vol_->SetMute(muted_ || scrub_);
+    }
+    void apply_rate()
+    {
+        tt::ScopedLock l(lock_);
+        if (ratectl_ && rate_ > 0) ratectl_->SetRate(FALSE, (float)rate_);
+    }
+    void teardown()
+    {
+        IMFMediaSession_ *s; IMFMediaSource_ *src; IMFPresentationDescriptor_ *pd; IMFPresentationClock_ *clk;
+        IMFSimpleAudioVolume_ *v; IMFRateControl_ *rc;
+        {
+            tt::ScopedLock l(lock_);
+            s = session_; src = source_; pd = pd_; clk = clock_; v = vol_; rc = ratectl_;
+            session_ = nullptr; source_ = nullptr; pd_ = nullptr; clock_ = nullptr; vol_ = nullptr; ratectl_ = nullptr;
+            ss_ = SS_NONE; playing_ = false; scrub_ = false; loaded_ = false;
+        }
+        if (v) v->Release();
+        if (rc) rc->Release();
+        if (clk) clk->Release();
+        if (s) { s->Shutdown(); s->Release(); }
+        if (src) { src->Shutdown(); src->Release(); }
+        if (pd) pd->Release();
+    }
+    void unload()
+    {
+        bool had;
+        { tt::ScopedLock l(lock_); had = loaded_ || ready_ != READY_NOTHING; }
+        teardown();
+        {
+            tt::ScopedLock l(lock_);
+            ready_ = READY_NOTHING; duration_ = NAN; has_video_ = has_audio_ = false; ended_ = false; pos_ = 0;
+        }
+        clear_frame();
+        if (had) notify(EV_EMPTIED);
+    }
+    void fail(USHORT code, HRESULT hr)
+    {
+        {
+            tt::ScopedLock l(lock_);
+            err_code_ = code; err_ext_ = hr;
+            net_ = NET_NO_SOURCE;
+        }
+        notify(EV_ERROR, code, (DWORD)hr);
+    }
+
+    /* the clip's metadata and first frame through a source reader (before the session reads the
+     * same byte stream) */
+    HRESULT probe(const std::u16string &url, IMFByteStream_ *bs, bool want_frame)
+    {
+        IMFSourceReader_ *r = nullptr;
+        HRESULT hr = bs ? mfapi<HRESULT (WINAPI *)(IMFByteStream_ *, IMFAttributes_ *, IMFSourceReader_ **)>("mfreadwrite", "MFCreateSourceReaderFromByteStream")(bs, nullptr, &r)
+                        : mfapi<HRESULT (WINAPI *)(const WCHAR *, IMFAttributes_ *, IMFSourceReader_ **)>("mfreadwrite", "MFCreateSourceReaderFromURL")((const WCHAR *)url.c_str(), nullptr, &r);
+        if (hr < 0) return hr;
+        PROPVARIANT pv; memset(&pv, 0, sizeof pv);
+        double dur = NAN; DWORD caps = 0;
+        if (r->GetPresentationAttribute(0xFFFFFFFF, MF_PD_DURATION, &pv) >= 0 && pv.vt == VT_UI8) dur = (double)pv.uhVal / 1e7;
+        if (r->GetPresentationAttribute(0xFFFFFFFF, MF_SOURCE_READER_MEDIASOURCE_CHARACTERISTICS, &pv) >= 0 && pv.vt == VT_UI4) caps = pv.ulVal;
+        bool video = false, audio = false;
+        UINT w = 0, h = 0, pn = 1, pdn = 1; LONGLONG fdur = 0;
+        for (DWORD i = 0;; i++) {
+            IMFMediaType_ *t = nullptr;
+            if (r->GetNativeMediaType(i, 0, &t) < 0) break;
+            GUID major = {};
+            t->GetGUID(MF_MT_MAJOR_TYPE, &major);
+            if (major == MFMediaType_Video && !video) {
+                ULONGLONG v = 0;
+                video = true;
+                if (t->GetUINT64(MF_MT_FRAME_SIZE, &v) >= 0) { w = (UINT)(v >> 32); h = (UINT)v; }
+                if (t->GetUINT64(MF_MT_PIXEL_ASPECT_RATIO, &v) >= 0 && (UINT)v && (UINT)(v >> 32)) { pn = (UINT)(v >> 32); pdn = (UINT)v; }
+                if (t->GetUINT64(MF_MT_FRAME_RATE, &v) >= 0 && (UINT)(v >> 32)) fdur = (LONGLONG)(1e7 * (double)(UINT)v / (double)(UINT)(v >> 32));
+            } else if (major == MFMediaType_Audio) audio = true;
+            t->Release();
+        }
+        if (!video && !audio) { r->Release(); return MF_E_UNSUPPORTED_BYTESTREAM_TYPE; }
+        {
+            tt::ScopedLock l(lock_);
+            duration_ = dur; seekable_ = caps & 2; characteristics_ = caps;
+            has_video_ = video && !(flags_ & CREATE_AUDIOONLY); has_audio_ = audio;
+            vw_ = w; vh_ = h; par_n_ = pn; par_d_ = pdn; frame_dur_ = fdur ? fdur : 333333;
+        }
+        if (video && want_frame && w && h) {
+            IMFMediaType_ *t;
+            tt_mf_create_media_type(&t);
+            t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            t->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+            r->SetStreamSelection(0xFFFFFFFE, FALSE);
+            r->SetStreamSelection(0xFFFFFFFC, TRUE);
+            if (r->SetCurrentMediaType(0xFFFFFFFC, nullptr, t) >= 0) {
+                DWORD actual = 0, sflags = 0; LONGLONG ts = 0; IMFSample_ *s = nullptr;
+                if (r->ReadSample(0xFFFFFFFC, 0, &actual, &sflags, &ts, &s) >= 0 && s) { take_frame(s, ts); s->Release(); }
+            }
+            t->Release();
+        }
+        r->Release();
+        return S_OK;
+    }
+    void take_frame(IMFSample_ *s, LONGLONG ts)
+    {
+        IMFMediaBuffer_ *b = nullptr;
+        if (s->ConvertToContiguousBuffer(&b) < 0) return;
+        BYTE *p; DWORD len = 0;
+        if (b->Lock(&p, nullptr, &len) >= 0) { store_frame(p, len, ts); b->Unlock(); }
+        b->Release();
+    }
+    void store_frame(const BYTE *p, DWORD len, LONGLONG ts)
+    {
+        UINT w, h;
+        { tt::ScopedLock l(lock_); w = vw_; h = vh_; }
+        if (!w || !h || len < (DWORD)w * h * 4) return;
+        FrameBuf *b;
+        {
+            tt::ScopedLock l(frame_lock_);
+            if (spare_.empty()) b = new FrameBuf;
+            else { b = spare_.back(); spare_.pop_back(); }
+        }
+        b->px.assign(p, p + (size_t)w * h * 4);   /* outside the lock */
+        b->w = w; b->h = h; b->refs = 1;
+        tt::ScopedLock l(frame_lock_);
+        put_frame_locked(frame_);
+        frame_ = b;
+        frame_pts_ = ts;
+        frame_serial_++;
+        __atomic_add_fetch(&frames_, 1, __ATOMIC_RELAXED);
+    }
+    void put_frame_locked(FrameBuf *b)
+    {
+        if (!b || --b->refs) return;
+        if (spare_.size() < 2) spare_.push_back(b);
+        else delete b;
+    }
+    void clear_frame()
+    {
+        tt::ScopedLock l(frame_lock_);
+        put_frame_locked(frame_);
+        frame_ = nullptr; frame_pts_ = NO_PTS; frame_serial_ = ticked_serial_ = 0;
+    }
+
+    void load(unsigned gen)
+    {
+        std::u16string url; IMFByteStream_ *bs; bool had;
+        {
+            tt::ScopedLock l(lock_);
+            if (gen != gen_ || shutdown_) return;
+            url = url_; bs = bytes_; if (bs) bs->AddRef();
+            had = loaded_ || ready_ != READY_NOTHING;
+        }
+        teardown();
+        {
+            tt::ScopedLock l(lock_);
+            ready_ = READY_NOTHING; duration_ = NAN; has_video_ = has_audio_ = false; ended_ = false; seeking_ = false;
+            err_code_ = ERR_NOERROR; err_ext_ = S_OK; net_ = NET_LOADING; pos_ = 0; played_end_ = 0;
+        }
+        clear_frame();
+        if (had) notify(EV_EMPTIED);
+        notify(EV_LOADSTART);
+        HRESULT hr = probe(url, bs, mode_ == MODE_FRAME_SERVER);
+        if (hr < 0) { if (bs) bs->Release(); fail(ERR_SRC_NOT_SUPPORTED, hr); return; }
+        {
+            tt::ScopedLock l(lock_);
+            if (gen != gen_) { if (bs) bs->Release(); return; }
+            ready_ = READY_METADATA;
+        }
+        notify(EV_DURATIONCHANGE);
+        notify(EV_LOADEDMETADATA);
+        if (has_video_) notify(EV_FORMATCHANGE);
+        hr = open_session(url, bs, gen);
+        if (bs) bs->Release();
+        if (hr < 0) { teardown(); fail(ERR_SRC_NOT_SUPPORTED, hr); return; }
+        bool frame, play;
+        {
+            tt::ScopedLock l(lock_);
+            ready_ = READY_ENOUGH; net_ = NET_IDLE; loaded_ = true;
+            play = !paused_ || play_pending_;
+            play_pending_ = false;
+        }
+        bool autoplay;
+        {
+            tt::ScopedLock l(lock_);
+            autoplay = autoplay_ && paused_ && gen == gen_;
+            if (autoplay) paused_ = false;
+        }
+        { tt::ScopedLock l(frame_lock_); frame = frame_serial_ != 0; }
+        notify(EV_LOADEDDATA);
+        if (frame) notify(EV_FIRSTFRAMEREADY);
+        notify(EV_CANPLAY);
+        notify(EV_CANPLAYTHROUGH);
+        if (autoplay) notify(EV_PLAY);
+        bool start;
+        { tt::ScopedLock l(lock_); start = (play || !paused_) && gen == gen_; }
+        if (start) start_session(false);
+    }
+
+    HRESULT open_session(const std::u16string &url, IMFByteStream_ *bs, unsigned gen)
+    {
+        IMFSourceResolver_ *res = nullptr;
+        HRESULT hr = mfapi<HRESULT (WINAPI *)(IMFSourceResolver_ **)>("mfplat", "MFCreateSourceResolver")(&res);
+        if (hr < 0) return hr;
+        DWORD type = 0; tt::IUnknown *unk = nullptr;
+        const DWORD flags = 1 /* MF_RESOLUTION_MEDIASOURCE */;
+        hr = bs ? res->CreateObjectFromByteStream(bs, url.empty() ? nullptr : (const WCHAR *)url.c_str(), flags, nullptr, &type, &unk)
+                : res->CreateObjectFromURL((const WCHAR *)url.c_str(), flags, nullptr, &type, &unk);
+        res->Release();
+        if (hr < 0) return hr;
+        IMFMediaSource_ *src = nullptr;
+        hr = unk->QueryInterface(IID_IMFMediaSource, (void **)&src);
+        unk->Release();
+        if (hr < 0) return hr;
+        IMFPresentationDescriptor_ *pd = nullptr;
+        hr = src->CreatePresentationDescriptor(&pd);
+        if (hr < 0) { src->Shutdown(); src->Release(); return hr; }
+        {
+            tt::ScopedLock l(lock_);
+            source_ = src; pd_ = pd;
+        }
+        return build_graph(gen);
+    }
+    /* the topology for the selected streams (the first audio and video stream by default) and a session */
+    HRESULT build_graph(unsigned gen)
+    {
+        IMFMediaSource_ *src; IMFPresentationDescriptor_ *pd; Mode mode; HWND hwnd; bool vid_ok;
+        {
+            tt::ScopedLock l(lock_);
+            src = source_; pd = pd_; mode = mode_; hwnd = hwnd_; vid_ok = !(flags_ & CREATE_AUDIOONLY);
+            src->AddRef(); pd->AddRef();
+        }
+        IMFTopology_ *topo = nullptr;
+        HRESULT hr = mfapi<HRESULT (WINAPI *)(IMFTopology_ **)>("mf", "MFCreateTopology")(&topo);
+        DWORD n = 0;
+        pd->GetStreamDescriptorCount(&n);
+        bool got_audio = false, got_video = false;
+        for (DWORD i = 0; hr >= 0 && i < n; i++) {
+            BOOL sel = FALSE; IMFStreamDescriptor_ *sd = nullptr;
+            if (pd->GetStreamDescriptorByIndex(i, &sel, &sd) < 0) continue;
+            GUID major = {};
+            IMFMediaTypeHandler_ *th = nullptr;
+            if (sd->GetMediaTypeHandler(&th) >= 0) { th->GetMajorType(&major); th->Release(); }
+            IMFActivate_ *act = nullptr;
+            if (sel && major == MFMediaType_Audio && !got_audio) {
+                if (mfapi<HRESULT (WINAPI *)(IMFActivate_ **)>("mf", "MFCreateAudioRendererActivate")(&act) >= 0) {
+                    got_audio = true;
+                    if (role_) act->SetUINT32(MF_AUDIO_RENDERER_ATTRIBUTE_ENDPOINT_ROLE, role_);
+                }
+            } else if (sel && major == MFMediaType_Video && !got_video && vid_ok && mode == MODE_FRAME_SERVER) {
+                IMFMediaType_ *t;
+                tt_mf_create_media_type(&t);
+                t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+                t->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+                FrameSink *fs = new FrameSink(this, gen);
+                if (mfapi<HRESULT (WINAPI *)(IMFMediaType_ *, IMFSampleGrabberSinkCallback_ *, IMFActivate_ **)>("mf", "MFCreateSampleGrabberSinkActivate")(t, fs, &act) >= 0)
+                    got_video = true;
+                fs->Release();
+                t->Release();
+            } else if (sel && major == MFMediaType_Video && !got_video && vid_ok && mode == MODE_RENDERING) {
+                if (mfapi<HRESULT (WINAPI *)(HWND, IMFActivate_ **)>("mf", "MFCreateVideoRendererActivate")(hwnd, &act) >= 0) got_video = true;
+            }
+            if (!act) { pd->DeselectStream(i); sd->Release(); continue; }
+            IMFTopologyNode_ *sn = nullptr, *on = nullptr;
+            auto node = mfapi<HRESULT (WINAPI *)(DWORD, IMFTopologyNode_ **)>("mf", "MFCreateTopologyNode");
+            node(MF_TOPOLOGY_SOURCESTREAM_NODE, &sn);
+            node(MF_TOPOLOGY_OUTPUT_NODE, &on);
+            sn->SetUnknown(MF_TOPONODE_SOURCE, src);
+            sn->SetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, pd);
+            sn->SetUnknown(MF_TOPONODE_STREAM_DESCRIPTOR, sd);
+            on->SetObject(act);
+            topo->AddNode(sn); topo->AddNode(on);
+            sn->ConnectOutput(0, on, 0);
+            sn->Release(); on->Release(); act->Release(); sd->Release();
+        }
+        IMFMediaSession_ *s = nullptr;
+        if (hr >= 0 && !got_audio && !got_video) hr = MF_E_TOPO_UNSUPPORTED;
+        if (hr >= 0) hr = mfapi<HRESULT (WINAPI *)(IMFAttributes_ *, IMFMediaSession_ **)>("mf", "MFCreateMediaSession")(nullptr, &s);
+        if (hr >= 0) {
+            SessionEvents *ev = new SessionEvents(this, s, gen);
+            hr = s->BeginGetEvent(ev, nullptr);
+            ev->Release();
+        }
+        if (hr >= 0) hr = s->SetTopology(0, topo);
+        IMFClock_ *clk = nullptr; IMFPresentationClock_ *pc = nullptr;
+        if (hr >= 0 && s->GetClock(&clk) >= 0) { clk->QueryInterface(IID_IMFPresentationClock, (void **)&pc); clk->Release(); }
+        if (topo) topo->Release();
+        src->Release(); pd->Release();
+        if (hr < 0) { if (s) { s->Shutdown(); s->Release(); } if (pc) pc->Release(); return hr; }
+        tt::ScopedLock l(lock_);
+        session_ = s; clock_ = pc; ss_ = SS_STOPPED;
+        return S_OK;
+    }
+    void apply_streams()
+    {
+        IMFMediaSession_ *s; bool was_playing; unsigned gen;
+        {
+            tt::ScopedLock l(lock_);
+            if (!loaded_ || !source_) return;
+            was_playing = playing_;
+            if (playing_ && clock_) { LONGLONG t = 0; if (clock_->GetTime(&t) >= 0) pos_ = t; }
+            s = session_; session_ = nullptr; ss_ = SS_NONE; playing_ = false; gen = ++gen_;
+            if (clock_) { clock_->Release(); clock_ = nullptr; }
+            if (vol_) { vol_->Release(); vol_ = nullptr; }
+            if (ratectl_) { ratectl_->Release(); ratectl_ = nullptr; }
+        }
+        if (s) { s->Shutdown(); s->Release(); }
+        if (build_graph(gen) < 0) { fail(ERR_DECODE, MF_E_TOPO_UNSUPPORTED); return; }
+        if (was_playing) start_session(true);
+    }
+
+    void start_session(bool at_pos)
+    {
+        tt::ScopedLock l(lock_);
+        if (!session_) { play_pending_ = true; return; }
+        PROPVARIANT pv; memset(&pv, 0, sizeof pv);
+        if (ss_ != SS_PAUSED || at_pos) { pv.vt = VT_I8; pv.hVal = pos_; }
+        want_playing_ = true;
+        ss_ = SS_RUNNING;
+        session_->Start(&GUID_NULL_, &pv);
+    }
+    void do_play()
+    {
+        notify(EV_PLAY);
+        bool scrubbing;
+        {
+            tt::ScopedLock l(lock_);
+            if (paused_) return;   /* paused again before the worker got here */
+            if (!loaded_) { play_pending_ = true; return; }
+            scrubbing = scrub_;
+            if (scrubbing) { scrub_ = false; scrub_starts_ = 0; want_playing_ = true; }   /* the scrub's start becomes the playback */
+        }
+        if (scrubbing) { apply_volume(); return; }
+        bool restart;
+        { tt::ScopedLock l(lock_); restart = ss_ == SS_STOPPED || ss_ == SS_NONE; }
+        start_session(restart);
+    }
+    void do_pause()
+    {
+        notify(EV_PAUSE);
+        tt::ScopedLock l(lock_);
+        if (!paused_ || !session_ || ss_ != SS_RUNNING) return;
+        if (clock_) { LONGLONG t = 0; if (clock_->GetTime(&t) >= 0) pos_ = t; }
+        playing_ = false; want_playing_ = false;
+        ss_ = SS_PAUSED;
+        session_->Pause();
+    }
+    void do_seek(LONGLONG pos)
+    {
+        tt::ScopedLock l(lock_);
+        if (!session_) return;
+        PROPVARIANT pv; memset(&pv, 0, sizeof pv);
+        pv.vt = VT_I8; pv.hVal = pos;
+        if (playing_ || (!paused_ && ss_ == SS_RUNNING)) {
+            seeking_ = true;
+            ss_ = SS_RUNNING;
+            session_->Start(&GUID_NULL_, &pv);
+            return;
+        }
+        /* paused: run the session just long enough to present the frame at the new position (muted) */
+        scrub_ = true;
+        scrub_starts_++;
+        ss_ = SS_RUNNING;
+        l.unlock();
+        apply_volume();
+        tt::ScopedLock l2(lock_);
+        if (session_) session_->Start(&GUID_NULL_, &pv);
+    }
+
+    void session_event(IMFMediaEvent_ *ev)
+    {
+        MediaEventType type = 0; HRESULT status = S_OK;
+        ev->GetType(&type);
+        ev->GetStatus(&status);
+        if (status < 0 && type != MESessionClosed) {
+            bool loading;
+            { tt::ScopedLock l(lock_); loading = !loaded_; playing_ = false; }
+            fail(loading ? ERR_SRC_NOT_SUPPORTED : ERR_DECODE, status);
+            return;
+        }
+        switch (type) {
+        case MESessionTopologyStatus: {
+            UINT st = 0;
+            ev->GetUINT32(MF_EVENT_TOPOLOGY_STATUS, &st);
+            if (st != MF_TOPOSTATUS_READY) break;
+            IMFMediaSession_ *s;
+            { tt::ScopedLock l(lock_); s = session_; if (s) s->AddRef(); }
+            if (!s) break;
+            auto get_service = mfapi<HRESULT (WINAPI *)(tt::IUnknown *, const GUID &, const GUID &, void **)>("mf", "MFGetService");
+            IMFSimpleAudioVolume_ *v = nullptr; IMFRateControl_ *rc = nullptr;
+            get_service(s, MR_POLICY_VOLUME_SERVICE, IID_IMFSimpleAudioVolume, (void **)&v);
+            get_service(s, MF_RATE_CONTROL_SERVICE, IID_IMFRateControl, (void **)&rc);
+            s->Release();
+            {
+                tt::ScopedLock l(lock_);
+                if (vol_) vol_->Release();
+                if (ratectl_) ratectl_->Release();
+                vol_ = v; ratectl_ = rc;
+            }
+            apply_volume();
+            bool r1;
+            { tt::ScopedLock l(lock_); r1 = rate_ != 1.0; }
+            if (r1) apply_rate();
+            break;
+        }
+        case MESessionStarted: {
+            bool seeked, playing, scrub;
+            {
+                tt::ScopedLock l(lock_);
+                seeked = seeking_; seeking_ = false;
+                scrub = scrub_;
+                if (scrub && scrub_starts_ > 0 && --scrub_starts_ > 0) break;   /* a later scrub's start follows */
+                playing = want_playing_ && !scrub; want_playing_ = false;
+                if (!scrub && !paused_) playing_ = true;
+            }
+            if (scrub) { finish_scrub(); break; }
+            if (seeked) { notify(EV_SEEKED); notify(EV_TIMEUPDATE); }
+            if (playing) notify(EV_PLAYING);
+            break;
+        }
+        case MESessionEnded: {
+            bool loop, scrub;
+            { tt::ScopedLock l(lock_); loop = loop_; scrub = scrub_; }
+            if (scrub) { finish_scrub(); break; }
+            if (loop) {
+                notify(EV_SEEKING);
+                tt::ScopedLock l(lock_);
+                pos_ = 0; seeking_ = true;
+                PROPVARIANT pv; memset(&pv, 0, sizeof pv);
+                pv.vt = VT_I8; pv.hVal = 0;
+                if (session_) { ss_ = SS_RUNNING; session_->Start(&GUID_NULL_, &pv); }
+                break;
+            }
+            {
+                tt::ScopedLock l(lock_);
+                ended_ = true; paused_ = true; playing_ = false; ss_ = SS_STOPPED;
+                if (!isnan(duration_)) pos_ = (LONGLONG)(duration_ * 1e7);
+                played_end_ = pos_;
+            }
+            notify(EV_TIMEUPDATE);
+            notify(EV_PAUSE);
+            notify(EV_ENDED);
+            break;
+        }
+        default: break;
+        }
+    }
+    /* the scrub's session started: wait for the frame at the new position, then pause */
+    void finish_scrub()
+    {
+        bool video;
+        unsigned serial;
+        { tt::ScopedLock l(frame_lock_); serial = frame_serial_; }
+        { tt::ScopedLock l(lock_); video = has_video_ && mode_ == MODE_FRAME_SERVER; }
+        if (video) {
+                /* up to 500 ms, in short steps */
+            for (int i = 0; i < 100; i++) {
+                { tt::ScopedLock l(frame_lock_); if (frame_serial_ != serial) break; }
+                struct timespec d = { 0, 5 * 1000000L };
+                nanosleep(&d, nullptr);
+            }
+        }
+        bool step;
+        {
+            tt::ScopedLock l(lock_);
+            if (!scrub_) return;   /* Play took the scrub over */
+            scrub_ = false; scrub_starts_ = 0;
+            step = step_; step_ = false;
+            if (session_ && ss_ == SS_RUNNING) { ss_ = SS_PAUSED; session_->Pause(); }
+        }
+        apply_volume();
+        if (step) notify(EV_FRAMESTEPCOMPLETED);
+    }
+
+    /* ---- IUnknown ---- */
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (iid == IID_IUnknown || iid == IID_IMFMediaEngine || iid == IID_IMFMediaEngineEx) { AddRef(); *out = this; return S_OK; }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) { Shutdown(); unref(); }
+        return (ULONG)r;
+    }
+
+    /* ---- IMFMediaEngine ---- */
+    HRESULT WINAPI GetError(IMFMediaError_ **error) override
+    {
+        if (!error) return E_POINTER;
+        *error = nullptr;
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (err_code_ != ERR_NOERROR) *error = new MediaError(err_code_, err_ext_);
+        return S_OK;
+    }
+    HRESULT WINAPI SetErrorCode(DWORD code) override
+    {
+        if (code > ERR_ENCRYPTED) return E_INVALIDARG;
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        err_code_ = (USHORT)code;
+        return S_OK;
+    }
+    HRESULT WINAPI SetSourceElements(IMFMediaEngineSrcElements_ *elements) override
+    {
+        { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; }
+        if (!elements) return E_POINTER;
+        DWORD n = elements->GetLength();
+        for (DWORD i = 0; i < n; i++) {
+            BSTR url = nullptr, type = nullptr;
+            if (elements->GetURL(i, &url) < 0 || !url) continue;
+            DWORD can = 1;
+            if (elements->GetType(i, &type) >= 0 && type && *type) CanPlayType(type, &can);
+            if (type) tt_SysFreeString(type);
+            if (can) { HRESULT hr = SetSource(url); tt_SysFreeString(url); return hr; }
+            tt_SysFreeString(url);
+        }
+        tt::ScopedLock l(lock_);   /* nothing playable: the "no source" error */
+        net_ = NET_NO_SOURCE; err_code_ = ERR_SRC_NOT_SUPPORTED; err_ext_ = MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+        cmds_.push_back({ C_LOAD, ++gen_, 0, nullptr });   /* reports the error from the worker */
+        url_.clear(); have_url_ = false;
+        pthread_cond_broadcast(&cond_);
+        return S_OK;
+    }
+    HRESULT set_source(const WCHAR *url, IMFByteStream_ *bs)
+    {
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (bytes_) bytes_->Release();
+        bytes_ = bs;
+        if (bs) bs->AddRef();
+        have_url_ = url || bs;
+        url_ = url ? std::u16string((const char16_t *)url) : std::u16string();
+        net_ = have_url_ ? NET_LOADING : NET_EMPTY;
+        if (have_url_) cmds_.push_back({ C_LOAD, ++gen_, 0, nullptr });
+        else cmds_.push_back({ C_UNLOAD, ++gen_, 0, nullptr });   /* SetSource(NULL): the element empties */
+        pthread_cond_broadcast(&cond_);
+        return S_OK;
+    }
+    HRESULT WINAPI SetSource(BSTR url) override { return set_source(url, nullptr); }
+    HRESULT WINAPI GetCurrentSource(BSTR *url) override
+    {
+        if (!url) return E_POINTER;
+        *url = nullptr;
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (have_url_ && !url_.empty()) *url = bstr_dup((const WCHAR *)url_.c_str());
+        return S_OK;
+    }
+    USHORT WINAPI GetNetworkState() override { tt::ScopedLock l(lock_); return shutdown_ ? (USHORT)NET_EMPTY : net_; }
+    DWORD WINAPI GetPreload() override { tt::ScopedLock l(lock_); return preload_; }
+    HRESULT WINAPI SetPreload(DWORD p) override { tt::ScopedLock l(lock_); preload_ = p; return S_OK; }
+    HRESULT range(IMFMediaTimeRange_ **out, int which)
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        TimeRange *r = new TimeRange;
+        if (loaded_ && !isnan(duration_)) {
+            if (which == 0 || (which == 2 && seekable_)) r->AddRange(0, duration_);
+            else if (which == 1) { double end = fmax((double)played_end_ / 1e7, current_time_locked()); if (end > 0) r->AddRange(0, end); }
+        }
+        *out = r;
+        return S_OK;
+    }
+    HRESULT WINAPI GetBuffered(IMFMediaTimeRange_ **out) override { return range(out, 0); }   /* local and progressive sources: all of it */
+    HRESULT WINAPI Load() override
+    {
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (!have_url_) { net_ = NET_NO_SOURCE; return S_OK; }
+        cmds_.push_back({ C_LOAD, ++gen_, 0, nullptr });
+        net_ = NET_LOADING;
+        pthread_cond_broadcast(&cond_);
+        return S_OK;
+    }
+    /* "video/mp4", "audio/mpeg; codecs=..." -> what Titania's FFmpeg source and decoders handle */
+    static DWORD can_play(const char *mime)
+    {
+        static const char *const known[] = { "video/mp4", "audio/mp4", "video/x-m4v", "audio/x-m4a", "video/quicktime", "video/webm",
+            "audio/webm", "audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav", "audio/wave", "audio/aac", "audio/flac", "audio/ogg",
+            "video/ogg", "video/x-ms-wmv", "video/x-ms-asf", "audio/x-ms-wma", "video/x-matroska", "audio/x-matroska", "video/avi",
+            "video/x-msvideo", "video/mpeg", "video/mp2t", "video/3gpp", "audio/3gpp", nullptr };
+        std::string m(mime);
+        size_t semi = m.find(';');
+        std::string base = m.substr(0, semi);
+        while (!base.empty() && base.back() == ' ') base.pop_back();
+        for (auto &ch : base) ch = (char)tolower((unsigned char)ch);
+        bool container = false;
+        for (int i = 0; known[i]; i++) if (base == known[i]) container = true;
+        if (!container) return 0;
+        /* codecs="a, b": PROBABLY only when every listed codec is one the decoders handle, else not supported */
+        size_t c = semi == std::string::npos ? std::string::npos : m.find("codecs", semi);
+        if (c == std::string::npos) return 1;   /* MAYBE */
+        size_t eq = m.find('=', c);
+        if (eq == std::string::npos) return 1;
+        std::string list = m.substr(eq + 1);
+        size_t end = list.find(';');
+        if (end != std::string::npos) list.resize(end);
+        static const char *const codecs[] = { "avc1", "avc3", "hev1", "hvc1", "mp4v", "mp4a", "vp8", "vp08", "vp9", "vp09", "av01",
+            "opus", "vorbis", "flac", "mp3", "mp4a.40", "theora", "wmv", "wma", "aac", "pcm", "1", nullptr };
+        int n = 0;
+        size_t pos = 0;
+        while (pos <= list.size()) {
+            size_t comma = list.find(',', pos);
+            std::string one = list.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+            pos = comma == std::string::npos ? list.size() + 1 : comma + 1;
+            std::string id;
+            for (char ch : one) if (ch != '"' && ch != '\'' && ch != ' ' && ch != '\t') id += (char)tolower((unsigned char)ch);
+            if (id.empty()) continue;
+            std::string fourcc = id.substr(0, id.find('.'));
+            bool ok = false;
+            for (int i = 0; codecs[i]; i++) if (fourcc == codecs[i]) ok = true;
+            if (!ok) return 0;
+            n++;
+        }
+        return n ? 2 : 1;
+    }
+    HRESULT WINAPI CanPlayType(BSTR type, DWORD *answer) override
+    {
+        { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; }
+        if (!answer) return E_POINTER;
+        *answer = 0;
+        if (!type || !*type) return S_OK;
+        tt::U8 m(type);
+        *answer = can_play(m);
+        return S_OK;
+    }
+    USHORT WINAPI GetReadyState() override { tt::ScopedLock l(lock_); return shutdown_ ? (USHORT)READY_NOTHING : ready_; }
+    BOOL WINAPI IsSeeking() override { tt::ScopedLock l(lock_); return !shutdown_ && (seeking_ || scrub_); }
+    double WINAPI GetCurrentTime() override { tt::ScopedLock l(lock_); return shutdown_ ? 0.0 : current_time_locked(); }
+    HRESULT seek(double t, bool step)
+    {
+        double clamped;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            if (isnan(t)) return E_INVALIDARG;
+            clamped = t < 0 ? 0 : t;
+            if (!isnan(duration_) && clamped > duration_) clamped = duration_;
+            if (loaded_ && !seekable_) {   /* an unseekable source: nothing moves, the time is reported again */
+                l.unlock();
+                notify(EV_TIMEUPDATE);
+                return S_OK;
+            }
+            pos_ = (LONGLONG)(clamped * 1e7);
+            ended_ = false;
+        }
+        notify(EV_SEEKING);   /* from inside the call, as Windows */
+        bool paused;
+        {
+            tt::ScopedLock l(lock_);
+            paused = paused_;
+            if (!loaded_) { l.unlock(); notify(EV_SEEKED); notify(EV_TIMEUPDATE); return S_OK; }
+            cmds_.push_back({ step ? C_FRAMESTEP : C_SEEK, gen_, pos_, nullptr });
+            pthread_cond_broadcast(&cond_);
+        }
+        if (paused && !step) { notify(EV_SEEKED); notify(EV_TIMEUPDATE); }
+        return S_OK;
+    }
+    HRESULT WINAPI SetCurrentTime(double t) override { return seek(t, false); }
+    double WINAPI GetStartTime() override { return 0.0; }
+    double WINAPI GetDuration() override { tt::ScopedLock l(lock_); return shutdown_ ? NAN : duration_; }
+    BOOL WINAPI IsPaused() override { tt::ScopedLock l(lock_); return paused_; }
+    double WINAPI GetDefaultPlaybackRate() override { tt::ScopedLock l(lock_); return default_rate_; }
+    HRESULT WINAPI SetDefaultPlaybackRate(double r) override
+    {
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (r == default_rate_) return S_OK;
+        default_rate_ = r;
+        cmds_.push_back({ C_DEFRATE, gen_, 0, nullptr });
+        pthread_cond_broadcast(&cond_);
+        return S_OK;
+    }
+    double WINAPI GetPlaybackRate() override { tt::ScopedLock l(lock_); return rate_; }
+    HRESULT WINAPI SetPlaybackRate(double r) override
+    {
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (r == rate_) return S_OK;
+        rate_ = r;
+        cmds_.push_back({ C_RATE, gen_, 0, nullptr });
+        pthread_cond_broadcast(&cond_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetPlayed(IMFMediaTimeRange_ **out) override { return range(out, 1); }
+    HRESULT WINAPI GetSeekable(IMFMediaTimeRange_ **out) override { return range(out, 2); }
+    BOOL WINAPI IsEnded() override { tt::ScopedLock l(lock_); return !shutdown_ && ended_; }
+    BOOL WINAPI GetAutoPlay() override { tt::ScopedLock l(lock_); return autoplay_; }
+    HRESULT WINAPI SetAutoPlay(BOOL v) override
+    {
+        tt::ScopedLock l(lock_);
+        autoplay_ = v != 0;   /* takes effect when a source has loaded */
+        return S_OK;
+    }
+    BOOL WINAPI GetLoop() override { tt::ScopedLock l(lock_); return loop_; }
+    HRESULT WINAPI SetLoop(BOOL v) override { tt::ScopedLock l(lock_); loop_ = v != 0; return S_OK; }
+    HRESULT WINAPI Play() override
+    {
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (ended_) { ended_ = false; pos_ = 0; if (ss_ == SS_PAUSED) ss_ = SS_STOPPED; }
+        if (!paused_) return S_OK;
+        paused_ = false;
+        cmds_.push_back({ C_PLAY, gen_, 0, nullptr });
+        pthread_cond_broadcast(&cond_);
+        return S_OK;
+    }
+    HRESULT WINAPI Pause() override
+    {
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (paused_) return S_OK;
+        paused_ = true;
+        play_pending_ = false;
+        cmds_.push_back({ C_PAUSE, gen_, 0, nullptr });
+        pthread_cond_broadcast(&cond_);
+        return S_OK;
+    }
+    BOOL WINAPI GetMuted() override { tt::ScopedLock l(lock_); return muted_; }
+    HRESULT WINAPI SetMuted(BOOL v) override
+    {
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (muted_ == (v != 0)) return S_OK;
+        muted_ = v != 0;
+        cmds_.push_back({ C_VOLUME, gen_, 0, nullptr });
+        pthread_cond_broadcast(&cond_);
+        return S_OK;
+    }
+    double WINAPI GetVolume() override { tt::ScopedLock l(lock_); return volume_; }
+    HRESULT WINAPI SetVolume(double v) override
+    {
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (isnan(v)) return E_INVALIDARG;
+        if (v == volume_) return S_OK;
+        volume_ = v;
+        cmds_.push_back({ C_VOLUME, gen_, 0, nullptr });
+        pthread_cond_broadcast(&cond_);
+        return S_OK;
+    }
+    BOOL WINAPI HasVideo() override { tt::ScopedLock l(lock_); return !shutdown_ && has_video_; }
+    BOOL WINAPI HasAudio() override { tt::ScopedLock l(lock_); return !shutdown_ && has_audio_; }
+    HRESULT WINAPI GetNativeVideoSize(DWORD *cx, DWORD *cy) override
+    {
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (!cx && !cy) return E_INVALIDARG;
+        if (!has_video_ || !vw_) return E_FAIL;
+        if (cx) *cx = vw_;
+        if (cy) *cy = vh_;
+        return S_OK;
+    }
+    HRESULT WINAPI GetVideoAspectRatio(DWORD *cx, DWORD *cy) override
+    {
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (!cx && !cy) return E_INVALIDARG;
+        if (!has_video_ || !vw_) return E_FAIL;
+        ULONGLONG a = (ULONGLONG)vw_ * par_n_, b = (ULONGLONG)vh_ * par_d_, x = a, y = b;
+        while (y) { ULONGLONG t = x % y; x = y; y = t; }
+        if (cx) *cx = (DWORD)(a / x);
+        if (cy) *cy = (DWORD)(b / x);
+        return S_OK;
+    }
+    HRESULT WINAPI Shutdown() override
+    {
+        bool from_worker;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            shutdown_ = true;
+            gen_++;
+            cmds_.push_back({ C_SHUTDOWN, gen_, 0, nullptr });
+            pthread_cond_broadcast(&cond_);
+            from_worker = worker_tid_ && worker_tid_ == ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentThreadId"))();
+        }
+        if (from_worker) return S_OK;   /* from a callback: the worker shuts down after it */
+        /* no callback after Shutdown returns: wait for the worker (bounded, in case a callback blocks on the caller) */
+        tt::ScopedLock l(lock_);
+        struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += 10;
+        while (!worker_done_) if (pthread_cond_timedwait(&cond_, &lock_, &ts)) break;
+        return S_OK;
+    }
+
+    /* ---- frames ---- */
+    void on_sample(unsigned gen, LONGLONG t, const BYTE *buf, DWORD size)
+    {
+        {
+            tt::ScopedLock l(lock_);
+            if (gen != gen_ || shutdown_) return;
+        }
+        store_frame(buf, size, t);
+    }
+    HRESULT WINAPI OnVideoStreamTick(LONGLONG *pts) override
+    {
+        { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; }
+        if (!pts) return E_POINTER;
+        tt::ScopedLock l(frame_lock_);
+        *pts = frame_pts_;
+        if (!frame_serial_) { *pts = NO_PTS; return S_FALSE; }
+        if (frame_serial_ == ticked_serial_) return S_FALSE;   /* nothing new since the last tick */
+        ticked_serial_ = frame_serial_;
+        return S_OK;
+    }
+
+#ifdef TT_HAVE_FFMPEG
+    SwsContext *sws(SwsSlot &s, int sw, int sh, int sf, int dw, int dh, int df)
+    {
+        if (s.ctx && (s.sw != sw || s.sh != sh || s.sf != sf || s.dw != dw || s.dh != dh || s.df != df)) { av.sws_freeContext((SwsContext *)s.ctx); s.ctx = nullptr; }
+        if (!s.ctx) {
+            s.ctx = av.sws_getContext(sw, sh, (AVPixelFormat)sf, dw, dh, (AVPixelFormat)df, SWS_BILINEAR, nullptr, nullptr, nullptr);
+            s.sw = sw; s.sh = sh; s.sf = sf; s.dw = dw; s.dh = dh; s.df = df;
+        }
+        return (SwsContext *)s.ctx;
+    }
+#endif
+    /* the frame scaled into a W x H 32bpp image (`rgba`: R first): black outside `dst`, the frame
+     * letterboxed (pixel aspect respected) inside it on `border` */
+    HRESULT compose(UINT W, UINT H, bool rgba, const MFVideoNormalizedRect_ *src, const RECT *dst, const MFARGB_ *border)
+    {
+#ifdef TT_HAVE_FFMPEG
+        if (!tt_av_load()) return E_FAIL;
+        UINT pn, pd;
+        bool mirror;
+        { tt::ScopedLock l(lock_); pn = par_n_; pd = par_d_; mirror = mirror_; }   /* before frame_lock_ (lock order) */
+        FrameBuf *f;
+        {
+            tt::ScopedLock fl(frame_lock_);
+            f = frame_;
+            if (!f) return MF_E_UNEXPECTED;   /* no frame yet */
+            f->refs++;
+        }
+        HRESULT hr = compose_frame(f, pn, pd, mirror, W, H, rgba, src, dst, border);
+        tt::ScopedLock fl(frame_lock_);
+        put_frame_locked(f);
+        return hr;
+#else
+        (void)W; (void)H; (void)rgba; (void)src; (void)dst; (void)border;
+        return E_FAIL;
+#endif
+    }
+#ifdef TT_HAVE_FFMPEG
+    HRESULT compose_frame(const FrameBuf *f, UINT pn, UINT pd, bool mirror, UINT W, UINT H, bool rgba,
+                          const MFVideoNormalizedRect_ *src, const RECT *dst, const MFARGB_ *border)
+    {
+        UINT fw = f->w, fh = f->h;
+        /* source rectangle in frame pixels */
+        float sl = 0, st = 0, sr = 1, sb = 1;
+        if (src) { sl = src->left; st = src->top; sr = src->right; sb = src->bottom; }
+        if (!(sl >= 0 && st >= 0 && sr <= 1 && sb <= 1 && sl < sr && st < sb)) return E_INVALIDARG;
+        int sx = (int)(sl * fw + 0.5f), sy = (int)(st * fh + 0.5f), sw = (int)(sr * fw + 0.5f) - sx, sh = (int)(sb * fh + 0.5f) - sy;
+        if (sw <= 0 || sh <= 0) return E_INVALIDARG;
+        /* destination rectangle (64-bit: any LONG values) */
+        long long dl = 0, dt = 0, dr = W, db = H;
+        if (dst) { dl = dst->left; dt = dst->top; dr = dst->right; db = dst->bottom; }
+        if (dl >= dr || dt >= db) return E_INVALIDARG;
+        /* letterbox inside the destination rectangle */
+        double aspect = (double)sw * pn / ((double)sh * pd), dw = (double)(dr - dl), dh = (double)(db - dt);
+        double bx = (double)dl, by = (double)dt, bw = dw, bh = dh;
+        if (dw / dh > aspect + 1e-6) { bw = floor(dh * aspect + 0.5); bx = dl + floor((dw - bw) / 2); }
+        else if (dw / dh < aspect - 1e-6) { bh = floor(dw / aspect + 0.5); by = dt + floor((dh - bh) / 2); }
+        img_.resize((size_t)W * H * 4);
+        uint32_t black = 0xFF000000u;
+        uint32_t bc = border ? (uint32_t)border->rgbAlpha << 24 | (uint32_t)border->rgbRed << 16 | (uint32_t)border->rgbGreen << 8 | border->rgbBlue : black;
+        if (rgba) bc = (bc & 0xFF00FF00u) | (bc >> 16 & 0xFF) | (bc & 0xFF) << 16;
+        /* black, the destination rectangle (clipped to the image) in the border colour */
+        long long cx0 = dl < 0 ? 0 : dl, cy0 = dt < 0 ? 0 : dt, cx1 = dr > (long long)W ? W : dr, cy1 = db > (long long)H ? H : db;
+        uint32_t *px = (uint32_t *)img_.data();
+        for (UINT y = 0; y < H; y++) {
+            bool row = (long long)y >= cy0 && (long long)y < cy1;
+            for (UINT x = 0; x < W; x++) px[(size_t)y * W + x] = row && (long long)x >= cx0 && (long long)x < cx1 ? bc : black;
+        }
+        if (bw < 1 || bh < 1) return S_OK;
+        /* the visible part of the letterboxed picture: only that is scaled (a huge dst allocates nothing more) */
+        long long vx0 = (long long)fmax(bx, 0), vy0 = (long long)fmax(by, 0);
+        long long vx1 = (long long)fmin(bx + bw, (double)W), vy1 = (long long)fmin(by + bh, (double)H);
+        if (vx1 <= vx0 || vy1 <= vy0) return S_OK;
+        double fx0 = (vx0 - bx) / bw, fx1 = (vx1 - bx) / bw, fy0 = (vy0 - by) / bh, fy1 = (vy1 - by) / bh;
+        if (mirror) { double t = fx0; fx0 = 1 - fx1; fx1 = 1 - t; }
+        int cx = sx + (int)floor(fx0 * sw), cw = sx + (int)ceil(fx1 * sw - 1e-9) - cx;
+        int cy = sy + (int)floor(fy0 * sh), ch = sy + (int)ceil(fy1 * sh - 1e-9) - cy;
+        if (cw < 1) cw = 1;
+        if (ch < 1) ch = 1;
+        if (cx + cw > sx + sw) cx = sx + sw - cw;
+        if (cy + ch > sy + sh) cy = sy + sh - ch;
+        int ow = (int)(vx1 - vx0), oh = (int)(vy1 - vy0);
+        img2_.resize((size_t)ow * oh * 4);
+        SwsContext *c = sws(sws_scale_, cw, ch, AV_PIX_FMT_BGR0, ow, oh, rgba ? AV_PIX_FMT_RGBA : AV_PIX_FMT_BGRA);
+        if (!c) return E_FAIL;
+        const uint8_t *in[4] = { f->px.data() + ((size_t)cy * fw + cx) * 4, nullptr, nullptr, nullptr };
+        int inl[4] = { (int)fw * 4, 0, 0, 0 };
+        uint8_t *outp[4] = { img2_.data(), nullptr, nullptr, nullptr };
+        int outl[4] = { ow * 4, 0, 0, 0 };
+        av.sws_scale(c, in, inl, 0, ch, outp, outl);
+        const uint32_t *s2 = (const uint32_t *)img2_.data();
+        for (int y = 0; y < oh; y++)
+            for (int x = 0; x < ow; x++)
+                px[(size_t)(vy0 + y) * W + (size_t)(vx0 + x)] = s2[(size_t)y * ow + (mirror ? ow - 1 - x : x)] | 0xFF000000u;
+        return S_OK;
+    }
+#endif
+    HRESULT to_texture(void *tex, const MFVideoNormalizedRect_ *src, const RECT *dst, const MFARGB_ *border)
+    {
+        D3D11_TEXTURE2D_DESC_ d;
+        tt_d3d::tex_desc(tex, &d);
+        bool rgba;
+        switch (d.Format) {
+        case DXGI_B8G8R8A8_UNORM_: case DXGI_B8G8R8X8_UNORM_: case DXGI_B8G8R8A8_TYPELESS_: case DXGI_B8G8R8A8_SRGB_:
+        case DXGI_B8G8R8X8_TYPELESS_: case DXGI_B8G8R8X8_SRGB_: case DXGI_NV12_: rgba = false; break;
+        case DXGI_R8G8B8A8_TYPELESS_: case DXGI_R8G8B8A8_UNORM_: case DXGI_R8G8B8A8_SRGB_: rgba = true; break;
+        default: return E_INVALIDARG;   /* other formats need a shader conversion: not yet */
+        }
+        if (d.SampleCount > 1 || d.Usage == D3D11_USAGE_IMMUTABLE_) return E_INVALIDARG;
+        if (d.Format == DXGI_NV12_ && ((d.Width | d.Height) & 1)) return E_INVALIDARG;
+        tt::ScopedLock x(xfer_lock_);
+        HRESULT hr = compose(d.Width, d.Height, rgba, src, dst, border);
+        if (hr < 0) return hr;
+        if (d.Format != DXGI_NV12_) return tt_mf_d3d11_write(tex, 0, img_.data(), d.Width * 4);
+#ifdef TT_HAVE_FFMPEG
+        img2_.resize((size_t)d.Width * d.Height * 3 / 2);
+        SwsContext *c = sws(sws_nv12_, (int)d.Width, (int)d.Height, AV_PIX_FMT_BGRA, (int)d.Width, (int)d.Height, AV_PIX_FMT_NV12);
+        if (!c) return E_FAIL;
+        const uint8_t *in[4] = { img_.data(), nullptr, nullptr, nullptr };
+        int inl[4] = { (int)d.Width * 4, 0, 0, 0 };
+        uint8_t *outp[4] = { img2_.data(), img2_.data() + (size_t)d.Width * d.Height, nullptr, nullptr };
+        int outl[4] = { (int)d.Width, (int)d.Width, 0, 0 };
+        av.sws_scale(c, in, inl, 0, (int)d.Height, outp, outl);
+        return tt_mf_d3d11_write(tex, 0, img2_.data(), d.Width);
+#else
+        return E_FAIL;
+#endif
+    }
+    HRESULT to_wic(IWICBitmap_ *bmp, const MFVideoNormalizedRect_ *src, const RECT *dst, const MFARGB_ *border)
+    {
+        UINT w = 0, h = 0; GUID fmt = {};
+        HRESULT hr = bmp->GetSize(&w, &h);
+        if (hr >= 0) hr = bmp->GetPixelFormat(&fmt);
+        if (hr < 0) return hr;
+        bool rgba;
+        if (fmt == GUID_WICPixelFormat32bppBGR || fmt == GUID_WICPixelFormat32bppBGRA || fmt == GUID_WICPixelFormat32bppPBGRA) rgba = false;
+        else if (fmt == GUID_WICPixelFormat32bppRGBA) rgba = true;
+        else return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+        tt::ScopedLock x(xfer_lock_);
+        hr = compose(w, h, rgba, src, dst, border);
+        if (hr < 0) return hr;
+        WICRect rc = { 0, 0, (INT)w, (INT)h };
+        IWICBitmapLock_ *lk = nullptr;
+        hr = bmp->Lock(&rc, WICBitmapLockWrite, &lk);
+        if (hr < 0) return hr;
+        UINT stride = 0, size = 0; BYTE *p = nullptr;
+        hr = lk->GetStride(&stride);
+        if (hr >= 0) hr = lk->GetDataPointer(&size, &p);
+        if (hr >= 0 && (stride < w * 4 || (size_t)size < (size_t)stride * (h - 1) + w * 4)) hr = E_FAIL;
+        if (hr >= 0) for (UINT y = 0; y < h; y++) memcpy(p + (size_t)y * stride, img_.data() + (size_t)y * w * 4, (size_t)w * 4);
+        lk->Release();
+        return hr;
+    }
+    HRESULT WINAPI TransferVideoFrame(tt::IUnknown *surface, const MFVideoNormalizedRect_ *src, const RECT *dst, const MFARGB_ *border) override
+    {
+        bool dxgi;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            if (mode_ != MODE_FRAME_SERVER) return MF_E_INVALIDREQUEST;
+            dxgi = dxgi_ != nullptr;
+        }
+        if (!surface) return E_POINTER;
+        void *tex = nullptr;
+        if (surface->QueryInterface(IID_ID3D11Texture2D, &tex) >= 0) {
+            HRESULT hr = to_texture(tex, src, dst, border);
+            tt_d3d::unk(tex)->Release();
+            return hr;
+        }
+        IWICBitmap_ *bmp = nullptr;
+        if (dxgi || surface->QueryInterface(IID_IWICBitmap, (void **)&bmp) < 0) return E_NOINTERFACE;   /* no WIC with a DXGI manager, as Windows */
+        HRESULT hr = to_wic(bmp, src, dst, border);
+        bmp->Release();
+        return hr;
+    }
+
+    /* ---- IMFMediaEngineEx ---- */
+    HRESULT WINAPI SetSourceFromByteStream(IMFByteStream_ *bs, BSTR url) override
+    {
+        { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; }
+        if (!bs) return E_POINTER;
+        return set_source(url, bs);
+    }
+    HRESULT WINAPI GetStatistics(DWORD id, PROPVARIANT *v) override
+    {
+        if (!v) return E_POINTER;
+        memset(v, 0, sizeof *v);
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        switch (id) {
+        case 0: v->vt = VT_UI4; v->ulVal = __atomic_load_n(&frames_, __ATOMIC_RELAXED); return S_OK;   /* FRAMES_RENDERED */
+        case 1: case 6: v->vt = VT_UI4; v->ulVal = 0; return S_OK;                                     /* FRAMES_DROPPED, CORRUPTED */
+        case 2: v->vt = VT_UI8; v->uhVal = 0; return S_OK;                                             /* BYTES_DOWNLOADED */
+        case 3: v->vt = VT_I4; v->lVal = loaded_ ? 100 : 0; return S_OK;                               /* BUFFER_PROGRESS */
+        case 4: v->vt = VT_R4; v->fltVal = frame_dur_ ? (float)(1e7 / frame_dur_) : 0.f; return S_OK;  /* FRAMES_PER_SECOND */
+        case 5: case 7: v->vt = VT_R8; v->dblVal = 0; return S_OK;                                     /* PLAYBACK_JITTER, TOTAL_FRAME_DELAY */
+        }
+        return E_INVALIDARG;
+    }
+    HRESULT WINAPI UpdateVideoStream(const MFVideoNormalizedRect_ *src, const RECT *dst, const MFARGB_ *) override
+    {
+        IMFMediaSession_ *s;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            if (mode_ != MODE_RENDERING || !session_) return S_OK;
+            s = session_; s->AddRef();
+        }
+        IMFVideoDisplayControl_ *dc = nullptr;
+        HRESULT hr = mfapi<HRESULT (WINAPI *)(tt::IUnknown *, const GUID &, const GUID &, void **)>("mf", "MFGetService")(s, MR_VIDEO_RENDER_SERVICE, IID_IMFVideoDisplayControl, (void **)&dc);
+        s->Release();
+        if (hr < 0) return S_OK;   /* the renderer is not up yet */
+        hr = dc->SetVideoPosition(src, dst);
+        dc->Release();
+        return hr;
+    }
+    double WINAPI GetBalance() override { tt::ScopedLock l(lock_); return balance_; }
+    HRESULT WINAPI SetBalance(double b) override
+    {
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (isnan(b)) return E_INVALIDARG;
+        if (b == balance_) return S_OK;
+        balance_ = b;
+        cmds_.push_back({ C_BALANCE, gen_, 0, nullptr });
+        pthread_cond_broadcast(&cond_);
+        return S_OK;
+    }
+    BOOL WINAPI IsPlaybackRateSupported(double r) override { return r >= 0.0 && r <= 8.0; }   /* no reverse playback */
+    HRESULT WINAPI FrameStep(BOOL forward) override
+    {
+        double t;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            if (!loaded_ || !has_video_) return MF_E_INVALIDREQUEST;
+            if (!paused_) return MF_E_INVALIDREQUEST;
+            t = (double)(pos_ + (forward ? frame_dur_ : -frame_dur_)) / 1e7;
+        }
+        return seek(t, true);
+    }
+    bool not_loaded() { return !loaded_ || !pd_; }
+    HRESULT WINAPI GetResourceCharacteristics(DWORD *flags) override
+    {
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (not_loaded()) return E_FAIL;
+        if (!flags) return E_POINTER;
+        *flags = characteristics_;
+        return S_OK;
+    }
+    HRESULT WINAPI GetPresentationAttribute(const GUID &key, PROPVARIANT *v) override
+    {
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (not_loaded()) return E_FAIL;
+        if (!v) return E_POINTER;
+        return pd_->GetItem(key, v);
+    }
+    HRESULT WINAPI GetNumberOfStreams(DWORD *n) override
+    {
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (not_loaded()) return E_FAIL;
+        if (!n) return E_POINTER;
+        return pd_->GetStreamDescriptorCount(n);
+    }
+    HRESULT stream(DWORD i, IMFStreamDescriptor_ **sd, BOOL *sel)
+    {
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (not_loaded()) return E_FAIL;
+        DWORD n = 0;
+        pd_->GetStreamDescriptorCount(&n);
+        if (i >= n) return E_INVALIDARG;
+        BOOL s = FALSE;
+        HRESULT hr = pd_->GetStreamDescriptorByIndex(i, &s, sd);
+        if (sel) *sel = s;
+        return hr;
+    }
+    HRESULT WINAPI GetStreamAttribute(DWORD i, const GUID &key, PROPVARIANT *v) override
+    {
+        tt::ScopedLock l(lock_);
+        IMFStreamDescriptor_ *sd = nullptr;
+        HRESULT hr = stream(i, &sd, nullptr);
+        if (hr < 0) return hr;
+        hr = v ? sd->GetItem(key, v) : E_POINTER;
+        sd->Release();
+        return hr;
+    }
+    HRESULT WINAPI GetStreamSelection(DWORD i, BOOL *enabled) override
+    {
+        tt::ScopedLock l(lock_);
+        IMFStreamDescriptor_ *sd = nullptr;
+        BOOL sel = FALSE;
+        HRESULT hr = stream(i, &sd, &sel);
+        if (hr < 0) return hr;
+        sd->Release();
+        if (!enabled) return E_POINTER;
+        *enabled = sel;
+        return S_OK;
+    }
+    HRESULT WINAPI SetStreamSelection(DWORD i, BOOL enabled) override
+    {
+        tt::ScopedLock l(lock_);
+        IMFStreamDescriptor_ *sd = nullptr;
+        HRESULT hr = stream(i, &sd, nullptr);
+        if (hr < 0) return hr;
+        sd->Release();
+        return enabled ? pd_->SelectStream(i) : pd_->DeselectStream(i);
+    }
+    HRESULT WINAPI ApplyStreamSelections() override
+    {
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (not_loaded()) return E_FAIL;
+        cmds_.push_back({ C_APPLY_STREAMS, gen_, 0, nullptr });
+        pthread_cond_broadcast(&cond_);
+        return S_OK;
+    }
+    HRESULT WINAPI IsProtected(BOOL *prot) override
+    {
+        if (!prot) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        *prot = FALSE;
+        return S_OK;
+    }
+    HRESULT WINAPI InsertVideoEffect(tt::IUnknown *, BOOL) override { TT_FIXME("IMFMediaEngineEx::InsertVideoEffect\n"); return E_NOTIMPL; }
+    HRESULT WINAPI InsertAudioEffect(tt::IUnknown *, BOOL) override { TT_FIXME("IMFMediaEngineEx::InsertAudioEffect\n"); return E_NOTIMPL; }
+    HRESULT WINAPI RemoveAllEffects() override { tt::ScopedLock l(lock_); return shutdown_ ? MF_E_SHUTDOWN : S_OK; }
+    HRESULT WINAPI SetTimelineMarkerTimer(double t) override
+    {
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        marker_ = t;
+        return S_OK;
+    }
+    HRESULT WINAPI GetTimelineMarkerTimer(double *t) override
+    {
+        if (!t) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        *t = marker_;
+        return S_OK;
+    }
+    HRESULT WINAPI CancelTimelineMarkerTimer() override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; marker_ = NAN; return S_OK; }
+    BOOL WINAPI IsStereo3D() override { return FALSE; }
+    HRESULT WINAPI GetStereo3DFramePackingMode(DWORD *m) override { if (!m) return E_POINTER; tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; *m = packing_; return S_OK; }
+    HRESULT WINAPI SetStereo3DFramePackingMode(DWORD m) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; packing_ = m; return S_OK; }
+    HRESULT WINAPI GetStereo3DRenderMode(DWORD *m) override { if (!m) return E_POINTER; tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; *m = render3d_; return S_OK; }
+    HRESULT WINAPI SetStereo3DRenderMode(DWORD m) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; render3d_ = m; return S_OK; }
+    HRESULT WINAPI EnableWindowlessSwapchainMode(BOOL) override { TT_FIXME("IMFMediaEngineEx::EnableWindowlessSwapchainMode\n"); return E_NOTIMPL; }
+    HRESULT WINAPI GetVideoSwapchainHandle(HANDLE *h) override { if (h) *h = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI EnableHorizontalMirrorMode(BOOL e) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; mirror_ = e != 0; return S_OK; }
+    HRESULT WINAPI GetAudioStreamCategory(UINT *c) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; if (!c) return E_POINTER; *c = category_; return S_OK; }
+    HRESULT WINAPI SetAudioStreamCategory(UINT c) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; category_ = c; return S_OK; }
+    HRESULT WINAPI GetAudioEndpointRole(UINT *r) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; if (!r) return E_POINTER; *r = role_; return S_OK; }
+    HRESULT WINAPI SetAudioEndpointRole(UINT r) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; role_ = r; return S_OK; }
+    HRESULT WINAPI GetRealTimeMode(BOOL *e) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; if (!e) return E_POINTER; *e = real_time_; return S_OK; }
+    HRESULT WINAPI SetRealTimeMode(BOOL e) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; real_time_ = e != 0; return S_OK; }
+    HRESULT WINAPI SetCurrentTimeEx(double t, DWORD mode) override { if (mode > 1) return E_INVALIDARG; return seek(t, false); }
+    HRESULT WINAPI EnableTimeUpdateTimer(BOOL e) override { tt::ScopedLock l(lock_); if (shutdown_) return MF_E_SHUTDOWN; timeupdate_timer_ = e != 0; return S_OK; }
+};
+
+SessionEvents::SessionEvents(Engine *eng, IMFMediaSession_ *s, unsigned g) : e(eng), session(s), gen(g) { e->ref(); s->AddRef(); }
+SessionEvents::~SessionEvents() { session->Release(); e->unref(); }
+HRESULT WINAPI SessionEvents::Invoke(IMFAsyncResult_ *r)
+{
+    IMFMediaEvent_ *ev = nullptr;
+    if (session->EndGetEvent(r, &ev) < 0 || !ev) return S_OK;   /* the session was shut down */
+    MediaEventType type = 0;
+    ev->GetType(&type);
+    e->queue(C_EVENT, 0, ev, gen);   /* handed on to the worker: callbacks come from one thread, in order */
+    if (type != MESessionClosed) session->BeginGetEvent(this, nullptr);
+    return S_OK;
+}
+FrameSink::FrameSink(Engine *eng, unsigned g) : e(eng), gen(g) { e->ref(); }
+FrameSink::~FrameSink() { e->unref(); }
+HRESULT WINAPI FrameSink::OnProcessSample(const GUID &, DWORD, LONGLONG t, LONGLONG, const BYTE *buf, DWORD size)
+{
+    e->on_sample(gen, t, buf, size);
+    return S_OK;
+}
+
+/* ================================================================== the class factory */
+
+class ClassFactory final : public tt::Com<ClassFactory, IMFMediaEngineClassFactoryEx_> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IMFMediaEngineClassFactory, &IID_IMFMediaEngineClassFactoryEx });
+    }
+    HRESULT WINAPI CreateInstance(DWORD flags, IMFAttributes_ *attrs, IMFMediaEngine_ **out) override
+    {
+        if (!attrs || !out) return E_POINTER;
+        *out = nullptr;
+        IMFMediaEngineNotify_ *cb = nullptr;
+        HRESULT hr = attrs->GetUnknown(MF_MEDIA_ENGINE_CALLBACK, IID_IMFMediaEngineNotify, (void **)&cb);
+        if (hr < 0) return hr;   /* MF_E_ATTRIBUTENOTFOUND */
+        Engine *e = new Engine;
+        e->notify_ = cb;
+        e->flags_ = flags;
+        e->real_time_ = flags & CREATE_REAL_TIME;
+        e->muted_ = flags & CREATE_FORCEMUTE;
+        ULONGLONG hwnd = 0;
+        UINT fmt = 0;
+        attrs->GetUnknown(MF_MEDIA_ENGINE_DXGI_MANAGER, IID_IMFDXGIDeviceManager, (void **)&e->dxgi_);
+        attrs->GetUINT32(MF_MEDIA_ENGINE_AUDIO_CATEGORY, &e->category_);
+        attrs->GetUINT32(MF_MEDIA_ENGINE_AUDIO_ENDPOINT_ROLE, &e->role_);
+        if (attrs->GetUINT64(MF_MEDIA_ENGINE_PLAYBACK_HWND, &hwnd) >= 0 && hwnd) { e->mode_ = MODE_RENDERING; e->hwnd_ = (HWND)(uintptr_t)hwnd; }
+        else if (attrs->GetUINT32(MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, &fmt) >= 0) { e->mode_ = MODE_FRAME_SERVER; e->out_format_ = fmt; }
+        if (flags & CREATE_AUDIOONLY) e->mode_ = MODE_AUDIO;
+        e->ref();   /* the worker's */
+        if (!tt_mf_thread(Engine::worker_main, e)) {
+            e->unref();
+            e->shutdown_ = true;
+            e->Release();
+            return E_OUTOFMEMORY;
+        }
+        *out = e;
+        return S_OK;
+    }
+    HRESULT WINAPI CreateTimeRange(IMFMediaTimeRange_ **out) override { if (!out) return E_POINTER; *out = new TimeRange; return S_OK; }
+    HRESULT WINAPI CreateError(IMFMediaError_ **out) override { if (!out) return E_POINTER; *out = new MediaError; return S_OK; }
+    HRESULT WINAPI CreateMediaSourceExtension(DWORD, IMFAttributes_ *, tt::IUnknown **out) override
+    {
+        if (out) *out = nullptr;
+        TT_FIXME("IMFMediaEngineClassFactoryEx::CreateMediaSourceExtension\n");
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI CreateMediaKeys(BSTR, BSTR, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }   /* no DRM */
+    HRESULT WINAPI IsTypeSupported(BSTR type, BSTR system, BOOL *supported) override
+    {
+        if (!supported) return E_POINTER;
+        *supported = FALSE;
+        if (system && *system) return S_OK;   /* no key systems */
+        if (!type) return E_INVALIDARG;
+        tt::U8 m(type);
+        *supported = Engine::can_play(m) != 0;
+        return S_OK;
+    }
+};
+
+HRESULT create_factory(const GUID &iid, void **out)
+{
+    ClassFactory *f = new ClassFactory;
+    HRESULT hr = f->QueryInterface(iid, out);
+    f->Release();
+    return hr;
+}
+}   /* namespace */
+
+TT_COM_CLASS(MFMediaEngineClassFactory, CLSID_MFMediaEngineClassFactory, create_factory)
+
+/* mfmediaengine.dll is loaded for its class factory: DllGetClassObject reaches the registry above */
+static WINAPI HRESULT tt_mfme_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
+{
+    typedef HRESULT (WINAPI *cgco_fn)(const GUID *, DWORD, void *, const GUID *, void **);
+    cgco_fn gco = (cgco_fn)tt_builtin_lookup("ole32", "CoGetClassObject");
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!clsid || !(*clsid == CLSID_MFMediaEngineClassFactory)) return (HRESULT)0x80040111;   /* CLASS_E_CLASSNOTAVAILABLE */
+    return gco ? gco(clsid, 1 /* CLSCTX_INPROC_SERVER */, nullptr, iid, out) : E_NOTIMPL;
+}
+static WINAPI HRESULT tt_mfme_DllCanUnloadNow(void) { return S_FALSE; }
+TT_EXPORTS("mfmediaengine", mfmediaengine, { "DllGetClassObject", (void *)tt_mfme_DllGetClassObject },
+    { "DllCanUnloadNow", (void *)tt_mfme_DllCanUnloadNow })
