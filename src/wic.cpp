@@ -107,6 +107,7 @@ public:
         case INNER: return inner->Read(buf, n, got);
         case REGION: {
             uint64_t k = rpos < max ? std::min<uint64_t>(n, max - rpos) : 0;
+            if (!k) { if (got) *got = 0; return S_OK; }   /* at the region's end: the inner stream is not read there */
             uint64_t np; HRESULT hr = inner->Seek((int64_t)(off + rpos), 0, &np);
             if (FAILED(hr)) return hr;
             ULONG g = 0; hr = inner->Read(buf, (ULONG)k, &g);
@@ -293,6 +294,16 @@ static IWICStream_ *stream_from_vector(std::vector<BYTE> &&v)
     return s;
 }
 
+/* Does the data end before its format's end? PNG without IEND, JPEG without EOI, GIF without its trailer, BMP
+ * shorter than bfSize. Other formats: no (the size is taken as it is). */
+static bool stream_data_incomplete(const BYTE *p, size_t n)
+{
+    if (n >= 8 && !memcmp(p, "\x89PNG", 4)) return n < 12 || memcmp(p + n - 8, "IEND", 4);
+    if (n >= 2 && p[0] == 0xFF && p[1] == 0xD8) return n < 4 || p[n - 2] != 0xFF || p[n - 1] != 0xD9;
+    if (n >= 6 && !memcmp(p, "GIF8", 4)) return p[n - 1] != 0x3B;
+    if (n >= 6 && p[0] == 'B' && p[1] == 'M') return (size_t)(p[2] | p[3] << 8 | p[4] << 16 | (uint32_t)p[5] << 24) > n;
+    return false;
+}
 HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out)
 {
     if (!s) return E_INVALIDARG;
@@ -311,11 +322,29 @@ HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out)
     STATSTG_ st; memset(&st, 0, sizeof st);
     /* the size the stream claims is only a hint: reserved up to 64 MiB (review R2: a claimed 3 GiB terminated a
      * 32-bit process in reserve); the data read decides */
-    if (s->Stat(&st, 1 /* STATFLAG_NONAME */) == S_OK && st.cbSize) b->own.reserve((size_t)std::min<uint64_t>(st.cbSize, 64u << 20));
+    /* With a known size, no Read at the end: the parts stop at the size, as Windows' decoders never read at or past
+     * the end of the stream (bug: Reads until one returned nothing, which is a Read at the end; Guild Wars 2's own
+     * IStream over an array asserts on it: "Index: 332324, Count: 332324" decoding its splash image). Without one
+     * (Stat fails or says 0), until a Read returns nothing. Windows' decoders ignore Stat and read what the format
+     * needs: data that ends short of its format's end at the claimed size (a growing or lazily sized stream) goes
+     * on to the end of the stream as without a size (stream_data_incomplete). */
+    uint64_t size = 0;
+    if (s->Stat(&st, 1 /* STATFLAG_NONAME */) == S_OK && st.cbSize) {
+        size = st.cbSize;
+        b->own.reserve((size_t)std::min<uint64_t>(size, 64u << 20));
+    }
     BYTE tmp[65536];
+    bool lazy = false;
     for (;;) {
-        ULONG got = 0;
-        HRESULT hr = s->Read(tmp, sizeof tmp, &got);
+        ULONG got = 0, ask = sizeof tmp;
+        if (size) {
+            uint64_t left = size > b->own.size() ? size - b->own.size() : 0;
+            if (!left && !stream_data_incomplete(b->own.data(), b->own.size())) break;
+            if (!left) { size = 0; lazy = true; continue; }
+            if (left < ask) ask = (ULONG)left;
+        }
+        HRESULT hr = s->Read(tmp, ask, &got);
+        if (FAILED(hr) && lazy) break;   /* past the claimed size: an error is the end */
         if (FAILED(hr)) return hr;
         if (!got) break;
         b->own.insert(b->own.end(), tmp, tmp + got);
