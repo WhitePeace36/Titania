@@ -107,12 +107,10 @@ What changed for them:
    and its own swapchains), gets mouse and keyboard input there and has screen coordinates (topic
    104b). Missing: a third process presenting into such a child (Chromium's GPU process into the
    browser's child window), swapchains on the child's descendants, custom cursor images over it,
-   IME. WebView2 probe (runtime 158, `TITANIA_UAC=1`, `tests/webview2.c`): with
-   `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--no-sandbox --disable-direct-composition"` the page
-   loads and its script answers (WEBVIEW2 OK); without the second flag the GPU process stops at
-   `DCompositionCreateDevice` (E_NOTIMPL) and the browser gives up. The GPU process's
+   IME. WebView2 (re-probed 2026-12-03, see item 5): with `--no-sandbox` the page loads and its
+   script answers, with or without `--disable-direct-composition`; the GPU process's
    "Intermediate D3D Window" is a child of the browser's embedded window (a second level of
-   embedding), which is not composed yet. GDI and OpenGL on another process's window, and swapchains on a
+   embedding), which is not composed yet, so what it draws is not checked. GDI and OpenGL on another process's window, and swapchains on a
    child HWND of another process (presentation goes to top-level windows only, like local Vulkan
    presentation). Remote swapchains are 64-bit only (the 32-bit Vulkan thunks would need the
    swapchain structures converted) and need dmabuf export + sync-fd import on the GPU.
@@ -147,16 +145,24 @@ What changed for them:
      gives UAC's filtered token, so WebView2 starts its browser directly); an elevated host
      takes Chromium's de-elevation path through Explorer (`CLSID_ShellWindows`, out-of-process
      COM, `IShellDispatch2::ShellExecute`), which the builtin `explorer.exe` serves
-     (`tests/comlocal.c` runs that sequence). The controller itself was not re-probed.
-   - **Windowed hosting needs cross-process windows (item 2).** The host process
-     (EmbeddedBrowserWebView.dll) parents the browser process's `Chrome_WidgetWin_1` into the
-     program's window with `SetWindowPos` and `SetParent` on a window of another process. In round 79
-     both failed with `ERROR_INVALID_WINDOW_HANDLE` and the controller with `0x80070578` after
-     130 ms; cross-process `SetParent`/`SetWindowPos` landed on 2 Dec (topic 104, 104b) and the
-     controller has not been re-probed since. Still missing: the nested embedding (the GPU
-     process's window inside the embedded browser window) and DirectComposition, both topic 107,
-     not landed. Visual hosting (`CreateCoreWebView2CompositionController`) needs DirectComposition (item 3).
-     Navigation, script and the result path are not reached before that.
+     (`tests/comlocal.c` runs that sequence). Re-probed 2026-12-03: an elevated host's controller
+     is created but its browser's process exits (next item); `TITANIA_UAC=1` avoids that path.
+   - **Windowed hosting works with `--no-sandbox` (re-probed 2026-12-03 on e20ca8a1).** Runtime
+     158.0.4370.45 installed offline from the cached standalone installer (`titania --install-redist
+     webview2`, 86 s, in bwrap without network), headless Weston (GL), DXVK, `TITANIA_UAC=1`,
+     `tests/webview2.c` (controller on a window, navigation to a data: URL, `ExecuteScript`):
+     | `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` | result |
+     |---|---|
+     | `--no-sandbox --disable-direct-composition` | WEBVIEW2 OK: controller 1.1 s, script result 1.4 s |
+     | `--no-sandbox` | WEBVIEW2 OK: controller 0.4 s, script result 1.0 s (the GPU process logs `DCompositionCreateDevice3` E_NOTIMPL and goes on without it) |
+     | none | fails: `GPU process launch failed: error_code=49` (Chromium's sandbox), the controller is created, then its render process exits (`ProcessFailed` kind 1) after 0.3 s |
+     | `--no-sandbox` without `TITANIA_UAC=1` (elevated host) | fails: the render process exits (kind 1) after 1.6 s |
+     So cross-process `SetParent`/`SetWindowPos` (topic 104, 104b; `ERROR_INVALID_WINDOW_HANDLE` and
+     controller `0x80070578` in round 79) are no longer the blocker. Still open: Chromium's sandbox
+     (programs do not pass `--no-sandbox`), the elevated-host path, the nested embedding (the GPU
+     process's window inside the embedded browser window: the page's pixels are not verified) and
+     DirectComposition (topic 107, not landed); visual hosting
+     (`CreateCoreWebView2CompositionController`) needs DirectComposition (item 3).
    - EdgeUpdate's service and scheduled tasks are registered but do not run (`Install task failed
      0x80040154`: no Task Scheduler COM; `Start service failed 0x80070435`): no automatic updates.
    - Smaller: `MoveFileEx(MOVEFILE_DELAY_UNTIL_REBOOT)` on a directory is `ERROR_ACCESS_DENIED`

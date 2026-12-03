@@ -1,6 +1,7 @@
 # Status and roadmap
 
-**Working and tested** (`make check`: 143 test programs, about 280 checks in `tests/run_tests.sh`;
+**Working and tested** (`make check`: 148 test programs, about 300 checks in `tests/run_tests.sh`
+(counted 2026-12-03);
 a Wayland session adds the window, GDI, OpenGL, Vulkan and Direct3D tests, with screenshot pixel
 checks on Weston; `make check32` runs the suite as 32-bit programs):
 - PE loading and CRT.
@@ -116,7 +117,8 @@ checks on Weston; `make check32` runs the suite as 32-bit programs):
 3. 32-bit: ray tracing and descriptor-heap extensions (union selectors in the Vulkan conversion).
 4. GL in child windows at their offset, `WGL_ARB_pbuffer`.
 5. Cross-process windows, the rest: nested embedding (a third process presenting into another
-   process's child window) and DirectComposition, which WebView2 needs; see
+   process's child window) and DirectComposition. WebView2 loads pages and runs script without them,
+   but only with `--no-sandbox` and a non-elevated host (re-probed 2026-12-03); see
    [COMPAT.md](../COMPAT.md).
 6. Host-frame DWARF unwinding ([process.md](process.md)), ntsync backend ([sync.md](sync.md)), libdecor fallback for
    decorations on GNOME.
