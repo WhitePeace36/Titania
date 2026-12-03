@@ -211,8 +211,8 @@ int tt_handle_enum(HANDLE *out, int max, bool inheritable_only)
 {
     int n = 0;
     pthread_mutex_lock(&handle_lock);
-    for (int i = 1; i < MAX_HANDLES && n < max; i++)
-        if (handles[i] && (!inheritable_only || (handle_flags[i] & 1))) out[n++] = (HANDLE)(uintptr_t)(i * 4);
+    for (int i = 1; i < MAX_HANDLES && (!out || n < max); i++)   /* out NULL: count them */
+        if (handles[i] && (!inheritable_only || (handle_flags[i] & 1))) { if (out) out[n] = (HANDLE)(uintptr_t)(i * 4); n++; }
     pthread_mutex_unlock(&handle_lock);
     return n;
 }

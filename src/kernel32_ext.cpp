@@ -10,6 +10,8 @@
  */
 #include "titania.h"
 #include "fingerprint.h"
+#include <fcntl.h>
+#include <poll.h>
 #include "nls.h"
 #include <string>
 #include <vector>
@@ -682,37 +684,78 @@ static WINAPI BOOL tt_K32InitializeProcessForWsWatch(HANDLE p) { (void)p; return
 /* process memory through process_vm_readv/writev: faults are reported instead of crashing, and
  * other Titania processes of the user are reachable (each allows it with PR_SET_PTRACER, see
  * process.cpp), as with PROCESS_VM_READ/WRITE on Windows */
-static pid_t pid_of(HANDLE h)
+/* the other process of a Read/WriteProcessMemory with the rights it needs (Windows: PROCESS_VM_READ; PROCESS_VM_WRITE
+ * and PROCESS_VM_OPERATION; review 145 F3), 0 for ours; *pidfd: its pidfd (-1: none), to know the pid is still its */
+static DWORD rw_target(HANDLE p, DWORD need, pid_t *pid, int *pidfd)
 {
-    if (h == (HANDLE)(LONG_PTR)-1) return getpid();
-    typedef DWORD (WINAPI *gpid_t)(HANDLE);
-    static void *gpid_slot_; gpid_t const gpid = (gpid_t)tt_cached_builtin(&gpid_slot_, "kernel32", "GetProcessId");
-    return (pid_t)gpid(h);
+    *pidfd = -1;
+    if (DWORD e = tt_vm_target(p, need, pid)) return e;
+    if (*pid) { tt::Ref o = tt::handle(p, TT_OBJ_PROCESS); if (o) *pidfd = o->u.process.pidfd; }
+    return 0;
 }
-static bool is_self(HANDLE h) { return pid_of(h) == getpid(); }
+static bool still_there(int pidfd) { pollfd x = { pidfd, POLLIN, 0 }; return pidfd < 0 || poll(&x, 1, 0) == 0; }   /* (readable: it ended, its pid may be another's) */
 static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, SIZE_T n, SIZE_T *done)
 {
-    pid_t pid = pid_of(p);
-    if (!pid) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+    pid_t pid; int pidfd;
+    if (DWORD e = rw_target(p, 0x10 /* PROCESS_VM_READ */, &pid, &pidfd)) return set_error_ret(e, FALSE);
+    bool self = !pid;
+    if (self) pid = getpid();
+    else if (!still_there(pidfd)) return set_error_ret(ERROR_PARTIAL_COPY, FALSE);
     struct iovec l = { buf, n }, r = { (void *)addr, n };
     ssize_t got = process_vm_readv(pid, &l, 1, &r, 1, 0);
-    if (got != (ssize_t)n && pid == getpid() && tt_lazy_export_dir(addr, n)) got = process_vm_readv(pid, &l, 1, &r, 1, 0);
+    if (got != (ssize_t)n && self && tt_lazy_export_dir(addr, n)) got = process_vm_readv(pid, &l, 1, &r, 1, 0);
     if (got < 0 && errno == EPERM) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
     if (done) *done = got > 0 ? (SIZE_T)got : 0;
     if (got != (ssize_t)n) return set_error_ret(ERROR_PARTIAL_COPY, FALSE);
     return TRUE;
+}
+/* the pages of [a, a + n) in process pid are committed and accessible (not PAGE_NOACCESS, not guard pages): what
+ * WriteProcessMemory may write through their protection */
+static bool remote_writable(pid_t pid, uintptr_t a, size_t n)
+{
+    for (uintptr_t at = a & ~(uintptr_t)0xFFF, end = a + n; at < end; ) {
+        tt_vm_mbi v;
+        if (tt_hbroker_vm(pid, TT_VM_QUERY, at, 0, 0, 0, 0, NULL, &v) || v.state != 0x1000 /* MEM_COMMIT */ || !v.size ||
+            (v.protect & 0xFF) == 0x01 /* PAGE_NOACCESS */ || (v.protect & 0x100 /* PAGE_GUARD */) || !v.protect) return false;
+        at = (uintptr_t)(v.base + v.size);
+    }
+    return true;
 }
 /* WriteProcessMemory on read-only (code) pages works on Windows: patch through a writable mapping */
 static WINAPI BOOL tt_WriteProcessMemory(HANDLE p, void *addr, const void *buf, SIZE_T n, SIZE_T *done)
 {
     if (done) *done = 0;
     struct iovec l = { (void *)buf, n }, r = { addr, n };
-    if (!is_self(p)) {   /* another process: no protection changes from here */
-        pid_t pid = pid_of(p);
-        if (!pid) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+    pid_t pid; int pidfd;
+    if (DWORD e = rw_target(p, 0x20 | 0x8 /* PROCESS_VM_WRITE | PROCESS_VM_OPERATION */, &pid, &pidfd)) return set_error_ret(e, FALSE);
+    if (pid) {   /* another process: no protection changes from here */
+        if (!still_there(pidfd)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
         ssize_t w = process_vm_writev(pid, &l, 1, &r, 1, 0);
-        if (w > 0 && done) *done = (SIZE_T)w;
-        return w == (ssize_t)n ? TRUE : set_error_ret(w < 0 && errno == EPERM ? ERROR_ACCESS_DENIED : ERROR_PARTIAL_COPY, FALSE);
+        if (w < 0 && errno == EPERM) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
+        if (w < 0) w = 0;   /* (EFAULT: the first page already) */
+        if (w != (ssize_t)n) {
+            /* read-only pages (code: a patch of the target's ntdll): Windows writes them too, not PAGE_NOACCESS or guard
+             * pages (review 145 L1: those were written too). /proc/<pid>/mem writes through the protection, as a
+             * debugger does; opened, the pidfd says it is still that process's (L2: a reused pid) */
+            if (!remote_writable(pid, (uintptr_t)addr + (size_t)w, n - (size_t)w)) {
+                if (done) *done = (SIZE_T)w;
+                return set_error_ret(ERROR_NOACCESS, FALSE);
+            }
+            char mp[48]; snprintf(mp, sizeof mp, "/proc/%d/mem", (int)pid);
+            int fd = open(mp, O_RDWR | O_CLOEXEC);
+            if (fd < 0) {   /* a kernel that does not write through the protection for us (proc_mem.force_override) */
+                if (done) *done = (SIZE_T)w;
+                return set_error_ret(errno == EACCES || errno == EPERM ? ERROR_ACCESS_DENIED : ERROR_PARTIAL_COPY, FALSE);
+            }
+            if (still_there(pidfd)) {
+                ssize_t m = pwrite(fd, (const char *)buf + w, n - (size_t)w, (off_t)((uintptr_t)addr + (size_t)w));
+                if (m > 0) w += m;
+                else if (m < 0 && (errno == EACCES || errno == EPERM)) { close(fd); if (done) *done = (SIZE_T)w; return set_error_ret(ERROR_ACCESS_DENIED, FALSE); }
+            }
+            close(fd);
+        }
+        if (done) *done = (SIZE_T)w;
+        return w == (ssize_t)n ? TRUE : set_error_ret(ERROR_PARTIAL_COPY, FALSE);
     }
     ssize_t put = process_vm_writev(getpid(), &l, 1, &r, 1, 0);
     if (put == (ssize_t)n) { if (done) *done = n; return TRUE; }
@@ -1358,10 +1401,13 @@ static WINAPI BOOL tt_GetProcessMitigationPolicy(HANDLE p, int policy, void *buf
 static WINAPI BOOL tt_SetProcessMitigationPolicy(int policy, void *buf, SIZE_T len) { (void)policy; (void)buf; (void)len; return TRUE; }
 static WINAPI BOOL tt_GetProcessHandleCount(HANDLE p, DWORD *count)
 {
-    (void)p;
     if (!count) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    static HANDLE buf[65536];
-    *count = (DWORD)tt_handle_enum(buf, 65536, false);
+    typedef LONG (WINAPI *qip_t)(HANDLE, int, void *, ULONG, ULONG *);
+    static void *qip_slot_; qip_t const qip = (qip_t)tt_cached_builtin(&qip_slot_, "ntdll", "NtQueryInformationProcess");
+    ULONG n = 0;   /* (bug: a static buffer that every caller wrote at once, and the process handle was ignored) */
+    LONG st = qip(p, 20 /* ProcessHandleCount */, &n, sizeof n, NULL);
+    if (st) return set_error_ret(st == (LONG)0xC0000008 ? ERROR_INVALID_HANDLE : st == (LONG)0xC0000022 ? ERROR_ACCESS_DENIED : st == (LONG)0xC0000024 ? ERROR_INVALID_HANDLE : ERROR_NOT_SUPPORTED, FALSE);
+    *count = n;
     return TRUE;
 }
 static DWORD shutdown_level = 0x280, shutdown_flags;

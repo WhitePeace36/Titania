@@ -776,18 +776,20 @@ void *tt_virtual_alloc_placed(SIZE_T size, DWORD type, DWORD prot, uintptr_t lo,
     mem_lock_leave();
     return res;
 }
-static WINAPI void *tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD prot)
+/* VirtualAlloc's work, the error in *err (no TEB needed: the handle broker serves VirtualAllocEx from other processes) */
+void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *err)
 {
-    if (!size || size > tt_max_app_address() + 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* more than user space holds: STATUS_INVALID_PARAMETER_4 */
+    *err = 0;
+    if (!size || size > tt_max_app_address() + 1) { *err = (ERROR_INVALID_PARAMETER); return NULL; }   /* more than user space holds: STATUS_INVALID_PARAMETER_4 */
     const SIZE_T bytes = size;
     size = (size + 0xFFF) & ~0xFFFul;
     /* Bug: an address beyond user space was tried like any other (32-bit: and granted, above the 2 GiB of a
      * program that is not large-address-aware). Windows: STATUS_INVALID_PARAMETER_2/_4. */
-    if (addr && beyond_limit(addr, size)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if (addr && beyond_limit(addr, size)) { *err = (ERROR_INVALID_PARAMETER); return NULL; }
     /* PAGE_GUARD goes with an access: not with PAGE_NOACCESS (Windows: ERROR_INVALID_PARAMETER) */
-    if ((type & MEM_COMMIT) && (prot & 0x100) && (prot & 0xFF) == 0x01) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if ((type & MEM_COMMIT) && (prot & 0x100) && (prot & 0xFF) == 0x01) { *err = (ERROR_INVALID_PARAMETER); return NULL; }
     /* MEM_WRITE_WATCH (src/writewatch.cpp) only with a new reservation */
-    if ((type & 0x200000) && !(type & MEM_RESERVE)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if ((type & 0x200000) && !(type & MEM_RESERVE)) { *err = (ERROR_INVALID_PARAMETER); return NULL; }
     mem_lock_enter();
     void *res = NULL;
     if (addr && !(type & MEM_RESERVE)) {
@@ -795,7 +797,7 @@ static WINAPI void *tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD p
         uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
         int i = region_find(a);
         size = (((uintptr_t)addr + bytes + 0xFFF) & ~0xFFFul) - (uintptr_t)a;   /* the pages the range touches (bug: an address inside a page lost the last one) */
-        if (i < 0 || !range_in_allocation(i, a, size, false)) { mem_lock_leave(); tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */); return NULL; }
+        if (i < 0 || !range_in_allocation(i, a, size, false)) { mem_lock_leave(); *err = (487 /* ERROR_INVALID_ADDRESS */); return NULL; }
         if (type & MEM_RESET) { madvise(a, size, MADV_DONTNEED); res = a; }
         else if (mprotect(a, size, win_to_prot(prot)) == 0) {
             res = a;
@@ -805,10 +807,59 @@ static WINAPI void *tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD p
     mem_lock_leave();
     /* a given address that is taken: ERROR_INVALID_ADDRESS (STATUS_CONFLICTING_ADDRESSES), as on Windows; callers
      * that place memory themselves (NtAllocateVirtualMemoryEx with limits) tell a lost race from no memory by it */
-    if (!res) tt_set_last_error(addr && (type & MEM_RESERVE) && errno == EEXIST ? 487 /* ERROR_INVALID_ADDRESS */ : errno == ENOTSUP ? 50 /* ERROR_NOT_SUPPORTED */ : ERROR_NOT_ENOUGH_MEMORY);
+    if (!res) *err = (addr && (type & MEM_RESERVE) && errno == EEXIST ? 487 /* ERROR_INVALID_ADDRESS */ : errno == ENOTSUP ? 50 /* ERROR_NOT_SUPPORTED */ : ERROR_NOT_ENOUGH_MEMORY);
     return res;
 }
-static WINAPI void *tt_VirtualAllocEx(HANDLE p, void *a, SIZE_T s, DWORD t, DWORD pr) { (void)p; return tt_VirtualAlloc(a, s, t, pr); }
+static WINAPI void *tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD prot)
+{
+    DWORD e;
+    void *r = tt_virtual_alloc(addr, size, type, prot, &e);
+    if (!r) tt_set_last_error(e);
+    return r;
+}
+/* The ...Ex calls (and the Nt ones) on another Titania process run there, through its handle broker (VirtualAllocEx &
+ * co.: Chromium's sandbox reserves thunk memory in its suspended target and patches the target's ntdll; bug: the
+ * process handle was ignored and the call changed the caller's own memory). The rights are checked here, on the
+ * caller's handle, as Windows does. */
+DWORD tt_vm_target(HANDLE p, DWORD need, pid_t *pid)
+{
+    *pid = 0;
+    if (p == (HANDLE)(LONG_PTR)-1) return 0;
+    tt::Ref o = tt::handle(p, TT_OBJ_PROCESS);
+    if (!o) return ERROR_INVALID_HANDLE;
+    DWORD granted = tt_handle_access(p);
+    if (granted && (granted & need) != need) return ERROR_ACCESS_DENIED;
+    if (o->u.process.pid == getpid()) return 0;
+    tt_spawn_wait_setup(p);   /* a child that was just created: once its image and imports are mapped */
+    *pid = o->u.process.pid;
+    return 0;
+}
+NTSTATUS tt_vm_status(DWORD err, int op)
+{
+    switch (err) {
+    case 0: return 0;
+    case ERROR_ACCESS_DENIED: return (NTSTATUS)0xC0000022;
+    case ERROR_INVALID_HANDLE: return (NTSTATUS)0xC0000008;
+    case ERROR_INVALID_PARAMETER: return (NTSTATUS)0xC000000D;
+    case ERROR_NOT_ENOUGH_MEMORY: return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY */
+    case 24: return (NTSTATUS)0xC0000004;                         /* STATUS_INFO_LENGTH_MISMATCH */
+    case 50: return (NTSTATUS)0xC00000BB;                         /* STATUS_NOT_SUPPORTED */
+    case 998: return (NTSTATUS)0xC0000005;
+    case 487:   /* ERROR_INVALID_ADDRESS */
+        return op == TT_VM_ALLOC ? (NTSTATUS)0xC0000018 /* STATUS_CONFLICTING_ADDRESSES */ : op == TT_VM_FREE ? (NTSTATUS)0xC00000A0 /* STATUS_MEMORY_NOT_ALLOCATED */ :
+               op == TT_VM_PROTECT ? (NTSTATUS)0xC0000045 /* as the local call */ : (NTSTATUS)0xC000000D;
+    default: return op == TT_VM_PROTECT ? (NTSTATUS)0xC0000045 : (NTSTATUS)0xC000000D;
+    }
+}
+static WINAPI void *tt_VirtualAllocEx(HANDLE p, void *a, SIZE_T s, DWORD t, DWORD pr)
+{
+    pid_t pid; DWORD e = tt_vm_target(p, 0x8 /* PROCESS_VM_OPERATION */, &pid);
+    if (e) { tt_set_last_error(e); return NULL; }
+    if (!pid) return tt_VirtualAlloc(a, s, t, pr);
+    uint64_t at = 0;
+    if ((e = tt_hbroker_vm(pid, TT_VM_ALLOC, (uintptr_t)a, s, t, pr, 0, &at, NULL))) { tt_set_last_error(e); return NULL; }
+    return (void *)(uintptr_t)at;
+}
 
 /* VirtualFree/NtFreeVirtualMemory: VirtualAlloc memory only. MEM_RELEASE takes the allocation base
  * and size 0; MEM_DECOMMIT a range. Bug: MEM_RELEASE of any address inside a region (an image, a
@@ -856,7 +907,14 @@ static WINAPI BOOL tt_VirtualFree(void *addr, SIZE_T size, DWORD type)
     tt_set_last_error(st == (NTSTATUS)0xC000000D ? ERROR_INVALID_PARAMETER : 487 /* ERROR_INVALID_ADDRESS */);
     return FALSE;
 }
-static WINAPI BOOL tt_VirtualFreeEx(HANDLE p, void *a, SIZE_T s, DWORD t) { (void)p; return tt_VirtualFree(a, s, t); }
+static WINAPI BOOL tt_VirtualFreeEx(HANDLE p, void *a, SIZE_T s, DWORD t)
+{
+    pid_t pid; DWORD e = tt_vm_target(p, 0x8 /* PROCESS_VM_OPERATION */, &pid);
+    if (e) { tt_set_last_error(e); return FALSE; }
+    if (!pid) return tt_VirtualFree(a, s, t);
+    if ((e = tt_hbroker_vm(pid, TT_VM_FREE, (uintptr_t)a, s, t, 0, 0, NULL, NULL))) { tt_set_last_error(e); return FALSE; }
+    return TRUE;
+}
 
 /* protection of host memory (Titania itself, libraries) from /proc/self/maps, as PAGE_* */
 static DWORD host_prot(const void *a)
@@ -876,7 +934,8 @@ static DWORD host_prot(const void *a)
     return r;
 }
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);
-static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
+/* VirtualProtect's work: 0 or the error (no TEB needed, as tt_virtual_alloc) */
+DWORD tt_virtual_protect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
 {
     tt_lazy_export_dir(addr, size ? size : 1);   /* a builtin's export directory not built yet: its real contents first */
     uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
@@ -889,8 +948,8 @@ static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD 
          * rest of the page is still Titania's code, so it stays executable. */
         bool free_pool = vm_touches_pool((uintptr_t)a, (uintptr_t)a + (len ? len : 1));   /* no region there: free address space (reserved by the runtime) */
         mem_lock_leave();
-        if (free_pool) { tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */); return FALSE; }
-        if ((prot & 0x100) && (prot & 0xFF) == 0x01) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* PAGE_GUARD does not go with PAGE_NOACCESS */
+        if (free_pool) { return 487 /* ERROR_INVALID_ADDRESS */; }
+        if ((prot & 0x100) && (prot & 0xFF) == 0x01) { return ERROR_INVALID_PARAMETER; }   /* PAGE_GUARD does not go with PAGE_NOACCESS */
         DWORD cur = host_prot(a);
         /* PAGE_GUARD here (a heap block, a stack): the table of host guard pages, see host_guard. The table and the
          * pages change together under the lock (a guard fault on another thread reads both). */
@@ -905,7 +964,7 @@ static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD 
         if (mprotect(a, len, guard ? PROT_NONE : win_to_prot(np)) != 0) {
             int e = errno;
             mem_lock_leave();
-            tt_set_last_error(e == ENOMEM ? 487 /* ERROR_INVALID_ADDRESS */ : tt_errno_to_win(e)); return FALSE;
+            return e == ENOMEM ? 487 /* ERROR_INVALID_ADDRESS */ : tt_errno_to_win(e);
         }
         if (guard) {
             hguard[nhguard++] = (host_guard){ (uintptr_t)a, (uintptr_t)a + len, np };
@@ -915,23 +974,39 @@ static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD 
         mem_lock_leave();
         if (old) *old = cur;
         TT_TRACE("VirtualProtect(%p, %#zx) on host memory: %#x -> %#x%s\n", addr, size, cur, np, guard ? " guard" : "");
-        return TRUE;
+        return 0;
     }
     /* Windows: the range lies in one allocation and is committed (ERROR_INVALID_ADDRESS), PAGE_GUARD does not go
      * with PAGE_NOACCESS, and the old protection must have somewhere to go (ERROR_NOACCESS) */
     DWORD bad = !old ? 998 /* ERROR_NOACCESS */ : (prot & 0x100) && (prot & 0xFF) == 0x01 ? ERROR_INVALID_PARAMETER :
                 !range_in_allocation(i, a, len, true) ? 487 /* ERROR_INVALID_ADDRESS */ : 0;
-    if (bad) { mem_lock_leave(); tt_set_last_error(bad); return FALSE; }
+    if (bad) { mem_lock_leave(); return bad; }
     if (old) *old = regions[i].prot;
     if (i >= 0 && tt_debug && regions[i].prot != 0x04 && regions[i].prot != 0x08)
         TT_TRACE("VirtualProtect(%p, %#zx, %#x): old %#x from region %p+%#zx state %#x type %#x\n", addr, size, prot, regions[i].prot, regions[i].base, regions[i].size, regions[i].state, regions[i].type);
     /* under the lock: the table and the pages change together (a guard fault on another thread reads both) */
-    if (mprotect(a, len, win_to_prot(prot)) != 0) { int e = errno; mem_lock_leave(); tt_set_last_error(tt_errno_to_win(e)); return FALSE; }
+    if (mprotect(a, len, win_to_prot(prot)) != 0) { int e = errno; mem_lock_leave(); return tt_errno_to_win(e); }
     region_set(a, len, prot, 0);
     mem_lock_leave();
+    return 0;
+}
+static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
+{
+    DWORD e = tt_virtual_protect(addr, size, prot, old);
+    if (e) { tt_set_last_error(e); return FALSE; }
     return TRUE;
 }
-static WINAPI BOOL tt_VirtualProtectEx(HANDLE p, void *a, SIZE_T s, DWORD pr, DWORD *o) { (void)p; return tt_VirtualProtect(a, s, pr, o); }
+static WINAPI BOOL tt_VirtualProtectEx(HANDLE p, void *a, SIZE_T s, DWORD pr, DWORD *o)
+{
+    pid_t pid; DWORD e = tt_vm_target(p, 0x8 /* PROCESS_VM_OPERATION */, &pid);
+    if (e) { tt_set_last_error(e); return FALSE; }
+    if (!pid) return tt_VirtualProtect(a, s, pr, o);
+    if (!o) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    uint64_t old = 0;
+    if ((e = tt_hbroker_vm(pid, TT_VM_PROTECT, (uintptr_t)a, s, 0, pr, 0, &old, NULL))) { tt_set_last_error(e); return FALSE; }
+    *o = (DWORD)old;
+    return TRUE;
+}
 
 typedef struct {
     void *BaseAddress, *AllocationBase; DWORD AllocationProtect;
@@ -1029,9 +1104,12 @@ static void query_from_page(const void *addr, MEMORY_BASIC_INFORMATION *mbi)
     mbi->RegionSize -= page - base;
     mbi->BaseAddress = (void *)page;
 }
-static WINAPI SIZE_T tt_VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION *mbi, SIZE_T len)
+/* VirtualQuery's work, the error in *err (no TEB needed, as tt_virtual_alloc) */
+SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
 {
-    if (len < sizeof *mbi) { tt_set_last_error(24 /* ERROR_BAD_LENGTH: STATUS_INFO_LENGTH_MISMATCH (bug: ERROR_INSUFFICIENT_BUFFER) */); return 0; }
+    MEMORY_BASIC_INFORMATION *mbi = (MEMORY_BASIC_INFORMATION *)mbi_;
+    *err = 0;
+    if (len < sizeof *mbi) { *err = (24 /* ERROR_BAD_LENGTH: STATUS_INFO_LENGTH_MISMATCH (bug: ERROR_INSUFFICIENT_BUFFER) */); return 0; }
     memset(mbi, 0, sizeof *mbi);
     tt_lazy_export_dir(addr, 1);   /* not "no access" for a builtin's export directory that was never read */
     mem_lock_enter();
@@ -1071,7 +1149,7 @@ static WINAPI SIZE_T tt_VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION 
         mbi->RegionSize = max + 1 + 0x10000 - (uintptr_t)mbi->BaseAddress; mbi->State = MEM_RESERVE; mbi->Protect = 0; mbi->Type = MEM_PRIVATE;
         return sizeof *mbi;
     }
-    if (beyond_user_space(addr) || !query_maps(addr, mbi)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (beyond_user_space(addr) || !query_maps(addr, mbi)) { *err = (ERROR_INVALID_PARAMETER); return 0; }
     if (vm_npool) {   /* the kernel lists a pool's reservation and what borders it as one mapping: the pools are answered above */
         uintptr_t a = (uintptr_t)addr, b = (uintptr_t)mbi->BaseAddress, e = b + mbi->RegionSize;
         int lo = 0, hi = vm_npool;
@@ -1095,7 +1173,37 @@ static WINAPI SIZE_T tt_VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION 
     }
     return sizeof *mbi;
 }
-static WINAPI SIZE_T tt_VirtualQueryEx(HANDLE p, const void *a, MEMORY_BASIC_INFORMATION *m, SIZE_T l) { (void)p; return tt_VirtualQuery(a, m, l); }
+static WINAPI SIZE_T tt_VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION *mbi, SIZE_T len)
+{
+    DWORD e;
+    SIZE_T r = tt_virtual_query(addr, mbi, len, &e);
+    if (!r) tt_set_last_error(e);
+    return r;
+}
+/* another process's answer as our MEMORY_BASIC_INFORMATION: false when it lies beyond what we can address (a 32-bit
+ * caller, a 64-bit target) */
+bool tt_vm_mbi_native(const tt_vm_mbi &v, void *out)
+{
+    MEMORY_BASIC_INFORMATION *m = (MEMORY_BASIC_INFORMATION *)out;
+    const uint64_t top = (uint64_t)UINTPTR_MAX;
+    if (v.base > top) return false;
+    memset(m, 0, sizeof *m);
+    m->BaseAddress = (void *)(uintptr_t)v.base; m->AllocationBase = (void *)(uintptr_t)(v.alloc_base <= top ? v.alloc_base : 0);
+    m->AllocationProtect = v.alloc_prot; m->State = v.state; m->Protect = v.protect; m->Type = v.type;
+    m->RegionSize = (SIZE_T)(v.size - 1 <= top - v.base ? v.size : top - v.base + 1);
+    return true;
+}
+static WINAPI SIZE_T tt_VirtualQueryEx(HANDLE p, const void *a, MEMORY_BASIC_INFORMATION *m, SIZE_T l)
+{
+    pid_t pid; DWORD e = tt_vm_target(p, 0x400 /* PROCESS_QUERY_INFORMATION */, &pid);
+    if (e) { tt_set_last_error(e); return 0; }
+    if (!pid) return tt_VirtualQuery(a, m, l);
+    if (l < sizeof *m) { tt_set_last_error(24 /* ERROR_BAD_LENGTH */); return 0; }
+    tt_vm_mbi v;
+    if ((e = tt_hbroker_vm(pid, TT_VM_QUERY, (uintptr_t)a, 0, 0, 0, 0, NULL, &v))) { tt_set_last_error(e); return 0; }
+    if (!tt_vm_mbi_native(v, m)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    return sizeof *m;
+}
 static WINAPI BOOL tt_FlushInstructionCache(HANDLE p, const void *a, SIZE_T s) { (void)p; (void)a; (void)s; return TRUE; }
 static WINAPI void tt_FlushProcessWriteBuffers(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); syscall(SYS_membarrier, 1 << 1 /* PRIVATE_EXPEDITED */, 0, 0); }
 static WINAPI SIZE_T tt_GetLargePageMinimum(void) { return 2u << 20; }

@@ -386,6 +386,9 @@ run "process: the handle broker serves a request sent between accept and its che
 if [ "$B" = build ] && [ -x build32/titania ] && [ -e build32/tests/process.exe ]; then
     run "process: a 64-bit runtime outside the standard layout drives its 32-bit child (review 141 M1)" "PROCESS XARCH OK" sh -c "X=\$PWD/../m1-runtime; rm -rf \"\$X\" && mkdir \"\$X\" && command cp -f ../titania \"\$X/titania\" && ln -s \"\$PWD/../ntdll.so\" \"\$X/ntdll.so\" && TITANIA32=\$PWD/../../build32/titania TITANIA_STRICT=1 \"\$X/titania\" process.exe xarch \"Z:\$(cd ../../build32/tests && pwd)/process.exe\"; R=\$?; rm -rf \"\$X\"; exit \$R"
 else skip "process: a 64-bit runtime outside the standard layout drives its 32-bit child (review 141 M1)" "build the 32-bit runtime and test-bins"; fi
+if [ -e "$_other/tests/process.exe" ]; then
+    run "process: VirtualAllocEx & co. between the 32- and the 64-bit runtime" "PROCESS REMOTEVM CROSS OK" env TITANIA_STRICT=1 ../titania process.exe remotevm-cross "Z:$PWD/$_other/tests/process.exe"
+else skip "process: VirtualAllocEx & co. between the 32- and the 64-bit runtime" "build the other architecture's test-bins"; fi
 run "iocp (completion ports, overlapped file I/O, notification modes, job messages)" "IOCP OK" env TITANIA_STRICT=1 ../titania iocp.exe
 run "pipe (named pipes: overlapped server, IOCP, messages, cancel, broken pipe, cross-process client)" "PIPE OK" env TITANIA_STRICT=1 ../titania pipe.exe
 run "shared (inherited handles, handle lists, named mutexes/sections across processes, abandoned mutexes, 500 and 10000 shared events: wake latency, relay CPU and threads, create/delete churn)" "SHARED OK" env TITANIA_STRICT=1 ../titania shared.exe

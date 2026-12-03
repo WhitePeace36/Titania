@@ -63,9 +63,50 @@ static DWORD WINAPI ct_late_exit(void *p) { (void)p; Sleep(400); ExitProcess(21)
 /* where a parent sends the primary thread of a CREATE_SUSPENDED child with SetThreadContext */
 static int WINAPI ct_alt_entry(void *peb) { (void)peb; ExitProcess(61); }
 static void ct_alt_rip(void) { ExitProcess(62); }
+#define VM_CHILD_ADDR 0x5a000000
 static int child(int argc, wchar_t **argv)
 {
     const wchar_t *mode = argv[2];
+    if (!wcscmp(mode, L"vmparent") && argc > 3) {   /* test_remote_vm: a process that did not create the target (our parent) */
+        DWORD ppid = (DWORD)_wtoi(argv[3]);
+        BOOL low = argc > 4 && !wcscmp(argv[4], L"low");
+        void *want = (void *)0x5c000000;
+        HANDLE h = OpenProcess(PROCESS_VM_OPERATION | PROCESS_QUERY_INFORMATION, FALSE, ppid);
+        if (!h) return 1;
+        SetLastError(0xdead);
+        void *a = VirtualAllocEx(h, want, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (low) return !a && GetLastError() == ERROR_ACCESS_DENIED ? 79 : 2;   /* a lower integrity level than the target's */
+        if (a != want) return 3;
+        MEMORY_BASIC_INFORMATION m;
+        if (VirtualQueryEx(h, want, &m, sizeof m) != sizeof m || m.State != MEM_COMMIT || m.Protect != PAGE_READWRITE) return 4;
+        DWORD v = 1; SIZE_T n;
+        SetLastError(0xdead);   /* no PROCESS_VM_WRITE */
+        if (WriteProcessMemory(h, want, &v, 4, &n) || GetLastError() != ERROR_ACCESS_DENIED) return 5;
+        SetLastError(0xdead);   /* no PROCESS_VM_READ */
+        if (ReadProcessMemory(h, want, &v, 4, &n) || GetLastError() != ERROR_ACCESS_DENIED) return 6;
+        HANDLE q = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, ppid);
+        SetLastError(0xdead);
+        if (VirtualAllocEx(q, NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) || GetLastError() != ERROR_ACCESS_DENIED) return 7;
+        return 78;
+    }
+    if (!wcscmp(mode, L"vmcross")) {   /* test_remote_vm_cross: a process of the other architecture wrote here */
+        volatile DWORD *a = (volatile DWORD *)VM_CHILD_ADDR;
+        MEMORY_BASIC_INFORMATION m;
+        if (VirtualQuery((void *)a, &m, sizeof m) != sizeof m || m.State != MEM_COMMIT || m.Protect != PAGE_READONLY) return 1;
+        return a[0] == 0x5a5a4321 ? 80 : 2;
+    }
+    if (!wcscmp(mode, L"vmread")) {   /* test_remote_vm: what the parent wrote into our memory before we ran */
+        volatile DWORD *a = (volatile DWORD *)VM_CHILD_ADDR;
+        MEMORY_BASIC_INFORMATION m;
+        if (VirtualQuery((void *)a, &m, sizeof m) != sizeof m || m.State != MEM_COMMIT || m.Protect != PAGE_READONLY) return 1;
+        BYTE *nc = (BYTE *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtClose");
+#ifdef _WIN64
+        if (nc[0] != 0xCC) return 3;
+#else
+        (void)nc;
+#endif
+        return a[0] == 0x5a5a1234 ? 77 : 2;
+    }
     if (!wcscmp(mode, L"ntterm")) {   /* NtTerminateProcess(NULL): the other threads end, the caller goes on */
         LONG (WINAPI *ntp)(HANDLE, LONG) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtTerminateProcess");
         HANDLE t[3]; int bad = 0;
@@ -2006,6 +2047,209 @@ static void check_child_peb(HANDLE h, const WCHAR *cmd, const char *what)
 /* NtQueryInformationProcess on another process (bug: the handle was ignored, every class described the caller:
  * ProcessImageFileName(Win32) gave our own image for a child, ProcessBasicInformation our own id; EOS Easy
  * Anti-Cheat's bootstrapper reads the game's image this way) */
+/* the Nt memory calls on another process (review 145 F4: NtFree/Protect/QueryVirtualMemory acted on the caller,
+ * NtAllocateVirtualMemory was STATUS_NOT_SUPPORTED); WriteProcessMemory and the PAGE_NOACCESS pages of a child; the
+ * handle count of a child */
+static void test_remote_nt(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    LONG (WINAPI *nalloc)(HANDLE, void **, ULONG_PTR, SIZE_T *, ULONG, ULONG) = (void *)GetProcAddress(nt, "NtAllocateVirtualMemory");
+    LONG (WINAPI *nfree)(HANDLE, void **, SIZE_T *, ULONG) = (void *)GetProcAddress(nt, "NtFreeVirtualMemory");
+    LONG (WINAPI *nprot)(HANDLE, void **, SIZE_T *, ULONG, ULONG *) = (void *)GetProcAddress(nt, "NtProtectVirtualMemory");
+    LONG (WINAPI *nquery)(HANDLE, const void *, int, void *, SIZE_T, SIZE_T *) = (void *)GetProcAddress(nt, "NtQueryVirtualMemory");
+    PROCESS_INFORMATION pi; MEMORY_BASIC_INFORMATION m; SIZE_T rl = 0, n;
+    CHECK(spawn(L"vmread", CREATE_SUSPENDED, NULL, NULL, NULL, &pi));
+    void *base = (void *)0x5d000100; SIZE_T size = 0x1800;   /* rounded: 0x5d000000, 0x2000 */
+    CHECK(nalloc(pi.hProcess, &base, 0, &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == 0);
+    CHECK(base == (void *)0x5d000000 && size == 0x2000);
+    CHECK(VirtualQuery(base, &m, sizeof m) == sizeof m && m.State == MEM_FREE);   /* not ours */
+    CHECK(nquery(pi.hProcess, base, 0, &m, sizeof m, &rl) == 0 && rl == sizeof m && m.BaseAddress == base && m.RegionSize == 0x2000 &&
+          m.State == MEM_COMMIT && m.Protect == PAGE_READWRITE);
+    CHECK(nquery(pi.hProcess, base, 0, &m, 4, &rl) == (LONG)0xC0000004);   /* STATUS_INFO_LENGTH_MISMATCH */
+    BYTE nm[512];   /* other classes of another process: not answered (never with our memory) */
+    CHECK(nquery(pi.hProcess, GetModuleHandleW(NULL), 2, nm, sizeof nm, &rl) == (LONG)0xC00000BB);
+    ULONG old = 0; void *pb = base; SIZE_T ps = 0x1000;
+    CHECK(nprot(pi.hProcess, &pb, &ps, PAGE_NOACCESS, &old) == 0 && old == PAGE_READWRITE);
+    CHECK(VirtualQueryEx(pi.hProcess, base, &m, sizeof m) == sizeof m && m.Protect == PAGE_NOACCESS);
+    /* WriteProcessMemory does not write a PAGE_NOACCESS page (review 145 L1: /proc/<pid>/mem wrote through it) */
+    DWORD v = 7;
+    SetLastError(0xdead);
+    CHECK(!WriteProcessMemory(pi.hProcess, base, &v, 4, &n) && GetLastError() == ERROR_NOACCESS);
+    CHECK(WriteProcessMemory(pi.hProcess, (BYTE *)base + 0x1000, &v, 4, &n) && n == 4);   /* the read-write page */
+    /* a handle without PROCESS_VM_WRITE cannot write, one without PROCESS_VM_READ cannot read */
+    HANDLE ro = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, pi.dwProcessId);
+    CHECK(ro != NULL);
+    SetLastError(0xdead);
+    CHECK(!WriteProcessMemory(ro, (BYTE *)base + 0x1000, &v, 4, &n) && GetLastError() == ERROR_ACCESS_DENIED);
+    v = 0; CHECK(ReadProcessMemory(ro, (BYTE *)base + 0x1000, &v, 4, &n) && v == 7);
+    HANDLE wo = OpenProcess(PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, pi.dwProcessId);
+    SetLastError(0xdead);
+    CHECK(!ReadProcessMemory(wo, (BYTE *)base + 0x1000, &v, 4, &n) && GetLastError() == ERROR_ACCESS_DENIED);
+    CHECK(WriteProcessMemory(wo, (BYTE *)base + 0x1000, &v, 4, &n));
+    /* failures: rights, handles */
+    pb = base; ps = 0x1000;
+    CHECK(nprot(ro, &pb, &ps, PAGE_READWRITE, &old) == (LONG)0xC0000022);   /* no PROCESS_VM_OPERATION */
+    CHECK(nfree(ro, &pb, &ps, MEM_RELEASE) == (LONG)0xC0000022);
+    void *b2 = NULL; SIZE_T s2 = 0x1000;
+    CHECK(nalloc(ro, &b2, 0, &s2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) == (LONG)0xC0000022 && b2 == NULL);
+    HANDLE lim = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pi.dwProcessId);
+    CHECK(nquery(lim, base, 0, &m, sizeof m, &rl) == (LONG)0xC0000022);
+    CHECK(nquery((HANDLE)(ULONG_PTR)0x12340, base, 0, &m, sizeof m, &rl) == (LONG)0xC0000008);   /* STATUS_INVALID_HANDLE */
+    CHECK(nalloc(pi.hThread, &b2, 0, &s2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) == (LONG)0xC0000008);
+    /* placed below a limit (zero_bits) in the other process */
+    b2 = NULL; s2 = 0x1000;
+    CHECK(nalloc(pi.hProcess, &b2, sizeof(void *) == 8 ? 0x7FFFFFFF : 1, &s2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) == 0 && b2 && (ULONG_PTR)b2 < 0x80000000u && s2 == 0x1000);
+    CHECK(nfree(pi.hProcess, &b2, &s2, MEM_RELEASE) == 0);
+    CHECK(VirtualQueryEx(pi.hProcess, b2, &m, sizeof m) == sizeof m && m.State == MEM_FREE);
+    pb = base; ps = 0;
+    CHECK(nfree(pi.hProcess, &pb, &ps, MEM_RELEASE) == 0);
+    CHECK(nfree(pi.hProcess, &pb, &ps, MEM_RELEASE) == (LONG)0xC00000A0);   /* STATUS_MEMORY_NOT_ALLOCATED */
+    /* GetProcessHandleCount of a child (review 145 L5: ERROR_NOT_SUPPORTED) */
+    DWORD hc = 0;
+    CHECK(GetProcessHandleCount(pi.hProcess, &hc) && hc > 0);
+    SetLastError(0xdead);
+    CHECK(!GetProcessHandleCount(wo, &hc) && GetLastError() == ERROR_ACCESS_DENIED);   /* no query right */
+    CloseHandle(ro); CloseHandle(wo); CloseHandle(lim);
+    TerminateProcess(pi.hProcess, 0);
+    WaitForSingleObject(pi.hProcess, 20000);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+}
+/* the Ex calls between the 32- and the 64-bit runtime (review 145 F5: ERROR_NOT_SUPPORTED): other = process.exe of
+ * the other architecture */
+static void test_remote_vm_cross(const WCHAR *other)
+{
+    WCHAR cmd[MAX_PATH + 32]; swprintf(cmd, MAX_PATH + 32, L"\"%ls\" child vmcross", other);
+    STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi; MEMORY_BASIC_INFORMATION m; SIZE_T n; DWORD old = 0, code = 0;
+    CHECK(CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi));
+    void *want = (void *)VM_CHILD_ADDR;
+    CHECK(VirtualAllocEx(pi.hProcess, want, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == want);
+    CHECK(VirtualQueryEx(pi.hProcess, want, &m, sizeof m) == sizeof m && m.BaseAddress == want && m.RegionSize == 0x1000 &&
+          m.State == MEM_COMMIT && m.Protect == PAGE_READWRITE && m.Type == MEM_PRIVATE);
+    DWORD v = 0x5a5a4321;
+    CHECK(WriteProcessMemory(pi.hProcess, want, &v, 4, &n) && n == 4);
+    CHECK(VirtualProtectEx(pi.hProcess, want, 0x1000, PAGE_READONLY, &old) && old == PAGE_READWRITE);
+    void *any = VirtualAllocEx(pi.hProcess, NULL, 0x10000, MEM_RESERVE, PAGE_NOACCESS);
+    CHECK(any != NULL && (ULONG_PTR)any < 0x100000000ull);   /* a 32-bit side can address it */
+    CHECK(VirtualFreeEx(pi.hProcess, any, 0, MEM_RELEASE));
+    CHECK(ResumeThread(pi.hThread) == 1);
+    CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == 80);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+}
+/* the Ex memory functions on another process (Chromium's sandbox patches ntdll in its suspended targets and copies its
+ * shared state there: VirtualAllocEx, VirtualProtectEx, WriteProcessMemory, ReadProcessMemory, VirtualQueryEx); the
+ * handle table of our own process (its handle closer) */
+static void test_remote_vm(void)
+{
+    PROCESS_INFORMATION pi; SIZE_T n = 0; DWORD old = 0;
+    MEMORY_BASIC_INFORMATION m;
+    CHECK(spawn(L"vmread", CREATE_SUSPENDED, NULL, NULL, NULL, &pi));
+    void *want = (void *)VM_CHILD_ADDR;
+    /* bug: VirtualAllocEx/ProtectEx/QueryEx/FreeEx ignored the process handle and acted on the caller */
+    void *a = VirtualAllocEx(pi.hProcess, want, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(a == want);
+    CHECK(VirtualQuery(want, &m, sizeof m) == sizeof m && m.State == MEM_FREE);              /* not here */
+    memset(&m, 0, sizeof m);
+    CHECK(VirtualQueryEx(pi.hProcess, want, &m, sizeof m) == sizeof m);
+    CHECK(m.BaseAddress == want && m.AllocationBase == want && m.RegionSize == 0x2000 && m.State == MEM_COMMIT &&
+          m.Protect == PAGE_READWRITE && m.Type == MEM_PRIVATE);
+    DWORD v = 0x11111111, r = 0;
+    CHECK(WriteProcessMemory(pi.hProcess, want, &v, 4, &n) && n == 4);
+    CHECK(ReadProcessMemory(pi.hProcess, want, &r, 4, &n) && n == 4 && r == v);
+    CHECK(VirtualProtectEx(pi.hProcess, want, 0x1000, PAGE_READONLY, &old) && old == PAGE_READWRITE);
+    CHECK(VirtualQueryEx(pi.hProcess, want, &m, sizeof m) == sizeof m && m.Protect == PAGE_READONLY && m.RegionSize == 0x1000);
+    v = 0x5a5a1234;   /* a read-only page: written through its protection, as Windows does (the child checks it) */
+    CHECK(WriteProcessMemory(pi.hProcess, want, &v, 4, &n) && n == 4);
+    CHECK(VirtualQueryEx(pi.hProcess, want, &m, sizeof m) == sizeof m && m.Protect == PAGE_READONLY);
+    /* the second page: given back */
+    CHECK(VirtualFreeEx(pi.hProcess, (BYTE *)want + 0x1000, 0x1000, MEM_DECOMMIT));
+    CHECK(VirtualQueryEx(pi.hProcess, (BYTE *)want + 0x1000, &m, sizeof m) == sizeof m && m.State == MEM_RESERVE);
+#ifdef _WIN64
+    /* an ntdll stub in the child patched as the sandbox does: copy-on-write, written, protection restored; ours untouched
+     * (ntdll's system call stubs are at the same address in every process. Not in the 32-bit runtime: its Nt exports
+     * are the runtime's code, where the system maps it in each process) */
+    BYTE *nc = (BYTE *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtClose"), mine = nc[0], b = 0xCC;
+    CHECK(VirtualProtectEx(pi.hProcess, nc, 1, PAGE_EXECUTE_WRITECOPY, &old) && (old == PAGE_EXECUTE_READ || old == PAGE_EXECUTE_WRITECOPY));
+    CHECK(WriteProcessMemory(pi.hProcess, nc, &b, 1, &n) && n == 1);
+    DWORD old2 = 0;
+    CHECK(VirtualProtectEx(pi.hProcess, nc, 1, old, &old2));
+    b = 0; CHECK(ReadProcessMemory(pi.hProcess, nc, &b, 1, &n) && b == 0xCC);
+    CHECK(nc[0] == mine);
+#endif
+    /* failures: no process handle, a handle without PROCESS_VM_OPERATION / PROCESS_QUERY_INFORMATION, a thread handle */
+    SetLastError(0xdead);
+    CHECK(VirtualAllocEx(NULL, NULL, 0x1000, MEM_COMMIT, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdead);
+    CHECK(VirtualAllocEx(pi.hThread, NULL, 0x1000, MEM_COMMIT, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_HANDLE);
+    HANDLE q = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pi.dwProcessId);
+    CHECK(q != NULL);
+    SetLastError(0xdead);
+    CHECK(VirtualAllocEx(q, NULL, 0x1000, MEM_COMMIT, PAGE_READWRITE) == NULL && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0xdead);
+    CHECK(!VirtualProtectEx(q, want, 0x1000, PAGE_READWRITE, &old) && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0xdead);
+    CHECK(!VirtualFreeEx(q, want, 0, MEM_RELEASE) && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0xdead);
+    CHECK(VirtualQueryEx(q, want, &m, sizeof m) == 0 && GetLastError() == ERROR_ACCESS_DENIED);
+    CloseHandle(q);
+    /* an address the child does not have: free fails as on Windows */
+    SetLastError(0xdead);
+    CHECK(!VirtualFreeEx(pi.hProcess, (void *)0x5b000000, 0, MEM_RELEASE) && GetLastError() == ERROR_INVALID_ADDRESS);
+    /* the child sees the read-only page with our value and the patched stub */
+    CHECK(ResumeThread(pi.hThread) == 1);
+    DWORD code = 0;
+    CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == 77);
+    if (code != 77) printf("  vmread child: %lu\n", code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    /* a process that did not create us, with PROCESS_VM_OPERATION (overlays and injectors open processes they did not
+     * start; review 145 F3: only the creator was served); without the right, or at a lower integrity level: denied */
+    WCHAR args[64]; swprintf(args, 64, L"vmparent %lu", GetCurrentProcessId());
+    CHECK(spawn(args, 0, NULL, NULL, NULL, &pi));
+    CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == 78);
+    if (code != 78) printf("  vmparent: %lu\n", code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    CHECK(VirtualQuery((void *)0x5c000000, &m, sizeof m) == sizeof m && m.State == MEM_COMMIT && m.Protect == PAGE_READWRITE);
+    CHECK(VirtualFree((void *)0x5c000000, 0, MEM_RELEASE));
+    {
+        HANDLE pt, rt, lt; TOKEN_MANDATORY_LABEL l = { { NULL, SE_GROUP_INTEGRITY } };
+        BYTE low[SECURITY_MAX_SID_SIZE]; DWORD ll = sizeof low;
+        CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &pt));
+        CHECK(CreateRestrictedToken(pt, 0, 0, NULL, 0, NULL, 0, NULL, &rt));
+        CHECK(CreateWellKnownSid(WinLowLabelSid, NULL, low, &ll));
+        l.Label.Sid = low;
+        CHECK(SetTokenInformation(rt, TokenIntegrityLevel, &l, sizeof l));
+        CHECK(DuplicateTokenEx(rt, TOKEN_ALL_ACCESS, NULL, SecurityAnonymous, TokenPrimary, &lt));
+        WCHAR cmd[MAX_PATH + 64]; swprintf(cmd, MAX_PATH + 64, L"\"%ls\" child vmparent %lu low", self, GetCurrentProcessId());
+        STARTUPINFOW si = { sizeof si };
+        CHECK(CreateProcessAsUserW(lt, NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+        CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == 79);
+        CHECK(VirtualQuery((void *)0x5c000000, &m, sizeof m) == sizeof m && m.State == MEM_FREE);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(lt); CloseHandle(rt); CloseHandle(pt);
+    }
+    test_remote_nt();
+
+    /* ProcessHandleTable (58) and the handle count (bug: no handle table; the count was a constant 64 in ntdll) */
+    LONG (WINAPI *nqip)(HANDLE, int, void *, ULONG, ULONG *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationProcess");
+    DWORD c0 = 0, c1 = 0;
+    CHECK(GetProcessHandleCount(GetCurrentProcess(), &c0) && c0 > 0);
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    CHECK(GetProcessHandleCount(GetCurrentProcess(), &c1) && c1 == c0 + 1);
+    ULONG cnt = 0, rl = 0;
+    CHECK(nqip(GetCurrentProcess(), 20, &cnt, sizeof cnt, &rl) == 0 && cnt == c1);
+    static ULONG tab[70000];
+    CHECK(nqip(GetCurrentProcess(), 58, tab, sizeof tab, &rl) == 0 && rl == c1 * 4);
+    int found = 0;
+    for (ULONG i = 0; i < rl / 4; i++) if (tab[i] == (ULONG)(ULONG_PTR)ev) found = 1;
+    CHECK(found);
+    rl = 0;
+    CHECK(nqip(GetCurrentProcess(), 58, tab, 4, &rl) == (LONG)0xC0000004 && rl == c1 * 4);   /* STATUS_INFO_LENGTH_MISMATCH */
+    CloseHandle(ev);
+    CHECK(GetProcessHandleCount(GetCurrentProcess(), &c1) && c1 == c0);
+    SetLastError(0xdead);
+    CHECK(!GetProcessHandleCount(GetCurrentProcess(), NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdead);
+    CHECK(!GetProcessHandleCount((HANDLE)(ULONG_PTR)0x123456, &c1) && GetLastError() == ERROR_INVALID_HANDLE);
+}
+
 static void test_ntqip_other(void)
 {
     typedef LONG (WINAPI *ntqip_t)(HANDLE, int, void *, ULONG, ULONG *);
@@ -2617,6 +2861,16 @@ int wmain(int argc, wchar_t **argv)
         printf(fails ? "PROCESS NTQIP FAIL\n" : "PROCESS NTQIP OK\n");
         return fails;
     }
+    if (argc > 2 && !wcscmp(argv[1], L"remotevm-cross")) {   /* this test alone, argv[2]: the other architecture's process.exe */
+        test_remote_vm_cross(argv[2]);
+        printf(fails ? "PROCESS REMOTEVM CROSS FAIL\n" : "PROCESS REMOTEVM CROSS OK\n");
+        return fails;
+    }
+    if (argc > 1 && !wcscmp(argv[1], L"remotevm")) {   /* this test alone */
+        test_remote_vm();
+        printf(fails ? "PROCESS REMOTEVM FAIL\n" : "PROCESS REMOTEVM OK\n");
+        return fails;
+    }
     if (argc > 1 && !wcscmp(argv[1], L"dupnull")) {   /* these tests alone */
         test_dup_null_target();
         test_dup_access();
@@ -2626,6 +2880,7 @@ int wmain(int argc, wchar_t **argv)
     test_ntqip_other();
     test_dup_null_target();
     test_dup_access();
+    test_remote_vm();
     PROCESS_INFORMATION pi; DWORD code = 0;
 
     /* stdout through a pipe, an explicit environment block, a working directory, a 32-bit exit code */

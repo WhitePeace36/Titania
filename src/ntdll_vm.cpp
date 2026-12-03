@@ -66,6 +66,24 @@ NTSTATUS process_status(HANDLE process)
     if (is_self(process)) return ST_SUCCESS;
     return tt::handle(process, TT_OBJ_PROCESS) ? ST_NOT_SUPPORTED : ST_INVALID_HANDLE;
 }
+/* the process NtAllocateVirtualMemory(Ex) names, with PROCESS_VM_OPERATION: *pid 0 for ours (review 145 F4: another
+ * process's was STATUS_NOT_SUPPORTED) */
+NTSTATUS alloc_target(HANDLE process, pid_t *pid)
+{
+    DWORD e = tt_vm_target(process, 0x8 /* PROCESS_VM_OPERATION */, pid);
+    return e == ERROR_INVALID_HANDLE ? ST_INVALID_HANDLE : e ? (NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */ : ST_SUCCESS;
+}
+/* in that process (its handle broker), below hi when not 0; base and size come back rounded as ours do */
+NTSTATUS alloc_remote(pid_t pid, void **base, SIZE_T *size, ULONG type, ULONG prot, uintptr_t hi)
+{
+    uintptr_t want = (uintptr_t)*base;
+    uint64_t at = 0;
+    if (NTSTATUS st = tt_vm_status(tt_hbroker_vm(pid, TT_VM_ALLOC, want, *size, type, prot, hi, &at, NULL), TT_VM_ALLOC)) return st;
+    uintptr_t end = ((want ? want : (uintptr_t)at) + *size + 0xFFF) & ~(uintptr_t)0xFFF;
+    *base = (void *)(uintptr_t)at;
+    *size = end - (uintptr_t)at;
+    return ST_SUCCESS;
+}
 /* VirtualAlloc protections: one access value (no write-copy: private memory), PAGE_GUARD/PAGE_NOCACHE/
  * PAGE_WRITECOMBINE modifiers (not on PAGE_NOACCESS, not NOCACHE with WRITECOMBINE), PAGE_TARGETS_* on executable pages */
 bool valid_alloc_prot(ULONG p)
@@ -481,7 +499,8 @@ static WINAPI NTSTATUS tt_NtAreMappedFilesTheSame(const void *a, const void *b)
 static WINAPI NTSTATUS tt_NtAllocateVirtualMemory(HANDLE process, void **base, ULONG_PTR zero_bits, SIZE_T *size, ULONG type, ULONG prot)
 {
     if (!base || !size) return ST_ACCESS_VIOLATION;
-    if (NTSTATUS st = process_status(process)) return st;
+    pid_t pid;
+    if (NTSTATUS st = alloc_target(process, &pid)) return st;
     uintptr_t limit;
     if (!zero_bits_limit(zero_bits, &limit)) return ST_INVALID_PARAMETER_3;
     const ULONG known = MEM_COMMIT_ | MEM_RESERVE_ | 0x80000 /* MEM_RESET */ | 0x1000000 /* MEM_RESET_UNDO */ | 0x100000 /* MEM_TOP_DOWN */ |
@@ -494,12 +513,14 @@ static WINAPI NTSTATUS tt_NtAllocateVirtualMemory(HANDLE process, void **base, U
         if (limit < 0x10000 + page_up(*size) - 1) return ST_NO_MEMORY;   /* no room below it (21 zero bits never succeed) */
         req.HighestEndingAddress = (void *)(limit < max ? limit : max);
     }
+    if (pid) return alloc_remote(pid, base, size, type, prot, (uintptr_t)req.HighestEndingAddress);
     return alloc_ex(base, size, type, prot, req);
 }
 static WINAPI NTSTATUS tt_NtAllocateVirtualMemoryEx(HANDLE process, void **base, SIZE_T *size, ULONG type, ULONG prot, const EXT_PARAM *params, ULONG count)
 {
     if (!base || !size) return ST_ACCESS_VIOLATION;
-    if (NTSTATUS st = process_status(process)) return st;
+    pid_t pid;
+    if (NTSTATUS st = alloc_target(process, &pid)) return st;
     if (!(type & (MEM_COMMIT_ | MEM_RESERVE_ | 0x80000 /* MEM_RESET */))) return ST_INVALID_PARAMETER;
     if ((type & (MEM_COMMIT_ | MEM_RESERVE_)) && !valid_alloc_prot(prot)) return ST_INVALID_PAGE_PROTECTION;
     ADDR_REQ req;
@@ -515,6 +536,10 @@ static WINAPI NTSTATUS tt_NtAllocateVirtualMemoryEx(HANDLE process, void **base,
         if (reserve && ((type & MEM_COMMIT_) || prot != 1 /* PAGE_NOACCESS */)) return ST_INVALID_PARAMETER;
         if (replace && !*base) return ST_INVALID_PARAMETER;
         return ST_NOT_SUPPORTED;
+    }
+    if (pid) {   /* another process: an upper limit can be placed there; a lower one or an alignment not (yet) */
+        if (req.LowestStartingAddress || req.Alignment) return ST_NOT_SUPPORTED;
+        return alloc_remote(pid, base, size, type, prot, (uintptr_t)req.HighestEndingAddress);
     }
     return alloc_ex(base, size, type, prot, req);
 }

@@ -868,6 +868,24 @@ uint32_t tt_spawn_token_blob(uint8_t *buf, uint32_t cap);
 void tt_token_adopt(const uint8_t *blob, uint32_t size, bool impersonation);
 void tt_token_release(void *token);
 #define TT_TOKEN_BLOB_MAX 8192
+/* virtual memory without a TEB (kernel32.cpp; *err / the result: a Win32 error), and the same in another Titania
+ * process through its handle broker (hbroker.cpp) */
+void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *err);
+void *tt_virtual_alloc_placed(SIZE_T size, DWORD type, DWORD prot, uintptr_t lo, uintptr_t hi, size_t align);
+DWORD tt_virtual_protect(void *addr, SIZE_T size, DWORD prot, DWORD *old);
+NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type);
+SIZE_T tt_virtual_query(const void *addr, void *mbi, SIZE_T len, DWORD *err);
+/* MEMORY_BASIC_INFORMATION of either runtime (a 64-bit process answers a 32-bit one and the other way round) */
+struct tt_vm_mbi { uint64_t base, alloc_base, size; uint32_t alloc_prot, state, protect, type; };
+enum { TT_VM_ALLOC = 1, TT_VM_FREE = 2, TT_VM_PROTECT = 3, TT_VM_QUERY = 4, TT_VM_HCOUNT = 5 };
+/* op in process pid: 0 or the Win32 error. hi: ALLOC's highest address (0: any; a 32-bit caller gets memory below
+ * 4 GiB); out: ALLOC's address, PROTECT's old protection, HCOUNT's count */
+DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type, DWORD prot, uint64_t hi, uint64_t *out, struct tt_vm_mbi *mbi);
+/* the process a memory call names (kernel32.cpp): 0 and *pid (0: this process), or the Win32 error (not a process
+ * handle, `need` not granted) */
+DWORD tt_vm_target(HANDLE process, DWORD need, pid_t *pid);
+NTSTATUS tt_vm_status(DWORD err, int op);   /* a memory call's Win32 error as the Nt call's status (kernel32.cpp) */
+bool tt_vm_mbi_native(const struct tt_vm_mbi &v, void *mbi);   /* as our MEMORY_BASIC_INFORMATION: false beyond our reach */
 DWORD tt_process_il(void);                    /* the integrity RID of this process's token (security.cpp) */
 void tt_spawn_wait_setup(HANDLE process);     /* spawn.cpp: a new child's address space is set up (no-op for others) */
 #define TT_SPAWN_ELEVATED 1

@@ -18,6 +18,9 @@
  * The listener is a native thread: it allocates handles and objects, which touch no TEB.
  * THREAD does a call on our primary thread for the parent that holds its handle from CreateProcess (suspend, resume,
  * context, terminate; a context travels as a second packet in both directions, same runtime only).
+ * VM does VirtualAllocEx/VirtualFreeEx/VirtualProtectEx/VirtualQueryEx (and the Nt calls) in this process for another
+ * one, which checked its handle's rights (Chromium's sandbox sets its suspended target up this way: thunk memory, ntdll
+ * patched through PAGE_WRITECOPY; overlays and injectors open processes they did not start).
  */
 #include "titania.h"
 #include <errno.h>
@@ -49,9 +52,12 @@ uint64_t tt_pidns_id(void);
 bool tt_other_runtime_candidates(char cand[4][PATH_MAX]);   /* process.cpp */
 extern bool tt_xembed_serve(int sock, uint32_t child, uint32_t parent, pid_t peer);   /* xwindow.cpp */
 extern bool tt_xembed_serve_info(uint32_t child, void *out, size_t n);
+uintptr_t tt_max_app_address(void);   /* kernel32.cpp */
 
 namespace {
-enum { HB_PUT = 1, HB_GET = 2, HB_CLOSE = 3, HB_WININFO = 4, HB_WINPRESENT = 5, HB_WINMSG = 6, HB_THREAD = 7, HB_WINEMBED = 8 };
+enum { HB_PUT = 1, HB_GET = 2, HB_CLOSE = 3, HB_WININFO = 4, HB_WINPRESENT = 5, HB_WINMSG = 6, HB_THREAD = 7, HB_WINEMBED = 8, HB_VM = 9 };
+/* HB_VM: m.handle the call (TT_VM_*), m.access the runtime's machine; the request and the answer in m.path */
+struct hb_vm { uint64_t addr, size, hi; uint32_t type, prot, old, err, il, pad; tt_vm_mbi mbi; };
 struct hb_msg {
     uint32_t op, handle, flags, access;   /* flags: 1 inheritable, 2 close the source (GET) */
     int32_t status;                       /* reply: 0 or a Win32 error */
@@ -338,6 +344,62 @@ bool serve(int c, bool need_pidfd)
         if (!send_msg(c, r, -1)) return false;
         if (!r.status && m.handle == TT_MT_GETCTX) send(c, &ctx, sizeof ctx, MSG_NOSIGNAL);
         return false;
+    }
+    case HB_VM: {
+        /* any Titania process of the user (its rights are checked on its side, by its process handle, as Windows checks
+         * the handle; review 145 F3), not one of a lower integrity level than ours (a sandbox target cannot change its
+         * broker). The request's sender was checked above (a Titania process of the user, review 141 S1); a request is
+         * one record each way (the arguments and the answer in path). Not a boundary: Linux lets any process of the
+         * user write ours */
+        if (m.access != 0x8664u && m.access != 0x14Cu) { r.status = ERROR_NOT_SUPPORTED; break; }
+        hb_vm q; memcpy(&q, m.path, sizeof q);
+        if (q.il < tt_process_il()) { r.status = ERROR_ACCESS_DENIED; break; }
+        /* a request whose caller gave up (it timed out while we were stopped, NtSuspendProcess) is not carried out
+         * late: it has been told it failed (review 145 F5) */
+        if (m.handle != TT_VM_QUERY && m.handle != TT_VM_HCOUNT) {
+            pollfd x = { c, POLLRDHUP, 0 };
+            if (poll(&x, 1, 0) > 0 && (x.revents & (POLLRDHUP | POLLHUP | POLLERR))) { r.status = ERROR_ACCESS_DENIED; break; }
+        }
+        hb_vm a = {};
+        DWORD err = 0;
+        uint64_t hi = q.hi;
+        if (m.access == 0x14Cu && (!hi || hi > 0xFFFFFFFFull)) hi = 0xFFFFFFFFull;   /* a 32-bit caller: what it can address */
+        void *addr = (void *)(uintptr_t)q.addr;
+        if (q.addr != (uint64_t)(uintptr_t)q.addr || q.size != (uint64_t)(SIZE_T)q.size) err = ERROR_INVALID_PARAMETER;
+        else switch (m.handle) {
+        case TT_VM_ALLOC: {
+            void *p = NULL;
+            if (!addr && hi && hi < (uint64_t)tt_max_app_address()) {
+                p = tt_virtual_alloc_placed((SIZE_T)q.size, q.type | 0x2000 /* MEM_RESERVE */, q.prot, 0x10000, (uintptr_t)hi, 0);
+                if (p == (void *)-1) p = tt_virtual_alloc(addr, (SIZE_T)q.size, q.type, q.prot, &err);   /* no pools: anywhere, checked below */
+                else if (!p) err = ERROR_NOT_ENOUGH_MEMORY;
+            } else p = tt_virtual_alloc(addr, (SIZE_T)q.size, q.type, q.prot, &err);
+            if (p && hi && (uint64_t)(uintptr_t)p + q.size - 1 > hi) {   /* above what the caller can use */
+                if (!addr) tt_virtual_free(p, 0, 0x8000 /* MEM_RELEASE */);
+                p = NULL; err = ERROR_NOT_ENOUGH_MEMORY;
+            }
+            a.addr = (uint64_t)(uintptr_t)p;
+            break;
+        }
+        case TT_VM_FREE: {
+            NTSTATUS st = tt_virtual_free(addr, (SIZE_T)q.size, q.type);   /* (MEM_RELEASE with a size: STATUS_INVALID_PARAMETER) */
+            err = !st ? 0 : st == (NTSTATUS)0xC000000D ? ERROR_INVALID_PARAMETER : 487 /* ERROR_INVALID_ADDRESS */;
+            break;
+        }
+        case TT_VM_PROTECT: { DWORD old = 0; err = tt_virtual_protect(addr, (SIZE_T)q.size, q.prot, &old); a.old = old; break; }
+        case TT_VM_QUERY: {
+            struct { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(pad0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(pad1) } mb;
+            if (!tt_virtual_query(addr, &mb, sizeof mb, &err)) { if (!err) err = ERROR_INVALID_PARAMETER; break; }
+            a.mbi.base = (uintptr_t)mb.BaseAddress; a.mbi.alloc_base = (uintptr_t)mb.AllocationBase; a.mbi.size = mb.RegionSize;
+            a.mbi.alloc_prot = mb.AllocationProtect; a.mbi.state = mb.State; a.mbi.protect = mb.Protect; a.mbi.type = mb.Type;
+            break;
+        }
+        case TT_VM_HCOUNT: a.addr = (uint64_t)tt_handle_enum(NULL, 0, false); break;
+        default: err = ERROR_INVALID_PARAMETER;
+        }
+        a.err = err;
+        memcpy(r.path, &a, sizeof a);
+        break;
     }
     default: r.status = ERROR_INVALID_PARAMETER;
     }
@@ -751,4 +813,24 @@ int tt_hbroker_window_embed(pid_t pid, uint32_t child, uint32_t parent)
     int err = call(pid, m, -1, &r, &fd, &s);
     if (fd >= 0) close(fd);
     return err ? -1 : s;
+}
+
+/* a memory call in process pid (TT_VM_*, include/titania.h) */
+DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type, DWORD prot, uint64_t hi, uint64_t *out, tt_vm_mbi *mbi)
+{
+    static_assert(sizeof(hb_vm) <= sizeof(((hb_msg *)0)->path), "HB_VM in the message");
+    hb_msg m = {}; m.op = HB_VM; m.handle = (uint32_t)op; m.access = TT_64 ? 0x8664u : 0x14Cu;
+    hb_vm q = {}; q.addr = addr; q.size = size; q.hi = hi; q.type = type; q.prot = prot; q.il = tt_process_il();
+    memcpy(m.path, &q, sizeof q);
+    hb_msg r; int fd;
+    DWORD err = (DWORD)call(pid, m, -1, &r, &fd);
+    if (fd >= 0) close(fd);
+    /* gone, unreachable, or no answer in time (stopped): no access to it. A request it had not read yet is not carried
+     * out when it reads it (the server sees we left) */
+    if (err) return err == ERROR_INVALID_HANDLE || err == 109 /* ERROR_BROKEN_PIPE */ || err == 1460 ? ERROR_ACCESS_DENIED : err;
+    hb_vm a; memcpy(&a, r.path, sizeof a);
+    if (a.err) return a.err;
+    if (out) *out = op == TT_VM_PROTECT ? a.old : a.addr;
+    if (mbi && op == TT_VM_QUERY) *mbi = a.mbi;
+    return 0;
 }

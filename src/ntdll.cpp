@@ -839,7 +839,26 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *bu
     }
     case 24: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 1; return ST_SUCCESS; }      /* ProcessSessionInformation */
     case 29: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 0; return ST_SUCCESS; }      /* ProcessBreakOnTermination */
-    case 20: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 64; return ST_SUCCESS; }     /* ProcessHandleCount */
+    case 20: case 58: {   /* ProcessHandleCount (bug: always 64); ProcessHandleTable: the handle values (Chromium's sandbox closes
+                           * some of them in its target before it locks down; ours only) */
+        if (cls == 20 && !need(4)) return ST_INFO_LENGTH_MISMATCH;
+        if (h != (HANDLE)(LONG_PTR)-1) {
+            DWORD pid, ppid, st; if (NTSTATUS_ e = process_of(h, &pid, &ppid, &st)) return e;
+            if (pid != (DWORD)getpid()) {
+                if (cls == 58) return ST_NOT_SUPPORTED;
+                uint64_t n = 0;   /* (review 145 L5: GetProcessHandleCount of a child failed) */
+                if (NTSTATUS_ e = tt_vm_status(tt_hbroker_vm((pid_t)pid, TT_VM_HCOUNT, 0, 0, 0, 0, 0, &n, NULL), TT_VM_QUERY)) return e;
+                *(ULONG *)b = (ULONG)n;
+                return ST_SUCCESS;
+            }
+        }
+        if (cls == 20) { *(ULONG *)b = (ULONG)tt_handle_enum(NULL, 0, false); return ST_SUCCESS; }
+        std::vector<HANDLE> hs(65536);
+        int n = tt_handle_enum(hs.data(), (int)hs.size(), false);
+        if (!need((ULONG)n * 4)) return ST_INFO_LENGTH_MISMATCH;
+        for (int i = 0; i < n; i++) ((ULONG *)b)[i] = (ULONG)(uintptr_t)hs[i];
+        return ST_SUCCESS;
+    }
     case 36: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; static ULONG cookie; if (!cookie) { if (getrandom(&cookie, 4, 0) != 4) cookie = (ULONG)getpid() * 2654435761u; cookie |= 1; } *(ULONG *)b = cookie; return ST_SUCCESS; }   /* ProcessCookie */
     case 4: {   /* ProcessTimes: KERNEL_USER_TIMES */
         if (!need(32)) return ST_INFO_LENGTH_MISMATCH;
@@ -1060,18 +1079,35 @@ static WINAPI NTSTATUS_ tt_NtWaitForSingleObject(HANDLE h, BOOLEAN alertable, co
 /* ================================================================== virtual memory */
 
 /* NtAllocateVirtualMemory: src/ntdll_vm.cpp */
+/* another process's memory (the handle's rights checked here): through its handle broker, as VirtualFreeEx & co.
+ * (review 145 F4: these ignored the handle and changed the caller's memory). *pid 0: ours */
+static NTSTATUS_ vm_target(HANDLE p, DWORD need, pid_t *pid)
+{
+    DWORD e = tt_vm_target(p, need, pid);
+    return e == ERROR_INVALID_HANDLE ? ST_INVALID_HANDLE : e ? (NTSTATUS_)0xC0000022 /* STATUS_ACCESS_DENIED */ : ST_SUCCESS;
+}
 static WINAPI NTSTATUS_ tt_NtFreeVirtualMemory(HANDLE p, void **base, SIZE_T *size, ULONG type)
 {
-    (void)p;
     if (!base || !size) return ST_INVALID_PARAMETER;
+    pid_t pid;
+    if (NTSTATUS_ st = vm_target(p, 0x8 /* PROCESS_VM_OPERATION */, &pid)) return st;
+    SIZE_T n = type == 0x8000 /* MEM_RELEASE: the whole allocation */ ? 0 : *size;
+    if (pid) return tt_vm_status(tt_hbroker_vm(pid, TT_VM_FREE, (uintptr_t)*base, n, type, 0, 0, NULL, NULL), TT_VM_FREE);
     extern NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type);   /* kernel32.cpp */
     /* (bug: every failure was STATUS_INVALID_PAGE_PROTECTION) */
-    return tt_virtual_free(*base, type == 0x8000 /* MEM_RELEASE: the whole allocation */ ? 0 : *size, type);
+    return tt_virtual_free(*base, n, type);
 }
 static WINAPI NTSTATUS_ tt_NtProtectVirtualMemory(HANDLE p, void **base, SIZE_T *size, ULONG prot, ULONG *old)
 {
-    (void)p;
     if (!base || !size || !old) return ST_INVALID_PARAMETER;
+    pid_t pid;
+    if (NTSTATUS_ st = vm_target(p, 0x8 /* PROCESS_VM_OPERATION */, &pid)) return st;
+    if (pid) {
+        uint64_t o = 0;
+        if (NTSTATUS_ st = tt_vm_status(tt_hbroker_vm(pid, TT_VM_PROTECT, (uintptr_t)*base, *size, 0, prot, 0, &o, NULL), TT_VM_PROTECT)) return st;
+        *old = (ULONG)o;
+        return ST_SUCCESS;
+    }
     FN(vp, "kernel32", VirtualProtect, BOOL (WINAPI *VirtualProtect_t)(void *, SIZE_T, DWORD, DWORD *));
     DWORD o = 0;
     if (!vp(*base, *size, prot, &o)) return (NTSTATUS_)0xC0000045;
@@ -1083,7 +1119,19 @@ static WINAPI NTSTATUS_ tt_NtProtectVirtualMemory(HANDLE p, void **base, SIZE_T 
  * Bug: only class 0; a short buffer and an address beyond user space were both STATUS_INVALID_PARAMETER. */
 static WINAPI NTSTATUS_ tt_NtQueryVirtualMemory(HANDLE p, const void *base, int cls, void *buf, SIZE_T len, SIZE_T *ret)
 {
-    (void)p;
+    pid_t pid;
+    if (NTSTATUS_ st = vm_target(p, 0x400 /* PROCESS_QUERY_INFORMATION */, &pid)) return st;
+    if (pid) {   /* another process: MemoryBasicInformation; the other classes are not answered for it (never with ours) */
+        struct MBI_ { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(pad0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(pad1) };
+        if (cls != 0) return ST_NOT_SUPPORTED;
+        if (len < sizeof(MBI_)) return (NTSTATUS_)0xC0000004;
+        if (!buf) return (NTSTATUS_)0xC0000005;
+        tt_vm_mbi v;
+        if (NTSTATUS_ st = tt_vm_status(tt_hbroker_vm(pid, TT_VM_QUERY, (uintptr_t)base, 0, 0, 0, 0, NULL, &v), TT_VM_QUERY)) return st;
+        if (!tt_vm_mbi_native(v, buf)) return ST_INVALID_PARAMETER;
+        if (ret) *ret = sizeof(MBI_);
+        return ST_SUCCESS;
+    }
     if (cls >= 1000) { extern NTSTATUS tt_unixlib_query(int, const void *, void *, SIZE_T, SIZE_T *); return tt_unixlib_query(cls, base, buf, len, ret); }   /* Wine's unix-library classes */
     struct MBI_ { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(pad0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(pad1) };
     const NTSTATUS_ LENGTH_MISMATCH = (NTSTATUS_)0xC0000004, INVALID_ADDRESS = (NTSTATUS_)0xC0000141;
