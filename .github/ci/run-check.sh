@@ -28,7 +28,8 @@ if [ "$M" = build ]; then
 fi
 k() { cat "/proc/sys/kernel/$1" 2>/dev/null || echo -; }
 echo "::notice title=$A runner::kernel $(uname -r), ptrace_scope $(k yama/ptrace_scope), perf_event_paranoid $(k perf_event_paranoid), apparmor userns $(k apparmor_restrict_unprivileged_userns), wmem_default $(cat /proc/sys/net/core/wmem_default)"
-u sh -c "ulimit -n 524288; exec \"\$@\"" sh env TITANIA_CI=1 TITANIA_CI_REDISTS="${CI_REDISTS:-0}" TITANIA_TEST_WESTON=1 TITANIA_DLL_PATH="$DLL" \
+echo "::notice title=$A nofile::$(u sh -c 'echo $(ulimit -n):$(ulimit -Hn)')"   # TEMP
+u sh -c "ulimit -n \$(ulimit -Hn); exec \"\$@\"" sh env TITANIA_CI=1 TITANIA_CI_REDISTS="${CI_REDISTS:-0}" TITANIA_TEST_WESTON=1 TITANIA_DLL_PATH="$DLL" \
     sh -c "cd '$W' && make $AR check QUIET=1" >"$R/console-$A.log" 2>&1
 echo "make check $A rc=$?"; tail -3 "$R/console-$A.log"
 [ -f "$W/$B/test-logs/run.log" ] || { echo "no $B/test-logs/run.log"; tail -40 "$R/console-$A.log"; }
