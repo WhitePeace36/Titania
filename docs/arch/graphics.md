@@ -323,3 +323,33 @@ still executing. The driver then crashes reading freed memory. Wine's slower thr
 creation usually hides it. Fixed upstream in DXVK master 736e80b ("Defer queue thread
 initialization": the threads start at the end of the constructor), which `make deps` and the
 PKGBUILD pin; Titania no longer carries a patch.
+
+## DirectComposition (`src/dcomp.cpp`, topic 107)
+
+Devices (`IDCompositionDevice`, `IDCompositionDesktopDevice`/`Device2`, `Device3` as tear-offs of one
+object), targets on windows of ours, visual trees (`IDCompositionVisual` through `Visual3`), rectangle
+clips, surfaces and virtual surfaces (a D3D11 texture of ours on the rendering device, handed out by
+`BeginDraw`) and composition swapchains. A target's tree is composed into a DXVK swapchain of dcomp's
+own on the target window, so the window's usual path shows it (also embedded and nested in another
+process's window: Chromium's GPU process). Items carry their 2D affine transform, clip bounds and
+inherited opacity: plain BGRA ones (whole pixels, no scale, opaque or at the bottom) are copied, the
+rest (and other formats) drawn as quads with premultiplied blending in a device context state of
+dcomp's own (`SwapDeviceContextState`; shaders precompiled to DXBC, `src/dcomp_quad.inc`).
+- Composition swapchains are dcomp's: DXVK has none (E_NOTIMPL, or a "dummy" one nobody shows), so
+  the first `DCompositionCreateDevice*` puts dcomp's `CreateSwapChainForComposition` into that one
+  entry of the loaded `dxgi.dll` factory class's vtable (only when the entry is dxgi.dll's own). With
+  a D3D11 device it makes an `IDXGISwapChain4` whose buffer 0 is a texture of ours; `Present`/`Present1`
+  copy it (the dirty rectangles) to a front texture and compose the targets showing the swapchain on
+  the presenting thread, with its sync interval. Other devices (a D3D12 queue) get DXVK's answer. A
+  visual takes only these swapchains as content (a window's swapchain is refused).
+- `Commit` composes the targets whose tree changed since they were composed; the target's present
+  runs outside dcomp's lock; a surface between `BeginDraw` and `EndDraw` holds its target's compose
+  back to the next `Commit`. Frame statistics follow the focus window's output.
+- `TITANIA_DCOMP=0`: `DCompositionCreateDevice*` return E_NOTIMPL (Chromium then presents to its window).
+- Not composed: 3D transforms, effects, animations, rounded clip corners, clips of rotated visuals
+  (their bounding boxes), HDR metadata, YUV swapchains; transform/effect/animation objects, surface
+  factories, `CreateSurfaceFromHandle/Hwnd` and `Scroll` are E_NOTIMPL; `IDCompositionDevice4`+ is not
+  offered.
+- WebView2 (runtime 158): with its GPU compositor and with the software one (`--disable-gpu`, Edge's
+  `ForceSWDCompWhenDCompFallbackRequired` path: a WARP device, a composition swapchain, `Present1`)
+  the page is on screen, every pixel of the host's client area (`tests/webview2.c show`).

@@ -277,9 +277,21 @@
   screen comes back as `XE_ORIGIN`, so E's `GetWindowRect`/`ClientToScreen` are screen coordinates
   (they were parent-relative). Measured (headless Weston GL, RADV, FIFO): a child's Vulkan frame
   takes as long to the screen as one presented into another process's toplevel (present-to-display
-  72.8 ms avg with 5 queued images, both; same 61 fps). Not yet: swapchains on a descendant of E
-  (only E itself), a swapchain of a third process on E (Chromium's GPU process into the browser's
-  child window: it reaches E's process, whose window has no surface), custom cursor images (sent as
+  72.8 ms avg with 5 queued images, both; same 61 fps). A top-level window re-parented into another
+  process's window (`SetParent`, `SetWindowLong` `WS_CHILD`: Chromium's browser window) drops its
+  own xdg_toplevel (its EGL surface first; one with a Wayland Vulkan surface keeps it, unmapped) and is
+  embedded like E; back on the desktop it gets one again. **Nested children** (topic 107): a window W
+  of a third process C under a window H of E's process (E or a descendant of E) is composed by P's
+  process too. C's `HB_WINEMBED` reaches E's process, which asks P's broker for a channel on C's
+  behalf on a worker thread (`HB_WINEMBED` flags 2, vouched by E). P's process checks that E is
+  embedded there by that process, that H lies under E in E's process (asked of it), and that C itself
+  is asking for exactly this channel (`HB_WINASK`, asked of C: a voucher cannot name another
+  process's window); a nested channel never replaces a direct one, counts against the voucher too,
+  and ends with C (its start time); depth <= 8. C gets that connection as the broker reply's fd and
+  learns the composing process from the socket (`SO_PEERCRED`), so W's frames, swapchains and input
+  go straight between C and P's process. E's process reports H's client area and clip inside E
+  (`XE_SUBCLIENT`); W's subsurface is stacked above E's, clipped to E's visible part, removed with E.
+  Measured: a third process's swapchain on W 62.5 fps paced. Not yet: swapchains on a descendant of E (only E itself), custom cursor images (sent as
   the arrow), IME, GDI on another process's window.
 - **WinEvent hooks** (`SetWinEventHook`, user32.cpp; session table in xwindow.cpp): Titania's windows
   generate `EVENT_OBJECT_CREATE/DESTROY/SHOW/HIDE/NAMECHANGE/LOCATIONCHANGE`, `EVENT_SYSTEM_FOREGROUND`

@@ -83,7 +83,7 @@ What changed for them:
   - `DCompositionCreateDevice3` still returns E_NOTIMPL and stays that way for now: Chromium treats
     it as "no DirectComposition" and is fully functional. Real DComp would only buy overlays and
     video planes, and Chromium's DComp path needs `SetParent` of a GPU-process child window into the
-    browser's window across processes, which Titania does not have yet.
+    browser's window across processes, which Titania did not have yet (both exist since topic 107).
   - Credential Manager (`src/credman.cpp`): CredRead/Write/Delete/Enumerate (W/A), CredFree,
     CredGetSessionTypes on the Secret Service through libsecret (dlopen), with an encrypted 0600
     file in the prefix when no Secret Service answers (`TITANIA_CREDENTIALS=file|secret-service`
@@ -107,12 +107,14 @@ What changed for them:
    `SetWindowPos`/`ShowWindow` across processes work (topic 104, arch/window.md "Windows of
    other processes"); an embedded child of another process is shown in its parent's surface (GDI
    and its own swapchains), gets mouse and keyboard input there and has screen coordinates (topic
-   104b). Missing: a third process presenting into such a child (Chromium's GPU process into the
-   browser's child window), swapchains on the child's descendants, custom cursor images over it,
-   IME. WebView2 (re-probed 2026-12-03, see item 5): with `--no-sandbox` the page loads and its
-   script answers, with or without `--disable-direct-composition`; the GPU process's
-   "Intermediate D3D Window" is a child of the browser's embedded window (a second level of
-   embedding), which is not composed yet, so what it draws is not checked. GDI and OpenGL on another process's window, and swapchains on a
+   104b), and so is a third process's window under it (topic 107: Chromium's GPU process under the
+   browser's window). Missing: swapchains on the child's descendants, custom cursor images over it,
+   IME. WebView2 (runtime 158, `TITANIA_UAC=1`, `tests/webview2.c show`): the page is on screen
+   (every pixel of the host's client area, compositor screenshot) on Chromium's GPU compositor and
+   on its software one through DirectComposition (`--disable-gpu`: Edge's
+   ForceSWDCompWhenDCompFallbackRequired path, which hit `CHECK_EQ(hr, E_ACCESSDENIED)` at the first
+   resize while DComp was E_NOTIMPL); with topic 145's sandbox, `tests/webview2_sandbox.sh` 15 of 15
+   runs without a GPU process failure. GDI and OpenGL on another process's window, and swapchains on a
    child HWND of another process (presentation goes to top-level windows only, like local Vulkan
    presentation). Remote swapchains are 64-bit only (the 32-bit Vulkan thunks would need the
    swapchain structures converted) and need dmabuf export + sync-fd import on the GPU.
@@ -122,9 +124,10 @@ What changed for them:
    multi-plane/DCC modifiers are skipped). A window that stops getting frame callbacks (occluded)
    is paced at 10 Hz so the presenter never blocks for good; frames for a window that is not shown
    are given back at once (unpaced).
-3. **DirectComposition.** Not implemented (E_NOTIMPL, `src/hresult_stubs.cpp`; topic 107, not
-   landed); see round 16-chromium above for why that is
-   fine for Chromium today. Worth doing with cross-process `SetParent`, for overlays/video planes.
+3. **DirectComposition** (topic 107, arch/graphics.md): devices, targets, visual trees, surfaces and
+   composition swapchains (Titania's own: DXVK has none), composed into the target window; Chromium's
+   software and GPU compositors use it. Not done: effects, animations, 3D transforms,
+   `IDCompositionDevice4`+ (composition textures, presentation manager: video overlays fall back).
 4. Chromium logs `WSALookupServiceBegin failed with: 10108` (NLA network list, harmless) and
    V8 rejects `--scavenger_direct_old_allocation` (a Chromium flag mismatch, not Titania).
 5. **Microsoft Edge WebView2** (round 79; runtime 158.0.4370.45, SDK 1.0.4370.26, `tests/webview2.c`).
@@ -160,10 +163,10 @@ What changed for them:
      | none | fails: `GPU process launch failed: error_code=49` (Chromium's sandbox), the controller is created, then its render process exits (`ProcessFailed` kind 1) after 0.3 s |
      | `--no-sandbox` without `TITANIA_UAC=1` (elevated host) | fails: the render process exits (kind 1) after 1.6 s |
      So cross-process `SetParent`/`SetWindowPos` (topic 104, 104b; `ERROR_INVALID_WINDOW_HANDLE` and
-     controller `0x80070578` in round 79) are no longer the blocker. Still open: the elevated-host path, the nested embedding (the GPU
-     process's window inside the embedded browser window: the page's pixels are not verified) and
-     DirectComposition (topic 107, not landed); visual hosting
-     (`CreateCoreWebView2CompositionController`) needs DirectComposition (item 3).
+     controller `0x80070578` in round 79) are no longer the blocker. Since topic 107 (nested
+     embedding of the GPU process's window, DirectComposition) the page is on screen (item 2).
+     Still open: the elevated-host path; visual hosting (`CreateCoreWebView2CompositionController`)
+     needs DComp visuals across processes (`CreateSurfaceFromHandle`), not implemented.
    - Chromium's sandbox (topic 145): works with the default sandbox, no `--no-sandbox`
      (`tests/webview2_sandbox.sh`: controller, navigation and script result in under 1 s on Weston).
      Fixed for it: token handles duplicated with their rights, `TokenIntegrityLevel`,
@@ -171,9 +174,8 @@ What changed for them:
      thread, `VirtualAllocEx`/`VirtualProtectEx`/`VirtualQueryEx`/`VirtualFreeEx` on the child (they
      acted on the caller), `WriteProcessMemory` to read-only pages, `ProcessHandleTable`. Still not
      enforced: the restricted token, integrity level, job and mitigation policies are recorded, not
-     Linux isolation; the targets are as able as any process of the user. The GPU process sometimes
-     stops at a CHECK (msedge.dll+0xc30f041) after `vkCreateDevice`: 4 runs in 10 with the sandbox,
-     1 in 10 without (3 Dec): not investigated. The 32-bit runtime's Nt exports are its own code,
+     Linux isolation; the targets are as able as any process of the user. With topic 107's own DComp swapchain the GPU process
+     CHECK seen before (msedge.dll+0xc30f041) did not occur (0 in 15 runs with the sandbox, 3 Dec). The 32-bit runtime's Nt exports are its own code,
      mapped where the system puts it in each process: Chromium's interceptions of ntdll (the same
      address in broker and target) would not hold for 32-bit WebView2 (not cached, not tried).
    - EdgeUpdate's service and scheduled tasks are registered but do not run (`Install task failed

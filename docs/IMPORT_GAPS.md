@@ -213,7 +213,7 @@ the way 4Classic's CryptDeriveKey did (claim success, do nothing):
 | src/user32.cpp, user32_ext.cpp | BringWindowToTop, WaitForInputIdle, Dde* client (DdeConnect fails), GetGuiResources |
 | src/misc.cpp | DwmSetWindowAttribute/DwmExtendFrameIntoClientArea (S_OK) |
 | src/oleaut32.cpp | LoadTypeLib (always TYPE_E_CANTLOADLIBRARY), RegisterTypeLib (S_OK, nothing stored), CreateStdDispatch (E_NOTIMPL) |
-| src/hresult_stubs.cpp | StgCreateDocfileOnILockBytes, SHGetPropertyStoreForWindow, DCompositionCreateDevice* (E_NOTIMPL) |
+| src/hresult_stubs.cpp | StgCreateDocfileOnILockBytes, SHGetPropertyStoreForWindow |
 | src/msvcrt_mbcs.cpp | `isleadbyte` (0 for every code page) |
 | src/optional_dlls.cpp | esent Jet* (JET_errFeatureNotAvailable), DXVA2CreateVideoService |
 

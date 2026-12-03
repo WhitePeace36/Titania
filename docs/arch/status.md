@@ -118,10 +118,9 @@ checks on Weston; `make check32` runs the suite as 32-bit programs):
 2. PipeWire route volume for hardware sinks (volume is the node's `Props` today).
 3. 32-bit: ray tracing and descriptor-heap extensions (union selectors in the Vulkan conversion).
 4. GL in child windows at their offset, `WGL_ARB_pbuffer`.
-5. Cross-process windows, the rest: nested embedding (a third process presenting into another
-   process's child window) and DirectComposition. WebView2 loads pages and runs script without them,
-   but only with `--no-sandbox` and a non-elevated host (re-probed 2026-12-03); see
-   [COMPAT.md](../COMPAT.md).
+5. Cross-process windows, the rest: custom cursor images and IME over an embedded child, GDI on
+   another process's window; DirectComposition effects, animations and cross-process surfaces
+   (`CreateSurfaceFromHandle`, WebView2's visual hosting); see [COMPAT.md](../COMPAT.md).
 6. Host-frame DWARF unwinding ([process.md](process.md)), ntsync backend ([sync.md](sync.md)), libdecor fallback for
    decorations on GNOME.
 7. Display validation beyond the test VM's GCN1 GPU: VRR/FreeSync (amdgpu has none for GCN1),
