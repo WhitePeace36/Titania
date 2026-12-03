@@ -1,0 +1,185 @@
+/* The Windows skeleton (gen/skeleton.txt, src/skeleton.cpp) as a program sees it, run by tests/skeleton.sh:
+ *   skeleton.exe            folders, drivers\etc files and registry entries of a fresh Windows 10, in both registry views
+ *   skeleton.exe userdata   writes user data the next start must keep (a changed hosts file, a changed value, a file)
+ *   skeleton.exe kept       the user data is unchanged
+ *   skeleton.exe remove     removes skeleton keys/values (an older prefix lacks them)
+ *   skeleton.exe restored   they are back (a removed value restored, the user's values untouched) */
+#include <stdio.h>
+#include <string.h>
+#include <windows.h>
+#include <sddl.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (error %lu)\n", __LINE__, #c, GetLastError()); fails++; } } while (0)
+
+static const char *const UNINSTALL = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+static const char *const ENVKEY = "System\\CurrentControlSet\\Control\\Session Manager\\Environment";
+
+static BOOL is_dir(const char *p) { DWORD a = GetFileAttributesA(p); return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY); }
+static BOOL is_file(const char *p) { DWORD a = GetFileAttributesA(p); return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY); }
+static LONG get_sz(HKEY root, const char *key, const char *name, DWORD flags, char *out, DWORD n)
+{
+    out[0] = 0;
+    return RegGetValueA(root, key, name, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND | flags, NULL, out, &n);
+}
+static LONG get_dword(HKEY root, const char *key, const char *name, DWORD *out)
+{
+    DWORD n = sizeof *out;
+    return RegGetValueA(root, key, name, RRF_RT_REG_DWORD, NULL, out, &n);
+}
+static BOOL key_exists(HKEY root, const char *key, REGSAM view)
+{
+    HKEY h;
+    if (RegOpenKeyExA(root, key, 0, KEY_READ | view, &h)) return FALSE;
+    RegCloseKey(h);
+    return TRUE;
+}
+static void user_sid(char *out, size_t n)
+{
+    HANDLE tok; BYTE buf[256]; DWORD len; char *s = NULL;
+    out[0] = 0;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return;
+    if (GetTokenInformation(tok, TokenUser, buf, sizeof buf, &len) && ConvertSidToStringSidA(((TOKEN_USER *)buf)->User.Sid, &s)) {
+        snprintf(out, n, "%s", s);
+        LocalFree(s);
+    }
+    CloseHandle(tok);
+}
+
+static void fresh(void)
+{
+    char p[MAX_PATH], v[512], w[512], sid[128];
+    /* folders programs probe */
+    static const char *const dirs[] = {
+        "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs", "C:\\Program Files\\Common Files", "C:\\Program Files (x86)\\Common Files",
+        "C:\\users\\Public\\Documents", "C:\\users\\Public\\Desktop", "C:\\users\\Default\\AppData\\Local",
+        "C:\\Windows\\Fonts", "C:\\Windows\\INF", "C:\\Windows\\Installer", "C:\\Windows\\Microsoft.NET", "C:\\Windows\\servicing",
+        "C:\\Windows\\System32\\drivers\\etc", "C:\\Windows\\System32\\config\\systemprofile", "C:\\Windows\\System32\\spool\\drivers",
+        "C:\\Windows\\System32\\wbem", "C:\\Windows\\System32\\catroot2", "C:\\Windows\\SysWOW64\\wbem",
+    };
+    for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) if (!is_dir(dirs[i])) { printf("FAIL: no folder %s\n", dirs[i]); fails++; }
+    /* the user's known folders, through the profile path */
+    static const char *const user[] = { "3D Objects", "Contacts", "Desktop", "Downloads", "Favorites", "Links", "Music", "Pictures",
+                                        "Saved Games", "Searches", "Videos", "AppData\\LocalLow", "AppData\\Local\\Temp" };
+    CHECK(GetEnvironmentVariableA("USERPROFILE", w, sizeof w) > 0);
+    for (size_t i = 0; i < sizeof user / sizeof *user; i++) {
+        snprintf(p, sizeof p, "%s\\%s", w, user[i]);
+        if (!is_dir(p)) { printf("FAIL: no folder %s\n", p); fails++; }
+    }
+    /* drivers\etc: Windows' files and format (CRLF; the services file names the usual ports) */
+    static const char *const etc[] = { "hosts", "lmhosts.sam", "networks", "protocol", "services" };
+    for (size_t i = 0; i < sizeof etc / sizeof *etc; i++) {
+        snprintf(p, sizeof p, "C:\\Windows\\System32\\drivers\\etc\\%s", etc[i]);
+        if (!is_file(p)) { printf("FAIL: no file %s\n", p); fails++; }
+    }
+    FILE *f = fopen("C:\\Windows\\System32\\drivers\\etc\\services", "rb");
+    CHECK(f != NULL);
+    if (f) {
+        char b[16384]; size_t r = fread(b, 1, sizeof b - 1, f); b[r] = 0; fclose(f);
+        CHECK(strstr(b, "\r\nhttp               80/tcp") != NULL);
+        CHECK(strstr(b, "\r\nhttps             443/tcp") != NULL);
+    }
+    /* 32-bit view of the file system: drivers\etc is not redirected, SysWOW64 has its own folders */
+    CHECK(is_file("C:\\Windows\\System32\\drivers\\etc\\hosts"));
+    /* not there: a name no skeleton entry has (the failure case of the probe) */
+    CHECK(!is_dir("C:\\Windows\\System32\\no-such-folder") && GetLastError() == ERROR_FILE_NOT_FOUND);
+
+    /* registry: Uninstall in both views, the 32-bit one its own key (Wow6432Node) */
+    CHECK(key_exists(HKEY_LOCAL_MACHINE, UNINSTALL, KEY_WOW64_64KEY));
+    CHECK(key_exists(HKEY_LOCAL_MACHINE, UNINSTALL, KEY_WOW64_32KEY));
+    CHECK(key_exists(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths", 0));
+    CHECK(key_exists(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\NET Framework Setup\\NDP", 0));
+    CHECK(key_exists(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0));
+    /* nothing Wine-specific */
+    HKEY h;
+    CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Wine", 0, KEY_READ, &h) == ERROR_FILE_NOT_FOUND);
+    CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Wine", 0, KEY_READ, &h) == ERROR_FILE_NOT_FOUND);
+    /* Windows NT\CurrentVersion: the seeded build and the skeleton's values, in both views */
+    for (int view = 0; view < 2; view++) {
+        DWORD fl = view ? RRF_SUBKEY_WOW6432KEY : RRF_SUBKEY_WOW6464KEY;
+        CHECK(get_sz(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows NT\\CurrentVersion", "CurrentBuild", fl, v, sizeof v) == ERROR_SUCCESS && strlen(v) == 5);
+        CHECK(get_sz(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows NT\\CurrentVersion", "BuildBranch", fl, v, sizeof v) == ERROR_SUCCESS && !strcmp(v, "vb_release"));
+        CHECK(get_sz(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows NT\\CurrentVersion", "CurrentType", fl, v, sizeof v) == ERROR_SUCCESS && !strcmp(v, "Multiprocessor Free"));
+        CHECK(get_sz(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion", "DevicePath", fl, v, sizeof v) == ERROR_SUCCESS && !strcmp(v, "%SystemRoot%\\inf"));
+    }
+    /* REG_EXPAND_SZ where Windows has it */
+    DWORD type = 0, n = sizeof v;
+    CHECK(RegGetValueA(HKEY_LOCAL_MACHINE, ENVKEY, "ComSpec", RRF_RT_ANY | RRF_NOEXPAND, &type, v, &n) == ERROR_SUCCESS && type == REG_EXPAND_SZ &&
+          !strcmp(v, "%SystemRoot%\\system32\\cmd.exe"));
+    /* the profile of the process's user, as the token names it */
+    user_sid(sid, sizeof sid);
+    CHECK(!strncmp(sid, "S-1-5-21-", 9));
+    snprintf(p, sizeof p, "Software\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\%s", sid);
+    DWORD d = 99;
+    CHECK(get_sz(HKEY_LOCAL_MACHINE, p, "ProfileImagePath", 0, v, sizeof v) == ERROR_SUCCESS && !_stricmp(v, w));
+    CHECK(get_dword(HKEY_LOCAL_MACHINE, p, "State", &d) == ERROR_SUCCESS && d == 0);
+    CHECK(get_sz(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList", "ProfilesDirectory", 0, v, sizeof v) == ERROR_SUCCESS &&
+          !strcmp(v, "%SystemDrive%\\users"));
+    CHECK(get_dword(HKEY_LOCAL_MACHINE, "System\\Setup", "SystemSetupInProgress", &d) == ERROR_SUCCESS && d == 0);
+    CHECK(get_dword(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", "EnableLUA", &d) == ERROR_SUCCESS && d == 1);
+    CHECK(get_dword(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced", "HideFileExt", &d) == ERROR_SUCCESS && d == 1);
+    /* a value no skeleton entry has: missing, with the error Windows gives */
+    CHECK(get_dword(HKEY_LOCAL_MACHINE, "System\\Setup", "NoSuchSkeletonValue", &d) == ERROR_FILE_NOT_FOUND);
+    /* the system environment's TEMP does not override the user's (the environment wins over the registry) */
+    CHECK(GetEnvironmentVariableA("TEMP", v, sizeof v) > 0 && _strnicmp(v, w, strlen(w)) == 0);
+}
+
+static const char HOSTS[] = "127.0.0.1 my.host\r\n";
+
+static void userdata(void)
+{
+    FILE *f = fopen("C:\\Windows\\System32\\drivers\\etc\\hosts", "wb");
+    CHECK(f != NULL);
+    if (f) { fputs(HOSTS, f); fclose(f); }
+    f = fopen("C:\\users\\Public\\Documents\\mine.txt", "wb");
+    CHECK(f != NULL);
+    if (f) { fputs("mine", f); fclose(f); }
+    DWORD d = 0;
+    CHECK(RegSetKeyValueA(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced", "HideFileExt", REG_DWORD, &d, 4) == ERROR_SUCCESS);
+    CHECK(RegSetKeyValueA(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows NT\\CurrentVersion", "BuildBranch", REG_SZ, "mine", 5) == ERROR_SUCCESS);
+}
+
+static void kept(void)
+{
+    char b[256] = "", v[64];
+    FILE *f = fopen("C:\\Windows\\System32\\drivers\\etc\\hosts", "rb");
+    CHECK(f != NULL);
+    if (f) { size_t r = fread(b, 1, sizeof b - 1, f); b[r] = 0; fclose(f); }
+    CHECK(!strcmp(b, HOSTS));
+    CHECK(is_file("C:\\users\\Public\\Documents\\mine.txt"));
+    DWORD d = 7;
+    CHECK(get_dword(HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced", "HideFileExt", &d) == ERROR_SUCCESS && d == 0);
+    CHECK(get_sz(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows NT\\CurrentVersion", "BuildBranch", 0, v, sizeof v) == ERROR_SUCCESS && !strcmp(v, "mine"));
+}
+
+static void remove_entries(void)
+{
+    CHECK(RegDeleteKeyExA(HKEY_LOCAL_MACHINE, UNINSTALL, KEY_WOW64_64KEY, 0) == ERROR_SUCCESS);
+    CHECK(!key_exists(HKEY_LOCAL_MACHINE, UNINSTALL, KEY_WOW64_64KEY));
+    HKEY h;
+    CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "System\\Setup", 0, KEY_SET_VALUE, &h) == ERROR_SUCCESS);
+    CHECK(RegDeleteValueA(h, "SystemSetupInProgress") == ERROR_SUCCESS);
+    RegCloseKey(h);
+}
+
+static void restored(void)
+{
+    DWORD d = 7;
+    CHECK(key_exists(HKEY_LOCAL_MACHINE, UNINSTALL, KEY_WOW64_64KEY));
+    CHECK(get_dword(HKEY_LOCAL_MACHINE, "System\\Setup", "SystemSetupInProgress", &d) == ERROR_SUCCESS && d == 0);
+    kept();
+}
+
+int main(int argc, char **argv)
+{
+    const char *mode = argc > 1 ? argv[1] : "";
+    if (!*mode) fresh();
+    else if (!strcmp(mode, "userdata")) userdata();
+    else if (!strcmp(mode, "kept")) kept();
+    else if (!strcmp(mode, "remove")) remove_entries();
+    else if (!strcmp(mode, "restored")) restored();
+    else { printf("unknown mode %s\n", mode); return 2; }
+    if (fails) { printf("%d failure(s)\n", fails); return 1; }
+    printf("SKELETON %s OK\n", *mode ? mode : "FRESH");
+    return 0;
+}

@@ -24,6 +24,7 @@
  */
 #include "titania.h"
 #include "fingerprint.h"
+#include "skeleton.h"
 #include <algorithm>
 #include <map>
 #include <optional>
@@ -109,6 +110,7 @@ struct Registry {
     Key machine, users;
     Key *current_user = nullptr;
     bool loaded = false;
+    bool no_seed = false;                /* titania --check-prefix: the registry as it is, no defaults written */
     bool loading = false;                /* building a tree from files, applying other processes' changes, seeding volatile keys: nothing logged */
     /* "<prefix>/registry.gen", shared by the prefix's processes: a change counter per hive that
      * every write bumps (checking for other processes' changes costs no system call), and at [2]
@@ -1307,6 +1309,33 @@ void seed_identity(Key *m, Key *tk)
     if (!known || ubr != TT_WIN_UBR) set_dword(rv, u"UBR", TT_WIN_UBR);
 }
 void merge_missing(Key *dst, const Key *src);
+/* an entry's key below its hive (HKLM\... or HKCU\...); create: made when missing */
+Key *skeleton_key(const tt_skel_entry &e, bool create)
+{
+    std::string p = tt_skeleton_expand(e.path);
+    Key *root = !strncmp(p.c_str(), "HKCU\\", 5) ? reg.current_user : &reg.machine;
+    return walk(root, utf16(p.c_str() + 5).c_str(), create);
+}
+/* The keys and values of the Windows skeleton (gen/skeleton.txt, src/skeleton.cpp) the registry lacks, once per version of
+ * the list (HKLM\SECURITY\Runtime "Skeleton"): new and existing prefixes; a key or value that exists stays as it is. */
+void seed_skeleton(Key *m, Key *tk)
+{
+    std::string stamp = tt_skeleton_stamp(), have;
+    if (get_sz(tk, u"Skeleton", &have) && have == stamp) return;
+    size_t n;
+    const tt_skel_entry *t = tt_skeleton_entries(&n);
+    for (size_t i = 0; i < n; i++) {
+        const tt_skel_entry &e = t[i];
+        if (*e.owner || (e.kind != TT_SKEL_KEY && e.kind != TT_SKEL_VALUE)) continue;
+        Key *k = skeleton_key(e, true);
+        if (!k || e.kind == TT_SKEL_KEY) continue;
+        u16 name = utf16(e.name);
+        if (has(k, name.c_str())) continue;
+        if (e.type == REG_DWORD) { uint32_t d; memcpy(&d, e.data, 4); set_dword(k, name.c_str(), d); }
+        else set_sz(k, name.c_str(), tt_skeleton_expand(e.data), e.type);
+    }
+    set_sz(tk, u"Skeleton", stamp);
+}
 /* persistent defaults: only written when missing so users/games can change them */
 void seed_defaults()
 {
@@ -1607,6 +1636,7 @@ void seed_defaults()
     seed_shell_folders(walk(m, u"Software\\Wow6432Node", true), common_shell_folders, sizeof common_shell_folders / sizeof *common_shell_folders, false, profile, u"");
     if (migrate) migrate_wow64();
     if (!has(tk, u"Wow64Views")) set_dword(tk, u"Wow64Views", 1);
+    seed_skeleton(m, tk);
 }
 
 void ensure_loaded()
@@ -1622,7 +1652,7 @@ void ensure_loaded()
         reg.boot_id[strcspn(reg.boot_id, "\n")] = 0;
         fclose(b);
     }
-    int gfd = open((std::string(tt_prefix) + "/registry.gen").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    int gfd = open((std::string(tt_prefix) + "/registry.gen").c_str(), O_RDWR | (reg.no_seed ? 0 : O_CREAT) | O_CLOEXEC, 0644);
     if (gfd >= 0) {
         struct stat st;
         if (!fstat(gfd, &st) && (st.st_size >= 4096 || !ftruncate(gfd, 4096))) {
@@ -1641,6 +1671,7 @@ void ensure_loaded()
         hive_unlock(h, false);
     }
     /* the defaults go into the log only where they are missing */
+    if (reg.no_seed) return;
     Txn t0(0), t1(1);
     seed_defaults();
 }
@@ -3004,6 +3035,45 @@ bool tt_reg_private_get(const char16_t *sub, const char16_t *name, uint32_t *dwo
     refresh_all();
     Key *k = walk(&reg.machine, (u16(PRIVATE_KEY u"\\") + sub).c_str(), false);
     return k && (dword ? get_dword(k, name, dword) : get_sz(k, name, sz));
+}
+/* titania --check-prefix (src/skeleton.cpp): the registry as the prefix has it, loaded without the defaults (nothing is
+ * written); true when its skeleton stamp is current */
+bool tt_reg_skeleton_check(void (*report)(const tt_skel_entry &e, int state, const std::string &have))
+{
+    tt::ScopedLock l(reg.lock);
+    reg.no_seed = true;
+    ensure_loaded();
+    size_t n;
+    const tt_skel_entry *t = tt_skeleton_entries(&n);
+    for (size_t i = 0; i < n; i++) {
+        const tt_skel_entry &e = t[i];
+        if (e.kind != TT_SKEL_KEY && e.kind != TT_SKEL_VALUE) continue;
+        Key *k = skeleton_key(e, false);
+        if (!k) { report(e, TT_SKEL_MISSING, ""); continue; }
+        if (e.kind == TT_SKEL_KEY) { report(e, TT_SKEL_OK, ""); continue; }
+        auto it = k->values.find(lower(utf16(e.name)));
+        if (it == k->values.end()) { report(e, TT_SKEL_MISSING, ""); continue; }
+        const Value &v = it->second;
+        if (!strcmp(e.data, "*")) { report(e, TT_SKEL_OK, ""); continue; }
+        std::string have;
+        bool same;
+        if (e.type == REG_DWORD) {
+            uint32_t d = 0, want;
+            memcpy(&want, e.data, 4);
+            same = get_dword(k, utf16(e.name).c_str(), &d) && d == want;
+            have = v.type == REG_DWORD && v.data.size() == 4 ? "dword " + std::to_string(d) : "type " + std::to_string(v.type);
+        } else {
+            DWORD type = 0;
+            bool sz = get_sz(k, utf16(e.name).c_str(), &have, &type);
+            same = sz && type == e.type && have == tt_skeleton_expand(e.data);
+            if (!sz) have = "type " + std::to_string(v.type);
+            else have = "\"" + have + "\"" + (type != e.type ? " (type " + std::to_string(type) + ")" : "");
+        }
+        report(e, same ? TT_SKEL_OK : TT_SKEL_DIFFERS, have);
+    }
+    Key *tk = walk(&reg.machine, PRIVATE_KEY, false);
+    std::string stamp;
+    return tk && get_sz(tk, u"Skeleton", &stamp) && stamp == tt_skeleton_stamp();
 }
 /* stores v unless the value exists (another process stored it first); returns what is stored */
 uint32_t tt_reg_private_dword_once(const char16_t *sub, const char16_t *name, uint32_t v)

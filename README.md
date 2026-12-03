@@ -151,6 +151,11 @@ Microsoft any more; install them from your distribution (Arch: `ttf-ms-fonts` fr
 nothing else: prefixes (`~/.local/share/titania`) and the image cache (up to 4 GiB in
 `~/.cache/titania/images`) are per-user data and stay; uninstall prints how to remove the cache.
 
+A prefix looks like a fresh Windows 10 22H2 x64 install (the folders, `drivers\etc` files and registry entries
+programs look for, listed in `gen/skeleton.txt`); a Titania update adds what is new to existing prefixes at their
+next start without touching what is there. `titania --check-prefix [prefix]` lists what a prefix lacks (useful in
+bug reports).
+
 ### Steam, umu-launcher, Lutris
 
 ```sh

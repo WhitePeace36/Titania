@@ -252,6 +252,11 @@ $(BUILD)/codepage_tables.inc: gen/gen_codepages.py $(wildcard gen/codepages/*.tx
 	python3 gen/gen_codepages.py $@
 $(BUILD)/codepage.o: $(BUILD)/codepage_tables.inc
 
+# the Windows skeleton reference list (gen/skeleton.txt: what a fresh Windows 10 has; src/skeleton.cpp)
+$(BUILD)/skeleton.inc: gen/gen_skeleton.py gen/skeleton.txt | $(BUILD)
+	python3 -I gen/gen_skeleton.py $@ gen/skeleton.txt
+$(BUILD)/skeleton.o: $(BUILD)/skeleton.inc
+
 # Vulkan bridge thunks are generated from the vendored Vulkan headers (third_party/vulkan)
 VK_CORE := third_party/vulkan/vulkan/vulkan_core.h
 # i386: stdcall thunks with Windows <-> Linux struct layout conversion (gen_vulkan32.py)
@@ -292,7 +297,7 @@ DLLTOOL ?= x86_64-w64-mingw32-dlltool
 CLANG_TARGET := x86_64-w64-mingw32
 endif
 CLANG   ?= clang
-TESTS   := hello ansicompat codepage codepage_utf8 appmodel rtl dialog winmm midi mci d3dcompiler proton unixcall steamclient crtext crtconf console comrt dinput cursoricon winhier dbghelp compat atom dirwatch crt pathcch oleaut32 kernelext security msxml ntdll addrspace vm rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdifont gdiwl opengl threads files comm cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync sockmsg sockext sockrobust iphlpapi netprofm winhttpws wininet winhttp schannel authenticode services audio avrt msacm xinput hid display dwm pace combobox filedlg unload mfplat mfwriter marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink shelldefaults credman httpapi crypt32 bcrypt ncrypt xwindow msi msi_patch builtinprog regedit regexe cmdexe wic richedit keyboard rawinput wlhints vcredist_fake webview2_fake vcredist_check redist_load redist_import redist_clr redist_physx redist_vc140 redist_sxsdll regenv redist_dx setupapi sxs redist_sxs redist_msxml exelib dpi dpi_pm dpi_sys msgqueue usp10 anticheat steambridge heapexec syscall perflib webview2 comlocal qwave rasapi32 mfengine amdlibs dshow wmvcore activeds icu netcore_apphost gameinput_os nvapi fingerprint dstorage ddraw d2d1 xusb trayicon wtsapi eventlog dcomp typelib storage tasksched rpcndr debugapi printing d3d10 mmdevapi d3dcompiler_dxbc
+TESTS   := hello ansicompat codepage codepage_utf8 appmodel rtl dialog winmm midi mci d3dcompiler proton unixcall steamclient crtext crtconf console comrt dinput cursoricon winhier dbghelp compat atom dirwatch crt pathcch oleaut32 kernelext security msxml ntdll addrspace vm rpcrt4 shlwapi process iocp pipe shared fiber dwrite comctl32 user32ext gdi gdifont gdiwl opengl threads files comm cxx window vkinfo vkclear d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync sockmsg sockext sockrobust iphlpapi netprofm winhttpws wininet winhttp schannel authenticode services audio avrt msacm xinput hid display dwm pace combobox filedlg unload mfplat mfwriter marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink shelldefaults credman httpapi crypt32 bcrypt ncrypt xwindow msi msi_patch builtinprog regedit regexe cmdexe wic richedit keyboard rawinput wlhints vcredist_fake webview2_fake vcredist_check redist_load redist_import redist_clr redist_physx redist_vc140 redist_sxsdll regenv redist_dx setupapi sxs redist_sxs redist_msxml exelib dpi dpi_pm dpi_sys msgqueue usp10 anticheat steambridge heapexec syscall perflib webview2 comlocal qwave rasapi32 mfengine amdlibs dshow wmvcore activeds icu netcore_apphost gameinput_os nvapi fingerprint skeleton dstorage ddraw d2d1 xusb trayicon wtsapi eventlog dcomp typelib storage tasksched rpcndr debugapi printing d3d10 mmdevapi d3dcompiler_dxbc
 TEST_LIBS := -lqwave -llz32 -lshell32 -limm32 -lwininet -lwinhttp -lsecur32 -lwintrust -lopengl32 -lpdh -lversion -lmsimg32 -lmswsock -liphlpapi -lcomctl32 -ldwrite -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -lcrypt32 -ladvapi32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lhttpapi -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -lwbemuuid -luuid
 test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(BUILD)/tests/wlpeer $(if $(filter i386,$(ARCH)),$(BUILD)/tests/msvceh32.exe $(BUILD)/tests/seh32.exe $(BUILD)/tests/cxxeh64/b-fh3/cxxeh64.exe $(BUILD)/tests/addrspace_laa.exe $(BUILD)/tests/addrspace_gui.exe,$(BUILD)/tests/seh.exe $(BUILD)/tests/vm_lowva.exe $(BUILD)/tests/msvceh64.exe $(BUILD)/tests/cxxeh64/b-fh3/cxxeh64.exe $(BUILD)/tests/msvcp.exe $(BUILD)/tests/msvcp_native/msvcp_native.exe)
 # a native Wayland client standing in for a native application in the clipboard tests (host build for any ARCH)
@@ -791,7 +796,7 @@ d2d1-shaders: src/d2d1_shaders.hlsl
 
 # compile_commands.json for clangd (go to definition, references): the real flags of this ARCH; the
 # generated headers it needs are built first
-compile-commands: $(PROTO_H) $(BUILD)/codepage_tables.inc $(BUILD)/vk_thunks.inc $(BUILD)/gl_thunks.inc
+compile-commands: $(PROTO_H) $(BUILD)/codepage_tables.inc $(BUILD)/skeleton.inc $(BUILD)/vk_thunks.inc $(BUILD)/gl_thunks.inc
 	python3 -I gen/compile_commands.py compile_commands.json $(BUILD) '$(CXX)' '$(CXXFLAGS)' $(SRCS)
 
 clean:

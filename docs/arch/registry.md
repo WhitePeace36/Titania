@@ -27,6 +27,15 @@ new key goes where the deepest existing part of its path is (HKLM on a tie), a d
 user's key first. `HKCU` is `HKU\.Default`; sign-extended predefined
 handles (`0xFFFFFFFF80000002`, as 64-bit code passes them) are normalised.
 
+Defaults (`seed_defaults`, every start; written only where missing): the identity values, Windows NT\CurrentVersion,
+the shell folders, file associations and the rest in code, then the Windows skeleton's keys and values
+(`seed_skeleton`): `gen/skeleton.txt` lists what a fresh Windows 10 22H2 x64 has that programs read (folders and
+files too, created by `src/skeleton.cpp` from `prefix_init`), applied once per version of the list (stamp
+`HKLM\SECURITY\Runtime` `Skeleton`, the files' `.titania-skeleton`), so existing prefixes get new entries at
+their first start. An entry marked `@seed` is made by other code, `@<topic>`/`@redist`/`@gap` by pending work, a
+redistributable or nobody yet; `titania --check-prefix [prefix]` lists what a prefix lacks (loads the registry
+without defaults, writes nothing; exit 1 when something Titania provides is missing).
+
 ## WOW64 views
 
 **WOW64 views** as on Windows 7 and later: a 32-bit process sees `HKLM\Software` through

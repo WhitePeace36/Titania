@@ -1421,6 +1421,11 @@ int main(int argc, char **argv)
             return 1;
 #endif
         }
+        else if (!strcmp(argv[ai], "--check-prefix")) {
+            /* what the prefix lacks of a fresh Windows 10 (src/skeleton.cpp); writes nothing */
+            extern int tt_check_prefix_main(int argc, char **argv, int ai);
+            return tt_check_prefix_main(argc, argv, ai);
+        }
         else if (!strcmp(argv[ai], "--check-exports")) {
             extern int tt_check_exports(void);
             return tt_check_exports();

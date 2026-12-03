@@ -11,7 +11,7 @@ only for tasks on the language rules or overall architecture (day-to-day rules a
   kernel32 (last error, time, NLS, strings, console), kernel32_vm (virtual memory, address space layout),
   kernel32_heap (heaps, Local/Global), kernel32_sysinfo (system information, versions, processor topology);
   process (TEB/PEB, thread list, CreateThread, entry point), process_env (path mapping, prefix, environment,
-  command line), process_suspend (SuspendThread, signal handler, no-suspend regions, thread contexts),
+  command line), skeleton (a fresh Windows' folders/files/keys, gen/skeleton.txt, --check-prefix), process_suspend (SuspendThread, signal handler, no-suspend regions, thread contexts),
   process_thread (priorities, affinity, ExitProcess/TerminateThread)
 - loader.md: ntdll_ldr, actctx, ordinals, optional_dlls, unixlib; loader (loading, imports, TLS, DllMain, steam
   redirect), loader_api (LoadLibrary, GetProcAddress, resources, Ldr*), loader_builtin (builtin registry, API
@@ -65,7 +65,7 @@ only for tasks on the language rules or overall architecture (day-to-day rules a
   (file mappings, SEC_IMAGE sections)
 - Generated, never read (grep only): `src/stub_args.inc`, `src/stub_args_byname.inc` (gen/gen_stub_args.py), `src/icu_exports.inc`,
   `src/authroot_*.h`, `src/{d2d1_shaders,uia_ids,wic_guids}.h`, `src/{ordinals,messages,kernelbase_only}.inc`,
-  `build*/codepage_tables.inc`, `build*/vk_thunks.inc`, `build*/gl_thunks.inc`;
+  `build*/codepage_tables.inc`, `build*/skeleton.inc`, `build*/vk_thunks.inc`, `build*/gl_thunks.inc`;
   also `third_party/`, `deps/`. `.ignore` excludes these from searches; use `rg --no-ignore` when you
   really need them.
 
