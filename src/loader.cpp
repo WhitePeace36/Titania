@@ -161,8 +161,10 @@ static bool apiset_newer_than_reported(const char *lname)
     return !strncmp(lname, "api-ms-win-core-ioring-", 23);   /* IoRing: Windows 11 (22000) */
 }
 
-/* Map a DLL name to the builtin "group" it is served from. API sets resolve to their host. */
-static const char *builtin_group(const char *lname /* lowercase, no .dll */)
+/* Map a DLL name to the builtin "group" it is served from. API sets resolve to their host. A few builtins exist only
+ * while something is installed (mscoree, gameinput, AMD's libraries): present = false names their group without
+ * looking (they are their own group), for the scan of every table below. */
+static const char *builtin_group(const char *lname /* lowercase, no .dll */, bool present = true)
 {
     /* msvcrt.dll (and the old msvcrt20/msvcrt40 OS names), the UCRT: OS components. msvcr70/msvcr71: Microsoft never
      * shipped a redistributable installer for these (programs carried them), so no native runtime can be installed and
@@ -183,17 +185,17 @@ static const char *builtin_group(const char *lname /* lowercase, no .dll */)
     if (!strncmp(lname, "xinput", 6)) return "user32";
     /* the CLR shim (src/mscoree.cpp): a builtin only while the .NET Framework is installed; before that
      * it is a missing DLL, which installs the framework (src/redist.cpp) */
-    if (!strcmp(lname, "mscoree")) { extern bool tt_mscoree_present(void); return tt_mscoree_present() ? "mscoree" : NULL; }
+    if (!strcmp(lname, "mscoree")) { extern bool tt_mscoree_present(void); return !present || tt_mscoree_present() ? "mscoree" : NULL; }
     /* AMD's driver libraries (src/amd_*.cpp). AGS (amd_ags_x64 / amd_ags_x86, shipped by games) is always the
      * builtin: see tt_load_library. ADL (atiadlxx, atiadlxy: one table) and the D3D12 driver extension library
      * amdxc64 exist only where an AMD GPU is, as on Windows, where AMD's driver installs them */
     if (!strcmp(lname, TT_64 ? "amd_ags_x64" : "amd_ags_x86")) return TT_64 ? "amd_ags_x64" : "amd_ags_x86";
     if (!strcmp(lname, "atiadlxx") || !strcmp(lname, "atiadlxy") || (TT_64 && !strcmp(lname, "amdxc64"))) {
         extern bool tt_amd_gpu_installed(void);
-        return tt_amd_gpu_installed() ? (strncmp(lname, "ati", 3) ? "amdxc64" : "atiadlxx") : NULL;
+        return !present || tt_amd_gpu_installed() ? (strncmp(lname, "ati", 3) ? "amdxc64" : "atiadlxx") : NULL;
     }
     /* GameInput's v0 DLL (src/gameinput.cpp): likewise only while Microsoft's GameInput redistributable is installed */
-    if (!strcmp(lname, "gameinput")) { extern bool tt_gameinput_present(void); return tt_gameinput_present() ? "gameinput" : NULL; }
+    if (!strcmp(lname, "gameinput")) { extern bool tt_gameinput_present(void); return !present || tt_gameinput_present() ? "gameinput" : NULL; }
     /* fallback builtins: a native copy (next to the program, TITANIA_DLL_PATH, the prefix) wins. Only names Windows
      * itself has: those of Microsoft's redistributables (d3dcompiler_33..43, XAudio2 2.0-2.7, X3DAudio 1.x, XAPOFX 1.x of
      * the DirectX runtime; vcruntime140/msvcp140 of the VC++ runtime) have no builtin, src/redist.cpp installs them. */
@@ -466,10 +468,13 @@ static void *builtin_lookup_scan(const char *dll, const char *func)
             for (size_t i = 0; i < t->count; i++)
                 if (!strcmp(t->exports[i].name, func)) return t->exports[i].fn;
         }
-    /* group fallback: search every table of the group (kernel32 functions living in ntdll etc.) */
+    /* group fallback: search every table of the group (kernel32 functions living in ntdll etc.). Without looking
+     * whether a conditional builtin is installed: it is its own group, and `group` was asked with the check (bug: a
+     * file system walk for GameInputRedist.dll, about 20 system calls, for every table scan while GameInput was not
+     * installed; under EOS Easy Anti-Cheat's tracing the game's start took so long that the anti-cheat gave up) */
     if (group && !ord)
         for (tt_export_table *t = export_tables; t; t = t->next) {
-            const char *tg = builtin_group(t->dll);
+            const char *tg = builtin_group(t->dll, false);
             if (!tg || strcmp(tg, group)) continue;
             for (size_t i = 0; i < t->count; i++)
                 if (!strcmp(t->exports[i].name, func)) return t->exports[i].fn;
@@ -826,12 +831,14 @@ struct dir_scratch { const tt_export **ex; size_t n, cap; };
 /* the exports builtin_lookup_scan(dll) finds, in its order (first wins) */
 static void scan_order(const char *lname, dir_scratch &sc, bool (*keep)(const char *))
 {
+    /* with the presence check: safe here only because a directory is built for a loaded module, whose conditional
+     * builtin's check already ran (cached true); a new caller for a module not loaded walks the file system (review 207 N3) */
     const char *group = builtin_group(lname);
     for (int pass = 0; pass < 3; pass++)
         for (tt_export_table *t = export_tables; t; t = t->next) {
             bool take = pass == 0 ? !strcmp(t->dll, lname)
                       : pass == 1 ? group && strcmp(group, lname) && !strcmp(t->dll, group)
-                      : group && builtin_group(t->dll) && !strcmp(builtin_group(t->dll), group);
+                      : group && builtin_group(t->dll, false) && !strcmp(builtin_group(t->dll, false), group);   /* as there: no file system look (here: no malloc either) */
             if (!take) continue;
             for (size_t i = 0; i < t->count && sc.n < sc.cap; i++) {
                 const tt_export *e = &t->exports[i];

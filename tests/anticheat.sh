@@ -314,6 +314,14 @@ out=$(run "$EMPTY" TITANIA_EAC=0 EAC_LAUNCHERDIR=/nowhere -- anticheat.exe eacpi
 ck "EOS game: no pid record with TITANIA_EAC=0" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
 out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 -- anticheat.exe eacpid 0)
 ck "no pid record for a program the bootstrapper did not start" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+# 13c. A game the EOS bootstrapper starts must get through its start quickly: the bootstrapper's module gives up after
+#     about a second, and every system call of the thread it traces stops twice. A scan of the builtin tables (each lookup of a name a
+#     DLL's own table lacks, at the start already) asked whether GameInput's redistributable was installed, a walk of
+#     "C:\Program Files\Microsoft GameInput\x64\GameInputRedist.dll" each time (bug: 664 opens of "Program Files" at
+#     every program start without GameInput). Not one now, also for 20 names no builtin has.
+mkdir -p "$TITANIA_PREFIX/drive_c/Program Files"
+out=$(cd "$B/tests" && HOME="$EMPTY" python3 -I ../../tests/dir_opens.py "$TITANIA_PREFIX/drive_c/Program Files" "$R" anticheat.exe lookups 20 2>&1 | tr -d '\r')
+ck "builtin lookups do not walk the file system for GameInput" 'printf "%s" "$out" | grep -q "^OPENS 0$" && printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
 
 # 14. Wine's command line: EOS Easy Anti-Cheat starts its game as "<dir>/wine64-preloader <dir>/wine64 Z:\...\game.exe"
 #     (the names from /proc/self/exe, as Wine's preloader is started). Under a "*-preloader" name the "wine64" loader

@@ -389,6 +389,14 @@ int main(int argc, char **argv)
             CloseHandle(s);
             if (!found) { printf("FAIL parent-listed: parent %lu is not in the snapshot\n", parent); fails++; }
         }
+        else if (!strcmp(argv[i], "lookups") && i + 1 < argc) {   /* names no builtin has: each one a scan of every table */
+            HMODULE k = GetModuleHandleA("kernel32.dll");
+            for (int n = 0, end = atoi(argv[i + 1]); n < end; n++) {
+                char name[48]; sprintf(name, "TitaniaNoSuchExport%d", n);
+                CHECK(!GetProcAddress(k, name) && GetLastError() == ERROR_PROC_NOT_FOUND);
+            }
+            i++;
+        }
         else if (!strcmp(argv[i], "cmdline")) {   /* the process's own view of how it was started; the rest are its arguments */
             char m[MAX_PATH] = "", self[512] = "";
             CHECK(GetModuleFileNameA(NULL, m, sizeof m) > 0);
