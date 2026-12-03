@@ -1577,6 +1577,26 @@ static bool tls_dir_ok(const uint8_t *base, size_t size, const IMAGE_DATA_DIRECT
     return (!t->AddressOfIndex || in(t->AddressOfIndex, 4)) && (!t->AddressOfCallBacks || in(t->AddressOfCallBacks, sizeof(PE_ULONG_PTR)));
 }
 
+/* the image size of a file whose DOS and NT headers map_pe accepted (page-aligned SizeOfImage), 0 unless the headers
+ * and every section lie inside the image and the section table inside the file (STATUS_INVALID_IMAGE_FORMAT);
+ * tests/fuzz/pe_fuzz.cpp runs it on any bytes */
+static size_t pe_image_size(const char *path, const uint8_t *file, size_t fsize)
+{
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)file;
+    const IMAGE_NT_HEADERS_N *nt = (const IMAGE_NT_HEADERS_N *)(file + dos->e_lfanew);
+    const IMAGE_OPTIONAL_HEADER_N *oh = &nt->OptionalHeader;
+    size_t size = (oh->SizeOfImage + 0xFFF) & ~0xFFFul;
+    size_t sec_off = (size_t)dos->e_lfanew + 24 + nt->FileHeader.SizeOfOptionalHeader;
+    size_t sec_end = sec_off + (size_t)nt->FileHeader.NumberOfSections * 40;   /* the section table is read from the image too */
+    if (!size || oh->SizeOfHeaders > size || oh->SizeOfHeaders > fsize || sec_end > fsize || sec_end > size) return 0;
+    const IMAGE_SECTION_HEADER *s = (const IMAGE_SECTION_HEADER *)(file + sec_off);
+    for (int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+        size_t vs = s[i].VirtualSize ? s[i].VirtualSize : s[i].SizeOfRawData;
+        if ((size_t)s[i].VirtualAddress + vs > size) { tt_log("%s: section %d lies outside the image\n", path, i); return 0; }
+    }
+    return size;
+}
+
 static tt_module *map_pe(const char *path, DWORD *err)
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -1609,18 +1629,8 @@ static tt_module *map_pe(const char *path, DWORD *err)
         return bad();
     }
     IMAGE_OPTIONAL_HEADER_N *oh = &nt->OptionalHeader;
-    size_t size = (oh->SizeOfImage + 0xFFF) & ~0xFFFul;
-    {   /* the headers and every section must lie inside the image (STATUS_INVALID_IMAGE_FORMAT) */
-        size_t fsize = (size_t)st.st_size, sec_off = (size_t)dos->e_lfanew + 24 + nt->FileHeader.SizeOfOptionalHeader;
-        size_t sec_end = sec_off + (size_t)nt->FileHeader.NumberOfSections * 40;   /* the section table is read from the image too */
-        if (!size || oh->SizeOfHeaders > size || oh->SizeOfHeaders > fsize || sec_end > fsize || sec_end > size)
-            return bad();
-        const IMAGE_SECTION_HEADER *s = (const IMAGE_SECTION_HEADER *)(file + sec_off);
-        for (int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
-            size_t vs = s[i].VirtualSize ? s[i].VirtualSize : s[i].SizeOfRawData;
-            if ((size_t)s[i].VirtualAddress + vs > size) { tt_log("%s: section %d lies outside the image\n", path, i); return bad(); }
-        }
-    }
+    size_t size = pe_image_size(path, file, (size_t)st.st_size);
+    if (!size) return bad();
     /* address space from the runtime's allocator (kernel32.cpp tt_vm_map: the preferred base may lie in its pools) */
     uint8_t *base = (oh->ImageBase & 0xFFFF) || !oh->ImageBase ? NULL : (uint8_t *)tt_vm_map((void *)oh->ImageBase, size, PROT_READ | PROT_WRITE, 0);
     if (!base) {
@@ -3320,11 +3330,16 @@ static uint8_t *res_image(HMODULE h, size_t *size = nullptr)
     if (size) *size = m->size;
     return m->base;
 }
+static bool res_root_at(uint8_t *base, size_t size, res_ctx *c);
 static bool res_root(HMODULE h, res_ctx *c)
 {
     size_t size = 0;
     uint8_t *base = res_image(h, &size);
-    if (!base) return false;
+    return base && res_root_at(base, size, c);
+}
+/* the tree of an image of size bytes at base (tests/fuzz/pe_fuzz.cpp: any image) */
+static bool res_root_at(uint8_t *base, size_t size, res_ctx *c)
+{
     /* a datafile may be of the other architecture (a .NET Framework assembly is PE32 in any process; the
      * .NET runtime reads its version resource this way): its directories are where its own optional header
      * has them. Bug: the PE32+ layout was assumed, a PE32 file's resources were looked up at a wrong RVA and

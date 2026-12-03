@@ -1,0 +1,52 @@
+# libFuzzer harnesses for the parsers of untrusted files (included by the Makefile; docs/arch/sanitizers.md)
+#   make fuzz            builds every harness into build-fuzz/<name>_fuzz (clang, ASan + UBSan, x86-64)
+#   make fuzz-regress    runs each harness once over tests/fuzz/corpus/<name> and tests/fuzz/regress/<name>
+#   tests/fuzz/run_fuzz.sh [SECONDS] [NAME...]   fuzzes (nice, CPUs 0-3) with the committed seeds
+FUZZ_BUILD := build-fuzz
+FUZZ_CXX   ?= clang++
+FUZZERS    := cab lzx msi_db msi_sql inf rtf lnk asn1 cmsg authenticode wic metafile registry pe
+FUZZ_PKGS  := libcrypto libpng zlib freetype2 fontconfig pixman-1 icu-uc libxml-2.0 wayland-client xkbcommon
+# -fno-sanitize=alignment: x86 loads need no alignment and the parsers read packed structures in place;
+# nonnull-attribute: memcpy(dst, NULL, 0) and the like (an empty vector's data()) are harmless (defined in C2y)
+FUZZ_FLAGS = -std=gnu++20 -fno-exceptions -fno-rtti -g -O1 -fno-omit-frame-pointer -Iinclude -Isrc -Ithird_party/vulkan -Itests/fuzz \
+              -D_GNU_SOURCE -U_FORTIFY_SOURCE -mcx16 -fno-strict-aliasing -ffunction-sections -fdata-sections \
+              -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-sanitize=function,vptr,alignment,nonnull-attribute -Wno-everything \
+              $(shell pkg-config --cflags $(FUZZ_PKGS) 2>/dev/null)
+FUZZ_LIBS  = -Wl,--gc-sections $(shell pkg-config --libs libcrypto libpng zlib 2>/dev/null) -lpthread -ldl -lm
+# the sources each harness links (the others #include theirs)
+FUZZ_OBJS_cab          := cab lzx
+FUZZ_OBJS_lzx          := lzx
+FUZZ_OBJS_msi_db       := msi_db
+FUZZ_OBJS_msi_sql      := msi_db
+FUZZ_OBJS_inf          := msi_db cab lzx
+FUZZ_OBJS_rtf          := richedit_rtf
+FUZZ_OBJS_lnk          := lnk
+FUZZ_OBJS_asn1         :=
+FUZZ_OBJS_cmsg         := crypt_asn1
+FUZZ_OBJS_authenticode := crypt_asn1 msi_db
+FUZZ_OBJS_wic          := wic_formats wic_convert wic_meta wic
+FUZZ_OBJS_metafile     :=
+FUZZ_OBJS_registry     :=
+FUZZ_OBJS_pe           := ntdll_ldr
+# the loader references most of the runtime from code the harness never reaches (process start, Proton,
+# anti-cheat, redistributables): left unresolved, a call there would jump to 0 and show as a crash
+FUZZ_LDFLAGS_pe        := -Wl,--unresolved-symbols=ignore-all
+fuzz_objs = $(patsubst %,$(FUZZ_BUILD)/obj/%.o,$(FUZZ_OBJS_$(1)))
+
+fuzz: $(FUZZERS:%=$(FUZZ_BUILD)/%_fuzz)
+$(FUZZ_BUILD)/obj:
+	mkdir -p $@
+$(FUZZ_BUILD)/obj/%.o: src/%.cpp $(wildcard include/*.h src/*.h) | $(FUZZ_BUILD)/obj
+	$(FUZZ_CXX) $(FUZZ_FLAGS) -fsanitize=fuzzer-no-link -MMD -MP -c -o $@ $<
+$(FUZZ_BUILD)/obj/fuzz_stubs.o: tests/fuzz/fuzz_stubs.cpp tests/fuzz/fuzz_common.h | $(FUZZ_BUILD)/obj
+	$(FUZZ_CXX) $(FUZZ_FLAGS) -c -o $@ $<
+.SECONDEXPANSION:
+$(FUZZ_BUILD)/%_fuzz: tests/fuzz/%_fuzz.cpp tests/fuzz/fuzz_common.h $(FUZZ_BUILD)/obj/fuzz_stubs.o $$(call fuzz_objs,$$*) $(wildcard include/*.h src/*.h)
+	$(FUZZ_CXX) $(FUZZ_FLAGS) -fsanitize=fuzzer -MMD -MP -MF $@.d -o $@ $< $(call fuzz_objs,$*) $(FUZZ_BUILD)/obj/fuzz_stubs.o $(FUZZ_LDFLAGS_$*) $(FUZZ_LIBS)
+-include $(wildcard $(FUZZ_BUILD)/*.d $(FUZZ_BUILD)/obj/*.d)
+# every committed input once (the regression inputs of fixed crashes and the seeds), with the harnesses rebuilt first
+fuzz-regress: fuzz
+	@sh tests/fuzz/run_fuzz.sh regress $(FUZZERS)
+fuzz-clean:
+	rm -rf $(FUZZ_BUILD)
+.PHONY: fuzz fuzz-regress fuzz-clean

@@ -1,0 +1,1 @@
+SELECT * FROM `File` WHERE `File` = ? AND (`Sequence` = 1 OR `Sequence` <> 2) AND `Component_` IS NOT NULL

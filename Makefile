@@ -652,3 +652,4 @@ compile-commands: $(PROTO_H) $(BUILD)/codepage_tables.inc $(BUILD)/vk_thunks.inc
 clean:
 	rm -rf $(BUILD)
 .PHONY: all runtime all32 clean compile-commands d2d1-shaders check check32 check-affected check32-affected test-bins install uninstall deps steam-tool steam-tool-install steam-tool-uninstall
+include tests/fuzz/fuzz.mk

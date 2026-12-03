@@ -1,0 +1,3 @@
+SELECT * FROM `_Tables`
+SELECT * FROM `_Columns`
+SELECT * FROM `_Streams`

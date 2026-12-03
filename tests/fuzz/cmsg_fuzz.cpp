@@ -1,6 +1,6 @@
 /*
  * libFuzzer harness for the CryptMsg decoder (src/crypt_cmsg.cpp), built natively for x86-64 and
- * i386 with AddressSanitizer and UBSan by tests/fuzz/build_cmsg_fuzz.sh.
+ * i386 with AddressSanitizer and UBSan by make fuzz (x86-64) or tests/fuzz/build_cmsg_fuzz.sh.
  *
  * The harness includes crypt_cmsg.cpp itself (its exports are static) and links crypt_asn1.cpp; the
  * few runtime functions they need are stubbed below. The Windows TEB (last error) is a static
@@ -78,9 +78,10 @@ void store_close(void *) {}
 void *store_collection() { return nullptr; }
 void store_coll_add(void *, void *) {}
 bool capi_is_prov(ULONG_PTR h) { return h == FAKE_PROV; }
-EVP_PKEY *capi_prov_key(ULONG_PTR h, DWORD spec) { if (h != FAKE_PROV || !spec) return nullptr; EVP_PKEY_up_ref(leaf_key); return leaf_key; }
+EVP_PKEY *capi_prov_key(ULONG_PTR h, DWORD spec, bool *) { if (h != FAKE_PROV || !spec) return nullptr; EVP_PKEY_up_ref(leaf_key); return leaf_key; }
 bool ncrypt_is_key(ULONG_PTR) { return false; }
 EVP_PKEY *ncrypt_key_pkey(ULONG_PTR) { return nullptr; }
+EVP_CIPHER *cipher_fetch(const char *name) { return EVP_CIPHER_fetch(NULL, name, NULL); }   /* no legacy provider: RC2/RC4/DES fail */
 EVP_PKEY *pkey_from_spki(const SPKI *spki) { if (!spki) return nullptr; EVP_PKEY_up_ref(leaf_key); return leaf_key; }
 }
 

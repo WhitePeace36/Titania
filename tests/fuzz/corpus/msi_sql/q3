@@ -1,0 +1,2 @@
+INSERT INTO `Property` (`Property`, `Value`) VALUES (?, 'v') TEMPORARY
+SELECT * FROM `Property`

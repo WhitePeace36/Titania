@@ -1,0 +1,2 @@
+UPDATE `File` SET `FileSize` = 5, `Component_` = ? WHERE `File` = 'a.dll'
+DELETE FROM `File` WHERE `Sequence` < 2

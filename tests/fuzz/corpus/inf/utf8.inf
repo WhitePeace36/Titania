@@ -1,0 +1,22 @@
+﻿[Version]
+Signature="$Chicago$"
+Class=Füzz
+Provider=%Prov%
+
+[DefaultInstall]
+CopyFiles=Files ; a comment
+AddReg=Reg
+
+[Files]
+a.dll,,,0x10
+"b c.txt" , "x""y" , \
+  continued
+
+[Reg]
+HKLM,Software\Füzz,Value,0x10001,1,2,3
+HKLM,Software\Füzz,Multi,0x10000,"a","b"
+HKLM,Software\Füzz,Bin,1,de,ad,be,ef
+
+[Strings]
+Prov="Titania %10% %%"
+key=1

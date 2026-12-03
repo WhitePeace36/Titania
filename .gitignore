@@ -2,6 +2,7 @@ build/
 *.log
 __pycache__/
 build32/
+build-fuzz/
 deps/
 .claude/worktrees/
 .claude/settings.local.json

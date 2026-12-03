@@ -1,0 +1,6 @@
+[Version]
+Signature=$Windows NT$
+[Sec]
+key = 12, -5, 0x7fffffff, "str"
+[Sec2]
+"quoted key"=;

@@ -242,6 +242,13 @@ if [ -e "$_other/tests/comlocal_server.exe" ] && [ -e "$_other/tests/comlocal_ps
     run "comlocal across architectures (32 <-> 64-bit client and server)" "COMLOCAL OK" env TITANIA_STRICT=1 ../titania comlocal.exe cross
 else skip "comlocal across architectures" "build the other architecture's test-bins"; fi
 run "comlocal: malformed messages from a peer (bounded fuzz) and the private runtime directory checks" "COMLOCAL FUZZ OK" env TITANIA_STRICT=1 taskset -c 0-3 python3 -I ../../tests/comlocal_fuzz.py ../titania
+# the parser harnesses (make fuzz, tests/fuzz/): every committed input once, when they are built and up to date
+# (stale harnesses would test old code, a build-fuzz/ from before a harness was added lacks it: make -q says so)
+if [ ! -d build-fuzz ]; then skip "fuzz-regress" "no build-fuzz (make fuzz)"
+elif ! env -u MAKEFLAGS -u MAKELEVEL make -q fuzz >/dev/null 2>&1; then skip "fuzz-regress" "build-fuzz is out of date or incomplete (make fuzz-regress rebuilds it)"
+else
+    run "fuzz-regress (libFuzzer harnesses of the file parsers: seeds and the inputs of fixed crashes)" "fuzz-regress: .* inputs OK" sh ../../tests/fuzz/run_fuzz.sh regress
+fi
 run "steamclient (Proton's Steam bridge: steamclient exports jump into lsteamclient, DllMain skipped, tier0 via ntdll)" "STEAMCLIENT OK" env TITANIA_STRICT=1 ../titania steamclient.exe
 run "steamclient with PROTON_DISABLE_LSTEAMCLIENT=1" "STEAMCLIENT OK" env PROTON_DISABLE_LSTEAMCLIENT=1 ../titania steamclient.exe disabled
 run "steambridge (Steam bridge setup: ActiveProcess pid of the running Steam, SteamClientDll(64), client DLLs in the prefix; scratch Steam)" "STEAMBRIDGE SH OK" sh ../../tests/steambridge.sh "$PWD/$B"

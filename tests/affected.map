@@ -23,6 +23,21 @@ src/unixlib*            FULL
 gen/*                   FULL
 third_party/*           FULL
 
+# the fuzz harnesses and what they test (their regression run)
+tests/fuzz/*            ^fuzz-regress
+src/cab.cpp             ^fuzz-regress
+src/lzx.cpp             ^fuzz-regress
+src/msi_db.cpp          ^fuzz-regress
+src/setupapi_inf.cpp    ^fuzz-regress
+src/richedit_rtf.cpp    ^fuzz-regress
+src/lnk.cpp             ^fuzz-regress
+src/crypt_asn1.cpp      ^fuzz-regress
+src/crypt_msg.cpp       ^fuzz-regress
+src/crypt_cmsg.cpp      ^fuzz-regress
+src/wic*.cpp            ^fuzz-regress
+src/metafile.cpp        ^fuzz-regress
+src/registry.cpp        ^fuzz-regress
+
 # no test sees these
 *.md                    NONE
 docs/*                  NONE
