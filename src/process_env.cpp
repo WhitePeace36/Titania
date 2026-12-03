@@ -428,6 +428,8 @@ static void prefix_init(void)
     }
     const char *ud[] = { "AppData/Roaming", "AppData/Local/Temp", "Documents", "Saved Games", NULL };
     for (int i = 0; ud[i]; i++) { snprintf(buf, sizeof buf, "%s/drive_c/users/%s/%s", tt_prefix, user_name(), ud[i]); mkdirs(buf); }
+    extern void tt_sxs_prefix_init(const char *prefix);   /* C:\windows\WinSxS and the OS assemblies (src/actctx.cpp) */
+    tt_sxs_prefix_init(tt_prefix);
     extern void tt_fonts_dir_sync(void);
     tt_fonts_dir_sync();
     extern void tt_builtin_programs_install(const char *prefix);

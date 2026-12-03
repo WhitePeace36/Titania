@@ -2,7 +2,10 @@
  * DLL from C:\windows\winsxs, at the version the publisher policy redirects to; FindActCtxSectionString answers for it;
  * CreateActCtx/ActivateActCtx bind private assemblies; a DLL's own manifest (resource 2) binds its imports. The
  * fixtures are laid out by tests/sxs.sh: sxs.exe <manifest of a private assembly's user> <path of sxs_mod.dll>.
- * `sxs.exe vc90`: Microsoft's msvcr90.dll, when the prefix has the VC++ 2008 runtime. Prints SXS OK. */
+ * `sxs.exe vc90`: Microsoft's msvcr90.dll, when the prefix has the VC++ 2008 runtime. Prints SXS OK.
+ * `sxs.exe comctl <manifest>`: a context of a manifest that asks for Microsoft.Windows.Common-Controls 6.0.0.0, as
+ * every themed program's does: the assembly every prefix's WinSxS has (src/actctx.cpp tt_sxs_prefix_init) redirects
+ * comctl32.dll, which is the builtin. Prints COMCTL OK. */
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
@@ -41,6 +44,28 @@ int main(int argc, char **argv)
         BOOL redirected = FindActCtxSectionStringW(0, NULL, ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION, L"msvcr90.dll", &kd);
         printf("VC90 %s abs=%d redirected=%d %s\n", strstr(path, "\\winsxs\\") ? "native" : m ? "builtin" : "missing", pabs ? pabs(-5) : -1, redirected, path);
         return 0;
+    }
+    if (argc > 2 && !strcmp(argv[1], "comctl")) {
+        ACTCTX_SECTION_KEYED_DATA kd;
+        ACTCTXA ac = { sizeof ac }; ac.lpSource = argv[2];
+        HANDLE h = CreateActCtxA(&ac);
+        CHECK(h != INVALID_HANDLE_VALUE);
+        ULONG_PTR cookie = 0;
+        CHECK(ActivateActCtx(h, &cookie));
+        /* topic 214b: no prefix had the assembly ("sxs: Microsoft.Windows.Common-Controls 6.0.0.0 (amd64) is not
+         * installed"), so comctl32.dll was not redirected: ERROR_SXS_KEY_NOT_FOUND */
+        CHECK(find(FIND_ACTCTX_SECTION_KEY_RETURN_HACTCTX, NULL, ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION, L"comctl32.dll", &kd) &&
+              kd.hActCtx == h && kd.ulAssemblyRosterIndex == 2);
+        if (kd.hActCtx == h) ReleaseActCtx(kd.hActCtx);
+        CHECK(!find(0, NULL, ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION, L"comdlg32.dll", &kd) && GetLastError() == ERROR_SXS_KEY_NOT_FOUND);
+        /* the assembly directory has no comctl32.dll: the builtin loads */
+        HMODULE m = LoadLibraryA("comctl32.dll");
+        CHECK(m && GetProcAddress(m, "InitCommonControlsEx") && GetProcAddress(m, "TaskDialogIndirect"));
+        CHECK(DeactivateActCtx(0, cookie));
+        CHECK(!find(0, NULL, ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION, L"comctl32.dll", &kd) && GetLastError() == ERROR_SXS_KEY_NOT_FOUND);
+        ReleaseActCtx(h);
+        if (!fails) printf("COMCTL OK\n");
+        return fails != 0;
     }
     ACTCTX_SECTION_KEYED_DATA kd;
     /* the import was bound to the shared assembly, at the version the policy names (1.0.0.0 -> 1.0.5.0) */

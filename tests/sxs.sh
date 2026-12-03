@@ -100,4 +100,31 @@ cp "$FIX/sxs_fix.dll" "$T/l2/outside/evil/sxsevil.dll"
 out=$(cd "$T/l2/app" && TITANIA_PREFIX=$P "$R" app.exe sxsevil.dll 2>"$T/err")
 ck "a private assembly named ../outside/evil does not bind (its DLL is not found)" 'printf "%s" "$out" | grep -q "^FAILED sxsevil.dll 126" || { printf "%s\n" "$out"; false; }'
 
+# topic 214b: every prefix has C:\windows\WinSxS (Manifests, Catalogs) with the Common-Controls 6.0 assembly of both
+# architectures and its publisher policy (Plutonium's launcher enumerated WinSxS and threw DirectoryNotFoundException).
+P=$T/fresh
+out=$(run "$P" hello.exe 2>&1)
+W=$P/drive_c/windows/winsxs
+ck "a new prefix has WinSxS, WinSxS/Manifests and WinSxS/Catalogs" '[ -d "$W/Manifests" ] && [ -d "$W/Catalogs" ]'
+for a in amd64 x86; do
+    ck "$a Common-Controls 6.0 assembly directory and manifest" 'ls -d "$W"/${a}_microsoft.windows.common-controls_6595b64144ccf1df_6.0.*_none_* >/dev/null 2>&1 &&
+        grep -q "name=\"Microsoft.Windows.Common-Controls\" version=\"6.0.[0-9.]*\" processorArchitecture=\"$a\"" "$W"/Manifests/${a}_microsoft.windows.common-controls_6595b64144ccf1df_6.0.*_none_*.manifest'
+    ck "$a Common-Controls publisher policy (6.0.0.0 and up)" 'grep -q "oldVersion=\"6.0.0.0-6.0" "$W"/Manifests/${a}_policy.6.0.microsoft.windows.common-controls_6595b64144ccf1df_6.0.*_none_*.manifest'
+done
+ck "(the assembly directories hold no DLL: the builtin serves comctl32)" '! ls "$W"/*_microsoft.windows.common-controls_*/comctl32.dll >/dev/null 2>&1'
+# a file that exists is never overwritten; a second start changes nothing
+m=$(ls "$W"/Manifests/${ARCH}_microsoft.windows.common-controls_*.manifest); echo kept >"$m"
+run "$P" hello.exe >/dev/null 2>&1
+ck "an existing manifest is kept" '[ "$(cat "$m")" = kept ] && [ $(ls "$W"/Manifests | wc -l) -eq 4 ]'
+# an older prefix whose WinSxS has another case: no second one, the assembly goes into that one
+P=$T/upper; mkdir -p "$P/drive_c/windows/WinSxS/manifests"; : >"$P/system.reg"
+run "$P" hello.exe >/dev/null 2>&1
+ck "an existing WinSxS of another case gets the assembly and no second directory" '[ ! -e "$P/drive_c/windows/winsxs" ] && [ ! -e "$P/drive_c/windows/WinSxS/Manifests" ] &&
+    ls "$P"/drive_c/windows/WinSxS/manifests/${ARCH}_microsoft.windows.common-controls_*.manifest >/dev/null 2>&1 && [ -d "$P/drive_c/windows/WinSxS/Catalogs" ]'
+P=$T/good
+# a program's manifest asking for Common-Controls 6.0.0.0 (processorArchitecture "*", as themed programs write it)
+printf '<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><dependency><dependentAssembly><assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/></dependentAssembly></dependency></assembly>\n' >"$T/comctl.manifest"
+out=$(run "$P" sxs.exe comctl "$(w "$T/comctl.manifest")")
+ck "Common-Controls 6.0.0.0 resolves through the policy: comctl32.dll redirected, the builtin loads" 'printf "%s" "$out" | grep -q "^COMCTL OK" || { printf "%s\n" "$out" | tail -8; tail -5 "$T/err"; false; }'
+
 [ $fails -eq 0 ] && echo "SXS OK"

@@ -28,6 +28,9 @@
  */
 #include "titania.h"
 #include <sys/stat.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <dirent.h>
 #include <libxml/parser.h>
 #include <libxml/tree.h>
@@ -324,6 +327,81 @@ static std::string winsxs_dir()
 {
     std::string win = child_ci(std::string(tt_prefix) + "/drive_c", "windows");
     return win.empty() ? "" : child_ci(win, "winsxs");
+}
+/* ---- the system's assemblies in WinSxS (every prefix start: new prefixes and older ones without them) ----
+ * Windows keeps C:\Windows\WinSxS with Manifests\ and Catalogs\ on every installation, and in it the assemblies of the
+ * OS. Programs and their installers read it: Plutonium's launcher enumerates WinSxS for x86_microsoft.vc?0.crt_*
+ * (Directory.EnumerateDirectories threw DirectoryNotFoundException in a prefix without it, topic 214b), installers
+ * and detectors look for the Common-Controls assembly. The OS assembly Titania provides is Microsoft.Windows.
+ * Common-Controls 6.0 (its builtin comctl32 is the v6 one): its directory and manifest (amd64 and x86, as a 64-bit
+ * Windows has both) and the publisher policy that sends 6.0.0.0 (what program manifests ask for) to it. The
+ * assembly directory holds no comctl32.dll (system32 holds no builtin DLL either): set_find falls back to the normal
+ * search, which loads the builtin, and FindActCtxSectionString reports comctl32.dll redirected as on Windows. The
+ * VC++ 2005/2008 runtimes come from Microsoft's installers (src/redist.cpp, msi_package.cpp), never from here.
+ * Never overwritten: a file that exists stays. */
+#define TT_COMCTL_ASM_VERSION "6.0.19041.3636"   /* Windows 10 22H2's at the build and UBR of fingerprint.h */
+/* a directory below `dir` in any case, created as `name` when there is none */
+static std::string mkdir_ci(const std::string &dir, const char *name)
+{
+    std::string p = child_ci(dir, name);
+    if (!p.empty()) return p;
+    p = dir + "/" + name;
+    if (mkdir(p.c_str(), 0755) && errno != EEXIST) return "";
+    return p;
+}
+static void write_new(const std::string &path, const std::string &body)
+{
+    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    ssize_t w = write(fd, body.data(), body.size()); (void)w;
+    close(fd);
+}
+/* the key's trailing hash: Windows hashes the identity with its own function; lookups match the identity, so any
+ * stable value does (msi_package.cpp does the same for the assemblies it installs) */
+static std::string key_hash(const std::string &s)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (unsigned char c : s) { h ^= c; h *= 0x100000001b3ull; }
+    char b[17]; snprintf(b, sizeof b, "%016llx", (unsigned long long)h);
+    return b;
+}
+void tt_sxs_prefix_init(const char *prefix)
+{
+    std::string win = child_ci(std::string(prefix) + "/drive_c", "windows");
+    if (win.empty()) return;
+    std::string sxs = mkdir_ci(win, "winsxs");   /* as Titania's msi creates it and its tests read it (Windows: WinSxS; names match in any case) */
+    if (sxs.empty()) return;
+    std::string man = mkdir_ci(sxs, "Manifests");
+    mkdir_ci(sxs, "Catalogs");
+    if (man.empty()) return;
+    static const char tok[] = "6595b64144ccf1df", ver[] = TT_COMCTL_ASM_VERSION;
+    for (const char *arch : { "amd64", "x86" }) {
+        std::string key = std::string(arch) + "_microsoft.windows.common-controls_" + tok + "_" + ver + "_none_";
+        key += key_hash(key);
+        std::string mpath = man + "/" + key + ".manifest";
+        struct stat st;
+        if (stat(mpath.c_str(), &st)) {
+            mkdir_ci(sxs, key.c_str());
+            write_new(mpath, std::string("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n"
+                "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\r\n"
+                "  <assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" version=\"") + ver +
+                "\" processorArchitecture=\"" + arch + "\" publicKeyToken=\"" + tok + "\" language=\"*\"/>\r\n"
+                "  <file name=\"comctl32.dll\"/>\r\n</assembly>\r\n");
+        }
+        std::string pkey = std::string(arch) + "_policy.6.0.microsoft.windows.common-controls_" + tok + "_" + ver + "_none_";
+        pkey += key_hash(pkey);
+        std::string ppath = man + "/" + pkey + ".manifest";
+        if (stat(ppath.c_str(), &st))
+            write_new(ppath, std::string("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n"
+                "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\r\n"
+                "  <assemblyIdentity type=\"win32-policy\" name=\"policy.6.0.Microsoft.Windows.Common-Controls\" version=\"") + ver +
+                "\" processorArchitecture=\"" + arch + "\" publicKeyToken=\"" + tok + "\"/>\r\n"
+                "  <dependency>\r\n    <dependentAssembly>\r\n"
+                "      <assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" processorArchitecture=\"" + arch +
+                "\" publicKeyToken=\"" + tok + "\"/>\r\n"
+                "      <bindingRedirect oldVersion=\"6.0.0.0-" + ver + "\" newVersion=\"" + ver + "\"/>\r\n"
+                "    </dependentAssembly>\r\n  </dependency>\r\n</assembly>\r\n");
+    }
 }
 /* publisher policy: the version the newest policy assembly for <major>.<minor> of this identity
  * redirects `id.version` to (unchanged without one) */
