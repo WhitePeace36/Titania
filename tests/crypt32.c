@@ -2052,6 +2052,45 @@ static void test_capi_rsa(void)
     CHECKERR(CryptReleaseContext(0, 0), ERROR_INVALID_HANDLE);
     CHECK(CryptAcquireContextW(&p, cont, NULL, PROV_RSA_FULL, CRYPT_DELETEKEYSET) && p == 0);
     CHECKERR(CryptAcquireContextW(&p, cont, NULL, PROV_RSA_FULL, CRYPT_DELETEKEYSET), NTE_BAD_KEYSET);
+
+    /* the default (user name) container, the usual "open, else create" sequence, A and machine variants */
+    CryptAcquireContextA(&p, NULL, NULL, PROV_RSA_FULL, CRYPT_DELETEKEYSET);
+    CHECKERR(CryptAcquireContextA(&p, NULL, NULL, PROV_RSA_FULL, 0), NTE_BAD_KEYSET);
+    CHECK(CryptAcquireContextA(&p, NULL, NULL, PROV_RSA_FULL, CRYPT_NEWKEYSET) && p && CryptReleaseContext(p, 0));
+    CHECK(CryptAcquireContextA(&p, "", MS_ENH_RSA_AES_PROV_A, PROV_RSA_AES, 0) && p && CryptReleaseContext(p, 0));
+    CHECK(CryptAcquireContextA(&p, NULL, NULL, PROV_RSA_FULL, CRYPT_DELETEKEYSET) && !p);
+    CryptAcquireContextW(&p, cont, NULL, PROV_RSA_FULL, CRYPT_MACHINE_KEYSET | CRYPT_DELETEKEYSET);
+    CHECK(CryptAcquireContextW(&p, cont, MS_ENHANCED_PROV_W, PROV_RSA_FULL, CRYPT_MACHINE_KEYSET | CRYPT_NEWKEYSET | CRYPT_SILENT) && p && CryptReleaseContext(p, 0));
+    CHECKERR(CryptAcquireContextW(&p, cont, NULL, PROV_RSA_FULL, 0), NTE_BAD_KEYSET);   /* a machine container is not the user's */
+    CHECK(CryptAcquireContextW(&p, cont, NULL, PROV_RSA_FULL, CRYPT_MACHINE_KEYSET | CRYPT_DELETEKEYSET) && !p);
+
+    /* cryptsp.dll (Windows 7+) is where the CryptoAPI lives; programs load it by name (bug: not a builtin,
+     * so LoadLibrary failed and GetProcAddress-based callers reported "CryptAcquireContext failed") */
+    HMODULE sp = LoadLibraryA("cryptsp.dll");
+    CHECK(sp != NULL);
+    if (sp) {
+        typedef BOOL (WINAPI *acq_t)(HCRYPTPROV *, const WCHAR *, const WCHAR *, DWORD, DWORD);
+        typedef BOOL (WINAPI *gr_t)(HCRYPTPROV, DWORD, BYTE *);
+        acq_t acq = (acq_t)GetProcAddress(sp, "CryptAcquireContextW");
+        gr_t gr = (gr_t)GetProcAddress(sp, "CryptGenRandom");
+        BYTE rnd[16] = { 0 }, zero[16] = { 0 };
+        CHECK(acq && gr && acq(&p, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT | CRYPT_SILENT) && p);
+        CHECK(gr && p && gr(p, sizeof rnd, rnd) && memcmp(rnd, zero, sizeof rnd));
+        if (p) CryptReleaseContext(p, 0);
+        CHECK(!GetProcAddress(sp, "NoSuchCryptFunction") && GetLastError() == ERROR_PROC_NOT_FOUND);
+        FreeLibrary(sp);
+    }
+    HMODULE cb = LoadLibraryA("cryptbase.dll");
+    typedef BOOLEAN (WINAPI *rtlgenrandom_fn)(void *, ULONG);
+    rtlgenrandom_fn rgr = cb ? (rtlgenrandom_fn)GetProcAddress(cb, "SystemFunction036") : NULL;
+    CHECK(rgr != NULL);
+    if (rgr) {   /* RtlGenRandom: random bytes (not 32 zeros), a length of 0 is TRUE and writes nothing */
+        BYTE r[32] = { 0 }, z[32] = { 0 }, e[4] = { 0x5a, 0x5a, 0x5a, 0x5a };
+        CHECK(rgr(r, sizeof r) && memcmp(r, z, sizeof r));
+        CHECK(rgr(e, 0) && e[0] == 0x5a && e[3] == 0x5a);
+        CHECK(rgr(e + 1, 1));   /* 1 byte, unaligned */
+    }
+    if (cb) FreeLibrary(cb);
 }
 static void test_ncrypt(void)
 {
