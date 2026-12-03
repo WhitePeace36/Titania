@@ -1779,8 +1779,9 @@ static UINT u16_GetTempFileName(LPCWSTR dir, LPCWSTR pre, UINT unique, WCHAR *ou
     };
     unique &= 0xFFFF;
     if (unique) { put(unique); memcpy(out, name, ((p - name) + 9) * sizeof(WCHAR)); return unique; }
-    unsigned start = (((unsigned)getpid() << 8) + __atomic_add_fetch(&tmpname_counter, 1, __ATOMIC_RELAXED)) & 0xFFFF;
-    if (!start) start = 1;
+    /* 1..0xFFFF without a gap or a double: consecutive calls start at consecutive numbers (bug: "& 0xFFFF", then 0 -> 1,
+     * so the call that wrapped to 0 started at the number a call before it had) */
+    unsigned start = ((((unsigned)getpid() << 8) + __atomic_add_fetch(&tmpname_counter, 1, __ATOMIC_RELAXED)) % 0xFFFF) + 1;
     unsigned u = start;
     for (;;) {
         put(u);
