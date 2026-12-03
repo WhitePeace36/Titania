@@ -1,0 +1,1 @@
+{ global: lib_once; __once_proxy; __cxa_*; local: *; };

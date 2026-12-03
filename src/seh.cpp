@@ -1071,7 +1071,12 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
             size_t ret;   /* a call through a NULL pointer: the caller is at [rsp] (which may be unreadable) */
             if (pc < 0x10000 && tt_peek_word((const size_t *)uc->uc_mcontext.gregs[REG_RSP], &ret)) {
                 tt_module *m = tt_find_module_by_addr((void *)ret);
-                tt_log("  called from %#llx (%s+%#llx)\n", (unsigned long long)ret, m ? m->name : "?", m ? (unsigned long long)(ret - (DWORD64)m->base) : 0ull);
+                Dl_info di;   /* not a Windows module: the host library and its nearest symbol */
+                if (!m && dladdr((void *)ret, &di) && di.dli_fname)
+                    tt_log("  called from %#llx (%s+%#llx, %s)\n", (unsigned long long)ret, di.dli_fname,
+                           (unsigned long long)(ret - (size_t)di.dli_fbase), di.dli_sname ? di.dli_sname : "?");
+                else
+                    tt_log("  called from %#llx (%s+%#llx)\n", (unsigned long long)ret, m ? m->name : "?", m ? (unsigned long long)(ret - (DWORD64)m->base) : 0ull);
             }
         }
         /* a host library's handler of its own faults (recorded by syscall.cpp's sigaction: Titania's stays first) */
