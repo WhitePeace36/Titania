@@ -264,7 +264,13 @@ int main(int argc, char **argv)
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         if (msg.message == WM_MARK && !msg.hwnd) { marked = (LONG)msg.wParam; continue; }
         if (msg.message == WM_LINGER && !msg.hwnd) {   /* a call queued meanwhile must fail, not run on a freed stub */
+            /* lingers at least wParam ms and until the client's next call is queued (an incoming call is a
+             * message posted to COM's window, as on Windows): a fixed sleep let a slow client's call come
+             * after the exit (RPC_S_SERVER_UNAVAILABLE under load) */
+            DWORD t0 = GetTickCount();
+            MSG q;
             Sleep((DWORD)msg.wParam);
+            while (!PeekMessageW(&q, NULL, 0, 0, PM_NOREMOVE | PM_QS_POSTMESSAGE) && GetTickCount() - t0 < 10000) Sleep(10);
             CoUninitialize();
             return 0;
         }

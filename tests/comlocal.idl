@@ -42,7 +42,7 @@ interface ITestCustom : IUnknown {
     HRESULT Expr([in] LONG n, [out, size_is(n + 2)] BYTE *buf);   /* MIDL's expression callback: not marshalled */
     /* the server's thread sleeps (an STA call that takes a while) */
     HRESULT Sleep([in] LONG ms);
-    /* the server's STA sleeps ms after the reply, then ends its apartment (CoUninitialize) */
+    /* the server's STA sleeps ms after the reply and until another call is queued, then ends its apartment (CoUninitialize) */
     HRESULT Linger([in] LONG ms);
     /* arrays behind a top-level pointer (review 103 R1) */
     HRESULT GetArr([out] LONG *pc, [out, size_is(, *pc)] LONG **pp);
