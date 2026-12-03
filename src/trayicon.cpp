@@ -292,6 +292,15 @@ void set_state(int st)
     pthread_cond_broadcast(&state_cond);
     pthread_mutex_unlock(&reg_lock);
 }
+/* the windows that found no notification area are told one is there (after the state changed: they add their
+ * icons as they hear it) */
+void tell_waiters()
+{
+    pthread_mutex_lock(&reg_lock);
+    std::vector<HWND> w; w.swap(taskbar_waiters);
+    pthread_mutex_unlock(&reg_lock);
+    for (HWND h : w) if (taskbar_created) tt_post_native(h, taskbar_created, 0, 0);
+}
 /* RegisterStatusNotifierItem with the watcher there is, without waiting for its answer (a watcher that is
  * slow to answer queries the item meanwhile, which this thread must be free to serve) */
 void register_icon(Icon *ic)
@@ -423,13 +432,9 @@ void handle_mon_signal(DBusMessage *m)
         int after = state_now();
         set_state(after);
         if (!*now || before == after) return;
-        /* a notification area (again): our icons go to it, and the windows that found none are told (after
-         * the state changed: they add their icons as they hear it) */
+        /* a notification area (again): our icons go to it, and the windows that found none are told */
         for (Icon *ic : icons) { if (ic->c) register_icon(ic); else open_icon(ic); }
-        pthread_mutex_lock(&reg_lock);
-        std::vector<HWND> w; w.swap(taskbar_waiters);
-        pthread_mutex_unlock(&reg_lock);
-        for (HWND h : w) if (taskbar_created) tt_post_native(h, taskbar_created, 0, 0);
+        tell_waiters();
         return;
     }
     DBusMessageIter_ it; uint32_t id = 0;
@@ -476,6 +481,9 @@ void open_mon()
     has_kde = has_owner("org.kde.StatusNotifierWatcher");
     has_fd = has_owner("org.freedesktop.StatusNotifierWatcher");
     set_state(state_now());
+    /* a first call that stopped waiting for this answer (a slow bus) left its window waiting: no NameOwnerChanged
+     * will come for a watcher already there */
+    if (state_now() > 0) tell_waiters();
 }
 
 /* ------------------------------------------------------------------ the thread */
