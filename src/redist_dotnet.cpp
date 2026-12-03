@@ -281,7 +281,9 @@ int apphost_kind(const uint8_t *base, const std::string &path, std::string &rc)
 {
     if (!base || memcmp(base, "MZ", 2)) return 0;
     uint32_t pe = *(const uint32_t *)(base + 0x3c);
-    if (pe > 0x1000 || memcmp(base + pe, "PE\0\0", 4)) return 0;
+    /* everything read below up to the data directories lies in the header page (bug: e_lfanew up to 0x1000 read the
+     * signature and the optional header past it, past the image of a one-page program) */
+    if (pe > 0x1000 - 256 || memcmp(base + pe, "PE\0\0", 4)) return 0;
     uint16_t nsec = *(const uint16_t *)(base + pe + 6), optsz = *(const uint16_t *)(base + pe + 20);
     const uint8_t *opt = base + pe + 24;
     bool pe64 = *(const uint16_t *)opt == 0x20B;
