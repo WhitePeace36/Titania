@@ -11,19 +11,37 @@
  * steamapps/common/Proton* (the most recently updated one wins). TITANIA_PROTON=0 disables the
  * integration.
  *
- * Titania ships its own pinned DXVK (patched, packaging/deps.sh) and VKD3D-Proton under
- * <libdir>/titania/{dxvk,vkd3d-proton} (from the build tree: deps/ at the repository root). They
- * come first; an installed Proton's copies are the last fallback, for DLLs Titania does not ship
- * (dxvk-nvapi, d7vk) or when it was installed without them. The order for these DLLs: next to
- * the program, SetDllDirectory/AddDllDirectory, TITANIA_DLL_PATH, Titania's own, Proton's.
+ * Titania ships its own pinned DXVK (patched, packaging/deps.sh), VKD3D-Proton and dxvk-nvapi under
+ * <libdir>/titania/{dxvk,vkd3d-proton,dxvk-nvapi} (from the build tree: deps/ at the repository root).
+ * They come first; an installed Proton's copies are the last fallback, for DLLs Titania does not ship
+ * (d7vk) or when it was installed without them. The order for these DLLs: next to the program,
+ * SetDllDirectory/AddDllDirectory, TITANIA_DLL_PATH, Titania's own, Proton's.
  * TITANIA_BUNDLED=0 skips Titania's own copies (the test runner sets it).
+ *
+ * NVIDIA (as Proton does): nvapi.dll/nvapi64.dll/nvofapi64.dll exist only on an NVIDIA GPU (PCI
+ * vendor 0x10de; TITANIA_DRM_ROOT is the tests' fake /sys/class/drm) or with PROTON_FORCE_NVAPI;
+ * elsewhere they are not found at all, as on Windows without NVIDIA's driver. Then DXVK reports the
+ * GPU as NVIDIA (DXVK_ENABLE_NVAPI=1; otherwise it says AMD, dxgi.nvapiHack). DLSS: the driver's
+ * nvngx.dll, _nvngx.dll and nvngx_update.exe (<libGLX_nvidia's directory>/nvidia/wine, where NVIDIA's
+ * Linux driver puts them; TITANIA_NVNGX_DIR names another one, absolute; 0 = none) are linked into the
+ * prefix's system32 (symbolic links, nothing is copied or written outside the prefix), NVIDIA_WINE_DLL_DIR
+ * names that directory, and the registry has HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore FullPath
+ * (registry.cpp). Reflex in D3D11/D3D12 goes through DXVK's and VKD3D-Proton's ID3DLowLatencyDevice
+ * (VK_NV_low_latency2, passed through by vulkan.cpp); Vulkan games' Reflex needs dxvk-nvapi's Vulkan
+ * layer, a host library: with DXVK_NVAPI_VKREFLEX=1 (its own opt-in) the 64-bit runtime adds Titania's
+ * copy to VK_ADD_IMPLICIT_LAYER_PATH.
  *
  * Proton's switches that apply to Titania (same names, same meaning):
  *   PROTON_USE_WINED3D / PROTON_USE_WINED3D11   ignored: Titania never uses wined3d (logged once)
  *   PROTON_NO_D3D11, PROTON_NO_D3D10             do not provide them (games fall back)
  *   PROTON_NO_D8VK, PROTON_NO_D7VK               ignored for the same reason: d3d8 stays on DXVK, ddraw on d7vk
- *   PROTON_DISABLE_NVAPI, PROTON_FORCE_NVAPI     dxvk-nvapi (default: on NVIDIA GPUs) + DXVK_ENABLE_NVAPI
- *   PROTON_HIDE_NVIDIA_GPU / _AMD_ / _INTEL_GPU  DXVK reports another vendor (dxgi.hide*Gpu)
+ *   PROTON_DISABLE_NVAPI, PROTON_FORCE_NVAPI     dxvk-nvapi (default: on NVIDIA GPUs) + DXVK_ENABLE_NVAPI; forced
+ *                                                also DXVK_NVAPI_ALLOW_OTHER_DRIVERS=1, DXVK_NVAPI_DRIVER_VERSION=99999
+ *                                                and WINE_HIDE_AMD_GPU=1 (Proton's PCI-id hiding: the AMD layer,
+ *                                                src/amd_*.cpp, follows it; DXGI keeps the real vendor). FORCE wins
+ *                                                over DISABLE, as in Proton
+ *   PROTON_HIDE_NVIDIA_GPU / _AMD_ / _INTEL_GPU  DXVK reports another vendor (dxgi.hide*Gpu; NVIDIA: not with
+ *                                                PROTON_FORCE_NVAPI)
  *   PROTON_FORCE_LARGE_ADDRESS_AWARE             4 GiB address space for every 32-bit program
  *   PROTON_HEAP_ZERO_MEMORY                      HeapAlloc always returns zeroed memory
  *   PROTON_CPU_TOPOLOGY=N[:c0,c1,...]            the program sees N CPUs (those, or the first N)
@@ -38,7 +56,8 @@
 
 static std::string proton_root;
 static bool proton_inited;
-static std::string bundled_dxvk, bundled_vkd3d;   /* Titania's own DXVK / VKD3D-Proton for this architecture */
+static std::string bundled_dxvk, bundled_vkd3d, bundled_nvapi;   /* Titania's own DXVK / VKD3D-Proton / dxvk-nvapi for this architecture */
+static std::string bundled_nvapi_layer;   /* dxvk-nvapi's Vulkan Reflex layer (host library + manifest) */
 bool tt_proton_heap_zero, tt_proton_force_laa;
 
 static bool env_on(const char *n) { const char *v = getenv(n); return v && *v && strcmp(v, "0"); }
@@ -80,11 +99,17 @@ static void bundled_init(void)
         for (const char *base : { "/..", "/../deps" }) {
             std::string d = dir + base + "/dxvk/" + (TT_64 ? "x64" : "x32");
             std::string v = dir + base + "/vkd3d-proton/" + (TT_64 ? "x64" : "x86");
+            std::string nv = dir + base + "/dxvk-nvapi/" + (TT_64 ? "x64" : "x32");
+            std::string ly = dir + base + "/dxvk-nvapi/layer";
             if (bundled_dxvk.empty() && is_dir(d)) bundled_dxvk = d;
             if (bundled_vkd3d.empty() && is_dir(v)) bundled_vkd3d = v;
+            if (bundled_nvapi.empty() && is_dir(nv)) bundled_nvapi = nv;
+            char real[4096];   /* canonical: it goes into VK_ADD_IMPLICIT_LAYER_PATH and is looked for there again */
+            if (bundled_nvapi_layer.empty() && is_dir(ly) && realpath(ly.c_str(), real)) bundled_nvapi_layer = real;
         }
         if (!bundled_dxvk.empty()) TT_TRACE("bundled DXVK: %s\n", bundled_dxvk.c_str());
         if (!bundled_vkd3d.empty()) TT_TRACE("bundled VKD3D-Proton: %s\n", bundled_vkd3d.c_str());
+        if (!bundled_nvapi.empty()) TT_TRACE("bundled dxvk-nvapi: %s\n", bundled_nvapi.c_str());
     }
 }
 static void proton_init(void)
@@ -126,8 +151,20 @@ static std::string comp_dir(const char *comp)
 }
 static bool nvidia_gpu(void)
 {
+    const char *root = getenv("TITANIA_DRM_ROOT");   /* the tests' fake /sys/class/drm (display.cpp reads it too): only that */
+    if (!root || !*root) {
+        root = "/sys/class/drm";
+        /* Proton's check: an NVIDIA kernel driver is loaded (also without nvidia-drm, so without a DRM card) */
+        if (FILE *f = fopen("/proc/modules", "re")) {
+            char l[512]; bool hit = false;
+            while (!hit && fgets(l, sizeof l, f))
+                for (const char *m : { "nvidia ", "nouveau ", "nova " }) if (!strncmp(l, m, strlen(m))) hit = true;
+            fclose(f);
+            if (hit) return true;
+        }
+    }
     for (int i = 0; i < 8; i++) {
-        char p[96]; snprintf(p, sizeof p, "/sys/class/drm/card%d/device/vendor", i);
+        char p[4096]; snprintf(p, sizeof p, "%s/card%d/device/vendor", root, i);
         FILE *f = fopen(p, "r");
         if (!f) continue;
         unsigned v = 0; if (fscanf(f, "%x", &v) != 1) v = 0;
@@ -136,7 +173,8 @@ static bool nvidia_gpu(void)
     }
     return false;
 }
-static bool nvapi_enabled(void) { return !env_on("PROTON_DISABLE_NVAPI") && (env_on("PROTON_FORCE_NVAPI") || nvidia_gpu()); }
+/* Proton: use_nvapi = not disablenvapi or forcenvapi */
+static bool nvapi_enabled(void) { return env_on("PROTON_FORCE_NVAPI") || (!env_on("PROTON_DISABLE_NVAPI") && nvidia_gpu()); }
 
 static bool exists_ci(const std::string &dir, const char *name, char *out, size_t n)
 {
@@ -155,13 +193,15 @@ static bool in_list(const char *l, const char *const *names) { for (int i = 0; n
 int tt_proton_search(const char *fname, char *out, size_t n)
 {
     proton_init();
-    if (proton_root.empty() && bundled_dxvk.empty() && bundled_vkd3d.empty()) return 0;
+    static const char *const nvapi[] = { "nvapi.dll", "nvapi64.dll", "nvofapi64.dll", NULL };
+    /* Proton hides nvapi unless the GPU is NVIDIA (or forced), also a stray copy in the prefix */
+    if (in_list(fname, nvapi) && !nvapi_enabled()) return -1;
+    if (proton_root.empty() && bundled_dxvk.empty() && bundled_vkd3d.empty() && bundled_nvapi.empty()) return 0;
     static const char *const d3d11[] = { "d3d11.dll", "dxgi.dll", NULL };
     static const char *const d3d10[] = { "d3d10core.dll", "d3d10.dll", "d3d10_1.dll", NULL };
     static const char *const d3d9[] = { "d3d9.dll", NULL };
     static const char *const d3d8[] = { "d3d8.dll", NULL };
     static const char *const d3d12[] = { "d3d12.dll", "d3d12core.dll", NULL };
-    static const char *const nvapi[] = { "nvapi.dll", "nvapi64.dll", "nvofapi64.dll", NULL };
     static const char *const ddraw[] = { "ddraw.dll", NULL };
     static bool warned;
     if (!warned && (env_on("PROTON_USE_WINED3D") || env_on("PROTON_USE_WINED3D11") || env_on("PROTON_NO_D8VK") || env_on("PROTON_NO_D7VK"))) {
@@ -181,11 +221,8 @@ int tt_proton_search(const char *fname, char *out, size_t n)
     }
     if (in_list(fname, d3d8)) return two(bundled_dxvk, "dxvk");
     if (in_list(fname, d3d12)) return two(bundled_vkd3d, "vkd3d-proton");
+    if (in_list(fname, nvapi)) return two(bundled_nvapi, "nvapi");
     if (proton_root.empty()) return 0;
-    if (in_list(fname, nvapi)) {
-        if (!nvapi_enabled()) return -1;   /* Proton hides nvapi unless the GPU is NVIDIA (or forced) */
-        return pick(exists_ci(comp_dir("nvapi"), fname, out, n));
-    }
     if (in_list(fname, ddraw)) return pick(exists_ci(comp_dir("d7vk"), fname, out, n));
     /* AMD's FSR 4 upgrade library, which Proton ships in contrib/ (src/amd_gpu.cpp, FSR4_UPGRADE) */
     if (TT_64 && !strcasecmp(fname, "amdxcffx64.dll")) return pick(exists_ci(proton_root + "/../contrib", fname, out, n));
@@ -207,19 +244,137 @@ std::vector<std::string> tt_proton_wine_dirs(void)
 /* gdi_text.cpp: Proton's Windows-named replacement fonts for C:\windows\Fonts */
 std::string tt_proton_fonts_dir(void) { proton_init(); return proton_root.empty() ? "" : proton_root + "/share/fonts"; }
 
+/* The NVIDIA driver's Windows DLLs for DLSS (nvngx.dll loads _nvngx.dll; nvngx_update.exe updates DLSS):
+ * Proton finds them next to libGLX_nvidia (<its real directory>/nvidia/wine). Searched without loading
+ * the library: its usual directories, then the fixed paths of the common distributions. */
+static std::string nvidia_wine_dir(void)
+{
+    auto has = [](const std::string &d) { struct stat st; return !d.empty() && !stat((d + "/nvngx.dll").c_str(), &st) && S_ISREG(st.st_mode); };
+    if (const char *o = getenv("TITANIA_NVNGX_DIR"); o && *o) {   /* absolute (the links' targets), resolved */
+        char real[4096];
+        if (!strcmp(o, "0")) return "";
+        if (*o != '/' || !realpath(o, real)) { tt_log("TITANIA_NVNGX_DIR=%s: not an absolute path to a directory\n", o); return ""; }
+        return has(real) ? real : "";
+    }
+    std::vector<std::string> libs;
+    if (const char *lp = getenv("LD_LIBRARY_PATH")) {
+        std::string l(lp);
+        for (size_t a = 0, b; a <= l.size(); a = b + 1) { b = l.find(':', a); if (b == std::string::npos) b = l.size(); if (b > a) libs.push_back(l.substr(a, b - a)); }
+    }
+    for (const char *d : { "/usr/lib64", "/usr/lib/x86_64-linux-gnu", "/usr/lib", "/lib64", "/lib/x86_64-linux-gnu", "/run/opengl-driver/lib" }) libs.push_back(d);
+    for (const std::string &d : libs) {
+        char real[4096];
+        if (!realpath((d + "/libGLX_nvidia.so.0").c_str(), real)) continue;
+        std::string w = std::string(real, strrchr(real, '/') - real) + "/nvidia/wine";
+        if (has(w)) return w;
+    }
+    for (const char *d : { "/usr/lib/nvidia/wine", "/usr/lib64/nvidia/wine", "/usr/lib/x86_64-linux-gnu/nvidia/wine" }) if (has(d)) return d;
+    return "";
+}
+/* system32\<name> -> the driver's file, for each file the driver has. A link of ours (one this code made,
+ * recorded in <prefix>/nvngx-links, or one into a .../nvidia/wine directory) follows a moved driver and
+ * goes away when its target is gone; a real file and anybody else's link stay. */
+static void nvngx_link(const std::string &sys, const std::string &drv)
+{
+    std::string rec = std::string(tt_prefix) + "/nvngx-links", had, now;
+    if (FILE *f = fopen(rec.c_str(), "re")) { char l[4200]; while (fgets(l, sizeof l, f)) had += l; fclose(f); }
+    auto ours = [&](const char *t) {
+        const char *base = strrchr(t, '/');
+        std::string dir = base ? std::string(t, base - t) : "";
+        return (dir.size() >= 12 && !dir.compare(dir.size() - 12, 12, "/nvidia/wine")) || ("\n" + had).find("\n" + std::string(t) + "\n") != std::string::npos;
+    };
+    for (const char *name : { "nvngx.dll", "_nvngx.dll", "nvngx_update.exe" }) {
+        std::string link = sys + "/" + name, want;
+        struct stat st;
+        if (!drv.empty() && !stat((drv + "/" + name).c_str(), &st) && S_ISREG(st.st_mode)) want = drv + "/" + name;
+        if (lstat(link.c_str(), &st)) {
+            if (errno == ENOENT && !want.empty()) {
+                if (!symlink(want.c_str(), link.c_str()) || errno == EEXIST) now += want + "\n";
+                else tt_log("nvngx: cannot link %s: %s\n", link.c_str(), strerror(errno));
+            }
+            continue;
+        }
+        if (!S_ISLNK(st.st_mode)) continue;   /* a copy the user or a program put there */
+        char cur[4096];
+        ssize_t l = readlink(link.c_str(), cur, sizeof cur - 1);
+        if (l <= 0) continue;
+        cur[l] = 0;
+        if (!ours(cur)) continue;   /* somebody else's link */
+        if (want == cur) { now += want + "\n"; continue; }
+        if (want.empty()) {
+            if (stat(cur, &st)) unlink(link.c_str());   /* the driver is gone */
+            else now += std::string(cur) + "\n";
+            continue;
+        }
+        char tmp[4200]; snprintf(tmp, sizeof tmp, "%s.%d.tmp", link.c_str(), (int)getpid());
+        unlink(tmp);
+        if (symlink(want.c_str(), tmp) || rename(tmp, link.c_str())) { unlink(tmp); tt_log("nvngx: cannot update %s: %s\n", link.c_str(), strerror(errno)); now += std::string(cur) + "\n"; }
+        else now += want + "\n";
+    }
+    if (now == had) return;
+    if (now.empty()) { unlink(rec.c_str()); return; }
+    char tmp[4200]; snprintf(tmp, sizeof tmp, "%s.%d.tmp", rec.c_str(), (int)getpid());
+    if (FILE *f = fopen(tmp, "we")) {
+        bool ok = fputs(now.c_str(), f) >= 0;
+        if (fclose(f) || !ok || rename(tmp, rec.c_str())) unlink(tmp);
+    }
+}
+static void nvngx_init(void)
+{
+    if (!tt_prefix) return;
+    std::string sys = std::string(tt_prefix) + "/drive_c/windows/system32", drv = nvidia_wine_dir();
+    if (!is_dir(sys)) return;
+    nvngx_link(sys, drv);
+    if (drv.empty()) return;
+    TT_TRACE("nvngx: the NVIDIA driver's DLLs from %s\n", drv.c_str());
+    char *v = tt_env_get("NVIDIA_WINE_DLL_DIR");   /* NGX's fallback when the registry has no path */
+    if (!v) tt_env_set("NVIDIA_WINE_DLL_DIR", drv.c_str());
+    free(v);
+}
+/* dxvk-nvapi's Vulkan Reflex layer: only on request (DXVK_NVAPI_VKREFLEX=1, its manifest's enable
+ * switch), only 64-bit (a 64-bit host library), through the loader's extra implicit-layer path */
+static void nvapi_vkreflex_layer(void)
+{
+    if (!TT_64 || bundled_nvapi_layer.empty() || !env_on("DXVK_NVAPI_VKREFLEX")) return;
+    if (const char *d = getenv("DISABLE_DXVK_NVAPI_VKREFLEX"); d && *d) return;   /* the layer's own off switch */
+    const char *old = getenv("VK_ADD_IMPLICIT_LAYER_PATH");
+    if (old && *old) {   /* a nested Titania process inherits it */
+        std::string o = std::string(":") + old + ":";
+        if (o.find(":" + bundled_nvapi_layer + ":") != std::string::npos) return;
+    }
+    std::string v = old && *old ? bundled_nvapi_layer + ":" + old : bundled_nvapi_layer;
+    setenv("VK_ADD_IMPLICIT_LAYER_PATH", v.c_str(), 1);
+    TT_TRACE("dxvk-nvapi: Vulkan Reflex layer %s\n", bundled_nvapi_layer.c_str());
+}
+
+/* process start, before the first thread (setenv is not safe next to other threads' getenv on older
+ * glibc): the host environment that host libraries read (the Vulkan loader, the AMD layer) */
+void tt_proton_host_env_init(void)
+{
+    proton_init();
+    if ((proton_root.empty() && bundled_nvapi.empty()) || !nvapi_enabled()) return;
+    nvapi_vkreflex_layer();
+    if (env_on("PROTON_FORCE_NVAPI")) setenv("WINE_HIDE_AMD_GPU", "1", 0);   /* Proton's forcenvapi */
+}
+
 /* process start: environment the components expect, and the switches that change the runtime */
 void tt_proton_process_init(void)
 {
     proton_init();
     tt_proton_heap_zero = env_on("PROTON_HEAP_ZERO_MEMORY");
     tt_proton_force_laa = env_on("PROTON_FORCE_LARGE_ADDRESS_AWARE");
-    if (!proton_root.empty() && nvapi_enabled()) {
-        char *v = tt_env_get("DXVK_ENABLE_NVAPI");
-        if (!v) tt_env_set("DXVK_ENABLE_NVAPI", "1");
-        free(v);
-    }
+    bool force_nv = env_on("PROTON_FORCE_NVAPI");
     std::string cfg;
-    if (env_on("PROTON_HIDE_NVIDIA_GPU")) cfg += "dxgi.hideNvidiaGpu = True;";
+    if ((!proton_root.empty() || !bundled_nvapi.empty()) && nvapi_enabled()) {
+        auto setdefault = [](const char *n, const char *v) { char *o = tt_env_get(n); if (!o) tt_env_set(n, v); free(o); };
+        setdefault("DXVK_ENABLE_NVAPI", "1");
+        if (force_nv) {   /* Proton's forcenvapi: dxvk-nvapi also on another vendor's GPU (WINE_HIDE_AMD_GPU: tt_proton_host_env_init) */
+            setdefault("DXVK_NVAPI_ALLOW_OTHER_DRIVERS", "1");
+            setdefault("DXVK_NVAPI_DRIVER_VERSION", "99999");
+        }
+    }
+    nvngx_init();
+    if (env_on("PROTON_HIDE_NVIDIA_GPU") && !force_nv) cfg += "dxgi.hideNvidiaGpu = True;";
     if (env_on("PROTON_HIDE_AMD_GPU")) cfg += "dxgi.hideAmdGpu = True;";
     if (env_on("PROTON_HIDE_INTEL_GPU")) cfg += "dxgi.hideIntelGpu = True;";
     if (!cfg.empty()) {

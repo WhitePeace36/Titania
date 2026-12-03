@@ -73,6 +73,10 @@ checks on Weston; `make check32` runs the suite as 32-bit programs):
   GCN1 GPU with RADV, on headless Weston and in a Plasma session on a physical DisplayPort
   monitor at 2560x1440, 144 Hz: frames paced at the refresh rate, `wp_presentation` feedback,
   VKD3D-Proton's `VK_KHR_present_wait` does not block).
+- NVAPI on NVIDIA GPUs through Titania's own dxvk-nvapi 0.9.3 (`proton.cpp`, Proton's enablement
+  rules), DLSS's `nvngx` files linked from the driver into `system32` with the NGXCore registry
+  path, Reflex through DXVK's/VKD3D-Proton's `VK_NV_low_latency2` path. Tested with stand-ins and
+  the real dxvk-nvapi on AMD (hidden; forced: `NvAPI_Initialize` succeeds); unverified on NVIDIA hardware.
 
 - comctl32 toolbar, status bar, tab, trackbar, up-down, progress and tooltip controls, label
   editing and drag images; popup menus and combo box lists as `xdg_popup`s.

@@ -4017,6 +4017,7 @@ int main(int argc, char **argv)
     { extern void tt_address_space_init(const char *exe, char **argv); tt_address_space_init(exe_path, argv); }   /* before anything is mapped for the program */
     /* The program's main thread starts now and waits until the process is set up: its id is what a parent's
      * CreateProcess reports, and the parent waits for it (the setup below takes 3-6 ms, the start before it 7) */
+    { extern void tt_proton_host_env_init(void); tt_proton_host_env_init(); }   /* host setenv: before the first thread */
     pthread_attr_t a; pthread_attr_init(&a);
     pthread_attr_setstacksize(&a, 16u << 20);
     pthread_t th;

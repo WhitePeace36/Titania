@@ -1029,6 +1029,12 @@ void seed_defaults()
         };
         for (auto &d : dirs) { u16 n = utf16(d[0]); if (!has(win, n.c_str())) set_sz(win, n.c_str(), d[1]); }
     }
+    /* where NVIDIA's NGX (DLSS) finds the driver's nvngx.dll: system32, where proton.cpp links the driver's
+     * files (Proton's wine.inf has the same value; written for every GPU, as there) */
+    {
+        Key *ngx = walk(m, u"Software\\NVIDIA Corporation\\Global\\NGXCore", true);
+        if (!has(ngx, u"FullPath")) set_sz(ngx, u"FullPath", "C:\\Windows\\System32");
+    }
     for (const char16_t *path : { u"Software\\Microsoft\\DirectX", u"Software\\Wow6432Node\\Microsoft\\DirectX" }) {
         Key *dx = walk(m, path, true);
         if (!has(dx, u"Version")) set_sz(dx, u"Version", "4.09.00.0904");

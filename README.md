@@ -138,7 +138,7 @@ Microsoft any more; install them from your distribution (Arch: `ttf-ms-fonts` fr
 `ttf-liberation`, whose Liberation Sans/Serif/Mono have the metrics of Arial, Times New Roman and Courier New.
 
 `make install` puts the runtimes under `$LIBDIR/titania/{x86_64,i386}/` (each with its
-`ntdll.so`), DXVK and VKD3D-Proton under `$LIBDIR/titania/{dxvk,vkd3d-proton}/`, links
+`ntdll.so`), DXVK, VKD3D-Proton and dxvk-nvapi under `$LIBDIR/titania/{dxvk,vkd3d-proton,dxvk-nvapi}/`, links
 `$BINDIR/titania` to the 64-bit one and writes every installed path to
 `$LIBDIR/titania/install-manifest`. `make uninstall` removes the files in that manifest and
 nothing else: prefixes (`~/.local/share/titania`) and the image cache (up to 4 GiB in
@@ -189,7 +189,8 @@ build): 64-bit programs do not get its classes, as on Windows. `msvcr70`/`msvcr7
 shipped an installer for, stay builtin aliases of `msvcrt`.
 
 Arch Linux: `packaging/arch/PKGBUILD` builds `titania-git` (both runtimes, DXVK from source at
-the pinned commit, VKD3D-Proton; every DXVK submodule is a checksummed source) with `makepkg -si` in that
+the pinned commit, VKD3D-Proton, dxvk-nvapi from source at its release tag; every DXVK and dxvk-nvapi
+submodule is a checksummed source) with `makepkg -si` in that
 directory. The pins are the same as in `packaging/deps.sh`; change both together and regenerate
 the checksums (`makepkg -g`) and `.SRCINFO` (`makepkg --printsrcinfo > .SRCINFO`).
 
@@ -202,10 +203,21 @@ build/titania game.exe [args...]
 Direct3D runs on Titania's own pinned DXVK and VKD3D-Proton: `make deps` builds DXVK from
 source at a pinned master commit (736e80b: it contains the upstream fix for a 3.2 race that can
 misreport the first submission as a GPU hang; no DXVK release has it yet) and fetches the VKD3D-Proton 3.1
-release (sha256-checked) into `deps/`; `make install` installs them under
-`$LIBDIR/titania/{dxvk,vkd3d-proton}`. Search order for these DLLs: next to the game,
+release (sha256-checked) and builds dxvk-nvapi 0.9.3 from source into `deps/` (the clones stay in
+`deps/.work`, so a rebuild needs no network); `make install` installs them under
+`$LIBDIR/titania/{dxvk,vkd3d-proton,dxvk-nvapi}`. Search order for these DLLs: next to the game,
 `TITANIA_DLL_PATH`, Titania's own copies, then an installed Proton's (the last fallback, also for
-dxvk-nvapi and d7vk, which Titania does not ship). `TITANIA_BUNDLED=0` skips Titania's copies.
+d7vk, which Titania does not ship). `TITANIA_BUNDLED=0` skips Titania's copies.
+
+NVIDIA, as under Proton: NVAPI (`nvapi64.dll`, `nvapi.dll`, `nvofapi64.dll` from dxvk-nvapi) exists
+only on an NVIDIA GPU and DXVK then reports the GPU as NVIDIA (`DXVK_ENABLE_NVAPI=1`); elsewhere it is
+hidden. `PROTON_DISABLE_NVAPI=1` hides it, `PROTON_FORCE_NVAPI=1` (which wins) provides it on any GPU
+(with dxvk-nvapi's other-driver switch and Proton's `WINE_HIDE_AMD_GPU=1`). DLSS: the driver's `nvngx.dll`,
+`_nvngx.dll` and `nvngx_update.exe` (in `nvidia/wine` next to `libGLX_nvidia`) are linked into the
+prefix's `system32` at each start, and `HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore` `FullPath`
+points there. Reflex in Direct3D 11/12 goes through DXVK's and VKD3D-Proton's low-latency path
+(`VK_NV_low_latency2`); for Vulkan games `DXVK_NVAPI_VKREFLEX=1` enables dxvk-nvapi's Reflex layer.
+Without an NVIDIA GPU these paths are tested only with stand-ins.
 
 Video and compressed audio (Media Foundation, XAudio2 xWMA, MCI) decode with FFmpeg, loaded at run
 time with the sonames of the headers Titania was built with (at least their minor version, all from
@@ -223,7 +235,8 @@ says which one a runtime uses; `TITANIA_FFMPEG=0` turns FFmpeg off. The bundled 
 | `TITANIA_USERNAME` | the Windows user name (`C:\users\<name>`, `USERNAME`, `GetUserName`; default `$USER`): letters, digits, `. _ -`, at most 20 characters; the Steam tool sets `steamuser` |
 | `TITANIA_RELAY` | `1`: ring of recent builtin calls, printed on crashes (with `TITANIA_DEBUG`); `count`: call counts per function, printed at exit |
 | `TITANIA_DLL_PATH` | colon-separated directories searched for native DLLs (DXVK, VKD3D-Proton, redistributables); before Titania's own DXVK/VKD3D-Proton |
-| `TITANIA_BUNDLED` | `0` = do not use Titania's own DXVK/VKD3D-Proton |
+| `TITANIA_BUNDLED` | `0` = do not use Titania's own DXVK/VKD3D-Proton/dxvk-nvapi |
+| `TITANIA_NVNGX_DIR` | the absolute path of the directory with the NVIDIA driver's `nvngx.dll` (default: found next to `libGLX_nvidia`); `0` = do not link it into `system32` |
 | `TITANIA_SHORTCUTS` | `0` = do not turn Windows shortcuts into menu entries when a program exits |
 | `TITANIA_VCREDIST` | `0` = no automatic install of Microsoft's redistributables (new prefixes, missing DLLs); `titania --install-vcredist` and `--install-redist` still install |
 | `TITANIA_EAC` | `0` = turn off Easy Anti-Cheat support (**experimental**, on by default): the legacy client through the user's Steam-installed "Proton EasyAntiCheat Runtime", and EOS Easy Anti-Cheat, for titles whose developer enabled them; programs without Easy Anti-Cheat see no difference ([docs/ANTICHEAT.md](docs/ANTICHEAT.md): risks, what is unsupported; online play at your own risk) |
@@ -306,9 +319,10 @@ docs/             arch/ (architecture per subsystem), language choice, benchmark
 ## License
 
 Titania is licensed under the GNU General Public License, version 2 only (GPL-2.0-only); see
-`LICENSE`. The Direct3D layers it builds and ships keep their own licenses: DXVK (Zlib) and
+`LICENSE`. The Direct3D layers it builds and ships keep their own licenses: DXVK (Zlib),
 VKD3D-Proton (LGPL-2.1-or-later; source at
-[github.com/HansKristian-Work/vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton)).
+[github.com/HansKristian-Work/vkd3d-proton](https://github.com/HansKristian-Work/vkd3d-proton)) and
+dxvk-nvapi (MIT, its `LICENSE` is installed next to it).
 
 ## Notes
 
