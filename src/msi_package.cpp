@@ -2333,8 +2333,14 @@ UINT Package::do_action(const ustr &a)
         script.clear();
         commit_script.clear();
         if (rb.undo.empty()) return ERROR_SUCCESS;
+        /* its ActionStart, as Windows' (bug, review 182 F11: none was sent; WiX/Burn UIs show it) */
+        Ptr<Record> r(new Record(3));
+        r->f[0] = Field::of(S("Action [Time]: [1]. [2]"));
+        r->f[1] = Field::of(a);
+        r->f[2] = Field::of(S("Rolling back action:"));
+        message(0x08000000 /* INSTALLMESSAGE_ACTIONSTART */, r.get());
         log("Rollback: undoing %zu changes", rb.undo.size());
-        rb_replay(rb);
+        rb_replay(rb, this);
         return ERROR_SUCCESS;
     }
     if (a == u"DisableRollback") rb_off = true;

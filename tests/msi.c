@@ -1794,6 +1794,17 @@ static INT CALLBACK cancel_handler(LPVOID ctx, UINT type, LPCSTR msg)
     return 0;
 }
 
+/* the "Rollback" ActionStart (bug, review 182 F11: none was sent) */
+static int rollback_starts;
+static INT CALLBACK rollback_handler(LPVOID ctx, UINT type, LPCSTR msg)
+{
+    if ((type & 0xFF000000) == INSTALLMESSAGE_ACTIONSTART && msg && strstr(msg, ": Rollback. Rolling back action:")) rollback_starts++;
+    return 0;
+}
+/* a removal on a thread with a small stack, as a bootstrapper's */
+static const char *small_stack_args;
+static DWORD WINAPI small_stack_install(void *pkg) { return MsiInstallProductA((const char *)pkg, small_stack_args); }
+
 /* a failed or cancelled installation undoes what it did, as Windows' rollback script: files, folders, registry
  * rows, component and product registrations, shortcuts, the cached package; rollback custom actions run, and only
  * then (bug: no rollback, a failing last action left everything installed but unregistered) */
@@ -1815,7 +1826,13 @@ static void test_rollback(const char *pkg, const char *pkg2)
     put_text("C:\\Config.Msi\\ttAb12Cd\\3.rbf", "orphan");
 
     /* a fresh install whose last action fails: 1603, nothing stays, the rollback action ran */
+    rollback_starts = 0;
+    MsiSetExternalUIA(rollback_handler, INSTALLLOGMODE_ACTIONSTART, NULL);
     CHECKR(MsiInstallProductA(pkg, "FAILLATE=1"), ERROR_INSTALL_FAILURE);
+    CHECK(rollback_starts == 1);
+    CHECKR(MsiInstallProductA(pkg, "FAILLATE=1 FAILME=1"), ERROR_INSTALL_FAILURE);   /* before the script: nothing to roll back */
+    CHECK(rollback_starts == 1);
+    MsiSetExternalUIA(NULL, 0, NULL);
     CHECK(!exists("C:\\Config.Msi\\tt4242-0") && !exists("C:\\Config.Msi\\ttAb12Cd"));
     check_nothing_installed(__LINE__);
     CHECK(exists(marker));
@@ -1832,7 +1849,11 @@ static void test_rollback(const char *pkg, const char *pkg2)
     DeleteFileA(marker);
 
     /* a successful install runs no rollback action */
+    rollback_starts = 0;
+    MsiSetExternalUIA(rollback_handler, INSTALLLOGMODE_ACTIONSTART, NULL);
     CHECKR(MsiInstallProductA(pkg, NULL), 0);
+    MsiSetExternalUIA(NULL, 0, NULL);
+    CHECK(rollback_starts == 0);
     CHECK(!exists(marker));
     CHECK(!exists("C:\\Config.Msi"));
     n = sizeof local; CHECKR(MsiGetProductInfoA(PRODUCT, INSTALLPROPERTY_LOCALPACKAGE, local, &n), 0);
@@ -1844,10 +1865,45 @@ static void test_rollback(const char *pkg, const char *pkg2)
      * changed since, which the repair overwrote, is back as it was */
     put_text(f, "changed since");
     size = file_size(f);
+    /* the cached package the repair replaced comes back with its time and attributes (bug, review 182 F9: the restored
+     * copy had the time of the backup) */
+    SYSTEMTIME st2001 = { 2001, 5, 0, 17, 12, 30, 0, 0 };
+    FILETIME old_time, t1;
+    CHECK(SystemTimeToFileTime(&st2001, &old_time));
+    HANDLE hf = CreateFileA(local, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(hf != INVALID_HANDLE_VALUE && SetFileTime(hf, NULL, NULL, &old_time));
+    CloseHandle(hf);
+    CHECK(SetFileAttributesA(local, FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED));
+    DWORD attrs = GetFileAttributesA(local);
     CHECKR(MsiInstallProductA(pkg, "REINSTALL=ALL REINSTALLMODE=amus FAILLATE=1"), ERROR_INSTALL_FAILURE);
     CHECK(file_text(f, buf, sizeof buf) && !strcmp(buf, "changed since"));
+    hf = CreateFileA(local, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(hf != INVALID_HANDLE_VALUE && GetFileTime(hf, NULL, NULL, &t1));
+    CloseHandle(hf);
+    CHECK(t1.dwLowDateTime == old_time.dwLowDateTime && t1.dwHighDateTime == old_time.dwHighDateTime);
+    CHECK(GetFileAttributesA(local) == attrs);
+    SetFileAttributesA(local, FILE_ATTRIBUTE_NORMAL);
     CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_DEFAULT);
-    CHECKR(MsiInstallProductA(pkg, "REMOVE=ALL FAILLATE=1"), ERROR_INSTALL_FAILURE);
+    /* ... on a thread with a small stack, a deep key tree the removal deletes (the product's Uninstall key) comes back
+     * (bug, review 182 F10: 32 KB of stack per level of the tree overflowed it) */
+    char deep[1024];
+    HKEY k;
+    snprintf(deep, sizeof deep, "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" PRODUCT);
+    for (int i = 0; i < 60; i++) strcat(deep, "\\d");
+    CHECKR(RegCreateKeyExA(HKEY_LOCAL_MACHINE, deep, 0, NULL, 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, NULL, &k, NULL), 0);
+    CHECKR(RegSetValueExA(k, "Deep", 0, REG_SZ, (const BYTE *)"bottom", 7), 0);
+    RegCloseKey(k);
+    small_stack_args = "REMOVE=ALL FAILLATE=1";
+    HANDLE th = CreateThread(NULL, 512 * 1024, small_stack_install, (void *)pkg, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    DWORD code = 0;
+    CHECK(th && WaitForSingleObject(th, 120000) == WAIT_OBJECT_0 && GetExitCodeThread(th, &code));
+    CloseHandle(th);
+    CHECKR(code, ERROR_INSTALL_FAILURE);
+    buf[0] = 0;
+    CHECKR(RegOpenKeyExA(HKEY_LOCAL_MACHINE, deep, 0, KEY_READ | KEY_WOW64_64KEY, &k), 0);
+    n = sizeof buf; RegQueryValueExA(k, "Deep", NULL, NULL, (BYTE *)buf, &n);
+    RegCloseKey(k);
+    CHECK(!strcmp(buf, "bottom"));
     CHECK(file_size(f) == size);
     snprintf(buf, sizeof buf, "%s\\sub\\small.txt", INSTDIR);
     CHECK(exists(buf));

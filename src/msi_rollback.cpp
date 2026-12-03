@@ -17,12 +17,26 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <stdarg.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 namespace msi {
 
 __thread Journal *journal;
+static __thread Package *replaying;          /* whose log an undo step's failure goes to */
+
+void rb_log(const char *fmt, ...)
+{
+    if (!replaying) return;
+    char b[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    replaying->log("Rollback: %s", b);
+}
 
 static std::string key_id(HKEY_ root, const ustr &key, DWORD view) { return std::to_string((uintptr_t)root) + "|" + std::to_string(view) + "|" + u8(upper(key)); }
 
@@ -50,32 +64,36 @@ static bool read_value(HKEY_ h, const ustr &name, RegValue &v)
     v.data.resize(size);
     return !api<q_t>("advapi32", "RegQueryValueExW")(h, n, nullptr, &v.type, v.data.data(), &size) && (v.data.resize(size), true);
 }
-static void read_tree(HKEY_ h, RegTree &t, int depth)
+/* b: one name buffer (16384 WCHARs) for the whole recursion (bug, review 182 F10: 32 KB of stack per level, up to
+ * 64 levels, overflowed a bootstrapper's small thread stack) */
+static void read_tree(HKEY_ h, RegTree &t, int depth, WCHAR *b)
 {
     typedef LONG (WINAPI *ev_t)(HKEY_, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *ek_t)(HKEY_, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
     for (DWORD i = 0;; i++) {
-        WCHAR b[16384]; DWORD n = 16384;
+        DWORD n = 16384;
         if (api<ev_t>("advapi32", "RegEnumValueW")(h, i, b, &n, nullptr, nullptr, nullptr, nullptr)) break;
         RegValue v;
         if (read_value(h, ustr((const char16_t *)b, n), v)) t.values.push_back(std::move(v));
     }
     if (depth > 64) return;
     for (DWORD i = 0;; i++) {
-        WCHAR b[512]; DWORD n = 512;
+        DWORD n = 512;
         if (api<ek_t>("advapi32", "RegEnumKeyExW")(h, i, b, &n, nullptr, nullptr, nullptr, nullptr)) break;
         ustr name((const char16_t *)b, n);
         HKEY_ sub = nullptr;
         if (api<open_t>("advapi32", "RegOpenKeyExW")(h, b, 0, 0x20019, &sub)) continue;
         t.subkeys.push_back({ name, RegTree() });
-        read_tree(sub, t.subkeys.back().second, depth + 1);
+        read_tree(sub, t.subkeys.back().second, depth + 1, b);
         close_key(sub);
     }
 }
 static void write_tree(HKEY_ root, const ustr &key, const RegTree &t, DWORD view)
 {
-    reg_set(root, key, ustr(), 0, nullptr, (DWORD)-1, view);
-    for (auto &v : t.values) reg_set(root, key, v.name, v.type, v.data.data(), (DWORD)v.data.size(), view);
+    if (!reg_set(root, key, ustr(), 0, nullptr, (DWORD)-1, view)) rb_log("key %s could not be restored", u8(key).c_str());
+    for (auto &v : t.values)
+        if (!reg_set(root, key, v.name, v.type, v.data.data(), (DWORD)v.data.size(), view))
+            rb_log("value %s\\%s could not be restored", u8(key).c_str(), u8(v.name).c_str());
     for (auto &s : t.subkeys) write_tree(root, key + u"\\" + s.first, s.second, view);
 }
 static void delete_key_if_empty(HKEY_ root, const ustr &key, DWORD view)
@@ -116,7 +134,10 @@ void rb_reg_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view)
     bool had = false;
     if (HKEY_ h = open_key(root, key, view)) { had = read_value(h, name, v); close_key(h); }
     int mw = machine_writes;
-    if (had) j->undo.push_back([root, key, view, v, mw]() { MachineWrites w(mw); reg_set(root, key, v.name, v.type, v.data.data(), (DWORD)v.data.size(), view); });
+    if (had) j->undo.push_back([root, key, view, v, mw]() {
+        MachineWrites w(mw);
+        if (!reg_set(root, key, v.name, v.type, v.data.data(), (DWORD)v.data.size(), view)) rb_log("value %s\\%s could not be restored", u8(key).c_str(), u8(v.name).c_str());
+    });
     else j->undo.push_back([root, key, name, view, mw]() { MachineWrites w(mw); reg_delete_value(root, key, name, view); });
 }
 void rb_reg_tree(HKEY_ root, const ustr &key, DWORD view)
@@ -126,7 +147,8 @@ void rb_reg_tree(HKEY_ root, const ustr &key, DWORD view)
     HKEY_ h = open_key(root, key, view);
     if (!h) return;
     auto t = std::make_shared<RegTree>();
-    read_tree(h, *t, 0);
+    std::vector<WCHAR> b(16384);
+    read_tree(h, *t, 0, b.data());
     close_key(h);
     int mw = machine_writes;
     j->undo.push_back([root, key, view, t, mw]() { MachineWrites w(mw); reg_delete_tree(root, key, view); write_tree(root, key, *t, view); });
@@ -145,6 +167,20 @@ static bool copy_file(const std::string &from, const std::string &to, mode_t mod
         ssize_t n = read(in, buf, sizeof buf);
         if (n <= 0) { ok = n == 0; break; }
         for (ssize_t done = 0; ok && done < n;) { ssize_t w = write(out, buf + done, (size_t)(n - done)); if (w <= 0) ok = false; else done += w; }
+    }
+    if (ok) {
+        /* the copy is the file as it was: times and the DOS attributes, security etc. (xattrs) too (bug, review 182
+         * F9: a restored copy had the time of the backup and lost its attributes) */
+        struct stat st;
+        if (!fstat(in, &st)) { struct timespec ts[2] = { st.st_atim, st.st_mtim }; futimens(out, ts); }
+        ssize_t len = flistxattr(in, nullptr, 0);   /* its size (review 189 L5: a fixed 4 KB list lost them all on ERANGE) */
+        std::vector<char> names(len > 0 ? (size_t)len : 1);
+        if (len > 0) len = flistxattr(in, names.data(), names.size());
+        std::vector<char> v(65536);
+        for (ssize_t i = 0; i < len; i += (ssize_t)strlen(names.data() + i) + 1) {
+            ssize_t n = fgetxattr(in, names.data() + i, v.data(), v.size());
+            if (n >= 0) fsetxattr(out, names.data() + i, v.data(), (size_t)n, 0);
+        }
     }
     close(in);
     if (out >= 0) close(out);
@@ -210,6 +246,7 @@ static void move_back(const std::string &b, const std::string &u, mode_t mode)
 {
     if (!rename(b.c_str(), u.c_str())) return;
     if (copy_file(b, u, mode)) unlink(b.c_str());
+    else rb_log("%s could not be restored (errno %d)", u.c_str(), errno);
 }
 
 bool rb_file(const ustr &win, bool keep)
@@ -259,16 +296,19 @@ static void clear(Journal &j)
     for (int fd : j.locks) close(fd);
     j.undo.clear(); j.seen.clear(); j.backups.clear(); j.dirs.clear(); j.dir.clear(); j.locks.clear();
 }
-void rb_replay(Journal &j)
+void rb_replay(Journal &j, Package *log)
 {
     Journal *prev = journal;
+    Package *prev_log = replaying;
     journal = nullptr;   /* undoing records nothing */
+    replaying = log;
     std::vector<std::function<void()>> u;
     u.swap(j.undo);
     for (auto it = u.rbegin(); it != u.rend(); ++it) (*it)();
     u.clear();
     clear(j);
     journal = prev;
+    replaying = prev_log;
 }
 void rb_commit(Journal &j)
 {

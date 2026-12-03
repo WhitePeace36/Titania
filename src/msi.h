@@ -337,7 +337,8 @@ bool rb_file(const ustr &win, bool keep = false);
 void rb_dir_created(const ustr &win);
 void rb_dir_removed(const ustr &win);
 void rb_push(std::function<void()> undo);
-void rb_replay(Journal &j);                  /* undo everything, newest first */
+void rb_replay(Journal &j, Package *log = nullptr);   /* undo everything, newest first (failures go to log's log) */
+void rb_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));   /* from an undo step: the replaying package's log */
 void rb_commit(Journal &j);                  /* keep everything (or hand it to the parent installation) */
 void rb_sweep();                             /* at an installation's start: backup folders of runs that died go */
 
