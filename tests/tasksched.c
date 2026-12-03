@@ -466,6 +466,340 @@ static void test_definition(ITaskService *s)
     SysFreeString(p);
 }
 
+/* ---- IDispatch by name, as a script host drives the objects (CreateObject("Schedule.Service")) ---- */
+static SCODE d_scode;
+static const GUID null_iid;
+static VARIANT vs(const WCHAR *s) { VARIANT v; v.vt = VT_BSTR; v.bstrVal = SysAllocString(s); return v; }
+static VARIANT vi(LONG n) { VARIANT v; v.vt = VT_I4; v.lVal = n; return v; }
+static VARIANT vmiss(void) { VARIANT v; v.vt = VT_ERROR; v.scode = DISP_E_PARAMNOTFOUND; return v; }
+static VARIANT vd(IDispatch *d) { VARIANT v; v.vt = VT_DISPATCH; v.pdispVal = d; IDispatch_AddRef(d); return v; }
+/* name(args...) with args in source order; the arguments are cleared */
+static HRESULT dcall(IDispatch *d, const WCHAR *name, WORD flags, VARIANT *res, int n, VARIANT *args)
+{
+    DISPID id, put = DISPID_PROPERTYPUT;
+    LPOLESTR nm = (LPOLESTR)name;
+    VARIANT rv[8];
+    HRESULT hr = IDispatch_GetIDsOfNames(d, &null_iid, &nm, 1, LOCALE_USER_DEFAULT, &id);
+    if (res) VariantInit(res);
+    if (SUCCEEDED(hr)) {
+        for (int i = 0; i < n; i++) rv[n - 1 - i] = args[i];
+        DISPPARAMS dp = { rv, NULL, (UINT)n, 0 };
+        if (flags & DISPATCH_PROPERTYPUT) { dp.rgdispidNamedArgs = &put; dp.cNamedArgs = 1; }
+        EXCEPINFO ei; memset(&ei, 0, sizeof ei);
+        hr = IDispatch_Invoke(d, id, &null_iid, LOCALE_USER_DEFAULT, flags, &dp, res, &ei, NULL);
+        d_scode = ei.scode;
+        SysFreeString(ei.bstrSource); SysFreeString(ei.bstrDescription); SysFreeString(ei.bstrHelpFile);
+    }
+    for (int i = 0; i < n; i++) VariantClear(&args[i]);
+    return hr;
+}
+static IDispatch *dget(IDispatch *d, const WCHAR *name, int n, VARIANT *args)
+{
+    VARIANT r;
+    HRESULT hr = dcall(d, name, DISPATCH_METHOD | DISPATCH_PROPERTYGET, &r, n, args);
+    if (hr != S_OK || r.vt != VT_DISPATCH || !r.pdispVal) {
+        printf("FAIL: %ls: %#lx vt %d\n", name, (unsigned long)hr, r.vt); fails++;
+        VariantClear(&r);
+        return NULL;
+    }
+    return r.pdispVal;
+}
+static HRESULT dput(IDispatch *d, const WCHAR *name, VARIANT v) { return dcall(d, name, DISPATCH_PROPERTYPUT, NULL, 1, &v); }
+static int dstr_eq(IDispatch *d, const WCHAR *name, const WCHAR *want)
+{
+    VARIANT r;
+    HRESULT hr = dcall(d, name, DISPATCH_PROPERTYGET, &r, 0, NULL);
+    int ok = hr == S_OK && r.vt == VT_BSTR && r.bstrVal && !wcscmp(r.bstrVal, want);
+    VariantClear(&r);
+    return ok;
+}
+
+/* LastTaskResult by name, until the run is over: its exit code 9 */
+static int wait_result_disp(IDispatch *task)
+{
+    for (int i = 0; i < 10000; i += 50) {
+        VARIANT r;
+        if (dcall(task, L"LastTaskResult", DISPATCH_PROPERTYGET, &r, 0, NULL) == S_OK && r.vt == VT_I4 && r.lVal == 9) return 1;
+        Sleep(50);
+    }
+    return 0;
+}
+
+static void test_dispatch(void)
+{
+    CLSID clsid;
+    IDispatch *svc = NULL;
+    HR(CLSIDFromProgID(L"Schedule.Service", &clsid), S_OK);
+    CHECK(IsEqualCLSID(&clsid, &CLSID_TaskScheduler));
+    HR(CoCreateInstance(&clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IDispatch, (void **)&svc), S_OK);
+    if (!svc) return;
+
+    /* the type information: the taskschd type library, registered, in the TYPELIB resource of taskschd.dll */
+    UINT cnt = 7;
+    HR(IDispatch_GetTypeInfoCount(svc, NULL), E_INVALIDARG);
+    HR(IDispatch_GetTypeInfoCount(svc, &cnt), S_OK); CHECK(cnt == 1);
+    ITypeInfo *ti = (ITypeInfo *)0xdead;
+    HR(IDispatch_GetTypeInfo(svc, 1, 0, &ti), DISP_E_BADINDEX); CHECK(ti == NULL);
+    HR(IDispatch_GetTypeInfo(svc, 0, 0, NULL), E_INVALIDARG);
+    HR(IDispatch_GetTypeInfo(svc, 0, 0, &ti), S_OK);
+    if (ti) {
+        TYPEATTR *ta;
+        HR(ITypeInfo_GetTypeAttr(ti, &ta), S_OK);
+        CHECK(IsEqualGUID(&ta->guid, &IID_ITaskService));
+        CHECK(ta->typekind == TKIND_DISPATCH && (ta->wTypeFlags & TYPEFLAG_FDUAL));
+        ITypeInfo_ReleaseTypeAttr(ti, ta);
+        ITypeLib *tl = NULL; UINT idx;
+        HR(ITypeInfo_GetContainingTypeLib(ti, &tl, &idx), S_OK);
+        if (tl) {
+            TLIBATTR *la;
+            HR(ITypeLib_GetLibAttr(tl, &la), S_OK);
+            CHECK(IsEqualGUID(&la->guid, &LIBID_TaskScheduler) && la->wMajorVerNum == 1 && la->wMinorVerNum == 0);
+            ITypeLib_ReleaseTLibAttr(tl, la);
+            ITypeLib_Release(tl);
+        }
+        ITypeInfo_Release(ti);
+    }
+    ITypeLib *tl = NULL;
+    HR(LoadRegTypeLib(&LIBID_TaskScheduler, 1, 0, 0, &tl), S_OK);
+    if (tl) {
+        ITypeInfo *t2 = NULL;
+        HR(ITypeLib_GetTypeInfoOfGuid(tl, &IID_IExecAction, &t2), S_OK);
+        if (t2) ITypeInfo_Release(t2);
+        HR(ITypeLib_GetTypeInfoOfGuid(tl, &CLSID_TaskScheduler, &t2), S_OK);
+        if (t2) ITypeInfo_Release(t2);
+        ITypeLib_Release(tl);
+    }
+    BSTR path = NULL;
+    HR(QueryPathOfRegTypeLib(&LIBID_TaskScheduler, 1, 0, 0, &path), S_OK);
+    CHECK(path && wcslen(path) > 12 && !_wcsicmp(path + wcslen(path) - 12, L"taskschd.dll"));
+    SysFreeString(path);
+    tl = NULL;
+    HR(LoadTypeLibEx(L"taskschd.dll", REGKIND_NONE, &tl), S_OK);
+    if (tl) ITypeLib_Release(tl);
+    HR(LoadTypeLibEx(L"taskschd.dll\\2", REGKIND_NONE, &tl), TYPE_E_CANTLOADLIBRARY);   /* only resource 1 */
+    /* the stub file with its type library is still recognised as Titania's: the builtin is served, never the stub
+     * (which exports nothing) */
+    HMODULE tsm = LoadLibraryW(L"taskschd.dll");
+    CHECK(tsm && GetProcAddress(tsm, "DllGetClassObject"));
+    if (tsm) FreeLibrary(tsm);
+
+    /* names */
+    DISPID id = 5;
+    LPOLESTR nm = (LPOLESTR)L"NoSuchMember";
+    HR(IDispatch_GetIDsOfNames(svc, &null_iid, &nm, 1, 0, &id), DISP_E_UNKNOWNNAME);
+    nm = (LPOLESTR)L"connect";   /* case-insensitive, as script engines rely on */
+    HR(IDispatch_GetIDsOfNames(svc, &null_iid, &nm, 1, 0, &id), S_OK);
+    HR(IDispatch_GetIDsOfNames(svc, &IID_ITaskService, &nm, 1, 0, &id), DISP_E_UNKNOWNINTERFACE);
+    DISPPARAMS none = { NULL, NULL, 0, 0 };
+    HR(IDispatch_Invoke(svc, id, &IID_ITaskService, 0, DISPATCH_METHOD, &none, NULL, NULL, NULL), DISP_E_UNKNOWNINTERFACE);
+    HR(IDispatch_Invoke(svc, 0x7ffffff0, &null_iid, 0, DISPATCH_METHOD, &none, NULL, NULL, NULL), DISP_E_MEMBERNOTFOUND);
+    /* Windows' DISPIDs: ITaskService 0..8, the default (DISPID_VALUE) members. Bug (review 180 F1): widl's defaults,
+     * so `WScript.Echo folder` and callers with Windows' ids failed with DISP_E_MEMBERNOTFOUND. */
+    static const WCHAR *const svc_ids[] = { L"TargetServer", L"GetFolder", L"GetRunningTasks", L"NewTask", L"Connect",
+                                            L"Connected", L"ConnectedUser", L"ConnectedDomain", L"HighestVersion" };
+    for (int i = 0; i < 9; i++) {
+        nm = (LPOLESTR)svc_ids[i]; id = -7;
+        HR(IDispatch_GetIDsOfNames(svc, &null_iid, &nm, 1, 0, &id), S_OK); CHECK(id == i);
+    }
+    tl = NULL;
+    HR(LoadRegTypeLib(&LIBID_TaskScheduler, 1, 0, 0, &tl), S_OK);
+    if (tl) {
+        static const struct { const GUID *iid; const WCHAR *name; } defs[] = {
+            { &IID_IRegisteredTask, L"Path" }, { &IID_ITaskFolder, L"Path" }, { &IID_IRunningTask, L"InstanceGuid" },
+            { &IID_ITaskNamedValuePair, L"Name" },
+        };
+        for (int i = 0; i < 4; i++) {
+            ITypeInfo *t2 = NULL;
+            HR(ITypeLib_GetTypeInfoOfGuid(tl, defs[i].iid, &t2), S_OK);
+            nm = (LPOLESTR)defs[i].name; id = -7;
+            if (t2) { HR(ITypeInfo_GetIDsOfNames(t2, &nm, 1, &id), S_OK); ITypeInfo_Release(t2); }
+            CHECK(id == DISPID_VALUE);
+        }
+        ITypeLib_Release(tl);
+    }
+
+    /* ITaskService: Connect() with every argument left out, read-only properties */
+    VARIANT r, a[8];
+    HR(dcall(svc, L"Connected", DISPATCH_PROPERTYGET, &r, 0, NULL), S_OK);
+    CHECK(r.vt == VT_BOOL && r.boolVal == VARIANT_FALSE);
+    a[0] = vs(L"x"); a[1] = vs(L"x"); a[2] = vs(L"x"); a[3] = vs(L"x"); a[4] = vs(L"x");
+    HR(dcall(svc, L"Connect", DISPATCH_METHOD, NULL, 5, a), DISP_E_BADPARAMCOUNT);
+    a[0] = vs(L"0.0.0.0");   /* the method's own failure: DISP_E_EXCEPTION with its HRESULT */
+    HR(dcall(svc, L"Connect", DISPATCH_METHOD, NULL, 1, a), DISP_E_EXCEPTION); CHECK(d_scode == (SCODE)W32(RPC_S_INVALID_NET_ADDR));
+    HR(dcall(svc, L"Connect", DISPATCH_METHOD, NULL, 0, NULL), S_OK);
+    HR(dcall(svc, L"Connected", DISPATCH_PROPERTYGET, &r, 0, NULL), S_OK);
+    CHECK(r.vt == VT_BOOL && r.boolVal == VARIANT_TRUE);
+    a[0] = vi(0);
+    HR(dcall(svc, L"Connected", DISPATCH_PROPERTYPUT, NULL, 1, a), DISP_E_MEMBERNOTFOUND);
+    HR(dcall(svc, L"GetFolder", DISPATCH_METHOD, &r, 0, NULL), DISP_E_PARAMNOTOPTIONAL);
+    a[0] = vs(L"\\");
+    IDispatch *folder = dget(svc, L"GetFolder", 1, a);
+    if (!folder) { IDispatch_Release(svc); return; }
+    CHECK(dstr_eq(folder, L"Path", L"\\"));
+    HR(IDispatch_Invoke(folder, DISPID_VALUE, &null_iid, 0, DISPATCH_PROPERTYGET, &none, &r, NULL, NULL), S_OK);
+    CHECK(r.vt == VT_BSTR && !wcscmp(r.bstrVal, L"\\")); VariantClear(&r);
+    a[0] = vs(L"Titania\\NoSuchTask");
+    HR(dcall(folder, L"GetTask", DISPATCH_METHOD, &r, 1, a), DISP_E_EXCEPTION); CHECK(d_scode == (SCODE)W32(ERROR_FILE_NOT_FOUND));
+
+    /* a definition built by name: NewTask(0), RegistrationInfo.Description, Actions.Create(0) as IExecAction */
+    a[0] = vi(0);
+    IDispatch *def = dget(svc, L"NewTask", 1, a), *ri = NULL, *acts = NULL, *ea = NULL, *task = NULL;
+    if (def) ri = dget(def, L"RegistrationInfo", 0, NULL);
+    if (ri) { HR(dput(ri, L"Description", vs(L"by name")), S_OK); CHECK(dstr_eq(ri, L"Description", L"by name")); }
+    if (def) acts = dget(def, L"Actions", 0, NULL);
+    a[0] = vi(0 /* TASK_ACTION_EXEC */);
+    if (acts) ea = dget(acts, L"Create", 1, a);
+    WCHAR m[MAX_PATH], argline[MAX_PATH + 32]; char got[512];
+    marker(L"disp.txt", m);
+    DeleteFileW(m);
+    swprintf(argline, MAX_PATH + 32, L"child \"%ls\" 9 bydisp", m);
+    if (ea) {
+        HR(dput(ea, L"Path", vs(self)), S_OK);
+        HR(dput(ea, L"Arguments", vs(argline)), S_OK);
+        HR(dput(ea, L"WorkingDirectory", vs(tmp)), S_OK);
+        CHECK(dstr_eq(ea, L"Arguments", argline));
+        VARIANT ty;
+        HR(dcall(ea, L"Type", DISPATCH_PROPERTYGET, &ty, 0, NULL), S_OK); CHECK(ty.vt == VT_I4 && ty.lVal == TASK_ACTION_EXEC);
+    }
+    /* IComHandlerAction in the type library. Bug (review 180 F2): it was missing, every call on such an action failed. */
+    a[0] = vi(TASK_ACTION_COM_HANDLER);
+    IDispatch *ch = acts ? dget(acts, L"Create", 1, a) : NULL;
+    CHECK(ch != NULL);
+    if (ch) {
+        VARIANT ty;
+        HR(dcall(ch, L"Type", DISPATCH_PROPERTYGET, &ty, 0, NULL), S_OK); CHECK(ty.vt == VT_I4 && ty.lVal == TASK_ACTION_COM_HANDLER);
+        HR(dput(ch, L"ClassId", vs(L"{0F87369F-A4E5-4CFC-BD3E-73E6154572DD}")), S_OK);
+        CHECK(dstr_eq(ch, L"ClassId", L"{0F87369F-A4E5-4CFC-BD3E-73E6154572DD}"));
+        HR(dput(ch, L"Data", vs(L"payload")), S_OK);
+        CHECK(dstr_eq(ch, L"Data", L"payload"));
+        IDispatch_Release(ch);
+        a[0] = vi(2);
+        HR(dcall(acts, L"Remove", DISPATCH_METHOD, NULL, 1, a), S_OK);
+    }
+    /* RegisterTaskDefinition("...", def, 6, , , 3): user and password skipped (VT_ERROR DISP_E_PARAMNOTFOUND), sddl
+     * left out. Bug: the skipped arguments were refused with E_INVALIDARG (only VT_EMPTY/VT_NULL counted as none). */
+    if (def) {
+        a[0] = vs(L"Titania\\Disp"); a[1] = vd(def); a[2] = vi(TASK_CREATE_OR_UPDATE); a[3] = vmiss(); a[4] = vmiss();
+        a[5] = vi(TASK_LOGON_INTERACTIVE_TOKEN);
+        task = dget(folder, L"RegisterTaskDefinition", 6, a);
+    }
+    if (task) {
+        CHECK(dstr_eq(task, L"Name", L"Disp"));
+        VariantInit(&r);   /* the value of a registered task is its Path */
+        HR(IDispatch_Invoke(task, DISPID_VALUE, &null_iid, 0, DISPATCH_PROPERTYGET, &none, &r, NULL, NULL), S_OK);
+        CHECK(r.vt == VT_BSTR && !wcscmp(r.bstrVal, L"\\Titania\\Disp")); VariantClear(&r);
+        IDispatch *d2 = dget(task, L"Definition", 0, NULL), *ri2 = d2 ? dget(d2, L"RegistrationInfo", 0, NULL) : NULL;
+        if (ri2) { CHECK(dstr_eq(ri2, L"Description", L"by name")); IDispatch_Release(ri2); }
+        if (d2) IDispatch_Release(d2);
+        VARIANT e; VariantInit(&e);
+        a[0] = e;
+        IDispatch *rt = dget(task, L"Run", 1, a);
+        if (rt) IDispatch_Release(rt);
+        CHECK(wait_file(m, 10000, got, sizeof got) && strstr(got, "bydisp"));
+        /* collections: Count, Item (DISPID_VALUE), For Each (_NewEnum) */
+        a[0] = vi(0);
+        IDispatch *coll = dget(folder, L"GetTasks", 1, a);
+        if (coll) {
+            HR(dcall(coll, L"Count", DISPATCH_PROPERTYGET, &r, 0, NULL), S_OK);
+            CHECK(r.vt == VT_I4 && r.lVal >= 0);
+            /* (the root folder may hold no task: Titania's live in \Titania) */
+            IDispatch_Release(coll);
+        }
+        a[0] = vs(L"Titania");
+        IDispatch *tf = dget(folder, L"GetFolder", 1, a), *tc = NULL;
+        a[0] = vi(0);
+        if (tf) tc = dget(tf, L"GetTasks", 1, a);
+        if (tc) {
+            LONG n = 0;
+            HR(dcall(tc, L"Count", DISPATCH_PROPERTYGET, &r, 0, NULL), S_OK);
+            CHECK(r.vt == VT_I4 && r.lVal >= 1); n = r.lVal;
+            VARIANT idx; idx.vt = VT_I4; idx.lVal = 1;
+            DISPPARAMS dp = { &idx, NULL, 1, 0 };
+            HR(IDispatch_Invoke(tc, DISPID_VALUE, &null_iid, 0, DISPATCH_PROPERTYGET | DISPATCH_METHOD, &dp, &r, NULL, NULL), S_OK);
+            CHECK(r.vt == VT_DISPATCH && r.pdispVal); VariantClear(&r);
+            HR(IDispatch_Invoke(tc, DISPID_NEWENUM, &null_iid, 0, DISPATCH_PROPERTYGET | DISPATCH_METHOD, &none, &r, NULL, NULL), S_OK);
+            CHECK(r.vt == VT_UNKNOWN || r.vt == VT_DISPATCH);
+            IEnumVARIANT *ev = NULL;
+            if ((r.vt == VT_UNKNOWN || r.vt == VT_DISPATCH) && r.punkVal) IUnknown_QueryInterface(r.punkVal, &IID_IEnumVARIANT, (void **)&ev);
+            VariantClear(&r);
+            CHECK(ev != NULL);
+            LONG seen = 0, disp = 0;
+            VARIANT it; ULONG got1;
+            while (ev && IEnumVARIANT_Next(ev, 1, &it, &got1) == S_OK && got1 == 1) {
+                if (it.vt == VT_DISPATCH && dstr_eq(it.pdispVal, L"Path", L"\\Titania\\Disp")) disp++;
+                seen++; VariantClear(&it);
+            }
+            CHECK(seen == n && disp == 1);
+            if (ev) IEnumVARIANT_Release(ev);
+            IDispatch_Release(tc);
+        }
+        if (tf) IDispatch_Release(tf);
+        CHECK(wait_result_disp(task));
+        a[0] = vs(L"Titania\\Disp"); a[1] = vi(0);
+        HR(dcall(folder, L"DeleteTask", DISPATCH_METHOD, NULL, 2, a), S_OK);
+        IDispatch_Release(task);
+    }
+    if (ea) IDispatch_Release(ea);
+    if (acts) IDispatch_Release(acts);
+    if (ri) IDispatch_Release(ri);
+    if (def) IDispatch_Release(def);
+    IDispatch_Release(folder);
+    IDispatch_Release(svc);
+}
+
+/* an ITaskService of an STA, used from this (MTA) thread through the type library marshaler. Bug (review 180 F3): no
+ * Interface\\{iid} keys, so marshaling failed ("no marshaller"), as for a .NET wrapper used from the thread pool. */
+static IStream *sta_stream;
+static HANDLE sta_ready, sta_quit;
+static DWORD WINAPI sta_thread(void *arg)
+{
+    (void)arg;
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    ITaskService *s = NULL;
+    HR(CoCreateInstance(&CLSID_TaskScheduler, NULL, CLSCTX_INPROC_SERVER, &IID_ITaskService, (void **)&s), S_OK);
+    if (s) { HR(CoMarshalInterThreadInterfaceInStream(&IID_ITaskService, (IUnknown *)s, &sta_stream), S_OK); }
+    SetEvent(sta_ready);
+    while (MsgWaitForMultipleObjects(1, &sta_quit, FALSE, 30000, QS_ALLINPUT) == WAIT_OBJECT_0 + 1) {
+        MSG msg;
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+    }
+    if (s) ITaskService_Release(s);
+    CoUninitialize();
+    return 0;
+}
+static void test_marshal(void)
+{
+    sta_ready = CreateEventW(NULL, TRUE, FALSE, NULL); sta_quit = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE th = CreateThread(NULL, 0, sta_thread, NULL, 0, NULL);
+    WaitForSingleObject(sta_ready, 20000);
+    ITaskService *p = NULL;
+    CHECK(sta_stream != NULL);
+    if (sta_stream) HR(CoGetInterfaceAndReleaseStream(sta_stream, &IID_ITaskService, (void **)&p), S_OK);
+    if (p) {
+        VARIANT_BOOL on = 7;
+        HR(ITaskService_Connect(p, vnull, vnull, vnull, vnull), S_OK);
+        HR(ITaskService_get_Connected(p, &on), S_OK); CHECK(on == VARIANT_TRUE);
+        ITaskFolder *f = NULL; BSTR b = B(L"\\Titania"), path = NULL;
+        HR(ITaskService_GetFolder(p, b, &f), S_OK);   /* an interface out: marshaled through the type library too */
+        SysFreeString(b);
+        if (f) {
+            HR(ITaskFolder_get_Path(f, &path), S_OK); CHECK(bstr_eq(path, L"\\Titania"));
+            ITaskFolder_Release(f);
+        }
+        IDispatch *d = NULL;   /* IDispatch of the proxy: names reach the object */
+        HR(ITaskService_QueryInterface(p, &IID_IDispatch, (void **)&d), S_OK);
+        if (d) {
+            VARIANT r;
+            HR(dcall(d, L"Connected", DISPATCH_PROPERTYGET, &r, 0, NULL), S_OK); CHECK(r.vt == VT_BOOL && r.boolVal == VARIANT_TRUE);
+            IDispatch_Release(d);
+        }
+        ITaskService_Release(p);
+    }
+    SetEvent(sta_quit);
+    WaitForSingleObject(th, 20000);
+    CloseHandle(th); CloseHandle(sta_ready); CloseHandle(sta_quit);
+}
+
 static void test_run(void)
 {
     WCHAR m[MAX_PATH]; char got[512];
@@ -1283,6 +1617,8 @@ int main(void)
     test_register_xml();
     test_definition(s);
     test_run();
+    test_dispatch();
+    test_marshal();
     test_triggers();
     test_schtasks();
     test_schtasks2();

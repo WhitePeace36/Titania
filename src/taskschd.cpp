@@ -9,7 +9,8 @@
  * reads them on every call (another process may change them). Run, Stop and the triggers are the
  * scheduler service's (src/taskschd_engine.cpp), which is started on demand.
  *
- * IDispatch is not implemented (no type library): scripts cannot drive these objects yet.
+ * IDispatch goes through the taskschd type library (src/typelib/taskschd.idl; the Disp base), so scripts
+ * (CreateObject("Schedule.Service")) drive the same objects by name.
  */
 #include "taskschd.h"
 #include "fingerprint.h"
@@ -20,8 +21,18 @@
 
 using namespace ts;
 
+/* the part of oleaut32's ITypeLib taskschd calls; outside the anonymous namespace (CLAUDE.md: interfaces Titania calls
+ * on objects implemented elsewhere must not have internal linkage) */
+struct TsTypeLib : tt::IUnknown {
+    virtual UINT WINAPI GetTypeInfoCount() = 0;
+    virtual HRESULT WINAPI GetTypeInfo(UINT, tt::IUnknown **) = 0;
+    virtual HRESULT WINAPI GetTypeInfoType(UINT, int *) = 0;
+    virtual HRESULT WINAPI GetTypeInfoOfGuid(const GUID &, tt::IUnknown **) = 0;
+};
+
 namespace {
 
+TT_GUID(LIBID_TaskScheduler_, 0xe34cb9f1, 0xc7f7, 0x424c, 0xbe, 0x29, 0x02, 0x7d, 0xcc, 0x09, 0x36, 0x3a);
 TT_GUID(CLSID_TaskScheduler_, 0x0f87369f, 0xa4e5, 0x4cfc, 0xbd, 0x3e, 0x73, 0xe6, 0x15, 0x45, 0x72, 0xdd);
 TT_GUID(IID_IDispatch_, 0x00020400, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IEnumVARIANT_, 0x00020404, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
@@ -60,6 +71,9 @@ TT_GUID(IID_INetworkSettings_, 0x9f7dea84, 0xc30b, 0x4245, 0x80, 0xb6, 0x00, 0xe
 TT_GUID(IID_IPrincipal_, 0xd98d51e5, 0xc9b4, 0x496a, 0xa9, 0xc1, 0x18, 0x98, 0x02, 0x61, 0xcf, 0x0f);
 
 #define E_ACCESSDENIED_ ((HRESULT)0x80070005)
+#ifndef DISP_E_UNKNOWNINTERFACE
+#define DISP_E_UNKNOWNINTERFACE ((HRESULT)0x80020001)
+#endif
 #define ERR_FILE_NOT_FOUND TS_HR_WIN32(2)
 #define ERR_PATH_NOT_FOUND TS_HR_WIN32(3)
 #define ERR_ALREADY_EXISTS TS_HR_WIN32(183)
@@ -78,6 +92,9 @@ bool var_str(const VARIANT &v, std::string *s)
     s->clear();
     if (v.vt == VT_BSTR) { *s = u8(v.bstrVal); return true; }
     if (v.vt == (VT_BSTR | VT_BYREF) && v.pbstrVal) { *s = u8(*v.pbstrVal); return true; }
+    /* a parameter a script left out (VBScript's RegisterTaskDefinition(path, def, 6, , , 3)) is VT_ERROR
+     * DISP_E_PARAMNOTFOUND, as ITypeInfo::Invoke fills an optional or skipped argument: empty, as on Windows */
+    if (v.vt == VT_ERROR && v.scode == (SCODE)0x80020004) return true;
     return v.vt == VT_EMPTY || v.vt == VT_NULL;
 }
 std::string new_guid(void)
@@ -96,21 +113,79 @@ std::string computer_name(void)
     return u8(b);
 }
 
-#define DISPATCH_STUBS                                                                                                       \
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n) return E_POINTER; *n = 0; return S_OK; }                      \
-    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { if (ti) *ti = nullptr; return E_NOTIMPL; }             \
-    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }      \
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+/* IDispatch of every object: the taskschd type library (TYPELIB 1 of taskschd.dll, src/typelib/taskschd.idl, registered
+ * by src/registry.cpp), loaded once per process and kept; the type info of the object's interface (a dual: its dispatch
+ * view) maps names to DISPIDs and Invoke to the vtable call (ITypeInfo::Invoke, what CreateStdDispatch does) */
+TsTypeLib *type_lib;
+HRESULT disp_typeinfo(const GUID &iid, tt::IUnknown **cache, tt::IUnknown **out)
+{
+    *out = nullptr;
+    tt::IUnknown *ti = __atomic_load_n(cache, __ATOMIC_ACQUIRE);
+    if (!ti) {
+        TsTypeLib *tl = __atomic_load_n(&type_lib, __ATOMIC_ACQUIRE);
+        if (!tl) {
+            HRESULT hr = fn<HRESULT (WINAPI *)(const GUID *, WORD, WORD, LCID, TsTypeLib **)>("oleaut32", "LoadRegTypeLib")(&LIBID_TaskScheduler_, 1, 0, 0, &tl);
+            if (hr < 0) {   /* not registered (a key someone deleted): the library of the stub DLL on the search path */
+                static const WCHAR dll[] = { 't', 'a', 's', 'k', 's', 'c', 'h', 'd', '.', 'd', 'l', 'l', 0 };
+                hr = fn<HRESULT (WINAPI *)(const WCHAR *, DWORD, TsTypeLib **)>("oleaut32", "LoadTypeLibEx")(dll, 2 /* REGKIND_NONE */, &tl);
+            }
+            if (hr < 0) return hr;
+            TsTypeLib *prev = nullptr;
+            if (!__atomic_compare_exchange_n(&type_lib, &prev, tl, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { tl->Release(); tl = prev; }
+        }
+        HRESULT hr = tl->GetTypeInfoOfGuid(iid, &ti);
+        if (hr < 0) return hr;
+        tt::IUnknown *prev = nullptr;
+        if (!__atomic_compare_exchange_n(cache, &prev, ti, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { ti->Release(); ti = prev; }
+    }
+    ti->AddRef();
+    *out = ti;
+    return S_OK;
+}
+template <class Self, class Base = IDispatch> struct Disp : tt::Com<Self, Base> {
+    static inline tt::IUnknown *ti_cache;   /* the type info of Self::iid(), per process */
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n) return E_INVALIDARG; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (i) return DISP_E_BADINDEX;
+        return disp_typeinfo(Self::iid(), &ti_cache, (tt::IUnknown **)out);
+    }
+    HRESULT WINAPI GetIDsOfNames(const GUID &iid, WCHAR **names, UINT n, LCID, DISPID *ids) override
+    {
+        static const GUID null_iid{};
+        if (!(iid == null_iid)) return DISP_E_UNKNOWNINTERFACE;
+        tt::IUnknown *ti;
+        HRESULT hr = disp_typeinfo(Self::iid(), &ti_cache, &ti);
+        if (hr < 0) return hr;
+        hr = fn<HRESULT (WINAPI *)(tt::IUnknown *, WCHAR **, UINT, DISPID *)>("oleaut32", "DispGetIDsOfNames")(ti, names, n, ids);
+        ti->Release();
+        return hr;
+    }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &iid, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override
+    {
+        static const GUID null_iid{};
+        if (!(iid == null_iid)) return DISP_E_UNKNOWNINTERFACE;
+        tt::IUnknown *ti;
+        HRESULT hr = disp_typeinfo(Self::iid(), &ti_cache, &ti);
+        if (hr < 0) return hr;
+        Base *self = static_cast<Self *>(this);
+        hr = fn<HRESULT (WINAPI *)(void *, tt::IUnknown *, DISPID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *)>("oleaut32", "DispInvoke")(
+            self, ti, id, flags, dp, res, ei, argerr);
+        ti->Release();
+        return hr;
+    }
+};
 
 /* the tree part an object shows: `root` and the path of its element below it ("Settings/") */
 struct PartRef { Node *root; std::string pre; };
 
 /* an object over a part of the tree, with typed accessors for its leaves */
-template <class Self, class Base = IDispatch> struct Part : tt::Com<Self, Base> {
+template <class Self, class Base = IDispatch> struct Part : Disp<Self, Base> {
     PartRef p;
     Part(Node *root, const std::string &pre) { p.root = root; p.pre = pre; node_ref(root); }
     ~Part() { node_unref(p.root); }
-    DISPATCH_STUBS
     HRESULT part_qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
     {
         if (out && iid == IID_TsPart_) { this->AddRef(); *out = &p; return S_OK; }
@@ -311,6 +386,7 @@ const char *const DOM_NAMES[] = { "#1", "#2", "#3", "#4", "#5", "#6", "#7", "#8"
 const char *const WEEK_NAMES[] = { "Week1", "Week2", "Week3", "Week4" };   /* <Week>1</Week> in the XML: see MonthlyDOW */
 
 struct RegistrationInfo final : Part<RegistrationInfo> {
+    static const GUID &iid() { return IID_IRegistrationInfo_; }
     using Part::Part;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return part_qi(iid, out, { &IID_IDispatch_, &IID_IRegistrationInfo_ }); }
     virtual HRESULT WINAPI get_Description(BSTR *v) { return gs("Description", v); }
@@ -348,6 +424,7 @@ struct RegistrationInfo final : Part<RegistrationInfo> {
 };
 
 struct IdleSettings final : Part<IdleSettings> {
+    static const GUID &iid() { return IID_IIdleSettings_; }
     using Part::Part;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return part_qi(iid, out, { &IID_IDispatch_, &IID_IIdleSettings_ }); }
     HRESULT gsd(const char *leaf, const char *def, BSTR *out) { HRESULT hr = gs(leaf, out); if (!hr && !*out) *out = bstr(def); return hr; }
@@ -362,6 +439,7 @@ struct IdleSettings final : Part<IdleSettings> {
 };
 
 struct NetworkSettings final : Part<NetworkSettings> {
+    static const GUID &iid() { return IID_INetworkSettings_; }
     using Part::Part;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return part_qi(iid, out, { &IID_IDispatch_, &IID_INetworkSettings_ }); }
     virtual HRESULT WINAPI get_Name(BSTR *v) { return gs("Name", v); }
@@ -371,6 +449,7 @@ struct NetworkSettings final : Part<NetworkSettings> {
 };
 
 struct TaskSettings final : Part<TaskSettings> {
+    static const GUID &iid() { return IID_ITaskSettings_; }
     using Part::Part;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return part_qi(iid, out, { &IID_IDispatch_, &IID_ITaskSettings_ }); }
     virtual HRESULT WINAPI get_AllowDemandStart(VARIANT_BOOL *v) { return gb("AllowStartOnDemand", true, v); }
@@ -429,6 +508,7 @@ struct TaskSettings final : Part<TaskSettings> {
 };
 
 struct Principal final : Part<Principal> {
+    static const GUID &iid() { return IID_IPrincipal_; }
     using Part::Part;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return part_qi(iid, out, { &IID_IDispatch_, &IID_IPrincipal_ }); }
     virtual HRESULT WINAPI get_Id(BSTR *v) { return gattr("id", v); }
@@ -446,6 +526,7 @@ struct Principal final : Part<Principal> {
 };
 
 struct RepetitionPattern final : Part<RepetitionPattern> {
+    static const GUID &iid() { return IID_IRepetitionPattern_; }
     using Part::Part;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return part_qi(iid, out, { &IID_IDispatch_, &IID_IRepetitionPattern_ }); }
     virtual HRESULT WINAPI get_Interval(BSTR *v) { return gs("Interval", v); }
@@ -481,10 +562,12 @@ template <class Self> struct TriggerT : Part<Self> {
     virtual HRESULT WINAPI get_RandomDelay(BSTR *v) { return gs("RandomDelay", v); } \
     virtual HRESULT WINAPI put_RandomDelay(BSTR v) { return ps("RandomDelay", v); }
 struct IdleTrigger final : TriggerT<IdleTrigger> {
+    static const GUID &iid() { return IID_IIdleTrigger_; }
     using TriggerT::TriggerT;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return tqi(iid, out, &IID_IIdleTrigger_); }
 };
 struct LogonTrigger final : TriggerT<LogonTrigger> {
+    static const GUID &iid() { return IID_ILogonTrigger_; }
     using TriggerT::TriggerT;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return tqi(iid, out, &IID_ILogonTrigger_); }
     DELAY_PROPS
@@ -492,6 +575,7 @@ struct LogonTrigger final : TriggerT<LogonTrigger> {
     virtual HRESULT WINAPI put_UserId(BSTR v) { return ps("UserId", v); }
 };
 struct SessionTrigger final : TriggerT<SessionTrigger> {
+    static const GUID &iid() { return IID_ISessionStateChangeTrigger_; }
     using TriggerT::TriggerT;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return tqi(iid, out, &IID_ISessionStateChangeTrigger_); }
     DELAY_PROPS
@@ -511,6 +595,7 @@ struct SessionTrigger final : TriggerT<SessionTrigger> {
     }
 };
 struct EventTrigger final : TriggerT<EventTrigger> {
+    static const GUID &iid() { return IID_IEventTrigger_; }
     using TriggerT::TriggerT;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return tqi(iid, out, &IID_IEventTrigger_); }
     virtual HRESULT WINAPI get_Subscription(BSTR *v) { return gs("Subscription", v); }
@@ -521,11 +606,13 @@ struct EventTrigger final : TriggerT<EventTrigger> {
     virtual HRESULT WINAPI put_ValueQueries(void *) { TT_FIXME("IEventTrigger::put_ValueQueries\n"); return E_NOTIMPL; }
 };
 struct TimeTrigger final : TriggerT<TimeTrigger> {
+    static const GUID &iid() { return IID_ITimeTrigger_; }
     using TriggerT::TriggerT;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return tqi(iid, out, &IID_ITimeTrigger_); }
     RANDOM_PROPS
 };
 struct DailyTrigger final : TriggerT<DailyTrigger> {
+    static const GUID &iid() { return IID_IDailyTrigger_; }
     using TriggerT::TriggerT;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return tqi(iid, out, &IID_IDailyTrigger_); }
     virtual HRESULT WINAPI get_DaysInterval(short *v) { return gi("ScheduleByDay/DaysInterval", 1, v); }
@@ -533,6 +620,7 @@ struct DailyTrigger final : TriggerT<DailyTrigger> {
     RANDOM_PROPS
 };
 struct WeeklyTrigger final : TriggerT<WeeklyTrigger> {
+    static const GUID &iid() { return IID_IWeeklyTrigger_; }
     using TriggerT::TriggerT;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return tqi(iid, out, &IID_IWeeklyTrigger_); }
     virtual HRESULT WINAPI get_DaysOfWeek(short *v) { return gmask("ScheduleByWeek/DaysOfWeek", DAY_NAMES, 7, v); }
@@ -542,6 +630,7 @@ struct WeeklyTrigger final : TriggerT<WeeklyTrigger> {
     RANDOM_PROPS
 };
 struct MonthlyTrigger final : TriggerT<MonthlyTrigger> {
+    static const GUID &iid() { return IID_IMonthlyTrigger_; }
     using TriggerT::TriggerT;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return tqi(iid, out, &IID_IMonthlyTrigger_); }
     virtual HRESULT WINAPI get_DaysOfMonth(LONG *v) { short s; HRESULT hr = gmask("ScheduleByMonth/DaysOfMonth", DOM_NAMES, 31, &s); if (!hr && v) { int m = 0; tt::ScopedLock l(tree_lock); if (Node *x = find(p.root, "ScheduleByMonth/DaysOfMonth")) for (Node *k : x->kids) { int d = atoi(k->text.c_str()); if (d >= 1 && d <= 31) m |= 1 << (d - 1); } *v = m; } return v ? hr : E_POINTER; }
@@ -568,6 +657,7 @@ struct MonthlyTrigger final : TriggerT<MonthlyTrigger> {
     RANDOM_PROPS
 };
 struct MonthlyDOWTrigger final : TriggerT<MonthlyDOWTrigger> {
+    static const GUID &iid() { return IID_IMonthlyDOWTrigger_; }
     using TriggerT::TriggerT;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return tqi(iid, out, &IID_IMonthlyDOWTrigger_); }
     virtual HRESULT WINAPI get_DaysOfWeek(short *v) { return gmask("ScheduleByMonthDayOfWeek/DaysOfWeek", DAY_NAMES, 7, v); }
@@ -612,11 +702,13 @@ struct MonthlyDOWTrigger final : TriggerT<MonthlyDOWTrigger> {
     RANDOM_PROPS
 };
 struct BootTrigger final : TriggerT<BootTrigger> {
+    static const GUID &iid() { return IID_IBootTrigger_; }
     using TriggerT::TriggerT;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return tqi(iid, out, &IID_IBootTrigger_); }
     DELAY_PROPS
 };
 struct RegistrationTrigger final : TriggerT<RegistrationTrigger> {
+    static const GUID &iid() { return IID_IRegistrationTrigger_; }
     using TriggerT::TriggerT;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return tqi(iid, out, &IID_IRegistrationTrigger_); }
     DELAY_PROPS
@@ -652,6 +744,7 @@ Node *nth(Node *list, const VARIANT &index, size_t *pos)
 }
 
 struct TriggerCollection final : Part<TriggerCollection> {
+    static const GUID &iid() { return IID_ITriggerCollection_; }
     using Part::Part;   /* root: the task; the list is root/Triggers */
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return part_qi(iid, out, { &IID_IDispatch_, &IID_ITriggerCollection_ }); }
     virtual HRESULT WINAPI get_Count(LONG *v)
@@ -733,6 +826,7 @@ template <class Self> struct ActionT : Part<Self> {
     virtual HRESULT WINAPI get_Type(int *v) { if (!v) return E_POINTER; *v = action_type(this->p.root); return S_OK; }
 };
 struct ExecAction final : ActionT<ExecAction> {
+    static const GUID &iid() { return IID_IExecAction_; }
     using ActionT::ActionT;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return part_qi(iid, out, { &IID_IDispatch_, &IID_IAction_, &IID_IExecAction_ }); }
     virtual HRESULT WINAPI get_Path(BSTR *v) { return gs("Command", v); }
@@ -743,6 +837,7 @@ struct ExecAction final : ActionT<ExecAction> {
     virtual HRESULT WINAPI put_WorkingDirectory(BSTR v) { return ps("WorkingDirectory", v); }
 };
 struct ComHandlerAction final : ActionT<ComHandlerAction> {
+    static const GUID &iid() { return IID_IComHandlerAction_; }
     using ActionT::ActionT;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return part_qi(iid, out, { &IID_IDispatch_, &IID_IAction_, &IID_IComHandlerAction_ }); }
     virtual HRESULT WINAPI get_ClassId(BSTR *v) { return gs("ClassId", v); }
@@ -752,6 +847,7 @@ struct ComHandlerAction final : ActionT<ComHandlerAction> {
 };
 /* SendEmail / ShowMessage (deprecated since Windows 8): kept in the XML, the base interface only */
 struct OtherAction final : ActionT<OtherAction> {
+    static const GUID &iid() { return IID_IAction_; }
     using ActionT::ActionT;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return part_qi(iid, out, { &IID_IDispatch_, &IID_IAction_ }); }
 };
@@ -764,6 +860,7 @@ IDispatch *wrap_action(Node *n)
 }
 
 struct ActionCollection final : Part<ActionCollection> {
+    static const GUID &iid() { return IID_IActionCollection_; }
     using Part::Part;   /* root: the task; the list is root/Actions */
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return part_qi(iid, out, { &IID_IDispatch_, &IID_IActionCollection_ }); }
     virtual HRESULT WINAPI get_Count(LONG *v)
@@ -853,6 +950,7 @@ Node *new_task_tree(void)
 }
 
 struct TaskDefinition final : Part<TaskDefinition> {
+    static const GUID &iid() { return IID_ITaskDefinition_; }
     explicit TaskDefinition(Node *task) : Part(task, "") { node_unref(task); }   /* adopts the tree's reference */
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return part_qi(iid, out, { &IID_IDispatch_, &IID_ITaskDefinition_ }); }
     virtual HRESULT WINAPI get_RegistrationInfo(RegistrationInfo **out) { if (!out) return E_POINTER; *out = new RegistrationInfo(p.root, "RegistrationInfo/"); return S_OK; }
@@ -912,10 +1010,10 @@ struct TaskDefinition final : Part<TaskDefinition> {
 };
 
 /* ------------------------------------------------------------------ running tasks */
-struct RunningTask final : tt::Com<RunningTask, IDispatch> {
+struct RunningTask final : Disp<RunningTask> {
+    static const GUID &iid() { return IID_IRunningTask_; }
     Instance in;
     explicit RunningTask(const Instance &i) : in(i) {}
-    DISPATCH_STUBS
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_IRunningTask_ }); }
     bool live() { for (auto &i : instances(in.path)) if (i.guid == in.guid) { in = i; return true; } return false; }
     virtual HRESULT WINAPI get_Name(BSTR *v) { size_t s = in.path.rfind('\\'); return out_str(in.path.substr(s + 1), v); }
@@ -932,11 +1030,11 @@ struct RunningTask final : tt::Com<RunningTask, IDispatch> {
     virtual HRESULT WINAPI Refresh() { return live() ? S_OK : SCHED_E_TASK_NOT_RUNNING; }
     virtual HRESULT WINAPI get_EnginePID(DWORD *v) { if (!v) return E_POINTER; *v = in.pid; return S_OK; }
 };
-struct RunningTaskCollection final : tt::Com<RunningTaskCollection, IDispatch> {
+struct RunningTaskCollection final : Disp<RunningTaskCollection> {
+    static const GUID &iid() { return IID_IRunningTaskCollection_; }
     std::vector<RunningTask *> items;
     explicit RunningTaskCollection(const std::vector<Instance> &v) { for (auto &i : v) items.push_back(new RunningTask(i)); }
     ~RunningTaskCollection() { for (auto *i : items) i->Release(); }
-    DISPATCH_STUBS
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_IRunningTaskCollection_ }); }
     virtual HRESULT WINAPI get_Count(LONG *v) { if (!v) return E_POINTER; *v = (LONG)items.size(); return S_OK; }
     virtual HRESULT WINAPI get_Item(VARIANT index, RunningTask **out)
@@ -952,10 +1050,10 @@ struct RunningTaskCollection final : tt::Com<RunningTaskCollection, IDispatch> {
 
 /* ------------------------------------------------------------------ registered tasks */
 struct TaskFolder;
-struct RegisteredTask final : tt::Com<RegisteredTask, IDispatch> {
+struct RegisteredTask final : Disp<RegisteredTask> {
+    static const GUID &iid() { return IID_IRegisteredTask_; }
     std::vector<std::string> parts;
     explicit RegisteredTask(const std::vector<std::string> &p) : parts(p) {}
-    DISPATCH_STUBS
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_IRegisteredTask_ }); }
     std::string path() const { return join_path(parts); }
     HRESULT load(Node **out, std::string *host = nullptr)
@@ -1133,10 +1231,10 @@ struct RegisteredTask final : tt::Com<RegisteredTask, IDispatch> {
     }
 };
 
-struct RegisteredTaskCollection final : tt::Com<RegisteredTaskCollection, IDispatch> {
+struct RegisteredTaskCollection final : Disp<RegisteredTaskCollection> {
+    static const GUID &iid() { return IID_IRegisteredTaskCollection_; }
     std::vector<RegisteredTask *> items;
     ~RegisteredTaskCollection() { for (auto *i : items) i->Release(); }
-    DISPATCH_STUBS
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_IRegisteredTaskCollection_ }); }
     virtual HRESULT WINAPI get_Count(LONG *v) { if (!v) return E_POINTER; *v = (LONG)items.size(); return S_OK; }
     virtual HRESULT WINAPI get_Item(VARIANT index, RegisteredTask **out)
@@ -1153,10 +1251,10 @@ struct RegisteredTaskCollection final : tt::Com<RegisteredTaskCollection, IDispa
 
 /* ------------------------------------------------------------------ folders */
 struct FolderCollection;
-struct TaskFolder final : tt::Com<TaskFolder, IDispatch> {
+struct TaskFolder final : Disp<TaskFolder> {
+    static const GUID &iid() { return IID_ITaskFolder_; }
     std::vector<std::string> parts;
     explicit TaskFolder(const std::vector<std::string> &p) : parts(p) {}
-    DISPATCH_STUBS
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_ITaskFolder_ }); }
     std::string path() const { return join_path(parts); }
     /* this folder still there: its host directory */
@@ -1302,10 +1400,10 @@ struct TaskFolder final : tt::Com<TaskFolder, IDispatch> {
     }
 };
 
-struct FolderCollection final : tt::Com<FolderCollection, IDispatch> {
+struct FolderCollection final : Disp<FolderCollection> {
+    static const GUID &iid() { return IID_ITaskFolderCollection_; }
     std::vector<TaskFolder *> items;
     ~FolderCollection() { for (auto *i : items) i->Release(); }
-    DISPATCH_STUBS
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_ITaskFolderCollection_ }); }
     virtual HRESULT WINAPI get_Count(LONG *v) { if (!v) return E_POINTER; *v = (LONG)items.size(); return S_OK; }
     virtual HRESULT WINAPI get_Item(VARIANT index, TaskFolder **out)
@@ -1475,10 +1573,10 @@ HRESULT TaskFolder::register_tree(BSTR name, Node *task, LONG flags, const VARIA
 
 
 /* ------------------------------------------------------------------ ITaskService */
-struct TaskService final : tt::Com<TaskService, IDispatch> {
+struct TaskService final : Disp<TaskService> {
+    static const GUID &iid() { return IID_ITaskService_; }
     bool connected = false;
     std::string server, user, domain;
-    DISPATCH_STUBS
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_ITaskService_ }); }
     virtual HRESULT WINAPI GetFolder(BSTR path, TaskFolder **out)
     {
