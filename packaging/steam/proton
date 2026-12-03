@@ -99,7 +99,7 @@ wine_runs() {   # NAME ARGS (Wine's command line): true when it runs something i
     case $n in
         wine|wine64) case ${1:--} in -*) return 1 ;; esac; wine_runs "$@" ;;
         wineboot) case ${1:-} in -k|--kill|-e|--end-session|-s|--shutdown|-f|--force|-h|--help) return 1 ;; esac ;;
-        wineserver|winepath|winecfg|regedit|reg|cmd|control|taskmgr|wineconsole|eject|winemenubuilder|notepad|uninstaller|winetricks) return 1 ;;
+        wineserver|winepath|winecfg|control|taskmgr|wineconsole|eject|winemenubuilder|notepad|uninstaller|winetricks) return 1 ;;
     esac
     return 0
 }
@@ -138,6 +138,11 @@ export TITANIA_PREFIX
 if [ $launch = 1 ]; then   # the path verbs only read the prefix (Proton's would create it; nothing needs that)
     mkdir -p "$TITANIA_PREFIX/drive_c" || { log "cannot create the prefix $TITANIA_PREFIX"; exit 1; }
     [ $own_pfx = 1 ] && [ ! -e "$TITANIA_PREFIX/$marker" ] && { printf 'titania prefix\n' >"$TITANIA_PREFIX/$marker"; } 2>/dev/null
+    # Wine's drive links, which winetricks and Lutris use to reach C: ($WINEPREFIX/dosdevices/c:; Titania maps drives
+    # itself and does not read them)
+    if [ ! -e "$TITANIA_PREFIX/dosdevices" ] && mkdir "$TITANIA_PREFIX/dosdevices" 2>/dev/null; then
+        ln -s ../drive_c "$TITANIA_PREFIX/dosdevices/c:" 2>/dev/null; ln -s / "$TITANIA_PREFIX/dosdevices/z:" 2>/dev/null
+    fi
 fi
 # the Windows user: steamuser, as Proton's prefixes have it and Steam Cloud's paths expect. A prefix an
 # earlier version of this tool made under the login name keeps that name (its saves and registry point
@@ -394,8 +399,17 @@ wine_program() {   # PROGRAM ARGS as Wine runs them: a file, or a program name W
             wineserver) wine_server "$@" ;;
             winepath) wine_winepath "$@" ;;
             start) wine_start "$@" ;;
-            msiexec|regsvr32|explorer|netsh|schtasks) session; exec "$titania" --builtin "$n" "$@" ;;
-            winecfg|regedit|reg|cmd|control|taskmgr|wineconsole|eject|winemenubuilder|notepad|uninstaller|winetricks) wine_unsupported "$n" ;;
+            msiexec|regsvr32|explorer|netsh|schtasks|reg|cmd) session; exec "$titania" --builtin "$n" "$@" ;;
+            regedit)   # Lutris passes Linux paths (regedit /S /tmp/x.reg), as Wine's regedit takes them
+                c=$#
+                for a in "$@"; do
+                    # a Linux path: its directory exists, or (an export to a new directory) its first component does
+                    case $a in /*/*) top=${a#/}; top=/${top%%/*}; { [ -d "${a%/*}" ] || [ -d "$top" ]; } && a=$(to_windows "$a") ;; esac
+                    set -- "$@" "$a"
+                done
+                shift "$c"
+                session; exec "$titania" --builtin regedit "$@" ;;
+            winecfg|control|taskmgr|wineconsole|eject|winemenubuilder|notepad|uninstaller|winetricks) wine_unsupported "$n" ;;
         esac
         for d in system32 .; do   # another program of the prefix's Windows directory
             f=$(ci_path "$drive_c/windows/$d/$n.exe")

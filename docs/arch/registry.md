@@ -136,6 +136,12 @@ fails as a whole (`ERROR_INSTALL_TRANSFORM_FAILURE`, in a patch `ERROR_PATCH_PAC
 /i[:cmdline]` with Windows' exit codes) is a builtin program (`src/builtin_programs.cpp`): each prefix has code-less stub PEs
 in `system32` (PE32+) and `SysWOW64` (PE32) whose DOS stub names the builtin entry point, so
 CreateProcess, ShellExecute and existence checks find it; `titania foo.msi` and `--open` run it.
+The registry tools are builtin programs the same way: `regedit.exe` (`C:\windows` and `SysWOW64`, `src/regedit.cpp`:
+`/s` import, `/e` and `/a` export, `/d`; no editor window) and `reg.exe` (`src/reg_exe.cpp`: add, query, delete,
+copy, import, export with Windows' output and exit codes, `/reg:32|64`), both through the advapi32 registry API;
+`src/regedit.cpp` reads and writes the .reg format (REGEDIT4 in ANSI, Version 5.00 in UTF-16LE). `cmd.exe`
+(`src/cmd_exe.cpp`) is the command processor for batch files and `cmd /c`; CreateProcess of a `.bat`/`.cmd` runs
+`cmd.exe /c "<command line>"`, and `ComSpec` names it.
 `MsiPublishAssemblies`/`MsiUnpublishAssemblies` publish global Win32 side-by-side assemblies
 (`MsiAssembly` with Attributes 1 and no `File_Application`, identity from `MsiAssemblyName`): the
 files in `C:\Windows\WinSxS\<key>\`, the manifest as `WinSxS\Manifests\<key>.manifest`, publisher

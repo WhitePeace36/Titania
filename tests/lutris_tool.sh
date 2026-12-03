@@ -152,9 +152,16 @@ if [ -f "$B/tests/hello.exe" ]; then
 fi
 ck "winepath -w / -u: the prefix's drive_c is C:" '[ "$(env WINEPREFIX="$X" "$W/winepath" -w "$X/drive_c/a b")" = "C:\\a b" ] &&
     [ "$(env WINEPREFIX="$X" "$W/winepath" -u "C:\\windows")" = "$X/drive_c/windows" ] && [ "$(env WINEPREFIX="$X" "$W/wine" winepath -w /usr)" = "Z:\\usr" ]'
-ck "regedit (no registry editor): clear message, exit 1, never hangs" 'printf "REGEDIT4\n" >"$T/x.reg"; ! env WINEPREFIX="$X" timeout 10 "$W/regedit" /S "$T/x.reg" 2>"$T/err" && grep -q "Titania has none" "$T/err"'
+ck "regedit /S with a Linux path (as Lutris passes it): imported" 'printf "REGEDIT4\n\n[HKEY_CURRENT_USER\\\\Software\\\\LutrisToolTest]\n\"v\"=\"imported\"\n" >"$T/x.reg" &&
+    env WINEPREFIX="$X" timeout 30 "$W/regedit" /S "$T/x.reg" && env WINEPREFIX="$X" timeout 30 "$W/wine" reg query "HKCU\\Software\\LutrisToolTest" /v v 2>/dev/null | grep -q "REG_SZ    imported"'
+ck "dosdevices/c: and z: as Wine has them (winetricks reaches C: through them)" '[ "$(readlink "$X/dosdevices/c:")" = ../drive_c ] && [ "$(readlink "$X/dosdevices/z:")" = / ]'
+ck "regedit without arguments (no editor window): a message, exit 1, never hangs" '! env WINEPREFIX="$X" timeout 30 "$W/regedit" 2>"$T/err" && grep -q "editor window is not available" "$T/err"'
+ck "wine reg add / query / delete" 'env WINEPREFIX="$X" timeout 30 "$W/wine" reg add "HKCU\\Software\\LutrisToolTest" /v d /t REG_DWORD /d 5 /f >/dev/null &&
+    env WINEPREFIX="$X" timeout 30 "$W/wine" reg query "HKCU\\Software\\LutrisToolTest" /v d | grep -q "REG_DWORD    0x5" &&
+    env WINEPREFIX="$X" timeout 30 "$W/wine" reg delete "HKCU\\Software\\LutrisToolTest" /f >/dev/null &&
+    ! env WINEPREFIX="$X" timeout 30 "$W/wine" reg query "HKCU\\Software\\LutrisToolTest" 2>/dev/null'
 ck "winecfg: message, exit 0" 'env WINEPREFIX="$X" timeout 10 "$W/winecfg" 2>"$T/err" && grep -q "nothing to do" "$T/err"'
-ck "wine cmd: not run, exit 1" '! env WINEPREFIX="$X" timeout 10 "$W/wine" cmd /c echo x 2>/dev/null'
+ck "wine cmd /c (winetricks' probe): the variable expanded" '[ "$(env WINEPREFIX="$X" timeout 30 "$W/wine" cmd.exe /c "chcp 65001 > nul & echo %AppData%" | tr -d "\r")" = "C:\\users\\steamuser\\AppData\\Roaming" ]'
 ck "wine of a missing program: exit 1" '! env WINEPREFIX="$X" "$W/wine" nosuchprogram 2>/dev/null && ! env WINEPREFIX="$X" "$W/wine" /nonexistent/x.exe 2>/dev/null'
 ck "wine netsh: the builtin program by name" 'env WINEPREFIX="$X" timeout 30 "$W/wine" netsh interface show interface 2>/dev/null | grep -q "Interface Name"'
 ck "wine netsh: its stub deleted from the prefix is put back" 'rm -f "$X/drive_c/windows/system32/netsh.exe" && env WINEPREFIX="$X" timeout 30 "$W/wine" netsh interface show interface 2>/dev/null | grep -q "Interface Name"'
@@ -175,7 +182,8 @@ ck "proton run \"\" (umu-run createprefix) sets the prefix up" 'env STEAM_COMPAT
 ck "proton runinprefix wineboot -k / run wineserver -w on a missing prefix (Lutris' Stop): nothing created" 'env STEAM_COMPAT_DATA_PATH="$T/none" "$P/proton" runinprefix wineboot -k &&
     env STEAM_COMPAT_DATA_PATH="$T/none" "$P/proton" run wineserver -w && [ ! -e "$T/none" ]'
 ck "proton runinprefix wineboot -k / wineserver -w: exit 0" 'env STEAM_COMPAT_DATA_PATH="$U" "$P/proton" runinprefix wineboot -k && env STEAM_COMPAT_DATA_PATH="$U" "$P/proton" run wineserver -w'
-ck "proton run regedit /S: not run, exit 1 (Lutris' set_regedit)" '! env STEAM_COMPAT_DATA_PATH="$U" timeout 10 "$P/proton" run regedit /S "$T/x.reg" 2>/dev/null'
+ck "proton run regedit /S (Lutris' set_regedit): imported" 'env STEAM_COMPAT_DATA_PATH="$U" timeout 30 "$P/proton" run regedit /S "$T/x.reg" &&
+    env STEAM_COMPAT_DATA_PATH="$U" timeout 30 "$P/proton" run reg query "HKCU\\Software\\LutrisToolTest" /v v 2>/dev/null | grep -q "REG_SZ    imported"'
 ck "proton run winetricks (umu without protonfixes): exit 1" '! env STEAM_COMPAT_DATA_PATH="$U" timeout 10 "$P/proton" waitforexitandrun winetricks -q vcrun2019 2>/dev/null'
 ck "the wrapper and umu's layout name the same prefix" '[ "$(env WINEPREFIX="$U" "$W/winepath" -u "C:\\x")" = "$U/drive_c/x" ]'
 
