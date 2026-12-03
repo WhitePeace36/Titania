@@ -349,10 +349,12 @@ bool pe_image_hash(const std::vector<unsigned char> &f, const EVP_MD *md, std::v
 }
 /* ---- Windows Installer packages (compound files: .msi, .msp): the signature is the PKCS#7 in the
  * root stream "\5DigitalSignature". Its digest covers every stream's bytes and every storage's
- * CLSID, the entries of a storage ordered by their names' UTF-16LE bytes, without the two signature
- * streams. With a "\5MsiDigitalSignatureEx" stream the metadata is signed too: a hash over each
- * entry's name, size or CLSID, state bits and times goes first into the digest, and the stream holds
- * that hash (msi.dll's MsiSIP; Burn checks its packages' signatures this way before caching them). */
+ * CLSID, the entries of a storage ordered by their names' UTF-16LE bytes, without "\5DigitalSignature".
+ * With a "\5MsiDigitalSignatureEx" stream the metadata is signed too: the stream holds a hash over each
+ * entry's name, size or CLSID, state bits and times (without the two signature streams), and it is
+ * hashed as a stream at its sorted place (msi.dll's MsiSIP; Burn checks its packages' signatures this
+ * way before caching them). osslsigncode puts the metadata hash first instead: the same digest only
+ * while no root name sorts before "\5Msi..." (GameInputRedist.msi has one starting with U+4102 = 02 41). */
 const char16_t CFB_SIG[] = u"\5DigitalSignature", CFB_SIG_EX[] = u"\5MsiDigitalSignatureEx";
 bool is_cfb(const std::vector<unsigned char> &f)
 {
@@ -405,7 +407,7 @@ bool cfb_hash_dir(const msi::Storage &st, uint32_t idx, EVP_MD_CTX *c, int depth
     if (depth > 64) return false;
     for (uint32_t i : cfb_sorted(st, idx)) {
         if (!budget--) return false;
-        if (!depth && cfb_is_sig(st, i)) continue;
+        if (!depth && st.dir[i].name == CFB_SIG) continue;   /* (the extended signature stream is hashed, in its place) */
         if (st.dir[i].type == 2) {
             std::vector<uint8_t> d;
             if (!st.read_stream(i, d)) return false;
@@ -447,7 +449,6 @@ bool cfb_image_hash(const std::vector<unsigned char> &f, const EVP_MD *md, std::
         EVP_DigestFinal_ex(pc, h, &hl);
         EVP_MD_CTX_free(pc);
         ok = ok && ex.size() == hl && !memcmp(ex.data(), h, hl);
-        EVP_DigestUpdate(c, h, hl);
     }
     size_t budget = st.dir.size();
     ok = ok && cfb_hash_dir(st, 0, c, 0, budget);

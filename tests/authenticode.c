@@ -234,6 +234,9 @@ static int packages(void)
         { L"pkg_renamed.msi", TRUST_E_BAD_DIGEST },         /* a stream renamed: the extended signature covers names */
         { L"pkg_renamed_plain.msi", 0 },                    /* ...the plain one does not */
         { L"pkg_unsigned.msi", TRUST_E_NOSIGNATURE },
+        /* review 133 F1: \5MsiDigitalSignatureEx is hashed at its sorted place, not first (GameInputRedist.msi) */
+        { L"pkg_low.msi", 0 },
+        { L"pkg_low_exfirst.msi", TRUST_E_BAD_DIGEST },
         { L"pkg_signed.cab", 0 },
         { L"pkg_tampered.cab", TRUST_E_BAD_DIGEST },
         { L"pkg_reserve.cab", TRUST_E_NOSIGNATURE },        /* review 73a F2: cbCFFolder/cbCFData changed after signing */
@@ -248,7 +251,7 @@ static int packages(void)
     unsigned ntrusted = 0;
     for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++)
         if (cases[i].want != TRUST_E_NOSIGNATURE && (trusted[ntrusted] = trust_test_signer(cases[i].file))) ntrusted++;
-    CHECK(ntrusted == 7, "the test signers added to the Root store: %u", ntrusted);
+    CHECK(ntrusted == 9, "the test signers added to the Root store: %u", ntrusted);
     for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         LONG r = verify(cases[i].file);
         CHECK(r == cases[i].want, "%ls: %#lx, expected %#lx", cases[i].file, r, cases[i].want);

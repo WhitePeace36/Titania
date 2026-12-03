@@ -8,6 +8,8 @@ images). Usage: authenticode_pkg.py OUTDIR. Writes into OUTDIR:
   pkg_renamed.msi     pkg_signed.msi with a stream renamed (metadata: only the extended signature covers it)
   pkg_renamed_plain.msi  pkg_plain.msi with the same rename (still valid: its signature covers contents only)
   pkg_unsigned.msi    no signature streams
+  pkg_low.msi         extended signature, a root stream sorting before \5MsiDigitalSignatureEx (Windows' order)
+  pkg_low_exfirst.msi the same signed with the metadata hash first (osslsigncode's rule): a wrong digest
   pkg_signed.cab      a cabinet with the 20 reserved header bytes that point at the appended PKCS#7
   pkg_tampered.cab    the same with a data byte changed
   pkg_reserve.cab     pkg_signed.cab with the unsigned reserve sizes cbCFFolder/cbCFData changed
@@ -52,9 +54,10 @@ def dir_order(children):
     return sorted(children, key=lambda c: (len(c.name), c.name.upper()))
 
 
-def content_hash(node, h, root=True):
+def content_hash(node, h, root=True, skip=(SIG,)):
+    # Windows: every stream but \5DigitalSignature, \5MsiDigitalSignatureEx at its sorted place
     for c in order(node.children):
-        if root and c.name in (SIG, SIGEX):
+        if root and c.name in skip:
             continue
         if c.children is None:
             h.update(c.data)
@@ -83,15 +86,22 @@ def meta_hash(node, h, root=True):
             meta_hash(c, h, False)
 
 
-def digest(root, extended):
+def digest(root, extended, ex_first=False):
+    # ex_first: osslsigncode's rule (the metadata hash first, the Ex stream skipped), wrong when a root name sorts
+    # before \5MsiDigitalSignatureEx
     h = hashlib.sha256()
     pre = None
     if extended:
         ph = hashlib.sha256()
         meta_hash(root, ph)
         pre = ph.digest()
+    if extended and ex_first:
         h.update(pre)
-    content_hash(root, h)
+        content_hash(root, h, skip=(SIG, SIGEX))
+    else:
+        withex = Node(root.name, children=root.children + ([Node(SIGEX, data=pre)] if extended else []), clsid=root.clsid,
+                      state=root.state, times=root.times)
+        content_hash(withex, h)
     return h.digest(), pre
 
 
@@ -233,9 +243,10 @@ def sign_msi(src, dst, ca=None, subject="/CN=Titania Test Signer/O=Titania"):
     open(dst, "wb").write(write_cfb(root))
 
 
-def package(extended, signed=True, rename=False, tamper=False, ca=None):
+def package(extended, signed=True, rename=False, tamper=False, ca=None, low=False, ex_first=False):
     def tree():
-        return Node("", children=[
+        # low: a root stream whose name sorts before \5MsiDigitalSignatureEx (GameInputRedist.msi has one: U+4102...)
+        return Node("", children=([Node("\u4102\u4129low", data=b"a stream ahead of the extended signature " * 4)] if low else []) + [
             Node("Table.Big", data=bytes((i * 7 + 3) & 0xFF for i in range(9000)), times=b"\1" * 16),
             Node("Small", data=b"a small stream in the mini stream " * 3, state=5),
             Node("Sub", children=[Node("Inner", data=b"inside a storage " * 20), Node("Empty", data=b"")], clsid=bytes(range(16)), times=b"\2" * 16),
@@ -244,7 +255,7 @@ def package(extended, signed=True, rename=False, tamper=False, ca=None):
 
     root = tree()
     if signed:
-        d, pre = digest(root, extended)
+        d, pre = digest(root, extended, ex_first)
         root.children.append(Node(SIG, data=pkcs7(d, ca, subject="/CN=Titania Test Signer/O=Titania")))
         if extended:
             root.children.append(Node(SIGEX, data=pre))
@@ -321,6 +332,7 @@ def main():
             ("pkg_signed.msi", package(True)), ("pkg_plain.msi", package(False)), ("pkg_tampered.msi", package(True, tamper=True)),
             ("pkg_renamed.msi", package(True, rename=True)), ("pkg_renamed_plain.msi", package(False, rename=True)),
             ("pkg_unsigned.msi", package(False, signed=False)),
+            ("pkg_low.msi", package(True, low=True)), ("pkg_low_exfirst.msi", package(True, low=True, ex_first=True)),
             ("pkg_signed.cab", cabinet(True)), ("pkg_tampered.cab", cabinet(True, tamper=True)), ("pkg_unsigned.cab", cabinet(False))):
         open(os.path.join(out, name), "wb").write(data)
     open(os.path.join(out, "pkg_dag.msi"), "wb").write(dag_package())

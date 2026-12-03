@@ -114,7 +114,7 @@ aligned-offset and uncompressed blocks, E8 translation; the cabinets of older Mi
 
 WinVerifyTrust (`src/crypt_msg.cpp`) checks the Authenticode signature of PE images, of installer
 packages (the PKCS#7 in the `\5DigitalSignature` stream over all streams and storage CLSIDs in name
-order, with the metadata hash of `\5MsiDigitalSignatureEx` first when present) and of cabinets (the
+order, `\5MsiDigitalSignatureEx` included at its place: it must hold the metadata hash) and of cabinets (the
 20 reserved header bytes point at the appended PKCS#7): bootstrappers verify their payloads before
 they run them. The Root store holds Microsoft's root certificates (1997, 2001, 2010, 2011;
 `src/ms_roots.h`) next to the host's CA bundle, as every Windows does, so those chains are complete.
