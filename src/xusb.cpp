@@ -18,7 +18,9 @@
  *   GET_LED_STATE        0x8000E008  in 3; out 3 {WORD version, BYTE LED pattern (6 + user index: "on, n")}
  *   GET_STATE            0x8000E00C  in 1 {BYTE index} (1.0) or 3; out 20 (1.0) or 29 (1.1 and later)
  *   SET_STATE            0x8000A010  in 5 {BYTE index, LED, low-frequency motor, high-frequency motor,
- *                                    flags: 1 LED, 2 motors} (GameInput: 9, trigger motors appended)
+ *                                    flags: 1 LED, 2 motors} (OpenXinput's InSetState_t, XInput 1.4's request); longer
+ *                                    requests (GameInput: 9) are read as those 5 bytes, the rest is ignored (unverified:
+ *                                    no GameInput probe has sent one yet)
  *   WAIT_GUIDE_BUTTON    0x8000A014  in 3; out 29 (the state); pends until the guide button is down
  *   GET_BATTERY_INFO     0x8000E018  in 4 {WORD version, BYTE index, BYTE device type}; out 4 {WORD version,
  *                                    BYTE battery type, BYTE level}
@@ -26,16 +28,24 @@
  *   WAIT_FOR_INPUT       0x8000E3AC  in 4 {WORD version, BYTE index, BYTE 0}; out 29; pends until the state
  *                                    differs from the last one this handle returned
  *   0x8000E388           in 4 {WORD 0x103, BYTE index, ...}, out 24: GameInput's wait for a system-button
- *                                    event (layout not public): pends until cancelled or unplugged
+ *                                    event (layout not public): pends until cancelled or unplugged, never
+ *                                    succeeds (so nothing is written to its out buffer)
  * Every device is one pad (index 0). Errors: ERROR_INVALID_PARAMETER (buffer sizes, versions),
  * ERROR_DEVICE_NOT_CONNECTED (index not 0, unplugged), ERROR_ACCESS_DENIED (the code's access bits against the
- * handle's), ERROR_INVALID_FUNCTION (other codes). A wait on a handle without FILE_FLAG_OVERLAPPED blocks until
- * its condition holds or the pad goes (it cannot be cancelled).
+ * handle's), ERROR_INVALID_FUNCTION (other codes).
+ * Waits, as for any driver's I/O on Windows: on a handle without FILE_FLAG_OVERLAPPED the call blocks until its
+ * condition holds or the pad goes; CancelSynchronousIo (the thread) and CancelIoEx(handle, NULL) end it with
+ * ERROR_OPERATION_ABORTED. Closing the handle does not (Windows' CloseHandle waits for a synchronous handle's I/O).
+ * On an overlapped handle the wait pends, also through NtDeviceIoControlFile (STATUS_PENDING; the IO_STATUS_BLOCK,
+ * event, APC or completion port get the result); CancelIo/CancelIoEx, the last CloseHandle and the exit of the
+ * issuing thread (unless the handle is bound to a completion port) cancel it.
  */
 #include "hid.h"
 #include "joystick.h"
 #include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <vector>
 
 #define GENERIC_READ  0x80000000u
@@ -56,13 +66,19 @@ enum Wait { W_NONE, W_INPUT, W_GUIDE, W_EVENT };
 typedef struct { ULONG_PTR Internal, InternalHigh; DWORD Offset, OffsetHigh; HANDLE hEvent; } OVL;
 }
 
+/* an NtDeviceIoControlFile request on an overlapped handle: where its result goes */
+struct xusb_nt { void *io; tt_object *ev; void (WINAPI *apc)(void *, void *, ULONG); void *apc_ctx; };
 struct tt_xusbh {
     uint32_t joy;
     tt_object *obj;                  /* not owned: the handle owns us */
     bool rd, wr;
     bool have_last; uint32_t last;   /* the packet number this handle last returned (WAIT_FOR_INPUT) */
-    struct pend { void *ov; uint8_t *out; DWORD out_len; WORD ver; Wait w; uint64_t issuer; };
+    /* ov: the OVERLAPPED, or the IO_STATUS_BLOCK of an NtDeviceIoControlFile request (nt: its event, APC; references
+     * to the event and, for an APC, the issuing thread's object) */
+    struct pend { void *ov; uint8_t *out; DWORD out_len; WORD ver; Wait w; uint64_t issuer; bool is_nt; xusb_nt nt; tt_object *thread; };
     std::vector<pend> pending;
+    struct sync { uint64_t issuer; bool cancelled; };   /* a synchronous wait (on its caller's stack) */
+    std::vector<sync *> syncs;
 };
 
 namespace {
@@ -76,8 +92,9 @@ struct {
     bool worker;
     pthread_mutex_t wake = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
-    uint64_t gen;                    /* bumped by every input report and hotplug event */
+    uint64_t gen;                    /* bumped by every input report and hotplug event (and cancellations) */
     bool listening;
+    int open;                        /* handles (atomic): thread exits skip the lock while there are none */
 } xs;
 
 void listener(void *, uint32_t, int type, int code, int)
@@ -93,6 +110,32 @@ void listen_once() { static pthread_once_t o = PTHREAD_ONCE_INIT; pthread_once(&
 
 inline void put16(uint8_t *p, WORD v) { memcpy(p, &v, 2); }
 inline void put32(uint8_t *p, DWORD v) { memcpy(p, &v, 4); }
+
+struct nt_apc { void (WINAPI *fn)(void *, void *, ULONG); void *ctx, *io; };
+WINAPI void nt_apc_tramp(ULONG_PTR a) { nt_apc *p = (nt_apc *)a; p->fn(p->ctx, p->io, 0); free(p); }
+/* a pending request ends (any thread, no TEB access); sync_success: it succeeded at once (no packet for a handle with
+ * FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) */
+void complete(tt_object *o, const tt_xusbh::pend &p, DWORD status, ULONG_PTR n, bool sync_success = false)
+{
+    if (!p.is_nt) { tt_overlapped_complete(o, p.ov, status, n, sync_success); return; }
+    ULONG_PTR *io = (ULONG_PTR *)p.ov;   /* IO_STATUS_BLOCK { Status (pointer-sized), Information } */
+    /* the port before the status says done, as tt_overlapped_complete: then io is the program's again (it may be an
+     * OVERLAPPED whose next request binds the handle to a port) */
+    tt_object *port = !(p.nt.apc && p.thread) && p.nt.apc_ctx && !(sync_success && (o->port_flags & 1)) ? o->port : nullptr;
+    ULONG_PTR key = port ? o->port_key : 0;
+    io[1] = n;
+    __atomic_store_n(&io[0], (ULONG_PTR)status, __ATOMIC_RELEASE);
+    /* GetOverlappedResult(TRUE) on io as an OVERLAPPED (kernel32's DeviceIoControl on Windows) sleeps on it (bug: no
+     * wake, it hung until a signal came) */
+    tt_futex_wake((uint32_t *)&io[0], 0x7FFFFFFF);
+    if (p.nt.ev) { tt_event_set(p.nt.ev); tt_object_release(p.nt.ev); }
+    if (p.nt.apc && p.thread) {
+        nt_apc *a = (nt_apc *)malloc(sizeof *a);
+        if (a) { *a = { p.nt.apc, p.nt.apc_ctx, p.ov }; tt_queue_apc(p.thread->u.thread.t, nt_apc_tramp, (ULONG_PTR)a); }
+    } else if (port) tt_iocp_post(port, key, p.nt.apc_ctx, status, n);
+    if (p.thread) tt_object_release(p.thread);
+}
+void wake_all() { pthread_mutex_lock(&xs.wake); xs.gen++; pthread_cond_broadcast(&xs.cond); pthread_mutex_unlock(&xs.wake); }
 
 /* the 1.1 state record (29 bytes) or 1.0 (20 bytes) */
 DWORD fill_state(uint8_t *o, WORD ver, const tt_joy_pad &s)
@@ -146,12 +189,13 @@ void *worker(void *)
             const tt_joy_pad &s = st[k].second;
             for (size_t i = 0; i < h->pending.size(); ) {
                 tt_xusbh::pend p = h->pending[i];
-                if (!wait_done(h, p.w, ok, s)) { i++; continue; }
+                /* (a system-event wait never succeeds: no 29-byte state into its 24-byte buffer, whatever wait_done says) */
+                if (!wait_done(h, p.w, ok, s) || (ok && p.w == W_EVENT)) { i++; continue; }
                 h->pending.erase(h->pending.begin() + (long)i);
-                if (!ok) { tt_overlapped_complete(h->obj, p.ov, ST_NOT_CONNECTED, 0, false); continue; }
+                if (!ok) { complete(h->obj, p, ST_NOT_CONNECTED, 0); continue; }
                 DWORD n = fill_state(p.out, p.ver, s);
                 if (p.w == W_INPUT) { h->have_last = true; h->last = s.packet; }
-                tt_overlapped_complete(h->obj, p.ov, 0, n, false);
+                complete(h->obj, p, 0, n);
             }
         }
         pthread_mutex_unlock(&xs.lock);
@@ -160,10 +204,18 @@ void *worker(void *)
 }
 
 BOOL fail(DWORD e) { tt_set_last_error(e); return FALSE; }
+bool test_hooks() { static const bool on = [] { const char *e = getenv("TITANIA_TEST_HOOKS"); return e && *e == '1'; }(); return on; }
 
-/* a synchronous wait (a handle without FILE_FLAG_OVERLAPPED): blocks until the condition holds */
-BOOL wait_sync(tt_xusbh *h, Wait w, WORD ver, uint8_t *out, DWORD *ret)
+/* a synchronous wait (a handle without FILE_FLAG_OVERLAPPED): blocks until the condition holds or it is cancelled
+ * (CancelSynchronousIo, CancelIoEx; bug: nothing could end it but input or an unplug) */
+void unlist_sync(tt_xusbh *h, tt_xusbh::sync *me)
 {
+    for (size_t i = 0; i < h->syncs.size(); i++) if (h->syncs[i] == me) { h->syncs.erase(h->syncs.begin() + (long)i); break; }
+}
+BOOL wait_sync(tt_xusbh *h, Wait w, WORD ver, uint8_t *out, DWORD out_len, DWORD *ret)
+{
+    tt_xusbh::sync me = { tt_issuer(), false };
+    { tt::ScopedLock l(xs.lock); h->syncs.push_back(&me); }
     for (;;) {
         pthread_mutex_lock(&xs.wake);
         uint64_t g = xs.gen;
@@ -171,11 +223,14 @@ BOOL wait_sync(tt_xusbh *h, Wait w, WORD ver, uint8_t *out, DWORD *ret)
         tt_joy_pad s;
         bool ok = tt_joy_gamepad(h->joy, &s);
         pthread_mutex_lock(&xs.lock);
-        bool done = wait_done(h, w, ok, s);
-        if (done && ok && w == W_INPUT) { h->have_last = true; h->last = s.packet; }
+        bool cancelled = me.cancelled, done = cancelled || wait_done(h, w, ok, s);
+        if (done && !cancelled && ok && w == W_INPUT) { h->have_last = true; h->last = s.packet; }
+        if (done) unlist_sync(h, &me);
         pthread_mutex_unlock(&xs.lock);
         if (done) {
+            if (cancelled) return fail(995 /* ERROR_OPERATION_ABORTED */);
             if (!ok) return fail(ERROR_DEVICE_NOT_CONNECTED_);
+            if (w == W_EVENT || out_len < state_size(ver)) return fail(ERROR_DEVICE_NOT_CONNECTED_);   /* (not reached: see wait_done) */
             *ret = fill_state(out, ver, s);
             return TRUE;
         }
@@ -210,7 +265,7 @@ bool request(const void *in, DWORD in_len, DWORD min_len, WORD *ver, BYTE *index
     return *ver >= 0x0101 && *ver <= XUSB_VERSION;
 }
 
-BOOL xusb_ioctl(tt_xusbh *h, DWORD code, void *in, DWORD in_len, void *out_, DWORD out_len, DWORD *ret, void *ov)
+BOOL xusb_ioctl(tt_xusbh *h, DWORD code, void *in, DWORD in_len, void *out_, DWORD out_len, DWORD *ret, void *ov, const xusb_nt *nt)
 {
     uint8_t *out = (uint8_t *)out_;
     *ret = 0;
@@ -275,7 +330,7 @@ BOOL xusb_ioctl(tt_xusbh *h, DWORD code, void *in, DWORD in_len, void *out_, DWO
             return TRUE;
         }
         listen_once();
-        if (!ov || !h->obj->u.file.overlapped) return wait_sync(h, w, ver, out, ret);
+        if (!ov || !h->obj->u.file.overlapped) return wait_sync(h, w, ver, out, out_len, ret);
         bool ok = tt_joy_gamepad(h->joy, &s);
         pthread_mutex_lock(&xs.lock);
         if (wait_done(h, w, ok, s)) {
@@ -287,11 +342,11 @@ BOOL xusb_ioctl(tt_xusbh *h, DWORD code, void *in, DWORD in_len, void *out_, DWO
         }
         goto pend;
     }
-    case IOCTL_XUSB_WAIT_SYSTEM_EVENT:
-        if (!in || in_len < 3 || !out || out_len < 24) return fail(ERROR_INVALID_PARAMETER);
+    case IOCTL_XUSB_WAIT_SYSTEM_EVENT:   /* in 4, as GameInput sends it (bug: 3 was accepted, the header said 4) */
+        if (!in || in_len < 4 || !out || out_len < 24) return fail(ERROR_INVALID_PARAMETER);
         if (!present || ((const uint8_t *)in)[2]) return fail(ERROR_DEVICE_NOT_CONNECTED_);
         listen_once();
-        if (!ov || !h->obj->u.file.overlapped) return wait_sync(h, W_EVENT, 0x0103, out, ret);
+        if (!ov || !h->obj->u.file.overlapped) return wait_sync(h, W_EVENT, 0x0103, out, out_len, ret);
         pthread_mutex_lock(&xs.lock);
         goto pend;
     case IOCTL_XUSB_SET_STATE: {
@@ -315,6 +370,10 @@ BOOL xusb_ioctl(tt_xusbh *h, DWORD code, void *in, DWORD in_len, void *out_, DWO
     case IOCTL_XUSB_POWER_DOWN:
         if (!request(in, in_len, 3, &ver, &index)) return fail(ERROR_INVALID_PARAMETER);
         if (!present || index) return fail(ERROR_DEVICE_NOT_CONNECTED_);
+        if (in_len >= 4 && test_hooks()) {   /* test hook: holds xs.lock 10 * in[3] ms (a thread stopped or killed in there) */
+            tt::ScopedLock l(xs.lock);
+            usleep(((const uint8_t *)in)[3] * 10000u);
+        }
         return TRUE;   /* evdev cannot turn a pad off; as XInputPowerOffController */
     default:
         return fail(ERROR_INVALID_FUNCTION_);
@@ -323,10 +382,15 @@ pend:   /* xs.lock held */
     {
         OVL *o = (OVL *)ov;
         Wait w = code == IOCTL_XUSB_WAIT_FOR_INPUT ? W_INPUT : code == IOCTL_XUSB_WAIT_GUIDE_BUTTON ? W_GUIDE : W_EVENT;
-        tt_overlapped_start(ov);   /* its event is reset, as for any operation that pends */
+        tt_xusbh::pend p = { ov, out, out_len, w == W_EVENT ? (WORD)0x0103 : ver, w, tt_issuer(), nt != nullptr, {}, nullptr };
+        if (nt) {   /* its event is reset as the request pends; it keeps references to the event and the APC's thread */
+            p.nt = *nt;
+            if (p.nt.ev) { tt_event_reset(p.nt.ev); __atomic_add_fetch(&p.nt.ev->refs, 1, __ATOMIC_ACQ_REL); }
+            if (p.nt.apc && tt_thread_has_teb() && (p.thread = tt_current()->handle_obj)) __atomic_add_fetch(&p.thread->refs, 1, __ATOMIC_ACQ_REL);
+        } else tt_overlapped_start(ov);   /* its event is reset, as for any operation that pends */
         o->InternalHigh = 0;
         __atomic_store_n(&o->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
-        h->pending.push_back({ ov, out, out_len, w == W_EVENT ? (WORD)0x0103 : ver, w, tt_issuer() });
+        h->pending.push_back(p);
         if (!xs.worker) {
             pthread_t t;
             pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 128 << 10);
@@ -336,7 +400,7 @@ pend:   /* xs.lock held */
         }
         pthread_mutex_unlock(&xs.lock);
         /* a report that came between the check and the queueing: let the worker look again */
-        listener(nullptr, 0, EV_SYN, 0, 0);
+        wake_all();
         return fail(997 /* ERROR_IO_PENDING */);
     }
 }
@@ -363,6 +427,7 @@ HANDLE tt_xusb_open(const char *path, DWORD access, DWORD flags)
     {
         tt::ScopedLock l(xs.lock);
         xs.handles.push_back(h);
+        __atomic_add_fetch(&xs.open, 1, __ATOMIC_RELAXED);
     }
     TT_TRACE("xusb: open %s (pad %u, access %#x, flags %#x)\n", path, joy, (unsigned)access, (unsigned)flags);
     tt_set_last_error(0);
@@ -377,36 +442,104 @@ void tt_xusb_release(tt_object *o)
     {
         tt::ScopedLock l(xs.lock);
         for (size_t i = 0; i < xs.handles.size(); i++) if (xs.handles[i] == h) { xs.handles.erase(xs.handles.begin() + (long)i); break; }
+        __atomic_sub_fetch(&xs.open, 1, __ATOMIC_RELAXED);
         left.swap(h->pending);
     }
-    for (auto &p : left) tt_overlapped_complete(o, p.ov, ST_CANCELLED, 0, false);
+    for (auto &p : left) complete(o, p, ST_CANCELLED, 0);
     delete h;
     o->u.file.xusb = NULL;
 }
 
 int tt_xusb_handle_joy(tt_object *o) { return o && o->type == TT_OBJ_FILE && o->u.file.xusb ? (int)o->u.file.xusb->joy : -1; }
 
-bool tt_xusb_cancel(tt_object *o, void *ov, tt_thread *only)
+/* the pending requests that match (all, the one with ov, or those `only` issued) end with STATUS_CANCELLED; with
+ * syncs also the synchronous waits that match (CancelIoEx(h, NULL), not the last CloseHandle) */
+bool tt_xusb_cancel(tt_object *o, void *ov, tt_thread *only, bool syncs)
 {
     tt_xusbh *h = o->u.file.xusb;
     std::vector<tt_xusbh::pend> hit;
+    bool any = false;
     {
         tt::ScopedLock l(xs.lock);
         for (size_t i = 0; i < h->pending.size(); )
             if ((!ov || h->pending[i].ov == ov) && (!only || h->pending[i].issuer == only->serial)) { hit.push_back(h->pending[i]); h->pending.erase(h->pending.begin() + (long)i); }
             else i++;
+        if (syncs && !ov)
+            for (tt_xusbh::sync *s : h->syncs) if (!s->cancelled && (!only || s->issuer == only->serial)) { s->cancelled = true; any = true; }
     }
-    for (auto &p : hit) tt_overlapped_complete(o, p.ov, ST_CANCELLED, 0, false);
-    return !hit.empty();
+    for (auto &p : hit) complete(o, p, ST_CANCELLED, 0);
+    if (any) wake_all();
+    return any || !hit.empty();
+}
+
+/* CancelSynchronousIo: the synchronous wait the thread (its serial) is in */
+bool tt_xusb_cancel_sync(uint64_t thread)
+{
+    if (!thread || !__atomic_load_n(&xs.open, __ATOMIC_RELAXED)) return false;
+    bool any = false;
+    {
+        tt::ScopedLock l(xs.lock);
+        for (tt_xusbh *h : xs.handles)
+            for (tt_xusbh::sync *s : h->syncs) if (s->issuer == thread && !s->cancelled) { s->cancelled = true; any = true; }
+    }
+    if (any) wake_all();
+    return any;
+}
+
+/* a thread ended (or was terminated): its requests end with STATUS_CANCELLED unless their handle is bound to a
+ * completion port (Windows cancels a thread's I/O when it exits; I/O on a port's handles is not tied to a thread);
+ * a terminated thread's synchronous wait is unlisted (the thread never comes back to it) */
+void tt_xusb_thread_gone(uint64_t thread)
+{
+    if (!thread || !__atomic_load_n(&xs.open, __ATOMIC_RELAXED)) return;
+    /* completed under xs.lock, as the worker does: a handle being released (it takes xs.lock) is not completed after */
+    tt::ScopedLock l(xs.lock);
+    for (tt_xusbh *h : xs.handles) {
+        for (size_t i = 0; i < h->syncs.size(); )
+            if (h->syncs[i]->issuer == thread) h->syncs.erase(h->syncs.begin() + (long)i); else i++;
+        if (h->obj->port) continue;
+        for (size_t i = 0; i < h->pending.size(); )
+            if (h->pending[i].issuer == thread) {
+                tt_xusbh::pend p = h->pending[i];
+                h->pending.erase(h->pending.begin() + (long)i);
+                p.nt.apc = nullptr;   /* (the thread never runs it; bug: queued anyway, it and its record leaked. Windows does not deliver it either) */
+                complete(h->obj, p, ST_CANCELLED, 0);
+            }
+            else i++;
+    }
 }
 
 BOOL tt_xusb_ioctl(tt_object *o, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *ret, void *ov)
 {
     DWORD n = 0;
-    BOOL ok = xusb_ioctl(o->u.file.xusb, code, in, in_len, out, out_len, &n, ov);
+    BOOL ok = xusb_ioctl(o->u.file.xusb, code, in, in_len, out, out_len, &n, ov, nullptr);
     TT_TRACE("xusb: ioctl %#x in %u out %u ov %p%s -> %d (%u bytes, error %u)\n", (unsigned)code, (unsigned)in_len, (unsigned)out_len, ov,
              o->u.file.overlapped ? " (overlapped handle)" : "", ok, (unsigned)n, ok ? 0u : (unsigned)tt_get_last_error());
     if (ret) *ret = n;
     if (ok && ov) tt_overlapped_complete(o, ov, 0, n, true);
+    return ok;
+}
+
+/* NtDeviceIoControlFile on an overlapped XUSB handle: a wait pends (STATUS_PENDING) with the IO_STATUS_BLOCK as its
+ * key; the result goes to io, ev, the APC or the handle's completion port (apc_ctx) when it ends. Bug: the call
+ * blocked as on a synchronous handle, and nothing could end it. false: an immediate result (*n, the last error). */
+bool tt_xusb_nt_ioctl(tt_object *o, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len, void *io, tt_object *ev,
+                      void (WINAPI *apc)(void *, void *, ULONG), void *apc_ctx, DWORD *n, bool *pending)
+{
+    xusb_nt nt = { io, ev, apc, apc_ctx };
+    *n = 0;
+    if (ev) tt_event_reset(ev);   /* at the start of every request, as Windows (bug: only when it pended) */
+    BOOL ok = xusb_ioctl(o->u.file.xusb, code, in, in_len, out, out_len, n, io, &nt);
+    *pending = !ok && tt_get_last_error() == 997;
+    if (ok) {
+        /* a success at once ends as a pended one does: io, the event, the APC or the port's packet (unless the handle
+         * has FILE_SKIP_COMPLETION_PORT_ON_SUCCESS). Bug: no APC and no packet, so a threadpool I/O never got its
+         * callback. (An error at once queues nothing.) */
+        tt_xusbh::pend p = { io, (uint8_t *)out, out_len, 0, W_NONE, 0, true, nt, nullptr };
+        if (ev) __atomic_add_fetch(&ev->refs, 1, __ATOMIC_ACQ_REL);
+        if (apc && tt_thread_has_teb() && (p.thread = tt_current()->handle_obj)) __atomic_add_fetch(&p.thread->refs, 1, __ATOMIC_ACQ_REL);
+        complete(o, p, 0, *n, true);
+    }
+    TT_TRACE("xusb: NtDeviceIoControlFile %#x in %u out %u -> %d%s\n", (unsigned)code, (unsigned)in_len, (unsigned)out_len, ok, *pending ? " (pending)" : "");
     return ok;
 }

@@ -15,7 +15,9 @@ pads, xpad, xone/xpadneo, hid-playstation and hid-nintendo all appear the same w
   d-pad comes from `HAT0` or `BTN_DPAD_*`. `SYN_DROPPED` triggers a resync with
   `EVIOCGKEY`/`EVIOCGABS`.
 - **Rumble** uses `FF_RUMBLE` (left motor = strong). It is re-armed while active, because
-  XInput vibration lasts until changed.
+  XInput vibration lasts until changed. Writes are coalesced per pad (XInput, XUSB, WGI): a value the motors have is
+  not sent again, and within 8 ms of the last write only the latest value goes out, from the input thread; a change
+  after a quiet spell is written at once.
 - **User indices** are assigned on connect and kept until that pad disconnects.
 - **API coverage:** `XInputGetKeystroke` events, `XInputEnable`, and the ordinal-only
   `XInputGetStateEx` (#100, includes the Guide button) and `XInputGetCapabilitiesEx`
@@ -24,10 +26,13 @@ pads, xpad, xone/xpadneo, hid-playstation and hid-nintendo all appear the same w
 - Nodes are never grabbed, so Steam and the desktop keep working.
 - **XUSB** (`src/xusb.cpp`, nodes in `src/devenum.cpp`): each pad XInput maps is also a device with the interface
   `GUID_DEVINTERFACE_XUSB` (setup class XnaComposite, service `xusb22`), as XInput 1.4 and GameInput expect: an evdev-only
-  pad is `USB\VID_v&PID_p\6&..` of its own; a pad that is a hidraw device too is `HID\VID_v&PID_p&IG_00\9&..` under
+  pad is `USB\VID_v&PID_p\6&..` of its own; a pad that is a hidraw device too is `<HID prefix>&IG_00\9&..` (Bluetooth:
+  `HID\{00001124-...}_VID&0002v_PID&p&IG_00`) under
   that HID device's node and in its container (xinputhid's layout). Sony and Nintendo pads get none (Windows has no
   XInput driver for them). The handles answer `IOCTL_XUSB_*` from XInput's state: information, capabilities, state
   1.0/1.1, rumble and LED, battery, and pending waits (input, guide button, unplug) completed by the pad's listener.
+  Waits cancel as on Windows: synchronous ones by `CancelSynchronousIo` or `CancelIoEx(h, NULL)`; overlapped ones (also
+  through `NtDeviceIoControlFile`, which pends) by `CancelIo(Ex)`, the last close and the issuing thread's exit.
   Layouts: OpenXinput's reverse-engineered structures and the requests GameInput sends (`tests/xusb.c`).
 - **Windows.Gaming.Input** (`src/wgi.cpp`, activated through `RoGetActivationFactory` from
   `src/winrt.cpp`'s runtime class registry): `Gamepad` (the devices XInput maps; readings in WGI

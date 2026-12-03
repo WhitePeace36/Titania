@@ -616,7 +616,7 @@ PADDIR=$(mktemp -d)
 run "xinput (evdev mapping, hotplug, rumble, two layouts)" "XINPUT OK" sh -c "FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_pad.py $PADDIR & TITANIA_INPUT_DIR=$PADDIR ../titania xinput.exe; wait"
 rm -rf "$PADDIR"
 XUSBDIR=$(mktemp -d)
-run "xusb (XUSB interface of XInput pads: enumeration, containers, IOCTL_XUSB_*, waits, unplug)" "XUSB OK" sh -c ": >../fake-xusb.log; FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_xusb.py $XUSBDIR 60 >../fake-xusb.log 2>&1 & i=0; until grep -q 'FAKE XUSB READY' ../fake-xusb.log || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; TITANIA_STRICT=1 TITANIA_INPUT_DIR=$XUSBDIR/input TITANIA_HID_ROOT=$XUSBDIR/hid ../titania xusb.exe; R=\$?; wait; exit \$R"
+run "xusb (XUSB interface of XInput pads: enumeration, containers, IOCTL_XUSB_*, waits, unplug)" "XUSB OK" sh -c ": >../fake-xusb.log; FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_xusb.py $XUSBDIR 60 >../fake-xusb.log 2>&1 & i=0; until grep -q 'FAKE XUSB READY' ../fake-xusb.log || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_INPUT_DIR=$XUSBDIR/input TITANIA_HID_ROOT=$XUSBDIR/hid ../titania xusb.exe; R=\$?; wait; exit \$R"
 rm -rf "$XUSBDIR"
 JOYDIR=$(mktemp -d)
 run "dinput (DirectInput 8/7: keyboard and mouse via SendInput, a synthetic flight stick, force feedback)" "DINPUT OK" sh -c "FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_joy.py $JOYDIR & TITANIA_STRICT=1 TITANIA_INPUT_DIR=$JOYDIR ../titania dinput.exe; wait"

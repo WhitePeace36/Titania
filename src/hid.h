@@ -55,6 +55,10 @@ int tt_hid_handle_dev(tt_object *o);                                       /* de
 bool tt_xusb_path_lookup(const char *path, uint32_t *joy);                 /* devenum.cpp: a present XUSB interface */
 HANDLE tt_xusb_open(const char *path, DWORD access, DWORD flags);          /* NULL: not an XUSB path */
 BOOL tt_xusb_ioctl(tt_object *o, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *ret, void *ov);
-bool tt_xusb_cancel(tt_object *o, void *ov, tt_thread *only = nullptr);
+bool tt_xusb_cancel(tt_object *o, void *ov, tt_thread *only = nullptr, bool syncs = false);   /* syncs: synchronous waits too */
+bool tt_xusb_cancel_sync(uint64_t thread);                                 /* CancelSynchronousIo (a thread's serial) */
+void tt_xusb_thread_gone(uint64_t thread);                                 /* the thread ended: its requests are cancelled */
+bool tt_xusb_nt_ioctl(tt_object *o, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len, void *io, tt_object *ev,
+                      void (WINAPI *apc)(void *, void *, ULONG), void *apc_ctx, DWORD *n, bool *pending);   /* overlapped handles */
 void tt_xusb_release(tt_object *o);
 int tt_xusb_handle_joy(tt_object *o);                                      /* joystick id of an XUSB handle, -1 */

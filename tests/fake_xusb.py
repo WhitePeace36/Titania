@@ -5,7 +5,9 @@ capability header and then every event (so several processes can read a pad):
   event7  Xbox 360 pad (045e:028e, rumble), no hidraw node: its own XUSB device
   event8  generic USB gamepad (0079:0006, DragonRise) whose input device sits below the hidraw device hidraw0 of
           <dir>/hid (TITANIA_HID_ROOT), so its XUSB device shares that HID device's container
-<dir>/hid: the hidraw device (sysfs + a SOCK_SEQPACKET node, as tests/fake_hid.py).
+  event9  Xbox Wireless Controller over Bluetooth (045e:02e0), below the Bluetooth HID device hidraw1: its XUSB
+          node is named after the Bluetooth HID prefix (HID\{00001124-...}_VID&0002045E_PID&02E0&IG_00)
+<dir>/hid: the hidraw devices (sysfs + SOCK_SEQPACKET nodes, as tests/fake_hid.py).
 
 Steps, each after xusb.exe creates the file <dir>/<name>:
   ready  plug both pads
@@ -49,6 +51,15 @@ os.makedirs(f"{root}/sys/class/hidraw/hidraw0", exist_ok=True)
 os.makedirs(f"{root}/dev", exist_ok=True)
 if not os.path.islink(f"{root}/sys/class/hidraw/hidraw0/device"): os.symlink(hiddev, f"{root}/sys/class/hidraw/hidraw0/device")
 hidraw = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET); hidraw.bind(f"{root}/dev/hidraw0"); hidraw.listen(8); hidraw.setblocking(False)
+# the Bluetooth pad's HID device (bus 0005), no USB device above it
+bthid = f"{root}/sys/devices/virtual/bluetooth/hci0/hci0:256/0005:045E:02E0.0002"
+write(f"{bthid}/uevent", "DRIVER=microsoft\nHID_ID=0005:0000045E:000002E0\nHID_NAME=Xbox Wireless Controller\n"
+                         "HID_PHYS=00:1a:7d:da:71:10\nHID_UNIQ=c8:3f:26:01:02:03\nMODALIAS=hid:b0005g0001v0000045Ep000002E0\n")
+write(f"{bthid}/report_descriptor", PAD)
+os.makedirs(f"{bthid}/input/input9", exist_ok=True)
+os.makedirs(f"{root}/sys/class/hidraw/hidraw1", exist_ok=True)
+if not os.path.islink(f"{root}/sys/class/hidraw/hidraw1/device"): os.symlink(bthid, f"{root}/sys/class/hidraw/hidraw1/device")
+hidraw1 = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET); hidraw1.bind(f"{root}/dev/hidraw1"); hidraw1.listen(8); hidraw1.setblocking(False)
 hid_conns = []
 os.makedirs(f"{d}/input", exist_ok=True)
 print("FAKE XUSB READY", flush=True)
@@ -87,9 +98,9 @@ def serve(seconds, pads):
     end = time.time() + seconds
     while True:
         for p in pads: p.poll()
-        r, _, _ = select.select([hidraw] + hid_conns, [], [], 0.02)
+        r, _, _ = select.select([hidraw, hidraw1] + hid_conns, [], [], 0.02)
         for c in r:
-            if c is hidraw: hid_conns.append(hidraw.accept()[0]); continue
+            if c is hidraw or c is hidraw1: hid_conns.append(c.accept()[0]); continue
             try: data = c.recv(4096)
             except OSError: data = b""
             if not data: hid_conns.remove(c); c.close()
@@ -118,11 +129,12 @@ if loop:
 wait_file("ready", [])
 xbox = Pad("event7", header("Microsoft X-Box 360 pad", 0x045E, 0x028E, True))
 gen = Pad("event8", header("DragonRise Inc. Generic USB Joystick", 0x0079, 0x0006, False, f"{hiddev}/input/input8"))
-pads = [xbox, gen]
+bt = Pad("event9", header("Xbox Wireless Controller", 0x045E, 0x02E0, False, f"{bthid}/input/input9"))
+pads = [xbox, gen, bt]
 wait_file("go1", pads)
 xbox.send((EV_KEY, BTN_SOUTH, 1), (EV_ABS, ABS_X, 32767))
 wait_file("go2", pads)
 xbox.send((EV_KEY, BTN_MODE, 1))
 wait_file("go3", pads)
-xbox.unplug(); pads = [gen]
+xbox.unplug(); pads = [gen, bt]
 wait_file("done", pads)

@@ -596,7 +596,7 @@ static bool cancel_all_kinds(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
     if (o->u.file.sock && tt_sock_cancel(o, ov, only)) any = true;
     if (o->u.file.watch && tt_dirwatch_cancel(o, ov, only)) any = true;
     if (o->u.file.hid && tt_hid_cancel(o, ov, only)) any = true;
-    if (o->u.file.xusb && tt_xusb_cancel(o, ov, only)) any = true;
+    if (o->u.file.xusb && tt_xusb_cancel(o, ov, only, true)) any = true;   /* CancelIoEx(h, NULL) ends synchronous waits too */
     if (o->u.file.comm && tt_comm_cancel(o, ov, only)) any = true;
     if (tt_flocks_cancel(o, ov, only)) any = true;
     return any;
@@ -638,7 +638,24 @@ static WINAPI BOOL tt_CancelIo(HANDLE h)
     cancel_all_kinds(o.get(), NULL, tt_current());
     return TRUE;
 }
-static WINAPI BOOL tt_CancelSynchronousIo(HANDLE t) { (void)t; tt_set_last_error(1168); return FALSE; }
+/* CancelSynchronousIo: the synchronous I/O the thread waits in ends with ERROR_OPERATION_ABORTED. Needs THREAD_TERMINATE.
+ * Only XUSB device waits are cancellable so far. Gap: other synchronous I/O that blocks (pipe ReadFile and
+ * ConnectNamedPipe, socket recv and accept, console reads), cancellable on Windows, answers ERROR_NOT_FOUND here and
+ * its wait goes on. */
+static WINAPI BOOL tt_CancelSynchronousIo(HANDLE th)
+{
+    uint64_t serial = 0;
+    if (th == (HANDLE)(LONG_PTR)-2) serial = tt_issuer();   /* the calling thread: never in a synchronous wait */
+    else {
+        tt::Ref r = tt::handle(th, TT_OBJ_THREAD);
+        if (!r) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (!tt_process_access_ok(th, 0x1 /* THREAD_TERMINATE */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        tt_thread *t = r->u.thread.t;   /* (NULL: another process's thread) */
+        serial = t && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) ? t->serial : 0;
+    }
+    if (!tt_xusb_cancel_sync(serial)) { tt_set_last_error(1168 /* ERROR_NOT_FOUND */); return FALSE; }
+    return TRUE;
+}
 
 static WINAPI BOOL tt_GetOverlappedResultEx(HANDLE h, OVERLAPPED_ *ov, DWORD *n, DWORD ms, BOOL alertable)
 {

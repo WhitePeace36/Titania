@@ -622,16 +622,27 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
     io->Information = used;
     return io->Status = ST_SUCCESS;
 }
-/* HID device handles (src/hid.cpp) take IOCTL_HID_*; they complete synchronously */
+/* HID device handles (src/hid.cpp) take IOCTL_HID_*; they complete synchronously. XUSB handles (xusb.cpp) too, but a
+ * wait on an overlapped one pends: STATUS_PENDING, and io, ev, the APC or the completion port get the result */
 static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc, void *ctx, IOSB *io, ULONG code, void *in, ULONG inl, void *out, ULONG outl)
 {
-    (void)apc; (void)ctx;
     tt::Ref o = tt::handle(h, 0);
     if (!o) return (NTSTATUS_)0xC0000008;   /* STATUS_INVALID_HANDLE */
-    if (o->type == TT_OBJ_FILE && (o->u.file.hid || o->u.file.xusb)) {   /* XUSB (xusb.cpp): synchronous too, a wait blocks */
+    if (o->type == TT_OBJ_FILE && (o->u.file.hid || o->u.file.xusb)) {
         DWORD n = 0, saved = tt_get_last_error();
         NTSTATUS_ st = 0;
-        if (!(o->u.file.hid ? tt_hid_ioctl(o.get(), code, in, inl, out, outl, &n, NULL) : tt_xusb_ioctl(o.get(), code, in, inl, out, outl, &n, NULL))) {
+        bool ok;
+        if (o->u.file.xusb && o->u.file.overlapped) {
+            if (!io) return (NTSTATUS_)0xC0000005;   /* STATUS_ACCESS_VIOLATION: an asynchronous request needs its IO_STATUS_BLOCK */
+            if (apc && o->port) return (NTSTATUS_)0xC000000D;   /* STATUS_INVALID_PARAMETER: an APC on a port's handle, as Windows */
+            tt::Ref e;
+            if (ev && !(e = tt::handle(ev, TT_OBJ_EVENT))) return (NTSTATUS_)0xC0000008;
+            bool pending;
+            ok = tt_xusb_nt_ioctl(o.get(), code, in, inl, out, outl, io, e.get(), (void (WINAPI *)(void *, void *, ULONG))apc, ctx, &n, &pending);
+            if (pending) { tt_set_last_error(saved); return (NTSTATUS_)0x103; }   /* STATUS_PENDING */
+            if (ok) { tt_set_last_error(saved); return 0; }   /* io, the event, the APC or the port: done there */
+        } else ok = o->u.file.hid ? tt_hid_ioctl(o.get(), code, in, inl, out, outl, &n, NULL) : tt_xusb_ioctl(o.get(), code, in, inl, out, outl, &n, NULL);
+        if (!ok) {
             switch (tt_get_last_error()) {
             case 1784: st = (NTSTATUS_)0xC0000206; break;   /* STATUS_INVALID_BUFFER_SIZE */
             case ERROR_INVALID_PARAMETER: st = (NTSTATUS_)0xC000000D; break;
@@ -640,6 +651,7 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
             case ERROR_INSUFFICIENT_BUFFER: st = (NTSTATUS_)0xC0000023; break;
             case 1167: st = (NTSTATUS_)0xC000009D; break;   /* STATUS_DEVICE_NOT_CONNECTED */
             case 1: st = ST_INVALID_DEVICE_REQUEST; break;
+            case 995: st = (NTSTATUS_)0xC0000120; break;    /* STATUS_CANCELLED (CancelSynchronousIo, CancelIoEx) */
             case ERROR_NOT_SUPPORTED: st = (NTSTATUS_)0xC00000BB; break;
             default: st = (NTSTATUS_)0xC0000001; break;
             }
