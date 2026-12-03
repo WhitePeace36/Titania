@@ -32,6 +32,7 @@
 #include <sys/file.h>
 #include <sys/random.h>
 #include <sys/stat.h>
+#include <limits.h>
 #include <time.h>
 #include <unistd.h>
 #include <wctype.h>
@@ -282,9 +283,11 @@ std::string persistent_file() { return std::string(tt_prefix) + "/credentials.da
 std::string session_file()
 {
     const char *rt = getenv("XDG_RUNTIME_DIR");
-    std::string dir = rt && *rt ? rt : "/tmp";
-    if (!rt || !*rt) dir += "/titania-" + std::to_string(getuid());
-    mkdir(dir.c_str(), 0700);
+    std::string dir = rt && *rt ? rt : "";
+    if (dir.empty()) {
+        char t[PATH_MAX];
+        dir = tt_tmp_private_dir("titania", t, sizeof t) ? t : "/nonexistent/titania";
+    }
     /* FNV-1a of the prefix root and its key: a prefix recreated at the same path gets a new file */
     uint64_t h = 1469598103934665603ull;
     for (unsigned char ch : prefix_root()) { h ^= ch; h *= 1099511628211ull; }

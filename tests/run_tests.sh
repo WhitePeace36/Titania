@@ -431,6 +431,11 @@ else skip "process: VirtualAllocEx & co. between the 32- and the 64-bit runtime"
 run "iocp (completion ports, overlapped file I/O, notification modes, job messages)" "IOCP OK" env TITANIA_STRICT=1 ../titania iocp.exe
 run "pipe (named pipes: overlapped server, IOCP, messages, cancel, broken pipe, cross-process client)" "PIPE OK" env TITANIA_STRICT=1 ../titania pipe.exe
 run "pipe without io_uring (TITANIA_IO_URING=0: the poll path, POLLERR of a peer gone with unread data)" "PIPE OK" env TITANIA_STRICT=1 TITANIA_IO_URING=0 ../titania pipe.exe
+# without XDG_RUNTIME_DIR the pipe and share-lock directories are made in /tmp, whatever TMPDIR says (processes with
+# different TMPDIR must meet): one someone else put there first (a symlink, a directory open to others) is not used, a
+# private <name>-<uid>.1 is, by every process (bug: a plain mkdir used it). TITANIA_TEST_TMP (test hooks) stands for /tmp.
+# (A fresh mktemp directory in /tmp: socket paths must fit sun_path.)
+run "pipe without XDG_RUNTIME_DIR: planted /tmp/titania-pipes-<uid> (symlink) and titania-share-<uid> (0777) are not used; TMPDIR is not followed (TITANIA_TEST_TMP stands for /tmp)" "TMPFB OK" sh -c 'T=$(mktemp -d /tmp/ttfb.XXXXXX) || exit 1; U=$(id -u); mkdir -p "$T/elsewhere" "$T/other" && ln -s "$T/elsewhere" "$T/titania-pipes-$U" && mkdir -m 777 "$T/titania-share-$U" && env -u XDG_RUNTIME_DIR TMPDIR="$T/other" TITANIA_TEST_HOOKS=1 TITANIA_TEST_TMP="$T" TITANIA_STRICT=1 ../titania pipe.exe | grep -q "PIPE OK" && [ -z "$(find "$T/elsewhere" "$T/titania-share-$U" -mindepth 1)" ] && [ -z "$(find "$T/other" -name "titania-pipes*" -o -name "titania-share*")" ] && [ -d "$T/titania-pipes-$U.1" ] && rm -rf "$T" && echo TMPFB OK'
 run "shared (inherited handles, handle lists, named mutexes/sections across processes, abandoned mutexes, 500 and 10000 shared events: wake latency, relay CPU and threads, create/delete churn)" "SHARED OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania shared.exe
 if [ -e "$_other/tests/shared.exe" ]; then
     run "shared across architectures (named events/mutexes/semaphores/sections plain, Global\\ and Local\\ both ways, inherited, duplicated, abandoned, a page lock of a dead process)" "SHARED XARCH OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania shared.exe xarch

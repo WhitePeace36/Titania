@@ -78,6 +78,28 @@ bool tt_safe_parent_dir(const char *d)
     return !stat(d, &st) && S_ISDIR(st.st_mode) && (st.st_uid == getuid() || st.st_uid == 0) &&
            (!(st.st_mode & 022) || (st.st_mode & S_ISVTX));
 }
+/* The fallback without XDG_RUNTIME_DIR: /tmp/<name>-<uid>, when it is a private directory of ours. Always /tmp, as the
+ * handle broker's: these are rendezvous points, processes with a different TMPDIR must still meet there (bug: TMPDIR
+ * was followed, they missed each other's pipes, share-mode locks and named objects). TITANIA_TEST_TMP replaces /tmp
+ * with the test hooks on (TITANIA_TEST_HOOKS=1). In a
+ * shared /tmp another user may have made that name first, as a symlink or a directory open to others: then the first
+ * private one of <name>-<uid>.1 ... .15, the same for every process of the user, so names still work across
+ * processes (bug: a plain mkdir used whatever was there; another user read and replaced our sockets and files). */
+bool tt_tmp_private_dir(const char *name, char *out, size_t n)
+{
+    const char *tmp = "/tmp", *h = getenv("TITANIA_TEST_HOOKS"), *tt = getenv("TITANIA_TEST_TMP");
+    if (h && !strcmp(h, "1") && tt && *tt == '/') tmp = tt;
+    if (n && out) out[0] = 0;
+    if (!tt_safe_parent_dir(tmp)) { tt_log("titania: %s is writable by others without the sticky bit: no %s directory\n", tmp, name); return false; }
+    for (int i = 0; i < 16; i++) {
+        int k = i ? snprintf(out, n, "%s/%s-%u.%d", tmp, name, (unsigned)getuid(), i) : snprintf(out, n, "%s/%s-%u", tmp, name, (unsigned)getuid());
+        if (k < 0 || (size_t)k >= n) break;
+        if (tt_private_dir(out)) return true;
+    }
+    tt_log("titania: no private %s directory in %s\n", name, tmp);
+    if (n) out[0] = 0;
+    return false;
+}
 static char run_buf[400];
 static int run_state;   /* 0 not looked at, 1 usable, 2 refused */
 static pthread_mutex_t run_lock = PTHREAD_MUTEX_INITIALIZER;

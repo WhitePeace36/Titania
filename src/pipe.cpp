@@ -37,6 +37,7 @@
 #include <sys/un.h>
 #include <linux/futex.h>
 #include <time.h>
+#include <limits.h>
 #include <unistd.h>
 #include <string>
 #include <vector>
@@ -67,9 +68,13 @@ std::vector<ns *> nss;
 std::string pipe_dir(void)
 {
     const char *rt = getenv("XDG_RUNTIME_DIR");
-    std::string d = rt && *rt ? std::string(rt) + "/titania-pipes" : "/tmp/titania-pipes-" + std::to_string(getuid());
-    mkdir(d.c_str(), 0700);
-    return d;
+    if (rt && *rt) {
+        std::string d = std::string(rt) + "/titania-pipes";
+        mkdir(d.c_str(), 0700);
+        return d;
+    }
+    char b[PATH_MAX];
+    return tt_tmp_private_dir("titania-pipes", b, sizeof b) ? b : "/nonexistent/titania-pipes";   /* none: no pipe opens */
 }
 /* <dir>/<hash of the lowercased name>: any name fits sun_path, "a/b" and "a\b" stay apart */
 std::string pipe_base(const char *name)

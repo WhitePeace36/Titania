@@ -57,9 +57,8 @@ const char *dir_path(void)
 {
     if (!lock_dir[0]) {
         const char *rt = getenv("XDG_RUNTIME_DIR");
-        if (rt && *rt) snprintf(lock_dir, sizeof lock_dir, "%s/titania-share", rt);
-        else snprintf(lock_dir, sizeof lock_dir, "/tmp/titania-share-%u", (unsigned)getuid());
-        mkdir(lock_dir, 0700);
+        if (rt && *rt) { snprintf(lock_dir, sizeof lock_dir, "%s/titania-share", rt); mkdir(lock_dir, 0700); }
+        else if (!tt_tmp_private_dir("titania-share", lock_dir, sizeof lock_dir)) snprintf(lock_dir, sizeof lock_dir, "/nonexistent/titania-share");
     }
     return lock_dir;
 }

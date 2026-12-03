@@ -1075,6 +1075,8 @@ extern char *tt_prefix;                           /* unix path of prefix root */
 const char *tt_prefix_run_dir(void);
 bool tt_private_dir(const char *d);       /* made 0700 when missing; ours, 0700, no symlink */
 bool tt_safe_parent_dir(const char *d);   /* ours or root's; sticky when others may write */
+/* without XDG_RUNTIME_DIR: a private /tmp/<name>-<uid>[.N] (the same for all our processes, whatever their TMPDIR); false, "" when none */
+bool tt_tmp_private_dir(const char *name, char *out, size_t n);
 /* the Windows user name (C:\users\<name>, USERNAME, GetUserName): TITANIA_USERNAME when it is a valid
  * name (letters, digits, . _ -, at most 20, not starting or ending with .), else $USER (process.cpp) */
 const char *tt_user_name(void);

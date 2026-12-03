@@ -27,6 +27,7 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <limits.h>
 #include <sys/syscall.h>
 #include <linux/futex.h>
 #include <time.h>
@@ -223,9 +224,13 @@ std::string ns_dir(void)
     uint64_t h = 1469598103934665603ull;
     for (const char *c = tt_prefix ? tt_prefix : ""; *c; c++) { h ^= (unsigned char)*c; h *= 1099511628211ull; }
     char b[64]; snprintf(b, sizeof b, "titania-%08llx-%llx", (unsigned long long)(h & 0xFFFFFFFF), (unsigned long long)tt_pidns_id());
-    std::string d = rt && *rt ? std::string(rt) + "/" + b : "/tmp/" + std::string(b) + "-" + std::to_string(getuid());
-    mkdir(d.c_str(), 0700);
-    return d;
+    if (rt && *rt) {
+        std::string d = std::string(rt) + "/" + b;
+        mkdir(d.c_str(), 0700);
+        return d;
+    }
+    char t[PATH_MAX];
+    return tt_tmp_private_dir(b, t, sizeof t) ? t : "/nonexistent/" + std::string(b);
 }
 /* "Global\x", "Local\x", "Session\1\x" share one namespace here (one session) */
 const char *strip_namespace(const char *n)
