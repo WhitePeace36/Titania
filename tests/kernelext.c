@@ -2473,6 +2473,56 @@ static void test_tp_private_pools(void)
     CloseThreadpoolWork(w3);
 }
 
+/* ---- a submitted callback always gets a worker (Windows semantics). Bug (review 140): a submit counted on an idle
+ * worker until that worker woke up, so a second submit right after the first saw the same worker idle and started
+ * nobody: the first callback, waiting for the second, deadlocked. Run with TITANIA_TEST_HOOKS=1
+ * TITANIA_TEST_TP_WAKE_MS=200 (a slow wake-up widens the window). And raising a pool's maximum starts workers
+ * for its backlog (bug: nothing until the next submit) ---- */
+static volatile LONG tpw_waited;
+static void CALLBACK tpw_wait_cb(PTP_CALLBACK_INSTANCE i, void *c, PTP_WORK w)
+{
+    (void)i; (void)w;
+    tpw_waited = WaitForSingleObject((HANDLE)c, 3000) == WAIT_OBJECT_0 ? 1 : 2;
+}
+static void CALLBACK tpw_nop_cb(PTP_CALLBACK_INSTANCE i, void *c, PTP_WORK w) { (void)i; (void)c; (void)w; }
+static void test_tp_worker_per_job(void)
+{
+    PTP_POOL p = CreateThreadpool(NULL);
+    CHECK(p != NULL);
+    TP_CALLBACK_ENVIRON e; InitializeThreadpoolEnvironment(&e); SetThreadpoolCallbackPool(&e, p);
+    PTP_WORK wn = CreateThreadpoolWork(tpw_nop_cb, NULL, &e);
+    SubmitThreadpoolWork(wn); WaitForThreadpoolWorkCallbacks(wn, FALSE);
+    Sleep(100);   /* its worker is idle now */
+    HANDLE go = CreateEventW(NULL, TRUE, FALSE, NULL);
+    PTP_WORK wa = CreateThreadpoolWork(tpw_wait_cb, go, &e), wb = CreateThreadpoolWork(tpp_set_cb, go, &e);
+    tpw_waited = 0;
+    SubmitThreadpoolWork(wa);
+    SubmitThreadpoolWork(wb);
+    WaitForThreadpoolWorkCallbacks(wa, FALSE); WaitForThreadpoolWorkCallbacks(wb, FALSE);
+    CHECK(tpw_waited == 1);
+    if (tpw_waited != 1) printf("back-to-back submits: the second callback had no worker\n");
+    CloseThreadpoolWork(wa); CloseThreadpoolWork(wb); CloseThreadpoolWork(wn);
+    CloseThreadpool(p);
+    /* a pool of 1 whose callback waits for the next one: raising the maximum lets the next one run */
+    p = CreateThreadpool(NULL);
+    InitializeThreadpoolEnvironment(&e); SetThreadpoolCallbackPool(&e, p);
+    SetThreadpoolThreadMaximum(p, 1);
+    ResetEvent(go);
+    wa = CreateThreadpoolWork(tpw_wait_cb, go, &e); wb = CreateThreadpoolWork(tpp_set_cb, go, &e);
+    tpw_waited = 0;
+    SubmitThreadpoolWork(wa);
+    SubmitThreadpoolWork(wb);
+    Sleep(100);
+    CHECK(tpw_waited == 0);   /* still waiting: the maximum holds */
+    SetThreadpoolThreadMaximum(p, 2);
+    WaitForThreadpoolWorkCallbacks(wa, FALSE); WaitForThreadpoolWorkCallbacks(wb, FALSE);
+    CHECK(tpw_waited == 1);
+    if (tpw_waited != 1) printf("raised maximum: the backlog got no worker\n");
+    CloseThreadpoolWork(wa); CloseThreadpoolWork(wb);
+    CloseThreadpool(p);
+    CloseHandle(go);
+}
+
 typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } KE_USTR;
 static void tt_init_us(KE_USTR *u, const WCHAR *w) { u->Buffer = (WCHAR *)w; u->Length = (USHORT)(wcslen(w) * 2); u->MaximumLength = u->Length + 2; }
 /* IsApiSetImplemented, QuirkIsEnabled, WerRegister/UnregisterCustomMetadata (unresolved before) */
@@ -3119,6 +3169,7 @@ int main(int argc, char **argv)
     /* tests/run_tests.sh: TITANIA_TICK_START_MS=4294962296 kernelext.exe tick-wrap; first, before 5 s have passed */
     if (argc > 1 && !strcmp(argv[1], "heap")) { test_heap_invalid(); test_private_heaps(); if (!fails) printf("KERNELEXT HEAP OK\n"); return fails; }
     if (argc > 1 && !strcmp(argv[1], "commit")) { test_commit_figures(); if (!fails) printf("KERNELEXT COMMIT OK\n"); return fails; }
+    if (argc > 1 && !strcmp(argv[1], "tp-race")) { test_tp_worker_per_job(); if (!fails) printf("KERNELEXT TP RACE OK\n"); return fails; }
     if (argc > 1 && !strcmp(argv[1], "tick-wrap")) { test_tick_wrap(); if (!fails) printf("KERNELEXT TICK WRAP OK\n"); return fails; }
     if (argc > 3 && !strcmp(argv[1], "tick-child")) return tick_child(argv[2], argv[3]);
     if (argc > 2 && !strcmp(argv[1], "tick-gap")) return tick_gap_child(argv[2]);
@@ -3248,6 +3299,7 @@ int main(int argc, char **argv)
     test_tp_close_from_callback();
     test_tp_close_async();
     test_tp_private_pools();
+    test_tp_worker_per_job();
 
     /* CRT directory enumeration, links */
     CreateDirectoryA("ke_dir", NULL);

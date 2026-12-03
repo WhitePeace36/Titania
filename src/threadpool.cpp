@@ -13,6 +13,7 @@
 #include <sys/sysinfo.h>
 #include <errno.h>
 #include <time.h>
+#include <unistd.h>
 #include <deque>
 #include <vector>
 
@@ -42,7 +43,8 @@ struct job { item_owner *owner; void *arg; int64_t queued_ns; };
 struct tp_pool {
     std::deque<job> jobs;
     pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
-    int workers = 0, idle = 0, refs = 1;
+    int workers = 0, idle = 0, refs = 1;   /* idle: waiting workers no submit has claimed yet */
+    int claimed = 0;            /* idle workers a submit signalled for its job that have not woken yet */
     DWORD max = 512, min = 0;   /* Windows' defaults for a new pool */
     int64_t grown_ns = 0;       /* when the injector last added a worker */
     bool closed = false, is_default = false;
@@ -127,6 +129,15 @@ DWORD burst_cap(const tp_pool *p)
     return n < p->max ? n : p->max;
 }
 
+/* the test hook (TITANIA_TEST_HOOKS=1): TITANIA_TEST_TP_WAKE_MS ms between a worker's wake-up and its count
+ * update, the window of review 140's stale idle count */
+int tp_wake_delay_ms(void)
+{
+    static int ms = [] { const char *h = getenv("TITANIA_TEST_HOOKS"), *v = getenv("TITANIA_TEST_TP_WAKE_MS");
+                         return h && h[0] == '1' && v ? atoi(v) : 0; }();
+    return ms;
+}
+
 void run_instance_actions(instance &in)
 {
     if (in.set_event) { static Handle_fn se = k32<Handle_fn>("SetEvent"); se(in.set_event); }
@@ -149,7 +160,11 @@ DWORD WINAPI worker_main(void *arg)
             p->idle++;
             struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_sec += 30;
             int r = pthread_cond_timedwait(&p->cond, &q_lock, &ts);
-            p->idle--;
+            if (int d = tp_wake_delay_ms()) { pthread_mutex_unlock(&q_lock); usleep(d * 1000); pthread_mutex_lock(&q_lock); }
+            /* a submit that counted on an idle worker took it off `idle` already (bug: `idle` dropped only here, so a
+             * second submit before this wake-up saw the same worker idle, started nobody and its job waited for the
+             * first callback: a deadlock when that callback waited for it) */
+            if (p->claimed) p->claimed--; else p->idle--;
             int keep = p->is_default ? 1 : (int)p->min;
             if (r == ETIMEDOUT && p->jobs.empty() && p->workers > keep) leave = true;
         }
@@ -225,10 +240,9 @@ void submit(item_owner *o, void *arg, tp_pool *pool = nullptr)
     tp_pool *p = pool ? pool : o->pool ? o->pool : default_pool_get();
     p->jobs.push_back({ o, arg, pool_now_ns() });
     int spawn = 0;
-    if (p->idle == 0) {
-        if ((DWORD)p->workers < burst_cap(p)) spawn = reserve_workers_locked(p, 1);
-        else if ((DWORD)p->workers < p->max) injector_kick_locked();
-    }
+    if (p->idle) { p->idle--; p->claimed++; }   /* this job's worker: a later submit does not count on it */
+    else if ((DWORD)p->workers < burst_cap(p)) spawn = reserve_workers_locked(p, 1);
+    else if ((DWORD)p->workers < p->max) injector_kick_locked();
     pthread_mutex_unlock(&q_lock);
     pthread_cond_signal(&p->cond);
     if (spawn) start_workers(p, spawn);
@@ -609,7 +623,17 @@ static WINAPI void tt_SetThreadpoolThreadMaximum(tp_pool *p, DWORD n)
     p->max = n ? n : 1;
     if (p->min > p->max) p->min = p->max;
     pthread_cond_broadcast(&p->cond);
+    /* a backlog that waited for the old maximum gets workers (bug: nothing started until the next submit): up to the
+     * burst cap at once, as submit starts them, the rest through the injector (review 172 L7) */
+    int spawn = 0;
+    if (!p->jobs.empty() && !p->idle) {
+        size_t backlog = p->jobs.size() > (size_t)p->claimed ? p->jobs.size() - (size_t)p->claimed : 0;
+        DWORD cap = burst_cap(p);
+        if (backlog && (DWORD)p->workers < cap) spawn = reserve_workers_locked(p, (int)(backlog < cap - (DWORD)p->workers ? backlog : cap - (DWORD)p->workers));
+        if ((DWORD)p->workers < p->max) injector_kick_locked();
+    }
     pthread_mutex_unlock(&q_lock);
+    if (spawn) start_workers(p, spawn);
 }
 /* starts the minimum at once (a higher minimum raises the maximum); FALSE when a worker cannot start */
 static WINAPI BOOL tt_SetThreadpoolThreadMinimum(tp_pool *p, DWORD n)
