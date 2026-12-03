@@ -75,6 +75,7 @@ bool tt_reg_checks;
 DWORD tt_key_access(const std::vector<std::vector<BYTE>> &chain, const std::vector<char> &dyn, int kind, DWORD desired, DWORD *granted);
 
 namespace {
+#define PRIVATE_KEY u"SECURITY\\Runtime"   /* Titania's own per-prefix data (seed_defaults, tt_reg_private_*) */
 
 u16 lower(const u16 &s)
 {
@@ -1028,7 +1029,7 @@ void seed_volatile(Key *m)
     }();
     /* ~MHz: the clock persisted for this CPU (seed_identity, tt_fp::cpu_mhz), the host's own before the first seeding */
     uint32_t mhz = cv.mhz;
-    if (Key *ck = walk(m, u"Software\\Titania\\Cpu", false)) {
+    if (Key *ck = walk(m, PRIVATE_KEY u"\\Cpu", false)) {
         std::string brand; uint32_t v = 0;
         if (get_sz(ck, u"Brand", &brand) && brand == tt_fp::cpu_brand() && get_dword(ck, u"MHz", &v) && v) mhz = v;
     }
@@ -1076,7 +1077,7 @@ void seed_shared_parents(Key *wow);
  * start with this code; was missing, WMI said 2020-01-01), the computer name from the host name (was
  * "TITANIA" in GetComputerName and the live host name elsewhere). The reported build follows TT_WIN_BUILD /
  * TT_WIN_UBR and the strings next to them: a deliberate bump there updates prefixes that still have the previous
- * values (Software\Titania\ReportedVersion remembers what was seeded); a value the user changed stays. */
+ * values (SECURITY\Runtime\ReportedVersion remembers what was seeded); a value the user changed stays. */
 /* DigitalProductId (Windows' DIGITALPID, 0xA4 bytes) and DigitalProductId4 (DIGITALPID4, 0x4F8 bytes) of the prefix's
  * ProductId: the ProductId at 8 (ASCII) / the extended PID at 8 (UTF-16), and the encoded product key at 0x34 / 0x328,
  * where key readers look. The key is Windows 10 Pro's generic install key (VK7JG-NPHTM-C97JM-9MPGT-3V66T), the
@@ -1195,7 +1196,7 @@ void seed_identity(Key *m, Key *tk)
             set_dword(ck, u"MHz", tt_fp::cpu_mhz_host());
         }
     }
-    /* the reported version: what was seeded is remembered in Software\Titania\ReportedVersion */
+    /* the reported version: what was seeded is remembered in SECURITY\Runtime\ReportedVersion */
     static const struct { const char16_t *name; const char *now; } vers[] = {
         { u"CurrentBuild", TT_WIN_BUILD_STR }, { u"CurrentBuildNumber", TT_WIN_BUILD_STR }, { u"DisplayVersion", TT_WIN_DISPLAY_VERSION },
         { u"ReleaseId", TT_WIN_RELEASE_ID }, { u"BuildLab", TT_WIN_BUILDLAB }, { u"BuildLabEx", TT_WIN_BUILDLABEX },
@@ -1221,12 +1222,24 @@ void seed_identity(Key *m, Key *tk)
     }
     if (!known || ubr != TT_WIN_UBR) set_dword(rv, u"UBR", TT_WIN_UBR);
 }
+void merge_missing(Key *dst, const Key *src);
 /* persistent defaults: only written when missing so users/games can change them */
 void seed_defaults()
 {
     Key *m = &reg.machine;
     /* an existing prefix (seeded before) that has no 32-bit registry view yet: see migrate_wow64 */
-    Key *tk = walk(m, u"Software\\Titania", true);
+    /* Titania's own data: HKLM\SECURITY\Runtime, which programs cannot open (find_key). A prefix from before kept it in
+     * HKLM\Software\Titania, where any program could read it: moved (bug: a program saw a "Titania" key) */
+    Key *tk = walk(m, PRIVATE_KEY, true);
+    walk(m, u"SAM", true);   /* listed under HKLM as on Windows, closed like SECURITY */
+    if (Key *old = walk(m, u"Software\\Titania", false)) {
+        Key *sw = old->parent;
+        merge_missing(tk, old);   /* values already moved win (an older Titania may have made the old key again) */
+        record(OP_DELKEY, old);
+        sw->children.erase(lower(old->name));
+        free_tree(old);
+        touch(sw);
+    }
     bool migrate = !has(tk, u"Wow64Views") && has(walk(m, u"Software\\Microsoft\\Windows NT\\CurrentVersion", true), u"ProductName");
     /* the 32-bit view's root (WOW64 registry views) and its Classes keys, as on Windows */
     seed_shared_parents(walk(m, u"Software\\Wow6432Node", true));
@@ -1237,6 +1250,9 @@ void seed_defaults()
     /* Windows NT\CurrentVersion: the same in both views */
     for (const char16_t *path : { u"Software\\Microsoft\\Windows NT\\CurrentVersion", u"Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion" }) {
         Key *nt = walk(m, path, true);
+        /* the owner Windows setup names: the user (bug: "Titania", also in prefixes seeded before) */
+        std::string owner;
+        if (!has(nt, u"RegisteredOwner") || (get_sz(nt, u"RegisteredOwner", &owner) && owner == "Titania")) set_sz(nt, u"RegisteredOwner", tt_user_name());
         if (has(nt, u"ProductName")) continue;
         set_sz(nt, u"ProductName", "Windows 10 Pro");
         set_sz(nt, u"EditionID", "Professional");
@@ -1250,7 +1266,6 @@ void seed_defaults()
         set_dword(nt, u"CurrentMinorVersionNumber", 0);
         set_dword(nt, u"UBR", TT_WIN_UBR);
         set_sz(nt, u"SystemRoot", "C:\\windows");
-        set_sz(nt, u"RegisteredOwner", "Titania");
         set_sz(nt, u"RegisteredOrganization", "");
     }
     seed_identity(m, tk);
@@ -1365,7 +1380,7 @@ void seed_defaults()
     }
     /* default handlers as a fresh Windows has them for text, web pages, Internet shortcuts, web and mail
      * URLs and common documents, with the builtin hostopen.exe (the Linux desktop's handler, xdg-open)
-     * where Windows has Notepad, Edge or Photos. Once (keyed on HKLM\Software\Titania), and only where
+     * where Windows has Notepad, Edge or Photos. Once (keyed on HKLM\SECURITY\Runtime), and only where
      * nothing is registered: a program's own association stays, and handlers removed later stay removed. */
     if (!has(tk, u"DefaultHandlers")) {
         set_dword(tk, u"DefaultHandlers", 1);
@@ -1921,6 +1936,45 @@ LONG copy_out(const std::vector<uint8_t> &data, DWORD type, DWORD *ptype, BYTE *
 
 bool is_predefined(HANDLE h) { return ((ULONG_PTR)predefined(h) & 0xFFFFFFF0u) == 0x80000000u && (ULONG_PTR)predefined(h) <= 0x80000006u; }
 
+/* whether sub below p lies in HKLM\SECURITY or HKLM\SAM: no program opens it (ERROR_ACCESS_DENIED, as on Windows, where only
+ * SYSTEM may); Titania keeps its own data there (PRIVATE_KEY). A name-based rule, kept apart from the key
+ * security checks on purpose: once those are the default (topic 168), SECURITY (and SAM) get a SYSTEM-only
+ * descriptor and closed() goes. Every lookup from a program goes through closed(): find_key, locked_sub,
+ * copy_tree, unload_key, replace_key; whole-tree operations on the HKLM root skip the key (drop_closed,
+ * clear_key). */
+bool closed_name(const Comp &n) { return comp_is(n, "SECURITY") || comp_is(n, "SAM"); }
+void destroy(Key *k);
+bool in_security(Key *p, const char16_t *sub)
+{
+    Key *top = p;
+    while (top && top->parent && top->parent != &reg.machine) top = top->parent;
+    if (!top) return false;
+    if (top != &reg.machine) return top->parent == &reg.machine && closed_name({ top->name.data(), top->name.size() });
+    while (sub && *sub == u'\\') sub++;
+    if (!sub || !*sub) return false;
+    const char16_t *e = sub;
+    while (*e && *e != u'\\') e++;
+    return closed_name({ sub, (size_t)(e - sub) });
+}
+/* test hook (TITANIA_TEST_HOOKS=1): tests/fingerprint.sh reads and changes the private data through the API */
+bool test_hooks()
+{
+    static int on = -1;
+    int v = __atomic_load_n(&on, __ATOMIC_RELAXED);
+    if (v < 0) { const char *h = getenv("TITANIA_TEST_HOOKS"); v = h && h[0] == '1'; __atomic_store_n(&on, v, __ATOMIC_RELAXED); }
+    return v;
+}
+bool closed(Key *p, const char16_t *sub) { return in_security(p, sub) && !test_hooks(); }
+/* the HKLM root's closed subkeys (SECURITY, SAM) in a tree going into or out of HKLM as a whole: left out */
+bool closed_child(const Key *root, const Key *c) { return root == &reg.machine && !test_hooks() && in_security(const_cast<Key *>(c), nullptr); }
+void drop_closed(Key *tree)
+{
+    if (test_hooks()) return;
+    for (const char *n : { "security", "sam" }) {
+        auto it = tree->children.find(u16(n, n + strlen(n)));
+        if (it != tree->children.end()) { destroy(it->second); tree->children.erase(it); }
+    }
+}
 /* ---- access checks ---------------------------------------------------------------------------
  * As Windows: an open (RegOpenKeyEx, RegCreateKeyEx, the calls that take a subkey) checks the caller's effective token
  * against the key's descriptor (security_objects.cpp: the stored one, else Windows' defaults: HKLM writable by
@@ -1995,6 +2049,7 @@ LONG need_privilege(DWORD luid)
 LONG find_key(Key *p, const char16_t *sub, int view, bool create, bool vol, Key **out, bool *created, bool check = false, HANDLE ph = nullptr)
 {
     *out = nullptr; *created = false;
+    if (closed(p, sub)) return ERROR_ACCESS_DENIED;
     Key *p0 = p;
     u16 buf;
     resolve(p, sub, view, &p, &sub, buf);   /* the 32-bit view: where the path really leads */
@@ -2122,7 +2177,7 @@ LONG open_key(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWOR
 
 /* ---- the migration of an existing prefix to two views ----
  * A prefix from before the WOW64 views had one view: 32-bit programs wrote their keys into the 64-bit
- * one and read everything there. Once (HKLM\Software\Titania Wow64Views marks it done), the keys
+ * one and read everything there. Once (HKLM\SECURITY\Runtime Wow64Views marks it done), the keys
  * of HKLM\Software are copied into the 32-bit view where it lacks them (values it has are kept), so
  * 32-bit programs keep finding what they wrote; nothing is deleted, so 64-bit programs do too. Not
  * copied: what the views share anyway (Classes apart from its redirected keys, the shared keys),
@@ -2148,7 +2203,7 @@ void migrate_below(Key *src, Key *dst, std::vector<Comp> &path)
         if (inst == 2 && path.size() >= 4) inst = 1;
         bool installer = inst == 1;
         bool skip = rel == 1 || installer ||
-                    (path.size() == 1 && (comp_is(path[0], "Wow6432Node") || comp_is(path[0], "Classes") || comp_is(path[0], "Titania")));
+                    (path.size() == 1 && (comp_is(path[0], "Wow6432Node") || comp_is(path[0], "Classes") || comp_is(path[0], "Titania")));   /* (moved to PRIVATE_KEY since) */
         if (!skip) {
             Key *d = child(dst, k->name, true);
             if (rel == 2 || inst == 2) {
@@ -2200,6 +2255,7 @@ void cr_recheck(Cr &cr, int hive)
  * user's or the machine's, so look it up, lock its hive, look it up again, and retry when it moved. */
 LONG locked_sub(Key *p, Cr &cr, int view, const char16_t *sub, std::optional<Txn> &t, Key **out)
 {
+    if (closed(p, sub)) return ERROR_ACCESS_DENIED;
     if (!cr.on) {
         t.emplace(p->hive);
         if (p->deleted) return ERROR_KEY_DELETED;
@@ -2413,6 +2469,7 @@ LONG enum_value(HANDLE h, DWORD idx, char16_t *name, char *aname, DWORD *nlen, D
     return copy_out(d, v.type, type, data, dlen);
 }
 
+void clear_key(Key *k);
 LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0)
 {
     tt::ScopedLock l(reg.lock);
@@ -2428,13 +2485,7 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0)
     DWORD right = tree ? (sub && *sub ? DELETE_ | KEY_ENUM | KEY_QUERY : KEY_ENUM | KEY_SET) : DELETE_;
     if (LONG e = sub && *sub ? need_key(k, right) : need(h, k, right)) return e;
     if (!tree && !k->children.empty()) return ERROR_ACCESS_DENIED;   /* RegDeleteKey requires no subkeys */
-    if (tree && !(sub && *sub)) {   /* RegDeleteTree(h, NULL): delete contents, keep key */
-        record(OP_CLEAR, k);
-        for (auto &c : k->children) free_tree(c.second);
-        k->children.clear(); k->values.clear(); touch(k);
-        notify(k, NOTIFY_NAME | NOTIFY_LAST_SET);
-        return ERROR_SUCCESS;
-    }
+    if (tree && !(sub && *sub)) { clear_key(k); return ERROR_SUCCESS; }   /* RegDeleteTree(h, NULL): delete contents, keep key */
     if (!k->parent) return ERROR_ACCESS_DENIED;
     Key *parent = k->parent;
     record(OP_DELKEY, k);
@@ -2466,9 +2517,18 @@ void copy_into(Key *dst, const Key *src, bool vol)
     if (!src->values.empty()) { touch(dst); notify(dst, NOTIFY_LAST_SET); }
     for (auto &c : src->children) copy_into(child(dst, c.second->name, true, nullptr, vol), c.second, vol);
 }
-/* delete a key's values and subkeys (a write: Txn held) */
+/* delete a key's values and subkeys (a write: Txn held); the HKLM root keeps its closed subkeys */
 void clear_key(Key *k)
 {
+    if (k == &reg.machine && !test_hooks()) {
+        for (auto it = k->children.begin(); it != k->children.end();)
+            if (closed_child(k, it->second)) ++it;
+            else { record(OP_DELKEY, it->second); free_tree(it->second); it = k->children.erase(it); }
+        for (auto &v : k->values) record(OP_DELVAL, k, &v.second);
+        k->values.clear(); touch(k);
+        notify(k, NOTIFY_NAME | NOTIFY_LAST_SET);
+        return;
+    }
     record(OP_CLEAR, k);
     for (auto &c : k->children) free_tree(c.second);
     k->children.clear(); k->values.clear(); touch(k);
@@ -2543,6 +2603,7 @@ LONG copy_tree(HANDLE hsrc, const char16_t *sub, HANDLE hdst)
     Cr cr;
     Key *s = key_of(hsrc, &view, &cr);
     if (!s) return ERROR_INVALID_HANDLE;
+    if (closed(s, sub)) return ERROR_ACCESS_DENIED;
     if (LONG e = need(hsrc, s, sub && *sub ? 0 : KEY_QUERY | KEY_ENUM)) return e;
     if (sub && *sub && !(s = sub_key(s, cr, view, sub))) return ERROR_FILE_NOT_FOUND;
     if (sub && *sub) if (LONG e = need_key(s, KEY_QUERY | KEY_ENUM)) return e;
@@ -2550,6 +2611,7 @@ LONG copy_tree(HANDLE hsrc, const char16_t *sub, HANDLE hdst)
     if (!d) return ERROR_INVALID_HANDLE;
     if (LONG e = need(hdst, d, KEY_SET | KEY_CREATE_SUB)) return e;
     Key *copy = clone(s);   /* the destination may lie inside the source */
+    if (s == &reg.machine || d == &reg.machine) drop_closed(copy);
     {
         Txn t(d->hive);
         if (!d->deleted) copy_into(d, copy, false);
@@ -2599,7 +2661,14 @@ LONG save_key(HANDLE h, const char16_t *file)
     if (LONG e = need_privilege(17 /* SeBackupPrivilege */)) return e;
     struct stat st;
     if (!stat(path.c_str(), &st)) return ERROR_ALREADY_EXISTS;
-    return save_tree(k, path, false) ? ERROR_SUCCESS : errno == ENOENT ? ERROR_PATH_NOT_FOUND : ERROR_ACCESS_DENIED;
+    /* HKLM as a whole: without its closed subkeys (set aside for the write; reg.lock keeps everyone else out) */
+    std::vector<std::pair<u16, Key *>> aside;
+    for (auto it = k->children.begin(); it != k->children.end();)
+        if (closed_child(k, it->second)) { aside.push_back(*it); it = k->children.erase(it); } else ++it;
+    bool ok = save_tree(k, path, false);
+    int e = errno;
+    for (auto &c : aside) k->children.insert(c);
+    return ok ? ERROR_SUCCESS : e == ENOENT ? ERROR_PATH_NOT_FOUND : ERROR_ACCESS_DENIED;
 }
 
 LONG restore_key(HANDLE h, const char16_t *file, DWORD flags)
@@ -2621,6 +2690,7 @@ LONG restore_key(HANDLE h, const char16_t *file, DWORD flags)
     if (!k) { destroy_children(&tree); return ERROR_INVALID_HANDLE; }
     {
         Txn t(k->hive);
+        if (k == &reg.machine) drop_closed(&tree);
         if (!k->deleted) { clear_key(k); copy_into(k, &tree, flags & 1 /* REG_WHOLE_HIVE_VOLATILE */); }
     }
     destroy_children(&tree);
@@ -2656,6 +2726,7 @@ LONG unload_key(HANDLE h, const char16_t *sub)
     Key *p = key_of(h);
     if (!p) return ERROR_INVALID_HANDLE;
     Txn t(p->hive);
+    if (closed(p, sub)) return ERROR_ACCESS_DENIED;
     Key *k = sub && *sub ? walk(p, sub, false) : p;
     if (!k) return ERROR_FILE_NOT_FOUND;
     size_t i = 0;
@@ -2708,6 +2779,7 @@ LONG replace_key(HANDLE h, const char16_t *sub, const char16_t *newfile, const c
     tt::ScopedLock l(reg.lock);
     Key *p = key_of(h);
     if (!p) return ERROR_INVALID_HANDLE;
+    if (closed(p, sub)) return ERROR_ACCESS_DENIED;
     Key *k = sub && *sub ? walk(p, sub, false) : p;
     if (!k) return ERROR_FILE_NOT_FOUND;
     Mount *m = nullptr;
@@ -2780,6 +2852,29 @@ LONG load_mui_string(HANDLE h, const char16_t *value, WCHAR *buf, DWORD bytes, D
 }
 
 } /* namespace */
+
+/* Titania's own per-prefix values below HKLM\SECURITY\Runtime (src/fingerprint.cpp: the reported clock, volume serials),
+ * which the registry API does not open for programs */
+bool tt_reg_private_get(const char16_t *sub, const char16_t *name, uint32_t *dword, std::string *sz)
+{
+    tt::ScopedLock l(reg.lock);
+    refresh_all();
+    Key *k = walk(&reg.machine, (u16(PRIVATE_KEY u"\\") + sub).c_str(), false);
+    return k && (dword ? get_dword(k, name, dword) : get_sz(k, name, sz));
+}
+/* stores v unless the value exists (another process stored it first); returns what is stored */
+uint32_t tt_reg_private_dword_once(const char16_t *sub, const char16_t *name, uint32_t v)
+{
+    tt::ScopedLock l(reg.lock);
+    refresh_all();
+    Txn t(0);
+    Key *k = walk(&reg.machine, (u16(PRIVATE_KEY u"\\") + sub).c_str(), true);
+    uint32_t have;
+    if (!k) return v;
+    if (get_dword(k, name, &have)) return have;
+    set_dword(k, name, v);
+    return v;
+}
 
 /* security_objects.cpp: the stored descriptors of a key and its ancestors (the key's first, up to its hive's root),
  * whether each inherits live, and the key's kind (key_kind); false: not an open key */

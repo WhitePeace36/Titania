@@ -1050,11 +1050,18 @@ static void test_wow64_migration(void)
     put_view(HKEY_LOCAL_MACHINE, "Software\\Classes\\Wow6432Node\\CLSID\\{7174A001-0000-0000-0000-000000000094}", KEY_WOW64_64KEY, 15);
     CHECK(!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\TitaniaWowCls", 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &cls), "open TitaniaWowCls");
     CHECK(RegRenameKey(cls, NULL, L"Classes") == 0, "rename into Wow6432Node\\Classes");
-    CHECK(!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Titania", 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &k), "Titania key");
+    /* Titania's own data (HKLM\SECURITY\Runtime: the runner's TITANIA_TEST_HOOKS=1 opens it for this test) */
+    CHECK(!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SECURITY\\Runtime", 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &k), "Titania's private key");
     n = 4; v = 0;
     CHECK(!RegQueryValueExA(k, "Wow64Views", NULL, NULL, (BYTE *)&v, &n) && v == 1, "migration marker set: %lu", v);
     RegDeleteValueA(k, "Wow64Views");   /* as a prefix from before the views */
     RegCloseKey(k);
+    /* a prefix from before kept that data in HKLM\Software\Titania: moved into the private key, the old key deleted
+     * (bug: any program could read it there) */
+    put_view(HKEY_LOCAL_MACHINE, "Software\\Titania", KEY_WOW64_64KEY, 7);
+    /* ... where the private key's own values win (an older Titania started after the move made the old key again) */
+    put_view(HKEY_LOCAL_MACHINE, "SECURITY\\Runtime\\Keep", KEY_WOW64_64KEY, 8);
+    put_view(HKEY_LOCAL_MACHINE, "Software\\Titania\\Keep", KEY_WOW64_64KEY, 9);
     CHECK(run_self("child-nop x") == 0, "child (migrates)");
     CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\TitaniaWowOld\\Sub", KEY_WOW64_32KEY, 1);
     CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\TitaniaWowOld\\Sub", KEY_WOW64_64KEY, 1);    /* never deleted */
@@ -1070,7 +1077,12 @@ static void test_wow64_migration(void)
     CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\Wow6432Node", KEY_WOW64_64KEY, 0);
     CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Wow6432Node\\Wow6432Node", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND, "Wow6432Node not copied into itself");
     n = sizeof v;
-    CHECK(!RegGetValueA(HKEY_LOCAL_MACHINE, "Software\\Titania", "Wow64Views", RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, NULL, &v, &n) && v == 1, "marker set again");
+    CHECK(!RegGetValueA(HKEY_LOCAL_MACHINE, "SECURITY\\Runtime", "Wow64Views", RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY, NULL, &v, &n) && v == 1, "marker set again");
+    CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Titania", 0, KEY_READ | KEY_WOW64_64KEY, &k) == ERROR_FILE_NOT_FOUND, "the old key is gone");
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "SECURITY\\Runtime", KEY_WOW64_64KEY, 7);   /* its values moved */
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "SECURITY\\Runtime\\Keep", KEY_WOW64_64KEY, 8);   /* not overwritten (review 170 L8) */
+    RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "SECURITY\\Runtime\\Keep", KEY_WOW64_64KEY, 0);
+    if (!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SECURITY\\Runtime", 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &k)) { RegDeleteValueA(k, "value"); RegCloseKey(k); }
     /* once only: what a 32-bit program deletes later stays deleted */
     CHECK(RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\TitaniaWowOld\\Sub", KEY_WOW64_32KEY, 0) == 0, "delete copied key");
     CHECK(run_self("child-nop x") == 0, "child (nothing to do)");

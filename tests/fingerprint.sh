@@ -24,6 +24,7 @@ unset TITANIA_FP_ROOT
 export TITANIA_PREFIX=$T/host
 "$R" "$EXE" api >"$T/api.txt" 2>&1 || { cat "$T/api.txt"; fail "api cases"; }
 "$R" "$EXE" disk >"$T/disk.txt" 2>&1 || { cat "$T/disk.txt"; fail "disk device cases (this host)"; }
+TITANIA_PREFIX=$T/wipe "$R" "$EXE" wipe >"$T/wipe.txt" 2>&1 || { cat "$T/wipe.txt"; fail "HKLM restored and deleted as a whole"; }
 # two more drives: D: on the build directory's file system, E: on a tmpfs (no stable file system id: a serial
 # persisted in the prefix)
 mkdir -p "$T/dvol" && ln -sfn "$T/dvol" "$TITANIA_PREFIX/dosdevices/d:"

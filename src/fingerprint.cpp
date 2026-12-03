@@ -375,17 +375,14 @@ unsigned cpu_mhz_host()
     return mhz;
 }
 /* The reported nominal clock: cpu_mhz_host() at the prefix's first start on this CPU, persisted with the CPU's brand
- * string in HKLM\Software\Titania\Cpu (registry.cpp seed_identity; HARDWARE ~MHz reads the same value), so a cTDP or
+ * string in Titania's private registry data (registry.cpp seed_identity, PRIVATE_KEY\Cpu; HARDWARE ~MHz reads the same value), so a cTDP or
  * Intel SST level, a cpufreq driver switch or a BIOS CPPC toggle, which move base_frequency/nominal_freq or the
  * source used, never moves it (review 136 X5); another CPU (a new brand string) is measured again. */
 unsigned cpu_mhz()
 {
     static const unsigned mhz = [] {
-        typedef LONG (WINAPI *get_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
-        auto get = (get_t)tt_builtin_lookup("advapi32", "RegGetValueW");
-        DWORD d = 0, n = sizeof d;
-        if (get && reg_sz(u"Software\\Titania\\Cpu", u"Brand") == cpu_brand() &&
-            !get((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)u"Software\\Titania\\Cpu", (const WCHAR *)u"MHz", 0x10 | 0x10000, nullptr, &d, &n) && d)
+        std::string brand; uint32_t d = 0;
+        if (tt_reg_private_get(u"Cpu", u"Brand", nullptr, &brand) && brand == cpu_brand() && tt_reg_private_get(u"Cpu", u"MHz", &d, nullptr) && d)
             return (unsigned)d;
         return cpu_mhz_host();
     }();
@@ -524,7 +521,7 @@ std::string dns_domain()
 std::string machine_guid() { return reg_sz(u"Software\\Microsoft\\Cryptography", u"MachineGuid"); }
 
 /* Volume serials (docs/arch/identity.md). C: (the prefix's drive_c) is formatted with the install: a serial
- * from the prefix's MachineGuid, persisted in HKLM\Software\Titania\Volumes "C:" on first use (so a tool that
+ * from the prefix's MachineGuid, persisted in Titania's private registry data (Volumes) "C:" on first use (so a tool that
  * edits MachineGuid later does not move it). Another volume's source depends on its file system, never on
  * what this process can see of /dev (bug: /dev/disk/by-uuid first, which bwrap --dev and Flatpak hide, so a
  * volume had one serial inside a sandbox and another outside):
@@ -535,7 +532,7 @@ std::string machine_guid() { return reg_sz(u"Software\\Microsoft\\Cryptography",
  *  - a file system that tells its UUID through FS_IOC_GETFSUUID (Linux 6.5+: FAT, whose 4 bytes are the volume
  *    serial itself, f2fs, xfs, ...), or FAT_IOCTL_GET_VOLUME_ID: that, from the open volume;
  *  - anything else (exfat, tmpfs, overlay, network, FUSE): a drive's root volume persisted in
- *    HKLM\Software\Titania\Volumes on first use, from the file system UUID where it is visible (by-uuid or
+ *    the private Volumes data on first use, from the file system UUID where it is visible (by-uuid or
  *    udev ID_FS_UUID) else random, as a format makes one. Keyed by the drive letter, the type and, for a
  *    block-device file system, the device's sysfs identity (block_identity: disk serial + partition start,
  *    dm/md uuid, loop backing file + offset; only without one the file system's size from the drive's root),
@@ -582,34 +579,11 @@ static bool fsid_stable(unsigned long type)
     }
     return false;
 }
-#define VOLKEY u"Software\\Titania\\Volumes"
-static bool vol_get(const std::u16string &name, uint32_t *v)
-{
-    auto get = (get_value_t)tt_builtin_lookup("advapi32", "RegGetValueW");
-    DWORD d = 0, n = sizeof d;
-    if (!get || get((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)VOLKEY, (const WCHAR *)name.c_str(), 0x10 | 0x10000 /* REG_DWORD, 64-bit view */, nullptr, &d, &n)) return false;
-    *v = d;
-    return true;
-}
+/* the serials handed out, per volume: Titania's private registry data (registry.cpp PRIVATE_KEY\Volumes, which programs
+ * cannot open; bug: HKLM\Software\Titania\Volumes) */
+static bool vol_get(const std::u16string &name, uint32_t *v) { return tt_reg_private_get(u"Volumes", name.c_str(), v, nullptr); }
 /* stores v unless another process stored one first; returns what is stored */
-static uint32_t vol_put(const std::u16string &name, uint32_t v)
-{
-    tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
-    typedef LONG (WINAPI *create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
-    typedef LONG (WINAPI *set_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
-    typedef LONG (WINAPI *close_t)(HANDLE);
-    uint32_t have;
-    if (vol_get(name, &have)) return have;
-    auto create = (create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
-    auto set = (set_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
-    auto close = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
-    HANDLE k;
-    if (create && set && close && !create((HANDLE)(ULONG_PTR)0x80000002, (const WCHAR *)VOLKEY, 0, nullptr, 0, 0x2 | 0x4 | 0x1 | 0x100 /* SET, CREATE_SUB_KEY, QUERY, WOW64_64KEY */, nullptr, &k, nullptr)) {
-        set(k, (const WCHAR *)name.c_str(), 0, 4 /* REG_DWORD */, (const BYTE *)&v, 4);
-        close(k);
-    }
-    return vol_get(name, &have) ? have : v;
-}
+static uint32_t vol_put(const std::u16string &name, uint32_t v) { return tt_reg_private_dword_once(u"Volumes", name.c_str(), v); }
 static dev_t c_dev() { static const dev_t d = [] { struct stat st; std::string p = std::string(tt_prefix ? tt_prefix : "") + "/drive_c"; return stat(p.c_str(), &st) ? (dev_t)-1 : st.st_dev; }(); return d; }
 static uint32_t c_serial()
 {

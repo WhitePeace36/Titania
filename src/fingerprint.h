@@ -26,6 +26,11 @@
 #define TT_WIN_BUILD_STR TT_FP_STR(TT_WIN_BUILD)
 /* (registry.cpp seed_identity migrates every one of these when it changes) */
 
+/* registry.cpp: Titania's own per-prefix values (HKLM\SECURITY\Runtime\<sub>, which programs cannot open);
+ * get: a REG_DWORD into dword, else a string into sz */
+bool tt_reg_private_get(const char16_t *sub, const char16_t *name, uint32_t *dword, std::string *sz);
+uint32_t tt_reg_private_dword_once(const char16_t *sub, const char16_t *name, uint32_t v);   /* set unless there; the stored one */
+
 namespace tt_fp {
 
 /* a host path as the identity code reads it: TITANIA_FP_ROOT (tests: a fake /etc and /sys) in front */

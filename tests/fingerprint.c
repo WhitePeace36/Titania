@@ -548,6 +548,60 @@ static void nt_image_names(void)
 static void api(void)
 {
     WCHAR w[64], w2[64]; char a[64]; DWORD n;
+    {   /* Titania's own data is out of a program's reach: HKLM\SECURITY denies access, as on Windows, and nothing is
+         * left in HKLM\Software\Titania (bug: Cpu, Volumes, Wow64Views there for any program to read) */
+        HKEY k; DWORD d, dl = sizeof d;
+        CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SECURITY", 0, KEY_READ, &k) == ERROR_ACCESS_DENIED);
+        CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Security\\Runtime\\Cpu", 0, KEY_READ | KEY_WOW64_32KEY, &k) == ERROR_ACCESS_DENIED);
+        CHECK(RegCreateKeyExA(HKEY_LOCAL_MACHINE, "SECURITY\\Mine", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL) == ERROR_ACCESS_DENIED);
+        CHECK(RegGetValueA(HKEY_LOCAL_MACHINE, "SECURITY\\Runtime\\Cpu", "MHz", RRF_RT_REG_DWORD, NULL, &d, &dl) == ERROR_ACCESS_DENIED);
+        CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Titania", 0, KEY_READ | KEY_WOW64_64KEY, &k) == ERROR_FILE_NOT_FOUND);
+        CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Titania", 0, KEY_READ | KEY_WOW64_32KEY, &k) == ERROR_FILE_NOT_FOUND);
+        CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Titania", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND);
+        CHECK(!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", 0, KEY_READ, &k));   /* still there */
+        RegCloseKey(k);
+        char owner[256]; DWORD ol = sizeof owner, ul = 256; char user[256];
+        CHECK(!RegGetValueA(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows NT\\CurrentVersion", "RegisteredOwner", RRF_RT_REG_SZ, NULL, owner, &ol));
+        CHECK(GetUserNameA(user, &ul) && !strcmp(owner, user));   /* bug: "Titania" */
+        /* every other API that names a key reaches neither SECURITY nor SAM (review 170 M1: copy, delete, rename did) */
+        HKEY dst;
+        CHECK(!RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\TtCopy", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &dst, NULL));
+        CHECK(RegCopyTreeW(HKEY_LOCAL_MACHINE, L"SECURITY\\Runtime", dst) == ERROR_ACCESS_DENIED);
+        CHECK(RegCopyTreeA(HKEY_LOCAL_MACHINE, "Sam", dst) == ERROR_ACCESS_DENIED);
+        CHECK(RegDeleteTreeW(HKEY_LOCAL_MACHINE, L"SECURITY") == ERROR_ACCESS_DENIED);
+        CHECK(RegDeleteTreeA(HKEY_LOCAL_MACHINE, "SECURITY\\Runtime\\Cpu") == ERROR_ACCESS_DENIED);
+        CHECK(RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "SAM", KEY_WOW64_64KEY, 0) == ERROR_ACCESS_DENIED);
+        CHECK(RegRenameKey(HKEY_LOCAL_MACHINE, L"SECURITY", L"Mine") == ERROR_ACCESS_DENIED);
+        CHECK(RegRenameKey(HKEY_LOCAL_MACHINE, L"SECURITY\\Runtime", L"Mine") == ERROR_ACCESS_DENIED);
+        CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SAM", 0, KEY_READ, &k) == ERROR_ACCESS_DENIED);
+        CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Mine", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND);   /* nothing renamed */
+        /* the whole of HKLM copied: without them */
+        CHECK(!RegCopyTreeW(HKEY_LOCAL_MACHINE, NULL, dst));
+        CHECK(RegOpenKeyExA(dst, "SECURITY", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND);
+        CHECK(RegOpenKeyExA(dst, "SAM", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND);
+        CHECK(!RegOpenKeyExA(dst, "HARDWARE\\DESCRIPTION\\System", 0, KEY_READ, &k)); RegCloseKey(k);
+        RegCloseKey(dst);
+        CHECK(!RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\TtCopy"));
+        RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\TtCopy");
+        /* ... or saved */
+        char file[MAX_PATH], line[512]; GetTempPathA(MAX_PATH, file); strcat(file, "tt-hklm.hiv"); DeleteFileA(file);
+        CHECK(!RegSaveKeyA(HKEY_LOCAL_MACHINE, file, NULL));
+        FILE *f = fopen(file, "r"); int closed = 0, hw = 0;
+        CHECK(f != NULL);
+        while (f && fgets(line, sizeof line, f)) {
+            closed += !_strnicmp(line, "[SECURITY", 9) || !_strnicmp(line, "[SAM", 4);
+            hw += !_strnicmp(line, "[SOFTWARE", 9);
+        }
+        if (f) fclose(f);
+        CHECK(!closed && hw);
+        DeleteFileA(file);
+    }
+    {   /* both are listed under HKLM, as on Windows */
+        char name[256]; int sec = 0, sam = 0;
+        for (DWORD i = 0, nl = sizeof name; !RegEnumKeyExA(HKEY_LOCAL_MACHINE, i, name, &nl, NULL, NULL, NULL, NULL); i++, nl = sizeof name)
+            { sec += !strcmp(name, "SECURITY"); sam += !strcmp(name, "SAM"); }
+        CHECK(sec == 1 && sam == 1);
+    }
     /* GetComputerNameW */
     n = 64; CHECK(GetComputerNameW(w, &n) && n == wcslen(w) && n >= 1 && n <= 15);
     DWORD len = n;
@@ -904,12 +958,13 @@ int main(int argc, char **argv)
         printf(fails ? "VOLFIRST FAILED %08lX %08lX\n" : "VOLFIRST OK\n", bi.dwVolumeSerialNumber, s);
         return fails != 0;
     }
-    if (argc > 2 && !strcmp(argv[1], "vol")) {   /* the serial of drive argv[2] and the persisted volume keys (fingerprint.sh: X3) */
+    if (argc > 2 && !strcmp(argv[1], "vol")) {   /* the serial of drive argv[2] and the persisted volume keys (fingerprint.sh: X3;
+                                                    * Titania's private data: readable with TITANIA_TEST_HOOKS=1 only) */
         char root[4] = { argv[2][0], ':', '\\', 0 }; DWORD s = 0;
         if (!GetVolumeInformationA(root, NULL, 0, &s, NULL, NULL, NULL, 0)) { printf("GetVolumeInformation %lu\n", GetLastError()); return 1; }
         printf("serial=%08lX\n", s);
         HKEY k;
-        if (!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Titania\\Volumes", 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &k)) {
+        if (!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SECURITY\\Runtime\\Volumes", 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &k)) {
             for (DWORD i = 0;; i++) {
                 char nm[400]; DWORD nl = sizeof nm, d = 0, dl = sizeof d, t = 0;
                 if (RegEnumValueA(k, i, nm, &nl, NULL, &t, (BYTE *)&d, &dl)) break;
@@ -927,12 +982,30 @@ int main(int argc, char **argv)
         return fails != 0;
     }
     if (argc > 2 && !strcmp(argv[1], "setcpubrand")) {   /* as if the prefix had been seeded on another CPU */
-        HKEY k; LONG r = RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Titania\\Cpu", 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &k);
+        HKEY k; LONG r = RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SECURITY\\Runtime\\Cpu", 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &k);
         if (!r) { r = RegSetValueExA(k, "Brand", 0, REG_SZ, (const BYTE *)argv[2], (DWORD)strlen(argv[2]) + 1); RegCloseKey(k); }
         printf(r ? "setcpubrand failed %ld\n" : "SETCPUBRAND OK\n", (long)r);
         return r != 0;
     }
     fake_host = argc > 2 && !strcmp(argv[2], "fake");
+    if (argc > 1 && !strcmp(argv[1], "wipe")) {   /* the whole of HKLM restored and deleted (a scratch prefix): SECURITY and SAM stay */
+        char file[MAX_PATH], name[256]; GetTempPathA(MAX_PATH, file); strcat(file, "tt-wipe.hiv"); DeleteFileA(file);
+        FILE *f = fopen(file, "w");
+        if (f) { fputs("TITANIA REGISTRY 1\n\n[Restored] 0\n", f); fclose(f); }
+        CHECK(!RegRestoreKeyA(HKEY_LOCAL_MACHINE, file, 0));
+        HKEY k; CHECK(!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Restored", 0, KEY_READ, &k)); RegCloseKey(k);
+        CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "HARDWARE", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND);
+        DeleteFileA(file);
+        for (int pass = 0; pass < 2; pass++) {
+            if (pass) CHECK(!RegDeleteTreeA(HKEY_LOCAL_MACHINE, NULL));
+            int sec = 0, sam = 0, other = 0;
+            for (DWORD i = 0, nl = sizeof name; !RegEnumKeyExA(HKEY_LOCAL_MACHINE, i, name, &nl, NULL, NULL, NULL, NULL); i++, nl = sizeof name)
+                { sec += !strcmp(name, "SECURITY"); sam += !strcmp(name, "SAM"); other += strcmp(name, "SECURITY") && strcmp(name, "SAM"); }
+            CHECK(sec == 1 && sam == 1 && other == !pass);
+        }
+        printf(fails ? "WIPE FAILED\n" : "FINGERPRINT WIPE OK\n");
+        return fails != 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "api")) api();
     else if (argc > 1 && !strcmp(argv[1], "disk")) disk();
     else dump();
