@@ -608,6 +608,18 @@ int main(int argc, char **argv)
     if (argc > 2 && !strcmp(argv[1], "peer")) return peer_mode(argv[2]);
     if (argc > 2 && !strcmp(argv[1], "cross")) return cross_mode(argv[2]);
     if (argc > 1 && !strncmp(argv[1], "uac-", 4)) return uac_mode(argv[1]);
+    if (argc > 1 && !strcmp(argv[1], "install-svc")) {   /* tests/lutris_tool.sh: an installed service, running until stopped or killed */
+        SC_HANDLE m = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS), h;
+        WCHAR self[MAX_PATH], cmd[MAX_PATH + 32];
+        GetModuleFileNameW(NULL, self, MAX_PATH);
+        swprintf(cmd, MAX_PATH + 32, L"\"%ls\" service", self);
+        h = m ? CreateServiceW(m, NAME, NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, cmd,
+                               NULL, NULL, NULL, NULL, NULL) : NULL;
+        if (!h && m) h = OpenServiceW(m, NAME, SERVICE_ALL_ACCESS);
+        BOOL ok = h && StartServiceW(h, 0, NULL) && wait_state(h, SERVICE_RUNNING) == SERVICE_RUNNING;
+        printf("[SC] %s\n", ok ? "RUNNING" : "FAILED");
+        return !ok;
+    }
     if (argc > 1 && !strcmp(argv[1], "start-svc")) {   /* as `sc start NAME`: start it, report on stdout */
         SC_HANDLE m = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT), h = m ? OpenServiceW(m, NAME, SERVICE_START) : NULL;
         BOOL ok = h && StartServiceW(h, 0, NULL);

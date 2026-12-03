@@ -54,7 +54,7 @@ LICENSE                 NONE
 .claude/*               NONE
 tests/affected.py       NONE
 tests/affected.map      NONE
-packaging/*             ^(install|steam tool|shortcuts|nvapi|d7vk)
+packaging/*             ^(install|steam tool|lutris tool|shortcuts|nvapi|d7vk)
 # Proton/bundled components (DXVK, VKD3D-Proton, dxvk-nvapi): the loader and environment tests
 src/proton.cpp          ^(install|steam tool|nvapi|d7vk|proton|anticheat)|DXVK|PROTON_NO_D3D11
 
@@ -66,7 +66,7 @@ src/xwindow.cpp         ^xwindow|embedded|remote swapchain|^clipboard across
 src/user32_xlate.cpp    ^codepage awmsg|^window \(|^msgqueue|ANSI entry points|^combobox
 src/user32_xproc.cpp    ^xwindow|embedded|^winhier
 src/vulkan.cpp          ^vk|remote swapchain|^d3d|DXVK|PROTON_NO_D3D11|^addrspace: host libraries
-src/builtin_programs.cpp ^(builtin|msi|services|comlocal|steambridge|anticheat|setupapi)
+src/builtin_programs.cpp ^(lutris tool|builtin|msi|services|comlocal|steambridge|anticheat|setupapi)
 src/netsh.cpp           ^builtinprog
 src/regsvr32.cpp        ^(builtinprog|setupapi|comrt|redist)
 src/explorer.cpp        ^(comlocal|shelldefaults|shelllink|filedlg)

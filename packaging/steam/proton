@@ -9,6 +9,13 @@
 #   getcompatpath PATH            print the Windows path of a Linux path
 #   getnativepath PATH            print the Linux path of a Windows path
 #   destroyprefix                 accepted, does nothing (Steam deletes compatdata itself)
+#   wine NAME [ARGS]              Wine's command line as the program NAME (wine, wine64, wineserver, wineboot,
+#                                 winepath, ...) takes it: files/bin/wine and its siblings run this (Lutris and
+#                                 winetricks use them); the prefix is WINEPREFIX's, mapped as umu's is
+#
+# Wine's program names as the program of run / runinprefix / waitforexitandrun (umu passes them on:
+# `umu-run wineboot -k`, `umu-run regedit /S x.reg`; `umu-run createprefix` is `run ""`) go to the same
+# Wine command line (wine_program below).
 #
 # Environment from Steam or umu: STEAM_COMPAT_DATA_PATH (required: the game's compatdata
 # directory), SteamAppId / SteamGameId / STEAM_COMPAT_* / UMU_ID (passed through unchanged; the
@@ -41,6 +48,23 @@ log() {   # stderr (Steam's console log) and, with PROTON_LOG=1 / TITANIA_LOG, T
 verb=${1:-}
 [ $# -gt 0 ] && shift
 
+# Wine's command line (files/bin/wine): WINEPREFIX is the prefix, as umu hands it to this script
+# (STEAM_COMPAT_DATA_PATH=WINEPREFIX, pfx -> .); without either, Titania's default prefix
+wine_self=0 wname=$verb
+if [ "$verb" = wine ]; then
+    wname=${1:-wine}
+    [ $# -gt 0 ] && shift
+    if [ -z "${TITANIA_PREFIX:-}" ]; then
+        if [ -n "${WINEPREFIX:-}" ]; then
+            STEAM_COMPAT_DATA_PATH=$WINEPREFIX
+            [ -e "$WINEPREFIX/pfx" ] || wine_self=1   # umu made no pfx link (yet): the prefix itself
+        elif [ -z "${STEAM_COMPAT_DATA_PATH:-}" ]; then
+            TITANIA_PREFIX=${HOME:-/tmp}/.local/share/titania/default
+        fi
+    fi
+    [ -z "${STEAM_COMPAT_DATA_PATH:-}" ] && STEAM_COMPAT_DATA_PATH=$TITANIA_PREFIX   # only the log's default below
+fi
+
 if [ -z "${STEAM_COMPAT_DATA_PATH:-}" ]; then
     log "No compat data path? (STEAM_COMPAT_DATA_PATH is not set)"
     exit 1
@@ -64,11 +88,37 @@ wine_prefix() {   # dir: a prefix Wine or Proton made (its registry files have W
     return 1
 }
 marker=.titania-prefix   # in a pfx Titania made: Proton converting it later is then recognisable
-case $verb in waitforexitandrun|run|runinprefix) launch=1 ;; *) launch=0 ;; esac
+lower() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
+wine_name() {   # a Wine program name ("regedit", "WINEBOOT.EXE") in lower case without .exe; fails for a path
+    case $1 in */*|*\\*) return 1 ;; esac
+    n=$(lower "$1"); printf '%s' "${n%.exe}"
+}
+wine_runs() {   # NAME ARGS (Wine's command line): true when it runs something in the prefix (creates it)
+    n=$(wine_name "$1") || return 0
+    [ $# -gt 0 ] && shift
+    case $n in
+        wine|wine64) case ${1:--} in -*) return 1 ;; esac; wine_runs "$@" ;;
+        wineboot) case ${1:-} in -k|--kill|-e|--end-session|-s|--shutdown|-f|--force|-h|--help) return 1 ;; esac ;;
+        wineserver|winepath|winecfg|regedit|reg|cmd|control|taskmgr|wineconsole|eject|winemenubuilder|notepad|uninstaller|winetricks) return 1 ;;
+    esac
+    return 0
+}
+case $verb in
+    waitforexitandrun|run|runinprefix)   # a Wine program name (umu: Lutris' `wineboot -k`) as Wine's command line has it
+        if [ $# -gt 0 ] && wine_name "$1" >/dev/null && ! wine_runs "$@"; then launch=0; else launch=1; fi ;;
+    wine) if wine_runs "$wname" "$@"; then launch=1; else launch=0; fi ;;
+    *) launch=0 ;;
+esac
 own_pfx=0
 if [ -z "${TITANIA_PREFIX:-}" ]; then
     pfx=$STEAM_COMPAT_DATA_PATH/pfx
-    if wine_prefix "$pfx"; then
+    [ $wine_self = 1 ] && pfx=$STEAM_COMPAT_DATA_PATH
+    if [ $wine_self = 1 ] && [ "${pfx%/}" = "${HOME:-/nonexistent}/.wine" ] && [ ! -e "$pfx/$marker" ]; then
+        # Wine's default prefix (winetricks' WINEPREFIX default): Titania's prefix inside it, so Wine can still make
+        # (or keep) its own there
+        pfx=${pfx%/}/titania-pfx
+        [ $launch = 1 ] && [ ! -e "$pfx" ] && log "WINEPREFIX is Wine's default prefix: Titania uses $pfx"
+    elif wine_prefix "$pfx"; then
         if [ $launch = 1 ]; then
             if [ -e "$pfx/$marker" ]; then
                 log "warning: $pfx was made by Titania and has since been converted by Proton/Wine; using $STEAM_COMPAT_DATA_PATH/titania-pfx (a fresh prefix: Titania's earlier state stays in pfx, changed by Proton)"
@@ -198,14 +248,187 @@ session() {   # shared: one more program of this prefix; exclusive first: wait f
 
 run() {
     [ $# -gt 0 ] || { log "$verb: no program given"; exit 1; }
+    wine_name "$1" >/dev/null && wine_program "$@"   # a Wine program name (umu passes them on)
     exe=$(to_native "$1") || exit 1
     shift
     exec "$titania" -- "$exe" "$@"
 }
 
+# ---- Wine's command line (files/bin/wine, wine64, wineserver, wineboot, ...; Lutris, winetricks) ----
+wlog() { printf '%s: %s\n' "$wname" "$*" >&2; }
+wine_unsupported() {   # NAME: a Wine program Titania does not have; never hangs
+    case $1 in
+        winecfg|control|taskmgr|wineconsole|eject|winemenubuilder|notepad|uninstaller)
+            wlog "$1 is a Wine program; Titania has none (nothing to do)"; exit 0 ;;
+    esac
+    wlog "$1 is a Wine program; Titania has none (not run)"; exit 1
+}
+rt64=$tool/titania/x86_64/titania rt32=$tool/titania/i386/titania
+ours() { [ "$1/exe" -ef "$rt64" ] || [ "$1/exe" -ef "$rt32" ]; }   # this tool's runtime (also its wine*-preloader hard links)
+nl='
+'
+prefix_pids() {   # [noservice]: the programs of this prefix: this tool's runtimes with TITANIA_PREFIX naming the prefix.
+    # The scan forks only for those runtimes (test's -ef: other users' processes fail the stat). noservice: without the
+    # prefix's services (TITANIA_SERVICE, or the PID the SCM recorded in services/NAME.state), which Wine's
+    # `wineserver -w` does not wait for either
+    want=$(realpath -- "$TITANIA_PREFIX" 2>/dev/null) || return 0
+    svc=' '
+    if [ "${1:-}" = noservice ]; then
+        for f in "$TITANIA_PREFIX"/services/*.state; do   # "type state controls exit specific checkpoint wait pid ..."; 1 = stopped
+            [ -f "$f" ] && read -r _ st _ _ _ _ _ sp _ <"$f" 2>/dev/null && [ "$st" != 1 ] && svc="$svc$sp "
+        done
+    fi
+    for d in /proc/[0-9]*; do
+        p=${d#/proc/}
+        [ "$p" = $$ ] && continue
+        ours "$d" || continue
+        env=$nl$(tr '\0' '\n' <"$d/environ" 2>/dev/null)$nl
+        case $env in *"${nl}TITANIA_PREFIX="*) ;; *) continue ;; esac
+        v=${env#*"${nl}TITANIA_PREFIX="}; v=${v%%"$nl"*}
+        [ -n "$v" ] || continue
+        [ "$v" = "$want" ] || [ "$(cd "$d/cwd" 2>/dev/null && realpath -- "$v" 2>/dev/null)" = "$want" ] || continue
+        if [ "${1:-}" = noservice ]; then
+            case $svc in *" $p "*) continue ;; esac
+            case $env in *"${nl}TITANIA_SERVICE="*) continue ;; esac
+        fi
+        printf '%s\n' "$p"
+    done
+}
+prefix_kill() {   # SIGNAL: every program of the prefix (wineserver -k, wineboot -k/-e/-s), each checked again right before
+    for p in $(prefix_pids); do ours "/proc/$p" && kill "-$1" "$p" 2>/dev/null; done
+    return 0
+}
+prefix_wait() {   # until the programs of the prefix exited (wineserver -w); TITANIA_STEAM_WAIT seconds at most
+    w=${TITANIA_STEAM_WAIT:-120}
+    case $w in ''|*[!0-9]*) w=120 ;; esac
+    t=0
+    while [ -n "$(prefix_pids noservice)" ]; do
+        if [ "$w" != 0 ] && [ $t -ge $((w * 5)) ]; then wlog "programs of $TITANIA_PREFIX still run after ${w}s (TITANIA_STEAM_WAIT)"; return 1; fi
+        sleep 0.2; t=$((t + 1))
+    done
+    return 0
+}
+wine_boot() {   # wineboot [-u|-i|-r|-k|-e|-s|-f]: set the prefix up, or end its programs
+    case ${1:-} in
+        -k|--kill) prefix_kill KILL; exit 0 ;;
+        -e|--end-session|-s|--shutdown|-f|--force) prefix_kill TERM; exit 0 ;;
+        -h|--help) printf 'Usage: wineboot [-u|--update] [-i|--init] [-k|--kill] [-e|--end-session] [-s|--shutdown]\n'; exit 0 ;;
+        ''|-u|--update|-i|--init|-r|--restart) ;;
+        *) wlog "unknown option $1"; exit 1 ;;
+    esac
+    # a process of the prefix sets it up (directories, registry, the builtin programs); hostopen without a
+    # file to open returns at once
+    session
+    "$titania" --builtin hostopen >/dev/null 2>&1
+    if [ -f "$TITANIA_PREFIX/system.reg" ] && [ -f "$TITANIA_PREFIX/user.reg" ]; then
+        # Lutris waits for Wine's third hive file, userdef.reg, before it takes a new prefix as made (Titania
+        # has no such hive: an empty one in Titania's format, never read)
+        [ -e "$TITANIA_PREFIX/userdef.reg" ] || printf 'TITANIA REGISTRY 1 0\n' >"$TITANIA_PREFIX/userdef.reg" 2>/dev/null
+        exit 0
+    fi
+    wlog "could not set up the prefix $TITANIA_PREFIX"; exit 1
+}
+wine_server() {   # wineserver [-k[n]|-w|-p|-f|-d]: Titania has no server; -k and -w act on the prefix's programs
+    [ $# -eq 0 ] && exit 0
+    for a in "$@"; do
+        case $a in
+            -k|--kill) prefix_kill KILL ;;
+            -k[0-9]*) prefix_kill "${a#-k}" ;;
+            --kill=[0-9]*) prefix_kill "${a#--kill=}" ;;
+            -w|--wait) prefix_wait || exit 1 ;;
+            -p*|--persistent*|-f|--foreground|-d*|--debug*) ;;
+            -h|--help) printf 'Usage: wineserver [-k[n]] [-w] (Titania has no server: -k ends, -w waits for the programs of WINEPREFIX)\n'; exit 0 ;;
+            -v|--version) printf 'titania %s (no wineserver)\n' "$(cat "$tool/version" 2>/dev/null)"; exit 0 ;;
+            *) wlog "unknown option $a"; exit 1 ;;
+        esac
+    done
+    exit 0
+}
+wine_winepath() {   # winepath [-u|-w] PATH...: Linux <-> Windows paths of the prefix
+    mode=u rc=0
+    for a in "$@"; do
+        case $a in
+            -u|--unix) mode=u ;;
+            -w|--windows) mode=w ;;
+            -l|--long|-s|--short) mode=l ;;
+            -h|--help) printf 'Usage: winepath [-u|-w|-l|-s] PATH...\n'; exit 0 ;;
+            -*) wlog "unknown option $a"; exit 1 ;;
+            *) case $mode in u) to_native "$a" || rc=1 ;; w) to_windows "$a" ;; l) printf '%s\n' "$a" ;; esac ;;
+        esac
+    done
+    exit $rc
+}
+wine_start() {   # start [/wait] [/unix] [/d DIR] [/b /min /max ...] PROGRAM ARGS: in the background unless /wait
+    wait=0 unix=0 dir=
+    while [ $# -gt 0 ]; do
+        case $(lower "$1") in
+            /wait|-wait) wait=1 ;;
+            /unix|-unix) unix=1; shift; break ;;   # then a Linux path, which may start with /d
+            /d|-d) shift; dir=${1:-} ;;
+            /d?*) case ${1#?} in */*) break ;; esac; dir=${1#??} ;;
+            /affinity|/node) shift ;;
+            /b|/min|/max|/i|/low|/normal|/high|/realtime|/abovenormal|/belownormal|/separate|/shared) ;;
+            /?|/help|-h|--help) printf 'Usage: start [/wait] [/unix] [/d DIR] PROGRAM [ARGS]\n'; exit 0 ;;
+            *) break ;;
+        esac
+        shift
+    done
+    [ $# -gt 0 ] || { wlog "no program given"; exit 1; }
+    if [ -n "$dir" ]; then d=$(to_native "$dir") && cd -- "$d" || { wlog "no directory $dir"; exit 1; }; fi
+    if [ $unix = 1 ]; then exe=$1; else exe=$(to_native "$1") || exit 1; fi
+    shift
+    if [ $wait = 1 ]; then wine_program "$exe" "$@"; fi
+    ( wine_program "$exe" "$@" ) &
+    exit 0
+}
+wine_program() {   # PROGRAM ARGS as Wine runs them: a file, or a program name Wine resolves in system32
+    [ "$1" = "" ] && { shift; wine_boot "$@"; }   # umu-run createprefix: Proton sets the prefix up
+    if n=$(wine_name "$1"); then
+        case $1 in   # a file of that name in the current directory (with an extension: `wine wineboot` run from files/bin is Wine's)
+            *.*) if [ -f "$1" ]; then exe=$(realpath -- "$1"); shift; session; exec "$titania" -- "$exe" "$@"; fi ;;
+        esac
+        shift
+        case $n in
+            wine|wine64) wine_cli "$n" "$@" ;;
+            wineboot) wine_boot "$@" ;;
+            wineserver) wine_server "$@" ;;
+            winepath) wine_winepath "$@" ;;
+            start) wine_start "$@" ;;
+            msiexec|regsvr32|explorer|netsh|schtasks) session; exec "$titania" --builtin "$n" "$@" ;;
+            winecfg|regedit|reg|cmd|control|taskmgr|wineconsole|eject|winemenubuilder|notepad|uninstaller|winetricks) wine_unsupported "$n" ;;
+        esac
+        for d in system32 .; do   # another program of the prefix's Windows directory
+            f=$(ci_path "$drive_c/windows/$d/$n.exe")
+            [ -f "$f" ] && { session; exec "$titania" -- "$f" "$@"; }
+        done
+        wlog "cannot find program $n"; exit 1
+    fi
+    exe=$(to_native "$1") || exit 1
+    shift
+    [ -e "$exe" ] || { wlog "cannot find $exe"; exit 1; }
+    session
+    exec "$titania" -- "$exe" "$@"
+}
+wine_cli() {   # NAME ARGS: Wine's command line under the name it was started as
+    n=$(wine_name "$1") || n=wine
+    [ $# -gt 0 ] && shift
+    case $n in
+        wine|wine64)
+            case ${1:-} in
+                --version) printf 'wine-10.0 (Titania %s)\n' "$(cat "$tool/version" 2>/dev/null)"; exit 0 ;;   # Wine's form (winetricks parses it); 10.0 as ntdll's wine_get_version
+                ''|--help|-h) printf 'Usage: %s PROGRAM [ARGS...]   (Titania %s; WINEPREFIX is the prefix)\n' "$n" "$(cat "$tool/version" 2>/dev/null)" >&2
+                    [ -n "${1:-}" ]; exit $? ;;
+                -*) wlog "unknown option $1"; exit 1 ;;
+            esac
+            wine_program "$@" ;;
+        *) wine_program "$n" "$@" ;;
+    esac
+}
+
 case $verb in
     waitforexitandrun) session wait; run "$@" ;;
     run|runinprefix) session; run "$@" ;;
+    wine) wine_cli "$wname" "$@" ;;
     getcompatpath) [ $# -ge 1 ] || { log "getcompatpath: no path"; exit 1; }; to_windows "$1" ;;
     getnativepath) [ $# -ge 1 ] || { log "getnativepath: no path"; exit 1; }; to_native "$1" ;;
     *) log "Need a verb."; exit 1 ;;

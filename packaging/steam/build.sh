@@ -16,6 +16,8 @@
 #   Titania-<version>/titania/x86_64/wine64-preloader     a hard link of titania (EOS Easy Anti-Cheat, docs/ANTICHEAT.md)
 #   Titania-<version>/titania/i386/wine-preloader         the same for the 32-bit runtime
 #   Titania-<version>/titania/i386/wine64-preloader       the 64-bit runtime (a 32-bit bootstrapper's 64-bit game)
+#   Titania-<version>/files/bin/wine              Wine's command line (Lutris' Proton versions, winetricks), with
+#                                                  wine64, wineserver, wineboot, ... as links to it (docs/STEAM.md)
 #   Titania-<version>/titania/{dxvk,vkd3d-proton}  Titania's own Direct3D layers (make deps)
 #   Titania-<version>/titania/ffmpeg/i386          Titania's 32-bit FFmpeg, GPL-2.0-or-later (make deps)
 #   Titania-<version>/titania/dxvk-nvapi           Titania's own dxvk-nvapi with its licence (make deps)
@@ -107,6 +109,10 @@ do_build() {
         ln -f "$tmp/titania/x86_64/titania" "$tmp/titania/i386/wine64-preloader"
     fi
     cpf "$here/proton" "$tmp/proton" 755
+    # Wine's command line where Lutris looks for a Proton build's Wine (docs/STEAM.md)
+    mkdir -p "$tmp/files/bin"
+    cpf "$here/wine" "$tmp/files/bin/wine" 755
+    for w in wine64 wineserver wineboot winepath msiexec regedit winecfg; do ln -sf wine "$tmp/files/bin/$w"; done
     cpf "$here/toolmanifest.vdf" "$tmp/toolmanifest.vdf" 644
     # literal substitution (no sed: & | and the like in DISPLAY_NAME stay as they are)
     TT_NAME=$NAME TT_DISPLAY=$DISPLAY_NAME awk '

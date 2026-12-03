@@ -1,0 +1,9 @@
+#!/bin/sh
+# files/bin/wine of the Steam tool, and its siblings (wine64, wineserver, wineboot, winepath, msiexec, regedit,
+# winecfg: links to this file): Wine's command line for programs that look for a Proton build's Wine, such as
+# Lutris (its Proton versions need files/bin/wine; docs/STEAM.md) and winetricks. The tool's `proton` script
+# does the work (its `wine` verb), with the prefix WINEPREFIX names, mapped as umu's.
+# (the links dispatch by the name they were started as; the tool is found through them, also from a link elsewhere)
+self=$(readlink -f -- "$0" 2>/dev/null) || self=$0
+tool=$(CDPATH= cd -- "$(dirname -- "$self")/../.." && pwd) || exit 1
+exec "$tool/proton" wine "${0##*/}" "$@"

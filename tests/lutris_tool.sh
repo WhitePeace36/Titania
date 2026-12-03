@@ -1,0 +1,172 @@
+#!/bin/sh
+# The Steam tool as a Lutris "Proton version" (docs/STEAM.md, "Lutris"): files/bin/wine and its siblings (Wine's
+# command line into the tool's runtime, packaging/steam/wine + the proton script's `wine` verb), Wine's program
+# names through the proton verbs (as umu passes them on), and Lutris' own code (util/wine/proton.py and the prefix
+# handling of runners/commands/wine.py) against the built tool, when Lutris is installed.
+# Run from the repository root: tests/lutris_tool.sh [build-dir]. Prints LUTRIS TOOL OK.
+cd "$(dirname "$0")/.." || exit 1
+B=${1:-build}
+case $B in /*) ;; *) B=$PWD/$B ;; esac
+T=$(mktemp -d) || exit 1
+trap 'rm -rf "$T"' EXIT
+fails=0
+ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); fi; }
+export HOME=$T/home XDG_DATA_HOME=$T/data XDG_CACHE_HOME=$T/cache XDG_CONFIG_HOME=$T/config TITANIA_VCREDIST=0 TITANIA_IMAGE_CACHE=0
+unset TITANIA_SHORTCUTS TITANIA_PREFIX TITANIA_LOG PROTON_LOG UMU_ID PROTON_DISABLE_LSTEAMCLIENT STEAM_RUNTIME SteamAppId SteamGameId \
+    STEAM_COMPAT_DATA_PATH WINEPREFIX TITANIA_USERNAME TITANIA_STEAM_WAIT
+mkdir -p "$HOME"
+B32=${B%/build}/build32
+NAME=Titania-9.9-lutris
+# where Lutris looks for Proton versions: its wine runner directory (settings.WINE_DIR)
+OUT=$T/data/lutris/runners/wine
+BUILD=$B BUILD32=$B32 DEPS=$T/deps VERSION=9.9-lutris sh packaging/steam/build.sh build "$OUT" >"$T/build.log" 2>&1
+ck "build succeeds" '[ $? -eq 0 ] || { cat "$T/build.log"; false; }'
+P=$OUT/$NAME
+ck "files/bin/wine and its siblings (links to it)" '[ -x "$P/files/bin/wine" ] && for w in wine64 wineserver wineboot winepath msiexec regedit winecfg; do
+    [ -L "$P/files/bin/$w" ] && [ "$(readlink "$P/files/bin/$w")" = wine ] || exit 1; done'
+W=$P/files/bin
+
+# ---- Lutris' own code (python3 -I, HOME and XDG in scratch; umu-run is a stand-in handing the tool what umu does:
+# STEAM_COMPAT_DATA_PATH=WINEPREFIX, pfx -> ., `proton $PROTON_VERB EXE ARGS`, createprefix as EXE "") ----
+mkdir -p "$T/bin"
+cat >"$T/bin/umu-run" <<'EOF'
+#!/bin/sh
+export STEAM_COMPAT_DATA_PATH=$WINEPREFIX UMU_ID=${GAMEID:-umu-default}
+mkdir -p "$WINEPREFIX" && { [ -e "$WINEPREFIX/pfx" ] || ln -s . "$WINEPREFIX/pfx"; }
+exe=${1-}; [ "$exe" = createprefix ] && exe=
+[ $# -gt 0 ] && shift
+printf '%s [%s] %s\n' "${PROTON_VERB:-waitforexitandrun}" "$exe" "$*" >>"$UMU_TRACE"
+exec "$PROTONPATH/proton" "${PROTON_VERB:-waitforexitandrun}" "$exe" "$@"
+EOF
+chmod 755 "$T/bin/umu-run"
+cat >"$T/lutris.py" <<'EOF'
+import os, sys
+import gi
+gi.require_version("Gtk", "3.0"); gi.require_version("Gdk", "3.0")
+from lutris.util.wine import proton
+name, prefix, step = sys.argv[1], sys.argv[2], sys.argv[3]
+if step == "versions":
+    print("version=%s" % (proton.get_proton_versions().get(name) or ""))
+    wine = proton.get_proton_wine_path(name)   # the maintainer's bug: MissingExecutableError
+    print("wine=%s proton=%s" % (wine, proton.is_proton_path(wine)))
+elif step == "prefix":
+    from lutris.runners.commands.wine import create_prefix, winekill
+    wine = proton.get_proton_wine_path(name)
+    create_prefix(prefix, wine_path=wine, arch="win64")
+    winekill(prefix, wine_path=wine)
+    print("prefix done")
+elif step == "registry":   # what a launch's prelaunch writes into the prefix (Wine's registry format, user.reg)
+    from lutris.util.wine.prefix import WinePrefixManager
+    m = WinePrefixManager(prefix)
+    m.set_dpi(120)
+    m.clear_registry_subkeys("HKEY_CURRENT_USER/Software/Wine/Drivers", ["Audio", "Graphics"])
+    m.set_crash_dialogs(False)
+    m.create_user_symlinks()
+    print("registry done")
+EOF
+lut() { timeout 120 env PATH="$T/bin:$PATH" UMU_TRACE=$T/umu.trace python3 -I "$T/lutris.py" "$NAME" "$@" 2>"$T/lutris.err"; }
+L=$T/lutris-pfx
+if python3 -I -c 'import lutris.util.wine.proton' >/dev/null 2>&1; then
+    out=$(lut "$L" versions)
+    ck "Lutris lists the tool as a Proton version (util/wine/proton.py)" 'printf "%s\n" "$out" | grep -qx "version=$P" || { echo "$out"; tail -5 "$T/lutris.err"; false; }'
+    ck "Lutris finds its wine (files/bin/wine), a Proton path (maintainer bug: MissingExecutableError)" 'printf "%s\n" "$out" | grep -qx "wine=$P/files/bin/wine proton=True"'
+    out=$(lut "$L" prefix)
+    ck "Lutris makes the prefix through umu (createprefix: run \"\"), Titania's system.reg, user.reg (setup_defaults then rewrites it in Wine's format)" 'grep -qx "run \[\] " "$T/umu.trace" && head -1 "$L/system.reg" | grep -q "^TITANIA REGISTRY" &&
+        [ -f "$L/user.reg" ] && [ -f "$L/userdef.reg" ] && [ -d "$L/drive_c/windows/system32" ] || { cat "$T/umu.trace"; tail -5 "$T/lutris.err"; false; }'
+    ck "Lutris takes the prefix as made (userdef.reg: no wait, no error)" '! grep -q "exited unexpectedly\|No user.reg" "$T/lutris.err"'
+    ck "Lutris' winekill: umu-run wineboot -k, ends without error" 'grep -qx "runinprefix \[wineboot\] -k" "$T/umu.trace" && printf "%s\n" "$out" | grep -q "prefix done"'
+    if [ -f "$B/tests/regenv.exe" ]; then
+        env WINEPREFIX="$L" "$W/wine" "$B/tests/regenv.exe" setuser >/dev/null 2>&1
+        ck "Lutris rewrites user.reg in Wine's format (prelaunch)" 'lut "$L" registry >/dev/null && head -1 "$L/user.reg" | grep -q "^WINE REGISTRY"'
+        ck "Titania still reads the user's registry after Lutris rewrote it" '[ "$(env WINEPREFIX="$L" "$W/wine" "$B/tests/regenv.exe" get RE_DIR 2>/dev/null | tr -d "\r")" = "RE_DIR=C:\\re" ]'
+        env WINEPREFIX="$L" "$W/wine" "$B/tests/regenv.exe" setuser >/dev/null 2>&1
+        ck "Lutris reads Titania's user.reg again (after Titania wrote it), Titania after that" 'head -1 "$L/user.reg" | grep -q "^TITANIA REGISTRY" && lut "$L" registry >/dev/null &&
+            [ "$(env WINEPREFIX="$L" "$W/wine" "$B/tests/regenv.exe" get RE_DIR 2>/dev/null | tr -d "\r")" = "RE_DIR=C:\\re" ]'
+    fi
+else
+    echo "skip: Lutris is not installed (python3 -I cannot import lutris): its path rules checked by hand"
+    ck "Lutris' path rules: <tool>/proton is a file, <tool>/files/bin/wine exists" '[ -f "$P/proton" ] && [ -e "$P/files/bin/wine" ]'
+fi
+
+# ---- Wine's command line, in scratch prefixes ----
+X=$T/pfx
+ck "wine --version: Wine's form (winetricks), Titania's version, exit 0" 'env WINEPREFIX="$X" "$W/wine" --version | grep -qx "wine-10.0 (Titania 9.9-lutris)"'
+mkdir -p "$T/elsewhere" && ln -s "$W/wine" "$T/elsewhere/wine" && ln -s "$W/winepath" "$T/elsewhere/winepath"
+ck "files/bin/wine and winepath through links elsewhere (~/bin/wine)" '"$T/elsewhere/wine" --version | grep -q "^wine-" && [ "$(env WINEPREFIX="$X" "$T/elsewhere/winepath" -w /usr)" = "Z:\\usr" ]'
+ck "wine without a program: usage, exit 1, no prefix" '! env WINEPREFIX="$X" "$W/wine" 2>/dev/null && [ ! -e "$X" ]'
+ck "wineserver/winepath/wineboot -k on a missing prefix create nothing" 'env WINEPREFIX="$X" "$W/wineserver" -k && env WINEPREFIX="$X" "$W/wineserver" -w &&
+    env WINEPREFIX="$X" "$W/wineboot" -k && env WINEPREFIX="$X" "$W/winepath" -w /tmp >/dev/null && [ ! -e "$X" ]'
+ck "wineboot -u sets the prefix up (WINEPREFIX itself, Titania's registry)" 'env WINEPREFIX="$X" "$W/wineboot" -u && head -1 "$X/system.reg" | grep -q "^TITANIA REGISTRY" &&
+    [ -f "$X/user.reg" ] && [ -f "$X/drive_c/windows/system32/msiexec.exe" ] && [ -f "$X/.titania-prefix" ]'
+ck "wine wineboot -k from files/bin: Wine's wineboot, not the file there" '(cd "$W" && env WINEPREFIX="$X" "$W/wine" wineboot -k)'
+ck "wineboot with an unknown option fails" '! env WINEPREFIX="$X" "$W/wineboot" --frob 2>/dev/null'
+if [ -f "$B/tests/hello.exe" ]; then
+    out=$(env WINEPREFIX="$X" "$W/wine" "$B/tests/hello.exe" "a b" c 2>"$T/err"); rc=$?
+    ck "wine PROGRAM ARGS: exit code, arguments, Windows user steamuser (as the proton verbs)" '[ $rc -eq 7 ] && printf "%s\n" "$out" | grep -q "arg\[1\]=a b" &&
+        printf "%s\n" "$out" | grep -q "arg\[2\]=c" && printf "%s\n" "$out" | grep -q "user=steamuser " || { echo "rc=$rc"; cat "$T/err"; false; }'
+    dos=Z:$(printf '%s' "$B/tests/hello.exe" | tr / '\\')
+    out=$(env WINEPREFIX="$X" "$W/wine64" "$dos" x 2>"$T/err"); rc=$?
+    ck "wine64 with a DOS path" '[ $rc -eq 7 ] && printf "%s\n" "$out" | grep -q "arg\[1\]=x"'
+    out=$(cd "$B/tests" && env WINEPREFIX="$X" "$W/wine" hello.exe y 2>"$T/err"); rc=$?
+    ck "wine NAME.exe in the current directory" '[ $rc -eq 7 ] && printf "%s\n" "$out" | grep -q "arg\[1\]=y"'
+    out=$(env WINEPREFIX="$X" "$W/wine" start /wait /unix "$B/tests/hello.exe" z 2>"$T/err"); rc=$?
+    ck "wine start /wait /unix: runs, exit code" '[ $rc -eq 7 ] && printf "%s\n" "$out" | grep -q "arg\[1\]=z"'
+    out=$(env -u WINEPREFIX "$W/wine" "$B/tests/hello.exe" 2>"$T/err")
+    ck "no WINEPREFIX: Titania's default prefix (not ~/.wine)" '[ -d "$HOME/.local/share/titania/default/drive_c" ] && [ ! -e "$HOME/.wine" ]'
+fi
+ck "winepath -w / -u: the prefix's drive_c is C:" '[ "$(env WINEPREFIX="$X" "$W/winepath" -w "$X/drive_c/a b")" = "C:\\a b" ] &&
+    [ "$(env WINEPREFIX="$X" "$W/winepath" -u "C:\\windows")" = "$X/drive_c/windows" ] && [ "$(env WINEPREFIX="$X" "$W/wine" winepath -w /usr)" = "Z:\\usr" ]'
+ck "regedit (no registry editor): clear message, exit 1, never hangs" 'printf "REGEDIT4\n" >"$T/x.reg"; ! env WINEPREFIX="$X" timeout 10 "$W/regedit" /S "$T/x.reg" 2>"$T/err" && grep -q "Titania has none" "$T/err"'
+ck "winecfg: message, exit 0" 'env WINEPREFIX="$X" timeout 10 "$W/winecfg" 2>"$T/err" && grep -q "nothing to do" "$T/err"'
+ck "wine cmd: not run, exit 1" '! env WINEPREFIX="$X" timeout 10 "$W/wine" cmd /c echo x 2>/dev/null'
+ck "wine of a missing program: exit 1" '! env WINEPREFIX="$X" "$W/wine" nosuchprogram 2>/dev/null && ! env WINEPREFIX="$X" "$W/wine" /nonexistent/x.exe 2>/dev/null'
+ck "wine netsh: the builtin program by name" 'env WINEPREFIX="$X" timeout 30 "$W/wine" netsh interface show interface 2>/dev/null | grep -q "Interface Name"'
+ck "wine netsh: its stub deleted from the prefix is put back" 'rm -f "$X/drive_c/windows/system32/netsh.exe" && env WINEPREFIX="$X" timeout 30 "$W/wine" netsh interface show interface 2>/dev/null | grep -q "Interface Name"'
+ck "titania --builtin: an unknown or internal name refused" '! "$P/titania/x86_64/titania" --builtin nosuch 2>/dev/null && ! "$P/titania/x86_64/titania" --builtin titaniasetup 2>/dev/null &&
+    ! "$P/titania/x86_64/titania" --builtin 2>/dev/null'
+ck "WINEPREFIX=~/.wine (Wine's default, winetricks'): Titania's prefix in titania-pfx inside, none of Wine's files" 'env WINEPREFIX="$HOME/.wine" "$W/wineboot" -u 2>/dev/null &&
+    [ -f "$HOME/.wine/titania-pfx/system.reg" ] && [ ! -e "$HOME/.wine/system.reg" ] && [ ! -e "$HOME/.wine/drive_c" ] &&
+    [ "$(env WINEPREFIX="$HOME/.wine/" "$W/winepath" -u "C:\\x")" = "$HOME/.wine/titania-pfx/drive_c/x" ]'
+# a Wine/Proton prefix in WINEPREFIX (a Lutris game that ran with Wine before) is left alone, as the proton verbs do
+WP=$T/wine-pfx; mkdir -p "$WP/drive_c" && printf 'WINE REGISTRY Version 2\n' >"$WP/system.reg"
+ck "WINEPREFIX holding a Wine prefix: titania-pfx, Wine's registry untouched" 'env WINEPREFIX="$WP" "$W/wineboot" -u 2>/dev/null && [ -f "$WP/titania-pfx/system.reg" ] &&
+    [ "$(cat "$WP/system.reg")" = "WINE REGISTRY Version 2" ] && [ ! -e "$WP/user.reg" ]'
+ck "winepath follows the same mapping" '[ "$(env WINEPREFIX="$WP" "$W/winepath" -u "C:\\x")" = "$WP/titania-pfx/drive_c/x" ]'
+
+# Wine's program names through the proton verbs (umu passes them on as the program)
+U=$T/umu-pfx; mkdir -p "$U" && ln -s . "$U/pfx"
+ck "proton run \"\" (umu-run createprefix) sets the prefix up" 'env STEAM_COMPAT_DATA_PATH="$U" "$P/proton" run "" && [ -f "$U/system.reg" ] && [ -f "$U/userdef.reg" ]'
+ck "proton runinprefix wineboot -k / run wineserver -w on a missing prefix (Lutris' Stop): nothing created" 'env STEAM_COMPAT_DATA_PATH="$T/none" "$P/proton" runinprefix wineboot -k &&
+    env STEAM_COMPAT_DATA_PATH="$T/none" "$P/proton" run wineserver -w && [ ! -e "$T/none" ]'
+ck "proton runinprefix wineboot -k / wineserver -w: exit 0" 'env STEAM_COMPAT_DATA_PATH="$U" "$P/proton" runinprefix wineboot -k && env STEAM_COMPAT_DATA_PATH="$U" "$P/proton" run wineserver -w'
+ck "proton run regedit /S: not run, exit 1 (Lutris' set_regedit)" '! env STEAM_COMPAT_DATA_PATH="$U" timeout 10 "$P/proton" run regedit /S "$T/x.reg" 2>/dev/null'
+ck "proton run winetricks (umu without protonfixes): exit 1" '! env STEAM_COMPAT_DATA_PATH="$U" timeout 10 "$P/proton" waitforexitandrun winetricks -q vcrun2019 2>/dev/null'
+ck "the wrapper and umu's layout name the same prefix" '[ "$(env WINEPREFIX="$U" "$W/winepath" -u "C:\\x")" = "$U/drive_c/x" ]'
+
+# wineserver -k / -w and wineboot -k act on the programs of the prefix only
+running() { for d in /proc/[0-9]*; do tr '\0' '\n' <"$d/environ" 2>/dev/null | grep -qx "TITANIA_PREFIX=$1" && return 0; done; return 1; }
+if [ -f "$B/tests/process.exe" ]; then
+    O=$T/other-pfx
+    env WINEPREFIX="$O" "$W/wine" start /unix "$B/tests/process.exe" child sleep
+    env WINEPREFIX="$X" "$W/wine" start /unix "$B/tests/process.exe" child sleep; rc=$?
+    ck "wine start: returns at once" '[ $rc -eq 0 ]'
+    n=0; until running "$X" && running "$O" || [ $n -ge 100 ]; do sleep 0.1; n=$((n+1)); done   # both started (10 s at most)
+    t0=$(date +%s)
+    env WINEPREFIX="$X" TITANIA_STEAM_WAIT=1 "$W/wineserver" -w 2>"$T/err"; rc=$?
+    ck "wineserver -w waits for a running program, gives up after TITANIA_STEAM_WAIT, logged" '[ $rc -eq 1 ] && [ $(( $(date +%s) - t0 )) -ge 1 ] && grep -q "still run" "$T/err"'
+    ck "wineserver -k ends it, -w then returns" 'env WINEPREFIX="$X" "$W/wineserver" -k && env WINEPREFIX="$X" TITANIA_STEAM_WAIT=10 "$W/wineserver" -w'
+    ck "another prefix's program is untouched" '! env WINEPREFIX="$O" TITANIA_STEAM_WAIT=1 "$W/wineserver" -w 2>/dev/null'
+    env WINEPREFIX="$O" "$W/wineboot" -k
+    ck "wineboot -k ends that one" 'env WINEPREFIX="$O" TITANIA_STEAM_WAIT=10 "$W/wineserver" -w'
+fi
+# an installed service runs until stopped: as in Wine, `wineserver -w` does not wait for it (-k still ends it)
+if [ -f "$B/tests/services.exe" ]; then
+    out=$(env WINEPREFIX="$X" timeout 60 "$W/wine" "$B/tests/services.exe" install-svc 2>"$T/err")
+    t0=$(date +%s)
+    ck "wineserver -w returns at once while only a service of the prefix runs" 'printf "%s\n" "$out" | grep -q "RUNNING" && running "$X" &&
+        env WINEPREFIX="$X" TITANIA_STEAM_WAIT=20 "$W/wineserver" -w && [ $(( $(date +%s) - t0 )) -lt 10 ] || { echo "$out"; tail -3 "$T/err"; false; }'
+    ck "wineserver -k ends the service" 'env WINEPREFIX="$X" "$W/wineserver" -k && n=0 && while running "$X" && [ $n -lt 50 ]; do sleep 0.1; n=$((n+1)); done && ! running "$X"'
+fi
+
+[ $fails -eq 0 ] && echo "LUTRIS TOOL OK"
+exit $fails

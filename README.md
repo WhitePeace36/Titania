@@ -166,7 +166,9 @@ run, without `make deps` Direct3D falls back to an installed Proton's (it warns 
 Restart Steam and pick "Titania" in a game's Properties > Compatibility. The tool directory is
 self-contained (both runtimes, Titania's DXVK/VKD3D-Proton, a Proton-compatible `proton` entry
 point); each game gets its own prefix in `steamapps/compatdata/<appid>/pfx` (`titania-pfx` when Proton
-already made a prefix there). umu-launcher: `PROTONPATH=<tool directory> umu-run game.exe`. It is a
+already made a prefix there). umu-launcher: `PROTONPATH=<tool directory> umu-run game.exe`. Lutris: link
+the tool directory into `~/.local/share/lutris/runners/wine/` and pick it as the Wine version (its
+`files/bin/wine` takes Wine's command line). It is a
 native build that runs outside the Steam Linux Runtime. Details, knobs (`PROTON_LOG=1`, ...) and Lutris:
 [docs/STEAM.md](docs/STEAM.md).
 

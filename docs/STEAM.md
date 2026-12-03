@@ -37,6 +37,7 @@ Layout:
 | `proton` | entry point (POSIX `sh`): Steam's verbs, see below |
 | `compatibilitytool.vdf` | registers internal name `Titania-<version>`, display name `Titania <version> (g<commit>)`, windows -> linux |
 | `toolmanifest.vdf` | `"/proton %verb%"`, layer `proton`; no `require_tool_appid` (see "Steam Linux Runtime") |
+| `files/bin/wine` | Wine's command line (Lutris, winetricks; see "Lutris"), with `wine64`, `wineserver`, `wineboot`, `winepath`, `msiexec`, `regedit`, `winecfg` as links to it |
 | `titania/{x86_64,i386}/` | the runtimes with their `ntdll.so` (the `make install` layout) |
 | `titania/{dxvk,vkd3d-proton}/` | Titania's own DXVK and VKD3D-Proton (`make deps`) |
 | `titania/dxvk-nvapi/` | Titania's own dxvk-nvapi (NVIDIA GPUs) with its MIT `LICENSE` (`make deps`) |
@@ -54,6 +55,7 @@ The verb contract is Proton's (`proton <verb> args`):
 | `getcompatpath PATH` | Linux -> Windows path: inside the prefix's `drive_c` `C:\...`, else `Z:\...` (Z: is `/`) |
 | `getnativepath PATH` | Windows -> Linux path (`C:`, `Z:`, other letters from `dosdevices/`), case resolved by the runtime (`titania --native-path`) |
 | `destroyprefix` | accepted, does nothing |
+| `wine NAME ARGS` | Wine's command line as `files/bin/NAME` takes it (below); not one of Steam's verbs |
 
 `run`/`runinprefix` resolve a Windows program path the same way (`C:\Windows\System32\x.exe` is
 `drive_c/windows/system32/x.exe`). The path verbs and `destroyprefix` create nothing.
@@ -108,7 +110,7 @@ Knobs (Steam launch options, e.g. `PROTON_LOG=1 TITANIA_DEBUG=1 %command%`):
 | `PROTON_DISABLE_LSTEAMCLIENT=1` | no Steam client bridge |
 | every other `TITANIA_*` / `PROTON_*` variable | as documented in README.md |
 
-## umu-launcher and Lutris
+## umu-launcher
 
 ```sh
 PROTONPATH=~/.local/share/Steam/compatibilitytools.d/Titania-<version> \
@@ -126,12 +128,48 @@ Titania's script does not run, so they are never applied to Titania. `PROTONFIXE
 harmless and documents the intent in a Lutris game's environment; umu's `winetricks` verbs
 (`umu-run winetricks ...`) need Proton's `protonfixes/winetricks` and are not supported.
 
-Lutris (checked against Lutris' `util/wine/proton.py`): Lutris lists Proton builds only from its
-own wine runner directory and `steamapps/common`, and expects `files/bin/wine` in them, so Titania
-does not appear in its version list. Use umu directly: in the game's configuration, Runner options >
-Wine version "Custom (select executable below)", custom Wine executable = the `umu-run` binary, and
-under System options > Environment variables `PROTONPATH=<tool directory>` (Lutris keeps a
-`PROTONPATH` it finds there and runs `umu-run` with `PROTON_VERB=waitforexitandrun`).
+## Lutris
+
+Lutris 0.5.22 (checked against its `util/wine/proton.py`, `runners/wine.py`, `runners/commands/wine.py`) lists
+as a "Proton version" every directory with a `proton` file in its wine runner directory
+(`~/.local/share/lutris/runners/wine`) and in Steam's `steamapps/common`, and needs umu-launcher and the
+version's `files/bin/wine` (or `dist/bin/wine`). Steam's `compatibilitytools.d` is not searched: link the tool
+there (`ln -s ~/.local/share/Steam/compatibilitytools.d/Titania-<version> ~/.local/share/lutris/runners/wine/`),
+then pick it as the game's Wine version. What Lutris then does with it:
+
+- The game, `wineboot -k` (stop), `regedit`, `winecfg`, `control`, `taskmgr`, `eject`, the installer's
+  `wineexec` tasks and prefix creation (`umu-run createprefix`, i.e. `proton run ""`) all go through `umu-run`
+  with `PROTONPATH=<tool>`: the `proton` script takes Wine's program names as the program of its verbs and
+  runs them as `files/bin/wine` does (below). Lutris waits for `user.reg`, `system.reg` and `userdef.reg`; the
+  prefix gets an empty `userdef.reg` for that (Titania has no such hive).
+- Lutris edits the prefix itself before every launch: it rewrites `user.reg` in Wine's format (DPI, its
+  `Software\Wine` keys; the values Titania wrote stay, Titania reads the file and writes its own format back)
+  and links `drive_c/users/<login>` to `steamuser`. DXVK, VKD3D-Proton and dxvk-nvapi from Lutris are off
+  with any Proton (Titania brings its own); dgvoodoo2 and "d3d extras" are linked into `system32` when enabled.
+- winetricks (Lutris' own or the system's) runs with `WINE=<tool>/files/bin/wine`; most verbs need `cmd`,
+  `reg` or `regedit`, which Titania does not have, and fail with a message.
+- Lutris' `WINEDLLOVERRIDES` is not read (Titania's is `TITANIA_DLLOVERRIDES`).
+
+`files/bin/wine` and its links run the tool's `proton` script (`proton wine NAME ARGS`). The prefix is
+`WINEPREFIX`, mapped as umu's (a Wine/Proton prefix there is left alone: `titania-pfx` inside it), else
+`STEAM_COMPAT_DATA_PATH`'s, else Titania's default prefix (never `~/.wine`); `WINEPREFIX=~/.wine` (winetricks'
+default) gets Titania's prefix in `~/.wine/titania-pfx`, so Wine can still make its own there. Any other `WINEPREFIX`
+that does not exist yet becomes a Titania prefix, as Wine would make one there. The Windows user is `steamuser`.
+
+| Command | Titania |
+|---|---|
+| `wine PROGRAM ARGS`, `wine64 ...` | runs PROGRAM (a Linux or DOS path, or a name in the current directory or the prefix's `C:\windows\system32`) |
+| `wine --version` / `--help` | `wine-10.0 (Titania <version>)` (Wine's form, for winetricks) / usage |
+| `wine start [/wait] [/unix] [/d DIR] PROGRAM ARGS` | in the background unless `/wait` |
+| `msiexec`, `regsvr32`, `explorer`, `netsh`, `schtasks` | Titania's builtin programs (`titania --builtin NAME ARGS`) |
+| `wineboot`, `-u`, `-i`, `-r`, `proton run ""` | sets the prefix up (directories, registry, builtin programs) |
+| `wineboot -k` / `-e`, `-s` | SIGKILL / SIGTERM to the prefix's programs |
+| `wineserver -k[n]` | signal n (default SIGKILL) to the prefix's programs: this tool's runtimes whose `TITANIA_PREFIX` is the prefix (programs an older `Titania-<version>` tool started are not matched) |
+| `wineserver -w` | waits until they exited, the prefix's services excepted as in Wine, `TITANIA_STEAM_WAIT` seconds at most (default 120, 0 = no limit; then exit 1) |
+| `wineserver` (other options) | accepted, exit 0: Titania has no server |
+| `winepath -u` / `-w PATH` | Windows -> Linux / Linux -> Windows path of the prefix |
+| `winecfg`, `control`, `taskmgr`, `wineconsole`, `eject`, `notepad`, ... | Wine's programs: a message, exit 0 |
+| `regedit`, `reg`, `cmd`, `winetricks` | a message, exit 1 (no `.reg` import yet) |
 
 ## Steam Linux Runtime (container build)
 
