@@ -1124,6 +1124,29 @@ static void test_impersonation(void)
         /* a primary token is no impersonation token */
         SetLastError(0xdeadbeef); CHECK(!CheckTokenMembership(proc, bu, &member) && GetLastError() == ERROR_NO_IMPERSONATION_TOKEN);
         SetLastError(0xdeadbeef); CHECK(!CheckTokenMembership((HANDLE)0xdead0, bu, &member) && GetLastError() == ERROR_INVALID_HANDLE);
+        /* CheckTokenMembershipEx (kernelbase only). Bug: it was missing, and on i386 the import stub returned without
+         * popping its 16 argument bytes (GameInputRedist.dll crashed); the esp check pins the stdcall cleanup */
+        BOOL (WINAPI *ctm_ex)(HANDLE, PSID, DWORD, BOOL *) = (void *)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "CheckTokenMembershipEx");
+        CHECK(ctm_ex && !GetProcAddress(GetModuleHandleA("kernel32.dll"), "CheckTokenMembershipEx"));
+        if (ctm_ex) {
+            member = FALSE; CHECK(ctm_ex(t, bu, 0, &member) && member);
+            member = FALSE; CHECK(ctm_ex(NULL, bu, 1 /* CTMF_INCLUDE_APPCONTAINER */, &member) && member);
+            member = FALSE; CHECK(ctm_ex(t, bu, 3 /* | CTMF_INCLUDE_LPAC */, &member) && member);
+            PSID sys = NULL; CHECK(ConvertStringSidToSidA("SY", &sys));
+            member = TRUE; CHECK(ctm_ex(t, sys, 0, &member) && !member);
+            LocalFree(sys);
+            member = TRUE; SetLastError(0xdeadbeef); CHECK(!ctm_ex(t, bu, 4, &member) && GetLastError() == ERROR_INVALID_PARAMETER && !member);
+            SetLastError(0xdeadbeef); CHECK(!ctm_ex(proc, bu, 0, &member) && GetLastError() == ERROR_NO_IMPERSONATION_TOKEN);
+            SetLastError(0xdeadbeef); CHECK(!ctm_ex((HANDLE)0xdead0, bu, 0, &member) && GetLastError() == ERROR_INVALID_HANDLE);
+            SetLastError(0xdeadbeef); CHECK(!ctm_ex(t, bu, 0, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+#ifndef _WIN64
+            void *esp0, *esp1;
+            __asm__ volatile("movl %%esp, %0" : "=r"(esp0));
+            for (int i = 0; i < 4; i++) ctm_ex(t, bu, 0, &member);
+            __asm__ volatile("movl %%esp, %0" : "=r"(esp1));
+            CHECK(esp0 == esp1);
+#endif
+        }
         LocalFree(bu);
     }
     CHECK(tok_dword((HANDLE)(LONG_PTR)-5, TokenType) == TokenImpersonation && tok_dword((HANDLE)(LONG_PTR)-6, TokenType) == TokenImpersonation);

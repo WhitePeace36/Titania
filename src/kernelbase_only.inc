@@ -55,6 +55,7 @@
 "CharUpperW",
 "CheckGroupPolicyEnabled",
 "CheckTokenMembership",
+"CheckTokenMembershipEx",
 "ChrCmpIA",
 "ChrCmpIW",
 "CompareObjectHandles",

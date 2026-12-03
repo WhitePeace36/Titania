@@ -862,6 +862,18 @@ static WINAPI BOOL tt_CheckTokenMembership(HANDLE t, const void *sid, BOOL *is)
     return TRUE;
 }
 
+/* CheckTokenMembershipEx (kernelbase, Windows 8): CheckTokenMembership with flags. CTMF_INCLUDE_APPCONTAINER (1)
+ * and CTMF_INCLUDE_LPAC (2) only widen the check for AppContainer tokens, which Titania does not create; other bits
+ * are ERROR_INVALID_PARAMETER.
+ * Bug: it was missing; GameInputRedist.dll (32-bit) called the import stub, which cannot know the stdcall argument
+ * bytes of a function Wine's specs do not list, so it returned without popping its 16 bytes and the caller ran on
+ * with a shifted stack (a NULL read at gameinputredist.dll+0x586e4). */
+static WINAPI BOOL tt_CheckTokenMembershipEx(HANDLE t, const void *sid, DWORD flags, BOOL *is)
+{
+    if (flags & ~3u) { if (is) *is = FALSE; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return tt_CheckTokenMembership(t, sid, is);
+}
+
 /* ------------------------------------------------------------------ privileges */
 
 static WINAPI BOOL tt_LookupPrivilegeValueW(const WCHAR *sys, const WCHAR *name, DWORD *luid)
@@ -4170,7 +4182,7 @@ TT_EXPORTS("advapi32", security,
     TT_X(GetSecurityDescriptorSacl), TT_X(GetSecurityDescriptorOwner), TT_X(GetSecurityDescriptorGroup), TT_X(GetSecurityDescriptorControl), TT_X(SetSecurityDescriptorControl), TT_X(MakeSelfRelativeSD), TT_X(BuildTrusteeWithSidW), TT_X(BuildTrusteeWithNameW), TT_X(BuildExplicitAccessWithNameW), TT_X(GetTrusteeFormW), TT_X(GetTrusteeNameW), TT_X(BuildTrusteeWithSidA), TT_X(BuildTrusteeWithNameA), TT_X(BuildExplicitAccessWithNameA), TT_X(GetTrusteeFormA), TT_X(GetTrusteeNameA), TT_X(GetTrusteeTypeW), TT_X(GetTrusteeTypeA), TT_X(BuildSecurityDescriptorW), TT_X(MapGenericMask), TT_X(AccessCheck), TT_X(CreatePrivateObjectSecurity), TT_X(CreatePrivateObjectSecurityEx), TT_X(CreatePrivateObjectSecurityWithMultipleInheritance), TT_X(DestroyPrivateObjectSecurity), TT_X(GetPrivateObjectSecurity), TT_X(SetPrivateObjectSecurity), TT_X(SetPrivateObjectSecurityEx), TT_X(AccessCheckByType), TT_X(AccessCheckByTypeResultList), TT_X(AddConditionalAce), TT_X(CreateRestrictedToken), TT_X(ImpersonateAnonymousToken), TT_X(ImpersonateNamedPipeClient), TT_X(LogonUserW), TT_X(CreateProcessAsUserW), TT_X(CreateProcessWithTokenW), TT_X(LsaOpenPolicy), TT_X(LsaClose), TT_X(LsaFreeMemory), TT_X(LsaAddAccountRights), TT_X(LsaRemoveAccountRights), TT_X(LsaEnumerateAccountRights), TT_X(LsaNtStatusToWinError), TT_X(RegisterEventSourceA), TT_X(ReportEventA),
     TT_X(OpenProcessToken), TT_X(OpenThreadToken), TT_X(DuplicateTokenEx), TT_X(DuplicateToken), TT_X(ImpersonateSelf),
     TT_X(RevertToSelf), TT_X(SetThreadToken), TT_X(ImpersonateLoggedOnUser), TT_X(GetTokenInformation), TT_X(SetTokenInformation),
-    TT_X(CheckTokenMembership), TT_X(LookupPrivilegeValueW), TT_X(LookupPrivilegeValueA), TT_X(LookupPrivilegeNameW),
+    TT_X(CheckTokenMembership), TT_X(CheckTokenMembershipEx), TT_X(LookupPrivilegeValueW), TT_X(LookupPrivilegeValueA), TT_X(LookupPrivilegeNameW),
     TT_X(AdjustTokenPrivileges), TT_X(PrivilegeCheck), TT_X(AllocateAndInitializeSid), TT_X(FreeSid), TT_X(InitializeSid),
     TT_X(GetSidLengthRequired), TT_X(GetLengthSid), TT_X(IsValidSid), TT_X(EqualSid), TT_X(EqualPrefixSid), TT_X(CopySid),
     TT_X(GetSidSubAuthority), TT_X(GetSidSubAuthorityCount), TT_X(GetSidIdentifierAuthority), TT_X(IsWellKnownSid),
