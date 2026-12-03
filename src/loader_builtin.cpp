@@ -49,7 +49,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "winmm", "user32" }, { "mmdevapi", "user32" }, { "avrt", "user32" }, { "ksuser", "user32" }, { "httpapi", "user32" }, { "msacm32", "user32" }, { "dsound", "user32" }, { "quartz", "user32" }, { "qedit", "user32" }, { "hid", "user32" }, { "winusb", "user32" }, { "xinput1_1", "user32" },
     { "xinput1_2", "user32" }, { "xinput1_3", "user32" }, { "xinput1_4", "user32" }, { "xinput9_1_0", "user32" },
     /* network and web */
-    { "ws2_32", "user32" }, { "wsock32", "user32" }, { "mswsock", "user32" }, { "iphlpapi", "user32" }, { "sensapi", "user32" }, { "qwave", "user32" }, { "winhttp", "user32" },
+    { "ws2_32", "user32" }, { "wsock32", "user32" }, { "mswsock", "user32" }, { "iphlpapi", "user32" }, { "sensapi", "user32" }, { "qwave", "user32" }, { "rasapi32", "user32" }, { "winhttp", "user32" },
     { "wininet", "user32" }, { "urlmon", "user32" }, { "rpcrt4", "user32" },
     /* XML */
     { "xmllite", "user32" }, { "msxml3", "user32" }, { "msxml6", "user32" }, { "taskschd", "user32" },

@@ -45,7 +45,7 @@ only for tasks on the language rules or overall architecture (day-to-day rules a
 - net.md: ws2_32 (core: helpers, startup, reactor, overlapped ops, socket lookup), ws2_32_sock (BSD API,
   sockopts, select/poll, WSASend/Recv), ws2_32_ext (AcceptEx & co, WSAIoctl, WSAEventSelect, catalog),
   ws2_32_dns (name resolution, WSAAsyncGetXByY, GetAddrInfoExW, address strings), ws2_32_ws1 (Winsock 1.1,
-  wsock32, catalogue admin); iphlpapi, dnsapi, http*, winhttp, wininet, schannel, qwave
+  wsock32, catalogue admin); iphlpapi, dnsapi, http*, winhttp, wininet, schannel, qwave, rasapi32
 - com-audio.md: include/com.h, com_runtime, marshal, orpc*, audio*, winmm_*, midi_synth;
   dsound (core: device, formats, buffers), dsound_ds (3D, IDirectSound8, enumeration), dsound_capture
   (capture, duplex, COM classes, private props, exports), dsound_fx (effects, DMOs); xaudio2 (formats,

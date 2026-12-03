@@ -35,3 +35,7 @@ NotifyIpInterfaceChange (the changed interface) and the NLM events (also on rout
 message counts only when an interface appears, goes or changes up/carrier state, an address message
 only when an address appears or goes (not IPv6 lifetime refreshes). NLM sinks of an STA are called on
 their thread through its message loop (orpc's apartment queue), other sinks on the monitor thread.
+rasapi32 is the RAS client of a machine without dial-up/VPN connections or phonebook entries: enumerations
+succeed with 0 entries (structure sizes of every ras.h version checked, ERROR_INVALID_SIZE), connection handles
+are invalid, RasConnectionNotification on all connections registers. The .NET Framework's proxy detection
+(`WebRequest.DefaultWebProxy`) calls it; without the DLL every .NET HTTP request failed.
