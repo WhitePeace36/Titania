@@ -1,6 +1,7 @@
 /*
- * Direct2D (d2d1.dll), shared between src/d2d1.cpp (factory, devices, render targets, brushes,
- * bitmaps, text) and src/d2d1_geom.cpp (geometries, flattening, stroking, the coverage rasterizer).
+ * Direct2D (d2d1.dll), shared between src/d2d1.cpp (factory, devices, brushes, bitmaps; with
+ * src/d2d1_internal.h), src/d2d1_target.cpp (render targets, text) and src/d2d1_geom.cpp (geometries,
+ * flattening, stroking, the coverage rasterizer).
  * Design: docs/arch/graphics.md, "Direct2D".
  *
  * Interfaces have external linkage on purpose: Titania calls methods of application objects

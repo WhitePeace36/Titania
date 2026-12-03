@@ -187,7 +187,7 @@ the factory. The effects framework and the shader compiler entry points return `
   GCN1 test machine (the test uses a fake device). The driver's own shader intrinsics
   (`IAmdExtD3DShaderIntrinsics`) answer `E_NOTIMPL`.
 
-## Direct2D (`src/d2d1.cpp`, `src/d2d1_geom.cpp`, `src/d2d1_shaders.hlsl`)
+## Direct2D (`src/d2d1.cpp`, `src/d2d1_target.cpp`, `src/d2d1_internal.h`, `src/d2d1_geom.cpp`, `src/d2d1_shaders.hlsl`)
 
 d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels on the GPU:
 - **Geometry** (`d2d1_geom.cpp`): paths (lines, Beziers, SVG-style arcs split into cubics of at
