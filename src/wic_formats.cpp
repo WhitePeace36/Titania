@@ -571,8 +571,8 @@ public:
         for (uint64_t a = 0; a < (uint64_t)array * faces; a++)
             for (UINT m = 0; m < mips; m++) {
                 UINT w = m < 32 ? std::max(1u, width >> m) : 1, h = m < 32 ? std::max(1u, height >> m) : 1, dd = m < 32 ? std::max(1u, depth >> m) : 1;
-                uint64_t sz;
-                if (__builtin_mul_overflow((uint64_t)((w + block_w - 1) / block_w) * ((h + block_w - 1) / block_w), (uint64_t)block_bytes, &sz))
+                uint64_t sz;   /* block counts in 64 bits: a width near 4 Gi wrapped to 0 blocks, empty subresources without end (bug) */
+                if (__builtin_mul_overflow((((uint64_t)w + block_w - 1) / block_w) * (((uint64_t)h + block_w - 1) / block_w), (uint64_t)block_bytes, &sz))
                     return WINCODEC_ERR_BADIMAGE;
                 for (UINT s = 0; s < dd; s++) {
                     if (sz > n - off) return WINCODEC_ERR_BADIMAGE;
