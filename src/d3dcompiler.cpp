@@ -9,7 +9,9 @@
  *   - D3D_COMPILE_STANDARD_FILE_INCLUDE resolves #include through Titania's file system (Windows
  *     paths, drive letters, case-insensitive names), relative to the including file like Windows;
  *   - D3DCompileFromFile, D3DReadFileToBlob, D3DWriteBlobToFile on Windows paths;
- *   - per-DLL compiler versions (_46 behaves like 46, _47 like 47).
+ *   - per-DLL compiler versions (_46 behaves like 46, _47 like 47);
+ *   - DXBC private data (D3DSetBlobPart, D3DGetBlobPart and D3DStripShader on the PRIV chunk) and
+ *     D3DCreateBlob, which need no compiler and work without vkd3d.
  * These DLLs are fallback builtins: a d3dcompiler_NN.dll shipped with the program still wins.
  * d3dcompiler_33 ... _43 are the DirectX End-User Runtime's: Titania installs Microsoft's (src/redist.cpp).
  * Without libvkd3d-utils.so.1 the functions fail with HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND).
@@ -17,6 +19,7 @@
 #include "titania.h"
 #include "com.h"
 #include <dlfcn.h>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -158,6 +161,124 @@ struct std_include : ID3DInclude_ {
 };
 ID3DInclude_ *const STANDARD_INCLUDE = (ID3DInclude_ *)(ULONG_PTR)1;
 
+/* ---- ID3DBlob of our own (D3DCreateBlob, D3DSetBlobPart): works without vkd3d ---- */
+TT_GUID(IID_ID3D10Blob_, 0x8ba5fb08, 0x5195, 0x40e2, 0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02);
+struct blob final : tt::Com<blob, ID3DBlob_> {
+    void *p = nullptr;
+    SIZE_T n = 0;
+    ~blob() { free(p); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID3D10Blob_ }); }
+    void *WINAPI GetBufferPointer() override { return p; }
+    SIZE_T WINAPI GetBufferSize() override { return n; }
+};
+HRESULT new_blob(const void *src, size_t n, ID3DBlob_ **out)
+{
+    blob *b = new (std::nothrow) blob();
+    if (!b || !(b->p = calloc(1, n ? n : 1))) { if (b) b->Release(); return E_OUTOFMEMORY_; }
+    b->n = n;
+    if (src && n) memcpy(b->p, src, n);
+    *out = b;
+    return S_OK;
+}
+
+/* ---- DXBC container: "DXBC", 16-byte checksum, version 1, total size, chunk count, chunk offsets;
+ * each chunk is a FourCC, its size and its data ---- */
+constexpr uint32_t TAG_DXBC = 0x43425844, TAG_PRIV = 0x56495250;
+constexpr int BLOB_PRIVATE_DATA = 10;
+constexpr UINT STRIP_PRIVATE_DATA = 8;
+struct chunk { uint32_t tag; const unsigned char *data; uint32_t size; };
+uint32_t rd32(const unsigned char *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+void wr32(unsigned char *p, uint32_t v) { memcpy(p, &v, 4); }
+bool parse_dxbc(const void *src, SIZE_T n, std::vector<chunk> &out)
+{
+    const unsigned char *d = (const unsigned char *)src;
+    if (!d || n < 32 || rd32(d) != TAG_DXBC) return false;
+    uint32_t total = rd32(d + 24), count = rd32(d + 28);
+    if (total < 32 || total > n || count > (total - 32) / 12) return false;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t off = rd32(d + 32 + 4 * i);
+        if (off < 32 + 4 * count || off > total - 8 || rd32(d + off + 4) > total - 8 - off) return false;
+        out.push_back({ rd32(d + off), d + off + 8, rd32(d + off + 4) });
+    }
+    return true;
+}
+/* the checksum: MD5 over everything after it, with DXBC's own final block (bit count first, then
+ * the bytes left over, 0x80, zeros, and bit count / 4 | 1 in the last word) */
+struct md5 {
+    uint32_t s[4] = { 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476 };
+    void block(const unsigned char *p)
+    {
+        static const uint32_t K[64] = {
+            0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501, 0x698098d8, 0x8b44f7af,
+            0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa,
+            0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8,
+            0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+            0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244, 0x432aff97,
+            0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1, 0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1,
+            0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391 };
+        static const unsigned char R[16] = { 7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21 };
+        uint32_t x[16], a = s[0], b = s[1], c = s[2], d = s[3];
+        for (int i = 0; i < 16; i++) x[i] = rd32(p + 4 * i);
+        for (int i = 0; i < 64; i++) {
+            uint32_t f, g;
+            if (i < 16) { f = (b & c) | (~b & d); g = (uint32_t)i; }
+            else if (i < 32) { f = (d & b) | (~d & c); g = (5u * (uint32_t)i + 1) & 15; }
+            else if (i < 48) { f = b ^ c ^ d; g = (3u * (uint32_t)i + 5) & 15; }
+            else { f = c ^ (b | ~d); g = (7u * (uint32_t)i) & 15; }
+            f += a + K[i] + x[g];
+            unsigned r = R[(i >> 4) * 4 + (i & 3)];
+            a = d; d = c; c = b; b += (f << r) | (f >> (32 - r));
+        }
+        s[0] += a; s[1] += b; s[2] += c; s[3] += d;
+    }
+};
+void dxbc_checksum(unsigned char *d, size_t n)
+{
+    md5 m;
+    const unsigned char *p = d + 20;
+    size_t len = n - 20, full = len & ~(size_t)63, left = len - full;
+    for (size_t i = 0; i < full; i += 64) m.block(p + i);
+    uint32_t bits = (uint32_t)(len * 8);
+    unsigned char b[64] = {};
+    if (left >= 56) {
+        memcpy(b, p + full, left);
+        b[left] = 0x80;
+        m.block(b);
+        memset(b, 0, sizeof b);
+        wr32(b, bits);
+    } else {
+        wr32(b, bits);
+        memcpy(b + 4, p + full, left);
+        b[4 + left] = 0x80;
+    }
+    wr32(b + 60, (bits >> 2) | 1);
+    m.block(b);
+    for (int i = 0; i < 4; i++) wr32(d + 4 + 4 * i, m.s[i]);
+}
+/* a new container with the chunks (each starting on a 4-byte boundary) and a fresh checksum */
+HRESULT build_dxbc(const std::vector<chunk> &chunks, ID3DBlob_ **out)
+{
+    size_t total = 32 + 4 * chunks.size();
+    for (auto &c : chunks) total = ((total + 3) & ~(size_t)3) + 8 + c.size;
+    if (total > 0xffffffffu) return E_INVALIDARG_;
+    ID3DBlob_ *b = nullptr;
+    HRESULT hr = new_blob(nullptr, total, &b);
+    if (hr != S_OK) return hr;
+    unsigned char *d = (unsigned char *)b->GetBufferPointer();
+    wr32(d, TAG_DXBC); wr32(d + 20, 1); wr32(d + 24, (uint32_t)total); wr32(d + 28, (uint32_t)chunks.size());
+    size_t off = 32 + 4 * chunks.size();
+    for (size_t i = 0; i < chunks.size(); i++) {
+        off = (off + 3) & ~(size_t)3;
+        wr32(d + 32 + 4 * i, (uint32_t)off);
+        wr32(d + off, chunks[i].tag); wr32(d + off + 4, chunks[i].size);
+        if (chunks[i].size) memcpy(d + off + 8, chunks[i].data, chunks[i].size);
+        off += 8 + chunks[i].size;
+    }
+    dxbc_checksum(d, total);
+    *out = b;
+    return S_OK;
+}
+
 template <unsigned V> HRESULT compile2(const void *data, SIZE_T size, const char *file, const SHADER_MACRO *defs, ID3DInclude_ *inc,
                                        const char *entry, const char *target, UINT flags, UINT eff, UINT sflags, const void *sdata,
                                        SIZE_T ssize, ID3DBlob_ **shader, ID3DBlob_ **errors)
@@ -219,16 +340,34 @@ static WINAPI HRESULT tt_D3DCreateBlob(SIZE_T n, ID3DBlob_ **out)
 {
     if (!out) return E_INVALIDARG_;
     *out = nullptr;
-    if (!load()) return MOD_NOT_FOUND;
-    return vk.create_blob(n, out);
+    return new_blob(nullptr, n, out);
 }
 static WINAPI HRESULT tt_D3DGetBlobPart(const void *d, SIZE_T n, int part, UINT flags, ID3DBlob_ **out)
 {
     if (!out) return E_INVALIDARG_;
     *out = nullptr;
     if (!d || !n) return E_FAIL_;
+    if (part == BLOB_PRIVATE_DATA) {                       /* the PRIV chunk's bytes as they are */
+        std::vector<chunk> cs;
+        if (flags || !parse_dxbc(d, n, cs)) return E_FAIL_;
+        for (auto &c : cs) if (c.tag == TAG_PRIV) return new_blob(c.data, c.size, out);
+        return E_FAIL_;
+    }
     if (!load() || !vk.blob_part) return MOD_NOT_FOUND;
     return vk.blob_part(d, n, part, flags, out);
+}
+/* D3DSetBlobPart: only D3D_BLOB_PRIVATE_DATA can be set (Microsoft's documentation); an existing PRIV
+ * chunk is replaced, otherwise one is added at the end */
+static WINAPI HRESULT tt_D3DSetBlobPart(const void *d, SIZE_T n, int part, UINT flags, const void *data, SIZE_T size, ID3DBlob_ **out)
+{
+    if (!out) return E_INVALIDARG_;
+    *out = nullptr;
+    if (part != BLOB_PRIVATE_DATA) return E_NOTIMPL;
+    std::vector<chunk> cs;
+    if (flags || (!data && size) || size > 0x7fffffff || !parse_dxbc(d, n, cs)) return E_INVALIDARG_;
+    std::erase_if(cs, [](const chunk &c) { return c.tag == TAG_PRIV; });
+    cs.push_back({ TAG_PRIV, (const unsigned char *)data, (uint32_t)size });
+    return build_dxbc(cs, out);
 }
 #define BLOB1(name, field) \
     static WINAPI HRESULT tt_##name(const void *d, SIZE_T n, ID3DBlob_ **out) \
@@ -242,8 +381,19 @@ static WINAPI HRESULT tt_D3DStripShader(const void *d, SIZE_T n, UINT flags, ID3
     if (!out) return E_INVALIDARG_;
     *out = nullptr;
     if (!d || !n) return E_INVALIDARG_;
-    if (!load() || !vk.strip) return MOD_NOT_FOUND;
-    return vk.strip(d, n, flags, out);
+    ID3DBlob_ *nopriv = nullptr;              /* D3DCOMPILER_STRIP_PRIVATE_DATA: drop the PRIV chunk ourselves */
+    std::vector<chunk> cs;
+    if ((flags & STRIP_PRIVATE_DATA) && parse_dxbc(d, n, cs)) {
+        bool had = std::erase_if(cs, [](const chunk &c) { return c.tag == TAG_PRIV; });
+        HRESULT hr = had ? build_dxbc(cs, &nopriv) : new_blob(d, rd32((const unsigned char *)d + 24), &nopriv);
+        if (hr != S_OK) return hr;
+        if (!(flags & ~STRIP_PRIVATE_DATA)) { *out = nopriv; return S_OK; }
+        d = nopriv->GetBufferPointer();
+        n = nopriv->GetBufferSize();
+    }
+    HRESULT hr = !load() || !vk.strip ? MOD_NOT_FOUND : vk.strip(d, n, flags & ~STRIP_PRIVATE_DATA, out);
+    if (nopriv) nopriv->Release();
+    return hr;
 }
 static WINAPI HRESULT tt_D3DDisassemble(const void *d, SIZE_T n, UINT flags, const char *comments, ID3DBlob_ **out)
 {
@@ -286,5 +436,5 @@ static WINAPI HRESULT tt_D3DWriteBlobToFile(ID3DBlob_ *blob, const WCHAR *file, 
 D3DC_VERSION(46) D3DC_VERSION(47)
 TT_EXPORTS("d3dcompiler", d3dc_common,
     TT_X(D3DCompileFromFile), TT_X(D3DCreateBlob), TT_X(D3DGetBlobPart), TT_X(D3DGetDebugInfo), TT_X(D3DGetInputSignatureBlob),
-    TT_X(D3DGetOutputSignatureBlob), TT_X(D3DGetInputAndOutputSignatureBlob), TT_X(D3DStripShader), TT_X(D3DDisassemble),
+    TT_X(D3DGetOutputSignatureBlob), TT_X(D3DGetInputAndOutputSignatureBlob), TT_X(D3DStripShader), TT_X(D3DDisassemble), TT_X(D3DSetBlobPart),
     TT_X(D3DReadFileToBlob), TT_X(D3DWriteBlobToFile))
