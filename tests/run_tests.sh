@@ -76,6 +76,7 @@ HAVE_AV=; "$RT" --ffmpeg >/dev/null 2>&1 && HAVE_AV=1
 run() {  # name expected-marker command...
     name=$1; marker=$2; shift 2
     [ -n "$TITANIA_TEST_ONLY" ] && ! printf '%s\n' "$name" | grep -qE -- "$TITANIA_TEST_ONLY" && return 0
+    ci_skip "$name" && return 0
     out=$(cd $T && timeout 120 "$@" 2>&1); rc=$?
     if [ -n "$TT_QUIET_RUN" ]; then   # each test's output in a log of its own
         nlog=$((nlog+1)); log=$LOGS/$(printf '%03d-%s' $nlog "$(printf '%s' "${name%% (*}" | tr -c 'A-Za-z0-9._-' _ | cut -c1-40)").log
@@ -88,6 +89,14 @@ run() {  # name expected-marker command...
     else fail=$((fail+1)); printf '  FAIL  %s (rc=%s)\n' "$name" "$rc"; printf '%s\n' "$out" | tail -15 | sed 's/^/        /'; fi
 }
 skip() { picked "$1" || return 0; skip=$((skip+1)); printf '  SKIP  %s (%s)\n' "$1" "$2"; }
+# TITANIA_CI=1 (.github/workflows/tests.yml): ci_skip NAME skips a test tests/ci_skip.list names (what a CI runner
+# cannot do: hardware, Microsoft's redistributables unless TITANIA_CI_REDISTS=1), with its reason
+ci_skip() {
+    [ -n "$TITANIA_CI" ] || return 1
+    _r=$(awk -F'\t' -v n="$1" -v rd="${TITANIA_CI_REDISTS:-0}" '/^#/ || NF < 3 { next }
+        ($1 == "always" || ($1 == "redists" && rd != "1")) && n ~ $2 { print $3; exit }' tests/ci_skip.list)
+    [ -n "$_r" ] && skip "$1" "CI: $_r"
+}
 # TITANIA_TEST_ONLY: picked NAME... is any of the names selected; want TAG: has a block between two "#@ TAG" lines
 # (all of the tag's blocks) a selected run/skip name, as written here: its setup (servers, compositors, fixtures)
 # runs only then
@@ -178,14 +187,14 @@ if [ "$B" = build ]; then
     run "redist netcore (.NET 6/8/9/10 runtime entries: the apphost's, a single-file bundle's or dotnet.exe's runtimeconfig.json and roll-forward policy pick the major, both frameworks in one run, x86 runtime for a 32-bit apphost; fixtures)" "REDIST NETCORE OK" sh ../../tests/redist_netcore.sh "$PWD/$B" "$PWD/build32"
     run "redist webview2 (WebView2 Runtime entry: signature, EdgeUpdate floor, re-check of an unpinned link by its target, /silent /install, EdgeUpdate keys in the 32-bit view; registry-key trigger from 64- and 32-bit programs; fixtures)" "REDIST WEBVIEW2 OK" sh ../../tests/redist_webview2.sh "$PWD/$B" "$PWD/build32"
     #@ vcnative
-    if want vcnative; then VN=$(sh tests/vcredist_native.sh "$B" 2>&1)
+    if want vcnative && ! ci_skip "vcredist native"; then VN=$(sh tests/vcredist_native.sh "$B" 2>&1)
     case "$VN" in
     *"VCREDIST NATIVE SKIP"*) skip "vcredist native" "$(printf '%s' "$VN" | sed -n 's/.*VCREDIST NATIVE SKIP: //p')" ;;
     *) run "vcredist native (silent install of Microsoft's x64+x86 runtime; detection keys, uninstall entries, SysWOW64; msvcp/msvceh64 on Microsoft's DLLs; uninstall of both bundles leaves nothing behind)" "VCREDIST NATIVE OK" printf '%s\n' "$VN" ;;
     esac; fi
     #@ vcnative
     #@ dxnative
-    if want dxnative; then DN=$(sh tests/redist_dx_native.sh "$B" 2>&1)
+    if want dxnative && ! ci_skip "redist dx native"; then DN=$(sh tests/redist_dx_native.sh "$B" 2>&1)
     case "$DN" in
     *"REDIST DX NATIVE SKIP"*) skip "redist dx native" "$(printf '%s' "$DN" | sed -n 's/.*REDIST DX NATIVE SKIP: //p')" ;;
     *) run "redist dx native (Microsoft's DirectX June 2010 package: DXSETUP on setupapi/cabinets/WOW64; D3DX, D3DCompile, XAudio2 2.7 on its DLLs)" "REDIST DX NATIVE OK" printf '%s\n' "$DN" ;;
@@ -682,7 +691,7 @@ run_dxvk() {  # name marker command...
 }
 # DirectStorage (no compositor needed): Microsoft's dstorage.dll/dstoragecore.dll (NuGet, cached) on Titania's file I/O and VKD3D-Proton
 #@ dstorage
-if ! want dstorage; then :
+if ! want dstorage || ci_skip "redist dstorage"; then :
 elif have_dll d3d12.dll && have_dll d3d12core.dll; then
     DS=$(sh tests/redist_dstorage.sh "$B" 2>&1)
     case "$DS" in

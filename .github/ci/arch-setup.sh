@@ -1,0 +1,19 @@
+#!/bin/sh
+# .github/workflows/tests.yml: the archlinux container's packages (multilib on) and the unprivileged user "ci"
+# the tests run as (root would pass access checks and reach things a user cannot).
+set -eu
+grep -q '^\[multilib\]' /etc/pacman.conf || printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >>/etc/pacman.conf
+# keep the man pages and locales the image strips out of the way, but not the en_US locale the tests may set
+sed -i 's/^#\(en_US.UTF-8 UTF-8\)/\1/' /etc/locale.gen
+pacman -Syu --noconfirm --needed --noprogressbar \
+    base-devel git python pkgconf ccache zstd meson ninja glslang mingw-w64-gcc wine clang lld \
+    wayland wayland-protocols libxkbcommon pixman freetype2 fontconfig harfbuzz libxml2 libxslt libpng libjpeg-turbo \
+    openssl icu zlib curl libglvnd ffmpeg pipewire wireplumber libpipewire \
+    weston wayland-utils mesa vulkan-swrast vulkan-icd-loader \
+    msitools desktop-file-utils iproute2 bubblewrap util-linux dbus ttf-liberation ttf-dejavu \
+    lib32-glibc lib32-gcc-libs lib32-wayland lib32-libxkbcommon lib32-libpipewire lib32-openssl lib32-libxml2 lib32-libxslt \
+    lib32-icu lib32-freetype2 lib32-fontconfig lib32-pixman lib32-libpng lib32-zlib lib32-libjpeg-turbo lib32-harfbuzz \
+    lib32-vulkan-icd-loader lib32-vulkan-swrast lib32-mesa lib32-libglvnd lib32-curl >/tmp/pacman.log 2>&1 ||
+    { tail -40 /tmp/pacman.log; exit 1; }
+locale-gen >/dev/null || true
+id ci >/dev/null 2>&1 || useradd -m ci
