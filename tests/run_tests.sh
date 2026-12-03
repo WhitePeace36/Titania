@@ -1010,7 +1010,8 @@ if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null && want clipsea
         [ -n "$cp" ] && { kill $cp 2>/dev/null; wait $cp 2>/dev/null; cp=; }
         run "clipboard with a native Wayland client (tests/wlpeer: MIME types both ways, focus rule, WM_DESTROYCLIPBOARD, WM_RENDERALLFORMATS)" "CLIPNATIVE OK" \
             env WAYLAND_DISPLAY=titania-clip-$$ ../../tests/clipnative.sh ../titania
-        run "oledrag on a Wayland seat (injected offers, a drag the compositor refuses ends)" "OLEDRAG OK" env WAYLAND_DISPLAY=titania-clip-$$ OLEDRAG_SEAT=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania oledrag.exe
+        run "oledrag on a Wayland seat (injected offers, a drag the compositor refuses ends, the icon committed after start_drag: tests/dragicon.awk)" "OLEDRAG OK, icon" \
+            sh -c "WAYLAND_DISPLAY=titania-clip-$$ WAYLAND_DEBUG=1 OLEDRAG_SEAT=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania oledrag.exe 2>&1 | awk -f ../../tests/dragicon.awk"
         kill $CPID 2>/dev/null; wait $CPID 2>/dev/null
     else skip "clipboard with a native Wayland client" "weston --fake-seat failed to start"; fi
 fi

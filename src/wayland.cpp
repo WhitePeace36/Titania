@@ -3312,8 +3312,7 @@ static void drag_icon_make_locked(const tt_drag_icon *icon)
     drag_icon.surface = wl_compositor_create_surface(wl.compositor);
     if (wl_surface_get_version(drag_icon.surface) >= 5) { wl_surface_attach(drag_icon.surface, drag_icon.buf, 0, 0); wl_surface_offset(drag_icon.surface, -icon->hx, -icon->hy); }
     else wl_surface_attach(drag_icon.surface, drag_icon.buf, -icon->hx, -icon->hy);
-    wl_surface_damage(drag_icon.surface, 0, 0, icon->w, icon->h);
-    wl_surface_commit(drag_icon.surface);
+    wl_surface_damage(drag_icon.surface, 0, 0, icon->w, icon->h);   /* committed after start_drag gave it its role */
     drag_icon.last = icon->w << 16 | icon->h;
 }
 int tt_wl_test_drag_icon(void) { return drag_icon.last; }
@@ -3331,6 +3330,9 @@ bool tt_wl_drag_start(const std::vector<std::string> &mimes, uint32_t actions, v
     if (wl_data_source_get_version(drag.src) >= 3) wl_data_source_set_actions(drag.src, actions);
     drag_icon_make_locked(icon);
     if (!drag_ignore_test) wl_data_device_start_drag(wl.data_device, drag.src, ww->surface, drag_icon.surface, wl.button_serial);
+    /* the buffer goes in with a commit after start_drag: Weston maps a drag icon only from the commit hook
+     * the role installs (a commit before it left the icon unmapped), as GTK does it */
+    if (drag_icon.surface) wl_surface_commit(drag_icon.surface);
     wl.buttons_down = 0;   /* the compositor has the pointer until the drop */
     tt_wl_unlock();
     flush();

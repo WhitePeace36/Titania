@@ -122,7 +122,18 @@ static HRESULT WINAPI d_qi(IDataObject *This, REFIID iid, void **out)
     *out = NULL; return E_NOINTERFACE;
 }
 static ULONG WINAPI d_addref(IDataObject *This) { return InterlockedIncrement(&((dataobj *)This)->refs); }
-static ULONG WINAPI d_release(IDataObject *This) { return InterlockedDecrement(&((dataobj *)This)->refs); }
+/* release_probe 1: the next Release waits for another thread's RevokeDragDrop (2: it returned, 3: it hung) */
+static volatile LONG release_probe;
+static DWORD WINAPI revoke_thread(void *p) { (void)p; RevokeDragDrop((HWND)0x1234); return 0; }
+static ULONG WINAPI d_release(IDataObject *This)
+{
+    if (release_probe == 1) {
+        HANDLE t = CreateThread(NULL, 0, revoke_thread, NULL, 0, NULL);
+        release_probe = WaitForSingleObject(t, 2000) == WAIT_OBJECT_0 ? 2 : 3;
+        CloseHandle(t);
+    }
+    return InterlockedDecrement(&((dataobj *)This)->refs);
+}
 static HRESULT WINAPI d_query(IDataObject *This, FORMATETC *f) { (void)This; return f->cfFormat == CF_UNICODETEXT && (f->tymed & TYMED_HGLOBAL) ? S_OK : DV_E_FORMATETC; }
 static HRESULT WINAPI d_get(IDataObject *This, FORMATETC *f, STGMEDIUM *m)
 {
@@ -199,6 +210,13 @@ static void test_drag_helper(IDataObject *d)
     img.hbmpDragImage = make_bitmap(16, 8);
     CHECK(IDragSourceHelper_InitializeFromBitmap(sh, &img, d) == S_OK);
     CHECK(GetObjectType(img.hbmpDragImage) == 0);   /* the helper owns (deleted) the bitmap */
+    /* the replaced image's data object is released after the helper's lock (bug: under it; a Release that
+     * waits for a thread registering a drop target hung) */
+    release_probe = 1;
+    img.hbmpDragImage = make_bitmap(16, 8);
+    CHECK(IDragSourceHelper_InitializeFromBitmap(sh, &img, d) == S_OK);
+    CHECK(release_probe == 2);
+    release_probe = 0;
     /* from a window: DI_GETDRAGIMAGE; a window that does not answer fails */
     shell_drag_msg = RegisterWindowMessageW(L"ShellGetDragImage");
     CHECK(shell_drag_msg != 0);
@@ -340,6 +358,18 @@ int main(void)
         CHECK(r.calls >= 3 && r.calls < 300);
         if (r.calls < 3 || r.calls >= 300) printf("refused drag: %d calls\n", r.calls);
         wltp(top, 0, 0, 7, FALSE, 0);
+        /* start_drag sent (the compositor refuses the serial): an image over 1024x1024 is scaled to fit (bug:
+         * accepted and never shown); the icon gets its commit after start_drag (tests/dragicon.awk) */
+        IDragSourceHelper *sh = NULL;
+        if (getenv("OLEDRAG_SEAT") && CoCreateInstance(&CLSID_DragDropHelper, NULL, CLSCTX_INPROC_SERVER, &IID_IDragSourceHelper, (void **)&sh) == S_OK) {
+            SHDRAGIMAGE big = { { 2048, 1024 }, { 1000, 10 }, make_bitmap(2048, 1024), CLR_NONE };
+            CHECK(IDragSourceHelper_InitializeFromBitmap(sh, &big, &d.iface) == S_OK);
+            IDragSourceHelper_Release(sh);
+            rsource r2 = { { &rsource_vtbl }, 1, 0, top, wltp };
+            CHECK(wltp(top, 50, 50, 0x110, TRUE, 4244));
+            CHECK(DoDragDrop(&d.iface, &r2.iface, DROPEFFECT_COPY, &eff) == DRAGDROP_S_CANCEL);
+            CHECK(wltp(top, 0, 0, 8, FALSE, 0) == (1024 << 16 | 512));
+        }
     }
     DestroyWindow(inner);
     DestroyWindow(top);

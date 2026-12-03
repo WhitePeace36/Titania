@@ -273,7 +273,26 @@ bool bitmap_pixels(HANDLE bmp, DWORD key, int *w, int *h, std::vector<uint32_t> 
     }
     return true;
 }
-void forget_image_locked(size_t i) { drag_images[i].data->Release(); drag_images.erase(drag_images.begin() + (long)i); }
+/* drops an image; its data object is released by the caller after drop_lock (the app's Release may run
+ * its destructor, which may wait for a thread that registers a drop target) */
+IDataObject_ *forget_image_locked(size_t i) { IDataObject_ *d = drag_images[i].data; drag_images.erase(drag_images.begin() + (long)i); return d; }
+/* the compositor shows drag icons up to 1024x1024 (wayland.cpp): a larger image is scaled down to fit */
+void fit_drag_image(drag_image &d)
+{
+    const int max = 1024;
+    if (d.w <= max && d.h <= max) return;
+    int big = d.w > d.h ? d.w : d.h;
+    int w = (int)((int64_t)d.w * max / big), h = (int)((int64_t)d.h * max / big);
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
+    std::vector<uint32_t> px((size_t)w * h);
+    for (int y = 0; y < h; y++) {
+        const uint32_t *row = &d.px[(size_t)((int64_t)y * d.h / h) * d.w];
+        for (int x = 0; x < w; x++) px[(size_t)y * w + x] = row[(int64_t)x * d.w / w];
+    }
+    d.hot.x = (LONG)((int64_t)d.hot.x * w / d.w); d.hot.y = (LONG)((int64_t)d.hot.y * h / d.h);
+    d.w = w; d.h = h; d.px = std::move(px);
+}
 
 /* ---- our DoDragDrop (one per process at a time) ---- */
 struct source_state {
@@ -535,10 +554,12 @@ static WINAPI HRESULT tt_DoDragDrop(IDataObject_ *data, IDropSource_ *source, DW
     }
     std::vector<std::string> mimes = tt_clip_mimes_of_formats(formats_of(data));
     drag_image img = {};
+    IDataObject_ *gone = nullptr;
     {
         tt::ScopedLock l(drop_lock);
-        for (size_t i = 0; i < drag_images.size(); i++) if (drag_images[i].data == data) { img = drag_images[i]; img.data = nullptr; forget_image_locked(i); break; }
+        for (size_t i = 0; i < drag_images.size(); i++) if (drag_images[i].data == data) { img = std::move(drag_images[i]); img.data = nullptr; gone = forget_image_locked(i); break; }
     }
+    if (gone) gone->Release();
     tt_drag_icon icon = { img.w, img.h, (int)img.hot.x, (int)img.hot.y, img.px.empty() ? nullptr : img.px.data() };
     HRESULT hr;
     if (!mimes.empty() && tt_wl_drag_start(mimes, actions_of_effect(ok), src_callback, icon.px ? &icon : nullptr)) { src.wayland = true; hr = wayland_drag(source, ok, effect); }
@@ -622,13 +643,16 @@ struct DragHelper final : tt::Com<DragHelper, IDragSourceHelper2_> {
         drag_image d = {};
         if (!bitmap_pixels(img->bmp, img->key, &d.w, &d.h, d.px)) return E_FAIL;
         d.hot = img->offset;
+        fit_drag_image(d);
         data->AddRef(); d.data = data;
+        IDataObject_ *gone[2] = {};
         {
             tt::ScopedLock l(drop_lock);
-            for (size_t i = 0; i < drag_images.size(); i++) if (drag_images[i].data == data) { forget_image_locked(i); break; }
-            if (drag_images.size() >= 8) forget_image_locked(0);   /* images never dragged: the oldest goes */
+            for (size_t i = 0; i < drag_images.size(); i++) if (drag_images[i].data == data) { gone[0] = forget_image_locked(i); break; }
+            if (drag_images.size() >= 8) gone[1] = forget_image_locked(0);   /* images never dragged: the oldest goes */
             drag_images.push_back(std::move(d));
         }
+        for (IDataObject_ *g : gone) if (g) g->Release();
         api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject")(img->bmp);
         return S_OK;
     }

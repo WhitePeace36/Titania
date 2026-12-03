@@ -126,8 +126,9 @@
   held over our surface is a `wl_data_device.start_drag` served from the IDataObject (a button release
   that still reaches us means the compositor did not take the drag: cancelled); otherwise it tracks the
   mouse itself as Windows does (in-process targets only). The image of CLSID_DragDropHelper
-  (IDragSourceHelper::InitializeFromBitmap/FromWindow) is the drag's icon surface; IDropTargetHelper has
-  nothing to draw (the compositor shows the icon over every window). DROPEFFECT_LINK has no Wayland action.
+  (IDragSourceHelper::InitializeFromBitmap/FromWindow) is the drag's icon surface (scaled to fit 1024x1024,
+  committed after start_drag); IDropTargetHelper has nothing to draw (the compositor shows the icon over
+  every window). DROPEFFECT_LINK has no Wayland action.
 - **IME** (`src/imm.cpp`, `text-input-unstable-v3`): imm32 input contexts per window; text input is
   enabled for the focus window's toplevel with the composition/candidate position (or caret) as the
   cursor rectangle. Preedit/commit/delete_surrounding become WM_IME_STARTCOMPOSITION/COMPOSITION/
