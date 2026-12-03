@@ -121,6 +121,15 @@ NOINLINE int nested_in_catch(int inner)
     }
     return r;
 }
+/* "throw;" outside the lexical catch, in a function the catch calls (the usual exception-to-error mapper) */
+NOINLINE int classify()
+{
+    try { throw; } catch (Err &e) { return e.code; } catch (int i) { return i; } catch (...) { return -1; }
+}
+NOINLINE void classify_rethrow()
+{
+    try { throw; } catch (Err &) { throw; }
+}
 static void rethrows()
 {
     int v = 0;
@@ -137,6 +146,14 @@ static void rethrows()
     scope_dtors = 0;                                      /* the nested throw is not caught inside */
     try { nested_in_catch(3); } catch (Base &b) { v = b.b; }
     CHECK(v == 5 && scope_dtors == 3);
+    err_live = 0;
+    try { thrower(2); } catch (...) { v = classify(); CHECK(err_live == 1); }   /* the inner catch must not destroy it */
+    CHECK(v == 7 && err_live == 0);
+    try { thrower(1); } catch (...) { v = classify() + classify(); }
+    CHECK(v == 84);
+    err_live = 0;                                         /* rethrown again past the first catch: still alive there */
+    try { try { thrower(2); } catch (...) { classify(); classify_rethrow(); } } catch (Err &e) { v = e.code; CHECK(err_live == 1); }
+    CHECK(v == 7 && err_live == 0);
     int n = 0;                                            /* many throws: no growth in catch bookkeeping */
     for (int i = 0; i < 300; i++) { try { rethrow_it(); } catch (int) { n++; } }
     CHECK(n == 300);

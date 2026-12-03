@@ -198,13 +198,21 @@ void drop_entry(int i)
     for (int k = i; k + 1 < cdepth; k++) cstack[k] = cstack[k + 1];
     cdepth--;
 }
-/* a catch block begins in orig_frame for the try block [start, end]: entries of frames that are gone are dead */
-void retire_dead(ULONG64 orig_frame, int start_level)
+/* a catch block begins in orig_frame for the try block [start, end] with the object obj: entries of frames that
+ * are gone are dead. obj itself now belongs to the new catch: a dead entry's copy of it is not destroyed, and
+ * a live (outer) catch that rethrew it no longer counts as rethrowing, since the rethrow was caught again
+ * (bug: "throw;" in a function called from a catch block, caught there, leaked the object; the usual
+ * exception-to-error mapper `try { throw; } catch (E &) {...}`) */
+void retire_dead(ULONG64 orig_frame, int start_level, ULONG_PTR obj)
 {
     for (int i = cdepth - 1; i >= 0; i--) {
         catch_entry &e = cstack[i];
         bool nested_in_it = e.orig_frame == orig_frame && start_level > e.end_level && start_level <= e.catch_level;
-        if (e.orig_frame < orig_frame || (e.orig_frame == orig_frame && !nested_in_it)) drop_entry(i);
+        bool mine = obj && e.rec.ExceptionInformation[1] == obj;
+        if (e.orig_frame < orig_frame || (e.orig_frame == orig_frame && !nested_in_it)) {
+            if (mine) e.rethrown = true;
+            drop_entry(i);
+        } else if (mine) e.rethrown = false;
     }
 }
 catch_entry *active_for(ULONG64 frame)
@@ -268,7 +276,7 @@ void *WINAPI call_catch_block(EXCEPTION_RECORD *rec)
     int start = (int)rec->ExceptionInformation[3];
     int catch_level = fh4 ? (int)rec->ExceptionInformation[2] : (int)(rec->ExceptionInformation[9] >> 32);
     int end = fh4 ? (int)rec->ExceptionInformation[9] : (int)(int32_t)(rec->ExceptionInformation[9] & 0xFFFFFFFF);
-    retire_dead(frame, start);
+    retire_dead(frame, start, is_cxx(orig) ? orig->ExceptionInformation[1] : 0);
     if (tmark.hi && frame >= tmark.hi) tmark = {};                         /* caught at or above the translator's frame: it was left */
     if (!catch_room()) terminate_now();
     catch_entry &e = cstack[cdepth++];
