@@ -387,7 +387,9 @@ ustr product_maintenance_package(const ustr &code, UINT &err)
         size_t a = last.find(u';'), b = a == ustr::npos ? a : last.find(u';', a + 1);   /* "n;1;C:\\dir\\" */
         if (b != ustr::npos && a == 1) srcs.push_back({ (char16_t)(last[0] | 0x20), expand_env(last.substr(b + 1)) });
     }
-    if (!reg_get_str(root_of(m), sl, u"SearchOrder", order) || order.empty()) order = u"nmu";
+    /* the SearchOrder system policy (bug, review 182 F7: it was read from the product's SourceList, where Windows has
+     * no such value) */
+    if (!installer_policy(u"SearchOrder", order) || order.empty()) order = u"nmu";
     for (char16_t t : order) {
         t |= 0x20;
         if (t == u'n' || t == u'u') {
@@ -412,8 +414,12 @@ ustr product_maintenance_package(const ustr &code, UINT &err)
             if (!package_of_product(cand, code, pkgcode, true)) { if (!temp.empty()) delete_file_w(temp); continue; }
             /* re-cache it; a cached file that belongs to another product stays theirs */
             ustr fresh = cache_package(cand);
-            if (fresh.empty()) return cand;
             if (!temp.empty()) delete_file_w(temp);
+            /* a downloaded package that cannot be cached is not used from its temporary file, which nothing would
+             * delete (bug, review 182 F8: it stayed forever): the next source. A URL source's external
+             * cabinets are not fetched: such a product is maintained from its other sources. */
+            if (fresh.empty() && !temp.empty()) continue;
+            if (fresh.empty()) return cand;
             reg_set_str(root_of(m), props_key(m, sq), u"LocalPackage", fresh);
             return fresh;
         }
@@ -578,7 +584,9 @@ void register_product(Package *p)
             if (t[0] != u':' && !(t.size() > cache.size() && ieq(t.substr(0, cache.size()), cache))) {
                 x = cache + t.substr(t.find_last_of(u'\\') + 1);
                 api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW")((const WCHAR *)u"C:\\windows\\Installer", nullptr);
-                api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW")(wc(cache.substr(0, cache.size() - 1)), nullptr);
+                /* the product's folder a failed installation takes away again (bug, review 182 F12: it stayed, empty) */
+                if (api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW")(wc(cache.substr(0, cache.size() - 1)), nullptr))
+                    rb_dir_created(cache.substr(0, cache.size() - 1));
                 rb_file(x, true);
                 if (!api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW")(wc(t), wc(x), FALSE)) x = t;
             }

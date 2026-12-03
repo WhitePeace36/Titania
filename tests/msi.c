@@ -2227,6 +2227,19 @@ static void set_source(const char *sl, const char *kind, DWORD type, const char 
     CHECKR(RegSetValueExA(k, "1", 0, type, (const BYTE *)v, (DWORD)strlen(v) + 1), 0);
     RegCloseKey(k);
 }
+static int count_temp_msi(void)
+{
+    char pat[MAX_PATH];
+    WIN32_FIND_DATAA fd;
+    int n = 0;
+    GetTempPathA(MAX_PATH, pat);
+    strcat(pat, "msi*.tmp");
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do n++; while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return n;
+}
 /* review 122 F7: maintenance finds the package through every kind of registered source: Net entries are
  * REG_EXPAND_SZ (written so, expanded when read), URL sources are downloaded (file: URLs are paths), an
  * unreachable source is ERROR_INSTALL_SOURCE_ABSENT */
@@ -2248,6 +2261,18 @@ static void test_sources(const char *pkg)
     sources_reset(sl);
     SetEnvironmentVariableA("TTMSISRC", testdir);
     set_source(sl, "Net", REG_EXPAND_SZ, "%TTMSISRC%\\");
+    /* the search order is the SearchOrder system policy's ("u": URLs only, the unreachable one), not a value in the
+     * product's SourceList (bug, review 182 F7: that one was read, the policy not) */
+    set_source(sl, "URL", REG_EXPAND_SZ, "http://127.0.0.1:1/");
+    CHECKR(RegOpenKeyExA(HKEY_LOCAL_MACHINE, sl, 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &k), 0);
+    CHECKR(RegSetValueExA(k, "SearchOrder", 0, REG_SZ, (const BYTE *)"u", 2), 0);
+    RegCloseKey(k);
+    CHECKR(RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\Policies\\Microsoft\\Windows\\Installer", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL), 0);
+    CHECKR(RegSetValueExA(k, "SearchOrder", 0, REG_SZ, (const BYTE *)"u", 2), 0);
+    CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), ERROR_INSTALL_SOURCE_ABSENT);
+    RegDeleteValueA(k, "SearchOrder");
+    RegCloseKey(k);
+    CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_DEFAULT);
     CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
     CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_UNKNOWN);
     /* an unreachable URL (nothing listens on port 1): 1612 */
@@ -2274,9 +2299,23 @@ static void test_sources(const char *pkg)
     CHECK(!bind(http_listen, (struct sockaddr *)&a, sizeof a) && !listen(http_listen, 1) && !getsockname(http_listen, (struct sockaddr *)&a, &al));
     strcpy(http_file, pkg);
     http_path[0] = 0;
+    /* a downloaded package that cannot be cached (C:\windows\Installer is a file) is not used from its temporary
+     * file, which would stay (bug, review 182 F8): no other source, 1612, no temporary file left */
     HANDLE t = CreateThread(NULL, 0, http_server, NULL, 0, NULL);
     snprintf(v, sizeof v, "http://127.0.0.1:%u/pkgs", ntohs(a.sin_port));
     set_source(sl, "URL", REG_SZ, v);
+    int temps = count_temp_msi();
+    CHECK(MoveFileA("C:\\windows\\Installer", "C:\\windows\\Installer.away"));
+    put_text("C:\\windows\\Installer", "not a folder");
+    CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), ERROR_INSTALL_SOURCE_ABSENT);
+    CHECK(DeleteFileA("C:\\windows\\Installer"));
+    CHECK(MoveFileA("C:\\windows\\Installer.away", "C:\\windows\\Installer"));
+    CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0);
+    CloseHandle(t);
+    CHECK(count_temp_msi() == temps);
+    CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_DEFAULT);
+    http_path[0] = 0;
+    t = CreateThread(NULL, 0, http_server, NULL, 0, NULL);
     CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
     CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_UNKNOWN);
     closesocket(http_listen);

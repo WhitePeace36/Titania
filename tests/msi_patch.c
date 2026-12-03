@@ -211,6 +211,26 @@ static void test_transforms_install(void)
     CHECKR(MsiInstallProductA(base, "TRANSFORMS=msp_xformsup.mst"), 0);
     CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_DEFAULT);
     CHECKR(MsiConfigureProductA(PRODUCT, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
+    /* an installation with a transform that fails after the registration: the product's folder the transform was
+     * cached in goes again (bug, review 182 F12: it stayed, empty) */
+    char failing[MAX_PATH];
+    MSIHANDLE db, v;
+    fixture(failing, "msp_basefail.msi");
+    CHECK(CopyFileA(base, failing, FALSE));
+    CHECKR(MsiOpenDatabaseA(failing, MSIDBOPEN_TRANSACT, &db), 0);
+    static const char *const add[] = {
+        "CREATE TABLE `CustomAction` (`Action` CHAR(72) NOT NULL, `Type` SHORT NOT NULL, `Source` CHAR(72), `Target` CHAR(255) PRIMARY KEY `Action`)",
+        "INSERT INTO `CustomAction` (`Action`, `Type`, `Target`) VALUES ('LateFail', 19, 'a late failure')",
+        "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('InstallExecute', 6500)",
+        "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('LateFail', 6550)", NULL };
+    for (int i = 0; add[i]; i++) { CHECKR(MsiDatabaseOpenViewA(db, add[i], &v), 0); CHECKR(MsiViewExecute(v, 0), 0); MsiCloseHandle(v); }
+    CHECKR(MsiDatabaseCommit(db), 0);
+    MsiCloseHandle(db);
+    RemoveDirectoryA("C:\\windows\\Installer\\" PRODUCT);
+    CHECKR(MsiInstallProductA(failing, "TRANSFORMS=msp_xform.mst"), ERROR_INSTALL_FAILURE);
+    CHECK(MsiQueryProductStateA(PRODUCT) == INSTALLSTATE_UNKNOWN);
+    CHECK(GetFileAttributesA("C:\\windows\\Installer\\" PRODUCT) == INVALID_FILE_ATTRIBUTES);
+    DeleteFileA(failing);
 }
 
 /* ------------------------------------------------------------------ a real patch's transform validation */
