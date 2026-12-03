@@ -140,7 +140,7 @@ static bool sacl_needs_privilege(const ACL_ *sacl)
 /* checks a descriptor a program sets; 0 or the error */
 static DWORD check_set_sd(const SD_ *sd, DWORD what, sd_view &v)
 {
-    bool bad_acl;
+    bool bad_acl = false;
     if (!sd || !view_sd(sd, (size_t)-1, v, &bad_acl)) return bad_acl ? 1336 /* ERROR_INVALID_ACL */ : ERROR_INVALID_SECURITY_DESCR;
     if ((what & 1) && !v.part[0]) return ERROR_INVALID_OWNER;
     if ((what & 2) && !v.part[1]) return ERROR_INVALID_PRIMARY_GROUP;
