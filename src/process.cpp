@@ -3981,6 +3981,23 @@ static void *win_main_thread_early(void *p)
  * 32-bit image has been handed on (review 117 L3: the 32-bit runtime has no wine64-preloader, it re-exec'd for nothing
  * and said it was missing), before anything is set up; the game it starts arrives through wine_cli_drop_loader.
  * The file checked is the file run: execveat on the descriptor (review 117 L4: no stat-then-exec race). */
+/* a byte-identical copy of this runtime (review 117 L5: a Steam tool unpacked from a zip, or copied with cp -r or rsync
+ * without -H, has a copy, not the hard link). fd: the copy, read with pread (its offset stays for execveat) */
+static bool same_bytes(int fd, const struct stat &st, const struct stat &me)
+{
+    if (!S_ISREG(st.st_mode) || st.st_size != me.st_size) return false;
+    int sf = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+    if (sf < 0) return false;
+    static char a[1 << 16], b[1 << 16];   /* (once, before any other thread) */
+    bool same = true;
+    for (off_t off = 0; same && off < st.st_size;) {
+        ssize_t x = pread(fd, a, sizeof a, off), y = pread(sf, b, sizeof b, off);
+        same = x > 0 && x == y && !memcmp(a, b, (size_t)x);
+        off += x > 0 ? x : 0;
+    }
+    close(sf);
+    return same;
+}
 static void eos_bootstrapper_as_preloader(char **argv)
 {
     char self[PATH_MAX];
@@ -3992,8 +4009,8 @@ static void eos_bootstrapper_as_preloader(char **argv)
     std::string pre(self, (size_t)(base - self));
     pre += "/wine64-preloader";
     struct stat me, st;
-    int fd = open(pre.c_str(), O_PATH | O_CLOEXEC);
-    if (stat("/proc/self/exe", &me) || fd < 0 || fstat(fd, &st) || st.st_dev != me.st_dev || st.st_ino != me.st_ino) {
+    int fd = open(pre.c_str(), O_RDONLY | O_CLOEXEC);
+    if (stat("/proc/self/exe", &me) || fd < 0 || fstat(fd, &st) || ((st.st_dev != me.st_dev || st.st_ino != me.st_ino) && !same_bytes(fd, st, me))) {
         fprintf(stderr, "titania: anticheat: %s is missing or not this runtime: Easy Anti-Cheat (EOS) cannot start the game "
                         "(make, make install and the Steam tool create it as a hard link of %s)\n", pre.c_str(), self);
         if (fd >= 0) close(fd);

@@ -313,6 +313,9 @@ if [ "$WARCH" = x86_64 ]; then
     printf '#!/bin/sh\necho IMPOSTOR\n' >"$RD/wine64-preloader"; chmod +x "$RD/wine64-preloader"
     out=$(cd "$T/game" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 "$RD/titania" "$BOOT" cmdline 2>"$T/err" | tr -d '\r')
     ck "a different file named wine64-preloader is not run" '! printf "%s" "$out" | grep -q IMPOSTOR && printf "%s" "$out" | grep -q "^SELF $RD/titania$" && grep -q "not this runtime" "$T/err"'
+    rm -f "$RD/wine64-preloader"; cp "$RD/titania" "$RD/wine64-preloader"   # review 117 L5: a copy (zip, cp -r), not a link
+    out=$(cd "$T/game" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 "$RD/titania" "$BOOT" cmdline 2>"$T/err" | tr -d '\r')
+    ck "a byte-identical copy named wine64-preloader is run" 'printf "%s" "$out" | grep -q "^SELF $RD/wine64-preloader$" && ! grep -q "not this runtime" "$T/err"'
 else   # the 32-bit runtime has no wine64-preloader: no attempt, no message (review 117 L3: "missing" on every start)
     ck "32-bit runtime: the bootstrapper runs as it is, nothing said" 'printf "%s" "$out" | grep -q "^SELF $RD/titania$" && ! grep -q "wine64-preloader" "$T/err"'
 fi
