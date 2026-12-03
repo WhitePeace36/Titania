@@ -691,8 +691,9 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
         if (!stack_ok(dc.EstablisherFrame)) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
         take_collided(&dc, collided);
         collided = NULL;
-        if (dc.LanguageHandler) {
-            dc.ContextRecord = &ctx;
+        while (dc.LanguageHandler) {
+            /* the frame's caller's context, as on Windows (RtlDispatchException passes the context it unwound to) */
+            dc.ContextRecord = &next;
             EXCEPTION_DISPOSITION r = dc.LanguageHandler(rec, (void *)dc.EstablisherFrame, orig, &dc);
             if (r == ExceptionContinueExecution) { tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
                 if (rec->ExceptionFlags & EXCEPTION_NONCONTINUABLE) {
@@ -704,17 +705,40 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
                 call_veh(vch_list, rec, orig);
                 tt_RtlRestoreContext(orig, rec);
             }
+            if (r == ExceptionCollidedUnwind) {
+                /* The handler named the frame to go on with in the dispatcher context (ControlPc, FunctionEntry,
+                 * EstablisherFrame, LanguageHandler, HandlerData) and that frame's own context in its ContextRecord
+                 * (as an unwind's dispatcher context has it): as Windows, call that handler now and walk on from
+                 * the frame's caller. The .NET
+                 * Framework's stubs that a managed fault is redirected through do this to put the faulting frame,
+                 * with its registers, back on the walk (bug: the disposition was reported as invalid and the walk
+                 * went on through the stub's own frames, so the catch resumed with the stub's registers). */
+                next = *dc.ContextRecord;
+                if (dc.FunctionEntry) { void *hd; DWORD64 fr; virtual_unwind(UNW_FLAG_NHANDLER, dc.ImageBase, dc.ControlPc, dc.FunctionEntry, &next, &hd, &fr); }
+                else if (tt_peek_word((const size_t *)next.Rsp, (size_t *)&next.Rip)) next.Rsp += 8;   /* a leaf */
+                else break;
+                if (tt_debug > 1) tt_log("  p1 collided: pc=%#llx frame=%#llx handler=%p\n", (unsigned long long)dc.ControlPc, (unsigned long long)dc.EstablisherFrame, (void *)dc.LanguageHandler);
+                if (!stack_ok(dc.EstablisherFrame)) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
+                continue;
+            }
             if (r != ExceptionContinueSearch && r != ExceptionNestedException)
                 tt_log("exception handler returned invalid disposition %d\n", r);
+            break;
         }
+        if (rec->ExceptionFlags & EXCEPTION_STACK_INVALID) break;
         ctx = next;
     }
     ddepth = level;
     unhandled(rec, orig, region.count, region.blocked);
 }
 
+extern "C" uintptr_t tt_raise_return_pc;   /* src/loader.cpp: a "ret" in kernelbase's image */
 extern "C" WINAPI void tt_raise_exception_impl(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx)
 {
+    /* raised from inside RaiseException, as on Windows, not from the caller: the context is at kernelbase's "ret"
+     * with the return address on the stack (bug: ExceptionAddress was the caller's, and the .NET Framework took a
+     * managed fault that clr.dll re-raises for a fault of its own and failed fast on every NullReferenceException) */
+    if (uintptr_t pc = __atomic_load_n(&tt_raise_return_pc, __ATOMIC_ACQUIRE)) { ctx->Rip = pc; ctx->Rsp -= 8; }
     EXCEPTION_RECORD rec = { code, flags & EXCEPTION_NONCONTINUABLE, NULL, (void *)ctx->Rip, 0, { 0 } };
     if (nargs > EXCEPTION_MAXIMUM_PARAMETERS) nargs = EXCEPTION_MAXIMUM_PARAMETERS;
     if (args) { rec.NumberParameters = nargs; memcpy(rec.ExceptionInformation, args, nargs * sizeof(ULONG_PTR)); }
@@ -765,6 +789,7 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
         if (take_collided(&dc, collided)) rec->ExceptionFlags |= EXCEPTION_COLLIDED_UNWIND;
         collided = NULL;
         if (dc.LanguageHandler) {
+        again:
             if (dc.EstablisherFrame == (DWORD64)end_frame) rec->ExceptionFlags |= EXCEPTION_TARGET_UNWIND;
             dc.TargetIp = (DWORD64)target_ip;
             dc.ContextRecord = context;
@@ -775,6 +800,25 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
             EXCEPTION_DISPOSITION r = dc.LanguageHandler(rec, (void *)dc.EstablisherFrame, context, &dc);
             ddepth = level;
             rec->ExceptionFlags &= ~(EXCEPTION_TARGET_UNWIND | EXCEPTION_COLLIDED_UNWIND);
+            if (r == ExceptionCollidedUnwind && dc.ContextRecord && dc.LanguageHandler) {
+                /* as phase 1 (see dispatch_exception): the handler named another frame, with its own context in
+                 * ContextRecord; as Windows, its unwind handler runs now (EXCEPTION_COLLIDED_UNWIND set) and the
+                 * unwind goes on from its caller. Bug: the disposition was ignored and the unwind went on through
+                 * the .NET Framework's redirect stub, whose registers the catch then resumed with. */
+                CONTEXT cur = *dc.ContextRecord;
+                cur.Rip = dc.ControlPc;
+                *context = cur; next = cur;
+                void *hd = NULL;
+                if (dc.FunctionEntry) virtual_unwind(UNW_FLAG_NHANDLER, dc.ImageBase, dc.ControlPc, dc.FunctionEntry, &next, &hd, &dc.EstablisherFrame);
+                else { size_t ret; if (!tt_peek_word((const size_t *)cur.Rsp, &ret)) break; dc.EstablisherFrame = cur.Rsp; next.Rip = ret; next.Rsp += 8; }
+                if (tt_debug > 1) tt_log("  p2 collided: pc=%#llx frame=%#llx handler=%p\n", (unsigned long long)dc.ControlPc, (unsigned long long)dc.EstablisherFrame, (void *)dc.LanguageHandler);
+                if (!stack_ok(dc.EstablisherFrame) || (end_frame && dc.EstablisherFrame > (DWORD64)end_frame)) {
+                    tt_log("RtlUnwindEx: collided frame %#llx is not below the target %p\n", (unsigned long long)dc.EstablisherFrame, end_frame);
+                    tt_exit_process((int)STATUS_INVALID_UNWIND_TARGET);
+                }
+                rec->ExceptionFlags |= EXCEPTION_COLLIDED_UNWIND;
+                goto again;
+            }
             if (r != ExceptionContinueSearch && r != ExceptionCollidedUnwind)
                 tt_log("unwind handler returned invalid disposition %d\n", r);
         }

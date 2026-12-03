@@ -855,6 +855,7 @@ static lazy_dir lazy_dirs[3];
 #ifdef __x86_64__
 /* ntdll's system call stubs (base + LAZY_END, syscall.cpp), once its module has them */
 static uint8_t *ntdll_stubs;
+extern "C" { uintptr_t tt_raise_return_pc; }   /* src/seh.cpp */
 #endif
 int tt_syscall_stub_index(const char *name);
 static int lazy_dir_count;
@@ -982,6 +983,9 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     extern bool tt_syscall_stubs_active(void); extern size_t tt_syscall_stub_span(void); extern void tt_syscall_write_stubs(uint8_t *at);
     bool stubs = dir && !strcmp(lname_noext, "ntdll") && tt_syscall_stubs_active();
     if (stubs) m->size += tt_syscall_stub_span();
+    /* kernelbase's code page after the thunks: where RaiseException raises from (tt_raise_return_pc) */
+    bool raise_page = dir && !strcmp(lname_noext, "kernelbase");
+    if (raise_page) m->size += 0x1000;
 #endif
     /* the header page (and the reservation for the directory): a module handle like any other (64 KiB boundary,
      * high, where Windows loads its system DLLs) and an image to VirtualQuery (bug: MEM_PRIVATE at any page address) */
@@ -1025,6 +1029,21 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
                 sec[1].VirtualSize += (DWORD)span; nt->OptionalHeader.SizeOfCode = sec[1].VirtualSize;
                 tt_memory_register(at, span, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base);
                 __atomic_store_n(&ntdll_stubs, at, __ATOMIC_RELEASE);
+            }
+            if (raise_page) {
+                /* RaiseException's exceptions come from inside kernelbase on Windows (ExceptionAddress and the
+                 * context's Rip), never from the caller: the .NET Framework's clr.dll re-raises a managed fault from
+                 * its own code and takes an exception at an address of its own for a fault of the runtime (fail
+                 * fast). Here a "ret" stands for the inside of RaiseException: a frame without unwind data, a leaf,
+                 * whose return address is the caller's; continuing the exception returns to the caller. */
+                uint8_t *at = m->base + LAZY_END;
+                mprotect(at, 0x1000, PROT_READ | PROT_WRITE);
+                memset(at, 0xCC, 0x1000);
+                at[0] = 0xC3;
+                mprotect(at, 0x1000, PROT_READ | PROT_EXEC);
+                sec[1].VirtualSize += 0x1000; nt->OptionalHeader.SizeOfCode = sec[1].VirtualSize;
+                tt_memory_register(at, 0x1000, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base);
+                __atomic_store_n(&tt_raise_return_pc, (uintptr_t)at, __ATOMIC_RELEASE);
             }
 #endif
         }
@@ -2769,9 +2788,10 @@ tt_module *tt_load_exe(const char *unix_path)
     *(void **)(tt_peb + PEB_ImageBaseAddress) = m->base;
     { extern void tt_spawn_publish_peb(void); tt_spawn_publish_peb(); }   /* the parent may read our PEB now (spawn.cpp) */
     module_link(m);
-    /* kernel32 & ntdll are always "loaded", as on Windows */
+    /* kernel32, kernelbase & ntdll are always "loaded", as on Windows */
     tt_load_library("ntdll.dll", NULL);
     tt_load_library("kernel32.dll", NULL);
+    tt_load_library("kernelbase.dll", NULL);   /* in every process since Windows 7 (and where RaiseException raises from) */
     redist_start_scan(m);
     loading_exe_imports = true;
     DWORD ierr = ERROR_MOD_NOT_FOUND;

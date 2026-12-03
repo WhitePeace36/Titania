@@ -452,6 +452,107 @@ static int guard_tests(void)
     return ok;
 }
 
+#ifdef _WIN64
+/* RaiseException raises from inside kernelbase, as on Windows: ExceptionAddress and the context's Rip lie in
+ * kernelbase.dll (always loaded), and continuing returns to the caller with its registers. Bug: they were the
+ * caller's return address, and the .NET Framework took every NullReferenceException (clr.dll re-raises the fault
+ * from its own code) for a fault in the runtime and failed fast. */
+static void *ra_addr; static DWORD64 ra_rip; static int ra_calls;
+static LONG WINAPI ra_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != 0xE0000A01) return EXCEPTION_CONTINUE_SEARCH;
+    ra_calls++; ra_addr = ep->ExceptionRecord->ExceptionAddress; ra_rip = ep->ContextRecord->Rip;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+__attribute__((noinline)) static int ra_raise(int x)
+{
+    register long keep __asm__("rbx") = 0x5EED0000 + x;   /* a callee-saved register across the continued raise */
+    __asm__ volatile("" : "+r"(keep));
+    RaiseException(0xE0000A01, 0, 0, NULL);
+    __asm__ volatile("" : "+r"(keep));
+    return (int)(keep - 0x5EED0000);
+}
+static int raise_address(void)
+{
+    HMODULE kb = GetModuleHandleA("kernelbase.dll"), at = NULL;
+    void *h = AddVectoredExceptionHandler(1, ra_veh);
+    int r = ra_raise(7);
+    RemoveVectoredExceptionHandler(h);
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (const char *)ra_addr, &at);
+    int ok = kb && r == 7 && ra_calls == 1 && ra_rip == (DWORD64)ra_addr && at == kb;
+    printf("RaiseException address %p (kernelbase %p, module %p), continued %d: %s\n", ra_addr, (void *)kb, (void *)at, r, ok ? "ok" : "FAIL");
+    return ok;
+}
+
+/* A language handler that returns ExceptionCollidedUnwind with another frame in the dispatcher context: Windows
+ * calls that frame's handler next and goes on from its caller, in both phases. The .NET Framework's stubs that a
+ * managed fault is redirected through put the faulting frame back on the walk this way. Here col_g's handler names
+ * col_f's frame: col_m between them is skipped. Bug: the disposition was reported as invalid (phase 1) or
+ * ignored (phase 2), col_m's handler ran and the walk went on through the stub's frame. */
+void col_f(void); void col_m(void); void col_g(void);
+__asm__(".text\n"
+    ".globl col_f\n.def col_f; .scl 2; .type 32; .endef\n.seh_proc col_f\ncol_f:\n"
+    "\tsubq $40, %rsp\n\t.seh_stackalloc 40\n\t.seh_endprologue\n\t.seh_handler col_hf, @except, @unwind\n"
+    "\tcall col_m\n\tnop\n\taddq $40, %rsp\n\tret\n\t.seh_endproc\n"
+    ".globl col_m\n.def col_m; .scl 2; .type 32; .endef\n.seh_proc col_m\ncol_m:\n"
+    "\tsubq $40, %rsp\n\t.seh_stackalloc 40\n\t.seh_endprologue\n\t.seh_handler col_hm, @except, @unwind\n"
+    "\tcall col_g\n\tnop\n\taddq $40, %rsp\n\tret\n\t.seh_endproc\n"
+    ".globl col_g\n.def col_g; .scl 2; .type 32; .endef\n.seh_proc col_g\ncol_g:\n"
+    "\tsubq $40, %rsp\n\t.seh_stackalloc 40\n\t.seh_endprologue\n\t.seh_handler col_hg, @except, @unwind\n"
+    "\tcall col_raise\n\tnop\n\taddq $40, %rsp\n\tret\n\t.seh_endproc\n");
+void col_raise(void) { RaiseException(0xE0000C01, 0, 0, NULL); }
+static int col_f1, col_f2, col_f2_collided, col_m1, col_m2, col_g1, col_g2;
+static DWORD64 col_f_frame, col_f_seen_frame;
+EXCEPTION_DISPOSITION col_hf(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc)
+{
+    (void)ctx; (void)dc;
+    if (rec->ExceptionCode != 0xE0000C01) return ExceptionContinueSearch;
+    if (rec->ExceptionFlags & EXCEPTION_UNWINDING) { col_f2++; if (rec->ExceptionFlags & 0x40 /* EXCEPTION_COLLIDED_UNWIND */) col_f2_collided++; }
+    else { col_f1++; col_f_seen_frame = (DWORD64)frame; }
+    return ExceptionContinueSearch;
+}
+EXCEPTION_DISPOSITION col_hm(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc)
+{
+    (void)frame; (void)ctx; (void)dc;
+    if (rec->ExceptionCode == 0xE0000C01) { if (rec->ExceptionFlags & EXCEPTION_UNWINDING) col_m2++; else col_m1++; }
+    return ExceptionContinueSearch;
+}
+EXCEPTION_DISPOSITION col_hg(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc)
+{
+    (void)frame;
+    if (rec->ExceptionCode != 0xE0000C01) return ExceptionContinueSearch;
+    if (rec->ExceptionFlags & EXCEPTION_UNWINDING) col_g2++; else col_g1++;
+    /* col_f's own context: unwind from the raise (phase 1) or this frame (phase 2) up to the first pc in col_f */
+    CONTEXT c = *(rec->ExceptionFlags & EXCEPTION_UNWINDING ? dc->ContextRecord : ctx);
+    for (int i = 0; i < 16; i++) {
+        DWORD64 base = 0, fr = 0; void *hd = NULL;
+        if (c.Rip > (DWORD64)col_f && c.Rip < (DWORD64)col_m) break;
+        RUNTIME_FUNCTION *fe = RtlLookupFunctionEntry(c.Rip, &base, NULL);
+        if (fe) RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, fe, &c, &hd, &fr, NULL);
+        else { c.Rip = *(DWORD64 *)c.Rsp; c.Rsp += 8; }
+    }
+    if (!(c.Rip > (DWORD64)col_f && c.Rip < (DWORD64)col_m)) return ExceptionContinueSearch;
+    *dc->ContextRecord = c;
+    dc->ControlPc = c.Rip;
+    dc->FunctionEntry = RtlLookupFunctionEntry(c.Rip, &dc->ImageBase, NULL);
+    CONTEXT tmp = c;
+    dc->LanguageHandler = RtlVirtualUnwind(UNW_FLAG_EHANDLER, dc->ImageBase, c.Rip, dc->FunctionEntry, &tmp, &dc->HandlerData, &dc->EstablisherFrame, NULL);
+    col_f_frame = dc->EstablisherFrame;
+    return ExceptionCollidedUnwind;
+}
+static int collided_unwind(void)
+{
+    int caught = 0;
+    __try { col_f(); }
+    __except (GetExceptionCode() == 0xE0000C01 ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { caught = 1; }
+    int ok = caught && col_g1 == 1 && col_f1 == 1 && col_f_seen_frame == col_f_frame && col_m1 == 0
+             && col_g2 == 1 && col_f2 == 1 && col_f2_collided == 1 && col_m2 == 0;
+    printf("collided unwind: caught %d, phase 1 g %d f %d m %d, phase 2 g %d f %d (collided %d) m %d: %s\n", caught,
+           col_g1, col_f1, col_m1, col_g2, col_f2, col_f2_collided, col_m2, ok ? "ok" : "FAIL");
+    return ok;
+}
+#endif
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "guardreject")) {
         guard_test = (guard_test_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaSehGuardTest");
@@ -484,6 +585,8 @@ int main(int argc, char **argv) {
     if (!collided_unwinds()) ok = 0;
 #ifdef _WIN64
     if (!jmp_faults()) ok = 0;
+    if (!raise_address()) ok = 0;
+    if (!collided_unwind()) ok = 0;
 #endif
     printf("%s\n", ok ? "SEH OK" : "SEH FAIL");
     return !ok;
