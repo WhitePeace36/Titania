@@ -253,6 +253,12 @@ static void dbus_load_once()
     sym(tt_dbus.iter_recurse, "dbus_message_iter_recurse"); sym(tt_dbus.connection_get_is_connected, "dbus_connection_get_is_connected");
     sym(tt_dbus.connection_close, "dbus_connection_close"); sym(tt_dbus.connection_unref, "dbus_connection_unref");
     sym(tt_dbus.set_auto_start, "dbus_message_set_auto_start");
+    sym(tt_dbus.get_unix_fd, "dbus_connection_get_unix_fd"); sym(tt_dbus.request_name, "dbus_bus_request_name");
+    sym(tt_dbus.new_signal, "dbus_message_new_signal"); sym(tt_dbus.new_method_return, "dbus_message_new_method_return");
+    sym(tt_dbus.new_error, "dbus_message_new_error"); sym(tt_dbus.send, "dbus_connection_send"); sym(tt_dbus.flush, "dbus_connection_flush");
+    sym(tt_dbus.is_method_call, "dbus_message_is_method_call"); sym(tt_dbus.get_member, "dbus_message_get_member");
+    sym(tt_dbus.get_interface, "dbus_message_get_interface"); sym(tt_dbus.get_type, "dbus_message_get_type");
+    sym(tt_dbus.get_reply_serial, "dbus_message_get_reply_serial"); sym(tt_dbus.validate_utf8, "dbus_validate_utf8");
     tt_dbus.ok = all;
 }
 bool tt_dbus_load()

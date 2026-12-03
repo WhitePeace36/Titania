@@ -1,6 +1,7 @@
 /*
  * libdbus-1.so.3, loaded at run time (src/portal.cpp): its ABI (DBusError, DBusMessageIter layouts)
- * is stable. Used by the portal file dialogs and by avrt (rtkit / the Realtime portal).
+ * is stable. Used by the portal file dialogs, avrt (rtkit / the Realtime portal), the notification area
+ * (trayicon.cpp: StatusNotifierItem) and session notifications (session.cpp: logind).
  */
 #pragma once
 #include "titania.h"
@@ -39,6 +40,20 @@ struct Dbus {
     void (*connection_close)(DBusConnection *);
     void (*connection_unref)(DBusConnection *);
     void (*set_auto_start)(DBusMessage *, unsigned);
+    /* serving objects (trayicon.cpp) and watching signals */
+    unsigned (*get_unix_fd)(DBusConnection *, int *);
+    int (*request_name)(DBusConnection *, const char *, unsigned, DBusError_ *);
+    DBusMessage *(*new_signal)(const char *, const char *, const char *);
+    DBusMessage *(*new_method_return)(DBusMessage *);
+    DBusMessage *(*new_error)(DBusMessage *, const char *, const char *);
+    unsigned (*send)(DBusConnection *, DBusMessage *, uint32_t *);
+    void (*flush)(DBusConnection *);
+    unsigned (*is_method_call)(DBusMessage *, const char *, const char *);
+    const char *(*get_member)(DBusMessage *);
+    const char *(*get_interface)(DBusMessage *);
+    int (*get_type)(DBusMessage *);
+    uint32_t (*get_reply_serial)(DBusMessage *);
+    unsigned (*validate_utf8)(const char *, DBusError_ *);   /* libdbus aborts the process on invalid UTF-8: check what came from programs */
     bool ok;
 };
 extern Dbus tt_dbus;

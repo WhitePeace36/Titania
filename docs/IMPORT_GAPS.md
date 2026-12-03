@@ -65,8 +65,8 @@ VKD3D-Proton) not counted below).
 | # | gap | programs | notes / suggested topic |
 |---:|---|---:|---|
 | 1 | kernel32 HeapDestroy keeps the heap (12), HeapLock/HeapUnlock no-ops (3) | 12 | heap internals (ntdll/kernel32 owner) |
-| 2 | user32 SetWindowRgn/GetWindowRgn(Box) (9/5), SetLayeredWindowAttributes (8), MessageBeep (10), NotifyWinEvent/UnhookWinEvent (7/3) | 9 | window regions as Wayland input/opaque regions + alpha (wp_alpha_modifier_v1): a user32 topic |
-| 3 | shell32 Shell_NotifyIconW returns FALSE (9), Shell_NotifyIconGetRect/A, SHAppBarMessage, SHChangeNotify (7), SHAddToRecentDocs (4) | 9 | tray icons need a StatusNotifierItem host: separate topic |
+| 2 | user32 SetWindowRgn/GetWindowRgn(Box) (9/5), SetLayeredWindowAttributes (8), MessageBeep (10) (NotifyWinEvent/SetWinEventHook/UnhookWinEvent: done, topic 148) | 9 | window regions as Wayland input/opaque regions + alpha (wp_alpha_modifier_v1): a user32 topic |
+| 3 | shell32 Shell_NotifyIconGetRect, SHAppBarMessage, SHChangeNotify (7), SHAddToRecentDocs (4) | 9 | Shell_NotifyIconW/A done (StatusNotifierItem, topic 148); GetRect: the protocol has no icon position |
 | 4 | advapi32 event log: RegisterEventSourceW returns a fake handle (7), DeregisterEventSource, ReportEvent, OpenEventLogA/ReadEventLogW/CloseEventLog; ETW EventWrite/EventSetInformation/TraceEvent... (6) | 8 | an event log store (per prefix) + ETW consumer API: separate topic |
 | 5 | gdi32 printing: StartPage/EndPage/EndDoc/AbortDoc/SetAbortProc (7), winspool EnumPrintersW/GetPrinterW/DeviceCapabilitiesW (6), comdlg32 PrintDlgExW (5) | 7 | printing subsystem (CUPS or print-to-PDF): separate topic |
 | 6 | kernel32 debug API: DebugActiveProcess(Stop), WaitForDebugEvent, ContinueDebugEvent; ntdll NtGetNextThread | 3 | needs a debug-event channel between processes: separate topic (ntdll/kernel32 owner) |
@@ -163,7 +163,7 @@ flag) uploads frames from the streaming thread unsynchronised with the game's re
 | 15 | ole32 structured storage + monikers | StgCreateDocfile, StgOpenStorage(OnILockBytes), StgIsStorageFile, ReadClassStg/WriteClassStg, Read/WriteFmtUserTypeStg, SetConvertStg, CreateILockBytesOnHGlobal (E_NOTIMPL today), CreateItemMoniker, CreateFileMoniker, CreateGenericComposite, OleCreate*, OleLoad, OleSave | 3 | 4Classic (MFC COleDocument) | open: needs a compound-file implementation |
 | 16 | setupapi drivers | SetupDiBuildDriverInfoList, SetupDiCallClassInstaller, SetupDiCreateDeviceInfoW, ... | 3 | CEF, Steam | open |
 | 17 | user32 touch/gestures | GetGestureInfo, CloseGestureInfoHandle, SetGestureConfig, GetTouchInputInfo, IsTouchWindow, UnregisterTouchWindow, PhysicalToLogicalPoint(ForPerMonitorDPI) | 3 | 4Classic, Battle.net, GIMP, Godot | open |
-| 18 | shell32 notify icon | Shell_NotifyIconGetRect, Shell_NotifyIconA | 3 | Battle.net, Godot, Unity Hub, Steam | open (needs StatusNotifierItem) |
+| 18 | shell32 notify icon | Shell_NotifyIconGetRect, Shell_NotifyIconA | 3 | Battle.net, Godot, Unity Hub, Steam | Shell_NotifyIconW/A done (StatusNotifierItem); GetRect open |
 | 19 | winrt api sets | RoOriginateError, Ro(Un)RegisterActivationFactories, RoRegisterForApartmentShutdown, Get/SetRestrictedErrorInfo, WindowsStringHasEmbeddedNull | 4 | msvc runtime, Battle.net, Steam | open |
 | 20 | dbghelp legacy Sym* | 54 functions | 1-2 | GIMP (drmingw) | open |
 
