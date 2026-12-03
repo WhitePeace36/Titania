@@ -121,27 +121,6 @@ static void surface_unmap(VkSurfaceKHR s) { pthread_mutex_lock(&vk_lock); for (i
 static WINAPI VkResult tt_vkCreateWin32SurfaceKHR(VkInstance inst, const VkWin32SurfaceCreateInfoKHR_ *info, const VkAllocationCallbacks *a, VkSurfaceKHR *out)
 {
     (void)a;
-    if (!info || !out) return VK_ERROR_INITIALIZATION_FAILED;
-    /* no window: DXVK's swapchain for DirectComposition (IDXGIFactory2::CreateSwapChainForComposition). Its
-     * frames are not shown through this surface: dcomp.dll composes the presented buffers into the target
-     * window of the visual that has the swapchain as content (src/dcomp.cpp) */
-    /* DXVK makes its windowless swapchains on a dummy window of its own that is never shown (DXGI's
-     * CreateSwapChainForComposition, dxgi_surface.cpp): a Wayland surface would map it, and a black
-     * toplevel covered the WebView2 page. It is a headless surface like the one without a window. */
-    tt_window *dw = info->hwnd ? tt_window_get(info->hwnd) : NULL;
-    bool dxvk_dummy = false;
-    if (dw && !dw->visible && dw->cls) {
-        static const char16_t name[] = u"DXVKDUMMYWNDCLASS";
-        dxvk_dummy = !memcmp(dw->cls->name, name, sizeof name);
-    }
-    if (!info->hwnd || dxvk_dummy) {
-        VkHeadlessSurfaceCreateInfoEXT ci = { VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT, NULL, 0 };
-        PFN_vkCreateHeadlessSurfaceEXT f = (PFN_vkCreateHeadlessSurfaceEXT)host_gipa(inst, "vkCreateHeadlessSurfaceEXT");
-        VkResult r = f ? f(inst, &ci, NULL, out) : VK_ERROR_EXTENSION_NOT_PRESENT;
-        if (r == VK_SUCCESS) surface_map(*out, NULL, false);
-        TT_TRACE("vkCreateWin32SurfaceKHR(hwnd=%p) -> headless surface for a composition swapchain, result %d\n", info->hwnd, r);
-        return r;
-    }
     tt_window *w = tt_window_get(info->hwnd);
 #ifdef __x86_64__
     if ((!w && tt_xwin_owner(info->hwnd, NULL)) || (w && tt_xembed_host(info->hwnd))) {   /* another process's window, or ours embedded in one: a headless surface, Titania's swapchains */
