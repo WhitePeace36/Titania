@@ -993,7 +993,31 @@ static WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert)
     tt_RtlRestoreContext(ctx, NULL);
 }
 static CDECL void tt___fastfail(unsigned code) { tt_log("__fastfail(%u)\n", code); tt_exit_process((int)0xC0000409); }
-static WINAPI void tt_RaiseFailFastException(EXCEPTION_RECORD *r, CONTEXT *c, DWORD f) { (void)c; (void)f; tt_log("RaiseFailFastException(%#x)\n", r ? r->ExceptionCode : 0); tt_exit_process((int)0xC0000409); }
+static WINAPI void tt_RaiseFailFastException(EXCEPTION_RECORD *r, CONTEXT *c, DWORD f)
+{
+    (void)c; (void)f;
+    void *ret = __builtin_return_address(0);   /* where it was raised: the caller names the failing check */
+    tt_module *m = tt_find_module_by_addr(ret);
+    tt_log("RaiseFailFastException(%#x) from %s+%#llx, parameters %#llx %#llx %#llx\n", r ? r->ExceptionCode : 0, m ? m->name : "?",
+           m ? (unsigned long long)((uint8_t *)ret - m->base) : 0ull, r && r->NumberParameters > 0 ? (unsigned long long)r->ExceptionInformation[0] : 0ull,
+           r && r->NumberParameters > 1 ? (unsigned long long)r->ExceptionInformation[1] : 0ull,
+           r && r->NumberParameters > 2 ? (unsigned long long)r->ExceptionInformation[2] : 0ull);   /* WIL: fast-fail code, HRESULT, line */
+    if (tt_debug) {   /* likely callers: native module addresses on the stack */
+        const uintptr_t *sp = (const uintptr_t *)__builtin_frame_address(0);
+        uintptr_t top = *(uintptr_t *)(tt_teb() + TEB_StackBase);   /* never past the thread's stack */
+        char line[512]; int len = 0, found = 0;
+        for (int i = 0; i < 256 && found < 12 && len < 440 && (uintptr_t)(sp + i + 1) <= top; i++) {
+            tt_module *cm = tt_find_module_by_addr((void *)sp[i]);
+            if (!cm || cm->builtin) continue;
+            len += snprintf(line + len, sizeof line - len, " %s+%#llx", cm->name, (unsigned long long)(sp[i] - (uintptr_t)cm->base));
+            found++;
+        }
+        if (found) tt_log("  stack:%s\n", line);
+        extern void tt_relay_dump(int n);
+        if (getenv("TITANIA_RELAY")) tt_relay_dump(200);
+    }
+    tt_exit_process((int)0xC0000409);
+}
 
 TT_EXPORTS("kernel32", seh,
     { "RtlCaptureContext", (void *)tt_RtlCaptureContext }, { "RtlRestoreContext", (void *)tt_RtlRestoreContext },
