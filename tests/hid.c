@@ -1094,12 +1094,12 @@ static void test_hotplug(void)
     HIDD_ATTRIBUTES a = { sizeof a };
     CHECK(hp != INVALID_HANDLE_VALUE && HidD_GetAttributes(hp, &a) && a.VendorID == 0x1209 && a.ProductID == 1);
     CloseHandle(hp);
-    /* the hotplugged device sits on the virtual bus */
+    /* the hotplugged virtual (uhid) device is root-enumerated, as software HID devices are on Windows */
     BYTE pb[512]; DEVPROPTYPE pt; DEVINST dev, parent; WCHAR id[256];
     len = sizeof pb;
     CHECK(CM_Get_Device_Interface_PropertyW(cb_path, &DEVPKEY_Device_InstanceId, &pt, pb, &len, 0) == CR_SUCCESS);
     CHECK(CM_Locate_DevNodeW(&dev, (WCHAR *)pb, 0) == CR_SUCCESS && CM_Get_Parent(&parent, dev, 0) == CR_SUCCESS);
-    CHECK(CM_Get_Device_IDW(parent, id, 256, 0) == CR_SUCCESS && wstarts(id, L"UHID\\VID_1209&PID_0001\\"));
+    CHECK(CM_Get_Device_IDW(parent, id, 256, 0) == CR_SUCCESS && wstarts(id, L"ROOT\\VID_1209&PID_0001\\"));
 
     /* unplug */
     WCHAR gone[512]; wcscpy(gone, cb_path);

@@ -14,6 +14,7 @@ Steps, each after xusb.exe creates the file <dir>/<name>:
   go1    event7: A down, left stick right
   go2    event7: guide down
   go3    unplug event7
+  replug unplug event8 and event9, plug them back as event11 (Bluetooth, first) and event10
 Mode "loop" (manual GameInput checks): plug at once, then toggle A on both pads every 0.5 s.
 Usage: python3 -I tests/fake_xusb.py <dir> [timeout-seconds] [loop]
 """
@@ -137,4 +138,9 @@ wait_file("go2", pads)
 xbox.send((EV_KEY, BTN_MODE, 1))
 wait_file("go3", pads)
 xbox.unplug(); pads = [gen, bt]
+wait_file("replug", pads)
+# both pads come back on new event nodes, the Bluetooth one first (other ids, user indices and discovery order)
+gen.unplug(); bt.unplug(); serve(0.5, [])
+bt = Pad("event11", bt.hdr); serve(0.5, [bt])
+gen = Pad("event10", gen.hdr); pads = [gen, bt]
 wait_file("done", pads)

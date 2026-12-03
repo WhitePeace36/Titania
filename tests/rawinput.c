@@ -13,6 +13,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
+#include <ctype.h>
 #include <stddef.h>
 
 static int fails;
@@ -501,6 +502,11 @@ static void test_devnotify(void)
         RID_DEVICE_INFO info = { sizeof info }; UINT sz = sizeof info;
         CHECK(devchange_wp[i] == GIDC_ARRIVAL);
         CHECK(GetRawInputDeviceInfoW((HANDLE)devchange[i], RIDI_DEVICEINFO, &info, &sz) == sizeof info && info.dwType == (DWORD)i);   /* mouse, keyboard */
+        /* the name is a Windows device interface path: no runtime name in it */
+        char name[256]; UINT nsz = sizeof name;
+        CHECK(GetRawInputDeviceInfoA((HANDLE)devchange[i], RIDI_DEVICENAME, name, &nsz) > 0 && !strncmp(name, "\\\\?\\HID#VID_", 12));
+        for (char *c = name; *c; c++) *c = (char)tolower((unsigned char)*c);
+        CHECK(!strstr(name, "titania"));
     }
     RAWINPUTDEVICE rm[2] = { { 1, 2, RIDEV_REMOVE, NULL }, { 1, 6, RIDEV_REMOVE, NULL } };
     CHECK(RegisterRawInputDevices(rm, 2, sizeof rm[0]));

@@ -184,67 +184,101 @@ int hid_of_input(const char *syspath, int n)
     return -1;
 }
 
+/* a pad XInput serves: its HID game collection carries "&IG_00" (SDL and others skip the HID/DirectInput view of
+ * such a device); 00 is the XInput interface of the device, not the user index, so the name does not depend on
+ * discovery order */
+bool xinput_served(const tt_joy_info &j) { return j.xinput_slot >= 0; }
+/* Sony and Nintendo pads are HID devices only on Windows (no XInput driver), and HID users (GameInput's own
+ * mappings, SDL, Steam) know them with touchpad, motion and lights: no XUSB side */
+bool sony_or_nintendo(uint16_t vid) { return vid == 0x054C || vid == 0x057E; }
+/* the HID device's game collection (Generic Desktop joystick, gamepad, multi-axis controller), or -1 */
+int game_coll(const tt_hid_dev *d)
+{
+    for (int c = 0; c < d->ncoll; c++)
+        if (d->coll[c].usage_page == 1 && (d->coll[c].usage == 4 || d->coll[c].usage == 5 || d->coll[c].usage == 8)) return c;
+    return -1;
+}
+/* the HID\... hardware ID part of a HID device: a Bluetooth device's is HID\{00001124-...}_VID&0002vvvv_PID&pppp */
+std::string hid_prefix(const tt_hid_dev *d)
+{
+    if (d->bus == 3) return fmt("HID\\VID_%04X&PID_%04X%s", d->vid, d->pid, mi(d).c_str());
+    if (d->bus == 5) return fmt("HID\\%s_VID&0002%04X_PID&%04X", BT_HID_UUID, d->vid, d->pid);
+    return fmt("HID\\VID_%04X&PID_%04X", d->vid, d->pid);
+}
+/* the instance ID of a HID collection (ig: an XInput pad's game collection) */
+std::string hid_id(const tt_hid_dev *d, int c, bool ig)
+{
+    std::string col = d->ncoll > 1 ? fmt("&Col%02d", c + 1) : "";
+    return fmt("%s%s%s\\8&%08X&0&%04X", hid_prefix(d).c_str(), ig ? "&IG_00" : "", col.c_str(), d->hash, c);
+}
+/* the physical position of a pad: the USB device above its input device, else the input device itself (virtual
+ * pads), else its node; never the connection counter, so a pad that comes back keeps its names */
+std::string pad_position(const tt_joy_info &j)
+{
+    std::string pos = j.syspath;
+    for (std::string up = pos; up.size() > 1; up = up.substr(0, up.rfind('/')))
+        if (!access((up + "/idVendor").c_str(), F_OK)) { pos = up; break; }
+    return pos.empty() ? std::string(j.path) : pos;
+}
+
 /* rescan and bring the tree up to date */
 void sync_nodes()
 {
     int n = tt_hid_refresh();
+    /* the pads: for XUSB nodes, and to name the game collection of an XInput pad's HID device */
+    bool want_pads = __atomic_load_n(&xusb_on, __ATOMIC_ACQUIRE);
+    for (int di = 0; di < n && !want_pads; di++) {
+        tt_hid_dev *d = tt_hid_get(di);
+        want_pads = d && d->present && game_coll(d) >= 0;
+    }
     std::vector<tt_joy_info> pads;
-    if (__atomic_load_n(&xusb_on, __ATOMIC_ACQUIRE)) {
+    if (want_pads) {
         pads.resize(16);
         pads.resize((size_t)std::min(tt_joy_list(pads.data(), 16), 16));
+    }
+    std::vector<char> ig((size_t)(n > 0 ? n : 0));   /* the HID device is an XInput pad's */
+    for (auto &j : pads) {
+        int di = hid_of_input(j.syspath, n);
+        if (di >= 0 && xinput_served(j)) ig[(size_t)di] = 1;
     }
     tt::ScopedLock l(nodes_lock);
     if (nodes.empty()) nodes.push_back({ "HTREE\\ROOT\\0", -1, K_ROOT, -1, -1, true, true, nullptr, nullptr, nullptr });
     for (size_t i = 1; i < nodes.size(); i++) nodes[i].present = false;
-    std::vector<std::string> prefixes((size_t)(n > 0 ? n : 0));   /* each HID device's HID\... hardware ID part */
     for (int di = 0; di < n; di++) {
         tt_hid_dev *d = tt_hid_get(di);
         if (!d || !d->present) continue;
         int parent;
-        std::string &hid_prefix = prefixes[(size_t)di];
         if (d->bus == 3) {
             std::string inst = serial_ok(d->serial) ? d->serial : fmt("6&%08X&0&1", d->usb_hash);
             int usb = add_node_locked(fmt("USB\\VID_%04X&PID_%04X\\%s", d->vid, d->pid, inst.c_str()), 0, K_USBDEV, di, -1);
             parent = composite(d) ? add_node_locked(fmt("USB\\VID_%04X&PID_%04X&MI_%02X\\7&%08X&0&%04X", d->vid, d->pid, d->iface, d->usb_hash, d->iface), usb, K_USBIF, di, -1) : usb;
-            hid_prefix = fmt("HID\\VID_%04X&PID_%04X%s", d->vid, d->pid, mi(d).c_str());
         } else if (d->bus == 5) {
             parent = add_node_locked(fmt("BTHENUM\\%s_VID&0002%04X_PID&%04X\\7&%08X&0&%s_C00000000", BT_HID_UUID, d->vid, d->pid, d->usb_hash,
                                          serial_ok(d->serial) ? d->serial : "000000000000"), 0, K_BT, di, -1);
-            hid_prefix = fmt("HID\\%s_VID&0002%04X_PID&%04X", BT_HID_UUID, d->vid, d->pid);
         } else {
-            const char *bus = d->bus == 0x18 ? "ACPI\\PNP0C50" : "UHID";
+            /* I2C HID devices are ACPI ones; virtual (uhid) and other buses are root-enumerated, as software HID devices are on Windows */
+            const char *bus = d->bus == 0x18 ? "ACPI\\PNP0C50" : "ROOT";
             parent = add_node_locked(fmt("%s\\VID_%04X&PID_%04X\\%08X", bus, d->vid, d->pid, d->usb_hash), 0, K_BUS, di, -1);
-            hid_prefix = fmt("HID\\VID_%04X&PID_%04X", d->vid, d->pid);
         }
-        for (int c = 0; c < d->ncoll; c++) {
-            std::string col = d->ncoll > 1 ? fmt("&Col%02d", c + 1) : "";
-            add_node_locked(fmt("%s%s\\8&%08X&0&%04X", hid_prefix.c_str(), col.c_str(), d->hash, c), parent, K_HID, di, c);
-        }
+        int gc = ig[(size_t)di] ? game_coll(d) : -1;
+        for (int c = 0; c < d->ncoll; c++) add_node_locked(hid_id(d, c, c == gc), parent, K_HID, di, c);
     }
     /* XInput pads (gamepads XInput serves) and their XUSB interface: on the HID device's bus node when the pad
      * is a hidraw device too, else a USB device of their own (named after the physical device, so a pad that
      * comes back is the same node) */
+    if (__atomic_load_n(&xusb_on, __ATOMIC_ACQUIRE))
     for (auto &j : pads) {
-        if (j.xinput_slot < 0 || !tt_joy_is_gamepad(&j)) continue;
+        if (!xinput_served(j) || !tt_joy_is_gamepad(&j)) continue;
         int di = hid_of_input(j.syspath, n), ni;
         if (di >= 0) {
             tt_hid_dev *d = tt_hid_get(di);
-            /* Sony and Nintendo pads are HID devices only on Windows (no XInput driver), and HID users (GameInput's
-             * own mappings, SDL, Steam) know them with touchpad, motion and lights: no XUSB side */
-            if (d->vid == 0x054C || d->vid == 0x057E) continue;
+            if (sony_or_nintendo(d->vid)) continue;
             int parent = 0;
             for (size_t i = 1; i < nodes.size(); i++)
                 if (nodes[i].present && nodes[i].dev == di && (nodes[i].kind == K_USBDEV || nodes[i].kind == K_USBIF || nodes[i].kind == K_BT || nodes[i].kind == K_BUS)) parent = (int)i;
-            /* the HID device's own prefix: a Bluetooth pad's is HID\{00001124-...}_VID&0002vvvv_PID&pppp (bug: HID\VID_v&PID_p) */
-            ni = add_node_locked(fmt("%s&IG_00\\9&%08X&0&0000", prefixes[(size_t)di].c_str(), d->hash), parent, K_XUSB, (int)j.id, di);
-        } else {
-            /* the USB device above the input device, else the input device itself (virtual pads), else the node */
-            std::string pos = j.syspath;
-            for (std::string up = pos; up.size() > 1; up = up.substr(0, up.rfind('/')))
-                if (!access((up + "/idVendor").c_str(), F_OK)) { pos = up; break; }
-            if (pos.empty()) pos = j.path;
-            ni = add_node_locked(fmt("USB\\VID_%04X&PID_%04X\\6&%08X&0&1", j.vendor, j.product, fnv((pos + "/xusb").c_str())), 0, K_XUSB, (int)j.id, -1);
-        }
+            ni = add_node_locked(fmt("%s&IG_00\\9&%08X&0&0000", hid_prefix(d).c_str(), d->hash), parent, K_XUSB, (int)j.id, di);
+        } else
+            ni = add_node_locked(fmt("USB\\VID_%04X&PID_%04X\\6&%08X&0&1", j.vendor, j.product, fnv((pad_position(j) + "/xusb").c_str())), 0, K_XUSB, (int)j.id, -1);
         if (!nodes[ni].joy) nodes[ni].joy = new tt_joy_info;
         *nodes[ni].joy = j;
     }
@@ -371,7 +405,8 @@ void node_info(const Node &n, Info &i)
         i.bus = GUID_BUS_HID; i.bus_desc = d->product;
         i.desc = d->bus == 0x18 ? "I2C HID Device" : "HID Device"; i.cls = GUID_HIDCLASS; i.cls_name = "HIDClass";
         i.hwids = { n.id.substr(0, n.id.rfind('\\')) };
-        i.compat = { d->bus == 0x18 ? "ACPI\\PNP0C50" : "UHID\\GENERIC", d->bus == 0x18 ? "PNP0C50" : "UHID" };
+        /* a root-enumerated device has hardware IDs only */
+        if (d->bus == 0x18) i.compat = { "ACPI\\PNP0C50", "PNP0C50" };
         break;
     case K_HID: {
         tt_hid_coll *c = &d->coll[n.coll];
@@ -552,6 +587,36 @@ bool tt_hid_path_lookup(const char *path, int *dev, int *coll)
     if (!n.present) return false;
     *dev = n.dev; *coll = n.coll;
     return true;
+}
+
+/* the hidraw device of a pad (rescanned when it is not known yet), or NULL */
+static tt_hid_dev *pad_hid(const tt_joy_info *j)
+{
+    int di = hid_of_input(j->syspath, tt_hid_count());
+    if (di < 0 && *j->syspath) di = hid_of_input(j->syspath, tt_hid_refresh());
+    tt_hid_dev *d = di >= 0 ? tt_hid_get(di) : nullptr;
+    return d && d->ncoll > 0 ? d : nullptr;
+}
+/* the interface path of the pad's HID game collection, the one SetupDi lists (DIPROP_GUIDANDPATH, RIDI_DEVICENAME);
+ * a pad without hidraw device gets the same form, named after its physical position */
+void tt_joy_hid_path(const tt_joy_info *j, char *out, size_t n)
+{
+    Node nd{};
+    nd.kind = K_HID;
+    if (tt_hid_dev *d = pad_hid(j)) {
+        int c = game_coll(d);
+        nd.id = hid_id(d, c < 0 ? 0 : c, c >= 0 && xinput_served(*j));
+    } else
+        nd.id = fmt("HID\\VID_%04X&PID_%04X%s\\8&%08X&0&0000", j->vendor, j->product, xinput_served(*j) ? "&IG_00" : "",
+                    fnv((pad_position(*j) + "/hid").c_str()));
+    snprintf(out, n, "%s", iface_path(nd).c_str());
+}
+/* a pad's stable identity (DirectInput's guidInstance): its physical position, vendor and product */
+uint32_t tt_joy_identity(const tt_joy_info *j)
+{
+    tt_hid_dev *d = pad_hid(j);
+    std::string pos = d ? fmt("hid:%08X", d->hash) : pad_position(*j);
+    return fnv(fmt("%s/%04X/%04X", pos.c_str(), j->vendor, j->product).c_str());
 }
 
 /* ================================================================== setupapi */

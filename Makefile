@@ -438,7 +438,7 @@ $(BUILD)/tests/ansicompat.exe: tests/ansicompat.c tests/stubpop.def | $(BUILD)/t
 	$(DLLTOOL) -k -d tests/stubpop.def -l $(BUILD)/tests/libstubpop.a
 	$(MINGW) -O2 -static -o $@ $< $(if $(filter i386,$(ARCH)),-DSTUBPOP $(BUILD)/tests/libstubpop.a) $(TEST_LIBS)
 $(BUILD)/tests/xusb.exe: tests/xusb.c | $(BUILD)/tests
-	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lsetupapi -lcfgmgr32
+	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lsetupapi -lcfgmgr32 -ldinput8 -ldxguid
 $(BUILD)/tests/display.exe: tests/display.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lsetupapi -lcfgmgr32
 $(BUILD)/tests/dwm.exe: tests/dwm.c | $(BUILD)/tests

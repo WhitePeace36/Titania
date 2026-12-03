@@ -269,10 +269,10 @@ struct dev_desc {
     DWORD type8, type7; WORD page, usage; bool ff = false;
     tt_joy_info info{};
 };
+/* named after the physical device (not /dev/input/eventN): games keep per-device settings under it */
 GUID joy_instance_guid(const tt_joy_info &j)
 {
-    uint32_t h = 2166136261u;
-    for (const char *p = j.path; *p; p++) { h ^= (unsigned char)*p; h *= 16777619u; }
+    uint32_t h = tt_joy_identity(&j);
     return GUID{ 0x9e573ed8 ^ h, 0x7734, 0x11d2, { 0x8d, 0x4a, 0x23, 0x90, 0x3f, 0xb6, 0xbd, 0xf7 } };
 }
 dev_desc desc_keyboard()

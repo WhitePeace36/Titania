@@ -34,10 +34,13 @@ bool tt_joy_state(uint32_t id, int *abs, uint8_t *keys);
 #define TT_JOY_ADDED 0x100
 typedef void (*tt_joy_listener)(void *ctx, uint32_t id, int type, int code, int value);
 void tt_joy_listen(tt_joy_listener fn, void *ctx);
-/* the HID device path Windows would show for a controller ("\\?\hid#vid_..&pid_..[&ig_0N]#...#{hid class}") */
+/* devenum.cpp: the HID interface path of a controller's game collection, as SetupDi lists it
+ * ("\\?\hid#vid_..&pid_..[&ig_00]#...#{hid class}"), stable for the physical device */
 void tt_joy_hid_path(const tt_joy_info *j, char *out, size_t n);
 /* the controller behind winmm joystick id `id` (joyGetPosEx numbering, also IDirectInputJoyConfig8's), 0 if none */
 uint32_t tt_joy_winmm_id(unsigned id);
+/* devenum.cpp: a hash of the controller's physical position, vendor and product (stable across replugs and runs) */
+uint32_t tt_joy_identity(const tt_joy_info *j);
 
 /* the battery of a controller (its evdev node path): the power supply whose device is the input
  * device or one of its ancestors (hid-sony, hid-playstation, hid-nintendo, xpadneo, hid-steam, ...);

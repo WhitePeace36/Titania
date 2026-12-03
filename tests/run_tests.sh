@@ -650,7 +650,7 @@ JOYDIR=$(mktemp -d)
 run "dinput (DirectInput 8/7: keyboard and mouse via SendInput, a synthetic flight stick, force feedback)" "DINPUT OK" sh -c "FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_joy.py $JOYDIR & TITANIA_STRICT=1 TITANIA_INPUT_DIR=$JOYDIR ../titania dinput.exe; wait"
 rm -rf "$JOYDIR"
 HIDDIR=$(mktemp -d)
-run "hid (setupapi/cfgmgr32 device tree, hid.dll HidD/HidP, report I/O, hotplug notifications)" "HID OK" sh -c ": >../fake-hid.log; python3 -I ../../tests/fake_hid.py $HIDDIR 60 >../fake-hid.log 2>&1 & i=0; until grep -q 'FAKE HID READY' ../fake-hid.log || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; TITANIA_STRICT=1 TITANIA_HID_ROOT=$HIDDIR ../titania hid.exe; wait"
+run "hid (setupapi/cfgmgr32 device tree, hid.dll HidD/HidP, report I/O, hotplug notifications)" "HID OK" sh -c ": >../fake-hid.log; python3 -I ../../tests/fake_hid.py $HIDDIR 60 >../fake-hid.log 2>&1 & i=0; until grep -q 'FAKE HID READY' ../fake-hid.log || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; TITANIA_STRICT=1 TITANIA_JOYSTICK=0 TITANIA_HID_ROOT=$HIDDIR ../titania hid.exe; wait"
 rm -rf "$HIDDIR"
 DRMDIR=$(mktemp -d)
 run "display (EnumDisplayDevices, monitor/adapter devices with EDID, QueryDisplayConfig, DisplayConfigGetDeviceInfo)" "DISPLAY OK" sh -c "python3 -I ../../tests/fake_drm.py $DRMDIR >/dev/null && env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_DRM_ROOT=$DRMDIR ../titania display.exe"

@@ -402,8 +402,8 @@ static WINAPI UINT tt_GetRawInputDeviceList(RAWINPUTDEVICELIST *l, UINT *n, UINT
 static bool raw_device_name(HANDLE dev, char *out, size_t n)
 {
     uintptr_t v = (uintptr_t)dev;
-    if (v == 1) { snprintf(out, n, "\\\\?\\HID#VID_0000&PID_0001#titania&mouse#{378de44c-56ef-11d1-bc8c-00a0c91405dd}"); return true; }
-    if (v == 2) { snprintf(out, n, "\\\\?\\HID#VID_0000&PID_0002#titania&keyboard#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}"); return true; }
+    if (v == 1) { snprintf(out, n, "\\\\?\\HID#VID_0000&PID_0001#7&1b3c5d7f&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}"); return true; }
+    if (v == 2) { snprintf(out, n, "\\\\?\\HID#VID_0000&PID_0002#7&2a4c6e80&0&0000#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}"); return true; }
     tt_joy_info j;
     if (v < RAW_JOY_BASE || !tt_joy_info_of((uint32_t)(v - RAW_JOY_BASE), &j)) return false;
     tt_joy_hid_path(&j, out, n);

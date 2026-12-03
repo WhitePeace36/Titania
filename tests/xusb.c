@@ -13,6 +13,8 @@
 #include <cfgmgr32.h>
 #include <devpkey.h>
 #include <xinput.h>
+#define DIRECTINPUT_VERSION 0x0800
+#include <dinput.h>
 #include <winternl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -183,6 +185,45 @@ static int rumble_lines(const char *ff, char *last)
         memcpy(last, p, l); last[l] = 0;
     }
     return n;
+}
+
+/* the HID pads' names as DirectInput, raw input and SetupDi show them (review 200 M1) */
+struct names { WCHAR di[300]; GUID inst; WCHAR raw[300]; };
+static IDirectInput8W *dinput;
+static BOOL CALLBACK di_pad(const DIDEVICEINSTANCEW *d, void *ctx)
+{
+    struct names *out = ctx;
+    IDirectInputDevice8W *dev = NULL;
+    if (FAILED(IDirectInput8_CreateDevice(dinput, &d->guidInstance, &dev, NULL))) return DIENUM_CONTINUE;
+    DIPROPGUIDANDPATH gp = { { sizeof gp, sizeof(DIPROPHEADER), 0, DIPH_DEVICE } };
+    if (SUCCEEDED(IDirectInputDevice8_GetProperty(dev, DIPROP_GUIDANDPATH, &gp.diph))) {
+        int k = wcsstr(gp.wszPath, L"vid_0079&pid_0006") ? 0 : wcsstr(gp.wszPath, L"pid&02e0") ? 1 : -1;
+        if (k >= 0) { wcscpy(out[k].di, gp.wszPath); out[k].inst = d->guidInstance; }
+    }
+    IDirectInputDevice8_Release(dev);
+    return DIENUM_CONTINUE;
+}
+/* fills out[0] (the USB HID pad) and out[1] (the Bluetooth one); 1 when both were found everywhere */
+static int pad_names(struct names *out)
+{
+    memset(out, 0, 2 * sizeof *out);
+    IDirectInput8_EnumDevices(dinput, DI8DEVCLASS_GAMECTRL, di_pad, out, DIEDFL_ATTACHEDONLY);
+    RAWINPUTDEVICELIST rl[16]; UINT rn = 16;
+    UINT got = GetRawInputDeviceList(rl, &rn, sizeof rl[0]);
+    for (UINT i = 0; i < got && got != (UINT)-1; i++) {
+        WCHAR name[300]; UINT nsz = 300;
+        if (rl[i].dwType != RIM_TYPEHID || GetRawInputDeviceInfoW(rl[i].hDevice, RIDI_DEVICENAME, name, &nsz) == (UINT)-1) continue;
+        int k = wcsstr(name, L"VID_0079&PID_0006") ? 0 : wcsstr(name, L"PID&02E0") ? 1 : -1;
+        if (k >= 0) wcscpy(out[k].raw, name);
+    }
+    return out[0].di[0] && out[1].di[0] && out[0].raw[0] && out[1].raw[0];
+}
+static int in_hid_list(const WCHAR *path)
+{
+    static WCHAR list[8192];
+    if (CM_Get_Device_Interface_ListW((GUID *)&HID_GUID, NULL, list, 8192, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS) return 0;
+    for (WCHAR *p = list; *p; p += wcslen(p) + 1) if (!_wcsicmp(p, path)) return 1;
+    return 0;
 }
 
 int main(void)
@@ -614,6 +655,42 @@ int main(void)
 
     CloseHandle(h); CloseHandle(hs); CloseHandle(ro); CloseHandle(hg);
     CM_Unregister_Notification(nh);
+
+    /* review 200 M1: a pad's HID path is the same in DirectInput (DIPROP_GUIDANDPATH), raw input (RIDI_DEVICENAME, upper
+     * case up to the instance part) and SetupDi, so CreateFile opens it; it and guidInstance are named after the
+     * physical device. Bug: the path hashed the connection counter and carried the XInput user index (&ig_0N), and
+     * guidInstance hashed /dev/input/eventN, so all changed on a replug and none matched SetupDi's. */
+    CHECK(SUCCEEDED(DirectInput8Create(GetModuleHandleW(NULL), DIRECTINPUT_VERSION, &IID_IDirectInput8W, (void **)&dinput, NULL)), "DirectInput8Create");
+    struct names before[2], after[2];
+    CHECK(dinput && pad_names(before), "the HID pads in DirectInput and raw input");
+    for (int k = 0; k < 2 && dinput; k++) {
+        CHECK(!_wcsicmp(before[k].di, before[k].raw), "GUIDANDPATH %ls == RIDI_DEVICENAME %ls", before[k].di, before[k].raw);
+        CHECK(in_hid_list(before[k].di), "a SetupDi HID interface: %ls", before[k].di);
+        CHECK(wcsstr(before[k].di, L"&ig_00#") != NULL && wcsstr(before[k].raw, L"&IG_00#") != NULL, "XInput pads carry IG_00: %ls", before[k].raw);
+        HANDLE hh = CreateFileW(before[k].raw, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        struct { ULONG size; USHORT vid, pid, ver; } a = { sizeof a };   /* HIDD_ATTRIBUTES */
+        BOOLEAN (WINAPI *attrs)(HANDLE, void *) = (void *)GetProcAddress(LoadLibraryA("hid.dll"), "HidD_GetAttributes");
+        CHECK(hh != INVALID_HANDLE_VALUE, "CreateFile on the raw input name %ls (%lu)", before[k].raw, GetLastError());
+        if (hh != INVALID_HANDLE_VALUE) {
+            CHECK(attrs && attrs(hh, &a) && a.vid == (k ? 0x045E : 0x0079) && a.pid == (k ? 0x02E0 : 0x0006), "HidD_GetAttributes %04x:%04x", a.vid, a.pid);
+            CloseHandle(hh);
+        }
+    }
+    step("replug");
+    int back = 0;
+    for (DWORD t0 = GetTickCount(); GetTickCount() - t0 < 5000 && dinput; Sleep(50)) {
+        Sleep(200);
+        if ((back = pad_names(after))) break;
+    }
+    CHECK(back, "the pads are back");
+    for (int k = 0; k < 2 && back; k++) {
+        CHECK(!wcscmp(before[k].di, after[k].di), "the same GUIDANDPATH after a replug: %ls / %ls", before[k].di, after[k].di);
+        CHECK(!wcscmp(before[k].raw, after[k].raw), "the same RIDI_DEVICENAME after a replug: %ls / %ls", before[k].raw, after[k].raw);
+        CHECK(IsEqualGUID(&before[k].inst, &after[k].inst), "the same guidInstance after a replug");
+        CHECK(in_hid_list(after[k].di), "still the SetupDi HID interface: %ls", after[k].di);
+    }
+    CHECK(!IsEqualGUID(&before[0].inst, &before[1].inst), "two pads, two instance GUIDs");
+    if (dinput) IDirectInput8_Release(dinput);
     step("done");
     printf("%s\n", ok ? "XUSB OK" : "XUSB FAIL");
     return !ok;

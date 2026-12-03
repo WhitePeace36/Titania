@@ -910,14 +910,6 @@ static WINAPI DWORD tt_XInputGetBaseBusInformation(DWORD i, void *info) { (void)
 
 /* ------------------------------------------------------------------ joystick API (src/joystick.h) */
 
-/* XInput-compatible devices carry "IG_" in their HID path on Windows; SDL and others use it to skip the
- * DirectInput/HID view of a pad they already drive through XInput */
-void tt_joy_hid_path(const tt_joy_info *j, char *out, size_t n)
-{
-    char ig[16] = "";
-    if (j->xinput_slot >= 0) snprintf(ig, sizeof ig, "&ig_%02d", j->xinput_slot);
-    snprintf(out, n, "\\\\?\\hid#vid_%04x&pid_%04x%s#8&titania&0&%04u#{4d1e55b2-f16f-11cf-88cb-001111000030}", j->vendor, j->product, ig, j->id);
-}
 int tt_joy_list(tt_joy_info *out, int max)
 {
     pthread_once(&xi.once, start);
