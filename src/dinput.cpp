@@ -15,6 +15,7 @@
  *    effects (spring/damper/inertia/friction) become evdev ff_effects; gain and autocenter.
  *
  * Exclusive foreground mouse acquisition locks the pointer (zwp_pointer_constraints).
+ * CLSID_DirectInputDevice(8) objects stay uninitialised until IDirectInputDevice::Initialize;
  * Action mapping (BuildActionMap/SetActionMap/EnumDevicesBySemantics/ConfigureDevices) is not
  * implemented and fails with DIERR_UNSUPPORTED.
  */
@@ -121,6 +122,8 @@ TT_GUID(GUID_Friction, 0x13541C2A, 0x8E33, 0x11D0, 0x9A, 0xD0, 0x00, 0xA0, 0xC9,
 TT_GUID(GUID_DEVCLASS_HIDCLASS, 0x745a17a0, 0x74d3, 0x11d0, 0xb6, 0xfe, 0x00, 0xa0, 0xc9, 0x0f, 0x57, 0xda);
 TT_GUID(CLSID_DirectInput, 0x25E609E0, 0xB259, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
 TT_GUID(CLSID_DirectInput8, 0x25E609E4, 0xB259, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(CLSID_DirectInputDevice, 0x25E609E1, 0xB259, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(CLSID_DirectInputDevice8, 0x25E609E5, 0xB259, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
 
 /* ---- SDK structures ---- */
 struct DIOBJECTDATAFORMAT_ { const GUID *pguid; DWORD dwOfs, dwType, dwFlags; };
@@ -1709,9 +1712,128 @@ HRESULT new_dinput(const GUID &iid, void **out, bool di8)
 }
 HRESULT com_dinput8(const GUID &iid, void **out) { return new_dinput(iid, out, true); }
 HRESULT com_dinput7(const GUID &iid, void **out) { return new_dinput(iid, out, false); }
+
+/* CLSID_DirectInputDevice(8) from CoCreateInstance: an uninitialised device that becomes the
+ * device named by IDirectInputDevice::Initialize; until then every other method fails with
+ * DIERR_NOTINITIALIZED. After Initialize the calls go straight to the real device (no lock). */
+struct DevShell {
+    LONG refs = 1;
+    bool di8;
+    void *in[2] = {};                             /* the device's A and W interfaces once initialised */
+    void *face[2] = {};                           /* this object's A and W interfaces */
+    GUID guid{};
+    std::vector<tt::IUnknown *> retired;          /* devices replaced by a later Initialize */
+    explicit DevShell(bool v8) : di8(v8) {}
+};
+template <class C> class DevShellT final : public IDirectInputDevice8T<C> {
+    DevShell *s_;
+    static constexpr int W = sizeof(C) == 2;
+    IDirectInputDevice8T<C> *in() const { return (IDirectInputDevice8T<C> *)__atomic_load_n(&s_->in[W], __ATOMIC_ACQUIRE); }
+public:
+    explicit DevShellT(DevShell *s) : s_(s) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER_;
+        *out = nullptr;
+        int want = -1;
+        if (iid == IID_IUnknown) want = s_->face[1] ? 1 : W;
+        else if (s_->di8) { if (iid == IID_IDirectInputDevice8W) want = 1; else if (iid == IID_IDirectInputDevice8A) want = 0; }
+        else if (iid == IID_IDirectInputDeviceW || iid == IID_IDirectInputDevice2W || iid == IID_IDirectInputDevice7W) want = 1;
+        else if (iid == IID_IDirectInputDeviceA || iid == IID_IDirectInputDevice2A || iid == IID_IDirectInputDevice7A) want = 0;
+        if (want < 0) return E_NOINTERFACE;
+        if (!s_->face[want]) s_->face[want] = want ? (void *)new DevShellT<WCHAR>(s_) : (void *)new DevShellT<char>(s_);
+        AddRef();
+        *out = s_->face[want];
+        return S_OK;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&s_->refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        DevShell *s = s_;                         /* `this` is one of the faces deleted below */
+        LONG r = __atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL);
+        if (!r) {
+            for (void *p : s->in) if (p) ((tt::IUnknown *)p)->Release();
+            for (tt::IUnknown *p : s->retired) p->Release();
+            delete (DevShellT<char> *)s->face[0]; delete (DevShellT<WCHAR> *)s->face[1];
+            delete s;
+        }
+        return (ULONG)r;
+    }
+    HRESULT WINAPI Initialize(HINSTANCE inst, DWORD ver, const GUID *g) override
+    {
+        if (!g) return E_POINTER_;
+        IDirectInputDevice8T<C> *cur = in();
+        if (cur && *g == s_->guid) return cur->Initialize(inst, ver, g);
+        if (cur) {
+            Device *dv = ((DeviceT<WCHAR> *)s_->in[1])->impl();
+            pthread_mutex_lock(&di_lock); bool acq = dv->is_acquired; pthread_mutex_unlock(&di_lock);
+            if (acq) return DIERR_ACQUIRED;
+        }
+        /* a DirectInput object of the class's generation validates the version and finds the device */
+        tt::IUnknown *u = nullptr;
+        HRESULT hr = new_dinput(s_->di8 ? IID_IDirectInput8W : IID_IDirectInput7W, (void **)&u, s_->di8);
+        if (hr) return hr;
+        IDirectInputDevice8T<WCHAR> *dw = nullptr;
+        if (s_->di8) { auto *d = (IDirectInput8T<WCHAR> *)u; hr = d->Initialize(inst, ver); if (!hr) hr = d->CreateDevice(g, &dw, nullptr); }
+        else { auto *d = (IDirectInput7T<WCHAR> *)u; hr = d->Initialize(inst, ver); if (!hr) hr = d->CreateDevice(g, &dw, nullptr); }
+        u->Release();
+        if (hr) return hr;
+        void *da = nullptr;
+        dw->QueryInterface(s_->di8 ? IID_IDirectInputDevice8A : IID_IDirectInputDevice7A, &da);
+        for (void *p : s_->in) if (p) s_->retired.push_back((tt::IUnknown *)p);   /* a poll may still be using them */
+        s_->guid = *g;
+        __atomic_store_n(&s_->in[0], da, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_->in[1], (void *)dw, __ATOMIC_RELEASE);
+        return DI_OK;
+    }
+#define FWD(call) { IDirectInputDevice8T<C> *i = in(); return i ? i->call : DIERR_NOTINITIALIZED; }
+    HRESULT WINAPI GetCapabilities(DIDEVCAPS_ *c) override FWD(GetCapabilities(c))
+    HRESULT WINAPI EnumObjects(enum_objects_cb<C> cb, void *ctx, DWORD f) override FWD(EnumObjects(cb, ctx, f))
+    HRESULT WINAPI GetProperty(const GUID *g, DIPROPHEADER_ *h) override FWD(GetProperty(g, h))
+    HRESULT WINAPI SetProperty(const GUID *g, const DIPROPHEADER_ *h) override FWD(SetProperty(g, h))
+    HRESULT WINAPI Acquire() override FWD(Acquire())
+    HRESULT WINAPI Unacquire() override FWD(Unacquire())
+    HRESULT WINAPI GetDeviceState(DWORD n, void *p) override FWD(GetDeviceState(n, p))
+    HRESULT WINAPI GetDeviceData(DWORD sz, DIDEVICEOBJECTDATA_ *d, DWORD *n, DWORD f) override FWD(GetDeviceData(sz, d, n, f))
+    HRESULT WINAPI SetDataFormat(const DIDATAFORMAT_ *f) override FWD(SetDataFormat(f))
+    HRESULT WINAPI SetEventNotification(HANDLE h) override FWD(SetEventNotification(h))
+    HRESULT WINAPI SetCooperativeLevel(HWND h, DWORD f) override FWD(SetCooperativeLevel(h, f))
+    HRESULT WINAPI GetObjectInfo(DIDEVICEOBJECTINSTANCE_T<C> *o, DWORD obj, DWORD how) override FWD(GetObjectInfo(o, obj, how))
+    HRESULT WINAPI GetDeviceInfo(DIDEVICEINSTANCE_T<C> *d) override FWD(GetDeviceInfo(d))
+    HRESULT WINAPI RunControlPanel(HWND h, DWORD f) override FWD(RunControlPanel(h, f))
+    HRESULT WINAPI CreateEffect(const GUID *g, const DIEFFECT_ *e, IDirectInputEffect **o, tt::IUnknown *u) override FWD(CreateEffect(g, e, o, u))
+    HRESULT WINAPI EnumEffects(enum_effects_cb<C> cb, void *ctx, DWORD t) override FWD(EnumEffects(cb, ctx, t))
+    HRESULT WINAPI GetEffectInfo(DIEFFECTINFO_T<C> *e, const GUID *g) override FWD(GetEffectInfo(e, g))
+    HRESULT WINAPI GetForceFeedbackState(DWORD *o) override FWD(GetForceFeedbackState(o))
+    HRESULT WINAPI SendForceFeedbackCommand(DWORD c) override FWD(SendForceFeedbackCommand(c))
+    HRESULT WINAPI EnumCreatedEffectObjects(BOOL (WINAPI *cb)(IDirectInputEffect *, void *), void *ctx, DWORD f) override FWD(EnumCreatedEffectObjects(cb, ctx, f))
+    HRESULT WINAPI Escape(DIEFFESCAPE_ *e) override FWD(Escape(e))
+    HRESULT WINAPI Poll() override FWD(Poll())
+    HRESULT WINAPI SendDeviceData(DWORD sz, const DIDEVICEOBJECTDATA_ *d, DWORD *n, DWORD f) override FWD(SendDeviceData(sz, d, n, f))
+    HRESULT WINAPI EnumEffectsInFile(const C *f, void *cb, void *ctx, DWORD fl) override FWD(EnumEffectsInFile(f, cb, ctx, fl))
+    HRESULT WINAPI WriteEffectToFile(const C *f, DWORD n, void *e, DWORD fl) override FWD(WriteEffectToFile(f, n, e, fl))
+    HRESULT WINAPI BuildActionMap(void *m, const C *u, DWORD f) override FWD(BuildActionMap(m, u, f))
+    HRESULT WINAPI SetActionMap(void *m, const C *u, DWORD f) override FWD(SetActionMap(m, u, f))
+    HRESULT WINAPI GetImageInfo(void *h) override FWD(GetImageInfo(h))
+#undef FWD
+};
+HRESULT new_devshell(const GUID &iid, void **out, bool di8)
+{
+    DevShell *s = new DevShell(di8);
+    auto *w = new DevShellT<WCHAR>(s);
+    s->face[1] = w;
+    HRESULT hr = w->QueryInterface(iid, out);
+    w->Release();
+    return hr;
+}
+HRESULT com_didevice8(const GUID &iid, void **out) { return new_devshell(iid, out, true); }
+HRESULT com_didevice7(const GUID &iid, void **out) { return new_devshell(iid, out, false); }
+
 } // namespace
 TT_COM_CLASS(DirectInput8, CLSID_DirectInput8, com_dinput8)
 TT_COM_CLASS(DirectInput, CLSID_DirectInput, com_dinput7)
+TT_COM_CLASS(DirectInputDevice8, CLSID_DirectInputDevice8, com_didevice8)
+TT_COM_CLASS(DirectInputDevice, CLSID_DirectInputDevice, com_didevice7)
 
 static WINAPI HRESULT tt_DirectInput8Create(HINSTANCE inst, DWORD ver, const GUID *iid, void **out, tt::IUnknown *outer)
 {

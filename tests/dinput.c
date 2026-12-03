@@ -614,6 +614,59 @@ static void test_dinput7(void)
     }
 }
 
+/* CLSID_DirectInputDevice8 / CLSID_DirectInputDevice: uninitialised devices until Initialize */
+static void test_device_class(void)
+{
+    CoInitialize(NULL);
+    IDirectInputDevice8W *d8 = NULL; IDirectInputDevice8A *a8 = NULL; IUnknown *unk = NULL;
+    CHECK_HR(CoCreateInstance(&CLSID_DirectInputDevice8, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectInputDevice7W, (void **)&unk), E_NOINTERFACE);
+    CHECK_HR(CoCreateInstance(&CLSID_DirectInputDevice8, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectInputDevice8W, (void **)&d8), S_OK);
+    if (d8) {
+        DIDEVCAPS caps = { sizeof caps };
+        DIDEVICEINSTANCEA di = { sizeof di };
+        CHECK_HR(IDirectInputDevice8_GetCapabilities(d8, &caps), DIERR_NOTINITIALIZED);
+        CHECK_HR(IDirectInputDevice8_Acquire(d8), DIERR_NOTINITIALIZED);
+        CHECK_HR(IDirectInputDevice8_QueryInterface(d8, &IID_IDirectInputDevice8A, (void **)&a8), S_OK);
+        CHECK_HR(IDirectInputDevice8_QueryInterface(d8, &IID_IDirectInputDevice2W, (void **)&unk), E_NOINTERFACE);
+        CHECK_HR(IDirectInputDevice8_Initialize(d8, inst, 0x0700, &GUID_SysKeyboard), DIERR_BETADIRECTINPUTVERSION);
+        CHECK_HR(IDirectInputDevice8_Initialize(d8, inst, DIRECTINPUT_VERSION, &GUID_bogus), DIERR_DEVICENOTREG);
+        CHECK_HR(IDirectInputDevice8_GetCapabilities(d8, &caps), DIERR_NOTINITIALIZED);
+        CHECK_HR(IDirectInputDevice8_Initialize(d8, inst, DIRECTINPUT_VERSION, &GUID_SysKeyboard), DI_OK);
+        CHECK_HR(IDirectInputDevice8_GetCapabilities(d8, &caps), DI_OK);
+        CHECK(GET_DIDEVICE_TYPE(caps.dwDevType) == DI8DEVTYPE_KEYBOARD);
+        if (a8) {   /* the other character set sees the same device */
+            CHECK_HR(IDirectInputDevice8_GetDeviceInfo(a8, &di), DI_OK);
+            CHECK(IsEqualGUID(&di.guidInstance, &GUID_SysKeyboard));
+            CHECK_HR(IDirectInputDevice8_SetDataFormat(a8, &c_dfDIKeyboard), DI_OK);
+            CHECK_HR(IDirectInputDevice8_Acquire(a8), DI_OK);
+            CHECK_HR(IDirectInputDevice8_Initialize(d8, inst, DIRECTINPUT_VERSION, &GUID_SysMouse), DIERR_ACQUIRED);
+            BYTE keys[256];
+            CHECK_HR(IDirectInputDevice8_GetDeviceState(a8, sizeof keys, keys), DI_OK);
+            CHECK_HR(IDirectInputDevice8_Unacquire(a8), DI_OK);
+        }
+        /* a second Initialize switches the object to another device */
+        CHECK_HR(IDirectInputDevice8_Initialize(d8, inst, DIRECTINPUT_VERSION, &GUID_SysMouse), DI_OK);
+        CHECK_HR(IDirectInputDevice8_GetCapabilities(d8, &caps), DI_OK);
+        CHECK(GET_DIDEVICE_TYPE(caps.dwDevType) == DI8DEVTYPE_MOUSE);
+        if (a8) IDirectInputDevice8_Release(a8);
+        CHECK(IDirectInputDevice8_Release(d8) == 0);
+    }
+    IDirectInputDevice2A *d2 = NULL;
+    CHECK_HR(CoCreateInstance(&CLSID_DirectInputDevice, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectInputDevice8A, (void **)&unk), E_NOINTERFACE);
+    CHECK_HR(CoCreateInstance(&CLSID_DirectInputDevice, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectInputDevice2A, (void **)&d2), S_OK);
+    if (d2) {
+        DIDEVCAPS caps = { sizeof caps };
+        CHECK_HR(IDirectInputDevice2_Poll(d2), DIERR_NOTINITIALIZED);
+        CHECK_HR(IDirectInputDevice2_Initialize(d2, inst, 0x0800, &GUID_SysMouse), DIERR_OLDDIRECTINPUTVERSION);
+        CHECK_HR(IDirectInputDevice2_Initialize(d2, inst, 0x0500, &GUID_SysMouse), DI_OK);
+        CHECK_HR(IDirectInputDevice2_Initialize(d2, inst, 0x0500, &GUID_SysMouse), DI_OK);
+        CHECK_HR(IDirectInputDevice2_GetCapabilities(d2, &caps), DI_OK);
+        CHECK(GET_DIDEVICE_TYPE(caps.dwDevType) == DIDEVTYPE_MOUSE);
+        IDirectInputDevice2_Release(d2);
+    }
+    CoUninitialize();
+}
+
 int main(void)
 {
     inst = GetModuleHandleA(NULL);
@@ -628,6 +681,7 @@ int main(void)
         IDirectInput8_Release(di);
     }
     test_dinput7();
+    test_device_class();
     if (!fails) printf("DINPUT OK\n");
     return fails;
 }
