@@ -1,0 +1,1050 @@
+/*
+ * atiadlxx.dll / atiadlxy.dll: the AMD Display Library (ADL), part of AMD's Windows driver.
+ *
+ * Games and launchers ask ADL for the driver version (to warn about old drivers), the GPU's memory, clocks
+ * and compute units, the monitors and their HDR capabilities, and sometimes temperature and load for an
+ * overlay. On Windows the DLL exists only with AMD's driver installed, so the loader offers it only when an
+ * AMD GPU is present (src/loader.cpp): programs that probe for it to detect an AMD GPU see what Windows
+ * shows. Proton disables it by default and enables it per game; TITANIA_DLLOVERRIDES=atiadlxx=n does that.
+ *
+ * Adapters are numbered as ADL numbers them: one per monitor ("display source") of the GPU that drives the
+ * monitors (the first, as DXGI lists it), one for each other AMD GPU. Only AMD GPUs are listed. The data is
+ * real: Vulkan, the amdgpu kernel driver and its sysfs files (src/amd_gpu.cpp). What has no Linux
+ * counterpart a program could use (Overdrive tuning, Crossfire, Eyefinity, the driver's settings) answers
+ * ADL_ERR_NOT_SUPPORTED: the remaining ~1100 functions of the real DLL (amd_adl_stubs.inc).
+ *
+ * ADL_* (ADL 1) use one process-wide context; ADL2_* take a context, NULL meaning that one. All exports are
+ * __cdecl; memory ADL returns comes from the program's ADL_MAIN_MALLOC_CALLBACK (__stdcall).
+ */
+#include "amd_gpu.h"
+#include "display.h"
+#include <dirent.h>
+#include <vector>
+
+enum {
+    ADL_OK = 0, ADL_ERR = -1, ADL_ERR_NOT_INIT = -2, ADL_ERR_INVALID_PARAM = -3, ADL_ERR_INVALID_PARAM_SIZE = -4,
+    ADL_ERR_INVALID_ADL_IDX = -5, ADL_ERR_INVALID_DISPLAY_IDX = -7, ADL_ERR_NOT_SUPPORTED = -8, ADL_ERR_NULL_POINTER = -9,
+    ADL_ERR_INVALID_CALLBACK = -11,
+};
+#define ADL_MAX_PATH 256
+
+typedef void *(WINAPI *adl_malloc_t)(int);
+
+namespace {
+struct ADLAdapterInfo {
+    int iSize, iAdapterIndex; char strUDID[ADL_MAX_PATH]; int iBusNumber, iDeviceNumber, iFunctionNumber, iVendorID;
+    char strAdapterName[ADL_MAX_PATH], strDisplayName[ADL_MAX_PATH]; int iPresent, iExist;
+    char strDriverPath[ADL_MAX_PATH], strDriverPathExt[ADL_MAX_PATH], strPNPString[ADL_MAX_PATH]; int iOSDisplayIndex;
+};
+struct ADLVersionsInfo { char strDriverVer[ADL_MAX_PATH], strCatalystVersion[ADL_MAX_PATH], strCatalystWebLink[ADL_MAX_PATH]; };
+struct ADLVersionsInfoX2 { char strDriverVer[ADL_MAX_PATH], strCatalystVersion[ADL_MAX_PATH], strCrimsonVersion[ADL_MAX_PATH], strCatalystWebLink[ADL_MAX_PATH]; };
+struct ADLGraphicCoreInfo { int iGCGen, iNumCUs, iNumPEsPerCU, iNumSIMDs, iNumROPs, iReserved[11]; };
+struct ADLMemoryInfo { LONGLONG iMemorySize; char strMemoryType[ADL_MAX_PATH]; LONGLONG iMemoryBandwidth; };
+struct ADLDisplayID { int iDisplayLogicalIndex, iDisplayPhysicalIndex, iDisplayLogicalAdapterIndex, iDisplayPhysicalAdapterIndex; };
+struct ADLDisplayInfo {
+    ADLDisplayID displayID; int iDisplayControllerIndex; char strDisplayName[ADL_MAX_PATH], strDisplayManufacturerName[ADL_MAX_PATH];
+    int iDisplayType, iDisplayOutputType, iDisplayConnector, iDisplayInfoMask, iDisplayInfoValue;
+};
+struct ADLMode {
+    int iAdapterIndex; ADLDisplayID displayID; int iXPos, iYPos, iXRes, iYRes, iColourDepth; float fRefreshRate;
+    int iOrientation, iModeFlag, iModeMask, iModeValue;
+};
+struct ADLDisplayMap { int iDisplayMapIndex; ADLMode displayMode; int iNumDisplayTarget, iFirstDisplayTargetArrayIndex, iDisplayMapMask, iDisplayMapValue; };
+struct ADLDisplayTarget { ADLDisplayID displayID; int iDisplayMapIndex, iDisplayTargetMask, iDisplayTargetValue; };
+struct ADLDDCInfo2 {
+    int ulSize, ulSupportsDDC, ulManufacturerID, ulProductID; char cDisplayName[256];
+    int ulMaxHResolution, ulMaxVResolution, ulMaxRefresh, ulPTMCx, ulPTMCy, ulPTMRefreshRate, ulDDCInfoFlag, bPackedPixelSupported,
+        iPanelPixelFormat, ulSerialID, ulMinLuminanceData, ulAvgLuminanceData, ulMaxLuminanceData, iSupportedTransferFunction,
+        iSupportedColorSpace, iNativeDisplayChromaticityRedX, iNativeDisplayChromaticityRedY, iNativeDisplayChromaticityGreenX,
+        iNativeDisplayChromaticityGreenY, iNativeDisplayChromaticityBlueX, iNativeDisplayChromaticityBlueY,
+        iNativeDisplayChromaticityWhitePointX, iNativeDisplayChromaticityWhitePointY, iDiffuseScreenReflectance,
+        iSpecularScreenReflectance, iSupportedHDR, iFreesyncFlags, ulMinLuminanceNoDimmingData, ulMaxBacklightMaxLuminanceData,
+        ulMinBacklightMaxLuminanceData, ulMaxBacklightMinLuminanceData, ulMinBacklightMinLuminanceData, ulScreenWidth, ulScreenHeight,
+        iReserved[2];
+};
+struct ADLMVPUStatus { int iSize, iActiveAdapterCount, iStatus; struct { int iBus, iDevice, iFunction; } aAdapterLocation[4]; };
+struct ADLODClockSetting { int iDefaultClock, iCurrentClock, iMaxClock, iMinClock, iRequestedClock, iStepClock; };
+struct ADLAdapterODClockInfo { int iSize, iFlags; ADLODClockSetting sMemoryClock, sEngineClock; };
+struct ADLPMActivity { int iSize, iEngineClock, iMemoryClock, iVddc, iActivityPercent, iCurrentPerformanceLevel, iCurrentBusSpeed, iCurrentBusLanes, iMaximumBusLanes, iReserved; };
+struct ADLTemperature { int iSize, iTemperature; };
+struct ADLMemoryInfo2 { LONGLONG iMemorySize; char strMemoryType[ADL_MAX_PATH]; LONGLONG iMemoryBandwidth, iHyperMemorySize, iInvisibleMemorySize, iVisibleMemorySize; };
+struct ADLAdapterInfoX2 { ADLAdapterInfo info; int iInfoMask, iInfoValue; };   /* AdapterInfoX2: AdapterInfo + two ints */
+struct ADLFreeSyncCap { int iCaps, iMinRefreshRateInMicroHz, iMaxRefreshRateInMicroHz; unsigned char ucLabelIndex; char cReserved[3]; int iReserved[4]; };
+struct ADLOD6ParameterRange { int iMin, iMax, iStep; };
+struct ADLOD6Capabilities { int iCapabilities, iSupportedStates, iNumberOfPerformanceLevels; ADLOD6ParameterRange sEngineClockRange, sMemoryClockRange; int iExtValue, iExtMask; };
+struct ADLOD6PerformanceLevel { int iEngineClock, iMemoryClock; };
+struct ADLOD6StateInfo { int iNumberOfPerformanceLevels, iExtValue, iExtMask; ADLOD6PerformanceLevel aLevels[1]; };
+struct ADLOD6CurrentStatus { int iEngineClock, iMemoryClock, iActivityPercent, iCurrentPerformanceLevel, iCurrentBusSpeed, iCurrentBusLanes, iMaximumBusLanes, iExtValue, iExtMask; };
+/* not in the SDK (what AGS passes; layout as AMD's DLL reads it): transfer function and colour space as ADL_TF_* /
+ * ADL_CS_*, then the HDR metadata as doubles (green, blue, red, white, luminances), local dimming */
+struct ADLSourceContentAttributes {
+    UINT unknown, tf, colorspace, reserved;
+    DOUBLE green[2], blue[2], red[2], white[2], min_lum, max_lum, max_cll, max_fall;
+    UINT disable_local_dimming;
+};
+static_assert(sizeof(ADLMemoryInfo) == 272 && sizeof(ADLAdapterInfo) == 1572 && sizeof(ADLDDCInfo2) == 416, "ADL layouts");
+static_assert(sizeof(ADLMemoryInfo2) == 296 && sizeof(ADLAdapterInfoX2) == 1580 && sizeof(ADLFreeSyncCap) == 32 && sizeof(ADLOD6Capabilities) == 44
+              && sizeof(ADLOD6StateInfo) == 20 && sizeof(ADLOD6CurrentStatus) == 36 && offsetof(ADLSourceContentAttributes, green) == 16
+              && offsetof(ADLSourceContentAttributes, disable_local_dimming) == 0x70, "ADL layouts");
+
+struct Adapter {
+    int gpu;                     /* index into tt_gpu_list */
+    int display;                 /* the monitor of this display source, -1: none */
+    char gdi[32];
+    char pnp[ADL_MAX_PATH];
+};
+}   // namespace
+
+struct ADLContextImpl {
+    ADLContextImpl *next;
+    adl_malloc_t alloc;
+    std::vector<Adapter> adapters;
+    std::vector<tt_gpu_display> displays;
+};
+
+/* recursive: the program's allocation callback runs under it and may call ADL again */
+static pthread_mutex_t adl_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+static ADLContextImpl *adl_contexts;   /* live contexts: a stale or foreign handle is rejected, not followed */
+static ADLContextImpl *adl_default;    /* ADL_Main_Control_Create's */
+
+static ADLContextImpl *build(adl_malloc_t alloc)
+{
+    ADLContextImpl *c = new ADLContextImpl();
+    c->alloc = alloc;
+    const tt_gpu *g;
+    int n = tt_gpu_list(&g);
+    tt_gpu_display d[16];
+    int nd = tt_gpu_displays(d, 16, true);
+    c->displays.assign(d, d + nd);
+    tt_display_adapter host;
+    tt_display_adapter_info(&host);
+    for (int i = 0; i < n; i++) {
+        if (!tt_gpu_is_amd(g[i])) continue;
+        char pnp[ADL_MAX_PATH];
+        if (host.pci && host.ven == g[i].vendor && host.dev == g[i].device) snprintf(pnp, sizeof pnp, "%s", tt_display_adapter_id(host).c_str());
+        else snprintf(pnp, sizeof pnp, "PCI\\VEN_%04X&DEV_%04X&SUBSYS_%08X&REV_%02X\\3&%08X&0&%02X", g[i].vendor, g[i].device,
+                      g[i].subsys, g[i].revision, g[i].bus << 16 | g[i].dev << 8 | g[i].func, g[i].dev << 3 | g[i].func);
+        int sources = i == 0 && nd ? nd : 1;   /* the monitors hang off the first GPU */
+        for (int k = 0; k < sources; k++) {
+            Adapter a;
+            memset(&a, 0, sizeof a);
+            a.gpu = i;
+            a.display = i == 0 && nd ? k : -1;
+            if (a.display >= 0) snprintf(a.gdi, sizeof a.gdi, "%s", d[k].gdi);
+            if (k) snprintf(a.pnp, sizeof a.pnp, "%s&%02d", pnp, k + 1);
+            else snprintf(a.pnp, sizeof a.pnp, "%s", pnp);
+            c->adapters.push_back(a);
+        }
+    }
+    return c;
+}
+
+/* the context of a handle (NULL: ADL 1's), or NULL with *err set; the lock stays held on success */
+static ADLContextImpl *enter(void *handle, int *err)
+{
+    pthread_mutex_lock(&adl_lock);
+    ADLContextImpl *c = handle ? nullptr : adl_default;
+    for (ADLContextImpl *p = adl_contexts; handle && p; p = p->next) if (p == handle) c = p;
+    if (!c) { pthread_mutex_unlock(&adl_lock); *err = handle ? ADL_ERR_INVALID_PARAM : ADL_ERR_NOT_INIT; }
+    return c;
+}
+static void leave(void) { pthread_mutex_unlock(&adl_lock); }
+
+static int adl_depth;   /* ADL calls in progress (under adl_lock: on this thread) */
+struct Held {   /* enter() .. leave() */
+    ADLContextImpl *c; int err;
+    explicit Held(void *h) : c(enter(h, &err)) { if (c) adl_depth++; }
+    ~Held() { if (c) { adl_depth--; leave(); } }
+};
+
+static const tt_gpu &gpu_of(ADLContextImpl *c, int adapter)
+{
+    const tt_gpu *g;
+    tt_gpu_list(&g);
+    return g[c->adapters[(size_t)adapter].gpu];
+}
+static bool valid_adapter(ADLContextImpl *c, int i) { return i >= 0 && (size_t)i < c->adapters.size(); }
+
+/* ---- control */
+static CDECL int tt_ADL2_Main_Control_Create(adl_malloc_t alloc, int enum_connected, void **out)
+{
+    (void)enum_connected;   /* every adapter is connected */
+    if (!alloc) return ADL_ERR_INVALID_CALLBACK;
+    if (!out) return ADL_ERR_NULL_POINTER;
+    ADLContextImpl *c = build(alloc);
+    tt::ScopedLock l(adl_lock);
+    c->next = adl_contexts; adl_contexts = c;
+    *out = c;
+    return ADL_OK;
+}
+static void unlink_ctx(ADLContextImpl *c)
+{
+    for (ADLContextImpl **p = &adl_contexts; *p; p = &(*p)->next) if (*p == c) { *p = c->next; break; }
+    if (adl_default == c) adl_default = nullptr;
+}
+static CDECL int tt_ADL2_Main_Control_Destroy(void *handle)
+{
+    if (!handle) return ADL_ERR_NULL_POINTER;
+    ADLContextImpl *c;
+    {
+        Held h(handle);
+        if (!(c = h.c)) return h.err;
+        if (adl_depth > 1) return ADL_ERR;   /* from the allocation callback of a call that still uses it */
+        unlink_ctx(c);
+    }
+    delete c;
+    return ADL_OK;
+}
+/* ADL 1: one context; a second Create keeps it and succeeds, as AMD's DLL answers (bug: ADL_OK_WARNING sent
+ * callers that test != ADL_OK to their failure path, whose ADL_Main_Control_Destroy tore down the first user's
+ * context) */
+static CDECL int tt_ADL_Main_Control_Create(adl_malloc_t alloc, int enum_connected)
+{
+    (void)enum_connected;
+    if (!alloc) return ADL_ERR_INVALID_CALLBACK;
+    {
+        tt::ScopedLock l(adl_lock);
+        if (adl_default) { adl_default->alloc = alloc; return ADL_OK; }
+    }
+    ADLContextImpl *c = build(alloc);
+    tt::ScopedLock l(adl_lock);
+    if (adl_default) { delete c; return ADL_OK; }
+    c->next = adl_contexts; adl_contexts = c; adl_default = c;
+    return ADL_OK;
+}
+static CDECL int tt_ADL_Main_Control_Destroy(void)
+{
+    ADLContextImpl *c;
+    {
+        tt::ScopedLock l(adl_lock);
+        if (!(c = adl_default)) return ADL_OK;   /* nothing to release */
+        if (adl_depth) return ADL_ERR;           /* from the allocation callback of a call that still uses it */
+        unlink_ctx(c);
+    }
+    delete c;
+    return ADL_OK;
+}
+static CDECL int tt_ADL_Main_Control_Refresh(void) { Held h(nullptr); return h.c ? ADL_OK : h.err; }
+static CDECL int tt_ADL2_Main_Control_Refresh(void *ctx) { Held h(ctx); return h.c ? ADL_OK : h.err; }
+static CDECL int tt_ADL2_Main_Control_IsFunctionValid(void *ctx, HMODULE, const char *name)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!name) return 0;
+    /* a function that does something: the ones with an implementation, not the not-supported stubs */
+    extern bool tt_adl_implemented(const char *name);
+    return tt_adl_implemented(name) ? 1 : 0;
+}
+static CDECL void *tt_ADL2_Main_Control_GetProcAddress(void *ctx, HMODULE, const char *name)
+{
+    Held h(ctx);
+    return h.c && name ? tt_builtin_lookup("atiadlxx", name) : nullptr;
+}
+static CDECL int tt_ADL_Main_Control_IsFunctionValid(HMODULE m, const char *name) { return tt_ADL2_Main_Control_IsFunctionValid(nullptr, m, name); }
+static CDECL void *tt_ADL_Main_Control_GetProcAddress(HMODULE m, const char *name) { return tt_ADL2_Main_Control_GetProcAddress(nullptr, m, name); }
+
+/* ---- versions */
+static void versions(char *drv, char *catalyst, char *crimson, char *link)
+{
+    snprintf(drv, ADL_MAX_PATH, "%s", tt_amd_driver_version);
+    *catalyst = 0;   /* Catalyst numbering ended with Crimson (2015) */
+    if (crimson) snprintf(crimson, ADL_MAX_PATH, "%s", tt_amd_software_version);
+    snprintf(link, ADL_MAX_PATH, "http://support.amd.com/drivers/xml/driver_09_us.xml");
+}
+static CDECL int tt_ADL2_Graphics_Versions_Get(void *ctx, ADLVersionsInfo *v)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!v) return ADL_ERR_NULL_POINTER;
+    versions(v->strDriverVer, v->strCatalystVersion, nullptr, v->strCatalystWebLink);
+    return ADL_OK;
+}
+static CDECL int tt_ADL_Graphics_Versions_Get(ADLVersionsInfo *v) { return tt_ADL2_Graphics_Versions_Get(nullptr, v); }
+static CDECL int tt_ADL2_Graphics_VersionsX2_Get(void *ctx, ADLVersionsInfoX2 *v)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!v) return ADL_ERR_NULL_POINTER;
+    versions(v->strDriverVer, v->strCatalystVersion, v->strCrimsonVersion, v->strCatalystWebLink);
+    return ADL_OK;
+}
+static CDECL int tt_ADL_Graphics_VersionsX2_Get(ADLVersionsInfoX2 *v) { return tt_ADL2_Graphics_VersionsX2_Get(nullptr, v); }
+/* the driver of one GPU (hybrid systems may run two): one driver here */
+static CDECL int tt_ADL2_Graphics_VersionsX3_Get(void *ctx, int i, ADLVersionsInfoX2 *v)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
+    if (!v) return ADL_ERR_NULL_POINTER;
+    versions(v->strDriverVer, v->strCatalystVersion, v->strCrimsonVersion, v->strCatalystWebLink);
+    return ADL_OK;
+}
+
+/* GRAPHICS_PLATFORM_DESKTOP 0, MOBILE 1: a machine with a battery is a notebook */
+static bool has_battery(void)
+{
+    bool r = false;
+    if (DIR *d = opendir("/sys/class/power_supply")) {
+        while (dirent *e = readdir(d)) {
+            char p[300]; snprintf(p, sizeof p, "/sys/class/power_supply/%s/type", e->d_name);
+            if (FILE *f = fopen(p, "r")) {
+                char t[32] = ""; if (fgets(t, sizeof t, f) && !strncmp(t, "Battery", 7)) r = true;
+                fclose(f);
+            }
+        }
+        closedir(d);
+    }
+    return r;
+}
+static CDECL int tt_ADL2_Graphics_Platform_Get(void *ctx, int *platform)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!platform) return ADL_ERR_NULL_POINTER;
+    *platform = has_battery() ? 1 : 0;
+    return ADL_OK;
+}
+static CDECL int tt_ADL_Graphics_Platform_Get(int *platform) { return tt_ADL2_Graphics_Platform_Get(nullptr, platform); }
+
+/* ---- adapters */
+static CDECL int tt_ADL2_Adapter_NumberOfAdapters_Get(void *ctx, int *n)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!n) return ADL_ERR_NULL_POINTER;
+    *n = (int)h.c->adapters.size();
+    return ADL_OK;
+}
+static CDECL int tt_ADL_Adapter_NumberOfAdapters_Get(int *n) { return tt_ADL2_Adapter_NumberOfAdapters_Get(nullptr, n); }
+
+static void adapter_info(ADLContextImpl *c, int i, ADLAdapterInfo *a)
+{
+    const Adapter &ad = c->adapters[(size_t)i];
+    const tt_gpu &g = gpu_of(c, i);
+    memset(a, 0, sizeof *a);
+    a->iSize = sizeof *a;
+    a->iAdapterIndex = i;
+    snprintf(a->strPNPString, sizeof a->strPNPString, "%s", ad.pnp);
+    /* the UDID: the PNP string with '\' as '_' and an 'A' */
+    size_t k = 0;
+    for (; ad.pnp[k] && k < sizeof a->strUDID - 2; k++) a->strUDID[k] = ad.pnp[k] == '\\' ? '_' : ad.pnp[k];
+    a->strUDID[k] = 'A';
+    a->iBusNumber = (int)g.bus; a->iDeviceNumber = (int)g.dev; a->iFunctionNumber = (int)g.func;
+    a->iVendorID = 1002;   /* ADL reports the PCI vendor ID's hex digits as a decimal number */
+    snprintf(a->strAdapterName, sizeof a->strAdapterName, "%s", g.name);
+    snprintf(a->strDisplayName, sizeof a->strDisplayName, "%s", ad.gdi);
+    a->iPresent = 1;
+    a->iExist = 1;
+    snprintf(a->strDriverPath, sizeof a->strDriverPath,
+             "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\%04d", c->adapters[(size_t)i].gpu);
+    a->iOSDisplayIndex = ad.display >= 0 ? ad.display : i;
+}
+static CDECL int tt_ADL2_Adapter_AdapterInfo_Get(void *ctx, ADLAdapterInfo *out, int size)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!out) return ADL_ERR_NULL_POINTER;
+    int n = (int)h.c->adapters.size();
+    if (size < (int)sizeof *out * n || size <= 0) return ADL_ERR_INVALID_PARAM_SIZE;
+    for (int i = 0; i < n; i++) adapter_info(h.c, i, &out[i]);
+    return ADL_OK;
+}
+static CDECL int tt_ADL_Adapter_AdapterInfo_Get(ADLAdapterInfo *out, int size) { return tt_ADL2_Adapter_AdapterInfo_Get(nullptr, out, size); }
+/* the array from the program's allocator */
+static CDECL int tt_ADL2_Adapter_AdapterInfoX2_Get(void *ctx, ADLAdapterInfo **out)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!out) return ADL_ERR_NULL_POINTER;
+    int n = (int)h.c->adapters.size();
+    *out = n ? (ADLAdapterInfo *)h.c->alloc((int)sizeof **out * n) : nullptr;
+    if (n && !*out) return ADL_ERR;
+    for (int i = 0; i < n; i++) adapter_info(h.c, i, &(*out)[i]);
+    return ADL_OK;
+}
+static CDECL int tt_ADL_Adapter_AdapterInfoX2_Get(ADLAdapterInfo **out) { return tt_ADL2_Adapter_AdapterInfoX2_Get(nullptr, out); }
+
+static CDECL int tt_ADL2_Adapter_Active_Get(void *ctx, int i, int *active)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
+    if (!active) return ADL_ERR_NULL_POINTER;
+    *active = 1;   /* every display source listed has its monitor; GPUs without monitors count as active too */
+    return ADL_OK;
+}
+static CDECL int tt_ADL_Adapter_Active_Get(int i, int *active) { return tt_ADL2_Adapter_Active_Get(nullptr, i, active); }
+
+/* ADL_ASIC_DISCRETE 1, ADL_ASIC_INTEGRATED 2, ADL_ASIC_FUSION 0x20 (APU); valid bits ADL_ASIC_MASK */
+static CDECL int tt_ADL2_Adapter_ASICFamilyType_Get(void *ctx, int i, int *type, int *valids)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
+    if (!type || !valids) return ADL_ERR_NULL_POINTER;
+    *type = gpu_of(h.c, i).integrated ? 0x2 | 0x20 : 0x1;
+    *valids = 0xAF;
+    return ADL_OK;
+}
+static CDECL int tt_ADL_Adapter_ASICFamilyType_Get(int i, int *type, int *valids) { return tt_ADL2_Adapter_ASICFamilyType_Get(nullptr, i, type, valids); }
+
+/* the maximum clocks (MHz), as the function returns on Windows despite its name */
+static CDECL int tt_ADL2_Adapter_ObservedClockInfo_Get(void *ctx, int i, int *core, int *mem)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
+    if (!core || !mem) return ADL_ERR_NULL_POINTER;
+    const tt_gpu &g = gpu_of(h.c, i);
+    *core = g.core_mhz; *mem = g.mem_mhz;
+    return ADL_OK;
+}
+static CDECL int tt_ADL_Adapter_ObservedClockInfo_Get(int i, int *core, int *mem) { return tt_ADL2_Adapter_ObservedClockInfo_Get(nullptr, i, core, mem); }
+
+/* ADL_GRAPHIC_CORE_GENERATION_PRE_GCN 1, _GCN 2, _RDNA 3; RDNA counts work group processors */
+static CDECL int tt_ADL2_Adapter_Graphic_Core_Info_Get(void *ctx, int i, ADLGraphicCoreInfo *info)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
+    if (!info) return ADL_ERR_NULL_POINTER;
+    const tt_gpu &g = gpu_of(h.c, i);
+    if (!g.amdgpu) return ADL_ERR_NOT_SUPPORTED;   /* radeon (not amdgpu) kernel driver: nothing to read */
+    memset(info, 0, sizeof *info);
+    bool rdna = g.asic_family >= TT_ASIC_RDNA;
+    info->iGCGen = rdna ? 3 : g.asic_family >= TT_ASIC_GCN1 ? 2 : 1;
+    info->iNumCUs = rdna ? g.num_wgp : g.num_cu;
+    info->iNumPEsPerCU = rdna ? 128 : 64;
+    info->iNumSIMDs = info->iNumCUs * 4;   /* GCN: 4 SIMD16 per CU; RDNA: 2 SIMD32 per CU, 4 per WGP */
+    info->iNumROPs = g.num_rops;
+    return ADL_OK;
+}
+static CDECL int tt_ADL2_Adapter_MemoryInfo_Get(void *ctx, int i, ADLMemoryInfo *mi)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
+    if (!mi) return ADL_ERR_NULL_POINTER;
+    const tt_gpu &g = gpu_of(h.c, i);
+    memset(mi, 0, sizeof *mi);
+    mi->iMemorySize = (long long)g.local_bytes;
+    snprintf(mi->strMemoryType, sizeof mi->strMemoryType, "%s", g.vram_type ? g.vram_type : "Unknown");
+    mi->iMemoryBandwidth = g.mem_bandwidth;   /* MB/s */
+    return ADL_OK;
+}
+static CDECL int tt_ADL_Adapter_MemoryInfo_Get(int i, ADLMemoryInfo *mi) { return tt_ADL2_Adapter_MemoryInfo_Get(nullptr, i, mi); }
+/* VRAM in use (MB): the kernel's count */
+static CDECL int tt_ADL2_Adapter_VRAMUsage_Get(void *ctx, int i, int *mb)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
+    if (!mb) return ADL_ERR_NULL_POINTER;
+    long long used = tt_gpu_sysfs_int(gpu_of(h.c, i), "mem_info_vram_used", -1);
+    if (used < 0) return ADL_ERR_NOT_SUPPORTED;
+    *mb = (int)(used >> 20);
+    return ADL_OK;
+}
+/* the memory size in MB the driver uses (the dedicated memory) */
+static CDECL int tt_ADL2_Adapter_DedicatedVRAMUsage_Get(void *ctx, int i, int *mb) { return tt_ADL2_Adapter_VRAMUsage_Get(ctx, i, mb); }
+
+/* ---- Crossfire: one GPU renders */
+static CDECL int tt_ADL2_Adapter_Crossfire_Caps(void *ctx, int i, int *preferred, int *n, void **combos)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
+    (void)preferred; (void)n; (void)combos;
+    return ADL_ERR_NOT_SUPPORTED;
+}
+static CDECL int tt_ADL_Adapter_Crossfire_Caps(int i, int *preferred, int *n, void **combos) { return tt_ADL2_Adapter_Crossfire_Caps(nullptr, i, preferred, n, combos); }
+static CDECL int tt_ADL2_Adapter_Crossfire_Get(void *ctx, int i, void *, void *) { return tt_ADL2_Adapter_Crossfire_Caps(ctx, i, nullptr, nullptr, nullptr); }
+static CDECL int tt_ADL_Adapter_Crossfire_Get(int i, void *a, void *b) { return tt_ADL2_Adapter_Crossfire_Get(nullptr, i, a, b); }
+static CDECL int tt_ADL_Display_MVPUStatus_Get(int i, ADLMVPUStatus *s)
+{
+    Held h(nullptr);
+    if (!h.c) return h.err;
+    if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
+    if (!s) return ADL_ERR_NULL_POINTER;
+    memset(s, 0, sizeof *s);
+    s->iSize = sizeof *s;   /* no multi-GPU group active */
+    return ADL_OK;
+}
+
+/* ---- displays */
+/* the monitors of adapter i (-1: all) */
+static void displays_of(ADLContextImpl *c, int i, std::vector<int> &out)
+{
+    for (size_t a = 0; a < c->adapters.size(); a++)
+        if ((i < 0 || (size_t)i == a) && c->adapters[a].display >= 0) out.push_back((int)a);
+}
+static CDECL int tt_ADL2_Display_DisplayInfo_Get(void *ctx, int i, int *n, ADLDisplayInfo **out, int force_detect)
+{
+    (void)force_detect;
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!n || !out) return ADL_ERR_NULL_POINTER;
+    if (i != -1 && !valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
+    std::vector<int> as;
+    displays_of(h.c, i, as);
+    *n = (int)as.size();
+    *out = nullptr;
+    if (as.empty()) return ADL_OK;
+    *out = (ADLDisplayInfo *)h.c->alloc((int)(sizeof **out * as.size()));
+    if (!*out) return ADL_ERR;
+    memset(*out, 0, sizeof **out * as.size());
+    for (size_t k = 0; k < as.size(); k++) {
+        const Adapter &ad = h.c->adapters[(size_t)as[k]];
+        const tt_gpu_display &d = h.c->displays[(size_t)ad.display];
+        ADLDisplayInfo &o = (*out)[k];
+        o.displayID = { ad.display, ad.display, as[k], as[k] };
+        o.iDisplayControllerIndex = ad.display;
+        snprintf(o.strDisplayName, sizeof o.strDisplayName, "%s", d.name);
+        char mfg[4] = { (char)('@' + (d.mfg >> 10 & 31)), (char)('@' + (d.mfg >> 5 & 31)), (char)('@' + (d.mfg & 31)), 0 };
+        snprintf(o.strDisplayManufacturerName, sizeof o.strDisplayManufacturerName, "%s", d.mfg ? mfg : "");
+        o.iDisplayType = 2;           /* ADL_DT_LCD_PANEL */
+        o.iDisplayOutputType = 4;     /* ADL_DOT_DIGITAL */
+        o.iDisplayInfoValue = 1 | 2;  /* DISPLAYCONNECTED | DISPLAYMAPPED */
+        o.iDisplayInfoMask = o.iDisplayInfoValue;
+    }
+    return ADL_OK;
+}
+static CDECL int tt_ADL_Display_DisplayInfo_Get(int i, int *n, ADLDisplayInfo **out, int force) { return tt_ADL2_Display_DisplayInfo_Get(nullptr, i, n, out, force); }
+
+static CDECL int tt_ADL2_Display_DisplayMapConfig_Get(void *ctx, int i, int *nmaps, ADLDisplayMap **maps, int *ntargets, ADLDisplayTarget **targets, int options)
+{
+    (void)options;
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!nmaps || !maps || !ntargets || !targets) return ADL_ERR_NULL_POINTER;
+    if (i != -1 && !valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
+    std::vector<int> as;
+    displays_of(h.c, i, as);
+    *nmaps = *ntargets = 0; *maps = nullptr; *targets = nullptr;
+    if (as.empty()) return ADL_OK;
+    int n = (int)as.size();
+    /* each block the program's allocator gave stays in its out-pointer, for the program to free, even when the
+     * other allocation fails (bug: a successful first block was lost) */
+    *maps = (ADLDisplayMap *)h.c->alloc((int)sizeof **maps * n);
+    if (!*maps) return ADL_ERR;
+    memset(*maps, 0, sizeof **maps * (size_t)n);
+    *targets = (ADLDisplayTarget *)h.c->alloc((int)sizeof **targets * n);
+    if (!*targets) return ADL_ERR;
+    memset(*maps, 0, sizeof **maps * (size_t)n);
+    memset(*targets, 0, sizeof **targets * (size_t)n);
+    for (int k = 0; k < n; k++) {
+        const Adapter &ad = h.c->adapters[(size_t)as[k]];
+        const tt_gpu_display &d = h.c->displays[(size_t)ad.display];
+        ADLDisplayMap &m = (*maps)[k];
+        m.iDisplayMapIndex = k;
+        m.displayMode.iAdapterIndex = as[k];
+        m.displayMode.displayID = { ad.display, ad.display, as[k], as[k] };
+        m.displayMode.iXPos = d.x; m.displayMode.iYPos = d.y; m.displayMode.iXRes = d.w; m.displayMode.iYRes = d.h;
+        m.displayMode.iColourDepth = 32;
+        m.displayMode.fRefreshRate = d.hz;
+        m.displayMode.iModeMask = 0xFF;
+        m.displayMode.iModeValue = 0x46;   /* as the driver reports a desktop mode: refresh rate rounded, progressive */
+        m.iNumDisplayTarget = 1;
+        m.iFirstDisplayTargetArrayIndex = k;
+        m.iDisplayMapMask = 0xF;
+        m.iDisplayMapValue = 4;            /* ADL_DISPLAY_DISPLAYMAP_MANNER_SINGLE */
+        ADLDisplayTarget &t = (*targets)[k];
+        t.displayID = m.displayMode.displayID;
+        t.iDisplayMapIndex = k;
+        t.iDisplayTargetMask = t.iDisplayTargetValue = 1;   /* ADL_DISPLAY_DISPLAYTARGET_PREFERRED */
+    }
+    *nmaps = *ntargets = n;
+    return ADL_OK;
+}
+static CDECL int tt_ADL_Display_DisplayMapConfig_Get(int i, int *nm, ADLDisplayMap **m, int *nt, ADLDisplayTarget **t, int o) { return tt_ADL2_Display_DisplayMapConfig_Get(nullptr, i, nm, m, nt, t, o); }
+
+/* EDID data and HDR capabilities (DXGI's IDXGIOutput6::GetDesc1) of a monitor */
+static CDECL int tt_ADL2_Display_DDCInfo2_Get(void *ctx, int i, int display, ADLDDCInfo2 *info)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!info) return ADL_ERR_NULL_POINTER;
+    if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
+    if (display < 0 || (size_t)display >= h.c->displays.size()) return ADL_ERR_INVALID_DISPLAY_IDX;
+    const tt_gpu_display &d = h.c->displays[(size_t)display];
+    memset(info, 0, sizeof *info);
+    info->ulSize = sizeof *info;
+    info->ulSupportsDDC = 1;
+    info->ulManufacturerID = d.mfg; info->ulProductID = d.product; info->ulSerialID = (int)d.serial;
+    snprintf(info->cDisplayName, sizeof info->cDisplayName, "%s", d.name);
+    info->ulMaxHResolution = d.max_w; info->ulMaxVResolution = d.max_h; info->ulMaxRefresh = (int)(d.max_hz + 0.5f);
+    info->ulPTMCx = d.max_w; info->ulPTMCy = d.max_h; info->ulPTMRefreshRate = (int)(d.max_hz + 0.5f);
+    info->iPanelPixelFormat = 0x4;                     /* RGB888 */
+    info->iSupportedTransferFunction = 0x1 | 0x10;     /* sRGB, linear */
+    info->iSupportedColorSpace = 0x1;                  /* sRGB */
+    if (d.hdr10) {
+        info->iSupportedHDR = 1;
+        info->iPanelPixelFormat |= 0x8;                /* RGB101010 */
+        info->iSupportedTransferFunction |= 0x4;       /* PQ */
+        info->iSupportedColorSpace |= 0x8;             /* BT.2020 */
+    }
+    auto c = [](double v) { return (int)(v * 10000 + 0.5); };
+    info->iNativeDisplayChromaticityRedX = c(d.red[0]); info->iNativeDisplayChromaticityRedY = c(d.red[1]);
+    info->iNativeDisplayChromaticityGreenX = c(d.green[0]); info->iNativeDisplayChromaticityGreenY = c(d.green[1]);
+    info->iNativeDisplayChromaticityBlueX = c(d.blue[0]); info->iNativeDisplayChromaticityBlueY = c(d.blue[1]);
+    info->iNativeDisplayChromaticityWhitePointX = c(d.white[0]); info->iNativeDisplayChromaticityWhitePointY = c(d.white[1]);
+    info->ulMinLuminanceData = (int)(d.min_lum * 10000 + 0.5);   /* 1/10000 nit */
+    info->ulMaxLuminanceData = (int)(d.max_lum + 0.5);
+    info->ulAvgLuminanceData = (int)(d.max_full_frame_lum + 0.5);
+    return ADL_OK;
+}
+static CDECL int tt_ADL_Display_DDCInfo2_Get(int i, int display, ADLDDCInfo2 *info) { return tt_ADL2_Display_DDCInfo2_Get(nullptr, i, display, info); }
+
+/* ---- sensors: the amdgpu driver's sysfs files */
+static int temperature_mc(const tt_gpu &g)   /* millidegrees Celsius, -1 unknown */
+{
+    char dir[512]; tt_gpu_sysfs(g, dir, sizeof dir);
+    if (!*dir) return -1;
+    strncat(dir, "/hwmon", sizeof dir - strlen(dir) - 1);
+    int r = -1;
+    if (DIR *d = opendir(dir)) {
+        while (dirent *e = readdir(d)) {
+            if (strncmp(e->d_name, "hwmon", 5)) continue;
+            char p[800]; snprintf(p, sizeof p, "%s/%s/temp1_input", dir, e->d_name);
+            if (FILE *f = fopen(p, "r")) { if (fscanf(f, "%d", &r) != 1) r = -1; fclose(f); }
+            if (r >= 0) break;
+        }
+        closedir(d);
+    }
+    return r;
+}
+/* the active level's clock (MHz) of pp_dpm_sclk / pp_dpm_mclk ("1: 1050Mhz *") */
+static int current_clock(const tt_gpu &g, const char *file)
+{
+    char p[512]; tt_gpu_sysfs(g, p, sizeof p);
+    if (!*p) return -1;
+    strncat(p, "/", sizeof p - strlen(p) - 1); strncat(p, file, sizeof p - strlen(p) - 1);
+    FILE *f = fopen(p, "r");
+    if (!f) return -1;
+    char line[128]; int r = -1;
+    while (fgets(line, sizeof line, f)) {
+        int lvl, mhz;
+        if (strchr(line, '*') && sscanf(line, "%d: %d", &lvl, &mhz) == 2) r = mhz;
+    }
+    fclose(f);
+    return r;
+}
+static CDECL int tt_ADL2_OverdriveN_Temperature_Get(void *ctx, int i, int type, int *t)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
+    if (!t) return ADL_ERR_NULL_POINTER;
+    if (type != 1 /* ODNTemperatureType_Core */) return ADL_ERR_NOT_SUPPORTED;
+    int mc = temperature_mc(gpu_of(h.c, i));
+    if (mc < 0) return ADL_ERR_NOT_SUPPORTED;
+    *t = mc;
+    return ADL_OK;
+}
+static CDECL int tt_ADL2_Overdrive5_Temperature_Get(void *ctx, int i, int controller, ADLTemperature *t)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
+    if (!t) return ADL_ERR_NULL_POINTER;
+    if (controller) return ADL_ERR_INVALID_PARAM;   /* one thermal controller */
+    int mc = temperature_mc(gpu_of(h.c, i));
+    if (mc < 0) return ADL_ERR_NOT_SUPPORTED;
+    t->iTemperature = mc;
+    return ADL_OK;
+}
+static CDECL int tt_ADL_Overdrive5_Temperature_Get(int i, int controller, ADLTemperature *t) { return tt_ADL2_Overdrive5_Temperature_Get(nullptr, i, controller, t); }
+/* load and current clocks (10 kHz units) */
+static CDECL int tt_ADL2_Overdrive5_CurrentActivity_Get(void *ctx, int i, ADLPMActivity *a)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
+    if (!a) return ADL_ERR_NULL_POINTER;
+    const tt_gpu &g = gpu_of(h.c, i);
+    long long busy = tt_gpu_sysfs_int(g, "gpu_busy_percent", -1);
+    if (busy < 0) return ADL_ERR_NOT_SUPPORTED;
+    int sclk = current_clock(g, "pp_dpm_sclk"), mclk = current_clock(g, "pp_dpm_mclk");
+    memset(a, 0, sizeof *a);
+    a->iSize = sizeof *a;
+    a->iEngineClock = (sclk >= 0 ? sclk : g.core_mhz) * 100;
+    a->iMemoryClock = (mclk >= 0 ? mclk : g.mem_mhz) * 100;
+    a->iActivityPercent = (int)busy;
+    long long w = tt_gpu_sysfs_int(g, "current_link_width", 0);
+    a->iCurrentBusLanes = (int)w;
+    a->iMaximumBusLanes = (int)tt_gpu_sysfs_int(g, "max_link_width", w);
+    return ADL_OK;
+}
+static CDECL int tt_ADL_Overdrive5_CurrentActivity_Get(int i, ADLPMActivity *a) { return tt_ADL2_Overdrive5_CurrentActivity_Get(nullptr, i, a); }
+
+/* Overdrive (tuning): not offered */
+static CDECL int tt_ADL2_Overdrive_Caps(void *ctx, int i, int *supported, int *enabled, int *version)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
+    if (!supported || !enabled || !version) return ADL_ERR_NULL_POINTER;
+    *supported = *enabled = *version = 0;
+    return ADL_ERR_NOT_SUPPORTED;
+}
+static CDECL int tt_ADL_Overdrive_Caps(int i, int *s, int *e, int *v) { return tt_ADL2_Overdrive_Caps(nullptr, i, s, e, v); }
+/* the clock ranges (10 kHz units): fixed at the GPU's maximum, nothing to tune */
+static CDECL int tt_ADL_Display_ODClockInfo_Get(int i, ADLAdapterODClockInfo *ci)
+{
+    Held h(nullptr);
+    if (!h.c) return h.err;
+    if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
+    if (!ci) return ADL_ERR_NULL_POINTER;
+    const tt_gpu &g = gpu_of(h.c, i);
+    memset(ci, 0, sizeof *ci);
+    ci->iSize = sizeof *ci;
+    ci->iFlags = 2;   /* ADL_DL_CLOCKINFO_FLAG_ALWAYSFULLSCREEN3D */
+    auto fill = [](ADLODClockSetting &s, int mhz) {
+        s.iDefaultClock = s.iCurrentClock = s.iMaxClock = s.iMinClock = s.iRequestedClock = mhz * 100;
+        s.iStepClock = 500;
+    };
+    fill(ci->sMemoryClock, g.mem_mhz);
+    fill(ci->sEngineClock, g.core_mhz);
+    return ADL_OK;
+}
+/* the driver's performance log device: not available */
+static CDECL int tt_ADL2_Device_PMLog_Device_Create(void *ctx, int i, unsigned *dev)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
+    if (dev) *dev = 0;
+    return ADL_ERR_NOT_SUPPORTED;
+}
+
+/* ---- more adapter information */
+/* the adapter of the primary monitor (the display source it hangs off), else the first */
+static CDECL int tt_ADL2_Adapter_Primary_Get(void *ctx, int *primary)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!primary) return ADL_ERR_NULL_POINTER;
+    if (h.c->adapters.empty()) return ADL_ERR;
+    *primary = 0;
+    for (size_t a = 0; a < h.c->adapters.size(); a++) {
+        int d = h.c->adapters[a].display;
+        if (d >= 0 && h.c->displays[(size_t)d].primary) { *primary = (int)a; break; }
+    }
+    return ADL_OK;
+}
+static CDECL int tt_ADL_Adapter_Primary_Get(int *primary) { return tt_ADL2_Adapter_Primary_Get(nullptr, primary); }
+
+/* AdapterInfoX2 of one adapter, or of all (-1), from the program's allocator; no info bits are claimed */
+static CDECL int tt_ADL2_Adapter_AdapterInfoX4_Get(void *ctx, int i, int *n, ADLAdapterInfoX2 **out)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!out || (i == -1 && !n)) return ADL_ERR_NULL_POINTER;
+    if (i != -1 && !valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
+    int first = i == -1 ? 0 : i, count = i == -1 ? (int)h.c->adapters.size() : 1;
+    *out = nullptr;
+    if (n) *n = 0;
+    if (!count) return ADL_OK;
+    *out = (ADLAdapterInfoX2 *)h.c->alloc((int)sizeof **out * count);
+    if (!*out) return ADL_ERR;
+    for (int k = 0; k < count; k++) {
+        ADLAdapterInfoX2 &o = (*out)[k];
+        adapter_info(h.c, first + k, &o.info);
+        o.info.iSize = sizeof o;
+        o.iInfoMask = o.iInfoValue = 0;
+    }
+    if (n) *n = count;
+    return ADL_OK;
+}
+
+/* MemoryInfo plus the system memory the GPU can use and the part of VRAM the CPU sees (the PCI BAR; all of it
+ * with resizable BAR) */
+static CDECL int tt_ADL2_Adapter_MemoryInfo2_Get(void *ctx, int i, ADLMemoryInfo2 *mi)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
+    if (!mi) return ADL_ERR_NULL_POINTER;
+    const tt_gpu &g = gpu_of(h.c, i);
+    memset(mi, 0, sizeof *mi);
+    mi->iMemorySize = (long long)g.local_bytes;
+    snprintf(mi->strMemoryType, sizeof mi->strMemoryType, "%s", g.vram_type ? g.vram_type : "Unknown");
+    mi->iMemoryBandwidth = g.mem_bandwidth;
+    mi->iHyperMemorySize = (long long)g.shared_bytes;
+    long long vis = tt_gpu_sysfs_int(g, "mem_info_vis_vram_total", -1);
+    if (vis < 0 || vis > mi->iMemorySize) vis = mi->iMemorySize;
+    mi->iVisibleMemorySize = vis;
+    mi->iInvisibleMemorySize = mi->iMemorySize - vis;
+    return ADL_OK;
+}
+static CDECL int tt_ADL_Adapter_MemoryInfo2_Get(int i, ADLMemoryInfo2 *mi) { return tt_ADL2_Adapter_MemoryInfo2_Get(nullptr, i, mi); }
+
+/* base, game and boost clock (MHz): the kernel reports the maximum engine clock only, which is the boost clock;
+ * the others are given the same (a GPU at its maximum, as the driver's own ObservedClockInfo reports) */
+static CDECL int tt_ADL_Adapter_ObservedGameClockInfo_Get(void *ctx, int i, int *base, int *game, int *boost, int *mem)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
+    if (!base || !game || !boost || !mem) return ADL_ERR_NULL_POINTER;
+    const tt_gpu &g = gpu_of(h.c, i);
+    *base = *game = *boost = g.core_mhz;
+    *mem = g.mem_mhz;
+    return ADL_OK;
+}
+
+/* ---- more display information */
+/* the current mode of the monitors of one adapter (-1: all); a display index (-1: any) picks one */
+static CDECL int tt_ADL2_Display_Modes_Get(void *ctx, int i, int display, int *n, ADLMode **modes)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!n || !modes) return ADL_ERR_NULL_POINTER;
+    if (i != -1 && !valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
+    if (display < -1 || display >= (int)h.c->displays.size()) return ADL_ERR_INVALID_DISPLAY_IDX;
+    std::vector<int> as, pick;
+    displays_of(h.c, i, as);
+    for (int a : as) if (display == -1 || h.c->adapters[(size_t)a].display == display) pick.push_back(a);
+    *n = 0; *modes = nullptr;
+    if (pick.empty()) return display == -1 ? ADL_OK : ADL_ERR_INVALID_DISPLAY_IDX;
+    *modes = (ADLMode *)h.c->alloc((int)(sizeof **modes * pick.size()));
+    if (!*modes) return ADL_ERR;
+    memset(*modes, 0, sizeof **modes * pick.size());
+    for (size_t k = 0; k < pick.size(); k++) {
+        const Adapter &ad = h.c->adapters[(size_t)pick[k]];
+        const tt_gpu_display &d = h.c->displays[(size_t)ad.display];
+        ADLMode &m = (*modes)[k];
+        m.iAdapterIndex = pick[k];
+        m.displayID = { ad.display, ad.display, pick[k], pick[k] };
+        m.iXPos = d.x; m.iYPos = d.y; m.iXRes = d.w; m.iYRes = d.h;
+        m.iColourDepth = 32;
+        m.fRefreshRate = d.hz;
+        m.iOrientation = 0;
+        m.iModeMask = 0xFF;
+        m.iModeValue = 0x02 | 0x04 | 0x40;   /* COLOURFORMAT_8888, ORIENTATION_SUPPORTED_000, REFRESHRATE_ROUNDED; progressive */
+    }
+    *n = (int)pick.size();
+    return ADL_OK;
+}
+static CDECL int tt_ADL_Display_Modes_Get(int i, int display, int *n, ADLMode **modes) { return tt_ADL2_Display_Modes_Get(nullptr, i, display, n, modes); }
+
+/* FreeSync: the monitor's variable refresh (src/amd_gpu.cpp) on an amdgpu GPU; one GPU, no Crossfire or Genlock */
+static CDECL int tt_ADL2_Display_FreeSync_Cap(void *ctx, int i, int display, ADLFreeSyncCap *caps)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
+    if (!caps) return ADL_ERR_NULL_POINTER;
+    if (display < 0 || (size_t)display >= h.c->displays.size()) return ADL_ERR_INVALID_DISPLAY_IDX;
+    const tt_gpu_display &d = h.c->displays[(size_t)display];
+    bool gpu = gpu_of(h.c, i).amdgpu;
+    memset(caps, 0, sizeof *caps);
+    caps->iCaps = 0x10 | 0x20;                                  /* NOCFXORCFXSUPPORTED, NOGENLOCKORGENLOCKSUPPORTED */
+    if (gpu) caps->iCaps |= 0x2;                                /* GPUSUPPORTED */
+    if (d.vrr) {
+        caps->iCaps |= 0x4;                                     /* DISPLAYSUPPORTED */
+        caps->iMinRefreshRateInMicroHz = (int)(d.vrr_min_hz * 1e6f + 0.5f);
+        caps->iMaxRefreshRateInMicroHz = (int)(d.vrr_max_hz * 1e6f + 0.5f);
+    }
+    if (gpu && d.vrr) {
+        caps->iCaps |= 0x1;                                     /* SUPPORTED */
+        if (d.hz >= d.vrr_min_hz - 0.5f && d.hz <= d.vrr_max_hz + 0.5f) caps->iCaps |= 0x8;   /* CURRENTMODESUPPORTED */
+        caps->ucLabelIndex = 1;                                 /* ADL_FREESYNC_LABEL_FREESYNC */
+    }
+    return ADL_OK;
+}
+static CDECL int tt_ADL_Display_FreeSync_Cap(int i, int display, ADLFreeSyncCap *caps) { return tt_ADL2_Display_FreeSync_Cap(nullptr, i, display, caps); }
+
+/* Eyefinity (SLS): there is no display group, so no map index (-1); ADL_OK, as games take an error for a broken driver */
+static CDECL int tt_ADL2_Display_SLSMapIndex_Get(void *ctx, int i, int ntargets, ADLDisplayTarget *targets, int *index)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;   /* -1 is not accepted either */
+    if (!targets || !index) return ADL_ERR_NULL_POINTER;
+    if (ntargets <= 0) return ADL_ERR_INVALID_PARAM;
+    *index = -1;
+    return ADL_OK;
+}
+static CDECL int tt_ADL_Display_SLSMapIndex_Get(int i, int ntargets, ADLDisplayTarget *targets, int *index) { return tt_ADL2_Display_SLSMapIndex_Get(nullptr, i, ntargets, targets, index); }
+
+/* HDR output, as AGS's agsSetDisplayMode asks AMD's driver: DXVK's global colour space and metadata, which every
+ * DXVK swap chain then uses (one state for all monitors: DXVK has no per-output one). The combinations DXGI has: */
+static CDECL int tt_ADL2_Display_SourceContentAttribute_Set(void *ctx, int i, int display, const ADLSourceContentAttributes *a)
+{
+    {   /* not under the ADL lock below: DXVK's dxgi.dll may load */
+        Held h(ctx);
+        if (!h.c) return h.err;
+        if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
+        if (!a) return ADL_ERR_NULL_POINTER;
+        if (display < 0 || (size_t)display >= h.c->displays.size()) return ADL_ERR_INVALID_DISPLAY_IDX;
+    }
+    enum { TF_sRGB = 0x1, TF_PQ2084 = 0x4, TF_LINEAR_0_125 = 0x20, TF_GAMMA_22 = 0x80, CS_sRGB = 0x1, CS_BT709 = 0x4, CS_BT2020 = 0x8, CS_scRGB = 0x40 };
+    UINT cs;
+    if (a->colorspace == CS_BT2020 && a->tf == TF_PQ2084) cs = 12;                                   /* RGB_FULL_G2084_NONE_P2020 */
+    else if (a->colorspace == CS_scRGB && a->tf == TF_LINEAR_0_125) cs = 1;                          /* RGB_FULL_G10_NONE_P709 */
+    else if (a->colorspace == CS_BT2020 && a->tf == TF_GAMMA_22) cs = 17;                            /* RGB_FULL_G22_NONE_P2020 */
+    else if ((a->colorspace == CS_sRGB || a->colorspace == CS_BT709) && (a->tf == TF_sRGB || a->tf == TF_GAMMA_22)) cs = 0;   /* RGB_FULL_G22_NONE_P709 */
+    else return ADL_ERR_NOT_SUPPORTED;
+    amd_ifaces::DXGI_HDR_METADATA_HDR10 md;
+    memset(&md, 0, sizeof md);
+    auto prim = [](double v) { return (uint16_t)(v < 0 ? 0 : v > 1.3 ? 65000 : v * 50000 + 0.5); };
+    auto nits = [](double v) { return v > 0 && v < 65535 ? (uint16_t)(v + 0.5) : (uint16_t)0; };
+    md.RedPrimary[0] = prim(a->red[0]); md.RedPrimary[1] = prim(a->red[1]);
+    md.GreenPrimary[0] = prim(a->green[0]); md.GreenPrimary[1] = prim(a->green[1]);
+    md.BluePrimary[0] = prim(a->blue[0]); md.BluePrimary[1] = prim(a->blue[1]);
+    md.WhitePoint[0] = prim(a->white[0]); md.WhitePoint[1] = prim(a->white[1]);
+    md.MaxMasteringLuminance = a->max_lum > 0 && a->max_lum < 4e9 ? (UINT)(a->max_lum + 0.5) : 0;
+    md.MinMasteringLuminance = a->min_lum > 0 && a->min_lum < 4e5 ? (UINT)(a->min_lum * 10000 + 0.5) : 0;   /* 1/10000 nit */
+    md.MaxContentLightLevel = nits(a->max_cll); md.MaxFrameAverageLightLevel = nits(a->max_fall);
+    if (tt_amd_set_hdr(cs, md)) return ADL_OK;
+    return cs == 0 ? ADL_OK : ADL_ERR;   /* SDR is what every swap chain shows without DXVK's HDR state */
+}
+static CDECL int tt_ADL_Display_SourceContentAttribute_Set(int i, int display, const ADLSourceContentAttributes *a) { return tt_ADL2_Display_SourceContentAttribute_Set(nullptr, i, display, a); }
+
+/* the driver's application profiles: no profile database, so its recent-application lists are empty */
+static CDECL int tt_ADL2_ApplicationProfiles_HitListsX3_Get(void *ctx, int type, int *n, void **list)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!n || !list) return ADL_ERR_NULL_POINTER;
+    if (type < 0 || type > 4 /* ADL_PX40_MRU .. ADL_MMD_PROFILED */) return ADL_ERR_INVALID_PARAM;
+    *n = 0; *list = nullptr;
+    return ADL_OK;
+}
+
+/* ---- Overdrive 6: the clock ranges and the current state (10 kHz units), read-only (no customisation) */
+/* the lowest, highest and active level of pp_dpm_sclk / pp_dpm_mclk (MHz); false without the file */
+static bool dpm_levels(const tt_gpu &g, const char *file, int *lo, int *hi, int *cur)
+{
+    char p[512]; tt_gpu_sysfs(g, p, sizeof p);
+    if (!*p) return false;
+    strncat(p, "/", sizeof p - strlen(p) - 1); strncat(p, file, sizeof p - strlen(p) - 1);
+    FILE *f = fopen(p, "r");
+    if (!f) return false;
+    char line[128]; bool any = false;
+    while (fgets(line, sizeof line, f)) {
+        int lvl, mhz;
+        if (sscanf(line, "%d: %d", &lvl, &mhz) != 2 || mhz <= 0) continue;
+        if (!any || mhz < *lo) *lo = mhz;
+        if (!any || mhz > *hi) *hi = mhz;
+        if (strchr(line, '*')) *cur = mhz;
+        any = true;
+    }
+    fclose(f);
+    return any;
+}
+struct Clocks { int s_lo, s_hi, s_cur, m_lo, m_hi, m_cur; };
+static Clocks clocks_of(const tt_gpu &g)
+{
+    Clocks c = { g.core_mhz, g.core_mhz, g.core_mhz, g.mem_mhz, g.mem_mhz, g.mem_mhz };
+    dpm_levels(g, "pp_dpm_sclk", &c.s_lo, &c.s_hi, &c.s_cur);
+    dpm_levels(g, "pp_dpm_mclk", &c.m_lo, &c.m_hi, &c.m_cur);
+    return c;
+}
+static CDECL int tt_ADL2_Overdrive6_Capabilities_Get(void *ctx, int i, ADLOD6Capabilities *caps)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
+    if (!caps) return ADL_ERR_NULL_POINTER;
+    const tt_gpu &g = gpu_of(h.c, i);
+    if (!g.amdgpu) return ADL_ERR_NOT_SUPPORTED;
+    Clocks c = clocks_of(g);
+    memset(caps, 0, sizeof *caps);
+    if (tt_gpu_sysfs_int(g, "gpu_busy_percent", -1) >= 0) caps->iCapabilities = 0x4;   /* ADL_OD6_CAPABILITY_GPU_ACTIVITY_MONITOR */
+    caps->iSupportedStates = 0x1;                                                       /* ADL_OD6_SUPPORTEDSTATE_PERFORMANCE */
+    caps->iNumberOfPerformanceLevels = 2;
+    caps->sEngineClockRange = { c.s_lo * 100, c.s_hi * 100, 100 };
+    caps->sMemoryClockRange = { c.m_lo * 100, c.m_hi * 100, 100 };
+    return ADL_OK;
+}
+static CDECL int tt_ADL_Overdrive6_Capabilities_Get(int i, ADLOD6Capabilities *caps) { return tt_ADL2_Overdrive6_Capabilities_Get(nullptr, i, caps); }
+/* the performance state's two levels (lowest, highest); the caller sets iNumberOfPerformanceLevels to the levels
+ * its structure holds */
+static CDECL int tt_ADL2_Overdrive6_StateInfo_Get(void *ctx, int i, int type, ADLOD6StateInfo *info)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
+    if (!info) return ADL_ERR_NULL_POINTER;
+    if (type == 2 || type == 5) return ADL_ERR_NOT_SUPPORTED;   /* the power-saving state */
+    if (type != 1 && type != 3 && type != 4) return ADL_ERR_INVALID_PARAM;   /* DEFAULT_PERFORMANCE, CURRENT, CUSTOM_PERFORMANCE */
+    const tt_gpu &g = gpu_of(h.c, i);
+    if (!g.amdgpu) return ADL_ERR_NOT_SUPPORTED;
+    int room = info->iNumberOfPerformanceLevels;
+    if (room < 1) return ADL_ERR_INVALID_PARAM_SIZE;
+    Clocks c = clocks_of(g);
+    int n = room < 2 ? room : 2;
+    info->iNumberOfPerformanceLevels = n;
+    info->iExtValue = info->iExtMask = 0;
+    ADLOD6PerformanceLevel *lv = (ADLOD6PerformanceLevel *)((uint8_t *)info + offsetof(ADLOD6StateInfo, aLevels));   /* room levels */
+    lv[0] = { c.s_lo * 100, c.m_lo * 100 };
+    if (n > 1) lv[1] = { c.s_hi * 100, c.m_hi * 100 };
+    return ADL_OK;
+}
+static CDECL int tt_ADL_Overdrive6_StateInfo_Get(int i, int type, ADLOD6StateInfo *info) { return tt_ADL2_Overdrive6_StateInfo_Get(nullptr, i, type, info); }
+static CDECL int tt_ADL2_Overdrive6_CurrentStatus_Get(void *ctx, int i, ADLOD6CurrentStatus *st)
+{
+    Held h(ctx);
+    if (!h.c) return h.err;
+    if (!valid_adapter(h.c, i)) return ADL_ERR_INVALID_ADL_IDX;
+    if (!st) return ADL_ERR_NULL_POINTER;
+    const tt_gpu &g = gpu_of(h.c, i);
+    long long busy = tt_gpu_sysfs_int(g, "gpu_busy_percent", -1);
+    if (!g.amdgpu || busy < 0) return ADL_ERR_NOT_SUPPORTED;
+    Clocks c = clocks_of(g);
+    memset(st, 0, sizeof *st);
+    st->iEngineClock = c.s_cur * 100;
+    st->iMemoryClock = c.m_cur * 100;
+    st->iActivityPercent = (int)busy;
+    st->iCurrentPerformanceLevel = c.s_cur * 2 > c.s_lo + c.s_hi ? 1 : 0;   /* the nearer of the two levels */
+    long long w = tt_gpu_sysfs_int(g, "current_link_width", 0);
+    st->iCurrentBusLanes = (int)w;
+    st->iMaximumBusLanes = (int)tt_gpu_sysfs_int(g, "max_link_width", w);
+    return ADL_OK;
+}
+static CDECL int tt_ADL_Overdrive6_CurrentStatus_Get(int i, ADLOD6CurrentStatus *st) { return tt_ADL2_Overdrive6_CurrentStatus_Get(nullptr, i, st); }
+
+/* every other function of the real DLL: not supported (cdecl: the caller pops whatever it pushed) */
+static CDECL int adl_not_supported(void) { return ADL_ERR_NOT_SUPPORTED; }
+
+#define A1(n) TT_X(ADL_##n)
+#define A2(n) TT_X(ADL2_##n)
+TT_EXPORTS("atiadlxx", atiadlxx,
+    A1(Main_Control_Create), A2(Main_Control_Create), A1(Main_Control_Destroy), A2(Main_Control_Destroy), A1(Main_Control_Refresh),
+    A2(Main_Control_Refresh), A1(Main_Control_IsFunctionValid), A2(Main_Control_IsFunctionValid), A1(Main_Control_GetProcAddress),
+    A2(Main_Control_GetProcAddress),
+    A1(Graphics_Versions_Get), A2(Graphics_Versions_Get), A1(Graphics_VersionsX2_Get), A2(Graphics_VersionsX2_Get),
+    A1(Graphics_Platform_Get), A2(Graphics_Platform_Get),
+    A1(Adapter_NumberOfAdapters_Get), A2(Adapter_NumberOfAdapters_Get), A1(Adapter_AdapterInfo_Get), A2(Adapter_AdapterInfo_Get),
+    A1(Adapter_AdapterInfoX2_Get), A2(Adapter_AdapterInfoX2_Get), A1(Adapter_Active_Get), A2(Adapter_Active_Get),
+    A1(Adapter_ASICFamilyType_Get), A2(Adapter_ASICFamilyType_Get), A1(Adapter_ObservedClockInfo_Get), A2(Adapter_ObservedClockInfo_Get),
+    A2(Adapter_Graphic_Core_Info_Get), A1(Adapter_MemoryInfo_Get), A2(Adapter_MemoryInfo_Get), A2(Adapter_VRAMUsage_Get),
+    A2(Adapter_DedicatedVRAMUsage_Get),
+    A1(Adapter_Crossfire_Caps), A2(Adapter_Crossfire_Caps), A1(Adapter_Crossfire_Get), A2(Adapter_Crossfire_Get), A1(Display_MVPUStatus_Get),
+    A1(Display_DisplayInfo_Get), A2(Display_DisplayInfo_Get), A1(Display_DisplayMapConfig_Get), A2(Display_DisplayMapConfig_Get),
+    A1(Display_DDCInfo2_Get), A2(Display_DDCInfo2_Get),
+    A2(OverdriveN_Temperature_Get), A1(Overdrive5_Temperature_Get), A2(Overdrive5_Temperature_Get), A1(Overdrive5_CurrentActivity_Get),
+    A2(Overdrive5_CurrentActivity_Get), A1(Overdrive_Caps), A2(Overdrive_Caps), A1(Display_ODClockInfo_Get), A2(Device_PMLog_Device_Create),
+    A2(Graphics_VersionsX3_Get), A1(Adapter_Primary_Get), A2(Adapter_Primary_Get), A2(Adapter_AdapterInfoX4_Get), A1(Adapter_MemoryInfo2_Get),
+    A2(Adapter_MemoryInfo2_Get), A1(Adapter_ObservedGameClockInfo_Get), A1(Display_Modes_Get), A2(Display_Modes_Get), A1(Display_FreeSync_Cap),
+    A2(Display_FreeSync_Cap), A1(Display_SLSMapIndex_Get), A2(Display_SLSMapIndex_Get), A1(Display_SourceContentAttribute_Set),
+    A2(Display_SourceContentAttribute_Set), A2(ApplicationProfiles_HitListsX3_Get), A1(Overdrive6_Capabilities_Get), A2(Overdrive6_Capabilities_Get),
+    A1(Overdrive6_StateInfo_Get), A2(Overdrive6_StateInfo_Get), A1(Overdrive6_CurrentStatus_Get), A2(Overdrive6_CurrentStatus_Get))
+#undef A1
+#undef A2
+
+static const tt_export adl_stub_exports[] = {
+#define ADL_NS(n) { n, (void *)adl_not_supported },
+#include "amd_adl_stubs.inc"
+#undef ADL_NS
+};
+static tt_export_table adl_stub_table = { "atiadlxx", adl_stub_exports, sizeof adl_stub_exports / sizeof *adl_stub_exports, NULL };
+__attribute__((constructor)) static void adl_stub_register(void) { tt_register_exports(&adl_stub_table); }
+
+bool tt_adl_implemented(const char *name)
+{
+    for (const tt_export &e : tt_exp_atiadlxx) if (!strcmp(e.name, name)) return true;
+    return false;
+}
