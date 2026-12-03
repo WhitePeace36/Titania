@@ -442,9 +442,10 @@ void check_config(const std::string &text, const std::string &what, const Reques
             if (!have) fprintf(stderr, "titania: %s needs the .NET framework %s %s, which Titania cannot install\n", what.c_str(), name.c_str(), ver_text(req).c_str());
             continue;
         }
-        /* the lowest major Titania has an installer for whose version the policy accepts */
+        /* the lowest major Titania has an installer for whose version the policy accepts; none for a major past any
+         * installer (bug, found by tests/fuzz/dotnet_fuzz.cpp: a major of LONG_MAX overflowed the + 20) */
         std::string pick;
-        long top = rf == RF_MAJOR || rf == RF_LATEST_MAJOR ? req.v[0] + 20 : req.v[0];
+        long top = req.v[0] > (1L << 20) ? -1 : rf == RF_MAJOR || rf == RF_LATEST_MAJOR ? req.v[0] + 20 : req.v[0];
         for (long m = req.v[0]; m <= top && pick.empty(); m++) {
             std::string t = trig + std::to_string(m);
             const char *pv = tt_redist_trigger_version(t.c_str());
