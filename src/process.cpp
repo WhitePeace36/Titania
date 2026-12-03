@@ -754,8 +754,22 @@ static void split_command_line(const char *cl)
  * PROCESSOR_ARCHITECTURE x86 with PROCESSOR_ARCHITEW6432 AMD64; a 64-bit one the 64-bit folders and AMD64.
  * ProgramW6432, CommonProgramW6432 and the (x86) names are the same for both. 32-bit installers put their
  * files where these point (EdgeUpdate in Program Files (x86)\Microsoft). */
+/* TITANIA_SERVICE: the SCM names the service a process runs (src/services.cpp). Taken out of the environment at
+ * process start, so the service's children (a user-session program from CreateProcessAsUser) are not services:
+ * WTSQueryUserToken and StartServiceCtrlDispatcher fail there as on Windows (review 133 R1) */
+const char *tt_service_name;
+static void service_marker(void)
+{
+    free((void *)tt_service_name);
+    char *v = tt_env_get("TITANIA_SERVICE");
+    tt_service_name = v && *v ? v : nullptr;
+    if (!tt_service_name) free(v);
+    tt_env_set("TITANIA_SERVICE", nullptr);
+    unsetenv("TITANIA_SERVICE");
+}
 static void wow64_environment(void)
 {
+    service_marker();
     const bool w32 = sizeof(void *) == 4;
     tt_env_set("ProgramFiles", w32 ? "C:\\Program Files (x86)" : "C:\\Program Files");
     tt_env_set("CommonProgramFiles", w32 ? "C:\\Program Files (x86)\\Common Files" : "C:\\Program Files\\Common Files");

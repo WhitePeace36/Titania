@@ -132,19 +132,33 @@ template <class C> static BOOL enum_sessions(DWORD reserved, DWORD version, void
 static WINAPI BOOL tt_WTSEnumerateSessionsW(HANDLE srv, DWORD reserved, DWORD version, void **out, DWORD *count) { (void)srv; return enum_sessions<WCHAR>(reserved, version, out, count); }
 static WINAPI BOOL tt_WTSEnumerateSessionsA(HANDLE srv, DWORD reserved, DWORD version, void **out, DWORD *count) { (void)srv; return enum_sessions<char>(reserved, version, out, count); }
 /* the primary token of the session's user: the console session's is this user's (Titania's services run as
- * the user); session 0 has no user */
+ * the user); session 0 has no user. Windows lets only callers with SeTcbPrivilege (LocalSystem: services) have it,
+ * and launchers use the call to find out whether they run as a service: here a process the SCM started
+ * (TITANIA_SERVICE, src/services.cpp). With TITANIA_UAC=1 the user's token is the filtered one (the linked token of
+ * an elevated caller), as a logged-on administrator's under UAC. */
 static WINAPI BOOL tt_WTSQueryUserToken(ULONG session, HANDLE *out)
 {
     if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     *out = nullptr;
+    if (!tt_service_name) { tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */); return FALSE; }
     if (session == 0) { tt_set_last_error(1008 /* ERROR_NO_TOKEN */); return FALSE; }
     if (session != 1) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
     typedef BOOL (WINAPI *opt_t)(HANDLE, DWORD, HANDLE *);
     typedef BOOL (WINAPI *dup_t)(HANDLE, DWORD, void *, int, int, HANDLE *);
+    typedef BOOL (WINAPI *info_t)(HANDLE, int, void *, DWORD, DWORD *);
+    typedef BOOL (WINAPI *close_t)(HANDLE);
+    close_t close = (close_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    info_t info = (info_t)tt_builtin_lookup("advapi32", "GetTokenInformation");
     HANDLE tok = nullptr;
     if (!((opt_t)tt_builtin_lookup("advapi32", "OpenProcessToken"))((HANDLE)(intptr_t)-1, 0x2 | 0x8 /* TOKEN_DUPLICATE | TOKEN_QUERY */, &tok)) return FALSE;
+    const char *u = getenv("TITANIA_UAC");
+    DWORD elevated = 0, got = 0;
+    if (u && *u && strcmp(u, "0") && info(tok, 20 /* TokenElevation */, &elevated, sizeof elevated, &got) && elevated) {
+        HANDLE linked = nullptr;
+        if (info(tok, 19 /* TokenLinkedToken */, &linked, sizeof linked, &got) && linked) { close(tok); tok = linked; }
+    }
     BOOL ok = ((dup_t)tt_builtin_lookup("advapi32", "DuplicateTokenEx"))(tok, 0xF01FF /* TOKEN_ALL_ACCESS */, nullptr, 2 /* SecurityImpersonation */, 1 /* TokenPrimary */, out);
-    ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle"))(tok);
+    close(tok);
     return ok;
 }
 

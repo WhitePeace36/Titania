@@ -987,6 +987,7 @@ const char *tt_user_name(void);
  * this process bring the desktop menu up to date when it exits */
 void   tt_shortcuts_changed_unix(const char *unix_path);
 char  *tt_env_get(const char *name);             /* Windows environment, malloc'd or NULL */
+extern const char *tt_service_name;              /* the service this process runs (SCM-started), else NULL (src/process.cpp) */
 void   tt_env_set(const char *name, const char *value);
 extern int tt_argc;
 extern char **tt_argv;

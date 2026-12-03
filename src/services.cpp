@@ -778,9 +778,7 @@ WINAPI DWORD service_thread(void *p)
 template <class C> struct table_entry { C *name; void *proc; };
 template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide)
 {
-    char *env = tt_env_get("TITANIA_SERVICE");
-    std::string me = env ? env : "";
-    free(env);
+    std::string me = tt_service_name ? tt_service_name : "";
     if (me.empty() || !table) { tt_set_last_error(ERROR_FAILED_SERVICE_CONTROLLER_CONNECT); return FALSE; }   /* not started by the SCM */
     const table_entry<C> *pick = nullptr;
     for (const table_entry<C> *e = table; e->name; e++) {

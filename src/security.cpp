@@ -746,10 +746,11 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
     case 12: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = 1; return TRUE; }       /* TokenSessionId */
     case 17: { DWORD *v = (DWORD *)reserve(o, 8, 4); if (v) { v[0] = 0x3e7; v[1] = 0; } return TRUE; }   /* TokenOrigin */
     case 18: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = tk->elevated ? 2 : 3; return TRUE; }   /* TokenElevationType: Full / Limited (an admin under UAC) */
-    case 19: {   /* TokenLinkedToken: the other half of the split token, at SecurityIdentification */
+    case 19: {   /* TokenLinkedToken: the other half of the split token, at SecurityIdentification; a primary token for a
+                  * caller with SeTcbPrivilege (LocalSystem: here a process the SCM started, TITANIA_SERVICE), as on Windows */
         HANDLE *v = (HANDLE *)reserve(o, sizeof(HANDLE));
         if (v) {   /* a fresh token: privilege changes of this one do not carry over */
-            token *n = token_new(imp_kind(1));
+            token *n = token_new(tt_service_name ? KIND_PRIMARY : imp_kind(1));
             n->elevated = !tk->elevated;
             n->nprivs = n->elevated ? MAX_PRIVS : STANDARD_PRIVS;
             for (int i = 0; i < n->nprivs; i++) { n->p[i].luid = privs[i].luid; n->p[i].attrs = privs[i].attrs; }

@@ -3,11 +3,12 @@
  *     (a fake redistributable: tests/gameinput_fake_dll.c; one without the exports: tests/fakedll_dll.c)
  *   - WNF (src/wnf.cpp): the foreground process id state the GameInput service gates input with
  *   - NtQueryLicenseValue, RtlDisownModuleHeapAllocation (src/ntdll.cpp)
- *   - WTSEnumerateSessions, WTSQueryUserToken (src/session.cpp)
+ *   - WTSEnumerateSessions, WTSQueryUserToken (src/session.cpp; only in a service; "uac" mode: the filtered token)
  *   - HSTRING_HEADER filled by the caller (src/session.cpp: Windows' layout)
  * Run: gameinput_os.exe (the parent; it starts itself with "child <mode>" for the gameinput.dll cases). */
 #define COBJMACROS
 #include <windows.h>
+#include <shellapi.h>
 #include <wtsapi32.h>
 #include <winstring.h>
 #include <roapi.h>
@@ -317,11 +318,60 @@ static void test_wts(void)
     SetLastError(0);
     CHECK(!WTSEnumerateSessionsA(WTS_CURRENT_SERVER_HANDLE, 0, 1, &a, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
 
-    HANDLE tok = NULL;
+    /* review 133 F3: only a service (SeTcbPrivilege) has the user's token; launchers take success for "I am a service" */
+    HANDLE tok = (HANDLE)1;
+    SetLastError(0);
+    CHECK(!WTSQueryUserToken(1, &tok) && GetLastError() == ERROR_PRIVILEGE_NOT_HELD && tok == NULL);
+    /* in a process the SCM started (TITANIA_SERVICE in its environment) */
+    SetEnvironmentVariableA("TITANIA_SERVICE", "TitaniaFakeService");
+    CHECK(run_child("wts") == 0);
+    SetEnvironmentVariableA("TITANIA_SERVICE", NULL);
+    CHECK(!WTSQueryUserToken(1, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+}
+
+static DWORD token_elevated(HANDLE t)
+{
+    TOKEN_ELEVATION e = { 0 }; DWORD got = 0;
+    return GetTokenInformation(t, TokenElevation, &e, sizeof e, &got) ? e.TokenIsElevated : 99;
+}
+/* a "service" child (TITANIA_SERVICE set): the console user's primary token; under TITANIA_UAC=1 the filtered one,
+ * also for an elevated caller ("wts-elevated": started with runas) */
+static int child_wts(int must_be_elevated)
+{
+    HANDLE self = NULL, tok = NULL;
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &self));
+    DWORD own = token_elevated(self);
+    if (must_be_elevated) CHECK(own == 1);
+    char u[8] = "";
+    BOOL uac = GetEnvironmentVariableA("TITANIA_UAC", u, sizeof u) && strcmp(u, "0");
+    /* a service's (SeTcbPrivilege) TokenLinkedToken is a primary token (else SecurityIdentification) */
+    TOKEN_LINKED_TOKEN lt = { 0 }; DWORD lg = 0;
+    CHECK(GetTokenInformation(self, TokenLinkedToken, &lt, sizeof lt, &lg) && lt.LinkedToken);
+    if (lt.LinkedToken) {
+        TOKEN_TYPE ltt = 0;
+        CHECK(GetTokenInformation(lt.LinkedToken, TokenType, &ltt, sizeof ltt, &lg) && ltt == TokenPrimary);
+        CloseHandle(lt.LinkedToken);
+    }
     CHECK(WTSQueryUserToken(1, &tok) && tok);
     if (tok) {
         TOKEN_TYPE tt = 0; DWORD got = 0;
         CHECK(GetTokenInformation(tok, TokenType, &tt, sizeof tt, &got) && tt == TokenPrimary);
+        CHECK(token_elevated(tok) == (uac ? 0 : own));
+        /* review 133 R1: the program a service starts in the user's session is no service (the marker is not in the
+         * service's environment, so no child inherits it) */
+        char v[64];
+        CHECK(!GetEnvironmentVariableA("TITANIA_SERVICE", v, sizeof v) && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+        WCHAR exe[MAX_PATH], cmd[MAX_PATH + 64];
+        GetModuleFileNameW(NULL, exe, MAX_PATH);
+        swprintf(cmd, MAX_PATH + 64, L"\"%ls\" child user", exe);
+        STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
+        CHECK(CreateProcessAsUserW(tok, NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+        if (pi.hProcess) {
+            DWORD code = 99;
+            WaitForSingleObject(pi.hProcess, 60000); GetExitCodeProcess(pi.hProcess, &code);
+            CHECK(code == 0);
+            CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+        }
         CloseHandle(tok);
     }
     tok = (HANDLE)1;
@@ -331,6 +381,39 @@ static void test_wts(void)
     CHECK(!WTSQueryUserToken(7, &tok) && GetLastError() == ERROR_FILE_NOT_FOUND);   /* no such session */
     SetLastError(0);
     CHECK(!WTSQueryUserToken(1, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CloseHandle(self);
+    return fails;
+}
+static void WINAPI no_main(DWORD argc, LPWSTR *argv) { (void)argc; (void)argv; }
+/* the user-session child of a service: no service, no user token, no dispatcher */
+static int child_user(void)
+{
+    HANDLE tok = (HANDLE)1;
+    SetLastError(0);
+    CHECK(!WTSQueryUserToken(1, &tok) && GetLastError() == ERROR_PRIVILEGE_NOT_HELD && tok == NULL);
+    SERVICE_TABLE_ENTRYW table[] = { { (WCHAR *)L"TitaniaFakeService", no_main }, { NULL, NULL } };
+    SetLastError(0);
+    CHECK(!StartServiceCtrlDispatcherW(table) && GetLastError() == ERROR_FAILED_SERVICE_CONTROLLER_CONNECT);
+    return fails;
+}
+/* gameinput_os.exe uac (TITANIA_UAC=1): an elevated service process gets the filtered token */
+static int test_wts_uac(void)
+{
+    char exe[MAX_PATH];
+    GetModuleFileNameA(NULL, exe, sizeof exe);
+    SetEnvironmentVariableA("TITANIA_SERVICE", "TitaniaFakeService");
+    SHELLEXECUTEINFOA ei = { sizeof ei };
+    ei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC; ei.lpVerb = "runas"; ei.lpFile = exe; ei.lpParameters = "child wts-elevated"; ei.nShow = SW_HIDE;
+    CHECK(ShellExecuteExA(&ei) && ei.hProcess);
+    SetEnvironmentVariableA("TITANIA_SERVICE", NULL);
+    if (ei.hProcess) {
+        WaitForSingleObject(ei.hProcess, 60000);
+        DWORD code = 99; GetExitCodeProcess(ei.hProcess, &code);
+        CHECK(code == 0);
+        CloseHandle(ei.hProcess);
+    }
+    printf(fails ? "GAMEINPUT OS UAC FAILED (%d)\n" : "GAMEINPUT OS UAC OK\n", fails);
+    return fails != 0;
 }
 
 /* ------------------------------------------------------------------ HSTRING_HEADER filled by the caller */
@@ -372,7 +455,10 @@ static void test_hstring_header(void)
 
 int main(int argc, char **argv)
 {
+    if (argc > 2 && !strcmp(argv[1], "child") && !strcmp(argv[2], "user")) return child_user();
+    if (argc > 2 && !strcmp(argv[1], "child") && !strncmp(argv[2], "wts", 3)) return child_wts(!strcmp(argv[2], "wts-elevated"));
     if (argc > 2 && !strcmp(argv[1], "child")) return child(argv[2]);
+    if (argc > 1 && !strcmp(argv[1], "uac")) return test_wts_uac();
     test_gameinput_dll();
     test_wnf();
     test_license();
