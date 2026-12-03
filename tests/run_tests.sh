@@ -579,6 +579,17 @@ run_dxvk() {  # name marker command...
         grep -h '^err' "$DXLOG"/*.log | sort | uniq -c | head -5 | sed 's/^/        /'
     fi
 }
+# DirectStorage (no compositor needed): Microsoft's dstorage.dll/dstoragecore.dll (NuGet, cached) on Titania's file I/O and VKD3D-Proton
+#@ dstorage
+if ! want dstorage; then :
+elif have_dll d3d12.dll && have_dll d3d12core.dll; then
+    DS=$(sh tests/redist_dstorage.sh "$B" 2>&1)
+    case "$DS" in
+    *"REDIST DSTORAGE SKIP"*) skip "redist dstorage" "$(printf '%s' "$DS" | sed -n 's/.*REDIST DSTORAGE SKIP: //p')" ;;
+    *) run "redist dstorage (Microsoft's DirectStorage 1.4.0 and 1.2.3: unbuffered overlapped reads on a completion port, fences, status arrays, error records, cancellation, GDeflate on the GPU and the CPU)" "REDIST DSTORAGE OK" printf '%s\n' "$DS" ;;
+    esac
+else skip "redist dstorage" "add a VKD3D-Proton directory to TITANIA_DLL_PATH"; fi
+#@ dstorage
 #@ wayland
 #@ remote
 # vkclear into another process's window (dmabufs to the owner). $1 label, $2 mode, $3 sync|nosync|any:

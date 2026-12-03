@@ -22,7 +22,8 @@ checks on Weston; `make check32` runs the suite as 32-bit programs):
   `CREATE_SUSPENDED` gate and the 32-bit exit code. A native epoll thread on pidfds signals
   process objects and job completion ports. Only the three standard handles are inherited.
 - I/O completion ports and overlapped I/O (`iocp.cpp`): seekable files complete at once and
-  still queue packets; pipes of overlapped handles pend on a worker (poll on the fd and a
+  still queue packets, except `FILE_FLAG_NO_BUFFERING` handles, whose transfers always report pending
+  (cached data is still read inline) and must be sector-aligned, as on Windows; a port is waitable while packets are queued; pipes of overlapped handles pend on a worker (poll on the fd and a
   cancel eventfd). A port hands each packet to its most recent waiter (LIFO) through the
   thread's wake word, the futex alertable waits sleep on, so APCs end an alertable
   `GetQueuedCompletionStatusEx`; waiters spin briefly before sleeping like kernel-object waits.
@@ -81,6 +82,11 @@ checks on Weston; `make check32` runs the suite as 32-bit programs):
   rules), DLSS's `nvngx` files linked from the driver into `system32` with the NGXCore registry
   path, Reflex through DXVK's/VKD3D-Proton's `VK_NV_low_latency2` path. Tested with stand-ins and
   the real dxvk-nvapi on AMD (hidden; forced: `NvAPI_Initialize` succeeds); unverified on NVIDIA hardware.
+- **DirectStorage**: Microsoft's own `dstorage.dll`/`dstoragecore.dll` (1.2.3 and 1.4.0, shipped
+  beside the game) on Titania's file I/O and VKD3D-Proton, which decompresses GDeflate on the GPU
+  (metacommand); the CPU fallback works too. Titania reports Windows 10, so the Windows 11 IoRing
+  path stays unused. 1 GiB to memory: ~4.4 GB/s cold like `ReadFile`, ~8 GB/s warm (`ReadFile`
+  ~14 GB/s).
 
 - comctl32 toolbar, status bar, tab, trackbar, up-down, progress and tooltip controls, label
   editing and drag images; popup menus and combo box lists as `xdg_popup`s.
