@@ -195,6 +195,14 @@ cp "$T/fakedll.dll" "$W/$WOWD/ttwowtest.dll" && echo 'not a PE file' >"$W/$WOWO/
 run "native DLLs of this architecture's system directory ($WOWD)" "LOADED C:.windows.$WOWD.ttwowtest.dll" ../titania dllpath.exe ttwowtest.dll
 run "a system32 path loads from this architecture's system directory ($WOWD)" "LOADED C:.windows.$WOWD.ttwowtest.dll" ../titania dllpath.exe 'C:\windows\system32\ttwowtest.dll'
 rm -f "${W:?}/system32/ttwowtest.dll" "${W:?}/SysWOW64/ttwowtest.dll"
+# wrappers (DDrawCompat, dxwrapper, mod loaders' dinput8.dll) next to the program load the real DLL by its system path
+PX=$T/proxydir; mkdir -p "$PX" && cp "$T/dllpath.exe" "$PX/" && for n in ddraw dinput8 d3d9; do cp "$T/fakedll.dll" "$PX/$n.dll"; done
+run "a system-directory path is not the program's copy of that DLL (ddraw, dinput8, d3d9 wrappers; GetModuleHandle by path)" "PROXY OK" env TITANIA_STRICT=1 ../titania proxydir/dllpath.exe proxy ddraw dinput8 d3d9
+# with LoadLibraryEx search flags too: a system path (no file there) reaches TITANIA_DLL_PATH even when the flags leave
+# out system32 (APPLICATION_DIR only), never the program's copy (merge of 135's flags with 138's system-path search)
+SA=$T/sysalt; mkdir -p "$SA" && cp "$T/fakedll.dll" "$SA/ttsysalt.dll" && cp "$T/fakedll.dll" "$PX/ttsysalt.dll"
+run "LoadLibraryEx APPLICATION_DIR|DEFAULT_DIRS of a system-directory path: TITANIA_DLL_PATH, not the program's copy" "LOADED .*sysalt.ttsysalt.dll.*LOADED .*sysalt.ttsysalt.dll" sh -c "env TITANIA_DLL_PATH='$PWD/$SA' ../titania proxydir/dllpath.exe -x 200 'C:\\windows\\system32\\ttsysalt.dll' | tr -d '\\r' | tr '\\n' . ; env TITANIA_DLL_PATH='$PWD/$SA' ../titania proxydir/dllpath.exe -x 1000 'C:\\windows\\system32\\ttsysalt.dll' | tr -d '\\r'"
+rm -rf "${PX:?}" "${SA:?}"
 [ -f "$T/msvceh32.exe" ] && run "msvceh32 (MSVC x86 SEH and C++ EH via msvcrt helpers)" "MSVCEH32 OK" env TITANIA_STRICT=1 ../titania msvceh32.exe
 run "appmodel (package IDs/names/paths, Proton-only kernel32/version/setupapi calls)" "APPMODEL OK" env TITANIA_STRICT=1 ../titania appmodel.exe
 run "rtl (Ldr (resources, loader lock, DLL notifications, directories, relocations, IFEO), environment blocks, Rtl strings/CRC/GUID/time/image/bitmaps/random/IPv4, DOS time, code pages, number formats)" "RTL OK" env TITANIA_STRICT=1 ../titania rtl.exe

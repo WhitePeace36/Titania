@@ -13,6 +13,11 @@ resolves imports, applies section protections, and handles:
   or the prefix's `system32` when present. This is how DXVK and VKD3D-Proton plug in. 32-bit
   processes search the prefix's `SysWOW64` instead and get `SysWOW64\x.dll` for
   `C:\windows\system32\x.dll` (WOW64's redirection; Microsoft's x86 runtime lives there).
+  A load by full path matches loaded modules by file (real path), not by name. A path into the
+  system directory without a real file there gets what Titania has in Windows' place
+  (`TITANIA_DLL_PATH`, its own and Proton's DXVK, then the builtin), never the program's copy:
+  wrappers next to the game (DDrawCompat, dxwrapper, mod loaders' `dinput8.dll`) that load
+  `<system32>\ddraw.dll` by path reach the real one. `GetModuleHandle` of a path matches the same way.
   The file system redirects the same way (`tt_win_to_unix`): in a 32-bit process
   `C:\windows\system32` is `SysWOW64` except `catroot`, `catroot2`, `driverstore`, `drivers\etc`,
   `logfiles` and `spool`, `C:\windows\Sysnative` is the real `system32`, and

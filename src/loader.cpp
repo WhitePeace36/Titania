@@ -709,6 +709,37 @@ static void *module_base_by_name(const char *name)
     tt_module *m = module_by_lname(want);
     return m ? m->base : NULL;
 }
+/* Loads by full path are matched by the file, not the name (bug: a wrapper DLL in the game's directory that
+ * loads <system32>\ddraw.dll, dinput8.dll or d3d9.dll by path, as DDrawCompat, dxwrapper and mod loaders do,
+ * got itself back and recursed): the native module mapped from that file (real path), or for a path in the
+ * system directory without a real file there the builtin of that name. */
+static tt_module *module_by_file(const char *real)
+{
+    tt::ModListRead rd;
+    TT_FOR_EACH_MODULE(m) if (!m->builtin && m->unix_path && !strcmp(m->unix_path, real)) return m;
+    return NULL;
+}
+static tt_module *builtin_by_lname(const char *lname)
+{
+    char have[64];
+    tt::ModListRead rd;
+    TT_FOR_EACH_MODULE(m) {
+        if (!m->builtin) continue;
+        base_name_lower(m->name, have, sizeof have, true);
+        if (!strcmp(lname, have)) return m;
+    }
+    return NULL;
+}
+/* a Unix path directly in the prefix's system32 or SysWOW64 (where Windows' own DLLs, the builtins, live) */
+static bool in_system_dir(const char *unix_path)
+{
+    char sys[4096]; snprintf(sys, sizeof sys, "%s/drive_c/windows/", tt_prefix);
+    size_t l = strlen(sys);
+    if (strncmp(unix_path, sys, l)) return false;
+    const char *r = unix_path + l;
+    if (strncasecmp(r, "system32/", 9) && strncasecmp(r, "syswow64/", 9)) return false;
+    return r[9] && !strchr(r + 9, '/');
+}
 static void *module_base_by_addr(const void *addr)
 {
     tt::ModListRead rd;
@@ -1094,7 +1125,10 @@ static bool loading_exe_imports;
  * WindowsDesktop runtime's directory) did not find D3DCompiler_47_cor3.dll beside it (review N3). */
 static __thread const char *load_dir;
 static __thread DWORD load_flags;
-static bool search_dll(const char *name, char *out, size_t outsz)
+/* system: a path into the system directory; only where Titania keeps what Windows has there (TITANIA_DLL_PATH,
+ * its own and Proton's DXVK etc., the prefix's system directory), never load_dir or the program's directories, and
+ * whatever the LoadLibraryEx flags */
+static bool search_dll(const char *name, char *out, size_t outsz, bool system = false)
 {
     char fname[128];
     snprintf(fname, sizeof fname, "%s", name);
@@ -1102,7 +1136,8 @@ static bool search_dll(const char *name, char *out, size_t outsz)
     DWORD lf = load_flags & 0x1f00;
     if (lf & 0x1000) lf |= 0xe00;
     bool app_dir = lf ? (lf & 0x200) : !(load_flags & 8), user_dirs = !lf || (lf & 0x400), sys_dirs = !lf || (lf & 0x800);
-    if (load_dir && file_exists_ci(load_dir, fname, out, outsz)) return true;
+    if (system) app_dir = user_dirs = false, sys_dirs = true;
+    if (!system && load_dir && file_exists_ci(load_dir, fname, out, outsz)) return true;
     if (tt_main_module && tt_main_module->unix_path && app_dir) {
         char dir[4096]; snprintf(dir, sizeof dir, "%s", tt_main_module->unix_path);
         char *sl = strrchr(dir, '/'); if (sl) *sl = 0;
@@ -1124,6 +1159,7 @@ static bool search_dll(const char *name, char *out, size_t outsz)
      * x86 VC++ runtime live there, the 64-bit ones in system32 */
     char sys[4096]; snprintf(sys, sizeof sys, "%s/drive_c/windows/%s", tt_prefix, TT_64 ? "system32" : "SysWOW64");
     if (file_exists_ci(sys, fname, out, outsz)) return true;
+    if (system) return false;
     if (lf) return search_wine_dll(fname, out, outsz);   /* no current directory, no PATH */
     if (file_exists_ci(".", fname, out, outsz)) return true;
     /* the standard search order ends with the directories in PATH (programs put their own bin there) */
@@ -1880,7 +1916,8 @@ tt_module *tt_load_library(const char *name, DWORD *err)
 {
     DWORD dummy; if (!err) err = &dummy;
     pthread_mutex_lock(&tt_loader_lock);
-    tt_module *m = tt_find_module_by_name(name);
+    bool by_path = strchr(name, '\\') || strchr(name, '/');   /* by path: matched by the file below */
+    tt_module *m = by_path ? NULL : tt_find_module_by_name(name);
     if (m) { m->refcount++; pthread_mutex_unlock(&tt_loader_lock); return m; }
 
     char lname[64]; base_name_lower(name, lname, sizeof lname, true);
@@ -1897,16 +1934,29 @@ tt_module *tt_load_library(const char *name, DWORD *err)
     bool have_file = false, new_builtin = false;
     struct ScanOwner { bool on = false; ~ScanOwner() { if (on) scan_clear(); } } scan_owner;   /* this load's scan */
     if (!only_builtin) {
-        bool by_path = strchr(name, '\\') || strchr(name, '/');
+        bool sys_path = false;
         if (by_path) {
             char *up = (name[0] == '/') ? strdup(name) : tt_win_to_unix(name);
+            sys_path = up && in_system_dir(up);
             if (up && access(up, R_OK) == 0) { snprintf(path, sizeof path, "%s", up); have_file = true; }
             if (have_file && !TT_64) wow64_dll_redirect(path, sizeof path);
             free(up);
+            if (have_file && sys_path && tt_builtin_stub_file(path)) have_file = false;
+            /* this file is loaded already: an in-memory hit, before the redist scan and its PE parsing (review 138 F1) */
+            if (have_file) {
+                if (char *rp = realpath(path, NULL)) {
+                    tt_module *o = module_by_file(rp);
+                    free(rp);
+                    if (o) { o->refcount++; pthread_mutex_unlock(&tt_loader_lock); return o; }
+                }
+            }
         }
         if (!have_file) {   /* the scan's result where it searched this already (review 120 M3) */
             int c = by_path ? -1 : scan_cached(name, path, sizeof path);
-            have_file = c < 0 ? find_dll(name, path, sizeof path) : c == 1;
+            char bn[128]; base_name_lower(name, bn, sizeof bn, false);
+            /* a system-directory path without a file there: what Titania has in its place (DXVK for d3d9, else
+             * the builtin), never the program's own copy of that name */
+            have_file = c < 0 ? (sys_path ? search_dll(bn, path, sizeof path, true) : find_dll(name, path, sizeof path)) : c == 1;
         }
         /* the stub file of a builtin (system32\mscoree.dll, src/builtin_programs.cpp) is not a native DLL */
         if (have_file && tt_builtin_stub_file(path)) have_file = false;
@@ -1931,7 +1981,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
                 scan_closure(nullptr, todo, files, missing);
             } else if (!by_path && !has_builtin && tt_redist_is_trigger(lname)) missing.push_back(lname);
             if (!missing.empty() && scan_install(missing, false)) {
-                if ((m = tt_find_module_by_name(name))) {   /* another thread loaded it while the lock was free */
+                if (!by_path && (m = tt_find_module_by_name(name))) {   /* another thread loaded it while the lock was free */
                     m->refcount++;
                     pthread_mutex_unlock(&tt_loader_lock);
                     return m;
@@ -1968,6 +2018,11 @@ tt_module *tt_load_library(const char *name, DWORD *err)
         }
     }
     if (have_file) {
+        if (char *rp = realpath(path, NULL)) {   /* this file is loaded already (under any name) */
+            tt_module *o = module_by_file(rp);
+            free(rp);
+            if (o) { o->refcount++; free(stands_for); pthread_mutex_unlock(&tt_loader_lock); return o; }
+        }
         TT_TRACE("loading native %s from %s\n", name, path);
         /* Microsoft's 64-bit XAudio2 2.0-2.7 keeps heap pointers in 43 bits (Windows 7's 8 TB user space): it runs on the
          * low address-space layout only (src/kernel32.cpp; review 120 L4) */
@@ -2011,9 +2066,12 @@ tt_module *tt_load_library(const char *name, DWORD *err)
             notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
         }
     } else if ((builtin_group(lname) && ovr != 'n') || (only_builtin && !apiset_newer_than_reported(lname))) {
-        m = builtin_module(lname, ags_file);
-        new_builtin = true;
-        if (m) notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
+        if ((m = builtin_by_lname(lname))) m->refcount++;   /* by path: loaded already */
+        else {
+            m = builtin_module(lname, ags_file);
+            new_builtin = true;
+            if (m) notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
+        }
     } else {
         *err = ERROR_MOD_NOT_FOUND;
         TT_TRACE("module %s not found\n", name);
@@ -2695,11 +2753,20 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
 {
     {
         tt::ScopedLock l(tt_loader_lock);   /* refcount changes are made under the loader lock */
-        tt_module *loaded = tt_find_module_by_name(name);
-        if (loaded && !loaded->builtin) { loaded->refcount++; return loaded->base; }   /* already mapped as an image */
+        /* a full path: that file, by its real path, never another file of the same name (review 138 L) */
+        if (!strchr(name, '\\') && !strchr(name, '/')) {
+            tt_module *loaded = tt_find_module_by_name(name);
+            if (loaded && !loaded->builtin) { loaded->refcount++; return loaded->base; }   /* already mapped as an image */
+        }
     }
     char *path = tt_win_to_unix(name);
     if (!path) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
+    if (char *rp = realpath(path, NULL)) {
+        tt::ScopedLock l(tt_loader_lock);
+        tt_module *loaded = module_by_file(rp);
+        free(rp);
+        if (loaded) { loaded->refcount++; free(path); return loaded->base; }   /* this file, mapped as an image */
+    }
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     free(path);
     if (fd < 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
@@ -2872,13 +2939,46 @@ BOOL tt_free_library(HMODULE h)
 static WINAPI NTSTATUS tt_LdrUnloadDll(HMODULE h) { DWORD e = tt_get_last_error(); BOOL ok = tt_free_library(h); tt_set_last_error(e); return ok ? 0 : (NTSTATUS)0xC0000135 /* STATUS_DLL_NOT_FOUND */; }
 static WINAPI BOOL tt_FreeLibrary(HMODULE h) { if (free_datafile(h)) return TRUE; return tt_free_library(h); }
 
+/* GetModuleHandle of a full path: the module mapped from that file; a system-directory path without a real file
+ * there names what Titania has in its place (DXVK's d3d9, else the builtin), as LoadLibrary of it loads */
+static void *module_base_by_path(const char *name)
+{
+    char *up = name[0] == '/' ? strdup(name) : tt_win_to_unix(name);
+    if (!up) return NULL;
+    bool sys = in_system_dir(up);
+    char *rp = realpath(up, NULL);
+    free(up);
+    if (rp && sys && tt_builtin_stub_file(rp)) { free(rp); rp = NULL; }
+    char bn[128], lname[64];
+    base_name_lower(name, bn, sizeof bn, false);
+    base_name_lower(name, lname, sizeof lname, true);
+    if (!rp && sys) {
+        char found[4096];
+        if (search_dll(bn, found, sizeof found, true) && !tt_builtin_stub_file(found)) rp = realpath(found, NULL);
+    }
+    void *b = NULL;
+    {
+        tt::ModListRead rd;
+        char have[64];
+        TT_FOR_EACH_MODULE(m) {
+            if (rp ? (!m->builtin && m->unix_path && !strcmp(m->unix_path, rp)) : false) { b = m->base; break; }
+            if (!rp && sys && m->builtin) {
+                base_name_lower(m->name, have, sizeof have, true);
+                if (!strcmp(have, lname)) { b = m->base; break; }
+            }
+        }
+    }
+    free(rp);
+    return b;
+}
 static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name)
 {
     if (!name) return tt_main_module->base;
     HMODULE h = NULL;
     char bname[64];
     base_name_lower(name, bname, sizeof bname, false);   /* the caller's string is read outside the section */
-    h = (HMODULE)module_base_by_name(bname);
+    bool by_path = strchr(name, '\\') || strchr(name, '/');
+    h = (HMODULE)(by_path ? module_base_by_path(name) : module_base_by_name(bname));
     if (!h) {
         /* builtin DLLs count as always present (like Windows' known DLLs) */
         char lname[64]; base_name_lower(name, lname, sizeof lname, true);
