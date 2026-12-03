@@ -1016,7 +1016,7 @@ static XFORM_ frame_transform(const uint8_t *hdr, const RECT *r)
     double sl = fl * dpx / (dmx * 100), st = ft * dpy / (dmy * 100), sr = fr * dpx / (dmx * 100), sb = fb * dpy / (dmy * 100);   /* reference pixels */
     double sw = sr - sl, sh = sb - st;
     if (sw <= 0 || sh <= 0) return x;
-    x.eM11 = (float)((r->right - r->left) / sw); x.eM22 = (float)((r->bottom - r->top) / sh);
+    x.eM11 = (float)(((double)r->right - r->left) / sw); x.eM22 = (float)(((double)r->bottom - r->top) / sh);   /* no int overflow */
     x.eDx = (float)(r->left - sl * x.eM11); x.eDy = (float)(r->top - st * x.eM22);
     return x;
 }
