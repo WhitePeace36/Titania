@@ -86,6 +86,16 @@ NTSTATUS_ nt_to_win32(const OBJECT_ATTRIBUTES_ *oa, std::u16string &out)
     std::u16string n = ustr(oa->ObjectName);
     if (oa->RootDirectory) {
         tt::Ref r = tt::handle(oa->RootDirectory, TT_OBJ_FILE);
+        /* the file system gets a relative name: one starting with '\' is invalid (NTFS; bug: "C:\\windows" opened) */
+        if (r && !n.empty() && n[0] == u'\\') return ST_OBJECT_NAME_INVALID;
+        if (r && r->u.file.disk && r->u.file.disk < 0x100) {
+            /* a volume handle (\\.\C:, \\?\Volume{G}): the name is relative to the volume's root, an empty one opens the
+             * volume again (bug: ST_INVALID_HANDLE, a volume handle has no host path) */
+            char16_t l = (char16_t)r->u.file.disk;
+            if (n.empty()) { out = u"\\\\.\\"; out += l; out += u':'; return ST_SUCCESS; }
+            out = std::u16string(1, l) + u":\\" + n;
+            return ST_SUCCESS;
+        }
         if (!r || !r->u.file.path) return ST_INVALID_HANDLE;
         char *w = tt_unix_to_win(r->u.file.path);
         out = wide(w); free(w);
@@ -274,6 +284,9 @@ static WINAPI NTSTATUS_ tt_NtCreateFile(HANDLE *out, DWORD access, OBJECT_ATTRIB
     (void)alloc; (void)ea; (void)ealen;
     if (!out || !io) return ST_INVALID_PARAMETER;
     *out = NULL;
+    /* FILE_OPEN_BY_FILE_ID (OpenFileById: a volume handle and 8 id bytes): not supported, said so (bug: the id bytes
+     * were taken for a name below the volume) */
+    if (opts & 0x2000) return io->Status = (NTSTATUS_)0xC00000BB /* STATUS_NOT_SUPPORTED */;
     {
         std::string pipe; bool pdir;
         if (nt_pipe_name(oa, &pipe, &pdir)) {   /* the pipe directory, or the client end of a pipe */

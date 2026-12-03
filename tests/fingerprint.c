@@ -869,6 +869,58 @@ static void disk(void)
       IO_STATUS_BLOCK io; HANDLE h = NULL;
       CHECK(ntcf && !ntcf(&h, SYNCHRONIZE | FILE_READ_ATTRIBUTES, &oa, &io, NULL, 0, 3, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0));
       if (h) { CHECK(GetFileType(h) == FILE_TYPE_DISK); CloseHandle(h); } }
+    /* a volume handle as RootDirectory: names relative to the volume's root, an empty name the volume again (bug: the
+     * open failed with STATUS_INVALID_HANDLE) */
+    { ntcf_t ntcf = (ntcf_t)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtCreateFile");
+      HANDLE v = CreateFileA("\\\\.\\C:", 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+      HANDLE f = CreateFileA("C:\\vroot177.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); DWORD w;
+      CHECK(v != INVALID_HANDLE_VALUE && f != INVALID_HANDLE_VALUE && WriteFile(f, "vroot", 5, &w, NULL));
+      CloseHandle(f);
+      struct { const WCHAR *name; ULONG opts; ACCESS_MASK acc; NTSTATUS want; int type; } c[] = {
+          { L"vroot177.txt", FILE_NON_DIRECTORY_FILE, GENERIC_READ, 0, FILE_TYPE_DISK },
+          { L"windows", FILE_DIRECTORY_FILE, FILE_LIST_DIRECTORY, 0, FILE_TYPE_DISK },
+          { L"", 0, SYNCHRONIZE | FILE_READ_ATTRIBUTES, 0, FILE_TYPE_DISK },   /* the volume itself */
+          { L"no-such-file-177", 0, GENERIC_READ, (NTSTATUS)0xC0000034 /* STATUS_OBJECT_NAME_NOT_FOUND */, 0 },
+          { L"no-such-dir-177\\x", 0, GENERIC_READ, (NTSTATUS)0xC000003A /* STATUS_OBJECT_PATH_NOT_FOUND */, 0 },
+          /* a relative name never starts with '\' (NTFS; bug: "C:\\windows" opened) */
+          { L"\\windows", FILE_DIRECTORY_FILE, FILE_LIST_DIRECTORY, (NTSTATUS)0xC0000033 /* STATUS_OBJECT_NAME_INVALID */, 0 },
+      };
+      for (int i = 0; ntcf && v != INVALID_HANDLE_VALUE && i < (int)(sizeof c / sizeof c[0]); i++) {
+          UNICODE_STRING us; us.Buffer = (WCHAR *)c[i].name; us.Length = (USHORT)(wcslen(c[i].name) * 2); us.MaximumLength = us.Length + 2;
+          OBJECT_ATTRIBUTES oa; InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE, v, NULL);
+          IO_STATUS_BLOCK io; HANDLE h = NULL;
+          NTSTATUS st = ntcf(&h, c[i].acc | SYNCHRONIZE, &oa, &io, NULL, 0, 7, FILE_OPEN, c[i].opts | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+          if (st != c[i].want) printf("FAIL vroot case %d: status %08lx\n", i, (unsigned long)st);
+          CHECK(st == c[i].want);
+          if (!st && h) {
+              CHECK(GetFileType(h) == (DWORD)c[i].type);
+              if (i == 0) { char b[8] = ""; DWORD r = 0; CHECK(ReadFile(h, b, sizeof b, &r, NULL) && r == 5 && !memcmp(b, "vroot", 5)); }
+              if (i == 1) { WCHAR fp[MAX_PATH]; CHECK(GetFinalPathNameByHandleW(h, fp, MAX_PATH, 0) && !_wcsicmp(fp, L"\\\\?\\C:\\windows")); }
+              CloseHandle(h);
+          }
+      }
+      /* the same below a directory handle, and FILE_OPEN_BY_FILE_ID (OpenFileById) is refused as unsupported */
+      HANDLE d = CreateFileA("C:\\windows", FILE_LIST_DIRECTORY, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+      CHECK(d != INVALID_HANDLE_VALUE);
+      if (ntcf && d != INVALID_HANDLE_VALUE) {
+          WCHAR nm[] = L"\\system32"; UNICODE_STRING us; us.Buffer = nm; us.Length = (USHORT)(wcslen(nm) * 2); us.MaximumLength = us.Length + 2;
+          OBJECT_ATTRIBUTES oa; InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE, d, NULL);
+          IO_STATUS_BLOCK io; HANDLE h = NULL;
+          NTSTATUS st = ntcf(&h, FILE_LIST_DIRECTORY | SYNCHRONIZE, &oa, &io, NULL, 0, 7, FILE_OPEN, FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+          CHECK(st == (NTSTATUS)0xC0000033);
+          if (!st && h) CloseHandle(h);
+          CloseHandle(d);
+      }
+      if (ntcf && v != INVALID_HANDLE_VALUE) {
+          LONGLONG id = 5; UNICODE_STRING us; us.Buffer = (WCHAR *)&id; us.Length = 8; us.MaximumLength = 8;
+          OBJECT_ATTRIBUTES oa; InitializeObjectAttributes(&oa, &us, 0, v, NULL);
+          IO_STATUS_BLOCK io; HANDLE h = NULL;
+          NTSTATUS st = ntcf(&h, GENERIC_READ | SYNCHRONIZE, &oa, &io, NULL, 0, 7, FILE_OPEN, 0x2000 /* FILE_OPEN_BY_FILE_ID */ | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+          CHECK(st == (NTSTATUS)0xC00000BB /* STATUS_NOT_SUPPORTED */);
+          if (!st && h) CloseHandle(h);
+      }
+      DeleteFileA("C:\\vroot177.txt");
+      if (v != INVALID_HANDLE_VALUE) CloseHandle(v); }
     /* \\?\Volume{G} without the trailing backslash is the volume device, as \\.\C: (FindFirstVolume, cut the backslash,
      * open, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: the standard enumeration; bug, review 136 X4: the open failed) */
     {
@@ -897,7 +949,10 @@ static void disk(void)
           UNICODE_STRING us; WCHAR nm[] = L"windows"; us.Buffer = nm; us.Length = (USHORT)(wcslen(nm) * 2); us.MaximumLength = us.Length + 2;
           OBJECT_ATTRIBUTES oa; InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE, g, NULL);
           IO_STATUS_BLOCK io; HANDLE r = NULL;
-          CHECK(ntcf && ntcf(&r, SYNCHRONIZE | FILE_READ_ATTRIBUTES, &oa, &io, NULL, 0, 3, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_DIRECTORY_FILE, NULL, 0) != 0);
+          /* a volume handle as RootDirectory names the volume's root (as on Windows), never a host path */
+          WCHAR fp[MAX_PATH];
+          CHECK(ntcf && !ntcf(&r, SYNCHRONIZE | FILE_READ_ATTRIBUTES, &oa, &io, NULL, 0, 3, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_DIRECTORY_FILE, NULL, 0));
+          CHECK(r && GetFinalPathNameByHandleW(r, fp, MAX_PATH, 0) && !_wcsicmp(fp, L"\\\\?\\C:\\windows"));
           if (r) CloseHandle(r); }
         HANDLE sl = CreateFileA("//./C:", FILE_WRITE_ATTRIBUTES, 3, NULL, OPEN_EXISTING, 0, NULL);
         CHECK(sl != INVALID_HANDLE_VALUE && GetFileType(sl) == FILE_TYPE_DISK);
