@@ -397,6 +397,11 @@ int main(int argc, char **argv)
             }
             i++;
         }
+        else if (!strcmp(argv[i], "comm")) {   /* the process's name (its original thread's), as ps shows it */
+            DWORD len; char *c = slurp("Z:\\proc\\self\\comm", &len);
+            if (c && len && c[len - 1] == '\n') c[len - 1] = 0;
+            printf("COMM %s\n", c ? c : "(unreadable)");
+        }
         else if (!strcmp(argv[i], "cmdline")) {   /* the process's own view of how it was started; the rest are its arguments */
             char m[MAX_PATH] = "", self[512] = "";
             CHECK(GetModuleFileNameA(NULL, m, sizeof m) > 0);

@@ -111,7 +111,11 @@ code 208). A game it starts gets `EAC_LAUNCHERDIR` and, as under Proton (`ntdll/
 pid to `/tmp/eac_wine_pid_<Linux pid, %X>` (4 bytes) and removes the file at exit; with `TITANIA_EAC` on only. The
 path is fixed (`TMPDIR` does not apply): launcher and game must see the same `/tmp`, so a sandbox that gives each
 process a private `/tmp` breaks the handshake. A game that crashes or is killed leaves its record behind, as under
-Proton; the next process with that pid replaces it.
+Proton; the next process with that pid replaces it. Such a game is also named after its program once its image is
+mapped (`prctl(PR_SET_NAME, "game.exe")` on the process's original thread, before any of its code runs), as Wine names
+every process: a 32-bit bootstrapper (BattleBit Remastered's) traces that thread and sets the anti-cheat up in the game
+at that call (traced under Proton 11); without it, it killed the game after a second ("Unexpected error. (#1)"). Every
+other process keeps the runtime's name.
 `NtQueryInformationProcess` (`ProcessImageFileName`, `ProcessBasicInformation`) describes the process the handle
 names.
 
@@ -200,7 +204,7 @@ Verified live: Unturned (Windows depot, no BattlEye) gets past `SteamAPI_Init` t
 - **Playing online with it is at your own risk.** A kick or an account sanction is the game
   operator's decision; Titania cannot appeal it. Do not test with an account you care about.
 - With `TITANIA_EAC` on (the default), and for EOS Easy Anti-Cheat's processes only, Titania presents itself the way Proton's Wine
-  does where EAC looks (maintainer decision 35): ntdll resolves `wine_get_version` ("10.0 (Titania)"), the
+  does where EAC looks (maintainer decision 35): ntdll resolves `wine_get_version` ("10.0 (Titania)"), a game it starts is named after its program, the
   bootstrapper runs as `wine64-preloader` (32-bit: `wine-preloader`), and the runtime accepts Wine's preloader command line (above). It
   does not patch, hook or work around any anti-cheat code or check. If a check fails, that title is unsupported.
 - The runtimes are Valve's and change with Steam updates; expect breakage.

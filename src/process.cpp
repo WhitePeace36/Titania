@@ -1050,6 +1050,7 @@ static void *win_main_thread(void *p)
         extern DWORD tt_exe_load_status;
         tt_log("failed to load %s\n", exe_path);
         exit_status = (int)tt_exe_load_status;
+        { extern void tt_anticheat_image_ready(bool mapped); tt_anticheat_image_ready(false); }
         return NULL;
     }
     if (tt_list_imports) { fflush(stdout); _exit(0); }   /* nothing from the PE side has run */
@@ -1062,6 +1063,7 @@ static void *win_main_thread(void *p)
     }
     { extern void tt_proclist_register(void); tt_proclist_register(); }
     { extern void tt_anticheat_process_start(void); tt_anticheat_process_start(); }   /* EOS Easy Anti-Cheat's pid record, after the process list entry it leads to (anticheat.cpp) */
+    { extern void tt_anticheat_image_ready(bool mapped); tt_anticheat_image_ready(true); }   /* and the process's name: the original thread gives it (anticheat.cpp) */
     { extern void tt_steam_bridge_setup(const char *unix_exe); tt_steam_bridge_setup(exe_path); }   /* src/steam.cpp: before any DllMain or entry point */
     /* CREATE_SUSPENDED: nothing of the program runs before ResumeThread (no DllMain, no TLS callback), as on Windows,
      * where the image is mapped and the thread waits at RtlUserThreadStart with the entry point in rcx (eax) and the
@@ -1500,6 +1502,7 @@ int main(int argc, char **argv)
     pthread_attr_t a; pthread_attr_init(&a);
     pthread_attr_setstacksize(&a, 16u << 20);
     pthread_t th;
+    { extern void tt_anticheat_name_prepare(void); tt_anticheat_name_prepare(); }   /* before the main thread reads it */
     pthread_create(&th, &a, win_main_thread_early, NULL);
     pid_t early;
     while (!(early = __atomic_load_n(&main_early_tid, __ATOMIC_ACQUIRE))) tt_futex_wait((uint32_t *)&main_early_tid, 0, NULL);
@@ -1538,6 +1541,7 @@ int main(int argc, char **argv)
     { extern void tt_syscall_init(const char *exe); tt_syscall_init(exe_path); }   /* after KUSER_SHARED_DATA, before the first Windows thread */
     __atomic_store_n(&main_go, 1, __ATOMIC_RELEASE);
     tt_futex_wake(&main_go, 1);
+    { extern void tt_anticheat_name_process(const char *exe); tt_anticheat_name_process(exe_path); }   /* EOS Easy Anti-Cheat's game (anticheat.cpp) */
     pthread_join(th, NULL);
     return exit_status;
 }

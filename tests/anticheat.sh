@@ -314,6 +314,20 @@ out=$(run "$EMPTY" TITANIA_EAC=0 EAC_LAUNCHERDIR=/nowhere -- anticheat.exe eacpi
 ck "EOS game: no pid record with TITANIA_EAC=0" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
 out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 -- anticheat.exe eacpid 0)
 ck "no pid record for a program the bootstrapper did not start" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+# 13b. ... and its original thread names the process after the program once the image is mapped, as Wine's main thread
+#     does (prctl PR_SET_NAME): a 32-bit bootstrapper's module traces that thread and waits for the call (bug: never
+#     made, the module killed the game after a second, "Unexpected error. (#1)"); only for such a game
+out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere -- anticheat.exe comm | tr -d '\r')
+ck "EOS game: the process is named after its program" 'printf "%s" "$out" | grep -q "^COMM anticheat.exe$" && printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+out=$(run "$EMPTY" EAC_LAUNCHERDIR=/nowhere -- anticheat.exe comm | tr -d '\r')
+ck "EOS game, no variable set: named after its program" 'printf "%s" "$out" | grep -q "^COMM anticheat.exe$"'
+out=$(run "$EMPTY" TITANIA_EAC=0 EAC_LAUNCHERDIR=/nowhere -- anticheat.exe comm | tr -d '\r')
+ck "EOS game with TITANIA_EAC=0: the runtime's name" 'printf "%s" "$out" | grep -q "^COMM titania$"'
+out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 -- anticheat.exe comm | tr -d '\r')
+ck "a program the bootstrapper did not start keeps the runtime's name" 'printf "%s" "$out" | grep -q "^COMM titania$"'
+LC_ALL=C sed 's/KERNEL32\.dll/NOSUCH32.dll/g' "$B/tests/anticheat.exe" >"$T/noload.exe"   # an import that is nowhere
+out=$(cd "$B/tests" && timeout 30 env HOME="$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere "$R" "$T/noload.exe" comm 2>"$T/err"; echo "rc=$?")
+ck "EOS game whose image does not load: it ends (STATUS_DLL_NOT_FOUND), nothing waits for the name" 'printf "%s" "$out" | grep -q "^rc=53$"'
 # 13c. A game the EOS bootstrapper starts must get through its start quickly: the bootstrapper's module gives up after
 #     about a second, and every system call of the thread it traces stops twice. A scan of the builtin tables (each lookup of a name a
 #     DLL's own table lacks, at the start already) asked whether GameInput's redistributable was installed, a walk of

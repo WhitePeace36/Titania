@@ -46,6 +46,7 @@
 #include "titania.h"
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <errno.h>
@@ -426,6 +427,43 @@ void tt_anticheat_process_exit(void)
     if (!eac_pid_file[0]) return;
     unlink(eac_pid_file);
     eac_pid_file[0] = 0;
+}
+
+/* The process's name
+ * Wine names its process after the program once the image is mapped: prctl(PR_SET_NAME, "game.exe") on the main
+ * thread (ntdll/unix/loader.c set_process_name), so ps shows "game.exe". A 32-bit EOS bootstrapper's Linux module waits
+ * for exactly that system call in the game it started and traces (traced under Proton 11 with BattleBit Remastered:
+ * PTRACE_SYSCALL steps, the registers of each call; at PR_SET_NAME it reads /proc/<pid>/maps and sets the anti-cheat up
+ * in the game); it never comes and the module kills the game after a second ("Unexpected error. (#1)", launcher code
+ * 210). It traces the thread it started only, Titania's original thread, while the program's main thread is another
+ * one: so the original thread waits until the image is mapped (its DLLs too; nothing of the program has run) and
+ * names the process, and the main thread goes on after that. Only with the switch on and only in a process the
+ * bootstrapper started (EAC_LAUNCHERDIR set), as the pid record: every other process keeps its name. */
+static uint32_t game_image;   /* 0 not yet, 1 mapped, 2 the load failed */
+static uint32_t game_named;
+static bool eos_on;   /* set once by the original thread before the main thread starts (review 207 L2) */
+static bool eos_game(void) { return eos_on; }
+void tt_anticheat_name_prepare(void) { eos_on = tt_eac_enabled() && getenv("EAC_LAUNCHERDIR"); }
+void tt_anticheat_image_ready(bool mapped)   /* the main thread, the image loaded (or not) */
+{
+    if (!eos_game()) return;
+    __atomic_store_n(&game_image, mapped ? 1u : 2u, __ATOMIC_RELEASE);
+    tt_futex_wake(&game_image, 1);
+    if (!mapped) return;
+    while (!__atomic_load_n(&game_named, __ATOMIC_ACQUIRE)) tt_futex_wait(&game_named, 0, NULL);
+}
+void tt_anticheat_name_process(const char *exe)   /* the original thread, once the main thread runs */
+{
+    if (!eos_game()) return;
+    uint32_t v;
+    while (!(v = __atomic_load_n(&game_image, __ATOMIC_ACQUIRE))) tt_futex_wait(&game_image, 0, NULL);
+    if (v == 1) {
+        const char *name = exe;
+        for (const char *p = exe; *p; p++) if (*p == '/' || *p == '\\') name = p + 1;
+        prctl(PR_SET_NAME, name, 0, 0, 0);   /* the kernel keeps 15 characters, as for Wine */
+    }
+    __atomic_store_n(&game_named, 1u, __ATOMIC_RELEASE);
+    tt_futex_wake(&game_named, 1);
 }
 
 /* ---- system32\belauncher.exe (builtin_programs.cpp): stands in for a game's BattlEye launcher */
