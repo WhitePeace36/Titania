@@ -911,8 +911,14 @@ static void test_smbios(void)
     CHECK(GetSystemFirmwareTable(0x58585858 /* 'XXXX' */, 0, NULL, 0) == 0 && GetLastError() == ERROR_INVALID_FUNCTION);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "topology")) {   /* tests/run_tests.sh: the sysfs detail is read on this call */
+        test_topology();
+        if (fails) { printf("%d failures\n", fails); return 1; }
+        printf("COMPAT TOPOLOGY OK\n");
+        return 0;
+    }
     test_atoms();
     test_ini();
     test_ini_write();

@@ -219,7 +219,8 @@ static WINAPI BOOL tt_GetUserNameW(LPWSTR b, DWORD *n)
 namespace {
 struct topo_cache { int level, type; DWORD size, line, ways; uint64_t mask; };
 struct topo { int n = 0; std::vector<int> ids; std::vector<uint64_t> cores, packages, nodes; std::vector<bool> smt; std::vector<BYTE> eff;
-              std::vector<topo_cache> caches; };   /* ids: Linux CPU of each index; eff: EfficiencyClass per core */
+              std::vector<topo_cache> caches; topo *full = nullptr; };   /* ids: Linux CPU of each index; eff: EfficiencyClass per core;
+                                                                       full: the same CPUs with cores, caches, packages and nodes */
 }
 static int read_int_file(const char *path, int def)
 {
@@ -254,6 +255,7 @@ static cpu_set_t startup_aff;
 static int startup_aff_ok;
 static topo *topo_cur;
 static topo *topo_build(void);
+static topo *topo_detail(const std::vector<int> &ids);
 void tt_affinity_snapshot(void)   /* main(), single-threaded, once the process affinity is final */
 {
     if (sched_getaffinity(0, sizeof startup_aff, &startup_aff) || !CPU_COUNT(&startup_aff)) return;
@@ -269,6 +271,14 @@ static const topo &get_topo(void)
     return *nt;
 }
 static int topo_count(void) { return get_topo().n; }
+static const topo &get_topo_full(void)
+{
+    topo &t = const_cast<topo &>(get_topo());
+    if (topo *f = __atomic_load_n(&t.full, __ATOMIC_ACQUIRE)) return *f;
+    topo *nf = topo_detail(t.ids), *expected = NULL;
+    if (!__atomic_compare_exchange_n(&t.full, &expected, nf, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { delete nf; return *expected; }
+    return *nf;
+}
 static topo *topo_build(void)
 {
     topo *nt = new topo();
@@ -282,6 +292,18 @@ static topo *topo_build(void)
         if (a) { std::vector<int> k; for (int c : ids) if (c < CPU_SETSIZE && CPU_ISSET(c, a)) k.push_back(c); if (!k.empty()) ids.swap(k); }
     }
     if (ids.size() > 8 * sizeof(ULONG_PTR)) ids.resize(8 * sizeof(ULONG_PTR));
+    nt->n = (int)ids.size();
+    nt->ids = ids;
+    return nt;
+}
+/* The cores, caches, packages and NUMA nodes of a topology's CPUs, from sysfs (some 1000 files on a 16-thread CPU): built
+ * on the first call that reports them (GetLogicalProcessorInformation(Ex)), not at process start. Bug: every process
+ * read them twice in main(), about 3000 system calls on its original thread before the program ran (each one a stop
+ * when that thread is traced, as the 32-bit EOS Easy Anti-Cheat bootstrapper traces BattleBit Remastered's game) */
+static topo *topo_detail(const std::vector<int> &ids)
+{
+    topo *nt = new topo();
+    char buf[1024];
     nt->n = (int)ids.size();
     nt->ids = ids;
     std::vector<long> cap;   /* cpu_capacity (hybrid CPUs: bigger is faster), -1 if unknown */
@@ -345,7 +367,7 @@ static topo *topo_build(void)
 static WINAPI BOOL tt_GetLogicalProcessorInformation(void *buf, DWORD *len)
 {
     if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    const topo &t = get_topo();
+    const topo &t = get_topo_full();
     const DWORD esz = TT_64 ? 32 : 24, uoff = 8 + (TT_64 ? 8 : 0);
     size_t count = t.cores.size() + t.packages.size() + t.nodes.size() + t.caches.size();
     DWORD need = (DWORD)(count * esz);
@@ -367,7 +389,7 @@ static WINAPI BOOL tt_GetLogicalProcessorInformation(void *buf, DWORD *len)
 static WINAPI BOOL tt_GetLogicalProcessorInformationEx(int rel, void *buf, DWORD *len)
 {
     if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    const topo &t = get_topo();
+    const topo &t = get_topo_full();
     const DWORD ga = TT_64 ? 16 : 12;                          /* sizeof(GROUP_AFFINITY) */
     const DWORD proc_sz = 32 + ga, cache_sz = 40 + ga, group_sz = 32 + (TT_64 ? 48 : 44);
     bool all = rel == 0xFFFF;
