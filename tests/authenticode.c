@@ -1,6 +1,8 @@
 /* Authenticode: WinVerifyTrust, CryptQueryObject, CryptMsgGetParam and the publisher lookup programs
  * do. usage: authenticode.exe SIGNED.exe TAMPERED.exe UNSIGNED.exe [EXPECTED-SIGNER] */
+#define COBJMACROS
 #include <windows.h>
+#include <objbase.h>
 #include <wincrypt.h>
 #include <wintrust.h>
 #include <softpub.h>
@@ -257,6 +259,23 @@ static int packages(void)
         CHECK(r == cases[i].want, "%ls: %#lx, expected %#lx", cases[i].file, r, cases[i].want);
     }
     chain_of(L"pkg_signed.msi");
+    /* review 154: opening a signed package for writing and committing nothing keeps its digest (no header
+     * rewrite, no truncation, no metadata change), direct and transacted */
+    {
+        WCHAR tmp[MAX_PATH], copy[MAX_PATH];
+        GetTempPathW(MAX_PATH, tmp);
+        swprintf(copy, MAX_PATH, L"%lspkg_noop.msi", tmp);
+        CHECK(CopyFileW(L"pkg_signed.msi", copy, FALSE), "copy");
+        for (int t = 0; t < 2; t++) {
+            IStorage *stg = NULL;
+            HRESULT hr = StgOpenStorage(copy, NULL, STGM_READWRITE | STGM_SHARE_EXCLUSIVE | (t ? STGM_TRANSACTED : 0), NULL, 0, &stg);
+            CHECK(hr == S_OK, "open for writing: %#lx", hr);
+            if (stg) { IStorage_Commit(stg, STGC_DEFAULT); IStorage_Release(stg); }
+            LONG r = verify(copy);
+            CHECK(r == 0, "after a no-op commit (%s): %#lx", t ? "transacted" : "direct", r);
+        }
+        DeleteFileW(copy);
+    }
     chain_of(L"pkg_signed.cab");
     /* by handle, and through CryptQueryObject as an embedded signature */
     WINTRUST_FILE_INFO fi = { sizeof fi };
@@ -310,10 +329,11 @@ static int packages(void)
         r = verify(cfbs[i].name);
         CHECK(r == TRUST_E_NOSIGNATURE, "%ls: %#lx", cfbs[i].name, r);
     }
-    /* review 73a F11: storages that share children were hashed once per path (2^40) */
+    /* review 73a F11: storages that share children were hashed once per path (2^40). Since the compound file
+     * engine (topic 154) such a file is damaged at open, as Windows' StgOpenStorage has it: no signature to check */
     DWORD t0 = GetTickCount();
     r = verify(L"pkg_dag.msi");
-    CHECK(r == TRUST_E_BAD_DIGEST && GetTickCount() - t0 < 5000, "shared storages: %#lx in %lu ms", r, GetTickCount() - t0);
+    CHECK(r == TRUST_E_NOSIGNATURE && GetTickCount() - t0 < 5000, "shared storages: %#lx in %lu ms", r, GetTickCount() - t0);
     /* DECISION 18 bug: a signature whose leaf's issuer is neither in it nor in the stores (a partial chain) was
      * ERROR_SUCCESS; Windows' Authenticode policy says CERT_E_CHAINING (Wine's wintrust tests: test_wintrust_digest).
      * With the issuer in the Root store it verifies; removed again, it fails again. */

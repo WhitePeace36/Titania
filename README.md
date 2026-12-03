@@ -43,6 +43,7 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | Audio: MMDevAPI/WASAPI (`IAudioClient3`, event/timer driven, clock, volume, capture, loopback, endpoint volume, sessions, hotplug) on PipeWire; waveOut/waveIn, PlaySound; builtin XAudio2 2.8/2.9 (with xWMA) and X3DAudio; DirectSound | ✅ |
 | Gamepads: XInput on evdev, hotplug, rumble, Xbox and PlayStation/Nintendo layouts, `XInputGetStateEx`; Windows.Gaming.Input, DirectInput | ✅ |
 | COM: `CoCreateInstance`/`CoGetClassObject` for builtin classes; OLE Automation (BSTR, VARIANT, SAFEARRAY) | ✅ |
+| Structured storage: compound files v3/v4 (`StgCreateDocfile`, `StgOpenStorage(Ex)`, transacted mode, share modes, ILockBytes), property sets (summary information), `OleCreate`/`OleLoad`/`OleSave`, file/item/composite monikers; one compound-file engine shared with MSI | ✅ |
 | MSXML 3/6 (`IXMLDOMDocument3`, XPath `selectNodes`) on libxml2 | ✅ |
 | Processes: `CreateProcess` (exact command line, environment block, std handles, `CREATE_SUSPENDED`, 32-bit exit codes), job objects | ✅ |
 | Cross-process kernel objects: handle inheritance, named events/mutexes/sections, `DuplicateHandle` between processes (handle broker), access rights on sections and files | ✅ |

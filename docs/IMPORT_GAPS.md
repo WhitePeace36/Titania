@@ -18,7 +18,7 @@ on 12-01).
 | user32 | 6 | 25 | 10 (GetKeyboardLayout, MessageBeep, AllowSetForegroundWindow, NotifyWinEvent) |
 | kernel32 | 8 | 13 | 6 (DeleteProcThreadAttributeList, HeapSetInformation, FlushInstructionCache; debug API missing) |
 | advapi32 | 3 | 13 | 7 (event log Register/DeregisterEventSource, ETW EventWrite/EventUnregister) |
-| ole32 | 16 | 4 | 3 (structured storage, monikers) |
+| ole32 | 16 | 4 | 3 (structured storage and monikers done) |
 | uxtheme | 2 | 10 | 5 |
 | shell32 | 4 | 5 | 8 (Shell_NotifyIconW, SHChangeNotify, SHAppBarMessage) |
 | gdi32 | 0 | 8 | 6 (printing: StartPage/EndPage/EndDoc/SetAbortProc; SetDeviceGammaRamp) |
@@ -70,7 +70,7 @@ VKD3D-Proton) not counted below).
 | 4 | advapi32 ETW EventWrite/EventSetInformation/TraceEvent... (6) (classic event log: done, $PREFIX/eventlog/<log>.evt in Windows' .evt layout, src/eventlog.cpp, topic 148) | 6 | ETW consumer API: separate topic |
 | 5 | gdi32 printing: StartPage/EndPage/EndDoc/AbortDoc/SetAbortProc (7), winspool EnumPrintersW/GetPrinterW/DeviceCapabilitiesW (6), comdlg32 PrintDlgExW (5) | 7 | printing subsystem (CUPS or print-to-PDF): separate topic |
 | 6 | kernel32 debug API: DebugActiveProcess(Stop), WaitForDebugEvent, ContinueDebugEvent; ntdll NtGetNextThread | 3 | needs a debug-event channel between processes: separate topic (ntdll/kernel32 owner) |
-| 7 | ole32 structured storage: StgCreateDocfile(OnILockBytes), StgOpenStorage(OnILockBytes), StgIsStorageFile, monikers, OleCreate*/OleLoad/OleSave (ILockBytes on HGLOBAL now exists) | 4 | compound-file implementation: separate topic |
+| 7 | ole32 structured storage, monikers, OleCreate*/OleLoad/OleSave | 4 | done (src/cfb.cpp, ole32_storage/propset/moniker/oleobj.cpp) |
 | 8 | setupapi driver installation (SetupDiBuildDriverInfoList, SetupDiCallClassInstaller, ...) | 2 | no drivers to install; honest errors would do |
 | 9 | iphlpapi GetIpNetEntry2/ResolveIpNetEntry2 (neighbour table), IpReleaseAddress/IpRenewAddress | 3 | netlink; Winsock/network owner |
 | 10 | kernel32 PssCaptureSnapshot family (Python), thread-pool I/O (Create/Start/Cancel/CloseThreadpoolIo: Unity Hub), DeleteVolumeMountPointW, SetSystemPowerState | 1-2 | thread-pool I/O sits on the completion ports |
@@ -160,7 +160,7 @@ flag) uploads frames from the streaming thread unsynchronised with the game's re
 | 12 | gdi32 metafiles | CreateMetaFileA/W, CloseMetaFile, PlayMetaFile(Record), EnumMetaFile, CopyMetaFileA, DeleteMetaFile, Get/SetMetaFileBits(Ex), GetWinMetaFileBits, SetWinMetaFileBits, CopyEnhMetaFileW, GetEnhMetaFileDescriptionW, GetEnhMetaFilePaletteEntries, GetEnhMetaFileW, GetMetaFileW | 3 (+ gdiplus) | 4Classic, GIMP, VLC, Wine gdiplus | done (text recording: owner 31) |
 | 13 | ole32 OLE in-place / registry | OleCreateMenuDescriptor, OleDestroyMenuDescriptor, OleSetMenuDescriptor, IsAccelerator, OleTranslateAccelerator, OleRegGetUserType, OleRegEnumVerbs, OleRegGetMiscStatus, CreateDataAdviseHolder, CreateOleAdviseHolder, OleRun, OleIsRunning, OleSetContainedObject, CoTreatAsClass, IsEqualGUID, StringFromIID | 3 | 4Classic (MFC), VLC, Notepad++ | done |
 | 14 | oleaut32 ordinals | #94 #104 #113 #114 #197 #228 #232, #420 OleCreateFontIndirect, #323 GetRecordInfoFromTypeInfo, OleTranslateColor, OleCreatePictureIndirect | 3 | 4Classic, .NET, VLC | done except #323, #420 OleCreateFontIndirect, OleCreatePictureIndirect |
-| 15 | ole32 structured storage + monikers | StgCreateDocfile, StgOpenStorage(OnILockBytes), StgIsStorageFile, ReadClassStg/WriteClassStg, Read/WriteFmtUserTypeStg, SetConvertStg, CreateILockBytesOnHGlobal (E_NOTIMPL today), CreateItemMoniker, CreateFileMoniker, CreateGenericComposite, OleCreate*, OleLoad, OleSave | 3 | 4Classic (MFC COleDocument) | open: needs a compound-file implementation |
+| 15 | ole32 structured storage + monikers | StgCreateDocfile, StgOpenStorage(OnILockBytes), StgIsStorageFile, ReadClassStg/WriteClassStg, Read/WriteFmtUserTypeStg, SetConvertStg, CreateILockBytesOnHGlobal (E_NOTIMPL today), CreateItemMoniker, CreateFileMoniker, CreateGenericComposite, OleCreate*, OleLoad, OleSave | 3 | 4Classic (MFC COleDocument) | done (OleCreateLink* open) |
 | 16 | setupapi drivers | SetupDiBuildDriverInfoList, SetupDiCallClassInstaller, SetupDiCreateDeviceInfoW, ... | 3 | CEF, Steam | open |
 | 17 | user32 touch/gestures | GetGestureInfo, CloseGestureInfoHandle, SetGestureConfig, GetTouchInputInfo, IsTouchWindow, UnregisterTouchWindow, PhysicalToLogicalPoint(ForPerMonitorDPI) | 3 | 4Classic, Battle.net, GIMP, Godot | open |
 | 18 | shell32 notify icon | Shell_NotifyIconGetRect, Shell_NotifyIconA | 3 | Battle.net, Godot, Unity Hub, Steam | Shell_NotifyIconW/A done (StatusNotifierItem); GetRect open |
@@ -185,7 +185,7 @@ unwrapped; .NET does not use them.
 
 1. crypt32 chains/CRLs/private keys + advapi32 CryptSetProvParam/CryptSignHashA (rows 2, 5)
 2. kernel32 serial ports (row 6): termios on COM devices
-3. ole32 structured storage (compound files) + monikers + OleCreate*/OleLoad/OleSave (row 15): MFC containers
+3. ~~ole32 structured storage + monikers + OleCreate*/OleLoad/OleSave (row 15)~~ done
 4. advapi32 ETW consumers (row 10), kernel32 debug API (row 7), console bits (row 8)
 5. user32 touch/gestures (row 17), shell32 notify icon (row 18, StatusNotifierItem), SHGetImageList (IImageList)
 6. oleaut32 OleCreateFontIndirect (IFont/IFontDisp), OleCreatePictureIndirect, GetRecordInfoFromTypeInfo; oledlg OleUIBusyA (#8)
@@ -213,7 +213,7 @@ the way 4Classic's CryptDeriveKey did (claim success, do nothing):
 | src/user32.cpp, user32_ext.cpp | BringWindowToTop, WaitForInputIdle, Dde* client (DdeConnect fails), GetGuiResources |
 | src/misc.cpp | DwmSetWindowAttribute/DwmExtendFrameIntoClientArea (S_OK) |
 | src/oleaut32.cpp | LoadTypeLib (always TYPE_E_CANTLOADLIBRARY), RegisterTypeLib (S_OK, nothing stored), CreateStdDispatch (E_NOTIMPL) |
-| src/hresult_stubs.cpp | StgCreateDocfileOnILockBytes, SHGetPropertyStoreForWindow |
+| src/hresult_stubs.cpp | SHGetPropertyStoreForWindow |
 | src/msvcrt_mbcs.cpp | `isleadbyte` (0 for every code page) |
 | src/optional_dlls.cpp | esent Jet* (JET_errFeatureNotAvailable), DXVA2CreateVideoService |
 

@@ -13,7 +13,9 @@
  *                              the other architecture's run in a custom action server */
 #define _WIN32_WINNT 0x0A00
 #define _WIN32_MSI 500
+#define COBJMACROS
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 #include <windows.h>
@@ -434,6 +436,209 @@ static void test_database(void)
 }
 
 /* ------------------------------------------------------------------ packages */
+
+/* ------------------------------------------------------------------ the compound file under the database (review 154) */
+
+static UINT stream_from_bytes(MSIHANDLE db, const char *name, const void *d, DWORD n)
+{
+    char f[MAX_PATH];
+    path(f, "stream.tmp");
+    FILE *fp = fopen(f, "wb");
+    if (!fp) return ERROR_OPEN_FAILED;
+    fwrite(d, 1, n, fp);
+    fclose(fp);
+    return stream_insert(db, name, f);
+}
+static int stream_equals(MSIHANDLE db, const char *name, const BYTE *d, DWORD n)
+{
+    MSIHANDLE v, r;
+    char q[256];
+    int ok = 0;
+    snprintf(q, sizeof q, "SELECT `Data` FROM `_Streams` WHERE `Name` = '%s'", name);
+    if (MsiDatabaseOpenViewA(db, q, &v)) return 0;
+    if (!MsiViewExecute(v, 0) && !MsiViewFetch(v, &r)) {
+        BYTE *b = malloc(n + 16);
+        DWORD got = n + 16;
+        ok = !MsiRecordReadStream(r, 1, (char *)b, &got) && got == n && !memcmp(b, d, n);
+        free(b);
+        MsiCloseHandle(r);
+    }
+    MsiViewClose(v); MsiCloseHandle(v);
+    return ok;
+}
+static void fill_bytes(BYTE *b, DWORD n, unsigned seed) { for (DWORD i = 0; i < n; i++) b[i] = (BYTE)(seed * 131 + i * 7 + (i >> 12)); }
+static BYTE *load(const char *p, DWORD *n)
+{
+    FILE *f = fopen(p, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END); *n = (DWORD)ftell(f); fseek(f, 0, SEEK_SET);
+    BYTE *b = malloc(*n);
+    if (fread(b, 1, *n, f) != *n) { free(b); b = NULL; }
+    fclose(f);
+    return b;
+}
+static void save(const char *p, const BYTE *b, DWORD n) { FILE *f = fopen(p, "wb"); if (f) { fwrite(b, 1, n, f); fclose(f); } }
+static DWORD rd32le(const BYTE *p) { return p[0] | p[1] << 8 | p[2] << 16 | (DWORD)p[3] << 24; }
+/* the byte offsets of the directory entries (small files: the header's FAT sectors) */
+static int dir_entries(const BYTE *b, DWORD n, DWORD *offs, int cap)
+{
+    DWORD shift = b[0x1E] | b[0x1F] << 8, ss = 1u << shift, per = ss / 4, nfat = rd32le(b + 0x2C), s = rd32le(b + 0x30);
+    int k = 0;
+    for (int guard = 0; s < 0xFFFFFFFA && guard < 10000; guard++) {
+        for (DWORD e = 0; e < ss / 128 && k < cap; e++) offs[k++] = ((s + 1) << shift) + e * 128;
+        DWORD fi = s / per;
+        if (fi >= nfat || fi >= 109) break;
+        DWORD fs = rd32le(b + 0x4C + fi * 4);
+        if (((fs + 1) << shift) + ss > n) break;
+        s = rd32le(b + ((fs + 1) << shift) + (s % per) * 4);
+    }
+    return k;
+}
+
+static void test_compound_file(void)
+{
+    char p[MAX_PATH], p4[MAX_PATH], q[MAX_PATH], out[1024], want[1024];
+    MSIHANDLE db;
+    static BYTE big[8u << 20], grow[6000];
+    /* an MSI over 7 MB: more than the header's 109 FAT sectors (DIFAT), written and read back */
+    path(p, "big.msi");
+    DeleteFileA(p);
+    fill_bytes(big, sizeof big, 1);
+    CHECKR(MsiOpenDatabaseA(p, MSIDBOPEN_CREATE, &db), 0);
+    CHECKR(sql(db, "CREATE TABLE `T` (`K` CHAR(16) NOT NULL PRIMARY KEY `K`)"), 0);
+    CHECKR(stream_from_bytes(db, "big", big, sizeof big), 0);
+    CHECKR(MsiDatabaseCommit(db), 0);
+    MsiCloseHandle(db);
+    CHECK(file_size(p) > (long)sizeof big);
+    CHECKR(MsiOpenDatabaseA(p, MSIDBOPEN_TRANSACT, &db), 0);
+    CHECK(stream_equals(db, "big", big, sizeof big));
+    CHECKR(sql(db, "INSERT INTO `T` (`K`) VALUES ('one')"), 0);
+    CHECKR(MsiDatabaseCommit(db), 0);
+    MsiCloseHandle(db);
+    CHECKR(MsiOpenDatabaseA(p, MSIDBOPEN_READONLY, &db), 0);
+    CHECK(stream_equals(db, "big", big, sizeof big));
+    CHECKR(fetch_all(db, "SELECT `K` FROM `T`", out, sizeof out), 1);
+    MsiCloseHandle(db);
+
+    /* a stream and _StringData growing across the 4096-byte cutoff between commits (mini stream to FAT) */
+    path(p, "grow.msi");
+    DeleteFileA(p);
+    fill_bytes(grow, sizeof grow, 2);
+    CHECKR(MsiOpenDatabaseA(p, MSIDBOPEN_CREATE, &db), 0);
+    CHECKR(sql(db, "CREATE TABLE `S` (`K` CHAR(64) NOT NULL PRIMARY KEY `K`)"), 0);
+    CHECKR(stream_from_bytes(db, "grow", grow, 3000), 0);
+    CHECKR(MsiDatabaseCommit(db), 0);
+    CHECK(stream_equals(db, "grow", grow, 3000));
+    { char o2[256]; CHECKR(fetch_all(db, "SELECT `Name` FROM `_Streams` WHERE `Name` = 'grow'", o2, sizeof o2), 1); }
+    CHECKR(sql(db, "DELETE FROM `_Streams` WHERE `Name` = 'grow'"), 0);
+    /* DELETE on the virtual _Streams table (it was used after the query rebuilt it: nothing deleted on i386) */
+    { char o2[256]; CHECKR(fetch_all(db, "SELECT `Name` FROM `_Streams` WHERE `Name` = 'grow'", o2, sizeof o2), 0); }
+    CHECKR(stream_from_bytes(db, "grow", grow, sizeof grow), 0);
+    for (int i = 0; i < 300; i++) CHECKR(sqlf(db, "INSERT INTO `S` (`K`) VALUES ('a string number %04d, unique')", i), 0);
+    /* review 154 L3: an encoded stream name of 31 characters fits, one of 32 does not (no truncated name) */
+    char n62[64], n63[64];
+    memset(n62, 'n', 62); n62[62] = 0;
+    memset(n63, 'm', 63); n63[63] = 0;
+    CHECKR(stream_from_bytes(db, n62, grow, 10), 0);
+    CHECKR(MsiDatabaseCommit(db), 0);
+    UINT r63 = stream_from_bytes(db, n63, grow, 10);
+    UINT c63 = r63 ? 0 : MsiDatabaseCommit(db);
+    CHECK(r63 || c63);
+    MsiCloseHandle(db);
+    CHECKR(MsiOpenDatabaseA(p, MSIDBOPEN_READONLY, &db), 0);
+    CHECK(stream_equals(db, "grow", grow, sizeof grow));
+    CHECK(stream_equals(db, n62, grow, 10));
+    CHECKR(fetch_all(db, "SELECT `K` FROM `S` WHERE `K` = 'a string number 0299, unique'", out, sizeof out), 1);
+    MsiCloseHandle(db);
+
+    /* a version 4 (4096-byte sector) database: read, changed, committed, read again */
+    path(q, "query.msi");
+    path(p4, "query4.msi");
+    IStorage *src = NULL, *dst = NULL;
+    WCHAR wq[MAX_PATH], w4[MAX_PATH];
+    MultiByteToWideChar(CP_ACP, 0, q, -1, wq, MAX_PATH);
+    MultiByteToWideChar(CP_ACP, 0, p4, -1, w4, MAX_PATH);
+    STGOPTIONS o = { 1, 0, 4096 };
+    CHECK(StgOpenStorage(wq, NULL, STGM_READ | STGM_SHARE_DENY_WRITE, NULL, 0, &src) == S_OK);
+    CHECK(StgCreateStorageEx(w4, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, STGFMT_DOCFILE, 0, &o, NULL, &IID_IStorage, (void **)&dst) == S_OK);
+    if (src && dst) CHECK(IStorage_CopyTo(src, 0, NULL, NULL, dst) == S_OK);
+    if (dst) IStorage_Release(dst);
+    if (src) IStorage_Release(src);
+    DWORD n = 0;
+    BYTE *b = load(p4, &n);
+    CHECK(b && n > 4096 && b[0x1A] == 4 && b[0x1E] == 12);
+    CHECKR(MsiOpenDatabaseA(q, MSIDBOPEN_READONLY, &db), 0);
+    int nrows = fetch_all(db, "SELECT `Name`, `Color`, `Count`, `Weight` FROM `Fruit`", want, sizeof want);
+    CHECK(nrows >= 3);   /* (test_database changed it) */
+    MsiCloseHandle(db);
+    CHECKR(MsiOpenDatabaseA(p4, MSIDBOPEN_TRANSACT, &db), 0);
+    CHECKR(fetch_all(db, "SELECT `Name`, `Color`, `Count`, `Weight` FROM `Fruit`", out, sizeof out), nrows);
+    CHECK(!strcmp(out, want));
+    CHECKR(sql(db, "INSERT INTO `Fruit` (`Name`, `Count`) VALUES ('elderberry', 9)"), 0);
+    CHECKR(MsiDatabaseCommit(db), 0);
+    MsiCloseHandle(db);
+    CHECKR(MsiOpenDatabaseA(p4, MSIDBOPEN_READONLY, &db), 0);
+    CHECKR(fetch_all(db, "SELECT `Name` FROM `Fruit` WHERE `Name` = 'elderberry'", out, sizeof out), 1);
+    MsiCloseHandle(db);
+
+    /* review 154 H1: hostile version 4 stream sizes near 2^64 (the sector count wrapped: an abort) */
+    if (b) {
+        DWORD offs[4096];
+        int ne = dir_entries(b, n, offs, 4096), patched = 0;
+        char bad[MAX_PATH];
+        path(bad, "bad4.msi");
+        for (int i = 1; i < ne && !patched; i++) {
+            BYTE *e = b + offs[i];
+            if (offs[i] + 128 > n || e[66] != 2) continue;
+            static const DWORD hi[] = { 0xFFFFFFFF, 0x80000000, 1 };
+            for (int k = 0; k < 3; k++) {
+                BYTE keep[8];
+                memcpy(keep, e + 120, 8);
+                e[120] = 0xF0; e[121] = e[122] = e[123] = 0xFF;
+                e[124] = (BYTE)hi[k]; e[125] = (BYTE)(hi[k] >> 8); e[126] = (BYTE)(hi[k] >> 16); e[127] = (BYTE)(hi[k] >> 24);
+                save(bad, b, n);
+                UINT r = MsiOpenDatabaseA(bad, MSIDBOPEN_READONLY, &db);
+                if (!r) { fetch_all(db, "SELECT * FROM `Fruit`", out, sizeof out); MsiCloseHandle(db); }
+                CHECK(r != 0);   /* a damaged package */
+                memcpy(e + 120, keep, 8);
+            }
+            patched = 1;
+        }
+        CHECK(patched);
+        free(b);
+    }
+
+    /* review 154 L2: names as other writers store them: an odd length, a length past the terminator */
+    b = load(q, &n);
+    if (b) {
+        DWORD offs[4096];
+        int ne = dir_entries(b, n, offs, 4096), changed = 0;
+        char quirk[MAX_PATH];
+        path(quirk, "quirk.msi");
+        for (int v = 0; v < 2; v++) {
+            BYTE *c = malloc(n);
+            memcpy(c, b, n);
+            for (int i = 1; i < ne; i++) {
+                BYTE *e = c + offs[i];
+                if (offs[i] + 128 > n || (e[66] != 1 && e[66] != 2)) continue;
+                WORD len = e[64] | e[65] << 8;
+                if (len < 4 || len > 62) continue;
+                if (!v) len++;
+                else { for (int j = len; j < 64; j++) e[j] = 'x'; len = 64; }
+                e[64] = (BYTE)len; e[65] = (BYTE)(len >> 8);
+                changed++;
+            }
+            save(quirk, c, n);
+            free(c);
+            CHECKR(MsiOpenDatabaseA(quirk, MSIDBOPEN_READONLY, &db), 0);
+            CHECKR(fetch_all(db, "SELECT `Name`, `Color`, `Count`, `Weight` FROM `Fruit`", out, sizeof out), nrows);
+            CHECK(!strcmp(out, want));
+            MsiCloseHandle(db);
+        }
+        CHECK(changed > 4);
+        free(b);
+    }
+}
 
 static void create_schema(MSIHANDLE db)
 {
@@ -1858,6 +2063,7 @@ int main(int argc, char **argv)
     char pkg[MAX_PATH], pkg2[MAX_PATH];
     test_records();
     test_database();
+    test_compound_file();
     copy_fixture("msi_store.cab");
     path(pkg, "app.msi");
     path(pkg2, "app2.msi");

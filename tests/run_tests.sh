@@ -1299,6 +1299,7 @@ run "setupapi (INF parsing and queries, file queues, INF section installs from f
 run "msi (Windows Installer: database API and SQL, packages, conditions, formatting, install/repair/upgrade/remove, registration queries, msiexec, ShellExecute; cabinet.dll FDI)" "MSI OK" env TITANIA_STRICT=1 ../titania msi.exe
 run "msi patches (transforms: MsiDatabaseApplyTransform, TRANSFORMS; .msp: PATCH=, MsiApplyPatch, MsiApplyMultiplePatches, MsiRemovePatches, patch queries and registration, msiexec /p /update /uninstall)" "MSI PATCH OK" env TITANIA_STRICT=1 ../titania msi_patch.exe
 run "msi: the builtin msiexec runs elevated with TITANIA_UAC=1 (its custom actions)" "MSI MSIEXEC UAC OK" env TITANIA_STRICT=1 TITANIA_UAC=1 ../titania msi.exe msiexecuac
+run "storage (structured storage: compound files v3/v4, IStorage/IStream, transactions, share modes, ILockBytes, damaged files; property sets; OLE persistence; monikers)" "STORAGE OK" env TITANIA_STRICT=1 ../titania storage.exe
 #@ wixl
 if want wixl; then
 if command -v wixl >/dev/null 2>&1; then

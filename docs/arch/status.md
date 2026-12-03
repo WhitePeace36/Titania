@@ -84,6 +84,16 @@ checks on Weston; `make check32` runs the suite as 32-bit programs):
   rules), DLSS's `nvngx` files linked from the driver into `system32` with the NGXCore registry
   path, Reflex through DXVK's/VKD3D-Proton's `VK_NV_low_latency2` path. Tested with stand-ins and
   the real dxvk-nvapi on AMD (hidden; forced: `NvAPI_Initialize` succeeds); unverified on NVIDIA hardware.
+- **Structured storage** (`src/cfb.cpp`: one [MS-CFB] v3/v4 engine for ole32 and MSI): IStorage/
+  IStream over files and ILockBytes, direct and transacted modes (copy-on-write overlay; a root
+  commit is atomic: new sectors, header last; STGC_ONLYIFCURRENT between deny-none writers), STGM
+  share modes across processes, DELETEONRELEASE/CONVERT/SIMPLE, damaged files rejected with
+  STG_E_DOCFILECORRUPT/INVALIDHEADER; property sets ([MS-OLEPS], `src/ole32_propset.cpp`);
+  OleCreate/OleCreateFromFile/OleLoad/OleSave; file, item, anti and composite monikers with ROT and
+  class-object binding (`src/ole32_moniker.cpp`). Not done: STGFMT_FILE/NATIVE (NTFS property
+  sets), LockRegion (returns STG_E_INVALIDFUNCTION as for docfiles), OLE links (OleCreateLink*).
+  Two deny-none writers committing at the same moment are not locked against each other (Windows
+  uses range locks); the header check catches only commits that finished first.
 - **DirectStorage**: Microsoft's own `dstorage.dll`/`dstoragecore.dll` (1.2.3 and 1.4.0, shipped
   beside the game) on Titania's file I/O and VKD3D-Proton, which decompresses GDeflate on the GPU
   (metacommand); the CPU fallback works too. Titania reports Windows 10, so the Windows 11 IoRing
