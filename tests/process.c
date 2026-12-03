@@ -86,11 +86,24 @@ static int child(int argc, wchar_t **argv)
         DWORD ppid = (DWORD)_wtoi(argv[3]);
         BOOL low = argc > 4 && !wcscmp(argv[4], L"low");
         void *want = (void *)0x5c000000;
+        SetLastError(0xdead);
         HANDLE h = OpenProcess(PROCESS_VM_OPERATION | PROCESS_QUERY_INFORMATION, FALSE, ppid);
+        /* a lower integrity level than the target's: mandatory integrity refuses the handle already (Windows); the
+         * broker's own check (a handle got otherwise) is in tests/registry.c child-vm */
+        if (low) {
+            if (h || GetLastError() != ERROR_ACCESS_DENIED) return 2;
+            /* NO_WRITE_UP | NO_READ_UP strips only the process mapping's GenericRead | GenericWrite: TERMINATE
+             * (GenericExecute) and SET_LIMITED_INFORMATION stay for the lower caller (SeAccessCheck) */
+            HANDLE t = OpenProcess(PROCESS_TERMINATE | PROCESS_SET_LIMITED_INFORMATION | SYNCHRONIZE | READ_CONTROL, FALSE, ppid);
+            if (!t) return 21;
+            CloseHandle(t);
+            SetLastError(0xdead);
+            if (OpenProcess(PROCESS_VM_READ, FALSE, ppid) || GetLastError() != ERROR_ACCESS_DENIED) return 22;   /* no read-up */
+            return 79;
+        }
         if (!h) return 1;
         SetLastError(0xdead);
         void *a = VirtualAllocEx(h, want, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        if (low) return !a && GetLastError() == ERROR_ACCESS_DENIED ? 79 : 2;   /* a lower integrity level than the target's */
         if (a != want) return 3;
         MEMORY_BASIC_INFORMATION m;
         if (VirtualQueryEx(h, want, &m, sizeof m) != sizeof m || m.State != MEM_COMMIT || m.Protect != PAGE_READWRITE) return 4;
@@ -2220,6 +2233,25 @@ static void test_remote_nt(void)
     SetLastError(0xdead);
     CHECK(!ReadProcessMemory(wo, (BYTE *)base + 0x1000, &v, 4, &n) && GetLastError() == ERROR_ACCESS_DENIED);
     CHECK(WriteProcessMemory(wo, (BYTE *)base + 0x1000, &v, 4, &n));
+    /* a write loop makes no round trip to the target per call (review 168 M2: the mem descriptor and the target's
+     * answers are kept per process object while its VM generation stays), and a change of its VM is seen at once */
+    {
+        LARGE_INTEGER f, t0, t1; BOOL all = TRUE;
+        QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
+        for (int i = 0; i < 10000; i++) all &= WriteProcessMemory(pi.hProcess, (BYTE *)base + 0x1000 + (i & 0xFF) * 4, &v, 4, &n);
+        QueryPerformanceCounter(&t1);
+        double us = (double)(t1.QuadPart - t0.QuadPart) * 1e6 / (double)f.QuadPart / 10000;
+        CHECK(all);
+        CHECK(us < 10);
+        if (us >= 10) printf("  WriteProcessMemory loop: %.1f us a call\n", us);
+        pb = (BYTE *)base + 0x1000; ps = 0x1000;
+        CHECK(nprot(pi.hProcess, &pb, &ps, PAGE_NOACCESS, &old) == 0);
+        SetLastError(0xdead);
+        CHECK(!WriteProcessMemory(pi.hProcess, (BYTE *)base + 0x1000, &v, 4, &n) && GetLastError() == ERROR_NOACCESS);
+        pb = (BYTE *)base + 0x1000; ps = 0x1000;
+        CHECK(nprot(pi.hProcess, &pb, &ps, PAGE_READWRITE, &old) == 0 && old == PAGE_NOACCESS);
+        CHECK(WriteProcessMemory(pi.hProcess, (BYTE *)base + 0x1000, &v, 4, &n) && n == 4);
+    }
     /* failures: rights, handles */
     pb = base; ps = 0x1000;
     CHECK(nprot(ro, &pb, &ps, PAGE_READWRITE, &old) == (LONG)0xC0000022);   /* no PROCESS_VM_OPERATION */

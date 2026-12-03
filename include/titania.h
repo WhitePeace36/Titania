@@ -631,7 +631,7 @@ typedef struct tt_object {
         struct { void *dir; char *dirpath; char *pattern; void *first; } find;
         struct { int fd; uint64_t size; DWORD prot; } mapping;
         struct { int pidfd; pid_t pid, ppid; DWORD status; bool exited, peb_gave_up, setup_gave_up; struct tt_spawn_shared *shared; uint32_t job_id;
-                 uint32_t ctrl_group; bool ctrl_console; struct tt_object *main_thread; } process;   /* spawn.cpp; ppid: the parent, taken while the process lived; ctrl_*: our child's console process group, attached to our console;
+                 uint32_t ctrl_group; bool ctrl_console; struct tt_object *main_thread; struct tt_wpm_cache *wpm; } process;   /* spawn.cpp; ppid: the parent, taken while the process lived; ctrl_*: our child's console process group, attached to our console;
                  * main_thread: the primary thread's object while it waits for the process end to learn its exit code (the monitor's reference) */
         /* registry key (registry.cpp): its node and WOW64 view (32/64); cr: opened through HKEY_CLASSES_ROOT, node is
          * the HKCU\Software\Classes half and mnode the HKLM one; cr_user: opened on the user's half (else the HKLM one); the
@@ -822,6 +822,18 @@ int tt_path_device(const char *win_path, char dev[8]);
 /* process handles: the granted rights with TT_PROCESS_ACCESS_TRACKED (0: unrestricted, e.g. CreateProcess's handle) */
 #define TT_PROCESS_ACCESS_TRACKED 0x08000000u
 DWORD tt_process_rights(DWORD access);       /* a requested mask with the generic rights mapped (spawn.cpp) */
+/* the process type's generic mapping (Windows' PsProcessType; Wine server/process.c): TERMINATE is GenericExecute only */
+#define TT_PROCESS_GENERIC_READ 0x00020410u      /* READ_CONTROL, VM_READ, QUERY_INFORMATION */
+#define TT_PROCESS_GENERIC_WRITE 0x00020BEAu     /* READ_CONTROL, CREATE_THREAD, VM_OPERATION, VM_WRITE, DUP_HANDLE,
+                                                    CREATE_PROCESS, SET_QUOTA, SET_INFORMATION, SUSPEND_RESUME */
+#define TT_PROCESS_GENERIC_EXECUTE 0x00121001u   /* SYNCHRONIZE, READ_CONTROL, QUERY_LIMITED_INFORMATION, TERMINATE */
+/* mandatory integrity (SeAccessCheck): the rights a label above the caller's level takes away under its policy
+ * (1 NO_WRITE_UP, 2 NO_READ_UP, 4 NO_EXECUTE_UP): the mapping's generic rights; READ_CONTROL and SYNCHRONIZE stay */
+static inline DWORD tt_mic_denied(DWORD policy, DWORD gread, DWORD gwrite, DWORD gexec)
+{
+    DWORD no = (policy & 1 ? gwrite : 0) | (policy & 2 ? gread : 0) | (policy & 4 ? gexec : 0);
+    return no & ~(DWORD)(0x00020000 | 0x00100000);
+}
 static inline bool tt_process_access_ok(HANDLE h, DWORD any_of) { DWORD a = tt_handle_access(h); return !a || (a & any_of); }
 /* The low two bits of a handle value are tag bits the program may set: h, h|1, h|2, h|3 name one handle.
  * Code that keys its own tables by handle value uses this (pseudo handles, negative, have no tags). */
@@ -922,7 +934,11 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type);
 SIZE_T tt_virtual_query(const void *addr, void *mbi, SIZE_T len, DWORD *err);
 /* MEMORY_BASIC_INFORMATION of either runtime (a 64-bit process answers a 32-bit one and the other way round) */
 struct tt_vm_mbi { uint64_t base, alloc_base, size; uint32_t alloc_prot, state, protect, type; };
-enum { TT_VM_ALLOC = 1, TT_VM_FREE = 2, TT_VM_PROTECT = 3, TT_VM_QUERY = 4, TT_VM_HCOUNT = 5 };
+enum { TT_VM_ALLOC = 1, TT_VM_FREE = 2, TT_VM_PROTECT = 3, TT_VM_QUERY = 4, TT_VM_HCOUNT = 5, TT_VM_IL = 6, TT_VM_GEN = 7 };   /* IL: the process's integrity RID in *out */
+int tt_vm_gen_fd(void);   /* kernel32.cpp: this process's VM generation page (a memfd, uint64 at 0), -1: none */
+/* process pid's VM generation page (TT_VM_GEN), mapped read-only, NULL: no answer (kernel32_ext.cpp's WPM cache) */
+const uint64_t *tt_hbroker_vm_gen(pid_t pid);
+extern __thread bool tt_hb_vm_noanswer;   /* the last tt_hbroker_vm got no answer from the process (gone, not Titania, stopped) */
 /* op in process pid: 0 or the Win32 error. hi: ALLOC's highest address (0: any; a 32-bit caller gets memory below
  * 4 GiB); out: ALLOC's address, PROTECT's old protection, HCOUNT's count */
 DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type, DWORD prot, uint64_t hi, uint64_t *out, struct tt_vm_mbi *mbi);
@@ -932,6 +948,8 @@ DWORD tt_vm_target(HANDLE process, DWORD need, pid_t *pid);
 NTSTATUS tt_vm_status(DWORD err, int op);   /* a memory call's Win32 error as the Nt call's status (kernel32.cpp) */
 bool tt_vm_mbi_native(const struct tt_vm_mbi &v, void *mbi);   /* as our MEMORY_BASIC_INFORMATION: false beyond our reach */
 DWORD tt_process_il(void);                    /* the integrity RID of this process's token (security.cpp) */
+DWORD tt_caller_il(void);                     /* ... of the caller's effective token (the thread's when impersonating) */
+bool tt_spawn_child_il(pid_t pid, DWORD *il);  /* spawn.cpp: the level a child of ours was started with */
 void tt_spawn_wait_setup(HANDLE process);     /* spawn.cpp: a new child's address space is set up (no-op for others) */
 #define TT_SPAWN_ELEVATED 1
 #define TT_SPAWN_CTRL_C_OFF 2                 /* Ctrl+C starts ignored (SetConsoleCtrlHandler(NULL, TRUE), CREATE_NEW_PROCESS_GROUP) */
@@ -1004,6 +1022,7 @@ void tt_spawn_publish_tid_early(DWORD tid);
 bool tt_spawn_child_wait_resume(const CONTEXT *init, CONTEXT *start);   /* before DLL init: honour CREATE_SUSPENDED */
 void tt_spawn_main_ended(DWORD code);
 void tt_process_object_destroy(tt_object *o);
+void tt_wpm_cache_free(struct tt_wpm_cache *c);   /* kernel32_ext.cpp: WriteProcessMemory's cache of a process object */
 static inline bool tt_thread_obj_remote(const tt_object *o) { return !o->u.thread.t && o->u.thread.proc; }
 /* operations on a child's primary thread (spawn.cpp): -1 / FALSE with the last error set */
 DWORD tt_rthread_suspend(tt_object *o, bool resume);

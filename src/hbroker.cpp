@@ -28,6 +28,7 @@
 #include <sys/un.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/stat.h>
@@ -478,15 +479,29 @@ bool serve(int c, bool need_pidfd)
     }
     case HB_VM: {
         /* any Titania process of the user (its rights are checked on its side, by its process handle, as Windows checks
-         * the handle; review 145 F3), not one of a lower integrity level than ours (a sandbox target cannot change its
-         * broker). The request's sender was checked above (a Titania process of the user, review 141 S1); a request is
+         * the handle; review 145 F3), not one of a lower integrity level than ours (the sender's claimed level, capped
+         * by the one we recorded when the sender is our child). The request's sender was checked above (a Titania process of the user, review 141 S1); a request is
          * one record each way (the arguments and the answer in path). Not a boundary: Linux lets any process of the
          * user write ours */
         if (m.access != 0x8664u && m.access != 0x14Cu) { r.status = ERROR_NOT_SUPPORTED; break; }
         hb_vm q; memcpy(&q, m.path, sizeof q);
-        if (q.il < tt_process_il()) { r.status = ERROR_ACCESS_DENIED; break; }
+        if (m.handle == TT_VM_IL) {   /* our level, for the caller's OpenProcess (mandatory integrity): what we say of ourselves */
+            hb_vm a = {}; a.addr = tt_process_il();
+            memcpy(r.path, &a, sizeof a);
+            break;
+        }
+        /* the level the sender claims; for a child of ours at most what we started it with (spawn.cpp records it from
+         * the token we gave it: a sandboxed renderer cannot claim more). Other senders' claims stand: no boundary */
+        DWORD il = q.il, rec;
+        if (tt_spawn_child_il(sender, &rec) && rec < il) il = rec;
+        if (il < tt_process_il()) { r.status = ERROR_ACCESS_DENIED; break; }
         /* a request whose caller gave up (it timed out while we were stopped, NtSuspendProcess) is not carried out
          * late: it has been told it failed (review 145 F5) */
+        if (m.handle == TT_VM_GEN) {   /* our VM generation page, for the sender's WriteProcessMemory cache */
+            int g = tt_vm_gen_fd();
+            if (g < 0 || (out_fd = fcntl(g, F_DUPFD_CLOEXEC, 0)) < 0) r.status = ERROR_NOT_ENOUGH_MEMORY;
+            break;
+        }
         if (m.handle != TT_VM_QUERY && m.handle != TT_VM_HCOUNT) {
             pollfd x = { c, POLLRDHUP, 0 };
             if (poll(&x, 1, 0) > 0 && (x.revents & (POLLRDHUP | POLLHUP | POLLERR))) { r.status = ERROR_ACCESS_DENIED; break; }
@@ -1028,12 +1043,16 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
     static_assert(sizeof(hb_vm) <= sizeof(((hb_msg *)0)->path), "HB_VM in the message");
     hb_msg m = {}; m.op = HB_VM; m.handle = (uint32_t)op; m.access = TT_64 ? 0x8664u : 0x14Cu;
     hb_vm q = {}; q.addr = addr; q.size = size; q.hi = hi; q.type = type; q.prot = prot; q.il = tt_process_il();
+    /* test hook: a sender that claims a level it does not have (the receiver caps a child's claim at what it recorded) */
+    static const int claim = test_delay("TITANIA_TEST_HB_CLAIM_IL");
+    if (claim) q.il = (uint32_t)claim;
     memcpy(m.path, &q, sizeof q);
     hb_msg r; int fd;
     DWORD err = (DWORD)call(pid, m, -1, &r, &fd);
     if (fd >= 0) close(fd);
     /* gone, unreachable, or no answer in time (stopped): no access to it. A request it had not read yet is not carried
      * out when it reads it (the server sees we left) */
+    tt_hb_vm_noanswer = err == ERROR_INVALID_HANDLE || err == 109 /* ERROR_BROKEN_PIPE */ || err == 1460 || err == ERROR_NOT_SUPPORTED;
     if (err) return err == ERROR_INVALID_HANDLE || err == 109 /* ERROR_BROKEN_PIPE */ || err == 1460 ? ERROR_ACCESS_DENIED : err;
     hb_vm a; memcpy(&a, r.path, sizeof a);
     if (a.err) return a.err;
@@ -1042,6 +1061,22 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
     return 0;
 }
 
+__thread bool tt_hb_vm_noanswer;
+const uint64_t *tt_hbroker_vm_gen(pid_t pid)
+{
+    hb_msg m = {}; m.op = HB_VM; m.handle = TT_VM_GEN; m.access = TT_64 ? 0x8664u : 0x14Cu;
+    hb_vm q = {}; q.il = tt_process_il();
+    memcpy(m.path, &q, sizeof q);
+    hb_msg r; int fd;
+    DWORD err = (DWORD)call(pid, m, -1, &r, &fd);
+    void *p = MAP_FAILED;
+    /* only the sealed page tt_vm_gen_fd makes (F_SEAL_SEAL|SHRINK|GROW, a page long): it cannot shrink under the map (SIGBUS) */
+    struct stat st;
+    if (!err && fd >= 0 && (fcntl(fd, 1034 /* F_GET_SEALS */) & 7) == 7 && !fstat(fd, &st) && st.st_size >= 4096)
+        p = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+    if (fd >= 0) close(fd);
+    return p == MAP_FAILED ? NULL : (const uint64_t *)p;
+}
 int tt_hbroker_window_embed(pid_t pid, uint32_t child, uint32_t parent) { return window_embed(pid, child, parent, 0); }
 /* topic 107 (review H1): did process pid (started at `start`) ask for an embed channel for its window child
  * under parent, and is child a child of parent there? (1 s at most: asked on our listener thread) */

@@ -164,6 +164,31 @@ static pthread_t mem_owner;   /* atomic: who holds mem_lock (the fault handlers 
 static inline void mem_lock_enter(void) { tt_nosuspend_enter(); pthread_mutex_lock(&mem_lock); __atomic_store_n(&mem_owner, pthread_self(), __ATOMIC_RELAXED); }
 static inline void mem_lock_leave(void) { __atomic_store_n(&mem_owner, (pthread_t)0, __ATOMIC_RELAXED); pthread_mutex_unlock(&mem_lock); tt_nosuspend_leave(); }
 static int vm_guards;         /* atomic, stays set: PAGE_GUARD was used, the fault handlers ask tt_vm_fault */
+/* the VM generation other processes see (WriteProcessMemory's cache of our writable ranges, kernel32_ext.cpp): a shared
+ * page made when a process first asks (tt_vm_gen_fd, through the broker), bumped after every change that may take
+ * access away (VirtualFree, VirtualProtect, a commit over committed pages, an unmap) */
+static uint64_t *vm_gen_page;   /* atomic */
+static int vm_gen_memfd = -1;
+static inline void vm_changed(void) { if (uint64_t *g = __atomic_load_n(&vm_gen_page, __ATOMIC_ACQUIRE)) __atomic_add_fetch(g, 1, __ATOMIC_RELEASE); }
+struct vm_change { vm_change() = default; vm_change(const vm_change &) = delete; ~vm_change() { vm_changed(); } };
+int tt_vm_gen_fd(void)
+{
+    static pthread_mutex_t l = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&l);
+    if (vm_gen_memfd < 0) {
+        int fd = (int)syscall(SYS_memfd_create, "titania-vmgen", 1u /* MFD_CLOEXEC */ | 2u /* MFD_ALLOW_SEALING */);
+        void *p = MAP_FAILED;
+        if (fd >= 0 && !ftruncate(fd, 4096)) p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (p != MAP_FAILED) {
+            fcntl(fd, 1033 /* F_ADD_SEALS */, 2 | 4 | 1 /* F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL */);
+            __atomic_store_n(&vm_gen_page, (uint64_t *)p, __ATOMIC_RELEASE);
+            vm_gen_memfd = fd;
+        } else if (fd >= 0) close(fd);
+    }
+    int r = vm_gen_memfd;
+    pthread_mutex_unlock(&l);
+    return r;
+}
 
 #define MEM_COMMIT  0x1000
 #define MEM_RESERVE 0x2000
@@ -500,6 +525,7 @@ static void region_carve(uint8_t *a, size_t len)
 }
 void tt_memory_register(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base)
 {
+    vm_change changed_;   /* (when it returns) */
     mem_lock_enter();
     region_carve(((uint8_t*)base), size);   /* a section registered after its image: no overlaps */
     /* images: Windows reports the protection the image section was mapped with, PAGE_EXECUTE_WRITECOPY (bug: each section's own) */
@@ -508,6 +534,7 @@ void tt_memory_register(void *base, size_t size, DWORD prot, DWORD type, void *a
 }
 void tt_memory_unregister(void *base)
 {
+    vm_change changed_;   /* (when it returns) */
     mem_lock_enter();
     uint8_t *ab = ((uint8_t*)base);
     for (int i = 0; i < nregions; ) if (regions[i].alloc_base == ab) { memmove(&regions[i], &regions[i + 1], sizeof(region) * (nregions - i - 1)); nregions--; } else i++;
@@ -717,6 +744,7 @@ static void vm_unmap_locked(void *addr, size_t size, bool anon = false)
  * Windows puts relocated images). The caller maps what it likes over it and gives all of it back. */
 void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags)
 {
+    vm_change changed_;   /* (when it returns) */
     size = (size + 0xFFF) & ~(size_t)0xFFF;
     if (!size || ((uintptr_t)addr & 0xFFFF)) { errno = EINVAL; return NULL; }
     mem_lock_enter();
@@ -728,6 +756,7 @@ void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags)
 }
 void tt_vm_unmap(void *addr, size_t size)
 {
+    vm_change changed_;   /* (when it returns) */
     mem_lock_enter();
     vm_unmap_locked(addr, (size + 0xFFF) & ~(size_t)0xFFF);
     mem_lock_leave();
@@ -779,6 +808,7 @@ void *tt_virtual_alloc_placed(SIZE_T size, DWORD type, DWORD prot, uintptr_t lo,
 /* VirtualAlloc's work, the error in *err (no TEB needed: the handle broker serves VirtualAllocEx from other processes) */
 void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *err)
 {
+    vm_change changed_;   /* (when it returns) */
     *err = 0;
     if (!size || size > tt_max_app_address() + 1) { *err = (ERROR_INVALID_PARAMETER); return NULL; }   /* more than user space holds: STATUS_INVALID_PARAMETER_4 */
     const SIZE_T bytes = size;
@@ -867,6 +897,7 @@ static WINAPI void *tt_VirtualAllocEx(HANDLE p, void *a, SIZE_T s, DWORD t, DWOR
  * views: STATUS_INVALID_PARAMETER, not the base: STATUS_FREE_VM_NOT_AT_BASE). */
 NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type)
 {
+    vm_change changed_;   /* (when it returns) */
     if (!addr || (type != MEM_RELEASE && type != MEM_DECOMMIT)) return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
     mem_lock_enter();
     int i = region_find(addr);
@@ -937,6 +968,7 @@ extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);
 /* VirtualProtect's work: 0 or the error (no TEB needed, as tt_virtual_alloc) */
 DWORD tt_virtual_protect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
 {
+    vm_change changed_;   /* (when it returns) */
     tt_lazy_export_dir(addr, size ? size : 1);   /* a builtin's export directory not built yet: its real contents first */
     uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
     size_t len = (((uintptr_t)addr + size + 0xFFF) & ~0xFFFul) - (uintptr_t)a;

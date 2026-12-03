@@ -171,6 +171,37 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
     return o;
 }
 
+/* The integrity level of each child we started, recorded at CreateProcess from the token we gave it (review 145
+ * follow-up): the handle broker serves a request from one of our children with the lower of the level it claims
+ * and this one, so a sandboxed child (Chromium's renderer) cannot claim more than it was started with. Keyed by pid
+ * and start time (a reused pid is not the child). Not a boundary beyond our own children (see hbroker.cpp). */
+namespace {
+struct child_il_entry { pid_t pid; uint64_t start; DWORD il; };
+std::vector<child_il_entry> child_ils;
+pthread_mutex_t child_il_lock = PTHREAD_MUTEX_INITIALIZER;
+}
+/* (called with child_il_lock held since before posix_spawn: the broker's lookup of a child that asks at once waits for
+ * the record, review 168 L3) */
+static void child_il_record_locked(pid_t pid, DWORD il)
+{
+    extern uint64_t tt_proc_start(pid_t pid);
+    uint64_t start = tt_proc_start(pid);
+    for (auto &c : child_ils) if (c.pid == pid) { c = { pid, start, il }; return; }
+    if (child_ils.size() >= 4096) child_ils.erase(child_ils.begin());
+    child_ils.push_back({ pid, start, il });
+}
+/* the level recorded for pid when it is a child of ours (still the same process); false: not one */
+bool tt_spawn_child_il(pid_t pid, DWORD *il)
+{
+    extern uint64_t tt_proc_start(pid_t pid);
+    uint64_t start = 0; bool have = false;
+    {
+        tt::ScopedLock l(child_il_lock);
+        for (auto &c : child_ils) if (c.pid == pid) { *il = c.il; start = c.start; have = true; break; }
+    }
+    return have && start && tt_proc_start(pid) == start;
+}
+
 static int main_end_fd = -1;   /* the end pipe of our primary thread (TT_SPAWN_MAIN_THREAD) */
 static bool main_shared(void) { return tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_MAIN_THREAD); }
 static uint64_t parent_start;   /* the creator's start time (its identity with its pid) */
@@ -452,6 +483,7 @@ void tt_process_object_destroy(tt_object *o)
     if (o->u.process.main_thread) tt_object_release(o->u.process.main_thread);
     if (o->u.process.pidfd >= 0) close(o->u.process.pidfd);
     if (o->u.process.shared) munmap(o->u.process.shared, o->u.process.shared->size);
+    if (o->u.process.wpm) tt_wpm_cache_free(o->u.process.wpm);
 }
 
 /* the id of a new child's primary thread: Windows knows it when CreateProcess returns, here it is the Linux id of a
@@ -802,7 +834,15 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     char arg0[] = "titania";
     char *argv[] = { arg0, (char *)exe.c_str(), NULL };
     pid_t pid;
+    /* its integrity level, from its token as we made it (the broker trusts this, not the child's word), recorded
+     * before the child can send a request: the lock is held across the spawn */
+    extern DWORD tt_token_blob_il(const uint8_t *, uint32_t);
+    DWORD child_il = tok_size ? tt_token_blob_il(tok_blob.data(), tok_size) : 0;
+    if (!child_il) child_il = (sh->flags & TT_SPAWN_ELEVATED) ? 12288u : 8192u;
+    pthread_mutex_lock(&child_il_lock);
     int r = posix_spawn(&pid, self, &fa, NULL, argv, envp.data());
+    if (!r) child_il_record_locked(pid, child_il);
+    pthread_mutex_unlock(&child_il_lock);
     posix_spawn_file_actions_destroy(&fa);
     close_std_tmp();
     close(mfd);

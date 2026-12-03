@@ -1195,13 +1195,40 @@ static WINAPI BOOL tt_SetThreadContext(HANDLE h, const CONTEXT *c)
     if (h == (HANDLE)(LONG_PTR)-2 && c && (c->ContextFlags & ~(DWORD)CONTEXT_ARCH) == 0x10) { tt_dr_set(tt_current(), c); return TRUE; }   /* its own debug registers */
     return tt_thread_context(h, (CONTEXT *)c, true);
 }
+/* The rights asked for (bug: every handle could do everything). None at all: ERROR_ACCESS_DENIED (SeAccessCheck grants
+ * nothing for an empty mask; bug: OpenProcess(0) gave a handle). Mandatory integrity as Windows labels processes
+ * (NO_WRITE_UP | NO_READ_UP, the process token's default label policy): a caller below the target's level loses the
+ * process mapping's GenericRead | GenericWrite except READ_CONTROL and SYNCHRONIZE, the rule of SeAccessCheck
+ * (tt_mic_denied, as access_check in security_access.cpp; mapping: Wine server/process.c, Windows' PsProcessType),
+ * so it keeps TERMINATE, QUERY/SET_LIMITED_INFORMATION, SYNCHRONIZE, READ_CONTROL and the standard rights. The target's level is the one we started it with (a child of ours), else what its broker says of
+ * itself; asked only when the caller is not the full administrator (tt_access_limited). */
+bool tt_open_process_mic(pid_t pid, DWORD *rights, bool max)
+{
+    if (!tt_access_limited() || pid == getpid()) return true;
+    DWORD me = tt_caller_il(), target = 0;
+    if (me >= 16384) return true;
+    if (!tt_spawn_child_il(pid, &target)) {
+        uint64_t il = 0;
+        target = tt_hbroker_vm(pid, TT_VM_IL, 0, 0, 0, 0, 0, &il, NULL) ? 8192u : (DWORD)il;
+    }
+    if (target <= me) return true;
+    const DWORD low_ok = 0x001FFFFF & ~tt_mic_denied(3 /* NO_WRITE_UP | NO_READ_UP */, TT_PROCESS_GENERIC_READ, TT_PROCESS_GENERIC_WRITE, TT_PROCESS_GENERIC_EXECUTE);
+    if (max) { *rights = low_ok | TT_PROCESS_ACCESS_TRACKED; return true; }   /* MAXIMUM_ALLOWED: what the label leaves */
+    return *rights && !(*rights & ~(low_ok | TT_PROCESS_ACCESS_TRACKED));
+}
 static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
 {
     extern HANDLE tt_spawn_open(DWORD pid);
     HANDLE h = pid ? tt_spawn_open(pid) : NULL;   /* our own pid gets a real handle too, as on Windows */
-    if (h && i) tt_handle_set_flags(h, 1, 1);
-    if (h) tt_handle_set_access(h, tt_process_rights(a));   /* the rights asked for (bug: every handle could do everything) */
-    if (!h) tt_set_last_error(ERROR_INVALID_PARAMETER);   /* what Windows returns for a process that does not exist */
+    if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* what Windows returns for a process that does not exist */
+    DWORD rights = tt_process_rights(a);
+    if (rights == TT_PROCESS_ACCESS_TRACKED || !tt_open_process_mic((pid_t)pid, &rights, a & 0x02000000 /* MAXIMUM_ALLOWED */)) {
+        tt_handle_close(h);
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return NULL;
+    }
+    if (i) tt_handle_set_flags(h, 1, 1);
+    if (rights) tt_handle_set_access(h, rights);
     return h;
 }
 static WINAPI BOOL tt_ProcessIdToSessionId(DWORD pid, DWORD *s) { (void)pid; *s = 1; return TRUE; }

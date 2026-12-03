@@ -121,12 +121,7 @@ static void access_check(const SD_ *sd, const token *tk, DWORD desired, const GE
     DWORD level = token_il(tk);   /* (review 162 M1: a level SetTokenInformation set counts; it was elevated or not) */
     if (tk->kind & IMP_ANONYMOUS) level = 0;
     if (label > level) {
-        DWORD no = 0;
-        if (policy & 1) no |= map->GenericWrite;
-        if (policy & 2) no |= map->GenericRead;
-        if (policy & 4) no |= map->GenericExecute;
-        no &= ~(0x00020000 | 0x00100000);   /* READ_CONTROL and SYNCHRONIZE stay (Windows) */
-        granted &= ~no;
+        granted &= ~tt_mic_denied(policy, map->GenericRead, map->GenericWrite, map->GenericExecute);
     }
     if (want & ~granted) { r.status = ST_ACCESS_DENIED_; r.nused = 0; return; }
     r.granted = max ? granted : want;

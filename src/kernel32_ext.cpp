@@ -740,21 +740,59 @@ static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, S
     ssize_t got = process_vm_readv(pid, &l, 1, &r, 1, 0);
     if (got != (ssize_t)n && self && tt_lazy_export_dir(addr, n)) got = process_vm_readv(pid, &l, 1, &r, 1, 0);
     if (got < 0 && errno == EPERM) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
+    /* still there after the read: the pid was that process's all along (a pid is not reused before its process has
+     * ended); ended meanwhile: what was read may be another process's (review 145 (d)) */
+    if (!self && !still_there(pidfd)) { if (done) *done = 0; return set_error_ret(ERROR_PARTIAL_COPY, FALSE); }
     if (done) *done = got > 0 ? (SIZE_T)got : 0;
     if (got != (ssize_t)n) return set_error_ret(ERROR_PARTIAL_COPY, FALSE);
     return TRUE;
 }
-/* the pages of [a, a + n) in process pid are committed and accessible (not PAGE_NOACCESS, not guard pages): what
- * WriteProcessMemory may write through their protection */
-static bool remote_writable(pid_t pid, uintptr_t a, size_t n)
+/* how much of [a, a + n) in process pid lies in committed, accessible pages (not PAGE_NOACCESS, not guard pages): what
+ * WriteProcessMemory may write through their protection. *noanswer: the process's broker did not answer at all */
+static size_t remote_writable(pid_t pid, uintptr_t a, size_t n, bool *noanswer, uintptr_t *span_end)
 {
-    for (uintptr_t at = a & ~(uintptr_t)0xFFF, end = a + n; at < end; ) {
+    uintptr_t at = a & ~(uintptr_t)0xFFF, end = a + n;
+    *noanswer = false;
+    while (at < end) {
         tt_vm_mbi v;
-        if (tt_hbroker_vm(pid, TT_VM_QUERY, at, 0, 0, 0, 0, NULL, &v) || v.state != 0x1000 /* MEM_COMMIT */ || !v.size ||
-            (v.protect & 0xFF) == 0x01 /* PAGE_NOACCESS */ || (v.protect & 0x100 /* PAGE_GUARD */) || !v.protect) return false;
+        if (DWORD e = tt_hbroker_vm(pid, TT_VM_QUERY, at, 0, 0, 0, 0, NULL, &v)) { *noanswer = at == (a & ~(uintptr_t)0xFFF) && tt_hb_vm_noanswer; (void)e; break; }
+        if (v.state != 0x1000 /* MEM_COMMIT */ || !v.size || (v.protect & 0xFF) == 0x01 /* PAGE_NOACCESS */ || (v.protect & 0x100 /* PAGE_GUARD */) || !v.protect) break;
         at = (uintptr_t)(v.base + v.size);
     }
-    return true;
+    *span_end = at;   /* the writable run found, from a's page (the cache keeps it whole) */
+    return at <= a ? 0 : at >= end ? n : (size_t)(at - a);
+}
+/* WriteProcessMemory's cache for one process object (review 168 M2: a write loop made one open of /proc/<pid>/mem, a
+ * pidfd poll and a broker round trip per region per call): the mem descriptor, checked once against the pidfd after it
+ * was opened (it holds that process's memory from then on, and is closed with the object), and the ranges the target
+ * said were writable, valid while its VM generation page (TT_VM_GEN) shows the generation they were asked at */
+struct tt_wpm_cache {
+    pthread_mutex_t lock;
+    int memfd;                 /* -1: not open */
+    const uint64_t *gen;       /* the target's generation page, NULL: none (an older runtime: no ranges kept) */
+    bool gen_asked;
+    uint64_t at_gen;
+    struct { uintptr_t lo, hi; } r[8];
+    int nr, next;
+};
+void tt_wpm_cache_free(tt_wpm_cache *c)
+{
+    if (c->memfd >= 0) close(c->memfd);
+    if (c->gen) munmap((void *)c->gen, 4096);
+    pthread_mutex_destroy(&c->lock);
+    free(c);
+}
+static tt_wpm_cache *wpm_cache(tt_object *o)
+{
+    tt_wpm_cache *c = __atomic_load_n(&o->u.process.wpm, __ATOMIC_ACQUIRE);
+    if (c) return c;
+    c = (tt_wpm_cache *)calloc(1, sizeof *c);
+    if (!c) return NULL;
+    pthread_mutex_init(&c->lock, NULL);
+    c->memfd = -1;
+    tt_wpm_cache *none = NULL;
+    if (!__atomic_compare_exchange_n(&o->u.process.wpm, &none, c, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { tt_wpm_cache_free(c); return none; }
+    return c;
 }
 /* WriteProcessMemory on read-only (code) pages works on Windows: patch through a writable mapping */
 static WINAPI BOOL tt_WriteProcessMemory(HANDLE p, void *addr, const void *buf, SIZE_T n, SIZE_T *done)
@@ -763,34 +801,58 @@ static WINAPI BOOL tt_WriteProcessMemory(HANDLE p, void *addr, const void *buf, 
     struct iovec l = { (void *)buf, n }, r = { addr, n };
     pid_t pid; int pidfd;
     if (DWORD e = rw_target(p, 0x20 | 0x8 /* PROCESS_VM_WRITE | PROCESS_VM_OPERATION */, &pid, &pidfd)) return set_error_ret(e, FALSE);
-    if (pid) {   /* another process: no protection changes from here */
-        if (!still_there(pidfd)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
-        ssize_t w = process_vm_writev(pid, &l, 1, &r, 1, 0);
-        if (w < 0 && errno == EPERM) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
-        if (w < 0) w = 0;   /* (EFAULT: the first page already) */
-        if (w != (ssize_t)n) {
-            /* read-only pages (code: a patch of the target's ntdll): Windows writes them too, not PAGE_NOACCESS or guard
-             * pages (review 145 L1: those were written too). /proc/<pid>/mem writes through the protection, as a
-             * debugger does; opened, the pidfd says it is still that process's (L2: a reused pid) */
-            if (!remote_writable(pid, (uintptr_t)addr + (size_t)w, n - (size_t)w)) {
-                if (done) *done = (SIZE_T)w;
-                return set_error_ret(ERROR_NOACCESS, FALSE);
-            }
+    if (pid) {
+        /* another process: through /proc/<pid>/mem, which writes through the protection as Windows does (code: a patch
+         * of the target's ntdll), not into PAGE_NOACCESS or guard pages (review 145 L1). Once it is open the descriptor
+         * holds that process's memory, and the pidfd says the pid still was that process (review 145 (d): a write with
+         * process_vm_writev named the pid at the call, which an ended target's successor could have by then) */
+        tt::Ref o = tt::handle(p, TT_OBJ_PROCESS);
+        tt_wpm_cache *c = o ? wpm_cache(o.get()) : NULL;
+        if (!c) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+        uintptr_t a = (uintptr_t)addr;
+        size_t ok = 0;
+        bool cached = false, noanswer = false;
+        pthread_mutex_lock(&c->lock);
+        if (c->memfd < 0) {
             char mp[48]; snprintf(mp, sizeof mp, "/proc/%d/mem", (int)pid);
             int fd = open(mp, O_RDWR | O_CLOEXEC);
-            if (fd < 0) {   /* a kernel that does not write through the protection for us (proc_mem.force_override) */
-                if (done) *done = (SIZE_T)w;
-                return set_error_ret(errno == EACCES || errno == EPERM ? ERROR_ACCESS_DENIED : ERROR_PARTIAL_COPY, FALSE);
+            if (fd < 0) { int e = errno; pthread_mutex_unlock(&c->lock); return set_error_ret(e == EACCES || e == EPERM ? ERROR_ACCESS_DENIED : ERROR_PARTIAL_COPY, FALSE); }
+            if (!still_there(pidfd)) { close(fd); pthread_mutex_unlock(&c->lock); return set_error_ret(ERROR_ACCESS_DENIED, FALSE); }
+            c->memfd = fd;
+        }
+        if (!c->gen_asked) { c->gen_asked = true; c->gen = tt_hbroker_vm_gen(pid); if (c->gen) c->at_gen = __atomic_load_n(c->gen, __ATOMIC_ACQUIRE); }
+        uint64_t g = c->gen ? __atomic_load_n(c->gen, __ATOMIC_ACQUIRE) : 0;   /* (read before the query: a change during it shows) */
+        if (c->gen && g != c->at_gen) { c->nr = 0; c->at_gen = g; }
+        if (c->gen) for (int i = 0; i < c->nr && !cached; i++) cached = c->r[i].lo <= a && a + n <= c->r[i].hi;
+        int memfd = c->memfd;
+        pthread_mutex_unlock(&c->lock);
+        if (cached) ok = n;
+        else {
+            uintptr_t span = 0;
+            ok = remote_writable(pid, a, n, &noanswer, &span);
+            if (ok && c->gen) {
+                pthread_mutex_lock(&c->lock);
+                if (c->at_gen == g) { int i = c->nr < 8 ? c->nr++ : (c->next++ & 7); c->r[i].lo = a & ~(uintptr_t)0xFFF; c->r[i].hi = span; }
+                pthread_mutex_unlock(&c->lock);
             }
-            if (still_there(pidfd)) {
-                ssize_t m = pwrite(fd, (const char *)buf + w, n - (size_t)w, (off_t)((uintptr_t)addr + (size_t)w));
-                if (m > 0) w += m;
-                else if (m < 0 && (errno == EACCES || errno == EPERM)) { close(fd); if (done) *done = (SIZE_T)w; return set_error_ret(ERROR_ACCESS_DENIED, FALSE); }
-            }
-            close(fd);
+        }
+        if (noanswer) {
+            /* its broker does not answer (not a Titania process, stopped): what process_vm_writev writes, writable pages
+             * (bug: ERROR_NOACCESS for plainly writable memory) */
+            if (!still_there(pidfd)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
+            ssize_t put = process_vm_writev(pid, &l, 1, &r, 1, 0);
+            if (put < 0 && errno == EPERM) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
+            if (done) *done = put > 0 ? (SIZE_T)put : 0;
+            return put == (ssize_t)n ? TRUE : set_error_ret(put <= 0 ? ERROR_NOACCESS : ERROR_PARTIAL_COPY, FALSE);
+        }
+        ssize_t w = ok ? pwrite(memfd, buf, ok, (off_t)a) : 0;
+        int err = errno;
+        if (w < 0) {   /* a kernel that does not write through the protection for us (proc_mem.force_override) */
+            return set_error_ret(err == EACCES || err == EPERM ? ERROR_ACCESS_DENIED : ok < n ? ERROR_NOACCESS : ERROR_PARTIAL_COPY, FALSE);
         }
         if (done) *done = (SIZE_T)w;
-        return w == (ssize_t)n ? TRUE : set_error_ret(ERROR_PARTIAL_COPY, FALSE);
+        if ((size_t)w == n) return TRUE;
+        return set_error_ret(ok < n && (size_t)w == ok ? ERROR_NOACCESS : ERROR_PARTIAL_COPY, FALSE);
     }
     ssize_t put = process_vm_writev(getpid(), &l, 1, &r, 1, 0);
     if (put == (ssize_t)n) { if (done) *done = n; return TRUE; }
