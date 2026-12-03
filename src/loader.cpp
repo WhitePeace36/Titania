@@ -1103,6 +1103,12 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     m->refcount = 1;
     m->initialized = true;
     module_link(m);
+    /* initialised as it is loaded: on the initialisation order list now, KERNELBASE before kernel32 as on Windows
+     * (ntdll, KERNELBASE, KERNEL32, ...; walkers of the list index it). Bug: builtins were never on it. */
+    LIST_ENTRY *at = &ldr_data->InInitializationOrderModuleList;
+    if (!strcmp(m->name, "kernelbase.dll"))
+        TT_FOR_EACH_MODULE(k) if (k->builtin && k->ldr && !strcmp(k->name, "kernel32.dll")) { at = &k->ldr->InInitializationOrderLinks; break; }
+    list_append(at, &m->ldr->InInitializationOrderLinks);   /* before 'at' */
     return m;
 }
 

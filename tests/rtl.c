@@ -589,6 +589,39 @@ static DWORD WINAPI lock_try_thread(void *p)
     lock_try_disp = (LONG)disp;
     return 0;
 }
+/* PEB.Ldr's initialisation order starts ntdll, KERNELBASE, KERNEL32, as on Windows (shellcode-style walkers and
+ * injectors index it). Bug: builtins were never on it, the first entries were the program's native DLLs. */
+static void test_init_order(void)
+{
+    typedef struct { ULONG Length; BOOLEAN Initialized; void *SsHandle; LIST_ENTRY InLoad, InMemory, InInit; } LDR_DATA_;
+#ifdef _WIN64
+    LDR_DATA_ *ld = *(LDR_DATA_ **)(__readgsqword(0x60) + 0x18);
+#else
+    LDR_DATA_ *ld = *(LDR_DATA_ **)(__readfsdword(0x30) + 0x0C);
+#endif
+    static const WCHAR *const want[3] = { L"ntdll.dll", L"kernelbase.dll", L"kernel32.dll" };
+    LIST_ENTRY *e = ld->InInit.Flink;
+    for (int i = 0; i < 3; i++, e = e->Flink) {
+        CHECK(e != &ld->InInit);
+        if (e == &ld->InInit) return;
+        LDR_ENTRY_ *le = (LDR_ENTRY_ *)((BYTE *)e - offsetof(LDR_ENTRY_, InInitializationOrderLinks));
+        WCHAR name[64] = { 0 };
+        size_t n = le->BaseDllName.Length / 2; if (n > 63) n = 63;
+        memcpy(name, le->BaseDllName.Buffer, n * 2);
+        CHECK(!_wcsicmp(name, want[i]));
+        if (_wcsicmp(name, want[i])) printf("init order %d: %ls\n", i, name);
+        CHECK(le->DllBase == GetModuleHandleW(want[i]));
+    }
+    int count = 0;   /* each once; a library loaded later joins it */
+    for (e = ld->InInit.Flink; e != &ld->InInit && count < 1000; e = e->Flink) count++;
+    HMODULE h = LoadLibraryA("version.dll");
+    int after = 0; BOOL seen = FALSE;
+    for (e = ld->InInit.Flink; e != &ld->InInit && after < 1000; e = e->Flink) {
+        after++;
+        if (((LDR_ENTRY_ *)((BYTE *)e - offsetof(LDR_ENTRY_, InInitializationOrderLinks)))->DllBase == (void *)h) seen = TRUE;
+    }
+    CHECK(h && seen && after >= count);
+}
 static void test_ldr(void)
 {
     NTFN(NTSTATUS, LdrFindResource_U, HMODULE, const LDR_RES_INFO *, ULONG, void **);
@@ -2150,6 +2183,7 @@ int main(int argc, char **argv)
     test_bitmap_runs();
     test_trees();
     test_ldr();
+    test_init_order();
     test_malformed_images();
     test_env();
     test_ipv6_text();
