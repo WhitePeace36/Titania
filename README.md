@@ -265,8 +265,8 @@ gives.
 
 ## Tests
 
-`make check` builds the 143 test programs (`TESTS` in the Makefile, sources in `tests/`) and runs
-`tests/run_tests.sh`: about 280 checks in the groups "core runtime", "window manager & Vulkan
+`make check` builds the 148 test programs (`TESTS` in the Makefile, sources in `tests/`) and runs
+`tests/run_tests.sh`: about 300 checks (counted 2026-12-03) in the groups "core runtime", "window manager & Vulkan
 (headless)" and "Wayland" (a private headless Weston, or KWin with `TITANIA_TEST_KWIN=1`, plus
 remote-swapchain checks on KWin), ending with `== N passed, N failed, N skipped`. Tests that need
 hardware or optional components (a GPU with DXVK/VKD3D-Proton, `/dev/uinput`, FFmpeg) are
@@ -286,7 +286,7 @@ with letterboxing:
 
 ## Layout
 
-`src/` has about 240 source files (one or a few per DLL or subsystem); `CLAUDE.md` maps them to
+`src/` has about 290 source files (238 `.cpp`) (one or a few per DLL or subsystem); `CLAUDE.md` maps them to
 their design docs. The core:
 
 ```

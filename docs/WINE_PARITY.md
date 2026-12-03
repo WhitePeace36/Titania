@@ -33,6 +33,10 @@ cut -f2 census.txt | build32/titania --resolve        # the same for the 32-bit 
 | Missing functions imported by the 5300-file census | 2489 | 2383 | 2208 |
 | Import references to missing functions | 8941 | 7944 | 6950 |
 
+The per-program census (`gen/import_gaps.py`) is in [IMPORT_GAPS.md](IMPORT_GAPS.md); on 2026-12-03:
+775 binaries of 19 programs, 390 gaps (253 missing, 137 argument-ignoring stubs; 295 without the
+D3D12 Agility SDK's dxcore sets).
+
 Round 1: AppModel package identity; ntdll Rtl helpers; dialog manager with BUTTON/STATIC/EDIT, caret
 and window z-order; winmm waveOut on WASAPI; msvcrt C++ entry points and 32-bit Interlocked exports.
 
@@ -44,8 +48,8 @@ traces; a scanf engine with MSVC's rules and ~80 CRT functions; console input ev
 the way: a WASAPI stream started right after Initialize could stall; host threads shared their
 creator's TEB; i386 msvcrt stat structures had GCC's layout.
 
-Round 3: builtin vcruntime140/vcruntime140_1 (fallback: a shipped copy wins), so MSVC programs run
-without the redistributable: x64 C++ exceptions (`__CxxFrameHandler3/4`, `_CxxThrowException` raised
+Round 3: builtin vcruntime140/vcruntime140_1 (fallback: a shipped copy wins; removed again on 2026-12-03
+with every builtin VC++ runtime DLL, see Next item 1), so MSVC programs ran without the redistributable: x64 C++ exceptions (`__CxxFrameHandler3/4`, `_CxxThrowException` raised
 from the caller's context, consolidated unwinds into catch funclets, nested and rethrown exceptions),
 RTTI (`__RTDynamicCast` honours the vfptr offset Wine ignores), `type_info` helpers with a type-name
 undecorator, `std::exception` data, `__vcrt_*`. `tests/msvceh64.cpp` is clang-built MSVC-ABI code;
@@ -115,7 +119,8 @@ output through libswscale/libswresample, seeking, duration, stream selection, fl
 asynchronous callback mode, URLs and application byte streams. propsys PropVariantTo{Int,UInt}{32,64}/
 Double/Boolean. Fixed on the way: PropVariantClear freed CoTaskMemAlloc'd values with free(). Not yet:
 the media session and media sources as objects (MFCreateMediaSession, MFCreateSourceResolver), sink
-writers, MFTs (decoders as transforms); 32-bit has no reader (no 32-bit FFmpeg).
+writers, MFTs (decoders as transforms). (All of these landed later; 32-bit programs decode too since
+topic 131: the system's multilib FFmpeg or Titania's own minimal 32-bit build.)
 COM marshalling: CoMarshalInterface/CoUnmarshalInterface/CoReleaseMarshalData write OBJREFs
 (OBJREF_CUSTOM) for the object's own IMarshal or the standard marshaller (a process table: normal data
 unmarshals once, table data until released, CoDisconnectObject), a real aggregatable free-threaded
@@ -136,8 +141,12 @@ between Proton's wined3d and its Wayland driver, and Titania composes GL/Vulkan 
 
 ## Next, by census weight (import references / missing functions)
 
-1. **msvcp140 / msvcr100-120 C++ runtime (builtin fallback)**; `_popen`/`_wpopen`, full `__unDName`
-   (function symbols; type names are done), `__pioinfo`.
+1. **The VC++ runtime is Microsoft's, not a builtin** (since 2026-12-03, e95f4a12): `msvcp140*`,
+   `vcruntime140*` and `msvcr80`-`msvcr120` resolve only from the redistributable Titania installs
+   (docs/arch/crt.md). What a program gets is all of Microsoft's `msvcp140.dll`: 1,515 named exports
+   in 14.51.36231 x64 (counted from the DLL's export table, 2026-12-03); `titania --resolve`
+   resolves none of them by itself. Open on Titania's side (msvcrt/UCRT): `_popen`/`_wpopen`, full
+   `__unDName` (function symbols; type names are done), `__pioinfo`.
 2. **The NDR engine** (`NdrClientCall2`, `NdrStubCall2`, `NdrServerCall2`: stubless proxies and
    interpreted stubs) and **RPC servers/bindings** (`RpcServerUseProtseqEp`, `RpcServerRegisterIf`,
    `RpcBindingFromStringBinding`; ncalrpc on Unix sockets). Proxy DLL loading, stub buffers and the

@@ -1,5 +1,37 @@
 # Import gaps: what real programs import that Titania does not resolve
 
+## Census of 2026-12-03 (D1, `gen/import_gaps.py` on e20ca8a1)
+
+Re-run of the whole census (`gen/import_gaps.py`, x64 and i386 runtimes, `titania --resolve` in
+bwrap). Corpus: **775 PE files with imports (614 x64, 161 x86) of 19 programs**: the 10 unpacked from
+`titania-games/corpus/dl` plus the VC++ redistributable DLLs, Godot, .NET, Heaven, Superposition,
+Steam (the unpacked client), 4Classic (installed client + its setup), the Battle.net and GIMP 3.2
+setups (Battle.net's installed client was not on this machine, which is most of the 25 files fewer than
+on 12-01).
+
+**390 gaps: 253 missing, 137 argument-ignoring stubs**; 95 of the missing are the D3D12 Agility SDK's
+`ext-ms-win-dx-d3dkmt-dxcore-*` sets (4Classic's D3D12Core.dll, replaced by VKD3D-Proton), so
+**295 without them: 158 missing, 137 stubs** (12-01: 275 missing, 156 stubs after round 83).
+
+| DLL | missing | stubs | most programs importing one |
+|---|---:|---:|---:|
+| user32 | 6 | 25 | 10 (GetKeyboardLayout, MessageBeep, AllowSetForegroundWindow, NotifyWinEvent) |
+| kernel32 | 8 | 13 | 6 (DeleteProcThreadAttributeList, HeapSetInformation, FlushInstructionCache; debug API missing) |
+| advapi32 | 3 | 13 | 7 (event log Register/DeregisterEventSource, ETW EventWrite/EventUnregister) |
+| ole32 | 16 | 4 | 3 (structured storage, monikers) |
+| uxtheme | 2 | 10 | 5 |
+| shell32 | 4 | 5 | 8 (Shell_NotifyIconW, SHChangeNotify, SHAppBarMessage) |
+| gdi32 | 0 | 8 | 6 (printing: StartPage/EndPage/EndDoc/SetAbortProc; SetDeviceGammaRamp) |
+| winspool, comdlg32 | 8, 4 | 0 | 5 (EnumPrintersW, GetPrinterW, DeviceCapabilitiesW, PrintDlgExW) |
+| wldap32, mpr, setupapi, winscard | 17, 9, 9, 7 | 0 | 1-2 |
+| esent, comctl32, uiautomationcore, api-ms-win-crt-*, dwmapi | 0-3 | 4-9 | 3-6 |
+| ntdll | 1 | 0 | 1 |
+
+Against the 12-01 ranking below: row 1 (HeapDestroy, HeapLock/HeapUnlock) is done and row 2 is down
+to MessageBeep (9 programs) and NotifyWinEvent/UnhookWinEvent (6/2), all stubs; `SetWindowRgn`/
+`GetWindowRgn(Box)`, `SetLayeredWindowAttributes`, `CryptProtectMemory`, `ImpersonateSelf` and
+`SetFileSecurityW` resolve to real implementations. Rows 3-12 are still gaps.
+
 ## Census of 2026-12-01 (round 83, `gen/import_gaps.py`)
 
 `gen/import_gaps.py [-o OUT] LABEL=DIR ...` does the whole census in one run: it parses every PE of the
