@@ -87,7 +87,10 @@ What changed for them:
   - Credential Manager (`src/credman.cpp`): CredRead/Write/Delete/Enumerate (W/A), CredFree,
     CredGetSessionTypes on the Secret Service through libsecret (dlopen), with an encrypted 0600
     file in the prefix when no Secret Service answers (`TITANIA_CREDENTIALS=file|secret-service`
-    forces one). Unity Hub's `CredReadW` now gets `ERROR_NOT_FOUND` (not logged in) instead of a
+    forces one). The file's key is `dpapi.key` beside it in the prefix, so the file fallback only
+    obscures credentials (a copied `credentials.dat` alone is useless; anyone who can read the
+    prefix can decrypt it): prefer a Secret Service. A file that does not decrypt (lost
+    `dpapi.key`) is kept as `credentials.dat.bad-<time>` and the store starts empty. Unity Hub's `CredReadW` now gets `ERROR_NOT_FOUND` (not logged in) instead of a
     stub.
 - The corpus runs Chromium without `--single-process`: Chromium only keeps that mode for debugging,
   and here it trips a `StoragePartition` CHECK in the browser (not verified on Windows); the normal

@@ -158,11 +158,12 @@ static WINAPI BOOL tt_CryptStringToBinaryW(const WCHAR *s, DWORD n, DWORD flags,
 /* ---- DPAPI: AES-256-GCM with a per-prefix key ---- */
 namespace {
 struct DATA_BLOB_ { DWORD cbData; BYTE *pbData; };
-bool dpapi_key(unsigned char key[32])
+bool dpapi_key(unsigned char key[32], bool reload = false)
 {
     static unsigned char k[32]; static bool have;
     static pthread_mutex_t l = PTHREAD_MUTEX_INITIALIZER;
     tt::ScopedLock g(l);
+    if (reload) have = false;   /* (read dpapi.key again: another process may have replaced it) */
     if (!have) {
         std::string path = std::string(tt_prefix) + "/dpapi.key";
         int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -178,7 +179,7 @@ bool dpapi_key(unsigned char key[32])
     return have;
 }
 }
-bool tt_dpapi_key(unsigned char key[32]) { return dpapi_key(key); }   /* the credential manager's file store (credman.cpp) */
+bool tt_dpapi_key(unsigned char key[32], bool reload) { return dpapi_key(key, reload); }   /* the credential manager's file store (credman.cpp) */
 /* sealing for other modules (persisted private keys): nonce[12] | tag[16] | AES-256-GCM ciphertext */
 namespace cr {
 bool dpapi_seal(const BYTE *in, size_t n, std::vector<BYTE> &out, const BYTE *aad, size_t naad)

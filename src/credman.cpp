@@ -39,7 +39,7 @@
 #include <string>
 #include <vector>
 
-extern bool tt_dpapi_key(unsigned char key[32]);
+extern bool tt_dpapi_key(unsigned char key[32], bool reload = false);
 
 #define ERROR_NOT_FOUND_              1168
 #define ERROR_BAD_USERNAME_           2202
@@ -156,7 +156,43 @@ bool deserialize(const char *p, size_t n, cred_rec *r)
 
 /* ------------------------------------------------------------------ file store */
 
-/* file: "TTCR" | nonce[12] | tag[16] | AES-256-GCM(u32 count, {u32 len, record}...), header authenticated */
+/* S3: a store this prefix cannot read (its dpapi.key was lost or replaced, a file from another prefix, damage) is kept
+ * as "<file>.bad-<YYYYmmdd-HHMMSS>" (-<n> when taken) and the store starts empty; before, the next CredWrite
+ * overwrote it and every saved credential was gone. Under the file's lock (file_lock). */
+void file_set_aside(const std::string &path, const char *why)
+{
+    char stamp[32]; time_t now = time(NULL); struct tm tm;
+    strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", localtime_r(&now, &tm));
+    std::string bad = path + ".bad-" + stamp;
+    bool hard_links = true;
+    for (int n = 1; n < 100; n++) {
+        if (hard_links) {
+            if (!link(path.c_str(), bad.c_str())) { unlink(path.c_str()); break; }   /* (never over an earlier copy) */
+            if (errno != EEXIST) hard_links = false;
+        }
+        if (!hard_links) {   /* (no hard links there) never over an earlier copy either (L6); plain rename only without RENAME_NOREPLACE */
+            if (!renameat2(AT_FDCWD, path.c_str(), AT_FDCWD, bad.c_str(), RENAME_NOREPLACE)) break;
+            if (errno == EINVAL && !rename(path.c_str(), bad.c_str())) break;
+            if (errno != EEXIST) { bad.clear(); break; }
+        }
+        bad = path + ".bad-" + stamp + "-" + std::to_string(n);
+    }
+    if (bad.empty() || !access(path.c_str(), F_OK)) {
+        /* cannot set it aside: leave it alone; writes then fail instead of destroying it. Said once per file (L8) */
+        int e = errno;
+        static std::vector<std::string> told;
+        static pthread_mutex_t told_lock = PTHREAD_MUTEX_INITIALIZER;
+        tt::ScopedLock g(told_lock);
+        for (const std::string &t : told) if (t == path) return;
+        told.push_back(path);
+        fprintf(stderr, "titania: credentials: %s %s and cannot be moved aside (%s); it is left as it is\n", path.c_str(), why, strerror(e));
+        return;
+    }
+    fprintf(stderr, "titania: credentials: %s %s; kept as %s, saved credentials start empty\n", path.c_str(), why, bad.c_str());
+    tt_log("credentials: %s %s; kept as %s\n", path.c_str(), why, bad.c_str());
+}
+/* file: "TTCR" | nonce[12] | tag[16] | AES-256-GCM(u32 count, {u32 len, record}...), header authenticated.
+ * false: the store cannot be used (no key, or an unreadable file that could not be set aside) */
 bool file_load(const std::string &path, std::vector<cred_rec> *out)
 {
     out->clear();
@@ -166,21 +202,28 @@ bool file_load(const std::string &path, std::vector<cred_rec> *out)
     while ((k = read(fd, buf, sizeof buf)) > 0) data.append(buf, (size_t)k);
     close(fd);
     if (data.empty()) return true;
-    if (data.size() < 32 || memcmp(data.data(), "TTCR", 4)) { tt_log("credentials: %s is not a credential store; replaced\n", path.c_str()); return true; }
-    unsigned char key[32];
-    if (!tt_dpapi_key(key)) return false;
+    if (data.size() < 32 || memcmp(data.data(), "TTCR", 4)) { file_set_aside(path, "is not a credential store"); return access(path.c_str(), F_OK) != 0; }
     const unsigned char *nonce = (const unsigned char *)data.data() + 4, *tag = nonce + 12, *ct = tag + 16;
     size_t clen = data.size() - 32;
     std::string plain(clen, '\0');
-    EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new(); int l = 0, l2 = 0;
-    int ok = EVP_DecryptInit_ex(c, EVP_aes_256_gcm(), NULL, key, nonce) && EVP_DecryptUpdate(c, NULL, &l, (const unsigned char *)data.data(), 4) &&
-             EVP_DecryptUpdate(c, (unsigned char *)plain.data(), &l, ct, (int)clen) &&
-             EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_SET_TAG, 16, (void *)tag) && EVP_DecryptFinal_ex(c, (unsigned char *)plain.data() + l, &l2);
-    EVP_CIPHER_CTX_free(c);
-    memset(key, 0, sizeof key);
-    /* not ours (a file from an earlier prefix at the same place, or damaged): start over, as an
-     * unreadable store must not make every later CredWrite fail */
-    if (!ok) { static int once; if (!once++) tt_log("credentials: %s does not decrypt with this prefix's key; replaced\n", path.c_str()); return true; }
+    auto decrypt = [&](const unsigned char *key) {
+        EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new(); int l = 0, l2 = 0;
+        int ok = EVP_DecryptInit_ex(c, EVP_aes_256_gcm(), NULL, key, nonce) && EVP_DecryptUpdate(c, NULL, &l, (const unsigned char *)data.data(), 4) &&
+                 EVP_DecryptUpdate(c, (unsigned char *)plain.data(), &l, ct, (int)clen) &&
+                 EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_SET_TAG, 16, (void *)tag) && EVP_DecryptFinal_ex(c, (unsigned char *)plain.data() + l, &l2);
+        EVP_CIPHER_CTX_free(c);
+        return ok;
+    };
+    unsigned char key[32], fresh[32];
+    if (!tt_dpapi_key(key)) return false;
+    int ok = decrypt(key);
+    /* L7: our key may be stale (dpapi.key replaced while we ran, and the store rewritten with the new one): read it
+     * again before calling the store unreadable, or two processes set each other's stores aside in turn */
+    if (!ok && tt_dpapi_key(fresh, true) && memcmp(fresh, key, 32)) ok = decrypt(fresh);
+    OPENSSL_cleanse(key, sizeof key); OPENSSL_cleanse(fresh, sizeof fresh);
+    /* not ours (a file from an earlier prefix at the same place, a lost dpapi.key, or damaged): set aside, start over,
+     * as an unreadable store must not make every later CredWrite fail */
+    if (!ok) { file_set_aside(path, "does not decrypt with this prefix's key (dpapi.key)"); return access(path.c_str(), F_OK) != 0; }
     reader rd{plain.data(), plain.size()};
     uint32_t count = rd.u32();
     for (uint32_t i = 0; i < count && rd.ok; i++) {
@@ -437,9 +480,9 @@ bool store_put(const cred_rec &r, DWORD *err)
         std::string path = r.persist == CRED_PERSIST_SESSION ? session_file() : persistent_file();
         file_lock fl(path);
         std::vector<cred_rec> v;
-        file_load(path, &v);
+        ok = file_load(path, &v);   /* (an unreadable store that stays in place is never overwritten) */
         v.push_back(r);
-        ok = file_save(path, v);
+        ok = ok && file_save(path, v);
     } else ok = ss_store(r);
     if (!ok) *err = ERROR_NO_SUCH_LOGON_SESSION_;
     return ok;

@@ -44,9 +44,27 @@ static int child(void)
     return CredWriteW(&n, 0) ? 0 : 6;
 }
 
+/* S3 (review): run_tests.sh damages credentials.dat first. The unreadable store is set aside (credentials.dat.bad-*,
+ * checked by the runner), reads find nothing, and a new credential can be written and read back. Bug: the damaged
+ * file was overwritten by the next CredWrite, every saved credential lost. */
+static int bad_store(void)
+{
+    PCREDENTIALW c = NULL; DWORD n = 0; PCREDENTIALW *all = NULL;
+    ERR(CredReadW(L"titania/kept", CRED_TYPE_GENERIC, 0, &c), ERROR_NOT_FOUND);
+    ERR(CredEnumerateW(NULL, 0, &n, &all), ERROR_NOT_FOUND);
+    CREDENTIALW w = make(CRED_TYPE_GENERIC, L"titania/after-bad", L"user", CRED_PERSIST_LOCAL_MACHINE);
+    CHECK(CredWriteW(&w, 0));
+    CHECK(CredReadW(L"titania/after-bad", CRED_TYPE_GENERIC, 0, &c) && !wcscmp(c->UserName, L"user"));
+    if (c) CredFree(c);
+    CHECK(CredDeleteW(L"titania/after-bad", CRED_TYPE_GENERIC, 0));
+    printf(fails ? "CREDMAN BADSTORE FAIL\n" : "CREDMAN BADSTORE OK\n");
+    return fails;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) return child();
+    if (argc > 1 && !strcmp(argv[1], "badstore")) return bad_store();
 
     /* clean slate (an earlier run that failed half-way) */
     static const WCHAR *const old[] = { L"titania/generic", L"titania/xproc-session", L"titania/xproc-local", L"titania/from-child",
