@@ -40,7 +40,7 @@ only for tasks on the language rules or overall architecture (day-to-day rules a
   dsound (core: device, formats, buffers), dsound_ds (3D, IDirectSound8, enumeration), dsound_capture
   (capture, duplex, COM classes, private props, exports), dsound_fx (effects, DMOs); xaudio2 (formats,
   resampler, voices, engine), xaudio2_voice (voice interfaces, IXAudio2), xaudio2_fx (XAPOs, xapofx,
-  X3DAudio, exports), xaudio2_codec; mf*, dshow*, wmvcore
+  X3DAudio, exports), xaudio2_hrtf (hrtfapo), xaudio2_codec; mf*, dshow*, wmvcore
 - gamepads.md: xinput, xusb, wgi, gameinput, winmm_joy, dinput*, joystick, hid
 - identity.md: fingerprint
 - Security (no arch file; comment at top of security.cpp): security (SIDs, tokens, privileges),

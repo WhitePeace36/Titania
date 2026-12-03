@@ -1,0 +1,338 @@
+/* xaudio2_hrtf.cpp: hrtfapo (CreateHrtfApo), the HRTF XAPO of Windows Sonic for XAudio2 2.9: a mono source
+ * rendered to two ears. A generic HRTF (spherical-head model: per-ear interaural delay and head-shadow filter)
+ * with the documented distance decay, directivity, gain and room environment. Listener frame: listener at the
+ * origin, +x right, +y up, facing -z. Process never allocates or blocks: parameters arrive through a trylock. */
+#include "xaudio2_internal.h"
+
+namespace tt_xa2 {
+
+struct HrtfPosition { float x, y, z; };
+struct HrtfOrientation { float element[9]; };   /* row-major rotation, source frame -> listener frame */
+enum { HrtfOmniDirectional, HrtfCardioid, HrtfCone };
+enum { HrtfEnvSmall, HrtfEnvMedium, HrtfEnvLarge, HrtfEnvOutdoors };
+struct HrtfDirectivity { int type; float scaling; };
+struct HrtfDirectivityCardioid { HrtfDirectivity directivity; float order; };
+struct HrtfDirectivityCone { HrtfDirectivity directivity; float innerAngle, outerAngle; };
+struct HrtfDistanceDecay { int type; float maxGain, minGain, unityGainDistance, cutoffDistance; };
+struct HrtfApoInit { HrtfDistanceDecay *distanceDecay; HrtfDirectivity *directivity; };
+
+constexpr float HRTF_MAX_GAIN_LIMIT = 12.0f, HRTF_MIN_GAIN_LIMIT = -96.0f, HRTF_MIN_UNITY_GAIN_DISTANCE = 0.05f;
+
+TT_GUID(IID_IXAPOHrtfParameters, 0x15b3cd66, 0xe9de, 0x4464, 0xb6, 0xe6, 0x2b, 0xc3, 0xcf, 0x63, 0xd4, 0x55);
+TT_GUID(CLSID_HrtfApo_, 0x7617ad6f, 0x1d94, 0x409c, 0xab, 0x73, 0x80, 0xff, 0x23, 0x0b, 0xfd, 0xcb);
+
+struct IXAPOHrtfParameters : tt::IUnknown {
+    virtual HRESULT WINAPI SetSourcePosition(const HrtfPosition *position) = 0;
+    virtual HRESULT WINAPI SetSourceOrientation(const HrtfOrientation *orientation) = 0;
+    virtual HRESULT WINAPI SetSourceGain(float gain) = 0;
+    virtual HRESULT WINAPI SetEnvironment(int environment) = 0;
+};
+
+static bool finite_(float v) { return v == v && v - v == 0; }
+static float clamp_db(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+class HrtfApo final : public tt::Com<HrtfApo, IXAPO> {
+    struct Params { float pos[3] = { 0, 0, 0 }; float rot[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 }; float gain_db = 0; int env = HrtfEnvSmall; };
+    struct Ear { float delay = 0, gain = 1, b0 = 1, b1 = 0, a1 = 0, x1 = 0, y1 = 0; };
+    static constexpr int RING = 512;   /* > the largest interaural delay (0.66 ms) at 384 kHz */
+    static constexpr int COMBS = 4;
+    /* configuration from CreateHrtfApo */
+    HrtfDistanceDecay decay_;
+    int dir_type_ = HrtfOmniDirectional;
+    float dir_scale_ = 0, dir_order_ = 1, cone_in_ = 0, cone_out_ = 0;
+    /* parameters: written under lock_ by the app, taken by Process with a trylock */
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    Params pending_, cur_;
+    bool dirty_ = false;
+    /* processing state (the engine thread only) */
+    UINT32 rate_ = 48000;
+    bool locked_ = false, primed_ = false;
+    float ring_[RING] = {};
+    unsigned wpos_ = 0;
+    Ear ear_[2];
+    std::vector<float> comb_[COMBS];
+    unsigned comb_len_[COMBS] = {}, comb_pos_[COMBS] = {};
+    float comb_lp_[COMBS] = {};
+
+    static bool mono_float(const WAVEFORMATEX *f, WORD ch)
+    {
+        if (!f || f->wBitsPerSample != 32 || f->nChannels != ch || f->nSamplesPerSec < XAUDIO2_MIN_SAMPLE_RATE || f->nSamplesPerSec > XAUDIO2_MAX_SAMPLE_RATE) return false;
+        if (f->wFormatTag == 3) return true;
+        return f->wFormatTag == 0xFFFE && f->cbSize >= 22 && ((const WAVEFORMATEXTENSIBLE *)f)->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_;
+    }
+    float distance_gain(float d) const
+    {
+        if (d >= decay_.cutoffDistance) return 0.0f;
+        float db = 20.0f * log10f(decay_.unityGainDistance / (d > 1e-6f ? d : 1e-6f));
+        db = db > decay_.maxGain ? decay_.maxGain : db < decay_.minGain ? decay_.minGain : db;
+        return db <= HRTF_MIN_GAIN_LIMIT ? 0.0f : powf(10.0f, db / 20.0f);
+    }
+    /* cos of the angle between the source's facing direction (its -z axis) and the direction to the listener */
+    float directivity(const Params &p, const float *dir) const
+    {
+        if (dir_type_ == HrtfOmniDirectional || dir_scale_ <= 0) return 1.0f;
+        const float *m = p.rot;
+        float fx = -m[2], fy = -m[5], fz = -m[8];
+        float c = -(fx * dir[0] + fy * dir[1] + fz * dir[2]);
+        c = c > 1 ? 1 : c < -1 ? -1 : c;
+        if (dir_type_ == HrtfCardioid) return (1 - dir_scale_) + dir_scale_ * powf((1 + c) * 0.5f, dir_order_);
+        float a = acosf(c), in = cone_in_ * 0.5f, out = cone_out_ * 0.5f;
+        if (a <= in) return 1.0f;
+        if (a >= out || out <= in) return 1 - dir_scale_;
+        return 1 - dir_scale_ * (a - in) / (out - in);
+    }
+    /* the target delay (samples), gain and head-shadow filter of each ear for the current parameters */
+    void targets(const Params &p, Ear *t) const
+    {
+        constexpr float a = 0.0875f, c = 343.0f, pi = 3.14159265f, theta_min = 150.0f / 180.0f * pi, alpha_min = 0.1f;
+        float d = sqrtf(p.pos[0] * p.pos[0] + p.pos[1] * p.pos[1] + p.pos[2] * p.pos[2]);
+        float dir[3] = { 0, 0, -1 };
+        if (d > 1e-6f) { dir[0] = p.pos[0] / d; dir[1] = p.pos[1] / d; dir[2] = p.pos[2] / d; }
+        /* NaturalDecay: the gain follows the distance; CustomDecay: the app's curve through SetSourceGain (in the limits) */
+        float g = decay_.type == 0 ? distance_gain(d)
+                : d >= decay_.cutoffDistance ? 0.0f
+                : powf(10.0f, clamp_db(p.gain_db, decay_.minGain, decay_.maxGain) / 20.0f);
+        g *= directivity(p, dir);
+        float beta = (float)rate_ / (c / a);
+        for (int e = 0; e < 2; e++) {
+            float cs = e ? dir[0] : -dir[0];   /* cos of the angle from this ear's axis */
+            cs = cs > 1 ? 1 : cs < -1 ? -1 : cs;
+            float th = acosf(cs);
+            float itd = th < pi / 2 ? -cs : th - pi / 2;   /* Brown-Duda, plus a/c so it is never negative */
+            t[e].delay = (itd + 1.0f) * a / c * (float)rate_;
+            float alpha = (1 + alpha_min / 2) + (1 - alpha_min / 2) * cosf(th / theta_min * pi);
+            t[e].b0 = (1 + alpha * beta) / (1 + beta);
+            t[e].b1 = (1 - alpha * beta) / (1 + beta);
+            t[e].a1 = (1 - beta) / (1 + beta);
+            t[e].gain = g;
+        }
+    }
+    void tune_room(int env)
+    {
+        static const float base_ms[COMBS] = { 11.3f, 13.1f, 14.9f, 16.7f }, scale[4] = { 1.0f, 1.8f, 3.0f, 0 };
+        for (int i = 0; i < COMBS; i++) {
+            unsigned n = (unsigned)(base_ms[i] * scale[env] * (float)rate_ / 1000.0f);
+            comb_len_[i] = n < 1 ? 1 : n > comb_[i].size() ? (unsigned)comb_[i].size() : n;
+            if (comb_pos_[i] >= comb_len_[i]) comb_pos_[i] = 0;
+        }
+    }
+public:
+    HrtfApo(const HrtfDistanceDecay &dd, const HrtfDirectivity *dir) : decay_(dd)
+    {
+        if (!dir) return;
+        dir_type_ = dir->type; dir_scale_ = dir->scaling;
+        if (dir->type == HrtfCardioid) dir_order_ = ((const HrtfDirectivityCardioid *)dir)->order;
+        if (dir->type == HrtfCone) { cone_in_ = ((const HrtfDirectivityCone *)dir)->innerAngle; cone_out_ = ((const HrtfDirectivityCone *)dir)->outerAngle; }
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    /* one parameter change, atomic against other setters */
+    template <class F> HRESULT update(F f)
+    {
+        tt::ScopedLock l(lock_);
+        f(pending_);
+        dirty_ = true;
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetRegistrationProperties(XAPO_REGISTRATION_PROPERTIES **out) override
+    {
+        if (!out) return E_POINTER;
+        auto *p = (XAPO_REGISTRATION_PROPERTIES *)tt_heap_alloc(sizeof(XAPO_REGISTRATION_PROPERTIES), true);
+        p->clsid = CLSID_HrtfApo_;
+        static const char name[] = "HrtfApo";
+        for (int i = 0; name[i]; i++) p->FriendlyName[i] = (WCHAR)name[i];
+        p->MajorVersion = 1; p->Flags = XAPO_FLAG_FRAMERATE_MUST_MATCH | XAPO_FLAG_BITSPERSAMPLE_MUST_MATCH;
+        p->MinInputBufferCount = p->MaxInputBufferCount = p->MinOutputBufferCount = p->MaxOutputBufferCount = 1;
+        *out = p;
+        return S_OK;
+    }
+    /* as CXAPOBase: a format that does not fit gets the nearest one (float32, this side's channels, the other side's
+     * rate when it gives one) */
+    static HRESULT check_fmt(const WAVEFORMATEX *other, const WAVEFORMATEX *f, WORD ch, WAVEFORMATEX **supported)
+    {
+        if (supported) *supported = nullptr;
+        if (!f) return E_POINTER;
+        bool rate_ok = !other || other->nSamplesPerSec == f->nSamplesPerSec;
+        if (mono_float(f, ch) && rate_ok) return S_OK;
+        if (supported) {
+            auto *n = (WAVEFORMATEX *)tt_heap_alloc(sizeof(WAVEFORMATEX), true);
+            UINT32 rate = other ? other->nSamplesPerSec : f->nSamplesPerSec;
+            if (rate < XAUDIO2_MIN_SAMPLE_RATE || rate > XAUDIO2_MAX_SAMPLE_RATE) rate = 48000;
+            n->wFormatTag = 3; n->nChannels = ch; n->nSamplesPerSec = rate; n->wBitsPerSample = 32;
+            n->nBlockAlign = (WORD)(4 * ch); n->nAvgBytesPerSec = rate * 4 * ch;
+            *supported = n;
+        }
+        return XAPO_E_FORMAT_UNSUPPORTED;
+    }
+    HRESULT WINAPI IsInputFormatSupported(const WAVEFORMATEX *out, const WAVEFORMATEX *in, WAVEFORMATEX **supported) override
+    {
+        return check_fmt(out, in, 1, supported);
+    }
+    HRESULT WINAPI IsOutputFormatSupported(const WAVEFORMATEX *in, const WAVEFORMATEX *out, WAVEFORMATEX **supported) override
+    {
+        return check_fmt(in, out, 2, supported);
+    }
+    HRESULT WINAPI Initialize(const void *, UINT32) override { return S_OK; }
+    HRESULT WINAPI LockForProcess(UINT32 nin, const XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS *in, UINT32 nout, const XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS *out) override
+    {
+        if (nin != 1 || nout != 1 || !in || !out) return E_INVALIDARG;
+        if (!mono_float(in->pFormat, 1) || !mono_float(out->pFormat, 2) || in->pFormat->nSamplesPerSec != out->pFormat->nSamplesPerSec)
+            return XAPO_E_FORMAT_UNSUPPORTED;
+        rate_ = in->pFormat->nSamplesPerSec;
+        for (int i = 0; i < COMBS; i++) comb_[i].assign((size_t)(16.7f * 3.0f * (float)rate_ / 1000.0f) + 2, 0.0f);   /* the Large room */
+        {   /* not real time: the current parameters and the room for this rate, before the first Process */
+            tt::ScopedLock l(lock_);
+            cur_ = pending_;
+            dirty_ = false;
+        }
+        tune_room(cur_.env);
+        locked_ = true;
+        Reset();
+        return S_OK;
+    }
+    void WINAPI UnlockForProcess() override { locked_ = false; }
+    void WINAPI Reset() override
+    {
+        memset(ring_, 0, sizeof ring_);
+        wpos_ = 0;
+        primed_ = false;
+        for (int i = 0; i < COMBS; i++) { std::fill(comb_[i].begin(), comb_[i].end(), 0.0f); comb_pos_[i] = 0; comb_lp_[i] = 0; }
+        for (Ear &e : ear_) e.x1 = e.y1 = 0;
+    }
+    UINT32 WINAPI CalcInputFrames(UINT32 n) override { return n; }
+    UINT32 WINAPI CalcOutputFrames(UINT32 n) override { return n; }
+    void WINAPI Process(UINT32, const XAPO_PROCESS_BUFFER_PARAMETERS *in, UINT32, XAPO_PROCESS_BUFFER_PARAMETERS *out, BOOL enabled) override
+    {
+        if (!in || !out || !out->pBuffer) return;
+        UINT32 n = in->ValidFrameCount;
+        const float *s = in->BufferFlags == 1 /* XAPO_BUFFER_VALID */ ? (const float *)in->pBuffer : nullptr;
+        float *o = (float *)out->pBuffer;
+        out->ValidFrameCount = n;
+        out->BufferFlags = 1;
+        if (!enabled || !locked_) {   /* the dry source on both ears */
+            for (UINT32 i = 0; i < n; i++) o[2 * i] = o[2 * i + 1] = s ? s[i] : 0.0f;
+            return;
+        }
+        if (pthread_mutex_trylock(&lock_) == 0) {   /* never wait for the app here: a busy lock keeps the last parameters */
+            bool changed = dirty_;
+            if (changed) { cur_ = pending_; dirty_ = false; }
+            pthread_mutex_unlock(&lock_);
+            if (changed) tune_room(cur_.env);
+        }
+        Ear t[2];
+        targets(cur_, t);
+        if (!primed_) { for (int e = 0; e < 2; e++) { ear_[e].delay = t[e].delay; ear_[e].gain = t[e].gain; } primed_ = true; }
+        static const float fb[4] = { 0.55f, 0.7f, 0.8f, 0 }, wet[4] = { 0.10f, 0.16f, 0.22f, 0 };
+        float rfb = fb[cur_.env], rwet = wet[cur_.env] * 0.5f;
+        float inv = n ? 1.0f / (float)n : 0;
+        for (int e = 0; e < 2; e++) { ear_[e].b0 = t[e].b0; ear_[e].b1 = t[e].b1; ear_[e].a1 = t[e].a1; }
+        for (UINT32 i = 0; i < n; i++) {
+            float x = s ? s[i] : 0.0f;
+            ring_[wpos_ & (RING - 1)] = x;
+            float f = (float)(i + 1) * inv, room_in = 0;
+            for (int e = 0; e < 2; e++) {
+                Ear &er = ear_[e];
+                float d = er.delay + (t[e].delay - er.delay) * f, g = er.gain + (t[e].gain - er.gain) * f;
+                float rp = (float)(wpos_ & (RING - 1)) + (float)RING - d;   /* small values: exact after hours of playback */
+                int ip = (int)rp;   /* rp > 0 */
+                float fr = rp - (float)ip;
+                float v = ring_[(unsigned)ip & (RING - 1)] * (1 - fr) + ring_[(unsigned)(ip + 1) & (RING - 1)] * fr;
+                float y = er.b0 * v + er.b1 * er.x1 - er.a1 * er.y1;
+                er.x1 = v; er.y1 = y;
+                o[2 * i + e] = y * g;
+                room_in += x * g * 0.5f;
+            }
+            wpos_++;
+            if (rwet > 0) {
+                float l = 0, r = 0;
+                for (int c = 0; c < COMBS; c++) {
+                    if (comb_pos_[c] >= comb_[c].size()) comb_pos_[c] = 0;
+                    float &cell = comb_[c][comb_pos_[c]], y = cell;
+                    comb_lp_[c] = y * 0.7f + comb_lp_[c] * 0.3f;   /* damping */
+                    float w = room_in + comb_lp_[c] * rfb;
+                    cell = fabsf(w) < 1e-15f ? 0.0f : w;   /* no denormals while the tail dies away */
+                    if (++comb_pos_[c] >= comb_len_[c]) comb_pos_[c] = 0;
+                    (c & 1 ? r : l) += y;
+                }
+                o[2 * i] += l * rwet; o[2 * i + 1] += r * rwet;
+            }
+        }
+        for (int e = 0; e < 2; e++) { ear_[e].delay = t[e].delay; ear_[e].gain = t[e].gain; }
+        /* denormal guard for the filters and combs during silence */
+        for (Ear &e : ear_) { if (fabsf(e.y1) < 1e-20f) e.y1 = 0; }
+        for (int c = 0; c < COMBS; c++) if (fabsf(comb_lp_[c]) < 1e-20f) comb_lp_[c] = 0;
+    }
+};
+
+/* IXAPOHrtfParameters (tear-off) */
+class HrtfParams final : public tt::Com<HrtfParams, IXAPOHrtfParameters> {
+    HrtfApo *d_;
+public:
+    explicit HrtfParams(HrtfApo *d) : d_(d) { d_->AddRef(); }
+    ~HrtfParams() { d_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (out && iid == IID_IXAPOHrtfParameters) { AddRef(); *out = this; return S_OK; }
+        return d_->QueryInterface(iid, out);
+    }
+    HRESULT WINAPI SetSourcePosition(const HrtfPosition *p) override
+    {
+        if (!p) return E_POINTER;
+        if (!finite_(p->x) || !finite_(p->y) || !finite_(p->z)) return E_INVALIDARG;
+        return d_->update([&](auto &v) { v.pos[0] = p->x; v.pos[1] = p->y; v.pos[2] = p->z; });
+    }
+    HRESULT WINAPI SetSourceOrientation(const HrtfOrientation *o) override
+    {
+        if (!o) return E_POINTER;
+        for (float f : o->element) if (!finite_(f)) return E_INVALIDARG;
+        return d_->update([&](auto &v) { memcpy(v.rot, o->element, sizeof v.rot); });
+    }
+    HRESULT WINAPI SetSourceGain(float gain) override
+    {
+        if (!(gain >= HRTF_MIN_GAIN_LIMIT && gain <= HRTF_MAX_GAIN_LIMIT)) return E_INVALIDARG;
+        return d_->update([&](auto &v) { v.gain_db = gain; });
+    }
+    HRESULT WINAPI SetEnvironment(int env) override
+    {
+        if (env < HrtfEnvSmall || env > HrtfEnvOutdoors) return E_INVALIDARG;
+        return d_->update([&](auto &v) { v.env = env; });
+    }
+};
+
+HRESULT WINAPI HrtfApo::QueryInterface(const GUID &iid, void **out)
+{
+    if (out && iid == IID_IXAPOHrtfParameters) { *out = static_cast<IXAPOHrtfParameters *>(new HrtfParams(this)); return S_OK; }
+    return qi(iid, out, { &IID_IXAPO });
+}
+
+/* the documented limits; NULL members (or a NULL init) take the defaults: natural decay, +12/-96 dB, unity
+ * gain at 1 m, no cutoff; omnidirectional */
+static HRESULT WINAPI tt_CreateHrtfApo(const HrtfApoInit *init, IXAPO **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    HrtfDistanceDecay dd = { 0, HRTF_MAX_GAIN_LIMIT, HRTF_MIN_GAIN_LIMIT, 1.0f, 3.402823466e+38f };
+    const HrtfDirectivity *dir = init ? init->directivity : nullptr;
+    if (init && init->distanceDecay) {
+        dd = *init->distanceDecay;
+        if ((dd.type != 0 && dd.type != 1) || !(dd.maxGain <= HRTF_MAX_GAIN_LIMIT && dd.maxGain >= HRTF_MIN_GAIN_LIMIT) ||
+            !(dd.minGain >= HRTF_MIN_GAIN_LIMIT && dd.minGain <= dd.maxGain) || !(dd.unityGainDistance >= HRTF_MIN_UNITY_GAIN_DISTANCE) ||
+            !(dd.cutoffDistance > dd.unityGainDistance))
+            return E_INVALIDARG;
+    }
+    if (dir) {
+        if (dir->type < HrtfOmniDirectional || dir->type > HrtfCone || !(dir->scaling >= 0 && dir->scaling <= 1)) return E_INVALIDARG;
+        if (dir->type == HrtfCardioid && !(((const HrtfDirectivityCardioid *)dir)->order > 0 &&
+                                         ((const HrtfDirectivityCardioid *)dir)->order <= 32)) return E_INVALIDARG;
+        if (dir->type == HrtfCone) {
+            auto *c = (const HrtfDirectivityCone *)dir;
+            if (!(c->innerAngle >= 0 && c->innerAngle <= c->outerAngle && c->outerAngle <= 6.2831853f)) return E_INVALIDARG;
+        }
+    }
+    *out = new HrtfApo(dd, dir);
+    return S_OK;
+}
+
+TT_EXPORTS("hrtfapo", hrtfapo, TT_X(CreateHrtfApo))
+
+} /* namespace tt_xa2 */

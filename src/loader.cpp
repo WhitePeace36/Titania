@@ -202,7 +202,8 @@ static const char *builtin_group(const char *lname /* lowercase, no .dll */)
     /* DirectDraw (src/ddraw.cpp): a native ddraw.dll (d7vk, cnc-ddraw, a game's own) wins; d7vk loads the DirectDraw
      * it sits on as ddraw_.dll, then as system32\ddraw.dll */
     if (!strcmp(lname, "ddraw") || !strcmp(lname, "ddraw_")) return "ddraw";
-    if (!strcmp(lname, "xaudio2_8") || !strcmp(lname, "xaudio2_9") || !strcmp(lname, "xaudio2_9redist")) return "user32";   /* src/xaudio2.cpp */
+    if (!strcmp(lname, "xaudio2_8") || !strcmp(lname, "xaudio2_9") || !strcmp(lname, "xaudio2_9redist") ||
+        !strcmp(lname, "hrtfapo")) return "user32";   /* src/xaudio2.cpp, src/xaudio2_hrtf.cpp */
     for (const auto &b : builtins) if (!strcmp(lname, b.name)) return b.group;
     return NULL;
 }

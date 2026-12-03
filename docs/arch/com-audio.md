@@ -181,6 +181,11 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
 - xapofx (`CreateFX` in xapofx1_0-1_5 and xaudio2_8/2_9, by either generation's CLSIDs): FXEQ (four
   peaking bands), FXEcho (with `FXECHO_INITDATA`), FXMasteringLimiter (loudness gain, instant-attack
   peak limiting below -0.1 dBFS) and FXReverb, as in-place XAPOs.
+- hrtfapo (`src/xaudio2_hrtf.cpp`, `CreateHrtfApo`): the HRTF XAPO (mono in, stereo out) with a generic
+  spherical-head HRTF (per-ear interaural delay and head-shadow filter), the documented distance decay,
+  cardioid/cone directivity, source gain and a small room per environment; parameters reach the engine
+  thread through a trylock (no waiting, no allocation per quantum). The undocumented exports
+  (`IsHrtfApoAvailable`, `CreateHrtfApoWithDatasetType`, `CreateHrtfEngineFactory`, `GetHrtfEngineMinFrameCount`) are not exported.
 - Not yet: ducking, spatial audio (`ISpatialAudioClient`), PipeWire device Routes (hardware sinks get
   their node volume).
 
