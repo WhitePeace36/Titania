@@ -8,7 +8,8 @@
  *   debugapi.exe child attach  waits to be attached to and detached from
  *   debugapi.exe child sleep   sleeps 1.5 s, exits 7
  *   debugapi.exe mid K         debugs "child sleep" and ends without detaching, kill-on-exit K; exits with its pid
- *   debugapi.exe child holdlock|hostile V F|lowattach P|breakfail|replylater   the debuggees of review 157's fixes */
+ *   debugapi.exe child holdlock|hostile V F|lowattach P|breakfail|replylater   the debuggees of review 157's fixes
+ *   debugapi.exe child freeze  the debuggee of a debugger's freeze (test_freeze) */
 #include <stdio.h>
 #include <wchar.h>
 #include <stdlib.h>
@@ -163,6 +164,30 @@ static int child_replylater(void)
     WaitForSingleObject(t, 20000);
     CloseHandle(t);
     return 3;
+}
+/* a debugger's freeze is not the threads' suspend count (topic 183): a spinning thread and a hidden thread created
+ * suspended; the debugger works on both during an OUTPUT_DEBUG_STRING event and sends them on (test_freeze) */
+static volatile LONG frz_count, frz_redirected, frz_late_ran;
+static DWORD WINAPI frz_spin(void *p) { (void)p; for (;;) InterlockedIncrement(&frz_count); }
+static DWORD WINAPI frz_late(void *p) { (void)p; InterlockedExchange(&frz_late_ran, 1); return 0; }
+static DWORD WINAPI frz_late2(void *p) { InterlockedExchange(&frz_late_ran, (LONG)(ULONG_PTR)p); return 0; }
+__attribute__((noinline, used)) static void frz_redirect(void) { InterlockedExchange(&frz_redirected, 1); for (;;) Sleep(1000); }
+static int child_freeze(void)
+{
+    NTSTATUS (WINAPI *nsit)(HANDLE, int, void *, ULONG) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtSetInformationThread");
+    DWORD spin_tid, late_tid, idle_tid;
+    HANDLE spin = CreateThread(NULL, 0, frz_spin, NULL, 0, &spin_tid);
+    HANDLE late = CreateThread(NULL, 0, frz_late, (void *)2, CREATE_SUSPENDED, &late_tid);
+    HANDLE idle = CreateThread(NULL, 0, frz_late, NULL, CREATE_SUSPENDED, &idle_tid);   /* (never started: its initial context) */
+    if (!spin || !late || !idle || !nsit || nsit(late, 0x11 /* ThreadHideFromDebugger */, NULL, 0)) return 100;   /* (no event of its own to wait in) */
+    while (frz_count < 1000) Sleep(1);
+    char msg[256];
+    snprintf(msg, sizeof msg, "freeze %lu %lu %lu %p %p %p %p %p", spin_tid, late_tid, idle_tid, (void *)&frz_count, (void *)&frz_late_ran,
+             (void *)&frz_redirected, (void *)frz_redirect, (void *)frz_late2);
+    OutputDebugStringA(msg);
+    for (int i = 0; i < 500 && !(frz_late_ran && frz_redirected); i++) Sleep(10);
+    /* 1: the late thread never ran; 3: it ran, but not the start routine its changed initial context named */
+    return frz_late_ran == 2 ? frz_redirected ? 0 : 2 : frz_late_ran ? 3 : 1;
 }
 /* a debugger that ends without detaching */
 static int mid(int kill)
@@ -847,6 +872,95 @@ static void test_reply_later_suspended(void)
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
 }
 
+/* topic 183: during an event the debuggee is frozen apart from its threads' suspend counts, as on Windows: SuspendThread
+ * returns 0 and ResumeThread the count without the freeze, and neither lets a thread run before ContinueDebugEvent; a
+ * thread that starts meanwhile stays frozen; Get/SetThreadContext work on a frozen thread. Bug: the freeze was a
+ * SuspendThread of each thread (SuspendThread returned 1, a ResumeThread let the thread run). */
+struct frz { int seen; };
+static DWORD frz_ev(DEBUG_EVENT *ev, void *p)
+{
+    struct frz *f = p;
+    char buf[256] = { 0 };
+    if (ev->dwDebugEventCode != OUTPUT_DEBUG_STRING_EVENT || ev->u.DebugString.fUnicode) return 0;
+    HANDLE hp = OpenProcess(PROCESS_VM_READ, FALSE, ev->dwProcessId);
+    SIZE_T got = 0;
+    if (!hp || !ReadProcessMemory(hp, ev->u.DebugString.lpDebugStringData, buf, sizeof buf - 1, &got) || strncmp(buf, "freeze ", 7)) {
+        if (hp) CloseHandle(hp);
+        return 0;
+    }
+    f->seen++;
+    unsigned long spin_tid = 0, late_tid = 0, idle_tid = 0;
+    void *count = NULL, *late_ran = NULL, *redirected = NULL, *redirect = NULL, *late2 = NULL;
+    CHECK(sscanf(buf, "freeze %lu %lu %lu %p %p %p %p %p", &spin_tid, &late_tid, &idle_tid, &count, &late_ran, &redirected, &redirect, &late2) == 8);
+    HANDLE spin = OpenThread(THREAD_ALL_ACCESS, FALSE, spin_tid), late = OpenThread(THREAD_ALL_ACCESS, FALSE, late_tid);
+    HANDLE idle = OpenThread(THREAD_ALL_ACCESS, FALSE, idle_tid);
+    CHECK(spin != NULL && late != NULL && idle != NULL);
+    LONG c1 = -1, c2 = -2, ran = -1;
+    /* the spinning thread: the freeze is not in its suspend count */
+    CHECK(SuspendThread(spin) == 0);
+    CHECK(SuspendThread(spin) == 1);
+    CHECK(ResumeThread(spin) == 2);
+    CHECK(ResumeThread(spin) == 1);
+    CHECK(ResumeThread(spin) == 0);   /* not suspended: no change, still frozen */
+    CHECK(read_mem(hp, count, &c1, sizeof c1));
+    Sleep(200);
+    CHECK(read_mem(hp, count, &c2, sizeof c2));
+    CHECK(c1 == c2);
+    if (c1 != c2) printf("freeze: the thread ran after ResumeThread (%ld -> %ld)\n", c1, c2);
+    /* its context, frozen and not suspended: where it goes on after the continue */
+    CONTEXT c = { 0 };
+    c.ContextFlags = CONTEXT_FULL;
+    CHECK(GetThreadContext(spin, &c));
+    CHECK(PC(c) != 0);
+#ifdef _WIN64
+    c.Rsp = ((c.Rsp - 512) & ~(DWORD64)15) - 8;
+#else
+    c.Esp = ((c.Esp - 512) & ~(DWORD)15) - 4;
+#endif
+    PC(c) = (ULONG_PTR)redirect;
+    CHECK(SetThreadContext(spin, &c));
+    CONTEXT d = { 0 };
+    d.ContextFlags = CONTEXT_FULL;
+    CHECK(GetThreadContext(spin, &d));
+    CHECK(PC(d) == (ULONG_PTR)redirect);
+    /* the hidden thread created suspended, released during the event: it does not start before the continue */
+    CHECK(ResumeThread(late) == 1);
+    CHECK(SuspendThread(late) == 0);
+    CHECK(ResumeThread(late) == 1);
+    Sleep(200);
+    CHECK(read_mem(hp, late_ran, &ran, sizeof ran));
+    CHECK(ran == 0);
+    CHECK(read_mem(hp, count, &c1, sizeof c1));
+    CHECK(c1 == c2);
+    /* held before its start, it shows the initial context of a thread that has not started (as idle's), and a changed
+     * one is what it starts with: another start routine (bug: Titania's start code showed, review 183 M1) */
+    CONTEXT li = { 0 }, ii = { 0 };
+    li.ContextFlags = ii.ContextFlags = CONTEXT_FULL;
+    CHECK(GetThreadContext(late, &li));
+    CHECK(GetThreadContext(idle, &ii));
+    CHECK(PC(li) == PC(ii) && PC(ii) != 0);
+    if (PC(li) != PC(ii)) printf("freeze: held thread at %p, not started one at %p\n", (void *)(ULONG_PTR)PC(li), (void *)(ULONG_PTR)PC(ii));
+#ifdef _WIN64
+    li.Rcx = (DWORD64)(ULONG_PTR)late2;
+#else
+    li.Eax = (DWORD)(ULONG_PTR)late2;
+#endif
+    CHECK(SetThreadContext(late, &li));
+    CloseHandle(spin); CloseHandle(late); CloseHandle(idle); CloseHandle(hp);
+    return 0;
+}
+static void test_freeze(void)
+{
+    PROCESS_INFORMATION pi;
+    struct frz f = { 0 };
+    CHECK(start_child("child freeze", DEBUG_ONLY_THIS_PROCESS, &pi) != NULL);
+    if (!pi.hProcess) return;
+    DWORD code = debug_loop(&pi, frz_ev, &f);
+    CHECK(f.seen == 1 && code == 0);   /* 1, 3: the late thread never ran or not as its context said; 2: the redirected context was not used */
+    if (f.seen != 1 || code) printf("freeze: seen %d, exit %lu\n", f.seen, code);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+}
+
 /* L4: OpenThread of another process's thread gets the rights asked for (bug: every handle could do everything) */
 static void test_open_thread_access(void)
 {
@@ -1003,6 +1117,7 @@ int main(int argc, char **argv)
         if (!strcmp(argv[2], "lowattach") && argc >= 4) return child_lowattach((DWORD)atoi(argv[3]));
         if (!strcmp(argv[2], "breakfail")) return child_breakfail();
         if (!strcmp(argv[2], "replylater")) return child_replylater();
+        if (!strcmp(argv[2], "freeze")) return child_freeze();
         return 99;
     }
     if (argc >= 3 && !strcmp(argv[1], "mid")) return mid(atoi(argv[2]));
@@ -1018,6 +1133,7 @@ int main(int argc, char **argv)
     test_low_attach();
     test_breakin_fails();
     test_reply_later_suspended();
+    test_freeze();
     test_open_thread_access();
     if (find_other()) test_cross(); else printf("(no %s debugapi.exe beside this one: cross-architecture skipped)\n", sizeof(void *) == 8 ? "32-bit" : "64-bit");
     CHECK(!IsDebuggerPresent());
