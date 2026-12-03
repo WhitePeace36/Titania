@@ -190,16 +190,10 @@ static void split_params(const std::u16string &p, std::vector<std::u16string> *o
         end->push_back(i);
     }
 }
-/* HKCR as Windows merges it: HKCU\Software\Classes before HKLM\Software\Classes (review F5: per-user
- * protocol and file type registrations, as Discord, Epic or a per-user browser make them, were ignored) */
-static bool cr_str(const std::u16string &sub, const char16_t *name, std::u16string *out)
-{
-    return reg_str(HKCU_, u"Software\\Classes\\" + sub, name, out) || reg_str(HKCR_, sub, name, out);
-}
-static bool cr_verb(const std::u16string &cls, const std::u16string &verb, std::u16string *cmd)
-{
-    return class_verb(HKCU_, u"Software\\Classes\\" + cls, verb, cmd) || class_verb(HKCR_, cls, verb, cmd);
-}
+/* HKCR, which is Windows' merged view of HKCU\Software\Classes over HKLM\Software\Classes (src/registry.cpp; review F5:
+ * per-user protocol and file type registrations, as Discord, Epic or a per-user browser make them) */
+static bool cr_str(const std::u16string &sub, const char16_t *name, std::u16string *out) { return reg_str(HKCR_, sub, name, out); }
+static bool cr_verb(const std::u16string &cls, const std::u16string &verb, std::u16string *cmd) { return class_verb(HKCR_, cls, verb, cmd); }
 
 /* what the directives of a verb's command stand for */
 struct ArgCtx { std::u16string file, params, dir; int show; };

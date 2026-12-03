@@ -1493,6 +1493,19 @@ static void test_assoc(void)
         p = (WCHAR *)1; CHECK(SHStrDupW(NULL, &p) == E_INVALIDARG && p == NULL);
         CHECK(SHStrDupA("x", NULL) == E_INVALIDARG);
     }
+    /* per-user associations (HKCU\Software\Classes) through HKCR's merged view (review K2.6: HKCR was HKLM's alone):
+     * a type only the user registered, and a user verb next to the machine's verbs of the same ProgID */
+    SHDeleteKeyA(HKEY_CURRENT_USER, "Software\\Classes\\.ttuassoc"); SHDeleteKeyA(HKEY_CURRENT_USER, "Software\\Classes\\TitaniaUAssoc.File");
+    set_sz(HKEY_CURRENT_USER, "Software\\Classes\\.ttuassoc", NULL, "TitaniaUAssoc.File");
+    set_sz(HKEY_CURRENT_USER, "Software\\Classes\\TitaniaUAssoc.File\\shell\\open\\command", NULL, "user.exe %1");
+    n = MAX_PATH; CHECK(AssocQueryStringA(0, ASSOCSTR_COMMAND, ".ttuassoc", "open", a, &n) == S_OK && !strcmp(a, "user.exe %1"));
+    n = MAX_PATH; CHECK(AssocQueryStringA(0, ASSOCSTR_PROGID, ".ttuassoc", NULL, a, &n) == S_OK && !strcmp(a, "TitaniaUAssoc.File"));
+    n = MAX_PATH; CHECK(AssocQueryStringA(0, ASSOCSTR_COMMAND, ".ttuassoc", "print", a, &n) == NOT_FOUND);   /* a verb neither half has */
+    set_sz(HKEY_CURRENT_USER, "Software\\Classes\\TitaniaAssoc.File\\shell\\edit\\command", NULL, "useredit.exe %1");
+    n = MAX_PATH; CHECK(AssocQueryStringA(0, ASSOCSTR_COMMAND, ".ttassoc", "edit", a, &n) == S_OK && !strcmp(a, "useredit.exe %1"));
+    n = MAX_PATH; CHECK(AssocQueryStringA(0, ASSOCSTR_COMMAND, ".ttassoc", "open", a, &n) == S_OK && !strcmp(a, cmd));   /* the machine's */
+    SHDeleteKeyA(HKEY_CURRENT_USER, "Software\\Classes\\.ttuassoc"); SHDeleteKeyA(HKEY_CURRENT_USER, "Software\\Classes\\TitaniaUAssoc.File");
+    SHDeleteKeyA(HKEY_CURRENT_USER, "Software\\Classes\\TitaniaAssoc.File");
     SHDeleteKeyA(HKEY_CLASSES_ROOT, ".ttassoc"); SHDeleteKeyA(HKEY_CLASSES_ROOT, "TitaniaAssoc.File"); SHDeleteKeyA(HKEY_CLASSES_ROOT, "Applications\\ttapp.exe");
 }
 

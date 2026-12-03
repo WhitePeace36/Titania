@@ -280,19 +280,15 @@ void guid_key(const GUID &g, WCHAR *out, const char *prefix, const char *suffix)
     for (int i = 0;; i++) { out[i] = (WCHAR)(unsigned char)b[i]; if (!b[i]) break; }
 }
 typedef LONG (WINAPI *reggetvalue_t)(HKEY, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
-/* the default value of Software\Classes\CLSID\{clsid}\<sub>, per-user registrations first */
+/* the default value of HKCR\CLSID\{clsid}\<sub>: the merged view, per-user registrations first (src/registry.cpp) */
 bool class_value(const GUID &clsid, const char *sub, WCHAR *out, DWORD bytes)
 {
     static reggetvalue_t rgv;
     if (!rgv) rgv = api<reggetvalue_t>("advapi32", "RegGetValueW");
     WCHAR key[160];
-    guid_key(clsid, key, "Software\\Classes\\CLSID\\", sub);
-    const HKEY roots[2] = { (HKEY)(ULONG_PTR)0x80000001 /* HKCU */, (HKEY)(ULONG_PTR)0x80000002 /* HKLM */ };
-    for (HKEY r : roots) {
-        DWORD n = bytes;
-        if (!rgv(r, key, nullptr, 0x2 /* RRF_RT_REG_SZ: REG_EXPAND_SZ comes back expanded */, nullptr, out, &n) && out[0]) return true;
-    }
-    return false;
+    guid_key(clsid, key, "CLSID\\", sub);
+    DWORD n = bytes;
+    return !rgv((HKEY)(ULONG_PTR)0x80000000 /* HKCR */, key, nullptr, 0x2 /* RRF_RT_REG_SZ: REG_EXPAND_SZ comes back expanded */, nullptr, out, &n) && out[0];
 }
 }
 bool tt_com_class_value(const GUID &clsid, const char *sub, WCHAR *out, DWORD bytes) { return class_value(clsid, sub, out, bytes); }

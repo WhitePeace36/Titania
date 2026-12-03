@@ -204,6 +204,30 @@ static void test_inproc_servers(void)
     CHECK_HR(CoCreateInstance(&CLSID_Local, NULL, CLSCTX_LOCAL_SERVER, &IID_IUnknown, (void **)&a), CO_E_SERVER_EXEC_FAILURE);
     CHECK_HR(CoCreateInstance(&CLSID_Local, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&a), REGDB_E_CLASSNOTREG);
 
+    /* HKCR's merged view (review K2.6): the per-user registration hides a broken machine one, and a ProgID
+     * registered per user (HKCU\Software\Classes\<ProgID>\CLSID) resolves (before: HKCR was HKLM's alone) */
+    {
+        WCHAR g[40]; char key[200], ga[40]; CLSID c;
+        StringFromGUID2(&CLSID_TestAdd, g, 40);
+        WideCharToMultiByte(CP_ACP, 0, g, -1, ga, sizeof ga, NULL, NULL);
+        snprintf(key, sizeof key, "Software\\Classes\\CLSID\\%s\\InprocServer32", ga);
+        CHECK(RegSetKeyValueA(HKEY_LOCAL_MACHINE, key, NULL, REG_SZ, "C:\\no\\such\\machine.dll", 24) == ERROR_SUCCESS);
+        a = NULL;
+        CHECK_HR(CoCreateInstance(&CLSID_TestAdd, NULL, CLSCTX_INPROC_SERVER, &IID_ITestAdd, (void **)&a), S_OK);
+        if (a) { CHECK(a->vt->Add(a, 20, 22) == 42); a->vt->Release(a); }
+        CHECK(RegSetKeyValueA(HKEY_CURRENT_USER, "Software\\Classes\\Titania.TestAdd.1\\CLSID", NULL, REG_SZ, ga, (DWORD)strlen(ga) + 1) == ERROR_SUCCESS);
+        memset(&c, 0, sizeof c);
+        CHECK_HR(CLSIDFromProgID(L"Titania.TestAdd.1", &c), S_OK);
+        CHECK(IsEqualGUID(&c, &CLSID_TestAdd));
+        a = NULL;
+        CHECK_HR(CoCreateInstance(&c, NULL, CLSCTX_INPROC_SERVER, &IID_ITestAdd, (void **)&a), S_OK);
+        if (a) a->vt->Release(a);
+        CHECK_HR(CLSIDFromProgID(L"Titania.NoSuchProgId.1", &c), CO_E_CLASSSTRING);
+        snprintf(key, sizeof key, "Software\\Classes\\CLSID\\%s", ga);
+        RegDeleteTreeA(HKEY_LOCAL_MACHINE, key);
+        RegDeleteTreeA(HKEY_CURRENT_USER, "Software\\Classes\\Titania.TestAdd.1");
+    }
+
     CoFreeUnusedLibraries();
     delete_class(&CLSID_TestAdd); delete_class(&CLSID_Alias); delete_class(&CLSID_Missing);
     delete_class(&CLSID_NoExport); delete_class(&CLSID_Local);

@@ -1361,20 +1361,17 @@ bool local_service(const GUID &clsid, WCHAR *out, DWORD bytes)
         WCHAR key[160], name[32];
         tt_utf8_to_utf16(k.c_str(), -1, key, 160);
         tt_utf8_to_utf16(v, -1, name, 32);
-        for (LONG root : { (LONG)0x80000001 /* HKCU */, (LONG)0x80000002 /* HKLM */ }) {
-            DWORD n = size;
-            if (!fn<rgv_t>("advapi32", "RegGetValueW")((void *)(intptr_t)root, key, name, 2 /* RRF_RT_REG_SZ */, nullptr, buf, &n) && buf[0]) return true;
-        }
-        return false;
+        DWORD n = size;   /* HKCR: the merged view, per-user registrations first */
+        return !fn<rgv_t>("advapi32", "RegGetValueW")((void *)(intptr_t)(LONG)0x80000000, key, name, 2 /* RRF_RT_REG_SZ */, nullptr, buf, &n) && buf[0];
     };
     char g[40]; guid_str(clsid, g);
     WCHAR appid[64];
-    if (!get(std::string("Software\\Classes\\CLSID\\") + g, "AppID", appid, sizeof appid) || appid[0] != '{') return false;
+    if (!get(std::string("CLSID\\") + g, "AppID", appid, sizeof appid) || appid[0] != '{') return false;
     char a8[64];
     size_t i = 0;
     for (; appid[i] && i < 63; i++) a8[i] = (char)appid[i];
     a8[i] = 0;
-    return get(std::string("Software\\Classes\\AppID\\") + a8, "LocalService", out, bytes);
+    return get(std::string("AppID\\") + a8, "LocalService", out, bytes);
 }
 /* a class served by a Windows service (LocalService): start the service through the SCM unless it runs,
  * then wait for it to publish the class (CoRegisterClassObject), as long as it does not stop; two minutes

@@ -468,7 +468,7 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
             if (!has) return E_NOT_FOUND_FILE;
             break;
         }
-        case DATA_HASPERUSERASSOC: return S_FALSE;   /* HKCR here is the machine's only */
+        case DATA_HASPERUSERASSOC: return S_FALSE;   /* per-user defaults (UserChoice) are not modelled */
         case DATA_QUERYCLASSSTORE: return S_FALSE;
         default: return E_INVALIDARG;
         }

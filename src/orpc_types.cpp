@@ -1122,7 +1122,7 @@ bool tlb_import(const Tlb &t, int32_t href, Tlb &lib, int *idx)
     bool found = false;
     const char *arch[2] = { TT_64 ? "win64" : "win32", TT_64 ? "win32" : "win64" };
     for (const char *a : arch) {
-        snprintf(key, sizeof key, "Software\\Classes\\TypeLib\\%s\\%x.%x\\0\\%s", gs, ver & 0xFFFF, ver >> 16, a);
+        snprintf(key, sizeof key, "TypeLib\\%s\\%x.%x\\0\\%s", gs, ver & 0xFFFF, ver >> 16, a);
         if ((found = reg_sz(key, nullptr, path, sizeof path))) break;
     }
     if (!found || !tlb_load(path, lib)) return false;
@@ -1406,9 +1406,8 @@ bool reg_sz(const char *key, const WCHAR *value, WCHAR *out, DWORD bytes)
 {
     reggetvalue_t rgv = fn<reggetvalue_t>("advapi32", "RegGetValueW");
     WCHAR k[300]; tt_utf8_to_utf16(key, -1, k, 300);
-    const HANDLE roots[2] = { (HANDLE)(ULONG_PTR)0x80000001, (HANDLE)(ULONG_PTR)0x80000002 };
-    for (HANDLE r : roots) { DWORD n = bytes; if (!rgv(r, k, value, 0x2, nullptr, out, &n) && out[0]) return true; }
-    return false;
+    DWORD n = bytes;   /* HKCR: the merged view, per-user registrations first (src/registry.cpp) */
+    return !rgv((HANDLE)(ULONG_PTR)0x80000000, k, value, 0x2, nullptr, out, &n) && out[0];
 }
 void guid_str(const GUID &g, char *b)
 {
@@ -1421,7 +1420,7 @@ Iface *from_typelib(const GUID &iid)
     char gs[40], key[200];
     guid_str(iid, gs);
     WCHAR lib[64], ver[32] = { '1', '.', '0', 0 };
-    snprintf(key, sizeof key, "Software\\Classes\\Interface\\%s\\TypeLib", gs);
+    snprintf(key, sizeof key, "Interface\\%s\\TypeLib", gs);
     if (!reg_sz(key, nullptr, lib, sizeof lib)) return nullptr;
     WCHAR vv[] = { 'V', 'e', 'r', 's', 'i', 'o', 'n', 0 };
     reg_sz(key, vv, ver, sizeof ver);
@@ -1431,7 +1430,7 @@ Iface *from_typelib(const GUID &iid)
     const char *arch[2] = { TT_64 ? "win64" : "win32", TT_64 ? "win32" : "win64" };
     bool found = false;
     for (const char *a : arch) {
-        snprintf(key, sizeof key, "Software\\Classes\\TypeLib\\%s\\%s\\0\\%s", libs, vers, a);
+        snprintf(key, sizeof key, "TypeLib\\%s\\%s\\0\\%s", libs, vers, a);
         if ((found = reg_sz(key, nullptr, path, sizeof path))) break;
     }
     if (!found) return nullptr;
@@ -1474,7 +1473,7 @@ const Iface *orpc::lookup(const GUID &iid)
     if (!f) {
         char gs[40], key[200]; WCHAR v[64];
         guid_str(iid, gs);
-        snprintf(key, sizeof key, "Software\\Classes\\Interface\\%s\\ProxyStubClsid32", gs);
+        snprintf(key, sizeof key, "Interface\\%s\\ProxyStubClsid32", gs);
         GUID ps;
         bool have = reg_sz(key, nullptr, v, sizeof v) && parse_guid(v, &ps);
         if (have && !(ps == CLSID_PSOAInterface) && !(ps == CLSID_PSDispatch)) f = from_proxy_dll(iid, ps);
