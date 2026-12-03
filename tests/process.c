@@ -22,6 +22,21 @@ static DWORD WINAPI fs_opener(void *p) { (void)p; while (!rg_stop) { FILE *f = f
 static DWORD WINAPI fs_watchdog(void *p) { (void)p; Sleep(20000); TerminateProcess(GetCurrentProcess(), 3); return 0; }
 /* the test hook for no-suspend regions (TITANIA_TEST_HOOKS=1): op 0 keeps the caller inside one for arg ms */
 static LONG (WINAPI *p_region)(int op, DWORD arg);
+static volatile LONG rg_ctx_in;
+static DWORD WINAPI rg_ctx_fn(void *p) { (void)p; rg_ctx_in = 1; LONG r = p_region(0, 1000); return r == 0 ? 61 : 62; }
+static void rg_ctx_alt(void) { ExitThread(63); }
+/* where rgnctx 4 sends the thread: the OR of the general registers it was given (all 0), then on to rg_ctx_alt */
+volatile ULONG_PTR rg_ctx_or = 1; void *volatile rg_ctx_alt_p = (void *)rg_ctx_alt;
+void rg_ctx_zero(void);
+#ifdef _WIN64
+__asm__(".text\n.globl rg_ctx_zero\nrg_ctx_zero:\n    or %rcx,%rax\n    or %rdx,%rax\n    or %rbx,%rax\n    or %rbp,%rax\n"
+        "    or %rsi,%rax\n    or %rdi,%rax\n    or %r8,%rax\n    or %r9,%rax\n    or %r10,%rax\n    or %r11,%rax\n"
+        "    or %r12,%rax\n    or %r13,%rax\n    or %r14,%rax\n    or %r15,%rax\n    mov %rax,rg_ctx_or(%rip)\n"
+        "    jmp *rg_ctx_alt_p(%rip)\n");
+#else
+__asm__(".text\n.globl _rg_ctx_zero\n_rg_ctx_zero:\n    or %ecx,%eax\n    or %edx,%eax\n    or %ebx,%eax\n    or %ebp,%eax\n"
+        "    or %esi,%eax\n    or %edi,%eax\n    mov %eax,_rg_ctx_or\n    jmp *_rg_ctx_alt_p\n");
+#endif
 static DWORD WINAPI rg_holder(void *p)
 {
     InterlockedIncrement(&rg_started);
@@ -253,6 +268,62 @@ static int child(int argc, wchar_t **argv)
         CreateThread(NULL, 0, fill_stderr, NULL, 0, NULL);
         Sleep(500);   /* the pipe (64 KiB) is full by now: further writes to stderr block */
         ExitProcess(11);
+    }
+    if (!wcscmp(mode, L"rgnctx") && argc > 3) {
+        /* a thread suspended inside a no-suspend region (1 s, longer than SuspendThread and GetThreadContext wait for
+         * it): its context is read and written back (0: resumed inside the region, 1: after it left it), or (2) sent
+         * elsewhere; (3) read again after it left the region: the same context; (4) read only after it left the
+         * region, its registers set to 0 and sent elsewhere: all of them applied. Exit code 61: it returned normally
+         * with its region count intact; 63: it ran where it was sent. */
+        int v = _wtoi(argv[3]);
+        p_region = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
+        if (!p_region || p_region(0, 0) != 0) return 98;
+        HANDLE t = CreateThread(NULL, 0, rg_ctx_fn, NULL, 0, NULL);
+        while (!rg_ctx_in) Sleep(1);
+        Sleep(20);
+        if (SuspendThread(t) != 0) return 90;
+        CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL;
+        if (v == 4) {   /* not looked at inside the region: after the real stop, every general register set to 0 */
+            Sleep(1200);
+            if (!GetThreadContext(t, &c)) return 91;
+#ifdef _WIN64
+            c.Rip = (ULONG_PTR)rg_ctx_zero; c.Rsp = (c.Rsp & ~(ULONG_PTR)15) - 512 - sizeof(void *);
+            c.Rax = c.Rcx = c.Rdx = c.Rbx = c.Rbp = c.Rsi = c.Rdi = 0;
+            c.R8 = c.R9 = c.R10 = c.R11 = c.R12 = c.R13 = c.R14 = c.R15 = 0;
+#else
+            c.Eip = (ULONG_PTR)rg_ctx_zero; c.Esp = (c.Esp & ~(ULONG_PTR)15) - 512 - sizeof(void *);
+            c.Eax = c.Ecx = c.Edx = c.Ebx = c.Ebp = c.Esi = c.Edi = 0;
+#endif
+            if (!SetThreadContext(t, &c) || ResumeThread(t) != 1) return 92;
+            DWORD code = 0;
+            if (WaitForSingleObject(t, 5000) != WAIT_OBJECT_0 || !GetExitCodeThread(t, &code)) return 94;
+            return code == 63 && rg_ctx_or != 0 ? 96 : (int)code;
+        }
+        if (!GetThreadContext(t, &c)) return 91;
+        if (v == 3) {   /* looked at inside the region: after it left it (the real stop), the same context */
+            Sleep(1200);
+            CONTEXT d; memset(&d, 0, sizeof d); d.ContextFlags = CONTEXT_FULL;
+            if (!GetThreadContext(t, &d)) return 91;
+#ifdef _WIN64
+            if (d.Rip != c.Rip || d.Rsp != c.Rsp || d.Rax != c.Rax) return 95;
+#else
+            if (d.Eip != c.Eip || d.Esp != c.Esp || d.Eax != c.Eax) return 95;
+#endif
+        }
+        if (v == 2) {
+            c.ContextFlags = CONTEXT_CONTROL;
+#ifdef _WIN64
+            c.Rip = (ULONG_PTR)rg_ctx_alt; c.Rsp = (c.Rsp & ~(ULONG_PTR)15) - 512 - sizeof(void *);
+#else
+            c.Eip = (ULONG_PTR)rg_ctx_alt; c.Esp = (c.Esp & ~(ULONG_PTR)15) - 512 - sizeof(void *);
+#endif
+        }
+        if (!SetThreadContext(t, &c)) return 92;
+        if (v == 1) Sleep(1200);
+        if (ResumeThread(t) != 1) return 93;
+        DWORD code = 0;
+        if (WaitForSingleObject(t, 5000) != WAIT_OBJECT_0 || !GetExitCodeThread(t, &code)) return 94;
+        return (int)code;
     }
     if (!wcscmp(mode, L"mainexit")) {   /* ExitThread on the main thread while another thread runs */
         CreateThread(NULL, 0, late_worker, NULL, 0, NULL);
@@ -1006,6 +1077,19 @@ static void test_regions(void)
         CHECK(took < 3500);
         if (code != 12 || took >= 3500 || !strstr(o, "[dll detach exit]")) printf("exitregions child (%lu ms, code %lu) said: %s\n", took, code, o);
     }
+    /* bug: SetThreadContext on a thread suspended inside a region applied the whole context taken there when the
+     * thread left the region and stopped: a GetThreadContext/SetThreadContext round trip (a GC or profiler walking
+     * the suspended threads) sent it back into the region on a stack that had moved on (i386: "execute of address
+     * 0" under load) with its region count already down. Only the registers the program changed apply there. */
+    /* bug: the real stop replaced the context shown inside the region but kept merging against it: a second
+     * GetThreadContext returned another context (3), registers set to their stale values (often 0) were dropped (4) */
+    for (int v = 0; v < 5; v++) {
+        DWORD want = v == 2 || v == 4 ? 63u : 61u;
+        char o[512]; DWORD code = 0; WCHAR a[32]; swprintf(a, 32, L"rgnctx %d", v);
+        CHECK(run_child(a, o, sizeof o, &code) && code == want);
+        if (code != want) printf("rgnctx %d child: code %lu, said: %s\n", v, code, o);
+    }
+    CHECK(p_region(43, 0) == 0);   /* the merge: one XMM register changed, the others keep their live values */
 }
 #ifdef _WIN64
 #define SL_PCREG Rip
