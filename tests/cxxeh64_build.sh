@@ -8,7 +8,7 @@ set -e
 OUT=$1 CLANG=$2 DLLTOOL=$3 ARCH=${4:-x86_64}
 T=$(dirname "$0")
 CRT="printf puts free malloc strstr set_terminate memcpy memset"
-if [ "$ARCH" = i386 ]; then      # x86: FH3 only, the builtin in src/msvcrt_eh32.cpp (not in test-bins yet: it fails there)
+if [ "$ARCH" = i386 ]; then      # x86: FH3 only, the builtin in src/msvcrt_eh32.cpp
     CC="$CLANG --target=i686-pc-windows-msvc -fms-extensions -fexceptions -fcxx-exceptions -fno-stack-protector -O1 -Wno-implicit-exception-spec-mismatch"
     EH="_CxxThrowException@8 __CxxFrameHandler3 __std_type_info_compare __processing_throw __std_terminate"
     CRT="$CRT _except_handler3" FH4= FMTS=fh3 LF=/safeseh:no DK=-k K=/usr/i686-w64-mingw32/lib/libkernel32.a

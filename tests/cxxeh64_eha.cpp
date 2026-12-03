@@ -47,6 +47,14 @@ NOINLINE unsigned long big_outer()
     __try { big_middle(); } __except (1) { code = GetExceptionCode(); }
     return code;
 }
+/* x86: the fault in a callee. clang's i386 /EHa code for a try block without calls does not save the callee-saved
+ * registers the catch continuation clobbers (MSVC's x86 runtime restores only ebp and esp), so the caller's esi
+ * came back as the runtime's: on Windows too. Through a call, the function saves them. */
+#if defined(_M_IX86)
+NOINLINE static void fault() { *(volatile int *)0 = 1; }
+#else
+#define fault() (*(volatile int *)0 = 1)
+#endif
 extern "C" int eha_collided(void)
 {
     col_a = col_b = col_mid = col_caught = col_fin = 0;
@@ -58,7 +66,7 @@ extern "C" int eha_collided(void)
     CHECK(col_fin == 1 && col_a == 2 && col_mid == 1 && col_caught == 0);
     int v = 0;                                            /* /EHa: catch (...) catches a fault, unwinding C++ objects */
     col_a = 0;
-    try { CountA a; *(volatile int *)0 = 1; } catch (...) { v = 1; }
+    try { CountA a; fault(); } catch (...) { v = 1; }
     CHECK(v == 1 && col_a == 1);
     col_a = col_caught = 0;
     CHECK(big_outer() == 0xE0001236);

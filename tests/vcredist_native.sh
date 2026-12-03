@@ -40,7 +40,7 @@ if [ -f "$B/tests/msvceh64.exe" ]; then
     o=$(run "$B/tests" msvceh64.exe); ck "C++ EH and RTTI on Microsoft's vcruntime140" 'printf "%s" "$o" | grep -q "MSVCEH64 OK" || { printf "%s\n" "$o" | tail -10; false; }'
 fi
 # tests/cxxeh64.cpp as FH3 and FH4 tables on Microsoft's __CxxFrameHandler3/4: the reference for the builtin runs
-for d in "$B"/tests/cxxeh64/n-*; do
+for d in "$B"/tests/cxxeh64/n-* "${B}32"/tests/cxxeh64/n-*; do
     [ -f "$d/cxxeh64.exe" ] || continue; f=${d#"$B"}
     o=$(run "$d" cxxeh64.exe); ck "C++ EH ($f) on Microsoft's vcruntime140" 'printf "%s" "$o" | grep -q "CXXEH64 OK" || { printf "%s\n" "$o" | tail -10; false; }'
     o=$(run "$d" cxxeh64.exe noexcept); ck "noexcept ($f) on Microsoft's vcruntime140" 'printf "%s" "$o" | grep -q "CXXEH64 TERMINATE 0"'

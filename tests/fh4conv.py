@@ -181,6 +181,11 @@ def main():
         elif curblock and s and not s.startswith('#') and not s.startswith('.p2align'):
             curblock = None
 
+    out = list(lines)
+    if mode == 'fh3':   # i386: FuncInfo is L__ehtable$<function>, EHFlags its ninth field
+        for name in blocks:
+            if name.startswith('L__ehtable$?nx_') and len(blocks[name]) >= 9:
+                out[block_lines[name][8]] = '\t.long\t%d' % (int(blocks[name][8]) | 4)
     funcs = {}
     for name in blocks:
         if not name.startswith('$cppxdata$'): continue
@@ -200,7 +205,6 @@ def main():
         f['ip'] = [(parse_ref(ip[2 * k]), int(ip[2 * k + 1])) for k in range(f['nip'])]
         funcs[x] = f
 
-    out = list(lines)
     if mode == 'fh3':
         for x, f in funcs.items():
             if x.startswith('?nx_'):
