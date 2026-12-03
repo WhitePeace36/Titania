@@ -46,18 +46,23 @@ namespace {
 
 /* ------------------------------------------------------------------ JSON (runtimeconfig.json) */
 
+/* members as a struct of their own: a std::pair of the still incomplete Json is undefined (clang, which builds
+ * tests/fuzz/dotnet_fuzz.cpp, rejects it) */
+struct JsonMember;
 struct Json {
     enum Kind { NUL, BOOL, NUM, STR, ARR, OBJ } kind = NUL;
     std::string str;   /* STR; NUM and BOOL: their text */
-    std::vector<std::pair<std::string, Json>> obj;
+    std::vector<JsonMember> obj;
     std::vector<Json> arr;
-    const Json *get(const char *k) const
-    {
-        if (kind != OBJ) return nullptr;
-        for (const auto &m : obj) if (!strcasecmp(m.first.c_str(), k)) return &m.second;   /* hostfxr: case-insensitive */
-        return nullptr;
-    }
+    const Json *get(const char *k) const;
 };
+struct JsonMember { std::string first; Json second; };
+const Json *Json::get(const char *k) const
+{
+    if (kind != OBJ) return nullptr;
+    for (const auto &m : obj) if (!strcasecmp(m.first.c_str(), k)) return &m.second;   /* hostfxr: case-insensitive */
+    return nullptr;
+}
 
 struct Parser {
     const char *p, *end;
