@@ -1,0 +1,653 @@
+/* user32_internal.h: declarations shared by the user32.cpp group (user32, user32_xlate, user32_window, user32_geom,
+ * user32_xproc, user32_msg, user32_events, user32_input, user32_rawinput, user32_display, user32_misc; see user32.cpp) */
+#pragma once
+
+#include "user.h"
+#include "xwindow.h"
+#include "joystick.h"
+#include "display.h"
+#include "kbdlayout.h"
+#include <unistd.h>
+#include <time.h>
+#include <math.h>
+#include <errno.h>
+#include <wctype.h>
+#include <ctype.h>
+#include <array>
+#include <sys/syscall.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <signal.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <poll.h>
+#include <algorithm>
+#include <vector>
+
+/* messages */
+#define WM_NULL 0x0000
+#define WM_CREATE 0x0001
+#define WM_DESTROY 0x0002
+#define WM_MOVE 0x0003
+#define WM_SIZE 0x0005
+#define WM_ACTIVATE 0x0006
+#define WM_SETFOCUS 0x0007
+#define WM_KILLFOCUS 0x0008
+#define WM_SETTEXT 0x000C
+#define WM_GETTEXT 0x000D
+#define WM_GETTEXTLENGTH 0x000E
+#define WM_PAINT 0x000F
+#define WM_CLOSE 0x0010
+#define WM_QUIT 0x0012
+#define WM_ERASEBKGND 0x0014
+#define WM_SHOWWINDOW 0x0018
+#define WM_ACTIVATEAPP 0x001C
+#define WM_SETCURSOR 0x0020
+#define WM_GETMINMAXINFO 0x0024
+#define WM_WINDOWPOSCHANGING 0x0046
+#define WM_WINDOWPOSCHANGED 0x0047
+#define WM_DISPLAYCHANGE 0x007E
+#define WM_NCCREATE 0x0081
+#define WM_NCDESTROY 0x0082
+#define WM_NCCALCSIZE 0x0083
+#define WM_NCHITTEST 0x0084
+#define WM_NCACTIVATE 0x0086
+#define WM_INPUT 0x00FF
+#define WM_KEYDOWN 0x0100
+#define WM_KEYUP 0x0101
+#define WM_CHAR 0x0102
+#define WM_SYSKEYDOWN 0x0104
+#define WM_SYSKEYUP 0x0105
+#define WM_SYSCHAR 0x0106
+#define WM_SYSCOMMAND 0x0112
+#define WM_TIMER 0x0113
+#define WM_MOUSEMOVE 0x0200
+#define WM_LBUTTONDOWN 0x0201
+#define WM_LBUTTONUP 0x0202
+#define WM_RBUTTONDOWN 0x0204
+#define WM_RBUTTONUP 0x0205
+#define WM_MBUTTONDOWN 0x0207
+#define WM_MBUTTONUP 0x0208
+#define WM_MOUSEWHEEL 0x020A
+#define WM_XBUTTONDOWN 0x020B
+#define WM_XBUTTONUP 0x020C
+#define WM_MOUSEHWHEEL 0x020E
+#define WM_MOUSELEAVE 0x02A3
+#define WM_USER 0x0400
+#define TT_WM_CONFIGURE 0x7F01   /* internal: apply a Wayland configure on the owner thread */
+#define TT_WM_CALL 0x7F02        /* internal: wParam(lParam) on the receiving thread (tt_post_thread_call) */
+#define TT_WM_SENT      0x7F02   /* internal: cross-thread SendMessage */
+
+#define WS_CHILD 0x40000000
+#define WS_VISIBLE 0x10000000
+#define WS_MINIMIZE 0x20000000
+#define WS_MAXIMIZE 0x01000000
+#define WS_CAPTION 0x00C00000
+#define WS_BORDER 0x00800000
+#define WS_DLGFRAME 0x00400000
+#define WS_THICKFRAME 0x00040000
+#define WS_POPUP 0x80000000
+#define WS_EX_TOPMOST 0x8
+#define WS_EX_TOOLWINDOW 0x80
+#define CW_USEDEFAULT ((int)0x80000000)
+#define GWL_WNDPROC (-4)
+#define GWLP_HINSTANCE (-6)
+#define GWLP_HWNDPARENT (-8)
+#define GWL_ID (-12)
+#define GWL_STYLE (-16)
+#define GWL_EXSTYLE (-20)
+#define GWLP_USERDATA (-21)
+#define SWP_NOSIZE 0x1
+#define SWP_NOMOVE 0x2
+#define SWP_NOZORDER 0x4
+#define SWP_NOACTIVATE 0x10
+#define SWP_FRAMECHANGED 0x20
+#define SWP_SHOWWINDOW 0x40
+#define SWP_HIDEWINDOW 0x80
+#define SW_HIDE 0
+#define SW_SHOWNORMAL 1
+#define SW_SHOWMINIMIZED 2
+#define SW_SHOWMAXIMIZED 3
+#define SW_MINIMIZE 6
+#define SW_RESTORE 9
+#define PM_REMOVE 1
+#define PM_NOYIELD 2
+#define HWND_MESSAGE ((HWND)(LONG_PTR)-3)
+#define ERROR_NOACCESS_ 998
+#define MONITOR_DEFAULTTONULL 0
+#define MONITOR_DEFAULTTOPRIMARY 1
+
+#define WM_MOUSEACTIVATE_ 0x21
+#define LOWORD_(x) ((WORD)((uintptr_t)(x) & 0xFFFF))
+#define HIWORD_(x) ((WORD)(((uintptr_t)(x) >> 16) & 0xFFFF))
+#define WS_VSCROLL 0x00200000
+#define WS_HSCROLL 0x00100000
+#define SWP_NOREDRAW 0x8
+
+#define QMAX 4096
+typedef struct tt_timer { HWND hwnd; UINT_PTR id; UINT ms; uint64_t due; void *proc; struct tt_timer *next; } tt_timer;
+/* a message sent to another thread's window. kind: SENT_WAIT (SendMessage: the sender waits for done),
+ * SENT_NOTIFY (SendNotifyMessage: nobody waits), SENT_CALLBACK (SendMessageCallback: the result goes
+ * back to the sender as a SENT_REPLY, whose callback runs when the sender next retrieves messages),
+ * SENT_WINEVENT (a WinEvent for an out-of-context hook of the receiving thread: cb_data the hook) */
+enum { SENT_WAIT, SENT_NOTIFY, SENT_CALLBACK, SENT_REPLY, SENT_WINEVENT };
+/* a window of another process as XM_LIST tells it */
+struct xm_win { HWND hwnd; uint32_t tid, style; HWND parent; std::vector<WCHAR> cls, text; };
+typedef struct { ULONG_PTR dwData; DWORD cbData; void *lpData; } COPYDATASTRUCT_;
+typedef struct { RECT rgrc[3]; void *lppos_; } NCCALCSIZE_PARAMS_;   /* lppos: a WINDOWPOS * */
+typedef void (WINAPI *SENDASYNCPROC_)(HWND, UINT, ULONG_PTR, LRESULT);
+/* done: 0 pending, 1 handled (result valid), 2 abandoned by a SENT_WAIT sender that stopped waiting
+ * (timeout, the receiver ended): whoever moves it on second frees it; 4 dropped unhandled by the receiving
+ * thread's end (its queue went): the waiter frees it. A SENT_WAIT without a sender
+ * comes from another process (tt_user_xm_serve's native thread waits on `done` itself). run: an
+ * operation to run on the window's thread instead of its procedure (another process's SetParent,
+ * SetWindowPos, ...). Marshaled data of another process lives in the same allocation. */
+typedef struct tt_sent { HWND hwnd; UINT msg; WPARAM w; LPARAM l; LRESULT result; volatile int done; tt_thread *sender; struct tt_sent *next;
+                         int kind; SENDASYNCPROC_ cb; ULONG_PTR cb_data;
+                         uint8_t from;   /* the sending API: 0 Titania's own (untranslated), 1 an A function, 2 a W function */
+                         LRESULT (*run)(struct tt_sent *);
+                         uint64_t queued_ms;   /* when it was queued (a thread whose oldest one waits 5 s is hung) */
+                         uint64_t arg[2];
+                         int xsock;            /* another process's SEND/CALL: its connection, + 1 (the receiving thread answers on it) */
+                         uint8_t xkind; uint32_t xcap;
+                         volatile uint8_t started;   /* the receiving thread runs it: a window it destroys meanwhile does not end the wait */
+                         void *xbuf;           /* LB_GETTEXT / CB_GETLBTEXT of another process: the text the receiver made (malloc) */
+                         void *xpend; size_t xpend_n;   /* the reply the receiving thread could not send (the socket was full): its connection thread sends it */
+                       } tt_sent;
+struct tt_msgq {
+    pthread_mutex_t lock;
+    MSG ring[QMAX];
+    uint8_t hw[QMAX];          /* 1: mouse input still to be hit-tested (WM_NCHITTEST) when retrieved */
+    uint16_t qs[QMAX];         /* the entry's QS_* class: posted (QS_POSTMESSAGE | QS_ALLPOSTMESSAGE) or input */
+    uint64_t xc[QMAX];         /* a key-down's characters for TranslateMessage (key_chars_pack), 0: none */
+    int head, tail;
+    uint32_t changed;          /* QS_* bits that arrived since GetQueueStatus / PeekMessage last looked (GetQueueStatus' high word) */
+    uint64_t timers_seen;      /* timers due before this time (ms) were reported in `changed` already */
+    uint64_t earliest_due;     /* the soonest timer's due time (ms, ~0: none), kept under lock, read without it */
+    bool quit; int quit_code;
+    tt_timer *timers;
+    tt_sent *sent, *sent_tail;  /* in the order sent (the tail: appending does not walk the list) */
+    int wev_n;                 /* SENT_WINEVENTs among them (capped: wev_queue) */
+    tt_sent *wev_loc;          /* the last LOCATIONCHANGE queued, while it waits (coalescing) */
+    tt_thread *owner;
+    int paint_hint;            /* set when a window of this thread may need WM_PAINT (see peek) */
+    int users;                 /* other threads using it now (queue_ref): a retired queue is freed at 0 */
+    int xwait_fd1;             /* eventfd + 1 (0: none yet; fd 0 is valid): wakes the thread while it waits for another process's reply */
+    int xwaiting;              /* 1 while it does: queue_sent writes xwait_fd */
+};
+
+#define MAX_WINDOWS TT_XWIN_MAX   /* indexes of the session's HWND table (xwindow.cpp): this process's windows are filled in */
+#define FOR_WINDOWS(c) for (tt_window *c = __atomic_load_n(&win_first, __ATOMIC_ACQUIRE); c; c = __atomic_load_n(&c->lnext, __ATOMIC_ACQUIRE))
+#define HWND_FROM_INDEX(i) ((HWND)(uintptr_t)(0x10000 + (i) * 4))   /* generation 1 */
+#define DESKTOP_INDEX 4   /* GetDesktopWindow() is HWND_FROM_INDEX(4) (0x10010) everywhere: that slot never holds a window */
+typedef struct {
+    UINT cbSize, style; WNDPROC lpfnWndProc; int cbClsExtra, cbWndExtra; HINSTANCE hInstance;
+    HICON hIcon; HCURSOR hCursor; HBRUSH hbrBackground; const void *lpszMenuName; const void *lpszClassName; HICON hIconSm;
+} WNDCLASSEXW;
+typedef struct { UINT style; WNDPROC lpfnWndProc; int cbClsExtra, cbWndExtra; HINSTANCE hInstance; HICON hIcon; HCURSOR hCursor; HBRUSH hbrBackground; const void *lpszMenuName; const void *lpszClassName; } WNDCLASSW;
+
+#define HMONITOR_OF(i) ((HMONITOR)(uintptr_t)(0x6D000 + (i)))
+typedef struct {
+    void *lpCreateParams; HINSTANCE hInstance; HMENU hMenu; HWND hwndParent;
+    int cy, cx, y, x; LONG style; const void *lpszName; const void *lpszClass; DWORD dwExStyle;
+} CREATESTRUCTW;
+typedef struct { POINT ptReserved, ptMaxSize, ptMaxPosition, ptMinTrackSize, ptMaxTrackSize; } MINMAXINFO;
+typedef struct { HWND hwnd, hwndInsertAfter; int x, y, cx, cy; UINT flags; } WINDOWPOS;
+
+typedef struct { DWORD dwType, dwSize; HANDLE hDevice; WPARAM wParam; union { struct { USHORT usFlags, pad; USHORT usButtonFlags, usButtonData; ULONG ulRawButtons; LONG lLastX, lLastY; ULONG ulExtraInformation; } mouse; struct { USHORT MakeCode, Flags, Reserved, VKey; UINT Message; ULONG ExtraInformation; } kb; } d; } RAWINPUT;
+#define RAW_RING (4 * QMAX)                                 /* divides 1 << 24 */
+static_assert((1u << 24) % RAW_RING == 0, "the sequence numbers wrap with the ring");
+struct raw_route { bool on; DWORD flags; HWND target; };
+#define SMTO_BLOCK_ 0x1
+#define SMTO_ABORTIFHUNG_ 0x2
+#define SMTO_NOTIMEOUTIFNOTHUNG_ 0x8
+#define SMTO_ERRORONEXIT_ 0x20
+#define XM_NO_TIMEOUT 0xFFFFFFFFu
+/* QS_* queue status bits */
+enum { QS_KEY_ = 0x1, QS_MOUSEMOVE_ = 0x2, QS_MOUSEBUTTON_ = 0x4, QS_POSTMESSAGE_ = 0x8, QS_TIMER_ = 0x10, QS_PAINT_ = 0x20,
+       QS_SENDMESSAGE_ = 0x40, QS_HOTKEY_ = 0x80, QS_ALLPOSTMESSAGE_ = 0x100, QS_RAWINPUT_ = 0x400, QS_TOUCH_ = 0x800,
+       QS_POINTER_ = 0x1000, QS_INPUT_ = 0x1C07, QS_POSTED_ = QS_POSTMESSAGE_ | QS_ALLPOSTMESSAGE_,
+       QS_INTERNAL_ = 0x2000 /* Titania's own TT_WM_* messages: no QS class of Windows' (| QS_KEY_: in the order of input) */ };
+enum { MAP_SEND, MAP_POST, MAP_DISPATCH, MAP_CALL, MAP_DIALOG, MAP_N };
+extern const void *const tt_defdlgproc_a, *const tt_defdlgproc_w;            /* dialog.cpp */
+extern const void *const tt_defmdichildproc_a, *const tt_defmdichildproc_w;  /* controls.cpp */
+enum { EVENT_SYSTEM_FOREGROUND_ = 0x0003, EVENT_SYSTEM_MINIMIZESTART_ = 0x0016, EVENT_SYSTEM_MINIMIZEEND_ = 0x0017,
+       EVENT_OBJECT_CREATE_ = 0x8000, EVENT_OBJECT_DESTROY_ = 0x8001, EVENT_OBJECT_SHOW_ = 0x8002, EVENT_OBJECT_HIDE_ = 0x8003,
+       EVENT_OBJECT_LOCATIONCHANGE_ = 0x800B, EVENT_OBJECT_NAMECHANGE_ = 0x800C };
+/* how a window goes: DestroyWindow; a creation whose WM_CREATE returned -1 (WM_DESTROY and WM_NCDESTROY as
+ * Windows sends them, no veto); one whose WM_NCCREATE returned FALSE (WM_NCDESTROY only) */
+enum destroy_how { DESTROY_CALL, DESTROY_CREATE_FAILED, DESTROY_NCCREATE_FAILED };
+enum { RDW_INVALIDATE_ = 0x1, RDW_INTERNALPAINT_ = 0x2, RDW_ERASE_ = 0x4, RDW_VALIDATE_ = 0x8, RDW_NOINTERNALPAINT_ = 0x10,
+       RDW_NOERASE_ = 0x20, RDW_NOCHILDREN_ = 0x40, RDW_ALLCHILDREN_ = 0x80, RDW_UPDATENOW_ = 0x100, RDW_ERASENOW_ = 0x200,
+       RDW_FRAME_ = 0x400, RDW_NOFRAME_ = 0x800 };
+enum : DWORD { RIDEV_REMOVE = 0x1, RIDEV_EXCLUDE = 0x10, RIDEV_PAGEONLY = 0x20, RIDEV_NOLEGACY = 0x30, RIDEV_INPUTSINK = 0x100,
+               RIDEV_CAPTUREMOUSE = 0x200, RIDEV_NOHOTKEYS = 0x200, RIDEV_APPKEYS = 0x400, RIDEV_EXINPUTSINK = 0x1000, RIDEV_DEVNOTIFY = 0x2000 };
+void tt_dinput_mouse_move(double dx, double dy);
+typedef struct { void *params; HINSTANCE inst; HMENU menu; HWND parent; int cy, cx, y, x; LONG style; const void *name, *cls; DWORD ex; } xl_cs;
+typedef struct { const void *cls, *title; HANDLE owner; int x, y, cx, cy; DWORD style; LPARAM lp; } xl_mdics;
+/* declared inside functions that are tt_user32::name now (a block-scope extern there would name tt_user32::x) */
+extern void *tt_session_page(const char *name, int *fd_out);   /* file.cpp: ours only, a whole page */
+extern void tt_scroll_forget(HWND);
+extern pthread_mutex_t tt_wrgn_lock;
+extern void tt_gl_window_destroyed(HWND, bool);
+extern void tt_gdi_window_destroyed(tt_window *);
+extern bool tt_gdi_erase_background(HWND, HDC);
+extern HCURSOR tt_set_cursor_internal(HCURSOR c);
+extern bool tt_vk_window_has_wayland_surface(HWND);
+
+namespace tt_user32 {
+/* defined in one file of the user32.cpp group and used by the others */
+int a2w_cut(const char *s, int n, WCHAR *out, int cap);
+LRESULT call_hooks(int id, int code, WPARAM wp, LPARAM lp);
+LRESULT call_proc_in_ctx(tt_window *w, WNDPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp);
+LRESULT call_wndproc(tt_window *w, UINT m, WPARAM wp, LPARAM lp);
+__attribute__((noinline)) LRESULT call_wndproc_xlate(tt_window *w, WNDPROC p, UINT m, WPARAM wp, LPARAM lp, bool to, int slot);
+int char_acp(WCHAR c, unsigned char out[2]);
+bool char_atow(UINT m, WPARAM *wp, int slot);
+WPARAM char_wtoa(WPARAM wp);
+void clamp_clip(void);
+void class_name_from(const void *name, bool unicode, WCHAR *out);
+int client_h(const tt_window *w);
+void client_origin(tt_window *w, LONG *x, LONG *y);
+int client_w(const tt_window *w);
+extern HCURSOR current_cursor;
+uint32_t current_dpi_ctx(void);
+extern POINT cursor_pos;
+extern struct tt_msgq dead_queue;
+tt_window *deepest_child(tt_window *w, POINT pt);
+void descendants(HWND parent, std::vector<HWND> &out);
+BOOL destroy_window(tt_window *w, destroy_how how);
+bool drag_by_setwindowpos(tt_window *w);
+HWND embed_root(tt_window *w);
+void embed_sync(tt_window *w);
+tt_class *find_class(const void *name, bool unicode);
+tt_class *find_or_system_class(const void *name, bool unicode);
+DWORD fix_exstyle(DWORD style, DWORD ex);
+bool foreign(HWND h, tt_xwin_info *i);
+void foreign_children(HWND parent, std::vector<xm_win> &out);
+void foreign_descendants(HWND parent, std::vector<xm_win> &out);
+bool foreign_match(const xm_win &w, const void *cls, const void *title, bool unicode);
+bool foreign_parent_origin(const tt_window *w, LONG *x, LONG *y);
+bool foreign_strings(HWND h, std::vector<WCHAR> *cls, std::vector<WCHAR> *text);
+void foreign_thread_toplevels(DWORD tid, std::vector<HWND> &out);
+void foreign_toplevels(std::vector<HWND> &out);
+void foreign_toplevels_ex(std::vector<xm_win> &out, bool msg_only);
+void frame_insets(DWORD style, DWORD exstyle, RECT *ins, bool child);
+bool get_trail_take(MSG *m, HWND h, UINT first, UINT last, bool remove);
+void handle_internal(MSG *m);
+bool hit_test_input(MSG *m, bool remove);
+void hotkeys_window_destroyed(HWND h);
+bool hwnd_matches(HWND filter, HWND h);
+extern ULONG_PTR injected_extra;
+extern __thread bool in_send_input;
+bool is_descendant(const tt_window *c, HWND root);
+uint64_t key_chars_pack(const WCHAR *c, int n, bool dead, bool sys);
+bool key_class(uint16_t qs, UINT msg);
+void key_input(tt_window *w, uint32_t evdev, bool down, uint32_t utf32, bool repeat, uint8_t force_vk);
+extern uint8_t key_state[256];
+volatile uint64_t *last_input_word(void);
+extern __thread DWORD last_msg_time;
+bool lb_strings(tt_window *w, UINT m);
+void mark_needs_paint(tt_window *w);
+int monitor_from_rect(const RECT *r);
+int monitor_h(tt_monitor *m);
+int monitor_index(HMONITOR h);
+RECT monitor_rect(int i);
+int monitor_w(tt_monitor *m);
+WPARAM mouse_keys(void);
+DWORD msg_time(void);
+void msg_wtoa(MSG *m, bool remove);
+int MulDiv_(int a, int b, int c);
+void nc_calc(tt_window *w, DWORD style, DWORD ex, RECT *r);
+void note_input(void);
+void OffsetRect_(RECT *r, int dx, int dy);
+void overlay_uncover(tt_window *ov);
+extern __thread uint32_t paint_seq;
+extern bool pointer_locked;
+bool pointer_message(UINT m, WPARAM wp, LPARAM lp);
+extern tt_window *pointer_window;
+void post_chars(tt_window *w, UINT msg, const WCHAR *c, int n, LPARAM lp);
+void post_mouse(tt_window *w, UINT msg, WPARAM extra);
+void post_raw(RAWINPUT *ri);
+void post_raw_key(uint8_t scan, bool ext, uint8_t vk, bool down);
+int proc_dpi_aware(void);   /* the process DPI awareness (0 unaware, 1 system, 2 per monitor): the coordinate space */
+extern uint32_t proc_dpi_ctx;
+void process_sent(struct tt_msgq *q);
+WNDPROC proc_for(WNDPROC p, bool unicode, bool want_unicode);
+bool proc_from_handle(const void *h, WNDPROC *p, bool *unicode);
+void props_free(tt_window *w);
+bool pt_in(const RECT &r, POINT p);
+void put(std::vector<uint8_t> &v, const void *p, size_t n);
+uint32_t qs_report(uint16_t qs);
+bool queue_input(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw = false, uint64_t xc = 0);
+struct tt_msgq *queue_of(tt_thread *t);
+bool queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw = false, uint16_t qs = 0, uint64_t xc = 0);
+bool queue_sent(tt_thread *t, tt_sent *s);
+extern int queues_live;
+bool raw_get(HANDLE h, RAWINPUT *out);
+int raw_index_locked(uintptr_t v);
+extern pthread_mutex_t raw_lock;
+bool raw_nolegacy(const uint64_t &w);
+bool raw_on(const uint64_t &w);
+extern RAWINPUT raw_ring[RAW_RING];
+raw_route raw_route_get(const uint64_t &w);
+uint64_t raw_route_word(const raw_route &r);
+extern uint32_t raw_tag[RAW_RING];
+void redraw_locked(tt_window *w, const pixman_region32_t *rgn, UINT f);
+void redraw_parent_area(tt_window *child, RECT r);
+void redraw_tree(tt_window *root);
+ATOM register_class(const WNDCLASSEXW *wc, bool unicode, bool dual = false, int fixed = -1);
+__attribute__((noinline)) bool runtime_takes_unicode(const tt_window *w, const void *p, bool unicode, UINT m);
+LRESULT send_message(HWND h, UINT m, WPARAM wp, LPARAM lp);
+bool send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, UINT flags, UINT timeout, LRESULT *res);
+LRESULT send_message_from(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from);
+void send_size_move(tt_window *w);
+bool sent_abandon(tt_sent *s);
+void sent_free_unwaited(tt_sent *s);
+void set_active(tt_window *w);
+HWND set_capture(HWND h);
+void set_key_state(uint8_t vk, bool down);
+void set_title(tt_window *w, const WCHAR *t);
+LONG_PTR set_window_long(HWND h, int idx, LONG_PTR v, bool unicode);
+void set_zorder(tt_window *w, HWND after);
+extern int show_cursor_count;
+bool shown_on_screen(const tt_window *w);
+void sorted_children(HWND parent, std::vector<HWND> &out, bool msg_only = false);
+RECT surface_of(tt_window *w);
+void surface_origin(tt_window *w, LONG *x, LONG *y);
+void sync_backend(tt_window *w);
+void sync_toplevel(tt_window *w);
+bool test_hooks_on(void);
+int text_back(const WCHAR *src, int n, void *buf, int cap, bool ansi, bool term);
+extern __thread uint32_t thread_dpi_ctx;
+extern __thread int thread_dpi_hosting;
+bool thread_hung(tt_thread *t);
+int title_len_a(HWND h);
+int title_len_w(HWND h);
+int title_text_a(HWND h, LPSTR buf, int n);
+int title_text_w(HWND h, LPWSTR buf, int n);
+void track_motion(void);
+void track_pointer_left(void);
+LRESULT WINAPI tt_DefWindowProcA(HWND h, UINT m, WPARAM wp, LPARAM lp);
+LRESULT WINAPI tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp);
+WINAPI BOOL tt_DestroyWindow(HWND h);
+WINAPI LRESULT tt_DispatchMessageW(const MSG *m);
+WINAPI BOOL tt_EnableWindow(HWND h, BOOL e);
+WINAPI HWND tt_GetAncestor(HWND h, UINT f);
+WINAPI int tt_GetClassNameA(HWND h, LPSTR buf, int n);
+WINAPI int tt_GetClassNameW(HWND h, LPWSTR buf, int n);
+WINAPI HWND tt_GetDesktopWindow(void);
+WINAPI UINT tt_GetDoubleClickTime(void);
+WINAPI int tt_GetSystemMetrics(int i);
+WINAPI BOOL tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, UINT flags);
+WINAPI BOOL tt_PostMessageA(HWND h, UINT m, WPARAM wp, LPARAM lp);
+WINAPI BOOL tt_PostMessageW(HWND h, UINT m, WPARAM wp, LPARAM lp);
+WINAPI void tt_PostQuitMessage(int code);
+WINAPI BOOL tt_RedrawWindow(HWND h, const RECT *r, void *rgn, UINT f);
+WINAPI LRESULT tt_SendMessageW(HWND h, UINT m, WPARAM w, LPARAM l);
+WINAPI BOOL tt_SetCursorPos(int x, int y);
+WINAPI HWND tt_SetFocus(HWND h);
+WINAPI HWND tt_SetParent(HWND h, HWND p);
+WINAPI BOOL tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags);
+WINAPI BOOL tt_ShowWindow(HWND h, int cmd);
+WINAPI int tt_ToUnicodeEx(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT flags, HANDLE l);
+WINAPI BOOL tt_TranslateMessage(const MSG *m);
+void update_client(tt_window *w, bool ask = false);
+void upd_changed(tt_window *w);
+extern pthread_mutex_t upd_lock;
+bool value_char_msg(UINT m);
+std::vector<tt_window *> visible_children(tt_window *w);
+int w2a_cut(const WCHAR *s, int n, char *out, int cap);
+int wcscmp_ci(const WCHAR *a, const WCHAR *b);
+void wehooks_thread_exit(tt_thread *t);
+void wev_local(DWORD ev, HWND h, LONG obj, LONG child, DWORD tid, DWORD time, bool remote, uint32_t pid, tt_thread *me);
+void wev_run(tt_sent *s);
+void window_event(DWORD ev, tt_window *w);
+HWND window_from_point(POINT pt);
+extern tt_window *windows[MAX_WINDOWS];
+void win_link(tt_window *w);
+extern pthread_mutex_t win_lock;
+void win_unlink(tt_window *w);
+extern HWND wl_focus_hwnd;
+extern bool wl_focus_seen;
+bool xcall(HWND h, uint32_t op, uint64_t wp, uint64_t lp, uint64_t a0, uint64_t a1, LRESULT *res, bool async);
+void xchild_note(HWND parent, HWND child, bool add);
+void xchildren_of(HWND parent, std::vector<HWND> &out);
+void *xl_str(const void *s, bool to_uni);
+void xm_answer(tt_sent *s);
+bool xm_call(HWND h, tt_xm_hdr *req, const void *data, size_t n, tt_xm_hdr *rep, std::vector<uint8_t> *out, UINT flags = 0, UINT timeout = XM_NO_TIMEOUT);
+BOOL xproc_callback(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, SENDASYNCPROC_ cb, ULONG_PTR data);
+bool xproc_send(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, UINT flags, UINT timeout, LRESULT *res);
+void xwatch_parent(pid_t pid);
+extern tt_window *win_first, *win_last;
+extern int q_lookups;
+extern double vcur_x, vcur_y;
+extern int64_t zorder_top, zorder_bottom;
+extern HWND focus_hwnd, active_hwnd, capture_hwnd;
+extern RECT clip_rect;
+extern bool clip_active;
+extern uint64_t raw_mouse_rt, raw_kbd_rt;
+void frame_insets(DWORD style, DWORD exstyle, RECT *ins);
+void frame_insets(const tt_window *w, RECT *ins);
+} // namespace tt_user32
+using namespace tt_user32;
+
+/* hot helpers, inline in every file */
+struct queue_ref {
+    struct tt_msgq *q;
+    bool held;
+    /* the calling thread's own queue cannot be retired while it runs: no counting (review 99 N1) */
+    explicit queue_ref(tt_thread *t) : held(false)
+    {
+        if (tt_thread_has_teb() && tt_current() == t) { q = queue_of(t); return; }
+        __atomic_add_fetch(&q_lookups, 1, __ATOMIC_SEQ_CST);
+        q = queue_of(t);
+        held = q != &dead_queue;
+        if (held) __atomic_add_fetch(&q->users, 1, __ATOMIC_SEQ_CST);
+        __atomic_sub_fetch(&q_lookups, 1, __ATOMIC_SEQ_CST);
+    }
+    ~queue_ref() { if (held) __atomic_sub_fetch(&q->users, 1, __ATOMIC_RELEASE); }
+    queue_ref(const queue_ref &) = delete;
+    queue_ref &operator=(const queue_ref &) = delete;
+};
+static inline struct tt_msgq *my_queue(void) { return queue_of(tt_ensure_thread()); }
+static inline int hwnd_index(HWND h) { return tt_xwin_index(h); }
+extern "C" char __executable_start[], etext[];
+static inline bool runtime_proc(const void *p) { return (const char *)p >= __executable_start && (const char *)p < etext; }
+static inline bool is_char_msg(UINT m) { return m == WM_CHAR || m == 0x0103 /* WM_DEADCHAR */ || m == WM_SYSCHAR || m == 0x0107 /* WM_SYSDEADCHAR */; }
+static constexpr bool xlate_msg_c(UINT m)
+{
+    switch (m) {
+    case 0x0001: case 0x0081:                               /* WM_CREATE, WM_NCCREATE */
+    case 0x000C: case 0x000D: case 0x000E:                  /* WM_SETTEXT, WM_GETTEXT, WM_GETTEXTLENGTH */
+    case 0x001A: case 0x001B:                               /* WM_SETTINGCHANGE, WM_DEVMODECHANGE */
+    case 0x002F: case 0x0120:                               /* WM_CHARTOITEM, WM_MENUCHAR */
+    case 0x0102: case 0x0103: case 0x0106: case 0x0107:     /* WM_CHAR, WM_DEADCHAR, WM_SYSCHAR, WM_SYSDEADCHAR */
+    case 0x0286:                                            /* WM_IME_CHAR */
+    case 0x0220:                                            /* WM_MDICREATE */
+    case 0x0087:                                            /* WM_GETDLGCODE: lParam's MSG may hold a character */
+    case 0x00C2: case 0x00C4: case 0x00CC:                  /* EM_REPLACESEL, EM_GETLINE, EM_SETPASSWORDCHAR */
+    case 0x0143: case 0x0145: case 0x0148: case 0x0149: case 0x014A: case 0x014C: case 0x014D: case 0x0158:   /* CB_ strings */
+    case 0x0180: case 0x0181: case 0x0189: case 0x018A: case 0x018C: case 0x018D: case 0x018F: case 0x0196: case 0x01A2:   /* LB_ */
+        return true;
+    }
+    return false;
+}
+struct xlate_bits_t { uint32_t b[0x300 / 32]; constexpr xlate_bits_t() : b() { for (UINT m = 0; m < 0x300; m++) if (xlate_msg_c(m)) b[m >> 5] |= 1u << (m & 31); } };
+static constexpr xlate_bits_t xlate_bits{};
+static inline bool xlate_msg(UINT m) { return m < 0x300 && ((xlate_bits.b[m >> 5] >> (m & 31)) & 1); }
+static inline bool takes_unicode(const tt_window *w, const void *p, bool unicode, UINT m)
+{
+    return runtime_proc(p) ? runtime_takes_unicode(w, p, unicode, m) : unicode;
+}
+static inline bool proc_is_handle(const void *p) { return ((uintptr_t)p >> 16) == 0xFFFF; }
+static inline LRESULT call_wndproc_from(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool from_unicode, int slot)
+{
+    if (!w || !w->proc) return 0;
+    WNDPROC p = w->proc;
+    if (__builtin_expect(xlate_msg(m), 0)) {
+        bool to = takes_unicode(w, (const void *)p, w->proc_unicode, m);
+        if (to != from_unicode) return call_wndproc_xlate(w, p, m, wp, lp, to, slot);
+    }
+    return call_proc_in_ctx(w, p, w->hwnd, m, wp, lp);
+}
+/* calls call(msg, wParam, lParam) (once, twice for a double-byte WM_CHAR to an ANSI procedure, or not at
+ * all for a WM_CHAR lead byte) with the message in the receiver's kind (to_uni), and gives the result back
+ * in the sender's */
+template <class F>
+static LRESULT translate(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool to_uni, int slot, F &&call)
+{
+    switch (m) {
+    case 0x0102: case 0x0103: case 0x0106: case 0x0107: case 0x0286: case 0x002F: case 0x0120: case 0x00CC:
+        if (to_uni) return char_atow(m, &wp, slot) ? call(m, wp, lp) : 0;
+        if (tt_cp_is_utf8(tt_acp)) return call(m, wp, lp);
+        if (m == WM_CHAR) {
+            unsigned char b[2];
+            int n = char_acp((WCHAR)wp, b);
+            LRESULT r = call(m, b[0], lp);
+            if (n == 2) r = call(m, b[1], lp);
+            return r;
+        }
+        return call(m, char_wtoa(wp), lp);
+    case 0x0087: {   /* WM_GETDLGCODE: the character in lParam's MSG in the receiver's kind (Windows, Wine; review 99 L5) */
+        if (!lp || !value_char_msg(((const MSG *)lp)->message)) return call(m, wp, lp);
+        MSG c = *(const MSG *)lp;
+        if (to_uni) { WPARAM x = c.wParam; if (char_atow(c.message == WM_CHAR ? 0x0103 : c.message, &x, slot)) c.wParam = x; }   /* no lead byte kept */
+        else if (!tt_cp_is_utf8(tt_acp)) {
+            if (c.message == WM_CHAR) { unsigned char b[2]; int n = char_acp((WCHAR)c.wParam, b); c.wParam = (c.wParam & ~(WPARAM)0xFFFF) | b[0] | (n == 2 ? (WPARAM)b[1] << 8 : 0); }
+            else c.wParam = char_wtoa(c.wParam);
+        }
+        return call(m, wp, (LPARAM)&c);
+    }
+    case 0x0001: case 0x0081: {   /* WM_CREATE, WM_NCCREATE */
+        if (!lp) return call(m, wp, lp);
+        xl_cs cs = *(const xl_cs *)lp;
+        void *name = xl_str(cs.name, to_uni), *cls = xl_str(cs.cls, to_uni);
+        if (name) cs.name = name;
+        if (cls) cs.cls = cls;
+        xl_mdics mdi;
+        if (w && (w->exstyle & 0x40 /* WS_EX_MDICHILD */) && cs.params) { mdi = *(const xl_mdics *)cs.params; mdi.title = cs.name; mdi.cls = cs.cls; cs.params = &mdi; }
+        LRESULT r = call(m, wp, (LPARAM)&cs);
+        free(name); free(cls);
+        return r;
+    }
+    case 0x0220: {   /* WM_MDICREATE */
+        if (!lp) return call(m, wp, lp);
+        xl_mdics mdi = *(const xl_mdics *)lp;
+        void *title = xl_str(mdi.title, to_uni), *cls = xl_str(mdi.cls, to_uni);
+        if (title) mdi.title = title;
+        if (cls) mdi.cls = cls;
+        LRESULT r = call(m, wp, (LPARAM)&mdi);
+        free(title); free(cls);
+        return r;
+    }
+    case 0x0143: case 0x014A: case 0x014C: case 0x014D: case 0x0158:
+    case 0x0180: case 0x0181: case 0x018C: case 0x018F: case 0x01A2:
+        if (!lb_strings(w, m)) return call(m, wp, lp);
+        [[fallthrough]];
+    case 0x000C: case 0x001A: case 0x001B: case 0x0145: case 0x018D: case 0x0196: case 0x00C2: {   /* a string in */
+        if (!lp) return call(m, wp, lp);
+        void *s = to_uni ? (void *)tt_acp2w((const char *)lp, -1) : (void *)tt_w2acp((const WCHAR *)lp, -1);
+        if (!s) return 0;
+        LRESULT r = call(m, wp, (LPARAM)s);
+        free(s);
+        return r;
+    }
+    case 0x000D: {   /* WM_GETTEXT: wParam is the buffer's size in the sender's units */
+        /* the receiver's buffer: as many characters for a Unicode receiver, twice as many bytes for an ANSI
+         * one (Windows and Wine: wParam * 2). A size beyond any text (GetWindowTextA(h, buf, INT_MAX)) is
+         * cut to what the receiver's text needs, asked by WM_GETTEXTLENGTH, so that the size math cannot
+         * wrap (review 99 M1: n * 2 + 2 wrapped to a few bytes for wParam >= 0x7FFFFFFF on i386 or
+         * (WPARAM)-1 on x64, and the procedure wrote its whole text into that block) */
+        size_t n = (size_t)wp;
+        size_t rn = to_uni || n > 0x10000 ? n : n * 2;   /* in the receiver's units */
+        if (rn > 0x10000) {
+            LRESULT len = call(0x000E, 0, 0);
+            size_t need = len > 0 ? (size_t)len + 1 : 1;
+            if (need < rn) rn = need;
+            if (rn > 0x10000000) rn = 0x10000000;
+        }
+        int out = n - 1 > 0x7FFFFFFE ? 0x7FFFFFFE : (int)(n - 1);   /* the sender's buffer, its NUL aside (n > 0 below) */
+        void *t = calloc(rn + 1, to_uni ? 2 : 1);
+        if (!t) return 0;
+        LRESULT r = call(m, (WPARAM)rn, (LPARAM)t);
+        if (n && lp) {
+            int k = 0;
+            if (r > 0) {
+                if (r > (LRESULT)rn) r = (LRESULT)rn;
+                if (to_uni) k = w2a_cut((const WCHAR *)t, (int)r, (char *)lp, out);
+                else k = a2w_cut((const char *)t, (int)r, (WCHAR *)lp, out);
+            }
+            if (to_uni) ((char *)lp)[k] = 0; else ((WCHAR *)lp)[k] = 0;
+            r = k;
+        }
+        free(t);
+        return r;
+    }
+    case 0x000E: case 0x0149: case 0x018A: {   /* the lengths: an ANSI sender gets the length in bytes */
+        LRESULT r = call(m, wp, lp);
+        if (!to_uni || r <= 0 || (m != 0x000E && !lb_strings(w, m))) return r;
+        UINT gm = m == 0x000E ? 0x000D : m == 0x0149 ? 0x0148 : 0x0189;
+        WCHAR *t = (WCHAR *)calloc((size_t)r + 2, 2);
+        if (!t) return r;
+        LRESULT k = call(gm, m == 0x000E ? (WPARAM)r + 1 : wp, (LPARAM)t);
+        if (k > 0) { if (k > r) k = r; t[k] = 0; char *a = tt_w2acp(t, (int)k); if (a) { r = (LRESULT)strlen(a); free(a); } }
+        free(t);
+        return r;
+    }
+    case 0x0148: case 0x0189: {   /* CB_GETLBTEXT, LB_GETTEXT: the buffer is as long as the item's text */
+        if (!lp || !lb_strings(w, m)) return call(m, wp, lp);
+        LRESULT len = call(m == 0x0148 ? 0x0149 : 0x018A, wp, 0);
+        if (len < 0) return len;
+        void *t = calloc((size_t)len * 2 + 2, 1);
+        if (!t) return -1;
+        LRESULT r = call(m, wp, (LPARAM)t);
+        if (r >= 0) {
+            if (to_uni) { char *a = tt_w2acp((const WCHAR *)t, (int)(r < len ? r : len)); if (a) { r = (LRESULT)strlen(a); memcpy((void *)lp, a, (size_t)r + 1); free(a); } }
+            else { WCHAR *u = tt_acp2w((const char *)t, (int)(r < len ? r : len)); if (u) { r = (LRESULT)tt_wcslen(u); memcpy((void *)lp, u, ((size_t)r + 1) * 2); free(u); } }
+        }
+        free(t);
+        return r;
+    }
+    case 0x00C4: {   /* EM_GETLINE: the first WORD of the buffer is its size in the sender's units */
+        if (!lp) return call(m, wp, lp);
+        WORD n = *(const WORD *)lp;
+        /* an ANSI receiver: twice as many bytes, but the size is a WORD (review 99 M1: n >= 0x8000 became 0) */
+        size_t cap = to_uni ? (size_t)n : (size_t)n * 2 > 0xFFFF ? 0xFFFF : (size_t)n * 2;
+        void *t = calloc(cap + 2, to_uni ? 2 : 1);
+        if (!t) return 0;
+        *(WORD *)t = (WORD)cap;
+        LRESULT r = call(m, wp, (LPARAM)t);
+        if (r > 0) {
+            int k = to_uni ? w2a_cut((const WCHAR *)t, (int)(r < (LRESULT)cap ? r : (LRESULT)cap), (char *)lp, n)
+                           : a2w_cut((const char *)t, (int)(r < (LRESULT)cap ? r : (LRESULT)cap), (WCHAR *)lp, n);
+            if (k < n) { if (to_uni) ((char *)lp)[k] = 0; else ((WCHAR *)lp)[k] = 0; }
+            r = k;
+        }
+        free(t);
+        return r;
+    }
+    }
+    return call(m, wp, lp);
+}
+/* Windows' stacking order: topmost top-level windows above the others, then the z-order key */
+static inline bool z_above(const tt_window *a, const tt_window *b)
+{
+    if (!a->parent && !b->parent) { bool ta = a->exstyle & WS_EX_TOPMOST, tb = b->exstyle & WS_EX_TOPMOST; if (ta != tb) return ta; }
+    return a->zorder < b->zorder;
+}
+/* the topmost of parent's children (NULL: the top-level windows, without message-only ones) that
+ * take() accepts: the first sorted_children would list, without building and sorting the list (hit
+ * tests run per mouse move and per SetCursorPos) */
+template <class F> static tt_window *topmost_child(HWND parent, F take)
+{
+    tt_window *best = NULL;
+    pthread_mutex_lock(&win_lock);
+    FOR_WINDOWS(c) {
+        if (c->destroyed || (parent ? c->parent != parent : (c->parent || (tt_is_child(c)) || c->message_only))) continue;
+        if ((!best || z_above(c, best)) && take(c)) best = c;
+    }
+    pthread_mutex_unlock(&win_lock);
+    return best;
+}

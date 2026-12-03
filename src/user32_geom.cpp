@@ -1,0 +1,515 @@
+/* user32_geom.cpp: window text, the geometry APIs (split from user32.cpp) */
+#include "user32_internal.h"
+
+/* ------------------------------------------------------------------ text */
+
+/* the stored title (what DefWindowProc does with WM_SETTEXT) */
+void tt_user32::set_title(tt_window *w, const WCHAR *t)
+{
+    size_t n = t ? tt_wcslen(t) : 0;
+    WCHAR *c = ((WCHAR*)malloc((n + 1) * 2)); if (t) memcpy(c, t, n * 2); c[n] = 0;
+    free(w->title); w->title = c;
+    if (w->wl) { char *u = tt_w2u(c, -1); tt_wl_set_title(w->wl, u); free(u); }
+    window_event(EVENT_OBJECT_NAMECHANGE_, w);
+}
+/* SetWindowText sends WM_SETTEXT, as on Windows: controls repaint and subclasses see the change.
+ * SendMessageA/W's translation puts the string in the procedure's kind. */
+static WINAPI BOOL tt_SetWindowTextW(HWND h, LPCWSTR t)
+{
+    static const WCHAR empty[1] = { 0 };
+    if (!tt_window_get(h) && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }   /* another process's: sent there */
+    return send_message_from(h, WM_SETTEXT, 0, (LPARAM)(t ? t : empty), 2) != 0;
+}
+static WINAPI BOOL tt_SetWindowTextA(HWND h, LPCSTR t)
+{
+    if (!tt_window_get(h) && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    return send_message_from(h, WM_SETTEXT, 0, (LPARAM)(t ? t : ""), 1) != 0;
+}
+/* the stored title (DefWindowProc's WM_GETTEXT / WM_GETTEXTLENGTH) */
+int tt_user32::title_text_w(HWND h, LPWSTR buf, int n)
+{ tt_window *w = tt_window_get(h); if (!w || n <= 0 || !buf) return 0; int l = w->title ? (int)tt_wcslen(w->title) : 0; if (l >= n) l = n - 1; if (l) memcpy(buf, w->title, l * 2); buf[l] = 0; return l; }
+int tt_user32::title_text_a(HWND h, LPSTR buf, int n)
+{ tt_window *w = tt_window_get(h); if (!w || n <= 0 || !buf) return 0; char *s = w->title ? tt_w2acp(w->title, -1) : strdup(""); int l = (int)strlen(s); if (l >= n) l = n - 1; memcpy(buf, s, l); buf[l] = 0; free(s); return l; }
+int tt_user32::title_len_w(HWND h) { tt_window *w = tt_window_get(h); return w && w->title ? (int)tt_wcslen(w->title) : 0; }
+int tt_user32::title_len_a(HWND h) { tt_window *w = tt_window_get(h); if (!w || !w->title) return 0; char *s = tt_w2acp(w->title, -1); int l = (int)strlen(s); free(s); return l; }
+/* GetWindowText asks the window (WM_GETTEXT), as Windows does for windows of the calling process:
+ * controls such as combo boxes keep their text elsewhere */
+/* another process's window: its stored text, without asking the window (a hung program's title still
+ * reads), as Windows does */
+static int foreign_text(HWND h, void *buf, int n, bool ansi, bool length)
+{
+    std::vector<WCHAR> t;
+    if (!foreign_strings(h, NULL, &t)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if (length) return ansi ? tt_utf16_to_acp(t.data(), (int)t.size() - 1, NULL, 0) : (int)t.size() - 1;
+    if (n <= 0 || !buf) return 0;
+    return text_back(t.data(), (int)t.size() - 1, buf, n, ansi, true);
+}
+static WINAPI int tt_GetWindowTextW(HWND h, LPWSTR buf, int n)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w && tt_xwin_owner(h, NULL)) return foreign_text(h, buf, n, false, false);
+    if (!w || n <= 0 || !buf) { if (!w) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    buf[0] = 0;
+    return (int)send_message_from(h, WM_GETTEXT, (WPARAM)n, (LPARAM)buf, 2);
+}
+static WINAPI int tt_GetWindowTextA(HWND h, LPSTR buf, int n)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w && tt_xwin_owner(h, NULL)) return foreign_text(h, buf, n, true, false);
+    if (!w || n <= 0 || !buf) { if (!w) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    buf[0] = 0;
+    return (int)send_message_from(h, WM_GETTEXT, (WPARAM)n, (LPARAM)buf, 1);
+}
+/* the A length counts bytes in the ANSI code page (bug: UTF-16 units: a Shift-JIS title was cut in half) */
+static WINAPI int tt_GetWindowTextLengthW(HWND h) { tt_window *w = tt_window_get(h); if (!w && tt_xwin_owner(h, NULL)) return foreign_text(h, NULL, 0, false, true); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; } return (int)send_message_from(h, WM_GETTEXTLENGTH, 0, 0, 2); }
+static WINAPI int tt_GetWindowTextLengthA(HWND h) { tt_window *w = tt_window_get(h); if (!w && tt_xwin_owner(h, NULL)) return foreign_text(h, NULL, 0, true, true); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; } return (int)send_message_from(h, WM_GETTEXTLENGTH, 0, 0, 1); }
+
+/* ------------------------------------------------------------------ geometry APIs */
+
+void tt_user32::OffsetRect_(RECT *r, int dx, int dy) { r->left += dx; r->right += dx; r->top += dy; r->bottom += dy; }
+static WINAPI BOOL tt_GetWindowRect(HWND h, RECT *r)
+{
+    if (h == tt_GetDesktopWindow() || !h) { *r = monitor_rect(0); return TRUE; }
+    tt_window *w = tt_window_get(h); tt_xwin_info xi;
+    if (!w) { if (foreign(h, &xi)) { *r = xi.window; return TRUE; } tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    *r = w->rect;
+    if (tt_window *p = tt_window_get(w->parent)) { LONG x, y; client_origin(p, &x, &y); OffsetRect_(r, x, y); }   /* every ancestor, like ClientToScreen */
+    else { LONG x = 0, y = 0; if (foreign_parent_origin(w, &x, &y)) OffsetRect_(r, x, y); }   /* an embedded child */
+    return TRUE;
+}
+static WINAPI BOOL tt_GetClientRect(HWND h, RECT *r)
+{
+    if (h == tt_GetDesktopWindow() || !h) { RECT m = monitor_rect(0); *r = (RECT){ 0, 0, m.right - m.left, m.bottom - m.top }; return TRUE; }
+    tt_window *w = tt_window_get(h); tt_xwin_info xi;
+    if (!w) {
+        if (foreign(h, &xi)) { *r = (RECT){ 0, 0, xi.client.right - xi.client.left, xi.client.bottom - xi.client.top }; return TRUE; }
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE;
+    }
+    *r = (RECT){ 0, 0, w->client.right - w->client.left, w->client.bottom - w->client.top };
+    return TRUE;
+}
+/* a child whose parent is another process's window (embedded): that parent's client origin on the screen,
+ * as the parent's process told it (xembed.cpp); without it the rectangles stay parent-relative */
+bool tt_user32::foreign_parent_origin(const tt_window *w, LONG *x, LONG *y)
+{
+    POINT o;
+    if (!w->parent || !tt_is_child(w) || tt_window_get(w->parent) || !tt_xembed_origin(w->parent, &o)) return false;
+    *x += o.x; *y += o.y;
+    return true;
+}
+void tt_user32::client_origin(tt_window *w, LONG *x, LONG *y)
+{
+    *x = w->rect.left + w->client.left; *y = w->rect.top + w->client.top;
+    tt_window *last = w;
+    for (tt_window *p = tt_window_get(w->parent); p; p = tt_window_get(p->parent)) { *x += p->rect.left + p->client.left; *y += p->rect.top + p->client.top; last = p; }
+    foreign_parent_origin(last, x, y);
+}
+static WINAPI BOOL tt_ClientToScreen(HWND h, POINT *p)
+{
+    tt_window *w = tt_window_get(h); tt_xwin_info xi;
+    if (!w) { if (!foreign(h, &xi)) return FALSE; p->x += xi.client.left; p->y += xi.client.top; return TRUE; }
+    LONG x, y; client_origin(w, &x, &y); p->x += x; p->y += y; return TRUE;
+}
+/* xwindow.cpp, for another process (a native thread: reads the window table only) */
+bool tt_xwin_local_info(HWND h, tt_xwin_info *i)
+{
+    tt::ScopedLock l(win_lock);
+    tt_window *w = tt_window_get(h);
+    if (!w) return false;
+    memset(i, 0, sizeof *i);
+    i->tid = (uint32_t)w->thread->tid; i->style = w->style; i->exstyle = w->exstyle; i->visible = shown_on_screen(w);
+    i->enabled = w->enabled; i->iconic = w->minimized; i->zoomed = w->maximized; i->unicode = w->proc_unicode;
+    i->window = w->rect;
+    if (tt_window *p = tt_window_get(w->parent)) { LONG x, y; client_origin(p, &x, &y); OffsetRect_(&i->window, x, y); }
+    else { LONG x = 0, y = 0; if (foreign_parent_origin(w, &x, &y)) OffsetRect_(&i->window, x, y); }
+    LONG x, y; client_origin(w, &x, &y);
+    i->client = (RECT){ x, y, x + (w->client.right - w->client.left), y + (w->client.bottom - w->client.top) };
+    i->parent = (uint32_t)(uintptr_t)w->parent; i->owner = (uint32_t)(uintptr_t)w->owner;
+    i->monitor = w->fullscreen ? w->fs_monitor : monitor_from_rect(&w->rect);
+    i->id = (uint64_t)w->id; i->userdata = (uint64_t)w->userdata; i->instance = (uint64_t)(uintptr_t)w->inst;
+    return true;
+}
+static WINAPI BOOL tt_ScreenToClient(HWND h, POINT *p) { tt_window *w = tt_window_get(h); if (!w) return FALSE; LONG x, y; client_origin(w, &x, &y); p->x -= x; p->y -= y; return TRUE; }
+static WINAPI int tt_MapWindowPoints(HWND from, HWND to, POINT *pts, UINT n)
+{
+    LONG fx = 0, fy = 0, tx = 0, ty = 0; tt_window *w;
+    if ((w = tt_window_get(from))) client_origin(w, &fx, &fy);
+    if ((w = tt_window_get(to))) client_origin(w, &tx, &ty);
+    for (UINT i = 0; i < n; i++) { pts[i].x += fx - tx; pts[i].y += fy - ty; }
+    return (int)(((fy - ty) << 16) | ((fx - tx) & 0xFFFF));
+}
+
+static WINAPI BOOL tt_AdjustWindowRectEx(RECT *r, DWORD style, BOOL menu, DWORD ex)
+{
+    RECT ins; frame_insets(style, ex, &ins);
+    if (ex & 0x200 /* WS_EX_CLIENTEDGE */) { ins.left += 2; ins.top += 2; ins.right += 2; ins.bottom += 2; }
+    r->left -= ins.left; r->top -= ins.top + (menu ? 20 : 0); r->right += ins.right; r->bottom += ins.bottom;
+    return TRUE;
+}
+static WINAPI BOOL tt_AdjustWindowRect(RECT *r, DWORD style, BOOL menu) { return tt_AdjustWindowRectEx(r, style, menu, 0); }
+/* the frame at another DPI: borders scale, the caption and menu bar keep their 1-pixel line */
+static WINAPI BOOL tt_AdjustWindowRectExForDpi(RECT *r, DWORD style, BOOL menu, DWORD ex, UINT dpi)
+{
+    if (!r) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    RECT ins; frame_insets(style, ex, &ins);
+    int cap = ins.top - ins.bottom, d = (int)dpi;
+    int b = MulDiv_(ins.left, d, 96), bb = MulDiv_(ins.bottom, d, 96);
+    int top = bb + (cap > 0 ? MulDiv_(cap - 1, d, 96) + 1 : 0);
+    if (ex & 0x200 /* WS_EX_CLIENTEDGE */) { int e = MulDiv_(2, d, 96); b += e; bb += e; top += e; }
+    r->left -= b; r->top -= top + (menu ? MulDiv_(19, d, 96) + 1 : 0); r->right += b; r->bottom += bb;
+    return TRUE;
+}
+
+WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) {   /* another process's window: its thread moves it (SWP_ASYNCWINDOWPOS: without waiting) */
+        if (!tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+        LRESULT r = 0;
+        bool async = flags & 0x4000 /* SWP_ASYNCWINDOWPOS */;
+        if (!xcall(h, XC_SETWINDOWPOS, (uint64_t)(intptr_t)after, flags & ~0x4000u, (uint32_t)x | ((uint64_t)(uint32_t)y << 32),
+                   (uint32_t)cx | ((uint64_t)(uint32_t)cy << 32), &r, async)) return FALSE;
+        return async ? TRUE : (BOOL)r;
+    }
+    RECT old = w->rect;
+    WINDOWPOS wp = { h, after, x, y, cx, cy, flags };
+    call_wndproc(w, WM_WINDOWPOSCHANGING, 0, (LPARAM)&wp);
+    x = wp.x; y = wp.y; cx = wp.cx; cy = wp.cy; flags = wp.flags;
+    if (!(flags & SWP_NOZORDER)) set_zorder(w, wp.hwndInsertAfter);
+    if (w->overlay && w->visible && (!(flags & SWP_NOMOVE) || !(flags & SWP_NOSIZE))
+        && ((!(flags & SWP_NOMOVE) && (x != w->rect.left || y != w->rect.top))
+            || (!(flags & SWP_NOSIZE) && (cx != w->rect.right - w->rect.left || cy != w->rect.bottom - w->rect.top))))
+        overlay_uncover(w);   /* the old place shows the owner again */
+    if (!(flags & SWP_NOMOVE) && (x != w->rect.left || y != w->rect.top) && drag_by_setwindowpos(w)) flags |= SWP_NOMOVE;   /* the compositor moves it */
+    if (!(flags & SWP_NOMOVE)) { int ww = w->rect.right - w->rect.left, hh = w->rect.bottom - w->rect.top; w->rect = (RECT){ x, y, x + ww, y + hh }; }
+    if (!(flags & SWP_NOSIZE)) { w->rect.right = w->rect.left + (cx < 0 ? 0 : cx); w->rect.bottom = w->rect.top + (cy < 0 ? 0 : cy); }
+    RECT old_client = w->client;
+    update_client(w, true);
+    bool changed = memcmp(&old, &w->rect, sizeof old) != 0 || (flags & SWP_FRAMECHANGED);
+    bool resized = old.right - old.left != w->rect.right - w->rect.left || old.bottom - old.top != w->rect.bottom - w->rect.top;
+    if (flags & SWP_SHOWWINDOW) tt_ShowWindow(h, (flags & SWP_NOACTIVATE) ? 8 /* SW_SHOWNA */ : SW_SHOWNORMAL);
+    else if (flags & SWP_HIDEWINDOW) tt_ShowWindow(h, SW_HIDE);
+    if (changed) { if (w->visible) sync_backend(w); send_size_move(w); }
+    if (memcmp(&old, &w->rect, sizeof old)) window_event(EVENT_OBJECT_LOCATIONCHANGE_, w);
+    bool moved = old.left != w->rect.left || old.top != w->rect.top;
+    if (changed && (tt_is_child(w)) && w->visible && !(flags & SWP_NOREDRAW)) {
+        redraw_parent_area(w, old);                                    /* its old place */
+        if (moved || resized) redraw_tree(w);                          /* no bits are copied: it paints at the new place */
+    }
+    if (resized || (flags & SWP_FRAMECHANGED) || memcmp(&old_client, &w->client, sizeof old_client)) {   /* the frame is drawn again */
+        w->needs_ncpaint = true;
+        if (!(flags & SWP_NOREDRAW)) mark_needs_paint(w);
+    }
+    embed_sync(w);
+    tt_xembed_relayout();   /* children of other processes embedded under it move along */
+    return TRUE;
+}
+void tt_window_frame_changed(HWND h) { tt_SetWindowPos(h, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED); }
+void tt_window_redraw_frame(HWND h)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) return;
+    w->needs_ncpaint = true;
+    mark_needs_paint(w);
+    tt_thread_wake(w->thread);
+}
+void tt_window_surface_rect(tt_window *top, RECT *r)
+{
+    RECT s = surface_of(top);
+    LONG x, y; client_origin(top, &x, &y);
+    x -= top->client.left; y -= top->client.top;   /* the window's origin */
+    *r = (RECT){ x + s.left, y + s.top, x + s.right, y + s.bottom };
+}
+void tt_window_client_origin(tt_window *w, LONG *x, LONG *y) { client_origin(w, x, y); }
+static WINAPI BOOL tt_MoveWindow(HWND h, int x, int y, int cx, int cy, BOOL repaint) { (void)repaint; return tt_SetWindowPos(h, NULL, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE); }
+static WINAPI BOOL tt_BringWindowToTop(HWND h) { (void)h; return TRUE; }
+static WINAPI BOOL tt_SetForegroundWindow(HWND h)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) return FALSE;
+    set_active(w);
+    tt_wl_activate(w->wl);
+    if (!w->wl) tt_wnf_foreground(true);   /* no compositor to decide: the process is the foreground one */
+    return TRUE;
+}
+static WINAPI HWND tt_GetForegroundWindow(void) { return active_hwnd; }
+static WINAPI HWND tt_GetActiveWindow(void) { return active_hwnd; }
+static WINAPI HWND tt_SetActiveWindow(HWND h)
+{
+    HWND o = active_hwnd;
+    if (tt_window *w = tt_window_get(h)) set_active(w); else active_hwnd = h;
+    return o;
+}
+static WINAPI HWND tt_GetFocus(void) { return focus_hwnd; }
+WINAPI HWND tt_user32::tt_SetFocus(HWND h)
+{
+    HWND o = focus_hwnd;
+    if (o == h) return o;
+    tt_window *ow = tt_window_get(o), *nw = tt_window_get(h);
+    /* a window of another process embedded in ours: its process gives it the focus (the input of parent and
+     * child threads is shared, as Windows attaches their queues); GetFocus here then returns it */
+    if (h && !nw && tt_xembed_owns_child(h)) {
+        if (!xcall(h, XC_SETFOCUS, 0, 0, 0, 0, NULL, true)) return NULL;
+        focus_hwnd = h;
+        if (ow) send_message(o, WM_KILLFOCUS, (WPARAM)h, 0);
+        return o;
+    }
+    focus_hwnd = h;
+    if (o && !ow) tt_xembed_take_focus(o);   /* a child of another process embedded here had it: it is told */
+    {   /* a window under a child embedded in another process's window: that process routes the keys here */
+        HWND oe = embed_root(ow), ne = embed_root(nw);
+        if (oe && oe != ne) tt_xembed_focus(oe, NULL, false);
+        if (ne) tt_xembed_focus(ne, h, true);
+    }
+    if (ow) send_message(o, WM_KILLFOCUS, (WPARAM)h, 0);
+    tt_imm_focus_changed(ow ? o : NULL, nw ? h : NULL);   /* WM_IME_SETCONTEXT, text input follows the focus */
+    if (nw) send_message(h, WM_SETFOCUS, (WPARAM)o, 0);
+    return o;
+}
+/* the window losing the capture gets WM_CAPTURECHANGED (lParam: the new holder) */
+static void embed_capture_note(HWND o)
+{
+    HWND oe = embed_root(tt_window_get(o)), ne = embed_root(tt_window_get(capture_hwnd));
+    if (oe && oe != ne) tt_xembed_capture(oe, false);
+    if (ne && ne != oe) tt_xembed_capture(ne, true);
+}
+static WINAPI HWND tt_SetCapture(HWND h) { HWND o = capture_hwnd; HWND r = set_capture(tt_window_get(h) ? h : NULL); embed_capture_note(o); return r; }
+static WINAPI BOOL tt_ReleaseCapture(void) { HWND o = capture_hwnd; set_capture(NULL); embed_capture_note(o); return TRUE; }
+static WINAPI HWND tt_GetCapture(void) { return capture_hwnd; }
+/* FlashWindow(Ex): the window asks for the user's attention. On Wayland that is an activation request
+ * without an input serial (xdg_activation_v1): the compositor flashes the task bar entry until the
+ * user goes to the window; it cannot be stopped from here (FLASHW_STOP does nothing) and the count and
+ * rate are the compositor's. Nothing is asked for the active window. Returns whether the window was
+ * drawn active before the call (Windows: the caption state). */
+struct FLASHWINFO_ { UINT cbSize; HWND hwnd; DWORD dwFlags; UINT uCount; DWORD dwTimeout; };
+static BOOL flash(HWND h, bool on)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    tt_window *top = tt_window_get(tt_GetAncestor(h, 2 /* GA_ROOT */));
+    bool active = top && active_hwnd == top->hwnd;
+    if (on && top && !active && top->visible && top->wl) tt_wl_request_attention(top->wl);
+    return active;
+}
+static WINAPI BOOL tt_FlashWindow(HWND h, BOOL invert) { return flash(h, invert != FALSE); }
+static WINAPI BOOL tt_FlashWindowEx(const FLASHWINFO_ *f)
+{
+    if (!f) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (f->cbSize != sizeof *f) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return flash(f->hwnd, (f->dwFlags & 3 /* FLASHW_ALL */) != 0);
+}
+/* RDW_UPDATENOW / RDW_ERASENOW, UpdateWindow: the window (and, as the flags say, its children) gets
+ * WM_NCPAINT, WM_ERASEBKGND and WM_PAINT now, the parent before its children. Window DCs released
+ * meanwhile present once at the end: the screen never shows the parent drawn over its children
+ * before they paint again. */
+__thread uint32_t tt_user32::paint_seq;   /* BeginPaint calls of this thread (DispatchMessage's WM_PAINT check) */
+void tt_window_painted(void) { paint_seq++; }
+static void update_now(tt_window *w, UINT f, int depth = 0)
+{
+    if (!w || depth > 64 || (depth && !shown_on_screen(w))) return;   /* the window asked for paints even when hidden, as Titania always did */
+    if (f & RDW_UPDATENOW_) {
+        if (w->needs_paint) send_message(w->hwnd, WM_PAINT, 0, 0);
+        else if (w->needs_ncpaint) { w->needs_ncpaint = false; send_message(w->hwnd, 0x0085 /* WM_NCPAINT */, 1, 0); }
+    } else if (f & RDW_ERASENOW_) {
+        if (w->needs_ncpaint) { w->needs_ncpaint = false; send_message(w->hwnd, 0x0085, 1, 0); }
+        if (w->erase_pending && w->thread == tt_ensure_thread()) {
+            /* the background of the update region, which stays invalid for the WM_PAINT */
+            typedef HDC (WINAPI *gdcex_t)(HWND, HANDLE, DWORD); typedef int (WINAPI *rdc_t)(HWND, HDC);
+            static gdcex_t gdcex = (gdcex_t)tt_builtin_lookup("user32", "GetDCEx"); static rdc_t rdc = (rdc_t)tt_builtin_lookup("user32", "ReleaseDC");
+            w->erase_pending = false;
+            if (HDC dc = gdcex(w->hwnd, nullptr, 0x10000 /* DCX_USESTYLE */ | 0x200 /* DCX_INTERSECTUPDATE */)) {
+                if (send_message(w->hwnd, WM_ERASEBKGND, (WPARAM)dc, 0) == 0) w->erase_pending = true;   /* not erased: BeginPaint says fErase */
+                rdc(w->hwnd, dc);
+            }
+        }
+    }
+    if (f & RDW_NOCHILDREN_) return;
+    if (!(f & RDW_ALLCHILDREN_) && (w->style & 0x02000000 /* WS_CLIPCHILDREN */)) return;
+    for (tt_window *c : visible_children(w)) update_now(c, f, depth + 1);
+}
+/* GetUpdateRect/GetUpdateRgn (controls.cpp): a copy of the update region; erase: WM_ERASEBKGND now */
+bool tt_window_update_region(HWND h, pixman_region32_t *out, bool erase)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) return false;
+    if (erase && w->erase_pending) update_now(w, RDW_ERASENOW_ | RDW_NOCHILDREN_);
+    pthread_mutex_lock(&upd_lock);
+    if (w->update) pixman_region32_copy(out, w->update); else pixman_region32_clear(out);
+    pthread_mutex_unlock(&upd_lock);
+    return true;
+}
+static void update_now_batched(tt_window *w, UINT f)
+{
+    tt_gdi_defer(true);
+    update_now(w, f);
+    tt_gdi_defer(false);
+}
+static WINAPI BOOL tt_UpdateWindow(HWND h)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    update_now_batched(w, RDW_UPDATENOW_ | RDW_ALLCHILDREN_);
+    return TRUE;
+}
+/* RedrawWindow: rect (client coordinates) or rgn (an HRGN, client coordinates) or the whole window */
+WINAPI BOOL tt_user32::tt_RedrawWindow(HWND h, const RECT *r, void *rgn, UINT f)
+{
+    tt_window *w = h ? tt_window_get(h) : tt_window_get(tt_GetDesktopWindow());
+    if (!w) {
+        if (!h) return TRUE;   /* the desktop: nothing of ours to paint */
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    pixman_region32_t g; bool have = false;
+    pixman_region32_init(&g);
+    if (rgn) {
+        /* a handle that is no region fails; it does not mean the whole window as NULL does */
+        if (!tt_gdi_region_get((HANDLE)rgn, &g)) { pixman_region32_fini(&g); tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        have = true;
+    } else if (r) { if (r->right > r->left && r->bottom > r->top) pixman_region32_init_rect(&g, r->left, r->top, (unsigned)(r->right - r->left), (unsigned)(r->bottom - r->top)); have = true; }
+    if (f & (RDW_INVALIDATE_ | RDW_VALIDATE_ | RDW_INTERNALPAINT_ | RDW_NOINTERNALPAINT_)) {
+        if (!have || pixman_region32_not_empty(&g)) redraw_locked(w, have ? &g : nullptr, f);
+    }
+    pixman_region32_fini(&g);
+    if (f & (RDW_UPDATENOW_ | RDW_ERASENOW_)) update_now_batched(w, f);
+    return TRUE;
+}
+static WINAPI BOOL tt_InvalidateRect(HWND h, const RECT *r, BOOL e)
+{
+    if (!h) return TRUE;   /* NULL: Windows repaints every window; nothing here draws on the desktop */
+    return tt_RedrawWindow(h, r, NULL, RDW_INVALIDATE_ | (e ? RDW_ERASE_ : 0));
+}
+static WINAPI BOOL tt_ValidateRect(HWND h, const RECT *r)
+{
+    if (!h) return TRUE;
+    return tt_RedrawWindow(h, r, NULL, RDW_VALIDATE_ | RDW_NOCHILDREN_);
+}
+struct WINDOWPLACEMENT_ { UINT length, flags, showCmd; POINT ptMinPosition, ptMaxPosition; RECT rcNormalPosition; };
+static_assert(sizeof(WINDOWPLACEMENT_) == 44);
+static WINAPI BOOL tt_GetWindowPlacement(HWND h, WINDOWPLACEMENT_ *p)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!p) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    p->length = sizeof *p; p->flags = 0;
+    p->showCmd = w->minimized ? 2 /* SW_SHOWMINIMIZED */ : w->maximized ? 3 /* SW_SHOWMAXIMIZED */ : 1 /* SW_SHOWNORMAL */;
+    p->ptMinPosition = (POINT){ -1, -1 }; p->ptMaxPosition = (POINT){ -1, -1 };
+    p->rcNormalPosition = w->rect;
+    return TRUE;
+}
+static WINAPI BOOL tt_SetWindowPlacement(HWND h, const WINDOWPLACEMENT_ *p)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!p || p->length != sizeof *p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    const RECT &r = p->rcNormalPosition;
+    if (!w->maximized && !w->minimized)
+        tt_SetWindowPos(h, NULL, r.left, r.top, r.right - r.left, r.bottom - r.top, 0x0004 /* SWP_NOZORDER */ | 0x0010 /* SWP_NOACTIVATE */);
+    tt_ShowWindow(h, (int)p->showCmd);
+    return TRUE;
+}
+
+static WINAPI LONG_PTR tt_GetWindowLongPtrW(HWND h, int idx)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) {   /* another process's window: what can be told without its memory */
+        tt_xwin_info xi;
+        if (foreign(h, &xi)) switch (idx) {
+            case GWL_STYLE: return (LONG)xi.style;
+            case GWL_EXSTYLE: return (LONG)xi.exstyle;
+            case GWLP_HWNDPARENT: return (LONG_PTR)(xi.parent ? xi.parent : xi.owner);
+            case GWL_ID: return (LONG_PTR)xi.id;
+            case GWLP_USERDATA: return (LONG_PTR)xi.userdata;
+            case GWLP_HINSTANCE: return (LONG_PTR)xi.instance;
+            default: tt_set_last_error(ERROR_ACCESS_DENIED); return 0;
+        }
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0;
+    }
+    switch (idx) {
+    case GWL_WNDPROC: return (LONG_PTR)proc_for(w->proc, w->proc_unicode, true);
+    case GWLP_HINSTANCE: return (LONG_PTR)w->inst;
+    case GWLP_HWNDPARENT: return (LONG_PTR)(w->parent ? w->parent : w->owner);
+    case GWL_ID: return w->id;
+    case GWL_STYLE: return (LONG)w->style;
+    case GWL_EXSTYLE: return (LONG)w->exstyle;
+    case GWLP_USERDATA: return w->userdata;
+    default:
+        if (idx >= 0 && idx + 8 <= w->cls->wnd_extra) return *(LONG_PTR *)(w->extra + idx);
+        if (idx >= 0 && idx + 4 <= w->cls->wnd_extra) return *(LONG *)(w->extra + idx);
+        tt_set_last_error(1413); return 0;
+    }
+}
+/* unicode: the W function. A new window procedure makes the window Unicode or ANSI by the API that
+ * installed it, as on Windows: typed characters reach it as UTF-16 or in the ANSI code page (bug: the
+ * window kept its creating API's kind, an SetWindowLongPtrW subclass of an ANSI-made EDIT got ANSI
+ * bytes, an SetWindowLongPtrA subclass of a runtime-made one UTF-16 codes) */
+LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w && tt_xwin_owner(h, NULL)) {
+        /* another process's window: styles, ID, user data and the like through its thread; never a
+         * window procedure or instance (addresses of this process): ERROR_ACCESS_DENIED, as on Windows */
+        if (idx == GWL_WNDPROC || idx == GWLP_HINSTANCE) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
+        LRESULT r = 0;
+        tt_set_last_error(0);
+        xcall(h, XC_SETLONG, (uint64_t)(int64_t)idx, (uint64_t)(int64_t)v, 0, 0, &r, false);
+        return (LONG_PTR)r;
+    }
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    LONG_PTR old = tt_GetWindowLongPtrW(h, idx);
+    switch (idx) {
+    case GWL_WNDPROC: {   /* the old procedure as the caller's kind sees it; a procedure handle names its own kind */
+        old = (LONG_PTR)proc_for(w->proc, w->proc_unicode, unicode);
+        WNDPROC p = (WNDPROC)v; bool k = unicode;
+        if (proc_is_handle((const void *)p) && !proc_from_handle((const void *)p, &p, &k)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        w->proc = p; w->proc_unicode = k;
+        break;
+    }
+    case GWLP_HINSTANCE: w->inst = (HINSTANCE)v; break;
+    case GWLP_HWNDPARENT:
+        if (tt_is_child(w)) return (LONG_PTR)tt_SetParent(h, (HWND)v);   /* on a child window it is SetParent */
+        if (v && !tt_window_get((HWND)v)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+        /* the new owner must not be owned by the window, nor be it (Windows and Wine's server walk the
+         * owner chain): such an owner is refused and the old one stays */
+        { int n = 0; for (tt_window *o = tt_window_get((HWND)v); o; o = tt_window_get(o->owner))
+            if (o == w || ++n > 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; } }
+        w->owner = (HWND)v; tt_wlhints_owner_changed(w); break;
+    case GWL_ID: w->id = v; break;
+    case GWL_STYLE:
+        /* a top-level window keeps WS_CLIPSIBLINGS: Windows does not let it be reset (review F4) */
+        if (!w->parent && !w->message_only) v |= 0x04000000 /* WS_CLIPSIBLINGS */;
+        w->style = (DWORD)v; w->exstyle = fix_exstyle(w->style, w->exstyle); update_client(w, true); if (w->visible && w->wl) tt_wl_set_decorated(w->wl, !w->fullscreen && (w->style & WS_CAPTION) == WS_CAPTION);
+        sync_toplevel(w); embed_sync(w);   /* WS_CHILD under another process's window: embedded now (or no more) */
+        break;
+    case GWL_EXSTYLE: { DWORD o = w->exstyle; w->exstyle = fix_exstyle(w->style, (DWORD)v); tt_layered_exstyle(w, o); break; }
+    case GWLP_USERDATA: w->userdata = v; break;
+    default:
+        if (idx >= 0 && idx + 8 <= w->cls->wnd_extra) *(LONG_PTR *)(w->extra + idx) = v;
+        else if (idx >= 0 && idx + 4 <= w->cls->wnd_extra) *(LONG *)(w->extra + idx) = (LONG)v;
+        break;
+    }
+    return old;
+}
+static WINAPI LONG_PTR tt_SetWindowLongPtrW(HWND h, int idx, LONG_PTR v) { return set_window_long(h, idx, v, true); }
+/* GetWindowLongPtrA/W(GWLP_WNDPROC): a procedure of the other kind comes as a procedure handle that
+ * CallWindowProc translates through (bug: the procedure itself, which CallWindowProcA then called with
+ * ANSI parameters although it takes UTF-16, and the other way round) */
+static WINAPI LONG_PTR tt_GetWindowLongPtrA(HWND h, int idx)
+{
+    tt_window *w = idx == GWL_WNDPROC ? tt_window_get(h) : nullptr;
+    if (w) return (LONG_PTR)proc_for(w->proc, w->proc_unicode, false);
+    return tt_GetWindowLongPtrW(h, idx);
+}
+static WINAPI LONG tt_GetWindowLongA(HWND h, int idx) { return (LONG)tt_GetWindowLongPtrA(h, idx); }
+static WINAPI LONG_PTR tt_SetWindowLongPtrA(HWND h, int idx, LONG_PTR v) { return set_window_long(h, idx, v, false); }
+static WINAPI LONG tt_GetWindowLongW(HWND h, int i) { return (LONG)tt_GetWindowLongPtrW(h, i); }
+static WINAPI LONG tt_SetWindowLongW(HWND h, int i, LONG v) { return (LONG)set_window_long(h, i, v, true); }
+static WINAPI LONG tt_SetWindowLongA(HWND h, int i, LONG v) { return (LONG)set_window_long(h, i, v, false); }
+
+TT_EXPORTS("user32", user32_geom, TT_X(SetWindowTextW), TT_X(SetWindowTextA), TT_X(GetWindowTextW), TT_X(GetWindowTextA), TT_X(GetWindowTextLengthW),
+    TT_X(GetWindowTextLengthA), TT_X(GetWindowRect), TT_X(GetClientRect), TT_X(ClientToScreen), TT_X(ScreenToClient), TT_X(MapWindowPoints),
+    TT_X(AdjustWindowRectEx), TT_X(AdjustWindowRect), TT_X(AdjustWindowRectExForDpi), TT_X(SetWindowPos), TT_X(MoveWindow), TT_X(BringWindowToTop),
+    TT_X(SetForegroundWindow), TT_X(GetForegroundWindow), TT_X(GetActiveWindow), TT_X(SetActiveWindow), TT_X(GetFocus), TT_X(SetFocus),
+    TT_X(SetCapture), TT_X(ReleaseCapture), TT_X(GetCapture), TT_X(FlashWindow), TT_X(FlashWindowEx), TT_X(UpdateWindow), TT_X(InvalidateRect),
+    TT_X(ValidateRect), TT_X(RedrawWindow), TT_X(GetWindowPlacement), TT_X(SetWindowPlacement), TT_X(GetWindowLongPtrW), TT_X(SetWindowLongPtrW),
+    TT_X(GetWindowLongPtrA), TT_X(SetWindowLongPtrA), TT_X(GetWindowLongW), TT_X(SetWindowLongW), TT_X(GetWindowLongA), TT_X(SetWindowLongA))

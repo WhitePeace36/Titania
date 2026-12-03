@@ -1,0 +1,434 @@
+/* user32_input.cpp: key state, keyboard layouts, the cursor, LoadImage and bitmaps (split from user32.cpp) */
+#include "user32_internal.h"
+
+/* ------------------------------------------------------------------ input state APIs */
+
+static bool dinput_exclusive_mouse;
+static tt_window *cursor_root(void);
+static void update_pointer_mode(void)
+{
+    /* mouse-look heuristic: hidden cursor + (clip or warp) => lock the pointer, run a virtual cursor */
+    bool lock = show_cursor_count < 0 || current_cursor == NULL;
+    lock = lock && (clip_active || pointer_locked) && active_hwnd;
+    lock = lock || (dinput_exclusive_mouse && active_hwnd);              /* DISCL_EXCLUSIVE | DISCL_FOREGROUND mouse */
+    if (lock == pointer_locked) return;
+    if (!lock) {
+        /* the virtual cursor moved with the user's motion while locked: the pointer comes back where
+         * the cursor is now (the lock hint, warped there on unlock), not where it was locked or last
+         * set. Unlocks the compositor makes (focus loss) never come here and warp nothing. */
+        tt_window *t = cursor_root();
+        if (t && t->wl) { LONG ox, oy; surface_origin(t, &ox, &oy); tt_wl_warp_pointer(t->wl, cursor_pos.x - ox, cursor_pos.y - oy); }
+    }
+    pointer_locked = lock; tt_wl_pointer_lock(lock);
+}
+
+/* for DirectInput: the active top-level window (read from the input thread too) and exclusive mouse mode */
+HWND tt_user_active_window(void) { return __atomic_load_n(&active_hwnd, __ATOMIC_RELAXED); }
+void tt_user_dinput_exclusive_mouse(bool on) { dinput_exclusive_mouse = on; update_pointer_mode(); }
+
+static WINAPI SHORT tt_GetAsyncKeyState(int vk) { return (vk >= 0 && vk < 256 && (key_state[vk] & 0x80)) ? (SHORT)0x8000 : 0; }
+static WINAPI SHORT tt_GetKeyState(int vk) { if (vk < 0 || vk >= 256) return 0; return (SHORT)(((key_state[vk] & 0x80) ? 0xFF80 : 0) | (key_state[vk] & 1)); }
+static WINAPI BOOL tt_GetKeyboardState(BYTE *s) { if (!s) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } memcpy(s, key_state, 256); return TRUE; }
+static WINAPI BOOL tt_SetKeyboardState(const BYTE *s) { if (!s) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } memcpy(key_state, s, 256); return TRUE; }
+/* the layout functions work on the xkb keymap (kbdlayout.cpp) */
+static WINAPI UINT tt_MapVirtualKeyExW(UINT c, UINT t, HANDLE l) { return tt_kbd_map_vk(l, c, t); }
+static WINAPI UINT tt_MapVirtualKeyW(UINT c, UINT t) { return tt_kbd_map_vk(NULL, c, t); }
+static WINAPI UINT tt_MapVirtualKeyExA(UINT c, UINT t, HANDLE l);
+static WINAPI UINT tt_MapVirtualKeyA(UINT c, UINT t) { return tt_MapVirtualKeyExA(c, t, NULL); }
+static WINAPI UINT tt_MapVirtualKeyExA(UINT c, UINT t, HANDLE l)
+{
+    UINT r = tt_kbd_map_vk(l, c, t);
+    if (t == 2 && (r & 0xFFFF) >= 0x80) {   /* MAPVK_VK_TO_CHAR: the character in the ANSI code page */
+        WCHAR w = (WCHAR)r; char a[8]; BOOL lossy = FALSE;
+        typedef int (WINAPI *w2m_t)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
+        int k = ((w2m_t)tt_builtin_lookup("kernel32", "WideCharToMultiByte"))(0 /* CP_ACP */, 0, &w, 1, a, sizeof a, NULL, &lossy);
+        r = (r & 0x80000000u) | (k == 1 && !lossy ? (BYTE)a[0] : 0u);
+    }
+    return r;
+}
+/* GetKeyNameText: the names Windows' keyboard layouts give the keys without a character (by scan
+ * code, extended keys separately), in the layout's language (English; German for de layouts); keys
+ * that type a character are named by it, upper case. lParam bit 24: extended, bit 25: "don't care"
+ * about left/right (Right Shift reads Shift). */
+namespace {
+struct key_name { BYTE scan; const char *en, *de; };
+const key_name key_names[] = {
+    { 0x01, "Esc", "Esc" }, { 0x0E, "Backspace", "R\xC3\xBC" "cktaste" }, { 0x0F, "Tab", "Tabulator" }, { 0x1C, "Enter", "Eingabe" },
+    { 0x1D, "Ctrl", "Strg" }, { 0x2A, "Shift", "Umschalt" }, { 0x36, "Right Shift", "Umschalt rechts" }, { 0x37, "Num *", "* (Zehnertastatur)" },
+    { 0x38, "Alt", "Alt" }, { 0x39, "Space", "Leer" }, { 0x3A, "Caps Lock", "Feststell" }, { 0x3B, "F1", "F1" }, { 0x3C, "F2", "F2" },
+    { 0x3D, "F3", "F3" }, { 0x3E, "F4", "F4" }, { 0x3F, "F5", "F5" }, { 0x40, "F6", "F6" }, { 0x41, "F7", "F7" }, { 0x42, "F8", "F8" },
+    { 0x43, "F9", "F9" }, { 0x44, "F10", "F10" }, { 0x45, "Pause", "Pause" }, { 0x46, "Scroll Lock", "Rollen" },
+    { 0x47, "Num 7", "7 (Zehnertastatur)" }, { 0x48, "Num 8", "8 (Zehnertastatur)" }, { 0x49, "Num 9", "9 (Zehnertastatur)" },
+    { 0x4A, "Num -", "- (Zehnertastatur)" }, { 0x4B, "Num 4", "4 (Zehnertastatur)" }, { 0x4C, "Num 5", "5 (Zehnertastatur)" },
+    { 0x4D, "Num 6", "6 (Zehnertastatur)" }, { 0x4E, "Num +", "+ (Zehnertastatur)" }, { 0x4F, "Num 1", "1 (Zehnertastatur)" },
+    { 0x50, "Num 2", "2 (Zehnertastatur)" }, { 0x51, "Num 3", "3 (Zehnertastatur)" }, { 0x52, "Num 0", "0 (Zehnertastatur)" },
+    { 0x53, "Num Del", "Komma (Zehnertastatur)" }, { 0x54, "Sys Req", "S-Abf" }, { 0x57, "F11", "F11" }, { 0x58, "F12", "F12" },
+    { 0x64, "F13", "F13" }, { 0x65, "F14", "F14" }, { 0x66, "F15", "F15" }, { 0x67, "F16", "F16" }, { 0x68, "F17", "F17" },
+    { 0x69, "F18", "F18" }, { 0x6A, "F19", "F19" }, { 0x6B, "F20", "F20" }, { 0x6C, "F21", "F21" }, { 0x6D, "F22", "F22" },
+    { 0x6E, "F23", "F23" }, { 0x76, "F24", "F24" },
+};
+const key_name key_names_ext[] = {
+    { 0x1C, "Num Enter", "Eingabe (Zehnertastatur)" }, { 0x1D, "Right Ctrl", "Strg-Rechts" }, { 0x35, "Num /", "/ (Zehnertastatur)" },
+    { 0x37, "Prnt Scrn", "Druck" }, { 0x38, "Right Alt", "Alt Gr" }, { 0x45, "Num Lock", "Num-Taste" }, { 0x46, "Break", "Untbr" },
+    { 0x47, "Home", "Pos1" }, { 0x48, "Up", "Nach-oben" }, { 0x49, "Page Up", "Bild-Nach-oben" }, { 0x4B, "Left", "Nach-links" },
+    { 0x4D, "Right", "Nach-rechts" }, { 0x4F, "End", "Ende" }, { 0x50, "Down", "Nach-unten" }, { 0x51, "Page Down", "Bild-Nach-unten" },
+    { 0x52, "Insert", "Einfg" }, { 0x53, "Delete", "Entf" }, { 0x56, "Help", "Hilfe" }, { 0x5B, "Left Windows", "Linke Windows" },
+    { 0x5C, "Right Windows", "Rechte Windows" }, { 0x5D, "Application", "Anwendung" },
+};
+}
+static WINAPI int tt_GetKeyNameTextW(LONG lp, LPWSTR buf, int n)
+{
+    if (n <= 0 || !buf) return 0;
+    UINT scan = (lp >> 16) & 0xFF;
+    bool ext = (lp >> 24) & 1, dont_care = (lp >> 25) & 1;
+    HANDLE hkl = tt_kbd_active();
+    bool de = ((uintptr_t)hkl & 0x3FF) == 0x07;                 /* LANG_GERMAN */
+    if (dont_care) {                                            /* left and right are one key */
+        if (scan == 0x36) scan = 0x2A;
+        if ((scan == 0x1D || scan == 0x38) && ext) ext = false;
+    }
+    const char *name = nullptr;
+    const key_name *t = ext ? key_names_ext : key_names;
+    size_t nt = ext ? sizeof key_names_ext / sizeof *key_names_ext : sizeof key_names / sizeof *key_names;
+    for (size_t i = 0; i < nt; i++) if (t[i].scan == scan) { name = de ? t[i].de : t[i].en; break; }
+    WCHAR out[64]; int len = 0;
+    if (name) len = tt_utf8_to_utf16(name, -1, out, 64) - 1;
+    else if (!ext) {
+        /* a key that types something: its character in this layout */
+        UINT vk = tt_kbd_map_vk(hkl, scan, 3 /* MAPVK_VSC_TO_VK_EX */);
+        UINT ch = vk ? tt_kbd_map_vk(hkl, vk, 2 /* MAPVK_VK_TO_CHAR */) & 0xFFFF : 0;
+        if (ch >= 0x20) {
+            static WCHAR *(WINAPI *upper)(WCHAR *) = (WCHAR *(WINAPI *)(WCHAR *))tt_builtin_lookup("user32", "CharUpperW");
+            out[0] = (WCHAR)(uintptr_t)upper((WCHAR *)(uintptr_t)ch); len = 1;   /* Unicode case mapping: ü -> Ü */
+        }
+    }
+    if (len < 0) len = 0;
+    if (len > n - 1) len = n - 1;
+    memcpy(buf, out, (size_t)len * sizeof(WCHAR));
+    buf[len] = 0;
+    return len;
+}
+static WINAPI SHORT tt_VkKeyScanExW(WCHAR c, HANDLE l) { return tt_kbd_vk_scan(l, c); }
+static WINAPI SHORT tt_VkKeyScanW(WCHAR c) { return tt_kbd_vk_scan(NULL, c); }
+static SHORT vk_scan_a(char c, HANDLE l)
+{
+    WCHAR w = 0;
+    typedef int (WINAPI *m2w_t)(UINT, DWORD, const char *, int, WCHAR *, int);
+    if (((m2w_t)tt_builtin_lookup("kernel32", "MultiByteToWideChar"))(0 /* CP_ACP */, 0, &c, 1, &w, 1) != 1) return -1;
+    return tt_kbd_vk_scan(l, w);
+}
+static WINAPI SHORT tt_VkKeyScanA(char c) { return vk_scan_a(c, NULL); }
+static WINAPI SHORT tt_VkKeyScanExA(char c, HANDLE l) { return vk_scan_a(c, l); }
+static WINAPI HANDLE tt_GetKeyboardLayout(DWORD t) { (void)t; return tt_kbd_active(); }
+static WINAPI int tt_GetKeyboardLayoutList(int n, HANDLE *l) { return tt_kbd_list(n, l); }
+/* the focus window hears about a new layout (WM_INPUTLANGCHANGE: charset, HKL) */
+static void layout_changed(HANDLE hkl)
+{
+    tt_window *f = tt_window_get(focus_hwnd);
+    if (!f) f = tt_window_get(active_hwnd);
+    if (!f) return;
+    if (f->thread == tt_ensure_thread()) send_message(f->hwnd, 0x0051 /* WM_INPUTLANGCHANGE */, 0, (LPARAM)hkl);
+    else queue_post(f->thread, f->hwnd, 0x0051, 0, (LPARAM)hkl);
+}
+static WINAPI HANDLE tt_ActivateKeyboardLayout(HANDLE l, UINT f)
+{
+    (void)f;
+    HANDLE prev = tt_kbd_activate(l);
+    if (!prev) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    HANDLE now = tt_kbd_active();
+    if (now != prev) layout_changed(now);
+    return prev;
+}
+static WINAPI HANDLE tt_LoadKeyboardLayoutW(LPCWSTR n, UINT f)
+{
+    if (!n) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
+    HANDLE prev = tt_kbd_active();
+    HANDLE h = tt_kbd_load(n, f);
+    if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if (tt_kbd_active() != prev) layout_changed(h);
+    return h;
+}
+static WINAPI HANDLE tt_LoadKeyboardLayoutA(LPCSTR n, UINT f)
+{
+    if (!n) { tt_set_last_error(ERROR_NOACCESS); return NULL; }
+    WCHAR w[16]; int i = 0;
+    for (; n[i] && i < 15; i++) w[i] = (BYTE)n[i];
+    if (n[i]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    w[i] = 0;
+    return tt_LoadKeyboardLayoutW(w, f);
+}
+static WINAPI BOOL tt_UnloadKeyboardLayout(HANDLE l)
+{
+    if (!tt_kbd_unload(l)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return TRUE;
+}
+/* ToUnicode keeps its own dead key state (Windows: the thread's, shared with TranslateMessage; here
+ * the characters of real keys are worked out when the key comes, with the input path's own state,
+ * so a program calling ToUnicode on WM_KEYDOWN sees the dead key exactly once; TranslateMessage uses
+ * this state only for key messages a program made itself). flags & 4: do not change that state. */
+static WCHAR tu_dead;
+WINAPI int tt_user32::tt_ToUnicodeEx(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT flags, HANDLE l)
+{
+    if (!st || !buf || n <= 0) return 0;
+    if (scan & 0x8000) return 0;   /* a key release */
+    WCHAR c[2], out[3]; bool dead = false;
+    int k = tt_kbd_vk_chars(l, vk, st, c, &dead), m = 0;
+    if (k <= 0) return 0;
+    bool keep = flags & 4;
+    if (dead && !tu_dead) {
+        buf[0] = c[0];
+        if (n > 1) buf[1] = 0;
+        if (!keep) tu_dead = c[0];
+        return -1;
+    }
+    if (tu_dead) {
+        WCHAR comp = !dead && k == 1 ? tt_kbd_compose(tu_dead, c[0]) : 0;
+        if (comp) out[m++] = comp;
+        else { out[m++] = tu_dead; for (int i = 0; i < k; i++) out[m++] = c[i]; }
+        if (!keep) tu_dead = 0;
+    } else for (int i = 0; i < k; i++) out[m++] = c[i];
+    int w = m < n ? m : n;
+    memcpy(buf, out, (size_t)w * sizeof(WCHAR));
+    if (w < n) buf[w] = 0;
+    return w;
+}
+static WINAPI int tt_ToUnicode(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT f) { return tt_ToUnicodeEx(vk, scan, st, buf, n, f, NULL); }
+
+static WINAPI BOOL tt_GetCursorPos(POINT *p)
+{
+    if (!p) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    *p = cursor_pos;
+    return TRUE;
+}
+static WINAPI BOOL tt_GetPhysicalCursorPos(POINT *p) { return tt_GetCursorPos(p); }
+/* the top-level window under the cursor, cheaply: the locked pointer's window, the one the pointer is
+ * on, the capture's, when the cursor is inside it; only else the full lookup (window_from_point
+ * scans and sorts the window table twice: ~20 us, SetCursorPos runs per mouse report in mouse-look) */
+static tt_window *cursor_root(void)
+{
+    auto holds = [](tt_window *w) { return w && !w->destroyed && w->visible && !w->minimized && pt_in(w->rect, cursor_pos) ? w : nullptr; };
+    tt_window *t = nullptr;
+    /* the pointer's window first: the compositor only takes a warp on the surface that has the pointer
+     * (menu tracking: the capture on the owner, the pointer on the popup) */
+    if (pointer_locked) t = holds(pointer_window ? pointer_window : tt_window_get(active_hwnd));
+    if (!t) t = holds(pointer_window);
+    if (!t && capture_hwnd) t = holds(tt_window_get(tt_GetAncestor(capture_hwnd, 2 /* GA_ROOT */)));
+    if (!t) t = tt_window_get(tt_GetAncestor(window_from_point(cursor_pos), 2 /* GA_ROOT */));
+    return t;
+}
+/* the cursor was moved by the application (SetCursorPos) or for it (ClipCursor) from `old`: the
+ * window under it gets a WM_MOUSEMOVE when it really moved (no raw input, no low-level hook, as on
+ * Windows), and the Wayland pointer follows (a warp, or the locked pointer's position hint) */
+static void cursor_moved(POINT old)
+{
+    track_motion();
+    if (old.x == cursor_pos.x && old.y == cursor_pos.y) return;
+    tt_window *t = cursor_root();
+    if (t && t->wl) { LONG ox, oy; surface_origin(t, &ox, &oy); tt_wl_warp_pointer(t->wl, cursor_pos.x - ox, cursor_pos.y - oy); }
+    post_mouse(t, WM_MOUSEMOVE, 0);
+}
+WINAPI BOOL tt_user32::tt_SetCursorPos(int x, int y)
+{
+    POINT old = cursor_pos;
+    /* the cursor stays on the virtual screen (Windows clamps, it never fails) */
+    RECT v = monitor_rect(0);
+    for (int i = 1; i < tt_wl_monitor_count(); i++) { RECT m = monitor_rect(i); v.left = std::min(v.left, m.left); v.top = std::min(v.top, m.top); v.right = std::max(v.right, m.right); v.bottom = std::max(v.bottom, m.bottom); }
+    vcur_x = std::clamp((LONG)x, v.left, v.right - 1); vcur_y = std::clamp((LONG)y, v.top, v.bottom - 1);
+    clamp_clip();
+    cursor_pos.x = (LONG)vcur_x; cursor_pos.y = (LONG)vcur_y;
+    cursor_moved(old);
+    /* a hidden cursor moved by the application: mouse-look, the pointer is locked and drives a
+     * virtual cursor (a warp each frame would race the user's motion) */
+    if (!pointer_locked && (show_cursor_count < 0 || current_cursor == NULL) && active_hwnd) { pointer_locked = true; tt_wl_pointer_lock(true); }
+    return TRUE;
+}
+static WINAPI BOOL tt_ClipCursor(const RECT *r)
+{
+    if (r) { clip_rect = *r; clip_active = true; } else clip_active = false;
+    tt_window *w = tt_window_get(active_hwnd);
+    if (w && !(show_cursor_count < 0 || current_cursor == NULL)) tt_wl_pointer_confine(w, clip_active);
+    update_pointer_mode();
+    if (clip_active) {   /* a cursor outside the new rectangle moves into it at once */
+        POINT old = cursor_pos;
+        clamp_clip();
+        cursor_pos.x = (LONG)vcur_x; cursor_pos.y = (LONG)vcur_y;
+        cursor_moved(old);
+    }
+    return TRUE;
+}
+static WINAPI BOOL tt_GetClipCursor(RECT *r) { *r = clip_active ? clip_rect : monitor_rect(0); return TRUE; }
+bool tt_cursoricon_show(HCURSOR c);   /* cursoricon.cpp */
+HCURSOR tt_set_cursor_internal(HCURSOR c);
+static HCURSOR cursor_applied = (HCURSOR)(intptr_t)-1;   /* what tt_set_cursor_internal gave the compositor last */
+static bool cursor_applied_visible;
+/* an embedded child of another process showed its cursor shape while the pointer was over it: ours again
+ * (review 104b M2: the cache said ours was still shown, and the child's I-beam stayed on our windows) */
+static void cursor_reapply_run(void *)
+{
+    cursor_applied = (HCURSOR)(intptr_t)-1;
+    if (!tt_xembed_pointer_inside()) tt_set_cursor_internal(current_cursor);
+}
+void tt_user_cursor_reapply(void)
+{
+    /* on a window thread of ours, not racing its SetCursor (review 104b R4) */
+    tt_window *w = pointer_window ? pointer_window : tt_window_get(active_hwnd);
+    if (!w || !tt_post_thread_call(w->thread, cursor_reapply_run, NULL)) cursor_reapply_run(NULL);
+}
+HCURSOR tt_set_cursor_internal(HCURSOR c)
+{
+    HCURSOR o = current_cursor;
+    current_cursor = c;
+    if (tt_xembed_pointer_inside())   /* the pointer is over our child in another process's window: that process shows it */
+        tt_xembed_cursor((show_cursor_count < 0 || !c) ? 0 : ((uintptr_t)c < 0x10000 ? (int)(uintptr_t)c : 32512));
+    /* WM_SETCURSOR sets the same cursor on every mouse move: only changes reach the compositor */
+    HCURSOR &applied = cursor_applied;
+    bool &applied_visible = cursor_applied_visible;
+    bool visible = !(show_cursor_count < 0 || !c);
+    if (c == applied && visible == applied_visible) return o;
+    applied = c; applied_visible = visible;
+    int idc = (show_cursor_count < 0 || !c) ? 0 : ((uintptr_t)c < 0x10000 ? (int)(uintptr_t)c : 32512);
+    if (!idc || (uintptr_t)c < 0x10000 || !tt_cursoricon_show(c)) tt_wl_set_cursor_shape(idc);   /* custom images: cursoricon.cpp */
+    update_pointer_mode();
+    return o;
+}
+static WINAPI HCURSOR tt_SetCursor(HCURSOR c) { return tt_set_cursor_internal(c); }
+static WINAPI HCURSOR tt_GetCursor(void) { return current_cursor; }
+static WINAPI int tt_ShowCursor(BOOL show)
+{
+    show_cursor_count += show ? 1 : -1;
+    tt_set_cursor_internal(current_cursor);
+    return show_cursor_count;
+}
+typedef struct { DWORD cbSize, flags; HCURSOR hCursor; POINT ptScreenPos; } CURSORINFO;
+static WINAPI BOOL tt_GetCursorInfo(CURSORINFO *ci) { ci->flags = show_cursor_count >= 0 ? 1 : 0; ci->hCursor = current_cursor; ci->ptScreenPos = cursor_pos; return TRUE; }
+/* bitmaps from RT_BITMAP resources or .bmp files are real DDBs (CreateDIBitmap); icons and cursors are
+ * stock handles for now */
+static HANDLE dib_to_bitmap(const BYTE *bi, size_t avail)
+{
+    typedef HANDLE (WINAPI *cdib_t)(HDC, const void *, DWORD, const void *, const void *, UINT);
+    typedef HDC (WINAPI *getdc_t)(HWND);
+    typedef int (WINAPI *reldc_t)(HWND, HDC);
+    if (avail < 12) return NULL;
+    DWORD hsz = *(const DWORD *)bi;
+    if (hsz == 12) return NULL;   /* BITMAPCOREHEADER: OS/2 bitmaps are not supported */
+    if (hsz < 40 || hsz > avail) return NULL;
+    WORD bpp = *(const WORD *)(bi + 14);
+    DWORD comp = *(const DWORD *)(bi + 16), used = *(const DWORD *)(bi + 32);
+    DWORD colors = used ? used : (bpp <= 8 ? 1u << bpp : 0);
+    size_t off = hsz + (comp == 3 /* BI_BITFIELDS */ && hsz == 40 ? 12 : 0) + colors * 4;
+    if (off > avail) return NULL;
+    HDC dc = ((getdc_t)tt_builtin_lookup("user32", "GetDC"))(NULL);
+    HANDLE b = ((cdib_t)tt_builtin_lookup("gdi32", "CreateDIBitmap"))(dc, bi, 4 /* CBM_INIT */, bi + off, bi, 0 /* DIB_RGB_COLORS */);
+    ((reldc_t)tt_builtin_lookup("user32", "ReleaseDC"))(NULL, dc);
+    return b;
+}
+/* LoadBitmap(NULL, OBM_CHECKBOXES): the system's check box images, 4 columns (unchecked, checked,
+ * pressed unchecked, pressed checked) by 3 rows (check box, radio button, 3-state box) of 13x13
+ * cells, drawn by DrawFrameControl. Delphi's VCL and Inno Setup size their check boxes from it
+ * (width / 4, height / 3): without it Inno's task list drew its boxes 0 px wide. */
+static HANDLE oem_checkboxes(void)
+{
+    const int c = 13;
+    struct { DWORD size; LONG w, h; WORD planes, bpp; DWORD comp, isize; LONG xp, yp; DWORD used, imp; } bi = { 40, 4 * c, -3 * c, 1, 32, 0, 0, 0, 0, 0, 0 };
+    void *bits = nullptr;
+    HANDLE bm = ((HANDLE (WINAPI *)(HDC, const void *, UINT, void **, HANDLE, DWORD))tt_builtin_lookup("gdi32", "CreateDIBSection"))(nullptr, &bi, 0, &bits, nullptr, 0);
+    if (!bm) return nullptr;
+    memset(bits, 0xFF, (size_t)(4 * c) * (3 * c) * 4);   /* white around the round glyphs */
+    HDC dc = ((HDC (WINAPI *)(HDC))tt_builtin_lookup("gdi32", "CreateCompatibleDC"))(nullptr);
+    HANDLE old = ((HANDLE (WINAPI *)(HDC, HANDLE))tt_builtin_lookup("gdi32", "SelectObject"))(dc, bm);
+    auto dfc = (BOOL (WINAPI *)(HDC, RECT *, UINT, UINT))tt_builtin_lookup("user32", "DrawFrameControl");
+    static const UINT kinds[3] = { 0 /* DFCS_BUTTONCHECK */, 4 /* DFCS_BUTTONRADIO */, 8 /* DFCS_BUTTON3STATE */ };
+    static const UINT states[4] = { 0, 0x400 /* DFCS_CHECKED */, 0x200 /* DFCS_PUSHED */, 0x600 };
+    for (int row = 0; row < 3; row++)
+        for (int col = 0; col < 4; col++) {
+            RECT r = { col * c, row * c, col * c + c, row * c + c };
+            dfc(dc, &r, 4 /* DFC_BUTTON */, kinds[row] | states[col]);
+        }
+    ((HANDLE (WINAPI *)(HDC, HANDLE))tt_builtin_lookup("gdi32", "SelectObject"))(dc, old);
+    ((BOOL (WINAPI *)(HDC))tt_builtin_lookup("gdi32", "DeleteDC"))(dc);
+    return bm;
+}
+static HANDLE load_bitmap(HINSTANCE inst, LPCWSTR name, UINT flags)
+{
+    if (flags & 0x10 /* LR_LOADFROMFILE */) {
+        tt::U8 u(name);
+        char *p = tt_win_to_unix(u.c_str());
+        FILE *f = p ? fopen(p, "rb") : NULL;
+        free(p);
+        if (!f) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
+        fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+        BYTE *buf = n > 14 ? (BYTE *)malloc((size_t)n) : NULL;
+        HANDLE b = NULL;
+        if (buf && fread(buf, 1, (size_t)n, f) == (size_t)n && buf[0] == 'B' && buf[1] == 'M') b = dib_to_bitmap(buf + 14, (size_t)n - 14);
+        free(buf); fclose(f);
+        return b;
+    }
+    if (!inst && (uintptr_t)name == 32759 /* OBM_CHECKBOXES */) return oem_checkboxes();
+    typedef HANDLE (WINAPI *find_t)(HMODULE, LPCWSTR, LPCWSTR);
+    typedef HANDLE (WINAPI *load_t)(HMODULE, HANDLE);
+    typedef DWORD (WINAPI *size_t_)(HMODULE, HANDLE);
+    HANDLE r = ((find_t)tt_builtin_lookup("kernel32", "FindResourceW"))((HMODULE)inst, name, (LPCWSTR)(uintptr_t)2 /* RT_BITMAP */);
+    if (!r) { tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */); return NULL; }
+    const BYTE *data = (const BYTE *)((load_t)tt_builtin_lookup("kernel32", "LoadResource"))((HMODULE)inst, r);
+    DWORD size = ((size_t_)tt_builtin_lookup("kernel32", "SizeofResource"))((HMODULE)inst, r);
+    return data ? dib_to_bitmap(data, size) : NULL;
+}
+HANDLE tt_cursoricon_load(HINSTANCE inst, LPCWSTR name, UINT type, int cx, int cy, UINT flags);   /* cursoricon.cpp */
+static WINAPI HANDLE tt_LoadImageW(HINSTANCE i, LPCWSTR n, UINT t, int cx, int cy, UINT f)
+{
+    if (t == 0 /* IMAGE_BITMAP */) return load_bitmap(i, n, f);
+    if (t == 1 || t == 2) return tt_cursoricon_load(i, n, t, cx, cy, f);
+    tt_set_last_error(ERROR_INVALID_PARAMETER);
+    return NULL;
+}
+static WINAPI HANDLE tt_LoadImageA(HINSTANCE i, LPCSTR n, UINT t, int cx, int cy, UINT f)
+{
+    if ((uintptr_t)n < 0x10000) return tt_LoadImageW(i, (LPCWSTR)n, t, cx, cy, f);   /* MAKEINTRESOURCE ids pass through */
+    WCHAR *w = tt_acp2w(n, -1); HANDLE r = tt_LoadImageW(i, w, t, cx, cy, f); free(w); return r;
+}
+static WINAPI HANDLE tt_LoadBitmapW(HINSTANCE i, LPCWSTR n) { return load_bitmap(i, n, 0); }
+static WINAPI HANDLE tt_LoadBitmapA(HINSTANCE i, LPCSTR n)
+{
+    if ((uintptr_t)n < 0x10000) return load_bitmap(i, (LPCWSTR)n, 0);
+    WCHAR *w = tt_acp2w(n, -1); HANDLE r = load_bitmap(i, w, 0); free(w); return r;
+}
+/* CopyImage: bitmaps are copied (same size; resizing is not implemented), icons/cursors are stock handles */
+static WINAPI BOOL tt_DrawIcon(HDC dc, int x, int y, HICON icon)
+{
+    typedef BOOL (WINAPI *die_t)(HDC, int, int, HANDLE, int, int, UINT, HANDLE, UINT);
+    return ((die_t)tt_builtin_lookup("user32", "DrawIconEx"))(dc, x, y, icon, 0, 0, 0, NULL, 3 /* DI_NORMAL */ | 4 /* DI_COMPAT */ | 8 /* DI_DEFAULTSIZE */);
+}
+HANDLE tt_cursoricon_copy(HANDLE h, UINT type, int cx, int cy, UINT flags);   /* cursoricon.cpp */
+static WINAPI HANDLE tt_CopyImage(HANDLE h, UINT type, int cx, int cy, UINT flags)
+{
+    if (type == 1 || type == 2) return tt_cursoricon_copy(h, type, cx, cy, flags);
+    if (type != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    typedef HANDLE (WINAPI *cimg_t)(HANDLE, UINT, int, int, UINT);
+    (void)(cimg_t)0;
+    typedef int (WINAPI *gob_t)(HANDLE, int, void *);
+    typedef HDC (WINAPI *ccdc_t)(HDC);
+    typedef HANDLE (WINAPI *sel_t)(HDC, HANDLE);
+    typedef HANDLE (WINAPI *ccb_t)(HDC, int, int);
+    typedef BOOL (WINAPI *blt_t)(HDC, int, int, int, int, HDC, int, int, DWORD);
+    typedef BOOL (WINAPI *ddc_t)(HDC);
+    typedef BOOL (WINAPI *dobj_t)(HANDLE);
+    struct { LONG type, w, h, wb; WORD planes, bpp; void *bits; } bm = {};
+    if (!((gob_t)tt_builtin_lookup("gdi32", "GetObjectW"))(h, sizeof bm, &bm)) return NULL;
+    HDC src = ((ccdc_t)tt_builtin_lookup("gdi32", "CreateCompatibleDC"))(NULL), dst = ((ccdc_t)tt_builtin_lookup("gdi32", "CreateCompatibleDC"))(NULL);
+    HANDLE copy = ((ccb_t)tt_builtin_lookup("gdi32", "CreateCompatibleBitmap"))(src, bm.w, bm.h);
+    HANDLE os = ((sel_t)tt_builtin_lookup("gdi32", "SelectObject"))(src, h), od = ((sel_t)tt_builtin_lookup("gdi32", "SelectObject"))(dst, copy);
+    ((blt_t)tt_builtin_lookup("gdi32", "BitBlt"))(dst, 0, 0, bm.w, bm.h, src, 0, 0, 0x00CC0020 /* SRCCOPY */);
+    ((sel_t)tt_builtin_lookup("gdi32", "SelectObject"))(src, os); ((sel_t)tt_builtin_lookup("gdi32", "SelectObject"))(dst, od);
+    ((ddc_t)tt_builtin_lookup("gdi32", "DeleteDC"))(src); ((ddc_t)tt_builtin_lookup("gdi32", "DeleteDC"))(dst);
+    if (flags & 0x8 /* LR_COPYDELETEORG */) ((dobj_t)tt_builtin_lookup("gdi32", "DeleteObject"))(h);
+    return copy;
+}
+/* ICONINFO { BOOL fIcon; DWORD xHotspot, yHotspot; HBITMAP hbmMask, hbmColor; }: 32 bytes on x64, 20 on x86 */
+
+TT_EXPORTS("user32", user32_input, TT_X(LoadBitmapW), TT_X(LoadBitmapA), TT_X(DrawIcon), TT_X(CopyImage), TT_X(GetAsyncKeyState), TT_X(GetKeyState),
+    TT_X(GetKeyboardState), TT_X(SetKeyboardState), TT_X(MapVirtualKeyW), TT_X(MapVirtualKeyExW), TT_X(MapVirtualKeyA), TT_X(MapVirtualKeyExA),
+    TT_X(GetKeyNameTextW), TT_X(VkKeyScanW), TT_X(GetKeyboardLayout), TT_X(GetKeyboardLayoutList), TT_X(ActivateKeyboardLayout),
+    TT_X(LoadKeyboardLayoutW), TT_X(LoadKeyboardLayoutA), TT_X(UnloadKeyboardLayout), TT_X(VkKeyScanA), TT_X(VkKeyScanExA), TT_X(VkKeyScanExW),
+    TT_X(ToUnicode), TT_X(ToUnicodeEx), TT_X(GetCursorPos), TT_X(GetPhysicalCursorPos), TT_X(SetCursorPos),
+    { "SetPhysicalCursorPos", (void *)tt_SetCursorPos }, TT_X(ClipCursor), TT_X(GetClipCursor), TT_X(SetCursor), TT_X(GetCursor), TT_X(ShowCursor),
+    TT_X(GetCursorInfo), TT_X(LoadImageW), TT_X(LoadImageA))

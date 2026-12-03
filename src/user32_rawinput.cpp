@@ -1,0 +1,672 @@
+/* user32_rawinput.cpp: raw input, thread exit, test hooks, TrackMouseEvent, SendInput (split from user32.cpp) */
+#include "user32_internal.h"
+
+/* raw input */
+typedef struct { USHORT usUsagePage, usUsage; DWORD dwFlags; HWND hwndTarget; } RAWINPUTDEVICE;
+/* the process's registrations, sorted by usage page and usage as GetRegisteredRawInputDevices reports them */
+static std::vector<RAWINPUTDEVICE> raw_regs;
+/* the route of the generic desktop usage u (2 mouse, 6 keyboard): its own registration, else a
+ * RIDEV_PAGEONLY registration of the page unless the usage has RIDEV_EXCLUDE (under raw_lock) */
+static raw_route raw_route_of(USHORT u)
+{
+    raw_route r = {};
+    const RAWINPUTDEVICE *page = nullptr;
+    for (const RAWINPUTDEVICE &d : raw_regs) {
+        if (d.usUsagePage != 1) continue;
+        if (d.usUsage == u) {
+            if ((d.dwFlags & 0x30) == RIDEV_EXCLUDE) return r;
+            r.on = true; r.flags = d.dwFlags; r.target = d.hwndTarget;
+            return r;
+        }
+        if (d.usUsage == 0 && (d.dwFlags & 0x30) == RIDEV_PAGEONLY) page = &d;
+    }
+    if (page) { r.on = true; r.flags = page->dwFlags & ~(DWORD)0x30; r.target = page->hwndTarget; }
+    return r;
+}
+static std::vector<tt_joy_info> raw_joysticks(void);
+static USHORT raw_joy_usage(const tt_joy_info &j) { return tt_joy_bit(j.keys, BTN_GAMEPAD) ? 5 : 4; }
+#define RAW_JOY_BASE 0x100
+/* RIDEV_DEVNOTIFY with a target: WM_INPUT_DEVICE_CHANGE (GIDC_ARRIVAL) for every device of the usage
+ * that is there already, posted to the target */
+static void raw_notify_present(const RAWINPUTDEVICE &d)
+{
+    tt_window *w = tt_window_get(d.hwndTarget);
+    if (!w || d.usUsagePage != 1) return;
+    if (d.usUsage == 2) queue_post(w->thread, w->hwnd, 0x00FE /* WM_INPUT_DEVICE_CHANGE */, 1 /* GIDC_ARRIVAL */, (LPARAM)1);
+    else if (d.usUsage == 6) queue_post(w->thread, w->hwnd, 0x00FE, 1, (LPARAM)2);
+    else if (d.usUsage == 4 || d.usUsage == 5)
+        for (const tt_joy_info &j : raw_joysticks())
+            if (raw_joy_usage(j) == d.usUsage) queue_post(w->thread, w->hwnd, 0x00FE, 1, (LPARAM)(uintptr_t)(RAW_JOY_BASE + j.id));
+}
+/* controllers that come or go later: WM_INPUT_DEVICE_CHANGE (GIDC_ARRIVAL / GIDC_REMOVAL) to the target
+ * of the joystick (4) or gamepad (5) registration with RIDEV_DEVNOTIFY (bug: only the devices present at
+ * registration were reported; SDL's raw input joystick driver missed every hotplug). The mouse and the
+ * keyboard are one device each that never comes or goes. The routes are words like raw_mouse_rt; the
+ * listener runs on the input thread with the joystick lock held, so it only reads them and posts. */
+static uint64_t raw_joy_rt[2] __attribute__((aligned(8)));   /* usage 4, 5 */
+static pthread_mutex_t raw_dev_lock = PTHREAD_MUTEX_INITIALIZER;   /* inside the joystick lock, never around tt_joy_* */
+static struct { uint32_t id; uint8_t usage; } raw_dev_known[32];   /* which usage a controller had, for its removal */
+static int raw_dev_n;
+static bool raw_joy_listening;
+static void raw_dev_remember(uint32_t id, uint8_t usage)   /* raw_dev_lock held */
+{
+    for (int i = 0; i < raw_dev_n; i++) if (raw_dev_known[i].id == id) return;
+    if (raw_dev_n < 32) { raw_dev_known[raw_dev_n].id = id; raw_dev_known[raw_dev_n].usage = usage; raw_dev_n++; }
+}
+static void raw_on_joy(void *, uint32_t id, int type, int code, int)
+{
+    if (type != TT_JOY_ADDED && type >= 0) return;           /* the device's input events */
+    uint8_t usage = 0;
+    pthread_mutex_lock(&raw_dev_lock);
+    if (type == TT_JOY_ADDED) { usage = code ? 5 : 4; raw_dev_remember(id, usage); }
+    else for (int i = 0; i < raw_dev_n; i++)
+        if (raw_dev_known[i].id == id) { usage = raw_dev_known[i].usage; raw_dev_known[i] = raw_dev_known[--raw_dev_n]; break; }
+    pthread_mutex_unlock(&raw_dev_lock);
+    if (!usage) return;
+    raw_route r = raw_route_get(raw_joy_rt[usage - 4]);
+    tt_window *w = r.on && (r.flags & RIDEV_DEVNOTIFY) && r.target ? tt_window_get(r.target) : NULL;
+    if (w) queue_post(w->thread, w->hwnd, 0x00FE /* WM_INPUT_DEVICE_CHANGE */, type == TT_JOY_ADDED ? 1 /* GIDC_ARRIVAL */ : 2 /* GIDC_REMOVAL */,
+                      (LPARAM)(uintptr_t)(RAW_JOY_BASE + id));
+}
+static void raw_joy_listen(void)                             /* no lock held */
+{
+    if (__atomic_exchange_n(&raw_joy_listening, true, __ATOMIC_ACQ_REL)) return;
+    tt_joy_listen(raw_on_joy, nullptr);
+    std::vector<tt_joy_info> js = raw_joysticks();           /* the ones there already (outside raw_dev_lock: lock order) */
+    pthread_mutex_lock(&raw_dev_lock);
+    for (const tt_joy_info &j : js) raw_dev_remember(j.id, (uint8_t)raw_joy_usage(j));
+    pthread_mutex_unlock(&raw_dev_lock);
+}
+/* RegisterRawInputDevices: every entry is checked before any is applied, a usage registered again
+ * replaces its entry, RIDEV_REMOVE drops it. The checks are the documented RAWINPUTDEVICE rules (Wine
+ * checks only the first two, the rest is from the docs, not verified on Windows): RIDEV_INPUTSINK and
+ * RIDEV_EXINPUTSINK need a target, RIDEV_REMOVE and RIDEV_EXCLUDE must not have one, usage page 0,
+ * RIDEV_PAGEONLY with a usage, RIDEV_NOLEGACY on anything but the mouse or the keyboard are
+ * ERROR_INVALID_PARAMETER; unknown flags, RIDEV_CAPTUREMOUSE (mouse) or RIDEV_APPKEYS without
+ * RIDEV_NOLEGACY are ERROR_INVALID_FLAGS (bug: no checks, nothing kept per usage, the last target for
+ * every device, no RIDEV_NOLEGACY / RIDEV_DEVNOTIFY / RIDEV_PAGEONLY / RIDEV_EXCLUDE; (1, 0, NOLEGACY)
+ * was taken and then silently did nothing). The entries are copied before raw_lock is taken: a
+ * caller's buffer that faults must not leave the lock held (all raw input would stop). */
+static DWORD raw_check(const RAWINPUTDEVICE &d)
+{
+    DWORD f = d.dwFlags, mode = f & 0x30;
+    bool mouse = d.usUsagePage == 1 && d.usUsage == 2, kbd = d.usUsagePage == 1 && d.usUsage == 6;
+    if (f & ~(DWORD)0x3731) return 1004 /* ERROR_INVALID_FLAGS */;
+    if (f & RIDEV_REMOVE) return d.hwndTarget || !d.usUsagePage ? ERROR_INVALID_PARAMETER : 0;
+    if ((f & (RIDEV_INPUTSINK | RIDEV_EXINPUTSINK)) && !d.hwndTarget) return ERROR_INVALID_PARAMETER;
+    if (!d.usUsagePage) return ERROR_INVALID_PARAMETER;
+    if (mode == RIDEV_PAGEONLY && d.usUsage) return ERROR_INVALID_PARAMETER;
+    if (mode == RIDEV_EXCLUDE && d.hwndTarget) return ERROR_INVALID_PARAMETER;
+    if (mode == RIDEV_NOLEGACY && !mouse && !kbd) return ERROR_INVALID_PARAMETER;
+    if ((f & RIDEV_CAPTUREMOUSE) && mouse && mode != RIDEV_NOLEGACY) return 1004;   /* 0x200 is RIDEV_NOHOTKEYS for a keyboard */
+    if ((f & RIDEV_APPKEYS) && !(kbd && mode == RIDEV_NOLEGACY)) return 1004;
+    return 0;
+}
+static WINAPI BOOL tt_RegisterRawInputDevices(const RAWINPUTDEVICE *d, UINT n, UINT sz)
+{
+    if (sz != sizeof(RAWINPUTDEVICE)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (n && !d) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    if (n > 0x10000 || (n && !tt_mem_readable(d, (size_t)n * sizeof *d))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    std::vector<RAWINPUTDEVICE> in(d, d + n);
+    for (const RAWINPUTDEVICE &e : in)
+        if (DWORD err = raw_check(e)) { tt_set_last_error(err); return FALSE; }
+    std::vector<RAWINPUTDEVICE> notify;
+    bool joy_notify = false;
+    pthread_mutex_lock(&raw_lock);
+    for (const RAWINPUTDEVICE &e : in) {
+        size_t pos = 0;
+        while (pos < raw_regs.size() && (raw_regs[pos].usUsagePage < e.usUsagePage ||
+               (raw_regs[pos].usUsagePage == e.usUsagePage && raw_regs[pos].usUsage < e.usUsage))) pos++;
+        bool same = pos < raw_regs.size() && raw_regs[pos].usUsagePage == e.usUsagePage && raw_regs[pos].usUsage == e.usUsage;
+        if (e.dwFlags & RIDEV_REMOVE) { if (same) raw_regs.erase(raw_regs.begin() + (ptrdiff_t)pos); continue; }
+        if ((e.dwFlags & RIDEV_DEVNOTIFY) && e.hwndTarget) notify.push_back(e);
+        if (same) raw_regs[pos] = e;
+        else raw_regs.insert(raw_regs.begin() + (ptrdiff_t)pos, e);
+    }
+    raw_route mouse = raw_route_of(2), kbd = raw_route_of(6), joy = raw_route_of(4), pad = raw_route_of(5);
+    __atomic_store_n(&raw_mouse_rt, raw_route_word(mouse), __ATOMIC_RELEASE);
+    __atomic_store_n(&raw_kbd_rt, raw_route_word(kbd), __ATOMIC_RELEASE);
+    __atomic_store_n(&raw_joy_rt[0], raw_route_word(joy), __ATOMIC_RELEASE);
+    __atomic_store_n(&raw_joy_rt[1], raw_route_word(pad), __ATOMIC_RELEASE);
+    joy_notify = (joy.on && (joy.flags & RIDEV_DEVNOTIFY)) || (pad.on && (pad.flags & RIDEV_DEVNOTIFY));
+    pthread_mutex_unlock(&raw_lock);
+    if (joy_notify) raw_joy_listen();
+    for (const RAWINPUTDEVICE &r : notify) raw_notify_present(r);
+    TT_TRACE("raw input: mouse=%d (%#x) keyboard=%d (%#x)\n", mouse.on, (unsigned)mouse.flags, kbd.on, (unsigned)kbd.flags);
+    return TRUE;
+}
+static WINAPI UINT tt_GetRegisteredRawInputDevices(RAWINPUTDEVICE *d, UINT *n, UINT sz)
+{
+    if (sz != sizeof(RAWINPUTDEVICE) || !n || (d && !*n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
+    pthread_mutex_lock(&raw_lock);
+    UINT cap = *n, count = (UINT)raw_regs.size();
+    *n = count;
+    if (d && cap >= count && count) memcpy(d, raw_regs.data(), count * sizeof *d);
+    pthread_mutex_unlock(&raw_lock);
+    if (!d) return 0;
+    if (cap < count) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
+    return count;
+}
+static UINT raw_data_size(const RAWINPUT &ri) { return ri.dwType == 0 ? 24u : 16u; }   /* RAWMOUSE / RAWKEYBOARD */
+static WINAPI UINT tt_GetRawInputData(HANDLE h, UINT cmd, void *data, UINT *size, UINT hdr)
+{
+    /* sizes of this architecture's RAWINPUTHEADER (16/24 bytes) and RAWMOUSE/RAWKEYBOARD; a wrong
+     * cbSizeHeader is ERROR_INVALID_PARAMETER (bug: the 64-bit sizes were hard-coded, so every
+     * 32-bit program got ERROR_INVALID_HANDLE and no raw input). The handle is checked first, an
+     * unknown command after the header size (Wine's order; bug: any command was RID_INPUT) */
+    const UINT hsize = (UINT)offsetof(RAWINPUT, d);
+    RAWINPUT ri;
+    if (!raw_get(h, &ri)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (UINT)-1; }
+    if (hdr != hsize || (cmd != 0x10000005 /* RID_HEADER */ && cmd != 0x10000003 /* RID_INPUT */)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
+    if (!size) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+    UINT full = hsize + raw_data_size(ri), need = cmd == 0x10000005 ? hsize : full;
+    if (!data) { *size = need; return 0; }
+    if (*size < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
+    ri.dwSize = full;                                        /* the whole event's size, also in RID_HEADER */
+    memcpy(data, &ri, need);
+    return need;
+}
+/* GetRawInputBuffer: the WM_INPUT messages of the calling thread's queue, oldest first, taken out of
+ * the queue as they are copied. As on Windows (Wine's tests and server): the blocks always have the
+ * 64-bit layout (a 24-byte header; 32-bit processes are WOW64 ones here), each 8-byte aligned; without
+ * a buffer *size is the size of the first block; a block that does not fit stops the copy, and the
+ * call fails with ERROR_INSUFFICIENT_BUFFER (the block's size in *size) if *size is not larger than
+ * it, even when blocks were copied, which are gone then; when everything was copied, *size must
+ * exceed sizeof(RAWINPUT) of 64-bit Windows (48), the same quirk; GetMessageTime becomes the last
+ * block's time (bug: a stub that returned nothing, so SDL3's raw input thread and other batched
+ * readers never saw mouse input). The blocks are gathered in a per-thread buffer under the queue and
+ * ring locks and copied to the caller's buffer after both are released: a bad buffer faults in the
+ * caller's code without leaving them held (bug: copied under both locks, a fault the program's SEH
+ * swallowed stopped all input for good). */
+static __thread uint8_t *rib_buf;
+static __thread UINT rib_cap;
+static WINAPI UINT tt_GetRawInputBuffer(void *data, UINT *size, UINT hdr)
+{
+    if (hdr != (UINT)offsetof(RAWINPUT, d) || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
+    const UINT ohdr = 24, big = 48;                          /* RAWINPUTHEADER and sizeof(RAWINPUT) of 64-bit Windows */
+    struct tt_msgq *q = my_queue();
+    if (__atomic_load_n(&q->head, __ATOMIC_ACQUIRE) == __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE)) { *size = 0; return 0; }   /* the polling case */
+    /* a bad size or buffer is ERROR_NOACCESS, found before anything is taken out of the queue (Windows probes
+     * them; bug: a fault, review 85) */
+    if (!tt_mem_writable(size, sizeof *size)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (UINT)-1; }
+    UINT max = *size, room = max & ~7u, total = 0, next = 0, count = 0;
+    if (room > QMAX * big) room = QMAX * big;                /* more than a full queue never comes */
+    if (data && !tt_mem_writable(data, room ? room : 1)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return (UINT)-1; }
+    if (data && room > rib_cap) {
+        UINT cap = room < 4096 ? 4096 : room;
+        uint8_t *nb = (uint8_t *)realloc(rib_buf, cap);
+        if (!nb) { tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */); return (UINT)-1; }
+        rib_buf = nb; rib_cap = cap;
+    }
+    DWORD time = 0;
+    bool found = false;
+    pthread_mutex_lock(&q->lock);
+    pthread_mutex_lock(&raw_lock);                           /* the ring, once for the whole scan (lock order: queue, ring) */
+    int w = q->head;
+    for (int r = q->head; r != q->tail; r = (r + 1) % QMAX) {
+        bool keep = true;
+        if (q->ring[r].message == WM_INPUT && (q->qs[r] & QS_RAWINPUT_) && !next) {
+            int i = raw_index_locked((uintptr_t)q->ring[r].lParam);
+            if (!data) {                                     /* the size of the first block only */
+                if (i >= 0) { next = ohdr + raw_data_size(raw_ring[i]); found = true; }
+            } else if (i < 0) keep = false;                  /* its data is gone: drop it */
+            else {
+                const RAWINPUT &ri = raw_ring[i];
+                UINT bsize = ohdr + raw_data_size(ri);
+                if (total + bsize > room) next = bsize;
+                else {
+                    uint8_t *o = rib_buf + total;
+                    DWORD hd[2] = { ri.dwType, bsize };
+                    uint64_t dev = (uint64_t)(uintptr_t)ri.hDevice, wp = (uint64_t)ri.wParam;
+                    memcpy(o, hd, 8); memcpy(o + 8, &dev, 8); memcpy(o + 16, &wp, 8);
+                    memcpy(o + ohdr, &ri.d, bsize - ohdr);
+                    raw_tag[i] = 0;                          /* taken: GetRawInputData no longer finds it */
+                    total += (bsize + 7) & ~7u;
+                    time = q->ring[r].time;
+                    count++;
+                    keep = false;
+                }
+            }
+        }
+        if (keep) {
+            if (w != r) { q->ring[w] = q->ring[r]; q->hw[w] = q->hw[r]; q->qs[w] = q->qs[r]; q->xc[w] = q->xc[r]; }
+            w = (w + 1) % QMAX;
+        }
+    }
+    pthread_mutex_unlock(&raw_lock);
+    __atomic_store_n(&q->tail, w, __ATOMIC_RELEASE);
+    if (data && !next) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_RAWINPUT_, __ATOMIC_ACQ_REL);   /* none left */
+    pthread_mutex_unlock(&q->lock);
+    if (!data) { *size = found ? next : 0; return 0; }
+    if (total) memcpy(data, rib_buf, total);
+    if (count) last_msg_time = time;
+    if (!next) {
+        if (!count) { *size = 0; return 0; }
+        next = big;
+    }
+    if (max <= next) { *size = next; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
+    return count;
+}
+/* a thread ends (process.cpp, on the thread, after DLL_THREAD_DETACH): its raw input scratch goes, and its
+ * message queue when no window of it is left (bug: ~240 KB per thread that ever looked at messages was
+ * never freed; SDL restarts its raw input thread per relative-mode toggle, review 85). Later posts to the
+ * thread fail on the dead queue. Other threads hold a queue while they use it (queue_ref): a retired
+ * queue is freed once nobody does, by this or a later thread end. */
+static struct retired_q { struct tt_msgq *q; struct retired_q *next; } *retired;
+static pthread_mutex_t retired_lock = PTHREAD_MUTEX_INITIALIZER;
+static void free_queue(struct tt_msgq *q)
+{
+    for (tt_timer *tm = q->timers; tm; ) { tt_timer *n = tm->next; free(tm); tm = n; }
+    /* sent messages nobody will handle: the queue owns notifications, callbacks and replies; a waiting
+     * sender owns its SENT_WAIT and sees the thread finished (review 99 L1: the list leaked) */
+    for (tt_sent *x = q->sent; x; ) {
+        tt_sent *n = x->next;
+        int z = 0;
+        tt_thread *snd = x->sender;   /* (read first: once it says 4, the waiter may free x) */
+        if (x->kind != SENT_WAIT) sent_free_unwaited(x);
+        /* a waiting one: its sender (or another process's connection thread) frees it once it sees 4; one it
+         * abandoned already (2: a timeout) is ours (bug: neither side freed it, with its marshaled data) */
+        else if (!__atomic_compare_exchange_n(&x->done, &z, 4, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) free(x);
+        else if (!snd) tt_futex_wake((uint32_t *)&x->done, 1);   /* (a futex wake on freed memory wakes nobody) */
+        else tt_thread_wake(snd);
+        x = n;
+    }
+    pthread_mutex_destroy(&q->lock);
+    if (q->xwait_fd1 > 0) close(q->xwait_fd1 - 1);
+    free(q);
+    __atomic_sub_fetch(&queues_live, 1, __ATOMIC_RELAXED);
+}
+static void reap_retired(void)
+{
+    struct retired_q *gone = nullptr;
+    pthread_mutex_lock(&retired_lock);
+    /* no lookup in progress: whoever loaded a retired queue's pointer counts in its users */
+    if (__atomic_load_n(&q_lookups, __ATOMIC_SEQ_CST) == 0)
+        for (struct retired_q **pp = &retired; *pp; ) {
+            if (__atomic_load_n(&(*pp)->q->users, __ATOMIC_ACQUIRE) == 0) { struct retired_q *r = *pp; *pp = r->next; r->next = gone; gone = r; }
+            else pp = &(*pp)->next;
+        }
+    pthread_mutex_unlock(&retired_lock);
+    while (gone) { struct retired_q *r = gone; gone = r->next; free_queue(r->q); free(r); }
+}
+void tt_user_thread_exit(tt_thread *t)
+{
+    free(rib_buf); rib_buf = nullptr; rib_cap = 0;
+    tt_xm_thread_exit();   /* its connections to other processes */
+    wehooks_thread_exit(t);   /* its WinEvent hooks */
+    reap_retired();
+    for (;;) {
+        struct tt_msgq *q = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);
+        if (q == &dead_queue) return;
+        if (!q) {   /* never had one: later lookups find it dead instead of making one */
+            struct tt_msgq *expected = nullptr;
+            if (__atomic_compare_exchange_n(&t->msgq, &expected, &dead_queue, false, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) return;
+            continue;
+        }
+        FOR_WINDOWS(c) if (c->thread == t && !c->destroyed) return;   /* its windows still post to it */
+        struct retired_q *r = (struct retired_q *)malloc(sizeof *r);
+        if (!r) return;
+        pthread_mutex_lock(&q->lock);   /* a poster inside queue_post finishes first */
+        __atomic_store_n(&t->msgq, &dead_queue, __ATOMIC_SEQ_CST);
+        pthread_mutex_unlock(&q->lock);
+        r->q = q;
+        pthread_mutex_lock(&retired_lock);
+        r->next = retired; retired = r;
+        pthread_mutex_unlock(&retired_lock);
+        reap_retired();
+        return;
+    }
+}
+static WINAPI BOOL tt_TitaniaTestXwinSteal(HWND h) { return test_hooks_on() && tt_xwin_test_steal(h); }
+int tt_xm_test_packet(pid_t pid, const tt_xm_hdr *hdr, const void *data, size_t n, uint64_t memfd_size, tt_xm_hdr *rep, std::vector<uint8_t> *out, int timeout_ms);
+int tt_xm_test_conns(pid_t pid, int count);
+int tt_xm_test_flood(pid_t pid, const tt_xm_hdr *hdr, int count);
+void tt_xm_test_broker_path(char *out, size_t n);
+bool tt_xm_test_abstract(pid_t pid);
+bool tt_atom_test_lock(uint32_t *word, const uint32_t *set, uint32_t *cookie_out);
+void tt_atom_test_claim(uint32_t fake_cookie);
+/* test hook (TITANIA_TEST_HOOKS=1): messages and session tables across processes (tests/xwindow.c)
+ *   0: a packet of our own making to h's owner: in = tt_xm_hdr + payload (n bytes), a = the size of a sparse memfd
+ *      sent instead of the payload (0: inline), b = ms to wait -> out = the reply's header + payload (outmax);
+ *      1 replied, 0 no reply (closed), -1 no connection
+ *   1: a connections to h's owner, kept open -> how many are served; a = 0 closes them (and 2's)
+ *   2: in = a request header, a copies of it on one connection whose replies are never read -> how many went
+ *   3: HWND table slot a -> out = uint64_t[2] (word, tid | tag << 32); in (uint64_t[2]) is stored first if given
+ *   4: the check a process makes of the table when it opens it, again
+ *   5: atom table lock word: in = a value to store (or NULL) -> out = uint32_t[2] (word, instance); 1: shared table
+ *   6: atom table: a = an instance to store (a dead namespace's table); 0: the check made when it is opened, again
+ *   7: connections this process serves now
+ *   8: tt_pid_alive(a)   9: tt_proc_alive_tag(a, b)   15: tt_proc_tag of process a's start
+ *  10: this process's broker socket -> out (char[outmax])   11: is pid a reachable at the old abstract address
+ *  12: kill(a, b)   13: getuid()   14: 1 in the first pid namespace
+ *  16: in = a /dev/shm table name ("/titania-..."): a = 1 holds it as a user does, 0 lets it go */
+static WINAPI INT_PTR tt_TitaniaXmTest(int what, HWND h, const void *in, UINT n, void *out, UINT outmax, UINT_PTR a, UINT_PTR b)
+{
+    if (!test_hooks_on()) return -1;
+    pid_t pid = h ? tt_xwin_owner(h, NULL) : 0;
+    switch (what) {
+    case 0: {
+        if (!pid || !in || n < sizeof(tt_xm_hdr)) return -1;
+        tt_xm_hdr q, rep = {}; memcpy(&q, in, sizeof q);
+        std::vector<uint8_t> o;
+        int r = tt_xm_test_packet(pid, &q, (const uint8_t *)in + sizeof q, n - sizeof q, a, &rep, &o, (int)b);
+        if (r == 1 && out && outmax >= sizeof rep) { memcpy(out, &rep, sizeof rep); size_t k = o.size() < outmax - sizeof rep ? o.size() : outmax - sizeof rep; memcpy((uint8_t *)out + sizeof rep, o.data(), k); }
+        return r;
+    }
+    case 1: return a ? (pid ? tt_xm_test_conns(pid, (int)a) : -1) : tt_xm_test_conns(0, 0);
+    case 2: { if (!pid || !in) return -1; tt_xm_hdr q; memcpy(&q, in, sizeof q); return tt_xm_test_flood(pid, &q, (int)a); }
+    case 3: return out && tt_xwin_test_slot((int)a, (uint64_t *)out, (const uint64_t *)in);
+    case 4: tt_xwin_test_reclaim(); return 1;
+    case 5: { uint32_t *o = (uint32_t *)out; return o && tt_atom_test_lock(&o[0], (const uint32_t *)in, &o[1]); }
+    case 6: tt_atom_test_claim((uint32_t)a); return 1;
+    case 7: return tt_xm_live_connections();
+    case 8: return tt_pid_alive((pid_t)a);
+    case 9: return tt_proc_alive_tag((pid_t)a, (uint32_t)b);
+    case 10: if (!out || !outmax) return -1; tt_xm_test_broker_path((char *)out, outmax); return 1;
+    case 11: return tt_xm_test_abstract((pid_t)a);
+    case 12: return kill((pid_t)a, (int)b) == 0;
+    case 13: return (INT_PTR)getuid();
+    case 14: return tt_pidns_id() == 0xEFFFFFFCull;
+    case 15: return (INT_PTR)tt_proc_tag(tt_proc_start((pid_t)a));
+    case 16: {   /* in = a /dev/shm name: a = 1 opens it as a table user does (flocked), 0 lets it go */
+        static int held = -1;
+        if (held >= 0) { close(held); held = -1; }
+        if (a && in) held = tt_session_shm_open((const char *)in);
+        return a ? held >= 0 : 1;
+    }
+    }
+    return -1;
+}
+static WINAPI int tt_TitaniaTestQueues(void) { return test_hooks_on() ? __atomic_load_n(&queues_live, __ATOMIC_RELAXED) : -1; }
+typedef struct { HANDLE hDevice; DWORD dwType; } RAWINPUTDEVICELIST;
+/* raw input devices: the mouse (1), the keyboard (2) and every game controller as a HID device
+ * (RAW_JOY_BASE + its joystick id), named like Windows names them (XInput pads with "IG_") */
+static std::vector<tt_joy_info> raw_joysticks(void)
+{
+    tt_joy_info js[16];
+    int n = tt_joy_list(js, 16);
+    return std::vector<tt_joy_info>(js, js + (n < 16 ? n : 16));
+}
+static WINAPI UINT tt_GetRawInputDeviceList(RAWINPUTDEVICELIST *l, UINT *n, UINT sz)
+{
+    if (!n || sz != sizeof(RAWINPUTDEVICELIST)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
+    std::vector<tt_joy_info> js = raw_joysticks();
+    UINT count = 2 + (UINT)js.size();
+    if (!l) { *n = count; return 0; }
+    if (*n < count) { *n = count; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
+    l[0] = (RAWINPUTDEVICELIST){ (HANDLE)1, 0 /* RIM_TYPEMOUSE */ };
+    l[1] = (RAWINPUTDEVICELIST){ (HANDLE)2, 1 /* RIM_TYPEKEYBOARD */ };
+    for (size_t i = 0; i < js.size(); i++) l[2 + i] = (RAWINPUTDEVICELIST){ (HANDLE)(uintptr_t)(RAW_JOY_BASE + js[i].id), 2 /* RIM_TYPEHID */ };
+    return count;
+}
+static bool raw_device_name(HANDLE dev, char *out, size_t n)
+{
+    uintptr_t v = (uintptr_t)dev;
+    if (v == 1) { snprintf(out, n, "\\\\?\\HID#VID_0000&PID_0001#titania&mouse#{378de44c-56ef-11d1-bc8c-00a0c91405dd}"); return true; }
+    if (v == 2) { snprintf(out, n, "\\\\?\\HID#VID_0000&PID_0002#titania&keyboard#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}"); return true; }
+    tt_joy_info j;
+    if (v < RAW_JOY_BASE || !tt_joy_info_of((uint32_t)(v - RAW_JOY_BASE), &j)) return false;
+    tt_joy_hid_path(&j, out, n);
+    /* raw input names are upper case up to the instance part, as on Windows ("\\?\HID#VID_..&PID_..&IG_00#..."):
+     * SDL looks for "IG_" there to recognise XInput pads */
+    int hashes = 0;
+    for (char *c = out; *c && hashes < 2; c++) { if (*c == '#') hashes++; else *c = (char)toupper((unsigned char)*c); }
+    return true;
+}
+static UINT raw_device_info(HANDLE dev, UINT cmd, void *data, UINT *size, bool wide)
+{
+    if (!size) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
+    uintptr_t v = (uintptr_t)dev;
+    tt_joy_info j = {};
+    bool joy = v >= RAW_JOY_BASE && tt_joy_info_of((uint32_t)(v - RAW_JOY_BASE), &j);
+    if (v != 1 && v != 2 && !joy) { tt_set_last_error(ERROR_INVALID_HANDLE); return (UINT)-1; }
+    if (cmd == 0x20000007 /* RIDI_DEVICENAME */) {                  /* size in characters */
+        char name[256];
+        raw_device_name(dev, name, sizeof name);
+        UINT need = (UINT)strlen(name) + 1;
+        if (!data || *size < need) { *size = need; if (!data) return 0; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
+        if (wide) tt_utf8_to_utf16(name, -1, (WCHAR *)data, (int)need); else memcpy(data, name, need);
+        return need - 1;
+    }
+    if (cmd == 0x2000000b /* RIDI_DEVICEINFO */) {
+        struct RID_DEVICE_INFO_ { DWORD cbSize, dwType; union { struct { DWORD dwId, dwNumberOfButtons, dwSampleRate; BOOL fHasHorizontalWheel; } mouse;
+            struct { DWORD dwType, dwSubType, dwKeyboardMode, dwNumberOfFunctionKeys, dwNumberOfIndicators, dwNumberOfKeysTotal; } keyboard;
+            struct { DWORD dwVendorId, dwProductId, dwVersionNumber; USHORT usUsagePage, usUsage; } hid; }; };
+        static_assert(sizeof(RID_DEVICE_INFO_) == 32);
+        if (!data || *size < sizeof(RID_DEVICE_INFO_)) { *size = sizeof(RID_DEVICE_INFO_); if (!data) return 0; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
+        RID_DEVICE_INFO_ *o = (RID_DEVICE_INFO_ *)data;
+        memset(o, 0, sizeof *o);
+        o->cbSize = sizeof *o;
+        if (v == 1) { o->dwType = 0; o->mouse.dwId = 256; o->mouse.dwNumberOfButtons = 5; o->mouse.dwSampleRate = 1000; o->mouse.fHasHorizontalWheel = TRUE; }
+        else if (v == 2) { o->dwType = 1; o->keyboard.dwType = 4; o->keyboard.dwSubType = 0; o->keyboard.dwKeyboardMode = 1; o->keyboard.dwNumberOfFunctionKeys = 12;
+                           o->keyboard.dwNumberOfIndicators = 3; o->keyboard.dwNumberOfKeysTotal = 101; }
+        else { o->dwType = 2; o->hid.dwVendorId = j.vendor; o->hid.dwProductId = j.product; o->hid.dwVersionNumber = j.version;
+               o->hid.usUsagePage = 1; o->hid.usUsage = tt_joy_bit(j.keys, BTN_GAMEPAD) ? 5 : 4; }
+        *size = sizeof *o;
+        return sizeof *o;
+    }
+    if (cmd == 0x20000005 /* RIDI_PREPARSEDDATA */) {               /* evdev controllers have no HID report descriptor here */
+        *size = 0;
+        return 0;
+    }
+    tt_set_last_error(ERROR_INVALID_PARAMETER);
+    return (UINT)-1;
+}
+static WINAPI UINT tt_GetRawInputDeviceInfoW(HANDLE dev, UINT cmd, void *data, UINT *size) { return raw_device_info(dev, cmd, data, size, true); }
+static WINAPI UINT tt_GetRawInputDeviceInfoA(HANDLE dev, UINT cmd, void *data, UINT *size) { return raw_device_info(dev, cmd, data, size, false); }
+/* DefRawInputProc frees nothing here (raw input data lives in the ring); a wrong header size is -1,
+ * without an error code (Wine's Windows-verified test; bug: always 0) */
+static WINAPI LRESULT tt_DefRawInputProc(void *p, int n, UINT h) { (void)p; (void)n; return h == (UINT)offsetof(RAWINPUT, d) ? 0 : -1; }
+/* TrackMouseEvent: WM_MOUSELEAVE when the cursor leaves the tracked window (checked on every cursor move),
+ * WM_MOUSEHOVER after it rests within the hover rectangle (a timer thread; posting is thread-safe) */
+struct TRACKMOUSEEVENT_ { DWORD cbSize, dwFlags; HWND hwndTrack; DWORD dwHoverTime; };
+enum : DWORD { TME_HOVER = 1, TME_LEAVE = 2, TME_NONCLIENT = 0x10, TME_QUERY = 0x40000000, TME_CANCEL = 0x80000000 };
+static pthread_mutex_t track_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t track_cond = PTHREAD_COND_INITIALIZER;
+static struct { HWND hwnd; DWORD flags, hover_ms; POINT pt; uint64_t since; bool thread; } track;
+static uint64_t mono_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
+static bool cursor_inside(tt_window *w, bool nonclient)
+{
+    HWND at = window_from_point(cursor_pos);
+    if (at != w->hwnd) return false;
+    LONG ox, oy; client_origin(w, &ox, &oy);
+    POINT cp = { cursor_pos.x - ox, cursor_pos.y - oy };
+    RECT cr = { 0, 0, w->client.right - w->client.left, w->client.bottom - w->client.top };
+    return pt_in(cr, cp) != nonclient;
+}
+static void post_leave_locked(tt_window *w)
+{
+    queue_post(w->thread, w->hwnd, (track.flags & TME_NONCLIENT) ? 0x02A2 /* WM_NCMOUSELEAVE */ : 0x02A3 /* WM_MOUSELEAVE */, 0, 0);
+    track.flags = 0; track.hwnd = NULL;                    /* leaving ends hover tracking too */
+}
+/* every cursor move (Wayland, SendInput, SetCursorPos) */
+void tt_user32::track_motion(void)
+{
+    pthread_mutex_lock(&track_lock);
+    if (track.flags) {
+        tt_window *w = tt_window_get(track.hwnd);
+        if (!w) track.flags = 0;
+        else if ((track.flags & TME_LEAVE) && !cursor_inside(w, track.flags & TME_NONCLIENT)) post_leave_locked(w);
+        else if ((track.flags & TME_HOVER) && (labs(cursor_pos.x - track.pt.x) > 2 || labs(cursor_pos.y - track.pt.y) > 2)) {
+            track.pt = cursor_pos; track.since = mono_ms();
+            pthread_cond_signal(&track_cond);
+        }
+    }
+    pthread_mutex_unlock(&track_lock);
+}
+static void *hover_thread(void *)
+{
+    pthread_mutex_lock(&track_lock);
+    for (;;) {
+        if (!(track.flags & TME_HOVER)) { pthread_cond_wait(&track_cond, &track_lock); continue; }
+        uint64_t due = track.since + track.hover_ms, now = mono_ms();
+        if (now < due) {
+            struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+            uint64_t ns = (uint64_t)ts.tv_nsec + (due - now) * 1000000;
+            ts.tv_sec += (time_t)(ns / 1000000000); ts.tv_nsec = (long)(ns % 1000000000);
+            pthread_cond_timedwait(&track_cond, &track_lock, &ts);
+            continue;
+        }
+        tt_window *w = tt_window_get(track.hwnd);
+        if (w) {
+            if (track.flags & TME_NONCLIENT) queue_post(w->thread, w->hwnd, 0x02A0 /* WM_NCMOUSEHOVER */, 1 /* HTCLIENT */, (LPARAM)(((cursor_pos.y & 0xFFFF) << 16) | (cursor_pos.x & 0xFFFF)));
+            else {
+                LONG ox, oy; client_origin(w, &ox, &oy);
+                queue_post(w->thread, w->hwnd, 0x02A1 /* WM_MOUSEHOVER */, mouse_keys(), (LPARAM)((((cursor_pos.y - oy) & 0xFFFF) << 16) | ((cursor_pos.x - ox) & 0xFFFF)));
+            }
+        }
+        track.flags &= ~TME_HOVER;
+    }
+    return nullptr;
+}
+void tt_user32::track_pointer_left(void)                    /* the pointer left Titania's surfaces */
+{
+    pthread_mutex_lock(&track_lock);
+    tt_window *w = tt_window_get(track.hwnd);
+    if (w && (track.flags & TME_LEAVE)) post_leave_locked(w);
+    pthread_mutex_unlock(&track_lock);
+}
+static WINAPI BOOL tt_TrackMouseEvent(TRACKMOUSEEVENT_ *t)
+{
+    if (!t || t->cbSize != sizeof *t) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    pthread_mutex_lock(&track_lock);
+    if (t->dwFlags & TME_QUERY) {
+        t->dwFlags = track.flags; t->hwndTrack = track.flags ? track.hwnd : NULL; t->dwHoverTime = track.flags & TME_HOVER ? track.hover_ms : 0;
+        pthread_mutex_unlock(&track_lock);
+        return TRUE;
+    }
+    tt_window *w = tt_window_get(t->hwndTrack);
+    if (!w) { pthread_mutex_unlock(&track_lock); tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (t->dwFlags & TME_CANCEL) {
+        if (track.hwnd == t->hwndTrack) { track.flags &= ~(t->dwFlags & (TME_HOVER | TME_LEAVE)); if (!(track.flags & (TME_HOVER | TME_LEAVE))) track.flags = 0; }
+        pthread_mutex_unlock(&track_lock);
+        return TRUE;
+    }
+    if (track.hwnd != t->hwndTrack) track.flags = 0;
+    track.hwnd = t->hwndTrack;
+    track.flags |= t->dwFlags & (TME_HOVER | TME_LEAVE | TME_NONCLIENT);
+    if (t->dwFlags & TME_HOVER) {
+        track.hover_ms = t->dwHoverTime == 0xFFFFFFFF /* HOVER_DEFAULT */ ? 400 : t->dwHoverTime;
+        track.pt = cursor_pos; track.since = mono_ms();
+        if (!track.thread) { pthread_t th; if (!pthread_create(&th, nullptr, hover_thread, nullptr)) { pthread_detach(th); track.thread = true; } }
+        pthread_cond_signal(&track_cond);
+    }
+    if ((t->dwFlags & TME_LEAVE) && !cursor_inside(w, t->dwFlags & TME_NONCLIENT)) post_leave_locked(w);   /* already outside */
+    pthread_mutex_unlock(&track_lock);
+    return TRUE;
+}
+UINT tt_double_click_time = 500;   /* SetDoubleClickTime (user32_more.cpp) */
+WINAPI UINT tt_user32::tt_GetDoubleClickTime(void) { return __atomic_load_n(&tt_double_click_time, __ATOMIC_RELAXED); }
+static WINAPI BOOL tt_SwapMouseButton(BOOL s) { (void)s; return FALSE; }
+/* SendInput: injected events take the path of real input (window messages, raw input, DirectInput) */
+struct KEYBDINPUT_ { WORD wVk, wScan; DWORD dwFlags, time; ULONG_PTR dwExtraInfo; };
+struct MOUSEINPUT_ { LONG dx, dy; DWORD mouseData, dwFlags, time; ULONG_PTR dwExtraInfo; };
+struct INPUT_ { DWORD type; union { MOUSEINPUT_ mi; KEYBDINPUT_ ki; struct { DWORD uMsg; WORD l, h; } hi; }; };
+static_assert(sizeof(INPUT_) == (TT_64 ? 40 : 28));
+static void inject_key(const KEYBDINPUT_ &k)
+{
+    bool up = k.dwFlags & 0x2 /* KEYEVENTF_KEYUP */, ext = k.dwFlags & 0x1 /* EXTENDEDKEY */;
+    tt_window *w = tt_window_get(focus_hwnd);
+    if (!w) w = tt_window_get(active_hwnd);
+    /* the two paths without a physical key make raw input too and no window messages under a
+     * RIDEV_NOLEGACY keyboard (bug: they queued WM_KEYDOWN/UP directly, past both) */
+    if (k.dwFlags & 0x4 /* KEYEVENTF_UNICODE */) {       /* VK_PACKET carrying a UTF-16 unit */
+        if (raw_on(raw_kbd_rt)) post_raw_key(0, false, 0xE7 /* VK_PACKET */, !up);
+        if (!w || raw_nolegacy(raw_kbd_rt)) return;
+        LPARAM lp = 1 | ((LPARAM)k.wScan << 16) | (up ? ((LPARAM)3 << 30) : 0);
+        WCHAR ch = (WCHAR)k.wScan;
+        queue_input(w->thread, w->hwnd, up ? WM_KEYUP : WM_KEYDOWN, 0xE7, lp, false, up ? 0 : key_chars_pack(&ch, 1, false, false));
+        return;
+    }
+    int evdev = -1;
+    uint8_t force_vk = 0;
+    if (k.dwFlags & 0x8 /* KEYEVENTF_SCANCODE */) {
+        uint8_t sc = (uint8_t)k.wScan; bool e = ext || (k.wScan & 0xFF00) == 0xE000;
+        for (int i = 0; i < 256 && evdev < 0; i++) { uint8_t s; bool x; if (tt_kbd_scan((uint32_t)i, &s, &x) && s == sc && x == e && tt_kbd_vk(NULL, (uint32_t)i)) evdev = i; }
+    } else {
+        WORD vk = k.wVk;
+        if (vk == 0x10) vk = 0xA0;                           /* generic modifiers: the left key, or the right one when extended */
+        else if (vk == 0x11) vk = ext ? 0xA3 : 0xA2;
+        else if (vk == 0x12) vk = ext ? 0xA5 : 0xA4;
+        if (vk && vk < 256) evdev = tt_kbd_evdev(NULL, vk, ext);
+        if (evdev >= 0 && tt_kbd_numpad_nav((uint32_t)evdev)) force_vk = (uint8_t)vk;   /* VK_NUMPADn or the navigation key, whatever Num Lock says */
+    }
+    if (evdev < 0) {                                         /* no physical key (VK_BROWSER_* and friends): messages only */
+        if (k.wVk && k.wVk < 256) { if (up) key_state[k.wVk] &= ~0x80; else key_state[k.wVk] |= 0x80; }
+        if (k.wVk && k.wVk < 256 && raw_on(raw_kbd_rt)) post_raw_key((uint8_t)k.wScan, ext, (uint8_t)k.wVk, !up);
+        if (w && k.wVk && !raw_nolegacy(raw_kbd_rt)) queue_input(w->thread, w->hwnd, up ? WM_KEYUP : WM_KEYDOWN, k.wVk, 1 | ((LPARAM)k.wScan << 16) | (up ? ((LPARAM)3 << 30) : 0));
+        return;
+    }
+    uint8_t vk = force_vk ? force_vk : tt_kbd_vk(NULL, (uint32_t)evdev);
+    bool was = key_state[vk] & 0x80;
+    key_input(w, (uint32_t)evdev, !up, 0, !up && was, force_vk);
+}
+static void inject_mouse(const MOUSEINPUT_ &m)
+{
+    DWORD f = m.dwFlags;
+    tt_window *w = tt_window_get(capture_hwnd);
+    if (f & 0x1 /* MOUSEEVENTF_MOVE */) {
+        LONG nx, ny;
+        if (f & 0x8000 /* ABSOLUTE */) {                    /* 0..65535 across the primary monitor or the virtual desktop */
+            RECT r;
+            if (f & 0x4000 /* VIRTUALDESK */) { r.left = r.top = 0x7FFFFFFF; r.right = r.bottom = -0x7FFFFFFF - 1;
+                for (int i = 0; i < tt_wl_monitor_count(); i++) { RECT mr = monitor_rect(i); if (mr.left < r.left) r.left = mr.left; if (mr.top < r.top) r.top = mr.top; if (mr.right > r.right) r.right = mr.right; if (mr.bottom > r.bottom) r.bottom = mr.bottom; } }
+            else r = monitor_rect(0);
+            nx = r.left + (LONG)(((long long)m.dx * (r.right - r.left) + 32768) / 65536);
+            ny = r.top + (LONG)(((long long)m.dy * (r.bottom - r.top) + 32768) / 65536);
+        } else { nx = cursor_pos.x + m.dx; ny = cursor_pos.y + m.dy; }
+        LONG ddx = (f & 0x8000) ? nx - cursor_pos.x : m.dx, ddy = (f & 0x8000) ? ny - cursor_pos.y : m.dy;
+        if (!w) { POINT np = { nx, ny }; w = tt_window_get(tt_GetAncestor(window_from_point(np), 2 /* GA_ROOT */)); }   /* the window under the cursor */
+        if (w) { LONG ox, oy; surface_origin(w, &ox, &oy); tt_user_on_pointer_motion(w, nx - ox, ny - oy); }
+        else { vcur_x = nx; vcur_y = ny; clamp_clip(); cursor_pos.x = (LONG)vcur_x; cursor_pos.y = (LONG)vcur_y; track_motion(); }
+        tt_dinput_mouse_move(ddx, ddy);
+        if (raw_on(raw_mouse_rt) && (ddx || ddy)) {
+            RAWINPUT ri = { 0, sizeof(RAWINPUT), (HANDLE)1, 0, { 0 } };
+            ri.d.mouse.usFlags = (f & 0x8000) ? 1 /* MOUSE_MOVE_ABSOLUTE */ : 0;
+            ri.d.mouse.lLastX = (f & 0x8000) ? m.dx : ddx; ri.d.mouse.lLastY = (f & 0x8000) ? m.dy : ddy;
+            post_raw(&ri);
+        }
+    }
+    if (!w) w = tt_window_get(tt_GetAncestor(window_from_point(cursor_pos), 2 /* GA_ROOT */));
+    if (!w) w = pointer_window;
+    if (!w) w = tt_window_get(active_hwnd);
+    static const struct { DWORD flag; uint32_t button; bool down; } buttons[] = {
+        { 0x2, 0x110, true }, { 0x4, 0x110, false }, { 0x8, 0x111, true }, { 0x10, 0x111, false }, { 0x20, 0x112, true }, { 0x40, 0x112, false } };
+    for (auto &b : buttons) if (f & b.flag) tt_user_on_pointer_button(w, b.button, b.down);
+    if (f & (0x80 | 0x100)) {                                /* XBUTTONDOWN / XBUTTONUP: mouseData says which */
+        if (m.mouseData & 1) tt_user_on_pointer_button(w, 0x113, f & 0x80);
+        if (m.mouseData & 2) tt_user_on_pointer_button(w, 0x114, f & 0x80);
+    }
+    if (f & 0x800) tt_user_on_pointer_axis(w, false, (int)m.mouseData);
+    if (f & 0x1000) tt_user_on_pointer_axis(w, true, (int)m.mouseData);
+}
+static WINAPI UINT tt_SendInput(UINT n, INPUT_ *in, int sz)
+{
+    if (!n || sz != (int)sizeof(INPUT_)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!in) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
+    note_input();
+    in_send_input = true;
+    for (UINT i = 0; i < n; i++) {
+        if (in[i].type == 1 /* INPUT_KEYBOARD */) { injected_extra = in[i].ki.dwExtraInfo; inject_key(in[i].ki); }
+        else if (in[i].type == 0 /* INPUT_MOUSE */) { injected_extra = in[i].mi.dwExtraInfo; inject_mouse(in[i].mi); }
+        /* INPUT_HARDWARE: no device-specific messages to deliver */
+    }
+    in_send_input = false;
+    return n;
+}
+static WINAPI void tt_keybd_event(BYTE vk, BYTE scan, DWORD f, ULONG_PTR e)
+{
+    INPUT_ i = {}; i.type = 1; i.ki.wVk = vk; i.ki.wScan = scan; i.ki.dwFlags = f; i.ki.dwExtraInfo = e;
+    tt_SendInput(1, &i, sizeof i);
+}
+static WINAPI void tt_mouse_event(DWORD f, DWORD x, DWORD y, DWORD d, ULONG_PTR e)
+{
+    INPUT_ i = {}; i.type = 0; i.mi.dx = (LONG)x; i.mi.dy = (LONG)y; i.mi.mouseData = d; i.mi.dwFlags = f; i.mi.dwExtraInfo = e;
+    tt_SendInput(1, &i, sizeof i);
+}
+static WINAPI BOOL tt_BlockInput(BOOL b) { (void)b; return TRUE; }
+
+TT_EXPORTS("user32", user32_testhooks_rawinput, TT_X(TitaniaTestQueues), TT_X(TitaniaTestXwinSteal), TT_X(TitaniaXmTest))
+TT_EXPORTS("user32", user32_rawinput, TT_X(RegisterRawInputDevices), TT_X(GetRawInputData), TT_X(GetRawInputBuffer), TT_X(GetRawInputDeviceList),
+    TT_X(GetRawInputDeviceInfoW), TT_X(GetRawInputDeviceInfoA), TT_X(GetRegisteredRawInputDevices), TT_X(DefRawInputProc), TT_X(TrackMouseEvent),
+    TT_X(GetDoubleClickTime), TT_X(SwapMouseButton), TT_X(mouse_event), TT_X(keybd_event), TT_X(SendInput), TT_X(BlockInput))

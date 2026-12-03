@@ -1,0 +1,803 @@
+/* user32_msg.cpp: SendMessage, PostMessage, timers, PeekMessage/GetMessage, MsgWaitForMultipleObjects, DispatchMessage (split from user32.cpp) */
+#include "user32_internal.h"
+
+/* ------------------------------------------------------------------ messages */
+
+/* HWND_BROADCAST: every top-level window of the session (other processes' too, as on Windows: a program
+ * announcing itself with a registered message reaches its other instances) */
+static void broadcast_send(UINT m, WPARAM w, LPARAM l, uint8_t from, UINT flags, UINT timeout)
+{
+    std::vector<HWND> list;
+    pthread_mutex_lock(&win_lock); sorted_children(NULL, list); pthread_mutex_unlock(&win_lock);
+    foreign_toplevels(list);
+    LRESULT r;
+    for (HWND h : list) send_message_ex(h, m, w, l, from, flags, timeout, &r);
+}
+static inline LRESULT send_api(HWND h, UINT m, WPARAM w, LPARAM l, uint8_t from)
+{
+    if (h == (HWND)(LONG_PTR)0xFFFF) { broadcast_send(m, w, l, from, 0, XM_NO_TIMEOUT); return 0; }
+    return send_message_from(h, m, w, l, from);
+}
+/* SendMessageA/W: the parameters translated for the window procedure's kind (bug: A was W) */
+WINAPI LRESULT tt_user32::tt_SendMessageW(HWND h, UINT m, WPARAM w, LPARAM l) { return send_api(h, m, w, l, 2); }
+static WINAPI LRESULT tt_SendMessageA(HWND h, UINT m, WPARAM w, LPARAM l) { return send_api(h, m, w, l, 1); }
+/* SendMessageTimeout: the timeout and SMTO_ABORTIFHUNG / SMTO_BLOCK / SMTO_NOTIMEOUTIFNOTHUNG count for
+ * other threads' and other processes' windows (bug: ignored, a hung receiver hung the caller, and the
+ * result was always TRUE). 0 with ERROR_TIMEOUT when it times out or the receiver is hung; *r untouched
+ * then. HWND_BROADCAST: every top-level window, each with the timeout; TRUE. */
+static BOOL smto(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r, uint8_t from)
+{
+    LRESULT x;
+    if (h == (HWND)(LONG_PTR)0xFFFF) { broadcast_send(m, w, l, from, f, t); if (r) *r = 0; return TRUE; }
+    if (!send_message_ex(h, m, w, l, from ? from : 2, f, t == XM_NO_TIMEOUT ? t - 1 : t, &x)) return FALSE;
+    if (r) *r = (DWORD_PTR)x;
+    return TRUE;
+}
+static WINAPI LRESULT tt_SendMessageTimeoutW(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r) { return smto(h, m, w, l, f, t, r, 2); }
+static WINAPI LRESULT tt_SendMessageTimeoutA(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r) { return smto(h, m, w, l, f, t, r, 1); }
+LRESULT tt_send_raw(HWND h, UINT m, WPARAM w, LPARAM l) { return send_message(h, m, w, l); }
+/* Windows' set of messages below WM_USER whose parameters point at memory (Wine: message_pointer_flags).
+ * PostMessage, SendNotifyMessage and SendMessageCallback refuse them for other threads and processes
+ * (ERROR_MESSAGE_SYNC_ONLY): the pointed-at data would be gone or in another process. Between processes,
+ * SendMessage marshals them or refuses them (xm_kind): nothing known to carry a pointer goes raw (M2: the
+ * list box, combo box, edit and scroll bar messages with a RECT, array or range went raw, and the
+ * receiver's control wrote through the sender's address; the LB_/CB_/EM_ string messages could be posted).
+ * WM_SETTINGCHANGE / WM_DEVMODECHANGE carry one only when lParam is set, WM_DEVICECHANGE only with 0x8000
+ * in wParam (a DEV_BROADCAST_HDR). WM_USER and up (and WM_NOTIFY when sent) go as they are, as on Windows. */
+bool tt_user32::pointer_message(UINT m, WPARAM wp, LPARAM lp)
+{
+    switch (m) {
+    case 0x0001: case 0x000C: case 0x000D: case 0x0024: case 0x002B: case 0x002C: case 0x002D: case 0x0039:   /* CREATE, SET/GETTEXT, GETMINMAXINFO, DRAW/MEASURE/DELETE/COMPAREITEM */
+    case 0x0046: case 0x0047: case 0x004A: case 0x004E: case 0x0053: case 0x007C: case 0x007D:                /* WINDOWPOSCHANGING/ED, COPYDATA, NOTIFY, HELP, STYLECHANGING/ED */
+    case 0x0081: case 0x0083: case 0x0087:                                                                    /* NCCREATE, NCCALCSIZE, GETDLGCODE (a MSG) */
+    case 0x00B0: case 0x00B2: case 0x00B3: case 0x00B4: case 0x00C2: case 0x00C4: case 0x00CB:                /* EM_GETSEL, GET/SETRECT(NP), REPLACESEL, GETLINE, SETTABSTOPS */
+    case 0x00E3: case 0x00E9: case 0x00EA: case 0x00EB:                                                       /* SBM_GETRANGE, SET/GETSCROLLINFO, GETSCROLLBARINFO */
+    case 0x0140: case 0x0143: case 0x0145: case 0x0148: case 0x014A: case 0x014C: case 0x014D: case 0x0152: case 0x0158:
+        /* CB_GETEDITSEL, ADDSTRING, DIR, GETLBTEXT, INSERTSTRING, FINDSTRING, SELECTSTRING, GETDROPPEDCONTROLRECT, FINDSTRINGEXACT */
+    case 0x0180: case 0x0181: case 0x0189: case 0x018C: case 0x018D: case 0x018F:                             /* LB_ADDSTRING, INSERTSTRING, GETTEXT, SELECTSTRING, DIR, FINDSTRING */
+    case 0x0191: case 0x0192: case 0x0196: case 0x0198: case 0x01A2:                                          /* LB_GETSELITEMS, SETTABSTOPS, ADDFILE, GETITEMRECT, FINDSTRINGEXACT */
+    case 0x0213: case 0x0214: case 0x0216:                                                                    /* NEXTMENU, SIZING, MOVING */
+    case 0x0220: case 0x0229: case 0x022A: case 0x022B: case 0x022D: case 0x022E: case 0x022F:                /* MDICREATE, MDIGETACTIVE, DROPOBJECT, QUERYDROPOBJECT, DRAGLOOP/SELECT/MOVE */
+    case 0x030C:                                                                                              /* ASKCBFORMATNAME */
+        return true;
+    case 0x001A: case 0x001B: return lp != 0;   /* WM_SETTINGCHANGE, WM_DEVMODECHANGE */
+    case 0x0219: return (wp & 0x8000) != 0;     /* WM_DEVICECHANGE */
+    }
+    return false;
+}
+/* an operation on another process's window run by its thread (XM_CALL); false with the error set */
+bool tt_user32::xcall(HWND h, uint32_t op, uint64_t wp, uint64_t lp, uint64_t a0, uint64_t a1, LRESULT *res, bool async)
+{
+    tt_xm_hdr req = {}, rep = {};
+    req.op = XM_CALL; req.msg = op; req.wp = wp; req.lp = lp; req.arg[0] = a0; req.arg[1] = a1;
+    std::vector<uint8_t> out;
+    bool book = op == XC_CHILD_ADD || op == XC_CHILD_REMOVE;   /* the owner's connection thread answers these itself */
+    if (!xm_call(h, &req, NULL, 0, &rep, &out, async ? 0x10000 : book ? SMTO_BLOCK_ : 0, book ? 5000 : XM_NO_TIMEOUT)) return false;
+    if (res) *res = (LRESULT)rep.result;
+    return true;
+}
+
+/* SendNotifyMessage / SendMessageCallback: the own thread's window runs the message at once; another
+ * thread's gets it as a sent message without the sender waiting */
+static BOOL send_async(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, ULONG_PTR data, int kind, uint8_t from)
+{
+    if ((uintptr_t)h == 0xFFFF) {                   /* HWND_BROADCAST: every top-level window, other processes' too */
+        std::vector<HWND> list;
+        pthread_mutex_lock(&win_lock); sorted_children(NULL, list); pthread_mutex_unlock(&win_lock);
+        foreign_toplevels(list);
+        for (HWND t : list) send_async(t, m, w, l, cb, data, kind, from);
+        return TRUE;
+    }
+    tt_window *win = tt_window_get(h);
+    if (!win && tt_xwin_owner(h, NULL)) {           /* another process's window */
+        if (pointer_message(m, w, l)) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
+        /* the result comes back like a reply: the callback runs when this thread next retrieves messages */
+        if (kind == SENT_CALLBACK) return xproc_callback(h, m, w, l, from, cb, data);
+        tt_xm_hdr req = {}, rp = {};
+        req.op = XM_NOTIFY; req.msg = m; req.from = from ? from : 2; req.wp = (uint64_t)w; req.lp = (uint64_t)(int64_t)l;
+        std::vector<uint8_t> out;
+        return xm_call(h, &req, NULL, 0, &rp, &out, SMTO_BLOCK_, 5000);
+    }
+    if (!win) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }   /* bug: TRUE for any handle */
+    tt_thread *me = tt_ensure_thread();
+    if (win->thread == me) {
+        LRESULT r = call_wndproc_from(win, m, w, l, from == 2, MAP_SEND);
+        if (cb) cb(h, m, data, r);
+        return TRUE;
+    }
+    if (pointer_message(m, w, l)) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
+    /* the reply goes to the sender's queue whenever the receiver gets to the message, maybe after the sender ended:
+     * pinned, so it is never recycled for another thread meanwhile (review 100 F2: a freed sender was dereferenced) */
+    if (kind == SENT_CALLBACK) tt_thread_pin(me);
+    tt_sent *s = (tt_sent *)calloc(1, sizeof *s);
+    s->hwnd = h; s->msg = m; s->w = w; s->l = l; s->sender = me; s->kind = kind; s->cb = cb; s->cb_data = data; s->from = from;
+    queue_sent(win->thread, s);
+    return TRUE;
+}
+static WINAPI BOOL tt_SendNotifyMessageW(HWND h, UINT m, WPARAM w, LPARAM l) { return send_async(h, m, w, l, nullptr, 0, SENT_NOTIFY, 2); }
+static WINAPI BOOL tt_SendNotifyMessageA(HWND h, UINT m, WPARAM w, LPARAM l) { return send_async(h, m, w, l, nullptr, 0, SENT_NOTIFY, 1); }
+static WINAPI BOOL tt_SendMessageCallbackW(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, ULONG_PTR data)
+{
+    return send_async(h, m, w, l, cb, data, cb ? SENT_CALLBACK : SENT_NOTIFY, 2);
+}
+static WINAPI BOOL tt_SendMessageCallbackA(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, ULONG_PTR data)
+{
+    return send_async(h, m, w, l, cb, data, cb ? SENT_CALLBACK : SENT_NOTIFY, 1);
+}
+/* PostMessage to another process's window: queued there by the owner (the parameters as they are; those
+ * pointing at memory are refused, ERROR_MESSAGE_SYNC_ONLY, as on Windows) */
+static BOOL xproc_post(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (pointer_message(m, wp, lp)) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
+    tt_xm_hdr req = {}, rp = {};
+    req.op = XM_POST; req.msg = m; req.from = 2; req.wp = (uint64_t)wp; req.lp = (uint64_t)(int64_t)lp;
+    std::vector<uint8_t> out;
+    return xm_call(h, &req, NULL, 0, &rp, &out, SMTO_BLOCK_, 5000);
+}
+WINAPI BOOL tt_user32::tt_PostMessageW(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (!h) return queue_post(tt_ensure_thread(), NULL, m, wp, lp);
+    tt_window *w = tt_window_get(h);
+    if (__builtin_expect(w != NULL, 1)) return queue_post(w->thread, h, m, wp, lp);
+    if (h == (HWND)(LONG_PTR)0xFFFF) {   /* HWND_BROADCAST: every top-level window of the session */
+        std::vector<HWND> list;
+        pthread_mutex_lock(&win_lock); sorted_children(NULL, list); pthread_mutex_unlock(&win_lock);
+        for (HWND t : list) if (tt_window *x = tt_window_get(t)) queue_post(x->thread, t, m, wp, lp);
+        std::vector<HWND> others; foreign_toplevels(others);
+        for (HWND t : others) xproc_post(t, m, wp, lp);
+        return TRUE;
+    }
+    if (tt_xwin_owner(h, NULL)) return xproc_post(h, m, wp, lp);
+    tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE;
+}
+/* PostMessageA / PostThreadMessageA: characters are queued in UTF-16 (GetMessageA gives them back in the
+ * ANSI code page); a WM_CHAR lead byte waits for its trail byte and posts nothing (Windows, Wine) */
+static WINAPI BOOL tt_PostThreadMessageW(DWORD tid, UINT m, WPARAM wp, LPARAM lp);
+WINAPI BOOL tt_user32::tt_PostMessageA(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (value_char_msg(m) && !char_atow(m, &wp, MAP_POST)) return TRUE;
+    return tt_PostMessageW(h, m, wp, lp);
+}
+static WINAPI BOOL tt_PostThreadMessageA(DWORD tid, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (value_char_msg(m) && !char_atow(m, &wp, MAP_POST)) return TRUE;
+    return tt_PostThreadMessageW(tid, m, wp, lp);
+}
+static WINAPI BOOL tt_PostThreadMessageW(DWORD tid, UINT m, WPARAM wp, LPARAM lp)
+{
+    pthread_mutex_lock(&tt_threads_lock);
+    tt_thread *t = tt_threads;
+    while (t && (DWORD)t->tid != tid) t = t->next;
+    if (t) tt_thread_ref(t);   /* it may end and go once the list lock is let go */
+    pthread_mutex_unlock(&tt_threads_lock);
+    if (!t) { tt_set_last_error(1444 /* ERROR_INVALID_THREAD_ID */); return FALSE; }
+    BOOL r = queue_post(t, NULL, m, wp, lp);
+    if (!r && __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE) == &dead_queue) tt_set_last_error(1444 /* ERROR_INVALID_THREAD_ID: it ended */);
+    tt_thread_unref(t);
+    return r;
+}
+WINAPI void tt_user32::tt_PostQuitMessage(int code)
+{
+    struct tt_msgq *q = my_queue();
+    pthread_mutex_lock(&q->lock);
+    q->quit = true; q->quit_code = code;
+    pthread_mutex_unlock(&q->lock);
+    __atomic_or_fetch(&q->changed, (uint32_t)QS_POSTED_, __ATOMIC_RELEASE);
+    tt_thread_wake(q->owner);
+}
+
+static uint64_t now_ms(void) { return tt_monotonic_100ns() / 10000; }
+
+static void timers_changed_locked(struct tt_msgq *q)
+{
+    uint64_t e = ~0ull;
+    for (tt_timer *t = q->timers; t; t = t->next) if (t->due < e) e = t->due;
+    __atomic_store_n(&q->earliest_due, e, __ATOMIC_RELAXED);
+}
+/* A key-down's characters travel with it (Titania works them out from the layout when the key comes,
+ * dead keys included) and are posted by TranslateMessage, as on Windows: a program that does not
+ * translate gets no WM_CHAR. Packed: c0 | c1 << 16 | c2 << 32, dead << 48, sys << 49, count << 50,
+ * 1 << 52 (worked out, maybe no characters at all). */
+uint64_t tt_user32::key_chars_pack(const WCHAR *c, int n, bool dead, bool sys)
+{
+    uint64_t v = 0;
+    for (int i = 0; i < n && i < 3; i++) v |= (uint64_t)c[i] << (16 * i);
+    return v | ((uint64_t)dead << 48) | ((uint64_t)sys << 49) | ((uint64_t)(n > 3 ? 3 : n) << 50) | (1ull << 52);
+}
+/* the thread's recently retrieved key-downs with characters (a program may translate a copy later,
+ * even one whose hwnd it changed: matched by message, wParam, lParam and time) */
+struct key_stash { HWND hwnd; UINT msg; WPARAM wp; LPARAM lp; DWORD time; uint64_t xc; };
+static __thread key_stash key_stashes[8];
+static __thread unsigned key_stash_next;
+static void key_chars_stash(const MSG *m, uint64_t xc)
+{
+    for (key_stash &k : key_stashes)   /* the same message seen again (PM_NOREMOVE, then PM_REMOVE) */
+        if (k.xc && k.msg == m->message && k.wp == m->wParam && k.lp == m->lParam && k.time == m->time) { k.xc = xc; return; }
+    key_stashes[key_stash_next++ % 8] = { m->hwnd, m->message, m->wParam, m->lParam, m->time, xc };
+}
+static uint64_t key_chars_take(const MSG *m)
+{
+    for (key_stash &k : key_stashes)
+        if (k.xc && k.msg == m->message && k.wp == m->wParam && k.lp == m->lParam && k.time == m->time) {
+            uint64_t v = k.xc; k.xc = 0; return v;
+        }
+    return 0;
+}
+
+/* PeekMessage's hWnd: NULL any, -1 only thread messages (no window), else the window or one of its children */
+bool tt_user32::hwnd_matches(HWND filter, HWND h)
+{
+    if (!filter) return true;
+    if (filter == (HWND)(LONG_PTR)-1) return h == NULL;
+    if (h == filter) return true;
+    tt_window *w = h ? tt_window_get(h) : nullptr;
+    return w && is_descendant(w, filter);
+}
+static bool range_matches(UINT fmin, UINT fmax, UINT m) { return (!fmin && !fmax) || (m >= fmin && m <= fmax); }
+static void remove_entry(struct tt_msgq *q, int i)
+{
+    /* remove entry i, keeping order */
+    for (int j = i; j != q->head; ) { int p = (j + QMAX - 1) % QMAX; q->ring[j] = q->ring[p]; q->hw[j] = q->hw[p]; q->qs[j] = q->qs[p]; q->xc[j] = q->xc[p]; j = p; }
+    q->head = (q->head + 1) % QMAX;
+}
+/* an internal entry left the queue (under q->lock): the class it was reported as is no longer "new"
+ * unless another entry of that class is still there (bug: the bit outlived the entry, and a wait whose
+ * peeks never covered that class returned at once for ever: MsgWait + PeekMessage(PM_QS_POSTMESSAGE)
+ * after one IME commit spun) */
+static void internal_left_locked(struct tt_msgq *q, uint16_t qs)
+{
+    uint32_t rem = q->quit ? (uint32_t)QS_POSTED_ : 0;
+    for (int i = q->head; i != q->tail; i = (i + 1) % QMAX) rem |= qs_report(q->qs[i]);
+    uint32_t drop = qs_report(qs) & ~rem;
+    if (drop) __atomic_and_fetch(&q->changed, ~drop, __ATOMIC_ACQ_REL);
+}
+/* fetch the next message; returns false if nothing available. Windows' order: posted messages, the
+ * quit flag, hardware input, WM_PAINT, WM_TIMER (sent messages are handled before any of them).
+ * qsmask (PeekMessage's PM_QS_* high word, 0: all) picks the classes; Titania's internal messages
+ * pass any filter. Looking clears the "changed" bits of the classes looked for (GetQueueStatus). */
+static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw, uint32_t qsmask)
+{
+    if (hw) *hw = false;
+    struct tt_msgq *q = my_queue();
+    uint32_t mask = qsmask ? qsmask : 0xFFFF;
+    if (mask & QS_POSTMESSAGE_) mask |= QS_ALLPOSTMESSAGE_ | QS_TIMER_ | QS_HOTKEY_;   /* PM_QS_POSTMESSAGE covers timers and hot keys */
+    /* the "new" bits go before the sent messages are handled: one sent meanwhile keeps its
+     * QS_SENDMESSAGE (bug: cleared after, a message sent in between was neither handled nor new, and
+     * MsgWaitForMultipleObjects slept while the sender waited) */
+    if (__atomic_load_n(&q->changed, __ATOMIC_RELAXED) & mask) __atomic_and_fetch(&q->changed, ~(mask & 0xFFFF), __ATOMIC_ACQ_REL);
+    process_sent(q);
+    /* a timer is due: the lock is taken only then (games poll PeekMessage every frame, often with
+     * a timer set that is not due) */
+    uint64_t due = __atomic_load_n(&q->earliest_due, __ATOMIC_RELAXED), tnow = due != ~0ull ? now_ms() : 0;
+    bool timer_due = due != ~0ull && tnow >= due;
+    if ((mask & QS_TIMER_) && timer_due) { pthread_mutex_lock(&q->lock); q->timers_seen = tnow + 1; pthread_mutex_unlock(&q->lock); }   /* timers due now were looked at */
+    int key_skipped;   /* ring position (from head) of the first key the filter skipped (below) */
+    /* Empty-queue fast path: nothing posted, no quit -> skip the lock. A message posted
+     * concurrently is seen on the next call; waiters read their wake sequence before peeking, so no
+     * wakeup is lost. */
+    if (__atomic_load_n(&q->head, __ATOMIC_ACQUIRE) == __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&q->quit, __ATOMIC_ACQUIRE))
+        goto paint;
+    pthread_mutex_lock(&q->lock);
+    /* an input-ordered internal message passes any filter, but never a key the filter left in the
+     * queue before it (bug: PeekMessage(WM_MOUSEFIRST..WM_MOUSELAST) skipped a queued key and ran the
+     * input method's commit behind it: the text came before the key's character) */
+    key_skipped = QMAX;
+    for (int pass = 0; pass < 2; pass++) {   /* 0: posted (and internal), 1: hardware input */
+        for (int i = q->head; i != q->tail; i = (i + 1) % QMAX) {
+            MSG *m = &q->ring[i];
+            uint16_t c = q->qs[i];
+            int pos = (i - q->head + QMAX) % QMAX;
+            if (c & QS_INTERNAL_) {
+                if (pass != ((c & QS_KEY_) ? 1 : 0)) continue;   /* any filter; input-ordered ones with the input */
+                if ((c & QS_KEY_) && key_skipped < pos) continue;
+            } else {
+                if (pass == 0 ? !(c & QS_POSTED_) : (c & QS_POSTED_)) continue;
+                if (!(c & mask) || !hwnd_matches(filter, m->hwnd) || !range_matches(fmin, fmax, m->message)) {
+                    if (key_class(c, m->message) && pos < key_skipped) key_skipped = pos;
+                    continue;
+                }
+            }
+            *out = *m;
+            if (hw) *hw = q->hw[i];
+            if (q->xc[i]) key_chars_stash(out, q->xc[i]);   /* for TranslateMessage */
+            if (remove) { remove_entry(q, i); if (c & QS_INTERNAL_) internal_left_locked(q, c); }
+            pthread_mutex_unlock(&q->lock);
+            return true;
+        }
+        if (pass == 0 && q->quit && (mask & QS_POSTMESSAGE_) && range_matches(fmin, fmax, WM_QUIT)) {
+            *out = (MSG){ NULL, WM_QUIT, (WPARAM)q->quit_code, 0, msg_time(), cursor_pos };
+            if (remove) q->quit = false;
+            pthread_mutex_unlock(&q->lock);
+            return true;
+        }
+    }
+    pthread_mutex_unlock(&q->lock);
+paint:
+    /* WM_PAINT for invalid windows of this thread. The hint is cleared before the scan and set again
+     * on a hit, so a window invalidated meanwhile is never missed. */
+    if ((mask & QS_PAINT_) && filter != (HWND)(LONG_PTR)-1 && range_matches(fmin, fmax, WM_PAINT) && __atomic_exchange_n(&q->paint_hint, 0, __ATOMIC_ACQ_REL)) {
+        bool hit = false;
+        FOR_WINDOWS(w) {
+            if (!w->destroyed && w->needs_paint && w->visible && w->thread == q->owner && shown_on_screen(w)) {
+                hit = true;   /* the hint stays set while any window still needs painting */
+                if (!hwnd_matches(filter, w->hwnd)) continue;
+                for (tt_window *p = w; (tt_is_child(p)) && (p = tt_window_get(p->parent)) && p->thread == q->owner; )
+                    if (p->needs_paint && hwnd_matches(filter, p->hwnd)) w = p;
+                *out = (MSG){ w->hwnd, WM_PAINT, 0, 0, msg_time(), cursor_pos };
+                __atomic_store_n(&q->paint_hint, 1, __ATOMIC_RELEASE);
+                return true;
+            }
+        }
+        if (hit) __atomic_store_n(&q->paint_hint, 1, __ATOMIC_RELEASE);
+    }
+    /* timers last */
+    if ((mask & QS_TIMER_) && timer_due && range_matches(fmin, fmax, WM_TIMER)) {
+        pthread_mutex_lock(&q->lock);
+        uint64_t now = now_ms();
+        for (tt_timer *t = q->timers; t; t = t->next) {
+            if (t->due > now || !hwnd_matches(filter, t->hwnd)) continue;
+            *out = (MSG){ t->hwnd, WM_TIMER, t->id, (LPARAM)t->proc, msg_time(), cursor_pos };
+            if (remove) { t->due = now + (t->ms ? t->ms : 1); timers_changed_locked(q); }
+            pthread_mutex_unlock(&q->lock);
+            return true;
+        }
+        pthread_mutex_unlock(&q->lock);
+    }
+    return false;
+}
+
+/* A paint batch: from the first WM_PAINT a thread retrieves until no window of the thread needs
+ * painting any more (or the queue is empty), window DCs released meanwhile present together (gdi.cpp,
+ * tt_gdi_defer). One WM_PAINT with nothing after it presents at the next retrieval, without delay. */
+static __thread bool paint_batch;
+static bool paint_pending(struct tt_msgq *q)
+{
+    if (!__atomic_load_n(&q->paint_hint, __ATOMIC_ACQUIRE)) return false;
+    FOR_WINDOWS(w) if (!w->destroyed && w->needs_paint && w->visible && w->thread == q->owner && shown_on_screen(w)) return true;
+    return false;
+}
+static bool peek(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw = nullptr, uint32_t qsmask = 0)
+{
+    bool hwl = false;
+    bool r = peek_queue(out, filter, fmin, fmax, remove, &hwl, qsmask);
+    if (hw) *hw = hwl;
+    if (r && out->message == WM_PAINT) {
+        if (remove && !paint_batch) { paint_batch = true; tt_gdi_defer(true); }
+    } else if (paint_batch && (!r || !paint_pending(my_queue()))) { paint_batch = false; tt_gdi_defer(false); }
+    return r;
+}
+
+static int64_t next_timer_ms(void)
+{
+    struct tt_msgq *q = my_queue();
+    int64_t best = -1; uint64_t now = now_ms();
+    pthread_mutex_lock(&q->lock);
+    for (tt_timer *t = q->timers; t; t = t->next) { int64_t d = t->due > now ? (int64_t)(t->due - now) : 0; if (best < 0 || d < best) best = d; }
+    pthread_mutex_unlock(&q->lock);
+    return best;
+}
+
+/* the QS bits of what is in the queue now (GetQueueStatus' low word); a timer that came due since
+ * the last look counts as "changed" once */
+static uint32_t queue_wake_bits(struct tt_msgq *q)
+{
+    uint32_t b = 0;
+    pthread_mutex_lock(&q->lock);
+    bool key_before = false;
+    for (int i = q->head; i != q->tail; i = (i + 1) % QMAX) {
+        uint32_t r = qs_report(q->qs[i]);
+        /* an input-ordered internal message behind a key cannot run yet: not one for MsgWait to run */
+        if ((q->qs[i] & QS_INTERNAL_) && (q->qs[i] & QS_KEY_) && key_before) r &= ~(uint32_t)QS_INTERNAL_;
+        if (key_class(q->qs[i], q->ring[i].message)) key_before = true;
+        b |= r;
+    }
+    if (q->quit) b |= QS_POSTED_;
+    if (q->sent) b |= QS_SENDMESSAGE_;
+    if (q->timers) {
+        uint64_t now = now_ms();
+        bool fresh = false;
+        for (tt_timer *t = q->timers; t; t = t->next)
+            if (t->due <= now) { b |= QS_TIMER_; if (t->due >= q->timers_seen) fresh = true; }
+        if (fresh) __atomic_or_fetch(&q->changed, (uint32_t)QS_TIMER_, __ATOMIC_RELEASE);
+        q->timers_seen = now + 1;
+    }
+    pthread_mutex_unlock(&q->lock);
+    if (paint_pending(q)) b |= QS_PAINT_;
+    return b;
+}
+/* ms until the next timer comes due that was not seen due yet (-1: none) */
+static int64_t next_unseen_timer_ms(struct tt_msgq *q)
+{
+    int64_t best = -1; uint64_t now = now_ms();
+    pthread_mutex_lock(&q->lock);
+    for (tt_timer *t = q->timers; t; t = t->next) {
+        if (t->due < q->timers_seen) continue;
+        int64_t d = t->due > now ? (int64_t)(t->due - now) : 0;
+        if (best < 0 || d < best) best = d;
+    }
+    pthread_mutex_unlock(&q->lock);
+    return best;
+}
+
+__thread DWORD tt_user32::last_msg_time;   /* GetMessageTime/GetMessagePos: the last message retrieved */
+static __thread POINT last_msg_pt;
+static WINAPI LONG tt_GetMessageTime(void) { return (LONG)last_msg_time; }
+/* the test hook (TITANIA_TEST_HOOKS=1): a key from the compositor (evdev code), as wl_keyboard
+ * delivers it to the active window; evdev 0 only says whether the hook is there */
+static WINAPI BOOL tt_TitaniaInjectKey(UINT evdev, BOOL down, UINT utf32)
+{
+    const char *e = getenv("TITANIA_TEST_HOOKS");
+    if (!e || e[0] != '1') return FALSE;
+    if (evdev && !tt_wl_test_key(evdev, down)) tt_user_on_key(tt_window_get(active_hwnd), evdev, down, 0, utf32, false);
+    return TRUE;
+}
+/* test hooks: the compositor holds all of a toplevel's buffers (hold) or releases them; the frame
+ * last committed to its surface */
+bool tt_user32::test_hooks_on(void) { const char *e = getenv("TITANIA_TEST_HOOKS"); return e && e[0] == '1'; }
+/* test hook: one of Titania's plain internal messages (a thread call, queued like a configure) for
+ * the calling thread; it does nothing when run */
+bool tt_post_thread_call(tt_thread *t, void (*fn)(void *), void *arg);
+static void test_noop_call(void *) {}
+static WINAPI BOOL tt_TitaniaTestPostCall(void) { return test_hooks_on() && tt_post_thread_call(tt_ensure_thread(), test_noop_call, nullptr); }
+static WINAPI BOOL tt_TitaniaWlTestHold(HWND h, BOOL hold)
+{
+    tt_window *w = test_hooks_on() ? tt_window_get(h) : nullptr;
+    return w && w->wl && tt_wl_test_hold(w->wl, hold);
+}
+/* test hook: the last frame's pixel with alpha, the alpha multiplier sent (UINT32_MAX: none) and the input
+ * region's rectangle count (-1: the whole surface) of a layered / region window */
+static WINAPI BOOL tt_TitaniaWlTestCompose(HWND h, int x, int y, DWORD *argb, DWORD *mult, int *input_rects)
+{
+    tt_window *w = test_hooks_on() ? tt_window_get(h) : nullptr;
+    uint32_t a = 0, m = 0;
+    if (!w || !w->wl || !tt_wl_test_compose(w->wl, x, y, &a, &m, input_rects)) return FALSE;
+    *argb = a; *mult = m;
+    return TRUE;
+}
+static WINAPI DWORD tt_TitaniaWlFramePixel(HWND h, int x, int y)
+{
+    tt_window *w = test_hooks_on() ? tt_window_get(h) : nullptr;
+    return w && w->wl ? tt_wl_test_frame_pixel(w->wl, x, y) : 0xFFFFFFFF;
+}
+/* test hooks: the frames committed to a toplevel since the last call (probe pixel, damage); pointer
+ * input as the compositor sends it (motion at surface x, y; a button with its serial; button 1: the
+ * pointer comes back after the compositor's move; 2 / 3: a configure with / without the resizing
+ * state); the last
+ * xdg_toplevel.move/resize request */
+static WINAPI int tt_TitaniaWlTestFrames(HWND h, int x, int y, DWORD *px, RECT *damage, int max)
+{
+    tt_window *w = test_hooks_on() ? tt_window_get(h) : nullptr;
+    if (max == -1) return w && w->wl ? tt_wl_test_shown(w->wl) : -1;   /* whether its own surface is mapped (asked) */
+    return w && w->wl ? tt_wl_test_frames(w->wl, x, y, (uint32_t *)px, damage, max) : -1;
+}
+/* test hook: commit pacing (wayland.cpp tt_wl_test_pace). h NULL: the pacing logic alone on the
+ * caller's state (a zeroed tt_pace): op 0 a commit, in = { now, period, next vblank, anchored,
+ * modes }, out = { wait, timestamp, epoch, outstanding, commits, waits }; op 1 feedback, in =
+ * { epoch, presented }, out the same. */
+static WINAPI int tt_TitaniaWlTestPace(HWND h, int op, LONGLONG *out, int max, void *state, const LONGLONG *in)
+{
+    if (!test_hooks_on()) return -1;
+    if (!h) {
+        tt_pace *p = (tt_pace *)state;
+        if (!p || !in || !out || max < 6 || op < 0 || op > 2) return -1;
+        tt_pace_plan plan = {};
+        if (op == 0) tt_pace_commit(p, in[0], in[1], in[2], in[3] != 0, (unsigned)in[4], &plan);
+        else if (op == 1) tt_pace_resolved(p, (uint32_t)in[0], in[1] != 0);
+        else tt_pace_restart(p);
+        out[0] = plan.wait; out[1] = plan.target_ns; out[2] = op == 0 ? plan.epoch : p->epoch; out[3] = p->outstanding; out[4] = (LONGLONG)p->commits; out[5] = (LONGLONG)p->waits;
+        return 6;
+    }
+    tt_window *w = tt_window_get(h);
+    return w && w->wl ? tt_wl_test_pace(w->wl, op, (int64_t *)out, max) : -1;
+}
+static WINAPI BOOL tt_TitaniaWlTestPointer(HWND h, int x, int y, UINT button, BOOL down, UINT serial)
+{
+    tt_window *w = test_hooks_on() ? tt_window_get(h) : nullptr;
+    if (!w || !w->wl) return FALSE;
+    if (button == 1) { tt_wl_test_reenter(w->wl); return TRUE; }   /* the compositor's move or resize ends */
+    if (button == 2 || button == 3) { tt_wl_test_resizing(w->wl, button == 2); return TRUE; }   /* a configure with / without the resizing state */
+    if (button == 4) { tt_wl_test_rel_delay((unsigned)x); return TRUE; }   /* the event thread waits x ms before each relative motion */
+    if (button == 5) { tt_wl_test_refuse_fullscreen(x != 0); return TRUE; }   /* x: the compositor ignores (un)fullscreen requests */
+    if (button == 7) { tt_wl_test_ignore_drag(x != 0); return TRUE; }   /* x: the compositor ignores start_drag (sends nothing) */
+    if (button == 8) return tt_wl_test_drag_icon();   /* (w << 16) | h of the last Wayland drag's icon */
+    if (button == 6) return tt_wl_test_configure(w->wl, x, y, (int)serial);   /* a configure x*y, flags serial; FALSE: request not yet answered */
+    tt_user_on_pointer_motion(w, x, y);
+    if (button) tt_wl_test_button(w->wl, button, down, serial);
+    return TRUE;
+}
+/* test hook: the compositor's keyboard focus came to (focused) or left a toplevel (tt_user_on_focus) */
+static WINAPI BOOL tt_TitaniaWlTestFocus(HWND h, BOOL focused)
+{
+    tt_window *w = test_hooks_on() ? tt_window_get(h) : nullptr;
+    if (!w) return FALSE;
+    tt_user_on_focus(w, focused != FALSE);
+    return TRUE;
+}
+static WINAPI int tt_TitaniaWlTestGrab(UINT *serial, int *edges)
+{
+    if (!test_hooks_on()) return -1;
+    uint32_t s; int e; int n = tt_wl_test_grab(&s, &e);
+    if (serial) *serial = s;
+    if (edges) *edges = e;
+    return n;
+}
+/* test hook: explicit sync of swapchains on other processes' windows (vulkan.cpp, tt_xp_test) */
+static WINAPI int tt_TitaniaXpTest(HWND h, int what) { return test_hooks_on() ? tt_xp_test(h, what) : -1; }
+/* test hook: what another process's embedded child shows at a point of top's surface (tt_xembed_test);
+ * top NULL, x -1: the cursor shape last given to the compositor; top NULL, x -2: a crafted embed
+ * channel of this process (tt_xembed_test_raw: y the scenario, out[0] the child, out[1] the parent); x -5: our
+ * broker answers "did you ask" (HB_WINASK) with "no" y ms late */
+static WINAPI int64_t tt_TitaniaXembedTest(HWND top, int x, int y, uint64_t *out)
+{
+    if (!test_hooks_on()) return -3;
+    if (!top && x == -1) return tt_wl_test_cursor_idc();
+    if (!top && x == -2) return out ? tt_xembed_test_raw((HWND)(uintptr_t)out[0], (HWND)(uintptr_t)out[1], y, out) : -3;
+    if (!top && x == -5) { extern int tt_hb_test_winask_delay; __atomic_store_n(&tt_hb_test_winask_delay, y, __ATOMIC_RELAXED); return 0; }   /* our HB_WINASK answers y ms late */
+    uint64_t o[4]; int64_t r = tt_xembed_test(top, x, y, o);
+    if (out) memcpy(out, o, sizeof o);
+    return r;
+}
+/* test hooks: linux-dmabuf feedback (wayland.cpp) and the presenter's choice of modifiers (xwindow.cpp).
+ *   what 0: a feedback of two tranches (a: scan-out, b: the rest; indices, counts in bytes) over
+ *           `table` (size bytes) -> the pairs in out (tt_dmabuf_fmt[max]), their number
+ *   what 1: table = a tt_xp_formats' entries (size of them), a = the device's modifiers (na of them),
+ *           nb = the DRM format -> the modifiers in out (uint64_t[max]), the scan-out ones first;
+ *           their number, the number of scan-out ones << 16
+ *   what 2: what the lists of windows look like from now on: size 0 = as they are, 1 = every pair of
+ *           a fullscreen window's surface feedback is scan-out, 2 = every pair but those with the
+ *           modifier *a (uint64_t), | 4 = in reverse order
+ *   what 3: table, size, a, na, nb as for 1, b = uint64_t[2]: a swapchain's modifier and whether the
+ *           driver refused the scan-out ones for it -> 1 if a new swapchain would be allocated better
+ *           (VK_SUBOPTIMAL_KHR), else 0
+ *   what 4: the newest channel another process has to window (HWND)size -> out = uint64_t[9] (max >= 9),
+ *           see tt_xp_owner_info
+ *   what 5: 1 if a presenter of this process on window (HWND)size keeps other processes' frames from
+ *           being committed, else 0
+ *   what 6: SO_SNDBUF = na for the live channels to window (HWND)size (a presenter's socket that is
+ *           full soon) */
+static WINAPI int tt_TitaniaDmabufTest(int what, const void *table, UINT size, const void *a, UINT na, const void *b, UINT nb, void *out, int max)
+{
+    if (!test_hooks_on()) return -1;
+    if (what == 0) return tt_wl_test_dmabuf_feedback(table, size, a, na, b, nb, (tt_dmabuf_fmt *)out, max);
+    if (what == 2) { uint64_t m = 0; if (a && na >= sizeof m) memcpy(&m, a, sizeof m); tt_wl_test_dmabuf_scanout((int)size, m); return 0; }
+    if (what == 4) return out && max >= 9 && tt_xp_owner_info((HWND)(uintptr_t)size, (uint64_t *)out) ? 0 : -1;
+    if (what == 5) { tt_window *w = tt_window_get((HWND)(uintptr_t)size); return w ? tt_wl_remote_blocked(w) : -1; }
+    if (what == 6) return tt_xp_owner_sndbuf((HWND)(uintptr_t)size, (int)na) ? 0 : -1;
+    if ((what != 1 && what != 3) || size > TT_XP_MAX_FORMATS || (what == 1 && (max < 0 || (UINT)max < na)) || (what == 3 && !b)) return -1;
+    static tt_xp_formats f;
+    static pthread_mutex_t l = PTHREAD_MUTEX_INITIALIZER;
+    tt::ScopedLock lock(l);
+    f.count = size;
+    if (size) memcpy(f.f, table, size * sizeof f.f[0]);
+    if (what == 3) { uint64_t sw[2]; memcpy(sw, b, sizeof sw); return tt_xp_suboptimal(&f, nb, (const uint64_t *)a, na, sw[0], sw[1] != 0); }
+    uint32_t nscan = 0;
+    uint32_t n = tt_xp_pick_modifiers(&f, nb, (const uint64_t *)a, na, (uint64_t *)out, &nscan);
+    return (int)(n | (nscan << 16));
+}
+static WINAPI DWORD tt_GetMessagePos(void) { return (DWORD)(uint16_t)last_msg_pt.x | ((DWORD)(uint16_t)last_msg_pt.y << 16); }
+ULONG_PTR tt_user32::injected_extra;                      /* dwExtraInfo of the last SendInput event (GetMessageExtraInfo) */
+static WINAPI LPARAM tt_GetMessageExtraInfo(void) { return (LPARAM)injected_extra; }
+
+WINAPI BOOL tt_user32::tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, UINT flags)
+{
+    for (;;) {
+        bool hw;
+        uint32_t qs = flags >> 16;   /* PM_QS_*: which classes */
+        if (!peek(m, h, a, b, flags & PM_REMOVE, &hw, qs)) return FALSE;
+        if (m->message == TT_WM_CONFIGURE) { if (!(flags & PM_REMOVE)) peek(m, h, a, b, true, nullptr, qs); handle_internal(m); continue; }
+        if (m->message == TT_WM_CALL) { if (!(flags & PM_REMOVE)) peek(m, h, a, b, true, nullptr, qs); ((void (*)(void *))m->wParam)((void *)m->lParam); continue; }
+        if (hw && !hit_test_input(m, flags & PM_REMOVE)) { if (!(flags & PM_REMOVE)) peek(m, h, a, b, true, nullptr, qs); continue; }   /* nowhere to go: dropped */
+        if (flags & PM_REMOVE) { last_msg_time = m->time; last_msg_pt = m->pt; }
+        return TRUE;
+    }
+}
+static WINAPI BOOL tt_GetMessageW(MSG *m, HWND h, UINT a, UINT b)
+{
+    tt_thread *me = tt_ensure_thread();
+    for (;;) {
+        uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
+        if (tt_PeekMessageW(m, h, a, b, PM_REMOVE)) return m->message != WM_QUIT;
+        int64_t t = next_timer_ms();
+        struct timespec ts = { (time_t)(t / 1000), (long)(t % 1000) * 1000000L };
+        tt_futex_wait(&me->wake_seq, seq, t >= 0 ? &ts : NULL);
+    }
+}
+/* the A forms: characters in the ANSI code page, a double-byte one as two WM_CHARs (bug: aliases of the
+ * W functions; the queue held whatever post_chars had guessed for the window) */
+static WINAPI BOOL tt_PeekMessageA(MSG *m, HWND h, UINT a, UINT b, UINT flags)
+{
+    if (get_trail_take(m, h, a, b, flags & PM_REMOVE)) return TRUE;
+    if (!tt_PeekMessageW(m, h, a, b, flags)) return FALSE;
+    msg_wtoa(m, flags & PM_REMOVE);
+    return TRUE;
+}
+static WINAPI BOOL tt_GetMessageA(MSG *m, HWND h, UINT a, UINT b)
+{
+    if (get_trail_take(m, h, a, b, true)) return TRUE;
+    BOOL r = tt_GetMessageW(m, h, a, b);
+    msg_wtoa(m, true);
+    return r;
+}
+/* MsgWaitForMultipleObjectsEx: what wakes it. New messages of the mask's classes (since GetQueueStatus /
+ * PeekMessage last looked), or with MWMO_INPUTAVAILABLE any of them in the queue. Titania's internal
+ * messages wake it too; they are handled here and the wait goes on. */
+static __thread uint32_t mw_mask;
+static __thread bool mw_available;
+static bool msgwait_ready_ex(bool internal)
+{
+    struct tt_msgq *q = my_queue();
+    uint32_t wake = queue_wake_bits(q);
+    if (internal && (wake & QS_INTERNAL_)) return true;
+    uint32_t ch = __atomic_load_n(&q->changed, __ATOMIC_ACQUIRE);
+    return (ch & mw_mask) || (mw_available && (wake & mw_mask));
+}
+static bool msgwait_ready(void) { return msgwait_ready_ex(true); }
+/* runs Titania's internal messages (MsgWaitForMultipleObjects), but not input-ordered ones behind a
+ * queued key: they wait for the program to retrieve it (bug: run at once, the input method's commit
+ * overtook a key already queued; then, behind any input, a mouse move held them back too) */
+static void drain_internal(struct tt_msgq *q)
+{
+    for (;;) {
+        MSG m; bool found = false, key_before = false;
+        pthread_mutex_lock(&q->lock);
+        for (int i = q->head; i != q->tail; i = (i + 1) % QMAX) {
+            uint16_t c = q->qs[i];
+            if (!(c & QS_INTERNAL_)) { if (key_class(c, q->ring[i].message)) key_before = true; continue; }
+            if ((c & QS_KEY_) && key_before) continue;
+            m = q->ring[i]; remove_entry(q, i); internal_left_locked(q, c); found = true; break;
+        }
+        pthread_mutex_unlock(&q->lock);
+        if (!found) return;
+        if (m.message == TT_WM_CONFIGURE) handle_internal(&m);
+        else ((void (*)(void *))m.wParam)((void *)m.lParam);
+    }
+}
+static WINAPI DWORD tt_MsgWaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, DWORD ms, DWORD mask, DWORD flags)
+{
+    if (n > 63 || (n && !hs)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return WAIT_FAILED; }   /* MAXIMUM_WAIT_OBJECTS - 1 */
+    struct tt_msgq *q = my_queue();
+    uint32_t saved_mask = mw_mask; bool saved_avail = mw_available;   /* an APC may wait too */
+    mw_mask = mask & 0xFFFF & ~QS_INTERNAL_; mw_available = (flags & 4 /* MWMO_INPUTAVAILABLE */) != 0;
+    bool all = flags & 1 /* MWMO_WAITALL */, alertable = flags & 2 /* MWMO_ALERTABLE */;
+    uint64_t deadline = ms == INFINITE ? 0 : now_ms() + ms;
+    DWORD r;
+    for (;;) {
+        DWORD wait = ms == INFINITE ? INFINITE : (DWORD)(deadline > now_ms() ? deadline - now_ms() : 0);
+        int64_t t = next_unseen_timer_ms(q);
+        bool timer_cut = t >= 0 && (wait == INFINITE || (uint64_t)t < wait);
+        if (timer_cut) wait = (DWORD)t;   /* a timer coming due is a new QS_TIMER */
+        if (!all && msgwait_ready()) {
+            /* the objects come first, and messages before APCs */
+            r = n ? tt_wait_ex(n, hs, false, 0, false, NULL) : WAIT_TIMEOUT;
+            if (r == WAIT_TIMEOUT) r = WAIT_OBJECT_0 + n;
+        } else
+            r = tt_wait_ex(n, hs, all, wait, alertable, msgwait_ready);
+        if (r == WAIT_OBJECT_0 + n && !msgwait_ready_ex(false)) { drain_internal(q); continue; }   /* only Titania's own */
+        if (r == WAIT_TIMEOUT && timer_cut) continue;
+        break;
+    }
+    mw_mask = saved_mask; mw_available = saved_avail;
+    return r;
+}
+static WINAPI DWORD tt_MsgWaitForMultipleObjects(DWORD n, const HANDLE *hs, BOOL all, DWORD ms, DWORD mask) { return tt_MsgWaitForMultipleObjectsEx(n, hs, ms, mask, all ? 1 : 0); }
+/* until something new arrives (as MsgWaitForMultipleObjectsEx(0, NULL, INFINITE, QS_ALLINPUT, 0)) */
+static WINAPI BOOL tt_WaitMessage(void) { tt_MsgWaitForMultipleObjectsEx(0, NULL, INFINITE, 0x1CFF /* QS_ALLINPUT */, 0); return TRUE; }
+/* MAKELONG(new since the last look, in the queue now) for the classes asked; the new ones are reported once */
+static WINAPI DWORD tt_GetQueueStatus(UINT f)
+{
+    if (f & ~(0x1CFFu /* QS_ALLINPUT */ | QS_ALLPOSTMESSAGE_ | 0x8000 /* QS_SMRESULT */)) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return 0; }
+    struct tt_msgq *q = my_queue();
+    /* nothing runs here (Windows calls no window procedure from it); Titania's internal messages
+     * show as the class PeekMessage retrieves them with, so a loop gated on this opens and its
+     * PeekMessage runs them (bug: never reported, the gate stayed shut and the input method's text
+     * never came) */
+    uint32_t wake = queue_wake_bits(q) & f;
+    uint32_t ch = __atomic_fetch_and(&q->changed, ~(uint32_t)f, __ATOMIC_ACQ_REL) & f;
+    return (wake << 16) | ch;   /* high word: in the queue; low word: new since the last look */
+}
+/* keyboard or mouse-button input waiting (the input method's events count as keys; nothing runs here) */
+static WINAPI BOOL tt_GetInputState(void) { return (queue_wake_bits(my_queue()) & (QS_KEY_ | QS_MOUSEBUTTON_)) != 0; }
+
+/* posts the characters of a key-down: those Titania worked out when the key came, or for a key
+ * message the program made itself, what the layout gives for its virtual key now. Nonzero for every
+ * key message, translated or not (Windows); zero for anything else. */
+WINAPI BOOL tt_user32::tt_TranslateMessage(const MSG *m)
+{
+    if (!m) return FALSE;
+    switch (m->message) {
+    case WM_KEYUP: case 0x0105 /* WM_SYSKEYUP */: return TRUE;
+    case WM_KEYDOWN: case 0x0104 /* WM_SYSKEYDOWN */: break;
+    default: return FALSE;
+    }
+    bool sys = m->message == 0x0104;
+    WCHAR c[3]; int n = 0; bool dead = false;
+    if (uint64_t xc = key_chars_take(m)) {
+        n = (int)((xc >> 50) & 3); dead = (xc >> 48) & 1;
+        for (int i = 0; i < n; i++) c[i] = (WCHAR)(xc >> (16 * i));
+    } else if ((m->wParam & 0xFFFF) == 0xE7 /* VK_PACKET */) {
+        if ((m->wParam >> 16) & 0xFFFF) { c[0] = (WCHAR)(m->wParam >> 16); n = 1; }   /* a program's VK_PACKET: the character in the high word */
+    } else {
+        BYTE st[256]; memcpy(st, key_state, sizeof st);
+        WCHAR b[4];
+        int r = tt_ToUnicodeEx((UINT)(m->wParam & 0xFF), (UINT)((m->lParam >> 16) & 0xFF), st, b, 4, 0, NULL);
+        if (r < 0) { c[0] = b[0]; n = 1; dead = true; }
+        else for (int i = 0; i < r && i < 3; i++) c[n++] = b[i];
+    }
+    UINT msg = dead ? (sys ? 0x0107 /* WM_SYSDEADCHAR */ : 0x0103 /* WM_DEADCHAR */) : (sys ? WM_SYSCHAR : WM_CHAR);
+    LPARAM lp = m->lParam & ~((LPARAM)1 << 31);
+    if (n > 0) {
+        tt_window *w = tt_window_get(m->hwnd);
+        if (w) post_chars(w, msg, c, n, lp);   /* an ANSI window: the ANSI code page */
+        else for (int i = 0; i < n; i++) tt_PostMessageW(m->hwnd, msg, c[i], lp);
+    }
+    return TRUE;
+}
+static bool timer_proc_known(void *proc)
+{
+    struct tt_msgq *q = queue_of(tt_ensure_thread());
+    if (q == &dead_queue) return false;
+    pthread_mutex_lock(&q->lock);
+    bool k = false;
+    for (tt_timer *t = q->timers; t && !k; t = t->next) k = t->proc == proc;
+    pthread_mutex_unlock(&q->lock);
+    return k;
+}
+/* DispatchMessageA/W: the message translated from the retrieving API's kind to the procedure's */
+static LRESULT dispatch_message(const MSG *m, bool unicode)
+{
+    if (m->message == WM_TIMER && m->lParam) {
+        /* only a procedure a timer of this thread was set with (Windows validates it: a posted WM_TIMER, from
+         * another process too, must not make DispatchMessage call any address) */
+        if (!timer_proc_known((void *)m->lParam)) return 0;
+        ((void (WINAPI *)(HWND, UINT, UINT_PTR, DWORD))m->lParam)(m->hwnd, WM_TIMER, m->wParam, msg_time());
+        return 0;
+    }
+    tt_window *w = tt_window_get(m->hwnd);
+    if (!w) return 0;
+    if (m->message != WM_PAINT) return call_wndproc_from(w, m->message, m->wParam, m->lParam, unicode, MAP_DISPATCH);
+    uint32_t seq = paint_seq;
+    LRESULT r = call_wndproc(w, m->message, m->wParam, m->lParam);
+    if (seq == paint_seq && (w = tt_window_get(m->hwnd))) redraw_locked(w, nullptr, RDW_VALIDATE_ | RDW_NOCHILDREN_ | RDW_NOINTERNALPAINT_);   /* no BeginPaint */
+    return r;
+}
+WINAPI LRESULT tt_user32::tt_DispatchMessageW(const MSG *m) { return dispatch_message(m, true); }
+static WINAPI LRESULT tt_DispatchMessageA(const MSG *m) { return dispatch_message(m, false); }
+/* IsDialogMessageA (dialog.cpp): an ANSI character message in UTF-16; false: a lead byte, kept */
+bool tt_msg_char_atow(MSG *m) { return !value_char_msg(m->message) || char_atow(m->message, &m->wParam, MAP_DIALOG); }
+
+static WINAPI UINT_PTR tt_SetTimer(HWND h, UINT_PTR id, UINT ms, void *proc)
+{
+    tt_window *tw = h ? tt_window_get(h) : nullptr;
+    queue_ref ref(tw ? tw->thread : tt_ensure_thread());
+    struct tt_msgq *q = ref.q;
+    if (q == &dead_queue) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }   /* its thread ended */
+    pthread_mutex_lock(&q->lock);
+    tt_timer *t;
+    for (t = q->timers; t; t = t->next) if (t->hwnd == h && t->id == id) break;
+    if (!t) { t = ((tt_timer*)calloc(1, sizeof *t)); t->next = q->timers; q->timers = t; if (!h) { static UINT_PTR next = 0x7000; id = ++next; } }
+    t->hwnd = h; t->id = id; t->ms = ms < 10 ? 10 : ms; t->due = now_ms() + t->ms; t->proc = proc;
+    timers_changed_locked(q);
+    pthread_mutex_unlock(&q->lock);
+    tt_thread_wake(q->owner);
+    return id ? id : 1;
+}
+static WINAPI BOOL tt_KillTimer(HWND h, UINT_PTR id)
+{
+    struct tt_msgq *q = my_queue();
+    pthread_mutex_lock(&q->lock);
+    for (tt_timer **pp = &q->timers; *pp; pp = &(*pp)->next) if ((*pp)->hwnd == h && (*pp)->id == id) { tt_timer *t = *pp; *pp = t->next; free(t); break; }
+    timers_changed_locked(q);
+    pthread_mutex_unlock(&q->lock);
+    return TRUE;
+}
+
+TT_EXPORTS("user32", user32_testhooks_msg, TT_X(TitaniaInjectKey), TT_X(TitaniaTestPostCall), TT_X(TitaniaWlTestHold), TT_X(TitaniaWlFramePixel),
+    TT_X(TitaniaWlTestCompose), TT_X(TitaniaWlTestFrames), TT_X(TitaniaWlTestPointer), TT_X(TitaniaWlTestGrab), TT_X(TitaniaWlTestPace),
+    TT_X(TitaniaXpTest), TT_X(TitaniaXembedTest), TT_X(TitaniaWlTestFocus), TT_X(TitaniaDmabufTest))
+TT_EXPORTS("user32", user32_msg, TT_X(GetMessageTime), TT_X(GetMessagePos), TT_X(GetMessageExtraInfo), TT_X(SendMessageW), TT_X(SendMessageA),
+    TT_X(SendMessageTimeoutW), TT_X(SendMessageTimeoutA), TT_X(SendNotifyMessageW), TT_X(SendNotifyMessageA), TT_X(SendMessageCallbackW),
+    TT_X(SendMessageCallbackA), TT_X(PostMessageW), TT_X(PostMessageA), TT_X(PostThreadMessageW), TT_X(PostThreadMessageA), TT_X(PostQuitMessage),
+    TT_X(PeekMessageW), TT_X(PeekMessageA), TT_X(GetMessageW), TT_X(GetMessageA), TT_X(WaitMessage), TT_X(MsgWaitForMultipleObjects),
+    TT_X(MsgWaitForMultipleObjectsEx), TT_X(GetQueueStatus), TT_X(GetInputState), TT_X(TranslateMessage), TT_X(DispatchMessageW),
+    TT_X(DispatchMessageA), TT_X(SetTimer), TT_X(KillTimer))
