@@ -3594,6 +3594,29 @@ int main(int argc, char **argv)
         CHECK(VerifyVersionInfoW(&v, VER_PRODUCT_TYPE, VerSetConditionMask(0, VER_PRODUCT_TYPE, VER_EQUAL)));
         v.wProductType = VER_NT_SERVER;
         CHECK(!VerifyVersionInfoW(&v, VER_PRODUCT_TYPE, VerSetConditionMask(0, VER_PRODUCT_TYPE, VER_EQUAL)));
+        /* ntdll's RtlVerifyVersionInfo: the same comparison as an NTSTATUS. It was missing and the unimplemented
+         * import returned STATUS_SUCCESS, so the .NET Framework (clr.dll, WPF) saw every version check pass. */
+        LONG (WINAPI *pRtlVerifyVersionInfo)(OSVERSIONINFOEXW *, DWORD, ULONGLONG) =
+            (LONG (WINAPI *)(OSVERSIONINFOEXW *, DWORD, ULONGLONG))GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlVerifyVersionInfo");
+        CHECK(pRtlVerifyVersionInfo != NULL);
+        if (pRtlVerifyVersionInfo) {
+            OSVERSIONINFOEXW r = { sizeof r };
+            ULONGLONG ge = VerSetConditionMask(VerSetConditionMask(0, VER_MAJORVERSION, VER_GREATER_EQUAL), VER_MINORVERSION, VER_GREATER_EQUAL);
+            r.dwMajorVersion = 6; r.dwMinorVersion = 2;
+            CHECK(pRtlVerifyVersionInfo(&r, VER_MAJORVERSION | VER_MINORVERSION, ge) == 0);
+            r.dwMajorVersion = 10; r.dwMinorVersion = 0;
+            CHECK(pRtlVerifyVersionInfo(&r, VER_MAJORVERSION | VER_MINORVERSION, ge) == 0);
+            r.dwMajorVersion = 11;                                                        /* newer than 10.0: mismatch */
+            CHECK(pRtlVerifyVersionInfo(&r, VER_MAJORVERSION | VER_MINORVERSION, ge) == (LONG)0xC0000059 /* STATUS_REVISION_MISMATCH */);
+            r.dwBuildNumber = 30000;
+            CHECK(pRtlVerifyVersionInfo(&r, VER_BUILDNUMBER, VerSetConditionMask(0, VER_BUILDNUMBER, VER_GREATER_EQUAL)) == (LONG)0xC0000059);
+            CHECK(pRtlVerifyVersionInfo(&r, VER_BUILDNUMBER, VerSetConditionMask(0, VER_BUILDNUMBER, VER_LESS)) == 0);
+            CHECK(pRtlVerifyVersionInfo(&r, 0, ge) == (LONG)0xC000000D /* STATUS_INVALID_PARAMETER: no types */);
+            CHECK(pRtlVerifyVersionInfo(&r, VER_MAJORVERSION, 0) == (LONG)0xC000000D /* no conditions */);
+            SetLastError(0xbeef);
+            pRtlVerifyVersionInfo(&r, VER_MAJORVERSION | VER_MINORVERSION, ge);
+            CHECK(GetLastError() == 0xbeef);                                              /* an Rtl function leaves the last error */
+        }
     }
 
     /* RtlCaptureStackBackTrace: this program's frames */

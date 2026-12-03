@@ -3171,9 +3171,11 @@ static bool ver_cmp(uint64_t have, uint64_t want, int cond)
     switch (cond) { case 1: return have == want; case 2: return have > want; case 3: return have >= want; case 4: return have < want; case 5: return have <= want; }
     return false;
 }
-static WINAPI BOOL tt_VerifyVersionInfoW(OSVERSIONINFOEXW_ *v, DWORD types, ULONGLONG mask)
+/* the comparison: 0 (STATUS_SUCCESS), STATUS_INVALID_PARAMETER (no structure, no types or no conditions) or
+ * STATUS_REVISION_MISMATCH */
+static NTSTATUS verify_version(const OSVERSIONINFOEXW_ *v, DWORD types, ULONGLONG mask)
 {
-    if (!v || !types || !mask) { tt_set_last_error(160 /* ERROR_BAD_ARGUMENTS */); return FALSE; }
+    if (!v || !types || !mask) return (NTSTATUS)0xC000000D;
     auto cond = [&](int bit) { return (int)(mask >> (3 * bit) & 7); };
     const uint64_t have_major = TT_WIN_MAJOR, have_minor = TT_WIN_MINOR, have_build = TT_WIN_BUILD, have_platform = 2, have_product = 1 /* VER_NT_WORKSTATION */;
     bool ok = true;
@@ -3197,9 +3199,17 @@ static WINAPI BOOL tt_VerifyVersionInfoW(OSVERSIONINFOEXW_ *v, DWORD types, ULON
         int c = cond(6);
         ok &= c == 7 ? (have_suite & v->suite) != 0 : (have_suite & v->suite) == v->suite;
     }
-    if (!ok) { tt_set_last_error(1150 /* ERROR_OLD_WIN_VERSION */); return FALSE; }
+    return ok ? 0 : (NTSTATUS)0xC0000059;
+}
+static WINAPI BOOL tt_VerifyVersionInfoW(OSVERSIONINFOEXW_ *v, DWORD types, ULONGLONG mask)
+{
+    NTSTATUS st = verify_version(v, types, mask);
+    if (st) { tt_set_last_error(st == (NTSTATUS)0xC0000059 ? 1150 /* ERROR_OLD_WIN_VERSION */ : 160 /* ERROR_BAD_ARGUMENTS */); return FALSE; }
     return TRUE;
 }
+/* RtlVerifyVersionInfo: the same comparison as an NTSTATUS (the .NET Framework's clr.dll and WPF ask it; the missing
+ * export returned 0 = success for every version, so a check for a newer Windows passed) */
+static WINAPI NTSTATUS tt_RtlVerifyVersionInfo(OSVERSIONINFOEXW_ *v, DWORD types, ULONGLONG mask) { return verify_version(v, types, mask); }
 static WINAPI void tt_RtlGetNtVersionNumbers(DWORD *maj, DWORD *min, DWORD *build) { if (maj) *maj = TT_WIN_MAJOR; if (min) *min = TT_WIN_MINOR; if (build) *build = 0xF0000000 | TT_WIN_BUILD; }
 /* RtlGetDeviceFamilyInfoEnum: the version as four 16-bit parts (10.0.19045.3803: the build and UBR of the registry's
  * CurrentVersion key), the family DEVICEFAMILYINFOENUM_DESKTOP and the device form DEVICEFAMILYDEVICEFORM_UNKNOWN (a PC
@@ -4093,7 +4103,7 @@ TT_EXPORTS("kernel32", k32misc,
     TT_X(GetTimeZoneInformation), TT_X(GetDynamicTimeZoneInformation), TT_X(GetTimeZoneInformationForYear),
     TT_X(GetDynamicTimeZoneInformationEffectiveYears),
     TT_X(GetSystemInfo), TT_X(GetNativeSystemInfo), TT_X(GetSystemTimeAdjustment), TT_X(IsProcessorFeaturePresent), TT_X(GetVersionExA), TT_X(GetVersionExW),
-    TT_X(RtlGetVersion), TT_X(GetVersion), TT_X(VerifyVersionInfoW), TT_X(VerSetConditionMask), TT_X(RtlGetNtVersionNumbers), TT_X(RtlGetDeviceFamilyInfoEnum),
+    TT_X(RtlGetVersion), TT_X(GetVersion), TT_X(VerifyVersionInfoW), TT_X(RtlVerifyVersionInfo), TT_X(VerSetConditionMask), TT_X(RtlGetNtVersionNumbers), TT_X(RtlGetDeviceFamilyInfoEnum),
     TT_X(GetComputerNameA), TT_X(GetComputerNameW), TT_X(GetComputerNameExW), TT_X(GetUserNameA), TT_X(GetUserNameW),
     TT_X(GetLogicalProcessorInformation), TT_X(GetLogicalProcessorInformationEx), TT_X(GetSystemTimes), TT_X(GetProcessTimes),
     TT_X(GetThreadTimes), TT_X(SetThreadExecutionState), TT_X(GetProcessIoCounters), TT_X(GetFirmwareType),
