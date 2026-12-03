@@ -26,6 +26,7 @@
 #include <shlobj.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
+#include <sddl.h>
 #include <fcntl.h>
 #include <io.h>
 #include <sys/stat.h>
@@ -2410,6 +2411,84 @@ static void test_msi_services(const char *good, const char *driver, const char *
     CHECKR(MsiDatabaseOpenViewA(db, q, &v), 0); CHECKR(MsiViewExecute(v, 0), 0); MsiCloseHandle(v);
     CHECKR(MsiDatabaseCommit(db), 0);
     MsiCloseHandle(db);
+    /* rollback puts back a service the installation reconfigured, stopped or deleted, and stops one it started (bug,
+     * review 182 F1: only services it created were undone): a failed repair and a failed removal */
+    char rbpkg[MAX_PATH];
+    path(rbpkg, "svc_rb.msi");
+    CHECK(CopyFileA(late, rbpkg, FALSE));
+    CHECKR(MsiOpenDatabaseA(rbpkg, MSIDBOPEN_TRANSACT, &db), 0);
+    CHECKR(MsiDatabaseOpenViewA(db, "UPDATE `InstallExecuteSequence` SET `Condition` = 'FAILNOW' WHERE `Action` = 'LateFail'", &v), 0);
+    CHECKR(MsiViewExecute(v, 0), 0); MsiCloseHandle(v);
+    CHECKR(MsiDatabaseCommit(db), 0);
+    MsiCloseHandle(db);
+    CHECKR(MsiInstallProductA(rbpkg, NULL), 0);
+    CHECK(svc_state("TitaniaMsiSvcgood", NULL) == SERVICE_RUNNING);
+    {
+        SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS), s = scm ? OpenServiceA(scm, "TitaniaMsiSvcgood", SERVICE_ALL_ACCESS) : NULL;
+        SERVICE_DESCRIPTIONA d = { (char *)"set by the test" };
+        CHECK(s && ChangeServiceConfigA(s, SERVICE_NO_CHANGE, SERVICE_AUTO_START, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, "changed by the test"));
+        CHECK(s && ChangeServiceConfig2A(s, SERVICE_CONFIG_DESCRIPTION, &d));
+        if (s) CloseServiceHandle(s);
+        if (scm) CloseServiceHandle(scm);
+    }
+    CHECKR(MsiInstallProductA(rbpkg, "REINSTALL=ALL REINSTALLMODE=amus FAILNOW=1"), ERROR_INSTALL_FAILURE);
+    CHECK(svc_state("TitaniaMsiSvcgood", NULL) == SERVICE_RUNNING);
+    {
+        SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS), s = scm ? OpenServiceA(scm, "TitaniaMsiSvcgood", SERVICE_ALL_ACCESS) : NULL;
+        BYTE buf[4096]; DWORD need;
+        QUERY_SERVICE_CONFIGA *c = (QUERY_SERVICE_CONFIGA *)buf;
+        CHECK(s && QueryServiceConfigA(s, c, sizeof buf, &need) && !strcmp(c->lpDisplayName, "changed by the test") && c->dwStartType == SERVICE_AUTO_START);
+        CHECK(s && QueryServiceConfig2A(s, SERVICE_CONFIG_DESCRIPTION, buf, sizeof buf, &need) &&
+              ((SERVICE_DESCRIPTIONA *)buf)->lpDescription && !strcmp(((SERVICE_DESCRIPTIONA *)buf)->lpDescription, "set by the test"));
+        if (s) CloseServiceHandle(s);
+        if (scm) CloseServiceHandle(scm);
+    }
+    /* ... with its key (a Parameters value), its ChangeServiceConfig2 settings and its DACL (review 189 M1: a deleted
+     * service came back without them) */
+    BYTE sd0[1024]; DWORD sd0n = 0;
+    {
+        SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS), s = scm ? OpenServiceA(scm, "TitaniaMsiSvcgood", SERVICE_ALL_ACCESS) : NULL;
+        SERVICE_DELAYED_AUTO_START_INFO da = { TRUE };
+        SERVICE_FAILURE_ACTIONS_FLAG ff = { TRUE };
+        SERVICE_SID_INFO si = { SERVICE_SID_TYPE_UNRESTRICTED };
+        SERVICE_PRESHUTDOWN_INFO ps = { 12345 };
+        SERVICE_REQUIRED_PRIVILEGES_INFOA rp = { (char *)"SeChangeNotifyPrivilege\0SeImpersonatePrivilege\0" };
+        PSECURITY_DESCRIPTOR sd = NULL;
+        CHECK(RegSetKeyValueA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\TitaniaMsiSvcgood\\Parameters", "Setting", REG_SZ, "kept", 5) == 0);
+        CHECK(s && ChangeServiceConfig2A(s, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, &da) && ChangeServiceConfig2A(s, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &ff) &&
+              ChangeServiceConfig2A(s, SERVICE_CONFIG_SERVICE_SID_INFO, &si) && ChangeServiceConfig2A(s, SERVICE_CONFIG_PRESHUTDOWN_INFO, &ps) &&
+              ChangeServiceConfig2A(s, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, &rp));
+        CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorA("D:(A;;0xF01FF;;;SY)(A;;0xF01FF;;;BA)(A;;0x14;;;WD)", SDDL_REVISION_1, &sd, NULL));
+        CHECK(s && sd && SetServiceObjectSecurity(s, DACL_SECURITY_INFORMATION, sd));
+        CHECK(s && QueryServiceObjectSecurity(s, DACL_SECURITY_INFORMATION, sd0, sizeof sd0, &sd0n));
+        if (sd) LocalFree(sd);
+        if (s) CloseServiceHandle(s);
+        if (scm) CloseServiceHandle(scm);
+    }
+    CHECKR(MsiInstallProductA(rbpkg, "REMOVE=ALL FAILNOW=1"), ERROR_INSTALL_FAILURE);
+    CHECK(MsiQueryProductStateA("{6A2B3C4D-5E6F-4071-8293-A4B5C6D70001}") == INSTALLSTATE_DEFAULT);
+    CHECK(svc_state("TitaniaMsiSvcgood", &type) == SERVICE_RUNNING && type == SERVICE_WIN32_OWN_PROCESS);
+    {
+        SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_ALL_ACCESS), s = scm ? OpenServiceA(scm, "TitaniaMsiSvcgood", SERVICE_ALL_ACCESS) : NULL;
+        char val[16] = ""; DWORD n = sizeof val, need;
+        BYTE buf[1024];
+        CHECK(RegGetValueA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\TitaniaMsiSvcgood\\Parameters", "Setting", RRF_RT_REG_SZ, NULL, val, &n) == 0 &&
+              !strcmp(val, "kept"));
+        CHECK(s && QueryServiceConfig2A(s, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, buf, sizeof buf, &need) && ((SERVICE_DELAYED_AUTO_START_INFO *)buf)->fDelayedAutostart);
+        CHECK(s && QueryServiceConfig2A(s, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, buf, sizeof buf, &need) && ((SERVICE_FAILURE_ACTIONS_FLAG *)buf)->fFailureActionsOnNonCrashFailures);
+        CHECK(s && QueryServiceConfig2A(s, SERVICE_CONFIG_SERVICE_SID_INFO, buf, sizeof buf, &need) && ((SERVICE_SID_INFO *)buf)->dwServiceSidType == SERVICE_SID_TYPE_UNRESTRICTED);
+        CHECK(s && QueryServiceConfig2A(s, SERVICE_CONFIG_PRESHUTDOWN_INFO, buf, sizeof buf, &need) && ((SERVICE_PRESHUTDOWN_INFO *)buf)->dwPreshutdownTimeout == 12345);
+        CHECK(s && QueryServiceConfig2A(s, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, buf, sizeof buf, &need) &&
+              ((SERVICE_REQUIRED_PRIVILEGES_INFOA *)buf)->pmszRequiredPrivileges &&
+              !memcmp(((SERVICE_REQUIRED_PRIVILEGES_INFOA *)buf)->pmszRequiredPrivileges, "SeChangeNotifyPrivilege\0SeImpersonatePrivilege\0", 48));
+        CHECK(s && QueryServiceObjectSecurity(s, DACL_SECURITY_INFORMATION, buf, sizeof buf, &need) && need == sd0n && !memcmp(buf, sd0, sd0n));
+        if (s) CloseServiceHandle(s);
+        if (scm) CloseServiceHandle(scm);
+    }
+    CHECKR(MsiConfigureProductA("{6A2B3C4D-5E6F-4071-8293-A4B5C6D70001}", INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
+    CHECK(svc_state("TitaniaMsiSvcgood", NULL) == (0x80000000u | ERROR_SERVICE_DOES_NOT_EXIST));
+    CHECK(svc_procs("svcgood.exe") == 0);
+    DeleteFileA(rbpkg);
     CHECKR(MsiInstallProductA(late, NULL), ERROR_INSTALL_FAILURE);
     CHECK(MsiQueryProductStateA("{6A2B3C4D-5E6F-4071-8293-A4B5C6D70001}") == INSTALLSTATE_UNKNOWN);
     CHECK(svc_state("TitaniaMsiSvcgood", NULL) == (0x80000000u | ERROR_SERVICE_DOES_NOT_EXIST));

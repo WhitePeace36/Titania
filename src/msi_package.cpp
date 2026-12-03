@@ -1339,6 +1339,131 @@ ustr multi_sz(const ustr &v)
     return r;
 }
 UINT control_service(Package *p, const ustr &name, int what, const ustr &args, bool wait);
+
+/* a service's configuration, saved before the installation changes or deletes it: rollback puts it back (bug,
+ * review 182 F1: only services the installation created were undone; one it stopped, deleted or reconfigured, as
+ * the old product's in a failed major upgrade, stayed so) */
+struct SvcConfig {
+    DWORD type = 0, start = 0, errctl = 0; ustr cmd, group, deps, user, display, desc;
+    /* ChangeServiceConfig2 levels 2-7 and the DACL (review 189 M1: a deleted service came back without them) */
+    bool have[8] = {}; DWORD dw[8] = {};   /* 3 delayed auto-start, 4 failure-actions flag, 5 SID type, 7 preshutdown */
+    DWORD reset = 0; ustr reboot, command; std::vector<DWORD> actions;   /* 2: failure actions (type, delay pairs) */
+    ustr privs;                                                          /* 6: required privileges, REG_MULTI_SZ */
+    std::vector<uint64_t> sd;                                            /* DACL_SECURITY_INFORMATION, self-relative */
+};
+static ustr wstr(const WCHAR *s) { return s ? ustr((const char16_t *)s) : ustr(); }
+static bool svc_config(HANDLE svc, SvcConfig &c)
+{
+    struct Q { DWORD type, start, errctl; WCHAR *cmd, *group; DWORD tag; WCHAR *deps, *user, *display; };
+    typedef BOOL (WINAPI *q_t)(HANDLE, void *, DWORD, DWORD *);
+    DWORD need = 0;
+    adv<q_t>("QueryServiceConfigW")(svc, nullptr, 0, &need);
+    std::vector<uint64_t> b(need / 8 + 1);
+    if (!need || !adv<q_t>("QueryServiceConfigW")(svc, b.data(), (DWORD)b.size() * 8, &need)) return false;
+    const Q *q = (const Q *)b.data();
+    c.type = q->type; c.start = q->start; c.errctl = q->errctl;
+    c.cmd = wstr(q->cmd); c.group = wstr(q->group); c.user = wstr(q->user); c.display = wstr(q->display);
+    c.deps.clear();
+    for (const WCHAR *d = q->deps; d && *d; d += wstr(d).size() + 1) { c.deps += wstr(d); c.deps += u'\0'; }   /* REG_MULTI_SZ */
+    c.deps += u'\0';
+    std::vector<uint64_t> d;
+    auto q2 = [&](DWORD level) {
+        typedef BOOL (WINAPI *q2_t)(HANDLE, DWORD, void *, DWORD, DWORD *);
+        DWORD n = 0;
+        adv<q2_t>("QueryServiceConfig2W")(svc, level, nullptr, 0, &n);
+        d.assign(n / 8 + 1, 0);
+        return n && adv<q2_t>("QueryServiceConfig2W")(svc, level, d.data(), (DWORD)d.size() * 8, &n);
+    };
+    if (q2(SVC_CONFIG_DESCRIPTION)) c.desc = wstr(*(WCHAR **)d.data());
+    for (DWORD l : { 3u, 4u, 5u, 7u }) if ((c.have[l] = q2(l))) c.dw[l] = *(DWORD *)d.data();
+    if ((c.have[2] = q2(2))) {
+        struct FA { DWORD reset; WCHAR *reboot, *command; DWORD n; const DWORD *actions; } const *f = (const FA *)d.data();
+        c.reset = f->reset; c.reboot = wstr(f->reboot); c.command = wstr(f->command);
+        c.actions.assign(f->actions, f->actions ? f->actions + 2 * f->n : f->actions);
+    }
+    if ((c.have[6] = q2(6))) {
+        c.privs.clear();
+        for (const WCHAR *r = *(WCHAR **)d.data(); r && *r; r += wstr(r).size() + 1) { c.privs += wstr(r); c.privs += u'\0'; }
+        c.privs += u'\0';
+    }
+    typedef BOOL (WINAPI *qs_t)(HANDLE, DWORD, void *, DWORD, DWORD *);
+    need = 0;
+    adv<qs_t>("QueryServiceObjectSecurity")(svc, 4 /* DACL_SECURITY_INFORMATION */, nullptr, 0, &need);
+    c.sd.assign(need ? need / 8 + 1 : 0, 0);
+    if (need && !adv<qs_t>("QueryServiceObjectSecurity")(svc, 4, c.sd.data(), (DWORD)c.sd.size() * 8, &need)) c.sd.clear();
+    return true;
+}
+/* the levels 2-7 and the DACL as saved (after the service is created or reconfigured) */
+static void svc_set_config2(HANDLE svc, const SvcConfig &c)
+{
+    typedef BOOL (WINAPI *c2_t)(HANDLE, DWORD, void *);
+    for (DWORD l : { 3u, 4u, 5u, 7u }) if (c.have[l]) { DWORD v = c.dw[l]; adv<c2_t>("ChangeServiceConfig2W")(svc, l, &v); }
+    if (c.have[2]) {
+        static const DWORD none[2] = {};
+        struct FA { DWORD reset; const WCHAR *reboot, *command; DWORD n; const DWORD *actions; } f = {
+            c.reset, wc(c.reboot), wc(c.command), (DWORD)(c.actions.size() / 2), c.actions.empty() ? none : c.actions.data() };   /* none: clears them */
+        adv<c2_t>("ChangeServiceConfig2W")(svc, 2, &f);
+    }
+    if (c.have[6]) { const WCHAR *r = wc(c.privs); adv<c2_t>("ChangeServiceConfig2W")(svc, 6, &r); }
+    if (!c.sd.empty()) adv<BOOL (WINAPI *)(HANDLE, DWORD, const void *)>("SetServiceObjectSecurity")(svc, 4, c.sd.data());
+}
+static void svc_set_desc(HANDLE svc, const ustr &desc)
+{
+    const WCHAR *dp = wc(desc);
+    adv<BOOL (WINAPI *)(HANDLE, DWORD, void *)>("ChangeServiceConfig2W")(svc, SVC_CONFIG_DESCRIPTION, &dp);
+}
+static HANDLE svc_open(HANDLE scm, const ustr &name) { return adv<HANDLE (WINAPI *)(HANDLE, const WCHAR *, DWORD)>("OpenServiceW")(scm, wc(name), 0xF01FF); }
+/* undo: the service as it was configured (recreated when it is gone) */
+static void rb_service_config(const ustr &name, const SvcConfig &c)
+{
+    rb_push([name, c]() {
+        HANDLE scm = scm_open();
+        if (!scm) return;
+        const WCHAR *g = wc(c.group), *u = c.user.empty() ? nullptr : wc(c.user), *dn = c.display.empty() ? nullptr : wc(c.display);
+        HANDLE svc = svc_open(scm, name);
+        BOOL ok;
+        if (svc) ok = adv<BOOL (WINAPI *)(HANDLE, DWORD, DWORD, DWORD, const WCHAR *, const WCHAR *, DWORD *, const WCHAR *, const WCHAR *, const WCHAR *,
+                                          const WCHAR *)>("ChangeServiceConfigW")(svc, c.type, c.start, c.errctl, wc(c.cmd), g, nullptr, wc(c.deps), u, nullptr, dn);
+        else ok = (svc = adv<HANDLE (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD, DWORD, DWORD, const WCHAR *, const WCHAR *, DWORD *,
+                                               const WCHAR *, const WCHAR *, const WCHAR *)>("CreateServiceW")(scm, wc(name), dn, 0xF01FF, c.type, c.start,
+                                                                                                                c.errctl, wc(c.cmd), g, nullptr, wc(c.deps), u, nullptr)) != nullptr;
+        if (ok) { svc_set_desc(svc, c.desc); svc_set_config2(svc, c); }
+        else rb_log("service %s could not be restored (error %u)", u8(name).c_str(), (unsigned)last_error());
+        svc_close(svc);
+        svc_close(scm);
+    });
+}
+/* undo: started again (it ran before the installation stopped it) or stopped (the installation started it) */
+static void rb_service_state(const ustr &name, bool start)
+{
+    rb_push([name, start]() {
+        HANDLE scm = scm_open();
+        HANDLE svc = scm ? svc_open(scm, name) : nullptr;
+        if (svc) {
+            ServiceStatus_ st = {};
+            BOOL ok = start ? adv<BOOL (WINAPI *)(HANDLE, DWORD, const WCHAR **)>("StartServiceW")(svc, 0, nullptr)
+                            : adv<BOOL (WINAPI *)(HANDLE, DWORD, ServiceStatus_ *)>("ControlService")(svc, 1 /* SERVICE_CONTROL_STOP */, &st);
+            DWORD e = ok ? 0 : last_error();
+            if (start && !e) {   /* running before the next undo step (the files it needs are back already) */
+                for (int i = 0; i < 100 && adv<BOOL (WINAPI *)(HANDLE, ServiceStatus_ *)>("QueryServiceStatus")(svc, &st) && st.state == 2; i++)
+                    api<void (WINAPI *)(DWORD)>("kernel32", "Sleep")(100);
+            } else if (!start && !e) {
+                for (int i = 0; i < 100 && adv<BOOL (WINAPI *)(HANDLE, ServiceStatus_ *)>("QueryServiceStatus")(svc, &st) && st.state != 1; i++)
+                    api<void (WINAPI *)(DWORD)>("kernel32", "Sleep")(100);
+            }
+            if (e && e != ERROR_SERVICE_ALREADY_RUNNING_ && e != ERROR_SERVICE_NOT_ACTIVE_)
+                rb_log("service %s could not be %s (error %u)", u8(name).c_str(), start ? "started again" : "stopped", (unsigned)e);
+        }
+        svc_close(svc);
+        svc_close(scm);
+    });
+}
+static DWORD svc_state_of(HANDLE svc)
+{
+    ServiceStatus_ st = {};
+    return adv<BOOL (WINAPI *)(HANDLE, ServiceStatus_ *)>("QueryServiceStatus")(svc, &st) ? st.state : 0;
+}
+
 UINT install_service(Package *p, const ustr &name, const ustr &display, DWORD type, DWORD start, DWORD errctl, const ustr &group, const ustr &deps,
                      const ustr &user, const ustr &password, const ustr &cmd, const ustr &desc)
 {
@@ -1358,14 +1483,13 @@ UINT install_service(Package *p, const ustr &name, const ustr &display, DWORD ty
         rb_push([pp, name]() { control_service(pp.get(), name, 2, ustr(), true); control_service(pp.get(), name, 8, ustr(), false); });
     }
     if (!svc && err == ERROR_SERVICE_EXISTS_) {
-        svc = adv<HANDLE (WINAPI *)(HANDLE, const WCHAR *, DWORD)>("OpenServiceW")(scm, wc(name), 0xF01FF);
+        svc = svc_open(scm, name);
+        SvcConfig old;
+        if (svc && svc_config(svc, old)) rb_service_config(name, old);
         if (svc && !adv<change_t>("ChangeServiceConfigW")(svc, type, start, errctl, wc(cmd), g, nullptr, d, u, pw, dn)) err = last_error();
         else err = svc ? 0 : last_error();
     }
-    if (svc && !err && !desc.empty()) {
-        const WCHAR *dp = wc(desc);
-        adv<BOOL (WINAPI *)(HANDLE, DWORD, void *)>("ChangeServiceConfig2W")(svc, SVC_CONFIG_DESCRIPTION, &dp);
-    }
+    if (svc && !err && !desc.empty()) svc_set_desc(svc, desc);
     svc_close(svc);
     svc_close(scm);
     p->log("InstallServices: %s (%s) %s", u8(name).c_str(), u8(cmd).c_str(), err ? ("failed, error " + std::to_string(err)).c_str() : "installed");
@@ -1414,14 +1538,24 @@ UINT control_service(Package *p, const ustr &name, int what, const ustr &args, b
         }
         BOOL ok = adv<BOOL (WINAPI *)(HANDLE, DWORD, const WCHAR **)>("StartServiceW")(svc, (DWORD)argv.size(), argv.empty() ? nullptr : argv.data());
         DWORD err = ok ? 0 : last_error();
+        if (ok && cur.state == 1 /* stopped */) rb_service_state(name, false);
         if (err && err != ERROR_SERVICE_ALREADY_RUNNING_) r = fail(p, u"Service " + name + u" could not be started.");
         else if (!wait_for(4 /* running */)) r = fail(p, u"Service " + name + u" did not start.");
         p->log("StartServices: %s %s", u8(name).c_str(), r ? "failed" : "running");
     } else if (what == 2) {
         ServiceStatus_ st = {};
-        if (adv<BOOL (WINAPI *)(HANDLE, DWORD, ServiceStatus_ *)>("ControlService")(svc, 1 /* SERVICE_CONTROL_STOP */, &st)) wait_for(1);
+        DWORD was = svc_state_of(svc);
+        if (adv<BOOL (WINAPI *)(HANDLE, DWORD, ServiceStatus_ *)>("ControlService")(svc, 1 /* SERVICE_CONTROL_STOP */, &st)) {
+            if (was == 4 /* running */) rb_service_state(name, true);
+            wait_for(1);
+        }
         p->log("StopServices: %s", u8(name).c_str());
     } else {
+        /* the service's key goes with it (Parameters, Environment...: review 189 M1); the undo of this tree runs
+         * after the service's, over the key the recreated service has */
+        rb_reg_tree(reg_root(2), u"SYSTEM\\CurrentControlSet\\Services\\" + name, 0);
+        SvcConfig old;
+        if (svc_config(svc, old)) rb_service_config(name, old);
         adv<BOOL (WINAPI *)(HANDLE)>("DeleteService")(svc);
         p->log("DeleteServices: %s", u8(name).c_str());
     }
