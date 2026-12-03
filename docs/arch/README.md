@@ -19,7 +19,7 @@ Read the file of the subsystem you change (`CLAUDE.md` maps source files to them
 [setupapi.md](setupapi.md), [net.md](net.md), [com-audio.md](com-audio.md) (COM, out-of-process
 COM, audio, Media Foundation), [gamepads.md](gamepads.md), [identity.md](identity.md) (machine identity),
 [sanitizers.md](sanitizers.md) (fuzzing, ASan/UBSan builds);
-[status.md](status.md) (what works, what is missing).
+[status.md](status.md) (what works, what is missing), [testing.md](testing.md) (test rules in detail, GPU runs).
 
 ## Goals and non-goals
 
