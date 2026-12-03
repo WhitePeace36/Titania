@@ -993,10 +993,12 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
         if (np < 17) return FALSE;
         int x = L(7), y = L(8); uint32_t n = (uint32_t)L(9), offs = (uint32_t)L(10); UINT opt = (UINT)L(11);
         RECT r = { L(12), L(13), L(14), L(15) }; uint32_t offdx = (uint32_t)L(16);
-        if (offs + n * 2 > size) return FALSE;
-        std::vector<WCHAR> s(n + 1, 0); memcpy(s.data(), rec + offs, n * 2);
+        if ((uint64_t)offs + (uint64_t)n * 2 > size) return FALSE;   /* 64 bits: n * 2 wrapped */
+        std::vector<WCHAR> s(n + 1, 0); memcpy(s.data(), rec + offs, (size_t)n * 2);
+        /* ETO_PDY: an x and a y advance per character (bug: n were copied, ExtTextOutW read 2n) */
+        uint64_t ndx = (uint64_t)n * (opt & 0x2000 ? 2 : 1);
         std::vector<int> dx;
-        if (offdx && offdx + n * 4 <= size) { dx.resize(n); memcpy(dx.data(), rec + offdx, n * 4); }
+        if (offdx && (uint64_t)offdx + ndx * 4 <= size) { dx.resize((size_t)ndx); memcpy(dx.data(), rec + offdx, (size_t)ndx * 4); }
         g.ExtTextOutW(h, x, y, opt, (opt & 6) ? &r : nullptr, s.data(), n, dx.empty() ? nullptr : dx.data());
         break;
     }
