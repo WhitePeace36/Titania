@@ -1,0 +1,544 @@
+/* xaudio2_voice.cpp: the voice interfaces and IXAudio2 (split from xaudio2.cpp) */
+#include "xaudio2_internal.h"
+
+namespace tt_xa2 {
+
+/* ------------------------------------------------------------------ voice interfaces */
+
+HRESULT lock_fx(Voice *v, UINT32 rate)
+{
+    UINT32 ch = v->in_ch, maxf = rate / 100 + 2;
+    for (Fx &f : v->fx) f.xapo->UnlockForProcess();
+    for (Fx &f : v->fx) {
+        WAVEFORMATEXTENSIBLE in = {}, out;
+        in.Format.wFormatTag = 3; in.Format.nChannels = (WORD)ch; in.Format.nSamplesPerSec = rate; in.Format.wBitsPerSample = 32;
+        in.Format.nBlockAlign = (WORD)(4 * ch); in.Format.nAvgBytesPerSec = rate * 4 * ch;
+        out = in;
+        out.Format.nChannels = (WORD)f.out_ch; out.Format.nBlockAlign = (WORD)(4 * f.out_ch); out.Format.nAvgBytesPerSec = rate * 4 * f.out_ch;
+        XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS li = { &in.Format, maxf }, lo = { &out.Format, maxf };
+        HRESULT hr = f.xapo->LockForProcess(1, &li, 1, &lo);
+        if (hr != S_OK) return XAUDIO2_E_INVALID_CALL;
+        ch = f.out_ch;
+    }
+    v->fx_rate = rate;
+    return S_OK;
+}
+
+/* builds and locks an effect chain; on success it replaces v's chain */
+HRESULT set_chain(Voice *v, const XAUDIO2_EFFECT_CHAIN *chain, UINT32 rate)
+{
+    std::vector<Fx> nfx;
+    UINT32 ch = v->in_ch;
+    HRESULT hr = S_OK;
+    for (UINT32 i = 0; chain && i < chain->EffectCount; i++) {
+        const XAUDIO2_EFFECT_DESCRIPTOR &d = chain->pEffectDescriptors[i];
+        Fx f = {};
+        if (!d.pEffect || !d.OutputChannels || d.OutputChannels > XAUDIO2_MAX_AUDIO_CHANNELS ||
+            d.pEffect->QueryInterface(IID_IXAPO, (void **)&f.xapo) != S_OK || !f.xapo) { hr = XAUDIO2_E_INVALID_CALL; break; }
+        XAPO_REGISTRATION_PROPERTIES *rp = nullptr;
+        UINT32 fl = 0;
+        if (f.xapo->GetRegistrationProperties(&rp) == S_OK && rp) { fl = rp->Flags; tt_heap_free(rp); }
+        if ((fl & XAPO_FLAG_CHANNELS_MUST_MATCH) && d.OutputChannels != ch) { f.xapo->Release(); hr = XAUDIO2_E_INVALID_CALL; break; }
+        f.inplace = fl & (XAPO_FLAG_INPLACE_SUPPORTED | XAPO_FLAG_INPLACE_REQUIRED);
+        f.enabled = d.InitialState;
+        f.out_ch = d.OutputChannels;
+        if (d.pEffect->QueryInterface(IID_IXAPOParameters, (void **)&f.params) != S_OK) f.params = nullptr;
+        nfx.push_back(f);
+        ch = d.OutputChannels;
+    }
+    if (hr != S_OK) {
+        for (Fx &f : nfx) { if (f.params) f.params->Release(); f.xapo->Release(); }
+        return hr;
+    }
+    std::vector<Fx> old;
+    old.swap(v->fx);
+    v->fx = nfx;
+    if ((hr = lock_fx(v, rate)) != S_OK) {
+        for (Fx &f : v->fx) { if (f.params) f.params->Release(); f.xapo->Release(); }
+        v->fx.swap(old);
+        return hr;
+    }
+    for (Fx &f : old) { f.xapo->UnlockForProcess(); if (f.params) f.params->Release(); f.xapo->Release(); }
+    v->out_ch = ch;
+    return S_OK;
+}
+
+HRESULT set_sends(Engine *e, Voice *v, const XAUDIO2_VOICE_SENDS *sends)
+{
+    std::vector<Send> ns;
+    if (!sends) {   /* default: the mastering voice */
+        if (v->kind == MASTER) return S_OK;
+        if (!e->master) return XAUDIO2_E_INVALID_CALL;
+        ns.push_back({ e->master, 0, {}, {}, {} });
+    } else {
+        if (sends->SendCount && !sends->pSends) return XAUDIO2_E_INVALID_CALL;
+        if (v->kind == MASTER && sends->SendCount) return XAUDIO2_E_INVALID_CALL;
+        for (UINT32 i = 0; i < sends->SendCount; i++) {
+            Voice *d = e->find(sends->pSends[i].pOutputVoice);
+            if (!d || d == v || d->kind == SOURCE) return XAUDIO2_E_INVALID_CALL;
+            /* 2.8+: only to a later processing stage */
+            if (v->kind == SUBMIX && d->kind == SUBMIX && d->stage <= v->stage)
+                return XAUDIO2_E_INVALID_CALL;
+            for (Send &s : ns) if (s.dst == d) return XAUDIO2_E_INVALID_CALL;
+            if (!ns.empty() && ns[0].dst->in_rate != d->in_rate) return XAUDIO2_E_INVALID_CALL;   /* one output rate */
+            ns.push_back({ d, sends->pSends[i].Flags, {}, {}, {} });
+        }
+    }
+    if (v->kind == SOURCE && (v->flags & XAUDIO2_VOICE_NOSRC) && !ns.empty() && ns[0].dst->in_rate != v->in_rate) return XAUDIO2_E_INVALID_CALL;
+    UINT32 och = v->out_ch ? v->out_ch : v->in_ch;
+    DWORD smask = och == v->in_ch && v->in_mask ? v->in_mask : default_mask(och);
+    for (Send &s : ns) {   /* matrices of kept outputs stay */
+        bool kept = false;
+        for (Send &o : v->sends) if (o.dst == s.dst && o.m.size() == (size_t)och * s.dst->in_ch) { s.m = o.m; s.filt = o.filt; kept = true; }
+        if (!kept) { s.m.resize((size_t)och * s.dst->in_ch); default_matrix(och, smask, s.dst->in_ch, s.dst->in_mask, s.m.data()); }
+    }
+    v->sends.swap(ns);
+    if (v->kind == SOURCE && v->fx_rate != e->out_rate(v) && !v->fx.empty()) lock_fx(v, e->out_rate(v));
+    return S_OK;
+}
+
+template <class I> class VoiceImpl : public I {
+protected:
+    Voice *v_;
+    Engine *e() { return v_->e; }
+public:
+    explicit VoiceImpl(Voice *v) : v_(v) { v->iface = this; }
+    Voice *voice() { return v_; }
+    void WINAPI GetVoiceDetails(XAUDIO2_VOICE_DETAILS *d) override
+    {
+        if (!d) return;
+        tt::ScopedLock l(e()->lock);
+        d->CreationFlags = v_->flags; d->ActiveFlags = v_->flags & XAUDIO2_VOICE_USEFILTER; d->InputChannels = v_->in_ch; d->InputSampleRate = v_->in_rate;
+    }
+    HRESULT WINAPI SetOutputVoices(const XAUDIO2_VOICE_SENDS *sends) override { tt::ScopedLock l(e()->lock); return set_sends(e(), v_, sends); }
+    HRESULT WINAPI SetEffectChain(const XAUDIO2_EFFECT_CHAIN *chain) override
+    {
+        tt::ScopedLock l(e()->lock);
+        HRESULT hr = set_chain(v_, chain, v_->kind == SOURCE ? e()->out_rate(v_) : v_->in_rate);
+        if (hr == S_OK) for (Send &s : v_->sends) {   /* the output channel count may have changed */
+            if (s.m.size() != (size_t)v_->out_ch * s.dst->in_ch) {
+                s.m.resize((size_t)v_->out_ch * s.dst->in_ch);
+                default_matrix(v_->out_ch, default_mask(v_->out_ch), s.dst->in_ch, s.dst->in_mask, s.m.data());
+            }
+        }
+        return hr;
+    }
+    HRESULT WINAPI EnableEffect(UINT32 i, UINT32 opset) override { return enable(i, true, opset); }
+    HRESULT WINAPI DisableEffect(UINT32 i, UINT32 opset) override { return enable(i, false, opset); }
+    void WINAPI GetEffectState(UINT32 i, BOOL *en) override
+    {
+        tt::ScopedLock l(e()->lock);
+        if (en && i < v_->fx.size()) *en = v_->fx[i].enabled;
+    }
+    HRESULT WINAPI SetEffectParameters(UINT32 i, const void *p, UINT32 size, UINT32 opset) override
+    {
+        tt::ScopedLock l(e()->lock);
+        if (i >= v_->fx.size() || !v_->fx[i].params) return XAUDIO2_E_INVALID_CALL;
+        std::vector<BYTE> copy((const BYTE *)p, (const BYTE *)p + size);
+        Voice *v = v_;
+        e()->defer(opset, [v, i, copy]() { if (i < v->fx.size() && v->fx[i].params) v->fx[i].params->SetParameters(copy.data(), (UINT32)copy.size()); });
+        return S_OK;
+    }
+    HRESULT WINAPI GetEffectParameters(UINT32 i, void *p, UINT32 size) override
+    {
+        tt::ScopedLock l(e()->lock);
+        if (i >= v_->fx.size() || !v_->fx[i].params) return XAUDIO2_E_INVALID_CALL;
+        v_->fx[i].params->GetParameters(p, size);
+        return S_OK;
+    }
+    HRESULT WINAPI SetFilterParameters(const XAUDIO2_FILTER_PARAMETERS *p, UINT32 opset) override
+    {
+        tt::ScopedLock l(e()->lock);
+        if (v_->kind == MASTER || !(v_->flags & XAUDIO2_VOICE_USEFILTER) || !filter_ok(p)) return XAUDIO2_E_INVALID_CALL;
+        XAUDIO2_FILTER_PARAMETERS f = *p;
+        Voice *v = v_;
+        e()->defer(opset, [v, f]() { v->filt = f; });
+        return S_OK;
+    }
+    void WINAPI GetFilterParameters(XAUDIO2_FILTER_PARAMETERS *p) override { tt::ScopedLock l(e()->lock); if (p) *p = v_->filt; }
+    HRESULT WINAPI SetOutputFilterParameters(IXAudio2Voice *dst, const XAUDIO2_FILTER_PARAMETERS *p, UINT32 opset) override
+    {
+        tt::ScopedLock l(e()->lock);
+        Send *s = find_send(dst);
+        if (!s || !(s->flags & XAUDIO2_SEND_USEFILTER) || !filter_ok(p)) return XAUDIO2_E_INVALID_CALL;
+        XAUDIO2_FILTER_PARAMETERS f = *p;
+        Voice *v = v_, *d = s->dst;
+        e()->defer(opset, [v, d, f]() { for (Send &x : v->sends) if (x.dst == d) x.filt = f; });
+        return S_OK;
+    }
+    void WINAPI GetOutputFilterParameters(IXAudio2Voice *dst, XAUDIO2_FILTER_PARAMETERS *p) override
+    {
+        tt::ScopedLock l(e()->lock);
+        Send *s = find_send(dst);
+        if (s && p) *p = s->filt;
+    }
+    HRESULT WINAPI SetVolume(float vol, UINT32 opset) override
+    {
+        if (!(fabsf(vol) <= XAUDIO2_MAX_VOLUME_LEVEL)) return XAUDIO2_E_INVALID_CALL;
+        tt::ScopedLock l(e()->lock);
+        Voice *v = v_;
+        e()->defer(opset, [v, vol]() { v->vol = vol; });
+        return S_OK;
+    }
+    void WINAPI GetVolume(float *vol) override { tt::ScopedLock l(e()->lock); if (vol) *vol = v_->vol; }
+    HRESULT WINAPI SetChannelVolumes(UINT32 n, const float *vols, UINT32 opset) override
+    {
+        tt::ScopedLock l(e()->lock);
+        UINT32 ch = v_->out_ch ? v_->out_ch : v_->in_ch;
+        if (n != ch || !vols) return XAUDIO2_E_INVALID_CALL;
+        if (!vols || n > XAUDIO2_MAX_AUDIO_CHANNELS) return XAUDIO2_E_INVALID_CALL;
+        for (UINT32 i = 0; i < n; i++) if (!(fabsf(vols[i]) <= XAUDIO2_MAX_VOLUME_LEVEL)) return XAUDIO2_E_INVALID_CALL;
+        std::vector<float> c(vols, vols + n);
+        Voice *v = v_;
+        e()->defer(opset, [v, c]() { memcpy(v->chvol, c.data(), c.size() * sizeof(float)); });
+        return S_OK;
+    }
+    void WINAPI GetChannelVolumes(UINT32 n, float *vols) override
+    {
+        tt::ScopedLock l(e()->lock);
+        if (vols && n <= XAUDIO2_MAX_AUDIO_CHANNELS) memcpy(vols, v_->chvol, n * sizeof(float));
+    }
+    HRESULT WINAPI SetOutputMatrix(IXAudio2Voice *dst, UINT32 sch, UINT32 dch, const float *m, UINT32 opset) override
+    {
+        tt::ScopedLock l(e()->lock);
+        Send *s = find_send(dst);
+        UINT32 och = v_->out_ch ? v_->out_ch : v_->in_ch;
+        if (!s || !m || sch != och || dch != s->dst->in_ch) return XAUDIO2_E_INVALID_CALL;
+        for (UINT32 i = 0; i < sch * dch; i++) if (!(fabsf(m[i]) <= XAUDIO2_MAX_VOLUME_LEVEL)) return XAUDIO2_E_INVALID_CALL;
+        std::vector<float> mm(m, m + sch * dch);
+        Voice *v = v_, *d = s->dst;
+        e()->defer(opset, [v, d, mm]() { for (Send &x : v->sends) if (x.dst == d && x.m.size() == mm.size()) x.m = mm; });
+        return S_OK;
+    }
+    void WINAPI GetOutputMatrix(IXAudio2Voice *dst, UINT32 sch, UINT32 dch, float *m) override
+    {
+        tt::ScopedLock l(e()->lock);
+        Send *s = find_send(dst);
+        if (s && m && s->m.size() == (size_t)sch * dch) memcpy(m, s->m.data(), s->m.size() * sizeof(float));
+    }
+    void WINAPI DestroyVoice() override
+    {
+        Engine *en = e();
+        tt::ScopedLock l(en->lock);
+        if (!en->find(this)) return;
+        en->destroy(v_, false);   /* frees this object too, unless the voice must stay */
+    }
+protected:
+    HRESULT enable(UINT32 i, bool on, UINT32 opset)
+    {
+        tt::ScopedLock l(e()->lock);
+        if (i >= v_->fx.size()) return XAUDIO2_E_INVALID_CALL;
+        Voice *v = v_;
+        e()->defer(opset, [v, i, on]() { if (i < v->fx.size()) v->fx[i].enabled = on; });
+        return S_OK;
+    }
+    /* dst NULL: the only output */
+    Send *find_send(IXAudio2Voice *dst)
+    {
+        if (!dst) return v_->sends.size() == 1 ? &v_->sends[0] : nullptr;
+        for (Send &s : v_->sends) if (s.dst->iface == dst) return &s;
+        return nullptr;
+    }
+};
+
+template <class I> class SourceVoiceT : public VoiceImpl<I> {
+protected:
+    using VoiceImpl<I>::v_;
+    using VoiceImpl<I>::e;
+    void get_state(XAUDIO2_VOICE_STATE *st, UINT32 flags)
+    {
+        if (!st) return;
+        tt::ScopedLock l(e()->lock);
+        st->pCurrentBufferContext = v_->q.empty() ? nullptr : v_->q.front().b.pContext;
+        st->BuffersQueued = (UINT32)v_->q.size();
+        if (!(flags & XAUDIO2_VOICE_NOSAMPLESPLAYED)) st->SamplesPlayed = v_->played;
+    }
+public:
+    using VoiceImpl<I>::VoiceImpl;
+    HRESULT WINAPI Start(UINT32 flags, UINT32 opset) override
+    {
+        if (flags) return XAUDIO2_E_INVALID_CALL;
+        tt::ScopedLock l(e()->lock);
+        Voice *v = v_;
+        e()->defer(opset, [v]() { v->started = true; });
+        return S_OK;
+    }
+    HRESULT WINAPI Stop(UINT32 flags, UINT32 opset) override
+    {
+        if (flags & ~XAUDIO2_PLAY_TAILS) return XAUDIO2_E_INVALID_CALL;
+        tt::ScopedLock l(e()->lock);
+        Voice *v = v_;
+        e()->defer(opset, [v]() { v->started = false; });
+        return S_OK;
+    }
+    HRESULT WINAPI SubmitSourceBuffer(const XAUDIO2_BUFFER *b, const XAUDIO2_BUFFER_WMA *wma) override
+    {
+        if (!b || !b->pAudioData || !b->AudioBytes || b->AudioBytes > 0x80000000u || (b->Flags & ~XAUDIO2_END_OF_STREAM)) return XAUDIO2_E_INVALID_CALL;
+        tt::ScopedLock l(e()->lock);
+        const SrcFormat &f = v_->fmt;
+        bool xwma = f.tag == WAVE_FORMAT_WMAUDIO2 || f.tag == WAVE_FORMAT_WMAUDIO3;
+        if (!!wma != xwma) return XAUDIO2_E_INVALID_CALL;   /* the packet table comes with xWMA buffers, and only with them */
+        if (v_->q.size() >= XAUDIO2_MAX_QUEUED_BUFFERS || b->AudioBytes % (compressed(f) ? packet_bytes(f) : f.block)) return XAUDIO2_E_INVALID_CALL;
+        if (wma) {
+            if (!wma->pDecodedPacketCumulativeBytes || wma->PacketCount != b->AudioBytes / f.block) return XAUDIO2_E_INVALID_CALL;
+            for (UINT32 i = 0; i < wma->PacketCount; i++)
+                if ((i && wma->pDecodedPacketCumulativeBytes[i] < wma->pDecodedPacketCumulativeBytes[i - 1]) ||
+                    wma->pDecodedPacketCumulativeBytes[i] % (2u * f.ch)) return XAUDIO2_E_INVALID_CALL;
+        }
+        if (f.tag == WAVE_FORMAT_XMA2 && (b->PlayBegin % 128 || b->PlayLength % 128 || b->LoopBegin % 128 || b->LoopLength % 128))
+            return XAUDIO2_E_INVALID_CALL;   /* XMA regions are whole 128-sample blocks */
+        QBuf q = {};
+        q.b = *b;
+        q.dpds = wma ? wma->pDecodedPacketCumulativeBytes : nullptr;
+        q.total = buffer_frames(f, b->AudioBytes, wma);
+        q.play_end = b->PlayLength ? b->PlayBegin + b->PlayLength : q.total;
+        if (b->PlayBegin >= q.total || q.play_end > q.total || q.play_end <= b->PlayBegin) return XAUDIO2_E_INVALID_CALL;
+        if (b->LoopCount) {
+            if (b->LoopCount > XAUDIO2_MAX_LOOP_COUNT && b->LoopCount != XAUDIO2_LOOP_INFINITE) return XAUDIO2_E_INVALID_CALL;
+            q.loop_begin = b->LoopBegin;
+            q.loop_end = b->LoopLength ? b->LoopBegin + b->LoopLength : q.play_end;
+            if ((q.loop_begin >= q.play_end || q.loop_end > q.play_end || q.loop_end <= b->PlayBegin)) return XAUDIO2_E_INVALID_CALL;
+            if (q.loop_end > q.total || q.loop_begin >= q.loop_end) return XAUDIO2_E_INVALID_CALL;
+        } else if (b->LoopBegin || b->LoopLength) return XAUDIO2_E_INVALID_CALL;
+        v_->q.push_back(q);
+        return S_OK;
+    }
+    HRESULT WINAPI FlushSourceBuffers() override
+    {
+        tt::ScopedLock l(e()->lock);
+        size_t keep = v_->started && !v_->q.empty() && v_->q.front().started ? 1 : 0;   /* a running voice keeps the buffer it plays */
+        while (v_->q.size() > keep) { v_->flushed.push_back(v_->q.back().b.pContext); v_->q.pop_back(); }
+        std::vector<void *> order(v_->flushed.rbegin(), v_->flushed.rend());   /* in queue order */
+        v_->flushed.swap(order);
+        if (!keep) { v_->rs.reset(v_->in_ch); v_->cdata = nullptr; }
+        return S_OK;
+    }
+    HRESULT WINAPI Discontinuity() override
+    {
+        tt::ScopedLock l(e()->lock);
+        if (!v_->q.empty()) v_->q.back().b.Flags |= XAUDIO2_END_OF_STREAM;
+        return S_OK;
+    }
+    HRESULT WINAPI ExitLoop(UINT32 opset) override
+    {
+        tt::ScopedLock l(e()->lock);
+        Voice *v = v_;
+        e()->defer(opset, [v]() { if (!v->q.empty()) v->q.front().exit_loop = true; });
+        return S_OK;
+    }
+    HRESULT WINAPI SetFrequencyRatio(float r, UINT32 opset) override
+    {
+        tt::ScopedLock l(e()->lock);
+        if (v_->flags & XAUDIO2_VOICE_NOPITCH) return XAUDIO2_E_INVALID_CALL;
+        if (!(r >= XAUDIO2_MIN_FREQ_RATIO)) r = XAUDIO2_MIN_FREQ_RATIO;
+        if (r > v_->max_ratio) r = v_->max_ratio;
+        Voice *v = v_;
+        e()->defer(opset, [v, r]() { v->ratio = r; });
+        return S_OK;
+    }
+    void WINAPI GetFrequencyRatio(float *r) override { tt::ScopedLock l(e()->lock); if (r) *r = v_->ratio; }
+    HRESULT WINAPI SetSourceSampleRate(UINT32 rate) override
+    {
+        tt::ScopedLock l(e()->lock);
+        if (rate < XAUDIO2_MIN_SAMPLE_RATE || rate > XAUDIO2_MAX_SAMPLE_RATE) return XAUDIO2_E_INVALID_CALL;
+        if (!v_->q.empty()) return XAUDIO2_E_INVALID_CALL;   /* only with no buffers queued */
+        v_->in_rate = v_->fmt.rate = rate;
+        return S_OK;
+    }
+};
+class SourceVoice final : public SourceVoiceT<IXAudio2SourceVoice> {
+public:
+    using SourceVoiceT::SourceVoiceT;
+    void WINAPI GetState(XAUDIO2_VOICE_STATE *st, UINT32 flags) override { get_state(st, flags); }
+};
+class SubmixVoice final : public VoiceImpl<IXAudio2SubmixVoice> { public: using VoiceImpl::VoiceImpl; };
+class MasteringVoice final : public VoiceImpl<IXAudio2MasteringVoice> {
+public:
+    using VoiceImpl::VoiceImpl;
+    HRESULT WINAPI GetChannelMask(DWORD *mask) override
+    {
+        if (!mask) return XAUDIO2_E_INVALID_CALL;
+        tt::ScopedLock l(e()->lock);
+        *mask = v_->in_mask;
+        return S_OK;
+    }
+};
+
+/* ------------------------------------------------------------------ IXAudio2 */
+
+class Core {
+public:
+    Engine *e;
+    Core() : e(new Engine()) {}
+    ~Core() { delete e; }
+
+    HRESULT register_cb(IXAudio2EngineCallback *cb)
+    {
+        if (!cb) return XAUDIO2_E_INVALID_CALL;
+        tt::ScopedLock l(e->lock);
+        for (auto *c : e->cbs) if (c == cb) return S_OK;
+        e->cbs.push_back(cb);
+        return S_OK;
+    }
+    void unregister_cb(IXAudio2EngineCallback *cb)
+    {
+        tt::ScopedLock l(e->lock);
+        for (size_t i = 0; i < e->cbs.size(); i++) if (e->cbs[i] == cb) { e->cbs.erase(e->cbs.begin() + i); break; }
+    }
+    HRESULT create_source(IXAudio2SourceVoice **out, const WAVEFORMATEX *wf, UINT32 flags, float max_ratio, IXAudio2VoiceCallback *cb,
+                          const XAUDIO2_VOICE_SENDS *sends, const XAUDIO2_EFFECT_CHAIN *chain)
+    {
+        if (!out || !wf) return XAUDIO2_E_INVALID_CALL;
+        *out = nullptr;
+        if (flags & ~(XAUDIO2_VOICE_NOPITCH | XAUDIO2_VOICE_NOSRC | XAUDIO2_VOICE_USEFILTER | XAUDIO2_VOICE_MUSIC)) return XAUDIO2_E_INVALID_CALL;
+        if (!(max_ratio >= XAUDIO2_MIN_FREQ_RATIO && max_ratio <= XAUDIO2_MAX_FREQ_RATIO)) return XAUDIO2_E_INVALID_CALL;
+        Voice *v = new Voice();
+        if (!parse_src_format(wf, &v->fmt)) { delete v; return XAUDIO2_E_INVALID_CALL; }
+        if (compressed(v->fmt)) {
+            const SrcFormat &f = v->fmt;
+            v->codec = tt_xa_codec_open(f.tag, f.ch, f.rate, f.block, f.avg, f.bits, f.mask, f.extra.data(), (unsigned)f.extra.size());
+            if (!v->codec) { delete v; return XAUDIO2_E_INVALID_CALL; }
+        }
+        tt::ScopedLock l(e->lock);
+        v->kind = SOURCE; v->e = e; v->flags = flags; v->cb = cb; v->max_ratio = max_ratio;
+        v->in_ch = v->out_ch = v->fmt.ch; v->in_rate = v->fmt.rate; v->in_mask = v->fmt.mask;
+        v->rs.reset(v->in_ch);
+        IXAudio2SourceVoice *impl = new SourceVoice(v);
+        v->free_iface = [](IXAudio2Voice *i) { delete static_cast<SourceVoice *>(i); };
+        e->voices.push_back(v);
+        HRESULT hr = set_sends(e, v, sends);
+        if (hr == S_OK) hr = set_chain(v, chain, e->out_rate(v));
+        if (hr == S_OK && v->out_ch != v->in_ch) set_sends(e, v, sends);
+        if (hr != S_OK) { e->destroy(v, true); return hr; }
+        *out = impl;
+        return S_OK;
+    }
+    HRESULT create_submix(IXAudio2SubmixVoice **out, UINT32 ch, UINT32 rate, UINT32 flags, UINT32 stage, const XAUDIO2_VOICE_SENDS *sends,
+                          const XAUDIO2_EFFECT_CHAIN *chain)
+    {
+        if (!out) return XAUDIO2_E_INVALID_CALL;
+        *out = nullptr;
+        if (!ch || ch > XAUDIO2_MAX_AUDIO_CHANNELS || rate < XAUDIO2_MIN_SAMPLE_RATE || rate > XAUDIO2_MAX_SAMPLE_RATE ||
+            (flags & ~XAUDIO2_VOICE_USEFILTER))
+            return XAUDIO2_E_INVALID_CALL;
+        tt::ScopedLock l(e->lock);
+        Voice *v = new Voice();
+        v->kind = SUBMIX; v->e = e; v->flags = flags; v->stage = stage;
+        v->in_ch = v->out_ch = ch; v->in_rate = rate; v->in_mask = default_mask(ch);
+        auto *impl = new SubmixVoice(v);
+        v->free_iface = [](IXAudio2Voice *i) { delete static_cast<SubmixVoice *>(i); };
+        e->voices.push_back(v);
+        HRESULT hr = set_chain(v, chain, rate);
+        if (hr == S_OK) hr = set_sends(e, v, sends);
+        if (hr != S_OK) { e->destroy(v, true); return hr; }
+        *out = impl;
+        return S_OK;
+    }
+    HRESULT create_master(IXAudio2MasteringVoice **out, UINT32 ch, UINT32 rate, UINT32 flags, LPCWSTR device, const XAUDIO2_EFFECT_CHAIN *chain)
+    {
+        if (!out) return XAUDIO2_E_INVALID_CALL;
+        *out = nullptr;
+        if (ch > XAUDIO2_MAX_AUDIO_CHANNELS || (rate && (rate < XAUDIO2_MIN_SAMPLE_RATE || rate > XAUDIO2_MAX_SAMPLE_RATE)) || flags)
+            return XAUDIO2_E_INVALID_CALL;
+        tt::ScopedLock l(e->lock);
+        if (e->master) return XAUDIO2_E_INVALID_CALL;   /* one mastering voice per engine */
+        Voice *v = new Voice();
+        v->kind = MASTER; v->e = e;
+        HRESULT hr = open_device(v, device, ch, rate);
+        if (hr != S_OK) { delete v; return hr; }
+        v->out_ch = v->in_ch;
+        auto *impl = new MasteringVoice(v);
+        v->free_iface = [](IXAudio2Voice *i) { delete static_cast<MasteringVoice *>(i); };
+        e->voices.push_back(v);
+        e->master = v;
+        hr = set_chain(v, chain, v->in_rate);
+        if (hr != S_OK) { e->destroy(v, true); return hr; }
+        if (e->running) v->client->Start();
+        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(e->wake);
+        *out = impl;
+        return S_OK;
+    }
+    HRESULT start()
+    {
+        tt::ScopedLock l(e->lock);
+        if (!e->running && e->master) e->master->client->Start();
+        e->running = true;
+        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(e->wake);
+        return S_OK;
+    }
+    void stop()
+    {
+        tt::ScopedLock l(e->lock);
+        if (e->running && e->master) e->master->client->Stop();
+        e->running = false;
+    }
+    void perf(XAUDIO2_PERFORMANCE_DATA *p)
+    {
+        if (!p) return;
+        tt::ScopedLock l(e->lock);
+        memset(p, 0, sizeof *p);
+        for (Voice *v : e->voices) {
+            if (v->kind == SOURCE) { p->TotalSourceVoiceCount++; if (v->started) p->ActiveSourceVoiceCount++; }
+            if (v->kind == SUBMIX) p->ActiveSubmixVoiceCount++;
+            if (v->kind != MASTER && !v->sends.empty()) p->ActiveMatrixMixCount++;
+            if (v->kind == SOURCE && v->started && (v->in_rate != e->out_rate(v) || v->ratio != 1.0f)) p->ActiveResamplerCount++;
+        }
+        p->GlitchesSinceEngineStarted = e->glitches;
+        if (e->master) p->CurrentLatencyInSamples = e->master->bufsize;
+        p->MinimumCyclesPerQuantum = p->MaximumCyclesPerQuantum = 1;
+    }
+};
+
+class XAudio2Ext;
+class XAudio2 final : public tt::Com<XAudio2, IXAudio2> {
+    Core c_;
+    bool v28_;
+public:
+    explicit XAudio2(bool v28) : v28_(v28) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT WINAPI RegisterForCallbacks(IXAudio2EngineCallback *cb) override { return c_.register_cb(cb); }
+    void WINAPI UnregisterForCallbacks(IXAudio2EngineCallback *cb) override { c_.unregister_cb(cb); }
+    HRESULT WINAPI CreateSourceVoice(IXAudio2SourceVoice **out, const WAVEFORMATEX *fmt, UINT32 flags, float max_ratio, IXAudio2VoiceCallback *cb,
+                                     const XAUDIO2_VOICE_SENDS *sends, const XAUDIO2_EFFECT_CHAIN *chain) override
+    { return c_.create_source(out, fmt, flags, max_ratio, cb, sends, chain); }
+    HRESULT WINAPI CreateSubmixVoice(IXAudio2SubmixVoice **out, UINT32 ch, UINT32 rate, UINT32 flags, UINT32 stage, const XAUDIO2_VOICE_SENDS *sends,
+                                     const XAUDIO2_EFFECT_CHAIN *chain) override
+    { return c_.create_submix(out, ch, rate, flags, stage, sends, chain); }
+    HRESULT WINAPI CreateMasteringVoice(IXAudio2MasteringVoice **out, UINT32 ch, UINT32 rate, UINT32 flags, LPCWSTR device,
+                                        const XAUDIO2_EFFECT_CHAIN *chain, int) override
+    { return c_.create_master(out, ch, rate, flags, device, chain); }
+    HRESULT WINAPI StartEngine() override { return c_.start(); }
+    void WINAPI StopEngine() override { c_.stop(); }
+    HRESULT WINAPI CommitChanges(UINT32 opset) override { return c_.e->commit(opset); }
+    void WINAPI GetPerformanceData(XAUDIO2_PERFORMANCE_DATA *p) override { c_.perf(p); }
+    void WINAPI SetDebugConfiguration(const void *, void *) override {}
+};
+/* IXAudio2Extension (2.9): a tear-off */
+class XAudio2Ext final : public tt::Com<XAudio2Ext, IXAudio2Extension> {
+    XAudio2 *x_;
+public:
+    explicit XAudio2Ext(XAudio2 *x) : x_(x) { x_->AddRef(); }
+    ~XAudio2Ext() { x_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (out && iid == IID_IXAudio2Extension) { AddRef(); *out = this; return S_OK; }
+        return x_->QueryInterface(iid, out);
+    }
+    void WINAPI GetProcessingQuantum(UINT32 *num, UINT32 *den) override { if (num) *num = 1; if (den) *den = 100; }
+    void WINAPI GetProcessor(UINT32 *p) override { if (p) *p = 1; }
+};
+HRESULT WINAPI XAudio2::QueryInterface(const GUID &iid, void **out)
+{
+    if (out && !v28_ && iid == IID_IXAudio2Extension) { *out = static_cast<IXAudio2Extension *>(new XAudio2Ext(this)); return S_OK; }
+    return qi(iid, out, { v28_ ? &IID_IXAudio2_28 : &IID_IXAudio2_29 });
+}
+
+HRESULT xa2_create(IXAudio2 **out, UINT32 flags, bool v28)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (flags & ~XAUDIO2_DEBUG_ENGINE) return E_INVALIDARG;
+    *out = new XAudio2(v28);
+    return S_OK;
+}
+} // namespace tt_xa2

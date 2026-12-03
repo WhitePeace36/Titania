@@ -1,0 +1,439 @@
+/* xaudio2_internal.h: declarations shared by the xaudio2*.cpp files (XAudio2, see xaudio2.cpp) */
+#pragma once
+
+#include "com.h"
+#include "mmcss.h"
+#include <algorithm>
+#include <deque>
+#include <functional>
+#include <math.h>
+#include <string>
+#include <vector>
+
+/* src/xaudio2_codec.cpp: xWMA/XMA2 packets -> interleaved float (nullptr/-1 without FFmpeg) */
+struct tt_xa_codec;
+tt_xa_codec *tt_xa_codec_open(WORD tag, unsigned ch, unsigned rate, unsigned block, unsigned avg_bytes, unsigned bits, DWORD mask,
+                              const BYTE *extra, unsigned extra_len);
+int tt_xa_codec_decode(tt_xa_codec *c, const BYTE *data, unsigned len, std::vector<float> *out);
+void tt_xa_codec_flush(tt_xa_codec *c);
+void tt_xa_codec_close(tt_xa_codec *c);
+
+/* Interfaces Titania calls on application objects (callbacks, XAPOs) need external linkage:
+ * CLAUDE.md, "Known gotchas". Layouts follow the SDK's xaudio2.h/xapo.h (2.8/2.9). */
+namespace tt_xa2 {
+#pragma pack(push, 1)
+struct WAVEFORMATEX { WORD wFormatTag, nChannels; DWORD nSamplesPerSec, nAvgBytesPerSec; WORD nBlockAlign, wBitsPerSample, cbSize; };
+struct WAVEFORMATEXTENSIBLE { WAVEFORMATEX Format; WORD wValidBitsPerSample; DWORD dwChannelMask; GUID SubFormat; };
+#pragma pack(pop)
+/* xaudio2.h packs its structures (pointers after a UINT32 sit at offset 4) */
+#pragma pack(push, 1)
+struct XAUDIO2_VOICE_DETAILS { UINT32 CreationFlags, ActiveFlags, InputChannels, InputSampleRate; };
+struct IXAudio2Voice;
+struct XAUDIO2_SEND_DESCRIPTOR { UINT32 Flags; IXAudio2Voice *pOutputVoice; };
+struct XAUDIO2_VOICE_SENDS { UINT32 SendCount; XAUDIO2_SEND_DESCRIPTOR *pSends; };
+struct XAUDIO2_EFFECT_DESCRIPTOR { tt::IUnknown *pEffect; BOOL InitialState; UINT32 OutputChannels; };
+struct XAUDIO2_EFFECT_CHAIN { UINT32 EffectCount; XAUDIO2_EFFECT_DESCRIPTOR *pEffectDescriptors; };
+struct XAUDIO2_FILTER_PARAMETERS { int Type; float Frequency, OneOverQ; };
+struct XAUDIO2_BUFFER { UINT32 Flags, AudioBytes; const BYTE *pAudioData; UINT32 PlayBegin, PlayLength, LoopBegin, LoopLength, LoopCount; void *pContext; };
+struct XAUDIO2_BUFFER_WMA { const UINT32 *pDecodedPacketCumulativeBytes; UINT32 PacketCount; };
+struct XAUDIO2_VOICE_STATE { void *pCurrentBufferContext; UINT32 BuffersQueued; UINT64 SamplesPlayed; };
+struct XAUDIO2_PERFORMANCE_DATA {
+    UINT64 AudioCyclesSinceLastQuery, TotalCyclesSinceLastQuery;
+    UINT32 MinimumCyclesPerQuantum, MaximumCyclesPerQuantum, MemoryUsageInBytes, CurrentLatencyInSamples, GlitchesSinceEngineStarted,
+        ActiveSourceVoiceCount, TotalSourceVoiceCount, ActiveSubmixVoiceCount, ActiveResamplerCount, ActiveMatrixMixCount,
+        ActiveXmaSourceVoices, ActiveXmaStreams;
+};
+#pragma pack(pop)
+/* the SDK's sizes (x86-64 / i686 mingw-w64 headers); a single 64-bit set broke the 32-bit build */
+static_assert(sizeof(XAUDIO2_BUFFER) == (TT_64 ? 44 : 36) && sizeof(XAUDIO2_SEND_DESCRIPTOR) == (TT_64 ? 12 : 8) &&
+              sizeof(XAUDIO2_VOICE_STATE) == (TT_64 ? 20 : 16) && sizeof(XAUDIO2_EFFECT_DESCRIPTOR) == (TT_64 ? 16 : 12) &&
+              sizeof(XAUDIO2_BUFFER_WMA) == (TT_64 ? 12 : 8) && sizeof(XAUDIO2_VOICE_SENDS) == (TT_64 ? 12 : 8) &&
+              sizeof(XAUDIO2_EFFECT_CHAIN) == (TT_64 ? 12 : 8) && sizeof(XAUDIO2_PERFORMANCE_DATA) == 64);
+
+struct IXAudio2EngineCallback {
+    virtual void WINAPI OnProcessingPassStart() = 0;
+    virtual void WINAPI OnProcessingPassEnd() = 0;
+    virtual void WINAPI OnCriticalError(HRESULT error) = 0;
+};
+struct IXAudio2VoiceCallback {
+    virtual void WINAPI OnVoiceProcessingPassStart(UINT32 bytes_required) = 0;
+    virtual void WINAPI OnVoiceProcessingPassEnd() = 0;
+    virtual void WINAPI OnStreamEnd() = 0;
+    virtual void WINAPI OnBufferStart(void *ctx) = 0;
+    virtual void WINAPI OnBufferEnd(void *ctx) = 0;
+    virtual void WINAPI OnLoopEnd(void *ctx) = 0;
+    virtual void WINAPI OnVoiceError(void *ctx, HRESULT error) = 0;
+};
+struct IXAudio2Voice {
+    virtual void WINAPI GetVoiceDetails(XAUDIO2_VOICE_DETAILS *details) = 0;
+    virtual HRESULT WINAPI SetOutputVoices(const XAUDIO2_VOICE_SENDS *sends) = 0;
+    virtual HRESULT WINAPI SetEffectChain(const XAUDIO2_EFFECT_CHAIN *chain) = 0;
+    virtual HRESULT WINAPI EnableEffect(UINT32 index, UINT32 opset) = 0;
+    virtual HRESULT WINAPI DisableEffect(UINT32 index, UINT32 opset) = 0;
+    virtual void WINAPI GetEffectState(UINT32 index, BOOL *enabled) = 0;
+    virtual HRESULT WINAPI SetEffectParameters(UINT32 index, const void *params, UINT32 size, UINT32 opset) = 0;
+    virtual HRESULT WINAPI GetEffectParameters(UINT32 index, void *params, UINT32 size) = 0;
+    virtual HRESULT WINAPI SetFilterParameters(const XAUDIO2_FILTER_PARAMETERS *p, UINT32 opset) = 0;
+    virtual void WINAPI GetFilterParameters(XAUDIO2_FILTER_PARAMETERS *p) = 0;
+    virtual HRESULT WINAPI SetOutputFilterParameters(IXAudio2Voice *dst, const XAUDIO2_FILTER_PARAMETERS *p, UINT32 opset) = 0;
+    virtual void WINAPI GetOutputFilterParameters(IXAudio2Voice *dst, XAUDIO2_FILTER_PARAMETERS *p) = 0;
+    virtual HRESULT WINAPI SetVolume(float v, UINT32 opset) = 0;
+    virtual void WINAPI GetVolume(float *v) = 0;
+    virtual HRESULT WINAPI SetChannelVolumes(UINT32 n, const float *v, UINT32 opset) = 0;
+    virtual void WINAPI GetChannelVolumes(UINT32 n, float *v) = 0;
+    virtual HRESULT WINAPI SetOutputMatrix(IXAudio2Voice *dst, UINT32 src_ch, UINT32 dst_ch, const float *m, UINT32 opset) = 0;
+    virtual void WINAPI GetOutputMatrix(IXAudio2Voice *dst, UINT32 src_ch, UINT32 dst_ch, float *m) = 0;
+    virtual void WINAPI DestroyVoice() = 0;
+};
+struct IXAudio2SourceVoice : IXAudio2Voice {
+    virtual HRESULT WINAPI Start(UINT32 flags, UINT32 opset) = 0;
+    virtual HRESULT WINAPI Stop(UINT32 flags, UINT32 opset) = 0;
+    virtual HRESULT WINAPI SubmitSourceBuffer(const XAUDIO2_BUFFER *b, const XAUDIO2_BUFFER_WMA *wma) = 0;
+    virtual HRESULT WINAPI FlushSourceBuffers() = 0;
+    virtual HRESULT WINAPI Discontinuity() = 0;
+    virtual HRESULT WINAPI ExitLoop(UINT32 opset) = 0;
+    virtual void WINAPI GetState(XAUDIO2_VOICE_STATE *state, UINT32 flags) = 0;
+    virtual HRESULT WINAPI SetFrequencyRatio(float ratio, UINT32 opset) = 0;
+    virtual void WINAPI GetFrequencyRatio(float *ratio) = 0;
+    virtual HRESULT WINAPI SetSourceSampleRate(UINT32 rate) = 0;
+};
+struct IXAudio2SubmixVoice : IXAudio2Voice {};
+struct IXAudio2MasteringVoice : IXAudio2Voice {
+    virtual HRESULT WINAPI GetChannelMask(DWORD *mask) = 0;   /* 2.8+ */
+};
+struct IXAudio2 : tt::IUnknown {
+    virtual HRESULT WINAPI RegisterForCallbacks(IXAudio2EngineCallback *cb) = 0;
+    virtual void WINAPI UnregisterForCallbacks(IXAudio2EngineCallback *cb) = 0;
+    virtual HRESULT WINAPI CreateSourceVoice(IXAudio2SourceVoice **out, const WAVEFORMATEX *fmt, UINT32 flags, float max_ratio,
+                                             IXAudio2VoiceCallback *cb, const XAUDIO2_VOICE_SENDS *sends, const XAUDIO2_EFFECT_CHAIN *chain) = 0;
+    virtual HRESULT WINAPI CreateSubmixVoice(IXAudio2SubmixVoice **out, UINT32 ch, UINT32 rate, UINT32 flags, UINT32 stage,
+                                             const XAUDIO2_VOICE_SENDS *sends, const XAUDIO2_EFFECT_CHAIN *chain) = 0;
+    virtual HRESULT WINAPI CreateMasteringVoice(IXAudio2MasteringVoice **out, UINT32 ch, UINT32 rate, UINT32 flags, LPCWSTR device,
+                                                const XAUDIO2_EFFECT_CHAIN *chain, int category) = 0;
+    virtual HRESULT WINAPI StartEngine() = 0;
+    virtual void WINAPI StopEngine() = 0;
+    virtual HRESULT WINAPI CommitChanges(UINT32 opset) = 0;
+    virtual void WINAPI GetPerformanceData(XAUDIO2_PERFORMANCE_DATA *perf) = 0;
+    virtual void WINAPI SetDebugConfiguration(const void *config, void *reserved) = 0;
+};
+struct IXAudio2Extension : tt::IUnknown {
+    virtual void WINAPI GetProcessingQuantum(UINT32 *num, UINT32 *den) = 0;
+    virtual void WINAPI GetProcessor(UINT32 *processor) = 0;
+};
+
+struct XAPO_REGISTRATION_PROPERTIES {
+    GUID clsid; WCHAR FriendlyName[256], CopyrightInfo[256];
+    UINT32 MajorVersion, MinorVersion, Flags, MinInputBufferCount, MaxInputBufferCount, MinOutputBufferCount, MaxOutputBufferCount;
+};
+struct XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS { const WAVEFORMATEX *pFormat; UINT32 MaxFrameCount; };
+struct XAPO_PROCESS_BUFFER_PARAMETERS { void *pBuffer; int BufferFlags; UINT32 ValidFrameCount; };
+struct IXAPO : tt::IUnknown {
+    virtual HRESULT WINAPI GetRegistrationProperties(XAPO_REGISTRATION_PROPERTIES **props) = 0;
+    virtual HRESULT WINAPI IsInputFormatSupported(const WAVEFORMATEX *out, const WAVEFORMATEX *in, WAVEFORMATEX **supported) = 0;
+    virtual HRESULT WINAPI IsOutputFormatSupported(const WAVEFORMATEX *in, const WAVEFORMATEX *out, WAVEFORMATEX **supported) = 0;
+    virtual HRESULT WINAPI Initialize(const void *data, UINT32 size) = 0;
+    virtual void WINAPI Reset() = 0;
+    virtual HRESULT WINAPI LockForProcess(UINT32 nin, const XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS *in, UINT32 nout,
+                                          const XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS *out) = 0;
+    virtual void WINAPI UnlockForProcess() = 0;
+    virtual void WINAPI Process(UINT32 nin, const XAPO_PROCESS_BUFFER_PARAMETERS *in, UINT32 nout, XAPO_PROCESS_BUFFER_PARAMETERS *out, BOOL enabled) = 0;
+    virtual UINT32 WINAPI CalcInputFrames(UINT32 out_frames) = 0;
+    virtual UINT32 WINAPI CalcOutputFrames(UINT32 in_frames) = 0;
+};
+struct IXAPOParameters : tt::IUnknown {
+    virtual void WINAPI SetParameters(const void *params, UINT32 size) = 0;
+    virtual void WINAPI GetParameters(void *params, UINT32 size) = 0;
+};
+/* WASAPI slices used for the mastering voice (SDK vtable order) */
+struct IAudioClient_ : tt::IUnknown {
+    virtual HRESULT WINAPI Initialize(int mode, DWORD flags, int64_t dur, int64_t period, const WAVEFORMATEX *fmt, const GUID *session) = 0;
+    virtual HRESULT WINAPI GetBufferSize(UINT32 *frames) = 0;
+    virtual HRESULT WINAPI GetStreamLatency(int64_t *lat) = 0;
+    virtual HRESULT WINAPI GetCurrentPadding(UINT32 *frames) = 0;
+    virtual HRESULT WINAPI IsFormatSupported(int mode, const WAVEFORMATEX *fmt, WAVEFORMATEX **closest) = 0;
+    virtual HRESULT WINAPI GetMixFormat(WAVEFORMATEX **fmt) = 0;
+    virtual HRESULT WINAPI GetDevicePeriod(int64_t *def, int64_t *min) = 0;
+    virtual HRESULT WINAPI Start() = 0;
+    virtual HRESULT WINAPI Stop() = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI SetEventHandle(HANDLE ev) = 0;
+    virtual HRESULT WINAPI GetService(const GUID &iid, void **out) = 0;
+};
+struct IAudioRenderClient_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetBuffer(UINT32 frames, BYTE **data) = 0;
+    virtual HRESULT WINAPI ReleaseBuffer(UINT32 frames, DWORD flags) = 0;
+};
+struct IPropertyStore_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetCount(DWORD *n) = 0;
+    virtual HRESULT WINAPI GetAt(DWORD i, PROPERTYKEY *key) = 0;
+    virtual HRESULT WINAPI GetValue(const PROPERTYKEY &key, PROPVARIANT *v) = 0;
+};
+struct IMMDevice_ : tt::IUnknown {
+    virtual HRESULT WINAPI Activate(const GUID &iid, DWORD ctx, void *params, void **out) = 0;
+    virtual HRESULT WINAPI OpenPropertyStore(DWORD access, IPropertyStore_ **out) = 0;
+    virtual HRESULT WINAPI GetId(WCHAR **id) = 0;
+};
+struct IMMDeviceCollection_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetCount(UINT *n) = 0;
+    virtual HRESULT WINAPI Item(UINT i, IMMDevice_ **out) = 0;
+};
+struct IMMDeviceEnumerator_ : tt::IUnknown {
+    virtual HRESULT WINAPI EnumAudioEndpoints(int flow, DWORD mask, IMMDeviceCollection_ **out) = 0;
+    virtual HRESULT WINAPI GetDefaultAudioEndpoint(int flow, int role, IMMDevice_ **out) = 0;
+    virtual HRESULT WINAPI GetDevice(LPCWSTR id, IMMDevice_ **out) = 0;
+};
+} // namespace tt_xa2
+using namespace tt_xa2;
+
+namespace tt_xa2 {
+
+
+#define XAUDIO2_E_INVALID_CALL ((HRESULT)0x88960001)
+#define XAUDIO2_E_DEVICE_INVALIDATED ((HRESULT)0x88960004)
+#define XAPO_E_FORMAT_UNSUPPORTED ((HRESULT)0x88970001)
+constexpr UINT32 XAUDIO2_COMMIT_NOW = 0, XAUDIO2_VOICE_NOPITCH = 0x2, XAUDIO2_VOICE_NOSRC = 0x4, XAUDIO2_VOICE_USEFILTER = 0x8,
+    XAUDIO2_VOICE_MUSIC = 0x10, XAUDIO2_PLAY_TAILS = 0x20, XAUDIO2_END_OF_STREAM = 0x40, XAUDIO2_SEND_USEFILTER = 0x80,
+    XAUDIO2_VOICE_NOSAMPLESPLAYED = 0x100, XAUDIO2_DEBUG_ENGINE = 0x1, XAUDIO2_MAX_QUEUED_BUFFERS = 64, XAUDIO2_MAX_LOOP_COUNT = 254,
+    XAUDIO2_LOOP_INFINITE = 255, XAUDIO2_MAX_AUDIO_CHANNELS = 64, XAUDIO2_MIN_SAMPLE_RATE = 1000, XAUDIO2_MAX_SAMPLE_RATE = 200000;
+constexpr float XAUDIO2_MAX_VOLUME_LEVEL = 16777216.0f, XAUDIO2_MIN_FREQ_RATIO = 1.0f / 1024, XAUDIO2_MAX_FREQ_RATIO = 1024.0f;
+enum { LowPassFilter, BandPassFilter, HighPassFilter, NotchFilter, LowPassOnePoleFilter, HighPassOnePoleFilter };
+enum { XAPO_FLAG_CHANNELS_MUST_MATCH = 1, XAPO_FLAG_FRAMERATE_MUST_MATCH = 2, XAPO_FLAG_INPLACE_SUPPORTED = 0x10, XAPO_FLAG_INPLACE_REQUIRED = 0x20 };
+
+TT_GUID(IID_IXAudio2_29, 0x2B02E3CF, 0x2E0B, 0x4EC3, 0xBE, 0x45, 0x1B, 0x2A, 0x3F, 0xE7, 0x21, 0x0D);
+TT_GUID(IID_IXAudio2_28, 0x60D8DAC8, 0x5AA1, 0x4E8E, 0xB5, 0x97, 0x2F, 0x5E, 0x28, 0x83, 0xD4, 0x84);
+TT_GUID(IID_IXAudio2Extension, 0x84AC29BB, 0xD619, 0x44D2, 0xB1, 0x97, 0xE4, 0xAC, 0xF7, 0xDF, 0x3E, 0xD6);
+TT_GUID(IID_IXAPO, 0xA410B984, 0x9839, 0x4819, 0xA0, 0xBE, 0x28, 0x56, 0xAE, 0x6B, 0x3A, 0xDB);
+TT_GUID(IID_IXAPOParameters, 0x26D95C66, 0x80F2, 0x499A, 0xAD, 0x54, 0x5A, 0xE7, 0xF0, 0x1C, 0x6D, 0x98);
+TT_GUID(CLSID_MMDeviceEnumerator_, 0xBCDE0395, 0xE52F, 0x467C, 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E);
+TT_GUID(IID_IMMDeviceEnumerator_, 0xA95664D2, 0x9614, 0x4F35, 0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6);
+TT_GUID(IID_IAudioClient_, 0x1CB9AD4C, 0xDBFA, 0x4C32, 0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2);
+TT_GUID(IID_IAudioRenderClient_, 0xF294ACFC, 0x3146, 0x4483, 0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2);
+TT_GUID(KSDATAFORMAT_SUBTYPE_PCM_, 0x00000001, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71);
+TT_GUID(KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_, 0x00000003, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71);
+
+template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+
+struct SrcFormat {
+    WORD tag = 1, ch = 1, bits = 16, block = 2;   /* tag: 1 PCM, 3 float, 2 MS ADPCM, 0x161/0x162 xWMA, 0x166 XMA2 */
+    UINT32 rate = 44100, spb = 0;                  /* ADPCM samples per block */
+    DWORD mask = 0, avg = 0;
+    short coef[7][2];
+    std::vector<BYTE> extra;                       /* compressed formats: the bytes after WAVEFORMATEX */
+};
+constexpr WORD WAVE_FORMAT_WMAUDIO2 = 0x161, WAVE_FORMAT_WMAUDIO3 = 0x162, WAVE_FORMAT_XMA2 = 0x166;
+constexpr UINT32 XMA_PACKET = 2048;
+inline bool compressed(const SrcFormat &f) { return f.tag == WAVE_FORMAT_WMAUDIO2 || f.tag == WAVE_FORMAT_WMAUDIO3 || f.tag == WAVE_FORMAT_XMA2; }
+inline UINT32 packet_bytes(const SrcFormat &f) { return f.tag == WAVE_FORMAT_XMA2 ? XMA_PACKET : f.block; }
+struct Svf { float low = 0, band = 0; };
+struct Resampler {
+    std::vector<float> fifo;   /* frames x ch */
+    UINT32 frames = 0, ch = 0, pad = 0;
+    double pos = 1.0;
+    void reset(UINT32 c) { ch = c; fifo.assign(ch, 0.0f); frames = 1; pos = 1.0; pad = 0; }
+    /* frames of the stream not played yet */
+    UINT32 unplayed() const { UINT32 i = (UINT32)pos, end = frames - pad; return end > i ? end - i : 0; }
+    void pad_to(UINT32 need) { if (frames < need) { UINT32 n = need - frames; push(nullptr, n); pad += n; } }
+    void unpad()
+    {
+        if (!pad) return;
+        frames -= pad; pad = 0;
+        fifo.resize((size_t)frames * ch);
+        if (pos > frames) pos = frames;
+    }
+    void push(const float *src, UINT32 n)
+    {
+        fifo.resize((size_t)(frames + n) * ch);
+        if (src) memcpy(&fifo[(size_t)frames * ch], src, (size_t)n * ch * sizeof(float));
+        else memset(&fifo[(size_t)frames * ch], 0, (size_t)n * ch * sizeof(float));
+        frames += n;
+    }
+    float *push_space(UINT32 n) { fifo.resize((size_t)(frames + n) * ch); float *p = &fifo[(size_t)frames * ch]; frames += n; return p; }
+    /* input frames needed to produce n output frames at this step */
+    UINT32 need(UINT32 n, double step) const { return (UINT32)(pos + (n ? n - 1 : 0) * step) + 3; }
+    /* produces up to n frames; the rest of out stays as it is (silence); returns frames produced and the
+     * stream frames the read position passed (not the padding) */
+    UINT32 run(float *out, UINT32 n, double step, UINT32 *consumed)
+    {
+        UINT32 made = 0;
+        double p = pos;
+        if (step == 1.0 && p == floor(p)) {   /* rates match: a copy, exact */
+            UINT32 i = (UINT32)p, avail = frames > i ? frames - i : 0;
+            made = n < avail ? n : avail;
+            memcpy(out, &fifo[(size_t)i * ch], (size_t)made * ch * sizeof(float));
+            p += made;
+        } else {
+            for (; made < n; made++) {
+                UINT32 i = (UINT32)p;
+                if (i + 2 >= frames) break;
+                float t = (float)(p - i);
+                const float *s0 = &fifo[(size_t)(i - 1) * ch], *s1 = s0 + ch, *s2 = s1 + ch, *s3 = s2 + ch;
+                for (UINT32 c = 0; c < ch; c++) {
+                    float a = s0[c], b = s1[c], cc = s2[c], d = s3[c];
+                    out[(size_t)made * ch + c] = (((-0.5f * a + 1.5f * b - 1.5f * cc + 0.5f * d) * t + (a - 2.5f * b + 2.0f * cc - 0.5f * d)) * t +
+                                                  (-0.5f * a + 0.5f * cc)) * t + b;
+                }
+                p += step;
+            }
+        }
+        UINT32 drop = (UINT32)p - 1;   /* keep one history frame */
+        if (drop > frames - 1) drop = frames - 1;
+        UINT32 real_end = frames - pad, from = (UINT32)pos, to = (UINT32)p;
+        if (from > real_end) from = real_end;
+        if (to > real_end) to = real_end;
+        if (drop) {
+            memmove(fifo.data(), &fifo[(size_t)drop * ch], (size_t)(frames - drop) * ch * sizeof(float));
+            frames -= drop;
+            fifo.resize((size_t)frames * ch);
+            if (pad > frames - 1) pad = frames - 1;   /* the history frame is never removed as padding */
+        }
+        pos = p - drop;
+        if (consumed) *consumed = to - from;
+        return made;
+    }
+};
+class Engine;
+struct Voice;
+/* defined in one xaudio2*.cpp file and used by the others */
+HRESULT open_device(Voice *v, LPCWSTR device, UINT32 ch, UINT32 rate);
+bool parse_src_format(const WAVEFORMATEX *wf, SrcFormat *f);
+DWORD default_mask(unsigned ch);
+HRESULT xa2_create(IXAudio2 **out, UINT32 flags, bool v28);
+UINT32 buffer_frames(const SrcFormat &f, UINT32 bytes, const XAUDIO2_BUFFER_WMA *wma = nullptr);
+void default_matrix(UINT32 sch, DWORD smask, UINT32 dch, DWORD dmask, float *m);
+bool filter_ok(const XAUDIO2_FILTER_PARAMETERS *p);
+struct Send {
+    Voice *dst;
+    UINT32 flags;
+    std::vector<float> m;
+    XAUDIO2_FILTER_PARAMETERS filt = { LowPassFilter, 1.0f, 1.0f };
+    std::vector<Svf> fstate;
+};
+struct Fx {
+    IXAPO *xapo;
+    IXAPOParameters *params;
+    bool enabled, inplace;
+    UINT32 out_ch;
+};
+struct QBuf {
+    XAUDIO2_BUFFER b;
+    UINT32 total, play_end, loop_begin, loop_end, pos, loops;
+    bool started, exit_loop;
+    const UINT32 *dpds;   /* xWMA: decoded bytes after each packet (XAUDIO2_BUFFER_WMA; the application's memory) */
+};
+enum Kind { SOURCE, SUBMIX, MASTER };
+
+struct Voice {
+    Kind kind;
+    Engine *e;
+    IXAudio2Voice *iface;
+    UINT32 flags = 0, in_ch = 0, in_rate = 0, out_ch = 0, stage = 0, fx_rate = 0;
+    DWORD in_mask = 0;
+    float vol = 1.0f, chvol[XAUDIO2_MAX_AUDIO_CHANNELS];
+    XAUDIO2_FILTER_PARAMETERS filt = { LowPassFilter, 1.0f, 1.0f };
+    std::vector<Svf> fstate;
+    std::vector<Send> sends;
+    std::vector<Fx> fx;
+    std::vector<float> in, a, b, tmp;   /* input mix (submix/master), work buffers */
+    /* source voices */
+    SrcFormat fmt;
+    IXAudio2VoiceCallback *cb = nullptr;
+    float ratio = 1.0f, max_ratio = 2.0f;
+    bool started = false;
+    std::deque<QBuf> q;
+    std::vector<void *> flushed;   /* OnBufferEnd for these at the next pass */
+    Resampler rs;
+    UINT64 played = 0;
+    int cached_block = -1;
+    const BYTE *cached_data = nullptr;
+    std::vector<float> blockbuf;
+    /* compressed sources: the decoder, the decoded frames from cbase on, the next packet to decode */
+    tt_xa_codec *codec = nullptr;
+    std::vector<float> cache;
+    UINT64 cbase = 0;
+    UINT32 next_pkt = 0;
+    const BYTE *cdata = nullptr;
+    bool ceof = false;
+    /* mastering voice */
+    IAudioClient_ *client = nullptr;
+    IAudioRenderClient_ *render = nullptr;
+    HANDLE event = nullptr;
+    UINT32 bufsize = 0;
+    void (*free_iface)(IXAudio2Voice *) = nullptr;   /* frees the interface object (VoiceImpl subclass) */
+    Voice() { for (float &v : chvol) v = 1.0f; }
+};
+class Engine {
+public:
+    pthread_mutex_t lock;
+    std::vector<Voice *> voices;   /* creation order */
+    Voice *master = nullptr;
+    std::vector<IXAudio2EngineCallback *> cbs;
+    std::vector<std::pair<UINT32, std::function<void()>>> pending;   /* operation sets */
+    bool running = true, quit = false;
+    UINT64 pass = 0;
+    UINT32 glitches = 0;
+    HANDLE thread = nullptr, wake = nullptr;
+
+    Engine()
+    {
+        pthread_mutexattr_t a;
+        pthread_mutexattr_init(&a);
+        pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+        pthread_mutex_init(&lock, &a);
+        pthread_mutexattr_destroy(&a);
+        wake = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
+        thread = api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(
+            nullptr, 0, [](void *p) WINAPI -> DWORD { ((Engine *)p)->run(); return 0; }, this, 0, nullptr);
+    }
+    ~Engine()
+    {
+        { tt::ScopedLock l(lock); quit = true; }
+        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(wake);
+        api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(thread, 5000);
+        auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+        close_h(thread);
+        while (!voices.empty()) destroy(voices.back(), true);
+        close_h(wake);
+        pthread_mutex_destroy(&lock);
+    }
+
+    /* runs f now, or keeps it for CommitChanges(opset) */
+    template <class F> void defer(UINT32 opset, F f)
+    {
+        if (opset == XAUDIO2_COMMIT_NOW) f();
+        else pending.emplace_back(opset, std::function<void()>(f));
+    }
+    HRESULT commit(UINT32 opset)
+    {
+        tt::ScopedLock l(lock);
+        std::vector<std::pair<UINT32, std::function<void()>>> keep;
+        for (auto &p : pending) {
+            if (opset == 0 /* XAUDIO2_COMMIT_ALL */ || p.first == opset) p.second();
+            else keep.push_back(p);
+        }
+        pending.swap(keep);
+        return S_OK;
+    }
+
+    Voice *find(IXAudio2Voice *i)
+    {
+        for (Voice *v : voices) if (v->iface == i) return v;
+        return nullptr;
+    }
+    bool used_as_output(Voice *d)
+    {
+        for (Voice *v : voices) for (Send &s : v->sends) if (s.dst == d) return true;
+        return false;
+    }
+    void destroy(Voice *v, bool force);
+
+    void run();
+    void process_pass(float *out, UINT32 frames);
+    void process_source(Voice *v);
+    void process_mix(Voice *v);
+    void mix_to_sends(Voice *v, float *buf, UINT32 frames, UINT32 ch);
+    void apply_fx(Voice *v, std::vector<float> *&buf, UINT32 frames, UINT32 *ch);
+    UINT32 out_rate(Voice *v) { return v->sends.empty() ? (v->kind == MASTER ? v->in_rate : v->in_rate) : v->sends[0].dst->in_rate; }
+    bool decode(Voice *v, UINT32 need);
+    UINT32 bytes_required(Voice *v, UINT32 need);
+};
+} // namespace tt_xa2
