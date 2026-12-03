@@ -1419,6 +1419,7 @@ if command -v msiinfo >/dev/null 2>&1; then
     run "msi: a database Titania writes reads back in msitools" "Weight" sh -c "../titania msi.exe write msi_written.msi && msiinfo tables msi_written.msi | grep -qx Blob && msiinfo streams msi_written.msi | grep -qx rawstream && msiinfo export msi_written.msi Fruit"
 else skip "msi: database read back by msitools" "msitools (msiinfo) not installed"; fi
 run "builtinprog (builtin system32\\netsh.exe: advfirewall rules in the registry, profiles, the firewall context, http urlacl, winsock, interface)" "NETSH OK" ../titania builtinprog.exe
+run "regedit (builtin regedit.exe: /s import of REGEDIT4 and Version 5.00 files, deletions, hex types, /e and /a export round trip)" "REGEDIT OK" ../titania regedit.exe
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
 echo "== $pass passed, $fail failed, $skip skipped"
 [ $fail -eq 0 ]

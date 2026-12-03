@@ -1,5 +1,5 @@
 /*
- * Builtin programs: Windows system programs Titania implements itself (msiexec.exe, netsh.exe, hostopen.exe, regsvr32.exe, belauncher.exe, explorer.exe, svchost.exe, schtasks.exe), and titaniasetup.exe (the window of runtime installs). Each
+ * Builtin programs: Windows system programs Titania implements itself (msiexec.exe, netsh.exe, hostopen.exe, regsvr32.exe, belauncher.exe, explorer.exe, svchost.exe, schtasks.exe, regedit.exe), and titaniasetup.exe (the window of runtime installs). Each
  * prefix gets a small stub PE file under its system name (system32: PE32+, SysWOW64: PE32) so that
  * CreateProcess, ShellExecute and file-existence checks find it; the stub has no code and no marker (stub_of
  * recognises it by its bytes), and the loader runs the builtin entry point in its place.
@@ -48,6 +48,7 @@ extern int tt_redist_ui_main(void);   /* redist_ui.cpp: titaniasetup.exe, the wi
 extern int tt_svchost_main(void);    /* taskschd_engine.cpp: the host of the services Titania runs as processes (Schedule) */
 extern int tt_schtasks_main(void);   /* taskschd_engine.cpp */
 extern int tt_explorer_main(void);    /* explorer.cpp: Explorer's COM classes (ShellWindows) */
+extern int tt_regedit_main(void);     /* regedit.cpp: .reg import and export */
 
 namespace {
 /* A stub carries no marker: it is recognised by its bytes (stub_of), which nothing but Titania writes: the headers
@@ -67,7 +68,7 @@ const char *const stub_dlls[] = { "mscoree", "taskschd" };
 struct Program { const char *name; int (*entry)(void); };
 const Program programs[] = { { "msiexec", tt_msiexec_main }, { "netsh", tt_netsh_main }, { "hostopen", tt_hostopen_main }, { "regsvr32", tt_regsvr32_main },
                              { "belauncher", tt_belauncher_main }, { "explorer", tt_explorer_main }, { "titaniasetup", tt_redist_ui_main },
-                             { "svchost", tt_svchost_main }, { "schtasks", tt_schtasks_main } };
+                             { "svchost", tt_svchost_main }, { "schtasks", tt_schtasks_main }, { "regedit", tt_regedit_main } };
 
 /* a resource of a stub: a named type ("TYPELIB") or an id one (16, RT_VERSION), always name id 1, language 0x409 */
 struct Res { const char *type; uint16_t type_id; const uint8_t *data; size_t size; };
@@ -299,7 +300,7 @@ void tt_builtin_programs_install(const char *prefix)
     bool all = true;
     for (const Program &pr : programs) {
         if (pr.entry == tt_belauncher_main) continue;   /* tt_belauncher_install: only for a BattlEye launcher */
-        if (pr.entry == tt_explorer_main) {   /* C:\windows\explorer.exe, and the 32-bit one in SysWOW64 */
+        if (pr.entry == tt_explorer_main || pr.entry == tt_regedit_main) {   /* C:\windows\explorer.exe, regedit.exe, and the 32-bit ones in SysWOW64 */
             snprintf(p, sizeof p, "%s/drive_c/windows/%s.exe", prefix, pr.name);
             all &= write_stub(p, true, pr.name, false);
         } else {
@@ -339,7 +340,7 @@ bool tt_builtin_program_stub(const char *prefix, const char *name, char *buf, si
     for (const Program &pr : programs) {
         if (pr.entry == tt_belauncher_main || pr.entry == tt_redist_ui_main || pr.entry == tt_svchost_main) continue;
         if (strlen(pr.name) != l || strncasecmp(name, pr.name, l)) continue;
-        if (pr.entry == tt_explorer_main && TT_64) snprintf(buf, n, "%s/drive_c/windows/%s.exe", prefix, pr.name);
+        if ((pr.entry == tt_explorer_main || pr.entry == tt_regedit_main) && TT_64) snprintf(buf, n, "%s/drive_c/windows/%s.exe", prefix, pr.name);
         else snprintf(buf, n, "%s/drive_c/windows/%s/%s.exe", prefix, TT_64 ? "system32" : "SysWOW64", pr.name);
         if (restore && access(buf, F_OK)) write_stub(buf, TT_64, pr.name, false);
         return true;
