@@ -1,8 +1,8 @@
 /*
  * Anti-cheat runtimes: Easy Anti-Cheat and BattlEye through the official Proton runtimes.
- * EXPERIMENTAL. Easy Anti-Cheat (both variants) is on unless TITANIA_EAC=0, BattlEye off unless TITANIA_BATTLEYE=1;
+ * EXPERIMENTAL. Easy Anti-Cheat (both variants) is on unless TITANIA_EAC=0, BattlEye on unless TITANIA_BATTLEYE=0;
  * TITANIA_ANTICHEAT=0|1 sets both (ac_switches). A program without anti-cheat sees no difference: nothing
- * below runs for it except one stat() per program start (tt_anticheat_launcher).
+ * below runs for it except four stat()s per check of a program start (tt_anticheat_launcher).
  *
  * How the vendors designed it for Linux (Steamworks "Proton" documentation; Valve's Wine,
  * dlls/ntdll/unix/loadorder.c and loader.c):
@@ -234,7 +234,7 @@ void once(bool &flag, const char *fmt, const char *a, const char *b)
 } // namespace
 
 /* The switches (maintainer decision 33), read once: TITANIA_EAC for both Easy Anti-Cheat variants (default on),
- * TITANIA_BATTLEYE (default off); TITANIA_ANTICHEAT sets both, the variable of one anti-cheat wins over it. Only the
+ * TITANIA_BATTLEYE (default on: every supported anti-cheat is); TITANIA_ANTICHEAT sets both, the variable of one anti-cheat wins over it. Only the
  * values "0" and "1" count; any other value counts as unset (TITANIA_ANTICHEAT's value applies if that one is valid,
  * else the default). */
 namespace {
@@ -251,7 +251,7 @@ int ac_switches(void)
     if (s) return s;
     int all = switch_value("TITANIA_ANTICHEAT"), eac = switch_value("TITANIA_EAC"), be = switch_value("TITANIA_BATTLEYE");
     if (eac < 0) eac = all < 0 ? 1 : all;
-    if (be < 0) be = all < 0 ? 0 : all;
+    if (be < 0) be = all < 0 ? 1 : all;
     s = SW_READ | (eac ? SW_EAC : 0) | (be ? SW_BE : 0);
     __atomic_store_n(&switches, s, __ATOMIC_RELAXED);
     return s;
@@ -340,9 +340,11 @@ bool tt_anticheat_is_bridge(const char *unix_path)
 /* spawn.cpp, process.cpp: what kind of anti-cheat launcher a program about to be started is.
  * 0 none (or its switch is off), 1 the legacy EAC launcher, 2 the EOS bootstrapper, 3 a BattlEye launcher
  * (only when a BattlEye runtime is installed: without one the game's own launcher runs, as it always did).
- * Every program start asks, so with only Easy Anti-Cheat on the answer for an ordinary program costs one stat():
- * Easy Anti-Cheat's launchers sit in the game's directory next to the "EasyAntiCheat" directory they read their
- * Settings.json and the service installer from; only then is the version resource read. */
+ * Every program start asks (CreateProcess's caller and the started process each ask once), so the answer for an
+ * ordinary program costs four stat()s of names beside it, nothing allocated: Easy Anti-Cheat's
+ * launchers sit in the game's directory next to the "EasyAntiCheat" directory they read their Settings.json and the
+ * service installer from, BattlEye's next to the "BattlEye" directory (BattlEye, Battleye or battleye) with BELauncher.ini and BEService (or
+ * are named so: <game>_BE.exe, <game>battleye.exe: then no stat() for it); only then is the version resource read. */
 int tt_anticheat_launcher(const char *unix_exe)
 {
     bool eac = tt_eac_enabled(), be = tt_battleye_enabled();
@@ -350,18 +352,27 @@ int tt_anticheat_launcher(const char *unix_exe)
     const char *base = strrchr(unix_exe, '/');
     base = base ? base + 1 : unix_exe;
     if (eac && !strcasecmp(base, "start_protected_game.exe")) return 2;
-    /* checked whether BattlEye is on or not: games ship both, and a BattlEye launcher needs no such directory */
-    bool eac_dir = false;
-    if (eac) {
-        std::string dir(unix_exe, (size_t)(base - unix_exe));
-        eac_dir = is_dir((dir.empty() ? std::string("./") : dir) + "EasyAntiCheat");
+    /* a directory beside the program, by a path on the stack (no allocation per program start) */
+    char p[PATH_MAX];
+    size_t dl = (size_t)(base - unix_exe);
+    if (!dl) { p[0] = '.'; p[1] = '/'; dl = 2; } else if (dl < sizeof p - 16) memcpy(p, unix_exe, dl); else return 0;
+    auto beside = [&](const char *name) { struct stat st; strcpy(p + dl, name); return !stat(p, &st) && S_ISDIR(st.st_mode); };
+    bool eac_dir = eac && beside("EasyAntiCheat");
+    bool be_dir = false;
+    if (be) {
+        /* the spellings games ship (Windows does not care about case; belauncher's lookup of BattlEye\BELauncher.ini
+         * does not either): stat()s of names that are not there are answered from the directory cache, cheaper than
+         * reading the directory */
+        size_t bl = strlen(base);
+        be_dir = strcasestr(base, "battleye") || (bl > 7 && !strcasecmp(base + bl - 7, "_be.exe")) || beside("BattlEye")
+                 || beside("Battleye") || beside("battleye");
     }
-    if (!eac_dir && !be) return 0;
+    if (!eac_dir && !be_dir) return 0;
     std::string name;
     if (!tt_pe_version_string(unix_exe, product_name, name)) return 0;
     if (eac_dir && name == "Easy Anti-Cheat Bootstrapper (EOS)") return 2;
     if (eac_dir && name == "EasyAntiCheat Launcher") return 1;
-    if (be && name == "BattlEye Launcher") {
+    if (be_dir && name == "BattlEye Launcher") {
         tt::ScopedLock l(tt_loader_lock);   /* the runtime cache is the loader's */
         return runtime_root(AC_BATTLEYE).empty() ? 0 : 3;
     }

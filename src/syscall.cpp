@@ -955,8 +955,8 @@ static void sud_init(const char *exe)
 {
     const char *e = getenv("TITANIA_SYSCALL_DISPATCH");
     if (e && !strcmp(e, "0")) { TT_TRACE("syscall: TITANIA_SYSCALL_DISPATCH=0: no Syscall User Dispatch\n"); return; }
-    extern int tt_anticheat_launcher(const char *unix_exe);   /* anticheat.cpp */
-    if (exe && tt_anticheat_launcher(exe) == 2) { TT_TRACE("syscall: the EOS bootstrapper makes Linux system calls: no Syscall User Dispatch\n"); return; }
+    extern int tt_anticheat_main_launcher(void);   /* anticheat.cpp: process.cpp named the program's kind already */
+    if (exe && tt_anticheat_main_launcher() == 2) { TT_TRACE("syscall: the EOS bootstrapper makes Linux system calls: no Syscall User Dispatch\n"); return; }
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = sigsys_handler;

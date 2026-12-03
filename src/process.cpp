@@ -4881,15 +4881,16 @@ int main(int argc, char **argv)
     /* a program is a regular file: a FIFO or device by that name blocked the first open() forever (review 88 L5) */
     { struct stat st; if (access(exe_path, R_OK) != 0 || stat(exe_path, &st) || !S_ISREG(st.st_mode)) { fprintf(stderr, "titania: cannot read %s\n", exe_path); return 2; } }
     /* a game's BattlEye launcher started directly (Steam's launch option): the builtin belauncher.exe runs in its
-     * place, as CreateProcess does it for one a program starts (src/anticheat.cpp; only with TITANIA_BATTLEYE=1
-     * and a BattlEye runtime). The original's path goes along as a Z: path */
+     * place, as CreateProcess does it for one a program starts (src/anticheat.cpp; with BattlEye on, the
+     * default, and a BattlEye runtime). The original's path goes along as a Z: path */
     int launcher = 0;
     {
         extern int tt_anticheat_launcher(const char *unix_exe);
         extern void tt_anticheat_main_program(int kind);
         extern void tt_builtin_programs_install(const char *prefix);
+        extern bool tt_belauncher_install(const char *prefix);
         char real[PATH_MAX];
-        launcher = tt_anticheat_launcher(exe_path);   /* 0 at once with both switches off; else one stat() for most programs */
+        launcher = tt_anticheat_launcher(exe_path);   /* 0 at once with both switches off; else stat()s in the program's directory */
         tt_anticheat_main_program(launcher);          /* the EOS pieces are scoped by it (anticheat.cpp) */
         if (!getenv("PROTON_ORIG_LAUNCHER_NAME") && !getenv("TITANIA_SPAWN_FD") && launcher == 3 && realpath(exe_path, real)) {
             char buf[PATH_MAX], stub[PATH_MAX + 64];
@@ -4898,19 +4899,25 @@ int main(int argc, char **argv)
             snprintf(stub, sizeof stub, "%s/drive_c/windows/system32", p);
             mkdirs(stub);
             tt_builtin_programs_install(p);
+            tt_belauncher_install(p);
             snprintf(stub, sizeof stub, "%s/drive_c/windows/system32/belauncher.exe", p);
-            std::string orig = std::string("Z:") + real;
-            for (char &c : orig) if (c == '/') c = '\\';
-            setenv("PROTON_ORIG_LAUNCHER_NAME", orig.c_str(), 1);
-            std::vector<char *> nargv;
-            nargv.push_back(argv[0]);
-            for (int i = 1; i < ai; i++) if (strcmp(argv[i], "--")) nargv.push_back(argv[i]);   /* Titania's own options stay (review 88 L6) */
-            nargv.push_back((char *)"--"); nargv.push_back(stub);
-            for (int i = ai + 1; i < argc; i++) nargv.push_back(argv[i]);
-            nargv.push_back(nullptr);
-            char self[PATH_MAX]; ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
-            if (sl > 0) { self[sl] = 0; execv(self, nargv.data()); }
-            unsetenv("PROTON_ORIG_LAUNCHER_NAME");   /* could not start it: the game's launcher runs as it is */
+            struct stat sst;
+            if (stat(stub, &sst) || !S_ISREG(sst.st_mode)) {   /* a prefix that cannot take the stub: the launcher runs as before */
+                tt_log("anticheat: cannot install belauncher.exe in %s: the game's BattlEye launcher runs as it is\n", p);
+            } else {
+                std::string orig = std::string("Z:") + real;
+                for (char &c : orig) if (c == '/') c = '\\';
+                setenv("PROTON_ORIG_LAUNCHER_NAME", orig.c_str(), 1);
+                std::vector<char *> nargv;
+                nargv.push_back(argv[0]);
+                for (int i = 1; i < ai; i++) if (strcmp(argv[i], "--")) nargv.push_back(argv[i]);   /* Titania's own options stay (review 88 L6) */
+                nargv.push_back((char *)"--"); nargv.push_back(stub);
+                for (int i = ai + 1; i < argc; i++) nargv.push_back(argv[i]);
+                nargv.push_back(nullptr);
+                char self[PATH_MAX]; ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
+                if (sl > 0) { self[sl] = 0; execv(self, nargv.data()); }
+                unsetenv("PROTON_ORIG_LAUNCHER_NAME");   /* could not start it: the game's launcher runs as it is */
+            }
         }
     }
     run_in_other_runtime(argv, exe_path);

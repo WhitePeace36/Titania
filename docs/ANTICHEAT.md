@@ -1,16 +1,21 @@
 # Anti-cheat: Easy Anti-Cheat and BattlEye through the Proton runtimes (experimental)
 
-**Status: on by default for Easy Anti-Cheat, experimental** (maintainer decision 33). BattlEye is off by default.
+**Status: on by default for Easy Anti-Cheat and BattlEye, experimental** (maintainer decision 33: every supported
+anti-cheat is on by default).
 
 | Variable | Default | |
 |---|---|---|
 | `TITANIA_EAC` | `1` | both Easy Anti-Cheat variants (the legacy client's bridge, the EOS bootstrapper) |
-| `TITANIA_BATTLEYE` | `0` | BattlEye's bridge and `belauncher.exe` |
+| `TITANIA_BATTLEYE` | `1` | BattlEye's bridge and `belauncher.exe` |
 | `TITANIA_ANTICHEAT` | unset | `0` or `1` sets both; `TITANIA_EAC`/`TITANIA_BATTLEYE` win over it |
 
 Only the values `0` and `1` count; the variables are read once per process. A program without anti-cheat sees no
-difference: nothing is redirected, searched or presented differently for it, and its start costs one `stat()` (is
-there an `EasyAntiCheat` directory beside the program). Verified live: Unturned
+difference: nothing is redirected, searched, installed or presented differently for it. Each check of a program
+start costs four `stat()`s of names beside the program (`EasyAntiCheat`, then `BattlEye`, `Battleye`, `battleye`; a
+program named `*_BE.exe` or `*battleye*.exe` needs only the first); a program started with `CreateProcess` is checked
+by its parent and by itself, one started from the command line once. A prefix that cannot take `belauncher.exe`
+(read-only, full) runs the game's own BattlEye launcher, as before. A BattlEye title without the runtime runs with its own DLL and launcher, as
+before, and the log names the missing runtime once. Verified live: Unturned
 (BattlEye) and POLYGON (EOS Easy Anti-Cheat, 2026-12-03: "Easy Anti-Cheat successfully loaded in-game", main
 menu), both offline in a sandbox; online play is untested. Read "Risks" before using it online.
 
@@ -43,7 +48,8 @@ Steam-installed runtime. It ships, downloads and modifies no anti-cheat or bridg
   its file and Linux half are the runtime's. `TITANIA_DLLOVERRIDES=easyanticheat_x64=n` keeps the
   game's own DLL.
 - **With the switch of an anti-cheat off** nothing of it is redirected, no launcher is touched, nothing is searched or
-  logged; without `TITANIA_BATTLEYE=1` the prefix gets no `belauncher.exe`.
+  logged. A prefix gets `belauncher.exe` only when a BattlEye launcher is about to be replaced (BattlEye on, its
+  runtime installed).
 - **The user is told once.** The first time a bridge loads in a prefix (or the EOS bootstrapper runs), one line on
   stderr and in Titania's log (`TITANIA_LOG`; `PROTON_LOG=1` in the Steam tool) says that anti-cheat bridging is
   active, that online play is at the user's own risk, and links this file; `<prefix>/.titania-anticheat-notice`

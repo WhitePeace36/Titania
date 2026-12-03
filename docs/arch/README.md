@@ -37,7 +37,7 @@ COM, audio, Media Foundation), [gamepads.md](gamepads.md), [identity.md](identit
 - Kernel-level anti-cheat. It cannot work in a user-space compatibility layer. The user-space
   route the vendors built for Proton (Easy Anti-Cheat and BattlEye bridges from the Steam-installed
   runtimes, enabled per title by its developer) is experimental: Easy Anti-Cheat on by default
-  (`TITANIA_EAC=0` turns it off), BattlEye behind `TITANIA_BATTLEYE=1`:
+  (`TITANIA_EAC=0` turns it off), BattlEye too (`TITANIA_BATTLEYE=0`), only for the titles that use them:
   [ANTICHEAT.md](../ANTICHEAT.md).
 
 ## Performance design

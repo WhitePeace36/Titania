@@ -670,6 +670,8 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
         extern bool tt_in_belauncher;
         std::string stub = std::string(tt_prefix) + "/drive_c/windows/system32/belauncher.exe";
         char *orig = tt_in_belauncher ? NULL : tt_unix_to_win(exe.c_str());
+        extern bool tt_belauncher_install(const char *prefix);   /* builtin_programs.cpp: the stub, only here */
+        if (orig) tt_belauncher_install(tt_prefix);   /* its result is not the condition: another thread may be writing it */
         if (orig && is_pe(stub)) {
             for (size_t at = 0; at < envb.size() && envb[at]; ) {   /* drop an inherited value */
                 size_t l = std::char_traits<char16_t>::length(envb.c_str() + at) + 1;

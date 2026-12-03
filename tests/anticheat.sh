@@ -3,7 +3,8 @@
 # scratch Steam installation with a stand-in "Proton EasyAntiCheat Runtime" laid out like the real one
 # (steamapps/libraryfolders.vdf, appmanifest_1826330.acf, common/<installdir>/v2/lib64|lib32), a stand-in BattlEye
 # runtime, and tests/anticheat.c for the checks. What must hold: Easy Anti-Cheat is on by default (TITANIA_EAC=0 turns
-# it off), BattlEye only with TITANIA_BATTLEYE=1, TITANIA_ANTICHEAT=0|1 sets both; the
+# it off), BattlEye too (TITANIA_BATTLEYE=0 turns it off), TITANIA_ANTICHEAT=0|1 sets both; a program without
+# anti-cheat sees nothing of it (no notice, no belauncher stub); the
 # bridge replaces the game's DLL only when the game ships the Linux library next to it and a valid runtime is found;
 # the legacy launcher keeps the game's DLL; the EOS bootstrapper starts in its directory with the two variables.
 # Run from the repository root: tests/anticheat.sh [build-dir]. Prints ANTICHEAT SH OK.
@@ -49,6 +50,9 @@ BR0=$T/be-runtime0; mkdir -p "$BR0/v1/$BELIB/wine"; cp "$FIX/bridge.dll" "$BR0/v
 #    stub in the prefix, no notice)
 out=$(run "$H" TITANIA_EAC=0 PROTON_EAC_RUNTIME="$RT" -- anticheat.exe load "$DLL" native)
 ck "TITANIA_EAC=0: nothing is redirected, nothing is said, no belauncher stub is installed" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && ! grep -qi "anti.\?cheat" "$T/err" && [ ! -e "$TITANIA_PREFIX/drive_c/windows/system32/belauncher.exe" ] && [ ! -e "$TITANIA_PREFIX/.titania-anticheat-notice" ]'
+# both on by default, a program without anti-cheat: nothing is said, looked up or installed for it
+out=$(run "$EMPTY" TITANIA_PREFIX="$T/prefix-plain" -- anticheat.exe maps 1)
+ck "defaults, a program without anti-cheat: no notice, no belauncher stub" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && ! grep -qi "battleye\|anti.\?cheat" "$T/err" && [ ! -e "$T/prefix-plain/drive_c/windows/system32/belauncher.exe" ] && [ ! -e "$T/prefix-plain/drive_c/windows/SysWOW64/belauncher.exe" ] && [ ! -e "$T/prefix-plain/.titania-anticheat-notice" ]'
 out=$(run "$H" TITANIA_ANTICHEAT=0 PROTON_EAC_RUNTIME="$RT" -- anticheat.exe load "$DLL" native)
 ck "TITANIA_ANTICHEAT=0 turns Easy Anti-Cheat off" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
 out=$(run "$H" TITANIA_ANTICHEAT=1 TITANIA_EAC=0 PROTON_EAC_RUNTIME="$RT" -- anticheat.exe load "$DLL" native)
@@ -205,12 +209,17 @@ BR=$T/be-runtime; beruntime "$BR"
 HB=$T/home-be; mkdir -p "$HB/.local/share/Steam/steamapps/common"
 printf '"AppState"\n{\n\t"appid"\t\t"1161040"\n\t"StateFlags"\t\t"4"\n\t"installdir"\t\t"Proton BattlEye Runtime"\n}\n' >"$HB/.local/share/Steam/steamapps/appmanifest_1161040.acf"
 beruntime "$HB/.local/share/Steam/steamapps/common/Proton BattlEye Runtime"
-for v in "" TITANIA_EAC=1 TITANIA_BATTLEYE=0 "TITANIA_ANTICHEAT=1 TITANIA_BATTLEYE=0" TITANIA_BATTLEYE=yes; do
+for v in TITANIA_BATTLEYE=0 "TITANIA_ANTICHEAT=1 TITANIA_BATTLEYE=0" TITANIA_ANTICHEAT=0 "TITANIA_ANTICHEAT=0 TITANIA_EAC=1"; do
     out=$(run "$HB" $v PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe load "$BEDLL" native)
-    ck "BattlEye: off with \"$v\"" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && ! grep -q "is served by" "$T/err"'
+    ck "BattlEye: off with \"$v\"" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && ! grep -qi "battleye\|anti.\?cheat" "$T/err"'
 done
-out=$(run "$EMPTY" TITANIA_BATTLEYE=1 PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe load "$BEDLL" bridge)
-ck "BattlEye: TITANIA_BATTLEYE=1 turns it on" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && grep -q "is served by the Proton BattlEye Runtime" "$T/err"'
+for v in "" TITANIA_EAC=0 TITANIA_BATTLEYE=yes TITANIA_BATTLEYE=1; do
+    out=$(run "$EMPTY" $v PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe load "$BEDLL" bridge)
+    ck "BattlEye: on with \"$v\" (the default)" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && grep -q "is served by the Proton BattlEye Runtime" "$T/err"'
+done
+# a BattlEye title without the runtime: the game's own DLL, as before, and one line naming the runtime
+out=$(run "$EMPTY" -- anticheat.exe load "$BEDLL" native)
+ck "BattlEye: on by default, no runtime: the game's DLL and one hint" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && ! grep -q "is served by" "$T/err" && [ "$(grep -c "Proton BattlEye Runtime not found.*1161040" "$T/err")" -eq 1 ]'
 out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe load "$BEDLL" bridge)
 ck "BattlEye: the bridge of PROTON_BATTLEYE_RUNTIME" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && grep -q "is served by the Proton BattlEye Runtime" "$T/err"'
 out=$(run "$HB" TITANIA_ANTICHEAT=1 -- anticheat.exe load "$BEDLL" bridge)
@@ -241,19 +250,40 @@ out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 PROTON_BATTLEYE_RUNTIME="$BR" -- --debug 
 ck "top-level launcher: --debug survives the redirect" 'printf "%s" "$out" | grep -q "BE GAME via belauncher" && grep -q "CreateProcess: pid .*be_game.exe" "$T/err"'
 out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 PROTON_BATTLEYE_RUNTIME="$BR" TT_BE_RELAUNCH=1 -- anticheat.exe launch-rc 33 "$LCMD")
 ck "a game restarting through its launcher gets belauncher again" '[ "$(printf "%s" "$out" | grep -c "BE GAME via belauncher")" -eq 2 ] && ! printf "%s" "$out" | grep -q "FAIL"'
-out=$(run "$EMPTY" PROTON_BATTLEYE_RUNTIME="$BR" -- "$T/game/be_launcher.exe" be-game one "two words")
-ck "... and untouched without TITANIA_BATTLEYE (Easy Anti-Cheat on by default)" 'printf "%s" "$out" | grep -q "BE GAME direct be_launcher.exe"'
-out=$(run "$EMPTY" PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe launch "$LCMD")
-ck "BattlEye launcher: untouched without the switch" 'printf "%s" "$out" | grep -q "BE GAME direct be_launcher.exe" && printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
-out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 -- anticheat.exe launch "$LCMD")
+# on by default: a fresh prefix gets belauncher.exe only now
+command rm -rf "$T/prefix-be"
+out=$(run "$EMPTY" TITANIA_PREFIX="$T/prefix-be" PROTON_BATTLEYE_RUNTIME="$BR" -- "$T/game/be_launcher.exe" be-game one "two words")
+ck "BattlEye launcher: belauncher by default (no variable set), its stub installed then" 'printf "%s" "$out" | grep -q "BE GAME via belauncher" && ! printf "%s" "$out" | grep -q "BE GAME direct" && [ -f "$T/prefix-be/drive_c/windows/system32/belauncher.exe" ]'
+out=$(run "$EMPTY" TITANIA_PREFIX="$T/prefix-be" PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe launch-rc 33 "$LCMD")
+ck "BattlEye launcher started by a program: belauncher by default" 'printf "%s" "$out" | grep -q "BE GAME via belauncher" && printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+out=$(run "$EMPTY" TITANIA_BATTLEYE=0 PROTON_BATTLEYE_RUNTIME="$BR" -- "$T/game/be_launcher.exe" be-game one "two words")
+ck "... and untouched with TITANIA_BATTLEYE=0 (Easy Anti-Cheat on by default)" 'printf "%s" "$out" | grep -q "BE GAME direct be_launcher.exe"'
+out=$(run "$EMPTY" TITANIA_ANTICHEAT=0 PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe launch "$LCMD")
+ck "BattlEye launcher: untouched with TITANIA_ANTICHEAT=0" 'printf "%s" "$out" | grep -q "BE GAME direct be_launcher.exe" && printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+out=$(run "$EMPTY" -- anticheat.exe launch "$LCMD")
 ck "BattlEye launcher: untouched without a runtime" 'printf "%s" "$out" | grep -q "BE GAME direct be_launcher.exe"'
+# the same launcher where nothing says BattlEye (no BattlEye directory, an ordinary name): an ordinary program
+command cp -f "$T/game/be_launcher.exe" "$T/elsewhere/launcher.exe"
+out=$(run "$EMPTY" PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe launch "\"$(w "$T/elsewhere/launcher.exe")\" be-game")
+ck "a program outside a BattlEye layout: not a BattlEye launcher" 'printf "%s" "$out" | grep -q "BE GAME direct launcher.exe"'
+# review 203 L1: a lower-case "battleye" directory is BattlEye's too (Windows ignores case)
+mkdir -p "$T/lc/battleye"; command cp -f "$T/game/be_launcher.exe" "$T/lc/be_launcher.exe"; command cp -f "$T/game/be_game.exe" "$T/lc/be_game.exe"
+command cp -f "$T/game/BattlEye/BELauncher.ini" "$T/lc/battleye/BELauncher.ini"
+out=$(run "$EMPTY" PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe launch-rc 33 "\"$(w "$T/lc/be_launcher.exe")\" be-game one \"two words\"")
+ck "a launcher beside a lower-case battleye directory: belauncher" 'printf "%s" "$out" | grep -q "BE GAME via belauncher" && ! printf "%s" "$out" | grep -q "BE GAME direct"'
+# review 203 M1: a prefix that cannot take belauncher.exe: the game's launcher runs as before, said in the log
+out=$(run "$EMPTY" TITANIA_PREFIX="$T/prefix-ro" -- anticheat.exe maps 1)
+chmod a-w "$T/prefix-ro/drive_c/windows/system32" "$T/prefix-ro/drive_c/windows/SysWOW64"
+out=$(run "$EMPTY" TITANIA_PREFIX="$T/prefix-ro" PROTON_BATTLEYE_RUNTIME="$BR" -- "$T/game/be_launcher.exe" be-game one)
+chmod u+w "$T/prefix-ro/drive_c/windows/system32" "$T/prefix-ro/drive_c/windows/SysWOW64"
+ck "a prefix that cannot take belauncher.exe: the game's launcher runs" 'printf "%s" "$out" | grep -q "BE GAME direct be_launcher.exe" && grep -q "cannot install belauncher.exe" "$T/err"'
 printf 'BEArg=-be 7\r\n' >"$T/game/BattlEye/BELauncher.ini"
 out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe launch "$LCMD")
 ck "belauncher: an ini that names no game: status 4, nothing started" '! printf "%s" "$out" | grep -q "BE GAME" && printf "%s" "$out" | tr "\004" "F" | grep -q "F" && grep -q "names no game executable" "$T/err"'
 printf '64BitExe=missing.exe\r\n32BitExe=missing.exe\r\n' >"$T/game/BattlEye/BELauncher.ini"
 out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe launch "$LCMD"); 
 ck "belauncher: a game that is not there: the launch fails, the error is the exit code" '! printf "%s" "$out" | grep -q "BE GAME" && grep -q "cannot start" "$T/err"'
-mv "$T/game/BattlEye" "$T/game/BattlEye.away"
+command mv -f "$T/game/BattlEye/BELauncher.ini" "$T/game/BattlEye/BELauncher.ini.away"
 out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 PROTON_BATTLEYE_RUNTIME="$BR" -- anticheat.exe launch "$LCMD")
 ck "belauncher: no BELauncher.ini: status 4" '! printf "%s" "$out" | grep -q "BE GAME" && grep -q "BELauncher.ini not found" "$T/err"'
 
