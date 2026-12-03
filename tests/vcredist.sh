@@ -228,8 +228,8 @@ for id in vc2005 vc2008 vc2010 vc2012 vc2013; do
     ck "$id: another file than the pinned one is refused" '[ $rc -ne 0 ] && grep -q "does not have the expected SHA-256" "$T/out" && [ ! -e "$C/$id.x64.exe" ] && [ ! -e "$P2/drive_c/${id}fake_x64.txt" ]'
 done
 out=$("$R" --list-redist "$P" 2>&1)
-ck "--list-redist: all twenty-nine, with versions and state" '[ "$(printf "%s\n" "$out" | wc -l)" -eq 29 ] && printf "%s" "$out" | grep -q "^dotnet8x86 Microsoft .NET Desktop Runtime 8 (x86) 8.0.34: not installed$" && printf "%s" "$out" | grep -q "^physx .*9.14.0702: not installed$" && printf "%s" "$out" | grep -q "^vc2008 .*2008 SP1.* 9.0.30729.6161: installed x64 9.0.30729, x86 9.0.30729$" &&
-    printf "%s" "$out" | grep -q "^vc2015 .*: not installed$" && printf "%s" "$out" | grep -q "^webview2 Microsoft Edge WebView2 Runtime (Evergreen): not installed$"'
+ck "--list-redist: all thirty, with versions and state" '[ "$(printf "%s\n" "$out" | wc -l)" -eq 30 ] && printf "%s" "$out" | grep -q "^dotnet8x86 Microsoft .NET Desktop Runtime 8 (x86) 8.0.34: not installed$" && printf "%s" "$out" | grep -q "^physx .*9.14.0702: not installed$" && printf "%s" "$out" | grep -q "^vc2008 .*2008 SP1.* 9.0.30729.6161: installed x64 9.0.30729, x86 9.0.30729$" &&
+    printf "%s" "$out" | grep -q "^vc2015 .*: not installed$" && printf "%s" "$out" | grep -q "^webview2 Microsoft Edge WebView2 Runtime (Evergreen): not installed$" && printf "%s" "$out" | grep -q "^gameinput Microsoft GameInput redistributable 4.1.315: not installed$"'
 leg vc2010 "$T/leg5"
 
 # the loader asks for a runtime (src/loader.cpp -> tt_redist_dll_missing): a program importing msvcp100.dll, which has

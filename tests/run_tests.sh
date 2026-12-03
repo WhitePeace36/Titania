@@ -168,6 +168,7 @@ if [ "$B" = build ]; then
     run "vcredist (download, Authenticode check, cache, install, background install of new prefixes, retries; fixtures)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B"
     run "redist ui (the install window and its stderr form: blocking installs at program start and LoadLibrary, Retry/Cancel, offline with and without a cached installer, --install-redist preinstall; fixtures)" "REDIST UI OK" sh ../../tests/redist_ui.sh "$PWD/$B"
     run "redist dotnet48 (unpack, payload signature, install of the stand-in framework package; .NET programs and CLR hosts start in mscoree!_CorExeMain, installing it first)" "REDIST DOTNET OK" sh ../../tests/redist_dotnet.sh "$PWD/$B"
+    run "redist gameinput (GameInput entry: installer out of a pinned NuGet package, its pin, the package's signed file, MSI service install, gameinput.dll forwarder; fixtures)" "REDIST GAMEINPUT OK" sh ../../tests/redist_gameinput.sh "$PWD/$B"
     run "detach (the background vcredist install and ShellExecute's xdg-open hold no terminal or pipe of the program: | cat ends with it)" "DETACH OK" sh ../../tests/detach.sh "$PWD/$B"
     run "redist netcore (.NET 6/8/9/10 runtime entries: the apphost's, a single-file bundle's or dotnet.exe's runtimeconfig.json and roll-forward policy pick the major, both frameworks in one run, x86 runtime for a 32-bit apphost; fixtures)" "REDIST NETCORE OK" sh ../../tests/redist_netcore.sh "$PWD/$B" "$PWD/build32"
     run "redist webview2 (WebView2 Runtime entry: signature, EdgeUpdate floor, re-check of an unpinned link by its target, /silent /install, EdgeUpdate keys in the 32-bit view; registry-key trigger from 64- and 32-bit programs; fixtures)" "REDIST WEBVIEW2 OK" sh ../../tests/redist_webview2.sh "$PWD/$B" "$PWD/build32"
@@ -224,6 +225,7 @@ run "dbghelp (export symbols, StackWalk64, image helpers, minidumps)" "DBGHELP O
 run "winhier (window enumeration and z-order, FindWindowEx, hit-testing, TrackMouseEvent)" "WINHIER OK" env TITANIA_STRICT=1 ../titania winhier.exe
 run "cursoricon (icons and cursors: resources, files, DIB/PNG images, masks, DrawIconEx)" "CURSORICON OK" env TITANIA_STRICT=1 ../titania cursoricon.exe
 run "comrt (COM activation: registry servers, CoRegisterClassObject, bind contexts, ROT; OLE registry, storage, advise, in-place menu helpers)" "COMRT OK" env TITANIA_STRICT=1 ../titania comrt.exe
+run "gameinput_os (GameInput redistributable's OS side: gameinput.dll forwarder, WNF foreground process, NtQueryLicenseValue, WTS sessions, HSTRING_HEADER)" "GAMEINPUT OS OK" env TITANIA_STRICT=1 TITANIA_VCREDIST=0 ../titania gameinput_os.exe
 run "comlocal (out-of-process COM: LocalServer32, type library and proxy DLL marshalling, STA/MTA, ROT, server lifetime, Explorer's ShellWindows)" "COMLOCAL OK" env TITANIA_STRICT=1 ../titania comlocal.exe
 _other=$([ "$B" = build32 ] && echo build || echo build32)
 if [ -e "$_other/tests/comlocal_server.exe" ] && [ -e "$_other/tests/comlocal_ps.dll" ]; then

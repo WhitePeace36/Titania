@@ -175,6 +175,8 @@ static const char *builtin_group(const char *lname /* lowercase, no .dll */)
         extern bool tt_amd_gpu_installed(void);
         return tt_amd_gpu_installed() ? (strncmp(lname, "ati", 3) ? "amdxc64" : "atiadlxx") : NULL;
     }
+    /* GameInput's v0 DLL (src/gameinput.cpp): likewise only while Microsoft's GameInput redistributable is installed */
+    if (!strcmp(lname, "gameinput")) { extern bool tt_gameinput_present(void); return tt_gameinput_present() ? "gameinput" : NULL; }
     /* fallback builtins: a native copy (next to the program, TITANIA_DLL_PATH, the prefix) wins. Only names Windows
      * itself has: those of Microsoft's redistributables (d3dcompiler_33..43, XAudio2 2.0-2.7, X3DAudio 1.x, XAPOFX 1.x of
      * the DirectX runtime; vcruntime140/msvcp140 of the VC++ runtime) have no builtin, src/redist.cpp installs them. */

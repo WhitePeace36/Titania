@@ -27,7 +27,8 @@
  * (entries whose file never changes pin it; TITANIA_REDIST_SHA256_<ID>_<ARCH> replaces the pin, "-"
  * drops it) and its Authenticode signature must check out, chain to one of the entry's roots
  * (Microsoft's code-signing roots, compiled in; tt_authenticode_check_file in src/crypt_msg.cpp) and
- * name the entry's signer. Verified installers are cached in $XDG_CACHE_HOME/titania/redist (with a
+ * name the entry's signer. An entry whose installer comes in a NuGet package (a ZIP archive: GameInput) pins the
+ * package, takes the installer out of it and checks the installer's own pin and signature. Verified installers are cached in $XDG_CACHE_HOME/titania/redist (with a
  * .meta file: sha256, version, last check) and shared by all prefixes. An unpinned entry (vc2015: a
  * link to the latest build) is re-checked against Microsoft's link after a week (the link redirects
  * to a URL naming the file's SHA-256, so a HEAD request is enough) and used as it is when offline.
@@ -48,6 +49,7 @@
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
+#include <zlib.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -220,6 +222,62 @@ bool write_file_excl(const std::string &path, const std::string &data)
     if (fd < 0) return false;
     bool ok = write(fd, data.data(), data.size()) == (ssize_t)data.size();
     return !close(fd) && ok;
+}
+/* A ZIP archive's member (a NuGet package's file) into `out`: stored or deflated, CRC-checked, no larger than
+ * `limit`; the archive is a verified download (its pin), the member is checked again on its own (its signature).
+ * No ZIP64 (Microsoft's NuGet packages are far below 4 GiB) and no encryption. */
+bool zip_extract(const std::string &zip, const char *member, const std::string &out, uint64_t limit, std::string &why)
+{
+    std::string z;
+    if (!read_text(zip, z)) { why = "cannot read the package"; return false; }
+    auto u16 = [&](size_t o) { return (uint32_t)(uint8_t)z[o] | (uint32_t)(uint8_t)z[o + 1] << 8; };
+    auto u32 = [&](size_t o) { return u16(o) | u16(o + 2) << 16; };
+    /* the end of central directory record: within the last 64 KiB + 22 bytes (its comment) */
+    size_t eocd = std::string::npos;
+    if (z.size() >= 22)
+        for (size_t i = z.size() - 22;; i--) {
+            if (u32(i) == 0x06054b50) { eocd = i; break; }
+            if (!i || z.size() - i > 65535 + 22) break;
+        }
+    if (eocd == std::string::npos) { why = "the package is not a ZIP archive"; return false; }
+    uint32_t count = u16(eocd + 10), cd_size = u32(eocd + 12), cd = u32(eocd + 16);
+    if ((uint64_t)cd + cd_size > eocd) { why = "the package's directory is damaged"; return false; }
+    size_t mlen = strlen(member);
+    uint64_t o = cd;
+    for (uint32_t k = 0; k < count; k++) {
+        if (o + 46 > eocd || u32(o) != 0x02014b50) { why = "the package's directory is damaged"; return false; }
+        uint32_t flags = u16(o + 8), method = u16(o + 10), crc = u32(o + 16), csize = u32(o + 20), usize = u32(o + 24);
+        uint32_t nlen = u16(o + 28), xlen = u16(o + 30), clen = u16(o + 32), local = u32(o + 42);
+        if (o + 46 + nlen > eocd) { why = "the package's directory is damaged"; return false; }
+        if (nlen != mlen || memcmp(z.data() + o + 46, member, mlen)) { o += 46ull + nlen + xlen + clen; continue; }
+        if (flags & 1) { why = std::string(member) + " is encrypted in the package"; return false; }
+        if (csize == 0xFFFFFFFFu || usize == 0xFFFFFFFFu || local == 0xFFFFFFFFu || usize > limit) { why = std::string(member) + " is too large"; return false; }
+        if ((uint64_t)local + 30 > cd || u32(local) != 0x04034b50) { why = "the package is damaged"; return false; }
+        uint64_t data = (uint64_t)local + 30 + u16(local + 26) + u16(local + 28);
+        if (data + csize > cd) { why = "the package is damaged"; return false; }
+        std::string buf(usize, '\0');
+        if (method == 0) {
+            if (csize != usize) { why = "the package is damaged"; return false; }
+            if (usize) memcpy(&buf[0], z.data() + data, usize);
+        } else if (method == 8) {
+            z_stream st = {};
+            if (inflateInit2(&st, -MAX_WBITS) != Z_OK) { why = "zlib failed"; return false; }
+            st.next_in = (Bytef *)z.data() + data; st.avail_in = csize;
+            st.next_out = (Bytef *)buf.data(); st.avail_out = usize;
+            int r = inflate(&st, Z_FINISH);
+            bool ok = r == Z_STREAM_END && st.total_out == usize;
+            inflateEnd(&st);
+            if (!ok) { why = std::string(member) + " is damaged in the package"; return false; }
+        } else { why = std::string(member) + ": unsupported compression method " + std::to_string(method); return false; }
+        if ((uint32_t)crc32(0, (const Bytef *)buf.data(), (uInt)buf.size()) != crc) { why = std::string(member) + " fails its CRC check"; return false; }
+        int fd = open(out.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd < 0) { why = "cannot write " + out + ": " + strerror(errno); return false; }
+        bool ok = write(fd, buf.data(), buf.size()) == (ssize_t)buf.size();
+        if (close(fd) || !ok) { unlink(out.c_str()); why = "cannot write " + out; return false; }
+        return true;
+    }
+    why = std::string("the package has no ") + member;
+    return false;
 }
 std::string sha256_file(const std::string &path)
 {
@@ -597,12 +655,13 @@ const char *trust_text(long r)
 
 /* ------------------------------------------------------------------ the table */
 
-enum : unsigned { ROOT_MS_2011 = 1, ROOT_MS_2001 = 2, ROOT_VERISIGN_G5 = 4 };
+enum : unsigned { ROOT_MS_2011 = 1, ROOT_MS_2001 = 2, ROOT_VERISIGN_G5 = 4, ROOT_MS_2010 = 8 };
 struct Root { unsigned bit; const char *pem; size_t len; };
 const Root ROOTS[] = {
     { ROOT_MS_2011, MS_ROOT_2011, sizeof MS_ROOT_2011 - 1 },
     { ROOT_MS_2001, MS_ROOT_2001, sizeof MS_ROOT_2001 - 1 },
     { ROOT_VERISIGN_G5, VERISIGN_G5_ROOT, sizeof VERISIGN_G5_ROOT - 1 },   /* NVIDIA's packages */
+    { ROOT_MS_2010, MS_ROOT_2010, sizeof MS_ROOT_2010 - 1 },   /* Windows component signing (Windows Code Signing PCA 2024: GameInput) */
 };
 
 /* what an installed entry leaves in the prefix, per architecture (%ARCH% is x64 or x86):
@@ -671,6 +730,14 @@ struct Entry {
      * starts nothing and a job waits for it; the runtime there afterwards counts whatever the installer's exit code
      * (EdgeUpdate reports a concurrent install as an error) */
     const char *own_installers = nullptr;
+    /* the download (src[0], pinned) is a ZIP archive, a NuGet package, and the installer is this member of it
+     * (cache file: <stem>.<arch> + its extension), with this SHA-256; its signature is checked like a download's */
+    const char *member = nullptr;
+    const char *member_sha256 = nullptr;
+    /* the member's own signature does not verify (GameInputRedist.msi, a compound file with 4096-byte sectors: its
+     * SHA-384 digest does not match the MSI digest scheme Titania implements, also recomputed independently): it is taken by its pin,
+     * and this signed member of the same package (a PE file) must verify instead, as the package's signature */
+    const char *member_signed = nullptr;
 };
 
 const Entry ENTRIES[] = {
@@ -916,6 +983,24 @@ const Entry ENTRIES[] = {
 #undef TT_DOTNET_PAIR
 #undef TT_DOTNET_URL
 #undef TT_DOTNET_ROW
+    /* GameInput (Microsoft's game controller API): Windows has the v0 API built in (system32\GameInput.dll), newer games
+     * link Microsoft's loader stub (GameInput.lib), which looks for the redistributable's GameInputRedist.dll. Microsoft
+     * ships the redistributable only in its NuGet package (redist/GameInputRedist.msi, x64, which installs both
+     * architectures into C:\Program Files\Microsoft GameInput and the service GameInputRedistService). It has no
+     * GameInput.dll: Titania's builtin (src/gameinput.cpp) goes to the installed GameInputRedist.dll, and is there only
+     * once it is installed. Missing gameinput.dll, LoadLibrary of GameInputRedist.dll or a look for its registry key
+     * installs it. */
+    { "gameinput", "Microsoft GameInput redistributable", "the Microsoft GameInput runtime", "Microsoft's GameInput runtime", "4.1.315",
+      { { "https://api.nuget.org/v3-flatcontainer/microsoft.gameinput/4.1.315/microsoft.gameinput.4.1.315.nupkg",
+          "7573fefd17c17969db561064cdfa6cdfdbc580067df91858423e70ef349e3214" },
+        { nullptr, nullptr } },
+      ROOT_MS_2010, "/O=Microsoft Corporation", "gameinput gameinputredist", "/qn /norestart", "/l*v", false, false,
+      { { CHK_PATH, "program files/microsoft gameinput/x64/gameinputredist.dll", nullptr },
+        { CHK_PATH, "program files/microsoft gameinput/x86/gameinputredist.dll", nullptr } },
+      "gameinput", "redist-gameinput", "Programs that use GameInput see no game controllers through it", "titania --install-redist gameinput",
+      nullptr, false, nullptr, nullptr, nullptr, nullptr, nullptr, false, true, "software\\microsoft\\gameinput", 0,
+      nullptr, nullptr, nullptr, nullptr, "redist/GameInputRedist.msi", "56def8990942132e8c966d47241fd81ca5e20a7a5faec46993595f0ed85b39dd",
+      "native/bin/x64/GameInputRedist.dll" },
 };
 constexpr int N_ENTRIES = (int)(sizeof ENTRIES / sizeof ENTRIES[0]);
 
@@ -1011,6 +1096,23 @@ std::string pin_for(const Entry &e, int ai)
     if (!v.empty()) return v;
     return e.src[ai].sha256 ? e.src[ai].sha256 : "";
 }
+/* the installer file (a download, or the member taken out of the entry's package) is the one to run: its pin and its
+ * signature, or, for a package's member whose own signature cannot be checked (member_signed), its pin alone */
+bool verify_installer(const Entry &e, int ai, const std::string &path, const std::string &sum, std::string &why)
+{
+    if (!e.member) return verify(e, path, pin_for(e, ai), sum, why);
+    std::string pin = e.member_sha256 ? e.member_sha256 : "";
+    /* another package (an overridden URL: the tests' fixtures) has another member: TITANIA_REDIST_MEMBER_SHA256_<ID>_<ARCH>
+     * names its pin (never none: a member_signed entry's member has nothing else to check it) */
+    std::string o = env_for(e, "MEMBER_SHA256", ai);
+    if (!o.empty() && o != "-" && url_overridden(e, ai)) pin = o;
+    if (!e.member_signed) return verify(e, path, pin, sum, why);
+    if (pin.empty() || strcasecmp((sum.empty() ? sha256_file(path) : sum).c_str(), pin.c_str())) {
+        why = std::string(e.member) + " does not have the expected SHA-256 (" + pin + ")";
+        return false;
+    }
+    return true;
+}
 /* the 64-hex-digit path component Microsoft's download URLs carry (the file's SHA-256), lowercase */
 std::string url_sha256(const std::string &url)
 {
@@ -1091,7 +1193,7 @@ bool identity_ok(const Entry &e, const std::string &path, const std::string &ver
  * which `titania <file>.msi ARGS` hands to msiexec /i, else ".exe" (an override URL does not change it) */
 const char *inst_ext(const Entry &e, int ai)
 {
-    const char *u = e.src[ai].url;
+    const char *u = e.member ? e.member : e.src[ai].url;
     size_t n = u ? strlen(u) : 0;
     return n > 4 && !strcasecmp(u + n - 4, ".msi") ? ".msi" : ".exe";
 }
@@ -1162,7 +1264,7 @@ bool obtain(const Entry &e, int ai, Out &out, Installer &inst, std::string &why)
     time_t now = time(nullptr), checked = cached ? (time_t)strtoll(kv_get(meta, "checked").c_str(), nullptr, 10) : 0;
     auto use_cache = [&](const char *note) {
         std::string w, sum = sha256_file(file);
-        if (sum != kv_get(meta, "sha256") || !verify(e, file, pin, sum, w)) {
+        if (sum != kv_get(meta, "sha256") || !verify_installer(e, ai, file, sum, w)) {
             out.say("%s: the cached installer is damaged (%s); removing it", arch, w.empty() ? "checksum mismatch" : w.c_str());
             unlink(file.c_str()); unlink(metaf.c_str());
             return false;
@@ -1240,7 +1342,23 @@ bool obtain(const Entry &e, int ai, Out &out, Installer &inst, std::string &why)
     std::string sum = sha256_file(tmp);
     std::string want = url_sha256(url);   /* a direct download.visualstudio.microsoft.com link names its checksum */
     if (!want.empty() && sum != want) { unlink(tmp.c_str()); why = "the downloaded file does not have the SHA-256 its URL names"; return false; }
-    if (!verify(e, tmp, pin, sum, why)) { unlink(tmp.c_str()); return false; }
+    if (e.member) {   /* the package: its pin, then the member out of it, which is checked as the installer */
+        if (!pin.empty() && strcasecmp(sum.c_str(), pin.c_str())) { unlink(tmp.c_str()); why = "the downloaded package does not have the expected SHA-256 (" + pin + ")"; return false; }
+        std::string pkg = tmp + ".pkg";
+        if (rename(tmp.c_str(), pkg.c_str())) { unlink(tmp.c_str()); why = "cannot write to the cache " + dir + ": " + strerror(errno); return false; }
+        bool ok = zip_extract(pkg, e.member, tmp, max_bytes(e), why);
+        if (ok && e.member_signed) {
+            std::string sig = tmp + ".sig";
+            ok = zip_extract(pkg, e.member_signed, sig, max_bytes(e), why) && verify(e, sig, "", "", why);
+            if (!ok && why.find(e.member_signed) == std::string::npos) why = std::string(e.member_signed) + ": " + why;
+            unlink(sig.c_str());
+        }
+        unlink(pkg.c_str());
+        if (!ok) { unlink(tmp.c_str()); why = "the downloaded package is unusable: " + why; return false; }
+        sum = sha256_file(tmp);
+        out.say("%s: package OK, unpacked %s", arch, e.member);
+    }
+    if (!verify_installer(e, ai, tmp, sum, why)) { unlink(tmp.c_str()); return false; }
     std::string ver = e.version ? e.version : pe_version(tmp);
     /* review 73a F7: an unpinned entry ("latest" link) takes no older build than its floor: another
      * Microsoft-signed program, or an old runtime, behind the link is refused */
@@ -1583,7 +1701,7 @@ bool install_one(const Entry &e, const std::string &prefix, int ai, const Instal
         copy = tdir + "/" + (sl == std::string::npos ? inst.path : inst.path.substr(sl + 1));
         std::string data, w;
         bool ok = read_text(inst.path, data) && write_file_excl(copy, data) && sha256_hex(data) == inst.sha256 &&
-                  verify(e, copy, pin_for(e, ai), inst.sha256, w);
+                  verify_installer(e, ai, copy, inst.sha256, w);
         if (!ok) {
             unlink(copy.c_str()); rmdir(tdir.c_str());
             why = std::string(arch) + ": the installer changed after its check" + (w.empty() ? "" : " (" + w + ")");

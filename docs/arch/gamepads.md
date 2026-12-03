@@ -60,3 +60,25 @@ tools) talks to `/dev/hidraw*`.
 - **Hotplug**: inotify on `/dev` (the hidraw nodes) drives `CM_Register_Notification` callbacks and
   `WM_DEVICECHANGE` for `RegisterDeviceNotification` windows.
 - `TITANIA_HID_ROOT` points enumeration at a fake sysfs/dev tree (tests/fake_hid.py).
+
+## GameInput (`src/gameinput.cpp`, `src/wnf.cpp`; redist entry `gameinput`)
+
+Microsoft's own GameInput runs: the redistributable (`titania --install-redist gameinput`, or a program's missing
+`gameinput.dll`) installs `GameInputRedist.dll` and the service `GameInputRedistService`. It has no `gameinput.dll`
+(Windows' inbox v0 DLL), so Titania's is a thin forwarder of `GameInputCreate`/`GameInputInitialize` to the installed
+`GameInputRedist.dll`, present only while that is installed. The OS side it uses:
+- the service through Titania's SCM, activated as a COM `LocalService` (AppID) class by `src/orpc.cpp`; it checks
+  callers with `CoGetCallContext` (`ICallingProcessInfo`, `IServerSecurity`: `src/misc.cpp`) and enumerates sessions
+  (`WTSEnumerateSessionsW`, `WTSQueryUserToken`);
+- **focus**: the service delivers input only to the foreground process (`GameInputDefaultFocusPolicy`), which it reads
+  from the WNF state `WNF_SHEL` 15 (a DWORD pid). `src/wnf.cpp` keeps it session-wide (`/dev/shm` table, futex for
+  subscribers): a process publishes itself when one of its windows gets the compositor's keyboard focus (without a
+  compositor: `ShowWindow`/`SetForegroundWindow` activation) and clears it on losing it. A program without a window
+  gets no input, as on Windows;
+- **devices**: GameInput's HID provider on Titania's hid.dll/setupapi/cfgmgr32 (hidraw): buttons, axes, hotplug.
+  Pads it knows (its mappings: Xbox, DualSense, many others) are `Gamepad` devices; others are controllers.
+  Its XInput provider talks to the XUSB driver (`IOCTL_XINPUT_*` on `GUID_DEVINTERFACE_XUSB`), which Titania does not
+  emulate: evdev-only pads (xpad with no hidraw node) are not seen through GameInput yet.
+- GameInput looks for `ntdll!wine_get_version`; Titania exports it only to EOS anti-cheat processes, so it takes the
+  Windows paths (its HID support "on Wine 11 and later" is not used).
+

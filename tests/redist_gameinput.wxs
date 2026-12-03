@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- tests/redist_gameinput.sh: the stand-in GameInputRedist.msi (what the real package leaves that src/redist.cpp checks and
+     gameinput.dll uses: GameInputRedist.dll of both architectures under C:\Program Files\Microsoft GameInput, the
+     RedistDir key, and a service that the package installs and stops, as GameInputRedistService). -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="{5C1D2E3F-4A5B-4C6D-8E7F-901A2B3C4D01}" Name="Titania Test GameInput" Language="1033" Version="4.1.315"
+           Manufacturer="Titania" UpgradeCode="{5C1D2E3F-4A5B-4C6D-8E7F-901A2B3CAAAA}">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" />
+    <Media Id="1" Cabinet="gi.cab" EmbedCab="yes" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="GI" Name="Microsoft GameInput">
+          <Directory Id="GI64" Name="x64">
+            <Component Id="C64" Guid="{5C1D2E3F-4A5B-4C6D-8E7F-901A2B3C4E01}" Win64="yes">
+              <File Id="dll64" Name="GameInputRedist.dll" Source="fake64.dll" KeyPath="yes" />
+              <RegistryValue Root="HKLM" Key="SOFTWARE\Microsoft\GameInput" Name="RedistDir" Type="string" Value="[GI64]" />
+            </Component>
+            <Component Id="SVC" Guid="{5C1D2E3F-4A5B-4C6D-8E7F-901A2B3C4E03}" Win64="yes">
+              <File Id="svc" Name="TitaniaTestGiService.exe" Source="svc.exe" KeyPath="yes" />
+              <ServiceInstall Id="SvcInstall" Name="TitaniaTestGiService" DisplayName="Titania Test GameInput Service" Description="stand-in"
+                              Type="ownProcess" Start="demand" ErrorControl="normal" Arguments="-test" />
+              <ServiceControl Id="SvcControl" Name="TitaniaTestGiService" Stop="both" Remove="uninstall" Wait="yes" />
+            </Component>
+          </Directory>
+          <Directory Id="GI32" Name="x86">
+            <Component Id="C32" Guid="{5C1D2E3F-4A5B-4C6D-8E7F-901A2B3C4E02}" Win64="yes">
+              <File Id="dll32" Name="GameInputRedist.dll" Source="fake32.dll" KeyPath="yes" />
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="Main" Level="1">
+      <ComponentRef Id="C64" /><ComponentRef Id="C32" /><ComponentRef Id="SVC" />
+    </Feature>
+  </Product>
+</Wix>
