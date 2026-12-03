@@ -1,0 +1,588 @@
+/* ws2_32_ext.cpp: extension functions (AcceptEx & co, WSAIoctl), WSAEventSelect, the catalog (split from ws2_32.cpp) */
+#include "ws2_32_internal.h"
+
+/* ------------------------------------------------------------------ extension functions */
+
+bool tt_ws2::unbound(int fd)
+{
+    sockaddr_storage ss; socklen_t l = sizeof ss;
+    if (getsockname(fd, (sockaddr *)&ss, &l)) return true;
+    if (ss.ss_family == AF_INET) return !((sockaddr_in *)&ss)->sin_port;
+    if (ss.ss_family == AF_INET6) return !((sockaddr_in6 *)&ss)->sin6_port;
+    return false;
+}
+static WINAPI BOOL tt_AcceptEx(SOCKET ls, SOCKET as, void *buf, DWORD rlen, DWORD llen, DWORD rmlen, DWORD *bytes, WSAOV *ov)
+{
+    sref l, a;
+    if (!l.get(ls) || !a.get(as)) return FALSE;
+    if (!ov || !buf) { set_wsa(WSAEFAULT); return FALSE; }
+    if (l.s->state != ST_LISTENING || a.s->state != ST_FRESH || llen < 16 + 4 || rmlen < 16 + 4) { set_wsa(WSAEINVAL); return FALSE; }
+    sock_op *op = new_op(l.o.get(), ov, nullptr);
+    op->kind = OP_ACCEPT;
+    op->acc = a.o.release(); op->abuf = (char *)buf; op->rlen = rlen; op->llen = llen; op->rmlen = rmlen;
+    return submit(l.s, op, true, bytes) == 0;
+}
+static WINAPI void tt_GetAcceptExSockaddrs(void *buf, DWORD rlen, DWORD llen, DWORD rmlen, void **local, int *local_len, void **remote, int *remote_len)
+{
+    char *p = (char *)buf + rlen;
+    int n = 0;
+    memcpy(&n, p, 4); if (local) *local = p + 4; if (local_len) *local_len = n;
+    p += llen;
+    memcpy(&n, p, 4); if (remote) *remote = p + 4; if (remote_len) *remote_len = n;
+    (void)rmlen;
+}
+static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *sendbuf, DWORD sendlen, DWORD *sent, WSAOV *ov)
+{
+    sref r; if (!r.get(h)) return FALSE;
+    if (!name || namelen < 2 || !user_readable(name, (size_t)namelen)) { set_wsa(WSAEFAULT); return FALSE; }
+    if (r.s->state == ST_LISTENING) { set_wsa(WSAEINVAL); return FALSE; }
+    if (unbound(r.fd)) { set_wsa(WSAEINVAL); return FALSE; }   /* ConnectEx needs a bound socket */
+    if (!ov) { set_wsa(ERROR_INVALID_PARAMETER); return FALSE; }   /* bug: WSAEFAULT */
+    if (r.s->state == ST_CONNECTED) { set_wsa(WSAEISCONN); return FALSE; }
+    sockaddr_storage ss; socklen_t n = addr_in(name, namelen, &ss);
+    int rc;
+    do rc = connect(r.fd, (sockaddr *)&ss, n); while (rc < 0 && errno == EINTR);
+    if (rc && errno != EINPROGRESS) { fail(); return FALSE; }
+    set_state(r.s, ST_CONNECTING);
+    sock_op *op = new_op(r.o.get(), ov, nullptr);
+    op->kind = OP_CONNECT;
+    if (sendbuf && sendlen) { op->iov.push_back({ sendbuf, sendlen }); op->total = sendlen; }
+    return submit(r.s, op, false, sent) == 0;
+}
+/* queue an operation that completes later even when it could finish now (TransmitFile, TransmitPackets
+ * report ERROR_IO_PENDING on Windows) */
+static int submit_pending(tt_sock *s, sock_op *op)
+{
+    WSAOV *ov = op->ov;
+    ov->InternalHigh = 0;
+    __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&s->m);
+    if (s->closed) { pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
+    s->wq.push_back(op);
+    update_interest(s);
+    pthread_mutex_unlock(&s->m);
+    set_wsa(WSA_IO_PENDING);
+    return SOCKET_ERROR;
+}
+/* without an OVERLAPPED: run the transmission on this thread, waiting for room */
+static BOOL xmit_sync(sref &r, sock_op *op)
+{
+    for (;;) {
+        DWORD st = 0;
+        pthread_mutex_lock(&r.s->m);
+        int a = attempt_xmit(r.s, op, &st);
+        pthread_mutex_unlock(&r.s->m);
+        if (a) {
+            delete op;
+            if (st) { set_wsa(status_wsa(st)); return FALSE; }
+            set_wsa(0);
+            return TRUE;
+        }
+        if (!wait_fd(r.s, r.fd, POLLOUT, r.s->snd_ms)) { delete op; fail(); return FALSE; }
+    }
+}
+static bool xmit_connected(sref &r)
+{
+    sockaddr_storage ss; socklen_t l = sizeof ss;
+    if (r.s->state == ST_CONNECTED || !getpeername(r.fd, (sockaddr *)&ss, &l)) return true;
+    set_wsa(WSAENOTCONN);
+    return false;
+}
+/* a file handle's own fd for the operation, from offset `off` (-1: the file pointer); len 0: to the end */
+static bool xmit_file_seg(HANDLE file, int64_t off, uint64_t len, xmit_seg *x)
+{
+    tt::Ref f = tt::handle(file, TT_OBJ_FILE);
+    if (!f || f->u.file.fd < 0) { set_wsa(WSAEINVAL); return false; }
+    int fd = f->u.file.fd;
+    if (off < 0) off = lseek(fd, 0, SEEK_CUR);
+    struct stat st;
+    if (off < 0 || fstat(fd, &st)) { set_wsa(WSAEINVAL); return false; }
+    uint64_t avail = (uint64_t)st.st_size > (uint64_t)off ? (uint64_t)st.st_size - (uint64_t)off : 0;
+    x->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (x->fd < 0) { set_wsa(WSAENOBUFS); return false; }
+    x->off = (off_t)off; x->len = len && len < avail ? len : avail;
+    return true;
+}
+typedef struct { void *Head; DWORD HeadLength; void *Tail; DWORD TailLength; } WS_TRANSMIT_FILE_BUFFERS;
+/* TransmitFile: head buffer, the file (from the OVERLAPPED's offset, else the file pointer, which
+ * then moves past what was sent), tail buffer; TF_DISCONNECT/TF_REUSE_SOCKET end the connection
+ * (bug: it was not implemented) */
+static WINAPI BOOL tt_TransmitFile(SOCKET h, HANDLE file, DWORD n, DWORD per_send, WSAOV *ov, void *buffers, DWORD flags)
+{
+    (void)per_send;
+    sref r; if (!r.get(h)) return FALSE;
+    if ((flags & TF_REUSE_SOCKET) && !(flags & TF_DISCONNECT)) { set_wsa(WSAEINVAL); return FALSE; }
+    if (!xmit_connected(r)) return FALSE;
+    const WS_TRANSMIT_FILE_BUFFERS *b = (const WS_TRANSMIT_FILE_BUFFERS *)buffers;
+    sock_op *op = ov ? new_op(r.o.get(), ov, nullptr) : new sock_op();
+    op->kind = OP_XMIT; op->xflags = flags;
+    if (b && b->Head && b->HeadLength) { xmit_seg x; x.buf = (const char *)b->Head; x.len = b->HeadLength; op->segs.push_back(x); }
+    bool move_ptr = false; int file_fd = -1;
+    if (file) {
+        xmit_seg x;
+        int64_t off = ov ? (int64_t)(((uint64_t)ov->OffsetHigh << 32) | ov->Offset) : -1;
+        if (!xmit_file_seg(file, off, n, &x)) { if (ov) discard(op); else delete op; return FALSE; }
+        if (!ov) { move_ptr = true; tt::Ref f = tt::handle(file, TT_OBJ_FILE); file_fd = f ? f->u.file.fd : -1; }
+        op->segs.push_back(x);
+    }
+    if (b && b->Tail && b->TailLength) { xmit_seg x; x.buf = (const char *)b->Tail; x.len = b->TailLength; op->segs.push_back(x); }
+    if (ov) return submit_pending(r.s, op) == 0;
+    off_t start = 0; uint64_t flen = 0;
+    for (xmit_seg &x : op->segs) if (x.fd >= 0) { start = x.off; flen = x.len; }
+    BOOL ok = xmit_sync(r, op);
+    if (ok && move_ptr && file_fd >= 0) lseek(file_fd, start + (off_t)flen, SEEK_SET);
+    return ok;
+}
+/* TransmitPackets: memory and file elements in order (a datagram socket sends each as one datagram) */
+typedef struct { ULONG dwElFlags; ULONG cLength; union { struct { alignas(8) int64_t nFileOffset; HANDLE hFile; }; void *pBuffer; }; } WS_TP_ELEMENT;
+static_assert(sizeof(WS_TP_ELEMENT) == 24, "TRANSMIT_PACKETS_ELEMENT layout");
+#define TP_ELEMENT_MEMORY 1
+#define TP_ELEMENT_FILE 2
+#define TP_ELEMENT_EOP 4
+static WINAPI BOOL tt_TransmitPackets(SOCKET h, WS_TP_ELEMENT *els, DWORD count, DWORD per_send, WSAOV *ov, DWORD flags)
+{
+    (void)per_send;
+    sref r; if (!r.get(h)) return FALSE;
+    if ((flags & TF_REUSE_SOCKET) && !(flags & TF_DISCONNECT)) { set_wsa(WSAEINVAL); return FALSE; }
+    if (count && !els) { set_wsa(WSAEFAULT); return FALSE; }
+    if (!xmit_connected(r)) return FALSE;
+    sock_op *op = ov ? new_op(r.o.get(), ov, nullptr) : new sock_op();
+    op->kind = OP_XMIT; op->xflags = flags;
+    for (DWORD i = 0; i < count; i++) {
+        const WS_TP_ELEMENT &e = els[i];
+        bool mem = e.dwElFlags & TP_ELEMENT_MEMORY, file = e.dwElFlags & TP_ELEMENT_FILE;
+        if (mem == file) { if (ov) discard(op); else delete op; set_wsa(WSAEINVAL); return FALSE; }
+        xmit_seg x;
+        if (mem) { x.buf = (const char *)e.pBuffer; x.len = e.cLength; if (e.cLength && !e.pBuffer) { if (ov) discard(op); else delete op; set_wsa(WSAEFAULT); return FALSE; } }
+        else if (!xmit_file_seg(e.hFile, e.nFileOffset, e.cLength, &x)) { if (ov) discard(op); else delete op; return FALSE; }
+        x.eop = e.dwElFlags & TP_ELEMENT_EOP;
+        op->segs.push_back(x);
+    }
+    if (ov) return submit_pending(r.s, op) == 0;
+    return xmit_sync(r, op);
+}
+/* DisconnectEx: the graceful close of the sending side; TF_REUSE_SOCKET makes the socket ready for
+ * AcceptEx/ConnectEx again. With an OVERLAPPED it reports ERROR_IO_PENDING, as on Windows. */
+static WINAPI BOOL tt_DisconnectEx(SOCKET h, WSAOV *ov, DWORD flags, DWORD reserved)
+{
+    sref r; if (!r.get(h)) return FALSE;
+    if (reserved || (flags & ~(DWORD)TF_REUSE_SOCKET)) { set_wsa(WSAEINVAL); return FALSE; }
+    sockaddr_storage ss; socklen_t l = sizeof ss;
+    if (r.s->state != ST_CONNECTED && getpeername(r.fd, (sockaddr *)&ss, &l)) { set_wsa(WSAENOTCONN); return FALSE; }   /* bug: succeeded */
+    if (shutdown(r.fd, SHUT_WR) && errno != ENOTCONN) { fail(); return FALSE; }
+    r.s->wr_shut = true;
+    if (flags & TF_REUSE_SOCKET) {
+        tt::ScopedLock lk(r.s->m);
+        if (!reuse_locked(r.s)) { fail(); return FALSE; }
+    }
+    if (ov) {
+        ov->InternalHigh = 0;
+        __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
+        tt_overlapped_complete(r.o.get(), ov, 0, 0, false);
+        set_wsa(WSA_IO_PENDING);
+        return FALSE;
+    }
+    set_wsa(0);
+    return TRUE;
+}
+/* recv that reports a datagram cut short as MSG_PARTIAL with the bytes received, not WSAEMSGSIZE */
+static WINAPI int tt_WSARecvEx(SOCKET h, char *b, int len, int *flags)
+{
+    if (!flags) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    sref r; if (!r.get(h)) return SOCKET_ERROR;
+    if (r.s->type == SOCK_STREAM) { int n = tt_recv(h, b, len, *flags); if (n >= 0) *flags = 0; return n; }
+    iovec v = { b, (size_t)(len > 0 ? len : 0) };
+    msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1;
+    ssize_t k = do_recvmsg(r, &m, host_rflags(*flags) & ~MSG_WAITALL);
+    if (k < 0) return fail();
+    *flags = (m.msg_flags & MSG_TRUNC) ? 0x8000 /* MSG_PARTIAL */ : 0;
+    return (int)k;
+}
+
+static const struct { WS_GUID g; void *fn; } ext_fns[] = {
+    { { 0xb5367df1, 0xcbac, 0x11cf, { 0x95, 0xca, 0x00, 0x80, 0x5f, 0x48, 0xa1, 0x92 } }, (void *)tt_AcceptEx },
+    { { 0xb5367df2, 0xcbac, 0x11cf, { 0x95, 0xca, 0x00, 0x80, 0x5f, 0x48, 0xa1, 0x92 } }, (void *)tt_GetAcceptExSockaddrs },
+    { { 0xb5367df0, 0xcbac, 0x11cf, { 0x95, 0xca, 0x00, 0x80, 0x5f, 0x48, 0xa1, 0x92 } }, (void *)tt_TransmitFile },
+    { { 0x25a207b9, 0xddf3, 0x4660, { 0x8e, 0xe9, 0x76, 0xe5, 0x8c, 0x74, 0x06, 0x3e } }, (void *)tt_ConnectEx },
+    { { 0x7fda2e11, 0x8630, 0x436f, { 0xa0, 0x31, 0xf5, 0x36, 0xa6, 0xee, 0xc1, 0x57 } }, (void *)tt_DisconnectEx },
+    { { 0xf689d7c8, 0x6f1f, 0x436b, { 0x8a, 0x53, 0xe5, 0x4f, 0xe3, 0x51, 0xc3, 0x22 } }, (void *)tt_WSARecvMsg },
+    { { 0xa441e712, 0x754f, 0x43ca, { 0x84, 0xa7, 0x0d, 0xee, 0x44, 0xcf, 0x60, 0x6d } }, (void *)tt_WSASendMsg },
+    { { 0xd9689da0, 0x1f90, 0x11d3, { 0x99, 0x71, 0x00, 0xc0, 0x4f, 0x68, 0xc8, 0x76 } }, (void *)tt_TransmitPackets },
+    { { 0x18c76f85, 0xdc66, 0x4964, { 0x97, 0x2e, 0x23, 0xc2, 0x72, 0x38, 0x31, 0x2b } }, (void *)tt_WSAPoll },
+};
+
+void tt_iphlp_on_addr_change(void (*fn)(void *), void *ctx);   /* iphlpapi.cpp: once, at the next change */
+/* IP Helper saw an address change: the socket's SIO_ADDRESS_LIST_CHANGE requests complete */
+static void addr_changed(void *p)
+{
+    tt_object *o = (tt_object *)p;
+    std::vector<sock_op *> c;
+    if (tt_sock *s = o->u.file.sock) {
+        pthread_mutex_lock(&s->m);
+        c.assign(s->notes.begin(), s->notes.end()); s->notes.clear(); s->note_armed = false;
+        pthread_mutex_unlock(&s->m);
+    }
+    for (sock_op *op : c) finish(op, 0, false);
+    tt_object_release(o);
+}
+static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, WSAOV *ov, void *cb)
+{
+    sref r; if (!r.get(h)) return SOCKET_ERROR;
+    /* the kernel probes what the code says it reads (IOC_IN) and writes (IOC_OUT); a synchronous call
+       needs the byte count (bug: these crashed or succeeded) */
+    if (!ret || !user_writable(ret, sizeof *ret) || (ov && !user_writable(ov, sizeof *ov))) return fault();   /* the count is needed with an OVERLAPPED, too */
+    if ((code & 0x80000000) && in && !user_readable(in, inl)) return fault();
+    if ((code & 0x40000000) && out && !user_writable(out, outl)) return fault();
+    *ret = 0;
+    /* finished at once: the error cleared as on Windows; with an OVERLAPPED the completion still goes out,
+       to the completion routine as an APC when there is one (bug: it was never called) */
+    auto done = [&](DWORD n) {
+        *ret = n; set_wsa(0);
+        if (ov && cb) {
+            ov->InternalHigh = n; __atomic_store_n(&ov->Internal, (ULONG_PTR)0, __ATOMIC_RELEASE);
+            apc_args *a = (apc_args *)malloc(sizeof *a);
+            if (a) { *a = { (ws_cb)cb, 0, n, ov }; tt_queue_apc(tt_current(), apc_tramp, (ULONG_PTR)a); }
+        } else if (ov) tt_overlapped_complete(r.o.get(), ov, 0, n, true);
+        return 0;
+    };
+    switch (code) {
+    case FIONBIO_W: case FIONREAD_W: case SIOCATMARK_W: {
+        if (code == FIONBIO_W && (!in || inl < 4)) return fault();
+        ULONG v = in && inl >= 4 ? *(ULONG *)in : 0;
+        if (tt_ioctlsocket(h, (LONG)code, &v)) return SOCKET_ERROR;
+        if (code != FIONBIO_W) { if (!out || outl < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; } *(ULONG *)out = v; return done(4); }
+        return done(0);
+    }
+    case 0xC8000006: {   /* SIO_GET_EXTENSION_FUNCTION_POINTER */
+        if (!in || inl < sizeof(WS_GUID) || !out || outl < sizeof(void *)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        for (auto &e : ext_fns) if (!memcmp(&e.g, in, sizeof(WS_GUID))) { *(void **)out = e.fn; return done(sizeof(void *)); }
+        set_wsa(WSAEINVAL); return SOCKET_ERROR;
+    }
+    case 0x48000022: case 0x4800001B: case 0x4800001C: case 0x4800001D:   /* SIO_BASE_HANDLE, SIO_BSP_HANDLE(_SELECT/_POLL) */
+        if (!out || outl < sizeof(SOCKET)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        *(SOCKET *)out = h; return done(sizeof(SOCKET));
+    case 0x98000004: {   /* SIO_KEEPALIVE_VALS: { onoff, keepalivetime ms, keepaliveinterval ms } */
+        if (!in || inl < 12) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        const ULONG *k = (const ULONG *)in;
+        int on = k[0] != 0, idle = (int)(k[1] / 1000), intvl = (int)(k[2] / 1000);
+        setsockopt(r.fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on);
+        if (on) { if (idle < 1) idle = 1; if (intvl < 1) intvl = 1; setsockopt(r.fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle); setsockopt(r.fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof intvl); }
+        return done(0);
+    }
+    case 0x9800000C:   /* SIO_UDP_CONNRESET: whether ICMP port unreachable fails the next receive */
+        if (!in || inl < sizeof(BOOL)) return fault();
+        if (r.s->type == SOCK_DGRAM) { bool on = *(const BOOL *)in != 0; __atomic_store_n(&r.s->udp_connreset, on, __ATOMIC_RELAXED); if (r.s->family == AF_INET || r.s->family == AF_INET6) udp_recverr(r.fd, r.s->family, on); }
+        return done(0);
+    case 0x9800000F: case 0x98000010: case 0x98000011: case 0x98000018:   /* UDP_NETRESET, LOOPBACK_FAST_PATH, TCP_INITIAL_RTO, SET_PRIORITY_HINT */
+        return done(0);
+    case 0x48000005: {   /* SIO_GET_BROADCAST_ADDRESS: the limited broadcast address */
+        if (r.s->type != SOCK_DGRAM || r.s->family != AF_INET) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+        sockaddr_storage b = {}; sockaddr_in *a = (sockaddr_in *)&b; a->sin_family = AF_INET; a->sin_addr.s_addr = INADDR_BROADCAST;
+        if (!out || outl < 16) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        int ol = 16; addr_out(&b, sizeof(sockaddr_in), out, &ol);
+        return done(16);
+    }
+    case 0x4004747F: {   /* SIO_GET_INTERFACE_LIST: INTERFACE_INFO { flags, address, broadcast, netmask } per IPv4 address */
+        ifaddrs *ifs = nullptr;
+        if (getifaddrs(&ifs)) return fail();
+        std::vector<char> rows;
+        for (ifaddrs *i = ifs; i; i = i->ifa_next) {
+            if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET) continue;
+            char row[76] = {};
+            ULONG f = ((i->ifa_flags & IFF_UP) ? 1 : 0) | ((i->ifa_flags & IFF_BROADCAST) ? 2 : 0) | ((i->ifa_flags & IFF_LOOPBACK) ? 4 : 0) |
+                      ((i->ifa_flags & IFF_POINTOPOINT) ? 8 : 0) | ((i->ifa_flags & IFF_MULTICAST) ? 16 : 0);
+            memcpy(row, &f, 4);
+            memcpy(row + 4, i->ifa_addr, sizeof(sockaddr_in));
+            if (i->ifa_netmask) memcpy(row + 52, i->ifa_netmask, sizeof(sockaddr_in));
+            ((sockaddr_in *)(row + 52))->sin_family = AF_INET;
+            sockaddr_in bc = {}; bc.sin_family = AF_INET;   /* Windows reports the limited broadcast address */
+            bc.sin_addr.s_addr = (i->ifa_flags & IFF_BROADCAST) ? INADDR_BROADCAST : 0;
+            memcpy(row + 28, &bc, sizeof bc);
+            rows.insert(rows.end(), row, row + sizeof row);
+        }
+        freeifaddrs(ifs);
+        if (!out || outl < rows.size()) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        if (!rows.empty()) memcpy(out, rows.data(), rows.size());
+        return done((DWORD)rows.size());
+    }
+    case 0xC8000019: {   /* SIO_ADDRESS_LIST_SORT: reachable destinations first, otherwise in the given order */
+        if (!in || inl < sizeof(INT) || !out) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        INT n = *(const INT *)in;
+        size_t need = sizeof(void *) + (size_t)n * sizeof(WS_SOCKET_ADDRESS);
+        if (n < 0 || inl < need || outl < need) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        const WS_SOCKET_ADDRESS *src = (const WS_SOCKET_ADDRESS *)((const char *)in + sizeof(void *));
+        std::vector<std::pair<int, WS_SOCKET_ADDRESS>> v;
+        for (INT i = 0; i < n; i++) {
+            sockaddr_storage d; socklen_t dl = addr_in(src[i].lpSockaddr, src[i].iSockaddrLength, &d);
+            if (d.ss_family == AF_INET && !((sockaddr_in *)&d)->sin_port) ((sockaddr_in *)&d)->sin_port = htons(9);
+            if (d.ss_family == AF_INET6 && !((sockaddr_in6 *)&d)->sin6_port) ((sockaddr_in6 *)&d)->sin6_port = htons(9);
+            int u = socket(d.ss_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+            bool ok = u >= 0 && !connect(u, (sockaddr *)&d, dl);
+            if (u >= 0) close(u);
+            v.push_back({ ok ? 0 : 1, src[i] });
+        }
+        std::stable_sort(v.begin(), v.end(), [](const std::pair<int, WS_SOCKET_ADDRESS> &a, const std::pair<int, WS_SOCKET_ADDRESS> &b) { return a.first < b.first; });
+        *(INT *)out = n;
+        WS_SOCKET_ADDRESS *dst = (WS_SOCKET_ADDRESS *)((char *)out + sizeof(void *));
+        for (INT i = 0; i < n; i++) dst[i] = v[(size_t)i].second;
+        return done((DWORD)need);
+    }
+    case 0xD8000027: {   /* SIO_TCP_INFO: TCP_INFO_v0 from the kernel's tcp_info */
+        if (!in || inl < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        if (*(const DWORD *)in != 0) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+        if (r.s->type != SOCK_STREAM) { set_wsa(WSAEOPNOTSUPP); return SOCKET_ERROR; }
+        struct WS_TCP_INFO_v0 {
+            int State; ULONG Mss; alignas(8) uint64_t ConnectionTimeMs; BYTE TimestampsEnabled; ULONG RttUs, MinRttUs, BytesInFlight, Cwnd, SndWnd, RcvWnd, RcvBuf;
+            alignas(8) uint64_t BytesOut, BytesIn; ULONG BytesReordered, BytesRetrans, FastRetrans, DupAcksIn, TimeoutEpisodes; BYTE SynRetrans;
+        };
+        static_assert(sizeof(WS_TCP_INFO_v0) == 88, "TCP_INFO_v0 layout");
+        if (!out || outl < sizeof(WS_TCP_INFO_v0)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        /* The kernel's struct tcp_info (<linux/tcp.h>, append-only UAPI) up to tcpi_snd_wnd. glibc's
+           copy in <netinet/tcp.h> lags behind (2.39 lacks tcpi_min_rtt and newer) and the two
+           headers cannot be included together. Older kernels fill a shorter prefix; the rest stays
+           zero. */
+        struct kernel_tcp_info {
+            uint8_t tcpi_state, tcpi_ca_state, tcpi_retransmits, tcpi_probes, tcpi_backoff, tcpi_options, tcpi_wscale, tcpi_flags;
+            uint32_t tcpi_rto, tcpi_ato, tcpi_snd_mss, tcpi_rcv_mss;
+            uint32_t tcpi_unacked, tcpi_sacked, tcpi_lost, tcpi_retrans, tcpi_fackets;
+            uint32_t tcpi_last_data_sent, tcpi_last_ack_sent, tcpi_last_data_recv, tcpi_last_ack_recv;
+            uint32_t tcpi_pmtu, tcpi_rcv_ssthresh, tcpi_rtt, tcpi_rttvar, tcpi_snd_ssthresh, tcpi_snd_cwnd, tcpi_advmss, tcpi_reordering;
+            uint32_t tcpi_rcv_rtt, tcpi_rcv_space, tcpi_total_retrans;
+            uint64_t tcpi_pacing_rate, tcpi_max_pacing_rate, tcpi_bytes_acked, tcpi_bytes_received;
+            uint32_t tcpi_segs_out, tcpi_segs_in, tcpi_notsent_bytes, tcpi_min_rtt, tcpi_data_segs_in, tcpi_data_segs_out;
+            uint64_t tcpi_delivery_rate, tcpi_busy_time, tcpi_rwnd_limited, tcpi_sndbuf_limited;
+            uint32_t tcpi_delivered, tcpi_delivered_ce;
+            uint64_t tcpi_bytes_sent, tcpi_bytes_retrans;
+            uint32_t tcpi_dsack_dups, tcpi_reord_seen, tcpi_rcv_ooopack, tcpi_snd_wnd;
+        };
+        static_assert(offsetof(kernel_tcp_info, tcpi_min_rtt) == 148 && offsetof(kernel_tcp_info, tcpi_reord_seen) == 220
+                      && offsetof(kernel_tcp_info, tcpi_snd_wnd) == 228, "linux/tcp.h struct tcp_info layout");
+        kernel_tcp_info ti = {}; socklen_t tl = sizeof ti;
+        if (getsockopt(r.fd, IPPROTO_TCP, TCP_INFO, &ti, &tl)) return fail();
+        static const int states[] = { 0, 4, 2, 3, 5, 6, 10, 0, 7, 9, 1, 8 };   /* Linux TCP_* -> TCPSTATE */
+        WS_TCP_INFO_v0 w = {};
+        w.State = ti.tcpi_state < 12 ? states[ti.tcpi_state] : 0;
+        w.Mss = ti.tcpi_snd_mss;
+        w.ConnectionTimeMs = r.s->connected_at ? (uint64_t)(time(nullptr) - r.s->connected_at) * 1000 : 0;
+        w.TimestampsEnabled = (ti.tcpi_options & TCPI_OPT_TIMESTAMPS) != 0;
+        w.RttUs = ti.tcpi_rtt; w.MinRttUs = ti.tcpi_min_rtt ? ti.tcpi_min_rtt : ti.tcpi_rtt;
+        w.BytesInFlight = ti.tcpi_unacked * ti.tcpi_snd_mss;
+        w.Cwnd = ti.tcpi_snd_cwnd * ti.tcpi_snd_mss;
+        w.SndWnd = ti.tcpi_snd_wnd; w.RcvWnd = ti.tcpi_rcv_space;
+        int rb = 0; socklen_t rbl = sizeof rb; getsockopt(r.fd, SOL_SOCKET, SO_RCVBUF, &rb, &rbl); w.RcvBuf = (ULONG)rb / 2;
+        w.BytesOut = ti.tcpi_bytes_acked; w.BytesIn = ti.tcpi_bytes_received;
+        w.BytesReordered = ti.tcpi_reord_seen; w.BytesRetrans = ti.tcpi_total_retrans * ti.tcpi_snd_mss;
+        w.FastRetrans = ti.tcpi_total_retrans; w.DupAcksIn = 0; w.TimeoutEpisodes = ti.tcpi_backoff;
+        w.SynRetrans = ti.tcpi_state == 2 ? ti.tcpi_retransmits : 0;
+        memcpy(out, &w, sizeof w);
+        return done(sizeof w);
+    }
+    case 0x88000009: case 0x8800000A: {   /* SIO_MULTIPOINT_LOOPBACK, SIO_MULTICAST_SCOPE */
+        if (!in || inl < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        int v = *(const int *)in;
+        bool v6 = r.s->family == AF_INET6;
+        int opt = code == 0x88000009 ? (v6 ? IPV6_MULTICAST_LOOP : IP_MULTICAST_LOOP) : (v6 ? IPV6_MULTICAST_HOPS : IP_MULTICAST_TTL);
+        if (setsockopt(r.fd, v6 ? IPPROTO_IPV6 : IPPROTO_IP, opt, &v, sizeof v)) return fail();
+        return done(0);
+    }
+    case 0x2000747A:   /* SIO_IDEAL_SEND_BACKLOG_CHANGE: the backlog value never changes here */
+        if (ov) { ov->InternalHigh = 0; __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE); set_wsa(WSA_IO_PENDING); return SOCKET_ERROR; }
+        set_wsa(WSAEWOULDBLOCK); return SOCKET_ERROR;
+    case 0x4004747B:   /* SIO_IDEAL_SEND_BACKLOG_QUERY */
+        if (!out || outl < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        *(ULONG *)out = 65536; return done(4);
+    case 0x28000017: {   /* SIO_ADDRESS_LIST_CHANGE: completes at the next address change (bug: never) */
+        if (ov) {
+            sock_op *op = new_op(r.o.get(), ov, cb);
+            ov->InternalHigh = 0;
+            __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
+            pthread_mutex_lock(&r.s->m);
+            if (r.s->closed) { pthread_mutex_unlock(&r.s->m); discard(op); set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
+            r.s->notes.push_back(op);
+            bool arm = !r.s->note_armed; r.s->note_armed = true;
+            pthread_mutex_unlock(&r.s->m);
+            if (arm) { __atomic_add_fetch(&r.o->refs, 1, __ATOMIC_ACQ_REL); tt_iphlp_on_addr_change(addr_changed, r.o.get()); }
+            set_wsa(WSA_IO_PENDING); return SOCKET_ERROR;
+        }
+        if (r.s->nonblock) { set_wsa(WSAEWOULDBLOCK); return SOCKET_ERROR; }
+        ((DWORD (WINAPI *)(HANDLE *, void *))tt_builtin_lookup("iphlpapi", "NotifyAddrChange"))(nullptr, nullptr);   /* blocks until a change */
+        return done(0);
+    }
+    case 0x48000016: {   /* SIO_ADDRESS_LIST_QUERY: SOCKET_ADDRESS_LIST of this family's local addresses */
+        ifaddrs *ifs = nullptr;
+        if (getifaddrs(&ifs)) return fail();
+        std::vector<sockaddr_storage> addrs;
+        for (ifaddrs *i = ifs; i; i = i->ifa_next)
+            if (i->ifa_addr && i->ifa_addr->sa_family == r.s->family && (i->ifa_flags & IFF_UP) && !(i->ifa_flags & IFF_LOOPBACK)) {
+                sockaddr_storage ss = {}; memcpy(&ss, i->ifa_addr, r.s->family == AF_INET6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in)); addrs.push_back(ss);
+            }
+        freeifaddrs(ifs);
+        int alen = r.s->family == AF_INET6 ? 28 : 16;
+        DWORD need = (DWORD)(8 + addrs.size() * (sizeof(WS_SOCKET_ADDRESS) + alen));
+        *ret = need;
+        if (!out || outl < need) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        *(INT *)out = (INT)addrs.size();
+        WS_SOCKET_ADDRESS *sa = (WS_SOCKET_ADDRESS *)((char *)out + 8);
+        char *data = (char *)(sa + addrs.size());
+        for (size_t i = 0; i < addrs.size(); i++) {
+            int l = alen; addr_out(&addrs[i], (socklen_t)alen, data, &l);
+            sa[i].lpSockaddr = data; sa[i].iSockaddrLength = alen; data += alen;
+        }
+        return done(need);
+    }
+    case 0xC8000014: {   /* SIO_ROUTING_INTERFACE_QUERY: the local address a datagram to *in would use */
+        sockaddr_storage dst; socklen_t dl = addr_in(in, (int)inl, &dst);
+        if (!dl || !out) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        int u = socket(dst.ss_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        sockaddr_storage loc; socklen_t ll = sizeof loc;
+        bool ok = u >= 0 && !connect(u, (sockaddr *)&dst, dl) && !getsockname(u, (sockaddr *)&loc, &ll);
+        int e = errno;
+        if (u >= 0) close(u);
+        if (!ok) { errno = e; return fail(); }
+        int ol = (int)outl; addr_out(&loc, ll, out, &ol);
+        if (ol > (int)outl) { *ret = (DWORD)ol; set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        return done((DWORD)ol);
+    }
+    }
+    TT_TRACE("WSAIoctl(%#x) unsupported\n", code);
+    set_wsa(WSAEOPNOTSUPP);
+    return SOCKET_ERROR;
+}
+
+/* ------------------------------------------------------------------ WSAEventSelect */
+
+typedef struct { LONG lNetworkEvents; int iErrorCode[10]; } WSANETWORKEVENTS_;
+
+static WINAPI int tt_WSAEventSelect(SOCKET h, HANDLE ev, LONG mask)
+{
+    sref r; if (!r.get(h)) return SOCKET_ERROR;
+    tt_object *e = nullptr;
+    if (mask) {
+        e = tt_handle_get(ev, TT_OBJ_EVENT);
+        if (!e) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    }
+    tt_sock *s = r.s;
+    pthread_mutex_lock(&s->m);
+    tt_object *old = s->ev;
+    /* Reported events stay reported and recorded ones stay recorded (also across WSAEventSelect(s, 0, 0)):
+     * the event is set again for those the new mask has, the rest come when the app re-enables them */
+    s->ev = e; s->mask = mask; s->quiet = false;
+    s->hwnd = nullptr; s->wmsg = 0;   /* cancels WSAAsyncSelect */
+    if (tt_debug > 1) TT_TRACE("WSAEventSelect(%p fd %d, mask %#x) state %d rd_eof %d armed %#x\n", (void *)h, r.fd, (unsigned)mask, s->state, (int)s->rd_eof, s->armed);
+    s->nonblock = true;   /* WSAEventSelect makes the socket non-blocking, also after cancelling */
+    if (e && (s->recorded & mask)) signal_event(e);
+    update_interest(s);
+    pthread_mutex_unlock(&s->m);
+    if (old) tt_object_release(old);
+    return 0;
+}
+/* WSAAsyncSelect: the WSAEventSelect machinery with messages instead of an event. A new selection
+ * (also of the other kind) replaces the old one and starts over: whatever is ready now (data, a
+ * writable connected socket, a pending connection, a hang-up) is posted again, FD_CONNECT only on
+ * the transition. lEvent 0 cancels; the socket stays non-blocking either way. */
+#define WS_FD_ALL_EVENTS 0x3FF   /* FD_READ ... FD_ADDRESS_LIST_CHANGE */
+static WINAPI int tt_WSAAsyncSelect(SOCKET h, HWND hwnd, UINT msg, LONG mask)
+{
+    sref r; if (!r.get(h)) return SOCKET_ERROR;
+    if (mask && !((BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsWindow"))(hwnd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    tt_sock *s = r.s;
+    pthread_mutex_lock(&s->m);
+    tt_object *old = s->ev;
+    s->ev = nullptr;   /* cancels WSAEventSelect */
+    s->hwnd = mask ? hwnd : nullptr; s->wmsg = msg; s->wparam = h;
+    s->mask = mask; s->enabled = WS_FD_ALL_EVENTS; s->recorded = 0; s->quiet = false;
+    s->nonblock = true;
+    if (tt_debug > 1) TT_TRACE("WSAAsyncSelect(%p fd %d, hwnd %p, msg %#x, mask %#x) state %d\n", (void *)h, r.fd, (void *)hwnd, msg, (unsigned)mask, s->state);
+    if (s->hwnd && s->type == SOCK_STREAM && s->state == ST_CONNECTED && (s->rd_eof || s->dead)) {
+        /* the connection ended before: FD_CLOSE again (after FD_READ for data still unread); epoll
+         * no longer reports the hang-up */
+        char c; LONG f = WS_FD_CLOSE;
+        if (recv(r.fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) > 0) { f |= WS_FD_READ; s->errs[0] = 0; }
+        post_events(s, f);
+    } else memset(s->errs, 0, sizeof s->errs);
+    update_interest(s);
+    pthread_mutex_unlock(&s->m);
+    if (old) tt_object_release(old);
+    return 0;
+}
+static WINAPI int tt_WSAEnumNetworkEvents(SOCKET h, HANDLE ev, WSANETWORKEVENTS_ *ne)
+{
+    sref r; if (!r.get(h)) return SOCKET_ERROR;
+    if (!ne) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    pthread_mutex_lock(&r.s->m);
+    LONG got = r.s->ev ? r.s->recorded & r.s->mask : 0;   /* recorded events outside the mask stay for a later selection */
+    ne->lNetworkEvents = got;
+    if (tt_debug > 1 && got) TT_TRACE("WSAEnumNetworkEvents(%p) -> %#x\n", (void *)h, (unsigned)got);
+    for (int i = 0; i < 10; i++) ne->iErrorCode[i] = (got >> i) & 1 ? r.s->errs[i] : 0;
+    r.s->recorded &= ~got;
+    if (ev) k32<BOOL (WINAPI *)(HANDLE)>("ResetEvent")(ev);   /* under the lock: a new event cannot slip between */
+    pthread_mutex_unlock(&r.s->m);
+    return 0;
+}
+WINAPI HANDLE tt_ws2::tt_WSACreateEvent(void) { return k32<HANDLE (WINAPI *)(void *, BOOL, BOOL, LPCSTR)>("CreateEventA")(nullptr, TRUE, FALSE, nullptr); }
+static WINAPI BOOL tt_WSACloseEvent(HANDLE h) { return tt_handle_close(h); }
+WINAPI BOOL tt_ws2::tt_WSASetEvent(HANDLE h) { return k32<BOOL (WINAPI *)(HANDLE)>("SetEvent")(h); }
+static WINAPI BOOL tt_WSAResetEvent(HANDLE h) { return k32<BOOL (WINAPI *)(HANDLE)>("ResetEvent")(h); }
+static WINAPI DWORD tt_WSAWaitForMultipleEvents(DWORD n, const HANDLE *evs, BOOL all, DWORD ms, BOOL alertable)
+{ return k32<DWORD (WINAPI *)(DWORD, const HANDLE *, BOOL, DWORD, BOOL)>("WaitForMultipleObjectsEx")(n, evs, all, ms, alertable); }
+
+/* ------------------------------------------------------------------ catalog */
+
+int tt_ws2::fill_protocols(const int *want, WSAPROTOCOL_INFOW_ *buf, DWORD *len)
+{
+    static const int list[4][3] = { { AF_INET, SOCK_STREAM, IPPROTO_TCP }, { AF_INET, SOCK_DGRAM, IPPROTO_UDP },
+                                    { AF_INET6, SOCK_STREAM, IPPROTO_TCP }, { AF_INET6, SOCK_DGRAM, IPPROTO_UDP } };
+    int n = 0; WSAPROTOCOL_INFOW_ tmp[4];
+    for (auto &l : list) {
+        bool ok = !want;
+        for (const int *p = want; p && *p; p++) if (*p == l[2]) ok = true;
+        if (ok) protocol_info(&tmp[n++], l[0], l[1], l[2]);
+    }
+    DWORD need = (DWORD)(n * sizeof(WSAPROTOCOL_INFOW_));
+    if (!len) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (!buf || *len < need) { *len = need; set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
+    memcpy(buf, tmp, need);
+    return n;
+}
+static WINAPI int tt_WSAEnumProtocolsW(int *protos, WSAPROTOCOL_INFOW_ *buf, DWORD *len) { if (not_started()) return SOCKET_ERROR; return fill_protocols(protos, buf, len); }
+WINAPI int tt_ws2::tt_WSCEnumProtocols(int *protos, WSAPROTOCOL_INFOW_ *buf, DWORD *len, int *err)
+{
+    int r = fill_protocols(protos, buf, len);
+    if (r < 0 && err) *err = wsa_error;
+    return r;
+}
+static WINAPI int tt_WSCGetProviderPath(WS_GUID *id, WCHAR *path, int *len, int *err)
+{
+    (void)id;
+    static const char p[] = "%SystemRoot%\\system32\\mswsock.dll";
+    if (!path || !len || *len < (int)sizeof p) { if (len) *len = sizeof p; if (err) *err = WSAEFAULT; return SOCKET_ERROR; }
+    tt_utf8_to_utf16(p, -1, path, *len);
+    *len = sizeof p;
+    return 0;
+}
+WINAPI int tt_ws2::tt_WSADuplicateSocketW(SOCKET h, DWORD pid, WSAPROTOCOL_INFOW_ *info)
+{
+    sref r; if (!r.get(h)) return SOCKET_ERROR;
+    if (!info) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    /* a new handle of the same socket in the target process (the handle broker for another one);
+     * WSASocket(FROM_PROTOCOL_INFO) there takes it over. The socket lives until its last handle closes. */
+    uint32_t v = 0;
+    if (pid == (DWORD)getpid()) {
+        __atomic_add_fetch(&r.o->refs, 1, __ATOMIC_ACQ_REL);
+        HANDLE d = tt_handle_alloc(r.o.get());
+        if (!d) { tt_object_release(r.o.get()); set_wsa(WSAEMFILE); return SOCKET_ERROR; }
+        v = (uint32_t)(uintptr_t)d;
+    } else {
+        DWORD err = 0;
+        v = tt_hbroker_put((pid_t)pid, (HANDLE)h, 0, false, &err);
+        if (!v) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* no such (Titania) process */
+    }
+    protocol_info(info, r.s->family, r.s->type, r.s->proto);
+    info->dwProviderReserved = v;
+    return 0;
+}
+
+TT_EXPORTS("ws2_32", ws2_32_ext, TT_X(WSAIoctl), TT_X(WSAEventSelect), TT_X(WSAAsyncSelect), TT_X(WSAEnumNetworkEvents), TT_X(WSACreateEvent),
+    TT_X(WSACloseEvent), TT_X(WSASetEvent), TT_X(WSAResetEvent), TT_X(WSAWaitForMultipleEvents), TT_X(WSAEnumProtocolsW), TT_X(WSCEnumProtocols),
+    TT_X(WSCGetProviderPath), TT_X(WSADuplicateSocketW))
+TT_EXPORTS("mswsock", mswsock_ext, TT_X(AcceptEx), TT_X(GetAcceptExSockaddrs), TT_X(TransmitFile), TT_X(WSARecvEx))

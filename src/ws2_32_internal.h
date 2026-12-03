@@ -1,0 +1,349 @@
+/* ws2_32_internal.h: declarations shared by the ws2_32*.cpp files (Winsock 2, see ws2_32.cpp) */
+#pragma once
+
+#include "titania.h"
+#include "fingerprint.h"
+#include <sys/socket.h>
+#include <sys/ioctl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <resolv.h>
+#include <stddef.h>
+#include <poll.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/sendfile.h>
+#include <sys/uio.h>
+#include <linux/errqueue.h>
+#include <linux/futex.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <limits.h>
+#include <time.h>
+#include <algorithm>
+#include <deque>
+#include <memory>
+#include <string>
+#include <vector>
+
+typedef struct { uint32_t Data1; uint16_t Data2, Data3; uint8_t Data4[8]; } WS_GUID;
+typedef ULONG_PTR SOCKET;
+#define INVALID_SOCKET (~(SOCKET)0)
+#define SOCKET_ERROR (-1)
+
+#define WS_AF_INET6 23
+#define WS_UDP_SEND_MSG_SIZE_ 2
+#define UDP_SEGMENT_ 103   /* linux/udp.h */
+#define UDP_GRO_ 104
+#define WSAEINTR 10004
+#define WSAEBADF 10009
+#define WSAEACCES 10013
+#define WSAEFAULT 10014
+#define WSAEINVAL 10022
+#define WSAEMFILE 10024
+#define WSAEWOULDBLOCK 10035
+#define WSAEINPROGRESS 10036
+#define WSAEALREADY 10037
+#define WSAENOTSOCK 10038
+#define WSAEMSGSIZE 10040
+#define WSAENOPROTOOPT 10042
+#define WSAEPROTONOSUPPORT 10043
+#define WSAESOCKTNOSUPPORT 10044
+#define WSAEOPNOTSUPP 10045
+#define WSAEAFNOSUPPORT 10047
+#define WSAEADDRINUSE 10048
+#define WSAEADDRNOTAVAIL 10049
+#define WSAENETDOWN 10050
+#define WSAENETUNREACH 10051
+#define WSAECONNABORTED 10053
+#define WSAECONNRESET 10054
+#define WSAENOBUFS 10055
+#define WSAEISCONN 10056
+#define WSAENOTCONN 10057
+#define WSAESHUTDOWN 10058
+#define WSAETIMEDOUT 10060
+#define WSAECONNREFUSED 10061
+#define WSAEHOSTUNREACH 10065
+#define WSANOTINITIALISED 10093
+#define WSATYPE_NOT_FOUND 10109
+#define WSAHOST_NOT_FOUND 11001
+#define WSATRY_AGAIN 11002
+#define WSANO_RECOVERY 11003
+#define WSANO_DATA 11004
+
+/* ------------------------------------------------------------------ sockets
+ *
+ * A SOCKET is a handle of a TT_OBJ_FILE object whose u.file.sock holds the Winsock state, so
+ * sockets work with CloseHandle, ReadFile/WriteFile, completion ports and handle inheritance.
+ * The host fd is always non-blocking; blocking sockets wait with poll() (SO_RCVTIMEO and
+ * SO_SNDTIMEO are those waits' timeouts). One reactor thread (native, no TEB) watches sockets
+ * with epoll for WSAEventSelect and for pending overlapped operations. */
+
+#define WS_FD_READ 0x01
+#define WS_FD_WRITE 0x02
+#define WS_FD_OOB 0x04
+#define WS_FD_ACCEPT 0x08
+#define WS_FD_CONNECT 0x10
+#define WS_FD_CLOSE 0x20
+#define WSA_IO_PENDING 997
+#define WSA_IO_INCOMPLETE 996
+#define WSA_OPERATION_ABORTED 995
+enum { ST_FRESH, ST_LISTENING, ST_CONNECTING, ST_CONNECTED };
+constexpr DWORD S_PENDING = 0x103, S_CANCELLED = 0xC0000120, S_BUFFER_OVERFLOW = 0x80000005;
+
+typedef struct { ULONG_PTR Internal, InternalHigh; union { struct { DWORD Offset, OffsetHigh; }; void *Pointer; }; HANDLE hEvent; } WSAOV;
+typedef void (WINAPI *ws_cb)(DWORD err, DWORD bytes, WSAOV *ov, DWORD flags);
+typedef struct { ULONG len; char *buf; } WSABUF;
+typedef struct { void *name; INT namelen; WSABUF *lpBuffers; ULONG dwBufferCount; WSABUF Control; ULONG dwFlags; } WSAMSG_;
+
+namespace tt_ws2 {
+enum op_kind { OP_RECV, OP_SEND, OP_ACCEPT, OP_CONNECT, OP_XMIT };
+/* TransmitFile/TransmitPackets: memory or a file range (fd owned by the operation) */
+struct xmit_seg { const char *buf = nullptr; int fd = -1; off_t off = 0; uint64_t len = 0; bool eop = false; };
+struct sock_op {
+    op_kind kind = OP_RECV;
+    WSAOV *ov = nullptr;
+    tt_object *owner = nullptr;                /* the socket whose event/port gets the completion (a reference) */
+    ws_cb cb = nullptr; tt_object *thread = nullptr;   /* completion routine: an APC to the issuing thread */
+    uint64_t issuer = 0;                      /* tt_issuer(): CancelIo cancels only the calling thread's operations */
+    std::vector<iovec> iov; size_t total = 0, done = 0;
+    int flags = 0;
+    void *from = nullptr; int *fromlen = nullptr;      /* WSARecvFrom */
+    sockaddr_storage to; socklen_t tolen = 0;          /* WSASendTo */
+    tt_object *acc = nullptr; char *abuf = nullptr; DWORD rlen = 0, llen = 0, rmlen = 0; bool accepted = false;   /* AcceptEx */
+    WSAMSG_ *msg = nullptr; std::vector<char> ctl;   /* WSARecvMsg: Windows control buffer out; WSASendMsg: host control data */
+    std::vector<xmit_seg> segs; size_t seg = 0; uint64_t seg_done = 0; DWORD xflags = 0;   /* OP_XMIT */
+    ~sock_op() { for (xmit_seg &x : segs) if (x.fd >= 0) close(x.fd); }
+};
+struct done_op { sock_op *op; DWORD status; };
+}
+using namespace tt_ws2;
+struct tt_sock {
+    pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    tt_object *o = nullptr;
+    int family = 0, type = 0, proto = 0, state = ST_FRESH;
+    bool nonblock = false;
+    bool rd_eof = false;                       /* the peer's FIN was seen */
+    bool dead = false;                         /* reset or error: no more readiness events */
+    bool quiet = false;                        /* the last event changed nothing: wait for the app */
+    bool closed = false;
+    bool provider = false;                     /* made by Winsock (not adopted from a host fd): the last WSACleanup closes it */
+    struct sock_waiter *waiters = nullptr;    /* threads blocked in wait_fd on this socket (m) */
+    int inflight = 0;                          /* srefs using the fd now (atomic) */
+    int nretired = 0; std::vector<int> retired;   /* fds replaced or closed while srefs were in flight: closed by the last one (m) */
+    bool udp_connreset = true;                 /* SIO_UDP_CONNRESET */
+    bool udp_reset_pending = false;            /* a send ate an ICMP port unreachable: the next receive reports it */
+    bool wr_shut = false;                      /* shutdown(SD_SEND) or DisconnectEx: sends fail with WSAESHUTDOWN */
+    uint8_t rcv_opts = 0;                      /* IP_RECVTOS 1, IP_RECVECN 2, IPV6_RECVTCLASS 4, IPV6_RECVECN 8: which control messages to make */
+    std::vector<std::pair<uint32_t, int>> emu; /* options Windows has and the host does not: as set */
+    uint32_t armed = 0;                        /* epoll mask; registered sockets hold an object reference */
+    DWORD rcv_ms = 0, snd_ms = 0;
+    /* network events as Windows' AFD keeps them, whether or not anything is selected: an event that
+     * happened is recorded (pending until WSAEnumNetworkEvents returns it, if the mask has it) and
+     * not reported again until the call that consumes it (recv, accept, a blocked send) re-enables
+     * it. WSAEventSelect keeps both; WSAAsyncSelect starts over. */
+    tt_object *ev = nullptr; LONG mask = 0, enabled = 0x3FF, recorded = 0; int errs[10] = {};
+    HWND hwnd = nullptr; UINT wmsg = 0; ULONG_PTR wparam = 0;   /* WSAAsyncSelect: window, message, the SOCKET it names (then ev is null; mask/enabled/errs are shared) */
+    std::deque<sock_op *> rq, wq;
+    std::deque<sock_op *> notes; bool note_armed = false;   /* SIO_ADDRESS_LIST_CHANGE waiting for IP Helper's next address change */
+    time_t connected_at = 0;
+};
+#define WSAEDISCON 10101
+#define WSAEHOSTDOWN 10064
+#define WMSG_TRUNC 0x0100
+#define WMSG_CTRUNC 0x0200
+#define WMSG_BCAST 0x0400
+#define WMSG_MCAST 0x0800
+static const size_t WCM_HDR = sizeof(SIZE_T) + 8;
+#define TF_DISCONNECT 0x01
+#define TF_REUSE_SOCKET 0x02
+enum { UE_RESET = 1, UE_ICMP = 2, UE_LOCAL = 4 };
+struct sock_waiter { sock_waiter *next; pid_t tid; bool aborted; tt_sock *s; sock_waiter *tnext; tt_thread *t; };
+#define SIG_SOCKWAKE (SIGRTMIN + 7)
+#define FIONBIO_W 0x8004667E
+#define FIONREAD_W 0x4004667F
+#define SIOCATMARK_W 0x40047307
+bool tt_post_native(HWND h, UINT msg, WPARAM wp, LPARAM lp);   /* user32.cpp: safe on native threads */
+extern uint32_t tt_hbroker_put(pid_t pid, HANDLE h, DWORD access, bool inherit, DWORD *err);   /* hbroker.cpp */
+struct apc_args { ws_cb cb; DWORD err, bytes; WSAOV *ov; };
+#define WSA_FLAG_OVERLAPPED 0x01
+#define WSA_FLAG_NO_HANDLE_INHERIT 0x80
+typedef struct {
+    DWORD dwServiceFlags1, dwServiceFlags2, dwServiceFlags3, dwServiceFlags4, dwProviderFlags;
+    WS_GUID ProviderId;
+    DWORD dwCatalogEntryId;
+    struct { int ChainLen; DWORD ChainEntries[7]; } ProtocolChain;
+    int iVersion, iAddressFamily, iMaxSockAddr, iMinSockAddr, iSocketType, iProtocol, iProtocolMaxOffset, iNetworkByteOrder, iSecurityScheme;
+    DWORD dwMessageSize, dwProviderReserved;
+    WCHAR szProtocol[256];
+} WSAPROTOCOL_INFOW_;
+static_assert(sizeof(WSAPROTOCOL_INFOW_) == 628, "WSAPROTOCOL_INFOW layout");
+typedef struct { void *lpSockaddr; INT iSockaddrLength; } WS_SOCKET_ADDRESS;
+typedef struct { LONG tv_sec, tv_usec; } WS_TIMEVAL;
+typedef struct { char *h_name; char **h_aliases; short h_addrtype, h_length; char **h_addr_list; } ws_hostent;
+template <class F> static F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
+struct udp_errs { int cls; bool icmp_match, local_match; };
+typedef struct { SOCKET fd; SHORT events, revents; } WSAPOLLFD;
+/* defined in one ws2_32*.cpp file and used by the others */
+namespace tt_ws2 {
+struct sref; struct pin_table;
+extern __thread bool in_blocking, cancel_blocking;
+extern int ep_fd, ep_wake;
+void run_user_apcs();
+uintptr_t cur_sp();
+void abort_waiters_locked(tt_sock *s);
+bool addr_buf_ok(void *wa, int *wlen, int family);
+socklen_t addr_in(const void *wa, int len, sockaddr_storage *out);
+void addr_out(const sockaddr_storage *a, socklen_t alen, void *wa, int *wlen);
+tt_sock *adopt(tt_object *o);
+WINAPI void apc_tramp(ULONG_PTR p);
+int attempt_xmit(tt_sock *s, sock_op *op, DWORD *st);
+extern __thread FARPROC blocking_hook;
+void close_retired_locked(tt_sock *s);
+bool ctl_from_win(const WSAMSG_ *w, std::vector<char> &out);
+ULONG ctl_to_win(const tt_sock *s, msghdr *m, WSAMSG_ *w);
+void defer_release(tt_object *o);
+void discard(sock_op *op);
+ssize_t do_recvmsg(sref &r, msghdr *m, int flags, bool alertable = true);
+ssize_t do_sendmsg(sref &r, const iovec *iov, int niov, const sockaddr *to, socklen_t tl, int flags, const std::vector<char> *ctl = nullptr, bool alertable = true);
+int eai_to_wsa(int e);
+int errno_to_wsa(int e);
+int fail();
+int family_from_win(int f);
+int family_to_win(int f);
+int fault();
+int fill_protocols(const int *want, WSAPROTOCOL_INFOW_ *buf, DWORD *len);
+void finish(sock_op *op, DWORD status, bool sync);
+int host_getaddrinfo(const char *node, const char *service, const addrinfo *hints, addrinfo **res);
+int host_rflags(int f);
+bool is_udp(const tt_sock *s);
+uint64_t mono_ms();
+sock_op *new_op(tt_object *owner, WSAOV *ov, void *cb);
+bool not_started();
+void pins_drop_below(tt_thread *t, uintptr_t below, bool all);
+void pin_drop(tt_sock *pin)   /* (in a no-suspend region: count and close as one step for a TerminateThread) */;
+int pins_add(tt_thread *t, tt_sock *s, tt_object *o, uintptr_t mark);
+void pins_trim(pin_table *pt);
+LONG post_events(tt_sock *s, LONG fire);
+void protocol_info(WSAPROTOCOL_INFOW_ *p, int family, int type, int proto);
+void reenable(tt_sock *s, LONG bits);
+void retire_fd_locked(tt_sock *s, int fd);
+bool reuse_locked(tt_sock *s);
+bool selected(const tt_sock *s);
+void set_bufs(sock_op *op, const WSABUF *b, DWORD n);
+void set_connected(tt_sock *s);
+void set_state(tt_sock *s, int state);
+void set_wsa(int e);
+void signal_event(tt_object *ev);
+SOCKET sock_handle(int fd, int family, int type, int proto, bool inherit, tt_sock **out = nullptr);
+extern __thread tt_thread *sock_me;
+void sockwake_prepare();
+extern __thread pid_t sockwake_tid;
+int status_wsa(DWORD st);
+int submit(tt_sock *s, sock_op *op, bool read_side, DWORD *bytes);
+udp_errs udp_errq_take(int fd, int match);
+void udp_note(tt_sock *s, int cls);
+bool udp_poll_err(tt_sock *s, int fd);
+bool udp_readable_pending(const tt_sock *s);
+void udp_recverr(int fd, int family, bool on);
+void update_interest(tt_sock *s);
+bool user_readable(const void *p, size_t n, size_t cap = 1024);
+bool user_writable(void *p, size_t n, size_t cap = 1024);
+int waiter_add(tt_sock *s, sock_waiter *w, int fd);
+void waiter_remove(tt_sock *s, sock_waiter *w);
+bool wait_fd(tt_sock *s, int cfd, short ev, DWORD ms, bool alertable = true);
+bool winsock2_caller();
+extern __thread int wsa_error;
+extern int wsa_started;
+int wsa_swap_check(SOCKET s, const void *out);
+WINAPI int tt_bind(SOCKET h, const void *a, int len);
+WINAPI int tt_closesocket(SOCKET h);
+tt_thread *tt_current_or_null();
+WINAPI int tt_getnameinfo(const void *sa, int salen, char *host, DWORD hl, char *serv, DWORD sl, int flags);
+WINAPI int tt_getsockopt(SOCKET h, int level, int opt, char *val, int *len);
+WINAPI ULONG tt_inet_addr(const char *s);
+WINAPI int tt_ioctlsocket(SOCKET h, LONG cmd, ULONG *arg);
+WINAPI int tt_recv(SOCKET h, char *b, int len, int flags);
+WINAPI int tt_setsockopt(SOCKET h, int level, int opt, const char *val, int len);
+WINAPI SOCKET tt_socket(int af, int type, int proto);
+WINAPI HANDLE tt_WSACreateEvent(void);
+WINAPI int tt_WSADuplicateSocketW(SOCKET h, DWORD pid, WSAPROTOCOL_INFOW_ *info);
+WINAPI int tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout);
+WINAPI int tt_WSARecvMsg(SOCKET h, WSAMSG_ *m, DWORD *recvd, WSAOV *ov, void *cb);
+WINAPI int tt_WSASendMsg(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent, WSAOV *ov, void *cb);
+WINAPI BOOL tt_WSASetEvent(HANDLE h);
+WINAPI int tt_WSCEnumProtocols(int *protos, WSAPROTOCOL_INFOW_ *buf, DWORD *len, int *err);
+bool unbound(int fd);
+}
+static inline tt_thread *sock_thread()
+{
+    if (__builtin_expect(!sock_me, 0)) sock_me = tt_current_or_null();
+    return sock_me;
+}
+namespace tt_ws2 {
+/* The pins of a thread's calls in flight, in storage the thread owns (tt_thread.sock_pins), never in
+ * their frames: a frame abandoned without its destructor (TerminateThread, ExitThread, an SEH/C++
+ * unwind or longjmp over a Winsock call from an APC, completion routine or hook, a deleted fiber) leaves
+ * a record that is still safe to read and drop. mark is the address of the frame data holding the sref:
+ * a record marked below the current stack pointer belongs to a frame that is gone. */
+struct pin_rec { tt_sock *pin; tt_object *o; uintptr_t mark; };
+struct pin_table { uint32_t n, cap; uintptr_t low; pin_rec r[]; };
+/* a socket in use by a call: the object, its Winsock state and the fd, which stays open (and its
+ * number unused by anything else) until the sref drops, even when the socket is closed meanwhile.
+ * The pin is also recorded for the thread (pin_table): a thread terminated or ended with ExitThread
+ * inside the call, or unwound past it, never runs the destructor, and the record is dropped instead
+ * (bug: the fd stayed open for good, so a closesocket after TerminateThread sent no FIN and a
+ * listening port stayed bound). */
+struct sref {
+    tt::Ref o; tt_sock *s = nullptr; int fd = -1; tt_sock *pin = nullptr;
+    tt_thread *owner = nullptr; int slot = -1; uintptr_t mark = 0;   /* mark: set by sref_array for heap srefs */
+    sref() = default;
+    sref(const sref &) = delete; sref &operator=(const sref &) = delete;
+    ~sref() { if (pin) unpin(); }
+    void unpin()
+    {
+        tt_nosuspend_enter();
+        bool mine = true;
+        if (owner && slot >= 0) {
+            pin_table *pt = (pin_table *)owner->sock_pins;
+            if (pt && (uint32_t)slot < pt->n && pt->r[slot].pin == pin && pt->r[slot].mark == mark) { pt->r[slot].pin = nullptr; pins_trim(pt); }
+            else mine = false;   /* dropped with its reference already (never for a live frame): leak rather than drop twice */
+        }
+        if (mine) pin_drop(pin);
+        tt_nosuspend_leave();
+        if (!mine) o.release();
+        pin = nullptr;
+    }
+    /* o and s set: take the fd */
+    bool hold()
+    {
+        pin = s;
+        owner = sock_thread();
+        if (!mark) mark = (uintptr_t)this;
+        if (owner) if (pin_table *pt = (pin_table *)owner->sock_pins; pt && pt->n && pt->low < cur_sp())
+            pins_drop_below(owner, cur_sp(), false);   /* frames left behind by an unwind no hook saw */
+        tt_nosuspend_enter();
+        __atomic_add_fetch(&s->inflight, 1, __ATOMIC_SEQ_CST);
+        if (owner) slot = pins_add(owner, s, o.get(), mark);
+        tt_nosuspend_leave();
+        fd = __atomic_load_n(&o->u.file.fd, __ATOMIC_SEQ_CST);
+        return fd >= 0;
+    }
+    bool get(SOCKET h)
+    {
+        if (not_started()) return false;
+        if (in_blocking) { set_wsa(WSAEINPROGRESS); return false; }   /* a blocking hook called back into Winsock 1.1 */
+        o = tt::handle((HANDLE)h, TT_OBJ_FILE);
+        if (o) s = o->u.file.sock ? o->u.file.sock : adopt(o.get());
+        if (!s || !hold()) { set_wsa(WSAENOTSOCK); return false; }
+        return true;
+    }
+};
+}
