@@ -1,5 +1,6 @@
 /* ws2_32_ws1.cpp: Winsock 1.1 leftovers, A variants, wsock32, catalogue administration (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
+#include "netlist.h"
 
 /* ------------------------------------------------------------------ Winsock 1.1 leftovers, A variants, wsock32 */
 
@@ -388,30 +389,24 @@ static int rnr_begin(const WS_QUERYSET *q, const std::string &inst, DWORD flags,
     l->flags = flags;
     const WS_GUID *cls = q->lpServiceClassId ? q->lpServiceClassId : &nla_service_class;   /* no class: the network list (Windows) */
     if (guid_eq(cls, nla_service_class) && (ns == NS_ALL || ns == NS_NLA)) {
-        ifaddrs *ifs = nullptr;
-        if (!getifaddrs(&ifs)) {
-            std::vector<std::string> seen;
-            for (ifaddrs *i = ifs; i; i = i->ifa_next) {
-                if (!i->ifa_addr || (i->ifa_flags & IFF_LOOPBACK) || !(i->ifa_flags & IFF_UP) || (i->ifa_addr->sa_family != AF_INET && i->ifa_addr->sa_family != AF_INET6)) continue;
-                bool dup = false; for (auto &s : seen) if (s == i->ifa_name) dup = true;
-                if (dup) continue;
-                seen.push_back(i->ifa_name);
-                rnr_result r; r.name = i->ifa_name; r.cls = nla_service_class; r.ns = NS_NLA;
-                /* NLA_BLOB: { header { type, dwSize, nextOffset }, data } -- NLA_INTERFACE then NLA_CONNECTIVITY */
-                std::string an = i->ifa_name;
-                size_t s1 = 12 + 8 + an.size() + 1; s1 = (s1 + 7) & ~(size_t)7;
-                size_t s2 = 12 + 8;
-                r.blob.assign(s1 + s2, 0);
-                DWORD *h1 = (DWORD *)r.blob.data();
-                h1[0] = 1 /* NLA_INTERFACE */; h1[1] = (DWORD)s1; h1[2] = (DWORD)s1;
-                h1[3] = 6 /* dwType: ethernet */; h1[4] = 1000000; /* dwSpeed, kbit */
-                memcpy(r.blob.data() + 20, an.c_str(), an.size() + 1);
-                DWORD *h2 = (DWORD *)(r.blob.data() + s1);
-                h2[0] = 4 /* NLA_CONNECTIVITY */; h2[1] = (DWORD)s2; h2[2] = 0;
-                h2[3] = 2 /* NLA_NETWORK_UNMANAGED */; h2[4] = 0 /* NLA_INTERNET_UNKNOWN */;
-                l->results.push_back(r);
-            }
-            freeifaddrs(ifs);
+        /* the connected adapters with an address (bug: also those without a carrier), Internet as iphlpapi and the
+         * Network List Manager report it (netlist.h; bug: always unknown) */
+        for (const tt_netlist_if &i : tt_netlist_connected()) {
+            if (!i.has_addr) continue;
+            rnr_result r; r.name = i.name; r.cls = nla_service_class; r.ns = NS_NLA;
+            /* NLA_BLOB: { header { type, dwSize, nextOffset }, data } -- NLA_INTERFACE then NLA_CONNECTIVITY */
+            const std::string &an = i.name;
+            size_t s1 = 12 + 8 + an.size() + 1; s1 = (s1 + 7) & ~(size_t)7;
+            size_t s2 = 12 + 8;
+            r.blob.assign(s1 + s2, 0);
+            DWORD *h1 = (DWORD *)r.blob.data();
+            h1[0] = 1 /* NLA_INTERFACE */; h1[1] = (DWORD)s1; h1[2] = (DWORD)s1;
+            h1[3] = (DWORD)i.iftype; h1[4] = 1000000; /* dwSpeed, kbit */
+            memcpy(r.blob.data() + 20, an.c_str(), an.size() + 1);
+            DWORD *h2 = (DWORD *)(r.blob.data() + s1);
+            h2[0] = 3 /* NLA_CONNECTIVITY (bug: 4, NLA_ICS) */; h2[1] = (DWORD)s2; h2[2] = 0;
+            h2[3] = 2 /* NLA_NETWORK_UNMANAGED */; h2[4] = (i.connectivity & TT_NLM_INTERNET) ? 2 /* NLA_INTERNET_YES */ : 1 /* NLA_INTERNET_NO */;
+            l->results.push_back(r);
         }
     } else if ((guid_eq(cls, svcid_hostname) || guid_eq(cls, svcid_inet_hostaddrbyname) || guid_eq(cls, svcid_inet_hostaddrbyinetstring)) && (ns == NS_ALL || ns == NS_DNS)) {
         char host[256] = "";

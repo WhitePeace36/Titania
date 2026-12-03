@@ -1,5 +1,6 @@
 /* ws2_32_ext.cpp: extension functions (AcceptEx & co, WSAIoctl), WSAEventSelect, the catalog (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
+#include "netlist.h"
 
 /* ------------------------------------------------------------------ extension functions */
 
@@ -211,7 +212,6 @@ static const struct { WS_GUID g; void *fn; } ext_fns[] = {
     { { 0x18c76f85, 0xdc66, 0x4964, { 0x97, 0x2e, 0x23, 0xc2, 0x72, 0x38, 0x31, 0x2b } }, (void *)tt_WSAPoll },
 };
 
-void tt_iphlp_on_addr_change(void (*fn)(void *), void *ctx);   /* iphlpapi.cpp: once, at the next change */
 /* IP Helper saw an address change: the socket's SIO_ADDRESS_LIST_CHANGE requests complete */
 static void addr_changed(void *p)
 {
@@ -413,16 +413,20 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         if (getifaddrs(&ifs)) return fail();
         std::vector<sockaddr_storage> addrs;
         for (ifaddrs *i = ifs; i; i = i->ifa_next)
-            if (i->ifa_addr && i->ifa_addr->sa_family == r.s->family && (i->ifa_flags & IFF_UP) && !(i->ifa_flags & IFF_LOOPBACK)) {
+            /* connected adapters only: up with a carrier (bug: an up adapter without one, a docker0 or an unplugged
+             * port, was listed; Windows reports a disconnected adapter's addresses nowhere, netlist.h) */
+            if (i->ifa_addr && i->ifa_addr->sa_family == r.s->family && (i->ifa_flags & IFF_UP) && (i->ifa_flags & IFF_RUNNING) && !(i->ifa_flags & IFF_LOOPBACK)) {
                 sockaddr_storage ss = {}; memcpy(&ss, i->ifa_addr, r.s->family == AF_INET6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in)); addrs.push_back(ss);
             }
         freeifaddrs(ifs);
         int alen = r.s->family == AF_INET6 ? 28 : 16;
-        DWORD need = (DWORD)(8 + addrs.size() * (sizeof(WS_SOCKET_ADDRESS) + alen));
+        /* SOCKET_ADDRESS_LIST: the count, then the array at pointer alignment (bug: at 8, so 32-bit programs read
+         * the count's padding as the first pointer) */
+        DWORD need = (DWORD)(sizeof(void *) + addrs.size() * (sizeof(WS_SOCKET_ADDRESS) + alen));
         *ret = need;
         if (!out || outl < need) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         *(INT *)out = (INT)addrs.size();
-        WS_SOCKET_ADDRESS *sa = (WS_SOCKET_ADDRESS *)((char *)out + 8);
+        WS_SOCKET_ADDRESS *sa = (WS_SOCKET_ADDRESS *)((char *)out + sizeof(void *));
         char *data = (char *)(sa + addrs.size());
         for (size_t i = 0; i < addrs.size(); i++) {
             int l = alen; addr_out(&addrs[i], (socklen_t)alen, data, &l);
