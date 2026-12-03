@@ -1,0 +1,530 @@
+/*
+ * The classic event log (advapi32): RegisterEventSource/ReportEvent write records that OpenEventLog/ReadEventLog,
+ * GetNumberOfEventLogRecords, GetOldestEventLogRecord and ClearEventLog see, in every process of the prefix.
+ *
+ * Each log is a file in Windows' own legacy format (.evt: ELF_LOGFILE_HEADER, EVENTLOGRECORDs, the
+ * end-of-file record), $PREFIX/eventlog/<log>.evt. A writer appends under an exclusive flock and writes the
+ * header last; readers take a shared one. The log keeps to its MaxSize and Retention (the log's registry key;
+ * Windows' defaults 20 MiB, overwrite as needed) by dropping its oldest records; the records never wrap
+ * around inside the file (the front is reclaimed instead). Record numbers start at 1 and go on across
+ * ClearEventLog, as on Vista and later; ClearEventLog's backup is a .evt of its own. Every record read is
+ * checked (lengths at both ends, signature, number, bounds), and a damaged header is never wiped (see
+ * LogFile::open). Each handle remembers where its next record is, so reading costs the records read.
+ *
+ * Which log: Application, System and Security always exist, as do the logs under
+ * HKLM\SYSTEM\CurrentControlSet\Services\EventLog. A source is found in the log whose key has a subkey of its
+ * name; a log's own name is that log; anything else is the Application log (Windows' rule for unknown
+ * sources and for OpenEventLog of a log that does not exist). A handle of either function can report and
+ * read; DeregisterEventSource and CloseEventLog close either. Strings are stored in UTF-16; the A functions
+ * convert to and from the ANSI code page (ReadEventLogA rebuilds each record with ANSI strings). The
+ * service's message files (EventMessageFile) are not read: nothing here formats messages.
+ */
+#include "titania.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#include <string>
+#include <vector>
+
+namespace {
+#pragma pack(push, 4)
+struct ELFHDR { DWORD HeaderSize, Signature, MajorVersion, MinorVersion, StartOffset, EndOffset, CurrentRecordNumber, OldestRecordNumber,
+                MaxSize, Flags, Retention, EndHeaderSize; };
+struct ELFEOF { DWORD RecordSizeBeginning, One, Two, Three, Four, BeginRecord, EndRecord, CurrentRecordNumber, OldestRecordNumber, RecordSizeEnd; };
+struct EVREC { DWORD Length, Reserved, RecordNumber, TimeGenerated, TimeWritten, EventID; WORD EventType, NumStrings, EventCategory, ReservedFlags;
+               DWORD ClosingRecordNumber, StringOffset, UserSidLength, UserSidOffset, DataLength, DataOffset; };
+#pragma pack(pop)
+static_assert(sizeof(ELFHDR) == 48 && sizeof(ELFEOF) == 40 && sizeof(EVREC) == 56, "Windows' layouts");
+const DWORD LFLE = 0x654c664c;   /* "LfLe" */
+enum { SEQUENTIAL = 1, SEEK = 2, FORWARDS = 4, BACKWARDS = 8 };
+enum { ERROR_HANDLE_EOF_ = 38, ERROR_ALREADY_EXISTS_ = 183, ERROR_FILE_EXISTS_ = 80, RPC_S_SERVER_UNAVAILABLE_ = 1722 };
+
+template <class F> F lookup(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
+std::u16string lower(std::u16string s) { for (auto &c : s) if (c >= 'A' && c <= 'Z') c = (char16_t)(c + 32); return s; }
+
+/* ------------------------------------------------------------------ which log */
+typedef LONG (WINAPI *RegOpenKeyExW_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+typedef LONG (WINAPI *RegEnumKeyExW_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
+typedef LONG (WINAPI *RegCloseKey_t)(HANDLE);
+const char16_t *const SVC = u"SYSTEM\\CurrentControlSet\\Services\\EventLog";
+HANDLE HKLM_() { return (HANDLE)(intptr_t)(int32_t)0x80000002; }
+std::vector<std::u16string> registry_logs()
+{
+    std::vector<std::u16string> out;
+    auto open = lookup<RegOpenKeyExW_t>("advapi32", "RegOpenKeyExW");
+    auto en = lookup<RegEnumKeyExW_t>("advapi32", "RegEnumKeyExW");
+    auto close = lookup<RegCloseKey_t>("advapi32", "RegCloseKey");
+    HANDLE k = nullptr;
+    if (!open || !en || !close || open(HKLM_(), (const WCHAR *)SVC, 0, 0x20019 /* KEY_READ */, &k)) return out;
+    WCHAR name[256];
+    for (DWORD i = 0;; i++) { DWORD n = 256; if (en(k, i, name, &n, NULL, NULL, NULL, NULL)) break; out.push_back(std::u16string((const char16_t *)name, n)); }
+    close(k);
+    return out;
+}
+bool log_has_source(const std::u16string &log, const std::u16string &src)
+{
+    auto open = lookup<RegOpenKeyExW_t>("advapi32", "RegOpenKeyExW");
+    auto close = lookup<RegCloseKey_t>("advapi32", "RegCloseKey");
+    std::u16string path = std::u16string(SVC) + u"\\" + log + u"\\" + src;
+    HANDLE k = nullptr;
+    if (!open || !close || open(HKLM_(), (const WCHAR *)path.c_str(), 0, 0x20019, &k)) return false;
+    close(k);
+    return true;
+}
+/* the log a name (a source or a log) writes to and reads from, as its canonical file name */
+std::string log_of(const std::u16string &name)
+{
+    static const char16_t *const builtin[] = { u"Application", u"System", u"Security" };
+    std::vector<std::u16string> logs = registry_logs();
+    for (const char16_t *b : builtin) { bool seen = false; for (auto &l : logs) seen |= lower(l) == lower(b); if (!seen) logs.push_back(b); }
+    for (auto &l : logs) if (lower(l) == lower(name)) { tt::U8 u((const WCHAR *)l.c_str()); return u.c_str(); }
+    for (auto &l : logs) if (log_has_source(l, name)) { tt::U8 u((const WCHAR *)l.c_str()); return u.c_str(); }
+    return "Application";
+}
+/* a server name: NULL, empty or this computer are local */
+bool local_server(const char16_t *s)
+{
+    if (!s || !*s) return true;
+    while (*s == '\\') s++;
+    typedef BOOL (WINAPI *gcn_t)(WCHAR *, DWORD *);
+    WCHAR me[64]; DWORD n = 64;
+    auto gcn = lookup<gcn_t>("kernel32", "GetComputerNameW");
+    if (!gcn || !gcn(me, &n)) return false;
+    return lower(s) == lower(std::u16string((const char16_t *)me, n));
+}
+
+/* the log's size limit and what may be overwritten (the log's key: MaxSize, Retention), as Windows reads them:
+ * 20 MiB and "overwrite as needed" when unset; the size in 64 KiB steps, at least 64 KiB, at most 1 GiB here
+ * (offsets in the file are DWORDs) */
+void log_limits(const std::string &log, DWORD *max, DWORD *retention)
+{
+    *max = 20u << 20; *retention = 0;
+    typedef LONG (WINAPI *qv_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, void *, DWORD *);
+    auto open = lookup<RegOpenKeyExW_t>("advapi32", "RegOpenKeyExW");
+    auto qv = lookup<qv_t>("advapi32", "RegQueryValueExW");
+    auto close = lookup<RegCloseKey_t>("advapi32", "RegCloseKey");
+    tt::U16 l(log.c_str());
+    std::u16string path = std::u16string(SVC) + u"\\" + (const char16_t *)l.c_str();
+    HANDLE k = nullptr;
+    if (open && qv && close && !open(HKLM_(), (const WCHAR *)path.c_str(), 0, 0x20019, &k)) {
+        DWORD v, t, n = 4;
+        if (!qv(k, (const WCHAR *)u"MaxSize", NULL, &t, &v, &n) && t == 4 /* REG_DWORD */ && n == 4) *max = v;
+        n = 4;
+        if (!qv(k, (const WCHAR *)u"Retention", NULL, &t, &v, &n) && t == 4 && n == 4) *retention = v;
+        close(k);
+    }
+    *max &= ~0xFFFFu;
+    if (*max < 0x10000) *max = 0x10000;
+    if (*max > (1u << 30)) *max = 1u << 30;
+}
+
+/* ------------------------------------------------------------------ the file */
+std::string path_of(const std::string &log)
+{
+    std::string dir = std::string(tt_prefix) + "/eventlog";
+    mkdir(dir.c_str(), 0700);
+    std::string f;
+    for (char c : log) f += (c == '/' || c == '\\' || c == '.') ? '_' : c;
+    return dir + "/" + f + ".evt";
+}
+bool pread_all(int fd, void *p, size_t n, uint64_t at) { size_t d = 0; while (d < n) { ssize_t k = pread(fd, (char *)p + d, n - d, (off_t)(at + d)); if (k < 0 && errno == EINTR) continue; if (k <= 0) return false; d += (size_t)k; } return true; }
+bool pwrite_all(int fd, const void *p, size_t n, uint64_t at) { size_t d = 0; while (d < n) { ssize_t k = pwrite(fd, (const char *)p + d, n - d, (off_t)(at + d)); if (k < 0 && errno == EINTR) continue; if (k <= 0) return false; d += (size_t)k; } return true; }
+ELFEOF eof_of(const ELFHDR &h) { return { 40, 0x11111111, 0x22222222, 0x33333333, 0x44444444, h.StartOffset, h.EndOffset, h.CurrentRecordNumber, h.OldestRecordNumber, 40 }; }
+const DWORD MAX_RECORD = 0x40000;   /* one record at most (the strings' 31,839-character limit allows ~64 KiB each) */
+enum { ERROR_EVENTLOG_FILE_CORRUPT_ = 1500, ERROR_LOG_FILE_FULL_ = 1502 };
+/* the header as one the file can hold: its fields agree with each other and the file's size */
+bool header_ok(const ELFHDR &h, uint64_t size)
+{
+    return h.HeaderSize == 48 && h.Signature == LFLE && h.EndHeaderSize == 48 && h.StartOffset >= 48 && h.StartOffset <= h.EndOffset &&
+           (uint64_t)h.EndOffset + sizeof(ELFEOF) <= size && h.OldestRecordNumber <= h.CurrentRecordNumber && h.OldestRecordNumber >= 1;
+}
+/* the log's file, opened and locked (shared or exclusive), its header read. An empty file gets a new header. A
+ * header that is not right is never wiped: readers fail (ERROR_EVENTLOG_FILE_CORRUPT), a writer puts the file
+ * aside as <log>.evt.corrupt (for whoever wants to look at it) and starts a new log. */
+struct LogFile {
+    int fd = -1; ELFHDR h = {}; DWORD err = 0;
+    bool open(const std::string &log, bool exclusive, bool writer)
+    {
+        std::string path = path_of(log);
+        for (int tries = 0; tries < 8; tries++) {
+            fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+            if (fd < 0) { err = ERROR_ACCESS_DENIED; return false; }
+            while (flock(fd, LOCK_EX) < 0 && errno == EINTR) {}
+            struct stat st, ps;
+            if (fstat(fd, &st) || stat(path.c_str(), &ps) || st.st_ino != ps.st_ino) { close(); continue; }   /* put aside meanwhile: the new one */
+            if (st.st_size == 0) {
+                h = { 48, LFLE, 1, 1, 48, 48, 1, 1, 0, 0, 0, 48 };   /* new: the first record will be number 1 */
+                ELFEOF e = eof_of(h);
+                if (!pwrite_all(fd, &h, sizeof h, 0) || !pwrite_all(fd, &e, sizeof e, 48)) { close(); err = ERROR_ACCESS_DENIED; return false; }
+            } else if (!pread_all(fd, &h, sizeof h, 0) || !header_ok(h, (uint64_t)st.st_size)) {
+                if (!writer) { close(); err = ERROR_EVENTLOG_FILE_CORRUPT_; return false; }
+                TT_TRACE("event log %s: the file is damaged; kept as %s.corrupt, a new log starts\n", log.c_str(), path.c_str());
+                if (rename(path.c_str(), (path + ".corrupt").c_str())) { close(); err = ERROR_EVENTLOG_FILE_CORRUPT_; return false; }
+                close();
+                continue;
+            }
+            if (!exclusive) flock(fd, LOCK_SH);   /* (downgraded once the header is known to be there) */
+            return true;
+        }
+        err = ERROR_ACCESS_DENIED;
+        return false;
+    }
+    void close() { if (fd >= 0) { ::close(fd); fd = -1; } }
+    ~LogFile() { close(); }
+    /* the head of the record at off, if it is record num and lies inside the log */
+    bool head_at(DWORD off, DWORD num, DWORD *len)
+    {
+        DWORD v[3];
+        if (off < h.StartOffset || off >= h.EndOffset || h.EndOffset - off < sizeof(EVREC) + 4 || !pread_all(fd, v, sizeof v, off)) return false;
+        if (v[0] < sizeof(EVREC) + 4 || v[0] % 4 || v[0] > MAX_RECORD || v[0] > h.EndOffset - off || v[1] != LFLE || v[2] != num) return false;
+        *len = v[0];
+        return true;
+    }
+    /* the whole record at off (record num): its closing length must match too */
+    bool record_at(DWORD off, DWORD num, std::vector<uint8_t> *out)
+    {
+        DWORD len;
+        if (!head_at(off, num, &len)) return false;
+        out->resize(len);
+        if (!pread_all(fd, out->data(), len, off)) return false;
+        DWORD tail; memcpy(&tail, out->data() + len - 4, 4);
+        return tail == len;
+    }
+    /* the offset of record num, walking from a known record (from, at) or from the oldest; false: damaged */
+    bool locate(DWORD num, DWORD from, DWORD at, DWORD *off)
+    {
+        DWORD len;
+        if (!(from >= h.OldestRecordNumber && from < h.CurrentRecordNumber && head_at(at, from, &len))) { from = h.OldestRecordNumber; at = h.StartOffset; }
+        while (from < num) { if (!head_at(at, from, &len)) return false; at += len; from++; }
+        while (from > num) {   /* back: the closing length of the record before */
+            DWORD tail;
+            if (at < h.StartOffset + sizeof(EVREC) + 4 || !pread_all(fd, &tail, 4, at - 4) || tail > at - h.StartOffset) return false;
+            at -= tail; from--;
+            if (!head_at(at, from, &len) || len != tail) return false;
+        }
+        *off = at;
+        return true;
+    }
+    bool put_header(const ELFHDR &n)
+    {
+        ELFEOF e = eof_of(n);
+        return pwrite_all(fd, &e, sizeof e, n.EndOffset) && pwrite_all(fd, &n, sizeof n, 0);
+    }
+    /* a record at the end. A log at its size limit loses its oldest records, as far as its retention allows
+     * (0 overwrite as needed, 0xFFFFFFFF never, else only records older than that many seconds); the space
+     * they leave at the front is reclaimed (the rest moved down) once it is a quarter of the limit. The new
+     * header is written last: until then the log is what it was. */
+    DWORD append(std::vector<uint8_t> &rec, DWORD max, DWORD retention)
+    {
+        ELFHDR n = h;
+        DWORD need = (DWORD)rec.size();
+        if ((uint64_t)need + sizeof(ELFHDR) + sizeof(ELFEOF) > max) return ERROR_LOG_FILE_FULL_;
+        uint32_t now = (uint32_t)time(NULL);
+        while ((uint64_t)(n.EndOffset - n.StartOffset) + need + sizeof(ELFHDR) + sizeof(ELFEOF) > max) {
+            std::vector<uint8_t> old;
+            if (n.OldestRecordNumber == n.CurrentRecordNumber) break;
+            if (!record_at(n.StartOffset, n.OldestRecordNumber, &old)) return ERROR_EVENTLOG_FILE_CORRUPT_;
+            EVREC r; memcpy(&r, old.data(), sizeof r);
+            if (retention == 0xFFFFFFFF || (retention && now - r.TimeWritten < retention)) return ERROR_LOG_FILE_FULL_;
+            n.StartOffset += (DWORD)old.size(); n.OldestRecordNumber++;
+        }
+        if (n.StartOffset - 48 > max / 4 || n.StartOffset == n.EndOffset) {   /* reclaim the front */
+            DWORD live = n.EndOffset - n.StartOffset;
+            std::vector<uint8_t> buf(1 << 20);
+            for (DWORD d = 0; d < live;) {
+                DWORD k = live - d < buf.size() ? live - d : (DWORD)buf.size();
+                if (!pread_all(fd, buf.data(), k, n.StartOffset + d) || !pwrite_all(fd, buf.data(), k, 48 + d)) return ERROR_LOG_FILE_FULL_;
+                d += k;
+            }
+            n.StartOffset = 48; n.EndOffset = 48 + live;
+        }
+        EVREC r; memcpy(&r, rec.data(), sizeof r);
+        r.RecordNumber = n.CurrentRecordNumber;
+        memcpy(rec.data(), &r, sizeof r);
+        DWORD at = n.EndOffset;
+        n.EndOffset += need;
+        n.CurrentRecordNumber++;
+        n.MaxSize = max; n.Retention = retention;
+        if (!pwrite_all(fd, rec.data(), rec.size(), at) || !put_header(n)) return ERROR_LOG_FILE_FULL_;
+        if (ftruncate(fd, (off_t)n.EndOffset + (off_t)sizeof(ELFEOF))) {}   /* (the space reclaimed) */
+        h = n;
+        return 0;
+    }
+};
+
+/* ------------------------------------------------------------------ records */
+void put(std::vector<uint8_t> &v, const void *p, size_t n) { v.insert(v.end(), (const uint8_t *)p, (const uint8_t *)p + n); }
+void put_str16(std::vector<uint8_t> &v, const char16_t *s) { put(v, s, (std::char_traits<char16_t>::length(s) + 1) * 2); }
+void put_stra(std::vector<uint8_t> &v, const char16_t *s) { tt::A8 a((const WCHAR *)s); const char *c = a.c_str() ? a.c_str() : ""; put(v, c, strlen(c) + 1); }
+void align4(std::vector<uint8_t> &v) { while (v.size() % 4) v.push_back(0); }
+/* one record: the fixed part, the source and computer names, the SID, the strings, the data, the closing length */
+std::vector<uint8_t> build(bool ansi, const EVREC &base, const char16_t *source, const char16_t *computer, const uint8_t *sid, DWORD sidlen,
+                           const std::vector<std::u16string> &strs, const uint8_t *data, DWORD dlen)
+{
+    std::vector<uint8_t> v(sizeof(EVREC));
+    EVREC r = base;
+    if (ansi) { put_stra(v, source); put_stra(v, computer); } else { put_str16(v, source); put_str16(v, computer); }
+    align4(v);
+    r.UserSidLength = sidlen; r.UserSidOffset = sidlen ? (DWORD)v.size() : 0;
+    if (sidlen) put(v, sid, sidlen);
+    r.StringOffset = (DWORD)v.size(); r.NumStrings = (WORD)strs.size();
+    for (auto &s : strs) if (ansi) put_stra(v, s.c_str()); else put_str16(v, s.c_str());
+    r.DataLength = dlen; r.DataOffset = (DWORD)v.size();
+    if (dlen) put(v, data, dlen);
+    align4(v);
+    v.resize(v.size() + 4);
+    r.Length = (DWORD)v.size(); r.Reserved = LFLE;
+    memcpy(v.data(), &r, sizeof r);
+    memcpy(v.data() + v.size() - 4, &r.Length, 4);
+    return v;
+}
+/* a part [off, off + len) inside n bytes, written so no sum can wrap (32-bit size_t included) */
+bool inside(size_t n, DWORD off, DWORD len) { return off <= n && len <= n - off; }
+/* a stored (UTF-16) record taken apart again: false when it is malformed */
+bool parse(const std::vector<uint8_t> &v, EVREC *r, std::u16string *src, std::u16string *comp, std::vector<std::u16string> *strs)
+{
+    if (v.size() < sizeof(EVREC) + 4) return false;
+    memcpy(r, v.data(), sizeof *r);
+    size_t end = v.size() - 4;   /* (the closing length is no part's) */
+    auto str_at = [&](size_t at, std::u16string *out) -> size_t {
+        out->clear();
+        while (at + 2 <= end) { char16_t c; memcpy(&c, &v[at], 2); at += 2; if (!c) return at; *out += c; }
+        return 0;
+    };
+    size_t at = str_at(sizeof(EVREC), src);
+    if (!at || !(at = str_at(at, comp))) return false;
+    if (r->StringOffset < sizeof(EVREC) || !inside(end, r->StringOffset, 0) || (r->UserSidLength && !inside(end, r->UserSidOffset, r->UserSidLength)) ||
+        !inside(end, r->DataOffset, r->DataLength))
+        return false;
+    at = r->StringOffset;
+    for (WORD i = 0; i < r->NumStrings; i++) { std::u16string s; if (!(at = str_at(at, &s))) return false; strs->push_back(s); }
+    return true;
+}
+bool to_ansi(const std::vector<uint8_t> &v, std::vector<uint8_t> *out)
+{
+    EVREC r; std::u16string src, comp; std::vector<std::u16string> strs;
+    if (!parse(v, &r, &src, &comp, &strs)) return false;
+    *out = build(true, r, src.c_str(), comp.c_str(), r.UserSidLength ? v.data() + r.UserSidOffset : nullptr, r.UserSidLength, strs,
+                 r.DataLength ? v.data() + r.DataOffset : nullptr, r.DataLength);
+    return true;
+}
+
+/* ------------------------------------------------------------------ handles */
+/* a handle: its log, its source name, its read position (the next record and where it was: checked before use,
+ * so a log that changed underneath is walked again instead of trusted) and its limits */
+struct EvHandle {
+    std::string log; std::u16string source; DWORD max = 0, retention = 0;
+    int refs = 1;                                  /* the handle list's, and each call's (under lock) */
+    pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER; /* the read position */
+    bool started = false; DWORD next = 0, next_off = 0;
+};
+std::vector<EvHandle *> handles;
+pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* the handle list; the files' own flock orders processes */
+/* a handle in use: a CloseEventLog meanwhile cannot free it */
+struct Use {
+    EvHandle *e = nullptr;
+    explicit Use(HANDLE h) { tt::ScopedLock l(lock); for (EvHandle *x : handles) if (x == (EvHandle *)h) { e = x; e->refs++; break; } }
+    ~Use() { if (!e) return; bool last; { tt::ScopedLock l(lock); last = !--e->refs; } if (last) delete e; }
+    Use(const Use &) = delete;
+};
+HANDLE open_handle(const char16_t *server, const char16_t *name)
+{
+    if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if (!local_server(server)) { tt_set_last_error(RPC_S_SERVER_UNAVAILABLE_); return NULL; }
+    EvHandle *e = new EvHandle();
+    e->source = name;
+    e->log = log_of(e->source);
+    log_limits(e->log, &e->max, &e->retention);
+    int fd = ::open(path_of(e->log).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);   /* (the store must be writable) */
+    if (fd < 0) { delete e; tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
+    ::close(fd);
+    tt::ScopedLock l(lock);
+    handles.push_back(e);
+    return (HANDLE)e;
+}
+BOOL close_handle(HANDLE h)
+{
+    EvHandle *gone = nullptr;
+    bool found = false;
+    {
+        tt::ScopedLock l(lock);
+        for (size_t i = 0; i < handles.size(); i++)
+            if (handles[i] == (EvHandle *)h) { EvHandle *e = handles[i]; handles.erase(handles.begin() + (long)i); found = true; if (!--e->refs) gone = e; break; }
+    }
+    if (!found) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    delete gone;   /* (a call still using it frees it when it ends) */
+    return TRUE;
+}
+BOOL report(HANDLE h, WORD type, WORD cat, DWORD id, const void *sid, const std::vector<std::u16string> &strs, DWORD dlen, const void *data)
+{
+    Use u(h);
+    EvHandle *e = u.e;
+    if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    DWORD sidlen = 0;
+    if (sid) {
+        const uint8_t *s = (const uint8_t *)sid;
+        if (s[0] != 1 || s[1] > 15) { tt_set_last_error(1337 /* ERROR_INVALID_SID */); return FALSE; }
+        sidlen = 8 + 4u * s[1];
+    }
+    /* Windows' limits: 31,839 characters a string; here also a record of at most 256 KiB (a bigger one could
+     * not be read back) */
+    uint64_t total = sizeof(EVREC) + sidlen + (uint64_t)dlen + 512;
+    for (auto &s : strs) { if (s.size() > 31839) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } total += (s.size() + 1) * 2; }
+    if (dlen > MAX_RECORD || total > MAX_RECORD) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    switch (type) {   /* any other type is recorded as EVENTLOG_SUCCESS (Vista and later) */
+    case 0: case 1: case 2: case 4: case 8: case 0x10: break;
+    default: type = 0;
+    }
+    typedef BOOL (WINAPI *gcn_t)(WCHAR *, DWORD *);
+    WCHAR comp[64] = { 0 }; DWORD cn = 64;
+    if (auto gcn = lookup<gcn_t>("kernel32", "GetComputerNameW")) gcn(comp, &cn);
+    EVREC r = {};
+    r.TimeGenerated = r.TimeWritten = (DWORD)time(NULL);
+    r.EventID = id; r.EventType = type; r.EventCategory = cat;
+    std::vector<uint8_t> rec = build(false, r, e->source.c_str(), (const char16_t *)comp, (const uint8_t *)sid, sidlen, strs, (const uint8_t *)data, dlen);
+    LogFile f;
+    if (!f.open(e->log, true, true)) { tt_set_last_error(f.err); return FALSE; }
+    if (DWORD err = f.append(rec, e->max, e->retention)) { tt_set_last_error(err); return FALSE; }
+    if (tt_debug) { tt::U8 s((const WCHAR *)e->source.c_str()); tt_log("event log %s: %s, type %u, id %#x, %u strings\n", e->log.c_str(), s.c_str(), type, id, (unsigned)strs.size()); }
+    return TRUE;
+}
+/* ReadEventLog: as many whole records as fit, from the handle's position (sequential) or a record number (seek);
+ * only the records read are read from the file */
+BOOL read_log(HANDLE h, DWORD flags, DWORD offset, void *buf, DWORD size, DWORD *read, DWORD *needed, bool ansi)
+{
+    /* Windows' order of checks (Wine's tests): the flags, the pointers, then the handle */
+    bool seq = flags & SEQUENTIAL, seek = flags & SEEK, fwd = flags & FORWARDS, back = flags & BACKWARDS;
+    if (seq == seek || fwd == back || (flags & ~15u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!buf || !read || !needed) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    Use u(h);
+    EvHandle *e = u.e;
+    if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt::ScopedLock pl(e->m);
+    LogFile f;
+    if (!f.open(e->log, false, false)) { tt_set_last_error(f.err); return FALSE; }
+    DWORD oldest = f.h.OldestRecordNumber, end = f.h.CurrentRecordNumber;   /* records [oldest, end) */
+    DWORD at;
+    if (seek) {
+        if (offset < oldest || offset >= end) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        at = offset;
+    } else {
+        at = e->started ? e->next : fwd ? oldest : end - 1;   /* (the position is fixed by the first record read) */
+        if (at < oldest && fwd) at = oldest;   /* the oldest went (cleared, overwritten) */
+    }
+    if (at < oldest || at >= end) { tt_set_last_error(ERROR_HANDLE_EOF_); return FALSE; }
+    DWORD off;
+    if (!f.locate(at, e->started ? e->next : 0, e->next_off, &off)) { tt_set_last_error(ERROR_EVENTLOG_FILE_CORRUPT_); return FALSE; }
+    DWORD done = 0, r = at;
+    std::vector<uint8_t> v, a;
+    for (;;) {
+        if (!f.record_at(off, r, &v)) { if (done) break; tt_set_last_error(ERROR_EVENTLOG_FILE_CORRUPT_); return FALSE; }
+        if (ansi && !to_ansi(v, &a)) { if (done) break; tt_set_last_error(ERROR_EVENTLOG_FILE_CORRUPT_); return FALSE; }
+        const std::vector<uint8_t> &out = ansi ? a : v;
+        if (out.size() > size - done) {
+            if (!done) { *read = 0; *needed = (DWORD)out.size(); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); e->started = true; e->next = r; e->next_off = off; return FALSE; }
+            break;
+        }
+        memcpy((uint8_t *)buf + done, out.data(), out.size());
+        done += (DWORD)out.size();
+        if (fwd) { off += (DWORD)v.size(); if (++r >= end) break; }
+        else { if (r-- == oldest) break; DWORD tail; if (!pread_all(f.fd, &tail, 4, off - 4) || tail > off - f.h.StartOffset) break; off -= tail; }
+    }
+    e->started = true; e->next = r; e->next_off = off;
+    *read = done; *needed = 0;
+    return TRUE;
+}
+}
+
+static WINAPI HANDLE tt_RegisterEventSourceW(const WCHAR *server, const WCHAR *source) { return open_handle((const char16_t *)server, (const char16_t *)source); }
+static WINAPI HANDLE tt_RegisterEventSourceA(const char *server, const char *source)
+{
+    tt::A16 s(server), n(source);
+    return open_handle(server ? (const char16_t *)s.c_str() : nullptr, source ? (const char16_t *)n.c_str() : nullptr);
+}
+static WINAPI HANDLE tt_OpenEventLogW(const WCHAR *server, const WCHAR *log) { return open_handle((const char16_t *)server, (const char16_t *)log); }
+static WINAPI HANDLE tt_OpenEventLogA(const char *server, const char *log)
+{
+    tt::A16 s(server), n(log);
+    return open_handle(server ? (const char16_t *)s.c_str() : nullptr, log ? (const char16_t *)n.c_str() : nullptr);
+}
+static WINAPI BOOL tt_DeregisterEventSource(HANDLE h) { return close_handle(h); }
+static WINAPI BOOL tt_CloseEventLog(HANDLE h) { return close_handle(h); }
+static WINAPI BOOL tt_ReportEventW(HANDLE h, WORD type, WORD cat, DWORD id, void *sid, WORD n, DWORD dlen, const WCHAR **strs, void *data)
+{
+    if ((n && !strs) || (dlen && !data)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::vector<std::u16string> v;
+    for (WORD i = 0; i < n; i++) v.push_back(strs[i] ? (const char16_t *)strs[i] : u"");
+    return report(h, type, cat, id, sid, v, dlen, data);
+}
+static WINAPI BOOL tt_ReportEventA(HANDLE h, WORD type, WORD cat, DWORD id, void *sid, WORD n, DWORD dlen, const char **strs, void *data)
+{
+    if ((n && !strs) || (dlen && !data)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::vector<std::u16string> v;
+    for (WORD i = 0; i < n; i++) { tt::A16 w(strs[i] ? strs[i] : ""); v.push_back(w.c_str() ? (const char16_t *)w.c_str() : u""); }
+    return report(h, type, cat, id, sid, v, dlen, data);
+}
+static WINAPI BOOL tt_ReadEventLogW(HANDLE h, DWORD flags, DWORD off, void *buf, DWORD n, DWORD *read, DWORD *needed) { return read_log(h, flags, off, buf, n, read, needed, false); }
+static WINAPI BOOL tt_ReadEventLogA(HANDLE h, DWORD flags, DWORD off, void *buf, DWORD n, DWORD *read, DWORD *needed) { return read_log(h, flags, off, buf, n, read, needed, true); }
+/* the pointer first, then the handle (Wine's tests record Windows' order) */
+static BOOL counts(HANDLE h, DWORD *out, bool oldest)
+{
+    if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    Use u(h);
+    if (!u.e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    LogFile f;
+    if (!f.open(u.e->log, false, false)) { tt_set_last_error(f.err); return FALSE; }
+    DWORD n = f.h.CurrentRecordNumber - f.h.OldestRecordNumber;
+    *out = !oldest ? n : n ? f.h.OldestRecordNumber : 0;   /* an empty log has no oldest record */
+    return TRUE;
+}
+static WINAPI BOOL tt_GetNumberOfEventLogRecords(HANDLE h, DWORD *count) { return counts(h, count, false); }
+static WINAPI BOOL tt_GetOldestEventLogRecord(HANDLE h, DWORD *oldest) { return counts(h, oldest, true); }
+/* the backup is the log as a .evt of its own (header, the records, the end record); an existing file is not
+ * replaced (ERROR_ALREADY_EXISTS) */
+static BOOL clear_log(HANDLE h, const char16_t *backup)
+{
+    Use u(h);
+    EvHandle *e = u.e;
+    if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    LogFile f;
+    if (!f.open(e->log, true, true)) { tt_set_last_error(f.err); return FALSE; }
+    if (backup) {
+        typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+        typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
+        typedef BOOL (WINAPI *ch_t)(HANDLE);
+        auto cf = lookup<cf_t>("kernel32", "CreateFileW"); auto wf = lookup<wf_t>("kernel32", "WriteFile"); auto ch = lookup<ch_t>("kernel32", "CloseHandle");
+        HANDLE b = cf((const WCHAR *)backup, 0x40000000 /* GENERIC_WRITE */, 0, NULL, 1 /* CREATE_NEW */, 0x80, NULL);
+        if (b == (HANDLE)(intptr_t)-1) { if (tt_get_last_error() == ERROR_FILE_EXISTS_) tt_set_last_error(ERROR_ALREADY_EXISTS_); return FALSE; }
+        ELFHDR bh = f.h;
+        DWORD live = f.h.EndOffset - f.h.StartOffset;
+        bh.StartOffset = 48; bh.EndOffset = 48 + live;
+        ELFEOF be = eof_of(bh);
+        DWORD w = 0;
+        bool ok = wf(b, &bh, sizeof bh, &w, NULL) && w == sizeof bh;
+        std::vector<uint8_t> buf(1 << 20);
+        for (DWORD d = 0; ok && d < live;) {
+            DWORD k = live - d < buf.size() ? live - d : (DWORD)buf.size();
+            ok = pread_all(f.fd, buf.data(), k, f.h.StartOffset + d) && wf(b, buf.data(), k, &w, NULL) && w == k;
+            d += k;
+        }
+        ok = ok && wf(b, &be, sizeof be, &w, NULL) && w == sizeof be;
+        ch(b);
+        if (!ok) { tt_set_last_error(29 /* ERROR_WRITE_FAULT */); return FALSE; }
+    }
+    ELFHDR n = f.h;
+    n.StartOffset = n.EndOffset = 48;
+    n.OldestRecordNumber = n.CurrentRecordNumber;   /* numbers go on, as on Vista and later */
+    if (!f.put_header(n) || ftruncate(f.fd, 48 + sizeof(ELFEOF))) { tt_set_last_error(29); return FALSE; }
+    return TRUE;
+}
+static WINAPI BOOL tt_ClearEventLogW(HANDLE h, const WCHAR *backup) { return clear_log(h, (const char16_t *)backup); }
+static WINAPI BOOL tt_ClearEventLogA(HANDLE h, const char *backup) { tt::A16 b(backup); return clear_log(h, backup ? (const char16_t *)b.c_str() : nullptr); }
+
+TT_EXPORTS("advapi32", eventlog,
+    TT_X(RegisterEventSourceW), TT_X(RegisterEventSourceA), TT_X(DeregisterEventSource), TT_X(ReportEventW), TT_X(ReportEventA),
+    TT_X(OpenEventLogW), TT_X(OpenEventLogA), TT_X(CloseEventLog), TT_X(ReadEventLogW), TT_X(ReadEventLogA),
+    TT_X(GetNumberOfEventLogRecords), TT_X(GetOldestEventLogRecord), TT_X(ClearEventLogW), TT_X(ClearEventLogA))

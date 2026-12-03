@@ -83,6 +83,7 @@ src/orpc*.cpp           ^(comlocal|marshal|comrt|xwindow|clipboard across)
 src/portal.cpp          ^(filedlg|shelldefaults|trayicon|wtsapi)
 src/trayicon.cpp        ^trayicon
 tests/fake_sni.py       ^trayicon
+src/eventlog.cpp        ^eventlog
 src/session.cpp         ^(wtsapi|gameinput_os)
 tests/fake_logind.py    ^wtsapi
 src/proclist.cpp        ^(process|shared|xwindow|steambridge|anticheat|comlocal|services)

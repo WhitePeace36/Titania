@@ -4018,9 +4018,6 @@ static WINAPI BOOL tt_IsNativeVhdBoot(BOOL *native)
 static WINAPI BOOL tt_SetProcessDEPPolicy(DWORD f) { (void)f; return TRUE; }
 static WINAPI BOOL tt_SetProcessWorkingSetSize(HANDLE h, SIZE_T a, SIZE_T b) { (void)h; (void)a; (void)b; return TRUE; }
 static WINAPI BOOL tt_SetProcessPriorityBoost(HANDLE h, BOOL b) { (void)h; (void)b; return TRUE; }
-static WINAPI HANDLE tt_RegisterEventSourceW(LPCWSTR a, LPCWSTR b) { (void)a; (void)b; return (HANDLE)0x1234; }
-static WINAPI BOOL tt_DeregisterEventSource(HANDLE h) { (void)h; return TRUE; }
-static WINAPI BOOL tt_ReportEventW(HANDLE h, WORD t, WORD c, DWORD id, void *sid, WORD n, DWORD d, LPCWSTR *s, void *raw) { (void)h; (void)t; (void)c; (void)id; (void)sid; (void)n; (void)d; (void)s; (void)raw; return TRUE; }
 static WINAPI LONG tt_EventRegister(const void *g, void *cb, void *ctx, ULONGLONG *h) { (void)g; (void)cb; (void)ctx; *h = 1; return 0; }
 static WINAPI LONG tt_EventUnregister(ULONGLONG h) { (void)h; return 0; }
 static WINAPI LONG tt_EventWriteTransfer(ULONGLONG h, const void *d, const void *a, const void *r, ULONG n, void *data) { (void)h; (void)d; (void)a; (void)r; (void)n; (void)data; return 0; }
@@ -4070,7 +4067,7 @@ TT_EXPORTS("kernel32", k32misc,
     TT_X(RtlInitUnicodeString), TT_X(QueryThreadCycleTime), TT_X(QueryProcessCycleTime),
     TT_X(GetPhysicallyInstalledSystemMemory), TT_X(IsNativeVhdBoot), TT_X(SetProcessDEPPolicy),
     TT_X(SetProcessWorkingSetSize), TT_X(SetProcessPriorityBoost),
-    TT_X(RegisterEventSourceW), TT_X(DeregisterEventSource), TT_X(ReportEventW), TT_X(EventRegister), TT_X(EventUnregister),
+    TT_X(EventRegister), TT_X(EventUnregister),
     TT_X(EventWriteTransfer), TT_X(EventSetInformation), TT_X(EventEnabled), TT_X(EventProviderEnabled),
     TT_X(SystemFunction036), TT_X(ProcessPrng))
 

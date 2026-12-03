@@ -4188,16 +4188,6 @@ TT_EXPORTS("advapi32", hwprofile_shutdown, TT_X(GetCurrentHwProfileW), TT_X(GetC
     TT_X(InitiateSystemShutdownExA), TT_X(InitiateSystemShutdownW), TT_X(InitiateSystemShutdownA), TT_X(InitiateShutdownW),
     TT_X(InitiateShutdownA), TT_X(AbortSystemShutdownW), TT_X(AbortSystemShutdownA))
 
-/* ------------------------------------------------------------------ event log (A variants; messages go to the debug log) */
-
-static WINAPI HANDLE tt_RegisterEventSourceA(const char *server, const char *source) { (void)server; (void)source; return scm_handle('E'); }
-static WINAPI BOOL tt_ReportEventA(HANDLE h, WORD type, WORD cat, DWORD id, void *sid, WORD n, DWORD dlen, const char **strs, void *data)
-{
-    (void)h; (void)cat; (void)sid; (void)dlen; (void)data;
-    if (tt_debug) for (WORD i = 0; i < n && strs; i++) tt_log("event log (type %u, id %#x): %s\n", type, id, strs[i] ? strs[i] : "");
-    return TRUE;
-}
-
 /* ------------------------------------------------------------------ ETW (no trace sessions) */
 
 static WINAPI ULONG tt_EventWrite(ULONGLONG h, const void *desc, ULONG n, void *data) { (void)h; (void)desc; (void)n; (void)data; return 0; }
@@ -4348,7 +4338,7 @@ TT_EXPORTS("advapi32", etw_control,
     TT_X(TraceQueryInformation), TT_X(TraceMessage), TT_X(TraceMessageVa))
 
 TT_EXPORTS("advapi32", security,
-    TT_X(GetSecurityDescriptorSacl), TT_X(GetSecurityDescriptorOwner), TT_X(GetSecurityDescriptorGroup), TT_X(GetSecurityDescriptorControl), TT_X(SetSecurityDescriptorControl), TT_X(MakeSelfRelativeSD), TT_X(BuildTrusteeWithSidW), TT_X(BuildTrusteeWithNameW), TT_X(BuildExplicitAccessWithNameW), TT_X(GetTrusteeFormW), TT_X(GetTrusteeNameW), TT_X(BuildTrusteeWithSidA), TT_X(BuildTrusteeWithNameA), TT_X(BuildExplicitAccessWithNameA), TT_X(GetTrusteeFormA), TT_X(GetTrusteeNameA), TT_X(GetTrusteeTypeW), TT_X(GetTrusteeTypeA), TT_X(BuildSecurityDescriptorW), TT_X(MapGenericMask), TT_X(AccessCheck), TT_X(CreatePrivateObjectSecurity), TT_X(CreatePrivateObjectSecurityEx), TT_X(CreatePrivateObjectSecurityWithMultipleInheritance), TT_X(DestroyPrivateObjectSecurity), TT_X(GetPrivateObjectSecurity), TT_X(SetPrivateObjectSecurity), TT_X(SetPrivateObjectSecurityEx), TT_X(AccessCheckByType), TT_X(AccessCheckByTypeResultList), TT_X(AddConditionalAce), TT_X(CreateRestrictedToken), TT_X(ImpersonateAnonymousToken), TT_X(ImpersonateNamedPipeClient), TT_X(LogonUserW), TT_X(CreateProcessAsUserW), TT_X(CreateProcessWithTokenW), TT_X(LsaOpenPolicy), TT_X(LsaClose), TT_X(LsaFreeMemory), TT_X(LsaAddAccountRights), TT_X(LsaRemoveAccountRights), TT_X(LsaEnumerateAccountRights), TT_X(LsaNtStatusToWinError), TT_X(RegisterEventSourceA), TT_X(ReportEventA),
+    TT_X(GetSecurityDescriptorSacl), TT_X(GetSecurityDescriptorOwner), TT_X(GetSecurityDescriptorGroup), TT_X(GetSecurityDescriptorControl), TT_X(SetSecurityDescriptorControl), TT_X(MakeSelfRelativeSD), TT_X(BuildTrusteeWithSidW), TT_X(BuildTrusteeWithNameW), TT_X(BuildExplicitAccessWithNameW), TT_X(GetTrusteeFormW), TT_X(GetTrusteeNameW), TT_X(BuildTrusteeWithSidA), TT_X(BuildTrusteeWithNameA), TT_X(BuildExplicitAccessWithNameA), TT_X(GetTrusteeFormA), TT_X(GetTrusteeNameA), TT_X(GetTrusteeTypeW), TT_X(GetTrusteeTypeA), TT_X(BuildSecurityDescriptorW), TT_X(MapGenericMask), TT_X(AccessCheck), TT_X(CreatePrivateObjectSecurity), TT_X(CreatePrivateObjectSecurityEx), TT_X(CreatePrivateObjectSecurityWithMultipleInheritance), TT_X(DestroyPrivateObjectSecurity), TT_X(GetPrivateObjectSecurity), TT_X(SetPrivateObjectSecurity), TT_X(SetPrivateObjectSecurityEx), TT_X(AccessCheckByType), TT_X(AccessCheckByTypeResultList), TT_X(AddConditionalAce), TT_X(CreateRestrictedToken), TT_X(ImpersonateAnonymousToken), TT_X(ImpersonateNamedPipeClient), TT_X(LogonUserW), TT_X(CreateProcessAsUserW), TT_X(CreateProcessWithTokenW), TT_X(LsaOpenPolicy), TT_X(LsaClose), TT_X(LsaFreeMemory), TT_X(LsaAddAccountRights), TT_X(LsaRemoveAccountRights), TT_X(LsaEnumerateAccountRights), TT_X(LsaNtStatusToWinError),
     TT_X(OpenProcessToken), TT_X(OpenThreadToken), TT_X(DuplicateTokenEx), TT_X(DuplicateToken), TT_X(ImpersonateSelf),
     TT_X(RevertToSelf), TT_X(SetThreadToken), TT_X(ImpersonateLoggedOnUser), TT_X(GetTokenInformation), TT_X(SetTokenInformation),
     TT_X(CheckTokenMembership), TT_X(CheckTokenMembershipEx), TT_X(LookupPrivilegeValueW), TT_X(LookupPrivilegeValueA), TT_X(LookupPrivilegeNameW),

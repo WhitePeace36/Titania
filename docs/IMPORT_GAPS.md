@@ -67,7 +67,7 @@ VKD3D-Proton) not counted below).
 | 1 | kernel32 HeapDestroy keeps the heap (12), HeapLock/HeapUnlock no-ops (3) | 12 | heap internals (ntdll/kernel32 owner) |
 | 2 | user32 SetWindowRgn/GetWindowRgn(Box) (9/5), SetLayeredWindowAttributes (8), MessageBeep (10) (NotifyWinEvent/SetWinEventHook/UnhookWinEvent: done, topic 148) | 9 | window regions as Wayland input/opaque regions + alpha (wp_alpha_modifier_v1): a user32 topic |
 | 3 | shell32 Shell_NotifyIconGetRect, SHAppBarMessage, SHChangeNotify (7), SHAddToRecentDocs (4) | 9 | Shell_NotifyIconW/A done (StatusNotifierItem, topic 148); GetRect: the protocol has no icon position |
-| 4 | advapi32 event log: RegisterEventSourceW returns a fake handle (7), DeregisterEventSource, ReportEvent, OpenEventLogA/ReadEventLogW/CloseEventLog; ETW EventWrite/EventSetInformation/TraceEvent... (6) | 8 | an event log store (per prefix) + ETW consumer API: separate topic |
+| 4 | advapi32 ETW EventWrite/EventSetInformation/TraceEvent... (6) (classic event log: done, $PREFIX/eventlog/<log>.evt in Windows' .evt layout, src/eventlog.cpp, topic 148) | 6 | ETW consumer API: separate topic |
 | 5 | gdi32 printing: StartPage/EndPage/EndDoc/AbortDoc/SetAbortProc (7), winspool EnumPrintersW/GetPrinterW/DeviceCapabilitiesW (6), comdlg32 PrintDlgExW (5) | 7 | printing subsystem (CUPS or print-to-PDF): separate topic |
 | 6 | kernel32 debug API: DebugActiveProcess(Stop), WaitForDebugEvent, ContinueDebugEvent; ntdll NtGetNextThread | 3 | needs a debug-event channel between processes: separate topic (ntdll/kernel32 owner) |
 | 7 | ole32 structured storage: StgCreateDocfile(OnILockBytes), StgOpenStorage(OnILockBytes), StgIsStorageFile, monikers, OleCreate*/OleLoad/OleSave (ILockBytes on HGLOBAL now exists) | 4 | compound-file implementation: separate topic |
@@ -210,7 +210,6 @@ the way 4Classic's CryptDeriveKey did (claim success, do nothing):
 | file | functions |
 |---|---|
 | src/gdi.cpp | StartPage/EndPage/EndDoc/AbortDoc (-1), Escape, SetDeviceGammaRamp, SetColorAdjustment |
-| src/kernel32.cpp | RegisterEventSourceW (handle 0x1234) |
 | src/user32.cpp, user32_ext.cpp | BringWindowToTop, WaitForInputIdle, Dde* client (DdeConnect fails), GetGuiResources |
 | src/misc.cpp | DwmSetWindowAttribute/DwmExtendFrameIntoClientArea (S_OK) |
 | src/oleaut32.cpp | LoadTypeLib (always TYPE_E_CANTLOADLIBRARY), RegisterTypeLib (S_OK, nothing stored), CreateStdDispatch (E_NOTIMPL) |
