@@ -3569,6 +3569,28 @@ int main(int argc, char **argv)
         CHECK(av && ac == 3);
         CHECK(LocalFree(av + 1) == (HLOCAL)(av + 1) && GetLastError() == ERROR_INVALID_HANDLE);
         CHECK(LocalFree(av) == NULL);
+        /* a trailing backslash before a blank ends the argument (bug: the blank and the next word went into it) */
+        av = CommandLineToArgvW(L"reg.exe HKCU\\Software\\ /v x\\\t\\\\\"q r\"", &ac);
+        CHECK(av && ac == 5 && !wcscmp(av[1], L"HKCU\\Software\\") && !wcscmp(av[2], L"/v") && !wcscmp(av[3], L"x\\") && !wcscmp(av[4], L"\\q r"));
+        LocalFree(av);
+        /* the first argument: to the closing quote (the next may follow at once), else to a blank; no escapes there
+         * (bug: the general rules: "C:\dir\app.exe"arg was one argument) */
+        av = CommandLineToArgvW(L"\"C:\\dir\\app.exe\"arg", &ac);
+        CHECK(av && ac == 2 && !wcscmp(av[0], L"C:\\dir\\app.exe") && !wcscmp(av[1], L"arg"));
+        LocalFree(av);
+        av = CommandLineToArgvW(L"\"C:\\dir\\\"x y", &ac);
+        CHECK(av && ac == 3 && !wcscmp(av[0], L"C:\\dir\\") && !wcscmp(av[1], L"x") && !wcscmp(av[2], L"y"));
+        LocalFree(av);
+        av = CommandLineToArgvW(L"C:\\a\\\"b c", &ac);
+        CHECK(av && ac == 2 && !wcscmp(av[0], L"C:\\a\\\"b") && !wcscmp(av[1], L"c"));
+        LocalFree(av);
+        av = CommandLineToArgvW(L" a", &ac);
+        CHECK(av && ac == 2 && !av[0][0] && !wcscmp(av[1], L"a"));
+        LocalFree(av);
+        WCHAR self[MAX_PATH]; GetModuleFileNameW(NULL, self, MAX_PATH);
+        av = CommandLineToArgvW(L"", &ac);   /* empty: the program's path */
+        CHECK(av && ac == 1 && !wcscmp(av[0], self) && !av[1]);
+        LocalFree(av);
         void *b = HeapAlloc(GetProcessHeap(), 0, 64);
         CHECK(HeapFree(GetProcessHeap(), 0, b));
         CHECK(!HeapFree(GetProcessHeap(), 0, b));   /* double free: refused */

@@ -461,12 +461,33 @@ static WINAPI int tt_SHCreateDirectory(HWND h, LPCWSTR p) { return (int)tt_SHCre
 static WINAPI LONG tt_SHCreateDirectoryExA(HWND h, LPCSTR p, void *sa) { WCHAR *w = tt_acp2w(p, -1); LONG r = tt_SHCreateDirectoryExW(h, w, sa); free(w); return r; }
 static WINAPI LPWSTR *tt_CommandLineToArgvW(LPCWSTR cl, int *argc)
 {
-    /* Windows rules: backslashes before quotes, "" inside quotes */
+    if (!argc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    WCHAR self[MAX_PATH + 1];
+    if (!cl || !*cl) {   /* an empty line: the program's path, one argument */
+        typedef DWORD (WINAPI *gmfn_t)(HMODULE, WCHAR *, DWORD);
+        static gmfn_t gmfn = (gmfn_t)tt_builtin_lookup("kernel32", "GetModuleFileNameW");
+        DWORD l = gmfn(NULL, self, MAX_PATH);
+        self[l < MAX_PATH ? l : MAX_PATH] = 0;
+        cl = self;
+        size_t n = tt_wcslen(cl);
+        WCHAR **argv = (WCHAR **)tt_local_alloc(sizeof(WCHAR *) * 2 + (n + 1) * 2, false);
+        argv[0] = (WCHAR *)(argv + 2); memcpy(argv[0], cl, (n + 1) * 2); argv[1] = NULL;
+        *argc = 1;
+        return argv;
+    }
     size_t n = tt_wcslen(cl);
     /* the caller frees the result with LocalFree */
-    WCHAR **argv = (WCHAR **)tt_local_alloc(sizeof(WCHAR *) * (n / 2 + 2) + (n + 1) * 2 * 2, false);
-    WCHAR *buf = (WCHAR *)(argv + n / 2 + 2), *o = buf;
+    WCHAR **argv = (WCHAR **)tt_local_alloc(sizeof(WCHAR *) * (n / 2 + 3) + (n + 1) * 2 * 2, false);
+    WCHAR *buf = (WCHAR *)(argv + n / 2 + 3), *o = buf;
     int c = 0; const WCHAR *p = cl;
+    /* the first argument, the program, as Windows takes it: to the closing quote when it starts with one (the
+     * next argument may follow at once: "C:\a.exe"x), else to the first blank; backslashes are never escapes
+     * there, and a blank at the start makes it empty */
+    argv[c++] = o;
+    if (*p == '"') { p++; while (*p && *p != '"') *o++ = *p++; if (*p) p++; }
+    else while (*p && *p != ' ' && *p != '\t') *o++ = *p++;
+    *o++ = 0;
+    /* the others: backslashes before quotes, "" inside quotes */
     while (*p) {
         while (*p == ' ' || *p == '\t') p++;
         if (!*p) break;
@@ -475,7 +496,10 @@ static WINAPI LPWSTR *tt_CommandLineToArgvW(LPCWSTR cl, int *argc)
         while (*p && (q || (*p != ' ' && *p != '\t'))) {
             int bs = 0; while (*p == '\\') { bs++; p++; }
             if (*p == '"') { for (int i = 0; i < bs / 2; i++) *o++ = '\\'; if (bs % 2) *o++ = *p++; else { if (q && p[1] == '"') { *o++ = '"'; p += 2; } else { q = !q; p++; } } }
-            else { for (int i = 0; i < bs; i++) *o++ = '\\'; if (*p) *o++ = *p++; }
+            else {   /* a blank after backslashes still ends the argument ("key\ /v": bug, it went into it) */
+                for (int i = 0; i < bs; i++) *o++ = '\\';
+                if (*p && (q || (*p != ' ' && *p != '\t'))) *o++ = *p++;
+            }
         }
         *o++ = 0;
     }
