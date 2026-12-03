@@ -1,0 +1,16 @@
+# Generated or vendored: grep-only on purpose, never search them by default
+src/stub_args.inc
+src/stub_args_byname.inc
+src/icu_exports.inc
+src/authroot_*.h
+src/d2d1_shaders.h
+src/ordinals.inc
+src/messages.inc
+src/uia_ids.h
+src/wic_guids.h
+src/kernelbase_only.inc
+build*/codepage_tables.inc
+build*/vk_thunks.inc
+build*/gl_thunks.inc
+third_party/
+deps/

@@ -46,6 +46,7 @@ src/loader.cpp          ^fuzz-regress
 docs/*                  NONE
 LICENSE                 NONE
 .gitignore              NONE
+.ignore                 NONE
 .claude/*               NONE
 tests/affected.py       NONE
 tests/affected.map      NONE

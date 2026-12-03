@@ -50,8 +50,10 @@ only for tasks on the language rules or overall architecture (day-to-day rules a
   crypt_cmsg (CryptMsg core: DER, keys, ciphers, message parts, BER decoder), crypt_cmsg_encode
   (encoding, OpenToEncode/Update/OpenToDecode), crypt_cmsg_param (GetParam, Control, signers, CTLs, exports).
 - Generated, never read (grep only): `src/stub_args.inc`, `src/stub_args_byname.inc` (gen/gen_stub_args.py), `src/icu_exports.inc`,
-  `src/authroot_*.h`, `build*/codepage_tables.inc`, `build*/vk_thunks.inc`, `build*/gl_thunks.inc`;
-  also `third_party/`, `deps/`.
+  `src/authroot_*.h`, `src/{d2d1_shaders,uia_ids,wic_guids}.h`, `src/{ordinals,messages,kernelbase_only}.inc`,
+  `build*/codepage_tables.inc`, `build*/vk_thunks.inc`, `build*/gl_thunks.inc`;
+  also `third_party/`, `deps/`. `.ignore` excludes these from searches; use `rg --no-ignore` when you
+  really need them.
 
 ## Reading and searching (token budget)
 - Never read a whole file in `src/` or `tests/`: `grep -n` (or Grep), then ~150 lines around the hit with
