@@ -278,10 +278,15 @@ NTSTATUS recv_locked(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
         p->left.clear(); p->loff = 0;
         if (msg_mode || *got == n) return 0;
     }
+    /* AF_UNIX reports a peer that closed with data of ours unread as ECONNRESET once, and a SOCK_SEQPACKET socket
+     * reports it before the data still queued for us (bug: the answer the server wrote before it disconnected or
+     * closed was lost; a pending read gets it on Windows). Reporting clears the error: read on once. */
+    bool reset_seen = false;
     for (;;) {
         if (!p->message) {
             ssize_t r;
             do r = recv(fd, buf + *got, n - *got, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+            if (r < 0 && errno == ECONNRESET && !reset_seen) { reset_seen = true; continue; }
             if (r > 0) { *got += (DWORD)r; return 0; }
             if (r == 0 && n) return *got ? 0 : eof_status(p);
             if (r == 0) return 0;
@@ -290,6 +295,7 @@ NTSTATUS recv_locked(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
         }
         ssize_t sz;
         do sz = recv(fd, NULL, 0, MSG_PEEK | MSG_TRUNC | MSG_DONTWAIT); while (sz < 0 && errno == EINTR);
+        if (sz < 0 && errno == ECONNRESET && !reset_seen) { reset_seen = true; continue; }
         if (sz < 0 && errno == EAGAIN) return *got ? 0 : ST_PENDING;
         if (sz < 0) return *got ? 0 : errno == ECONNRESET || errno == EPIPE ? eof_status(p) : ST_IO_DEVICE_ERROR;
         if (sz == 0) {   /* an empty message, or the end */
@@ -403,7 +409,7 @@ static void release_instance(tt_pipe *p)
     if (p->listen_fd >= 0 && p->slot >= 0) unlink(sock_path(p->n, p->slot, p->sock_id).c_str());
     if (p->slot >= 0 && !slot_alive(p->n, p->slot)) {   /* (an inheriting process may hold it too) */
         ns_slot *s = &p->n->pg->slots[p->slot];
-        s->state = S_FREE; s->disc_gen = 0;
+        s->state = S_FREE;   /* disc_gen stays: a client DisconnectNamedPipe dropped is still told so (connection numbers are not reused) */
         if (!live_count(p->n)) unlink((p->n->base + ".ns").c_str());
         bump(p->n);
     }
@@ -483,7 +489,7 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
     ns_slot *s = &pg->slots[slot];
     if ((uint32_t)slot >= pg->nslots) pg->nslots = (uint32_t)slot + 1;
     s->state = S_LISTENING; s->server_pid = (uint32_t)getpid(); s->client_pid = 0; s->open_mode = access;
-    s->gen = 0; s->disc_gen = 0; s->out_size = out_size; s->in_size = in_size; s->sock_id = (uint32_t)getpid();
+    s->gen = 0; s->out_size = out_size; s->in_size = in_size; s->sock_id = (uint32_t)getpid();
     bump(n);
     unguard(n);
     tt_object *o = tt_object_new(TT_OBJ_FILE);
@@ -917,10 +923,11 @@ static WINAPI BOOL tt_TransactNamedPipe(HANDLE h, void *in, DWORD in_len, void *
     tt::Ref ref; tt_pipe *p = pipe_of(h, ref);
     if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (ref->u.file.overlapped && !ov) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!p->message || !p->read_mode) { tt_set_last_error(ERROR_BAD_PIPE_); return FALSE; }
     /* FSCTL_PIPE_TRANSCEIVE wants FILE_READ_DATA and FILE_WRITE_DATA, before anything is written (bug: a handle without
-     * the read right sent the question, then failed) */
+     * the read right sent the question, then failed); the I/O manager checks that before the pipe looks at its read mode
+     * (bug: ERROR_BAD_PIPE for a write-only end in byte read mode) */
     if (ref->u.file.access && (ref->u.file.access & 3u) != 3u) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (!p->message || !p->read_mode) { tt_set_last_error(ERROR_BAD_PIPE_); return FALSE; }
     int fd;
     NTSTATUS st = end_fd(ref.get(), p, &fd);
     if (st) { tt_set_last_error(status_error(st)); return FALSE; }

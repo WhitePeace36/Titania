@@ -463,8 +463,12 @@ void *worker(void *arg)
         struct pollfd pf[2] = { { fd, (short)(p->write ? POLLOUT : POLLIN), 0 }, { p->cancel, POLLIN, 0 } };
         if (poll(pf, 2, -1) < 0) { if (errno == EINTR) continue; status = 0xC0000185; break; }
         if (pf[1].revents) { status = ST_CANCELLED; break; }
-        if (pf[0].revents & (POLLERR | POLLNVAL)) { status = ST_PIPE_BROKEN; break; }
+        /* a pipe end reads what is still queued first: AF_UNIX reports a peer that closed with data of its own unread
+         * as POLLERR (bug: the answer the server wrote before it disconnected was lost; pipe.cpp's recv_locked) */
+        bool pipe_end = p->o->type == TT_OBJ_FILE && p->o->u.file.pipe;
+        if ((pf[0].revents & POLLNVAL) || ((pf[0].revents & POLLERR) && !pipe_end)) { status = ST_PIPE_BROKEN; break; }
         if (nb_transfer(fd, p, &status, &bytes)) break;   /* readiness can be stale when several readers share a pipe */
+        if (pf[0].revents & POLLERR) { status = ST_PIPE_BROKEN; break; }
     }
     { tt::ScopedLock l(pend_lock); for (size_t i = 0; i < pend.size(); i++) if (pend[i] == p) { pend[i] = pend.back(); pend.pop_back(); break; } }
     complete_pending(p, status, bytes);

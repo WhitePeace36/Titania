@@ -953,6 +953,14 @@ static void test_transact(void)
     SetLastError(0);
     CHECK(!TransactNamedPipe(c, "q", 1, out, sizeof out, &n, NULL) && GetLastError() == ERROR_ACCESS_DENIED);
     CloseHandle(c); CloseHandle(s2); CloseHandle(s);
+    /* the I/O manager checks the access before the pipe checks the read mode (bug: a write-only end in byte read
+     * mode got ERROR_BAD_PIPE) */
+    s = CreateNamedPipeW(call_name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, 1, 0, 0, 0, NULL);
+    HANDLE c3 = CreateFileW(call_name, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    SetLastError(0);
+    CHECK(c3 != INVALID_HANDLE_VALUE);
+    CHECK(!TransactNamedPipe(c3, "q", 1, out, sizeof out, &n, NULL) && GetLastError() == ERROR_ACCESS_DENIED);
+    CloseHandle(c3); CloseHandle(s);
 }
 
 /* An answer written while the client waits in TransactNamedPipe (or ReadFile) is the client's even when the server
@@ -1019,6 +1027,74 @@ static void test_transact_disconnect(void)
     SetLastError(0);
     CHECK(!ReadFile(c, out, sizeof out, &n, NULL) && GetLastError() == ERROR_PIPE_NOT_CONNECTED);
     CloseHandle(c); CloseHandle(s);
+}
+
+/* A pending read gets the answer even when the server had unread data when it disconnected or closed: Linux AF_UNIX
+ * reports ECONNRESET for a peer that closes with data still in its queue, and a SOCK_SEQPACKET socket reports it
+ * before the data queued for us (bug: the read failed with ERROR_PIPE_NOT_CONNECTED/ERROR_BROKEN_PIPE and the
+ * answer was lost; on Windows the pending read gets it) */
+static void test_unread_disconnect(void)
+{
+    WCHAR name[96]; pname(name, L"unread");
+    for (int close_it = 0; close_it < 2; close_it++)
+        for (int msg = 0; msg < 2; msg++) {
+            DWORD type = msg ? PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE : PIPE_TYPE_BYTE;
+            HANDLE s = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, type, 1, 0, 0, 0, NULL);
+            HANDLE c = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+            CHECK(s != INVALID_HANDLE_VALUE && c != INVALID_HANDLE_VALUE);
+            OVERLAPPED ow = { 0 }, orr = { 0 };
+            ow.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+            orr.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+            DWORD n = 0;
+            char in[16] = { 0 }, out[16] = { 0 };
+            /* two requests; the server reads only the first */
+            CHECK(WriteFile(c, "req1", 4, &n, &ow) || GetLastError() == ERROR_IO_PENDING);
+            CHECK(GetOverlappedResult(c, &ow, &n, TRUE) && n == 4);
+            CHECK(WriteFile(c, "req2", 4, &n, &ow) || GetLastError() == ERROR_IO_PENDING);
+            CHECK(GetOverlappedResult(c, &ow, &n, TRUE) && n == 4);
+            BOOL r = ReadFile(c, out, sizeof out, &n, &orr);
+            CHECK(!r && GetLastError() == ERROR_IO_PENDING);
+            CHECK(!ConnectNamedPipe(s, NULL) && GetLastError() == ERROR_PIPE_CONNECTED);
+            CHECK(ReadFile(s, in, 4, &n, NULL) && n == 4 && !memcmp(in, "req1", 4));
+            CHECK(WriteFile(s, "answer", 6, &n, NULL) && n == 6);
+            if (close_it) CloseHandle(s);
+            else CHECK(DisconnectNamedPipe(s));
+            n = 0;
+            r = GetOverlappedResult(c, &orr, &n, TRUE);
+            CHECK(r && n == 6 && !memcmp(out, "answer", 6));
+            if (!r || n != 6) printf("  unread %s/%s: %d %lu, %lu bytes\n", msg ? "msg" : "byte", close_it ? "close" : "disconnect", r, GetLastError(), n);
+            /* then the end: the client was dropped, or the server end is gone */
+            SetLastError(0);
+            r = ReadFile(c, out, sizeof out, &n, &orr);
+            if (!r && GetLastError() == ERROR_IO_PENDING) r = GetOverlappedResult(c, &orr, &n, TRUE);
+            CHECK(!r && GetLastError() == (close_it ? ERROR_BROKEN_PIPE : ERROR_PIPE_NOT_CONNECTED));
+            CloseHandle(c);
+            if (!close_it) CloseHandle(s);
+            CloseHandle(ow.hEvent); CloseHandle(orr.hEvent);
+        }
+}
+
+/* A client dropped by DisconnectNamedPipe stays disconnected after the server closes its end, also when a new instance
+ * takes the slot: ERROR_PIPE_NOT_CONNECTED, not ERROR_BROKEN_PIPE (bug: releasing the instance forgot the drop) */
+static void test_disconnect_then_close(void)
+{
+    WCHAR name[96]; pname(name, L"discclose");
+    for (int keep = 0; keep < 2; keep++) {
+        HANDLE s = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, 4, 0, 0, 0, NULL);
+        HANDLE c = client_of(name);
+        CHECK(s != INVALID_HANDLE_VALUE && c != INVALID_HANDLE_VALUE);
+        HANDLE other = keep ? CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, 4, 0, 0, 0, NULL) : NULL;
+        CHECK(DisconnectNamedPipe(s));
+        CloseHandle(s);
+        HANDLE again = keep ? CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, 4, 0, 0, 0, NULL) : NULL;
+        char b[8]; DWORD n = 5;
+        SetLastError(0);
+        CHECK(!ReadFile(c, b, sizeof b, &n, NULL) && GetLastError() == ERROR_PIPE_NOT_CONNECTED);
+        SetLastError(0);
+        CHECK(!WriteFile(c, "x", 1, &n, NULL) && GetLastError() == ERROR_PIPE_NOT_CONNECTED);
+        CloseHandle(c);
+        if (keep) { CloseHandle(other); CloseHandle(again); }
+    }
 }
 
 /* instances of one pipe in two processes, and a process that dies takes its instance along (bug:
@@ -1334,6 +1410,8 @@ int main(int argc, char **argv)
     printf("flush\n"); test_flush();
     printf("transact\n"); test_transact();
     printf("transact_disconnect\n"); test_transact_disconnect();
+    printf("unread_disconnect\n"); test_unread_disconnect();
+    printf("disconnect_then_close\n"); test_disconnect_then_close();
     printf("cross_process_instances\n"); test_cross_process_instances();
     printf("nt_layer\n"); test_nt_layer();
     if (!fails) printf("PIPE OK\n");
