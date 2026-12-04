@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <evntprov.h>
 #include <evntrace.h>
+#include "abi32.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -159,6 +160,23 @@ static void test_classic(void)
     CHECK(TraceEvent(h, &hdr) == ERROR_INVALID_HANDLE);
     CHECK(TraceEvent(h, NULL) == ERROR_INVALID_PARAMETER);
     CHECK(TraceMessage(h, TRACE_MESSAGE_SEQUENCE, &prov, 1, NULL) == ERROR_INVALID_HANDLE);
+    {   /* TraceMessageVa (WMIAPI == stdcall: pops 24B on i386) vs TraceMessage (varargs: cdecl) */
+        typedef ULONG (WINAPI *tmva_fn)(TRACEHANDLE, ULONG, LPCGUID, USHORT, void *);
+        HMODULE adv = GetModuleHandleA("advapi32.dll");
+        tmva_fn tmva = (tmva_fn)(void *)GetProcAddress(adv, "TraceMessageVa");
+        CHECK(tmva && tmva(h, TRACE_MESSAGE_SEQUENCE, &prov, 1, NULL) == ERROR_INVALID_HANDLE);
+#ifdef __i386__
+        if (tmva) {
+            unsigned a[6] = { (unsigned)h, (unsigned)(h >> 32), TRACE_MESSAGE_SEQUENCE, (unsigned)(uintptr_t)&prov, 1, 0 }, eax = 0;
+            CHECK(abi32_esp_drift((const void *)tmva, a, 6, 0, &eax) == 0 && eax == ERROR_INVALID_HANDLE);
+        }
+        void *tm = (void *)GetProcAddress(adv, "TraceMessage");
+        if (tm) {
+            unsigned a[5] = { (unsigned)h, (unsigned)(h >> 32), TRACE_MESSAGE_SEQUENCE, (unsigned)(uintptr_t)&prov, 1 }, eax = 0;
+            CHECK(abi32_esp_drift(tm, a, 5, 20, &eax) == 0 && eax == ERROR_INVALID_HANDLE);
+        }
+#endif
+    }
     CHECK(UnregisterTraceGuids(0) == ERROR_INVALID_PARAMETER);
     CHECK(UnregisterTraceGuids(h) == ERROR_SUCCESS);
     CHECK(UnregisterTraceGuids(h) == ERROR_INVALID_HANDLE);
@@ -197,6 +215,22 @@ static void test_ntdll(void)
     CHECK(EventUnregister(h) == ERROR_SUCCESS);   /* one table behind both names */
     CHECK(unreg(h) == ERROR_INVALID_HANDLE && write(h, &d, 0, NULL) == ERROR_INVALID_HANDLE);
     GUID g; CHECK(activity(EVENT_ACTIVITY_CTRL_GET_ID, &g) == ERROR_SUCCESS && activity(9, &g) == ERROR_INVALID_PARAMETER);
+    {   /* ntdll!EtwTraceMessageVa is stdcall (24B on i386), ntdll!EtwTraceMessage is cdecl */
+        typedef ULONG (WINAPI *tmva_fn)(TRACEHANDLE, ULONG, LPCGUID, USHORT, void *);
+        tmva_fn etmva = (tmva_fn)(void *)GetProcAddress(nt, "EtwTraceMessageVa");
+        CHECK(etmva && etmva(h, TRACE_MESSAGE_SEQUENCE, &prov, 1, NULL) == ERROR_INVALID_HANDLE);
+#ifdef __i386__
+        if (etmva) {
+            unsigned a[6] = { (unsigned)h, (unsigned)(h >> 32), TRACE_MESSAGE_SEQUENCE, (unsigned)(uintptr_t)&prov, 1, 0 }, eax = 0;
+            CHECK(abi32_esp_drift((const void *)etmva, a, 6, 0, &eax) == 0 && eax == ERROR_INVALID_HANDLE);
+        }
+        void *etm = (void *)GetProcAddress(nt, "EtwTraceMessage");
+        if (etm) {
+            unsigned a[5] = { (unsigned)h, (unsigned)(h >> 32), TRACE_MESSAGE_SEQUENCE, (unsigned)(uintptr_t)&prov, 1 }, eax = 0;
+            CHECK(abi32_esp_drift(etm, a, 5, 20, &eax) == 0 && eax == ERROR_INVALID_HANDLE);
+        }
+#endif
+    }
 }
 
 int main(void)

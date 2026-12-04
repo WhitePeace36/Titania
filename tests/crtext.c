@@ -265,6 +265,16 @@ static void test_c99(void)
     struct ts32 { int sec; long nsec; } ts;
     int (__cdecl *ts32_)(struct ts32 *, int) = (int (__cdecl *)(struct ts32 *, int))ucrt("_timespec32_get");
     if (ts32_) { CHECK(ts32_(&ts, TIME_UTC) == TIME_UTC && ts.sec > 1700000000 && ts.nsec >= 0 && ts.nsec < 1000000000); CHECK(ts32_(&ts, 2) == 0); }
+    struct ts64 { __time64_t tv_sec; long tv_nsec; };
+    _Static_assert(sizeof(struct ts64) == 16 && __builtin_offsetof(struct ts64, tv_nsec) == 8, "_timespec64 ABI");
+    int (__cdecl *ts64_)(struct ts64 *, int) = (int (__cdecl *)(struct ts64 *, int))ucrt("_timespec64_get");
+    if (ts64_) {
+        struct ts64 a[2]; memset(a, 0xCC, sizeof a);
+        CHECK(ts64_(&a[0], TIME_UTC) == TIME_UTC && a[0].tv_sec > 1700000000 && a[0].tv_nsec >= 0 && a[0].tv_nsec < 1000000000);
+        CHECK(a[1].tv_sec == (long long)0xCCCCCCCCCCCCCCCCLL && a[1].tv_nsec == (long)0xCCCCCCCCL);
+        CHECK(ts64_(&a[1], TIME_UTC) == TIME_UTC && a[1].tv_sec >= a[0].tv_sec && a[1].tv_nsec >= 0 && a[1].tv_nsec < 1000000000);
+        CHECK(ts64_(&a[0], 2) == 0 && ts64_(NULL, TIME_UTC) == 0);
+    }
 
     /* aligned offsets: (p + offset) is aligned; _aligned_free releases it */
     void *(__cdecl *aom)(size_t, size_t, size_t) = (void *(__cdecl *)(size_t, size_t, size_t))ucrt("_aligned_offset_malloc");
@@ -2548,8 +2558,67 @@ static void test_crt_wrappers(void)
             CHECK(cmpa(0x409, NORM_IGNORECASE, "abc", -1, "ABC", -1) == CSTR_EQUAL && cmpw(0x409, 0, L"a", -1, L"b", -1) == CSTR_LESS_THAN);
             CHECK(mapa(0x409, LCMAP_UPPERCASE, "abc", -1, ob, 8, CP_ACP, 0) == 4 && !strcmp(ob, "ABC"));
             CHECK(mapw(0x409, LCMAP_LOWERCASE, L"ABC", -1, ow, 8, 0, 0) == 4 && !wcscmp(ow, L"abc"));
+#ifdef __i386__
+            {
+                unsigned a[8] = { 0x409, LCMAP_LOWERCASE, (unsigned)(uintptr_t)L"XYZ", (unsigned)-1,
+                                  (unsigned)(uintptr_t)ow, 8, CP_ACP, 0 }, eax = 0;
+                ow[0] = 0;
+                CHECK(abi32_esp_drift((const void *)mapw, a, 8, 32, &eax) == 0 && eax == 4 && !wcscmp(ow, L"xyz"));
+            }
+#endif
             SetLastError(0); CHECK(mapw(0x409, LCMAP_LOWERCASE, L"ABC", -1, ow, 2, 0, 0) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
             CHECK(gliw(0x409, LOCALE_SISO639LANGNAME, ow, 8) == 3 && !wcscmp(ow, L"en"));
+        }
+        /* msvcrt!wcstok takes 2 args (TLS state) vs ucrtbase!wcstok and wcstok_s which take 3 */
+        {
+            HMODULE u = LoadLibraryA("ucrtbase.dll");
+            wchar_t *(__cdecl *m_wcstok)(wchar_t *, const wchar_t *) = (wchar_t *(__cdecl *)(wchar_t *, const wchar_t *))GetProcAddress(c, "wcstok");
+            wchar_t *(__cdecl *u_wcstok)(wchar_t *, const wchar_t *, wchar_t **) = (wchar_t *(__cdecl *)(wchar_t *, const wchar_t *, wchar_t **))GetProcAddress(u, "wcstok");
+            wchar_t *(__cdecl *m_wcstok_s)(wchar_t *, const wchar_t *, wchar_t **) = (wchar_t *(__cdecl *)(wchar_t *, const wchar_t *, wchar_t **))GetProcAddress(c, "wcstok_s");
+            wchar_t *(__cdecl *u_wcstok_s)(wchar_t *, const wchar_t *, wchar_t **) = (wchar_t *(__cdecl *)(wchar_t *, const wchar_t *, wchar_t **))GetProcAddress(u, "wcstok_s");
+            CHECK(m_wcstok && u_wcstok && m_wcstok_s && u_wcstok_s && (void *)m_wcstok != (void *)u_wcstok);
+            if (m_wcstok) {
+                wchar_t s1[] = L"one,two;three";
+                wchar_t *t = m_wcstok(s1, L",;");
+                CHECK(t && !wcscmp(t, L"one"));
+                t = m_wcstok(NULL, L",;"); CHECK(t && !wcscmp(t, L"two"));
+                t = m_wcstok(NULL, L",;"); CHECK(t && !wcscmp(t, L"three"));
+                CHECK(m_wcstok(NULL, L",;") == NULL);
+#ifdef __i386__
+                /* poison 3rd stack slot: msvcrt!wcstok must never read or dereference it (bug: 3-arg ctx crashed) */
+                wchar_t s2[] = L"aa:bb";
+                unsigned a[3] = { (unsigned)(uintptr_t)s2, (unsigned)(uintptr_t)L":", 0xDEAD0001u }, eax = 0;
+                CHECK(abi32_esp_drift((const void *)m_wcstok, a, 3, 12, &eax) == 0 && eax == (unsigned)(uintptr_t)s2 && !wcscmp(s2, L"aa"));
+                a[0] = 0;
+                CHECK(abi32_esp_drift((const void *)m_wcstok, a, 3, 12, &eax) == 0 && eax && !wcscmp((const wchar_t *)(uintptr_t)eax, L"bb"));
+#endif
+            }
+            if (u_wcstok) {
+                wchar_t s[] = L"alpha:beta", *ctx = NULL;
+                wchar_t *t = u_wcstok(s, L":", &ctx);
+                CHECK(t && !wcscmp(t, L"alpha") && ctx && !wcscmp(ctx, L"beta"));
+                t = u_wcstok(NULL, L":", &ctx); CHECK(t && !wcscmp(t, L"beta") && ctx == NULL);
+                CHECK(u_wcstok(NULL, L":", &ctx) == NULL);
+                /* ucrtbase!wcstok with NULL ctx falls back to thread-local state */
+                wchar_t s2[] = L"p/q";
+                t = u_wcstok(s2, L"/", NULL); CHECK(t && !wcscmp(t, L"p"));
+                t = u_wcstok(NULL, L"/", NULL); CHECK(t && !wcscmp(t, L"q"));
+                CHECK(u_wcstok(NULL, L"/", NULL) == NULL);
+            }
+            if (m_wcstok_s && u_wcstok_s) {
+                wchar_t s[] = L"x/y", *ctx = NULL;
+                wchar_t *t = m_wcstok_s(s, L"/", &ctx); CHECK(t && !wcscmp(t, L"x"));
+                t = u_wcstok_s(NULL, L"/", &ctx); CHECK(t && !wcscmp(t, L"y") && ctx == NULL);
+                void *(__cdecl *set_ip)(void *) = (void *(__cdecl *)(void *))GetProcAddress(c, "_set_invalid_parameter_handler");
+                int *(__cdecl *c_errno)(void) = (int *(__cdecl *)(void))GetProcAddress(c, "_errno");
+                if (set_ip && c_errno) {
+                    void *old_ip = set_ip((void *)count_ip);
+                    wchar_t s2[] = L"a";
+                    *c_errno() = 0; CHECK(m_wcstok_s(s2, L"/", NULL) == NULL && *c_errno() == EINVAL);
+                    *c_errno() = 0; CHECK(m_wcstok_s(s2, NULL, &ctx) == NULL && *c_errno() == EINVAL);
+                    set_ip(old_ip);
+                }
+            }
         }
         (void)gst; (void)ty_unused;
     }

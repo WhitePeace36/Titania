@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <windows.h>
 #include <dwmapi.h>
+#include "abi32.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -306,6 +307,19 @@ static void test_vidpn_owner(void)
     CHECK(destroy(&c2.hDevice) == 0 && check(&ck) == 0);
     UINT zero = 0;
     CHECK(destroy(NULL) == ST_INVALID_PARAMETER && destroy(&zero) == ST_INVALID_PARAMETER);
+    /* D3DKMTShareObjects takes 5 stdcall parameters (20 bytes on i386), unlike the 1-arg D3DKMT_* calls */
+    {
+        typedef LONG (WINAPI *share_fn)(UINT, const UINT *, void *, DWORD, HANDLE *);
+        share_fn share = (share_fn)(void *)GetProcAddress(g, "D3DKMTShareObjects");
+        HANDLE shared = NULL;
+        CHECK(share && share(0, NULL, NULL, 0, &shared) == (LONG)0xC00000BB);
+#ifdef __i386__
+        if (share) {
+            unsigned a[5] = { 0, 0, 0, 0, (unsigned)(uintptr_t)&shared }, eax = 0;
+            CHECK(abi32_esp_drift((const void *)share, a, 5, 0, &eax) == 0 && eax == 0xC00000BBu);
+        }
+#endif
+    }
 }
 
 /* ---------------------------------------------------------------- D3DKMTGetScanLine */

@@ -66,6 +66,39 @@ static void test_factory(void)
     ID2D1Factory_GetDesktopDpi(factory, &dx, &dy);
     ok(dx >= 96 && dx == dy, "desktop dpi %f %f", dx, dy);
     ok(ID2D1Factory_ReloadSystemMetrics(factory) == S_OK, "ReloadSystemMetrics");
+    /* D2D1_DRAWING_STATE_DESCRIPTION(1) ABI (8-byte D2D1_TAG alignment on both x64 and i386) */
+    _Static_assert(sizeof(D2D1_DRAWING_STATE_DESCRIPTION) == 48 && _Alignof(D2D1_DRAWING_STATE_DESCRIPTION) == 8 &&
+                   __builtin_offsetof(D2D1_DRAWING_STATE_DESCRIPTION, tag1) == 8 &&
+                   __builtin_offsetof(D2D1_DRAWING_STATE_DESCRIPTION, transform) == 24 &&
+                   sizeof(D2D1_DRAWING_STATE_DESCRIPTION1) == 56 && _Alignof(D2D1_DRAWING_STATE_DESCRIPTION1) == 8 &&
+                   __builtin_offsetof(D2D1_DRAWING_STATE_DESCRIPTION1, primitiveBlend) == 48, "D2D1 drawing state ABI");
+    ID2D1Factory1 *f1 = NULL;
+    if (SUCCEEDED(ID2D1Factory_QueryInterface(factory, &IID_ID2D1Factory1, (void **)&f1)) && f1) {
+        D2D1_DRAWING_STATE_DESCRIPTION1 in1 = {
+            D2D1_ANTIALIAS_MODE_ALIASED, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+            0x1122334455667788ULL, 0x99AABBCCDDEEFF01ULL,
+            { 1.5f, 0.25f, -0.5f, 2.0f, 10.0f, 20.0f },
+            D2D1_PRIMITIVE_BLEND_COPY, D2D1_UNIT_MODE_PIXELS
+        }, out1;
+        ID2D1DrawingStateBlock1 *sb1 = NULL;
+        hr = ID2D1Factory1_CreateDrawingStateBlock(f1, &in1, NULL, &sb1);
+        ok(hr == S_OK && sb1, "CreateDrawingStateBlock1: %#lx", hr);
+        if (sb1) {
+            memset(&out1, 0xCC, sizeof out1);
+            void (**vt)(void *, D2D1_DRAWING_STATE_DESCRIPTION1 *) = *(void (***)(void *, D2D1_DRAWING_STATE_DESCRIPTION1 *))sb1;
+            ((void (WINAPI *)(void *, D2D1_DRAWING_STATE_DESCRIPTION1 *))vt[8])(sb1, &out1);
+            ok(out1.antialiasMode == in1.antialiasMode && out1.textAntialiasMode == in1.textAntialiasMode &&
+               out1.tag1 == in1.tag1 && out1.tag2 == in1.tag2 &&
+               out1.transform._11 == 1.5f && out1.transform._32 == 20.0f &&
+               out1.primitiveBlend == in1.primitiveBlend && out1.unitMode == in1.unitMode,
+               "StateBlock1 round-trip");
+            D2D1_DRAWING_STATE_DESCRIPTION out0; memset(&out0, 0xCC, sizeof out0);
+            ID2D1DrawingStateBlock_GetDescription((ID2D1DrawingStateBlock *)sb1, &out0);
+            ok(out0.tag1 == in1.tag1 && out0.tag2 == in1.tag2 && out0.transform._31 == 10.0f, "StateBlock0 round-trip");
+            REL(sb1);
+        }
+        ID2D1Factory1_Release(f1);
+    }
 }
 
 /* ---- geometry ---- */

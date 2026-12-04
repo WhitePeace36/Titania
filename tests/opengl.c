@@ -172,13 +172,18 @@ int main(int argc, char **argv)
         void (WINAPI *close_)(int) = (void (WINAPI *)(int))GetProcAddress(gl, "wglWineCloseDmaBufWINE");
         CHECK(supported && export_ && close_);
         if (supported && supported()) {
-            struct { UINT fourcc, stride, offset; unsigned long long modifier; } d = { 0 };
+            struct wgl_dmabuf_desc_t { UINT fourcc, stride, offset; unsigned long long modifier; } d;
+            _Static_assert(sizeof(struct wgl_dmabuf_desc_t) == 24 &&
+                           __builtin_offsetof(struct wgl_dmabuf_desc_t, modifier) == 16, "wgl_dmabuf_desc ABI");
+            memset(&d, 0xA5, sizeof d);
             int fd = -1;
             GLuint t; glGenTextures(1, &t); glBindTexture(GL_TEXTURE_2D, t);
             CHECK(!export_(t, GL_TEXTURE_2D, &d, &fd) && fd == -1);                         /* no storage yet: nothing to export */
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 64, 32, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
             CHECK(!export_(t, 0x84F5 /* GL_TEXTURE_RECTANGLE */, &d, &fd));
             CHECK(export_(t, GL_TEXTURE_2D, &d, &fd) && fd >= 0 && d.fourcc && d.stride >= 64 * 4);
+            /* padding bytes 12..15 stay untouched (bug on i386: modifier was written at offset 12 instead of 16) */
+            { const unsigned char *p = (const unsigned char *)&d; CHECK(p[12] == 0xA5 && p[13] == 0xA5 && p[14] == 0xA5 && p[15] == 0xA5); }
             if (fd >= 0) close_(fd);
             glDeleteTextures(1, &t);
             printf("dmabuf export: fourcc %08x stride %u\n", d.fourcc, d.stride);

@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <setjmp.h>
 #include <windows.h>
 #include "stackalign.h"
 
@@ -83,6 +84,16 @@ static void CALLBACK apc(ULONG_PTR arg)
     char buf[64];
     if (arg == 253 && float_text((cur_mod + 12) & 15, buf)) InterlockedIncrement(&cb_ok);
 }
+#ifndef _WIN64
+static EXCEPTION_DISPOSITION __cdecl unwind_cb(EXCEPTION_RECORD *r, void *f, CONTEXT *c, void *d)
+{
+    char buf[64];
+    (void)f; (void)c; (void)d;
+    if ((r->ExceptionFlags & 2 /* EXCEPTION_UNWINDING */) && float_text((cur_mod + 4) & 15, buf))
+        InterlockedIncrement(&cb_ok);
+    return ExceptionContinueSearch;
+}
+#endif
 static void *main_fiber;
 static void CALLBACK fiber_proc(void *arg)
 {
@@ -311,6 +322,43 @@ static void run_mod(unsigned mod, const char *self, const char *tmpfile)
     cb_ok = 0;
     CALL(mod, RaiseException, 0xE0000253, 0, 0, 0);
     CHECK(cb_ok == 1);
+    /* RtlRaiseException, RtlCaptureStackBackTrace, GetProcAddress wine-name path, RtlUnwind, longjmp at every esp mod 16 */
+    {
+        HMODULE nt = GetModuleHandleA("ntdll.dll"), k32 = GetModuleHandleA("kernel32.dll"), crt = GetModuleHandleA("msvcrt.dll");
+        void *p_rtl_raise = (void *)GetProcAddress(nt, "RtlRaiseException");
+        void *p_bt = (void *)GetProcAddress(k32, "RtlCaptureStackBackTrace");
+        void *p_gpa = (void *)GetProcAddress(k32, "GetProcAddress");
+        void *p_lj = (void *)GetProcAddress(crt, "longjmp");
+        if (p_rtl_raise) {
+            EXCEPTION_RECORD er; memset(&er, 0, sizeof er); er.ExceptionCode = 0xE0000253;
+            cb_ok = 0;
+            CALL(mod, p_rtl_raise, P(&er));
+            CHECK(cb_ok == 1);
+        }
+        if (p_bt) {
+            void *frames[4] = { 0 };
+            CHECK(CALL(mod, p_bt, 0, 4, P(frames), 0) > 0);
+        }
+        if (p_gpa) CHECK(CALL(mod, p_gpa, P(nt), P("wine_get_version")) == 0);
+        if (p_lj) {
+            jmp_buf jb;
+            int jv = setjmp(jb);
+            if (jv == 0) { CALL(mod, p_lj, P(jb), 9); CHECK(0); }
+            else CHECK(jv == 9);
+        }
+#ifndef _WIN64
+        void *p_unwind = (void *)GetProcAddress(nt, "RtlUnwind");
+        if (p_unwind) {
+            NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+            EXCEPTION_REGISTRATION_RECORD stop = { tib->ExceptionList, (PEXCEPTION_ROUTINE)unwind_cb };
+            EXCEPTION_REGISTRATION_RECORD top = { &stop, (PEXCEPTION_ROUTINE)unwind_cb };
+            tib->ExceptionList = &top;
+            cb_ok = 0;
+            CHECK(CALL(mod, p_unwind, P(&stop), 0, 0, 0x1234) == 0x1234 && cb_ok == 1 && tib->ExceptionList == &stop);
+            tib->ExceptionList = stop.Next;
+        }
+#endif
+    }
     RemoveVectoredExceptionHandler(h);
     cb_ok = 0;
     CHECK(QueueUserAPC(apc, GetCurrentThread(), 253));

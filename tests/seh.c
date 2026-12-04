@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <string.h>
+#include <setjmp.h>
 #include <windows.h>
 static int finally_ran = 0;
 static LONG WINAPI veh(EXCEPTION_POINTERS *ep) { return EXCEPTION_CONTINUE_SEARCH; }
@@ -717,6 +718,18 @@ __asm__(".text\n"
         "\t.seh_endproc\n");
 extern void *call_misaligned(void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, ULONG_PTR a4);
 
+static unsigned char iret_raw[sizeof(CONTEXT) + 32];
+static volatile int iret_stage, iret_steps;
+static LONG WINAPI iret_tf_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode == STATUS_SINGLE_STEP) {
+        iret_steps++;
+        ep->ContextRecord->EFlags &= ~0x100u;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 static int misaligned_context_calls(void)
 {
     int ok = 1;
@@ -733,6 +746,43 @@ static int misaligned_context_calls(void)
     memset(uc, 0, sizeof *uc);
     RtlCaptureContext(uc);
     if ((uc->ContextFlags & CONTEXT_FULL) != CONTEXT_FULL) ok = 0;
+    /* RtlRestoreContext on an 8-byte-aligned CONTEXT: normal (tt_restore_context_asm),
+     * RF (0x10000: tt_restore_context_iret), and TF (0x100: tt_restore_context_iret + single-step).
+     * Bug: tt_restore_context_iret executed unguarded fxrstor 0x100(%rcx) and faulted with #GP. */
+    {
+        CONTEXT *volatile uc2 = (CONTEXT *)((((ULONG_PTR)iret_raw + 15) & ~(ULONG_PTR)15) + 8);
+        memset((void *)uc2, 0, sizeof *uc2);
+        iret_stage = 0; iret_steps = 0;
+        void *volatile vh = AddVectoredExceptionHandler(1, iret_tf_veh);
+        RtlCaptureContext((CONTEXT *)uc2);
+        if (iret_stage == 0) {
+            iret_stage = 1;
+            RtlRestoreContext((CONTEXT *)uc2, NULL);
+        } else if (iret_stage == 1) {
+            iret_stage = 2;
+            ((CONTEXT *)uc2)->EFlags |= 0x10000u;
+            RtlRestoreContext((CONTEXT *)uc2, NULL);
+        } else if (iret_stage == 2) {
+            iret_stage = 3;
+            ((CONTEXT *)uc2)->EFlags = (((CONTEXT *)uc2)->EFlags & ~0x10000u) | 0x100u;
+            RtlRestoreContext((CONTEXT *)uc2, NULL);
+        }
+        RemoveVectoredExceptionHandler(vh);
+        if (iret_stage != 3 || iret_steps != 1) ok = 0;
+    }
+    /* longjmp (tt_longjmp_raw) and RTTI CXX_GUARDED thunk (__RTCastToVoid) with misaligned RSP */
+    {
+        HMODULE crt = LoadLibraryA("msvcrt.dll");
+        void *lj = (void *)GetProcAddress(crt, "longjmp");
+        jmp_buf jb;
+        int jv = setjmp(jb);
+        if (jv == 0) {
+            call_misaligned(lj, (ULONG_PTR)jb, 42, 0, 0);
+            ok = 0;
+        } else if (jv != 42) ok = 0;
+        void *ctv = (void *)GetProcAddress(crt, "__RTCastToVoid");
+        if (ctv && call_misaligned(ctv, 0, 0, 0, 0) != NULL) ok = 0;
+    }
     /* RaiseException with misaligned RSP */
     int caught = 0;
     void *re = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "RaiseException");

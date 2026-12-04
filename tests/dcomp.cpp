@@ -18,6 +18,9 @@
 #include <d3d12.h>
 #include <d3d11_4.h>
 __CRT_UUID_DECL(IDCompositionVirtualSurface, 0xae471c51, 0x5f53, 0x4a24, 0x8d, 0x3e, 0xd0, 0xc3, 0x9c, 0x30, 0xb3, 0xf0)   /* missing in mingw's dcomp.h */
+static_assert(sizeof(DXGI_FRAME_STATISTICS) == 32 && alignof(DXGI_FRAME_STATISTICS) == 8 &&
+              __builtin_offsetof(DXGI_FRAME_STATISTICS, SyncQPCTime) == 16 &&
+              __builtin_offsetof(DXGI_FRAME_STATISTICS, SyncGPUTime) == 24);
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
