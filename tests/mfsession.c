@@ -621,6 +621,43 @@ static void test_mft_enum(void)
         CHECK(MFTGetInfo(bogus.guidSubtype, &name, NULL, NULL, NULL, NULL, NULL) == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
     }
     CHECK(MFTUnregisterLocal((IClassFactory *)&in) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
+    /* MFTRegisterLocalByCLSID: enumerated first, activated through COM, removed by CLSID or by MFTUnregisterLocal(NULL) */
+    {
+        IMFTransform *t = NULL;
+        CHECK(MFTRegisterLocalByCLSID(&CLSID_MSH264DecoderMFT_, &MFT_CATEGORY_VIDEO_EFFECT, L"local h264", 0, 1, &bogus, 0, NULL) == S_OK);
+        CHECK(MFTRegisterLocalByCLSID(&CLSID_MSH264DecoderMFT_, &MFT_CATEGORY_VIDEO_EFFECT, NULL, 0, 1, NULL, 0, NULL) == E_INVALIDARG);
+        CHECK(MFTEnumEx(MFT_CATEGORY_VIDEO_EFFECT, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT, &bogus, NULL, &acts, &n) == S_OK && n == 1);
+        if (n == 1) {
+            GUID clsid;
+            CHECK(IMFActivate_GetGUID(acts[0], &MFT_TRANSFORM_CLSID_Attribute, &clsid) == S_OK && IsEqualGUID(&clsid, &CLSID_MSH264DecoderMFT_));
+            CHECK(IMFActivate_ActivateObject(acts[0], &IID_IMFTransform, (void **)&t) == S_OK && t);
+            if (t) IMFTransform_Release(t);
+            IMFActivate_ShutdownObject(acts[0]);
+            IMFActivate_Release(acts[0]);
+        }
+        CoTaskMemFree(acts);
+        CHECK(MFTUnregisterLocal((IClassFactory *)&in) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND));   /* not by factory */
+        CHECK(MFTUnregisterLocalByCLSID(CLSID_MSH264DecoderMFT_) == S_OK);
+        CHECK(MFTUnregisterLocalByCLSID(CLSID_MSH264DecoderMFT_) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
+        CHECK(MFTEnumEx(MFT_CATEGORY_VIDEO_EFFECT, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT, &bogus, NULL, &acts, &n) == S_OK && n == 0);
+        /* a local registration of a builtin CLSID is listed once, not next to the builtin */
+        CHECK(MFTRegisterLocalByCLSID(&CLSID_MSH264DecoderMFT_, &MFT_CATEGORY_VIDEO_DECODER, NULL, 0, 1, &in, 0, NULL) == S_OK);
+        CHECK(MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT, &in, NULL, &acts, &n) == S_OK);
+        {
+            UINT32 same = 0;
+            for (i = 0; i < n; i++) {
+                GUID clsid;
+                if (IMFActivate_GetGUID(acts[i], &MFT_TRANSFORM_CLSID_Attribute, &clsid) == S_OK && IsEqualGUID(&clsid, &CLSID_MSH264DecoderMFT_)) same++;
+                IMFActivate_Release(acts[i]);
+            }
+            CoTaskMemFree(acts);
+            CHECK(same == 1);
+        }
+        CHECK(MFTUnregisterLocalByCLSID(CLSID_MSH264DecoderMFT_) == S_OK);
+        CHECK(MFTRegisterLocalByCLSID(&CLSID_MSH264DecoderMFT_, &MFT_CATEGORY_VIDEO_EFFECT, NULL, 0, 1, &bogus, 0, NULL) == S_OK);
+        CHECK(MFTUnregisterLocal(NULL) == S_OK);
+        CHECK(MFTUnregisterLocalByCLSID(CLSID_MSH264DecoderMFT_) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
+    }
 }
 
 static void test_session_basic(void)

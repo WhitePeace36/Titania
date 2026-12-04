@@ -754,8 +754,12 @@ std::vector<Candidate> enumerate(const GUID &category, UINT32 flags, const MFT_R
         tt::ScopedLock l(local_lock);
         for (auto &c : local_mfts) if (guid_eq(category, null) || guid_eq(c.category, category)) { all.push_back(c); if (c.factory) c.factory->AddRef(); }
     }
+    const size_t locals = all.size();
     for (auto &m : builtin_mfts) {
         if (!guid_eq(category, null) && !guid_eq(*m.category, category)) continue;
+        bool dup = false;   /* a local registration of a builtin CLSID replaces it */
+        for (size_t i = 0; i < locals; i++) if (guid_eq(all[i].clsid, *m.clsid)) dup = true;
+        if (dup) continue;
         Candidate c;
         c.clsid = *m.clsid; c.category = *m.category; c.name = m.name; c.flags = 1;
         c.in = types_of(m, true); c.out = types_of(m, false);
@@ -836,30 +840,57 @@ static WINAPI HRESULT tt_MFTGetInfo(GUID clsid, WCHAR **name, MFT_REGISTER_TYPE_
     if (attrs) *attrs = nullptr;
     return S_OK;
 }
-static WINAPI HRESULT tt_MFTRegisterLocal(tt::IUnknown *factory, const GUID &category, const WCHAR *name, UINT32 flags, UINT32 nin,
-                                          const MFT_REGISTER_TYPE_INFO_ *in, UINT32 nout, const MFT_REGISTER_TYPE_INFO_ *out)
+static HRESULT register_local(tt::IUnknown *factory, const GUID &clsid, const GUID &category, const WCHAR *name, UINT32 flags,
+                              UINT32 nin, const MFT_REGISTER_TYPE_INFO_ *in, UINT32 nout, const MFT_REGISTER_TYPE_INFO_ *out)
 {
-    if (!factory) return E_POINTER;
     if ((nin && !in) || (nout && !out)) return E_INVALIDARG;
     Candidate c;
-    c.clsid = GUID{}; c.category = category; c.flags = flags ? flags : 1;
+    c.clsid = clsid; c.category = category; c.flags = flags ? flags : 1;
     if (name) { char *s = tt_w2u(name, -1); c.name = s; free(s); }
     c.in.assign(in, in + nin); c.out.assign(out, out + nout);
-    c.factory = factory; factory->AddRef();
+    c.factory = factory;
+    if (factory) factory->AddRef();
     tt::ScopedLock l(local_lock);
     local_mfts.push_back(c);
     return S_OK;
 }
-static WINAPI HRESULT tt_MFTUnregisterLocal(tt::IUnknown *factory)
+/* removes the local registrations match() selects; HRESULT_FROM_WIN32(ERROR_NOT_FOUND) when there is none */
+template <class F> static HRESULT unregister_local(F match)
 {
     tt::ScopedLock l(local_lock);
     bool found = false;
     for (size_t i = 0; i < local_mfts.size();) {
-        if (local_mfts[i].factory && (!factory || local_mfts[i].factory == factory)) { local_mfts[i].factory->Release(); local_mfts.erase(local_mfts.begin() + i); found = true; }
-        else i++;
+        if (!match(local_mfts[i])) { i++; continue; }
+        if (local_mfts[i].factory) local_mfts[i].factory->Release();
+        local_mfts.erase(local_mfts.begin() + i);
+        found = true;
     }
-    return found || !factory ? S_OK : (HRESULT)0x80070490;   /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
+    return found ? S_OK : (HRESULT)0x80070490;
+}
+static WINAPI HRESULT tt_MFTRegisterLocal(tt::IUnknown *factory, const GUID &category, const WCHAR *name, UINT32 flags, UINT32 nin,
+                                          const MFT_REGISTER_TYPE_INFO_ *in, UINT32 nout, const MFT_REGISTER_TYPE_INFO_ *out)
+{
+    if (!factory) return E_POINTER;
+    return register_local(factory, GUID{}, category, name, flags, nin, in, nout, out);
+}
+/* activation creates the CLSID through COM (a class the program registered, or a builtin) */
+static WINAPI HRESULT tt_MFTRegisterLocalByCLSID(const GUID &clsid, const GUID &category, const WCHAR *name, UINT32 flags, UINT32 nin,
+                                                 const MFT_REGISTER_TYPE_INFO_ *in, UINT32 nout, const MFT_REGISTER_TYPE_INFO_ *out)
+{
+    return register_local(nullptr, clsid, category, name, flags, nin, in, nout, out);
+}
+/* NULL unregisters every local MFT, by factory and by CLSID */
+static WINAPI HRESULT tt_MFTUnregisterLocal(tt::IUnknown *factory)
+{
+    HRESULT hr = unregister_local([factory](const Candidate &c) { return !factory || c.factory == factory; });
+    return factory ? hr : S_OK;
+}
+/* the CLSID is passed by value */
+static WINAPI HRESULT tt_MFTUnregisterLocalByCLSID(GUID clsid)
+{
+    return unregister_local([&clsid](const Candidate &c) { return !c.factory && guid_eq(c.clsid, clsid); });
 }
 
 TT_EXPORTS("mfplat", mfplat_mft,
-    TT_X(MFTEnumEx), TT_X(MFTEnum2), TT_X(MFTEnum), TT_X(MFTGetInfo), TT_X(MFTRegisterLocal), TT_X(MFTUnregisterLocal))
+    TT_X(MFTEnumEx), TT_X(MFTEnum2), TT_X(MFTEnum), TT_X(MFTGetInfo), TT_X(MFTRegisterLocal), TT_X(MFTUnregisterLocal),
+    TT_X(MFTRegisterLocalByCLSID), TT_X(MFTUnregisterLocalByCLSID))
