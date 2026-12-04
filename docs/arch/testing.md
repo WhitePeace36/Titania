@@ -35,6 +35,8 @@ the review covered and what is still unverified.
 `gen/wine_gap.py WINE/dlls --summary` lists the Wine exports the builtins do not resolve (it asks
 `build/titania --resolve`); `gen/import_census.py DIRS` counts which imports real PE files use;
 `gen/import_gaps.py LABEL=DIR ...` does the whole census (docs/IMPORT_GAPS.md).
+`tools/ccaudit.py build32/titania WINE/i386-windows [DLL...]` compares the bytes each i386 export pops (cdecl vs
+stdcall, argument count) with Wine's i386 DLLs; mismatches and per-DLL counts, exit 1 on a mismatch.
 
 ## Full run on a machine with a GPU
 `TITANIA_TEST_WESTON=1 TITANIA_DLL_PATH=/path/to/dxvk/x64[:/path/to/vkd3d-proton/x64] make check`
