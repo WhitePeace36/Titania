@@ -1014,6 +1014,7 @@ static void **program_return_slot(tt_thread *t, DWORD64 sp)
     return found;
 }
 
+static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc);
 static void fault_handler(int sig, siginfo_t *si, void *ucv)
 {
     ucontext_t *uc = ((ucontext_t*)ucv);
@@ -1078,23 +1079,11 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
             uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x100;
             return;
         }
-        /* fault in host code: fall back to the previous/default behaviour (crash with core) */
-        if (pe_thread && tt_debug) {
-            tt_log("fatal signal %d in host code at %#llx (addr %p)\n", sig, (unsigned long long)pc, si->si_addr);
-            size_t ret;   /* a call through a NULL pointer: the caller is at [rsp] (which may be unreadable) */
-            if (pc < 0x10000 && tt_peek_word((const size_t *)uc->uc_mcontext.gregs[REG_RSP], &ret)) {
-                tt_module *m = tt_find_module_by_addr((void *)ret);
-                Dl_info di;   /* not a Windows module: the host library and its nearest symbol */
-                if (!m && dladdr((void *)ret, &di) && di.dli_fname)
-                    tt_log("  called from %#llx (%s+%#llx, %s)\n", (unsigned long long)ret, di.dli_fname,
-                           (unsigned long long)(ret - (size_t)di.dli_fbase), di.dli_sname ? di.dli_sname : "?");
-                else
-                    tt_log("  called from %#llx (%s+%#llx)\n", (unsigned long long)ret, m ? m->name : "?", m ? (unsigned long long)(ret - (DWORD64)m->base) : 0ull);
-            }
-        }
         /* a host library's handler of its own faults (recorded by syscall.cpp's sigaction: Titania's stays first) */
         extern bool tt_signal_host_chain(int sig, siginfo_t *si, void *ucv);
         if (tt_signal_host_chain(sig, si, ucv)) return;
+        /* fault in host code: fall back to the previous/default behaviour (crash with core) */
+        if (pe_thread && tt_debug) log_host_crash(sig, si, uc);
         sigaction(sig, &prev_actions[sig], NULL);
         return;
     }
@@ -1307,6 +1296,59 @@ static void stackdump_handler(int sig, siginfo_t *si, void *ucv)
     }
     pe_frames(ctx, line, &len, (int)sizeof line);
     tt_log("%s\n", line);
+}
+static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc)
+{
+    DWORD64 pc = (DWORD64)uc->uc_mcontext.gregs[REG_RIP];
+    DWORD64 rsp = (DWORD64)uc->uc_mcontext.gregs[REG_RSP];
+    Dl_info di = {};
+    if (pc >= 0x10000 && dladdr((void *)pc, &di) && di.dli_fname) {
+        const char *fn = strrchr(di.dli_fname, '/'); fn = fn ? fn + 1 : di.dli_fname;
+        tt_log("fatal signal %d in host code at %#llx (%s+%#llx %s) addr=%p si_code=%d err=%#llx rsp=%#llx\n",
+               sig, (unsigned long long)pc, fn, (unsigned long long)(pc - (size_t)di.dli_fbase),
+               di.dli_sname ? di.dli_sname : "?", si->si_addr, si->si_code,
+               (unsigned long long)uc->uc_mcontext.gregs[REG_ERR], (unsigned long long)rsp);
+    } else {
+        tt_log("fatal signal %d in host code at %#llx (addr %p) si_code=%d err=%#llx rsp=%#llx\n",
+               sig, (unsigned long long)pc, si->si_addr, si->si_code,
+               (unsigned long long)uc->uc_mcontext.gregs[REG_ERR], (unsigned long long)rsp);
+    }
+    size_t ret;   /* a call through a NULL pointer: the caller is at [rsp] (which may be unreadable) */
+    if (pc < 0x10000 && tt_peek_word((const size_t *)rsp, &ret)) {
+        tt_module *m = tt_find_module_by_addr((void *)ret);
+        Dl_info rdi;   /* not a Windows module: the host library and its nearest symbol */
+        if (!m && dladdr((void *)ret, &rdi) && rdi.dli_fname)
+            tt_log("  called from %#llx (%s+%#llx, %s)\n", (unsigned long long)ret, rdi.dli_fname,
+                   (unsigned long long)(ret - (size_t)rdi.dli_fbase), rdi.dli_sname ? rdi.dli_sname : "?");
+        else
+            tt_log("  called from %#llx (%s+%#llx)\n", (unsigned long long)ret, m ? m->name : "?", m ? (unsigned long long)(ret - (DWORD64)m->base) : 0ull);
+    }
+    size_t w0 = 0, w1 = 0;
+    if (pc >= 0x10000 && tt_peek_word((const size_t *)pc, &w0)) {
+        tt_peek_word((const size_t *)(pc + 8), &w1);
+        uint8_t b[16]; memcpy(b, &w0, 8); memcpy(b + 8, &w1, 8);
+        tt_log("  code: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+               b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+    }
+    const greg_t *g = uc->uc_mcontext.gregs;
+    tt_log("  regs: rax=%#llx rcx=%#llx rdx=%#llx rbx=%#llx rbp=%#llx rsi=%#llx rdi=%#llx r8=%#llx r9=%#llx r10=%#llx r11=%#llx\n",
+           (unsigned long long)g[REG_RAX], (unsigned long long)g[REG_RCX], (unsigned long long)g[REG_RDX],
+           (unsigned long long)g[REG_RBX], (unsigned long long)g[REG_RBP], (unsigned long long)g[REG_RSI],
+           (unsigned long long)g[REG_RDI], (unsigned long long)g[REG_R8], (unsigned long long)g[REG_R9],
+           (unsigned long long)g[REG_R10], (unsigned long long)g[REG_R11]);
+    char line[1024]; int len = snprintf(line, sizeof line, "  trace:");
+    CONTEXT ctx; ucontext_to_context(uc, &ctx);
+    host_walk w = { &ctx, line, &len, (int)sizeof line, 0, false, 0 };
+    extern __thread sigjmp_buf *tt_unwind_guard;
+    sigjmp_buf jb; sigjmp_buf *prev = tt_unwind_guard;
+    if (!sigsetjmp(jb, 1)) {
+        tt_unwind_guard = &jb;
+        _Unwind_Backtrace(host_frame, &w);
+        if (w.found) pe_frames(ctx, line, &len, (int)sizeof line);
+    }
+    tt_unwind_guard = prev;
+    tt_log("%s\n", line);
+    if (getenv("TITANIA_RELAY")) { extern void tt_relay_dump(int n); tt_relay_dump(120); }
 }
 void tt_dump_thread_stacks(void)
 {
