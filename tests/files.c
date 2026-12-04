@@ -2228,6 +2228,26 @@ static int test_prefix_links(void)
         HANDLE f = FindFirstFileA(pat, &fd);
         if (f != INVALID_HANDLE_VALUE) { do seen += !strcmp(fd.cFileName, "sub") && (fd.dwFileAttributes & 0x410) == 0x10; while (FindNextFileA(f, &fd)); FindClose(f); }
         PCHECK(seen == 1);
+        /* by handle too, with the drive's folder empty (review 263 R1: the handle's prefix link went) */
+        RemoveDirectoryA("pl_drive\\sub");
+        HANDLE h = CreateFileA(root, GENERIC_WRITE | DELETE, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        PCHECK(h != INVALID_HANDLE_VALUE);
+        if (h != INVALID_HANDLE_VALUE) {
+            FILE_DISPOSITION_INFO_EX dx = { 3 };   /* DELETE | POSIX_SEMANTICS: at once */
+            SetLastError(0);
+            PCHECK(!SetFileInformationByHandle(h, FileDispositionInfoEx, &dx, sizeof dx) && GetLastError() == ERROR_ACCESS_DENIED);
+            BYTE rb[64] = { 0 }; DWORD got;   /* a junction to C:\ */
+            static const WCHAR nt[] = L"\\??\\C:\\";
+            *(ULONG *)rb = 0xA0000003; *(USHORT *)(rb + 4) = (USHORT)(8 + sizeof nt); *(USHORT *)(rb + 10) = (USHORT)(sizeof nt - 2);
+            *(USHORT *)(rb + 12) = (USHORT)sizeof nt;
+            memcpy(rb + 16, nt, sizeof nt);
+            SetLastError(0);
+            PCHECK(!DeviceIoControl(h, 0x900A4, rb, 16 + sizeof nt, NULL, 0, &got, NULL) && GetLastError() == ERROR_ACCESS_DENIED);
+            FILE_DISPOSITION_INFO di = { TRUE };   /* on close: refused there, silently */
+            SetFileInformationByHandle(h, FileDispositionInfo, &di, sizeof di);
+            CloseHandle(h);
+        }
+        PCHECK(GetFileAttributesA(link) != INVALID_FILE_ATTRIBUTES && GetFileAttributesA("pl_drive") == FILE_ATTRIBUTE_DIRECTORY);
         PCHECK(RemoveDirectoryA(link));   /* through Z: the host's dosdevices entry is a link like any other */
     } else PCHECK(!"drive link");
     RemoveDirectoryA("pl_drive\\sub"); RemoveDirectoryA("pl_drive");

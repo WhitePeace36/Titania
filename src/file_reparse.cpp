@@ -10,6 +10,7 @@
 bool tt_handle_name(tt_object *o, std::string *out);   /* share.cpp */
 void tt_share_close(tt_object *o);                     /* share.cpp */
 bool tt_dir_is_empty(const char *path);                /* file_path.cpp */
+bool tt_drive_root_path(const char *u);                /* file_path.cpp */
 namespace {
 constexpr NTSTATUS ST_OK = 0, ST_OVERFLOW = (NTSTATUS)0x80000005, ST_TOO_SMALL = (NTSTATUS)0xC0000023,
     ST_INVALID_PARAMETER_ = (NTSTATUS)0xC000000D, ST_ACCESS_DENIED_ = (NTSTATUS)0xC0000022, ST_NOT_SUPPORTED = (NTSTATUS)0xC00000BB,
@@ -144,6 +145,7 @@ NTSTATUS set_reparse(tt_object *o, const void *in, ULONG inl)
     if (NTSTATUS st = parse_target(b, inl, tag, &target)) return st;
     std::string path;
     if (!tt_handle_name(o, &path)) return ST_NAME_NOT_FOUND;
+    if (tt_drive_root_path(path.c_str())) return ST_ACCESS_DENIED_;   /* a drive root never becomes a reparse point (its dosdevices link stays) */
     struct stat st;
     bool link = o->u.file.link == TT_FILE_LINK;
     bool plain = o->u.file.link == TT_FILE_VIA_PLAIN;   /* a prefix folder: its prefix link is replaced, the host folder stays */

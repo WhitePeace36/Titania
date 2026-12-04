@@ -205,10 +205,12 @@ static bool link_name(tt_object *o, std::string *out)
     return true;
 }
 bool tt_dir_is_empty(const char *path);   /* file_path.cpp */
+bool tt_drive_root_path(const char *u);   /* file_path.cpp */
 static int remove_link(tt_object *o)
 {
     std::string n;
     if (!link_name(o, &n)) return ENOENT;
+    if (tt_drive_root_path(n.c_str())) return EACCES;   /* a drive's dosdevices link stays, as for a delete by path */
     if (o->u.file.link == TT_FILE_VIA_PLAIN && !tt_dir_is_empty(n.c_str())) return ENOTEMPTY;   /* a plain folder to Windows */
     if (unlink(n.c_str())) return errno;
     tt_shortcuts_changed_unix(n.c_str());

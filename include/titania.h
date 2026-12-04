@@ -1113,7 +1113,8 @@ extern __thread bool tt_spawn_deelevate; /* set around CreateProcess of Explorer
 /* an inherited handle: fd-backed objects arrive at fd 4 + fd_slot in the child */
 struct tt_inherit_entry {
     uint32_t handle, type, fd_slot, flags;    /* flags: 1 overlapped, 2 append, 4 pipe server, 8 message pipe, 16 pipe end;
-                                              0x8000: share state follows: access bits << 8, deny bits << 11 (share.cpp) */
+                                              0x8000: share state follows: access bits << 8, deny bits << 11 (share.cpp);
+                                              bits 16-17: the file's link kind (u.file.link, TT_FILE_*) */
     uint64_t a __attribute__((aligned(8))), b;   /* mapping: size, protection; process: pid (8-aligned: 32- and 64-bit processes share it) */
     uint32_t path_off, pad;                   /* file: UTF-8 unix path (0: none); pad: granted access (0: unrestricted) */
 };
