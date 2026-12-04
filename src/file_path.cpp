@@ -150,15 +150,64 @@ static WINAPI BOOL tt_GetFileAttributesExW(LPCWSTR p, int lvl, WIN32_FILE_ATTRIB
  * file systems. No new name: DeleteFile. */
 extern NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags);
 static WINAPI BOOL u8_CopyFile(LPCSTR a, LPCSTR b, BOOL fail);
+/* both names resolve to the same entry (case-insensitively): a case change ("a.txt" -> "A.TXT") gives the entry the
+ * new name as written, Windows keeps that case (bug: the host rename onto itself left "a.txt"); the same name is a
+ * successful no-op. The written name loses trailing dots and blanks as Win32 strips them. Takes and returns ub. */
+static char *case_change_target(char *ub, const char *b)
+{
+    char *sl = strrchr(ub, '/'), *name = sl ? sl + 1 : ub;   /* (a relative host path may have no directory part) */
+    const char *c = b + strlen(b);
+    while (c > b && c[-1] != '\\' && c[-1] != '/' && c[-1] != ':') c--;
+    size_t n = strlen(c);
+    while (n && (c[n - 1] == '.' || c[n - 1] == ' ')) n--;
+    if (!n || n != strlen(name) || !memcmp(c, name, n) || strncasecmp(c, name, n)) return ub;   /* same, or not a pure case change */
+    memcpy(name, c, n);
+    return ub;
+}
+/* ua and ub: one directory, leaves that differ in case only */
+static bool case_variant(const char *ua, const char *ub)
+{
+    const char *sa = strrchr(ua, '/'), *sb = strrchr(ub, '/');
+    size_t da = sa ? (size_t)(sa - ua) + 1 : 0, db = sb ? (size_t)(sb - ub) + 1 : 0;
+    return da == db && !memcmp(ua, ub, da) && strcmp(ua + da, ub + db) && !strcasecmp(ua + da, ub + db);
+}
+/* the case change of ua to ub (case_variant). On a case-sensitive host directory ub does not exist yet: one atomic
+ * rename(2). A case-insensitive one (vfat, exFAT, ext4/f2fs/tmpfs casefold) finds ub as the same entry, and rename(2)
+ * onto itself does nothing there (review 221 L3), so the entry goes through a unique temporary name in the same
+ * directory: never unlinked, RENAME_NOREPLACE both ways, and a failed second step renames it back (worst case after
+ * a crash between the steps: the file under the temporary name). */
+static NTSTATUS case_rename(const char *ua, const char *ub, ULONG flags)
+{
+    struct stat sa, sb;
+    if (lstat(ub, &sb) || lstat(ua, &sa) || sa.st_dev != sb.st_dev || sa.st_ino != sb.st_ino) return tt_share_rename(ua, NULL, ub, flags);
+    static unsigned seq;
+    const char *sl = strrchr(ua, '/');
+    std::string t(ua, sl ? (size_t)(sl - ua) + 1 : 0);
+    char leaf[64];
+    snprintf(leaf, sizeof leaf, "~tt-case-%x-%x.tmp", (unsigned)getpid(), __atomic_fetch_add(&seq, 1, __ATOMIC_RELAXED));
+    t += leaf;
+    NTSTATUS r = tt_share_rename(ua, NULL, t.c_str(), 0);   /* the share checks of the source */
+    if (r) return r;
+    if (!renameat2(AT_FDCWD, t.c_str(), AT_FDCWD, ub, RENAME_NOREPLACE)) { tt_shortcuts_changed_unix(ub); return 0; }
+    int e = errno;
+    if (renameat2(AT_FDCWD, t.c_str(), AT_FDCWD, ua, RENAME_NOREPLACE)) tt_log("MoveFile: %s left as %s (%s)\n", ua, t.c_str(), strerror(errno));
+    return e == EEXIST ? (NTSTATUS)0xC0000035 /* OBJECT_NAME_COLLISION */ : (NTSTATUS)0xC0000022 /* ACCESS_DENIED */;
+}
 static WINAPI BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
 {
     if (!a) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     if (device_refused(a, ERROR_ACCESS_DENIED) || (b && device_refused(b, ERROR_ACCESS_DENIED))) return FALSE;
     if (!b) { char *ua = tt_win_to_unix(a); BOOL ok = delete_path(a, ua, false); free(ua); return ok; }
     char *ua = tt_win_to_unix(a), *ub = tt_win_to_unix(b);
-    NTSTATUS st = tt_share_rename(ua, NULL, ub, flags & 1 /* REPLACE_EXISTING */);
+    if (ua && ub && !strcmp(ua, ub)) ub = case_change_target(ub, b);
+    NTSTATUS st = ua && ub && case_variant(ua, ub) ? case_rename(ua, ub, flags & 1 /* REPLACE_EXISTING */)
+                : tt_share_rename(ua, NULL, ub, flags & 1);
+    /* another file system: MOVEFILE_COPY_ALLOWED copies a file, never a directory (ERROR_NOT_SAME_DEVICE, which the
+     * CRT reports as EXDEV; review 221 L2: CopyFile's error for a directory) */
+    struct stat sd;
+    bool dir = st == (NTSTATUS)0xC00000D4 && ua && !stat(ua, &sd) && S_ISDIR(sd.st_mode);
     free(ua); free(ub);
-    if (st == (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */ && (flags & 2 /* MOVEFILE_COPY_ALLOWED */))
+    if (st == (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */ && (flags & 2 /* MOVEFILE_COPY_ALLOWED */) && !dir)
         return u8_CopyFile(a, b, !(flags & 1)) && u8_DeleteFile(a);
     if (st) { tt_set_last_error(nt_error(st)); return FALSE; }
     return TRUE;

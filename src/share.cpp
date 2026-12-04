@@ -407,13 +407,26 @@ static NTSTATUS delete_open_status(entry *e)
  * POSIX_SEMANTICS 2, IGNORE_READONLY_ATTRIBUTE 0x40 (FileRenameInformationEx). The replaced target
  * must not be open (STATUS_ACCESS_DENIED) unless POSIX semantics and every open shares delete; a
  * directory or (without IGNORE_READONLY) read-only target is never replaced. */
+/* src and dst name one directory entry: the same file (dev, ino), the same directory (by its dev/ino, whatever path
+ * leads there) and the same leaf but for case. Another hard link of the file is another name (review 221 L4: it
+ * counted as the same, rename(2) then did nothing and reported success). */
+static bool same_entry(const char *src, const char *dst)
+{
+    const char *a = strrchr(src, '/'), *b = strrchr(dst, '/');
+    if (strcasecmp(a ? a + 1 : src, b ? b + 1 : dst)) return false;
+    std::string da = a ? std::string(src, a == src ? 1 : (size_t)(a - src)) : ".", db = b ? std::string(dst, b == dst ? 1 : (size_t)(b - dst)) : ".";
+    if (da == db) return true;
+    struct stat x, y;
+    return !stat(da.c_str(), &x) && !stat(db.c_str(), &y) && x.st_dev == y.st_dev && x.st_ino == y.st_ino;
+}
 NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags)
 {
     struct stat ss, ds;
     if (lstat(src, &ss)) return errno == ENOENT ? (NTSTATUS)0xC0000034 /* OBJECT_NAME_NOT_FOUND */ : (NTSTATUS)0xC000003A /* OBJECT_PATH_NOT_FOUND */;
     if (o && o->u.file.access && !(o->u.file.access & DELETE_)) return ST_ACCESS_DENIED;
     bool target = !lstat(dst, &ds);
-    bool same = target && ds.st_dev == ss.st_dev && ds.st_ino == ss.st_ino;   /* a case change of one name */
+    bool one_file = target && ds.st_dev == ss.st_dev && ds.st_ino == ss.st_ino;
+    bool same = one_file && same_entry(src, dst);   /* a case change of one name */
     if (target && !same) {
         if (!(flags & 1)) return ST_NAME_COLLISION;
         if (S_ISDIR(ds.st_mode) || (readonly_file(ds, dst) && !(flags & 0x40))) return ST_ACCESS_DENIED;
@@ -421,10 +434,10 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
     Locked l;
     /* two guards: always in (dev, ino) order, so two renames cannot deadlock */
     entry *es = NULL, *ed = NULL;
-    bool dst_first = target && !same && (ds.st_dev < ss.st_dev || (ds.st_dev == ss.st_dev && ds.st_ino < ss.st_ino));
+    bool dst_first = target && !one_file && (ds.st_dev < ss.st_dev || (ds.st_dev == ss.st_dev && ds.st_ino < ss.st_ino));
     if (dst_first) ed = attach(ds.st_dev, ds.st_ino);
     es = attach(ss.st_dev, ss.st_ino);
-    if (target && !same && !dst_first) ed = attach(ds.st_dev, ds.st_ino);
+    if (target && !one_file && !dst_first) ed = attach(ds.st_dev, ds.st_ino);   /* (one guard for one file) */
     NTSTATUS st = 0;
     if (!o && es) st = delete_open_status(es);   /* MoveFile opens the source for DELETE */
     if (!st && ed) {
@@ -432,7 +445,9 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
         if (open_now && (!(flags & 2) || held(ed, B_DENY + 2))) st = ST_ACCESS_DENIED;
     }
     if (!st) {
-        if (rename(src, dst)) st = errno == EXDEV ? (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */ : errno == ENOTEMPTY || errno == EEXIST ? ST_ACCESS_DENIED
+        /* replacing another hard link of the file: rename(2) does nothing there, the source name goes */
+        if (one_file && !same) { if (unlink(src)) st = errno == EACCES || errno == EPERM ? ST_ACCESS_DENIED : (NTSTATUS)0xC000003A; }
+        else if (rename(src, dst)) st = errno == EXDEV ? (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */ : errno == ENOTEMPTY || errno == EEXIST ? ST_ACCESS_DENIED
                                  : errno == EACCES || errno == EPERM ? ST_ACCESS_DENIED : (NTSTATUS)0xC000003A;
         else { tt_shortcuts_changed_unix(src); tt_shortcuts_changed_unix(dst); }
     }

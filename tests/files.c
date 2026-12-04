@@ -1500,6 +1500,53 @@ static void test_rename(void)
     RemoveDirectoryA("ren_dir"); DeleteFileA("ren_h.bin"); DeleteFileA("ren_f.bin");
     SetLastError(0);
     SCHECK(!MoveFileA("ren_missing.bin", "ren_x.bin") && GetLastError() == ERROR_FILE_NOT_FOUND);
+    /* a case change of one name renames it, Windows keeps the new case (bug: a no-op, the old case stayed); the
+     * same name is a successful no-op; trailing dots and blanks of the new name are dropped */
+    make_file("ren_case.bin"); CreateDirectoryA("ren_cdir", NULL);
+    WIN32_FIND_DATAA fd; HANDLE fh;
+    SCHECK(MoveFileA("ren_case.bin", "REN_Case.BIN"));
+    fh = FindFirstFileA("ren_case.bin", &fd); SCHECK(fh != INVALID_HANDLE_VALUE && !strcmp(fd.cFileName, "REN_Case.BIN")); FindClose(fh);
+    SCHECK(MoveFileExA("REN_Case.BIN", "ren_CASE.bin. .", 0));
+    fh = FindFirstFileA("ren_case.bin", &fd); SCHECK(fh != INVALID_HANDLE_VALUE && !strcmp(fd.cFileName, "ren_CASE.bin")); FindClose(fh);
+    SCHECK(MoveFileA("ren_CASE.bin", "ren_CASE.bin") && exists("ren_CASE.bin"));
+    SCHECK(MoveFileW(L"ren_cdir", L"REN_CDIR"));
+    fh = FindFirstFileA("ren_cdir", &fd); SCHECK(fh != INVALID_HANDLE_VALUE && !strcmp(fd.cFileName, "REN_CDIR") && (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)); FindClose(fh);
+    make_file("ren_other.bin");
+    SetLastError(0);
+    SCHECK(!MoveFileA("ren_other.bin", "REN_CASE.BIN") && GetLastError() == ERROR_ALREADY_EXISTS && exists("ren_other.bin"));   /* another file's name */
+    DeleteFileA("ren_case.bin"); DeleteFileA("ren_other.bin"); RemoveDirectoryA("ren_cdir");
+    /* two hard links of one file are two names (bug, review 221 L4: counted as the same name, MoveFile "succeeded"
+     * and both stayed): without REPLACE_EXISTING ERROR_ALREADY_EXISTS, with it the source name goes */
+    make_file("ren_hl1.bin");
+    if (CreateHardLinkA("ren_hl2.bin", "ren_hl1.bin", NULL)) {
+        SetLastError(0);
+        SCHECK(!MoveFileA("ren_hl1.bin", "ren_hl2.bin") && GetLastError() == ERROR_ALREADY_EXISTS && exists("ren_hl1.bin") && exists("ren_hl2.bin"));
+        SCHECK(!MoveFileA("ren_hl1.bin", "REN_HL2.BIN") && exists("ren_hl1.bin"));
+        SCHECK(MoveFileExA("ren_hl1.bin", "ren_hl2.bin", MOVEFILE_REPLACE_EXISTING) && !exists("ren_hl1.bin") && exists("ren_hl2.bin"));
+        CreateDirectoryA("ren_hld", NULL);
+        SCHECK(CreateHardLinkA("ren_hld\\ren_hl2.bin", "ren_hl2.bin", NULL));                  /* the same leaf in another directory */
+        SetLastError(0);
+        SCHECK(!MoveFileA("ren_hl2.bin", "ren_hld\\REN_HL2.BIN") && GetLastError() == ERROR_ALREADY_EXISTS && exists("ren_hl2.bin"));
+        SCHECK(MoveFileExA("ren_hl2.bin", "ren_hld\\ren_hl2.bin", MOVEFILE_REPLACE_EXISTING) && !exists("ren_hl2.bin") && exists("ren_hld\\ren_hl2.bin"));
+        DeleteFileA("ren_hld\\ren_hl2.bin"); RemoveDirectoryA("ren_hld");
+    } else { printf("FAIL CreateHardLink: %lu\n", GetLastError()); sfails++; }
+    DeleteFileA("ren_hl1.bin"); DeleteFileA("ren_hl2.bin");
+    /* a directory onto another file system: ERROR_NOT_SAME_DEVICE also with MOVEFILE_COPY_ALLOWED (review 221 L2) */
+    if (GetFileAttributesA("Z:\\dev\\shm") != INVALID_FILE_ATTRIBUTES) {
+        char shmd[64]; snprintf(shmd, sizeof shmd, "Z:\\dev\\shm\\ren-%lu", GetCurrentProcessId());
+        CreateDirectoryA("ren_xdir", NULL); make_file("ren_xf.bin");
+        SetLastError(0);
+        BOOL other_fs = !MoveFileExA("ren_xf.bin", shmd, 0) && GetLastError() == ERROR_NOT_SAME_DEVICE;   /* the build may live on tmpfs */
+        DeleteFileA("ren_xf.bin");
+        SetLastError(0);
+        if (other_fs) SCHECK(!MoveFileExA("ren_xdir", shmd, MOVEFILE_COPY_ALLOWED) && GetLastError() == ERROR_NOT_SAME_DEVICE && exists("ren_xdir") && !exists(shmd));
+        RemoveDirectoryA("ren_xdir"); RemoveDirectoryA(shmd);
+    }
+    /* a name longer than the file system takes: ERROR_FILENAME_EXCED_RANGE (bug: Linux's ENAMETOOLONG became
+     * ERROR_GEN_FAILURE, which the CRT then reported as EACCES) */
+    char longname[300]; memset(longname, 'n', 299); longname[299] = 0;
+    SetLastError(0);
+    SCHECK(!CreateDirectoryA(longname, NULL) && GetLastError() == ERROR_FILENAME_EXCED_RANGE);
 }
 
 /* CopyFile(Ex): share modes of other opens apply, the copy keeps the last-write time and the

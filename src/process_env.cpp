@@ -14,6 +14,7 @@ DWORD tt_errno_to_win(int e)
     case EBADF: return ERROR_INVALID_HANDLE;
     case ENOMEM: return ERROR_NOT_ENOUGH_MEMORY;
     case ENOTEMPTY: return ERROR_DIR_NOT_EMPTY;
+    case ENAMETOOLONG: return 206;   /* ERROR_FILENAME_EXCED_RANGE (bug: ERROR_GEN_FAILURE, which the CRT reports as EACCES) */
     case ENOSPC: return 112;  /* ERROR_DISK_FULL */
     case EISDIR: return ERROR_ACCESS_DENIED;
     case EINVAL: return ERROR_INVALID_PARAMETER;
