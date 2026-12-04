@@ -33,6 +33,18 @@ static void *fn(const char *dll, const char *n)
     return p;
 }
 static void us(USTR *u, const WCHAR *s) { u->Buffer = (WCHAR *)s; u->Length = (USHORT)(wcslen(s) * 2); u->MaximumLength = u->Length + 2; }
+#ifdef __i386__
+/* calls a one-argument function the way MSVC code calls a cdecl one (push, call, add $4) and returns how far that
+ * moved the caller's esp: 0 for a cdecl callee, 4 for one that pops its argument itself (stdcall). *res: its eax */
+static int cdecl_esp_drift(void *f, const void *arg, void **res)
+{
+    int d; void *r;
+    __asm__ volatile("movl %%esp, %%esi\n\tpushl %3\n\tcall *%2\n\taddl $4, %%esp\n\tmovl %%esp, %0\n\tsubl %%esi, %0\n\tmovl %%esi, %%esp"
+                     : "=&r"(d), "=a"(r) : "r"(f), "r"(arg) : "ecx", "edx", "esi", "memory");
+    *res = r;
+    return d;
+}
+#endif
 
 int main(void)
 {
@@ -44,8 +56,8 @@ int main(void)
     NTSTATUS (WINAPI *u16to8)(char *, ULONG, ULONG *, const WCHAR *, ULONG) = fn("ntdll.dll", "RtlUnicodeToUTF8N");
     NTSTATUS (WINAPI *qtok)(HANDLE, int, void *, ULONG, ULONG *) = fn("ntdll.dll", "NtQueryInformationToken");
     NTSTATUS (WINAPI *openproc)(HANDLE *, DWORD, const OA *, const CID *) = fn("ntdll.dll", "NtOpenProcess");
-    char *(WINAPI *get_unix)(const WCHAR *) = fn("kernel32.dll", "wine_get_unix_file_name");
-    WCHAR *(WINAPI *get_dos)(const char *) = fn("kernel32.dll", "wine_get_dos_file_name");
+    char *(__cdecl *get_unix)(const WCHAR *) = fn("kernel32.dll", "wine_get_unix_file_name");   /* cdecl in Wine */
+    WCHAR *(__cdecl *get_dos)(const char *) = fn("kernel32.dll", "wine_get_dos_file_name");
     BOOL (WINAPI *dmabuf_supported)(void) = fn("opengl32.dll", "wglWineDmaBufExportSupportedWINE");
     BOOL (WINAPI *dmabuf_export)(UINT, UINT, void *, int *) = fn("opengl32.dll", "wglWineExportDmaBufWINE");
     int (WINAPI *hwnd_open)(HWND) = fn("opengl32.dll", "wglWineHwndDmaBufOpenProducerWINE");
@@ -113,6 +125,20 @@ int main(void)
         CHECK(d && !_wcsicmp(d, cwd));                                                     /* round trip */
         if (u) HeapFree(GetProcessHeap(), 0, u);
         if (d) HeapFree(GetProcessHeap(), 0, d);
+#ifdef __i386__
+        /* both are cdecl: the caller pops the argument. Bug: as stdcall they popped it as well, so the caller's esp
+         * moved by 4 (EOS Easy Anti-Cheat's 32-bit bootstrapper then called glibc's fork 4 bytes off alignment) */
+        void *r = NULL;
+        CHECK(cdecl_esp_drift((void *)get_unix, L".", &r) == 0 && r && ((char *)r)[0] == '/');
+        if (r) HeapFree(GetProcessHeap(), 0, r);
+        r = NULL;
+        CHECK(cdecl_esp_drift((void *)get_unix, NULL, &r) == 0 && !r);                     /* failure path: same */
+        r = NULL;
+        CHECK(cdecl_esp_drift((void *)get_dos, "/", &r) == 0 && r && !wcscmp((WCHAR *)r, L"Z:\\"));
+        if (r) HeapFree(GetProcessHeap(), 0, r);
+        r = NULL;
+        CHECK(cdecl_esp_drift((void *)get_dos, "", &r) == 0 && !r);
+#endif
     }
 
     /* ---- __wine_dbg_ftrace (into WINE_FTRACE_FILE) ---- */

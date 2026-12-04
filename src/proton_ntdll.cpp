@@ -220,8 +220,12 @@ static WINAPI unsigned int tt___wine_dbg_ftrace(char *str, unsigned int size, un
 
 /* ================================================================== kernel32's Wine path helpers */
 
+/* Both are cdecl, as in Wine (kernel32.spec "cdecl"): on x86 the caller pops the argument. As stdcall they popped it
+ * too, so every caller's esp moved by 4: EOS Easy Anti-Cheat's 32-bit bootstrapper then entered the anti-cheat
+ * module 4 bytes off its usual alignment, and glibc's fork (built for x86-64-v3, an aligned vmovdqa to the stack)
+ * crashed in the child it starts the game with (BattleBit Remastered, "fatal signal 11 in host code"). */
 /* a DOS path (relative allowed) -> Linux path in HeapAlloc memory; NULL if its directory is missing */
-static WINAPI char *tt_wine_get_unix_file_name(const WCHAR *dos)
+static CDECL char *tt_wine_get_unix_file_name(const WCHAR *dos)
 {
     if (!dos) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     WCHAR full[1024];
@@ -235,7 +239,7 @@ static WINAPI char *tt_wine_get_unix_file_name(const WCHAR *dos)
     return r;
 }
 /* a Linux path (relative to the working directory allowed) -> DOS path in HeapAlloc memory */
-static WINAPI WCHAR *tt_wine_get_dos_file_name(const char *unix_name)
+static CDECL WCHAR *tt_wine_get_dos_file_name(const char *unix_name)
 {
     if (!unix_name || !*unix_name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     std::string p = unix_name;

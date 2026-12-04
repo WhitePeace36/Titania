@@ -19,7 +19,7 @@ __declspec(dllexport) int bridge_client(void)
     HMODULE nt = GetModuleHandleA("ntdll.dll"), k32 = GetModuleHandleA("kernel32.dll");
     NTSTATUS (WINAPI *NtQueryVirtualMemory)(HANDLE, const void *, int, void *, SIZE_T, SIZE_T *) = (void *)GetProcAddress(nt, "NtQueryVirtualMemory");
     NTSTATUS (WINAPI *unix_call)(UINT64, unsigned, void *) = (void *)GetProcAddress(nt, "__wine_unix_call");
-    char *(WINAPI *get_unix)(const WCHAR *) = (void *)GetProcAddress(k32, "wine_get_unix_file_name");
+    char *(__cdecl *get_unix)(const WCHAR *) = (void *)GetProcAddress(k32, "wine_get_unix_file_name");   /* cdecl in Wine */
     if (!NtQueryVirtualMemory || !unix_call || !get_unix) return -1;
     UINT64 handle = 0;
     NTSTATUS st = NtQueryVirtualMemory(GetCurrentProcess(), &__ImageBase, 1000, &handle, sizeof handle, NULL);
