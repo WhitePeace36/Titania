@@ -24,7 +24,7 @@
  *   webview2-standalone.x64.exe  the WebView2 Runtime's standalone installer (EdgeUpdate): wants /silent /install and
  *                         writes EdgeUpdate\Clients\{F3017226-...} (pv 150.0.1234.56) and ClientState\{...} (EBWebView) in the
  *                         32-bit registry view, as the runtime's setup does. WV2FAKE_NOKEYS=1: exit 0 without them.
- * VCFAKE_EXIT=<n>: change nothing and exit with n (logged as Burn does). VCFAKE_SLEEP=<ms>: take
+ * VCFAKE_EXIT=<n>: change nothing and exit with n (logged as Burn does, unless VCFAKE_NOLOG=1). VCFAKE_SLEEP=<ms>: take
  * that long first (a slow install, tests/detach.sh). Its command line is appended to C:\vcfake_<arch>.txt
  * (C:\<id>fake_<arch>.txt for the others).
  * `vcredist_fake.exe /open URL` instead: ShellExecute(URL) and exit (tests/detach.sh: the desktop handler it starts
@@ -276,8 +276,10 @@ int main(int argc, char **argv)
     char ev[16];
     if (GetEnvironmentVariableA("VCFAKE_SLEEP", ev, sizeof ev)) Sleep((DWORD)atoi(ev));
     if (GetEnvironmentVariableA("VCFAKE_EXIT", ev, sizeof ev)) {
-        /* Burn's log line with the whole exit code (a Linux exit status keeps 8 bits) */
-        for (int i = 1; i + 1 < argc; i++)
+        /* Burn's log line with the whole exit code (a Linux exit status keeps 8 bits); VCFAKE_NOLOG=1: none, as a
+         * Burn that fails before it opens its log */
+        char nl[4];
+        for (int i = 1; i + 1 < argc && !GetEnvironmentVariableA("VCFAKE_NOLOG", nl, sizeof nl); i++)
             if (!strcmp(argv[i], "/log") && (f = fopen(argv[i + 1], "a"))) { fprintf(f, "[0001:0002][2026-11-30T12:00:00]i007: Exit code: 0x%x, restarting: No\n", atoi(ev)); fclose(f); }
         return atoi(ev);
     }

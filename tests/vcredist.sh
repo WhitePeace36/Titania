@@ -113,7 +113,9 @@ rm -rf "$C"
 # an installer that fails: its exit code is the reason
 urls good.exe; P=$T/fail
 VCFAKE_EXIT=1603 "$R" --install-vcredist "$P" >"$T/out" 2>&1; rc=$?
-ck "installer failure" '[ $rc -ne 0 ] && grep -q "x64 installer failed with exit code 1603" "$T/out" && grep -q "^reason=x64 installer failed with exit code 1603" "$P/vcredist.state"'
+ck "installer failure" '[ $rc -ne 0 ] && grep -q "x64 installer failed with exit code 1603; see $P/drive_c/windows/temp/vcredist_x64.log" "$T/out" && grep -q "^reason=x64 installer failed with exit code 1603" "$P/vcredist.state"'
+VCFAKE_EXIT=6 VCFAKE_NOLOG=1 "$R" --install-vcredist "$P" >"$T/out" 2>&1; rc=$?
+ck "a failure before the installer's log names no log (bug 269)" '[ $rc -ne 0 ] && grep -q "x64 installer failed with exit code 6 (low 8 bits); the installer wrote no log (see $P/vcredist.log)" "$T/out"'
 VCFAKE_EXIT=0 "$R" --install-vcredist "$P" >"$T/out" 2>&1; rc=$?
 ck "exit 0 without the runtime is no success" '[ $rc -ne 0 ] && grep -q "not registered in the prefix" "$T/out"'
 VCFAKE_EXIT=1638 "$R" --install-vcredist "$T/newer" >"$T/out" 2>&1

@@ -1837,7 +1837,9 @@ bool install_one(const Entry &e, const std::string &prefix, int ai, const Instal
         if (rc == 128 + SIGKILL) why = std::string(arch) + " installer timed out";
         else if (rc == 2) why = std::string(arch) + " installer could not start (it is a 32-bit program: is Titania's 32-bit runtime installed?)";
         else why = std::string(arch) + " installer failed with exit code " + std::to_string(rc) + (rc < 256 ? " (low 8 bits)" : "");
-        if (e.log_opt) why += "; see " + unixlog;
+        /* none (or empty): it ended before it got that far (bug 269: a Burn bundle's clean room failed at its start) */
+        struct stat ls;
+        if (e.log_opt) why += !stat(unixlog.c_str(), &ls) && S_ISREG(ls.st_mode) && ls.st_size > 0 ? "; see " + unixlog : "; the installer wrote no log (see " + log_path(e, prefix) + ")";
         return false;
     }
     if (!there) {
