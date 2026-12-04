@@ -41,6 +41,7 @@ struct DNS_RECORD_ {
         struct { void *pNameTarget; WORD wPriority, wWeight, wPort, Pad; } SRV;
         struct { void *pNamePrimaryServer, *pNameAdministrator; DWORD dwSerialNo, dwRefresh, dwRetry, dwExpire, dwDefaultTtl; } SOA;
         struct { void *pNameMailbox, *pNameErrorsMailbox; } MINFO;      /* MINFO, RP */
+        struct { DWORD dwByteCount; BYTE Data[1]; } Null;                /* NULL and types unknown to windns.h */
         BYTE raw[1];
     } Data;
 };
@@ -146,14 +147,14 @@ DNS_RECORD_ *wire_record(int cs, const wire &w, const std::string &name, WORD ty
         if (r) { memcpy(r->Data.AAAA, rd, 16); r->dwReserved = 0; }
         return r;
     }
-    case T_PTR_: case T_CNAME_: case T_NS_: {
+    case T_PTR_: case T_CNAME_: case T_NS_: case 3 /* MD */: case 4 /* MF */: case 7 /* MB */: case 8 /* MG */: case 9 /* MR */: case 39 /* DNAME */: {
         if (get_name(w, rdoff, dn) < 0) return nullptr;
         std::vector<std::string> s{ dn };
         DNS_RECORD_ *r = new_record(cs, name, type, ttl, sizeof r->Data.PTR, s);
         if (r) fill(r, cs, s, { &r->Data.PTR.pNameHost });
         return r;
     }
-    case T_MX_: {
+    case T_MX_: case 18 /* AFSDB */: case 21 /* RT */: {
         if (len < 3 || get_name(w, rdoff + 2, dn) < 0) return nullptr;
         std::vector<std::string> s{ dn };
         DNS_RECORD_ *r = new_record(cs, name, type, ttl, sizeof r->Data.MX, s);
@@ -181,7 +182,17 @@ DNS_RECORD_ *wire_record(int cs, const wire &w, const std::string &name, WORD ty
         fill(r, cs, s, { &r->Data.SOA.pNamePrimaryServer, &r->Data.SOA.pNameAdministrator });
         return r;
     }
-    case T_TXT_: {
+    case 14 /* MINFO */: case 17 /* RP */: {
+        int n1 = get_name(w, rdoff, dn);
+        if (n1 < 0 || (unsigned)n1 >= len) return nullptr;
+        int n2 = get_name(w, rdoff + (size_t)n1, dn2);
+        if (n2 < 0 || (unsigned)(n1 + n2) > len) return nullptr;
+        std::vector<std::string> s{ dn, dn2 };
+        DNS_RECORD_ *r = new_record(cs, name, type, ttl, sizeof r->Data.MINFO, s);
+        if (r) fill(r, cs, s, { &r->Data.MINFO.pNameMailbox, &r->Data.MINFO.pNameErrorsMailbox });
+        return r;
+    }
+    case T_TXT_: case 13 /* HINFO */: case 19 /* X25 */: case 20 /* ISDN */: {
         std::vector<std::string> s;
         for (unsigned i = 0; i < len; ) { unsigned n = rd[i]; if (i + 1 + n > len) return nullptr; s.emplace_back((const char *)rd + i + 1, n); i += 1 + n; }
         size_t dl = offsetof(decltype(DNS_RECORD_::Data.TXT), pStringArray) + sizeof(void *) * (s.empty() ? 1 : s.size());
@@ -193,8 +204,19 @@ DNS_RECORD_ *wire_record(int cs, const wire &w, const std::string &name, WORD ty
         fill(r, cs, s, slots);
         return r;
     }
+    /* shortcut: windns.h types with other shapes (WKS, SIG, KEY, NXT, ATMA, NAPTR, OPT, DS, RRSIG, NSEC, DNSKEY,
+     * DHCID, NSEC3*, TLSA, TKEY, TSIG, WINS*) are skipped; give them their DNS_*_DATA shapes when an app needs one */
+    case 11: case 24: case 25: case 30: case 34: case 35: case 41: case 43: case 46: case 47: case 48: case 49: case 50: case 51: case 52:
+    case 249: case 250: case 0xFF01: case 0xFF02:
+        return nullptr;
+    default: {   /* NULL and the types windns.h has no shape for: DNS_NULL_DATA, the rdata as it came */
+        size_t dl = offsetof(decltype(DNS_RECORD_::Data.Null), Data) + len;
+        if (dl > 0xFFFF) return nullptr;   /* wDataLength is a WORD */
+        DNS_RECORD_ *r = new_record(cs, name, type, ttl, dl, {});
+        if (r) { r->Data.Null.dwByteCount = len; memcpy(r->Data.Null.Data, rd, len); r->dwReserved = 0; }
+        return r;
     }
-    return nullptr;
+    }
 }
 
 DWORD rcode_error(int rc)
@@ -651,8 +673,200 @@ static WINAPI LONG tt_DnsCancelQuery(DNS_QUERY_CANCEL_ *cancel)
     return 0;
 }
 
+/* ================================================================== messages, record comparison, contexts */
+namespace {
+enum : DWORD { DNS_ERROR_BAD_PACKET_ = 9502, ERROR_MORE_DATA_ = 234 };
+struct DNS_HEADER_ { WORD Xid; BYTE Flags1, Flags2; WORD QuestionCount, AnswerCount, NameServerCount, AdditionalCount; };
+/* a record's charset; DnsCharSetUnknown (0), what a zeroed app-built record has, counts as Unicode as on Windows */
+int cs_of(const DNS_RECORD_ *r) { int c = (int)(r->Flags >> 3 & 3); return c ? c : CS_UNICODE; }
+/* two dnsapi strings of charsets ca/cb, exactly (TXT) or as DNS names (case and trailing dots ignored) */
+bool str_eq(const void *a, const void *b, int ca, int cb, bool name)
+{
+    if (!a || !b) return a == b;
+    std::u16string x = to16(a, ca), y = to16(b, cb);
+    return name ? name_eq(x.c_str(), y.c_str()) : x == y;
+}
+/* Windows compares type, section, the delete flag, owner name and data; the TTL and the charset do not count
+ * (Wine's dnsapi tests, run on Windows: a Unicode and an ANSI record of the same name are equal) */
+bool record_eq(const DNS_RECORD_ *a, const DNS_RECORD_ *b)
+{
+    if (a->wType != b->wType || (a->Flags & 7) != (b->Flags & 7)) return false;
+    int ca = cs_of(a), cb = cs_of(b);
+    auto seq = [ca, cb](const void *x, const void *y) { return str_eq(x, y, ca, cb, true); };
+    if (!seq(a->pName, b->pName)) return false;
+    switch (a->wType) {
+    case T_PTR_: case T_CNAME_: case T_NS_: case 3: case 4: case 7: case 8: case 9: case 39:
+        return seq(a->Data.PTR.pNameHost, b->Data.PTR.pNameHost);
+    case T_MX_: case 18: case 21:
+        return a->Data.MX.wPreference == b->Data.MX.wPreference && seq(a->Data.MX.pNameExchange, b->Data.MX.pNameExchange);
+    case T_SRV_:
+        return a->Data.SRV.wPriority == b->Data.SRV.wPriority && a->Data.SRV.wWeight == b->Data.SRV.wWeight && a->Data.SRV.wPort == b->Data.SRV.wPort
+            && seq(a->Data.SRV.pNameTarget, b->Data.SRV.pNameTarget);
+    case T_SOA_:
+        return a->Data.SOA.dwSerialNo == b->Data.SOA.dwSerialNo && a->Data.SOA.dwRefresh == b->Data.SOA.dwRefresh && a->Data.SOA.dwRetry == b->Data.SOA.dwRetry
+            && a->Data.SOA.dwExpire == b->Data.SOA.dwExpire && a->Data.SOA.dwDefaultTtl == b->Data.SOA.dwDefaultTtl
+            && seq(a->Data.SOA.pNamePrimaryServer, b->Data.SOA.pNamePrimaryServer) && seq(a->Data.SOA.pNameAdministrator, b->Data.SOA.pNameAdministrator);
+    case 14: case 17:
+        return seq(a->Data.MINFO.pNameMailbox, b->Data.MINFO.pNameMailbox) && seq(a->Data.MINFO.pNameErrorsMailbox, b->Data.MINFO.pNameErrorsMailbox);
+    case T_TXT_: case 13: case 19: case 20:
+        if (a->Data.TXT.dwStringCount != b->Data.TXT.dwStringCount) return false;
+        for (DWORD i = 0; i < a->Data.TXT.dwStringCount; i++) if (!str_eq(a->Data.TXT.pStringArray[i], b->Data.TXT.pStringArray[i], ca, cb, false)) return false;
+        return true;
+    /* shortcut: SIG, NXT, NAPTR, RRSIG, NSEC, TKEY, TSIG, WINSR hold pointers, compared here as raw bytes (equal only
+     * when they share their strings); follow them when an app compares such records */
+    default:
+        return a->wDataLength == b->wDataLength && !memcmp(&a->Data, &b->Data, a->wDataLength);
+    }
+}
+/* the records of a message whose header counts are in host order (DNS_BYTE_FLIP_HEADER_COUNTS done), every
+ * section, each record marked with its section. Not checked on Windows: Wine skips the authority section and
+ * returns DNS_ERROR_BAD_PACKET for a message without answers; here all sections count (the record Flags carry a
+ * section for each) and no records gives DNS_INFO_NO_RECORDS, as DnsQuery does */
+DWORD extract(const BYTE *msg, size_t len, int cs, DNS_RECORD_ **out)
+{
+    if (!msg || !out || len < sizeof(DNS_HEADER_)) return ERROR_INVALID_PARAMETER;
+    *out = nullptr;
+    DNS_HEADER_ h; memcpy(&h, msg, sizeof h);
+    wire w{ msg, len };
+    size_t p = sizeof h;
+    std::string name;
+    for (unsigned i = 0; i < h.QuestionCount; i++) {
+        int n = get_name(w, p, name);
+        if (n < 0 || p + (size_t)n + 4 > len) return DNS_ERROR_BAD_PACKET_;
+        p += (size_t)n + 4;
+    }
+    DNS_RECORD_ *head = nullptr, **tail = &head;
+    unsigned counts[3] = { h.AnswerCount, h.NameServerCount, h.AdditionalCount };
+    for (DWORD section = 1; section <= 3; section++)
+        for (unsigned i = 0; i < counts[section - 1]; i++) {
+            int n = get_name(w, p, name);
+            if (n < 0 || p + (size_t)n + 10 > len) { free_list(head); return DNS_ERROR_BAD_PACKET_; }
+            p += (size_t)n;
+            WORD type = get16(msg + p), cls = get16(msg + p + 2);
+            DWORD ttl = get32(msg + p + 4);
+            unsigned rdlen = get16(msg + p + 8);
+            p += 10;
+            if (p + rdlen > len) { free_list(head); return DNS_ERROR_BAD_PACKET_; }
+            DNS_RECORD_ *r = cls == 1 ? wire_record(cs, w, name, type, ttl, p, rdlen) : nullptr;
+            p += rdlen;
+            if (!r) continue;   /* a type without a DNS_RECORD shape here, or another class */
+            r->Flags = (r->Flags & ~3u) | section;
+            *tail = r; tail = &r->pNext;
+        }
+    if (!head) return DNS_INFO_NO_RECORDS_;
+    *out = head;
+    return 0;
+}
+/* one question (class IN) after a header: recursion desired as asked, counts in host order like extract's */
+BOOL write_question(BYTE *buf, DWORD *size, const std::string &name, WORD type, WORD xid, BOOL recurse)
+{
+    if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::vector<BYTE> body;
+    size_t a = 0;
+    std::string nm = name.size() > 1 && name.back() == '.' ? name.substr(0, name.size() - 1) : name;
+    if (nm != "." && !nm.empty())
+        while (a <= nm.size()) {
+            size_t e = nm.find('.', a); if (e == std::string::npos) e = nm.size();
+            if (e == a || e - a > 63) { tt_set_last_error(DNS_ERROR_INVALID_NAME_); return FALSE; }
+            body.push_back((BYTE)(e - a)); body.insert(body.end(), nm.begin() + (long)a, nm.begin() + (long)e);
+            a = e + 1;
+        }
+    body.push_back(0);
+    if (body.size() > 255) { tt_set_last_error(DNS_ERROR_INVALID_NAME_); return FALSE; }
+    BYTE tc[4] = { (BYTE)(type >> 8), (BYTE)type, 0, 1 /* IN */ };
+    body.insert(body.end(), tc, tc + 4);
+    DWORD need = (DWORD)(sizeof(DNS_HEADER_) + body.size());
+    if (!buf || *size < need) { *size = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    DNS_HEADER_ h = {};
+    h.Xid = xid; h.Flags1 = recurse ? 1 : 0; h.QuestionCount = 1;
+    memcpy(buf, &h, sizeof h);
+    memcpy(buf + sizeof h, body.data(), body.size());
+    *size = need;
+    return TRUE;
+}
+/* DnsAcquireContextHandle: the security context of dynamic updates; the credentials are copied, as Windows does */
+constexpr DWORD DNS_CTX_MAGIC = 0x444E5343;
+struct dns_ctx { DWORD magic; DWORD flags; std::u16string user, domain, password; bool has_creds; };
+struct auth_identity { void *User; ULONG UserLength; void *Domain; ULONG DomainLength; void *Password; ULONG PasswordLength; ULONG Flags; };
+DWORD acquire_ctx(DWORD flags, const auth_identity *id, HANDLE *out, int cs)
+{
+    if (!out) return ERROR_INVALID_PARAMETER;
+    dns_ctx *c = new dns_ctx{ DNS_CTX_MAGIC, flags, u"", u"", u"", id != nullptr };
+    if (id) {
+        /* SEC_WINNT_AUTH_IDENTITY_UNICODE (2) names the strings' charset, ANSI otherwise */
+        int scs = id->Flags == 2 ? CS_UNICODE : cs == CS_UNICODE ? CS_ANSI : cs;
+        /* counted strings, not NUL-terminated: never read past n */
+        auto take = [scs](const void *s, ULONG n) -> std::u16string {
+            if (!s || !n) return u"";
+            if (scs == CS_UNICODE) return std::u16string((const char16_t *)s, n);
+            if (n > INT_MAX) return u"";
+            WCHAR *w = scs == CS_UTF8 ? tt_u2w((const char *)s, (int)n) : tt_a2w((const char *)s, (int)n, tt_acp);
+            std::u16string r = w ? (const char16_t *)w : u"";
+            free(w);
+            return r;
+        };
+        c->user = take(id->User, id->UserLength); c->domain = take(id->Domain, id->DomainLength); c->password = take(id->Password, id->PasswordLength);
+    }
+    *out = (HANDLE)c;
+    return 0;
+}
+} // namespace
+
+static WINAPI LONG tt_DnsExtractRecordsFromMessage_W(void *buf, WORD len, DNS_RECORD_ **out) { return (LONG)extract((const BYTE *)buf, len, CS_UNICODE, out); }
+static WINAPI LONG tt_DnsExtractRecordsFromMessage_UTF8(void *buf, WORD len, DNS_RECORD_ **out) { return (LONG)extract((const BYTE *)buf, len, CS_UTF8, out); }
+static WINAPI BOOL tt_DnsWriteQuestionToBuffer_W(void *buf, DWORD *size, const WCHAR *name, WORD type, WORD xid, BOOL recurse)
+{
+    if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return write_question((BYTE *)buf, size, to8(name, CS_UNICODE), type, xid, recurse);
+}
+static WINAPI BOOL tt_DnsWriteQuestionToBuffer_UTF8(void *buf, DWORD *size, const char *name, WORD type, WORD xid, BOOL recurse)
+{
+    if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return write_question((BYTE *)buf, size, name, type, xid, recurse);
+}
+static WINAPI BOOL tt_DnsRecordCompare(DNS_RECORD_ *a, DNS_RECORD_ *b)
+{
+    if (!a || !b) return a == b;
+    return record_eq(a, b);
+}
+/* equal sets: every record of each is in the other, in any order; the differences as copies (DnsRecordListFree) */
+static WINAPI BOOL tt_DnsRecordSetCompare(DNS_RECORD_ *s1, DNS_RECORD_ *s2, DNS_RECORD_ **d1, DNS_RECORD_ **d2)
+{
+    if (d1) *d1 = nullptr;
+    if (d2) *d2 = nullptr;
+    if (!s1 && !s2) return FALSE;   /* Windows (Wine's tests, run on Windows) */
+    bool same = true;
+    auto diff = [&same](DNS_RECORD_ *from, DNS_RECORD_ *other, DNS_RECORD_ **outl) {
+        DNS_RECORD_ **tail = outl;
+        for (DNS_RECORD_ *r = from; r; r = r->pNext) {
+            bool found = false;
+            for (DNS_RECORD_ *o = other; o && !found; o = o->pNext) found = record_eq(r, o);
+            if (found) continue;
+            same = false;
+            if (!tail) continue;
+            int cs = cs_of(r);
+            if (DNS_RECORD_ *c = copy_record(r, cs, cs)) { *tail = c; tail = &c->pNext; }
+        }
+    };
+    diff(s1, s2, d1);
+    diff(s2, s1, d2);
+    return same;
+}
+static WINAPI LONG tt_DnsAcquireContextHandle_W(DWORD flags, void *creds, HANDLE *out) { return (LONG)acquire_ctx(flags, (const auth_identity *)creds, out, CS_UNICODE); }
+static WINAPI LONG tt_DnsAcquireContextHandle_A(DWORD flags, void *creds, HANDLE *out) { return (LONG)acquire_ctx(flags, (const auth_identity *)creds, out, CS_ANSI); }
+static WINAPI void tt_DnsReleaseContextHandle(HANDLE h)
+{
+    dns_ctx *c = (dns_ctx *)h;
+    if (!c || c->magic != DNS_CTX_MAGIC) return;
+    c->magic = 0;
+    for (char16_t &ch : c->password) ch = 0;   /* no secret left in freed memory */
+    delete c;
+}
+
 TT_EXPORTS("dnsapi", dnsapi, TT_X(DnsQuery_W), TT_X(DnsQuery_A), TT_X(DnsQuery_UTF8), TT_X(DnsFree), TT_X(DnsRecordListFree),
     TT_X(DnsQueryEx), TT_X(DnsCancelQuery), TT_X(DnsValidateName_W), TT_X(DnsValidateName_A), TT_X(DnsValidateName_UTF8),
     TT_X(DnsNameCompare_W), TT_X(DnsNameCompare_A), TT_X(DnsFlushResolverCache), TT_X(DnsFlushResolverCacheEntry_A),
     TT_X(DnsFlushResolverCacheEntry_UTF8), TT_X(DnsFlushResolverCacheEntry_W), TT_X(DnsGetCacheDataTable),
-    TT_X(DnsRecordCopyEx), TT_X(DnsRecordSetCopyEx), TT_X(DnsRecordSetDetach))
+    TT_X(DnsRecordCopyEx), TT_X(DnsRecordSetCopyEx), TT_X(DnsRecordSetDetach),
+    TT_X(DnsExtractRecordsFromMessage_W), TT_X(DnsExtractRecordsFromMessage_UTF8), TT_X(DnsWriteQuestionToBuffer_W), TT_X(DnsWriteQuestionToBuffer_UTF8),
+    TT_X(DnsRecordCompare), TT_X(DnsRecordSetCompare), TT_X(DnsAcquireContextHandle_W), TT_X(DnsAcquireContextHandle_A), TT_X(DnsReleaseContextHandle))

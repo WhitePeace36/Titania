@@ -762,6 +762,144 @@ static int listen_child(void)
 }
 /* another Titania process's listener opened just after the owner cache was filled has that owner at once (bug,
  * review 237 L3: owner 0 for up to a second, and a caller that checked once saw "port taken by someone else") */
+/* DNS messages: DnsWriteQuestionToBuffer, DnsExtractRecordsFromMessage (header counts in host order, as after
+ * DNS_BYTE_FLIP_HEADER_COUNTS), DnsRecordCompare / DnsRecordSetCompare, context handles */
+static void test_dnsapi_msg(void)
+{
+    HMODULE d = LoadLibraryA("dnsapi.dll");
+    BOOL (WINAPI *wq)(PDNS_MESSAGE_BUFFER, PDWORD, PCWSTR, WORD, WORD, BOOL) = (void *)GetProcAddress(d, "DnsWriteQuestionToBuffer_W");
+    BOOL (WINAPI *wq8)(PDNS_MESSAGE_BUFFER, PDWORD, PCSTR, WORD, WORD, BOOL) = (void *)GetProcAddress(d, "DnsWriteQuestionToBuffer_UTF8");
+    DNS_STATUS (WINAPI *ex)(PDNS_MESSAGE_BUFFER, WORD, PDNS_RECORD *) = (void *)GetProcAddress(d, "DnsExtractRecordsFromMessage_W");
+    DNS_STATUS (WINAPI *ex8)(PDNS_MESSAGE_BUFFER, WORD, PDNS_RECORDA *) = (void *)GetProcAddress(d, "DnsExtractRecordsFromMessage_UTF8");
+    BOOL (WINAPI *cmp)(PDNS_RECORD, PDNS_RECORD) = (void *)GetProcAddress(d, "DnsRecordCompare");
+    BOOL (WINAPI *scmp)(PDNS_RECORD, PDNS_RECORD, PDNS_RECORD *, PDNS_RECORD *) = (void *)GetProcAddress(d, "DnsRecordSetCompare");
+    DNS_STATUS (WINAPI *acqW)(DWORD, PVOID, PHANDLE) = (void *)GetProcAddress(d, "DnsAcquireContextHandle_W");
+    DNS_STATUS (WINAPI *acqA)(DWORD, PVOID, PHANDLE) = (void *)GetProcAddress(d, "DnsAcquireContextHandle_A");
+    void (WINAPI *rel)(HANDLE) = (void *)GetProcAddress(d, "DnsReleaseContextHandle");
+    void (WINAPI *lfree)(PDNS_RECORD, DNS_FREE_TYPE) = (void *)GetProcAddress(d, "DnsRecordListFree");
+    CHECK(wq && wq8 && ex && ex8 && cmp && scmp && acqW && acqA && rel && lfree);
+    if (!(wq && wq8 && ex && ex8 && cmp && scmp && acqW && acqA && rel && lfree)) return;
+
+    /* the question: header, "\x07example\x03com\0", type, class IN */
+    BYTE buf[512]; DWORD size = 0;
+    SetLastError(0xdead);
+    CHECK(!wq(NULL, &size, L"example.com", DNS_TYPE_SRV, 0x1234, TRUE) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && size == 12 + 13 + 4);
+    size = 12;
+    CHECK(!wq((PDNS_MESSAGE_BUFFER)buf, &size, L"example.com", DNS_TYPE_SRV, 0x1234, TRUE) && size == 29);
+    size = sizeof buf;
+    CHECK(wq((PDNS_MESSAGE_BUFFER)buf, &size, L"example.com.", DNS_TYPE_SRV, 0x1234, TRUE) && size == 29);
+    DNS_HEADER *h = (DNS_HEADER *)buf;
+    CHECK(h->Xid == 0x1234 && h->RecursionDesired == 1 && !h->IsResponse && h->QuestionCount == 1 && !h->AnswerCount);
+    CHECK(!memcmp(buf + 12, "\x07" "example\x03" "com\0\0\x21\0\x01", 17));
+    size = sizeof buf;
+    CHECK(wq8((PDNS_MESSAGE_BUFFER)buf, &size, "a.b", DNS_TYPE_A, 7, FALSE) && size == 12 + 5 + 4 && !((DNS_HEADER *)buf)->RecursionDesired);
+    size = sizeof buf;
+    SetLastError(0xdead);
+    CHECK(!wq8((PDNS_MESSAGE_BUFFER)buf, &size, "a..b", DNS_TYPE_A, 7, FALSE) && GetLastError() == ERROR_INVALID_NAME);
+    CHECK(!wq8((PDNS_MESSAGE_BUFFER)buf, NULL, "a.b", DNS_TYPE_A, 7, FALSE) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    /* a response: the question, an A answer (compressed name), an SRV answer, an NS authority, a TXT additional */
+    static const BYTE msg[] = {
+        0x12, 0x34, 0x81, 0x80, 1, 0, 3, 0, 1, 0, 1, 0,   /* counts in host order (little-endian here) */
+        7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1,
+        0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 0, 0, 1,
+        0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 0, 0, 2,
+        4, '_', 's', 'v', 'c', 0xC0, 12, 0, 33, 0, 1, 0, 0, 1, 0, 0, 8, 0, 5, 0, 10, 0x1F, 0x90, 0xC0, 12,
+        0xC0, 12, 0, 2, 0, 1, 0, 0, 0, 30, 0, 5, 2, 'n', 's', 0xC0, 12,
+        0xC0, 12, 0, 16, 0, 1, 0, 0, 0, 30, 0, 6, 2, 'h', 'i', 2, 'y', 'o',
+    };
+    PDNS_RECORD r = NULL, r2 = NULL;
+    CHECK(ex((PDNS_MESSAGE_BUFFER)msg, sizeof msg, &r) == 0 && r);
+    if (r) {
+        PDNS_RECORD a1 = r, a2 = a1->pNext, srv = a2 ? a2->pNext : NULL, ns = srv ? srv->pNext : NULL, txt = ns ? ns->pNext : NULL;
+        CHECK(a1->wType == DNS_TYPE_A && !wcscmp((const WCHAR *)a1->pName, L"example.com") && a1->Data.A.IpAddress == htonl(0x0A000001) && a1->dwTtl == 60 && a1->Flags.S.Section == DnsSectionAnswer);
+        CHECK(a2 && a2->Data.A.IpAddress == htonl(0x0A000002));
+        CHECK(srv && srv->wType == DNS_TYPE_SRV && !wcscmp((const WCHAR *)srv->pName, L"_svc.example.com") && srv->Data.SRV.wPort == 8080 && srv->Data.SRV.wWeight == 10 && !wcscmp((const WCHAR *)srv->Data.SRV.pNameTarget, L"example.com"));
+        CHECK(ns && ns->wType == DNS_TYPE_NS && ns->Flags.S.Section == DnsSectionAuthority && !wcscmp((const WCHAR *)ns->Data.NS.pNameHost, L"ns.example.com"));
+        CHECK(txt && txt->wType == DNS_TYPE_TEXT && txt->Flags.S.Section == DnsSectionAddtional && txt->Data.TXT.dwStringCount == 2 && !wcscmp((const WCHAR *)txt->Data.TXT.pStringArray[1], L"yo") && !txt->pNext);
+        /* compare: the TTL does not count, the data and the name (case-insensitive) do */
+        CHECK(ex((PDNS_MESSAGE_BUFFER)msg, sizeof msg, &r2) == 0 && r2);
+        if (r2) {
+            CHECK(cmp(r, r2) && cmp(srv, r2->pNext->pNext) && !cmp(r, r2->pNext) && !cmp(r, srv));
+            r2->dwTtl = 5; CHECK(cmp(r, r2));
+            ((WCHAR *)(void *)r2->pName)[0] = L'E'; CHECK(cmp(r, r2));
+            r2->Flags.S.Section = DnsSectionAuthority; CHECK(!cmp(r, r2));
+            r2->Flags.S.Section = DnsSectionAnswer;
+            ((WCHAR *)(void *)r2->pNext->pNext->pNext->pNext->Data.TXT.pStringArray[1])[0] = L'Y'; CHECK(!cmp(txt, r2->pNext->pNext->pNext->pNext));   /* TXT: case counts (not checked on Windows; Wine ignores it) */
+            /* sets: order does not count; the differences come back as copies */
+            PDNS_RECORD d1 = (PDNS_RECORD)1, d2 = (PDNS_RECORD)1;
+            CHECK(!scmp(r, r2, &d1, &d2) && d1 && d1->wType == DNS_TYPE_TEXT && !d1->pNext && d2 && d2->wType == DNS_TYPE_TEXT && d2 != r2->pNext->pNext->pNext->pNext);
+            lfree(d1, DnsFreeRecordList); lfree(d2, DnsFreeRecordList);
+            PDNS_RECORD t = r->pNext; r->pNext = NULL;   /* {a1} vs {a2, a1}: a2 is extra */
+            PDNS_RECORD t2 = r2->pNext->pNext; r2->pNext->pNext = NULL;
+            CHECK(!scmp(r, r2, &d1, &d2) && !d1 && d2 && d2->Data.A.IpAddress == htonl(0x0A000002));
+            lfree(d2, DnsFreeRecordList);
+            CHECK(scmp(r2, r2, &d1, &d2) && !d1 && !d2);
+            d1 = d2 = (PDNS_RECORD)1;   /* two empty sets: FALSE on Windows (Wine's tests) */
+            CHECK(!scmp(NULL, NULL, &d1, &d2) && !d1 && !d2 && !scmp(NULL, NULL, NULL, NULL));
+            r->pNext = t; r2->pNext->pNext = t2;
+            lfree(r2, DnsFreeRecordList);
+        }
+        lfree(r, DnsFreeRecordList);
+    }
+    {   /* the charset does not count, and CharSet 0 (DnsCharSetUnknown) is Unicode (Wine's tests, run on Windows) */
+        DNS_RECORDW w1 = { 0 }, w2 = { 0 }; DNS_RECORDA a1 = { 0 };
+        w1.pName = (PWSTR)L"localhost"; w1.wType = DNS_TYPE_A; w1.wDataLength = sizeof(DNS_A_DATA);
+        a1.pName = (PSTR)"localhost"; a1.wType = DNS_TYPE_A; a1.wDataLength = sizeof(DNS_A_DATA); a1.Flags.S.CharSet = DnsCharSetAnsi;
+        CHECK(cmp((PDNS_RECORD)&w1, (PDNS_RECORD)&a1) && cmp((PDNS_RECORD)&a1, (PDNS_RECORD)&w1));
+        w1.wType = w2.wType = DNS_TYPE_PTR; w1.wDataLength = w2.wDataLength = sizeof(DNS_PTR_DATAW);
+        w2.pName = (PWSTR)L"LOCALHOST.";
+        w1.Data.PTR.pNameHost = (PWSTR)L"foo.com"; w2.Data.PTR.pNameHost = (PWSTR)L"fxyz.net";
+        CHECK(!cmp((PDNS_RECORD)&w1, (PDNS_RECORD)&w2));
+        w2.Data.PTR.pNameHost = (PWSTR)L"Foo.com"; CHECK(cmp((PDNS_RECORD)&w1, (PDNS_RECORD)&w2));
+        w2.pName = (PWSTR)L"localhose"; CHECK(!cmp((PDNS_RECORD)&w1, (PDNS_RECORD)&w2));
+        PDNS_RECORD d1 = NULL, d2 = NULL;   /* the difference copies of CharSet-0 records come out in Unicode */
+        CHECK(!scmp((PDNS_RECORD)&w1, (PDNS_RECORD)&w2, &d1, &d2) && d1 && d2 && !wcscmp((PCWSTR)d2->pName, L"localhose") && !wcscmp((PCWSTR)d1->Data.PTR.pNameHost, L"foo.com"));
+        lfree(d1, DnsFreeRecordList); lfree(d2, DnsFreeRecordList);
+    }
+    {   /* HINFO in the TXT shape, a type windns.h does not know as DNS_NULL_DATA */
+        static const BYTE m2[] = {
+            0, 1, 0x81, 0x80, 0, 0, 2, 0, 0, 0, 0, 0,
+            1, 'h', 0, 0, 13, 0, 1, 0, 0, 0, 9, 0, 7, 3, 'c', 'p', 'u', 2, 'o', 's',
+            1, 'u', 0, 0x12, 0x34, 0, 1, 0, 0, 0, 9, 0, 3, 1, 2, 3,
+        };
+        CHECK(ex((PDNS_MESSAGE_BUFFER)m2, sizeof m2, &r) == 0 && r);
+        if (r) {
+            PDNS_RECORD u = r->pNext;
+            CHECK(r->wType == DNS_TYPE_HINFO && r->Data.HINFO.dwStringCount == 2 && !wcscmp((PCWSTR)r->Data.HINFO.pStringArray[0], L"cpu") && !wcscmp((PCWSTR)r->Data.HINFO.pStringArray[1], L"os"));
+            CHECK(u && u->wType == 0x1234 && u->Data.Null.dwByteCount == 3 && !memcmp(u->Data.Null.Data, "\1\2\3", 3) && !u->pNext);
+            lfree(r, DnsFreeRecordList);
+        }
+    }
+    PDNS_RECORDA ra = NULL;
+    CHECK(ex8((PDNS_MESSAGE_BUFFER)msg, sizeof msg, &ra) == 0 && ra && !strcmp(ra->pName, "example.com"));
+    if (ra) lfree((PDNS_RECORD)ra, DnsFreeRecordList);
+    r = (PDNS_RECORD)1;
+    CHECK(ex((PDNS_MESSAGE_BUFFER)msg, sizeof msg - 3, &r) == DNS_ERROR_BAD_PACKET && !r);   /* the last record cut short */
+    CHECK(ex((PDNS_MESSAGE_BUFFER)msg, 11, &r) == ERROR_INVALID_PARAMETER && ex((PDNS_MESSAGE_BUFFER)msg, sizeof msg, NULL) == ERROR_INVALID_PARAMETER);
+    BYTE q[64]; size = sizeof q;   /* a question alone: no records */
+    CHECK(wq8((PDNS_MESSAGE_BUFFER)q, &size, "x.y", DNS_TYPE_A, 1, TRUE) && ex((PDNS_MESSAGE_BUFFER)q, (WORD)size, &r) == DNS_INFO_NO_RECORDS && !r);
+
+    /* context handles for dynamic updates */
+    struct { const WCHAR *User; ULONG UserLength; const WCHAR *Domain; ULONG DomainLength; const WCHAR *Password; ULONG PasswordLength; ULONG Flags; } id = { L"user", 4, L"dom", 3, L"pw", 2, 2 /* SEC_WINNT_AUTH_IDENTITY_UNICODE */ };   /* SEC_WINNT_AUTH_IDENTITY_W */
+    HANDLE c1 = NULL, c2 = NULL;
+    CHECK(acqW(0, &id, &c1) == 0 && c1 && acqA(0, NULL, &c2) == 0 && c2 && c1 != c2);
+    CHECK(acqW(0, NULL, NULL) == ERROR_INVALID_PARAMETER);
+    rel(c1); rel(c2); rel(NULL);
+    /* the strings are counted, not NUL-terminated: a password ending at a page with no access must not be read past */
+    BYTE *pg = VirtualAlloc(NULL, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    DWORD old;
+    CHECK(pg && VirtualProtect(pg + 0x1000, 0x1000, PAGE_NOACCESS, &old));
+    if (pg) {
+        memcpy(pg + 0x1000 - 4, L"pw", 4);
+        id.Password = (const WCHAR *)(pg + 0x1000 - 4); id.PasswordLength = 2;
+        CHECK(acqW(0, &id, &c1) == 0 && c1); rel(c1);
+        memcpy(pg + 0x1000 - 2, "pw", 2);
+        struct { const char *User; ULONG UserLength; const char *Domain; ULONG DomainLength; const char *Password; ULONG PasswordLength; ULONG Flags; } ida = { "user", 4, "dom", 3, (const char *)pg + 0x1000 - 2, 2, 1 /* ANSI */ };
+        CHECK(acqA(0, &ida, &c2) == 0 && c2); rel(c2);
+        VirtualFree(pg, 0, MEM_RELEASE);
+    }
+}
 static void test_owner_refresh(void)
 {
     HANDLE go = CreateEventA(NULL, FALSE, FALSE, "tt_iphlp_go"), ready = CreateEventA(NULL, FALSE, FALSE, "tt_iphlp_ready");
@@ -1075,6 +1213,7 @@ int main(int argc, char **argv)
     icmp();
     test_dns_query();
     test_dnsapi_more();
+    test_dnsapi_msg();
     dhcp_api();
     WSACleanup();   /* after the DNS tests: their loopback responder is a Winsock socket (it ran after WSACleanup, which Windows refuses) */
     if (!fails) printf("IPHLPAPI OK\n");
