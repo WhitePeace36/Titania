@@ -74,6 +74,28 @@ static void module_list_race(void)
     DeleteFileA(race_path);
 }
 
+/* RtlGetUnloadEventTrace(Ex): the ring of the last 64 unloaded modules (Windows' RTL_UNLOAD_EVENT_TRACE) */
+typedef struct { void *BaseAddress; SIZE_T SizeOfImage; ULONG Sequence, TimeDateStamp, CheckSum; WCHAR ImageName[32]; ULONG Version[2]; } unload_event;
+static const unload_event *find_unload(const WCHAR *name, void *base)
+{
+    typedef unload_event *(WINAPI *get_t)(void);
+    typedef void (WINAPI *get_ex_t)(ULONG **, ULONG **, void **);
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    get_t get = (get_t)(void *)GetProcAddress(nt, "RtlGetUnloadEventTrace");
+    get_ex_t get_ex = (get_ex_t)(void *)GetProcAddress(nt, "RtlGetUnloadEventTraceEx");
+    CHECK(get && get_ex && !GetProcAddress(GetModuleHandleA("kernel32.dll"), "RtlGetUnloadEventTrace"));
+    if (!get || !get_ex) return NULL;
+    ULONG *size = NULL, *count = NULL; unload_event **ring = NULL;
+    get_ex(&size, &count, (void **)&ring);
+    CHECK(size && *size == sizeof(unload_event) && count && *count == 64 && ring && *ring == get());
+    const unload_event *hit = NULL;
+    for (ULONG i = 0; i < 64; i++) {
+        const unload_event *e = get() + i;
+        if (e->BaseAddress == base && !lstrcmpiW(e->ImageName, name) && (!hit || e->Sequence > hit->Sequence)) hit = e;
+    }
+    return hit;
+}
+
 int main(void)
 {
     typedef int (*fn_t)(void);
@@ -95,6 +117,9 @@ int main(void)
     CHECK(GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCSTR)f, &h2) && h2 == h);
 
     /* the last reference: detach, the dependency goes too, the image is unmapped */
+    HMODULE depb = GetModuleHandleA("unload_dep.dll");
+    IMAGE_NT_HEADERS *nth = (IMAGE_NT_HEADERS *)((BYTE *)h + ((IMAGE_DOS_HEADER *)h)->e_lfanew);
+    SIZE_T img_size = nth->OptionalHeader.SizeOfImage; DWORD img_stamp = nth->FileHeader.TimeDateStamp, img_sum = nth->OptionalHeader.CheckSum;
     CHECK(FreeLibrary(h));
     CHECK(env_is("TT_UNLOAD_MAIN", "detached") && env_is("TT_UNLOAD_ATEXIT", "ran") && env_is("TT_UNLOAD_TLS", "detached") && env_is("TT_UNLOAD_DEP", "detached"));
     SetLastError(0);
@@ -104,6 +129,12 @@ int main(void)
     CHECK(VirtualQuery(h, &mbi, sizeof mbi) && mbi.State == MEM_FREE);
     SetLastError(0);
     CHECK(!FreeLibrary(h) && GetLastError() == ERROR_MOD_NOT_FOUND);   /* no longer a module */
+    {   /* both are in the unload ring, the DLL first, with what its headers said */
+        const unload_event *e = find_unload(L"unload_dll.dll", h), *d = find_unload(L"unload_dep.dll", depb);
+        CHECK(e && d && d->Sequence == e->Sequence + 1);
+        CHECK(e && e->SizeOfImage == img_size && e->TimeDateStamp == img_stamp && e->CheckSum == img_sum);
+        CHECK(!find_unload(L"unload_dll.dll", NULL));
+    }
 
     /* it loads again, fresh */
     reset_env();

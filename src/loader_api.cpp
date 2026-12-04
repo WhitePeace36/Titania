@@ -160,6 +160,41 @@ static WINAPI NTSTATUS tt_LdrUnregisterDllNotification(void *cookie)
     return (NTSTATUS)0xC0000135;   /* STATUS_DLL_NOT_FOUND */
 }
 
+/* the last 64 unloaded modules, oldest overwritten first: debuggers and crash reporters read the ring through
+ * RtlGetUnloadEventTrace(Ex) to name a crash in code that is gone. Sequence counts every unload. */
+struct unload_event_ {
+    void *BaseAddress; SIZE_T SizeOfImage; ULONG Sequence, TimeDateStamp, CheckSum; WCHAR ImageName[32];
+    ULONG Version[2];   /* shortcut: left 0 (Windows: the file version), fill it when a consumer needs it */
+};
+static_assert(sizeof(unload_event_) == (TT_64 ? 0x68 : 0x5C), "RTL_UNLOAD_EVENT_TRACE");
+static const ULONG UNLOAD_EVENTS = 64;
+static unload_event_ unload_events[UNLOAD_EVENTS];
+static unload_event_ *unload_events_ptr;   /* NULL until the first unload, as on Windows */
+static ULONG unload_seq;
+static void record_unload(const tt_module *m)   /* loader lock held, image still mapped */
+{
+    unload_event_ *e = &unload_events[unload_seq % UNLOAD_EVENTS];
+    memset(e, 0, sizeof *e);
+    IMAGE_NT_HEADERS_N *nt = nt_headers(m->base);
+    e->BaseAddress = m->base;
+    e->SizeOfImage = nt->OptionalHeader.SizeOfImage;
+    e->Sequence = unload_seq++;
+    e->TimeDateStamp = nt->FileHeader.TimeDateStamp;
+    e->CheckSum = nt->OptionalHeader.CheckSum;
+    const WCHAR *name = m->win_path;
+    for (const WCHAR *p = name; p && *p; p++) if (*p == '\\' || *p == '/') name = p + 1;
+    for (int i = 0; name && name[i] && i < 31; i++) e->ImageName[i] = name[i];
+    __atomic_store_n(&unload_events_ptr, &unload_events[0], __ATOMIC_RELEASE);
+}
+static WINAPI void *tt_RtlGetUnloadEventTrace(void) { return unload_events; }
+static WINAPI void tt_RtlGetUnloadEventTraceEx(ULONG **size, ULONG **count, void **trace)
+{
+    static ULONG element_size = sizeof(unload_event_), element_count = UNLOAD_EVENTS;
+    *size = &element_size;
+    *count = &element_count;
+    *trace = &unload_events_ptr;
+}
+
 /* the last reference is gone: DLL_PROCESS_DETACH (TLS callbacks, DllMain), then the module leaves the
  * lists, releases the DLLs it imports, gives back its TLS slot and is unmapped (loader lock held) */
 static void release_module(tt_module *m);
@@ -174,6 +209,7 @@ static void unload_module(tt_module *m)
     }
     notify_dll(m, 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */);
     module_unlink(m);
+    record_unload(m);
     modlist_synchronize();   /* no lookup can still see m */
     /* the struct goes now; the rest works on a copy. TITANIA_LOADER_POISON=1 (tests/unload.c)
      * overwrites it with a poison pattern and keeps it, so a lookup that still touched a freed module
@@ -1004,4 +1040,5 @@ TT_EXPORTS("kernel32", loader, TT_X(LoadLibraryA), TT_X(LoadLibraryW), TT_X(Load
     TT_X(EnumResourceNamesW), TT_X(EnumResourceNamesA), TT_X(EnumResourceLanguagesW), TT_X(EnumResourceLanguagesA), TT_X(EnumResourceLanguagesExW),
     TT_X(EnumResourceLanguagesExA), TT_X(SizeofResource), TT_X(FreeResource))
 TT_EXPORTS("ntdll", loader_ntdll, TT_X(LdrUnloadDll), TT_X(LdrFindResource_U), TT_X(LdrFindResourceDirectory_U), TT_X(LdrAccessResource),
-    TT_X(LdrRegisterDllNotification), TT_X(LdrUnregisterDllNotification), { "LdrResolveDelayLoadedAPI", (void *)tt_ResolveDelayLoadedAPI })
+    TT_X(LdrRegisterDllNotification), TT_X(LdrUnregisterDllNotification), { "LdrResolveDelayLoadedAPI", (void *)tt_ResolveDelayLoadedAPI },
+    TT_X(RtlGetUnloadEventTrace), TT_X(RtlGetUnloadEventTraceEx))
