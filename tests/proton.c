@@ -4,6 +4,7 @@
 #include <string.h>
 #include <wchar.h>
 #include <windows.h>
+#include "abi32.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -38,10 +39,9 @@ static void us(USTR *u, const WCHAR *s) { u->Buffer = (WCHAR *)s; u->Length = (U
  * moved the caller's esp: 0 for a cdecl callee, 4 for one that pops its argument itself (stdcall). *res: its eax */
 static int cdecl_esp_drift(void *f, const void *arg, void **res)
 {
-    int d; void *r;
-    __asm__ volatile("movl %%esp, %%esi\n\tpushl %3\n\tcall *%2\n\taddl $4, %%esp\n\tmovl %%esp, %0\n\tsubl %%esi, %0\n\tmovl %%esi, %%esp"
-                     : "=&r"(d), "=a"(r) : "r"(f), "r"(arg) : "ecx", "edx", "esi", "memory");
-    *res = r;
+    unsigned a = (unsigned)(uintptr_t)arg, eax = 0;
+    int d = abi32_esp_drift(f, &a, 1, 4, &eax);
+    *res = (void *)(uintptr_t)eax;
     return d;
 }
 #endif
