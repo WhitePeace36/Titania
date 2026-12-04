@@ -300,7 +300,14 @@ static WINAPI int tt_ShowCursor(BOOL show)
     return show_cursor_count;
 }
 typedef struct { DWORD cbSize, flags; HCURSOR hCursor; POINT ptScreenPos; } CURSORINFO;
-static WINAPI BOOL tt_GetCursorInfo(CURSORINFO *ci) { ci->flags = show_cursor_count >= 0 ? 1 : 0; ci->hCursor = current_cursor; ci->ptScreenPos = cursor_pos; return TRUE; }
+/* cbSize must be sizeof(CURSORINFO) (24, 20 on i386), else ERROR_INVALID_PARAMETER with nothing written.
+ * Bug: any cbSize was accepted and a NULL pointer crashed */
+static WINAPI BOOL tt_GetCursorInfo(CURSORINFO *ci)
+{
+    if (!ci) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    if (ci->cbSize != sizeof *ci) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    ci->flags = show_cursor_count >= 0 ? 1 : 0; ci->hCursor = current_cursor; ci->ptScreenPos = cursor_pos; return TRUE;
+}
 /* bitmaps from RT_BITMAP resources or .bmp files are real DDBs (CreateDIBitmap); icons and cursors are
  * stock handles for now */
 static HANDLE dib_to_bitmap(const BYTE *bi, size_t avail)

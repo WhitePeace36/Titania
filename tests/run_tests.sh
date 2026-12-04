@@ -696,6 +696,7 @@ elif [ -f $T/seh.exe ]; then run "seh (__try/__except/__finally, HW faults, dyna
 
 echo "== window manager & Vulkan (headless)"
 run "window (classes, messages, timers, SendMessage)" "WINDOW OK" env -u WAYLAND_DISPLAY ../titania window.exe
+run "user32 struct sizes (SystemParametersInfo cbSize structs, GetMonitorInfo, DEVMODE, DISPLAY_DEVICE, WINDOWINFO, TITLEBARINFO, CURSORINFO, MENUITEMINFO old/new, MENUINFO, CHANGEFILTERSTRUCT: accepted sizes, guard bytes, wrong sizes)" "USER32SIZES OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania user32sizes.exe
 run "ddraw (DirectDraw: modes, flip chains, Lock, Blt/BltFast with colour keys, stretch, mirror, 8-bit palettes, GetDC, clippers, lost surfaces, flip pacing; headless)" "DDRAW OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania ddraw.exe
 cp "$T/ddraw.exe" "$T/ddwrap/" && run "ddraw Direct3D shells (IDirect3D3/7, a device, IDirect3DTexture/2 and their Loads, only for a native ddraw.dll wrapping the builtin: d7vk)" "DDRAW SHELLS OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania ddwrap/ddraw.exe wrap
 cp "$T/ddraw.exe" "$T/ddwrap_other/" && run "ddraw: no Direct3D shells for another ddraw.dll wrapper (not d7vk)" "DDRAW OTHER WRAPPER OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania ddwrap_other/ddraw.exe wrapother

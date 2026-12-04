@@ -15,21 +15,30 @@ static WINAPI HMONITOR tt_MonitorFromWindow(HWND h, DWORD f)
 }
 static WINAPI HMONITOR tt_MonitorFromPoint(POINT p, DWORD f) { (void)f; RECT r = { p.x, p.y, p.x + 1, p.y + 1 }; return HMONITOR_OF(monitor_from_rect(&r)); }
 static WINAPI HMONITOR tt_MonitorFromRect(const RECT *r, DWORD f) { (void)f; return HMONITOR_OF(monitor_from_rect(r)); }
+/* MONITORINFO (40 bytes) or MONITORINFOEX: Windows accepts exactly sizeof(MONITORINFO) and the EX size of the
+ * call's character set (GetMonitorInfoA also takes MONITORINFOEXW, it passes anything but MONITORINFOEXA on to the
+ * W call); any other cbSize fails with nothing written (Wine's monitor tests: 0, size +-1, -1, 0xdeadbeef). Bug: any
+ * cbSize was accepted and the rectangles written; programs probe with cbSize 0 (audit 3.4) */
 static WINAPI BOOL tt_GetMonitorInfoW(HMONITOR h, MONITORINFOEXW *mi)
 {
+    if (!mi) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    if (mi->cbSize != offsetof(MONITORINFOEXW, szDevice) && mi->cbSize != sizeof(MONITORINFOEXW)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     int i = monitor_index(h);
     if (i < 0 || i >= tt_wl_monitor_count()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     mi->rcMonitor = mi->rcWork = monitor_rect(i);
     mi->dwFlags = tt_wl_monitor(i)->primary ? 1 : 0;
-    if (mi->cbSize >= sizeof(MONITORINFOEXW)) memcpy(mi->szDevice, tt_wl_monitor(i)->device, 64);
+    if (mi->cbSize == sizeof(MONITORINFOEXW)) memcpy(mi->szDevice, tt_wl_monitor(i)->device, 64);
     return TRUE;
 }
 static WINAPI BOOL tt_GetMonitorInfoA(HMONITOR h, MONITORINFOEXA *mi)
 {
+    if (!mi) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    if (mi->cbSize != sizeof(MONITORINFOEXA)) return tt_GetMonitorInfoW(h, (MONITORINFOEXW *)mi);
     MONITORINFOEXW w = { sizeof w };
     if (!tt_GetMonitorInfoW(h, &w)) return FALSE;
     mi->rcMonitor = w.rcMonitor; mi->rcWork = w.rcWork; mi->dwFlags = w.dwFlags;
-    if (mi->cbSize >= sizeof(MONITORINFOEXA)) tt_utf16_to_acp(w.szDevice, -1, mi->szDevice, 32);
+    memset(mi->szDevice, 0, sizeof mi->szDevice);
+    tt_utf16_to_acp(w.szDevice, -1, mi->szDevice, 32);
     return TRUE;
 }
 typedef BOOL (WINAPI *monenum_fn)(HMONITOR, HDC, RECT *, LPARAM);
@@ -51,6 +60,7 @@ typedef struct {
     POINT dmPosition; DWORD dmDisplayOrientation, dmDisplayFixedOutput; short dmColor, dmDuplex, dmYResolution, dmTTOption, dmCollate;
     char dmFormName[32]; WORD dmLogPixels; DWORD dmBitsPerPel, dmPelsWidth, dmPelsHeight, dmDisplayFlags, dmDisplayFrequency;
 } DEVMODEA;
+static_assert(sizeof(DEVMODEW) == 188 && sizeof(DEVMODEA) == 124, "DEVMODE up to dmICMMethod");
 #define DM_BITSPERPEL 0x40000
 #define DM_PELSWIDTH 0x80000
 #define DM_PELSHEIGHT 0x100000
@@ -80,10 +90,16 @@ static bool mode_at(int mon, DWORD idx, int *w, int *h)
     if (k == idx) { *w = nw; *h = nh; return true; }   /* native mode last (largest) */
     return false;
 }
+/* EnumDisplaySettings writes the display part of DEVMODE (up to dmICMMethod) whatever dmSize says and reports
+ * that size with dmDriverExtra 0, as Windows does (Wine's monitor tests). Bug: dmSize, dmSpecVersion, dmDriverExtra
+ * and the fields in between were left as the caller had them (uninitialised in most callers) */
 static void fill_devmode(DEVMODEW *dm, int mon, int w, int h, int bpp = 32)
 {
     tt_monitor *m = tt_wl_monitor(mon);
     RECT r = monitor_rect(mon);
+    memset(dm, 0, sizeof *dm);
+    dm->dmSpecVersion = dm->dmDriverVersion = 0x401 /* DM_SPECVERSION */;
+    dm->dmSize = sizeof *dm;
     dm->dmFields = DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_POSITION;
     dm->dmBitsPerPel = (DWORD)bpp; dm->dmPelsWidth = (DWORD)w; dm->dmPelsHeight = (DWORD)h;
     dm->dmDisplayFrequency = (DWORD)((m->refresh_mhz + 500) / 1000);
@@ -111,7 +127,10 @@ static WINAPI BOOL tt_EnumDisplaySettingsA(LPCSTR dev, DWORD idx, DEVMODEA *dm)
     WCHAR *w = dev ? tt_acp2w(dev, -1) : NULL; DEVMODEW d = { 0 };
     BOOL ok = tt_EnumDisplaySettingsExW(w, idx, &d, 0); free(w);
     if (!ok) return FALSE;
+    memset(dm, 0, sizeof *dm);
+    dm->dmSpecVersion = d.dmSpecVersion; dm->dmDriverVersion = d.dmDriverVersion; dm->dmSize = sizeof *dm;
     tt_utf16_to_acp(d.dmDeviceName, -1, dm->dmDeviceName, 32);
+    dm->dmDisplayOrientation = d.dmDisplayOrientation;
     dm->dmFields = d.dmFields; dm->dmPosition = d.dmPosition; dm->dmBitsPerPel = d.dmBitsPerPel; dm->dmPelsWidth = d.dmPelsWidth; dm->dmPelsHeight = d.dmPelsHeight; dm->dmDisplayFrequency = d.dmDisplayFrequency;
     return TRUE;
 }
@@ -129,6 +148,8 @@ static WINAPI LONG tt_ChangeDisplaySettingsExW(LPCWSTR dev, DEVMODEW *dm, HWND h
     (void)h; (void)p;
     int mon = device_monitor(dev);
     if (mon < 0) return -5;   /* DISP_CHANGE_BADPARAM */
+    /* the display fields must be there (Wine's monitor tests): dmICMMethod - 1 is DISP_CHANGE_BADMODE */
+    if (dm && dm->dmSize < sizeof(DEVMODEW)) return -2;
     tt_monitor *m = tt_wl_monitor(mon);
     int nw = proc_dpi_aware() ? m->native_w : m->logical_w, nh = proc_dpi_aware() ? m->native_h : m->logical_h;
     int w = 0, hh = 0, bpp = 0;
@@ -152,14 +173,16 @@ static WINAPI LONG tt_ChangeDisplaySettingsExW(LPCWSTR dev, DEVMODEW *dm, HWND h
         tt_PostMessageW(c->hwnd, WM_DISPLAYCHANGE, (WPARAM)(bpp ? bpp : 32), (LPARAM)(((r.bottom - r.top) << 16) | ((r.right - r.left) & 0xFFFF)));
     return 0;   /* DISP_CHANGE_SUCCESSFUL */
 }
-static WINAPI LONG tt_ChangeDisplaySettingsW(DEVMODEW *dm, DWORD f) { return tt_ChangeDisplaySettingsExW(NULL, dm, NULL, f, NULL); }
+/* the non-Ex forms reset dmDriverExtra to 0 (the Ex forms leave it; Wine's monitor tests) */
+static WINAPI LONG tt_ChangeDisplaySettingsW(DEVMODEW *dm, DWORD f) { if (dm) dm->dmDriverExtra = 0; return tt_ChangeDisplaySettingsExW(NULL, dm, NULL, f, NULL); }
 static WINAPI LONG tt_ChangeDisplaySettingsExA(LPCSTR dev, DEVMODEA *dm, HWND h, DWORD f, void *p)
 {
     WCHAR *w = dev ? tt_acp2w(dev, -1) : NULL; DEVMODEW d = { 0 };
+    d.dmSize = sizeof d;   /* the ANSI forms accept any dmSize, 0 included */
     if (dm) { d.dmFields = dm->dmFields; d.dmPelsWidth = dm->dmPelsWidth; d.dmPelsHeight = dm->dmPelsHeight; d.dmBitsPerPel = dm->dmBitsPerPel; d.dmDisplayFrequency = dm->dmDisplayFrequency; }
     LONG r = tt_ChangeDisplaySettingsExW(w, dm ? &d : NULL, h, f, p); free(w); return r;
 }
-static WINAPI LONG tt_ChangeDisplaySettingsA(DEVMODEA *dm, DWORD f) { return tt_ChangeDisplaySettingsExA(NULL, dm, NULL, f, NULL); }
+static WINAPI LONG tt_ChangeDisplaySettingsA(DEVMODEA *dm, DWORD f) { if (dm) dm->dmDriverExtra = 0; return tt_ChangeDisplaySettingsExA(NULL, dm, NULL, f, NULL); }
 
 /* Display devices and the display configuration. Adapter and monitor identity come from
  * src/display.cpp; the IDs and interface paths are the ones setupapi/cfgmgr32 report (src/devenum.cpp). */
@@ -804,55 +827,132 @@ static void default_logfont(LOGFONTW *lf, bool caption)
     static const char16_t face[] = u"Segoe UI";
     memcpy(lf->lfFaceName, face, sizeof face);
 }
-static WINAPI BOOL tt_SystemParametersInfoW(UINT a, UINT b, void *p, UINT f)
+/* SystemParametersInfo structures that start with cbSize. Windows accepts exactly these sizes, else FALSE and
+ * ERROR_INVALID_PARAMETER with nothing written (Wine's sysparams tests, run on Windows: NONCLIENTMETRICS with and
+ * without iPaddedBorderWidth, and +-1 of the old size fail). uiParam is not checked except for AUDIODESCRIPTION.
+ * Bug (audit 3.1): SPI_GETNONCLIENTMETRICS took any cbSize >= 116 and memset that many bytes (cbSize 0xCCCCCCCC:
+ * a multi-GB memset; 116..499: writes past the caller's struct), and the other GETs ignored cbSize and left the
+ * accessibility structs unwritten while returning TRUE */
+struct spi_size { UINT get, set; UINT w, w_old, a, a_old; };
+static const spi_size spi_sizes[] = {
+    { 0x29, 0x2A, 504, 500, 344, 340 },                     /* NONCLIENTMETRICS (old: without iPaddedBorderWidth) */
+    { 0x2D, 0x2E, 108, 0, 76, 0 },                           /* ICONMETRICS */
+    { 0x2B, 0x2C, 20, 0, 20, 0 },                            /* MINIMIZEDMETRICS */
+    { 0x48, 0x49, 8, 0, 8, 0 },                              /* ANIMATIONINFO */
+    { 0x42, 0x43, 8 + sizeof(void *), 0, 8 + sizeof(void *), 0 },   /* HIGHCONTRAST { cbSize, dwFlags, lpszDefaultScheme } */
+    { 0x32, 0x33, 24, 0, 24, 0 },                            /* FILTERKEYS */
+    { 0x34, 0x35, 8, 0, 8, 0 },                              /* TOGGLEKEYS */
+    { 0x36, 0x37, 28, 0, 28, 0 },                            /* MOUSEKEYS */
+    { 0x3A, 0x3B, 8, 0, 8, 0 },                              /* STICKYKEYS */
+    { 0x3C, 0x3D, 12, 0, 12, 0 },                            /* ACCESSTIMEOUT */
+    { 0x3E, 0x3F, sizeof(void *) == 8 ? 40 : 28, 0, sizeof(void *) == 8 ? 40 : 28, 0 },   /* SERIALKEYS: 2 DWORDs, 2 strings, 3 UINTs */
+    { 0x40, 0x41, sizeof(void *) == 8 ? 56 : 48, 0, sizeof(void *) == 8 ? 56 : 48, 0 },   /* SOUNDSENTRY */
+    { 0x74, 0x75, 12, 0, 12, 0 },                            /* AUDIODESCRIPTION (uiParam = cbSize too) */
+};
+/* false: the call fails (last error set); *size the caller's cbSize when the action takes a struct, else 0 */
+static bool spi_check_size(UINT a, UINT ui, const void *p, bool ansi, UINT *size)
 {
-    (void)b; (void)f;
+    *size = 0;
+    for (const spi_size &e : spi_sizes) {
+        if (a != e.get && a != e.set) continue;
+        if (!p) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+        UINT sz = *(const UINT *)p, want = ansi ? e.a : e.w, old = ansi ? e.a_old : e.w_old;
+        if ((sz != want && (!old || sz != old)) || (e.get == 0x74 && ui != sz)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+        *size = sz;
+        return true;
+    }
+    return true;
+}
+/* the accessibility settings a program reads and restores (games turn the StickyKeys hot key off while running and
+ * put the saved value back). Windows' defaults (HKCU\Control Panel\Accessibility); kept per process */
+static pthread_mutex_t access_lock = PTHREAD_MUTEX_INITIALIZER;
+static DWORD access_filterkeys[5] = { 0x7E, 1000, 1000, 500, 0 };      /* dwFlags, iWaitMSec, iDelayMSec, iRepeatMSec, iBounceMSec */
+static DWORD access_togglekeys = 0x3E, access_stickykeys = 0x1FE;
+static DWORD access_mousekeys[6] = { 0x3E, 80, 3000, 0, 0, 0 };        /* dwFlags, iMaxSpeed, iTimeToMaxSpeed, iCtrlSpeed, reserved */
+static DWORD access_timeout[2] = { 2 /* ATF_ONOFFFEEDBACK */, 300000 };
+static DWORD access_highcontrast = 0x7E;                               /* HCF_AVAILABLE | hot key flags, not on */
+static BOOL access_struct(UINT a, void *p)
+{
+    struct slot { UINT get, set; DWORD *v; size_t n; };
+    static const slot slots[] = { { 0x32, 0x33, access_filterkeys, 5 }, { 0x34, 0x35, &access_togglekeys, 1 }, { 0x3A, 0x3B, &access_stickykeys, 1 },
+                                  { 0x36, 0x37, access_mousekeys, 6 }, { 0x3C, 0x3D, access_timeout, 2 } };
+    DWORD *f = (DWORD *)p + 1;   /* the DWORDs after cbSize */
+    for (const slot &s : slots) {
+        if (a != s.get && a != s.set) continue;
+        pthread_mutex_lock(&access_lock);
+        if (a == s.get) memcpy(f, s.v, s.n * 4); else memcpy(s.v, f, s.n * 4);
+        pthread_mutex_unlock(&access_lock);
+        return TRUE;
+    }
+    return FALSE;
+}
+/* NONCLIENTMETRICSW of Windows 10 at 96 DPI, all 504 bytes (cbSize excluded) */
+static void fill_ncm_w(BYTE *o)
+{
+    memset(o, 0, 504);
+    int *iv = (int *)(o + 4);
+    iv[0] = 1; iv[1] = 17; iv[2] = 17; iv[3] = 36; iv[4] = 22;            /* border, scroll w/h, caption w/h */
+    default_logfont((LOGFONTW *)(o + 24), true);                             /* lfCaptionFont */
+    int *sm = (int *)(o + 24 + 92); sm[0] = 22; sm[1] = 22;                  /* small caption */
+    default_logfont((LOGFONTW *)(o + 124), false);                           /* lfSmCaptionFont */
+    int *mn = (int *)(o + 216); mn[0] = 19; mn[1] = 19;                      /* menu */
+    default_logfont((LOGFONTW *)(o + 224), false);                           /* lfMenuFont */
+    default_logfont((LOGFONTW *)(o + 316), false);                           /* lfStatusFont */
+    default_logfont((LOGFONTW *)(o + 408), false);                           /* lfMessageFont */
+    *(int *)(o + 500) = 4;                                                   /* iPaddedBorderWidth */
+}
+static void fill_iconmetrics_w(BYTE *o)   /* { cbSize, iHorzSpacing, iVertSpacing, iTitleWrap, LOGFONTW }: 108 bytes */
+{
+    int *im = (int *)o; im[1] = 75; im[2] = 75; im[3] = 1;
+    default_logfont((LOGFONTW *)(im + 4), false);
+}
+static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
+{
+    (void)f;
+    UINT sz;
+    if (!spi_check_size(a, b, p, ansi, &sz)) return FALSE;
     switch (a) {
     case 0x30: /* SPI_GETWORKAREA */ *(RECT *)p = monitor_rect(0); return TRUE;
     case 0x0A: /* SPI_GETKEYBOARDSPEED */ *(UINT *)p = 31; return TRUE;
     case 0x16: /* SPI_GETKEYBOARDDELAY */ *(UINT *)p = 1; return TRUE;
     case 0x68: /* SPI_GETWHEELSCROLLLINES */ *(UINT *)p = 3; return TRUE;
     case 0x6C: *(UINT *)p = 3; return TRUE;
-    case 0x3A: /* SPI_GETSTICKYKEYS */ case 0x34: /* TOGGLEKEYS */ case 0x32: /* FILTERKEYS */ return TRUE;
-    case 0x3B: case 0x35: case 0x33: return TRUE;
-    case 0x29: { /* SPI_GETNONCLIENTMETRICS: Windows 10 at 96 DPI */
-        if (!p) return FALSE;
-        UINT sz = *(UINT *)p;
-        if (sz < 4 + 5 * 4 + 92) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        BYTE *o = (BYTE *)p;
-        memset(o + 4, 0, sz - 4);
-        int *iv = (int *)(o + 4);
-        iv[0] = 1; iv[1] = 17; iv[2] = 17; iv[3] = 36; iv[4] = 22;            /* border, scroll w/h, caption w/h */
-        default_logfont((LOGFONTW *)(o + 24), true);                             /* lfCaptionFont */
-        int *sm = (int *)(o + 24 + 92); sm[0] = 22; sm[1] = 22;                  /* small caption */
-        default_logfont((LOGFONTW *)(o + 124), false);                           /* lfSmCaptionFont */
-        int *mn = (int *)(o + 216); mn[0] = 19; mn[1] = 19;                      /* menu */
-        default_logfont((LOGFONTW *)(o + 224), false);                           /* lfMenuFont */
-        default_logfont((LOGFONTW *)(o + 316), false);                           /* lfStatusFont */
-        default_logfont((LOGFONTW *)(o + 408), false);                           /* lfMessageFont */
-        if (sz >= 504) *(int *)(o + 500) = 4;                                    /* iPaddedBorderWidth */
+    case 0x32: case 0x33: case 0x34: case 0x35: case 0x36: case 0x37: case 0x3A: case 0x3B: case 0x3C: case 0x3D:
+        return access_struct(a, p);
+    case 0x29: { /* SPI_GETNONCLIENTMETRICS (W; the A form converts in SystemParametersInfoA) */
+        BYTE w[504]; fill_ncm_w(w);
+        memcpy((BYTE *)p + 4, w + 4, sz - 4);
         return TRUE;
     }
     case 0x1F: /* SPI_GETICONTITLELOGFONT */ if (!p) return FALSE; default_logfont((LOGFONTW *)p, false); return TRUE;
-    case 0x2D: { /* SPI_GETICONMETRICS: { cbSize, iHorzSpacing, iVertSpacing, iTitleWrap, LOGFONTW } */
-        if (!p) return FALSE;
-        int *im = (int *)p; im[1] = 75; im[2] = 75; im[3] = 1;
-        default_logfont((LOGFONTW *)(im + 4), false);
+    case 0x2D: /* SPI_GETICONMETRICS (W) */ fill_iconmetrics_w((BYTE *)p); return TRUE;
+    case 0x2B: { /* SPI_GETMINIMIZEDMETRICS { cbSize, iWidth, iHorzGap, iVertGap, iArrange }: GetSystemMetrics' values */
+        int *mm = (int *)p; mm[1] = 160; mm[2] = 0; mm[3] = 0; mm[4] = 8 /* ARW_HIDE */;
         return TRUE;
     }
+    case 0x48: /* SPI_GETANIMATION: no minimize/restore animation */ ((int *)p)[1] = 0; return TRUE;
+    case 0x42: { /* SPI_GETHIGHCONTRAST: { cbSize, dwFlags, lpszDefaultScheme } */
+        pthread_mutex_lock(&access_lock); ((DWORD *)p)[1] = access_highcontrast; pthread_mutex_unlock(&access_lock);
+        *(void **)((BYTE *)p + 8) = NULL;   /* bug: written at offset sizeof(void *), over dwFlags on i386 */
+        return TRUE;
+    }
+    case 0x43: /* SPI_SETHIGHCONTRAST */ pthread_mutex_lock(&access_lock); access_highcontrast = ((DWORD *)p)[1]; pthread_mutex_unlock(&access_lock); return TRUE;
+    case 0x3E: /* SPI_GETSERIALKEYS: not available */ memset((BYTE *)p + 4, 0, sz - 4); return TRUE;
+    case 0x40: /* SPI_GETSOUNDSENTRY: available, off */ memset((BYTE *)p + 4, 0, sz - 4); ((DWORD *)p)[1] = 2 /* SSF_AVAILABLE */; return TRUE;
+    case 0x74: /* SPI_GETAUDIODESCRIPTION { cbSize, Enabled, Locale } */ ((DWORD *)p)[1] = 0; ((DWORD *)p)[2] = 0; return TRUE;
     case 0x4A: /* SPI_GETFONTSMOOTHING */ if (p) *(BOOL *)p = TRUE; return TRUE;
     case 0x200A: /* SPI_GETFONTSMOOTHINGTYPE */ if (p) *(UINT *)p = 2 /* FE_FONTSMOOTHINGCLEARTYPE */; return TRUE;
     case 0x200C: /* SPI_GETFONTSMOOTHINGCONTRAST */ if (p) *(UINT *)p = 1200; return TRUE;
     case 0x200E: /* SPI_GETFONTSMOOTHINGORIENTATION */ if (p) *(UINT *)p = 1 /* RGB */; return TRUE;
-    case 0x42: /* SPI_GETHIGHCONTRAST: { cbSize, dwFlags, lpszDefaultScheme } */ if (p) { ((DWORD *)p)[1] = 0; *(void **)((BYTE *)p + sizeof(void *)) = NULL; } return TRUE;
     case 0x66: /* SPI_GETMOUSEHOVERTIME */ case 0x6A: /* SPI_GETMENUSHOWDELAY */ if (p) *(UINT *)p = 400; return TRUE;
     case 0x62: /* SPI_GETMOUSEHOVERWIDTH */ case 0x64: /* SPI_GETMOUSEHOVERHEIGHT */ if (p) *(UINT *)p = 4; return TRUE;
     case 0x26: /* SPI_GETDRAGFULLWINDOWS */ if (p) *(BOOL *)p = TRUE; return TRUE;
     case 0x1B: /* SPI_GETMENUDROPALIGNMENT */ if (p) *(BOOL *)p = FALSE; return TRUE;
     case 0x1042: case 0x104E: *(BOOL *)p = FALSE; return TRUE;
-    default: return TRUE;
+    default: return TRUE;   /* the remaining SETs (NONCLIENTMETRICS, ICONMETRICS, ... after their size check) */
     }
 }
+static WINAPI BOOL tt_SystemParametersInfoW(UINT a, UINT b, void *p, UINT f) { return spi_common(a, b, p, f, false); }
 /* the ANSI form differs where LOGFONTs are embedded (LOGFONTA is 60 bytes) */
 static void logfont_w2a(const BYTE *w, BYTE *a)
 {
@@ -862,21 +962,26 @@ static void logfont_w2a(const BYTE *w, BYTE *a)
 }
 static WINAPI BOOL tt_SystemParametersInfoA(UINT a, UINT b, void *p, UINT f)
 {
-    if (a == 0x29 && p) {   /* NONCLIENTMETRICSA: 5 ints, LOGFONTA, 2 ints, LOGFONTA, 2 ints, 3 LOGFONTA, padded border */
-        BYTE w[504]; *(UINT *)w = 504;
-        tt_SystemParametersInfoW(a, b, w, f);
-        BYTE *o = (BYTE *)p; UINT sz = *(UINT *)o;
-        if (sz < 344) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        memset(o + 4, 0, sz - 4);
+    UINT sz;
+    if (a == 0x29) {   /* NONCLIENTMETRICSA: 5 ints, LOGFONTA, 2 ints, LOGFONTA, 2 ints, 3 LOGFONTA, padded border */
+        if (!spi_check_size(a, b, p, true, &sz)) return FALSE;
+        BYTE w[504], o[344]; fill_ncm_w(w);
+        memset(o, 0, sizeof o);
         memcpy(o + 4, w + 4, 20); logfont_w2a(w + 24, o + 24);
         memcpy(o + 84, w + 116, 8); logfont_w2a(w + 124, o + 92);
         memcpy(o + 152, w + 216, 8); logfont_w2a(w + 224, o + 160); logfont_w2a(w + 316, o + 220); logfont_w2a(w + 408, o + 280);
-        if (sz >= 344) *(int *)(o + 340) = 4;
+        memcpy(o + 340, w + 500, 4);
+        memcpy((BYTE *)p + 4, o + 4, sz - 4);
         return TRUE;
     }
     if (a == 0x1F && p) { BYTE w[92]; tt_SystemParametersInfoW(a, b, w, f); logfont_w2a(w, (BYTE *)p); return TRUE; }
-    if (a == 0x2D && p) { BYTE w[108]; *(UINT *)w = 108; tt_SystemParametersInfoW(a, b, w, f); memcpy((BYTE *)p + 4, w + 4, 12); logfont_w2a(w + 16, (BYTE *)p + 16); return TRUE; }
-    return tt_SystemParametersInfoW(a, b, p, f);
+    if (a == 0x2D) {   /* ICONMETRICSA: 76 bytes */
+        if (!spi_check_size(a, b, p, true, &sz)) return FALSE;
+        BYTE w[108]; fill_iconmetrics_w(w);
+        memcpy((BYTE *)p + 4, w + 4, 12); logfont_w2a(w + 16, (BYTE *)p + 16);
+        return TRUE;
+    }
+    return spi_common(a, b, p, f, true);
 }
 /* only the three DPI-dependent queries; their sizes and font heights scale from 96 DPI */
 static WINAPI BOOL tt_SystemParametersInfoForDpi(UINT a, UINT b, void *p, UINT f, UINT d)

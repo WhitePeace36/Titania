@@ -75,7 +75,11 @@ static void add_output(struct wl_output *o)
 int tt_wl_monitor_count(void) { tt_wl_available(); return wl.nmonitors ? wl.nmonitors : 1; }
 tt_monitor *tt_wl_monitor(int i)
 {
-    static tt_monitor headless = { "HEADLESS-1", { '\\', '\\', '.', '\\', 'D', 'I', 'S', 'P', 'L', 'A', 'Y', '1', 0 }, 0, 0, 1920, 1080, 1920, 1080, 60000, 1.0, 0, 0, true, NULL };
+    /* designated: bug, the positional list predated emu_bpp, so the headless monitor had emu_bpp 1 (EnumDisplaySettings
+     * reported 1 bpp, ChangeDisplaySettings refused its own current mode) and was not primary */
+    static tt_monitor headless = { .name = "HEADLESS-1", .device = { '\\', '\\', '.', '\\', 'D', 'I', 'S', 'P', 'L', 'A', 'Y', '1', 0 },
+                                   .x = 0, .y = 0, .logical_w = 1920, .logical_h = 1080, .native_w = 1920, .native_h = 1080, .refresh_mhz = 60000,
+                                   .scale = 1.0, .emu_w = 0, .emu_h = 0, .emu_bpp = 0, .primary = true, .output = NULL };
     tt_wl_available();
     if (!wl.nmonitors) return &headless;
     if (i < 0 || i >= wl.nmonitors) i = 0;

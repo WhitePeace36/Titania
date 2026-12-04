@@ -153,7 +153,16 @@ static WINAPI BOOL tt_GetLastInputInfo(DWORD *li)
     return TRUE;
 }
 static WINAPI BOOL tt_ChangeWindowMessageFilter(UINT m, DWORD f) { (void)m; (void)f; return TRUE; }
-static WINAPI BOOL tt_ChangeWindowMessageFilterEx(HWND h, UINT m, DWORD a, void *s) { (void)h; (void)m; (void)a; (void)s; return TRUE; }
+/* CHANGEFILTERSTRUCT { cbSize, ExtStatus } is optional; when given its cbSize must be 8 and ExtStatus is set
+ * (MSGFLTINFO_NONE: no UIPI filtering here). Actions: MSGFLT_RESET 0, ALLOW 1, DISALLOW 2. Bug: the struct was
+ * never written and any size or action accepted */
+static WINAPI BOOL tt_ChangeWindowMessageFilterEx(HWND h, UINT m, DWORD a, void *s)
+{
+    (void)h; (void)m;
+    if (a > 2 || (s && *(DWORD *)s != 8)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (s) ((DWORD *)s)[1] = 0;
+    return TRUE;
+}
 /* Window properties. A name is a string (compared case-insensitively, like the atom table) or an
  * atom from MAKEINTATOM (a "pointer" below 0x10000). UI toolkits keep per-window state here:
  * AccessKit (Godot's accessibility layer) finds its subclass data with GetPropW. */
@@ -229,16 +238,35 @@ static WINAPI HANDLE tt_RemovePropA(HWND h, LPCSTR n)
     if (!n || (uintptr_t)n < 0x10000) return tt_RemovePropW(h, (LPCWSTR)n);
     WCHAR *w = tt_acp2w(n, -1); HANDLE r = tt_RemovePropW(h, w); free(w); return r;
 }
+/* WINDOWINFO (60 bytes): Windows ignores cbSize (Wine's win tests: 0, half the size and UINT_MAX give the same data)
+ * and fills every field, rectangles in screen coordinates. Bug: cxWindowBorders, cyWindowBorders, atomWindowType and
+ * wCreatorVersion were never written (caller garbage), a child's rcWindow was parent-relative, and an invalid
+ * handle set no error */
 static WINAPI BOOL tt_GetWindowInfo(HWND h, void *wi)
 {
-    tt_window *w = tt_window_get(h); if (!w) return FALSE;
-    uint8_t *b = ((uint8_t*)wi); RECT cr; LONG ox, oy; client_origin(w, &ox, &oy);
-    memcpy(b + 4, &w->rect, 16);
-    cr = (RECT){ ox, oy, ox + w->client.right - w->client.left, oy + w->client.bottom - w->client.top }; memcpy(b + 20, &cr, 16);
+    tt_window *w = tt_window_get(h); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!wi) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    uint8_t *b = ((uint8_t*)wi); LONG ox, oy; client_origin(w, &ox, &oy);
+    const LONG ww = w->rect.right - w->rect.left, wh = w->rect.bottom - w->rect.top;
+    RECT wr = { ox - w->client.left, oy - w->client.top, ox - w->client.left + ww, oy - w->client.top + wh };
+    RECT cr = { ox, oy, ox + w->client.right - w->client.left, oy + w->client.bottom - w->client.top };
+    memcpy(b + 4, &wr, 16); memcpy(b + 20, &cr, 16);
     *(DWORD *)(b + 36) = w->style; *(DWORD *)(b + 40) = w->exstyle; *(DWORD *)(b + 44) = active_hwnd == h;
+    *(UINT *)(b + 48) = (UINT)(cr.left - wr.left);      /* cxWindowBorders */
+    *(UINT *)(b + 52) = (UINT)(wr.bottom - cr.bottom);  /* cyWindowBorders */
+    *(WORD *)(b + 56) = w->cls ? w->cls->atom : 0;      /* atomWindowType */
+    *(WORD *)(b + 58) = 0x0400;                         /* wCreatorVersion */
     return TRUE;
 }
-static WINAPI BOOL tt_GetTitleBarInfo(HWND h, void *ti) { (void)h; memset((uint8_t *)ti + 4, 0, 40); return TRUE; }
+/* TITLEBARINFO (44 bytes): cbSize must be exactly that (Wine; ERROR_INVALID_PARAMETER), nothing written otherwise */
+static WINAPI BOOL tt_GetTitleBarInfo(HWND h, void *ti)
+{
+    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!ti) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    if (*(DWORD *)ti != 44) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    memset((uint8_t *)ti + 4, 0, 40);
+    return TRUE;
+}
 /* hit-testing: window rects are screen coordinates for top-level windows and parent-client ones for children */
 bool tt_user32::pt_in(const RECT &r, POINT p) { return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom; }
 /* p (in the coordinates of c's rect) is on window c: inside its rect and its window region (SetWindowRgn) */

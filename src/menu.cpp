@@ -315,10 +315,37 @@ static BOOL get_info(const item *i, MII *mi, bool ansi)
     }
     return TRUE;
 }
-static WINAPI BOOL tt_InsertMenuItemW(HMENU h, UINT pos, BOOL bypos, const MII *mi)
+/* MENUITEMINFO: Windows takes the current size and the pre-Windows 2000 one without hbmpItem (80/72 bytes, 48/44 on
+ * i386, A and W alike); any other cbSize is ERROR_INVALID_PARAMETER before the menu is looked at, and a GET writes
+ * no further than cbSize (Wine's MENU_NormalizeMenuItemInfoStruct and GetMenuItemInfo). Bug: cbSize was ignored, so
+ * an old-size GET with MIIM_BITMAP wrote hbmpItem past the caller's struct and a garbage cbSize was accepted */
+static bool mii_in(const MII *mi, MII *out)
 {
+    if (!mi || (mi->cbSize != sizeof(MII) && mi->cbSize != offsetof(MII, hbmpItem))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    memset(out, 0, sizeof *out);
+    memcpy(out, mi, mi->cbSize);
+    out->cbSize = sizeof *out;
+    return true;
+}
+static BOOL mii_get(HMENU h, UINT pos, BOOL bypos, MII *mi, bool ansi)
+{
+    MII t;
+    if (!mii_in(mi, &t)) return FALSE;
     menu *m = get_menu(h);
-    if (!m || !mi) { tt_set_last_error(m ? ERROR_INVALID_PARAMETER : 1401); return FALSE; }
+    item *i = m ? find_item(m, pos, bypos) : nullptr;
+    if (!i) { tt_set_last_error(1456); return FALSE; }
+    get_info(i, &t, ansi);
+    t.cbSize = mi->cbSize;
+    memcpy(mi, &t, mi->cbSize);
+    return TRUE;
+}
+static WINAPI BOOL tt_InsertMenuItemW(HMENU h, UINT pos, BOOL bypos, const MII *mi_)
+{
+    MII t;
+    if (!mii_in(mi_, &t)) return FALSE;
+    const MII *mi = &t;
+    menu *m = get_menu(h);
+    if (!m) { tt_set_last_error(1401); return FALSE; }
     item it; set_info(&it, mi, false);
     size_t at = m->items.size();
     menu *o = m; int k;
@@ -327,10 +354,13 @@ static WINAPI BOOL tt_InsertMenuItemW(HMENU h, UINT pos, BOOL bypos, const MII *
     o->items.insert(o->items.begin() + (long)at, it);
     return TRUE;
 }
-static WINAPI BOOL tt_InsertMenuItemA(HMENU h, UINT pos, BOOL bypos, const MII *mi)
+static WINAPI BOOL tt_InsertMenuItemA(HMENU h, UINT pos, BOOL bypos, const MII *mi_)
 {
+    MII t;
+    if (!mii_in(mi_, &t)) return FALSE;
+    const MII *mi = &t;
     menu *m = get_menu(h);
-    if (!m || !mi) return FALSE;
+    if (!m) { tt_set_last_error(1401); return FALSE; }
     item it; set_info(&it, mi, true);
     size_t at = bypos ? (pos < m->items.size() ? pos : m->items.size()) : m->items.size();
     menu *o = m; int k;
@@ -340,39 +370,34 @@ static WINAPI BOOL tt_InsertMenuItemA(HMENU h, UINT pos, BOOL bypos, const MII *
 }
 static WINAPI BOOL tt_SetMenuItemInfoW(HMENU h, UINT pos, BOOL bypos, const MII *mi)
 {
+    MII t;
+    if (!mii_in(mi, &t)) return FALSE;
     menu *m = get_menu(h);
-    item *i = m && mi ? find_item(m, pos, bypos) : nullptr;
+    item *i = m ? find_item(m, pos, bypos) : nullptr;
     if (!i) { tt_set_last_error(1456); return FALSE; }
-    set_info(i, mi, false);
+    set_info(i, &t, false);
     return TRUE;
 }
 static WINAPI BOOL tt_SetMenuItemInfoA(HMENU h, UINT pos, BOOL bypos, const MII *mi)
 {
+    MII t;
+    if (!mii_in(mi, &t)) return FALSE;
     menu *m = get_menu(h);
-    item *i = m && mi ? find_item(m, pos, bypos) : nullptr;
+    item *i = m ? find_item(m, pos, bypos) : nullptr;
     if (!i) { tt_set_last_error(1456); return FALSE; }
-    set_info(i, mi, true);
+    set_info(i, &t, true);
     return TRUE;
 }
-static WINAPI BOOL tt_GetMenuItemInfoW(HMENU h, UINT pos, BOOL bypos, MII *mi)
-{
-    menu *m = get_menu(h);
-    item *i = m && mi ? find_item(m, pos, bypos) : nullptr;
-    if (!i) { tt_set_last_error(1456); return FALSE; }
-    return get_info(i, mi, false);
-}
-static WINAPI BOOL tt_GetMenuItemInfoA(HMENU h, UINT pos, BOOL bypos, MII *mi)
-{
-    menu *m = get_menu(h);
-    item *i = m && mi ? find_item(m, pos, bypos) : nullptr;
-    if (!i) { tt_set_last_error(1456); return FALSE; }
-    return get_info(i, mi, true);
-}
+static WINAPI BOOL tt_GetMenuItemInfoW(HMENU h, UINT pos, BOOL bypos, MII *mi) { return mii_get(h, pos, bypos, mi, false); }
+static WINAPI BOOL tt_GetMenuItemInfoA(HMENU h, UINT pos, BOOL bypos, MII *mi) { return mii_get(h, pos, bypos, mi, true); }
 typedef struct { DWORD cbSize, fMask, dwStyle; UINT cyMax; HANDLE hbrBack; DWORD dwContextHelpID; ULONG_PTR dwMenuData; } MENUINFO_;
+/* MENUINFO: cbSize must be sizeof(MENUINFO), checked before the handle (Wine's menu tests: a NULL pointer or cbSize 0
+ * with a NULL menu are ERROR_INVALID_PARAMETER). Bug: cbSize was ignored, NULL gave ERROR_INVALID_MENU_HANDLE */
 static WINAPI BOOL tt_GetMenuInfo(HMENU h, MENUINFO_ *mi)
 {
+    if (!mi || mi->cbSize != sizeof *mi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     menu *m = get_menu(h);
-    if (!m || !mi) { tt_set_last_error(1401); return FALSE; }
+    if (!m) { tt_set_last_error(1401); return FALSE; }
     if (mi->fMask & 0x10) mi->dwStyle = m->style;          /* MIM_STYLE */
     if (mi->fMask & 0x01) mi->cyMax = m->maxheight;        /* MIM_MAXHEIGHT */
     if (mi->fMask & 0x02) mi->hbrBack = m->back;           /* MIM_BACKGROUND */
@@ -382,8 +407,9 @@ static WINAPI BOOL tt_GetMenuInfo(HMENU h, MENUINFO_ *mi)
 }
 static WINAPI BOOL tt_SetMenuInfo(HMENU h, const MENUINFO_ *mi)
 {
+    if (!mi || mi->cbSize != sizeof *mi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     menu *m = get_menu(h);
-    if (!m || !mi) { tt_set_last_error(1401); return FALSE; }
+    if (!m) { tt_set_last_error(1401); return FALSE; }
     if (mi->fMask & 0x10) m->style = mi->dwStyle;
     if (mi->fMask & 0x01) m->maxheight = mi->cyMax;
     if (mi->fMask & 0x02) m->back = mi->hbrBack;
