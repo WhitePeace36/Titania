@@ -63,6 +63,16 @@ out=$(run 'C:\windows\system32\ttwinebi.dll')
 ck "by its system path as by its name: Wine's file when nothing else has it ($out)" 'printf "%s" "$out" | grep -qi "^LOADED C:.windows.$ARCHDIR.ttwinebi.dll"'
 out=$(run 'C:\windows\system32\wined3d.dll')
 ck "by its system path as by its name: never wined3d ($out)" '[ "$out" = "FAILED 126" ]'
+# a name Titania has a builtin for: never Wine's file of it (review 261 M1: Wine's gdiplus.dll won over the builtin);
+# only TITANIA_GDIPLUS=proton or a native-only override takes it
+winemark "$D/fakedll.dll" "$W/$ARCHDIR/gdiplus.dll"
+out=$(run -p GdipAlloc gdiplus.dll 'C:\windows\system32\gdiplus.dll' | tr '\n' ' ')
+ck "the builtin gdiplus, not Wine's file, by name and by path ($out)" 'printf "%s" "$out" | grep -qx "LOADED [^ ]* PROC 1 LOADED [^ ]* PROC 1 "'
+out=$(TITANIA_GDIPLUS=proton run -p GdipAlloc gdiplus.dll)
+ck "TITANIA_GDIPLUS=proton: Wine's gdiplus.dll ($out)" 'printf "%s" "$out" | grep -qx "PROC 0"'
+out=$(TITANIA_DLLOVERRIDES=gdiplus=n run -p GdipAlloc gdiplus.dll)
+ck "gdiplus=n: Wine's file as the last resort ($out)" 'printf "%s" "$out" | grep -qx "PROC 0"'
+rm -f "$W/$ARCHDIR/gdiplus.dll"
 cp "$W/$ARCHDIR/ttwinebi2.dll" "$T/elsewhere.dll"
 out=$(run "Z:$(printf %s "$T/elsewhere.dll" | tr / '\\')")
 ck "a Wine file outside the system directories loads by its path, as the program says ($out)" 'printf "%s" "$out" | grep -qi "^LOADED Z:.*elsewhere.dll"'

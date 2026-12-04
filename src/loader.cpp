@@ -833,6 +833,9 @@ static bool wine_fallback_ok(const char *fname, const char *path)
     char lname[128];
     base_name_lower(fname, lname, sizeof lname, true);
     if (tt_redist_automatic() && tt_redist_is_trigger(lname)) return false;
+    /* never over a builtin unless the user said native only (=n): bug, Wine's gdiplus.dll in a Wine-made prefix won
+     * over the builtin default (review 261 M1); wine_dll_allowed names those Wine's file may serve */
+    if (builtin_group(lname) && dll_override(lname) != 'n') return false;
     static const char *const d3d[] = { "wined3d", "d3d8", "d3d9", "d3d10", "d3d10_1", "d3d10core", "d3d11", "d3d12", "d3d12core",
                                        "dxgi", "ddraw", NULL };
     for (int i = 0; d3d[i]; i++) if (!strcmp(lname, d3d[i])) return false;

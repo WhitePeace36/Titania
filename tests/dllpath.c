@@ -1,6 +1,7 @@
 /* Which file a DLL name loads from (tests/install.sh: Titania's own DXVK/VKD3D-Proton come after
  * TITANIA_DLL_PATH and before Proton's). Prints "LOADED <path>" or "FAILED <error>" per name, in order.
  * -x FLAGS (hex): LoadLibraryExA with these flags (LOAD_WITH_ALTERED_SEARCH_PATH: 8).
+ * -p PROC: after each LOADED line "PROC 1" or "PROC 0", whether the module exports PROC (builtin or a file of that name).
  *
  * dllpath.exe proxy NAME...: each NAME.dll next to this program is a wrapper's copy (tests/fakedll_dll.c);
  * loading <system directory>\NAME.dll by path must not give that copy back (bug: loads by path matched loaded
@@ -87,8 +88,10 @@ int main(int argc, char **argv)
         return 0;
     }
     DWORD flags = 0;
+    const char *proc = NULL;
     int i = 1, rc = 0;
-    if (argc > 2 && !strcmp(argv[1], "-x")) { flags = (DWORD)strtoul(argv[2], NULL, 16); i = 3; }
+    if (i + 1 < argc && !strcmp(argv[i], "-x")) { flags = (DWORD)strtoul(argv[i + 1], NULL, 16); i += 2; }
+    if (i + 1 < argc && !strcmp(argv[i], "-p")) { proc = argv[i + 1]; i += 2; }
     if (i >= argc) { printf("usage: dllpath [-x flags] name.dll...\n"); return 2; }
     for (; i < argc; i++) {
         HMODULE m = flags ? LoadLibraryExA(argv[i], NULL, flags) : LoadLibraryA(argv[i]);
@@ -96,6 +99,7 @@ int main(int argc, char **argv)
         char path[MAX_PATH];
         DWORD n = GetModuleFileNameA(m, path, sizeof path);
         printf("LOADED %s\n", n ? path : "?");
+        if (proc) printf("PROC %d\n", GetProcAddress(m, proc) != NULL);
     }
     return rc;
 }
