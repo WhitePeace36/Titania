@@ -705,6 +705,8 @@ static int process_info_tests(void)
     PCHECK(GetLastError() == ERROR_NOT_SUPPORTED);
 #else
     PCHECK(GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0); PCHECK(!SetProcessDEPPolicy(PROCESS_DEP_ENABLE) && GetLastError() == ERROR_ACCESS_DENIED);   /* permanent already */
+    SetLastError(0); PCHECK(!SetProcessDEPPolicy(4) && GetLastError() == ERROR_INVALID_PARAMETER);
 #endif
     /* ProcessInstrumentationCallback (tests/instrcb.c calls one): NULL takes it away, a success on x86-64; never a
      * success on 32-bit without the callback being called (it would hide system calls from anti-cheat); another

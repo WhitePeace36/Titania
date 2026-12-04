@@ -137,6 +137,7 @@ static void test_local(void)
 {
     char buf[300], out[300]; WCHAR wbuf[300];
     CHECK(InitAtomTable(37));
+    CHECK(InitAtomTable(0) && InitAtomTable(1000));   /* the table exists: nothing changes */
     SetLastError(0xdeadbeef);
     ATOM a = AddAtomA("foobar");
     CHECK(a >= 0xC000 && GetLastError() == 0xdeadbeef && AddAtomW(L"FOOBAR") == a && FindAtomA("FooBar") == a);

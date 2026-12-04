@@ -286,6 +286,8 @@ static void test_sysinfo(void)
         SetLastError(0); CHECK(pGetFw(L"", L"{00000000-0000-0000-0000-000000000000}", v, sizeof v) == 0 && GetLastError() == expect);
         SetLastError(0); CHECK(pGetFwA("SecureBoot", "{8be4df61-93ca-11d2-aa0d-00e098032b8c}", v, sizeof v) == 0 && GetLastError() == expect);
         SetLastError(0); CHECK(!pSetFw(L"TT", L"{00000000-0000-0000-0000-000000000000}", v, 1) && GetLastError() == expect);
+        BOOL (WINAPI *pSetFwA)(const char *, const char *, void *, DWORD) = (void *)GetProcAddress(k, "SetFirmwareEnvironmentVariableA");
+        SetLastError(0); CHECK(pSetFwA && !pSetFwA("TT", "{00000000-0000-0000-0000-000000000000}", v, 1) && GetLastError() == expect);
         CHECK(!pGetFirmwareType(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
         /* with SeSystemEnvironmentPrivilege enabled (an elevated token holds it): the variable itself */
         HANDLE tok; TOKEN_PRIVILEGES tp = { 1 };
