@@ -511,6 +511,45 @@ static void test_image_attributes(void)
     GdipDisposeImage((GpImage *)dst);
 }
 
+/* DrawImage at 1:1 and whole pixels (the row-copy fast path): offsets, alpha, clipping, SourceCopy */
+static void test_blit_fast_path(void)
+{
+    GpBitmap *src = NULL, *dst = NULL;
+    GpGraphics *g = NULL;
+    GdipCreateBitmapFromScan0(3, 1, 0, PixelFormat32bppARGB, NULL, &src);
+    GdipBitmapSetPixel(src, 0, 0, 0xffff0000);
+    GdipBitmapSetPixel(src, 1, 0, 0x800000ff);
+    /* pixel 2 stays transparent */
+    GdipCreateBitmapFromScan0(8, 4, 0, PixelFormat32bppARGB, NULL, &dst);
+    GdipGetImageGraphicsContext((GpImage *)dst, &g);
+    GdipGraphicsClear(g, 0xffffffff);
+    EXPECT(GdipDrawImageI(g, (GpImage *)src, 3, 2), Ok);
+    EXPECT(px(dst, 3, 2), 0xffff0000);
+    ARGB c = px(dst, 4, 2);
+    CHECK((c & 0xff) == 0xff && ((c >> 16) & 0xff) >= 0x7e && ((c >> 16) & 0xff) <= 0x80);   /* half blue over white */
+    EXPECT(px(dst, 5, 2), 0xffffffff);   /* transparent: untouched */
+    EXPECT(px(dst, 2, 2), 0xffffffff);
+    /* clipped to x < 4 */
+    GdipGraphicsClear(g, 0xffffffff);
+    GdipSetClipRectI(g, 0, 0, 4, 4, CombineModeReplace);
+    GdipDrawImageI(g, (GpImage *)src, 3, 0);
+    CHECK(px(dst, 3, 0) == 0xffff0000 && px(dst, 4, 0) == 0xffffffff);
+    GdipResetClip(g);
+    /* a source rect inside the image, drawn at the edge of the target */
+    GdipGraphicsClear(g, 0xffffffff);
+    EXPECT(GdipDrawImagePointRectI(g, (GpImage *)src, 7, 3, 1, 0, 2, 1, UnitPixel), Ok);
+    c = px(dst, 7, 3);
+    CHECK((c & 0xff) == 0xff && (c >> 24) == 0xff);
+    /* SourceCopy copies alpha too */
+    GdipSetCompositingMode(g, CompositingModeSourceCopy);
+    GdipDrawImageI(g, (GpImage *)src, 0, 1);
+    EXPECT(px(dst, 2, 1) >> 24, 0);
+    EXPECT(px(dst, 1, 1), 0x800000ff);
+    GdipDeleteGraphics(g);
+    GdipDisposeImage((GpImage *)src);
+    GdipDisposeImage((GpImage *)dst);
+}
+
 /* ------------------------------------------------------------------ fonts and text */
 static void test_fonts_text(void)
 {
@@ -753,6 +792,7 @@ int main(void)
     test_path_gradient();
     test_pens_matrices();
     test_image_attributes();
+    test_blit_fast_path();
     test_fonts_text();
     test_metafiles();
     GdiplusShutdown(tok);

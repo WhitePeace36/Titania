@@ -1950,6 +1950,26 @@ GpStatus draw_image(GpGraphics *g, GpBitmap *b, const GpPointF dp[3], REAL sx, R
     const GpAdjust *adj = attr && attr->get(1 /* ColorAdjustTypeBitmap */).active() ? &attr->get(1) : nullptr;
     bool simple = !adj;
     INT iw = (INT)b->w, ih = (INT)b->h;
+    /* a 1:1 blit at whole pixels (the common DrawImage): rows straight from the source */
+    if (simple && m.m[0] == 1 && m.m[3] == 1 && m.m[1] == 0 && m.m[2] == 0 && m.m[4] == floorf(m.m[4]) && m.m[5] == floorf(m.m[5]) &&
+        u0 == floorf(u0) && v0 == floorf(v0) && u1 == floorf(u1) && v1 == floorf(v1)) {
+        INT tx = (INT)m.m[4], ty = (INT)m.m[5];
+        for (INT y = std::max(y0, (INT)v0 + ty); y < std::min(y1, (INT)v1 + ty); y++) {
+            BYTE *row = s.p + (size_t)(y - y0) * s.stride;
+            const uint32_t *sr = (const uint32_t *)(src + (intptr_t)(y - ty) * ss);
+            cc.row(y, std::max(x0, (INT)u0 + tx), std::min(x1, (INT)u1 + tx), [&](INT ra, INT rb) {
+                uint32_t *d = (uint32_t *)(row + (size_t)(ra - x0) * 4);
+                const uint32_t *q = sr + (ra - tx);
+                if (copy) { memcpy(d, q, (size_t)(rb - ra) * 4); return; }
+                for (INT k = 0; k < rb - ra; k++) {
+                    uint32_t p = q[k];
+                    if (p >> 24 == 255) d[k] = p;
+                    else if (p) blend((BYTE *)(d + k), p, 256, false);
+                }
+            });
+        }
+        return surf_end(g, s);
+    }
     for (INT y = y0; y < y1; y++) {
         BYTE *row = s.p + (size_t)(y - y0) * s.stride;
         cc.row(y, x0, x1, [&](INT ra, INT rb) {
