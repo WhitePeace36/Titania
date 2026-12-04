@@ -278,7 +278,7 @@ run "d3dcompiler with TITANIA_VKD3D_PATH without vkd3d in it" "D3DCOMPILER NOLIB
 run "d3dcompiler DXBC (blobs, private data, container checksum; no compiler needed)" "D3DCOMPILER DXBC OK" env TITANIA_STRICT=1 ../titania d3dcompiler_dxbc.exe
 # (TITANIA_WINE_DLLS: proton.exe stands for one of Proton's modules, which alone resolve the wine_* names, DECISIONS 46)
 run "proton (Proton-only ntdll/kernel32/opengl32 exports: unix env, paths, ftrace, UTF-8, tokens, dmabuf)" "PROTON OK" env TITANIA_STRICT=1 TITANIA_WINE_DLLS="$PWD/$T" ../titania proton.exe
-run "unixcall (Wine/Proton unix libraries: winecrt0 handshake, host functions, foreign threads, callbacks)" "UNIXCALL OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania unixcall.exe
+run "unixcall (Wine/Proton unix libraries: winecrt0 handshake, host functions, foreign threads, callbacks)" "UNIXCALL OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 LD_PRELOAD="$PWD/$T/forkprobe.so" ../titania unixcall.exe
 # topic 268: TITANIA_RELAY=1 wraps code exports only; the dispatcher variable stays itself (bug: a trampoline, winecrt0 faulted)
 run "unixcall under TITANIA_RELAY=1: data export __wine_unix_call_dispatcher not wrapped, code export __wine_unix_call relayed (topic 268)" "UNIXCALL RELAY OK" sh -c "env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_DEBUG=1 TITANIA_RELAY=1 ../titania unixcall.exe 2>&1 | tr -d '\r' > unixrelay.out; ok=1
   grep -q '^UNIXCALL OK' unixrelay.out || ok=0

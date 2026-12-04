@@ -421,8 +421,10 @@ $(BUILD)/tests/stackalign.exe: tests/stackalign.h
 # a Wine-style split DLL for the unix-library host (<arch>-windows/unixtest.dll + <arch>-unix/unixtest.so)
 UNIXARCH := $(if $(filter i386,$(ARCH)),i386,x86_64)
 UNIXCC   := $(CC) $(if $(filter i386,$(ARCH)),-m32,)
-$(BUILD)/tests/unixcall.exe: tests/unixcall.c $(BUILD)/tests/$(UNIXARCH)-windows/unixtest.dll $(BUILD)/tests/$(UNIXARCH)-unix/unixtest.so $(BUILD)/tests/$(UNIXARCH)-unix/oncelib.so | $(BUILD)/tests
+$(BUILD)/tests/unixcall.exe: tests/unixcall.c $(BUILD)/tests/$(UNIXARCH)-windows/unixtest.dll $(BUILD)/tests/$(UNIXARCH)-unix/unixtest.so $(BUILD)/tests/$(UNIXARCH)-unix/oncelib.so $(BUILD)/tests/forkprobe.so | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
+$(BUILD)/tests/forkprobe.so: tests/forkprobe.c | $(BUILD)/tests
+	$(UNIXCC) -O2 -shared -fPIC -o $@ $< -ldl
 $(BUILD)/tests/$(UNIXARCH)-windows/unixtest.dll: tests/unixtest_pe.c tests/stackalign.h | $(BUILD)/tests
 	mkdir -p $(dir $@) && $(MINGW) -O2 -shared -static -o $@ $<
 $(BUILD)/tests/$(UNIXARCH)-unix/unixtest.so: tests/unixtest_unix.c $(BUILD)/ntdll.so | $(BUILD)/tests

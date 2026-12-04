@@ -183,6 +183,30 @@ __declspec(dllexport) int run_unix_tests(void)
             printf("unix call entered at %u mod 16: status %#lx, host entry %u mod 16, fork %d, \"%s\"\n", mod, (unsigned long)r8, ap8.entry_sp, ap8.fork_status, ap8.text);
         CHECK(r8 == 0 && ap8.entry_sp == (sizeof(void *) == 8 ? 8u : 12u) && ap8.fork_status == 7 && !strcmp(ap8.text, "2.50"));
     }
+    /* topic 270: host code the program calls straight forks with libc's alignment whatever the program's stack (i386:
+     * the executable's fork realigns; without it CachyOS's x86-64-v3 libc crashed in the child) */
+    {
+#ifdef _WIN64
+        struct { int (__attribute__((sysv_abi)) *fn)(unsigned *); } fp9 = { NULL };   /* (the host's calling convention) */
+#else
+        struct { int (*fn)(unsigned *); } fp9 = { NULL };
+#endif
+        CHECK(dispatch(handle, 9, &fp9) == 0 && fp9.fn);
+        for (unsigned mod = 0; fp9.fn && mod < 16; mod += 4) {
+            unsigned fork_sp = 99;
+#ifdef _WIN64
+            if (mod != 8) continue;
+            int st = fp9.fn(&fork_sp);
+#else
+            const uintptr_t a9[] = { (uintptr_t)&fork_sp };
+            int st = (int)call_at_sp((const void *)fp9.fn, mod, 1, a9);
+#endif
+            int sp_ok = fork_sp == 98 /* (run without the probe: anticheat.exe) */ || fork_sp == (sizeof(void *) == 8 ? 8u : 12u);
+            if (st != 7 || !sp_ok)
+                printf("host fork called at %u mod 16: child %d, libc's fork entered at %u mod 16\n", mod, st, fork_sp);
+            CHECK(st == 7 && sp_ok);
+        }
+    }
 #ifdef _WIN64
     {
         static const unsigned char yield[] = { 0x4C, 0x8B, 0xD1, 0xB8, 0x46, 0, 0, 0, 0x0F, 0x05, 0xC3 };   /* NtYieldExecution by its number */

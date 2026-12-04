@@ -478,4 +478,18 @@ __asm__(".text\n.globl align_call\n.hidden align_call\n.type align_call,@functio
 __asm__(".text\n.globl align_call\n.hidden align_call\n.type align_call,@function\nalign_call:\n"
         "    movq %rsp, %rax\n    andl $15, %eax\n    movl %eax, (%rdi)\n    jmp align_call_c\n");
 #endif
-const unixlib_entry_t __wine_unix_call_funcs[] = { add, host, thread_call, jmp_call, jit_int80, ctx_call, sig_call, scope_call, align_call };
+/* 9: a host function the PE side calls straight, with its own stack (topic 270: EOS Easy Anti-Cheat's 32-bit bootstrapper
+ * calls its Linux module that way, and the module forks): direct_fork returns the child's exit code and, through
+ * fork_sp, the stack pointer mod 16 at the entry of the fork behind Titania's (tests/forkprobe.c, preloaded) */
+struct fork_params { int (*fn)(unsigned *); };
+static int direct_fork(unsigned *fork_sp)
+{
+    pid_t pid = fork();
+    if (pid == 0) _exit(7);
+    int st = 0;
+    unsigned *probe = dlsym(RTLD_DEFAULT, "forkprobe_entry_sp");
+    *fork_sp = probe ? *probe : 98;
+    return pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+static NTSTATUS fork_fn(void *args) { ((struct fork_params *)args)->fn = direct_fork; return 0; }
+const unixlib_entry_t __wine_unix_call_funcs[] = { add, host, thread_call, jmp_call, jit_int80, ctx_call, sig_call, scope_call, align_call, fork_fn };

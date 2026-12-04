@@ -835,6 +835,17 @@ __asm__(".pushsection .text\n.globl tt_call_entry_n\n.hidden tt_call_entry_n\n.t
         "2:  call *8(%ebp)\n"   /* at the entry: esp = mod mod 16; stdcall or cdecl alike (esp comes back from ebp) */
         "    leal -12(%ebp), %esp\n    popl %edi\n    popl %esi\n    popl %ebx\n"
         "    popl %ebp\n    .cfi_def_cfa %esp, 4\n    ret\n    .cfi_endproc\n.size tt_call_entry_n,.-tt_call_entry_n\n.popsection\n");
+/* That start alignment is not enough: what the program does on the way to the module moves the stack (the crash came
+ * back on some launches only, topic 270). Host code called straight from Windows code may have any esp mod 4, so the
+ * executable exports fork (src/unixlib.dynlist): a host library's call comes here first and reaches libc's on the
+ * 16-byte boundary libc was built for. Titania's own calls pass through too. */
+static pid_t (*real_fork)(void);   /* resolved once at startup: dlsym is not async-signal-safe and takes the loader lock */
+__attribute__((constructor)) static void load_real_fork(void) { real_fork = (pid_t (*)(void))dlsym(RTLD_NEXT, "fork"); }
+extern "C" __attribute__((visibility("default"), force_align_arg_pointer)) pid_t fork(void) noexcept
+{
+    if (!real_fork) { errno = ENOSYS; return -1; }
+    return real_fork();
+}
 #endif
 static void *thread_trampoline(void *p)
 {
