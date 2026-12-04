@@ -677,12 +677,19 @@ int main(void)
         }
     }
     step("replug");
+    /* up to 20 s, polled every 50 ms (the 5 s it had failed once under the load of a batch run); the time it took is
+     * logged, so a slow replug shows instead of hiding behind the longer limit */
     int back = 0;
-    for (DWORD t0 = GetTickCount(); GetTickCount() - t0 < 5000 && dinput; Sleep(50)) {
-        Sleep(200);
+    DWORD t0 = GetTickCount(), took = 0;
+    Sleep(200);
+    while (dinput) {
         if ((back = pad_names(after))) break;
+        if (GetTickCount() - t0 >= 20000) break;
+        Sleep(50);
     }
-    CHECK(back, "the pads are back");
+    took = GetTickCount() - t0;
+    printf("replug: the pads were %s after %lu ms%s\n", back ? "back" : "still missing", took, took > 5000 ? " (slow)" : "");
+    CHECK(back, "the pads are back (%lu ms)", took);
     for (int k = 0; k < 2 && back; k++) {
         CHECK(!wcscmp(before[k].di, after[k].di), "the same GUIDANDPATH after a replug: %ls / %ls", before[k].di, after[k].di);
         CHECK(!wcscmp(before[k].raw, after[k].raw), "the same RIDI_DEVICENAME after a replug: %ls / %ls", before[k].raw, after[k].raw);
