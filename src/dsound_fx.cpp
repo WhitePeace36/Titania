@@ -549,7 +549,7 @@ struct DmoState {
         if (bps == 1) for (size_t i = 0; i < n; i++) x[i] = (data[i] - 128) / 128.0f;
         else if (bps == 2) for (size_t i = 0; i < n; i++) { int16_t v; memcpy(&v, data + 2 * i, 2); x[i] = v / 32768.0f; }
         else memcpy(x, data, n * 4);
-        pthread_mutex_t *l = core->lock;   /* attached to a buffer: the mixer shares the state */
+        pthread_mutex_t *l = core->dev_lock();   /* attached to a buffer: the mixer shares the state */
         for (UINT32 done = 0; done < frames; ) {   /* in slices: the mixer never waits long behind an application's Process */
             UINT32 k = frames - done < 256 ? frames - done : 256;
             if (l) pthread_mutex_lock(l);
@@ -648,7 +648,7 @@ public:
         if (st->held) { st->held->Release(); st->held = nullptr; }
         if (st->out_set && memcmp(&st->out, &f, sizeof f)) { st->out_set = false; st->out = {}; }   /* no longer the same format */
         st->in = f; st->in_set = true;
-        pthread_mutex_t *dl = st->core->lock;
+        pthread_mutex_t *dl = st->core->dev_lock();
         if (dl) pthread_mutex_lock(dl);
         st->core->configure(f.nSamplesPerSec, f.nChannels);
         if (dl) pthread_mutex_unlock(dl);
@@ -712,7 +712,7 @@ public:
         tt::ScopedLock l(st->m);
         if (st->held) { st->held->Release(); st->held = nullptr; }
         if (st->in_set) {   /* drops the effect's tail */
-            pthread_mutex_t *dl = st->core->lock;
+            pthread_mutex_t *dl = st->core->dev_lock();
             if (dl) pthread_mutex_lock(dl);
             st->core->configure(st->in.nSamplesPerSec, st->in.nChannels);
             if (dl) pthread_mutex_unlock(dl);
@@ -970,7 +970,7 @@ public:
             auto *self = static_cast<FxObj *>(static_cast<IDirectSoundFX<P> *>(o));
             FxCore *c;
             HRESULT hr = create_fx(self->dmo.st.clsid, out, &c);
-            if (hr == S_OK) { pthread_mutex_t *l = self->core.lock; if (l) pthread_mutex_lock(l); P p = self->core.p; if (l) pthread_mutex_unlock(l);
+            if (hr == S_OK) { pthread_mutex_t *l = self->core.dev_lock(); if (l) pthread_mutex_lock(l); P p = self->core.p; if (l) pthread_mutex_unlock(l);
                               static_cast<Core *>(c)->p = p; static_cast<Core *>(c)->update(); }
             return hr;
         };
@@ -984,7 +984,7 @@ public:
     {
         if (!p) return E_POINTER;
         if (!Core::valid(*p)) return E_INVALIDARG;
-        pthread_mutex_t *l = core.lock;
+        pthread_mutex_t *l = core.dev_lock();
         if (l) pthread_mutex_lock(l);
         core.p = *p;
         core.update();
@@ -995,7 +995,7 @@ public:
     HRESULT WINAPI GetAllParameters(P *p) override
     {
         if (!p) return E_POINTER;
-        pthread_mutex_t *l = core.lock;
+        pthread_mutex_t *l = core.dev_lock();
         if (l) pthread_mutex_lock(l);
         *p = core.p;
         if (l) pthread_mutex_unlock(l);
@@ -1030,7 +1030,7 @@ public:
             return S_OK;
         };
     }
-    template <class F> void locked(F f) { pthread_mutex_t *l = core.lock; if (l) pthread_mutex_lock(l); f(); if (l) pthread_mutex_unlock(l); }
+    template <class F> void locked(F f) { pthread_mutex_t *l = core.dev_lock(); if (l) pthread_mutex_lock(l); f(); if (l) pthread_mutex_unlock(l); }
     HRESULT WINAPI QueryInterface(const GUID &id, void **out) override
     {
         if (out && dmo.answer(id, out)) return S_OK;

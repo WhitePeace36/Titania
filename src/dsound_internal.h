@@ -359,13 +359,21 @@ BOOL WINAPI enum_a(GUID *guid, const WCHAR *desc, const WCHAR *module, void *ctx
 
 /* the processing half of an effect object: runs in the mixer, in place on interleaved floats */
 struct DmoState;
+struct Device;
+void fx_unpin(Device *d);
 struct FxCore {
-    pthread_mutex_t *lock = nullptr;   /* the device lock while attached to a buffer (parameter changes take it) */
+    /* the device lock while attached to a buffer (parameter changes take it). Read with dev_lock(): another thread
+     * clears it when the buffer goes, and the device stays as long as this core (pin), so a lock read just before
+     * that is still a live mutex (bug: the device could be freed between the read and the lock) */
+    pthread_mutex_t *lock = nullptr;
+    Device *pin = nullptr;             /* the device of the first attach: one reference, dropped with the core */
+    pthread_mutex_t *dev_lock() { return __atomic_load_n(&lock, __ATOMIC_ACQUIRE); }
+    void set_lock(pthread_mutex_t *l) { __atomic_store_n(&lock, l, __ATOMIC_RELEASE); }
     DmoState *dmo = nullptr;           /* the effect's DMO side (effects-as-DMOs below) */
     unsigned rate = 48000, ch = 2;
     virtual void configure(unsigned r, unsigned c) = 0;   /* sizes the state; never called from the mix path */
     virtual void process(float *buf, UINT32 frames) = 0;
-    virtual ~FxCore() {}
+    virtual ~FxCore() { if (pin) fx_unpin(pin); }
 };
 /* a buffer's effect: its DMO types become the buffer's format (wfx), and stay while attached */
 void dmo_attach(DmoState *d, const BYTE *wfx, size_t n);
@@ -580,7 +588,11 @@ public:
     Buffer(Device *d, bool prim) : dev(d), primary(prim) { d->addref(); memset(mat, 0, sizeof mat); }
     ~Buffer()
     {
-        for (FxSlot &s : fx) { s.core->lock = nullptr; if (s.core->dmo) dmo_detach(s.core->dmo); s.obj->Release(); }
+        if (!fx.empty()) {   /* under the device lock: a parameter change in progress on another thread ends first */
+            tt::ScopedLock l(dev->lock);
+            for (FxSlot &s : fx) s.core->set_lock(nullptr);
+        }
+        for (FxSlot &s : fx) { if (s.core->dmo) dmo_detach(s.core->dmo); s.obj->Release(); }
         if (data && !__atomic_sub_fetch(&data->refs, 1, __ATOMIC_ACQ_REL)) delete data;
         dev->release();
     }

@@ -380,6 +380,8 @@ void Device::shutdown()
 /* ------------------------------------------------------------------ buffers */
 
 
+void fx_unpin(Device *d) { d->release(); }
+
 void Device::release()
 {
     if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) return;
@@ -904,10 +906,13 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
     for (FxSlot &s : slots) if (s.core->dmo) dmo_attach(s.core->dmo, wfx.data(), wfx.size());   /* outside the device lock (lock order) */
     {
         tt::ScopedLock l(dev->lock);
-        for (FxSlot &s : slots) s.core->lock = &dev->lock;
+        for (FxSlot &s : slots) {
+            if (!s.core->pin) { dev->addref(); s.core->pin = dev; }   /* the device outlives every lock read of the core */
+            s.core->set_lock(&dev->lock);
+        }
         old.swap(fx);
         fx.swap(slots);
-        for (FxSlot &s : old) s.core->lock = nullptr;
+        for (FxSlot &s : old) s.core->set_lock(nullptr);
     }
     for (FxSlot &s : old) { if (s.core->dmo) dmo_detach(s.core->dmo); s.obj->Release(); }
     return hr;

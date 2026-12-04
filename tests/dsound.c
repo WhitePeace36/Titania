@@ -1860,6 +1860,79 @@ static void test_dmo_races_and_types(void)
     }
 }
 
+/* an effect object the program keeps, used on another thread while its buffer and the last IDirectSound go
+ * away (topic 250; bug: a parameter call took the device lock it had read just before the buffer cleared it, and
+ * the device was freed in between: a lock of freed memory, which hung or corrupted the heap). The window is a
+ * few instructions wide: this stress did not hit it in 3000 rounds without the fix; it pins the contract (the
+ * effect keeps working after its buffer and device are gone, from any thread) and runs the path under load. */
+static IDirectSoundFXI3DL2Reverb8 *volatile fx_shared;
+static volatile LONG fx_stop, fx_calls, fx_bad, fx_idle;
+static DWORD WINAPI fx_hammer(void *p)
+{
+    (void)p;
+    DWORD presets[2] = { DSFX_I3DL2_ENVIRONMENT_PRESET_HANGAR, DSFX_I3DL2_ENVIRONMENT_PRESET_PLATE };
+    for (unsigned k = 0; !fx_stop; k++) {
+        IDirectSoundFXI3DL2Reverb8 *ir = fx_shared;
+        if (!ir) { InterlockedIncrement(&fx_idle); SwitchToThread(); continue; }
+        DSFXI3DL2Reverb rp;
+        if (IDirectSoundFXI3DL2Reverb_SetPreset(ir, presets[k & 1]) != S_OK) InterlockedIncrement(&fx_bad);
+        if (IDirectSoundFXI3DL2Reverb_GetAllParameters(ir, &rp) != S_OK) InterlockedIncrement(&fx_bad);
+        InterlockedIncrement(&fx_calls);
+    }
+    return 0;
+}
+static void test_fx_outlives_device(void)
+{
+    WAVEFORMATEX w;
+    make_wfx(&w, WAVE_FORMAT_PCM, 22050, 16, 1);
+    DSEFFECTDESC e;
+    memset(&e, 0, sizeof e);
+    e.dwSize = sizeof e;
+    e.guidDSFXClass = GUID_DSFX_STANDARD_I3DL2REVERB;
+    fx_stop = fx_calls = fx_bad = fx_idle = 0;
+    HANDLE th = CreateThread(NULL, 0, fx_hammer, NULL, 0, NULL);
+    int rounds = 0;
+    for (int i = 0; i < 150; i++) {
+        IDirectSound8 *d = NULL;
+        IDirectSoundBuffer *buf = NULL;
+        IDirectSoundBuffer8 *b8 = NULL;
+        IDirectSoundFXI3DL2Reverb8 *ir = NULL;
+        DWORD r = 0;
+        if (DirectSoundCreate8(NULL, &d, NULL) != DS_OK || !d) { CHECK(0); break; }
+        IDirectSound8_SetCooperativeLevel(d, hwnd, DSSCL_PRIORITY);
+        CHECK_HR(create_buf(d, DSBCAPS_CTRLFX, &w, w.nAvgBytesPerSec, &buf), DS_OK);
+        if (buf) IDirectSoundBuffer_QueryInterface(buf, &IID_IDirectSoundBuffer8, (void **)&b8);
+        if (b8) CHECK_HR(IDirectSoundBuffer8_SetFX(b8, 1, &e, &r), DS_OK);
+        if (b8) CHECK_HR(IDirectSoundBuffer8_GetObjectInPath(b8, &GUID_DSFX_STANDARD_I3DL2REVERB, 0, &IID_IDirectSoundFXI3DL2Reverb8, (void **)&ir), DS_OK);
+        if (ir) {
+            LONG c0 = fx_calls;
+            fx_shared = ir;
+            while (fx_calls - c0 < 3) SwitchToThread();
+            rounds++;
+        }
+        /* the device goes with the buffer: the IDirectSound first, then the buffer, the effect still in use */
+        CHECK(IDirectSound8_Release(d) == 0);
+        if (b8) IDirectSoundBuffer8_Release(b8);
+        if (buf) CHECK(IDirectSoundBuffer_Release(buf) == 0);
+        if (ir) {
+            LONG c0 = fx_calls;
+            while (fx_calls - c0 < 3) SwitchToThread();   /* the effect, detached, still works */
+            fx_shared = NULL;
+            c0 = fx_idle;
+            while (fx_idle == c0) SwitchToThread();   /* the hammer is done with it */
+            DSFXI3DL2Reverb rp;
+            CHECK_HR(IDirectSoundFXI3DL2Reverb_SetPreset(ir, DSFX_I3DL2_ENVIRONMENT_PRESET_HANGAR), S_OK);
+            CHECK_HR(IDirectSoundFXI3DL2Reverb_GetAllParameters(ir, &rp), S_OK);
+            CHECK(fabsf(rp.flDecayTime - 10.05f) < 1e-4f);
+        }
+        if (ir) CHECK(IDirectSoundFXI3DL2Reverb_Release(ir) == 0);
+    }
+    fx_stop = 1;
+    CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    CHECK(fx_bad == 0 && rounds == 150);
+}
+
 static void test_dmo_buffer(IDirectSound8 *ds)
 {
     /* through a buffer: the same IMediaObject by class and by position; a failed SetFX leaves no effects */
@@ -2439,6 +2512,7 @@ int main(void)
         test_dmo_races_and_types();
         test_dmo_buffer(ds);
         test_dmo(ds);
+        test_fx_outlives_device();
         if (devices_mode) test_mix_loopback(ds);
         CHECK(IDirectSound8_Release(ds) == 0);
     }
