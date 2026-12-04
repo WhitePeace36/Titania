@@ -154,9 +154,26 @@ bool image_view_take(const void *p, size_t *size)
 WINAPI HANDLE tt_file::u8_CreateFileMapping(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name)
 {
     if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return NULL; }
+    /* the protection one of the six a section takes, the SEC_ flags in the combinations Windows takes (Wine's
+     * kernel32 tables): bug: any value was taken, PAGE_NOACCESS/PAGE_EXECUTE and SEC_FILE, SEC_RESERVE|SEC_COMMIT
+     * or SEC_LARGE_PAGES on a file made sections */
+    enum : DWORD { S_FILE = 0x800000, S_IMAGE = 0x1000000, S_RESERVE = 0x4000000, S_COMMIT = 0x8000000, S_NOCACHE = 0x10000000,
+                   S_WCOMBINE = 0x40000000, S_LARGE = 0x80000000 };
+    {
+        DWORD page = prot & 0xFFFF, sec = prot & 0xFFFF0000;
+        bool bad = page != 0x02 && page != 0x04 && page != 0x08 && page != 0x20 && page != 0x40 && page != 0x80;
+        bad |= (sec & S_FILE) || ((sec & S_RESERVE) && (sec & S_COMMIT));
+        if (sec & S_IMAGE) bad |= (sec & (S_RESERVE | S_COMMIT | S_LARGE | S_WCOMBINE)) != 0;
+        else {
+            bad |= (sec & (S_NOCACHE | S_WCOMBINE | S_LARGE)) && !(sec & (S_RESERVE | S_COMMIT));
+            bad |= (sec & S_LARGE) && ((sec & S_RESERVE) || file != INVALID_HANDLE_VALUE);
+        }
+        if (bad) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    }
     if (prot & 0x1000000 /* SEC_IMAGE */) {
-        /* an image section needs a PE file: its size is the image's, whatever the caller asked */
-        if (file == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+        /* an image section needs a PE file: its size is the image's, whatever the caller asked; without a file
+         * there is no image (ERROR_BAD_EXE_FORMAT, bug: ERROR_INVALID_PARAMETER) */
+        if (file == INVALID_HANDLE_VALUE) { tt_set_last_error(!hi && !lo ? ERROR_INVALID_PARAMETER /* no size, checked first */ : 193 /* ERROR_BAD_EXE_FORMAT */); return NULL; }
         tt::Ref f = tt::handle(file, TT_OBJ_FILE);
         if (!f) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
         pe_layout l; std::vector<uint8_t> hdr;
@@ -197,6 +214,17 @@ WINAPI HANDLE tt_file::u8_CreateFileMapping(HANDLE file, void *sa, DWORD prot, D
         /* no host file behind the handle (a disk or volume device, diskdev.cpp: opened without data access): as a
          * section on a handle without FILE_READ_DATA (bug, review 136 L2: dup(-1), a mapping whose views failed) */
         if (f->u.file.fd < 0) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
+        /* the protection needs the handle's rights: read for all, write for the read-write ones, execute for the
+         * executable ones (bug: a read-only handle made a PAGE_READWRITE section whose views then failed) */
+        {
+            DWORD a = tt_handle_access(file);
+            if (!a) a = f->u.file.access;
+            DWORD page = prot & 0xFF, need = 0x1 /* FILE_READ_DATA */;
+            if (page == 0x04 || page == 0x40) need |= 0x2 /* FILE_WRITE_DATA */;
+            if (page >= 0x20) need |= 0x20 /* FILE_EXECUTE */;
+            int fl = fcntl(f->u.file.fd, F_GETFL);
+            if ((a && (a & need) != need) || ((need & 0x2) && fl >= 0 && (fl & O_ACCMODE) == O_RDONLY)) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
+        }
         struct stat st;
         if (fstat(f->u.file.fd, &st)) { tt_set_last_error(tt_errno_to_win(errno)); return NULL; }
         /* an empty file without a size: ERROR_FILE_INVALID (STATUS_MAPPED_FILE_SIZE_ZERO); a size beyond the file on a
@@ -258,11 +286,25 @@ static WINAPI void *tt_MapViewOfFileEx(HANDLE h, DWORD access, DWORD hi, DWORD l
         uint64_t total = o->u.mapping.size, limit = (total + 0xFFF) & ~(uint64_t)0xFFF;
         if ((uint64_t)off >= total || (n && ((uint64_t)n > limit - (uint64_t)off))) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
     }
-    if (!n) n = o->u.mapping.size - off;
+    if (!n) {
+        /* the rest of the section: more than the address space holds (a 32-bit program, a section past 4 GiB) is
+         * ERROR_NOT_ENOUGH_MEMORY (bug: the size was cut to its low 32 bits, a smaller view than asked) */
+        uint64_t rest = o->u.mapping.size - (uint64_t)off;
+        if (rest > (uint64_t)(SIZE_MAX - 0xFFFF)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+        n = (SIZE_T)rest;
+    }
     {   /* Bug: a view address beyond user space was tried like any other. Windows: STATUS_INVALID_PARAMETER_3 */
         extern uintptr_t tt_max_app_address(void);
         uintptr_t max = tt_max_app_address();
         if (addr && ((uintptr_t)addr > max || n > max - (uintptr_t)addr + 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    }
+    /* the view's protection within the section's: FILE_MAP_WRITE needs a read-write section, FILE_MAP_EXECUTE an
+     * executable one; FILE_MAP_COPY and FILE_MAP_READ any (bug: a PAGE_READONLY section of a file opened for
+     * writing gave writable shared views, a non-executable one executable views) */
+    if (!(o->u.mapping.prot & 0x1000000 /* SEC_IMAGE */)) {
+        DWORD sp = o->u.mapping.prot & 0xFF;
+        bool sec_write = sp == 0x04 || sp == 0x40, sec_exec = sp >= 0x20;
+        if (((access & 0x2) && !sec_write) || ((access & 0x20) && (access & 0x7) && !sec_exec)) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
     }
     DWORD granted = tt_handle_access(h);   /* a handle duplicated with fewer rights maps only what it may */
     if (granted && (((access & 0x2) && !(granted & 0x2)) || ((access & 0x4) && !(granted & 0x4)) || ((access & 0x20) && !(granted & 0x8)))) {

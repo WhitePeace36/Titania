@@ -1216,6 +1216,147 @@ static void test_protect_values(void)
     CHECK(VirtualFree(p, 0, MEM_RELEASE));
 }
 
+/* the protections and SEC_ flags CreateFileMapping takes, a view's access within the section's protection, and
+ * views of sections past 4 GiB (Wine's kernel32 tables, checked on Windows) */
+#ifndef SEC_WRITECOMBINE
+#define SEC_WRITECOMBINE 0x40000000
+#endif
+static DWORD sec_access_of(DWORD prot)   /* the section rights a protection holds / a view needs */
+{
+    switch (prot) {
+    case PAGE_READWRITE: return 6;
+    case PAGE_EXECUTE_READWRITE: return 0xE;
+    case PAGE_READONLY: case PAGE_WRITECOPY: return 4;
+    case PAGE_EXECUTE_READ: case PAGE_EXECUTE_WRITECOPY: return 0xC;
+    default: return 0;
+    }
+}
+static DWORD view_prot_of(DWORD access)
+{
+    BOOL x = (access & FILE_MAP_EXECUTE) != 0; access &= ~FILE_MAP_EXECUTE;
+    if (access == FILE_MAP_COPY) return x ? PAGE_EXECUTE_WRITECOPY : PAGE_WRITECOPY;
+    if (access & FILE_MAP_WRITE) return x ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
+    if (access & FILE_MAP_READ) return x ? PAGE_EXECUTE_READ : PAGE_READONLY;
+    return PAGE_NOACCESS;
+}
+static void test_mapping_flags(void)
+{
+    WCHAR tmp[MAX_PATH], file[MAX_PATH], img[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp); GetTempFileNameW(tmp, L"vmf", 0, file);
+    HANDLE f[3];
+    f[0] = INVALID_HANDLE_VALUE;
+    f[1] = CreateFileW(file, GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(f[1] != INVALID_HANDLE_VALUE);
+    SetFilePointer(f[1], 0x2000, NULL, FILE_BEGIN); SetEndOfFile(f[1]);
+    GetModuleFileNameW(NULL, img, MAX_PATH);
+    f[2] = CreateFileW(img, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(f[2] != INVALID_HANDLE_VALUE);
+    static const struct { int file; DWORD flags, error; } t[] = {
+        { 0, SEC_RESERVE, 0 }, { 0, SEC_RESERVE | SEC_NOCACHE, 0 }, { 0, SEC_RESERVE | SEC_LARGE_PAGES, ERROR_INVALID_PARAMETER },
+        { 0, SEC_RESERVE | SEC_WRITECOMBINE, 0 }, { 0, SEC_COMMIT, 0 }, { 0, SEC_COMMIT | SEC_NOCACHE, 0 },
+        { 0, SEC_RESERVE | SEC_COMMIT, ERROR_INVALID_PARAMETER }, { 0, SEC_IMAGE, ERROR_BAD_EXE_FORMAT },
+        { 0, SEC_IMAGE | SEC_RESERVE, ERROR_INVALID_PARAMETER }, { 0, SEC_IMAGE | SEC_COMMIT, ERROR_INVALID_PARAMETER },
+        { 0, SEC_NOCACHE, ERROR_INVALID_PARAMETER }, { 0, SEC_LARGE_PAGES, ERROR_INVALID_PARAMETER },
+        { 0, SEC_WRITECOMBINE, ERROR_INVALID_PARAMETER }, { 0, SEC_FILE, ERROR_INVALID_PARAMETER },
+        { 0, SEC_FILE | SEC_COMMIT, ERROR_INVALID_PARAMETER }, { 0, 0, 0 },
+        { 1, SEC_RESERVE, 0 }, { 1, SEC_RESERVE | SEC_LARGE_PAGES, ERROR_INVALID_PARAMETER }, { 1, SEC_COMMIT, 0 },
+        { 1, SEC_COMMIT | SEC_NOCACHE, 0 }, { 1, SEC_COMMIT | SEC_LARGE_PAGES, ERROR_INVALID_PARAMETER },
+        { 1, SEC_RESERVE | SEC_COMMIT, ERROR_INVALID_PARAMETER }, { 1, SEC_IMAGE, ERROR_BAD_EXE_FORMAT },
+        { 1, SEC_IMAGE | SEC_COMMIT, ERROR_INVALID_PARAMETER }, { 1, SEC_NOCACHE, ERROR_INVALID_PARAMETER },
+        { 1, SEC_LARGE_PAGES, ERROR_INVALID_PARAMETER }, { 1, SEC_FILE, ERROR_INVALID_PARAMETER },
+        { 1, SEC_FILE | SEC_RESERVE, ERROR_INVALID_PARAMETER }, { 1, 0, 0 },
+        { 2, SEC_IMAGE, 0 }, { 2, SEC_IMAGE | SEC_FILE, ERROR_INVALID_PARAMETER }, { 2, SEC_IMAGE | SEC_NOCACHE, 0 },
+        { 2, SEC_IMAGE | SEC_LARGE_PAGES, ERROR_INVALID_PARAMETER }, { 2, SEC_IMAGE | SEC_WRITECOMBINE, ERROR_INVALID_PARAMETER },
+        { 2, SEC_IMAGE | SEC_RESERVE, ERROR_INVALID_PARAMETER }, { 2, SEC_IMAGE | SEC_COMMIT, ERROR_INVALID_PARAMETER },
+    };
+    for (unsigned i = 0; i < sizeof t / sizeof *t; i++) {
+        SetLastError(0xdeadbeef);
+        HANDLE h = CreateFileMappingW(f[t[i].file], NULL, t[i].flags | (t[i].file == 2 ? PAGE_READONLY : PAGE_READWRITE), 0, 0x1000, NULL);
+        if (t[i].error ? (h || GetLastError() != t[i].error) : (!h || GetLastError() != 0)) { printf("FAIL sec flags %u: %p error %lu\n", i, h, GetLastError()); fails++; }
+        if (h) CloseHandle(h);
+    }
+    /* protections: only the six a section takes (PAGE_NOACCESS, PAGE_EXECUTE, combinations, modifiers: invalid) */
+    static const DWORD badprot[] = { 0, PAGE_NOACCESS, PAGE_EXECUTE, PAGE_READONLY | PAGE_READWRITE, PAGE_READWRITE | PAGE_WRITECOPY,
+                                     PAGE_READWRITE | PAGE_GUARD, PAGE_READWRITE | PAGE_NOCACHE, 0xFFFF };
+    for (unsigned i = 0; i < sizeof badprot / sizeof *badprot; i++) {
+        SetLastError(0xdeadbeef);
+        HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, badprot[i], 0, 0x1000, NULL);
+        if (h || GetLastError() != ERROR_INVALID_PARAMETER) { printf("FAIL protection %#lx: %p error %lu\n", badprot[i], h, GetLastError()); fails++; }
+        if (h) CloseHandle(h);
+    }
+    /* the protection needs the file handle's rights (bug: a read-only handle made writable sections) */
+    HANDLE ro = CreateFileW(img, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    HANDLE rx = CreateFileW(img, GENERIC_READ | GENERIC_EXECUTE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    static const DWORD prots[] = { PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY };
+    for (unsigned i = 0; i < 6; i++) {
+        SetLastError(0xdeadbeef);
+        HANDLE h = CreateFileMappingW(ro, NULL, prots[i], 0, 0, NULL);
+        BOOL want = prots[i] == PAGE_READONLY || prots[i] == PAGE_WRITECOPY;
+        if (want ? !h : (h || GetLastError() != ERROR_ACCESS_DENIED)) { printf("FAIL read-only file, protection %#lx: %p error %lu\n", prots[i], h, GetLastError()); fails++; }
+        if (h) CloseHandle(h);
+        h = CreateFileMappingW(rx, NULL, prots[i], 0, 0, NULL);
+        want = prots[i] != PAGE_READWRITE && prots[i] != PAGE_EXECUTE_READWRITE;
+        if (want ? !h : (h || GetLastError() != ERROR_ACCESS_DENIED)) { printf("FAIL read/execute file, protection %#lx: %p error %lu\n", prots[i], h, GetLastError()); fails++; }
+        if (h) CloseHandle(h);
+    }
+    CloseHandle(ro); CloseHandle(rx);
+    /* a view's access within the section's protection: ERROR_ACCESS_DENIED otherwise (bug: a PAGE_READONLY section
+     * of a writable file gave writable shared views) */
+    static const DWORD acc[] = { FILE_MAP_READ, FILE_MAP_WRITE, FILE_MAP_COPY, FILE_MAP_READ | FILE_MAP_WRITE, FILE_MAP_ALL_ACCESS,
+                                 FILE_MAP_EXECUTE | FILE_MAP_READ, FILE_MAP_EXECUTE | FILE_MAP_WRITE, FILE_MAP_EXECUTE | FILE_MAP_COPY,
+                                 FILE_MAP_EXECUTE, FILE_MAP_READ | FILE_MAP_COPY };
+    for (int anon = 0; anon < 2; anon++)
+        for (unsigned i = 0; i < 6; i++) {
+            HANDLE h = CreateFileMappingW(anon ? INVALID_HANDLE_VALUE : f[1], NULL, prots[i], 0, anon ? 0x2000 : 0, NULL);
+            if (!h) { printf("FAIL section %#lx (anonymous %d): error %lu\n", prots[i], anon, GetLastError()); fails++; continue; }
+            for (unsigned j = 0; j < sizeof acc / sizeof *acc; j++) {
+                DWORD need = sec_access_of(view_prot_of(acc[j])); if (!need) need = 4;
+                BOOL ok = (need & sec_access_of(prots[i])) == need;
+                SetLastError(0xdeadbeef);
+                BYTE *v = MapViewOfFile(h, acc[j], 0, 0, 0);
+                if (ok ? !v : (v || GetLastError() != ERROR_ACCESS_DENIED)) {
+                    printf("FAIL view %#lx of section %#lx (anonymous %d): %p error %lu\n", acc[j], prots[i], anon, v, GetLastError()); fails++;
+                }
+                if (v && (acc[j] & (FILE_MAP_WRITE | FILE_MAP_COPY)) && view_prot_of(acc[j]) != PAGE_READONLY && view_prot_of(acc[j]) != PAGE_EXECUTE_READ) v[1] = 0x5A;   /* writable */
+                if (v) UnmapViewOfFile(v);
+            }
+            /* a copy-on-write view of a read-only section: the writes stay private */
+            if (prots[i] == PAGE_READONLY) {
+                BYTE *c = MapViewOfFile(h, FILE_MAP_COPY, 0, 0, 0), *r = MapViewOfFile(h, FILE_MAP_READ, 0, 0, 0);
+                CHECK(c && r);
+                if (c && r) { BYTE old = r[100]; c[100] = (BYTE)(old + 1); CHECK(r[100] == old && c[100] == (BYTE)(old + 1)); }
+                if (c) UnmapViewOfFile(c);
+                if (r) UnmapViewOfFile(r);
+            }
+            CloseHandle(h);
+        }
+    CloseHandle(f[1]); CloseHandle(f[2]);
+    /* a section past 4 GiB: views at offsets beyond 32 bits; the whole of it is more than a 32-bit address space
+     * holds: ERROR_NOT_ENOUGH_MEMORY (bug: the size was cut to 32 bits and a 1 GiB view came back) */
+    HANDLE big = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_RESERVE, 1, 0x40000000, NULL);
+    CHECK(big != NULL);
+    if (big) {
+        BYTE *hiv = MapViewOfFile(big, FILE_MAP_WRITE, 1, 0x10000, 0x10000);
+        CHECK(hiv != NULL);
+        if (hiv) {
+            CHECK(VirtualAlloc(hiv, 0x10000, MEM_COMMIT, PAGE_READWRITE) == hiv);   /* SEC_RESERVE: committed by hand */
+            hiv[0] = 1; hiv[0xFFFF] = 2;
+            BYTE *again = MapViewOfFile(big, FILE_MAP_READ, 1, 0x10000, 0x1000);
+            CHECK(again && again[0] == 1);
+            if (again) UnmapViewOfFile(again);
+            UnmapViewOfFile(hiv);
+        }
+        SetLastError(0xdeadbeef);
+        void *all = MapViewOfFile(big, FILE_MAP_READ, 0, 0, 0);
+        if (sizeof(void *) == 4) CHECK(all == NULL && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+        else CHECK(all != NULL);
+        if (all) UnmapViewOfFile(all);
+        SetLastError(0xdeadbeef);   /* an offset past the end above 4 GiB */
+        CHECK(MapViewOfFile(big, FILE_MAP_READ, 1, 0x40000000, 0) == NULL && GetLastError() == ERROR_ACCESS_DENIED);
+        CloseHandle(big);
+    }
+}
+
 int main(int argc, char **argv)
 {
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
@@ -1238,6 +1379,7 @@ int main(int argc, char **argv)
     test_image();
     test_mapping_edges();
     test_protect_values();
+    test_mapping_flags();
     test_stack_overflow(argv[0]);
     printf(fails ? "VM FAILED (%d)\n" : "VM OK\n", fails);
     return fails != 0;

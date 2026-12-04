@@ -378,7 +378,9 @@ static WINAPI NTSTATUS tt_NtCreateSectionEx(HANDLE *out, DWORD access, const OA 
         API(cfmi, "kernel32", CreateFileMappingW, HANDLE (WINAPI *CreateFileMappingW_t)(HANDLE, void *, DWORD, DWORD, DWORD, const WCHAR *));
         KeepLastError keep;
         SA isa = { sizeof isa, oa ? oa->SecurityDescriptor : NULL, oa && (oa->Attributes & OBJ_INHERIT) };
-        HANDLE h = cfmi(file, &isa, prot | SEC_IMAGE, 0, 0, in.empty() ? NULL : (const WCHAR *)in.c_str());
+        /* the loader's PAGE_EXECUTE (and PAGE_NOACCESS) are fine here; CreateFileMapping takes neither */
+        ULONG kprot = prot == 0x10 ? 0x20 : prot == 0x01 ? 0x02 : prot;
+        HANDLE h = cfmi(file, &isa, kprot | SEC_IMAGE, 0, 0, in.empty() ? NULL : (const WCHAR *)in.c_str());
         if (!h) {
             DWORD e = tt_get_last_error();
             if (e != 193 /* ERROR_BAD_EXE_FORMAT */) return from_error(e);
