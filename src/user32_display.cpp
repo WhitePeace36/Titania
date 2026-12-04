@@ -745,7 +745,22 @@ static WINAPI LONG tt_GetProcessDpiAwareness(HANDLE p, int *v)
     if (tt_GetProcessDpiAwarenessInternal(p, v)) return 0;
     return (LONG)(0x80070000u | (tt_get_last_error() & 0xffff));
 }
-static WINAPI BOOL tt_EnableNonClientDpiScaling(HWND h) { (void)h; return TRUE; }
+/* EnableNonClientDpiScaling: for a top-level window of a per-monitor aware context (v1 asks for it, v2 has it).
+ * Titania draws the non-client area at 96 DPI metrics and does not scale it, so the call succeeds only where
+ * that scaling is the identity (the window is at 96 DPI); elsewhere it fails with ERROR_NOT_SUPPORTED rather than
+ * report a scaling that does not happen. Not per-monitor aware, or a child window: ERROR_INVALID_PARAMETER. */
+static WINAPI BOOL tt_EnableNonClientDpiScaling(HWND h)
+{
+    uint32_t ctx, style;
+    {
+        tt_window *w = tt_window_get(h);
+        if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+        ctx = w->dpi_ctx; style = w->style;
+    }
+    if ((ctx & 0xf) != 2 || (style & WS_CHILD)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (tt_GetDpiForWindow(h) != 96) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+    return TRUE;
+}
 
 WINAPI int tt_user32::tt_GetSystemMetrics(int i)
 {
