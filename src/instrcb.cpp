@@ -16,9 +16,9 @@
  *  - an exception the hardware raised: the thread goes to ntdll!KiUserExceptionDispatcher with the CONTEXT at rsp
  *    and the EXCEPTION_RECORD at rsp + 0x4f0, Windows' layout (seh.cpp), through the callback (r10 = the dispatcher);
  *  - a user APC: ntdll!KiUserApcDispatcher with the CONTEXT at rsp (P1Home-P3Home the arguments, P4Home the routine),
- *    which calls it and NtContinue; a new thread: ntdll!LdrInitializeThunk with rcx = rsp = the CONTEXT (its Rcx and
- *    Rdx the start routine and argument, the ones a SetThreadContext before the first resume gave it, and Rip
- *    RtlUserThreadStart, as Windows' initial context has them), before DLL_THREAD_ATTACH. Both always, callback or
+ *    which calls it and NtContinue; a new thread: ntdll!LdrInitializeThunk with rcx = rsp = the CONTEXT (its Rcx, Rdx,
+ *    Rip and Rsp the initial context's, RtlUserThreadStart and the start routine and argument or what a SetThreadContext
+ *    before the first resume set; a hook's change of them takes effect), before DLL_THREAD_ATTACH. Both always, callback or
  *    not: a program's hook on either export fires as on Windows (cost: one RtlCaptureContext and NtContinue, ~10 ns
  *    per APC). The APC's CONTEXT shows Rip inside the runtime (the wait that ran it), not ntdll's stub as Windows'.
  * Not here: KiUserCallbackDispatcher (window procedures: Titania's user32 makes no win32k system calls), the
@@ -37,12 +37,17 @@ extern "C" {
 __attribute__((visibility("hidden"))) void *tt_instr_callback;
 __attribute__((visibility("hidden"))) uint8_t *tt_instr_stub_base;
 }
+#ifdef __x86_64__
+extern "C" WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert);   /* seh.cpp */
+/* what the dispatchers below call for NtContinue: ntdll's NtContinue stub once it exists (loader.cpp; an inline hook on
+ * the NtContinue/ZwContinue export sees the call, as Windows' dispatchers call ZwContinue), before that the builtin */
+extern "C" { __attribute__((visibility("hidden"))) void *tt_instr_continue = (void *)tt_NtContinue; }
+#endif
 
 #ifdef __x86_64__
 extern "C" {
 extern char tt_instr_nt_entry[], tt_KiUserApcDispatcher[], tt_LdrInitializeThunk[];
-void tt_RtlUserThreadStart(void);   /* process.cpp (the label the initial context shows) */
-WINAPI void tt_instr_kiuser_call(void *entry, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3);
+WINAPI void tt_instr_kiuser_call(void *entry, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, ULONG_PTR *regs);
 }
 /* tt_instr_nt_entry: the table page's entry for every system call stub while a callback is set. Entered by the stub's
  * jump with the stub caller's registers (eax the number, rcx = r10 rdx r8 r9 the first arguments, the rest at
@@ -98,12 +103,13 @@ __asm__(".pushsection .text\n"
         "6:  ret\n"
         "    .cfi_endproc\n"
         ".size tt_instr_nt_entry, .-tt_instr_nt_entry\n"
-        /* tt_instr_kiuser_call(entry, fn, a1, a2, a3) (ms_abi): a transition to user mode at entry (KiUserApcDispatcher,
-         * LdrInitializeThunk) through the callback. The caller's state is captured into a CONTEXT on the stack (its
-         * P1Home-P4Home a1, a2, a3, fn; its Rcx, Rdx a1, a2), the thread goes to the callback (none any more: to entry)
-         * with r10 = entry and rcx = rsp = the CONTEXT; entry ends in NtContinue of that CONTEXT, which comes back
-         * here once more (the flag at [rbp - 8]) and returns to the caller. For LdrInitializeThunk the CONTEXT shows
-         * Rip = RtlUserThreadStart; the thunk puts tt_instr_kiuser_resume back before its NtContinue. */
+        /* tt_instr_kiuser_call(entry, fn, a1, a2, a3, regs) (ms_abi): a transition to user mode at entry
+         * (KiUserApcDispatcher, LdrInitializeThunk) through the callback. The caller's state is captured into a CONTEXT
+         * on the stack (its P1Home-P4Home a1, a2, a3, fn; its Rcx, Rdx a1, a2; with regs (Rcx, Rdx, Rip, Rsp) its Rip
+         * and Rsp regs[2], regs[3]), the thread goes to the callback (none any more: to entry) with r10 = entry and
+         * rcx = rsp = the CONTEXT; entry ends in NtContinue of that CONTEXT, which comes back here once more (the flag
+         * at [rbp - 8]) and returns to the caller. LdrInitializeThunk keeps the Rip and Rsp it was to go on at in
+         * P6Home and P5Home and puts tt_instr_kiuser_resume back: regs gets Rcx, Rdx and those, what a hook changed. */
         ".globl tt_instr_kiuser_call\n.hidden tt_instr_kiuser_call\n.type tt_instr_kiuser_call,@function\n"
         "tt_instr_kiuser_call:\n"
         "    .cfi_startproc\n"
@@ -138,30 +144,55 @@ __asm__(".pushsection .text\n"
         "    movq %rax, 0x10(%rsp)\n"            /* P3Home */
         "    movq -0x18(%rbp), %rax\n"
         "    movq %rax, 0x18(%rsp)\n"            /* P4Home */
-        "    movq -0x10(%rbp), %r10\n"
-        "    leaq tt_LdrInitializeThunk(%rip), %rax\n"
-        "    cmpq %rax, %r10\n"
-        "    jne 3f\n"
-        "    leaq tt_RtlUserThreadStart(%rip), %rax\n"
-        "    movq %rax, 0xf8(%rsp)\n"           /* Rip: RtlUserThreadStart, as Windows' initial context */
-        "3:  movq %rsp, %rcx\n"
+        "    movq 0x38(%rbp), %rax\n"            /* regs: [entry rsp + 0x30] */
+        "    testq %rax, %rax\n"
+        "    jz 3f\n"
+        "    movq 0x10(%rax), %r10\n"
+        "    movq %r10, 0xf8(%rsp)\n"           /* Rip */
+        "    movq 0x18(%rax), %r10\n"
+        "    movq %r10, 0x98(%rsp)\n"           /* Rsp */
+        "3:  movq -0x10(%rbp), %r10\n"
+        "    movq %rsp, %rcx\n"
         "    movq tt_instr_callback(%rip), %rax\n"
         "    testq %rax, %rax\n"
         "    jz 1f\n"
         "    jmp *%rax\n"
         "1:  jmp *%r10\n"
-        "2:  movq %rbp, %rsp\n"
+        "2:  movq 0x38(%rbp), %rax\n"            /* rsp: the CONTEXT LdrInitializeThunk continued */
+        "    testq %rax, %rax\n"
+        "    jz 4f\n"
+        "    movq 0x80(%rsp), %r10\n"
+        "    movq %r10, 0x00(%rax)\n"           /* Rcx */
+        "    movq 0x88(%rsp), %r10\n"
+        "    movq %r10, 0x08(%rax)\n"           /* Rdx */
+        "    movq 0x28(%rsp), %r10\n"
+        "    movq %r10, 0x10(%rax)\n"           /* P6Home: Rip */
+        "    movq 0x20(%rsp), %r10\n"
+        "    movq %r10, 0x18(%rax)\n"           /* P5Home: Rsp */
+        "4:  movq %rbp, %rsp\n"
         "    popq %rbp\n"
         "    .cfi_def_cfa %rsp, 8\n"
         "    ret\n"
         "    .cfi_endproc\n"
         ".size tt_instr_kiuser_call, .-tt_instr_kiuser_call\n"
         /* ntdll!KiUserApcDispatcher: routine(P1Home, P2Home, P3Home, CONTEXT *), then NtContinue(CONTEXT, FALSE) (the next
-         * APC comes from the caller's loop, not from inside NtContinue: no nesting per queued APC) */
+         * APC comes from the caller's loop, not from inside NtContinue: no nesting per queued APC). Its unwind information
+         * leads through the CONTEXT into tt_instr_kiuser_call as KiUserExceptionDispatcher's does (seh_asm.S): host walks
+         * (gdb, stack dumps) go on through an APC. */
         ".globl tt_KiUserApcDispatcher\n.hidden tt_KiUserApcDispatcher\n.type tt_KiUserApcDispatcher,@function\n"
         "tt_KiUserApcDispatcher:\n"
         "    .cfi_startproc\n"
-        "    .cfi_undefined %rip\n"
+        "    .cfi_signal_frame\n"
+        "    .cfi_escape 0x0f,0x04,0x77,0x98,0x01,0x06\n"   /* CFA: [rsp + 0x98] (Rsp) */
+        "    .cfi_escape 0x10,0x10,0x03,0x77,0xf8,0x01\n"   /* rip: rsp + 0xf8 */
+        "    .cfi_escape 0x10,0x03,0x03,0x77,0x90,0x01\n"   /* rbx */
+        "    .cfi_escape 0x10,0x06,0x03,0x77,0xa0,0x01\n"   /* rbp */
+        "    .cfi_escape 0x10,0x04,0x03,0x77,0xa8,0x01\n"   /* rsi */
+        "    .cfi_escape 0x10,0x05,0x03,0x77,0xb0,0x01\n"   /* rdi */
+        "    .cfi_escape 0x10,0x0c,0x03,0x77,0xd8,0x01\n"   /* r12 */
+        "    .cfi_escape 0x10,0x0d,0x03,0x77,0xe0,0x01\n"   /* r13 */
+        "    .cfi_escape 0x10,0x0e,0x03,0x77,0xe8,0x01\n"   /* r14 */
+        "    .cfi_escape 0x10,0x0f,0x03,0x77,0xf0,0x01\n"   /* r15 */
         "    cld\n"
         "    movq 0x00(%rsp), %rcx\n"
         "    movq 0x08(%rsp), %rdx\n"
@@ -171,22 +202,26 @@ __asm__(".pushsection .text\n"
         "    call *%rax\n"
         "    movq %rsp, %rcx\n"
         "    xorl %edx, %edx\n"
-        "    call tt_NtContinue\n"
+        "    call *tt_instr_continue(%rip)\n"
         "    ud2\n"
         "    .cfi_endproc\n"
         ".size tt_KiUserApcDispatcher, .-tt_KiUserApcDispatcher\n"
-        /* ntdll!LdrInitializeThunk: the thread's initialisation runs after it (process.cpp); NtContinue of the CONTEXT,
-         * back to tt_instr_kiuser_call (its Rip shows RtlUserThreadStart) */
+        /* ntdll!LdrInitializeThunk(CONTEXT *): the thread's initialisation runs after it (process.cpp); NtContinue of the
+         * CONTEXT back to tt_instr_kiuser_call, with the Rip and Rsp it shows (maybe a hook's) kept for the caller */
         ".globl tt_LdrInitializeThunk\n.hidden tt_LdrInitializeThunk\n.type tt_LdrInitializeThunk,@function\n"
         "tt_LdrInitializeThunk:\n"
         "    .cfi_startproc\n"
         "    .cfi_undefined %rip\n"
         "    cld\n"
+        "    movq 0xf8(%rcx), %rax\n"
+        "    movq %rax, 0x28(%rcx)\n"           /* P6Home: Rip */
+        "    movq 0x98(%rcx), %rax\n"
+        "    movq %rax, 0x20(%rcx)\n"           /* P5Home: Rsp */
         "    leaq tt_instr_kiuser_resume(%rip), %rax\n"
-        "    movq %rax, 0xf8(%rsp)\n"
-        "    movq %rsp, %rcx\n"
+        "    movq %rax, 0xf8(%rcx)\n"
+        "    movq %rcx, 0x98(%rcx)\n"
         "    xorl %edx, %edx\n"
-        "    call tt_NtContinue\n"
+        "    call *tt_instr_continue(%rip)\n"
         "    ud2\n"
         "    .cfi_endproc\n"
         ".size tt_LdrInitializeThunk, .-tt_LdrInitializeThunk\n"
@@ -218,12 +253,13 @@ LONG tt_instr_set(void *cb)
 /* sync.cpp run_apcs: a user APC through KiUserApcDispatcher */
 void tt_instr_apc(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
 {
-    tt_instr_kiuser_call((void *)tt_KiUserApcDispatcher, (void *)fn, arg, 0, 0);
+    tt_instr_kiuser_call((void *)tt_KiUserApcDispatcher, (void *)fn, arg, 0, 0, NULL);
 }
-/* process.cpp: a new thread's first way into user mode, before its DLL_THREAD_ATTACH calls */
-void tt_instr_thread_start(void *start, void *arg)
+/* process.cpp: a new thread's first way into user mode, before its DLL_THREAD_ATTACH calls; regs: its initial Rcx, Rdx,
+ * Rip and Rsp in, the ones LdrInitializeThunk continued with out */
+void tt_instr_thread_start(ULONG_PTR regs[4])
 {
-    tt_instr_kiuser_call((void *)tt_LdrInitializeThunk, NULL, (ULONG_PTR)start, (ULONG_PTR)arg, 0);
+    tt_instr_kiuser_call((void *)tt_LdrInitializeThunk, NULL, regs[0], regs[1], 0, regs);
 }
 TT_EXPORTS("ntdll", instrcb, { "KiUserApcDispatcher", (void *)tt_KiUserApcDispatcher },
            { "LdrInitializeThunk", (void *)tt_LdrInitializeThunk })

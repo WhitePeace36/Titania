@@ -185,8 +185,9 @@ numbers from ntdll's stubs, run copies of them or jump to the `syscall` inside o
   callback, r11 = the flags; `tt_sud_nt_entry` the same with r10 = after the program's own instruction. Hardware
   exceptions enter the exported `KiUserExceptionDispatcher` with Windows' stack (CONTEXT at rsp, EXCEPTION_RECORD at
   rsp + 0x4f0, trap flag off as Windows clears it), through the callback when one is set; user APCs and a new
-  thread's start always go through `KiUserApcDispatcher`/`LdrInitializeThunk` (a captured CONTEXT, NtContinue back;
-  hooks on them fire), through the callback when one is set. NtContinue: never. The TEB's InstrumentationCallback*
+  thread's start always go through `KiUserApcDispatcher`/`LdrInitializeThunk` (a captured CONTEXT, NtContinue back
+  through ntdll's NtContinue stub; hooks on them fire; the thread start's CONTEXT is the initial one, a hook's change
+  of its Rcx, Rdx, Rip or Rsp takes effect), through the callback when one is set. NtContinue: never. The TEB's InstrumentationCallback*
   fields are the callback's. A fault at the callback's own address is dispatched without it. Not covered:
   KiUserCallbackDispatcher, Win32 functions (no system calls inside the runtime), NtRaiseException (no kernel
   round trip), the main thread's start, r10 of a stub copy outside ntdll (ntdll's own stub); 32-bit:

@@ -371,25 +371,35 @@ static void test_thread(void)
 }
 
 /* hooks on ntdll!LdrInitializeThunk and KiUserApcDispatcher fire without a callback too (anti-cheat hooks them to see
- * new threads and APC injection): a one-shot inline hook (mov rax, imm64; jmp rax) that records the CONTEXT at rsp and
- * the rsp, puts the bytes back and jumps to the export */
-static unsigned char hook_saved[2][12]; void *hook_target[2]; static volatile LONG hook_hits[2];
-static CONTEXT hook_ctx[2]; static ULONG_PTR hook_rsp[2];
-void hook_ldr(void); void hook_apc(void);
+ * new threads and APC injection), and on NtContinue for the APC's continue (Windows' dispatcher calls ZwContinue): a
+ * one-shot inline hook (mov rax, imm64; jmp rax) that records the CONTEXT (LdrInitializeThunk's and NtContinue's rcx,
+ * KiUserApcDispatcher's rsp), puts the bytes back and jumps to the export. LdrInitializeThunk's hook can change the
+ * CONTEXT's Rcx, Rdx and Rip (hook_edit, 0: kept): the thread starts as changed, as on Windows. */
+static unsigned char hook_saved[3][12]; void *hook_target[3]; static volatile LONG hook_hits[3];
+static CONTEXT hook_ctx[3]; static ULONG_PTR hook_rsp[3]; static ULONG_PTR hook_edit[3];
+void hook_ldr(void); void hook_apc(void); void hook_cont(void);
 void hook_c(int which, CONTEXT *c)
 {
     DWORD old;
     hook_hits[which]++;
     hook_ctx[which] = *c;
     hook_rsp[which] = (ULONG_PTR)c;
+    if (!which) {
+        if (hook_edit[0]) c->Rcx = hook_edit[0];
+        if (hook_edit[1]) c->Rdx = hook_edit[1];
+        if (hook_edit[2]) c->Rip = hook_edit[2];
+    }
     VirtualProtect(hook_target[which], 12, PAGE_EXECUTE_READWRITE, &old);
     memcpy(hook_target[which], hook_saved[which], 12);
     VirtualProtect(hook_target[which], 12, old, &old);
     FlushInstructionCache(GetCurrentProcess(), hook_target[which], 12);
 }
 __asm__(".text\n.globl hook_ldr\nhook_ldr:\n"
-        "    movq %rsp, %rdx\n    xorl %ecx, %ecx\n    subq $0x20, %rsp\n    call hook_c\n    addq $0x20, %rsp\n"
-        "    jmp *hook_target(%rip)\n"
+        "    pushq %rcx\n    movq %rcx, %rdx\n    xorl %ecx, %ecx\n    subq $0x28, %rsp\n    call hook_c\n    addq $0x28, %rsp\n"
+        "    popq %rcx\n    jmp *hook_target(%rip)\n"
+        ".globl hook_cont\nhook_cont:\n"
+        "    pushq %rcx\n    pushq %rdx\n    movq %rcx, %rdx\n    movl $2, %ecx\n    subq $0x28, %rsp\n    call hook_c\n"
+        "    addq $0x28, %rsp\n    popq %rdx\n    popq %rcx\n    jmp *hook_target+16(%rip)\n"
         ".globl hook_apc\nhook_apc:\n"
         "    movq %rsp, %rdx\n    movl $1, %ecx\n    subq $0x20, %rsp\n    call hook_c\n    addq $0x20, %rsp\n"
         "    jmp *hook_target+8(%rip)\n");
@@ -407,6 +417,15 @@ static int hook_set(int which, const char *name, void (*fn)(void))
 }
 static DWORD WINAPI start_a(void *p) { return (DWORD)(ULONG_PTR)p; }
 static DWORD WINAPI start_b(void *p) { return (DWORD)(ULONG_PTR)p + 100; }
+static DWORD WINAPI start_c(void *p) { return (DWORD)(ULONG_PTR)p + 200; }   /* entered through a changed Rip */
+static DWORD hook_run(DWORD (WINAPI *fn)(void *), ULONG_PTR arg)
+{
+    DWORD code = 0;
+    HANDLE t = CreateThread(NULL, 0, fn, (void *)arg, 0, NULL);
+    CHECK(t && WaitForSingleObject(t, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code));
+    if (t) CloseHandle(t);
+    return code;
+}
 static void test_hooks(void)
 {
     CHECK(set_cb(NULL) == 0);
@@ -439,9 +458,37 @@ static void test_hooks(void)
     CHECKX(hook_ctx[0].Rcx, start_b);
     CHECKX(hook_ctx[0].Rdx, 7);
     CHECKX(hook_ctx[0].Rip, init_rip);
-    CHECK(hook_rsp[0] < c.Rsp && hook_ctx[0].Rsp < c.Rsp);
+    CHECKX(hook_ctx[0].Rsp, c.Rsp);
+    CHECK(hook_rsp[0] < c.Rsp);
+    /* given another Rip (the way to inject code into a suspended thread): the CONTEXT shows it, the thread goes there */
+    CHECK(hook_set(0, "LdrInitializeThunk", hook_ldr));
+    t = CreateThread(NULL, 0, start_a, (void *)6, CREATE_SUSPENDED, NULL);
+    memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL;
+    CHECK(t && GetThreadContext(t, &c));
+    c.Rip = (DWORD64)(ULONG_PTR)start_c; c.Rcx = 8;
+    CHECK(SetThreadContext(t, &c));
+    CHECK(ResumeThread(t) == 1);
+    code = 0;
+    CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 208);
+    CloseHandle(t);
+    CHECK(hook_hits[0] == 1);
+    CHECKX(hook_ctx[0].Rip, start_c);
+    CHECKX(hook_ctx[0].Rsp, c.Rsp);
+    CHECKX(hook_ctx[0].Rcx, 8);
+    /* the hook changes the CONTEXT before it calls the original: the start routine and argument, then the Rip */
+    CHECK(hook_set(0, "LdrInitializeThunk", hook_ldr));
+    hook_edit[0] = (ULONG_PTR)start_b; hook_edit[1] = 9;
+    CHECKX(hook_run(start_a, 5), 109);
+    CHECK(hook_hits[0] == 1);
+    CHECK(hook_set(0, "LdrInitializeThunk", hook_ldr));
+    hook_edit[0] = 10; hook_edit[1] = 0; hook_edit[2] = (ULONG_PTR)start_c;
+    CHECKX(hook_run(start_a, 5), 210);
+    CHECK(hook_hits[0] == 1);
+    memset(hook_edit, 0, sizeof hook_edit);
+    CHECKX(hook_run(start_a, 5), 5);   /* (no hook left) */
     /* a user APC: P1Home the argument, P4Home the routine */
     CHECK(hook_set(1, "KiUserApcDispatcher", hook_apc));
+    CHECK(hook_set(2, "NtContinue", hook_cont));
     apc_calls = 0;
     CHECK(QueueUserAPC(apc_fn, GetCurrentThread(), 0x77));
     CHECK(SleepEx(0, TRUE) == WAIT_IO_COMPLETION);
@@ -450,6 +497,10 @@ static void test_hooks(void)
     CHECKX(hook_ctx[1].P1Home, 0x77);
     CHECKX(hook_ctx[1].P4Home, apc_fn);
     CHECK((hook_rsp[1] & 15) == 0);
+    /* the dispatcher's continue goes through ntdll!NtContinue: its hook sees that CONTEXT */
+    CHECK(hook_hits[2] == 1);
+    CHECKX(hook_rsp[2], hook_rsp[1]);
+    CHECKX(hook_ctx[2].P4Home, apc_fn);
 }
 
 /* a callback that raises an exception inside itself (Disabled set: the exception's transition passes through) */

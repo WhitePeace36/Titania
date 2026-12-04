@@ -269,6 +269,7 @@ static uint8_t *ntdll_stubs;
 /* instrcb.cpp: ntdll's system call stubs (NULL: none, the Nt exports are the builtins) */
 uint8_t *tt_ntdll_stubs(void) { return __atomic_load_n(&ntdll_stubs, __ATOMIC_ACQUIRE); }
 extern "C" { uintptr_t tt_raise_return_pc; }   /* src/seh.cpp */
+extern "C" void *tt_instr_continue;   /* src/instrcb.cpp */
 #endif
 int tt_syscall_stub_index(const char *name);
 static int lazy_dir_count;
@@ -656,6 +657,8 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             mprotect(at, span, PROT_READ | PROT_EXEC);
             tt_memory_register(at, span, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base);
             __atomic_store_n(&ntdll_stubs, at, __ATOMIC_RELEASE);
+            /* the APC and thread start dispatchers' NtContinue: through its stub from now on (instrcb.cpp) */
+            if (int sn = tt_syscall_stub_index("NtContinue"); sn >= 0) __atomic_store_n(&tt_instr_continue, (void *)(at + 32u * (unsigned)sn), __ATOMIC_RELEASE);
         }
 #endif
         if (L.raise) {

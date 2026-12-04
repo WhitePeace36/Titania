@@ -781,15 +781,23 @@ static void thread_attach_calls(void *p)
     tt_thread_attach_all(t, 2 /* DLL_THREAD_ATTACH */);
 }
 /* A thread's first way into user mode, then thread_attach_calls. x86-64: through ntdll!LdrInitializeThunk with the
- * start routine and argument of the initial context, the ones a SetThreadContext before the first resume set
- * (instrcb.cpp: its hooks and the instrumentation callback see them as on Windows). */
+ * initial context's Rcx, Rdx, Rip and Rsp, the ones a SetThreadContext before the first resume set (instrcb.cpp: its
+ * hooks and the instrumentation callback see them as on Windows); what a hook changed there is the thread's start, as
+ * Windows' LdrInitializeThunk continues that CONTEXT (thread_trampoline: a moved Rip or Rsp goes there). */
 static void thread_init_calls(void *p)
 {
 #ifdef __x86_64__
     tt_thread *t = (tt_thread *)p;
-    extern void tt_instr_thread_start(void *start, void *arg);
-    if (const CONTEXT *ic = t->init_ctx) tt_instr_thread_start((void *)(uintptr_t)ic->Rcx, (void *)(uintptr_t)ic->Rdx);
-    else tt_instr_thread_start((void *)t->start, t->arg);
+    extern void tt_instr_thread_start(ULONG_PTR regs[4]);
+    CONTEXT *ic = t->init_ctx;
+    const ULONG_PTR in[4] = { ic ? ic->Rcx : (ULONG_PTR)t->start, ic ? ic->Rdx : (ULONG_PTR)t->arg,
+                              ic ? ic->Rip : (ULONG_PTR)tt_RtlUserThreadStart, ic ? ic->Rsp : t->init_sp };
+    ULONG_PTR r[4] = { in[0], in[1], in[2], in[3] };
+    tt_instr_thread_start(r);
+    if (memcmp(r, in, sizeof in)) {
+        if (!ic && (ic = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15))) { initial_context(t, ic); t->init_ctx = ic; }
+        if (ic) { ic->Rcx = r[0]; ic->Rdx = r[1]; ic->Rip = r[2]; ic->Rsp = r[3]; }   /* (no memory: the change is lost) */
+    }
 #endif
     thread_attach_calls(p);
 }
