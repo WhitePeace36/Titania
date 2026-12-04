@@ -312,19 +312,22 @@ static CDECL size_t tt_wcsspn(const WCHAR *s, const WCHAR *a) { size_t n = 0; fo
 static CDECL size_t tt_wcscspn(const WCHAR *s, const WCHAR *a) { size_t n = 0; for (; s[n]; n++) for (const WCHAR *p = a; *p; p++) if (*p == s[n]) return n; return n; }
 /* _wcsdup(NULL) is NULL, errno untouched (bug: it read through the null pointer) */
 static CDECL WCHAR *tt__wcsdup(const WCHAR *s) { if (!s) return NULL; size_t l = (tt_wcslen_impl(s) + 1) * 2; WCHAR *d = ((WCHAR*)malloc(l)); if (d) memcpy(d, s, l); return d; }
-static CDECL WCHAR *tt_wcstok(WCHAR *s, const WCHAR *d, WCHAR **ctx)
+static __thread WCHAR *wcstok_tls;
+static WCHAR *wcstok_impl(WCHAR *s, const WCHAR *d, WCHAR **ctx)
 {
-    static __thread WCHAR *save;
-    WCHAR **c = ctx ? ctx : &save;
-    if (!s) s = *c;
+    if (!d || !ctx) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
+    if (!s) s = *ctx;
     if (!s) return NULL;
     s += tt_wcsspn(s, d);
-    if (!*s) { *c = NULL; return NULL; }
+    if (!*s) { *ctx = NULL; return NULL; }
     WCHAR *e = s + tt_wcscspn(s, d);
-    if (*e) { *e = 0; *c = e + 1; } else *c = NULL;
+    if (*e) { *e = 0; *ctx = e + 1; } else *ctx = NULL;
     return s;
 }
-static CDECL WCHAR *tt_wcstok_s(WCHAR *s, const WCHAR *d, WCHAR **ctx) { return tt_wcstok(s, d, ctx); }
+/* msvcrt.dll's wcstok takes 2 arguments (thread-local state); ucrtbase's takes 3 (ctx may be NULL) */
+static CDECL WCHAR *tt_wcstok(WCHAR *s, const WCHAR *d) { return wcstok_impl(s, d, &wcstok_tls); }
+static CDECL WCHAR *ucrt_wcstok(WCHAR *s, const WCHAR *d, WCHAR **ctx) { return wcstok_impl(s, d, ctx ? ctx : &wcstok_tls); }
+static CDECL WCHAR *tt_wcstok_s(WCHAR *s, const WCHAR *d, WCHAR **ctx) { return wcstok_impl(s, d, ctx); }
 static CDECL WCHAR *tt_wmemcpy(WCHAR *d, const WCHAR *s, size_t n) { return ((WCHAR*)memcpy(d, s, n * 2)); }
 static CDECL WCHAR *tt_wmemmove(WCHAR *d, const WCHAR *s, size_t n) { return ((WCHAR*)memmove(d, s, n * 2)); }
 static CDECL WCHAR *tt_wmemset(WCHAR *d, WCHAR c, size_t n) { for (size_t i = 0; i < n; i++) d[i] = c; return d; }
@@ -770,4 +773,5 @@ TT_EXPORTS("msvcrt", crt_str, TT_X(wcsncat_s), TT_X(__p__pctype), TT_X(__p__pwct
 
 TT_EXPORTS("msvcrt", crt_conv_more_str, TT_X(_wcstoui64), { "wcstoull", (void *)tt__wcstoui64 }, { "wcstoll", (void *)tt__wcstoi64 }, TT_X(_wtoi64),
     TT_X(_wtoi64_l), TT_X(_wtoi_l), TT_X(_wtol_l), TT_X(_wtoll), TT_X(_wtoll_l), TT_X(_atoi_l), { "_atol_l", (void *)tt__atoi_l })
-TT_EXPORTS("ucrtbase", ucrt_str, { "strerror", (void *)ucrt_strerror }, { "strerror_s", (void *)ucrt_strerror_s })
+TT_EXPORTS("ucrtbase", ucrt_str, { "strerror", (void *)ucrt_strerror }, { "strerror_s", (void *)ucrt_strerror_s },
+    { "wcstok", (void *)ucrt_wcstok })

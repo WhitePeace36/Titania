@@ -33,7 +33,9 @@ KMT_UNSUPPORTED(D3DKMTDestroyAllocation) KMT_UNSUPPORTED(D3DKMTDestroyDCFromMemo
 KMT_UNSUPPORTED(D3DKMTDestroySynchronizationObject) KMT_UNSUPPORTED(D3DKMTEscape)  KMT_UNSUPPORTED(D3DKMTOpenKeyedMutex)
 KMT_UNSUPPORTED(D3DKMTOpenResource2) KMT_UNSUPPORTED(D3DKMTOpenResourceFromNtHandle) KMT_UNSUPPORTED(D3DKMTOpenSyncObjectFromNtHandle)
 KMT_UNSUPPORTED(D3DKMTOpenSynchronizationObject) KMT_UNSUPPORTED(D3DKMTQueryResourceInfo) KMT_UNSUPPORTED(D3DKMTQueryResourceInfoFromNtHandle)
-KMT_UNSUPPORTED(D3DKMTShareObjects)
+/* D3DKMTShareObjects takes 5 arguments (20 bytes on i386), unlike the 1-pointer D3DKMT_* calls above */
+static WINAPI NTSTATUS tt_D3DKMTShareObjects(UINT count, const UINT *objects, void *attr, DWORD access, HANDLE *shared)
+{ (void)count; (void)objects; (void)attr; (void)access; (void)shared; return STATUS_NOT_SUPPORTED; }
 KMT_UNSUPPORTED(D3DKMTEnumAdapters2) KMT_UNSUPPORTED(D3DKMTQueryAdapterInfo)
   KMT_UNSUPPORTED(D3DKMTOpenAdapterFromDeviceName)
 KMT_UNSUPPORTED(D3DKMTAcquireKeyedMutex) KMT_UNSUPPORTED(D3DKMTReleaseKeyedMutex)

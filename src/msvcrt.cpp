@@ -472,7 +472,7 @@ typedef int (WINAPI *mapw_t)(DWORD, DWORD, const WCHAR *, int, WCHAR *, int);
 static CDECL int tt___crtCompareStringA(DWORD lcid, DWORD fl, const char *a, int na, const char *b, int nb) { return k32f<cmpa_t>("CompareStringA")(lcid, fl, a, na, b, nb); }
 static CDECL int tt___crtCompareStringW(DWORD lcid, DWORD fl, const WCHAR *a, int na, const WCHAR *b, int nb) { return k32f<cmpw_t>("CompareStringW")(lcid, fl, a, na, b, nb); }
 static CDECL int tt___crtLCMapStringA(DWORD lcid, DWORD fl, const char *s, int ns, char *d, int nd, unsigned cp, int xflag) { (void)cp; (void)xflag; return k32f<mapa_t>("LCMapStringA")(lcid, fl, s, ns, d, nd); }
-static CDECL int tt___crtLCMapStringW(DWORD lcid, DWORD fl, const WCHAR *s, int ns, WCHAR *d, int nd) { return k32f<mapw_t>("LCMapStringW")(lcid, fl, s, ns, d, nd); }
+static CDECL int tt___crtLCMapStringW(DWORD lcid, DWORD fl, const WCHAR *s, int ns, WCHAR *d, int nd, unsigned cp, int xflag) { (void)cp; (void)xflag; return k32f<mapw_t>("LCMapStringW")(lcid, fl, s, ns, d, nd); }
 static CDECL int tt___crtGetLocaleInfoW(DWORD lcid, DWORD t, WCHAR *b, int n) { return k32f<int (WINAPI *)(DWORD, DWORD, WCHAR *, int)>("GetLocaleInfoW")(lcid, t, b, n); }
 /* a packaged (Store) app: GetCurrentPackageId knows its package */
 static CDECL BOOL tt___crtIsPackagedApp(void)

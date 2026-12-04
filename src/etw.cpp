@@ -140,9 +140,10 @@ static WINAPI ULONG tt_TraceEvent(ULONG64 logger, void *hdr) { (void)logger; ret
 static WINAPI ULONG64 tt_GetTraceLoggerHandle(void *buf) { (void)buf; tt_set_last_error(ERROR_INVALID_HANDLE); return (ULONG64)-1; }
 static WINAPI ULONG tt_GetTraceEnableFlags(ULONG64 logger) { (void)logger; tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
 static WINAPI UCHAR tt_GetTraceEnableLevel(ULONG64 logger) { (void)logger; tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
-/* WPP's TraceMessage(Va); cdecl on x86 (the SDK declares them without WMIAPI) */
+/* WPP's TraceMessage (varargs: cdecl) and TraceMessageVa (WMIAPI == stdcall: pops 24 bytes on x86;
+ * mingw-w64's evntrace.h omits WMIAPI on TraceMessageVa, though libadvapi32.a/libntdll.a and Windows export @24) */
 static CDECL ULONG tt_TraceMessage(ULONG64 logger, ULONG flags, const GUID *g, USHORT num) { (void)logger; (void)flags; (void)g; (void)num; return ERROR_INVALID_HANDLE; }
-static CDECL ULONG tt_TraceMessageVa(ULONG64 logger, ULONG flags, const GUID *g, USHORT num, void *args) { (void)logger; (void)flags; (void)g; (void)num; (void)args; return ERROR_INVALID_HANDLE; }
+static WINAPI ULONG tt_TraceMessageVa(ULONG64 logger, ULONG flags, const GUID *g, USHORT num, void *args) { (void)logger; (void)flags; (void)g; (void)num; (void)args; return ERROR_INVALID_HANDLE; }
 
 TT_EXPORTS("advapi32", etw_provider, TT_X(EventRegister), TT_X(EventUnregister), TT_X(EventWrite), TT_X(EventWriteTransfer),
     TT_X(EventWriteEx), TT_X(EventWriteString), TT_X(EventEnabled), TT_X(EventProviderEnabled), TT_X(EventSetInformation),
