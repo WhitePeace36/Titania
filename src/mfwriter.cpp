@@ -1391,6 +1391,13 @@ static HRESULT create_writer(const WCHAR *url, IMFByteStream_ *bs, IMFMediaSink_
         const GUID *c = attrs && attrs->GetGUID(MF_TRANSCODE_CONTAINERTYPE, &container) >= 0 ? &container : url ? extension_container(url) : nullptr;
         const char *muxer = c ? container_muxer(*c) : nullptr;
         if (!muxer) { w->Release(); return E_INVALIDARG; }
+        /* an FFmpeg built without that muxer (32-bit distribution builds lack mp4/wav): no writer, and no
+         * empty file left behind */
+        if (!av.av_guess_format(muxer, nullptr, nullptr)) {
+            tt_log("mfwriter: this FFmpeg has no '%s' muxer\n", muxer);
+            w->Release();
+            return MF_E_TOPO_CODEC_NOT_FOUND;
+        }
         bool own = !bs;
         if (own && (hr = tt_mf_create_file(MF_ACCESSMODE_READWRITE, MF_OPENMODE_DELETE_IF_EXIST, url, &bs)) < 0) { w->Release(); return hr; }
         if (!own) bs->AddRef();

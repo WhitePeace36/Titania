@@ -354,7 +354,12 @@ elif command -v ffmpeg >/dev/null && [ -n "$HAVE_AV" ]; then
     (cd $T && ffmpeg -loglevel error -y -f lavfi -i color=c=red:s=64x48:r=10 -f lavfi -i sine=frequency=440:sample_rate=44100 -t 1 -ac 2 -c:v libx264 -pix_fmt yuv420p -c:a aac mftest.mp4 \
         && ffmpeg -loglevel error -y -f lavfi -i sine=frequency=1000:sample_rate=8000 -t 0.5 -ac 1 -c:a pcm_s16le mftest.wav)
     run "mfplat source reader (FFmpeg: native types, RGB32/NV12/PCM output, seeking, async, byte streams)" "MFPLAT MEDIA OK" env TITANIA_STRICT=1 ../titania mfplat.exe media
-    run "mfwriter sink writer (FFmpeg: H.264/AAC MP4 from RGB32/NV12/PCM read back, async callback on a byte stream, sample grabber sink)" "MFWRITER MEDIA OK" env TITANIA_STRICT=1 ../titania mfwriter.exe media
+    MWN="mfwriter sink writer (FFmpeg: H.264/AAC MP4 from RGB32/NV12/PCM read back, async callback on a byte stream, sample grabber sink)"
+    if picked "$MWN" && ! ci_skip "$MWN"; then MW=$(cd $T && timeout 120 env TITANIA_STRICT=1 ../titania mfwriter.exe media 2>&1)
+    case "$MW" in   # a 32-bit FFmpeg without the mp4/wav muxers: SKIP with the reason
+    *"MFWRITER MEDIA SKIP: "*) skip "mfwriter sink writer" "$(printf '%s' "$MW" | sed -n 's/.*MFWRITER MEDIA SKIP: //p')" ;;
+    *) run "$MWN" "MFWRITER MEDIA OK" printf '%s\n' "$MW" ;;
+    esac; fi
 else skip "mfplat source reader" "no ffmpeg(1), or no FFmpeg for this runtime (titania --ffmpeg; 32-bit: lib32-ffmpeg or make deps)"; fi
 #@ mfmedia
 run "exelib (LoadLibrary of a program file: no entry point, imports or TLS; a DLL that wipes its header still gets thread/detach calls)" "EXELIB OK" env TITANIA_STRICT=1 ../titania exelib.exe

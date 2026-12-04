@@ -486,6 +486,22 @@ static int count_samples(IMFSourceReader *r, DWORD stream, LONGLONG *last)
     return n;
 }
 
+/* whether this FFmpeg has the muxer of a file name's container: a writer without it fails cleanly
+ * (MF_E_TOPO_CODEC_NOT_FOUND, no writer, no empty file; bug: the 32-bit FFmpeg of distributions has no
+ * mp4/wav muxer and every writer test failed) */
+static int have_mp4, have_wav;
+static int muxer_ok(const WCHAR *name)
+{
+    WCHAR path[MAX_PATH];
+    IMFSinkWriter *w = (IMFSinkWriter *)1;
+    GetFullPathNameW(name, MAX_PATH, path, NULL);
+    DeleteFileW(path);
+    HRESULT hr = MFCreateSinkWriterFromURL(path, NULL, NULL, &w);
+    if (hr == S_OK && w) { IMFSinkWriter_Release(w); DeleteFileW(path); return 1; }
+    CHECK(hr == MF_E_TOPO_CODEC_NOT_FOUND && !w);
+    CHECK(GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES);
+    return 0;
+}
 static void test_writer_mp4(void)
 {
     WCHAR path[MAX_PATH];
@@ -1023,7 +1039,8 @@ static void test_writer_lows(void)
     }
     /* L8: 44.1 kHz PCM into a 48 kHz PCM WAVE file is converted, not relabelled */
     GetFullPathNameW(L"mfwriter_rate.wav", MAX_PATH, path, NULL);
-    CHECK(MFCreateSinkWriterFromURL(path, NULL, NULL, &w) == S_OK && w);
+    w = NULL;
+    if (have_wav) CHECK(MFCreateSinkWriterFromURL(path, NULL, NULL, &w) == S_OK && w);
     if (w) {
         IMFMediaType *out = audio_type(&MFAudioFormat_PCM, 48000, 2, 16), *pcm = audio_type(&MFAudioFormat_PCM, 44100, 2, 16);
         CHECK(IMFSinkWriter_AddStream(w, out, &i) == S_OK);
@@ -1091,17 +1108,28 @@ int main(int argc, char **argv)
     test_tracked_sample();
     test_allocator();
     test_writer_args();
+    const char *skip = NULL;
     if (argc > 1 && !strcmp(argv[1], "media")) {
-        test_writer_mp4();
-        test_writer_converters();
-        test_writer_async();
-        test_writer_media_sink();
-        test_writer_callback_reentry();
-        test_writer_passthrough_dts();
-        test_writer_audio_gaps();
-        test_writer_lows();
+        have_mp4 = muxer_ok(L"mfwriter_probe.mp4");
+        have_wav = muxer_ok(L"mfwriter_probe.wav");
+        if (have_mp4) {
+            test_writer_mp4();
+            test_writer_converters();
+            test_writer_async();
+        }
+        test_writer_media_sink();   /* no muxer */
+        if (have_mp4) {
+            test_writer_callback_reentry();
+            test_writer_passthrough_dts();
+            test_writer_audio_gaps();
+            test_writer_lows();
+        }
+        if (!have_mp4) skip = have_wav ? "this FFmpeg has no mp4 muxer (only the sample grabber sink was tested)"
+                                       : "this FFmpeg has no mp4 or wav muxer (only the sample grabber sink was tested)";
+        else if (!have_wav) skip = "this FFmpeg has no wav muxer (WAVE output not tested)";
     }
     CHECK(MFShutdown() == S_OK);
-    if (!fails) printf(argc > 1 ? "MFWRITER MEDIA OK\n" : "MFWRITER OK\n");
+    if (!fails && skip) printf("MFWRITER MEDIA SKIP: %s\n", skip);
+    else if (!fails) printf(argc > 1 ? "MFWRITER MEDIA OK\n" : "MFWRITER OK\n");
     return fails;
 }
