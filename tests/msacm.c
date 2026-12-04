@@ -9,6 +9,7 @@
 #include <mmsystem.h>
 #include <mmreg.h>
 #include <msacm.h>
+#include <msacmdlg.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -760,6 +761,121 @@ static void test_drivers(void)
     CHECK(acmGetVersion() >= 0x04000000);
 }
 
+/* acmFormatChoose / acmFilterChoose: the checks, and the dialog driven from another thread */
+_Static_assert(sizeof(ACMFORMATCHOOSEW) == (sizeof(void *) == 8 ? 444 : 408), "ACMFORMATCHOOSEW");
+_Static_assert(sizeof(ACMFORMATCHOOSEA) == (sizeof(void *) == 8 ? 268 : 232), "ACMFORMATCHOOSEA");
+_Static_assert(sizeof(ACMFILTERCHOOSEW) == sizeof(ACMFORMATCHOOSEW) && sizeof(ACMFILTERCHOOSEA) == sizeof(ACMFORMATCHOOSEA), "ACMFILTERCHOOSE");
+static const WCHAR *choose_title; static int choose_mode; static int choose_seen; static WCHAR choose_tag[64], choose_fmt[160];
+static DWORD WINAPI choose_driver(void *arg)
+{
+    (void)arg;
+    HWND d = NULL;
+    for (int i = 0; i < 500 && !d; i++) { d = FindWindowW(L"#32770", choose_title); if (!d) Sleep(20); }
+    if (!d) return 1;
+    Sleep(50);
+    choose_seen = (int)SendDlgItemMessageW(d, IDD_ACMFORMATCHOOSE_CMB_FORMATTAG, CB_GETCOUNT, 0, 0) * 100 +
+                  (int)SendDlgItemMessageW(d, IDD_ACMFORMATCHOOSE_CMB_FORMAT, CB_GETCOUNT, 0, 0);
+    GetDlgItemTextW(d, IDD_ACMFORMATCHOOSE_CMB_FORMATTAG, choose_tag, 64);
+    GetDlgItemTextW(d, IDD_ACMFORMATCHOOSE_CMB_FORMAT, choose_fmt, 160);
+    PostMessageW(d, WM_COMMAND, choose_mode ? IDCANCEL : IDOK, 0);
+    return 0;
+}
+static MMRESULT choose_driven(ACMFORMATCHOOSEW *c, int mode)
+{
+    choose_title = c->pszTitle; choose_mode = mode; choose_seen = -1; choose_tag[0] = choose_fmt[0] = 0;
+    HANDLE t = CreateThread(NULL, 0, choose_driver, NULL, 0, NULL);
+    MMRESULT r = acmFormatChooseW(c);
+    WaitForSingleObject(t, 15000); CloseHandle(t);
+    return r;
+}
+static UINT WINAPI choose_hook(HWND d, UINT msg, WPARAM wp, LPARAM lp)
+{
+    (void)wp;
+    if (msg == WM_INITDIALOG) { CHECK(lp == 0x1234); PostMessageW(d, WM_COMMAND, IDOK, 0); }
+    return FALSE;
+}
+static void test_choose(void)
+{
+    BYTE buf[64]; WAVEFORMATEX ref = pcm(1, 22050, 16);
+    ACMFORMATCHOOSEW c; ACMFORMATCHOOSEA a; ACMFILTERCHOOSEW fw; ACMFILTERCHOOSEA fa;
+#define RESET() do { memset(&c, 0, sizeof c); c.cbStruct = sizeof c; c.pwfx = (WAVEFORMATEX *)buf; c.cbwfx = sizeof buf; \
+                     memset(&a, 0, sizeof a); a.cbStruct = sizeof a; a.pwfx = (WAVEFORMATEX *)buf; a.cbwfx = sizeof buf; \
+                     memset(&fw, 0, sizeof fw); fw.cbStruct = sizeof fw; fw.pwfltr = (WAVEFILTER *)buf; fw.cbwfltr = sizeof buf; \
+                     memset(&fa, 0, sizeof fa); fa.cbStruct = sizeof fa; fa.pwfltr = (WAVEFILTER *)buf; fa.cbwfltr = sizeof buf; \
+                     memset(buf, 0xcc, sizeof buf); } while (0)
+    /* misuse: no structure, short structure, no format buffer, unknown style, hook/template without their fields */
+    RESET();
+    CHECK(acmFormatChooseW(NULL) == MMSYSERR_INVALPARAM && acmFormatChooseA(NULL) == MMSYSERR_INVALPARAM);
+    CHECK(acmFilterChooseW(NULL) == MMSYSERR_INVALPARAM && acmFilterChooseA(NULL) == MMSYSERR_INVALPARAM);
+    c.cbStruct--; a.cbStruct--; fw.cbStruct--; fa.cbStruct--;
+    CHECK(acmFormatChooseW(&c) == MMSYSERR_INVALPARAM && acmFormatChooseA(&a) == MMSYSERR_INVALPARAM);
+    CHECK(acmFilterChooseW(&fw) == MMSYSERR_INVALPARAM && acmFilterChooseA(&fa) == MMSYSERR_INVALPARAM);
+    RESET(); c.pwfx = NULL; a.pwfx = NULL; fw.pwfltr = NULL; fa.pwfltr = NULL;
+    CHECK(acmFormatChooseW(&c) == MMSYSERR_INVALPARAM && acmFormatChooseA(&a) == MMSYSERR_INVALPARAM);
+    CHECK(acmFilterChooseW(&fw) == MMSYSERR_INVALPARAM && acmFilterChooseA(&fa) == MMSYSERR_INVALPARAM);
+    RESET(); c.fdwStyle = a.fdwStyle = fw.fdwStyle = fa.fdwStyle = 0x100;
+    CHECK(acmFormatChooseW(&c) == MMSYSERR_INVALFLAG && acmFormatChooseA(&a) == MMSYSERR_INVALFLAG);
+    CHECK(acmFilterChooseW(&fw) == MMSYSERR_INVALFLAG && acmFilterChooseA(&fa) == MMSYSERR_INVALFLAG);
+    RESET(); c.fdwStyle = a.fdwStyle = ACMFORMATCHOOSE_STYLEF_ENABLEHOOK;
+    CHECK(acmFormatChooseW(&c) == MMSYSERR_INVALPARAM && acmFormatChooseA(&a) == MMSYSERR_INVALPARAM);
+    RESET(); c.fdwStyle = a.fdwStyle = ACMFORMATCHOOSE_STYLEF_ENABLETEMPLATE;
+    CHECK(acmFormatChooseW(&c) == MMSYSERR_INVALHANDLE && acmFormatChooseA(&a) == MMSYSERR_INVALHANDLE);
+    RESET(); c.fdwStyle = ACMFORMATCHOOSE_STYLEF_ENABLETEMPLATEHANDLE;
+    CHECK(acmFormatChooseW(&c) == MMSYSERR_INVALHANDLE);
+    /* fdwEnum: bad flags fail like acmFormatEnum; a reference flag needs pwfxEnum; nothing to list: no driver (no dialog) */
+    RESET(); c.fdwEnum = 1;
+    CHECK(acmFormatChooseW(&c) == MMSYSERR_INVALFLAG);
+    RESET(); c.fdwEnum = ACM_FORMATENUMF_WFORMATTAG;
+    CHECK(acmFormatChooseW(&c) == MMSYSERR_INVALPARAM);
+    WAVEFORMATEX odd = ref; odd.wFormatTag = 0x1234; odd.cbSize = 0;
+    c.pwfxEnum = &odd;
+    CHECK(acmFormatChooseW(&c) == MMSYSERR_NODRIVER && buf[0] == 0xcc);
+    RESET(); a.fdwEnum = ACM_FORMATENUMF_HARDWARE;
+    CHECK(acmFormatChooseA(&a) == MMSYSERR_NODRIVER && buf[0] == 0xcc);
+    /* no filter driver: a valid request finds nothing to offer */
+    RESET();
+    CHECK(acmFilterChooseW(&fw) == MMSYSERR_NODRIVER && acmFilterChooseA(&fa) == MMSYSERR_NODRIVER && buf[0] == 0xcc);
+    HWND owner = CreateWindowExA(0, "static", "acm owner", WS_POPUP, 0, 0, 1, 1, NULL, NULL, NULL, NULL);
+    /* one format (22.05 kHz 16-bit mono PCM) by fdwEnum: OK writes it and its names */
+    RESET(); c.hwndOwner = owner; c.pszTitle = L"tt acm pick"; c.fdwEnum = ACM_FORMATENUMF_WFORMATTAG | ACM_FORMATENUMF_NCHANNELS |
+        ACM_FORMATENUMF_NSAMPLESPERSEC | ACM_FORMATENUMF_WBITSPERSAMPLE; c.pwfxEnum = &ref;
+    WCHAR name[8] = L"xyz"; c.pszName = name; c.cchName = 8;
+    CHECK(choose_driven(&c, 0) == MMSYSERR_NOERROR);
+    CHECK(choose_seen == 101 && !wcscmp(choose_tag, L"PCM") && !wcscmp(choose_fmt, L"22.050 kHz, 16 Bit, Mono"));
+    CHECK(!memcmp(buf, &ref, 16) && buf[16] == 0xcc && !wcscmp(c.szFormatTag, L"PCM") && !wcscmp(c.szFormat, L"22.050 kHz, 16 Bit, Mono") && !name[0]);
+    /* cancelled: nothing written */
+    memset(buf, 0xcc, sizeof buf);
+    CHECK(choose_driven(&c, 1) == ACMERR_CANCELED && buf[0] == 0xcc);
+    /* the chosen format does not fit the buffer: ACMERR_NOTPOSSIBLE, the buffer untouched */
+    RESET(); c.pszTitle = L"tt acm small"; c.fdwEnum = ACM_FORMATENUMF_WFORMATTAG; c.pwfxEnum = &odd; odd.wFormatTag = WAVE_FORMAT_IMA_ADPCM;
+    c.cbwfx = 18;
+    CHECK(choose_driven(&c, 0) == ACMERR_NOTPOSSIBLE && choose_seen == 108 && !wcscmp(choose_tag, L"IMA ADPCM") && buf[0] == 0xcc);
+    /* INITTOWFXSTRUCT: every tag listed, the caller's format selected */
+    RESET(); c.pszTitle = L"tt acm init"; c.fdwStyle = ACMFORMATCHOOSE_STYLEF_INITTOWFXSTRUCT;
+    WAVEFORMATEX u = g711(WAVE_FORMAT_MULAW, 2, 11025);
+    memcpy(buf, &u, sizeof u);
+    CHECK(choose_driven(&c, 0) == MMSYSERR_NOERROR && choose_seen == 508 && !wcscmp(choose_tag, L"CCITT u-Law") && !wcscmp(choose_fmt, L"11.025 kHz, 8 Bit, Stereo"));
+    CHECK(!memcmp(buf, &u, sizeof u) && !wcscmp(c.szFormatTag, L"CCITT u-Law"));
+    /* without it PCM comes first */
+    RESET(); c.pszTitle = L"tt acm default";
+    CHECK(choose_driven(&c, 0) == MMSYSERR_NOERROR && !wcscmp(choose_tag, L"PCM") && ((WAVEFORMATEX *)buf)->wFormatTag == WAVE_FORMAT_PCM);
+    /* the A form: strings in the ANSI code page */
+    RESET(); a.hwndOwner = owner; a.pszTitle = "tt acm ansi"; a.fdwEnum = c.fdwEnum = ACM_FORMATENUMF_WFORMATTAG | ACM_FORMATENUMF_NCHANNELS |
+        ACM_FORMATENUMF_NSAMPLESPERSEC | ACM_FORMATENUMF_WBITSPERSAMPLE; a.pwfxEnum = &ref;
+    char aname[4] = "abc"; a.pszName = aname; a.cchName = 4;
+    choose_title = L"tt acm ansi"; choose_mode = 0; choose_seen = -1;
+    HANDLE t = CreateThread(NULL, 0, choose_driver, NULL, 0, NULL);
+    CHECK(acmFormatChooseA(&a) == MMSYSERR_NOERROR);
+    WaitForSingleObject(t, 15000); CloseHandle(t);
+    CHECK(choose_seen == 101 && !strcmp(a.szFormatTag, "PCM") && !strcmp(a.szFormat, "22.050 kHz, 16 Bit, Mono") && !aname[0] && !memcmp(buf, &ref, 16));
+    /* a hook: WM_INITDIALOG with lCustData; it closes the dialog itself */
+    RESET(); c.fdwStyle = ACMFORMATCHOOSE_STYLEF_ENABLEHOOK; c.pfnHook = choose_hook; c.lCustData = 0x1234;
+    c.fdwEnum = ACM_FORMATENUMF_WFORMATTAG; c.pwfxEnum = &ref;
+    CHECK(acmFormatChooseW(&c) == MMSYSERR_NOERROR && ((WAVEFORMATEX *)buf)->wFormatTag == WAVE_FORMAT_PCM);
+    DestroyWindow(owner);
+#undef RESET
+}
+
 int main(void)
 {
     test_open();
@@ -772,6 +888,7 @@ int main(void)
     test_metrics_and_details();
     test_close_while_converting();
     test_drivers();
+    test_choose();
     HANDLE t[4];
     for (int i = 0; i < 4; i++) t[i] = CreateThread(NULL, 0, worker, NULL, 0, NULL);
     WaitForMultipleObjects(4, t, TRUE, 30000);

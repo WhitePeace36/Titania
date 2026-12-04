@@ -141,6 +141,11 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
   `MM_MCINOTIFY` (successful/aborted/superseded). The string parser maps to the binary commands and
   follows Windows' error codes; auto-open ("play file.wav") closes the device when playback ends.
   Not yet: recording to a file, video windows, installable MCI drivers.
+- **ACM choosers** (`src/msacm_choose.cpp`): `acmFormatChooseA/W` is a Titania dialog with msacm32's control
+  IDs (101 tag, 102 format, 9 help) listing what `acmFormatEnum` returns for `fdwEnum`/`pwfxEnum`; app templates,
+  hooks (WM_INITDIALOG gets `lCustData`) and `INITTOWFXSTRUCT` work. Nothing to list is `MMSYSERR_NODRIVER`
+  (no dialog); a too small `pwfx` is `ACMERR_NOTPOSSIBLE`. The built-in drivers have no filters, so
+  `acmFilterChooseA/W` validates and answers `MMSYSERR_NODRIVER`. Not yet: named formats (`CMB_CUSTOM`).
 
 ## XAudio2
 
