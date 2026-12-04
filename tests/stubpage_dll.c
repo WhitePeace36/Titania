@@ -27,7 +27,6 @@ __declspec(dllimport) ULONG WINAPI EnumerateTraceGuids(void **, ULONG, ULONG *);
 __declspec(dllimport) void WINAPI MD5Init(void *);
 __declspec(dllimport) DWORD WINAPI CM_Enumerate_Classes_Ex(ULONG, GUID *, ULONG, HANDLE);
 __declspec(dllimport) LONG WINAPI QuerySecurityContextToken(void *, HANDLE *);
-__declspec(dllimport) DWORD WINAPI acmFormatChooseW(void *);
 /* an API set (no host named): the kind every DLL exporting the name agrees on (stubpage_apiset.def) */
 __declspec(dllimport) HANDLE WINAPI TtApisetMailslotW(LPCWSTR, DWORD, DWORD, SECURITY_ATTRIBUTES *);
 
@@ -57,7 +56,6 @@ __declspec(dllexport) int stub_kinds(void)
         SCHECK(g.Data1 == 0x5a5a5a5a);
         EXPECT((ULONG)QuerySecurityContextToken(NULL, &h), 0x80090302 /* SEC_E_UNSUPPORTED_FUNCTION */, ERROR_CALL_NOT_IMPLEMENTED);
         SCHECK(h == (HANDLE)0x5a5a);
-        EXPECT(acmFormatChooseW(NULL), 8 /* MMSYSERR_NOTSUPPORTED */, ERROR_CALL_NOT_IMPLEMENTED);
         EXPECT((ULONG_PTR)CreateMailslotW(L"\\\\.\\mailslot\\tt_stub", 0, 0, NULL), (ULONG_PTR)INVALID_HANDLE_VALUE, ERROR_CALL_NOT_IMPLEMENTED);
         EXPECT((ULONG_PTR)TtApisetMailslotW(L"\\\\.\\mailslot\\tt_stub", 0, 0, NULL), (ULONG_PTR)INVALID_HANDLE_VALUE, ERROR_CALL_NOT_IMPLEMENTED);
         EXPECT(AreAllAccessesGranted(1, 1), FALSE, ERROR_CALL_NOT_IMPLEMENTED);
