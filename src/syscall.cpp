@@ -434,14 +434,14 @@ void tt_win32u_init(void)
             int i = w32_index(f.nt);
             void *fn = i >= 0 ? tt_builtin_lookup(f.dll, f.fn) : nullptr;
             if (i < 0 || !fn || w32_list[i].nargs < 0) { tt_log("syscall: win32u!%s: no %s!%s\n", f.nt, f.dll, f.fn); continue; }
-            tt_w32_syscall_fn[i] = fn;
-            tt_w32_syscall_nargs[i] = (uint8_t)w32_list[i].nargs;
+            tt_w32_syscall_nargs[i] = (uint8_t)w32_list[i].nargs;  /* before fn: other threads may dispatch now */
+            __atomic_store_n(&tt_w32_syscall_fn[i], fn, __ATOMIC_RELEASE);
         }
         for (const auto &a : w32_adapters) {
             int i = w32_index(a.nt);
             if (i < 0 || w32_list[i].nargs < 0) { tt_log("syscall: win32u!%s: adapter missing from table\n", a.nt); continue; }
-            tt_w32_syscall_fn[i] = a.fn;
-            tt_w32_syscall_nargs[i] = (uint8_t)w32_list[i].nargs;
+            tt_w32_syscall_nargs[i] = (uint8_t)w32_list[i].nargs;  /* before fn: other threads may dispatch now */
+            __atomic_store_n(&tt_w32_syscall_fn[i], a.fn, __ATOMIC_RELEASE);
         }
         size_t n = 0;
         for (unsigned i = 0; i < NW32; i++)
