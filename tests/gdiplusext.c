@@ -852,6 +852,39 @@ static void test_metafiles(void)
         CHECK(iw > 4096 && iw == ih && (unsigned long long)iw * ih <= 64ull << 20);
         GdipDisposeImage((GpImage *)mf);
     }
+    /* about 2^31 x 1 px (1300 dpi): the side clamped up to 1 px does not let the other keep 3.7e8 px (review 261 R-M1) */
+    fr[0] = -2000000000; fr[2] = 2000000000; fr[1] = fr[3] = 0;
+    e[18] = 13000; e[19] = 960;
+    mf = NULL;
+    big = SetEnhMetaFileBits(sizeof e, (const BYTE *)e);
+    CHECK(big != NULL);
+    EXPECT(GdipCreateMetafileFromEmf(big, TRUE, &mf), Ok);
+    if (mf) {
+        EXPECT(GdipGetMetafileHeaderFromMetafile(mf, &mh), Ok);
+        CHECK(mh.Width > 2000000000 && mh.Height <= 2);
+        UINT iw = 0, ih = 0;
+        GdipGetImageWidth((GpImage *)mf, &iw);
+        GdipGetImageHeight((GpImage *)mf, &ih);
+        CHECK(ih >= 1 && (unsigned long long)iw * ih <= 64ull << 20);
+        GdipDisposeImage((GpImage *)mf);
+    }
+    /* the tall case, 1 x about 2^31 px: no 0 px side, no division by it (review 261 re-check) */
+    fr[1] = -2000000000; fr[3] = 2000000000; fr[0] = fr[2] = 0;
+    e[18] = 960; e[19] = 13000;
+    mf = NULL;
+    big = SetEnhMetaFileBits(sizeof e, (const BYTE *)e);
+    CHECK(big != NULL);
+    EXPECT(GdipCreateMetafileFromEmf(big, TRUE, &mf), Ok);
+    if (mf) {
+        EXPECT(GdipGetMetafileHeaderFromMetafile(mf, &mh), Ok);
+        CHECK(mh.Height > 2000000000 && mh.Width <= 2);
+        UINT iw = 0, ih = 0;
+        GdipGetImageWidth((GpImage *)mf, &iw);
+        GdipGetImageHeight((GpImage *)mf, &ih);
+        printf("tall: header %d x %d, raster %u x %u\n", mh.Width, mh.Height, iw, ih);
+        CHECK(iw >= 1 && ih >= 1 && (unsigned long long)iw * ih <= 64ull << 20);
+        GdipDisposeImage((GpImage *)mf);
+    }
     GdipDeleteBrush((GpBrush *)red);
     DeleteDC(ref);
 }

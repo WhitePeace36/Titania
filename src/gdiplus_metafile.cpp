@@ -100,10 +100,16 @@ struct GpMeta {
     std::u16string file, desc;
     IStream_ *stream = nullptr;
     UINT dl_limit = 96;
-    /* enumeration: the records GdipPlayMetafileRecord played */
+    /* enumeration: the records GdipPlayMetafileRecord played; malloc'd, a failed growth is OutOfMemory (review 261
+     * R-L2: with -fno-exceptions a std::vector ends the process) */
     bool enumerating = false;
-    std::vector<BYTE> played;
+    BYTE *played = nullptr;
+    size_t played_size = 0, played_cap = 0;
     UINT played_n = 0;
+    GpMeta() = default;
+    GpMeta(const GpMeta &) = delete;
+    GpMeta &operator=(const GpMeta &) = delete;
+    ~GpMeta() { free(played); }
 };
 
 namespace {
@@ -169,11 +175,15 @@ GpStatus new_metafile(HANDLE emf, const MetafileHeader_ &hdr, UINT mtype, GpBitm
     /* the header's pixels come from the (untrusted) file: the raster is capped at 64 Mpx (with the bitmap and the two
      * DIBs of render about 768 MiB), a larger EMF is rasterised smaller at a DPI scaled alike, so its physical size
      * and its header stay. shortcut: drawn larger than the cap it is blurry; upgrade by playing the EMF at draw time.
-     * A recording that large has no smaller raster to draw into: OutOfMemory (review 261 M4) */
+     * A recording that large has no smaller raster to draw into: OutOfMemory (review 261 M4). The image reports the
+     * raster's size and DPI, not the header's (review 261 R-L1, accepted) */
     const double cap = 64.0 * 1024 * 1024;
     double fw = std::max(hdr.Width, 1), fh = std::max(hdr.Height, 1), k = fw * fh > cap ? sqrt(cap / (fw * fh)) : 1;
     if (k < 1 && !emf) return OutOfMemory;
     UINT w = (UINT)std::max(fw * k, 1.0), h = (UINT)std::max(fh * k, 1.0);
+    /* a side clamped up to 1 must not let the other keep its size: 2^31 x 1 and 1 x 2^31 (review 261 R-M1);
+     * w <= cap keeps cap / w >= 1 */
+    w = (UINT)std::min<double>(w, cap); h = (UINT)std::min<double>(h, std::floor(cap / w));
     GpBitmap *b = nullptr;
     GpStatus st = gp_bitmap_new(w, h, PF_32bppPARGB, &b);
     if (st != Ok) return st;
@@ -609,13 +619,20 @@ static WINAPI GpStatus tt_GdipPlayMetafileRecord(GpImage *img, INT type, UINT fl
     if (type == 1 /* EMR_HEADER */ || type == 14 /* EMR_EOF */) return Ok;
     /* the played EMF stays within 1 GiB: bug, a size above 0xFFFFFFF4 wrapped n and the copy overran the heap (review
      * 261 L1) */
-    if (size > 0x40000000u - 8 || m->played.size() + 8 + size > 0x40000000u) return InvalidParameter;
+    if (size > 0x40000000u - 8 || m->played_size + 8 + size > 0x40000000u) return InvalidParameter;
     UINT n = (8 + size + 3) & ~3u;
-    size_t o = m->played.size();
-    m->played.resize(o + n);
+    size_t o = m->played_size;
+    if (o + n > m->played_cap) {
+        size_t cap = std::max(o + n, m->played_cap * 2);
+        BYTE *p = (BYTE *)realloc(m->played, cap);
+        if (!p) return OutOfMemory;
+        m->played = p; m->played_cap = cap;
+    }
     DWORD hd[2] = { (DWORD)type, n };
     memcpy(&m->played[o], hd, 8);
     if (size) memcpy(&m->played[o + 8], data, size);
+    memset(&m->played[o + 8 + size], 0, n - 8 - size);
+    m->played_size = o + n;
     m->played_n++;
     return Ok;
 }
@@ -629,12 +646,13 @@ static GpStatus enumerate(GpGraphics *g, GpImage *img, const GpPointF *dst, INT 
     const Gdi &gd = gdi();
     UINT n = gd.GetEnhMetaFileBits(m->emf, 0, nullptr);
     if (n < 88) return GenericError;
-    std::vector<BYTE> bits(n);
-    if (gd.GetEnhMetaFileBits(m->emf, n, bits.data()) != n) return GenericError;
+    BYTE *bits = (BYTE *)malloc(n);
+    if (!bits) return OutOfMemory;
+    if (gd.GetEnhMetaFileBits(m->emf, n, bits) != n) { free(bits); return GenericError; }
     DWORD hsize; memcpy(&hsize, &bits[4], 4);
-    if (hsize < 88 || hsize > n) return GenericError;   /* the copied header holds nBytes/nRecords (offsets 48, 52) */
+    if (hsize < 88 || hsize > n) { free(bits); return GenericError; }   /* the copied header holds nBytes/nRecords (offsets 48, 52) */
     m->enumerating = true;
-    m->played.clear(); m->played_n = 0;
+    m->played_size = 0; m->played_n = 0;
     for (size_t o = 0; o + 8 <= n;) {
         DWORD rt, rs;
         memcpy(&rt, &bits[o], 4); memcpy(&rs, &bits[o + 4], 4);
@@ -644,16 +662,19 @@ static GpStatus enumerate(GpGraphics *g, GpImage *img, const GpPointF *dst, INT 
         if (rt == 14) break;
     }
     m->enumerating = false;
-    if (m->played.empty()) return Ok;
-    /* the played records as an EMF: the original header, the records, EOF */
-    std::vector<BYTE> emf(bits.begin(), bits.begin() + hsize);
-    emf.insert(emf.end(), m->played.begin(), m->played.end());
+    if (!m->played_size) { free(bits); return Ok; }
+    /* the played records as an EMF: the original header, the records, EOF (header + 1 GiB + 20: no overflow) */
     DWORD eof[5] = { 14, 20, 0, 16, 20 };
-    emf.insert(emf.end(), (BYTE *)eof, (BYTE *)eof + 20);
-    DWORD total = (DWORD)emf.size(), recs = m->played_n + 2;
+    DWORD total = (DWORD)(hsize + m->played_size + 20), recs = m->played_n + 2;
+    BYTE *emf = (BYTE *)malloc(total);
+    if (!emf) { free(bits); m->played_size = 0; return OutOfMemory; }
+    memcpy(emf, bits, hsize); free(bits);
+    memcpy(emf + hsize, m->played, m->played_size);
+    memcpy(emf + hsize + m->played_size, eof, 20);
     memcpy(&emf[48], &total, 4); memcpy(&emf[52], &recs, 4);
-    m->played.clear();
-    HANDLE e = gd.SetEnhMetaFileBits(total, emf.data());
+    m->played_size = 0;
+    HANDLE e = gd.SetEnhMetaFileBits(total, emf);
+    free(emf);
     if (!e) return GenericError;
     GpBitmap *pic = nullptr;
     GpStatus st = new_metafile(e, m->hdr, m->mtype, &pic);

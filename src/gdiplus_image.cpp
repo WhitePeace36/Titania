@@ -931,6 +931,9 @@ struct Effect {
      * array before the effect is applied) */
     INT *areas = nullptr;
     UINT nareas = 0;
+    Effect() = default;
+    Effect(const Effect &) = delete;
+    Effect &operator=(const Effect &) = delete;
     ~Effect() { free(areas); }
 };
 const struct { const GUID *g; EffectType t; UINT size; } effects[] = {
