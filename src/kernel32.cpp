@@ -936,12 +936,6 @@ static WINAPI BOOL tt_GetProcessDEPPolicy(HANDLE h, DWORD *flags, BOOL *permanen
     return TRUE;
 }
 static WINAPI int tt_GetSystemDEPPolicy(void) { return 1; }       /* AlwaysOn */
-static WINAPI LONG tt_EventRegister(const void *g, void *cb, void *ctx, ULONGLONG *h) { (void)g; (void)cb; (void)ctx; *h = 1; return 0; }
-static WINAPI LONG tt_EventUnregister(ULONGLONG h) { (void)h; return 0; }
-static WINAPI LONG tt_EventWriteTransfer(ULONGLONG h, const void *d, const void *a, const void *r, ULONG n, void *data) { (void)h; (void)d; (void)a; (void)r; (void)n; (void)data; return 0; }
-static WINAPI LONG tt_EventSetInformation(ULONGLONG h, int c, void *i, ULONG l) { (void)h; (void)c; (void)i; (void)l; return 0; }
-static WINAPI BOOL tt_EventEnabled(ULONGLONG h, const void *d) { (void)h; (void)d; return FALSE; }
-static WINAPI BOOL tt_EventProviderEnabled(ULONGLONG h, BYTE l, ULONGLONG k) { (void)h; (void)l; (void)k; return FALSE; }
 
 /* bcrypt / advapi32 RNG used by CRTs and DXVK's hashing seeds */
 static WINAPI BOOLEAN tt_SystemFunction036(void *buf, ULONG n) { return syscall(SYS_getrandom, buf, n, 0) == (long)n; }
@@ -961,8 +955,7 @@ TT_EXPORTS("kernel32", k32misc, TT_X(GetLastError), TT_X(SetLastError), TT_X(Res
     TT_X(DecodePointer), TT_X(EncodeSystemPointer), TT_X(DecodeSystemPointer), TT_X(RtlEncodePointer), TT_X(RtlDecodePointer),
     TT_X(RtlCaptureStackBackTrace), TT_X(RtlZeroMemory), TT_X(RtlFillMemory), TT_X(RtlMoveMemory), TT_X(RtlCopyMemory), TT_X(RtlCompareMemory),
     TT_X(RtlInitUnicodeString), TT_X(QueryThreadCycleTime), TT_X(QueryProcessCycleTime), TT_X(GetPhysicallyInstalledSystemMemory),
-    TT_X(IsNativeVhdBoot), TT_X(SetProcessDEPPolicy), TT_X(GetProcessDEPPolicy), TT_X(GetSystemDEPPolicy), TT_X(EventRegister),
-    TT_X(EventUnregister), TT_X(EventWriteTransfer), TT_X(EventSetInformation), TT_X(EventEnabled), TT_X(EventProviderEnabled),
+    TT_X(IsNativeVhdBoot), TT_X(SetProcessDEPPolicy), TT_X(GetProcessDEPPolicy), TT_X(GetSystemDEPPolicy),
     TT_X(SystemFunction036), TT_X(ProcessPrng))
 
 /* overridden by the Wayland driver when it is linked in */

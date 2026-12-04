@@ -449,6 +449,7 @@ if command -v dbus-run-session >/dev/null && python3 -c "import dbus, gi" 2>/dev
 else skip "trayicon" "dbus-run-session or python3-dbus/gi missing"; fi
 par_group ""
 run "eventlog (RegisterEventSource/ReportEvent/OpenEventLog/ReadEventLog/ClearEventLog: the prefix store, A/W, another process, threads)" "EVENTLOG OK" env TITANIA_STRICT=1 ../titania eventlog.exe
+run "etw (ETW providers: EventRegister/EventWrite/EventUnregister handles, EventSetInformation, the per-thread activity ID, RegisterTraceGuids, ntdll's Etw* names; no sessions)" "ETW OK" env TITANIA_STRICT=1 ../titania etw.exe
 run "debugapi (the debugger API: DEBUG_PROCESS, attach/detach, events, first/second chance, initial breakpoint, thread contexts, single step, hardware breakpoints, kill-on-exit, debug port queries, MiniDumpWriteDump of another process)" "DEBUGAPI OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania debugapi.exe
 # printing: only "Microsoft Print to PDF" (never the host's CUPS queues) and no portal (its save dialog: cancelled)
 run "printing (winspool printers/DEVMODE/forms/raw jobs, printer DCs to PDF, StartDoc/EndPage/AbortDoc/escapes, PrintDlg/PrintDlgEx/PageSetupDlg)" "PRINTING OK" env TITANIA_PRINT_CUPS=0 DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent TITANIA_STRICT=1 ../titania printing.exe
