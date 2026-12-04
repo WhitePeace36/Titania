@@ -116,6 +116,8 @@ struct gdi_dc : gdi_obj {
     pixman_region32_t *visrgn = nullptr;       /* window DCs: where they may draw (surface pixels), NULL: all of vis */
     struct gdi_mf *mf = nullptr;               /* metafile DCs: the recording (metafile.cpp) */
     struct gdi_print *print = nullptr;         /* printer DCs and ICs: the printer, its page and job (gdi.cpp) */
+    int playing = 0;                           /* metafiles being played into it (GdiIsPlayMetafileDC) */
+    int16_t color_adj[12] = { 24, 0, 0, 10000, 10000, 10000, 0, 10000, 0, 0, 0, 0 };   /* COLORADJUSTMENT, Windows' default */
 };
 
 /* ---- handles */

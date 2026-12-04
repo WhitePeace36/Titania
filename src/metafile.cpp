@@ -818,6 +818,8 @@ static WINAPI BOOL tt_PlayMetaFileRecord(HDC h, HGDIOBJ *table, const BYTE *rec,
     }
     return TRUE;
 }
+/* GdiIsPlayMetafileDC: a DC counts as played into while a metafile's records go to it */
+static void dc_playing(HDC h, int d) { gdi_guard g; if (gdi_dc *dc = h ? gdi_get_dc(h) : nullptr) dc->playing += d; }
 typedef int (WINAPI *mfenumproc_t)(HDC, HGDIOBJ *, const BYTE *, int, LPARAM);
 static BOOL enum_wmf(HDC h, HGDIOBJ hmf, mfenumproc_t fn, LPARAM lp)
 {
@@ -827,6 +829,7 @@ static BOOL enum_wmf(HDC h, HGDIOBJ hmf, mfenumproc_t fn, LPARAM lp)
     std::vector<HGDIOBJ> table(nobjs + 1, nullptr);
     const gdi_fns &g = fns();
     int saved = h ? g.SaveDC(h) : 0;
+    dc_playing(h, 1);
     size_t n; const uint8_t *r = wmf_records(d, &n);
     BOOL ok = TRUE;
     for (size_t off = 0; off + 6 <= n; ) {
@@ -836,6 +839,7 @@ static BOOL enum_wmf(HDC h, HGDIOBJ hmf, mfenumproc_t fn, LPARAM lp)
         if (get16(r + off + 4) == 0) break;
         off += sz;
     }
+    dc_playing(h, -1);
     if (h) { g.RestoreDC(h, saved); }
     for (HGDIOBJ o : table) if (o) g.DeleteObject(o);
     return ok;
@@ -1039,6 +1043,7 @@ static BOOL enum_emf(HDC h, HGDIOBJ hemf, emfenumproc_t fn, LPARAM lp, const REC
         g.SetWorldTransform(h, &comb);
         emf_init = comb; emf_playing = true;
     }
+    dc_playing(h, 1);
     BOOL ok = TRUE;
     for (size_t off = 0; off + 8 <= d.size(); ) {
         DWORD sz = get32(&d[off + 4]);
@@ -1047,6 +1052,7 @@ static BOOL enum_emf(HDC h, HGDIOBJ hemf, emfenumproc_t fn, LPARAM lp, const REC
         if (get32(&d[off]) == 14) break;
         off += sz;
     }
+    dc_playing(h, -1);
     if (h) g.RestoreDC(h, saved);
     emf_init = old_init; emf_playing = old_playing;
     for (HGDIOBJ o : table) if (o) g.DeleteObject(o);

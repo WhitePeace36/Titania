@@ -119,7 +119,14 @@ static HDC mf_target(void)
 }
 static DWORD mf_px(int x, int y) { return mf_bits[y * 64 + x] & 0xFFFFFF; }
 static int mf_records, mf_stop_after;
-static int CALLBACK count_wmf(HDC h, HANDLETABLE *t, METARECORD *r, int n, LPARAM lp) { (void)h; (void)t; (void)r; (void)n; (void)lp; mf_records++; return mf_stop_after ? mf_records < mf_stop_after : 1; }
+static int mf_playing;   /* GdiIsPlayMetafileDC of the target in the callbacks */
+static int CALLBACK count_wmf(HDC h, HANDLETABLE *t, METARECORD *r, int n, LPARAM lp)
+{
+    (void)t; (void)r; (void)n; (void)lp;
+    BOOL (WINAPI *play)(HDC) = (void *)GetProcAddress(GetModuleHandleA("gdi32"), "GdiIsPlayMetafileDC");
+    if (play && play(h)) mf_playing++;
+    mf_records++; return mf_stop_after ? mf_records < mf_stop_after : 1;
+}
 static int CALLBACK count_emf(HDC h, HANDLETABLE *t, const ENHMETARECORD *r, int n, LPARAM lp) { (void)h; (void)t; (void)n; (void)lp; if (r->iType == EMR_ELLIPSE) mf_records++; return 1; }
 static void test_metafiles(void)
 {
@@ -153,8 +160,9 @@ static void test_metafiles(void)
     CHECK(w4 != NULL);
     PatBlt(dc, 0, 0, 64, 64, WHITENESS);
     CHECK(PlayMetaFile(dc, w4) && mf_px(30, 30) == 0xFF0000);
-    mf_records = 0; mf_stop_after = 0;
-    CHECK(EnumMetaFile(dc, w4, count_wmf, 0) && mf_records >= 8);
+    mf_records = 0; mf_stop_after = 0; mf_playing = 0;
+    CHECK(EnumMetaFile(dc, w4, count_wmf, 0) && mf_records >= 8 && mf_playing == mf_records);   /* played into, during the play only: */
+    { BOOL (WINAPI *play)(HDC) = (void *)GetProcAddress(GetModuleHandleA("gdi32"), "GdiIsPlayMetafileDC"); CHECK(play && !play(dc)); }
     mf_records = 0; mf_stop_after = 2;
     CHECK(!EnumMetaFile(dc, w4, count_wmf, 0) && mf_records == 2);     /* the callback stops it */
     DeleteFileW(file);
@@ -687,6 +695,31 @@ static void test_gdi_odds(void)
     HDC dc = GetDC(NULL);
     CHECK(SetSystemPaletteUse(dc, SYSPAL_NOSTATIC) == SYSPAL_STATIC && SetSystemPaletteUse(dc, SYSPAL_STATIC) == SYSPAL_NOSTATIC);
     CHECK(SetSystemPaletteUse(dc, 77) == SYSPAL_ERROR && SetSystemPaletteUse(NULL, SYSPAL_STATIC) == SYSPAL_ERROR);
+    /* GetSystemPaletteUse was always SYSPAL_STATIC */
+    CHECK(SetSystemPaletteUse(dc, SYSPAL_NOSTATIC256) == SYSPAL_STATIC && GetSystemPaletteUse(dc) == SYSPAL_NOSTATIC256);
+    CHECK(SetSystemPaletteUse(dc, SYSPAL_STATIC) == SYSPAL_NOSTATIC256 && GetSystemPaletteUse(dc) == SYSPAL_STATIC);
+    /* COLORADJUSTMENT: was all zero and every value accepted; Windows' default, kept per DC within the ranges */
+    {
+        HDC mdc = CreateCompatibleDC(dc);
+        COLORADJUSTMENT ca, c2;
+        memset(&ca, 0x55, sizeof ca);
+        CHECK(GetColorAdjustment(mdc, &ca) && ca.caSize == sizeof ca && ca.caFlags == 0 && ca.caRedGamma == 10000 && ca.caReferenceWhite == 10000 && ca.caContrast == 0);
+        ca.caFlags = CA_NEGATIVE; ca.caRedGamma = 20000; ca.caBrightness = -50; ca.caReferenceBlack = 4000;
+        CHECK(SetColorAdjustment(mdc, &ca) && GetColorAdjustment(mdc, &c2) && !memcmp(&ca, &c2, sizeof ca));
+        CHECK(GetColorAdjustment(dc, &c2) && c2.caRedGamma == 10000);   /* another DC keeps its own */
+        c2 = ca; c2.caSize = 20; SetLastError(0xdeadbeef); CHECK(!SetColorAdjustment(mdc, &c2) && GetLastError() == ERROR_INVALID_PARAMETER);
+        c2 = ca; c2.caGreenGamma = 2499; CHECK(!SetColorAdjustment(mdc, &c2));
+        c2 = ca; c2.caBlueGamma = 65001; CHECK(!SetColorAdjustment(mdc, &c2));
+        c2 = ca; c2.caReferenceWhite = 5999; CHECK(!SetColorAdjustment(mdc, &c2));
+        c2 = ca; c2.caRedGreenTint = 101; CHECK(!SetColorAdjustment(mdc, &c2));
+        c2 = ca; c2.caIlluminantIndex = ILLUMINANT_MAX_INDEX + 1; CHECK(!SetColorAdjustment(mdc, &c2));
+        c2 = ca; c2.caFlags = 4; CHECK(!SetColorAdjustment(mdc, &c2));
+        CHECK(!SetColorAdjustment(mdc, NULL) && !SetColorAdjustment(NULL, &ca) && !GetColorAdjustment(NULL, &c2));
+        CHECK(GetColorAdjustment(mdc, &c2) && c2.caRedGamma == 20000);   /* the failures changed nothing */
+        BOOL (WINAPI *pmp)(HDC) = (void *)GetProcAddress(GetModuleHandleA("gdi32"), "GdiIsMetaPrintDC");
+        CHECK(pmp && !pmp(mdc) && !pmp(NULL));   /* no EMF-spooling printer DC here */
+        DeleteDC(mdc);
+    }
     POINT o = { 5, 5 };
     CHECK(!FixBrushOrgEx(dc, 3, 3, &o) && o.x == 5 && o.y == 5 && UpdateColors(dc) && !UpdateColors(NULL));   /* does nothing since Windows 2000 */
     enum_n = 0; CHECK(EnumObjects(dc, OBJ_PEN, (GOBJENUMPROC)enum_cb, 100) == 1 && enum_n == 16);   /* all 16 seen, the last result returned */

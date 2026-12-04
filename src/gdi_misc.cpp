@@ -26,6 +26,7 @@ static WINAPI UINT tt_SetSystemPaletteUse(HDC h, UINT use)
     UINT old = system_palette_use; system_palette_use = use;
     return old;
 }
+static WINAPI UINT tt_GetSystemPaletteUse(HDC h) { (void)h; gdi_guard g; return system_palette_use; }
 static WINAPI HGDIOBJ tt_CreateDIBPatternBrush(HANDLE mem, UINT usage)
 {
     typedef void *(WINAPI *lock_t)(HANDLE); typedef BOOL (WINAPI *unlock_t)(HANDLE);
@@ -38,7 +39,7 @@ static WINAPI HGDIOBJ tt_CreateDIBPatternBrush(HANDLE mem, UINT usage)
 static WINAPI BOOL tt_FixBrushOrgEx(HDC h, int x, int y, POINT *old) { (void)h; (void)x; (void)y; (void)old; return FALSE; }   /* does nothing since Windows 2000 */
 static WINAPI BOOL tt_UpdateColors(HDC h) { return gdi_get_dc(h) != nullptr; }   /* a true colour display: nothing to remap */
 static WINAPI BOOL tt_GdiIsMetaFileDC(HDC h) { gdi_guard g; gdi_obj *o = gdi_get(h); return o && (o->type == G_METADC || o->type == G_ENHMETADC); }
-static WINAPI BOOL tt_GdiIsPlayMetafileDC(HDC h) { (void)h; return FALSE; }
+static WINAPI BOOL tt_GdiIsPlayMetafileDC(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc && dc->playing > 0; }
 /* EnumObjects: the solid pens and the solid and hatched brushes a display offers */
 static WINAPI int tt_EnumObjects(HDC h, int type, int (WINAPI *proc)(void *, LPARAM), LPARAM l)
 {
@@ -428,10 +429,33 @@ static WINAPI BOOL tt_SetDeviceGammaRamp(HDC dc, const WORD *r)
         if ((r[i] >> 8) != (i & 255)) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
     return TRUE;
 }
+/* a printer DC spooling as EMF: Titania's printer DCs render each page into a bitmap, so none is */
 static WINAPI BOOL tt_GdiIsMetaPrintDC(HDC h) { (void)h; return FALSE; }
 
-static WINAPI BOOL tt_GetColorAdjustment(HDC h, void *ca) { (void)h; if (ca) memset(ca, 0, 24); return TRUE; }
-static WINAPI BOOL tt_SetColorAdjustment(HDC h, const void *ca) { (void)h; (void)ca; return TRUE; }
+/* COLORADJUSTMENT { caSize, caFlags, caIlluminantIndex, caRed/Green/BlueGamma, caReferenceBlack/White, caContrast,
+ * caBrightness, caColorfulness, caRedGreenTint }: kept per DC within the documented ranges (StretchBlt's HALFTONE
+ * mode would apply it; Titania's halftone stretch does not) */
+static WINAPI BOOL tt_GetColorAdjustment(HDC h, void *ca)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || !ca) return FALSE;
+    memcpy(ca, dc->color_adj, sizeof dc->color_adj);
+    return TRUE;
+}
+static WINAPI BOOL tt_SetColorAdjustment(HDC h, const void *ca)
+{
+    const int16_t *v = (const int16_t *)ca;
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    auto in = [](int x, int lo, int hi) { return x >= lo && x <= hi; };
+    bool ok = v && v[0] == 24 && !((uint16_t)v[1] & ~3u) && in(v[2], 0, 8);
+    for (int i = 3; ok && i < 6; i++) ok = in((uint16_t)v[i], 2500, 65000);
+    ok = ok && in(v[6], 0, 4000) && in(v[7], 6000, 10000);
+    for (int i = 8; ok && i < 12; i++) ok = in(v[i], -100, 100);
+    if (!ok) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    memcpy(dc->color_adj, v, sizeof dc->color_adj);
+    return TRUE;
+}
 
 /* user32 drawing that needs DC internals */
 static WINAPI BOOL tt_DrawEdge(HDC h, RECT *r, UINT edge, UINT flags)
@@ -659,6 +683,6 @@ TT_EXPORTS("gdi32", gdi32_core, TT_X(GetDIBColorTable), TT_X(SetDIBColorTable), 
     TT_X(StartDocA), TT_X(EndDoc), TT_X(StartPage), TT_X(EndPage), TT_X(AbortDoc), TT_X(SetAbortProc), TT_X(CancelDC), TT_X(Escape), TT_X(ExtEscape),
     TT_X(GetICMProfileW), TT_X(GetICMProfileA), TT_X(SetICMMode), TT_X(GetDeviceGammaRamp), TT_X(SetDeviceGammaRamp), TT_X(GdiIsMetaPrintDC),
     TT_X(GetColorAdjustment), TT_X(SetColorAdjustment))
-TT_EXPORTS("gdi32", gdi32_more, TT_X(AnimatePalette), TT_X(SetSystemPaletteUse), TT_X(CreateDIBPatternBrush), TT_X(FixBrushOrgEx), TT_X(UpdateColors),
+TT_EXPORTS("gdi32", gdi32_more, TT_X(AnimatePalette), TT_X(SetSystemPaletteUse), TT_X(GetSystemPaletteUse), TT_X(CreateDIBPatternBrush), TT_X(FixBrushOrgEx), TT_X(UpdateColors),
     TT_X(GdiIsMetaFileDC), TT_X(GdiIsPlayMetafileDC), TT_X(EnumObjects))
 TT_EXPORTS("user32", user32_gdi, TT_X(DrawEdge), TT_X(DrawFrameControl), TT_X(GetSysColor), TT_X(GetSysColorBrush), TT_X(SetSysColors))

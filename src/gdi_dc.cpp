@@ -809,7 +809,6 @@ static WINAPI UINT tt_GetSystemPaletteEntries(HDC h, UINT start, UINT n, DWORD *
         }
     return 0;
 }
-static WINAPI UINT tt_GetSystemPaletteUse(HDC h) { (void)h; return 1; /* SYSPAL_STATIC */ }
 static WINAPI COLORREF tt_GetNearestColor(HDC h, COLORREF c)
 {
     gdi_guard g;
@@ -831,4 +830,4 @@ TT_EXPORTS("gdi32", gdi32_core_dc, TT_X(CreateCompatibleDC), TT_X(CreateDCW), TT
     TT_X(OffsetViewportOrgEx), TT_X(GetWindowExtEx), TT_X(GetViewportExtEx), TT_X(SetWindowExtEx), TT_X(SetViewportExtEx), TT_X(ScaleViewportExtEx),
     TT_X(ScaleWindowExtEx), TT_X(GetWorldTransform), TT_X(GetTransform), TT_X(SetWorldTransform), TT_X(ModifyWorldTransform), TT_X(CombineTransform),
     TT_X(GetDeviceCaps), TT_X(SelectObject), TT_X(GetCurrentObject), TT_X(SelectPalette), TT_X(RealizePalette), TT_X(GetSystemPaletteEntries),
-    TT_X(GetSystemPaletteUse), TT_X(GetNearestColor))
+    TT_X(GetNearestColor))
