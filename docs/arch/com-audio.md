@@ -169,6 +169,10 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
   and effect chain changes (`SetEffectChain`, `SetOutputVoices` re-locking effects) from another
   thread wait until the callback or effect of that voice/callback returns, as on Windows; from the
   callback itself they do not wait. The engine re-checks the voice and its queue after each callback.
+  App code still called under the lock (it only delays other XAudio2 callers): XAPO `SetParameters`/
+  `GetParameters` (`SetEffectParameters`, `CommitChanges`, `GetEffectParameters`), `LockForProcess`/
+  `UnlockForProcess`/`Release` (effect chain changes, `DestroyVoice`, voices freed at the end of a pass); if
+  that code waits for a running callback (lock held recursively) the wait is skipped with a FIXME.
 
 ## DirectSound
 

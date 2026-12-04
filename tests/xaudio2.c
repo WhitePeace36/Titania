@@ -1996,6 +1996,40 @@ static DWORD WINAPI sfx_set(void *arg)
     sfx_ret = 1;
     return 0;
 }
+/* review 238 L1: app code under the engine lock (an XAPO's UnlockForProcess from SetEffectChain) calls
+ * UnregisterForCallbacks for an engine callback that runs: the lock is held twice, so waiting would hang
+ * the caller and the engine thread for good; it must return */
+static volatile LONG rx_unreg, rx_done;
+static IXAudio2 *rx_xa;
+static void WINAPI rx_unlock(IXAPO *This)
+{
+    (void)This;
+    if (InterlockedExchange(&rx_unreg, 0)) { IXAudio2_UnregisterForCallbacks(rx_xa, &ucb_cb); rx_done = 1; }
+}
+static IXAPOVtbl rx_vtbl;
+static IXAPO rx = { &rx_vtbl };
+static DWORD WINAPI rx_set(void *arg)
+{
+    IXAudio2SourceVoice_SetEffectChain((IXAudio2SourceVoice *)arg, NULL);
+    return 0;
+}
+/* review 238 L2: DestroyVoice while the first effect of a chain runs: the effects after it get no Process */
+static volatile LONG nx_calls;
+static void WINAPI nx_process(IXAPO *This, UINT32 ni, const XAPO_PROCESS_BUFFER_PARAMETERS *in, UINT32 no, XAPO_PROCESS_BUFFER_PARAMETERS *out, BOOL en)
+{
+    (void)This; (void)ni; (void)no; (void)en;
+    InterlockedIncrement(&nx_calls);
+    out->ValidFrameCount = in->ValidFrameCount;
+}
+static IXAPOVtbl nx_vtbl;
+static IXAPO nx = { &nx_vtbl };
+static volatile LONG nx_ret;
+static DWORD WINAPI nx_destroy(void *arg)
+{
+    IXAudio2SourceVoice_DestroyVoice((IXAudio2SourceVoice *)arg);
+    nx_ret = 1;
+    return 0;
+}
 /* a thread that blocks until `ret`, while `out` must not be set before it: checks both, then frees */
 static void blocked_until(HANDLE t, volatile LONG *ret, HANDLE ev, volatile LONG *ret_out, const char *what)
 {
@@ -2106,6 +2140,69 @@ static void test_callbacks_unlocked(IXAudio2 *xa)
     CHECK(le_settle(3));
     CHECK(ucb_after == 0);
     CloseHandle(ucb_ev);
+
+    /* 5. the same from app code the engine calls under its lock (held recursively): no wait, no hang */
+    rx_vtbl = tap_vtbl;
+    rx_vtbl.UnlockForProcess = rx_unlock;
+    rx_xa = xa;
+    XAUDIO2_EFFECT_DESCRIPTOR rd = { (IUnknown *)&rx, TRUE, 2 };
+    XAUDIO2_EFFECT_CHAIN rch = { 1, &rd };
+    IXAudio2SourceVoice *rv = NULL;
+    CHECK(IXAudio2_CreateSourceVoice(xa, &rv, &life_fmt, 0, 2.0f, NULL, NULL, &rch) == S_OK && rv);
+    if (rv) {
+        ucb_block = ucb_in = ucb_out = ucb_gone = ucb_after = 0;
+        rx_unreg = 1; rx_done = 0;
+        ucb_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+        CHECK(IXAudio2_RegisterForCallbacks(xa, &ucb_cb) == S_OK);
+        ucb_block = 1;
+        CHECK(wait_for(&ucb_in, 1, 2000));
+        t = CreateThread(NULL, 0, rx_set, rv, 0, NULL);
+        if (WaitForSingleObject(t, 2000) != WAIT_OBJECT_0) {   /* the watchdog: a deadlock cannot be undone */
+            printf("FAIL: deadlock: UnregisterForCallbacks from UnlockForProcess (engine lock held twice)\n");
+            fflush(stdout);
+            TerminateProcess(GetCurrentProcess(), 1);
+        }
+        CloseHandle(t);
+        CHECK(rx_done && !rx_unreg);
+        SetEvent(ucb_ev);   /* the callback ends; the engine runs on */
+        CHECK(wait_for(&ucb_out, 1, 3000));
+        ucb_gone = 1;
+        CHECK(le_settle(3));
+        CHECK(ucb_after == 0);
+        XAUDIO2_VOICE_DETAILS vd = { 0 };
+        IXAudio2SourceVoice_GetVoiceDetails(rv, &vd);   /* the engine lock is free again */
+        CHECK(vd.InputChannels == life_fmt.nChannels);
+        IXAudio2SourceVoice_DestroyVoice(rv);
+        CloseHandle(ucb_ev);
+    }
+
+    /* 6. DestroyVoice from another thread while the first of two effects runs: the second never runs again */
+    nx_vtbl = tap_vtbl;
+    nx_vtbl.Process = nx_process;
+    XAUDIO2_EFFECT_DESCRIPTOR nd[2] = { { (IUnknown *)&lx, TRUE, 2 }, { (IUnknown *)&nx, TRUE, 2 } };
+    XAUDIO2_EFFECT_CHAIN nch = { 2, nd };
+    IXAudio2SourceVoice *nv = NULL;
+    CHECK(IXAudio2_CreateSourceVoice(xa, &nv, &life_fmt, 0, 2.0f, NULL, NULL, &nch) == S_OK && nv);
+    if (nv) {
+        IXAudio2SourceVoice_SubmitSourceBuffer(nv, &life_loop, NULL);
+        IXAudio2SourceVoice_Start(nv, 0, XAUDIO2_COMMIT_NOW);
+        CHECK(wait_for(&nx_calls, 2, 2000));   /* the chain runs */
+        lx_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+        lx_in = lx_out = nx_ret = 0;
+        lx_block = 1;
+        CHECK(wait_for(&lx_in, 1, 2000));
+        LONG n = nx_calls;   /* the second effect of this pass has not run yet */
+        t = CreateThread(NULL, 0, nx_destroy, nv, 0, NULL);
+        Sleep(100);
+        CHECK(!nx_ret);   /* DestroyVoice waits for the running chain */
+        SetEvent(lx_ev);
+        CHECK(WaitForSingleObject(t, 3000) == WAIT_OBJECT_0);
+        CloseHandle(t);
+        CHECK(nx_ret && lx_out);
+        if (nx_calls != n) printf("FAIL: the next effect ran %ld times for a destroyed voice\n", nx_calls - n);
+        CHECK(nx_calls == n);
+        CloseHandle(lx_ev);
+    }
     DeleteCriticalSection(&cbl_cs);
 }
 

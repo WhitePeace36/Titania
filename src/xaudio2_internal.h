@@ -373,9 +373,23 @@ struct Pending {
     bool dropped;
     std::function<void()> f;
 };
+/* the recursive engine lock and its owner's recursion depth (changed only by the owner, under the lock):
+ * wait_idle can only drop a lock held once */
+struct EngineLock {
+    pthread_mutex_t m;
+    int depth = 0;
+};
+class EngineHold {
+    EngineLock &l_;
+public:
+    explicit EngineHold(EngineLock &l) : l_(l) { pthread_mutex_lock(&l_.m); l_.depth++; }
+    ~EngineHold() { l_.depth--; pthread_mutex_unlock(&l_.m); }
+    EngineHold(const EngineHold &) = delete;
+    EngineHold &operator=(const EngineHold &) = delete;
+};
 class Engine {
 public:
-    pthread_mutex_t lock;
+    EngineLock lock;
     std::vector<Voice *> voices;   /* creation order */
     Voice *master = nullptr;
     std::vector<IXAudio2EngineCallback *> cbs;
@@ -410,7 +424,7 @@ public:
         pthread_mutexattr_t a;
         pthread_mutexattr_init(&a);
         pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-        pthread_mutex_init(&lock, &a);
+        pthread_mutex_init(&lock.m, &a);
         pthread_mutexattr_destroy(&a);
         wake = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
         thread = api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(
@@ -418,7 +432,7 @@ public:
                 Engine *e = (Engine *)p;
                 e->run();
                 bool own;
-                { tt::ScopedLock l(e->lock); own = e->self_delete; }
+                { EngineHold l(e->lock); own = e->self_delete; }
                 if (own) delete e;   /* else the owner waits for this thread, then frees the engine */
                 return 0;
             }, this, 0, &thread_id);
@@ -430,7 +444,7 @@ public:
     void close()
     {
         if (api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == thread_id) {
-            tt::ScopedLock l(lock);
+            EngineHold l(lock);
             quit = self_delete = true;
             return;
         }
@@ -438,7 +452,7 @@ public:
     }
     ~Engine()
     {
-        { tt::ScopedLock l(lock); quit = true; }
+        { EngineHold l(lock); quit = true; }
         if (!self_delete) {
             api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(wake);
             api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(thread, 0xFFFFFFFF /* INFINITE */);
@@ -447,7 +461,7 @@ public:
         close_h(thread);
         while (!voices.empty()) destroy(voices.back(), true);
         close_h(wake);
-        pthread_mutex_destroy(&lock);
+        pthread_mutex_destroy(&lock.m);
     }
 
     /* runs f now, or keeps it for CommitChanges(opset) */
@@ -459,7 +473,7 @@ public:
     }
     HRESULT commit(UINT32 opset)
     {
-        tt::ScopedLock l(lock);
+        EngineHold l(lock);
         std::vector<Pending> due, keep;
         for (Pending &p : pending) (opset == 0 /* XAUDIO2_COMMIT_ALL */ || p.opset == opset ? due : keep).push_back(std::move(p));
         pending.swap(keep);
@@ -484,9 +498,12 @@ public:
     /* engine thread, lock held exactly once (run()): drops the lock around application code f */
     template <class F> void callout(F f)
     {
-        pthread_mutex_unlock(&lock);
+        int d = lock.depth;
+        lock.depth = 0;
+        pthread_mutex_unlock(&lock.m);
         f();
-        pthread_mutex_lock(&lock);
+        pthread_mutex_lock(&lock.m);
+        lock.depth = d;
     }
     void set_busy(const void **slot, const void *obj) { __atomic_store_n(slot, obj, __ATOMIC_RELEASE); }
     void clear_busy(const void **slot)
@@ -507,7 +524,7 @@ public:
         callout([&]() { f(cb); });
         clear_busy(&cb_busy);
     }
-    /* any thread but the engine's, lock held exactly once: returns (locked) once the engine thread
+    /* any thread but the engine's: returns (locked) once the engine thread
      * runs no callback (cbs) / effect (fx) of obj; from the engine thread itself (obj's own callback)
      * it cannot wait and returns at once */
     void wait_idle(const void *obj, bool cbs, bool fx)
@@ -517,13 +534,22 @@ public:
                    (fx && __atomic_load_n(&fx_busy, __ATOMIC_ACQUIRE) == obj);
         };
         if (!obj || !busy() || on_engine_thread()) return;
+        if (lock.depth > 1) {
+            /* held recursively (app code run under the lock, e.g. an XAPO's SetParameters or
+             * UnlockForProcess, called back in): unlocking once leaves the lock held, the engine thread
+             * could never take it back after the callback, and both would hang for good (review 238 L1) */
+            TT_FIXME("xaudio2: wait for a running callback with the engine lock held recursively; not waiting\n");
+            return;
+        }
         busy_waiters++;
         while (busy()) {
             pthread_mutex_lock(&busy_mx);
-            pthread_mutex_unlock(&lock);
+            lock.depth = 0;
+            pthread_mutex_unlock(&lock.m);
             while (busy()) pthread_cond_wait(&busy_cv, &busy_mx);
             pthread_mutex_unlock(&busy_mx);
-            pthread_mutex_lock(&lock);   /* the engine may have started another one meanwhile */
+            pthread_mutex_lock(&lock.m);   /* the engine may have started another one meanwhile */
+            lock.depth = 1;
         }
         busy_waiters--;
     }

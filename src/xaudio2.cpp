@@ -254,7 +254,7 @@ void release_fx(Voice *v)
  * callback of the voice still running (VoiceImpl::DestroyVoice, wait_idle). */
 void Engine::destroy(Voice *v, bool force)
 {
-    tt::ScopedLock l(lock);
+    EngineHold l(lock);
     if (v->dead) return;
     if (!force && used_as_output(v)) { tt_log("xaudio2: DestroyVoice on a voice other voices still send to; ignored\n"); return; }
     if (!force && v->kind == MASTER) for (Voice *o : voices) if (o != v) { tt_log("xaudio2: DestroyVoice on the mastering voice while other voices exist; ignored\n"); return; }
@@ -297,7 +297,7 @@ void Engine::apply_fx(Voice *v, std::vector<float> *&buf, UINT32 frames, UINT32 
 {
     if (v->fx.empty()) return;
     set_busy(&fx_busy, v);
-    for (size_t i = 0; i < v->fx.size() && !quit; i++) {
+    for (size_t i = 0; i < v->fx.size() && !quit && !v->dead; i++) {   /* DestroyVoice meanwhile: the rest of the chain is skipped (review 238 L2) */
         Fx &f = v->fx[i];
         std::vector<float> *outb = buf == &v->a ? &v->b : &v->a;
         XAPO_PROCESS_BUFFER_PARAMETERS in = { buf->data(), 1 /* XAPO_BUFFER_VALID */, frames }, out;
@@ -626,12 +626,12 @@ void Engine::run()
         HANDLE hs[2] = { wake, nullptr };
         DWORD n = 1;
         {
-            tt::ScopedLock l(lock);
+            EngineHold l(lock);
             if (quit) return;
             if (master && master->event) hs[n++] = master->event;
         }
         wait_multi(n, hs, FALSE, 50);
-        tt::ScopedLock l(lock);
+        EngineHold l(lock);
         if (quit) return;
         if (!running || !master || !master->client || master->lost) continue;
         UINT32 pad = 0;
