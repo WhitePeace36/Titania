@@ -1067,8 +1067,219 @@ static void test_periodic_remove_shutdown(void)
     CHECK(MFRemovePeriodicCallback(pk) == MF_E_NOT_FOUND && MFCancelWorkItem(wkey) == MF_E_NOT_FOUND);
 }
 
+/* ------------------------------------------------------------------ application work queues */
+/* items carry a unit as their state; its index is the item's number, its count the references held */
+typedef struct { IUnknown iface; volatile LONG ref; } Unit;
+static HRESULT WINAPI unit_qi(IUnknown *t, REFIID iid, void **out) { (void)t; (void)iid; *out = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI unit_addref(IUnknown *t) { return InterlockedIncrement(&((Unit *)t)->ref); }
+static ULONG WINAPI unit_release(IUnknown *t) { return InterlockedDecrement(&((Unit *)t)->ref); }
+static IUnknownVtbl unit_vtbl = { unit_qi, unit_addref, unit_release };
+#define NUNITS 1000
+static Unit units[NUNITS];
+static DWORD wq_queue;   /* what the callback's GetParameters names (0: E_NOTIMPL) */
+static volatile LONG wq_inside, wq_overlap, wq_ran, wq_bad_order, wq_next;
+static volatile DWORD wq_thread[NUNITS];
+static HANDLE wq_gate, wq_entered;   /* wq_gate: item 0 waits on it; wq_entered: item 0 started */
+static volatile LONG wq_unlock_hr = 1;
+static HRESULT WINAPI wq_params(IMFAsyncCallback *t, DWORD *f, DWORD *q)
+{
+    (void)t; *f = 0;
+    if (!wq_queue) return E_NOTIMPL;
+    *q = wq_queue;
+    return S_OK;
+}
+static HRESULT WINAPI wq_invoke(IMFAsyncCallback *t, IMFAsyncResult *r)
+{
+    (void)t;
+    Unit *u = (Unit *)IMFAsyncResult_GetStateNoAddRef(r);
+    LONG i = u ? (LONG)(u - units) : -1;
+    if (InterlockedIncrement(&wq_inside) != 1) InterlockedIncrement(&wq_overlap);
+    if (i >= 0 && i < NUNITS) {
+        wq_thread[i] = GetCurrentThreadId();
+        if (InterlockedExchange(&wq_next, i + 1) > i) InterlockedIncrement(&wq_bad_order);   /* ascending */
+    }
+    if (i == 0 && wq_gate) { SetEvent(wq_entered); WaitForSingleObject(wq_gate, 5000); }
+    if (i == 1 && wq_unlock_hr == 2) wq_unlock_hr = MFUnlockWorkQueue(wq_queue);   /* the last unlock from an item of the queue */
+    SwitchToThread();
+    InterlockedDecrement(&wq_inside);
+    InterlockedIncrement(&wq_ran);
+    return S_OK;
+}
+static IMFAsyncCallbackVtbl wq_vtbl = { cb_qi, cb_addref, cb_release, wq_params, wq_invoke };
+static IMFAsyncCallback wq_callback = { &wq_vtbl };
+static void wq_reset(void)
+{
+    for (int i = 0; i < NUNITS; i++) { units[i].iface.lpVtbl = &unit_vtbl; units[i].ref = 1; wq_thread[i] = 0; }
+    wq_inside = wq_overlap = wq_ran = wq_bad_order = wq_next = 0;
+    wq_queue = 0;
+}
+static BOOL wq_wait_ran(LONG n)   /* watchdog: 5 s */
+{
+    DWORD t0 = GetTickCount();
+    while (wq_ran < n && GetTickCount() - t0 < 5000) Sleep(1);
+    return wq_ran == n;
+}
+static DWORD WINAPI unlock_thread(void *p) { return (DWORD)MFUnlockWorkQueue((DWORD)(UINT_PTR)p); }
+/* two items that each wait for the other to start: they only finish if the queue runs them at once */
+static volatile LONG mt_started;
+static DWORD mt_timeout;
+static HRESULT WINAPI mt_invoke(IMFAsyncCallback *t, IMFAsyncResult *r)
+{
+    (void)t; (void)r;
+    InterlockedIncrement(&mt_started);
+    DWORD t0 = GetTickCount();
+    while (mt_started < 2 && GetTickCount() - t0 < mt_timeout) Sleep(1);
+    InterlockedIncrement(&wq_ran);
+    return S_OK;
+}
+static IMFAsyncCallbackVtbl mt_vtbl = { cb_qi, cb_addref, cb_release, cb_params, mt_invoke };
+static IMFAsyncCallback mt_callback = { &mt_vtbl };
+
+static void test_work_queues(void)
+{
+    DWORD q = 0, q2 = 0;
+    wq_reset();
+    CHECK(MFAllocateWorkQueue(NULL) == E_INVALIDARG);
+    CHECK(MFAllocateWorkQueueEx(MF_STANDARD_WORKQUEUE, NULL) == E_INVALIDARG);
+    CHECK(MFAllocateWorkQueue(&q) == S_OK && (q & 0xFFFF0000) && q != 0xFFFFFFFF);   /* MFASYNC_CALLBACK_QUEUE_PRIVATE_MASK */
+    CHECK(MFAllocateWorkQueue(&q2) == S_OK && q2 != q && (q2 & 0xFFFF0000));
+    CHECK(MFUnlockWorkQueue(q2) == S_OK);
+
+    /* a private queue runs its items one at a time, first in first out */
+    for (int i = 0; i < NUNITS; i++) CHECK(MFPutWorkItem(q, &wq_callback, &units[i].iface) == S_OK);
+    CHECK(wq_wait_ran(NUNITS));
+    CHECK(wq_overlap == 0 && wq_bad_order == 0 && wq_next == NUNITS);
+    Sleep(20);
+    int held = 0;
+    for (int i = 0; i < NUNITS; i++) held += units[i].ref != 1;
+    CHECK(held == 0);   /* every result (and so its state) released */
+
+    /* deterministic: while item 0 blocks, item 1 waits for it */
+    wq_reset();
+    wq_gate = CreateEventW(NULL, TRUE, FALSE, NULL);
+    wq_entered = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(MFPutWorkItem(q, &wq_callback, &units[0].iface) == S_OK);
+    CHECK(WaitForSingleObject(wq_entered, 5000) == WAIT_OBJECT_0);
+    CHECK(MFPutWorkItem2(q, 1, &wq_callback, &units[1].iface) == S_OK);
+    Sleep(100);
+    CHECK(wq_ran == 0 && wq_thread[1] == 0);
+    SetEvent(wq_gate);
+    CHECK(wq_wait_ran(2) && wq_overlap == 0 && wq_bad_order == 0);
+    /* MFPutWorkItemEx/Ex2 with an application result, and MFInvokeCallback through GetParameters' queue */
+    IMFAsyncResult *r = NULL;
+    CHECK(MFCreateAsyncResult(NULL, &wq_callback, &units[2].iface, &r) == S_OK);
+    CHECK(MFPutWorkItemEx(q, NULL) == E_INVALIDARG);
+    CHECK(MFPutWorkItemEx(q, r) == S_OK && wq_wait_ran(3) && wq_bad_order == 0);
+    IMFAsyncResult_Release(r);
+    CHECK(MFCreateAsyncResult(NULL, &wq_callback, &units[3].iface, &r) == S_OK);
+    CHECK(MFPutWorkItemEx2(q, -1, r) == S_OK && wq_wait_ran(4) && wq_bad_order == 0);
+    IMFAsyncResult_Release(r);
+
+    /* lock counting: the queue lives until the last unlock */
+    CHECK(MFLockWorkQueue(q) == S_OK && MFLockWorkQueue(q) == S_OK);
+    CHECK(MFUnlockWorkQueue(q) == S_OK && MFUnlockWorkQueue(q) == S_OK);
+    CHECK(MFPutWorkItem(q, &wq_callback, &units[4].iface) == S_OK && wq_wait_ran(5));
+    CHECK(MFLockWorkQueue(MFASYNC_CALLBACK_QUEUE_STANDARD) == S_OK && MFUnlockWorkQueue(MFASYNC_CALLBACK_QUEUE_STANDARD) == S_OK);
+    CHECK(MFLockWorkQueue(MFASYNC_CALLBACK_QUEUE_MULTITHREADED) == S_OK && MFUnlockWorkQueue(MFASYNC_CALLBACK_QUEUE_MULTITHREADED) == S_OK);
+    CHECK(MFLockWorkQueue(0x9999) == MF_E_INVALID_WORKQUEUE && MFUnlockWorkQueue(0x9999) == MF_E_INVALID_WORKQUEUE);
+    CHECK(MFLockWorkQueue(0xFFFF0000) == MF_E_INVALID_WORKQUEUE);
+
+    /* the last unlock: waits for the running item, drops the pending ones (released, never called) */
+    wq_reset();
+    ResetEvent(wq_gate); ResetEvent(wq_entered);
+    CHECK(MFPutWorkItem(q, &wq_callback, &units[0].iface) == S_OK);
+    CHECK(WaitForSingleObject(wq_entered, 5000) == WAIT_OBJECT_0);
+    CHECK(MFPutWorkItem(q, &wq_callback, &units[1].iface) == S_OK && MFPutWorkItem(q, &wq_callback, &units[2].iface) == S_OK);
+    HANDLE th = CreateThread(NULL, 0, unlock_thread, (void *)(UINT_PTR)q, 0, NULL);
+    CHECK(WaitForSingleObject(th, 100) == WAIT_TIMEOUT);   /* item 0 still runs */
+    CHECK(units[1].ref == 1 && units[2].ref == 1);         /* already dropped */
+    SetEvent(wq_gate);
+    DWORD code = 1;
+    CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(th, &code) && code == S_OK);
+    CloseHandle(th);
+    CHECK(wq_ran == 1);
+    Sleep(100);
+    CHECK(wq_ran == 1 && wq_thread[1] == 0 && wq_thread[2] == 0);
+    CHECK(MFPutWorkItem(q, &wq_callback, &units[3].iface) == MF_E_INVALID_WORKQUEUE && units[3].ref == 1);
+    CHECK(MFUnlockWorkQueue(q) == MF_E_INVALID_WORKQUEUE && MFLockWorkQueue(q) == MF_E_INVALID_WORKQUEUE);
+    CHECK(MFPutWorkItem(q2, &wq_callback, &units[3].iface) == MF_E_INVALID_WORKQUEUE);
+    CHECK(MFAllocateWorkQueue(&q2) == S_OK && q2 != q);   /* a freed id is not handed out again at once */
+
+    /* the last unlock from an item of the queue itself returns (no wait for itself) */
+    wq_reset();
+    wq_unlock_hr = 2; wq_queue = q2;
+    CHECK(MFPutWorkItem(q2, &wq_callback, &units[0].iface) == S_OK && MFPutWorkItem(q2, &wq_callback, &units[1].iface) == S_OK);
+    CHECK(wq_wait_ran(2) && wq_unlock_hr == S_OK);
+    CHECK(MFPutWorkItem(q2, &wq_callback, &units[2].iface) == MF_E_INVALID_WORKQUEUE);
+    /* MFInvokeCallback naming a destroyed queue falls back to the standard queue */
+    CHECK(MFCreateAsyncResult(NULL, &wq_callback, &units[2].iface, &r) == S_OK);
+    CHECK(MFInvokeCallback(r) == S_OK && wq_wait_ran(3));
+    IMFAsyncResult_Release(r);
+    wq_queue = 0;
+
+    /* MF_MULTITHREADED_WORKQUEUE runs its items at once */
+    DWORD mq = 0;
+    wq_reset(); mt_started = 0; mt_timeout = 5000;
+    CHECK(MFAllocateWorkQueueEx(MF_MULTITHREADED_WORKQUEUE, &mq) == S_OK && (mq & 0xFFFF0000));
+    CHECK(MFPutWorkItem(mq, &mt_callback, NULL) == S_OK && MFPutWorkItem(mq, &mt_callback, NULL) == S_OK);
+    CHECK(wq_wait_ran(2) && mt_started == 2);
+    CHECK(MFUnlockWorkQueue(mq) == S_OK && MFPutWorkItem(mq, &mt_callback, NULL) == MF_E_INVALID_WORKQUEUE);
+    /* its last unlock waits for a running item too */
+    wq_reset();
+    ResetEvent(wq_gate); ResetEvent(wq_entered);
+    CHECK(MFAllocateWorkQueueEx(MF_MULTITHREADED_WORKQUEUE, &mq) == S_OK);
+    CHECK(MFPutWorkItem(mq, &wq_callback, &units[0].iface) == S_OK);
+    CHECK(WaitForSingleObject(wq_entered, 5000) == WAIT_OBJECT_0);
+    th = CreateThread(NULL, 0, unlock_thread, (void *)(UINT_PTR)mq, 0, NULL);
+    CHECK(WaitForSingleObject(th, 100) == WAIT_TIMEOUT);
+    SetEvent(wq_gate);
+    code = 1;
+    CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(th, &code) && code == S_OK && wq_ran == 1);
+    CloseHandle(th);
+    CHECK(MFPutWorkItem(mq, &wq_callback, &units[1].iface) == MF_E_INVALID_WORKQUEUE && units[1].ref == 1);
+    /* the same on a standard queue never overlaps: the second only starts after the first gave up */
+    wq_reset(); mt_started = 0; mt_timeout = 300;
+    CHECK(MFAllocateWorkQueueEx(MF_STANDARD_WORKQUEUE, &mq) == S_OK);
+    CHECK(MFPutWorkItem(mq, &mt_callback, NULL) == S_OK && MFPutWorkItem(mq, &mt_callback, NULL) == S_OK);
+    Sleep(150);
+    CHECK(mt_started == 1);
+    CHECK(wq_wait_ran(2) && mt_started == 2);
+    CHECK(MFUnlockWorkQueue(mq) == S_OK);
+    /* an unknown type is a standard queue */
+    CHECK(MFAllocateWorkQueueEx((MFASYNC_WORKQUEUE_TYPE)-1, &mq) == S_OK && MFUnlockWorkQueue(mq) == S_OK);
+    CHECK(MFAllocateWorkQueueEx((MFASYNC_WORKQUEUE_TYPE)99, &mq) == S_OK && MFUnlockWorkQueue(mq) == S_OK);
+
+    /* MF_WINDOW_WORKQUEUE: one thread of its own with a message queue; MFInvokeCallback and scheduled
+       items go to the queue GetParameters names */
+    DWORD wnd = 0;
+    wq_reset();
+    CHECK(MFAllocateWorkQueueEx(MF_WINDOW_WORKQUEUE, &wnd) == S_OK && (wnd & 0xFFFF0000));
+    CHECK(MFPutWorkItem(wnd, &wq_callback, &units[0].iface) == S_OK && wq_wait_ran(1));
+    DWORD wtid = wq_thread[0];
+    CHECK(wtid && wtid != GetCurrentThreadId());
+    wq_queue = wnd;
+    CHECK(MFCreateAsyncResult(NULL, &wq_callback, &units[1].iface, &r) == S_OK);
+    CHECK(MFInvokeCallback(r) == S_OK && wq_wait_ran(2) && wq_thread[1] == wtid);
+    IMFAsyncResult_Release(r);
+    MFWORKITEM_KEY key = 0;
+    CHECK(MFScheduleWorkItem(&wq_callback, &units[2].iface, 0, &key) == S_OK && wq_wait_ran(3) && wq_thread[2] == wtid);
+    CHECK(MFScheduleWorkItem(&wq_callback, &units[3].iface, -10000, &key) == S_OK);
+    CHECK(MFCancelWorkItem(key) == S_OK && MFCancelWorkItem(key) == MF_E_NOT_FOUND);
+    CHECK(MFCancelWorkItem(0) == MF_E_NOT_FOUND && MFCancelWorkItem(~(MFWORKITEM_KEY)0) == MF_E_NOT_FOUND);
+    Sleep(50);
+    CHECK(wq_ran == 3 && wq_thread[3] == 0 && units[3].ref == 1);
+    wq_queue = 0;
+    for (int i = 4; i < 8; i++) CHECK(MFPutWorkItem(wnd, &wq_callback, &units[i].iface) == S_OK);
+    CHECK(wq_wait_ran(7) && wq_overlap == 0 && wq_bad_order == 0 && wq_thread[7] == wtid);
+    CHECK(PostThreadMessageW(wtid, WM_NULL, 0, 0));   /* the thread has a message queue */
+    CHECK(MFUnlockWorkQueue(wnd) == S_OK && MFPutWorkItem(wnd, &wq_callback, &units[8].iface) == MF_E_INVALID_WORKQUEUE);
+    CloseHandle(wq_gate); CloseHandle(wq_entered);
+    wq_gate = wq_entered = NULL;
+}
+
 static void test_work_items(void)
 {
+    test_work_queues();
     test_app_results();
     test_periodic_remove_shutdown();
     DWORD period = 0;

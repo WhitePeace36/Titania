@@ -4,11 +4,13 @@
  * media events, MFT registration in the registry, the legacy IMediaBuffer wrapper; propsys's
  * PropVariantTo* conversions. The source reader (mfreadwrite) is src/mfreader.cpp.
  *
- * Work items run on threads from the thread pool (Windows threads), as MF's standard queues do.
+ * Work items run on threads from the thread pool (Windows threads), as MF's standard queues do; private
+ * queues serialise their items on it (see "work queues allocated by the application").
  */
 #include "mf.h"
 #include <pthread.h>
 #include <math.h>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -303,6 +305,7 @@ IMFAsyncCallback_ *result_callback(IMFAsyncResult_ *r)
     }
     return ((MFASYNCRESULT_ *)r)->pCallback;
 }
+void invoke_async(IMFAsyncResult_ *r);
 void invoke_result(void *p)
 {
     IMFAsyncResult_ *r = (IMFAsyncResult_ *)p;
@@ -319,7 +322,7 @@ ULONG WINAPI Sample::Release()
     IMFAsyncResult_ *r = nullptr;
     if (n == tracked_refs_) { r = tracked_result_; tracked_result_ = nullptr; tracked_refs_ = 0; }
     pthread_mutex_unlock(&lock_);
-    if (r) tt_mf_queue_work(invoke_result, r);   /* the work item owns the result (and so the sample) */
+    if (r) invoke_async(r);   /* the work item owns the result (and so the sample) */
     return n;
 }
 HRESULT Sample::set_allocator(IMFAsyncCallback_ *cb, tt::IUnknown *state)
@@ -336,16 +339,134 @@ ULONG WINAPI TrackedIface::AddRef() { return s->AddRef(); }
 ULONG WINAPI TrackedIface::Release() { return s->Release(); }
 HRESULT WINAPI TrackedIface::SetAllocator(IMFAsyncCallback_ *cb, tt::IUnknown *state) { return s->set_allocator(cb, state); }
 
-/* work queues allocated by the application; the standard ones always exist */
+/* ------------------------------------------------------------------ work queues allocated by the application
+ * The standard queues (MFASYNC_CALLBACK_QUEUE_*) are the thread pool. MF_STANDARD_WORKQUEUE runs its items
+ * one at a time in FIFO order, as the single thread of a Windows work queue does: a put on an idle queue
+ * queues one drain job on the pool, which runs the items until the queue is empty (no thread per queue).
+ * MF_WINDOW_WORKQUEUE is a thread of its own with a message loop (windows created in an item get their
+ * messages); MF_MULTITHREADED_WORKQUEUE is the pool. MFLockWorkQueue/MFUnlockWorkQueue count; the last
+ * unlock destroys the queue: pending items are released without a call, running ones are waited for
+ * (except the caller's own), and later puts fail with MF_E_INVALID_WORKQUEUE. */
+enum { WQ_STANDARD = 0, WQ_WINDOW = 1, WQ_MULTITHREADED = 2 };
+struct UserQueue {
+    DWORD id;
+    int type;
+    int locks = 1;            /* under queues_lock */
+    int refs = 1;             /* the table's, each drain job's/the window thread's, each put in progress */
+    pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t idle = PTHREAD_COND_INITIALIZER;
+    std::deque<IMFAsyncResult_ *> items;
+    int running = 0;          /* items being called (a serial queue: 0 or 1) */
+    bool draining = false, dead = false;
+    HANDLE wake = nullptr;    /* window queues: auto-reset event */
+};
 pthread_mutex_t queues_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<DWORD> user_queues;
-DWORD next_queue = 0x100;
-bool queue_valid(DWORD q)
+std::vector<UserQueue *> user_queues;
+DWORD next_queue = 0x10000;   /* private queues have bits in MFASYNC_CALLBACK_QUEUE_PRIVATE_MASK (0xFFFF0000) */
+__thread UserQueue *current_queue;   /* the queue whose item this thread runs */
+
+struct Win32 {
+    HANDLE (WINAPI *CreateEventW)(void *, BOOL, BOOL, const WCHAR *);
+    BOOL (WINAPI *SetEvent)(HANDLE);
+    BOOL (WINAPI *CloseHandle)(HANDLE);
+    DWORD (WINAPI *MsgWaitForMultipleObjectsEx)(DWORD, const HANDLE *, DWORD, DWORD, DWORD);
+    BOOL (WINAPI *PeekMessageW)(void *, void *, UINT, UINT, UINT);
+    BOOL (WINAPI *TranslateMessage)(const void *);
+    LRESULT (WINAPI *DispatchMessageW)(const void *);
+};
+const Win32 &w32()
 {
-    if (q <= 7 || q == 0xFFFFFFFF /* MFASYNC_CALLBACK_QUEUE_ALL */) return true;
+    static const Win32 w = {
+        (decltype(Win32::CreateEventW))tt_builtin_lookup("kernel32", "CreateEventW"),
+        (decltype(Win32::SetEvent))tt_builtin_lookup("kernel32", "SetEvent"),
+        (decltype(Win32::CloseHandle))tt_builtin_lookup("kernel32", "CloseHandle"),
+        (decltype(Win32::MsgWaitForMultipleObjectsEx))tt_builtin_lookup("user32", "MsgWaitForMultipleObjectsEx"),
+        (decltype(Win32::PeekMessageW))tt_builtin_lookup("user32", "PeekMessageW"),
+        (decltype(Win32::TranslateMessage))tt_builtin_lookup("user32", "TranslateMessage"),
+        (decltype(Win32::DispatchMessageW))tt_builtin_lookup("user32", "DispatchMessageW"),
+    };
+    return w;
+}
+
+void unref_queue(UserQueue *q)
+{
+    if (__atomic_sub_fetch(&q->refs, 1, __ATOMIC_ACQ_REL)) return;
+    if (q->wake) w32().CloseHandle(q->wake);
+    pthread_cond_destroy(&q->idle);
+    delete q;
+}
+/* the queue with this id, referenced; nullptr if there is none */
+UserQueue *find_queue(DWORD id)
+{
     tt::ScopedLock l(queues_lock);
-    for (DWORD u : user_queues) if (u == q) return true;
-    return false;
+    for (UserQueue *q : user_queues)
+        if (q->id == id) { __atomic_add_fetch(&q->refs, 1, __ATOMIC_ACQ_REL); return q; }
+    return nullptr;
+}
+/* calls a taken item; the last unlock waits for running ones */
+void call_item(UserQueue *q, IMFAsyncResult_ *r)
+{
+    UserQueue *outer = current_queue;
+    current_queue = q;
+    invoke_result(r);
+    current_queue = outer;
+    tt::ScopedLock l(q->m);
+    q->running--;
+    if (q->dead) pthread_cond_broadcast(&q->idle);
+}
+/* a multithreaded queue's item on the pool: dropped uncalled once the queue is destroyed */
+struct MtItem { UserQueue *q; IMFAsyncResult_ *r; };
+void run_mt(void *p)
+{
+    MtItem *it = (MtItem *)p;
+    UserQueue *q = it->q;
+    IMFAsyncResult_ *r = it->r;
+    delete it;
+    bool dead;
+    {
+        tt::ScopedLock l(q->m);
+        dead = q->dead;
+        if (!dead) q->running++;
+    }
+    if (dead) r->Release(); else call_item(q, r);
+    unref_queue(q);
+}
+/* runs the queue's items one by one; false once the queue is empty or destroyed */
+bool run_one(UserQueue *q)
+{
+    IMFAsyncResult_ *r;
+    {
+        tt::ScopedLock l(q->m);
+        if (q->dead || q->items.empty()) { q->draining = false; return false; }
+        r = q->items.front();
+        q->items.pop_front();
+        q->running++;
+    }
+    call_item(q, r);
+    return true;
+}
+void drain_queue(void *p)
+{
+    UserQueue *q = (UserQueue *)p;
+    while (run_one(q)) {}
+    unref_queue(q);
+}
+void window_queue(void *p)
+{
+    UserQueue *q = (UserQueue *)p;
+    const Win32 &w = w32();
+    alignas(8) unsigned char msg[64];   /* MSG */
+    w.PeekMessageW(msg, nullptr, 0, 0, 0);   /* the thread's message queue */
+    for (;;) {
+        while (run_one(q)) {}
+        {
+            tt::ScopedLock l(q->m);
+            if (q->dead) break;
+        }
+        w.MsgWaitForMultipleObjectsEx(1, &q->wake, 0xFFFFFFFF, 0x04FF /* QS_ALLINPUT */, 4 /* MWMO_INPUTAVAILABLE */);
+        while (w.PeekMessageW(msg, nullptr, 0, 0, 1 /* PM_REMOVE */)) { w.TranslateMessage(msg); w.DispatchMessageW(msg); }
+    }
+    unref_queue(q);
 }
 
 }   /* namespace */
@@ -357,6 +478,40 @@ void tt_mf_queue_work(void (*fn)(void *), void *ctx)
     if (!quwi) quwi = (quwi_t)tt_builtin_lookup("kernel32", "QueueUserWorkItem");
     Work *w = new Work{ fn, ctx };
     if (!quwi || !quwi(work_thunk, w, 0)) { fn(ctx); delete w; }
+}
+
+/* queues a result, taking over the caller's reference on success */
+static HRESULT put_result(DWORD queue, IMFAsyncResult_ *r)
+{
+    if (queue <= 7 || queue == 0xFFFFFFFF) { tt_mf_queue_work(invoke_result, r); return S_OK; }
+    UserQueue *q = find_queue(queue);
+    if (!q) return MF_E_INVALID_WORKQUEUE;
+    bool start = false;
+    {
+        tt::ScopedLock l(q->m);
+        if (q->dead) { l.unlock(); unref_queue(q); return MF_E_INVALID_WORKQUEUE; }
+        if (q->type == WQ_MULTITHREADED) {   /* the pool; the job keeps the put's queue reference */
+            l.unlock();
+            tt_mf_queue_work(run_mt, new MtItem{ q, r });
+            return S_OK;
+        }
+        q->items.push_back(r);
+        if (q->type == WQ_STANDARD && !q->draining) { q->draining = start = true; __atomic_add_fetch(&q->refs, 1, __ATOMIC_ACQ_REL); }
+    }
+    if (start) tt_mf_queue_work(drain_queue, q);
+    else if (q->type == WQ_WINDOW) w32().SetEvent(q->wake);
+    unref_queue(q);
+    return S_OK;
+}
+namespace {
+/* MFInvokeCallback and fired timed items: the queue the callback's GetParameters names, else the standard one */
+void invoke_async(IMFAsyncResult_ *r)
+{
+    DWORD flags = 0, queue = 1 /* MFASYNC_CALLBACK_QUEUE_STANDARD */;
+    IMFAsyncCallback_ *cb = result_callback(r);
+    if (!cb || cb->GetParameters(&flags, &queue) < 0) queue = 1;
+    if (put_result(queue, r) < 0) put_result(1, r);   /* not a queue (any more) */
+}
 }
 
 HRESULT tt_mf_create_media_type(IMFMediaType_ **out) { if (!out) return E_POINTER; *out = new MediaType; return S_OK; }
@@ -394,40 +549,88 @@ static WINAPI HRESULT tt_MFInvokeCallback(IMFAsyncResult_ *result)
     if (!result) return E_INVALIDARG;
     if (!result_callback(result)) return E_INVALIDARG;
     result->AddRef();
-    tt_mf_queue_work(invoke_result, result);
+    invoke_async(result);
     return S_OK;
+}
+static WINAPI HRESULT tt_MFPutWorkItemEx(DWORD queue, IMFAsyncResult_ *result)
+{
+    if (!result) return E_INVALIDARG;
+    if (!result_callback(result)) return E_INVALIDARG;
+    result->AddRef();
+    HRESULT hr = put_result(queue, result);
+    if (hr < 0) result->Release();
+    return hr;
 }
 static WINAPI HRESULT tt_MFPutWorkItem(DWORD queue, IMFAsyncCallback_ *cb, tt::IUnknown *state)
 {
     if (!cb) return E_INVALIDARG;
-    if (!queue_valid(queue)) return MF_E_INVALID_WORKQUEUE;
     AsyncResult *r = new AsyncResult(nullptr, cb, state);
-    tt_mf_queue_work(invoke_result, r);
-    return S_OK;
+    HRESULT hr = put_result(queue, r);
+    if (hr < 0) r->Release();
+    return hr;
 }
 static WINAPI HRESULT tt_MFPutWorkItem2(DWORD queue, LONG priority, IMFAsyncCallback_ *cb, tt::IUnknown *state) { (void)priority; return tt_MFPutWorkItem(queue, cb, state); }
-static WINAPI HRESULT tt_MFPutWorkItemEx(DWORD queue, IMFAsyncResult_ *result)
-{
-    if (!result) return E_INVALIDARG;
-    if (!queue_valid(queue)) return MF_E_INVALID_WORKQUEUE;
-    return tt_MFInvokeCallback(result);
-}
-static WINAPI HRESULT tt_MFAllocateWorkQueue(DWORD *queue)
+static WINAPI HRESULT tt_MFAllocateWorkQueueEx(int type, DWORD *queue)
 {
     if (!queue) return E_INVALIDARG;
+    if (type != WQ_WINDOW && type != WQ_MULTITHREADED) type = WQ_STANDARD;
+    UserQueue *q = new UserQueue;
+    q->type = type;
+    if (type == WQ_WINDOW) {
+        q->wake = w32().CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        q->refs++;   /* the thread's */
+        if (!q->wake || !tt_mf_thread(window_queue, q)) { q->refs = 1; unref_queue(q); return E_OUTOFMEMORY; }
+    }
     tt::ScopedLock l(queues_lock);
-    *queue = next_queue++;
-    user_queues.push_back(*queue);
+    for (;;) {   /* skip ids still in use after the counter wrapped */
+        DWORD id = next_queue++;
+        if (next_queue == 0xFFFFFFFF) next_queue = 0x10000;
+        bool used = false;
+        for (UserQueue *u : user_queues) if (u->id == id) { used = true; break; }
+        if (!used) { q->id = id; break; }
+    }
+    user_queues.push_back(q);
+    *queue = q->id;
     return S_OK;
 }
-static WINAPI HRESULT tt_MFAllocateWorkQueueEx(int type, DWORD *queue) { (void)type; return tt_MFAllocateWorkQueue(queue); }
+static WINAPI HRESULT tt_MFAllocateWorkQueue(DWORD *queue) { return tt_MFAllocateWorkQueueEx(WQ_STANDARD, queue); }
+static WINAPI HRESULT tt_MFLockWorkQueue(DWORD queue)
+{
+    if (queue <= 7) return S_OK;
+    tt::ScopedLock l(queues_lock);
+    for (UserQueue *q : user_queues) if (q->id == queue) { q->locks++; return S_OK; }
+    return MF_E_INVALID_WORKQUEUE;
+}
 static WINAPI HRESULT tt_MFUnlockWorkQueue(DWORD queue)
 {
-    tt::ScopedLock l(queues_lock);
-    for (size_t i = 0; i < user_queues.size(); i++) if (user_queues[i] == queue) { user_queues.erase(user_queues.begin() + (long)i); return S_OK; }
-    return queue <= 7 ? S_OK : MF_E_INVALID_WORKQUEUE;
+    if (queue <= 7) return S_OK;
+    UserQueue *q = nullptr;
+    {
+        tt::ScopedLock l(queues_lock);
+        for (size_t i = 0; i < user_queues.size(); i++) {
+            if (user_queues[i]->id != queue) continue;
+            if (--user_queues[i]->locks) return S_OK;
+            q = user_queues[i];
+            user_queues.erase(user_queues.begin() + (long)i);
+            break;
+        }
+    }
+    if (!q) return MF_E_INVALID_WORKQUEUE;
+    std::deque<IMFAsyncResult_ *> dropped;
+    {
+        tt::ScopedLock l(q->m);
+        q->dead = true;
+        dropped.swap(q->items);
+        if (q->wake) w32().SetEvent(q->wake);
+    }
+    for (IMFAsyncResult_ *r : dropped) r->Release();
+    {
+        tt::ScopedLock l(q->m);
+        while (q->running > (current_queue == q ? 1 : 0)) pthread_cond_wait(&q->idle, &q->m);   /* not for itself */
+    }
+    unref_queue(q);   /* the table's */
+    return S_OK;
 }
-static WINAPI HRESULT tt_MFLockWorkQueue(DWORD queue) { return queue_valid(queue) ? S_OK : MF_E_INVALID_WORKQUEUE; }
 static WINAPI HRESULT tt_MFPutWorkItemEx2(DWORD queue, LONG priority, IMFAsyncResult_ *result) { (void)priority; return tt_MFPutWorkItemEx(queue, result); }
 
 /* ------------------------------------------------------------------ scheduled, waiting and periodic items
@@ -505,7 +708,7 @@ void fire_item(TimedItem *it, bool wait)
     if (wait) tp().close_wait(it->tp); else tp().close_timer(it->tp);   /* asynchronous, safe in the callback */
     IMFAsyncResult_ *r = it->r;
     it->r = nullptr;
-    tt_mf_queue_work(invoke_result, r);
+    invoke_async(r);
     free_item(it);
 }
 void release_periodic(TimedItem *it)
@@ -610,7 +813,7 @@ static HRESULT cancel_item(bool (*match)(const TimedItem *, ULONGLONG), ULONGLON
         IMFAsyncResult_ *r = it->r;
         it->r = nullptr;
         r->SetStatus(MF_E_OPERATION_CANCELLED_);
-        tt_mf_queue_work(invoke_result, r);
+        invoke_async(r);
     }
     drop_item(it);
     return S_OK;
@@ -711,7 +914,7 @@ public:
             waiting_ = new AsyncResult(nullptr, cb, state);
             r = complete_locked();
         }
-        if (r) tt_mf_queue_work(invoke_result, r);
+        if (r) invoke_async(r);
         return S_OK;
     }
     HRESULT WINAPI EndGetEvent(IMFAsyncResult_ *result, IMFMediaEvent_ **ev) override
@@ -736,7 +939,7 @@ public:
             pthread_cond_broadcast(&c_);
             r = complete_locked();
         }
-        if (r) tt_mf_queue_work(invoke_result, r);
+        if (r) invoke_async(r);
         return S_OK;
     }
     HRESULT WINAPI QueueEventParamVar(MediaEventType type, const GUID &ext, HRESULT status, const PROPVARIANT *value) override
@@ -766,7 +969,7 @@ public:
             r = waiting_; waiting_ = nullptr;
             pthread_cond_broadcast(&c_);
         }
-        if (r) { r->status = MF_E_SHUTDOWN; tt_mf_queue_work(invoke_result, r); }
+        if (r) { r->status = MF_E_SHUTDOWN; invoke_async(r); }
         return S_OK;
     }
 };
