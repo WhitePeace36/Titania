@@ -260,7 +260,16 @@ static pthread_mutex_t exit_lock = PTHREAD_MUTEX_INITIALIZER;
 static CDECL vfn tt__onexit(vfn f) { pthread_mutex_lock(&exit_lock); if (n_exit_fns < 256) exit_fns[n_exit_fns++] = f; pthread_mutex_unlock(&exit_lock); return f; }
 static CDECL int tt_atexit(vfn f) { return tt__onexit(f) ? 0 : -1; }
 static CDECL int tt__crt_atexit(vfn f) { return tt_atexit(f); }
-static CDECL int tt__crt_at_quick_exit(vfn f) { (void)f; return 0; }
+/* at_quick_exit (the header's inline calls _crt_at_quick_exit): quick_exit runs these, newest first, and nothing else */
+static vfn quick_exit_fns[32]; static int n_quick_exit_fns;   /* the C standard's minimum is 32 */
+static CDECL int tt__crt_at_quick_exit(vfn f)
+{
+    if (!f) return -1;
+    pthread_mutex_lock(&exit_lock);
+    int r = n_quick_exit_fns < 32 ? (quick_exit_fns[n_quick_exit_fns++] = f, 0) : -1;
+    pthread_mutex_unlock(&exit_lock);
+    return r;
+}
 static void run_exit_fns(void)
 {
     for (;;) {
@@ -276,8 +285,20 @@ static CDECL void tt__c_exit(void) { fflush(NULL); }
 /* exit flushes the streams and waits for a slow reader as long as it takes, as on Windows; everything after
  * that is under the exit watchdog */
 static CDECL void __attribute__((noreturn)) tt_exit(int c) { run_exit_fns(); { extern void tt_crt_flush_all_exit(int mode); tt_crt_flush_all_exit(0); } tt_exit_process(c); }
+/* _exit and _Exit (C99, the same in ucrtbase): the process ends at once with the code, no atexit functions, no flush of
+ * the program's streams (bug: _Exit was missing; the unimplemented-import stub returned and the caller hit its int3) */
 static CDECL void __attribute__((noreturn)) tt__exit(int c) { tt_exit_process(c); }
-static CDECL void __attribute__((noreturn)) tt_quick_exit(int c) { tt_exit_process(c); }
+static CDECL void __attribute__((noreturn)) tt_quick_exit(int c)
+{
+    for (;;) {
+        pthread_mutex_lock(&exit_lock);
+        vfn f = n_quick_exit_fns ? quick_exit_fns[--n_quick_exit_fns] : nullptr;
+        pthread_mutex_unlock(&exit_lock);
+        if (!f) break;
+        f();
+    }
+    tt_exit_process(c);
+}
 static CDECL void __attribute__((noreturn)) tt_abort(void) { tt_log("abort() called by application\n"); tt_exit_process(3); }
 typedef void (CDECL *terminate_t)(void);
 static terminate_t terminate_handler;
@@ -765,7 +786,7 @@ TT_EXPORTS("msvcrt", crt, TT_X(_set_new_handler), TT_X(_query_new_handler),
     TT_X(_get_initial_wide_environment), TT_X(_set_new_mode), TT_X(_set_error_mode), TT_X(_set_invalid_parameter_handler),
     TT_X(_get_invalid_parameter_handler), TT_X(_invalid_parameter), TT_X(_invalid_parameter_noinfo), TT_X(_invalid_parameter_noinfo_noreturn),
     TT_X(_invoke_watson), TT_X(_crt_debugger_hook), TT_X(_fpclass), TT_X(_isnan), TT_X(_finite), TT_X(_onexit), TT_X(atexit), TT_X(_crt_atexit),
-    TT_X(_crt_at_quick_exit), TT_X(_cexit), TT_X(_c_exit), TT_X(exit), TT_X(_exit), TT_X(quick_exit), TT_X(abort), TT_X(terminate),
+    TT_X(_crt_at_quick_exit), TT_X(_cexit), TT_X(_c_exit), TT_X(exit), TT_X(_exit), { "_Exit", (void *)tt__exit }, TT_X(quick_exit), TT_X(abort), TT_X(terminate),
     TT_X(_initialize_onexit_table), TT_X(_register_onexit_function), TT_X(_execute_onexit_table), TT_X(_register_thread_local_exe_atexit_callback),
     TT_X(_seh_filter_exe), TT_X(_seh_filter_dll), TT_X(signal), TT_X(raise), TT_X(__pxcptinfoptrs), TT_X(malloc), TT_X(calloc), TT_X(realloc),
     TT_X(free), TT_X(_msize), TT_X(_recalloc), TT_X(_expand),

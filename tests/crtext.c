@@ -2306,6 +2306,45 @@ static void check_argv(const char *self, int line, const char *cl, const char *w
     snprintf(want, sizeof want, "%s\n%s\nC%s\n", want_m, want_u, cl);
     if (!ok || code || strcmp(out, want)) { printf("FAIL line %d: argv of [%s] (exit %lu): got\n%swant\n%s", line, cl, code, out, want); fails++; }
 }
+/* ---- _Exit, _exit, quick_exit (ucrtbase, api-ms-win-crt-runtime-l1-1-0) ----
+ * the child: an atexit function writing "A", at_quick_exit functions writing "Q" then "R" (registered in that order),
+ * then the exit function given, with code 42. Bug: _Exit was missing (the unimplemented-import stub returned 0 and
+ * ARC Raiders ran into the int3 after its call), and quick_exit ignored the at_quick_exit functions. */
+static void exit_out(const char *s) { DWORD n; WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), s, (DWORD)strlen(s), &n, NULL); }
+static void __cdecl exit_a(void) { exit_out("A"); }
+static void __cdecl exit_q(void) { exit_out("Q"); }
+static void __cdecl exit_r(void) { exit_out("R"); }
+static int exit_child(const char *how)
+{
+    HMODULE rt = LoadLibraryA("api-ms-win-crt-runtime-l1-1-0.dll");
+    void (__cdecl *fn)(int) = (void (__cdecl *)(int))GetProcAddress(rt, how);
+    int (__cdecl *aqe)(void (__cdecl *)(void)) = (int (__cdecl *)(void (__cdecl *)(void)))GetProcAddress(rt, "_crt_at_quick_exit");
+    int (__cdecl *ate)(void (__cdecl *)(void)) = (int (__cdecl *)(void (__cdecl *)(void)))GetProcAddress(rt, "_crt_atexit");
+    if (!fn || !aqe || !ate || (void *)fn != ucrt(how)) return 90;
+    if (ate(exit_a) || aqe(exit_q) || aqe(exit_r) || aqe(NULL) != -1) return 91;
+    fn(42);
+    return 92;   /* never: these do not return */
+}
+static void test_exit_kinds(const char *self)
+{
+    static const struct { const char *how, *out; } t[] = { { "_Exit", "" }, { "_exit", "" }, { "quick_exit", "RQ" } };
+    for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) {
+        char out[64] = "", cl[MAX_PATH + 32];
+        SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+        HANDLE f = CreateFileA("exit.out", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, 0, NULL);
+        STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
+        si.dwFlags = STARTF_USESTDHANDLES; si.hStdOutput = si.hStdError = f; si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        snprintf(cl, sizeof cl, "\"%s\" exitkind %s", self, t[i].how);
+        BOOL ok = CreateProcessA(self, cl, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+        DWORD code = 99, n = 0;
+        if (ok) { WaitForSingleObject(pi.hProcess, 20000); GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hProcess); CloseHandle(pi.hThread); }
+        SetFilePointer(f, 0, NULL, FILE_BEGIN);
+        ReadFile(f, out, sizeof out - 1, &n, NULL); out[n] = 0;
+        CloseHandle(f); DeleteFileA("exit.out");
+        if (!ok || code != 42 || strcmp(out, t[i].out)) { printf("FAIL %s: exit %lu, output [%s], want 42 [%s]\n", t[i].how, code, out, t[i].out); fails++; }
+    }
+}
+
 static void test_argv(const char *self)
 {
     /* "" inside quotes: msvcrt.dll leaves the quotes (a"b, then c d), the UCRT stays inside (a"b c); bug: both the
@@ -2994,6 +3033,7 @@ int main(int argc, char **argv)
     if (argc >= 3 && !strcmp(argv[1], "/c")) return comspec_child(argc, argv);
     if (getenv("CRTEXT_ARGV")) return argv_child(!strcmp(getenv("CRTEXT_ARGV"), "glob"));
     if (argc >= 2 && !strcmp(argv[1], "argvhost")) return argvhost_child(argc, argv);
+    if (argc == 3 && !strcmp(argv[1], "exitkind")) return exit_child(argv[2]);
     /* ---- sscanf / swscanf / fscanf (UCRT __stdio_common_*) ---- */
     {
         int a = 0, b = 0, c = 0, n = -1; double d = 0; char s[16] = "", set[16] = "", ch[4] = "";
@@ -3291,6 +3331,7 @@ int main(int argc, char **argv)
     test_mbr_stricmp();
     test_system_popen(argv[0]);
     test_argv(argv[0]);
+    test_exit_kinds(argv[0]);
     test_crt_wrappers();
     test_small_exports();
     test_heap_fs(argv[0]);
