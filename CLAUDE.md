@@ -38,7 +38,9 @@ comment of a `src/` file says what it holds). Testing detail: `docs/arch/testing
   change / `tt_obj_wake_locked` / `tt_obj_unlock`).
 
 ## Verification
-- Iterate with `make check-affected`; before delivering also `make check32-affected`. Never trust a binary from
+- Run only the tests your change affects: iterate with `make check-affected`; before delivering also
+  `make check32-affected`. Never a plain `make check`/`check32` unless `tests/affected.py` says FULL; a file that
+  falls to FULL without reason gets a line in `tests/affected.map`. Never trust a binary from
   before a failed build.
 - Every API you add or change: tests for success, failure (return value and error code) and misuse. Every bug
   gets a regression test that fails without the fix. New test programs go into `TESTS` (Makefile) and
