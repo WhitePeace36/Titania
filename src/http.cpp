@@ -17,6 +17,7 @@ int tt_windows_root_ders(const unsigned char **ders, size_t *lens, int max);   /
 #include <sys/socket.h>
 #include <unistd.h>
 #include <time.h>
+#include <algorithm>
 #include <atomic>
 
 namespace {
@@ -73,6 +74,13 @@ struct {
     void *(*get_cert_store)(void *); void *(*d2i_x509)(void *, const unsigned char **, long);   /* SSL_CTX_get_cert_store, d2i_X509 */
     int (*store_add_cert)(void *, void *); void (*x509_free)(void *);                          /* X509_STORE_add_cert, X509_free */
     bool ok;
+    /* the peer of a connection (tt_http_tls): SSL_get1_peer_certificate, SSL_get_peer_cert_chain, OPENSSL_sk_num/_value,
+     * i2d_X509, SSL_version, SSL_get_current_cipher, SSL_CIPHER_get_bits; the suite id and name need 1.1.1 */
+    void *(*peer_cert)(const void *); void *(*peer_chain)(const void *);
+    int (*sk_num)(const void *); void *(*sk_value)(const void *, int); int (*i2d_x509)(void *, unsigned char **);
+    int (*version)(const void *); const void *(*cipher)(const void *); int (*cipher_bits)(const void *, int *);
+    uint16_t (*cipher_id)(const void *); const char *(*cipher_name)(const void *);
+    bool peer;
 } ossl;
 pthread_once_t ossl_once = PTHREAD_ONCE_INIT;
 void ossl_load(void)
@@ -90,8 +98,23 @@ void ossl_load(void)
     *(void **)&ossl.store_add_cert = dlsym(cu.lib, "X509_STORE_add_cert");
     *(void **)&ossl.x509_free = dlsym(cu.lib, "X509_free");
     ossl.ok = ossl.ctx_set_verify && ossl.get_error && ossl.set_error && ossl.get_cert_store && ossl.d2i_x509 && ossl.store_add_cert && ossl.x509_free;
+    *(void **)&ossl.peer_cert = dlsym(cu.lib, "SSL_get1_peer_certificate");   /* 3.0; before: the same under the old name */
+    if (!ossl.peer_cert) *(void **)&ossl.peer_cert = dlsym(cu.lib, "SSL_get_peer_certificate");
+    *(void **)&ossl.peer_chain = dlsym(cu.lib, "SSL_get_peer_cert_chain");
+    *(void **)&ossl.sk_num = dlsym(cu.lib, "OPENSSL_sk_num");
+    *(void **)&ossl.sk_value = dlsym(cu.lib, "OPENSSL_sk_value");
+    *(void **)&ossl.i2d_x509 = dlsym(cu.lib, "i2d_X509");
+    *(void **)&ossl.version = dlsym(cu.lib, "SSL_version");
+    *(void **)&ossl.cipher = dlsym(cu.lib, "SSL_get_current_cipher");
+    *(void **)&ossl.cipher_bits = dlsym(cu.lib, "SSL_CIPHER_get_bits");
+    *(void **)&ossl.cipher_id = dlsym(cu.lib, "SSL_CIPHER_get_protocol_id");
+    *(void **)&ossl.cipher_name = dlsym(cu.lib, "SSL_CIPHER_standard_name");
+    ossl.peer = ossl.x509_free && ossl.peer_cert && ossl.peer_chain && ossl.sk_num && ossl.sk_value && ossl.i2d_x509 &&
+                ossl.version && ossl.cipher && ossl.cipher_bits;
+    if (!ossl.peer) tt_log("HTTP: libcurl's OpenSSL lacks the peer certificate functions; WinHTTP certificate queries fail\n");
 }
 bool ossl_ready(void) { pthread_once(&ossl_once, ossl_load); return ossl.ok; }
+bool ossl_ready_peer(void) { pthread_once(&ossl_once, ossl_load); return ossl.peer; }
 template <unsigned F> int ossl_verify(int ok, void *store)
 {
     if (ok) return 1;
@@ -126,6 +149,34 @@ CURLcode ossl_ctx_fn(CURL *, void *ctx, void *parm)
     return CURLE_OK;
 }
 
+/* the peer of an established OpenSSL connection; a resumed session may carry the server's certificate only */
+void ossl_peer(const void *ssl, tt_http_tls &t)
+{
+    auto der = [](void *x) {
+        int n = ossl.i2d_x509(x, nullptr);
+        std::string d(n > 0 ? (size_t)n : 0, '\0');
+        unsigned char *p = (unsigned char *)d.data();
+        if (n > 0 && ossl.i2d_x509(x, &p) != n) d.clear();
+        return d;
+    };
+    void *leaf = ossl.peer_cert(ssl);
+    if (!leaf) return;
+    t.certs.push_back(der(leaf));
+    ossl.x509_free(leaf);
+    if (t.certs[0].empty()) { t.certs.clear(); return; }
+    if (const void *sk = ossl.peer_chain(ssl))   /* a client's view: the server's certificate first, then what it sent */
+        for (int i = 0, n = ossl.sk_num(sk); i < n; i++) {
+            std::string d = der(ossl.sk_value(sk, i));
+            if (!d.empty() && d != t.certs[0]) t.certs.push_back(std::move(d));
+        }
+    t.version = (unsigned)ossl.version(ssl);
+    if (const void *c = ossl.cipher(ssl)) {
+        t.bits = (unsigned)ossl.cipher_bits(c, nullptr);
+        if (ossl.cipher_id) t.suite = ossl.cipher_id(c);
+        if (ossl.cipher_name) if (const char *nm = ossl.cipher_name(c)) t.suite_name = nm;
+    }
+}
+
 uint64_t now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000; }
 constexpr size_t BODY_MAX = 16u << 20;
 
@@ -146,6 +197,8 @@ struct tt_http_share {
     pthread_mutex_t locks[CURL_LOCK_DATA_LAST];
     pthread_mutex_t jar_mu = PTHREAD_MUTEX_INITIALIZER;
     CURL *jar = nullptr;   /* easy handle bound to the share: Set/GetCookie go through it */
+    pthread_mutex_t chain_mu = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<std::vector<std::string>> chains;   /* full handshakes' peer chains (want_tls only), see share_chain */
 };
 static void share_lock(CURL *, curl_lock_data d, curl_lock_access, void *p) { pthread_mutex_lock(&((tt_http_share *)p)->locks[d]); }
 static void share_unlock(CURL *, curl_lock_data d, void *p) { pthread_mutex_unlock(&((tt_http_share *)p)->locks[d]); }
@@ -331,15 +384,46 @@ int on_progress(void *u, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
     if (resume) cu.easy_pause(x->h, CURLPAUSE_CONT);
     return cancel || stalled;
 }
-int on_prereq(void *u, char *, char *, int, int)   /* connected, request about to be sent */
+/* connected (TLS handshake done, or a connection reused), the request about to be sent: libcurl's PREREQFUNCTION
+ * runs in its DO state, after the connection filters (TLS included) are up. The TLS peer is published with `sent`,
+ * so WinHTTP's SENDING_REQUEST callback sees the server certificate; with hold_send nothing goes out until that
+ * callback returned (tt_http_send_go), so an app pinning the certificate can close the handle first. */
+/* a resumed TLS session (shared session cache) carries the server's certificate only: complete it with the chain
+ * the full handshake sent, as Schannel keeps the chain with its session */
+void share_chain(tt_http_share *s, std::vector<std::string> &certs)
 {
-    tt_http_req *r = ((xfer *)u)->r;
+    pthread_mutex_lock(&s->chain_mu);
+    auto &c = s->chains;
+    auto it = std::find_if(c.begin(), c.end(), [&](const std::vector<std::string> &v) { return v[0] == certs[0]; });
+    if (certs.size() > 1) {
+        if (it != c.end()) *it = certs;
+        else {
+            if (c.size() >= 16) c.erase(c.begin());   /* shortcut: 16 servers FIFO per share, enough for one app's endpoints; LRU when one talks to more */
+            c.push_back(certs);
+        }
+    } else if (it != c.end()) certs = *it;
+    pthread_mutex_unlock(&s->chain_mu);
+}
+int on_prereq(void *u, char *, char *, int, int)
+{
+    xfer *x = (xfer *)u; tt_http_req *r = x->r;
+    tt_http_tls t;
+    curl_tlssessioninfo *ti = nullptr;   /* internals: the connection's SSL, null on plain http */
+    if (r->want_tls && cu.easy_getinfo(x->h, CURLINFO_TLS_SSL_PTR, &ti) == CURLE_OK && ti && ti->internals) {
+        /* shortcut: other TLS backends (GnuTLS, ...) report no peer; add theirs (gnutls_certificate_get_peers) when such a libcurl matters */
+        if (ti->backend == CURLSSLBACKEND_OPENSSL && ossl_ready_peer()) ossl_peer(ti->internals, t);
+        else TT_FIXME("HTTP: TLS peer certificates need libcurl on OpenSSL (backend %d)\n", (int)ti->backend);
+        if (!t.certs.empty() && r->share) share_chain(r->share, t.certs);
+    }
     pthread_mutex_lock(&r->mu);
+    r->tls = std::move(t);   /* per request sent: after a redirect, the final server's */
     r->sent = true;   /* connected; the request goes out now */
-    r->last_data_ms = now_ms();
     pthread_cond_broadcast(&r->cv);
+    while (r->hold_send && !r->send_go && !r->cancel) pthread_cond_wait(&r->cv, &r->mu);
+    bool cancel = r->cancel;
+    r->last_data_ms = now_ms();   /* the stall timer starts when the request goes out, not during a slow callback */
     pthread_mutex_unlock(&r->mu);
-    return 0;   /* CURL_PREREQFUNC_OK */
+    return cancel ? 1 /* CURL_PREREQFUNC_ABORT */ : 0 /* CURL_PREREQFUNC_OK */;
 }
 tt_http_err map_error(CURLcode c, tt_http_req *r)
 {
@@ -540,10 +624,10 @@ bool tt_http_start(tt_http_req *r)
 {
     tt_http_stop(r);
     if (r->ws_curl) { cu.easy_cleanup((CURL *)r->ws_curl); cu.slist_free_all((curl_slist *)r->ws_hdrs); r->ws_curl = r->ws_hdrs = nullptr; }
-    r->sent = r->headers_done = r->done = r->cancel = r->paused = r->timed_out = false;
+    r->sent = r->send_go = r->headers_done = r->done = r->cancel = r->paused = r->timed_out = false;
     r->err = TT_HTTP_OK; r->errtext.clear(); r->status = 0; r->status_text.clear(); r->raw.clear(); r->resp.clear();
     r->body.clear(); r->body_pos = 0; r->received = 0; r->up_sent = 0; r->last_data_ms = 0;
-    r->effective_url = r->url;
+    r->effective_url = r->url; r->tls = tt_http_tls();
     if (!cu_ready()) { r->err = TT_HTTP_NOLIB; r->errtext = "libcurl not available"; r->done = r->headers_done = true; return false; }
     if (!r->share) r->share = tt_http_share_global();
     pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 1 << 20);
@@ -568,6 +652,20 @@ bool tt_http_wait_sent(tt_http_req *r, uint64_t bytes)
     bool ok = r->err == TT_HTTP_OK || !r->done;
     pthread_mutex_unlock(&r->mu);
     return ok;
+}
+void tt_http_send_go(tt_http_req *r)
+{
+    pthread_mutex_lock(&r->mu);
+    r->send_go = true;
+    pthread_cond_broadcast(&r->cv);
+    pthread_mutex_unlock(&r->mu);
+}
+bool tt_http_tls_peer(tt_http_req *r, tt_http_tls &out)
+{
+    pthread_mutex_lock(&r->mu);
+    out = r->tls;
+    pthread_mutex_unlock(&r->mu);
+    return !out.certs.empty();
 }
 bool tt_http_wait_headers(tt_http_req *r)
 {

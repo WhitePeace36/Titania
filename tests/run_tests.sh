@@ -769,10 +769,13 @@ run "network carrier (in a network namespace: an adapter without a carrier is do
 #@ http
 if want http; then
 HTTPPORT=$(mktemp); python3 -I tests/http_server.py "$HTTPPORT" ${SRV_LIFE:-120} & HTTPPID=$!
-for i in 1 2 3 4 5 6 7 8 9 10; do [ -s "$HTTPPORT" ] && break; sleep 0.2; done
+HTTPSPORT=; HTTPSPID=
+if command -v openssl >/dev/null; then HTTPSPORT=$(mktemp); python3 -I tests/http_server.py --tls "$HTTPSPORT" ${SRV_LIFE:-120} & HTTPSPID=$!; fi
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do [ -s "$HTTPPORT" ] && { [ -z "$HTTPSPORT" ] || [ -s "$HTTPSPORT" ]; } && break; sleep 0.2; done
+HTTPSARG=; [ -n "$HTTPSPORT" ] && [ -s "$HTTPSPORT" ] && HTTPSARG=$(cat "$HTTPSPORT")   # empty: the TLS server did not come up (openssl < 3.0), its tests skip
 par_group http
 run "WinINet (sync/async HTTP, headers, cookies, URLs)" "WININET OK" ../titania wininet.exe "$(cat $HTTPPORT)"
-run "WinHTTP (sync/async callbacks, options, cookies)" "WINHTTP OK" ../titania winhttp.exe "$(cat $HTTPPORT)"
+run "WinHTTP (sync/async callbacks, options, cookies, TLS server certificate)" "WINHTTP OK" ../titania winhttp.exe "$(cat $HTTPPORT)" ${HTTPSARG:+"$HTTPSARG"}
 par_group ""
 run "WinHTTP WebSockets (upgrade, frames, fragments, close handshake, async) against an in-test loopback server" "WINHTTPWS OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania winhttpws.exe
 MSXTLS=; MSXTLSPID=
@@ -786,6 +789,7 @@ par_group ""
 [ -n "$MSXTLSPID" ] && par_defer "kill $MSXTLSPID 2>/dev/null"
 [ -n "$MSXTLS" ] && par_defer "rm -f '$MSXTLS'"
 par_defer "kill $HTTPPID 2>/dev/null; rm -f '$HTTPPORT'"
+[ -n "$HTTPSPID" ] && par_defer "kill $HTTPSPID 2>/dev/null; rm -f '$HTTPSPORT'"
 fi
 #@ http
 #@ tls

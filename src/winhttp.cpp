@@ -14,6 +14,7 @@
  * masking, fragments, ping/pong, the close handshake) is done here, as Windows' winhttp does it.
  */
 #include "http.h"
+#include "crypt_int.h"
 #include <atomic>
 #include <unistd.h>
 #include <sys/random.h>
@@ -387,6 +388,8 @@ static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
     r->connect_ms = h->connect_ms; r->recv_ms = h->recv_ms > 0 ? h->recv_ms : 0;
     r->share = s ? s->share : nullptr;
     r->websocket = h->ws_upgrade;
+    r->want_tls = h->secure;
+    r->hold_send = h->cb && (h->mask & 0x10 /* SENDING_REQUEST */);   /* tt_http_send_go once the callback returned */
     r->upload_total = total < optlen ? optlen : total;
     r->up.assign(opt ? (const char *)opt : "", opt ? optlen : 0);
     r->up_pos = 0;
@@ -402,11 +405,24 @@ static WINAPI BOOL tt_WinHttpSendRequest(void *r, const WCHAR *hd, DWORD hlen, v
     if (!start(h, opt, optlen, total)) return FALSE;
     uint64_t first = opt ? optlen : 0;   /* the rest comes through WinHttpWriteData */
     if (!h->async) {
+        /* as async: SENDING_REQUEST once connected (pinning may close the handle), REQUEST_SENT after the send */
+        if (!tt_http_wait_sent(h->req, 0)) { tt_set_last_error(map_err(h->req->err)); return FALSE; }
+        notify(h, 0x10 /* SENDING_REQUEST */, nullptr, 0);
+        if (h->closed) { tt_set_last_error(ERROR_WINHTTP(17) /* OPERATION_CANCELLED */); return FALSE; }
+        tt_http_send_go(h->req);
         if (!tt_http_wait_sent(h->req, first)) { tt_set_last_error(map_err(h->req->err)); return FALSE; }
+        DWORD n = (DWORD)h->req->up_sent;
+        notify(h, 0x20 /* REQUEST_SENT */, &n, sizeof n);
         return TRUE;
     }
     worker(h)->post([h, first] {
+        /* as on Windows, SENDING_REQUEST comes once connected and the TLS handshake is done, before anything is
+         * sent (hold_send): the callback may check the server certificate (SERVER_CERT_CONTEXT, pinning) and close
+         * the handle, whose cancel then aborts the transfer */
+        if (!tt_http_wait_sent(h->req, 0)) { fail_async(h, 5 /* API_SEND_REQUEST */, map_err(h->req->err)); return; }
         notify(h, 0x10 /* SENDING_REQUEST */, nullptr, 0);
+        if (h->closed) return;
+        tt_http_send_go(h->req);
         if (!tt_http_wait_sent(h->req, first)) { fail_async(h, 5 /* API_SEND_REQUEST */, map_err(h->req->err)); return; }
         DWORD n = (DWORD)h->req->up_sent;
         notify(h, 0x20 /* REQUEST_SENT */, &n, sizeof n);
@@ -568,6 +584,89 @@ static WINAPI BOOL tt_WinHttpSetTimeouts(void *hh, int resolve, int connect, int
     h->recv_ms = receive <= 0 ? 0 : receive;
     return TRUE;
 }
+/* the TLS options of a request, from the handshake its connection made (tt_http_tls) */
+struct CERTIFICATE_INFO { cr::FT ftExpiry, ftStart; WCHAR *lpszSubjectInfo, *lpszIssuerInfo, *lpszProtocolName, *lpszSignatureAlgName,
+                          *lpszEncryptionAlgName; DWORD dwKeySize; };   /* WINHTTP_CERTIFICATE_INFO */
+static_assert(sizeof(CERTIFICATE_INFO) == (TT_64 ? 64 : 40), "WINHTTP_CERTIFICATE_INFO");
+struct SECURITY_INFO {   /* WINHTTP_SECURITY_INFO: SecPkgContext_ConnectionInfo, SecPkgContext_CipherInfo */
+    DWORD dwProtocol, aiCipher, dwCipherStrength, aiHash, dwHashStrength, aiExch, dwExchStrength;
+    DWORD dwVersion, dwCipherProtocol, dwCipherSuite, dwBaseCipherSuite; WCHAR szCipherSuite[64], szCipher[64];
+    DWORD dwCipherLen, dwCipherBlockLen; WCHAR szHash[64]; DWORD dwHashLen; WCHAR szExchange[64];
+    DWORD dwMinExchangeLen, dwMaxExchangeLen; WCHAR szCertificate[64]; DWORD dwKeyType;
+};
+static_assert(sizeof(SECURITY_INFO) == 708, "WINHTTP_SECURITY_INFO");
+static WCHAR *local_wstr(const std::vector<WCHAR> &v)   /* LocalAlloc'd, NUL-terminated */
+{
+    WCHAR *w = (WCHAR *)tt_local_alloc((v.size() + 1) * sizeof(WCHAR), false);
+    if (w) { if (!v.empty()) memcpy(w, v.data(), v.size() * sizeof(WCHAR)); w[v.size()] = 0; }
+    return w;
+}
+static void put_ascii(WCHAR (&dst)[64], const std::string &s) { size_t i = 0; for (; i < 63 && i < s.size(); i++) dst[i] = (unsigned char)s[i]; dst[i] = 0; }
+/* SecPkgContext_ConnectionInfo/_CipherInfo from the IANA suite name, as Schannel reports them
+ * shortcut: aiHash/aiExch for AEAD (GCM/ChaCha) and TLS 1.3 suites are not checked against Schannel; do when an app compares them */
+static void fill_security_info(SECURITY_INFO &si, const tt_http_tls &t)
+{
+    const std::string &n = t.suite_name;
+    auto has = [&](const char *x) { return n.find(x) != std::string::npos; };
+    si.dwProtocol = t.version == 0x0304 ? 0x2000 : t.version == 0x0303 ? 0x800 : t.version == 0x0302 ? 0x200 : t.version == 0x0301 ? 0x80 : 0;   /* SP_PROT_TLS1_x_CLIENT */
+    si.dwCipherStrength = si.dwCipherLen = t.bits;
+    si.aiCipher = has("AES_256") ? 0x6610 : has("AES_128") ? 0x660e : has("3DES") ? 0x6603 : 0;   /* CALG_AES_256, _AES_128, _3DES */
+    bool sha384 = has("SHA384"), sha256 = has("SHA256");
+    si.aiHash = sha384 ? 0x800d : sha256 ? 0x800c : has("_SHA") ? 0x8004 : 0;   /* CALG_SHA_384, _SHA_256, _SHA1 */
+    si.dwHashStrength = si.dwHashLen = sha384 ? 384 : sha256 ? 256 : si.aiHash ? 160 : 0;
+    bool ecdhe = t.version == 0x0304 || has("ECDHE"), dhe = !ecdhe && has("_DHE_");   /* TLS 1.3 suites: (EC)DHE always */
+    si.aiExch = ecdhe ? 0xae06 : dhe ? 0xaa02 : n.empty() ? 0 : 0xa400;   /* CALG_ECDH_EPHEM, _DH_EPHEM, _RSA_KEYX */
+    si.dwVersion = 1; si.dwCipherProtocol = t.version; si.dwCipherSuite = si.dwBaseCipherSuite = t.suite;
+    put_ascii(si.szCipherSuite, n);
+    put_ascii(si.szCipher, si.aiCipher == 0x6603 ? "3DES" : si.aiCipher ? "AES" : has("CHACHA20") ? "CHACHA20" : "");
+    si.dwCipherBlockLen = si.aiCipher == 0x6603 ? 8 : si.aiCipher ? 16 : 0;
+    put_ascii(si.szHash, sha384 ? "SHA384" : sha256 ? "SHA256" : si.aiHash ? "SHA1" : "");
+    put_ascii(si.szExchange, ecdhe ? "ECDHE" : dhe ? "DH" : si.aiExch ? "RSA" : "");
+}
+static BOOL query_tls(whandle *h, DWORD opt, void *buf, DWORD *len)
+{
+    if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE); return FALSE; }
+    DWORD need = opt == 32 ? sizeof(CERTIFICATE_INFO) : opt == 36 ? 4 : opt == 151 ? sizeof(SECURITY_INFO) : sizeof(void *);
+    if (!buf || *len < need) { *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    tt_http_tls t;
+    bool tls = h->req && h->req->started && tt_http_tls_peer(h->req, t);
+    if (opt == 36 || opt == 151) {   /* no TLS (yet): zero, as Windows */
+        if (opt == 36) { DWORD v = tls ? t.bits : 0; memcpy(buf, &v, 4); }
+        else { SECURITY_INFO si{}; if (tls) fill_security_info(si, t); memcpy(buf, &si, sizeof si); }
+        *len = need; return TRUE;
+    }
+    if (!tls) { if (opt != 32) memset(buf, 0, sizeof(void *)); tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return FALSE; }
+    const cr::CERT_CONTEXT *leaf = cr::cert_create((const BYTE *)t.certs[0].data(), t.certs[0].size());
+    if (!leaf) { if (opt != 32) memset(buf, 0, sizeof(void *)); tt_set_last_error(ERROR_WINHTTP(175) /* SECURE_FAILURE */); return FALSE; }
+    if (opt == 78) { memcpy(buf, &leaf, sizeof leaf); *len = need; return TRUE; }   /* the caller's to CertFreeCertificateContext */
+    if (opt == 32) {
+        CERTIFICATE_INFO ci{};
+        ci.ftExpiry = leaf->pCertInfo->NotAfter; ci.ftStart = leaf->pCertInfo->NotBefore;
+        ci.lpszSubjectInfo = local_wstr(cr::name_to_str(leaf->pCertInfo->Subject, 1 | 0x08000000 /* SIMPLE_NAME_STR | CRLF */));
+        ci.lpszIssuerInfo = local_wstr(cr::name_to_str(leaf->pCertInfo->Issuer, 1 | 0x08000000));
+        ci.dwKeySize = t.bits;   /* protocol, signature and encryption names: "not used", always null on Windows */
+        cr::cert_free(leaf);
+        if (!ci.lpszSubjectInfo || !ci.lpszIssuerInfo) {
+            typedef void *(WINAPI *local_free_t)(void *);
+            static const local_free_t lf = (local_free_t)tt_builtin_lookup("kernel32", "LocalFree");
+            if (lf) { lf(ci.lpszSubjectInfo); lf(ci.lpszIssuerInfo); }
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+        }
+        memcpy(buf, &ci, sizeof ci); *len = need; return TRUE;
+    }
+    /* SERVER_CERT_CHAIN_CONTEXT: chained over what the server sent, as Windows' winhttp asks crypt32 */
+    void *extra = cr::store_new_memory();
+    for (size_t i = 1; i < t.certs.size(); i++) cr::store_add_der(extra, (const BYTE *)t.certs[i].data(), t.certs[i].size());
+    struct { DWORD cbSize, dwType, cUsage; void *rgpszUsage; } para = { sizeof para, 0, 0, nullptr };   /* CERT_CHAIN_PARA: any usage */
+    typedef BOOL (WINAPI *chain_t)(void *, const cr::CERT_CONTEXT *, const cr::FT *, void *, const void *, DWORD, void *, const void **);
+    const void *chain = nullptr;
+    static const chain_t get_chain = (chain_t)tt_builtin_lookup("crypt32", "CertGetCertificateChain");
+    BOOL ok = get_chain && get_chain(nullptr, leaf, nullptr, extra, &para, 0, nullptr, &chain) && chain;
+    DWORD err = ok ? 0 : tt_get_last_error();
+    cr::cert_free(leaf); cr::store_close(extra);
+    if (!ok) { memset(buf, 0, sizeof(void *)); tt_set_last_error(err ? err : ERROR_WINHTTP(175)); return FALSE; }
+    memcpy(buf, &chain, sizeof chain); *len = need; return TRUE;   /* the caller's to CertFreeCertificateChain */
+}
 static WINAPI BOOL tt_WinHttpQueryOption(void *hh, DWORD opt, void *buf, DWORD *len)
 {
     if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -575,7 +674,7 @@ static WINAPI BOOL tt_WinHttpQueryOption(void *hh, DWORD opt, void *buf, DWORD *
     if (!h) return FALSE;
     auto dword = [&](DWORD v) -> BOOL {
         if (!buf || *len < 4) { *len = 4; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        *(DWORD *)buf = v; *len = 4; return TRUE;
+        memcpy(buf, &v, 4); *len = 4; return TRUE;
     };
     switch (opt) {
     case 9: return dword(h->kind == K_SESSION ? 1 : h->kind == K_CONNECT ? 2 : h->kind == K_SOCKET ? 4 : 3);   /* HANDLE_TYPE (4: WEBSOCKET) */
@@ -592,7 +691,9 @@ static WINAPI BOOL tt_WinHttpQueryOption(void *hh, DWORD opt, void *buf, DWORD *
     case 73: return dword(16);   /* MAX_CONNS_PER_SERVER */
     case 134: return dword(0);   /* HTTP_PROTOCOL_USED: HTTP/1.1 */
     case 0x1000: return put_wstring(h->user, buf, len);   /* USERNAME */
+    case 78: case 147: case 32: case 36: case 151: return query_tls(h, opt, buf, len);   /* SERVER_CERT_CONTEXT, _CHAIN_CONTEXT, SECURITY_CERTIFICATE_STRUCT, _KEY_BITNESS, _INFO */
     }
+    TT_TRACE("WinHttpQueryOption(%p, %u): not supported\n", hh, opt);
     tt_set_last_error(ERROR_WINHTTP_INVALID_OPTION);
     return FALSE;
 }
@@ -617,7 +718,7 @@ static WINAPI BOOL tt_WinHttpSetOption(void *hh, DWORD opt, void *buf, DWORD len
         if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE); return FALSE; }
         h->ws_upgrade = true; break;
     case 38: if (buf) { PROXY_INFO *p = (PROXY_INFO *)buf; whandle *s = session_of(h); if (s) { s->access = p->dwAccessType; s->proxy = u8(p->lpszProxy); s->bypass = u8(p->lpszProxyBypass); } } break;
-    default: break;   /* protocol versions, connection limits, TLS protocols, ...: libcurl's defaults */
+    default: TT_TRACE("WinHttpSetOption(%p, %u, %u bytes): ignored\n", hh, opt, len); break;   /* protocol versions, connection limits, TLS protocols, ...: libcurl's defaults */
     }
     return TRUE;
 }
@@ -636,6 +737,12 @@ static WINAPI BOOL tt_WinHttpCloseHandle(void *hh)
     whandle *h = get(hh);
     if (!h) return FALSE;
     __atomic_store_n(&h->closed, true, __ATOMIC_SEQ_CST);
+    if (h->req && tt_debug) {
+        pthread_mutex_lock(&h->req->mu);
+        bool busy = h->req->started && !h->req->done;
+        pthread_mutex_unlock(&h->req->mu);
+        if (busy) TT_TRACE("WinHttpCloseHandle(%p): cancels %s %s in flight\n", hh, h->verb.c_str(), h->url.c_str());
+    }
     if (h->req) tt_http_cancel(h->req);
     if (h->ws) { ws_close_handle(h); return TRUE; }
     auto release = [h] {

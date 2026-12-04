@@ -1,13 +1,28 @@
 #!/usr/bin/env python3
 """Local HTTP/1.1 server for tests/wininet.c, tests/winhttp.c and tests/crypt32.c.
-usage: http_server.py PORTFILE [SECONDS [DIR]]  -- binds 127.0.0.1 on a free port, writes it to PORTFILE;
-/files/NAME serves DIR/NAME (a plain name only)."""
+usage: http_server.py [--tls] PORTFILE [SECONDS [DIR]]  -- binds 127.0.0.1 on a free port, writes it to PORTFILE;
+/files/NAME serves DIR/NAME (a plain name only). --tls: HTTPS with a fresh certificate for CN=titania-test
+issued by a fresh "Titania Test CA" (both sent; needs the openssl command 3.0+). The TLS handshake runs in accept()
+on the serving thread: one stalled TLS client delays the others (fine for these tests).
+/count?p=PATH: how many requests for PATH (GET or POST) the server has received."""
 import gzip
 import http.server
 import os
+import ssl
+import subprocess
 import sys
+import tempfile
 import threading
 import time
+
+
+hits = {}   # path -> requests received
+hits_lock = threading.Lock()
+
+
+def count(path):
+    with hits_lock:
+        hits[path] = hits.get(path, 0) + 1
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -27,7 +42,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         path, _, query = self.path.partition("?")
-        if path == "/hello":
+        count(path)
+        if path == "/count":
+            with hits_lock:
+                n = hits.get(query[2:] if query.startswith("p=") else "", 0)
+            self.reply(200, str(n).encode(), [("Content-Type", "text/plain")])
+        elif path.startswith("/pinned") or path == "/sync-pinned":   # counted requests (pinning tests)
+            self.reply(200, b"pinned", [("Content-Type", "text/plain")])
+        elif path == "/hello":
             self.reply(200, b"hello world", [("Content-Type", "text/plain"), ("X-Test", "abc"),
                                              ("Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT")])
         elif path == "/slow":   # the reply after SECONDS (query), for asynchronous clients
@@ -83,6 +105,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     do_HEAD = do_GET
 
     def do_POST(self):
+        count(self.path.partition("?")[0])
         n = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(n)
         self.reply(200, body, [("X-Method", self.command), ("X-Len", str(n))])
@@ -90,9 +113,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
     do_PUT = do_POST
 
 
+def tls_context():
+    d = tempfile.mkdtemp()
+    f = {n: os.path.join(d, n) for n in ("ca.key", "ca.pem", "key.pem", "cert.pem")}
+    ec = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "2"]
+    subprocess.run(["openssl", "req", "-x509", *ec, "-subj", "/CN=Titania Test CA", "-keyout", f["ca.key"], "-out", f["ca.pem"]],
+                   check=True, capture_output=True)
+    subprocess.run(["openssl", "req", "-x509", *ec, "-subj", "/CN=titania-test", "-addext", "subjectAltName=IP:127.0.0.1",
+                    "-CA", f["ca.pem"], "-CAkey", f["ca.key"], "-keyout", f["key.pem"], "-out", f["cert.pem"]],
+                   check=True, capture_output=True)
+    with open(f["cert.pem"], "a") as out, open(f["ca.pem"]) as ca:   # the chain the server sends
+        out.write(ca.read())
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(f["cert.pem"], f["key.pem"])
+    for p in f.values():
+        os.unlink(p)
+    os.rmdir(d)
+    return ctx
+
+
 def main():
+    tls = sys.argv[1] == "--tls"
+    if tls:
+        del sys.argv[1]
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     srv.daemon_threads = True
+    if tls:
+        srv.socket = tls_context().wrap_socket(srv.socket, server_side=True)
+        srv.handle_error = lambda *a: None   # clients that cancel mid-request (tests do) break the TLS pipe
     with open(sys.argv[1], "w") as f:
         f.write(str(srv.server_address[1]))
     threading.Timer(float(sys.argv[2]) if len(sys.argv) > 2 else 60.0, srv.shutdown).start()

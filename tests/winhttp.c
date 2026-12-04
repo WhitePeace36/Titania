@@ -1,6 +1,7 @@
 /* WinHTTP requests (sync and async callbacks), headers, options, cookies, URL helpers against
- * tests/http_server.py.  usage: winhttp.exe PORT */
+ * tests/http_server.py; the TLS options against its --tls instance.  usage: winhttp.exe PORT [TLSPORT] */
 #include <windows.h>
+#include <schannel.h>
 #include <winhttp.h>
 #include <stdio.h>
 #include <string.h>
@@ -195,6 +196,245 @@ static void async_tests(void)
     WinHttpCloseHandle(s);
 }
 
+/* ---- TLS: the server certificate (SERVER_CERT_CONTEXT, _CHAIN_CONTEXT, SECURITY_CERTIFICATE_STRUCT, _KEY_BITNESS,
+ * SECURITY_INFO), after the response and inside SENDING_REQUEST, the way certificate pinning checks it ---- */
+static INTERNET_PORT tls_port;
+static BOOL name_has(const CERT_CONTEXT *c, BOOL issuer, const WCHAR *want)
+{
+    WCHAR n[256];
+    CertGetNameStringW(c, CERT_NAME_SIMPLE_DISPLAY_TYPE, issuer ? CERT_NAME_ISSUER_FLAG : 0, NULL, n, 256);
+    return !wcscmp(n, want);
+}
+/* every TLS option on a request whose handshake is done; *der/*derlen: the server certificate */
+static void check_tls_options(HINTERNET r, const char *where, BYTE *der, DWORD *derlen)
+{
+    const CERT_CONTEXT *cert = NULL; DWORD len = sizeof cert;
+    CHECK(WinHttpQueryOption(r, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert, &len) && cert && len == sizeof cert, "%s: cert context", where);
+    if (cert) {
+        CHECK(name_has(cert, FALSE, L"titania-test") && name_has(cert, TRUE, L"Titania Test CA"), "%s: cert names", where);
+        if (der && cert->cbCertEncoded <= 4096) { memcpy(der, cert->pbCertEncoded, cert->cbCertEncoded); *derlen = cert->cbCertEncoded; }
+        CertFreeCertificateContext(cert);
+    }
+    const CERT_CHAIN_CONTEXT *chain = NULL; len = sizeof chain;
+    CHECK(WinHttpQueryOption(r, WINHTTP_OPTION_SERVER_CERT_CHAIN_CONTEXT, &chain, &len) && chain && len == sizeof chain, "%s: chain context", where);
+    if (chain) {   /* the CA comes from what the server sent: it is in no store */
+        CHECK(chain->cChain == 1 && chain->rgpChain[0]->cElement == 2, "%s: chain %lu x %lu", where, chain->cChain, chain->cChain ? chain->rgpChain[0]->cElement : 0);
+        if (chain->cChain == 1 && chain->rgpChain[0]->cElement == 2)
+            CHECK(name_has(chain->rgpChain[0]->rgpElement[1]->pCertContext, FALSE, L"Titania Test CA"), "%s: chain CA", where);
+        CHECK(chain->TrustStatus.dwErrorStatus & CERT_TRUST_IS_UNTRUSTED_ROOT, "%s: untrusted root %#lx", where, chain->TrustStatus.dwErrorStatus);
+        CertFreeCertificateChain(chain);
+    }
+    DWORD bits = 0; len = sizeof bits;
+    CHECK(WinHttpQueryOption(r, WINHTTP_OPTION_SECURITY_KEY_BITNESS, &bits, &len) && len == 4 && bits >= 128, "%s: key bits %lu", where, bits);
+    WINHTTP_CERTIFICATE_INFO ci; memset(&ci, 0xcc, sizeof ci); len = sizeof ci;
+    CHECK(WinHttpQueryOption(r, WINHTTP_OPTION_SECURITY_CERTIFICATE_STRUCT, &ci, &len) && len == sizeof ci, "%s: certificate struct", where);
+    CHECK(ci.lpszSubjectInfo && !wcscmp(ci.lpszSubjectInfo, L"titania-test") && ci.lpszIssuerInfo && !wcscmp(ci.lpszIssuerInfo, L"Titania Test CA"),
+          "%s: subject '%ls' issuer '%ls'", where, ci.lpszSubjectInfo, ci.lpszIssuerInfo);
+    CHECK(!ci.lpszProtocolName && !ci.lpszSignatureAlgName && !ci.lpszEncryptionAlgName && ci.dwKeySize == bits, "%s: struct rest", where);
+    CHECK(CompareFileTime(&ci.ftStart, &ci.ftExpiry) < 0, "%s: validity", where);
+    LocalFree(ci.lpszSubjectInfo); LocalFree(ci.lpszIssuerInfo);
+    WINHTTP_SECURITY_INFO si; memset(&si, 0xcc, sizeof si); len = sizeof si;
+    CHECK(WinHttpQueryOption(r, WINHTTP_OPTION_SECURITY_INFO, &si, &len) && len == sizeof si, "%s: security info", where);
+    CHECK((si.ConnectionInfo.dwProtocol == SP_PROT_TLS1_2_CLIENT || si.ConnectionInfo.dwProtocol == SP_PROT_TLS1_3_CLIENT) &&
+          si.ConnectionInfo.dwCipherStrength == bits && si.CipherInfo.dwCipherSuite && si.CipherInfo.szCipherSuite[0], "%s: protocol %#lx strength %lu suite %#lx",
+          where, si.ConnectionInfo.dwProtocol, si.ConnectionInfo.dwCipherStrength, si.CipherInfo.dwCipherSuite);
+}
+static HINTERNET tls_open(HINTERNET c, const WCHAR *verb, const WCHAR *path)
+{
+    HINTERNET r = WinHttpOpenRequest(c, verb, path, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    DWORD f = SECURITY_FLAG_IGNORE_UNKNOWN_CA;   /* the test CA is in no store */
+    CHECK(r && WinHttpSetOption(r, WINHTTP_OPTION_SECURITY_FLAGS, &f, sizeof f), "TLS request");
+    return r;
+}
+/* how many requests for `path` the TLS server received (http_server.py /count) */
+static int tls_hits(const WCHAR *path)
+{
+    WCHAR q[128]; char buf[32] = "";
+    swprintf(q, 128, L"/count?p=%ls", path);
+    HINTERNET s = WinHttpOpen(L"TitaniaTest/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
+    HINTERNET c = WinHttpConnect(s, L"127.0.0.1", tls_port, 0);
+    HINTERNET r = tls_open(c, L"GET", q);
+    CHECK(WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(r, NULL) && read_body(r, buf, sizeof buf), "hit count %ls", path);
+    WinHttpCloseHandle(r); WinHttpCloseHandle(c); WinHttpCloseHandle(s);
+    return atoi(buf);
+}
+/* sync with a status callback: SENDING_REQUEST before anything is sent (pinning), REQUEST_SENT after */
+static DWORD sync_seen;
+static BOOL sync_close;
+static void CALLBACK tls_sync_cb(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVOID info, DWORD len)
+{
+    (void)ctx; (void)info; (void)len;
+    sync_seen |= status;
+    if (status == WINHTTP_CALLBACK_STATUS_SENDING_REQUEST) {
+        check_tls_options(h, "sync SENDING_REQUEST", NULL, NULL);
+        if (sync_close) WinHttpCloseHandle(h);
+    }
+}
+static void tls_sync_callback_tests(HINTERNET c)
+{
+    DWORD mask = WINHTTP_CALLBACK_FLAG_SEND_REQUEST | WINHTTP_CALLBACK_FLAG_HANDLES;
+    HINTERNET r = tls_open(c, L"GET", L"/sync-pinned");
+    sync_seen = 0; sync_close = FALSE;
+    WinHttpSetStatusCallback(r, tls_sync_cb, mask, 0);
+    CHECK(WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(r, NULL) && status_of(r) == 200, "sync callback GET");
+    CHECK((sync_seen & WINHTTP_CALLBACK_STATUS_SENDING_REQUEST) && (sync_seen & WINHTTP_CALLBACK_STATUS_REQUEST_SENT), "sync callbacks %#lx", sync_seen);
+    WinHttpCloseHandle(r);
+
+    /* pinning failed: closed inside SENDING_REQUEST, nothing reaches the server */
+    r = tls_open(c, L"GET", L"/sync-pinned");
+    sync_seen = 0; sync_close = TRUE;
+    WinHttpSetStatusCallback(r, tls_sync_cb, mask, 0);
+    SetLastError(0xdead);
+    CHECK(!WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, 0) && GetLastError() == ERROR_WINHTTP_OPERATION_CANCELLED, "sync pinned: error %lu", GetLastError());
+    CHECK((sync_seen & WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING) && !(sync_seen & WINHTTP_CALLBACK_STATUS_REQUEST_SENT), "sync pinned: seen %#lx", sync_seen);
+    CHECK(tls_hits(L"/sync-pinned") == 1, "sync pinned: the server got the closed request");
+}
+static void tls_sync_tests(void)
+{
+    HINTERNET s = WinHttpOpen(L"TitaniaTest/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
+    HINTERNET c = WinHttpConnect(s, L"127.0.0.1", tls_port, 0);
+    HINTERNET r = tls_open(c, L"GET", L"/hello");
+    char buf[64];
+    BYTE der1[4096], der2[4096]; DWORD n1 = 0, n2 = 0;
+
+    /* before the request: no certificate yet; misuse */
+    const CERT_CONTEXT *cert = (void *)1; DWORD len = sizeof cert;
+    SetLastError(0xdead);
+    CHECK(!WinHttpQueryOption(r, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert, &len) && GetLastError() == ERROR_WINHTTP_INCORRECT_HANDLE_STATE && !cert, "cert before send");
+    len = 0;
+    CHECK(!WinHttpQueryOption(r, WINHTTP_OPTION_SERVER_CERT_CONTEXT, NULL, &len) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len == sizeof(void *), "cert size %lu", len);
+    len = sizeof(WINHTTP_CERTIFICATE_INFO) - 1;
+    CHECK(!WinHttpQueryOption(r, WINHTTP_OPTION_SECURITY_CERTIFICATE_STRUCT, buf, &len) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len == sizeof(WINHTTP_CERTIFICATE_INFO), "struct size %lu", len);
+    len = 2;
+    CHECK(!WinHttpQueryOption(r, WINHTTP_OPTION_SECURITY_KEY_BITNESS, buf, &len) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len == 4, "bitness size %lu", len);
+    len = sizeof(WINHTTP_SECURITY_INFO) - 1;
+    CHECK(!WinHttpQueryOption(r, WINHTTP_OPTION_SECURITY_INFO, NULL, &len) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len == sizeof(WINHTTP_SECURITY_INFO), "security info size %lu", len);
+    CHECK(!WinHttpQueryOption(r, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "NULL length");
+    len = sizeof cert;
+    CHECK(!WinHttpQueryOption(c, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert, &len) && GetLastError() == ERROR_WINHTTP_INCORRECT_HANDLE_TYPE, "cert on a connection handle");
+    cert = (void *)0xdeadbeef; len = sizeof cert;
+    CHECK(!WinHttpQueryOption(s, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert, &len) && GetLastError() == ERROR_WINHTTP_INCORRECT_HANDLE_TYPE &&
+          cert == (void *)0xdeadbeef, "cert on a session handle: %p", (void *)cert);
+    len = 0;
+    CHECK(!WinHttpQueryOption(r, WINHTTP_OPTION_SERVER_CERT_CHAIN_CONTEXT, NULL, &len) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len == sizeof(void *), "chain size %lu", len);
+    const CERT_CHAIN_CONTEXT *chain0 = (void *)0xdeadbeef; len = sizeof chain0 - 1;
+    CHECK(!WinHttpQueryOption(r, WINHTTP_OPTION_SERVER_CERT_CHAIN_CONTEXT, &chain0, &len) && GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
+          len == sizeof(void *) && chain0 == (void *)0xdeadbeef, "chain short buffer %lu", len);
+    DWORD bits = 7; len = sizeof bits;
+    CHECK(WinHttpQueryOption(r, WINHTTP_OPTION_SECURITY_KEY_BITNESS, &bits, &len) && !bits, "bitness before send %lu", bits);
+
+    CHECK(WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(r, NULL) && status_of(r) == 200, "TLS GET");
+    check_tls_options(r, "sync", der1, &n1);
+    CHECK(read_body(r, buf, sizeof buf) == 11, "TLS body '%s'", buf);
+    check_tls_options(r, "after the body", NULL, NULL);
+    WinHttpCloseHandle(r);
+
+    /* the next request reuses the kept-alive connection: the certificate is still known */
+    r = tls_open(c, L"POST", L"/echo");
+    CHECK(WinHttpSendRequest(r, NULL, 0, "abc", 3, 3, 0) && WinHttpReceiveResponse(r, NULL) && status_of(r) == 200, "TLS POST (reused)");
+    check_tls_options(r, "reused", der2, &n2);
+    CHECK(n1 && n1 == n2 && !memcmp(der1, der2, n1), "same certificate %lu/%lu", n1, n2);
+    WinHttpCloseHandle(r);
+    tls_sync_callback_tests(c);
+    WinHttpCloseHandle(c);
+
+    /* plain http: no certificate, zero key bits */
+    c = WinHttpConnect(s, L"127.0.0.1", port, 0);
+    r = get(c, L"GET", L"/hello");
+    CHECK(WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(r, NULL), "plain GET");
+    len = sizeof cert;
+    CHECK(!WinHttpQueryOption(r, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &cert, &len) && GetLastError() == ERROR_WINHTTP_INCORRECT_HANDLE_STATE, "plain: no cert");
+    const CERT_CHAIN_CONTEXT *chain = (void *)1; len = sizeof chain;
+    CHECK(!WinHttpQueryOption(r, WINHTTP_OPTION_SERVER_CERT_CHAIN_CONTEXT, &chain, &len) && GetLastError() == ERROR_WINHTTP_INCORRECT_HANDLE_STATE && !chain, "plain: no chain");
+    WINHTTP_CERTIFICATE_INFO ci; len = sizeof ci;
+    CHECK(!WinHttpQueryOption(r, WINHTTP_OPTION_SECURITY_CERTIFICATE_STRUCT, &ci, &len) && GetLastError() == ERROR_WINHTTP_INCORRECT_HANDLE_STATE, "plain: no struct");
+    bits = 7; len = sizeof bits;
+    CHECK(WinHttpQueryOption(r, WINHTTP_OPTION_SECURITY_KEY_BITNESS, &bits, &len) && !bits, "plain: bitness %lu", bits);
+    WINHTTP_SECURITY_INFO si; memset(&si, 0xcc, sizeof si); len = sizeof si;
+    CHECK(WinHttpQueryOption(r, WINHTTP_OPTION_SECURITY_INFO, &si, &len) && !si.ConnectionInfo.dwProtocol && !si.CipherInfo.dwCipherSuite, "plain: security info");
+    len = sizeof bits;
+    SetLastError(0xdead);
+    CHECK(!WinHttpQueryOption(r, 9999, &bits, &len) && GetLastError() == ERROR_WINHTTP_INVALID_OPTION, "unknown option");
+    WinHttpCloseHandle(r);
+    WinHttpCloseHandle(c);
+    WinHttpCloseHandle(s);
+}
+
+/* async: the options inside SENDING_REQUEST; a callback that closes the request there (failed pinning) */
+static HANDLE tls_done;
+static DWORD tls_seen, tls_err, tls_status;
+static BOOL tls_close_in_sending;
+static HINTERNET tls_req;   /* the request under test: a late HANDLE_CLOSING of the one before is not its */
+static void CALLBACK tls_cb(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVOID info, DWORD len)
+{
+    (void)ctx; (void)len;
+    if (h != tls_req) return;
+    tls_seen |= status;
+    switch (status) {
+    case WINHTTP_CALLBACK_STATUS_SENDING_REQUEST:
+        check_tls_options(h, "SENDING_REQUEST", NULL, NULL);
+        if (tls_close_in_sending) WinHttpCloseHandle(h);
+        break;
+    case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
+        if (!WinHttpWriteData(h, "hello", 5, NULL)) { tls_err = GetLastError(); SetEvent(tls_done); }   /* the body only now */
+        break;
+    case WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE:
+        if (!WinHttpReceiveResponse(h, NULL)) { tls_err = GetLastError(); SetEvent(tls_done); }
+        break;
+    case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
+        tls_status = status_of(h);
+        SetEvent(tls_done);
+        break;
+    case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
+        tls_err = ((WINHTTP_ASYNC_RESULT *)info)->dwError;
+        SetEvent(tls_done);
+        break;
+    case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING:
+        if (tls_close_in_sending) SetEvent(tls_done);
+        break;
+    }
+}
+static void tls_async_tests(void)
+{
+    tls_done = CreateEventA(NULL, FALSE, FALSE, NULL);
+    HINTERNET s = WinHttpOpen(L"TitaniaTest/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, WINHTTP_FLAG_ASYNC);
+    HINTERNET c = WinHttpConnect(s, L"127.0.0.1", tls_port, 0);
+    DWORD mask = WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_SEND_REQUEST | WINHTTP_CALLBACK_FLAG_HANDLES;
+    for (int i = 0; i < 2; i++) {   /* a new connection, then the kept-alive one; the body comes after SENDREQUEST_COMPLETE */
+        HINTERNET r = tls_req = tls_open(c, L"POST", L"/echo");
+        tls_seen = tls_err = tls_status = 0; tls_close_in_sending = FALSE;
+        WinHttpSetStatusCallback(r, tls_cb, mask, 0);
+        CHECK(WinHttpSendRequest(r, NULL, 0, NULL, 0, 5, 1), "async TLS send %d", i);
+        CHECK(WaitForSingleObject(tls_done, 15000) == WAIT_OBJECT_0, "async TLS %d timed out", i);
+        CHECK(!tls_err && tls_status == 200 && (tls_seen & WINHTTP_CALLBACK_STATUS_SENDING_REQUEST), "async TLS %d: error %lu status %lu seen %#lx", i, tls_err, tls_status, tls_seen);
+        WinHttpCloseHandle(r);
+    }
+
+    /* pinning failed: the request closed inside SENDING_REQUEST ends there, its handle closes */
+    HINTERNET r = tls_req = tls_open(c, L"GET", L"/pinned");
+    tls_seen = tls_err = tls_status = 0; tls_close_in_sending = TRUE;
+    WinHttpSetStatusCallback(r, tls_cb, mask, 0);
+    CHECK(WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, 1), "async pinned send");
+    CHECK(WaitForSingleObject(tls_done, 15000) == WAIT_OBJECT_0, "pinned close timed out");
+    CHECK((tls_seen & WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING) && !(tls_seen & (WINHTTP_CALLBACK_STATUS_REQUEST_SENT | WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE)),
+          "closed in SENDING_REQUEST: seen %#lx", tls_seen);
+    CHECK(tls_hits(L"/pinned") == 0, "closed in SENDING_REQUEST: the request reached the server");
+    WinHttpCloseHandle(c);
+
+    /* a failed handshake (TLS to the plain server) fails before SENDING_REQUEST */
+    c = WinHttpConnect(s, L"127.0.0.1", port, 0);
+    r = tls_req = tls_open(c, L"GET", L"/hello");
+    tls_seen = tls_err = 0; tls_close_in_sending = FALSE;
+    WinHttpSetStatusCallback(r, tls_cb, mask, 0);
+    CHECK(WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, 1), "async handshake failure send");
+    CHECK(WaitForSingleObject(tls_done, 15000) == WAIT_OBJECT_0, "handshake failure timed out");
+    CHECK((tls_err == ERROR_WINHTTP_SECURE_FAILURE || tls_err == ERROR_WINHTTP_CONNECTION_ERROR) && !(tls_seen & WINHTTP_CALLBACK_STATUS_SENDING_REQUEST),
+          "handshake failure: error %lu seen %#lx", tls_err, tls_seen);
+    WinHttpCloseHandle(r);
+    WinHttpCloseHandle(c);
+    WinHttpCloseHandle(s);
+}
+
 static void url_tests(void)
 {
     URL_COMPONENTS uc = { sizeof uc };
@@ -317,6 +557,11 @@ int main(int argc, char **argv)
     async_tests();
     url_tests();
     proxy_tests();
+    if (argc > 2) {
+        tls_port = (INTERNET_PORT)atoi(argv[2]);
+        tls_sync_tests();
+        tls_async_tests();
+    } else printf("winhttp: no TLS server, TLS option tests skipped\n");
     if (!fails) printf("WINHTTP OK\n");
     return fails != 0;
 }

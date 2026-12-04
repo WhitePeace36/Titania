@@ -29,6 +29,14 @@ enum tt_http_err { TT_HTTP_OK, TT_HTTP_NOLIB, TT_HTTP_URL, TT_HTTP_SCHEME, TT_HT
  * SECURITY_FLAG_IGNORE_*); CA, date and usage need libcurl on OpenSSL, else they stay checked */
 enum { TT_CERT_IGNORE_UNKNOWN_CA = 1, TT_CERT_IGNORE_DATE = 2, TT_CERT_IGNORE_WRONG_USAGE = 4, TT_CERT_IGNORE_CN = 8 };
 
+/* the TLS peer a request went out to: set when the handshake is done (new or reused connection), before
+ * the request is sent; empty on plain http. OpenSSL builds of libcurl only. */
+struct tt_http_tls {
+    std::vector<std::string> certs;   /* DER, the server's own first, then the chain it sent */
+    unsigned version = 0, suite = 0, bits = 0;   /* wire version (0x0303: TLS 1.2), IANA cipher suite, cipher key bits */
+    std::string suite_name;           /* IANA name, "TLS_AES_256_GCM_SHA384" */
+};
+
 struct tt_http_req {
     /* request: set before tt_http_start */
     std::string method = "GET", url, agent, proxy, noproxy;   /* proxy "": environment, "-": none */
@@ -40,15 +48,18 @@ struct tt_http_req {
     long connect_ms = 60000, recv_ms = 0;                     /* 0: no limit */
     long total_ms = 0;                                        /* the whole transfer, redirects included; 0: no limit */
     uint64_t upload_total = 0;                                /* request body size (tt_http_write) */
+    bool want_tls = false;                                    /* capture the TLS peer (tt_http_tls_peer); off: no cost */
+    bool hold_send = false;                                   /* connected: wait for tt_http_send_go before sending */
 
     /* transfer state, under mu */
     pthread_mutex_t mu; pthread_cond_t cv;
     pthread_t th; bool started = false, joined = false;
-    bool sent = false, headers_done = false, done = false, cancel = false, paused = false, timed_out = false;
+    bool sent = false, send_go = false, headers_done = false, done = false, cancel = false, paused = false, timed_out = false;
     tt_http_err err = TT_HTTP_OK; std::string errtext;
     long status = 0; std::string status_text, version = "HTTP/1.1", raw;   /* raw: final response's header block, CRLF lines */
     std::vector<std::pair<std::string, std::string>> resp;
     std::string effective_url;
+    tt_http_tls tls;
     std::string body; size_t body_pos = 0; uint64_t received = 0;
     std::string up; size_t up_pos = 0; uint64_t up_sent = 0;
     uint64_t last_data_ms = 0;
@@ -68,6 +79,8 @@ long tt_http_read(tt_http_req *r, void *p, size_t n, bool fill);   /* bytes, 0 a
 void tt_http_stop(tt_http_req *r);                     /* cancel and join the transfer (r stays valid) */
 void tt_http_cancel(tt_http_req *r);                   /* ask the transfer to stop; waiters return */
 uint64_t tt_http_content_length(tt_http_req *r);       /* ~0ull: unknown */
+void tt_http_send_go(tt_http_req *r);                  /* hold_send: the request may go out now */
+bool tt_http_tls_peer(tt_http_req *r, tt_http_tls &out);   /* copy of r->tls; false: no TLS peer (yet) */
 
 /* WebSocket connection after a 101 upgrade (WinHTTP): raw bytes through libcurl (TLS included); the
  * framing is the caller's. Sends and receives may run at the same time on two threads. */
