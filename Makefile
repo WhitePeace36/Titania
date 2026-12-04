@@ -140,7 +140,13 @@ PROTO_H     := $(PROTO_NAMES:%=$(BUILD)/proto/%-client-protocol.h)
 PROTO_C     := $(PROTO_NAMES:%=$(BUILD)/proto/%-protocol.c)
 
 SRCS := $(wildcard src/*.cpp)
-OBJS := $(SRCS:src/%.cpp=$(BUILD)/%.o) $(BUILD)/seh_asm.o $(PROTO_C:%.c=%.o)
+# glu32 (src/glu.cpp): SGI's GLU in third_party/glu (README.md there), built as its authors wrote it, with
+# Windows calling conventions and GL through opengl32 (compat/glu_build.h); NDEBUG: an assert() on bad input from the
+# program would end the process (built as upstream release builds are)
+GLU_C   := $(wildcard third_party/glu/wine/*.c)
+GLU_CC  := $(wildcard third_party/glu/libnurbs/*/*.cc)
+GLU_OBJS := $(GLU_C:third_party/glu/wine/%.c=$(BUILD)/glu/%.o) $(GLU_CC:third_party/glu/libnurbs/%.cc=$(BUILD)/glu/%.o)
+OBJS := $(SRCS:src/%.cpp=$(BUILD)/%.o) $(BUILD)/seh_asm.o $(PROTO_C:%.c=%.o) $(GLU_OBJS)
 
 # plain `make` builds the runtime for $(ARCH) (default x86_64); `make all` builds everything
 .DEFAULT_GOAL := runtime
@@ -251,6 +257,17 @@ $(BUILD)/%.d: ;
 .PRECIOUS: $(BUILD)/%.d
 -include $(wildcard $(BUILD)/*.d)
 
+GLU_FLAGS := -O2 -g -w -DNDEBUG -fno-strict-aliasing -D_GNU_SOURCE -U_FORTIFY_SOURCE $(ARCHFLAGS) $(SANFLAGS) -fasynchronous-unwind-tables \
+             -Ithird_party/glu/compat -Ithird_party/glu/include $(addprefix -Ithird_party/glu/libnurbs/,internals interface nurbtess) \
+             -include third_party/glu/compat/glu_build.h -MMD -MP
+$(BUILD)/glu/%.o: third_party/glu/wine/%.c $(wildcard third_party/glu/compat/*.h) | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) $(GLU_FLAGS) -std=gnu11 -c -o $@ $<
+$(BUILD)/glu/%.o: third_party/glu/libnurbs/%.cc $(wildcard third_party/glu/compat/*.h) | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(GLU_FLAGS) -std=gnu++14 -fno-exceptions -fno-rtti -c -o $@ $<
+-include $(wildcard $(BUILD)/glu/*.d $(BUILD)/glu/*/*.d)
+
 $(BUILD)/seh_asm.o: src/seh_asm.S | $(BUILD)
 	$(CC) $(ARCHFLAGS) -c -o $@ $<
 
@@ -309,7 +326,7 @@ DLLTOOL ?= x86_64-w64-mingw32-dlltool
 CLANG_TARGET := x86_64-w64-mingw32
 endif
 CLANG   ?= clang
-TESTS   := hello user32sizes ansicompat codepage codepage_utf8 appmodel urlmon rtl dialog winmm midi mci d3dcompiler proton unixcall steamclient crtext crtconf console comrt dinput cursoricon winhier dbghelp compat atom dirwatch crt pathcch oleaut32 kernelext security msxml ntdll addrspace vm rpcrt4 shlwapi process iocp pipe shared fiber stackalign dwrite comctl32 user32ext gdi gdifont gdiwl opengl threads files comm cxx window vkinfo vkclear vkwsi d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync sockmsg sockext sockrobust iphlpapi netprofm winhttpws wininet winhttp schannel authenticode services audio avrt msacm xinput hid display dwm pace combobox filedlg unload mfplat mfwriter marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink shfileop shelldefaults credman httpapi crypt32 bcrypt ncrypt xwindow msi msi_patch builtinprog regedit regexe cmdexe wic gdiplus gdiplusext richedit keyboard rawinput wlhints vcredist_fake webview2_fake vcredist_check redist_load redist_import redist_clr redist_physx redist_vc140 redist_sxsdll regenv redist_dx setupapi sxs redist_sxs redist_msxml exelib dpi dpi_pm dpi_sys msgqueue usp10 anticheat steambridge heapexec syscall perflib webview2 comlocal qwave rasapi32 mfengine amdlibs dshow wmvcore activeds icu netcore_apphost gameinput_os nvapi fingerprint skeleton dstorage ddraw d2d1 xusb trayicon wtsapi eventlog dcomp typelib storage tasksched rpcndr debugapi printing d3d10 mmdevapi d3dcompiler_dxbc presentation instrcb wine_names
+TESTS   := hello user32sizes ansicompat codepage codepage_utf8 appmodel urlmon rtl dialog winmm midi mci d3dcompiler proton unixcall steamclient crtext crtconf console comrt dinput cursoricon winhier dbghelp compat atom dirwatch crt pathcch oleaut32 kernelext security msxml ntdll addrspace vm rpcrt4 shlwapi process iocp pipe shared fiber stackalign dwrite comctl32 user32ext gdi gdifont gdiwl opengl glu threads files comm cxx window vkinfo vkclear vkwsi d3d11clear d3d12clear d3dbench bench mtbench registry sockets sockasync sockmsg sockext sockrobust iphlpapi netprofm winhttpws wininet winhttp schannel authenticode services audio avrt msacm xinput hid display dwm pace combobox filedlg unload mfplat mfwriter marshal nonclient xaudio2 dsound sync iobench gameinput clipboard ime oledrag imgcache mfsession dllpath repaint formatmsg shelllink shfileop shelldefaults credman httpapi crypt32 bcrypt ncrypt xwindow msi msi_patch builtinprog regedit regexe cmdexe wic gdiplus gdiplusext richedit keyboard rawinput wlhints vcredist_fake webview2_fake vcredist_check redist_load redist_import redist_clr redist_physx redist_vc140 redist_sxsdll regenv redist_dx setupapi sxs redist_sxs redist_msxml exelib dpi dpi_pm dpi_sys msgqueue usp10 anticheat steambridge heapexec syscall perflib webview2 comlocal qwave rasapi32 mfengine amdlibs dshow wmvcore activeds icu netcore_apphost gameinput_os nvapi fingerprint skeleton dstorage ddraw d2d1 xusb trayicon wtsapi eventlog dcomp typelib storage tasksched rpcndr debugapi printing d3d10 mmdevapi d3dcompiler_dxbc presentation instrcb wine_names
 TEST_LIBS := -lqwave -llz32 -lshell32 -limm32 -lwininet -lwinhttp -lsecur32 -lwintrust -lopengl32 -lpdh -lversion -lmsimg32 -lmswsock -liphlpapi -lcomctl32 -ldwrite -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -lcrypt32 -ladvapi32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lhttpapi -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -lwbemuuid -luuid
 test-bins: $(TESTS:%=$(BUILD)/tests/%.exe) $(BUILD)/tests/wlpeer $(if $(filter i386,$(ARCH)),$(BUILD)/tests/msvceh32.exe $(BUILD)/tests/seh32.exe $(BUILD)/tests/cxxeh64/b-fh3/cxxeh64.exe $(BUILD)/tests/addrspace_laa.exe $(BUILD)/tests/addrspace_gui.exe,$(BUILD)/tests/seh.exe $(BUILD)/tests/vm_lowva.exe $(BUILD)/tests/msvceh64.exe $(BUILD)/tests/cxxeh64/b-fh3/cxxeh64.exe $(BUILD)/tests/msvcp.exe $(BUILD)/tests/msvcp_native/msvcp_native.exe)
 # a native Wayland client standing in for a native application in the clipboard tests (host build for any ARCH)
@@ -386,6 +403,7 @@ $(BUILD)/tests/ddwrap_other/ddraw.dll: tests/ddwrap_dll.c | $(BUILD)/tests
 	mkdir -p $(BUILD)/tests/ddwrap_other
 	$(MINGW) -O2 -shared -static -fno-optimize-sibling-calls -Wl,--kill-at -o $@ $<
 $(BUILD)/tests/msacm.exe: TEST_LIBS += -lmsacm32
+$(BUILD)/tests/glu.exe: TEST_LIBS += -lglu32
 $(BUILD)/tests/crypt32.exe: TEST_LIBS += -lncrypt
 $(BUILD)/tests/ncrypt.exe: TEST_LIBS += -lncrypt
 $(BUILD)/tests/wic.exe: TEST_LIBS += -lwindowscodecs

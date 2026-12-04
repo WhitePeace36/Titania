@@ -22,8 +22,8 @@ pkgdesc='Wayland-native Windows compatibility runtime (with its own DXVK, VKD3D-
 arch=('x86_64')
 url='https://github.com/WhitePeace36/Titania'
 # Titania is GPL-2.0-only; the bundled DXVK and d7vk are Zlib, VKD3D-Proton LGPL-2.1-or-later, the
-# 32-bit FFmpeg with x264 GPL-2.0-or-later, dxvk-nvapi MIT
-license=('GPL-2.0-only' 'Zlib' 'LGPL-2.1-or-later' 'GPL-2.0-or-later' 'MIT')
+# 32-bit FFmpeg with x264 GPL-2.0-or-later, dxvk-nvapi MIT; glu32's SGI GLU (built in) SGI-B-2.0
+license=('GPL-2.0-only' 'Zlib' 'LGPL-2.1-or-later' 'GPL-2.0-or-later' 'MIT' 'SGI-B-2.0')
 depends=(
   glibc gcc-libs wayland libxkbcommon libpipewire openssl libxml2 libxslt icu freetype2 harfbuzz fontconfig pixman libpng zlib libjpeg-turbo
   vulkan-icd-loader vkd3d
@@ -171,4 +171,6 @@ package() {
   install -Dm644 "$srcdir/dxvk-nvapi/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/dxvk-nvapi-LICENSE"
   # d7vk is Zlib like DXVK, with its own copyright lines
   install -Dm644 "$srcdir/d7vk-LICENSE-$_d7vk_commit" "$pkgdir/usr/share/licenses/$pkgname/d7vk-LICENSE"
+  # glu32 is SGI's GLU (third_party/glu): its notice travels with the binary
+  install -Dm644 third_party/glu/LICENSE "$pkgdir/usr/share/licenses/$pkgname/glu-LICENSE"
 }

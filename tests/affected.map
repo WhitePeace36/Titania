@@ -29,7 +29,10 @@ src/msvcrt_str.cpp      FULL
 src/msvcrt_time.cpp     FULL
 src/msvcrt_internal.h   FULL
 src/unixlib*            FULL
-third_party/*           FULL
+third_party/vulkan/*    FULL
+third_party/protocols/* FULL
+third_party/glu/*       ^glu
+src/opengl.cpp          ^glu
 
 # the fuzz harnesses and what they test (their regression run)
 tests/fuzz/*            ^fuzz-regress

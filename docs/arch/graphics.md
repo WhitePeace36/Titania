@@ -148,7 +148,13 @@ PE-side GL would only add work.
   as they do under Wine.
 - Debug-output callbacks are ms_abi; a SysV trampoline calls them, on a TEB created on demand
   if the driver reports from its own thread.
+- Every host GL pointer starts as `gl_noop` (returns 0): a GL call before any WGL call, after EGL failed or
+  for a function the driver lacks is a no-op, as on Windows, and `wglGetProcAddress` reports the latter as missing.
 - `wglUseFontBitmaps` builds `glBitmap` display lists from GDI glyphs.
+- `glu32.dll` (`src/glu.cpp`, `third_party/glu`): SGI's reference GLU, unmodified (Wine's tessellator, quadrics,
+  mipmaps and projection, which match Windows' GLU 1.2; Mesa's NURBS renderer), compiled with the Windows
+  calling convention on its API and the program's callbacks. Its GL calls go straight to the driver through
+  opengl32's host pointers (`tt_gl_host_slot`); the host libGLU is never loaded. `tests/glu.c`.
 - Not implemented: `PFD_DRAW_TO_BITMAP`, `WGL_ARB_pbuffer`, layer planes,
   `wglUseFontOutlines`. Child windows render into their top-level window's surface without an
   offset.

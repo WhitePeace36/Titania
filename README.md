@@ -57,7 +57,7 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | shlwapi `Path*`/`Str*`/`SH*`, rpcrt4 UUIDs, NDR engine (stubless proxies/stubs) and RPC over ncalrpc/ncacn_np, window stations/desktops | ✅ |
 | **GDI**: DCs, DIBs, blits/ROPs, shapes, regions, paths, mapping modes, alpha, FreeType text; window DCs presented through `wl_shm` | ✅ |
 | Printing: "Microsoft Print to PDF" and CUPS printers (winspool, printer DCs, raw jobs), PrintDlg/PrintDlgEx/PageSetupDlg | ✅ |
-| **OpenGL**: `opengl32.dll`/WGL on EGL, GL calls straight into the host driver (2974 functions, GL 4.6 compat/core, ES via WGL_EXT_create_context_es2_profile), pixel formats with MSAA/sRGB, swap control | ✅ |
+| **OpenGL**: `opengl32.dll`/WGL on EGL, GL calls straight into the host driver (2974 functions, GL 4.6 compat/core, ES via WGL_EXT_create_context_es2_profile), pixel formats with MSAA/sRGB, swap control; `glu32.dll` (SGI's GLU incl. NURBS) | ✅ |
 | user32 resources (strings, menus, accelerators), clipboard (Wayland `wl_data_device`), version resources, pdh counters | ✅ |
 | Classic Win32 apps (MFC, Delphi, Inno Setup): WMI hardware queries (`Win32_*` from DMI/CPUID/sysfs), INI files, activation contexts, dialogs, `BUTTON`/`EDIT`/`STATIC`/`LISTBOX`/`COMBOBOX`, menu bars and popup menus, non-client scroll bars, list view, tree view, toolbar, status bar, tab, trackbar, up-down and progress controls, window hooks (`WH_CBT`), atoms, mmio/RIFF, UAC elevation for `runas`, processor topology | ✅ |
 | **Chromium** (headless, multi-process): `--dump-dom` of local pages and HTTPS sites | ✅ |
@@ -338,6 +338,7 @@ src/user32.cpp    windows, messages, input, monitors, display modes, DPI
 src/wayland.cpp   Wayland backend (xdg-shell, subsurfaces, viewporter, seat, outputs)
 src/vulkan.cpp    vulkan-1.dll bridge (+ gen/gen_vulkan.py generated thunks)
 src/opengl.cpp    opengl32.dll: WGL on EGL (+ gen/gen_opengl.py generated GL thunks)
+src/glu.cpp       glu32.dll: SGI's GLU (third_party/glu) over opengl32
 src/gdi*.cpp      gdi32: objects, DCs, drawing, regions, paths, text (FreeType)
 src/dirwatch.cpp  ReadDirectoryChangesW / FindFirstChangeNotification on inotify
 src/d3d10.cpp     d3d10.dll/d3d10_1.dll device creation over a native d3d10core.dll
@@ -368,4 +369,4 @@ pinned FFmpeg release and x264 commit named in its `VERSION` file.
 - Titania's fast thread start exposed a DXVK 3.2 initialization race, fixed upstream in
   736e80b (the pinned commit). See docs/arch/graphics.md.
 - Third-party: Vulkan headers (Apache-2.0/MIT, `third_party/vulkan`), `kde-output-order-v1.xml`
-  (MIT-CMU, `third_party/protocols`).
+  (MIT-CMU, `third_party/protocols`), SGI's GLU for glu32 (SGI Free Software License B 2.0, `third_party/glu`).

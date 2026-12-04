@@ -55,6 +55,11 @@ static WINAPI void tt_glDebugMessageCallbackARB(GLDEBUGPROCARB cb, const void *u
 static WINAPI void tt_glDebugMessageCallbackAMD(GLDEBUGPROCAMD cb, void *user);
 #include "gl_thunks.inc"
 
+/* every host slot holds this until the driver has the function: a GL call without WGL (or after EGL failed) is a
+ * no-op returning 0, as on Windows. Host ABI, the caller pops its arguments, so it fits every signature. */
+static void *gl_noop() { return nullptr; }
+__attribute__((constructor)) static void gl_noop_slots() { for (const gl_func &f : gl_funcs) *f.host = (void *)gl_noop; }
+
 enum : DWORD {
     ERROR_INVALID_PIXEL_FORMAT = 2000, ERROR_BUSY_ = 170, ERROR_INVALID_OPERATION_ = 4317,
     ERROR_INVALID_VERSION_ARB = 0x2095, ERROR_INVALID_PROFILE_ARB = 0x2096,
@@ -157,7 +162,7 @@ static void gl_init()
     for (const gl_func &f : gl_funcs) {
         void *p = libgl ? dlsym(libgl, f.name) : NULL;
         if (!p) p = (void *)h_eglGetProcAddress(f.name);
-        *f.host = p;
+        if (p) *f.host = p;
     }
     TT_TRACE("OpenGL: EGL %d.%d on %s, %zu pixel formats, vendor %s\n", maj, min, gl_wayland ? "Wayland" : "surfaceless",
              fmts.size(), h_eglQueryString(dpy, EGL_VENDOR));
@@ -664,6 +669,8 @@ static WINAPI BOOL tt_wglMakeContextCurrentARB(HDC draw, HDC read, void *h)
     return make_current(draw, read, c);
 }
 static WINAPI void *tt_wglGetCurrentContext(void) { return cur_ctx; }
+/* glu32's mipmap code (third_party/glu/wine/mipmap.c): fails without a current context, as Windows' does */
+extern "C" void *tt_gl_current_context(void) { return cur_ctx; }
 static WINAPI HDC tt_wglGetCurrentDC(void) { return cur_dc; }
 static WINAPI HDC tt_wglGetCurrentReadDCARB(void) { return cur_rdc; }
 /* EGL shares at creation: a context not used yet is recreated sharing with `a` */
@@ -804,19 +811,26 @@ static const struct { const char *name; void *fn; } wgl_ext[] = {
     { "wglGetPixelFormatAttribivARB", (void *)tt_wglGetPixelFormatAttribivARB }, { "wglGetSwapIntervalEXT", (void *)tt_wglGetSwapIntervalEXT },
     { "wglMakeContextCurrentARB", (void *)tt_wglMakeContextCurrentARB }, { "wglSwapIntervalEXT", (void *)tt_wglSwapIntervalEXT },
 };
-static WINAPI void *tt_wglGetProcAddress(const char *name)
+static const gl_func *gl_find(const char *name)
 {
-    if (!name || !gl_ready()) return nullptr;
-    for (auto &e : wgl_ext) if (!strcmp(e.name, name)) return e.fn;
     size_t lo = 0, hi = sizeof gl_funcs / sizeof gl_funcs[0];
     while (lo < hi) {
         size_t mid = (lo + hi) / 2;
         int c = strcmp(name, gl_funcs[mid].name);
-        if (!c) return *gl_funcs[mid].host ? gl_funcs[mid].thunk : nullptr;
+        if (!c) return &gl_funcs[mid];
         if (c < 0) hi = mid; else lo = mid + 1;
     }
     return nullptr;
 }
+static WINAPI void *tt_wglGetProcAddress(const char *name)
+{
+    if (!name || !gl_ready()) return nullptr;
+    for (auto &e : wgl_ext) if (!strcmp(e.name, name)) return e.fn;
+    const gl_func *f = gl_find(name);
+    return f && *f->host != (void *)gl_noop ? f->thunk : nullptr;
+}
+/* glu32 (src/glu.cpp): where the host function lands at the first WGL call; constant, never NULL (gl_noop) */
+void **tt_gl_host_slot(const char *name) { const gl_func *f = gl_find(name); return f ? f->host : nullptr; }
 
 /* gdi32: the same functions under their GDI names */
 static WINAPI int tt_ChoosePixelFormat(HDC dc, const PFD *p) { return tt_wglChoosePixelFormat(dc, p); }

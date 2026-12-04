@@ -596,6 +596,7 @@ run "user32 resources, menus, accelerators, clipboard, SendNotifyMessage/SendMes
 run "ANSI entry points and MFC imports (CharUpperBuffA, DrawState, GrayString, DDE lParams, ...)" "ANSICOMPAT OK" ../titania ansicompat.exe
 # (TITANIA_WINE_DLLS: opengl.exe stands for Proton's module that uses the wglWine* dmabuf export, DECISIONS 46)
 run "opengl (WGL on EGL: pixel formats, legacy/core/debug contexts, read-back, shared lists, font lists)" "OPENGL OK" env TITANIA_STRICT=1 TITANIA_WINE_DLLS="$PWD/$T" ../titania opengl.exe
+run "glu (glu32 imported: strings, projection, tessellator callbacks, quadrics, mipmaps, gluScaleImage, NURBS)" "GLU OK" env TITANIA_STRICT=1 ../titania glu.exe
 run "gdifont (face cache: matching, sizes, quality, threads, fallback; glyph metrics; font resources; enumeration; kerning; charsets)" "GDIFONT OK" env TITANIA_STRICT=1 ../titania gdifont.exe
 run "gdi32 (DIBs, blits, ROPs, shapes, regions, mapping, paths, alpha, text, window DCs, metafiles)" "GDI OK" ../titania gdi.exe
 run "codepage (legacy code pages: SBCS/DBCS tables, best fit, GetCPInfo, lead bytes)" "CODEPAGE OK" env TITANIA_STRICT=1 ../titania codepage.exe
