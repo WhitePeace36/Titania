@@ -1920,6 +1920,10 @@ static WINAPI LONG tt_AppPolicyGetWindowingModel(HANDLE tok, int *p) { (void)tok
 /* the CLR flavour a process may load: a desktop (unpackaged) app gets the classic .NET Framework; kernelbase only
  * (seen missing in a real game, topic 231) */
 static WINAPI LONG tt_AppPolicyGetClrCompat(HANDLE tok, int *p) { (void)tok; if (!p) return 87; *p = 1; /* AppPolicyClrCompat_ClassicDesktop */ return 0; }
+/* a desktop app may load any Media Foundation codec, open files with full access, and manages its own lifetime */
+static WINAPI LONG tt_AppPolicyGetMediaFoundationCodecLoading(HANDLE tok, int *p) { (void)tok; if (!p) return 87; *p = 0; /* All */ return 0; }
+static WINAPI LONG tt_AppPolicyGetCreateFileAccess(HANDLE tok, int *p) { (void)tok; if (!p) return 87; *p = 0; /* Full */ return 0; }
+static WINAPI LONG tt_AppPolicyGetLifecycleManagement(HANDLE tok, int *p) { (void)tok; if (!p) return 87; *p = 0; /* Unmanaged */ return 0; }
 
 /* WinRT initialisation is COM initialisation (no Windows Runtime classes are provided) */
 static WINAPI LONG tt_RoInitialize(int type)
@@ -2148,7 +2152,7 @@ static WINAPI BOOL tt_UnregisterSuspendResumeNotification(HANDLE h) { (void)h; r
 
 TT_EXPORTS("kernel32", kernel32_appmodel,
     TT_X(AppPolicyGetProcessTerminationMethod), TT_X(AppPolicyGetThreadInitializationType), TT_X(AppPolicyGetShowDeveloperDiagnostic),
-    TT_X(AppPolicyGetWindowingModel), TT_X(AppPolicyGetClrCompat), TT_X(RoInitialize), TT_X(RoUninitialize), TT_X(NetGetAadJoinInformation), TT_X(NetFreeAadJoinInformation),
+    TT_X(AppPolicyGetWindowingModel), TT_X(AppPolicyGetClrCompat), TT_X(AppPolicyGetMediaFoundationCodecLoading), TT_X(AppPolicyGetCreateFileAccess), TT_X(AppPolicyGetLifecycleManagement), TT_X(RoInitialize), TT_X(RoUninitialize), TT_X(NetGetAadJoinInformation), TT_X(NetFreeAadJoinInformation),
     TT_X(NetApiBufferFree), TT_X(NetGetJoinInformation), TT_X(NetUserGetInfo), TT_X(DsRoleGetPrimaryDomainInformation), TT_X(DsRoleFreeMemory))
 TT_EXPORTS("userenv", userenv_profile, TT_X(GetProfileType), TT_X(CreateEnvironmentBlock), TT_X(DestroyEnvironmentBlock),
     TT_X(ExpandEnvironmentStringsForUserW), TT_X(ExpandEnvironmentStringsForUserA),

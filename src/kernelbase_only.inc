@@ -22,6 +22,8 @@
 "AllocateAndInitializeSid",
 "AllocateLocallyUniqueId",
 "AppPolicyGetClrCompat",
+"AppPolicyGetCreateFileAccess",
+"AppPolicyGetLifecycleManagement",
 "AppPolicyGetProcessTerminationMethod",
 "AppPolicyGetShowDeveloperDiagnostic",
 "AppPolicyGetThreadInitializationType",

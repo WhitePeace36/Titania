@@ -17,6 +17,7 @@
 namespace {
 
 constexpr LONG APPMODEL_ERROR_NO_PACKAGE = 15700;
+constexpr LONG APPMODEL_ERROR_NO_APPLICATION = 15703;
 constexpr LONG ERROR_NOT_FOUND_ = 1168;
 constexpr size_t PKG_NAME_MIN = 3, PKG_NAME_MAX = 50, RESOURCEID_MAX = 30, PUBLISHERID_LEN = 13, FULL_NAME_MAX = 127;
 
@@ -264,6 +265,8 @@ static WINAPI LONG tt_GetPackagesByPackageFamily(const WCHAR *family, UINT32 *co
 static WINAPI LONG tt_GetCurrentPackageId(UINT32 *len, BYTE *b) { return !len || (!b && *len) ? ERROR_INVALID_PARAMETER : APPMODEL_ERROR_NO_PACKAGE; }
 static WINAPI LONG tt_GetCurrentPackageFullName(UINT32 *len, WCHAR *b) { return !len || (!b && *len) ? ERROR_INVALID_PARAMETER : APPMODEL_ERROR_NO_PACKAGE; }
 static WINAPI LONG tt_GetCurrentPackageFamilyName(UINT32 *len, WCHAR *b) { return !len || (!b && *len) ? ERROR_INVALID_PARAMETER : APPMODEL_ERROR_NO_PACKAGE; }
+/* no application identity either: an unpackaged process has no AppUserModelID */
+static WINAPI LONG tt_GetCurrentApplicationUserModelId(UINT32 *len, WCHAR *b) { return !len || (!b && *len) ? ERROR_INVALID_PARAMETER : APPMODEL_ERROR_NO_APPLICATION; }
 static WINAPI LONG tt_GetCurrentPackagePath(UINT32 *len, WCHAR *b) { return !len || (!b && *len) ? ERROR_INVALID_PARAMETER : APPMODEL_ERROR_NO_PACKAGE; }
 static WINAPI LONG tt_GetCurrentPackageInfo(UINT32 flags, UINT32 *len, BYTE *b, UINT32 *count)
 {
@@ -291,6 +294,6 @@ static WINAPI HMODULE tt_LoadPackagedLibrary(const WCHAR *name, DWORD reserved)
 
 TT_EXPORTS("kernelbase", appmodel,
     TT_X(PackageFullNameFromId), TT_X(PackageFamilyNameFromId), TT_X(PackageIdFromFullName), TT_X(GetPackagePathByFullName),
-    TT_X(GetPackagePath), TT_X(GetPackagesByPackageFamily), TT_X(GetCurrentPackageId), TT_X(GetCurrentPackageFullName),
+    TT_X(GetPackagePath), TT_X(GetPackagesByPackageFamily), TT_X(GetCurrentPackageId), TT_X(GetCurrentApplicationUserModelId), TT_X(GetCurrentPackageFullName),
     TT_X(GetCurrentPackageFamilyName), TT_X(GetCurrentPackagePath), TT_X(GetCurrentPackageInfo), TT_X(GetPackageFullName),
     TT_X(GetPackageFamilyName), TT_X(LoadPackagedLibrary))

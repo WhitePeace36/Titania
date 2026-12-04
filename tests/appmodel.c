@@ -220,6 +220,39 @@ int main(void)
         CHECK(!SetupDiGetDeviceInterfaceAlias((HANDLE)(ULONG_PTR)0x1234, NULL, &g, &b) && GetLastError() == ERROR_INVALID_PARAMETER);
     }
 
+    /* the other policies of a desktop app (topic 251): codecs All (0) in kernel32 and kernelbase, file access Full (0)
+     * and lifecycle Unmanaged (0) in kernelbase only; every token, a NULL policy is ERROR_INVALID_PARAMETER */
+    {
+        typedef LONG (WINAPI *Policy_t)(HANDLE, int *);
+        static const struct { const char *name; BOOL k32; } pol[] = {
+            { "AppPolicyGetMediaFoundationCodecLoading", TRUE }, { "AppPolicyGetCreateFileAccess", FALSE }, { "AppPolicyGetLifecycleManagement", FALSE } };
+        for (int i = 0; i < 3; i++) {
+            Policy_t f = (Policy_t)fn("kernelbase.dll", pol[i].name);
+            void *k = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), pol[i].name);
+            if (pol[i].k32 ? !k : k != NULL) { printf("FAIL kernel32!%s export\n", pol[i].name); fails++; }
+            if (!f) continue;
+            HANDLE toks[] = { (HANDLE)(LONG_PTR)-6, (HANDLE)(LONG_PTR)-4, NULL };
+            for (int t = 0; t < 3; t++) {
+                int v = 0x7fffffff;
+                if (f(toks[t], &v) != ERROR_SUCCESS || v != 0) { printf("FAIL %s token %d: %d\n", pol[i].name, t, v); fails++; }
+            }
+            CHECK(f(NULL, NULL) == ERROR_INVALID_PARAMETER);
+        }
+    }
+    /* GetCurrentApplicationUserModelId: an unpackaged process has none */
+    {
+        Current_t GetCurrentApplicationUserModelId = (Current_t)fn("kernel32.dll", "GetCurrentApplicationUserModelId");
+        if (GetCurrentApplicationUserModelId) {
+            CHECK(fn("kernelbase.dll", "GetCurrentApplicationUserModelId") != NULL);
+            len = 256; buf[0] = 'x';
+            CHECK(GetCurrentApplicationUserModelId(&len, buf) == 15703 /* APPMODEL_ERROR_NO_APPLICATION */ && buf[0] == 'x');
+            len = 0;
+            CHECK(GetCurrentApplicationUserModelId(&len, NULL) == 15703);
+            CHECK(GetCurrentApplicationUserModelId(NULL, buf) == ERROR_INVALID_PARAMETER);
+            len = 5;
+            CHECK(GetCurrentApplicationUserModelId(&len, NULL) == ERROR_INVALID_PARAMETER);
+        }
+    }
     /* AppPolicyGetClrCompat (kernelbase only; topic 231: it was missing): a desktop app is ClassicDesktop (1) */
     {
         typedef LONG (WINAPI *ClrCompat_t)(HANDLE, int *);
