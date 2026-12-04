@@ -395,7 +395,7 @@ $(BUILD)/tests/gameinput_fake.dll: tests/gameinput_fake_dll.c | $(BUILD)/tests
 $(BUILD)/tests/redist_dx.exe: TEST_LIBS += -ld3dx9_43 -ld3dcompiler_43
 $(BUILD)/tests/activeds.exe: TEST_LIBS += -lactiveds -ladsiid
 $(BUILD)/tests/usp10.exe: TEST_LIBS += -lusp10
-$(BUILD)/tests/%.exe: tests/%.c tests/vk_common.h | $(BUILD)/tests
+$(BUILD)/tests/%.exe: tests/%.c tests/vk_common.h tests/strict_stream.h | $(BUILD)/tests
 	$(MINGW) -O2 -static -Ithird_party/vulkan -o $@ $< $(TEST_LIBS)
 # review S1: a plain Linux program of the user that asks a Titania process's handle broker for handles (refused)
 $(BUILD)/tests/hbroker_intruder: tests/hbroker_intruder_unix.c | $(BUILD)/tests
@@ -634,7 +634,7 @@ $(BUILD)/tests/unload_dll.dll: tests/unload_dll.c $(BUILD)/tests/unload_dep.dll 
 	$(MINGW) -O2 -shared -static -o $@ $< -L$(BUILD)/tests -lunload_dep
 $(BUILD)/tests/unload_fwd.dll: tests/unload_fwd.c tests/unload_fwd.def $(BUILD)/tests/unload_dep.dll | $(BUILD)/tests
 	$(MINGW) -O2 -shared -static -o $@ tests/unload_fwd.c tests/unload_fwd.def
-$(BUILD)/tests/mfplat.exe: tests/mfplat.c | $(BUILD)/tests
+$(BUILD)/tests/mfplat.exe: tests/mfplat.c tests/strict_stream.h | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lmfplat -lmfreadwrite -lmfuuid -lpropsys
 $(BUILD)/tests/mfwriter.exe: tests/mfwriter.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lmf -lmfplat -lmfreadwrite -lmfuuid -lstrmiids
