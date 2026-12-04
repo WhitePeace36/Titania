@@ -1005,6 +1005,41 @@ static void test_threadpool_io_lows(void)
     CloseThreadpoolIo(io);
     CloseHandle(cli); CloseHandle(srv);
 
+    /* L4: FILE_SKIP_COMPLETION_PORT_ON_SUCCESS (the mode of .NET- and Chromium-style socket code): a read that succeeds
+     * at once queues no packet, so no callback runs; the app's CancelThreadpoolIo takes the started count back (MS
+     * docs: required "if the operation completed immediately with success" on such a handle) and the wait returns */
+    tp_pipe(&srv, &cli);
+    io = CreateThreadpoolIo(srv, tp_io_cb, NULL, NULL);
+    CHECK(io != NULL);
+    CHECK(SetFileCompletionNotificationModes(srv, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS));
+    base = tp_calls;
+    int sync_ok = 0;
+    for (int i = 0; i < 3; i++) {
+        CHECK(WriteFile(cli, "s", 1, &n, NULL) && n == 1);
+        StartThreadpoolIo(io);
+        memset(&ov, 0, sizeof ov); buf[0] = 0;
+        if (ReadFile(srv, buf, 1, &n, &ov)) { sync_ok++; CHECK(n == 1 && buf[0] == 's' && ov.Internal == 0 && ov.InternalHigh == 1); CancelThreadpoolIo(io); }
+        else { CHECK(GetLastError() == ERROR_IO_PENDING); CHECK(WaitForSingleObject(tp_sem, 5000) == WAIT_OBJECT_0); base++; }
+    }
+    CHECK(sync_ok == 3);   /* data was there: Windows completes a pipe read at once */
+    tp_wait_bounded(io);
+    CHECK(WaitForSingleObject(tp_sem, 200) == WAIT_TIMEOUT && tp_calls == base);
+    /* a read that pends still calls back once; a synchronous failure (the client gone: ERROR_BROKEN_PIPE) does not */
+    StartThreadpoolIo(io);
+    tp_read(srv, &ov, buf);
+    CHECK(WriteFile(cli, "p", 1, &n, NULL) && n == 1);
+    CHECK(WaitForSingleObject(tp_sem, 5000) == WAIT_OBJECT_0 && tp_calls == base + 1 && tp_ov == &ov && tp_bytes == 1 && buf[0] == 'p');
+    tp_wait_bounded(io);
+    CloseHandle(cli);
+    StartThreadpoolIo(io);
+    memset(&ov, 0, sizeof ov);
+    SetLastError(0xdeadbeef);
+    CHECK(!ReadFile(srv, buf, 1, &n, &ov) && GetLastError() == ERROR_BROKEN_PIPE);
+    CancelThreadpoolIo(io);
+    tp_wait_bounded(io);
+    CHECK(WaitForSingleObject(tp_sem, 200) == WAIT_TIMEOUT && tp_calls == base + 1);
+    CloseThreadpoolIo(io);
+    CloseHandle(srv);
     test_bind_race();
 
     /* L2: a BindIoCompletionCallback binding goes with the handle's last close. Bug: every bound socket kept one
