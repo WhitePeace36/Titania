@@ -14,6 +14,7 @@
  *    functions go through ms_abi wrappers (the compiler saves/restores those registers).
  */
 #include "msvcrt_internal.h"
+#include <limits.h>
 /* ------------------------------------------------------------------ errno / locks / startup */
 
 /* errno is the host's thread-local errno: Titania's CRT functions report through it, and the program's
@@ -261,14 +262,22 @@ static CDECL vfn tt__onexit(vfn f) { pthread_mutex_lock(&exit_lock); if (n_exit_
 static CDECL int tt_atexit(vfn f) { return tt__onexit(f) ? 0 : -1; }
 static CDECL int tt__crt_atexit(vfn f) { return tt_atexit(f); }
 /* at_quick_exit (the header's inline calls _crt_at_quick_exit): quick_exit runs these, newest first, and nothing else */
-static vfn quick_exit_fns[32]; static int n_quick_exit_fns;   /* the C standard's minimum is 32 */
+static vfn *quick_exit_fns; static int n_quick_exit_fns, cap_quick_exit_fns;
 static CDECL int tt__crt_at_quick_exit(vfn f)
 {
     if (!f) return -1;
     pthread_mutex_lock(&exit_lock);
-    int r = n_quick_exit_fns < 32 ? (quick_exit_fns[n_quick_exit_fns++] = f, 0) : -1;
+    if (n_quick_exit_fns == cap_quick_exit_fns) {
+        if (cap_quick_exit_fns > INT_MAX / 2) { pthread_mutex_unlock(&exit_lock); return -1; }
+        int ncap = cap_quick_exit_fns ? cap_quick_exit_fns * 2 : 32;
+        vfn *p = (vfn *)realloc(quick_exit_fns, (size_t)ncap * sizeof *p);
+        if (!p) { pthread_mutex_unlock(&exit_lock); return -1; }
+        quick_exit_fns = p;
+        cap_quick_exit_fns = ncap;
+    }
+    quick_exit_fns[n_quick_exit_fns++] = f;
     pthread_mutex_unlock(&exit_lock);
-    return r;
+    return 0;
 }
 static void run_exit_fns(void)
 {

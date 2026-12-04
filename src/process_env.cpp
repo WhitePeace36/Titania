@@ -1168,27 +1168,45 @@ static WINAPI LPWSTR tt_GetEnvironmentStringsW(void)
     free(a);
     return w;
 }
-/* SetEnvironmentStringsW: the process environment becomes the block ("NAME=value\0...\0\0"), a later entry of a name
- * replacing an earlier one. Every entry needs a '=' after its first character ("=C:=C:\\dir" is one): otherwise nothing
- * changes, ERROR_INVALID_PARAMETER, as on Windows. */
+/* SetEnvironmentStringsW: the process environment becomes the block ("NAME=value\0...\0\0"). Every entry needs a '='
+ * after its first character ("=C:=C:\\dir" is one): otherwise nothing changes, ERROR_INVALID_PARAMETER, as on Windows.
+ * (Windows stores the block verbatim with duplicates kept; collapsing duplicates — last one wins — simplifies lookup.) */
 static WINAPI BOOL tt_SetEnvironmentStringsW(LPWSTR env)
 {
     if (!env) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    int n_in = 0;
     for (const WCHAR *p = env; *p; p += tt_wcslen(p) + 1) {
         const WCHAR *q = p + 1;
         while (*q && *q != '=') q++;
         if (!*q) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        n_in++;
     }
+    char **next = (char **)calloc((size_t)n_in + 1, sizeof(char *));
+    if (!next) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    int next_n = 0;
+    for (const WCHAR *p = env; *p; p += tt_wcslen(p) + 1) {
+        char *e = tt_w2u(p, -1);
+        char *eq = e ? strchr(e + 1, '=') : NULL;
+        if (!e || !eq) {
+            free(e);
+            for (int i = 0; i < next_n; i++) free(next[i]);
+            free(next);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        size_t nl = (size_t)(eq - e);
+        int dup = -1;
+        for (int i = 0; i < next_n; i++)
+            if (!strncasecmp(next[i], e, nl) && next[i][nl] == '=') { dup = i; break; }
+        if (dup >= 0) { free(next[dup]); next[dup] = e; }
+        else next[next_n++] = e;
+    }
+    next[next_n] = NULL;
     pthread_mutex_lock(&tt_env_lock);
     char **old = tt_env;
     int old_n = tt_env_n;
-    tt_env = NULL; tt_env_n = 0;
-    for (const WCHAR *p = env; *p; p += tt_wcslen(p) + 1) {
-        char *e = tt_w2u(p, -1), *eq = strchr(e + 1, '=');
-        tt_process::env_set_locked(e, (size_t)(eq - e), eq + 1);
-        free(e);
-    }
-    if (!tt_env) tt_env = (char **)calloc(1, sizeof(char *));   /* an empty environment is a valid one */
+    tt_env = next;
+    tt_env_n = next_n;
     pthread_mutex_unlock(&tt_env_lock);
     for (int i = 0; i < old_n; i++) free(old[i]);
     free(old);

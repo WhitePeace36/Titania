@@ -523,6 +523,10 @@ static void test_evt_subscribe(void)
     CHECK(!sub(NULL, ev, L"Application", L"*", NULL, NULL, NULL, 1 /* EvtSubscribeToFutureEvents */) && GetLastError() == 15007 /* ERROR_EVT_CHANNEL_NOT_FOUND */);
     SetLastError(0xdeadbeef);
     CHECK(!sub(NULL, ev, L"Application", NULL, NULL, NULL, NULL, 2 | 0x1000 | 0x10000) && GetLastError() == 15007);
+    SetLastError(0xdeadbeef);   /* callback without signal event: valid args, no channel */
+    CHECK(!sub(NULL, NULL, L"Application", L"*", NULL, NULL, (void *)test_evt_subscribe, 1) && GetLastError() == 15007);
+    SetLastError(0xdeadbeef);   /* both signal event and callback: rejected on Windows */
+    CHECK(!sub(NULL, ev, L"Application", L"*", NULL, NULL, (void *)test_evt_subscribe, 1) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);   /* no origin flag */
     CHECK(!sub(NULL, ev, L"Application", L"*", NULL, NULL, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);   /* neither an event nor a callback */

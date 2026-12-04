@@ -2308,28 +2308,47 @@ static void check_argv(const char *self, int line, const char *cl, const char *w
 }
 /* ---- _Exit, _exit, quick_exit (ucrtbase, api-ms-win-crt-runtime-l1-1-0) ----
  * the child: an atexit function writing "A", at_quick_exit functions writing "Q" then "R" (registered in that order),
- * then the exit function given, with code 42. Bug: _Exit was missing (the unimplemented-import stub returned 0 and
- * ARC Raiders ran into the int3 after its call), and quick_exit ignored the at_quick_exit functions. */
+ * then the exit function given, with code 42. Also tests >32 at_quick_exit registrations ("quick_exit_many").
+ * Bug: _Exit was missing (the unimplemented-import stub returned 0 and ARC Raiders ran into the int3 after its call),
+ * quick_exit ignored the at_quick_exit functions, and at_quick_exit was capped at 32. */
 static void exit_out(const char *s) { DWORD n; WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), s, (DWORD)strlen(s), &n, NULL); }
 static void __cdecl exit_a(void) { exit_out("A"); }
 static void __cdecl exit_q(void) { exit_out("Q"); }
 static void __cdecl exit_r(void) { exit_out("R"); }
+static int (__cdecl *exit_aqe)(void (__cdecl *)(void));
+static void __cdecl exit_nested(void) { exit_out("N"); }
+static void __cdecl exit_dot(void) { exit_out("."); }
+static void __cdecl exit_first(void) { exit_out("F"); if (exit_aqe) exit_aqe(exit_nested); }
 static int exit_child(const char *how)
 {
     HMODULE rt = LoadLibraryA("api-ms-win-crt-runtime-l1-1-0.dll");
-    void (__cdecl *fn)(int) = (void (__cdecl *)(int))GetProcAddress(rt, how);
+    int many = !strcmp(how, "quick_exit_many");
+    const char *sym = many ? "quick_exit" : how;
+    void (__cdecl *fn)(int) = (void (__cdecl *)(int))GetProcAddress(rt, sym);
     int (__cdecl *aqe)(void (__cdecl *)(void)) = (int (__cdecl *)(void (__cdecl *)(void)))GetProcAddress(rt, "_crt_at_quick_exit");
     int (__cdecl *ate)(void (__cdecl *)(void)) = (int (__cdecl *)(void (__cdecl *)(void)))GetProcAddress(rt, "_crt_atexit");
-    if (!fn || !aqe || !ate || (void *)fn != ucrt(how)) return 90;
+    if (!fn || !aqe || !ate || (void *)fn != ucrt(sym)) return 90;
+    if (many) {
+        exit_aqe = aqe;
+        if (ate(exit_a) || aqe(NULL) != -1) return 91;
+        if (aqe(exit_q)) return 91;
+        for (int i = 0; i < 40; i++) if (aqe(exit_dot)) return 91;   /* >32: table grows */
+        if (aqe(exit_first)) return 91;
+        fn(42);
+        return 92;
+    }
     if (ate(exit_a) || aqe(exit_q) || aqe(exit_r) || aqe(NULL) != -1) return 91;
     fn(42);
     return 92;   /* never: these do not return */
 }
 static void test_exit_kinds(const char *self)
 {
-    static const struct { const char *how, *out; } t[] = { { "_Exit", "" }, { "_exit", "" }, { "quick_exit", "RQ" } };
+    static const struct { const char *how, *out; } t[] = {
+        { "_Exit", "" }, { "_exit", "" }, { "quick_exit", "RQ" },
+        { "quick_exit_many", "FN........................................Q" },
+    };
     for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) {
-        char out[64] = "", cl[MAX_PATH + 32];
+        char out[128] = "", cl[MAX_PATH + 32];
         SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
         HANDLE f = CreateFileA("exit.out", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, 0, NULL);
         STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;

@@ -2997,23 +2997,26 @@ static void test_set_env_strings(void)
     WCHAR *copy = malloc((len + 2) * sizeof(WCHAR)); memcpy(copy, saved, (len + 2) * sizeof(WCHAR));
     FreeEnvironmentStringsW(saved);
     /* an entry without '=' after its first character: nothing changes */
-    static WCHAR bad1[] = L"TTA=1\0NOEQUALS\0", bad2[] = L"=LEADONLY\0";
+    static WCHAR bad1[] = L"TTA=1\0NOEQUALS\0", bad2[] = L"=LEADONLY\0", bad3[] = L"=\0";
     SetLastError(0xdeadbeef);
     CHECK(!ses(bad1) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);
     CHECK(!ses(bad2) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);
+    CHECK(!ses(bad3) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
     CHECK(!ses(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(GetEnvironmentVariableW(L"TTXSAVE", v, 64) == 4 && !GetEnvironmentVariableW(L"TTA", v, 64));
     /* a new environment: the old names are gone, a later entry of a name (any case) replaces an earlier one */
-    static WCHAR next[] = L"TTA=1\0=C:=C:\\x\0ttb=2\0TTB=3\0TTE=\0";
+    static WCHAR next[] = L"TTA=1\0=C:=C:\\x\0ttb=2\0TTB=3\0TTE=\0TTU=caf\x00e9\0";
     CHECK(ses(next));
     CHECK(GetEnvironmentVariableW(L"TTA", v, 64) == 1 && !wcscmp(v, L"1"));
     CHECK(GetEnvironmentVariableW(L"ttb", v, 64) == 1 && !wcscmp(v, L"3"));
     CHECK(GetEnvironmentVariableW(L"=C:", v, 64) == 4 && !wcscmp(v, L"C:\\x"));
+    CHECK(GetEnvironmentVariableW(L"TTU", v, 64) == 4 && !wcscmp(v, L"caf\x00e9"));
     SetLastError(0xdeadbeef);
     CHECK(!GetEnvironmentVariableW(L"TTXSAVE", v, 64) && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
-    CHECK(env_block_count() == 4);
+    CHECK(env_block_count() == 5);
     /* empty, through kernelbase's export */
     static WCHAR empty[] = L"\0";
     CHECK(ses_kb(empty) && env_block_count() == 0);
