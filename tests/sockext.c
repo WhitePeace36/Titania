@@ -894,6 +894,93 @@ static void catalogue_admin(void)
 
 /* ------------------------------------------------------------------ WSAIoctl codes, GetAddrInfoEx */
 
+static int ioctl_apc_calls; static DWORD ioctl_apc_err, ioctl_apc_size;
+static void CALLBACK ioctl_apc(DWORD err, DWORD size, LPWSAOVERLAPPED ov, DWORD flags) { (void)ov; (void)flags; ioctl_apc_calls++; ioctl_apc_err = err; ioctl_apc_size = size; }
+/* argument sizes and counts as Windows checks them (Wine's ws2_32 tests, checked on Windows) */
+static void ioctl_sizes(SOCKET u, SOCKET c)
+{
+    DWORD n; ULONG val;
+    /* FIONREAD/SIOCATMARK: a short output fails before the driver, the count untouched (bug: set to 0) */
+    n = 0xdeadbeef; CHECK(WSAIoctl(c, FIONREAD, NULL, 0, &val, sizeof val - 1, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT && n == 0xdeadbeef);
+    n = 0xdeadbeef; CHECK(WSAIoctl(c, SIOCATMARK, NULL, 0, &val, sizeof val - 1, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT && n == 0xdeadbeef);
+    n = 0xdeadbeef; CHECK(WSAIoctl(c, FIONREAD, NULL, 0, NULL, 4, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT && n == 0xdeadbeef);
+    CHECK(WSAIoctl(c, FIONREAD, NULL, 0, &val, sizeof val, NULL, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+    n = 0xdeadbeef; val = 7; CHECK(WSAIoctl(c, FIONREAD, NULL, 0, &val, sizeof val, &n, NULL, NULL) == 0 && n == sizeof val && val == 0);
+    /* FIONBIO: the input is a ULONG; a longer one is fine, a shorter one WSAEFAULT; no output, a count of 0 */
+    val = 0;
+    CHECK(WSAIoctl(u, FIONBIO, &val, 3, NULL, 0, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+    CHECK(WSAIoctl(u, FIONBIO, NULL, 4, NULL, 0, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+    ULONGLONG big = 0; n = 0xdeadbeef;
+    CHECK(WSAIoctl(u, FIONBIO, &big, sizeof big, NULL, 0, &n, NULL, NULL) == 0 && n == 0);
+    /* SIO_KEEPALIVE_VALS: 12 bytes in */
+    struct tcp_keepalive ka = { 1, 30000, 1000 };
+    n = 0xdeadbeef; CHECK(WSAIoctl(c, SIO_KEEPALIVE_VALS, &ka, 0, NULL, 0, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT && n == 0);
+    n = 0xdeadbeef; CHECK(WSAIoctl(c, SIO_KEEPALIVE_VALS, NULL, sizeof ka, NULL, 0, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT && n == 0);
+    n = 0xdeadbeef; CHECK(WSAIoctl(c, SIO_KEEPALIVE_VALS, &ka, sizeof ka, NULL, 0, &n, NULL, NULL) == 0 && n == 0);
+    CHECK(WSAIoctl(c, SIO_KEEPALIVE_VALS, &ka, sizeof ka, NULL, 0, NULL, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+    /* SIO_GET_EXTENSION_FUNCTION_POINTER: an unknown GUID is WSAEINVAL with the count untouched; a short output WSAEFAULT */
+    GUID bogus = { 0xdeadbeef, 1, 2, { 3, 4, 5, 6, 7, 8, 9, 10 } }, acc = WSAID_ACCEPTEX; void *fn = NULL;
+    n = 0xdeadbeef; CHECK(WSAIoctl(c, SIO_GET_EXTENSION_FUNCTION_POINTER, &bogus, sizeof bogus, &fn, sizeof fn, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL && n == 0xdeadbeef);
+    CHECK(WSAIoctl(c, SIO_GET_EXTENSION_FUNCTION_POINTER, &acc, sizeof acc, &fn, sizeof fn - 1, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+    CHECK(WSAIoctl(c, SIO_GET_EXTENSION_FUNCTION_POINTER, &acc, sizeof acc - 1, &fn, sizeof fn, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+    n = 0; CHECK(WSAIoctl(c, SIO_GET_EXTENSION_FUNCTION_POINTER, &acc, sizeof acc, &fn, sizeof fn, &n, NULL, NULL) == 0 && n == sizeof fn && fn);
+    /* SIO_IDEAL_SEND_BACKLOG_QUERY: a connected stream socket only (bug: 64 KiB for any socket) */
+    SOCKET t = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(WSAIoctl(t, SIO_IDEAL_SEND_BACKLOG_QUERY, NULL, 0, &val, sizeof val, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAENOTCONN);
+    closesocket(t);
+    CHECK(WSAIoctl(u, SIO_IDEAL_SEND_BACKLOG_QUERY, NULL, 0, &val, sizeof val, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEOPNOTSUPP);
+    val = 0; CHECK(WSAIoctl(c, SIO_IDEAL_SEND_BACKLOG_QUERY, NULL, 0, &val, sizeof val, &n, NULL, NULL) == 0 && val == 0x10000 && n == 4);
+    /* SIO_ADDRESS_LIST_QUERY: the size needed with WSAEFAULT; a buffer shorter than the count WSAEINVAL and 0 */
+    char buf[4096]; DWORD need = 0;
+    CHECK(WSAIoctl(u, SIO_ADDRESS_LIST_QUERY, NULL, 0, NULL, 0, &need, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT && need >= sizeof(void *));
+    n = 0xdeadbeef; CHECK(WSAIoctl(u, SIO_ADDRESS_LIST_QUERY, NULL, 0, buf, 1, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL && n == 0);
+    n = 0xdeadbeef; CHECK(WSAIoctl(u, SIO_ADDRESS_LIST_QUERY, NULL, 0, buf, sizeof(void *) - 1, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL && n == 0);
+    n = 0xdeadbeef; CHECK(WSAIoctl(u, SIO_ADDRESS_LIST_QUERY, NULL, 0, buf, 0, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT && n == need);
+    n = 0xdeadbeef; CHECK(WSAIoctl(u, SIO_ADDRESS_LIST_QUERY, NULL, 0, NULL, sizeof buf, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT && n == need);
+    if (need > sizeof(void *)) {   /* addresses: a buffer for the count alone is short, nothing written */
+        memset(buf, 0xcc, sizeof buf); n = 0xdeadbeef;
+        CHECK(WSAIoctl(u, SIO_ADDRESS_LIST_QUERY, NULL, 0, buf, sizeof(void *), &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT && n == need && *(DWORD *)buf == 0xcccccccc);
+    }
+    n = 0; CHECK(WSAIoctl(u, SIO_ADDRESS_LIST_QUERY, NULL, 0, buf, sizeof buf, &n, NULL, NULL) == 0 && n == need);
+    /* SIO_ROUTING_INTERFACE_QUERY: no or a short address WSAEINVAL, family 0 WSAEAFNOSUPPORT, the unspecified address
+     * WSAEINVAL, no output WSAEFAULT, all with the count untouched; a short output WSAEFAULT with the size (bug:
+     * WSAEFAULT for all of them, 0.0.0.0 routed to the loopback) */
+    struct sockaddr_in in = { 0 }, out;
+    n = 0xdeadbeef; CHECK(WSAIoctl(u, SIO_ROUTING_INTERFACE_QUERY, &in, sizeof in - 1, &out, sizeof out, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL && n == 0xdeadbeef);
+    n = 0xdeadbeef; CHECK(WSAIoctl(u, SIO_ROUTING_INTERFACE_QUERY, NULL, sizeof in, &out, sizeof out, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL && n == 0xdeadbeef);
+    n = 0xdeadbeef; CHECK(WSAIoctl(u, SIO_ROUTING_INTERFACE_QUERY, &in, sizeof in, &out, sizeof out, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEAFNOSUPPORT && n == 0xdeadbeef);
+    in.sin_family = AF_INET;
+    n = 0xdeadbeef; CHECK(WSAIoctl(u, SIO_ROUTING_INTERFACE_QUERY, &in, sizeof in, &out, sizeof out, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL && n == 0xdeadbeef);
+    in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    n = 0xdeadbeef; CHECK(WSAIoctl(u, SIO_ROUTING_INTERFACE_QUERY, &in, sizeof in, NULL, sizeof out, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT && n == 0xdeadbeef);
+    n = 0xdeadbeef; CHECK(WSAIoctl(u, SIO_ROUTING_INTERFACE_QUERY, &in, sizeof in, &out, sizeof out - 1, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT && n == sizeof out);
+    CHECK(WSAIoctl(u, SIO_ROUTING_INTERFACE_QUERY, &in, sizeof in, &out, sizeof out, NULL, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+    n = 0; memset(&out, 0, sizeof out);
+    CHECK(WSAIoctl(u, SIO_ROUTING_INTERFACE_QUERY, &in, sizeof in, &out, sizeof out, &n, NULL, NULL) == 0 && n == sizeof out && out.sin_family == AF_INET && out.sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+    struct sockaddr_in6 in6 = { 0 }, out6; in6.sin6_family = AF_INET6;   /* :: has no route either */
+    n = 0xdeadbeef; CHECK(WSAIoctl(u, SIO_ROUTING_INTERFACE_QUERY, &in6, sizeof in6, &out6, sizeof out6, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL && n == 0xdeadbeef);
+    n = 0xdeadbeef; CHECK(WSAIoctl(u, SIO_ROUTING_INTERFACE_QUERY, &in6, sizeof in, &out6, sizeof out6, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL);
+    /* an unknown code: WSAEOPNOTSUPP at once with a count of 0; with an OVERLAPPED pending, then STATUS_NOT_SUPPORTED
+     * to the port, or WSAEOPNOTSUPP to the completion routine, the count untouched (bug: failed at once) */
+    static const DWORD codes[] = { 0xdeadbeef, FIOASYNC, 0x667e, SIO_FLUSH };
+    HANDLE port = CreateIoCompletionPort((HANDLE)u, NULL, 123, 0);
+    CHECK(port != NULL);
+    for (int i = 0; i < 4; i++) {
+        WSAOVERLAPPED ov = { 0 }; ULONG_PTR key = 0; OVERLAPPED *po = NULL;
+        n = 0xdeadbeef; CHECK(WSAIoctl(u, codes[i], NULL, 0, NULL, 0, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEOPNOTSUPP && n == 0);
+        CHECK(WSAIoctl(u, codes[i], NULL, 0, NULL, 0, NULL, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+        n = 0xdeadbeef; CHECK(WSAIoctl(u, codes[i], NULL, 0, NULL, 0, &n, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING && n == 0xdeadbeef);
+        n = 0xdeadbeef;
+        CHECK(!GetQueuedCompletionStatus(port, &n, &key, &po, 1000) && GetLastError() == ERROR_NOT_SUPPORTED && n == 0 && key == 123 && po == (OVERLAPPED *)&ov);
+        CHECK(ov.Internal == (ULONG_PTR)0xC00000BB && ov.InternalHigh == 0);
+        ioctl_apc_calls = 0; ioctl_apc_err = 0; ioctl_apc_size = 0xdeadbeef;
+        n = 0xdeadbeef; CHECK(WSAIoctl(u, codes[i], NULL, 0, NULL, 0, &n, &ov, ioctl_apc) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING && n == 0xdeadbeef);
+        CHECK(SleepEx(1000, TRUE) == WAIT_IO_COMPLETION && ioctl_apc_calls == 1 && ioctl_apc_err == WSAEOPNOTSUPP && ioctl_apc_size == 0);
+    }
+    CHECK(GetQueuedCompletionStatus(port, &n, (ULONG_PTR *)&val, (OVERLAPPED **)&fn, 0) == FALSE && GetLastError() == WAIT_TIMEOUT);   /* nothing more */
+    CloseHandle(port);
+}
+
 static void ioctl_codes(void)
 {
     SOCKET u = socket(AF_INET, SOCK_DGRAM, 0);
@@ -977,6 +1064,7 @@ static void ioctl_codes(void)
     CHECK(WSAIoctl(u, SIO_ADDRESS_LIST_CHANGE, NULL, 0, NULL, 0, &n, &lov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
     u_long nb = 1; ioctlsocket(c, FIONBIO, &nb);
     CHECK(WSAIoctl(c, SIO_ADDRESS_LIST_CHANGE, NULL, 0, NULL, 0, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK);
+    ioctl_sizes(u, c);
     closesocket(c); closesocket(s); closesocket(u);
     CHECK(WaitForSingleObject(lov.hEvent, 2000) == WAIT_OBJECT_0 && lov.Internal == (ULONG_PTR)0xC0000120 /* STATUS_CANCELLED */);
     WSACloseEvent(lov.hEvent);

@@ -233,6 +233,9 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
     if (!ret || !user_writable(ret, sizeof *ret) || (ov && !user_writable(ov, sizeof *ov))) return fault();   /* the count is needed with an OVERLAPPED, too */
     if ((code & 0x80000000) && in && !user_readable(in, inl)) return fault();
     if ((code & 0x40000000) && out && !user_writable(out, outl)) return fault();
+    /* the count: 0 on most failures; the checks ws2_32 makes before the driver leave it as it was */
+    const DWORD ret_in = *ret;
+    auto keep_fail = [&](int e) { *ret = ret_in; set_wsa(e); return SOCKET_ERROR; };
     *ret = 0;
     /* finished at once: the error cleared as on Windows; with an OVERLAPPED the completion still goes out,
        to the completion routine as an APC when there is one (bug: it was never called) */
@@ -248,15 +251,16 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
     switch (code) {
     case FIONBIO_W: case FIONREAD_W: case SIOCATMARK_W: {
         if (code == FIONBIO_W && (!in || inl < 4)) return fault();
+        if (code != FIONBIO_W && (!out || outl < 4)) return keep_fail(WSAEFAULT);   /* the count as it was */
         ULONG v = in && inl >= 4 ? *(ULONG *)in : 0;
         if (tt_ioctlsocket(h, (LONG)code, &v)) return SOCKET_ERROR;
-        if (code != FIONBIO_W) { if (!out || outl < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; } *(ULONG *)out = v; return done(4); }
+        if (code != FIONBIO_W) { *(ULONG *)out = v; return done(4); }
         return done(0);
     }
     case 0xC8000006: {   /* SIO_GET_EXTENSION_FUNCTION_POINTER */
         if (!in || inl < sizeof(WS_GUID) || !out || outl < sizeof(void *)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         for (auto &e : ext_fns) if (!memcmp(&e.g, in, sizeof(WS_GUID))) { *(void **)out = e.fn; return done(sizeof(void *)); }
-        set_wsa(WSAEINVAL); return SOCKET_ERROR;
+        return keep_fail(WSAEINVAL);   /* an unknown GUID: the count and the OVERLAPPED untouched */
     }
     case 0x48000022: case 0x4800001B: case 0x4800001C: case 0x4800001D:   /* SIO_BASE_HANDLE, SIO_BSP_HANDLE(_SELECT/_POLL) */
         if (!out || outl < sizeof(SOCKET)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
@@ -413,7 +417,9 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
     case 0x2000747A:   /* SIO_IDEAL_SEND_BACKLOG_CHANGE: the backlog value never changes here */
         if (ov) { ov->InternalHigh = 0; __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE); set_wsa(WSA_IO_PENDING); return SOCKET_ERROR; }
         set_wsa(WSAEWOULDBLOCK); return SOCKET_ERROR;
-    case 0x4004747B:   /* SIO_IDEAL_SEND_BACKLOG_QUERY */
+    case 0x4004747B:   /* SIO_IDEAL_SEND_BACKLOG_QUERY: connected stream sockets only (bug: any socket had one) */
+        if (r.s->type != SOCK_STREAM) { set_wsa(WSAEOPNOTSUPP); return SOCKET_ERROR; }
+        { sockaddr_storage pa; socklen_t pl = sizeof pa; if (getpeername(r.fd, (sockaddr *)&pa, &pl)) { set_wsa(WSAENOTCONN); return SOCKET_ERROR; } }
         if (!out || outl < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         *(ULONG *)out = 65536; return done(4);
     case 0x28000017: {   /* SIO_ADDRESS_LIST_CHANGE: completes at the next address change (bug: never) */
@@ -448,6 +454,9 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         /* SOCKET_ADDRESS_LIST: the count, then the array at pointer alignment (bug: at 8, so 32-bit programs read
          * the count's padding as the first pointer) */
         DWORD need = (DWORD)(sizeof(void *) + addrs.size() * (sizeof(WS_SOCKET_ADDRESS) + alen));
+        /* a buffer shorter than the header (the count and its padding): WSAEINVAL and a count of 0; else too short:
+         * WSAEFAULT with the size (bug: WSAEFAULT for both) */
+        if (outl && outl < sizeof(void *)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
         *ret = need;
         if (!out || outl < need) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         *(INT *)out = (INT)addrs.size();
@@ -460,8 +469,19 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         return done(need);
     }
     case 0xC8000014: {   /* SIO_ROUTING_INTERFACE_QUERY: the local address a datagram to *in would use */
+        /* no or a short address: WSAEINVAL, an unknown family WSAEAFNOSUPPORT, no output WSAEFAULT, the count
+         * untouched; the unspecified address has no route: WSAEINVAL (bug: WSAEFAULT, and 0.0.0.0 gave the
+         * loopback address) */
+        if (!in || inl < 16 /* sockaddr_in */) return keep_fail(WSAEINVAL);
+        USHORT fam = *(const USHORT *)in;
+        if (fam != 2 && fam != 23) return keep_fail(WSAEAFNOSUPPORT);
+        if (fam == 23 && inl < 28) return keep_fail(WSAEINVAL);
+        if (!out) return keep_fail(WSAEFAULT);
         sockaddr_storage dst; socklen_t dl = addr_in(in, (int)inl, &dst);
-        if (!dl || !out) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        if (!dl) return keep_fail(WSAEINVAL);
+        static const uint8_t any6[16] = {};
+        if (dst.ss_family == AF_INET ? !((sockaddr_in *)&dst)->sin_addr.s_addr : !memcmp(&((sockaddr_in6 *)&dst)->sin6_addr, any6, 16))
+            return keep_fail(WSAEINVAL);
         int u = socket(dst.ss_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
         sockaddr_storage loc; socklen_t ll = sizeof loc;
         bool ok = u >= 0 && !connect(u, (sockaddr *)&dst, dl) && !getsockname(u, (sockaddr *)&loc, &ll);
@@ -474,6 +494,19 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
     }
     }
     TT_TRACE("WSAIoctl(%#x) unsupported\n", code);
+    /* with an OVERLAPPED the driver fails it: pending, then STATUS_NOT_SUPPORTED to the port or event, or
+     * WSAEOPNOTSUPP to the completion routine; the count untouched (bug: failed at once, without the completion
+     * Windows posts) */
+    if (ov) {
+        *ret = ret_in;
+        if (cb) {
+            ov->InternalHigh = 0; __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC00000BB, __ATOMIC_RELEASE);
+            apc_args *a = (apc_args *)malloc(sizeof *a);
+            if (a) { *a = { (ws_cb)cb, WSAEOPNOTSUPP, 0, ov }; tt_queue_apc(tt_current(), apc_tramp, (ULONG_PTR)a); }
+        } else tt_overlapped_complete(r.o.get(), ov, 0xC00000BB /* STATUS_NOT_SUPPORTED */, 0, false);
+        set_wsa(WSA_IO_PENDING);
+        return SOCKET_ERROR;
+    }
     set_wsa(WSAEOPNOTSUPP);
     return SOCKET_ERROR;
 }
