@@ -625,6 +625,65 @@ static void make_image(const char *name, const char *sig, WORD machine, WORD cha
     else b[0x40 + 0x36] = ne_os;
     write_file(name, b, sizeof b);
 }
+/* GetSystemTimes: idle + kernel cover all CPU time (KernelTime includes IdleTime), and the totals
+ * equal the per-processor sums of NtQuerySystemInformation(SystemProcessorPerformanceInformation)
+ * (bug: GetSystemTimes left iowait out of idle and irq/softirq/steal out of kernel, so the two
+ * disagreed and kernel + user fell short of the elapsed CPU time under I/O load) */
+static ULONGLONG ft64(FILETIME f) { return (ULONGLONG)f.dwHighDateTime << 32 | f.dwLowDateTime; }
+static void test_system_times(void)
+{
+    FILETIME i0, k0, u0, i1, k1, u1;
+    CHECK(GetSystemTimes(&i0, &k0, &u0));
+    CHECK(ft64(i0) > 0 && ft64(k0) >= ft64(i0) && ft64(u0) > 0);
+    /* NULL outputs are skipped */
+    CHECK(GetSystemTimes(NULL, NULL, NULL));
+    FILETIME only = { 0, 0 };
+    CHECK(GetSystemTimes(NULL, &only, NULL) && ft64(only) >= ft64(k0));
+    /* sum of SystemProcessorPerformanceInformation, read between two GetSystemTimes calls */
+    typedef LONG (WINAPI *qsi_fn)(int, void *, ULONG, ULONG *);
+    qsi_fn qsi = (qsi_fn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQuerySystemInformation");
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    DWORD n = si.dwNumberOfProcessors;
+    struct { LONGLONG idle, kernel, user, dpc, irq; ULONG count; } *pp = calloc(n, 48);
+    CHECK(sizeof *pp == 48 && qsi && pp);
+    ULONG ret = 0;
+    CHECK(qsi(8, pp, 48 * n - 1, &ret) == (LONG)0xC0000004 && ret == 48 * n);
+    ret = 0;
+    CHECK(qsi(8, NULL, 0, &ret) == (LONG)0xC0000004 && ret == 48 * n);
+    BYTE perf[344];
+    GetSystemTimes(&i0, &k0, &u0);
+    CHECK(qsi(8, pp, 48 * n, &ret) == 0 && ret == 48 * n);
+    CHECK(qsi(2, perf, sizeof perf, &ret) == 0);   /* SystemPerformanceInformation: IdleTime, the same sum */
+    GetSystemTimes(&i1, &k1, &u1);
+    LONGLONG perf_idle; memcpy(&perf_idle, perf, 8);
+    ULONGLONG si_ = 0, sk = 0, su = 0;
+    int per_cpu_ok = 1;
+    for (DWORD c = 0; c < n; c++) {
+        si_ += pp[c].idle; sk += pp[c].kernel; su += pp[c].user;
+        if (pp[c].kernel < pp[c].idle || pp[c].kernel <= 0 || pp[c].dpc < 0 || pp[c].irq < 0 || pp[c].kernel < pp[c].idle + pp[c].dpc + pp[c].irq) per_cpu_ok = 0;
+    }
+    CHECK(per_cpu_ok);
+    /* iowait may step back a little on Linux: allow 0.1 s per CPU around the bracket */
+    ULONGLONG slack = 1000000ull * n;
+    CHECK(si_ + slack >= ft64(i0) && si_ <= ft64(i1) + slack);
+    CHECK((ULONGLONG)perf_idle + slack >= ft64(i0) && (ULONGLONG)perf_idle <= ft64(i1) + slack);
+    CHECK(sk + slack >= ft64(k0) && sk <= ft64(k1) + slack);
+    CHECK(su + slack >= ft64(u0) && su <= ft64(u1) + slack);
+    free(pp);
+    /* the kernel + user delta covers the elapsed time on every processor */
+    LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f);
+    GetSystemTimes(&i0, &k0, &u0); QueryPerformanceCounter(&a);
+    Sleep(400);
+    GetSystemTimes(&i1, &k1, &u1); QueryPerformanceCounter(&b);
+    double wall = (double)(b.QuadPart - a.QuadPart) / (double)f.QuadPart * 1e7 * n;
+    double cpu = (double)(ft64(k1) - ft64(k0) + ft64(u1) - ft64(u0));
+    /* /proc/stat counts 10 ms ticks: up to 3 ticks per processor off, plus 10 % for load */
+    double tol = 300000.0 * n + wall * 0.10;
+    if (!(cpu > wall - tol && cpu < wall + tol)) printf("system times: cpu %.0f wall %.0f\n", cpu, wall);
+    CHECK(cpu > wall - tol && cpu < wall + tol);
+    CHECK(ft64(i1) >= ft64(i0) - slack && ft64(k1) - ft64(k0) + slack >= ft64(i1) - ft64(i0));
+}
+
 static void test_binary_type(void)
 {
     DWORD t = 99; char self[MAX_PATH];
@@ -4083,6 +4142,7 @@ int main(int argc, char **argv)
     test_nls();
     test_codepage_conv();
     test_binary_type();
+    test_system_times();
     test_calendars();
     test_process_accounting();
     test_console_ctrl();

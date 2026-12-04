@@ -436,12 +436,45 @@ static WINAPI BOOL tt_GetLogicalProcessorInformationEx(int rel, void *buf, DWORD
 }
 /* the Linux CPU behind a logical processor index (-1: none) */
 int tt_topo_cpu_id(int index) { const topo &t = get_topo(); return index >= 0 && index < t.n ? t.ids[index] : -1; }
+void tt_cpu_times(tt_cpu_time *out, int n)
+{
+    memset(out, 0, sizeof *out * (size_t)(n > 0 ? n : 0));
+    FILE *f = fopen("/proc/stat", "r");
+    if (!f) return;
+    const topo &t = get_topo();
+    long hz = sysconf(_SC_CLK_TCK);
+    uint64_t hz_ = hz > 0 ? (uint64_t)hz : 100;
+    auto ft = [hz_](unsigned long long ticks) { return (uint64_t)ticks / hz_ * 10000000ull + (uint64_t)ticks % hz_ * 10000000ull / hz_; };
+    char line[512];
+    while (fgets(line, sizeof line, f)) {
+        /* user nice system idle iowait irq softirq steal (guest time is inside user/nice); old
+           kernels lack the later fields */
+        if (strncmp(line, "cpu", 3)) break;   /* the cpu lines come first; the long intr line is not parsed */
+        if (!isdigit((unsigned char)line[3])) continue;   /* the aggregate "cpu  ..." line (cpu%d would take its user ticks) */
+        int cpu; unsigned long long v[8] = {};
+        if (sscanf(line, "cpu%d %llu %llu %llu %llu %llu %llu %llu %llu", &cpu, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]) < 5) continue;
+        for (int i = 0; i < n && i < t.n; i++) {
+            if (t.ids[(size_t)i] != cpu) continue;
+            tt_cpu_time &c = out[i];
+            c.idle = ft(v[3] + v[4]);
+            c.kernel = ft(v[2] + v[5] + v[6] + v[7]) + c.idle;
+            c.user = ft(v[0] + v[1]);
+            c.dpc = ft(v[6]); c.irq = ft(v[5]);
+            break;
+        }
+    }
+    fclose(f);
+}
+/* the sum over the process' logical processors, counted as SystemProcessorPerformanceInformation counts
+   them (bug: idle left out iowait and kernel irq/softirq/steal, so idle + kernel + user fell short of
+   the elapsed CPU time and disagreed with NtQuerySystemInformation) */
 static WINAPI BOOL tt_GetSystemTimes(FILETIME *idle, FILETIME *kern, FILETIME *user)
 {
-    FILE *f = fopen("/proc/stat", "r"); unsigned long long u = 0, ni = 0, s = 0, id = 0;
-    if (f) { if (fscanf(f, "cpu %llu %llu %llu %llu", &u, &ni, &s, &id) != 4) {} fclose(f); }
-    long hz = sysconf(_SC_CLK_TCK);
-    uint64_t I = id * 10000000ull / hz, K = (s + id) * 10000000ull / hz, U = (u + ni) * 10000000ull / hz;
+    int n = tt_ncpus();
+    std::vector<tt_cpu_time> c((size_t)(n > 0 ? n : 1));
+    tt_cpu_times(c.data(), n);
+    uint64_t I = 0, K = 0, U = 0;
+    for (int i = 0; i < n; i++) { I += c[(size_t)i].idle; K += c[(size_t)i].kernel; U += c[(size_t)i].user; }
     if (idle) { idle->dwLowDateTime = (DWORD)I; idle->dwHighDateTime = (DWORD)(I >> 32); }
     if (kern) { kern->dwLowDateTime = (DWORD)K; kern->dwHighDateTime = (DWORD)(K >> 32); }
     if (user) { user->dwLowDateTime = (DWORD)U; user->dwHighDateTime = (DWORD)(U >> 32); }

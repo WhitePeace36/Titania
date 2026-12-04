@@ -769,21 +769,14 @@ static WINAPI NTSTATUS_ tt_NtQuerySystemInformation(int cls, void *buf, ULONG le
         int n = tt_ncpus();
         if (!need(48 * (ULONG)n)) return ST_INFO_LENGTH_MISMATCH;
         memset(b, 0, 48 * (size_t)n);
-        FILE *f = fopen("/proc/stat", "r");
-        long hz = sysconf(_SC_CLK_TCK);
-        if (f) {
-            char line[512];
-            while (fgets(line, sizeof line, f)) {
-                int cpu; unsigned long long us, ni, sy, id, iow, irq, sirq;
-                if (sscanf(line, "cpu%d %llu %llu %llu %llu %llu %llu %llu", &cpu, &us, &ni, &sy, &id, &iow, &irq, &sirq) == 8 && cpu >= 0 && cpu < n) {
-                    int64_t *e = (int64_t *)(b + 48 * cpu), t = 10000000LL / hz;
-                    e[0] = (int64_t)(id + iow) * t;                     /* IdleTime */
-                    e[1] = (int64_t)(sy + irq + sirq + id + iow) * t;   /* KernelTime includes idle on Windows */
-                    e[2] = (int64_t)(us + ni) * t;                      /* UserTime */
-                    e[4] = (int64_t)(irq) * t;
-                }
-            }
-            fclose(f);
+        /* by logical processor index (bug: indexed by Linux CPU number, wrong when the process
+           runs on CPUs 4-7, and per-CPU sums disagreed with GetSystemTimes) */
+        std::vector<tt_cpu_time> c((size_t)n);
+        tt_cpu_times(c.data(), n);
+        for (int i = 0; i < n; i++) {
+            int64_t *e = (int64_t *)(b + 48 * i);
+            e[0] = (int64_t)c[(size_t)i].idle; e[1] = (int64_t)c[(size_t)i].kernel; e[2] = (int64_t)c[(size_t)i].user;
+            e[3] = (int64_t)c[(size_t)i].dpc; e[4] = (int64_t)c[(size_t)i].irq;   /* DpcTime, InterruptTime */
         }
         return ST_SUCCESS;
     }

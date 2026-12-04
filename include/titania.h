@@ -1031,6 +1031,12 @@ int tt_topo_cpu_id(int index);   /* logical CPU index (Windows view) -> Linux CP
 extern uint64_t tt_proc_cpu_sets;   /* SetProcessDefaultCpuSets as logical indexes, 0: none (process.cpp) */
 void tt_thread_apply_affinity(tt_thread *t);   /* priority + hard affinity narrowed by the CPU sets */
 int tt_ncpus(void);   /* CPUs the process may run on (affinity mask; PROTON_CPU_TOPOLOGY narrows it) */
+/* CPU times (100 ns) of logical processors 0..n-1 from /proc/stat, as Windows counts them: idle = idle +
+   iowait; kernel = system + irq + softirq + steal + idle (KernelTime includes IdleTime); user = user + nice;
+   dpc = softirq, irq = irq. Unknown CPUs stay 0. One definition for GetSystemTimes and
+   SystemProcessorPerformanceInformation. */
+struct tt_cpu_time { uint64_t idle, kernel, user, dpc, irq; };
+void tt_cpu_times(struct tt_cpu_time *out, int n);
 extern struct tt_spawn_shared *tt_spawn_info;   /* non-NULL in a process started by CreateProcess */
 void tt_spawn_child_init(void);         /* main(): pick up the shared page */
 /* the primary thread of a child: started (its id and TEB for the parent), at the start wait (init: its initial context;

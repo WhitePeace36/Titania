@@ -120,11 +120,14 @@ NTSTATUS performance_info(void *buf, ULONG len, ULONG *ret)
     if (len < 312) return ST_INFO_LENGTH_MISMATCH;
     uint8_t *b = (uint8_t *)buf;
     memset(b, 0, size);
-    unsigned long long u = 0, ni = 0, sy = 0, id = 0, io = 0;
-    FILE *f = fopen("/proc/stat", "r");
-    if (f) { if (fscanf(f, "cpu %llu %llu %llu %llu %llu", &u, &ni, &sy, &id, &io) < 4) {} fclose(f); }
-    long hz = sysconf(_SC_CLK_TCK);
-    *(LONGLONG *)b = (LONGLONG)((id + io) * (10000000ull / (unsigned long long)(hz > 0 ? hz : 100)));   /* IdleTime */
+    {   /* IdleTime: the sum GetSystemTimes and SystemProcessorPerformanceInformation report */
+        int n = tt_ncpus();
+        std::vector<tt_cpu_time> c((size_t)(n > 0 ? n : 1));
+        tt_cpu_times(c.data(), n);
+        uint64_t idle = 0;
+        for (int i = 0; i < n; i++) idle += c[(size_t)i].idle;
+        *(LONGLONG *)b = (LONGLONG)idle;
+    }
     ULONG *w = (ULONG *)(b + 32);   /* ReadOperationCount, ... */
     long long avail = meminfo_kb("MemAvailable");
     unsigned long long charge, limit; tt_commit_kb(&charge, &limit);
