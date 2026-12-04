@@ -2036,6 +2036,115 @@ static void test_chkstk(void)
     if (veh) RemoveVectoredExceptionHandler(veh);
 }
 
+/* ---- ntdll / advapi32 MD5Init, MD5Update, MD5Final (RFC 1321 + Windows MD5_CTX state) ---- */
+typedef struct {
+    unsigned int i[2];
+    unsigned int buf[4];
+    unsigned char in[64];
+    unsigned char digest[16];
+} test_md5_ctx;
+
+static void md5_hex(const unsigned char d[16], char out[33])
+{
+    static const char hx[] = "0123456789abcdef";
+    for (int i = 0; i < 16; i++) { out[i * 2] = hx[d[i] >> 4]; out[i * 2 + 1] = hx[d[i] & 15]; }
+    out[32] = 0;
+}
+
+static void test_md5(void)
+{
+    HMODULE mods[2] = { GetModuleHandleA("ntdll.dll"), LoadLibraryA("advapi32.dll") };
+    static const struct { const char *msg; const char *hex; } vecs[] = {
+        { "", "d41d8cd98f00b204e9800998ecf8427e" },
+        { "a", "0cc175b9c0f1b6a831c399e269772661" },
+        { "abc", "900150983cd24fb0d6963f7d28e17f72" },
+        { "message digest", "f96b697d7cb7938d525a2f31aaf161d0" },
+        { "abcdefghijklmnopqrstuvwxyz", "c3fcd3d76192e4007dfb496cca67e13b" },
+        { "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", "d174ab98d277d9f5a5611c2c9f419d9f" },
+        { "12345678901234567890123456789012345678901234567890123456789012345678901234567890", "57edf4a22be3c955ac49da2e2107b67a" },
+    };
+    for (int m = 0; m < 2; m++) {
+        CHECK(mods[m] != NULL);
+        if (!mods[m]) continue;
+        void (WINAPI *pInit)(void *) = (void *)GetProcAddress(mods[m], "MD5Init");
+        void (WINAPI *pUpdate)(void *, const unsigned char *, unsigned int) = (void *)GetProcAddress(mods[m], "MD5Update");
+        void (WINAPI *pFinal)(void *) = (void *)GetProcAddress(mods[m], "MD5Final");
+        CHECK(pInit && pUpdate && pFinal);
+        if (!pInit || !pUpdate || !pFinal) continue;
+        /* NULL / 0-length safety */
+        pInit(NULL);
+        pUpdate(NULL, (const unsigned char *)"abc", 3);
+        pFinal(NULL);
+        /* RFC 1321 single-shot & byte-by-byte incremental vectors */
+        for (size_t v = 0; v < sizeof vecs / sizeof vecs[0]; v++) {
+            test_md5_ctx c1, c2;
+            char h1[33], h2[33];
+            size_t len = strlen(vecs[v].msg);
+            memset(&c1, 0xCC, sizeof c1);
+            pInit(&c1);
+            CHECK(c1.i[0] == 0 && c1.i[1] == 0 && c1.buf[0] == 0x67452301u && c1.buf[1] == 0xefcdab89u &&
+                  c1.buf[2] == 0x98badcfeu && c1.buf[3] == 0x10325476u);
+            pUpdate(&c1, NULL, 0);
+            pUpdate(&c1, (const unsigned char *)vecs[v].msg, (unsigned int)len);
+            pUpdate(&c1, NULL, 10); /* NULL data with nonzero len: ignored safely */
+            pFinal(&c1);
+            md5_hex(c1.digest, h1);
+            CHECK(!strcmp(h1, vecs[v].hex));
+
+            pInit(&c2);
+            for (size_t k = 0; k < len; k++) pUpdate(&c2, (const unsigned char *)vecs[v].msg + k, 1);
+            pFinal(&c2);
+            md5_hex(c2.digest, h2);
+            CHECK(!strcmp(h2, vecs[v].hex));
+        }
+        /* Multi-block boundary lengths (55, 56, 63, 64, 65, 128) single-shot vs odd-chunked */
+        unsigned char buf[130];
+        for (int i = 0; i < (int)sizeof buf; i++) buf[i] = (unsigned char)(i * 37 + 11);
+        unsigned int lens[] = { 55, 56, 63, 64, 65, 128 };
+        for (size_t li = 0; li < sizeof lens / sizeof lens[0]; li++) {
+            test_md5_ctx a, b;
+            pInit(&a); pUpdate(&a, buf, lens[li]); pFinal(&a);
+            pInit(&b);
+            unsigned int off = 0, step = 13;
+            while (off < lens[li]) {
+                unsigned int chunk = lens[li] - off < step ? lens[li] - off : step;
+                pUpdate(&b, buf + off, chunk);
+                off += chunk;
+            }
+            pFinal(&b);
+            CHECK(!memcmp(a.digest, b.digest, 16));
+        }
+        /* Exact Windows intermediate MD5_CTX state (Wine crypt_md5 vector) + unaligned ctx */
+        static const unsigned char wmsg[] =
+            "In our Life there's If"
+            "In our beliefs there's Lie"
+            "In our business there is Sin"
+            "In our bodies, there is Die";
+        static const unsigned char wexp[16] = {
+            0x43, 0x03, 0xdd, 0x8c, 0x60, 0xd9, 0x3a, 0x22,
+            0x0b, 0x28, 0xd0, 0xb2, 0x65, 0x93, 0xd0, 0x36
+        };
+        unsigned char raw[sizeof(test_md5_ctx) + 4];
+        unsigned char *uctx = raw + 1; /* deliberately unaligned */
+        test_md5_ctx snap;
+        memset(raw, 0, sizeof raw);
+        pInit(uctx);
+        pUpdate(uctx, wmsg, (unsigned int)(sizeof wmsg - 1));
+        memcpy(&snap, uctx, sizeof snap);
+        CHECK(snap.i[0] == 0x338u && snap.i[1] == 0 &&
+              snap.buf[0] == 0x068cb64du && snap.buf[1] == 0xb7a05790u &&
+              snap.buf[2] == 0x426979eeu && snap.buf[3] == 0xed67e221u);
+        pUpdate(uctx, wmsg, (unsigned int)(sizeof wmsg - 1));
+        memcpy(&snap, uctx, sizeof snap);
+        CHECK(snap.i[0] == 0x670u && snap.i[1] == 0 &&
+              snap.buf[0] == 0x2f7afe58u && snap.buf[1] == 0xcc3e9315u &&
+              snap.buf[2] == 0x709c465cu && snap.buf[3] == 0xbf6414c8u);
+        pFinal(uctx);
+        memcpy(&snap, uctx, sizeof snap);
+        CHECK(!memcmp(snap.digest, wexp, 16));
+    }
+}
+
 int main(int argc, char **argv)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -2063,6 +2172,7 @@ int main(int argc, char **argv)
         return fails;
     }
     test_chkstk();
+    test_md5();
     test_rtl_path();
     test_query_attributes();
 

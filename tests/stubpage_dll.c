@@ -25,7 +25,7 @@ __declspec(dllexport) DWORD call_stdcall_stub(void)
  * ERROR_CALL_NOT_IMPLEMENTED (void functions leave it alone). */
 __declspec(dllimport) NTSTATUS WINAPI LsaEnumerateAccounts(HANDLE, ULONG *, void **, ULONG, ULONG *);
 __declspec(dllimport) ULONG WINAPI EnumerateTraceGuids(void **, ULONG, ULONG *);
-__declspec(dllimport) void WINAPI MD5Init(void *);
+__declspec(dllimport) void WINAPI MD4Init(void *);
 __declspec(dllimport) DWORD WINAPI CM_Enumerate_Classes_Ex(ULONG, GUID *, ULONG, HANDLE);
 __declspec(dllimport) LONG WINAPI QuerySecurityContextToken(void *, HANDLE *);
 /* an API set (no host named): the kind every DLL exporting the name agrees on (stubpage_apiset.def) */
@@ -61,7 +61,7 @@ __declspec(dllexport) int stub_kinds(void)
         EXPECT((ULONG_PTR)TtApisetMailslotW(L"\\\\.\\mailslot\\tt_stub", 0, 0, NULL), (ULONG_PTR)INVALID_HANDLE_VALUE, ERROR_CALL_NOT_IMPLEMENTED);
         EXPECT(AreAllAccessesGranted(1, 1), FALSE, ERROR_CALL_NOT_IMPLEMENTED);
         SetLastError(0xdead);
-        MD5Init(md5);
+        MD4Init(md5);
         SCHECK(GetLastError() == 0xdead && md5[0] == 0x5a && md5[127] == 0x5a);   /* void: no last error, nothing written */
         /* a name no prototype knows: 0 (TITANIA_DEBUG says so) */
         EXPECT(TtNoSuchExportS2(7), 0, ERROR_CALL_NOT_IMPLEMENTED);
