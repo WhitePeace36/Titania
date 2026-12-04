@@ -9,20 +9,22 @@
  *     32-bit) and asks it for ISteamClient ("Could not determine Steam client install directory" /
  *     "Steam API initialization failed" when the key is missing).
  * Proton provides this with wine.inf (SteamPath, SteamExe, ActiveProcess\SteamClientDll(64),
- * SteamPath), its prefix setup (Steam's legacycompat steamclient(64).dll and
- * GameOverlayRenderer(64).dll copied into C:\Program Files (x86)\Steam) and steam.exe (the game's
- * parent: ActiveProcess "pid" = its own pid). Titania has no steam.exe, so "pid" names the Linux Steam
+ * SteamPath, HKLM\Software\Wow6432Node\Valve\Steam\InstallPath), its prefix setup (Steam's legacycompat
+ * steamclient(64).dll, GameOverlayRenderer(64).dll, Steam.dll and SteamService.exe as steam.exe copied into
+ * C:\Program Files (x86)\Steam) and steam.exe (the game's parent: ActiveProcess "pid" = its own pid).
+ * Titania has no steam.exe process, so "pid" names the Linux Steam
  * client itself (~/.steam/steam.pid, checked to be a running "steam" process; Titania's process ids
  * are Linux pids and OpenProcess on it works through a pidfd). When Steam is not running, "pid" is 0,
- * which is what Windows Steam leaves there when it exits. The DLLs are symlinks to Steam's copies, so
+ * which is what Windows Steam leaves there when it exits. The files are symlinks to Steam's copies, so
  * a Steam update is picked up. Loading such a steamclient(64).dll is redirected to Proton's
  * lsteamclient (loader.cpp steam_redirect), whose Linux half loads ~/.steam/sdk64/steamclient.so.
  *
  * When: at process start, before any DLL of the program runs (Steam's DRM wrapper reads the key from
- * the program's entry point), only for a Steam game (SteamAppId, SteamGameId or SteamOverlayGameId
- * set, as Steam does for every game it launches, or a steam_appid.txt beside the program), only with
- * a Steam installation (STEAM_COMPAT_CLIENT_INSTALL_PATH, ~/.steam/root, ~/.local/share/Steam), and not
- * with PROTON_DISABLE_LSTEAMCLIENT=1. Values are written only when they differ.
+ * the program's entry point), only for a Steam game or compat-tool helper (SteamAppId, SteamGameId,
+ * SteamOverlayGameId, STEAM_COMPAT_APP_ID, a valid STEAM_COMPAT_CLIENT_INSTALL_PATH, or a steam_appid.txt
+ * beside the program; the install-path env is inherited by every child of a Steam launch, which is deliberate:
+ * SteamService and iscriptevaluator run without SteamAppId), only with a Steam installation (STEAM_COMPAT_CLIENT_INSTALL_PATH, ~/.steam/root,
+ * ~/.local/share/Steam), and not with PROTON_DISABLE_LSTEAMCLIENT=1. Values are written only when they differ.
  * Reused by the Steam package (topic 93): call tt_steam_bridge_setup with the program's unix path.
  */
 #include "titania.h"
@@ -30,15 +32,21 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <errno.h>
+#include <limits.h>
 #include <string>
 
 namespace {
 typedef LONG (WINAPI *create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
+typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
 typedef LONG (WINAPI *query_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
 typedef LONG (WINAPI *set_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
 typedef LONG (WINAPI *close_t)(HANDLE);
 template <class F> F api(const char *n) { return (F)tt_builtin_lookup("advapi32", n); }
-const HANDLE HKCU_ = (HANDLE)(ULONG_PTR)0x80000001;
+const HANDLE HKCU_ = (HANDLE)(LONG_PTR)(LONG)0x80000001;
+const HANDLE HKLM_ = (HANDLE)(LONG_PTR)(LONG)0x80000002;
+const DWORD KEY_WOW64_64KEY_ = 0x0100;
+const DWORD KEY_WOW64_32KEY_ = 0x0200;
+const char BRIDGE_EXE_SUFFIX[] = "/legacycompat/SteamService.exe";
 
 bool env_set(const char *n) { const char *v = getenv(n); return v && *v; }
 bool is_dir(const std::string &p) { struct stat st; return !stat(p.c_str(), &st) && S_ISDIR(st.st_mode); }
@@ -96,18 +104,48 @@ void set_sz(HANDLE k, const char *name, const char *v)
     tt::U16 w(v);
     set_if(k, name, 1 /* REG_SZ */, (const WCHAR *)w, (DWORD)(tt_wcslen(w) + 1) * 2);
 }
-HANDLE open_key(const char *path)
+HANDLE create_key(HANDLE root, const char *path, DWORD extra_sam = 0)
 {
     tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     HANDLE k = NULL;
     tt::U16 p(path);
-    return api<create_t>("RegCreateKeyExW")(HKCU_, p, 0, NULL, 0, 0xF003F /* KEY_ALL_ACCESS */, NULL, &k, NULL) ? NULL : k;
+    return api<create_t>("RegCreateKeyExW")(root, p, 0, NULL, 0, 0xF003F /* KEY_ALL_ACCESS */ | extra_sam, NULL, &k, NULL) ? NULL : k;
+}
+
+/* a Windows Steam client installed in this prefix (HKCU\Software\Valve\Steam\SteamExe names an existing regular file,
+ * not our own symlink to legacycompat/SteamService.exe) keeps its files and registry values (re-check N2) */
+bool has_windows_steam(void)
+{
+    tt_reg_system reg_sys_;
+    HANDLE k = NULL;
+    if (api<open_t>("RegOpenKeyExW")(HKCU_, (const WCHAR *)u"Software\\Valve\\Steam", 0, 0x20019 /* KEY_READ */, &k)) return false;
+    WCHAR exe[MAX_PATH]; DWORD t = 0, n = sizeof exe - 2;
+    bool found = false;
+    if (!api<query_t>("RegQueryValueExW")(k, (const WCHAR *)u"SteamExe", NULL, &t, (BYTE *)exe, &n) && t == 1 /* REG_SZ */) {
+        exe[n / 2] = 0;
+        tt::U8 w(exe);
+        char *u = w.c_str() ? tt_win_to_unix(w.c_str()) : NULL;
+        struct stat st;
+        if (u && !lstat(u, &st)) {
+            if (S_ISLNK(st.st_mode)) {
+                char tgt[PATH_MAX];
+                ssize_t l = readlink(u, tgt, sizeof tgt - 1);
+                size_t slen = sizeof BRIDGE_EXE_SUFFIX - 1;
+                bool ours = l >= (ssize_t)slen && !memcmp(tgt + l - slen, BRIDGE_EXE_SUFFIX, slen);
+                found = !ours && !stat(u, &st) && S_ISREG(st.st_mode);
+            } else found = S_ISREG(st.st_mode);
+        }
+        free(u);
+    }
+    api<close_t>("RegCloseKey")(k);
+    return found;
 }
 }
 
 bool tt_steam_game(const char *unix_exe)
 {
-    if (env_set("SteamAppId") || env_set("SteamGameId") || env_set("SteamOverlayGameId")) return true;
+    if (env_set("SteamAppId") || env_set("SteamGameId") || env_set("SteamOverlayGameId") || env_set("STEAM_COMPAT_APP_ID")) return true;
+    if (const char *c = getenv("STEAM_COMPAT_CLIENT_INSTALL_PATH")) if (*c == '/' && is_dir(std::string(c) + "/legacycompat")) return true;
     if (!unix_exe) return false;
     const char *slash = strrchr(unix_exe, '/');
     std::string f = (slash ? std::string(unix_exe, slash + 1 - unix_exe) : std::string()) + "steam_appid.txt";
@@ -121,7 +159,9 @@ void tt_steam_bridge_setup(const char *unix_exe)
     if ((off && *off && strcmp(off, "0")) || !tt_steam_game(unix_exe)) return;
     std::string root = steam_root();
     if (root.empty() || !tt_prefix) return;
-    /* C:\Program Files (x86)\Steam with Steam's Windows client DLLs (Proton copies them; links follow updates). Every
+    /* a migrated Proton prefix has a regular steam.exe too: it still needs the client DLLs and the pid refresh */
+    const bool win_steam = has_windows_steam();
+    /* C:\Program Files (x86)\Steam with Steam's Windows client files (Proton copies them; links follow updates). Every
      * component is opened without following links: a prefix whose "Program Files (x86)" or "Steam" is a link to
      * a directory elsewhere gets nothing created or removed there (re-check N1) */
     int dfd = open(tt_prefix, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -132,40 +172,47 @@ void tt_steam_bridge_setup(const char *unix_exe)
         close(dfd);
         dfd = n;
     }
-    for (const char *f : { "steamclient.dll", "steamclient64.dll", "GameOverlayRenderer.dll", "GameOverlayRenderer64.dll" }) {
+    struct Link { const char *src, *dst; };
+    static const Link links[] = {
+        { "steamclient.dll", "steamclient.dll" },
+        { "steamclient64.dll", "steamclient64.dll" },
+        { "GameOverlayRenderer.dll", "GameOverlayRenderer.dll" },
+        { "GameOverlayRenderer64.dll", "GameOverlayRenderer64.dll" },
+        { "Steam.dll", "Steam.dll" },
+        { "SteamService.exe", "steam.exe" },
+    };
+    for (const Link &l : links) {
         if (dfd < 0) break;
-        std::string src = root + "/legacycompat/" + f;
+        if (win_steam && !strcmp(l.dst, "steam.exe")) continue;
+        std::string src = root + "/legacycompat/" + l.src;
         struct stat st;
         if (stat(src.c_str(), &st) || !S_ISREG(st.st_mode)) continue;
-        if (!fstatat(dfd, f, &st, 0)) continue;              /* there (a link that resolves, or a copy) */
-        if (!fstatat(dfd, f, &st, AT_SYMLINK_NOFOLLOW) && S_ISLNK(st.st_mode)) unlinkat(dfd, f, 0);   /* a link Steam's move left dangling */
-        if (symlinkat(src.c_str(), dfd, f)) TT_TRACE("steam: cannot link %s: %s\n", f, strerror(errno));
+        if (!fstatat(dfd, l.dst, &st, 0)) continue;              /* there (a link that resolves, or a copy) */
+        if (!fstatat(dfd, l.dst, &st, AT_SYMLINK_NOFOLLOW) && S_ISLNK(st.st_mode)) unlinkat(dfd, l.dst, 0);   /* a link Steam's move left dangling */
+        if (symlinkat(src.c_str(), dfd, l.dst)) TT_TRACE("steam: cannot link %s: %s\n", l.dst, strerror(errno));
     }
     if (dfd >= 0) close(dfd);
     const char *wdir = "C:\\Program Files (x86)\\Steam";
-    if (HANDLE k = open_key("Software\\Valve\\Steam")) {
-        /* a Windows Steam client installed in this prefix (SteamExe names a file that exists) keeps its values
-         * (re-check N2) */
-        WCHAR exe[MAX_PATH]; DWORD t = 0, n = sizeof exe - 2;
-        if (!api<query_t>("RegQueryValueExW")(k, (const WCHAR *)u"SteamExe", NULL, &t, (BYTE *)exe, &n) && t == 1 /* REG_SZ */) {
-            exe[n / 2] = 0;
-            tt::U8 w(exe);
-            char *u = w.c_str() ? tt_win_to_unix(w.c_str()) : NULL;
-            struct stat st;
-            bool windows_steam = u && !stat(u, &st) && S_ISREG(st.st_mode);
-            free(u);
-            if (windows_steam) { api<close_t>("RegCloseKey")(k); return; }
-        }
+    if (HANDLE k = win_steam ? NULL : create_key(HKCU_, "Software\\Valve\\Steam")) {
         set_sz(k, "SteamPath", wdir);
         set_sz(k, "SteamExe", "C:\\Program Files (x86)\\Steam\\steam.exe");
         api<close_t>("RegCloseKey")(k);
     }
-    if (HANDLE k = open_key("Software\\Valve\\Steam\\ActiveProcess")) {
+    if (HANDLE k = create_key(HKCU_, "Software\\Valve\\Steam\\ActiveProcess")) {
         DWORD pid = steam_pid();
         set_if(k, "pid", 4 /* REG_DWORD */, &pid, sizeof pid);
         set_sz(k, "SteamClientDll", "C:\\Program Files (x86)\\Steam\\steamclient.dll");
         set_sz(k, "SteamClientDll64", "C:\\Program Files (x86)\\Steam\\steamclient64.dll");
         set_sz(k, "SteamPath", wdir);
         api<close_t>("RegCloseKey")(k);
+    }
+    /* SteamService / iscriptevaluator look up HKLM\SOFTWARE\Valve\Steam\InstallPath in both 64-bit and 32-bit
+     * (WOW6432Node) registry views */
+    for (DWORD view : { KEY_WOW64_64KEY_, KEY_WOW64_32KEY_ }) {
+        if (win_steam) break;
+        if (HANDLE k = create_key(HKLM_, "Software\\Valve\\Steam", view)) {
+            set_sz(k, "InstallPath", wdir);
+            api<close_t>("RegCloseKey")(k);
+        }
     }
 }

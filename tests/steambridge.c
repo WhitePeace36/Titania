@@ -26,10 +26,20 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "none")) {
         LONG r = RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", 0, KEY_READ, &k);
         CHECK(r == ERROR_FILE_NOT_FOUND, "ActiveProcess exists (%ld)", r);
+        for (int vi = 0; vi < 2; vi++) {
+            DWORD view = vi ? KEY_WOW64_32KEY : KEY_WOW64_64KEY;
+            r = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Valve\\Steam", 0, KEY_READ | view, &k);
+            CHECK(r == ERROR_FILE_NOT_FOUND, "HKLM Steam exists in view %d (%ld)", vi, r);
+            if (!r) RegCloseKey(k);
+        }
         SetLastError(0xdeadbeef);
         DWORD a = GetFileAttributesW(L"C:\\Program Files (x86)\\Steam\\steamclient64.dll");
         CHECK(a == INVALID_FILE_ATTRIBUTES && (GetLastError() == ERROR_PATH_NOT_FOUND || GetLastError() == ERROR_FILE_NOT_FOUND),
               "steamclient64.dll is there (%lx, %lu)", a, GetLastError());
+        SetLastError(0xdeadbeef);
+        a = GetFileAttributesW(L"C:\\Program Files (x86)\\Steam\\steam.exe");
+        CHECK(a == INVALID_FILE_ATTRIBUTES && (GetLastError() == ERROR_PATH_NOT_FOUND || GetLastError() == ERROR_FILE_NOT_FOUND),
+              "steam.exe is there (%lx, %lu)", a, GetLastError());
     } else if (!strcmp(argv[1], "set") && argc > 2) {
         DWORD want = (DWORD)strtoul(argv[2], NULL, 10);
         LONG r = RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", 0, KEY_READ, &k);
@@ -67,22 +77,55 @@ int main(int argc, char **argv)
             CHECK(get_sz(k, L"SteamExe", v, sizeof v) && !wcscmp(v, L"C:\\Program Files (x86)\\Steam\\steam.exe"), "SteamExe");
             RegCloseKey(k);
         }
+        /* HKLM\Software\Valve\Steam\InstallPath in both 64-bit and 32-bit (WOW6432Node) views */
+        for (int vi = 0; vi < 2; vi++) {
+            DWORD view = vi ? KEY_WOW64_32KEY : KEY_WOW64_64KEY;
+            r = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Valve\\Steam", 0, KEY_READ | view, &k);
+            CHECK(!r, "no HKLM Steam key in view %d (%ld)", vi, r);
+            if (!r) {
+                wchar_t v[MAX_PATH];
+                CHECK(get_sz(k, L"InstallPath", v, sizeof v) && !wcscmp(v, dir), "HKLM InstallPath view %d: %ls", vi, v);
+                RegCloseKey(k);
+            }
+        }
+        r = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\WOW6432Node\\Valve\\Steam", 0, KEY_READ | KEY_WOW64_64KEY, &k);
+        CHECK(!r, "no HKLM WOW6432Node Steam key (%ld)", r);
+        if (!r) {
+            wchar_t v[MAX_PATH];
+            CHECK(get_sz(k, L"InstallPath", v, sizeof v) && !wcscmp(v, dir), "HKLM WOW6432Node InstallPath");
+            RegCloseKey(k);
+        }
+        if (argc > 3 && !strcmp(argv[3], "exe")) {
+            DWORD a = GetFileAttributesW(L"C:\\Program Files (x86)\\Steam\\steam.exe");
+            CHECK(a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY), "steam.exe missing (%lx)", a);
+        }
     } else if (!strcmp(argv[1], "preset") && argc > 2) {
         /* re-check N2: a Windows Steam client's own values (written without a Steam game running) */
-        HKEY a;
+        HKEY a, m;
         CHECK(!RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL));
         CHECK(!RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &a, NULL));
+        CHECK(!RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Valve\\Steam", 0, NULL, 0, KEY_ALL_ACCESS | KEY_WOW64_32KEY, NULL, &m, NULL));
         wchar_t exe[MAX_PATH]; DWORD pid = 1234;
         MultiByteToWideChar(CP_ACP, 0, argv[2], -1, exe, MAX_PATH);
         CHECK(!RegSetValueExW(k, L"SteamExe", 0, REG_SZ, (BYTE *)exe, (DWORD)(wcslen(exe) + 1) * 2));
         CHECK(!RegSetValueExW(a, L"pid", 0, REG_DWORD, (BYTE *)&pid, 4));
         CHECK(!RegSetValueExW(a, L"SteamClientDll64", 0, REG_SZ, (BYTE *)L"C:\\Steam2\\steamclient64.dll", 29 * 2));
-        RegCloseKey(k); RegCloseKey(a);
-    } else if (!strcmp(argv[1], "kept")) {
+        CHECK(!RegSetValueExW(m, L"InstallPath", 0, REG_SZ, (BYTE *)L"C:\\Steam2", 10 * 2));
+        RegCloseKey(k); RegCloseKey(a); RegCloseKey(m);
+    } else if (!strcmp(argv[1], "kept") && argc > 3) {
+        /* M3: SteamExe and HKLM InstallPath stay; ActiveProcess still follows the Linux Steam client (lsteamclient) */
+        wchar_t v[MAX_PATH], want[MAX_PATH];
+        MultiByteToWideChar(CP_ACP, 0, argv[3], -1, want, MAX_PATH);
+        CHECK(!RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", 0, KEY_READ, &k));
+        CHECK(get_sz(k, L"SteamExe", v, sizeof v) && !wcscmp(v, want));
+        RegCloseKey(k);
         CHECK(!RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", 0, KEY_READ, &k));
-        DWORD pid = 0, t, n = 4; wchar_t v[MAX_PATH];
-        CHECK(!RegQueryValueExW(k, L"pid", NULL, &t, (BYTE *)&pid, &n) && pid == 1234);
-        CHECK(get_sz(k, L"SteamClientDll64", v, sizeof v) && !wcscmp(v, L"C:\\Steam2\\steamclient64.dll"));
+        DWORD pid = 0, t, n = 4;
+        CHECK(!RegQueryValueExW(k, L"pid", NULL, &t, (BYTE *)&pid, &n) && pid == (DWORD)strtoul(argv[2], NULL, 10), "pid %lu", pid);
+        CHECK(get_sz(k, L"SteamClientDll64", v, sizeof v) && !wcscmp(v, L"C:\\Program Files (x86)\\Steam\\steamclient64.dll"));
+        RegCloseKey(k);
+        CHECK(!RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Valve\\Steam", 0, KEY_READ | KEY_WOW64_32KEY, &k));
+        CHECK(get_sz(k, L"InstallPath", v, sizeof v) && !wcscmp(v, L"C:\\Steam2"));
         RegCloseKey(k);
     } else if (!strcmp(argv[1], "load-fails") && argc > 2) {
         /* re-check N3: a Windows Steam client that could not be redirected (no lsteamclient) keeps failing on an import
