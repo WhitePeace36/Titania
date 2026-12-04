@@ -564,7 +564,8 @@ $(BUILD)/tests/redist_import.exe: tests/redist_import.c tests/redist_fix.c tests
 	$(DLLTOOL) -d $(BUILD)/tests/redist_fix/msvcr100.def -l $(BUILD)/tests/redist_fix/libredist_r.a
 	$(DLLTOOL) -d $(BUILD)/tests/redist_fix/msvcp100.def -l $(BUILD)/tests/redist_fix/libredist_p.a
 	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/redist_fix/libredist_r.a $(BUILD)/tests/redist_fix/libredist_p.a
-# a program importing vcruntime140.dll and a DLL of its own that imports d3dx9_43.dll (tests/redist_ui.sh)
+# a program importing vcruntime140.dll and a DLL of its own that imports d3dx9_43.dll (tests/redist_ui.sh); rvvc.dll imports
+# vcruntime140.dll (a game's plugin that LoadLibrary maps later)
 $(BUILD)/tests/redist_vc140.exe: tests/redist_vc140.c tests/redist_vc140_dep.c $(BUILD)/tests/redist_import.exe | $(BUILD)/tests
 	mkdir -p $(BUILD)/tests/redist_vc140
 	printf 'LIBRARY vcruntime140.dll\nEXPORTS\nredist_r\n' > $(BUILD)/tests/redist_fix/vcruntime140.def
@@ -573,6 +574,7 @@ $(BUILD)/tests/redist_vc140.exe: tests/redist_vc140.c tests/redist_vc140_dep.c $
 	$(DLLTOOL) -d $(BUILD)/tests/redist_fix/d3dx9_43.def -l $(BUILD)/tests/redist_fix/libredist_d3dx9.a
 	$(MINGW) -O2 -shared -static -o $(BUILD)/tests/redist_vc140/rvdep.dll -Wl,--out-implib,$(BUILD)/tests/redist_fix/librvdep.a tests/redist_vc140_dep.c $(BUILD)/tests/redist_fix/libredist_d3dx9.a
 	$(MINGW) -O2 -static -o $(BUILD)/tests/redist_vc140/redist_vc140.exe $< $(BUILD)/tests/redist_fix/libredist_vc140.a $(BUILD)/tests/redist_fix/librvdep.a
+	$(MINGW) -O2 -shared -static -o $(BUILD)/tests/redist_vc140/rvvc.dll tests/redist_vc140_dep.c $(BUILD)/tests/redist_fix/libredist_vc140.a
 	cp $(BUILD)/tests/redist_vc140/redist_vc140.exe $@
 # a program importing rvsxs.dll, which binds msvcr90.dll through its own manifest (resource 2) to a private
 # Microsoft.VC90.CRT folder (tests/redist_ui.sh puts tests/redist_fix.c there)

@@ -40,10 +40,33 @@ static int lock_probe(const char *name)
     return 0;
 }
 
+/* "--two NAME FN": two threads load NAME at the same time (its install is asked for by both) and call its export FN:
+ * one window, the other thread waits for that install's result instead of failing or asking again */
+static const char *two_fn;
+static DWORD WINAPI two_load(void *name)
+{
+    HMODULE m = LoadLibraryA((const char *)name);
+    DWORD err = m ? 0 : GetLastError();
+    int (*fn)(void) = m ? (int (*)(void))GetProcAddress(m, two_fn) : NULL;
+    return m ? (fn ? (DWORD)fn() : 1000) : 2000 + err;
+}
+static int two_probe(const char *name, const char *fn)
+{
+    two_fn = fn;
+    HANDLE t[2];
+    for (int i = 0; i < 2; i++) t[i] = CreateThread(NULL, 0, two_load, (void *)name, 0, NULL);
+    DWORD r[2] = { 0, 0 };
+    WaitForMultipleObjects(2, t, TRUE, 120000);
+    for (int i = 0; i < 2; i++) GetExitCodeThread(t[i], &r[i]);
+    printf("TWO %lu %lu\n", r[0], r[1]);   /* 100: loaded, the export ran; 2000 + error: the load failed */
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) return 2;
     if (!strcmp(argv[1], "--lock") && argc > 2) return lock_probe(argv[2]);
+    if (!strcmp(argv[1], "--two") && argc > 3) return two_probe(argv[2], argv[3]);
     /* "a.dll|b.dll": a.dll is loaded first (reported too), b.dll is the one the rest is about */
     char *name = argv[1], *bar;
     HMODULE m;
