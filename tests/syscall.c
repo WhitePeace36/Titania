@@ -569,7 +569,7 @@ static void test_disk(void)
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
     unsigned char *vg = v ? file_export(v, ((IMAGE_NT_HEADERS *)(v + 0x40))->OptionalHeader.SizeOfImage, "GetProcAddress") : NULL;
     unsigned char *mg = (unsigned char *)GetProcAddress(k32, "GetProcAddress");
-    CHECK(vg && vg != mg && !memcmp(vg, mg, 11) && vg[0] == 0x4C);
+    CHECK(vg && vg != mg && !memcmp(vg, mg, 30) && vg[0] == 0x4C && vg[30] == 0xCC);
     FARPROC (WINAPI *vgpa)(HMODULE, LPCSTR) = (FARPROC (WINAPI *)(HMODULE, LPCSTR))vg;
     CHECK(vgpa && vgpa(k32, "GetCurrentProcessId") == GetProcAddress(k32, "GetCurrentProcessId") && !vgpa(k32, "NoSuchExportAnywhere"));
     if (v) UnmapViewOfFile(v);

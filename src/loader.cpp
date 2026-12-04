@@ -449,12 +449,20 @@ static builtin_layout layout_of(const char *lname, bool dir_slot)
 #ifdef __x86_64__
 /* kernel32!GetProcAddress on x86-64 is code inside kernel32's image, as on Windows and in Wine, and imports, GetProcAddress
  * and the export directory all give that address: a hook patched over its start (EOS Easy Anti-Cheat's module writes a
- * 14-byte absolute jump there under Proton) is the GetProcAddress every caller runs. Windows' shape: a frameless stub,
- * "mov r8,[rsp]" (the caller, GetProcAddressForCaller's third argument) and a REX.W "jmp [rip+disp]" tail jump, here
- * through the pointer at the start of .data (the next page) to the builtin, which sees the same caller as its return
- * address. [rsp] is the return address at every instruction, so the leaf unwind rule is exact (no .pdata needed), and a
- * hook's trampoline relocates both instructions like Windows' own. int3 after it. */
-static const uint8_t k32_body_head[] = { 0x4C, 0x8B, 0x04, 0x24, 0x48 };   /* mov r8,[rsp]; the jmp's REX.W */
+ * 14-byte push/mov/ret detour there under Proton) is the GetProcAddress every caller runs. At least 14 bytes of plain,
+ * position-independent Win64 prologue instructions precede the tail jump so a hooker that copies the overwritten bytes
+ * verbatim into a trampoline and jumps back to gpa + len never hits a RIP-relative operand or int3: mov r8,[rsp] (the
+ * caller), Win64 shadow-space saves of rcx/rdx (the ABI gives every caller 32 bytes at [rsp+8]) and reloads that are
+ * only padding (a hooker copying up to 24 bytes still copies whole plain instructions), then the
+ * indirect tail jump through the pointer at the start of .data (the next page) to the builtin, which still sees the
+ * caller at [rsp]. rsp never moves, so the leaf unwind rule is exact at every instruction (no .pdata needed). int3 after it. */
+static const uint8_t k32_body_head[] = {
+    0x4C, 0x8B, 0x04, 0x24,         /* mov r8, [rsp] */
+    0x48, 0x89, 0x4C, 0x24, 0x08,   /* mov [rsp+0x08], rcx */
+    0x48, 0x89, 0x54, 0x24, 0x10,   /* mov [rsp+0x10], rdx (14 bytes through here) */
+    0x48, 0x8B, 0x4C, 0x24, 0x08,   /* mov rcx, [rsp+0x08] */
+    0x48, 0x8B, 0x54, 0x24, 0x10,   /* mov rdx, [rsp+0x10] */
+};
 enum : uint32_t { K32_BODY_JMP = sizeof k32_body_head };   /* FF 25 disp32 here, to the pointer at body + 0x1000 */
 static void k32_body_code(uint8_t *at)
 {

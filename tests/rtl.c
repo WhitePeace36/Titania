@@ -1362,35 +1362,37 @@ static void test_gpa_in_image(void)
     CHECK(!viaptr(k, NULL) && !viaptr(k, (LPCSTR)(ULONG_PTR)0xFFFF));
     /* the caller GetProcAddress sees is still this program (it tail-jumps): a Wine name stays hidden from it */
     CHECK(!viaptr(GetModuleHandleA("ntdll.dll"), "wine_get_version") && GetLastError() == ERROR_PROC_NOT_FOUND);
-    /* Windows' shape: frameless, [rsp] is the return address at every instruction (the leaf unwind rule), no .pdata */
+    /* frameless Win64 prologue: >=14 plain position-independent bytes before the indirect tail jump (so a 14-byte
+     * verbatim-copy hook such as EOS EAC's push/mov/ret detour chains cleanly without relocating a RIP-relative jump
+     * or hitting int3), [rsp] is the return address at every instruction (leaf unwind rule), no .pdata */
     DWORD64 ib = 0;
-    CHECK(!memcmp(gpa, "\x4C\x8B\x04\x24\x48\xFF\x25", 7) && gpa[11] == 0xCC && !RtlLookupFunctionEntry((DWORD64)gpa, &ib, NULL));
-    /* a hook: a trampoline takes the whole instructions under its 14-byte jump, relocated as hookers do (the rip-relative
-     * jmp through r11), and ends at the first jmp; the rest under the hook is int3 padding */
+    static const BYTE gpa_head[24] = {
+        0x4C, 0x8B, 0x04, 0x24,         /* mov r8, [rsp] */
+        0x48, 0x89, 0x4C, 0x24, 0x08,   /* mov [rsp+0x08], rcx */
+        0x48, 0x89, 0x54, 0x24, 0x10,   /* mov [rsp+0x10], rdx */
+        0x48, 0x8B, 0x4C, 0x24, 0x08,   /* mov rcx, [rsp+0x08] */
+        0x48, 0x8B, 0x54, 0x24, 0x10,   /* mov rdx, [rsp+0x10] */
+    };
+    CHECK(!memcmp(gpa, gpa_head, sizeof gpa_head) && gpa[24] == 0xFF && gpa[25] == 0x25 && gpa[30] == 0xCC &&
+          !RtlLookupFunctionEntry((DWORD64)gpa, &ib, NULL));
+    /* a verbatim-copy 14-byte detour (like EOS EAC's push/mov/ret hook): copy the first 14 bytes unchanged into a
+     * trampoline followed by a 14-byte jump back to gpa + 14, and patch gpa[0..13] with push lo32; mov [rsp+4], hi32; ret */
     BYTE *tr = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE), saved[14];
     CHECK(tr != NULL);
     if (!tr) return;
-    DWORD at = 0, out = 0, relocated = 0;
-    while (at < 14 && !relocated) {
-        if (!memcmp(gpa + at, "\x4C\x8B\x04\x24", 4)) { memcpy(tr + out, gpa + at, 4); at += 4; out += 4; continue; }
-        DWORD rex = gpa[at] == 0x48;
-        if (gpa[at + rex] != 0xFF || gpa[at + rex + 1] != 0x25) break;   /* an instruction this decoder does not know */
-        INT32 d;
-        memcpy(&d, gpa + at + rex + 2, 4);
-        BYTE *slot_at = gpa + at + rex + 6 + d;
-        tr[out] = 0x49; tr[out + 1] = 0xBB; memcpy(tr + out + 2, &slot_at, 8);   /* mov r11, slot */
-        tr[out + 10] = 0x41; tr[out + 11] = 0xFF; tr[out + 12] = 0x23;           /* jmp [r11] */
-        relocated = 1;
-    }
-    CHECK(relocated);
-    if (!relocated) { VirtualFree(tr, 0, MEM_RELEASE); return; }
+    memcpy(tr, gpa, 14);
+    BYTE *resume = gpa + 14;
+    tr[14] = 0xFF; tr[15] = 0x25; memset(tr + 16, 0, 4);
+    memcpy(tr + 20, &resume, 8);
     gpa_tramp = (FARPROC (WINAPI *)(HMODULE, LPCSTR))tr;
     DWORD old = 0, tmp = 0;
     CHECK(VirtualProtect(gpa, 14, PAGE_EXECUTE_READWRITE, &old) && old == PAGE_EXECUTE_READ);
     memcpy(saved, gpa, 14);
-    BYTE hook[14] = { 0xFF, 0x25, 0, 0, 0, 0 };
-    void *to = (void *)gpa_hook;
-    memcpy(hook + 6, &to, 8);
+    ULONG_PTR to = (ULONG_PTR)gpa_hook;
+    DWORD lo = (DWORD)to, hi = (DWORD)(to >> 32);
+    BYTE hook[14] = { 0x68, 0, 0, 0, 0, 0xC7, 0x44, 0x24, 0x04, 0, 0, 0, 0, 0xC3 };
+    memcpy(hook + 1, &lo, 4);
+    memcpy(hook + 9, &hi, 4);
     memcpy(gpa, hook, 14);
     FlushInstructionCache(GetCurrentProcess(), gpa, 14);
     gpa_hook_calls = 0;
