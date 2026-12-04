@@ -796,7 +796,8 @@ static void thread_init_calls(void *p)
     tt_instr_thread_start(r);
     if (memcmp(r, in, sizeof in)) {
         if (!ic && (ic = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15))) { initial_context(t, ic); t->init_ctx = ic; }
-        if (ic) { ic->Rcx = r[0]; ic->Rdx = r[1]; ic->Rip = r[2]; ic->Rsp = r[3]; }   /* (no memory: the change is lost) */
+        if (ic) { ic->Rcx = r[0]; ic->Rdx = r[1]; ic->Rip = r[2]; ic->Rsp = r[3]; }
+        else TT_TRACE("thread %d: LdrInitializeThunk context change lost (no memory)\n", (int)t->tid);
     }
 #endif
     thread_attach_calls(p);

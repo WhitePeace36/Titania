@@ -203,7 +203,11 @@ numbers from ntdll's stubs, run copies of them or jump to the `syscall` inside o
   of its Rcx, Rdx, Rip or Rsp takes effect), through the callback when one is set. NtContinue: never. The TEB's InstrumentationCallback*
   fields are the callback's. A fault at the callback's own address is dispatched without it. Not covered:
   KiUserCallbackDispatcher, Win32 functions (no system calls inside the runtime), NtRaiseException (no kernel
-  round trip), the main thread's start, r10 of a stub copy outside ntdll (ntdll's own stub); 32-bit:
+  round trip), the main thread's start, r10 of a stub copy outside ntdll (ntdll's own stub), the Rip a hook on
+  NtContinue sees for a thread start (`tt_instr_kiuser_resume` in the host binary, not RtlUserThreadStart; the
+  Rip/Rsp LdrInitializeThunk saw are in P6Home/P5Home; a hook that changes that Rip leaves the start trampoline
+  for good instead of moving the start; showing RtlUserThreadStart would need NtContinue itself to recognise the
+  start's CONTEXT); 32-bit:
   STATUS_NOT_SUPPORTED. Another process: its handle broker.
 
 ## Calling-convention bridging
