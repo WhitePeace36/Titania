@@ -105,9 +105,83 @@ static WINAPI NTSTATUS tt_D3DKMTCreateDevice(void *p)
     d->hDevice = __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED);
     return 0;
 }
-static WINAPI NTSTATUS tt_D3DKMTDestroyDevice(void *p) { return p ? 0 : (NTSTATUS)0xC000000D; }
-static WINAPI NTSTATUS tt_D3DKMTSetVidPnSourceOwner(void *p) { (void)p; return 0; }
-static WINAPI NTSTATUS tt_D3DKMTCheckVidPnExclusiveOwnership(void *p) { (void)p; return 0; }
+/* VidPn source ownership (D3D9Ex/DXGI exclusive fullscreen through the kernel thunks): which device owns
+ * which source how. Rules from Wine's d3dkmt tests on Windows: the desktop compositor already shares every
+ * source (SHARED: in use), one exclusive or emulated owner per source, a device cannot switch between
+ * exclusive and shared/emulated, EXCLUSIVEGDI and unknown types are invalid. Only this process's devices
+ * are seen (no cross-process display ownership on Wayland: the compositor arbitrates). */
+enum { VIDPN_UNOWNED, VIDPN_SHARED, VIDPN_EXCLUSIVE, VIDPN_EXCLUSIVEGDI, VIDPN_EMULATED };
+#define STATUS_GRAPHICS_PRESENT_OCCLUDED_ ((NTSTATUS)0xC01E0006)
+#define STATUS_GRAPHICS_VIDPN_SOURCE_IN_USE_ ((NTSTATUS)0xC01E0342)
+struct vidpn_owner { UINT device, source, type; };
+static vidpn_owner vidpn_owners[64];   /* device 0: a free slot */
+static pthread_mutex_t vidpn_lock = PTHREAD_MUTEX_INITIALIZER;
+static void vidpn_release_locked(UINT device)
+{
+    for (auto &o : vidpn_owners) if (o.device == device) o = {};
+}
+static NTSTATUS vidpn_check_locked(UINT device, UINT source, UINT type)
+{
+    for (auto &o : vidpn_owners) {
+        if (!o.device || o.source != source) continue;
+        if (o.device == device) {
+            if ((o.type == VIDPN_EXCLUSIVE && (type == VIDPN_SHARED || type == VIDPN_EMULATED)) ||
+                (o.type == VIDPN_EMULATED && type == VIDPN_EXCLUSIVE))
+                return (NTSTATUS)0xC000000D;
+        } else if ((o.type == VIDPN_EXCLUSIVE || o.type == VIDPN_EMULATED) && (type == VIDPN_EXCLUSIVE || type == VIDPN_EMULATED))
+            return STATUS_GRAPHICS_VIDPN_SOURCE_IN_USE_;
+    }
+    if (type == VIDPN_SHARED) return STATUS_GRAPHICS_VIDPN_SOURCE_IN_USE_;
+    if (type == VIDPN_EXCLUSIVEGDI || type > VIDPN_EMULATED) return (NTSTATUS)0xC000000D;
+    return 0;
+}
+static NTSTATUS vidpn_set_locked(UINT device, UINT source, UINT type)
+{
+    vidpn_owner *slot = nullptr;
+    for (auto &o : vidpn_owners) {
+        if (o.device == device && o.source == source) { o.type = type; return 0; }
+        if (!o.device && !slot) slot = &o;
+    }
+    if (!slot) return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY */
+    *slot = { device, source, type };
+    return 0;
+}
+/* D3DKMT_SETVIDPNSOURCEOWNER { hDevice; const UINT *pType; const UINT *pVidPnSourceId; UINT VidPnSourceCount }:
+ * no sources and no arrays releases everything the device owns; all checks pass before anything changes */
+static WINAPI NTSTATUS tt_D3DKMTSetVidPnSourceOwner(void *p)
+{
+    struct D { UINT hDevice; const UINT *pType; const UINT *pVidPnSourceId; UINT VidPnSourceCount; } *d = (D *)p;
+    if (!d || !d->hDevice || (d->VidPnSourceCount && (!d->pType || !d->pVidPnSourceId))) return (NTSTATUS)0xC000000D;
+    pthread_mutex_lock(&vidpn_lock);
+    NTSTATUS st = 0;
+    for (UINT i = 0; i < d->VidPnSourceCount && !st; i++) st = vidpn_check_locked(d->hDevice, d->pVidPnSourceId[i], d->pType[i]);
+    if (!st && !d->VidPnSourceCount && !d->pType && !d->pVidPnSourceId) vidpn_release_locked(d->hDevice);
+    for (UINT i = 0; i < d->VidPnSourceCount && !st; i++) st = vidpn_set_locked(d->hDevice, d->pVidPnSourceId[i], d->pType[i]);
+    pthread_mutex_unlock(&vidpn_lock);
+    return st;
+}
+/* D3DKMT_CHECKVIDPNEXCLUSIVEOWNERSHIP { hAdapter; VidPnSourceId }: occluded while a device owns the source
+ * exclusively (emulated ownership leaves the desktop visible) */
+static WINAPI NTSTATUS tt_D3DKMTCheckVidPnExclusiveOwnership(void *p)
+{
+    struct D { UINT hAdapter; UINT VidPnSourceId; } *d = (D *)p;
+    if (!d || d->hAdapter != kmt_adapter) return (NTSTATUS)0xC000000D;
+    NTSTATUS st = 0;
+    pthread_mutex_lock(&vidpn_lock);
+    for (auto &o : vidpn_owners)
+        if (o.device && o.source == d->VidPnSourceId && o.type == VIDPN_EXCLUSIVE) st = STATUS_GRAPHICS_PRESENT_OCCLUDED_;
+    pthread_mutex_unlock(&vidpn_lock);
+    return st;
+}
+/* D3DKMT_DESTROYDEVICE { hDevice }: the device's source ownership ends with it */
+static WINAPI NTSTATUS tt_D3DKMTDestroyDevice(void *p)
+{
+    if (!p || !*(UINT *)p) return (NTSTATUS)0xC000000D;
+    pthread_mutex_lock(&vidpn_lock);
+    vidpn_release_locked(*(UINT *)p);
+    pthread_mutex_unlock(&vidpn_lock);
+    return 0;
+}
 /* D3DKMT_QUERYVIDEOMEMORYINFO: { HANDLE hProcess; UINT hAdapter; MemorySegmentGroup; UINT64 Budget, CurrentUsage,
  * CurrentReservation, AvailableForReservation; UINT PhysicalAdapterIndex; } */
 static WINAPI NTSTATUS tt_D3DKMTQueryVideoMemoryInfo(void *p)

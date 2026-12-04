@@ -248,6 +248,66 @@ static void test_open_hdc(void)
     DestroyWindow(w);
 }
 
+/* ---------------------------------------------------------------- D3DKMTSetVidPnSourceOwner */
+/* Exclusive fullscreen ownership of a VidPn source (rules from Wine's d3dkmt tests on Windows): the
+ * desktop shares every source already, one exclusive/emulated owner, the exclusive owner occludes. */
+typedef struct { UINT hDevice; const UINT *pType; const UINT *pVidPnSourceId; UINT VidPnSourceCount; } KMT_SETVIDPNSOURCEOWNER;
+typedef struct { UINT hAdapter; UINT VidPnSourceId; } KMT_CHECKVIDPNEXCLUSIVEOWNERSHIP;
+#define ST_OCCLUDED ((LONG)0xC01E0006)
+#define ST_SOURCE_IN_USE ((LONG)0xC01E0342)
+static void test_vidpn_owner(void)
+{
+    HMODULE g = GetModuleHandleA("gdi32.dll");
+    kmt_fn set = (kmt_fn)GetProcAddress(g, "D3DKMTSetVidPnSourceOwner"), check = (kmt_fn)GetProcAddress(g, "D3DKMTCheckVidPnExclusiveOwnership");
+    kmt_fn create = (kmt_fn)GetProcAddress(g, "D3DKMTCreateDevice"), destroy = (kmt_fn)GetProcAddress(g, "D3DKMTDestroyDevice");
+    CHECK(set && check && create && destroy);
+    if (!set || !check || !create || !destroy) return;
+    struct { union { UINT hAdapter; void *pAdapter; }; UINT Flags, hDevice; void *rest[6]; } c1 = { { 0 } }, c2 = { { 0 } };
+    c1.hAdapter = c2.hAdapter = adapter;
+    CHECK(create(&c1) == 0 && create(&c2) == 0 && c1.hDevice && c2.hDevice && c1.hDevice != c2.hDevice);
+    UINT src = source0, excl = 2, shared = 1, gdi = 3, emu = 4, bad = 5, unowned = 0;
+    KMT_CHECKVIDPNEXCLUSIVEOWNERSHIP ck = { adapter, source0 };
+    CHECK(check(&ck) == 0);
+    CHECK(check(NULL) == ST_INVALID_PARAMETER);
+    KMT_CHECKVIDPNEXCLUSIVEOWNERSHIP ck0 = { 0, source0 };
+    CHECK(check(&ck0) == ST_INVALID_PARAMETER);
+    /* misuse */
+    KMT_SETVIDPNSOURCEOWNER o = { 0, &excl, &src, 1 };
+    CHECK(set(NULL) == ST_INVALID_PARAMETER && set(&o) == ST_INVALID_PARAMETER);
+    o.hDevice = c1.hDevice; o.pType = NULL;
+    CHECK(set(&o) == ST_INVALID_PARAMETER);
+    o.pType = &excl; o.pVidPnSourceId = NULL;
+    CHECK(set(&o) == ST_INVALID_PARAMETER);
+    o.pVidPnSourceId = &src;
+    o.pType = &shared; CHECK(set(&o) == ST_SOURCE_IN_USE);   /* the compositor shares it */
+    o.pType = &gdi; CHECK(set(&o) == ST_INVALID_PARAMETER);
+    o.pType = &bad; CHECK(set(&o) == ST_INVALID_PARAMETER);
+    CHECK(check(&ck) == 0);   /* nothing changed */
+    /* exclusive: occluded for everyone, a second owner is refused */
+    o.pType = &excl; CHECK(set(&o) == 0);
+    CHECK(set(&o) == 0);   /* again: no change */
+    CHECK(check(&ck) == ST_OCCLUDED);
+    KMT_SETVIDPNSOURCEOWNER o2 = { c2.hDevice, &excl, &src, 1 };
+    CHECK(set(&o2) == ST_SOURCE_IN_USE);
+    o2.pType = &emu; CHECK(set(&o2) == ST_SOURCE_IN_USE);
+    o2.pType = &unowned; CHECK(set(&o2) == 0);
+    o.pType = &emu; CHECK(set(&o) == ST_INVALID_PARAMETER);   /* the owner cannot switch kind */
+    o.pType = &shared; CHECK(set(&o) == ST_INVALID_PARAMETER);
+    /* release: no sources, no arrays */
+    KMT_SETVIDPNSOURCEOWNER rel = { c1.hDevice, NULL, NULL, 0 };
+    CHECK(set(&rel) == 0 && check(&ck) == 0);
+    /* emulated ownership blocks other owners but does not occlude */
+    o.pType = &emu; CHECK(set(&o) == 0 && check(&ck) == 0);
+    o2.pType = &excl; CHECK(set(&o2) == ST_SOURCE_IN_USE);
+    o.pType = &excl; CHECK(set(&o) == ST_INVALID_PARAMETER);
+    /* destroying the device ends its ownership */
+    CHECK(destroy(&c1.hDevice) == 0);
+    CHECK(set(&o2) == 0 && check(&ck) == ST_OCCLUDED);
+    CHECK(destroy(&c2.hDevice) == 0 && check(&ck) == 0);
+    UINT zero = 0;
+    CHECK(destroy(NULL) == ST_INVALID_PARAMETER && destroy(&zero) == ST_INVALID_PARAMETER);
+}
+
 /* ---------------------------------------------------------------- D3DKMTGetScanLine */
 /* vtotal 0: unknown (a compositor's output without an EDID here), only bounded by vactive * 1.5 */
 static void test_scanline(UINT vactive, UINT vtotal)
@@ -1122,6 +1182,7 @@ int main(int argc, char **argv)
     test_timing_info(60);
     test_set_present();
     test_open_hdc();
+    test_vidpn_owner();
     test_scanline(1080, 1125);
     test_wait();
     test_flush(60);
