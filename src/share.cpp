@@ -204,10 +204,12 @@ static bool link_name(tt_object *o, std::string *out)
     *out = p;
     return true;
 }
+bool tt_dir_is_empty(const char *path);   /* file_path.cpp */
 static int remove_link(tt_object *o)
 {
     std::string n;
     if (!link_name(o, &n)) return ENOENT;
+    if (o->u.file.link == TT_FILE_VIA_PLAIN && !tt_dir_is_empty(n.c_str())) return ENOTEMPTY;   /* a plain folder to Windows */
     if (unlink(n.c_str())) return errno;
     tt_shortcuts_changed_unix(n.c_str());
     return 0;
@@ -388,9 +390,11 @@ NTSTATUS tt_share_set_disposition(tt_object *o, ULONG flags)
         return 0;
     }
     if (o->u.file.link) {   /* through a link: the link goes (POSIX semantics: now), never the target nor its contents */
+        std::string n;
+        if ((flags & 1) && o->u.file.link == TT_FILE_VIA_PLAIN && link_name(o, &n) && !tt_dir_is_empty(n.c_str())) return ST_DIRECTORY_NOT_EMPTY;
         if ((flags & 3) == 3) {
             int r = remove_link(o);
-            if (r) return r == EACCES || r == EPERM ? ST_ACCESS_DENIED : (NTSTATUS)0xC0000034 /* OBJECT_NAME_NOT_FOUND */;
+            if (r) return r == EACCES || r == EPERM ? ST_ACCESS_DENIED : r == ENOTEMPTY ? ST_DIRECTORY_NOT_EMPTY : (NTSTATUS)0xC0000034 /* OBJECT_NAME_NOT_FOUND */;
             o->u.file.delete_on_close = false;
             return 0;
         }

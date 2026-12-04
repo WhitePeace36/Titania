@@ -194,7 +194,8 @@ HANDLE tt_file::create_file(const char *wpath, DWORD acc, DWORD share, DWORD dis
         if (fd < 0) { tt_set_last_error(tt_errno_to_win(errno)); free(up); return INVALID_HANDLE_VALUE; }
         tt_object *o = file_obj(fd, up); o->u.file.is_dir = true; free(up);
         o->u.file.access = rights;
-        if (link != TT_LINK_NONE && link != TT_LINK_PLAIN) o->u.file.link = TT_FILE_VIA_LINK;
+        /* (a prefix folder's handle names the prefix link too: never the host folder behind it, e.g. $HOME/Videos) */
+        if (link != TT_LINK_NONE) o->u.file.link = link == TT_LINK_PLAIN ? TT_FILE_VIA_PLAIN : TT_FILE_VIA_LINK;
         if (DWORD e = tt_share_open(o, rights, share, flags & FILE_FLAG_DELETE_ON_CLOSE)) { tt_object_release(o); tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
         o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
         tt_set_last_error(disp == OPEN_ALWAYS || disp == CREATE_ALWAYS ? ERROR_ALREADY_EXISTS : 0);

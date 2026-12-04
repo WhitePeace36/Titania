@@ -1170,6 +1170,14 @@ static int share_child(int argc, char **argv)
     }
     if (!strcmp(argv[1], "share-delete") && argc >= 3) return DeleteFileA(argv[2]) ? 0 : (int)GetLastError();
     if (!strcmp(argv[1], "share-sleep")) { Sleep(60000); return 0; }
+    if (!strcmp(argv[1], "share-dispose") && argc >= 3) {   /* share-dispose <inherited handle>: delete through it */
+        HANDLE h = (HANDLE)(ULONG_PTR)strtoull(argv[2], NULL, 0);
+        FILE_DISPOSITION_INFO di = { TRUE };
+        BOOL ok = SetFileInformationByHandle(h, FileDispositionInfo, &di, sizeof di);
+        DWORD e = GetLastError();
+        CloseHandle(h);
+        return ok ? 0 : (int)e;
+    }
     if (!strcmp(argv[1], "lock-try") && argc >= 6) {   /* lock-try <path> <excl> <offset> <len>: 0 or the error */
         HANDLE h = CreateFileA(argv[2], GENERIC_READ | GENERIC_WRITE, 7, NULL, OPEN_EXISTING, 0, NULL);
         if (h == INVALID_HANDLE_VALUE) return 1000 + (int)GetLastError();
@@ -1987,6 +1995,12 @@ static int test_reparse_points(void)
         if (qdf && qdf(h, NULL, NULL, NULL, &io, lbuf, sizeof lbuf, 12 /* FileNamesInformation */, FALSE, NULL, TRUE) == 0)
             for (BYTE *p = (BYTE *)lbuf;; p += *(ULONG *)p) { n++; RPCHECK(*(ULONG *)(p + 8) <= 4 && *(WCHAR *)(p + 12) == L'.'); if (!*(ULONG *)p) break; }
         RPCHECK(n == 2);
+        /* a warning (BUFFER_OVERFLOW) completes the request: its event is set (bug: only on success) */
+        typedef LONG (WINAPI *fsc_fn)(HANDLE, HANDLE, void *, void *, IOSB *, ULONG, void *, ULONG, void *, ULONG);
+        fsc_fn fsc = (fsc_fn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtFsControlFile");
+        HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+        RPCHECK(fsc && fsc(h, ev, NULL, NULL, &io, 0x900A8, NULL, 0, rp, 12) == (LONG)0x80000005 && io.Information == 12 && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0);
+        CloseHandle(ev);
         CloseHandle(h);
     }
     /* the absolute one: the Windows path, substitute name an NT path */
@@ -2062,6 +2076,39 @@ static int test_reparse_points(void)
     RPCHECK(h != INVALID_HANDLE_VALUE);
     CloseHandle(h);
     RPCHECK(GetFileAttributesA("rp_tree\\dang") == INVALID_FILE_ATTRIBUTES);
+
+    /* ReOpenFile and a child's inherited handle keep the link: their deletes remove it, never the target (bug: the
+     * new handle forgot the link and DELETE_ON_CLOSE deleted keep.txt); a link opened as itself has no data to reopen */
+    RPCHECK(CreateSymbolicLinkA("rp_tree\\rlnk", "..\\rp_out\\keep.txt", 0));
+    h = CreateFileA("rp_tree\\rlnk", GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+    RPCHECK(h != INVALID_HANDLE_VALUE);
+    if (h != INVALID_HANDLE_VALUE) {
+        HANDLE r = ReOpenFile(h, GENERIC_READ | DELETE, 7, FILE_FLAG_DELETE_ON_CLOSE);
+        RPCHECK(r != INVALID_HANDLE_VALUE);
+        CloseHandle(r); CloseHandle(h);
+    }
+    RPCHECK(GetFileAttributesA("rp_tree\\rlnk") == INVALID_FILE_ATTRIBUTES && KEPT());
+    RPCHECK(CreateSymbolicLinkA("rp_tree\\rlnk", "..\\rp_out\\keep.txt", 0));
+    SECURITY_ATTRIBUTES isa = { sizeof isa, NULL, TRUE };
+    h = CreateFileA("rp_tree\\rlnk", GENERIC_READ | DELETE, 7, &isa, OPEN_EXISTING, 0, NULL);
+    RPCHECK(h != INVALID_HANDLE_VALUE);
+    if (h != INVALID_HANDLE_VALUE) {
+        char self[MAX_PATH], cmd[2 * MAX_PATH]; GetModuleFileNameA(NULL, self, MAX_PATH);
+        snprintf(cmd, sizeof cmd, "\"%s\" share-dispose %llu", self, (unsigned long long)(ULONG_PTR)h);
+        STARTUPINFOA csi = { sizeof csi }; PROCESS_INFORMATION pi;
+        RPCHECK(CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &csi, &pi) && finish_child(&pi, 30000) == 0);
+        CloseHandle(h);
+    }
+    RPCHECK(GetFileAttributesA("rp_tree\\rlnk") == INVALID_FILE_ATTRIBUTES && KEPT());
+    RPCHECK(CreateSymbolicLinkA("rp_tree\\dang", "..\\nowhere", 0));
+    h = CreateFileA("rp_tree\\dang", FILE_READ_ATTRIBUTES, 7, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    RPCHECK(h != INVALID_HANDLE_VALUE);
+    if (h != INVALID_HANDLE_VALUE) {
+        SetLastError(0xdeadbeef);
+        RPCHECK(ReOpenFile(h, GENERIC_READ | DELETE, 7, FILE_FLAG_DELETE_ON_CLOSE) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+        CloseHandle(h);
+    }
+    RPCHECK(DeleteFileA("rp_tree\\dang"));
 
     /* renames through a handle and MoveFile move the link */
     h = CreateFileA("rp_tree\\flnk2", DELETE, 7, NULL, OPEN_EXISTING, 0, NULL);
@@ -2202,6 +2249,41 @@ static int test_prefix_links(void)
     HANDLE f = FindFirstFileA("C:\\users\\pl_user\\*", &fd);
     if (f != INVALID_HANDLE_VALUE) { do seen += !strcmp(fd.cFileName, "Documents") && fd.dwFileAttributes == FILE_ATTRIBUTE_DIRECTORY && !fd.dwReserved0; while (FindNextFileA(f, &fd)); FindClose(f); }
     PCHECK(seen == 1);
+    /* a prefix folder's handle acts on its prefix link, never the host folder behind it (bug: FSCTL_SET_REPARSE_POINT
+     * replaced the empty host folder with a link, a delete by handle removed it) */
+    CreateDirectoryA("pl_videos", NULL);
+    char vid[MAX_PATH]; GetFullPathNameA("pl_videos", sizeof vid, vid, NULL);
+    PCHECK(CreateSymbolicLinkA("C:\\users\\pl_user\\Videos", vid, SYMBOLIC_LINK_FLAG_DIRECTORY));
+    HANDLE v = CreateFileA("C:\\users\\pl_user\\Videos", GENERIC_WRITE | DELETE, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    PCHECK(v != INVALID_HANDLE_VALUE);
+    if (v != INVALID_HANDLE_VALUE) {
+        WCHAR nt[MAX_PATH + 8]; swprintf(nt, MAX_PATH + 8, L"\\??\\%hs", tgt);
+        BYTE rb[600]; DWORD l = (DWORD)wcslen(nt) * 2, got;   /* a junction to pl_home */
+        memset(rb, 0, sizeof rb);
+        *(ULONG *)rb = 0xA0000003; *(USHORT *)(rb + 4) = (USHORT)(8 + l + 2); *(USHORT *)(rb + 10) = (USHORT)l; *(USHORT *)(rb + 12) = (USHORT)(l + 2);
+        memcpy(rb + 16, nt, l);
+        PCHECK(DeviceIoControl(v, 0x900A4, rb, 16 + l + 2, NULL, 0, &got, NULL));
+        PCHECK(GetFileAttributesA("pl_videos") == FILE_ATTRIBUTE_DIRECTORY);
+        PCHECK(GetFileAttributesA("C:\\users\\pl_user\\Videos\\deep") == FILE_ATTRIBUTE_DIRECTORY);
+        CloseHandle(v);
+    }
+    v = CreateFileA("C:\\users\\pl_user\\Videos", DELETE, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);   /* now pl_home: not empty */
+    if (v != INVALID_HANDLE_VALUE) {
+        FILE_DISPOSITION_INFO di = { TRUE };
+        SetLastError(0xdeadbeef);
+        PCHECK(!SetFileInformationByHandle(v, FileDispositionInfo, &di, sizeof di) && GetLastError() == ERROR_DIR_NOT_EMPTY);
+        CloseHandle(v);
+    } else PCHECK(!"reopen Videos");
+    PCHECK(RemoveDirectoryA("C:\\users\\pl_user\\Videos"));
+    PCHECK(CreateSymbolicLinkA("C:\\users\\pl_user\\Videos", vid, SYMBOLIC_LINK_FLAG_DIRECTORY));
+    v = CreateFileA("C:\\users\\pl_user\\Videos", DELETE, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (v != INVALID_HANDLE_VALUE) {
+        FILE_DISPOSITION_INFO di = { TRUE };
+        PCHECK(SetFileInformationByHandle(v, FileDispositionInfo, &di, sizeof di));
+        CloseHandle(v);
+    } else PCHECK(!"open Videos");
+    PCHECK(GetFileAttributesA("C:\\users\\pl_user\\Videos") == INVALID_FILE_ATTRIBUTES && GetFileAttributesA("pl_videos") == FILE_ATTRIBUTE_DIRECTORY);
+    RemoveDirectoryA("C:\\users\\pl_user\\Videos"); RemoveDirectoryA("pl_videos");
     RemoveDirectoryA("C:\\users\\pl_user\\Documents\\deep_lnk"); RemoveDirectoryA("C:\\users\\pl_login");
     RemoveDirectoryA("C:\\users\\pl_user\\Documents"); RemoveDirectoryA("C:\\users\\pl_user");
     PCHECK(GetFileAttributesA("pl_home\\deep") != INVALID_FILE_ATTRIBUTES);

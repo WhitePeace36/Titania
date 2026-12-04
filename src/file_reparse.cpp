@@ -34,11 +34,6 @@ void wr16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
 void wr32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 std::u16string u16(const char *s) { WCHAR *w = tt_u2w(s, -1); std::u16string r((const char16_t *)w); free(w); return r; }
 
-/* the handle's name for a change of its reparse data: the link it is (TT_FILE_LINK) or its file's current name */
-bool handle_name(tt_object *o, std::string *out)
-{
-    return tt_handle_name(o, out);
-}
 /* the handle now names what is at path: an O_PATH link, or (open_flags) the new directory or file */
 NTSTATUS rebind(tt_object *o, const std::string &path, int nfd, bool link, bool dir)
 {
@@ -87,8 +82,8 @@ NTSTATUS get_reparse(tt_object *o, void *out, ULONG outl, ULONG *ret)
     }
     ULONG names = (ULONG)(print.size() + sub.size()) * 2, data = 12 + names, total = 8 + data;
     if (data > 0xFFFF) return ST_DATA_INVALID;
-    uint8_t b[8 + 12 + 2 * 2 * PATH_MAX];
-    if (total > sizeof b) return ST_DATA_INVALID;
+    std::string buf(total, '\0');
+    uint8_t *b = (uint8_t *)&buf[0];
     wr32(b, TAG_SYMLINK); wr16(b + 4, (uint16_t)data); wr16(b + 6, 0);
     wr16(b + 8, (uint16_t)(print.size() * 2)); wr16(b + 10, (uint16_t)(sub.size() * 2));   /* SubstituteName after PrintName */
     wr16(b + 12, 0); wr16(b + 14, (uint16_t)(print.size() * 2));
@@ -134,6 +129,8 @@ NTSTATUS parse_target(const uint8_t *in, ULONG inl, ULONG tag, std::string *targ
     return ST_OK;
 }
 
+/* SET on a directory replaces it (rmdir + rename, a short window another name can take): other handles to it keep the
+ * removed directory, where Windows keeps one object that gains the reparse attribute */
 NTSTATUS set_reparse(tt_object *o, const void *in, ULONG inl)
 {
     const uint8_t *b = (const uint8_t *)in;
@@ -146,23 +143,25 @@ NTSTATUS set_reparse(tt_object *o, const void *in, ULONG inl)
     std::string target;
     if (NTSTATUS st = parse_target(b, inl, tag, &target)) return st;
     std::string path;
-    if (!handle_name(o, &path)) return ST_NAME_NOT_FOUND;
+    if (!tt_handle_name(o, &path)) return ST_NAME_NOT_FOUND;
     struct stat st;
     bool link = o->u.file.link == TT_FILE_LINK;
+    bool plain = o->u.file.link == TT_FILE_VIA_PLAIN;   /* a prefix folder: its prefix link is replaced, the host folder stays */
     if (!link && fstat(o->u.file.fd, &st)) return errno_status(errno);
     bool dir = link ? (tt_file_link_stat(o, nullptr) & 0x10) != 0 : S_ISDIR(st.st_mode);
+    if (tag == TAG_MOUNT_POINT && !dir) return ST_NOT_A_DIRECTORY;
     if (!link) {
-        if (tag == TAG_MOUNT_POINT && !dir) return ST_NOT_A_DIRECTORY;
         if (!dir && !S_ISREG(st.st_mode)) return ST_INVALID_PARAMETER_;
         if (dir && !tt_dir_is_empty(path.c_str())) return ST_NOT_EMPTY;
         if (!dir && st.st_size) return ST_NOT_SUPPORTED;   /* a host link holds no data of its own */
     }
     std::string tmp = temp_name(path);
     if (symlink(target.c_str(), tmp.c_str())) return errno_status(errno);
-    if (dir && !link && rmdir(path.c_str())) { int e = errno; unlink(tmp.c_str()); return errno_status(e); }
+    bool replace_dir = dir && !link && !plain;   /* a real directory: rename cannot put a link over it */
+    if (replace_dir && rmdir(path.c_str())) { int e = errno; unlink(tmp.c_str()); return errno_status(e); }
     if (rename(tmp.c_str(), path.c_str())) {   /* a file or link: replaced atomically */
         int e = errno;
-        if (dir && !link) mkdir(path.c_str(), st.st_mode & 07777);
+        if (replace_dir) mkdir(path.c_str(), st.st_mode & 07777);
         unlink(tmp.c_str());
         return errno_status(e);
     }
@@ -180,11 +179,16 @@ NTSTATUS delete_reparse(tt_object *o, const void *in, ULONG inl)
     if (tag != TAG_SYMLINK && tag != TAG_MOUNT_POINT) return ST_TAG_MISMATCH;
     if (o->u.file.access && !(o->u.file.access & (2 | 0x100))) return ST_ACCESS_DENIED_;
     std::string path;
-    if (!handle_name(o, &path)) return ST_NAME_NOT_FOUND;
+    if (!tt_handle_name(o, &path)) return ST_NAME_NOT_FOUND;
     bool dir = (tt_file_link_stat(o, nullptr) & 0x10) != 0;
-    if (dir) {   /* the link goes, an empty directory takes its name (rename cannot put a directory over a link) */
+    if (dir) {   /* the link goes, an empty directory takes its name (rename cannot put a directory over a link; Linux has no
+                  * inode-checked unlink, so a name swapped in after tt_handle_name's check would go: a short window) */
+        char t[PATH_MAX];
+        ssize_t n = readlinkat(o->u.file.fd, "", t, sizeof t - 1);
+        if (n <= 0) return n == 0 ? ST_NOT_REPARSE : errno_status(errno);
+        t[n] = 0;
         if (unlink(path.c_str())) return errno_status(errno);
-        if (mkdir(path.c_str(), 0755)) return errno_status(errno);
+        if (mkdir(path.c_str(), 0755)) { int e = errno; if (symlink(t, path.c_str())) {} return errno_status(e); }   /* the link back */
         return rebind(o, path, open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC), false, true);
     }
     std::string tmp = temp_name(path);

@@ -94,6 +94,7 @@ bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *p
             break;
         }
         src = o->u.file.fd;
+        e->flags |= (uint32_t)o->u.file.link << 16;   /* the receiver's deletes and renames act on the link too */
         if (o->u.file.path) *path = o->u.file.path;
         extern bool tt_share_info(tt_object *o, uint8_t *acc, uint8_t *deny);
         uint8_t acc, deny;   /* the receiver registers the open's share state too (share.cpp) */
@@ -151,6 +152,7 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         o = tt_object_new(TT_OBJ_FILE);
         o->u.file.fd = fd;
         o->u.file.overlapped = e->flags & 1; o->u.file.append = (e->flags & 2) != 0;
+        o->u.file.link = (uint8_t)((e->flags >> 16) & 3);
         if (path) o->u.file.path = strdup(path);
         if (e->flags & 0x8000u) { extern void tt_share_adopt(tt_object *o, uint8_t acc, uint8_t deny); tt_share_adopt(o, (e->flags >> 8) & 7, (e->flags >> 11) & 7); }
         break;

@@ -655,7 +655,7 @@ typedef struct tt_object {
     union {
         struct { int fd; char *path; bool delete_on_close; bool is_dir; bool append; bool overlapped; bool unbuffered /* FILE_FLAG_NO_BUFFERING: sector-aligned, never completes at once */; struct tt_pipe *pipe; struct tt_sock *sock; struct tt_dirwatch *watch; struct tt_flocks *locks; struct tt_hidh *hid; struct tt_comm *comm; struct tt_xusbh *xusb;
                  struct tt_share *share; DWORD access; bool posix_delete; uint16_t lk_hint; uint16_t disk;
-                 uint8_t link; /* TT_FILE_VIA_LINK, TT_FILE_LINK (file.cpp create_file), 0 */
+                 uint8_t link; /* TT_FILE_VIA_LINK, TT_FILE_LINK, TT_FILE_VIA_PLAIN (file.cpp create_file), 0 */
                  uint8_t waits; /* file.cpp: 0 not known yet, 1 transfers can wait (FIFO, terminal, device, socket), 2 they never do; | SyncIo::NO_NOWAIT */ } file;   /* pipe: named pipes (pipe.cpp); sock: Winsock state (ws2_32.cpp);
                  disk: 0x100 | N for \\.\PhysicalDriveN, 'A'..'Z' for the volume \\.\X: (diskdev.cpp);
                  share: CreateFile share mode and delete state (share.cpp); access: granted FILE_* rights (0: not opened by CreateFile); lk_hint: byte-range lock hint counter (file.cpp), 0 unknown */
@@ -1248,8 +1248,9 @@ enum { TT_LINK_NONE = -1, TT_LINK_FILE = 0, TT_LINK_PLAIN = 1, TT_LINK_DIR = 2, 
 int tt_link_kind(const char *path, struct stat *st, struct timespec *birth);   /* path: a symlink (lstat said so) */
 int tt_stat_win(const char *unix_path, struct stat *st, DWORD *reparse, struct timespec *birth);   /* lstat-first, *reparse 0/0x400 */
 /* a file object's u.file.link: opened through a symlink (its last component; delete and rename by handle act on the link,
- * never its target), or the link itself (FILE_FLAG_OPEN_REPARSE_POINT on a reparse-point link: an O_PATH|O_NOFOLLOW fd) */
-enum { TT_FILE_VIA_LINK = 1, TT_FILE_LINK = 2 };
+ * never its target), or the link itself (FILE_FLAG_OPEN_REPARSE_POINT on a reparse-point link: an O_PATH|O_NOFOLLOW fd),
+ * or through a prefix-owned link (TT_LINK_PLAIN: a plain folder to Windows, deleted only when empty, but its link goes) */
+enum { TT_FILE_VIA_LINK = 1, TT_FILE_LINK = 2, TT_FILE_VIA_PLAIN = 3 };
 DWORD tt_file_link_stat(tt_object *o, struct stat *st);   /* a TT_FILE_LINK handle's fstat as Windows sees the link: 0x400, else 0 */
 void   tt_cwd_set(const char *win, const char *host); /* SetCurrentDirectory of a 32-bit process: the Windows string and the host dir */
 char  *tt_cwd_get(void);                         /* malloc'd: the current directory as Windows names it (src/process.cpp) */

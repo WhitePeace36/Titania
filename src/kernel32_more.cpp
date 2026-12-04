@@ -474,7 +474,7 @@ static WINAPI HANDLE tt_ReOpenFile(HANDLE h, DWORD acc, DWORD share, DWORD flags
     if (flags & 0x7FFFF) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return INVALID_HANDLE_VALUE; }
     tt::Ref o = data_file(h);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE_); return INVALID_HANDLE_VALUE; }
-    if (o->u.file.is_dir) { tt_set_last_error(ERROR_ACCESS_DENIED_); return INVALID_HANDLE_VALUE; }
+    if (o->u.file.is_dir || o->u.file.link == TT_FILE_LINK) { tt_set_last_error(ERROR_ACCESS_DENIED_); return INVALID_HANDLE_VALUE; }   /* (a link opened as itself has no data) */
     bool del = flags & 0x04000000 /* FILE_FLAG_DELETE_ON_CLOSE */;
     DWORD rights = tt_file_access(acc) & ~0x100000u;
     if (acc & 0x02000000 /* MAXIMUM_ALLOWED */) rights |= 0x1F01FF;
@@ -488,6 +488,7 @@ static WINAPI HANDLE tt_ReOpenFile(HANDLE h, DWORD acc, DWORD share, DWORD flags
     n->u.file.fd = fd;
     n->u.file.path = o->u.file.path ? strdup(o->u.file.path) : nullptr;
     n->u.file.access = rights;
+    n->u.file.link = o->u.file.link;   /* a delete through the new handle removes the link too, never its target */
     if (DWORD e = tt_share_open(n, rights, share, del)) { tt_object_release(n); tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
     n->u.file.delete_on_close = del;
     n->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;

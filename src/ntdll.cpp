@@ -774,7 +774,8 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
         NTSTATUS st; ULONG n;
         if (tt_reparse_fsctl(o.get(), code, in, inl, out, outl, &st, &n)) {
             if (io) { io->Status = st; io->Information = n; }
-            if (ev && st >= 0) { typedef BOOL (WINAPI *se_t)(HANDLE); ((se_t)tt_builtin_lookup("kernel32", "SetEvent"))(ev); }
+            /* success and warnings (BUFFER_OVERFLOW) complete the request: its event is set */
+            if (ev && ((ULONG)st >> 30) != 3) { typedef BOOL (WINAPI *se_t)(HANDLE); ((se_t)tt_builtin_lookup("kernel32", "SetEvent"))(ev); }
             return st;
         }
     }
