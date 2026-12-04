@@ -97,8 +97,15 @@ static CDECL double tt__copysignl(double x, double y) { return copysign(x, y); }
 
 /* ------------------------------------------------------------------ <inttypes.h>, <stdlib.h> */
 namespace { struct lldiv_ms { long long quot, rem; }; }
-static CDECL lldiv_ms tt_lldiv(long long n, long long d) { lldiv_ms r = { n / d, n % d }; return r; }
-static CDECL lldiv_ms tt_imaxdiv(long long n, long long d) { return tt_lldiv(n, d); }
+/* x86: the 16-byte result goes through a hidden pointer that the caller pops (MSVC's cdecl); GCC's i386 Linux
+ * default pops it in the callee, which moved every caller's esp by 4 */
+#ifdef __x86_64__
+#define CALLER_POPS_RESULT_PTR
+#else
+#define CALLER_POPS_RESULT_PTR __attribute__((callee_pop_aggregate_return(0)))
+#endif
+static CDECL CALLER_POPS_RESULT_PTR lldiv_ms tt_lldiv(long long n, long long d) { lldiv_ms r = { n / d, n % d }; return r; }
+static CDECL CALLER_POPS_RESULT_PTR lldiv_ms tt_imaxdiv(long long n, long long d) { return tt_lldiv(n, d); }
 static CDECL long long tt_imaxabs(long long v) { return v < 0 ? -v : v; }
 /* errno ERANGE on overflow is the host's: copy it to the CRT's */
 static CDECL long long tt_strtoimax(const char *s, char **e, int b)

@@ -2,6 +2,7 @@
  * (UCRT entry points through the mingw headers, and msvcrt.dll's legacy exports), and the file, path,
  * time, string and conversion functions. At least one successful and one failing case each. */
 #include <errno.h>
+#include "abi32.h"
 #include <fcntl.h>
 #include <io.h>
 #include <locale.h>
@@ -210,6 +211,23 @@ static void test_c99(void)
     }
     lldiv_t (__cdecl *lldiv_)(long long, long long) = (lldiv_t (__cdecl *)(long long, long long))ucrt("lldiv");
     if (lldiv_) { lldiv_t d = lldiv_(-7, 2); CHECK(d.quot == -3 && d.rem == -1); }
+#ifdef __i386__
+    /* lldiv/imaxdiv return 16 bytes through a hidden pointer the caller pops (MSVC cdecl); bug: the callee popped it
+     * too (GCC's Linux default), so each call moved the caller's esp by 4 */
+    for (int i = 0; i < 2; i++) {
+        const void *f = ucrt(i ? "imaxdiv" : "lldiv");
+        CHECK(f != NULL);
+        static const long long cases[][4] = { { -7, 2, -3, -1 }, { LLONG_MAX, 1, LLONG_MAX, 0 }, { LLONG_MIN, 2, LLONG_MIN / 2, 0 },
+                                              { 9000000000LL, -7, -1285714285LL, 5 }, { 0, -1, 0, 0 } };
+        for (int c = 0; f && c < 5; c++) {
+            lldiv_t r = { 99, 99 };
+            unsigned a[5] = { (unsigned)(uintptr_t)&r, (unsigned)cases[c][0], (unsigned)((unsigned long long)cases[c][0] >> 32),
+                              (unsigned)cases[c][1], (unsigned)((unsigned long long)cases[c][1] >> 32) }, eax = 0;
+            CHECK(abi32_esp_drift(f, a, 5, 20, &eax) == 0);
+            CHECK(eax == (unsigned)(uintptr_t)&r && r.quot == cases[c][2] && r.rem == cases[c][3]);
+        }
+    }
+#endif
     errno_t (__cdecl *ui64toa_s_)(unsigned long long, char *, size_t, int) = (errno_t (__cdecl *)(unsigned long long, char *, size_t, int))ucrt("_ui64toa_s");
     if (ui64toa_s_) {
         char b[70];

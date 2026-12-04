@@ -402,7 +402,7 @@ $(BUILD)/tests/gameinput_fake.dll: tests/gameinput_fake_dll.c | $(BUILD)/tests
 $(BUILD)/tests/redist_dx.exe: TEST_LIBS += -ld3dx9_43 -ld3dcompiler_43
 $(BUILD)/tests/activeds.exe: TEST_LIBS += -lactiveds -ladsiid
 $(BUILD)/tests/usp10.exe: TEST_LIBS += -lusp10
-$(BUILD)/tests/%.exe: tests/%.c tests/vk_common.h tests/strict_stream.h | $(BUILD)/tests
+$(BUILD)/tests/%.exe: tests/%.c tests/vk_common.h tests/strict_stream.h tests/abi32.h | $(BUILD)/tests
 	$(MINGW) -O2 -static -Ithird_party/vulkan -o $@ $< $(TEST_LIBS)
 # review S1: a plain Linux program of the user that asks a Titania process's handle broker for handles (refused)
 $(BUILD)/tests/hbroker_intruder: tests/hbroker_intruder_unix.c | $(BUILD)/tests
@@ -739,7 +739,7 @@ $(BUILD)/tests/dpi_pm.exe $(BUILD)/tests/dpi_sys.exe: $(BUILD)/tests/dpi_%.exe: 
 	printf '1 24 "tests/dpi_$*.manifest"\n' > $(BUILD)/tests/dpi_$*.rc
 	$(WINDRES) -o $(BUILD)/tests/dpi_$*_rc.o $(BUILD)/tests/dpi_$*.rc
 	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/dpi_$*_rc.o $(TEST_LIBS)
-$(BUILD)/tests/user32ext.exe: tests/user32ext.c tests/user32ext.rc | $(BUILD)/tests
+$(BUILD)/tests/user32ext.exe: tests/user32ext.c tests/user32ext.rc tests/abi32.h | $(BUILD)/tests
 	$(WINDRES) -o $(BUILD)/tests/user32ext_rc.o tests/user32ext.rc
 	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/user32ext_rc.o $(TEST_LIBS)
 $(BUILD)/tests/d3dbench.exe: tests/d3dbench.c tests/d3dbench_d3d8.c tests/d3dbench_d3d9.c tests/d3dbench.h tests/d3dbench_shaders.h | $(BUILD)/tests

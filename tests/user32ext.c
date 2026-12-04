@@ -1,5 +1,6 @@
 /* user32: string/menu/accelerator resources, menus, the clipboard, message time and position. */
 #include <windows.h>
+#include "abi32.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -747,6 +748,16 @@ int main(void)
             CHECK(lookup(1, &name_prop) == 0);        /* a property GUID is no pattern */
             CHECK(lookup(0, NULL) == 0);
         }
+#ifdef __i386__
+        /* UiaRaiseAutomationPropertyChangedEvent(provider, id, VARIANT old, VARIANT new): both VARIANTs by value, 40
+         * bytes of arguments. Bug: declared with VARIANT pointers it popped 16 and moved the caller's esp */
+        const void *raise = uia ? (void *)GetProcAddress(uia, "UiaRaiseAutomationPropertyChangedEvent") : NULL;
+        CHECK(raise != NULL);
+        if (raise) {
+            unsigned a[10] = { 0, 30005 /* UIA_NamePropertyId */, VT_EMPTY, 0, 0, 0, VT_I4, 0, 7, 0 }, eax = 1;
+            CHECK(abi32_esp_drift(raise, a, 10, 0, &eax) == 0);
+        }
+#endif
         /* the reserved text attribute values: one object each, the same on every call, IUnknown only. Bug: E_NOTIMPL,
          * and every WPF window failed at its first focus change (TextPatternIdentifiers' static constructor). */
         HRESULT (WINAPI *mixed)(IUnknown **) = uia ? (void *)GetProcAddress(uia, "UiaGetReservedMixedAttributeValue") : NULL;

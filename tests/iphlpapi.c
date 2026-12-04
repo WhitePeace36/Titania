@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include "abi32.h"
 
 /* in the import library, missing from mingw's headers */
 DWORD WINAPI ConvertGuidToStringW(const GUID *, PWSTR, DWORD);
@@ -778,6 +779,30 @@ static void test_owner_refresh(void)
     CloseHandle(go); CloseHandle(ready); CloseHandle(done);
 }
 
+/* ------------------------------------------------------------------ dhcpcsvc */
+#ifndef DHCPCAPI_REQUEST_SYNCHRONOUS
+#define DHCPCAPI_REQUEST_SYNCHRONOUS 0x02
+#endif
+static void dhcp_api(void)
+{
+    HMODULE m = LoadLibraryW(L"dhcpcsvc.dll");
+    DWORD (WINAPI *init)(DWORD *) = m ? (void *)GetProcAddress(m, "DhcpCApiInitialize") : NULL;
+    const void *req = m ? (void *)GetProcAddress(m, "DhcpRequestParams") : NULL;
+    CHECK(init && req);
+    if (!init || !req) return;
+    DWORD ver = 0;
+    CHECK(init(&ver) == 0 && ver == 2);
+#ifdef __i386__
+    /* DhcpRequestParams(flags, reserved, adapter, class id, DHCPCAPI_PARAMS_ARRAY send, DHCPCAPI_PARAMS_ARRAY recv,
+     * buffer, size, request id): both arrays by value, 44 bytes of arguments. Bug: it popped 36 (arrays as pointers) */
+    DWORD size = 0;
+    unsigned a[11] = { DHCPCAPI_REQUEST_SYNCHRONOUS, 0, (unsigned)(uintptr_t)L"{00000000-0000-0000-0000-000000000000}", 0, 0, 0, 0, 0,
+                       0, (unsigned)(uintptr_t)&size, 0 }, eax = 0;
+    CHECK(abi32_esp_drift(req, a, 11, 0, &eax) == 0);
+    CHECK(eax != 0);   /* no such adapter: an error */
+#endif
+}
+
 int main(int argc, char **argv)
 {
     WSADATA d; WSAStartup(MAKEWORD(2, 2), &d);
@@ -1029,6 +1054,7 @@ int main(int argc, char **argv)
     icmp();
     test_dns_query();
     test_dnsapi_more();
+    dhcp_api();
     WSACleanup();   /* after the DNS tests: their loopback responder is a Winsock socket (it ran after WSACleanup, which Windows refuses) */
     if (!fails) printf("IPHLPAPI OK\n");
     return fails;

@@ -24,7 +24,8 @@ static WINAPI BOOL tt_CryptUIDlgViewContext(DWORD t, const void *c, HWND w, cons
 /* dhcpcsvc: the API initialises, DHCP options are not available */
 static WINAPI DWORD tt_DhcpCApiInitialize(DWORD *version) { if (version) *version = 2; return 0; }
 static WINAPI void tt_DhcpCApiCleanup(void) {}
-static WINAPI DWORD tt_DhcpRequestParams(DWORD f, void *r, const WCHAR *a, void *c, ULONG_PTR s, ULONG_PTR rq, BYTE *b, DWORD *n, const WCHAR *t)
+struct dhcp_params_array { ULONG count; void *params; };   /* DHCPCAPI_PARAMS_ARRAY, passed by value (x86: 8 bytes on the stack) */
+static WINAPI DWORD tt_DhcpRequestParams(DWORD f, void *r, const WCHAR *a, void *c, dhcp_params_array s, dhcp_params_array rq, BYTE *b, DWORD *n, const WCHAR *t)
 { (void)f; (void)r; (void)a; (void)c; (void)s; (void)rq; (void)b; (void)n; (void)t; return ERROR_NOT_SUPPORTED_; }
 /* dxva2: video acceleration goes through DXVK/VKD3D-Proton's own paths, not DXVA2 */
 static WINAPI HRESULT tt_DXVA2CreateDirect3DDeviceManager9(UINT *token, void **mgr) { if (token) *token = 0; if (mgr) *mgr = nullptr; return E_NOTIMPL_; }

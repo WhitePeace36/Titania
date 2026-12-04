@@ -1017,7 +1017,8 @@ static WINAPI int tt_UiaLookupId(int type, const GUID *guid)
 static WINAPI LRESULT tt_UiaReturnRawElementProvider(HWND h, WPARAM w, LPARAM l, void *el) { (void)h; (void)w; (void)l; (void)el; return 0; }
 SHELL_NOTIMPL(UiaHostProviderFromHwnd, HWND h, void **out)
 static WINAPI HRESULT tt_UiaRaiseAutomationEvent(void *p, int id) { (void)p; (void)id; return 0; }
-static WINAPI HRESULT tt_UiaRaiseAutomationPropertyChangedEvent(void *p, int id, uint8_t o[24], uint8_t n[24]) { (void)p; (void)id; (void)o; (void)n; return 0; }
+struct variant_by_value { uint8_t b[sizeof(void *) == 8 ? 24 : 16]; };   /* a VARIANT argument (x86: 16 bytes on the stack) */
+static WINAPI HRESULT tt_UiaRaiseAutomationPropertyChangedEvent(void *p, int id, variant_by_value o, variant_by_value n) { (void)p; (void)id; (void)o; (void)n; return 0; }
 static WINAPI HRESULT tt_UiaRaiseStructureChangedEvent(void *p, int t, int *ids, int n) { (void)p; (void)t; (void)ids; (void)n; return 0; }
 static WINAPI HRESULT tt_UiaDisconnectProvider(void *p) { (void)p; return 0; }
 static WINAPI HRESULT tt_UiaDisconnectAllProviders(void) { return 0; }
