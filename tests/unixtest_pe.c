@@ -82,6 +82,15 @@ __declspec(dllexport) int run_unix_tests(void)
     CHECK(pdisp && *pdisp);
     if (!pdisp) return fails;
     dispatcher_t dispatch = (dispatcher_t)*pdisp;
+    /* topic 268: every lookup gives the variable itself, also under TITANIA_RELAY=1 (bug: a relay trampoline in its place,
+     * whose code bytes read as a non-canonical pointer: winecrt0's jmp through it faulted) */
+    typedef struct { USHORT Length, MaximumLength; const char *Buffer; } ASTR;
+    NTSTATUS (WINAPI *LdrGetProcedureAddress)(HMODULE, const ASTR *, ULONG, void **) = (void *)GetProcAddress(nt, "LdrGetProcedureAddress");
+    static const char dname[] = "__wine_unix_call_dispatcher";
+    ASTR an = { sizeof dname - 1, sizeof dname, dname };
+    void *lp = NULL;
+    CHECK(GetProcAddress(ntdll, dname) == (FARPROC)pdisp);
+    CHECK(LdrGetProcedureAddress && LdrGetProcedureAddress(ntdll, &an, 0, &lp) == 0 && lp == pdisp);
     UINT64 handle = 0; SIZE_T got = 0;
     CHECK(NtQueryVirtualMemory(GetCurrentProcess(), &__ImageBase, 1000, &handle, 4, &got) == (NTSTATUS)0xC0000004);   /* too small */
     CHECK(NtQueryVirtualMemory(GetCurrentProcess(), &__ImageBase, 1000, &handle, sizeof handle, &got) == 0 && handle && got == 8);
@@ -94,6 +103,7 @@ __declspec(dllexport) int run_unix_tests(void)
     NTSTATUS (WINAPI *wine_unix_call)(UINT64, unsigned, void *) = (void *)GetProcAddress(nt, "__wine_unix_call");
     ap.sum = 0;
     CHECK(wine_unix_call && wine_unix_call(handle, 0, &ap) == 0 && ap.sum == 42);
+    OutputDebugStringA("unixtest: relay probe");   /* TITANIA_DEBUG=1 TITANIA_RELAY=1: the ring shows the code export relayed */
 
     /* the host functions, and a callback into PE code through PEB->KernelCallbackTable */
 #ifdef _WIN64

@@ -1505,7 +1505,9 @@ static bool relay_enabled(void)
 }
 static void *relay_wrap(void *target, const char *dll, const char *name, WORD ord)
 {
-    if (!relay_enabled() || !target) return target;
+    /* code only: a data export (ntdll's __wine_unix_call_dispatcher, the CRT's variables) is read, not called; a
+     * trampoline in its place reads as a garbage pointer (topic 268: winecrt0's jmp through it faulted) */
+    if (!relay_enabled() || !tt_code_is_titania(target)) return target;
     tt::ScopedLock l(relay_lock);
     /* per DLL: a function ntdll, kernel32 and kernelbase all list (their export directories, built at load under
      * TITANIA_RELAY=1) is named after the DLL the program took it from */
