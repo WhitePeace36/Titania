@@ -145,7 +145,9 @@ struct GpGraphics {
     BYTE *outbits = nullptr;
     UINT outw = 0, outh = 0;      /* the DIB's size: the bitmap's at GetDC time */
     std::vector<BYTE> outcopy;
-    bool busy = false;
+    /* GDI+'s object lock (gp::GraphicsLock): the owning thread's tag, | 1 while GdipGetDC holds the HDC; 0: free */
+    uintptr_t lockw = 0;
+    UINT lock_depth = 0;      /* nested calls of the owner (internal calls, wrappers) */
     /* the clip rasterised for drawing: valid for clip_tree inside clip_win (the target) at clip_shift */
     RTree clip_tree;
     INT clip_win[4] = {};
@@ -156,6 +158,43 @@ struct GpGraphics {
 
 namespace gp {
 typedef std::vector<GpPointF> Poly;
+
+/* GDI+ locks every object for the length of a call: a second thread's call, and any call while GdipGetDC holds the
+ * HDC, gets ObjectBusy ("object is currently in use elsewhere") instead of racing on the Graphics' state. The owning
+ * thread may nest (internal calls between the exports). */
+extern __thread long lock_tag;
+struct GraphicsLock {
+    GpGraphics *g;
+    bool ok, dc = false;
+    explicit GraphicsLock(GpGraphics *gr) : g(gr)
+    {
+        if (!g) { ok = true; return; }   /* an optional Graphics argument that was not passed */
+        uintptr_t self = (uintptr_t)&lock_tag, w = __atomic_load_n(&g->lockw, __ATOMIC_ACQUIRE);
+        if ((w & ~(uintptr_t)1) == self) { ok = !(w & 1); if (ok) g->lock_depth++; return; }
+        w = 0;
+        ok = __atomic_compare_exchange_n(&g->lockw, &w, self, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+        if (ok) g->lock_depth = 1;
+    }
+    /* takes over a lock this thread has just won by CAS (GdipReleaseDC) */
+    struct Adopt {};
+    GraphicsLock(GpGraphics *gr, Adopt) : g(gr), ok(true) { g->lock_depth = 1; }
+    /* the call ends with the HDC handed out: the lock stays held until GdipReleaseDC. Published only as the very last
+     * action of the destructor: once self|1 is visible another thread's GdipReleaseDC may take the lock over, and
+     * nothing here may touch lock_depth after that. */
+    void hold_dc() { dc = true; }
+    void forget() { ok = false; }   /* g is being deleted */
+    ~GraphicsLock()
+    {
+        if (!ok || !g) return;
+        if (dc) { g->lock_depth = 0; __atomic_store_n(&g->lockw, (uintptr_t)&lock_tag | 1, __ATOMIC_RELEASE); return; }
+        if (--g->lock_depth) return;
+        uintptr_t self = (uintptr_t)&lock_tag;
+        __atomic_compare_exchange_n(&g->lockw, &self, 0, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    }
+    GraphicsLock(const GraphicsLock &) = delete;
+    GraphicsLock &operator=(const GraphicsLock &) = delete;
+};
+#define GP_LOCK(gr) gp::GraphicsLock gp_lock_(gr); if (!gp_lock_.ok) return ObjectBusy
 
 /* an already rounded float as INT the way Windows' cvtss2si does: NaN and out-of-range give INT_MIN (never UB) */
 inline INT to_int(double v) { return v >= -2147483648.0 && v < 2147483648.0 ? (INT)v : INT_MIN; }

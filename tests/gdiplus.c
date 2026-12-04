@@ -1323,6 +1323,156 @@ static void test_threads(void)
     GdipDisposeImage((GpImage *)src);
 }
 
+/* review 230 M6: GDI+ locks a Graphics for each call. While GdipGetDC holds the HDC every call on it is ObjectBusy (the
+ * state getters, transforms, Save/Restore and DeleteGraphics included, which used to run), from any thread; argument
+ * errors still come first; outputs stay untouched; any thread may release the DC. */
+static GpGraphics *busy_g;
+static volatile LONG busy_ok, busy_busy, busy_other;
+static DWORD WINAPI busy_calls(void *arg)
+{
+    (void)arg;
+    REAL r = 7.0f;
+    UINT u = 77;
+    GraphicsState state = 77;
+    INT x = 7, y = 7;
+    GpMatrix *m = NULL;
+    GdipCreateMatrix(&m);
+    GpRegion *rg = NULL;
+    GdipCreateRegion(&rg);
+    GpRectF rc = { 1, 2, 3, 4 };
+    BOOL v = 7;
+    HRGN hr = (HRGN)0x77;
+    GpBitmap *nb = (GpBitmap *)0x77;
+    LOGFONTW lf;
+    memset(&lf, 0x77, sizeof lf);
+    GpFontFamily *fam = NULL;
+    GpFont *font = NULL;
+    GdipGetGenericFontFamilySansSerif(&fam);
+    if (fam) GdipCreateFont(fam, 12, 0, UnitPixel, &font);
+    EXPECT(GdipGetDpiX(busy_g, &r), ObjectBusy);
+    EXPECT(GdipGetDpiY(busy_g, &r), ObjectBusy);
+    EXPECT(GdipGetDpiX(busy_g, NULL), InvalidParameter);   /* arguments first */
+    EXPECT(GdipGetPageScale(busy_g, &r), ObjectBusy);
+    CHECK(r == 7.0f);
+    EXPECT(GdipGetTextContrast(busy_g, &u), ObjectBusy);
+    CHECK(u == 77);
+    EXPECT(GdipSetRenderingOrigin(busy_g, 1, 1), ObjectBusy);
+    EXPECT(GdipGetRenderingOrigin(busy_g, &x, &y), ObjectBusy);
+    CHECK(x == 7 && y == 7);
+    EXPECT(GdipSaveGraphics(busy_g, &state), ObjectBusy);
+    CHECK(state == 77);
+    EXPECT(GdipRestoreGraphics(busy_g, 1), ObjectBusy);
+    EXPECT(GdipTranslateWorldTransform(busy_g, 1, 1, MatrixOrderPrepend), ObjectBusy);
+    EXPECT(GdipScaleWorldTransform(busy_g, 2, 2, MatrixOrderPrepend), ObjectBusy);
+    EXPECT(GdipRotateWorldTransform(busy_g, 90, MatrixOrderPrepend), ObjectBusy);
+    EXPECT(GdipMultiplyWorldTransform(busy_g, m, MatrixOrderPrepend), ObjectBusy);
+    EXPECT(GdipTranslateWorldTransform(busy_g, 1, 1, 7), InvalidParameter);
+    EXPECT(GdipGetWorldTransform(busy_g, m), ObjectBusy);
+    EXPECT(GdipCreateBitmapFromGraphics(4, 4, busy_g, &nb), ObjectBusy);
+    CHECK(nb == (GpBitmap *)0x77);
+    EXPECT(GdipGetRegionBounds(rg, busy_g, &rc), ObjectBusy);
+    CHECK(rc.X == 1 && rc.Width == 3);
+    EXPECT(GdipIsEmptyRegion(rg, busy_g, &v), ObjectBusy);
+    EXPECT(GdipIsInfiniteRegion(rg, busy_g, &v), ObjectBusy);
+    EXPECT(GdipIsEqualRegion(rg, rg, busy_g, &v), ObjectBusy);
+    EXPECT(GdipIsVisibleRegionPoint(rg, 0, 0, busy_g, &v), ObjectBusy);
+    EXPECT(GdipIsVisibleRegionRect(rg, 0, 0, 1, 1, busy_g, &v), ObjectBusy);
+    CHECK(v == 7);
+    EXPECT(GdipGetRegionHRgn(rg, busy_g, &hr), ObjectBusy);
+    CHECK(hr == (HRGN)0x77);
+    EXPECT(GdipIsVisibleRegionPoint(rg, 0, 0, NULL, &v), Ok);   /* no Graphics: nothing to lock */
+    CHECK(v == TRUE);
+    if (font) {
+        EXPECT(GdipGetLogFontW(font, busy_g, &lf), ObjectBusy);
+        CHECK(lf.lfHeight == 0x77777777);
+        EXPECT(GdipGetFontHeight(font, busy_g, &r), ObjectBusy);
+        CHECK(r == 7.0f);
+    }
+    EXPECT(GdipSetClipRect(busy_g, 0, 0, 1, 1, CombineModeReplace), ObjectBusy);
+    EXPECT(GdipGraphicsClear(busy_g, 0xff00ff00), ObjectBusy);
+    EXPECT(GdipDeleteGraphics(busy_g), ObjectBusy);   /* the Graphics stays usable */
+    if (font) GdipDeleteFont(font);
+    if (fam) GdipDeleteFontFamily(fam);
+    GdipDeleteRegion(rg);
+    GdipDeleteMatrix(m);
+    return 0;
+}
+static DWORD WINAPI busy_release(void *arg)
+{
+    EXPECT(GdipReleaseDC(busy_g, (HDC)arg), Ok);
+    return 0;
+}
+static DWORD WINAPI busy_fill(void *arg)
+{
+    GpSolidFill *br = NULL;
+    GdipCreateSolidFill((ARGB)(UINT_PTR)arg, &br);
+    for (int i = 0; i < 3000; i++) {
+        GpStatus st = GdipFillRectangleI(busy_g, (GpBrush *)br, 0, 0, 8, 8);
+        if (st == Ok) InterlockedIncrement(&busy_ok);
+        else if (st == ObjectBusy) InterlockedIncrement(&busy_busy);
+        else InterlockedIncrement(&busy_other);
+        REAL d;
+        st = GdipGetDpiX(busy_g, &d);   /* a short call between the long ones */
+        if (st != Ok && st != ObjectBusy) InterlockedIncrement(&busy_other);
+    }
+    GdipDeleteBrush((GpBrush *)br);
+    return 0;
+}
+static void run_thread(LPTHREAD_START_ROUTINE fn, void *arg)
+{
+    HANDLE t = CreateThread(NULL, 0, fn, arg, 0, NULL);
+    WaitForSingleObject(t, INFINITE);
+    CloseHandle(t);
+}
+static void test_graphics_busy(void)
+{
+    GpBitmap *b = new_bitmap(8, 8, PixelFormat32bppARGB);
+    if (!b) return;
+    EXPECT(GdipGetImageGraphicsContext((GpImage *)b, &busy_g), Ok);
+    HDC dc = NULL;
+    EXPECT(GdipGetDC(busy_g, &dc), Ok);
+    busy_calls(NULL);                 /* the thread that holds the DC */
+    run_thread(busy_calls, NULL);     /* another thread */
+    REAL r = 0;
+    run_thread(busy_release, dc);     /* released from a thread that did not get it */
+    EXPECT(GdipGetDpiX(busy_g, &r), Ok);
+    CHECK(r > 0);
+    GraphicsState state = 0;
+    EXPECT(GdipSaveGraphics(busy_g, &state), Ok);
+    EXPECT(GdipTranslateWorldTransform(busy_g, 2, 2, MatrixOrderPrepend), Ok);
+    GpSolidFill *br = NULL;
+    GdipCreateSolidFill(0xff0000ff, &br);
+    EXPECT(GdipFillRectangleI(busy_g, (GpBrush *)br, 0, 0, 2, 2), Ok);
+    EXPECT(GdipRestoreGraphics(busy_g, state), Ok);
+    CHECK(pixel(b, 2, 2) == 0xff0000ff && pixel(b, 3, 3) == 0xff0000ff && pixel(b, 1, 1) == 0 && pixel(b, 4, 4) == 0);
+    /* an HDC Graphics: GdipGetDC hands out its own HDC, the same lock */
+    HDC mdc = CreateCompatibleDC(NULL);
+    GpGraphics *hg = NULL;
+    EXPECT(GdipCreateFromHDC(mdc, &hg), Ok);
+    HDC got = NULL;
+    EXPECT(GdipGetDC(hg, &got), Ok);
+    CHECK(got == mdc);
+    EXPECT(GdipSaveGraphics(hg, &state), ObjectBusy);
+    EXPECT(GdipDeleteGraphics(hg), ObjectBusy);
+    EXPECT(GdipReleaseDC(hg, got), Ok);
+    EXPECT(GdipReleaseDC(hg, got), InvalidParameter);
+    EXPECT(GdipDeleteGraphics(hg), Ok);
+    DeleteDC(mdc);
+    /* two threads drawing on one Graphics: each call runs alone (Ok) or gets ObjectBusy, nothing else */
+    HANDLE th[2];
+    th[0] = CreateThread(NULL, 0, busy_fill, (void *)(UINT_PTR)0xffff0000, 0, NULL);
+    th[1] = CreateThread(NULL, 0, busy_fill, (void *)(UINT_PTR)0xff00ff00, 0, NULL);
+    WaitForMultipleObjects(2, th, TRUE, INFINITE);
+    CloseHandle(th[0]); CloseHandle(th[1]);
+    CHECK(busy_other == 0 && busy_ok > 0 && busy_ok + busy_busy == 6000);
+    ARGB c = pixel(b, 5, 5);
+    CHECK(c == 0xffff0000 || c == 0xff00ff00);
+    printf("gdiplus: one Graphics from two threads: %ld Ok, %ld ObjectBusy\n", (long)busy_ok, (long)busy_busy);
+    EXPECT(GdipDeleteGraphics(busy_g), Ok);
+    GdipDeleteBrush((GpBrush *)br);
+    GdipDisposeImage((GpImage *)b);
+}
+
 /* LockBits with the caller's buffer: a stride smaller than a row would overlap rows and run past the buffer */
 static void test_lock_user_stride(void)
 {
@@ -2838,6 +2988,7 @@ int main(void)
     test_text_extremes();
     test_long_polyline();
     test_threads();
+    test_graphics_busy();
     test_lock_user_stride();
     test_path_build();
     test_path_ops();

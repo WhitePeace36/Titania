@@ -710,7 +710,7 @@ static WINAPI GpStatus tt_GdipIsOutlineVisiblePathPointI(GpPath *p, INT x, INT y
 }
 
 /* ================================================================== drawing */
-static GpStatus check(GpGraphics *g, const void *obj) { if (!g || !obj) return InvalidParameter; return g->busy ? ObjectBusy : Ok; }
+static GpStatus check(GpGraphics *g, const void *obj) { return g && obj ? Ok : InvalidParameter; }
 static GpStatus draw_path(GpGraphics *g, const GpPen *pen, const GpPath &p)
 {
     if (p.pts.empty()) return Ok;
@@ -731,6 +731,7 @@ static WINAPI GpStatus tt_GdipDrawPath(GpGraphics *g, GpPen *pen, GpPath *p)
 {
     GpStatus st = check(g, pen);
     if (st != Ok) return st;
+    GP_LOCK(g);
     if (!p) return InvalidParameter;
     return draw_path(g, pen, *p);
 }
@@ -738,6 +739,7 @@ static WINAPI GpStatus tt_GdipFillPath(GpGraphics *g, GpBrush *b, GpPath *p)
 {
     GpStatus st = check(g, b);
     if (st != Ok) return st;
+    GP_LOCK(g);
     if (!p) return InvalidParameter;
     return fill_path(g, b, *p);
 }
@@ -745,6 +747,7 @@ static WINAPI GpStatus tt_GdipDrawArc(GpGraphics *g, GpPen *pen, REAL x, REAL y,
 {
     GpStatus st = check(g, pen);
     if (st != Ok) return st;
+    GP_LOCK(g);
     GpPath p;
     if (tt_GdipAddPathArc(&p, x, y, w, h, start, sweep) != Ok) return Ok;   /* a degenerate ellipse draws nothing */
     return draw_path(g, pen, p);
@@ -754,6 +757,7 @@ static WINAPI GpStatus tt_GdipDrawPie(GpGraphics *g, GpPen *pen, REAL x, REAL y,
 {
     GpStatus st = check(g, pen);
     if (st != Ok) return st;
+    GP_LOCK(g);
     GpPath p;
     if (tt_GdipAddPathPie(&p, x, y, w, h, start, sweep) != Ok) return Ok;
     return draw_path(g, pen, p);
@@ -763,6 +767,7 @@ static WINAPI GpStatus tt_GdipFillPie(GpGraphics *g, GpBrush *b, REAL x, REAL y,
 {
     GpStatus st = check(g, b);
     if (st != Ok) return st;
+    GP_LOCK(g);
     GpPath p;
     if (tt_GdipAddPathPie(&p, x, y, w, h, start, sweep) != Ok) return Ok;
     return fill_path(g, b, p);
@@ -772,6 +777,7 @@ static WINAPI GpStatus tt_GdipDrawBeziers(GpGraphics *g, GpPen *pen, const GpPoi
 {
     GpStatus st = check(g, pen);
     if (st != Ok) return st;
+    GP_LOCK(g);
     GpPath p;
     if ((st = tt_GdipAddPathBeziers(&p, pts, n)) != Ok) return st;
     return draw_path(g, pen, p);
@@ -795,6 +801,7 @@ static WINAPI GpStatus tt_GdipDrawCurve3(GpGraphics *g, GpPen *pen, const GpPoin
 {
     GpStatus st = check(g, pen);
     if (st != Ok) return st;
+    GP_LOCK(g);
     GpPath p;
     if ((st = tt_GdipAddPathCurve3(&p, pts, n, off, nseg, tension)) != Ok) return st;
     return draw_path(g, pen, p);
@@ -822,6 +829,7 @@ static WINAPI GpStatus tt_GdipDrawClosedCurve2(GpGraphics *g, GpPen *pen, const 
 {
     GpStatus st = check(g, pen);
     if (st != Ok) return st;
+    GP_LOCK(g);
     GpPath p;
     if ((st = tt_GdipAddPathClosedCurve2(&p, pts, n, tension)) != Ok) return st;
     return draw_path(g, pen, p);
@@ -838,6 +846,7 @@ static WINAPI GpStatus tt_GdipFillClosedCurve2(GpGraphics *g, GpBrush *b, const 
 {
     GpStatus st = check(g, b);
     if (st != Ok) return st;
+    GP_LOCK(g);
     if (fill != FillModeAlternate && fill != FillModeWinding) return InvalidParameter;
     GpPath p;
     p.fill = fill;

@@ -585,13 +585,13 @@ static WINAPI GpStatus tt_GdipCombineRegionRegion(GpRegion *r, GpRegion *r2, INT
 /* Windows ignores the Graphics' transforms for the bounds */
 static WINAPI GpStatus tt_GdipGetRegionBounds(GpRegion *r, GpGraphics *g, GpRectF *out)
 {
-    if (!r || !g || !out) return InvalidParameter;
+    if (!r || !g || !out) return InvalidParameter; GP_LOCK(g);
     if (!rn_bounds(r->t, out)) *out = {};
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetRegionBoundsI(GpRegion *r, GpGraphics *g, GpRect *out)
 {
-    if (!r || !g || !out) return InvalidParameter;
+    if (!r || !g || !out) return InvalidParameter; GP_LOCK(g);
     GpRectF f;
     if (!rn_bounds(r->t, &f)) { *out = {}; return Ok; }
     *out = { to_int(floor(f.X)), to_int(floor(f.Y)), to_int(ceil((double)(f.X + f.Width)) - floor(f.X)), to_int(ceil((double)(f.Y + f.Height)) - floor(f.Y)) };
@@ -599,26 +599,26 @@ static WINAPI GpStatus tt_GdipGetRegionBoundsI(GpRegion *r, GpGraphics *g, GpRec
 }
 static WINAPI GpStatus tt_GdipIsEmptyRegion(GpRegion *r, GpGraphics *g, BOOL *res)
 {
-    if (!r || !g || !res) return InvalidParameter;
+    if (!r || !g || !res) return InvalidParameter; GP_LOCK(g);
     *res = rn_is_empty(r->t, device_matrix(g), inf_win);
     return Ok;
 }
 static WINAPI GpStatus tt_GdipIsInfiniteRegion(GpRegion *r, GpGraphics *g, BOOL *res)
 {
-    if (!r || !g || !res) return InvalidParameter;
+    if (!r || !g || !res) return InvalidParameter; GP_LOCK(g);
     *res = r->t->kind == RN_INFINITE;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipIsEqualRegion(GpRegion *r, GpRegion *r2, GpGraphics *g, BOOL *res)
 {
-    if (!r || !r2 || !g || !res) return InvalidParameter;
+    if (!r || !r2 || !g || !res) return InvalidParameter; GP_LOCK(g);
     /* equal pixel sets: the xor covers nothing (stops at the first differing row) */
     *res = r->t == r2->t || rn_is_empty(rn_combine(r->t, r2->t, CombineModeXor), device_matrix(g), inf_win);
     return Ok;
 }
 static WINAPI GpStatus tt_GdipIsVisibleRegionPoint(GpRegion *r, REAL x, REAL y, GpGraphics *g, BOOL *res)
 {
-    if (!r || !res) return InvalidParameter;
+    if (!r || !res) return InvalidParameter; GP_LOCK(g);
     GpMatrix m = graphics_matrix(g);
     GpPointF p = xf(m, x, y);
     INT win[4];
@@ -632,7 +632,7 @@ static WINAPI GpStatus tt_GdipIsVisibleRegionPoint(GpRegion *r, REAL x, REAL y, 
 static WINAPI GpStatus tt_GdipIsVisibleRegionPointI(GpRegion *r, INT x, INT y, GpGraphics *g, BOOL *res) { return tt_GdipIsVisibleRegionPoint(r, (REAL)x, (REAL)y, g, res); }
 static WINAPI GpStatus tt_GdipIsVisibleRegionRect(GpRegion *r, REAL x, REAL y, REAL w, REAL h, GpGraphics *g, BOOL *res)
 {
-    if (!r || !res) return InvalidParameter;
+    if (!r || !res) return InvalidParameter; GP_LOCK(g);
     *res = FALSE;
     GpMatrix m = graphics_matrix(g);
     INT win[4];
@@ -676,7 +676,7 @@ static WINAPI GpStatus tt_GdipGetRegionScans(GpRegion *r, GpRectF *out, INT *n, 
 static WINAPI GpStatus tt_GdipGetRegionScansI(GpRegion *r, GpRect *out, INT *n, GpMatrix *m) { return scans(r, out, n, m); }
 static WINAPI GpStatus tt_GdipGetRegionHRgn(GpRegion *r, GpGraphics *g, HANDLE *out)
 {
-    if (!r || !out) return InvalidParameter;
+    if (!r || !out) return InvalidParameter; GP_LOCK(g);
     if (r->t->kind == RN_INFINITE) { *out = nullptr; return Ok; }   /* Windows: an infinite region has no HRGN */
     Bands b;
     rasterise(r->t, graphics_matrix(g), inf_win, b);
@@ -717,7 +717,7 @@ static WINAPI GpStatus tt_GdipTranslateRegionI(GpRegion *r, INT dx, INT dy) { re
 static WINAPI GpStatus tt_GdipFillRegion(GpGraphics *g, GpBrush *b, GpRegion *r)
 {
     if (!g || !b || !r) return InvalidParameter;
-    if (g->busy) return ObjectBusy;
+    GP_LOCK(g);
     INT win[4];
     if (!target_rect(g, win)) return Ok;
     Bands bands;
@@ -732,7 +732,7 @@ static WINAPI GpStatus tt_GdipFillRegion(GpGraphics *g, GpBrush *b, GpRegion *r)
 static GpStatus set_clip(GpGraphics *g, const RTree &dev, INT mode)
 {
     if (!mode_ok(mode)) return InvalidParameter;
-    if (g->busy) return ObjectBusy;
+    GP_LOCK(g);
     RTree cur = g->st.clip ? g->st.clip : rn_infinite();
     RTree t = rn_combine(cur, dev, mode);
     g->st.clip = t->kind == RN_INFINITE ? nullptr : t;
@@ -741,17 +741,20 @@ static GpStatus set_clip(GpGraphics *g, const RTree &dev, INT mode)
 static WINAPI GpStatus tt_GdipSetClipRect(GpGraphics *g, REAL x, REAL y, REAL w, REAL h, INT mode)
 {
     if (!g) return InvalidParameter;
+    GP_LOCK(g);   /* the device matrix too is read under the lock */
     return set_clip(g, rn_transform(rn_rect(x, y, w, h), device_matrix(g)), mode);
 }
 static WINAPI GpStatus tt_GdipSetClipRectI(GpGraphics *g, INT x, INT y, INT w, INT h, INT mode) { return tt_GdipSetClipRect(g, (REAL)x, (REAL)y, (REAL)w, (REAL)h, mode); }
 static WINAPI GpStatus tt_GdipSetClipPath(GpGraphics *g, GpPath *p, INT mode)
 {
     if (!g || !p) return InvalidParameter;
+    GP_LOCK(g);
     return set_clip(g, rn_transform(rn_path(*p), device_matrix(g)), mode);
 }
 static WINAPI GpStatus tt_GdipSetClipRegion(GpGraphics *g, GpRegion *r, INT mode)
 {
     if (!g || !r) return InvalidParameter;
+    GP_LOCK(g);
     return set_clip(g, rn_transform(r->t, device_matrix(g)), mode);
 }
 /* an HRGN is in device pixels already */
@@ -766,9 +769,13 @@ static WINAPI GpStatus tt_GdipSetClipHrgn(GpGraphics *g, HANDLE h, INT mode)
 static WINAPI GpStatus tt_GdipSetClipGraphics(GpGraphics *g, GpGraphics *src, INT mode)
 {
     if (!g || !src) return InvalidParameter;
+    /* both Graphics are locked (Windows): another thread's SetClip on src must not race the copy of its clip */
+    GP_LOCK(g);
+    gp::GraphicsLock ls(src);   /* nests when src is g */
+    if (!ls.ok) return ObjectBusy;
     return set_clip(g, src->st.clip ? src->st.clip : rn_infinite(), mode);
 }
-static WINAPI GpStatus tt_GdipResetClip(GpGraphics *g) { if (!g) return InvalidParameter; if (g->busy) return ObjectBusy; g->st.clip = nullptr; return Ok; }
+static WINAPI GpStatus tt_GdipResetClip(GpGraphics *g) { if (!g) return InvalidParameter; GP_LOCK(g); g->st.clip = nullptr; return Ok; }
 /* the clip in world coordinates */
 static RTree world_clip(GpGraphics *g)
 {
@@ -780,14 +787,14 @@ static RTree world_clip(GpGraphics *g)
 static WINAPI GpStatus tt_GdipGetClip(GpGraphics *g, GpRegion *r)
 {
     if (!g || !r) return InvalidParameter;
-    if (g->busy) return ObjectBusy;
+    GP_LOCK(g);
     r->t = world_clip(g);
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetClipBounds(GpGraphics *g, GpRectF *out)
 {
     if (!g || !out) return InvalidParameter;
-    if (g->busy) return ObjectBusy;
+    GP_LOCK(g);
     if (!rn_bounds(world_clip(g), out)) *out = {};
     return Ok;
 }
@@ -803,7 +810,7 @@ static WINAPI GpStatus tt_GdipGetClipBoundsI(GpGraphics *g, GpRect *out)
 static WINAPI GpStatus tt_GdipGetVisibleClipBounds(GpGraphics *g, GpRectF *out)
 {
     if (!g || !out) return InvalidParameter;
-    if (g->busy) return ObjectBusy;
+    GP_LOCK(g);
     INT win[4];
     *out = {};
     if (!target_rect(g, win)) return Ok;
@@ -830,14 +837,14 @@ static WINAPI GpStatus tt_GdipGetVisibleClipBoundsI(GpGraphics *g, GpRect *out)
 static WINAPI GpStatus tt_GdipIsClipEmpty(GpGraphics *g, BOOL *res)
 {
     if (!g || !res) return InvalidParameter;
-    if (g->busy) return ObjectBusy;
+    GP_LOCK(g);
     *res = g->st.clip && rn_is_empty(g->st.clip, GpMatrix(), inf_win);
     return Ok;
 }
 static WINAPI GpStatus tt_GdipIsVisibleClipEmpty(GpGraphics *g, BOOL *res)
 {
     if (!g || !res) return InvalidParameter;
-    if (g->busy) return ObjectBusy;
+    GP_LOCK(g);
     INT win[4];
     if (!target_rect(g, win)) { *res = TRUE; return Ok; }
     const Bands *cb = clip_bands(g, win);
@@ -847,7 +854,7 @@ static WINAPI GpStatus tt_GdipIsVisibleClipEmpty(GpGraphics *g, BOOL *res)
 static WINAPI GpStatus tt_GdipTranslateClip(GpGraphics *g, REAL dx, REAL dy)
 {
     if (!g) return InvalidParameter;
-    if (g->busy) return ObjectBusy;
+    GP_LOCK(g);
     if (!g->st.clip) return Ok;
     GpMatrix dm = device_matrix(g), m;
     m.m[4] = dx * dm.m[0] + dy * dm.m[2]; m.m[5] = dx * dm.m[1] + dy * dm.m[3];   /* world units */
@@ -858,7 +865,7 @@ static WINAPI GpStatus tt_GdipTranslateClipI(GpGraphics *g, INT dx, INT dy) { re
 static WINAPI GpStatus tt_GdipIsVisiblePoint(GpGraphics *g, REAL x, REAL y, BOOL *res)
 {
     if (!g || !res) return InvalidParameter;
-    if (g->busy) return ObjectBusy;
+    GP_LOCK(g);
     *res = FALSE;
     GpPointF p = xf(device_matrix(g), x, y);
     INT px[4], win[4];
@@ -873,7 +880,7 @@ static WINAPI GpStatus tt_GdipIsVisiblePointI(GpGraphics *g, INT x, INT y, BOOL 
 static WINAPI GpStatus tt_GdipIsVisibleRect(GpGraphics *g, REAL x, REAL y, REAL w, REAL h, BOOL *res)
 {
     if (!g || !res) return InvalidParameter;
-    if (g->busy) return ObjectBusy;
+    GP_LOCK(g);
     *res = FALSE;
     GpMatrix dm = device_matrix(g);
     INT win[4];
