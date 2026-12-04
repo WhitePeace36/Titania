@@ -60,7 +60,13 @@ static void test_create(void)
     ok(enum_calls == 1, "DirectDrawEnumerateExA: %d calls", enum_calls);
     hr_is(DirectDrawEnumerateExA(enum_ex_cb, NULL, 0x80), DDERR_INVALIDPARAMS);
     hr_is(DirectDrawEnumerateExA(NULL, NULL, 0), DDERR_INVALIDPARAMS);
-    hr_is(DirectDrawEnumerateW(NULL, NULL), DDERR_UNSUPPORTED);
+    /* the W versions never worked on Windows: a callback is checked (W only), then DDERR_UNSUPPORTED */
+    hr_is(DirectDrawEnumerateW(NULL, NULL), DDERR_INVALIDPARAMS);
+    enum_calls = 0;
+    hr_is(DirectDrawEnumerateW((LPDDENUMCALLBACKW)enum_cb, NULL), DDERR_UNSUPPORTED);
+    hr_is(DirectDrawEnumerateExW(NULL, NULL, 0), DDERR_UNSUPPORTED);
+    hr_is(DirectDrawEnumerateExW((LPDDENUMCALLBACKEXW)enum_ex_cb, NULL, 0xdeadbeef), DDERR_UNSUPPORTED);
+    ok(enum_calls == 0, "W enumeration called back %d times", enum_calls);
 
     IDirectDraw *dd = (IDirectDraw *)0xdead;
     GUID bogus = { 1, 2, 3, { 4 } };

@@ -2833,10 +2833,12 @@ HRESULT WINAPI tt_DirectDrawEnumerateA(ENUMDDA cb, void *ctx)
     cb(nullptr, dd_desc_a, dd_name_a, ctx);
     return DD_OK;
 }
+/* Windows never implemented the W versions: DirectDrawEnumerateW checks its callback first,
+ * DirectDrawEnumerateExW fails whatever it gets (Wine's tests on Windows) */
 HRESULT WINAPI tt_DirectDrawEnumerateW(ENUMDDW cb, void *ctx)
 {
-    (void)cb; (void)ctx;
-    return DDERR_UNSUPPORTED;   /* as on Windows: the W version was never implemented */
+    (void)ctx;
+    return cb ? DDERR_UNSUPPORTED : DDERR_INVALIDPARAMS;
 }
 static const DWORD enum_ex_flags = DDENUM_ATTACHEDSECONDARYDEVICES | DDENUM_DETACHEDSECONDARYDEVICES | DDENUM_NONDISPLAYDEVICES;
 HRESULT WINAPI tt_DirectDrawEnumerateExA(ENUMDDEXA cb, void *ctx, DWORD flags)
@@ -2847,7 +2849,7 @@ HRESULT WINAPI tt_DirectDrawEnumerateExA(ENUMDDEXA cb, void *ctx, DWORD flags)
 }
 HRESULT WINAPI tt_DirectDrawEnumerateExW(ENUMDDEXW cb, void *ctx, DWORD flags)
 {
-    if (!cb || (flags & ~enum_ex_flags)) return DDERR_INVALIDPARAMS;
+    (void)cb; (void)ctx; (void)flags;
     return DDERR_UNSUPPORTED;
 }
 /* the class objects for CLSID_DirectDraw(7) (an uninitialised object: Initialize first) and the clipper */
