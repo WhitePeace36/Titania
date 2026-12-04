@@ -7,6 +7,7 @@
  *   2       SystemPerformanceInformation: idle time, memory and commit (/proc/meminfo), page
  *           faults (/proc/vmstat), context switches (/proc/stat)
  *   28      SystemTimeAdjustmentInformation
+ *   55/60   SystemNumaProcessorMap / SystemNumaAvailableMemory: one node (as GetNumaHighestNodeNumber)
  *   62      SystemEmulationBasicInformation (= SystemBasicInformation)
  *   73      SystemLogicalProcessorInformation (= GetLogicalProcessorInformation)
  *   76      SystemFirmwareTableInformation (the providers of GetSystemFirmwareTable)
@@ -380,6 +381,30 @@ void tt_commit_kb(unsigned long long *charge, unsigned long long *limit)
     if (limit) *limit = m.limit_kb;
 }
 
+/* SYSTEM_NUMA_INFORMATION { ULONG HighestNodeNumber, Reserved; GROUP_AFFINITY or ULONGLONG per node }: one node with
+ * every processor (55) and the memory GlobalMemoryStatusEx calls available (60). As many nodes as fit are written
+ * (only the highest node number below their size), the length returned says how far. */
+static NTSTATUS numa_info(bool memory, void *buf, ULONG len, ULONG *ret)
+{
+    if (ret) *ret = 0;
+    if (len < sizeof(ULONG)) return ST_INFO_LENGTH_MISMATCH;
+    if (!buf) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
+    struct { ULONG_PTR mask; WORD group, reserved[3]; } ga = {};
+    unsigned long long avail = 0;
+    const ULONG entry = memory ? (ULONG)sizeof avail : (ULONG)sizeof ga;
+    *(ULONG *)buf = 0;   /* HighestNodeNumber */
+    ULONG n = sizeof(ULONG);
+    if (len >= 8 + entry) {
+        if (memory) { tt_mem m; tt_mem_snapshot(&m); avail = m.avail; }
+        else { int c = tt_ncpus(); ga.mask = c >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << c) - 1; }
+        ((ULONG *)buf)[1] = 0;
+        memcpy((char *)buf + 8, memory ? (const void *)&avail : (const void *)&ga, entry);
+        n = 8 + entry;
+    }
+    if (ret) *ret = n;
+    return ST_SUCCESS;
+}
+
 /* the classes ntdll.cpp's NtQuerySystemInformation does not handle itself */
 NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
 {
@@ -393,6 +418,8 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
         ULONG *o = (ULONG *)buf; o[0] = 156250; o[1] = 156250; o[2] = 0; ((BOOLEAN *)buf)[8] = 1;   /* no adjustment in effect */
         return ST_SUCCESS;
     }
+    case 55: return numa_info(false, buf, len, ret);
+    case 60: return numa_info(true, buf, len, ret);
     case 62: { typedef NTSTATUS (WINAPI *q_t)(int, void *, ULONG, ULONG *); return ((q_t)tt_builtin_lookup("ntdll", "NtQuerySystemInformation"))(0, buf, len, ret); }
     case 73: {
         API(glpi, "kernel32", GetLogicalProcessorInformation, BOOL (WINAPI *GetLogicalProcessorInformation_t)(void *, DWORD *));

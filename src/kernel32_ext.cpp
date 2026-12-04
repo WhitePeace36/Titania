@@ -1479,6 +1479,24 @@ static WINAPI BOOL tt_GetNumaAvailableMemoryNodeEx(USHORT node, ULONGLONG *bytes
     return TRUE;
 }
 static WINAPI BOOL tt_GetNumaAvailableMemoryNode(UCHAR node, ULONGLONG *bytes) { return tt_GetNumaAvailableMemoryNodeEx(node, bytes); }
+/* GetNumaProcessorMap / GetNumaAvailableMemory (Windows Server 2003): SYSTEM_NUMA_INFORMATION from
+ * NtQuerySystemInformation 55 / 60, the same node, processors and memory as the functions above; the returned length
+ * is 0 on failure. A buffer below a ULONG is ERROR_INSUFFICIENT_BUFFER, a NULL length ERROR_INVALID_PARAMETER. */
+static BOOL numa_map(int cls, void *map, ULONG len, ULONG *ret)
+{
+    if (!ret) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    *ret = 0;
+    if (len < sizeof(ULONG)) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
+    typedef LONG (WINAPI *qsi_t)(int, void *, ULONG, ULONG *);
+    typedef ULONG (WINAPI *conv_t)(LONG);
+    ULONG n = 0;
+    LONG st = ((qsi_t)tt_builtin_lookup("ntdll", "NtQuerySystemInformation"))(cls, map, len, &n);
+    if (st) return set_error_ret(((conv_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError"))(st), FALSE);
+    *ret = n;
+    return TRUE;
+}
+static WINAPI BOOL tt_GetNumaProcessorMap(void *map, ULONG len, ULONG *ret) { return numa_map(55 /* SystemNumaProcessorMap */, map, len, ret); }
+static WINAPI BOOL tt_GetNumaAvailableMemory(void *map, ULONG len, ULONG *ret) { return numa_map(60 /* SystemNumaAvailableMemory */, map, len, ret); }
 static WINAPI BOOL tt_GetNumaProximityNodeEx(ULONG prox, USHORT *node) { if (!node) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); *node = 0; return prox == 0 ? TRUE : set_error_ret(ERROR_INVALID_PARAMETER, FALSE); }
 static WINAPI BOOL tt_GetNumaProximityNode(ULONG prox, UCHAR *node)
 {
@@ -1771,7 +1789,7 @@ static WINAPI BOOL tt_GetXStateFeaturesMask(CONTEXT *c, DWORD64 *mask) { if (!c 
 
 TT_EXPORTS("kernel32", kernel32_runtime,
     TT_X(GetNumaHighestNodeNumber), TT_X(GetNumaProcessorNode), TT_X(GetNumaProcessorNodeEx), TT_X(GetNumaNodeProcessorMask),
-    TT_X(GetNumaNodeProcessorMaskEx), TT_X(GetNumaAvailableMemoryNode), TT_X(GetNumaAvailableMemoryNodeEx), TT_X(GetNumaProximityNodeEx), TT_X(GetNumaProximityNode), TT_X(GetNumaNodeNumberFromHandle),
+    TT_X(GetNumaNodeProcessorMaskEx), TT_X(GetNumaAvailableMemoryNode), TT_X(GetNumaProcessorMap), TT_X(GetNumaAvailableMemory), TT_X(GetNumaAvailableMemoryNodeEx), TT_X(GetNumaProximityNodeEx), TT_X(GetNumaProximityNode), TT_X(GetNumaNodeNumberFromHandle),
     TT_X(VirtualAllocExNuma), TT_X(WerRegisterRuntimeExceptionModule), TT_X(WerUnregisterRuntimeExceptionModule), TT_X(WerSetFlags),
     TT_X(WerRegisterCustomMetadata), TT_X(WerUnregisterCustomMetadata), TT_X(QuirkIsEnabled),
     TT_X(WerRegisterMemoryBlock), TT_X(WerUnregisterMemoryBlock), TT_X(WerRegisterFile), TT_X(WerUnregisterFile), TT_X(WerGetFlags), TT_X(CreateMemoryResourceNotification),
@@ -2229,9 +2247,23 @@ static WINAPI DWORD tt_DiscardVirtualMemory(void *addr, SIZE_T size)
     madvise(addr, (size + 4095) & ~(SIZE_T)4095, MADV_DONTNEED);   /* contents become zero, as Windows allows */
     return 0;
 }
-/* offered memory may be discarded on Windows; keeping it is always valid, so Reclaim never reports loss */
-static WINAPI DWORD tt_OfferVirtualMemory(void *addr, SIZE_T size, int priority) { (void)addr; (void)size; (void)priority; return 0; }
-static WINAPI DWORD tt_ReclaimVirtualMemory(const void *addr, SIZE_T size) { (void)addr; (void)size; return 0; }
+/* Offer/ReclaimVirtualMemory: offered memory may be discarded on Windows; keeping it is always valid, so Reclaim
+ * never reports loss (ERROR_BUSY). The range must be page-aligned, not empty and committed private memory, the
+ * priority VmOfferPriorityVeryLow (1) to Normal (4), else ERROR_INVALID_PARAMETER (bug: anything succeeded). */
+static DWORD offer_range_check(const void *addr, SIZE_T size)
+{
+    uintptr_t a = (uintptr_t)addr, end = a + size;
+    if ((a & 4095) || !size || (size & 4095) || end < a) return ERROR_INVALID_PARAMETER;
+    for (vm_region g; a < end; a = g.end)
+        if (!query_region(0, a, g) || g.state != 0x1000 /* MEM_COMMIT */ || g.type != 0x20000 /* MEM_PRIVATE */ || g.end <= a)
+            return ERROR_INVALID_PARAMETER;
+    return 0;
+}
+static WINAPI DWORD tt_OfferVirtualMemory(void *addr, SIZE_T size, int priority)
+{
+    return priority < 1 || priority > 4 ? ERROR_INVALID_PARAMETER : offer_range_check(addr, size);
+}
+static WINAPI DWORD tt_ReclaimVirtualMemory(const void *addr, SIZE_T size) { return offer_range_check(addr, size); }
 /* SYSTEM_POWER_STATUS from /sys/class/power_supply: AC line, battery level and charging state */
 static WINAPI BOOL tt_GetSystemPowerStatus(BYTE *st)
 {
