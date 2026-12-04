@@ -16,6 +16,7 @@
 #include <wctype.h>
 #include <string>
 #include <vector>
+#include <algorithm>
 
 extern char **environ;
 template <class F> static F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
@@ -743,38 +744,164 @@ static WINAPI HRESULT tt_RoGetAgileReference(int options, const GUID &iid, tt::I
 /* ------------------------------------------------------------------ uxtheme, dwmapi, imm32 */
 
 /* no visual styles: applications draw the classic look */
+#define UXAPI(dll, name, ...) static void *name##_slot_; auto p##name = (__VA_ARGS__)tt_cached_builtin(&name##_slot_, dll, #name)
+static bool ux_is_window(HWND w) { UXAPI("user32", IsWindow, BOOL (WINAPI *)(HWND)); return w && pIsWindow(w); }
 static WINAPI HANDLE tt_OpenThemeData(HWND h, LPCWSTR classes) { (void)h; (void)classes; tt_set_last_error(0x80070490 /* E_PROP_ID_UNSUPPORTED */); return nullptr; }
 static WINAPI HANDLE tt_OpenThemeDataForDpi(HWND h, LPCWSTR classes, UINT dpi) { (void)dpi; return tt_OpenThemeData(h, classes); }
-static WINAPI HRESULT tt_CloseThemeData(HANDLE t) { (void)t; return 0; }
+static WINAPI HRESULT tt_CloseThemeData(HANDLE t) { (void)t; return E_HANDLE_; }   /* OpenThemeData never gives one */
 static WINAPI BOOL tt_IsThemeActive(void) { return FALSE; }
 static WINAPI BOOL tt_IsAppThemed(void) { return FALSE; }
-static WINAPI HRESULT tt_SetWindowTheme(HWND h, LPCWSTR app, LPCWSTR id) { (void)h; (void)app; (void)id; return 0; }
+/* SetWindowTheme: with visual styles off there is no theme to pick, but the window is told (WM_THEMECHANGED),
+ * as Windows does; an invalid window fails */
+static WINAPI HRESULT tt_SetWindowTheme(HWND h, LPCWSTR app, LPCWSTR id)
+{
+    (void)app; (void)id;
+    UXAPI("user32", SendMessageW, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
+    if (!ux_is_window(h)) return (HRESULT)0x80070578;              /* HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE) */
+    pSendMessageW(h, 0x031A /* WM_THEMECHANGED */, 0, 0);
+    return 0;
+}
 static WINAPI HRESULT tt_DrawThemeBackground(HANDLE t, HDC dc, int part, int state, const RECT *r, const RECT *clip) { (void)t; (void)dc; (void)part; (void)state; (void)r; (void)clip; return E_HANDLE_; }
 static WINAPI HRESULT tt_GetThemePartSize(HANDLE t, HDC dc, int part, int state, const RECT *r, int kind, SIZE *sz) { (void)t; (void)dc; (void)part; (void)state; (void)r; (void)kind; (void)sz; return E_HANDLE_; }
 static WINAPI HRESULT tt_GetThemeBackgroundContentRect(HANDLE t, HDC dc, int part, int state, const RECT *b, RECT *c) { (void)t; (void)dc; (void)part; (void)state; (void)b; (void)c; return E_HANDLE_; }
 static WINAPI HRESULT tt_DrawThemeBackgroundEx(HANDLE t, HDC dc, int part, int state, const RECT *r, const void *opts) { (void)t; (void)dc; (void)part; (void)state; (void)r; (void)opts; return E_HANDLE_; }
-/* buffered paint (Vista+): the "buffer" is the target DC itself, so the result is the same, only without
- * flicker protection. Delphi's VCL delay-loads these and raises 0xC06D007F if any is missing. */
-struct paint_buffer { HDC target; RECT rc; };
+/* buffered paint (Vista+): a 32-bit DIB section of the target rectangle (bottom-up for BPBF_DIB, top-down for the
+ * other formats; BPBF_TOPDOWNMONODIB is 32-bit too) in a memory DC whose window origin is the rectangle's corner,
+ * so the caller draws in target coordinates, with the target's font selected (as Windows and Wine do);
+ * EndBufferedPaint(TRUE) copies it to the target (alpha-blended with the BP_PAINTPARAMS blend function when one is
+ * given), leaving out BP_PAINTPARAMS.prcExclude. BPPF_ERASE clears it to transparent black; GetBufferedPaintBits,
+ * BufferedPaintClear and BufferedPaintSetAlpha work on its pixels. Delphi's VCL delay-loads these and raises
+ * 0xC06D007F if any is missing. */
+struct UXBLEND { BYTE op, flags, alpha, format; };
+typedef void *UXOBJ;
+struct UXBMI { DWORD size; LONG w, h; WORD planes, bpp; DWORD compression, image_size; LONG xppm, yppm; DWORD used, important; DWORD colors[1]; };
+struct paint_buffer { HDC target, mem; UXOBJ bmp, old, old_font; uint32_t *bits; RECT rc, exclude; int w, h, format; bool blend, has_exclude; UXBLEND bf; };
+static std::vector<paint_buffer *> paint_live;                    /* handles are checked against it, never dereferenced blind */
+static pthread_mutex_t paint_lock = PTHREAD_MUTEX_INITIALIZER;
+static paint_buffer *paint_buf(HANDLE h, bool take = false)
+{
+    paint_buffer *b = nullptr;
+    pthread_mutex_lock(&paint_lock);
+    auto it = std::find(paint_live.begin(), paint_live.end(), (paint_buffer *)h);
+    if (h && it != paint_live.end()) { b = *it; if (take) paint_live.erase(it); }
+    pthread_mutex_unlock(&paint_lock);
+    return b;
+}
 static WINAPI HRESULT tt_BufferedPaintInit(void) { return 0; }
 static WINAPI HRESULT tt_BufferedPaintUnInit(void) { return 0; }
+struct BP_PAINTPARAMS_ { DWORD cbSize, dwFlags; const RECT *prcExclude; const UXBLEND *pBlendFunction; };
 static WINAPI HANDLE tt_BeginBufferedPaint(HDC target, const RECT *rc, int format, const void *params, HDC *out)
 {
-    (void)format; (void)params;
-    if (!target || !rc || !out) { if (out) *out = nullptr; return nullptr; }
-    paint_buffer *b = new paint_buffer{ target, *rc };
-    *out = target;
+    UXAPI("gdi32", CreateCompatibleDC, HDC (WINAPI *)(HDC));
+    UXAPI("gdi32", CreateDIBSection, UXOBJ (WINAPI *)(HDC, const UXBMI *, UINT, void **, HANDLE, DWORD));
+    UXAPI("gdi32", SelectObject, UXOBJ (WINAPI *)(HDC, UXOBJ));
+    UXAPI("gdi32", DeleteDC, BOOL (WINAPI *)(HDC));
+    UXAPI("gdi32", SetWindowOrgEx, BOOL (WINAPI *)(HDC, int, int, POINT *));
+    UXAPI("gdi32", GetObjectType, DWORD (WINAPI *)(UXOBJ));
+    UXAPI("gdi32", SelectClipRgn, int (WINAPI *)(HDC, UXOBJ));
+    UXAPI("gdi32", GetCurrentObject, UXOBJ (WINAPI *)(HDC, UINT));
+    if (out) *out = nullptr;
+    const BP_PAINTPARAMS_ *pp = (const BP_PAINTPARAMS_ *)params;
+    if (!target || !rc || !out || format < 0 || format > 3 || !pGetObjectType(target)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    int w = rc->right - rc->left, h = rc->bottom - rc->top;
+    if (w <= 0 || h <= 0 || w > 32767 || h > 32767) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    paint_buffer *b = new paint_buffer{};
+    b->target = target; b->rc = *rc; b->w = w; b->h = h; b->format = format;
+    if (pp && pp->pBlendFunction) { b->blend = true; b->bf = *pp->pBlendFunction; }
+    if (pp && pp->prcExclude) { b->has_exclude = true; b->exclude = *pp->prcExclude; }
+    UXBMI bi = {};
+    bi.size = 40; bi.w = w; bi.h = format == 1 /* BPBF_DIB */ ? h : -h; bi.planes = 1; bi.bpp = 32;
+    void *bits = nullptr;
+    b->mem = pCreateCompatibleDC(target);
+    b->bmp = b->mem ? pCreateDIBSection(b->mem, &bi, 0 /* DIB_RGB_COLORS */, &bits, nullptr, 0) : nullptr;
+    if (!b->bmp) { if (b->mem) pDeleteDC(b->mem); delete b; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    b->bits = (uint32_t *)bits;
+    b->old = pSelectObject(b->mem, b->bmp);
+    if (UXOBJ font = pGetCurrentObject(target, 6 /* OBJ_FONT */)) b->old_font = pSelectObject(b->mem, font);
+    pSetWindowOrgEx(b->mem, rc->left, rc->top, nullptr);
+    pSelectClipRgn(b->mem, nullptr);
+    if (pp && (pp->dwFlags & 1 /* BPPF_ERASE */)) memset(b->bits, 0, (size_t)w * h * 4);
+    pthread_mutex_lock(&paint_lock); paint_live.push_back(b); pthread_mutex_unlock(&paint_lock);
+    *out = b->mem;
     return (HANDLE)b;
 }
-static WINAPI HRESULT tt_EndBufferedPaint(HANDLE h, BOOL update) { (void)update; if (!h) return E_INVALIDARG_; delete (paint_buffer *)h; return 0; }
-static WINAPI HDC tt_GetBufferedPaintDC(HANDLE h) { return h ? ((paint_buffer *)h)->target : nullptr; }
-static WINAPI HDC tt_GetBufferedPaintTargetDC(HANDLE h) { return h ? ((paint_buffer *)h)->target : nullptr; }
-static WINAPI HRESULT tt_GetBufferedPaintTargetRect(HANDLE h, RECT *r) { if (!h || !r) return E_INVALIDARG_; *r = ((paint_buffer *)h)->rc; return 0; }
-static WINAPI HRESULT tt_GetBufferedPaintBits(HANDLE h, void **bits, int *row) { (void)h; if (bits) *bits = nullptr; if (row) *row = 0; return (HRESULT)0x80004005; }
-static WINAPI HRESULT tt_BufferedPaintClear(HANDLE h, const RECT *r) { (void)r; return h ? 0 : E_INVALIDARG_; }
-static WINAPI HRESULT tt_BufferedPaintSetAlpha(HANDLE h, const RECT *r, BYTE a) { (void)r; (void)a; return h ? 0 : E_INVALIDARG_; }
-static WINAPI BOOL tt_BufferedPaintRenderAnimation(HWND w, HDC dc) { (void)w; (void)dc; return FALSE; }
-static WINAPI HRESULT tt_BufferedPaintStopAllAnimations(HWND w) { (void)w; return 0; }
+static WINAPI HRESULT tt_EndBufferedPaint(HANDLE h, BOOL update)
+{
+    UXAPI("gdi32", BitBlt, BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, DWORD));
+    UXAPI("gdi32", GdiAlphaBlend, BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, int, int, UXBLEND));
+    UXAPI("gdi32", SelectObject, UXOBJ (WINAPI *)(HDC, UXOBJ));
+    UXAPI("gdi32", DeleteObject, BOOL (WINAPI *)(UXOBJ));
+    UXAPI("gdi32", DeleteDC, BOOL (WINAPI *)(HDC));
+    UXAPI("gdi32", CreateRectRgn, UXOBJ (WINAPI *)(int, int, int, int));
+    UXAPI("gdi32", GetClipRgn, int (WINAPI *)(HDC, UXOBJ));
+    UXAPI("gdi32", SelectClipRgn, int (WINAPI *)(HDC, UXOBJ));
+    UXAPI("gdi32", ExcludeClipRect, int (WINAPI *)(HDC, int, int, int, int));
+    paint_buffer *b = paint_buf(h, true);
+    if (!b) return E_INVALIDARG_;
+    const RECT &r = b->rc;
+    if (update) {
+        /* the excluded rectangle (target coordinates) keeps what the target has: clipped out around the copy, and the
+         * target's own clip restored after */
+        UXOBJ clip = nullptr;
+        if (b->has_exclude) {
+            clip = pCreateRectRgn(0, 0, 1, 1);
+            if (clip && pGetClipRgn(b->target, clip) != 1) { pDeleteObject(clip); clip = nullptr; }
+            pExcludeClipRect(b->target, b->exclude.left, b->exclude.top, b->exclude.right, b->exclude.bottom);
+        }
+        if (b->blend) pGdiAlphaBlend(b->target, r.left, r.top, b->w, b->h, b->mem, r.left, r.top, b->w, b->h, b->bf);
+        else pBitBlt(b->target, r.left, r.top, b->w, b->h, b->mem, r.left, r.top, 0x00CC0020 /* SRCCOPY */);
+        if (b->has_exclude) { pSelectClipRgn(b->target, clip); if (clip) pDeleteObject(clip); }
+    }
+    if (b->old_font) pSelectObject(b->mem, b->old_font);
+    pSelectObject(b->mem, b->old);
+    pDeleteObject(b->bmp);
+    pDeleteDC(b->mem);
+    delete b;
+    return 0;
+}
+static WINAPI HDC tt_GetBufferedPaintDC(HANDLE h) { paint_buffer *b = paint_buf(h); return b ? b->mem : nullptr; }
+static WINAPI HDC tt_GetBufferedPaintTargetDC(HANDLE h) { paint_buffer *b = paint_buf(h); return b ? b->target : nullptr; }
+static WINAPI HRESULT tt_GetBufferedPaintTargetRect(HANDLE h, RECT *r) { paint_buffer *b = paint_buf(h); if (!b || !r) return E_INVALIDARG_; *r = b->rc; return 0; }
+/* the pixels (the DIB's own row order: bottom-up for BPBF_DIB), row width in pixels; a compatible-bitmap buffer has none to give (E_FAIL), as on Windows */
+static WINAPI HRESULT tt_GetBufferedPaintBits(HANDLE h, void **bits, int *row)
+{
+    paint_buffer *b = paint_buf(h);
+    if (!b || !bits || !row) return E_INVALIDARG_;
+    if (b->format == 0 /* BPBF_COMPATIBLEBITMAP */) { *bits = nullptr; *row = 0; return (HRESULT)0x80004005; }
+    *bits = b->bits; *row = b->w;
+    return 0;
+}
+/* a target-coordinate rectangle (NULL: all of it) clipped to the buffer, in buffer pixels; false when empty */
+static bool paint_span(const paint_buffer *b, const RECT *r, RECT *o)
+{
+    RECT q = r ? *r : b->rc;
+    o->left = std::max(q.left, b->rc.left) - b->rc.left; o->top = std::max(q.top, b->rc.top) - b->rc.top;
+    o->right = std::min(q.right, b->rc.right) - b->rc.left; o->bottom = std::min(q.bottom, b->rc.bottom) - b->rc.top;
+    return o->left < o->right && o->top < o->bottom;
+}
+/* buffer row y (0 = the top of the rectangle) */
+static uint32_t *paint_row(const paint_buffer *b, int y) { return b->bits + (size_t)(b->format == 1 ? b->h - 1 - y : y) * b->w; }
+static WINAPI HRESULT tt_BufferedPaintClear(HANDLE h, const RECT *r)
+{
+    paint_buffer *b = paint_buf(h); RECT o;
+    if (!b) return E_INVALIDARG_;
+    if (paint_span(b, r, &o))
+        for (int y = o.top; y < o.bottom; y++) memset(paint_row(b, y) + o.left, 0, (size_t)(o.right - o.left) * 4);
+    return 0;
+}
+static WINAPI HRESULT tt_BufferedPaintSetAlpha(HANDLE h, const RECT *r, BYTE a)
+{
+    paint_buffer *b = paint_buf(h); RECT o;
+    if (!b) return E_INVALIDARG_;
+    if (paint_span(b, r, &o))
+        for (int y = o.top; y < o.bottom; y++)
+            for (int x = o.left; x < o.right; x++) { uint32_t &p = paint_row(b, y)[x]; p = (p & 0x00FFFFFFu) | (uint32_t)a << 24; }
+    return 0;
+}
+/* buffered animations are not run (BeginBufferedAnimation hands out none, so callers paint the end state):
+ * there is never one to render or to stop; an invalid window is E_HANDLE */
+static WINAPI BOOL tt_BufferedPaintRenderAnimation(HWND w, HDC dc) { (void)dc; (void)w; return FALSE; }
+static WINAPI HRESULT tt_BufferedPaintStopAllAnimations(HWND w) { return ux_is_window(w) ? 0 : E_HANDLE_; }
 static WINAPI HANDLE tt_BeginBufferedAnimation(HWND w, HDC target, const RECT *rc, int fmt, const void *pp, const void *ap, HDC *from, HDC *to)
 {
     (void)w; (void)target; (void)rc; (void)fmt; (void)pp; (void)ap;   /* NULL: the caller paints without animation */
@@ -792,8 +919,55 @@ static WINAPI HRESULT tt_GetThemeTextExtent(HANDLE t, HDC dc, int part, int stat
 { (void)t; (void)dc; (void)part; (void)state; (void)s; (void)n; (void)f; (void)b; (void)e; return E_HANDLE_; }
 static WINAPI HRESULT tt_GetThemeColor(HANDLE t, int part, int state, int prop, DWORD *c) { (void)t; (void)part; (void)state; (void)prop; (void)c; return E_HANDLE_; }
 static WINAPI BOOL tt_IsThemeBackgroundPartiallyTransparent(HANDLE t, int part, int state) { (void)t; (void)part; (void)state; return FALSE; }
-static WINAPI HRESULT tt_DrawThemeParentBackground(HWND w, HDC dc, const RECT *r) { (void)w; (void)dc; (void)r; return 0; }
-static WINAPI HRESULT tt_EnableThemeDialogTexture(HWND w, DWORD f) { (void)w; (void)f; return 0; }
+/* DrawThemeParentBackground needs no theme: the parent (GetAncestor(GA_PARENT), never an owner) paints its
+ * background into the DC through WM_ERASEBKGND and WM_PRINTCLIENT, offset to the child's position and clipped to
+ * the rectangle. A top-level window has no parent to ask: nothing is drawn (S_OK). Controls call this from their own
+ * WM_ERASEBKGND/WM_PRINTCLIENT: a call for a window already being drawn on this thread draws nothing, so a parent
+ * that answers by asking the child again cannot recurse without end. */
+static thread_local HWND dtpb_active[8];
+static thread_local int dtpb_depth;
+static WINAPI HRESULT tt_DrawThemeParentBackground(HWND w, HDC dc, const RECT *r)
+{
+    UXAPI("user32", GetAncestor, HWND (WINAPI *)(HWND, UINT));
+    UXAPI("user32", GetDesktopWindow, HWND (WINAPI *)(void));
+    UXAPI("user32", GetClientRect, BOOL (WINAPI *)(HWND, RECT *));
+    UXAPI("user32", MapWindowPoints, int (WINAPI *)(HWND, HWND, POINT *, UINT));
+    UXAPI("user32", SendMessageW, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
+    UXAPI("gdi32", CreateRectRgn, UXOBJ (WINAPI *)(int, int, int, int));
+    UXAPI("gdi32", GetClipRgn, int (WINAPI *)(HDC, UXOBJ));
+    UXAPI("gdi32", SelectClipRgn, int (WINAPI *)(HDC, UXOBJ));
+    UXAPI("gdi32", IntersectClipRect, int (WINAPI *)(HDC, int, int, int, int));
+    UXAPI("gdi32", OffsetViewportOrgEx, BOOL (WINAPI *)(HDC, int, int, POINT *));
+    UXAPI("gdi32", SetViewportOrgEx, BOOL (WINAPI *)(HDC, int, int, POINT *));
+    UXAPI("gdi32", DeleteObject, BOOL (WINAPI *)(UXOBJ));
+    UXAPI("gdi32", GetObjectType, DWORD (WINAPI *)(UXOBJ));
+    if (!ux_is_window(w)) return E_HANDLE_;
+    if (!dc || !pGetObjectType(dc)) return E_INVALIDARG_;
+    HWND parent = pGetAncestor(w, 1 /* GA_PARENT */);
+    if (!parent || parent == pGetDesktopWindow()) return 0;
+    for (int i = 0; i < dtpb_depth; i++) if (dtpb_active[i] == w) return 0;
+    if (dtpb_depth == (int)(sizeof dtpb_active / sizeof dtpb_active[0])) return 0;
+    dtpb_active[dtpb_depth++] = w;
+    RECT rt; UXOBJ clip = nullptr;
+    if (r) {
+        rt = *r;
+        clip = pCreateRectRgn(0, 0, 1, 1);
+        if (clip && pGetClipRgn(dc, clip) != 1) { pDeleteObject(clip); clip = nullptr; }
+        pIntersectClipRect(dc, r->left, r->top, r->right, r->bottom);
+    } else pGetClientRect(w, &rt);
+    pMapWindowPoints(w, parent, (POINT *)&rt, 2);
+    POINT org;
+    pOffsetViewportOrgEx(dc, -rt.left + (r ? r->left : 0), -rt.top + (r ? r->top : 0), &org);
+    pSendMessageW(parent, 0x0014 /* WM_ERASEBKGND */, (WPARAM)dc, 0);
+    pSendMessageW(parent, 0x0318 /* WM_PRINTCLIENT */, (WPARAM)dc, 4 /* PRF_CLIENT */);
+    pSetViewportOrgEx(dc, org.x, org.y, nullptr);
+    if (r) { pSelectClipRgn(dc, clip); if (clip) pDeleteObject(clip); }
+    dtpb_depth--;
+    return 0;
+}
+/* EnableThemeDialogTexture: the texture is part of a visual style, and none is active, so there is nothing to
+ * draw (as on Windows with visual styles off); an invalid window fails */
+static WINAPI HRESULT tt_EnableThemeDialogTexture(HWND w, DWORD f) { (void)f; return ux_is_window(w) ? 0 : (HRESULT)0x80070578; }
 static WINAPI HANDLE tt_GetWindowTheme(HWND w) { (void)w; return nullptr; }
 static WINAPI BOOL tt_IsCompositionActive(void) { return FALSE; }
 static WINAPI HRESULT tt_GetCurrentThemeName(LPWSTR name, int nn, LPWSTR color, int nc, LPWSTR size, int ns)

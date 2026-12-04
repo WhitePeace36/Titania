@@ -985,6 +985,204 @@ static void test_gamma_ramp(void)
     ReleaseDC(NULL, screen);
 }
 
+/* uxtheme without visual styles: buffered paint buffers for real (drawn in target coordinates, copied or blended
+ * at the end, pixels reachable); DrawThemeParentBackground has the parent paint, offset to the child */
+typedef struct { DWORD cbSize, dwFlags; const RECT *prcExclude; const BLENDFUNCTION *pBlendFunction; } BPP;
+static HANDLE (WINAPI *pBeginBP)(HDC, const RECT *, int, const BPP *, HDC *);
+static HRESULT (WINAPI *pEndBP)(HANDLE, BOOL);
+static HRESULT (WINAPI *pBits)(HANDLE, void **, int *);
+static HRESULT (WINAPI *pClear)(HANDLE, const RECT *);
+static HRESULT (WINAPI *pAlpha)(HANDLE, const RECT *, BYTE);
+static HRESULT (WINAPI *pTargetRect)(HANDLE, RECT *);
+static HDC (WINAPI *pBPDC)(HANDLE);
+static HRESULT (WINAPI *pParentBg)(HWND, HDC, const RECT *);
+static HRESULT (WINAPI *pSetTheme)(HWND, LPCWSTR, LPCWSTR);
+static HRESULT (WINAPI *pCloseTheme)(HANDLE);
+static HRESULT (WINAPI *pDlgTex)(HWND, DWORD);
+static HRESULT (WINAPI *pStopAnims)(HWND);
+static int theme_changed, erased, printed; static POINT erase_org;
+static HWND ux_reenter; static HRESULT ux_reenter_hr = 1;                  /* WM_ERASEBKGND asks for this window's parent background */
+static LRESULT CALLBACK ux_parent_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_ERASEBKGND && ux_reenter) { HWND again = ux_reenter; erased++; ux_reenter_hr = pParentBg(again, (HDC)w, NULL); return 1; }
+    if (m == WM_ERASEBKGND) { RECT r = { 0, 0, 200, 200 }; HBRUSH b = CreateSolidBrush(RGB(0, 0, 255)); FillRect((HDC)w, &r, b); DeleteObject(b); GetViewportOrgEx((HDC)w, &erase_org); erased++; return 1; }
+    if (m == WM_PRINTCLIENT) { printed++; return 0; }
+    if (m == WM_THEMECHANGED) theme_changed++;
+    return DefWindowProcW(h, m, w, l);
+}
+static void test_uxtheme(void)
+{
+    HMODULE ux = LoadLibraryA("uxtheme.dll");
+    CHECK(ux != NULL);
+    if (!ux) return;
+#define LOADUX(v, n) *(FARPROC *)&v = GetProcAddress(ux, n); CHECK(v != NULL)
+    LOADUX(pBeginBP, "BeginBufferedPaint"); LOADUX(pEndBP, "EndBufferedPaint"); LOADUX(pBits, "GetBufferedPaintBits");
+    LOADUX(pClear, "BufferedPaintClear"); LOADUX(pAlpha, "BufferedPaintSetAlpha"); LOADUX(pTargetRect, "GetBufferedPaintTargetRect");
+    LOADUX(pBPDC, "GetBufferedPaintDC"); LOADUX(pParentBg, "DrawThemeParentBackground"); LOADUX(pSetTheme, "SetWindowTheme");
+    LOADUX(pCloseTheme, "CloseThemeData"); LOADUX(pDlgTex, "EnableThemeDialogTexture"); LOADUX(pStopAnims, "BufferedPaintStopAllAnimations");
+#undef LOADUX
+    HDC dc; HBITMAP bm;
+    DWORD *p = dib(&dc, &bm, 16, 16, TRUE);
+    clear(p, 256, 0x00112233);
+    RECT rc = { 4, 4, 12, 10 }, got;
+    HDC mem = NULL;
+    BPP pp = { sizeof pp, 1 /* BPPF_ERASE */, NULL, NULL };
+    HANDLE b = pBeginBP(dc, &rc, 2 /* BPBF_TOPDOWNDIB */, &pp, &mem);
+    CHECK(b && mem && mem != dc && pBPDC(b) == mem);
+    CHECK(pTargetRect(b, &got) == S_OK && EqualRect(&got, &rc));
+    DWORD *bits = NULL; int row = 0;
+    CHECK(pBits(b, (void **)&bits, &row) == S_OK && bits && row == 8);
+    CHECK(bits && bits[0] == 0 && bits[8 * 6 - 1] == 0);                       /* erased to transparent black */
+    RECT fill = { 4, 4, 6, 6 }; HBRUSH red = CreateSolidBrush(RGB(255, 0, 0));
+    FillRect(mem, &fill, red);                                                  /* target coordinates */
+    CHECK(bits && (bits[0] & 0xFFFFFF) == 0xFF0000 && (bits[8 + 1] & 0xFFFFFF) == 0xFF0000 && bits[2] == 0);
+    CHECK(PX(p, 16, 4, 4) == 0x112233);                                         /* nothing reaches the target yet */
+    RECT half = { 0, 0, 5, 100 };                                               /* clipped to the buffer: column 4 */
+    CHECK(pAlpha(b, &half, 0x80) == S_OK);
+    CHECK(bits && bits[0] >> 24 == 0x80 && bits[1] >> 24 == 0 && bits[8 * 5] >> 24 == 0x80);
+    CHECK(pAlpha(b, NULL, 0xFF) == S_OK && bits && bits[8 * 6 - 1] >> 24 == 0xFF);
+    RECT outside = { 100, 100, 200, 200 };
+    CHECK(pClear(b, &outside) == S_OK && bits && bits[0] >> 24 == 0xFF);          /* empty intersection */
+    RECT one = { 5, 4, 6, 5 };
+    CHECK(pClear(b, &one) == S_OK && bits && bits[1] == 0 && (bits[0] & 0xFFFFFF) == 0xFF0000);
+    CHECK(pEndBP(b, TRUE) == S_OK);
+    CHECK(PX(p, 16, 4, 4) == 0xFF0000 && PX(p, 16, 5, 4) == 0 && PX(p, 16, 11, 9) == 0 && PX(p, 16, 3, 3) == 0x112233 && PX(p, 16, 12, 10) == 0x112233);
+    /* BPBF_DIB is bottom-up: the rectangle's top row is the last in memory; clear and alpha follow the rows */
+    clear(p, 256, 0x00112233);
+    b = pBeginBP(dc, &rc, 1 /* BPBF_DIB */, &pp, &mem);
+    CHECK(b != NULL);
+    CHECK(pBits(b, (void **)&bits, &row) == S_OK && bits && row == 8);
+    FillRect(mem, &fill, red);                                                  /* (4,4)-(6,6): buffer rows 0-1 */
+    CHECK(bits && (bits[8 * 5] & 0xFFFFFF) == 0xFF0000 && (bits[8 * 4 + 1] & 0xFFFFFF) == 0xFF0000 && bits[0] == 0 && bits[8 * 3] == 0);
+    RECT toprow = { 4, 4, 12, 5 };
+    CHECK(pAlpha(b, &toprow, 0x40) == S_OK && bits && bits[8 * 5] >> 24 == 0x40 && bits[8 * 5 + 7] >> 24 == 0x40 && bits[8 * 4] >> 24 == 0);
+    RECT corner = { 4, 9, 5, 10 };                                              /* the bottom-left pixel: memory's first */
+    CHECK(pAlpha(b, &corner, 0x20) == S_OK && bits && bits[0] >> 24 == 0x20 && bits[1] >> 24 == 0);
+    CHECK(pClear(b, &toprow) == S_OK && bits && bits[8 * 5] == 0 && (bits[8 * 4] & 0xFFFFFF) == 0xFF0000);
+    CHECK(pEndBP(b, TRUE) == S_OK);
+    CHECK(PX(p, 16, 4, 4) == 0 && PX(p, 16, 4, 5) == 0xFF0000 && PX(p, 16, 5, 5) == 0xFF0000 && PX(p, 16, 6, 5) == 0 && PX(p, 16, 3, 3) == 0x112233);
+    /* the target's font is the buffer's (text drawn in it matches the target); the target keeps it, and it is
+     * free to delete once the target lets go of it */
+    HFONT tf = CreateFontA(-13, 0, 0, 0, FW_BOLD, 0, 0, 0, 0, 0, 0, 0, 0, "Arial");
+    HGDIOBJ oldf = SelectObject(dc, tf);
+    b = pBeginBP(dc, &rc, 2, NULL, &mem);
+    CHECK(b && GetCurrentObject(mem, OBJ_FONT) == tf);
+    CHECK(pEndBP(b, FALSE) == S_OK);
+    CHECK(GetCurrentObject(dc, OBJ_FONT) == tf && GetObjectType(tf) == OBJ_FONT);
+    SelectObject(dc, oldf);
+    CHECK(DeleteObject(tf) && GetObjectType(tf) == 0);
+    b = pBeginBP(dc, &rc, 0, NULL, &mem);                                         /* the target's default font */
+    CHECK(b && GetCurrentObject(mem, OBJ_FONT) == GetCurrentObject(dc, OBJ_FONT));
+    CHECK(pEndBP(b, TRUE) == S_OK);
+    /* BP_PAINTPARAMS.prcExclude (target coordinates): that part of the target keeps its pixels; the target's
+     * clip is the same afterwards (none, or the one it had) */
+    clear(p, 256, 0x00112233);
+    RECT ex = { 6, 6, 8, 8 };
+    BPP pe = { sizeof pe, 1, &ex, NULL };
+    b = pBeginBP(dc, &rc, 2, &pe, &mem);
+    FillRect(mem, &rc, red);
+    CHECK(pEndBP(b, TRUE) == S_OK);
+    CHECK(PX(p, 16, 6, 6) == 0x112233 && PX(p, 16, 7, 7) == 0x112233 && PX(p, 16, 5, 5) == 0xFF0000 && PX(p, 16, 8, 8) == 0xFF0000 && PX(p, 16, 11, 9) == 0xFF0000);
+    HRGN tc = CreateRectRgn(0, 0, 1, 1);
+    CHECK(GetClipRgn(dc, tc) == 0);
+    clear(p, 256, 0x00112233);
+    HRGN half_clip = CreateRectRgn(0, 0, 10, 16);
+    SelectClipRgn(dc, half_clip);
+    RECT ex_all = { 0, 0, 16, 16 }, ex_out = { 100, 100, 120, 120 };
+    pe.prcExclude = &ex_out;                                                    /* outside the rectangle: all copied */
+    b = pBeginBP(dc, &rc, 2, &pe, &mem); FillRect(mem, &rc, red);
+    CHECK(pEndBP(b, TRUE) == S_OK);
+    CHECK(PX(p, 16, 4, 4) == 0xFF0000 && PX(p, 16, 9, 9) == 0xFF0000 && PX(p, 16, 10, 9) == 0x112233);   /* the target's clip still applies */
+    RECT box; CHECK(GetClipRgn(dc, tc) == 1 && GetRgnBox(tc, &box) == SIMPLEREGION && box.left == 0 && box.right == 10 && box.bottom == 16);
+    clear(p, 256, 0x00112233);
+    pe.prcExclude = &ex_all;                                                    /* all of it: nothing copied */
+    b = pBeginBP(dc, &rc, 2, &pe, &mem); FillRect(mem, &rc, red);
+    CHECK(pEndBP(b, TRUE) == S_OK);
+    CHECK(PX(p, 16, 4, 4) == 0x112233 && PX(p, 16, 9, 9) == 0x112233);
+    CHECK(GetClipRgn(dc, tc) == 1 && GetRgnBox(tc, &box) == SIMPLEREGION && box.right == 10);
+    SelectClipRgn(dc, NULL);
+    DeleteObject(half_clip); DeleteObject(tc);
+    /* not updating leaves the target alone; a compatible bitmap has no bits */
+    b = pBeginBP(dc, &rc, 0 /* BPBF_COMPATIBLEBITMAP */, NULL, &mem);
+    CHECK(b != NULL);
+    bits = (DWORD *)1; row = 5;
+    CHECK(pBits(b, (void **)&bits, &row) == E_FAIL && !bits && !row);
+    FillRect(mem, &rc, red);
+    CHECK(pEndBP(b, FALSE) == S_OK);
+    CHECK(PX(p, 16, 5, 4) == 0x112233);                                         /* as the excluded copy above left it */
+    /* blended with the paint parameters' function */
+    BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    BPP pb = { sizeof pb, 1, NULL, &bf };
+    clear(p, 256, 0x000000FF);
+    b = pBeginBP(dc, &rc, 2 /* BPBF_TOPDOWNDIB */, &pb, &mem);
+    CHECK(b != NULL);
+    CHECK(pEndBP(b, TRUE) == S_OK);                                             /* all transparent: target kept */
+    CHECK(PX(p, 16, 6, 6) == 0x0000FF);
+    /* bad arguments */
+    RECT empty = { 5, 5, 5, 9 }, inverted = { 9, 9, 1, 1 };
+    mem = (HDC)1; CHECK(!pBeginBP(dc, &empty, 1, NULL, &mem) && !mem);
+    CHECK(!pBeginBP(dc, &inverted, 1, NULL, &mem));
+    CHECK(!pBeginBP(dc, &rc, 4, NULL, &mem));
+    CHECK(!pBeginBP(dc, &rc, -1, NULL, &mem));
+    CHECK(!pBeginBP(dc, NULL, 1, NULL, &mem));
+    CHECK(!pBeginBP(NULL, &rc, 1, NULL, &mem));
+    CHECK(!pBeginBP(dc, &rc, 1, NULL, NULL));
+    CHECK(pEndBP(NULL, TRUE) == E_INVALIDARG && pEndBP((HANDLE)dc, TRUE) == E_INVALIDARG);
+    CHECK(pClear(NULL, NULL) == E_INVALIDARG && pAlpha(NULL, NULL, 0) == E_INVALIDARG && pBits(NULL, (void **)&bits, &row) == E_INVALIDARG);
+    CHECK(!pBPDC(NULL) && pTargetRect(NULL, &got) == E_INVALIDARG);
+    DeleteObject(red);
+    DeleteDC(dc); DeleteObject(bm);
+    /* windows: theme change notice, parent background, dialog texture, animations */
+    WNDCLASSW wc = { 0 }; wc.lpfnWndProc = ux_parent_proc; wc.lpszClassName = L"UxParent";
+    RegisterClassW(&wc);
+    HWND parent = CreateWindowExW(0, L"UxParent", L"p", WS_POPUP, 0, 0, 200, 200, NULL, NULL, NULL, NULL);
+    HWND child = CreateWindowExW(0, L"UxParent", L"c", WS_CHILD, 30, 40, 50, 50, parent, NULL, NULL, NULL);
+    CHECK(parent && child);
+    theme_changed = 0;
+    CHECK(pSetTheme(child, L"Explorer", NULL) == S_OK && theme_changed == 1);
+    CHECK(pSetTheme(child, NULL, NULL) == S_OK && theme_changed == 2);
+    CHECK(pSetTheme((HWND)(ULONG_PTR)0xdead0, L"Explorer", NULL) == HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE));
+    CHECK(pSetTheme(NULL, NULL, NULL) == HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE));
+    p = dib(&dc, &bm, 50, 50, TRUE);
+    clear(p, 2500, 0);
+    erased = printed = 0;
+    CHECK(pParentBg(child, dc, NULL) == S_OK && erased == 1 && printed == 1);
+    CHECK(erase_org.x == -30 && erase_org.y == -40);                            /* the parent's (30, 40) at the child's (0, 0) */
+    CHECK(PX(p, 50, 0, 0) == 0x0000FF && PX(p, 50, 49, 49) == 0x0000FF);
+    POINT org; GetViewportOrgEx(dc, &org); CHECK(org.x == 0 && org.y == 0);    /* restored */
+    clear(p, 2500, 0);
+    RECT part = { 10, 10, 20, 20 };
+    CHECK(pParentBg(child, dc, &part) == S_OK && erased == 2);
+    CHECK(PX(p, 50, 10, 10) == 0x0000FF && PX(p, 50, 19, 19) == 0x0000FF && PX(p, 50, 9, 9) == 0 && PX(p, 50, 20, 20) == 0);   /* clipped */
+    HRGN cr = CreateRectRgn(0, 0, 1, 1);
+    CHECK(GetClipRgn(dc, cr) == 0);                                             /* the clip is back to none */
+    DeleteObject(cr);
+    /* a top-level window has no parent to ask, nor an owned popup (its owner is not its parent): nothing drawn */
+    clear(p, 2500, 0);
+    CHECK(pParentBg(parent, dc, NULL) == S_OK && erased == 2 && printed == 2 && PX(p, 50, 0, 0) == 0);
+    HWND owned = CreateWindowExW(0, L"UxParent", L"o", WS_POPUP, 0, 0, 20, 20, parent, NULL, NULL, NULL);
+    CHECK(owned && GetParent(owned) == parent);
+    CHECK(pParentBg(owned, dc, NULL) == S_OK && erased == 2 && PX(p, 50, 0, 0) == 0);
+    /* the parent asks for the child's parent background again from its WM_ERASEBKGND (the common
+     * pattern of calling it from a control's own erase handler): the nested call draws nothing */
+    ux_reenter = child; ux_reenter_hr = 1;
+    CHECK(pParentBg(child, dc, NULL) == S_OK && erased == 3 && ux_reenter_hr == S_OK);
+    /* the parent asking for its own parent background instead: a top-level window, nothing */
+    ux_reenter = parent; ux_reenter_hr = 1;
+    CHECK(pParentBg(child, dc, NULL) == S_OK && erased == 4 && ux_reenter_hr == S_OK);
+    ux_reenter = NULL;
+    CHECK(pParentBg(child, dc, NULL) == S_OK && erased == 5 && PX(p, 50, 0, 0) == 0x0000FF);   /* the guard is gone after */
+    DestroyWindow(owned);
+    CHECK(pParentBg((HWND)(ULONG_PTR)0xdead0, dc, NULL) == E_HANDLE);
+    CHECK(pParentBg(child, NULL, NULL) == E_INVALIDARG);
+    DeleteDC(dc); DeleteObject(bm);
+    CHECK(pDlgTex(parent, 6 /* ETDT_ENABLETAB */) == S_OK);
+    CHECK(pDlgTex((HWND)(ULONG_PTR)0xdead0, 6) == HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE));
+    CHECK(pStopAnims(parent) == S_OK && pStopAnims(NULL) == E_HANDLE);
+    CHECK(pCloseTheme(NULL) == E_HANDLE);
+    DestroyWindow(child); DestroyWindow(parent);
+}
+
 int main(void)
 {
     /* stock objects */
@@ -1345,6 +1543,7 @@ int main(void)
     test_robust_r2();
     test_huge_window_surface();
     test_gamma_ramp();
+    test_uxtheme();
     if (!fails) printf("GDI OK\n");
     return fails;
 }
