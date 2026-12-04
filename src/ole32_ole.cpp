@@ -49,6 +49,12 @@ struct IStream_ : tt::IUnknown {
     virtual HRESULT WINAPI Write(const void *buf, ULONG n, ULONG *written) = 0;
     virtual HRESULT WINAPI Seek(int64_t move, DWORD origin, uint64_t *pos) = 0;
     virtual HRESULT WINAPI SetSize(uint64_t n) = 0;
+    virtual HRESULT WINAPI CopyTo(IStream_ *, uint64_t, uint64_t *, uint64_t *) = 0;
+    virtual HRESULT WINAPI Commit(DWORD) = 0;
+    virtual HRESULT WINAPI Revert() = 0;
+    virtual HRESULT WINAPI LockRegion(uint64_t, uint64_t, DWORD) = 0;
+    virtual HRESULT WINAPI UnlockRegion(uint64_t, uint64_t, DWORD) = 0;
+    virtual HRESULT WINAPI Stat(STATSTG_ *st, DWORD flags) = 0;
 };
 struct IStorage_ : tt::IUnknown {
     virtual HRESULT WINAPI CreateStream(const WCHAR *name, DWORD mode, DWORD r1, DWORD r2, IStream_ **out) = 0;
@@ -402,8 +408,19 @@ HRESULT read_stream(IStorage_ *stg, const WCHAR *name, std::vector<uint8_t> *out
     IStream_ *s = nullptr;
     HRESULT hr = stg->OpenStream(name, nullptr, 0x10 /* STGM_READ | STGM_SHARE_EXCLUSIVE */, 0, &s);
     if (hr < 0) return hr;
+    /* up to the stream's size (Stat): the storage may be the program's, whose streams must not be read at their end
+     * (bug: 4 KiB reads until one returned nothing) */
+    STATSTG_ st = {};
+    uint64_t left = s->Stat(&st, 1 /* STATFLAG_NONAME */) >= 0 ? st.cbSize : ~0ull;
     uint8_t buf[4096]; ULONG got = 0;
-    while (out->size() < (1u << 20) && s->Read(buf, sizeof buf, &got) >= 0 && got) out->insert(out->end(), buf, buf + got);
+    while (left && out->size() < (1u << 20)) {
+        ULONG want = left < sizeof buf ? (ULONG)left : (ULONG)sizeof buf;
+        got = 0;
+        if (s->Read(buf, want, &got) < 0 || !got) break;
+        if (got > want) got = want;
+        out->insert(out->end(), buf, buf + got);
+        if (left != ~0ull) left -= got;
+    }
     s->Release();
     return S_OK;
 }

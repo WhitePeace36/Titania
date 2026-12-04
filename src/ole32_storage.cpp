@@ -117,9 +117,9 @@ struct LockBytesBacking final : cfb::Backing {
             ULONG k = (ULONG)std::min<size_t>(n, 1u << 30), r = 0;
             HRESULT hr = lb->ReadAt(off, buf, k, &r);
             if (hr < 0) return hr;
-            if (!r) break;
             if (r > k) r = k;
             *got += r; off += r; n -= r; buf = (uint8_t *)buf + r;
+            if (r < k) break;   /* the end: no ReadAt at it (bug: one more, the Guild Wars 2 crash class) */
         }
         return S_OK;
     }
@@ -1111,6 +1111,8 @@ static WINAPI HRESULT tt_StgIsStorageILockBytes(ILockBytes *lb)
     uint8_t sig[8] = {};
     ULONG got = 0;
     static const uint8_t SIG[8] = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
+    STATSTG st = {};
+    if (lb->Stat(&st, STATFLAG_NONAME) >= 0 && st.cbSize < 8) return S_FALSE;   /* no Read past the program's end */
     HRESULT hr = lb->ReadAt(0, sig, 8, &got);
     if (hr < 0) return hr;
     return got == 8 && !memcmp(sig, SIG, 8) ? S_OK : S_FALSE;

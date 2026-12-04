@@ -11,6 +11,8 @@
 #include <objbase.h>
 #include <objidl.h>
 #include <ole2.h>
+#define STRICT_STREAM_LOCKBYTES
+#include "strict_stream.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -626,6 +628,128 @@ static void test_copy_move(void)
 }
 
 /* ------------------------------------------------------------------ ILockBytes, STGM_CONVERT, simple mode */
+
+/* a docfile on the program's own ILockBytes: no ReadAt at or past its end (bug: after a short read at the end of a
+ * truncated file, one more ReadAt at the end, the Guild Wars 2 crash class; StgIsStorageILockBytes read an empty one) */
+static void test_lockbytes_bounds(void)
+{
+    ILockBytes *lb = NULL;
+    IStorage *stg = NULL;
+    IStream *st = NULL;
+    static BYTE payload[5000];
+    for (int i = 0; i < (int)sizeof payload; i++) payload[i] = (BYTE)(i * 31 + 7);
+    CHECK_HR(CreateILockBytesOnHGlobal(NULL, TRUE, &lb), S_OK);
+    CHECK_HR(StgCreateDocfileOnILockBytes(lb, STGM_CREATE | RW_EX, 0, &stg), S_OK);
+    if (!stg) { ILockBytes_Release(lb); return; }
+    CHECK_HR(IStorage_CreateStream(stg, L"data", RW_EX, 0, 0, &st), S_OK);
+    if (st) { ULONG w = 0; IStream_Write(st, payload, sizeof payload, &w); IStream_Release(st); }
+    IStorage_Commit(stg, STGC_DEFAULT);
+    IStorage_Release(stg);
+    STATSTG ls;
+    ILockBytes_Stat(lb, &ls, STATFLAG_NONAME);
+    ULONG size = (ULONG)ls.cbSize.QuadPart;
+    BYTE *file = malloc(size);
+    ULARGE_INTEGER zero; zero.QuadPart = 0;
+    ULONG got = 0;
+    ILockBytes_ReadAt(lb, zero, file, size, &got);
+    CHECK(got == size && size >= 1536 && size % 512 == 0);
+    ILockBytes_Release(lb);
+
+    /* whole, then cut inside its last sector, then a header only */
+    const ULONG cuts[] = { size, size - 100, 512 };
+    for (int k = 0; k < 3; k++) {
+        strict_lockbytes t;
+        strict_lockbytes_init(&t, file, cuts[k]);
+        CHECK_HR(StgIsStorageILockBytes(&t.iface), S_OK);
+        stg = NULL;
+        HRESULT hr = StgOpenStorageOnILockBytes(&t.iface, NULL, STGM_READ | STGM_SHARE_DENY_WRITE, NULL, 0, &stg);
+        if (!k) CHECK_HR(hr, S_OK);
+        if (stg) {
+            st = NULL;
+            if (IStorage_OpenStream(stg, L"data", NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &st) == S_OK) {
+                static BYTE back[sizeof payload + 16];
+                ULONG n = 0;
+                IStream_Read(st, back, sizeof back, &n);
+                if (!k) CHECK(n == sizeof payload && !memcmp(back, payload, n));
+                IStream_Release(st);
+            }
+            IStorage_Release(stg);
+        }
+        if (t.bad_reads) printf("cut %d: %d bad ReadAt of %d\n", k, t.bad_reads, t.reads);
+        CHECK(t.bad_reads == 0 && t.ref == 1);
+    }
+    /* empty and 1 byte: not a storage, nothing read at the end */
+    for (ULONG n = 0; n < 2; n++) {
+        strict_lockbytes t;
+        strict_lockbytes_init(&t, file, n);
+        CHECK_HR(StgIsStorageILockBytes(&t.iface), S_FALSE);
+        stg = (IStorage *)1;
+        CHECK(FAILED(StgOpenStorageOnILockBytes(&t.iface, NULL, STGM_READ | STGM_SHARE_DENY_WRITE, NULL, 0, &stg)) && !stg);
+        CHECK(t.bad_reads == 0);
+    }
+    free(file);
+}
+
+/* the program's own IStorage: ReadFmtUserTypeStg reads its \1CompObj stream up to the stream's size (bug: 4 KiB reads
+ * until one returned nothing, a Read at the end of the program's stream) */
+typedef struct { IStorage iface; strict_stream *st; } prog_storage;
+static HRESULT STDMETHODCALLTYPE pstg_qi(IStorage *s, REFIID iid, void **o) { if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IStorage)) { *o = s; return S_OK; } *o = NULL; return E_NOINTERFACE; }
+static ULONG STDMETHODCALLTYPE pstg_addref(IStorage *s) { (void)s; return 2; }
+static ULONG STDMETHODCALLTYPE pstg_release(IStorage *s) { (void)s; return 1; }
+static HRESULT STDMETHODCALLTYPE pstg_createstream(IStorage *s, const OLECHAR *n, DWORD m, DWORD r1, DWORD r2, IStream **o) { (void)s; (void)n; (void)m; (void)r1; (void)r2; *o = NULL; return STG_E_ACCESSDENIED; }
+static HRESULT STDMETHODCALLTYPE pstg_openstream(IStorage *s, const OLECHAR *n, void *r1, DWORD m, DWORD r2, IStream **o)
+{
+    (void)r1; (void)m; (void)r2;
+    prog_storage *p = (prog_storage *)s;
+    if (wcscmp(n, L"\1CompObj")) { *o = NULL; return STG_E_FILENOTFOUND; }
+    p->st->pos = 0;
+    *o = &p->st->iface; IStream_AddRef(*o);
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE pstg_createstg(IStorage *s, const OLECHAR *n, DWORD m, DWORD r1, DWORD r2, IStorage **o) { (void)s; (void)n; (void)m; (void)r1; (void)r2; *o = NULL; return STG_E_ACCESSDENIED; }
+static HRESULT STDMETHODCALLTYPE pstg_openstg(IStorage *s, const OLECHAR *n, IStorage *pr, DWORD m, SNB x, DWORD r, IStorage **o) { (void)s; (void)n; (void)pr; (void)m; (void)x; (void)r; *o = NULL; return STG_E_FILENOTFOUND; }
+static HRESULT STDMETHODCALLTYPE pstg_copyto(IStorage *s, DWORD c, const IID *e, SNB x, IStorage *d) { (void)s; (void)c; (void)e; (void)x; (void)d; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE pstg_moveto(IStorage *s, const OLECHAR *n, IStorage *d, const OLECHAR *nn, DWORD f) { (void)s; (void)n; (void)d; (void)nn; (void)f; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE pstg_commit(IStorage *s, DWORD f) { (void)s; (void)f; return S_OK; }
+static HRESULT STDMETHODCALLTYPE pstg_revert(IStorage *s) { (void)s; return S_OK; }
+static HRESULT STDMETHODCALLTYPE pstg_enum(IStorage *s, DWORD a, void *b, DWORD c, IEnumSTATSTG **o) { (void)s; (void)a; (void)b; (void)c; *o = NULL; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE pstg_destroy(IStorage *s, const OLECHAR *n) { (void)s; (void)n; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE pstg_rename(IStorage *s, const OLECHAR *a, const OLECHAR *b) { (void)s; (void)a; (void)b; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE pstg_settimes(IStorage *s, const OLECHAR *n, const FILETIME *a, const FILETIME *b, const FILETIME *c) { (void)s; (void)n; (void)a; (void)b; (void)c; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE pstg_setclass(IStorage *s, REFCLSID c) { (void)s; (void)c; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE pstg_setstate(IStorage *s, DWORD a, DWORD b) { (void)s; (void)a; (void)b; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE pstg_stat(IStorage *s, STATSTG *st, DWORD f) { (void)s; (void)f; memset(st, 0, sizeof *st); st->type = STGTY_STORAGE; return S_OK; }
+static IStorageVtbl pstg_vtbl = { pstg_qi, pstg_addref, pstg_release, pstg_createstream, pstg_openstream, pstg_createstg, pstg_openstg, pstg_copyto, pstg_moveto,
+                                pstg_commit, pstg_revert, pstg_enum, pstg_destroy, pstg_rename, pstg_settimes, pstg_setclass, pstg_setstate, pstg_stat };
+static void test_program_storage_streams(void)
+{
+    ILockBytes *lb = NULL;
+    IStorage *stg = NULL;
+    IStream *st = NULL;
+    CHECK_HR(CreateILockBytesOnHGlobal(NULL, TRUE, &lb), S_OK);
+    CHECK_HR(StgCreateDocfileOnILockBytes(lb, STGM_CREATE | RW_EX, 0, &stg), S_OK);
+    if (!stg) { ILockBytes_Release(lb); return; }
+    CHECK_HR(WriteFmtUserTypeStg(stg, CF_TEXT, L"Program Type"), S_OK);
+    static BYTE compobj[4096];
+    ULONG n = 0;
+    CHECK_HR(IStorage_OpenStream(stg, L"\1CompObj", NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &st), S_OK);
+    if (st) { IStream_Read(st, compobj, sizeof compobj, &n); IStream_Release(st); }
+    IStorage_Release(stg); ILockBytes_Release(lb);
+    CHECK(n > 28 && n < sizeof compobj);
+    /* the stream as it is, and with Stat failing (read until a Read finds the end) */
+    for (int k = 0; k < 2; k++) {
+        strict_stream t;
+        strict_stream_init(&t, compobj, n);
+        t.strict_cross = FALSE;
+        if (k) t.stat_hr = E_NOTIMPL;
+        prog_storage ps = { { &pstg_vtbl }, &t };
+        CLIPFORMAT cf = 0; LPOLESTR type = NULL;
+        CHECK_HR(ReadFmtUserTypeStg(&ps.iface, &cf, &type), S_OK);
+        CHECK(cf == CF_TEXT && type && !wcscmp(type, L"Program Type"));
+        CoTaskMemFree(type);
+        CHECK(t.bad_seeks == 0 && t.bad_reads == (k ? t.bad_reads : 0) && t.ref == 1);
+    }
+}
 
 static void test_lockbytes(void)
 {
@@ -2142,6 +2266,8 @@ int main(int argc, char **argv)
     test_parent_free();
     test_copy_move();
     test_lockbytes();
+    test_lockbytes_bounds();
+    test_program_storage_streams();
     test_convert_simple();
     test_reference_and_hostile();
     test_share_process();
