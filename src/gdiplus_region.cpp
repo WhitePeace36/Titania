@@ -1,0 +1,905 @@
+/*
+ * GDI+ regions and the Graphics clip.
+ *
+ * A region is a tree (src/gdiplus_draw.h RNode): empty, infinite, a rectangle, a path, or two trees combined with a
+ * CombineMode. Transforms act on the tree, so a rotated rectangle stays exact. Everything that needs pixels (scans,
+ * hit tests, HRGNs, fills, the clip) rasterises the tree into bands: rows with sorted [x0, x1) spans. A pixel belongs
+ * to a shape when its top-left corner lies inside after the coordinates are snapped to 1/16 px (Windows: the rect
+ * 1.1,2.1 3.85x4.85 covers pixels 2..4 x 3..6, a rect from 1.01 starts at pixel 1). Combining works on the spans of
+ * each band, never on per-pixel masks. The infinite region is Windows' (-2^22, -2^22, 2^23, 2^23).
+ *
+ * The clip is a tree in device space (GpState::clip, NULL when infinite), rasterised once per target and cached in
+ * the GpGraphics.
+ */
+#include "gdiplus_draw.h"
+
+using namespace gp;
+
+namespace {
+struct RECT_ { LONG left, top, right, bottom; };
+struct RgnHdr { DWORD dwSize, iType, nCount, nRgnSize; RECT_ rcBound; };
+struct RgnApi {
+    DWORD (WINAPI *GetRegionData)(HANDLE, DWORD, void *);
+    HANDLE (WINAPI *ExtCreateRegion)(const void *, DWORD, const void *);
+};
+/* lazily, the gdi() pattern (gdiplus_draw.cpp): -fno-threadsafe-statics */
+RgnApi rgn_api_v;
+bool rgn_api_ready;
+const RgnApi &rgn_api()
+{
+    if (__atomic_load_n(&rgn_api_ready, __ATOMIC_ACQUIRE)) return rgn_api_v;
+    rgn_api_v.GetRegionData = (DWORD (WINAPI *)(HANDLE, DWORD, void *))gp_api("gdi32", "GetRegionData");
+    rgn_api_v.ExtCreateRegion = (HANDLE (WINAPI *)(const void *, DWORD, const void *))gp_api("gdi32", "ExtCreateRegion");
+    __atomic_store_n(&rgn_api_ready, true, __ATOMIC_RELEASE);
+    return rgn_api_v;
+}
+
+const INT inf_win[4] = { RGN_INF_MIN, RGN_INF_MIN, RGN_INF_MAX, RGN_INF_MAX };
+
+RTree mk(RNode &&n) { return std::make_shared<const RNode>(std::move(n)); }
+
+/* 1/16 px fixed point, kept inside a range where the int conversions below cannot overflow */
+inline double snap(double v)
+{
+    if (v < -2.0 * RGN_INF_MAX) v = -2.0 * RGN_INF_MAX;
+    else if (v > 2.0 * RGN_INF_MAX) v = 2.0 * RGN_INF_MAX;
+    return floor(v * 16 + 0.5) / 16;
+}
+inline INT pix(double v) { return (INT)ceil(snap(v)); }
+
+/* appends a band, merging it into the previous one when that ends at y0 with the same spans */
+void add_band(Bands &out, INT y0, INT y1, const INT *xs, UINT n)
+{
+    if (!n || y0 >= y1) return;
+    if (!out.b.empty()) {
+        Bands::Band &p = out.b.back();
+        if (p.y1 == y0 && p.n == n && std::equal(xs, xs + 2 * n, out.xs.begin() + p.first)) { p.y1 = y1; return; }
+    }
+    out.b.push_back({ y0, y1, (UINT)out.xs.size(), n });
+    out.xs.insert(out.xs.end(), xs, xs + 2 * n);
+}
+
+inline bool op_in(int op, bool a, bool b)
+{
+    switch (op) {
+    case CombineModeReplace: return b;
+    case CombineModeIntersect: return a && b;
+    case CombineModeUnion: return a || b;
+    case CombineModeXor: return a != b;
+    case CombineModeExclude: return a && !b;
+    default: return b && !a;   /* Complement */
+    }
+}
+/* one row: the spans of a op b */
+void span_op(const INT *a, UINT na, const INT *b, UINT nb, int op, std::vector<INT> &out)
+{
+    out.clear();
+    UINT i = 0, j = 0;
+    bool ia = false, ib = false, cur = false;
+    while (i < 2 * na || j < 2 * nb) {
+        INT x = i < 2 * na ? a[i] : INT_MAX;
+        if (j < 2 * nb) x = std::min(x, b[j]);
+        while (i < 2 * na && a[i] == x) { ia = !ia; i++; }
+        while (j < 2 * nb && b[j] == x) { ib = !ib; j++; }
+        bool in = op_in(op, ia, ib);
+        if (in != cur) {
+            if (!in && !out.empty() && out.back() == x) out.pop_back();   /* an empty span */
+            else out.push_back(x);
+            cur = in;
+        }
+    }
+}
+}
+
+void gp::band_op(const Bands &a, const Bands &b, int op, Bands &out)
+{
+    out = Bands();
+    std::vector<INT> ys;
+    ys.reserve(2 * (a.b.size() + b.b.size()));
+    for (const Bands::Band &x : a.b) { ys.push_back(x.y0); ys.push_back(x.y1); }
+    for (const Bands::Band &x : b.b) { ys.push_back(x.y0); ys.push_back(x.y1); }
+    std::sort(ys.begin(), ys.end());
+    ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
+    size_t ia = 0, ib = 0;
+    std::vector<INT> row;
+    for (size_t k = 0; k + 1 < ys.size(); k++) {
+        INT y = ys[k];
+        while (ia < a.b.size() && a.b[ia].y1 <= y) ia++;
+        while (ib < b.b.size() && b.b[ib].y1 <= y) ib++;
+        const INT *xa = nullptr, *xb = nullptr;
+        UINT na = 0, nb = 0;
+        if (ia < a.b.size() && a.b[ia].y0 <= y) { xa = a.xs.data() + a.b[ia].first; na = a.b[ia].n; }
+        if (ib < b.b.size() && b.b[ib].y0 <= y) { xb = b.xs.data() + b.b[ib].first; nb = b.b[ib].n; }
+        if (!na && !nb) continue;
+        span_op(xa, na, xb, nb, op, row);
+        add_band(out, y, ys[k + 1], row.data(), (UINT)row.size() / 2);
+    }
+}
+
+void gp::polys_to_bands(const std::vector<Poly> &polys, bool winding, const INT win[4], Bands &out)
+{
+    out = Bands();
+    struct E { double x0, y0, x1, y1; int dir; };
+    std::vector<E> edges;
+    double miny = INFINITY, maxy = -INFINITY;
+    for (const Poly &p : polys) {
+        size_t n = p.size();
+        bool ok = n >= 3;
+        for (size_t i = 0; ok && i < n; i++) ok = isfinite(p[i].X) && isfinite(p[i].Y);
+        if (!ok) continue;
+        for (size_t i = 0; i < n; i++) {
+            double ax = snap(p[i].X), ay = snap(p[i].Y), bx = snap(p[(i + 1) % n].X), by = snap(p[(i + 1) % n].Y);
+            if (ay == by) continue;
+            miny = std::min({ miny, ay, by }); maxy = std::max({ maxy, ay, by });
+            edges.push_back(ay < by ? E{ ax, ay, bx, by, 1 } : E{ bx, by, ax, ay, -1 });
+        }
+    }
+    if (edges.empty()) return;
+    INT y0 = std::max(win[1], (INT)ceil(miny)), y1 = std::min(win[3], (INT)ceil(maxy));
+    std::sort(edges.begin(), edges.end(), [](const E &a, const E &b) { return a.y0 < b.y0; });
+    std::vector<const E *> active;
+    std::vector<std::pair<double, int>> xs;
+    std::vector<INT> row;
+    size_t next = 0;
+    for (INT y = y0; y < y1; y++) {
+        while (next < edges.size() && edges[next].y0 <= y) active.push_back(&edges[next++]);
+        size_t keep = 0;
+        for (const E *e : active) if (y < e->y1) active[keep++] = e;
+        active.resize(keep);
+        xs.clear();
+        for (const E *e : active) xs.push_back({ e->x0 + (y - e->y0) * (e->x1 - e->x0) / (e->y1 - e->y0), e->dir });
+        std::sort(xs.begin(), xs.end(), [](const std::pair<double, int> &a, const std::pair<double, int> &b) { return a.first < b.first; });
+        row.clear();
+        int wind = 0;
+        for (size_t i = 0; i + 1 < xs.size(); i++) {
+            wind += winding ? xs[i].second : 1;
+            if (winding ? wind == 0 : !(wind & 1)) continue;
+            double a = std::max(xs[i].first, (double)win[0]), b = std::min(xs[i + 1].first, (double)win[2]);
+            INT pa = (INT)ceil(a), pb = (INT)ceil(b);
+            if (pa >= pb) continue;
+            if (!row.empty() && row.back() >= pa) row.back() = std::max(row.back(), pb);   /* touching spans merge */
+            else { row.push_back(pa); row.push_back(pb); }
+        }
+        add_band(out, y, y + 1, row.data(), (UINT)row.size() / 2);
+    }
+}
+
+namespace {
+/* one leaf (not RN_COMBINE) */
+void rasterise_leaf(const RNode *t, const GpMatrix &m, const INT win[4], Bands &out)
+{
+    out = Bands();
+    switch (t->kind) {
+    case RN_EMPTY: return;
+    case RN_INFINITE: { INT xs[2] = { win[0], win[2] }; add_band(out, win[1], win[3], xs, 1); return; }
+    case RN_RECT:
+        if (axis_aligned(m)) {
+            GpPointF a = xf(m, t->rc.X, t->rc.Y), b = xf(m, t->rc.X + t->rc.Width, t->rc.Y + t->rc.Height);
+            if (!isfinite(a.X) || !isfinite(a.Y) || !isfinite(b.X) || !isfinite(b.Y)) return;
+            INT xs[2] = { std::max(win[0], pix(std::min(a.X, b.X))), std::min(win[2], pix(std::max(a.X, b.X))) };
+            INT ya = std::max(win[1], pix(std::min(a.Y, b.Y))), yb = std::min(win[3], pix(std::max(a.Y, b.Y)));
+            if (xs[0] < xs[1]) add_band(out, ya, yb, xs, 1);
+            return;
+        } else {
+            const GpRectF &r = t->rc;
+            std::vector<Poly> p{ { xf(m, r.X, r.Y), xf(m, r.X + r.Width, r.Y), xf(m, r.X + r.Width, r.Y + r.Height), xf(m, r.X, r.Y + r.Height) } };
+            polys_to_bands(p, false, win, out);
+            return;
+        }
+    case RN_PATH: {
+        std::vector<Poly> figs;
+        flatten(t->path, m, FlatnessDefault, figs, nullptr);
+        polys_to_bands(figs, t->path.fill == FillModeWinding, win, out);
+        return;
+    }
+    default: return;   /* RN_COMBINE: rasterise() */
+    }
+}
+
+/* a op b in place */
+void band_op_into(Bands &acc, const Bands &b, int op)
+{
+    Bands r;
+    band_op(acc, b, op, r);
+    acc = std::move(r);
+}
+}
+
+/* A CombineRegion chain is a left-deep tree (one level per call: the region-from-bitmap loop builds tens of
+ * thousands), so the left spine is walked iteratively and only right operands recurse. Consecutive Union, Intersect,
+ * Xor or Exclude steps are folded first (acc - b1 - b2 = acc - (b1 | b2)) in a balanced binary-counter reduction:
+ * O(n log n) band work and O(log n) Bands alive instead of n passes over an ever-growing accumulator. */
+void gp::rasterise(const RTree &t, const GpMatrix &m, const INT win[4], Bands &out)
+{
+    out = Bands();
+    if (!t) { INT xs[2] = { win[0], win[2] }; add_band(out, win[1], win[3], xs, 1); return; }
+    std::vector<const RNode *> spine;
+    const RNode *n = t.get();
+    for (; n->kind == RN_COMBINE; n = n->a.get()) spine.push_back(n);
+    rasterise_leaf(n, m, win, out);
+    std::vector<std::pair<Bands, unsigned>> stack;   /* the binary counter: (bands, level) */
+    for (size_t i = spine.size(); i-- > 0;) {
+        int op = spine[i]->op;
+        if (op == CombineModeComplement || op == CombineModeReplace) {
+            Bands rhs;
+            rasterise(spine[i]->b, m, win, rhs);
+            band_op_into(out, rhs, op);
+            continue;
+        }
+        int fold = op == CombineModeExclude ? CombineModeUnion : op;
+        stack.clear();
+        for (;; i--) {
+            if (out.empty() && (op == CombineModeIntersect || op == CombineModeExclude)) {
+                /* stays empty: skip the rest of the run without rasterising it */
+                while (i > 0 && spine[i - 1]->op == op) i--;
+                stack.clear();
+                break;
+            }
+            stack.emplace_back(Bands(), 0);
+            rasterise(spine[i]->b, m, win, stack.back().first);
+            while (stack.size() >= 2 && stack[stack.size() - 2].second == stack.back().second) {
+                band_op_into(stack[stack.size() - 2].first, stack.back().first, fold);
+                stack[stack.size() - 2].second++;
+                stack.pop_back();
+            }
+            if (!i || spine[i - 1]->op != op) break;
+        }
+        if (stack.empty()) continue;
+        while (stack.size() >= 2) {
+            band_op_into(stack[stack.size() - 2].first, stack.back().first, fold);
+            stack.pop_back();
+        }
+        band_op_into(out, stack[0].first, op);
+    }
+}
+
+RNode::~RNode()
+{
+    if (!a && !b) return;
+    std::vector<RTree> work;
+    if (a) work.push_back(std::move(a));
+    if (b) work.push_back(std::move(b));
+    while (!work.empty()) {
+        RTree t = std::move(work.back());
+        work.pop_back();
+        if (t.use_count() == 1) {   /* the last owner: take the children so ~RNode below stays shallow */
+            RNode *n = const_cast<RNode *>(t.get());
+            if (n->a) work.push_back(std::move(n->a));
+            if (n->b) work.push_back(std::move(n->b));
+        }
+    }
+}
+
+RTree gp::rn_empty() { RNode n; n.kind = RN_EMPTY; return mk(std::move(n)); }
+RTree gp::rn_infinite() { RNode n; n.kind = RN_INFINITE; return mk(std::move(n)); }
+RTree gp::rn_rect(REAL x, REAL y, REAL w, REAL h)
+{
+    RNode n;
+    n.kind = RN_RECT;
+    if (w < 0) { x += w; w = -w; }
+    if (h < 0) { y += h; h = -h; }
+    n.rc = { x, y, w, h };
+    return mk(std::move(n));
+}
+RTree gp::rn_path(const GpPath &p) { RNode n; n.kind = RN_PATH; n.path = p; return mk(std::move(n)); }
+RTree gp::rn_combine(const RTree &a, const RTree &b, int op)
+{
+    int ka = a->kind, kb = b->kind;
+    switch (op) {
+    case CombineModeReplace: return b;
+    case CombineModeIntersect:
+        if (ka == RN_EMPTY || kb == RN_INFINITE) return a;
+        if (kb == RN_EMPTY || ka == RN_INFINITE) return b;
+        if (ka == RN_RECT && kb == RN_RECT) {   /* nested clip rectangles stay one rectangle */
+            REAL x0 = std::max(a->rc.X, b->rc.X), y0 = std::max(a->rc.Y, b->rc.Y);
+            REAL x1 = std::min(a->rc.X + a->rc.Width, b->rc.X + b->rc.Width), y1 = std::min(a->rc.Y + a->rc.Height, b->rc.Y + b->rc.Height);
+            if (x1 <= x0 || y1 <= y0) return rn_empty();
+            return rn_rect(x0, y0, x1 - x0, y1 - y0);
+        }
+        break;
+    case CombineModeUnion:
+        if (ka == RN_INFINITE || kb == RN_EMPTY) return a;
+        if (kb == RN_INFINITE || ka == RN_EMPTY) return b;
+        break;
+    case CombineModeXor:
+        if (kb == RN_EMPTY) return a;
+        if (ka == RN_EMPTY) return b;
+        break;
+    case CombineModeExclude:
+        if (ka == RN_EMPTY || kb == RN_EMPTY) return a;
+        if (kb == RN_INFINITE) return rn_empty();
+        break;
+    default:   /* Complement: b - a */
+        if (kb == RN_EMPTY || ka == RN_EMPTY) return b;
+        if (ka == RN_INFINITE) return rn_empty();
+        break;
+    }
+    if (a == b) {   /* a shared tree (r with itself or its clone): k self-combines would be a DAG walked 2^k times */
+        if (op == CombineModeUnion || op == CombineModeIntersect) return a;
+        return rn_empty();   /* Xor, Exclude, Complement */
+    }
+    /* The tree walks iterate the left spine and recurse into right operands only. The larger operand goes left (every
+     * op can swap: Exclude(a, b) == Complement(b, a)), so each step into a right operand at least halves the subtree:
+     * recursion depth <= log2(nodes), also for right-deep chains like .NET's `r = new Region(rc); r.Union(acc)`. */
+    bool swap = b->size > a->size;
+    RNode n;
+    n.kind = RN_COMBINE;
+    n.op = !swap ? op : op == CombineModeExclude ? CombineModeComplement : op == CombineModeComplement ? CombineModeExclude : op;
+    n.a = swap ? b : a; n.b = swap ? a : b;
+    n.size = (UINT)std::min<unsigned long long>((unsigned long long)a->size + b->size + 1, UINT_MAX);
+    return mk(std::move(n));
+}
+namespace {
+RTree transform_leaf(const RTree &t, const GpMatrix &m)
+{
+    switch (t->kind) {
+    case RN_EMPTY: case RN_INFINITE: return t;
+    case RN_RECT: {
+        const GpRectF &r = t->rc;
+        if (axis_aligned(m)) {
+            GpPointF a = xf(m, r.X, r.Y), b = xf(m, r.X + r.Width, r.Y + r.Height);
+            return rn_rect(a.X, a.Y, b.X - a.X, b.Y - a.Y);
+        }
+        GpPath p;
+        p.pts = { xf(m, r.X, r.Y), xf(m, r.X + r.Width, r.Y), xf(m, r.X + r.Width, r.Y + r.Height), xf(m, r.X, r.Y + r.Height) };
+        p.types = { PathPointTypeStart, PathPointTypeLine, PathPointTypeLine, PathPointTypeLine | PathPointTypeCloseSubpath };
+        return rn_path(p);
+    }
+    case RN_PATH: {
+        RNode n;
+        n.kind = RN_PATH; n.path = t->path;
+        for (GpPointF &q : n.path.pts) q = xf(m, q.X, q.Y);
+        return mk(std::move(n));
+    }
+    default: return t;   /* RN_COMBINE: rn_transform() */
+    }
+}
+}
+
+RTree gp::rn_transform(const RTree &t, const GpMatrix &m)
+{
+    std::vector<const RNode *> spine;   /* the left spine, iteratively (see rasterise) */
+    const RTree *leaf = &t;
+    for (; (*leaf)->kind == RN_COMBINE; leaf = &(*leaf)->a) spine.push_back(leaf->get());
+    RTree acc = transform_leaf(*leaf, m);
+    for (size_t i = spine.size(); i-- > 0;) {
+        RNode n;
+        n.kind = RN_COMBINE; n.op = spine[i]->op; n.size = spine[i]->size; n.a = std::move(acc); n.b = rn_transform(spine[i]->b, m);
+        acc = mk(std::move(n));
+    }
+    return acc;
+}
+
+namespace {
+bool leaf_bounds(const RNode *t, GpRectF *r)
+{
+    switch (t->kind) {
+    case RN_EMPTY: return false;
+    case RN_INFINITE: *r = { (REAL)RGN_INF_MIN, (REAL)RGN_INF_MIN, (REAL)(2 * RGN_INF_MAX), (REAL)(2 * RGN_INF_MAX) }; return true;
+    case RN_RECT: *r = t->rc; return t->rc.Width > 0 && t->rc.Height > 0;
+    case RN_PATH: {
+        std::vector<Poly> figs;
+        flatten(t->path, GpMatrix(), FlatnessDefault, figs, nullptr);
+        REAL x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
+        for (const Poly &f : figs) for (const GpPointF &q : f) { x0 = std::min(x0, q.X); y0 = std::min(y0, q.Y); x1 = std::max(x1, q.X); y1 = std::max(y1, q.Y); }
+        if (!(x0 <= x1)) return false;
+        *r = { x0, y0, x1 - x0, y1 - y0 };
+        return true;
+    }
+    default: return false;   /* RN_COMBINE: rn_bounds() */
+    }
+}
+/* the bounds of a op b from the operands' bounds (ha, hb: not empty) */
+bool combine_bounds(int op, bool ha, const GpRectF &a, bool hb, const GpRectF &b, GpRectF *r)
+{
+    switch (op) {
+    case CombineModeIntersect: {
+        if (!ha || !hb) return false;
+        REAL x0 = std::max(a.X, b.X), y0 = std::max(a.Y, b.Y);
+        REAL x1 = std::min(a.X + a.Width, b.X + b.Width), y1 = std::min(a.Y + a.Height, b.Y + b.Height);
+        if (x1 <= x0 || y1 <= y0) return false;
+        *r = { x0, y0, x1 - x0, y1 - y0 };
+        return true;
+    }
+    case CombineModeExclude: *r = a; return ha;
+    case CombineModeComplement: case CombineModeReplace: *r = b; return hb;
+    default: {
+        if (!ha) { *r = b; return hb; }
+        if (!hb) { *r = a; return true; }
+        REAL x0 = std::min(a.X, b.X), y0 = std::min(a.Y, b.Y);
+        *r = { x0, y0, std::max(a.X + a.Width, b.X + b.Width) - x0, std::max(a.Y + a.Height, b.Y + b.Height) - y0 };
+        return true;
+    }
+    }
+}
+/* float bounds; false: empty. The left spine iteratively (see rasterise). */
+bool rn_bounds(const RTree &t, GpRectF *r)
+{
+    std::vector<const RNode *> spine;
+    const RNode *n = t.get();
+    for (; n->kind == RN_COMBINE; n = n->a.get()) spine.push_back(n);
+    GpRectF acc{};
+    bool has = leaf_bounds(n, &acc);
+    for (size_t i = spine.size(); i-- > 0;) {
+        GpRectF b{}, c{};
+        bool hb = spine[i]->op == CombineModeExclude ? false : rn_bounds(spine[i]->b, &b);
+        has = combine_bounds(spine[i]->op, has, acc, hb, b, &c);
+        acc = c;
+    }
+    if (has) *r = acc;
+    return has;
+}
+/* true when t under m covers no pixel of win. The emptiness checks only need the first covered row: rasterise the
+ * (transformed) bounds in growing row chunks and stop at the first non-empty one, instead of every row of a
+ * plane-sized rotated region (8.4M rows, review 239 M3). */
+bool rn_is_empty(const RTree &t, const GpMatrix &m, const INT win[4])
+{
+    GpRectF r;
+    if (!rn_bounds(t, &r)) return true;
+    double w[4] = { (double)win[0], (double)win[1], (double)win[2], (double)win[3] };
+    GpPointF c[4] = { xf(m, r.X, r.Y), xf(m, r.X + r.Width, r.Y), xf(m, r.X, r.Y + r.Height), xf(m, r.X + r.Width, r.Y + r.Height) };
+    bool fin = true;
+    for (const GpPointF &q : c) fin = fin && isfinite(q.X) && isfinite(q.Y);
+    if (fin) {
+        double x0 = c[0].X, y0 = c[0].Y, x1 = x0, y1 = y0;
+        for (const GpPointF &q : c) { x0 = std::min(x0, (double)q.X); y0 = std::min(y0, (double)q.Y); x1 = std::max(x1, (double)q.X); y1 = std::max(y1, (double)q.Y); }
+        w[0] = std::max(w[0], floor(x0) - 1); w[1] = std::max(w[1], floor(y0) - 1);
+        w[2] = std::min(w[2], ceil(x1) + 2); w[3] = std::min(w[3], ceil(y1) + 2);
+    }
+    if (w[0] >= w[2] || w[1] >= w[3]) return true;
+    INT x0 = (INT)w[0], x1 = (INT)w[2], y1 = (INT)w[3];
+    INT h = 64;
+    for (INT y = (INT)w[1]; y < y1; y += h, h = std::min(h * 2, 1 << 16)) {
+        INT cw[4] = { x0, y, x1, (INT)std::min<long long>((long long)y + h, y1) };
+        Bands b;
+        rasterise(t, m, cw, b);
+        if (!b.empty()) return false;
+    }
+    return true;
+}
+bool mode_ok(INT m) { return m >= CombineModeReplace && m <= CombineModeComplement; }
+GpMatrix graphics_matrix(GpGraphics *g) { return g ? device_matrix(g) : GpMatrix(); }
+/* the pixel a point rounds to */
+bool round_pt(REAL x, REAL y, INT win[4])
+{
+    if (!isfinite(x) || !isfinite(y)) return false;
+    double px = floor((double)x + 0.5), py = floor((double)y + 0.5);
+    if (px < RGN_INF_MIN || px >= RGN_INF_MAX || py < RGN_INF_MIN || py >= RGN_INF_MAX) return false;
+    win[0] = (INT)px; win[1] = (INT)py; win[2] = win[0] + 1; win[3] = win[1] + 1;
+    return true;
+}
+/* the pixel rectangle of a device rect by the region rule (empty: false) */
+bool rect_win(GpPointF a, GpPointF b, INT win[4])
+{
+    if (!isfinite(a.X) || !isfinite(a.Y) || !isfinite(b.X) || !isfinite(b.Y)) return false;
+    win[0] = std::max((INT)RGN_INF_MIN, pix(std::min(a.X, b.X))); win[2] = std::min((INT)RGN_INF_MAX, pix(std::max(a.X, b.X)));
+    win[1] = std::max((INT)RGN_INF_MIN, pix(std::min(a.Y, b.Y))); win[3] = std::min((INT)RGN_INF_MAX, pix(std::max(a.Y, b.Y)));
+    return win[0] < win[2] && win[1] < win[3];
+}
+RTree from_hrgn(HANDLE h, GpStatus *st)
+{
+    const RgnApi &f = rgn_api();
+    DWORD size = f.GetRegionData ? f.GetRegionData(h, 0, nullptr) : 0;
+    if (size < sizeof(RgnHdr)) { *st = InvalidParameter; return nullptr; }
+    std::vector<BYTE> buf(size);
+    if (f.GetRegionData(h, size, buf.data()) != size) { *st = InvalidParameter; return nullptr; }
+    RgnHdr hdr;
+    memcpy(&hdr, buf.data(), sizeof hdr);
+    if (hdr.dwSize < sizeof hdr || (size_t)hdr.dwSize + (size_t)hdr.nCount * sizeof(RECT_) > size) { *st = InvalidParameter; return nullptr; }
+    *st = Ok;
+    if (!hdr.nCount) return rn_empty();
+    const BYTE *rp = buf.data() + hdr.dwSize;
+    if (hdr.nCount == 1) {
+        RECT_ r;
+        memcpy(&r, rp, sizeof r);
+        return rn_rect((REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left), (REAL)(r.bottom - r.top));
+    }
+    GpPath p;
+    for (DWORD i = 0; i < hdr.nCount; i++) {
+        RECT_ r;
+        memcpy(&r, rp + i * sizeof r, sizeof r);
+        p.pts.insert(p.pts.end(), { { (REAL)r.left, (REAL)r.top }, { (REAL)r.right, (REAL)r.top }, { (REAL)r.right, (REAL)r.bottom }, { (REAL)r.left, (REAL)r.bottom } });
+        p.types.insert(p.types.end(), { PathPointTypeStart, PathPointTypeLine, PathPointTypeLine, PathPointTypeLine | PathPointTypeCloseSubpath });
+    }
+    return rn_path(p);
+}
+}
+
+const Bands *gp::clip_bands(GpGraphics *g, const INT r[4])
+{
+    if (!g->st.clip) return nullptr;
+    /* PixelOffsetModeHalf moves all drawing up-left by half a pixel; the clip goes with it */
+    REAL shift = centre_shift(g) - 0.5f;
+    if (g->clip_tree != g->st.clip || memcmp(g->clip_win, r, sizeof g->clip_win) || g->clip_shift != shift) {
+        GpMatrix m;
+        m.m[4] = m.m[5] = shift;
+        rasterise(g->st.clip, m, r, g->clip_bands);
+        g->clip_tree = g->st.clip;
+        memcpy(g->clip_win, r, sizeof g->clip_win);
+        g->clip_shift = shift;
+        const Bands &cb = g->clip_bands;
+        INT bx0 = INT_MAX, bx1 = INT_MIN;
+        for (const Bands::Band &bd : cb.b) { bx0 = std::min(bx0, cb.xs[bd.first]); bx1 = std::max(bx1, cb.xs[bd.first + 2 * bd.n - 1]); }
+        if (!cb.empty()) { g->clip_box[0] = bx0; g->clip_box[1] = cb.b.front().y0; g->clip_box[2] = bx1; g->clip_box[3] = cb.b.back().y1; }
+    }
+    return &g->clip_bands;
+}
+
+/* ================================================================== regions */
+static WINAPI GpStatus tt_GdipCreateRegion(GpRegion **out) { if (!out) return InvalidParameter; *out = new GpRegion{ rn_infinite() }; return Ok; }
+static WINAPI GpStatus tt_GdipCreateRegionRect(const GpRectF *r, GpRegion **out)
+{
+    if (!r || !out) return InvalidParameter;
+    *out = new GpRegion{ rn_rect(r->X, r->Y, r->Width, r->Height) };
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipCreateRegionRectI(const GpRect *r, GpRegion **out)
+{
+    if (!r || !out) return InvalidParameter;
+    *out = new GpRegion{ rn_rect((REAL)r->X, (REAL)r->Y, (REAL)r->Width, (REAL)r->Height) };
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipCreateRegionPath(GpPath *p, GpRegion **out)
+{
+    if (!p || !out) return InvalidParameter;
+    *out = new GpRegion{ rn_path(*p) };
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipCreateRegionHrgn(HANDLE h, GpRegion **out)
+{
+    if (!h || !out) return InvalidParameter;
+    GpStatus st;
+    RTree t = from_hrgn(h, &st);
+    if (st != Ok) return st;
+    *out = new GpRegion{ t };
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipCloneRegion(GpRegion *r, GpRegion **out) { if (!r || !out) return InvalidParameter; *out = new GpRegion{ r->t }; return Ok; }
+static WINAPI GpStatus tt_GdipDeleteRegion(GpRegion *r) { if (!r) return InvalidParameter; delete r; return Ok; }
+static WINAPI GpStatus tt_GdipSetInfinite(GpRegion *r) { if (!r) return InvalidParameter; r->t = rn_infinite(); return Ok; }
+static WINAPI GpStatus tt_GdipSetEmpty(GpRegion *r) { if (!r) return InvalidParameter; r->t = rn_empty(); return Ok; }
+static WINAPI GpStatus tt_GdipCombineRegionRect(GpRegion *r, const GpRectF *rc, INT mode)
+{
+    if (!r || !rc || !mode_ok(mode)) return InvalidParameter;
+    r->t = rn_combine(r->t, rn_rect(rc->X, rc->Y, rc->Width, rc->Height), mode);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipCombineRegionRectI(GpRegion *r, const GpRect *rc, INT mode)
+{
+    if (!r || !rc || !mode_ok(mode)) return InvalidParameter;
+    r->t = rn_combine(r->t, rn_rect((REAL)rc->X, (REAL)rc->Y, (REAL)rc->Width, (REAL)rc->Height), mode);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipCombineRegionPath(GpRegion *r, GpPath *p, INT mode)
+{
+    if (!r || !p || !mode_ok(mode)) return InvalidParameter;
+    r->t = rn_combine(r->t, rn_path(*p), mode);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipCombineRegionRegion(GpRegion *r, GpRegion *r2, INT mode)
+{
+    if (!r || !r2 || !mode_ok(mode)) return InvalidParameter;
+    r->t = rn_combine(r->t, r2->t, mode);
+    return Ok;
+}
+/* Windows ignores the Graphics' transforms for the bounds */
+static WINAPI GpStatus tt_GdipGetRegionBounds(GpRegion *r, GpGraphics *g, GpRectF *out)
+{
+    if (!r || !g || !out) return InvalidParameter;
+    if (!rn_bounds(r->t, out)) *out = {};
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetRegionBoundsI(GpRegion *r, GpGraphics *g, GpRect *out)
+{
+    if (!r || !g || !out) return InvalidParameter;
+    GpRectF f;
+    if (!rn_bounds(r->t, &f)) { *out = {}; return Ok; }
+    *out = { to_int(floor(f.X)), to_int(floor(f.Y)), to_int(ceil((double)(f.X + f.Width)) - floor(f.X)), to_int(ceil((double)(f.Y + f.Height)) - floor(f.Y)) };
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipIsEmptyRegion(GpRegion *r, GpGraphics *g, BOOL *res)
+{
+    if (!r || !g || !res) return InvalidParameter;
+    *res = rn_is_empty(r->t, device_matrix(g), inf_win);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipIsInfiniteRegion(GpRegion *r, GpGraphics *g, BOOL *res)
+{
+    if (!r || !g || !res) return InvalidParameter;
+    *res = r->t->kind == RN_INFINITE;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipIsEqualRegion(GpRegion *r, GpRegion *r2, GpGraphics *g, BOOL *res)
+{
+    if (!r || !r2 || !g || !res) return InvalidParameter;
+    /* equal pixel sets: the xor covers nothing (stops at the first differing row) */
+    *res = r->t == r2->t || rn_is_empty(rn_combine(r->t, r2->t, CombineModeXor), device_matrix(g), inf_win);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipIsVisibleRegionPoint(GpRegion *r, REAL x, REAL y, GpGraphics *g, BOOL *res)
+{
+    if (!r || !res) return InvalidParameter;
+    GpMatrix m = graphics_matrix(g);
+    GpPointF p = xf(m, x, y);
+    INT win[4];
+    *res = FALSE;
+    if (!round_pt(p.X, p.Y, win)) return Ok;
+    Bands b;
+    rasterise(r->t, m, win, b);
+    *res = !b.empty();
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipIsVisibleRegionPointI(GpRegion *r, INT x, INT y, GpGraphics *g, BOOL *res) { return tt_GdipIsVisibleRegionPoint(r, (REAL)x, (REAL)y, g, res); }
+static WINAPI GpStatus tt_GdipIsVisibleRegionRect(GpRegion *r, REAL x, REAL y, REAL w, REAL h, GpGraphics *g, BOOL *res)
+{
+    if (!r || !res) return InvalidParameter;
+    *res = FALSE;
+    GpMatrix m = graphics_matrix(g);
+    INT win[4];
+    if (!rect_win(xf(m, x, y), xf(m, x + w, y + h), win)) return Ok;
+    Bands b;
+    rasterise(r->t, m, win, b);
+    *res = !b.empty();
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipIsVisibleRegionRectI(GpRegion *r, INT x, INT y, INT w, INT h, GpGraphics *g, BOOL *res)
+{
+    return tt_GdipIsVisibleRegionRect(r, (REAL)x, (REAL)y, (REAL)w, (REAL)h, g, res);
+}
+static WINAPI GpStatus tt_GdipGetRegionScansCount(GpRegion *r, UINT *n, GpMatrix *m)
+{
+    if (!r || !n || !m) return InvalidParameter;
+    Bands b;
+    rasterise(r->t, *m, inf_win, b);
+    UINT c = 0;
+    for (const Bands::Band &bd : b.b) c += bd.n;
+    *n = c;
+    return Ok;
+}
+template<class R> static GpStatus scans(GpRegion *r, R *out, INT *n, GpMatrix *m)
+{
+    if (!r || !n || !m) return InvalidParameter;
+    Bands b;
+    rasterise(r->t, *m, inf_win, b);
+    INT c = 0;
+    for (const Bands::Band &bd : b.b)
+        for (UINT i = 0; i < bd.n; i++, c++)
+            if (out) {
+                INT x0 = b.xs[bd.first + 2 * i], x1 = b.xs[bd.first + 2 * i + 1];
+                out[c].X = (decltype(out[c].X))x0; out[c].Y = (decltype(out[c].Y))bd.y0;
+                out[c].Width = (decltype(out[c].X))(x1 - x0); out[c].Height = (decltype(out[c].X))(bd.y1 - bd.y0);
+            }
+    *n = c;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetRegionScans(GpRegion *r, GpRectF *out, INT *n, GpMatrix *m) { return scans(r, out, n, m); }
+static WINAPI GpStatus tt_GdipGetRegionScansI(GpRegion *r, GpRect *out, INT *n, GpMatrix *m) { return scans(r, out, n, m); }
+static WINAPI GpStatus tt_GdipGetRegionHRgn(GpRegion *r, GpGraphics *g, HANDLE *out)
+{
+    if (!r || !out) return InvalidParameter;
+    if (r->t->kind == RN_INFINITE) { *out = nullptr; return Ok; }   /* Windows: an infinite region has no HRGN */
+    Bands b;
+    rasterise(r->t, graphics_matrix(g), inf_win, b);
+    std::vector<RECT_> rects;
+    RECT_ bound = { 0, 0, 0, 0 };
+    for (const Bands::Band &bd : b.b)
+        for (UINT i = 0; i < bd.n; i++) {
+            RECT_ rc = { b.xs[bd.first + 2 * i], bd.y0, b.xs[bd.first + 2 * i + 1], bd.y1 };
+            if (rects.empty()) bound = rc;
+            else { bound.left = std::min(bound.left, rc.left); bound.top = std::min(bound.top, rc.top); bound.right = std::max(bound.right, rc.right); bound.bottom = std::max(bound.bottom, rc.bottom); }
+            rects.push_back(rc);
+        }
+    std::vector<BYTE> buf(sizeof(RgnHdr) + rects.size() * sizeof(RECT_));
+    RgnHdr hdr = { sizeof(RgnHdr), 1 /* RDH_RECTANGLES */, (DWORD)rects.size(), (DWORD)(rects.size() * sizeof(RECT_)), bound };
+    memcpy(buf.data(), &hdr, sizeof hdr);
+    if (!rects.empty()) memcpy(buf.data() + sizeof hdr, rects.data(), rects.size() * sizeof(RECT_));
+    const RgnApi &f = rgn_api();
+    HANDLE h = f.ExtCreateRegion ? f.ExtCreateRegion(nullptr, (DWORD)buf.size(), buf.data()) : nullptr;
+    if (!h) return OutOfMemory;
+    *out = h;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipTransformRegion(GpRegion *r, GpMatrix *m)
+{
+    if (!r || !m) return InvalidParameter;
+    r->t = rn_transform(r->t, *m);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipTranslateRegion(GpRegion *r, REAL dx, REAL dy)
+{
+    if (!r) return InvalidParameter;
+    GpMatrix m;
+    m.m[4] = dx; m.m[5] = dy;
+    r->t = rn_transform(r->t, m);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipTranslateRegionI(GpRegion *r, INT dx, INT dy) { return tt_GdipTranslateRegion(r, (REAL)dx, (REAL)dy); }
+static WINAPI GpStatus tt_GdipFillRegion(GpGraphics *g, GpBrush *b, GpRegion *r)
+{
+    if (!g || !b || !r) return InvalidParameter;
+    if (g->busy) return ObjectBusy;
+    INT win[4];
+    if (!target_rect(g, win)) return Ok;
+    Bands bands;
+    REAL shift = centre_shift(g) - 0.5f;
+    GpMatrix m = device_matrix(g);
+    m.m[4] += shift; m.m[5] += shift;
+    rasterise(r->t, m, win, bands);
+    return fill_bands(g, bands, b);
+}
+
+/* ================================================================== the Graphics clip */
+static GpStatus set_clip(GpGraphics *g, const RTree &dev, INT mode)
+{
+    if (!mode_ok(mode)) return InvalidParameter;
+    if (g->busy) return ObjectBusy;
+    RTree cur = g->st.clip ? g->st.clip : rn_infinite();
+    RTree t = rn_combine(cur, dev, mode);
+    g->st.clip = t->kind == RN_INFINITE ? nullptr : t;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipSetClipRect(GpGraphics *g, REAL x, REAL y, REAL w, REAL h, INT mode)
+{
+    if (!g) return InvalidParameter;
+    return set_clip(g, rn_transform(rn_rect(x, y, w, h), device_matrix(g)), mode);
+}
+static WINAPI GpStatus tt_GdipSetClipRectI(GpGraphics *g, INT x, INT y, INT w, INT h, INT mode) { return tt_GdipSetClipRect(g, (REAL)x, (REAL)y, (REAL)w, (REAL)h, mode); }
+static WINAPI GpStatus tt_GdipSetClipPath(GpGraphics *g, GpPath *p, INT mode)
+{
+    if (!g || !p) return InvalidParameter;
+    return set_clip(g, rn_transform(rn_path(*p), device_matrix(g)), mode);
+}
+static WINAPI GpStatus tt_GdipSetClipRegion(GpGraphics *g, GpRegion *r, INT mode)
+{
+    if (!g || !r) return InvalidParameter;
+    return set_clip(g, rn_transform(r->t, device_matrix(g)), mode);
+}
+/* an HRGN is in device pixels already */
+static WINAPI GpStatus tt_GdipSetClipHrgn(GpGraphics *g, HANDLE h, INT mode)
+{
+    if (!g || !h) return InvalidParameter;
+    GpStatus st;
+    RTree t = from_hrgn(h, &st);
+    if (st != Ok) return st;
+    return set_clip(g, t, mode);
+}
+static WINAPI GpStatus tt_GdipSetClipGraphics(GpGraphics *g, GpGraphics *src, INT mode)
+{
+    if (!g || !src) return InvalidParameter;
+    return set_clip(g, src->st.clip ? src->st.clip : rn_infinite(), mode);
+}
+static WINAPI GpStatus tt_GdipResetClip(GpGraphics *g) { if (!g) return InvalidParameter; if (g->busy) return ObjectBusy; g->st.clip = nullptr; return Ok; }
+/* the clip in world coordinates */
+static RTree world_clip(GpGraphics *g)
+{
+    if (!g->st.clip) return rn_infinite();
+    GpMatrix inv;
+    if (!invert(device_matrix(g), inv)) return g->st.clip;
+    return rn_transform(g->st.clip, inv);
+}
+static WINAPI GpStatus tt_GdipGetClip(GpGraphics *g, GpRegion *r)
+{
+    if (!g || !r) return InvalidParameter;
+    if (g->busy) return ObjectBusy;
+    r->t = world_clip(g);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetClipBounds(GpGraphics *g, GpRectF *out)
+{
+    if (!g || !out) return InvalidParameter;
+    if (g->busy) return ObjectBusy;
+    if (!rn_bounds(world_clip(g), out)) *out = {};
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetClipBoundsI(GpGraphics *g, GpRect *out)
+{
+    if (!out) return InvalidParameter;
+    GpRectF f;
+    GpStatus st = tt_GdipGetClipBounds(g, &f);
+    if (st == Ok) *out = { to_int(nearbyint(f.X)), to_int(nearbyint(f.Y)), to_int(nearbyint(f.Width)), to_int(nearbyint(f.Height)) };
+    return st;
+}
+/* the target rectangle intersected with the clip, in world coordinates */
+static WINAPI GpStatus tt_GdipGetVisibleClipBounds(GpGraphics *g, GpRectF *out)
+{
+    if (!g || !out) return InvalidParameter;
+    if (g->busy) return ObjectBusy;
+    INT win[4];
+    *out = {};
+    if (!target_rect(g, win)) return Ok;
+    RTree t = rn_combine(rn_rect((REAL)win[0], (REAL)win[1], (REAL)(win[2] - win[0]), (REAL)(win[3] - win[1])),
+                         g->st.clip ? g->st.clip : rn_infinite(), CombineModeIntersect);
+    GpRectF d;
+    if (!rn_bounds(t, &d)) return Ok;
+    GpMatrix inv;
+    if (!invert(device_matrix(g), inv)) return Ok;
+    GpPointF c[4] = { xf(inv, d.X, d.Y), xf(inv, d.X + d.Width, d.Y), xf(inv, d.X, d.Y + d.Height), xf(inv, d.X + d.Width, d.Y + d.Height) };
+    REAL x0 = c[0].X, y0 = c[0].Y, x1 = x0, y1 = y0;
+    for (const GpPointF &p : c) { x0 = std::min(x0, p.X); y0 = std::min(y0, p.Y); x1 = std::max(x1, p.X); y1 = std::max(y1, p.Y); }
+    *out = { x0, y0, x1 - x0, y1 - y0 };
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetVisibleClipBoundsI(GpGraphics *g, GpRect *out)
+{
+    if (!out) return InvalidParameter;
+    GpRectF f;
+    GpStatus st = tt_GdipGetVisibleClipBounds(g, &f);
+    if (st == Ok) *out = { to_int(nearbyint(f.X)), to_int(nearbyint(f.Y)), to_int(nearbyint(f.Width)), to_int(nearbyint(f.Height)) };
+    return st;
+}
+static WINAPI GpStatus tt_GdipIsClipEmpty(GpGraphics *g, BOOL *res)
+{
+    if (!g || !res) return InvalidParameter;
+    if (g->busy) return ObjectBusy;
+    *res = g->st.clip && rn_is_empty(g->st.clip, GpMatrix(), inf_win);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipIsVisibleClipEmpty(GpGraphics *g, BOOL *res)
+{
+    if (!g || !res) return InvalidParameter;
+    if (g->busy) return ObjectBusy;
+    INT win[4];
+    if (!target_rect(g, win)) { *res = TRUE; return Ok; }
+    const Bands *cb = clip_bands(g, win);
+    *res = cb && cb->empty();
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipTranslateClip(GpGraphics *g, REAL dx, REAL dy)
+{
+    if (!g) return InvalidParameter;
+    if (g->busy) return ObjectBusy;
+    if (!g->st.clip) return Ok;
+    GpMatrix dm = device_matrix(g), m;
+    m.m[4] = dx * dm.m[0] + dy * dm.m[2]; m.m[5] = dx * dm.m[1] + dy * dm.m[3];   /* world units */
+    g->st.clip = rn_transform(g->st.clip, m);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipTranslateClipI(GpGraphics *g, INT dx, INT dy) { return tt_GdipTranslateClip(g, (REAL)dx, (REAL)dy); }
+static WINAPI GpStatus tt_GdipIsVisiblePoint(GpGraphics *g, REAL x, REAL y, BOOL *res)
+{
+    if (!g || !res) return InvalidParameter;
+    if (g->busy) return ObjectBusy;
+    *res = FALSE;
+    GpPointF p = xf(device_matrix(g), x, y);
+    INT px[4], win[4];
+    if (!round_pt(p.X, p.Y, px) || !target_rect(g, win)) return Ok;
+    if (px[0] < win[0] || px[0] >= win[2] || px[1] < win[1] || px[1] >= win[3]) return Ok;
+    Bands b;
+    rasterise(g->st.clip, GpMatrix(), px, b);
+    *res = !b.empty();
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipIsVisiblePointI(GpGraphics *g, INT x, INT y, BOOL *res) { return tt_GdipIsVisiblePoint(g, (REAL)x, (REAL)y, res); }
+static WINAPI GpStatus tt_GdipIsVisibleRect(GpGraphics *g, REAL x, REAL y, REAL w, REAL h, BOOL *res)
+{
+    if (!g || !res) return InvalidParameter;
+    if (g->busy) return ObjectBusy;
+    *res = FALSE;
+    GpMatrix dm = device_matrix(g);
+    INT win[4];
+    if (!target_rect(g, win)) return Ok;
+    Bands rb;
+    rasterise(rn_transform(rn_rect(x, y, w, h), dm), GpMatrix(), win, rb);
+    if (rb.empty()) return Ok;
+    if (!g->st.clip) { *res = TRUE; return Ok; }
+    Bands cb, both;
+    rasterise(g->st.clip, GpMatrix(), win, cb);
+    band_op(rb, cb, CombineModeIntersect, both);
+    *res = !both.empty();
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipIsVisibleRectI(GpGraphics *g, INT x, INT y, INT w, INT h, BOOL *res) { return tt_GdipIsVisibleRect(g, (REAL)x, (REAL)y, (REAL)w, (REAL)h, res); }
+
+TT_EXPORTS("gdiplus", gdiplus_region,
+    TT_X(GdipCreateRegion), TT_X(GdipCreateRegionRect), TT_X(GdipCreateRegionRectI), TT_X(GdipCreateRegionPath), TT_X(GdipCreateRegionHrgn),
+    TT_X(GdipCloneRegion), TT_X(GdipDeleteRegion), TT_X(GdipSetInfinite), TT_X(GdipSetEmpty),
+    TT_X(GdipCombineRegionRect), TT_X(GdipCombineRegionRectI), TT_X(GdipCombineRegionPath), TT_X(GdipCombineRegionRegion),
+    TT_X(GdipGetRegionBounds), TT_X(GdipGetRegionBoundsI), TT_X(GdipIsEmptyRegion), TT_X(GdipIsInfiniteRegion), TT_X(GdipIsEqualRegion),
+    TT_X(GdipIsVisibleRegionPoint), TT_X(GdipIsVisibleRegionPointI), TT_X(GdipIsVisibleRegionRect), TT_X(GdipIsVisibleRegionRectI),
+    TT_X(GdipGetRegionScansCount), TT_X(GdipGetRegionScans), TT_X(GdipGetRegionScansI), TT_X(GdipGetRegionHRgn),
+    TT_X(GdipTransformRegion), TT_X(GdipTranslateRegion), TT_X(GdipTranslateRegionI), TT_X(GdipFillRegion),
+    TT_X(GdipSetClipRect), TT_X(GdipSetClipRectI), TT_X(GdipSetClipPath), TT_X(GdipSetClipRegion), TT_X(GdipSetClipHrgn),
+    TT_X(GdipSetClipGraphics), TT_X(GdipResetClip), TT_X(GdipGetClip), TT_X(GdipGetClipBounds), TT_X(GdipGetClipBoundsI),
+    TT_X(GdipGetVisibleClipBounds), TT_X(GdipGetVisibleClipBoundsI), TT_X(GdipIsClipEmpty), TT_X(GdipIsVisibleClipEmpty),
+    TT_X(GdipTranslateClip), TT_X(GdipTranslateClipI), TT_X(GdipIsVisiblePoint), TT_X(GdipIsVisiblePointI),
+    TT_X(GdipIsVisibleRect), TT_X(GdipIsVisibleRectI))

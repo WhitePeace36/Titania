@@ -114,12 +114,9 @@ static void test_startup(void)
 /* an export Titania does not implement answers NotImplemented (STUB_GPSTATUS), never Ok with an unset output */
 static void test_unimplemented(void)
 {
-    GpPath *path = (GpPath *)0xdeadbeef;
-    EXPECT(GdipCreatePath(FillModeAlternate, &path), NotImplemented);
-    CHECK(path == (GpPath *)0xdeadbeef);
-    GpRegion *rgn = (GpRegion *)0xdeadbeef;
-    EXPECT(GdipCreateRegion(&rgn), NotImplemented);
-    CHECK(rgn == (GpRegion *)0xdeadbeef);
+    GpHatch *h = (GpHatch *)0xdeadbeef;
+    EXPECT(GdipCreateHatchBrush(HatchStyleCross, 0xff000000, 0xffffffff, &h), NotImplemented);
+    CHECK(h == (GpHatch *)0xdeadbeef);
 }
 
 static void test_decode_png(void)
@@ -637,7 +634,10 @@ static void test_fill_bitmap(void)
     EXPECT(GdipSetClipRectI(g, 2, 2, 5, 5, CombineModeIntersect), Ok);
     EXPECT(GdipGraphicsClear(g, 0xffffffff), Ok);
     CHECK(pixel(b, 1, 1) == 0xff000000 && pixel(b, 2, 2) == 0xffffffff && pixel(b, 3, 3) == 0xffffffff && pixel(b, 4, 4) == 0xff000000);
-    EXPECT(GdipSetClipRectI(g, 0, 0, 1, 1, CombineModeUnion), NotImplemented);
+    /* Union is a region now (topic 239): the pixel at 0,0 joins the clip */
+    EXPECT(GdipSetClipRectI(g, 0, 0, 1, 1, CombineModeUnion), Ok);
+    EXPECT(GdipGraphicsClear(g, 0xff00ff00), Ok);
+    CHECK(pixel(b, 0, 0) == 0xff00ff00 && pixel(b, 1, 1) == 0xff000000 && pixel(b, 2, 2) == 0xff00ff00);
     EXPECT(GdipSetClipRectI(g, 0, 0, 1, 1, 6), InvalidParameter);
     EXPECT(GdipResetClip(g), Ok);
     /* save/restore */
@@ -1367,6 +1367,1447 @@ static void test_lock_user_stride(void)
     }
 }
 
+/* ------------------------------------------------------------------ paths (expected values: Windows, from Wine's tests) */
+typedef struct { REAL x, y; BYTE t; } pt_t;
+#define PS PathPointTypeStart
+#define PL PathPointTypeLine
+#define PB PathPointTypeBezier
+#define PC PathPointTypeCloseSubpath
+static void check_path_(GpPath *p, const pt_t *e, INT n, REAL tol, int line)
+{
+    INT c = -1;
+    EXPECT(GdipGetPointCount(p, &c), Ok);
+    if (c != n) { printf("FAIL line %d: %d points, want %d\n", line, c, n); fails++; return; }
+    if (!n) return;
+    GpPointF *pts = malloc(n * sizeof *pts);
+    BYTE *t = malloc(n);
+    EXPECT(GdipGetPathPoints(p, pts, n), Ok);
+    EXPECT(GdipGetPathTypes(p, t, n), Ok);
+    for (INT i = 0; i < n; i++)
+        if (t[i] != e[i].t || fabsf(pts[i].X - e[i].x) > tol || fabsf(pts[i].Y - e[i].y) > tol) {
+            printf("FAIL line %d: point %d = (%.3f,%.3f) type %#x, want (%.3f,%.3f) %#x\n", line, i, pts[i].X, pts[i].Y, t[i], e[i].x, e[i].y, e[i].t);
+            fails++;
+            break;
+        }
+    free(pts);
+    free(t);
+}
+#define check_path(p, e, tol) check_path_(p, e, (INT)(sizeof(e) / sizeof(e[0])), tol, __LINE__)
+
+static void test_path_build(void)
+{
+    GpPath *p = NULL;
+    INT n;
+    EXPECT(GdipCreatePath(FillModeAlternate, NULL), InvalidParameter);
+    EXPECT(GdipCreatePath(FillModeAlternate, &p), Ok);
+    if (!p) return;
+    EXPECT(GdipDeletePath(NULL), InvalidParameter);
+    EXPECT(GdipGetPointCount(p, &n), Ok);
+    CHECK(n == 0);
+    EXPECT(GdipGetPointCount(NULL, &n), InvalidParameter);
+    EXPECT(GdipGetPointCount(p, NULL), InvalidParameter);
+
+    /* lines: an open figure continues, a repeated start point is not added again */
+    GpPointF l[9];
+    for (int i = 0; i < 9; i++) { l[i].X = i * 5.0f * (i % 2); l[i].Y = 50.0f - i * 5.0f; }
+    EXPECT(GdipAddPathLine2(NULL, l, 2), InvalidParameter);
+    EXPECT(GdipAddPathLine2(p, NULL, 2), InvalidParameter);
+    EXPECT(GdipAddPathLine2(p, l, 0), InvalidParameter);
+    EXPECT(GdipAddPathLine2(p, l, -1), InvalidParameter);
+    EXPECT(GdipAddPathLine2(p, l, 3), Ok);
+    EXPECT(GdipAddPathLine2(p, l + 3, 3), Ok);
+    EXPECT(GdipClosePathFigure(p), Ok);
+    EXPECT(GdipAddPathLine2(p, l + 6, 3), Ok);
+    static const pt_t line2[] = { {0,50,PS}, {5,45,PL}, {0,40,PL}, {15,35,PL}, {0,30,PL}, {25,25,PL|PC}, {0,20,PS}, {35,15,PL}, {0,10,PL} };
+    check_path(p, line2, 0.001f);
+    EXPECT(GdipResetPath(p), Ok);
+    EXPECT(GdipAddPathLine2(p, l, 3), Ok);
+    EXPECT(GdipAddPathLine2(p, l + 2, 3), Ok);
+    EXPECT(GdipGetPointCount(p, &n), Ok);
+    CHECK(n == 5);
+
+    /* reverse: figure order and segment types flip, closes stay with their figure */
+    EXPECT(GdipResetPath(p), Ok);
+    EXPECT(GdipReversePath(NULL), InvalidParameter);
+    EXPECT(GdipReversePath(p), Ok);   /* empty */
+    EXPECT(GdipAddPathLine2(p, l, 4), Ok);
+    EXPECT(GdipClosePathFigure(p), Ok);
+    EXPECT(GdipAddPathLine2(p, l + 4, 3), Ok);
+    EXPECT(GdipReversePath(p), Ok);
+    static const pt_t rev[] = { {0,20,PS}, {25,25,PL}, {0,30,PL}, {15,35,PS}, {0,40,PL}, {5,45,PL}, {0,50,PL|PC} };
+    check_path(p, rev, 0.001f);
+
+    /* Beziers: groups of three, a matching start continues the figure */
+    EXPECT(GdipResetPath(p), Ok);
+    EXPECT(GdipAddPathBezier(p, 10, 10, 20, 10, 20, 20, 30, 20), Ok);
+    EXPECT(GdipAddPathBezier(p, 30, 20, 40, 20, 40, 30, 50, 30), Ok);
+    EXPECT(GdipAddPathBezier(p, 50, 10, 60, 10, 60, 20, 70, 20), Ok);
+    static const pt_t bez[] = { {10,10,PS}, {20,10,PB}, {20,20,PB}, {30,20,PB}, {40,20,PB}, {40,30,PB}, {50,30,PB}, {50,10,PL}, {60,10,PB}, {60,20,PB}, {70,20,PB} };
+    check_path(p, bez, 0.001f);
+    GpPointF b5[5] = { {0,0}, {1,1}, {2,2}, {3,3}, {4,4} };
+    EXPECT(GdipAddPathBeziers(p, b5, 5), InvalidParameter);
+    EXPECT(GdipAddPathBeziers(p, b5, 3), InvalidParameter);
+    EXPECT(GdipAddPathBeziers(p, NULL, 4), InvalidParameter);
+
+    /* arcs: 90 degree pieces from the start angle, angles are directions on the ellipse */
+    EXPECT(GdipResetPath(p), Ok);
+    EXPECT(GdipAddPathArc(p, 100, 100, 1, 0, 0, 90), InvalidParameter);
+    EXPECT(GdipAddPathArc(p, 100, 100, 0, 1, 0, 90), InvalidParameter);
+    EXPECT(GdipAddPathArc(p, 100, 100, -40, 1, 0, 90), InvalidParameter);
+    EXPECT(GdipAddPathArc(p, 100, 100, 500, 700, 0, 90), Ok);
+    EXPECT(GdipAddPathArc(p, 100, 100, 500, 700, 0, 100), Ok);
+    EXPECT(GdipAddPathArc(p, 100, 100, 500, 700, -80, 100), Ok);
+    EXPECT(GdipAddPathArc(p, 100, 100, 500, 700, 80, -100), Ok);
+    static const pt_t arc[] = { {600,450,PS}, {600,643.3f,PB}, {488.1f,800,PB}, {350,800,PB}, {600,450,PL}, {600,643.3f,PB}, {488.1f,800,PB},
+        {350,800,PB}, {329.8f,800,PB}, {309.7f,796.6f,PB}, {290.1f,789.8f,PB}, {409.9f,110.2f,PL}, {544.0f,156.5f,PB}, {625.8f,346.2f,PB},
+        {592.7f,533.9f,PB}, {592.5f,535.3f,PB}, {592.2f,536.7f,PB}, {592.0f,538.1f,PB}, {409.9f,789.8f,PL}, {544.0f,743.5f,PB},
+        {625.8f,553.8f,PB}, {592.7f,366.1f,PB}, {592.5f,364.7f,PB}, {592.2f,363.3f,PB}, {592.0f,361.9f,PB} };
+    check_path(p, arc, 0.4f);
+    EXPECT(GdipAddPathArc(p, 100, 100, 500, 700, 50, 0), Ok);   /* a 0 sweep adds nothing */
+    EXPECT(GdipGetPointCount(p, &n), Ok);
+    CHECK(n == 25);
+    EXPECT(GdipResetPath(p), Ok);
+    EXPECT(GdipAddPathLine(p, 1, 0, 1, 0.5f), Ok);
+    EXPECT(GdipAddPathArc(p, 0, 0, 1, 1, 0, 90), Ok);
+    static const pt_t arc2[] = { {1,0,PS}, {1,0.5f,PL}, {1,0.776142f,PB}, {0.776142f,1,PB}, {0.5f,1,PB} };
+    check_path(p, arc2, 0.00001f);
+    /* more than a turn is one turn (4 pieces), degenerate and huge angles do not hang */
+    EXPECT(GdipResetPath(p), Ok);
+    EXPECT(GdipAddPathArc(p, 0, 0, 10, 10, 50, -400), Ok);
+    EXPECT(GdipGetPointCount(p, &n), Ok);
+    CHECK(n == 13);
+    EXPECT(GdipAddPathArc(p, 0, 0, 10, 10, 1e30f, 1e30f), Ok);
+    EXPECT(GdipAddPathArc(p, 0, 0, 10, 10, 0, NAN), InvalidParameter);
+
+    /* ellipses: always their own closed figure, negative and zero sizes kept */
+    EXPECT(GdipResetPath(p), Ok);
+    EXPECT(GdipAddPathEllipse(p, 10, 100, 20, 50.5f), Ok);
+    GpPointF two[2] = { {7,11}, {13,17} };
+    EXPECT(GdipAddPathLine2(p, two, 2), Ok);
+    EXPECT(GdipAddPathEllipse(p, 10, 200, -5, -10), Ok);
+    static const pt_t ell[] = { {30,125.25f,PS}, {30,139.2f,PB}, {25.52f,150.5f,PB}, {20,150.5f,PB}, {14.48f,150.5f,PB}, {10,139.2f,PB},
+        {10,125.25f,PB}, {10,111.3f,PB}, {14.48f,100,PB}, {20,100,PB}, {25.52f,100,PB}, {30,111.3f,PB}, {30,125.25f,PB|PC},
+        {7,11,PS}, {13,17,PL}, {5,195,PS}, {5,192.24f,PB}, {6.12f,190,PB}, {7.5f,190,PB}, {8.88f,190,PB}, {10,192.24f,PB}, {10,195,PB},
+        {10,197.76f,PB}, {8.88f,200,PB}, {7.5f,200,PB}, {6.12f,200,PB}, {5,197.76f,PB}, {5,195,PB|PC} };
+    check_path(p, ell, 0.02f);
+
+    /* rectangles: empty and negative ones add nothing */
+    EXPECT(GdipResetPath(p), Ok);
+    EXPECT(GdipAddPathRectangle(p, 0, 0, -5, 5), Ok);
+    EXPECT(GdipAddPathRectangle(p, 0, 0, 5, 0), Ok);
+    EXPECT(GdipGetPointCount(p, &n), Ok);
+    CHECK(n == 0);
+    GpRectF rs[2] = { { 5, 5, 100, 50 }, { 100, 50, 120, 30 } };
+    EXPECT(GdipAddPathRectangles(p, rs, 2), Ok);
+    EXPECT(GdipAddPathRectangles(p, rs, 0), InvalidParameter);
+    static const pt_t rect[] = { {5,5,PS}, {105,5,PL}, {105,55,PL}, {5,55,PL|PC}, {100,50,PS}, {220,50,PL}, {220,80,PL}, {100,80,PL|PC} };
+    check_path(p, rect, 0.001f);
+    GpPointF last = { -1, -1 };
+    EXPECT(GdipGetPathLastPoint(p, &last), Ok);
+    CHECK(last.X == 100 && last.Y == 80);
+    EXPECT(GdipGetPathLastPoint(p, NULL), InvalidParameter);
+
+    /* polygons start their own figure */
+    EXPECT(GdipResetPath(p), Ok);
+    GpPointF poly[5] = { {0,0}, {10,10}, {10,20}, {30,10}, {20,0} };
+    EXPECT(GdipAddPathPolygon(p, poly, 2), InvalidParameter);
+    EXPECT(GdipAddPathLine(p, 5, 5, 6, 8), Ok);
+    EXPECT(GdipAddPathPolygon(p, poly, 5), Ok);
+    static const pt_t pp[] = { {5,5,PS}, {6,8,PL}, {0,0,PS}, {10,10,PL}, {10,20,PL}, {30,10,PL}, {20,0,PL|PC} };
+    check_path(p, pp, 0.001f);
+
+    /* pies, and a degenerate one keeps its closed centre */
+    EXPECT(GdipResetPath(p), Ok);
+    EXPECT(GdipAddPathPie(NULL, 0, 0, 0, 0, 0, 0), InvalidParameter);
+    EXPECT(GdipAddPathPie(p, 0, 0, 100, 50, 10, 50), Ok);
+    static const pt_t pie[] = { {50,25,PS}, {97.2f,33.3f,PL}, {91.8f,40.9f,PB}, {79.4f,46.8f,PB}, {63.9f,49.0f,PB|PC} };
+    check_path(p, pie, 0.1f);
+    EXPECT(GdipResetPath(p), Ok);
+    EXPECT(GdipAddPathPie(p, 0, 0, 0, 60, -90, 24), InvalidParameter);
+    static const pt_t pie0[] = { {0,30,PS|PC} };
+    check_path(p, pie0, 0.001f);
+
+    /* cardinal splines */
+    GpPointF c4[4] = { {0,0}, {10,10}, {10,20}, {30,10} };
+    EXPECT(GdipResetPath(p), Ok);
+    EXPECT(GdipAddPathCurve2(NULL, NULL, 0, 0), InvalidParameter);
+    EXPECT(GdipAddPathCurve2(p, c4, -1, 0), InvalidParameter);
+    EXPECT(GdipAddPathCurve2(p, c4, 1, 1), InvalidParameter);
+    EXPECT(GdipAddPathCurve2(p, c4, 4, 1), Ok);
+    static const pt_t curve[] = { {0,0,PS}, {3.33f,3.33f,PB}, {6.67f,3.33f,PB}, {10,10,PB}, {13.33f,16.67f,PB}, {3.33f,20,PB}, {10,20,PB},
+        {16.67f,20,PB}, {23.33f,13.33f,PB}, {30,10,PB} };
+    check_path(p, curve, 0.01f);
+    EXPECT(GdipResetPath(p), Ok);
+    EXPECT(GdipAddPathCurve(p, c4, 4), Ok);
+    static const pt_t curve_d[] = { {0,0,PS}, {1.67f,1.67f,PB}, {8.33f,6.67f,PB}, {10,10,PB}, {11.67f,13.33f,PB}, {6.67f,20,PB}, {10,20,PB},
+        {13.33f,20,PB}, {26.67f,11.67f,PB}, {30,10,PB} };
+    check_path(p, curve_d, 0.01f);
+    EXPECT(GdipResetPath(p), Ok);
+    EXPECT(GdipAddPathCurve3(p, c4, 4, 0, 0, 0), InvalidParameter);
+    EXPECT(GdipAddPathCurve3(p, c4, 4, 0, 4, 0), InvalidParameter);
+    EXPECT(GdipAddPathCurve3(p, c4, 4, 1, 3, 0), InvalidParameter);
+    EXPECT(GdipAddPathCurve3(p, c4, 4, 3, 1, 0), InvalidParameter);
+    EXPECT(GdipAddPathCurve3(p, c4, 4, -1, 1, 0), InvalidParameter);
+    /* review 239: off + nseg overflowed INT and passed the range check (reads far past the points) */
+    EXPECT(GdipAddPathCurve3(p, c4, 4, 1, INT_MAX, 0), InvalidParameter);
+    EXPECT(GdipAddPathCurve3(p, c4, 4, INT_MAX, 1, 0), InvalidParameter);
+    EXPECT(GdipAddPathCurve3(p, c4, 4, INT_MAX, INT_MAX, 0), InvalidParameter);
+    EXPECT(GdipAddPathCurve3(p, c4, 4, 1, 1, 1), Ok);
+    static const pt_t curve5[] = { {10,10,PS}, {13.33f,16.67f,PB}, {3.33f,20,PB}, {10,20,PB} };
+    check_path(p, curve5, 0.01f);
+    EXPECT(GdipResetPath(p), Ok);
+    EXPECT(GdipAddPathClosedCurve2(p, c4, 1, 1), InvalidParameter);
+    EXPECT(GdipAddPathClosedCurve2(p, c4, 4, 1), Ok);
+    static const pt_t ccurve[] = { {0,0,PS}, {-6.67f,0,PB}, {6.67f,3.33f,PB}, {10,10,PB}, {13.33f,16.67f,PB}, {3.33f,20,PB}, {10,20,PB},
+        {16.67f,20,PB}, {33.33f,16.67f,PB}, {30,10,PB}, {26.67f,3.33f,PB}, {6.67f,0,PB}, {0,0,PB|PC} };
+    check_path(p, ccurve, 0.01f);
+
+    /* AddPathPath: connect turns the first point into a line, also from the path itself */
+    GpPath *q = NULL;
+    EXPECT(GdipCreatePath(FillModeAlternate, &q), Ok);
+    EXPECT(GdipAddPathLine(q, 1, 1, 2, 2), Ok);
+    EXPECT(GdipResetPath(p), Ok);
+    EXPECT(GdipAddPathLine(p, 0, 0, 0, 5), Ok);
+    EXPECT(GdipAddPathPath(p, q, TRUE), Ok);
+    EXPECT(GdipAddPathPath(p, q, FALSE), Ok);
+    EXPECT(GdipAddPathPath(p, p, TRUE), Ok);
+    EXPECT(GdipAddPathPath(p, NULL, TRUE), InvalidParameter);
+    static const pt_t pathpath[] = { {0,0,PS}, {0,5,PL}, {1,1,PL}, {2,2,PL}, {1,1,PS}, {2,2,PL}, {0,0,PL}, {0,5,PL}, {1,1,PL}, {2,2,PL}, {1,1,PS}, {2,2,PL} };
+    check_path(p, pathpath, 0.001f);
+    GdipDeletePath(q);
+
+    /* CreatePath2: count <= 0, Bezier groups, a trailing Start */
+    static const GpPointF cp[3] = { {1,1}, {2,1}, {2,2} };
+    BYTE ct[3] = { PL, PL, PS };
+    q = (GpPath *)0xdeadbeef;
+    EXPECT(GdipCreatePath2(cp, ct, 0, FillModeAlternate, &q), OutOfMemory);
+    CHECK(q == NULL);
+    EXPECT(GdipCreatePath2(NULL, ct, 2, FillModeAlternate, &q), InvalidParameter);
+    EXPECT(GdipCreatePath2(cp, ct, 2, FillModeAlternate, &q), Ok);
+    static const pt_t cp2[] = { {1,1,PS}, {2,1,PL} };
+    if (q) { check_path(q, cp2, 0); GdipDeletePath(q); }
+    EXPECT(GdipCreatePath2(cp, ct, 3, FillModeAlternate, &q), Ok);
+    if (q) { EXPECT(GdipGetPointCount(q, &n), Ok); CHECK(n == 0); GdipDeletePath(q); }
+    BYTE bt[3] = { PS, PB, PB };
+    EXPECT(GdipCreatePath2(cp, bt, 3, FillModeWinding, &q), Ok);
+    if (q) {
+        EXPECT(GdipGetPointCount(q, &n), Ok); CHECK(n == 0);
+        INT fm = -1;
+        EXPECT(GdipGetPathFillMode(q, (GpFillMode *)&fm), Ok); CHECK(fm == FillModeWinding);
+        GdipDeletePath(q);
+    }
+
+    /* reading back: buffer sizes */
+    EXPECT(GdipResetPath(p), Ok);
+    EXPECT(GdipAddPathLine(p, 5, 5, 100, 50), Ok);
+    GpPointF pts[4];
+    BYTE types[4];
+    PathData d = { 1, pts, types };
+    EXPECT(GdipGetPathData(p, &d), OutOfMemory);
+    CHECK(d.Count == 1);
+    d.Count = 4;
+    EXPECT(GdipGetPathData(p, &d), Ok);
+    CHECK(d.Count == 2 && pts[1].X == 100 && types[1] == PL);
+    d.Count = -1;   /* a negative count: OutOfMemory before any copy, nothing written */
+    pts[0].X = 77;
+    EXPECT(GdipGetPathData(p, &d), OutOfMemory);
+    CHECK(d.Count == -1 && pts[0].X == 77);
+    d.Points = NULL;
+    EXPECT(GdipGetPathData(p, &d), InvalidParameter);
+    EXPECT(GdipGetPathPoints(p, pts, 1), InsufficientBuffer);
+    EXPECT(GdipGetPathPoints(p, pts, 0), InvalidParameter);
+    EXPECT(GdipGetPathTypes(p, NULL, 4), InvalidParameter);
+    GpPoint pi[2];
+    EXPECT(GdipGetPathPointsI(p, pi, 2), Ok);
+    CHECK(pi[1].X == 100 && pi[1].Y == 50);
+    EXPECT(GdipSetPathFillMode(p, 2), InvalidParameter);
+    EXPECT(GdipSetPathMarker(p), Ok);
+    EXPECT(GdipGetPathTypes(p, types, 4), Ok);
+    CHECK(types[1] == (PL | PathPointTypePathMarker));
+    EXPECT(GdipClearPathMarkers(p), Ok);
+    EXPECT(GdipGetPathTypes(p, types, 4), Ok);
+    CHECK(types[1] == PL);
+    GdipDeletePath(p);
+}
+
+static void test_path_ops(void)
+{
+    GpPath *p = NULL;
+    GpMatrix *m = NULL;
+    INT n;
+    EXPECT(GdipCreatePath(FillModeAlternate, &p), Ok);
+    EXPECT(GdipCreateMatrix(&m), Ok);
+    if (!p || !m) return;
+    /* flatten: lines only, end points on the curve, closes kept */
+    EXPECT(GdipFlattenPath(NULL, m, 0), InvalidParameter);
+    EXPECT(GdipFlattenPath(p, m, 0.25f), Ok);   /* empty */
+    EXPECT(GdipAddPathEllipse(p, 0, 0, 100, 50), Ok);
+    EXPECT(GdipFlattenPath(p, NULL, 0.25f), Ok);
+    EXPECT(GdipGetPointCount(p, &n), Ok);
+    CHECK(n > 16 && n < 200);
+    if (n > 0 && n < 200) {
+        GpPointF pts[200];
+        BYTE t[200];
+        EXPECT(GdipGetPathPoints(p, pts, n), Ok);
+        EXPECT(GdipGetPathTypes(p, t, n), Ok);
+        CHECK(t[0] == PS && t[n - 1] == (PL | PC) && pts[0].X == 100 && pts[0].Y == 25);
+        int bad = 0;
+        for (INT i = 0; i < n; i++) {
+            REAL ex = (pts[i].X - 50) / 50, ey = (pts[i].Y - 25) / 25;
+            if (fabsf(sqrtf(ex * ex + ey * ey) - 1) > 0.02f || (i && t[i] != PL && t[i] != (PL | PC))) bad++;
+        }
+        CHECK(bad == 0);
+    }
+    /* widen: a horizontal line becomes its outline rectangle; the matrix applies first */
+    GpPen *pen = NULL;
+    EXPECT(GdipCreatePen1(0xffffffff, 10, UnitPixel, &pen), Ok);
+    EXPECT(GdipResetPath(p), Ok);
+    EXPECT(GdipWidenPath(p, pen, m, 1), OutOfMemory);   /* empty */
+    EXPECT(GdipAddPathLine(p, 5, 10, 50, 10), Ok);
+    EXPECT(GdipWidenPath(NULL, pen, m, 1), InvalidParameter);
+    EXPECT(GdipWidenPath(p, NULL, m, 1), InvalidParameter);
+    EXPECT(GdipWidenPath(p, pen, m, 1), Ok);
+    static const pt_t wl[] = { {5,5,PS}, {50,5,PL}, {50,15,PL}, {5,15,PL|PC} };
+    check_path(p, wl, 0.001f);
+    EXPECT(GdipResetPath(p), Ok);
+    EXPECT(GdipAddPathLine(p, 2.5f, 10, 25, 10), Ok);
+    EXPECT(GdipScaleMatrix(m, 2, 1, MatrixOrderAppend), Ok);
+    EXPECT(GdipWidenPath(p, pen, m, 1), Ok);
+    check_path(p, wl, 0.001f);
+    /* outline hit test */
+    BOOL res = FALSE;
+    EXPECT(GdipResetPath(p), Ok);
+    EXPECT(GdipAddPathLine(p, 0, 20, 100, 20), Ok);
+    EXPECT(GdipIsOutlineVisiblePathPoint(p, 50, 23, pen, NULL, &res), Ok);
+    CHECK(res);
+    EXPECT(GdipIsOutlineVisiblePathPoint(p, 50, 30, pen, NULL, &res), Ok);
+    CHECK(!res);
+    EXPECT(GdipIsOutlineVisiblePathPoint(p, 50, 20, NULL, NULL, &res), InvalidParameter);
+    GdipDeletePen(pen);
+
+    /* transform; NULL is a no-op */
+    EXPECT(GdipTransformPath(p, NULL), Ok);
+    EXPECT(GdipTransformPath(NULL, m), InvalidParameter);
+    EXPECT(GdipTransformPath(p, m), Ok);
+    GpPointF lp;
+    EXPECT(GdipGetPathLastPoint(p, &lp), Ok);
+    CHECK(lp.X == 200 && lp.Y == 20);
+
+    /* world bounds (control points), through a matrix, empty */
+    GpRectF r = { 1, 1, 1, 1 };
+    EXPECT(GdipResetPath(p), Ok);
+    EXPECT(GdipGetPathWorldBounds(p, &r, NULL, NULL), Ok);
+    CHECK(r.X == 0 && r.Y == 0 && r.Width == 0 && r.Height == 0);
+    GpPointF lb[10];
+    for (int i = 0; i < 10; i++) { lb[i].X = 200 + i * 50.0f * (i % 2); lb[i].Y = 200 + i * 50.0f * !(i % 2); }
+    EXPECT(GdipAddPathArc(p, 100, 100, 500, 700, 0, 100), Ok);
+    EXPECT(GdipAddPathLine2(p, lb, 10), Ok);
+    EXPECT(GdipGetPathWorldBounds(p, &r, NULL, NULL), Ok);
+    CHECK(CLOSE(r.X, 200, 1) && CLOSE(r.Y, 200, 1) && CLOSE(r.Width, 450, 1) && CLOSE(r.Height, 600, 1));
+    GpMatrix *m2 = NULL;
+    EXPECT(GdipCreateMatrix2(1.5f, 0, 1, 1.2f, 10.4f, 10.2f, &m2), Ok);
+    EXPECT(GdipGetPathWorldBounds(p, &r, m2, NULL), Ok);
+    CHECK(fabsf(r.X - 510.4f) < 2 && fabsf(r.Y - 250.2f) < 2 && fabsf(r.Width - 1275) < 2 && fabsf(r.Height - 720) < 2);
+    EXPECT(GdipGetPathWorldBounds(p, NULL, NULL, NULL), InvalidParameter);
+    GdipDeleteMatrix(m2);
+
+    /* hit tests: pixel rule of regions, empty, the graphics is ignored */
+    EXPECT(GdipResetPath(p), Ok);
+    res = TRUE;
+    EXPECT(GdipIsVisiblePathPoint(p, 0, 0, NULL, &res), Ok);
+    CHECK(!res);
+    EXPECT(GdipIsVisiblePathPoint(p, 0, 0, NULL, NULL), InvalidParameter);
+    EXPECT(GdipAddPathRectangle(p, 0, 0, 10, 10), Ok);
+    EXPECT(GdipIsVisiblePathPoint(p, 0, 0, NULL, &res), Ok);
+    CHECK(res);
+    EXPECT(GdipIsVisiblePathPoint(p, 9.4f, 9, NULL, &res), Ok);
+    CHECK(res);
+    EXPECT(GdipIsVisiblePathPoint(p, 9.6f, 9, NULL, &res), Ok);
+    CHECK(!res);
+    EXPECT(GdipIsVisiblePathPoint(p, 1e30f, 1e30f, NULL, &res), Ok);
+    CHECK(!res);
+    EXPECT(GdipIsVisiblePathPointI(p, -1, 5, NULL, &res), Ok);
+    CHECK(!res);
+    /* fill modes: an inner square in the same direction is a hole only for Alternate */
+    EXPECT(GdipAddPathRectangle(p, 2, 2, 6, 6), Ok);
+    EXPECT(GdipIsVisiblePathPoint(p, 5, 5, NULL, &res), Ok);
+    CHECK(!res);
+    EXPECT(GdipSetPathFillMode(p, FillModeWinding), Ok);
+    EXPECT(GdipIsVisiblePathPoint(p, 5, 5, NULL, &res), Ok);
+    CHECK(res);
+    /* huge coordinates and NaN do not hang or draw */
+    EXPECT(GdipResetPath(p), Ok);
+    EXPECT(GdipAddPathEllipse(p, -1e7f, -1e7f, 2e7f, 2e7f), Ok);
+    EXPECT(GdipIsVisiblePathPoint(p, 0, 0, NULL, &res), Ok);
+    CHECK(res);
+    EXPECT(GdipFlattenPath(p, NULL, 0.25f), Ok);
+    GdipDeleteMatrix(m);
+    GdipDeletePath(p);
+}
+
+/* draws on a 20x20 32bppARGB bitmap */
+static GpBitmap *draw_bmp(GpGraphics **g)
+{
+    GpBitmap *b = new_bitmap(20, 20, PixelFormat32bppARGB);
+    *g = NULL;
+    if (b) EXPECT(GdipGetImageGraphicsContext((GpImage *)b, g), Ok);
+    return b;
+}
+static int count_set(GpBitmap *b, INT w, INT h)
+{
+    int c = 0;
+    for (INT y = 0; y < h; y++) for (INT x = 0; x < w; x++) if (pixel(b, x, y)) c++;
+    return c;
+}
+
+static void test_path_draw(void)
+{
+    GpGraphics *g;
+    GpBitmap *b = draw_bmp(&g);
+    if (!g) return;
+    GpSolidFill *red = NULL;
+    GpPen *pen = NULL;
+    GpPath *p = NULL;
+    EXPECT(GdipCreateSolidFill(0xffff0000, &red), Ok);
+    EXPECT(GdipCreatePen1(0xff0000ff, 1, UnitPixel, &pen), Ok);
+    EXPECT(GdipCreatePath(FillModeAlternate, &p), Ok);
+    /* FillPath: a triangle, aliased, pixel centres */
+    EXPECT(GdipFillPath(g, (GpBrush *)red, NULL), InvalidParameter);
+    EXPECT(GdipFillPath(NULL, (GpBrush *)red, p), InvalidParameter);
+    EXPECT(GdipFillPath(g, (GpBrush *)red, p), Ok);   /* empty */
+    EXPECT(GdipDrawPath(g, pen, p), Ok);
+    CHECK(count_set(b, 20, 20) == 0);
+    GpPointF tri[3] = { {0,0}, {10,0}, {0,10} };
+    EXPECT(GdipAddPathPolygon(p, tri, 3), Ok);
+    EXPECT(GdipFillPath(g, (GpBrush *)red, p), Ok);
+    CHECK(pixel(b, 1, 1) == 0xffff0000 && pixel(b, 8, 0) == 0xffff0000 && pixel(b, 8, 8) == 0 && pixel(b, 12, 1) == 0);
+    /* FillPie: the quarter from 0 to 90 degrees is the bottom right */
+    EXPECT(GdipGraphicsClear(g, 0), Ok);
+    EXPECT(GdipFillPie(g, (GpBrush *)red, 0, 0, 20, 20, 0, 90), Ok);
+    CHECK(pixel(b, 14, 14) == 0xffff0000 && pixel(b, 5, 5) == 0 && pixel(b, 5, 14) == 0 && pixel(b, 14, 5) == 0);
+    EXPECT(GdipFillPie(g, (GpBrush *)red, 0, 0, 0, 20, 0, 90), Ok);   /* degenerate: nothing */
+    EXPECT(GdipFillPie(g, NULL, 0, 0, 20, 20, 0, 90), InvalidParameter);
+    /* DrawArc: the top half circle only */
+    EXPECT(GdipGraphicsClear(g, 0), Ok);
+    EXPECT(GdipDrawArc(g, pen, 2, 2, 16, 16, 180, 180), Ok);
+    CHECK(pixel(b, 10, 2) == 0xff0000ff && pixel(b, 10, 18) == 0);
+    EXPECT(GdipDrawArc(g, pen, 2, 2, 0, 16, 180, 180), Ok);
+    EXPECT(GdipDrawArc(g, NULL, 2, 2, 16, 16, 180, 180), InvalidParameter);
+    /* DrawPie: the two radii */
+    EXPECT(GdipGraphicsClear(g, 0), Ok);
+    EXPECT(GdipDrawPie(g, pen, 0, 0, 20, 20, 0, 90), Ok);
+    CHECK(pixel(b, 15, 10) == 0xff0000ff && pixel(b, 10, 15) == 0xff0000ff && pixel(b, 5, 5) == 0);
+    /* Beziers and curves */
+    EXPECT(GdipGraphicsClear(g, 0), Ok);
+    EXPECT(GdipDrawBezier(g, pen, 0, 10, 5, 10, 15, 10, 19, 10), Ok);
+    CHECK(pixel(b, 10, 10) == 0xff0000ff && pixel(b, 10, 5) == 0);
+    GpPointF c3[3] = { {0,5}, {10,5}, {19,5} };
+    EXPECT(GdipDrawCurve(g, pen, c3, 3), Ok);
+    CHECK(pixel(b, 15, 5) == 0xff0000ff);
+    EXPECT(GdipDrawCurve(g, pen, c3, 1), InvalidParameter);
+    EXPECT(GdipDrawCurve3(g, pen, c3, 3, 1, 2, 0.5f), InvalidParameter);
+    EXPECT(GdipDrawBeziers(g, pen, c3, 3), InvalidParameter);
+    EXPECT(GdipGraphicsClear(g, 0), Ok);
+    GpPointF sq[4] = { {4,4}, {16,4}, {16,16}, {4,16} };
+    EXPECT(GdipFillClosedCurve2(g, (GpBrush *)red, sq, 4, 0, FillModeAlternate), Ok);   /* tension 0: the polygon */
+    CHECK(pixel(b, 10, 10) == 0xffff0000 && pixel(b, 4, 4) == 0xffff0000 && pixel(b, 2, 10) == 0);
+    EXPECT(GdipFillClosedCurve2(g, (GpBrush *)red, sq, 4, 0, 2), InvalidParameter);
+    EXPECT(GdipDrawClosedCurve(g, pen, sq, 2), InvalidParameter);
+    EXPECT(GdipDrawClosedCurve(g, pen, sq, 4), Ok);
+    GdipDeletePath(p);
+    GdipDeletePen(pen);
+    GdipDeleteBrush((GpBrush *)red);
+    GdipDeleteGraphics(g);
+    GdipDisposeImage((GpImage *)b);
+}
+
+/* ------------------------------------------------------------------ dashes */
+static void row_bits(GpBitmap *b, INT y, INT n, char *out)
+{
+    for (INT x = 0; x < n; x++) out[x] = pixel(b, x, y) ? '#' : '.';
+    out[n] = 0;
+}
+static void test_dash(void)
+{
+    GpPen *pen = NULL;
+    INT s = -1, n = -1;
+    REAL d[8];
+    EXPECT(GdipCreatePen1(0xff000000, 1, UnitPixel, &pen), Ok);
+    if (!pen) return;
+    EXPECT(GdipGetPenDashStyle(pen, (GpDashStyle *)&s), Ok);
+    CHECK(s == DashStyleSolid);
+    EXPECT(GdipGetPenDashCount(pen, &n), Ok);
+    CHECK(n == 0);
+    EXPECT(GdipSetPenDashStyle(pen, 6), InvalidParameter);
+    EXPECT(GdipSetPenDashStyle(pen, -1), InvalidParameter);
+    EXPECT(GdipSetPenDashStyle(pen, DashStyleDashDot), Ok);
+    EXPECT(GdipGetPenDashCount(pen, &n), Ok);
+    CHECK(n == 4);
+    EXPECT(GdipGetPenDashArray(pen, d, 4), Ok);
+    CHECK(d[0] == 3 && d[1] == 1 && d[2] == 1 && d[3] == 1);
+    /* the array: fewer entries are copied, more are InvalidParameter (Windows) */
+    REAL arr[3] = { 2, 1, 4 }, bad0[2] = { 1, 0 }, badn[2] = { 1, -1 };
+    EXPECT(GdipSetPenDashArray(pen, arr, 0), InvalidParameter);
+    EXPECT(GdipSetPenDashArray(pen, arr, -1), InvalidParameter);
+    EXPECT(GdipSetPenDashArray(pen, NULL, 2), InvalidParameter);
+    EXPECT(GdipSetPenDashArray(pen, bad0, 2), InvalidParameter);
+    EXPECT(GdipSetPenDashArray(pen, badn, 2), InvalidParameter);
+    EXPECT(GdipGetPenDashStyle(pen, (GpDashStyle *)&s), Ok);
+    CHECK(s == DashStyleDashDot);
+    EXPECT(GdipSetPenDashArray(pen, arr, 3), Ok);
+    EXPECT(GdipGetPenDashStyle(pen, (GpDashStyle *)&s), Ok);
+    CHECK(s == DashStyleCustom);
+    d[1] = -100;
+    EXPECT(GdipGetPenDashArray(pen, d, 1), Ok);
+    CHECK(d[0] == 2 && d[1] == -100);
+    EXPECT(GdipGetPenDashArray(pen, d, 4), InvalidParameter);
+    EXPECT(GdipSetPenDashStyle(pen, DashStyleSolid), Ok);
+    EXPECT(GdipGetPenDashArray(pen, d, 2), InvalidParameter);
+    EXPECT(GdipGetPenDashArray(pen, d, 0), Ok);
+    REAL off = -1;
+    EXPECT(GdipSetPenDashOffset(pen, 1), Ok);
+    EXPECT(GdipGetPenDashOffset(pen, &off), Ok);
+    CHECK(off == 1);
+    EXPECT(GdipSetPenDashOffset(pen, NAN), InvalidParameter);
+    EXPECT(GdipSetPenDashOffset(pen, 0), Ok);
+    DashCap cap = 99;
+    EXPECT(GdipSetPenDashCap197819(pen, 1), InvalidParameter);
+    EXPECT(GdipSetPenDashCap197819(pen, DashCapRound), Ok);
+    EXPECT(GdipGetPenDashCap197819(pen, &cap), Ok);
+    CHECK(cap == DashCapRound);
+    EXPECT(GdipSetPenDashCap197819(pen, DashCapFlat), Ok);
+
+    /* the patterns drawn: a 1 px pen, aliased */
+    GpGraphics *g;
+    GpBitmap *b = draw_bmp(&g);
+    if (!g) { GdipDeletePen(pen); return; }
+    char row[21];
+    static const struct { INT style; REAL offset; const char *want; } cases[] = {
+        { DashStyleSolid, 0, "################...." },
+        { DashStyleDash, 0, "###.###.###.###....." },
+        { DashStyleDot, 0, "#.#.#.#.#.#.#.#....." },
+        { DashStyleDashDot, 0, "###.#.###.#.###....." },
+        { DashStyleDashDotDot, 0, "###.#.#.###.#.#....." },
+        { DashStyleDash, 1, "##.###.###.###.#...." },
+    };
+    for (int i = 0; i < (int)(sizeof cases / sizeof cases[0]); i++) {
+        EXPECT(GdipGraphicsClear(g, 0), Ok);
+        EXPECT(GdipSetPenDashStyle(pen, cases[i].style), Ok);
+        EXPECT(GdipSetPenDashOffset(pen, cases[i].offset), Ok);
+        EXPECT(GdipDrawLine(g, pen, 0, 2, 16, 2), Ok);
+        row_bits(b, 2, 20, row);
+        if (strcmp(row, cases[i].want)) { printf("FAIL line %d: dash case %d: %s, want %s\n", __LINE__, i, row, cases[i].want); fails++; }
+    }
+    /* custom, an odd count repeats with on and off swapped */
+    EXPECT(GdipGraphicsClear(g, 0), Ok);
+    EXPECT(GdipSetPenDashOffset(pen, 0), Ok);
+    REAL odd[1] = { 2 };
+    EXPECT(GdipSetPenDashArray(pen, odd, 1), Ok);
+    EXPECT(GdipDrawLine(g, pen, 0, 2, 16, 2), Ok);
+    row_bits(b, 2, 20, row);
+    CHECK(!strcmp(row, "##..##..##..##......"));
+    /* a dashed rectangle outline has gaps */
+    EXPECT(GdipGraphicsClear(g, 0), Ok);
+    EXPECT(GdipSetPenDashStyle(pen, DashStyleDash), Ok);
+    EXPECT(GdipDrawRectangle(g, pen, 2, 2, 15, 15), Ok);
+    row_bits(b, 2, 20, row);
+    CHECK(!strcmp(row, "..###.###.###.###..."));
+    /* a microscopic pattern on a long line does not hang */
+    EXPECT(GdipSetPenWidth(pen, 1e-6f), Ok);
+    EXPECT(GdipDrawLine(g, pen, -1e6f, 5, 1e6f, 5), Ok);
+    GdipDeleteGraphics(g);
+    GdipDisposeImage((GpImage *)b);
+    GdipDeletePen(pen);
+}
+
+/* ------------------------------------------------------------------ regions */
+static void check_scans_(GpRegion *r, const GpRectF *want, INT n, int line)
+{
+    GpMatrix *m = NULL;
+    GdipCreateMatrix(&m);
+    UINT c = 0;
+    INT ic = -1;
+    GpRectF got[16];
+    EXPECT(GdipGetRegionScansCount(r, &c, m), Ok);
+    EXPECT(GdipGetRegionScans(r, NULL, &ic, m), Ok);
+    if ((INT)c != n || ic != n || n > 16) { printf("FAIL line %d: %u scans, want %d\n", line, c, n); fails++; GdipDeleteMatrix(m); return; }
+    EXPECT(GdipGetRegionScans(r, got, &ic, m), Ok);
+    for (INT i = 0; i < n; i++)
+        if (got[i].X != want[i].X || got[i].Y != want[i].Y || got[i].Width != want[i].Width || got[i].Height != want[i].Height) {
+            printf("FAIL line %d: scan %d = %g,%g %gx%g, want %g,%g %gx%g\n", line, i, got[i].X, got[i].Y, got[i].Width, got[i].Height,
+                   want[i].X, want[i].Y, want[i].Width, want[i].Height);
+            fails++;
+        }
+    GdipDeleteMatrix(m);
+}
+#define check_scans(r, w) check_scans_(r, w, (INT)(sizeof(w) / sizeof(w[0])), __LINE__)
+
+static BOOL vis(GpRegion *r, REAL x, REAL y)
+{
+    BOOL v = 2;
+    EXPECT(GdipIsVisibleRegionPoint(r, x, y, NULL, &v), Ok);
+    return v;
+}
+
+static void test_regions(void)
+{
+    GpRegion *r = NULL, *r2 = NULL;
+    GpMatrix *m = NULL;
+    UINT c;
+    INT ic;
+    EXPECT(GdipCreateRegion(NULL), InvalidParameter);
+    EXPECT(GdipCreateRegion(&r), Ok);
+    EXPECT(GdipCreateMatrix(&m), Ok);
+    if (!r || !m) return;
+    EXPECT(GdipGetRegionScansCount(NULL, &c, m), InvalidParameter);
+    EXPECT(GdipGetRegionScansCount(r, NULL, m), InvalidParameter);
+    EXPECT(GdipGetRegionScansCount(r, &c, NULL), InvalidParameter);
+    EXPECT(GdipGetRegionScans(r, NULL, NULL, m), InvalidParameter);
+    /* infinite */
+    static const GpRectF inf[] = { { -4194304, -4194304, 8388608, 8388608 } };
+    check_scans(r, inf);
+    GpRect si[1];
+    EXPECT(GdipGetRegionScansI(r, si, &ic, m), Ok);
+    CHECK(ic == 1 && si[0].X == -0x400000 && si[0].Width == 0x800000);
+    /* empty */
+    EXPECT(GdipSetEmpty(r), Ok);
+    EXPECT(GdipGetRegionScansCount(r, &c, m), Ok);
+    CHECK(c == 0);
+    /* union of two touching squares: one scan per band */
+    GpRectF a = { 0, 0, 5, 5 }, bb = { 5, 5, 5, 5 };
+    EXPECT(GdipCombineRegionRect(r, &a, CombineModeReplace), Ok);
+    EXPECT(GdipCombineRegionRect(r, &bb, CombineModeUnion), Ok);
+    static const GpRectF uni[] = { { 0, 0, 5, 5 }, { 5, 5, 5, 5 } };
+    check_scans(r, uni);
+    EXPECT(GdipCombineRegionRect(r, &bb, 6), InvalidParameter);
+    EXPECT(GdipCombineRegionRect(r, &bb, -1), InvalidParameter);
+    EXPECT(GdipCombineRegionRect(r, NULL, CombineModeUnion), InvalidParameter);
+    /* infinite minus a pixel: four scans (Windows) */
+    EXPECT(GdipSetInfinite(r), Ok);
+    GpRectF px = { 0, 0, 1, 1 };
+    EXPECT(GdipCombineRegionRect(r, &px, CombineModeExclude), Ok);
+    static const GpRectF exinf[] = { { -4194304, -4194304, 8388608, 4194304 }, { -4194304, 0, 4194304, 1 }, { 1, 0, 4194303, 1 }, { -4194304, 1, 8388608, 4194303 } };
+    check_scans(r, exinf);
+    /* rounding: pixels whose top left corner is inside, coordinates to 1/16 */
+    static const struct { GpRectF in, scan; } rnd[] = {
+        { { 1.1f, 2.1f, 3.85f, 4.85f }, { 2, 3, 3, 4 } },
+        { { 1, 1, 1.5f, 1.5f }, { 1, 1, 2, 2 } },
+        { { 1.01f, 1.01f, 1.5f, 1.5f }, { 1, 1, 2, 2 } },
+        { { 1.5f, 1.5f, 1.5f, 1.5f }, { 2, 2, 1, 1 } },
+    };
+    for (int i = 0; i < 4; i++) {
+        EXPECT(GdipCombineRegionRect(r, &rnd[i].in, CombineModeReplace), Ok);
+        check_scans_(r, &rnd[i].scan, 1, __LINE__);
+    }
+
+    /* the combine truth table: A = (0,0)-(4,4), B = (2,2)-(6,6); points only in A, in both, only in B, in neither */
+    GpRectF ra = { 0, 0, 4, 4 }, rb = { 2, 2, 4, 4 };
+    static const BOOL truth[6][4] = {
+        { 0, 1, 1, 0 },   /* Replace */
+        { 0, 1, 0, 0 },   /* Intersect */
+        { 1, 1, 1, 0 },   /* Union */
+        { 1, 0, 1, 0 },   /* Xor */
+        { 1, 0, 0, 0 },   /* Exclude */
+        { 0, 0, 1, 0 },   /* Complement */
+    };
+    static const UINT nscans[6] = { 1, 1, 3, 4, 2, 2 };
+    GpPath *pb = NULL;
+    EXPECT(GdipCreatePath(FillModeAlternate, &pb), Ok);
+    EXPECT(GdipAddPathRectangle(pb, 2, 2, 4, 4), Ok);
+    for (int mode = 0; mode < 6; mode++) {
+        for (int kind = 0; kind < 3; kind++) {   /* B as a rect, a path, a region */
+            EXPECT(GdipCombineRegionRect(r, &ra, CombineModeReplace), Ok);
+            if (kind == 0) EXPECT(GdipCombineRegionRect(r, &rb, mode), Ok);
+            else if (kind == 1) EXPECT(GdipCombineRegionPath(r, pb, mode), Ok);
+            else {
+                GpRegion *t = NULL;
+                EXPECT(GdipCreateRegionRect(&rb, &t), Ok);
+                EXPECT(GdipCombineRegionRegion(r, t, mode), Ok);
+                GdipDeleteRegion(t);
+            }
+            BOOL got[4] = { vis(r, 1, 1), vis(r, 3, 3), vis(r, 5, 5), vis(r, 7, 1) };
+            if (memcmp(got, truth[mode], sizeof got)) { printf("FAIL line %d: mode %d kind %d: %d%d%d%d\n", __LINE__, mode, kind, got[0], got[1], got[2], got[3]); fails++; }
+            EXPECT(GdipGetRegionScansCount(r, &c, m), Ok);
+            if (c != nscans[mode]) { printf("FAIL line %d: mode %d kind %d: %u scans, want %u\n", __LINE__, mode, kind, c, nscans[mode]); fails++; }
+        }
+    }
+    /* the infinite region combined */
+    EXPECT(GdipSetInfinite(r), Ok);
+    EXPECT(GdipCombineRegionRect(r, &ra, CombineModeComplement), Ok);
+    EXPECT(GdipGetRegionScansCount(r, &c, m), Ok);
+    CHECK(c == 0);
+    EXPECT(GdipSetInfinite(r), Ok);
+    EXPECT(GdipCombineRegionRect(r, &ra, CombineModeXor), Ok);
+    CHECK(!vis(r, 1, 1) && vis(r, 100, 100) && vis(r, -1e6f, 5));
+
+    /* bounds: exact floats, transforms of the graphics ignored, empty is zero */
+    GpGraphics *g;
+    GpBitmap *bmp = draw_bmp(&g);
+    GpRectF bd;
+    GpRectF fr = { 0.125f, 1.125f, 2.125f, 3.125f };
+    EXPECT(GdipCombineRegionRect(r, &fr, CombineModeReplace), Ok);
+    EXPECT(GdipGetRegionBounds(r, NULL, &bd), InvalidParameter);
+    EXPECT(GdipGetRegionBounds(r, g, NULL), InvalidParameter);
+    EXPECT(GdipScaleWorldTransform(g, 2, 2, MatrixOrderPrepend), Ok);
+    EXPECT(GdipGetRegionBounds(r, g, &bd), Ok);
+    CHECK(bd.X == 0.125f && bd.Y == 1.125f && bd.Width == 2.125f && bd.Height == 3.125f);
+    EXPECT(GdipResetWorldTransform(g), Ok);
+    EXPECT(GdipSetInfinite(r), Ok);
+    EXPECT(GdipGetRegionBounds(r, g, &bd), Ok);
+    CHECK(bd.X == -4194304 && bd.Width == 8388608);
+    EXPECT(GdipSetEmpty(r), Ok);
+    bd.X = 5;
+    EXPECT(GdipGetRegionBounds(r, g, &bd), Ok);
+    CHECK(bd.X == 0 && bd.Y == 0 && bd.Width == 0 && bd.Height == 0);
+
+    /* IsEmpty / IsInfinite need a graphics */
+    BOOL res = 2;
+    EXPECT(GdipIsEmptyRegion(r, NULL, &res), InvalidParameter);
+    EXPECT(GdipIsInfiniteRegion(r, NULL, &res), InvalidParameter);
+    EXPECT(GdipIsEmptyRegion(r, g, &res), Ok);
+    CHECK(res == TRUE);
+    EXPECT(GdipSetInfinite(r), Ok);
+    EXPECT(GdipIsInfiniteRegion(r, g, &res), Ok);
+    CHECK(res == TRUE);
+    EXPECT(GdipIsEmptyRegion(r, g, &res), Ok);
+    CHECK(res == FALSE);
+    GpRectF d1 = { 0, 0, 2, 2 }, d2 = { 5, 5, 2, 2 };
+    EXPECT(GdipCombineRegionRect(r, &d1, CombineModeReplace), Ok);
+    EXPECT(GdipCombineRegionRect(r, &d2, CombineModeIntersect), Ok);
+    EXPECT(GdipIsEmptyRegion(r, g, &res), Ok);
+    CHECK(res == TRUE);
+
+    /* points round to pixels; through the graphics' transform */
+    GpRectF vr = { 10, 20, 30, 40 };
+    EXPECT(GdipCombineRegionRect(r, &vr, CombineModeReplace), Ok);
+    CHECK(!vis(r, 9.25f, 19.25f) && vis(r, 9.5f, 19.5f) && vis(r, 10, 20) && vis(r, 39.4f, 59.4f) && !vis(r, 40, 60));
+    CHECK(!vis(r, NAN, 30) && !vis(r, 1e30f, 30));
+    EXPECT(GdipIsVisibleRegionPoint(NULL, 0, 0, NULL, &res), InvalidParameter);
+    EXPECT(GdipIsVisibleRegionPoint(r, 0, 0, NULL, NULL), InvalidParameter);
+    EXPECT(GdipIsVisibleRegionRect(r, 0, 0, 10.4f, 10, NULL, &res), Ok);
+    CHECK(!res);
+    EXPECT(GdipIsVisibleRegionRect(r, 0, 0, 11, 21, NULL, &res), Ok);
+    CHECK(res);
+    EXPECT(GdipIsVisibleRegionRect(r, 15, 25, 0, 5, NULL, &res), Ok);
+    CHECK(!res);
+
+    /* transforms keep shapes exact: a square rotated 45 degrees about its centre is a diamond */
+    GpRectF sq = { -10, -10, 20, 20 };
+    EXPECT(GdipCombineRegionRect(r, &sq, CombineModeReplace), Ok);
+    GpMatrix *rot = NULL;
+    EXPECT(GdipCreateMatrix(&rot), Ok);
+    EXPECT(GdipRotateMatrix(rot, 45, MatrixOrderAppend), Ok);
+    EXPECT(GdipTransformRegion(r, NULL), InvalidParameter);
+    EXPECT(GdipTransformRegion(r, rot), Ok);
+    CHECK(vis(r, 0, 13) && !vis(r, 9, 9) && vis(r, 13, 0));
+    EXPECT(GdipTranslateRegion(r, 100, 0), Ok);
+    CHECK(vis(r, 113, 0) && !vis(r, 13, 0));
+    EXPECT(GdipTranslateRegionI(NULL, 1, 1), InvalidParameter);
+    GdipDeleteMatrix(rot);
+
+    /* equality, clones */
+    EXPECT(GdipCloneRegion(r, &r2), Ok);
+    EXPECT(GdipIsEqualRegion(r, r2, g, &res), Ok);
+    CHECK(res);
+    EXPECT(GdipTranslateRegion(r2, 1, 0), Ok);
+    EXPECT(GdipIsEqualRegion(r, r2, g, &res), Ok);
+    CHECK(!res);
+    CHECK(vis(r, 113, 0) && vis(r2, 114, 0));   /* the clone is independent */
+
+    /* HRGNs: an infinite region has none, rect regions round-trip */
+    HRGN h = (HRGN)0xdeadbeef;
+    EXPECT(GdipSetInfinite(r), Ok);
+    EXPECT(GdipGetRegionHRgn(r, NULL, &h), Ok);
+    CHECK(h == NULL);
+    EXPECT(GdipGetRegionHRgn(r, NULL, NULL), InvalidParameter);
+    GpRectF hr = { 10, 11, 10, 10 };
+    EXPECT(GdipCombineRegionRect(r, &hr, CombineModeReplace), Ok);
+    EXPECT(GdipGetRegionHRgn(r, NULL, &h), Ok);
+    RECT box = { 0 };
+    if (h) { CHECK(GetRgnBox(h, &box) == SIMPLEREGION && box.left == 10 && box.top == 11 && box.right == 20 && box.bottom == 21); }
+    EXPECT(GdipScaleWorldTransform(g, 2, 2, MatrixOrderPrepend), Ok);
+    HRGN h2 = NULL;
+    EXPECT(GdipGetRegionHRgn(r, g, &h2), Ok);
+    if (h2) { CHECK(GetRgnBox(h2, &box) == SIMPLEREGION && box.left == 20 && box.top == 22 && box.right == 40 && box.bottom == 42); DeleteObject(h2); }
+    EXPECT(GdipResetWorldTransform(g), Ok);
+    GpRegion *fromh = NULL;
+    HRGN two = CreateRectRgn(0, 0, 5, 5), other = CreateRectRgn(10, 0, 15, 5);
+    CombineRgn(two, two, other, RGN_OR);
+    EXPECT(GdipCreateRegionHrgn(two, &fromh), Ok);
+    if (fromh) { CHECK(vis(fromh, 2, 2) && !vis(fromh, 7, 2) && vis(fromh, 12, 2)); GdipDeleteRegion(fromh); }
+    EXPECT(GdipCreateRegionHrgn(NULL, &fromh), InvalidParameter);
+    EXPECT(GdipCreateRegionHrgn((HRGN)0x1234, &fromh), InvalidParameter);
+    DeleteObject(two);
+    DeleteObject(other);
+    EXPECT(GdipSetEmpty(r), Ok);
+    HRGN he = NULL;
+    EXPECT(GdipGetRegionHRgn(r, NULL, &he), Ok);
+    if (he) { CHECK(GetRgnBox(he, &box) == NULLREGION); DeleteObject(he); }
+    if (h) DeleteObject(h);
+
+    /* FillRegion: the same pixels as the scans (Windows: no antialiasing) */
+    GpSolidFill *white = NULL;
+    EXPECT(GdipCreateSolidFill(0xffffffff, &white), Ok);
+    EXPECT(GdipSetSmoothingMode(g, SmoothingModeAntiAlias), Ok);
+    GpRectF fill = { 1.1f, 2.1f, 3.85f, 4.85f };
+    EXPECT(GdipCombineRegionRect(r, &fill, CombineModeReplace), Ok);
+    EXPECT(GdipGraphicsClear(g, 0), Ok);
+    EXPECT(GdipFillRegion(g, (GpBrush *)white, r), Ok);
+    CHECK(pixel(bmp, 2, 3) == 0xffffffff && pixel(bmp, 4, 6) == 0xffffffff && pixel(bmp, 1, 3) == 0 && pixel(bmp, 5, 3) == 0 && pixel(bmp, 2, 2) == 0 && pixel(bmp, 2, 7) == 0);
+    CHECK(count_set(bmp, 20, 20) == 12);
+    EXPECT(GdipFillRegion(g, NULL, r), InvalidParameter);
+    EXPECT(GdipFillRegion(g, (GpBrush *)white, NULL), InvalidParameter);
+    EXPECT(GdipSetInfinite(r), Ok);
+    EXPECT(GdipFillRegion(g, (GpBrush *)white, r), Ok);
+    CHECK(count_set(bmp, 20, 20) == 400);
+    GdipDeleteBrush((GpBrush *)white);
+    GdipDeleteRegion(r2);
+    GdipDeletePath(pb);
+    GdipDeleteRegion(r);
+    EXPECT(GdipDeleteRegion(NULL), InvalidParameter);
+    GdipDeleteMatrix(m);
+    GdipDeleteGraphics(g);
+    GdipDisposeImage((GpImage *)bmp);
+}
+
+/* ------------------------------------------------------------------ clipping */
+static void test_clip(void)
+{
+    GpGraphics *g;
+    GpBitmap *b = draw_bmp(&g);
+    if (!g) return;
+    BOOL res;
+    /* every combine mode, checked by Clear: A = (2,2)-(8,8), B = (5,5)-(11,11) */
+    static const struct { INT mode; BOOL a, ab, bb, none; } modes[] = {
+        { CombineModeReplace, 0, 1, 1, 0 }, { CombineModeIntersect, 0, 1, 0, 0 }, { CombineModeUnion, 1, 1, 1, 0 },
+        { CombineModeXor, 1, 0, 1, 0 }, { CombineModeExclude, 1, 0, 0, 0 }, { CombineModeComplement, 0, 0, 1, 0 },
+    };
+    for (int i = 0; i < 6; i++) {
+        EXPECT(GdipResetClip(g), Ok);
+        EXPECT(GdipGraphicsClear(g, 0), Ok);
+        EXPECT(GdipSetClipRectI(g, 2, 2, 6, 6, CombineModeReplace), Ok);
+        EXPECT(GdipSetClipRectI(g, 5, 5, 6, 6, modes[i].mode), Ok);
+        EXPECT(GdipGraphicsClear(g, 0xffffffff), Ok);
+        BOOL got[4] = { pixel(b, 3, 3) != 0, pixel(b, 6, 6) != 0, pixel(b, 9, 9) != 0, pixel(b, 15, 2) != 0 };
+        if (got[0] != modes[i].a || got[1] != modes[i].ab || got[2] != modes[i].bb || got[3] != modes[i].none) {
+            printf("FAIL line %d: clip mode %d: %d%d%d%d\n", __LINE__, modes[i].mode, got[0], got[1], got[2], got[3]);
+            fails++;
+        }
+    }
+    EXPECT(GdipSetClipRectI(g, 0, 0, 1, 1, 6), InvalidParameter);
+    EXPECT(GdipSetClipRectI(NULL, 0, 0, 1, 1, 0), InvalidParameter);
+    /* exclude from the infinite clip: everything but the rect */
+    EXPECT(GdipResetClip(g), Ok);
+    EXPECT(GdipGraphicsClear(g, 0), Ok);
+    EXPECT(GdipSetClipRectI(g, 5, 5, 10, 10, CombineModeExclude), Ok);
+    GpSolidFill *red = NULL;
+    EXPECT(GdipCreateSolidFill(0xffff0000, &red), Ok);
+    EXPECT(GdipFillRectangleI(g, (GpBrush *)red, 0, 0, 20, 20), Ok);
+    CHECK(pixel(b, 4, 4) == 0xffff0000 && pixel(b, 5, 5) == 0 && pixel(b, 14, 14) == 0 && pixel(b, 15, 15) == 0xffff0000);
+    CHECK(count_set(b, 20, 20) == 300);
+
+    /* a rotated clip (world transform at SetClipRect time) is the rotated square, also for DrawImage and fills */
+    EXPECT(GdipResetClip(g), Ok);
+    EXPECT(GdipGraphicsClear(g, 0), Ok);
+    EXPECT(GdipTranslateWorldTransform(g, 10, 10, MatrixOrderAppend), Ok);
+    EXPECT(GdipRotateWorldTransform(g, 45, MatrixOrderPrepend), Ok);
+    EXPECT(GdipSetClipRect(g, -5, -5, 10, 10, CombineModeReplace), Ok);
+    EXPECT(GdipResetWorldTransform(g), Ok);
+    EXPECT(GdipFillRectangleI(g, (GpBrush *)red, 0, 0, 20, 20), Ok);
+    CHECK(pixel(b, 10, 10) == 0xffff0000 && pixel(b, 10, 16) == 0xffff0000 && pixel(b, 5, 5) == 0 && pixel(b, 15, 15) == 0 && pixel(b, 10, 18) == 0);
+    /* the clip stays in device space: GetClip reports it in world coordinates */
+    GpRegion *r = NULL;
+    EXPECT(GdipCreateRegion(&r), Ok);
+    EXPECT(GdipTranslateWorldTransform(g, 100, 0, MatrixOrderAppend), Ok);
+    EXPECT(GdipGetClip(g, r), Ok);
+    CHECK(vis(r, -90, 10) && !vis(r, 10, 10));
+    EXPECT(GdipGetClip(g, NULL), InvalidParameter);
+    EXPECT(GdipResetWorldTransform(g), Ok);
+
+    /* bounds */
+    GpRectF bd;
+    EXPECT(GdipResetClip(g), Ok);
+    EXPECT(GdipGetClipBounds(g, &bd), Ok);
+    CHECK(bd.X == -4194304 && bd.Width == 8388608);
+    EXPECT(GdipSetClipRect(g, 2.5f, 3, 4, 5, CombineModeReplace), Ok);
+    EXPECT(GdipGetClipBounds(g, &bd), Ok);
+    CHECK(bd.X == 2.5f && bd.Y == 3 && bd.Width == 4 && bd.Height == 5);
+    EXPECT(GdipScaleWorldTransform(g, 2, 2, MatrixOrderAppend), Ok);
+    EXPECT(GdipGetClipBounds(g, &bd), Ok);
+    CHECK(bd.X == 1.25f && bd.Width == 2);
+    EXPECT(GdipResetWorldTransform(g), Ok);
+    EXPECT(GdipSetClipRectI(g, -5, -5, 10, 10, CombineModeReplace), Ok);
+    EXPECT(GdipGetVisibleClipBounds(g, &bd), Ok);
+    CHECK(bd.X == 0 && bd.Y == 0 && bd.Width == 5 && bd.Height == 5);
+    GpRect bi;
+    EXPECT(GdipGetVisibleClipBoundsI(g, &bi), Ok);
+    CHECK(bi.X == 0 && bi.Width == 5);
+    EXPECT(GdipGetClipBounds(g, NULL), InvalidParameter);
+
+    /* empty clips, visibility */
+    EXPECT(GdipIsClipEmpty(g, &res), Ok);
+    CHECK(!res);
+    EXPECT(GdipIsVisibleClipEmpty(g, &res), Ok);
+    CHECK(!res);
+    EXPECT(GdipIsVisiblePoint(g, 2, 2, &res), Ok);
+    CHECK(res);
+    EXPECT(GdipIsVisiblePoint(g, 6, 2, &res), Ok);
+    CHECK(!res);
+    EXPECT(GdipIsVisiblePoint(g, -2, -2, &res), Ok);   /* in the clip, outside the bitmap */
+    CHECK(!res);
+    EXPECT(GdipIsVisibleRect(g, 4, 4, 5, 5, &res), Ok);
+    CHECK(res);
+    EXPECT(GdipIsVisibleRect(g, 6, 6, 5, 5, &res), Ok);
+    CHECK(!res);
+    EXPECT(GdipIsVisiblePoint(g, 0, 0, NULL), InvalidParameter);
+    EXPECT(GdipSetClipRectI(g, 30, 30, 5, 5, CombineModeReplace), Ok);
+    EXPECT(GdipIsClipEmpty(g, &res), Ok);
+    CHECK(!res);
+    EXPECT(GdipIsVisibleClipEmpty(g, &res), Ok);
+    CHECK(res);
+    EXPECT(GdipSetClipRectI(g, 0, 0, 5, 5, CombineModeIntersect), Ok);
+    EXPECT(GdipIsClipEmpty(g, &res), Ok);
+    CHECK(res);
+    EXPECT(GdipGraphicsClear(g, 0xffffffff), Ok);   /* draws nothing */
+
+    /* TranslateClip in world units; Save/Restore keeps the clip */
+    EXPECT(GdipSetClipRectI(g, 0, 0, 2, 2, CombineModeReplace), Ok);
+    EXPECT(GdipScaleWorldTransform(g, 2, 2, MatrixOrderAppend), Ok);
+    EXPECT(GdipTranslateClip(g, 5, 0), Ok);
+    EXPECT(GdipResetWorldTransform(g), Ok);
+    EXPECT(GdipIsVisiblePoint(g, 10, 1, &res), Ok);
+    CHECK(res);
+    EXPECT(GdipIsVisiblePoint(g, 1, 1, &res), Ok);
+    CHECK(!res);
+    GraphicsState state;
+    EXPECT(GdipSaveGraphics(g, &state), Ok);
+    EXPECT(GdipResetClip(g), Ok);
+    EXPECT(GdipRestoreGraphics(g, state), Ok);
+    EXPECT(GdipIsVisiblePoint(g, 1, 1, &res), Ok);
+    CHECK(!res);
+
+    /* path, region and HRGN clips */
+    GpPath *p = NULL;
+    EXPECT(GdipCreatePath(FillModeAlternate, &p), Ok);
+    EXPECT(GdipAddPathEllipse(p, 0, 0, 20, 20), Ok);
+    EXPECT(GdipSetClipPath(g, p, CombineModeReplace), Ok);
+    EXPECT(GdipSetClipPath(g, NULL, CombineModeReplace), InvalidParameter);
+    EXPECT(GdipGraphicsClear(g, 0), Ok);
+    EXPECT(GdipFillRectangleI(g, (GpBrush *)red, 0, 0, 20, 20), Ok);
+    CHECK(pixel(b, 10, 10) == 0xffff0000 && pixel(b, 0, 0) == 0 && pixel(b, 19, 19) == 0 && pixel(b, 0, 10) == 0xffff0000);
+    GpRectF rr = { 0, 0, 3, 3 };
+    EXPECT(GdipCombineRegionRect(r, &rr, CombineModeReplace), Ok);
+    EXPECT(GdipSetClipRegion(g, r, CombineModeUnion), Ok);
+    EXPECT(GdipIsVisiblePoint(g, 0, 0, &res), Ok);
+    CHECK(res);
+    HRGN h = CreateRectRgn(15, 15, 20, 20);
+    EXPECT(GdipSetClipHrgn(g, h, CombineModeReplace), Ok);
+    EXPECT(GdipSetClipHrgn(g, NULL, CombineModeReplace), InvalidParameter);
+    DeleteObject(h);
+    EXPECT(GdipIsVisiblePoint(g, 16, 16, &res), Ok);
+    CHECK(res);
+    EXPECT(GdipIsVisiblePoint(g, 10, 10, &res), Ok);
+    CHECK(!res);
+    GpGraphics *g2;
+    GpBitmap *b2 = draw_bmp(&g2);
+    if (g2) {
+        EXPECT(GdipSetClipGraphics(g2, g, CombineModeReplace), Ok);
+        EXPECT(GdipIsVisiblePoint(g2, 10, 10, &res), Ok);
+        CHECK(!res);
+        GdipDeleteGraphics(g2);
+    }
+    if (b2) GdipDisposeImage((GpImage *)b2);
+    /* text and images are clipped too */
+    EXPECT(GdipResetClip(g), Ok);
+    EXPECT(GdipGraphicsClear(g, 0), Ok);
+    EXPECT(GdipSetClipRectI(g, 0, 0, 5, 20, CombineModeReplace), Ok);
+    GpBitmap *src = new_bitmap(20, 20, PixelFormat32bppARGB);
+    GpGraphics *gs = NULL;
+    if (src && GdipGetImageGraphicsContext((GpImage *)src, &gs) == Ok) { GdipGraphicsClear(gs, 0xff00ff00); GdipDeleteGraphics(gs); }
+    EXPECT(GdipDrawImageI(g, (GpImage *)src, 0, 0), Ok);
+    CHECK(pixel(b, 4, 4) == 0xff00ff00 && pixel(b, 5, 4) == 0);
+    if (src) GdipDisposeImage((GpImage *)src);
+    GdipDeletePath(p);
+    GdipDeleteRegion(r);
+    GdipDeleteBrush((GpBrush *)red);
+    GdipDeleteGraphics(g);
+    GdipDisposeImage((GpImage *)b);
+}
+
+/* ------------------------------------------------------------------ bounded work (review 239) */
+typedef struct { DWORD cb, PageFaultCount; SIZE_T PeakWorkingSetSize, WorkingSetSize, a, b, c, d, e, f; } pmc_t;
+static SIZE_T rss(void)
+{
+    static BOOL (WINAPI *get)(HANDLE, pmc_t *, DWORD);
+    if (!get) get = (BOOL (WINAPI *)(HANDLE, pmc_t *, DWORD))(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "K32GetProcessMemoryInfo");
+    pmc_t m = { sizeof m };
+    return get && get(GetCurrentProcess(), &m, sizeof m) ? m.WorkingSetSize : 0;
+}
+/* runs fn on a thread with a stack of stack bytes. A watchdog: a call still running after ms is a hang (the process
+ * exits with a FAIL line, a stuck loop cannot be stopped). Returns the peak working-set growth seen meanwhile. */
+static SIZE_T run_bounded_(LPTHREAD_START_ROUTINE fn, void *arg, SIZE_T stack, DWORD ms, int line)
+{
+    SIZE_T base = rss(), peak = base;
+    DWORD start = GetTickCount(), code = 1;
+    HANDLE t = CreateThread(NULL, stack, fn, arg, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (!t) { printf("FAIL line %d: CreateThread %lu\n", line, GetLastError()); fails++; return 0; }
+    while (WaitForSingleObject(t, 10) == WAIT_TIMEOUT) {
+        SIZE_T r = rss();
+        if (r > peak) peak = r;
+        if (GetTickCount() - start > ms) { printf("FAIL line %d: still running after %lu ms (a hang)\n", line, ms); ExitProcess(1); }
+    }
+    GetExitCodeThread(t, &code);
+    CloseHandle(t);
+    printf("gdiplus: bounded run (line %d): %lu ms, +%lu MB\n", line, GetTickCount() - start, (unsigned long)((peak - base) >> 20));
+    if (code) { printf("FAIL line %d: thread exit code %lu\n", line, code); fails++; }
+    return peak - base;
+}
+#define run_bounded(fn, arg, stack, ms) run_bounded_(fn, arg, stack, ms, __LINE__)
+
+/* H1: huge finite start angles hung arc_beziers (the double parameter stopped advancing near 1e18 degrees) */
+static DWORD WINAPI huge_arcs(void *arg)
+{
+    static const REAL starts[] = { 1.2e18f, 1.5e18f, 2e18f, 4.4e18f, -2e18f, FLT_MAX, -FLT_MAX };
+    static const REAL sweeps[] = { 360, -360, 300, 1e30f };
+    GpPath *p = NULL, *ref = NULL;
+    GpBitmap *b = NULL;
+    GpGraphics *g = NULL;
+    GpPen *pen = NULL;
+    GpSolidFill *br = NULL;
+    INT n, nref;
+    (void)arg;
+    EXPECT(GdipCreatePath(FillModeAlternate, &p), Ok);
+    EXPECT(GdipCreatePath(FillModeAlternate, &ref), Ok);
+    EXPECT(GdipCreateBitmapFromScan0(16, 16, 0, PixelFormat32bppARGB, NULL, &b), Ok);
+    EXPECT(GdipGetImageGraphicsContext((GpImage *)b, &g), Ok);
+    EXPECT(GdipCreatePen1(0xff000000, 1, UnitPixel, &pen), Ok);
+    EXPECT(GdipCreateSolidFill(0xff000000, &br), Ok);
+    if (!p || !ref || !g || !pen || !br) return 1;
+    for (size_t i = 0; i < sizeof(starts) / sizeof(starts[0]); i++)
+        for (size_t j = 0; j < sizeof(sweeps) / sizeof(sweeps[0]); j++) {
+            REAL st = starts[i], sw = sweeps[j];
+            EXPECT(GdipResetPath(p), Ok);
+            EXPECT(GdipAddPathArc(p, 0, 0, 10, 10, st, sw), Ok);
+            EXPECT(GdipGetPointCount(p, &n), Ok);
+            /* the same arc as from the start reduced to one turn */
+            EXPECT(GdipResetPath(ref), Ok);
+            EXPECT(GdipAddPathArc(ref, 0, 0, 10, 10, fmodf(st, 360), sw), Ok);
+            EXPECT(GdipGetPointCount(ref, &nref), Ok);
+            CHECK(n == nref);
+            if (fabsf(sw) >= 360) CHECK(n == 13);
+            EXPECT(GdipResetPath(p), Ok);
+            EXPECT(GdipAddPathPie(p, 0, 0, 10, 10, st, sw), Ok);
+            EXPECT(GdipGetPointCount(p, &n), Ok);
+            CHECK(n > 0 && n <= 14);
+            EXPECT(GdipDrawArc(g, pen, 1, 1, 12, 12, st, sw), Ok);
+            EXPECT(GdipDrawPie(g, pen, 1, 1, 12, 12, st, sw), Ok);
+            EXPECT(GdipFillPie(g, (GpBrush *)br, 1, 1, 12, 12, st, sw), Ok);
+        }
+    /* the full ellipse from a huge start still fills its middle */
+    EXPECT(GdipGraphicsClear(g, 0), Ok);
+    EXPECT(GdipFillPie(g, (GpBrush *)br, 0, 0, 16, 16, 2e18f, 360), Ok);
+    CHECK(pixel(b, 8, 8) == 0xff000000);
+    GdipDeleteBrush((GpBrush *)br);
+    GdipDeletePen(pen);
+    GdipDeleteGraphics(g);
+    GdipDisposeImage((GpImage *)b);
+    GdipDeletePath(ref);
+    GdipDeletePath(p);
+    return 0;
+}
+
+/* H2: every CombineRegion added a level to a left-deep tree and rasterising, transforming, bounding and deleting
+ * recursed once per level: a stack overflow after a few thousand combines (the region-from-bitmap loop) */
+static DWORD WINAPI deep_region(void *arg)
+{
+    GpRegion *r = NULL, *c = NULL;
+    GpRect rc = { 0, 0, 1, 1 };
+    GpRectF bounds;
+    GpBitmap *b = NULL;
+    GpGraphics *g = NULL;
+    GpSolidFill *br = NULL;
+    GpMatrix *m = NULL;
+    BOOL v;
+    UINT count = 0;
+    HRGN h = NULL;
+    (void)arg;
+    EXPECT(GdipCreateRegionRectI(&rc, &r), Ok);
+    EXPECT(GdipCreateBitmapFromScan0(8, 8, 0, PixelFormat32bppARGB, NULL, &b), Ok);
+    EXPECT(GdipGetImageGraphicsContext((GpImage *)b, &g), Ok);
+    EXPECT(GdipCreateSolidFill(0xff000000, &br), Ok);
+    if (!r || !g || !br) return 1;
+    /* 1000 rows of 100 one-pixel runs, odd rows shifted by one: 100000 combines, 100000 scans */
+    for (INT y = 0; y < 1000; y++)
+        for (INT x = 0; x < 100; x++) {
+            GpRect q = { 2 * x + (y & 1), y, 1, 1 };
+            if (GdipCombineRegionRectI(r, &q, CombineModeUnion) != Ok) { printf("FAIL: combine %d %d\n", x, y); fails++; return 1; }
+        }
+    EXPECT(GdipIsVisibleRegionPointI(r, 2, 0, g, &v), Ok);
+    CHECK(v);
+    EXPECT(GdipIsVisibleRegionPointI(r, 1, 0, g, &v), Ok);
+    CHECK(!v);
+    EXPECT(GdipIsVisibleRegionPointI(r, 1, 1, g, &v), Ok);
+    CHECK(v);
+    EXPECT(GdipIsVisibleRegionPointI(r, 199, 999, g, &v), Ok);
+    CHECK(v);
+    EXPECT(GdipIsEmptyRegion(r, g, &v), Ok);
+    CHECK(!v);
+    GpMatrix *id = NULL;
+    EXPECT(GdipCreateMatrix(&id), Ok);
+    EXPECT(GdipGetRegionScansCount(r, &count, id), Ok);
+    CHECK(count == 100000);
+    GdipDeleteMatrix(id);
+    EXPECT(GdipGetRegionBounds(r, g, &bounds), Ok);
+    CHECK(bounds.X == 0 && bounds.Y == 0 && bounds.Width == 200 && bounds.Height == 1000);
+    /* GetRegionHRgn walks the whole 100001-deep tree; the corner keeps the HRGN small (gdi32's ExtCreateRegion is
+     * quadratic in the rectangle count, a separate issue) */
+    GpRect corner = { 0, 0, 8, 2 };
+    EXPECT(GdipCloneRegion(r, &c), Ok);
+    EXPECT(GdipCombineRegionRectI(c, &corner, CombineModeIntersect), Ok);
+    EXPECT(GdipGetRegionHRgn(c, g, &h), Ok);
+    CHECK(h != NULL);
+    if (h) {
+        RECT rb = { 0 };
+        CHECK(GetRgnBox(h, &rb) == COMPLEXREGION && rb.left == 0 && rb.top == 0 && rb.right == 8 && rb.bottom == 2);
+        CHECK(PtInRegion(h, 2, 0) && !PtInRegion(h, 1, 0) && PtInRegion(h, 1, 1));
+        DeleteObject(h);
+    }
+    EXPECT(GdipDeleteRegion(c), Ok);
+    EXPECT(GdipCloneRegion(r, &c), Ok);
+    EXPECT(GdipIsEqualRegion(r, c, g, &v), Ok);
+    CHECK(v);
+    EXPECT(GdipTranslateRegionI(r, 1, 0), Ok);
+    EXPECT(GdipIsVisibleRegionPointI(r, 3, 0, g, &v), Ok);
+    CHECK(v);
+    EXPECT(GdipIsVisibleRegionPointI(r, 2, 0, g, &v), Ok);
+    CHECK(!v);
+    EXPECT(GdipIsEqualRegion(r, c, g, &v), Ok);
+    CHECK(!v);
+    EXPECT(GdipCreateMatrix2(1, 0, 0, 1, -1, 0, &m), Ok);
+    EXPECT(GdipTransformRegion(r, m), Ok);
+    EXPECT(GdipIsEqualRegion(r, c, g, &v), Ok);
+    CHECK(v);
+    /* as the clip: row 0 has pixels 0, 2, 4, 6 */
+    EXPECT(GdipSetClipRegion(g, r, CombineModeReplace), Ok);
+    EXPECT(GdipFillRectangleI(g, (GpBrush *)br, 0, 0, 8, 8), Ok);
+    CHECK(pixel(b, 0, 0) == 0xff000000 && pixel(b, 1, 0) == 0 && pixel(b, 2, 0) == 0xff000000 && pixel(b, 1, 1) == 0xff000000);
+    EXPECT(GdipResetClip(g), Ok);
+    EXPECT(GdipDeleteRegion(r), Ok);   /* the clone still holds part of the tree */
+    EXPECT(GdipIsVisibleRegionPointI(c, 2, 0, g, &v), Ok);
+    CHECK(v);
+    EXPECT(GdipDeleteRegion(c), Ok);
+    GdipDeleteMatrix(m);
+    GdipDeleteBrush((GpBrush *)br);
+    GdipDeleteGraphics(g);
+    GdipDisposeImage((GpImage *)b);
+    return 0;
+}
+
+/* review 239 R-M1: a mixed 100000-step chain, left-deep (acc.Combine(pixel, mode)) or right-deep (.NET's
+ * `r = new Region(pixel); r.Combine(acc); acc = r`, which once recursed per level), checked pixel by pixel against
+ * a per-step evaluation. Pins the re-association of runs and the operand swaps (Exclude <-> Complement). */
+enum { MW = 200, MH = 1000 };
+static DWORD WINAPI mixed_chain(void *arg)
+{
+    BOOL right = arg != NULL;
+    static BYTE model[MH][MW];
+    GpRegion *acc = NULL;
+    GpRect px = { 0, 0, 1, 1 };
+    GpBitmap *b = NULL;
+    GpGraphics *g = NULL;
+    GpSolidFill *br = NULL;
+    unsigned seed = right ? 7 : 3;
+    memset(model, 0, sizeof model);
+    model[0][0] = 1;
+    EXPECT(GdipCreateRegionRectI(&px, &acc), Ok);
+    EXPECT(GdipCreateBitmapFromScan0(MW, MH, 0, PixelFormat32bppARGB, NULL, &b), Ok);
+    EXPECT(GdipGetImageGraphicsContext((GpImage *)b, &g), Ok);
+    EXPECT(GdipCreateSolidFill(0xff000000, &br), Ok);
+    if (!acc || !g || !br) return 1;
+    /* combine(q, mode): the new pixel set after "acc mode q" (left) or "q mode acc" (right) */
+    for (int i = 0; i < 100002; i++) {
+        GpRect q;
+        int mode;
+        if (i < 100000) {
+            seed = seed * 1103515245u + 12345u;
+            q.X = (INT)((seed >> 8) % MW); seed = seed * 1103515245u + 12345u; q.Y = (INT)((seed >> 8) % MH); q.Width = q.Height = 1;
+            if (i < 60000 || i >= 95000) mode = CombineModeUnion;
+            else if (i < 80000) mode = right ? CombineModeComplement : CombineModeExclude;   /* acc less the pixel */
+            else mode = CombineModeXor;
+        } else if (i == 100000) {   /* the whole area less acc */
+            q.X = 0; q.Y = 0; q.Width = MW; q.Height = MH;
+            mode = right ? CombineModeExclude : CombineModeComplement;
+        } else {
+            q.X = 10; q.Y = 10; q.Width = 150; q.Height = 900;
+            mode = CombineModeIntersect;
+        }
+        GpStatus st;
+        if (right) {
+            GpRegion *fresh = NULL;
+            EXPECT(GdipCreateRegionRectI(&q, &fresh), Ok);
+            if (!fresh) return 1;
+            st = GdipCombineRegionRegion(fresh, acc, mode);
+            GdipDeleteRegion(acc);
+            acc = fresh;
+        } else st = GdipCombineRegionRectI(acc, &q, mode);
+        if (st != Ok) { printf("FAIL: combine %d = %d\n", i, st); fails++; return 1; }
+        if (i < 100000) {
+            BYTE *m = &model[q.Y][q.X];
+            if (mode == CombineModeUnion) *m = 1;
+            else if (mode == CombineModeXor) *m ^= 1;
+            else *m = 0;
+        } else {
+            for (INT y = 0; y < MH; y++)
+                for (INT x = 0; x < MW; x++) {
+                    BOOL inq = x >= q.X && x < q.X + q.Width && y >= q.Y && y < q.Y + q.Height;
+                    model[y][x] = i == 100000 ? inq && !model[y][x] : inq && model[y][x];
+                }
+        }
+    }
+    BOOL v = FALSE;
+    INT probe = 0;
+    for (INT y = 0; y < MH && !probe; y++) for (INT x = 0; x < MW && !probe; x++) if (model[y][x]) probe = y * MW + x + 1;
+    CHECK(probe != 0);
+    if (probe) {
+        EXPECT(GdipIsVisibleRegionPointI(acc, (probe - 1) % MW, (probe - 1) / MW, g, &v), Ok);
+        CHECK(v);
+    }
+    EXPECT(GdipIsVisibleRegionPointI(acc, 5, 5, g, &v), Ok);
+    CHECK(!v);
+    EXPECT(GdipSetClipRegion(g, acc, CombineModeReplace), Ok);
+    EXPECT(GdipFillRectangleI(g, (GpBrush *)br, 0, 0, MW, MH), Ok);
+    EXPECT(GdipResetClip(g), Ok);
+    BitmapData bd;
+    GpRect all = { 0, 0, MW, MH };
+    EXPECT(GdipBitmapLockBits(b, &all, ImageLockModeRead, PixelFormat32bppARGB, &bd), Ok);
+    int bad = 0, first = -1;
+    for (INT y = 0; y < MH; y++)
+        for (INT x = 0; x < MW; x++) {
+            BOOL on = ((const DWORD *)((const BYTE *)bd.Scan0 + (size_t)y * bd.Stride))[x] == 0xff000000;
+            if (on != model[y][x]) { if (first < 0) first = y * MW + x; bad++; }
+        }
+    GdipBitmapUnlockBits(b, &bd);
+    if (bad) { printf("FAIL: %s chain: %d pixels differ, first at %d,%d\n", right ? "right-deep" : "left-deep", bad, first % MW, first / MW); fails++; }
+    EXPECT(GdipDeleteRegion(acc), Ok);
+    GdipDeleteBrush((GpBrush *)br);
+    GdipDeleteGraphics(g);
+    GdipDisposeImage((GpImage *)b);
+    return 0;
+}
+
+/* review 239 L: a region combined with itself (or its clone, which shares the tree) k times was a DAG walked 2^k times */
+static DWORD WINAPI self_combine(void *arg)
+{
+    GpRegion *r = NULL, *c = NULL;
+    GpRect rc = { 2, 3, 4, 5 };
+    GpBitmap *b = NULL;
+    GpGraphics *g = NULL;
+    BOOL v;
+    GpRectF bounds;
+    (void)arg;
+    EXPECT(GdipCreateRegionRectI(&rc, &r), Ok);
+    EXPECT(GdipCreateBitmapFromScan0(8, 8, 0, PixelFormat32bppARGB, NULL, &b), Ok);
+    EXPECT(GdipGetImageGraphicsContext((GpImage *)b, &g), Ok);
+    if (!r || !g) return 1;
+    GpRect q = { 0, 0, 4, 4 };
+    EXPECT(GdipCombineRegionRectI(r, &q, CombineModeXor), Ok);   /* not a plain rectangle */
+    for (int i = 0; i < 64; i++) EXPECT(GdipCombineRegionRegion(r, r, i & 1 ? CombineModeIntersect : CombineModeUnion), Ok);
+    EXPECT(GdipGetRegionBounds(r, g, &bounds), Ok);
+    CHECK(bounds.X == 0 && bounds.Y == 0 && bounds.Width == 6 && bounds.Height == 8);
+    EXPECT(GdipIsVisibleRegionPointI(r, 0, 0, g, &v), Ok);
+    CHECK(v);
+    EXPECT(GdipIsVisibleRegionPointI(r, 2, 3, g, &v), Ok);
+    CHECK(!v);   /* the xor hole */
+    EXPECT(GdipCloneRegion(r, &c), Ok);
+    EXPECT(GdipCombineRegionRegion(c, r, CombineModeExclude), Ok);
+    EXPECT(GdipIsEmptyRegion(c, g, &v), Ok);
+    CHECK(v);
+    GdipDeleteRegion(c);
+    EXPECT(GdipCloneRegion(r, &c), Ok);
+    EXPECT(GdipCombineRegionRegion(c, r, CombineModeXor), Ok);
+    EXPECT(GdipIsEmptyRegion(c, g, &v), Ok);
+    CHECK(v);
+    GdipDeleteRegion(c);
+    EXPECT(GdipCombineRegionRegion(r, r, CombineModeComplement), Ok);
+    EXPECT(GdipIsEmptyRegion(r, g, &v), Ok);
+    CHECK(v);
+    GdipDeleteRegion(r);
+    GdipDeleteGraphics(g);
+    GdipDisposeImage((GpImage *)b);
+    return 0;
+}
+
+/* M1: a microscopic custom dash on a huge line built millions of quads (hundreds of MB, i386 aborted) */
+static DWORD WINAPI micro_dashes(void *arg)
+{
+    GpBitmap *b = NULL;
+    GpGraphics *g = NULL;
+    GpPen *pen = NULL;
+    GpPath *p = NULL;
+    INT n = 0;
+    REAL pat[2] = { 6e-4f, 6e-4f };
+    (void)arg;
+    EXPECT(GdipCreateBitmapFromScan0(64, 64, 0, PixelFormat32bppARGB, NULL, &b), Ok);
+    EXPECT(GdipGetImageGraphicsContext((GpImage *)b, &g), Ok);
+    EXPECT(GdipCreatePen1(0xff000000, 1, UnitPixel, &pen), Ok);
+    EXPECT(GdipCreatePath(FillModeAlternate, &p), Ok);
+    if (!g || !pen || !p) return 1;
+    EXPECT(GdipSetPenDashArray(pen, pat, 2), Ok);
+    EXPECT(GdipDrawLine(g, pen, -1e6f, 5, 1e6f, 5), Ok);
+    EXPECT(GdipDrawLine(g, pen, -1e6f, -1e6f, 1e6f, 1e6f), Ok);
+    EXPECT(GdipDrawLine(g, pen, -1e6f, -3e6f, 1e6f, -3e6f), Ok);   /* entirely off the target */
+    /* a wide pen with round caps: every dash also gets two caps */
+    EXPECT(GdipSetPenWidth(pen, 20), Ok);
+    REAL pat2[2] = { 6e-5f, 6e-5f };   /* times the width: 1.2e-3 px per period */
+    EXPECT(GdipSetPenDashArray(pen, pat2, 2), Ok);
+    EXPECT(GdipSetPenDashCap197819(pen, DashCapRound), Ok);
+    EXPECT(GdipDrawLine(g, pen, -1e6f, 30, 1e6f, 30), Ok);
+    /* 50 figures: the budget is per call, not per figure */
+    for (int i = 0; i < 50; i++) {
+        EXPECT(GdipStartPathFigure(p), Ok);
+        EXPECT(GdipAddPathLine(p, -1e6f, (REAL)i, 1e6f, (REAL)i), Ok);
+    }
+    EXPECT(GdipSetPenWidth(pen, 1), Ok);
+    EXPECT(GdipSetPenDashArray(pen, pat, 2), Ok);
+    EXPECT(GdipDrawPath(g, pen, p), Ok);
+    /* WidenPath has no target: the dashes stay bounded, the rest solid */
+    EXPECT(GdipWidenPath(p, pen, NULL, 0.25f), Ok);
+    EXPECT(GdipGetPointCount(p, &n), Ok);
+    CHECK(n > 0 && n < 8000000);
+    GdipDeletePath(p);
+    GdipDeletePen(pen);
+    GdipDeleteGraphics(g);
+    GdipDisposeImage((GpImage *)b);
+    return 0;
+}
+
+/* M2: a NaN, inf or 1e30 Bezier end point never met the flatness and subdivided to 65536 points per Bezier */
+static DWORD WINAPI wild_beziers(void *arg)
+{
+    GpPath *p = NULL;
+    GpBitmap *b = NULL;
+    GpGraphics *g = NULL;
+    GpSolidFill *br = NULL;
+    static GpPointF pts[3001];
+    INT n = 0;
+    BOOL v;
+    (void)arg;
+    for (int i = 0; i < 3001; i++) {
+        REAL c = (i % 3 == 0) ? (i % 2 ? 1e30f : NAN) : (i % 3 == 1 ? INFINITY : -1e30f);
+        pts[i].X = c; pts[i].Y = (i & 4) ? 1e20f : c;
+    }
+    EXPECT(GdipCreatePath(FillModeAlternate, &p), Ok);
+    EXPECT(GdipCreateBitmapFromScan0(8, 8, 0, PixelFormat32bppARGB, NULL, &b), Ok);
+    EXPECT(GdipGetImageGraphicsContext((GpImage *)b, &g), Ok);
+    EXPECT(GdipCreateSolidFill(0xff000000, &br), Ok);
+    if (!p || !g || !br) return 1;
+    EXPECT(GdipAddPathBeziers(p, pts, 3001), Ok);
+    GpStatus st = GdipIsVisiblePathPoint(p, 1, 1, g, &v);
+    CHECK(st == Ok || st == InvalidParameter);
+    st = GdipFillPath(g, (GpBrush *)br, p);
+    CHECK(st == Ok || st == InvalidParameter);
+    CHECK(pixel(b, 4, 4) == 0);
+    EXPECT(GdipFlattenPath(p, NULL, 0.25f), Ok);
+    EXPECT(GdipGetPointCount(p, &n), Ok);
+    CHECK(n > 0 && n <= 3001);   /* one point per Bezier plus the start */
+    /* finite but far-off control points with a sane chord stay bounded too */
+    EXPECT(GdipResetPath(p), Ok);
+    GpPointF farpts[4] = { { 0, 0 }, { 1e30f, -1e30f }, { -1e30f, 1e30f }, { 10, 0 } };
+    EXPECT(GdipAddPathBeziers(p, farpts, 4), Ok);
+    EXPECT(GdipFlattenPath(p, NULL, 0.25f), Ok);
+    EXPECT(GdipGetPointCount(p, &n), Ok);
+    CHECK(n > 0 && n <= 2);
+    GdipDeleteBrush((GpBrush *)br);
+    GdipDeleteGraphics(g);
+    GdipDisposeImage((GpImage *)b);
+    GdipDeletePath(p);
+    return 0;
+}
+
+/* M3: the emptiness and equality checks rasterised every row of a plane-sized rotated region (8.4M rows, ~200 MB) */
+static DWORD WINAPI rotated_plane(void *arg)
+{
+    GpBitmap *b = NULL;
+    GpGraphics *g = NULL;
+    GpRegion *r = NULL, *r2 = NULL, *e = NULL;
+    GpMatrix *rot = NULL;
+    GpRectF big = { -1e7f, -1e7f, 2e7f, 2e7f };
+    BOOL v;
+    (void)arg;
+    EXPECT(GdipCreateBitmapFromScan0(16, 16, 0, PixelFormat32bppARGB, NULL, &b), Ok);
+    EXPECT(GdipGetImageGraphicsContext((GpImage *)b, &g), Ok);
+    EXPECT(GdipCreateMatrix(&rot), Ok);
+    if (!g || !rot) return 1;
+    EXPECT(GdipRotateMatrix(rot, 30, MatrixOrderAppend), Ok);
+    EXPECT(GdipRotateWorldTransform(g, 30, MatrixOrderPrepend), Ok);
+    EXPECT(GdipSetClipRect(g, big.X, big.Y, big.Width, big.Height, CombineModeReplace), Ok);
+    EXPECT(GdipResetWorldTransform(g), Ok);
+    EXPECT(GdipCreateRegionRect(&big, &r), Ok);
+    EXPECT(GdipTransformRegion(r, rot), Ok);
+    /* the same plane less a corner of Windows' infinite window: differs in the first rows */
+    GpRectF corner = { -4194300, -4194300, 100, 100 };
+    EXPECT(GdipCloneRegion(r, &r2), Ok);
+    EXPECT(GdipCombineRegionRect(r2, &corner, CombineModeExclude), Ok);
+    DWORD t0 = GetTickCount();
+    for (int i = 0; i < 10; i++) {
+        v = TRUE;
+        EXPECT(GdipIsClipEmpty(g, &v), Ok);
+        CHECK(!v);
+        v = TRUE;
+        EXPECT(GdipIsEmptyRegion(r, g, &v), Ok);
+        CHECK(!v);
+        v = TRUE;
+        EXPECT(GdipIsEqualRegion(r, r2, g, &v), Ok);
+        CHECK(!v);
+    }
+    DWORD dt = GetTickCount() - t0;
+    if (dt > 3000) { printf("FAIL: 30 emptiness checks of a rotated plane took %lu ms\n", dt); fails++; }
+    /* the answers themselves: an emptied region, equal pixels from different trees, an empty clip */
+    GpRectF a = { 0, 0, 10, 10 }, l = { 0, 0, 5, 10 }, rr = { 5, 0, 5, 10 };
+    EXPECT(GdipCreateRegionRect(&a, &e), Ok);
+    EXPECT(GdipCombineRegionRect(e, &a, CombineModeExclude), Ok);
+    EXPECT(GdipIsEmptyRegion(e, g, &v), Ok);
+    CHECK(v);
+    EXPECT(GdipSetEmpty(e), Ok);
+    EXPECT(GdipIsEmptyRegion(e, g, &v), Ok);
+    CHECK(v);
+    EXPECT(GdipCombineRegionRect(e, &l, CombineModeUnion), Ok);
+    EXPECT(GdipCombineRegionRect(e, &rr, CombineModeUnion), Ok);
+    GdipDeleteRegion(r2);
+    EXPECT(GdipCreateRegionRect(&a, &r2), Ok);
+    EXPECT(GdipIsEqualRegion(e, r2, g, &v), Ok);
+    CHECK(v);
+    EXPECT(GdipSetClipRect(g, 0, 0, 4, 4, CombineModeReplace), Ok);
+    EXPECT(GdipSetClipRect(g, 8, 8, 4, 4, CombineModeIntersect), Ok);
+    EXPECT(GdipIsClipEmpty(g, &v), Ok);
+    CHECK(v);
+    EXPECT(GdipResetClip(g), Ok);
+    EXPECT(GdipIsClipEmpty(g, &v), Ok);
+    CHECK(!v);
+    GdipDeleteRegion(e);
+    GdipDeleteRegion(r2);
+    GdipDeleteRegion(r);
+    GdipDeleteMatrix(rot);
+    GdipDeleteGraphics(g);
+    GdipDisposeImage((GpImage *)b);
+    return 0;
+}
+
+static void test_bounded(void)
+{
+    run_bounded(huge_arcs, NULL, 0, 20000);
+    run_bounded(deep_region, NULL, 256 * 1024, 30000);   /* a small stack: the tree walks must not recurse per level */
+    run_bounded(mixed_chain, NULL, 256 * 1024, 30000);
+    run_bounded(mixed_chain, (void *)1, 256 * 1024, 30000);
+    run_bounded(self_combine, NULL, 0, 10000);
+    SIZE_T grow = run_bounded(micro_dashes, NULL, 0, 30000);
+    if (grow > 200u << 20) { printf("FAIL: microscopic dashes grew the working set by %lu MB\n", (unsigned long)(grow >> 20)); fails++; }
+    grow = run_bounded(wild_beziers, NULL, 0, 20000);
+    if (grow > 200u << 20) { printf("FAIL: wild Beziers grew the working set by %lu MB\n", (unsigned long)(grow >> 20)); fails++; }
+    run_bounded(rotated_plane, NULL, 0, 30000);
+}
+
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);   /* the lines before a crash */
@@ -1398,6 +2839,13 @@ int main(void)
     test_long_polyline();
     test_threads();
     test_lock_user_stride();
+    test_path_build();
+    test_path_ops();
+    test_path_draw();
+    test_dash();
+    test_regions();
+    test_clip();
+    test_bounded();
     GdiplusShutdown(tok);
     RemoveDirectoryW(dir);
     if (!fails) printf("GDIPLUS OK\n");

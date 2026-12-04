@@ -1,0 +1,216 @@
+/*
+ * GDI+ drawing internals shared by src/gdiplus_draw.cpp (Graphics, brushes, pens, the rasteriser, images, text),
+ * src/gdiplus_path.cpp (paths, curves, dashes, path drawing) and src/gdiplus_region.cpp (regions, clipping).
+ *
+ * Coordinates: world -> (world transform, page unit and scale) -> device pixels. The rasteriser fills device
+ * polygons (gp::fill_polys); curves are flattened to device polygons first (gp::flatten, FlatnessDefault 0.25 px).
+ * Regions are a tree of rectangles and paths combined with CombineModes (exact under transforms, like Windows) and
+ * are evaluated as bands: y ranges with sorted [x0, x1) spans, the integer pixels whose top-left corner lies inside
+ * (coordinates snapped to 1/16 px). The Graphics clip is such a tree in device space; drawing masks every row with
+ * its bands.
+ */
+#pragma once
+#include "gdiplus.h"
+#include <math.h>
+#include <limits.h>
+#include <algorithm>
+#include <memory>
+
+enum { UnitWorld, UnitDisplay, UnitPixel, UnitPoint, UnitInch, UnitDocument, UnitMillimeter };
+enum { MatrixOrderPrepend, MatrixOrderAppend };
+enum { BrushTypeSolidColor = 0, BrushTypeLinearGradient = 4 };
+enum { WrapModeTile, WrapModeTileFlipX, WrapModeTileFlipY, WrapModeTileFlipXY, WrapModeClamp };
+enum { CompositingModeSourceOver, CompositingModeSourceCopy };
+enum { FillModeAlternate, FillModeWinding };
+enum { CombineModeReplace, CombineModeIntersect, CombineModeUnion, CombineModeXor, CombineModeExclude, CombineModeComplement };
+enum { DashStyleSolid, DashStyleDash, DashStyleDot, DashStyleDashDot, DashStyleDashDotDot, DashStyleCustom };
+enum { DashCapFlat = 0, DashCapRound = 2, DashCapTriangle = 3 };
+enum : BYTE { PathPointTypeStart = 0, PathPointTypeLine = 1, PathPointTypeBezier = 3, PathPointTypePathTypeMask = 7,
+              PathPointTypeDashMode = 0x10, PathPointTypePathMarker = 0x20, PathPointTypeCloseSubpath = 0x80 };
+
+static inline REAL unit_px(INT unit, REAL dpi)
+{
+    switch (unit) {
+    case UnitPoint: return dpi / 72;
+    case UnitInch: return dpi;
+    case UnitDocument: return dpi / 300;
+    case UnitMillimeter: return dpi / 25.4f;
+    default: return 1;   /* World, Display (a display), Pixel */
+    }
+}
+
+/* p' = (x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5]) */
+struct GpMatrix { REAL m[6] = { 1, 0, 0, 1, 0, 0 }; };
+static inline GpMatrix mul(const GpMatrix &a, const GpMatrix &b)   /* a then b */
+{
+    GpMatrix r;
+    r.m[0] = a.m[0] * b.m[0] + a.m[1] * b.m[2]; r.m[1] = a.m[0] * b.m[1] + a.m[1] * b.m[3];
+    r.m[2] = a.m[2] * b.m[0] + a.m[3] * b.m[2]; r.m[3] = a.m[2] * b.m[1] + a.m[3] * b.m[3];
+    r.m[4] = a.m[4] * b.m[0] + a.m[5] * b.m[2] + b.m[4]; r.m[5] = a.m[4] * b.m[1] + a.m[5] * b.m[3] + b.m[5];
+    return r;
+}
+static inline void apply(GpMatrix &m, const GpMatrix &op, INT order) { m = order == MatrixOrderAppend ? mul(m, op) : mul(op, m); }
+static inline bool invert(const GpMatrix &a, GpMatrix &r)
+{
+    double det = (double)a.m[0] * a.m[3] - (double)a.m[1] * a.m[2];
+    if (!isfinite(det) || fabs(det) < 1e-12) return false;
+    r.m[0] = (REAL)(a.m[3] / det); r.m[1] = (REAL)(-a.m[1] / det); r.m[2] = (REAL)(-a.m[2] / det); r.m[3] = (REAL)(a.m[0] / det);
+    r.m[4] = -(a.m[4] * r.m[0] + a.m[5] * r.m[2]); r.m[5] = -(a.m[4] * r.m[1] + a.m[5] * r.m[3]);
+    return true;
+}
+static inline GpPointF xf(const GpMatrix &m, REAL x, REAL y) { return GpPointF{ x * m.m[0] + y * m.m[2] + m.m[4], x * m.m[1] + y * m.m[3] + m.m[5] }; }
+static inline bool is_identity(const GpMatrix &m) { return m.m[0] == 1 && m.m[1] == 0 && m.m[2] == 0 && m.m[3] == 1 && m.m[4] == 0 && m.m[5] == 0; }
+static inline bool axis_aligned(const GpMatrix &m) { return m.m[1] == 0 && m.m[2] == 0; }
+
+struct GpBrush {
+    INT type = BrushTypeSolidColor;
+    ARGB color = 0, color2 = 0;
+    GpPointF p1{}, p2{};      /* linear gradient: world points of colour 1 and colour 2 */
+    INT wrap = WrapModeTile;
+};
+struct GpPen {
+    REAL width = 1;
+    INT unit = UnitWorld;
+    GpBrush brush;
+    INT dash_style = DashStyleSolid, dash_cap = DashCapFlat;
+    REAL dash_offset = 0;             /* in pen widths */
+    std::vector<REAL> custom_dash;    /* GdipSetPenDashArray, in pen widths */
+};
+struct GpFontFamily { WCHAR name[32] = {}; };
+struct GpFont { GpFontFamily family; REAL size = 0; INT style = 0, unit = UnitPoint; };
+struct GpStringFormat { INT flags = 0, align = 0, line_align = 0, hotkey = 0, trimming = 1; bool typographic = false; };
+struct GpImageAttributes { bool has_matrix = false; REAL cm[5][5] = {}; INT wrap = WrapModeClamp; };
+
+struct GpPath {
+    std::vector<GpPointF> pts;
+    std::vector<BYTE> types;
+    INT fill = FillModeAlternate;
+    bool newfig = true;       /* the next point starts a figure */
+};
+
+/* a region tree node; immutable once built, so trees share subtrees (clips saved by GdipSaveGraphics, clones) */
+struct RNode;
+typedef std::shared_ptr<const RNode> RTree;
+enum { RN_EMPTY, RN_INFINITE, RN_RECT, RN_PATH, RN_COMBINE };
+struct RNode {
+    int kind = RN_EMPTY;
+    GpRectF rc{};             /* RN_RECT, normalised (Width, Height >= 0) */
+    GpPath path;              /* RN_PATH */
+    int op = 0;               /* RN_COMBINE: a op b */
+    RTree a, b;
+    UINT size = 1;            /* nodes in this tree (saturating): rn_combine keeps the larger operand on the left */
+    /* a CombineRegion chain is a left-deep tree as deep as the number of combines: destruction is iterative */
+    RNode() = default;
+    RNode(RNode &&) = default;
+    RNode &operator=(RNode &&) = default;
+    ~RNode();
+};
+struct GpRegion { RTree t; };
+
+/* the infinite region: Windows' bounds */
+const INT RGN_INF_MIN = -0x400000, RGN_INF_MAX = 0x400000;
+
+/* integer pixel bands: y0 <= y < y1, spans xs[first .. first + 2n) as [x0, x1) pairs, sorted, disjoint */
+struct Bands {
+    struct Band { INT y0, y1; UINT first, n; };
+    std::vector<Band> b;
+    std::vector<INT> xs;
+    bool empty() const { return b.empty(); }
+};
+
+struct GpState {
+    INT interp = 3 /* Bilinear */, smoothing = 0 /* Default */, compositing = 0,
+        comp_quality = 0, pixel_offset = 0, text_hint = 0, text_contrast = 4, page_unit = UnitDisplay;
+    REAL page_scale = 1;
+    GpMatrix world;
+    RTree clip;               /* device space; NULL: infinite */
+    INT origin_x = 0, origin_y = 0;
+};
+struct GpGraphics {
+    HDC hdc = nullptr;
+    HWND hwnd = nullptr;      /* GdipCreateFromHWND: hdc came from GetDC */
+    GpBitmap *bmp = nullptr;
+    GpState st;
+    std::vector<std::pair<UINT, GpState>> saved;
+    UINT next_state = 1;
+    REAL dpix = 96, dpiy = 96;
+    /* the HDC staging DIB */
+    HDC memdc = nullptr;
+    HANDLE dib = nullptr, olddib = nullptr;
+    BYTE *dibbits = nullptr;
+    INT dibw = 0, dibh = 0;
+    /* GdipGetDC on a bitmap */
+    HDC outdc = nullptr;
+    HANDLE outdib = nullptr, outold = nullptr;
+    BYTE *outbits = nullptr;
+    UINT outw = 0, outh = 0;      /* the DIB's size: the bitmap's at GetDC time */
+    std::vector<BYTE> outcopy;
+    bool busy = false;
+    /* the clip rasterised for drawing: valid for clip_tree inside clip_win (the target) at clip_shift */
+    RTree clip_tree;
+    INT clip_win[4] = {};
+    REAL clip_shift = 0;
+    Bands clip_bands;
+    INT clip_box[4] = {};     /* the bounding box of clip_bands (when not empty) */
+};
+
+namespace gp {
+typedef std::vector<GpPointF> Poly;
+
+/* an already rounded float as INT the way Windows' cvtss2si does: NaN and out-of-range give INT_MIN (never UB) */
+inline INT to_int(double v) { return v >= -2147483648.0 && v < 2147483648.0 ? (INT)v : INT_MIN; }
+
+GpMatrix device_matrix(const GpGraphics *g);
+REAL centre_shift(const GpGraphics *g);
+/* the device rectangle drawing can touch: the bitmap or the DC's clip box; false: nothing visible */
+bool target_rect(GpGraphics *g, INT r[4]);
+/* fills device polygons with the alternate or winding rule, masked by the clip */
+GpStatus fill_polys(GpGraphics *g, const std::vector<Poly> &polys, bool winding, const GpBrush *brush);
+/* fills integer device spans with the brush, masked by the clip */
+GpStatus fill_bands(GpGraphics *g, const Bands &rb, const GpBrush *brush);
+REAL pen_width(const GpGraphics *g, const GpPen *pen, const GpMatrix &dm);
+/* strokes device polylines (closed[i]: back to the first point) with the pen's width and dashes */
+GpStatus stroke_device(GpGraphics *g, const GpPen *pen, const std::vector<Poly> &figs, const std::vector<bool> &closed, REAL w);
+GpStatus stroke_world(GpGraphics *g, const GpPen *pen, const GpPointF *pts, INT n, bool closed);
+
+/* paths (gdiplus_path.cpp) */
+const REAL FlatnessDefault = 0.25f;
+/* the path's figures through m as polylines, curves flattened to within tol */
+void flatten(const GpPath &p, const GpMatrix &m, REAL tol, std::vector<Poly> &figs, std::vector<bool> *closed);
+/* the arc of the ellipse (x, y, w, h) from start sweeping sweep degrees as Bezier points (first point included) */
+void arc_beziers(REAL x, REAL y, REAL w, REAL h, REAL start, REAL sweep, std::vector<GpPointF> &out);
+bool path_bounds(const GpPath &p, const GpMatrix *m, GpRectF *r);
+
+/* regions (gdiplus_region.cpp) */
+RTree rn_rect(REAL x, REAL y, REAL w, REAL h);
+RTree rn_path(const GpPath &p);
+RTree rn_infinite();
+RTree rn_empty();
+RTree rn_combine(const RTree &a, const RTree &b, int op);
+RTree rn_transform(const RTree &t, const GpMatrix &m);
+/* rasterises t through m inside the window win (x0, y0, x1, y1) */
+void rasterise(const RTree &t, const GpMatrix &m, const INT win[4], Bands &out);
+/* polygons to bands with the region rule (top-left pixel corners, coordinates snapped to 1/16) */
+void polys_to_bands(const std::vector<Poly> &polys, bool winding, const INT win[4], Bands &out);
+/* the clip for drawing into the target rect r (NULL: no clip) */
+const Bands *clip_bands(GpGraphics *g, const INT r[4]);
+void band_op(const Bands &a, const Bands &b, int op, Bands &out);
+
+/* the visible spans of row y within [xa, xb): f(x0, x1) for each; rows are visited top to bottom */
+struct ClipCursor {
+    const Bands *b = nullptr;
+    size_t bi = 0;
+    template<class F> void row(INT y, INT xa, INT xb, F f)
+    {
+        if (!b) { if (xa < xb) f(xa, xb); return; }
+        while (bi < b->b.size() && b->b[bi].y1 <= y) bi++;
+        if (bi == b->b.size() || b->b[bi].y0 > y) return;
+        const Bands::Band &bd = b->b[bi];
+        const INT *xs = b->xs.data() + bd.first;
+        for (UINT i = 0; i < bd.n; i++) {
+            INT a = std::max(xs[2 * i], xa), c = std::min(xs[2 * i + 1], xb);
+            if (a < c) f(a, c);
+        }
+    }
+};
+}

@@ -6,12 +6,13 @@
  * converted copy of the touched rectangle, an HDC through a 32 bpp DIB (BitBlt in, composite, BitBlt out, so the DC's
  * clipping and origin apply). Polygons are scan-converted with exact horizontal and 4x vertical coverage when
  * antialiased (SmoothingModeAntiAlias / HighQuality), at pixel centres otherwise. Text is rendered by GDI into a coverage
- * mask and composited with the brush. Not implemented (NotImplemented from the loader's stubs or from here): paths,
- * regions, hatch/texture/path-gradient brushes, dashed pens and caps, metafiles, rotated clipping and text.
+ * mask and composited with the brush. Every row is masked by the clip (src/gdiplus_region.cpp); paths and curves are in
+ * src/gdiplus_path.cpp, shared types in src/gdiplus_draw.h. Not implemented (NotImplemented from the loader's stubs or
+ * from here): hatch/texture/path-gradient brushes, line caps and joins, metafiles, rotated text.
  */
-#include "gdiplus.h"
-#include <math.h>
-#include <algorithm>
+#include "gdiplus_draw.h"
+
+using namespace gp;
 
 namespace {
 struct RECT_ { LONG left, top, right, bottom; };
@@ -60,92 +61,9 @@ const Gdi &gdi()
 }
 const DWORD SRCCOPY = 0x00CC0020;
 
-enum { UnitWorld, UnitDisplay, UnitPixel, UnitPoint, UnitInch, UnitDocument, UnitMillimeter };
-enum { MatrixOrderPrepend, MatrixOrderAppend };
-enum { BrushTypeSolidColor = 0, BrushTypeLinearGradient = 4 };
-enum { WrapModeTile, WrapModeTileFlipX, WrapModeTileFlipY, WrapModeTileFlipXY, WrapModeClamp };
-enum { CompositingModeSourceOver, CompositingModeSourceCopy };
-enum { FillModeAlternate, FillModeWinding };
-
-REAL unit_px(INT unit, REAL dpi)
-{
-    switch (unit) {
-    case UnitPoint: return dpi / 72;
-    case UnitInch: return dpi;
-    case UnitDocument: return dpi / 300;
-    case UnitMillimeter: return dpi / 25.4f;
-    default: return 1;   /* World, Display (a display), Pixel */
-    }
-}
 }
 
-/* p' = (x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5]) */
-struct GpMatrix { REAL m[6] = { 1, 0, 0, 1, 0, 0 }; };
-namespace {
-GpMatrix mul(const GpMatrix &a, const GpMatrix &b)   /* a then b */
-{
-    GpMatrix r;
-    r.m[0] = a.m[0] * b.m[0] + a.m[1] * b.m[2]; r.m[1] = a.m[0] * b.m[1] + a.m[1] * b.m[3];
-    r.m[2] = a.m[2] * b.m[0] + a.m[3] * b.m[2]; r.m[3] = a.m[2] * b.m[1] + a.m[3] * b.m[3];
-    r.m[4] = a.m[4] * b.m[0] + a.m[5] * b.m[2] + b.m[4]; r.m[5] = a.m[4] * b.m[1] + a.m[5] * b.m[3] + b.m[5];
-    return r;
-}
-void apply(GpMatrix &m, const GpMatrix &op, INT order) { m = order == MatrixOrderAppend ? mul(m, op) : mul(op, m); }
-bool invert(const GpMatrix &a, GpMatrix &r)
-{
-    double det = (double)a.m[0] * a.m[3] - (double)a.m[1] * a.m[2];
-    if (!isfinite(det) || fabs(det) < 1e-12) return false;
-    r.m[0] = (REAL)(a.m[3] / det); r.m[1] = (REAL)(-a.m[1] / det); r.m[2] = (REAL)(-a.m[2] / det); r.m[3] = (REAL)(a.m[0] / det);
-    r.m[4] = -(a.m[4] * r.m[0] + a.m[5] * r.m[2]); r.m[5] = -(a.m[4] * r.m[1] + a.m[5] * r.m[3]);
-    return true;
-}
-GpPointF xf(const GpMatrix &m, REAL x, REAL y) { return GpPointF{ x * m.m[0] + y * m.m[2] + m.m[4], x * m.m[1] + y * m.m[3] + m.m[5] }; }
-}
-
-struct GpBrush {
-    INT type = BrushTypeSolidColor;
-    ARGB color = 0, color2 = 0;
-    GpPointF p1{}, p2{};      /* linear gradient: world points of colour 1 and colour 2 */
-    INT wrap = WrapModeTile;
-};
-struct GpPen { REAL width = 1; INT unit = UnitWorld; GpBrush brush; };
-struct GpFontFamily { WCHAR name[32] = {}; };
-struct GpFont { GpFontFamily family; REAL size = 0; INT style = 0, unit = UnitPoint; };
-struct GpStringFormat { INT flags = 0, align = 0, line_align = 0, hotkey = 0, trimming = 1; bool typographic = false; };
-struct GpImageAttributes { bool has_matrix = false; REAL cm[5][5] = {}; INT wrap = WrapModeClamp; };
-
-struct GpState {
-    INT interp = 3 /* Bilinear */, smoothing = 0 /* Default */, compositing = 0,
-        comp_quality = 0, pixel_offset = 0, text_hint = 0, text_contrast = 4, page_unit = UnitDisplay;
-    REAL page_scale = 1;
-    GpMatrix world;
-    bool clipped = false;
-    REAL clip[4] = {};        /* device rect: x0, y0, x1, y1 */
-    INT origin_x = 0, origin_y = 0;
-};
-struct GpGraphics {
-    HDC hdc = nullptr;
-    HWND hwnd = nullptr;      /* GdipCreateFromHWND: hdc came from GetDC */
-    GpBitmap *bmp = nullptr;
-    GpState st;
-    std::vector<std::pair<UINT, GpState>> saved;
-    UINT next_state = 1;
-    REAL dpix = 96, dpiy = 96;
-    /* the HDC staging DIB */
-    HDC memdc = nullptr;
-    HANDLE dib = nullptr, olddib = nullptr;
-    BYTE *dibbits = nullptr;
-    INT dibw = 0, dibh = 0;
-    /* GdipGetDC on a bitmap */
-    HDC outdc = nullptr;
-    HANDLE outdib = nullptr, outold = nullptr;
-    BYTE *outbits = nullptr;
-    UINT outw = 0, outh = 0;      /* the DIB's size: the bitmap's at GetDC time */
-    std::vector<BYTE> outcopy;
-    bool busy = false;
-};
-
-namespace {
+namespace gp {
 /* world -> device */
 GpMatrix device_matrix(const GpGraphics *g)
 {
@@ -162,20 +80,33 @@ REAL centre_shift(const GpGraphics *g) { INT p = g->st.pixel_offset; return p ==
 /* ---------------------------------------------------------------- surfaces */
 struct Surf { BYTE *p = nullptr; INT stride = 0, x0 = 0, y0 = 0, w = 0, h = 0; std::vector<BYTE> tmp; };
 
-/* clips the device rect [x0,x1) x [y0,y1) to the target and the Graphics clip; false: nothing visible */
-bool clip_rect(GpGraphics *g, INT &x0, INT &y0, INT &x1, INT &y1)
+bool target_rect(GpGraphics *g, INT r[4])
 {
-    if (g->bmp) { x0 = std::max(x0, 0); y0 = std::max(y0, 0); x1 = std::min(x1, (INT)g->bmp->w); y1 = std::min(y1, (INT)g->bmp->h); }
+    if (g->bmp) { r[0] = 0; r[1] = 0; r[2] = (INT)g->bmp->w; r[3] = (INT)g->bmp->h; }
     else {
         RECT_ rc;
         int t = gdi().GetClipBox(g->hdc, &rc);
         if (t == 1 /* NULLREGION */) return false;
-        if (t > 1) { x0 = std::max(x0, (INT)rc.left); y0 = std::max(y0, (INT)rc.top); x1 = std::min(x1, (INT)rc.right); y1 = std::min(y1, (INT)rc.bottom); }
+        if (t > 1) { r[0] = rc.left; r[1] = rc.top; r[2] = rc.right; r[3] = rc.bottom; }
+        else { r[0] = r[1] = RGN_INF_MIN; r[2] = r[3] = RGN_INF_MAX; }
     }
-    if (g->st.clipped) {
-        x0 = std::max(x0, (INT)ceilf(g->st.clip[0] - 0.5f)); y0 = std::max(y0, (INT)ceilf(g->st.clip[1] - 0.5f));
-        x1 = std::min(x1, (INT)ceilf(g->st.clip[2] - 0.5f)); y1 = std::min(y1, (INT)ceilf(g->st.clip[3] - 0.5f));
+    return r[0] < r[2] && r[1] < r[3];
+}
+/* clips the device rect [x0,x1) x [y0,y1) to the target and the bounds of the Graphics clip; false: nothing visible.
+ * cc (optional) gets the clip's bands for masking each row. */
+bool clip_rect(GpGraphics *g, INT &x0, INT &y0, INT &x1, INT &y1, ClipCursor *cc)
+{
+    INT r[4];
+    if (!target_rect(g, r)) return false;
+    x0 = std::max(x0, r[0]); y0 = std::max(y0, r[1]); x1 = std::min(x1, r[2]); y1 = std::min(y1, r[3]);
+    if (x0 >= x1 || y0 >= y1) return false;
+    const Bands *cb = clip_bands(g, r);
+    if (cb) {
+        if (cb->empty()) return false;
+        const INT *bb = g->clip_box;   /* cached with the bands */
+        x0 = std::max(x0, bb[0]); x1 = std::min(x1, bb[2]); y0 = std::max(y0, bb[1]); y1 = std::min(y1, bb[3]);
     }
+    if (cc) { cc->b = cb; cc->bi = 0; }
     return x0 < x1 && y0 < y1;
 }
 const wic_pf *pf_pbgra() { return wic_pf_find(GUID_WICPixelFormat32bppPBGRA); }
@@ -295,7 +226,8 @@ GpStatus fill_polys(GpGraphics *g, const std::vector<Poly> &polys, bool winding,
     if (edges.empty()) return Ok;
     auto clampi = [](REAL v) { return v < -1e8f ? (INT)-100000000 : v > 1e8f ? (INT)100000000 : (INT)floorf(v); };
     INT x0 = clampi(minx), y0 = clampi(miny), x1 = clampi(maxx) + 1, y1 = clampi(maxy) + 1;
-    if (!clip_rect(g, x0, y0, x1, y1)) return Ok;
+    ClipCursor cc;
+    if (!clip_rect(g, x0, y0, x1, y1, &cc)) return Ok;
     Surf s;
     GpStatus st = surf_begin(g, x0, y0, x1, y1, s);
     if (st != Ok) return st;
@@ -347,11 +279,13 @@ GpStatus fill_polys(GpGraphics *g, const std::vector<Poly> &polys, bool winding,
         }
         if (!any) continue;
         BYTE *row = s.p + (size_t)(y - y0) * s.stride;
-        for (INT x = 0; x < w; x++) {
-            if (cov[x] <= 0) continue;
-            UINT c = (UINT)(std::min(cov[x], 1.f) * 256 + 0.5f);
-            if (c) blend(row + x * 4, paint.at(x + x0, y), c, copy);
-        }
+        cc.row(y, x0, x1, [&](INT ra, INT rb) {
+            for (INT x = ra - x0; x < rb - x0; x++) {
+                if (cov[x] <= 0) continue;
+                UINT c = (UINT)(std::min(cov[x], 1.f) * 256 + 0.5f);
+                if (c) blend(row + x * 4, paint.at(x + x0, y), c, copy);
+            }
+        });
     }
     return surf_end(g, s);
 }
@@ -393,27 +327,209 @@ Poly seg_quad(GpPointF a, GpPointF b, REAL w, REAL ext_a, REAL ext_b)
     if (area < 0) std::reverse(q.begin(), q.end());
     return q;
 }
-GpStatus stroke(GpGraphics *g, const GpPen *pen, const GpPointF *pts, INT n, bool closed)
+/* fills integer device spans (a region) with the brush, masked by the clip; no antialiasing (Windows) */
+GpStatus fill_bands(GpGraphics *g, const Bands &rb, const GpBrush *brush)
 {
-    GpMatrix dm = device_matrix(g);
-    REAL w = pen_width(g, pen, dm);
-    std::vector<GpPointF> d(n);
-    for (INT i = 0; i < n; i++) d[i] = xf(dm, pts[i].X, pts[i].Y);
-    std::vector<Poly> quads;
-    INT segs = closed ? n : n - 1;
-    for (INT i = 0; i < segs; i++) {
-        bool first = !closed && i == 0, last = !closed && i == segs - 1;
-        quads.push_back(seg_quad(d[i], d[(i + 1) % n], w, first ? 0 : w / 2, last ? 0 : w / 2));
+    if (g->busy) return ObjectBusy;
+    if (rb.empty()) return Ok;
+    INT x0 = INT_MAX, x1 = INT_MIN, y0 = rb.b.front().y0, y1 = rb.b.back().y1;
+    for (const Bands::Band &bd : rb.b) { x0 = std::min(x0, rb.xs[bd.first]); x1 = std::max(x1, rb.xs[bd.first + 2 * bd.n - 1]); }
+    ClipCursor cc, rc;
+    rc.b = &rb;
+    if (!clip_rect(g, x0, y0, x1, y1, &cc)) return Ok;
+    Surf s;
+    GpStatus st = surf_begin(g, x0, y0, x1, y1, s);
+    if (st != Ok) return st;
+    bool copy = g->st.compositing == CompositingModeSourceCopy;
+    Paint paint(brush, device_matrix(g));
+    for (INT y = y0; y < y1; y++) {
+        BYTE *row = s.p + (size_t)(y - y0) * s.stride;
+        rc.row(y, x0, x1, [&](INT a, INT b) {
+            cc.row(y, a, b, [&](INT ra, INT rb2) { for (INT x = ra; x < rb2; x++) blend(row + (x - x0) * 4, paint.at(x, y), 256, copy); });
+        });
     }
+    return surf_end(g, s);
+}
+/* a convex polygon in the orientation seg_quad uses (overlaps add up under the winding rule) */
+void orient(Poly &q)
+{
+    REAL area = 0;
+    for (size_t i = 0; i < q.size(); i++) area += q[i].X * q[(i + 1) % q.size()].Y - q[(i + 1) % q.size()].X * q[i].Y;
+    if (area < 0) std::reverse(q.begin(), q.end());
+}
+/* the dash pattern in device pixels (empty: solid) */
+void dash_pattern(const GpPen *pen, REAL w, std::vector<REAL> &pat)
+{
+    static const REAL dash[] = { 3, 1 }, dot[] = { 1, 1 }, dashdot[] = { 3, 1, 1, 1 }, dashdotdot[] = { 3, 1, 1, 1, 1, 1 };
+    const REAL *p = nullptr;
+    size_t n = 0;
+    switch (pen->dash_style) {
+    case DashStyleDash: p = dash; n = 2; break;
+    case DashStyleDot: p = dot; n = 2; break;
+    case DashStyleDashDot: p = dashdot; n = 4; break;
+    case DashStyleDashDotDot: p = dashdotdot; n = 6; break;
+    case DashStyleCustom: p = pen->custom_dash.data(); n = pen->custom_dash.size(); break;
+    }
+    pat.clear();
+    REAL total = 0;
+    for (size_t i = 0; i < n; i++) { pat.push_back(p[i] * w); total += p[i] * w; }
+    if (pat.size() & 1) { size_t k = pat.size(); for (size_t i = 0; i < k; i++) pat.push_back(pat[i]); }   /* odd: on/off swap per repeat */
+    if (!(total > 1e-3f) || !isfinite(total)) pat.clear();   /* degenerate: solid */
+}
+/* the cap at the end of a dash at e going in direction (dx, dy) (unit) */
+void dash_cap(std::vector<Poly> &out, INT cap, GpPointF e, REAL dx, REAL dy, REAL w)
+{
+    REAL hw = w / 2, nx = -dy * hw, ny = dx * hw;
+    if (cap == DashCapTriangle) {
+        Poly t{ { e.X + nx, e.Y + ny }, { e.X + dx * hw, e.Y + dy * hw }, { e.X - nx, e.Y - ny } };
+        orient(t);
+        out.push_back(std::move(t));
+    } else if (cap == DashCapRound) {
+        int n = std::clamp((int)(w * 2), 8, 64);
+        Poly c(n);
+        for (int i = 0; i < n; i++) { double t = 2 * M_PI * i / n; c[i] = { e.X + (REAL)(hw * cos(t)), e.Y + (REAL)(hw * sin(t)) }; }
+        orient(c);
+        out.push_back(std::move(c));
+    }
+}
+/* the dash budget of one stroke call: polygon points (quads and caps) emitted for dashes; once spent, the rest of the
+ * call is stroked solid (a sub-pixel pattern that long looks solid anyway). Bounds memory and work for microscopic
+ * patterns on huge paths, also over many figures (review 239 M1). */
+const size_t DASH_BUDGET = 1 << 21;
+
+/* the part [t0, t1] of the ray a + t (dx, dy), 0 <= t <= l, inside the rectangle r; false: none */
+bool ray_in_rect(GpPointF a, double dx, double dy, double l, const double r[4], double &t0, double &t1)
+{
+    t0 = 0; t1 = l;
+    const double p[2] = { a.X, a.Y }, d[2] = { dx, dy };
+    for (int k = 0; k < 2; k++) {
+        double lo = r[k], hi = r[k + 2];
+        if (d[k] == 0) { if (p[k] < lo || p[k] > hi) return false; continue; }
+        double ta = (lo - p[k]) / d[k], tb = (hi - p[k]) / d[k];
+        if (ta > tb) std::swap(ta, tb);
+        t0 = std::max(t0, ta); t1 = std::min(t1, tb);
+    }
+    return t0 < t1;
+}
+
+/* one open or closed device polyline as quads: solid, or cut into the dashes of pat starting offset into it. Dashes
+ * outside cull (the target grown by the pen) are skipped by advancing the pattern analytically. */
+void stroke_quads(std::vector<Poly> &out, const GpPointF *d, INT n, bool closed, REAL w, const std::vector<REAL> &pat, REAL offset, INT cap,
+                  const double cull[4], size_t &budget)
+{
+    INT segs = closed ? n : n - 1;
+    if (n < 2) return;
+    if (pat.empty() || !budget) {
+        for (INT i = 0; i < segs; i++) {
+            bool first = !closed && i == 0, last = !closed && i == segs - 1;
+            out.push_back(seg_quad(d[i], d[(i + 1) % n], w, first ? 0 : w / 2, last ? 0 : w / 2));
+        }
+        return;
+    }
+    double total = 0;
+    for (REAL v : pat) total += v;
+    size_t k = 0;
+    double left = 0;                       /* what remains of element k (even k: a dash) */
+    /* moves the pattern on by dist (>= 0) */
+    auto advance = [&](double dist) {
+        if (dist < left) { left -= dist; return; }
+        dist = fmod(dist - left, total);
+        k = (k + 1) % pat.size();
+        while (dist >= pat[k]) { dist -= pat[k]; k = (k + 1) % pat.size(); }
+        left = pat[k] - dist;
+    };
+    {
+        double pos = fmod((double)offset, total);
+        if (pos < 0) pos += total;
+        k = 0;
+        while (pos >= pat[k]) { pos -= pat[k]; k = (k + 1) % pat.size(); }
+        left = pat[k] - pos;
+    }
+    bool in_dash = false, join = false;
+    for (INT i = 0; i < segs; i++) {
+        GpPointF a = d[i], b = d[(i + 1) % n];
+        double dx = (double)b.X - a.X, dy = (double)b.Y - a.Y, l = sqrt(dx * dx + dy * dy);
+        if (!(l > 0) || !isfinite(l)) continue;
+        dx /= l; dy /= l;
+        auto at = [&](double t) { return GpPointF{ (REAL)(a.X + dx * t), (REAL)(a.Y + dy * t) }; };
+        if (!budget) {   /* spent: the rest solid */
+            bool last = !closed && i == segs - 1;
+            out.push_back(seg_quad(a, b, w, w / 2, last ? 0 : w / 2));
+            continue;
+        }
+        double vt0, vt1, t = 0;
+        if (!ray_in_rect(a, dx, dy, l, cull, vt0, vt1)) { vt0 = l; vt1 = l; }
+        if (vt0 > 0) {   /* the part before the target: no primitives, the caps there are invisible */
+            advance(vt0);
+            t = vt0;
+            in_dash = !(k & 1);
+            join = false;
+        }
+        while (t < l) {
+            if (t >= vt1) {   /* past the target */
+                advance(l - t);
+                in_dash = !(k & 1);
+                join = false;
+                break;
+            }
+            if (!budget) { out.push_back(seg_quad(at(t), b, w, w / 2, 0)); in_dash = false; break; }
+            bool dash = !(k & 1);
+            size_t first = out.size();
+            double step = std::min(left, l - t);
+            GpPointF p0 = at(t), p1 = at(t + step);
+            if (dash) {
+                if (!in_dash) { in_dash = true; dash_cap(out, cap, p0, (REAL)-dx, (REAL)-dy, w); }
+                out.push_back(seg_quad(p0, p1, w, join ? w / 2 : 0, 0));
+            }
+            join = false;
+            t += step; left -= step;
+            if (left <= 1e-6) {
+                if (dash && in_dash) { in_dash = false; dash_cap(out, cap, p1, (REAL)dx, (REAL)dy, w); }
+                k = (k + 1) % pat.size(); left = pat[k];
+            }
+            for (size_t q = first; q < out.size(); q++) budget -= std::min(budget, out[q].size());
+        }
+        /* a dash going on around a corner: both sides extended into the join, like a solid stroke */
+        if (in_dash && i + 1 < segs) { out.push_back(seg_quad(b, { (REAL)(b.X + dx * w / 2), (REAL)(b.Y + dy * w / 2) }, w, 0, 0)); join = true; }
+    }
+}
+}
+
+GpStatus gp::stroke_device(GpGraphics *g, const GpPen *pen, const std::vector<Poly> &figs, const std::vector<bool> &closed, REAL w)
+{
+    std::vector<REAL> pat;
+    dash_pattern(pen, w, pat);
+    INT r[4];
+    double cull[4] = { 0, 0, -1, -1 };   /* nothing visible: no dash survives */
+    if (target_rect(g, r)) {
+        double grow = 2.0 * w + 2;   /* caps and joins reach w / 2 .. w past the line */
+        cull[0] = r[0] - grow; cull[1] = r[1] - grow; cull[2] = r[2] + grow; cull[3] = r[3] + grow;
+    }
+    size_t budget = DASH_BUDGET;
+    std::vector<Poly> quads;
+    for (size_t f = 0; f < figs.size(); f++)
+        stroke_quads(quads, figs[f].data(), (INT)figs[f].size(), closed[f], w, pat, pen->dash_offset * w, pen->dash_cap, cull, budget);
+    if (quads.empty()) return Ok;
     return fill_polys(g, quads, true, &pen->brush);
 }
+GpStatus gp::stroke_world(GpGraphics *g, const GpPen *pen, const GpPointF *pts, INT n, bool closed)
+{
+    GpMatrix dm = device_matrix(g);
+    std::vector<Poly> figs(1);
+    figs[0].resize(n);
+    for (INT i = 0; i < n; i++) figs[0][i] = xf(dm, pts[i].X, pts[i].Y);
+    return stroke_device(g, pen, figs, { closed }, pen_width(g, pen, dm));
+}
+
+namespace gp {
 /* rectangle and ellipse outlines: the ring between the shape grown and shrunk by half the pen (exact corners) */
 GpStatus stroke_ring(GpGraphics *g, const GpPen *pen, REAL x, REAL y, REAL w, REAL h, bool ellipse)
 {
     GpMatrix dm = device_matrix(g);
+    auto shape = ellipse ? ellipse_poly : rect_poly;
+    if (pen->dash_style != DashStyleSolid) return stroke_device(g, pen, { shape(dm, x, y, w, h) }, { true }, pen_width(g, pen, dm));
     REAL scale = sqrtf(fabsf(dm.m[0] * dm.m[3] - dm.m[1] * dm.m[2]));
     REAL hw = pen_width(g, pen, dm) / 2 / (scale > 0 ? scale : 1);   /* half the pen in world units */
-    auto shape = ellipse ? ellipse_poly : rect_poly;
     std::vector<Poly> ring{ shape(dm, x - hw, y - hw, w + 2 * hw, h + 2 * hw) };
     if (w > 2 * hw && h > 2 * hw) ring.push_back(shape(dm, x + hw, y + hw, w - 2 * hw, h - 2 * hw));
     return fill_polys(g, ring, false, &pen->brush);
@@ -663,33 +779,6 @@ static WINAPI GpStatus tt_GdipScaleWorldTransform(GpGraphics *g, REAL x, REAL y,
 static WINAPI GpStatus tt_GdipRotateWorldTransform(GpGraphics *g, REAL a, INT order) { if (!g || !order_ok(order)) return InvalidParameter; apply(g->st.world, rotation(a), order); return Ok; }
 static WINAPI GpStatus tt_GdipMultiplyWorldTransform(GpGraphics *g, const GpMatrix *m, INT order) { if (!g || !m || !order_ok(order)) return InvalidParameter; apply(g->st.world, *m, order); return Ok; }
 
-/* ---------------------------------------------------------------- clipping (rectangles) */
-static WINAPI GpStatus tt_GdipSetClipRect(GpGraphics *g, REAL x, REAL y, REAL w, REAL h, INT mode)
-{
-    if (!g || mode < 0 || mode > 5) return InvalidParameter;
-    if (g->busy) return ObjectBusy;
-    if (mode != 0 /* Replace */ && mode != 1 /* Intersect */) return NotImplemented;   /* union/xor/exclude need regions */
-    GpMatrix dm = device_matrix(g);
-    if (dm.m[1] != 0 || dm.m[2] != 0) return NotImplemented;   /* a rotated clip is a region */
-    if (w < 0) { x += w; w = -w; }
-    if (h < 0) { y += h; h = -h; }
-    GpPointF a = xf(dm, x, y), b = xf(dm, x + w, y + h);
-    REAL c[4] = { std::min(a.X, b.X), std::min(a.Y, b.Y), std::max(a.X, b.X), std::max(a.Y, b.Y) };
-    REAL sh = centre_shift(g);
-    for (REAL &v : c) v += sh;
-    if (mode == 1 && g->st.clipped) {
-        c[0] = std::max(c[0], g->st.clip[0]); c[1] = std::max(c[1], g->st.clip[1]);
-        c[2] = std::min(c[2], g->st.clip[2]); c[3] = std::min(c[3], g->st.clip[3]);
-        if (c[2] < c[0]) c[2] = c[0];
-        if (c[3] < c[1]) c[3] = c[1];
-    }
-    memcpy(g->st.clip, c, sizeof c);
-    g->st.clipped = true;
-    return Ok;
-}
-static WINAPI GpStatus tt_GdipSetClipRectI(GpGraphics *g, INT x, INT y, INT w, INT h, INT mode) { return tt_GdipSetClipRect(g, (REAL)x, (REAL)y, (REAL)w, (REAL)h, mode); }
-static WINAPI GpStatus tt_GdipResetClip(GpGraphics *g) { if (!g) return InvalidParameter; if (g->busy) return ObjectBusy; g->st.clipped = false; return Ok; }
-
 /* ---------------------------------------------------------------- brushes and pens */
 static WINAPI GpStatus tt_GdipCreateSolidFill(ARGB c, GpBrush **out) { if (!out) return InvalidParameter; GpBrush *b = new GpBrush(); b->color = c; *out = b; return Ok; }
 static WINAPI GpStatus tt_GdipGetSolidFillColor(GpBrush *b, ARGB *c) { if (!b || !c || b->type != BrushTypeSolidColor) return InvalidParameter; *c = b->color; return Ok; }
@@ -772,10 +861,59 @@ static WINAPI GpStatus tt_GdipSetPenColor(GpPen *p, ARGB c) { if (!p) return Inv
 static WINAPI GpStatus tt_GdipSetPenBrushFill(GpPen *p, GpBrush *b) { if (!p || !b) return InvalidParameter; p->brush = *b; return Ok; }
 static WINAPI GpStatus tt_GdipSetPenDashStyle(GpPen *p, INT s)
 {
-    if (!p || s < 0 || s > 5) return InvalidParameter;
-    return s == 0 ? Ok : NotImplemented;   /* only solid pens are drawn */
+    if (!p || s < DashStyleSolid || s > DashStyleCustom) return InvalidParameter;
+    p->dash_style = s;
+    return Ok;
 }
-static WINAPI GpStatus tt_GdipGetPenDashStyle(GpPen *p, INT *s) { if (!p || !s) return InvalidParameter; *s = 0; return Ok; }
+static WINAPI GpStatus tt_GdipGetPenDashStyle(GpPen *p, INT *s) { if (!p || !s) return InvalidParameter; *s = p->dash_style; return Ok; }
+/* the pattern GetPenDashArray reports: the style's, the custom one, nothing for solid */
+static size_t pen_dashes(const GpPen *p, const REAL **out)
+{
+    static const REAL dash[] = { 3, 1 }, dot[] = { 1, 1 }, dashdot[] = { 3, 1, 1, 1 }, dashdotdot[] = { 3, 1, 1, 1, 1, 1 };
+    switch (p->dash_style) {
+    case DashStyleDash: *out = dash; return 2;
+    case DashStyleDot: *out = dot; return 2;
+    case DashStyleDashDot: *out = dashdot; return 4;
+    case DashStyleDashDotDot: *out = dashdotdot; return 6;
+    case DashStyleCustom: *out = p->custom_dash.data(); return p->custom_dash.size();
+    default: *out = nullptr; return 0;
+    }
+}
+static WINAPI GpStatus tt_GdipSetPenDashArray(GpPen *p, const REAL *d, INT n)
+{
+    if (!p || !d || n <= 0) return InvalidParameter;
+    for (INT i = 0; i < n; i++) if (!(d[i] > 0) || !isfinite(d[i])) return InvalidParameter;   /* Windows: 0 and negative entries */
+    p->custom_dash.assign(d, d + n);
+    p->dash_style = DashStyleCustom;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetPenDashCount(GpPen *p, INT *n)
+{
+    if (!p || !n) return InvalidParameter;
+    const REAL *d;
+    *n = (INT)pen_dashes(p, &d);
+    return Ok;
+}
+/* Windows: fewer entries than the pattern has are copied (Ok), more are InvalidParameter */
+static WINAPI GpStatus tt_GdipGetPenDashArray(GpPen *p, REAL *d, INT n)
+{
+    if (!p || !d || n < 0) return InvalidParameter;
+    const REAL *src;
+    size_t have = pen_dashes(p, &src);
+    if ((size_t)n > have) return InvalidParameter;
+    if (n) memcpy(d, src, n * sizeof *d);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipSetPenDashOffset(GpPen *p, REAL o) { if (!p || !isfinite(o)) return InvalidParameter; p->dash_offset = o; return Ok; }
+static WINAPI GpStatus tt_GdipGetPenDashOffset(GpPen *p, REAL *o) { if (!p || !o) return InvalidParameter; *o = p->dash_offset; return Ok; }
+static WINAPI GpStatus tt_GdipSetPenDashCap197819(GpPen *p, INT c)
+{
+    if (!p) return InvalidParameter;
+    if (c != DashCapFlat && c != DashCapRound && c != DashCapTriangle) return InvalidParameter;
+    p->dash_cap = c;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetPenDashCap197819(GpPen *p, INT *c) { if (!p || !c) return InvalidParameter; *c = p->dash_cap; return Ok; }
 
 /* ---------------------------------------------------------------- fills and outlines */
 static GpStatus check(GpGraphics *g, const void *obj) { if (!g || !obj) return InvalidParameter; return g->busy ? ObjectBusy : Ok; }
@@ -789,12 +927,16 @@ static WINAPI GpStatus tt_GdipGraphicsClear(GpGraphics *g, ARGB c)
         if (gdi().GetClipBox(g->hdc, &rc) <= 1) return Ok;
         x0 = rc.left; y0 = rc.top; x1 = rc.right; y1 = rc.bottom;
     }
-    if (!clip_rect(g, x0, y0, x1, y1)) return Ok;
+    ClipCursor cc;
+    if (!clip_rect(g, x0, y0, x1, y1, &cc)) return Ok;
     Surf s;
     GpStatus st = surf_begin(g, x0, y0, x1, y1, s);
     if (st != Ok) return st;
     uint32_t p = premul(c);
-    for (INT y = 0; y < s.h; y++) { uint32_t *r = (uint32_t *)(s.p + (size_t)y * s.stride); for (INT x = 0; x < s.w; x++) r[x] = p; }
+    for (INT y = 0; y < s.h; y++) {
+        uint32_t *r = (uint32_t *)(s.p + (size_t)y * s.stride);
+        cc.row(y + y0, x0, x1, [&](INT ra, INT rb) { for (INT x = ra - x0; x < rb - x0; x++) r[x] = p; });
+    }
     return surf_end(g, s);
 }
 static WINAPI GpStatus tt_GdipFillRectangle(GpGraphics *g, GpBrush *b, REAL x, REAL y, REAL w, REAL h)
@@ -855,7 +997,7 @@ static WINAPI GpStatus tt_GdipDrawLines(GpGraphics *g, GpPen *pen, const GpPoint
     GpStatus st = check(g, pen);
     if (st != Ok) return st;
     if (!p || n < 2) return InvalidParameter;
-    return stroke(g, pen, p, n, false);
+    return stroke_world(g, pen, p, n, false);
 }
 static WINAPI GpStatus tt_GdipDrawLinesI(GpGraphics *g, GpPen *pen, const GpPoint *p, INT n)
 {
@@ -875,7 +1017,7 @@ static WINAPI GpStatus tt_GdipDrawPolygon(GpGraphics *g, GpPen *pen, const GpPoi
     GpStatus st = check(g, pen);
     if (st != Ok) return st;
     if (!p || n < 2) return InvalidParameter;
-    return stroke(g, pen, p, n, true);
+    return stroke_world(g, pen, p, n, true);
 }
 static WINAPI GpStatus tt_GdipDrawPolygonI(GpGraphics *g, GpPen *pen, const GpPoint *p, INT n)
 {
@@ -973,7 +1115,8 @@ GpStatus draw_image(GpGraphics *g, GpBitmap *b, const GpPointF dp[3], REAL sx, R
     if (!isfinite(minx) || !isfinite(maxx) || !isfinite(miny) || !isfinite(maxy)) return InvalidParameter;
     auto clampi = [](REAL v) { return v < -1e8f ? (INT)-100000000 : v > 1e8f ? (INT)100000000 : (INT)floorf(v); };
     INT x0 = clampi(minx), y0 = clampi(miny), x1 = clampi(maxx) + 1, y1 = clampi(maxy) + 1;
-    if (!clip_rect(g, x0, y0, x1, y1)) return Ok;
+    ClipCursor cc;
+    if (!clip_rect(g, x0, y0, x1, y1, &cc)) return Ok;
     INT ss;
     const BYTE *src = b->source_pbgra(&ss);
     if (!src) return OutOfMemory;
@@ -991,9 +1134,10 @@ GpStatus draw_image(GpGraphics *g, GpBitmap *b, const GpPointF dp[3], REAL sx, R
     INT iw = (INT)b->w, ih = (INT)b->h;
     for (INT y = y0; y < y1; y++) {
         BYTE *row = s.p + (size_t)(y - y0) * s.stride;
-        REAL cx = x0 + 0.5f, cy = y + 0.5f;
+        cc.row(y, x0, x1, [&](INT ra, INT rb) {
+        REAL cx = ra + 0.5f, cy = y + 0.5f;
         REAL u = cx * inv.m[0] + cy * inv.m[2] + inv.m[4], v = cx * inv.m[1] + cy * inv.m[3] + inv.m[5];
-        for (INT x = x0; x < x1; x++, u += inv.m[0], v += inv.m[1]) {
+        for (INT x = ra; x < rb; x++, u += inv.m[0], v += inv.m[1]) {
             if (u < u0 || u >= u1 || v < v0 || v >= v1) continue;
             uint32_t p;
             if (nearest || (m.m[0] == 1 && m.m[3] == 1 && m.m[1] == 0 && m.m[2] == 0 && u - floorf(u) == 0.5f && v - floorf(v) == 0.5f)) {
@@ -1017,6 +1161,7 @@ GpStatus draw_image(GpGraphics *g, GpBitmap *b, const GpPointF dp[3], REAL sx, R
             if (copy) *(uint32_t *)(row + (x - x0) * 4) = p;
             else blend(row + (x - x0) * 4, p, 256, false);
         }
+        });
     }
     return surf_end(g, s);
 }
@@ -1316,7 +1461,8 @@ static WINAPI GpStatus tt_GdipDrawString(GpGraphics *g, const WCHAR *s, INT n, c
         x1 = std::min(x1, (INT)ceilf(clamp_dev(o.X + lw))); y1 = std::min(y1, (INT)ceilf(clamp_dev(o.Y + lh)));
     }
     GpStatus st = Ok;
-    if (clip_rect(g, x0, y0, x1, y1)) {
+    ClipCursor cc;
+    if (clip_rect(g, x0, y0, x1, y1, &cc)) {
         /* white text on black in a 32 bpp DIB of the visible part: the coverage */
         INT w = x1 - x0, h = y1 - y0;
         BIH bi = { sizeof bi, w, -h, 1, 32, 0, 0, 0, 0, 0, 0 };
@@ -1339,10 +1485,12 @@ static WINAPI GpStatus tt_GdipDrawString(GpGraphics *g, const WCHAR *s, INT n, c
                 for (INT y = 0; y < h; y++) {
                     const BYTE *m = (const BYTE *)bits + (size_t)y * w * 4;
                     BYTE *row = sf.p + (size_t)y * sf.stride;
-                    for (INT x = 0; x < w; x++) {
-                        UINT c = std::max({ m[x * 4], m[x * 4 + 1], m[x * 4 + 2] });
-                        if (c) blend(row + x * 4, paint.at(x + x0, y + y0), c == 255 ? 256 : c, copy);
-                    }
+                    cc.row(y + y0, x0, x1, [&](INT ra, INT rb) {
+                        for (INT x = ra - x0; x < rb - x0; x++) {
+                            UINT c = std::max({ m[x * 4], m[x * 4 + 1], m[x * 4 + 2] });
+                            if (c) blend(row + x * 4, paint.at(x + x0, y + y0), c == 255 ? 256 : c, copy);
+                        }
+                    });
                 }
                 st = surf_end(g, sf);
             }
@@ -1463,12 +1611,13 @@ TT_EXPORTS("gdiplus", gdiplus_draw,
     TT_X(GdipMultiplyMatrix), TT_X(GdipTranslateMatrix), TT_X(GdipScaleMatrix), TT_X(GdipRotateMatrix), TT_X(GdipInvertMatrix), TT_X(GdipIsMatrixIdentity),
     TT_X(GdipTransformMatrixPoints), TT_X(GdipSetWorldTransform), TT_X(GdipGetWorldTransform), TT_X(GdipResetWorldTransform),
     TT_X(GdipTranslateWorldTransform), TT_X(GdipScaleWorldTransform), TT_X(GdipRotateWorldTransform), TT_X(GdipMultiplyWorldTransform),
-    TT_X(GdipSetClipRect), TT_X(GdipSetClipRectI), TT_X(GdipResetClip),
     TT_X(GdipCreateSolidFill), TT_X(GdipGetSolidFillColor), TT_X(GdipSetSolidFillColor), TT_X(GdipGetBrushType), TT_X(GdipCloneBrush), TT_X(GdipDeleteBrush),
     TT_X(GdipCreateLineBrush), TT_X(GdipCreateLineBrushI), TT_X(GdipCreateLineBrushFromRect), TT_X(GdipCreateLineBrushFromRectI),
     TT_X(GdipGetLineColors), TT_X(GdipSetLineColors),
     TT_X(GdipCreatePen1), TT_X(GdipCreatePen2), TT_X(GdipClonePen), TT_X(GdipDeletePen), TT_X(GdipGetPenWidth), TT_X(GdipSetPenWidth), TT_X(GdipGetPenUnit),
     TT_X(GdipGetPenColor), TT_X(GdipSetPenColor), TT_X(GdipSetPenBrushFill), TT_X(GdipSetPenDashStyle), TT_X(GdipGetPenDashStyle),
+    TT_X(GdipSetPenDashArray), TT_X(GdipGetPenDashArray), TT_X(GdipGetPenDashCount), TT_X(GdipSetPenDashOffset), TT_X(GdipGetPenDashOffset),
+    TT_X(GdipSetPenDashCap197819), TT_X(GdipGetPenDashCap197819),
     TT_X(GdipGraphicsClear), TT_X(GdipFillRectangle), TT_X(GdipFillRectangleI), TT_X(GdipFillRectangles), TT_X(GdipFillRectanglesI),
     TT_X(GdipFillEllipse), TT_X(GdipFillEllipseI), TT_X(GdipFillPolygon), TT_X(GdipFillPolygonI), TT_X(GdipFillPolygon2), TT_X(GdipFillPolygon2I),
     TT_X(GdipDrawLine), TT_X(GdipDrawLineI), TT_X(GdipDrawLines), TT_X(GdipDrawLinesI), TT_X(GdipDrawPolygon), TT_X(GdipDrawPolygonI),

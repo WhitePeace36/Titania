@@ -1,0 +1,875 @@
+/*
+ * GDI+ paths (GraphicsPath): building (lines, rectangles, ellipses, arcs, pies, Beziers, cardinal splines, polygons,
+ * other paths), figures and markers, reading back, transforming, flattening, widening, hit-testing and bounds; and the
+ * Graphics calls that draw them (DrawPath/FillPath, arcs, pies, Beziers, curves).
+ *
+ * Point and type sequences follow Windows (Wine's tests record them): an open figure continues with a Line to the new
+ * first point unless it equals the last one; closed shapes start their own figure; arcs are Bezier segments of at most
+ * 90 degrees counted from the start angle, the angles being directions on the ellipse (not its parameter); cardinal
+ * splines put the control points tension / 3 times the neighbour difference away. Curves are flattened in device
+ * space to FlatnessDefault (0.25 px) before rasterising.
+ */
+#include "gdiplus_draw.h"
+
+using namespace gp;
+
+namespace {
+struct GpPathData_ { INT Count; GpPointF *Points; BYTE *Types; };
+
+inline bool same(const GpPointF &a, const GpPointF &b) { return a.X == b.X && a.Y == b.Y; }
+inline void push(GpPath *p, GpPointF pt, BYTE t) { p->pts.push_back(pt); p->types.push_back(t); }
+
+/* points continuing the current figure (or starting one); rest: the type of the points after the first */
+void add_open(GpPath *p, const GpPointF *pts, INT n, BYTE rest)
+{
+    if (n <= 0) return;
+    if (p->newfig || p->pts.empty()) push(p, pts[0], PathPointTypeStart);
+    else if (!same(p->pts.back(), pts[0])) push(p, pts[0], PathPointTypeLine);
+    for (INT i = 1; i < n; i++) push(p, pts[i], rest);
+    p->newfig = false;
+}
+void close_figure(GpPath *p)
+{
+    if (!p->pts.empty()) p->types.back() |= PathPointTypeCloseSubpath;
+    p->newfig = true;
+}
+/* a closed figure of its own */
+void add_closed(GpPath *p, const GpPointF *pts, INT n, BYTE rest)
+{
+    if (n <= 0) return;
+    push(p, pts[0], PathPointTypeStart);
+    for (INT i = 1; i < n; i++) push(p, pts[i], rest);
+    close_figure(p);
+}
+std::vector<GpPointF> to_f(const GpPoint *p, INT n)
+{
+    std::vector<GpPointF> f(n > 0 ? n : 0);
+    for (INT i = 0; i < n; i++) f[i] = { (REAL)p[i].X, (REAL)p[i].Y };
+    return f;
+}
+
+void ellipse_beziers(REAL x, REAL y, REAL w, REAL h, std::vector<GpPointF> &out)
+{
+    const REAL k = 0.5522847498f;   /* 4/3 tan(pi/8): a quarter circle as one Bezier */
+    REAL rx = w / 2, ry = h / 2, cx = x + rx, cy = y + ry;
+    out = { { cx + rx, cy }, { cx + rx, cy + ry * k }, { cx + rx * k, cy + ry }, { cx, cy + ry },
+            { cx - rx * k, cy + ry }, { cx - rx, cy + ry * k }, { cx - rx, cy },
+            { cx - rx, cy - ry * k }, { cx - rx * k, cy - ry }, { cx, cy - ry },
+            { cx + rx * k, cy - ry }, { cx + rx, cy - ry * k }, { cx + rx, cy } };
+}
+
+/* a cardinal spline through p[off .. off + nseg] (closed: through all n and back) as Bezier points */
+void curve_beziers(const GpPointF *p, INT n, INT off, INT nseg, REAL tension, bool closed, std::vector<GpPointF> &out)
+{
+    REAL t = tension / 3;
+    auto tangent = [&](INT j) -> GpPointF {
+        GpPointF a, b;
+        if (closed) { a = p[(j + n - 1) % n]; b = p[(j + 1) % n]; }
+        else { a = p[j > 0 ? j - 1 : j]; b = p[j < n - 1 ? j + 1 : j]; }
+        return { (b.X - a.X) * t, (b.Y - a.Y) * t };
+    };
+    out.clear();
+    out.push_back(p[off]);
+    for (INT i = off; i < off + nseg; i++) {
+        GpPointF a = p[i % n], b = p[(i + 1) % n], ta = tangent(i % n), tb = tangent((i + 1) % n);
+        out.push_back({ a.X + ta.X, a.Y + ta.Y });
+        out.push_back({ b.X - tb.X, b.Y - tb.Y });
+        out.push_back(b);
+    }
+}
+
+
+/* flattens the cubic a b c d to within tol (squared distance of the control points from the chord) */
+void flatten_bezier(GpPointF a, GpPointF b, GpPointF c, GpPointF d, REAL tol2, int depth, Poly &out)
+{
+    /* non-finite or huge points (beyond any device, where float steps exceed pixels) never meet the tolerance: they
+     * would subdivide to the full depth, 65536 points per Bezier (review 239 M2) */
+    const REAL huge = 1e9f;
+    auto sane = [&](GpPointF p) { return fabsf(p.X) <= huge && fabsf(p.Y) <= huge; };   /* false for NaN too */
+    if (depth >= 16 || !sane(a) || !sane(b) || !sane(c) || !sane(d)) { out.push_back(d); return; }
+    double dx = (double)d.X - a.X, dy = (double)d.Y - a.Y, l2 = dx * dx + dy * dy;
+    auto dist2 = [&](GpPointF p) {
+        double ex = (double)p.X - a.X, ey = (double)p.Y - a.Y;
+        if (l2 < 1e-12) return ex * ex + ey * ey;
+        double cr = ex * dy - ey * dx;
+        return cr * cr / l2;
+    };
+    if (dist2(b) <= tol2 && dist2(c) <= tol2) { out.push_back(d); return; }
+    GpPointF ab = { (a.X + b.X) / 2, (a.Y + b.Y) / 2 }, bc = { (b.X + c.X) / 2, (b.Y + c.Y) / 2 }, cd = { (c.X + d.X) / 2, (c.Y + d.Y) / 2 };
+    GpPointF abc = { (ab.X + bc.X) / 2, (ab.Y + bc.Y) / 2 }, bcd = { (bc.X + cd.X) / 2, (bc.Y + cd.Y) / 2 };
+    GpPointF m = { (abc.X + bcd.X) / 2, (abc.Y + bcd.Y) / 2 };
+    flatten_bezier(a, ab, abc, m, tol2, depth + 1, out);
+    flatten_bezier(m, bcd, cd, d, tol2, depth + 1, out);
+}
+}
+
+void gp::arc_beziers(REAL x, REAL y, REAL w, REAL h, REAL start, REAL sweep, std::vector<GpPointF> &out)
+{
+    /* Windows: a sweep beyond a full turn closes the ellipse. The start direction is reduced to one turn first: past
+     * |start| ~ 1e18 degrees the parameter's double spacing exceeds a quarter turn and the pieces below never advance
+     * (review 239 H1). fmodf is exact and keeps the direction. */
+    if (sweep > 360) sweep = 360;
+    else if (sweep < -360) sweep = -360;
+    start = isfinite(start) ? fmodf(start, 360) : 0;
+    double rx = w / 2.0, ry = h / 2.0, cx = x + rx, cy = y + ry;
+    /* the ellipse parameter of the direction deg, on the same turn as deg */
+    auto param = [&](double deg) {
+        double th = deg * M_PI / 180, t = atan2(rx * sin(th), ry * cos(th));
+        return t + 2 * M_PI * floor((th - t) / (2 * M_PI) + 0.5);
+    };
+    auto at = [&](double t) { return GpPointF{ (REAL)(cx + rx * cos(t)), (REAL)(cy + ry * sin(t)) }; };
+    out.clear();
+    /* Windows: the start and end directions become ellipse parameters, split into pieces of at most 90 degrees */
+    double t0 = param(start), tend = param((double)start + sweep), dir = sweep >= 0 ? 1 : -1;
+    if (fabs(sweep) >= 360) tend = t0 + dir * 2 * M_PI;
+    out.push_back(at(t0));
+    for (int piece = 0; piece < 4 && dir * (tend - t0) > 1e-7; piece++) {   /* |sweep| <= 360: 4 quarter pieces */
+        double t1 = t0 + dir * M_PI / 2;
+        if (dir * (t1 - tend) > 0) t1 = tend;
+        double k = 4.0 / 3 * tan((t1 - t0) / 4);
+        GpPointF p3 = at(t1);
+        out.push_back({ (REAL)(cx + rx * cos(t0) - k * rx * sin(t0)), (REAL)(cy + ry * sin(t0) + k * ry * cos(t0)) });
+        out.push_back({ (REAL)(cx + rx * cos(t1) + k * rx * sin(t1)), (REAL)(cy + ry * sin(t1) - k * ry * cos(t1)) });
+        out.push_back(p3);
+        t0 = t1;
+    }
+}
+
+void gp::flatten(const GpPath &p, const GpMatrix &m, REAL tol, std::vector<Poly> &figs, std::vector<bool> *closed)
+{
+    REAL tol2 = tol * tol;
+    size_t n = p.pts.size();
+    for (size_t i = 0; i < n;) {
+        Poly f;
+        f.push_back(xf(m, p.pts[i].X, p.pts[i].Y));
+        bool cl = p.types[i] & PathPointTypeCloseSubpath;
+        i++;
+        while (i < n && (p.types[i] & PathPointTypePathTypeMask) != PathPointTypeStart && !cl) {
+            BYTE t = p.types[i] & PathPointTypePathTypeMask;
+            if (t == PathPointTypeBezier && i + 2 < n) {
+                GpPointF a = f.back(), b = xf(m, p.pts[i].X, p.pts[i].Y), c = xf(m, p.pts[i + 1].X, p.pts[i + 1].Y), d = xf(m, p.pts[i + 2].X, p.pts[i + 2].Y);
+                flatten_bezier(a, b, c, d, tol2, 0, f);
+                cl = p.types[i + 2] & PathPointTypeCloseSubpath;
+                i += 3;
+            } else {
+                f.push_back(xf(m, p.pts[i].X, p.pts[i].Y));
+                cl = p.types[i] & PathPointTypeCloseSubpath;
+                i++;
+            }
+        }
+        figs.push_back(std::move(f));
+        if (closed) closed->push_back(cl);
+    }
+}
+
+/* the bounds of the points; through m, the bounds of the transformed bounding box (Windows) */
+bool gp::path_bounds(const GpPath &p, const GpMatrix *m, GpRectF *r)
+{
+    if (p.pts.empty()) { *r = {}; return false; }
+    REAL x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
+    for (const GpPointF &q : p.pts) { x0 = std::min(x0, q.X); y0 = std::min(y0, q.Y); x1 = std::max(x1, q.X); y1 = std::max(y1, q.Y); }
+    if (m) {
+        GpPointF c[4] = { xf(*m, x0, y0), xf(*m, x1, y0), xf(*m, x0, y1), xf(*m, x1, y1) };
+        x0 = x1 = c[0].X; y0 = y1 = c[0].Y;
+        for (const GpPointF &q : c) { x0 = std::min(x0, q.X); y0 = std::min(y0, q.Y); x1 = std::max(x1, q.X); y1 = std::max(y1, q.Y); }
+    }
+    *r = { x0, y0, x1 - x0, y1 - y0 };
+    return true;
+}
+
+/* ================================================================== creation and reading */
+static WINAPI GpStatus tt_GdipCreatePath(INT fill, GpPath **out)
+{
+    if (!out) return InvalidParameter;
+    GpPath *p = new GpPath();
+    p->fill = fill == FillModeWinding ? FillModeWinding : FillModeAlternate;
+    *out = p;
+    return Ok;
+}
+/* a valid type sequence: Bezier runs in threes, no figure that is only a trailing Start (Windows drops such data) */
+static bool types_valid(const BYTE *t, INT n)
+{
+    INT bez = 0;
+    for (INT i = 1; i < n; i++) {
+        BYTE k = t[i] & PathPointTypePathTypeMask;
+        if (k == PathPointTypeBezier) { bez++; continue; }
+        if (bez % 3) return false;
+        bez = 0;
+        if (k == PathPointTypeStart) { if (i == n - 1) return false; }
+        else if (k != PathPointTypeLine) return false;
+    }
+    return bez % 3 == 0;
+}
+static WINAPI GpStatus tt_GdipCreatePath2(const GpPointF *pts, const BYTE *types, INT n, INT fill, GpPath **out)
+{
+    if (!pts || !types || !out) return InvalidParameter;
+    if (n <= 0) { *out = nullptr; return OutOfMemory; }   /* Windows */
+    GpPath *p = new GpPath();
+    p->fill = fill == FillModeWinding ? FillModeWinding : FillModeAlternate;
+    if (types_valid(types, n)) {
+        p->pts.assign(pts, pts + n);
+        p->types.assign(types, types + n);
+        p->types[0] = (BYTE)((p->types[0] & ~PathPointTypePathTypeMask) | PathPointTypeStart);
+        p->newfig = (p->types.back() & PathPointTypeCloseSubpath) != 0;
+    }
+    *out = p;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipCreatePath2I(const GpPoint *pts, const BYTE *types, INT n, INT fill, GpPath **out)
+{
+    if (!pts || !types || !out) return InvalidParameter;
+    std::vector<GpPointF> f = to_f(pts, n);
+    return tt_GdipCreatePath2(f.data(), types, n, fill, out);
+}
+static WINAPI GpStatus tt_GdipClonePath(GpPath *p, GpPath **out) { if (!p || !out) return InvalidParameter; *out = new GpPath(*p); return Ok; }
+static WINAPI GpStatus tt_GdipDeletePath(GpPath *p) { if (!p) return InvalidParameter; delete p; return Ok; }
+static WINAPI GpStatus tt_GdipResetPath(GpPath *p)
+{
+    if (!p) return InvalidParameter;
+    p->pts.clear(); p->types.clear(); p->newfig = true; p->fill = FillModeAlternate;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetPointCount(GpPath *p, INT *n) { if (!p || !n) return InvalidParameter; *n = (INT)p->pts.size(); return Ok; }
+static WINAPI GpStatus tt_GdipGetPathFillMode(GpPath *p, INT *f) { if (!p || !f) return InvalidParameter; *f = p->fill; return Ok; }
+static WINAPI GpStatus tt_GdipSetPathFillMode(GpPath *p, INT f)
+{
+    if (!p || (f != FillModeAlternate && f != FillModeWinding)) return InvalidParameter;
+    p->fill = f;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetPathPoints(GpPath *p, GpPointF *pts, INT n)
+{
+    if (!p || !pts || n <= 0) return InvalidParameter;
+    if ((size_t)n < p->pts.size()) return InsufficientBuffer;
+    std::copy(p->pts.begin(), p->pts.end(), pts);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetPathPointsI(GpPath *p, GpPoint *pts, INT n)
+{
+    if (!p || !pts || n <= 0) return InvalidParameter;
+    if ((size_t)n < p->pts.size()) return InsufficientBuffer;
+    for (size_t i = 0; i < p->pts.size(); i++) pts[i] = { to_int(nearbyint(p->pts[i].X)), to_int(nearbyint(p->pts[i].Y)) };
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetPathTypes(GpPath *p, BYTE *t, INT n)
+{
+    if (!p || !t || n <= 0) return InvalidParameter;
+    if ((size_t)n < p->types.size()) return InsufficientBuffer;
+    std::copy(p->types.begin(), p->types.end(), t);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetPathData(GpPath *p, GpPathData_ *d)
+{
+    if (!p || !d || !d->Points || !d->Types) return InvalidParameter;
+    if ((size_t)d->Count < p->pts.size() || d->Count < 0) return OutOfMemory;   /* Windows */
+    std::copy(p->pts.begin(), p->pts.end(), d->Points);
+    std::copy(p->types.begin(), p->types.end(), d->Types);
+    d->Count = (INT)p->pts.size();
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetPathLastPoint(GpPath *p, GpPointF *pt)
+{
+    if (!p || !pt) return InvalidParameter;
+    *pt = p->pts.empty() ? GpPointF{ 0, 0 } : p->pts.back();
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipStartPathFigure(GpPath *p) { if (!p) return InvalidParameter; p->newfig = true; return Ok; }
+static WINAPI GpStatus tt_GdipClosePathFigure(GpPath *p) { if (!p) return InvalidParameter; close_figure(p); return Ok; }
+static WINAPI GpStatus tt_GdipClosePathFigures(GpPath *p)
+{
+    if (!p) return InvalidParameter;
+    for (size_t i = 1; i < p->types.size(); i++)
+        if ((p->types[i] & PathPointTypePathTypeMask) == PathPointTypeStart) p->types[i - 1] |= PathPointTypeCloseSubpath;
+    close_figure(p);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipSetPathMarker(GpPath *p)
+{
+    if (!p) return InvalidParameter;
+    if (!p->types.empty()) p->types.back() |= PathPointTypePathMarker;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipClearPathMarkers(GpPath *p)
+{
+    if (!p) return InvalidParameter;
+    for (BYTE &t : p->types) t &= (BYTE)~PathPointTypePathMarker;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipReversePath(GpPath *p)
+{
+    if (!p) return InvalidParameter;
+    size_t n = p->pts.size();
+    std::vector<GpPointF> pts(n);
+    std::vector<BYTE> types(n);
+    /* figure by figure from the end: a segment's type moves to the point it now ends at */
+    size_t o = 0, e = n;
+    while (e > 0) {
+        size_t s = e - 1;
+        while (s > 0 && (p->types[s] & PathPointTypePathTypeMask) != PathPointTypeStart) s--;
+        bool cl = p->types[e - 1] & PathPointTypeCloseSubpath;
+        for (size_t k = 0; k < e - s; k++) {
+            size_t j = e - 1 - k;   /* the original index of new point o + k */
+            pts[o + k] = p->pts[j];
+            types[o + k] = k == 0 ? (BYTE)PathPointTypeStart : (BYTE)(p->types[j + 1] & PathPointTypePathTypeMask);
+        }
+        if (cl) types[o + (e - s) - 1] |= PathPointTypeCloseSubpath;
+        o += e - s;
+        e = s;
+    }
+    p->pts.swap(pts);
+    p->types.swap(types);
+    return Ok;
+}
+
+/* ================================================================== adding */
+static WINAPI GpStatus tt_GdipAddPathLine2(GpPath *p, const GpPointF *pts, INT n)
+{
+    if (!p || !pts || n <= 0) return InvalidParameter;
+    add_open(p, pts, n, PathPointTypeLine);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipAddPathLine2I(GpPath *p, const GpPoint *pts, INT n)
+{
+    if (!p || !pts || n <= 0) return InvalidParameter;
+    std::vector<GpPointF> f = to_f(pts, n);
+    return tt_GdipAddPathLine2(p, f.data(), n);
+}
+static WINAPI GpStatus tt_GdipAddPathLine(GpPath *p, REAL x1, REAL y1, REAL x2, REAL y2)
+{
+    GpPointF pts[2] = { { x1, y1 }, { x2, y2 } };
+    return tt_GdipAddPathLine2(p, pts, 2);
+}
+static WINAPI GpStatus tt_GdipAddPathLineI(GpPath *p, INT x1, INT y1, INT x2, INT y2) { return tt_GdipAddPathLine(p, (REAL)x1, (REAL)y1, (REAL)x2, (REAL)y2); }
+static WINAPI GpStatus tt_GdipAddPathBeziers(GpPath *p, const GpPointF *pts, INT n)
+{
+    if (!p || !pts || n < 4 || (n - 1) % 3) return InvalidParameter;
+    add_open(p, pts, n, PathPointTypeBezier);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipAddPathBeziersI(GpPath *p, const GpPoint *pts, INT n)
+{
+    if (!p || !pts || n < 4 || (n - 1) % 3) return InvalidParameter;
+    std::vector<GpPointF> f = to_f(pts, n);
+    return tt_GdipAddPathBeziers(p, f.data(), n);
+}
+static WINAPI GpStatus tt_GdipAddPathBezier(GpPath *p, REAL x1, REAL y1, REAL x2, REAL y2, REAL x3, REAL y3, REAL x4, REAL y4)
+{
+    GpPointF pts[4] = { { x1, y1 }, { x2, y2 }, { x3, y3 }, { x4, y4 } };
+    return tt_GdipAddPathBeziers(p, pts, 4);
+}
+static WINAPI GpStatus tt_GdipAddPathBezierI(GpPath *p, INT x1, INT y1, INT x2, INT y2, INT x3, INT y3, INT x4, INT y4)
+{
+    return tt_GdipAddPathBezier(p, (REAL)x1, (REAL)y1, (REAL)x2, (REAL)y2, (REAL)x3, (REAL)y3, (REAL)x4, (REAL)y4);
+}
+static WINAPI GpStatus tt_GdipAddPathArc(GpPath *p, REAL x, REAL y, REAL w, REAL h, REAL start, REAL sweep)
+{
+    if (!p || !(w > 0) || !(h > 0) || !isfinite(start) || !isfinite(sweep)) return InvalidParameter;
+    if (sweep == 0) return Ok;   /* Windows adds nothing */
+    std::vector<GpPointF> b;
+    arc_beziers(x, y, w, h, start, sweep, b);
+    add_open(p, b.data(), (INT)b.size(), PathPointTypeBezier);
+    if (fabsf(sweep) >= 360) close_figure(p);   /* a whole ellipse is a closed figure (Windows) */
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipAddPathArcI(GpPath *p, INT x, INT y, INT w, INT h, REAL start, REAL sweep) { return tt_GdipAddPathArc(p, (REAL)x, (REAL)y, (REAL)w, (REAL)h, start, sweep); }
+static WINAPI GpStatus tt_GdipAddPathEllipse(GpPath *p, REAL x, REAL y, REAL w, REAL h)
+{
+    if (!p) return InvalidParameter;
+    std::vector<GpPointF> b;
+    ellipse_beziers(x, y, w, h, b);
+    add_closed(p, b.data(), (INT)b.size(), PathPointTypeBezier);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipAddPathEllipseI(GpPath *p, INT x, INT y, INT w, INT h) { return tt_GdipAddPathEllipse(p, (REAL)x, (REAL)y, (REAL)w, (REAL)h); }
+static WINAPI GpStatus tt_GdipAddPathRectangle(GpPath *p, REAL x, REAL y, REAL w, REAL h)
+{
+    if (!p) return InvalidParameter;
+    if (!(w > 0) || !(h > 0)) return Ok;   /* Windows: nothing added */
+    GpPointF r[4] = { { x, y }, { x + w, y }, { x + w, y + h }, { x, y + h } };
+    add_closed(p, r, 4, PathPointTypeLine);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipAddPathRectangleI(GpPath *p, INT x, INT y, INT w, INT h) { return tt_GdipAddPathRectangle(p, (REAL)x, (REAL)y, (REAL)w, (REAL)h); }
+static WINAPI GpStatus tt_GdipAddPathRectangles(GpPath *p, const GpRectF *r, INT n)
+{
+    if (!p || !r || n <= 0) return InvalidParameter;
+    for (INT i = 0; i < n; i++) tt_GdipAddPathRectangle(p, r[i].X, r[i].Y, r[i].Width, r[i].Height);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipAddPathRectanglesI(GpPath *p, const GpRect *r, INT n)
+{
+    if (!p || !r || n <= 0) return InvalidParameter;
+    for (INT i = 0; i < n; i++) tt_GdipAddPathRectangle(p, (REAL)r[i].X, (REAL)r[i].Y, (REAL)r[i].Width, (REAL)r[i].Height);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipAddPathPolygon(GpPath *p, const GpPointF *pts, INT n)
+{
+    if (!p || !pts || n < 3) return InvalidParameter;
+    add_closed(p, pts, n, PathPointTypeLine);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipAddPathPolygonI(GpPath *p, const GpPoint *pts, INT n)
+{
+    if (!p || !pts || n < 3) return InvalidParameter;
+    std::vector<GpPointF> f = to_f(pts, n);
+    return tt_GdipAddPathPolygon(p, f.data(), n);
+}
+static WINAPI GpStatus tt_GdipAddPathPie(GpPath *p, REAL x, REAL y, REAL w, REAL h, REAL start, REAL sweep)
+{
+    if (!p) return InvalidParameter;
+    GpPointF c = { x + w / 2, y + h / 2 };
+    push(p, c, PathPointTypeStart);
+    p->newfig = false;
+    GpStatus st = Ok;
+    if (!(w > 0) || !(h > 0) || !isfinite(start) || !isfinite(sweep)) st = InvalidParameter;   /* Windows keeps the centre */
+    else {
+        std::vector<GpPointF> b;
+        arc_beziers(x, y, w, h, start, sweep, b);
+        push(p, b[0], PathPointTypeLine);
+        for (size_t i = 1; i < b.size(); i++) push(p, b[i], PathPointTypeBezier);
+    }
+    close_figure(p);
+    return st;
+}
+static WINAPI GpStatus tt_GdipAddPathPieI(GpPath *p, INT x, INT y, INT w, INT h, REAL start, REAL sweep) { return tt_GdipAddPathPie(p, (REAL)x, (REAL)y, (REAL)w, (REAL)h, start, sweep); }
+static WINAPI GpStatus tt_GdipAddPathCurve3(GpPath *p, const GpPointF *pts, INT n, INT off, INT nseg, REAL tension)
+{
+    if (!p || !pts || n < 2 || off < 0 || nseg < 1 || nseg >= n - off) return InvalidParameter;   /* not off + nseg: INT overflow */
+    std::vector<GpPointF> b;
+    curve_beziers(pts, n, off, nseg, tension, false, b);
+    add_open(p, b.data(), (INT)b.size(), PathPointTypeBezier);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipAddPathCurve2(GpPath *p, const GpPointF *pts, INT n, REAL tension)
+{
+    if (!p || !pts || n < 2) return InvalidParameter;
+    return tt_GdipAddPathCurve3(p, pts, n, 0, n - 1, tension);
+}
+static WINAPI GpStatus tt_GdipAddPathCurve(GpPath *p, const GpPointF *pts, INT n) { return tt_GdipAddPathCurve2(p, pts, n, 0.5f); }
+static WINAPI GpStatus tt_GdipAddPathCurve3I(GpPath *p, const GpPoint *pts, INT n, INT off, INT nseg, REAL tension)
+{
+    if (!p || !pts || n < 2) return InvalidParameter;
+    std::vector<GpPointF> f = to_f(pts, n);
+    return tt_GdipAddPathCurve3(p, f.data(), n, off, nseg, tension);
+}
+static WINAPI GpStatus tt_GdipAddPathCurve2I(GpPath *p, const GpPoint *pts, INT n, REAL tension) { return tt_GdipAddPathCurve3I(p, pts, n, 0, n - 1, tension); }
+static WINAPI GpStatus tt_GdipAddPathCurveI(GpPath *p, const GpPoint *pts, INT n) { return tt_GdipAddPathCurve2I(p, pts, n, 0.5f); }
+static WINAPI GpStatus tt_GdipAddPathClosedCurve2(GpPath *p, const GpPointF *pts, INT n, REAL tension)
+{
+    if (!p || !pts || n < 3) return InvalidParameter;
+    std::vector<GpPointF> b;
+    curve_beziers(pts, n, 0, n, tension, true, b);
+    add_closed(p, b.data(), (INT)b.size(), PathPointTypeBezier);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipAddPathClosedCurve(GpPath *p, const GpPointF *pts, INT n) { return tt_GdipAddPathClosedCurve2(p, pts, n, 0.5f); }
+static WINAPI GpStatus tt_GdipAddPathClosedCurve2I(GpPath *p, const GpPoint *pts, INT n, REAL tension)
+{
+    if (!p || !pts || n < 3) return InvalidParameter;
+    std::vector<GpPointF> f = to_f(pts, n);
+    return tt_GdipAddPathClosedCurve2(p, f.data(), n, tension);
+}
+static WINAPI GpStatus tt_GdipAddPathClosedCurveI(GpPath *p, const GpPoint *pts, INT n) { return tt_GdipAddPathClosedCurve2I(p, pts, n, 0.5f); }
+static WINAPI GpStatus tt_GdipAddPathPath(GpPath *p, GpPath *add, BOOL connect)
+{
+    if (!p || !add) return InvalidParameter;
+    if (add->pts.empty()) return Ok;
+    std::vector<GpPointF> pts = add->pts;   /* add may be p */
+    std::vector<BYTE> types = add->types;
+    bool nf = add->newfig;
+    size_t first = p->pts.size();
+    p->pts.insert(p->pts.end(), pts.begin(), pts.end());
+    p->types.insert(p->types.end(), types.begin(), types.end());
+    if (connect && !p->newfig && first > 0) p->types[first] = (BYTE)((p->types[first] & ~PathPointTypePathTypeMask) | PathPointTypeLine);
+    p->newfig = nf;
+    return Ok;
+}
+
+/* ================================================================== transforming */
+static WINAPI GpStatus tt_GdipTransformPath(GpPath *p, GpMatrix *m)
+{
+    if (!p) return InvalidParameter;
+    if (!m) return Ok;
+    for (GpPointF &q : p->pts) q = xf(*m, q.X, q.Y);
+    return Ok;
+}
+static GpPath figs_to_path(const std::vector<Poly> &figs, const std::vector<bool> &closed, INT fill)
+{
+    GpPath r;
+    r.fill = fill;
+    for (size_t f = 0; f < figs.size(); f++) {
+        if (figs[f].empty()) continue;
+        for (size_t i = 0; i < figs[f].size(); i++) push(&r, figs[f][i], i ? PathPointTypeLine : PathPointTypeStart);
+        if (closed[f]) r.types.back() |= PathPointTypeCloseSubpath;
+    }
+    r.newfig = true;
+    return r;
+}
+static WINAPI GpStatus tt_GdipFlattenPath(GpPath *p, GpMatrix *m, REAL flatness)
+{
+    if (!p) return InvalidParameter;
+    if (p->pts.empty()) return Ok;
+    std::vector<Poly> figs;
+    std::vector<bool> closed;
+    flatten(*p, m ? *m : GpMatrix(), std::max(flatness, 0.01f), figs, &closed);
+    bool nf = p->newfig;
+    *p = figs_to_path(figs, closed, p->fill);
+    p->newfig = nf;
+    return Ok;
+}
+
+namespace {
+/* one side of a polyline offset by hw (negative: the right side), miter joins up to the limit, else bevels */
+void offset_side(const Poly &d, bool closed, REAL hw, Poly &out)
+{
+    size_t n = d.size();
+    auto dir = [&](size_t i, size_t j) {
+        REAL dx = d[j].X - d[i].X, dy = d[j].Y - d[i].Y, l = sqrtf(dx * dx + dy * dy);
+        return GpPointF{ dx / l, dy / l };
+    };
+    for (size_t i = 0; i < n; i++) {
+        bool has_in = closed || i > 0, has_out = closed || i + 1 < n;
+        GpPointF din = has_in ? dir((i + n - 1) % n, i) : GpPointF{}, dout = has_out ? dir(i, (i + 1) % n) : GpPointF{};
+        GpPointF nin = { din.Y * hw, -din.X * hw }, nout = { dout.Y * hw, -dout.X * hw };
+        if (!has_in) { out.push_back({ d[i].X + nout.X, d[i].Y + nout.Y }); continue; }
+        if (!has_out) { out.push_back({ d[i].X + nin.X, d[i].Y + nin.Y }); continue; }
+        REAL c = din.X * dout.X + din.Y * dout.Y;
+        if (c > 0.9999f) { out.push_back({ d[i].X + nout.X, d[i].Y + nout.Y }); continue; }
+        if (1 + c > 2.0f / 100) {   /* the miter length hw / cos(a/2) within the default limit 10 */
+            REAL k = 1 / (1 + c);
+            out.push_back({ d[i].X + (nin.X + nout.X) * k, d[i].Y + (nin.Y + nout.Y) * k });
+        } else {
+            out.push_back({ d[i].X + nin.X, d[i].Y + nin.Y });
+            out.push_back({ d[i].X + nout.X, d[i].Y + nout.Y });
+        }
+    }
+}
+/* the outline of a stroke as closed figures (Windows' Widen for flat caps and miter joins) */
+void widen_figs(const std::vector<Poly> &figs, const std::vector<bool> &closed, REAL w, std::vector<Poly> &out)
+{
+    REAL hw = w / 2;
+    for (size_t f = 0; f < figs.size(); f++) {
+        Poly d;
+        for (const GpPointF &q : figs[f]) if (d.empty() || !same(d.back(), q)) d.push_back(q);
+        if (closed[f] && d.size() > 1 && same(d.front(), d.back())) d.pop_back();
+        if (d.size() < 2) continue;
+        Poly left, right;
+        offset_side(d, closed[f], hw, left);
+        offset_side(d, closed[f], -hw, right);
+        if (closed[f]) {
+            out.push_back(left);
+            std::reverse(right.begin(), right.end());
+            out.push_back(right);
+        } else {
+            std::reverse(right.begin(), right.end());
+            left.insert(left.end(), right.begin(), right.end());
+            out.push_back(left);
+        }
+    }
+}
+REAL widen_width(const GpPen *pen)
+{
+    REAL w = pen->unit == UnitWorld || pen->unit == UnitPixel ? pen->width : pen->width * unit_px(pen->unit, 96);
+    return w > 0 ? w : 1;
+}
+/* the dashes of the pen applied to the polylines (solid: unchanged) */
+void dash_figs(const GpPen *pen, REAL w, std::vector<Poly> &figs, std::vector<bool> &closed)
+{
+    if (pen->dash_style == DashStyleSolid) return;
+    std::vector<REAL> pat;
+    const REAL dash[] = { 3, 1 }, dot[] = { 1, 1 }, dd[] = { 3, 1, 1, 1 }, ddd[] = { 3, 1, 1, 1, 1, 1 };
+    switch (pen->dash_style) {
+    case DashStyleDash: pat.assign(dash, dash + 2); break;
+    case DashStyleDot: pat.assign(dot, dot + 2); break;
+    case DashStyleDashDot: pat.assign(dd, dd + 4); break;
+    case DashStyleDashDotDot: pat.assign(ddd, ddd + 6); break;
+    default: pat = pen->custom_dash; break;
+    }
+    if (pat.empty()) return;
+    if (pat.size() & 1) { size_t k = pat.size(); for (size_t i = 0; i < k; i++) pat.push_back(pat[i]); }
+    REAL total = 0;
+    for (REAL &v : pat) { v *= w; total += v; }
+    if (!(total > 1e-3f)) return;
+    std::vector<Poly> out;
+    std::vector<bool> oc;
+    /* a points budget for the whole call (memory and work for microscopic patterns on huge paths, review 239 M1):
+     * once spent, the rest stays solid */
+    size_t budget = 1 << 18;
+    for (size_t f = 0; f < figs.size(); f++) {
+        const Poly &d = figs[f];
+        size_t n = d.size(), segs = closed[f] ? n : n - 1;
+        if (n < 2) continue;
+        if (!budget) { out.push_back(d); oc.push_back(closed[f]); continue; }
+        double pos = fmod((double)pen->dash_offset * w, (double)total);
+        if (pos < 0) pos += total;
+        size_t k = 0;
+        while (pos >= pat[k]) { pos -= pat[k]; k = (k + 1) % pat.size(); }
+        double left = pat[k] - pos;
+        Poly cur;
+        for (size_t i = 0; i < segs; i++) {
+            GpPointF a = d[i], b = d[(i + 1) % n];
+            double dx = (double)b.X - a.X, dy = (double)b.Y - a.Y, l = sqrt(dx * dx + dy * dy);
+            if (!(l > 0) || !isfinite(l)) continue;
+            auto at = [&](double t) { return GpPointF{ (REAL)(a.X + dx * t / l), (REAL)(a.Y + dy * t / l) }; };
+            double t = 0;
+            while (t < l) {
+                if (!budget) {   /* the rest of the figure solid */
+                    if (cur.empty()) cur.push_back(at(t));
+                    for (size_t j = i + 1; j <= segs; j++) cur.push_back(d[j % n]);
+                    i = segs;
+                    break;
+                }
+                double step = std::min(left, l - t);
+                GpPointF p0 = at(t), p1 = at(t + step);
+                if (!(k & 1)) { if (cur.empty()) { cur.push_back(p0); budget--; } cur.push_back(p1); budget -= budget > 0; }
+                t += step; left -= step;
+                if (left <= 1e-6) {
+                    if (!cur.empty()) { out.push_back(std::move(cur)); oc.push_back(false); cur.clear(); }
+                    k = (k + 1) % pat.size(); left = pat[k];
+                }
+            }
+        }
+        if (!cur.empty()) { out.push_back(std::move(cur)); oc.push_back(false); }
+    }
+    figs.swap(out);
+    closed.swap(oc);
+}
+}
+
+static WINAPI GpStatus tt_GdipWidenPath(GpPath *p, GpPen *pen, GpMatrix *m, REAL flatness)
+{
+    if (!p || !pen) return InvalidParameter;
+    if (p->pts.empty()) return OutOfMemory;   /* Windows */
+    std::vector<Poly> figs, outline;
+    std::vector<bool> closed;
+    flatten(*p, m ? *m : GpMatrix(), std::max(flatness, 0.01f), figs, &closed);
+    REAL w = widen_width(pen);
+    dash_figs(pen, w, figs, closed);
+    widen_figs(figs, closed, w, outline);
+    *p = figs_to_path(outline, std::vector<bool>(outline.size(), true), p->fill);
+    return Ok;
+}
+
+static WINAPI GpStatus tt_GdipGetPathWorldBounds(GpPath *p, GpRectF *r, const GpMatrix *m, const GpPen *pen)
+{
+    if (!p || !r) return InvalidParameter;
+    if (!path_bounds(*p, m, r)) return Ok;
+    if (pen) {
+        REAL hw = widen_width(pen) / 2;
+        if (m) hw *= sqrtf(fabsf(m->m[0] * m->m[3] - m->m[1] * m->m[2]));
+        r->X -= hw; r->Y -= hw; r->Width += 2 * hw; r->Height += 2 * hw;
+    }
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetPathWorldBoundsI(GpPath *p, GpRect *r, const GpMatrix *m, const GpPen *pen)
+{
+    if (!r) return InvalidParameter;
+    GpRectF f;
+    GpStatus st = tt_GdipGetPathWorldBounds(p, &f, m, pen);
+    if (st == Ok) *r = { to_int(floor(f.X)), to_int(floor(f.Y)), to_int(ceil(f.Width)), to_int(ceil(f.Height)) };
+    return st;
+}
+
+/* the pixel (x, y) rounds to, tested against the path filled by the region rule (Windows ignores the Graphics) */
+static bool path_hit(const GpPath &p, REAL x, REAL y)
+{
+    if (!isfinite(x) || !isfinite(y) || p.pts.empty()) return false;
+    double px = floor((double)x + 0.5), py = floor((double)y + 0.5);
+    if (fabs(px) > RGN_INF_MAX || fabs(py) > RGN_INF_MAX) return false;
+    INT win[4] = { (INT)px, (INT)py, (INT)px + 1, (INT)py + 1 };
+    std::vector<Poly> figs;
+    flatten(p, GpMatrix(), FlatnessDefault, figs, nullptr);
+    Bands b;
+    polys_to_bands(figs, p.fill == FillModeWinding, win, b);
+    return !b.empty();
+}
+static WINAPI GpStatus tt_GdipIsVisiblePathPoint(GpPath *p, REAL x, REAL y, GpGraphics *g, BOOL *res)
+{
+    (void)g;
+    if (!p || !res) return InvalidParameter;
+    *res = path_hit(*p, x, y);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipIsVisiblePathPointI(GpPath *p, INT x, INT y, GpGraphics *g, BOOL *res) { return tt_GdipIsVisiblePathPoint(p, (REAL)x, (REAL)y, g, res); }
+static WINAPI GpStatus tt_GdipIsOutlineVisiblePathPoint(GpPath *p, REAL x, REAL y, GpPen *pen, GpGraphics *g, BOOL *res)
+{
+    (void)g;
+    if (!p || !pen || !res) return InvalidParameter;
+    *res = FALSE;
+    if (p->pts.empty()) return Ok;
+    GpPath w = *p;
+    GpStatus st = tt_GdipWidenPath(&w, pen, nullptr, FlatnessDefault);
+    if (st != Ok) return st;
+    w.fill = FillModeWinding;
+    *res = path_hit(w, x, y);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipIsOutlineVisiblePathPointI(GpPath *p, INT x, INT y, GpPen *pen, GpGraphics *g, BOOL *res)
+{
+    return tt_GdipIsOutlineVisiblePathPoint(p, (REAL)x, (REAL)y, pen, g, res);
+}
+
+/* ================================================================== drawing */
+static GpStatus check(GpGraphics *g, const void *obj) { if (!g || !obj) return InvalidParameter; return g->busy ? ObjectBusy : Ok; }
+static GpStatus draw_path(GpGraphics *g, const GpPen *pen, const GpPath &p)
+{
+    if (p.pts.empty()) return Ok;
+    GpMatrix dm = device_matrix(g);
+    std::vector<Poly> figs;
+    std::vector<bool> closed;
+    flatten(p, dm, FlatnessDefault, figs, &closed);
+    return stroke_device(g, pen, figs, closed, pen_width(g, pen, dm));
+}
+static GpStatus fill_path(GpGraphics *g, const GpBrush *b, const GpPath &p)
+{
+    if (p.pts.empty()) return Ok;
+    std::vector<Poly> figs;
+    flatten(p, device_matrix(g), FlatnessDefault, figs, nullptr);
+    return fill_polys(g, figs, p.fill == FillModeWinding, b);
+}
+static WINAPI GpStatus tt_GdipDrawPath(GpGraphics *g, GpPen *pen, GpPath *p)
+{
+    GpStatus st = check(g, pen);
+    if (st != Ok) return st;
+    if (!p) return InvalidParameter;
+    return draw_path(g, pen, *p);
+}
+static WINAPI GpStatus tt_GdipFillPath(GpGraphics *g, GpBrush *b, GpPath *p)
+{
+    GpStatus st = check(g, b);
+    if (st != Ok) return st;
+    if (!p) return InvalidParameter;
+    return fill_path(g, b, *p);
+}
+static WINAPI GpStatus tt_GdipDrawArc(GpGraphics *g, GpPen *pen, REAL x, REAL y, REAL w, REAL h, REAL start, REAL sweep)
+{
+    GpStatus st = check(g, pen);
+    if (st != Ok) return st;
+    GpPath p;
+    if (tt_GdipAddPathArc(&p, x, y, w, h, start, sweep) != Ok) return Ok;   /* a degenerate ellipse draws nothing */
+    return draw_path(g, pen, p);
+}
+static WINAPI GpStatus tt_GdipDrawArcI(GpGraphics *g, GpPen *pen, INT x, INT y, INT w, INT h, REAL start, REAL sweep) { return tt_GdipDrawArc(g, pen, (REAL)x, (REAL)y, (REAL)w, (REAL)h, start, sweep); }
+static WINAPI GpStatus tt_GdipDrawPie(GpGraphics *g, GpPen *pen, REAL x, REAL y, REAL w, REAL h, REAL start, REAL sweep)
+{
+    GpStatus st = check(g, pen);
+    if (st != Ok) return st;
+    GpPath p;
+    if (tt_GdipAddPathPie(&p, x, y, w, h, start, sweep) != Ok) return Ok;
+    return draw_path(g, pen, p);
+}
+static WINAPI GpStatus tt_GdipDrawPieI(GpGraphics *g, GpPen *pen, INT x, INT y, INT w, INT h, REAL start, REAL sweep) { return tt_GdipDrawPie(g, pen, (REAL)x, (REAL)y, (REAL)w, (REAL)h, start, sweep); }
+static WINAPI GpStatus tt_GdipFillPie(GpGraphics *g, GpBrush *b, REAL x, REAL y, REAL w, REAL h, REAL start, REAL sweep)
+{
+    GpStatus st = check(g, b);
+    if (st != Ok) return st;
+    GpPath p;
+    if (tt_GdipAddPathPie(&p, x, y, w, h, start, sweep) != Ok) return Ok;
+    return fill_path(g, b, p);
+}
+static WINAPI GpStatus tt_GdipFillPieI(GpGraphics *g, GpBrush *b, INT x, INT y, INT w, INT h, REAL start, REAL sweep) { return tt_GdipFillPie(g, b, (REAL)x, (REAL)y, (REAL)w, (REAL)h, start, sweep); }
+static WINAPI GpStatus tt_GdipDrawBeziers(GpGraphics *g, GpPen *pen, const GpPointF *pts, INT n)
+{
+    GpStatus st = check(g, pen);
+    if (st != Ok) return st;
+    GpPath p;
+    if ((st = tt_GdipAddPathBeziers(&p, pts, n)) != Ok) return st;
+    return draw_path(g, pen, p);
+}
+static WINAPI GpStatus tt_GdipDrawBeziersI(GpGraphics *g, GpPen *pen, const GpPoint *pts, INT n)
+{
+    if (!pts || n <= 0) return InvalidParameter;
+    std::vector<GpPointF> f = to_f(pts, n);
+    return tt_GdipDrawBeziers(g, pen, f.data(), n);
+}
+static WINAPI GpStatus tt_GdipDrawBezier(GpGraphics *g, GpPen *pen, REAL x1, REAL y1, REAL x2, REAL y2, REAL x3, REAL y3, REAL x4, REAL y4)
+{
+    GpPointF pts[4] = { { x1, y1 }, { x2, y2 }, { x3, y3 }, { x4, y4 } };
+    return tt_GdipDrawBeziers(g, pen, pts, 4);
+}
+static WINAPI GpStatus tt_GdipDrawBezierI(GpGraphics *g, GpPen *pen, INT x1, INT y1, INT x2, INT y2, INT x3, INT y3, INT x4, INT y4)
+{
+    return tt_GdipDrawBezier(g, pen, (REAL)x1, (REAL)y1, (REAL)x2, (REAL)y2, (REAL)x3, (REAL)y3, (REAL)x4, (REAL)y4);
+}
+static WINAPI GpStatus tt_GdipDrawCurve3(GpGraphics *g, GpPen *pen, const GpPointF *pts, INT n, INT off, INT nseg, REAL tension)
+{
+    GpStatus st = check(g, pen);
+    if (st != Ok) return st;
+    GpPath p;
+    if ((st = tt_GdipAddPathCurve3(&p, pts, n, off, nseg, tension)) != Ok) return st;
+    return draw_path(g, pen, p);
+}
+static WINAPI GpStatus tt_GdipDrawCurve2(GpGraphics *g, GpPen *pen, const GpPointF *pts, INT n, REAL tension)
+{
+    if (!pts || n < 2) return g && pen ? InvalidParameter : check(g, pen);
+    return tt_GdipDrawCurve3(g, pen, pts, n, 0, n - 1, tension);
+}
+static WINAPI GpStatus tt_GdipDrawCurve(GpGraphics *g, GpPen *pen, const GpPointF *pts, INT n) { return tt_GdipDrawCurve2(g, pen, pts, n, 0.5f); }
+static WINAPI GpStatus tt_GdipDrawCurve3I(GpGraphics *g, GpPen *pen, const GpPoint *pts, INT n, INT off, INT nseg, REAL tension)
+{
+    if (!pts || n <= 0) return InvalidParameter;
+    std::vector<GpPointF> f = to_f(pts, n);
+    return tt_GdipDrawCurve3(g, pen, f.data(), n, off, nseg, tension);
+}
+static WINAPI GpStatus tt_GdipDrawCurve2I(GpGraphics *g, GpPen *pen, const GpPoint *pts, INT n, REAL tension)
+{
+    if (!pts || n <= 0) return InvalidParameter;
+    std::vector<GpPointF> f = to_f(pts, n);
+    return tt_GdipDrawCurve2(g, pen, f.data(), n, tension);
+}
+static WINAPI GpStatus tt_GdipDrawCurveI(GpGraphics *g, GpPen *pen, const GpPoint *pts, INT n) { return tt_GdipDrawCurve2I(g, pen, pts, n, 0.5f); }
+static WINAPI GpStatus tt_GdipDrawClosedCurve2(GpGraphics *g, GpPen *pen, const GpPointF *pts, INT n, REAL tension)
+{
+    GpStatus st = check(g, pen);
+    if (st != Ok) return st;
+    GpPath p;
+    if ((st = tt_GdipAddPathClosedCurve2(&p, pts, n, tension)) != Ok) return st;
+    return draw_path(g, pen, p);
+}
+static WINAPI GpStatus tt_GdipDrawClosedCurve(GpGraphics *g, GpPen *pen, const GpPointF *pts, INT n) { return tt_GdipDrawClosedCurve2(g, pen, pts, n, 0.5f); }
+static WINAPI GpStatus tt_GdipDrawClosedCurve2I(GpGraphics *g, GpPen *pen, const GpPoint *pts, INT n, REAL tension)
+{
+    if (!pts || n <= 0) return InvalidParameter;
+    std::vector<GpPointF> f = to_f(pts, n);
+    return tt_GdipDrawClosedCurve2(g, pen, f.data(), n, tension);
+}
+static WINAPI GpStatus tt_GdipDrawClosedCurveI(GpGraphics *g, GpPen *pen, const GpPoint *pts, INT n) { return tt_GdipDrawClosedCurve2I(g, pen, pts, n, 0.5f); }
+static WINAPI GpStatus tt_GdipFillClosedCurve2(GpGraphics *g, GpBrush *b, const GpPointF *pts, INT n, REAL tension, INT fill)
+{
+    GpStatus st = check(g, b);
+    if (st != Ok) return st;
+    if (fill != FillModeAlternate && fill != FillModeWinding) return InvalidParameter;
+    GpPath p;
+    p.fill = fill;
+    if ((st = tt_GdipAddPathClosedCurve2(&p, pts, n, tension)) != Ok) return st;
+    return fill_path(g, b, p);
+}
+static WINAPI GpStatus tt_GdipFillClosedCurve(GpGraphics *g, GpBrush *b, const GpPointF *pts, INT n) { return tt_GdipFillClosedCurve2(g, b, pts, n, 0.5f, FillModeAlternate); }
+static WINAPI GpStatus tt_GdipFillClosedCurve2I(GpGraphics *g, GpBrush *b, const GpPoint *pts, INT n, REAL tension, INT fill)
+{
+    if (!pts || n <= 0) return InvalidParameter;
+    std::vector<GpPointF> f = to_f(pts, n);
+    return tt_GdipFillClosedCurve2(g, b, f.data(), n, tension, fill);
+}
+static WINAPI GpStatus tt_GdipFillClosedCurveI(GpGraphics *g, GpBrush *b, const GpPoint *pts, INT n) { return tt_GdipFillClosedCurve2I(g, b, pts, n, 0.5f, FillModeAlternate); }
+
+TT_EXPORTS("gdiplus", gdiplus_path,
+    TT_X(GdipCreatePath), TT_X(GdipCreatePath2), TT_X(GdipCreatePath2I), TT_X(GdipClonePath), TT_X(GdipDeletePath), TT_X(GdipResetPath),
+    TT_X(GdipGetPointCount), TT_X(GdipGetPathFillMode), TT_X(GdipSetPathFillMode), TT_X(GdipGetPathPoints), TT_X(GdipGetPathPointsI),
+    TT_X(GdipGetPathTypes), TT_X(GdipGetPathData), TT_X(GdipGetPathLastPoint), TT_X(GdipStartPathFigure), TT_X(GdipClosePathFigure),
+    TT_X(GdipClosePathFigures), TT_X(GdipSetPathMarker), TT_X(GdipClearPathMarkers), TT_X(GdipReversePath),
+    TT_X(GdipAddPathLine), TT_X(GdipAddPathLineI), TT_X(GdipAddPathLine2), TT_X(GdipAddPathLine2I),
+    TT_X(GdipAddPathBezier), TT_X(GdipAddPathBezierI), TT_X(GdipAddPathBeziers), TT_X(GdipAddPathBeziersI),
+    TT_X(GdipAddPathArc), TT_X(GdipAddPathArcI), TT_X(GdipAddPathEllipse), TT_X(GdipAddPathEllipseI),
+    TT_X(GdipAddPathRectangle), TT_X(GdipAddPathRectangleI), TT_X(GdipAddPathRectangles), TT_X(GdipAddPathRectanglesI),
+    TT_X(GdipAddPathPolygon), TT_X(GdipAddPathPolygonI), TT_X(GdipAddPathPie), TT_X(GdipAddPathPieI),
+    TT_X(GdipAddPathCurve), TT_X(GdipAddPathCurveI), TT_X(GdipAddPathCurve2), TT_X(GdipAddPathCurve2I), TT_X(GdipAddPathCurve3), TT_X(GdipAddPathCurve3I),
+    TT_X(GdipAddPathClosedCurve), TT_X(GdipAddPathClosedCurveI), TT_X(GdipAddPathClosedCurve2), TT_X(GdipAddPathClosedCurve2I),
+    TT_X(GdipAddPathPath), TT_X(GdipTransformPath), TT_X(GdipFlattenPath), TT_X(GdipWidenPath),
+    TT_X(GdipGetPathWorldBounds), TT_X(GdipGetPathWorldBoundsI), TT_X(GdipIsVisiblePathPoint), TT_X(GdipIsVisiblePathPointI),
+    TT_X(GdipIsOutlineVisiblePathPoint), TT_X(GdipIsOutlineVisiblePathPointI),
+    TT_X(GdipDrawPath), TT_X(GdipFillPath), TT_X(GdipDrawArc), TT_X(GdipDrawArcI), TT_X(GdipDrawPie), TT_X(GdipDrawPieI),
+    TT_X(GdipFillPie), TT_X(GdipFillPieI), TT_X(GdipDrawBezier), TT_X(GdipDrawBezierI), TT_X(GdipDrawBeziers), TT_X(GdipDrawBeziersI),
+    TT_X(GdipDrawCurve), TT_X(GdipDrawCurveI), TT_X(GdipDrawCurve2), TT_X(GdipDrawCurve2I), TT_X(GdipDrawCurve3), TT_X(GdipDrawCurve3I),
+    TT_X(GdipDrawClosedCurve), TT_X(GdipDrawClosedCurveI), TT_X(GdipDrawClosedCurve2), TT_X(GdipDrawClosedCurve2I),
+    TT_X(GdipFillClosedCurve), TT_X(GdipFillClosedCurveI), TT_X(GdipFillClosedCurve2), TT_X(GdipFillClosedCurve2I))
