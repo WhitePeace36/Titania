@@ -333,7 +333,8 @@ the reverse, so `CreateProcess` works across architectures; .NET IL-only images 
   restores `esp` from `REG_ESP` of the sigcontext.
 - Built with `-mincoming-stack-boundary=2`: Windows only guarantees 4-byte stack alignment on x86.
 - Unimplemented stdcall imports pop their arguments (`ret N`): the sizes come from Wine's .spec
-  files (`gen/gen_stub_args.py` -> `src/stub_args.inc`).
+  files (`gen/gen_stub_args.py` -> `src/stub_args.inc`). What every stub returns (both arches):
+  the function's failure by return type (`gen/gen_stub_returns.py` -> `src/stub_returns.inc`).
 - msvcrt's x86 exception helpers (`src/msvcrt_eh32.cpp`) for programs linked against the system
   msvcrt.dll: `_except_handler3/4`, `_local_unwind2/4`, `__CxxFrameHandler3`, `_CxxThrowException`,
   rethrow, `type_info`. After a catch block the function's saved ESP is put back, as MSVC's

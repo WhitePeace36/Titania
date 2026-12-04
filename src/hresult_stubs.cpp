@@ -1,10 +1,9 @@
 /*
  * Honest failures for COM/HRESULT factory functions that are not implemented yet.
  *
- * The generic unimplemented-import stub (src/loader.cpp) returns 0, which for these functions
- * means S_OK with an unwritten output pointer (Godot once dereferenced such a "factory" and
- * crashed). These return E_NOTIMPL and clear the output instead, so callers take their fallback
- * paths. (DirectWrite has its own implementation now: src/dwrite.cpp.)
+ * The generic unimplemented-import stub (src/loader_builtin.cpp) returns E_NOTIMPL for these too
+ * (src/stub_returns.inc) but cannot clear the output pointer (Godot once dereferenced such a
+ * "factory"). These clear it as well, so callers take their fallback paths. (DirectWrite has its own implementation now: src/dwrite.cpp.)
  */
 #include "titania.h"
 #include "com.h"

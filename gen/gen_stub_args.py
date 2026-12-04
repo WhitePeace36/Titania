@@ -121,4 +121,5 @@ def byname():
     print('%d of %d names unambiguous' % (len(keep), len(table)), file=sys.stderr)
 
 
-byname() if sys.argv[1] == '--byname' else main()
+if __name__ == '__main__':
+    byname() if sys.argv[1] == '--byname' else main()

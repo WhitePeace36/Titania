@@ -3357,6 +3357,10 @@ static int stub_page(void)
     SetLastError(0);
     if (call_std) CHECK(call_std() == 0 && GetLastError() == ERROR_CALL_NOT_IMPLEMENTED);
 #endif
+    /* audit 5.1: a stub fails like its function (stubpage_dll.c stub_kinds) */
+    int (*kinds)(void) = (void *)GetProcAddress(m, "stub_kinds");
+    CHECK(kinds != NULL);
+    if (kinds) CHECK(kinds() == 0);
     printf(fails ? "PROCESS STUBPAGE FAIL\n" : "PROCESS STUBPAGE OK\n");
     return fails;
 }

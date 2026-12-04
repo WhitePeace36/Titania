@@ -124,8 +124,9 @@ only for tasks on the language rules or overall architecture (day-to-day rules a
   `docs/IMPORT_GAPS.md`. Say when something needs hardware you don't have.
 
 ## Runtime rules
-- Unimplemented imports return 0; COM/HRESULT factories get an honest E_NOTIMPL stub in
-  `src/hresult_stubs.cpp`. Memory the app frees with LocalFree comes from `tt_local_alloc`.
+- Unimplemented imports fail by return type (`src/stub_returns.inc`, `gen/gen_stub_returns.py`;
+  rerun after adding a builtin DLL); factories whose out pointer callers read anyway get an honest
+  stub that clears it in `src/hresult_stubs.cpp`. Memory the app frees with LocalFree comes from `tt_local_alloc`.
 - Wayland and PipeWire only: no X11, XWayland, GLX, PulseAudio or ALSA paths. Standard Wayland
   protocols first; KDE ones only optional (today `kde_output_order_v1`).
 

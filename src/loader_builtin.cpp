@@ -420,15 +420,73 @@ int tt_check_exports(void)
 
 /* ------------------------------------------------------------------ unimplemented-import stubs */
 
-typedef struct { char dll[48]; char func[80]; int calls; } stub_info;
+/* What a stub returns (audit 5.1: every stub returned 0, which is success for HRESULT, NTSTATUS, LSTATUS/DWORD error
+ * codes, MMRESULT and CONFIGRET functions; the caller then read output parameters nobody wrote, as with rasapi32).
+ * Windows has no stubs (the import fails at load); a stub fails like the function would: by the return type, from
+ * src/stub_returns.inc (gen/gen_stub_returns.py, Wine's and the SDK's prototypes). */
+enum stub_kind : uint8_t { STUB_ZERO, STUB_VOID, STUB_HRESULT, STUB_NTSTATUS, STUB_ERROR, STUB_MMRESULT, STUB_MCIERROR,
+                           STUB_CONFIGRET, STUB_SECSTATUS, STUB_MINUS1, STUB_UNKNOWN };
+static const struct { uint64_t value; const char *what; } stub_kinds[] = {
+    { 0, "0 (FALSE/NULL)" },                           /* BOOL, pointers, handles, counts */
+    { 0, "nothing (void)" },
+    { 0x80004001, "E_NOTIMPL" },
+    { 0xC0000002, "STATUS_NOT_IMPLEMENTED" },
+    { ERROR_CALL_NOT_IMPLEMENTED, "ERROR_CALL_NOT_IMPLEMENTED" },   /* LSTATUS, DWORD error codes (Reg*, Ras*, Net*) */
+    { 8, "MMSYSERR_NOTSUPPORTED" },
+    { 256 + 18, "MCIERR_UNSUPPORTED_FUNCTION" },
+    { 0x34, "CR_CALL_NOT_IMPLEMENTED" },
+    { 0x80090302, "SEC_E_UNSUPPORTED_FUNCTION" },
+    { ~(uint64_t)0, "-1 (INVALID_HANDLE_VALUE)" },     /* INVALID_HANDLE_VALUE, INVALID_FILE_ATTRIBUTES, SOCKET_ERROR, CRT -1 */
+    { 0, "0, return type unknown" },
+};
+#include "stub_returns.inc"
+
+typedef struct { char dll[48]; char func[80]; int logged; stub_kind kind; } stub_info;
 static bool stub_strict;   /* TITANIA_STRICT, read by the first make_stub (before any stub can run; S2: was read on every call) */
+
+static __attribute__((noinline)) void stub_log(stub_info *si)
+{
+    tt_log("unimplemented: %s!%s called, returning %s\n", si->dll, si->func, stub_kinds[si->kind].what);
+    if (si->kind == STUB_UNKNOWN && tt_debug)
+        tt_log("unimplemented: %s!%s: no prototype known (gen/gen_stub_returns.py), 0 may be read as success\n", si->dll, si->func);
+}
 
 static WINAPI uint64_t tt_unimplemented(stub_info *si)
 {
-    if (si->calls++ < 3) tt_log("unimplemented: %s!%s called\n", si->dll, si->func);
+    /* every stub once at the default log level: game logs show which imports are missing */
+    if (!__atomic_load_n(&si->logged, __ATOMIC_RELAXED) && !__atomic_exchange_n(&si->logged, 1, __ATOMIC_RELAXED)) stub_log(si);
     if (stub_strict) { tt_log("TITANIA_STRICT set, aborting\n"); abort(); }
-    tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
-    return 0;
+    if (si->kind != STUB_VOID) tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
+    return stub_kinds[si->kind].value;
+}
+
+static int stub_return_find(const char *key)
+{
+    size_t lo = 0, hi = sizeof stub_returns / sizeof *stub_returns;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        int c = strcmp(key, stub_returns[mid].name);
+        if (!c) return stub_returns[mid].kind;
+        if (c < 0) hi = mid; else lo = mid + 1;
+    }
+    return -1;
+}
+/* the stub kind of dll!func; an API set (whose host is not named) takes the kind every DLL exporting the name agrees on */
+static stub_kind stub_return_kind(const char *dll, const char *func)
+{
+    char lname[64], key[160];
+    tt_loader::base_name_lower(dll, lname, sizeof lname, true);
+    snprintf(key, sizeof key, "%s!%s", lname, func);
+    int k = stub_return_find(key);
+    if (k >= 0) return (stub_kind)k;
+    if (strncmp(lname, "api-ms-", 7) && strncmp(lname, "ext-ms-", 7)) return STUB_UNKNOWN;
+    for (const auto &e : stub_returns) {   /* (once per stub, at load) */
+        const char *bang = strchr(e.name, '!');
+        if (strcmp(bang + 1, func)) continue;
+        if (k >= 0 && k != e.kind) return STUB_UNKNOWN;
+        k = e.kind;
+    }
+    return k >= 0 ? (stub_kind)k : STUB_UNKNOWN;
 }
 
 #ifndef __x86_64__
@@ -521,6 +579,7 @@ void *tt_loader::make_stub(const char *dll, const char *func)
     if (!si) { munmap(no_memfd ? p : wpage, page); return NULL; }   /* (a pool slot is lost) */
     snprintf(si->dll, sizeof si->dll, "%s", dll);
     snprintf(si->func, sizeof si->func, "%s", func);
+    si->kind = stub_return_kind(dll, func);
     void *target = (void *)tt_unimplemented;
 #ifdef __x86_64__
     /* movabs rcx, si ; movabs rax, tt_unimplemented ; jmp rax */
