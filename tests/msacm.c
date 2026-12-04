@@ -771,7 +771,10 @@ static DWORD WINAPI choose_driver(void *arg)
     (void)arg;
     HWND d = NULL;
     for (int i = 0; i < 500 && !d; i++) { d = FindWindowW(L"#32770", choose_title); if (!d) Sleep(20); }
-    if (!d) return 1;
+    if (!d) {   /* never seen under its title: close any dialog so the test fails instead of hanging */
+        if ((d = FindWindowW(L"#32770", NULL))) PostMessageW(d, WM_COMMAND, IDCANCEL, 0);
+        return 1;
+    }
     Sleep(50);
     choose_seen = (int)SendDlgItemMessageW(d, IDD_ACMFORMATCHOOSE_CMB_FORMATTAG, CB_GETCOUNT, 0, 0) * 100 +
                   (int)SendDlgItemMessageW(d, IDD_ACMFORMATCHOOSE_CMB_FORMAT, CB_GETCOUNT, 0, 0);
@@ -794,6 +797,23 @@ static UINT WINAPI choose_hook(HWND d, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == WM_INITDIALOG) { CHECK(lp == 0x1234); PostMessageW(d, WM_COMMAND, IDOK, 0); }
     return FALSE;
 }
+/* a hook that puts in a format item the dialog does not know, selects it and presses OK */
+static UINT WINAPI choose_bad_hook(HWND d, UINT msg, WPARAM wp, LPARAM lp)
+{
+    (void)wp; (void)lp;
+    if (msg == WM_INITDIALOG) {
+        LRESULT i = SendDlgItemMessageW(d, IDD_ACMFORMATCHOOSE_CMB_FORMAT, CB_ADDSTRING, 0, (LPARAM)L"bogus");
+        SendDlgItemMessageW(d, IDD_ACMFORMATCHOOSE_CMB_FORMAT, CB_SETITEMDATA, i, 0x7fffffff);
+        SendDlgItemMessageW(d, IDD_ACMFORMATCHOOSE_CMB_FORMAT, CB_SETCURSEL, i, 0);
+        PostMessageW(d, WM_COMMAND, IDOK, 0);
+    }
+    return FALSE;
+}
+/* an app dialog template (title "T", the tag and format combo boxes), DWORD aligned but at 4 mod 16 */
+#define CHOOSE_TPL 0x0000, 0x80C0 /* WS_POPUP WS_CAPTION */, 0, 0, 2, 0, 0, 100, 50, 0, 0, 'T', 0, 0, \
+    0x0003, 0x5020 /* CBS_DROPDOWNLIST WS_CHILD WS_VSCROLL */, 0, 0, 5, 5, 90, 60, IDD_ACMFORMATCHOOSE_CMB_FORMATTAG, 0xFFFF, 0x0085, 0, 0, 0, \
+    0x0003, 0x5020, 0, 0, 5, 20, 90, 60, IDD_ACMFORMATCHOOSE_CMB_FORMAT, 0xFFFF, 0x0085, 0, 0
+static const struct { DWORD pad; WORD t[41]; } __attribute__((aligned(16))) choose_tpl = { 0, { CHOOSE_TPL } };
 static void test_choose(void)
 {
     BYTE buf[64]; WAVEFORMATEX ref = pcm(1, 22050, 16);
@@ -816,10 +836,12 @@ static void test_choose(void)
     RESET(); c.fdwStyle = a.fdwStyle = fw.fdwStyle = fa.fdwStyle = 0x100;
     CHECK(acmFormatChooseW(&c) == MMSYSERR_INVALFLAG && acmFormatChooseA(&a) == MMSYSERR_INVALFLAG);
     CHECK(acmFilterChooseW(&fw) == MMSYSERR_INVALFLAG && acmFilterChooseA(&fa) == MMSYSERR_INVALFLAG);
-    RESET(); c.fdwStyle = a.fdwStyle = ACMFORMATCHOOSE_STYLEF_ENABLEHOOK;
+    RESET(); c.fdwStyle = a.fdwStyle = ACMFORMATCHOOSE_STYLEF_ENABLEHOOK; fw.fdwStyle = fa.fdwStyle = ACMFILTERCHOOSE_STYLEF_ENABLEHOOK;
     CHECK(acmFormatChooseW(&c) == MMSYSERR_INVALPARAM && acmFormatChooseA(&a) == MMSYSERR_INVALPARAM);
-    RESET(); c.fdwStyle = a.fdwStyle = ACMFORMATCHOOSE_STYLEF_ENABLETEMPLATE;
+    CHECK(acmFilterChooseW(&fw) == MMSYSERR_INVALPARAM && acmFilterChooseA(&fa) == MMSYSERR_INVALPARAM);
+    RESET(); c.fdwStyle = a.fdwStyle = ACMFORMATCHOOSE_STYLEF_ENABLETEMPLATE; fw.fdwStyle = fa.fdwStyle = ACMFILTERCHOOSE_STYLEF_ENABLETEMPLATE;
     CHECK(acmFormatChooseW(&c) == MMSYSERR_INVALHANDLE && acmFormatChooseA(&a) == MMSYSERR_INVALHANDLE);
+    CHECK(acmFilterChooseW(&fw) == MMSYSERR_INVALHANDLE && acmFilterChooseA(&fa) == MMSYSERR_INVALHANDLE);
     RESET(); c.fdwStyle = ACMFORMATCHOOSE_STYLEF_ENABLETEMPLATEHANDLE;
     CHECK(acmFormatChooseW(&c) == MMSYSERR_INVALHANDLE);
     /* fdwEnum: bad flags fail like acmFormatEnum; a reference flag needs pwfxEnum; nothing to list: no driver (no dialog) */
@@ -832,6 +854,9 @@ static void test_choose(void)
     CHECK(acmFormatChooseW(&c) == MMSYSERR_NODRIVER && buf[0] == 0xcc);
     RESET(); a.fdwEnum = ACM_FORMATENUMF_HARDWARE;
     CHECK(acmFormatChooseA(&a) == MMSYSERR_NODRIVER && buf[0] == 0xcc);
+    /* without ENABLETEMPLATE the template name is not read: garbage there is harmless */
+    a.pszTemplateName = (LPCSTR)(ULONG_PTR)0x123456;
+    CHECK(acmFormatChooseA(&a) == MMSYSERR_NODRIVER);
     /* no filter driver: a valid request finds nothing to offer */
     RESET();
     CHECK(acmFilterChooseW(&fw) == MMSYSERR_NODRIVER && acmFilterChooseA(&fa) == MMSYSERR_NODRIVER && buf[0] == 0xcc);
@@ -872,6 +897,19 @@ static void test_choose(void)
     RESET(); c.fdwStyle = ACMFORMATCHOOSE_STYLEF_ENABLEHOOK; c.pfnHook = choose_hook; c.lCustData = 0x1234;
     c.fdwEnum = ACM_FORMATENUMF_WFORMATTAG; c.pwfxEnum = &ref;
     CHECK(acmFormatChooseW(&c) == MMSYSERR_NOERROR && ((WAVEFORMATEX *)buf)->wFormatTag == WAVE_FORMAT_PCM);
+    /* ENABLETEMPLATEHANDLE: a GMEM_MOVEABLE block, and the template pointer itself (at 4 mod 16) */
+    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, sizeof choose_tpl.t);
+    memcpy(GlobalLock(g), choose_tpl.t, sizeof choose_tpl.t); GlobalUnlock(g);
+    RESET(); c.fdwStyle = ACMFORMATCHOOSE_STYLEF_ENABLEHOOK | ACMFORMATCHOOSE_STYLEF_ENABLETEMPLATEHANDLE; c.pfnHook = choose_hook;
+    c.lCustData = 0x1234; c.hInstance = (HINSTANCE)g; c.fdwEnum = ACM_FORMATENUMF_WFORMATTAG; c.pwfxEnum = &ref;
+    CHECK(acmFormatChooseW(&c) == MMSYSERR_NOERROR && ((WAVEFORMATEX *)buf)->wFormatTag == WAVE_FORMAT_PCM && !wcscmp(c.szFormatTag, L"PCM"));
+    GlobalFree(g);
+    CHECK(((ULONG_PTR)choose_tpl.t & 15) == 4);
+    memset(buf, 0xcc, sizeof buf); c.hInstance = (HINSTANCE)choose_tpl.t;
+    CHECK(acmFormatChooseW(&c) == MMSYSERR_NOERROR && ((WAVEFORMATEX *)buf)->wFormatTag == WAVE_FORMAT_PCM);
+    /* a hook's own item in the format list (item data no index of the dialog): refused, nothing written */
+    RESET(); c.fdwStyle = ACMFORMATCHOOSE_STYLEF_ENABLEHOOK; c.pfnHook = choose_bad_hook; c.fdwEnum = ACM_FORMATENUMF_WFORMATTAG; c.pwfxEnum = &ref;
+    CHECK(acmFormatChooseW(&c) == ACMERR_NOTPOSSIBLE && buf[0] == 0xcc);
     DestroyWindow(owner);
 #undef RESET
 }

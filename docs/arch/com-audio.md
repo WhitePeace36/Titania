@@ -145,7 +145,11 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
   IDs (101 tag, 102 format, 9 help) listing what `acmFormatEnum` returns for `fdwEnum`/`pwfxEnum`; app templates,
   hooks (WM_INITDIALOG gets `lCustData`) and `INITTOWFXSTRUCT` work. Nothing to list is `MMSYSERR_NODRIVER`
   (no dialog); a too small `pwfx` is `ACMERR_NOTPOSSIBLE`. The built-in drivers have no filters, so
-  `acmFilterChooseA/W` validates and answers `MMSYSERR_NODRIVER`. Not yet: named formats (`CMB_CUSTOM`).
+  `acmFilterChooseA/W` validates and answers `MMSYSERR_NODRIVER` (derived from `ACM_METRIC_COUNT_FILTERS`).
+  `ENABLETEMPLATEHANDLE` takes a global memory handle or the template pointer itself. Not yet: named formats
+  (`CMB_CUSTOM`); the `MM_ACM_FORMATCHOOSE` verify messages to hooks (a hook cannot drop tags or formats, only
+  `fdwEnum` restricts the list); `STYLEF_CONTEXTHELP` is accepted but sends no `acmchoose_contextmenu` /
+  `acmchoose_contexthelp` to the owner.
 
 ## XAudio2
 
