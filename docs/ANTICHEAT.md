@@ -172,6 +172,14 @@ under Proton. In the game itself, two Titania gaps blocked the menu and are fixe
 overlapped `ReadFile` on io_uring returning only the cached part of a range (pak checksum errors).
 A child that exits in the bootstrapper (an EAC failure path) can hang in Mesa RADV's exit handler (a fork-child
 problem in Mesa), so such a failure shows no error; see `titania-patches/upstream/mesa-radv-atexit-fork.md`.
+The 32-bit bootstrapper's Windows code calls its Linux module straight, so the module calls libc with whatever
+stack the program has (4-byte aligned). A libc built for x86-64-v3 (CachyOS lib32-glibc) keeps SSE values on a
+16-byte aligned stack in some functions and crashed in `fork` (topic 270). The executable therefore exports the
+libc functions the module imports that do so and calls libc's on a realigned stack (`src/process.cpp`,
+`src/unixlib.dynlist`; i386 only, other functions and x86-64 untouched): `fork`, `getaddrinfo`, `gmtime`,
+`localtime_r`. Found with `tools/v3scan.py` on CachyOS lib32-glibc 2.44 (70 exports affected, 4 of them among the
+module's 157 imports, dumped from a live BattleBit run, 2026-12-04; ld.so, NSS and the gconv modules it uses are
+clean; Arch's lib32-glibc has none). A new glibc build or module can move this: rerun the tool on both.
 
 What Titania does for the bootstrapper (it is detected by product name or file name) is only what is
 true of Titania anyway: Linux system calls issued by Windows code run as Linux system calls, a game the

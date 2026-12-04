@@ -183,8 +183,8 @@ __declspec(dllexport) int run_unix_tests(void)
             printf("unix call entered at %u mod 16: status %#lx, host entry %u mod 16, fork %d, \"%s\"\n", mod, (unsigned long)r8, ap8.entry_sp, ap8.fork_status, ap8.text);
         CHECK(r8 == 0 && ap8.entry_sp == (sizeof(void *) == 8 ? 8u : 12u) && ap8.fork_status == 7 && !strcmp(ap8.text, "2.50"));
     }
-    /* topic 270: host code the program calls straight forks with libc's alignment whatever the program's stack (i386:
-     * the executable's fork realigns; without it CachyOS's x86-64-v3 libc crashed in the child) */
+    /* topics 270, 275: host code the program calls straight reaches fork, getaddrinfo, gmtime and localtime_r with libc's
+     * alignment whatever the program's stack (i386: the executable's realign; without, CachyOS's x86-64-v3 libc crashed) */
     {
 #ifdef _WIN64
         struct { int (__attribute__((sysv_abi)) *fn)(unsigned *); } fp9 = { NULL };   /* (the host's calling convention) */
@@ -203,7 +203,7 @@ __declspec(dllexport) int run_unix_tests(void)
 #endif
             int sp_ok = fork_sp == 98 /* (run without the probe: anticheat.exe) */ || fork_sp == (sizeof(void *) == 8 ? 8u : 12u);
             if (st != 7 || !sp_ok)
-                printf("host fork called at %u mod 16: child %d, libc's fork entered at %u mod 16\n", mod, st, fork_sp);
+                printf("host fork called at %u mod 16: child %d, libc entered at %u mod 16\n", mod, st, fork_sp);
             CHECK(st == 7 && sp_ok);
         }
     }

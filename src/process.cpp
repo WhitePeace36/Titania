@@ -825,6 +825,7 @@ __asm__(".pushsection .text\n.type tt_call_at_sp,@function\ntt_call_at_sp:\n    
  * (BattleBit Remastered, CachyOS lib32-glibc 2.44). The other entries on a stack of the runtime's own use the same
  * trampoline with Proton 11's value (TT_ENTRY_*, include/titania.h). */
 #ifdef __i386__
+#include <netdb.h>
 __asm__(".pushsection .text\n.globl tt_call_entry_n\n.hidden tt_call_entry_n\n.type tt_call_entry_n,@function\n"
         "tt_call_entry_n:\n    .cfi_startproc\n"   /* cdecl (fn, esp_mod, n, args) */
         "    pushl %ebp\n    .cfi_def_cfa_offset 8\n    .cfi_offset %ebp, -8\n    movl %esp, %ebp\n    .cfi_def_cfa_register %ebp\n"
@@ -837,15 +838,43 @@ __asm__(".pushsection .text\n.globl tt_call_entry_n\n.hidden tt_call_entry_n\n.t
         "    popl %ebp\n    .cfi_def_cfa %esp, 4\n    ret\n    .cfi_endproc\n.size tt_call_entry_n,.-tt_call_entry_n\n.popsection\n");
 /* That start alignment is not enough: what the program does on the way to the module moves the stack (the crash came
  * back on some launches only, topic 270). Host code called straight from Windows code may have any esp mod 4, so the
- * executable exports fork (src/unixlib.dynlist): a host library's call comes here first and reaches libc's on the
- * 16-byte boundary libc was built for. Titania's own calls pass through too. */
-static pid_t (*real_fork)(void);   /* resolved once at startup: dlsym is not async-signal-safe and takes the loader lock */
-__attribute__((constructor)) static void load_real_fork(void) { real_fork = (pid_t (*)(void))dlsym(RTLD_NEXT, "fork"); }
-extern "C" __attribute__((visibility("default"), force_align_arg_pointer)) pid_t fork(void) noexcept
+ * executable exports the libc functions the module calls whose x86-64-v3 build keeps SSE values on the stack with
+ * aligned moves and does not realign (src/unixlib.dynlist; list and how it was found: docs/ANTICHEAT.md): a host
+ * library's call comes here first and reaches libc's on the 16-byte boundary libc was built for. Titania's own calls
+ * pass through too. The real ones are resolved once at startup: dlsym is not async-signal-safe and takes the loader lock. */
+static pid_t (*real_fork)(void);
+static int (*real_getaddrinfo)(const char *, const char *, const struct addrinfo *, struct addrinfo **);
+static struct tm *(*real_gmtime)(const time_t *);
+static struct tm *(*real_localtime_r)(const time_t *, struct tm *);
+__attribute__((constructor)) static void load_real_libc(void)
+{
+    real_fork = (decltype(real_fork))dlsym(RTLD_NEXT, "fork");
+    real_getaddrinfo = (decltype(real_getaddrinfo))dlsym(RTLD_NEXT, "getaddrinfo");
+    real_gmtime = (decltype(real_gmtime))dlsym(RTLD_NEXT, "gmtime");
+    real_localtime_r = (decltype(real_localtime_r))dlsym(RTLD_NEXT, "localtime_r");
+}
+#define TT_LIBC_REALIGN extern "C" __attribute__((visibility("default"), force_align_arg_pointer))
+TT_LIBC_REALIGN pid_t fork(void) noexcept
 {
     if (!real_fork) { errno = ENOSYS; return -1; }
     return real_fork();
 }
+TT_LIBC_REALIGN int getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res)
+{
+    if (!real_getaddrinfo) { errno = ENOSYS; return EAI_SYSTEM; }
+    return real_getaddrinfo(node, service, hints, res);
+}
+TT_LIBC_REALIGN struct tm *gmtime(const time_t *t) noexcept
+{
+    if (!real_gmtime) { errno = ENOSYS; return nullptr; }
+    return real_gmtime(t);
+}
+TT_LIBC_REALIGN struct tm *localtime_r(const time_t *t, struct tm *out) noexcept
+{
+    if (!real_localtime_r) { errno = ENOSYS; return nullptr; }
+    return real_localtime_r(t, out);
+}
+#undef TT_LIBC_REALIGN
 #endif
 static void *thread_trampoline(void *p)
 {

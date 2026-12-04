@@ -8,6 +8,6 @@
     longjmp; _longjmp; siglongjmp; __longjmp_chk; setcontext; swapcontext;
     /* x86-64: sigaction and the signal family (syscall.cpp: a host handler that returns to another pc) */
     sigaction; __sigaction; signal; bsd_signal; ssignal; sysv_signal; __sysv_signal; sigset;
-    /* i386: fork on libc's stack alignment whatever the caller's (process.cpp) */
-    fork;
+    /* i386 only (no definition on x86-64): libc functions on libc's stack alignment whatever the caller's (process.cpp) */
+    fork; getaddrinfo; gmtime; localtime_r;
 };
