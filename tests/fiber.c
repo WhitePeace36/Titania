@@ -112,9 +112,10 @@ static void test_fls_free(void)
     CloseHandle(t); CloseHandle(fls_set_ev); CloseHandle(fls_go_ev);
 }
 
-/* The stack at a fiber procedure's entry: as at a thread's start routine (tests/threads.c), x86 esp = 4 mod 16 (Wine's
- * layout; Windows promises 4-byte alignment only), x64 rsp = 8 mod 16. Bug: x86 entered it with esp = 12 mod 16 (a
- * call from Titania's realigned C code). The probe records it and goes on in sp_rest, as a tail call. */
+/* The stack at a fiber procedure's entry: x86 esp = 12 mod 16, as Proton 11 enters it (Windows promises 4-byte
+ * alignment only; Linux code the procedure calls inherits it), x64 rsp = 8 mod 16. Bug: x86 entered it with esp = 4 mod
+ * 16, the thread start's value (tests/stackalign.c checks the other entries). The probe records it and goes on in
+ * sp_rest, as a tail call. */
 volatile DWORD sp_mod[4] = { 99, 99, 99, 99 }, sp_args[4];
 volatile int sp_n;
 void WINAPI fiber_sp_probe(void *p);
@@ -128,7 +129,7 @@ __asm__(".globl _fiber_sp_probe@4\n_fiber_sp_probe@4:\n    movl %esp, %eax\n    
 #endif
 static void fiber_stack_tests(void)
 {
-    DWORD want = sizeof(void *) == 8 ? 8 : 4;
+    DWORD want = sizeof(void *) == 8 ? 8 : 12;
     /* the default stack, sizes that are not multiples of 16, a large one: the same at every entry */
     static const SIZE_T sizes[4][2] = { { 0, 0 }, { 4100, 8196 }, { 65536 + 4, 65536 + 12 }, { 1 << 20, 4 << 20 } };
     for (int i = 0; i < 4; i++) {

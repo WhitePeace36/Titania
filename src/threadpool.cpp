@@ -685,7 +685,7 @@ static void run_simple(item_owner *, instance *in, void *arg)
 }
 static void run_legacy(item_owner *, instance *, void *arg)
 {
-    simple_pair *q = (simple_pair *)arg; LPTHREAD_START f = (LPTHREAD_START)q->fn; void *c = q->ctx; free(q); f(c);
+    simple_pair *q = (simple_pair *)arg; LPTHREAD_START f = (LPTHREAD_START)q->fn; void *c = q->ctx; free(q); tt_call_entry(f, c, TT_ENTRY_WORKITEM);
 }
 static item_owner make_simple_owner(void (*run)(item_owner *, instance *, void *)) { item_owner o; o.kind = 'S'; o.run = run; return o; }
 static item_owner simple_owner = make_simple_owner(run_simple), legacy_owner = make_simple_owner(run_legacy);

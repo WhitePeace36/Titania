@@ -1319,10 +1319,22 @@ static WINAPI BOOL tt_ProcessIdToSessionId(DWORD pid, DWORD *s) { (void)pid; *s 
 static WINAPI BOOL tt_AllocateLocallyUniqueId(void *luid) { static uint64_t next = 0x1000; uint64_t v = __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED); memcpy(luid, &v, 8); return TRUE; }
 /* the psapi functions (K32* and the plain names) live in kernel32_ext.cpp */
 typedef unsigned (WINAPI *beginthread_fn)(void *);
+/* the routine runs from the CRT's own thread start: x86 enters it with esp = 8 mod 16, as Proton 11's ucrtbase
+ * (its msvcrt/msvcr* give 12; this one builtin serves all of them. Bug: the thread start's 4) */
+struct begin_pair { beginthread_fn fn; void *arg; };
+static WINAPI DWORD begin_start(void *v)
+{
+    begin_pair p = *(begin_pair *)v; free(v);
+    return tt_call_entry((DWORD (WINAPI *)(void *))p.fn, p.arg, TT_ENTRY_BEGINTHREAD);
+}
 static CDECL uintptr_t tt__beginthreadex(void *sec, unsigned stack, beginthread_fn fn, void *arg, unsigned flags, unsigned *tid)
 {
     HANDLE (WINAPI *ct)(void *, SIZE_T, void *, void *, DWORD, DWORD *) = ((void* (WINAPI *)(void*, SIZE_T, void*, void*, DWORD, DWORD*))tt_builtin_lookup("kernel32", "CreateThread"));
-    DWORD t = 0; HANDLE h = ct(sec, stack, (void *)fn, arg, flags, &t);
+    begin_pair *p = (begin_pair *)malloc(sizeof *p);
+    if (!p) return 0;
+    p->fn = fn; p->arg = arg;
+    DWORD t = 0; HANDLE h = ct(sec, stack, (void *)begin_start, p, flags, &t);
+    if (!h) { free(p); return 0; }
     if (tid) *tid = t;
     return (uintptr_t)h;
 }

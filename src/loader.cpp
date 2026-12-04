@@ -2035,11 +2035,19 @@ void tt_tls_alloc_for_thread(tt_thread *t)
     *(void ***)(t->teb + TEB_ThreadLocalStoragePointer) = blocks;
 }
 
-/* DllMain, under the loader lock: the program's code, where the thread can be stopped (lock held, as on Windows) */
+/* DllMain, under the loader lock: the program's code, where the thread can be stopped (lock held, as on Windows).
+ * x86: DllMain and a DLL's TLS callbacks entered with esp = 0 mod 16, the program's TLS callbacks with 4, as Proton 11
+ * enters them (bug: 12). DllMain through LoadLibrary is caller-relative on Proton (8 8 0 0 for a caller at 0/4/8/12);
+ * it is pinned to 0 here, the value of the load at process start */
 BOOL tt_loader::call_dllmain(tt_module *m, DWORD reason, void *reserved)
 {
     tt::AppCall app;
+#ifdef __i386__
+    const uintptr_t a[3] = { (uintptr_t)m->base, reason, (uintptr_t)reserved };
+    return (BOOL)tt_call_entry_n((const void *)m->entry, TT_ENTRY_DLLMAIN, 3, a);
+#else
     return ((dllmain_t)m->entry)(m->base, reason, reserved);
+#endif
 }
 void tt_loader::call_tls_callbacks(tt_module *m, DWORD reason)
 {
@@ -2048,7 +2056,12 @@ void tt_loader::call_tls_callbacks(tt_module *m, DWORD reason)
     tt::AppCall app;   /* the program's code under the loader lock: the thread can be stopped here, as on Windows */
     /* review 116 F4: every slot read lies inside the image, not only the first (tls_dir_ok) */
     for (tls_cb_t *cb = (tls_cb_t *)(uintptr_t)tls->AddressOfCallBacks; (uint8_t *)(cb + 1) <= m->base + m->size && *cb; cb++)
+#ifdef __i386__
+    {   const uintptr_t a[3] = { (uintptr_t)m->base, reason, 0 };
+        tt_call_entry_n((const void *)*cb, m == tt_main_module ? TT_ENTRY_EXE_TLS : TT_ENTRY_DLLMAIN, 3, a); }
+#else
         (*cb)(m->base, reason, NULL);
+#endif
 }
 
 /* ------------------------------------------------------------------ init order */

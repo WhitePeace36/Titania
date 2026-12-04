@@ -194,7 +194,8 @@ static EXCEPTION_DISPOSITION call_handler(EXCEPTION_REGISTRATION_RECORD *f, EXCE
     nest_record n;
     n.r.Next = chain_head(); n.r.Handler = nested_handler; n.frame = f;
     chain_set(&n.r);
-    EXCEPTION_DISPOSITION r = f->Handler(rec, f, ctx, dc);
+    const uintptr_t a[4] = { (uintptr_t)rec, (uintptr_t)f, (uintptr_t)ctx, (uintptr_t)dc };
+    EXCEPTION_DISPOSITION r = (EXCEPTION_DISPOSITION)tt_call_entry_n((const void *)f->Handler, TT_ENTRY_SEH, 4, a);   /* esp = 0 mod 16, as Proton 11 (bug: 12) */
     chain_set(((volatile nest_record *)&n)->r.Next);   /* the handler may have relinked it (see above) */
     return r;
 }
@@ -292,7 +293,10 @@ extern "C" void __attribute__((noreturn)) tt_rtl_unwind_impl32(void *end, void *
             tt_RtlRaiseException(&nr);
         }
         void *dispatcher = nullptr;
-        f->Handler(rec, f, ctx, &dispatcher);
+        /* caller-relative, as Proton 11: its RtlUnwind keeps 8-byte alignment of the caller's stack (ctx->Esp after
+         * "ret 16"), so the handler gets esp = 4 or 12 mod 16 (bug: always 12) */
+        const uintptr_t a[4] = { (uintptr_t)rec, (uintptr_t)f, (uintptr_t)ctx, (uintptr_t)&dispatcher };
+        tt_call_entry_n((const void *)f->Handler, ((ctx->Esp + 4) & 8) | 4, 4, a);
         EXCEPTION_REGISTRATION_RECORD *next = f->Next;
         chain_set(next);
         f = next;

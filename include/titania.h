@@ -595,6 +595,23 @@ void tt_process_attach_all(void);
 void tt_thread_attach_all(tt_thread *t, DWORD reason);
 void tt_tls_alloc_for_thread(tt_thread *t);
 void *tt_builtin_lookup(const char *dll, const char *func);
+/* A program's routine the runtime starts on a stack of its own (thread, fiber, thread pool, loader, exception
+ * dispatch), entered as Proton 11 enters it: x86 with esp = esp_mod mod 16 at its first instruction (a plain call
+ * from Titania's realigned code gives 12), x86-64 as any call. Windows promises 4 bytes only, but Linux code the
+ * program calls inherits the stack (src/process.cpp: the EAC fork case). Callbacks on the caller's stack (APCs,
+ * window procedures, InitOnce, qsort) follow the caller's alignment on Proton and stay plain calls. */
+enum { TT_ENTRY_THREAD = 4, TT_ENTRY_BEGINTHREAD = 8, TT_ENTRY_FIBER = 12, TT_ENTRY_WORKITEM = 8, TT_ENTRY_DLLMAIN = 0,
+       TT_ENTRY_EXE_TLS = 4, TT_ENTRY_SEH = 0 };
+#ifdef __i386__
+extern "C" uintptr_t tt_call_entry_n(const void *fn, unsigned esp_mod, unsigned n, const uintptr_t *args);
+static inline DWORD tt_call_entry(DWORD (WINAPI *fn)(void *), void *arg, unsigned esp_mod)
+{
+    uintptr_t a = (uintptr_t)arg;
+    return (DWORD)tt_call_entry_n((const void *)fn, esp_mod, 1, &a);
+}
+#else
+static inline DWORD tt_call_entry(DWORD (WINAPI *fn)(void *), void *arg, unsigned) { return fn(arg); }
+#endif
 /* a builtin export looked up once into *slot (constant-initialised, no guard). The slow path is an ms_abi
  * function: an export whose body only calls through the pointer spills no xmm6-15 (a guarded static's
  * __cxa_guard_acquire, or tt_builtin_lookup, is SysV and would make it do so on every call) */

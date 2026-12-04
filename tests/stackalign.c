@@ -358,6 +358,88 @@ static void run_mod(unsigned mod, const char *self, const char *tmpfile)
     CHECK(CALL(mod, LoadLibraryA, P("no_such_253.dll")) == 0 && GetLastError() == ERROR_MOD_NOT_FOUND);
 }
 
+#ifndef _WIN64
+/* esp mod 16 at the first instruction of a program routine the runtime starts on a stack of its own, as Proton 11
+ * enters it (topic 264; Windows promises 4-byte alignment only, but Linux code the routine calls inherits the stack:
+ * the EAC fork case, tests/threads.c). Each probe stores it in entry_sp and jumps on to its routine's _go body.
+ * Bugs: fibers got 4 (want 12), _beginthreadex's routine 4 (want 8), QueueUserWorkItem's 12 (want 8), the program's TLS
+ * callbacks 12 (want 4), SEH handlers 12 (want 0; the unwind pass 12 or 4 by the caller's stack); DllMain and a DLL's TLS callbacks (Proton 0) share the loader's path. */
+volatile LONG entry_sp = -1;
+#define ENTRY_PROBE(name, n) __asm__(".globl _" #name "@" #n "\n_" #name "@" #n ":\n    movl %esp, %eax\n    andl $15, %eax\n" \
+                                     "    movl %eax, _entry_sp\n    jmp _" #name "_go@" #n "\n")
+static volatile LONG got_sp;
+static HANDLE entry_ev;
+static void entry_seen(void) { got_sp = entry_sp; SetEvent(entry_ev); }
+DWORD WINAPI ep_thread(void *); ENTRY_PROBE(ep_thread, 4); DWORD WINAPI ep_thread_go(void *p) { entry_seen(); return 0; }
+void WINAPI ep_fiber(void *); ENTRY_PROBE(ep_fiber, 4); void WINAPI ep_fiber_go(void *p) { entry_seen(); SwitchToFiber(p); }
+void WINAPI ep_wait(void *, BOOLEAN); ENTRY_PROBE(ep_wait, 8); void WINAPI ep_wait_go(void *p, BOOLEAN b) { entry_seen(); }
+void WINAPI ep_simple(void *, void *); ENTRY_PROBE(ep_simple, 8); void WINAPI ep_simple_go(void *i, void *p) { entry_seen(); }
+void WINAPI ep_tp3(void *, void *, void *); ENTRY_PROBE(ep_tp3, 12); void WINAPI ep_tp3_go(void *i, void *p, void *o) { entry_seen(); }
+void WINAPI ep_tp4(void *, void *, void *, DWORD); ENTRY_PROBE(ep_tp4, 16); void WINAPI ep_tp4_go(void *i, void *p, void *o, DWORD r) { entry_seen(); }
+static volatile LONG tls_attach_sp = -1;
+void WINAPI ep_tls(void *, DWORD, void *); ENTRY_PROBE(ep_tls, 12);
+void WINAPI ep_tls_go(void *h, DWORD r, void *x) { if (r == DLL_PROCESS_ATTACH) tls_attach_sp = entry_sp; }
+const PIMAGE_TLS_CALLBACK ep_tls_cb __attribute__((section(".CRT$XLB"), used)) = (PIMAGE_TLS_CALLBACK)ep_tls;
+EXCEPTION_DISPOSITION __cdecl ep_seh(EXCEPTION_RECORD *, void *, CONTEXT *, void *);
+__asm__(".globl _ep_seh\n_ep_seh:\n    movl %esp, %eax\n    andl $15, %eax\n    movl %eax, _entry_sp\n    jmp _ep_seh_go\n");
+EXCEPTION_DISPOSITION __cdecl ep_seh_go(EXCEPTION_RECORD *r, void *f, CONTEXT *c, void *d)
+{
+    if (r->ExceptionFlags & (EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND)) { entry_seen(); return ExceptionContinueSearch; }
+    if (r->ExceptionCode != 0xE0000264) return ExceptionContinueSearch;
+    entry_seen();
+    return ExceptionContinueExecution;
+}
+static void entry_check(const char *what, LONG want)
+{
+    LONG got = WaitForSingleObject(entry_ev, 5000) == WAIT_OBJECT_0 ? got_sp : -1;
+    if (got != want) { printf("FAIL %s: entry stack %ld mod 16, want %ld\n", what, got, want); fails++; }
+}
+static void entry_points(void)
+{
+    typedef uintptr_t (__cdecl *bt_fn)(void *, unsigned, void *, void *, unsigned, unsigned *);
+    typedef uintptr_t (__cdecl *bt0_fn)(void *, unsigned, void *);
+    HMODULE crt = LoadLibraryA("ucrtbase.dll");   /* Proton 11: 8 here, 12 in msvcrt/msvcr*; one builtin serves both */
+    bt_fn bt = (bt_fn)GetProcAddress(crt, "_beginthreadex");
+    bt0_fn bt0 = (bt0_fn)GetProcAddress(crt, "_beginthread");
+    entry_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    got_sp = tls_attach_sp; SetEvent(entry_ev); entry_check("the program's TLS callback", 4);
+    /* an SEH handler, raised at every esp mod 16: the dispatcher's own alignment */
+    struct { void *prev, *handler; } reg; __asm__ volatile("movl %%fs:0, %0" : "=r"(reg.prev)); reg.handler = (void *)ep_seh;
+    __asm__ volatile("movl %0, %%fs:0" :: "r"(&reg) : "memory");
+    for (unsigned mod = 0; mod < 16; mod += 4) { call_at_sp((const void *)RaiseException, mod, 4, (const uintptr_t[]){ 0xE0000264, 0, 0, 0 }); entry_check("SEH handler", 0); }
+    __asm__ volatile("movl %0, %%fs:0" :: "r"(reg.prev) : "memory");
+    /* the unwind pass, RtlUnwind called at every esp mod 16: caller-relative on Proton (8-byte aligned) */
+    for (unsigned mod = 0; mod < 16; mod += 4) {
+        __asm__ volatile("movl %0, %%fs:0" :: "r"(&reg) : "memory");
+        call_at_sp((const void *)RtlUnwind, mod, 4, (const uintptr_t[]){ (uintptr_t)reg.prev, 0, 0, 0 });
+        entry_check("SEH handler (RtlUnwind)", mod < 8 ? 12 : 4);
+        __asm__ volatile("movl %0, %%fs:0" :: "r"(reg.prev) : "memory");
+    }
+    HANDLE t = CreateThread(NULL, 0, ep_thread, NULL, 0, NULL);
+    entry_check("CreateThread", 4); WaitForSingleObject(t, INFINITE); CloseHandle(t);
+    t = (HANDLE)bt(NULL, 0, (void *)ep_thread, NULL, 0, NULL);
+    entry_check("_beginthreadex", 8); WaitForSingleObject(t, INFINITE); CloseHandle(t);
+    bt0((void *)ep_thread, 0, NULL);
+    entry_check("_beginthread", 8);
+    void *self = ConvertThreadToFiber(NULL), *f = CreateFiber(0, (LPFIBER_START_ROUTINE)ep_fiber, self);
+    SwitchToFiber(f); entry_check("fiber", 12); DeleteFiber(f); ConvertFiberToThread();
+    QueueUserWorkItem(ep_thread, NULL, 0); entry_check("QueueUserWorkItem", 8);
+    HANDLE tq; CHECK(CreateTimerQueueTimer(&tq, NULL, ep_wait, NULL, 1, 0, 0)); entry_check("CreateTimerQueueTimer", 12);
+    DeleteTimerQueueTimer(NULL, tq, INVALID_HANDLE_VALUE);
+    HANDLE on = CreateEventA(NULL, TRUE, TRUE, NULL), rw;
+    CHECK(RegisterWaitForSingleObject(&rw, on, ep_wait, NULL, INFINITE, WT_EXECUTEONLYONCE)); entry_check("RegisterWaitForSingleObject", 12);
+    UnregisterWaitEx(rw, INVALID_HANDLE_VALUE);
+    CHECK(TrySubmitThreadpoolCallback((PTP_SIMPLE_CALLBACK)ep_simple, NULL, NULL)); entry_check("TrySubmitThreadpoolCallback", 12);
+    PTP_WORK w = CreateThreadpoolWork((PTP_WORK_CALLBACK)ep_tp3, NULL, NULL); SubmitThreadpoolWork(w); entry_check("thread pool work", 12);
+    WaitForThreadpoolWorkCallbacks(w, FALSE); CloseThreadpoolWork(w);
+    PTP_TIMER tm = CreateThreadpoolTimer((PTP_TIMER_CALLBACK)ep_tp3, NULL, NULL); FILETIME due = { (DWORD)-10000, (DWORD)-1 };
+    SetThreadpoolTimer(tm, &due, 0, 0); entry_check("thread pool timer", 12); WaitForThreadpoolTimerCallbacks(tm, FALSE); CloseThreadpoolTimer(tm);
+    PTP_WAIT pw = CreateThreadpoolWait((PTP_WAIT_CALLBACK)ep_tp4, NULL, NULL);
+    SetThreadpoolWait(pw, on, NULL); entry_check("thread pool wait", 12); WaitForThreadpoolWaitCallbacks(pw, FALSE); CloseThreadpoolWait(pw);
+    CloseHandle(on); CloseHandle(entry_ev);
+}
+#endif
+
 static BOOL CALLBACK once_fn(INIT_ONCE *o, void *p, void **c) { (void)o; (void)p; (void)c; return TRUE; }
 static void bench(void)
 {
@@ -409,6 +491,7 @@ int main(int argc, char **argv)
     run_mod(8, self, tmpfile);
 #else
     for (unsigned mod = 0; mod < 16; mod += 4) run_mod(mod, self, tmpfile);
+    entry_points();
 #endif
     if (!fails) printf("STACKALIGN OK\n");
     return fails;

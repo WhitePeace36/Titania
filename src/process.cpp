@@ -814,20 +814,19 @@ __asm__(".pushsection .text\n.type tt_call_at_sp,@function\ntt_call_at_sp:\n    
  * (EasyAntiCheat.exe, 32-bit) calls into the Linux module it loaded on a thread it created, and the module's
  * fork() reached the host libc with the stack 8 bytes off Wine's; a libc that keeps SSE values on the stack
  * (movaps) took a general protection fault in the child, and the launcher gave up with "Unexpected error (#1)"
- * (BattleBit Remastered, CachyOS lib32-glibc 2.44). */
-#ifdef __x86_64__
-static inline DWORD call_thread_start(DWORD (WINAPI *fn)(void *), void *arg) { return fn(arg); }
-#else
-extern "C" DWORD tt_call_thread_start(DWORD (WINAPI *fn)(void *), void *arg);
-__asm__(".pushsection .text\n.globl tt_call_thread_start\n.hidden tt_call_thread_start\n.type tt_call_thread_start,@function\n"
-        "tt_call_thread_start:\n    .cfi_startproc\n"
+ * (BattleBit Remastered, CachyOS lib32-glibc 2.44). The other entries on a stack of the runtime's own use the same
+ * trampoline with Proton 11's value (TT_ENTRY_*, include/titania.h). */
+#ifdef __i386__
+__asm__(".pushsection .text\n.globl tt_call_entry_n\n.hidden tt_call_entry_n\n.type tt_call_entry_n,@function\n"
+        "tt_call_entry_n:\n    .cfi_startproc\n"   /* cdecl (fn, esp_mod, n, args) */
         "    pushl %ebp\n    .cfi_def_cfa_offset 8\n    .cfi_offset %ebp, -8\n    movl %esp, %ebp\n    .cfi_def_cfa_register %ebp\n"
         "    pushl %ebx\n    pushl %esi\n    pushl %edi\n    .cfi_offset %ebx, -12\n    .cfi_offset %esi, -16\n    .cfi_offset %edi, -20\n"
-        "    movl 8(%ebp), %eax\n    movl 12(%ebp), %ecx\n"
-        "    andl $-16, %esp\n    subl $4, %esp\n    pushl %ecx\n    call *%eax\n"   /* at the entry: esp = 4 mod 16 */
+        "    movl 16(%ebp), %ecx\n    movl 20(%ebp), %esi\n    andl $-16, %esp\n"
+        "    leal 4(,%ecx,4), %edx\n    addl 12(%ebp), %edx\n    negl %edx\n    andl $15, %edx\n    subl %edx, %esp\n"   /* esp = mod + 4n + 4 */
+        "    testl %ecx, %ecx\n    jz 2f\n1:  pushl -4(%esi,%ecx,4)\n    decl %ecx\n    jnz 1b\n"
+        "2:  call *8(%ebp)\n"   /* at the entry: esp = mod mod 16; stdcall or cdecl alike (esp comes back from ebp) */
         "    leal -12(%ebp), %esp\n    popl %edi\n    popl %esi\n    popl %ebx\n"
-        "    popl %ebp\n    .cfi_def_cfa %esp, 4\n    ret\n    .cfi_endproc\n.size tt_call_thread_start,.-tt_call_thread_start\n.popsection\n");
-static inline DWORD call_thread_start(DWORD (WINAPI *fn)(void *), void *arg) { return tt_call_thread_start(fn, arg); }
+        "    popl %ebp\n    .cfi_def_cfa %esp, 4\n    ret\n    .cfi_endproc\n.size tt_call_entry_n,.-tt_call_entry_n\n.popsection\n");
 #endif
 static void *thread_trampoline(void *p)
 {
@@ -889,7 +888,7 @@ static void *thread_trampoline(void *p)
                 thread_start_at(ic);
             }
         }
-        code = call_thread_start(start, arg);
+        code = tt_call_entry(start, arg, TT_ENTRY_THREAD);
     }
     else { extern void tt_syscall_pc_set(uintptr_t pc); tt_syscall_pc_set(0); code = t->exit_code; }   /* (selector at BLOCK: DLL_THREAD_DETACH runs the program's code) */
     t->exit_code = code;
@@ -1154,7 +1153,7 @@ static void *win_main_thread(void *p)
             thread_start_at(ic);
         }
     }
-    int code = (int)call_thread_start((DWORD (WINAPI *)(void *))entry, entry_arg);
+    int code = (int)tt_call_entry((DWORD (WINAPI *)(void *))entry, entry_arg, TT_ENTRY_THREAD);
     tt_process_shutdown((UINT)code);   /* returning from the entry point: ExitProcess, as the CRT's exit() does */
 }
 
