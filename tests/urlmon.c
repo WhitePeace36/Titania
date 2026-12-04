@@ -40,10 +40,24 @@ static void test_args(void)
     out = (WCHAR *)0xdeadbeef;
     CHECK(FindMimeFromData(NULL, NULL, NULL, 16, L"text/html", 0, &out, 0) == E_INVALIDARG && out == NULL);   /* a size without a buffer */
     HRESULT hr;
-    /* a buffer of 0 bytes: the proposal, else the URL, else E_FAIL (out NULL) */
+    /* a buffer of 0 bytes: the proposal, else E_FAIL (out NULL); the URL is not looked at (Wine; review 231 L1, bug:
+     * x.htm gave text/html) */
     CHECK(!wcscmp(mime(NULL, "GIF89a", 0, NULL, 0, &hr), L"") && hr == E_FAIL);
     CHECK(!wcscmp(mime(NULL, "GIF89a", 0, L"application/json", 0, &hr), L"application/json") && hr == S_OK);
-    CHECK(!wcscmp(mime(L"x.htm", "GIF89a", 0, NULL, 0, &hr), L"text/html") && hr == S_OK);
+    CHECK(!wcscmp(mime(L"x.htm", "GIF89a", 0, NULL, 0, &hr), L"") && hr == E_FAIL);
+    CHECK(!wcscmp(mime(L"x.htm", "GIF89a", 0, L"image/png", 0, &hr), L"image/png") && hr == S_OK);
+    /* no buffer: the proposal, else the URL's type, else E_FAIL */
+    CHECK(!wcscmp(mime(L"x.htm", NULL, 0, NULL, 0, &hr), L"text/html") && hr == S_OK);
+    CHECK(!wcscmp(mime(L"x.htm", NULL, 0, L"image/png", 0, &hr), L"image/png") && hr == S_OK);
+    CHECK(!wcscmp(mime(L"x.nosuchext247", NULL, 0, NULL, 0, &hr), L"") && hr == E_FAIL);
+    /* the proposal compares case-insensitively: a known type sniffed (the canonical name back), an ambiguous one
+     * (text/plain, application/octet-stream) sniffed over (review 231 L2, bug: unknown, returned as it came) */
+    CHECK(!wcscmp(mime(NULL, "GIF89a", 6, L"IMAGE/GIF", 0, &hr), L"image/gif") && hr == S_OK);
+    CHECK(!wcscmp(mime(NULL, "<html><body>", 12, L"Text/HTML", 0, &hr), L"text/html") && hr == S_OK);
+    CHECK(!wcscmp(mime(NULL, "GIF89a", 6, L"Text/Plain", 0, &hr), L"image/gif") && hr == S_OK);
+    CHECK(!wcscmp(mime(NULL, "GIF89a", 6, L"APPLICATION/Octet-Stream", 0, &hr), L"image/gif") && hr == S_OK);
+    CHECK(!wcscmp(mime(NULL, "GIF89a", 6, L"TEXT/PLAIN", FMFD_RESPECTTEXTPLAIN, &hr), L"TEXT/PLAIN") && hr == S_OK);
+    CHECK(!wcscmp(mime(NULL, "GIF89a", 6, L"Image/GIFX", 0, &hr), L"Image/GIFX") && hr == S_OK);   /* not a prefix match */
     /* an empty proposal is no proposal */
     CHECK(!wcscmp(mime(NULL, "GIF89a", 0, L"", 0, &hr), L"") && hr == E_FAIL);
     CHECK(!wcscmp(mime(NULL, "GIF89a", 6, L"", 0, &hr), L"image/gif") && hr == S_OK);

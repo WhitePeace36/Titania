@@ -92,7 +92,10 @@ const mime_filter any_pos[] = { { u"text/html", html_at }, { u"text/xml", xml_at
 const char16_t TEXT_PLAIN[] = u"text/plain", OCTET[] = u"application/octet-stream";
 
 size_t wlen(const WCHAR *s) { size_t n = 0; while (s[n]) n++; return n; }
-bool weq(const WCHAR *a, const char16_t *b) { for (; *a && *a == (WCHAR)*b; a++, b++) {} return *a == (WCHAR)*b; }
+/* MIME types compare case-insensitively (RFC 2045): a server's "Text/HTML" is text/html (review 231 L2, bug: an
+ * unknown proposal, returned unsniffed) */
+WCHAR fold(WCHAR c) { return c >= 'A' && c <= 'Z' ? (WCHAR)(c + 32) : c; }
+bool weq(const WCHAR *a, const char16_t *b) { for (; *a && fold(*a) == fold((WCHAR)*b); a++, b++) {} return fold(*a) == fold((WCHAR)*b); }
 
 bool is_text(const BYTE *b, DWORD n)
 {
@@ -168,10 +171,13 @@ static WINAPI HRESULT tt_FindMimeFromData(void *bc, const WCHAR *url, const void
     if (!url && !buf) return E_INVALIDARG_;
     if (proposed && !proposed[0]) proposed = nullptr;
     WCHAR reg[128];
-    if (!buf || !size) {
+    /* no buffer: the proposal, else the URL's extension; a buffer of 0 bytes: the proposal, else E_FAIL, the URL is
+     * not looked at (Wine's urlmon: the buffer path whenever there is one; review 231 L1, bug: the URL's type) */
+    if (!buf) {
         if (proposed) return dup(proposed, out);
         return type_of_extension(url, reg, sizeof reg / sizeof *reg) ? dup(reg, out) : E_FAIL_;
     }
+    if (!size) return proposed ? dup(proposed, out) : E_FAIL_;
     if (proposed && weq(proposed, TEXT_PLAIN) && (flags & FMFD_RESPECTTEXTPLAIN)) return dup(proposed, out);
     if (proposed && (weq(proposed, TEXT_PLAIN) || weq(proposed, OCTET))) proposed = nullptr;   /* ambiguous: sniff */
     const char16_t *t = sniff((const BYTE *)buf, size < SCAN_MAX ? size : SCAN_MAX, proposed, flags);
