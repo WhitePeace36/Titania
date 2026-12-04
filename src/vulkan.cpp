@@ -465,6 +465,76 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetCalibratedTimestampsEXT(VkDevice d
 { return calibrated_timestamps(tt_real_vkGetCalibratedTimestampsEXT, dev, n, info, ts, dev_max); }
 
 /* ------------------------------------------------------------------ swapchains on another process's window */
+/* One swapchain per window (bug 266, BattleBit). Every VkSurfaceKHR on a window is the same
+ * wl_surface (its content subsurface), and Mesa's Wayland WSI (25.x on) gives each swapchain its own
+ * wp_fifo_v1, wp_commit_timer_v1 and (IMMEDIATE) wp_tearing_control_v1 on that surface. It counts
+ * swapchains per VkSurfaceKHR only, so a second VkSurfaceKHR on the window (a second D3D swapchain
+ * or device: DXVK makes a surface per presenter) got a second fifo object while the first swapchain
+ * lived: the compositor's protocol error already_exists ended the program's Wayland connection.
+ * Such a swapchain is refused with VK_ERROR_SURFACE_LOST_KHR: DXVK then makes a new surface and tries
+ * again with every Present (DXGI_STATUS_OCCLUDED meanwhile), so a D3D game whose old swapchain is
+ * not released yet keeps running and shows the new one once it is; VK_ERROR_NATIVE_WINDOW_IN_USE_KHR,
+ * what a Windows Vulkan driver says, turns into E_FAIL from Present there, where D3D on Windows shows
+ * both (blt model). A second swapchain on the same VkSurfaceKHR stays NATIVE_WINDOW_IN_USE (Mesa's
+ * answer too). Retiring a swapchain (oldSwapchain, from any surface on the window) hands the window
+ * over: Mesa destroys the old one's objects before making the new ones. Only local Wayland
+ * swapchains are counted. */
+static struct wsi_chain { VkSwapchainKHR sc; VkDevice dev; VkSurfaceKHR surface; HWND hwnd; bool retired; } wsi_chains[64];
+static pthread_mutex_t wsi_lock = PTHREAD_MUTEX_INITIALIZER;   /* held across the driver's call: one swapchain creation per window at a time */
+/* under wsi_lock: the live swapchain that owns hwnd's surface, other than `old` (NULL: none) */
+static wsi_chain *wsi_owner(HWND hwnd, VkDevice dev, VkSwapchainKHR old)
+{
+    for (auto &c : wsi_chains)
+        if (c.sc && c.hwnd == hwnd && !c.retired && !(old && c.sc == old && c.dev == dev)) return &c;
+    return NULL;
+}
+/* vkCreateSwapchainKHR on a window of this process (both architectures) */
+static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR *out)
+{
+    if (!surface_is_wayland(ci->surface)) return tt_real_vkCreateSwapchainKHR(dev, ci, NULL, out);
+    HWND hwnd = surface_hwnd(ci->surface);
+    tt::ScopedLock l(wsi_lock);
+    if (wsi_chain *o = wsi_owner(hwnd, dev, ci->oldSwapchain)) {
+        VkResult r = o->surface == ci->surface ? VK_ERROR_NATIVE_WINDOW_IN_USE_KHR : VK_ERROR_SURFACE_LOST_KHR;
+        TT_TRACE("vkCreateSwapchainKHR(surface %#llx, hwnd %p): swapchain %#llx (surface %#llx) owns the window -> %d\n",
+                 (unsigned long long)ci->surface, hwnd, (unsigned long long)o->sc, (unsigned long long)o->surface, r);
+        return r;
+    }
+    VkResult r = tt_real_vkCreateSwapchainKHR(dev, ci, NULL, out);
+    /* the old swapchain is retired whether or not the new one was made (Vulkan spec) */
+    if (ci->oldSwapchain)
+        for (auto &c : wsi_chains) if (c.sc == ci->oldSwapchain && c.dev == dev) c.retired = true;
+    if (r == VK_SUCCESS) {
+        wsi_chain *slot = NULL;
+        for (auto &c : wsi_chains) if (!c.sc) { slot = &c; break; }
+        if (slot) *slot = { *out, dev, ci->surface, hwnd, false };
+        else tt_log("vulkan: more than %zu Wayland swapchains: window ownership not tracked\n", sizeof wsi_chains / sizeof wsi_chains[0]);
+    }
+    TT_TRACE("vkCreateSwapchainKHR(surface %#llx, hwnd %p, old %#llx, mode %d) -> %d, swapchain %#llx owns the window\n", (unsigned long long)ci->surface,
+             hwnd, (unsigned long long)ci->oldSwapchain, ci->presentMode, r, r == VK_SUCCESS ? (unsigned long long)*out : 0ull);
+    return r;
+}
+/* vkDestroySwapchainKHR of a swapchain on a window of this process: the window is free */
+static void wsi_swapchain_gone(VkDevice dev, VkSwapchainKHR s)
+{
+    if (!s) return;
+    tt::ScopedLock l(wsi_lock);
+    for (auto &c : wsi_chains) if (c.sc == s && c.dev == dev) c = {};
+}
+#ifndef __x86_64__   /* 64-bit: the same through the remote-swapchain wrappers below */
+static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, const VkAllocationCallbacks *a, VkSwapchainKHR *out)
+{
+    (void)a;
+    return wsi_create_swapchain(dev, ci, out);
+}
+static VKT_WINAPI void tt_vk_special_vkDestroySwapchainKHR(VkDevice dev, VkSwapchainKHR s, const VkAllocationCallbacks *a)
+{
+    (void)a;
+    tt_real_vkDestroySwapchainKHR(dev, s, NULL);
+    wsi_swapchain_gone(dev, s);
+}
+#endif
+
 /*
  * Windows lets a process present into another process's window (Chromium's GPU process renders
  * into the browser's HWND). The surface of such an HWND is a headless one here, and its
@@ -837,7 +907,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, cons
     (void)a;
     if (!surface_is_remote(ci->surface)) {
         if (rswap *old = rswap_of(ci->oldSwapchain)) { VkSwapchainCreateInfoKHR c = *ci; c.oldSwapchain = old->shadow; return tt_real_vkCreateSwapchainKHR(dev, &c, NULL, out); }
-        return tt_real_vkCreateSwapchainKHR(dev, ci, NULL, out);
+        return wsi_create_swapchain(dev, ci, out);
     }
     dev_rec *d = dev_of(dev);
     if (!d || !d->ok) { tt_log("vulkan: presenting into another process's window needs dmabuf export and sync-fd import (missing on this device)\n"); return VK_ERROR_INITIALIZATION_FAILED; }
@@ -921,6 +991,7 @@ static VKT_WINAPI void tt_vk_special_vkDestroySwapchainKHR(VkDevice dev, VkSwapc
     }
     tt_real_vkDestroySwapchainKHR(dev, s, NULL);
     if (r) rswap_free(r, dev);
+    else wsi_swapchain_gone(dev, s);
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainImagesKHR(VkDevice dev, VkSwapchainKHR s, uint32_t *n, VkImage *out)
 {

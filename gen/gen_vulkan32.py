@@ -28,6 +28,8 @@ SPECIAL = {
     "vkEnumerateInstanceExtensionProperties", "vkEnumerateDeviceExtensionProperties",
     "vkGetPhysicalDeviceSurfaceCapabilitiesKHR", "vkGetPhysicalDeviceSurfaceCapabilities2KHR",
     "vkDestroySurfaceKHR", "vkGetPhysicalDeviceSurfaceSupportKHR", "vkCreateDebugUtilsMessengerEXT", "vkDestroyDebugUtilsMessengerEXT",
+    # one swapchain per window (vulkan.cpp, bug 266)
+    "vkCreateSwapchainKHR", "vkDestroySwapchainKHR",
     "vkCreateDebugReportCallbackEXT", "vkDestroyDebugReportCallbackEXT", "vkCreateDevice",
     "vkEnumerateInstanceLayerProperties", "vkEnumerateDeviceLayerProperties", "vkEnumerateInstanceVersion", "vkWaitSemaphores",
     # the QPC time domain (vulkan.cpp)

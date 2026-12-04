@@ -12,6 +12,10 @@ int main(int argc, char **argv) {
     /* "d3d11clear.exe N 0": sync interval 0 (vsync off), the presenter picks IMMEDIATE or MAILBOX */
     UINT interval = argc > 2 ? (UINT)atoi(argv[2]) : 1;
     int unpaced = !interval && argc > 3 && !strcmp(argv[3], "unpaced");   /* fps must exceed the refresh rate */
+    /* "d3d11clear.exe N 1 two": then a second device and swapchain on the same window while the first
+     * lives (bug 266, BattleBit: a game's second swapchain ended the program with a Wayland protocol
+     * error, wp_fifo_manager_v1 already_exists); once the first is released, the second presents */
+    int two = argc > 3 && !strcmp(argv[3], "two");
     WNDCLASSEXW wc = { sizeof wc, 0, proc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"D3D11Clear", NULL };
     RegisterClassExW(&wc);
     RECT rc = { 0, 0, 960, 540 }; AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
@@ -53,7 +57,47 @@ int main(int argc, char **argv) {
         printf("refresh %d Hz\n", hz);
         if (frames / s < 1.5 * (hz > 1 ? hz : 60)) { printf("vsync off is paced to the refresh rate\n"); ok = 0; }
     }
+    if (two && ok) {
+        IDXGISwapChain *sc2; ID3D11Device *dev2; ID3D11DeviceContext *ctx2;
+        DXGI_SWAP_CHAIN_DESC sd2 = sd;
+        sd2.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;   /* Windows allows one flip-model swapchain per window, any number of blt-model ones */
+        hr = D3D11CreateDeviceAndSwapChain(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &sd2, &sc2, &dev2, &fl, &ctx2);
+        printf("second device and swapchain on the window: hr=%#lx\n", hr);
+        if (FAILED(hr)) ok = 0;
+        else {
+            ID3D11Texture2D *bb2; IDXGISwapChain_GetBuffer(sc2, 0, &IID_ID3D11Texture2D, (void **)&bb2);
+            ID3D11RenderTargetView *rtv2; ID3D11Device_CreateRenderTargetView(dev2, (ID3D11Resource *)bb2, NULL, &rtv2);
+            float col[4] = { 0.1f, 0.2f, 0.9f, 1.0f };
+            for (int i = 0; i < 60 && ok; i++) {   /* both present: the window is the first one's (its Vulkan swapchain) */
+                MSG msg; while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+                ID3D11DeviceContext_OMSetRenderTargets(ctx2, 1, &rtv2, NULL); ID3D11DeviceContext_ClearRenderTargetView(ctx2, rtv2, col);
+                if (FAILED(hr = IDXGISwapChain_Present(sc2, 1, 0))) { printf("second Present failed %#lx\n", hr); ok = 0; }
+                ID3D11DeviceContext_OMSetRenderTargets(ctx, 1, &rtv, NULL); ID3D11DeviceContext_ClearRenderTargetView(ctx, rtv, col);
+                if (FAILED(hr = IDXGISwapChain_Present(sc, 1, 0))) { printf("first Present failed %#lx\n", hr); ok = 0; }
+            }
+            ID3D11RenderTargetView_Release(rtv); rtv = NULL; ID3D11Texture2D_Release(bb); bb = NULL;
+            IDXGISwapChain_Release(sc); sc = NULL; ID3D11DeviceContext_Release(ctx); ctx = NULL; ID3D11Device_Release(dev); dev = NULL;
+            /* the first is gone: the second takes the window and its frames are paced (shown) */
+            QueryPerformanceCounter(&t0);
+            int n2 = 0;
+            for (; n2 < 60 && ok; n2++) {
+                MSG msg; while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+                ID3D11DeviceContext_OMSetRenderTargets(ctx2, 1, &rtv2, NULL); ID3D11DeviceContext_ClearRenderTargetView(ctx2, rtv2, col);
+                if (FAILED(hr = IDXGISwapChain_Present(sc2, 1, 0))) { printf("second Present failed %#lx\n", hr); ok = 0; }
+            }
+            QueryPerformanceCounter(&t1);
+            s = (double)(t1.QuadPart - t0.QuadPart) / f.QuadPart;
+            printf("second swapchain alone: %d frames in %.2fs (%.1f fps)\n", n2, s, n2 / s);
+            if (ok && n2 / s >= 360.0) { printf("the second swapchain's frames are not paced: not presented\n"); ok = 0; }
+            ID3D11RenderTargetView_Release(rtv2); ID3D11Texture2D_Release(bb2); IDXGISwapChain_Release(sc2); ID3D11DeviceContext_Release(ctx2); ID3D11Device_Release(dev2);
+        }
+        printf("%s\n", ok ? "D3D11 TWO OK" : "D3D11 TWO FAIL");
+    }
     printf("%s\n", ok ? "D3D11 OK" : "D3D11 FAIL");
-    ID3D11RenderTargetView_Release(rtv); ID3D11Texture2D_Release(bb); IDXGISwapChain_Release(sc); ID3D11DeviceContext_Release(ctx); ID3D11Device_Release(dev);
+    if (rtv) ID3D11RenderTargetView_Release(rtv);
+    if (bb) ID3D11Texture2D_Release(bb);
+    if (sc) IDXGISwapChain_Release(sc);
+    if (ctx) ID3D11DeviceContext_Release(ctx);
+    if (dev) ID3D11Device_Release(dev);
     return ok ? 0 : 1;
 }
