@@ -863,7 +863,141 @@ static WINAPI GpStatus tt_GdipFillClosedCurve2I(GpGraphics *g, GpBrush *b, const
 }
 static WINAPI GpStatus tt_GdipFillClosedCurveI(GpGraphics *g, GpBrush *b, const GpPoint *pts, INT n) { return tt_GdipFillClosedCurve2I(g, b, pts, n, 0.5f, FillModeAlternate); }
 
+/* ================================================================== path iterators
+ * A copy of the path's points and types at creation. Three independent positions: subpaths (figures, from one Start
+ * point to before the next), marker sections (up to and including a point with PathPointTypePathMarker, or the last
+ * point) and, inside the subpath NextSubpath returned last, runs of one point type (sharing their end points). */
+struct GpPathIterator {
+    std::vector<GpPointF> pts;
+    std::vector<BYTE> types;
+    INT sub_pos = 0, mark_pos = 0;
+    INT cur_end = -1, type_pos = 0;   /* the current subpath's last point (-1: none) and the next type run's start */
+    INT count() const { return (INT)pts.size(); }
+};
+static WINAPI GpStatus tt_GdipCreatePathIter(GpPathIterator **out, GpPath *p)
+{
+    if (!out) return InvalidParameter;
+    GpPathIterator *it = new GpPathIterator();
+    if (p) { it->pts = p->pts; it->types = p->types; }   /* no path: an empty iterator */
+    *out = it;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipDeletePathIter(GpPathIterator *it) { if (!it) return InvalidParameter; delete it; return Ok; }
+static WINAPI GpStatus tt_GdipPathIterGetCount(GpPathIterator *it, INT *n) { if (!it || !n) return InvalidParameter; *n = it->count(); return Ok; }
+static WINAPI GpStatus tt_GdipPathIterGetSubpathCount(GpPathIterator *it, INT *n)
+{
+    if (!it || !n) return InvalidParameter;
+    INT c = 0;
+    for (BYTE t : it->types) c += (t & PathPointTypePathTypeMask) == PathPointTypeStart;
+    *n = c;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipPathIterIsValid(GpPathIterator *it, BOOL *v) { if (!it || !v) return InvalidParameter; *v = TRUE; return Ok; }
+static WINAPI GpStatus tt_GdipPathIterHasCurve(GpPathIterator *it, BOOL *v)
+{
+    if (!it || !v) return InvalidParameter;
+    *v = FALSE;
+    for (BYTE t : it->types) if ((t & PathPointTypePathTypeMask) == PathPointTypeBezier) { *v = TRUE; break; }
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipPathIterRewind(GpPathIterator *it)
+{
+    if (!it) return InvalidParameter;
+    it->sub_pos = it->mark_pos = it->type_pos = 0;
+    it->cur_end = -1;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipPathIterNextSubpath(GpPathIterator *it, INT *res, INT *start, INT *end, BOOL *closed)
+{
+    if (!it || !res || !start || !end || !closed) return InvalidParameter;
+    INT n = it->count();
+    if (!n) { *res = 0; return Ok; }   /* Windows: only the count for an empty iterator */
+    if (it->sub_pos >= n) { *res = *start = *end = 0; *closed = TRUE; it->cur_end = -1; return Ok; }
+    INT s = it->sub_pos, i = s + 1;
+    while (i < n && (it->types[i] & PathPointTypePathTypeMask) != PathPointTypeStart) i++;
+    *start = s; *end = i - 1; *res = i - s;
+    *closed = (it->types[i - 1] & PathPointTypeCloseSubpath) != 0;
+    it->sub_pos = i;
+    it->cur_end = i - 1; it->type_pos = s;
+    return Ok;
+}
+static void copy_range(const GpPathIterator *it, INT s, INT e, GpPath *p)
+{
+    p->pts.assign(it->pts.begin() + s, it->pts.begin() + e + 1);
+    p->types.assign(it->types.begin() + s, it->types.begin() + e + 1);
+    p->types[0] = (BYTE)((p->types[0] & ~PathPointTypePathTypeMask) | PathPointTypeStart);   /* a section starts a figure */
+    p->newfig = (p->types.back() & PathPointTypeCloseSubpath) != 0;
+}
+static WINAPI GpStatus tt_GdipPathIterNextSubpathPath(GpPathIterator *it, INT *res, GpPath *p, BOOL *closed)
+{
+    if (!it || !res || !closed) return InvalidParameter;
+    INT s = 0, e = 0;
+    GpStatus st = tt_GdipPathIterNextSubpath(it, res, &s, &e, closed);
+    if (st == Ok && *res > 0 && p) copy_range(it, s, e, p);   /* the path is optional */
+    return st;
+}
+/* the next run of one point type in the current subpath: from the point before the run to its last point */
+static WINAPI GpStatus tt_GdipPathIterNextPathType(GpPathIterator *it, INT *res, BYTE *type, INT *start, INT *end)
+{
+    if (!it || !res || !type || !start || !end) return InvalidParameter;
+    INT s = it->type_pos;
+    if (it->cur_end < 0 || s >= it->cur_end) { *res = 0; return Ok; }
+    BYTE t = it->types[s + 1] & PathPointTypePathTypeMask;
+    INT e = s + 1;
+    while (e < it->cur_end && (it->types[e + 1] & PathPointTypePathTypeMask) == t) e++;
+    *type = t; *start = s; *end = e; *res = e - s + 1;
+    it->type_pos = e;
+    return Ok;
+}
+/* the next marker section: up to a point with the marker flag (from the second point on) or the last point */
+static bool next_marker(GpPathIterator *it, INT *s, INT *e)
+{
+    INT n = it->count();
+    for (INT i = std::max(it->mark_pos, 1); i < n; i++)
+        if ((it->types[i] & PathPointTypePathMarker) || i == n - 1) { *s = it->mark_pos; *e = i; it->mark_pos = i + 1; return true; }
+    return false;
+}
+static WINAPI GpStatus tt_GdipPathIterNextMarker(GpPathIterator *it, INT *res, INT *start, INT *end)
+{
+    if (!it || !res || !start || !end) return InvalidParameter;
+    INT s, e;
+    if (!next_marker(it, &s, &e)) { *res = 0; return Ok; }
+    *start = s; *end = e; *res = e - s + 1;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipPathIterNextMarkerPath(GpPathIterator *it, INT *res, GpPath *p)
+{
+    if (!it || !res) return InvalidParameter;
+    INT s, e;
+    if (!next_marker(it, &s, &e)) { *res = 0; return Ok; }
+    if (p) copy_range(it, s, e, p);
+    *res = e - s + 1;
+    return Ok;
+}
+/* points and types start..end (inclusive); a range outside the data copies nothing (Windows: Ok, count 0) */
+static WINAPI GpStatus tt_GdipPathIterCopyData(GpPathIterator *it, INT *res, GpPointF *pts, BYTE *types, INT start, INT end)
+{
+    if (!it || !res || !pts || !types) return InvalidParameter;
+    if (start < 0 || end < start || end >= it->count()) { *res = 0; return Ok; }
+    INT c = end - start + 1;
+    memcpy(pts, it->pts.data() + start, (size_t)c * sizeof *pts);
+    memcpy(types, it->types.data() + start, (size_t)c);
+    *res = c;
+    return Ok;
+}
+/* the first count points (fewer when the path has fewer) */
+static WINAPI GpStatus tt_GdipPathIterEnumerate(GpPathIterator *it, INT *res, GpPointF *pts, BYTE *types, INT count)
+{
+    if (!it || !res || !pts || !types) return InvalidParameter;
+    if (count <= 0 || !it->count()) { *res = 0; return Ok; }
+    return tt_GdipPathIterCopyData(it, res, pts, types, 0, std::min(count, it->count()) - 1);
+}
+
 TT_EXPORTS("gdiplus", gdiplus_path,
+    TT_X(GdipCreatePathIter), TT_X(GdipDeletePathIter), TT_X(GdipPathIterGetCount), TT_X(GdipPathIterGetSubpathCount), TT_X(GdipPathIterIsValid),
+    TT_X(GdipPathIterHasCurve), TT_X(GdipPathIterRewind), TT_X(GdipPathIterNextSubpath), TT_X(GdipPathIterNextSubpathPath),
+    TT_X(GdipPathIterNextPathType), TT_X(GdipPathIterNextMarker), TT_X(GdipPathIterNextMarkerPath), TT_X(GdipPathIterCopyData),
+    TT_X(GdipPathIterEnumerate),
     TT_X(GdipCreatePath), TT_X(GdipCreatePath2), TT_X(GdipCreatePath2I), TT_X(GdipClonePath), TT_X(GdipDeletePath), TT_X(GdipResetPath),
     TT_X(GdipGetPointCount), TT_X(GdipGetPathFillMode), TT_X(GdipSetPathFillMode), TT_X(GdipGetPathPoints), TT_X(GdipGetPathPointsI),
     TT_X(GdipGetPathTypes), TT_X(GdipGetPathData), TT_X(GdipGetPathLastPoint), TT_X(GdipStartPathFigure), TT_X(GdipClosePathFigure),

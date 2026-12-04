@@ -2398,6 +2398,159 @@ static void test_caps_joins(void)
     GdipDeletePen(pen);
 }
 
+/* path iterators: subpaths, type runs inside the current subpath, marker sections, copies */
+static void test_path_iter(void)
+{
+    static const GpPointF pts[11] = { { 0, 0 }, { 10, 0 }, { 12, 0 }, { 15, 5 }, { 15, 10 }, { 10, 15 }, { 5, 15 },
+                                      { 20, 20 }, { 30, 20 }, { 30, 30 }, { 20, 30 } };
+    static const BYTE types[11] = { 0, 1, 0x21, 3, 3, 3, 0x81, 0, 1, 1, 0x81 };
+    GpPath *p = NULL, *out = NULL;
+    GpPathIterator *it = (GpPathIterator *)0xdeadbeef, *e = NULL;
+    EXPECT(GdipCreatePath2(pts, types, 11, FillModeAlternate, &p), Ok);
+    EXPECT(GdipCreatePath(FillModeAlternate, &out), Ok);
+    EXPECT(GdipCreatePathIter(NULL, p), InvalidParameter);
+    EXPECT(GdipCreatePathIter(&it, p), Ok);
+    EXPECT(GdipAddPathLine(p, 1, 1, 2, 2), Ok);   /* the iterator has its own copy */
+    INT n = -1, r = -1, s = -1, en = -1;
+    BOOL b = -1, cl = -1;
+    BYTE t = 0xff;
+    EXPECT(GdipPathIterGetCount(it, &n), Ok);
+    CHECK(n == 11);
+    EXPECT(GdipPathIterGetSubpathCount(it, &n), Ok);
+    CHECK(n == 2);
+    EXPECT(GdipPathIterHasCurve(it, &b), Ok);
+    CHECK(b == TRUE);
+    EXPECT(GdipPathIterIsValid(it, &b), Ok);
+    CHECK(b == TRUE);
+    EXPECT(GdipPathIterGetCount(it, NULL), InvalidParameter);
+    EXPECT(GdipPathIterGetCount(NULL, &n), InvalidParameter);
+    /* type runs need a current subpath */
+    EXPECT(GdipPathIterNextPathType(it, &r, &t, &s, &en), Ok);
+    CHECK(r == 0);
+    /* subpaths */
+    EXPECT(GdipPathIterNextSubpath(it, &r, &s, &en, NULL), InvalidParameter);
+    EXPECT(GdipPathIterNextSubpath(it, &r, &s, &en, &cl), Ok);
+    CHECK(r == 7 && s == 0 && en == 6 && cl == TRUE);
+    /* runs of one type, sharing their end points */
+    EXPECT(GdipPathIterNextPathType(it, &r, &t, &s, &en), Ok);
+    CHECK(r == 3 && t == PathPointTypeLine && s == 0 && en == 2);
+    EXPECT(GdipPathIterNextPathType(it, &r, &t, &s, &en), Ok);
+    CHECK(r == 4 && t == PathPointTypeBezier && s == 2 && en == 5);
+    EXPECT(GdipPathIterNextPathType(it, &r, &t, &s, &en), Ok);
+    CHECK(r == 2 && t == PathPointTypeLine && s == 5 && en == 6);
+    EXPECT(GdipPathIterNextPathType(it, &r, &t, &s, &en), Ok);
+    CHECK(r == 0);
+    EXPECT(GdipPathIterNextPathType(it, &r, NULL, &s, &en), InvalidParameter);
+    /* the second subpath into a path, filled */
+    EXPECT(GdipPathIterNextSubpathPath(it, &r, out, &cl), Ok);
+    CHECK(r == 4 && cl == TRUE);
+    EXPECT(GdipGetPointCount(out, &n), Ok);
+    CHECK(n == 4);
+    {
+        BYTE ot[4];
+        GpPointF op[4];
+        EXPECT(GdipGetPathTypes(out, ot, 4), Ok);
+        EXPECT(GdipGetPathPoints(out, op, 4), Ok);
+        CHECK(ot[0] == 0 && ot[1] == 1 && ot[3] == 0x81 && op[0].X == 20 && op[2].Y == 30);
+        GpBitmap *bm = new_bitmap(40, 40, PixelFormat32bppARGB);
+        GpGraphics *g = NULL;
+        GpSolidFill *br = NULL;
+        GdipGetImageGraphicsContext((GpImage *)bm, &g);
+        GdipCreateSolidFill(0xff000000, &br);
+        EXPECT(GdipFillPath(g, (GpBrush *)br, out), Ok);
+        CHECK(pixel(bm, 25, 25) == 0xff000000 && pixel(bm, 5, 5) == 0 && pixel(bm, 31, 25) == 0);
+        GdipDeleteBrush((GpBrush *)br);
+        GdipDeleteGraphics(g);
+        GdipDisposeImage((GpImage *)bm);
+    }
+    EXPECT(GdipPathIterNextPathType(it, &r, &t, &s, &en), Ok);   /* the second subpath's lines */
+    CHECK(r == 4 && t == PathPointTypeLine && s == 7 && en == 10);
+    /* past the last subpath: zeros and closed */
+    s = en = 77; cl = FALSE;
+    EXPECT(GdipPathIterNextSubpath(it, &r, &s, &en, &cl), Ok);
+    CHECK(r == 0 && s == 0 && en == 0 && cl == TRUE);
+    EXPECT(GdipPathIterNextPathType(it, &r, &t, &s, &en), Ok);
+    CHECK(r == 0);
+    EXPECT(GdipPathIterNextSubpathPath(it, &r, NULL, &cl), Ok);
+    CHECK(r == 0);
+    /* markers: up to a marked point, then up to the last point */
+    EXPECT(GdipPathIterNextMarker(it, &r, &s, &en), Ok);
+    CHECK(r == 3 && s == 0 && en == 2);
+    EXPECT(GdipPathIterNextMarker(it, &r, &s, &en), Ok);
+    CHECK(r == 8 && s == 3 && en == 10);
+    s = en = 77;
+    EXPECT(GdipPathIterNextMarker(it, &r, &s, &en), Ok);
+    CHECK(r == 0 && s == 77 && en == 77);
+    EXPECT(GdipPathIterNextMarker(it, &r, NULL, &en), InvalidParameter);
+    /* rewind: every position from the start */
+    EXPECT(GdipPathIterRewind(it), Ok);
+    EXPECT(GdipPathIterRewind(NULL), InvalidParameter);
+    EXPECT(GdipPathIterNextMarkerPath(it, &r, out), Ok);
+    CHECK(r == 3);
+    EXPECT(GdipGetPointCount(out, &n), Ok);
+    CHECK(n == 3);
+    EXPECT(GdipPathIterNextMarkerPath(it, &r, NULL), Ok);
+    CHECK(r == 8);
+    EXPECT(GdipPathIterNextSubpath(it, &r, &s, &en, &cl), Ok);
+    CHECK(r == 7 && s == 0);
+    /* copies */
+    GpPointF cp[12];
+    BYTE ct[12];
+    memset(ct, 0xee, sizeof ct);
+    EXPECT(GdipPathIterCopyData(it, &r, cp, ct, 2, 4), Ok);
+    CHECK(r == 3 && ct[0] == 0x21 && ct[2] == 3 && ct[3] == 0xee && cp[0].X == 12 && cp[2].Y == 10);
+    EXPECT(GdipPathIterCopyData(it, &r, cp, ct, 5, 11), Ok);   /* past the end */
+    CHECK(r == 0);
+    EXPECT(GdipPathIterCopyData(it, &r, cp, ct, -1, 2), Ok);
+    CHECK(r == 0);
+    EXPECT(GdipPathIterCopyData(it, &r, cp, ct, 3, 2), Ok);
+    CHECK(r == 0);
+    EXPECT(GdipPathIterCopyData(it, &r, cp, ct, 10, 10), Ok);
+    CHECK(r == 1 && ct[0] == 0x81);
+    EXPECT(GdipPathIterCopyData(it, &r, NULL, ct, 0, 1), InvalidParameter);
+    EXPECT(GdipPathIterCopyData(it, NULL, cp, ct, 0, 1), InvalidParameter);
+    memset(ct, 0xee, sizeof ct);
+    EXPECT(GdipPathIterEnumerate(it, &r, cp, ct, 4), Ok);
+    CHECK(r == 4 && ct[3] == 3 && ct[4] == 0xee);
+    EXPECT(GdipPathIterEnumerate(it, &r, cp, ct, 12), Ok);
+    CHECK(r == 11 && ct[10] == 0x81 && ct[11] == 0xee);
+    EXPECT(GdipPathIterEnumerate(it, &r, cp, ct, 0), Ok);
+    CHECK(r == 0);
+    EXPECT(GdipPathIterEnumerate(it, &r, cp, ct, -1), Ok);
+    CHECK(r == 0);
+    EXPECT(GdipPathIterEnumerate(it, &r, cp, NULL, 4), InvalidParameter);
+    EXPECT(GdipDeletePathIter(it), Ok);
+    EXPECT(GdipDeletePathIter(NULL), InvalidParameter);
+    /* no path: an empty iterator; NextSubpath only sets the count */
+    EXPECT(GdipCreatePathIter(&e, NULL), Ok);
+    EXPECT(GdipPathIterGetCount(e, &n), Ok);
+    CHECK(n == 0);
+    EXPECT(GdipPathIterHasCurve(e, &b), Ok);
+    CHECK(b == FALSE);
+    r = s = en = 77; cl = 77;
+    EXPECT(GdipPathIterNextSubpath(e, &r, &s, &en, &cl), Ok);
+    CHECK(r == 0 && s == 77 && en == 77 && cl == 77);
+    EXPECT(GdipPathIterNextMarker(e, &r, &s, &en), Ok);
+    CHECK(r == 0);
+    EXPECT(GdipPathIterEnumerate(e, &r, cp, ct, 4), Ok);
+    CHECK(r == 0);
+    GdipDeletePathIter(e);
+    /* one point: a subpath without runs or markers */
+    GpPath *one = NULL;
+    EXPECT(GdipCreatePath2(pts, types, 1, FillModeAlternate, &one), Ok);
+    EXPECT(GdipCreatePathIter(&e, one), Ok);
+    EXPECT(GdipPathIterNextSubpath(e, &r, &s, &en, &cl), Ok);
+    CHECK(r == 1 && s == 0 && en == 0 && cl == FALSE);
+    EXPECT(GdipPathIterNextPathType(e, &r, &t, &s, &en), Ok);
+    CHECK(r == 0);
+    EXPECT(GdipPathIterNextMarker(e, &r, &s, &en), Ok);
+    CHECK(r == 0);
+    GdipDeletePathIter(e);
+    GdipDeletePath(one);
+    GdipDeletePath(out);
+    GdipDeletePath(p);
+}
+
 static void test_regions(void)
 {
     GpRegion *r = NULL, *r2 = NULL;
@@ -3546,6 +3699,7 @@ int main(void)
     test_path_draw();
     test_dash();
     test_caps_joins();
+    test_path_iter();
     test_regions();
     test_clip();
     test_bounded();
