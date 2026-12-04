@@ -293,21 +293,30 @@ static int child(int argc, char **argv)
     if (!strcmp(argv[1], "exit")) return 0;
     return 0xFFFF0000;
 }
-/* the session table, mapped through Z: (the lock word is at offset 8) */
-static volatile LONG *map_lock(HANDLE *file, HANDLE *map)
+/* the session table, mapped through Z: (the lock word is at offset 8): this PID namespace's, the one holding mine
+ * (an atom of ours, UTF-16); other namespaces' tables may be in /dev/shm too (parallel tests, sandboxes) */
+static volatile LONG *map_lock(HANDLE *file, HANDLE *map, const char *mine)
 {
-    WIN32_FIND_DATAA fd; char path[MAX_PATH];
-    HANDLE f = FindFirstFileA("Z:\\dev\\shm\\titania-*-atoms", &fd);
+    WIN32_FIND_DATAA fd; char path[MAX_PATH]; WCHAR w[64];
+    int wn = MultiByteToWideChar(CP_ACP, 0, mine, -1, w, 64) - 1;
+    HANDLE f = wn > 0 ? FindFirstFileA("Z:\\dev\\shm\\titania-*-atoms", &fd) : INVALID_HANDLE_VALUE;
     if (f == INVALID_HANDLE_VALUE) return NULL;
+    void *v = NULL;
     do {
         snprintf(path, sizeof path, "Z:\\dev\\shm\\%s", fd.cFileName);
         *file = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-    } while (*file == INVALID_HANDLE_VALUE && FindNextFileA(f, &fd));
+        if (*file == INVALID_HANDLE_VALUE) continue;
+        DWORD size = GetFileSize(*file, NULL);
+        *map = size != INVALID_FILE_SIZE ? CreateFileMappingA(*file, NULL, PAGE_READWRITE, 0, 0, NULL) : NULL;
+        v = *map ? MapViewOfFile(*map, FILE_MAP_WRITE, 0, 0, 0) : NULL;
+        for (DWORD i = 0; v && i + wn * 2 <= size; i += 2)
+            if (!memcmp((char *)v + i, w, wn * 2)) { FindClose(f); return (volatile LONG *)((char *)v + 8); }
+        if (v) UnmapViewOfFile(v);
+        if (*map) CloseHandle(*map);
+        CloseHandle(*file); v = NULL;
+    } while (FindNextFileA(f, &fd));
     FindClose(f);
-    if (*file == INVALID_HANDLE_VALUE) return NULL;
-    *map = CreateFileMappingA(*file, NULL, PAGE_READWRITE, 0, 4096, NULL);
-    void *v = *map ? MapViewOfFile(*map, FILE_MAP_WRITE, 0, 0, 4096) : NULL;
-    return v ? (volatile LONG *)((char *)v + 8) : NULL;
+    return NULL;
 }
 static void test_processes(void)
 {
@@ -351,7 +360,12 @@ static void test_processes(void)
     DWORD dead = 0;
     CHECK(run_child("exit", &dead) == 0 && dead);
     HANDLE file = INVALID_HANDLE_VALUE, map = NULL;
-    volatile LONG *lock = map_lock(&file, &map);
+    LARGE_INTEGER qpc; QueryPerformanceCounter(&qpc);   /* pids repeat across namespaces */
+    snprintf(name, sizeof name, "TitaniaProbe.%lu.%llx", pid, (unsigned long long)qpc.QuadPart);
+    ATOM probe = GlobalAddAtomA(name);
+    CHECK(probe != 0);   /* map_lock looks for this name */
+    volatile LONG *lock = probe ? map_lock(&file, &map, name) : NULL;
+    if (probe) GlobalDeleteAtom(probe);
     CHECK(lock != NULL);
     if (lock) {
         LONG prev = InterlockedCompareExchange(lock, (LONG)dead, 0);
