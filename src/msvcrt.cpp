@@ -25,6 +25,33 @@ static CDECL int tt__set_errno(int e) { errno = e; return 0; }
 static __thread unsigned long crt_doserrno;
 extern "C" unsigned long *tt_crt_doserrno(void) { return &crt_doserrno; }
 static CDECL unsigned long *tt___doserrno(void) { return &crt_doserrno; }
+/* a host (Linux) errno as the Windows CRT's: 1-34 are the same numbers except the two Linux-only ones; above that the
+ * numbering differs (Linux's ENOTEMPTY 39 is Windows' ENOLCK, Windows' ENOTEMPTY is 41) and the POSIX supplement
+ * lives at 100-140. Host codes Windows has no name for become EIO (the call failed in the
+ * file system), quota becomes ENOSPC. (Audit 6.2: _rmdir on a non-empty directory left Linux's 39.) */
+int tt_crt::crt_host_errno(int e)
+{
+    if (e >= 0 && e <= 34) return e == ENOTBLK ? 22 /* EINVAL */ : e == ETXTBSY ? 139 : e;
+    switch (e) {
+    case EDEADLK: return 36;          case ENAMETOOLONG: return 38;     case ENOLCK: return 39;
+    case ENOSYS: return 40;           case ENOTEMPTY: return 41;        case EILSEQ: return 42;
+    case EADDRINUSE: return 100;      case EADDRNOTAVAIL: return 101;   case EAFNOSUPPORT: return 102;
+    case EALREADY: return 103;        case EBADMSG: return 104;         case ECANCELED: return 105;
+    case ECONNABORTED: return 106;    case ECONNREFUSED: return 107;    case ECONNRESET: return 108;
+    case EDESTADDRREQ: return 109;    case EHOSTUNREACH: return 110;    case EIDRM: return 111;
+    case EINPROGRESS: return 112;     case EISCONN: return 113;         case ELOOP: return 114;
+    case EMSGSIZE: return 115;        case ENETDOWN: return 116;        case ENETRESET: return 117;
+    case ENETUNREACH: return 118;     case ENOBUFS: return 119;         case ENODATA: return 120;
+    case ENOLINK: return 121;         case ENOMSG: return 122;          case ENOPROTOOPT: return 123;
+    case ENOSR: return 124;           case ENOSTR: return 125;          case ENOTCONN: return 126;
+    case ENOTRECOVERABLE: return 127; case ENOTSOCK: return 128;        case ENOTSUP: return 129;   /* = EOPNOTSUPP on Linux: from file systems (xattrs, fallocate) mostly, Windows' ENOTSUP */
+    case EOVERFLOW: return 132;       case EOWNERDEAD: return 133;      case EPROTO: return 134;
+    case EPROTONOSUPPORT: return 135; case EPROTOTYPE: return 136;      case ETIME: return 137;
+    case ETIMEDOUT: return 138;
+    case EDQUOT: return 28 /* ENOSPC */;
+    }
+    return 5 /* EIO */;
+}
 
 static pthread_mutex_t crt_locks[64];
 __attribute__((constructor)) static void locks_init(void)
@@ -279,29 +306,9 @@ static CDECL void tt_free(void *p) { tt_heap_free(p); }
 static CDECL size_t tt__msize(void *p) { return tt_heap_size(p); }
 static CDECL void *tt__recalloc(void *p, size_t a, size_t b) { size_t n; if (__builtin_mul_overflow(a, b, &n)) { errno = ENOMEM; return NULL; } return tt_heap_realloc(p, n ? n : 1, true); }
 static CDECL void *tt__expand(void *p, size_t n) { size_t s = tt_heap_size(p); return s != (size_t)-1 && n <= s ? p : NULL; }
-/* aligned blocks keep the original pointer just below the returned block so _aligned_free
- * and _aligned_realloc work on any alignment */
-static CDECL void *tt__aligned_malloc(size_t n, size_t al)
-{
-    if (al < 16) al = 16;
-    uint8_t *raw = ((uint8_t*)malloc(n + al + 16));
-    if (!raw) return NULL;
-    uint8_t *p = (uint8_t *)(((uintptr_t)raw + 16 + al - 1) & ~(al - 1));
-    ((void **)p)[-1] = raw; ((size_t *)p)[-2] = n;
-    return p;
-}
-static CDECL void tt__aligned_free(void *p) { if (p) free(((void **)p)[-1]); }
-static CDECL void *tt__aligned_realloc(void *p, size_t n, size_t al)
-{
-    if (!p) return tt__aligned_malloc(n, al);
-    if (!n) { tt__aligned_free(p); return NULL; }
-    void *q = tt__aligned_malloc(n, al);
-    if (q) { size_t old = ((size_t *)p)[-2]; memcpy(q, p, old < n ? old : n); tt__aligned_free(p); }
-    return q;
-}
-static CDECL size_t tt__aligned_msize(void *p, size_t al, size_t off) { (void)al; (void)off; return ((size_t *)p)[-2]; }
 static CDECL void *tt__malloc_base(size_t n) { return tt_malloc(n); }
-static CDECL void tt__free_base(void *p) { free(p); }
+/* _free_base is free: the block is the Titania heap's (bug: host free() on it aborted in glibc, audit 9.2) */
+static CDECL void tt__free_base(void *p) { tt_heap_free(p); }
 static CDECL void *tt__calloc_base(size_t a, size_t b) { return tt_calloc(a, b); }
 static CDECL void *tt__realloc_base(void *p, size_t n) { return tt_realloc(p, n); }
 static CDECL int tt__heapchk(void) { return -2; /* _HEAPOK */ }
@@ -395,7 +402,6 @@ static CDECL BOOL tt___crtIsPackagedApp(void)
 static CDECL void tt___crtCaptureCurrentContext(void *ctx) { ((void (WINAPI *)(void *))tt_builtin_lookup("kernel32", "RtlCaptureContext"))(ctx); }
 static CDECL void tt___crt_debugger_hook(int reserved) { (void)reserved; }
 static CDECL size_t tt___strncnt(const char *s, size_t n) { size_t i = 0; while (i < n && s[i]) i++; return i; }
-static CDECL int tt__wrmdir(const WCHAR *p) { char *a = tt_w2u(p, -1); if (a && crt_device(a)) { free(a); return -1; } char *u = a ? tt_win_to_unix(a) : nullptr; int r = u ? rmdir(u) : -1; if (!u) errno = ENOENT; free(a); free(u); return r; }
 static CDECL int tt_wmemmove_s(WCHAR *d, size_t dn, const WCHAR *s, size_t n)
 {
     if (!n) return 0;
@@ -693,7 +699,7 @@ TT_EXPORTS("msvcrt", crt, TT_X(_set_new_handler), TT_X(_query_new_handler),
     TT_X(__crtInitializeCriticalSectionEx), TT_X(__crtGetFileInformationByHandleEx), TT_X(__crtSetFileInformationByHandle),
     TT_X(__crtCreateSymbolicLinkW), TT_X(__crtGetLocaleInfoEx), TT_X(__crtIsPackagedApp), { "_realloc_crt", (void *)tt_realloc },
     TT_X(__crtCaptureCurrentContext), { "__crtCapturePreviousContext", (void *)tt___crtCaptureCurrentContext }, TT_X(__crt_debugger_hook),
-    TT_X(__strncnt), TT_X(_wrmdir), TT_X(wmemmove_s), TT_X(_wgetenv_s), TT_X(_wgetdcwd), TT_X(wcstombs_s), TT_X(_wcstombs_s_l),
+    TT_X(__strncnt), TT_X(wmemmove_s), TT_X(_wgetenv_s), TT_X(_wgetdcwd), TT_X(wcstombs_s), TT_X(_wcstombs_s_l),
     { "__mb_cur_max", (void *)&mb_cur_max_var }, TT_X(_errno), TT_X(_get_errno), TT_X(_set_errno), TT_X(__doserrno), TT_X(_lock), TT_X(_unlock),
     TT_X(__getmainargs), TT_X(__wgetmainargs), TT_X(__set_app_type), TT_X(_set_app_type), TT_X(__setusermatherr), TT_X(_setusermatherr),
     TT_X(_initterm), TT_X(_initterm_e), TT_X(_amsg_exit), TT_X(__p__environ), TT_X(__p__wenviron), TT_X(__p___argc), TT_X(__p___argv),
@@ -710,8 +716,8 @@ TT_EXPORTS("msvcrt", crt, TT_X(_set_new_handler), TT_X(_query_new_handler),
     TT_X(_crt_at_quick_exit), TT_X(_cexit), TT_X(_c_exit), TT_X(exit), TT_X(_exit), TT_X(quick_exit), TT_X(abort), TT_X(terminate),
     TT_X(_initialize_onexit_table), TT_X(_register_onexit_function), TT_X(_execute_onexit_table), TT_X(_register_thread_local_exe_atexit_callback),
     TT_X(_seh_filter_exe), TT_X(_seh_filter_dll), TT_X(signal), TT_X(raise), TT_X(__pxcptinfoptrs), TT_X(malloc), TT_X(calloc), TT_X(realloc),
-    TT_X(free), TT_X(_msize), TT_X(_recalloc), TT_X(_expand), TT_X(_aligned_malloc), TT_X(_aligned_free), TT_X(_aligned_realloc),
-    TT_X(_aligned_msize), TT_X(_malloc_base), TT_X(_free_base), TT_X(_calloc_base), TT_X(_realloc_base), TT_X(_callnewh), TT_X(_query_new_mode),
+    TT_X(free), TT_X(_msize), TT_X(_recalloc), TT_X(_expand),
+    TT_X(_malloc_base), TT_X(_free_base), TT_X(_calloc_base), TT_X(_realloc_base), TT_X(_callnewh), TT_X(_query_new_mode),
     TT_X(_heapchk), TT_X(_resetstkoflw), TT_X(memcpy), TT_X(memmove), TT_X(memset), TT_X(memcmp), TT_X(memchr), TT_X(_memicmp),
     { "_pctype", (void *)&ctype_ptr }, TT_X(asctime), TT_X(asctime_s), TT_X(_wasctime), TT_X(_wasctime_s), TT_X(_ctime64), TT_X(_ctime32),
     { "ctime", TT_64 ? (void *)tt__ctime64 : (void *)tt__ctime32 }, TT_X(_wctime64), TT_X(_wctime32),
@@ -873,12 +879,14 @@ static CDECL WCHAR *tt__wfullpath(WCHAR *buf, const WCHAR *path, size_t n)
 static CDECL int tt___lconv_init(void) { return 0; }
 static CDECL void tt__lock_locales(void) {}
 static CDECL void tt__unlock_locales(void) {}
-/* sys_errlist: the CRT's messages, which follow the C library errno values */
-static int crt_sys_nerr = 44;
-static char *crt_sys_errlist[44];
+/* sys_errlist: the CRT's messages, which follow the C library errno values. _sys_nerr is 43: the trailing "Unknown
+ * error" slot is not counted (review 221 nit: 44) */
+static const int CRT_NERR = 43;
+static int crt_sys_nerr = CRT_NERR;
+static char *crt_sys_errlist[CRT_NERR + 1];
 __attribute__((constructor)) static void crt_errlist_init(void)
 {
-    static const char *const msgs[44] = { "No error", "Operation not permitted", "No such file or directory", "No such process",
+    static const char *const msgs[CRT_NERR + 1] = { "No error", "Operation not permitted", "No such file or directory", "No such process",
         "Interrupted function call", "Input/output error", "No such device or address", "Arg list too long", "Exec format error",
         "Bad file descriptor", "No child processes", "Resource temporarily unavailable", "Not enough space", "Permission denied",
         "Bad address", "Unknown error", "Resource device", "File exists", "Improper link", "No such device", "Not a directory",
@@ -886,7 +894,27 @@ __attribute__((constructor)) static void crt_errlist_init(void)
         "Unknown error", "File too large", "No space left on device", "Invalid seek", "Read-only file system", "Too many links",
         "Broken pipe", "Domain error", "Result too large", "Unknown error", "Resource deadlock avoided", "Unknown error",
         "Filename too long", "No locks available", "Function not implemented", "Directory not empty", "Illegal byte sequence", "Unknown error" };
-    for (int i = 0; i < 44; i++) crt_sys_errlist[i] = (char *)msgs[i];
+    for (int i = 0; i <= CRT_NERR; i++) crt_sys_errlist[i] = (char *)msgs[i];
+}
+/* the UCRT's texts for the POSIX supplement 100-140 (_sys_posix_errlist; msvcrt.dll has none: "Unknown error") */
+static const char *const crt_posix_errlist[41] = { "address in use", "address not available", "address family not supported",
+    "connection already in progress", "bad message", "operation canceled", "connection aborted", "connection refused",
+    "connection reset", "destination address required", "host unreachable", "identifier removed", "operation in progress",
+    "already connected", "too many symbolic link levels", "message size", "network down", "network reset",
+    "network unreachable", "no buffer space", "no message available", "no link", "no message", "no protocol option",
+    "no stream resources", "not a stream", "not connected", "state not recoverable", "not a socket", "not supported",
+    "operation not supported", "Unknown error", "value too large", "owner dead", "protocol error", "protocol not supported",
+    "wrong protocol type", "stream timeout", "timed out", "text file busy", "operation would block" };
+/* strerror's text: the CRT's table, "Unknown error" outside it (bug: the host's strerror, "Success", "Cannot
+ * allocate memory", and for Windows' own numbers Linux's text of a different error: 41 "Unknown error 41", 42 "No
+ * message of desired type"); ucrt: ucrtbase's, which also names 100-140 (review 221 L5) */
+const char *tt_crt::crt_strerror(int e, bool ucrt)
+{
+    static const char unknown[] = "Unknown error";
+    if (ucrt && e >= 100 && e <= 140) return crt_posix_errlist[e - 100];
+    if (e < 0 || e >= CRT_NERR) return unknown;
+    const char *m = crt_sys_errlist[e];
+    return m ? m : unknown;
 }
 static CDECL int *tt___sys_nerr(void) { return &crt_sys_nerr; }
 static CDECL char **tt___sys_errlist(void) { return crt_sys_errlist; }

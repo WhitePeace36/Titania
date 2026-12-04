@@ -18,6 +18,8 @@
 #include <unistd.h>
 #include <string>
 
+namespace tt_crt { const char *crt_strerror(int e, bool ucrt = false); }   /* msvcrt.cpp */
+using tt_crt::crt_strerror;
 namespace {
 template <class F> F crt(const char *n) { return (F)tt_builtin_lookup("msvcrt", n); }
 template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
@@ -40,7 +42,6 @@ static CDECL int tt__isctype_l(int c, int mask, void *loc) { (void)loc; CRT(_isc
 static CDECL int tt_isctype(int c, int mask) { CRT(_isctype, int (CDECL *)(int, int)); return _isctype_(c, mask); }
 
 /* ================================================================== files */
-static CDECL int tt__wunlink(const WCHAR *p) { if (!p) return fail(EINVAL_), -1; CRT(_unlink, int (CDECL *)(const char *)); return _unlink_(u8(p).c_str()); }
 
 /* MSVC's stat layouts (64-bit fields 8-aligned on both architectures) */
 #define I64 int64_t __attribute__((aligned(8)))
@@ -563,14 +564,15 @@ static CDECL WCHAR *tt__wcsrev(WCHAR *s)
     for (size_t i = 0; i < n / 2; i++) { WCHAR t = s[i]; s[i] = s[n - 1 - i]; s[n - 1 - i] = t; }
     return s;
 }
-static CDECL WCHAR *tt__wcserror(int e)
+static WCHAR *wcserror_(int e, bool ucrt)
 {
     static __thread WCHAR buf[128];
-    CRT(strerror, const char *(CDECL *)(int));
-    tt_utf8_to_utf16(strerror_(e), -1, buf, 128);
+    tt_utf8_to_utf16(crt_strerror(e, ucrt), -1, buf, 128);
     buf[127] = 0;
     return buf;
 }
+static CDECL WCHAR *tt__wcserror(int e) { return wcserror_(e, false); }
+static CDECL WCHAR *ucrt__wcserror(int e) { return wcserror_(e, true); }   /* + the POSIX supplement's texts */
 static CDECL void tt__swab(const char *src, char *dst, int n)
 {
     if (!src || !dst || n < 0) { fail(EINVAL_); return; }
@@ -703,7 +705,7 @@ TT_EXPORTS("msvcrt", msvcrt_extra,
     TT_X(_iswalpha_l), TT_X(_iswcntrl_l), TT_X(_iswdigit_l), TT_X(_iswlower_l), TT_X(_iswprint_l), TT_X(_iswpunct_l), TT_X(_iswspace_l),
     TT_X(_iswupper_l), TT_X(_iswxdigit_l), TT_X(_tolower_l), TT_X(_toupper_l), TT_X(_isctype_l),
     TT_X(isctype),
-    TT_X(_wunlink), TT_X(_stat32), TT_X(_wstat32), TT_X(_stat32i64), TT_X(_wstat32i64), TT_X(_stat64i32), TT_X(_wstat64i32),
+    TT_X(_stat32), TT_X(_wstat32), TT_X(_stat32i64), TT_X(_wstat32i64), TT_X(_stat64i32), TT_X(_wstat64i32),
     /* msvcrt.dll's names: x64 _stat = _stat64i32, _stati64 = _stat64; x86 _stat = _stat32, _stati64 = _stat32i64 */
     { "_stat", TT_64 ? (void *)tt__stat64i32 : (void *)tt__stat32 }, { "_wstat", TT_64 ? (void *)tt__wstat64i32 : (void *)tt__wstat32 },
     { "_stati64", TT_64 ? (void *)tt__stat64 : (void *)tt__stat32i64 }, { "_wstati64", TT_64 ? (void *)tt__wstat64 : (void *)tt__wstat32i64 },
@@ -730,4 +732,5 @@ TT_EXPORTS("ucrtbase", ucrt_stat,
     { "_wstat32i64", (void *)ucrt__wstat32i64 }, { "_stat64i32", (void *)ucrt__stat64i32 }, { "_wstat64i32", (void *)ucrt__wstat64i32 },
     { "_stat64", (void *)ucrt__stat64 }, { "_wstat64", (void *)ucrt__wstat64 },
     { "tmpnam", (void *)ucrt_tmpnam }, { "_wtmpnam", (void *)ucrt__wtmpnam }, { "tmpnam_s", (void *)ucrt_tmpnam_s },
-    { "_wtmpnam_s", (void *)ucrt__wtmpnam_s }, { "_mktemp", (void *)ucrt__mktemp }, { "_wmktemp", (void *)ucrt__wmktemp })
+    { "_wtmpnam_s", (void *)ucrt__wtmpnam_s }, { "_mktemp", (void *)ucrt__mktemp }, { "_wmktemp", (void *)ucrt__wmktemp },
+    { "_wcserror", (void *)ucrt__wcserror })

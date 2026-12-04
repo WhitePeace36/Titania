@@ -55,8 +55,18 @@ static CDECL int tt__strupr_s_l(char *s, size_t n, void *l) { (void)l; return st
 static CDECL char *tt__strlwr_l(char *s, void *l) { (void)l; return tt__strlwr(s); }
 static CDECL char *tt__strupr_l(char *s, void *l) { (void)l; return tt__strupr(s); }
 static CDECL char *tt__strrev(char *s) { size_t n = strlen(s); for (size_t i = 0; i < n / 2; i++) { char t = s[i]; s[i] = s[n - 1 - i]; s[n - 1 - i] = t; } return s; }
-static CDECL char *tt_strerror(int e) { return strerror(e); }
-static CDECL int tt_strerror_s(char *b, size_t n, int e) { snprintf(b, n, "%s", strerror(e)); return 0; }
+/* the CRT's messages for Windows' errno numbers (msvcrt.cpp's _sys_errlist), not the host's text */
+static CDECL char *tt_strerror(int e) { return (char *)crt_strerror(e); }
+static int strerror_s_(char *b, size_t n, int e, bool ucrt)
+{
+    if (!b || !n) { tt_crt_invalid_parameter(); errno = 22 /* EINVAL */; return 22; }
+    snprintf(b, n, "%s", crt_strerror(e, ucrt));            /* truncates */
+    return 0;
+}
+static CDECL int tt_strerror_s(char *b, size_t n, int e) { return strerror_s_(b, n, e, false); }
+/* ucrtbase's: also the POSIX supplement's texts (100-140) */
+static CDECL char *ucrt_strerror(int e) { return (char *)crt_strerror(e, true); }
+static CDECL int ucrt_strerror_s(char *b, size_t n, int e) { return strerror_s_(b, n, e, true); }
 
 static CDECL int tt_tolower(int c) { return tolower(c); }
 static CDECL int tt_toupper(int c) { return toupper(c); }
@@ -757,3 +767,4 @@ TT_EXPORTS("msvcrt", crt_str, TT_X(wcsncat_s), TT_X(__p__pctype), TT_X(__p__pwct
 
 TT_EXPORTS("msvcrt", crt_conv_more_str, TT_X(_wcstoui64), { "wcstoull", (void *)tt__wcstoui64 }, { "wcstoll", (void *)tt__wcstoi64 }, TT_X(_wtoi64),
     TT_X(_wtoi64_l), TT_X(_wtoi_l), TT_X(_wtol_l), TT_X(_wtoll), TT_X(_wtoll_l), TT_X(_atoi_l), { "_atol_l", (void *)tt__atoi_l })
+TT_EXPORTS("ucrtbase", ucrt_str, { "strerror", (void *)ucrt_strerror }, { "strerror_s", (void *)ucrt_strerror_s })

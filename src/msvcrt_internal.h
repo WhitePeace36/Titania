@@ -39,6 +39,10 @@ extern "C" void tt_crt_invalid_parameter(void);
 namespace tt_crt {
 /* defined in one file of the msvcrt.cpp group and used by the others */
 bool crt_device(const char *p);
+/* errno at the CRT boundary: Windows' values (ENOTEMPTY 41, ENAMETOOLONG 38, EILSEQ 42, ...), never the host's */
+int crt_host_errno(int host);                 /* msvcrt.cpp: a host errno as the Windows CRT's */
+int crt_dosmaperr(DWORD win);                 /* msvcrt_io.cpp: _doserrno = win, errno = _dosmaperr(win); returns -1 */
+const char *crt_strerror(int e, bool ucrt = false);   /* msvcrt.cpp: the CRT's message (_sys_errlist; ucrt: + 100-140) */
 ms_tm *crt_time_conv(int64_t t, int64_t max, bool local, ms_tm *out);
 extern WORD *ctype_ptr;
 int64_t ft_to_time(const DWORD *ft);

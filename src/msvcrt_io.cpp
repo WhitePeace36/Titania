@@ -28,6 +28,8 @@
 #include <unistd.h>
 #include <vector>
 
+namespace tt_crt { const char *crt_strerror(int e, bool ucrt = false); int crt_dosmaperr(DWORD e); }   /* (msvcrt_internal.h) */
+
 /* ------------------------------------------------------------------ constants */
 namespace {
 constexpr int O_WRONLY_ = 1, O_RDWR_ = 2, O_APPEND_ = 0x8, O_RANDOM_ = 0x10, O_SEQUENTIAL_ = 0x20, O_TEMPORARY_ = 0x40,
@@ -2231,12 +2233,10 @@ static CDECL void *ucrt___acrt_iob_func(unsigned i) { ucrt_streams = true; retur
 extern "C" void tt_crt_io_init(void) { ensure_init(); }
 
 /* perror: "s: message\n" straight to descriptor 2, after stderr's buffer */
-static CDECL void tt_perror(const char *s)
+static void perror_(const char *s, bool ucrt)
 {
     int e = errno;
-    static char *(CDECL *se)(int);
-    if (!se) se = (char *(CDECL *)(int))tt_builtin_lookup("msvcrt", "strerror");
-    const char *msg = se ? se(e) : "Unknown error";
+    const char *msg = tt_crt::crt_strerror(e, ucrt);
     FLock l(&iob[2]);
     tt__fflush_nolock(&iob[2]);
     if (s && *s) { tt__write(2, s, (unsigned)strlen(s)); tt__write(2, ": ", 2); }
@@ -2244,7 +2244,13 @@ static CDECL void tt_perror(const char *s)
     tt__write(2, "\n", 1);
     errno = e;
 }
-static CDECL void tt__wperror(const WCHAR *s) { char *a = s ? tt_w2u(s, -1) : nullptr; tt_perror(a); free(a); }
+static CDECL void tt_perror(const char *s) { perror_(s, false); }
+static CDECL void tt__wperror(const WCHAR *s) { char *a = s ? tt_w2u(s, -1) : nullptr; perror_(a, false); free(a); }
+static CDECL void ucrt_perror(const char *s) { perror_(s, true); }   /* ucrtbase: + the POSIX supplement's texts */
+static CDECL void ucrt__wperror(const WCHAR *s) { char *a = s ? tt_w2u(s, -1) : nullptr; perror_(a, true); free(a); }
+
+/* the namespace calls of msvcrt_file.cpp (_rmdir, _mkdir, rename, ...) report Win32 errors as here */
+int tt_crt::crt_dosmaperr(DWORD e) { set_errno_dos(e); return -1; }
 
 TT_EXPORTS("msvcrt", crt_io,
     { "__pioinfo", (void *)tt_crt_pioinfo }, { "__badioinfo", (void *)&badioinfo }, { "_iob", (void *)iob },
@@ -2277,4 +2283,4 @@ TT_EXPORTS("msvcrt", crt_io,
 TT_EXPORTS("ucrtbase", ucrt_io,
     { "__acrt_iob_func", (void *)ucrt___acrt_iob_func }, { "fopen", (void *)ucrt_fopen }, { "_wfopen", (void *)ucrt__wfopen },
     { "fopen_s", (void *)ucrt_fopen_s }, { "_wfopen_s", (void *)ucrt__wfopen_s }, { "_fsopen", (void *)ucrt__fsopen }, { "_wfsopen", (void *)ucrt__wfsopen },
-    { "_setmaxstdio", (void *)ucrt__setmaxstdio })
+    { "_setmaxstdio", (void *)ucrt__setmaxstdio }, { "perror", (void *)ucrt_perror }, { "_wperror", (void *)ucrt__wperror })

@@ -157,15 +157,19 @@ static CDECL int tt__timespec32_get(ms_timespec32 *ts, int base)
     return base;
 }
 
-/* ------------------------------------------------------------------ aligned allocations with an offset:
- * the block's (address + offset) is aligned; the word before the returned pointer holds the base of the
- * malloc block, the one before that the size (the layout _aligned_free and _aligned_msize read) */
+/* ------------------------------------------------------------------ aligned allocations (with an offset): the
+ * block's (address + offset) is aligned; the word before the returned pointer holds the base of the malloc block,
+ * the one before that the size (the layout _aligned_free and _aligned_msize read). As the CRT: the alignment must be
+ * a power of two (0 counts, the CRT's IS_2_POW_N, and like 1-4 means pointer alignment), else EINVAL; a size whose
+ * padding would wrap is ENOMEM. _aligned_malloc/_realloc/_recalloc are the offset-0 forms (bug, audit 9.1: their own
+ * copy checked neither, so _aligned_malloc((size_t)-8, 16) returned a 24-byte block and alignment 24 a misaligned one). */
+static bool bad_align(size_t al) { return (al & (al - 1)) != 0; }
 static CDECL void *tt__aligned_offset_malloc(size_t n, size_t al, size_t off)
 {
-    if (!al || (al & (al - 1)) || (off && off >= n)) { fail(EINVAL_); return nullptr; }
+    if (bad_align(al) || (off && off >= n)) { fail(EINVAL_); return nullptr; }
     if (al < sizeof(void *)) al = sizeof(void *);
     size_t hdr = 2 * sizeof(void *);
-    if (n > (size_t)-1 - al - hdr - sizeof(void *)) { fail(12 /* ENOMEM */); return nullptr; }   /* size math would wrap */
+    if (n > (size_t)-1 - al - hdr - sizeof(void *) || al > (size_t)-1 - hdr - sizeof(void *)) { fail(12 /* ENOMEM */); return nullptr; }   /* size math would wrap */
     uint8_t *base = (uint8_t *)malloc(n + al + hdr + sizeof(void *));
     if (!base) { fail(12 /* ENOMEM */); return nullptr; }
     uintptr_t p = (uintptr_t)base + hdr + off;
@@ -175,15 +179,17 @@ static CDECL void *tt__aligned_offset_malloc(size_t n, size_t al, size_t off)
     ((size_t *)r)[-2] = n;
     return r;
 }
+static CDECL void tt__aligned_free(void *p) { if (p) free(((void **)p)[-1]); }
+/* a failed realloc (EINVAL, ENOMEM) leaves the old block as it was; size 0 frees it */
 static CDECL void *tt__aligned_offset_realloc(void *p, size_t n, size_t al, size_t off)
 {
     if (!p) return tt__aligned_offset_malloc(n, al, off);
-    if (!n) { free(((void **)p)[-1]); return nullptr; }
+    if (!n) { tt__aligned_free(p); return nullptr; }
     void *q = tt__aligned_offset_malloc(n, al, off);
     if (!q) return nullptr;
     size_t old = ((size_t *)p)[-2];
     memcpy(q, p, old < n ? old : n);
-    free(((void **)p)[-1]);
+    tt__aligned_free(p);
     return q;
 }
 static CDECL void *tt__aligned_offset_recalloc(void *p, size_t cnt, size_t sz, size_t al, size_t off)
@@ -193,6 +199,16 @@ static CDECL void *tt__aligned_offset_recalloc(void *p, size_t cnt, size_t sz, s
     void *q = tt__aligned_offset_realloc(p, n, al, off);
     if (q && n > old) memset((uint8_t *)q + old, 0, n - old);
     return q;
+}
+static CDECL void *tt__aligned_malloc(size_t n, size_t al) { return tt__aligned_offset_malloc(n, al, 0); }
+static CDECL void *tt__aligned_realloc(void *p, size_t n, size_t al) { return tt__aligned_offset_realloc(p, n, al, 0); }
+static CDECL void *tt__aligned_recalloc(void *p, size_t cnt, size_t sz, size_t al) { return tt__aligned_offset_recalloc(p, cnt, sz, al, 0); }
+/* _aligned_msize: the size asked for; NULL or a bad alignment is EINVAL, -1 */
+static CDECL size_t tt__aligned_msize(void *p, size_t al, size_t off)
+{
+    (void)off;
+    if (!p || bad_align(al)) { fail(EINVAL_); return (size_t)-1; }
+    return ((size_t *)p)[-2];
 }
 /* _heapmin: give free memory back to the system */
 extern "C" int malloc_trim(size_t);
@@ -288,6 +304,7 @@ TT_EXPORTS("msvcrt", crt_c99,
     TT_X(_wcserror_s), TT_X(__wcserror_s),
     TT_X(_timespec32_get),
     TT_X(_aligned_offset_malloc), TT_X(_aligned_offset_realloc), TT_X(_aligned_offset_recalloc), TT_X(_heapmin),
+    TT_X(_aligned_malloc), TT_X(_aligned_free), TT_X(_aligned_realloc), TT_X(_aligned_recalloc), TT_X(_aligned_msize),
     TT_X(_kbhit), { "_getch", (void *)tt__getch_conio }, TT_X(_ungetch), TT_X(_ungetwch), TT_X(_getwch), TT_X(_putch), TT_X(_putwch), TT_X(_getche), TT_X(_getwche),
     TT_X(_cputs), TT_X(_cputws), { "_getwch_nolock", (void *)tt__getwch }, { "_putwch_nolock", (void *)tt__putwch },
     { "_getch_nolock", (void *)tt__getch_conio }, { "_putch_nolock", (void *)tt__putch }, { "_ungetch_nolock", (void *)tt__ungetch })

@@ -1,10 +1,9 @@
 /* msvcrt_file.cpp: files: stdio and the descriptors (the rest is in msvcrt_io.cpp) (split from msvcrt.cpp) */
 #include "msvcrt_internal.h"
+#include <sys/xattr.h>
 
 /* ------------------------------------------------------------------ files (stdio and the descriptors: msvcrt_io.cpp) */
 
-/* remove/_unlink delete files only (DeleteFile's rules): a directory or a read-only file is EACCES
- * (bug: Linux's remove() deleted read-only files and empty directories) */
 /* a device name ("nul", "C:\\dir\\nul", "con"; the Win32 rules, tt_path_device): the calls that change the namespace
  * fail with EACCES (ENOENT for a missing directory) and leave a host file of that name alone (review 100 R3) */
 bool tt_crt::crt_device(const char *p)
@@ -14,37 +13,79 @@ bool tt_crt::crt_device(const char *p)
     if (k) errno = k == TT_PATH_DEVICE_NODIR ? ENOENT : EACCES;
     return k != 0;
 }
-static CDECL int u8_remove(const char *p)
+
+/* remove, rename, _mkdir, _rmdir: kernel32's calls with the CRT's error mapping (_doserrno = the Win32 error, errno
+ * = _dosmaperr of it), as the CRT does. So rename never replaces an existing file or directory (MoveFileEx without
+ * MOVEFILE_REPLACE_EXISTING: EEXIST, both kept; bug, audit 6.1: a host rename() replaced it), _rmdir of a directory
+ * symlink removes the link (RemoveDirectory's reparse rule; audit 6.3: host rmdir() failed with ENOTDIR), a
+ * non-empty directory is ENOTEMPTY 41 (audit 6.2: Linux's 39), and remove/_unlink are DeleteFile's: a directory or a
+ * read-only file is EACCES, an open that does not share delete EACCES (ERROR_SHARING_VIOLATION; review 221 L7: a
+ * host unlink() ignored it and left _doserrno alone). */
+#define CRT_K32(name, ret, args) static ret (WINAPI *name##_k())args { static void *slot; return (ret (WINAPI *)args)tt_cached_builtin(&slot, "kernel32", #name); }
+CRT_K32(MoveFileExW, BOOL, (const WCHAR *, const WCHAR *, DWORD))
+CRT_K32(CreateDirectoryW, BOOL, (const WCHAR *, void *))
+CRT_K32(RemoveDirectoryW, BOOL, (const WCHAR *))
+CRT_K32(DeleteFileW, BOOL, (const WCHAR *))
+CRT_K32(DeleteFileA, BOOL, (const char *))
+CRT_K32(GetFileAttributesW, DWORD, (const WCHAR *))
+constexpr DWORD NO_ATTRS = 0xFFFFFFFF, ATTR_DIRECTORY = 0x10;   /* INVALID_FILE_ATTRIBUTES, FILE_ATTRIBUTE_DIRECTORY */
+/* a NULL path: the invalid-parameter handler, then EINVAL, as the CRT's _VALIDATE_RETURN (with no handler set Titania
+ * goes on instead of ending the process). _access's mode bits beyond 2|4 stay accepted (the UCRT: EINVAL): POSIX
+ * ports pass X_OK. */
+static int crt_null() { tt_crt_invalid_parameter(); errno = EINVAL; return -1; }
+static int crt_win32(BOOL ok) { return ok ? 0 : crt_dosmaperr(tt_get_last_error()); }
+/* MOVEFILE_COPY_ALLOWED: a file on another drive (file system) is copied and deleted, as the UCRT asks for; a
+ * directory there is EXDEV (MoveFileEx: ERROR_NOT_SAME_DEVICE). msvcrt.dll's rename is MoveFile, which refuses a file
+ * across volumes as well (EXDEV); both CRTs share this one, the more permissive (known divergence, harmless). */
+static CDECL int tt__wrename(const WCHAR *a, const WCHAR *b)
 {
-    if (!p) { errno = EINVAL; return -1; }
-    if (crt_device(p)) return -1;
+    if (!a || !b) return crt_null();
+    return crt_win32(MoveFileExW_k()(a, b, 2 /* MOVEFILE_COPY_ALLOWED */));
+}
+static CDECL int tt__wmkdir(const WCHAR *p) { if (!p) return crt_null(); return crt_win32(CreateDirectoryW_k()(p, nullptr)); }
+static CDECL int tt__wrmdir(const WCHAR *p)
+{
+    if (!p) return crt_null();
+    char *a = tt_w2u(p, -1); bool dev = a && crt_device(a); free(a);   /* a device: EACCES as the other namespace calls */
+    return dev ? -1 : crt_win32(RemoveDirectoryW_k()(p));
+}
+static CDECL int tt__wremove(const WCHAR *p) { if (!p) return crt_null(); return crt_win32(DeleteFileW_k()(p)); }
+static CDECL int tt_remove(const char *p) { if (!p) return crt_null(); return crt_win32(DeleteFileA_k()(p)); }   /* ANSI */
+/* _access: existence, and for mode 2 (write) a file without the read-only attribute (GetFileAttributes' view) in one
+ * stat: _access sits in asset-probe loops (review 221 M1: through GetFileAttributesW it cost two more conversions, a
+ * user.DOSATTRIB read on every hit and a parent stat on every miss). A missing name is ERROR_FILE_NOT_FOUND, also when
+ * its directory is missing (Windows: ERROR_PATH_NOT_FOUND, the same ENOENT); a non-directory parent is
+ * ERROR_PATH_NOT_FOUND. The read-only attribute: no write bit, or READONLY in user.DOSATTRIB (read only for mode 2 on a
+ * writable file). A directory only has to exist: the UCRT's rule; VC6-era msvcrt.dll failed mode 2 on a directory with
+ * the READONLY attribute, which on Windows only marks a customised folder (deliberately not copied). A symlink is
+ * followed (a dangling one is missing), a device ("NUL") exists. */
+static int u8_access(const char *p, int m)
+{
+    if (!p) return crt_null();
+    char dev[8];
+    if (int k = tt_path_device(p, dev)) return k == TT_PATH_DEVICE_NODIR ? crt_dosmaperr(ERROR_PATH_NOT_FOUND) : 0;
     char *u = tt_win_to_unix(p);
     struct stat st;
-    int r;
-    if (u && !lstat(u, &st) && (S_ISDIR(st.st_mode) || (!S_ISLNK(st.st_mode) && !(st.st_mode & S_IWUSR)))) { errno = EACCES; r = -1; }
-    else r = unlink(u);
+    if (!u || stat(u, &st)) {
+        int e = u ? errno : ENOENT;
+        free(u);
+        return crt_dosmaperr(e == ENOENT ? ERROR_FILE_NOT_FOUND : e == ENOTDIR ? ERROR_PATH_NOT_FOUND : tt_errno_to_win(e));
+    }
+    bool ro = false;
+    if ((m & 2) && !S_ISDIR(st.st_mode)) {
+        ro = !(st.st_mode & S_IWUSR);
+        char v[32];
+        ssize_t n = ro ? -1 : getxattr(u, "user.DOSATTRIB", v, sizeof v - 1);
+        if (n > 0) { v[n] = 0; ro = strtoul(v, nullptr, 0) & 1 /* FILE_ATTRIBUTE_READONLY */; }
+    }
     free(u);
-    return r;
+    return ro ? crt_dosmaperr(ERROR_ACCESS_DENIED) : 0;
 }
-static CDECL int tt__wremove(const WCHAR *p) { char *a = tt_w2u(p, -1); int r = u8_remove(a); free(a); return r; }
-static CDECL int tt__unlink(const char *p) { return u8_remove(tt::AU(p)); }
-static CDECL int u8_rename(const char *a, const char *b)
-{
-    if (a && b && (crt_device(a) || crt_device(b))) return -1;
-    char *x = tt_win_to_unix(a), *y = tt_win_to_unix(b); int r = rename(x, y); free(x); free(y); return r;
-}
-static CDECL int tt__wrename(const WCHAR *a, const WCHAR *b) { char *x = tt_w2u(a, -1), *y = tt_w2u(b, -1); int r = u8_rename(x, y); free(x); free(y); return r; }
-
-static CDECL int u8_access(const char *p, int m)
-{
-    char dev[8];
-    if (int k = tt_path_device(p, dev)) { if (k == TT_PATH_DEVICE) return 0; errno = ENOENT; return -1; }   /* a device exists, read and write */
-    char *u = tt_win_to_unix(p); int r = access(u, m & 6); free(u); return r;
-}
-static CDECL int tt__waccess(const WCHAR *p, int m) { char *a = tt_w2u(p, -1); int r = u8_access(a, m); free(a); return r; }
-static CDECL int u8_mkdir(const char *p) { if (p && crt_device(p)) return -1; char *u = tt_win_to_unix(p); int r = mkdir(u, 0755); free(u); return r; }
-static CDECL int tt__wmkdir(const WCHAR *p) { char *a = tt_w2u(p, -1); int r = u8_mkdir(a); free(a); return r; }
-static CDECL int tt__rmdir(const char *p) { if (p && crt_device(tt::AU(p))) return -1; char *u = tt_win_to_unix(tt::AU(p)); int r = rmdir(u); free(u); return r; }
+static CDECL int tt__waccess(const WCHAR *p, int m) { if (!p) return crt_null(); char *a = tt_w2u(p, -1); int r = u8_access(a, m); free(a); return r; }
+static CDECL int tt__access(const char *p, int m) { return u8_access(tt::AU(p), m); }   /* ANSI, converted once */
+/* the narrow forms: paths in the ANSI code page */
+template <class F> static int crt_acp1(const char *p, F f) { if (!p) return crt_null(); WCHAR *w = tt_acp2w(p, -1); int r = f(w); free(w); return r; }
+static CDECL int tt__rmdir(const char *p) { return crt_acp1(p, [](const WCHAR *w) { return tt__wrmdir(w); }); }
 /* As the Windows CRT: after the change, a drive-letter directory is also recorded in the "=X:" variable, which
  * RtlGetFullPathName_U reads for "X:foo" once another drive is current (SetCurrentDirectory itself does not set it,
  * on Windows neither). (Review 100 F10: nothing set them, "D:foo" after leaving D: resolved to D:'s root.) */
@@ -74,10 +115,12 @@ CDECL int tt_crt::u8_chdir(const char *p)
  * redirection made of it (review 100 R5: a host getcwd, while "=C:" and GetCurrentDirectory said system32) */
 CDECL char *tt_crt::u8_getcwd(char *b, int n) { char *w = tt_cwd_get(); if (!w) return NULL; if (!b) return w; snprintf(b, n, "%s", w); free(w); return b; }
 /* the narrow functions: paths in the ANSI code page (the u8_ forms take UTF-8, for the wide ones) */
-static CDECL int tt_remove(const char *p) { return u8_remove(tt::AU(p)); }
-static CDECL int tt_rename(const char *a, const char *b) { tt::AU x(a), y(b); return u8_rename(x, y); }
-static CDECL int tt__access(const char *p, int m) { return u8_access(tt::AU(p), m); }
-static CDECL int tt__mkdir(const char *p) { return u8_mkdir(tt::AU(p)); }
+static CDECL int tt_rename(const char *a, const char *b)
+{
+    if (!a || !b) return crt_null();
+    WCHAR *x = tt_acp2w(a, -1), *y = tt_acp2w(b, -1); int r = tt__wrename(x, y); free(x); free(y); return r;
+}
+static CDECL int tt__mkdir(const char *p) { return crt_acp1(p, [](const WCHAR *w) { return tt__wmkdir(w); }); }
 static CDECL int tt__chdir(const char *p) { return u8_chdir(tt::AU(p)); }
 static CDECL char *tt__getcwd(char *b, int n)
 {
@@ -97,6 +140,7 @@ static CDECL int u8_chmod(const char *path, int mode)
     mode_t m = st.st_mode & 07777;
     m = (mode & 0x80 /* _S_IWRITE */) ? (m | S_IWUSR) : (m & ~(mode_t)(S_IWUSR | S_IWGRP | S_IWOTH));
     int r = chmod(u, m);
+    if (r) errno = crt_host_errno(errno);
     free(u);
     return r;
 }
@@ -126,9 +170,49 @@ static int spawn_errno(void)
     default: return ENOENT;
     }
 }
+/* the program a _spawn/_exec runs, found as the CRT finds it: the name as given when it has an extension, else the
+ * first of name.com, .exe, .bat, .cmd that exists; the p variants then try each %PATH% directory when the name has no
+ * directory part. The path argument names the program, argv[0] is only the child's command line (bug, audit 6.5:
+ * the p variants passed no application name, so CreateProcess ran whatever argv[0] named: "My Tool" ran "My"). */
+static bool spawn_exists(const std::u16string &f)
+{
+    DWORD a = GetFileAttributesW_k()((const WCHAR *)f.c_str());
+    return a != NO_ATTRS && !(a & ATTR_DIRECTORY);
+}
+static bool spawn_try(std::u16string f, std::u16string &out)
+{
+    size_t base = f.find_last_of(u"\\/:");
+    if (f.find(u'.', base == std::u16string::npos ? 0 : base + 1) != std::u16string::npos) {
+        if (!spawn_exists(f)) return false;
+        out = f; return true;
+    }
+    for (const char16_t *ext : { u".com", u".exe", u".bat", u".cmd" })
+        if (spawn_exists(f + ext)) { out = f + ext; return true; }
+    return false;
+}
+static bool spawn_find(const WCHAR *path, bool search, std::u16string &out)
+{
+    std::u16string name = (const char16_t *)path;
+    if (name.empty()) return false;
+    if (spawn_try(name, out)) return true;
+    if (!search || name.find_first_of(u"\\/") != std::u16string::npos || (name.size() > 1 && name[1] == u':')) return false;
+    const WCHAR *pv = tt__wgetenv((const WCHAR *)u"PATH");
+    for (const char16_t *d = (const char16_t *)pv; d && *d;) {
+        const char16_t *e = d; while (*e && *e != u';') e++;
+        std::u16string dir(d, e);
+        if (dir.size() >= 2 && dir.front() == u'"' && dir.back() == u'"') dir = dir.substr(1, dir.size() - 2);
+        if (!dir.empty()) {
+            if (dir.back() != u'\\' && dir.back() != u'/') dir += u'\\';
+            if (spawn_try(dir + name, out)) return true;
+        }
+        d = *e ? e + 1 : e;
+    }
+    return false;
+}
 static intptr_t spawn_w(int mode, const WCHAR *path, const WCHAR *const *argv, const WCHAR *const *envp, bool search)
 {
-    if (!path || !argv) { errno = EINVAL; return -1; }
+    /* as the CRT: a program name and an argv[0] are required (EINVAL) */
+    if (!path || !*path || !argv || !argv[0] || !*argv[0]) { errno = EINVAL; return -1; }
     std::u16string cmd;
     for (int i = 0; argv[i]; i++) { if (i) cmd += u' '; cmd += (const char16_t *)argv[i]; }
     std::u16string env;
@@ -141,9 +225,9 @@ static intptr_t spawn_w(int mode, const WCHAR *path, const WCHAR *const *argv, c
     std::vector<char16_t> buf(cmd.begin(), cmd.end()); buf.push_back(0);
     DWORD flags = 0x400 /* CREATE_UNICODE_ENVIRONMENT */ | (mode == 4 /* _P_DETACH */ ? 0x8 /* DETACHED_PROCESS */ : 0);
     crt_cp_t cp = (crt_cp_t)tt_builtin_lookup("kernel32", "CreateProcessW");
-    bool has_sep = false;
-    for (const WCHAR *c = path; *c; c++) if (*c == '\\' || *c == '/' || *c == ':') has_sep = true;
-    if (!cp((search && !has_sep) ? NULL : path, (LPWSTR)buf.data(), NULL, NULL, TRUE, flags, envp ? (void *)env.data() : NULL, NULL, &si, &pi)) {
+    std::u16string app;
+    if (!spawn_find(path, search, app)) { errno = ENOENT; return -1; }
+    if (!cp((const WCHAR *)app.c_str(), (LPWSTR)buf.data(), NULL, NULL, TRUE, flags, envp ? (void *)env.data() : NULL, NULL, &si, &pi)) {
         errno = spawn_errno(); return -1;
     }
     tt_CloseHandle(pi.t);
@@ -278,13 +362,16 @@ static void *popen_w(const WCHAR *cmd, const WCHAR *mode)
     si.cb = sizeof si;
     si.flags = 0x100 /* STARTF_USESTDHANDLES */;
     si.in = rd ? gsh((DWORD)-10) : child; si.out = rd ? child : gsh((DWORD)-11); si.err = gsh((DWORD)-12);
-    std::u16string cs = crt_comspec(), line = cs + u" /c " + (const char16_t *)cmd;
+    /* the interpreter as both CRTs find it: %ComSpec%, else (unset or not there) "cmd.exe" on %PATH% (bug: no
+     * fallback, a stale %ComSpec% made every _popen fail with ENOENT) */
+    std::u16string cs = crt_comspec(), app;
+    if (!spawn_find((const WCHAR *)cs.c_str(), true, app)) { cs = u"cmd.exe"; if (!spawn_find((const WCHAR *)cs.c_str(), true, app)) app.clear(); }
+    std::u16string line = cs + u" /c " + (const char16_t *)cmd;
     std::vector<char16_t> buf(line.begin(), line.end()); buf.push_back(0);
-    bool has_sep = cs.find_first_of(u"\\/:") != std::u16string::npos;
     struct { HANDLE p, t; DWORD pid, tid; } pi = {};
     crt_cp_t cp = (crt_cp_t)tt_builtin_lookup("kernel32", "CreateProcessW");
-    BOOL ok = cp(has_sep ? (LPCWSTR)cs.c_str() : NULL, (LPWSTR)buf.data(), NULL, NULL, TRUE, 0x400, NULL, NULL, &si, &pi);
-    int cp_errno = ok ? 0 : spawn_errno();
+    BOOL ok = !app.empty() && cp((LPCWSTR)app.c_str(), (LPWSTR)buf.data(), NULL, NULL, TRUE, 0x400, NULL, NULL, &si, &pi);
+    int cp_errno = app.empty() ? ENOENT : ok ? 0 : spawn_errno();
     tt_CloseHandle(child);
     pthread_mutex_unlock(&popen_lock);
     if (!ok) { tt_CloseHandle(parent); errno = cp_errno; return NULL; }
@@ -442,7 +529,7 @@ static CDECL int tt__fstat32i64(int fd, ms_stati64 *m)
 }
 
 TT_EXPORTS("msvcrt", crt_file, TT_X(_fstat32i64), { "_fstati64", TT_64 ? (void *)tt__fstat64 : (void *)tt__fstat32i64 }, TT_X(remove), TT_X(_wremove),
-    TT_X(_unlink), TT_X(rename), TT_X(_wrename), TT_X(_access), TT_X(_waccess), TT_X(_mkdir), TT_X(_wmkdir), TT_X(_rmdir), TT_X(_chdir),
+    { "_unlink", (void *)tt_remove }, { "_wunlink", (void *)tt__wremove }, TT_X(rename), TT_X(_wrename), TT_X(_access), TT_X(_waccess), TT_X(_mkdir), TT_X(_wmkdir), TT_X(_rmdir), TT_X(_wrmdir), TT_X(_chdir),
     TT_X(_getcwd), TT_X(_stat64), TT_X(_wstat64), TT_X(_fstat64), TT_X(_set_abort_behavior), TT_X(_wspawnv), TT_X(_wspawnve), TT_X(_wspawnvp),
     TT_X(_wspawnvpe), TT_X(_spawnv), TT_X(_spawnve), TT_X(_spawnvp), TT_X(_spawnvpe), TT_X(_spawnl), TT_X(_spawnlp), TT_X(_cwait), TT_X(_wsystem),
     TT_X(_popen), TT_X(_wpopen), TT_X(_pclose), TT_X(_execv), TT_X(_execve), TT_X(_execvp), TT_X(_execvpe), TT_X(_wexecv), TT_X(_wexecve),

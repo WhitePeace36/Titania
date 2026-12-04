@@ -20,6 +20,7 @@
 #include <math.h>
 #include <float.h>
 #include <stdint.h>
+#include <limits.h>
 #include <inttypes.h>
 #include <conio.h>
 #include <ctype.h>
@@ -2225,6 +2226,7 @@ static int comspec_child(int argc, char **argv)
         int n = 0; wchar_t **w = CommandLineToArgvW(GetCommandLineW(), &n);
         return n == 4 && !wcscmp(w[3], L"\xe9") ? 0 : 1;
     }
+    if (argc == 3 && !strcmp(argv[2], "argv0")) return !strcmp(argv[0], "My Tool") ? 42 : 41;   /* test_heap_fs's _spawnvp child */
     if (argc == 3 && !strcmp(argv[2], "count")) { int n = 0; char b[64]; int r; _setmode(0, _O_BINARY); while ((r = _read(0, b, sizeof b)) > 0) n += r; return n; }
     if (argc == 4 && !strcmp(argv[2], "exec")) {                       /* _execv of "/c later <file>" */
         intptr_t (__cdecl *ex)(const char *, const char *const *) = (intptr_t (__cdecl *)(const char *, const char *const *))crt("_execv");
@@ -2309,11 +2311,18 @@ static void test_system_popen(const char *self)
         *perr = 0; CHECK(_spawnv(_P_WAIT, bogus, bargs) == -1 && *perr == ENOEXEC);
         DeleteFileA(bogus);
     }
-    /* no interpreter: system(NULL) 0, the others -1/NULL with ENOENT */
+    /* a %ComSpec% that is not there: system(NULL) says 0 (ENOENT); system and _popen fall back to "cmd.exe" on
+     * %PATH% as both CRTs do (bugs: system's fallback searched argv[0] through CreateProcess, _popen had none) */
     _putenv("ComSpec=C:\\nonexistent\\cmd.exe");
     *perr = 0; CHECK(system(NULL) == 0 && *perr == ENOENT);
+    *perr = 0; CHECK(system("exit 1") == 1);
+    f = _popen("exit 3", "r"); CHECK(f != NULL); if (f) CHECK(_pclose(f) == 3);
+    /* no interpreter at all (no cmd.exe on %PATH% either): -1/NULL with ENOENT */
+    char *oldp = getenv("PATH"); char savep[4096]; snprintf(savep, sizeof savep, "PATH=%s", oldp ? oldp : "");
+    _putenv("PATH=C:\\nonexistent");
     *perr = 0; CHECK(system("exit 1") == -1 && *perr == ENOENT);
     *perr = 0; CHECK(!_popen("exit 1", "r") && *perr == ENOENT);
+    _putenv(savep);
     _putenv("ComSpec=");
     _set_invalid_parameter_handler(old_ip);
 }
@@ -2531,6 +2540,333 @@ static int test_ftime_dst_child(void)
     return fails;
 }
 
+/* ---- audit 2026-12-04 9.1/9.2/6.1/6.2/6.3/6.5: _aligned_* edge cases, _free_base, rename/_rmdir/_mkdir/_access
+ * through Win32 with Windows errno values, strerror's table, _spawnvp's program lookup (src/crt_c99.cpp,
+ * src/msvcrt.cpp, src/msvcrt_file.cpp) ---- */
+static int file_is(const char *n, const char *text)
+{
+    char b[32] = ""; FILE *f = fopen(n, "rb"); if (!f) return 0;
+    size_t r = fread(b, 1, sizeof b - 1, f); fclose(f); b[r] = 0;
+    return !strcmp(b, text);
+}
+static void put_file(const char *n, const char *text) { FILE *f = fopen(n, "wb"); if (f) { fputs(text, f); fclose(f); } }
+typedef void *(__cdecl *am_t)(size_t, size_t);
+typedef void *(__cdecl *ar_t)(void *, size_t, size_t);
+typedef void *(__cdecl *arc_t)(void *, size_t, size_t, size_t);
+typedef int (__cdecl *ren_t)(const char *, const char *);
+typedef int (__cdecl *wren_t)(const wchar_t *, const wchar_t *);
+typedef int (__cdecl *p1_t)(const char *);
+typedef int (__cdecl *w1_t)(const wchar_t *);
+static void test_aligned_edges(const char *dll, void *(*get)(const char *))
+{
+    int *(__cdecl *err)(void) = (int *(__cdecl *)(void))get("_errno");
+    am_t am = (am_t)get("_aligned_malloc"); ar_t ar = (ar_t)get("_aligned_realloc");
+    void (__cdecl *af)(void *) = (void (__cdecl *)(void *))get("_aligned_free");
+    size_t (__cdecl *ams)(void *, size_t, size_t) = (size_t (__cdecl *)(void *, size_t, size_t))get("_aligned_msize");
+    if (!err || !am || !ar || !af || !ams) return;
+    const size_t top = (size_t)1 << (sizeof(size_t) * 8 - 1);
+    /* bug 9.1: the size math wrapped: a 24-byte block handed out as a huge one */
+    *err() = 0; CHECK(am((size_t)-8, 16) == NULL && *err() == ENOMEM);
+    *err() = 0; CHECK(am((size_t)-1, 16) == NULL && *err() == ENOMEM);
+    *err() = 0; CHECK(am((size_t)-1 - 64, 32) == NULL && *err() == ENOMEM);
+    *err() = 0; CHECK(am(top, top) == NULL && *err() == ENOMEM);                      /* size + alignment wrap */
+#ifdef _WIN64
+    *err() = 0; CHECK(am(16, top) == NULL && *err() == ENOMEM);                       /* the alignment itself wraps */
+#else
+    *err() = 0; CHECK(am(0xFFFFFFF0u, 16) == NULL && *err() == ENOMEM);
+#endif
+    /* bug 9.1: alignments that are not a power of two gave misaligned blocks instead of EINVAL */
+    size_t bad[] = { 3, 24, 48, 0x80000001u, (size_t)-1 };
+    for (int i = 0; i < 5; i++) { *err() = 0; CHECK(am(64, bad[i]) == NULL && *err() == EINVAL); }
+    /* 0 and 1 count as powers of two (the CRT's IS_2_POW_N): pointer alignment */
+    size_t good[] = { 0, 1, 2, 4, 8, 16, 64, 4096 };
+    for (int i = 0; i < 8; i++) {
+        char *p = am(100, good[i]);
+        size_t al = good[i] < sizeof(void *) ? sizeof(void *) : good[i];
+        CHECK(p && ((uintptr_t)p & (al - 1)) == 0);
+        if (p) { memset(p, 0x33, 100); CHECK(ams(p, good[i], 0) == 100); af(p); }
+    }
+    char *z = am(0, 16); CHECK(z && ((uintptr_t)z & 15) == 0); af(z);                 /* size 0: a block */
+    char *big = am(16, (size_t)1 << 31);                                               /* 2 GiB alignment: a block or ENOMEM */
+    CHECK(big ? ((uintptr_t)big & 0x7FFFFFFF) == 0 : *err() == ENOMEM);
+    af(big); af(NULL);
+    /* _aligned_realloc: the same checks; a failure keeps the old block and its data */
+    char *p = am(32, 32); CHECK(p != NULL);
+    if (p) {
+        memset(p, 0x5A, 32);
+        *err() = 0; CHECK(ar(p, 64, 24) == NULL && *err() == EINVAL);
+        *err() = 0; CHECK(ar(p, (size_t)-4, 32) == NULL && *err() == ENOMEM);
+        CHECK(p[0] == 0x5A && p[31] == 0x5A && ams(p, 32, 0) == 32);
+        char *q = ar(p, 4096, 64); CHECK(q && ((uintptr_t)q & 63) == 0 && q[0] == 0x5A && q[31] == 0x5A);
+        if (q) p = q;
+        CHECK(ar(p, 0, 64) == NULL);                                                   /* size 0 frees */
+    }
+    *err() = 0; CHECK(ar(NULL, 8, 3) == NULL && *err() == EINVAL);
+    /* the offset forms: offset size-1 is the last byte, offset >= size EINVAL (0 always fits) */
+    void *(__cdecl *aom)(size_t, size_t, size_t) = (void *(__cdecl *)(size_t, size_t, size_t))get("_aligned_offset_malloc");
+    void *(__cdecl *aor)(void *, size_t, size_t, size_t) = (void *(__cdecl *)(void *, size_t, size_t, size_t))get("_aligned_offset_realloc");
+    if (aom && aor) {
+        char *o = aom(64, 32, 63); CHECK(o && ((uintptr_t)(o + 63) & 31) == 0);
+        if (o) { memset(o, 0x4B, 64); CHECK(ams(o, 32, 63) == 64); }
+        *err() = 0; CHECK(aom(64, 32, 64) == NULL && *err() == EINVAL);
+        *err() = 0; CHECK(aom(64, 32, (size_t)-1) == NULL && *err() == EINVAL);
+        *err() = 0; CHECK(aom(1, 16, 1) == NULL && *err() == EINVAL);
+        char *z0 = aom(0, 16, 0); CHECK(z0 != NULL); af(z0);
+        if (o) {
+            *err() = 0; CHECK(aor(o, 16, 32, 16) == NULL && *err() == EINVAL && o[0] == 0x4B && o[63] == 0x4B);   /* kept */
+            char *q = aor(o, 128, 32, 127); CHECK(q && ((uintptr_t)(q + 127) & 31) == 0 && q[0] == 0x4B && q[63] == 0x4B);
+            if (q) o = q;
+            af(o);
+        }
+    }
+    p = ar(NULL, 8, 16); CHECK(p && ((uintptr_t)p & 15) == 0); af(p);
+    *err() = 0; CHECK(ams(NULL, 16, 0) == (size_t)-1 && *err() == EINVAL);
+    /* _aligned_recalloc (the UCRT's): zeroed growth, overflow is ENOMEM and keeps the block */
+    if (!strcmp(dll, "ucrtbase")) {
+        arc_t arc = (arc_t)get("_aligned_recalloc");
+        if (arc) {
+            unsigned char *m = arc(NULL, 4, 8, 16);
+            CHECK(m && ((uintptr_t)m & 15) == 0);
+            if (m) {
+                int zero = 1; for (int i = 0; i < 32; i++) zero &= m[i] == 0; CHECK(zero);
+                memset(m, 0xCC, 32);
+                unsigned char *n = arc(m, 8, 8, 16);
+                CHECK(n && n[31] == 0xCC && n[32] == 0 && n[63] == 0);
+                if (n) m = n;
+                *err() = 0; CHECK(arc(m, (size_t)-1, 2, 16) == NULL && *err() == ENOMEM && m[0] == 0xCC);
+                *err() = 0; CHECK(arc(m, top, 2, 16) == NULL && *err() == ENOMEM);
+                *err() = 0; CHECK(arc(m, 1, 8, 7) == NULL && *err() == EINVAL && m[0] == 0xCC);
+                af(m);
+            }
+        }
+    }
+}
+static void test_heap_fs(const char *self)
+{
+    test_aligned_edges("msvcrt", crt);
+    test_aligned_edges("ucrtbase", ucrt);
+    /* bug 9.2: _free_base gave the CRT heap's block to the host's free() (glibc: "free(): invalid pointer") */
+    void *(__cdecl *mb)(size_t) = (void *(__cdecl *)(size_t))ucrt("_malloc_base");
+    void (__cdecl *fb)(void *) = (void (__cdecl *)(void *))ucrt("_free_base");
+    void *(__cdecl *umalloc)(size_t) = (void *(__cdecl *)(size_t))ucrt("malloc");
+    void (__cdecl *ufree)(void *) = (void (__cdecl *)(void *))ucrt("free");
+    if (mb && fb && umalloc && ufree) {
+        for (int i = 0; i < 64; i++) { void *a = mb(16 + i * 24); CHECK(a != NULL); memset(a, 1, 16); fb(a); }
+        void *a = mb(100); ufree(a);                        /* _malloc_base / free */
+        a = umalloc(100); fb(a);                            /* malloc / _free_base */
+        fb(NULL);
+        a = mb(0); CHECK(a != NULL); fb(a);
+        CHECK(HeapValidate(GetProcessHeap(), 0, NULL));
+    }
+
+    char cwd[MAX_PATH]; GetCurrentDirectoryA(sizeof cwd, cwd);
+    CHECK(SetCurrentDirectoryA("C:\\windows\\temp"));
+    CreateDirectoryA("hfs dir", NULL);
+    CHECK(SetCurrentDirectoryA("C:\\windows\\temp\\hfs dir"));
+    unsigned long *(__cdecl *doserr)(void) = (unsigned long *(__cdecl *)(void))crt("__doserrno");
+    int *(__cdecl *merr)(void) = (int *(__cdecl *)(void))crt("_errno");
+    for (int pass = 0; pass < 2; pass++) {          /* msvcrt.dll, then ucrtbase.dll */
+        void *(*get)(const char *) = pass ? ucrt : crt;
+        ren_t ren = (ren_t)get("rename"); wren_t wren = (wren_t)get("_wrename");
+        p1_t rmd = (p1_t)get("_rmdir"), mkd = (p1_t)get("_mkdir"); w1_t wrmd = (w1_t)get("_wrmdir"), wmkd = (w1_t)get("_wmkdir");
+        int (__cdecl *acc)(const char *, int) = (int (__cdecl *)(const char *, int))get("_access");
+        int (__cdecl *wacc)(const wchar_t *, int) = (int (__cdecl *)(const wchar_t *, int))get("_waccess");
+        p1_t rmf = (p1_t)get("remove"), unl = (p1_t)get("_unlink"); w1_t wrmf = (w1_t)get("_wremove"), wunl = (w1_t)get("_wunlink");
+        int *(__cdecl *err)(void) = (int *(__cdecl *)(void))get("_errno");
+        if (!ren || !wren || !rmd || !mkd || !wrmd || !wmkd || !acc || !wacc || !rmf || !unl || !wrmf || !wunl || !err || !doserr || !merr) return;
+        /* bug 6.1: rename replaced an existing destination; Windows: MoveFileEx without REPLACE_EXISTING,
+         * ERROR_ALREADY_EXISTS, which the CRT reports as EEXIST; both files keep their contents */
+        put_file("a.tmp", "A"); put_file("b.tmp", "B");
+        *err() = 0; *doserr() = 0;
+        CHECK(ren("a.tmp", "b.tmp") == -1 && *err() == EEXIST && *doserr() == ERROR_ALREADY_EXISTS);
+        CHECK(file_is("a.tmp", "A") && file_is("b.tmp", "B"));
+        *err() = 0; CHECK(wren(L"a.tmp", L"b.tmp") == -1 && *err() == EEXIST && file_is("b.tmp", "B"));
+        *err() = 0; CHECK(ren("a.tmp", "B.TMP") == -1 && *err() == EEXIST && file_is("b.tmp", "B"));   /* the name differs in case only */
+        CreateDirectoryA("d", NULL);
+        *err() = 0; CHECK(ren("a.tmp", "d") == -1 && *err() == EEXIST && file_is("a.tmp", "A"));        /* onto a directory */
+        *err() = 0; CHECK(ren("d", "b.tmp") == -1 && *err() == EEXIST && file_is("b.tmp", "B"));        /* a directory onto a file */
+        CHECK(ren("a.tmp", "a.tmp") == 0 && file_is("a.tmp", "A"));                                     /* onto itself */
+        CHECK(ren("a.tmp", "A.TMP") == 0 && file_is("A.TMP", "A"));                                     /* case only: renamed */
+        WIN32_FIND_DATAA fd; HANDLE fh = FindFirstFileA("a.tmp", &fd);
+        CHECK(fh != INVALID_HANDLE_VALUE && !strcmp(fd.cFileName, "A.TMP")); if (fh != INVALID_HANDLE_VALUE) FindClose(fh);
+        CHECK(ren("A.TMP", "c with space.tmp") == 0 && file_is("c with space.tmp", "A") && GetFileAttributesA("A.TMP") == INVALID_FILE_ATTRIBUTES);
+        CHECK(wren(L"c with space.tmp", L"a.tmp") == 0 && file_is("a.tmp", "A"));
+        CHECK(ren("d", "e") == 0 && GetFileAttributesA("e") == FILE_ATTRIBUTE_DIRECTORY);              /* a directory */
+        *err() = 0; *doserr() = 0; CHECK(ren("missing.tmp", "x.tmp") == -1 && *err() == ENOENT && *doserr() == ERROR_FILE_NOT_FOUND);
+        *err() = 0; CHECK(ren("a.tmp", "nodir\\x.tmp") == -1 && *err() == ENOENT && file_is("a.tmp", "A"));
+        *err() = 0; CHECK(ren(NULL, "x.tmp") == -1 && *err() == EINVAL);
+        *err() = 0; CHECK(ren("a.tmp", NULL) == -1 && *err() == EINVAL && file_is("a.tmp", "A"));
+        *err() = 0; CHECK(wren(NULL, L"x.tmp") == -1 && *err() == EINVAL);
+        /* bug 6.2: errno kept Linux's numbers: _rmdir on a non-empty directory said 39, Windows' ENOTEMPTY is 41 */
+        put_file("e\\f.tmp", "F");
+        *err() = 0; *doserr() = 0;
+        CHECK(rmd("e") == -1 && *err() == 41 && *doserr() == ERROR_DIR_NOT_EMPTY && file_is("e\\f.tmp", "F"));
+        *err() = 0; CHECK(wrmd(L"e") == -1 && *err() == 41);
+        *err() = 0; CHECK(rmd("missing") == -1 && *err() == ENOENT);
+        *err() = 0; CHECK(rmd("a.tmp") == -1 && *err() == EINVAL && file_is("a.tmp", "A"));      /* a file: ERROR_DIRECTORY -> EINVAL */
+        *err() = 0; CHECK(rmd("C:\\") == -1 && *err() == EACCES);                              /* a drive root */
+        *err() = 0; CHECK(rmd(NULL) == -1 && *err() == EINVAL);
+        *err() = 0; CHECK(wrmd(NULL) == -1 && *err() == EINVAL);
+        *err() = 0; CHECK(mkd("e") == -1 && *err() == EEXIST && *doserr() == ERROR_ALREADY_EXISTS);
+        char longname[300]; memset(longname, 'n', 299); longname[299] = 0;
+        *err() = 0; CHECK(mkd(longname) == -1 && *err() == ENOENT);                           /* not Linux's ENAMETOOLONG 36 */
+        *err() = 0; CHECK(acc(longname, 0) == -1 && *err() == ENOENT);
+        *err() = 0; CHECK(mkd(NULL) == -1 && *err() == EINVAL);
+        CHECK(acc("e", 2) == 0 && acc("a.tmp", 6) == 0);
+        SetFileAttributesA("a.tmp", FILE_ATTRIBUTE_READONLY);
+        *err() = 0; *doserr() = 0; CHECK(acc("a.tmp", 2) == -1 && *err() == EACCES && *doserr() == ERROR_ACCESS_DENIED && acc("a.tmp", 4) == 0);
+        *err() = 0; CHECK(acc("a.tmp", 6) == -1 && *err() == EACCES);
+        /* remove/_unlink are DeleteFile: a read-only file stays (EACCES, _doserrno 5) */
+        *err() = 0; *doserr() = 0; CHECK(rmf("a.tmp") == -1 && *err() == EACCES && *doserr() == ERROR_ACCESS_DENIED && file_is("a.tmp", "A"));
+        SetFileAttributesA("a.tmp", FILE_ATTRIBUTE_NORMAL);
+        *err() = 0; *doserr() = 0; CHECK(acc("missing", 0) == -1 && *err() == ENOENT && *doserr() == ERROR_FILE_NOT_FOUND);
+        *err() = 0; CHECK(acc("nodir\\x", 0) == -1 && *err() == ENOENT);                            /* a missing directory */
+        *err() = 0; *doserr() = 0; CHECK(acc("a.tmp\\x", 0) == -1 && *err() == ENOENT && *doserr() == ERROR_PATH_NOT_FOUND);   /* a file as directory */
+        *err() = 0; CHECK(acc("", 0) == -1 && *err() == ENOENT);
+        *err() = 0; CHECK(acc(NULL, 0) == -1 && *err() == EINVAL);
+        *err() = 0; CHECK(wacc(NULL, 0) == -1 && *err() == EINVAL);
+        CHECK(acc("C:\\", 0) == 0 && acc("C:\\", 6) == 0 && acc("C:\\windows\\", 2) == 0 && acc("e\\", 2) == 0);   /* drive root, trailing '\\' */
+        CHECK(acc("NUL", 0) == 0 && acc("nul", 6) == 0 && wacc(L"C:\\windows\\temp\\NUL", 2) == 0);           /* a device */
+        *err() = 0; CHECK(acc("nodir\\nul", 0) == -1 && *err() == ENOENT);                         /* a device in a missing directory */
+        CHECK(wacc(L"a.tmp", 6) == 0 && wacc(L"e", 0) == 0);
+        /* the directory's READONLY attribute: mode 2 still passes (the UCRT's rule, for both) */
+        CHECK(SetFileAttributesA("e", FILE_ATTRIBUTE_READONLY) && acc("e", 2) == 0 && acc("e", 6) == 0);
+        SetFileAttributesA("e", FILE_ATTRIBUTE_NORMAL);
+        /* a symlink is followed: a dangling one is missing */
+        if (CreateSymbolicLinkA("dangling.lnk", "no such target", 0x2 /* ALLOW_UNPRIVILEGED_CREATE */)) {
+            *err() = 0; CHECK(acc("dangling.lnk", 0) == -1 && *err() == ENOENT);
+            CHECK(DeleteFileA("dangling.lnk"));
+        }
+        /* remove: a directory is EACCES, a missing file ENOENT (_doserrno 2), an open without FILE_SHARE_DELETE
+         * EACCES (ERROR_SHARING_VIOLATION), and the name stays */
+        *err() = 0; *doserr() = 0; CHECK(rmf("e") == -1 && *err() == EACCES && *doserr() == ERROR_ACCESS_DENIED);
+        *err() = 0; *doserr() = 0; CHECK(rmf("missing.tmp") == -1 && *err() == ENOENT && *doserr() == ERROR_FILE_NOT_FOUND);
+        *err() = 0; CHECK(rmf("nodir\\x.tmp") == -1 && *err() == ENOENT);
+        *err() = 0; CHECK(rmf("NUL") == -1 && *err() == EACCES);
+        *err() = 0; CHECK(rmf(NULL) == -1 && *err() == EINVAL && wrmf(NULL) == -1 && unl(NULL) == -1 && wunl(NULL) == -1);
+        put_file("held.tmp", "H");
+        HANDLE hh = CreateFileA("held.tmp", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(hh != INVALID_HANDLE_VALUE);
+        *err() = 0; *doserr() = 0; CHECK(rmf("held.tmp") == -1 && *err() == EACCES && *doserr() == ERROR_SHARING_VIOLATION && file_is("held.tmp", "H"));
+        *err() = 0; CHECK(unl("held.tmp") == -1 && *err() == EACCES && wunl(L"held.tmp") == -1 && wrmf(L"held.tmp") == -1);
+        CloseHandle(hh);
+        CHECK(unl("held.tmp") == 0 && GetFileAttributesA("held.tmp") == INVALID_FILE_ATTRIBUTES);
+        put_file("r m.tmp", "R"); CHECK(rmf("r m.tmp") == 0 && GetFileAttributesA("r m.tmp") == INVALID_FILE_ATTRIBUTES);
+        /* _wunlink: the wide name (bug: handed to _unlink as UTF-8, which read it as ANSI) */
+        HANDLE hw = CreateFileW(L"\x00e9\x4e2d.tmp", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); CHECK(hw != INVALID_HANDLE_VALUE); CloseHandle(hw);
+        CHECK(wunl(L"\x00e9\x4e2d.tmp") == 0 && GetFileAttributesW(L"\x00e9\x4e2d.tmp") == INVALID_FILE_ATTRIBUTES);
+        CHECK(DeleteFileA("e\\f.tmp") && rmd("e") == 0 && GetFileAttributesA("e") == INVALID_FILE_ATTRIBUTES);
+        CHECK(wmkd(L"g h") == 0 && wrmd(L"g h") == 0);
+        /* bug 6.3: _rmdir on a directory symlink failed (ENOTDIR); Windows removes the link, the target stays */
+        CreateDirectoryA("tgt", NULL); put_file("tgt\\keep.tmp", "K");
+        if (CreateSymbolicLinkA("lnk", "tgt", 0x3 /* DIRECTORY | ALLOW_UNPRIVILEGED_CREATE */)) {
+            CHECK(rmd("lnk") == 0 && GetFileAttributesA("lnk") == INVALID_FILE_ATTRIBUTES && file_is("tgt\\keep.tmp", "K"));
+            CHECK(CreateSymbolicLinkW(L"lnk w", L"tgt", 0x3 /* DIRECTORY | ALLOW_UNPRIVILEGED_CREATE */));
+            CHECK(wrmd(L"lnk w") == 0 && GetFileAttributesA("lnk w") == INVALID_FILE_ATTRIBUTES && file_is("tgt\\keep.tmp", "K"));
+        } else { printf("FAIL CreateSymbolicLink: %lu\n", GetLastError()); fails++; }
+        DeleteFileA("tgt\\keep.tmp"); RemoveDirectoryA("tgt"); DeleteFileA("a.tmp"); DeleteFileA("b.tmp");
+    }
+    /* rename across file systems (/dev/shm, tmpfs): a file is copied and deleted, a directory is EXDEV and stays
+     * (MoveFileEx: ERROR_NOT_SAME_DEVICE; review 221 L2: CopyFile's error) */
+    if (GetFileAttributesA("Z:\\dev\\shm") != INVALID_FILE_ATTRIBUTES) {
+        put_file("xfs.tmp", "X"); CreateDirectoryA("xfs dir", NULL); put_file("xfs dir\\in.tmp", "I");
+        char shm[64], shmd[64]; snprintf(shm, sizeof shm, "Z:\\dev\\shm\\hfs-%lu.tmp", GetCurrentProcessId());
+        snprintf(shmd, sizeof shmd, "Z:\\dev\\shm\\hfs-%lu dir", GetCurrentProcessId());
+        if (!MoveFileExA("xfs.tmp", shm, 0) && GetLastError() == ERROR_NOT_SAME_DEVICE) {
+            for (int pass = 0; pass < 2; pass++) {
+                void *(*get)(const char *) = pass ? ucrt : crt;
+                ren_t ren = (ren_t)get("rename"); int *(__cdecl *err)(void) = (int *(__cdecl *)(void))get("_errno");
+                if (!ren || !err) continue;
+                CHECK(ren("xfs.tmp", shm) == 0 && file_is(shm, "X") && GetFileAttributesA("xfs.tmp") == INVALID_FILE_ATTRIBUTES);
+                CHECK(ren(shm, "xfs.tmp") == 0 && file_is("xfs.tmp", "X"));
+                *err() = 0; *doserr() = 0;
+                CHECK(ren("xfs dir", shmd) == -1 && *err() == EXDEV && *doserr() == ERROR_NOT_SAME_DEVICE && file_is("xfs dir\\in.tmp", "I"));
+                CHECK(GetFileAttributesA(shmd) == INVALID_FILE_ATTRIBUTES);
+            }
+            SetLastError(0);
+            CHECK(!MoveFileExA("xfs dir", shmd, MOVEFILE_COPY_ALLOWED) && GetLastError() == ERROR_NOT_SAME_DEVICE);
+        } else printf("one file system: cross-file-system rename skipped\n");
+        DeleteFileA("xfs.tmp"); DeleteFileA(shm); DeleteFileA("xfs dir\\in.tmp"); RemoveDirectoryA("xfs dir");
+    } else printf("no /dev/shm: cross-file-system rename skipped\n");
+    /* strerror: the CRT's table for Windows' numbers */
+    for (int pass = 0; pass < 2; pass++) {
+        void *(*get)(const char *) = pass ? ucrt : crt;
+        char *(__cdecl *se)(int) = (char *(__cdecl *)(int))get("strerror");
+        wchar_t *(__cdecl *wse)(int) = (wchar_t *(__cdecl *)(int))get("_wcserror");
+        int (__cdecl *ses)(char *, size_t, int) = (int (__cdecl *)(char *, size_t, int))get("strerror_s");
+        if (!se || !wse || !ses) continue;
+        CHECK(!strcmp(se(0), "No error") && !strcmp(se(12), "Not enough space") && !strcmp(se(41), "Directory not empty"));
+        CHECK(!strcmp(se(42), "Illegal byte sequence") && !strcmp(se(38), "Filename too long") && !strcmp(se(36), "Resource deadlock avoided"));
+        CHECK(!strcmp(se(43), "Unknown error") && !strcmp(se(-1), "Unknown error") && !strcmp(se(INT_MAX), "Unknown error"));
+        CHECK(!wcscmp(wse(41), L"Directory not empty") && !wcscmp(wse(-5), L"Unknown error"));
+        char b[8];
+        CHECK(ses(b, sizeof b, 41) == 0 && !strcmp(b, "Directo"));                          /* truncated */
+        CHECK(ses(NULL, 8, 41) == EINVAL && ses(b, 0, 41) == EINVAL);
+        /* the POSIX supplement 100-140: texts in ucrtbase only (review 221 L5) */
+        char tb[64];
+        if (pass) {
+            CHECK(!strcmp(se(100), "address in use") && !strcmp(se(107), "connection refused") && !strcmp(se(129), "not supported"));
+            CHECK(!strcmp(se(138), "timed out") && !strcmp(se(139), "text file busy") && !strcmp(se(140), "operation would block"));
+            CHECK(!wcscmp(wse(107), L"connection refused") && ses(tb, sizeof tb, 139) == 0 && !strcmp(tb, "text file busy"));
+        } else CHECK(!strcmp(se(100), "Unknown error") && !strcmp(se(139), "Unknown error") && !wcscmp(wse(107), L"Unknown error"));
+        CHECK(!strcmp(se(99), "Unknown error") && !strcmp(se(141), "Unknown error"));
+        int *nerr = (int *)get("_sys_nerr"); CHECK(!nerr || *nerr == 43);                  /* the "Unknown error" slot not counted */
+    }
+    /* bug 6.5: the p variants ran what argv[0] named; Windows searches %PATH% for the path argument and runs it with
+     * the given command line (argv[0] "My Tool" unchanged); a name without extension gets .com/.exe/.bat/.cmd */
+    {
+        intptr_t (__cdecl *svp)(int, const char *, const char *const *) = (intptr_t (__cdecl *)(int, const char *, const char *const *))crt("_spawnvp");
+        intptr_t (__cdecl *sv)(int, const char *, const char *const *) = (intptr_t (__cdecl *)(int, const char *, const char *const *))crt("_spawnv");
+        intptr_t (__cdecl *wsvp)(int, const wchar_t *, const wchar_t *const *) = (intptr_t (__cdecl *)(int, const wchar_t *, const wchar_t *const *))ucrt("_wspawnvp");
+        int (__cdecl *pe)(const char *) = (int (__cdecl *)(const char *))crt("_putenv");
+        char *(__cdecl *ge)(const char *) = (char *(__cdecl *)(const char *))crt("getenv");
+        char full[MAX_PATH]; GetModuleFileNameA(NULL, full, sizeof full);
+        char *slash = strrchr(full, '\\');
+        if (svp && sv && wsvp && pe && ge && slash) {
+            char dir[MAX_PATH]; snprintf(dir, sizeof dir, "%.*s", (int)(slash - full), full);
+            const char *base = slash + 1;
+            char *old = ge("PATH"); char oldpath[4096]; snprintf(oldpath, sizeof oldpath, "PATH=%s", old ? old : "");
+            char np[4096]; snprintf(np, sizeof np, "PATH=C:\\no such dir;;\"%s\\\";%s", dir, old ? old : "");
+            CHECK(pe(np) == 0);
+            const char *args[] = { "\"My Tool\"", "/c", "argv0", NULL };
+            CHECK(svp(_P_WAIT, base, args) == 42);                                          /* found on %PATH%, argv[0] as given */
+            char noext[MAX_PATH]; snprintf(noext, sizeof noext, "%.*s", (int)(strrchr(base, '.') - base), base);
+            CHECK(svp(_P_WAIT, noext, args) == 42);                                         /* ".exe" added */
+            wchar_t wbase[MAX_PATH]; MultiByteToWideChar(CP_ACP, 0, base, -1, wbase, MAX_PATH);
+            const wchar_t *wargs[] = { L"\"My Tool\"", L"/c", L"argv0", NULL };
+            CHECK(wsvp(_P_WAIT, wbase, wargs) == 42);
+            CHECK(sv(_P_WAIT, full, args) == 42);                                           /* a full path, no search */
+            *merr() = 0; CHECK(sv(_P_WAIT, base, args) == -1 && *merr() == ENOENT);           /* _spawnv: no %PATH% search */
+            *merr() = 0; CHECK(svp(_P_WAIT, "hfs_no_such_program", args) == -1 && *merr() == ENOENT);
+            *merr() = 0; CHECK(svp(_P_WAIT, ".\\hfs_no_such_program.exe", args) == -1 && *merr() == ENOENT);   /* a directory part: no search */
+            *merr() = 0; CHECK(svp(_P_WAIT, "", args) == -1 && *merr() == EINVAL);
+            const char *noargs[] = { NULL }, *emptyarg0[] = { "", NULL };
+            *merr() = 0; CHECK(svp(_P_WAIT, base, noargs) == -1 && *merr() == EINVAL);
+            *merr() = 0; CHECK(svp(_P_WAIT, base, emptyarg0) == -1 && *merr() == EINVAL);
+            *merr() = 0; CHECK(svp(_P_WAIT, NULL, args) == -1 && *merr() == EINVAL);
+            /* the extension order: name.com before name.exe (a PE named .com runs); a file that is no program is
+             * ENOEXEC (ERROR_BAD_EXE_FORMAT); a .bat found on %PATH% runs in cmd.exe /c */
+            CHECK(CopyFileA(full, "hfsprog.com", FALSE)); put_file("hfsprog.exe", "not a program"); put_file("hfsbad.exe", "");
+            snprintf(np, sizeof np, "PATH=C:\\windows\\temp\\hfs dir;%s", old ? old : "");
+            CHECK(pe(np) == 0);
+            CHECK(svp(_P_WAIT, "hfsprog", args) == 42);
+            *merr() = 0; CHECK(svp(_P_WAIT, "hfsprog.exe", args) == -1 && *merr() == ENOEXEC);
+            *merr() = 0; CHECK(svp(_P_WAIT, "hfsbad.exe", args) == -1 && *merr() == ENOEXEC);              /* empty */
+            put_file("hfsbat.bat", "@exit /b 7\r\n");
+            const char *batargs[] = { "hfsbat", NULL };
+            CHECK(SetCurrentDirectoryA("C:\\windows\\temp"));                               /* only %PATH% has it */
+            CHECK(svp(_P_WAIT, "hfsbat", batargs) == 7);
+            CHECK(SetCurrentDirectoryA("C:\\windows\\temp\\hfs dir"));
+            DeleteFileA("hfsprog.com"); DeleteFileA("hfsprog.exe"); DeleteFileA("hfsbad.exe"); DeleteFileA("hfsbat.bat");
+            CHECK(pe(oldpath) == 0);
+        }
+        (void)self;
+    }
+    SetCurrentDirectoryA("C:\\windows\\temp");
+    RemoveDirectoryA("C:\\windows\\temp\\hfs dir\\d"); RemoveDirectoryA("C:\\windows\\temp\\hfs dir\\e");
+    RemoveDirectoryA("C:\\windows\\temp\\hfs dir");
+    SetCurrentDirectoryA(cwd);
+}
 int main(int argc, char **argv)
 {
     if (argc == 3 && !strcmp(argv[1], "inherit")) {   /* test_inherit's child: write to the inherited descriptor */
@@ -2841,6 +3177,7 @@ int main(int argc, char **argv)
     test_system_popen(argv[0]);
     test_crt_wrappers();
     test_small_exports();
+    test_heap_fs(argv[0]);
     if (!fails) printf("CRTEXT OK\n");
     return fails;
 }
