@@ -141,7 +141,8 @@ int main(int argc, char **argv)
     CHECK(wglMakeCurrent(dc, rc));
     CHECK(wglDeleteContext(rc2));
 
-    /* ---- Proton's texture -> dmabuf export (when the host EGL can export) */
+    /* ---- Proton's texture -> dmabuf export (when the host EGL can export); GetProcAddress resolves the names only for
+     * Proton's modules (run_tests.sh: TITANIA_WINE_DLLS), tests/presentation.c checks an ordinary program gets none */
     {
         HMODULE gl = GetModuleHandleA("opengl32.dll");
         BOOL (WINAPI *supported)(void) = (BOOL (WINAPI *)(void))GetProcAddress(gl, "wglWineDmaBufExportSupportedWINE");

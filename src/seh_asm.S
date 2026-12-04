@@ -638,7 +638,7 @@ tt_gpa_wine_entry:
     ret $8
 
 /* FARPROC __stdcall tt_gpa_entry32(HMODULE, LPCSTR name): GetProcAddress (loader_api.cpp): a name that starts with
- * "wine_" or "__wine_" goes to tt_gpa_wine_entry with the caller's registers, the rest to tt_GetProcAddress. Byte
+ * "wine_", "__wine_" or "wglWine" goes to tt_gpa_wine_entry with the caller's registers, the rest to tt_GetProcAddress. Byte
  * compares: the name may end at the end of a page. */
     .globl tt_gpa_entry32
     .type tt_gpa_entry32, @function
@@ -653,6 +653,8 @@ tt_gpa_entry32:
     addl $2, %eax
 2:  cmpb $'w', (%eax)
     jne 1f
+    cmpb $'g', 1(%eax)
+    je 3f
     cmpb $'i', 1(%eax)
     jne 1f
     cmpb $'n', 2(%eax)
@@ -662,6 +664,17 @@ tt_gpa_entry32:
     cmpb $'_', 4(%eax)
     je tt_gpa_wine_entry
 1:  jmp tt_GetProcAddress
+3:  cmpb $'l', 2(%eax)                /* "wglWine": Proton's GL dmabuf channel (opengl32) */
+    jne 1b
+    cmpb $'W', 3(%eax)
+    jne 1b
+    cmpb $'i', 4(%eax)
+    jne 1b
+    cmpb $'n', 5(%eax)
+    jne 1b
+    cmpb $'e', 6(%eax)
+    je tt_gpa_wine_entry
+    jmp tt_GetProcAddress
 #endif
 
     .section .note.GNU-stack,"",@progbits

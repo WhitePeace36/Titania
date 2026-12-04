@@ -549,7 +549,8 @@ run "gdiplus order: the builtin without a Wine gdiplus" "GDIPLUS ORDER 0" env TI
 run "comctl32 (control classes, subclass chains, image lists, ordinals, list view and header, tree view, progress bar, status bar, trackbar, up-down, hot key, tooltips, masked image lists, toolbar, tab control, property sheets and wizards, label editing, insert marks, SysLink, DPA/DSA)" "COMCTL32 OK" env TITANIA_STRICT=1 ../titania comctl32.exe
 run "user32 resources, menus, accelerators, clipboard, SendNotifyMessage/SendMessageCallback across threads, RegisterHotKey/WM_HOTKEY" "USER32EXT OK" ../titania user32ext.exe
 run "ANSI entry points and MFC imports (CharUpperBuffA, DrawState, GrayString, DDE lParams, ...)" "ANSICOMPAT OK" ../titania ansicompat.exe
-run "opengl (WGL on EGL: pixel formats, legacy/core/debug contexts, read-back, shared lists, font lists)" "OPENGL OK" env TITANIA_STRICT=1 ../titania opengl.exe
+# (TITANIA_WINE_DLLS: opengl.exe stands for Proton's module that uses the wglWine* dmabuf export, DECISIONS 46)
+run "opengl (WGL on EGL: pixel formats, legacy/core/debug contexts, read-back, shared lists, font lists)" "OPENGL OK" env TITANIA_STRICT=1 TITANIA_WINE_DLLS="$PWD/$T" ../titania opengl.exe
 run "gdifont (face cache: matching, sizes, quality, threads, fallback; glyph metrics; font resources; enumeration; kerning; charsets)" "GDIFONT OK" env TITANIA_STRICT=1 ../titania gdifont.exe
 run "gdi32 (DIBs, blits, ROPs, shapes, regions, mapping, paths, alpha, text, window DCs, metafiles)" "GDI OK" ../titania gdi.exe
 run "codepage (legacy code pages: SBCS/DBCS tables, best fit, GetCPInfo, lead bytes)" "CODEPAGE OK" env TITANIA_STRICT=1 ../titania codepage.exe

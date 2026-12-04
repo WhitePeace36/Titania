@@ -1456,7 +1456,7 @@ static void test_builtin_export_dir(void)
         for (unsigned i = 0; i < sizeof hidden / sizeof hidden[0]; i++) {
             HMODULE m = GetModuleHandleA(hidden[i].dll);
             CHECK(!export_by_walk(m, hidden[i].name, &d));
-            if (!strncmp(hidden[i].name, "wgl", 3)) { CHECK(GetProcAddress(m, hidden[i].name) != NULL); continue; }
+            /* the wglWine names too (topic 255, bug: GetProcAddress resolved them for every program) */
             SetLastError(0xdeadbeef);
             CHECK(GetProcAddress(m, hidden[i].name) == NULL && GetLastError() == ERROR_PROC_NOT_FOUND);
             ansi_str as = { (USHORT)strlen(hidden[i].name), (USHORT)strlen(hidden[i].name) + 1, (char *)hidden[i].name };

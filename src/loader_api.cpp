@@ -364,7 +364,7 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
     }
     return p;
 }
-/* ---- Wine-named exports (wine_*, __wine_*): Proton's component helpers (proton_ntdll.cpp, unixcall.cpp) and, in
+/* ---- Wine-named exports (wine_*, __wine_*, opengl32's wglWine*WINE): Proton's component helpers (proton_ntdll.cpp, unixcall.cpp) and, in
  * EOS Easy Anti-Cheat's processes, wine_get_version/wine_get_build_id. Windows has none of them, and programs test
  * for Wine with GetProcAddress (kernel32!wine_get_unix_file_name, ntdll!wine_get_version): Guild Wars 2 logged
  * "OSVersion: Wine 0.0-unknown" (it found a Wine export, then no version). GetProcAddress resolves them only for
@@ -450,7 +450,11 @@ static bool wine_name_allowed_stack(void *ctx)
 static inline bool wine_name(const char *n)   /* inline: no SysV call on the hot path */
 {
     if (n[0] == '_' && n[1] == '_') n += 2;
-    return n[0] == 'w' && n[1] == 'i' && n[2] == 'n' && n[3] == 'e' && n[4] == '_';
+    if (n[0] != 'w') return false;
+    /* "wglWine...WINE": Proton's GL dmabuf channel in opengl32, no Windows name either (bug: GetProcAddress resolved
+     * them for every program while the export directory hid them) */
+    if (n[1] == 'g') return n[2] == 'l' && n[3] == 'W' && n[4] == 'i' && n[5] == 'n' && n[6] == 'e';
+    return n[1] == 'i' && n[2] == 'n' && n[3] == 'e' && n[4] == '_';
 }
 bool tt_is_wine_name(const char *n) { return (uintptr_t)n >> 16 && wine_name(n); }
 static bool wine_name_denied(HMODULE h, const void *caller, void *ctx)   /* only the builtins have them */
