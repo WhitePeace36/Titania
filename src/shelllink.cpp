@@ -512,19 +512,74 @@ HRESULT WINAPI PersistFile::GetCurFile(WCHAR **name)
 /* ---- IPersistStream ---- */
 HRESULT WINAPI PersistStream::GetClassID(GUID *c) { if (!c) return E_POINTER; *c = CLSID_ShellLink_; return S_OK; }
 HRESULT WINAPI PersistStream::IsDirty() { return o->dirty ? S_OK : S_FALSE; }
+/* Windows reads exactly the link's structure ([MS-SHLLINK]: header, IDList, LinkInfo, strings, extra data up to the
+ * terminal block) and leaves the stream right after it: a link can be one object of several in a stream (OLE
+ * serialisation, compound documents). Bug: Titania read 4 KiB parts to the end of the stream, consuming what followed
+ * the link and reading at the end of the program's stream (the Guild Wars 2 crash class). The structure's own sizes
+ * say what to read; the size from Stat only tells whether the optional extra data (and its terminal block) is there,
+ * so a link at the very end of a stream without a terminal block does not read at the end either. */
+namespace {
+struct LinkReader {
+    IStream_ *s;
+    std::vector<uint8_t> buf;
+    uint64_t left = ~0ull;   /* bytes up to the end of the stream (~0: unknown) */
+    HRESULT hr = S_OK;
+    bool at_end = false;     /* the last take found nothing at all (no error) */
+    bool take(size_t n)
+    {
+        if (!n) return true;
+        if (buf.size() + n > (64u << 20)) { hr = E_FAIL; return false; }
+        if (n > left) left = ~0ull;   /* the structure goes on past the claimed size: Stat is wrong, Windows ignores it */
+        size_t at = buf.size();
+        buf.resize(at + n);
+        ULONG got = 0;
+        HRESULT r = s->Read(buf.data() + at, (ULONG)n, &got);
+        if (got > n) got = (ULONG)n;
+        if (left != ~0ull) left -= got;
+        if (r < 0) { hr = r; return false; }
+        if (got != n) { hr = E_FAIL; at_end = !got; buf.resize(at + got); return false; }
+        return true;
+    }
+    uint32_t at32(size_t o) const { uint32_t v; memcpy(&v, buf.data() + o, 4); return v; }
+    uint16_t at16(size_t o) const { uint16_t v; memcpy(&v, buf.data() + o, 2); return v; }
+};
+}
 HRESULT WINAPI PersistStream::Load(IStream_ *s)
 {
     if (!s) return E_POINTER;
-    std::vector<uint8_t> buf;
-    uint8_t chunk[4096];
-    for (;;) {
-        ULONG got = 0;
-        HRESULT hr = s->Read(chunk, sizeof chunk, &got);
-        if (hr < 0) return hr;
-        buf.insert(buf.end(), chunk, chunk + got);
-        if (got < sizeof chunk || buf.size() > (64u << 20)) break;
+    LinkReader r{ s };
+    STATSTG_ st = {};
+    uint64_t pos = 0;
+    if (s->Stat(&st, 1 /* STATFLAG_NONAME */) >= 0 && s->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos) >= 0)
+        r.left = st.cbSize > pos ? st.cbSize - pos : 0;
+    if (!r.left) return E_FAIL;   /* an empty stream (or one at its end) is no link: nothing to read */
+    if (!r.take(0x4C)) return r.hr;
+    if (r.at32(0) != 0x4C) return E_FAIL;
+    DWORD flags = r.at32(20);
+    if (flags & LNK_HAS_IDLIST) {
+        if (!r.take(2) || !r.take(r.at16(r.buf.size() - 2))) return r.hr;
     }
-    return o->parse(buf.data(), buf.size()) ? S_OK : E_FAIL;
+    if (flags & LNK_HAS_LINKINFO) {
+        if (!r.take(4)) return r.hr;
+        uint32_t sz = r.at32(r.buf.size() - 4);
+        if (sz < 4 || !r.take(sz - 4)) return r.hr != S_OK ? r.hr : E_FAIL;
+    }
+    static const DWORD sflags[] = { LNK_HAS_NAME, LNK_HAS_RELPATH, LNK_HAS_WORKDIR, LNK_HAS_ARGS, LNK_HAS_ICON };
+    for (DWORD f : sflags) {
+        if (!(flags & f)) continue;
+        if (!r.take(2)) return r.hr;
+        size_t cnt = r.at16(r.buf.size() - 2);
+        if (!r.take((flags & LNK_UNICODE) ? cnt * 2 : cnt)) return r.hr;
+    }
+    /* extra data blocks up to the terminal block (size < 4); a link that ends without one (older writers) ends there */
+    for (;;) {
+        if (!r.left) break;
+        if (!r.take(4)) { if (r.at_end) break; return r.hr; }
+        uint32_t bs = r.at32(r.buf.size() - 4);
+        if (bs < 4) break;
+        if (!r.take(bs - 4)) return r.hr;
+    }
+    return o->parse(r.buf.data(), r.buf.size()) ? S_OK : E_FAIL;
 }
 HRESULT WINAPI PersistStream::Save(IStream_ *s, BOOL clear_dirty)
 {

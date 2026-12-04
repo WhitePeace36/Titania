@@ -11,6 +11,7 @@
 #define COBJMACROS
 #define _WIN32_WINNT 0x0A00
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 #include <windows.h>
@@ -18,6 +19,7 @@
 #include <shobjidl.h>
 #include <objidl.h>
 #include <commctrl.h>
+#include "strict_stream.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -545,6 +547,84 @@ static int icon_size(HICON h)
     DeleteObject(ii.hbmMask);
     return bm.bmWidth;
 }
+/* IPersistStream::Load reads exactly the link (header, IDList, LinkInfo, strings, extra data to the terminal block) and
+ * leaves the stream right after it, as Windows. Bug: it read 4 KiB parts to the end of the stream, eating what followed
+ * the link and reading at the end of the program's stream (the Guild Wars 2 crash class). */
+static IPersistStream *link_stream(const WCHAR *path, const WCHAR *args, IShellLinkW **out)
+{
+    IShellLinkW *sl = new_link();
+    IPersistStream *ps = NULL;
+    *out = sl;
+    if (!sl) return NULL;
+    if (path) IShellLinkW_SetPath(sl, path);
+    if (args) IShellLinkW_SetArguments(sl, args);
+    IShellLinkW_QueryInterface(sl, &IID_IPersistStream, (void **)&ps);
+    return ps;
+}
+static void test_persist_stream_bounds(void)
+{
+    IShellLinkW *a, *b, *c;
+    IPersistStream *pa = link_stream(self, L"--first", &a), *pb = link_stream(selfdir, L"--second", &b), *pc = link_stream(NULL, NULL, &c);
+    if (!pa || !pb || !pc) { CHECK(0); return; }
+    IStream *st = NULL;
+    CHECK(CreateStreamOnHGlobal(NULL, TRUE, &st) == S_OK);
+    ULARGE_INTEGER end1;
+    LARGE_INTEGER zero = { 0 };
+    CHECK(IPersistStream_Save(pa, st, FALSE) == S_OK);
+    IStream_Seek(st, zero, STREAM_SEEK_CUR, &end1);
+    CHECK(IPersistStream_Save(pb, st, FALSE) == S_OK);
+    static const char tail[] = "after";
+    IStream_Write(st, tail, sizeof tail, NULL);   /* another object's data after the links */
+    HGLOBAL g = NULL;
+    GetHGlobalFromStream(st, &g);
+    ULONG size = (ULONG)GlobalSize(g);
+    BYTE *data = malloc(size);
+    memcpy(data, GlobalLock(g), size); GlobalUnlock(g);
+    IStream_Release(st);
+    ULONG two = size - sizeof tail;
+    WCHAR w[MAX_PATH];
+
+    /* both links back, each leaving the stream right after itself; the data after them untouched */
+    strict_stream t;
+    strict_stream_init(&t, data, size);
+    CHECK(IPersistStream_Load(pc, &t.iface) == S_OK && t.pos == end1.LowPart);
+    CHECK(IShellLinkW_GetArguments(c, w, MAX_PATH) == S_OK && !wcscmp(w, L"--first"));
+    CHECK(IPersistStream_Load(pc, &t.iface) == S_OK && t.pos == two);
+    CHECK(IShellLinkW_GetArguments(c, w, MAX_PATH) == S_OK && !wcscmp(w, L"--second"));
+    CHECK(strict_stream_ok(&t));
+    /* a link exactly at the end of the stream (no Read at its end), then a Load at the end: no link, nothing read */
+    strict_stream_init(&t, data, end1.LowPart);
+    CHECK(IPersistStream_Load(pc, &t.iface) == S_OK && t.pos == end1.LowPart);
+    int reads = t.reads;
+    CHECK(IPersistStream_Load(pc, &t.iface) == E_FAIL && t.reads == reads);
+    CHECK(strict_stream_ok(&t));
+    /* Stat failing, or claiming no data at all past the header: the link's own sizes still say what to read */
+    strict_stream_init(&t, data, end1.LowPart);
+    t.stat_hr = E_NOTIMPL;
+    CHECK(IPersistStream_Load(pc, &t.iface) == S_OK && t.pos == end1.LowPart && strict_stream_ok(&t));
+    strict_stream_init(&t, data, end1.LowPart);
+    t.stat_override = TRUE; t.stat_size = 0x4C;
+    CHECK(IPersistStream_Load(pc, &t.iface) == S_OK && t.pos == end1.LowPart && strict_stream_ok(&t));
+    CHECK(IShellLinkW_GetArguments(c, w, MAX_PATH) == S_OK && !wcscmp(w, L"--first"));
+    /* empty, 1 byte, a header cut short, the link without its terminal block (older writers: loads) */
+    ULONG cuts[] = { 0, 1, 0x4B, end1.LowPart - 4 };
+    for (int i = 0; i < 4; i++) {
+        strict_stream_init(&t, data, cuts[i]);
+        t.strict_cross = FALSE;   /* a cut header is read as far as it goes, as on Windows */
+        HRESULT hr = IPersistStream_Load(pc, &t.iface);
+        CHECK(hr == (i == 3 ? S_OK : E_FAIL));
+        CHECK(t.bad_reads == 0 && t.bad_seeks == 0);
+        if (!i) CHECK(t.reads == 0);
+    }
+    /* a link cut inside its data fails */
+    strict_stream_init(&t, data, end1.LowPart - 12);
+    t.strict_cross = FALSE;
+    CHECK(IPersistStream_Load(pc, &t.iface) == E_FAIL);
+    free(data);
+    IPersistStream_Release(pa); IPersistStream_Release(pb); IPersistStream_Release(pc);
+    IShellLinkW_Release(a); IShellLinkW_Release(b); IShellLinkW_Release(c);
+}
+
 static void test_file_info(void)
 {
     WCHAR ico_exe[MAX_PATH], doc[MAX_PATH], unk[MAX_PATH];
@@ -657,6 +737,7 @@ int main(void)
     test_persist_file();
     test_foreign();
     test_persist_stream();
+    test_persist_stream_bounds();
     test_file_info();
     /* SHCreateDirectory (shell32 #165, unresolved before): the whole path, ERROR_ALREADY_EXISTS the second time */
     {
