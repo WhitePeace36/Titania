@@ -847,10 +847,13 @@ const Type *tlb_href(Tlb &t, int32_t href, bool byptr, int depth)
             int32_t len = t.i32(rec) & 0xFFFF;
             if (len < 20 || !t.ok(rec, (size_t)len)) { good = false; break; }
             const Type *ft = tlb_type(t, t.i32(rec + 4), false, depth + 1);
-            uint32_t off = (uint32_t)t.i32(rec + 12);   /* OffsValue: the field's offset */
+            uint32_t off = (uint32_t)t.i32(rec + 16);   /* OffsValue (+12 is VarKind and the record size: every record failed) */
             if (!ft || off > size || ft->mem > size - off) { good = false; break; }   /* the field must lie inside the record */
+            if (t.i32(rec + 12) & 0xFFFF) { good = false; break; }   /* VarKind: only VAR_PERINSTANCE is a field */
+            bool plain = (ft->kind >= K_I1 && ft->kind <= K_R8) || ft->kind == K_FLAT;
+            if (!plain && (t.syskind == 3) != (PTR == 8)) { good = false; break; }   /* pointer-sized fields: offsets of the other arch */
             ff[i] = { ft, off };
-            if (!(ft->kind >= K_I1 && ft->kind <= K_R8) && ft->kind != K_FLAT) flat = false;
+            if (!plain) flat = false;
             rec += (size_t)len;
         }
         const Type *res = nullptr;

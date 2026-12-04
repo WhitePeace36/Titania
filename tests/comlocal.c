@@ -535,6 +535,15 @@ int main(int argc, char **argv)
         CHECK_HR(ITestTlb_OleColor(tl, 0x00FF8040, &r2), S_OK); CHECK(r2 == 0x00FF8041);
         r2 = -1;
         CHECK_HR(ITestTlb_Font(tl, NULL, &r2), S_OK); CHECK(r2 == 0);
+        /* records by value: flat (4 bytes, a register / stack word) and with a BSTR (indirect on x64) */
+        TestPrio pr = { 0x80 };   /* .NET's SvcWorkerPriority: HIGH_PRIORITY_CLASS */
+        r2 = 0;
+        CHECK_HR(ITestTlb_Prio(tl, pr, &r2), S_OK); CHECK(r2 == 0x81);
+        TestPair pa = { 10, SysAllocString(L"abc"), 200.0 };
+        r2 = 0;
+        CHECK_HR(ITestTlb_Pair(tl, 5, pa, &r2), S_OK); CHECK(r2 == 218);
+        SysFreeString(pa.s); pa.s = NULL;
+        CHECK_HR(ITestTlb_Pair(tl, 5, pa, &r2), S_OK); CHECK(r2 == 115);
         /* a self-referencing record is not marshalled (bug: the description recursed until the stack overflowed) */
         TestNode nd = { 4, NULL };
         CHECK_HR(ITestTlb_Node(tl, &nd, &r2), E_NOTIMPL);

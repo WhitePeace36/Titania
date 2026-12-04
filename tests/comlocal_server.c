@@ -212,7 +212,9 @@ static HRESULT WINAPI t_nodeval(ITestTlb *i, TestNode n, LONG x, LONG *r) { *r =
 static HRESULT WINAPI t_add2(ITestTlb *i, LONG a, LONG b, LONG *r) { *r = a + b; return S_OK; }
 static HRESULT WINAPI t_olecolor(ITestTlb *i, OLE_COLOR c, LONG *r) { *r = (LONG)c + 1; return S_OK; }
 static HRESULT WINAPI t_font(ITestTlb *i, IFontDisp *f, LONG *r) { *r = f ? 1 : 0; return S_OK; }
-static ITestTlbVtbl tlb_vtbl = { t_qi, t_addref, t_release, t_color, t_mode, t_node, t_nodeval, t_add2, t_olecolor, t_font };
+static HRESULT WINAPI t_prio(ITestTlb *i, TestPrio p, LONG *r) { *r = p.cls + 1; return S_OK; }
+static HRESULT WINAPI t_pair(ITestTlb *i, LONG x, TestPair p, LONG *r) { *r = x + p.a + (LONG)p.d + (p.s ? (LONG)SysStringLen(p.s) : -100); return S_OK; }
+static ITestTlbVtbl tlb_vtbl = { t_qi, t_addref, t_release, t_color, t_mode, t_node, t_nodeval, t_add2, t_olecolor, t_font, t_prio, t_pair };
 
 static HRESULT WINAPI cf_qi(IClassFactory *cf, REFIID iid, void **out)
 {

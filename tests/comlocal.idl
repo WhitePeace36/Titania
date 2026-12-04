@@ -65,6 +65,9 @@ library TestLocalLib {
     interface ITestAuto;
     /* type library marshalling of imported and recursive types (review 103 F2, F9) */
     typedef [uuid(7a3c1e33-5b2d-4c8e-9f61-0d2b3a4c5e01)] struct TestNode { LONG v; struct TestNode *next; } TestNode;
+    /* records by value (bug: every field's offset was read from the wrong word: .NET's NGEN worker SetPriority was E_NOTIMPL) */
+    typedef [uuid(7a3c1e35-5b2d-4c8e-9f61-0d2b3a4c5e01)] struct TestPrio { LONG cls; } TestPrio;
+    typedef [uuid(7a3c1e36-5b2d-4c8e-9f61-0d2b3a4c5e01)] struct TestPair { LONG a; BSTR s; double d; } TestPair;
     [object, uuid(7a3c1e34-5b2d-4c8e-9f61-0d2b3a4c5e01), oleautomation]
     interface ITestTlb : IUnknown {
         HRESULT Color([in] TEST_COLOR c, [out, retval] LONG *r);
@@ -75,6 +78,8 @@ library TestLocalLib {
         /* types of stdole2.tlb: an alias and a dispinterface pointer (bug: stdole2 was not registered: E_NOTIMPL) */
         HRESULT OleColor([in] OLE_COLOR c, [out, retval] LONG *r);
         HRESULT Font([in] IFontDisp *f, [out, retval] LONG *r);
+        HRESULT Prio([in] TestPrio p, [out, retval] LONG *r);
+        HRESULT Pair([in] LONG x, [in] TestPair p, [out, retval] LONG *r);
     }
     [uuid(7a3c1e20-5b2d-4c8e-9f61-0d2b3a4c5e01)] coclass TestLocal { [default] interface ITestAuto; };
 }
