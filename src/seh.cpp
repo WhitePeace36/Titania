@@ -534,6 +534,30 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
             if (tt_virtual_query(fa, &mbi, sizeof mbi, &err))
                 tt_log("  VirtualQuery(%p): base=%p abase=%p size=%#zx state=%#x prot=%#x type=%#x\n",
                        fa, mbi.base, mbi.abase, (size_t)mbi.size, (unsigned)mbi.state, (unsigned)mbi.prot, (unsigned)mbi.type);
+            tt_log("  regs: rax=%#llx rcx=%#llx rdx=%#llx rbx=%#llx rsp=%#llx rbp=%#llx rsi=%#llx rdi=%#llx r8=%#llx r9=%#llx r10=%#llx r11=%#llx\n",
+                   (unsigned long long)ctx->Rax, (unsigned long long)ctx->Rcx, (unsigned long long)ctx->Rdx, (unsigned long long)ctx->Rbx,
+                   (unsigned long long)ctx->Rsp, (unsigned long long)ctx->Rbp, (unsigned long long)ctx->Rsi, (unsigned long long)ctx->Rdi,
+                   (unsigned long long)ctx->R8, (unsigned long long)ctx->R9, (unsigned long long)ctx->R10, (unsigned long long)ctx->R11);
+            size_t spw[8] = {}; int nsp = 0;
+            for (int i = 0; i < 8; i++) if (tt_peek_word((const size_t *)(uintptr_t)(ctx->Rsp + i * 8), &spw[i])) nsp = i + 1; else break;
+            if (nsp > 0) {
+                char sl[512]; int slen = snprintf(sl, sizeof sl, "  [rsp]:");
+                for (int i = 0; i < nsp && slen < (int)sizeof sl - 64; i++) {
+                    tt_module *sm = tt_find_module_by_addr((void *)spw[i]);
+                    if (sm) slen += snprintf(sl + slen, sizeof sl - slen, " %s+%#lx", sm->name, (unsigned long)(spw[i] - (uintptr_t)sm->base));
+                    else slen += snprintf(sl + slen, sizeof sl - slen, " %#lx", (unsigned long)spw[i]);
+                }
+                tt_log("%s\n", sl);
+                uintptr_t code_at = (uintptr_t)rec->ExceptionAddress ? (uintptr_t)rec->ExceptionAddress : (spw[0] >= 16 ? spw[0] - 16 : 0);
+                size_t cw0 = 0, cw1 = 0;
+                if (code_at && tt_peek_word((const size_t *)code_at, &cw0)) {
+                    tt_peek_word((const size_t *)(code_at + 8), &cw1);
+                    uint8_t cb[16]; memcpy(cb, &cw0, 8); memcpy(cb + 8, &cw1, 8);
+                    tt_log("  code@%#lx: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                           (unsigned long)code_at, cb[0], cb[1], cb[2], cb[3], cb[4], cb[5], cb[6], cb[7],
+                           cb[8], cb[9], cb[10], cb[11], cb[12], cb[13], cb[14], cb[15]);
+                }
+            }
         }
     } else tt_log("\n");
     tt_exit_process((int)rec->ExceptionCode);
