@@ -334,6 +334,23 @@ int main(int argc, char **argv)
     CHECK(DialogBoxIndirectParamW(inst, build_template(0), (HWND)(ULONG_PTR)0xdead0, end_in_init, 0) == -1 && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
     SetLastError(0);
     CHECK(DialogBoxIndirectParamW(inst, NULL, top, end_in_init, 0) == -1 && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* review 300 H1: unmapped, invalid-version EX, or truncated templates fail cleanly instead of crashing */
+    SetLastError(0);
+    CHECK(DialogBoxIndirectParamW(inst, (const DLGTEMPLATE *)(ULONG_PTR)0xdead0000, top, end_in_init, 0) == -1 && GetLastError() == ERROR_INVALID_PARAMETER);
+    {
+        WORD bad_ex[16] = { 2, 0xFFFF };
+        SetLastError(0);
+        CHECK(DialogBoxIndirectParamW(inst, (const DLGTEMPLATE *)bad_ex, top, end_in_init, 0) == -1 && GetLastError() == ERROR_INVALID_PARAMETER);
+        BYTE *g = VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        DWORD oldp = 0;
+        CHECK(g && VirtualProtect(g + 4096, 4096, PAGE_NOACCESS, &oldp));
+        if (g) {
+            memcpy(g + 4096 - 16, build_template(0), 16);
+            SetLastError(0);
+            CHECK(DialogBoxIndirectParamW(inst, (const DLGTEMPLATE *)(g + 4096 - 16), top, end_in_init, 0) == -1 && GetLastError() == ERROR_INVALID_PARAMETER);
+            VirtualFree(g, 0, MEM_RELEASE);
+        }
+    }
     CHECK(DialogBoxIndirectParamW(inst, build_template(0), top, end_in_init, 1234) == 42);
     CHECK(IsWindowEnabled(top));                            /* the owner is enabled again */
     CHECK(DialogBoxIndirectParamW(inst, build_template(0), top, keys_proc, 0) == IDCANCEL);

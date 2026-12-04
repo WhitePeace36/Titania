@@ -1239,6 +1239,12 @@ bool tt_global_size(void *h, size_t *n)
     *n = tt_heap_size(h);
     return true;
 }
+/* true when p points anywhere into the moveable-handle slab (live, discarded or freed GMEM_MOVEABLE) */
+bool tt_global_is_handle_table(const void *p)
+{
+    const mem_entry *base = __atomic_load_n(&mem_entries, __ATOMIC_ACQUIRE);
+    return base && (uintptr_t)p >= (uintptr_t)base && (uintptr_t)p < (uintptr_t)(base + MEM_HANDLES);
+}
 
 typedef struct { DWORD dwLength, dwMemoryLoad; ULONGLONG ullTotalPhys, ullAvailPhys, ullTotalPageFile, ullAvailPageFile, ullTotalVirtual, ullAvailVirtual, ullAvailExtendedVirtual; } MEMORYSTATUSEX;
 static WINAPI BOOL tt_GlobalMemoryStatusEx(MEMORYSTATUSEX *m);

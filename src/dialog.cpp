@@ -87,54 +87,146 @@ struct dlg_tpl {
     DWORD style, exstyle, help; WORD count; short x, y, cx, cy;
     const WCHAR *menu; WORD menu_ord; const WCHAR *cls; WORD cls_ord; const WCHAR *title;
     WORD point; WORD weight; BYTE italic, charset; const WCHAR *face; bool ex;
-    const BYTE *items;
 };
-const WORD *sz_or_ord(const WORD *p, const WCHAR **s, WORD *ord)
+static inline __attribute__((always_inline)) bool peek_u8(const void *a, uint8_t *out)
 {
-    *s = nullptr; *ord = 0;
-    if (*p == 0) return p + 1;
-    if (*p == 0xFFFF) { *ord = p[1]; return p + 2; }
-    *s = (const WCHAR *)p;
-    while (*p) p++;
-    return p + 1;
+    unsigned v;
+    __asm__ goto("1: movzbl (%1), %0\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
+                 : "=r"(v) : "r"(a) : : fault);
+    *out = (uint8_t)v;
+    return true;
+fault:
+    return false;
 }
-const BYTE *align4(const void *p) { return (const BYTE *)(((ULONG_PTR)p + 3) & ~(ULONG_PTR)3); }
-template <class T> T rd(const BYTE *&p) { T v; memcpy(&v, p, sizeof v); p += sizeof v; return v; }
-void parse_dialog(const void *t, dlg_tpl *d)
-{
-    const BYTE *p = (const BYTE *)t;
-    memset(d, 0, sizeof *d);
-    d->ex = ((const WORD *)p)[0] == 1 && ((const WORD *)p)[1] == 0xFFFF;
-    if (d->ex) { p += 4; d->help = rd<DWORD>(p); d->exstyle = rd<DWORD>(p); d->style = rd<DWORD>(p); }
-    else { d->style = rd<DWORD>(p); d->exstyle = rd<DWORD>(p); }
-    d->count = rd<WORD>(p); d->x = rd<short>(p); d->y = rd<short>(p); d->cx = rd<short>(p); d->cy = rd<short>(p);
-    const WORD *w = (const WORD *)p;
-    w = sz_or_ord(w, &d->menu, &d->menu_ord);
-    w = sz_or_ord(w, &d->cls, &d->cls_ord);
-    WORD ign; w = sz_or_ord(w, &d->title, &ign);
-    if (d->style & DS_SETFONT) {
-        d->point = *w++;
-        if (d->ex) { d->weight = *w++; d->italic = (BYTE)(*w & 0xFF); d->charset = (BYTE)(*w >> 8); w++; }
-        d->face = (const WCHAR *)w;
-        while (*w) w++;
-        w++;
+/* fault-safe, bounds-checked dialog template cursor: truncated or crafted templates fail cleanly instead of faulting */
+struct tpl_cur {
+    const BYTE *base, *p;
+    size_t limit;
+    size_t pos() const { return (size_t)(p - base); }
+    bool avail(size_t n) const { return n <= limit && pos() <= limit - n; }
+    bool align4()
+    {
+        uintptr_t a = (uintptr_t)p, na = (a + 3) & ~(uintptr_t)3;
+        if (na < a) return false;
+        size_t pad = (size_t)(na - a);
+        if (!avail(pad)) return false;
+        p += pad;
+        return true;
     }
-    d->items = align4(w);
-}
-const BYTE *parse_item(const BYTE *p, bool ex, item_tpl *it)
+    bool u16(WORD *out)
+    {
+        if (!avail(2)) return false;
+        uint16_t v;
+        if (!tt_peek_u16(p, &v)) return false;
+        *out = v;
+        p += 2;
+        return true;
+    }
+    bool u32(DWORD *out)
+    {
+        WORD lo, hi;
+        if (!u16(&lo) || !u16(&hi)) return false;
+        *out = (DWORD)lo | ((DWORD)hi << 16);
+        return true;
+    }
+    bool i16(short *out) { WORD w; if (!u16(&w)) return false; *out = (short)w; return true; }
+    bool sz_or_ord(const WCHAR **s, WORD *ord)
+    {
+        *s = nullptr; *ord = 0;
+        const BYTE *start = p;
+        WORD w;
+        if (!u16(&w)) return false;
+        if (w == 0) return true;
+        if (w == 0xFFFF) return u16(ord);
+        *s = (const WCHAR *)start;
+        for (size_t n = 1; n < 32768; n++) {
+            if (!u16(&w)) return false;
+            if (w == 0) return true;
+        }
+        return false;
+    }
+    bool str(const WCHAR **s)
+    {
+        const BYTE *start = p;
+        for (size_t n = 0; n < 32768; n++) {
+            WORD w;
+            if (!u16(&w)) return false;
+            if (w == 0) { *s = (const WCHAR *)start; return true; }
+        }
+        return false;
+    }
+    bool skip_bytes(size_t n)
+    {
+        if (!n) return true;
+        if (!avail(n)) return false;
+        uintptr_t a = (uintptr_t)p, last = a + n - 1;
+        if (last < a) return false;
+        for (uintptr_t cur = a;;) {
+            uint8_t b;
+            if (!peek_u8((const void *)cur, &b)) return false;
+            uintptr_t next = (cur | 4095) + 1;
+            if (!next || next > last) break;
+            cur = next;
+        }
+        p += n;
+        return true;
+    }
+};
+bool parse_template(const void *t, size_t limit, dlg_tpl *d, std::vector<item_tpl> *items)
 {
-    p = align4(p);
-    memset(it, 0, sizeof *it);
-    if (ex) { it->help = rd<DWORD>(p); it->exstyle = rd<DWORD>(p); it->style = rd<DWORD>(p); }
-    else { it->style = rd<DWORD>(p); it->exstyle = rd<DWORD>(p); }
-    it->x = rd<short>(p); it->y = rd<short>(p); it->cx = rd<short>(p); it->cy = rd<short>(p);
-    it->id = ex ? rd<DWORD>(p) : rd<WORD>(p);
-    const WORD *w = (const WORD *)p;
-    w = sz_or_ord(w, &it->cls, &it->cls_ord);
-    w = sz_or_ord(w, &it->title, &it->title_ord);
-    WORD extra = *w;
-    it->data = extra ? (const void *)w : nullptr;                    /* lpParam points at the size WORD, as on Windows */
-    return (const BYTE *)(w + 1) + extra;
+    if (!t || !limit || ((uintptr_t)t & 1)) return false;
+    size_t span = (size_t)(~(uintptr_t)0 - (uintptr_t)t);
+    if (limit > span) limit = span;
+    tpl_cur c{ (const BYTE *)t, (const BYTE *)t, limit };
+    memset(d, 0, sizeof *d);
+    WORD w0, w1;
+    if (!c.u16(&w0) || !c.u16(&w1)) return false;
+    if (w1 == 0xFFFF) {
+        if (w0 != 1) return false;   /* DLGTEMPLATEEX requires dlgVer == 1 */
+        d->ex = true;
+        if (!c.u32(&d->help) || !c.u32(&d->exstyle) || !c.u32(&d->style)) return false;
+    } else {
+        d->style = (DWORD)w0 | ((DWORD)w1 << 16);
+        if (!c.u32(&d->exstyle)) return false;
+    }
+    if (!c.u16(&d->count) || !c.i16(&d->x) || !c.i16(&d->y) || !c.i16(&d->cx) || !c.i16(&d->cy)) return false;
+    WORD ign;
+    if (!c.sz_or_ord(&d->menu, &d->menu_ord) || !c.sz_or_ord(&d->cls, &d->cls_ord) || !c.sz_or_ord(&d->title, &ign)) return false;
+    if (d->style & DS_SETFONT) {
+        if (!c.u16(&d->point)) return false;
+        if (d->ex) {
+            WORD ic;
+            if (!c.u16(&d->weight) || !c.u16(&ic)) return false;
+            d->italic = (BYTE)(ic & 0xFF); d->charset = (BYTE)(ic >> 8);
+        }
+        if (!c.str(&d->face)) return false;
+    }
+    if (items) { items->clear(); items->reserve(d->count < 64 ? d->count : 64); }
+    for (WORD i = 0; i < d->count; i++) {
+        if (!c.align4()) return false;
+        item_tpl it = {};
+        if (d->ex) {
+            if (!c.u32(&it.help) || !c.u32(&it.exstyle) || !c.u32(&it.style)) return false;
+        } else {
+            if (!c.u32(&it.style) || !c.u32(&it.exstyle)) return false;
+        }
+        if (!c.i16(&it.x) || !c.i16(&it.y) || !c.i16(&it.cx) || !c.i16(&it.cy)) return false;
+        if (d->ex) { if (!c.u32(&it.id)) return false; }
+        else { WORD id16; if (!c.u16(&id16)) return false; it.id = id16; }
+        if (!c.sz_or_ord(&it.cls, &it.cls_ord)) return false;
+        if (!(d->style & DS_NOFAILCREATE) && !it.cls && !it.cls_ord) return false;
+        if (!c.sz_or_ord(&it.title, &it.title_ord)) return false;
+        const BYTE *extra_at = c.p;
+        WORD extra;
+        if (!c.u16(&extra)) return false;
+        if (extra) {
+            it.data = (const void *)extra_at;   /* lpParam points at the size WORD, as on Windows */
+            if (!c.skip_bytes(extra)) return false;
+        }
+        if (items) items->push_back(it);
+    }
+    return true;
 }
 const char16_t *class_from_ordinal(WORD o)
 {
@@ -327,11 +419,11 @@ LRESULT dialog_default(HWND h, UINT m, WPARAM wp, LPARAM lp, bool ansi)
 
 INT_PTR call_dlgproc(DLGPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp) { return p ? p(h, m, wp, lp) : 0; }
 
-HWND create(HINSTANCE inst, const void *tpl, HWND owner, DLGPROC proc, LPARAM param, bool modal, bool ansi)
+HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC proc, LPARAM param, bool modal, bool ansi)
 {
-    if (!tpl) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     dlg_tpl t;
-    parse_dialog(tpl, &t);
+    std::vector<item_tpl> items;
+    if (!parse_template(tpl, limit, &t, &items)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     dialog *d = new dialog();
     d->modal = modal; d->ansi = ansi; d->owner = owner;
     d->font = create_font(t, &d->own_font);
@@ -382,10 +474,7 @@ HWND create(HINSTANCE inst, const void *tpl, HWND owner, DLGPROC proc, LPARAM pa
     if (d->font) send(h, WM_SETFONT_, (WPARAM)d->font, FALSE);
 
     /* the controls */
-    const BYTE *p = t.items;
-    for (WORD i = 0; i < t.count; i++) {
-        item_tpl it;
-        p = parse_item(p, t.ex, &it);
+    for (const item_tpl &it : items) {
         LPCWSTR icls = it.cls ? it.cls : (LPCWSTR)class_from_ordinal(it.cls_ord);
         if (!icls) icls = (LPCWSTR)(ULONG_PTR)it.cls_ord;
         WCHAR ord_title[3] = { 0xFFFF, it.title_ord, 0 };                  /* Windows passes resource titles as {0xFFFF, id} */
@@ -452,16 +541,19 @@ INT_PTR modal_loop(HWND h, HWND owner)
     return r;
 }
 
-const void *find_template(HINSTANCE inst, LPCWSTR name, bool ansi_name)
+const void *find_template(HINSTANCE inst, LPCWSTR name, bool ansi_name, size_t *size)
 {
     FN("kernel32", HANDLE (WINAPI *)(HINSTANCE, LPCWSTR, LPCWSTR), FindResourceW);
     FN("kernel32", HANDLE (WINAPI *)(HINSTANCE, LPCSTR, LPCSTR), FindResourceA);
     FN("kernel32", HANDLE (WINAPI *)(HINSTANCE, HANDLE), LoadResource);
     FN("kernel32", void *(WINAPI *)(HANDLE), LockResource);
+    FN("kernel32", DWORD (WINAPI *)(HINSTANCE, HANDLE), SizeofResource);
     HANDLE res = ansi_name ? FindResourceA_(inst, (LPCSTR)name, (LPCSTR)(ULONG_PTR)5) : FindResourceW_(inst, name, (LPCWSTR)(ULONG_PTR)5 /* RT_DIALOG */);
     if (!res) { tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */); return nullptr; }
     HANDLE g = LoadResource_(inst, res);
-    return g ? LockResource_(g) : nullptr;
+    if (!g) return nullptr;
+    if (size) *size = (size_t)SizeofResource_(inst, res);
+    return LockResource_(g);
 }
 
 } // namespace
@@ -487,26 +579,26 @@ extern const void *const tt_defdlgproc_w = (const void *)tt_DefDlgProcW;
 extern const void *const tt_defdlgproc_a = (const void *)tt_DefDlgProcA;
 
 static WINAPI HWND tt_CreateDialogIndirectParamW(HINSTANCE inst, const void *tpl, HWND owner, DLGPROC proc, LPARAM param)
-{ return create(inst, tpl, owner, proc, param, false, false); }
+{ return create(inst, tpl, SIZE_MAX, owner, proc, param, false, false); }
 static WINAPI HWND tt_CreateDialogIndirectParamA(HINSTANCE inst, const void *tpl, HWND owner, DLGPROC proc, LPARAM param)
-{ return create(inst, tpl, owner, proc, param, false, true); }
+{ return create(inst, tpl, SIZE_MAX, owner, proc, param, false, true); }
 static WINAPI HWND tt_CreateDialogIndirectParamAorW(HINSTANCE inst, const void *tpl, HWND owner, DLGPROC proc, LPARAM param, DWORD flags)
-{ return create(inst, tpl, owner, proc, param, false, !(flags & 2)); }
+{ return create(inst, tpl, SIZE_MAX, owner, proc, param, false, !(flags & 2)); }
 static WINAPI HWND tt_CreateDialogParamW(HINSTANCE inst, LPCWSTR name, HWND owner, DLGPROC proc, LPARAM param)
-{ const void *t = find_template(inst, name, false); return t ? create(inst, t, owner, proc, param, false, false) : nullptr; }
+{ size_t sz = 0; const void *t = find_template(inst, name, false, &sz); return t ? create(inst, t, sz, owner, proc, param, false, false) : nullptr; }
 static WINAPI HWND tt_CreateDialogParamA(HINSTANCE inst, LPCSTR name, HWND owner, DLGPROC proc, LPARAM param)
-{ const void *t = find_template(inst, (LPCWSTR)name, true); return t ? create(inst, t, owner, proc, param, false, true) : nullptr; }
+{ size_t sz = 0; const void *t = find_template(inst, (LPCWSTR)name, true, &sz); return t ? create(inst, t, sz, owner, proc, param, false, true) : nullptr; }
 
 static WINAPI INT_PTR tt_DialogBoxIndirectParamW(HINSTANCE inst, const void *tpl, HWND owner, DLGPROC proc, LPARAM param)
 {
     if (owner && !is_window(owner)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return -1; }
-    HWND h = create(inst, tpl, owner, proc, param, true, false);
+    HWND h = create(inst, tpl, SIZE_MAX, owner, proc, param, true, false);
     return h ? modal_loop(h, owner) : -1;
 }
 static WINAPI INT_PTR tt_DialogBoxIndirectParamA(HINSTANCE inst, const void *tpl, HWND owner, DLGPROC proc, LPARAM param)
 {
     if (owner && !is_window(owner)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return -1; }
-    HWND h = create(inst, tpl, owner, proc, param, true, true);
+    HWND h = create(inst, tpl, SIZE_MAX, owner, proc, param, true, true);
     return h ? modal_loop(h, owner) : -1;
 }
 static WINAPI INT_PTR tt_DialogBoxIndirectParamAorW(HINSTANCE inst, const void *tpl, HWND owner, DLGPROC proc, LPARAM param, DWORD flags)
@@ -514,14 +606,20 @@ static WINAPI INT_PTR tt_DialogBoxIndirectParamAorW(HINSTANCE inst, const void *
 static WINAPI INT_PTR tt_DialogBoxParamW(HINSTANCE inst, LPCWSTR name, HWND owner, DLGPROC proc, LPARAM param)
 {
     if (owner && !is_window(owner)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return -1; }
-    const void *t = find_template(inst, name, false);
-    return t ? tt_DialogBoxIndirectParamW(inst, t, owner, proc, param) : -1;
+    size_t sz = 0;
+    const void *t = find_template(inst, name, false, &sz);
+    if (!t) return -1;
+    HWND h = create(inst, t, sz, owner, proc, param, true, false);
+    return h ? modal_loop(h, owner) : -1;
 }
 static WINAPI INT_PTR tt_DialogBoxParamA(HINSTANCE inst, LPCSTR name, HWND owner, DLGPROC proc, LPARAM param)
 {
     if (owner && !is_window(owner)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return -1; }
-    const void *t = find_template(inst, (LPCWSTR)name, true);
-    return t ? tt_DialogBoxIndirectParamA(inst, t, owner, proc, param) : -1;
+    size_t sz = 0;
+    const void *t = find_template(inst, (LPCWSTR)name, true, &sz);
+    if (!t) return -1;
+    HWND h = create(inst, t, sz, owner, proc, param, true, true);
+    return h ? modal_loop(h, owner) : -1;
 }
 
 /* modal: the loop ends and returns result; modeless: just hidden (DestroyWindow ends it) */
@@ -644,6 +742,13 @@ static WINAPI BOOL tt_MapDialogRect(HWND h, RECT *r)
     r->left = dlu_x(d, r->left); r->right = dlu_x(d, r->right);
     r->top = dlu_y(d, r->top); r->bottom = dlu_y(d, r->bottom);
     return TRUE;
+}
+
+/* fault-safe, bounds-checked check of a DLGTEMPLATE/DLGTEMPLATEEX (for callers with a known block size) */
+bool tt_dialog_template_valid(const void *tpl, size_t limit)
+{
+    dlg_tpl d;
+    return parse_template(tpl, limit, &d, nullptr);
 }
 
 /* the "#32770" dialog class for controls.cpp's tt_system_class_proc */
