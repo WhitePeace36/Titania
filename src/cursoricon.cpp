@@ -267,23 +267,29 @@ const BYTE *resource(HMODULE m, LPCWSTR name, LPCWSTR type, DWORD *size)
 /* a whole RIFF ACON: the frames (embedded .ico/.cur), the step sequence and the step times
  * (jiffies of 1/60 s: the "rate" chunk, else the header's display rate) */
 struct ani_info { std::vector<std::pair<const BYTE *, size_t>> frames; std::vector<int> seq, rate; int steps = 0, disp = 10; };
+/* Offsets in 64 bits and lengths checked against what is left: a corrupt chunk length near 4 GiB wrapped the
+ * 32-bit offsets on i386 (bug: LoadCursorFromFile looped forever or read past the file), and an anih chunk cut by
+ * the end of the file was read past it on every architecture. Windows fails to load such cursors. */
 bool ani_parse(const BYTE *d, size_t n, ani_info *a)
 {
     if (n < 12 || memcmp(d, "RIFF", 4) || memcmp(d + 8, "ACON", 4)) return false;
-    for (size_t p = 12; p + 8 <= n;) {
+    for (uint64_t p = 12; p + 8 <= n;) {
         DWORD len = *(const DWORD *)(d + p + 4);
-        size_t body = p + 8, end = body + len < n ? body + len : n;
-        if (!memcmp(d + p, "anih", 4) && len >= 36) { a->steps = (int)*(const DWORD *)(d + body + 8); a->disp = (int)*(const DWORD *)(d + body + 28); }
-        else if (!memcmp(d + p, "rate", 4)) for (size_t q = body; q + 4 <= end; q += 4) a->rate.push_back((int)*(const DWORD *)(d + q));
-        else if (!memcmp(d + p, "seq ", 4)) for (size_t q = body; q + 4 <= end; q += 4) a->seq.push_back((int)*(const DWORD *)(d + q));
-        else if (!memcmp(d + p, "LIST", 4) && len >= 4 && !memcmp(d + body, "fram", 4)) {
-            for (size_t q = body + 4; q + 8 <= end;) {
+        uint64_t body = p + 8, end = body + len < n ? body + len : n;
+        if (!memcmp(d + p, "anih", 4) && len >= 36) {
+            if (end - body < 36) return false;   /* cut short */
+            a->steps = (int)*(const DWORD *)(d + body + 8); a->disp = (int)*(const DWORD *)(d + body + 28);
+        }
+        else if (!memcmp(d + p, "rate", 4)) for (uint64_t q = body; q + 4 <= end; q += 4) a->rate.push_back((int)*(const DWORD *)(d + q));
+        else if (!memcmp(d + p, "seq ", 4)) for (uint64_t q = body; q + 4 <= end; q += 4) a->seq.push_back((int)*(const DWORD *)(d + q));
+        else if (!memcmp(d + p, "LIST", 4) && len >= 4 && end - body >= 4 && !memcmp(d + body, "fram", 4)) {
+            for (uint64_t q = body + 4; q + 8 <= end;) {
                 DWORD l2 = *(const DWORD *)(d + q + 4);
-                if (!memcmp(d + q, "icon", 4) && q + 8 + l2 <= end) a->frames.push_back({ d + q + 8, l2 });
-                q += 8 + l2 + (l2 & 1);
+                if (!memcmp(d + q, "icon", 4) && q + 8 + l2 <= end) a->frames.push_back({ d + q + 8, (size_t)l2 });
+                q += 8 + (uint64_t)l2 + (l2 & 1);
             }
         }
-        p += 8 + len + (len & 1);
+        p += 8 + (uint64_t)len + (len & 1);
     }
     return !a->frames.empty();
 }
@@ -310,6 +316,11 @@ HICON from_ani(const ani_info &a, bool icon, int cx, int cy, UINT flags)
         drop_temp(h);
     }
     int steps = a.steps > 0 ? a.steps : (int)(a.seq.empty() ? a.frames.size() : a.seq.size());
+    /* a step count from the header beyond the sequence and the frames shows frame 0 at the header's rate: at most as
+     * many steps as there is data for (bug: anih's 0x7FFFFFFF steps allocated 2^31 entries) */
+    int most = (int)(a.seq.size() > a.frames.size() ? a.seq.size() : a.frames.size());
+    if (a.rate.size() > (size_t)most) most = (int)a.rate.size();
+    if (steps > most) steps = most;
     for (int i = 0; i < steps; i++) {
         int f = i < (int)a.seq.size() ? a.seq[(size_t)i] : i;
         if (f < 0 || f >= (int)o->frames.size()) f = 0;
@@ -336,7 +347,7 @@ HICON from_file_data(const BYTE *d, size_t n, bool icon, int cx, int cy, UINT fl
     const icondirentry *e = (const icondirentry *)(dir + 1);
     int wcx = cx ? cx : metric(icon ? 11 : 13), wcy = cy ? cy : metric(icon ? 12 : 14);
     int best = pick_entry(e, dir->count, wcx, wcy, !icon, flags & LR_MONOCHROME);
-    if (best < 0 || (size_t)e[best].offset + e[best].bytes > n) { tt_set_last_error(ERROR_INVALID_DATA_); return nullptr; }
+    if (best < 0 || e[best].offset > n || e[best].bytes > n - e[best].offset)   /* no 32-bit wrap (i386) */ { tt_set_last_error(ERROR_INVALID_DATA_); return nullptr; }
     icon_obj *o = new icon_obj();
     o->is_icon = icon;
     if (!decode_image(d + e[best].offset, e[best].bytes, o)) { delete o; tt_set_last_error(ERROR_INVALID_DATA_); return nullptr; }

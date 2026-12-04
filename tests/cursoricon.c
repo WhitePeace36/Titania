@@ -226,6 +226,86 @@ static void test_draw(void)
     SelectObject(dc, old); DeleteDC(dc); DeleteObject(target); DeleteObject(green);
 }
 
+/* corrupt .ani/.ico files: bounds checked without 32-bit wrap (i386) and against the end of the file */
+static DWORD read_whole(const char *name, BYTE *buf, DWORD cap)
+{
+    HANDLE f = CreateFileA(name, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    DWORD got = 0;
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    ReadFile(f, buf, cap, &got, NULL);
+    CloseHandle(f);
+    return got;
+}
+static void write_whole(const char *name, const BYTE *buf, DWORD n)
+{
+    HANDLE f = CreateFileA(name, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD put = 0;
+    WriteFile(f, buf, n, &put, NULL);
+    CloseHandle(f);
+}
+static void test_corrupt_files(void)
+{
+    static BYTE ani[16384], buf[16384 + 64];
+    DWORD n = read_whole("test.ani", ani, sizeof ani);
+    CHECK(n > 100 && n < sizeof ani && !memcmp(ani + 12, "anih", 4));
+    if (n <= 100 || n >= sizeof ani) return;
+    typedef HCURSOR (WINAPI *gcfi_t)(HCURSOR, DWORD, DWORD, DWORD *, DWORD *);
+    gcfi_t gcfi = (gcfi_t)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetCursorFrameInfo");
+    DWORD rate, steps;
+    ICONINFO ii;
+    /* a second anih chunk of 36 bytes cut by the end of the file after 8 (bug: read past the end): not a cursor */
+    memcpy(buf, ani, n);
+    memcpy(buf + n, "anih\x24\0\0\0\x24\0\0\0\x02\0\0\0", 16);
+    write_whole("cut.ani", buf, n + 16);
+    CHECK(LoadCursorFromFileA("cut.ani") == NULL);
+    /* a chunk whose length nearly wraps 32 bits (bug: on i386 the offset came back to the same chunk, endless loop) */
+    memcpy(buf, ani, n);
+    memcpy(buf + n, "junk\xf8\xff\xff\xff\0\0\0\0", 12);
+    write_whole("wrap.ani", buf, n + 12);
+    HCURSOR c = LoadCursorFromFileA("wrap.ani");
+    CHECK(c && GetIconInfo(c, &ii) && ii.xHotspot == 3);   /* the chunks before it are whole */
+    if (c) { DeleteObject(ii.hbmMask); DestroyCursor(c); }
+    /* the same inside the frame list: an icon chunk claiming nearly 4 GiB */
+    memcpy(buf, ani, n);
+    BYTE *list = NULL;
+    for (DWORD i = 12; i + 12 <= n; i++) if (!memcmp(buf + i, "LIST", 4) && !memcmp(buf + i + 8, "fram", 4)) { list = buf + i; break; }
+    CHECK(list != NULL);
+    if (list) {
+        DWORD huge = 0xFFFFFFF8;
+        memcpy(list + 16, &huge, 4);   /* the first icon's length */
+        write_whole("wrap2.ani", buf, n);
+        CHECK(LoadCursorFromFileA("wrap2.ani") == NULL);   /* no frame left */
+    }
+    /* anih with 0x7FFFFFFF steps and no sequence (bug: 2^31 steps allocated): as many steps as frames */
+    memcpy(buf, ani, n);
+    DWORD many = 0x7FFFFFFF;
+    memcpy(buf + 20 + 8, &many, 4);
+    write_whole("steps.ani", buf, n);
+    c = LoadCursorFromFileA("steps.ani");
+    CHECK(c && gcfi && gcfi(c, 0, 0, &rate, &steps) == c && steps == 2);
+    if (c) DestroyCursor(c);
+    /* an .ico entry at offset 0xFFFFFF00 of 0x200 bytes (bug: the sum wrapped to 0x100 on i386, decoded far out of bounds) */
+    n = read_whole("test.ico", buf, sizeof buf);
+    CHECK(n > 6 + 16 * 3);
+    WORD count = *(WORD *)(buf + 4);
+    for (WORD i = 0; i < count; i++) { DWORD off = 0xFFFFFF00, bytes = 0x200; memcpy(buf + 6 + 16 * i + 8, &bytes, 4); memcpy(buf + 6 + 16 * i + 12, &off, 4); }
+    write_whole("wrap.ico", buf, n);
+    SetLastError(0xdeadbeef);
+    CHECK(LoadImageA(NULL, "wrap.ico", IMAGE_ICON, 0, 0, LR_LOADFROMFILE) == NULL);
+    /* an entry ending exactly at the end of the file still loads; one byte more does not */
+    n = read_whole("test.ico", buf, sizeof buf);
+    DWORD off16, bytes16;
+    memcpy(&bytes16, buf + 6 + 8, 4); memcpy(&off16, buf + 6 + 12, 4);
+    CHECK(off16 + bytes16 <= n);
+    write_whole("exact.ico", buf, off16 + bytes16);
+    HICON i16 = LoadImageA(NULL, "exact.ico", IMAGE_ICON, 16, 16, LR_LOADFROMFILE);
+    CHECK(i16 != NULL);
+    if (i16) DestroyIcon(i16);
+    write_whole("exact.ico", buf, off16 + bytes16 - 1);
+    CHECK(LoadImageA(NULL, "exact.ico", IMAGE_ICON, 16, 16, LR_LOADFROMFILE) == NULL);
+    DeleteFileA("cut.ani"); DeleteFileA("wrap.ani"); DeleteFileA("wrap2.ani"); DeleteFileA("steps.ani"); DeleteFileA("wrap.ico"); DeleteFileA("exact.ico");
+}
+
 static void test_load(void)
 {
     ICONINFO ii;
@@ -312,6 +392,7 @@ int main(void)
     test_copy_destroy(c);
     test_draw();
     test_load();
+    test_corrupt_files();
     if (!fails) printf("CURSORICON OK\n");
     return fails;
 }
