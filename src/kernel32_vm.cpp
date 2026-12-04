@@ -36,6 +36,7 @@ int tt_vm_gen_fd(void)
     return r;
 }
 
+static bool region_in_fault;   /* (mem_lock) a pick-up in the fault handler (rview_fault): no realloc in region_insert */
 static int win_to_prot(DWORD p)
 {
     /* PAGE_GUARD: no access until the first touch has been reported (tt_vm_fault lifts it) */
@@ -53,7 +54,9 @@ static int win_to_prot(DWORD p)
 
 static void region_insert(region r)
 {
-    if (nregions == capregions) { capregions = capregions ? capregions * 2 : 256; regions = ((region*)realloc(regions, sizeof(region) * capregions)); }
+    /* grown with 3 slots to spare (a reserve view's pick-up in the fault handler splits one region in three and
+     * must not reallocate there, rview_fault) */
+    if (nregions == capregions || (!region_in_fault && nregions + 3 >= capregions)) { capregions = capregions ? capregions * 2 : 256; regions = ((region*)realloc(regions, sizeof(region) * capregions)); }
     int lo = 0, hi = nregions;   /* after the last region that starts at or below r */
     while (lo < hi) { int m = (lo + hi) / 2; if (regions[m].base <= r.base) lo = m + 1; else hi = m; }
     memmove(&regions[lo + 1], &regions[lo], sizeof(region) * (nregions - lo));
@@ -293,6 +296,7 @@ extern "C" void *tt_stack_zone_return(tt_thread *t, void **addr)
  *      tt_stack_zone_open (the program's code: STATUS_STACK_OVERFLOW) or tt_stack_zone_host (the runtime's)
  *   3  the page is accessible by now (another thread used the guard up first): the access is retried
  *   0  anything else */
+static bool rview_fault(void *addr, int write);
 extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write)
 {
     if (__atomic_load_n(&vm_guards, __ATOMIC_RELAXED) && __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) != pthread_self()) {
@@ -313,6 +317,11 @@ extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write)
         }
     }
     if (t && t->stack_guard && (uint8_t *)addr >= (uint8_t *)t->stack_guard && (uint8_t *)addr < (uint8_t *)t->stack_guard_end) return 2;
+    if (rview_fault(addr, write)) {   /* committed through another view of the section; retried, not forever */
+        static __thread uintptr_t last; static __thread int n;
+        if (last != ((uintptr_t)addr | (uintptr_t)write)) { last = (uintptr_t)addr | (uintptr_t)write; n = 0; }
+        if (++n <= 3) return 3;
+    }
     return 0;
 }
 
@@ -372,11 +381,176 @@ void tt_memory_register(void *base, size_t size, DWORD prot, DWORD type, void *a
     region_insert((region){ ((uint8_t*)base), ((uint8_t*)alloc_base), size, prot, type, type == MEM_IMAGE ? 0x80u : prot, MEM_COMMIT });
     mem_lock_leave();
 }
+/* views of a SEC_RESERVE section (pagefile-backed, not named): their pages start reserved, VirtualAlloc(MEM_COMMIT)
+ * commits them in the section, and every view of it sees them committed: a view mapped later at once, one mapped
+ * before at its first touch (tt_vm_fault), VirtualQuery or VirtualProtect. The section's commit state (rsec: a
+ * bitmap and a generation bumped by every commit) belongs to the section object: file_map.cpp creates it with the
+ * object, the object and each view hold a reference (file.cpp drops the object's), so committed pages stay
+ * committed while the section lives, views or not, as on Windows. A section handed to another process (spawn.cpp)
+ * counts as all committed from then on: the other process does not see this bitmap. Committed pages get the view's
+ * own protection (FILE_MAP_EXECUTE: executable). Each committed run is a host mapping of its own (mprotect splits
+ * the view): sparse commits on a big section count toward vm.max_map_count, as VirtualAlloc's do. Bugs: such views
+ * came out committed and writable; then (review 247) an executable view's picked-up pages were not executable, and
+ * commit was rebuilt from the data file after the last view was unmapped (committed pages never written came back
+ * reserved). (mem_lock; the fault path's first look at nrviews is unlocked) */
+struct rsec { uint64_t pages; uint64_t *bits; uint64_t gen; int refs; bool shared; };
+struct reserve_view { uint8_t *base; size_t size; uint64_t off; DWORD prot; rsec *sec; uint64_t seen_gen; };
+static reserve_view *rviews; static int nrviews, caprviews;
+static int rview_find(const void *a)
+{
+    for (int k = 0; k < nrviews; k++) if ((const uint8_t *)a >= rviews[k].base && (const uint8_t *)a < rviews[k].base + rviews[k].size) return k;
+    return -1;
+}
+/* the first page in [pg, end) that is committed in the section (set) or not (!set); end when none is */
+static uint64_t rsec_next(const rsec *s, uint64_t pg, uint64_t end, bool set)
+{
+    if (s->shared) return set ? pg : end;
+    while (pg < end) {
+        if (pg >= s->pages) return set ? end : pg;
+        uint64_t w = s->bits[pg >> 6];
+        if (!set) w = ~w;
+        w >>= pg & 63;
+        if (w) { uint64_t r = pg + (uint64_t)__builtin_ctzll(w); return r < end ? r : end; }
+        pg = (pg | 63) + 1;
+    }
+    return end;
+}
+/* a SEC_RESERVE section's commit state for a section of size bytes, one reference (NULL: no memory) */
+void *tt_memory_section_new(uint64_t size)
+{
+    uint64_t pages = (size + 0xFFF) >> 12, words = (pages + 63) >> 6;
+    if (words > SIZE_MAX / 8) return nullptr;
+    rsec *s = (rsec *)calloc(1, sizeof *s);
+    uint64_t *bits = s ? (uint64_t *)calloc((size_t)words + 1, 8) : nullptr;
+    if (!bits) { free(s); return nullptr; }
+    *s = (rsec){ pages, bits, 1, 1, false };
+    return s;
+}
+static void rsec_put_locked(rsec *s) { if (s && !--s->refs) { free(s->bits); free(s); } }
+void tt_memory_section_put(void *sec)
+{
+    if (!sec) return;
+    mem_lock_enter();
+    rsec_put_locked((rsec *)sec);
+    mem_lock_leave();
+}
+/* the committed pages of reserved [a, a+len) in reserve view k (inside it): accessible with the view's protection
+ * and MEM_COMMIT in the table; true when any were */
+static bool rview_pick_up(int k, uint8_t *a, size_t len)
+{
+    const reserve_view &v = rviews[k];
+    bool any = false;
+    uint64_t first = (v.off + (uint64_t)(a - v.base)) >> 12, end = first + ((len + 0xFFF) >> 12);
+    for (uint64_t p = rsec_next(v.sec, first, end, true); p < end; p = rsec_next(v.sec, p, end, true)) {
+        uint64_t q = rsec_next(v.sec, p, end, false);
+        uint8_t *pa = a + ((p - first) << 12);
+        size_t l = (size_t)((q - p) << 12);
+        if (mprotect(pa, l, win_to_prot(v.prot)) == 0) {
+            region_set(pa, l, v.prot, MEM_COMMIT);
+            any = true;
+        }
+        p = q;
+    }
+    return any;
+}
+/* reserve view k catches up with what other views committed since it last looked (VirtualQuery, VirtualProtect):
+ * only when the section's generation moved, no rescan per call */
+static void rview_sync(int k)
+{
+    reserve_view &v = rviews[k];
+    if (v.seen_gen == v.sec->gen) return;
+    v.seen_gen = v.sec->gen;
+    for (uint8_t *cur = v.base, *end = v.base + v.size; cur < end; ) {
+        int i = region_find(cur);
+        if (i < 0) break;
+        uint8_t *re = regions[i].base + regions[i].size;
+        if (re > end) re = end;
+        if (regions[i].state == MEM_RESERVE) rview_pick_up(k, cur, (size_t)(re - cur));
+        cur = re;
+    }
+}
+/* region i (holding a) after the reserve view it may lie in caught up (rview_sync): its index now */
+static int rview_sync_at(const void *a, int i)
+{
+    if (i < 0 || regions[i].type != 0x40000 /* MEM_MAPPED */ || !nrviews) return i;
+    int k = rview_find(a);
+    if (k < 0 || rviews[k].seen_gen == rviews[k].sec->gen) return i;
+    rview_sync(k);
+    return region_find(a);
+}
+/* commit [a, a+len) of reserve view k in the section */
+static void rview_commit(int k, uint8_t *a, size_t len)
+{
+    reserve_view &v = rviews[k];
+    rsec *s = v.sec;
+    uint64_t lo = (v.off + (uint64_t)(a - v.base)) >> 12, hi = lo + ((len + 0xFFF) >> 12);
+    if (hi > s->pages) hi = s->pages;
+    while (lo < hi) {
+        if (!(lo & 63) && hi - lo >= 64) { s->bits[lo >> 6] = ~0ull; lo += 64; }
+        else { s->bits[lo >> 6] |= 1ull << (lo & 63); lo++; }
+    }
+    bool current = v.seen_gen == s->gen;   /* this view has its own commits already: no rescan for them */
+    s->gen++;
+    if (current) v.seen_gen = s->gen;
+}
+/* a view [base, base+size) of a SEC_RESERVE section (sec: tt_memory_section_new), mapped PROT_NONE at off with the
+ * view's protection prot */
+void tt_memory_register_reserved(void *base, size_t size, DWORD prot, void *sec, uint64_t off)
+{
+    vm_change changed_;   /* (when it returns) */
+    mem_lock_enter();
+    region_carve((uint8_t *)base, size);
+    region_insert((region){ (uint8_t *)base, (uint8_t *)base, size, 0, 0x40000 /* MEM_MAPPED */, prot, MEM_RESERVE });
+    rsec *s = (rsec *)sec;
+    if (nrviews == caprviews) {
+        int cap = caprviews ? caprviews * 2 : 16;
+        if (reserve_view *nv = (reserve_view *)realloc(rviews, sizeof(reserve_view) * cap)) { rviews = nv; caprviews = cap; }
+    }
+    if (nrviews < caprviews) {
+        s->refs++;
+        rviews[nrviews] = (reserve_view){ (uint8_t *)base, size, off, prot, s, s->gen };
+        __atomic_store_n(&nrviews, nrviews + 1, __ATOMIC_RELEASE);
+        rview_pick_up(nrviews - 1, (uint8_t *)base, size);
+    } else if (mprotect(base, size, win_to_prot(prot)) == 0) region_set((uint8_t *)base, size, prot, MEM_COMMIT);   /* no memory: committed, as before */
+    mem_lock_leave();
+}
+/* a SEC_RESERVE section handed to another process (spawn.cpp): all of it committed from now on */
+void tt_memory_section_shared(void *sec)
+{
+    if (!sec) return;
+    mem_lock_enter();
+    ((rsec *)sec)->shared = true;
+    ((rsec *)sec)->gen++;
+    mem_lock_leave();
+}
+/* the touch of a page of a reserve view (fault handler): true when the access may be retried, the page now committed
+ * (another view committed it since) with a protection that allows it. Not for any committed page: a write to a
+ * read-only or no-access one is the program's access violation at once (as the guard path's check). The pick-up
+ * splits at most one region into three: region_insert keeps that slack, so the handler never reallocates. */
+static bool rview_fault(void *addr, int write)
+{
+    if (!__atomic_load_n(&nrviews, __ATOMIC_ACQUIRE) || __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) == pthread_self()) return false;
+    mem_lock_enter();
+    uint8_t *pg = (uint8_t *)((uintptr_t)addr & ~(uintptr_t)0xFFF);
+    int k = rview_find(pg), i = k >= 0 ? region_find(pg) : -1;
+    if (i >= 0 && regions[i].state == MEM_RESERVE) {
+        region_in_fault = true;
+        if (rview_pick_up(k, pg, 0x1000)) i = region_find(pg);
+        region_in_fault = false;
+    }
+    DWORD acc = i >= 0 && regions[i].state == MEM_COMMIT && !(regions[i].prot & 0x100) ? regions[i].prot & 0xFF : 0x01;
+    bool ok = acc != 0x01 && (!write || acc == 0x04 || acc == 0x08 || acc == 0x40 || acc == 0x80);
+    mem_lock_leave();
+    return ok;
+}
 void tt_memory_unregister(void *base)
 {
     vm_change changed_;   /* (when it returns) */
     mem_lock_enter();
     uint8_t *ab = ((uint8_t*)base);
+    for (int k = 0; k < nrviews; )
+        if (rviews[k].base == ab) { rsec_put_locked(rviews[k].sec); rviews[k] = rviews[nrviews - 1]; __atomic_store_n(&nrviews, nrviews - 1, __ATOMIC_RELEASE); }
+        else k++;
     for (int i = 0; i < nregions; ) if (regions[i].alloc_base == ab) { memmove(&regions[i], &regions[i + 1], sizeof(region) * (nregions - i - 1)); nregions--; } else i++;
     mem_lock_leave();
 }
@@ -687,9 +861,17 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
         int i = region_find(a);
         size = (((uintptr_t)addr + bytes + 0xFFF) & ~0xFFFul) - (uintptr_t)a;   /* the pages the range touches (bug: an address inside a page lost the last one) */
         if (i < 0 || !range_in_allocation(i, a, size, false)) { mem_lock_leave(); *err = (487 /* ERROR_INVALID_ADDRESS */); return NULL; }
+        /* a view's pages: at most the view's access (FILE_MAP_READ: no write, no FILE_MAP_EXECUTE: no execute).
+         * Windows: STATUS_INVALID_PAGE_PROTECTION, ERROR_INVALID_PARAMETER. Bug: PAGE_READWRITE made a shared
+         * read-only view writable. */
+        if (regions[i].type == 0x40000 /* MEM_MAPPED */ && !(type & MEM_RESET) && (win_to_prot(prot & 0xFF) & ~win_to_prot(regions[i].alloc_prot & 0xFF))) {
+            mem_lock_leave(); *err = ERROR_INVALID_PARAMETER; return NULL;
+        }
+        int k = regions[i].type == 0x40000 /* MEM_MAPPED */ && !(type & MEM_RESET) ? rview_find(a) : -1;
         if (type & MEM_RESET) { madvise(a, size, MADV_DONTNEED); res = a; }
         else if (mprotect(a, size, win_to_prot(prot)) == 0) {
             res = a;
+            if (k >= 0) rview_commit(k, a, size);
             region_set(a, size, prot, MEM_COMMIT);   /* the range may span regions split earlier */
         }
     } else res = alloc_new_locked(addr ? (void *)((uintptr_t)addr & ~0xFFFFul) : NULL, size, type, prot, 0, 0, 0x10000);
@@ -971,6 +1153,7 @@ DWORD tt_virtual_protect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
         TT_TRACE("VirtualProtect(%p, %#zx) on host memory: %#x -> %#x%s\n", addr, size, cur, np, guard ? " guard" : "");
         return 0;
     }
+    i = rview_sync_at(a, i);   /* pages another view of a SEC_RESERVE section committed are committed here (bug: ERROR_INVALID_ADDRESS) */
     /* Windows: the range lies in one allocation and is committed (ERROR_INVALID_ADDRESS), PAGE_GUARD does not go
      * with PAGE_NOACCESS, and the old protection must have somewhere to go (ERROR_NOACCESS) */
     DWORD bad = !old ? 998 /* ERROR_NOACCESS */ : (prot & 0x100) && (prot & 0xFF) == 0x01 ? ERROR_INVALID_PARAMETER :
@@ -1147,6 +1330,7 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
     tt_lazy_export_dir(addr, 1);   /* not "no access" for a builtin's export directory that was never read */
     mem_lock_enter();
     int i = region_find(addr);
+    i = rview_sync_at(addr, i);   /* pages of a SEC_RESERVE view that another view committed since: committed here too */
     if (i >= 0) {
         /* Windows: from the page asked about to the end of the run of pages with the same attributes in this
          * allocation. Bug: the table's entry was reported: its start as BaseAddress, and one piece of a run

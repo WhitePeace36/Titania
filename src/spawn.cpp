@@ -101,7 +101,9 @@ bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *p
         break;
     }
     case TT_OBJ_MAPPING:
-        e->a = o->u.mapping.size; e->b = o->u.mapping.prot;
+        /* a SEC_RESERVE section: the receiver's views all committed, this process's from now on too (kernel32_vm.cpp) */
+        e->a = o->u.mapping.size; e->b = o->u.mapping.prot & ~0x4000000u;
+        tt_memory_section_shared(o->u.mapping.rsec);
         if (o->u.mapping.held && !o->name_released) {   /* a file-backed named section: the file and a hold of its own (shobj.cpp) */
             int b = tt_named_section_bundle(o->u.mapping.fd, o->u.mapping.hold);
             if (b >= 0) { e->flags = 0x20; *fd_out = fcntl(b, F_DUPFD_CLOEXEC, 1024); close(b); return *fd_out >= 0; }

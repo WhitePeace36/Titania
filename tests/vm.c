@@ -1385,6 +1385,377 @@ static void test_named_prot(void)
     CloseHandle(o2); CloseHandle(r);
 }
 
+/* ---- SEC_RESERVE sections: views start reserved (review 240, topic 247) ----
+ * Bug: every view of a SEC_RESERVE section came out committed and read-write: VirtualQuery said MEM_COMMIT, and a
+ * touch of a page nobody committed went through instead of raising an access violation. Windows: the view's pages
+ * are reserved until VirtualAlloc(MEM_COMMIT) commits them in the section; then every view sees them committed. */
+static int reserve_query(const void *p, DWORD *state, DWORD *prot, SIZE_T *size, DWORD *aprot)
+{
+    MEMORY_BASIC_INFORMATION m;
+    memset(&m, 0xCC, sizeof m);
+    if (VirtualQuery(p, &m, sizeof m) != sizeof m) return 0;
+    *state = m.State; *prot = m.Protect; *size = m.RegionSize; *aprot = m.AllocationProtect;
+    return m.Type == MEM_MAPPED && m.AllocationBase != NULL;
+}
+static int reserve_child(const char *hs)   /* another process with the parent's section inherited: page 1 holds 0x5A */
+{
+    HANDLE h = (HANDLE)(ULONG_PTR)strtoull(hs, NULL, 16);
+    BYTE *v = MapViewOfFile(h, FILE_MAP_WRITE, 0, 0, 0);
+    if (!v) return 1;
+    DWORD st, pr, ap; SIZE_T sz;
+    /* its views: committed (the commit state is the creator's), the data the parent committed there */
+    if (!reserve_query(v, &st, &pr, &sz, &ap) || st != MEM_COMMIT || pr != PAGE_READWRITE || sz != 0x4000) return 2;
+    if (v[0x1000] != 0x5A || v[0] != 0) return 3;
+    v[0x2000] = 0x77;   /* for the parent to see */
+    UnmapViewOfFile(v);
+    return 42;
+}
+static void test_sec_reserve(const char *self)
+{
+    DWORD st, pr, ap; SIZE_T sz;
+    HANDLE s = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_RESERVE, 0, 0x30000, NULL);
+    CHECK(s != NULL);
+    if (!s) return;
+    BYTE *a = MapViewOfFile(s, FILE_MAP_WRITE, 0, 0, 0), *b = MapViewOfFile(s, FILE_MAP_READ, 0, 0, 0);
+    BYTE *d = MapViewOfFile(s, FILE_MAP_WRITE, 0, 0x10000, 0x10000);
+    CHECK(a && b && d);
+    if (!a || !b || !d) return;
+    /* reserved: no protection, the view's own as allocation protection, the whole view one region */
+    CHECK(reserve_query(a, &st, &pr, &sz, &ap));
+    CHECK_EQ(st, MEM_RESERVE); CHECK_EQ(pr, 0); CHECK_EQ(sz, 0x30000); CHECK_EQ(ap, PAGE_READWRITE);
+    CHECK(reserve_query(b + 0x2FFFF, &st, &pr, &sz, &ap) && st == MEM_RESERVE && ap == PAGE_READONLY);
+    CHECK(IsBadReadPtr(a, 1) && IsBadReadPtr(a + 0x2FFFF, 1) && IsBadWritePtr(a + 0x10000, 1));
+    SetLastError(0xdeadbeef);   /* reserved pages take no protection change: STATUS_NOT_COMMITTED */
+    CHECK(!VirtualProtect(a, 0x1000, PAGE_READONLY, &pr) && GetLastError() == ERROR_INVALID_ADDRESS);
+    SetLastError(0xdeadbeef);   /* a commit past the end of the view: not in this allocation */
+    CHECK(!VirtualAlloc(a + 0x2F000, 0x2000, MEM_COMMIT, PAGE_READWRITE) && GetLastError() == ERROR_INVALID_ADDRESS);
+    CHECK(reserve_query(a + 0x2F000, &st, &pr, &sz, &ap) && st == MEM_RESERVE);
+    /* one byte in the middle of a page commits that page, only it */
+    CHECK(VirtualAlloc(a + 0x10800, 1, MEM_COMMIT, PAGE_READWRITE) == a + 0x10000);
+    CHECK(reserve_query(a + 0x10000, &st, &pr, &sz, &ap));
+    CHECK_EQ(st, MEM_COMMIT); CHECK_EQ(pr, PAGE_READWRITE); CHECK_EQ(sz, 0x1000);
+    CHECK(reserve_query(a, &st, &pr, &sz, &ap) && st == MEM_RESERVE && sz == 0x10000);
+    CHECK(reserve_query(a + 0x11000, &st, &pr, &sz, &ap) && st == MEM_RESERVE && sz == 0x1F000);
+    CHECK(!IsBadWritePtr(a + 0x10000, 0x1000) && IsBadReadPtr(a + 0x11000, 1) && IsBadReadPtr(a + 0xFFFF, 1));
+    a[0x10000] = 0x11; a[0x10FFF] = 0x22;
+    /* committed in the section: views mapped before the commit report the page committed (b) and reach it (d, the
+     * first touch: no access violation) */
+    CHECK(reserve_query(b + 0x10000, &st, &pr, &sz, &ap) && st == MEM_COMMIT && pr == PAGE_READONLY && sz == 0x1000);
+    CHECK(b[0x10000] == 0x11 && b[0x10FFF] == 0x22);
+    CHECK(IsBadReadPtr(b + 0x11000, 1));
+    d[0xFFF] = 0x33;
+    CHECK(a[0x10FFF] == 0x33);
+    CHECK(reserve_query(d, &st, &pr, &sz, &ap) && st == MEM_COMMIT && pr == PAGE_READWRITE && sz == 0x1000);
+    CHECK(reserve_query(d + 0x1000, &st, &pr, &sz, &ap) && st == MEM_RESERVE && sz == 0xF000);
+    CHECK(UnmapViewOfFile(d));
+    a[0x10FFF] = 0x22;
+    /* a view mapped after the commit: the page committed, the rest reserved */
+    BYTE *c = MapViewOfFile(s, FILE_MAP_READ, 0, 0x10000, 0x20000);
+    CHECK(c != NULL);
+    if (c) {
+        CHECK(reserve_query(c, &st, &pr, &sz, &ap) && st == MEM_COMMIT && sz == 0x1000 && c[0xFFF] == 0x22);
+        CHECK(reserve_query(c + 0x1000, &st, &pr, &sz, &ap) && st == MEM_RESERVE && sz == 0x1F000);
+        CHECK(UnmapViewOfFile(c));
+    }
+    /* committing a committed page again keeps its data */
+    CHECK(VirtualAlloc(a + 0x10000, 0x1000, MEM_COMMIT, PAGE_READWRITE) == a + 0x10000 && a[0x10000] == 0x11);
+    SetLastError(0xdeadbeef);   /* no decommit of a view */
+    CHECK(!VirtualFree(a + 0x10000, 0x1000, MEM_DECOMMIT) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* a view that outlives the section handle keeps working, commits too */
+    CloseHandle(s);
+    CHECK(VirtualAlloc(a + 0x20000, 0x1000, MEM_COMMIT, PAGE_READWRITE) == a + 0x20000);
+    a[0x20000] = 9;
+    CHECK(b[0x20000] == 9);
+    CHECK(UnmapViewOfFile(a) && UnmapViewOfFile(b));
+    /* SEC_COMMIT: committed from the start (unchanged) */
+    s = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_COMMIT, 0, 0x2000, NULL);
+    a = s ? MapViewOfFile(s, FILE_MAP_WRITE, 0, 0, 0) : NULL;
+    CHECK(a && reserve_query(a, &st, &pr, &sz, &ap) && st == MEM_COMMIT && sz == 0x2000);
+    if (a) { a[0x1FFF] = 1; UnmapViewOfFile(a); }
+    CloseHandle(s);
+    /* a file's section: SEC_RESERVE has no effect, its views are committed */
+    WCHAR dir[MAX_PATH], path[MAX_PATH];
+    GetTempPathW(MAX_PATH, dir); GetTempFileNameW(dir, L"rsv", 0, path);
+    HANDLE f = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    s = f != INVALID_HANDLE_VALUE ? CreateFileMappingW(f, NULL, PAGE_READWRITE | SEC_RESERVE, 0, 0x2000, NULL) : NULL;
+    a = s ? MapViewOfFile(s, FILE_MAP_WRITE, 0, 0, 0) : NULL;
+    CHECK(a && reserve_query(a, &st, &pr, &sz, &ap) && st == MEM_COMMIT && pr == PAGE_READWRITE);
+    if (a) { a[0] = 1; a[0x1FFF] = 2; UnmapViewOfFile(a); }
+    CloseHandle(s); CloseHandle(f);
+    /* a named section: views committed (its commit state would not reach the other processes) */
+    s = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_RESERVE, 0, 0x4000, L"tt_vm_reserve_named");
+    a = s ? MapViewOfFile(s, FILE_MAP_WRITE, 0, 0, 0) : NULL;
+    CHECK(a && reserve_query(a, &st, &pr, &sz, &ap) && st == MEM_COMMIT && sz == 0x4000);
+    if (a) { a[0x3FFF] = 1; UnmapViewOfFile(a); }
+    CloseHandle(s);
+    /* a section handed to another process: its views there committed, and what it writes reaches this process's view
+     * mapped before, as committed pages (no access violation) */
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    s = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE | SEC_RESERVE, 0, 0x4000, NULL);
+    a = s ? MapViewOfFile(s, FILE_MAP_WRITE, 0, 0, 0) : NULL;
+    CHECK(a != NULL);
+    if (a) {
+        CHECK(VirtualAlloc(a + 0x1000, 0x1000, MEM_COMMIT, PAGE_READWRITE) == a + 0x1000);
+        a[0x1000] = 0x5A;
+        char cmd[MAX_PATH + 64];
+        snprintf(cmd, sizeof cmd, "\"%s\" reserve %Ix", self, (ULONG_PTR)s);
+        STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
+        DWORD code = 0;
+        CHECK(CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi));
+        if (pi.hProcess) {
+            CHECK(WaitForSingleObject(pi.hProcess, 60000) == WAIT_OBJECT_0);
+            GetExitCodeProcess(pi.hProcess, &code);
+            CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+        }
+        CHECK_EQ(code, 42);
+        CHECK(a[0x2000] == 0x77);
+        CHECK(reserve_query(a + 0x3000, &st, &pr, &sz, &ap) && st == MEM_COMMIT);
+        UnmapViewOfFile(a);
+    }
+    CloseHandle(s);
+}
+
+/* ---- SEC_RESERVE, review 247: executable views, commit kept without views, CommitSize, query cost, AV once ---- */
+static const BYTE ret_1234[] = { 0xB8, 0x34, 0x12, 0x00, 0x00, 0xC3 };   /* mov eax, 0x1234; ret (x64 and i386) */
+static int call_code(const void *p) { return ((int (*)(void))(ULONG_PTR)p)(); }
+static volatile LONG rv_av_count; static volatile ULONG_PTR rv_av_info0, rv_av_info1; static BYTE *rv_av_page;
+static LONG CALLBACK rv_av_veh(EXCEPTION_POINTERS *ep)
+{
+    EXCEPTION_RECORD *r = ep->ExceptionRecord;
+    if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r->NumberParameters < 2 || !rv_av_page ||
+        r->ExceptionInformation[1] < (ULONG_PTR)rv_av_page || r->ExceptionInformation[1] >= (ULONG_PTR)rv_av_page + 0x1000) return EXCEPTION_CONTINUE_SEARCH;
+    InterlockedIncrement(&rv_av_count);
+    rv_av_info0 = r->ExceptionInformation[0]; rv_av_info1 = r->ExceptionInformation[1];
+    DWORD old;
+    VirtualProtect(rv_av_page, 0x1000, PAGE_READWRITE, &old);   /* the access goes through when retried */
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static void test_sec_reserve_exec(void)
+{
+    DWORD st, pr, ap; SIZE_T sz;
+    /* Bug (review 247 H1): pages of a view mapped with FILE_MAP_EXECUTE were committed without execute access: the
+     * .NET 7+ W^X double mapping (an RW view writes the code, an RX view of the same section runs it) faulted */
+    HANDLE s = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, 0x20000, NULL);
+    CHECK(s != NULL);
+    if (!s) return;
+    BYTE *x = MapViewOfFile(s, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, 0, 0), *w = MapViewOfFile(s, FILE_MAP_WRITE, 0, 0, 0);
+    CHECK(x && w);
+    if (!x || !w) { CloseHandle(s); return; }
+    CHECK(reserve_query(x, &st, &pr, &sz, &ap) && st == MEM_RESERVE && pr == 0 && sz == 0x20000);
+    CHECK_EQ(ap, PAGE_EXECUTE_READ);
+    CHECK(reserve_query(w, &st, &pr, &sz, &ap) && ap == PAGE_READWRITE);
+    /* the commit protection within the view's (review 247 L1): no write in an RX view, no execute in an RW one */
+    SetLastError(0xdeadbeef);
+    CHECK(!VirtualAlloc(x, 0x1000, MEM_COMMIT, PAGE_EXECUTE_READWRITE) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!VirtualAlloc(x, 0x1000, MEM_COMMIT, PAGE_READWRITE) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!VirtualAlloc(w, 0x1000, MEM_COMMIT, PAGE_EXECUTE_READ) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(reserve_query(x, &st, &pr, &sz, &ap) && st == MEM_RESERVE && sz == 0x20000);   /* the failures left it reserved */
+    /* write through the RW view, run through the RX view mapped before (the first touch picks the page up) */
+    CHECK(VirtualAlloc(w, 0x1000, MEM_COMMIT, PAGE_READWRITE) == w);
+    memcpy(w + 0xFFA, ret_1234, sizeof ret_1234);   /* the last bytes of the page */
+    FlushInstructionCache(GetCurrentProcess(), x, 0x1000);
+    CHECK_EQ(call_code(x + 0xFFA), 0x1234);
+    CHECK(reserve_query(x, &st, &pr, &sz, &ap) && st == MEM_COMMIT && sz == 0x1000);
+    CHECK_EQ(pr, PAGE_EXECUTE_READ);
+    /* a commit through the RX view itself (execute-read: within it), then code written there through the RW view
+     * (picked up by its query first) */
+    CHECK(VirtualAlloc(x + 0x1000, 0x1000, MEM_COMMIT, PAGE_EXECUTE_READ) == x + 0x1000);
+    CHECK(reserve_query(w + 0x1000, &st, &pr, &sz, &ap) && st == MEM_COMMIT && pr == PAGE_READWRITE);
+    memcpy(w + 0x1000, ret_1234, sizeof ret_1234);
+    CHECK_EQ(call_code(x + 0x1000), 0x1234);
+    /* an executable view mapped after the commit: the pages picked up at the map are executable; one mapped with
+     * write and execute: PAGE_EXECUTE_READWRITE, code written and run through it */
+    BYTE *x2 = MapViewOfFile(s, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, 0, 0x10000);
+    BYTE *xw = MapViewOfFile(s, FILE_MAP_WRITE | FILE_MAP_EXECUTE, 0, 0, 0);
+    CHECK(x2 && xw);
+    if (x2) {
+        CHECK(reserve_query(x2, &st, &pr, &sz, &ap) && st == MEM_COMMIT && pr == PAGE_EXECUTE_READ && sz == 0x2000);
+        CHECK_EQ(call_code(x2 + 0xFFA), 0x1234);
+        CHECK(reserve_query(x2 + 0x2000, &st, &pr, &sz, &ap) && st == MEM_RESERVE && sz == 0xE000);
+        UnmapViewOfFile(x2);
+    }
+    if (xw) {
+        CHECK(reserve_query(xw, &st, &pr, &sz, &ap) && st == MEM_COMMIT && ap == PAGE_EXECUTE_READWRITE);
+        CHECK_EQ(pr, PAGE_EXECUTE_READWRITE);
+        CHECK(VirtualAlloc(xw + 0x1F000, 0x1000, MEM_COMMIT, PAGE_EXECUTE_READWRITE) == xw + 0x1F000);
+        memcpy(xw + 0x1FFFA, ret_1234, sizeof ret_1234);   /* the last bytes of the section */
+        FlushInstructionCache(GetCurrentProcess(), xw + 0x1F000, 0x1000);
+        CHECK_EQ(call_code(xw + 0x1FFFA), 0x1234);
+        CHECK_EQ(call_code(x + 0x1FFFA), 0x1234);
+        UnmapViewOfFile(xw);
+    }
+    /* a page of the RX view another view committed, not touched here yet: VirtualProtect takes it (review 247 L2;
+     * was ERROR_INVALID_ADDRESS) */
+    CHECK(VirtualAlloc(w + 0x3000, 0x1000, MEM_COMMIT, PAGE_READWRITE) == w + 0x3000);
+    CHECK(VirtualProtect(x + 0x3000, 0x1000, PAGE_READONLY, &pr) && pr == PAGE_EXECUTE_READ);
+    CHECK(reserve_query(x + 0x3000, &st, &pr, &sz, &ap) && st == MEM_COMMIT && pr == PAGE_READONLY);
+    /* a write to a committed read-only page of a reserve view: one access violation (write, the address), not a
+     * page picked up again (review 247 M3) */
+    void *veh = AddVectoredExceptionHandler(1, rv_av_veh);
+    rv_av_page = w + 0x3000; rv_av_count = 0;
+    CHECK(VirtualProtect(w + 0x3000, 0x1000, PAGE_READONLY, &pr) && pr == PAGE_READWRITE);
+    ((volatile BYTE *)w)[0x3010] = 0x66;
+    CHECK_EQ(rv_av_count, 1); CHECK_EQ(rv_av_info0, 1); CHECK_EQ(rv_av_info1, (ULONG_PTR)w + 0x3010);
+    CHECK(x[0x3010] == 0x66);
+    rv_av_page = NULL;
+    RemoveVectoredExceptionHandler(veh);
+    CHECK(UnmapViewOfFile(x) && UnmapViewOfFile(w));
+    CloseHandle(s);
+    /* a section without SEC_RESERVE (regression check): the executable view reports PAGE_EXECUTE_READ and runs code
+     * the RW view wrote; FILE_MAP_COPY views are PAGE_WRITECOPY */
+    s = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE, 0, 0x2000, NULL);
+    x = s ? MapViewOfFile(s, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, 0, 0) : NULL;
+    w = s ? MapViewOfFile(s, FILE_MAP_WRITE, 0, 0, 0) : NULL;
+    BYTE *c = s ? MapViewOfFile(s, FILE_MAP_COPY, 0, 0, 0) : NULL;
+    CHECK(x && w && c);
+    if (x && w && c) {
+        memcpy(w + 0x1FFA, ret_1234, sizeof ret_1234);
+        FlushInstructionCache(GetCurrentProcess(), x, 0x2000);
+        CHECK_EQ(call_code(x + 0x1FFA), 0x1234);
+        CHECK(reserve_query(x, &st, &pr, &sz, &ap) && st == MEM_COMMIT && sz == 0x2000);
+        CHECK_EQ(pr, PAGE_EXECUTE_READ); CHECK_EQ(ap, PAGE_EXECUTE_READ);
+        CHECK(reserve_query(c, &st, &pr, &sz, &ap) && pr == PAGE_WRITECOPY && ap == PAGE_WRITECOPY);
+        SetLastError(0xdeadbeef);   /* a commit over a plain read-only view: no write access through it (L1) */
+        CHECK(!VirtualAlloc(x, 0x1000, MEM_COMMIT, PAGE_READWRITE) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(VirtualAlloc(x, 0x1000, MEM_COMMIT, PAGE_READONLY) == x);
+    }
+    if (x) UnmapViewOfFile(x);
+    if (w) UnmapViewOfFile(w);
+    if (c) UnmapViewOfFile(c);
+    CloseHandle(s);
+}
+static void test_sec_reserve_lifetime(void)
+{
+    DWORD st, pr, ap; SIZE_T sz;
+    /* Bug (review 247 M1): the commit state lived only while views existed; with all of them unmapped, pages that were
+     * committed but never written came back reserved (a write: access violation). Windows: the section keeps them. */
+    HANDLE s = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_RESERVE, 0, 0x40000, NULL);
+    CHECK(s != NULL);
+    if (!s) return;
+    BYTE *a = MapViewOfFile(s, FILE_MAP_WRITE, 0, 0, 0);
+    CHECK(a != NULL);
+    if (!a) { CloseHandle(s); return; }
+    CHECK(VirtualAlloc(a, 0x2000, MEM_COMMIT, PAGE_READWRITE) == a);   /* page 0 written, page 1 not */
+    CHECK(VirtualAlloc(a + 0x3F000, 0x1000, MEM_COMMIT, PAGE_READWRITE) == a + 0x3F000);   /* the last page, not written */
+    a[0] = 0x42;
+    CHECK(UnmapViewOfFile(a));
+    a = MapViewOfFile(s, FILE_MAP_WRITE, 0, 0, 0);
+    CHECK(a != NULL);
+    if (a) {
+        CHECK(reserve_query(a, &st, &pr, &sz, &ap) && st == MEM_COMMIT && pr == PAGE_READWRITE);
+        CHECK_EQ(sz, 0x2000);
+        CHECK(reserve_query(a + 0x2000, &st, &pr, &sz, &ap) && st == MEM_RESERVE && sz == 0x3D000);
+        CHECK(reserve_query(a + 0x3F000, &st, &pr, &sz, &ap) && st == MEM_COMMIT && sz == 0x1000);
+        CHECK(a[0] == 0x42 && a[0x1000] == 0);
+        CHECK(!IsBadWritePtr(a + 0x1000, 0x1000) && !IsBadWritePtr(a + 0x3FFFF, 1));
+        if (!IsBadWritePtr(a + 0x1FFF, 1) && !IsBadWritePtr(a + 0x3FFFF, 1)) { a[0x1FFF] = 1; a[0x3FFFF] = 2; }
+        CHECK(IsBadReadPtr(a + 0x2000, 1));
+        CHECK(UnmapViewOfFile(a));
+    }
+    /* the section handle closed while a view lives: the view keeps the commit state, a view of a new section starts
+     * reserved (no state taken over from the old one) */
+    a = MapViewOfFile(s, FILE_MAP_WRITE, 0, 0, 0);
+    CloseHandle(s);
+    CHECK(a && a[0] == 0x42 && a[0x3FFFF] == 2);
+    if (a) UnmapViewOfFile(a);
+    for (int round = 0; round < 3; round++) {
+        s = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_RESERVE, 0, 0x40000, NULL);
+        a = s ? MapViewOfFile(s, FILE_MAP_WRITE, 0, 0, 0) : NULL;
+        CHECK(a && reserve_query(a, &st, &pr, &sz, &ap) && st == MEM_RESERVE && sz == 0x40000);
+        if (a) { CHECK(VirtualAlloc(a, 0x1000, MEM_COMMIT, PAGE_READWRITE) == a); a[0] = 1; UnmapViewOfFile(a); }
+        CloseHandle(s);
+    }
+    /* a section with a size not a whole number of pages: its last, partial page commits like the rest */
+    s = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_RESERVE, 0, 0x1801, NULL);
+    a = s ? MapViewOfFile(s, FILE_MAP_WRITE, 0, 0, 0) : NULL;
+    CHECK(a != NULL);
+    if (a) {
+        CHECK(reserve_query(a, &st, &pr, &sz, &ap) && st == MEM_RESERVE && sz == 0x2000);
+        CHECK(VirtualAlloc(a + 0x1800, 1, MEM_COMMIT, PAGE_READWRITE) == a + 0x1000);
+        a[0x1800] = 7;
+        UnmapViewOfFile(a);
+        a = MapViewOfFile(s, FILE_MAP_READ, 0, 0, 0);
+        CHECK(a && reserve_query(a + 0x1000, &st, &pr, &sz, &ap) && st == MEM_COMMIT && a[0x1800] == 7);
+        if (a) UnmapViewOfFile(a);
+    }
+    CloseHandle(s);
+}
+static void test_sec_reserve_ntmap(void)
+{
+    /* Bug (review 247 M2): NtMapViewOfSection's CommitSize was ignored: the first pages of a SEC_RESERVE section's view
+     * stayed reserved. Windows: they come out committed with the view's protection. */
+    NTSTATUS (WINAPI *map)(HANDLE, HANDLE, void **, ULONG_PTR, SIZE_T, LARGE_INTEGER *, SIZE_T *, int, ULONG, ULONG) =
+        (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtMapViewOfSection");
+    NTSTATUS (WINAPI *unmap)(HANDLE, void *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtUnmapViewOfSection");
+    CHECK(map && unmap);
+    if (!map || !unmap) return;
+    DWORD st, pr, ap; SIZE_T sz;
+    static const struct { SIZE_T commit, view; ULONG prot; SIZE_T committed; } cases[] = {
+        { 0x1000, 0, PAGE_READWRITE, 0x1000 },   /* page 0 committed, page 1 reserved */
+        { 1, 0, PAGE_READONLY, 0x1000 },          /* rounded up to the page */
+        { 0x1001, 0x10000, PAGE_EXECUTE_READ, 0x2000 },
+        { 0x10000, 0x10000, PAGE_READWRITE, 0x10000 },   /* the whole view */
+        { 0, 0, PAGE_READWRITE, 0 },               /* none */
+    };
+    for (int k = 0; k < (int)(sizeof cases / sizeof cases[0]); k++) {
+        /* a fresh section each time: commit stays in the section */
+        HANDLE t = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, 0x20000, NULL);
+        void *b = NULL; SIZE_T n = cases[k].view;
+        CHECK_EQ(map(t, GetCurrentProcess(), &b, 0, cases[k].commit, NULL, &n, 1, 0, cases[k].prot), 0);
+        if (!b) { CloseHandle(t); continue; }
+        CHECK_EQ(n, cases[k].view ? cases[k].view : 0x20000);
+        CHECK(reserve_query(b, &st, &pr, &sz, &ap));
+        if (cases[k].committed) {
+            CHECK_EQ(st, MEM_COMMIT); CHECK_EQ(sz, cases[k].committed); CHECK_EQ(pr, cases[k].prot);
+            if (cases[k].committed < n)
+                CHECK(reserve_query((BYTE *)b + cases[k].committed, &st, &pr, &sz, &ap) && st == MEM_RESERVE);
+        } else CHECK_EQ(st, MEM_RESERVE);
+        CHECK_EQ(unmap(GetCurrentProcess(), b), 0);
+        CloseHandle(t);
+    }
+    /* a section without SEC_RESERVE: CommitSize changes nothing (all committed) */
+    HANDLE c = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x4000, NULL);
+    void *b = NULL; SIZE_T n = 0;
+    CHECK_EQ(map(c, GetCurrentProcess(), &b, 0, 0x1000, NULL, &n, 1, 0, PAGE_READWRITE), 0);
+    CHECK(b && reserve_query(b, &st, &pr, &sz, &ap) && st == MEM_COMMIT && sz == 0x4000);
+    if (b) unmap(GetCurrentProcess(), b);
+    CloseHandle(c);
+}
+#ifdef _WIN64
+static void test_sec_reserve_query_cost(void)
+{
+    /* Bug (review 247 M3): every VirtualQuery on a reserved run of a SEC_RESERVE view rescanned the commit bitmap over
+     * the whole run (64 GB: milliseconds per call). Now only after a commit. */
+    DWORD st, pr, ap; SIZE_T sz;
+    HANDLE s = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_RESERVE, 16, 0, NULL);   /* 64 GB */
+    CHECK(s != NULL);
+    if (!s) return;
+    BYTE *a = MapViewOfFile(s, FILE_MAP_WRITE, 0, 0, 0), *b = MapViewOfFile(s, FILE_MAP_READ, 0, 0, 0);
+    CHECK(a && b);
+    if (a && b) {
+        ULONG_PTR last = ((ULONG_PTR)16 << 32) - 0x1000;
+        CHECK(VirtualAlloc(a + last, 0x1000, MEM_COMMIT, PAGE_READWRITE) == a + last);
+        a[last + 0xFFF] = 5;
+        CHECK(reserve_query(b + 0x1000, &st, &pr, &sz, &ap) && st == MEM_RESERVE && sz == last - 0x1000);   /* the pick-up */
+        CHECK(reserve_query(b + last, &st, &pr, &sz, &ap) && st == MEM_COMMIT && b[last + 0xFFF] == 5);
+        LARGE_INTEGER f, t0, t1;
+        QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
+        int ok = 1;
+        for (int k = 0; k < 200; k++) ok &= reserve_query(b + 0x1000 + (ULONG_PTR)k * 0x10000, &st, &pr, &sz, &ap) && st == MEM_RESERVE;
+        QueryPerformanceCounter(&t1);
+        double us = (double)(t1.QuadPart - t0.QuadPart) * 1e6 / (double)f.QuadPart / 200;
+        CHECK(ok);
+        if (us >= 50) printf("FAIL: VirtualQuery on a 64 GB reserve view: %.1f us per call\n", us), fails++;
+    }
+    if (a) UnmapViewOfFile(a);
+    if (b) UnmapViewOfFile(b);
+    CloseHandle(s);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
@@ -1396,6 +1767,7 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "nearzone")) return nearzone_child();
     if (argc > 1 && !strcmp(argv[1], "compat")) return compat_main();
     if (argc > 1 && !strcmp(argv[1], "remapfail")) return remapfail_main();
+    if (argc > 2 && !strcmp(argv[1], "reserve")) return reserve_child(argv[2]);
     if (argc > 1 && !strcmp(argv[1], "hostquery")) { test_host_query(); printf(fails ? "VM FAILED (%d)\n" : "VM OK\n", fails); return fails != 0; }
     test_layout();
     test_guard();
@@ -1409,6 +1781,13 @@ int main(int argc, char **argv)
     test_protect_values();
     test_mapping_flags();
     test_named_prot();
+    test_sec_reserve(argv[0]);
+    test_sec_reserve_exec();
+    test_sec_reserve_lifetime();
+    test_sec_reserve_ntmap();
+#ifdef _WIN64
+    test_sec_reserve_query_cost();
+#endif
     test_stack_overflow(argv[0]);
     printf(fails ? "VM FAILED (%d)\n" : "VM OK\n", fails);
     return fails != 0;

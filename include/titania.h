@@ -648,7 +648,7 @@ typedef struct tt_object {
          * valid once ended */
         struct { tt_thread *t; struct tt_object *proc; DWORD tid, exit_code; bool ended, byid; uint16_t machine; int end_fd; uint32_t rsusp; void *rtoken; } thread;   /* rtoken: SetThreadToken on a child's primary thread (security.cpp); byid: any thread of another process by its id (machine: that process's) */
         struct { void *dir; char *dirpath; char *pattern; void *first; } find;
-        struct { int fd; uint64_t size; DWORD prot; int hold, slot; bool held; } mapping;   /* held: a file-backed named section's name hold (hold, holder slot) */
+        struct { int fd; uint64_t size; DWORD prot; int hold, slot; bool held; void *rsec; } mapping;   /* held: a file-backed named section's name hold (hold, holder slot); rsec: a SEC_RESERVE section's commit state (kernel32_vm.cpp) */
         struct { int pidfd; pid_t pid, ppid; DWORD status; bool exited, peb_gave_up, setup_gave_up; struct tt_spawn_shared *shared; uint32_t job_id;
                  uint32_t ctrl_group; bool ctrl_console; struct tt_object *main_thread; struct tt_wpm_cache *wpm; } process;   /* spawn.cpp; ppid: the parent, taken while the process lived; ctrl_*: our child's console process group, attached to our console;
                  * main_thread: the primary thread's object while it waits for the process end to learn its exit code (the monitor's reference) */
@@ -1303,6 +1303,12 @@ extern char  *tt_cmdline_a;
 extern WCHAR *tt_cmdline_w;
 void tt_seh_init(void);
 void tt_memory_register(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base);
+/* SEC_RESERVE sections (kernel32_vm.cpp): the commit state a section object holds (NULL: no memory), dropped with
+ * the object; a view of one; the section handed to another process (all committed from then on) */
+void *tt_memory_section_new(uint64_t size);
+void tt_memory_section_put(void *sec);
+void tt_memory_register_reserved(void *base, size_t size, DWORD prot, void *sec, uint64_t off);
+void tt_memory_section_shared(void *sec);
 void tt_memory_unregister(void *base);
 /* Address space for the program (kernel32.cpp): anonymous private memory of size bytes at addr (a 64 KiB
  * boundary; NULL: errno EEXIST when it is taken) or, with addr NULL, placed as Windows places allocations

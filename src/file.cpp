@@ -38,6 +38,7 @@ void tt_file_object_destroy(tt_object *o)
         }
         else if (o->u.mapping.fd >= 0 && o->name && !o->name_released) tt_named_section_release(o->u.mapping.fd, o->name);   /* named sections only carry a name */
         if (o->u.mapping.fd >= 0) close(o->u.mapping.fd);
+        tt_memory_section_put(o->u.mapping.rsec);   /* a SEC_RESERVE section's commit state: the views keep theirs */
     }
 }
 

@@ -442,10 +442,20 @@ static WINAPI NTSTATUS tt_NtOpenSection(HANDLE *out, DWORD access, const OA *oa)
 static WINAPI NTSTATUS tt_NtMapViewOfSection(HANDLE sec, HANDLE process, void **base, ULONG_PTR zero_bits, SIZE_T commit,
                                              const LARGE_INTEGER *offset, SIZE_T *size, int inherit, ULONG alloc_type, ULONG prot)
 {
-    (void)commit;
     if (inherit != 1 && inherit != 2) return ST_INVALID_PARAMETER_8;   /* ViewShare, ViewUnmap */
     if (zero_bits > 21 && zero_bits < 0x10000) return ST_INVALID_PARAMETER;
-    return map_view(sec, process, base, offset ? (uint64_t)offset->QuadPart : 0, size, alloc_type, prot);
+    NTSTATUS st = map_view(sec, process, base, offset ? (uint64_t)offset->QuadPart : 0, size, alloc_type, prot);
+    /* CommitSize: the first pages of a SEC_RESERVE section's view come out committed (up to the view's size; other
+     * sections' views are all committed anyway). Bug, review 247 M2: ignored, they stayed reserved. */
+    if (st == ST_SUCCESS && commit) {
+        tt::Ref o = tt::handle(sec, TT_OBJ_MAPPING);
+        if (o && o->u.mapping.rsec) {
+            DWORD acc = prot & 0xFF, cp = acc == 0x08 ? 0x04 : acc == 0x80 ? 0x40 : acc;   /* write-copy: commit as read-write */
+            DWORD err = 0;
+            tt_virtual_alloc(*base, commit < *size ? commit : *size, 0x1000 /* MEM_COMMIT */, cp, &err);
+        }
+    }
+    return st;
 }
 static WINAPI NTSTATUS tt_NtMapViewOfSectionEx(HANDLE sec, HANDLE process, void **base, const LARGE_INTEGER *offset, SIZE_T *size,
                                                ULONG alloc_type, ULONG prot, const EXT_PARAM *params, ULONG count)

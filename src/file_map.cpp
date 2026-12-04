@@ -228,6 +228,9 @@ WINAPI HANDLE tt_file::u8_CreateFileMapping(HANDLE file, void *sa, DWORD prot, D
         if (err) { tt_set_last_error(err); return NULL; }
         nm = pn ? pn : name;
     }
+    /* SEC_RESERVE has no effect on a file's section (its views: all committed). A named section's views come out
+     * committed too: its commit state is not shared with the other processes (kernel32_vm.cpp rsec) */
+    if (file != INVALID_HANDLE_VALUE || nm) prot &= ~(DWORD)S_RESERVE;
     if (file == INVALID_HANDLE_VALUE && nm) return named_section(nm, pn, -1, size, prot, sa);   /* shared with other processes */
     if (file == INVALID_HANDLE_VALUE) {
         if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); free(pn); return NULL; }
@@ -280,6 +283,9 @@ WINAPI HANDLE tt_file::u8_CreateFileMapping(HANDLE file, void *sa, DWORD prot, D
     }
     tt_object *o = tt_object_new(TT_OBJ_MAPPING);
     o->u.mapping.fd = fd; o->u.mapping.size = size; o->u.mapping.prot = prot;
+    /* a SEC_RESERVE section's commit state lives as long as the object (kernel32_vm.cpp; no memory for it: views
+     * come out committed, as before) */
+    if (prot & S_RESERVE) o->u.mapping.rsec = tt_memory_section_new(size);
     tt_object_created(o, sa);
     tt_set_last_error(0);
     return tt_handle_alloc_sa(o, sa);
@@ -370,10 +376,20 @@ static WINAPI void *tt_MapViewOfFileEx(HANDLE h, DWORD access, DWORD hi, DWORD l
     if ((uintptr_t)addr & 0xFFFF) { tt_set_last_error(1132 /* ERROR_MAPPED_ALIGNMENT */); return NULL; }
     void *space = tt_vm_map(addr, n, PROT_NONE, 0);
     if (!space) { tt_set_last_error(errno == EEXIST ? 487 /* ERROR_INVALID_ADDRESS */ : errno == EINVAL ? ERROR_INVALID_PARAMETER : ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    void *p = mmap(space, n, prot, flags | MAP_FIXED, o->u.mapping.fd, off);
+    /* a SEC_RESERVE section: the view's pages start reserved (no access) until VirtualAlloc(MEM_COMMIT) commits them,
+     * those the section has committed already excepted (kernel32_vm.cpp tt_memory_register_reserved). Bug: they came
+     * out committed. */
+    bool reserve = o->u.mapping.rsec != nullptr;
+    void *p = mmap(space, n, reserve ? PROT_NONE : prot, flags | MAP_FIXED, o->u.mapping.fd, off);
     if (p == MAP_FAILED) { int e = errno; tt_vm_unmap(space, n); errno = e; }
     if (p == MAP_FAILED) { tt_set_last_error(tt_errno_to_win(errno)); return NULL; }
-    tt_memory_register(p, (n + 0xFFF) & ~0xFFFul, (prot & PROT_WRITE) ? 0x04 : 0x02, 0x40000 /* MEM_MAPPED */, p);
+    /* the view's protection as Windows reports it and commits its pages: FILE_MAP_EXECUTE executable, FILE_MAP_COPY
+     * write-copy (bug, review 247 H1: PAGE_READWRITE/PAGE_READONLY for all, so a SEC_RESERVE view's pages came out
+     * without execute access: .NET's double-mapped JIT code faulted) */
+    DWORD wp = flags == MAP_PRIVATE ? 0x08 : (prot & PROT_WRITE) ? 0x04 : 0x02;
+    if (prot & PROT_EXEC) wp = wp == 0x08 ? 0x80 : wp == 0x04 ? 0x40 : 0x20;
+    if (reserve) tt_memory_register_reserved(p, (n + 0xFFF) & ~0xFFFul, wp, o->u.mapping.rsec, (uint64_t)off);
+    else tt_memory_register(p, (n + 0xFFF) & ~0xFFFul, wp, 0x40000 /* MEM_MAPPED */, p);
     if (tt_debug > 1) TT_TRACE("MapViewOfFile -> %p (%#zx)\n", p, (size_t)n);
     return p;
 }
