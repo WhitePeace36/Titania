@@ -369,8 +369,10 @@ int64_t due_from_filetime(const int64_t *ft)
  * object: closing the handle does not end the wait), which only the waiter closes, after its wait returned. */
 struct waiter;
 struct wait_state { item_owner owner; HANDLE handle = nullptr; int64_t deadline = INT64_MAX;   /* wq_lock */
-                    uint64_t id = 0; waiter *wt = nullptr; bool dead = false, is_mutex = false;
+                    uint64_t id = 0; waiter *wt = nullptr; bool dead = false; uint8_t kind = 0;   /* kind: give_back */
                     bool repeat = false; DWORD repeat_ms = 0xFFFFFFFF; };   /* registered waits: re-armed by the waiter */
+/* what a satisfied wait took from its object, to give back when nobody gets the callback */
+enum give_back : uint8_t { GB_NONE, GB_EVENT, GB_SEMAPHORE, GB_MUTEX, GB_TIMER };
 constexpr int WAITER_MAX = 63;   /* MAXIMUM_WAIT_OBJECTS - the wake event */
 struct waiter { HANDLE wake = nullptr; int n = 0; wait_state *ents[WAITER_MAX]; std::vector<HANDLE> stale; };
 pthread_mutex_t wq_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -407,13 +409,35 @@ void waiter_fire_locked(waiter *t, int i, DWORD result, int64_t now, std::vector
     if (w->handle) t->stale.push_back(w->handle);
     w->handle = nullptr; w->wt = nullptr;
 }
+/* undoes what a satisfied wait took from h (the waiter's own duplicate) */
+void give_back_signal(HANDLE h, uint8_t kind)
+{
+    typedef BOOL (WINAPI *RelSem_fn)(HANDLE, LONG, LONG *);
+    static Handle_fn rm = k32<Handle_fn>("ReleaseMutex"), se = k32<Handle_fn>("SetEvent");
+    static RelSem_fn rs = k32<RelSem_fn>("ReleaseSemaphore");
+    switch (kind) {
+    case GB_MUTEX: rm(h); break;
+    case GB_EVENT: se(h); break;
+    case GB_SEMAPHORE: rs(h, 1, nullptr); break;
+    case GB_TIMER:
+        if (tt::Ref o = tt::handle(h, TT_OBJ_TIMER)) {   /* a synchronization timer: signalled again, as it was */
+            tt_obj_lock(o.get()); tt_shobj_lock(o.get());
+            tt_tms(o.get())->signaled = true;
+            tt_obj_wake_locked(o.get());
+            tt_shobj_unlock(o.get());
+            if (o->sh) tt_shobj_notify(o.get());
+            tt_obj_unlock(o.get());
+        }
+        break;
+    }
+}
 DWORD WINAPI waiter_main(void *arg)
 {
     waiter *t = (waiter *)arg;
     static WaitMulti_fn wmo = k32<WaitMulti_fn>("WaitForMultipleObjects");
     static WaitOne_fn wso = k32<WaitOne_fn>("WaitForSingleObject");
-    static Handle_fn ch = k32<Handle_fn>("CloseHandle"), rm = k32<Handle_fn>("ReleaseMutex");
-    HANDLE hs[WAITER_MAX + 1]; uint64_t ids[WAITER_MAX + 1];
+    static Handle_fn ch = k32<Handle_fn>("CloseHandle");
+    HANDLE hs[WAITER_MAX + 1]; uint64_t ids[WAITER_MAX + 1]; uint8_t kinds[WAITER_MAX + 1];
     std::vector<fired> fire; std::vector<HANDLE> stale;
     pthread_mutex_lock(&wq_lock);
     for (;;) {
@@ -422,7 +446,7 @@ DWORD WINAPI waiter_main(void *arg)
         hs[0] = t->wake;
         for (int i = 0; i < t->n; i++) {
             wait_state *w = t->ents[i];
-            if (w->handle) { hs[cnt] = w->handle; ids[cnt++] = w->id; }
+            if (w->handle) { hs[cnt] = w->handle; kinds[cnt] = w->kind; ids[cnt++] = w->id; }
             if (w->deadline < next) next = w->deadline;
         }
         bool empty = !t->n;
@@ -446,11 +470,12 @@ DWORD WINAPI waiter_main(void *arg)
             for (int i = 0; i < t->n; i++) if (t->ents[i]->id == id) {
                 /* the waiter acquired a mutex: give it back (bug: the waiter owned it; a registered wait then
                  * re-acquired it recursively at once, other threads never again) */
-                if (t->ents[i]->is_mutex) rm(t->ents[i]->handle);   /* (result is never WAIT_TIMEOUT here) */
+                if (t->ents[i]->kind == GB_MUTEX) give_back_signal(t->ents[i]->handle, GB_MUTEX);   /* (never WAIT_TIMEOUT here) */
                 waiter_fire_locked(t, i, result, now, fire); return;
             }
-            /* disarmed meanwhile: the object stays satisfied (a mutex: released) */
-            for (int k = 1; k < cnt; k++) if (ids[k] == id) { rm(hs[k]); break; }
+            /* disarmed or re-armed meanwhile: nobody gets this signal; give back what the wait consumed (bug, 235 L1:
+             * an auto-reset event or a semaphore count was lost, and an app re-arming on it hung) */
+            for (int k = 1; k < cnt; k++) if (ids[k] == id) { give_back_signal(hs[k], kinds[k]); break; }
         };
         if (r >= WAIT_OBJECT_0 + 1 && r < WAIT_OBJECT_0 + (DWORD)cnt) fire_id(ids[r - WAIT_OBJECT_0], WAIT_OBJECT_0);
         /* an abandoned mutex: WAIT_ABANDONED_0 (bug: reported as WAIT_TIMEOUT) */
@@ -480,7 +505,7 @@ DWORD WINAPI waiter_main(void *arg)
 }
 /* arm: arms w (h: the duplicate it now owns, or null: only the deadline fires) unless it is closed; otherwise
  * disarms it. Returns whether it was armed. */
-bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = INT64_MAX, bool mutex = false)
+bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = INT64_MAX, uint8_t kind = GB_NONE)
 {
     static CreateEventW_fn ce = k32<CreateEventW_fn>("CreateEventW");
     static CreateThread_fn ct = k32<CreateThread_fn>("CreateThread");
@@ -508,7 +533,7 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
         ch(th);
         waiters->push_back(t);
     }
-    w->handle = h; w->deadline = deadline; w->is_mutex = mutex; w->id = ++wait_seq; w->wt = t;
+    w->handle = h; w->deadline = deadline; w->kind = kind; w->id = ++wait_seq; w->wt = t;
     t->ents[t->n++] = w;
     se(t->wake);
     pthread_mutex_unlock(&wq_lock);
@@ -695,8 +720,16 @@ static bool wait_arm(wait_state *w, HANDLE h, const int64_t *timeout)
     static DupHandle_fn dh = k32<DupHandle_fn>("DuplicateHandle");
     HANDLE self = (HANDLE)(LONG_PTR)-1, dup = nullptr;
     if (!dh(self, h, self, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) dup = nullptr;
-    bool mutex = dup && tt::handle(dup, TT_OBJ_MUTEX);
-    return wait_set(w, true, dup, deadline, mutex);
+    uint8_t kind = GB_NONE;   /* what a satisfied wait consumes (manual-reset objects: nothing) */
+    if (tt::Ref o = dup ? tt::handle(dup) : tt::Ref()) {
+        switch (o->type) {
+        case TT_OBJ_MUTEX: kind = GB_MUTEX; break;
+        case TT_OBJ_SEMAPHORE: kind = GB_SEMAPHORE; break;
+        case TT_OBJ_EVENT: if (!tt_evs(o.get())->manual) kind = GB_EVENT; break;
+        case TT_OBJ_TIMER: if (!tt_tms(o.get())->manual) kind = GB_TIMER; break;
+        }
+    }
+    return wait_set(w, true, dup, deadline, kind);
 }
 static WINAPI void tt_SetThreadpoolWait(wait_state *w, HANDLE h, const int64_t *timeout)
 {

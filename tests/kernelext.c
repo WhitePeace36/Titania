@@ -3449,6 +3449,72 @@ static void CALLBACK tpw_cb(PTP_CALLBACK_INSTANCE i, void *ctx, PTP_WAIT w, TP_W
 static DWORD WINAPI tpw_signaller(void *ev) { tpw_tls_dir++; while (!tpw_stop) { SetEvent((HANDLE)ev); SwitchToThread(); } return 0; }
 static DWORD WINAPI tpw_unregister_blocking(void *rw) { return UnregisterWaitEx((HANDLE)rw, INVALID_HANDLE_VALUE); }
 static DWORD WINAPI tpw_abandon(void *m) { return WaitForSingleObject((HANDLE)m, 0); }   /* ends owning it */
+/* bug (235 L1): signalled, then disarmed or re-armed before the waiter thread took its lock: the waiter had consumed
+ * an auto-reset event / a semaphore count / a synchronization timer and dropped it (SetThreadpoolWaitEx returned TRUE,
+ * "cancelled", and no callback ran: the signal was lost). Kinds: 0 auto-reset event, 1 semaphore, 2 mutex, 3 timer. */
+static void tpw_signal(int kind, HANDLE h)
+{
+    LARGE_INTEGER due; due.QuadPart = -1;
+    if (kind == 0) SetEvent(h);
+    else if (kind == 1) ReleaseSemaphore(h, 1, NULL);
+    else if (kind == 2) ReleaseMutex(h);   /* the test thread owns it */
+    else SetWaitableTimer(h, &due, 0, NULL, NULL, FALSE);
+}
+static void test_tp_wait_give_back(BOOL (WINAPI *set_ex)(PTP_WAIT, HANDLE, PFILETIME, void *))
+{
+    static const char *names[] = { "auto-reset event", "semaphore", "mutex", "synchronization timer" };
+    HANDLE done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    for (int kind = 0; kind < 4; kind++) {
+        HANDLE h = kind == 0 ? CreateEventW(NULL, FALSE, FALSE, NULL) : kind == 1 ? CreateSemaphoreW(NULL, 0, 1, NULL)
+                 : kind == 2 ? CreateMutexW(NULL, TRUE, NULL) : CreateWaitableTimerW(NULL, FALSE, NULL);
+        PTP_WAIT w = CreateThreadpoolWait(tpw_cb, done, NULL);
+        int cancelled = 0, fired = 0, lost = 0, extra = 0;
+        ResetEvent(done);   /* (the previous kind's re-arm callbacks set it) */
+        /* cancel: SetThreadpoolWaitEx(w, NULL) right after the signal; TRUE (no callback) leaves the signal in the object */
+        for (int it = 0; it < 400 && !lost && !extra; it++) {
+            tpw_count = 0;
+            SetThreadpoolWait(w, h, NULL);
+            tpw_signal(kind, h);
+            if (set_ex(w, NULL, NULL, NULL)) {
+                cancelled++;
+                DWORD r = WaitForSingleObject(h, 2000);   /* watchdog: a lost signal fails here, not as a hang */
+                if (r != WAIT_OBJECT_0) { lost++; printf("lost %s signal after %d iterations (wait %lu)\n", names[kind], it, r); }
+                Sleep(0);
+                if (tpw_count) { extra++; printf("%s: cancelled, and a callback ran (%d)\n", names[kind], it); }   /* "cancelled" and a callback anyway */
+            } else {
+                fired++;
+                if (WaitForSingleObject(done, 2000) != WAIT_OBJECT_0 || tpw_count != 1) lost++;
+                /* the waiter consumed it for the callback; a mutex it gives back */
+                DWORD r = WaitForSingleObject(h, kind == 2 ? 2000 : 0);
+                if (kind == 2 ? r != WAIT_OBJECT_0 : r != WAIT_TIMEOUT) { extra++; printf("%s: fired, then the wait gave %lu (%d)\n", names[kind], r, it); }
+            }
+            if (kind != 2) CHECK(WaitForSingleObject(h, 0) == WAIT_TIMEOUT);   /* no count was added */
+            if (kind == 2 && WaitForSingleObject(h, 0) != WAIT_OBJECT_0) { extra++; printf("mutex not owned (%d)\n", it); }   /* owned again (recursively) */
+            if (kind == 2) ReleaseMutex(h);   /* back to owning it once */
+        }
+        CHECK(!lost); CHECK(!extra); CHECK(cancelled + fired > 0);
+        if (lost || extra) printf("%s: cancelled %d fired %d lost %d extra %d\n", names[kind], cancelled, fired, lost, extra);
+        /* re-arm on the same object right after the signal: each signal gives exactly one callback, from the old arm or
+         * (given back) from the new one (not a mutex: a re-armed wait takes the free mutex again) */
+        WaitForThreadpoolWaitCallbacks(w, TRUE);
+        ResetEvent(done);
+        tpw_count = 0; lost = 0;
+        for (int it = 0; it < 200 && !lost && kind != 2; it++) {
+            SetThreadpoolWait(w, h, NULL);
+            tpw_signal(kind, h);
+            SetThreadpoolWait(w, h, NULL);
+            DWORD t0 = GetTickCount();
+            while (tpw_count < it + 1 && GetTickCount() - t0 < 2000) SwitchToThread();
+            if (tpw_count != it + 1) { lost++; printf("%s re-arm: %ld callbacks after %d signals\n", names[kind], tpw_count, it + 1); }
+        }
+        CHECK(!lost);
+        SetThreadpoolWait(w, NULL, NULL);
+        WaitForThreadpoolWaitCallbacks(w, TRUE);
+        CloseThreadpoolWait(w);
+        CloseHandle(h);
+    }
+    CloseHandle(done);
+}
 static void test_tp_waits(void)
 {
     typedef BOOL (WINAPI *SetWaitEx_fn)(PTP_WAIT, HANDLE, PFILETIME, void *);
@@ -3648,6 +3714,7 @@ static void test_tp_waits(void)
     /* a closed object's wait cannot be armed from its own late callback: covered by the unregister stress above */
     CloseThreadpoolWait(pw);
     CloseHandle(ev); CloseHandle(done);
+    test_tp_wait_give_back(set_ex);
 }
 
 int main(int argc, char **argv)
