@@ -59,6 +59,7 @@
 #include <dlfcn.h>
 #include <elf.h>
 #include <link.h>
+#include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -1012,14 +1013,33 @@ static void sud_init(const char *exe)
     }
     sud_lo = f.lo; sud_len = f.hi - f.lo; sud_restorer = f.addr;
     vdso_range();
-    /* Linux 5.11+: probe on this (host) thread, then off again */
-    static uint8_t probe = 0;   /* ALLOW */
-    if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, sud_lo, sud_len, &probe)) {
-        TT_TRACE("syscall: no Syscall User Dispatch (Linux 5.11+: %s): system calls the program makes itself run as Linux system calls\n", strerror(errno));
+    /* Linux 5.11+: probe with ON then OFF (ALLOW: no SIGSYS). For an EOS game on a thread of its own, not on the
+     * original thread: the EOS bootstrapper's module traces that one and counts its prctl calls (anticheat.cpp
+     * tt_anticheat_name_prepare); a probe there made it set up before the image was mapped. */
+    extern bool tt_anticheat_eos_game(void);
+    void *(*probe)(void *) = [](void *) -> void * {
+        static uint8_t sel = 0;   /* ALLOW */
+        if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, sud_lo, sud_len, &sel)) return (void *)(intptr_t)errno;
+        prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
+        return NULL;
+    };
+    void *perr;
+    pthread_t pt;
+    pthread_attr_t a;
+    bool threaded = false;
+    if (tt_anticheat_eos_game() && !pthread_attr_init(&a)) {
+        pthread_attr_setstacksize(&a, 64 * 1024);   /* not the default 8 MB, which glibc would keep cached */
+        threaded = !pthread_create(&pt, &a, probe, NULL);
+        pthread_attr_destroy(&a);
+        if (!threaded) TT_TRACE("syscall: the probe thread could not start: probing on the original thread\n");
+    }
+    if (threaded) pthread_join(pt, &perr);
+    else perr = probe(NULL);
+    if (perr) {
+        TT_TRACE("syscall: no Syscall User Dispatch (Linux 5.11+: %s): system calls the program makes itself run as Linux system calls\n", strerror((int)(intptr_t)perr));
         real_sigaction(SIGSYS, &prev_sigsys, NULL);
         return;
     }
-    prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0);
     sud_on = true;
     TT_TRACE("syscall: Syscall User Dispatch on, libc's code %#lx-%#lx\n", (unsigned long)sud_lo, (unsigned long)(sud_lo + sud_len));
 }

@@ -321,6 +321,11 @@ ck "no pid record for a program the bootstrapper did not start" 'printf "%s" "$o
 #     made, the module killed the game after a second, "Unexpected error. (#1)"); only for such a game
 out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere -- anticheat.exe comm | tr -d '\r')
 ck "EOS game: the process is named after its program" 'printf "%s" "$out" | grep -q "^COMM anticheat.exe$" && printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+#     The module counts the traced thread's prctl calls and sets up at the third: Wine's preloader names the process,
+#     PR_SET_PTRACER, the program's name. Titania's Syscall User Dispatch probe on that thread (on, off) made the
+#     module read the game's maps before the image was there (bug: BattleBit looped on /tmp/eac_wine_pid_*)
+out=$(cd "$B/tests" && HOME="$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere python3 -I ../../tests/prctl_trace.py "$R" anticheat.exe comm 2>"$T/err" | tr -d '\r')
+ck "EOS game: the traced thread's prctl calls are Wine's (name, ptracer, the program's name)" 'printf "%s" "$out" | grep -q "^PRCTLS 15 1499557217 15$" && printf "%s" "$out" | grep -q "^COMM anticheat.exe$"'
 out=$(run "$EMPTY" EAC_LAUNCHERDIR=/nowhere -- anticheat.exe comm | tr -d '\r')
 ck "EOS game, no variable set: named after its program" 'printf "%s" "$out" | grep -q "^COMM anticheat.exe$"'
 out=$(run "$EMPTY" TITANIA_EAC=0 EAC_LAUNCHERDIR=/nowhere -- anticheat.exe comm | tr -d '\r')

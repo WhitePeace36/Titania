@@ -443,7 +443,25 @@ static uint32_t game_image;   /* 0 not yet, 1 mapped, 2 the load failed */
 static uint32_t game_named;
 static bool eos_on;   /* set once by the original thread before the main thread starts (review 207 L2) */
 static bool eos_game(void) { return eos_on; }
-void tt_anticheat_name_prepare(void) { eos_on = tt_eac_enabled() && getenv("EAC_LAUNCHERDIR"); }
+bool tt_anticheat_eos_game(void) { return eos_on; }   /* syscall.cpp: where to probe */
+/* The original thread, before PR_SET_PTRACER: Wine's preloader names the process after itself first (the name does
+ * not matter, the call does: it keeps the current one, read from /proc rather than with a prctl), so the call
+ * after the image is mapped is the third prctl of the traced thread, the one the module acts on (it counts them; one
+ * fewer and it never sets up, one more and it reads /proc/<pid>/maps before the image is there: the game loops on
+ * /tmp/eac_wine_pid_*). No other prctl on this thread before that one (syscall.cpp probes on a thread of its own). */
+void tt_anticheat_name_prepare(void)
+{
+    eos_on = tt_eac_enabled() && getenv("EAC_LAUNCHERDIR");
+    if (!eos_on) return;
+    char name[16] = "";
+    int fd = open("/proc/thread-self/comm", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t n = read(fd, name, sizeof name - 1);
+        close(fd);
+        if (n > 0 && name[n - 1] == '\n') name[n - 1] = 0;
+    }
+    prctl(PR_SET_NAME, name[0] ? name : program_invocation_short_name, 0, 0, 0);
+}
 void tt_anticheat_image_ready(bool mapped)   /* the main thread, the image loaded (or not) */
 {
     if (!eos_game()) return;
