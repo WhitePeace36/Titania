@@ -1321,26 +1321,54 @@ static WINAPI BOOL tt_AllocateLocallyUniqueId(void *luid) { static uint64_t next
 typedef unsigned (WINAPI *beginthread_fn)(void *);
 /* the routine runs from the CRT's own thread start: x86 enters it with esp = 8 mod 16, as Proton 11's ucrtbase
  * (its msvcrt/msvcr* give 12; this one builtin serves all of them. Bug: the thread start's 4) */
-struct begin_pair { beginthread_fn fn; void *arg; };
+struct begin_pair { beginthread_fn fn; void *arg; HANDLE own; };
+/* a _beginthread thread's own handle, which the CRT closes when the thread ends (by returning or _endthread) */
+static __thread HANDLE begin_own;
+static void close_own(void)
+{
+    if (HANDLE h = begin_own) { begin_own = NULL; ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle"))(h); }
+}
 static WINAPI DWORD begin_start(void *v)
 {
     begin_pair p = *(begin_pair *)v; free(v);
-    return tt_call_entry((DWORD (WINAPI *)(void *))p.fn, p.arg, TT_ENTRY_BEGINTHREAD);
+    begin_own = p.own;
+    DWORD r = tt_call_entry((DWORD (WINAPI *)(void *))p.fn, p.arg, TT_ENTRY_BEGINTHREAD);
+    if (p.own) { close_own(); r = 0; }
+    return r;
 }
-static CDECL uintptr_t tt__beginthreadex(void *sec, unsigned stack, beginthread_fn fn, void *arg, unsigned flags, unsigned *tid)
+extern "C" void tt_crt_invalid_parameter(void);   /* msvcrt.cpp */
+/* errno (the CRT's is ours, msvcrt.cpp _errno): EINVAL for no routine (after the invalid-parameter handler), EAGAIN
+ * when the thread cannot be made, as Microsoft's CRT */
+static uintptr_t begin_thread(void *sec, unsigned stack, beginthread_fn fn, void *arg, unsigned flags, unsigned *tid, bool own)
 {
+    if (!fn) { tt_crt_invalid_parameter(); errno = EINVAL; return 0; }
     HANDLE (WINAPI *ct)(void *, SIZE_T, void *, void *, DWORD, DWORD *) = ((void* (WINAPI *)(void*, SIZE_T, void*, void*, DWORD, DWORD*))tt_builtin_lookup("kernel32", "CreateThread"));
     begin_pair *p = (begin_pair *)malloc(sizeof *p);
-    if (!p) return 0;
-    p->fn = fn; p->arg = arg;
-    DWORD t = 0; HANDLE h = ct(sec, stack, (void *)begin_start, p, flags, &t);
-    if (!h) { free(p); return 0; }
+    if (!p) { errno = EAGAIN; return 0; }
+    p->fn = fn; p->arg = arg; p->own = NULL;
+    /* _beginthread: started suspended until the thread knows its handle (it may end before CreateThread returns) */
+    DWORD t = 0; HANDLE h = ct(sec, stack, (void *)begin_start, p, own ? 4 /* CREATE_SUSPENDED */ : flags, &t);
+    if (!h) { free(p); errno = EAGAIN; return 0; }
+    if (own) {
+        p->own = h;
+        if (((DWORD (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "ResumeThread"))(h) == (DWORD)-1)
+            TT_TRACE("_beginthread: ResumeThread of thread %u failed, it stays suspended\n", (unsigned)t);
+    }
     if (tid) *tid = t;
     return (uintptr_t)h;
 }
+static CDECL uintptr_t tt__beginthreadex(void *sec, unsigned stack, beginthread_fn fn, void *arg, unsigned flags, unsigned *tid)
+{
+    return begin_thread(sec, stack, fn, arg, flags, tid, false);
+}
 static CDECL void tt__endthreadex(unsigned code) { void (WINAPI *et)(DWORD) = ((void (WINAPI *)(DWORD))tt_builtin_lookup("kernel32", "ExitThread")); et(code); }
-static CDECL uintptr_t tt__beginthread(void (WINAPI *fn)(void *), unsigned stack, void *arg) { return tt__beginthreadex(NULL, stack, (beginthread_fn)(void *)fn, arg, 0, NULL); }
-static CDECL void tt__endthread(void) { tt__endthreadex(0); }
+/* the handle may already be closed when the caller gets it, as Microsoft's CRT; failure: -1 (_beginthreadex: 0) */
+static CDECL uintptr_t tt__beginthread(void (WINAPI *fn)(void *), unsigned stack, void *arg)
+{
+    uintptr_t h = begin_thread(NULL, stack, (beginthread_fn)(void *)fn, arg, 0, NULL, true);
+    return h ? h : (uintptr_t)-1;
+}
+static CDECL void tt__endthread(void) { close_own(); tt__endthreadex(0); }
 static CDECL void tt__assert(const char *m, const char *f, unsigned l) { tt_log("assertion failed: %s (%s:%u)\n", m, f, l); tt_exit_process(3); }
 static CDECL void tt__wassert(const WCHAR *m, const WCHAR *f, unsigned l) { char *a = tt_w2u(m, -1), *b = tt_w2u(f, -1); tt__assert(a, b, l); }
 extern void *tt_builtin_lookup(const char *, const char *);

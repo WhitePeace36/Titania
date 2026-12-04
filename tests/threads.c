@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1117,6 +1118,36 @@ static int process_info_tests(void)
     CloseHandle(qonly); CloseHandle(full); CloseHandle(ev);
     return pfails;
 }
+/* _beginthread: the CRT closes the thread's handle when it ends, by returning or by _endthread (review 264 L4: it leaked) */
+static void (__cdecl *bt_endthread)(void);
+static void __cdecl bt_return(void *e) { SetEvent((HANDLE)e); }
+static void __cdecl bt_end(void *e) { SetEvent((HANDLE)e); bt_endthread(); }
+static int beginthread_tests(void)
+{
+    HMODULE crt = LoadLibraryA("ucrtbase.dll");
+    uintptr_t (__cdecl *bt)(void (__cdecl *)(void *), unsigned, void *) = (void *)GetProcAddress(crt, "_beginthread");
+    bt_endthread = (void *)GetProcAddress(crt, "_endthread");
+    if (!bt || !bt_endthread) { printf("FAIL: no _beginthread\n"); return 1; }
+    int fails = 0;
+    for (int i = 0; i < 2; i++) {
+        HANDLE e = CreateEventA(NULL, FALSE, FALSE, NULL);
+        HANDLE h = (HANDLE)bt(i ? bt_end : bt_return, 0, e);
+        DWORD f; int gone = 0;
+        if (h != INVALID_HANDLE_VALUE && !WaitForSingleObject(e, 5000))
+            for (int n = 0; n < 500 && !(gone = !GetHandleInformation(h, &f)); n++) Sleep(10);
+        if (!gone) { printf("FAIL: _beginthread %d: handle %p stays open\n", i, h); fails++; }
+        CloseHandle(e);
+    }
+    /* no routine: -1 / 0 with errno EINVAL (review 277 L2: a thread called NULL) */
+    uintptr_t (__cdecl *btx)(void *, unsigned, void *, void *, unsigned, unsigned *) = (void *)GetProcAddress(crt, "_beginthreadex");
+    int *(__cdecl *crt_errno)(void) = (void *)GetProcAddress(crt, "_errno");
+    if (!btx || !crt_errno) { printf("FAIL: no _beginthreadex/_errno\n"); return fails + 1; }
+    *crt_errno() = 0;
+    if (bt(NULL, 0, NULL) != (uintptr_t)-1 || *crt_errno() != EINVAL) { printf("FAIL: _beginthread(NULL)\n"); fails++; }
+    *crt_errno() = 0;
+    if (btx(NULL, 0, NULL, NULL, 0, NULL) != 0 || *crt_errno() != EINVAL) { printf("FAIL: _beginthreadex(NULL)\n"); fails++; }
+    return fails;
+}
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "pinfo-busy")) return pinfo_busy_tests();
     if (argc > 2 && !strcmp(argv[1], "pinfo-il")) return pinfo_il_child((DWORD)strtoul(argv[2], NULL, 10));
@@ -1147,6 +1178,7 @@ int main(int argc, char **argv) {
     if (yield_tests()) ok = 0;
     if (start_stack_tests()) ok = 0;
     if (process_info_tests()) ok = 0;
+    if (beginthread_tests()) ok = 0;
     printf("%s\n", ok ? "THREADS OK" : "THREADS FAIL");
     return ok ? 0 : 1;
 }
