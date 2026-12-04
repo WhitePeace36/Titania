@@ -775,10 +775,24 @@ static WINAPI BOOL tt_wglUseFontOutlinesW(HDC dc, DWORD a, DWORD b, DWORD c, flo
 { (void)dc; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; TT_FIXME("wglUseFontOutlines\n"); tt_set_last_error(ERROR_INVALID_OPERATION_); return FALSE; }
 static WINAPI BOOL tt_wglUseFontOutlinesA(HDC dc, DWORD a, DWORD b, DWORD c, float d, float e, int f, void *g) { return tt_wglUseFontOutlinesW(dc, a, b, c, d, e, f, g); }
 
-static WINAPI BOOL tt_wglDescribeLayerPlane(HDC dc, int a, int b, UINT c, void *d) { (void)dc; (void)a; (void)b; (void)c; (void)d; return FALSE; }
-static WINAPI int tt_wglGetLayerPaletteEntries(HDC dc, int a, int b, int c, void *d) { (void)dc; (void)a; (void)b; (void)c; (void)d; return 0; }
-static WINAPI int tt_wglSetLayerPaletteEntries(HDC dc, int a, int b, int c, const void *d) { (void)dc; (void)a; (void)b; (void)c; (void)d; return 0; }
-static WINAPI BOOL tt_wglRealizeLayerPalette(HDC dc, int a, BOOL b) { (void)dc; (void)a; (void)b; return FALSE; }
+/* Layer planes: describe() reports none (bReserved 0: EGL configs have no overlay or underlay planes), so
+ * every plane call fails as an ICD without overlays does: no plane to describe, no palette (0 entries).
+ * The palette calls use the DC's pixel format: none set gives ERROR_INVALID_PIXEL_FORMAT. */
+static WINAPI BOOL tt_wglDescribeLayerPlane(HDC dc, int fmt, int plane, UINT n, void *out)
+{
+    (void)dc; (void)fmt; (void)plane; (void)n; (void)out;
+    tt_set_last_error(ERROR_INVALID_PARAMETER);
+    return FALSE;
+}
+static void no_layer_palette(HDC dc)
+{
+    tt_set_last_error(tt_wglGetPixelFormat(dc) ? (DWORD)ERROR_INVALID_PARAMETER : (DWORD)ERROR_INVALID_PIXEL_FORMAT);
+}
+static WINAPI int tt_wglGetLayerPaletteEntries(HDC dc, int plane, int first, int count, void *out)
+{ (void)plane; (void)first; (void)count; (void)out; no_layer_palette(dc); return 0; }
+static WINAPI int tt_wglSetLayerPaletteEntries(HDC dc, int plane, int first, int count, const void *in)
+{ (void)plane; (void)first; (void)count; (void)in; no_layer_palette(dc); return 0; }
+static WINAPI BOOL tt_wglRealizeLayerPalette(HDC dc, int plane, BOOL realize) { (void)plane; (void)realize; no_layer_palette(dc); return FALSE; }
 static WINAPI void *tt_wglGetDefaultProcAddress(const char *n) { (void)n; return nullptr; }
 
 /* ------------------------------------------------------------------ wglGetProcAddress */

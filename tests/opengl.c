@@ -124,6 +124,28 @@ int main(int argc, char **argv)
     pSwapInterval = (PFNWGLSWAPINTERVALEXTPROC)wglGetProcAddress("wglSwapIntervalEXT");
     CHECK(pCreateAttribs && pChooseARB && pAttribiv && pSwapInterval);
 
+    /* ---- layer planes: no pixel format has overlay or underlay planes (bReserved 0), so every plane call
+     * fails: nothing to describe, no palette; a DC without a pixel format reports that first */
+    {
+        PIXELFORMATDESCRIPTOR pd; LAYERPLANEDESCRIPTOR lp; COLORREF pal[4] = { 0 };
+        int fmt = GetPixelFormat(dc);
+        CHECK(fmt && DescribePixelFormat(dc, fmt, sizeof pd, &pd) && pd.bReserved == 0);
+        SetLastError(0xdeadbeef);
+        CHECK(!wglDescribeLayerPlane(dc, fmt, 1, sizeof lp, &lp) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(!wglDescribeLayerPlane(dc, fmt, -1, sizeof lp, &lp) && !wglDescribeLayerPlane(dc, fmt, 0, sizeof lp, &lp));
+        CHECK(!wglDescribeLayerPlane(dc, 0, 1, sizeof lp, &lp) && !wglDescribeLayerPlane(dc, fmt, 1, 0, NULL));
+        SetLastError(0xdeadbeef);
+        CHECK(wglGetLayerPaletteEntries(dc, 1, 0, 4, pal) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(wglSetLayerPaletteEntries(dc, 1, 0, 4, pal) == 0 && wglSetLayerPaletteEntries(dc, -1, 0, 4, pal) == 0);
+        CHECK(!wglRealizeLayerPalette(dc, 1, TRUE) && !wglRealizeLayerPalette(dc, 1, FALSE));
+        HDC mem = CreateCompatibleDC(NULL);   /* no pixel format */
+        SetLastError(0xdeadbeef);
+        CHECK(wglGetLayerPaletteEntries(mem, 1, 0, 4, pal) == 0 && GetLastError() == ERROR_INVALID_PIXEL_FORMAT);
+        SetLastError(0xdeadbeef);
+        CHECK(!wglRealizeLayerPalette(mem, 1, TRUE) && GetLastError() == ERROR_INVALID_PIXEL_FORMAT);
+        DeleteDC(mem);
+    }
+
     /* ---- font display lists */
     SelectObject(dc, GetStockObject(SYSTEM_FONT));
     CHECK(wglUseFontBitmapsA(dc, 32, 96, 1000));
