@@ -842,7 +842,8 @@ __asm__(".pushsection .text\n.globl tt_call_entry_n\n.hidden tt_call_entry_n\n.t
  * executable exports the libc functions the module calls whose x86-64-v3 build keeps SSE values on the stack with
  * aligned moves and does not realign (src/unixlib.dynlist; list and how it was found: docs/ANTICHEAT.md): a host
  * library's call comes here first and reaches libc's on the 16-byte boundary libc was built for. Titania's own calls
- * pass through too. The real ones are resolved once at startup: dlsym is not async-signal-safe and takes the loader lock. */
+ * pass through too. fork's real one is resolved once at startup (dlsym is not async-signal-safe and takes the loader
+ * lock); the others also resolve on first use, for a host library constructor that calls them before that. */
 static pid_t (*real_fork)(void);
 static int (*real_getaddrinfo)(const char *, const char *, const struct addrinfo *, struct addrinfo **);
 static struct tm *(*real_gmtime)(const time_t *);
@@ -856,6 +857,10 @@ __attribute__((constructor)) static void load_real_libc(void)
 }
 /* glibc renames gmtime/localtime_r under _TIME_BITS=64: the module's calls would bypass these wrappers */
 static_assert(sizeof(time_t) == 4, "i386 libc realign wrappers assume 32-bit time_t");
+template <typename F> static void tt_libc_resolve(F &fn, const char *name)
+{
+    __atomic_store_n(&fn, (F)dlsym(RTLD_NEXT, name), __ATOMIC_RELAXED);   /* racing threads store the same value */
+}
 #define TT_LIBC_REALIGN extern "C" __attribute__((visibility("default"), force_align_arg_pointer))
 TT_LIBC_REALIGN pid_t fork(void) noexcept
 {
@@ -864,16 +869,19 @@ TT_LIBC_REALIGN pid_t fork(void) noexcept
 }
 TT_LIBC_REALIGN int getaddrinfo(const char *node, const char *service, const struct addrinfo *hints, struct addrinfo **res)
 {
+    if (!real_getaddrinfo) tt_libc_resolve(real_getaddrinfo, "getaddrinfo");
     if (!real_getaddrinfo) { errno = ENOSYS; return EAI_SYSTEM; }
     return real_getaddrinfo(node, service, hints, res);
 }
 TT_LIBC_REALIGN struct tm *gmtime(const time_t *t) noexcept
 {
+    if (!real_gmtime) tt_libc_resolve(real_gmtime, "gmtime");
     if (!real_gmtime) { errno = ENOSYS; return nullptr; }
     return real_gmtime(t);
 }
 TT_LIBC_REALIGN struct tm *localtime_r(const time_t *t, struct tm *out) noexcept
 {
+    if (!real_localtime_r) tt_libc_resolve(real_localtime_r, "localtime_r");
     if (!real_localtime_r) { errno = ENOSYS; return nullptr; }
     return real_localtime_r(t, out);
 }

@@ -4,13 +4,24 @@
  * call that skipped Titania's would reach them directly, with the caller's alignment. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <netdb.h>
 #include <sys/types.h>
+#include <time.h>
 __attribute__((visibility("default"))) unsigned forkprobe_entry_sp[4] = { 99, 99, 99, 99 };
+__attribute__((visibility("default"))) int forkprobe_early = -1;   /* the calls from the constructor below worked */
 void *forkprobe_next[4];
 __attribute__((constructor)) static void forkprobe_init(void)
 {
     static const char *const names[4] = { "fork", "getaddrinfo", "gmtime", "localtime_r" };
     for (int i = 0; i < 4; i++) forkprobe_next[i] = dlsym(RTLD_NEXT, names[i]);
+    /* a host library constructor runs before the executable's: Titania's wrappers must already work (review 275 L2) */
+    struct tm *(*gm)(const time_t *) = dlsym(RTLD_DEFAULT, "gmtime");
+    struct tm *(*lt)(const time_t *, struct tm *) = dlsym(RTLD_DEFAULT, "localtime_r");
+    int (*gai)(const char *, const char *, const struct addrinfo *, struct addrinfo **) = dlsym(RTLD_DEFAULT, "getaddrinfo");
+    time_t now = 0; struct tm tm;
+    struct addrinfo hints = { .ai_flags = AI_NUMERICHOST | AI_NUMERICSERV }, *ai = NULL;
+    forkprobe_early = gm && lt && gai && gm(&now) && lt(&now, &tm) && gai("127.0.0.1", "80", &hints, &ai) == 0;
+    if (ai) freeaddrinfo(ai);
 }
 #ifdef __i386__
 #define PROBE(name, i) __asm__(".text\n.globl " #name "\n.type " #name ",@function\n" #name ":\n" \

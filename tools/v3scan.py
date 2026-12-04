@@ -37,7 +37,7 @@ info = {}
 for st in s:
     res = None; edges = []
     for a, x in body(st):
-        if REALIGN.match(x): res = None; edges = []; break   # realigning function: it and its callees are safe
+        if REALIGN.match(x): break   # what follows the realign (and its callees) is safe; what came before is not
         if ALIGNED.match(x) and res is None: res = (a, x)
         m = BR.match(x)
         if m:

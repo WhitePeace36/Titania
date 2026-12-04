@@ -482,7 +482,8 @@ __asm__(".text\n.globl align_call\n.hidden align_call\n.type align_call,@functio
 /* 9: a host function the PE side calls straight, with its own stack (topics 270, 275: EOS Easy Anti-Cheat's 32-bit
  * bootstrapper calls its Linux module that way, and the module calls libc): direct_fork returns the child's exit code
  * and, through fork_sp, the stack pointer mod 16 at the entry of the libc functions behind Titania's (tests/forkprobe.c,
- * preloaded): their common value, or 100 + the index of the first that differs */
+ * preloaded): their common value, or 100 + the index of the first that differs. The exit code is -1 also when the
+ * probe's constructor, which runs before Titania's, saw them fail */
 struct fork_params { int (*fn)(unsigned *); };
 static int direct_fork(unsigned *fork_sp)
 {
@@ -496,6 +497,8 @@ static int direct_fork(unsigned *fork_sp)
     unsigned *probe = dlsym(RTLD_DEFAULT, "forkprobe_entry_sp");
     *fork_sp = probe ? probe[0] : 98;
     for (int i = 1; probe && i < 4; i++) if (probe[i] != probe[0]) { *fork_sp = 100 + i; break; }
+    int *early = dlsym(RTLD_DEFAULT, "forkprobe_early");
+    if (early && *early != 1) ok = 0;
     return ok && pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 static NTSTATUS fork_fn(void *args) { ((struct fork_params *)args)->fn = direct_fork; return 0; }
