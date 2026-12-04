@@ -53,6 +53,11 @@ struct tt_wl_window {
     tt_window *win;
     struct attention *attn;    /* an xdg_activation token on its way for FlashWindow (NULL: none) */
     int attn_requests, attn_sent;   /* test hooks: FlashWindow requests, activate requests made from them */
+    struct attention *act;     /* a focus token (with our input serial) on its way for SetForegroundWindow (NULL: none) */
+    bool want_focus;           /* SetForegroundWindow before it was mapped: asked for at the first map */
+    int act_requests, act_sent;     /* test hooks: focus tokens asked for, activate requests made with them */
+    bool want_attention;       /* SetForegroundWindow before it was mapped, another program in front: flashed at the first map */
+    unsigned attn_epoch;       /* wl.focus_epoch of the last SetForegroundWindow flash: one per focus loss (0: none) */
     struct wl_surface *surface;
     struct xdg_surface *xdg;
     struct xdg_toplevel *top;
@@ -223,6 +228,8 @@ struct tt_wl_state {
     int test_edges;
     int test_grabs;
     struct tt_wl_window *pointer_focus, *keyboard_focus;
+    bool focus_away;                         /* the keyboard left a shown surface of ours for no other of ours: another program is in front */
+    unsigned focus_epoch = 1;                /* counts the keyboard coming to a surface of ours (atomic) */
     int cursor_idc = 32512;
     bool want_lock;
     int repeat_rate, repeat_delay, repeat_fd = -1;
@@ -247,7 +254,7 @@ struct pres_req { struct tt_wl_window *ww; bool content; struct wl_output *out; 
  * attention: the compositor does not raise the window, it marks it as demanding attention (the
  * task bar entry flashes) until the user goes to it. The token arrives later; a window gone by then
  * gets nothing. */
-struct attention { struct tt_wl_window *ww; struct xdg_activation_token_v1 *token; };
+struct attention { struct tt_wl_window *ww; struct xdg_activation_token_v1 *token; bool focus; };
 struct dmabuf_fb {
     struct zwp_linux_dmabuf_feedback_v1 *obj;
     void *table; size_t table_size;

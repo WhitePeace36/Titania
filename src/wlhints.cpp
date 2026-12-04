@@ -202,13 +202,18 @@ static WINAPI int tt_TitaniaWlTestWarps(int *hints, int *pending)
  * deactivates it now, as its escape shortcut would, then the state; 0x11: the same with the keyboard
  * leaving in the same read, as a compositor may send it on a focus change), 2 the images of its icon (0 the default icon), 3 its set_icon
  * requests, 4 owned-window state (1 xdg parent, 2 xdg_dialog_v1, 4 modal), 5 FlashWindow attention requests,
- * 6 xdg_activation activate requests sent for them (the token arrived), 7 the compositor has xdg_activation_v1, 0x20 (any h): the icon
+ * 6 xdg_activation activate requests sent for them (the token arrived), 7 the compositor has xdg_activation_v1, 8 focus tokens
+ * asked for it (SetForegroundWindow/BringWindowToTop with our input serial), 9 activate requests made with them, 10 it has the keyboard focus,
+ * 11/12 the compositor's wl_keyboard.leave/enter for it, then 1: another program is taken to be in front; any h:
+ * 0x40 activate requests made with the launcher's XDG_ACTIVATION_TOKEN, 0x41 that token is still unused, 0x42 tokens made
+ * for child processes, 0x43 tokens asked for them; 0x20 (any h): the icon
  * image sets alive in the process, 0x30: the pointer enters h (as the backend reports it; also
  * without a Wayland surface), 0x100 + size: the centre pixel of its icon image of that size; -1 without hooks or
  * for a window without a Wayland toplevel */
 static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
 {
     if (what == 0x20) return hooks_on() ? tt_wl_test_icon(nullptr, 2) : -1;
+    if (what >= 0x40 && what <= 0x43) return hooks_on() ? tt_wl_test_activate(nullptr, what == 0x43 ? 6 : what - 0x40 + 2) : -1;
     tt_window *w = hooks_on() ? tt_window_get(h) : nullptr;
     if (what == 0x30 && w) { tt_user_on_pointer_enter(w, true); return 0; }   /* as the backend's wl_pointer.enter on h */
     if (!w || !w->wl) return -1;
@@ -223,6 +228,11 @@ static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
     case 5: return tt_wl_test_attention(w->wl, 0);
     case 6: return tt_wl_test_attention(w->wl, 1);
     case 7: return tt_wl_test_attention(w->wl, 2);
+    case 8: return tt_wl_test_activate(w->wl, 0);
+    case 9: return tt_wl_test_activate(w->wl, 1);
+    case 10: return tt_wl_test_activate(w->wl, 5);
+    case 11: return tt_wl_test_keyboard(w->wl, false);
+    case 12: return tt_wl_test_keyboard(w->wl, true);
     }
     if (what >= 0x100) return tt_wl_test_icon(w->wl, what);
     return -1;

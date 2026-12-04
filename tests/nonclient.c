@@ -96,7 +96,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
     return DefWindowProcW(h, m, w, l);
 }
 /* on Wayland, menus and tooltips are xdg_popups that may leave their owner; headless they are drawn into it */
-static int xdg_popups(void) { const char *w = getenv("WAYLAND_DISPLAY"), *x = getenv("TITANIA_XDG_POPUP"); return w && *w && !(x && x[0] == '0'); }
+static int xdg_popups(void) { const char *w = getenv("WAYLAND_DISPLAY"), *x = getenv("TITANIA_XDG_POPUP"); return w && *w && strncmp(w, "titania-none-", 13) && !(x && x[0] == '0'); }   /* (run_tests.sh: headless is titania-none-<pid>) */
 static void pump(void) { MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); } }
 static HWND child(DWORD style, DWORD ex, int x, int y, int cx, int cy, HWND parent)
 {

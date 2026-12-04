@@ -671,31 +671,249 @@ static void attn_done(void *d, struct xdg_activation_token_v1 *t, const char *to
 {
     attention *a = (attention *)d;
     tt_wl_lock();
-    if (a->ww && a->ww->surface && wl.activation) { xdg_activation_v1_activate(wl.activation, token, a->ww->surface); a->ww->attn_sent++; }
-    if (a->ww) a->ww->attn = NULL;
+    if (a->ww && a->ww->surface && wl.activation) {
+        xdg_activation_v1_activate(wl.activation, token, a->ww->surface);
+        if (a->focus) a->ww->act_sent++; else a->ww->attn_sent++;
+    }
+    if (a->ww) (a->focus ? a->ww->act : a->ww->attn) = NULL;
     tt_wl_unlock();
     xdg_activation_token_v1_destroy(t);
     delete a;
     flush();
 }
 static const struct xdg_activation_token_v1_listener attn_listener = { attn_done };
-bool tt_wl_request_attention(struct tt_wl_window *ww)
+/* under the lock: a token without a serial for ww, activated as it comes */
+static bool attention_locked(struct tt_wl_window *ww)
 {
-    if (!ww || !wl.ok) return false;
-    tt_wl_lock();
     ww->attn_requests++;
     bool ok = wl.activation && ww->surface && ww->top;
     if (ok && !ww->attn) {   /* one token at a time: the window demands attention already */
-        attention *a = new attention{ ww, xdg_activation_v1_get_activation_token(wl.activation) };
+        attention *a = new attention{ ww, xdg_activation_v1_get_activation_token(wl.activation), false };
         ww->attn = a;
         xdg_activation_token_v1_add_listener(a->token, &attn_listener, a);
         xdg_activation_token_v1_set_surface(a->token, ww->surface);
         xdg_activation_token_v1_set_app_id(a->token, "titania");   /* the toplevels' app_id */
         xdg_activation_token_v1_commit(a->token);
     }
+    return ok;
+}
+bool tt_wl_request_attention(struct tt_wl_window *ww)
+{
+    if (!ww || !wl.ok) return false;
+    tt_wl_lock();
+    bool ok = attention_locked(ww);
     tt_wl_unlock();
     flush();
     return ok;
+}
+/* under the lock: SetForegroundWindow was denied, ww's task bar entry flashes: once per focus loss (until the keyboard comes
+ * back to one of our surfaces). Bug (review 241 M3): a game calling it every frame in the background asked the compositor
+ * for a token and an activation every frame. */
+static void demand_attention_locked(struct tt_wl_window *ww)
+{
+    unsigned e = __atomic_load_n(&wl.focus_epoch, __ATOMIC_ACQUIRE);
+    if (ww->attn_epoch == e) return;
+    ww->attn_epoch = e;
+    attention_locked(ww);
+}
+void tt_wl_demand_attention(struct tt_wl_window *ww)
+{
+    if (!ww || !wl.ok) return;
+    tt_wl_lock();
+    if (!ww->configured) ww->want_attention = true;   /* at its map (activate_mapped) */
+    else demand_attention_locked(ww);
+    tt_wl_unlock();
+    flush();
+}
+/* ------------------------------------------------------------------ foreground (SetForegroundWindow, BringWindowToTop)
+ * Windows lets the foreground process, and a process it started, bring its windows to the front; others get a flashing
+ * task bar button instead. Wayland's form of that permission is an xdg_activation token: one made with the serial of an
+ * input event on our focused surface moves the focus to another of our windows, and one a launcher hands over in
+ * XDG_ACTIVATION_TOKEN (the desktop, Steam, a Titania parent: tt_wl_child_token_end) lets the program's first
+ * window take the focus as it maps. The variable is taken out of the host environment at start, so it is used once and
+ * never inherited stale. */
+static pthread_mutex_t startup_lock = PTHREAD_MUTEX_INITIALIZER;
+static char *startup_token;   /* until used; under startup_lock */
+static int startup_used;      /* test hook: activate requests made with it */
+void tt_wl_take_startup_token(void)
+{
+    const char *t = getenv("XDG_ACTIVATION_TOKEN");
+    size_t n = t ? strlen(t) : 0;
+    if (n && n < TT_WL_TOKEN_MAX) startup_token = strdup(t);   /* (before any other thread) */
+    unsetenv("XDG_ACTIVATION_TOKEN");
+}
+static bool have_startup_token(void)
+{
+    pthread_mutex_lock(&startup_lock);
+    bool r = startup_token != NULL;
+    pthread_mutex_unlock(&startup_lock);
+    return r;
+}
+static char *take_startup_token(void)
+{
+    pthread_mutex_lock(&startup_lock);
+    char *t = startup_token;
+    startup_token = NULL;
+    pthread_mutex_unlock(&startup_lock);
+    return t;
+}
+/* under the lock: activate ww with the launcher's token; false: there is none (left) */
+static bool startup_activate(struct tt_wl_window *ww)
+{
+    if (!wl.activation || !ww->surface) return false;
+    char *t = take_startup_token();
+    if (!t) return false;
+    xdg_activation_v1_activate(wl.activation, t, ww->surface);
+    __atomic_add_fetch(&startup_used, 1, __ATOMIC_RELAXED);
+    free(t);
+    return true;
+}
+/* under the lock: a token for ww made with the serial of our last input on the focused surface; false: we do not
+ * have the keyboard focus (or the compositor cannot do it) */
+static bool focus_request(struct tt_wl_window *ww)
+{
+    struct tt_wl_window *f = wl.keyboard_focus;
+    if (!wl.activation || !wl.seat || !f || !f->surface || !ww->surface) return false;
+    ww->act_requests++;
+    if (ww->act) return true;   /* one is on its way */
+    attention *a = new attention{ ww, xdg_activation_v1_get_activation_token(wl.activation), true };
+    ww->act = a;
+    xdg_activation_token_v1_add_listener(a->token, &attn_listener, a);
+    xdg_activation_token_v1_set_serial(a->token, wl.last_serial, wl.seat);
+    xdg_activation_token_v1_set_surface(a->token, f->surface);
+    xdg_activation_token_v1_set_app_id(a->token, "titania");
+    xdg_activation_token_v1_commit(a->token);
+    return true;
+}
+/* under the lock: ww's toplevel was just mapped (its first configure acked and committed with a buffer). Windows
+ * activates a program's first shown window when a launcher in the foreground started it: the launcher's token does
+ * that here, unless one of our windows has the focus already (an input-serial token does then; the launcher's stays for
+ * a child, tt_wl_child_token_end). It goes to the first such window, a splash screen too: Windows' permission is the
+ * process's (until input elsewhere), not one window's, and the splash's focus makes the input-serial tokens for the
+ * windows after it. Do not make it per window. A SetForegroundWindow made before the map asks for the focus now, or
+ * flashes when it was denied (another program in front). */
+static void activate_mapped(struct tt_wl_window *ww)
+{
+    if (!ww->top || ww->is_popup) return;
+    bool want = ww->want_focus, flash = ww->want_attention;
+    ww->want_focus = ww->want_attention = false;
+    if (ww->win && (ww->win->exstyle & 0x08000000 /* WS_EX_NOACTIVATE */) && !want) return;
+    if (wl.keyboard_focus == ww) return;
+    /* (a WS_EX_NOACTIVATE window the compositor focused anyway is not one: on Windows it never has the focus) */
+    struct tt_wl_window *f = wl.keyboard_focus;
+    if (f && !(f->win && (f->win->exstyle & 0x08000000))) { if (want) focus_request(ww); return; }
+    if (startup_activate(ww)) return;
+    if (want && focus_request(ww)) return;
+    if (flash && wl.focus_away) demand_attention_locked(ww);
+}
+int tt_wl_activate(struct tt_wl_window *ww)
+{
+    if (!ww || !wl.ok) return 1;   /* no compositor to ask: the window is in front */
+    tt_wl_lock();
+    int r = 1;
+    if (!ww->top || ww->is_popup || wl.keyboard_focus == ww) {}   /* nothing to ask for */
+    else if (!ww->configured) {                                   /* asked for when it is mapped */
+        ww->want_focus = true;
+        if (wl.focus_away && !have_startup_token()) r = 0;        /* nothing will be able to ask (review 241 L3) */
+    }
+    else if (wl.keyboard_focus ? focus_request(ww) || startup_activate(ww) : startup_activate(ww) || focus_request(ww)) {}   /* (ours: the launcher's token stays for a child) */
+    else if (wl.keyboard_focus) {}                                /* ours, but the compositor has no xdg_activation_v1 */
+    else if (wl.focus_away) r = 0;                                /* another program is in front: not ours to take */
+    tt_wl_unlock();
+    flush();
+    return r;
+}
+bool tt_wl_may_activate(void)
+{
+    if (!wl.ok) return true;
+    tt_wl_lock();
+    pthread_mutex_lock(&startup_lock);
+    bool r = wl.keyboard_focus || !wl.focus_away || startup_token;
+    pthread_mutex_unlock(&startup_lock);
+    tt_wl_unlock();
+    return r;
+}
+/* CreateProcess: a token for the child (XDG_ACTIVATION_TOKEN in its host environment). A process with the keyboard
+ * focus makes one with its last input serial (Windows: the foreground process's child may take the foreground); one
+ * that has none passes on its launcher's token while unused (a launcher stub that starts the real game). Asked for as
+ * CreateProcess starts (tt_wl_child_token_begin), so the round trip overlaps its setup, and collected as the child's
+ * environment is built (tt_wl_child_token_end), waiting until 100 ms after the start for the compositor. */
+struct child_token { char *tok; bool done, abandoned; struct timespec end; };
+static pthread_mutex_t child_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t child_cond = PTHREAD_COND_INITIALIZER;
+static void child_token_done(void *d, struct xdg_activation_token_v1 *t, const char *token)
+{
+    child_token *c = (child_token *)d;
+    pthread_mutex_lock(&child_lock);
+    if (c->abandoned) delete c;
+    else { c->tok = token && *token && strlen(token) < TT_WL_TOKEN_MAX ? strdup(token) : NULL; c->done = true; pthread_cond_broadcast(&child_cond); }
+    pthread_mutex_unlock(&child_lock);
+    xdg_activation_token_v1_destroy(t);
+}
+static const struct xdg_activation_token_v1_listener child_token_listener = { child_token_done };
+static int child_tokens, child_requests;   /* test hooks: tokens made for children, asked for them */
+void *tt_wl_child_token_begin(void)
+{
+    child_token *c = NULL;
+    if (wl.ok && pthread_self() != wl.thread) {
+        tt_wl_lock();
+        struct tt_wl_window *f = wl.keyboard_focus;
+        if (wl.activation && wl.seat && f && f->surface) {
+            c = new child_token{ NULL, false, false, {} };
+            clock_gettime(CLOCK_MONOTONIC, &c->end);
+            c->end.tv_nsec += 100000000L;
+            if (c->end.tv_nsec >= 1000000000L) { c->end.tv_sec++; c->end.tv_nsec -= 1000000000L; }
+            struct xdg_activation_token_v1 *t = xdg_activation_v1_get_activation_token(wl.activation);
+            xdg_activation_token_v1_add_listener(t, &child_token_listener, c);
+            xdg_activation_token_v1_set_serial(t, wl.last_serial, wl.seat);
+            xdg_activation_token_v1_set_surface(t, f->surface);
+            xdg_activation_token_v1_set_app_id(t, "titania");
+            xdg_activation_token_v1_commit(t);
+            __atomic_add_fetch(&child_requests, 1, __ATOMIC_RELAXED);
+        }
+        tt_wl_unlock();
+        flush();
+    }
+    return c;
+}
+bool tt_wl_child_token_end(void *h, char *buf, size_t cap)
+{
+    child_token *c = (child_token *)h;
+    bool ok = false;
+    if (buf && cap) buf[0] = 0;
+    if (c) {
+        pthread_mutex_lock(&child_lock);
+        /* (CLOCK_MONOTONIC: a wall-clock set neither lengthens nor skips the wait; review 241 M2) */
+        while (buf && !c->done && pthread_cond_clockwait(&child_cond, &child_lock, CLOCK_MONOTONIC, &c->end) == 0) {}
+        ok = buf && c->done && c->tok && strlen(c->tok) < cap;
+        if (ok) { strcpy(buf, c->tok); __atomic_add_fetch(&child_tokens, 1, __ATOMIC_RELAXED); }
+        if (c->done) { free(c->tok); delete c; } else c->abandoned = true;   /* the token comes for nobody */
+        pthread_mutex_unlock(&child_lock);
+    }
+    if (ok || !buf || cap < 2) return ok;
+    pthread_mutex_lock(&startup_lock);
+    ok = startup_token && strlen(startup_token) < cap;
+    if (ok) strcpy(buf, startup_token);
+    pthread_mutex_unlock(&startup_lock);
+    return ok;
+}
+/* test hooks: [0] focus tokens asked for ww, [1] activate requests made with them, [2] activate requests made with the
+ * launcher's token (any ww), [3] the launcher's token is still unused, [4] tokens made for children, [5] ww has the keyboard
+ * focus, [6] tokens asked for children (any ww) */
+int tt_wl_test_activate(struct tt_wl_window *ww, int what)
+{
+    if ((what >= 2 && what <= 4) || what == 6) {
+        pthread_mutex_lock(&startup_lock);
+        int r = what == 2 ? __atomic_load_n(&startup_used, __ATOMIC_RELAXED) : what == 3 ? startup_token != NULL
+              : what == 4 ? __atomic_load_n(&child_tokens, __ATOMIC_RELAXED) : __atomic_load_n(&child_requests, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&startup_lock);
+        return r;
+    }
+    if (!ww) return -1;
+    tt_wl_lock();
+    int r = what == 0 ? ww->act_requests : what == 1 ? ww->act_sent : wl.keyboard_focus == ww;
+    tt_wl_unlock();
+    return r;
 }
 /* test hook: [0] requests, [1] activate requests sent with a token, [2] the compositor has xdg_activation_v1 */
 int tt_wl_test_attention(struct tt_wl_window *ww, int what)
@@ -773,7 +991,7 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     wl_surface_commit(ww->surface);
     bool mapped_now = !ww->configured;
     ww->configured = true;
-    if (mapped_now) owner_mapped(ww);
+    if (mapped_now) { owner_mapped(ww); activate_mapped(ww); }
     tt_window *w = ww->win;
     bool fs = ww->fullscreen, mx = ww->maximized, act = ww->activated;
     uint32_t settled = fs_settled(ww);

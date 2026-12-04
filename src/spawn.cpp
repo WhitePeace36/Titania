@@ -528,11 +528,17 @@ struct STARTUPINFOW_ { DWORD cb; WCHAR *lpReserved, *lpDesktop, *lpTitle; DWORD 
 struct PROCESS_INFORMATION_ { HANDLE hProcess, hThread; DWORD dwProcessId, dwThreadId; };
 TT_ASSERT64(sizeof(STARTUPINFOW_) == 104 && sizeof(PROCESS_INFORMATION_) == 24, "process structs");
 
-bool is_pe(const std::string &unix_path)
+/* subsys: the optional header's Subsystem (2 GUI, 3 console; 0: no PE header) */
+bool is_pe(const std::string &unix_path, int *subsys = nullptr)
 {
+    if (subsys) *subsys = 0;
     int fd = open(unix_path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     char mz[2] = {}; bool ok = read(fd, mz, 2) == 2 && mz[0] == 'M' && mz[1] == 'Z';
+    uint32_t lfanew = 0, sig = 0; uint16_t ss = 0;
+    if (ok && subsys && pread(fd, &lfanew, 4, 0x3C) == 4 && lfanew < 0x10000000u && pread(fd, &sig, 4, lfanew) == 4 && sig == 0x4550
+        && pread(fd, &ss, 2, (off_t)lfanew + 4 + 20 + 68 /* Subsystem: the same place in PE32 and PE32+ */) == 2)
+        *subsys = ss;
     close(fd);
     return ok;
 }
@@ -662,12 +668,22 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     if (app ? !find_exe(W(app), exe) : !program_from_cmdline(cmd, exe)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
     { extern void tt_registry_save(void); tt_registry_save(); }   /* the child reads the registry as it is now */
     /* a batch file runs in the command processor, as on Windows: cmd.exe /c "<command line>" */
-    if (exe.size() > 4 && (!strcasecmp(exe.c_str() + exe.size() - 4, ".bat") || !strcasecmp(exe.c_str() + exe.size() - 4, ".cmd")) && !is_pe(exe)) {
+    bool batch = exe.size() > 4 && (!strcasecmp(exe.c_str() + exe.size() - 4, ".bat") || !strcasecmp(exe.c_str() + exe.size() - 4, ".cmd")) && !is_pe(exe);
+    if (batch) {
         char b[PATH_MAX];   /* the prefix's case: a Wine-made one has windows/syswow64 (audit 6.6) */
         exe = tt_prefix_path(b, sizeof b, NULL, TT_64 ? "drive_c/windows/system32/cmd.exe" : "drive_c/windows/SysWOW64/cmd.exe");
         cmd = u"C:\\windows\\system32\\cmd.exe /c \"" + cmd + u"\"";
     }
-    if (!is_pe(exe)) { tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */); return FALSE; }
+    int subsys;
+    if (!is_pe(exe, &subsys)) { tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */); return FALSE; }
+    /* the child's foreground permission (Windows: a process the foreground one starts may take the foreground): an
+     * xdg_activation token in its host environment, used by its first window. Asked for now, so the compositor's round
+     * trip overlaps the setup below. Not for hidden helpers, a console program without a console window
+     * (CREATE_NO_WINDOW, DETACHED_PROCESS) or a batch file: a compositor may keep only its latest token (KWin), and a
+     * launcher's helpers started right after the game would take the game's (review 241 M2). A GUI program keeps it with
+     * DETACHED_PROCESS, which means nothing for it: launchers start games so. */
+    bool hidden_helper = batch || (subsys == 3 /* IMAGE_SUBSYSTEM_WINDOWS_CUI */ && (flags & (0x08000000 /* CREATE_NO_WINDOW */ | 0x8 /* DETACHED_PROCESS */)));
+    struct child_tok { void *h; ~child_tok() { if (h) tt_wl_child_token_end(h, nullptr, 0); } } act = { hidden_helper ? nullptr : tt_wl_child_token_begin() };
     std::string cwd;
     if (dir) {
         char *u = tt_w2u(dir, -1), *x = tt_win_to_unix(u); free(u);
@@ -845,8 +861,14 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
         for (const char *name : eos_vars) { size_t l = strlen(name); if (!strncmp(e, name, l) && e[l] == '=') return true; }
         return false;
     };
-    for (char **e = environ; *e; e++) if (strncmp(*e, "TITANIA_SPAWN_FD=", 17) && !is_eos_var(*e)) envp.push_back(*e);
+    for (char **e = environ; *e; e++)
+        if (strncmp(*e, "TITANIA_SPAWN_FD=", 17) && strncmp(*e, "XDG_ACTIVATION_TOKEN=", 21) && !is_eos_var(*e)) envp.push_back(*e);
     for (std::string &v : synced) envp.push_back(v.data());
+    /* the foreground permission (Windows: a process the foreground one starts may take the foreground): an
+     * xdg_activation token in its host environment, used by its first window */
+    char act_tok[21 + TT_WL_TOKEN_MAX] = "XDG_ACTIVATION_TOKEN=";
+    if (!hidden_helper && tt_wl_child_token_end(act.h, act_tok + 21, TT_WL_TOKEN_MAX)) envp.push_back(act_tok);
+    act.h = nullptr;
     char spawn_fd[64];
     struct stat mst;
     snprintf(spawn_fd, sizeof spawn_fd, "TITANIA_SPAWN_FD=3:%llu", fstat(mfd, &mst) ? 0ull : (unsigned long long)mst.st_ino);

@@ -941,6 +941,9 @@ struct tt_spawn_shared {
 static_assert(offsetof(struct tt_spawn_shared, main_teb) == 88 && offsetof(struct tt_spawn_shared, ctx) == 96 &&
               offsetof(struct tt_spawn_shared, main_peb) == 1376 && offsetof(struct tt_spawn_shared, main_seq) == 1384 &&
               offsetof(struct tt_spawn_shared, imp_size) == 1404, "tt_spawn_shared: one layout for both runtimes");
+#define TT_WL_TOKEN_MAX 512                   /* longest xdg_activation token taken from or handed to a launcher (wayland_surface.cpp) */
+void *tt_wl_child_token_begin(void);   /* CreateProcess, as it starts: ask for a focus token for the child (NULL: not asked) */
+bool tt_wl_child_token_end(void *h, char *buf, size_t cap);   /* collect it (or the unused launcher token); buf NULL: give up; false: none */
 #define TT_MAIN_STARTING 0                    /* not at the start wait yet */
 #define TT_MAIN_READY 1                       /* waiting for the first ResumeThread, ctx valid */
 #define TT_MAIN_RUNNING 2

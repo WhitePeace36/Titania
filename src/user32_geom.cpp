@@ -222,14 +222,36 @@ void tt_window_surface_rect(tt_window *top, RECT *r)
 }
 void tt_window_client_origin(tt_window *w, LONG *x, LONG *y) { client_origin(w, x, y); }
 static WINAPI BOOL tt_MoveWindow(HWND h, int x, int y, int cx, int cy, BOOL repaint) { (void)repaint; return tt_SetWindowPos(h, NULL, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE); }
-static WINAPI BOOL tt_BringWindowToTop(HWND h) { (void)h; return TRUE; }
+/* w becomes the active window and the compositor is asked to give it the keyboard focus (tt_wl_activate: with our
+ * input serial while we have the focus, or the launcher's token). False: another program is in front; the foreground
+ * stays there (GetForegroundWindow does not change: games compare it with their window to know whether they have the
+ * focus) and SetForegroundWindow flashes the task bar button (flash), once per focus loss. */
+static bool foreground(tt_window *w, bool flash)
+{
+    if (!tt_wl_available()) { set_active(w); tt_wnf_foreground(true); return true; }   /* no compositor to decide: the process is the foreground one */
+    if (w->wl ? !tt_wl_activate(w->wl) : !tt_wl_may_activate()) {   /* (a window never shown: whether the process may) */
+        if (flash && w->wl) tt_wl_demand_attention(w->wl);
+        return false;
+    }
+    set_active(w);
+    return true;
+}
 static WINAPI BOOL tt_SetForegroundWindow(HWND h)
 {
     tt_window *w = tt_window_get(h);
     if (!w) return FALSE;
-    set_active(w);
-    tt_wl_activate(w->wl);
-    if (!w->wl) tt_wnf_foreground(true);   /* no compositor to decide: the process is the foreground one */
+    return foreground(w, true);
+}
+/* SetWindowPos(HWND_TOP, SWP_NOMOVE | SWP_NOSIZE): the top of its siblings, and activated (a child gets
+ * WM_CHILDACTIVATE, a minimized top-level window stays as it is) */
+static WINAPI BOOL tt_BringWindowToTop(HWND h)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) return tt_SetWindowPos(h, (HWND)0 /* HWND_TOP */, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);   /* another process's, or ERROR_INVALID_WINDOW_HANDLE */
+    if (!tt_SetWindowPos(h, (HWND)0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)) return FALSE;
+    if (!(w = tt_window_get(h))) return TRUE;   /* destroyed by its WM_WINDOWPOSCHANGING */
+    if (tt_is_child_style(w->style)) send_message(h, 0x0022 /* WM_CHILDACTIVATE */, 0, 0);
+    else if ((w->style & (WS_MINIMIZE | WS_VISIBLE)) == WS_VISIBLE && active_hwnd != h) foreground(w, false);   /* (not a hidden one) */
     return TRUE;
 }
 static WINAPI HWND tt_GetForegroundWindow(void) { return active_hwnd; }

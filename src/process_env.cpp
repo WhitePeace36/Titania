@@ -1006,6 +1006,7 @@ void tt_init_environment(int argc, char **argv, const char *exe_unix)
 {
     prefix_init();
     { extern void tt_kuser_init(void); tt_kuser_init(); }   /* KUSER_SHARED_DATA at 0x7FFE0000 */
+    { extern void tt_wl_take_startup_token(void); tt_wl_take_startup_token(); }   /* the launcher's focus permission, used once */
     tt_dll_path = getenv("TITANIA_DLL_PATH");
     extern char **environ;
     const char *te = getenv("TITANIA_TEST_ENV");

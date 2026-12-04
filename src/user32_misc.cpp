@@ -1,5 +1,8 @@
 /* user32_misc.cpp: message box policy, atoms, window stations, properties, hit-testing, children embedded across processes, character functions, DeferWindowPos and thread info (split from user32.cpp) */
 #include "user32_internal.h"
+#include <errno.h>
+#include <limits.h>
+#include <signal.h>
 
 /* ------------------------------------------------------------------ misc user32 */
 
@@ -34,8 +37,27 @@ static WINAPI UINT tt_RegisterWindowMessageA(LPCSTR n)
 static WINAPI HANDLE tt_RegisterPowerSettingNotification(HANDLE r, const void *g, DWORD f) { (void)r; (void)g; (void)f; return (HANDLE)(uintptr_t)0x4D01; }
 static WINAPI BOOL tt_UnregisterPowerSettingNotification(HANDLE h) { (void)h; return TRUE; }
 static WINAPI BOOL tt_RegisterTouchWindow(HWND h, ULONG f) { (void)h; (void)f; return TRUE; }
-static WINAPI BOOL tt_AllowSetForegroundWindow(DWORD p) { (void)p; return TRUE; }
-static WINAPI BOOL tt_LockSetForegroundWindow(UINT c) { (void)c; return TRUE; }
+/* The foreground permission is the compositor's (xdg_activation tokens, tt_wl_activate): a process that may bring its
+ * windows to the front may pass that on. Windows' errors: a process that does not exist (ERROR_INVALID_PARAMETER;
+ * ASFW_ANY is any), a caller that is not allowed itself (ERROR_ACCESS_DENIED). A Titania child gets the permission
+ * with its start (CreateProcess hands it a token); one already running cannot be given one afterwards. */
+static WINAPI BOOL tt_AllowSetForegroundWindow(DWORD pid)
+{
+    if (pid != (DWORD)-1 /* ASFW_ANY */ && (!pid || pid > (DWORD)INT_MAX || (kill((pid_t)pid, 0) && errno != EPERM))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!tt_wl_may_activate()) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    return TRUE;
+}
+/* LSFW_LOCK / LSFW_UNLOCK: no other process takes the foreground with SetForegroundWindow while locked. Only the
+ * caller's own windows can be activated from here (tt_SetForegroundWindow), which the lock does not cover. */
+static WINAPI BOOL tt_LockSetForegroundWindow(UINT code)
+{
+    if (code != 1 /* LSFW_LOCK */ && code != 2 /* LSFW_UNLOCK */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_wl_may_activate()) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    return TRUE;
+}
 /* Window stations and desktops: one interactive station "WinSta0" with the desktop "Default";
  * sandboxes create others, which exist as names only (all windows stay on the Wayland session).
  * Handles are small pseudo values: 0x4E00 + index. */

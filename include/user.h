@@ -169,6 +169,8 @@ void  tt_wl_show(struct tt_wl_window *ww, bool show);
 void  tt_wl_set_title(struct tt_wl_window *ww, const char *title);
 bool  tt_wl_request_attention(struct tt_wl_window *ww);   /* FlashWindow: xdg_activation without a serial; false: not possible */
 int   tt_wl_test_attention(struct tt_wl_window *ww, int what);
+void  tt_wl_demand_attention(struct tt_wl_window *ww);   /* SetForegroundWindow denied: FlashWindow's request, once per focus loss */
+int   tt_wl_test_keyboard(struct tt_wl_window *ww, bool enter);
 void  tt_wl_set_app_size(struct tt_wl_window *ww, int w, int h, bool resizable);
 uint32_t tt_wl_set_fullscreen(struct tt_wl_window *ww, bool fs, int monitor);   /* the request's number (28 bits, tt_user_on_configure) */
 void  tt_wl_test_refuse_fullscreen(bool on);   /* test hook: the compositor ignores set_(un)fullscreen */
@@ -207,7 +209,10 @@ void  tt_wlhints_destroyed(tt_window *w);         /* DestroyWindow: what the hin
 void  tt_wlhints_enabled_changed(tt_window *w);   /* EnableWindow: windows w owns become modal or not */
 void  tt_wlhints_owner_changed(tt_window *w);     /* SetWindowLongPtr(GWLP_HWNDPARENT): a shown window's new xdg parent */
 bool  tt_cursoricon_pixels(HICON icon, std::vector<uint32_t> &premul, int *w, int *h);   /* cursoricon.cpp */
-void  tt_wl_activate(struct tt_wl_window *ww);
+int   tt_wl_activate(struct tt_wl_window *ww);   /* SetForegroundWindow: 1 asked for (or nothing to ask), 0 another program is in front */
+bool  tt_wl_may_activate(void);                  /* this process may bring its windows to the front (AllowSetForegroundWindow) */
+void  tt_wl_take_startup_token(void);            /* XDG_ACTIVATION_TOKEN out of the host environment (at start, one thread) */
+int   tt_wl_test_activate(struct tt_wl_window *ww, int what);
 void  tt_wl_get_client_size(struct tt_wl_window *ww, int *w, int *h);
 void  tt_wl_set_content_offset(struct tt_wl_window *ww, int x, int y);   /* the client area's place in the surface */
 bool  tt_wl_has_tearing_control(void);

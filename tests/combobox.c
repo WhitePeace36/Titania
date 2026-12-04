@@ -350,7 +350,8 @@ static void test_popup_list(void)
     int closed = height(c);
     char xp[8] = "";
     GetEnvironmentVariableA("TITANIA_XDG_POPUP", xp, sizeof xp);
-    BOOL wayland = GetEnvironmentVariableW(L"WAYLAND_DISPLAY", NULL, 0) > 0 && xp[0] != '0';   /* TITANIA_XDG_POPUP=0: the child list */
+    char wd[64] = "";   /* (tests/run_tests.sh runs headless with WAYLAND_DISPLAY=titania-none-<pid>) */
+    BOOL wayland = GetEnvironmentVariableA("WAYLAND_DISPLAY", wd, sizeof wd) > 0 && strncmp(wd, "titania-none-", 13) && xp[0] != '0';   /* TITANIA_XDG_POPUP=0: the child list */
     MSG m;
     for (int i = 0; i < 20; i++) { while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m); Sleep(10); }
     reset_notes();

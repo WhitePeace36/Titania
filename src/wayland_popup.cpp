@@ -293,6 +293,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     if (wl.pointer_focus == ww) wl.pointer_focus = NULL;
     if (wl.keyboard_focus == ww) wl.keyboard_focus = NULL;
     if (ww->attn) { ww->attn->ww = NULL; ww->attn = NULL; }   /* its token comes for nobody */
+    if (ww->act) { ww->act->ww = NULL; ww->act = NULL; }
     warp_forget(ww);
     /* a compositor move/resize of this window ends with it: later pointer events must not take the dead
      * window for the grab's owner, and user32 learns that the drag is over (its hand drag state) */
@@ -509,7 +510,6 @@ void tt_wl_set_decorated(struct tt_wl_window *ww, bool deco)
     ww->decorated = deco;
     if (ww->deco) { zxdg_toplevel_decoration_v1_set_mode(ww->deco, deco ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE); flush(); }
 }
-void tt_wl_activate(struct tt_wl_window *ww) { (void)ww; /* needs an activation token from a user action; see docs */ }
 
 /* the content subsurface (Vulkan swapchains, frames from other processes); under the lock */
 void tt_wl::ensure_vk_surface(struct tt_wl_window *ww)

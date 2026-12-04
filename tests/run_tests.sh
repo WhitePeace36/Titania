@@ -137,7 +137,7 @@ run "bigexe (a program with 3.5 GiB appended after its sections loads: only head
 [ "$B" = build ] && run "install (make install/uninstall into a DESTDIR: manifest, layout, 32-bit hand-over, --clean-cache, image cache kept)" "INSTALL OK" sh ../../tests/install.sh "$PWD/$B"
 [ "$B" = build ] && run "steam tool (make steam-tool: .vdf files, proton verbs/env, Wine-prefix guard, install/uninstall, a program through it)" "STEAM TOOL OK" sh ../../tests/steam_tool.sh "$PWD/$B"
 [ "$B" = build ] && run "lutris tool (the Steam tool as a Lutris Proton version: files/bin/wine & co., Wine's program names through umu, Lutris' own code against it)" "LUTRIS TOOL OK" sh ../../tests/lutris_tool.sh "$PWD/$B"
-[ "$B" = build ] && [ -x build32/titania ] && run "d7vk (Titania's d7vk is ddraw.dll for 32-bit programs by default, before Proton's; the builtin with TITANIA_BUNDLED=0, PROTON_NO_D7VK, for 64-bit; a program's own ddraw.dll wins)" "D7VK OK" env -u WAYLAND_DISPLAY D7VK_DEPS="${TITANIA_D7VK_DEPS:-$PWD/deps}" sh ../../tests/d7vk.sh "$PWD/$B"
+[ "$B" = build ] && [ -x build32/titania ] && run "d7vk (Titania's d7vk is ddraw.dll for 32-bit programs by default, before Proton's; the builtin with TITANIA_BUNDLED=0, PROTON_NO_D7VK, for 64-bit; a program's own ddraw.dll wins)" "D7VK OK" env WAYLAND_DISPLAY=titania-none-$$ D7VK_DEPS="${TITANIA_D7VK_DEPS:-$PWD/deps}" sh ../../tests/d7vk.sh "$PWD/$B"
 [ "$B" = build ] && run "nvapi (Titania's dxvk-nvapi before Proton's, hidden unless NVIDIA or PROTON_FORCE_NVAPI, DXVK/dxvk-nvapi env, nvngx links into system32, NGXCore)" "NVAPI OK" env NVAPI_DEPS="${TITANIA_NVAPI_DEPS:-$PWD/deps}" sh ../../tests/nvapi.sh "$PWD/$B"
 [ "$B" = build ] && run "shortcuts (.lnk -> menu entries with icons, removed with the .lnk/prefix/runtime, titania --open, sweep)" "SHORTCUTS OK" sh ../../tests/shortcuts.sh "$PWD/$B" "$PWD/build32"
 run "crt (setjmp/longjmp, Unicode wide ctype, strict imports, i386 math helpers from every stack alignment)" "CRT OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania crt.exe
@@ -240,8 +240,8 @@ run "urlmon (FindMimeFromData: signatures, proposals, extensions, scan limits)" 
 run "rtl (Ldr (resources, loader lock, DLL notifications, directories, relocations, IFEO), environment blocks, Rtl strings/CRC/GUID/time/image/bitmaps/random/IPv4, DOS time, code pages, number formats)" "RTL OK" env TITANIA_STRICT=1 ../titania rtl.exe
 run "rtl race (16 threads read an unbuilt export directory while being suspended and resumed: built once, nobody stuck)" "RTL RACE OK" env TITANIA_STRICT=1 ../titania rtl.exe race
 run "dialog (templates, modal/modeless dialogs, DefDlgProc, navigation, BUTTON/STATIC/EDIT, caret, z-order)" "DIALOG OK" env TITANIA_STRICT=1 ../titania dialog.exe
-run "MessageBox (a modal dialog: buttons, icons, default button, modality, topmost, Ctrl+C, Help, timeout, errors)" "MSGBOX OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_MSGBOX=dialog ../titania dialog.exe msgbox
-run "MessageBox answered at once without a compositor or with TITANIA_MSGBOX=auto" "MSGBOX AUTO OK" env -u WAYLAND_DISPLAY -u TITANIA_MSGBOX TITANIA_STRICT=1 ../titania dialog.exe msgbox-auto
+run "MessageBox (a modal dialog: buttons, icons, default button, modality, topmost, Ctrl+C, Help, timeout, errors)" "MSGBOX OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_MSGBOX=dialog ../titania dialog.exe msgbox
+run "MessageBox answered at once without a compositor or with TITANIA_MSGBOX=auto" "MSGBOX AUTO OK" env -u TITANIA_MSGBOX WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania dialog.exe msgbox-auto
 run "msacm (ACM: G.711, IMA/Microsoft ADPCM, PCM converter, stream API, format suggest/details, drivers, format/tag/filter enumeration)" "MSACM OK" env TITANIA_STRICT=1 ../titania msacm.exe
 run "winmm (waveOut on WASAPI: headers, loops, pause/reset, position, volume; PlaySound; mixer; multimedia timers; waveIn/MIDI input/aux without devices)" "WINMM OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania winmm.exe
 run "midi (GS Wavetable Synth + MIDI mapper on the builtin synthesiser: midiOut, SysEx, streams, rendered pitch/volume/resets)" "MIDI OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_MIDI_SYNTH=builtin TITANIA_MIDI_DUMP=midi_dump.wav ../titania midi.exe
@@ -365,7 +365,7 @@ else skip "mfplat source reader" "no ffmpeg(1), or no FFmpeg for this runtime (t
 #@ mfmedia
 run "exelib (LoadLibrary of a program file: no entry point, imports or TLS; a DLL that wipes its header still gets thread/detach calls)" "EXELIB OK" env TITANIA_STRICT=1 ../titania exelib.exe
 run "unload (FreeLibrary: DLL_PROCESS_DETACH, atexit, TLS callbacks, dependencies, unmapping, PIN, LdrUnloadDll, lookups racing FreeLibrary)" "UNLOAD OK" env TITANIA_STRICT=1 TITANIA_LOADER_POISON=1 ../titania unload.exe
-run "combobox (simple/drop-down/drop-down list, CB_* and CBN_*, keyboard and mouse, edit, owner-draw, templates, ANSI)" "COMBOBOX OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania combobox.exe
+run "combobox (simple/drop-down/drop-down list, CB_* and CBN_*, keyboard and mouse, edit, owner-draw, templates, ANSI)" "COMBOBOX OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania combobox.exe
 run "compat (atoms, INI, actctx, mmio, normalization, topology, WMI, listbox, hooks)" "COMPAT OK" env TITANIA_STRICT=1 ../titania compat.exe
 # bug: every process read the CPU topology's cores, caches, packages and nodes from sysfs (~3000 system calls) in main();
 # now on the first GetLogicalProcessorInformation(Ex) only (hello.exe exits with 7). The watched directory is that of the first CPU the run may use.
@@ -577,13 +577,13 @@ run "registry shared between processes (child sees parent, parent sees child, no
 run "registry with TITANIA_UAC=1 (access checks: HKLM read-only for the filtered token, HKCU the user's, HKCR placement, privileges)" "REGISTRY UAC OK" env TITANIA_UAC=1 ../titania registry.exe uac
 run "sockets (TCP v4/v6, select, UDP, WSAPoll, DNS)" "SOCKETS OK" ../titania sockets.exe
 run "async sockets (event select, overlapped/IOCP, AcceptEx/ConnectEx, APCs)" "SOCKASYNC OK" ../titania sockasync.exe
-run "message sockets (WSAAsyncSelect, WSAAsyncGetXByY, wsock32 ordinals)" "SOCKMSG OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania sockmsg.exe
+run "message sockets (WSAAsyncSelect, WSAAsyncGetXByY, wsock32 ordinals)" "SOCKMSG OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania sockmsg.exe
 run "qwave (qWAVE flows: handles, flow ids, DSCP marking through IP_TOS/IPV6_TCLASS, error codes)" "QWAVE OK" env TITANIA_STRICT=1 ../titania qwave.exe
 run "rasapi32 (RAS client without devices, connections or entries: enumeration of every ras.h size and .NET's, dial, phonebook entries, credentials, error strings, statistics, Autodial, notification)" "RASAPI32 OK" env TITANIA_STRICT=1 ../titania rasapi32.exe
 run "activeds (ADSI helpers: ordinals, memory and strings, per-thread last error, binary encoding, variant arrays, enumerators, no provider for a path)" "ACTIVEDS OK" env TITANIA_STRICT=1 ../titania activeds.exe
 run "icu (icu.dll: __cdecl on x86, casing, collation, default time zone)" "ICU OK" env TITANIA_STRICT=1 ../titania icu.exe
-run "Winsock follow-ups (shared socket handles, network events, select checks, extension functions)" "SOCKEXT OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sockext.exe
-run "Winsock robustness (bad pointers fail with WSAEFAULT, closesocket ends blocking calls, UDP and ICMP port unreachable)" "SOCKROBUST OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sockrobust.exe
+run "Winsock follow-ups (shared socket handles, network events, select checks, extension functions)" "SOCKEXT OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sockext.exe
+run "Winsock robustness (bad pointers fail with WSAEFAULT, closesocket ends blocking calls, UDP and ICMP port unreachable)" "SOCKROBUST OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sockrobust.exe
 run "Directory change notifications (ReadDirectoryChangesW, FindFirstChangeNotification)" "DIRWATCH OK" ../titania dirwatch.exe
 # a host (non-Titania) process with a TCP listener: no owner PID of a connection table may be one (audit2 3.6)
 run "IP helper (adapters, interface tables, LUIDs, notifications; DnsQuery against a loopback responder; owners only Titania processes)" "IPHLPAPI OK" sh -c "rm -f iphl-host.ready; python3 -I -c 'import socket,time,sys; s=socket.socket(); s.bind((\"127.0.0.1\",0)); s.listen(1); open(sys.argv[1],\"w\").close(); time.sleep(120)' iphl-host.ready & P=\$!; i=0; until [ -e iphl-host.ready ] || [ \$i -ge 100 ]; do sleep 0.05; i=\$((i+1)); done; env TITANIA_TEST_HOOKS=1 ../titania iphlpapi.exe; R=\$?; kill \$P; rm -f iphl-host.ready; exit \$R"
@@ -596,7 +596,7 @@ HTTPPORT=$(mktemp); python3 -I tests/http_server.py "$HTTPPORT" 120 & HTTPPID=$!
 for i in 1 2 3 4 5 6 7 8 9 10; do [ -s "$HTTPPORT" ] && break; sleep 0.2; done
 run "WinINet (sync/async HTTP, headers, cookies, URLs)" "WININET OK" ../titania wininet.exe "$(cat $HTTPPORT)"
 run "WinHTTP (sync/async callbacks, options, cookies)" "WINHTTP OK" ../titania winhttp.exe "$(cat $HTTPPORT)"
-run "WinHTTP WebSockets (upgrade, frames, fragments, close handshake, async) against an in-test loopback server" "WINHTTPWS OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania winhttpws.exe
+run "WinHTTP WebSockets (upgrade, frames, fragments, close handshake, async) against an in-test loopback server" "WINHTTPWS OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania winhttpws.exe
 MSXTLS=; MSXTLSPID=
 if command -v openssl >/dev/null; then
     MSXTLS=$(mktemp); python3 -I tests/tls_echo.py "$MSXTLS" 60 & MSXTLSPID=$!
@@ -711,12 +711,12 @@ HIDDIR=$(mktemp -d)
 run "hid (setupapi/cfgmgr32 device tree, hid.dll HidD/HidP, report I/O, hotplug notifications)" "HID OK" sh -c ": >../fake-hid.log; python3 -I ../../tests/fake_hid.py $HIDDIR 60 >../fake-hid.log 2>&1 & i=0; until grep -q 'FAKE HID READY' ../fake-hid.log || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; TITANIA_STRICT=1 TITANIA_JOYSTICK=0 TITANIA_HID_ROOT=$HIDDIR ../titania hid.exe; wait"
 rm -rf "$HIDDIR"
 DRMDIR=$(mktemp -d)
-run "display (EnumDisplayDevices, monitor/adapter devices with EDID, QueryDisplayConfig, DisplayConfigGetDeviceInfo)" "DISPLAY OK" sh -c "python3 -I ../../tests/fake_drm.py $DRMDIR >/dev/null && env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_DRM_ROOT=$DRMDIR ../titania display.exe"
-run "dwm (vblank timing headless: DwmFlush, DwmGetCompositionTimingInfo, D3DKMTGetScanLine/WaitForVerticalBlankEvent, injected feedback)" "DWM OK" sh -c "env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_DRM_ROOT=$DRMDIR ../titania dwm.exe"
-run "dwm with CLOCK_BOOTTIME behind CLOCK_MONOTONIC (a time namespace: qpcVBlank never ahead of QPC; bug: clamped bias, 5 s ahead)" "DWM OK" sh -c "env -u WAYLAND_DISPLAY TITANIA_TEST_SUSPEND_OFFSET_MS=-5000 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_DRM_ROOT=$DRMDIR ../titania dwm.exe"
-run "dwm resume (a simulated host resume while pacing on vblanks: the grid follows QPC's jump, no stall, cRefresh does not jump, feedback in QPC time)" "DWM RESUME OK" sh -c "env -u WAYLAND_DISPLAY TITANIA_TEST_SUSPEND_OFFSET_MS=600000@1500 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_DRM_ROOT=$DRMDIR ../titania dwm.exe resume"
-run "dwm resume with slow clock reads and without the tick updater (a simulated host resume while pacing on vblanks: the grid follows QPC's jump, no stall, cRefresh does not jump, feedback in QPC time)" "DWM RESUME OK" sh -c "env -u WAYLAND_DISPLAY TITANIA_TEST_SLOW_CLOCK_US=3 TITANIA_TEST_NO_TICK_UPDATER=1 TITANIA_TEST_SUSPEND_OFFSET_MS=600000@1500 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_DRM_ROOT=$DRMDIR ../titania dwm.exe resume"
-run "pace (commit pacing of GDI frames: the queueing logic on synthetic times, hook misuse, a window without a compositor)" "PACE OK" sh -c "env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania pace.exe"
+run "display (EnumDisplayDevices, monitor/adapter devices with EDID, QueryDisplayConfig, DisplayConfigGetDeviceInfo)" "DISPLAY OK" sh -c "python3 -I ../../tests/fake_drm.py $DRMDIR >/dev/null && env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_DRM_ROOT=$DRMDIR ../titania display.exe"
+run "dwm (vblank timing headless: DwmFlush, DwmGetCompositionTimingInfo, D3DKMTGetScanLine/WaitForVerticalBlankEvent, injected feedback)" "DWM OK" sh -c "env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_DRM_ROOT=$DRMDIR ../titania dwm.exe"
+run "dwm with CLOCK_BOOTTIME behind CLOCK_MONOTONIC (a time namespace: qpcVBlank never ahead of QPC; bug: clamped bias, 5 s ahead)" "DWM OK" sh -c "env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_SUSPEND_OFFSET_MS=-5000 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_DRM_ROOT=$DRMDIR ../titania dwm.exe"
+run "dwm resume (a simulated host resume while pacing on vblanks: the grid follows QPC's jump, no stall, cRefresh does not jump, feedback in QPC time)" "DWM RESUME OK" sh -c "env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_SUSPEND_OFFSET_MS=600000@1500 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_DRM_ROOT=$DRMDIR ../titania dwm.exe resume"
+run "dwm resume with slow clock reads and without the tick updater (a simulated host resume while pacing on vblanks: the grid follows QPC's jump, no stall, cRefresh does not jump, feedback in QPC time)" "DWM RESUME OK" sh -c "env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_SLOW_CLOCK_US=3 TITANIA_TEST_NO_TICK_UPDATER=1 TITANIA_TEST_SUSPEND_OFFSET_MS=600000@1500 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_DRM_ROOT=$DRMDIR ../titania dwm.exe resume"
+run "pace (commit pacing of GDI frames: the queueing logic on synthetic times, hook misuse, a window without a compositor)" "PACE OK" sh -c "env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania pace.exe"
 rm -rf "$DRMDIR"
 # a real kernel HID device through /dev/uhid (HIDIOC* feature/input/output reports); needs access to
 # /dev/uhid and to the hidraw node it makes (setup in tests/uhid_dev.py)
@@ -733,24 +733,27 @@ if [ "$B" = build32 ]; then run "seh32 (fs:[0] frames: access violations, intege
 elif [ -f $T/seh.exe ]; then run "seh (__try/__except/__finally, HW faults, dynamic function tables)" "SEH OK" env TITANIA_TEST_HOOKS=1 ../titania seh.exe; else skip seh "no clang"; fi
 
 echo "== window manager & Vulkan (headless)"
-run "window (classes, messages, timers, SendMessage)" "WINDOW OK" env -u WAYLAND_DISPLAY ../titania window.exe
-run "user32 struct sizes (SystemParametersInfo cbSize structs, GetMonitorInfo, DEVMODE, DISPLAY_DEVICE, WINDOWINFO, TITLEBARINFO, CURSORINFO, MENUITEMINFO old/new, MENUINFO, CHANGEFILTERSTRUCT: accepted sizes, guard bytes, wrong sizes)" "USER32SIZES OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania user32sizes.exe
-run "ddraw (DirectDraw: modes, flip chains, Lock, Blt/BltFast with colour keys, stretch, mirror, 8-bit palettes, GetDC, clippers, lost surfaces, flip pacing; headless)" "DDRAW OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania ddraw.exe
-cp "$T/ddraw.exe" "$T/ddwrap/" && run "ddraw Direct3D shells (IDirect3D3/7, a device, IDirect3DTexture/2 and their Loads, only for a native ddraw.dll wrapping the builtin: d7vk)" "DDRAW SHELLS OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania ddwrap/ddraw.exe wrap
-cp "$T/ddraw.exe" "$T/ddwrap_other/" && run "ddraw: no Direct3D shells for another ddraw.dll wrapper (not d7vk)" "DDRAW OTHER WRAPPER OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania ddwrap_other/ddraw.exe wrapother
-run "wlhints (GetCursorPos/SetCursorPos/ClipCursor: clamping, WM_MOUSEMOVE, no raw input; WM_SETICON/WM_GETICON)" "WLHINTS OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe
-run "dpi (awareness contexts: process/thread/window, SetParent mixing, per-DPI metrics and frames, monitor DPI, points)" "DPI OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania dpi.exe
-run "dpi manifest <dpiAwareness> list (PerMonitorV2 wins over dpiAware; set before the program runs)" "DPI MANIFEST OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania dpi_pm.exe pm
-run "dpi manifest <dpiAware> only (system aware)" "DPI MANIFEST OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania dpi_sys.exe sys
-run "msgqueue (GetQueueStatus, PM_QS_* and hWnd filters, posted/input/paint/timer order, MsgWaitForMultipleObjectsEx, WaitMessage)" "MSGQUEUE OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania msgqueue.exe
-run "msgqueue send stress (cross-thread SendMessage vs PeekMessage + MsgWaitForMultipleObjects on one CPU: no stall)" "MSGQUEUE OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 taskset -c 0 ../titania msgqueue.exe sendstress
-run "xwindow (session-wide HWNDs: another process's window queried, stale handles rejected; messages, Find/Enum, SetParent/SetWindowPos across processes; SendMessage deadlock and timeouts; dmabuf feedback tranches, modifier choice)" "XWINDOW OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania xwindow.exe
-run "vkinfo (vulkan-1.dll bridge)"                     "VKINFO OK" env -u WAYLAND_DISPLAY TITANIA_TEST_SUSPEND_OFFSET_MS=3600000 ../titania vkinfo.exe   # after an hour of host suspend: calibrated QPC timestamps
-run "vkinfo with CLOCK_BOOTTIME behind CLOCK_MONOTONIC (a time namespace: calibrated QPC timestamps between two QPC reads; bug: 5 s ahead)" "VKINFO OK" env -u WAYLAND_DISPLAY TITANIA_TEST_SUSPEND_OFFSET_MS=-5000 ../titania vkinfo.exe
-run "vkinfo suspend-init (SuspendThread inside a static's first initialisation, then the suspender uses it)" "VKINFO SUSPEND OK" env -u WAYLAND_DISPLAY ../titania vkinfo.exe suspend-init
-run "vkinfo resume (calibrated QPC timestamps across a simulated host resume: never behind, ahead or backwards)" "VKINFO RESUME OK" env -u WAYLAND_DISPLAY TITANIA_TEST_SUSPEND_OFFSET_MS=600000@3000 ../titania vkinfo.exe resume
-run "vkinfo resume without the tick updater, slow clock reads" "VKINFO RESUME OK" env -u WAYLAND_DISPLAY TITANIA_TEST_NO_TICK_UPDATER=1 TITANIA_TEST_SLOW_CLOCK_US=3 TITANIA_TEST_SUSPEND_OFFSET_MS=600000@3000 ../titania vkinfo.exe resume
-run "nonclient (frames and WM_NCCALCSIZE, hit-testing and mouse routing, WM_SETCURSOR/WM_MOUSEACTIVATE/WM_PARENTNOTIFY, double clicks, WM_NCPAINT, scroll bars and SCROLLBAR, ScrollWindowEx, menu bars and popup menus)" "NONCLIENT OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania nonclient.exe
+run "window (classes, messages, timers, SendMessage)" "WINDOW OK" env WAYLAND_DISPLAY=titania-none-$$ ../titania window.exe
+run "user32 struct sizes (SystemParametersInfo cbSize structs, GetMonitorInfo, DEVMODE, DISPLAY_DEVICE, WINDOWINFO, TITLEBARINFO, CURSORINFO, MENUITEMINFO old/new, MENUINFO, CHANGEFILTERSTRUCT: accepted sizes, guard bytes, wrong sizes)" "USER32SIZES OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania user32sizes.exe
+run "ddraw (DirectDraw: modes, flip chains, Lock, Blt/BltFast with colour keys, stretch, mirror, 8-bit palettes, GetDC, clippers, lost surfaces, flip pacing; headless)" "DDRAW OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania ddraw.exe
+cp "$T/ddraw.exe" "$T/ddwrap/" && run "ddraw Direct3D shells (IDirect3D3/7, a device, IDirect3DTexture/2 and their Loads, only for a native ddraw.dll wrapping the builtin: d7vk)" "DDRAW SHELLS OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania ddwrap/ddraw.exe wrap
+cp "$T/ddraw.exe" "$T/ddwrap_other/" && run "ddraw: no Direct3D shells for another ddraw.dll wrapper (not d7vk)" "DDRAW OTHER WRAPPER OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania ddwrap_other/ddraw.exe wrapother
+run "wlhints (GetCursorPos/SetCursorPos/ClipCursor: clamping, WM_MOUSEMOVE, no raw input; WM_SETICON/WM_GETICON)" "WLHINTS OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe
+long_token=$(printf 'x%.0s' $(seq 600))
+run "wlhints startup token (XDG_ACTIVATION_TOKEN taken once, hidden from Windows, handed to a child)" "WLHINTS OK" env WAYLAND_DISPLAY=titania-none-$$ XDG_ACTIVATION_TOKEN=test-token TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe startup 1
+run "wlhints startup token: empty and 600-byte tokens are none" "WLHINTS OK" sh -c "env WAYLAND_DISPLAY=titania-none-$$ XDG_ACTIVATION_TOKEN= TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe startup 0 && env WAYLAND_DISPLAY=titania-none-$$ XDG_ACTIVATION_TOKEN=$long_token TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe startup 0"
+run "dpi (awareness contexts: process/thread/window, SetParent mixing, per-DPI metrics and frames, monitor DPI, points)" "DPI OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania dpi.exe
+run "dpi manifest <dpiAwareness> list (PerMonitorV2 wins over dpiAware; set before the program runs)" "DPI MANIFEST OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania dpi_pm.exe pm
+run "dpi manifest <dpiAware> only (system aware)" "DPI MANIFEST OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania dpi_sys.exe sys
+run "msgqueue (GetQueueStatus, PM_QS_* and hWnd filters, posted/input/paint/timer order, MsgWaitForMultipleObjectsEx, WaitMessage)" "MSGQUEUE OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania msgqueue.exe
+run "msgqueue send stress (cross-thread SendMessage vs PeekMessage + MsgWaitForMultipleObjects on one CPU: no stall)" "MSGQUEUE OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 taskset -c 0 ../titania msgqueue.exe sendstress
+run "xwindow (session-wide HWNDs: another process's window queried, stale handles rejected; messages, Find/Enum, SetParent/SetWindowPos across processes; SendMessage deadlock and timeouts; dmabuf feedback tranches, modifier choice)" "XWINDOW OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania xwindow.exe
+run "vkinfo (vulkan-1.dll bridge)"                     "VKINFO OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_SUSPEND_OFFSET_MS=3600000 ../titania vkinfo.exe   # after an hour of host suspend: calibrated QPC timestamps
+run "vkinfo with CLOCK_BOOTTIME behind CLOCK_MONOTONIC (a time namespace: calibrated QPC timestamps between two QPC reads; bug: 5 s ahead)" "VKINFO OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_SUSPEND_OFFSET_MS=-5000 ../titania vkinfo.exe
+run "vkinfo suspend-init (SuspendThread inside a static's first initialisation, then the suspender uses it)" "VKINFO SUSPEND OK" env WAYLAND_DISPLAY=titania-none-$$ ../titania vkinfo.exe suspend-init
+run "vkinfo resume (calibrated QPC timestamps across a simulated host resume: never behind, ahead or backwards)" "VKINFO RESUME OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_SUSPEND_OFFSET_MS=600000@3000 ../titania vkinfo.exe resume
+run "vkinfo resume without the tick updater, slow clock reads" "VKINFO RESUME OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_NO_TICK_UPDATER=1 TITANIA_TEST_SLOW_CLOCK_US=3 TITANIA_TEST_SUSPEND_OFFSET_MS=600000@3000 ../titania vkinfo.exe resume
+run "nonclient (frames and WM_NCCALCSIZE, hit-testing and mouse routing, WM_SETCURSOR/WM_MOUSEACTIVATE/WM_PARENTNOTIFY, double clicks, WM_NCPAINT, scroll bars and SCROLLBAR, ScrollWindowEx, menu bars and popup menus)" "NONCLIENT OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania nonclient.exe
 
 have_dll() {  # is $1 in one of the colon-separated TITANIA_DLL_PATH directories?
     ( IFS=:; for d in $TITANIA_DLL_PATH; do [ -f "$d/$1" ] && exit 0; done; exit 1 )
@@ -1128,6 +1131,7 @@ if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null && want wayland
         WL_SHOT=1 WL_UNPACED=1 WAYLAND_DISPLAY=titania-weston-$$ wayland_tests "headless Weston, $r renderer"; ran_wayland=1
         # a compositor without the optional hint protocols (and without a seat): nothing is sent
         run "wlhints on Weston (none of the hint globals, no seat)" "WLHINTS OK" env WAYLAND_DISPLAY=titania-weston-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe
+        run "wlhints startup token on Weston (the first mapped window uses XDG_ACTIVATION_TOKEN)" "WLHINTS OK" env WAYLAND_DISPLAY=titania-weston-$$ XDG_ACTIVATION_TOKEN=test-token TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe startup 1
         run "wlhints requests on Weston (WAYLAND_DEBUG checked by tests/wlproto.py: reshown toplevels keep title, app id, maximized, fullscreen; xdg parents of owned windows, dialogs, no cycles)" "WLPROTO OK" \
             sh -c "WAYLAND_DISPLAY=titania-weston-$$ WAYLAND_DEBUG=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe proto 2>&1 | python3 -I ../../tests/wlproto.py"
         kill $WPID 2>/dev/null; wait $WPID 2>/dev/null
@@ -1281,6 +1285,8 @@ if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/
             env -u XKB_DEFAULT_LAYOUT WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania keyboard.exe
         run "wlhints on KWin (SetCursorPos warps the pointer: wp_pointer_warp_v1, no echo, mouse-look loop, locked-pointer hint; content-type-v1 game; no shortcuts inhibitor by default; toplevel icons; owned windows as xdg children and dialogs)" "WLHINTS OK" \
             env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe wayland
+        run "wlhints startup token on KWin (the first mapped window uses XDG_ACTIVATION_TOKEN; a focused process makes its child one)" "WLHINTS OK" \
+            env WAYLAND_DISPLAY=titania-kwin-de-$$ XDG_ACTIVATION_TOKEN=test-token TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe startup 1
         for ks in 0 1 yes; do
             run "wlhints on KWin with TITANIA_INHIBIT_SHORTCUTS=$ks (keyboard-shortcuts-inhibit: only =1 inhibits, while fullscreen and focused)" "WLHINTS OK" \
                 env WAYLAND_DISPLAY=titania-kwin-de-$$ TITANIA_INHIBIT_SHORTCUTS=$ks TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe inhibit
@@ -1325,7 +1331,7 @@ if command -v ffmpeg >/dev/null && [ -n "$HAVE_AV" ]; then
 else skip "xaudio2 xWMA" "no ffmpeg(1), or no FFmpeg for this runtime (titania --ffmpeg; 32-bit: lib32-ffmpeg or make deps)"; fi
 fi
 #@ xwma
-run "sync (events, mutexes, semaphores, waits, SignalObjectAndWait, APCs; per-object lock stress)" "SYNC OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sync.exe 3
+run "sync (events, mutexes, semaphores, waits, SignalObjectAndWait, APCs; per-object lock stress)" "SYNC OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sync.exe 3
 run "iocp async files on io_uring (every request pends: TITANIA_IO_URING=always)" "IOCP ASYNC OK" env TITANIA_STRICT=1 TITANIA_IO_URING=always ../titania iocp.exe async
 run "iocp async files without io_uring (TITANIA_IO_URING=0)" "IOCP ASYNC OK" env TITANIA_STRICT=1 TITANIA_IO_URING=0 ../titania iocp.exe async
 run "iocp: FILE_FLAG_NO_BUFFERING without io_uring still pends, one packet each (TITANIA_IO_URING=0)" "IOCP UNBUFFERED OK" env TITANIA_STRICT=1 TITANIA_IO_URING=0 ../titania iocp.exe unbuffered
@@ -1348,16 +1354,16 @@ if [ -d /dev/shm ] && SHM=$(mktemp -d /dev/shm/titania-iocp.XXXXXX); then
 else skip "iocp on tmpfs" "no /dev/shm"; fi
 GIDIR=$(mktemp -d)
 run "gameinput (Windows.Gaming.Input gamepad/raw controller/racing wheel/flight stick, events, vibration; winmm joysticks and capture)" "GAMEINPUT OK" \
-    sh -c "FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_gi.py $GIDIR & env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_SUSPEND_OFFSET_MS=3600000 TITANIA_INPUT_DIR=$GIDIR TITANIA_SYSFS=$GIDIR ../titania gameinput.exe; R=\$?; wait; exit \$R"
+    sh -c "FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_gi.py $GIDIR & env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_SUSPEND_OFFSET_MS=3600000 TITANIA_INPUT_DIR=$GIDIR TITANIA_SYSFS=$GIDIR ../titania gameinput.exe; R=\$?; wait; exit \$R"
 rm -rf "$GIDIR"
-run "clipboard (text and image synthesis, delayed rendering, owners, listeners, registered formats; DragAcceptFiles/DragQueryFile; the OLE clipboard)" "CLIPBOARD OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania clipboard.exe
-run "ime (imm32 contexts and composition strings, WM_IME_* and the WM_CHAR fallback, injected text-input-v3 events)" "IME OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania ime.exe
-run "oledrag (RegisterDragDrop/RevokeDragDrop, DoDragDrop mouse tracking, IDropTarget and IDataObject for injected Wayland offers)" "OLEDRAG OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania oledrag.exe
-run "repaint (invalidation of children, hidden pages, WM_SETREDRAW, keys to the focus window)" "REPAINT OK" env -u WAYLAND_DISPLAY TITANIA_TEST_HOOKS=1 ../titania repaint.exe
-run "rawinput (RegisterRawInputDevices/GetRegisteredRawInputDevices, GetRawInputBuffer batches and WOW64 blocks, a raw input thread, RIDEV_NOLEGACY/PAGEONLY/EXCLUDE/DEVNOTIFY, per-device targets)" "RAWINPUT OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania rawinput.exe
+run "clipboard (text and image synthesis, delayed rendering, owners, listeners, registered formats; DragAcceptFiles/DragQueryFile; the OLE clipboard)" "CLIPBOARD OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania clipboard.exe
+run "ime (imm32 contexts and composition strings, WM_IME_* and the WM_CHAR fallback, injected text-input-v3 events)" "IME OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania ime.exe
+run "oledrag (RegisterDragDrop/RevokeDragDrop, DoDragDrop mouse tracking, IDropTarget and IDataObject for injected Wayland offers)" "OLEDRAG OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania oledrag.exe
+run "repaint (invalidation of children, hidden pages, WM_SETREDRAW, keys to the focus window)" "REPAINT OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_HOOKS=1 ../titania repaint.exe
+run "rawinput (RegisterRawInputDevices/GetRegisteredRawInputDevices, GetRawInputBuffer batches and WOW64 blocks, a raw input thread, RIDEV_NOLEGACY/PAGEONLY/EXCLUDE/DEVNOTIFY, per-device targets)" "RAWINPUT OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania rawinput.exe
 # keyboard layouts on a German xkb keymap from the environment (no compositor)
 run "keyboard (German layout from XKB_DEFAULT_LAYOUT: HKL/KLID, MapVirtualKey, VkKeyScan, ToUnicode/ToAscii with AltGr and dead keys, AltGr as Ctrl+Alt messages, Load/ActivateKeyboardLayout, GetKeyNameText)" "KEYBOARD OK" \
-    env -u WAYLAND_DISPLAY -u XKB_DEFAULT_RULES -u XKB_DEFAULT_MODEL -u XKB_DEFAULT_VARIANT -u XKB_DEFAULT_OPTIONS XKB_DEFAULT_LAYOUT=de TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania keyboard.exe
+    env -u XKB_DEFAULT_RULES -u XKB_DEFAULT_MODEL -u XKB_DEFAULT_VARIANT -u XKB_DEFAULT_OPTIONS WAYLAND_DISPLAY=titania-none-$$ XKB_DEFAULT_LAYOUT=de TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania keyboard.exe
 run "imgcache (PE images mapped from the image cache: contents, relocation, copy-on-write, protections, invalidation)" "IMGCACHE OK" env TITANIA_STRICT=1 XDG_CACHE_HOME=$PWD/$B/test-cache ../titania imgcache.exe
 run "imgcache without the cache (TITANIA_IMAGE_CACHE=0)" "IMGCACHE OK" env TITANIA_STRICT=1 TITANIA_IMAGE_CACHE=0 ../titania imgcache.exe
 run "pipe with a thread per pending operation (TITANIA_IO_URING=0)" "PIPE OK" env TITANIA_STRICT=1 TITANIA_IO_URING=0 ../titania pipe.exe
@@ -1373,9 +1379,9 @@ if command -v ffmpeg >/dev/null && [ -n "$HAVE_AV" ]; then
      ffmpeg -loglevel error -y -f lavfi -i color=c=0x008000:s=64x48:r=10 -f lavfi -i sine=frequency=880:sample_rate=44100 -t 1 -ac 2 -c:v wmv2 -c:a wmav2 mfsess.wmv 2>/dev/null || rm -f mfsess.wmv
      ffmpeg -loglevel error -y -f lavfi -i color=c=yellow:s=64x48:r=10 -f lavfi -i sine=frequency=550:sample_rate=44100 -t 1 -ac 2 -c:v libx265 -x265-params log-level=error -pix_fmt yuv420p -c:a libmp3lame mfsess.mkv 2>/dev/null || rm -f mfsess.mkv)
     run "mfsession playback (FFmpeg: source resolver, media source, decoder/converter MFTs, session into sample grabbers, pause/seek/stop/rate, audio renderer, video renderer)" "MFSESSION MEDIA OK" \
-        env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania mfsession.exe media
+        env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania mfsession.exe media
     run "mfsession resume (a session plays through a simulated host resume: the audio renderer's clock does not leap, nothing is dropped)" "MFSESSION RESUME OK" \
-        env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_TEST_SUSPEND_OFFSET_MS=600000@3000 ../titania mfsession.exe resume
+        env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_TEST_SUSPEND_OFFSET_MS=600000@3000 ../titania mfsession.exe resume
 else skip "mfsession playback" "no ffmpeg(1), or no FFmpeg for this runtime (titania --ffmpeg; 32-bit: lib32-ffmpeg or make deps)"; fi
 fi
 #@ mfsession
@@ -1390,25 +1396,25 @@ if command -v ffmpeg >/dev/null && [ -n "$HAVE_AV" ]; then
             -ac 2 -c:v libx264 -g 5 -pix_fmt yuv420p -c:a aac mfeng_short.mp4 \
         && echo "not a media file" > notmedia.txt)
     run "mfengine playback (FFmpeg: load events in order on the engine's thread, audio mode to the end, frame server into WIC bitmaps with letterboxing, paused seek, loop, autoplay from a byte stream, bad sources)" "MFENGINE MEDIA OK" \
-        env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania mfengine.exe media
+        env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania mfengine.exe media
     if have_dll d3d11.dll && have_dll dxgi.dll; then
         run "mfengine D3D11 (DXVK: DXGI device manager, DXGI surface buffers, source reader into textures, media engine frame server with TransferVideoFrame into BGRA/RGBA/NV12 textures)" "MFENGINE D3D OK" \
-            env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_AUDIO=null DXVK_LOG_LEVEL=warn ../titania mfengine.exe d3d
+            env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null DXVK_LOG_LEVEL=warn ../titania mfengine.exe d3d
     else skip "mfengine D3D11" "set TITANIA_DLL_PATH to a DXVK build"; fi
 else skip "mfengine playback" "no ffmpeg(1), or no FFmpeg for this runtime (titania --ffmpeg; 32-bit: lib32-ffmpeg or make deps)"; fi
 fi
 #@ mfengine
-run "dshow (DirectShow: filter graph manager, events, system clock, allocator, File Source, renderers and Sample Grabber without media)" "DSHOW OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania dshow.exe
+run "dshow (DirectShow: filter graph manager, events, system clock, allocator, File Source, renderers and Sample Grabber without media)" "DSHOW OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania dshow.exe
 #@ dshow
 if want dshow; then
 # playback decodes with FFmpeg (a runtime that has it, HAVE_AV): clips made by ffmpeg(1), top half red, bottom half blue
 if command -v ffmpeg >/dev/null && [ -n "$HAVE_AV" ]; then
     dshow_clips
     run "dshow playback (FFmpeg splitter: RenderFile to EC_COMPLETE, sample grabber colours, seeking, Stop/Run, video window as a child window, VMR-9 windowless)" "DSHOW MEDIA OK" \
-        env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania dshow.exe media
+        env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania dshow.exe media
     for st in audio video scaler; do
         run "dshow without the $st decoder (that stream ends at once, the graph completes; scaler: EC_ERRORABORT)" "DSHOW NODECODER OK" \
-            env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_TEST_DSHOW_DECODER_FAIL=$st ../titania dshow.exe nodecoder
+            env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_TEST_DSHOW_DECODER_FAIL=$st ../titania dshow.exe nodecoder
     done
 else skip "dshow playback" "no ffmpeg(1), or no FFmpeg for this runtime (titania --ffmpeg; 32-bit: lib32-ffmpeg or make deps)"; fi
 fi
@@ -1430,9 +1436,9 @@ else skip "wmvcore media" "no ffmpeg(1), or no FFmpeg for this runtime (titania 
 fi
 #@ wmvcore
 run "formatmsg (FormatMessage: system/ntdll/module message tables, inserts, formats, wrapping, languages, errors)" "FORMATMSG OK" env TITANIA_STRICT=1 ../titania formatmsg.exe
-run "richedit (riched20/msftedit/riched32: classes, text and RTF in/out, selections, formats, links and EN_LINK, read-only license display with scrolling, lines, find, undo, notifications)" "RICHEDIT OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania richedit.exe
-run "usp10 (Uniscribe: itemization and bidi levels, shaping with HarfBuzz and the cmap fallback, placement, drawing, carets, breaks, digit substitution, OpenType tags, script caches, ScriptString)" "USP10 OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 ../titania usp10.exe
-run "usp10 without HarfBuzz (the cmap/ICU fallback shaper)" "USP10 OK" env -u WAYLAND_DISPLAY TITANIA_STRICT=1 TITANIA_USP10_NO_HARFBUZZ=1 ../titania usp10.exe
+run "richedit (riched20/msftedit/riched32: classes, text and RTF in/out, selections, formats, links and EN_LINK, read-only license display with scrolling, lines, find, undo, notifications)" "RICHEDIT OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania richedit.exe
+run "usp10 (Uniscribe: itemization and bidi levels, shaping with HarfBuzz and the cmap fallback, placement, drawing, carets, breaks, digit substitution, OpenType tags, script caches, ScriptString)" "USP10 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania usp10.exe
+run "usp10 without HarfBuzz (the cmap/ICU fallback shaper)" "USP10 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_USP10_NO_HARFBUZZ=1 ../titania usp10.exe
 run "shelllink (IShellLinkW/A, IPersistFile, IPersistStream on real .lnk files; links from other writers; SHGetFileInfo, ExtractIcon)" "SHELLLINK OK" env TITANIA_STRICT=1 ../titania shelllink.exe
 run "shfileop (SHFileOperation: delete/rename/copy/move rules, FOF_FILESONLY, RENAMEONCOLLISION + name mappings, ALLOWUNDO to a test XDG trash, directory symlinks never entered, read-only/open files)" "SHFILEOP OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 XDG_DATA_HOME=$PWD/$B/titania-test-trash ../titania shfileop.exe
 # review 227 H1: the $HOME guard, against a fake home only (a regression loses that, never the real one): HOME as its

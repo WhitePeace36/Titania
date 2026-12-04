@@ -11,6 +11,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdarg.h>
+#include <stdlib.h>
+#include <wchar.h>
 #include <GL/gl.h>
 
 static int fails;
@@ -28,8 +30,10 @@ static int moves, inputs;
 static POINT last_move;
 static HWND last_move_hwnd;
 static LONG raw_dx, raw_dy;
+static HWND child_activated; static int child_activates;
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
+    if (m == WM_CHILDACTIVATE) { child_activated = h; child_activates++; }
     if (m == WM_MOUSEMOVE) { moves++; last_move.x = (short)LOWORD(lp); last_move.y = (short)HIWORD(lp); last_move_hwnd = h; }
     if (m == WM_INPUT) {
         RAWINPUT ri; UINT n = sizeof ri;
@@ -845,6 +849,242 @@ static void test_flash(void)
     pump_for(50);
 }
 
+/* BringWindowToTop, AllowSetForegroundWindow, LockSetForegroundWindow. Bug: all three returned TRUE and did nothing (no
+ * z-order, no activation, no parameter checks). BringWindowToTop is SetWindowPos(HWND_TOP, SWP_NOMOVE | SWP_NOSIZE): the
+ * top of its siblings, a child gets WM_CHILDACTIVATE, a top-level window is activated (not a minimized one). */
+static void test_foreground(void)
+{
+    SetLastError(0xdead);
+    CHECK(!BringWindowToTop(NULL) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    SetLastError(0xdead);
+    CHECK(!BringWindowToTop((HWND)(ULONG_PTR)0xdead0) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    HWND a = CreateWindowExW(0, L"WlHints", L"fg a", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 200, 100, NULL, NULL, NULL, NULL);
+    HWND c1 = CreateWindowExW(0, L"WlHints", L"c1", WS_CHILD | WS_VISIBLE, 0, 0, 50, 50, a, NULL, NULL, NULL);
+    HWND c2 = CreateWindowExW(0, L"WlHints", L"c2", WS_CHILD | WS_VISIBLE, 10, 10, 50, 50, a, NULL, NULL, NULL);
+    HWND b = CreateWindowExW(0, L"WlHints", L"fg b", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 200, 100, NULL, NULL, NULL, NULL);
+    pump_for(300);
+    CHECK(GetForegroundWindow() == b);
+    /* a child: the top of its siblings, WM_CHILDACTIVATE, the active window stays */
+    CHECK(SetWindowPos(c2, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) && GetTopWindow(a) == c2);
+    child_activates = 0; child_activated = NULL;
+    CHECK(BringWindowToTop(c1));
+    CHECK(GetTopWindow(a) == c1 && GetWindow(c1, GW_HWNDNEXT) == c2);
+    CHECK(child_activates == 1 && child_activated == c1);
+    CHECK(GetForegroundWindow() == b && GetActiveWindow() == b);
+    CHECK(BringWindowToTop(c1) && GetTopWindow(a) == c1 && child_activates == 2);   /* already on top: the same again */
+    /* a top-level window: on top of the others and activated */
+    CHECK(BringWindowToTop(a));
+    CHECK(GetForegroundWindow() == a && GetActiveWindow() == a);
+    CHECK(GetTopWindow(NULL) == a);
+    CHECK(child_activates == 2);
+    CHECK(BringWindowToTop(a) && GetForegroundWindow() == a);   /* the active one: stays */
+    /* a minimized one goes up but is not activated */
+    HWND m = CreateWindowExW(0, L"WlHints", L"fg min", WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_MINIMIZE, 0, 0, 200, 100, NULL, NULL, NULL, NULL);
+    pump_for(100);
+    BringWindowToTop(a);
+    CHECK(GetForegroundWindow() == a);
+    CHECK(BringWindowToTop(m) && GetTopWindow(NULL) == m && GetForegroundWindow() == a);
+    DestroyWindow(m);
+    /* a hidden one stays hidden */
+    HWND h = CreateWindowExW(0, L"WlHints", L"fg hidden", WS_OVERLAPPEDWINDOW, 0, 0, 200, 100, NULL, NULL, NULL, NULL);
+    CHECK(BringWindowToTop(h) && !IsWindowVisible(h));
+    CHECK(GetForegroundWindow() == a);   /* and is not activated (review 241 L4) */
+    DestroyWindow(h);
+    DestroyWindow(c1);
+    SetLastError(0xdead);
+    CHECK(!BringWindowToTop(c1) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    DestroyWindow(a);
+    SetLastError(0xdead);
+    CHECK(!BringWindowToTop(a) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    if (hints && hints(b, 8) >= 0) CHECK(hints(b, 8) == 0 && hints(b, 9) == 0);   /* nothing asked for the active window */
+    DestroyWindow(b);
+
+    /* AllowSetForegroundWindow: ASFW_ANY or a process that exists; 0, ids past any pid and a negative id are none */
+    SetLastError(0xdead);
+    CHECK(AllowSetForegroundWindow(ASFW_ANY) && GetLastError() == 0xdead);
+    CHECK(AllowSetForegroundWindow(GetCurrentProcessId()));
+    static const DWORD bad[] = { 0, 0x7FFFFFFF, 0x80000000, 0xFFFFFFF0, 0xFFFFFFFE };
+    for (int i = 0; i < (int)(sizeof bad / sizeof *bad); i++) {
+        SetLastError(0xdead);
+        CHECK(!AllowSetForegroundWindow(bad[i]) && GetLastError() == ERROR_INVALID_PARAMETER);
+    }
+    /* LockSetForegroundWindow: LSFW_LOCK / LSFW_UNLOCK, both repeatable; anything else is invalid */
+    CHECK(LockSetForegroundWindow(LSFW_LOCK));
+    CHECK(LockSetForegroundWindow(LSFW_LOCK));
+    CHECK(LockSetForegroundWindow(LSFW_UNLOCK));
+    CHECK(LockSetForegroundWindow(LSFW_UNLOCK));
+    static const UINT badc[] = { 0, 3, 0x80000001, 0xFFFFFFFF };
+    for (int i = 0; i < (int)(sizeof badc / sizeof *badc); i++) {
+        SetLastError(0xdead);
+        CHECK(!LockSetForegroundWindow(badc[i]) && GetLastError() == ERROR_INVALID_PARAMETER);
+    }
+    pump_for(50);
+}
+
+/* runs "wlhints.exe childtok" (gui: a copy marked as a GUI program) with these creation flags: its exit code says whether
+ * it started with a launcher's token (hook 0x41) */
+static int run_child_token_as(DWORD flags, BOOL gui)
+{
+    WCHAR exe[MAX_PATH], cmd[2 * MAX_PATH + 32], tmp[MAX_PATH] = L"";
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    if (gui) {   /* IMAGE_SUBSYSTEM_WINDOWS_GUI in the optional header */
+        GetTempPathW(MAX_PATH, tmp);
+        wcscat(tmp, L"wlhints_gui.exe");
+        if (!CopyFileW(exe, tmp, FALSE)) return -4;
+        HANDLE f = CreateFileW(tmp, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        DWORD lfanew = 0, n = 0; WORD sub = 2 /* IMAGE_SUBSYSTEM_WINDOWS_GUI */;
+        BOOL ok = f != INVALID_HANDLE_VALUE && SetFilePointer(f, 0x3C, NULL, FILE_BEGIN) == 0x3C && ReadFile(f, &lfanew, 4, &n, NULL) && n == 4
+               && SetFilePointer(f, lfanew + 4 + 20 + 68, NULL, FILE_BEGIN) == lfanew + 4 + 20 + 68 && WriteFile(f, &sub, 2, &n, NULL) && n == 2;
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        if (!ok) { DeleteFileW(tmp); return -5; }
+        wcscpy(exe, tmp);
+    }
+    swprintf(cmd, sizeof cmd / sizeof *cmd, L"\"%ls\" childtok", exe);
+    STARTUPINFOW si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    DWORD code = (DWORD)-2;
+    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, flags, NULL, NULL, &si, &pi)) {
+        code = (DWORD)-3;
+        if (WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+    if (*tmp) DeleteFileW(tmp);
+    return (int)code;
+}
+static int run_child_token(void) { return run_child_token_as(0, FALSE); }
+/* the launcher's token goes to children that can show a window: not to a console program started without a console
+ * window (CREATE_NO_WINDOW, DETACHED_PROCESS), a GUI one keeps it with DETACHED_PROCESS (launchers start games so); hook
+ * 0x43 counts the tokens asked for children (none for the hidden helpers). Bug (review 241 M2): every child had one asked
+ * for, and a launcher's helpers took the game's. */
+static void test_child_token_kinds(int expect)
+{
+    int asked = hints(NULL, 0x43);
+    CHECK(run_child_token_as(CREATE_NO_WINDOW, FALSE) == 0);
+    CHECK(run_child_token_as(DETACHED_PROCESS, FALSE) == 0);
+    CHECK(run_child_token_as(CREATE_NO_WINDOW | DETACHED_PROCESS, FALSE) == 0);
+    CHECK(hints(NULL, 0x43) == asked);
+    CHECK(run_child_token_as(CREATE_NEW_CONSOLE, FALSE) == expect);   /* a console window of its own */
+    CHECK(run_child_token_as(DETACHED_PROCESS, TRUE) == expect);
+    CHECK(run_child_token_as(CREATE_NO_WINDOW | DETACHED_PROCESS, TRUE) == expect);
+}
+/* "startup <expect>" with XDG_ACTIVATION_TOKEN set by tests/run_tests.sh: the launcher's token is taken at start (only
+ * a non-empty one shorter than 512 bytes: expect 1, else 0), never shown in the Windows environment, handed on to a child
+ * while unused (and kept), and used by the first window that maps when the compositor has xdg_activation_v1. Bug: it was
+ * ignored, so a game started from Steam or the desktop did not get the focus under focus-stealing prevention. */
+static void test_startup_token(int expect)
+{
+    char buf[8];
+    CHECK(hints(NULL, 0x41) == expect);
+    CHECK(hints(NULL, 0x40) == 0);
+    SetLastError(0xdead);
+    CHECK(!GetEnvironmentVariableA("XDG_ACTIVATION_TOKEN", buf, sizeof buf) && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+    CHECK(run_child_token() == expect);   /* a launcher stub's child: the token goes on */
+    test_child_token_kinds(expect);
+    CHECK(hints(NULL, 0x41) == expect);   /* and stays ours until used */
+    HWND na = CreateWindowExW(WS_EX_NOACTIVATE, L"WlHints", L"noactivate", WS_POPUP | WS_VISIBLE, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+    pump_for(500);
+    CHECK(hints(NULL, 0x40) == 0 && hints(NULL, 0x41) == expect);   /* a WS_EX_NOACTIVATE window does not take it */
+    win = CreateWindowExW(0, L"WlHints", L"startup", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 300, 200, NULL, NULL, NULL, NULL);
+    BOOL activation = hints(win, 7) == 1;
+    for (int i = 0; i < 60 && activation && hints(NULL, 0x40) < expect; i++) pump_for(50);
+    if (activation) CHECK(hints(NULL, 0x40) == expect && hints(NULL, 0x41) == 0);
+    else CHECK(hints(NULL, 0x40) == 0 && hints(NULL, 0x41) == expect);   /* no compositor that takes it: kept */
+    pump_for(200);
+    int focused = hints(win, 10) == 1;
+    CHECK(run_child_token() == (focused || hints(NULL, 0x41) == 1));
+    DestroyWindow(na);
+}
+
+/* KWin: SetForegroundWindow moves the compositor's keyboard focus between our windows with a token made from our input
+ * serial (xdg_activation_v1). Bug: tt_wl_activate did nothing, the focus stayed where the compositor had put it. */
+static int focus_of(HWND h)
+{
+    int r = hints ? hints(h, 10) : -1;
+    return r;
+}
+static void test_foreground_wayland(void)
+{
+    if (!hints || hints(win, 7) != 1) { printf("SKIP foreground: no xdg_activation_v1\n"); return; }
+    HWND a = CreateWindowExW(0, L"WlHints", L"fga", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 300, 200, NULL, NULL, NULL, NULL);
+    HWND b = CreateWindowExW(0, L"WlHints", L"fgb", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 50, 50, 300, 200, NULL, NULL, NULL, NULL);
+    for (int i = 0; i < 60 && focus_of(b) != 1; i++) pump_for(50);
+    if (focus_of(b) != 1) { printf("SKIP foreground: the new window did not get the focus (%d)\n", focus_of(b)); DestroyWindow(a); DestroyWindow(b); return; }
+    CHECK(SetForegroundWindow(a));
+    CHECK(hints(a, 8) == 1);
+    for (int i = 0; i < 60 && hints(a, 9) < 1; i++) pump_for(50);
+    CHECK(hints(a, 9) == 1);
+    for (int i = 0; i < 60 && focus_of(a) != 1; i++) pump_for(50);
+    CHECK(focus_of(a) == 1 && focus_of(b) == 0);
+    CHECK(GetForegroundWindow() == a);
+    CHECK(SetForegroundWindow(a) && hints(a, 8) == 1);   /* focused already: nothing asked */
+    CHECK(BringWindowToTop(b));
+    for (int i = 0; i < 60 && focus_of(b) != 1; i++) pump_for(50);
+    CHECK(hints(b, 8) == 1 && hints(b, 9) == 1 && focus_of(b) == 1);
+    /* a child started while we have the focus gets a token of its own */
+    int made = hints(NULL, 0x42), asked = hints(NULL, 0x43);
+    CHECK(run_child_token() == 1);
+    CHECK(hints(NULL, 0x42) == made + 1 && hints(NULL, 0x43) == asked + 1);
+    /* a batch file and the hidden console helpers get none, nothing is asked for them (review 241 M2) */
+    test_child_token_kinds(1);
+    CHECK(hints(NULL, 0x43) == asked + 4);
+    WCHAR bat[MAX_PATH];
+    GetTempPathW(MAX_PATH, bat);
+    wcscat(bat, L"wlhints fg.bat");   /* (a space in the path) */
+    HANDLE bf = CreateFileW(bat, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD n; WriteFile(bf, "@exit /b 0\r\n", 12, &n, NULL); CloseHandle(bf);
+    STARTUPINFOW si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    WCHAR bcmd[MAX_PATH + 4];
+    swprintf(bcmd, sizeof bcmd / sizeof *bcmd, L"\"%ls\"", bat);
+    if (CreateProcessW(NULL, bcmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 20000);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        CHECK(hints(NULL, 0x43) == asked + 4);
+    } else { printf("FAIL: CreateProcess(.bat) %lu\n", GetLastError()); fails++; }
+    DeleteFileW(bat);
+
+    /* hiding our own focused window: the compositor's leave for it is no other program's doing, the next window's
+     * SetForegroundWindow succeeds without a flash (a splash hidden, the main window shown). Bug (review 241 M1): the
+     * leave counted as another program in front, SetForegroundWindow returned FALSE and flashed. */
+    CHECK(focus_of(b) == 1);
+    ShowWindow(b, SW_HIDE);
+    pump_for(300);
+    CHECK(hints(b, 11) == 0);   /* (its leave again, as the compositor sends it) */
+    HWND c = CreateWindowExW(0, L"WlHints", L"fgc", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 80, 80, 300, 200, NULL, NULL, NULL, NULL);
+    CHECK(SetForegroundWindow(c));
+    pump_for(300);
+    CHECK(hints(c, 5) == 0);
+    CHECK(GetForegroundWindow() == c || focus_of(c) == 1);
+
+    /* another program in front (a shown window's leave): SetForegroundWindow is FALSE, GetForegroundWindow stays (review
+     * 241 L1), and the task bar entry is asked to flash once per focus loss, not per call (a game calling it every frame
+     * in the background; review 241 M3) */
+    HWND f = focus_of(c) == 1 ? c : focus_of(a) == 1 ? a : focus_of(win) == 1 ? win : NULL;
+    if (!f) { printf("SKIP foreground denied: none of ours has the focus\n"); DestroyWindow(a); DestroyWindow(b); DestroyWindow(c); return; }
+    HWND t = f == a ? c : a;
+    CHECK(hints(f, 11) == 1);
+    HWND fg = GetForegroundWindow();
+    int attn = hints(t, 5);
+    CHECK(!SetForegroundWindow(t));
+    for (int i = 0; i < 99; i++) SetForegroundWindow(t);
+    CHECK(hints(t, 5) == attn + 1);
+    CHECK(GetForegroundWindow() == fg);
+    CHECK(BringWindowToTop(t) && hints(t, 5) == attn + 1 && GetForegroundWindow() == fg);   /* (BringWindowToTop does not flash) */
+    CHECK(hints(f, 12) == 0);   /* the keyboard comes back: the next loss flashes again */
+    CHECK(hints(f, 11) == 1);
+    CHECK(!SetForegroundWindow(t) && hints(t, 5) == attn + 2);
+    SetForegroundWindow(t);
+    CHECK(hints(t, 5) == attn + 2);
+    /* a window not mapped yet: FALSE (nothing can ask for it at its map, review 241 L3) and the flash at its map */
+    HWND d = CreateWindowExW(0, L"WlHints", L"fgd", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 90, 90, 300, 200, NULL, NULL, NULL, NULL);
+    CHECK(!SetForegroundWindow(d));
+    for (int i = 0; i < 60 && hints(d, 5) < 1; i++) pump_for(50);
+    CHECK(hints(d, 5) == 1);
+    hints(f, 12);
+    DestroyWindow(d);
+    DestroyWindow(a); DestroyWindow(b); DestroyWindow(c);
+    pump_for(50);
+}
 /* A compositor that refuses a fullscreen request (a KWin window rule): Titania asked for fullscreen (a window
  * covering its monitor) and no configure in that state comes. Once the compositor has answered the request (its
  * wl_display.sync, or 500 ms), its configures apply again: the user's resize is honoured (bug, review 138 F2: every
@@ -886,10 +1126,20 @@ int main(int argc, char **argv)
     WNDCLASSW wc = { 0 };
     wc.lpfnWndProc = proc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"WlHints"; wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
     RegisterClassW(&wc);
+    if (argc > 1 && !strcmp(argv[1], "childtok")) return hints ? hints(NULL, 0x41) : -1;
+    if (argc > 2 && !strcmp(argv[1], "startup")) {   /* first: any window would take the token */
+        if (!hints || hints(NULL, 0x41) < 0) { printf("FAIL: TITANIA_TEST_HOOKS=1 is needed\n"); return 1; }
+        test_startup_token(atoi(argv[2]));
+        DestroyWindow(win);
+        if (fails) { printf("%d failures\n", fails); return 1; }
+        printf("WLHINTS OK\n");
+        return 0;
+    }
     test_cursor_api();
     test_owner_api();
     test_icon_messages();
     test_flash();
+    test_foreground();
     if (content) {   /* only the content type (run with each TITANIA_CONTENT_TYPE) */
         if (!hints || hints(NULL, 0) != -1) { printf("FAIL: TITANIA_TEST_HOOKS=1 is needed\n"); return 1; }
         win = CreateWindowExW(0, L"WlHints", L"wlhints", WS_POPUP | WS_VISIBLE, 0, 0, 200, 100, NULL, NULL, wc.hInstance, NULL);
@@ -933,6 +1183,7 @@ int main(int argc, char **argv)
         test_inhibit();
         test_icon_wayland();
         test_dialog();
+        test_foreground_wayland();
     } else {
         win = CreateWindowExW(0, L"WlHints", L"wlhints", WS_POPUP | WS_VISIBLE, 100, 100, 200, 150, NULL, NULL, wc.hInstance, NULL);
         pump_for(100);

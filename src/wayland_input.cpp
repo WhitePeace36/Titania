@@ -363,6 +363,7 @@ static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
 {
     struct tt_wl_window *ww = surface_window(s);
     wl.last_serial = serial;
+    if (ww) { wl.focus_away = false; __atomic_add_fetch(&wl.focus_epoch, 1, __ATOMIC_RELEASE); }
     if (ww && ww->is_popup) {   /* our grabbing menu has the keyboard: keys still go to its owner */
         while (ww->is_popup && ww->parent) ww = ww->parent;
         wl.keyboard_focus = ww;
@@ -385,9 +386,22 @@ static void kb_leave(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
     if (ngrab) { keyboard_grabbed_away = true; return; }   /* to our own menu: the window stays active */
     if (ww && ww->win) tt_user_on_focus(ww->win, false);
     if (wl.keyboard_focus == ww) wl.keyboard_focus = NULL;
+    /* not for a surface we destroyed or hid (ShowWindow(SW_HIDE) unmaps it, shown is cleared first): the compositor moving
+     * the focus away from it is no other program's doing; the process stays the foreground one, as on Windows (a splash
+     * hidden, the main window shown: its SetForegroundWindow succeeds). Bug (review 241 M1): any leave counted. */
+    if (ww && ww->shown) wl.focus_away = true;
     tt_wl_lock(); ksi_focus_lost(ww); tt_wl_unlock();
     update_inhibit(ww);
     update_lock();
+}
+/* test hook: the compositor's wl_keyboard.leave for ww's surface (enter: wl_keyboard.enter, with the last serial), as the
+ * event thread gets it; then whether another program is taken to be in front (-1: ww has no surface) */
+int tt_wl_test_keyboard(struct tt_wl_window *ww, bool enter)
+{
+    if (!ww || !ww->surface) return -1;
+    if (enter) { struct wl_array keys; wl_array_init(&keys); kb_enter(NULL, NULL, wl.last_serial, ww->surface, &keys); wl_array_release(&keys); }
+    else kb_leave(NULL, NULL, wl.last_serial, ww->surface);
+    return wl.focus_away;
 }
 void tt_wl::key_event(uint32_t key, bool down, bool repeat)
 {
