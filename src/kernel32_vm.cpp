@@ -3,7 +3,7 @@
 
 /* ------------------------------------------------------------------ virtual memory */
 
-typedef struct { uint8_t *base, *alloc_base; size_t size; DWORD prot, type, alloc_prot, state; } region;
+typedef struct { uint8_t *base, *alloc_base; size_t size; DWORD prot, type, alloc_prot, state; uint8_t flags; } region;
 static region *regions; static int nregions, capregions;
 static pthread_mutex_t mem_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t mem_owner;   /* atomic: who holds mem_lock (the fault handlers must not wait for their own thread) */
@@ -95,10 +95,10 @@ static void region_set(uint8_t *a, size_t len, DWORD prot, DWORD state)
             if (re <= a) { i++; continue; }
             if (nadd + 3 > 64) { more = true; a = rb; break; }   /* regions are sorted: the rest starts here */
             memmove(&regions[i], &regions[i + 1], sizeof(region) * (nregions - i - 1)); nregions--;
-            if (rb < a) add[nadd++] = (region){ rb, r.alloc_base, (size_t)(a - rb), r.prot, r.type, r.alloc_prot, r.state };
+            if (rb < a) add[nadd++] = (region){ rb, r.alloc_base, (size_t)(a - rb), r.prot, r.type, r.alloc_prot, r.state, r.flags };
             uint8_t *ob = rb > a ? rb : a, *oe = re < end ? re : end;
-            add[nadd++] = (region){ ob, r.alloc_base, (size_t)(oe - ob), prot, r.type, r.alloc_prot, state ? state : r.state };
-            if (re > end) add[nadd++] = (region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state };
+            add[nadd++] = (region){ ob, r.alloc_base, (size_t)(oe - ob), prot, r.type, r.alloc_prot, state ? state : r.state, r.flags };
+            if (re > end) add[nadd++] = (region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state, r.flags };
         }
         for (int k = 0; k < nadd; k++) region_insert(add[k]);
     }
@@ -378,7 +378,15 @@ void tt_memory_register(void *base, size_t size, DWORD prot, DWORD type, void *a
     mem_lock_enter();
     region_carve(((uint8_t*)base), size);   /* a section registered after its image: no overlaps */
     /* images: Windows reports the protection the image section was mapped with, PAGE_EXECUTE_WRITECOPY (bug: each section's own) */
-    region_insert((region){ ((uint8_t*)base), ((uint8_t*)alloc_base), size, prot, type, type == MEM_IMAGE ? 0x80u : prot, MEM_COMMIT });
+    region_insert((region){ ((uint8_t*)base), ((uint8_t*)alloc_base), size, prot, type, type == MEM_IMAGE ? 0x80u : prot, MEM_COMMIT, 0 });
+    mem_lock_leave();
+}
+/* SEC_NO_CHANGE (ntdll_vm.cpp): lock page protections on every region of a mapped view */
+void tt_memory_mark_no_change(void *alloc_base)
+{
+    mem_lock_enter();
+    for (int k = 0; k < nregions; k++)
+        if (regions[k].alloc_base == (uint8_t *)alloc_base) regions[k].flags |= 1;
     mem_lock_leave();
 }
 /* views of a SEC_RESERVE section (pagefile-backed, not named): their pages start reserved, VirtualAlloc(MEM_COMMIT)
@@ -500,7 +508,7 @@ void tt_memory_register_reserved(void *base, size_t size, DWORD prot, void *sec,
     vm_change changed_;   /* (when it returns) */
     mem_lock_enter();
     region_carve((uint8_t *)base, size);
-    region_insert((region){ (uint8_t *)base, (uint8_t *)base, size, 0, 0x40000 /* MEM_MAPPED */, prot, MEM_RESERVE });
+    region_insert((region){ (uint8_t *)base, (uint8_t *)base, size, 0, 0x40000 /* MEM_MAPPED */, prot, MEM_RESERVE, 0 });
     rsec *s = (rsec *)sec;
     if (nrviews == caprviews) {
         int cap = caprviews ? caprviews * 2 : 16;
@@ -800,7 +808,7 @@ static void *alloc_new_locked(void *hint, size_t size, DWORD type, DWORD prot, u
             errno = ENOTSUP;
             return NULL;
         }
-        region_insert((region){ ((uint8_t*)res), ((uint8_t*)res), size, (type & MEM_COMMIT) ? prot : 0, MEM_PRIVATE, prot, (DWORD)((type & MEM_COMMIT) ? MEM_COMMIT : MEM_RESERVE) });
+        region_insert((region){ ((uint8_t*)res), ((uint8_t*)res), size, (type & MEM_COMMIT) ? prot : 0, MEM_PRIVATE, prot, (DWORD)((type & MEM_COMMIT) ? MEM_COMMIT : MEM_RESERVE), 0 });
     }
     return res;
 }
@@ -1157,7 +1165,8 @@ DWORD tt_virtual_protect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
     /* Windows: the range lies in one allocation and is committed (ERROR_INVALID_ADDRESS), PAGE_GUARD does not go
      * with PAGE_NOACCESS, and the old protection must have somewhere to go (ERROR_NOACCESS) */
     DWORD bad = !old ? 998 /* ERROR_NOACCESS */ : (prot & 0x100) && (prot & 0xFF) == 0x01 ? ERROR_INVALID_PARAMETER :
-                !range_in_allocation(i, a, len, true) ? 487 /* ERROR_INVALID_ADDRESS */ : 0;
+                !range_in_allocation(i, a, len, true) ? 487 /* ERROR_INVALID_ADDRESS */ :
+                (regions[i].flags & 1) ? ERROR_INVALID_PARAMETER : 0;   /* SEC_NO_CHANGE: STATUS_INVALID_PAGE_PROTECTION */
     if (bad) { mem_lock_leave(); return bad; }
     if (old) *old = regions[i].prot;
     if (i >= 0 && tt_debug && regions[i].prot != 0x04 && regions[i].prot != 0x08)

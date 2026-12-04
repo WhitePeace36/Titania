@@ -250,7 +250,7 @@ DWORD tt_section_access(DWORD a)
     if (a & 0x80000000) r |= 0x20005;   /* GENERIC_READ: query, map read */
     if (a & 0x40000000) r |= 0x20002;   /* GENERIC_WRITE: map write */
     if (a & 0x20000000) r |= 0x20008;   /* GENERIC_EXECUTE: map execute */
-    if (a & 0x10000000) r |= 0xF001F;   /* GENERIC_ALL */
+    if (a & (0x10000000 | 0x02000000)) r |= 0xF001F;   /* GENERIC_ALL / MAXIMUM_ALLOWED */
     return r;
 }
 extern uint32_t tt_hbroker_put(pid_t pid, HANDLE h, DWORD access, bool inherit, DWORD *err);
@@ -263,7 +263,7 @@ DWORD tt_file_access(DWORD a)
     if (a & 0x80000000) r |= 0x120089;
     if (a & 0x40000000) r |= 0x120116;
     if (a & 0x20000000) r |= 0x1200A0;
-    if (a & 0x10000000) r |= 0x1F01FF;
+    if (a & (0x10000000 | 0x02000000)) r |= 0x1F01FF;   /* GENERIC_ALL / MAXIMUM_ALLOWED */
     return r ? r : 0x100000;   /* no rights at all: keep it distinguishable from "unrestricted" */
 }
 /* the access a duplicate gets. Sections: never more than the source has. Regular files: what

@@ -571,6 +571,39 @@ static void test_sections(void)
         CHECK(!OpenEventW(SYNCHRONIZE, FALSE, L"tt_nt_file_section") && GetLastError() == ERROR_INVALID_HANDLE);
         CloseHandle(fs);
     }
+    /* SEC_NO_CHANGE on NtMapViewOfSection (self-remapping: unmap + remap at same address) and NtCreateSection,
+     * MEM_DIFFERENT_IMAGE_BASE_OK, and MAXIMUM_ALLOWED combined with standard rights */
+    {
+        NTF(NTSTATUS, NtProtectVirtualMemory, HANDLE, void **, SIZE_T *, ULONG, ULONG *);
+        HANDLE ns = NULL; LARGE_INTEGER nsz = { .QuadPart = 0x10000 };
+        CHECK(pNtCreateSection(&ns, MAXIMUM_ALLOWED | SYNCHRONIZE, NULL, &nsz, PAGE_EXECUTE_READWRITE, SEC_COMMIT, NULL) == 0 && ns);
+        void *nv = NULL; SIZE_T nvs = 0;
+        CHECK(pNtMapViewOfSection(ns, self, &nv, 0, 0, NULL, &nvs, 2 /* ViewUnmap */, 0, PAGE_READWRITE) == 0 && nv);
+        strcpy((char *)nv, "remapped");
+        void *same = nv; nvs = 0;
+        CHECK(pNtUnmapViewOfSection(self, same) == 0);
+        CHECK(pNtMapViewOfSection(ns, self, &same, 0, 0, NULL, &nvs, 2, 0x00400000 /* SEC_NO_CHANGE */, PAGE_EXECUTE_READ) == 0 && same == nv);
+        CHECK(!strcmp((char *)same, "remapped"));
+        DWORD oldp = 0;
+        SetLastError(0);
+        CHECK(!VirtualProtect(same, 0x1000, PAGE_READWRITE, &oldp) && GetLastError() == ERROR_INVALID_PARAMETER);
+        void *pb = same; SIZE_T ps = 0x1000; ULONG po = 0;
+        CHECK(pNtProtectVirtualMemory(self, &pb, &ps, PAGE_READWRITE, &po) == (NTSTATUS)0xC0000045);   /* STATUS_INVALID_PAGE_PROTECTION */
+        CHECK(pNtUnmapViewOfSection(self, same) == 0);
+        /* MEM_DIFFERENT_IMAGE_BASE_OK accepted */
+        nv = NULL; nvs = 0;
+        CHECK(pNtMapViewOfSection(ns, self, &nv, 0, 0, NULL, &nvs, 2, 0x00800000 /* MEM_DIFFERENT_IMAGE_BASE_OK */, PAGE_READONLY) == 0 && nv);
+        CHECK(pNtUnmapViewOfSection(self, nv) == 0);
+        CloseHandle(ns);
+        /* SEC_NO_CHANGE on NtCreateSection locks views mapped with alloc_type = 0 too */
+        ns = NULL;
+        CHECK(pNtCreateSection(&ns, SECTION_ALL_ACCESS, NULL, &nsz, PAGE_READWRITE, SEC_COMMIT | 0x00400000, NULL) == 0 && ns);
+        nv = NULL; nvs = 0;
+        CHECK(pNtMapViewOfSection(ns, self, &nv, 0, 0, NULL, &nvs, 2, 0, PAGE_READONLY) == 0 && nv);
+        CHECK(!VirtualProtect(nv, 0x1000, PAGE_READWRITE, &oldp) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(pNtUnmapViewOfSection(self, nv) == 0);
+        CloseHandle(ns);
+    }
     CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, NULL, NULL, PAGE_READONLY, SEC_COMMIT, f) == 0);
     v = NULL; vs = 0;
     CHECK(pNtMapViewOfSection(s, self, &v, 0, 0, NULL, &vs, 1, 0, PAGE_READWRITE) == (NTSTATUS)0xC000004E);   /* read-only section */

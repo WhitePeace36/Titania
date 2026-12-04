@@ -27,6 +27,7 @@ uintptr_t tt_max_app_address(void);   /* kernel32.cpp */
 void *tt_virtual_alloc_placed(SIZE_T size, DWORD type, DWORD prot, uintptr_t lo, uintptr_t hi, size_t align);
 bool tt_valid_alloc_prot(DWORD p);   /* kernel32_vm.cpp */
 int tt_host_vma_range(uintptr_t a, uintptr_t *lo, uintptr_t *hi);   /* kernel32_vm.cpp */
+void tt_memory_mark_no_change(void *alloc_base);   /* kernel32_vm.cpp */
 uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down);
 
 namespace {
@@ -42,7 +43,8 @@ constexpr NTSTATUS ST_SUCCESS = 0, ST_OBJECT_NAME_EXISTS = 0x40000000, ST_ACCESS
     ST_MAPPED_FILE_SIZE_ZERO = (NTSTATUS)0xC000011E, ST_INVALID_ADDRESS = (NTSTATUS)0xC0000141, ST_MAPPED_ALIGNMENT = (NTSTATUS)0xC0000220,
     ST_WORKING_SET_QUOTA = (NTSTATUS)0xC00000A1, ST_NOT_LOCKED = (NTSTATUS)0xC000002A, ST_NOT_MAPPED_DATA = (NTSTATUS)0xC0000088;
 constexpr ULONG OBJ_INHERIT = 0x2, OBJ_OPENIF = 0x80;
-constexpr ULONG SEC_FILE = 0x800000, SEC_IMAGE = 0x1000000, SEC_RESERVE = 0x4000000, SEC_COMMIT = 0x8000000;
+constexpr ULONG SEC_NO_CHANGE = 0x400000, SEC_FILE = 0x800000, SEC_IMAGE = 0x1000000, SEC_RESERVE = 0x4000000, SEC_COMMIT = 0x8000000,
+    MEM_DIFF_BASE_OK = 0x800000, MEM_DOS_LIM = 0x40000000, SEC_LARGE_PAGES = 0x80000000;
 constexpr DWORD MEM_COMMIT_ = 0x1000, MEM_RESERVE_ = 0x2000, MEM_FREE_ = 0x10000, MEM_PRIVATE_ = 0x20000, MEM_MAPPED_ = 0x40000, MEM_IMAGE_ = 0x1000000;
 
 constexpr DWORD ERROR_INVALID_ADDRESS = 487;
@@ -291,11 +293,13 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
     if (o->type != TT_OBJ_MAPPING) return ST_OBJECT_TYPE_MISMATCH;
     if (NTSTATUS st = process_status(process)) return st;
     if (offset & 0xFFFF || ((uintptr_t)*base & 0xFFFF)) return ST_MAPPED_ALIGNMENT;
-    if (alloc_type & ~(0x2000u /* MEM_RESERVE */ | 0x100000u /* MEM_TOP_DOWN */ | 0x20000000u /* MEM_LARGE_PAGES */ | 0x4000u /* MEM_REPLACE_PLACEHOLDER */))
+    /* Windows accepts SEC_NO_CHANGE (self-remapping protectors), MEM_DIFFERENT_IMAGE_BASE_OK, MEM_DOS_LIM, SEC_LARGE_PAGES */
+    if (alloc_type & ~(0x2000u /* MEM_RESERVE */ | 0x100000u /* MEM_TOP_DOWN */ | SEC_NO_CHANGE | MEM_DIFF_BASE_OK |
+                       0x20000000u /* MEM_LARGE_PAGES */ | MEM_DOS_LIM | SEC_LARGE_PAGES | 0x4000u /* MEM_REPLACE_PLACEHOLDER */))
         return ST_INVALID_PARAMETER;
     if (alloc_type & 0x4000) return ST_NOT_SUPPORTED;   /* placeholders */
-    uint64_t total = o->u.mapping.size;
-    if (offset >= total || (*size && (offset + *size > total || offset + *size < offset))) return ST_INVALID_VIEW_SIZE;
+    uint64_t total = o->u.mapping.size, limit = (total + 0xFFF) & ~(uint64_t)0xFFF;
+    if (offset >= total || (*size && (offset + *size > limit || offset + *size < offset))) return ST_INVALID_VIEW_SIZE;
     DWORD access = 0x4 /* FILE_MAP_READ */;
     /* an image view gets each section's own protection whatever the caller asks (the loader maps PAGE_EXECUTE
      * image sections with PAGE_READWRITE views): no check of the view's protection against the section's */
@@ -307,7 +311,8 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
     KeepLastError keep;
     void *p = mv(sec, access, (DWORD)(offset >> 32), (DWORD)offset, n, *base);
     if (!p) { DWORD e = tt_get_last_error(); return e == 193 /* ERROR_BAD_EXE_FORMAT */ ? ST_INVALID_IMAGE_FORMAT : from_error(e); }
-    *base = p; *size = page_up(n);
+    if ((alloc_type & SEC_NO_CHANGE) || (o->u.mapping.prot & SEC_NO_CHANGE)) tt_memory_mark_no_change(p);
+    *base = p; *size = (o->u.mapping.prot & SEC_IMAGE) ? page_up(total) : page_up(n);
     if (o->u.mapping.prot & SEC_IMAGE) {   /* an image view away from its preferred base: STATUS_IMAGE_NOT_AT_BASE */
         const uint8_t *b = (const uint8_t *)p;
         uint32_t pe; memcpy(&pe, b + 0x3C, 4);
@@ -388,6 +393,7 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
             return pread(f->u.file.fd, mz, 2, 0) == 2 && mz[0] == 'M' && mz[1] == 'Z' ? ST_INVALID_IMAGE_FORMAT : ST_INVALID_IMAGE_NOT_MZ;
         }
         tt_handle_set_access(h, tt_section_access(access));
+        if (attrs & SEC_NO_CHANGE) if (tt::Ref mo = tt::handle(h, TT_OBJ_MAPPING)) mo->u.mapping.prot |= SEC_NO_CHANGE;
         *out = h;
         return ST_SUCCESS;
     }
@@ -419,6 +425,7 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
     if (tt_get_last_error() == ERROR_ALREADY_EXISTS && !(oa && (oa->Attributes & OBJ_OPENIF))) { tt_handle_close(h); return ST_OBJECT_NAME_COLLISION; }
     bool existed = tt_get_last_error() == ERROR_ALREADY_EXISTS;
     tt_handle_set_access(h, tt_section_access(access));
+    if (!existed && (attrs & SEC_NO_CHANGE)) if (tt::Ref mo = tt::handle(h, TT_OBJ_MAPPING)) mo->u.mapping.prot |= SEC_NO_CHANGE;
     *out = h;
     return existed ? ST_OBJECT_NAME_EXISTS : ST_SUCCESS;
 }
@@ -432,7 +439,12 @@ static WINAPI NTSTATUS tt_NtCreateSectionEx(HANDLE *out, DWORD access, const OA 
 static WINAPI NTSTATUS tt_NtCreateSection(HANDLE *out, DWORD access, const OA *oa, const LARGE_INTEGER *max, ULONG prot, ULONG attrs, HANDLE file)
 {
     NTSTATUS st = create_section(out, access, oa, max, prot, attrs, file, NULL, 0);
-    if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtCreateSection", oa, access, out, st, true, __builtin_return_address(0));
+    if (__builtin_expect(tt_debug, 0)) {
+        tt_trace_obj_nt("NtCreateSection", oa, access, out, st, true, __builtin_return_address(0));
+        if (st < 0 && (!oa || !oa->ObjectName))
+            TT_TRACE("NtCreateSection(access %#x, max %#llx, prot %#x, attrs %#x, file %p) = %#x\n",
+                     (unsigned)access, max ? (unsigned long long)max->QuadPart : 0ull, (unsigned)prot, (unsigned)attrs, file, (unsigned)st);
+    }
     return st;
 }
 static NTSTATUS open_section(HANDLE *out, DWORD access, const OA *oa)
@@ -457,9 +469,11 @@ static WINAPI NTSTATUS tt_NtOpenSection(HANDLE *out, DWORD access, const OA *oa)
 static WINAPI NTSTATUS tt_NtMapViewOfSection(HANDLE sec, HANDLE process, void **base, ULONG_PTR zero_bits, SIZE_T commit,
                                              const LARGE_INTEGER *offset, SIZE_T *size, int inherit, ULONG alloc_type, ULONG prot)
 {
-    if (inherit != 1 && inherit != 2) return ST_INVALID_PARAMETER_8;   /* ViewShare, ViewUnmap */
-    if (zero_bits > 21 && zero_bits < 0x10000) return ST_INVALID_PARAMETER;
-    NTSTATUS st = map_view(sec, process, base, offset ? (uint64_t)offset->QuadPart : 0, size, alloc_type, prot);
+    void *want = base ? *base : NULL;
+    SIZE_T wsz = size ? *size : 0;
+    NTSTATUS st = (inherit != 1 && inherit != 2) ? ST_INVALID_PARAMETER_8 :
+                  (zero_bits > 21 && zero_bits < 0x10000) ? ST_INVALID_PARAMETER :
+                  map_view(sec, process, base, offset ? (uint64_t)offset->QuadPart : 0, size, alloc_type, prot);
     /* CommitSize: the first pages of a SEC_RESERVE section's view come out committed (up to the view's size; other
      * sections' views are all committed anyway). Bug, review 247 M2: ignored, they stayed reserved. */
     if (st == ST_SUCCESS && commit) {
@@ -470,19 +484,30 @@ static WINAPI NTSTATUS tt_NtMapViewOfSection(HANDLE sec, HANDLE process, void **
             tt_virtual_alloc(*base, commit < *size ? commit : *size, 0x1000 /* MEM_COMMIT */, cp, &err);
         }
     }
+    if (__builtin_expect(tt_debug, 0) && st < 0)
+        TT_TRACE("NtMapViewOfSection(sec %p, base %p, off %#llx, size %#zx, alloc %#x, prot %#x) = %#x\n",
+                 sec, want, offset ? (unsigned long long)offset->QuadPart : 0ull, (size_t)wsz, (unsigned)alloc_type, (unsigned)prot, (unsigned)st);
     return st;
 }
 static WINAPI NTSTATUS tt_NtMapViewOfSectionEx(HANDLE sec, HANDLE process, void **base, const LARGE_INTEGER *offset, SIZE_T *size,
                                                ULONG alloc_type, ULONG prot, const EXT_PARAM *params, ULONG count)
 {
+    void *want = base ? *base : NULL;
+    SIZE_T wsz = size ? *size : 0;
+    auto trace = [&](NTSTATUS st) {
+        if (__builtin_expect(tt_debug, 0) && st < 0)
+            TT_TRACE("NtMapViewOfSectionEx(sec %p, base %p, off %#llx, size %#zx, alloc %#x, prot %#x) = %#x\n",
+                     sec, want, offset ? (unsigned long long)offset->QuadPart : 0ull, (size_t)wsz, (unsigned)alloc_type, (unsigned)prot, (unsigned)st);
+        return st;
+    };
     ADDR_REQ req;
-    if (NTSTATUS st = ext_params(params, count, &req)) return st;
-    if (req.Alignment) return ST_INVALID_PARAMETER;   /* views take no alignment requirement (Windows, ntdll virtual.c tests) */
+    if (NTSTATUS st = ext_params(params, count, &req)) return trace(st);
+    if (req.Alignment) return trace(ST_INVALID_PARAMETER);   /* views take no alignment requirement (Windows, ntdll virtual.c tests) */
     if (req.LowestStartingAddress || req.HighestEndingAddress) {   /* pick the address, then map there */
-        if (!base || !size) return ST_ACCESS_VIOLATION;
-        if (*base) return ST_INVALID_PARAMETER;
+        if (!base || !size) return trace(ST_ACCESS_VIOLATION);
+        if (*base) return trace(ST_INVALID_PARAMETER);
         tt::Ref o = tt::handle(sec, TT_OBJ_MAPPING);
-        if (!o) return ST_INVALID_HANDLE;
+        if (!o) return trace(ST_INVALID_HANDLE);
         uint64_t off = offset ? (uint64_t)offset->QuadPart : 0;
         SIZE_T n = page_up(*size ? *size : (o->u.mapping.size > off ? o->u.mapping.size - off : 0));
         uintptr_t lo = (uintptr_t)req.LowestStartingAddress, hi = req.HighestEndingAddress ? (uintptr_t)req.HighestEndingAddress : tt_max_app_address();
@@ -490,22 +515,27 @@ static WINAPI NTSTATUS tt_NtMapViewOfSectionEx(HANDLE sec, HANDLE process, void 
         for (int tries = 0;; tries++) {   /* another thread may take the gap first */
             uintptr_t at = tt_vm_find(n, lo, hi, align, false);
             if (at == (uintptr_t)-1) { at = tries ? 0 : gap_hint(lo, hi, n, align); if (!at) at = find_gap(lo, hi, n, align); }
-            if (!at) return ST_NO_MEMORY;
+            if (!at) return trace(ST_NO_MEMORY);
             void *b = (void *)at; SIZE_T sz = *size;
             NTSTATUS st = map_view(sec, process, &b, off, &sz, alloc_type, prot);
             if (!st) gap_used(lo, hi, at + n);
-            if (st != ST_CONFLICTING_ADDRESSES || tries == 8) { if (!st) { *base = b; *size = sz; } return st; }
+            if (st != ST_CONFLICTING_ADDRESSES || tries == 8) { if (!st) { *base = b; *size = sz; } return trace(st); }
         }
     }
-    return map_view(sec, process, base, offset ? (uint64_t)offset->QuadPart : 0, size, alloc_type, prot);
+    return trace(map_view(sec, process, base, offset ? (uint64_t)offset->QuadPart : 0, size, alloc_type, prot));
 }
-static WINAPI NTSTATUS tt_NtUnmapViewOfSection(HANDLE process, void *addr) { return unmap_view(process, addr); }
+static WINAPI NTSTATUS tt_NtUnmapViewOfSection(HANDLE process, void *addr)
+{
+    NTSTATUS st = unmap_view(process, addr);
+    if (__builtin_expect(tt_debug, 0) && st < 0) TT_TRACE("NtUnmapViewOfSection(proc %p, addr %p) = %#x\n", process, addr, (unsigned)st);
+    return st;
+}
 /* flags: MEM_UNMAP_WITH_TRANSIENT_BOOST (1) changes nothing here; MEM_PRESERVE_PLACEHOLDER (2) needs placeholders */
 static WINAPI NTSTATUS tt_NtUnmapViewOfSectionEx(HANDLE process, void *addr, ULONG flags)
 {
-    if (flags & ~3u) return ST_INVALID_PARAMETER;
-    if (flags & 2) return ST_NOT_SUPPORTED;
-    return unmap_view(process, addr);
+    NTSTATUS st = (flags & ~3u) ? ST_INVALID_PARAMETER : (flags & 2) ? ST_NOT_SUPPORTED : unmap_view(process, addr);
+    if (__builtin_expect(tt_debug, 0) && st < 0) TT_TRACE("NtUnmapViewOfSectionEx(proc %p, addr %p, flags %#x) = %#x\n", process, addr, (unsigned)flags, (unsigned)st);
+    return st;
 }
 /* Windows (kernel32 virtual.c tests): no allocation at an address -> STATUS_INVALID_ADDRESS, private memory
  * -> STATUS_CONFLICTING_ADDRESSES; a data view matches only itself (another view, even of the same
