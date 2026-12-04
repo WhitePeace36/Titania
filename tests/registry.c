@@ -1035,9 +1035,9 @@ static void test_wow64(void)
 static void test_wow64_migration(void)
 {
     HKEY k; DWORD v, n;
-    put_view(HKEY_LOCAL_MACHINE, "Software\\TitaniaWowOld\\Sub", KEY_WOW64_64KEY, 1);
-    put_view(HKEY_LOCAL_MACHINE, "Software\\TitaniaWowOld2", KEY_WOW64_64KEY, 64);
-    put_view(HKEY_LOCAL_MACHINE, "Software\\TitaniaWowOld2", KEY_WOW64_32KEY, 32);
+    put_view(HKEY_LOCAL_MACHINE, "Software\\TtTestWowOld\\Sub", KEY_WOW64_64KEY, 1);
+    put_view(HKEY_LOCAL_MACHINE, "Software\\TtTestWowOld2", KEY_WOW64_64KEY, 64);
+    put_view(HKEY_LOCAL_MACHINE, "Software\\TtTestWowOld2", KEY_WOW64_32KEY, 32);
     put_view(HKEY_LOCAL_MACHINE, "Software\\Classes\\CLSID\\{7174A001-0000-0000-0000-000000000092}", KEY_WOW64_64KEY, 3);
     put_view(HKEY_LOCAL_MACHINE, "Software\\Policies\\TitaniaWowShared", KEY_WOW64_64KEY, 4);
     put_view(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\TitaniaWowInst", KEY_WOW64_64KEY, 5);
@@ -1063,9 +1063,9 @@ static void test_wow64_migration(void)
     put_view(HKEY_LOCAL_MACHINE, "SECURITY\\Runtime\\Keep", KEY_WOW64_64KEY, 8);
     put_view(HKEY_LOCAL_MACHINE, "Software\\Titania\\Keep", KEY_WOW64_64KEY, 9);
     CHECK(run_self("child-nop x") == 0, "child (migrates)");
-    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\TitaniaWowOld\\Sub", KEY_WOW64_32KEY, 1);
-    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\TitaniaWowOld\\Sub", KEY_WOW64_64KEY, 1);    /* never deleted */
-    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\TitaniaWowOld2", KEY_WOW64_32KEY, 32);       /* never overwritten */
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\TtTestWowOld\\Sub", KEY_WOW64_32KEY, 1);
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\TtTestWowOld\\Sub", KEY_WOW64_64KEY, 1);    /* never deleted */
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\TtTestWowOld2", KEY_WOW64_32KEY, 32);       /* never overwritten */
     CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion\\TitaniaWowCv", KEY_WOW64_32KEY, 6);
     CHECK_VIEW(HKEY_CLASSES_ROOT, "CLSID\\{7174A001-0000-0000-0000-000000000092}", KEY_WOW64_32KEY, 3);
     CHECK_VIEW(HKEY_CLASSES_ROOT, "CLSID\\{7174A001-0000-0000-0000-000000000093}", KEY_WOW64_32KEY, 13);
@@ -1084,14 +1084,14 @@ static void test_wow64_migration(void)
     RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "SECURITY\\Runtime\\Keep", KEY_WOW64_64KEY, 0);
     if (!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SECURITY\\Runtime", 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &k)) { RegDeleteValueA(k, "value"); RegCloseKey(k); }
     /* once only: what a 32-bit program deletes later stays deleted */
-    CHECK(RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\TitaniaWowOld\\Sub", KEY_WOW64_32KEY, 0) == 0, "delete copied key");
+    CHECK(RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\TtTestWowOld\\Sub", KEY_WOW64_32KEY, 0) == 0, "delete copied key");
     CHECK(run_self("child-nop x") == 0, "child (nothing to do)");
-    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\TitaniaWowOld\\Sub", KEY_WOW64_32KEY, 0);
+    CHECK_VIEW(HKEY_LOCAL_MACHINE, "Software\\TtTestWowOld\\Sub", KEY_WOW64_32KEY, 0);
     for (int i = 0; i < 2; i++) {
         DWORD f = i ? KEY_WOW64_64KEY : KEY_WOW64_32KEY;
-        RegDeleteTreeA(HKEY_LOCAL_MACHINE, i ? "Software\\TitaniaWowOld" : "Software\\Wow6432Node\\TitaniaWowOld");
-        RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\TitaniaWowOld", f, 0);
-        RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\TitaniaWowOld2", f, 0);
+        RegDeleteTreeA(HKEY_LOCAL_MACHINE, i ? "Software\\TtTestWowOld" : "Software\\Wow6432Node\\TtTestWowOld");
+        RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\TtTestWowOld", f, 0);
+        RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "Software\\TtTestWowOld2", f, 0);
         RegDeleteKeyExA(HKEY_CLASSES_ROOT, "CLSID\\{7174A001-0000-0000-0000-000000000092}", f, 0);
         RegDeleteKeyExA(HKEY_CLASSES_ROOT, "CLSID\\{7174A001-0000-0000-0000-000000000093}", KEY_WOW64_32KEY, 0);
         RegDeleteKeyExA(HKEY_CLASSES_ROOT, "CLSID\\{7174A001-0000-0000-0000-000000000094}", KEY_WOW64_32KEY, 0);

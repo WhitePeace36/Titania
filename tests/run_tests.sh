@@ -376,6 +376,12 @@ run "compat: CPU topology detail from sysfs on first use, not at process start" 
 run "builtin stubs (no marker in the files; older stubs rewritten, a program's own file kept; the stub runs its builtin)" "BUILTIN STUBS OK" sh ../../tests/builtin_stubs.sh "$PWD/$B"
 run "prefix case (a Wine/Proton/Lutris-made prefix's windows/syswow64: no SysWOW64 twin, native x86 DLLs load from it, Wine's builtin files are no native DLLs, an older twin merged; Windows' case; a Titania-made prefix unchanged)" "PREFIX CASE OK" sh ../../tests/prefix_case.sh "$PWD/$B"
 run "fingerprint (identity values: the same in two starts and on a fake host as tests/fingerprint.golden; APIs agree; GetComputerName, GetVolumeInformation)" "FINGERPRINT SH OK" sh ../../tests/fingerprint.sh "$PWD/$B"
+run "presentation leak (no Wine/Proton/Titania export names, registry keys, host-only variables or Unix module paths; Windows version resources)" "PRESENTATION LEAK OK" env -u TITANIA_TEST_ENV TITANIA_STRICT=1 HOME="${HOME:-/root}" XDG_DATA_HOME=/tmp/x WINEPREFIX=/tmp/pfx WINESERVER=/usr/bin/wineserver WINELOADER=/usr/bin/wine WINEDLLPATH=/usr/lib/wine WINEDEBUG=-all WINEESYNC=1 WINE_LARGE_ADDRESS_AWARE=1 WINEX=1 DXVK_TT_TEST=1 TITANIA_WINENV_WINE_TT_WANTED=2 ../titania presentation.exe leak
+run "presentation version (GetVersionEx, RtlGetVersion, KUSER_SHARED_DATA, PEB, registry CurrentVersion, WMI: one Windows 10 build)" "PRESENTATION VERSION OK" env TITANIA_STRICT=1 ../titania presentation.exe version
+run "presentation memory (GlobalMemoryStatusEx, GetPerformanceInfo, NtQuerySystemInformation basic/performance, KUSER, WMI agree)" "PRESENTATION MEMORY OK" env TITANIA_STRICT=1 ../titania presentation.exe memory
+run "presentation memfake (a fake /proc/meminfo: every memory API reports exactly its values)" "PRESENTATION MEMFAKE OK" sh -c 'printf "MemTotal: 8388608 kB\nMemFree: 1048576 kB\nMemAvailable: 4194304 kB\nBuffers: 0 kB\nCached: 2097152 kB\nSwapTotal: 2097152 kB\nSwapFree: 2097152 kB\nCommitted_AS: 3145728 kB\n" >../presentation-meminfo; TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_MEMINFO="$PWD/../presentation-meminfo" ../titania presentation.exe memfake'
+run "presentation memover (a fake meminfo of a swapless overcommitted machine, longer than one read, its last line without a newline: what is left of the commit limit is what is free)" "PRESENTATION MEMOVER OK" sh -c '{ printf "MemTotal: 8388608 kB\nMemAvailable: 4194304 kB\n"; i=0; while [ $i -lt 400 ]; do printf "Filler%03d: 0 kB\n" $i; i=$((i+1)); done; printf "Committed_AS: 12582912 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB"; } >../presentation-meminfo2; TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_MEMINFO="$PWD/../presentation-meminfo2" ../titania presentation.exe memover'
+run "presentation cpu (CPUID, CentralProcessor keys, GetSystemInfo/GetNativeSystemInfo, GetLogicalProcessorInformation(Ex), KUSER, environment, WMI agree)" "PRESENTATION CPU OK" env TITANIA_STRICT=1 ../titania presentation.exe cpu
 run "skeleton (a fresh prefix has a fresh Windows 10's folders, drivers\\etc files and registry entries; a second start writes nothing; an older prefix is brought up to date once, user data kept; titania --check-prefix)" "SKELETON SH OK" sh ../../tests/skeleton.sh "$PWD/$B"
 run "atom (local/global atoms, Rtl atom tables, Nt*Atom, the session tables shared by processes, RegisterWindowMessage/RegisterClipboardFormat, dead lock owners)" "ATOM OK" env TITANIA_STRICT=1 ../titania atom.exe
 run "kernelext (heap interop, toolhelp, psapi, thread pool, formats, time zones)" "KERNELEXT OK" env TITANIA_STRICT=1 ../titania kernelext.exe
@@ -983,9 +989,9 @@ wayland_tests() {  # compositor-label
         run "clipboard across processes (wl_data_device: text, PNG image, uri-list files, registered format)" "CLIPBOARD CROSS OK" env TITANIA_STRICT=1 ../titania clipboard.exe read
         kill $cp 2>/dev/null; wait $cp 2>/dev/null
     else skip "clipboard across processes" "the compositor has no seat with a keyboard (headless Weston)"; fi
-    run "opengl on Wayland (window surface, swap pacing, resize)" "OPENGL OK" env TT_GL_PACING=$WL_SHOT ../titania opengl.exe
+    run "opengl on Wayland (window surface, swap pacing, resize)" "OPENGL OK" env TT_GL_PACING=$WL_SHOT TITANIA_WINE_DLLS="$PWD/$T" ../titania opengl.exe
     # Titania's own tearing hint stays on its own presenters (EGL has none of its own)
-    run "opengl on Wayland with TITANIA_ALLOW_TEARING=1" "OPENGL OK" env TITANIA_ALLOW_TEARING=1 ../titania opengl.exe
+    run "opengl on Wayland with TITANIA_ALLOW_TEARING=1" "OPENGL OK" env TITANIA_ALLOW_TEARING=1 TITANIA_WINE_DLLS="$PWD/$T" ../titania opengl.exe
     if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null; then
         sd=$(mktemp -d)
         (cd $T && exec ../titania opengl.exe present >/dev/null 2>&1) & gp=$!
