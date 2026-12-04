@@ -546,16 +546,19 @@ static WINAPI BOOL tt_WriteFileEx(HANDLE h, const void *b, DWORD n, OVERLAPPED *
 
 /* ReadFileScatter / WriteFileGather: one transfer between a file position and page-sized buffers (FILE_SEGMENT_ELEMENT:
  * a 64-bit pointer each; on i386 its low half). As on Windows the handle must be FILE_FLAG_NO_BUFFERING (the length and
- * offset whole sectors) and the call needs an OVERLAPPED (the offset; lpReserved NULL), else ERROR_INVALID_PARAMETER.
- * The transfer is done at once (preadv/pwritev); its completion goes out as file_read's unbuffered path reports it:
- * pending with a packet on an overlapped handle. A read that starts at or after the end completes with
+ * offset whole sectors) and FILE_FLAG_OVERLAPPED, the call needs an OVERLAPPED (the offset; lpReserved NULL) and every
+ * segment a page-aligned buffer, else ERROR_INVALID_PARAMETER (review 251 L6: a misaligned buffer and a synchronous
+ * handle were taken; a synchronous handle's read at the end failed at once and still queued a packet to its port).
+ * Only the ceil(length / page) segments the transfer uses are read: the terminating NULL element MS docs ask for is
+ * neither read nor required. The transfer is done at once (preadv/pwritev); its completion goes out as file_read's
+ * unbuffered path reports it: pending with a packet. A read that starts at or after the end completes with
  * ERROR_HANDLE_EOF; one that reaches it returns the bytes up to it. */
 typedef union { uint64_t Buffer; uint64_t Alignment; } FILE_SEGMENT_ELEMENT_;
 static BOOL scatter_gather(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n, DWORD *reserved, OVERLAPPED *ov, bool write)
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
     if (fd < 0) return FALSE;
-    if (!seg || !ov || reserved || !o->u.file.unbuffered || o->u.file.pipe || o->u.file.sock || !seekable(fd) || unbuffered_misaligned(fd, ov, n)) {
+    if (!seg || !ov || reserved || !o->u.file.unbuffered || !o->u.file.overlapped || o->u.file.pipe || o->u.file.sock || !seekable(fd) || unbuffered_misaligned(fd, ov, n)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
     if (write) {
@@ -569,7 +572,7 @@ static BOOL scatter_gather(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n, DWORD 
     for (DWORD i = 0; i < pages; i++) {
         iov[i].iov_base = (void *)(uintptr_t)seg[i].Buffer;
         iov[i].iov_len = i + 1 < pages || !(n % page) ? page : n % page;
-        if (!iov[i].iov_base) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!iov[i].iov_base || ((uintptr_t)iov[i].iov_base & (page - 1))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
     tt_overlapped_start(ov);
     off_t at = (off_t)((uint64_t)ov->OffsetHigh << 32 | ov->Offset);
@@ -590,11 +593,9 @@ static BOOL scatter_gather(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n, DWORD 
     }
     if (write && (DWORD)r < n) { tt_set_last_error(112 /* ERROR_DISK_FULL */); return FALSE; }
     bool eof = !write && !r && n;
-    bool pend = o->u.file.overlapped;
-    tt_overlapped_complete(o.get(), ov, eof ? 0xC0000011 /* STATUS_END_OF_FILE */ : 0, (DWORD)r, !eof && !pend);
-    if (pend) { tt_set_last_error(997 /* ERROR_IO_PENDING */); return FALSE; }
-    if (eof) { tt_set_last_error(38 /* ERROR_HANDLE_EOF */); return FALSE; }
-    return TRUE;
+    tt_overlapped_complete(o.get(), ov, eof ? 0xC0000011 /* STATUS_END_OF_FILE */ : 0, (DWORD)r, false);   /* (an overlapped handle: pending) */
+    tt_set_last_error(997 /* ERROR_IO_PENDING */);
+    return FALSE;
 }
 static WINAPI BOOL tt_ReadFileScatter(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n, DWORD *reserved, OVERLAPPED *ov)
 { return scatter_gather(h, seg, n, reserved, ov, false); }

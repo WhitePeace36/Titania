@@ -4346,6 +4346,53 @@ static void test_gap_files(void)
     memset(&ov, 0, sizeof ov);
     SetLastError(0xdeadbeef); CHECK(!pWriteFileGather(f, seg, 512, NULL, &ov) && GetLastError() == ERROR_INVALID_PARAMETER);
     CloseHandle(f);
+
+    /* review 251 L6: segment buffers must be page-aligned (each of them, also a last partial one); nothing is moved */
+    f = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                    FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    port = CreateIoCompletionPort(f, NULL, 251, 0);
+    CHECK(port != NULL);
+    static const unsigned offs[] = { 512, 1, 2048, 4095 };
+    for (int i = 0; i < 4; i++) {
+        seg[0].Buffer = PtrToPtr64(mem + offs[i]); seg[1].Buffer = NULL;
+        memset(&ov, 0, sizeof ov);
+        SetLastError(0xdeadbeef); CHECK(!pWriteFileGather(f, seg, 512, NULL, &ov) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef); CHECK(!pReadFileScatter(f, seg, 4096, NULL, &ov) && GetLastError() == ERROR_INVALID_PARAMETER);
+        seg[0].Buffer = PtrToPtr64(mem); seg[1].Buffer = PtrToPtr64(mem + 4096 + offs[i]); seg[2].Buffer = NULL;
+        SetLastError(0xdeadbeef); CHECK(!pWriteFileGather(f, seg, 4096 + 512, NULL, &ov) && GetLastError() == ERROR_INVALID_PARAMETER);
+    }
+    CHECK(GetFileSizeEx(f, &size) && size.QuadPart == 0);
+    CHECK(!GetQueuedCompletionStatus(port, &n, &key, &pov, 0) && GetLastError() == WAIT_TIMEOUT);
+    /* the terminating NULL element is not read: an array that ends at a no-access page works */
+    unsigned char *arr = VirtualAlloc(NULL, 2 * 4096, MEM_RESERVE, PAGE_NOACCESS);
+    CHECK(arr && VirtualAlloc(arr, 4096, MEM_COMMIT, PAGE_READWRITE) == arr);   /* the second page stays reserved */
+    FILE_SEGMENT_ELEMENT *edge = (FILE_SEGMENT_ELEMENT *)(arr + 4096 - 2 * sizeof *edge);
+    edge[0].Buffer = PtrToPtr64(mem); edge[1].Buffer = PtrToPtr64(mem + 4096);
+    memset(&ov, 0, sizeof ov);
+    r = pWriteFileGather(f, edge, 8192, NULL, &ov);
+    CHECK(!r && GetLastError() == ERROR_IO_PENDING);
+    CHECK(GetOverlappedResult(f, &ov, &n, TRUE) && n == 8192);
+    CHECK(GetQueuedCompletionStatus(port, &n, &key, &pov, 1000) && n == 8192 && pov == &ov);
+    VirtualFree(arr, 0, MEM_RELEASE);
+    CloseHandle(port);
+    CloseHandle(f);
+
+    /* review 251 L6: the handle must be overlapped (as Windows; Wine's kernel32 file tests): a synchronous handle fails at
+     * once, also at the end of the file, and queues nothing to its port. Bug: it was taken and its read at the end failed
+     * with ERROR_HANDLE_EOF and still posted a STATUS_END_OF_FILE packet */
+    f = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_NO_BUFFERING | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    port = CreateIoCompletionPort(f, NULL, 252, 0);
+    CHECK(port != NULL);
+    seg[0].Buffer = PtrToPtr64(mem); seg[1].Buffer = NULL;
+    memset(&ov, 0, sizeof ov);
+    SetLastError(0xdeadbeef); CHECK(!pReadFileScatter(f, seg, 4096, NULL, &ov) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!pWriteFileGather(f, seg, 4096, NULL, &ov) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(GetFileSizeEx(f, &size) && size.QuadPart == 0);
+    CHECK(!GetQueuedCompletionStatus(port, &n, &key, &pov, 100) && GetLastError() == WAIT_TIMEOUT && pov == NULL);
+    CloseHandle(port);
+    CloseHandle(f);
     VirtualFree(mem, 0, MEM_RELEASE);
 }
 
