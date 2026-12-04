@@ -2857,14 +2857,14 @@ static void test_wer_registrations(void)
     if (!rmem || !umem || !rfile || !ufile || !rmod || !umod || !setf || !getf) return;
     static char blocks[600];
     CHECK(rmem(blocks, 16) == S_OK);
-    CHECK(rmem(blocks, 16) == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS));
+    CHECK(rmem(blocks, 16) == S_OK);
     CHECK(rmem(NULL, 16) == E_INVALIDARG && rmem(blocks + 1, 0) == E_INVALIDARG);
     CHECK(rmem(blocks + 1, 64 * 1024 + 1) == E_INVALIDARG && rmem(blocks + 1, 64 * 1024) == S_OK);   /* WER_MAX_MEM_BLOCK_SIZE */
     CHECK(umem(blocks + 1) == S_OK && umem(blocks) == S_OK);
     CHECK(umem(blocks) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) && umem(NULL) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
     /* files and memory blocks share WER_MAX_REGISTERED_ENTRIES (512) */
     CHECK(rfile(L"C:\\game\\log.txt", 2 /* WerRegFileTypeOther */, 1 /* WER_FILE_DELETE_WHEN_DONE */) == S_OK);
-    CHECK(rfile(L"c:\\GAME\\LOG.TXT", 1, 0) == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS));
+    CHECK(rfile(L"c:\\GAME\\LOG.TXT", 1, 0) == S_OK);
     CHECK(rfile(NULL, 1, 0) == E_INVALIDARG && rfile(L"", 1, 0) == E_INVALIDARG);
     CHECK(rfile(L"x", 0, 0) == E_INVALIDARG && rfile(L"x", 3, 0) == E_INVALIDARG && rfile(L"x", 1, 8) == E_INVALIDARG);
     int n = 0;
@@ -2878,7 +2878,7 @@ static void test_wer_registrations(void)
     int ctx[17];
     for (int i = 0; i < 16; i++) CHECK(rmod(L"C:\\clr\\mscordacwks.dll", &ctx[i]) == S_OK);
     CHECK(rmod(L"C:\\clr\\mscordacwks.dll", &ctx[16]) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
-    CHECK(rmod(L"C:\\clr\\mscordacwks.dll", &ctx[0]) == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS));
+    CHECK(rmod(L"C:\\clr\\mscordacwks.dll", &ctx[0]) == S_OK);   /* duplicate on a full list: S_OK, nothing added */
     CHECK(rmod(NULL, ctx) == E_INVALIDARG && umod(NULL, ctx) == E_INVALIDARG);
     CHECK(umod(L"C:\\clr\\other.dll", &ctx[0]) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
     for (int i = 0; i < 16; i++) CHECK(umod(L"c:\\CLR\\mscordacwks.dll", &ctx[i]) == S_OK);

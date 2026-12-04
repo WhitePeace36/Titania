@@ -1503,12 +1503,12 @@ pthread_mutex_t wer_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<wer_entry> *wer_regs, *wer_modules;
 DWORD wer_flags;
 constexpr LONG wer_invalidarg = (LONG)0x80070057, wer_not_found = (LONG)0x80070490 /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */,
-               wer_full = (LONG)0x8007007A /* (ERROR_INSUFFICIENT_BUFFER) */, wer_exists = (LONG)0x800700B7 /* (ERROR_ALREADY_EXISTS) */;
+               wer_full = (LONG)0x8007007A /* (ERROR_INSUFFICIENT_BUFFER) */;
 LONG wer_add(std::vector<wer_entry> *&list, size_t max, wer_entry e, bool (*same)(const wer_entry &, const wer_entry &))
 {
     tt::ScopedLock l(wer_lock);
     if (!list) list = new std::vector<wer_entry>;
-    for (auto &x : *list) if (same(x, e)) return wer_exists;
+    for (auto &x : *list) if (same(x, e)) return 0;   /* already registered: S_OK (Windows' error here is undocumented) */
     if (list->size() >= max) return wer_full;
     list->push_back(std::move(e));
     return 0;

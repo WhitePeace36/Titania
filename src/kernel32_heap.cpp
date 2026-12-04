@@ -761,11 +761,8 @@ static WINAPI BOOL tt_HeapSetInformation(HANDLE h, int c, void *i, SIZE_T l)
         if (l < 8 || !i) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
         if (((ULONG *)i)[0] != 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (h && !xheap_of(h) && h != PROCESS_HEAP) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-        if (h) { tt_HeapCompact(h, 0); return TRUE; }
-        HANDLE hs[64];
-        DWORD n = tt_GetProcessHeaps(64, hs);   /* (more than fit: none filled in, the process heap only) */
-        if (n > 64) tt_HeapCompact(PROCESS_HEAP, 0);
-        else for (DWORD k = 0; k < n; k++) tt_HeapCompact(hs[k], 0);
+        /* NULL: the process heap only; a private heap could be destroyed by another thread while it compacts */
+        tt_HeapCompact(h ? h : PROCESS_HEAP, 0);
         return TRUE;
     }
     default: tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
@@ -1215,11 +1212,12 @@ static WINAPI void *tt_GlobalWire(void *h) { return tt_GlobalLock(h); }
 static WINAPI BOOL tt_GlobalUnWire(void *h) { return tt_GlobalUnlock(h); }
 static WINAPI void tt_GlobalFix(void *h) { tt_GlobalLock(h); }
 static WINAPI void tt_GlobalUnfix(void *h) { tt_GlobalUnlock(h); }
-/* nothing to compact or shrink in Win32 */
-/* Win32 has no movable-memory compaction: these compact the process heap and return its largest free block */
-static WINAPI SIZE_T tt_GlobalCompact(DWORD minfree) { (void)minfree; return tt_HeapCompact(PROCESS_HEAP, 0); }
-static WINAPI SIZE_T tt_LocalCompact(UINT minfree) { (void)minfree; return tt_HeapCompact(PROCESS_HEAP, 0); }
-static WINAPI SIZE_T tt_LocalShrink(void *h, UINT n) { (void)h; (void)n; return tt_HeapCompact(PROCESS_HEAP, 0); }
+/* Win32 has no movable-memory compaction */
+/* no malloc_trim here: old games call these per frame to ask for free memory, and a trim locks every arena (RtlCompactHeap
+ * releases no pages either); the same answer as HeapCompact of the process heap */
+static WINAPI SIZE_T tt_GlobalCompact(DWORD minfree) { (void)minfree; return 1 << 20; }
+static WINAPI SIZE_T tt_LocalCompact(UINT minfree) { (void)minfree; return 1 << 20; }
+static WINAPI SIZE_T tt_LocalShrink(void *h, UINT n) { (void)h; (void)n; return 1 << 20; }
 /* the same for Titania's own code (ole32's HGLOBAL streams): global memory by handle */
 void *tt_global_alloc(unsigned flags, size_t n) { return tt_GlobalAlloc(flags, n); }
 void *tt_global_realloc(void *h, size_t n, unsigned flags) { return tt_GlobalReAlloc(h, n, flags); }
