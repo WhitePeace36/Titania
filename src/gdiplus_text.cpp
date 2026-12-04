@@ -48,11 +48,10 @@ struct Gdi {
     BOOL (WINAPI *GetFileSizeEx)(HANDLE, int64_t *);
     BOOL (WINAPI *CloseHandle)(HANDLE);
 };
-const Gdi &gdi()
+/* the GDI/kernel32 entry points, resolved once (gp_api: the builtin export tables) */
+Gdi load_gdi()
 {
-    static Gdi G;
-    static bool ready;
-    if (__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) return G;
+    Gdi G;
 #define L(dll, n) G.n = (decltype(G.n))gp_api(dll, #n)
     L("gdi32", CreateCompatibleDC); L("gdi32", DeleteDC); L("gdi32", CreateFontIndirectW); L("gdi32", SelectObject);
     L("gdi32", DeleteObject); L("gdi32", GetTextMetricsW); L("gdi32", GetOutlineTextMetricsW); L("gdi32", GetTextExtentExPointW);
@@ -61,7 +60,11 @@ const Gdi &gdi()
     L("gdi32", GetDeviceCaps); L("kernel32", WideCharToMultiByte); L("kernel32", CreateFileW); L("kernel32", ReadFile);
     L("kernel32", GetFileSizeEx); L("kernel32", CloseHandle);
 #undef L
-    __atomic_store_n(&ready, true, __ATOMIC_RELEASE);
+    return G;
+}
+const Gdi &gdi()
+{
+    static const Gdi G = load_gdi();   /* two racing first calls compute the same table */
     return G;
 }
 std::u16string lower(const WCHAR *s, size_t n = (size_t)-1)
@@ -165,11 +168,9 @@ bool font_families(const BYTE *p, size_t n, std::vector<std::u16string> &out)
     }
     return any;
 }
-GpFontCollection *installed()
+/* the installed families, listed once (Windows: the installed collection is one shared object) */
+GpFontCollection *make_installed()
 {
-    static GpFontCollection *c;
-    GpFontCollection *cur = __atomic_load_n(&c, __ATOMIC_ACQUIRE);
-    if (cur) return cur;
     GpFontCollection *n = new GpFontCollection();
     n->installed = true;
     const Gdi &g = gdi();
@@ -177,8 +178,12 @@ GpFontCollection *installed()
     LOGFONTW_ lf = {};
     lf.lfCharSet = 1 /* DEFAULT_CHARSET */;
     if (dc) { g.EnumFontFamiliesExW(dc, &lf, (void *)enum_proc, (LPARAM)n, 0); g.DeleteDC(dc); }
-    if (!__atomic_compare_exchange_n(&c, &cur, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { delete n; return cur; }
     return n;
+}
+GpFontCollection *installed()
+{
+    static GpFontCollection *const c = make_installed();
+    return c;
 }
 }
 

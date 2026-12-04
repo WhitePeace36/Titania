@@ -64,11 +64,10 @@ struct Gdi {
     BOOL (WINAPI *GetFileSizeEx)(HANDLE, int64_t *);
     BOOL (WINAPI *CloseHandle)(HANDLE);
 };
-const Gdi &gdi()
+/* the GDI/kernel32 entry points, resolved once (gp_api: the builtin export tables) */
+Gdi load_gdi()
 {
-    static Gdi G;
-    static bool ready;
-    if (__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) return G;
+    Gdi G;
 #define L(dll, n) G.n = (decltype(G.n))gp_api(dll, #n)
     L("gdi32", GetEnhMetaFileHeader); L("gdi32", GetEnhMetaFileBits); L("gdi32", SetEnhMetaFileBits); L("gdi32", DeleteEnhMetaFile);
     L("gdi32", CopyEnhMetaFileW); L("gdi32", GetEnhMetaFileW); L("gdi32", PlayEnhMetaFile); L("gdi32", GetMetaFileBitsEx);
@@ -78,7 +77,11 @@ const Gdi &gdi()
     L("gdi32", DeleteObject); L("gdi32", GdiFlush); L("kernel32", CreateFileW); L("kernel32", ReadFile); L("kernel32", WriteFile);
     L("kernel32", GetFileSizeEx); L("kernel32", CloseHandle);
 #undef L
-    __atomic_store_n(&ready, true, __ATOMIC_RELEASE);
+    return G;
+}
+const Gdi &gdi()
+{
+    static const Gdi G = load_gdi();   /* two racing first calls compute the same table */
     return G;
 }
 enum { MetafileTypeWmf = 1, MetafileTypeWmfPlaceable, MetafileTypeEmf, MetafileTypeEmfPlusOnly, MetafileTypeEmfPlusDual };
