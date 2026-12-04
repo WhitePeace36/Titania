@@ -455,4 +455,27 @@ static NTSTATUS scope_call(void *args)
     p->once = f ? f() : -1;
     return 0;
 }
-const unixlib_entry_t __wine_unix_call_funcs[] = { add, host, thread_call, jmp_call, jit_int80, ctx_call, sig_call, scope_call };
+/* 8: the stack at a unix call's entry (i386 12 mod 16, x86-64 8 mod 16: the host ABI), whatever the PE caller had
+ * (topic 253), then what needs it: a fork (CachyOS lib32-glibc 2.44 keeps SSE values on the stack there) and printf
+ * of a double. align_call records the entry stack and jumps on with it unchanged. */
+struct align_params { unsigned entry_sp; int fork_status; char text[16]; };
+NTSTATUS align_call(void *args);
+__attribute__((used)) static NTSTATUS align_call_c(void *args)
+{
+    struct align_params *p = args;
+    pid_t pid = fork();
+    if (pid == 0) _exit(7);
+    int st = 0;
+    p->fork_status = pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    volatile double d = 2.5;
+    snprintf(p->text, sizeof p->text, "%.2f", d);
+    return 0;
+}
+#ifdef __i386__
+__asm__(".text\n.globl align_call\n.hidden align_call\n.type align_call,@function\nalign_call:\n"
+        "    movl 4(%esp), %eax\n    movl %esp, %ecx\n    andl $15, %ecx\n    movl %ecx, (%eax)\n    jmp align_call_c\n");
+#else
+__asm__(".text\n.globl align_call\n.hidden align_call\n.type align_call,@function\nalign_call:\n"
+        "    movq %rsp, %rax\n    andl $15, %eax\n    movl %eax, (%rdi)\n    jmp align_call_c\n");
+#endif
+const unixlib_entry_t __wine_unix_call_funcs[] = { add, host, thread_call, jmp_call, jit_int80, ctx_call, sig_call, scope_call, align_call };

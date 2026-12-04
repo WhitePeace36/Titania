@@ -1,0 +1,255 @@
+/* i386 stack alignment at the crossings from Windows code into host code (missing-queue P1, topic 253).
+ * Windows guarantees only 4-byte stack alignment on x86; GCC/glibc code expects esp = 12 mod 16 at a function's entry
+ * and keeps SSE values on the stack with movaps (CachyOS lib32-glibc 2.44's fork: a general protection fault,
+ * BattleBit's EAC launcher, topic 207e). The 32-bit runtime is built with -mincoming-stack-boundary=2, so every
+ * function it compiles realigns before it calls on; the asm entries (WOW64 transition, unix calls) align too.
+ * Here builtins are entered at every esp mod 16 (0, 4, 8, 12) straight from asm (tests/stackalign.h) on paths that
+ * reach host code needing the alignment: process creation (fork/spawn), threads, files, printf of floating point,
+ * large copies, locks, TLS, library loading, and the callbacks a builtin runs (qsort, exceptions, APCs, fibers),
+ * which enter builtins misaligned again. Without the realignment these crash (the build's own SSE spills fault
+ * first). x64: the same calls at the ABI's alignment (sanity).
+ * "stackalign.exe bench": ns per call of the hot exports (GetTickCount, TlsGetValue, Enter/LeaveCriticalSection, QPC). */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <windows.h>
+#include "stackalign.h"
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d (mod %u): %s\n", __LINE__, cur_mod, #c); fails++; } } while (0)
+static unsigned cur_mod;
+
+#ifdef _WIN64
+static uintptr_t call_n(const void *fn, unsigned n, const uintptr_t *a)
+{
+    switch (n) {
+    case 0: return ((uintptr_t (*)(void))fn)();
+    case 1: return ((uintptr_t (*)(uintptr_t))fn)(a[0]);
+    case 2: return ((uintptr_t (*)(uintptr_t, uintptr_t))fn)(a[0], a[1]);
+    case 3: return ((uintptr_t (*)(uintptr_t, uintptr_t, uintptr_t))fn)(a[0], a[1], a[2]);
+    case 4: return ((uintptr_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t))fn)(a[0], a[1], a[2], a[3]);
+    case 5: return ((uintptr_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))fn)(a[0], a[1], a[2], a[3], a[4]);
+    case 6: return ((uintptr_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))fn)(a[0], a[1], a[2], a[3], a[4], a[5]);
+    case 7: return ((uintptr_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+    default: return ((uintptr_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9]);
+    }
+}
+#define CALL(mod, fn, ...) ({ const uintptr_t a_[] = { 0, __VA_ARGS__ }; (void)(mod); call_n((const void *)(fn), sizeof a_ / sizeof *a_ - 1, a_ + 1); })
+#else
+#define CALL(mod, fn, ...) ({ const uintptr_t a_[] = { 0, __VA_ARGS__ }; call_at_sp((const void *)(fn), (mod), sizeof a_ / sizeof *a_ - 1, a_ + 1); })
+#endif
+#define P(x) ((uintptr_t)(x))
+
+typedef int (__cdecl *sprintf_fn)(char *, const char *, ...);
+typedef void *(__cdecl *memcpy_fn)(void *, const void *, size_t);
+typedef void (__cdecl *qsort_fn)(void *, size_t, size_t, int (__cdecl *)(const void *, const void *));
+static sprintf_fn crt_sprintf;
+static memcpy_fn crt_memcpy;
+static qsort_fn crt_qsort;
+static volatile LONG cb_ok;
+
+/* msvcrt's sprintf with doubles (two stack slots each on x86) entered at 'mod': the host printf's float path */
+static int float_text(unsigned mod, char *buf)
+{
+    double d = 3.25, e = -1.5e10;
+    uint32_t dw[2], ew[2];
+    memcpy(dw, &d, 8);
+    memcpy(ew, &e, 8);
+#ifdef _WIN64
+    (void)dw; (void)ew; (void)mod;
+    crt_sprintf(buf, "%f %.3e %g", d, e, 0.5);
+#else
+    double h = 0.5; uint32_t hw[2]; memcpy(hw, &h, 8);
+    CALL(mod, crt_sprintf, P(buf), P("%f %.3e %g"), dw[0], dw[1], ew[0], ew[1], hw[0], hw[1]);
+#endif
+    return !strcmp(buf, "3.250000 -1.500e+010 0.5") || !strcmp(buf, "3.250000 -1.500e+10 0.5");
+}
+
+static int __cdecl cmp_int(const void *a, const void *b)
+{
+    char buf[64];
+    if (float_text((cur_mod + 4) & 15, buf)) InterlockedIncrement(&cb_ok);   /* a callback entering builtins misaligned again */
+    return *(const int *)a - *(const int *)b;
+}
+static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
+{
+    char buf[64];
+    if (ep->ExceptionRecord->ExceptionCode != 0xE0000253) return EXCEPTION_CONTINUE_SEARCH;
+    if (float_text((cur_mod + 8) & 15, buf)) InterlockedIncrement(&cb_ok);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static void CALLBACK apc(ULONG_PTR arg)
+{
+    char buf[64];
+    if (arg == 253 && float_text((cur_mod + 12) & 15, buf)) InterlockedIncrement(&cb_ok);
+}
+static void *main_fiber;
+static void CALLBACK fiber_proc(void *arg)
+{
+    char buf[64];
+    for (;;) {
+        if (arg == (void *)253 && float_text(cur_mod, buf)) InterlockedIncrement(&cb_ok);
+        CALL(cur_mod, SwitchToFiber, P(main_fiber));
+    }
+}
+static DWORD WINAPI thread_proc(void *arg)
+{
+    char buf[64];
+    return float_text((unsigned)(uintptr_t)arg, buf) ? 0x253 : 1;
+}
+
+static void run_mod(unsigned mod, const char *self, const char *tmpfile)
+{
+    char buf[64];
+    cur_mod = mod;
+    printf("entering builtins at esp = %u mod 16\n", mod);
+#ifndef _WIN64
+    CHECK(CALL(mod, sp_probe) == mod);   /* the helper itself */
+#endif
+    /* hot exports */
+    DWORD t = GetTickCount();
+    DWORD t2 = (DWORD)CALL(mod, GetTickCount);
+    CHECK(t2 - t < 10000);
+    DWORD idx = TlsAlloc();
+    CHECK(idx != TLS_OUT_OF_INDEXES);
+    TlsSetValue(idx, (void *)0x253);
+    SetLastError(0xdead);
+    CHECK(CALL(mod, TlsGetValue, idx) == 0x253 && GetLastError() == ERROR_SUCCESS);
+    CHECK(CALL(mod, TlsGetValue, TLS_OUT_OF_INDEXES) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);   /* failure path */
+    TlsFree(idx);
+    CRITICAL_SECTION cs;
+    InitializeCriticalSection(&cs);
+    CALL(mod, EnterCriticalSection, P(&cs));
+    CALL(mod, EnterCriticalSection, P(&cs));   /* recursion */
+    CHECK(cs.RecursionCount == 2);
+    CALL(mod, LeaveCriticalSection, P(&cs));
+    CALL(mod, LeaveCriticalSection, P(&cs));
+    CHECK(CALL(mod, TryEnterCriticalSection, P(&cs)) == TRUE);
+    LeaveCriticalSection(&cs);
+    DeleteCriticalSection(&cs);
+    LARGE_INTEGER q = { { 0, 0 } };
+    CHECK(CALL(mod, QueryPerformanceCounter, P(&q)) && q.QuadPart > 0);
+    /* CRT: printf of floating point, a large copy */
+    memset(buf, 0, sizeof buf);
+    CHECK(float_text(mod, buf));
+    size_t big = 4 << 20;
+    char *src = malloc(big), *dst = malloc(big);
+    if (src && dst) {
+        for (size_t i = 0; i < big; i++) src[i] = (char)(i * 7);
+        CHECK(CALL(mod, crt_memcpy, P(dst + 1), P(src + 3), big - 3) == P(dst + 1));   /* unaligned ends */
+        CHECK(!memcmp(dst + 1, src + 3, big - 3));
+        CHECK(CALL(mod, crt_memcpy, P(dst), P(src), 0) == P(dst));                     /* nothing */
+    }
+    free(src);
+    free(dst);
+    /* callbacks: a builtin calls the program back, which enters builtins misaligned again */
+    int v[64];
+    for (int i = 0; i < 64; i++) v[i] = (i * 37) % 64;
+    cb_ok = 0;
+    CALL(mod, crt_qsort, P(v), 64, sizeof *v, P(cmp_int));
+    int sorted = 1;
+    for (int i = 0; i < 64; i++) sorted &= v[i] == i;
+    CHECK(sorted && cb_ok > 0);
+    void *h = AddVectoredExceptionHandler(1, veh);
+    cb_ok = 0;
+    CALL(mod, RaiseException, 0xE0000253, 0, 0, 0);
+    CHECK(cb_ok == 1);
+    RemoveVectoredExceptionHandler(h);
+    cb_ok = 0;
+    CHECK(QueueUserAPC(apc, GetCurrentThread(), 253));
+    CHECK(CALL(mod, SleepEx, 0, TRUE) == WAIT_IO_COMPLETION && cb_ok == 1);
+    CHECK(CALL(mod, SleepEx, 0, TRUE) == 0);   /* nothing queued */
+    main_fiber = ConvertThreadToFiber(NULL);
+    CHECK(main_fiber != NULL);
+    void *f = (void *)CALL(mod, CreateFiber, 0, P(fiber_proc), 253);
+    CHECK(f != NULL);
+    if (main_fiber && f) {
+        cb_ok = 0;
+        CALL(mod, SwitchToFiber, P(f));
+        CALL(mod, SwitchToFiber, P(f));
+        CHECK(cb_ok == 2);
+        CALL(mod, DeleteFiber, P(f));
+    }
+    CHECK(CALL(mod, ConvertFiberToThread) == TRUE);
+    /* threads, processes (fork/spawn in the host libc), files, library loading */
+    HANDLE th = (HANDLE)CALL(mod, CreateThread, 0, 0, P(thread_proc), mod, 0, 0);
+    DWORD code = 0;
+    CHECK(th && WaitForSingleObject(th, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(th, &code) && code == 0x253);
+    if (th) CloseHandle(th);
+    char cmd[MAX_PATH + 16];
+    snprintf(cmd, sizeof cmd, "\"%s\" child", self);
+    STARTUPINFOA si = { sizeof si };
+    PROCESS_INFORMATION pi = { 0 };
+    CHECK(CALL(mod, CreateProcessA, P(self), P(cmd), 0, 0, FALSE, 0, 0, 0, P(&si), P(&pi)));
+    code = 0;
+    CHECK(pi.hProcess && WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == 42);
+    if (pi.hProcess) { CloseHandle(pi.hProcess); CloseHandle(pi.hThread); }
+    SetLastError(0);
+    CHECK(!CALL(mod, CreateProcessA, P("C:\\no\\such\\program.exe"), 0, 0, 0, FALSE, 0, 0, 0, P(&si), P(&pi))
+          && (GetLastError() == ERROR_PATH_NOT_FOUND || GetLastError() == ERROR_FILE_NOT_FOUND));   /* failure path */
+    HANDLE fh = (HANDLE)CALL(mod, CreateFileA, P(tmpfile), GENERIC_READ | GENERIC_WRITE, 0, 0, CREATE_ALWAYS, 0, 0);
+    CHECK(fh != INVALID_HANDLE_VALUE);
+    DWORD done = 0;
+    CHECK(CALL(mod, WriteFile, P(fh), P("stack"), 5, P(&done), 0) && done == 5);
+    CHECK(CALL(mod, GetFileSize, P(fh), 0) == 5);
+    CloseHandle(fh);
+    CHECK(CALL(mod, DeleteFileA, P(tmpfile)));
+    CHECK(!CALL(mod, DeleteFileA, P(tmpfile)) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    HMODULE m = (HMODULE)CALL(mod, LoadLibraryA, P("version.dll"));
+    CHECK(m != NULL && CALL(mod, GetProcAddress, P(m), P("GetFileVersionInfoSizeW")) != 0);
+    if (m) CALL(mod, FreeLibrary, P(m));
+    CHECK(CALL(mod, LoadLibraryA, P("no_such_253.dll")) == 0 && GetLastError() == ERROR_MOD_NOT_FOUND);
+}
+
+static BOOL CALLBACK once_fn(INIT_ONCE *o, void *p, void **c) { (void)o; (void)p; (void)c; return TRUE; }
+static void bench(void)
+{
+    enum { N = 10000000 };
+    LARGE_INTEGER f, a, b, q;
+    SRWLOCK srw = SRWLOCK_INIT;
+    INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    QueryPerformanceFrequency(&f);
+    DWORD idx = TlsAlloc();
+    CRITICAL_SECTION cs;
+    InitializeCriticalSection(&cs);
+    volatile DWORD sink = 0;
+#define B(name, stmt) do { QueryPerformanceCounter(&a); for (int i = 0; i < N; i++) { stmt; } QueryPerformanceCounter(&b); \
+        printf("bench %-28s %6.2f ns/call\n", name, (double)(b.QuadPart - a.QuadPart) * 1e9 / (double)f.QuadPart / N); } while (0)
+    for (int round = 0; round < 2; round++) {
+        B("GetTickCount", sink += GetTickCount());
+        B("TlsGetValue", sink += (DWORD)(uintptr_t)TlsGetValue(idx));
+        B("Enter+LeaveCriticalSection", (EnterCriticalSection(&cs), LeaveCriticalSection(&cs)));
+        B("QueryPerformanceCounter", (QueryPerformanceCounter(&q), sink += q.LowPart));
+        B("Acquire+ReleaseSRWLockExclusive", (AcquireSRWLockExclusive(&srw), ReleaseSRWLockExclusive(&srw)));
+        B("Acquire+ReleaseSRWLockShared", (AcquireSRWLockShared(&srw), ReleaseSRWLockShared(&srw)));
+        B("InitOnceExecuteOnce (done)", sink += InitOnceExecuteOnce(&once, once_fn, NULL, NULL));
+        B("GetCurrentThreadId", sink += GetCurrentThreadId());
+    }
+#undef B
+    DeleteCriticalSection(&cs);
+    TlsFree(idx);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && !strcmp(argv[1], "child")) return 42;
+    setvbuf(stdout, NULL, _IONBF, 0);   /* the lines before a crash */
+    if (argc > 1 && !strcmp(argv[1], "bench")) { bench(); return 0; }
+    HMODULE crt = LoadLibraryA("msvcrt.dll");
+    crt_sprintf = (sprintf_fn)GetProcAddress(crt, "sprintf");
+    crt_memcpy = (memcpy_fn)GetProcAddress(crt, "memcpy");
+    crt_qsort = (qsort_fn)GetProcAddress(crt, "qsort");
+    CHECK(crt_sprintf && crt_memcpy && crt_qsort);
+    if (fails) return 1;
+    char self[MAX_PATH], tmp[MAX_PATH], tmpfile[MAX_PATH + 32];
+    GetModuleFileNameA(NULL, self, sizeof self);
+    GetTempPathA(sizeof tmp, tmp);
+    snprintf(tmpfile, sizeof tmpfile, "%sstackalign 253.tmp", tmp);   /* (a space in the path) */
+#ifdef _WIN64
+    run_mod(8, self, tmpfile);
+#else
+    for (unsigned mod = 0; mod < 16; mod += 4) run_mod(mod, self, tmpfile);
+#endif
+    if (!fails) printf("STACKALIGN OK\n");
+    return fails;
+}

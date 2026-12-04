@@ -331,7 +331,12 @@ the reverse, so `CreateProcess` works across architectures; .NET IL-only images 
 - Frame-based SEH: signals become exceptions dispatched on the faulting stack through the
   `fs:[0]` chain; `RtlUnwind`, `RaiseException`, contexts and `setjmp` in `seh_asm.S`. The kernel
   restores `esp` from `REG_ESP` of the sigcontext.
-- Built with `-mincoming-stack-boundary=2`: Windows only guarantees 4-byte stack alignment on x86.
+- Built with `-mincoming-stack-boundary=2`: Windows only guarantees 4-byte stack alignment on x86, host code
+  (glibc, drivers, unix libraries) expects 16 (movaps spills; CachyOS lib32-glibc's fork faulted). GCC then realigns
+  in every function that calls on (and makes no sibling calls), so each crossing into host code is aligned; asm
+  entries align themselves (WOW64 transition, like Wine's syscall dispatcher). Exports must point at compiled
+  Titania code, never straight at a host symbol. Thread starts and the exe entry get Wine's 4 mod 16 (code a
+  program runs itself, such as EAC's native module, inherits it). `tests/stackalign.c`, unixcall's probe.
 - Unimplemented stdcall imports pop their arguments (`ret N`): the sizes come from Wine's .spec
   files (`gen/gen_stub_args.py` -> `src/stub_args.inc`). What every stub returns (both arches):
   the function's failure by return type (`gen/gen_stub_returns.py` -> `src/stub_returns.inc`).

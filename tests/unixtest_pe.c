@@ -5,6 +5,7 @@
 #include <string.h>
 #include <wchar.h>
 #include <windows.h>
+#include "stackalign.h"
 
 typedef LONG NTSTATUS;
 typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } USTR;
@@ -157,6 +158,20 @@ __declspec(dllexport) int run_unix_tests(void)
         CHECK(dispatch(handle, 7, &sp7) == 0 && sp7.once == 42);
         if (sp7.global[0]) printf("libstdc++ in the global scope: %s\n", sp7.global);
         CHECK(!sp7.global[0]);
+    }
+    /* topic 253: the host function gets its ABI's stack alignment whatever the caller's (x86: any esp mod 16) */
+    for (unsigned mod = 0; mod < 16; mod += 4) {
+        struct { unsigned entry_sp; int fork_status; char text[16]; } ap8 = { 99, -2, "" };
+#ifdef _WIN64
+        if (mod != 8) continue;
+        NTSTATUS r8 = dispatch(handle, 8, &ap8);
+#else
+        const uintptr_t a8[] = { (uint32_t)handle, (uint32_t)(handle >> 32), 8, (uintptr_t)&ap8 };
+        NTSTATUS r8 = (NTSTATUS)call_at_sp((const void *)dispatch, mod, 4, a8);
+#endif
+        if (r8 || ap8.entry_sp != (sizeof(void *) == 8 ? 8u : 12u) || ap8.fork_status != 7 || strcmp(ap8.text, "2.50"))
+            printf("unix call entered at %u mod 16: status %#lx, host entry %u mod 16, fork %d, \"%s\"\n", mod, (unsigned long)r8, ap8.entry_sp, ap8.fork_status, ap8.text);
+        CHECK(r8 == 0 && ap8.entry_sp == (sizeof(void *) == 8 ? 8u : 12u) && ap8.fork_status == 7 && !strcmp(ap8.text, "2.50"));
     }
 #ifdef _WIN64
     {
