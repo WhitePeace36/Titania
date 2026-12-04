@@ -893,6 +893,250 @@ static void test_timers(void)
     CloseHandle(ev);
 }
 
+/* ------------------------------------------------------------------ far, "never" and absolute due times */
+
+static LONGLONG cpu_100ns(void)
+{
+    FILETIME c, e, k, u;
+    GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u);
+    return (LONGLONG)(((ULONGLONG)k.dwHighDateTime << 32 | k.dwLowDateTime) + ((ULONGLONG)u.dwHighDateTime << 32 | u.dwLowDateTime));
+}
+static LONGLONG ft_now(void) { FILETIME f; GetSystemTimeAsFileTime(&f); return (LONGLONG)((ULONGLONG)f.dwHighDateTime << 32 | f.dwLowDateTime); }
+static volatile LONG tp_timer_calls, tp_wait_calls; static volatile DWORD tp_wait_result, tp_timer_tick;
+static void CALLBACK tp_timer_cb(PTP_CALLBACK_INSTANCE i, void *ctx, PTP_TIMER t) { (void)i; (void)ctx; (void)t; tp_timer_tick = GetTickCount(); InterlockedIncrement(&tp_timer_calls); }
+static void CALLBACK tp_wait_cb(PTP_CALLBACK_INSTANCE i, void *ctx, PTP_WAIT w, TP_WAIT_RESULT r) { (void)i; (void)ctx; (void)w; tp_wait_result = r; InterlockedIncrement(&tp_wait_calls); }
+static volatile LONG tq_calls;
+static void CALLBACK tq_cb(void *ctx, BOOLEAN fired) { (void)ctx; (void)fired; InterlockedIncrement(&tq_calls); }
+/* Windows: a due time too far to ever come (INT64_MIN, +-INT64_MAX, centuries) never expires: the timer stays
+ * armed, unsignaled, no completion routine, no callback, and nothing spins. Bugs (audit2 9.10/9.11): the ns
+ * arithmetic negated INT64_MIN and wrapped, so "never" fired at once; a due time ~250 years out made the
+ * threadpool's timer thread spin a core (its CLOCK_REALTIME wait deadline wrapped negative); a SetThreadpoolWait
+ * timeout of 2^32 ms + 1 ms was truncated to 1 ms. -8e16 (253 years) is that spinning value. */
+static void test_timer_far_due(void)
+{
+    typedef LONG (WINAPI *NtSetTimer_t)(HANDLE, LARGE_INTEGER *, void *, void *, BOOLEAN, LONG, BOOLEAN *);
+    NtSetTimer_t pNtSetTimer = (NtSetTimer_t)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtSetTimer");
+    CHECK(pNtSetTimer != NULL);
+    const LONGLONG never[] = { (LONGLONG)0x8000000000000000ULL, -0x7FFFFFFFFFFFFFFFLL, 0x7FFFFFFFFFFFFFFFLL,
+                               -80000000000000000LL, 0x7000000000000000LL /* year ~ 58000 */ };
+    const int nn = sizeof never / sizeof never[0];
+    HANDLE t = CreateWaitableTimerW(NULL, TRUE, NULL);
+    for (int i = 0; i < nn; i++) {
+        LARGE_INTEGER due; due.QuadPart = never[i];
+        timer_apc_calls = 0;
+        CHECK(SetWaitableTimer(t, &due, 0, timer_apc, NULL, FALSE));
+        if (WaitForSingleObject(t, 100) != WAIT_TIMEOUT) { printf("FAIL: SetWaitableTimer(%#llx) fired\n", (unsigned long long)never[i]); fails++; }
+        CHECK(SleepEx(0, TRUE) == 0 && timer_apc_calls == 0);
+        /* periodic too; NtSetTimer the same */
+        CHECK(SetWaitableTimer(t, &due, 5, NULL, NULL, FALSE) && WaitForSingleObject(t, 30) == WAIT_TIMEOUT);
+        if (pNtSetTimer) {
+            BOOLEAN prev = 0xcc;
+            CHECK(pNtSetTimer(t, &due, NULL, NULL, FALSE, 0, &prev) == 0 && prev == FALSE);
+            CHECK(WaitForSingleObject(t, 30) == WAIT_TIMEOUT);
+        }
+    }
+    CHECK(CancelWaitableTimer(t));
+    /* the near ends still fire: -1 (100 ns), 0 (absolute: the past), 1 (1601) */
+    const LONGLONG soon[] = { -1, 0, 1 };
+    for (int i = 0; i < 3; i++) {
+        LARGE_INTEGER due; due.QuadPart = soon[i];
+        CHECK(SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE) && WaitForSingleObject(t, 1000) == WAIT_OBJECT_0);
+    }
+    CloseHandle(t);
+
+    /* threadpool timers: no callback, still set, no spinning */
+    PTP_TIMER pt = CreateThreadpoolTimer(tp_timer_cb, NULL, NULL);
+    CHECK(pt != NULL);
+    tp_timer_calls = 0;
+    for (int i = 0; i < nn; i++) {
+        FILETIME f; f.dwLowDateTime = (DWORD)never[i]; f.dwHighDateTime = (DWORD)((ULONGLONG)never[i] >> 32);
+        SetThreadpoolTimer(pt, &f, i & 1 ? 10 : 0, 0);
+        Sleep(60);
+        CHECK(IsThreadpoolTimerSet(pt));
+    }
+    if (tp_timer_calls) { printf("FAIL: a never-due threadpool timer ran %ld callbacks\n", tp_timer_calls); fails++; }
+    {   /* the spinning one (-8e16) armed alone: 300 ms of process CPU time stays low */
+        FILETIME f; LONGLONG v = -80000000000000000LL; f.dwLowDateTime = (DWORD)v; f.dwHighDateTime = (DWORD)((ULONGLONG)v >> 32);
+        SetThreadpoolTimer(pt, &f, 0, 0);
+        LONGLONG c0 = cpu_100ns();
+        Sleep(300);
+        LONGLONG used = cpu_100ns() - c0;
+        if (used > 1000000) { printf("FAIL: %lld ms of CPU time in 300 ms with a far threadpool timer (spinning)\n", used / 10000); fails++; }
+    }
+    SetThreadpoolTimer(pt, NULL, 0, 0);
+    CHECK(!IsThreadpoolTimerSet(pt));
+    {   /* the near end: -1 fires */
+        FILETIME f; f.dwLowDateTime = 0xFFFFFFFF; f.dwHighDateTime = 0xFFFFFFFF;
+        SetThreadpoolTimer(pt, &f, 0, 0);
+        for (int i = 0; i < 100 && !tp_timer_calls; i++) Sleep(10);
+        CHECK(tp_timer_calls == 1);
+    }
+    WaitForThreadpoolTimerCallbacks(pt, FALSE);
+    CloseThreadpoolTimer(pt);
+
+    /* SetThreadpoolWait: 2^32 ms + 1 ms, exactly 0xFFFFFFFF ms and "never" do not time out early; the wait stays
+     * armed (the event still runs the callback with WAIT_OBJECT_0) */
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    PTP_WAIT w = CreateThreadpoolWait(tp_wait_cb, NULL, NULL);
+    const LONGLONG long_to[] = { -(0x100000000LL + 1) * 10000, -0xFFFFFFFFLL * 10000, (LONGLONG)0x8000000000000000ULL, 0x7FFFFFFFFFFFFFFFLL };
+    for (int i = 0; i < 4; i++) {
+        FILETIME f; f.dwLowDateTime = (DWORD)long_to[i]; f.dwHighDateTime = (DWORD)((ULONGLONG)long_to[i] >> 32);
+        tp_wait_calls = 0; tp_wait_result = 0xdead;
+        SetThreadpoolWait(w, ev, &f);
+        Sleep(150);
+        if (tp_wait_calls) { printf("FAIL: SetThreadpoolWait timeout %#llx ran early (%#lx)\n", (unsigned long long)long_to[i], tp_wait_result); fails++; }
+        SetEvent(ev);
+        for (int j = 0; j < 200 && !tp_wait_calls; j++) Sleep(5);
+        CHECK(tp_wait_calls == 1 && tp_wait_result == WAIT_OBJECT_0);
+        WaitForThreadpoolWaitCallbacks(w, FALSE);
+    }
+    {   /* the near ends: -1 and the absolute 0 time out at once */
+        const LONGLONG near_to[] = { -1, 0 };
+        for (int i = 0; i < 2; i++) {
+            FILETIME f; f.dwLowDateTime = (DWORD)near_to[i]; f.dwHighDateTime = (DWORD)((ULONGLONG)near_to[i] >> 32);
+            tp_wait_calls = 0; tp_wait_result = 0xdead;
+            SetThreadpoolWait(w, ev, &f);
+            for (int j = 0; j < 200 && !tp_wait_calls; j++) Sleep(5);
+            CHECK(tp_wait_calls == 1 && tp_wait_result == WAIT_TIMEOUT);
+            WaitForThreadpoolWaitCallbacks(w, FALSE);
+        }
+    }
+    CloseThreadpoolWait(w);
+    CloseHandle(ev);
+
+    /* timer-queue timers: the longest period (0xFFFFFFFE ms) fires once and then waits; the longest due time waits */
+    HANDLE q = CreateTimerQueue(), a = NULL, b = NULL;
+    tq_calls = 0;
+    CHECK(CreateTimerQueueTimer(&a, q, tq_cb, NULL, 10, 0xFFFFFFFE, 0));
+    CHECK(CreateTimerQueueTimer(&b, q, tq_cb, NULL, 0xFFFFFFFE, 0, 0));
+    for (int j = 0; j < 100 && !tq_calls; j++) Sleep(10);
+    Sleep(150);
+    CHECK(tq_calls == 1);
+    CHECK(DeleteTimerQueueEx(q, INVALID_HANDLE_VALUE));
+}
+
+/* Windows: an absolute due time follows a wall-clock set (the timer fires when the new clock reaches it), a relative
+ * one does not (audit2 9.13; 9.12: setting the clock back stalled the threadpool's relative timers). A real clock
+ * set needs CAP_SYS_TIME: Titania's test hook skews the clock its timers read and runs the clock-set handlers, the
+ * path a real set (timerfd ECANCELED) takes. Without the hook (Windows) there is nothing to test. */
+static void test_timer_clock_set(void)
+{
+    LONGLONG (WINAPI *step)(LONGLONG) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaTestClockStep");
+    if (!step || step(0) != 0) { printf("note: no clock test hook, clock-set tests skipped\n"); return; }
+    HANDLE ta = CreateWaitableTimerW(NULL, TRUE, NULL), tr = CreateWaitableTimerW(NULL, TRUE, NULL);
+    /* forward 400 ms: the absolute one (now + 600 ms) fires ~200 ms in, the relative one (600 ms) still at 600 ms */
+    LARGE_INTEGER da, dr; da.QuadPart = ft_now() + 6000000; dr.QuadPart = -6000000;
+    DWORD t0 = GetTickCount();
+    CHECK(SetWaitableTimer(ta, &da, 0, NULL, NULL, FALSE) && SetWaitableTimer(tr, &dr, 0, NULL, NULL, FALSE));
+    CHECK(step(4000000) == 4000000);
+    CHECK(WaitForSingleObject(ta, 2000) == WAIT_OBJECT_0);
+    DWORD dt = GetTickCount() - t0;
+    if (dt >= 450) { printf("FAIL: the absolute timer fired after %lu ms, not ~200 (clock set forward by 400 ms)\n", dt); fails++; }
+    CHECK(WaitForSingleObject(tr, 2000) == WAIT_OBJECT_0);
+    dt = GetTickCount() - t0;
+    CHECK(dt >= 550 && dt < 1500);
+    CHECK(step(-4000000) == 0);
+    /* back 1 s: the absolute one (now + 300 ms) does not fire within 600 ms; forward again: at once */
+    da.QuadPart = ft_now() + 3000000;
+    CHECK(SetWaitableTimer(ta, &da, 0, NULL, NULL, FALSE));
+    CHECK(step(-10000000) == -10000000);
+    CHECK(WaitForSingleObject(ta, 600) == WAIT_TIMEOUT);
+    CHECK(step(10000000) == 0);
+    CHECK(WaitForSingleObject(ta, 300) == WAIT_OBJECT_0);
+    /* Windows re-inserts a periodic timer with a relative interval: only its first expiry follows a set. An absolute
+     * one (now + 100 ms, every 100 ms), back 1 s after its first expiry: the next comes ~100 ms later all the same
+     * (bug: it kept an absolute phase, so it stopped for the second) */
+    da.QuadPart = ft_now() + 1000000;
+    HANDLE tp = CreateWaitableTimerW(NULL, FALSE, NULL);
+    CHECK(SetWaitableTimer(tp, &da, 100, NULL, NULL, FALSE));
+    CHECK(WaitForSingleObject(tp, 1000) == WAIT_OBJECT_0);
+    CHECK(step(-10000000) == -10000000);
+    CHECK(WaitForSingleObject(tp, 400) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(tp, 400) == WAIT_OBJECT_0);
+    CHECK(step(10000000) == 0);
+    /* due 0 ("now, then every 16 ms"), back 1 h: it keeps firing every ~16 ms (bug: 0 counted as absolute, the
+     * timer stalled for the hour) */
+    LARGE_INTEGER d0; d0.QuadPart = 0;
+    CHECK(SetWaitableTimer(tp, &d0, 16, NULL, NULL, FALSE));
+    CHECK(WaitForSingleObject(tp, 200) == WAIT_OBJECT_0);
+    CHECK(step(-36000000000LL) == -36000000000LL);
+    t0 = GetTickCount();
+    int got = 0;
+    for (int j = 0; j < 5; j++) got += WaitForSingleObject(tp, 200) == WAIT_OBJECT_0;
+    dt = GetTickCount() - t0;
+    if (got != 5 || dt > 400) { printf("FAIL: a due-0 16 ms timer fired %d/5 times in %lu ms after a 1 h clock step back\n", got, dt); fails++; }
+    CHECK(step(36000000000LL) == 0);
+    /* an absolute due time in the past (1 s ago) is due now and has nothing to follow: it fires at once, and its
+     * period (100 ms) is not pulled in by a step forward of 1 h */
+    da.QuadPart = ft_now() - 10000000;
+    t0 = GetTickCount();
+    CHECK(SetWaitableTimer(tp, &da, 100, NULL, NULL, FALSE));
+    CHECK(WaitForSingleObject(tp, 100) == WAIT_OBJECT_0);
+    CHECK(GetTickCount() - t0 < 50);
+    CHECK(step(36000000000LL) == 36000000000LL);
+    CHECK(WaitForSingleObject(tp, 30) == WAIT_TIMEOUT);   /* not due again before its period */
+    CHECK(WaitForSingleObject(tp, 300) == WAIT_OBJECT_0);
+    CHECK(step(-36000000000LL) == 0);
+    /* the earliest absolute FILETIME (1): due now */
+    da.QuadPart = 1;
+    CHECK(SetWaitableTimer(tp, &da, 0, NULL, NULL, FALSE));
+    CHECK(WaitForSingleObject(tp, 100) == WAIT_OBJECT_0);
+    CancelWaitableTimer(tp);
+    CloseHandle(tp);
+
+    /* threadpool: absolute follows (+400 ms), relative does not (-1 s: a 100 ms timer still fires at ~100 ms) */
+    PTP_TIMER pa = CreateThreadpoolTimer(tp_timer_cb, NULL, NULL);
+    FILETIME f; LONGLONG v = ft_now() + 6000000; f.dwLowDateTime = (DWORD)v; f.dwHighDateTime = (DWORD)((ULONGLONG)v >> 32);
+    tp_timer_calls = 0;
+    t0 = GetTickCount();
+    SetThreadpoolTimer(pa, &f, 0, 0);
+    CHECK(step(4000000) == 4000000);
+    for (int j = 0; j < 300 && !tp_timer_calls; j++) Sleep(5);
+    dt = tp_timer_tick - t0;
+    CHECK(tp_timer_calls == 1);
+    if (tp_timer_calls != 1 || dt >= 450) { printf("FAIL: the absolute threadpool timer ran after %lu ms, not ~200\n", dt); fails++; }
+    CHECK(step(-4000000) == 0);
+    WaitForThreadpoolTimerCallbacks(pa, FALSE);
+    v = -1000000; f.dwLowDateTime = (DWORD)v; f.dwHighDateTime = (DWORD)((ULONGLONG)v >> 32);
+    tp_timer_calls = 0;
+    t0 = GetTickCount();
+    SetThreadpoolTimer(pa, &f, 0, 0);
+    CHECK(step(-10000000) == -10000000);
+    for (int j = 0; j < 300 && !tp_timer_calls; j++) Sleep(5);
+    dt = tp_timer_tick - t0;
+    CHECK(tp_timer_calls == 1 && dt < 500);
+    CHECK(step(10000000) == 0);
+    WaitForThreadpoolTimerCallbacks(pa, FALSE);
+    /* periodic: due 0 every 16 ms and an absolute one (now + 50 ms, every 50 ms), both stepped back 1 h after
+     * their first expiry, keep running (only the first expiry follows a set) */
+    for (int k = 0; k < 2; k++) {
+        v = k ? ft_now() + 500000 : 0; f.dwLowDateTime = (DWORD)v; f.dwHighDateTime = (DWORD)((ULONGLONG)v >> 32);
+        DWORD per = k ? 50 : 16;
+        tp_timer_calls = 0;
+        SetThreadpoolTimer(pa, &f, per, 0);
+        for (int j = 0; j < 100 && !tp_timer_calls; j++) Sleep(5);
+        CHECK(tp_timer_calls >= 1);
+        CHECK(step(-36000000000LL) == -36000000000LL);
+        LONG c0 = tp_timer_calls;
+        Sleep(per * 6);
+        LONG c = tp_timer_calls - c0;
+        if (c < 3) { printf("FAIL: periodic threadpool timer %d ran %ld times in %lu ms after a 1 h clock step back\n", k, c, per * 6); fails++; }
+        CHECK(step(36000000000LL) == 0);
+        SetThreadpoolTimer(pa, NULL, 0, 0);
+        WaitForThreadpoolTimerCallbacks(pa, TRUE);
+    }
+    /* a past absolute one runs at once */
+    v = ft_now() - 10000000; f.dwLowDateTime = (DWORD)v; f.dwHighDateTime = (DWORD)((ULONGLONG)v >> 32);
+    tp_timer_calls = 0;
+    t0 = GetTickCount();
+    SetThreadpoolTimer(pa, &f, 0, 0);
+    for (int j = 0; j < 100 && !tp_timer_calls; j++) Sleep(2);
+    CHECK(tp_timer_calls == 1 && tp_timer_tick - t0 < 100);
+    WaitForThreadpoolTimerCallbacks(pa, FALSE);
+    CloseThreadpoolTimer(pa);
+    CloseHandle(ta); CloseHandle(tr);
+}
+
 /* ------------------------------------------------------------------ condition variables, WaitOnAddress */
 
 static SRWLOCK cv_srw = SRWLOCK_INIT; static CRITICAL_SECTION cv_cs; static CONDITION_VARIABLE cv_a = CONDITION_VARIABLE_INIT;
@@ -1505,6 +1749,8 @@ int main(int argc, char **argv)
     test_apcs();
     test_timers();
     test_timer_precision();
+    test_timer_far_due();
+    test_timer_clock_set();
     test_condvars();
     test_init_once();
     test_rtl_sync();

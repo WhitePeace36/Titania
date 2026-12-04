@@ -15,6 +15,8 @@
 #include <linux/futex.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
+#include <sys/timerfd.h>
+#include "nt_due.h"
 #include <unistd.h>
 #include <errno.h>
 #include <time.h>
@@ -1330,12 +1332,13 @@ static WINAPI NTSTATUS tt_NtDelayExecution(BOOLEAN alertable, const LONGLONG *in
      * wrapped in the 32-bit time_t and the sleep ended at once or after some unrelated time */
     if (v < 0) {
         uint64_t u = 0 - (uint64_t)v;
-        if (u / 10000000 >= 0x7FFFFFFF) for (;;) pause();
+        if (sizeof(time_t) == 4 && u / 10000000 >= 0x7FFFFFFF) for (;;) pause();
         ts.tv_sec = (time_t)(u / 10000000); ts.tv_nsec = (long)(u % 10000000) * 100;
         while (clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, &ts) == EINTR) {}
     } else {
         LONGLONG unix100 = v - 116444736000000000LL;
-        if (unix100 / 10000000 >= 0x7FFFFFFF) for (;;) pause();
+        /* (i386's 32-bit time_t only, audit2 9.15: on x86-64 a legal time past 2038 slept forever) */
+        if (sizeof(time_t) == 4 && unix100 / 10000000 >= 0x7FFFFFFF) for (;;) pause();
         if (unix100 < 0) return 0;
         ts.tv_sec = (time_t)(unix100 / 10000000); ts.tv_nsec = (long)(unix100 % 10000000) * 100;
         while (clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &ts, NULL) == EINTR) {}
@@ -1638,6 +1641,88 @@ static int64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,
 static uint64_t filetime_now(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (uint64_t)t.tv_sec * 10000000 + (uint64_t)t.tv_nsec / 100 + 116444736000000000ULL; }
 static void *timer_main(void *);
 
+/* ---- wall-clock changes (audit2 9.13): absolute due times follow them, relative ones do not ----
+ * Windows re-evaluates its absolute timers when the system time is set (NTP step, manual change, resume); a timer
+ * set for 03:00 fires at 03:00 of the new clock. Here an absolute due time is kept as a FILETIME next to its
+ * CLOCK_MONOTONIC deadline; a native thread, started with the first absolute timer of the process, sleeps in read()
+ * on a CLOCK_REALTIME timerfd armed with TFD_TIMER_CANCEL_ON_SET, which a clock set cancels (ECANCELED): it then runs
+ * the handlers (waitable timers here, threadpool timers), which re-convert their deadlines. Nothing on the wait
+ * paths; no thread without absolute timers.
+ * clock_skew: the test hook's simulated clock set (TitaniaTestClockStep), added to the wall clock timers read. */
+static int64_t clock_skew_100ns;
+uint64_t tt_timer_ft_now(void) { return filetime_now() + (uint64_t)__atomic_load_n(&clock_skew_100ns, __ATOMIC_RELAXED); }
+static pthread_mutex_t clock_lock = PTHREAD_MUTEX_INITIALIZER;
+static void (*clock_handlers[4])(void);
+static bool clock_started;
+/* bumped before the handlers take their snapshots: a setter that converted an absolute due time before a set and
+ * stored it after a handler's snapshot sees the change and converts again (tt_clock_set_seq) */
+static uint32_t clock_set_seq;
+uint32_t tt_clock_set_seq(void) { return __atomic_load_n(&clock_set_seq, __ATOMIC_SEQ_CST); }
+static int clock_arm(int fd)
+{
+    /* a far-future expiry: only a clock set ends the read. 64-bit time_t: far beyond any clock (the kernel saturates
+     * it; bug: 0x7FFFFFF0, which a clock past 2038 has passed, so every arm expired at once and this thread spun).
+     * i386's 32-bit time_t: the last second it holds (its clock cannot read past it anyway; clock_main stops then) */
+    struct itimerspec it = {};
+    it.it_value.tv_sec = sizeof(time_t) == 8 ? (time_t)(INT64_MAX / 2) : (time_t)0x7FFFFFF0;
+    return timerfd_settime(fd, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &it, NULL);
+}
+static void clock_run_handlers(void)
+{
+    __atomic_add_fetch(&clock_set_seq, 1, __ATOMIC_SEQ_CST);
+    void (*h[4])(void);
+    pthread_mutex_lock(&clock_lock); memcpy(h, clock_handlers, sizeof h); pthread_mutex_unlock(&clock_lock);
+    for (int i = 0; i < 4 && h[i]; i++) h[i]();
+}
+static void *clock_main(void *arg)
+{
+    pthread_setname_np(pthread_self(), "tt-clock");
+    int fd = (int)(intptr_t)arg;
+    for (;;) {
+        uint64_t n;
+        ssize_t r = read(fd, &n, sizeof n);
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && errno != ECANCELED) return NULL;   /* (not seen: EBADF/EINVAL) */
+        if (r > 0) {   /* expired: the clock is past the far expiry (i386 after 2038), re-arming would spin */
+            fprintf(stderr, "titania: tt-clock: wall clock past the timerfd's range, absolute timers stop following clock sets\n");
+            close(fd); return NULL;
+        }
+        clock_arm(fd);   /* first: a set while the handlers run cancels it again */
+        if (r < 0) clock_run_handlers();
+    }
+}
+/* fn re-converts its absolute due times (called on a native thread, no locks held); the first call starts the
+ * watcher. Callers keep a flag of their own: this is for their first absolute timer only */
+void tt_clock_watch(void (*fn)(void))
+{
+    pthread_mutex_lock(&clock_lock);
+    int i = 0;
+    while (i < 4 && clock_handlers[i] && clock_handlers[i] != fn) i++;
+    if (i < 4) clock_handlers[i] = fn;
+    else fprintf(stderr, "titania: tt_clock_watch: no room for a 5th clock-set handler\n");   /* (2 callers) */
+    if (!clock_started) {
+        int fd = timerfd_create(CLOCK_REALTIME, TFD_CLOEXEC);
+        if (fd >= 0 && clock_arm(fd) == 0) {
+            pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+            pthread_attr_setstacksize(&a, 64 << 10);
+            if (pthread_create(&th, &a, clock_main, (void *)(intptr_t)fd) == 0) clock_started = true;
+            pthread_attr_destroy(&a);
+        }
+        if (!clock_started && fd >= 0) close(fd);
+    }
+    pthread_mutex_unlock(&clock_lock);
+}
+/* test hook (TITANIA_TEST_HOOKS=1, tests/sync.c): the timers' wall clock jumps by step (100 ns) and the handlers run
+ * as after a real clock set (which needs CAP_SYS_TIME); returns the total skew, -1 without the hook */
+static WINAPI LONGLONG tt_TitaniaTestClockStep(LONGLONG step)
+{
+    const char *e = getenv("TITANIA_TEST_HOOKS");
+    if (!e || e[0] != '1') return -1;
+    LONGLONG t = __atomic_add_fetch(&clock_skew_100ns, step, __ATOMIC_RELAXED);
+    clock_run_handlers();
+    return t;
+}
+
 /* timer_lock held */
 static void timer_unlink_locked(tt_object *o)
 {
@@ -1702,14 +1787,53 @@ static timer_apc *timer_apc_take_locked(tt_object *o, tt_thread **th)
     *th = o->u.timer.apc_thread;
     return apc;
 }
+/* the wall clock was set (tt_clock_watch): every listed absolute timer's deadline from its FILETIME again. Shared
+ * ones: each holder's watcher re-converts (to the same instant), the others are told by the notify */
+static void timer_clock_set(void)
+{
+    pthread_mutex_lock(&timer_lock);
+    size_t n = 0, cap = 0;
+    for (tt_object *o = timer_list; o; o = o->u.timer.next) cap++;
+    tt_object **v = cap ? (tt_object **)malloc(cap * sizeof *v) : NULL;
+    for (tt_object *o = timer_list; o && v; o = o->u.timer.next) {
+        int r = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
+        while (r > 0 && !__atomic_compare_exchange_n(&o->refs, &r, r + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+        if (r > 0) v[n++] = o;
+    }
+    pthread_mutex_unlock(&timer_lock);
+    for (size_t i = 0; i < n; i++) {
+        tt_object *o = v[i];
+        tt_obj_lock(o); tt_shobj_lock(o);
+        tt_timer_state *s = tt_tms(o);
+        bool moved = false;
+        if (s->armed && s->due_ft) {
+            int64_t due = tt_due_mono_ns(tt_due_100ns(s->due_ft, tt_timer_ft_now()), mono_ns());
+            if (due != s->due) { s->due = due; moved = true; timer_sched_locked(o); }
+        }
+        tt_shobj_unlock(o);
+        if (moved) tt_shobj_notify(o);
+        tt_obj_unlock(o);
+        tt_object_release(o);
+    }
+    free(v);
+}
+static bool timer_watching;
+static void timer_clock_watch(void)
+{
+    if (__atomic_load_n(&timer_watching, __ATOMIC_ACQUIRE)) return;
+    tt_clock_watch(timer_clock_set);
+    __atomic_store_n(&timer_watching, true, __ATOMIC_RELEASE);
+}
 /* a shared timer changed in another process (the relay, tt_obj_wake) or arrived here (shobj.cpp): follow it */
 void tt_timer_sync(tt_object *o)
 {
     tt_thread *th = NULL;
     tt_obj_lock(o); tt_shobj_lock(o);
     timer_sched_locked(o);
+    bool absolute = tt_tms(o)->armed && tt_tms(o)->due_ft;
     timer_apc *apc = timer_apc_take_locked(o, &th);
     tt_shobj_unlock(o); tt_obj_unlock(o);
+    if (absolute) timer_clock_watch();   /* set absolute in another process: this one follows clock sets too */
     if (apc) tt_queue_apc(th, timer_apc_thunk, (ULONG_PTR)apc);
 }
 
@@ -1801,11 +1925,21 @@ static void *timer_main(void *)
             tt_obj_lock(o); tt_shobj_lock(o);
             tt_timer_state *s = tt_tms(o);
             if (timer_ran_down_locked(o)) fired = true;   /* (notify) its APC thread ended while it was off the list */
+            else if (s->armed && s->due <= now && s->due_ft && (int64_t)tt_timer_ft_now() < s->due_ft - 10000) {
+                /* absolute, and the wall clock is more than 1 ms short of it: set back while this timer was off the
+                 * list, where timer_clock_set did not see it. Convert again instead of firing early */
+                s->due = tt_due_mono_ns(tt_due_100ns(s->due_ft, tt_timer_ft_now()), mono_ns());
+                fired = true;   /* (notify: other processes' lists follow) */
+            }
             else if (s->armed && s->due <= now) {   /* not re-armed, cancelled or fired elsewhere meanwhile */
                 s->signaled = true;
                 s->fires++;
                 if (s->period > 0) {   /* drift-free: from the previous due time */
                     s->due += (int64_t)s->period * 1000000;
+                    /* relative from now on: Windows re-inserts a periodic timer with a relative interval, only its
+                     * first expiry follows a clock set (bug: due_ft advanced by the period, so a clock set back by
+                     * an hour stalled a running 16 ms timer for that hour) */
+                    s->due_ft = 0;
                     /* late by a period or more (load, a stopped process): one period after this expiry, as
                      * Windows re-queues it. Bug: due = now, which every holder (this one too) saw due at
                      * once again: a burst of back-to-back expiries */
@@ -1823,7 +1957,10 @@ static void *timer_main(void *)
             tt_object_release(o);
         }
         if (n == 32) continue;   /* more may be due */
-        if (next < 0) { syscall(SYS_futex, &timer_seq, FUTEX_WAIT_PRIVATE, seq, NULL, NULL, 0); continue; }
+        /* INT64_MAX: due never (a "forever" due time). A far one is slept for a day at a time: its deadline's seconds
+         * must fit i386's time_t (bug, audit2 9.10: they wrapped) */
+        if (next < 0 || next == INT64_MAX) { syscall(SYS_futex, &timer_seq, FUTEX_WAIT_PRIVATE, seq, NULL, NULL, 0); continue; }
+        if (next - now > TT_DUE_MAX_SLEEP_NS) next = now + TT_DUE_MAX_SLEEP_NS;
         struct timespec abs = { (time_t)(next / 1000000000), (long)(next % 1000000000) };
         syscall(SYS_futex, &timer_seq, FUTEX_WAIT_BITSET_PRIVATE, seq, &abs, NULL, FUTEX_BITSET_MATCH_ANY);
     }
@@ -1873,21 +2010,33 @@ static WINAPI BOOL tt_SetWaitableTimer(HANDLE h, const LONGLONG *due, LONG perio
     tt::Ref o = tt::handle(h, TT_OBJ_TIMER);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!due || period < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    int64_t now = mono_ns(), when;
-    if (*due < 0) when = now + (-*due) * 100;
-    else { int64_t d = *due - (int64_t)filetime_now(); when = now + (d > 0 ? d * 100 : 0); }
+    /* saturating (bug, audit2 9.10: `now + (-*due) * 100` negated INT64_MIN and wrapped for due times past ~29 years
+     * or a FILETIME past ~2630, so "never" fired at once); INT64_MAX: never due */
+    uint32_t seq = tt_clock_set_seq();
+    int64_t now = mono_ns();
+    uint64_t ft = *due > 0 ? tt_timer_ft_now() : 0;   /* (relative: no wall clock read, the frame limiters' path) */
+    int64_t when = tt_due_mono_ns(tt_due_100ns(*due, ft), now);
+    /* a future absolute one: remembered as a FILETIME, a wall-clock set moves it. 0 and past ones are due now, as
+     * relative ones (bug: 0 counted as absolute, so a "now, then every 16 ms" timer followed clock sets) */
+    int64_t due_ft = *due > (int64_t)ft ? *due : 0;
+    if (due_ft) timer_clock_watch();
     tt_obj_lock(o.get()); tt_shobj_lock(o.get());
     tt_timer_state *s = tt_tms(o.get());
     s->signaled = false;   /* setting a timer resets it */
     s->armed = true;
     s->gen++;
     s->due = when;
+    s->due_ft = due_ft;
     s->period = period;
     o->u.timer.apc = cb; o->u.timer.apc_arg = arg;
     o->u.timer.apc_gen = s->gen; o->u.timer.fires_seen = s->fires;
     if (cb) tt_thread_pin(tt_current());   /* the timer's APC goes to it for as long as the timer lives */
     o->u.timer.apc_thread = cb ? tt_current() : NULL;
     timer_sched_locked(o.get());
+    if (due_ft && tt_clock_set_seq() != seq) {   /* set meanwhile: a handler may have missed it */
+        s->due = tt_due_mono_ns(tt_due_100ns(due_ft, tt_timer_ft_now()), mono_ns());
+        timer_sched_locked(o.get());
+    }
     tt_shobj_unlock(o.get());
     tt_shobj_notify(o.get());   /* other processes' lists follow (tt_timer_sync) */
     tt_obj_unlock(o.get());
@@ -2186,7 +2335,7 @@ static WINAPI NTSTATUS tt_RtlWaitOnAddress(volatile void *addr, void *cmp, SIZE_
         /* "forever" (programs pass INT64_MIN or a far-future time): beyond what the clock holds there is no
          * timeout. Bug: on i386 the seconds wrapped in the 32-bit time_t, the wait returned at once and the
          * caller's loop spun a core. */
-        if (rel / 10000000 >= 0x7FFFFFFF) timeout = NULL;
+        if (sizeof(time_t) == 4 && rel / 10000000 >= 0x7FFFFFFF) timeout = NULL;
         else { ts.tv_sec = (time_t)(rel / 10000000); ts.tv_nsec = (long)(rel % 10000000) * 100; }
     }
     return wait_on_address(addr, cmp, size, timeout ? &ts : NULL) ? 0 : 0x102 /* STATUS_TIMEOUT */;
@@ -2493,7 +2642,7 @@ static __attribute__((fastcall)) SLIST_ENTRY *tt_InterlockedPushListSList(SLIST_
 #endif
 static WINAPI SLIST_ENTRY *tt_RtlFirstEntrySList(SLIST_HEADER *h) { return raw_first(raw_load(h)); }
 
-TT_EXPORTS("kernel32", sync, TT_X(TitaniaTestWaitQueued),
+TT_EXPORTS("kernel32", sync, TT_X(TitaniaTestWaitQueued), TT_X(TitaniaTestClockStep),
     TT_X(CloseHandle), TT_X(DuplicateHandle), TT_X(GetHandleInformation), TT_X(SetHandleInformation),
     TT_X(WaitForSingleObject), TT_X(WaitForSingleObjectEx), TT_X(WaitForMultipleObjects), TT_X(WaitForMultipleObjectsEx),
     TT_X(SignalObjectAndWait), TT_X(QueueUserAPC), TT_X(Sleep), TT_X(SleepEx), TT_X(NtDelayExecution),

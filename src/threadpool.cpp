@@ -10,6 +10,7 @@
  * All callbacks are ms_abi function pointers.
  */
 #include "titania.h"
+#include "nt_due.h"
 #include <sys/sysinfo.h>
 #include <errno.h>
 #include <time.h>
@@ -157,8 +158,9 @@ DWORD WINAPI worker_main(void *arg)
              * workers stayed 30 s) */
             if (p->closed || (DWORD)p->workers > p->max) { leave = true; break; }
             p->idle++;
-            struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_sec += 30;
-            int r = pthread_cond_timedwait(&p->cond, &q_lock, &ts);
+            /* CLOCK_MONOTONIC (audit2 9.12): a wall-clock step does not stretch or cut the idle time */
+            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); ts.tv_sec += 30;
+            int r = pthread_cond_clockwait(&p->cond, &q_lock, CLOCK_MONOTONIC, &ts);
             if (int d = tp_wake_delay_ms()) { pthread_mutex_unlock(&q_lock); usleep(d * 1000); pthread_mutex_lock(&q_lock); }
             /* a submit that counted on an idle worker took it off `idle` already (bug: `idle` dropped only here, so a
              * second submit before this wake-up saw the same worker idle, started nobody and its job waited for the
@@ -217,9 +219,9 @@ void *injector_main(void *)
         }
         if (ng) { pthread_mutex_unlock(&q_lock); for (int i = 0; i < ng; i++) start_workers(grow[i], 1); pthread_mutex_lock(&q_lock); continue; }
         if (!backlog) { pthread_cond_wait(&inject_cond, &q_lock); continue; }
-        struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+        struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);   /* (as worker_main) */
         ts.tv_nsec += INJECT_NS / 2; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
-        pthread_cond_timedwait(&inject_cond, &q_lock, &ts);
+        pthread_cond_clockwait(&inject_cond, &q_lock, CLOCK_MONOTONIC, &ts);
     }
     return nullptr;
 }
@@ -294,7 +296,9 @@ void apply_env(item_owner *o, const callback_env *env)
 }
 
 /* ---- timers (host thread; queues callbacks) ---- */
-struct timer_entry { item_owner *owner; int64_t due_ns; DWORD period_ms; bool armed; };
+/* due_ns: CLOCK_MONOTONIC, INT64_MAX never; due_ft: an absolute timer's next expiry (UTC FILETIME, 0: relative), which
+ * a wall-clock set re-converts (timer_clock_set) */
+struct timer_entry { item_owner *owner; int64_t due_ns; DWORD period_ms; bool armed; int64_t due_ft; };
 pthread_mutex_t t_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t t_cond = PTHREAD_COND_INITIALIZER;
 std::deque<timer_entry *> *timers;
@@ -309,32 +313,39 @@ void *timer_main(void *)
             if (!t->armed) continue;
             if (t->due_ns <= now) {
                 submit(t->owner, nullptr);
-                if (t->period_ms) { t->due_ns += (int64_t)t->period_ms * 1000000; if (t->due_ns < now) t->due_ns = now + (int64_t)t->period_ms * 1000000; }
+                if (t->period_ms) {
+                    t->due_ns += (int64_t)t->period_ms * 1000000;
+                    t->due_ft = 0;   /* relative from now on, as Windows re-inserts it: only the first expiry follows a clock set */
+                    if (t->due_ns < now) t->due_ns = now + (int64_t)t->period_ms * 1000000;
+                }
                 else t->armed = false;
             }
             if (t->armed && t->due_ns < next) next = t->due_ns;
         }
+        /* on CLOCK_MONOTONIC, as the deadlines (bug, audit2 9.12: a CLOCK_REALTIME wait, so setting the clock back
+         * by an hour stopped every threadpool and timer-queue timer for that hour). INT64_MAX: none due ever (a
+         * "forever" due time). A far one is slept for a day at a time (bug, audit2 9.11: realtime + a due time
+         * centuries out wrapped negative, the wait returned at once and this thread spun a core) */
         if (next == INT64_MAX) pthread_cond_wait(&t_cond, &t_lock);
-        else {
-            int64_t wait = next - mono_ns();
-            if (wait > 0) {
-                struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
-                int64_t abs = ts.tv_sec * 1000000000LL + ts.tv_nsec + wait;
-                ts.tv_sec = abs / 1000000000LL; ts.tv_nsec = abs % 1000000000LL;
-                pthread_cond_timedwait(&t_cond, &t_lock, &ts);
-            }
+        else if (next > now) {
+            if (next - now > TT_DUE_MAX_SLEEP_NS) next = now + TT_DUE_MAX_SLEEP_NS;
+            struct timespec ts = { (time_t)(next / 1000000000LL), (long)(next % 1000000000LL) };
+            pthread_cond_clockwait(&t_cond, &t_lock, CLOCK_MONOTONIC, &ts);
         }
     }
     return nullptr;
 }
-void timer_arm(timer_entry *t, int64_t due_ns, DWORD period, bool armed)
+void timer_arm(timer_entry *t, int64_t due_ns, DWORD period, bool armed, int64_t due_ft = 0)
 {
     pthread_mutex_lock(&t_lock);
     if (!timers) timers = new std::deque<timer_entry *>();
     bool known = false;
     for (timer_entry *x : *timers) if (x == t) known = true;
     if (!known) timers->push_back(t);
-    t->due_ns = due_ns; t->period_ms = period; t->armed = armed;
+    t->due_ns = due_ns; t->period_ms = period; t->armed = armed; t->due_ft = armed ? due_ft : 0;
+    /* absolute: converted again under t_lock, where timer_clock_set cannot miss it (a set between the caller's
+     * conversion and here) */
+    if (t->due_ft) t->due_ns = tt_due_mono_ns(tt_due_100ns(t->due_ft, tt_timer_ft_now()), mono_ns());
     if (!timer_thread_started) {
         timer_thread_started = true;
         pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
@@ -349,15 +360,33 @@ void timer_forget(timer_entry *t)
     if (timers) for (auto it = timers->begin(); it != timers->end(); ++it) if (*it == t) { timers->erase(it); break; }
     pthread_mutex_unlock(&t_lock);
 }
-/* FILETIME due time: negative = relative 100 ns units, positive = absolute UTC, 0 = now */
-int64_t due_from_filetime(const int64_t *ft)
+/* the wall clock was set (tt_clock_watch): absolute timers' deadlines from their FILETIMEs again */
+void timer_clock_set(void)
 {
-    int64_t v = *ft, now = mono_ns();
-    if (v < 0) return now + (-v) * 100;
-    if (v == 0) return now;
-    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
-    int64_t now_ft = (ts.tv_sec + 11644473600LL) * 10000000LL + ts.tv_nsec / 100;
-    return now + (v > now_ft ? (v - now_ft) * 100 : 0);
+    pthread_mutex_lock(&t_lock);
+    int64_t now = mono_ns(); uint64_t ft = tt_timer_ft_now();
+    if (timers) for (timer_entry *t : *timers) if (t->armed && t->due_ft) t->due_ns = tt_due_mono_ns(tt_due_100ns(t->due_ft, ft), now);
+    pthread_mutex_unlock(&t_lock);
+    pthread_cond_signal(&t_cond);
+}
+bool timer_watching;
+/* FILETIME due time: negative = relative 100 ns units, positive = absolute UTC, 0 = now; a CLOCK_MONOTONIC deadline,
+ * INT64_MAX never (saturating, bug audit2 9.11: `(-v) * 100` negated INT64_MIN and wrapped for far due times, so
+ * "never" fired at once). abs_ft: a future absolute one's FILETIME, 0 for a relative or past one (due now: nothing
+ * to follow, no clock watcher). Wait timeouts (wait_arm) pass none: an absolute one does not follow a clock set
+ * (audit2 L4) */
+int64_t due_from_filetime(const int64_t *ft, int64_t *abs_ft = nullptr)
+{
+    int64_t v = *ft;
+    uint64_t now_ft = v > 0 ? tt_timer_ft_now() : 0;   /* (relative: no wall clock read) */
+    if (abs_ft) {
+        *abs_ft = v > (int64_t)now_ft ? v : 0;
+        if (*abs_ft && !__atomic_load_n(&timer_watching, __ATOMIC_ACQUIRE)) {
+            tt_clock_watch(timer_clock_set);
+            __atomic_store_n(&timer_watching, true, __ATOMIC_RELEASE);
+        }
+    }
+    return tt_due_mono_ns(tt_due_100ns(v, now_ft), mono_ns());
 }
 
 /* ---- waits ----
@@ -667,7 +696,7 @@ static WINAPI void tt_SetThreadpoolTimer(tp_timer *t, const int64_t *due, DWORD 
     (void)window;
     if (!t) return;
     if (!due) timer_arm(&t->entry, 0, 0, false);             /* NULL cancels */
-    else timer_arm(&t->entry, due_from_filetime(due), period, true);
+    else { int64_t ft; int64_t ns = due_from_filetime(due, &ft); timer_arm(&t->entry, ns, period, true, ft); }
 }
 static WINAPI BOOL tt_SetThreadpoolTimerEx(tp_timer *t, const int64_t *due, DWORD period, DWORD window)
 {

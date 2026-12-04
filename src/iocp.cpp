@@ -23,6 +23,7 @@
  * signaled, so such a worker spun at 100% CPU).
  */
 #include "titania.h"
+#include "nt_due.h"
 #include "hid.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -859,14 +860,9 @@ static WINAPI LONG tt_NtSetIoCompletion(HANDLE h, ULONG_PTR key, void *ctx, LONG
     tt_iocp_post(o.get(), key, ctx, (DWORD)status, info);
     return 0;
 }
-static DWORD nt_timeout_ms(const LONGLONG *timeout)
-{
-    if (!timeout) return INFINITE;
-    LONGLONG t = *timeout;
-    if (t >= 0) return 0;   /* absolute times: not used with ports in practice */
-    LONGLONG ms = (-t + 9999) / 10000;
-    return ms >= (LONGLONG)INFINITE ? INFINITE - 1 : (DWORD)ms;
-}
+/* an absolute one waits until then (bug, audit2 9.14: any absolute time timed out at once, and -INT64_MIN
+ * overflowed) */
+static DWORD nt_timeout_ms(const LONGLONG *timeout) { return tt_nt_timeout_ms(timeout); }
 static WINAPI LONG tt_NtRemoveIoCompletion(HANDLE h, ULONG_PTR *key, void **ctx, IOSB_ *io, LONGLONG *timeout)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_IOCP);

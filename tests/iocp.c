@@ -234,6 +234,7 @@ static void test_alertable(void)
 
 /* NtRemoveIoCompletion(Ex): packets, STATUS_TIMEOUT, STATUS_USER_APC for an alertable wait with an APC */
 typedef struct { ULONG_PTR CompletionKey, CompletionValue; IO_STATUS_BLOCK IoStatusBlock; } FIOCI;
+static DWORD WINAPI post_later(void *p) { Sleep(100); PostQueuedCompletionStatus(p, 0, 77, NULL); return 0; }
 static void test_nt_remove(void)
 {
     LONG (WINAPI *pNtRemoveIoCompletion)(HANDLE, ULONG_PTR *, void **, IO_STATUS_BLOCK *, LARGE_INTEGER *) =
@@ -260,6 +261,29 @@ static void test_nt_remove(void)
     CHECK(pNtRemoveIoCompletionEx((HANDLE)0xdeadbee0, fi, 4, &n, &zero, FALSE) == STATUS_INVALID_HANDLE);
     CHECK(pNtRemoveIoCompletionEx(p, fi, 0, &n, &zero, FALSE) == STATUS_INVALID_PARAMETER);
     CHECK(pNtRemoveIoCompletion((HANDLE)0xdeadbee0, &key, &ctx, &io, &zero) == STATUS_INVALID_HANDLE);
+    /* an absolute timeout waits until then (bug, audit2 9.14: any absolute time timed out at once); a past one and
+     * the absolute 0 at once */
+    FILETIME ft; GetSystemTimeAsFileTime(&ft);
+    LARGE_INTEGER abs_to; abs_to.QuadPart = (LONGLONG)(((ULONGLONG)ft.dwHighDateTime << 32 | ft.dwLowDateTime) + 1500000);   /* +150 ms */
+    DWORD t0 = GetTickCount();
+    CHECK(pNtRemoveIoCompletion(p, &key, &ctx, &io, &abs_to) == STATUS_TIMEOUT);
+    DWORD dt = GetTickCount() - t0;
+    CHECK(dt >= 120 && dt < 2000);
+    t0 = GetTickCount();
+    CHECK(pNtRemoveIoCompletionEx(p, fi, 4, &n, &abs_to, FALSE) == STATUS_TIMEOUT && n == 0);   /* (now past) */
+    abs_to.QuadPart = 1;
+    CHECK(pNtRemoveIoCompletion(p, &key, &ctx, &io, &abs_to) == STATUS_TIMEOUT);
+    CHECK(GetTickCount() - t0 < 100);
+    /* INT64_MIN ("forever", -INT64_MIN overflowed) and INT64_MAX block until a packet comes */
+    LARGE_INTEGER forever[2]; forever[0].QuadPart = (LONGLONG)0x8000000000000000ULL; forever[1].QuadPart = 0x7FFFFFFFFFFFFFFFLL;
+    for (int i = 0; i < 2; i++) {
+        HANDLE th = CreateThread(NULL, 0, post_later, p, 0, NULL);
+        t0 = GetTickCount();
+        CHECK(pNtRemoveIoCompletion(p, &key, &ctx, &io, &forever[i]) == 0 && key == 77);
+        dt = GetTickCount() - t0;
+        CHECK(dt >= 80);   /* waited for post_later's packet */
+        WaitForSingleObject(th, 5000); CloseHandle(th);
+    }
     CloseHandle(p);
 }
 

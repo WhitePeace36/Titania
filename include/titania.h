@@ -614,7 +614,9 @@ struct tt_mutex_state { pid_t owner; DWORD recursion; bool abandoned; };
 struct tt_sem_state { LONG count, max; };
 /* waitable timers (sync.cpp): due in CLOCK_MONOTONIC ns (one clock for every process), period in ms; gen bumped by
  * every set and cancel, fires by every expiry (the setter's completion routine runs once per expiry) */
-struct tt_timer_state { bool manual, signaled, armed; uint8_t pad_; uint32_t gen; int64_t due; int32_t period; uint32_t fires; };
+/* due: CLOCK_MONOTONIC ns (INT64_MAX: never); due_ft: an absolute timer's next expiry as a UTC FILETIME (0: a relative one),
+ * due is re-converted from it when the wall clock is set (sync.cpp, tt_clock_watch) */
+struct tt_timer_state { bool manual, signaled, armed; uint8_t pad_; uint32_t gen; int64_t due; int32_t period; uint32_t fires; int64_t due_ft; };
 typedef struct tt_object {
     int type;
     int refs;
@@ -679,9 +681,10 @@ struct tt_shared_page {
     struct tt_timer_state tm;                 /* TT_OBJ_TIMER (after the others: their offsets stay those of TSB2) */
 };
 static_assert(sizeof(struct tt_event_state) == 2 && sizeof(struct tt_mutex_state) == 12 && sizeof(struct tt_sem_state) == 8 &&
-              sizeof(struct tt_timer_state) == 24 && offsetof(struct tt_timer_state, due) == 8 && offsetof(struct tt_timer_state, fires) == 20 &&
+              sizeof(struct tt_timer_state) == 32 && offsetof(struct tt_timer_state, due) == 8 && offsetof(struct tt_timer_state, fires) == 20 &&
+              offsetof(struct tt_timer_state, due_ft) == 24 &&
               offsetof(struct tt_shared_page, ev) == 16 && offsetof(struct tt_shared_page, lock_pid) == 28 &&
-              offsetof(struct tt_shared_page, tm) == 32 && sizeof(struct tt_shared_page) == 56, "tt_shared_page: one layout on i386 and x86-64");
+              offsetof(struct tt_shared_page, tm) == 32 && sizeof(struct tt_shared_page) == 64, "tt_shared_page: one layout on i386 and x86-64");
 /* group/slot: its relay registration; die_ms: test hook (shobj.cpp) */
 struct tt_shobj { struct tt_shared_page *p; int fd; char *path; uint64_t id; void *group; unsigned slot; int die_ms; };
 static inline struct tt_event_state *tt_evs(tt_object *o) { return o->sh ? &o->sh->p->ev : &o->u.event; }

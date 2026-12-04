@@ -44,7 +44,7 @@ namespace {
 /* the page layout's version: "TSBJ" held a pthread mutex (another layout per architecture), "TSB2" a futex word.
  * A runtime that finds another version opens nothing (ERROR_INVALID_HANDLE, an inherited handle is dropped),
  * never another layout's words. */
-constexpr uint32_t PAGE_MAGIC = 0x33425354;   /* "TSB3": TSB2 + the timer state (a 158 build does not wrap these pages) */
+constexpr uint32_t PAGE_MAGIC = 0x34425354;   /* "TSB4": TSB3 + the timer's absolute due time (TSB3: TSB2 + the timer state; an older build does not wrap these pages) */
 constexpr size_t PAGE_SIZE_ = 4096;
 static_assert(sizeof(tt_shared_page) <= PAGE_SIZE_, "shared page");
 

@@ -17,6 +17,7 @@
  *                                  RtlQueryUnbiasedInterruptTime
  */
 #include "titania.h"
+#include "nt_due.h"
 #include <errno.h>
 #include <sys/syscall.h>
 #include <linux/futex.h>
@@ -33,14 +34,7 @@ template <class F> F api(const char *name) { return (F)tt_builtin_lookup("kernel
 struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
 
 uint64_t realtime_100ns(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (uint64_t)t.tv_sec * 10000000 + (uint64_t)t.tv_nsec / 100 + 116444736000000000ULL; }
-DWORD nt_timeout_ms(const LONGLONG *t)
-{
-    if (!t) return INFINITE;
-    LONGLONG d = *t < 0 ? -*t : *t - (LONGLONG)realtime_100ns();
-    if (d <= 0) return 0;
-    LONGLONG ms = (d + 9999) / 10000;
-    return ms >= INFINITE ? INFINITE - 1 : (DWORD)ms;
-}
+DWORD nt_timeout_ms(const LONGLONG *t) { return tt_nt_timeout_ms(t); }
 void futex_wait(uint32_t *w, uint32_t v) { syscall(SYS_futex, w, FUTEX_WAIT_PRIVATE, v, NULL, NULL, 0); }
 void futex_wake(uint32_t *w) { syscall(SYS_futex, w, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL, NULL, 0); }
 inline DWORD my_tid(void) { return (DWORD)*(ULONG_PTR *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR)); }
