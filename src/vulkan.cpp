@@ -563,7 +563,7 @@ static inline void wsi_present_check(const VkPresentInfoKHR *pi)
     if (__builtin_expect(tt_wl_vulkan_stacked(), 0) &&
         !(pi->swapchainCount == 1 && pi->pSwapchains[0] == __atomic_load_n(&wsi_top_sc, __ATOMIC_RELAXED))) wsi_presenting(pi);
 }
-/* TITANIA_DEBUG: the first results other than VK_SUCCESS of presents (and acquires) on this process's windows: VK_SUBOPTIMAL_KHR
+/* TITANIA_DEBUG: the first VK_SUBOPTIMAL_KHR and error results of presents (and acquires) on this process's windows: VK_SUBOPTIMAL_KHR
  * or VK_ERROR_OUT_OF_DATE_KHR is Mesa's WSI asking for a new swapchain, so a recreation loop shows whether it starts there */
 static __attribute__((noinline)) void wsi_result_trace(const char *what, VkResult r)
 {
@@ -573,7 +573,8 @@ static __attribute__((noinline)) void wsi_result_trace(const char *what, VkResul
 }
 static inline VkResult wsi_result(const char *what, VkResult r)
 {
-    if (__builtin_expect(r != VK_SUCCESS && tt_debug, 0)) wsi_result_trace(what, r);
+    /* VK_NOT_READY / VK_TIMEOUT (polling acquires) are no recreation and would use up the slots */
+    if (__builtin_expect((r < 0 || r == VK_SUBOPTIMAL_KHR) && tt_debug, 0)) wsi_result_trace(what, r);
     return r;
 }
 #ifndef __x86_64__   /* 64-bit: the same through the remote-swapchain wrappers below */

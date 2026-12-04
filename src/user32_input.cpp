@@ -12,9 +12,13 @@ void tt_user32::update_pointer_mode(void)
 {
     /* mouse-look heuristic: hidden cursor + (clip or warp) => lock the pointer, run a virtual cursor; so is a clip to one
      * pixel (SDL's relative mouse mode), the cursor cannot move */
-    bool pinned = clip_active && clip_rect.right - clip_rect.left <= 1 && clip_rect.bottom - clip_rect.top <= 1;
+    LONG clip_w = clip_rect.right - clip_rect.left, clip_h = clip_rect.bottom - clip_rect.top;
+    bool pinned = clip_active && clip_w >= 0 && clip_w <= 1 && clip_h >= 0 && clip_h <= 1;
     bool lock = ((cursor_hidden() && (clip_active || pointer_locked)) || pinned) && active_hwnd;
     lock = lock || (dinput_exclusive_mouse && active_hwnd);              /* DISCL_EXCLUSIVE | DISCL_FOREGROUND mouse */
+    /* a new lock first: told the clip before it, the Wayland side made a confinement for one flush, which the
+     * compositor may engage (and warp the pointer into) before the lock replaces it */
+    if (lock && !pointer_locked) { pointer_locked = true; tt_wl_pointer_lock(true); }
     /* the clip confines the pointer to the active window's surface; while locked the Wayland side keeps only the lock.
      * Always told (bug: a ClipCursor(NULL) with the cursor hidden left the confinement in place) */
     tt_window *cw = clip_active ? tt_window_get(active_hwnd) : NULL;
@@ -256,7 +260,12 @@ WINAPI BOOL tt_user32::tt_SetCursorPos(int x, int y)
 }
 static WINAPI BOOL tt_ClipCursor(const RECT *r)
 {
-    if (r) { clip_rect = *r; clip_active = true; } else clip_active = false;
+    RECT c;
+    if (r) {
+        memcpy(&c, r, sizeof c);
+        if (c.left > c.right || c.top > c.bottom) return FALSE;   /* an inverted rectangle fails, as on Windows */
+        clip_rect = c; clip_active = true;
+    } else clip_active = false;
     update_pointer_mode();
     if (clip_active) {   /* a cursor outside the new rectangle moves into it at once */
         POINT old = cursor_pos;

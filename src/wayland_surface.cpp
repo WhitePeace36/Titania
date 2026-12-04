@@ -986,7 +986,12 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     /* fullscreen, the app keeps the monitor's size in its own pixels: its display mode (mode emulation), or the
      * native size of a scaled output for a DPI-aware app; the viewport maps that onto the logical surface (bug: a
      * DPI-aware app's native-size swapchain shown unscaled on a logical-size surface) */
-    if (ww->fullscreen && ww->win) tt_user_monitor_size(ww->win->fs_monitor, &report_w, &report_h);
+    if (ww->fullscreen && ww->win) {
+        /* user32's own request names its monitor; a fullscreen the compositor made (its shortcut, a window rule) is on
+         * the output the surface is on (bug: letterboxed to fs_monitor's size, a stale monitor) */
+        int mon = ww->win->fullscreen ? ww->win->fs_monitor : tt_wl_window_monitor(ww);
+        if (mon >= 0) tt_user_monitor_size(mon, &report_w, &report_h);
+    }
     bool sized = compositor_sized;
     if (!compositor_sized && !ww->fullscreen && ww->pending_w > 0) {
         /* compositor suggested a size for a floating window (e.g. interactive resize) */
@@ -994,10 +999,12 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
         else { ww->surf_w = ww->app_w; ww->surf_h = ww->app_h; }
     }
     ww->app_w = report_w; ww->app_h = report_h;
+    size_limits(ww);   /* fullscreen left: the fixed size is back now, not with some later set_app_size */
     update_vk_viewport(ww);
     attach_background(ww);
     pres_request(ww, false);
     wl_surface_commit(ww->surface);
+    update_constraint();   /* the clip rectangle in surface units follows the new size and scale */
     bool mapped_now = !ww->configured;
     ww->configured = true;
     if (mapped_now) { owner_mapped(ww); activate_mapped(ww); }

@@ -215,6 +215,7 @@ static bool confine_region(struct tt_wl_window *ww, bool vk, int r[4], bool *emp
     app_to_surface(ww, wl.confine_rect[0], wl.confine_rect[1], vk, &x0, &y0);
     app_to_surface(ww, wl.confine_rect[2], wl.confine_rect[3], vk, &x1, &y1);
     int w = vk && ww->vk_w > 0 ? ww->vk_w : ww->surf_w, h = vk && ww->vk_h > 0 ? ww->vk_h : ww->surf_h;
+    /* rounded outward (as winewayland): up to one logical unit more than asked, never a pixel of it cut off */
     r[0] = std::max(0, (int)floor(x0)); r[1] = std::max(0, (int)floor(y0));
     r[2] = std::min(w, (int)ceil(x1)); r[3] = std::min(h, (int)ceil(y1));
     if (r[2] <= r[0] || r[3] <= r[1]) { *empty = true; return false; }
@@ -240,9 +241,18 @@ void tt_wl::update_constraint(void)
     bool empty = false, has_rgn = cw && confine_region(cw, cw->vk_surface != NULL, rgn, &empty);
     if (empty) cs = NULL;   /* the rectangle is off the window: nothing of it to confine to */
     if (wl.locked && wl.locked_surface != ls) drop_lock(!ls);   /* gone, or onto another surface (no unlock warp then) */
-    if (wl.confined && (wl.confined_surface != cs || wl.confined_has_rgn != has_rgn || (has_rgn && memcmp(wl.confined_rgn, rgn, sizeof rgn)))) {
+    if (wl.confined && wl.confined_surface != cs) {
         zwp_confined_pointer_v1_destroy(wl.confined);
         wl.confined = NULL; wl.confined_surface = NULL;
+    } else if (wl.confined && (wl.confined_has_rgn != has_rgn || (has_rgn && memcmp(wl.confined_rgn, rgn, sizeof rgn)))) {
+        /* same surface, other rectangle: the confinement stays engaged (re-made, it would wait for the pointer to come
+         * back inside first); the region applies with the surface's next commit (a content subsurface is desync) */
+        struct wl_region *r = NULL;
+        if (has_rgn) { r = wl_compositor_create_region(wl.compositor); wl_region_add(r, rgn[0], rgn[1], rgn[2] - rgn[0], rgn[3] - rgn[1]); }
+        zwp_confined_pointer_v1_set_region(wl.confined, r);
+        if (r) wl_region_destroy(r);
+        wl_surface_commit(cs);
+        wl.confined_has_rgn = has_rgn; memcpy(wl.confined_rgn, rgn, sizeof rgn);
     }
     if (ls && !wl.locked) {
         pw.lock_ww = lw; pw.lock_vk = lw->vk_surface != NULL; pw.hint_ww = NULL; pw.hint_vk_pending = false;

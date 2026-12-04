@@ -513,15 +513,23 @@ LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode)
             if (o == w || ++n > 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; } }
         w->owner = (HWND)v; tt_wlhints_owner_changed(w); break;
     case GWL_ID: w->id = v; break;
-    case GWL_STYLE:
+    case GWL_STYLE: {
         /* a top-level window keeps WS_CLIPSIBLINGS: Windows does not let it be reset (review F4) */
         if (!w->parent && !w->message_only) v |= 0x04000000 /* WS_CLIPSIBLINGS */;
+        DWORD changed = (DWORD)old ^ (DWORD)v; RECT old_client = w->client;
         w->style = (DWORD)v; w->exstyle = fix_exstyle(w->style, w->exstyle); update_client(w, true);
         /* the backend follows now, as for SetWindowPos: SDL's borderless fullscreen strips WS_CAPTION from a visible
-         * monitor-sized window and moves it to where it already is (bug: no fullscreen, a fixed-size floating toplevel) */
-        if (w->visible && w->wl) { sync_backend(w); tt_wl_set_decorated(w->wl, !w->fullscreen && (w->style & WS_CAPTION) == WS_CAPTION); }
+         * monitor-sized window and moves it to where it already is (bug: no fullscreen, a fixed-size floating toplevel).
+         * Only for the bits it uses: other style tweaks (some programs make them every frame) send nothing */
+        bool backend = (changed & (WS_CAPTION | WS_THICKFRAME | WS_POPUP | WS_CHILD)) || memcmp(&old_client, &w->client, sizeof old_client);
+        if (w->visible && w->wl && backend) {
+            bool fs = w->fullscreen;
+            sync_backend(w);   /* sets the decoration itself when fullscreen flips */
+            if (fs == w->fullscreen && (changed & WS_CAPTION)) tt_wl_set_decorated(w->wl, !w->fullscreen && (w->style & WS_CAPTION) == WS_CAPTION);
+        }
         sync_toplevel(w); embed_sync(w);   /* WS_CHILD under another process's window: embedded now (or no more) */
         break;
+    }
     case GWL_EXSTYLE: { DWORD o = w->exstyle; w->exstyle = fix_exstyle(w->style, (DWORD)v); tt_layered_exstyle(w, o); break; }
     case GWLP_USERDATA: w->userdata = v; break;
     default:

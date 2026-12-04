@@ -106,6 +106,8 @@ static void test_cursor_api(void)
     CHECK(ClipCursor(&big) && pos_is(100, 100));
     CHECK(SetCursorPos(1000, 1000) && pos_is(299, 199));
     CHECK(SetCursorPos(150, 150) && pos_is(150, 150));
+    RECT inv = { 300, 100, 100, 200 }, inv2 = { 100, 200, 300, 100 };   /* inverted: FALSE, as on Windows; the clip stays */
+    CHECK(!ClipCursor(&inv) && !ClipCursor(&inv2) && GetClipCursor(&got) && EqualRect(&got, &big));
     CHECK(ClipCursor(NULL));
     CHECK(SetCursorPos(1000, 700) && pos_is(1000, 700));   /* free again */
 }
@@ -462,6 +464,18 @@ static void test_cursor_constraints(HWND h, BOOL content)
     memset(and_bits, 0xff, sizeof and_bits); memset(xor_bits, 0, sizeof xor_bits);   /* AND 1, XOR 0: transparent */
     HCURSOR blank = CreateCursor(GetModuleHandleW(NULL), 0, 0, 32, 32, and_bits, xor_bits);
     CHECK(blank != NULL);
+    /* a 32-bpp cursor with every pixel transparent */
+    BITMAPINFO bi; memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = 32; bi.bmiHeader.biHeight = -32;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    void *px = NULL;
+    HBITMAP color = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &px, NULL, 0), mask = CreateBitmap(32, 32, 1, 1, and_bits);
+    CHECK(color && px && mask);
+    if (px) memset(px, 0, 32 * 32 * 4);
+    ICONINFO ii = { FALSE, 0, 0, mask, color };
+    HCURSOR blank32 = CreateIconIndirect(&ii);
+    CHECK(blank32 != NULL);
+    DeleteObject(color); DeleteObject(mask);
     LONGLONG on = content ? 8 : 0;
     RECT wr; GetWindowRect(h, &wr);
     RECT inner = { wr.left + 20, wr.top + 20, wr.right - 20, wr.bottom - 20 }, all = { -100000, -100000, 100000, 100000 };
@@ -487,6 +501,13 @@ static void test_cursor_constraints(HWND h, BOOL content)
     CHECK(ClipCursor(NULL));
     SetCursor(arrow);
     CHECK((constraints_until(h, 5, 0, 3000) & 5) == 0);
+    CHECK(ClipCursor(&inner));
+    CHECK((constraints_until(h, 5, 1, 3000) & 5) == 1);
+    SetCursor(blank32);
+    CHECK((constraints_until(h, 5, 4, 3000) & 5) == 4);
+    CHECK(ClipCursor(NULL));
+    SetCursor(arrow);
+    CHECK((constraints_until(h, 5, 0, 3000) & 5) == 0);
     /* hidden first, then the clip; ClipCursor(NULL) with the cursor hidden, then shown */
     SetCursor(NULL);
     CHECK(ClipCursor(&inner));
@@ -501,7 +522,7 @@ static void test_cursor_constraints(HWND h, BOOL content)
     CHECK((constraints_until(h, 5, 4, 3000) & 5) == 4);
     CHECK(ClipCursor(NULL));
     CHECK((constraints_until(h, 5, 0, 3000) & 5) == 0);
-    CHECK(DestroyCursor(blank));
+    CHECK(DestroyCursor(blank) && DestroyCursor(blank32));
     printf("cursor constraints checked (content subsurface: %d)\n", content);
     pump_for(50);
 }
