@@ -288,6 +288,9 @@ static bool lazy_place(uint8_t *at, uint8_t *p, size_t span, int prot)
  * (at table_rva; null: the system32 file, whose table is zeros); stubs: ntdll's Nt and Zw names are its system call
  * stubs; relay (TITANIA_RELAY=1, never in a fault handler): the table gets relay trampolines. false: nothing to list or it
  * does not fit */
+#ifdef __x86_64__
+static uint32_t k32_body_rva(void);   /* kernel32's GetProcAddress body (layout_of) */
+#endif
 static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, uint8_t *dir, size_t span, uint8_t *thunks,
                           uint8_t *table, uint32_t table_rva, bool relay = false)
 {
@@ -308,6 +311,9 @@ static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, ui
     size_t n = 0;   /* one entry per name: the first */
     for (size_t i = 0; i < sc.n; i++) if (!n || strcmp(sc.ex[n - 1]->name, sc.ex[i]->name)) sc.ex[n++] = sc.ex[i];
     const uint32_t at = LAZY_DIR_AT;
+#ifdef __x86_64__
+    const uint32_t body_rva = !strcmp(lname, "kernel32") ? k32_body_rva() : 0;
+#endif
     size_t strings = strlen(lname) + 5;
     for (size_t i = 0; i < n; i++) strings += strlen(sc.ex[i]->name) + 1;
     uint32_t funcs = at + sizeof(IMAGE_EXPORT_DIRECTORY), names = funcs + 4 * (uint32_t)n, ords = names + 4 * (uint32_t)n, str = ords + 2 * (uint32_t)n;
@@ -343,6 +349,7 @@ static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, ui
             f = LAZY_DIR_END + (uint32_t)(i * LAZY_THUNK);
             int sn = stubs ? tt_syscall_stub_index(sc.ex[i]->name) : -1;
             if (sn >= 0) f = LAZY_END + 32u * (uint32_t)sn;   /* the system call stub, the address GetProcAddress gives */
+            if (body_rva && !strcmp(sc.ex[i]->name, "GetProcAddress")) f = body_rva;   /* kernel32's in-image body */
 #else
             (void)thunks; (void)table; (void)table_rva; (void)stubs;
             f = (uint32_t)(uintptr_t)fn - (uint32_t)(uintptr_t)base;   /* base + RVA wraps around to the function */
@@ -413,7 +420,7 @@ extern "C" bool tt_lazy_export_dir(const void *addr, size_t len)
  * the base DLLs (ntdll, kernel32, kernelbase): .rdata over the export directory, on x86-64 .text over the thunks, then
  * ntdll's system call stubs or kernelbase's RaiseException page, then .data with the table the thunks jump through;
  * x86: .text with kernelbase's RaiseException page. */
-struct builtin_layout { size_t size; bool dir, stubs, raise; uint32_t raise_rva, table_rva; };
+struct builtin_layout { size_t size; bool dir, stubs, raise, body; uint32_t raise_rva, body_rva, data_rva, table_rva; };
 static builtin_layout layout_of(const char *lname, bool dir_slot)
 {
     builtin_layout L = {};
@@ -426,9 +433,39 @@ static builtin_layout layout_of(const char *lname, bool dir_slot)
     if (L.stubs) L.size += tt_syscall_stub_span();
 #endif
     if (L.raise) { L.raise_rva = (uint32_t)L.size; L.size += 0x1000; }
-    if (L.dir && TT_64) { L.table_rva = (uint32_t)L.size; L.size += LAZY_TABLE; }
+#ifdef __x86_64__
+    /* kernel32's GetProcAddress body (k32_body_code): its code page, then the page with the pointer it jumps through (the
+     * start of .data, zeros on disk) */
+    L.body = L.dir && !strcmp(lname, "kernel32");
+    if (L.body) { L.body_rva = (uint32_t)L.size; L.size += 0x2000; }
+#endif
+    if (L.dir && TT_64) { L.table_rva = (uint32_t)L.size; L.data_rva = L.body ? L.body_rva + 0x1000 : L.table_rva; L.size += LAZY_TABLE; }
     return L;
 }
+#ifdef __x86_64__
+/* kernel32!GetProcAddress on x86-64 is code inside kernel32's image, as on Windows and in Wine, and imports, GetProcAddress
+ * and the export directory all give that address: a hook patched over its start (EOS Easy Anti-Cheat's module writes a
+ * 14-byte absolute jump there under Proton) is the GetProcAddress every caller runs. Windows' shape: a frameless stub,
+ * "mov r8,[rsp]" (the caller, GetProcAddressForCaller's third argument) and a REX.W "jmp [rip+disp]" tail jump, here
+ * through the pointer at the start of .data (the next page) to the builtin, which sees the same caller as its return
+ * address. [rsp] is the return address at every instruction, so the leaf unwind rule is exact (no .pdata needed), and a
+ * hook's trampoline relocates both instructions like Windows' own. int3 after it. */
+static const uint8_t k32_body_head[] = { 0x4C, 0x8B, 0x04, 0x24, 0x48 };   /* mov r8,[rsp]; the jmp's REX.W */
+enum : uint32_t { K32_BODY_JMP = sizeof k32_body_head };   /* FF 25 disp32 here, to the pointer at body + 0x1000 */
+static void k32_body_code(uint8_t *at)
+{
+    memset(at, 0xCC, 0x1000);
+    memcpy(at, k32_body_head, sizeof k32_body_head);
+    at[K32_BODY_JMP] = 0xFF; at[K32_BODY_JMP + 1] = 0x25;
+    int32_t disp = (int32_t)(0x1000 - (K32_BODY_JMP + 6));
+    memcpy(at + K32_BODY_JMP + 2, &disp, 4);
+}
+/* the body's pointer when kernel32 has no GetProcAddress function (cannot happen in a complete build): fail like a
+ * missing export instead of jumping to 0 */
+static WINAPI FARPROC k32_body_missing(HMODULE, LPCSTR) { tt_set_last_error(ERROR_PROC_NOT_FOUND); return nullptr; }
+static uint8_t *k32_body, *k32_body_base;   /* the body, kernel32's module base (find_export) */
+static uint32_t k32_body_rva(void) { return layout_of("kernel32", true).body_rva; }
+#endif
 /* the headers of a builtin image into the zeroed page b. Every section's file data lies at its RVA (PointerToRawData ==
  * VirtualAddress), so the system32 file is the image as memory has it; the table is zeros on disk (no raw data). */
 static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_base)
@@ -453,12 +490,12 @@ static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_
      * section" checks on an export resolved by hand) */
     add(".rdata", LAZY_DIR_AT, LAZY_DIR_END - LAZY_DIR_AT, 0x40000040 /* initialized data, read */, true);
     nt->OptionalHeader.SizeOfInitializedData = LAZY_DIR_END - LAZY_DIR_AT;
-    uint32_t code_at = TT_64 ? LAZY_DIR_END : L.raise_rva, code_end = TT_64 ? (L.table_rva ? L.table_rva : (uint32_t)L.size) : L.raise_rva + 0x1000;
+    uint32_t code_at = TT_64 ? LAZY_DIR_END : L.raise_rva, code_end = TT_64 ? (L.data_rva ? L.data_rva : (uint32_t)L.size) : L.raise_rva + 0x1000;
     if (TT_64 || L.raise) {
         add(".text", code_at, code_end - code_at, 0x60000020 /* code, execute, read */, true);
         nt->OptionalHeader.BaseOfCode = code_at; nt->OptionalHeader.SizeOfCode = code_end - code_at;
     }
-    if (L.table_rva) add(".data", L.table_rva, LAZY_TABLE, 0x40000040, false);
+    if (L.data_rva) add(".data", L.data_rva, L.table_rva + LAZY_TABLE - L.data_rva, 0x40000040, false);
     nt->OptionalHeader.NumberOfRvaAndSizes = 16;
     nt->OptionalHeader.DataDirectory[DIR_EXPORT].VirtualAddress = LAZY_DIR_AT;
     nt->OptionalHeader.DataDirectory[DIR_EXPORT].Size = LAZY_DIR_END - LAZY_DIR_AT;
@@ -484,7 +521,7 @@ static void raise_page_code(uint8_t *at)
 bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
 {
     builtin_layout L = layout_of(lname, true);
-    size_t fsize = !L.dir ? 0x1000 : L.table_rva ? L.table_rva : L.size;
+    size_t fsize = !L.dir ? 0x1000 : L.data_rva ? L.data_rva : L.size;
     out.assign(fsize, 0);
     builtin_headers(out.data(), L, TT_64 ? 0x180000000ull : 0x10000000ull);
     if (!L.dir) return true;
@@ -495,6 +532,7 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
     }
     extern void tt_syscall_write_stubs(uint8_t *at);
     if (L.stubs) tt_syscall_write_stubs(b + LAZY_END);
+    if (L.body) k32_body_code(b + L.body_rva);
 #endif
     if (L.raise) raise_page_code(out.data() + L.raise_rva);
     return true;
@@ -554,10 +592,14 @@ int tt_builtin_image_view_fill(uint8_t *base, size_t size)
         const char *name = str_at(name_rva);
         if (!name || ord >= ed->NumberOfFunctions) { ret = -1; break; }
         memcpy(&f, base + ed->AddressOfFunctions + 4 * (size_t)ord, 4);
-        /* only a thunk ("jmp [rip + disp]" into the table) needs its entry; ntdll's system call stubs are self-contained */
-        if (f < LAZY_DIR_END || f >= LAZY_END || f > size - 6 || base[f] != 0xFF || base[f + 1] != 0x25) continue;
-        int32_t disp; memcpy(&disp, base + f + 2, 4);
-        int64_t slot = (int64_t)f + 6 + disp;
+        /* only a thunk ("jmp [rip + disp]" into the table) or kernel32's GetProcAddress body (the jmp after its head,
+         * through the start of .data) needs its entry; ntdll's system call stubs are self-contained */
+        uint32_t j = f;
+        if (f >= LAZY_END && f <= size - (K32_BODY_JMP + 6) && !memcmp(base + f, k32_body_head, K32_BODY_JMP)) j = f + K32_BODY_JMP;
+        else if (f < LAZY_DIR_END || f >= LAZY_END) continue;
+        if (j > size - 6 || base[j] != 0xFF || base[j + 1] != 0x25) continue;
+        int32_t disp; memcpy(&disp, base + j + 2, 4);
+        int64_t slot = (int64_t)j + 6 + disp;
         if (slot < table_rva || slot + 8 > (int64_t)table_rva + table_size || (slot - table_rva) % 8) { ret = -1; break; }
         size_t lo = 0, hi = fed->NumberOfNames;   /* the name in this process's directory */
         void *fn = nullptr;
@@ -636,6 +678,21 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             __atomic_store_n(&tt_raise_return_pc32, (uintptr_t)at + 3, __ATOMIC_RELEASE);
 #endif
         }
+#ifdef __x86_64__
+        if (L.body) {   /* kernel32's GetProcAddress (k32_body_code): built now, imports bind to it */
+            uint8_t *at = m->base + L.body_rva;
+            void *fn = relay_wrap(tt_builtin_lookup("kernel32", "GetProcAddress"), "kernel32.dll", "GetProcAddress", 0);
+            if (!fn) fn = (void *)k32_body_missing;
+            mprotect(at, 0x2000, PROT_READ | PROT_WRITE);
+            k32_body_code(at);
+            memcpy(at + 0x1000, &fn, sizeof fn);
+            mprotect(at, 0x1000, PROT_READ | PROT_EXEC);
+            mprotect(at + 0x1000, 0x1000, PROT_READ);
+            tt_memory_register(at, 0x1000, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base);
+            k32_body_base = m->base;
+            __atomic_store_n(&k32_body, at, __ATOMIC_RELEASE);
+        }
+#endif
         lazy_dir &d = lazy_dirs[lazy_dir_count];
         d.base = m->base;
         d.table = m->base + L.table_rva;
@@ -1728,6 +1785,9 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
             if (i >= 0) return m->base + LAZY_END + 32 * i;
             return relay_wrap(fn, m->name, name, 0);
         }
+#endif
+#ifdef __x86_64__
+        if (name && m->base == k32_body_base && !strcmp(name, "GetProcAddress")) return __atomic_load_n(&k32_body, __ATOMIC_ACQUIRE);
 #endif
         if (name) return relay_wrap(tt_builtin_lookup(m->name, name), m->name, name, 0);
         char ord[8], *c = ord + sizeof ord; *--c = 0;   /* "#N" without snprintf */

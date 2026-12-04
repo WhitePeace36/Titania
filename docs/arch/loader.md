@@ -93,6 +93,11 @@ resolves imports, applies section protections, and handles:
   form "IAT entry == export-table address" see every import as hooked, and a hook patched into the
   export-table address is bypassed by imports. Making GetProcAddress and imports return the thunks
   would put an extra indirect jump on every call into the base DLLs, so it is not done.
+  Exception: kernel32's `GetProcAddress` (x86-64) is code in kernel32's image (a page after the thunks; Windows'
+  frameless shape `mov r8,[rsp]; rex.W jmp [rip]` through a pointer at the start of `.data`, zeros on disk, so the leaf
+  unwind rule is exact), and
+  imports, GetProcAddress and the directory all give it: EOS Easy Anti-Cheat's module hooks it inline (14 bytes, Proton:
+  its only change to any image) and the EOS SDK reaches the hook through its import (257b, tests/rtl.c test_gpa_in_image).
   Exception: ntdll's `Nt`/`Zw` system calls, which resolve everywhere to Windows-style stubs in the image
   ([process.md](process.md#direct-system-calls-srcsyscallcpp)).
   Wine-internal names (`wine_*`, `__wine_*`, `wglWine*`) are resolved but never listed.

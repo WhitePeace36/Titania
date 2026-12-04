@@ -1254,6 +1254,7 @@ static void *export_target(void *p)
     /* ntdll's Nt/Zw exports are Windows' system call stubs (src/syscall.cpp), not thunks: the export is the code */
     static const BYTE stub[4] = { 0x4C, 0x8B, 0xD1, 0xB8 };   /* mov r10, rcx; mov eax, n */
     if (p && (!memcmp(p, stub, 4) || ((BYTE *)p)[0] == 0xB8)) return p;   /* (0xB8: NtQuerySystemTime's "mov eax, n; jmp [table]") */
+    if (p && !memcmp(p, "\x4C\x8B\x04\x24", 4)) return p;   /* kernel32's GetProcAddress: code of the image (test_gpa_in_image) */
     if (!p || ((BYTE *)p)[0] != 0xFF || ((BYTE *)p)[1] != 0x25 || memcmp((BYTE *)p + 6, "\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", 10)) return NULL;
     INT32 disp;
     memcpy(&disp, (BYTE *)p + 2, 4);
@@ -1306,6 +1307,105 @@ static void export_dir_matches_getprocaddress(HMODULE m)
     CHECK(ed->NumberOfNames > 500 && !bad);
     if (bad) printf("  %lu names of the directory differ from GetProcAddress, first %s\n", bad, first);
 }
+#ifdef _WIN64
+/* kernel32!GetProcAddress is code inside kernel32's image, and this program's import, GetProcAddress and the export
+ * directory all give it, as on Windows and in Wine: a hook patched over its first bytes runs for every caller. EOS Easy
+ * Anti-Cheat's module writes a 14-byte jump at its start (Proton: the only change it makes to any image) and answers the
+ * EOS SDK's client-interface lookup, which comes through the SDK's import; bug: imports bound to the function outside the
+ * image, the module found no hook site and BattleBit logged "EOS: Unable to get client interface". The hook here copies
+ * the instructions it overwrites into a trampoline (they must be plain, position-independent ones), as such hooks do. */
+static FARPROC (WINAPI *gpa_tramp)(HMODULE, LPCSTR);
+static DWORD gpa_hook_calls;
+static FARPROC WINAPI gpa_hook(HMODULE h, LPCSTR name)
+{
+    gpa_hook_calls++;
+    if ((ULONG_PTR)name >> 16 && !strcmp(name, "TitaniaHookProbe")) return (FARPROC)(ULONG_PTR)0x257;
+    return gpa_tramp(h, name);
+}
+static void **own_iat_slot(const char *dll, const char *name)
+{
+    BYTE *b = (BYTE *)GetModuleHandleA(NULL);
+    IMAGE_NT_HEADERS *h = (IMAGE_NT_HEADERS *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
+    IMAGE_IMPORT_DESCRIPTOR *d = (IMAGE_IMPORT_DESCRIPTOR *)(b + h->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
+    for (; d->Name; d++) {
+        if (_stricmp((char *)b + d->Name, dll)) continue;
+        IMAGE_THUNK_DATA *o = (IMAGE_THUNK_DATA *)(b + (d->OriginalFirstThunk ? d->OriginalFirstThunk : d->FirstThunk));
+        void **iat = (void **)(b + d->FirstThunk);
+        for (DWORD i = 0; o[i].u1.AddressOfData; i++)
+            if (!IMAGE_SNAP_BY_ORDINAL(o[i].u1.Ordinal) && !strcmp((char *)((IMAGE_IMPORT_BY_NAME *)(b + o[i].u1.AddressOfData))->Name, name)) return &iat[i];
+    }
+    return NULL;
+}
+static void test_gpa_in_image(void)
+{
+    HMODULE k = GetModuleHandleA("kernel32.dll");
+    BYTE *kb = (BYTE *)k, *gpa = (BYTE *)GetProcAddress(k, "GetProcAddress");
+    IMAGE_NT_HEADERS *kh = (IMAGE_NT_HEADERS *)(kb + ((IMAGE_DOS_HEADER *)kb)->e_lfanew);
+    DWORD in_dir = 1;
+    CHECK(gpa > kb && gpa + 16 <= kb + kh->OptionalHeader.SizeOfImage);          /* in the image */
+    CHECK((BYTE *)export_by_walk(k, "GetProcAddress", &in_dir) == gpa && !in_dir);  /* the directory agrees */
+    void **slot = own_iat_slot("kernel32.dll", "GetProcAddress");
+    CHECK(slot && *slot == gpa);                                                   /* this program's import agrees */
+    IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(kh), *in = NULL;
+    for (WORD i = 0; i < kh->FileHeader.NumberOfSections; i++)
+        if ((DWORD)(gpa - kb) >= sec[i].VirtualAddress && (DWORD)(gpa - kb) < sec[i].VirtualAddress + sec[i].Misc.VirtualSize) in = &sec[i];
+    CHECK(in && !memcmp(in->Name, ".text", 6) && (in->Characteristics & IMAGE_SCN_MEM_EXECUTE));
+    MEMORY_BASIC_INFORMATION mi;
+    CHECK(VirtualQuery(gpa, &mi, sizeof mi) == sizeof mi && mi.Type == MEM_IMAGE && mi.AllocationBase == k && mi.Protect == PAGE_EXECUTE_READ);
+    /* through it, as through the function: names, ordinals' failure, a bad module, the last error */
+    FARPROC (WINAPI *viaptr)(HMODULE, LPCSTR) = (FARPROC (WINAPI *)(HMODULE, LPCSTR))gpa;
+    CHECK(viaptr(k, "GetCurrentProcessId") == GetProcAddress(k, "GetCurrentProcessId") && viaptr(k, "GetCurrentProcessId"));
+    SetLastError(0);
+    CHECK(!viaptr(k, "NoSuchExportAnywhere") && GetLastError() == ERROR_PROC_NOT_FOUND);
+    SetLastError(0);
+    CHECK(!viaptr((HMODULE)(ULONG_PTR)0x10, "GetCurrentProcessId") && GetLastError() != 0);
+    CHECK(!viaptr(k, NULL) && !viaptr(k, (LPCSTR)(ULONG_PTR)0xFFFF));
+    /* the caller GetProcAddress sees is still this program (it tail-jumps): a Wine name stays hidden from it */
+    CHECK(!viaptr(GetModuleHandleA("ntdll.dll"), "wine_get_version") && GetLastError() == ERROR_PROC_NOT_FOUND);
+    /* Windows' shape: frameless, [rsp] is the return address at every instruction (the leaf unwind rule), no .pdata */
+    DWORD64 ib = 0;
+    CHECK(!memcmp(gpa, "\x4C\x8B\x04\x24\x48\xFF\x25", 7) && gpa[11] == 0xCC && !RtlLookupFunctionEntry((DWORD64)gpa, &ib, NULL));
+    /* a hook: a trampoline takes the whole instructions under its 14-byte jump, relocated as hookers do (the rip-relative
+     * jmp through r11), and ends at the first jmp; the rest under the hook is int3 padding */
+    BYTE *tr = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE), saved[14];
+    CHECK(tr != NULL);
+    if (!tr) return;
+    DWORD at = 0, out = 0, relocated = 0;
+    while (at < 14 && !relocated) {
+        if (!memcmp(gpa + at, "\x4C\x8B\x04\x24", 4)) { memcpy(tr + out, gpa + at, 4); at += 4; out += 4; continue; }
+        DWORD rex = gpa[at] == 0x48;
+        if (gpa[at + rex] != 0xFF || gpa[at + rex + 1] != 0x25) break;   /* an instruction this decoder does not know */
+        INT32 d;
+        memcpy(&d, gpa + at + rex + 2, 4);
+        BYTE *slot_at = gpa + at + rex + 6 + d;
+        tr[out] = 0x49; tr[out + 1] = 0xBB; memcpy(tr + out + 2, &slot_at, 8);   /* mov r11, slot */
+        tr[out + 10] = 0x41; tr[out + 11] = 0xFF; tr[out + 12] = 0x23;           /* jmp [r11] */
+        relocated = 1;
+    }
+    CHECK(relocated);
+    if (!relocated) { VirtualFree(tr, 0, MEM_RELEASE); return; }
+    gpa_tramp = (FARPROC (WINAPI *)(HMODULE, LPCSTR))tr;
+    DWORD old = 0, tmp = 0;
+    CHECK(VirtualProtect(gpa, 14, PAGE_EXECUTE_READWRITE, &old) && old == PAGE_EXECUTE_READ);
+    memcpy(saved, gpa, 14);
+    BYTE hook[14] = { 0xFF, 0x25, 0, 0, 0, 0 };
+    void *to = (void *)gpa_hook;
+    memcpy(hook + 6, &to, 8);
+    memcpy(gpa, hook, 14);
+    FlushInstructionCache(GetCurrentProcess(), gpa, 14);
+    gpa_hook_calls = 0;
+    CHECK((ULONG_PTR)GetProcAddress(k, "TitaniaHookProbe") == 0x257);              /* the import runs the hook */
+    CHECK((ULONG_PTR)viaptr(k, "TitaniaHookProbe") == 0x257);                      /* so does a looked-up pointer */
+    CHECK(GetProcAddress(k, "GetCurrentProcessId") == (FARPROC)export_target(export_by_walk(k, "GetCurrentProcessId", &in_dir)));   /* the rest goes on */
+    CHECK(gpa_hook_calls == 3);
+    SetLastError(0);
+    CHECK(!GetProcAddress(k, "NoSuchExportAnywhere") && GetLastError() == ERROR_PROC_NOT_FOUND && gpa_hook_calls == 4);
+    memcpy(gpa, saved, 14);
+    CHECK(VirtualProtect(gpa, 14, old, &tmp) && tmp == PAGE_EXECUTE_READWRITE);
+    CHECK(!GetProcAddress(k, "TitaniaHookProbe") && gpa_hook_calls == 4);          /* unhooked */
+    VirtualFree(tr, 0, MEM_RELEASE);
+}
+#endif
 /* a GetProcAddress hook (Steam's overlay, ReShade, RTSS) is the caller of every lookup it forwards: a wine name
  * resolves when a frame above the hook is an allowed module's, and stays hidden when only the program's code and the
  * hook are on the stack (bug: DXVK's lookups behind an overlay's hook got NULL). gpahook.dll stands for the hook, its
@@ -1502,6 +1602,9 @@ static void test_builtin_export_dir(void)
     export_dir_matches_getprocaddress(GetModuleHandleA("ntdll.dll"));
     export_dir_matches_getprocaddress(k);
     export_dir_matches_getprocaddress(GetModuleHandleA("kernelbase.dll"));
+#ifdef _WIN64
+    test_gpa_in_image();
+#endif
     CHECK(GetModuleHandleA("user32.dll") || LoadLibraryA("user32.dll"));   /* other builtins: headers only, and that must not crash a walker */
     CHECK(!export_by_walk(GetModuleHandleA("user32.dll"), "MessageBoxW", &in_dir));
 }

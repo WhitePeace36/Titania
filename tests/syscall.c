@@ -564,6 +564,14 @@ static void test_disk(void)
     CHECK(v != NULL);
     DWORD (WINAPI *kpid)(void) = v ? (DWORD (WINAPI *)(void))file_export(v, ((IMAGE_NT_HEADERS *)(v + 0x40))->OptionalHeader.SizeOfImage, "GetCurrentProcessId") : NULL;
     CHECK(kpid && kpid() == GetCurrentProcessId());
+    /* its GetProcAddress is code of the image (rtl.c test_gpa_in_image), the same bytes as in memory, and the view's copy
+     * jumps through the view's own pointer (zeros in the file) */
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    unsigned char *vg = v ? file_export(v, ((IMAGE_NT_HEADERS *)(v + 0x40))->OptionalHeader.SizeOfImage, "GetProcAddress") : NULL;
+    unsigned char *mg = (unsigned char *)GetProcAddress(k32, "GetProcAddress");
+    CHECK(vg && vg != mg && !memcmp(vg, mg, 11) && vg[0] == 0x4C);
+    FARPROC (WINAPI *vgpa)(HMODULE, LPCSTR) = (FARPROC (WINAPI *)(HMODULE, LPCSTR))vg;
+    CHECK(vgpa && vgpa(k32, "GetCurrentProcessId") == GetProcAddress(k32, "GetCurrentProcessId") && !vgpa(k32, "NoSuchExportAnywhere"));
     if (v) UnmapViewOfFile(v);
     if (sec) CloseHandle(sec);
     if (fh != INVALID_HANDLE_VALUE) CloseHandle(fh);
