@@ -16,6 +16,7 @@
  */
 #include "user.h"
 #include "com.h"
+#include "istream.h"
 #include <vector>
 #include <string.h>
 
@@ -61,11 +62,6 @@ struct IDataObject_ : tt::IUnknown {
     virtual HRESULT WINAPI DAdvise(FORMATETC_ *f, DWORD flags, void *sink, DWORD *conn) = 0;
     virtual HRESULT WINAPI DUnadvise(DWORD conn) = 0;
     virtual HRESULT WINAPI EnumDAdvise(void **out) = 0;
-};
-struct IStream_ : tt::IUnknown {
-    virtual HRESULT WINAPI Read(void *buf, ULONG n, ULONG *read) = 0;
-    virtual HRESULT WINAPI Write(const void *buf, ULONG n, ULONG *written) = 0;
-    virtual HRESULT WINAPI Seek(int64_t move, DWORD origin, uint64_t *pos) = 0;
 };
 TT_GUID(IID_IDataObject_, 0x0000010E, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
 TT_GUID(IID_IEnumFORMATETC_, 0x00000103, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
@@ -122,10 +118,25 @@ HANDLE medium_to_clip(UINT cf, STGMEDIUM_ &m)
     switch (m.tymed) {
     case TYMED_HGLOBAL_: h = copy_global(m.h); break;
     case TYMED_ISTREAM_: {
+        /* the program's stream from its start up to its size (Stat), never a Read at its end (the Guild Wars 2 crash
+         * class: bug, 4 KiB reads until one returned nothing); without a size, until a Read returns nothing. As Wine,
+         * the program's position is put back; a stream that cannot seek is read from where it is to its size */
         IStream_ *s = (IStream_ *)m.h;
         std::vector<uint8_t> buf; uint8_t tmp[4096]; ULONG got = 0;
-        s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
-        while (s->Read(tmp, sizeof tmp, &got) >= 0 && got) buf.insert(buf.end(), tmp, tmp + got);
+        STATSTG_ st = {};
+        uint64_t left = s->Stat(&st, 1 /* STATFLAG_NONAME */) >= 0 ? st.cbSize : ~0ull;
+        uint64_t old = 0;
+        bool have_old = s->Seek(0, 1 /* STREAM_SEEK_CUR */, &old) >= 0;
+        if (s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr) < 0 && left != ~0ull) left = have_old && old < left ? left - old : 0;
+        while (left) {
+            ULONG want = left < sizeof tmp ? (ULONG)left : (ULONG)sizeof tmp;
+            got = 0;
+            if (s->Read(tmp, want, &got) < 0 || !got) break;
+            if (got > want) got = want;
+            buf.insert(buf.end(), tmp, tmp + got);
+            if (left != ~0ull) left -= got;
+        }
+        if (have_old) s->Seek((int64_t)old, 0 /* STREAM_SEEK_SET */, nullptr);
         K32(GlobalAlloc, HANDLE (WINAPI *)(UINT, SIZE_T));
         K32(GlobalLock, void *(WINAPI *)(HANDLE));
         K32(GlobalUnlock, BOOL (WINAPI *)(HANDLE));

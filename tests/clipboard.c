@@ -8,6 +8,7 @@
 #include <windows.h>
 #include <shlobj.h>
 #include <ole2.h>
+#include "strict_stream.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -675,8 +676,8 @@ static int native(void)
 }
 
 /* ---- the OLE clipboard (src/oleclip.cpp) ---- */
-typedef struct { IDataObject iface; LONG ref; int getdata_calls; UINT fmt2; } test_do;
-typedef struct { IEnumFORMATETC iface; LONG ref; int pos; UINT fmt2; } test_enum;
+typedef struct { IDataObject iface; LONG ref; int getdata_calls; UINT fmt2; strict_stream *ss; } test_do;
+typedef struct { IEnumFORMATETC iface; LONG ref; int pos; UINT fmt2; DWORD tymed2; } test_enum;
 static HRESULT WINAPI te_qi(IEnumFORMATETC *t, REFIID iid, void **out)
 {
     if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IEnumFORMATETC)) { *out = t; t->lpVtbl->AddRef(t); return S_OK; }
@@ -688,7 +689,7 @@ static HRESULT WINAPI te_next(IEnumFORMATETC *t, ULONG n, FORMATETC *f, ULONG *g
 {
     test_enum *e = (test_enum *)t; ULONG k = 0;
     for (; k < n && e->pos < 2; k++, e->pos++) {
-        FORMATETC x = { e->pos == 0 ? CF_UNICODETEXT : (CLIPFORMAT)e->fmt2, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+        FORMATETC x = { e->pos == 0 ? CF_UNICODETEXT : (CLIPFORMAT)e->fmt2, NULL, DVASPECT_CONTENT, -1, e->pos && e->tymed2 ? e->tymed2 : TYMED_HGLOBAL };
         f[k] = x;
     }
     if (got) *got = k;
@@ -710,6 +711,11 @@ static HRESULT WINAPI td_getdata(IDataObject *t, FORMATETC *f, STGMEDIUM *m)
 {
     test_do *d = (test_do *)t;
     d->getdata_calls++;
+    if (d->ss && f->cfFormat == d->fmt2 && (f->tymed & TYMED_ISTREAM)) {   /* the program's own stream */
+        m->tymed = TYMED_ISTREAM; m->pstm = &d->ss->iface; m->pUnkForRelease = NULL;
+        m->pstm->lpVtbl->AddRef(m->pstm);
+        return S_OK;
+    }
     if (!(f->tymed & TYMED_HGLOBAL)) return DV_E_TYMED;
     const void *src; SIZE_T n;
     static const WCHAR text[] = L"ole clip";
@@ -728,7 +734,7 @@ static HRESULT WINAPI td_setdata(IDataObject *t, FORMATETC *f, STGMEDIUM *m, BOO
 static HRESULT WINAPI td_enum(IDataObject *t, DWORD dir, IEnumFORMATETC **out)
 {
     if (dir != DATADIR_GET) return E_NOTIMPL;
-    test_enum *e = calloc(1, sizeof *e); e->iface.lpVtbl = &te_vtbl; e->ref = 1; e->fmt2 = ((test_do *)t)->fmt2;
+    test_enum *e = calloc(1, sizeof *e); e->iface.lpVtbl = &te_vtbl; e->ref = 1; e->fmt2 = ((test_do *)t)->fmt2; if (((test_do *)t)->ss) e->tymed2 = TYMED_ISTREAM;
     *out = &e->iface; return S_OK;
 }
 static HRESULT WINAPI td_dadvise(IDataObject *t, FORMATETC *f, DWORD a, IAdviseSink *s, DWORD *c) { (void)t; (void)f; (void)a; (void)s; (void)c; return OLE_E_ADVISENOTSUPPORTED; }
@@ -736,6 +742,45 @@ static HRESULT WINAPI td_dunadvise(IDataObject *t, DWORD c) { (void)t; (void)c; 
 static HRESULT WINAPI td_enumdadvise(IDataObject *t, IEnumSTATDATA **e) { (void)t; (void)e; return OLE_E_ADVISENOTSUPPORTED; }
 static IDataObjectVtbl td_vtbl = { td_qi, td_addref, td_release, td_getdata, td_getdatahere, td_querygetdata, td_canon, td_setdata, td_enum,
                                     td_dadvise, td_dunadvise, td_enumdadvise };
+/* a format rendered from the program's IStream (TYMED_ISTREAM) is read up to the stream's size, from its start (bug:
+ * 4 KiB reads until one returned nothing: a Read at the end of the program's stream, the Guild Wars 2 crash class) */
+static void test_ole_clipboard_stream(void)
+{
+    CHECK(SUCCEEDED(OleInitialize(NULL)));
+    static BYTE data[8192];
+    for (int i = 0; i < (int)sizeof data; i++) data[i] = (BYTE)(i * 13 + 1);
+    /* a multiple of the old 4 KiB parts, 1 byte, empty, Stat failing (the end is found by reading there), a stream
+     * that cannot seek to its start (read from where it is to its size: bug, its whole size from there, across the end) */
+    static const ULONG sizes[] = { 8192, 5000, 1, 0, 8192, 5000 };
+    for (int k = 0; k < 6; k++) {
+        strict_stream t;
+        strict_stream_init(&t, data, sizes[k]);
+        t.strict_cross = FALSE;
+        if (k == 4) t.stat_hr = E_NOTIMPL;
+        if (k == 5) t.seek_set_hr = STG_E_INVALIDFUNCTION;
+        t.pos = sizes[k] / 2;   /* wherever the program left it: rendered from the start */
+        test_do obj = { { &td_vtbl }, 1, 0, RegisterClipboardFormatW(L"Titania OLE stream format"), &t };
+        CHECK(OleSetClipboard(&obj.iface) == S_OK);
+        CHECK(OpenClipboard(NULL));
+        HANDLE h = GetClipboardData(obj.fmt2);
+        CHECK(h != NULL);
+        if (h) {
+            const BYTE *p = GlobalLock(h);
+            ULONG from = k == 5 ? sizes[k] / 2 : 0;
+            CHECK(p && GlobalSize(h) >= sizes[k] - from && !memcmp(p, data + from, sizes[k] - from));
+            GlobalUnlock(h);
+        }
+        CloseClipboard();
+        CHECK(t.reads > 0 || !sizes[k]);
+        if (k != 4) CHECK(strict_stream_ok(&t));
+        else CHECK(t.bad_seeks == 0 && t.bad_reads <= 1);
+        if (k != 5) CHECK(t.pos == sizes[k] / 2);   /* the program's position is put back (Wine) */
+        CHECK(OleSetClipboard(NULL) == S_OK);
+        CHECK(t.ref == 1);   /* the medium was released */
+    }
+    OleUninitialize();
+}
+
 static void test_ole_clipboard(void)
 {
     CHECK(SUCCEEDED(OleInitialize(NULL)));
@@ -817,6 +862,7 @@ int main(int argc, char **argv)
     test_empty_other_thread();
     test_drop();
     test_ole_clipboard();
+    test_ole_clipboard_stream();
     if (!fails) printf("CLIPBOARD OK\n");
     return fails;
 }
