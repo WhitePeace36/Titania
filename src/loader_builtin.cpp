@@ -118,8 +118,8 @@ const char *tt_loader::builtin_group(const char *lname /* lowercase, no .dll */,
     /* DirectDraw (src/ddraw.cpp): a native ddraw.dll (d7vk, cnc-ddraw, a game's own) wins; d7vk loads the DirectDraw
      * it sits on as ddraw_.dll, then as system32\ddraw.dll */
     if (!strcmp(lname, "ddraw") || !strcmp(lname, "ddraw_")) return "ddraw";
-    /* GDI+ (src/gdiplus*.cpp): Wine's/Proton's PE gdiplus.dll first while the builtin lacks paths and regions
-     * (loader.cpp wine_dll_allowed, TITANIA_GDIPLUS=builtin forces it), the builtin where there is none */
+    /* GDI+ (src/gdiplus*.cpp): the builtin; TITANIA_GDIPLUS=proton prefers Wine's/Proton's PE gdiplus.dll
+     * (loader.cpp wine_dll_allowed) */
     if (!strcmp(lname, "gdiplus")) return "user32";
     if (!strcmp(lname, "xaudio2_8") || !strcmp(lname, "xaudio2_9") || !strcmp(lname, "xaudio2_9redist") ||
         !strcmp(lname, "hrtfapo")) return "user32";   /* src/xaudio2.cpp, src/xaudio2_hrtf.cpp */

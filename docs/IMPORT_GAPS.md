@@ -134,21 +134,15 @@ winspool 14/15 (EnumPrintersW, GetPrinterW, DeviceCapabilitiesW, #203), comdlg32
 dnsapi 3/7, mfplat 7/7 + mf 2/7 (DXGI device manager, device sources), mpr 9/6, msimg32
 GradientFill 1/6, iphlpapi 8/6, winmm 13/4, usp10 7/4, cfgmgr32 1/5.
 
-gdiplus (topics 230, 239): Wine's/Proton's PE gdiplus.dll first when one is installed, else Titania's builtin
-(`src/gdiplus*.cpp`: images through WIC, LockBits, codecs and saving, Graphics on HDC/HWND/bitmap, solid and
-linear brushes, pens with dash styles, custom dash arrays, dash offset and dash caps, rectangles/ellipses/polygons/
-lines, DrawImage, DrawString/MeasureString, matrices; paths: GdipCreatePath(2), every Add* except AddPathString,
-figures, markers, reverse, transform, flatten, widen, bounds, hit tests, Fill/DrawPath; arcs, pies, Beziers, cardinal
-curves; regions: rect/path/HRGN, all CombineModes, scans, bounds, HRGN out, transforms, IsVisible/IsEmpty/IsEqual,
-FillRegion; clipping: SetClipRect/Path/Region/Hrgn/Graphics with every CombineMode, rotated clips, GetClip(Bounds),
-GetVisibleClipBounds, IsClipEmpty, IsVisibleClipEmpty, TranslateClip, IsVisiblePoint/Rect); `TITANIA_GDIPLUS=builtin`
-forces the builtin. Its other exports return NotImplemented. Before the default flips to the builtin
-(System.Drawing/WinForms need most of this): AddPathString, path iterators, GetRegionData/CreateRegionRgnData; hatch,
-texture and path-gradient brushes, line-brush blends; pen caps, line joins, pen transforms, compound pens; text:
-rotated text, DrawDriverString, MeasureCharacterRanges, installed/private font collections, family metrics
-(GetEmHeight, GetCellAscent/Descent, GetLineSpacing); images: property items (EXIF, GIF frame delays), GIF frame
-composition, ImageRotateFlip, GetThumbnail, SaveAdd, GIF/TIFF encoders, 48/64 bpp, CMYK,
-ImageAttributes beyond the colour matrix; metafiles (EMF/WMF); GdipTransformPoints and the GDI+ 1.1 effects.
+gdiplus (topics 230, 239, 261): Titania's builtin (`src/gdiplus*.cpp`) by default with all 630 Windows 10 exports
+by name and ordinal; `TITANIA_GDIPLUS=proton` prefers Wine's/Proton's PE gdiplus.dll. Images through WIC (LockBits,
+codecs, saving, property items, RotateFlip, thumbnails, palettes, histograms, effects), Graphics on HDC/HWND/bitmap,
+paths, regions, clipping, containers, every brush (solid, hatch, texture, linear and path gradients with blends),
+pens (dash, caps, joins, transforms, compound arrays, inset), ImageAttributes, fonts (installed and private
+collections, family metrics), string formats, MeasureCharacterRanges, driver strings, AddPathString, metafiles
+(EMF/WMF load, record, enumerate, play). Gaps: SaveAdd (no TIFF/GIF multi-frame encoder), EMF+ records (recordings
+are GDI EMF with the picture as a DIB), rotated text, GdipWindingModeOutline does not merge overlaps,
+GdipPlayTSClientRecord (NotImplemented).
 
 DLLs not served at all that corpus binaries import: mscoree (managed assemblies only), winusb, bthprops.cpl,
 ndfapi, fontsub, tbs, msdmo, imagehlp (steamclient),

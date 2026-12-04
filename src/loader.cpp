@@ -773,15 +773,15 @@ static bool wine_dll_allowed(const char *fname)
     char l[128]; size_t i = 0;
     for (; fname[i] && i < sizeof l - 1; i++) l[i] = (char)tolower((unsigned char)fname[i]);
     l[i] = 0;
-    /* gdiplus: Wine's/Proton's PE build first while the builtin (src/gdiplus*.cpp) lacks paths and regions
-     * (System.Drawing, WinForms use them); the builtin where there is none. TITANIA_GDIPLUS=builtin forces the builtin
-     * (=proton, the default, prefers Wine's) */
+    /* gdiplus: the builtin (src/gdiplus*.cpp, every Windows 10 export) by default; TITANIA_GDIPLUS=proton prefers
+     * Wine's/Proton's PE build where one is found (=builtin, the default, never takes it) */
     if (!strcmp(l, "gdiplus.dll")) {
         const char *g = getenv("TITANIA_GDIPLUS");
-        if (g && !strcasecmp(g, "builtin")) return false;
-        static bool warned;   /* a typo silently meaning the default would hide why =builtin did not apply */
-        if (g && *g && strcasecmp(g, "proton") && !__atomic_exchange_n(&warned, true, __ATOMIC_RELAXED))
-            tt_log("TITANIA_GDIPLUS=%s: unknown value (builtin or proton), using proton\n", g);
+        if (g && !strcasecmp(g, "proton")) return true;
+        static bool warned;   /* a typo silently meaning the default would hide why =proton did not apply */
+        if (g && *g && strcasecmp(g, "builtin") && !__atomic_exchange_n(&warned, true, __ATOMIC_RELAXED))
+            tt_log("TITANIA_GDIPLUS=%s: unknown value (builtin or proton), using builtin\n", g);
+        return false;
     }
     for (int k = 0; ok[k]; k++) if (!strcmp(l, ok[k])) return true;
     return false;
