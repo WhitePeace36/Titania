@@ -393,6 +393,230 @@ void dash_cap(std::vector<Poly> &out, INT cap, GpPointF e, REAL dx, REAL dy, REA
         out.push_back(std::move(c));
     }
 }
+/* a disc of radius r around c (round joins, caps and anchors) */
+Poly disc(GpPointF c, REAL r)
+{
+    int n = std::clamp((int)(r * 4), 8, 128);
+    Poly p(n);
+    for (int i = 0; i < n; i++) { double t = 2 * M_PI * i / n; p[i] = { c.X + (REAL)(r * cos(t)), c.Y + (REAL)(r * sin(t)) }; }
+    orient(p);
+    return p;
+}
+/* the join at p between a segment going in (unit) direction din and the next going in dout. The segment quads end
+ * square at p; the join fills the wedge on the outer side. Miter: the sharp corner while the miter length (inner to
+ * outer corner) is at most limit pen widths, else cut off at that distance (LineJoinMiter) or bevelled
+ * (LineJoinMiterClipped), as Windows' docs describe them. */
+void line_join(std::vector<Poly> &out, GpPointF p, GpPointF din, GpPointF dout, REAL w, INT join, REAL limit)
+{
+    REAL hw = w / 2;
+    double cr = (double)din.X * dout.Y - (double)din.Y * dout.X, dot = (double)din.X * dout.X + (double)din.Y * dout.Y;
+    if (fabs(cr) < 1e-6 && dot > 0) return;   /* straight on */
+    double sg = cr > 0 ? -1 : 1;   /* the outer side */
+    if (join == LineJoinRound) {
+        /* the outer wedge only (the segment quads cover the inner side), its points in proportion to the turn: a long
+         * gently curving polyline costs a few points per vertex, not a whole disc */
+        double th = atan2(fabs(cr), dot), a0 = atan2(sg * din.X, -sg * din.Y);
+        double mx = (double)din.X - dout.X, my = (double)din.Y - dout.Y;   /* outwards from the corner */
+        double sw = th;
+        if (cos(a0 + sw / 2) * mx + sin(a0 + sw / 2) * my < 0) sw = -sw;
+        int full = std::clamp((int)(hw * 4), 8, 128), k = std::max(1, (int)ceil(full * th / (2 * M_PI)));
+        Poly q;
+        q.reserve(k + 2);
+        q.push_back(p);
+        for (int i = 0; i <= k; i++) { double t = a0 + sw * i / k; q.push_back({ (REAL)(p.X + hw * cos(t)), (REAL)(p.Y + hw * sin(t)) }); }
+        orient(q);
+        out.push_back(std::move(q));
+        return;
+    }
+    GpPointF a = { (REAL)(p.X - sg * din.Y * hw), (REAL)(p.Y + sg * din.X * hw) };
+    GpPointF b = { (REAL)(p.X - sg * dout.Y * hw), (REAL)(p.Y + sg * dout.X * hw) };
+    Poly q;
+    double c2 = (1 + dot) / 2;   /* cos^2 of half the angle between the outer edges' normals */
+    double ratio = c2 > 1e-12 ? 1 / sqrt(c2) : HUGE_VAL;   /* miter length / pen width */
+    if (join == LineJoinBevel || (join == LineJoinMiterClipped && ratio > limit)) {
+        q = { p, a, b };
+    } else if (ratio <= limit) {
+        double k = hw / (1 + dot);
+        GpPointF m = { (REAL)(p.X + (a.X - p.X + b.X - p.X) * k / hw), (REAL)(p.Y + (a.Y - p.Y + b.Y - p.Y) * k / hw) };
+        q = { p, a, m, b };
+    } else {   /* LineJoinMiter past the limit: the miter cut at limit * hw from p, across the bisector */
+        double ux = (a.X - p.X) + (b.X - p.X), uy = (a.Y - p.Y) + (b.Y - p.Y), ul = sqrt(ux * ux + uy * uy);
+        if (!(ul > 1e-9)) {   /* a full reversal: the bisector is the incoming direction */
+            ux = din.X; uy = din.Y; ul = 1;
+        }
+        ux /= ul; uy /= ul;
+        double lim = limit * hw;
+        auto cut = [&](GpPointF e, GpPointF dir) {   /* the outer edge from e along dir up to the cut line */
+            double ex = (e.X - p.X) * ux + (e.Y - p.Y) * uy, dd = dir.X * ux + dir.Y * uy;
+            double t = dd > 1e-9 ? (lim - ex) / dd : 0;
+            if (t < 0) t = 0;
+            return GpPointF{ (REAL)(e.X + dir.X * t), (REAL)(e.Y + dir.Y * t) };
+        };
+        q = { p, a, cut(a, din), cut(b, { -dout.X, -dout.Y }), b };
+    }
+    orient(q);
+    out.push_back(std::move(q));
+}
+/* a cap of a basic or anchor kind at e, the line arriving in unit direction (dx, dy) */
+void line_cap(std::vector<Poly> &out, INT cap, GpPointF e, REAL dx, REAL dy, REAL w)
+{
+    REAL hw = w / 2, nx = -dy * hw, ny = dx * hw;
+    Poly q;
+    switch (cap) {
+    case LineCapSquare:
+        q = { { e.X + nx, e.Y + ny }, { e.X + nx + dx * hw, e.Y + ny + dy * hw }, { e.X - nx + dx * hw, e.Y - ny + dy * hw }, { e.X - nx, e.Y - ny } };
+        break;
+    case LineCapRound: out.push_back(disc(e, hw)); return;
+    case LineCapTriangle: q = { { e.X + nx, e.Y + ny }, { e.X + dx * hw, e.Y + dy * hw }, { e.X - nx, e.Y - ny } }; break;
+    /* anchors sit centred on the end point, larger than the pen: a square and a diamond with corners w from e, a disc
+     * of radius w, an arrow 2w long with its tip at e */
+    case LineCapSquareAnchor: {
+        REAL k = w / sqrtf(2);
+        q = { { e.X + (dx - dy) * k, e.Y + (dy + dx) * k }, { e.X + (-dx - dy) * k, e.Y + (-dy + dx) * k },
+              { e.X + (-dx + dy) * k, e.Y + (-dy - dx) * k }, { e.X + (dx + dy) * k, e.Y + (dy - dx) * k } };
+        break;
+    }
+    case LineCapDiamondAnchor:
+        q = { { e.X + dx * w, e.Y + dy * w }, { e.X - dy * w, e.Y + dx * w }, { e.X - dx * w, e.Y - dy * w }, { e.X + dy * w, e.Y - dx * w } };
+        break;
+    case LineCapRoundAnchor: out.push_back(disc(e, w)); return;
+    case LineCapArrowAnchor: {
+        REAL len = 2 * w, half = len / sqrtf(3);   /* sides at +-30 degrees */
+        q = { e, { e.X - dx * len - dy * half, e.Y - dy * len + dx * half }, { e.X - dx * len + dy * half, e.Y - dy * len - dx * half } };
+        break;
+    }
+    default: return;   /* Flat, NoAnchor, an unknown value */
+    }
+    orient(q);
+    out.push_back(std::move(q));
+}
+void stroke_solid(std::vector<Poly> &out, const GpPointF *d, INT n, bool closed, REAL w, INT scap, INT ecap,
+                  const GpCustomLineCap *cs, const GpCustomLineCap *ce, INT join, REAL limit, const double *cull);
+/* a custom cap's figure at e (the line's original end), the line arriving in unit direction (dx, dy) */
+void custom_cap(std::vector<Poly> &out, const GpCustomLineCap &c, GpPointF e, REAL dx, REAL dy, REAL w)
+{
+    REAL k = w * c.width_scale;
+    if (!(k > 0) || !isfinite(k)) return;
+    GpMatrix m;   /* cap units: x across the line, +y along it out of the end */
+    m.m[0] = dy * k; m.m[1] = -dx * k; m.m[2] = dx * k; m.m[3] = dy * k; m.m[4] = e.X; m.m[5] = e.Y;
+    std::vector<Poly> figs;
+    std::vector<bool> closed;
+    bool fill;
+    if (c.type == CustomLineCapTypeAdjustableArrow) {
+        REAL h = c.arrow_h, hw = c.arrow_w / 2;
+        figs.push_back({ xf(m, 0, 0), xf(m, -hw, -h), xf(m, 0, -h + c.arrow_mid), xf(m, hw, -h) });
+        closed.push_back(true);
+        fill = c.arrow_fill;
+    } else {
+        fill = !c.stroke;
+        const GpPath *p = fill ? c.fill.get() : c.stroke.get();
+        if (!p) return;
+        flatten(*p, m, FlatnessDefault, figs, &closed);
+    }
+    for (size_t i = 0; i < figs.size(); i++) {
+        if (fill) {
+            if (figs[i].size() < 3) continue;
+            orient(figs[i]);
+            out.push_back(std::move(figs[i]));
+        } else {
+            stroke_solid(out, figs[i].data(), (INT)figs[i].size(), closed[i], w, c.stroke_start, c.stroke_end, nullptr, nullptr, c.stroke_join, 10, nullptr);
+        }
+    }
+}
+/* d without repeated points (and, closed, without the closing duplicate of the first) */
+Poly clean_poly(const GpPointF *d, INT n, bool closed)
+{
+    Poly p;
+    p.reserve(n);
+    for (INT i = 0; i < n; i++)
+        if (p.empty() || p.back().X != d[i].X || p.back().Y != d[i].Y) p.push_back(d[i]);   /* NaN stays: fill_polys fails the call */
+    if (closed && p.size() > 1 && p.front().X == p.back().X && p.front().Y == p.back().Y) p.pop_back();
+    return p;
+}
+GpPointF unit_dir(GpPointF a, GpPointF b)
+{
+    double dx = (double)b.X - a.X, dy = (double)b.Y - a.Y, l = sqrt(dx * dx + dy * dy);
+    return l > 0 && isfinite(l) ? GpPointF{ (REAL)(dx / l), (REAL)(dy / l) } : GpPointF{ 1, 0 };
+}
+bool in_cull(const double *cull, GpPointF p) { return !cull || (p.X >= cull[0] && p.Y >= cull[1] && p.X <= cull[2] && p.Y <= cull[3]); }
+/* the ends of an open figure: the original end points and directions (outwards), the caps */
+struct FigEnds {
+    GpPointF s0, e0, sdir, edir;
+    INT scap, ecap;
+    const GpCustomLineCap *cs, *ce;   /* the custom caps in use */
+};
+/* fills fe from the cleaned open polyline p (>= 2 points) and shortens p by the custom caps' base insets, walking
+ * back from each end; false: the line vanished entirely (the caps are still drawn) */
+bool fig_ends(Poly &p, REAL w, INT scap, INT ecap, const GpCustomLineCap *cs, const GpCustomLineCap *ce, FigEnds &fe)
+{
+    size_t m = p.size();
+    fe = FigEnds{ p[0], p[m - 1], unit_dir(p[1], p[0]), unit_dir(p[m - 2], p[m - 1]), scap, ecap,
+                  scap == LineCapCustom ? cs : nullptr, ecap == LineCapCustom ? ce : nullptr };
+    size_t lo = 0, hi = m - 1;
+    auto inset = [&](const GpCustomLineCap *c) { double v = c ? (double)c->base_inset * w * c->width_scale : 0; return v > 0 && isfinite(v) ? v : 0.0; };
+    double is = inset(fe.cs), ie = inset(fe.ce);
+    if (!is && !ie) return true;
+    while (ie > 0) {
+        GpPointF a = p[hi - 1], b = p[hi];
+        double l = hypot((double)b.X - a.X, (double)b.Y - a.Y);
+        if (ie < l) { double t = 1 - ie / l; p[hi] = { (REAL)(a.X + (b.X - a.X) * t), (REAL)(a.Y + (b.Y - a.Y) * t) }; ie = 0; }
+        else { ie -= l; if (--hi == lo) return false; }
+    }
+    while (is > 0) {
+        GpPointF a = p[lo + 1], b = p[lo];
+        double l = hypot((double)b.X - a.X, (double)b.Y - a.Y);
+        if (is < l) { double t = 1 - is / l; p[lo] = { (REAL)(a.X + (b.X - a.X) * t), (REAL)(a.Y + (b.Y - a.Y) * t) }; is = 0; }
+        else { is -= l; if (++lo == hi) return false; }
+    }
+    p = Poly(p.begin() + lo, p.begin() + hi + 1);
+    return true;
+}
+/* the caps of an open figure, independent of the dash pattern: the basic caps (a custom cap's base cap) at the shortened
+ * ends while they lie in a dash (an end in a gap stays flat, like every dash end), anchors always, custom caps always
+ * at the original ends. p: the shortened line, null when it vanished. */
+void fig_caps(std::vector<Poly> &out, const FigEnds &fe, const Poly *p, bool sdash, bool edash, REAL w)
+{
+    auto basic = [&](INT cap, const GpCustomLineCap *c, GpPointF e, GpPointF dir, bool dash) {
+        INT k = c ? c->base_cap : cap;
+        if (p && (dash || (k & 0xf0) == 0x10)) line_cap(out, k, e, dir.X, dir.Y, w);
+    };
+    if (p) {
+        basic(fe.scap, fe.cs, p->front(), fe.sdir, sdash);
+        basic(fe.ecap, fe.ce, p->back(), fe.edir, edash);
+    }
+    if (fe.cs) custom_cap(out, *fe.cs, fe.s0, fe.sdir.X, fe.sdir.Y, w);
+    if (fe.ce) custom_cap(out, *fe.ce, fe.e0, fe.edir.X, fe.edir.Y, w);
+}
+/* a solid polyline: square-ended segment quads, joins at the corners, caps at the ends of an open one. A custom cap
+ * shortens the line by its base inset and draws its base cap there. Segments and joins outside cull (when given: the
+ * target grown by the pen) are skipped. */
+void stroke_solid(std::vector<Poly> &out, const GpPointF *d, INT n, bool closed, REAL w, INT scap, INT ecap,
+                  const GpCustomLineCap *cs, const GpCustomLineCap *ce, INT join, REAL limit, const double *cull)
+{
+    Poly p = clean_poly(d, n, closed);
+    if (p.size() < 2) return;
+    auto seg = [&](GpPointF a, GpPointF b) {
+        if (cull && ((a.X < cull[0] && b.X < cull[0]) || (a.Y < cull[1] && b.Y < cull[1]) || (a.X > cull[2] && b.X > cull[2]) || (a.Y > cull[3] && b.Y > cull[3])))
+            return;
+        out.push_back(seg_quad(a, b, w, 0, 0));
+    };
+    auto corner = [&](GpPointF prev, GpPointF at, GpPointF next) {
+        if (in_cull(cull, at)) line_join(out, at, unit_dir(prev, at), unit_dir(at, next), w, join, limit);
+    };
+    size_t m = p.size();
+    if (closed) {
+        for (size_t i = 0; i < m; i++) seg(p[i], p[(i + 1) % m]);
+        for (size_t i = 0; i < m; i++) corner(p[(i + m - 1) % m], p[i], p[(i + 1) % m]);
+        return;
+    }
+    FigEnds fe;
+    bool alive = fig_ends(p, w, scap, ecap, cs, ce, fe);
+    if (alive) {
+        for (size_t i = 0; i + 1 < p.size(); i++) seg(p[i], p[i + 1]);
+        for (size_t i = 1; i + 1 < p.size(); i++) corner(p[i - 1], p[i], p[i + 1]);
+    }
+    fig_caps(out, fe, alive ? &p : nullptr, true, true, w);
+}
 /* the dash budget of one stroke call: polygon points (quads and caps) emitted for dashes; once spent, the rest of the
  * call is stroked solid (a sub-pixel pattern that long looks solid anyway). Bounds memory and work for microscopic
  * patterns on huge paths, also over many figures (review 239 M1). */
@@ -413,14 +637,17 @@ bool ray_in_rect(GpPointF a, double dx, double dy, double l, const double r[4], 
     return t0 < t1;
 }
 
-/* one open or closed device polyline as quads: solid, or cut into the dashes of pat starting offset into it. Dashes
- * outside cull (the target grown by the pen) are skipped by advancing the pattern analytically. */
-void stroke_quads(std::vector<Poly> &out, const GpPointF *d, INT n, bool closed, REAL w, const std::vector<REAL> &pat, REAL offset, INT cap,
-                  const double cull[4], size_t &budget)
+/* the dashes of one device polyline, pattern pat starting offset into it, with dash caps between dashes (none at the
+ * ends of an open figure: fig_caps draws those). Dashes outside cull (the target grown by the pen) are skipped by
+ * advancing the pattern analytically. sdash/edash: whether the figure's start / end lie in a dash. */
+void dash_run(std::vector<Poly> &out, const GpPointF *d, INT n, bool closed, REAL w, const std::vector<REAL> &pat, const GpPen *pen,
+              const double cull[4], size_t &budget, bool &sdash, bool &edash)
 {
     INT segs = closed ? n : n - 1;
-    if (n < 2) return;
-    if (pat.empty() || !budget) {
+    sdash = edash = true;
+    REAL offset = pen->dash_offset * w;
+    INT cap = pen->dash_cap;
+    if (!budget) {
         for (INT i = 0; i < segs; i++) {
             bool first = !closed && i == 0, last = !closed && i == segs - 1;
             out.push_back(seg_quad(d[i], d[(i + 1) % n], w, first ? 0 : w / 2, last ? 0 : w / 2));
@@ -446,6 +673,7 @@ void stroke_quads(std::vector<Poly> &out, const GpPointF *d, INT n, bool closed,
         while (pos >= pat[k]) { pos -= pat[k]; k = (k + 1) % pat.size(); }
         left = pat[k] - pos;
     }
+    sdash = !(k & 1);
     bool in_dash = false, join = false;
     for (INT i = 0; i < segs; i++) {
         GpPointF a = d[i], b = d[(i + 1) % n];
@@ -456,6 +684,7 @@ void stroke_quads(std::vector<Poly> &out, const GpPointF *d, INT n, bool closed,
         if (!budget) {   /* spent: the rest solid */
             bool last = !closed && i == segs - 1;
             out.push_back(seg_quad(a, b, w, w / 2, last ? 0 : w / 2));
+            edash = true;
             continue;
         }
         double vt0, vt1, t = 0;
@@ -463,36 +692,69 @@ void stroke_quads(std::vector<Poly> &out, const GpPointF *d, INT n, bool closed,
         if (vt0 > 0) {   /* the part before the target: no primitives, the caps there are invisible */
             advance(vt0);
             t = vt0;
-            in_dash = !(k & 1);
+            in_dash = edash = !(k & 1);
             join = false;
         }
         while (t < l) {
             if (t >= vt1) {   /* past the target */
                 advance(l - t);
-                in_dash = !(k & 1);
+                in_dash = edash = !(k & 1);
                 join = false;
                 break;
             }
-            if (!budget) { out.push_back(seg_quad(at(t), b, w, w / 2, 0)); in_dash = false; break; }
-            bool dash = !(k & 1);
+            if (!budget) { out.push_back(seg_quad(at(t), b, w, w / 2, 0)); in_dash = false; edash = true; break; }
+            bool dash = edash = !(k & 1);
             size_t first = out.size();
             double step = std::min(left, l - t);
             GpPointF p0 = at(t), p1 = at(t + step);
             if (dash) {
-                if (!in_dash) { in_dash = true; dash_cap(out, cap, p0, (REAL)-dx, (REAL)-dy, w); }
+                if (!in_dash) {
+                    in_dash = true;
+                    if (closed || i || t > 0) dash_cap(out, cap, p0, (REAL)-dx, (REAL)-dy, w);   /* not the line's own start */
+                }
                 out.push_back(seg_quad(p0, p1, w, join ? w / 2 : 0, 0));
             }
             join = false;
             t += step; left -= step;
+            bool fig_end = !closed && i == segs - 1 && t >= l;
             if (left <= 1e-6) {
-                if (dash && in_dash) { in_dash = false; dash_cap(out, cap, p1, (REAL)dx, (REAL)dy, w); }
+                if (dash && in_dash) {
+                    in_dash = false;
+                    if (!fig_end) dash_cap(out, cap, p1, (REAL)dx, (REAL)dy, w);
+                }
                 k = (k + 1) % pat.size(); left = pat[k];
             }
+            else if (fig_end && dash && in_dash) in_dash = false;   /* ends mid-dash */
             for (size_t q = first; q < out.size(); q++) budget -= std::min(budget, out[q].size());
         }
         /* a dash going on around a corner: both sides extended into the join, like a solid stroke */
-        if (in_dash && i + 1 < segs) { out.push_back(seg_quad(b, { (REAL)(b.X + dx * w / 2), (REAL)(b.Y + dy * w / 2) }, w, 0, 0)); join = true; }
+        if (in_dash && i + 1 < segs) {
+            GpPointF c = d[(i + 2) % n];
+            double ex = (double)c.X - b.X, ey = (double)c.Y - b.Y, el = sqrt(ex * ex + ey * ey);
+            if (el > 0 && isfinite(el)) line_join(out, b, { (REAL)dx, (REAL)dy }, { (REAL)(ex / el), (REAL)(ey / el) }, w, pen->join, pen->miter_limit);
+            else { out.push_back(seg_quad(b, { (REAL)(b.X + dx * w / 2), (REAL)(b.Y + dy * w / 2) }, w, 0, 0)); join = true; }
+        }
     }
+}
+/* one open or closed device polyline as quads: solid, or cut into the dashes of pat. The caps of an open figure come
+ * from fig_caps, after the line is shortened by its custom caps' insets: the pattern decides only whether a basic cap
+ * shows (its end in a dash); anchors and custom caps are always drawn, as on Windows. */
+void stroke_quads(std::vector<Poly> &out, const GpPointF *d, INT n, bool closed, REAL w, const std::vector<REAL> &pat, const GpPen *pen,
+                  const double cull[4], size_t &budget)
+{
+    if (n < 2) return;
+    if (pat.empty()) {
+        stroke_solid(out, d, n, closed, w, pen->start_cap, pen->end_cap, pen->custom_start.get(), pen->custom_end.get(), pen->join, pen->miter_limit, cull);
+        return;
+    }
+    bool sd, ed;
+    if (closed) { dash_run(out, d, n, true, w, pat, pen, cull, budget, sd, ed); return; }
+    Poly p = clean_poly(d, n, false);
+    if (p.size() < 2) return;
+    FigEnds fe;
+    bool alive = fig_ends(p, w, pen->start_cap, pen->end_cap, pen->custom_start.get(), pen->custom_end.get(), fe);
+    if (alive) dash_run(out, p.data(), (INT)p.size(), false, w, pat, pen, cull, budget, sd, ed);
+    fig_caps(out, fe, alive ? &p : nullptr, alive && sd, alive && ed, w);
 }
 }
 
@@ -509,7 +771,7 @@ GpStatus gp::stroke_device(GpGraphics *g, const GpPen *pen, const std::vector<Po
     size_t budget = DASH_BUDGET;
     std::vector<Poly> quads;
     for (size_t f = 0; f < figs.size(); f++)
-        stroke_quads(quads, figs[f].data(), (INT)figs[f].size(), closed[f], w, pat, pen->dash_offset * w, pen->dash_cap, cull, budget);
+        stroke_quads(quads, figs[f].data(), (INT)figs[f].size(), closed[f], w, pat, pen, cull, budget);
     if (quads.empty()) return Ok;
     return fill_polys(g, quads, true, &pen->brush);
 }
@@ -528,7 +790,7 @@ GpStatus stroke_ring(GpGraphics *g, const GpPen *pen, REAL x, REAL y, REAL w, RE
 {
     GpMatrix dm = device_matrix(g);
     auto shape = ellipse ? ellipse_poly : rect_poly;
-    if (pen->dash_style != DashStyleSolid) return stroke_device(g, pen, { shape(dm, x, y, w, h) }, { true }, pen_width(g, pen, dm));
+    if (pen->dash_style != DashStyleSolid || (!ellipse && pen->join != LineJoinMiter)) return stroke_device(g, pen, { shape(dm, x, y, w, h) }, { true }, pen_width(g, pen, dm));
     REAL scale = sqrtf(fabsf(dm.m[0] * dm.m[3] - dm.m[1] * dm.m[2]));
     REAL hw = pen_width(g, pen, dm) / 2 / (scale > 0 ? scale : 1);   /* half the pen in world units */
     std::vector<Poly> ring{ shape(dm, x - hw, y - hw, w + 2 * hw, h + 2 * hw) };
@@ -920,6 +1182,112 @@ static WINAPI GpStatus tt_GdipSetPenDashCap197819(GpPen *p, INT c)
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetPenDashCap197819(GpPen *p, INT *c) { if (!p || !c) return InvalidParameter; *c = p->dash_cap; return Ok; }
+
+/* ---------------------------------------------------------------- line caps, joins and custom caps */
+static bool cap_ok(INT c) { return (c >= LineCapFlat && c <= LineCapTriangle) || (c >= LineCapNoAnchor && c <= LineCapArrowAnchor) || c == LineCapCustom; }
+static bool basic_cap(INT c) { return c >= LineCapFlat && c <= LineCapTriangle; }
+static bool join_ok(INT j) { return j >= LineJoinMiter && j <= LineJoinMiterClipped; }
+static WINAPI GpStatus tt_GdipSetPenLineCap197819(GpPen *p, INT start, INT end, INT dash)
+{
+    if (!p || !cap_ok(start) || !cap_ok(end) || (dash != DashCapFlat && dash != DashCapRound && dash != DashCapTriangle)) return InvalidParameter;
+    p->start_cap = start; p->end_cap = end; p->dash_cap = dash;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipSetPenStartCap(GpPen *p, INT c) { if (!p || !cap_ok(c)) return InvalidParameter; p->start_cap = c; return Ok; }
+static WINAPI GpStatus tt_GdipSetPenEndCap(GpPen *p, INT c) { if (!p || !cap_ok(c)) return InvalidParameter; p->end_cap = c; return Ok; }
+static WINAPI GpStatus tt_GdipGetPenStartCap(GpPen *p, INT *c) { if (!p || !c) return InvalidParameter; *c = p->start_cap; return Ok; }
+static WINAPI GpStatus tt_GdipGetPenEndCap(GpPen *p, INT *c) { if (!p || !c) return InvalidParameter; *c = p->end_cap; return Ok; }
+static WINAPI GpStatus tt_GdipSetPenLineJoin(GpPen *p, INT j) { if (!p || !join_ok(j)) return InvalidParameter; p->join = j; return Ok; }
+static WINAPI GpStatus tt_GdipGetPenLineJoin(GpPen *p, INT *j) { if (!p || !j) return InvalidParameter; *j = p->join; return Ok; }
+static WINAPI GpStatus tt_GdipSetPenMiterLimit(GpPen *p, REAL v)
+{
+    if (!p || isnan(v)) return InvalidParameter;
+    p->miter_limit = v < 1 ? 1 : v;   /* Windows' docs: a limit below 1 is 1 */
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetPenMiterLimit(GpPen *p, REAL *v) { if (!p || !v) return InvalidParameter; *v = p->miter_limit; return Ok; }
+static WINAPI GpStatus tt_GdipSetPenCustomStartCap(GpPen *p, GpCustomLineCap *c)
+{
+    if (!p || !c) return InvalidParameter;
+    p->custom_start = std::make_shared<const GpCustomLineCap>(*c);   /* the pen's own copy */
+    p->start_cap = LineCapCustom;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipSetPenCustomEndCap(GpPen *p, GpCustomLineCap *c)
+{
+    if (!p || !c) return InvalidParameter;
+    p->custom_end = std::make_shared<const GpCustomLineCap>(*c);
+    p->end_cap = LineCapCustom;
+    return Ok;
+}
+static GpStatus get_custom(const std::shared_ptr<const GpCustomLineCap> &have, GpCustomLineCap **out)
+{
+    *out = have ? new GpCustomLineCap(*have) : nullptr;   /* a copy the caller deletes; none set: NULL */
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetPenCustomStartCap(GpPen *p, GpCustomLineCap **c) { if (!p || !c) return InvalidParameter; return get_custom(p->custom_start, c); }
+static WINAPI GpStatus tt_GdipGetPenCustomEndCap(GpPen *p, GpCustomLineCap **c) { if (!p || !c) return InvalidParameter; return get_custom(p->custom_end, c); }
+static WINAPI GpStatus tt_GdipCreateCustomLineCap(GpPath *fill, GpPath *stroke, INT base, REAL inset, GpCustomLineCap **out)
+{
+    if (!out || (!fill && !stroke) || !basic_cap(base) || !isfinite(inset)) return InvalidParameter;
+    GpCustomLineCap *c = new GpCustomLineCap();
+    if (stroke) c->stroke = std::make_shared<const GpPath>(*stroke);
+    else c->fill = std::make_shared<const GpPath>(*fill);
+    c->base_cap = base; c->base_inset = inset;
+    *out = c;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipDeleteCustomLineCap(GpCustomLineCap *c) { if (!c) return InvalidParameter; delete c; return Ok; }
+static WINAPI GpStatus tt_GdipCloneCustomLineCap(GpCustomLineCap *c, GpCustomLineCap **out)
+{
+    if (!c || !out) return InvalidParameter;
+    *out = new GpCustomLineCap(*c);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetCustomLineCapType(GpCustomLineCap *c, INT *t) { if (!c || !t) return InvalidParameter; *t = c->type; return Ok; }
+static WINAPI GpStatus tt_GdipSetCustomLineCapStrokeCaps(GpCustomLineCap *c, INT start, INT end)
+{
+    if (!c || !basic_cap(start) || !basic_cap(end)) return InvalidParameter;
+    c->stroke_start = start; c->stroke_end = end;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetCustomLineCapStrokeCaps(GpCustomLineCap *c, INT *start, INT *end)
+{
+    if (!c || !start || !end) return InvalidParameter;
+    *start = c->stroke_start; *end = c->stroke_end;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipSetCustomLineCapStrokeJoin(GpCustomLineCap *c, INT j) { if (!c || !join_ok(j)) return InvalidParameter; c->stroke_join = j; return Ok; }
+static WINAPI GpStatus tt_GdipGetCustomLineCapStrokeJoin(GpCustomLineCap *c, INT *j) { if (!c || !j) return InvalidParameter; *j = c->stroke_join; return Ok; }
+static WINAPI GpStatus tt_GdipSetCustomLineCapBaseCap(GpCustomLineCap *c, INT b) { if (!c || !basic_cap(b)) return InvalidParameter; c->base_cap = b; return Ok; }
+static WINAPI GpStatus tt_GdipGetCustomLineCapBaseCap(GpCustomLineCap *c, INT *b) { if (!c || !b) return InvalidParameter; *b = c->base_cap; return Ok; }
+static WINAPI GpStatus tt_GdipSetCustomLineCapBaseInset(GpCustomLineCap *c, REAL v) { if (!c || !isfinite(v)) return InvalidParameter; c->base_inset = v; return Ok; }
+static WINAPI GpStatus tt_GdipGetCustomLineCapBaseInset(GpCustomLineCap *c, REAL *v) { if (!c || !v) return InvalidParameter; *v = c->base_inset; return Ok; }
+static WINAPI GpStatus tt_GdipSetCustomLineCapWidthScale(GpCustomLineCap *c, REAL v) { if (!c || !isfinite(v)) return InvalidParameter; c->width_scale = v; return Ok; }
+static WINAPI GpStatus tt_GdipGetCustomLineCapWidthScale(GpCustomLineCap *c, REAL *v) { if (!c || !v) return InvalidParameter; *v = c->width_scale; return Ok; }
+/* an adjustable arrow: its tip on the end point, height and width in pen widths. The line stops where the arrow is
+ * one pen wide (inset height / width), under a filled arrow, and ends in a triangle there (Windows' base cap). */
+static void arrow_update(GpCustomLineCap *c) { c->base_inset = c->arrow_w != 0 ? c->arrow_h / c->arrow_w : 0; }
+static WINAPI GpStatus tt_GdipCreateAdjustableArrowCap(REAL h, REAL w, BOOL fill, GpCustomLineCap **out)
+{
+    if (!out || !isfinite(h) || !isfinite(w)) return InvalidParameter;
+    GpCustomLineCap *c = new GpCustomLineCap();
+    c->type = CustomLineCapTypeAdjustableArrow;
+    c->base_cap = LineCapTriangle;
+    c->arrow_h = h; c->arrow_w = w; c->arrow_fill = fill != FALSE;
+    arrow_update(c);
+    *out = c;
+    return Ok;
+}
+static GpCustomLineCap *arrow(GpCustomLineCap *c) { return c && c->type == CustomLineCapTypeAdjustableArrow ? c : nullptr; }
+static WINAPI GpStatus tt_GdipSetAdjustableArrowCapHeight(GpCustomLineCap *c, REAL v) { if (!arrow(c) || !isfinite(v)) return InvalidParameter; c->arrow_h = v; arrow_update(c); return Ok; }
+static WINAPI GpStatus tt_GdipGetAdjustableArrowCapHeight(GpCustomLineCap *c, REAL *v) { if (!arrow(c) || !v) return InvalidParameter; *v = c->arrow_h; return Ok; }
+static WINAPI GpStatus tt_GdipSetAdjustableArrowCapWidth(GpCustomLineCap *c, REAL v) { if (!arrow(c) || !isfinite(v)) return InvalidParameter; c->arrow_w = v; arrow_update(c); return Ok; }
+static WINAPI GpStatus tt_GdipGetAdjustableArrowCapWidth(GpCustomLineCap *c, REAL *v) { if (!arrow(c) || !v) return InvalidParameter; *v = c->arrow_w; return Ok; }
+static WINAPI GpStatus tt_GdipSetAdjustableArrowCapMiddleInset(GpCustomLineCap *c, REAL v) { if (!arrow(c) || !isfinite(v)) return InvalidParameter; c->arrow_mid = v; return Ok; }
+static WINAPI GpStatus tt_GdipGetAdjustableArrowCapMiddleInset(GpCustomLineCap *c, REAL *v) { if (!arrow(c) || !v) return InvalidParameter; *v = c->arrow_mid; return Ok; }
+static WINAPI GpStatus tt_GdipSetAdjustableArrowCapFillState(GpCustomLineCap *c, BOOL f) { if (!arrow(c)) return InvalidParameter; c->arrow_fill = f != FALSE; return Ok; }
+static WINAPI GpStatus tt_GdipGetAdjustableArrowCapFillState(GpCustomLineCap *c, BOOL *f) { if (!arrow(c) || !f) return InvalidParameter; *f = c->arrow_fill; return Ok; }
 
 /* ---------------------------------------------------------------- fills and outlines */
 static GpStatus check(GpGraphics *g, const void *obj) { return g && obj ? Ok : InvalidParameter; }
@@ -1640,6 +2008,16 @@ TT_EXPORTS("gdiplus", gdiplus_draw,
     TT_X(GdipGetPenColor), TT_X(GdipSetPenColor), TT_X(GdipSetPenBrushFill), TT_X(GdipSetPenDashStyle), TT_X(GdipGetPenDashStyle),
     TT_X(GdipSetPenDashArray), TT_X(GdipGetPenDashArray), TT_X(GdipGetPenDashCount), TT_X(GdipSetPenDashOffset), TT_X(GdipGetPenDashOffset),
     TT_X(GdipSetPenDashCap197819), TT_X(GdipGetPenDashCap197819),
+    TT_X(GdipSetPenLineCap197819), TT_X(GdipSetPenStartCap), TT_X(GdipSetPenEndCap), TT_X(GdipGetPenStartCap), TT_X(GdipGetPenEndCap),
+    TT_X(GdipSetPenLineJoin), TT_X(GdipGetPenLineJoin), TT_X(GdipSetPenMiterLimit), TT_X(GdipGetPenMiterLimit),
+    TT_X(GdipSetPenCustomStartCap), TT_X(GdipSetPenCustomEndCap), TT_X(GdipGetPenCustomStartCap), TT_X(GdipGetPenCustomEndCap),
+    TT_X(GdipCreateCustomLineCap), TT_X(GdipDeleteCustomLineCap), TT_X(GdipCloneCustomLineCap), TT_X(GdipGetCustomLineCapType),
+    TT_X(GdipSetCustomLineCapStrokeCaps), TT_X(GdipGetCustomLineCapStrokeCaps), TT_X(GdipSetCustomLineCapStrokeJoin), TT_X(GdipGetCustomLineCapStrokeJoin),
+    TT_X(GdipSetCustomLineCapBaseCap), TT_X(GdipGetCustomLineCapBaseCap), TT_X(GdipSetCustomLineCapBaseInset), TT_X(GdipGetCustomLineCapBaseInset),
+    TT_X(GdipSetCustomLineCapWidthScale), TT_X(GdipGetCustomLineCapWidthScale), TT_X(GdipCreateAdjustableArrowCap),
+    TT_X(GdipSetAdjustableArrowCapHeight), TT_X(GdipGetAdjustableArrowCapHeight), TT_X(GdipSetAdjustableArrowCapWidth), TT_X(GdipGetAdjustableArrowCapWidth),
+    TT_X(GdipSetAdjustableArrowCapMiddleInset), TT_X(GdipGetAdjustableArrowCapMiddleInset), TT_X(GdipSetAdjustableArrowCapFillState),
+    TT_X(GdipGetAdjustableArrowCapFillState),
     TT_X(GdipGraphicsClear), TT_X(GdipFillRectangle), TT_X(GdipFillRectangleI), TT_X(GdipFillRectangles), TT_X(GdipFillRectanglesI),
     TT_X(GdipFillEllipse), TT_X(GdipFillEllipseI), TT_X(GdipFillPolygon), TT_X(GdipFillPolygonI), TT_X(GdipFillPolygon2), TT_X(GdipFillPolygon2I),
     TT_X(GdipDrawLine), TT_X(GdipDrawLineI), TT_X(GdipDrawLines), TT_X(GdipDrawLinesI), TT_X(GdipDrawPolygon), TT_X(GdipDrawPolygonI),

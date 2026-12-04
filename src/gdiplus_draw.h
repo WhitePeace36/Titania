@@ -68,6 +68,21 @@ struct GpBrush {
     GpPointF p1{}, p2{};      /* linear gradient: world points of colour 1 and colour 2 */
     INT wrap = WrapModeTile;
 };
+enum { LineCapFlat = 0, LineCapSquare = 1, LineCapRound = 2, LineCapTriangle = 3, LineCapNoAnchor = 0x10, LineCapSquareAnchor = 0x11,
+       LineCapRoundAnchor = 0x12, LineCapDiamondAnchor = 0x13, LineCapArrowAnchor = 0x14, LineCapCustom = 0xff };
+enum { LineJoinMiter, LineJoinBevel, LineJoinRound, LineJoinMiterClipped };
+enum { CustomLineCapTypeDefault, CustomLineCapTypeAdjustableArrow };
+struct GpPath;
+/* GdipCreateCustomLineCap / GdipCreateAdjustableArrowCap: the cap's figure in pen widths, +y along the line out of its
+ * end, the origin at the end point */
+struct GpCustomLineCap {
+    INT type = CustomLineCapTypeDefault;
+    std::shared_ptr<const GpPath> fill, stroke;   /* one of them (Windows ignores fill when both are given) */
+    INT base_cap = LineCapFlat, stroke_start = LineCapFlat, stroke_end = LineCapFlat, stroke_join = LineJoinMiter;
+    REAL base_inset = 0, width_scale = 1;
+    REAL arrow_h = 0, arrow_w = 0, arrow_mid = 0;   /* adjustable arrow */
+    bool arrow_fill = true;
+};
 struct GpPen {
     REAL width = 1;
     INT unit = UnitWorld;
@@ -75,6 +90,9 @@ struct GpPen {
     INT dash_style = DashStyleSolid, dash_cap = DashCapFlat;
     REAL dash_offset = 0;             /* in pen widths */
     std::vector<REAL> custom_dash;    /* GdipSetPenDashArray, in pen widths */
+    INT start_cap = LineCapFlat, end_cap = LineCapFlat, join = LineJoinMiter;
+    REAL miter_limit = 10;
+    std::shared_ptr<const GpCustomLineCap> custom_start, custom_end;   /* the pen's own copies (LineCapCustom) */
 };
 struct GpFontFamily { WCHAR name[32] = {}; };
 struct GpFont { GpFontFamily family; REAL size = 0; INT style = 0, unit = UnitPoint; };

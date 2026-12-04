@@ -1261,6 +1261,23 @@ static void test_long_polyline(void)
     printf("gdiplus: %d-point AA polyline in %.1f ms\n", N, ms);
     CHECK(ms < 1000);
     CHECK(pixel(b, 2, H / 2) >> 24);   /* the line starts at the middle left */
+    /* a smooth 100k-point curve with a wide round-join pen, two thirds of it outside the bitmap: the joins cost points in
+     * proportion to their turn and are skipped off the target (a whole disc each made this ~13M points) */
+    enum { N2 = 100000 };
+    PointF *p2 = malloc(N2 * sizeof *p2);
+    if (p2) {
+        for (int i = 0; i < N2; i++) { p2[i].X = -W + i * (3.f * W) / N2; p2[i].Y = H / 2 + 300 * sinf(i * 0.0005f); }
+        GdipSetPenWidth(pen, 40);
+        GdipSetPenLineJoin(pen, LineJoinRound);
+        QueryPerformanceCounter(&t0);
+        EXPECT(GdipDrawLines(g, pen, p2, N2), Ok);
+        QueryPerformanceCounter(&t1);
+        ms = (t1.QuadPart - t0.QuadPart) * 1000.0 / f.QuadPart;
+        printf("gdiplus: %d-point round-join polyline in %.1f ms\n", N2, ms);
+        CHECK(ms < 1500);
+        CHECK(pixel(b, W / 2, (INT)(H / 2 + 300 * sinf(N2 / 2 * 0.0005f))) >> 24);
+        free(p2);
+    }
     free(pts);
     GdipDeletePen(pen);
     GdipDeleteGraphics(g);
@@ -2097,6 +2114,288 @@ static BOOL vis(GpRegion *r, REAL x, REAL y)
     BOOL v = 2;
     EXPECT(GdipIsVisibleRegionPoint(r, x, y, NULL, &v), Ok);
     return v;
+}
+
+/* strokes pts with pen into a fresh transparent 64x64 bitmap */
+static GpBitmap *stroked(GpPen *pen, const GpPointF *pts, INT n)
+{
+    GpBitmap *b = new_bitmap(64, 64, PixelFormat32bppARGB);
+    GpGraphics *g = NULL;
+    if (!b) return NULL;
+    EXPECT(GdipGetImageGraphicsContext((GpImage *)b, &g), Ok);
+    EXPECT(GdipDrawLines(g, pen, pts, n), Ok);
+    GdipDeleteGraphics(g);
+    return b;
+}
+static BOOL ink(GpBitmap *b, INT x, INT y) { return b && pixel(b, x, y) == 0xff000000; }
+/* the pixels pts stroked with pen covers at each of k points (want[i]), reported per line */
+static void stroke_expect_(GpPen *pen, const GpPointF *pts, INT n, const INT (*xy)[3], INT k, int line)
+{
+    GpBitmap *b = stroked(pen, pts, n);
+    if (!b) return;
+    for (INT i = 0; i < k; i++)
+        if (ink(b, xy[i][0], xy[i][1]) != xy[i][2]) { printf("FAIL line %d: pixel (%d,%d) %s\n", line, xy[i][0], xy[i][1], xy[i][2] ? "not drawn" : "drawn"); fails++; }
+    GdipDisposeImage((GpImage *)b);
+}
+#define stroke_expect(pen, pts, n, xy) stroke_expect_(pen, pts, n, xy, (INT)(sizeof xy / sizeof xy[0]), __LINE__)
+
+static void test_caps_joins(void)
+{
+    GpPen *pen = NULL;
+    EXPECT(GdipCreatePen1(0xff000000, 8, UnitPixel, &pen), Ok);
+    if (!pen) return;
+    GpLineCap c = 99;
+    LineJoin j = 99;
+    REAL v = -1;
+    EXPECT(GdipGetPenStartCap(pen, &c), Ok);
+    CHECK(c == LineCapFlat);
+    EXPECT(GdipGetPenLineJoin(pen, &j), Ok);
+    CHECK(j == LineJoinMiter);
+    EXPECT(GdipGetPenMiterLimit(pen, &v), Ok);
+    CHECK(v == 10);
+    /* invalid values and arguments */
+    EXPECT(GdipSetPenStartCap(NULL, LineCapRound), InvalidParameter);
+    EXPECT(GdipSetPenStartCap(pen, 4), InvalidParameter);
+    EXPECT(GdipSetPenEndCap(pen, 0xf0), InvalidParameter);
+    EXPECT(GdipSetPenEndCap(pen, 0x15), InvalidParameter);
+    EXPECT(GdipSetPenEndCap(pen, -1), InvalidParameter);
+    EXPECT(GdipGetPenEndCap(pen, NULL), InvalidParameter);
+    EXPECT(GdipSetPenLineJoin(pen, 4), InvalidParameter);
+    EXPECT(GdipSetPenLineJoin(pen, -1), InvalidParameter);
+    EXPECT(GdipGetPenLineJoin(NULL, &j), InvalidParameter);
+    EXPECT(GdipSetPenLineCap197819(pen, LineCapRound, LineCapRound, 1), InvalidParameter);
+    EXPECT(GdipSetPenLineCap197819(pen, LineCapRound, 7, DashCapFlat), InvalidParameter);
+    EXPECT(GdipGetPenStartCap(pen, &c), Ok);
+    CHECK(c == LineCapFlat);   /* untouched by the failed calls */
+    EXPECT(GdipSetPenMiterLimit(pen, NAN), InvalidParameter);
+    EXPECT(GdipSetPenMiterLimit(pen, 0.25f), Ok);
+    EXPECT(GdipGetPenMiterLimit(pen, &v), Ok);
+    CHECK(v == 1);   /* below 1 is 1 */
+    EXPECT(GdipSetPenMiterLimit(pen, -1e30f), Ok);
+    EXPECT(GdipGetPenMiterLimit(pen, &v), Ok);
+    CHECK(v == 1);
+    EXPECT(GdipSetPenMiterLimit(pen, 10), Ok);
+
+    /* caps: a horizontal 8 px line from (16,32) to (48,32) */
+    GpPointF hl[2] = { { 16, 32 }, { 48, 32 } };
+    static const INT flat[][3] = { { 17, 32, 1 }, { 13, 32, 0 }, { 50, 32, 0 }, { 12, 28, 0 } };
+    stroke_expect(pen, hl, 2, flat);
+    EXPECT(GdipSetPenLineCap197819(pen, LineCapSquare, LineCapSquare, DashCapFlat), Ok);
+    EXPECT(GdipGetPenEndCap(pen, &c), Ok);
+    CHECK(c == LineCapSquare);
+    static const INT square[][3] = { { 13, 32, 1 }, { 13, 29, 1 }, { 10, 32, 0 }, { 50, 32, 1 }, { 51, 35, 1 }, { 53, 32, 0 } };
+    stroke_expect(pen, hl, 2, square);
+    EXPECT(GdipSetPenStartCap(pen, LineCapRound), Ok);
+    static const INT round[][3] = { { 13, 32, 1 }, { 13, 30, 1 }, { 13, 29, 0 }, { 10, 32, 0 } };
+    stroke_expect(pen, hl, 2, round);
+    EXPECT(GdipSetPenStartCap(pen, LineCapTriangle), Ok);
+    static const INT tri[][3] = { { 13, 32, 1 }, { 14, 31, 1 }, { 13, 30, 0 }, { 10, 32, 0 } };
+    stroke_expect(pen, hl, 2, tri);
+    /* anchors: centred on the end, larger than the pen */
+    EXPECT(GdipSetPenLineCap197819(pen, LineCapNoAnchor, LineCapRoundAnchor, DashCapFlat), Ok);
+    static const INT ranchor[][3] = { { 13, 32, 0 }, { 48, 38, 1 }, { 52, 37, 1 }, { 54, 32, 1 }, { 57, 32, 0 }, { 40, 38, 0 } };
+    stroke_expect(pen, hl, 2, ranchor);
+    EXPECT(GdipSetPenEndCap(pen, LineCapSquareAnchor), Ok);
+    static const INT sanchor[][3] = { { 52, 37, 1 }, { 48, 38, 0 }, { 54, 32, 0 }, { 40, 38, 0 } };
+    stroke_expect(pen, hl, 2, sanchor);
+    EXPECT(GdipSetPenEndCap(pen, LineCapDiamondAnchor), Ok);
+    static const INT danchor[][3] = { { 52, 37, 0 }, { 54, 32, 1 }, { 48, 38, 1 }, { 57, 32, 0 } };
+    stroke_expect(pen, hl, 2, danchor);
+    EXPECT(GdipSetPenEndCap(pen, LineCapArrowAnchor), Ok);
+    static const INT aanchor[][3] = { { 34, 39, 1 }, { 40, 38, 0 }, { 49, 32, 0 }, { 47, 32, 1 } };
+    stroke_expect(pen, hl, 2, aanchor);
+
+    /* joins: a right angle (16,16)-(48,16)-(48,48) */
+    EXPECT(GdipSetPenLineCap197819(pen, LineCapFlat, LineCapFlat, DashCapFlat), Ok);
+    GpPointF ra[3] = { { 16, 16 }, { 48, 16 }, { 48, 48 } };
+    static const INT jmiter[][3] = { { 51, 13, 1 }, { 50, 13, 1 }, { 49, 14, 1 } };
+    stroke_expect(pen, ra, 3, jmiter);
+    EXPECT(GdipSetPenLineJoin(pen, LineJoinBevel), Ok);
+    EXPECT(GdipGetPenLineJoin(pen, &j), Ok);
+    CHECK(j == LineJoinBevel);
+    static const INT jbevel[][3] = { { 51, 13, 0 }, { 50, 13, 0 }, { 49, 14, 1 } };
+    stroke_expect(pen, ra, 3, jbevel);
+    EXPECT(GdipSetPenLineJoin(pen, LineJoinRound), Ok);
+    static const INT jround[][3] = { { 51, 13, 0 }, { 50, 13, 1 }, { 49, 14, 1 } };
+    stroke_expect(pen, ra, 3, jround);
+    /* a spike (10,20)-(40,32)-(10,44): the miter is 2.69 pen widths long, its tip at x 50.8 */
+    GpPointF sp[3] = { { 10, 20 }, { 40, 32 }, { 10, 44 } };
+    static const INT smiter[][3] = { { 46, 31, 1 }, { 48, 31, 1 }, { 42, 31, 1 }, { 52, 31, 0 } };
+    static const INT sbevel[][3] = { { 46, 31, 0 }, { 42, 31, 0 }, { 40, 31, 1 } };
+    static const INT sround[][3] = { { 46, 31, 0 }, { 42, 31, 1 } };
+    static const INT sclip[][3] = { { 46, 31, 1 }, { 49, 31, 0 } };   /* cut 2 half widths (8 px) from the corner */
+    EXPECT(GdipSetPenLineJoin(pen, LineJoinMiter), Ok);
+    stroke_expect(pen, sp, 3, smiter);
+    EXPECT(GdipSetPenLineJoin(pen, LineJoinBevel), Ok);
+    stroke_expect(pen, sp, 3, sbevel);
+    EXPECT(GdipSetPenLineJoin(pen, LineJoinRound), Ok);
+    stroke_expect(pen, sp, 3, sround);
+    EXPECT(GdipSetPenLineJoin(pen, LineJoinMiterClipped), Ok);
+    stroke_expect(pen, sp, 3, smiter);   /* within the limit: a full miter */
+    EXPECT(GdipSetPenMiterLimit(pen, 2), Ok);
+    stroke_expect(pen, sp, 3, sbevel);   /* past it: bevelled */
+    EXPECT(GdipSetPenLineJoin(pen, LineJoinMiter), Ok);
+    stroke_expect(pen, sp, 3, sclip);    /* past it: the miter cut at the limit */
+    /* DrawRectangle uses the join too */
+    {
+        GpBitmap *b = new_bitmap(64, 64, PixelFormat32bppARGB);
+        GpGraphics *g = NULL;
+        EXPECT(GdipGetImageGraphicsContext((GpImage *)b, &g), Ok);
+        EXPECT(GdipSetPenLineJoin(pen, LineJoinBevel), Ok);
+        EXPECT(GdipDrawRectangle(g, pen, 16, 16, 32, 32), Ok);
+        CHECK(!ink(b, 13, 13) && ink(b, 15, 14) && ink(b, 30, 13) && ink(b, 51, 30));
+        EXPECT(GdipSetPenLineJoin(pen, LineJoinMiter), Ok);
+        EXPECT(GdipDrawRectangle(g, pen, 16, 16, 32, 32), Ok);
+        CHECK(ink(b, 13, 13) && ink(b, 51, 51));
+        GdipDeleteGraphics(g);
+        GdipDisposeImage((GpImage *)b);
+    }
+    EXPECT(GdipSetPenMiterLimit(pen, 10), Ok);
+
+    /* dashed: the line's own caps at its ends, the dash cap between dashes (4 px pen, dashes 12 on 4 off) */
+    GpPen *dp = NULL;
+    EXPECT(GdipCreatePen1(0xff000000, 4, UnitPixel, &dp), Ok);
+    EXPECT(GdipSetPenDashStyle(dp, DashStyleDash), Ok);
+    EXPECT(GdipSetPenLineCap197819(dp, LineCapRound, LineCapSquare, DashCapFlat), Ok);
+    GpPointF dl[2] = { { 8, 32 }, { 50, 32 } };   /* dashes [8,20] [24,36] [40,50]: ends mid-dash */
+    static const INT dcaps[][3] = { { 7, 32, 1 }, { 10, 32, 1 }, { 21, 32, 0 }, { 22, 32, 0 }, { 51, 32, 1 }, { 53, 32, 0 } };
+    stroke_expect(dp, dl, 2, dcaps);
+    EXPECT(GdipSetPenLineCap197819(dp, LineCapFlat, LineCapFlat, DashCapRound), Ok);
+    static const INT dround[][3] = { { 7, 32, 0 }, { 21, 32, 1 }, { 23, 32, 1 }, { 22, 30, 0 }, { 51, 32, 0 } };
+    stroke_expect(dp, dl, 2, dround);
+    GdipDeletePen(dp);
+
+    /* custom caps */
+    GpCustomLineCap *cc = (GpCustomLineCap *)0xdeadbeef, *got = NULL;
+    GpPath *rp = NULL, *lp = NULL;
+    EXPECT(GdipCreatePath(FillModeAlternate, &rp), Ok);
+    EXPECT(GdipAddPathRectangle(rp, -1, 0, 2, 2), Ok);   /* across the line +-1 pen width, 0..2 widths past the end */
+    EXPECT(GdipCreatePath(FillModeAlternate, &lp), Ok);
+    EXPECT(GdipAddPathLine(lp, -1, 1, 1, 1), Ok);         /* a bar across, one width past the end */
+    EXPECT(GdipCreateCustomLineCap(NULL, NULL, LineCapFlat, 0, &cc), InvalidParameter);
+    CHECK(cc == (GpCustomLineCap *)0xdeadbeef);
+    EXPECT(GdipCreateCustomLineCap(rp, NULL, LineCapFlat, 0, NULL), InvalidParameter);
+    EXPECT(GdipCreateCustomLineCap(rp, NULL, LineCapRoundAnchor, 0, &cc), InvalidParameter);
+    EXPECT(GdipCreateCustomLineCap(rp, NULL, LineCapCustom, 0, &cc), InvalidParameter);
+    EXPECT(GdipCreateCustomLineCap(rp, NULL, LineCapFlat, NAN, &cc), InvalidParameter);
+    EXPECT(GdipCreateCustomLineCap(rp, NULL, LineCapFlat, 1, &cc), Ok);
+    CustomLineCapType ct = 99;
+    EXPECT(GdipGetCustomLineCapType(cc, &ct), Ok);
+    CHECK(ct == CustomLineCapTypeDefault);
+    REAL arrow_v;
+    EXPECT(GdipGetAdjustableArrowCapHeight((GpAdjustableArrowCap *)cc, &arrow_v), InvalidParameter);   /* not an arrow */
+    EXPECT(GdipSetCustomLineCapBaseCap(cc, LineCapSquareAnchor), InvalidParameter);
+    EXPECT(GdipSetCustomLineCapStrokeCaps(cc, LineCapRound, LineCapArrowAnchor), InvalidParameter);
+    EXPECT(GdipSetCustomLineCapStrokeJoin(cc, 7), InvalidParameter);
+    EXPECT(GdipGetCustomLineCapBaseInset(cc, &v), Ok);
+    CHECK(v == 1);
+    EXPECT(GdipGetCustomLineCapWidthScale(cc, &v), Ok);
+    CHECK(v == 1);
+    EXPECT(GdipGetPenCustomEndCap(pen, &got), Ok);
+    CHECK(got == NULL);   /* none set */
+    EXPECT(GdipSetPenCustomEndCap(pen, NULL), InvalidParameter);
+    EXPECT(GdipSetPenCustomEndCap(pen, cc), Ok);
+    EXPECT(GdipGetPenEndCap(pen, &c), Ok);
+    CHECK(c == LineCapCustom);
+    EXPECT(GdipSetCustomLineCapBaseInset(cc, 0), Ok);   /* the pen has its own copy */
+    EXPECT(GdipDeleteCustomLineCap(cc), Ok);
+    EXPECT(GdipGetPenCustomEndCap(pen, &got), Ok);
+    CHECK(got != NULL);
+    EXPECT(GdipGetCustomLineCapBaseInset(got, &v), Ok);
+    CHECK(v == 1);
+    /* the rectangle covers x 48..64 of the line's end (8 px pen) and the line stops 8 px early (inset 1) */
+    static const INT cfill[][3] = { { 50, 35, 1 }, { 62, 28, 1 }, { 44, 32, 0 }, { 38, 32, 1 }, { 50, 23, 0 } };
+    stroke_expect(pen, hl, 2, cfill);
+    EXPECT(GdipSetCustomLineCapWidthScale(got, 0.5f), Ok);
+    EXPECT(GdipSetPenCustomEndCap(pen, got), Ok);
+    static const INT cscale[][3] = { { 50, 33, 1 }, { 57, 32, 0 }, { 50, 37, 0 }, { 42, 32, 1 }, { 45, 32, 0 } };
+    stroke_expect(pen, hl, 2, cscale);
+    GdipDeleteCustomLineCap(got);
+    got = NULL;
+    /* a stroke path: the bar drawn with the pen, 8 px past the end; both paths given: the fill is ignored */
+    EXPECT(GdipCreateCustomLineCap(rp, lp, LineCapFlat, 0, &cc), Ok);
+    EXPECT(GdipSetPenCustomEndCap(pen, cc), Ok);
+    GdipDeleteCustomLineCap(cc);
+    static const INT cstroke[][3] = { { 56, 25, 1 }, { 56, 38, 1 }, { 50, 26, 0 }, { 47, 32, 1 } };
+    stroke_expect(pen, hl, 2, cstroke);
+    /* a cloned pen keeps the custom cap */
+    GpPen *pc = NULL;
+    EXPECT(GdipClonePen(pen, &pc), Ok);
+    stroke_expect(pc, hl, 2, cstroke);
+    GdipDeletePen(pc);
+    /* an adjustable arrow: tip at the end, 3 x 3 pen widths (4 px pen: 12 px long, 12 px wide), filled */
+    GpAdjustableArrowCap *ac = NULL;
+    EXPECT(GdipCreateAdjustableArrowCap(3, 3, TRUE, NULL), InvalidParameter);
+    EXPECT(GdipCreateAdjustableArrowCap(NAN, 3, TRUE, &ac), InvalidParameter);
+    EXPECT(GdipCreateAdjustableArrowCap(3, 3, TRUE, &ac), Ok);
+    EXPECT(GdipGetCustomLineCapType((GpCustomLineCap *)ac, &ct), Ok);
+    CHECK(ct == CustomLineCapTypeAdjustableArrow);
+    BOOL fs = FALSE;
+    EXPECT(GdipGetAdjustableArrowCapFillState(ac, &fs), Ok);
+    CHECK(fs == TRUE);
+    EXPECT(GdipGetAdjustableArrowCapHeight(ac, &v), Ok);
+    CHECK(v == 3);
+    EXPECT(GdipGetAdjustableArrowCapMiddleInset(ac, &v), Ok);
+    CHECK(v == 0);
+    EXPECT(GdipGetCustomLineCapBaseCap((GpCustomLineCap *)ac, &c), Ok);
+    CHECK(c == LineCapTriangle);
+    EXPECT(GdipGetCustomLineCapBaseInset((GpCustomLineCap *)ac, &v), Ok);
+    CHECK(fabsf(v - 1) < 1e-6f);   /* height / width */
+    EXPECT(GdipSetAdjustableArrowCapWidth(ac, 6), Ok);
+    EXPECT(GdipGetCustomLineCapBaseInset((GpCustomLineCap *)ac, &v), Ok);
+    CHECK(fabsf(v - 0.5f) < 1e-6f);
+    EXPECT(GdipSetAdjustableArrowCapWidth(ac, 3), Ok);
+    GpPen *ap = NULL;
+    EXPECT(GdipCreatePen1(0xff000000, 4, UnitPixel, &ap), Ok);
+    EXPECT(GdipSetPenCustomEndCap(ap, (GpCustomLineCap *)ac), Ok);
+    GpPointF al[2] = { { 8, 32 }, { 40, 32 } };
+    static const INT carrow[][3] = { { 30, 36, 1 }, { 30, 38, 0 }, { 41, 32, 0 }, { 38, 32, 1 }, { 20, 32, 1 }, { 20, 35, 0 } };
+    stroke_expect(ap, al, 2, carrow);
+    /* dashed (12 on, 4 off): the arrow and its inset stay, also with the shortened end (38) in a gap (36..40); the
+     * dashes before it are still cut */
+    EXPECT(GdipSetPenDashStyle(ap, DashStyleDash), Ok);
+    GpPointF agap[2] = { { 8, 32 }, { 42, 32 } };
+    static const INT darrow[][3] = { { 31, 36, 1 }, { 33, 28, 1 }, { 40, 32, 1 }, { 22, 32, 0 }, { 14, 32, 1 }, { 43, 32, 0 } };
+    stroke_expect(ap, agap, 2, darrow);
+    /* a custom start cap too, the start shortened by its inset (4 px: the first dash 12..24) */
+    EXPECT(GdipSetPenCustomStartCap(ap, (GpCustomLineCap *)ac), Ok);
+    static const INT darrow2[][3] = { { 18, 36, 1 }, { 9, 32, 1 }, { 26, 32, 0 }, { 31, 36, 1 } };
+    stroke_expect(ap, agap, 2, darrow2);
+    GdipDeletePen(ap);
+    /* dashed anchors: drawn at the figure ends even where the pattern has a gap; a basic cap there stays flat */
+    EXPECT(GdipCreatePen1(0xff000000, 4, UnitPixel, &ap), Ok);
+    EXPECT(GdipSetPenDashStyle(ap, DashStyleDash), Ok);
+    EXPECT(GdipSetPenLineCap197819(ap, LineCapFlat, LineCapArrowAnchor, DashCapFlat), Ok);
+    GpPointF aend[2] = { { 8, 32 }, { 38, 32 } };   /* dashes 8..20, 24..36: the end in the gap */
+    static const INT danchor_end[][3] = { { 31, 35, 1 }, { 31, 28, 1 }, { 37, 32, 1 }, { 22, 32, 0 } };
+    stroke_expect(ap, aend, 2, danchor_end);
+    EXPECT(GdipSetPenDashOffset(ap, 3.5f), Ok);   /* 14 px into the pattern: the start in a gap (8..10) */
+    EXPECT(GdipSetPenLineCap197819(ap, LineCapRoundAnchor, LineCapRound, DashCapFlat), Ok);
+    GpPointF astart[2] = { { 8, 32 }, { 50, 32 } };   /* dashes 10..22, 26..38, 42..50 */
+    static const INT danchor_start[][3] = { { 8, 35, 1 }, { 5, 32, 1 }, { 24, 32, 0 }, { 51, 32, 1 } };
+    stroke_expect(ap, astart, 2, danchor_start);
+    EXPECT(GdipSetPenLineCap197819(ap, LineCapRound, LineCapRound, DashCapFlat), Ok);
+    static const INT dflat_start[][3] = { { 6, 32, 0 }, { 9, 32, 0 }, { 11, 32, 1 } };
+    stroke_expect(ap, astart, 2, dflat_start);
+    GdipDeletePen(ap);
+    GdipDeleteCustomLineCap((GpCustomLineCap *)ac);
+
+    /* extremes: a near reversal with a huge miter limit and a huge pen finish quickly and draw where they should */
+    EXPECT(GdipSetPenLineCap197819(pen, LineCapRound, LineCapRoundAnchor, DashCapFlat), Ok);
+    EXPECT(GdipSetPenMiterLimit(pen, 1e30f), Ok);
+    GpPointF rev[3] = { { 10, 32 }, { 40, 32 }, { 10, 32.001f } };
+    DWORD t0 = GetTickCount();
+    GpBitmap *b = stroked(pen, rev, 3);
+    CHECK(ink(b, 20, 32));
+    if (b) GdipDisposeImage((GpImage *)b);
+    GdipSetPenWidth(pen, 1e7f);
+    b = stroked(pen, hl, 2);
+    CHECK(ink(b, 0, 0) && ink(b, 63, 63));
+    if (b) GdipDisposeImage((GpImage *)b);
+    if (GetTickCount() - t0 > 3000) { printf("FAIL: extreme caps and joins took %lu ms\n", GetTickCount() - t0); fails++; }
+    GdipDeletePath(rp);
+    GdipDeletePath(lp);
+    GdipDeletePen(pen);
 }
 
 static void test_regions(void)
@@ -2994,6 +3293,7 @@ int main(void)
     test_path_ops();
     test_path_draw();
     test_dash();
+    test_caps_joins();
     test_regions();
     test_clip();
     test_bounded();
