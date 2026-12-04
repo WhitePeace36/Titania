@@ -110,8 +110,10 @@ static bool hidden_func(const char *n)
 typedef struct { VkStructureType sType; const void *pNext; VkFlags flags; void *hinstance; HWND hwnd; } VkWin32SurfaceCreateInfoKHR_;
 #define VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR_ ((VkStructureType)1000009000)
 
-static struct { VkSurfaceKHR surface; HWND hwnd; bool wayland, remote; } surfaces[256];
-static void surface_map(VkSurfaceKHR s, HWND h, bool wayland, bool remote = false) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (!surfaces[i].surface) { surfaces[i].surface = s; surfaces[i].hwnd = h; surfaces[i].wayland = wayland; surfaces[i].remote = remote; break; } pthread_mutex_unlock(&vk_lock); }
+/* wls: the wl_surface of a Wayland surface (the window's content subsurface or a sibling of it) */
+static struct { VkSurfaceKHR surface; HWND hwnd; bool wayland, remote; void *wls; } surfaces[256];
+static void surface_map(VkSurfaceKHR s, HWND h, void *wls, bool remote = false) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (!surfaces[i].surface) { surfaces[i].surface = s; surfaces[i].hwnd = h; surfaces[i].wayland = wls != NULL; surfaces[i].remote = remote; surfaces[i].wls = wls; break; } pthread_mutex_unlock(&vk_lock); }
+static void *surface_wls(VkSurfaceKHR s) { void *r = NULL; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { r = surfaces[i].wls; break; } pthread_mutex_unlock(&vk_lock); return r; }
 /* a surface on another process's window (xwindow.cpp): presented through Titania's own swapchains */
 static __attribute__((unused)) bool surface_is_remote(VkSurfaceKHR s) { bool r = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { r = surfaces[i].remote; break; } pthread_mutex_unlock(&vk_lock); return r; }
 static bool surface_is_wayland(VkSurfaceKHR s) { bool r = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { r = surfaces[i].wayland; break; } pthread_mutex_unlock(&vk_lock); return r; }
@@ -120,6 +122,7 @@ bool tt_vk_window_has_wayland_surface(HWND h) { bool r = false; pthread_mutex_lo
 static HWND surface_hwnd(VkSurfaceKHR s) { HWND h = NULL; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { h = surfaces[i].hwnd; break; } pthread_mutex_unlock(&vk_lock); return h; }
 static void surface_unmap(VkSurfaceKHR s) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) surfaces[i].surface = 0; pthread_mutex_unlock(&vk_lock); }
 
+static void wsi_top_changed(void);
 static WINAPI VkResult tt_vkCreateWin32SurfaceKHR(VkInstance inst, const VkWin32SurfaceCreateInfoKHR_ *info, const VkAllocationCallbacks *a, VkSurfaceKHR *out)
 {
     (void)a;
@@ -129,7 +132,7 @@ static WINAPI VkResult tt_vkCreateWin32SurfaceKHR(VkInstance inst, const VkWin32
         VkHeadlessSurfaceCreateInfoEXT ci = { VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT, NULL, 0 };
         PFN_vkCreateHeadlessSurfaceEXT f = (PFN_vkCreateHeadlessSurfaceEXT)host_gipa(inst, "vkCreateHeadlessSurfaceEXT");
         VkResult r = f ? f(inst, &ci, NULL, out) : VK_ERROR_EXTENSION_NOT_PRESENT;
-        if (r == VK_SUCCESS) surface_map(*out, info->hwnd, false, true);
+        if (r == VK_SUCCESS) surface_map(*out, info->hwnd, NULL, true);
         TT_TRACE("vkCreateWin32SurfaceKHR(hwnd=%p) -> another process's window, result %d\n", info->hwnd, r);
         return r;
     }
@@ -147,8 +150,9 @@ static WINAPI VkResult tt_vkCreateWin32SurfaceKHR(VkInstance inst, const VkWin32
         PFN_vkCreateHeadlessSurfaceEXT f = (PFN_vkCreateHeadlessSurfaceEXT)host_gipa(inst, "vkCreateHeadlessSurfaceEXT");
         r = f ? f(inst, &ci, NULL, out) : VK_ERROR_EXTENSION_NOT_PRESENT;
     }
-    if (r == VK_SUCCESS) surface_map(*out, info->hwnd, wls != NULL);
-    else if (wls) tt_wl_vulkan_surface_gone(w->wl);
+    if (r == VK_SUCCESS) surface_map(*out, info->hwnd, wls);
+    else if (wls) tt_wl_vulkan_surface_gone(w->wl, wls);
+    if (wls) wsi_top_changed();   /* a new content surface may be on top */
     TT_TRACE("vkCreateWin32SurfaceKHR(hwnd=%p) -> %s surface, result %d\n", info->hwnd, wls ? "wayland" : "headless", r);
     return r;
 }
@@ -207,11 +211,12 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceSurfaceCapabilities2
 static VKT_WINAPI void tt_vk_special_vkDestroySurfaceKHR(VkInstance i, VkSurfaceKHR s, const VkAllocationCallbacks *a)
 {
     (void)a;
-    bool wayland = s && surface_is_wayland(s);
-    tt_window *w = wayland ? tt_window_get(surface_hwnd(s)) : NULL;
+    void *wls = s ? surface_wls(s) : NULL;
+    tt_window *w = wls ? tt_window_get(surface_hwnd(s)) : NULL;
     surface_unmap(s);
     tt_real_vkDestroySurfaceKHR(i, s, NULL);
-    if (w && w->wl) tt_wl_vulkan_surface_gone(w->wl);   /* the content surface has no presenter of ours any more */
+    if (w && w->wl) tt_wl_vulkan_surface_gone(w->wl, wls);   /* its wl_surface has no presenter of ours any more */
+    if (wls) wsi_top_changed();
 }
 
 /* ------------------------------------------------------------------ debug callbacks (ms_abi -> host) */
@@ -465,70 +470,93 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetCalibratedTimestampsEXT(VkDevice d
 { return calibrated_timestamps(tt_real_vkGetCalibratedTimestampsEXT, dev, n, info, ts, dev_max); }
 
 /* ------------------------------------------------------------------ swapchains on another process's window */
-/* One swapchain per window (bug 266, BattleBit). Every VkSurfaceKHR on a window is the same
- * wl_surface (its content subsurface), and Mesa's Wayland WSI (25.x on) gives each swapchain its own
- * wp_fifo_v1, wp_commit_timer_v1 and (IMMEDIATE) wp_tearing_control_v1 on that surface. It counts
- * swapchains per VkSurfaceKHR only, so a second VkSurfaceKHR on the window (a second D3D swapchain
- * or device: DXVK makes a surface per presenter) got a second fifo object while the first swapchain
- * lived: the compositor's protocol error already_exists ended the program's Wayland connection.
- * Such a swapchain is refused with VK_ERROR_SURFACE_LOST_KHR: DXVK then makes a new surface and tries
- * again with every Present (DXGI_STATUS_OCCLUDED meanwhile), so a D3D game whose old swapchain is
- * not released yet keeps running and shows the new one once it is; VK_ERROR_NATIVE_WINDOW_IN_USE_KHR,
- * what a Windows Vulkan driver says, turns into E_FAIL from Present there, where D3D on Windows shows
- * both (blt model). A second swapchain on the same VkSurfaceKHR stays NATIVE_WINDOW_IN_USE (Mesa's
- * answer too). Retiring a swapchain (oldSwapchain, from any surface on the window) hands the window
- * over: Mesa destroys the old one's objects before making the new ones (Mesa 26.3 releases the
- * surface's syncobj and colour-management objects with it too, checked on KWin). Only local Wayland
- * swapchains are counted: a remote one has its own channel and no Mesa objects on our surface. */
-static struct wsi_chain { VkSwapchainKHR sc; VkDevice dev; VkSurfaceKHR surface; HWND hwnd; bool retired, told; } wsi_chains[64];
-/* held across the driver's create and destroy: one change per window at a time, and a handle value the
- * driver reuses right after a destroy is never wiped by that destroy's clean-up. shortcut: process-wide,
- * so a compositor stall in one window's create holds up the others; per-window reservation if that shows. */
+/* Swapchains on this process's windows (bugs 266, 282). Every Wayland VkSurfaceKHR has a wl_surface of
+ * its own: the window's content subsurface, or a sibling of it while another VkSurfaceKHR holds that
+ * (wayland_popup.cpp), because Mesa's Wayland WSI (25.x on) gives each swapchain a wp_fifo_v1,
+ * wp_commit_timer_v1 and (IMMEDIATE) wp_tearing_control_v1 on its surface, counts swapchains per
+ * VkSurfaceKHR only, and some versions keep a syncobj object per VkSurfaceKHR until it is destroyed: two
+ * VkSurfaceKHRs on one wl_surface were the protocol error already_exists that ended the program's
+ * Wayland connection (bug 266). So a second D3D swapchain or device on a window (DXVK makes a surface
+ * per presenter; Unity keeps its first swapchain alive after a display-mode switch, bug 282) presents
+ * at once, like D3D's blt model on Windows: the subsurface that presents last is on top. A second
+ * swapchain on the same VkSurfaceKHR is VK_ERROR_NATIVE_WINDOW_IN_USE_KHR (Mesa's and a Windows
+ * driver's answer) unless it retires the first (oldSwapchain). Only local Wayland swapchains are
+ * counted: a remote one has its own channel and no Mesa objects on our surfaces. */
+static struct wsi_chain { VkSwapchainKHR sc; VkDevice dev; VkSurfaceKHR surface; HWND hwnd; void *wls; bool retired; } wsi_chains[64];
+/* short holds only, never across the driver's create or destroy (a Mesa roundtrip a present of another
+ * swapchain would wait for): a create reserves its slot as WSI_PENDING first, a destroy frees its slot
+ * before the driver may hand the handle out again */
 static pthread_mutex_t wsi_lock = PTHREAD_MUTEX_INITIALIZER;
-/* under wsi_lock: the live swapchain that owns hwnd's surface, other than `old` (NULL: none) */
-static wsi_chain *wsi_owner(HWND hwnd, VkDevice dev, VkSwapchainKHR old)
+static const VkSwapchainKHR WSI_PENDING = (VkSwapchainKHR)~0ull;
+/* the swapchain whose wl_surface went on top at its last present: presenting it again changes nothing,
+ * one relaxed load per frame. The slow path (wsi_presenting) runs under wsi_lock, and every change of a
+ * window's content surfaces (a Vulkan surface or swapchain made or destroyed) clears it under wsi_lock. */
+static VkSwapchainKHR wsi_top_sc;
+static void wsi_top_changed(void) { tt::ScopedLock l(wsi_lock); __atomic_store_n(&wsi_top_sc, (VkSwapchainKHR)0, __ATOMIC_RELAXED); }
+/* under wsi_lock: the live swapchain on `surface` other than `old` (NULL: none) */
+static wsi_chain *wsi_owner(VkSurfaceKHR surface, VkDevice dev, VkSwapchainKHR old)
 {
     for (auto &c : wsi_chains)
-        if (c.sc && c.hwnd == hwnd && !c.retired && !(old && c.sc == old && c.dev == dev)) return &c;
+        if (c.sc && c.surface == surface && !c.retired && !(old && c.sc == old && c.dev == dev)) return &c;
     return NULL;
 }
 /* vkCreateSwapchainKHR on a window of this process (both architectures) */
 static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, VkSwapchainKHR *out)
 {
-    if (!surface_is_wayland(ci->surface)) return tt_real_vkCreateSwapchainKHR(dev, ci, NULL, out);
+    void *wls = surface_wls(ci->surface);
+    if (!wls) return tt_real_vkCreateSwapchainKHR(dev, ci, NULL, out);
     HWND hwnd = surface_hwnd(ci->surface);
-    tt::ScopedLock l(wsi_lock);
-    if (wsi_chain *o = wsi_owner(hwnd, dev, ci->oldSwapchain)) {
-        VkResult r = o->surface == ci->surface ? VK_ERROR_NATIVE_WINDOW_IN_USE_KHR : VK_ERROR_SURFACE_LOST_KHR;
-        TT_TRACE("vkCreateSwapchainKHR(surface %#llx, hwnd %p): swapchain %#llx (surface %#llx) owns the window -> %d\n",
-                 (unsigned long long)ci->surface, hwnd, (unsigned long long)o->sc, (unsigned long long)o->surface, r);
-        /* once per owner, without TITANIA_DEBUG: the window shows the owner's last frame until it goes */
-        if (!o->told) {
-            o->told = true;
-            tt_log("vulkan: a second presenter on window %p waits for swapchain %#llx to be released (one swapchain per window)\n", hwnd, (unsigned long long)o->sc);
+    wsi_chain *slot = NULL;
+    {
+        tt::ScopedLock l(wsi_lock);
+        if (wsi_chain *o = wsi_owner(ci->surface, dev, ci->oldSwapchain)) {
+            TT_TRACE("vkCreateSwapchainKHR(surface %#llx, hwnd %p): swapchain %#llx owns the surface -> NATIVE_WINDOW_IN_USE\n",
+                     (unsigned long long)ci->surface, hwnd, (unsigned long long)o->sc);
+            return VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
         }
-        return r;
+        /* the old swapchain is retired whether or not the new one is made (Vulkan spec) */
+        if (ci->oldSwapchain)
+            for (auto &c : wsi_chains) if (c.sc == ci->oldSwapchain && c.dev == dev) c.retired = true;
+        /* (a leaked swapchain's slot is reused once its window goes) */
+        for (auto &c : wsi_chains) if (!c.sc || (c.sc != WSI_PENDING && !tt_window_get(c.hwnd))) { slot = &c; break; }
+        if (slot) *slot = { WSI_PENDING, dev, ci->surface, hwnd, wls, false };
+        else tt_log("vulkan: more than %zu Wayland swapchains: not tracked (no stacking on present)\n", sizeof wsi_chains / sizeof wsi_chains[0]);
     }
     VkResult r = tt_real_vkCreateSwapchainKHR(dev, ci, NULL, out);
-    /* the old swapchain is retired whether or not the new one was made (Vulkan spec) */
-    if (ci->oldSwapchain)
-        for (auto &c : wsi_chains) if (c.sc == ci->oldSwapchain && c.dev == dev) c.retired = true;
-    if (r == VK_SUCCESS) {
-        wsi_chain *slot = NULL;
-        for (auto &c : wsi_chains) if (!c.sc || !tt_window_get(c.hwnd)) { slot = &c; break; }   /* a leaked swapchain keeps its Mesa objects (the window stays taken) until the window goes */
-        if (slot) *slot = { *out, dev, ci->surface, hwnd, false, false };
-        else tt_log("vulkan: more than %zu Wayland swapchains: window ownership not tracked\n", sizeof wsi_chains / sizeof wsi_chains[0]);
-    }
-    TT_TRACE("vkCreateSwapchainKHR(surface %#llx, hwnd %p, old %#llx, mode %d) -> %d, swapchain %#llx owns the window\n", (unsigned long long)ci->surface,
+    if (slot) { tt::ScopedLock l(wsi_lock); slot->sc = r == VK_SUCCESS ? *out : VK_NULL_HANDLE; }
+    TT_TRACE("vkCreateSwapchainKHR(surface %#llx, hwnd %p, old %#llx, mode %d) -> %d, swapchain %#llx\n", (unsigned long long)ci->surface,
              hwnd, (unsigned long long)ci->oldSwapchain, ci->presentMode, r, r == VK_SUCCESS ? (unsigned long long)*out : 0ull);
     return r;
 }
-/* vkDestroySwapchainKHR of a swapchain on a window of this process: the window is free */
+/* vkDestroySwapchainKHR of a swapchain on a window of this process */
 static void wsi_destroy_swapchain(VkDevice dev, VkSwapchainKHR s)
 {
-    tt::ScopedLock l(wsi_lock);
+    if (s) {
+        tt::ScopedLock l(wsi_lock);
+        for (auto &c : wsi_chains) if (c.sc == s && c.dev == dev) c = {};
+        __atomic_store_n(&wsi_top_sc, (VkSwapchainKHR)0, __ATOMIC_RELAXED);
+    }
     tt_real_vkDestroySwapchainKHR(dev, s, NULL);
-    if (s) for (auto &c : wsi_chains) if (c.sc == s && c.dev == dev) c = {};
+}
+/* vkQueuePresentKHR while some window has more than one Vulkan surface: each presenting swapchain's
+ * wl_surface goes on top of its window's content surfaces (a no-op when it is there already) */
+static __attribute__((noinline)) void wsi_presenting(const VkPresentInfoKHR *pi)
+{
+    tt::ScopedLock l(wsi_lock);   /* (rare: a presenter change; also orders the wsi_top_sc store after the raise) */
+    for (uint32_t i = 0; i < pi->swapchainCount; i++) {
+        HWND hwnd = NULL; void *wls = NULL;
+        for (auto &c : wsi_chains) if (c.sc == pi->pSwapchains[i]) { hwnd = c.hwnd; wls = c.wls; break; }
+        tt_window *w = wls ? tt_window_get(hwnd) : NULL;
+        if (w && w->wl) tt_wl_vulkan_presented(w->wl, wls);
+    }
+    if (pi->swapchainCount == 1) __atomic_store_n(&wsi_top_sc, pi->pSwapchains[0], __ATOMIC_RELAXED);
+}
+/* the present hot path: nothing unless some window has several Vulkan surfaces and this present is not
+ * the last one's again */
+static inline void wsi_present_check(const VkPresentInfoKHR *pi)
+{
+    if (__builtin_expect(tt_wl_vulkan_stacked(), 0) &&
+        !(pi->swapchainCount == 1 && pi->pSwapchains[0] == __atomic_load_n(&wsi_top_sc, __ATOMIC_RELAXED))) wsi_presenting(pi);
 }
 #ifndef __x86_64__   /* 64-bit: the same through the remote-swapchain wrappers below */
 static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, const VkAllocationCallbacks *a, VkSwapchainKHR *out)
@@ -540,6 +568,11 @@ static VKT_WINAPI void tt_vk_special_vkDestroySwapchainKHR(VkDevice dev, VkSwapc
 {
     (void)a;
     wsi_destroy_swapchain(dev, s);
+}
+static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *pi)
+{
+    wsi_present_check(pi);
+    return tt_real_vkQueuePresentKHR(q, pi);
 }
 #endif
 
@@ -1119,6 +1152,7 @@ const void *slice_present_chain(const void *chain, const std::vector<uint32_t> &
 }
 static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *pi)
 {
+    wsi_present_check(pi);
     if (!__atomic_load_n(&nremote, __ATOMIC_ACQUIRE)) return tt_real_vkQueuePresentKHR(q, pi);
     rswap *first = NULL;
     for (uint32_t i = 0; i < pi->swapchainCount && !first; i++) first = rswap_of(pi->pSwapchains[i]);

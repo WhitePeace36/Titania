@@ -1053,24 +1053,40 @@ wayland_tests() {  # compositor-label
     run "vkclear vsync off with TITANIA_ALLOW_TEARING=1 (the WSI owns tearing-control)" "TEARING OK" \
         sh -c "out=\$(TITANIA_ALLOW_TEARING=1 ../titania vkclear.exe 120 immediate 2>&1); printf '%s\n' \"\$out\"; printf '%s\n' \"\$out\" | grep -q 'VKCLEAR OK' && ! printf '%s\n' \"\$out\" | grep -q -i 'connection lost\|tearing controller' && echo TEARING OK"
     # bug 266 (BattleBit): a second swapchain on a window (another VkSurfaceKHR or device) got a second
-    # wp_fifo_v1 from Mesa's WSI on the window's one wl_surface: protocol error already_exists ended the program
-    # a refused presenter is logged without TITANIA_DEBUG, once per owning swapchain (else a frozen picture says
-    # nothing): vkwsi is refused six times by three owners
-    run "vkwsi: one swapchain per window (second surface/device refused, never a second wp_fifo_v1; oldSwapchain hand-over, resize)" "VKWSI DONE" \
-        sh -c "out=\$(TITANIA_ALLOW_TEARING=1 ../titania vkwsi.exe 2>&1); printf '%s\n' \"\$out\"; w=\$(printf '%s\n' \"\$out\" | grep -c 'second presenter on window .* waits for swapchain'); printf '%s\n' \"\$out\" | grep -q 'VKWSI SKIP' || { [ \"\$w\" = 3 ] && printf '%s\n' \"\$out\" | grep -q 'VKWSI OK'; } && ! printf '%s\n' \"\$out\" | grep -q -i 'connection lost' && echo VKWSI DONE"
+    # wp_fifo_v1 from Mesa's WSI on the window's one wl_surface: protocol error already_exists ended the program;
+    # bug 282: refusing it left the game's window black. Each VkSurfaceKHR has its own content subsurface now
+    run "vkwsi: several swapchains on one window (own subsurfaces, never a second wp_fifo_v1; oldSwapchain hand-over, resize)" "VKWSI DONE" \
+        sh -c "out=\$(TITANIA_ALLOW_TEARING=1 TITANIA_TEST_HOOKS=1 ../titania vkwsi.exe 2>&1); printf '%s\n' \"\$out\"; printf '%s\n' \"\$out\" | grep -q 'VKWSI OK\|VKWSI SKIP' && ! printf '%s\n' \"\$out\" | grep -q -i 'connection lost' && echo VKWSI DONE"
     # the same with a non-sRGB colour space: Mesa adds a wp_color_management_surface_v1 (one per wl_surface) where
     # the compositor has colour management (KWin), and a wp_linux_drm_syncobj_surface_v1 with explicit sync
-    run "vkwsi: one swapchain per window, non-sRGB colour space (colour-management and syncobj surface objects)" "VKWSI DONE" \
+    run "vkwsi: several swapchains on one window, non-sRGB colour space (colour-management and syncobj surface objects)" "VKWSI DONE" \
         sh -c "out=\$(../titania vkwsi.exe hdr 2>&1); printf '%s\n' \"\$out\"; printf '%s\n' \"\$out\" | grep -q 'VKWSI OK\|VKWSI SKIP' && ! printf '%s\n' \"\$out\" | grep -q -i 'connection lost' && echo VKWSI DONE"
+    # bug 282: the second surface's frames are on screen while the first swapchain lives (green), and the
+    # first one's again once it presents (blue: the latest presenter is raised)
+    if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null; then
+        sd=$(mktemp -d)
+        (cd $T && exec ../titania vkwsi.exe shot >"$sd/out" 2>&1) & gp=$!
+        for n in 1 2; do
+            i=0; while [ $i -lt 600 ] && kill -0 $gp 2>/dev/null && ! grep -q "VKWSI SHOWN $n" "$sd/out"; do sleep 0.1; i=$((i+1)); done
+            sleep 0.5; mkdir "$sd/$n"; (cd "$sd/$n" && weston-screenshooter >/dev/null 2>&1)
+        done
+        wait $gp
+        p1=$(ls "$sd"/1/*.png 2>/dev/null | head -1); p2=$(ls "$sd"/2/*.png 2>/dev/null | head -1)
+        if grep -q 'VKWSI SKIP' "$sd/out"; then skip "vkwsi: second surface on screen" "no Vulkan presentation"
+        elif [ -n "$p1" ] && [ -n "$p2" ]; then
+            run "vkwsi: a second surface's swapchain on screen while the first lives, then the first again (bug 282)" "^ok" \
+                sh -c "cat '$sd/out'; grep -q 'VKWSI OK' '$sd/out' && python3 ../../gen/png_colors.py '$p1' 00ff00:20000 && ! python3 ../../gen/png_colors.py '$p1' ff0000:2000 && python3 ../../gen/png_colors.py '$p2' 0000ff:20000 && ! python3 ../../gen/png_colors.py '$p2' 00ff00:2000 && echo ok"
+        else skip "vkwsi: second surface on screen" "weston-screenshooter failed"; fi
+        rm -rf "$sd"
+    fi
     # Chromium's GPU process presents into the browser's window: swapchains on another process's HWND (64-bit)
     [ "$B" = build ] && remote_tests
     if have_dll d3d11.dll && have_dll dxgi.dll; then
         run_dxvk "d3d11clear (DXVK d3d11+dxgi)" "D3D11 OK" env DXVK_LOG_PATH="$DXLOG" ../titania d3d11clear.exe 60
         run_dxvk "d3d11clear vsync off (sync interval 0)" "D3D11 OK" env DXVK_LOG_PATH="$DXLOG" ../titania d3d11clear.exe 300 0 ${WL_UNPACED:+unpaced}
         # bug 266 (BattleBit): a second device + swapchain on the window while the first lives ended the
-        # program (Wayland protocol error, a second wp_fifo_v1 on one surface). DXVK logs the refused
-        # Vulkan swapchain (VK_ERROR_SURFACE_LOST_KHR) as an error and retries: plain run, not run_dxvk
-        run "d3d11clear: two devices and swapchains on one window (bug 266)" "D3D11 TWO DONE" \
+        # program (Wayland protocol error, a second wp_fifo_v1 on one surface); both present now (bug 282)
+        run "d3d11clear: two devices and swapchains on one window (bugs 266, 282)" "D3D11 TWO DONE" \
             sh -c "out=\$(../titania d3d11clear.exe 30 1 two 2>&1); printf '%s\n' \"\$out\"; printf '%s\n' \"\$out\" | grep -q 'D3D11 TWO OK' && ! printf '%s\n' \"\$out\" | grep -q -i 'connection lost' && echo D3D11 TWO DONE"
         run_dxvk "dcomp (DirectComposition: devices, targets, visual trees, surfaces, a composition swapchain shown in a window, paced)" "DCOMP OK" env DXVK_LOG_PATH="$DXLOG" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania dcomp.exe
         run "dcomp: TITANIA_DCOMP=0 turns DirectComposition off (E_NOTIMPL)" "DCOMP OFF OK" env TITANIA_DCOMP=0 TITANIA_STRICT=1 ../titania dcomp.exe off

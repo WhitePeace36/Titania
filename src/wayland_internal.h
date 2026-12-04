@@ -72,6 +72,11 @@ struct tt_wl_window {
     int local_presenters = 0;   /* Vulkan surfaces and GL on vk_surface: they own its syncobj object */
     int wsi_surfaces = 0;       /* Vulkan surfaces on vk_surface: their WSI (Mesa) owns its fifo, commit timer and tearing objects */
     struct dmabuf_fb *content_fb = NULL;   /* linux-dmabuf feedback for vk_surface (frames of other processes) */
+    /* further Vulkan surfaces while one holds vk_surface (a second D3D swapchain, bug 282): sibling content
+     * subsurfaces with vk_surface's placement and no input. z: stacking order (the highest on top; vk_z is
+     * vk_surface's); the latest presenter is raised (tt_wl_vulkan_presented) */
+    struct vk_extra { struct wl_surface *s; struct wl_subsurface *sub; struct wp_viewport *vp; uint32_t z; struct vk_extra *next; } *vk_extras;
+    uint32_t vk_z, vk_z_next;
     struct wl_buffer *bg;
     int app_w, app_h;       /* client size as the application sees it */
     int surf_w, surf_h;     /* logical size of the surface on screen */
@@ -249,7 +254,7 @@ struct tt_wl_state {
  * asks again whenever the previous request completes, so a presenting game keeps the vblank
  * timing phase-locked. A request ends with presented or discarded (also when its surface goes):
  * the listener frees it, the window struct is never freed (see tt_wl_destroy). */
-struct pres_req { struct tt_wl_window *ww; bool content; struct wl_output *out; };
+struct pres_req { struct tt_wl_window *ww; bool content; struct wl_output *out; struct wl_surface *s; };   /* s: compared only (may be gone) */
 /* ------------------------------------------------------------------ attention (FlashWindow)
  * Asking for activation with a token that carries no input serial is how a Wayland client asks for
  * attention: the compositor does not raise the window, it marks it as demanding attention (the
@@ -334,6 +339,8 @@ extern const struct wl_surface_listener surface_listener;
 void update_inhibit(struct tt_wl_window *ww);
 void update_lock(void);
 void update_vk_viewport(struct tt_wl_window *ww);
+struct wl_surface *top_content(struct tt_wl_window *ww);
+void attach_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra *x);
 void warp_dispatch(void);
 void warp_forget(struct tt_wl_window *ww);
 extern const struct xdg_wm_base_listener wm_base_listener;

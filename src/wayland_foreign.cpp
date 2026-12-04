@@ -411,7 +411,7 @@ bool tt_wl_embed_place(struct tt_wl_embed *e, tt_window *top, RECT pos, RECT vis
         if (e->sub) wl_subsurface_destroy(e->sub);
         e->sub = wl_subcompositor_get_subsurface(wl.subcompositor, e->surface, ww->surface);
         wl_subsurface_set_desync(e->sub);
-        if (ww->vk_surface) wl_subsurface_place_above(e->sub, ww->vk_surface);
+        if (ww->vk_surface) wl_subsurface_place_above(e->sub, top_content(ww));
         e->parent = ww->surface; e->parent_serial = ww->surf_serial;
         e->px = e->py = INT_MIN;
         e->gen++;

@@ -181,7 +181,10 @@ void  tt_wl_set_maximized(struct tt_wl_window *ww, bool max);
 void  tt_wl_set_minimized(struct tt_wl_window *ww);
 void  tt_wl_set_decorated(struct tt_wl_window *ww, bool deco);
 void *tt_wl_vulkan_surface(struct tt_wl_window *ww, void **display);   /* returns wl_surface* for VK_KHR_wayland_surface */
-void  tt_wl_vulkan_surface_gone(struct tt_wl_window *ww);            /* that Vulkan surface is destroyed */
+void  tt_wl_vulkan_surface_gone(struct tt_wl_window *ww, void *wls);  /* that Vulkan surface (its wl_surface) is destroyed */
+extern int tt_wl_wsi_extras;   /* wayland_popup.cpp: further Vulkan surfaces on windows of the process */
+static inline bool tt_wl_vulkan_stacked(void) { return __atomic_load_n(&tt_wl_wsi_extras, __ATOMIC_RELAXED) != 0; }   /* present hot path: inline */
+void  tt_wl_vulkan_presented(struct tt_wl_window *ww, void *wls);     /* a swapchain on wls presents: it goes on top */
 void *tt_wl_content_surface(struct tt_wl_window *ww, void **display);  /* the same surface for Titania's own presenters (EGL, other processes' frames) */
 void  tt_wl_set_cursor_shape(int idc);          /* IDC_* id, 0 = hidden */
 void  tt_wl_pointer_lock(bool lock);            /* relative mode for mouse-look */

@@ -216,11 +216,19 @@ static int replace_surface(struct tt_wl_window *ww)
      * below), so what hangs off it stays valid: the linux-drm-syncobj-v1 object and dmabuf feedback
      * for other processes' frames, tearing control, a WSI's own objects */
     if (ww->vk_sub) { wl_subsurface_destroy(ww->vk_sub); ww->vk_sub = NULL; }
+    for (auto *x = ww->vk_extras; x; x = x->next) if (x->sub) { wl_subsurface_destroy(x->sub); x->sub = NULL; }
     create_surfaces(ww);
-    if (ww->surface && ww->vk_surface) {
-        ww->vk_sub = wl_subcompositor_get_subsurface(wl.subcompositor, ww->vk_surface, ww->surface);
-        wl_subsurface_set_position(ww->vk_sub, ww->vk_x, ww->vk_y);
-        wl_subsurface_set_desync(ww->vk_sub);
+    /* the content surfaces again in their stacking order (each new subsurface goes on top) */
+    for (int64_t done = -1; ww->surface && ww->vk_surface;) {
+        tt_wl_window::vk_extra *low = NULL;
+        for (auto *x = ww->vk_extras; x; x = x->next) if (x->z > done && (!low || x->z < low->z)) low = x;
+        if (!ww->vk_sub && ww->vk_z > done && (!low || ww->vk_z < low->z)) {
+            ww->vk_sub = wl_subcompositor_get_subsurface(wl.subcompositor, ww->vk_surface, ww->surface);
+            wl_subsurface_set_position(ww->vk_sub, ww->vk_x, ww->vk_y);
+            wl_subsurface_set_desync(ww->vk_sub);
+            done = ww->vk_z;
+        } else if (low) { attach_extra(ww, low); done = low->z; }
+        else break;
     }
     if (wl.idle_inhibitor && wl.inhibit_surface == old) {
         zwp_idle_inhibitor_v1_destroy(wl.idle_inhibitor);
@@ -286,6 +294,7 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
     if (w && (lost & 2)) tt_user_on_focus(w, false);
 }
 
+static void destroy_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra *x);
 void tt_wl_destroy(struct tt_wl_window *ww)
 {
     if (!ww) return;
@@ -323,6 +332,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     dmabuf_fb_end(ww->content_fb);
     if (ww->vk_viewport) wp_viewport_destroy(ww->vk_viewport);
     if (ww->vk_sub) wl_subsurface_destroy(ww->vk_sub);
+    while (ww->vk_extras) destroy_extra(ww, ww->vk_extras);
     /* vk_surface belongs to the Vulkan swapchain's lifetime; destroyed with the window */
     if (ww->vk_surface) wl_surface_destroy(ww->vk_surface);
     if (ww->deco) zxdg_toplevel_decoration_v1_destroy(ww->deco);
@@ -579,10 +589,70 @@ static void content_type_swapchain(struct tt_wl_window *ww)
 /* test hooks: the content type sent for ww (0 none/no object) */
 int tt_wl_test_content_type(struct tt_wl_window *ww) { return ww && ww->ctype ? ww->ctype_value : 0; }
 
+/* Further Vulkan surfaces on a window (bug 282, BattleBit: Unity's second D3D11 swapchain while the
+ * first one is still referenced). Mesa's Wayland WSI keeps a wp_fifo_v1, wp_commit_timer_v1, tearing
+ * control and syncobj object per wl_surface (some versions per VkSurfaceKHR until it is destroyed), so
+ * two VkSurfaceKHRs never share one: the second presents into a sibling of vk_surface with the same
+ * placement and no input (pointer events stay on vk_surface below). Windows' blt model shows the
+ * latest Present of either swapchain; here the subsurface that presents is raised above the others. */
+int tt_wl_wsi_extras;   /* live siblings in the process: vulkan.cpp's present path asks nothing while 0 */
+/* under the lock: the content surface stacked highest */
+struct wl_surface *tt_wl::top_content(struct tt_wl_window *ww)
+{
+    struct wl_surface *top = ww->vk_surface;
+    uint32_t z = ww->vk_z;
+    for (auto *x = ww->vk_extras; x; x = x->next) if (x->z > z) { z = x->z; top = x->s; }
+    return top;
+}
+/* under the lock: x's subsurface role on the toplevel's surface, above the other content surfaces */
+void tt_wl::attach_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra *x)
+{
+    if (!ww->surface) return;   /* replace_surface attaches it to the next one */
+    x->sub = wl_subcompositor_get_subsurface(wl.subcompositor, x->s, ww->surface);
+    wl_subsurface_set_desync(x->sub);
+    wl_subsurface_set_position(x->sub, ww->vk_x, ww->vk_y);
+}
+static struct wl_surface *create_extra(struct tt_wl_window *ww)
+{
+    struct wl_surface *below = top_content(ww);
+    auto *x = new tt_wl_window::vk_extra{ wl_compositor_create_surface(wl.compositor), NULL, NULL, ++ww->vk_z_next, ww->vk_extras };
+    ww->vk_extras = x;
+    wl_surface_set_user_data(x->s, ww);
+    struct wl_region *none = wl_compositor_create_region(wl.compositor);
+    wl_surface_set_input_region(x->s, none);
+    wl_region_destroy(none);
+    if (wl.viewporter) x->vp = wp_viewporter_get_viewport(wl.viewporter, x->s);
+    attach_extra(ww, x);
+    if (x->sub && below) wl_subsurface_place_above(x->sub, below);   /* under frames of other processes' child windows */
+    update_vk_viewport(ww);
+    ww->fb_content = NULL;   /* x is on top: the vblank feedback goes with it (see tt_wl_vulkan_presented) */
+    pres_request(ww, true);
+    if (ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
+    __atomic_add_fetch(&tt_wl_wsi_extras, 1, __ATOMIC_RELAXED);
+    TT_TRACE("wayland: Vulkan surface %u on window %p: sibling content subsurface wl_surface@%u\n", ww->vk_z_next, ww->win ? ww->win->hwnd : NULL, wl_proxy_get_id((struct wl_proxy *)x->s));
+    return x->s;
+}
+static void destroy_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra *x)
+{
+    for (auto **p = &ww->vk_extras; *p; p = &(*p)->next) if (*p == x) { *p = x->next; break; }
+    if (x->vp) wp_viewport_destroy(x->vp);
+    if (x->sub) wl_subsurface_destroy(x->sub);
+    wl_surface_destroy(x->s);
+    delete x;
+    __atomic_sub_fetch(&tt_wl_wsi_extras, 1, __ATOMIC_RELAXED);
+}
+
 static void *content_surface(struct tt_wl_window *ww, void **display, bool wsi)
 {
     if (!ww || !wl.ok) return NULL;
     tt_wl_lock();
+    if (wsi && ww->wsi_surfaces && ww->vk_surface) {   /* vk_surface has a Vulkan surface already */
+        *display = wl.display;
+        struct wl_surface *s = create_extra(ww);
+        tt_wl_unlock();
+        flush();
+        return s;
+    }
     ensure_vk_surface(ww);
     if (wsi) ww->wsi_surfaces++;   /* before own_tearing: the WSI owns fifo, commit timer and tearing control on it now */
     own_tearing(ww, !wsi);
@@ -600,14 +670,50 @@ static void *content_surface(struct tt_wl_window *ww, void **display, bool wsi)
 }
 void *tt_wl_vulkan_surface(struct tt_wl_window *ww, void **display) { return content_surface(ww, display, true); }
 void *tt_wl_content_surface(struct tt_wl_window *ww, void **display) { return content_surface(ww, display, false); }
-/* the Vulkan surface made with tt_wl_vulkan_surface is destroyed */
-void tt_wl_vulkan_surface_gone(struct tt_wl_window *ww)
+/* the Vulkan surface made with tt_wl_vulkan_surface (wls: what that returned) is destroyed */
+void tt_wl_vulkan_surface_gone(struct tt_wl_window *ww, void *wls)
 {
     if (!ww) return;
     tt_wl_lock();
-    if (ww->local_presenters > 0) ww->local_presenters--;
-    if (ww->wsi_surfaces > 0) ww->wsi_surfaces--;
+    tt_wl_window::vk_extra *x = ww->vk_extras;
+    while (x && x->s != wls) x = x->next;
+    if (x) destroy_extra(ww, x);
+    else {
+        if (ww->local_presenters > 0) ww->local_presenters--;
+        if (ww->wsi_surfaces > 0) ww->wsi_surfaces--;
+    }
     tt_wl_unlock();
+    if (x) flush();
+}
+/* a swapchain on wls presents: its content surface goes above the others (only when it is not on top
+ * already: nothing in the steady state) */
+void tt_wl_vulkan_presented(struct tt_wl_window *ww, void *wls)
+{
+    if (!ww || !wls) return;
+    tt_wl_lock();
+    struct wl_surface *top = ww->vk_extras ? top_content(ww) : (struct wl_surface *)wls;
+    bool raise = top != wls && ww->vk_surface;   /* (not on a destroyed window) */
+    if (raise) {
+        struct wl_subsurface *sub = NULL;
+        if (wls == ww->vk_surface) { sub = ww->vk_sub; ww->vk_z = ++ww->vk_z_next; }
+        else for (auto *x = ww->vk_extras; x; x = x->next) if (x->s == wls) { sub = x->sub; x->z = ++ww->vk_z_next; }
+        if (sub) wl_subsurface_place_above(sub, top);
+        /* the vblank feedback follows the presenter: one pending on the surface below never fires (fb_finish ignores it) */
+        if (ww->fb_content && ww->fb_content->s != wls) ww->fb_content = NULL;
+        pres_request(ww, true);
+        if (sub && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
+        TT_TRACE("wayland: window %p: content wl_surface@%u presents: raised\n", ww->win ? ww->win->hwnd : NULL, wl_proxy_get_id((struct wl_proxy *)wls));
+    }
+    tt_wl_unlock();
+    if (raise) flush();
+}
+/* test hook: the content surface on top (NULL: none) */
+void *tt_wl_test_top_content(struct tt_wl_window *ww)
+{
+    tt_wl_lock();
+    void *s = ww && ww->vk_surface ? top_content(ww) : NULL;
+    tt_wl_unlock();
+    return s;
 }
 
 /* OpenGL frame pacing: a frame callback on the content subsurface, requested before the commit

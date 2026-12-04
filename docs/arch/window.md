@@ -9,7 +9,9 @@
   helper windows never create surfaces). Its own `wl_surface` carries a 1×1 black buffer
   stretched by `wp_viewport`. The client area used by Vulkan is a **desynchronized
   `wl_subsurface`**, so DXVK/VKD3D-Proton swapchains present straight through Mesa's WSI:
-  no blit, no copy, no extra compositor pass.
+  no blit, no copy, no extra compositor pass. A further `VkSurfaceKHR` on the window while one
+  holds that subsurface (a second D3D swapchain or device) gets a sibling subsurface of its own
+  (Mesa keeps per-surface protocol objects); the one that presents last is raised on top (bug 282).
 - **Decorations.** `WS_CAPTION` windows request server-side decorations (xdg-decoration);
   borderless and popup windows request none. Non-client metrics stay consistent with
   `AdjustWindowRect`, so apps that size windows from their client area get exactly that

@@ -14,7 +14,8 @@ int main(int argc, char **argv) {
     int unpaced = !interval && argc > 3 && !strcmp(argv[3], "unpaced");   /* fps must exceed the refresh rate */
     /* "d3d11clear.exe N 1 two": then a second device and swapchain on the same window while the first
      * lives (bug 266, BattleBit: a game's second swapchain ended the program with a Wayland protocol
-     * error, wp_fifo_manager_v1 already_exists); once the first is released, the second presents */
+     * error, wp_fifo_manager_v1 already_exists); both present (bug 282: the second was refused while the
+     * first lived, a black window), and the second goes on once the first is released */
     int two = argc > 3 && !strcmp(argv[3], "two");
     WNDCLASSEXW wc = { sizeof wc, 0, proc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"D3D11Clear", NULL };
     RegisterClassExW(&wc);
@@ -68,7 +69,7 @@ int main(int argc, char **argv) {
             ID3D11Texture2D *bb2; IDXGISwapChain_GetBuffer(sc2, 0, &IID_ID3D11Texture2D, (void **)&bb2);
             ID3D11RenderTargetView *rtv2; ID3D11Device_CreateRenderTargetView(dev2, (ID3D11Resource *)bb2, NULL, &rtv2);
             float col[4] = { 0.1f, 0.2f, 0.9f, 1.0f };
-            for (int i = 0; i < 60 && ok; i++) {   /* both present: the window is the first one's (its Vulkan swapchain) */
+            for (int i = 0; i < 60 && ok; i++) {   /* both present (own subsurfaces), the latest on top */
                 MSG msg; while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
                 ID3D11DeviceContext_OMSetRenderTargets(ctx2, 1, &rtv2, NULL); ID3D11DeviceContext_ClearRenderTargetView(ctx2, rtv2, col);
                 if (FAILED(hr = IDXGISwapChain_Present(sc2, 1, 0))) { printf("second Present failed %#lx\n", hr); ok = 0; }
@@ -77,7 +78,7 @@ int main(int argc, char **argv) {
             }
             ID3D11RenderTargetView_Release(rtv); rtv = NULL; ID3D11Texture2D_Release(bb); bb = NULL;
             IDXGISwapChain_Release(sc); sc = NULL; ID3D11DeviceContext_Release(ctx); ctx = NULL; ID3D11Device_Release(dev); dev = NULL;
-            /* the first is gone: the second takes the window and its frames are paced (shown) */
+            /* the first is gone: the second's frames stay paced (shown) */
             QueryPerformanceCounter(&t0);
             int n2 = 0;
             for (; n2 < 60 && ok; n2++) {

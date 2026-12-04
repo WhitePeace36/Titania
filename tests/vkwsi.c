@@ -1,11 +1,13 @@
-/* One window, several Vulkan surfaces, devices and swapchains (bug 266, BattleBit: a game's second
- * D3D11 swapchain on its window ended the program with "protocol error 0 on wp_fifo_manager_v1").
- * Every VkSurfaceKHR on a window is the same wl_surface; Mesa's WSI gives each swapchain its own
- * wp_fifo_v1 / wp_commit_timer_v1 / wp_tearing_control_v1 on it and counts swapchains per
- * VkSurfaceKHR only. A second live swapchain on the window must fail (VK_ERROR_SURFACE_LOST_KHR on
- * another VkSurfaceKHR: DXVK retries with a new surface every Present; VK_ERROR_NATIVE_WINDOW_IN_USE_KHR
- * on the same one) and never reach the compositor.
- * After every step frames are presented: a protocol error ends the process (no "VKWSI OK"). */
+/* One window, several Vulkan surfaces, devices and swapchains. Bug 266 (BattleBit): a game's second
+ * D3D11 swapchain on its window ended the program with "protocol error 0 on wp_fifo_manager_v1": Mesa's
+ * WSI gives each swapchain a wp_fifo_v1 / wp_commit_timer_v1 / wp_tearing_control_v1 on its wl_surface
+ * and counts swapchains per VkSurfaceKHR only. Bug 282 (BattleBit's black screen): the second one was
+ * then refused while the first lived. Now every VkSurfaceKHR has a wl_surface of its own (a sibling
+ * content subsurface) and swapchains on several of them present together, the latest on top; a second
+ * swapchain on the same VkSurfaceKHR is VK_ERROR_NATIVE_WINDOW_IN_USE_KHR.
+ * After every step frames are presented: a protocol error ends the process (no "VKWSI OK").
+ * "vkwsi.exe shot": solid frames for screenshots: red on the first swapchain, then green on a second
+ * surface's ("VKWSI SHOWN 1"), then blue on the first again ("VKWSI SHOWN 2"), each held 1.5 s. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +17,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWin
 static void pump(void) { MSG msg; while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); } }
 static int fails;
 static int hdr;   /* "hdr": a non-sRGB colour space (Mesa's wp_color_management_surface_v1 on the surface) */
+static const float *solid;   /* present() clears to this colour (NULL: a gradient) */
 #define EXPECT(c, ...) do { if (!(c)) { printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); fails++; } } while (0)
 
 struct dv {
@@ -139,6 +142,7 @@ static int present(struct dv *d, VkSwapchainKHR chain, int n, float red)
             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, imgs[idx], rng };
         d->CmdPipelineBarrier(d->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
         VkClearColorValue c = { { red, (float)f / n, 0.5f, 1.0f } };
+        if (solid) memcpy(c.float32, solid, sizeof c.float32);
         d->CmdClearColorImage(d->cb, imgs[idx], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &c, 1, &rng);
         b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask = 0;
         b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
@@ -155,6 +159,23 @@ static int present(struct dv *d, VkSwapchainKHR chain, int n, float red)
     return 1;
 }
 
+/* review 282 M1: with the first surface idle below, the vblank grid still gets the compositor's feedback from
+ * the surface that presents (TITANIA_TEST_HOOKS=1: dwmapi's TitaniaVblankTest; skipped without wp_presentation) */
+static void vblank_follows(struct dv *d, VkSwapchainKHR chain)
+{
+    BOOL (WINAPI *hook)(int, const LONGLONG *, LONGLONG *) = (void *)GetProcAddress(LoadLibraryA("dwmapi.dll"), "TitaniaVblankTest");
+    int n = GetSystemMetrics(SM_CMONITORS), had = 0, now = 0;
+    LONGLONG out[6];
+    for (int m = 0; hook && m < n; m++) if (hook(m, NULL, out) && out[4]) had = 1;
+    if (!had) { printf("vblank feedback with two surfaces: skipped (no hook or no feedback)\n"); return; }
+    for (int m = 0; m < n; m++) hook(m | 0x80000, NULL, NULL);
+    for (int i = 0; i < 50 && !now; i++) {
+        present(d, chain, 1, 0.25f);
+        for (int m = 0; m < n; m++) if (hook(m, NULL, out) && out[4]) now = 1;
+    }
+    EXPECT(now, "vblank feedback from the presenting (second) surface while the first is idle below it");
+}
+
 static HWND make_window(const wchar_t *title, int x)
 {
     HWND h = CreateWindowExW(0, L"vkwsi", title, WS_OVERLAPPEDWINDOW, x, 0, 320, 240, NULL, NULL, GetModuleHandleW(NULL), NULL);
@@ -166,6 +187,7 @@ static HWND make_window(const wchar_t *title, int x)
 int main(int argc, char **argv)
 {
     hdr = argc > 1 && !strcmp(argv[1], "hdr");
+    int shot = argc > 1 && !strcmp(argv[1], "shot");
     setvbuf(stdout, NULL, _IONBF, 0);
     WNDCLASSW wc = { 0, proc, 0, 0, GetModuleHandleW(NULL), NULL, LoadCursorW(NULL, (LPCWSTR)IDC_ARROW), NULL, NULL, L"vkwsi" };
     RegisterClassW(&wc);
@@ -180,24 +202,56 @@ int main(int argc, char **argv)
     if (r) return 1;
     EXPECT(present(&a, c1, 5, 0.1f), "frames on the first swapchain");
 
-    /* a second VkSurfaceKHR on the window, a swapchain on it while the first lives: the bug */
+    if (shot) {
+        static const float red[4] = { 1, 0, 0, 1 }, green[4] = { 0, 1, 0, 1 }, blue[4] = { 0, 0, 1, 1 };
+        solid = red;
+        EXPECT(present(&a, c1, 10, 0), "red frames");
+        s2 = make_surface(&a, hwnd);
+        r = make_chain(&a, s2, VK_NULL_HANDLE, VK_PRESENT_MODE_FIFO_KHR, &c2);
+        EXPECT(r == VK_SUCCESS, "second surface's swapchain while the first lives: %d", r);
+        if (r) return 1;
+        solid = green;
+        EXPECT(present(&a, c2, 10, 0), "green frames on the second surface");
+        printf("VKWSI SHOWN 1\n");
+        for (int i = 0; i < 150; i++) { pump(); Sleep(10); }
+        solid = blue;
+        EXPECT(present(&a, c1, 10, 0), "blue frames on the first surface again (raised)");
+        printf("VKWSI SHOWN 2\n");
+        for (int i = 0; i < 150; i++) { pump(); Sleep(10); }
+        a.DestroySwapchainKHR(a.dev, c2, NULL); a.DestroySurfaceKHR(a.inst, s2, NULL);
+        a.DestroySwapchainKHR(a.dev, c1, NULL); a.DestroySurfaceKHR(a.inst, s1, NULL);
+        dv_done(&a);
+        for (int i = 0; i < 10; i++) { pump(); Sleep(10); }
+        DestroyWindow(hwnd); DestroyWindow(other);
+        printf(fails ? "VKWSI FAIL (%d)\n" : "VKWSI OK\n", fails);
+        return fails != 0;
+    }
+
+    /* a second VkSurfaceKHR on the window, a swapchain on it while the first lives (bugs 266, 282):
+     * both present (their own wl_surfaces, so no second wp_fifo_v1 on one), the latest on top */
     s2 = make_surface(&a, hwnd);
     r = make_chain(&a, s2, VK_NULL_HANDLE, VK_PRESENT_MODE_FIFO_KHR, &cx);
     printf("second surface, second swapchain while the first lives: %d\n", r);
-    EXPECT(r == VK_ERROR_SURFACE_LOST_KHR, "second surface's swapchain while the first lives: %d, expected VK_ERROR_SURFACE_LOST_KHR", r);
-    if (r == VK_SUCCESS) a.DestroySwapchainKHR(a.dev, cx, NULL);
-    EXPECT(present(&a, c1, 3, 0.2f), "frames on the first swapchain after the refused one (Wayland connection alive)");
-    /* IMMEDIATE (Mesa adds a tearing-control object): refused the same way */
+    EXPECT(r == VK_SUCCESS, "second surface's swapchain while the first lives: %d", r);
+    if (r == VK_SUCCESS) {
+        EXPECT(present(&a, cx, 3, 0.15f), "frames on the second surface's swapchain");
+        EXPECT(present(&a, c1, 3, 0.2f), "frames on the first swapchain while the second lives");
+        EXPECT(present(&a, cx, 3, 0.25f), "frames on the second one again");
+        vblank_follows(&a, cx);
+        a.DestroySwapchainKHR(a.dev, cx, NULL);
+    }
+    EXPECT(present(&a, c1, 3, 0.2f), "frames on the first swapchain after the second went");
+    /* IMMEDIATE (Mesa adds a tearing-control object on the second surface) */
     cx = VK_NULL_HANDLE;
     r = make_chain(&a, s2, VK_NULL_HANDLE, VK_PRESENT_MODE_IMMEDIATE_KHR, &cx);
-    EXPECT(r == VK_ERROR_SURFACE_LOST_KHR, "second surface, IMMEDIATE: %d", r);
-    if (r == VK_SUCCESS) a.DestroySwapchainKHR(a.dev, cx, NULL);
+    EXPECT(r == VK_SUCCESS, "second surface, IMMEDIATE: %d", r);
+    if (r == VK_SUCCESS) { EXPECT(present(&a, cx, 3, 0.25f), "IMMEDIATE frames on the second surface"); a.DestroySwapchainKHR(a.dev, cx, NULL); }
     /* the same surface again without oldSwapchain */
     cx = VK_NULL_HANDLE;
     r = make_chain(&a, s1, VK_NULL_HANDLE, VK_PRESENT_MODE_FIFO_KHR, &cx);
     EXPECT(r == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR, "same surface, no oldSwapchain: %d", r);
     if (r == VK_SUCCESS) a.DestroySwapchainKHR(a.dev, cx, NULL);
-    /* misuse: oldSwapchain of another window does not hand this one over */
+    /* misuse: oldSwapchain of another window (any result, but the connection survives) */
     so = make_surface(&a, other);
     r = make_chain(&a, so, VK_NULL_HANDLE, VK_PRESENT_MODE_FIFO_KHR, &co);
     EXPECT(r == VK_SUCCESS, "swapchain on the other window: %d (windows are independent)", r);
@@ -205,7 +259,7 @@ int main(int argc, char **argv)
         EXPECT(present(&a, co, 3, 0.9f), "frames on the other window");
         cx = VK_NULL_HANDLE;
         r = make_chain(&a, s2, co, VK_PRESENT_MODE_FIFO_KHR, &cx);
-        EXPECT(r == VK_ERROR_SURFACE_LOST_KHR, "oldSwapchain of another window: %d", r);
+        printf("oldSwapchain of another window: %d\n", r);
         if (r == VK_SUCCESS) a.DestroySwapchainKHR(a.dev, cx, NULL);
         a.DestroySwapchainKHR(a.dev, co, NULL);
     }
@@ -226,32 +280,26 @@ int main(int argc, char **argv)
     a.DestroySwapchainKHR(a.dev, c2, NULL);
     EXPECT(present(&a, c3, 5, 0.5f), "frames after the resize");
 
-    /* a second instance and device on the same window (a second D3D device) */
+    /* a second instance and device on the same window (a second D3D device): both present */
     if (!dv_init(&b, hwnd, &s3)) return 1;
-    cx = VK_NULL_HANDLE;
-    r = make_chain(&b, s3, VK_NULL_HANDLE, VK_PRESENT_MODE_FIFO_KHR, &cx);
-    EXPECT(r == VK_ERROR_SURFACE_LOST_KHR, "second device while the first presents: %d", r);
-    if (r == VK_SUCCESS) b.DestroySwapchainKHR(b.dev, cx, NULL);
-    EXPECT(present(&a, c3, 3, 0.6f), "frames of the first device after the refused one");
-    a.DestroySwapchainKHR(a.dev, c3, NULL);
-    a.DestroySwapchainKHR(a.dev, VK_NULL_HANDLE, NULL);   /* allowed, changes nothing */
     VkSwapchainKHR cb = VK_NULL_HANDLE;
     r = make_chain(&b, s3, VK_NULL_HANDLE, VK_PRESENT_MODE_FIFO_KHR, &cb);
-    EXPECT(r == VK_SUCCESS, "second device once the first let go: %d", r);
+    EXPECT(r == VK_SUCCESS, "second device while the first presents: %d", r);
     if (r) return 1;
     EXPECT(present(&b, cb, 5, 0.7f), "frames of the second device");
-    /* the first device again, its surface still there: refused until the second lets go */
-    cx = VK_NULL_HANDLE;
-    r = make_chain(&a, s1, VK_NULL_HANDLE, VK_PRESENT_MODE_FIFO_KHR, &cx);
-    EXPECT(r == VK_ERROR_SURFACE_LOST_KHR, "first device while the second presents: %d", r);
-    if (r == VK_SUCCESS) a.DestroySwapchainKHR(a.dev, cx, NULL);
+    EXPECT(present(&a, c3, 3, 0.6f), "frames of the first device while the second lives");
+    a.DestroySwapchainKHR(a.dev, c3, NULL);
+    a.DestroySwapchainKHR(a.dev, VK_NULL_HANDLE, NULL);   /* allowed, changes nothing */
+    /* the first device's first surface again while the second device presents */
+    r = make_chain(&a, s1, VK_NULL_HANDLE, VK_PRESENT_MODE_FIFO_KHR, &c1);
+    EXPECT(r == VK_SUCCESS, "first device while the second presents: %d", r);
+    if (r) return 1;
+    EXPECT(present(&a, c1, 3, 0.8f), "frames of the first device again");
+    EXPECT(present(&b, cb, 3, 0.7f), "frames of the second device after it");
     b.DestroySwapchainKHR(b.dev, cb, NULL);
     b.DestroySurfaceKHR(b.inst, s3, NULL);
     dv_done(&b);
-    r = make_chain(&a, s1, VK_NULL_HANDLE, VK_PRESENT_MODE_FIFO_KHR, &c1);
-    EXPECT(r == VK_SUCCESS, "first device again: %d", r);
-    if (r) return 1;
-    EXPECT(present(&a, c1, 5, 0.8f), "frames of the first device again");
+    EXPECT(present(&a, c1, 5, 0.8f), "frames of the first device once the second is gone");
     a.DestroySwapchainKHR(a.dev, c1, NULL);
     a.DestroySurfaceKHR(a.inst, s1, NULL); a.DestroySurfaceKHR(a.inst, s2, NULL); a.DestroySurfaceKHR(a.inst, so, NULL);
     dv_done(&a);

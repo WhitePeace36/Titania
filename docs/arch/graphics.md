@@ -395,7 +395,7 @@ dcomp's own (`SwapDeviceContextState`; shaders precompiled to DXBC, `src/dcomp_q
   into a window swapchain of that queue on the showing target's window (translations only, opaque;
   remade when the format changes): Godot 4.4/4.5's D3D12 driver has no other path. One D3D12 swapchain
   per target and nothing else in that target: a second one, or D3D11 content beside it, makes a second
-  swapchain on the same window (refused, or it takes the window's surface). A visual takes only these swapchains as content (a
+  swapchain on the same window (each presents into its own subsurface, the latest on top). A visual takes only these swapchains as content (a
   window's swapchain is refused).
 - One compose + present per target at a time (review 107 R-M2): a second thread composing, presenting
   or resizing the same target waits for the first present (0.5 s at most, then the presenting thread

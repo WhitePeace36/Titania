@@ -394,18 +394,24 @@ static void compute_placement(struct tt_wl_window *ww)
     ww->vk_x = (ww->surf_w - ww->vk_w) / 2; ww->vk_y = (ww->surf_h - ww->vk_h) / 2;
 }
 
+static void place_content(struct tt_wl_window *ww, struct wl_subsurface *sub, struct wp_viewport *vp)
+{
+    if (!vp) return;
+    if (sub) wl_subsurface_set_position(sub, ww->vk_x, ww->vk_y);
+    if (ww->app_w != ww->surf_w || ww->app_h != ww->surf_h) {
+        wp_viewport_set_source(vp, wl_fixed_from_int(0), wl_fixed_from_int(0), wl_fixed_from_int(ww->app_w), wl_fixed_from_int(ww->app_h));
+        wp_viewport_set_destination(vp, ww->vk_w, ww->vk_h);
+    } else {
+        wp_viewport_set_source(vp, wl_fixed_from_int(-1), wl_fixed_from_int(-1), wl_fixed_from_int(-1), wl_fixed_from_int(-1));
+        wp_viewport_set_destination(vp, -1, -1);
+    }
+}
+/* the content subsurfaces (vk_surface and its siblings) */
 void tt_wl::update_vk_viewport(struct tt_wl_window *ww)
 {
     compute_placement(ww);
-    if (!ww->vk_viewport) return;
-    if (ww->vk_sub) wl_subsurface_set_position(ww->vk_sub, ww->vk_x, ww->vk_y);
-    if (ww->app_w != ww->surf_w || ww->app_h != ww->surf_h) {
-        wp_viewport_set_source(ww->vk_viewport, wl_fixed_from_int(0), wl_fixed_from_int(0), wl_fixed_from_int(ww->app_w), wl_fixed_from_int(ww->app_h));
-        wp_viewport_set_destination(ww->vk_viewport, ww->vk_w, ww->vk_h);
-    } else {
-        wp_viewport_set_source(ww->vk_viewport, wl_fixed_from_int(-1), wl_fixed_from_int(-1), wl_fixed_from_int(-1), wl_fixed_from_int(-1));
-        wp_viewport_set_destination(ww->vk_viewport, -1, -1);
-    }
+    place_content(ww, ww->vk_sub, ww->vk_viewport);
+    for (auto *x = ww->vk_extras; x; x = x->next) place_content(ww, x->sub, x->vp);
 }
 
 /* ------------------------------------------------------------------ keyboard-shortcuts-inhibit-unstable-v1

@@ -134,10 +134,10 @@ static const struct wp_presentation_feedback_listener fb_listener = { fb_sync_ou
 /* under the lock, before the commit it is for */
 void tt_wl::pres_request(struct tt_wl_window *ww, bool content)
 {
-    struct wl_surface *s = content ? ww->vk_surface : ww->surface;
+    struct wl_surface *s = content ? top_content(ww) : ww->surface;   /* content: the presenting one (bug 282) */
     pres_req *&cur = content ? ww->fb_content : ww->fb_main;
     if (!wl.presentation || !s || cur) return;
-    cur = new pres_req{ ww, content, NULL };
+    cur = new pres_req{ ww, content, NULL, s };
     wp_presentation_feedback_add_listener(wp_presentation_feedback(wl.presentation, s), &fb_listener, cur);
 }
 
