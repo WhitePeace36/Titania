@@ -304,6 +304,19 @@ static bool stream_data_incomplete(const BYTE *p, size_t n)
     if (n >= 6 && p[0] == 'B' && p[1] == 'M') return (size_t)(p[2] | p[3] << 8 | p[4] << 16 | (uint32_t)p[5] << 24) > n;
     return false;
 }
+/* A program stream's length, the stream left at its start: the end position, else Stat's size. Stat may fail, say 0
+ * for an unknown length (some programs' streams) or claim more or less than there is; the end position may be
+ * unavailable (a forward-only stream). false: neither is known. */
+static bool stream_length(IStream_ *s, uint64_t *len)
+{
+    uint64_t end = 0, np;
+    STATSTG_ st = {};
+    bool have_end = SUCCEEDED(s->Seek(0, 2 /* STREAM_SEEK_END */, &end));
+    if (have_end) s->Seek(0, 0, &np);
+    if (SUCCEEDED(s->Stat(&st, 1 /* STATFLAG_NONAME */)) && st.pwcsName) tt_heap_free(st.pwcsName);   /* NONAME ignored */
+    *len = have_end && end ? end : st.cbSize ? st.cbSize : 0;
+    return have_end || st.cbSize;
+}
 HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out)
 {
     if (!s) return E_INVALIDARG;
@@ -319,20 +332,17 @@ HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out)
     }
     uint64_t np;
     s->Seek(0, 0, &np);
-    STATSTG_ st; memset(&st, 0, sizeof st);
     /* the size the stream claims is only a hint: reserved up to 64 MiB (review R2: a claimed 3 GiB terminated a
      * 32-bit process in reserve); the data read decides */
     /* With a known size, no Read at the end: the parts stop at the size, as Windows' decoders never read at or past
      * the end of the stream (bug: Reads until one returned nothing, which is a Read at the end; Guild Wars 2's own
      * IStream over an array asserts on it: "Index: 332324, Count: 332324" decoding its splash image). Without one
-     * (Stat fails or says 0), until a Read returns nothing. Windows' decoders ignore Stat and read what the format
-     * needs: data that ends short of its format's end at the claimed size (a growing or lazily sized stream) goes
-     * on to the end of the stream as without a size (stream_data_incomplete). */
+     * (no end position, Stat fails or says 0), until a Read returns nothing. Windows' decoders ignore Stat and read
+     * what the format needs: the end position comes first (a Stat claiming less or more than there is), and data that
+     * ends short of its format's end at the size (a growing or lazily sized stream) goes on to the end of the stream
+     * as without a size (stream_data_incomplete). */
     uint64_t size = 0;
-    if (s->Stat(&st, 1 /* STATFLAG_NONAME */) == S_OK && st.cbSize) {
-        size = st.cbSize;
-        b->own.reserve((size_t)std::min<uint64_t>(size, 64u << 20));
-    }
+    if (stream_length(s, &size) && size) b->own.reserve((size_t)std::min<uint64_t>(size, 64u << 20));
     BYTE tmp[65536];
     bool lazy = false;
     for (;;) {
@@ -344,6 +354,7 @@ HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out)
             if (left < ask) ask = (ULONG)left;
         }
         HRESULT hr = s->Read(tmp, ask, &got);
+        if (got > ask) got = ask;   /* a stream that reports more than it was asked for */
         if (FAILED(hr) && lazy) break;   /* past the claimed size: an error is the end */
         if (FAILED(hr)) return hr;
         if (!got) break;
@@ -1221,34 +1232,6 @@ bool hbitmap_bits(HANDLE hbm, int bpp, std::vector<BYTE> &px, UINT &w, UINT &h, 
 
 
 /* ===================================================================== factory */
-struct IWICImagingFactory2_ : tt::IUnknown {
-    virtual HRESULT WINAPI CreateDecoderFromFilename(const WCHAR *name, const GUID *vendor, DWORD access, DWORD opt, IWICBitmapDecoder_ **d) = 0;
-    virtual HRESULT WINAPI CreateDecoderFromStream(IStream_ *s, const GUID *vendor, DWORD opt, IWICBitmapDecoder_ **d) = 0;
-    virtual HRESULT WINAPI CreateDecoderFromFileHandle(ULONG_PTR h, const GUID *vendor, DWORD opt, IWICBitmapDecoder_ **d) = 0;
-    virtual HRESULT WINAPI CreateComponentInfo(const GUID &clsid, IWICComponentInfo_ **info) = 0;
-    virtual HRESULT WINAPI CreateDecoder(const GUID &container, const GUID *vendor, IWICBitmapDecoder_ **d) = 0;
-    virtual HRESULT WINAPI CreateEncoder(const GUID &container, const GUID *vendor, IWICBitmapEncoder_ **e) = 0;
-    virtual HRESULT WINAPI CreatePalette(IWICPalette_ **p) = 0;
-    virtual HRESULT WINAPI CreateFormatConverter(IWICFormatConverter_ **c) = 0;
-    virtual HRESULT WINAPI CreateBitmapScaler(IWICBitmapScaler_ **s) = 0;
-    virtual HRESULT WINAPI CreateBitmapClipper(IWICBitmapClipper_ **c) = 0;
-    virtual HRESULT WINAPI CreateBitmapFlipRotator(IWICBitmapFlipRotator_ **f) = 0;
-    virtual HRESULT WINAPI CreateStream(IWICStream_ **s) = 0;
-    virtual HRESULT WINAPI CreateColorContext(IWICColorContext_ **c) = 0;
-    virtual HRESULT WINAPI CreateColorTransformer(IWICColorTransform_ **t) = 0;
-    virtual HRESULT WINAPI CreateBitmap(UINT w, UINT h, const GUID &fmt, DWORD opt, IWICBitmap_ **b) = 0;
-    virtual HRESULT WINAPI CreateBitmapFromSource(IWICBitmapSource_ *s, DWORD opt, IWICBitmap_ **b) = 0;
-    virtual HRESULT WINAPI CreateBitmapFromSourceRect(IWICBitmapSource_ *s, UINT x, UINT y, UINT w, UINT h, IWICBitmap_ **b) = 0;
-    virtual HRESULT WINAPI CreateBitmapFromMemory(UINT w, UINT h, const GUID &fmt, UINT stride, UINT size, BYTE *buf, IWICBitmap_ **b) = 0;
-    virtual HRESULT WINAPI CreateBitmapFromHBITMAP(HANDLE hbm, HANDLE hpal, DWORD opt, IWICBitmap_ **b) = 0;
-    virtual HRESULT WINAPI CreateBitmapFromHICON(HICON icon, IWICBitmap_ **b) = 0;
-    virtual HRESULT WINAPI CreateComponentEnumerator(DWORD types, DWORD opt, IEnumUnknown_ **e) = 0;
-    virtual HRESULT WINAPI CreateFastMetadataEncoderFromDecoder(IWICBitmapDecoder_ *d, tt::IUnknown **e) = 0;
-    virtual HRESULT WINAPI CreateFastMetadataEncoderFromFrameDecode(IWICBitmapFrameDecode_ *f, tt::IUnknown **e) = 0;
-    virtual HRESULT WINAPI CreateQueryWriter(const GUID &fmt, const GUID *vendor, IWICMetadataQueryWriter_ **w) = 0;
-    virtual HRESULT WINAPI CreateQueryWriterFromReader(IWICMetadataQueryReader_ *r, const GUID *vendor, IWICMetadataQueryWriter_ **w) = 0;
-    virtual HRESULT WINAPI CreateImageEncoder(tt::IUnknown *device, tt::IUnknown **e) = 0;
-};
 
 namespace {
 typedef BOOL (WINAPI *readfile_fn)(HANDLE, void *, DWORD, DWORD *, void *);
@@ -1276,9 +1259,17 @@ public:
         BYTE head[128]; ULONG got = 0; uint64_t np;
         HRESULT hr = s->Seek(0, 0, &np);
         if (FAILED(hr)) return hr;
-        hr = s->Read(head, sizeof head, &got);
+        /* the signature bytes the stream has, never a Read crossing its end: a program's stream may assert on that
+         * (the strict test stream of topic 215; gdiplus loads a 82-byte PNG through here) */
+        ULONG want = sizeof head;
+        /* the length (stream_length); known and 0: an empty stream, no Read at its end; unknown: up to sizeof head */
+        uint64_t size;
+        if (!stream_length(s, &size)) size = sizeof head;
+        if (size < want) want = (ULONG)size;
+        if (want) hr = s->Read(head, want, &got);
         s->Seek(0, 0, &np);
         if (FAILED(hr)) return hr;
+        if (got > want) got = want;   /* a Read that reports more than it was asked for */
         size_t n;
         const wic_codec *list = wic_codecs(&n);
         for (size_t i = 0; i < n; i++) {
@@ -1541,6 +1532,8 @@ HRESULT create_converter_class(const GUID &iid, void **out)
     return hr;
 }
 }
+
+HRESULT wic_create_factory(IWICImagingFactory2_ **out) { return create_factory(IID_IWICImagingFactory, (void **)out); }
 
 TT_COM_CLASS(wic_factory, CLSID_WICImagingFactory, create_factory)
 TT_COM_CLASS(wic_factory2, CLSID_WICImagingFactory2, create_factory)

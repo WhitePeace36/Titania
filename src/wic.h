@@ -385,6 +385,37 @@ HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out);
 HRESULT wic_stream_write(IStream_ *s, const void *p, size_t n);
 HRESULT wic_create_stream(IWICStream_ **out);
 
+/* the imaging factory (gdiplus and others use it directly, without COM) */
+struct IWICImagingFactory2_ : tt::IUnknown {
+    virtual HRESULT WINAPI CreateDecoderFromFilename(const WCHAR *name, const GUID *vendor, DWORD access, DWORD opt, IWICBitmapDecoder_ **d) = 0;
+    virtual HRESULT WINAPI CreateDecoderFromStream(IStream_ *s, const GUID *vendor, DWORD opt, IWICBitmapDecoder_ **d) = 0;
+    virtual HRESULT WINAPI CreateDecoderFromFileHandle(ULONG_PTR h, const GUID *vendor, DWORD opt, IWICBitmapDecoder_ **d) = 0;
+    virtual HRESULT WINAPI CreateComponentInfo(const GUID &clsid, IWICComponentInfo_ **info) = 0;
+    virtual HRESULT WINAPI CreateDecoder(const GUID &container, const GUID *vendor, IWICBitmapDecoder_ **d) = 0;
+    virtual HRESULT WINAPI CreateEncoder(const GUID &container, const GUID *vendor, IWICBitmapEncoder_ **e) = 0;
+    virtual HRESULT WINAPI CreatePalette(IWICPalette_ **p) = 0;
+    virtual HRESULT WINAPI CreateFormatConverter(IWICFormatConverter_ **c) = 0;
+    virtual HRESULT WINAPI CreateBitmapScaler(IWICBitmapScaler_ **s) = 0;
+    virtual HRESULT WINAPI CreateBitmapClipper(IWICBitmapClipper_ **c) = 0;
+    virtual HRESULT WINAPI CreateBitmapFlipRotator(IWICBitmapFlipRotator_ **f) = 0;
+    virtual HRESULT WINAPI CreateStream(IWICStream_ **s) = 0;
+    virtual HRESULT WINAPI CreateColorContext(IWICColorContext_ **c) = 0;
+    virtual HRESULT WINAPI CreateColorTransformer(IWICColorTransform_ **t) = 0;
+    virtual HRESULT WINAPI CreateBitmap(UINT w, UINT h, const GUID &fmt, DWORD opt, IWICBitmap_ **b) = 0;
+    virtual HRESULT WINAPI CreateBitmapFromSource(IWICBitmapSource_ *s, DWORD opt, IWICBitmap_ **b) = 0;
+    virtual HRESULT WINAPI CreateBitmapFromSourceRect(IWICBitmapSource_ *s, UINT x, UINT y, UINT w, UINT h, IWICBitmap_ **b) = 0;
+    virtual HRESULT WINAPI CreateBitmapFromMemory(UINT w, UINT h, const GUID &fmt, UINT stride, UINT size, BYTE *buf, IWICBitmap_ **b) = 0;
+    virtual HRESULT WINAPI CreateBitmapFromHBITMAP(HANDLE hbm, HANDLE hpal, DWORD opt, IWICBitmap_ **b) = 0;
+    virtual HRESULT WINAPI CreateBitmapFromHICON(HICON icon, IWICBitmap_ **b) = 0;
+    virtual HRESULT WINAPI CreateComponentEnumerator(DWORD types, DWORD opt, IEnumUnknown_ **e) = 0;
+    virtual HRESULT WINAPI CreateFastMetadataEncoderFromDecoder(IWICBitmapDecoder_ *d, tt::IUnknown **e) = 0;
+    virtual HRESULT WINAPI CreateFastMetadataEncoderFromFrameDecode(IWICBitmapFrameDecode_ *f, tt::IUnknown **e) = 0;
+    virtual HRESULT WINAPI CreateQueryWriter(const GUID &fmt, const GUID *vendor, IWICMetadataQueryWriter_ **w) = 0;
+    virtual HRESULT WINAPI CreateQueryWriterFromReader(IWICMetadataQueryReader_ *r, const GUID *vendor, IWICMetadataQueryWriter_ **w) = 0;
+    virtual HRESULT WINAPI CreateImageEncoder(tt::IUnknown *device, tt::IUnknown **e) = 0;
+};
+HRESULT wic_create_factory(IWICImagingFactory2_ **out);
+
 /* ---- metadata (src/wic_meta.cpp) ---- */
 struct wic_item { PROPVARIANT schema, id, value; };
 /* PROPVARIANT helpers: values the metadata readers own (freed with wic_pv_clear) */
