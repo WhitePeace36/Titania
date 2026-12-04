@@ -4,6 +4,7 @@
 #include <string.h>
 #include <wchar.h>
 #include <windows.h>
+#include <psapi.h>
 #ifdef _WIN64
 #define PC Rip
 #define SP Rsp
@@ -1043,6 +1044,20 @@ static int process_info_tests(void)
     PCHECK(GetProcessWorkingSetSizeEx(self, &mn, &mx, &wf) && wf == (QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE));
     SetLastError(0); PCHECK(!SetProcessWorkingSetSize(ev, 1 << 20, 2 << 20) && GetLastError() == ERROR_INVALID_HANDLE);
     PCHECK(SetProcessWorkingSetSizeEx(self, 200 * 1024, 1380 * 1024, QUOTA_LIMITS_HARDWS_MAX_DISABLE));
+    /* EmptyWorkingSet trims (limits stay); it and InitializeProcessForWsWatch check the handle and its access */
+    PCHECK(K32EmptyWorkingSet(self) && GetProcessWorkingSetSize(self, &mn, &mx) && mn == 200 * 1024 && mx == 1380 * 1024);
+    PCHECK(K32InitializeProcessForWsWatch(self));
+    SetLastError(0); PCHECK(!K32EmptyWorkingSet(ev) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0); PCHECK(!K32InitializeProcessForWsWatch(ev) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0); PCHECK(!K32InitializeProcessForWsWatch(NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+    HANDLE qp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
+    PCHECK(qp != NULL);
+    SetLastError(0); PCHECK(!K32EmptyWorkingSet(qp) && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0); PCHECK(!K32InitializeProcessForWsWatch(qp) && GetLastError() == ERROR_ACCESS_DENIED);
+    CloseHandle(qp);
+    qp = OpenProcess(PROCESS_SET_QUOTA | PROCESS_SET_INFORMATION, FALSE, GetCurrentProcessId());
+    PCHECK(qp && K32EmptyWorkingSet(qp) && K32InitializeProcessForWsWatch(qp));
+    CloseHandle(qp);
     /* mitigation policies: DEP fixed on; others validated and recorded, never turned off again */
     PROCESS_MITIGATION_DEP_POLICY dep; memset(&dep, 0xcc, sizeof dep);
     PCHECK(GetProcessMitigationPolicy(self, ProcessDEPPolicy, &dep, sizeof dep) && dep.Enable == 1 && dep.Permanent == TRUE);

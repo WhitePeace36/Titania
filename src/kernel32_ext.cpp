@@ -772,8 +772,21 @@ static WINAPI BOOL tt_K32GetPerformanceInfo(PERFORMANCE_INFORMATION_ *pi, DWORD 
     pi->HandleCount = files ? (DWORD)(files > 0xFFFFFFFFull ? 0xFFFFFFFFull : files) : pi->ThreadCount;
     return TRUE;
 }
-static WINAPI BOOL tt_K32EmptyWorkingSet(HANDLE p) { (void)p; return TRUE; }
-static WINAPI BOOL tt_K32InitializeProcessForWsWatch(HANDLE p) { (void)p; return TRUE; }
+/* EmptyWorkingSet is SetProcessWorkingSetSizeEx(-1, -1): the same handle and PROCESS_SET_QUOTA checks (rtl.cpp) */
+static WINAPI BOOL tt_K32EmptyWorkingSet(HANDLE p)
+{
+    static void *slot;
+    BOOL (WINAPI *set)(HANDLE, SIZE_T, SIZE_T, DWORD) = (BOOL (WINAPI *)(HANDLE, SIZE_T, SIZE_T, DWORD))tt_cached_builtin(&slot, "kernel32", "SetProcessWorkingSetSizeEx");
+    return set(p, (SIZE_T)-1, (SIZE_T)-1, 0);
+}
+/* NtSetInformationProcess(ProcessWorkingSetWatch) on Windows: a process handle with PROCESS_SET_INFORMATION.
+ * Nothing is recorded: Titania has no GetWsChanges to read the page faults back. */
+static WINAPI BOOL tt_K32InitializeProcessForWsWatch(HANDLE p)
+{
+    if (p != (HANDLE)(LONG_PTR)-1 && !tt::handle(p, TT_OBJ_PROCESS)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+    if (!tt_process_access_ok(p, 0x200 /* PROCESS_SET_INFORMATION */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
+    return TRUE;
+}
 
 /* process memory through process_vm_readv/writev: faults are reported instead of crashing, and
  * other Titania processes of the user are reachable (each allows it with PR_SET_PTRACER, see
