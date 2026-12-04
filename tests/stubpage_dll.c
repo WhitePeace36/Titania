@@ -18,10 +18,11 @@ __declspec(dllexport) DWORD call_stdcall_stub(void)
 }
 #endif
 
-/* Audit 2026-12-04 5.1: every stub returned 0, success for HRESULT, NTSTATUS, error-code, MMRESULT, CONFIGRET and
- * SECURITY_STATUS functions (rasapi32: callers read output parameters nobody wrote). Each stub now fails like its
- * function (src/stub_returns.inc): these builtin exports are not implemented (pick another if one gets implemented).
- * Outputs stay untouched; the last error is ERROR_CALL_NOT_IMPLEMENTED (void functions leave it alone). */
+/* Audit 2026-12-04 5.1: every stub returned 0, success for HRESULT, NTSTATUS, error-code, CONFIGRET and
+ * SECURITY_STATUS functions (rasapi32: callers read output parameters nobody wrote; no unimplemented MMRESULT
+ * stub remains). Each stub now fails like its function (src/stub_returns.inc): these builtin exports are not
+ * implemented (pick another if one gets implemented). Outputs stay untouched; the last error is
+ * ERROR_CALL_NOT_IMPLEMENTED (void functions leave it alone). */
 __declspec(dllimport) NTSTATUS WINAPI LsaEnumerateAccounts(HANDLE, ULONG *, void **, ULONG, ULONG *);
 __declspec(dllimport) ULONG WINAPI EnumerateTraceGuids(void **, ULONG, ULONG *);
 __declspec(dllimport) void WINAPI MD5Init(void *);
