@@ -276,6 +276,7 @@ says which one a runtime uses; `TITANIA_FFMPEG=0` turns FFmpeg off. The bundled 
 | `TITANIA_ANTICHEAT` | `0` or `1` sets both of the above (each of them wins over it) |
 | `TITANIA_DLLOVERRIDES` | `name[,name...]=b\|n` groups separated by `;` (a trailing `*` matches a prefix): `b` = always Titania's builtin, `n` = native only; system DLLs stay builtin |
 | `TITANIA_DEBUG` | `1` = trace loader/windowing/Vulkan, `2` = also SEH walks |
+| `DXVK_LOG_PATH`, `VKD3D_LOG_FILE` | DXVK and VKD3D-Proton log to stderr (through `__wine_dbg_output`, as under Proton) and write no `<exe>_d3d11.log`/`_dxgi.log` files unless these name a directory/file; levels: `DXVK_LOG_LEVEL`, `VKD3D_DEBUG` |
 | `TITANIA_STRICT` | abort on the first call to an unimplemented import |
 | `TITANIA_SCALING` | mode-emulation scaling: `fit` (default, aspect-preserving), `stretch`, `integer` |
 | `TITANIA_ALLOW_TEARING` | request async presentation (`tearing-control-v1`) for OpenGL and other processes' frames; Vulkan (DXVK, VKD3D-Proton) tears with vsync off by itself |

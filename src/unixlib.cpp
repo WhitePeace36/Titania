@@ -27,6 +27,7 @@
  */
 #include "titania.h"
 #include <dlfcn.h>
+#include <errno.h>
 #include <elf.h>
 #include <fcntl.h>
 #include <string.h>
@@ -350,17 +351,46 @@ HOST const char *__wine_dbg_strdup(const char *str)
     dbg_pos += n;
     return r;
 }
+/* Wine's output is line-buffered per thread, so a header and its message reach stderr in one write and lines of
+ * threads do not mix; a line longer than the buffer goes out in pieces (Wine hangs on one, DXVK splits for it) */
+static __thread char dbg_line[1024];
+static __thread size_t dbg_len;
+static void dbg_write(const char *s, size_t n)
+{
+    while (n) {
+        ssize_t w = write(2, s, n);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return;
+        s += w; n -= (size_t)w;
+    }
+}
+static void dbg_append(const char *s, size_t n)
+{
+    size_t len = dbg_len;   /* read once: a handler logging on this thread meanwhile loses a fragment, never overflows */
+    if (len + n > sizeof dbg_line) { dbg_write(dbg_line, len); dbg_len = len = 0; }
+    if (n > sizeof dbg_line) { dbg_write(s, n); return; }
+    memcpy(dbg_line + len, s, n);
+    dbg_len = len + n;
+}
 HOST int __wine_dbg_output(const char *str)
 {
     if (!str) return 0;
-    size_t n = strlen(str);
-    ssize_t w = write(2, str, n);
-    return w < 0 ? 0 : (int)w;
+    size_t n = strlen(str), total = n;
+    const char *end = (const char *)memrchr(str, '\n', n);
+    if (end) {
+        size_t l = (size_t)(end + 1 - str);
+        dbg_append(str, l);
+        dbg_write(dbg_line, dbg_len); dbg_len = 0;
+        str += l; n -= l;
+    }
+    if (n) dbg_append(str, n);
+    return (int)total;
 }
 HOST int __wine_dbg_header(int cls, wine_debug_channel *ch, const char *function)
 {
     static const char *const names[] = { "fixme", "err", "warn", "trace" };
     if (!(__wine_dbg_get_channel_flags(ch) & (1 << cls))) return -1;
+    if (dbg_len) return 0;   /* the thread is inside a line: no header, as in Wine */
     char buf[160];
     char name[16] = { 0 };
     if (ch) memcpy(name, ch->name, 15);
@@ -389,6 +419,14 @@ HOST NTSTATUS KeUserModeCallback(ULONG id, const void *args, ULONG len, void **r
     return f.status;
 }
 
+/* the same for PE code (ntdll's Wine-named exports: DXVK and VKD3D-Proton log through __wine_dbg_output instead of
+ * writing <exe>_d3d11.log files, winecrt0 in Proton's DLLs uses all four; Wine declares them __cdecl) */
+static CDECL unsigned char tt___wine_dbg_get_channel_flags(wine_debug_channel *ch) { return __wine_dbg_get_channel_flags(ch); }
+static CDECL const char *tt___wine_dbg_strdup(const char *str) { return __wine_dbg_strdup(str); }
+static CDECL int tt___wine_dbg_output(const char *str) { return __wine_dbg_output(str); }
+static CDECL int tt___wine_dbg_header(int cls, wine_debug_channel *ch, const char *function) { return __wine_dbg_header(cls, ch, function); }
+
 TT_EXPORTS("ntdll", unixlib,
+    TT_X(__wine_dbg_get_channel_flags), TT_X(__wine_dbg_strdup), TT_X(__wine_dbg_output), TT_X(__wine_dbg_header),
     TT_X(__wine_unix_call), { "__wine_unix_call_dispatcher", (void *)&dispatcher_ptr }, TT_X(NtCallbackReturn),
     { "ZwCallbackReturn", (void *)tt_NtCallbackReturn })

@@ -278,6 +278,12 @@ run "d3dcompiler with TITANIA_VKD3D_PATH without vkd3d in it" "D3DCOMPILER NOLIB
 run "d3dcompiler DXBC (blobs, private data, container checksum; no compiler needed)" "D3DCOMPILER DXBC OK" env TITANIA_STRICT=1 ../titania d3dcompiler_dxbc.exe
 # (TITANIA_WINE_DLLS: proton.exe stands for one of Proton's modules, which alone resolve the wine_* names, DECISIONS 46)
 run "proton (Proton-only ntdll/kernel32/opengl32 exports: unix env, paths, ftrace, UTF-8, tokens, dmabuf)" "PROTON OK" env TITANIA_STRICT=1 TITANIA_WINE_DLLS="$PWD/$T" ../titania proton.exe
+# Wine names for Steam's own helpers (iscriptevaluator.exe runs games' install scripts and looks up wine_get_dos_file_name,
+# DECISIONS 46): allowed inside STEAM_COMPAT_CLIENT_INSTALL_PATH, hidden for other programs and for a game under its steamapps/
+run "wine names: a Steam client helper gets them, and ntdll's __wine_dbg_* (stderr, headers, channels)" "trace:wnames:main WINE NAMES OK" env TITANIA_STRICT=1 WINEDEBUG=trace+wnames STEAM_COMPAT_CLIENT_INSTALL_PATH="$PWD/$T/" ../titania wine_names.exe allowed
+run "wine names: hidden from a program outside the Steam client dir" "WINE NAMES HIDDEN OK" env TITANIA_STRICT=1 STEAM_COMPAT_CLIENT_INSTALL_PATH="$PWD/$T/steamapps/common/game/x" ../titania wine_names.exe hidden
+run "wine names: hidden from a game under the Steam dir's steamapps/" "WINE NAMES HIDDEN OK" env TITANIA_STRICT=1 STEAM_COMPAT_CLIENT_INSTALL_PATH="$PWD/$T" ../titania steamapps/common/game/wine_names.exe hidden
+run "wine names: hidden from a game under an old library's SteamApps/" "WINE NAMES HIDDEN OK" env TITANIA_STRICT=1 STEAM_COMPAT_CLIENT_INSTALL_PATH="$PWD/$T" ../titania SteamApps/common/game/wine_names.exe hidden
 run "unixcall (Wine/Proton unix libraries: winecrt0 handshake, host functions, foreign threads, callbacks)" "UNIXCALL OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 LD_PRELOAD="$PWD/$T/forkprobe.so" ../titania unixcall.exe
 # topic 268: TITANIA_RELAY=1 wraps code exports only; the dispatcher variable stays itself (bug: a trampoline, winecrt0 faulted)
 run "unixcall under TITANIA_RELAY=1: data export __wine_unix_call_dispatcher not wrapped, code export __wine_unix_call relayed (topic 268)" "UNIXCALL RELAY OK" sh -c "env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_DEBUG=1 TITANIA_RELAY=1 ../titania unixcall.exe 2>&1 | tr -d '\r' > unixrelay.out; ok=1
