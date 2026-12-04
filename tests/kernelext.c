@@ -4923,6 +4923,20 @@ static void test_time_zone_host_key(void)
     TIME_ZONE_INFORMATION now;
     CHECK(GetTimeZoneInformation(&now) == TIME_ZONE_ID_UNKNOWN);
     CHECK(!RegGetValueW(z, NULL, L"TZI", RRF_RT_REG_BINARY, NULL, tzi, &sz) && !memcmp(tzi, &now.Bias, 4) && !memcmp(tzi + 8, &now.DaylightBias, 4));
+    /* review 278 L6: a process in another zone, then one in this zone again, reseed; identical rows stay as they are
+     * (were deleted and rewritten, growing the registry log at every TZ change) */
+    HKEY dyn;
+    FILETIME before = {0}, after = {0};
+    CHECK(!RegOpenKeyExW(z, L"Dynamic DST", 0, KEY_READ, &dyn)
+          && !RegQueryInfoKeyW(dyn, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &before));
+    RegCloseKey(dyn);
+    Sleep(20);
+    CHECK(SetEnvironmentVariableA("TZ", "UTC") && run_self("tz-key-touch", NULL, NULL) == 0);
+    CHECK(SetEnvironmentVariableA("TZ", "Asia/Tomsk") && run_self("tz-key-touch", NULL, NULL) == 0);
+    CHECK(!RegOpenKeyExW(z, L"Dynamic DST", 0, KEY_READ, &dyn)
+          && !RegQueryInfoKeyW(dyn, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &after));
+    RegCloseKey(dyn);
+    CHECK(!CompareFileTime(&before, &after));
     RegCloseKey(z);
 }
 
@@ -4932,6 +4946,7 @@ int main(int argc, char **argv)
     if (argc > 2 && !strcmp(argv[1], "ctrl")) return ctrl_child(argv[2]);
     if (argc > 1 && !strcmp(argv[1], "uef-crash")) return uef_crash_child();
     if (argc > 1 && !strcmp(argv[1], "geo")) { test_geo(); if (!fails) printf("KERNELEXT GEO OK\n"); return fails; }
+    if (argc > 1 && !strcmp(argv[1], "tz-key-touch")) { HKEY k; return RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE", 0, KEY_READ, &k) != 0; }   /* loads (and seeds) the registry */
     if (argc > 1 && !strcmp(argv[1], "tz-key")) { test_time_zone_host_key(); if (!fails) printf("KERNELEXT TZ KEY OK\n"); return fails; }
     if (argc > 1 && !strcmp(argv[1], "tz")) { test_time_zone_berlin(); if (!fails) printf("KERNELEXT TZ OK\n"); return fails; }
     /* tests/run_tests.sh: TITANIA_LOCALE=de-DE kernelext.exe nls-de */

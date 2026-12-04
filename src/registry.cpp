@@ -1185,9 +1185,25 @@ void seed_international(Key *tk)
     set_sz(tk, u"LocaleSourceIntl", src);
 }
 /* a zone key's Dynamic DST: rows of years first..last, replaced as a whole (no stale years); none when first == last */
+static bool value_is(const Key *k, const u16 &lname, DWORD type, const void *data, size_t n)
+{
+    auto it = k->values.find(lname);
+    return it != k->values.end() && it->second.type == type && it->second.data.size() == n && !memcmp(it->second.data.data(), data, n);
+}
+/* d already holds exactly these rows: seed_zone runs at every TZ change, an unchanged key must not grow the log (review 278 L6) */
+static bool dynamic_dst_same(const Key *d, const uint8_t (*rows)[44], int first, int last)
+{
+    uint32_t f = first, l = last;
+    if (first == last || d->values.size() != (size_t)(last - first + 3) || !d->children.empty()) return false;
+    if (!value_is(d, u"firstentry", REG_DWORD, &f, 4) || !value_is(d, u"lastentry", REG_DWORD, &l, 4)) return false;
+    for (int y = first; y <= last; y++)
+        if (!value_is(d, utf16(std::to_string(y)), REG_BINARY, rows[y - first], 44)) return false;
+    return true;
+}
 static void put_dynamic_dst(Key *k, const uint8_t (*rows)[44], int first, int last)
 {
     if (Key *old = walk(k, u"Dynamic DST", false)) {
+        if (dynamic_dst_same(old, rows, first, last)) return;
         record(OP_DELKEY, old);
         k->children.erase(lower(old->name));
         free_tree(old);
