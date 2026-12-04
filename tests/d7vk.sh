@@ -64,17 +64,17 @@ out=$(dp "$B32/tests")
 case $out in *"no Vulkan device"*) HAVE_VK=0; echo "d7vk: no Vulkan device on this host: only the fallback cases" ;; *) HAVE_VK=1 ;; esac
 [ $HAVE_VK = 1 ] && ck "32-bit: Titania's d7vk is ddraw.dll by default" 'printf "%s" "$out" | grep -qi "LOADED .*titania.d7vk.x32.ddraw.dll" || { echo "$out"; false; }'
 out=$(dp "$B32/tests" $NOVK)
-ck "no Vulkan device: the builtin, not d7vk" 'printf "%s" "$out" | grep -qi "LOADED .*windows.system32.ddraw.dll" || { echo "$out"; false; }'
+ck "no Vulkan device: the builtin, not d7vk" 'printf "%s" "$out" | grep -qi "LOADED .*windows.syswow64.ddraw.dll" || { echo "$out"; false; }'
 out=$(dp "$B32/tests" TITANIA_BUNDLED=0)
-ck "TITANIA_BUNDLED=0: the builtin" 'printf "%s" "$out" | grep -qi "LOADED .*windows.system32.ddraw.dll" || { echo "$out"; false; }'
+ck "TITANIA_BUNDLED=0: the builtin" 'printf "%s" "$out" | grep -qi "LOADED .*windows.syswow64.ddraw.dll" || { echo "$out"; false; }'
 out=$(dp "$B32/tests" PROTON_NO_D7VK=1)
-ck "PROTON_NO_D7VK=1: the builtin" 'printf "%s" "$out" | grep -qi "LOADED .*windows.system32.ddraw.dll" || { echo "$out"; false; }'
+ck "PROTON_NO_D7VK=1: the builtin" 'printf "%s" "$out" | grep -qi "LOADED .*windows.syswow64.ddraw.dll" || { echo "$out"; false; }'
 out=$(dp "$B32/tests" TITANIA_PROTON="$T/proton")
 [ $HAVE_VK = 1 ] && ck "Titania's d7vk before Proton's" 'printf "%s" "$out" | grep -qi "LOADED .*titania.d7vk.x32.ddraw.dll" || { echo "$out"; false; }'
 out=$(dp "$B32/tests" TITANIA_BUNDLED=0 TITANIA_PROTON="$T/proton")
 [ $HAVE_VK = 1 ] && ck "TITANIA_BUNDLED=0: Proton's d7vk is the fallback" 'printf "%s" "$out" | grep -qi "LOADED .*d7vk.i386-windows.ddraw.dll" || { echo "$out"; false; }'
 out=$(dp "$B32/tests" TITANIA_PROTON="$T/proton" PROTON_NO_D7VK=1)
-ck "PROTON_NO_D7VK=1: not Proton's d7vk either" 'printf "%s" "$out" | grep -qi "LOADED .*windows.system32.ddraw.dll" || { echo "$out"; false; }'
+ck "PROTON_NO_D7VK=1: not Proton's d7vk either" 'printf "%s" "$out" | grep -qi "LOADED .*windows.syswow64.ddraw.dll" || { echo "$out"; false; }'
 out=$(dp "$B/tests")
 ck "64-bit: the builtin (no 64-bit d7vk)" 'printf "%s" "$out" | grep -qi "LOADED .*windows.system32.ddraw.dll" || { echo "$out"; false; }'
 # the program's own ddraw.dll (cnc-ddraw, a game's wrapper) wins over d7vk
