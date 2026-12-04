@@ -136,9 +136,9 @@ static void test_calls(const char *how, void *(*make)(size_t, DWORD))
     /* NtYieldExecution: no arguments */
     st = ((f0)make(6, N_YIELD))();
     CHECK(st == ST_SUCCESS || st == 0x40000024 /* STATUS_NO_YIELD_PERFORMED */);
-    /* a number past the table, the second service table (win32k): STATUS_INVALID_SYSTEM_SERVICE */
+    /* a number past the table, past the second service table (win32k, win32u's): STATUS_INVALID_SYSTEM_SERVICE */
     CHECKX(((f0)make(7, 0x0FFF))(), ST_INVALID_SYSTEM_SERVICE);
-    CHECKX(((f0)make(7, 0x1000 | N_CLOSE))(), ST_INVALID_SYSTEM_SERVICE);
+    CHECKX(((f0)make(7, 0x1FFF))(), ST_INVALID_SYSTEM_SERVICE);
     /* bits above 13 are not the number's (Windows' kernel looks at bits 0-12) */
     CHECKX(((f1)make(8, 0x30000 | N_CLOSE))((HANDLE)(ULONG_PTR)0x7FFFFFF0), ST_INVALID_HANDLE);
     /* a Windows system call Titania does not implement (NtAcceptConnectPort): STATUS_NOT_IMPLEMENTED */
@@ -491,7 +491,7 @@ static int f1st_name_patch(unsigned char *b, DWORD size, const char *name)
 static void test_disk(void)
 {
     printf("disk\n");
-    static const char *const dlls[] = { "ntdll.dll", "kernel32.dll", "kernelbase.dll", "user32.dll", "wtsapi32.dll", "gdi32.dll" };
+    static const char *const dlls[] = { "ntdll.dll", "kernel32.dll", "kernelbase.dll", "user32.dll", "wtsapi32.dll", "gdi32.dll", "win32u.dll" };
     for (size_t i = 0; i < sizeof dlls / sizeof dlls[0]; i++) {
         DWORD size = 0;
         unsigned char *f = read_sys_file(dlls[i], &size);
@@ -713,6 +713,74 @@ static void test_image_write(void)
     VirtualFree(want, 0, MEM_RELEASE);
 }
 
+/* win32u.dll (src/syscall.cpp, win32u_table.inc): Windows always has it; programs and anti-cheats load it and read
+ * its NtUser and NtGdi stubs. Bug: "module win32u.dll not found", ARC Raiders quit at start. x86-64: Windows' stub
+ * bytes with numbers of the second table (bit 12), inside the module's image, the export directory agreeing; the calls
+ * user32 and gdi32 serve work through the stub, a copy, an indirect and a direct system call; the others answer
+ * STATUS_NOT_IMPLEMENTED. x86: plain exports and Wow64Transition. */
+static void test_win32u(void)
+{
+    printf("win32u\n");
+    HMODULE w = LoadLibraryA("win32u.dll");
+    CHECK(w != NULL);
+    if (!w) return;
+    CHECK(GetModuleHandleA("WIN32U.DLL") == w);
+    char path[MAX_PATH] = "", want[MAX_PATH];
+    GetModuleFileNameA(w, path, MAX_PATH);
+#ifdef _WIN64
+    UINT l = GetSystemDirectoryA(want, MAX_PATH);
+#else
+    UINT l = GetSystemWow64DirectoryA(want, MAX_PATH);   /* a 32-bit process's system DLLs: SysWOW64 */
+#endif
+    snprintf(want + l, sizeof want - l, "\\win32u.dll");
+    if (_stricmp(path, want)) { printf("FAIL: win32u's file %s, want %s\n", path, want); fails++; }
+    typedef SHORT (WINAPI *ks_t)(int);
+    typedef int (WINAPI *dc_t)(HDC, int);
+    ks_t ks = (ks_t)GetProcAddress(w, "NtUserGetKeyState");
+    dc_t dc = (dc_t)GetProcAddress(w, "NtGdiGetDeviceCaps");
+    f0 zap = (f0)GetProcAddress(w, "NtUserZapActiveAndFocus");   /* no builtin serves it */
+    CHECK(ks && dc && zap && GetProcAddress(w, "NtUserGetAsyncKeyState") && GetProcAddress(w, "NtGdiBitBlt"));
+    CHECK(!GetProcAddress(w, "ZwUserGetKeyState") && !GetProcAddress(w, "GetKeyState"));   /* only Windows' names */
+    if (!ks || !dc || !zap) return;
+    HDC screen = GetDC(NULL);
+    CHECKX(ks(VK_SHIFT), GetKeyState(VK_SHIFT));
+    CHECKX(dc(screen, HORZRES), GetDeviceCaps(screen, HORZRES));
+    CHECKX(dc(screen, BITSPIXEL), GetDeviceCaps(screen, BITSPIXEL));
+    CHECKX(zap(), ST_NOT_IMPLEMENTED);
+#ifdef _WIN64
+    static const char *const st[] = { "NtUserGetKeyState", "NtGdiGetDeviceCaps", "NtUserZapActiveAndFocus" };
+    DWORD num[3] = { 0 };
+    for (int i = 0; i < 3; i++) {
+        unsigned char *p = (unsigned char *)GetProcAddress(w, st[i]);
+        static const unsigned char head[] = { 0x4C, 0x8B, 0xD1, 0xB8 }, mid[] = { 0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01, 0x75, 0x03, 0x0F, 0x05, 0xC3 };
+        if (memcmp(p, head, 4) || memcmp(p + 8, mid, sizeof mid)) { printf("FAIL: %s: not Windows' stub bytes\n", st[i]); fails++; }
+        memcpy(&num[i], p + 4, 4);
+        if ((num[i] & ~0xFFFu) != 0x1000) { printf("FAIL: %s: number %#lx, not the win32k table's\n", st[i], (unsigned long)num[i]); fails++; }
+        if (dir_lookup(w, st[i]) != p) { printf("FAIL: %s: directory %p, GetProcAddress %p\n", st[i], dir_lookup(w, st[i]), p); fails++; }
+        MEMORY_BASIC_INFORMATION m;
+        CHECK(VirtualQuery(p, &m, sizeof m) && m.Type == MEM_IMAGE && m.AllocationBase == w && m.Protect == PAGE_EXECUTE_READ);
+    }
+    /* in number order, 32 bytes apart */
+    CHECKX((unsigned char *)GetProcAddress(w, st[1]) - (unsigned char *)GetProcAddress(w, st[0]), 32 * ((LONG_PTR)num[1] - (LONG_PTR)num[0]));
+    unsigned char *kp = (unsigned char *)ks;
+    typedef ULONG_PTR (WINAPI *u1)(ULONG_PTR);
+    SHORT want_ks = GetKeyState(VK_SHIFT);
+    CHECKX((SHORT)((u1)emit(20 * 64, kp, 32))(VK_SHIFT), want_ks);                  /* a copy of the stub */
+    CHECKX((SHORT)((u1)indirect_stub(21, num[0], kp + 0x12))(VK_SHIFT), want_ks);   /* an indirect system call */
+    CHECKX((SHORT)((u1)raw_stub(22, num[0]))(VK_SHIFT), want_ks);                   /* a direct one */
+    CHECKX(((f0)raw_stub(23, num[2]))(), ST_NOT_IMPLEMENTED);
+    CHECKX(((f0)indirect_stub(24, num[2], (unsigned char *)zap + 0x12))(), ST_NOT_IMPLEMENTED);
+    /* NtGdiGetDeviceCaps from a direct system call: two arguments */
+    typedef int (WINAPI *dc2)(HDC, int);
+    CHECKX(((dc2)raw_stub(25, num[1]))(screen, HORZRES), GetDeviceCaps(screen, HORZRES));
+#else
+    void **tr = (void **)GetProcAddress(w, "Wow64Transition");
+    CHECK(tr != NULL && *tr == ((void **)NtCurrentTeb())[0xC0 / 4]);
+#endif
+    ReleaseDC(NULL, screen);
+    CHECK(FreeLibrary(w));
+}
+
 int main(void)
 {
     code = VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
@@ -729,6 +797,7 @@ int main(void)
     test_wow64();
     test_calls("call fs:[0xC0]", raw_stub);
 #endif
+    test_win32u();
     test_disk();
     test_image_write();
     HANDLE t = CreateThread(NULL, 0, thread_calls, NULL, 0, NULL);

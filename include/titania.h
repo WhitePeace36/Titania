@@ -612,6 +612,11 @@ static inline DWORD tt_call_entry(DWORD (WINAPI *fn)(void *), void *arg, unsigne
 #else
 static inline DWORD tt_call_entry(DWORD (WINAPI *fn)(void *), void *arg, unsigned) { return fn(arg); }
 #endif
+/* the system call stubs of src/syscall.cpp (x86-64), one set per DLL that has them: ntdll's Nt and Zw exports, win32u's */
+enum { TT_STUBS_NTDLL = 0, TT_STUBS_WIN32U = 1 };
+int tt_syscall_stub_index(int set, const char *name);   /* -1: not a stub of the set */
+size_t tt_syscall_stub_span(int set);
+void tt_syscall_write_stubs(int set, uint8_t *at);
 /* a builtin export looked up once into *slot (constant-initialised, no guard). The slow path is an ms_abi
  * function: an export whose body only calls through the pointer spills no xmm6-15 (a guarded static's
  * __cxa_guard_acquire, or tt_builtin_lookup, is SysV and would make it do so on every call) */

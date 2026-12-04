@@ -81,7 +81,7 @@ const char *const image_dlls[] = {
     "ntdll", "kernel32", "kernelbase", "advapi32", "powrprof", "version", "psapi", "userenv", "pdh", "cfgmgr32", "netapi32",
     "mpr", "dnsapi", "wldap32", "wtsapi32", "bcrypt", "bcryptprimitives", "ncrypt", "crypt32", "secur32", "credui", "cryptui",
     "dhcpcsvc", "dxva2", "esent", "wevtapi", "sspicli", "security", "schannel", "ktmw32", "mscms", "wintrust", "winscard",
-    "msvcrt", "user32", "gdi32", "imm32", "dwmapi", "uxtheme", "shcore", "shell32", "shfolder", "combase", "shlwapi", "ole32",
+    "msvcrt", "user32", "gdi32", "win32u", "imm32", "dwmapi", "uxtheme", "shcore", "shell32", "shfolder", "combase", "shlwapi", "ole32",
     "oleaut32", "comctl32", "comdlg32", "oledlg", "msimg32", "usp10", "propsys", "mfplat", "mfreadwrite", "wmvcore", "mf", "evr",
     "mfmediaengine", "winspool.drv", "dwrite", "d2d1", "dcomp", "windowscodecs", "uiautomationcore", "oleacc", "setupapi",
     "advpack", "sfc", "newdev", "dbghelp", "imagehlp", "msi", "cabinet", "riched20", "riched32", "msftedit", "opengl32", "d3d10",

@@ -15,9 +15,11 @@ bool tt_loader::hidden_export(const char *n) { return !test_hooks && !strncmp(n,
 const char *tt_builtin_symbol(const void *addr, const char **dll)
 {
     if (!addr) return nullptr;
-    for (tt_export_table *t = export_tables; t; t = t->next)
+    for (tt_export_table *t = export_tables; t; t = t->next) {
+        if (!strcmp(t->dll, "win32u")) continue;   /* its exports stand for user32's and gdi32's functions: their names */
         for (size_t i = 0; i < t->count; i++)
             if (t->exports[i].fn == addr && t->exports[i].name[0] != '#' && !hidden_export(t->exports[i].name)) { if (dll) *dll = t->dll; return t->exports[i].name; }
+    }
     return nullptr;
 }
 
@@ -38,7 +40,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     /* C runtime */
     { "msvcrt", "msvcrt" },
     /* windowing, shell, COM */
-    { "user32", "user32" }, { "gdi32", "user32" }, { "imm32", "user32" }, { "dwmapi", "user32" }, { "uxtheme", "user32" },
+    { "user32", "user32" }, { "gdi32", "user32" }, { "win32u", "win32u" }, { "imm32", "user32" }, { "dwmapi", "user32" }, { "uxtheme", "user32" },
     { "shcore", "user32" }, { "shell32", "user32" }, { "shfolder", "user32" }, { "combase", "user32" }, { "shlwapi", "user32" }, { "ole32", "user32" }, { "oleaut32", "user32" },
     { "comctl32", "user32" }, { "comdlg32", "user32" }, { "oledlg", "user32" }, { "msimg32", "user32" }, { "usp10", "user32" }, { "propsys", "user32" }, { "mfplat", "user32" }, { "mfreadwrite", "user32" }, { "wmvcore", "user32" }, { "mf", "user32" }, { "evr", "user32" }, { "mfmediaengine", "user32" },
     { "winspool.drv", "user32" }, { "winspool", "user32" }, { "dwrite", "user32" }, { "d2d1", "user32" }, { "dcomp", "user32" }, { "windowscodecs", "user32" },

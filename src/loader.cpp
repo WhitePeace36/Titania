@@ -198,9 +198,11 @@ void *tt_loader::module_base_by_addr(const void *addr)
 static bool is_kernelbase_only(const char *name);
 static bool has_export_dir(const char *lname)
 {
-    return !strcmp(lname, "ntdll") || !strcmp(lname, "kernel32") || !strcmp(lname, "kernelbase");
+    return !strcmp(lname, "ntdll") || !strcmp(lname, "kernel32") || !strcmp(lname, "kernelbase") || !strcmp(lname, "win32u");
 }
 #ifdef __x86_64__
+/* the DLLs whose Nt exports are system call stubs (syscall.cpp): TT_STUBS_*, -1 for the others */
+static int stub_set(const char *lname) { return !strcmp(lname, "ntdll") ? TT_STUBS_NTDLL : !strcmp(lname, "win32u") ? TT_STUBS_WIN32U : -1; }
 extern "C" char __executable_start[], etext[];   /* the Linux binary's code */
 static bool is_code(const void *fn) { return (const char *)fn >= __executable_start && (const char *)fn < etext; }
 #endif
@@ -262,16 +264,16 @@ enum : uint32_t { LAZY_DIR_AT = 0x1000, LAZY_DIR_END = 0x100000, LAZY_THUNK = 16
                   LAZY_TABLE = TT_64 ? 0x80000 : 0 };
 /* table: x86-64's function pointers the thunks jump through (base + the image's last section) */
 struct lazy_dir { uint8_t *base; const char *lname; uint8_t *table; int state; };   /* state: 0 reserved, 1 building, 2 built */
-static lazy_dir lazy_dirs[3];
+static lazy_dir lazy_dirs[4];
 #ifdef __x86_64__
-/* ntdll's system call stubs (base + LAZY_END, syscall.cpp), once its module has them */
-static uint8_t *ntdll_stubs;
+/* ntdll's and win32u's system call stubs (base + LAZY_END, syscall.cpp), once their modules have them */
+static uint8_t *ntdll_stubs, *win32u_stubs;
+static bool is_stub_base(const uint8_t *at) { return at == __atomic_load_n(&ntdll_stubs, __ATOMIC_ACQUIRE) || at == __atomic_load_n(&win32u_stubs, __ATOMIC_ACQUIRE); }
 /* instrcb.cpp: ntdll's system call stubs (NULL: none, the Nt exports are the builtins) */
 uint8_t *tt_ntdll_stubs(void) { return __atomic_load_n(&ntdll_stubs, __ATOMIC_ACQUIRE); }
 extern "C" { uintptr_t tt_raise_return_pc; }   /* src/seh.cpp */
 extern "C" void *tt_instr_continue;   /* src/instrcb.cpp */
 #endif
-int tt_syscall_stub_index(const char *name);
 static int lazy_dir_count;
 static void *relay_wrap(void *target, const char *dll, const char *name, WORD ord);
 static bool relay_enabled(void);
@@ -348,7 +350,7 @@ static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, ui
                 memcpy(table + 8 * i, &to, 8);
             }
             f = LAZY_DIR_END + (uint32_t)(i * LAZY_THUNK);
-            int sn = stubs ? tt_syscall_stub_index(sc.ex[i]->name) : -1;
+            int sn = stubs ? tt_syscall_stub_index(stub_set(lname), sc.ex[i]->name) : -1;
             if (sn >= 0) f = LAZY_END + 32u * (uint32_t)sn;   /* the system call stub, the address GetProcAddress gives */
             if (body_rva && !strcmp(sc.ex[i]->name, "GetProcAddress")) f = body_rva;   /* kernel32's in-image body */
 #else
@@ -372,7 +374,7 @@ static void lazy_dir_build(lazy_dir &d, bool relay = false)
     uint8_t *dir = scratch_map(span), *thunks = TT_64 ? scratch_map(tspan) : NULL, *table = TT_64 ? scratch_map(LAZY_TABLE) : NULL;
     bool stubs = false;
 #ifdef __x86_64__
-    stubs = d.base + LAZY_END == __atomic_load_n(&ntdll_stubs, __ATOMIC_ACQUIRE);
+    stubs = is_stub_base(d.base + LAZY_END);
 #endif
     bool ok = dir && (!TT_64 || (thunks && table)) &&
               lazy_dir_fill(d.lname, d.base, stubs, dir, span, thunks, table, (uint32_t)(d.table - d.base), relay);
@@ -429,9 +431,9 @@ static builtin_layout layout_of(const char *lname, bool dir_slot)
     L.size = L.dir ? (size_t)LAZY_END : 0x1000;
     L.raise = L.dir && !strcmp(lname, "kernelbase");
 #ifdef __x86_64__
-    extern bool tt_syscall_stubs_active(void); extern size_t tt_syscall_stub_span(void);
-    L.stubs = L.dir && !strcmp(lname, "ntdll") && tt_syscall_stubs_active();
-    if (L.stubs) L.size += tt_syscall_stub_span();
+    extern bool tt_syscall_stubs_active(void);
+    L.stubs = L.dir && stub_set(lname) >= 0 && tt_syscall_stubs_active();
+    if (L.stubs) L.size += tt_syscall_stub_span(stub_set(lname));
 #endif
     if (L.raise) { L.raise_rva = (uint32_t)L.size; L.size += 0x1000; }
 #ifdef __x86_64__
@@ -531,8 +533,7 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
     if (!lazy_dir_fill(lname, nullptr, L.stubs, b + LAZY_DIR_AT, LAZY_DIR_END - LAZY_DIR_AT, b + LAZY_DIR_END, nullptr, L.table_rva)) {
         memset(b + LAZY_DIR_AT, 0, LAZY_END - LAZY_DIR_AT);   /* an empty directory, as memory has then */
     }
-    extern void tt_syscall_write_stubs(uint8_t *at);
-    if (L.stubs) tt_syscall_write_stubs(b + LAZY_END);
+    if (L.stubs) tt_syscall_write_stubs(stub_set(lname), b + LAZY_END);
     if (L.body) k32_body_code(b + L.body_rva);
 #endif
     if (L.raise) raise_page_code(out.data() + L.raise_rva);
@@ -632,7 +633,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     snprintf(m->name, sizeof m->name, "%s.dll", lname_noext);
     m->builtin = true;
     m->builtin_group = builtin_group(lname_noext);
-    builtin_layout L = layout_of(lname_noext, lazy_dir_count < 3);
+    builtin_layout L = layout_of(lname_noext, lazy_dir_count < 4);
     bool dir = L.dir;
     m->size = L.size;
     /* the header page (and the reservation for the directory): a module handle like any other (64 KiB boundary,
@@ -648,17 +649,20 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
         if (TT_64) tt_memory_register(m->base + LAZY_DIR_END, LAZY_END - LAZY_DIR_END, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base);
 #ifdef __x86_64__
         if (L.stubs) {
-            /* ntdll's system call stubs after the thunks (syscall.cpp): built now, they are what Nt and Zw resolve to */
-            extern size_t tt_syscall_stub_span(void); extern void tt_syscall_write_stubs(uint8_t *at);
-            size_t span = tt_syscall_stub_span();
+            /* ntdll's (win32u's) system call stubs after the thunks (syscall.cpp): built now, they are what Nt and Zw
+             * (win32u's Nt names) resolve to */
+            int set = stub_set(lname_noext);
+            size_t span = tt_syscall_stub_span(set);
             uint8_t *at = m->base + LAZY_END;
             mprotect(at, span, PROT_READ | PROT_WRITE);
-            tt_syscall_write_stubs(at);
+            tt_syscall_write_stubs(set, at);
             mprotect(at, span, PROT_READ | PROT_EXEC);
             tt_memory_register(at, span, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base);
-            __atomic_store_n(&ntdll_stubs, at, __ATOMIC_RELEASE);
+            __atomic_store_n(set == TT_STUBS_NTDLL ? &ntdll_stubs : &win32u_stubs, at, __ATOMIC_RELEASE);
             /* the APC and thread start dispatchers' NtContinue: through its stub from now on (instrcb.cpp) */
-            if (int sn = tt_syscall_stub_index("NtContinue"); sn >= 0) __atomic_store_n(&tt_instr_continue, (void *)(at + 32u * (unsigned)sn), __ATOMIC_RELEASE);
+            if (set == TT_STUBS_NTDLL)
+                if (int sn = tt_syscall_stub_index(TT_STUBS_NTDLL, "NtContinue"); sn >= 0)
+                    __atomic_store_n(&tt_instr_continue, (void *)(at + 32u * (unsigned)sn), __ATOMIC_RELEASE);
         }
 #endif
         if (L.raise) {
@@ -699,7 +703,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
         lazy_dir &d = lazy_dirs[lazy_dir_count];
         d.base = m->base;
         d.table = m->base + L.table_rva;
-        d.lname = !strcmp(lname_noext, "ntdll") ? "ntdll" : !strcmp(lname_noext, "kernel32") ? "kernel32" : "kernelbase";
+        d.lname = !strcmp(lname_noext, "ntdll") ? "ntdll" : !strcmp(lname_noext, "kernel32") ? "kernel32" : !strcmp(lname_noext, "win32u") ? "win32u" : "kernelbase";
         /* TITANIA_RELAY=1: built now, outside a fault handler and before the directory is published, so the thunks can
          * go through the relay (relay_wrap locks and allocates) and no fault handler builds it meanwhile (review 258 L4) */
         if (relay_enabled()) { lazy_dir_build(d, true); d.state = 2; }
@@ -1787,9 +1791,9 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
 {
     if (m->builtin) {   /* builtin ordinal exports are registered as "#N" */
 #ifdef __x86_64__
-        if (name && m->base + LAZY_END == __atomic_load_n(&ntdll_stubs, __ATOMIC_ACQUIRE)) {   /* ntdll's Nt and Zw: their stubs */
+        if (name && is_stub_base(m->base + LAZY_END)) {   /* ntdll's Nt and Zw, win32u's Nt: their stubs */
             void *fn = tt_builtin_lookup(m->name, name);   /* (NULL for a number without a builtin: its stub) */
-            int i = !fn || relay_wrap(fn, m->name, name, 0) == fn ? tt_syscall_stub_index(name) : -1;
+            int i = !fn || relay_wrap(fn, m->name, name, 0) == fn ? tt_syscall_stub_index(m->base + LAZY_END == win32u_stubs ? TT_STUBS_WIN32U : TT_STUBS_NTDLL, name) : -1;
             if (i >= 0) return m->base + LAZY_END + 32 * i;
             return relay_wrap(fn, m->name, name, 0);
         }

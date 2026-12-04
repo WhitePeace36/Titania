@@ -158,8 +158,8 @@ numbers from ntdll's stubs, run copies of them or jump to the `syscall` inside o
 - **SIGSYS**: from the program's code (anything but an ELF object ld.so loaded, `_dl_find_object`, and the vDSO;
   no locks) the handler sends the
   thread to `tt_sud_nt_entry`: the builtin of `eax & 0xFFF` with the Windows x64 convention (`r10`, `rdx`, `r8`,
-  `r9`, stack arguments copied by count), NTSTATUS in `rax`, back after the instruction. Bit 12 (win32k) and
-  unknown numbers: `STATUS_INVALID_SYSTEM_SERVICE`; known but unimplemented: `STATUS_NOT_IMPLEMENTED` (logged).
+  `r9`, stack arguments copied by count), NTSTATUS in `rax`, back after the instruction. Bit 12: win32u's table.
+  Unknown numbers: `STATUS_INVALID_SYSTEM_SERVICE`; known but unimplemented: `STATUS_NOT_IMPLEMENTED` (logged).
   From host code (ld.so, the vDSO's fallback, a library's inline system call): `tt_sud_host_entry` repeats it
   with the selector at ALLOW for one instruction (~0.7 us; a resume stack of 8 for nested SIGSYS). The selector
   is a function of the PC (`tt_syscall_pc_set`): a stopped thread whose context is replaced, NtContinue and the
@@ -173,6 +173,11 @@ numbers from ntdll's stubs, run copies of them or jump to the `syscall` inside o
   `KUSER_SHARED_DATA.SystemCall` is 1, so the `jne` leads to `jmp [0x7FFE1000 + 8n]` (a table page next to
   KUSER_SHARED_DATA) into the builtin. Absolute, so a copy runs the same way.
 - **Numbers**: `src/syscall_table.inc`, Windows 10 2004-22H2 (Titania reports 19045), with argument counts.
+- **win32u.dll** (`src/win32u_table.inc`): every NtUser/NtGdi name of Windows 10/11's win32u, numbers 0x1000 + the
+  index in name order (Windows' change per build; programs read them from the stubs), stubs as ntdll's (x86-64: in its
+  image, export directory, system32 file; table slots at 0x7FFE1000 + 8 * number). The calls with a user32/gdi32 builtin
+  of the same arguments (`w32_forward`) go there, the rest answer `STATUS_NOT_IMPLEMENTED`. x86: plain exports (arguments
+  of unimplemented ones unknown: they pop none) and `Wow64Transition`.
 - **WOW64**: 32-bit `call fs:[0xC0]` (`WOW32Reserved`, also exported as `ntdll!Wow64Transition`) goes to
   `tt_wow64_transition` (same table, stdcall).
 - Off: `TITANIA_SYSCALL_DISPATCH=0`, a kernel without it (one `TITANIA_DEBUG` line), the EOS anti-cheat

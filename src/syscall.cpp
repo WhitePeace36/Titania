@@ -46,7 +46,8 @@
  *    (seh.cpp's fault handler sends it to tt_sud_nt_entry).
  *  - The table: syscall_table.inc, Windows 10 2004-22H2's numbers (Titania reports 10.0.19045) with the argument
  *    counts; a number Titania does not implement answers STATUS_NOT_IMPLEMENTED (logged once), an unknown
- *    number or the second service table (win32k, bit 12) STATUS_INVALID_SYSTEM_SERVICE, as on Windows.
+ *    number STATUS_INVALID_SYSTEM_SERVICE, as on Windows. The second service table (win32k, bit 12): win32u.dll's
+ *    stubs and numbers (win32u_table.inc), the same bytes and table page.
  *
  * Stubs exist for every number with a name (Windows has them all): unimplemented ones answer STATUS_NOT_IMPLEMENTED.
  * Without Syscall User Dispatch (Linux before 5.11, TITANIA_SYSCALL_DISPATCH=0, the EOS anti-cheat bootstrapper,
@@ -97,6 +98,22 @@ constexpr bool numbered_in_order()
 static_assert(numbered_in_order(), "syscall_table.inc: one line per number, in order, from 0");
 static_assert(NSYS * 8 <= 0x1000, "the table page holds one pointer per number");
 constexpr NTSTATUS ST_NOT_IMPLEMENTED = (NTSTATUS)0xC0000002;
+/* win32u.dll's system calls (the win32k table, bit 12): numbers W32_BASE + index, names in C order */
+struct w32_entry { int8_t nargs; const char *name; };
+constexpr w32_entry w32_list[] = {
+#define TT_WIN32U(name, a) { a, #name },
+#include "win32u_table.inc"
+#undef TT_WIN32U
+};
+constexpr unsigned NW32 = sizeof w32_list / sizeof w32_list[0], W32_BASE = 0x1000;
+constexpr int cstr_cmp(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return (unsigned char)*a - (unsigned char)*b; }
+constexpr bool w32_sorted()
+{
+    for (unsigned i = 1; i < NW32; i++) if (cstr_cmp(w32_list[i - 1].name, w32_list[i].name) >= 0) return false;
+    return true;
+}
+static_assert(w32_sorted(), "win32u_table.inc: names in C order, each once");
+static_assert(NW32 < 0x1000, "the win32k table's numbers are W32_BASE + 0..0xFFF");
 }
 
 /* the dispatch table (tt_sud_nt_entry, tt_wow64_transition): the builtin of each number, NULL where there is none */
@@ -106,16 +123,98 @@ __attribute__((visibility("hidden"))) uint8_t tt_nt_syscall_nargs[NSYS];
 __attribute__((visibility("hidden"))) extern const uint32_t tt_nt_syscall_count;
 const uint32_t tt_nt_syscall_count = NSYS;
 }
+/* the same for win32u's numbers (index = number - W32_BASE; the SUD entry indexes from W32_BASE, so its count is the end) */
+extern "C" {
+__attribute__((visibility("hidden"))) void *tt_w32_syscall_fn[NW32];
+__attribute__((visibility("hidden"))) uint8_t tt_w32_syscall_nargs[NW32];
+__attribute__((visibility("hidden"))) extern const uint32_t tt_w32_syscall_end;
+const uint32_t tt_w32_syscall_end = W32_BASE + NW32;
+}
 static uint16_t by_name[NSYS];   /* sc_list indices sorted by name (tt_syscall_stub_index: no locks, no allocation) */
 static bool table_ready;
 
 /* a number without a builtin: STATUS_NOT_IMPLEMENTED, logged once per number */
 extern "C" __attribute__((visibility("hidden"))) WINAPI NTSTATUS tt_syscall_unimplemented(ULONG num)
 {
-    static uint64_t seen[(NSYS + 63) / 64];
-    if (num < NSYS && !(__atomic_fetch_or(&seen[num / 64], 1ull << (num % 64), __ATOMIC_RELAXED) & (1ull << (num % 64))))
-        tt_log("fixme: system call %#x (%s) is not implemented\n", num, sc_list[num].name);
+    static uint64_t seen[(NSYS + 63) / 64], seen_w32[(NW32 + 63) / 64];
+    uint64_t *bits = num < NSYS ? seen : seen_w32;
+    unsigned i = num < NSYS ? num : num - W32_BASE;
+    if ((num < NSYS || (num >= W32_BASE && i < NW32)) && !(__atomic_fetch_or(&bits[i / 64], 1ull << (i % 64), __ATOMIC_RELAXED) & (1ull << (i % 64))))
+        tt_log("fixme: system call %#x (%s) is not implemented\n", num, num < NSYS ? sc_list[i].name : w32_list[i].name);
     return ST_NOT_IMPLEMENTED;
+}
+
+/* win32u's calls that a user32 or gdi32 builtin serves: on Windows those functions are thin wrappers of these, with the
+ * same arguments (gdi32's CreateSolidBrush and CreatePen ignore the extra brush argument, as their stubs do). The others
+ * answer STATUS_NOT_IMPLEMENTED: a program sees the export and its stub, as on Windows, but no NtUser or NtGdi
+ * implementation of its own (Titania's window manager and GDI live in user32 and gdi32). */
+static const struct { const char *nt, *dll, *fn; } w32_forward[] = {
+    { "NtUserCloseClipboard", "user32", "CloseClipboard" }, { "NtUserCountClipboardFormats", "user32", "CountClipboardFormats" },
+    { "NtUserDestroyWindow", "user32", "DestroyWindow" }, { "NtUserEmptyClipboard", "user32", "EmptyClipboard" },
+    { "NtUserGetAncestor", "user32", "GetAncestor" }, { "NtUserGetAsyncKeyState", "user32", "GetAsyncKeyState" },
+    { "NtUserGetCaretBlinkTime", "user32", "GetCaretBlinkTime" }, { "NtUserGetClipboardOwner", "user32", "GetClipboardOwner" },
+    { "NtUserGetClipboardSequenceNumber", "user32", "GetClipboardSequenceNumber" }, { "NtUserGetCursorInfo", "user32", "GetCursorInfo" },
+    { "NtUserGetDC", "user32", "GetDC" }, { "NtUserGetDCEx", "user32", "GetDCEx" }, { "NtUserGetDoubleClickTime", "user32", "GetDoubleClickTime" },
+    { "NtUserGetForegroundWindow", "user32", "GetForegroundWindow" }, { "NtUserGetGUIThreadInfo", "user32", "GetGUIThreadInfo" },
+    { "NtUserGetKeyState", "user32", "GetKeyState" }, { "NtUserGetKeyboardLayout", "user32", "GetKeyboardLayout" },
+    { "NtUserGetKeyboardLayoutList", "user32", "GetKeyboardLayoutList" }, { "NtUserGetKeyboardState", "user32", "GetKeyboardState" },
+    { "NtUserGetOpenClipboardWindow", "user32", "GetOpenClipboardWindow" }, { "NtUserGetSystemMenu", "user32", "GetSystemMenu" },
+    { "NtUserGetThreadDesktop", "user32", "GetThreadDesktop" }, { "NtUserGetWindowDC", "user32", "GetWindowDC" },
+    { "NtUserGetWindowDisplayAffinity", "user32", "GetWindowDisplayAffinity" },
+    { "NtUserIsClipboardFormatAvailable", "user32", "IsClipboardFormatAvailable" }, { "NtUserMoveWindow", "user32", "MoveWindow" },
+    { "NtUserRedrawWindow", "user32", "RedrawWindow" }, { "NtUserSendInput", "user32", "SendInput" },
+    { "NtUserSetActiveWindow", "user32", "SetActiveWindow" }, { "NtUserSetFocus", "user32", "SetFocus" },
+    { "NtUserSetParent", "user32", "SetParent" }, { "NtUserSetWindowPos", "user32", "SetWindowPos" },
+    { "NtUserShowWindow", "user32", "ShowWindow" }, { "NtUserShowWindowAsync", "user32", "ShowWindowAsync" },
+    { "NtUserWindowFromDC", "user32", "WindowFromDC" },
+    { "NtGdiCombineRgn", "gdi32", "CombineRgn" }, { "NtGdiCreateBitmap", "gdi32", "CreateBitmap" },
+    { "NtGdiCreateCompatibleBitmap", "gdi32", "CreateCompatibleBitmap" }, { "NtGdiCreateCompatibleDC", "gdi32", "CreateCompatibleDC" },
+    { "NtGdiCreateEllipticRgn", "gdi32", "CreateEllipticRgn" }, { "NtGdiCreateRectRgn", "gdi32", "CreateRectRgn" },
+    { "NtGdiCreateSolidBrush", "gdi32", "CreateSolidBrush" }, { "NtGdiDeleteObjectApp", "gdi32", "DeleteObject" },
+    { "NtGdiDescribePixelFormat", "gdi32", "DescribePixelFormat" }, { "NtGdiEqualRgn", "gdi32", "EqualRgn" },
+    { "NtGdiGetBitmapBits", "gdi32", "GetBitmapBits" }, { "NtGdiGetDeviceCaps", "gdi32", "GetDeviceCaps" },
+    { "NtGdiGetDeviceGammaRamp", "gdi32", "GetDeviceGammaRamp" }, { "NtGdiGetFontData", "gdi32", "GetFontData" },
+    { "NtGdiGetPixel", "gdi32", "GetPixel" }, { "NtGdiGetRgnBox", "gdi32", "GetRgnBox" }, { "NtGdiLineTo", "gdi32", "LineTo" },
+    { "NtGdiOffsetRgn", "gdi32", "OffsetRgn" }, { "NtGdiPatBlt", "gdi32", "PatBlt" },
+    { "NtGdiSetDeviceGammaRamp", "gdi32", "SetDeviceGammaRamp" },
+};
+static int w32_index(const char *name)
+{
+    unsigned lo = 0, hi = NW32;
+    while (lo < hi) {
+        unsigned mid = (lo + hi) / 2;
+        int c = strcmp(w32_list[mid].name, name);
+        if (!c) return (int)mid;
+        if (c < 0) lo = mid + 1; else hi = mid;
+    }
+    return -1;
+}
+/* win32u's export of a call without a builtin; GetProcAddress, imports and the directory give its stub where there are
+ * stubs (x86-64), this function only where there are none (x86, or the table page was not available) */
+static WINAPI NTSTATUS tt_w32_unimplemented(void) { return ST_NOT_IMPLEMENTED; }
+#ifndef __x86_64__
+extern "C" char tt_wow64_transition[];
+static void *w32_wow64_transition = tt_wow64_transition;   /* WOW64's win32u has its own Wow64Transition */
+#endif
+/* win32u.dll's exports: every name of win32u_table.inc (registered before anything looks one up: lookups are memoised) */
+static void w32_register(void)
+{
+    for (const auto &f : w32_forward) {
+        int i = w32_index(f.nt);
+        void *fn = i >= 0 ? tt_builtin_lookup(f.dll, f.fn) : nullptr;
+        if (i < 0 || !fn || w32_list[i].nargs < 0) { tt_log("syscall: win32u!%s: no %s!%s\n", f.nt, f.dll, f.fn); continue; }
+        tt_w32_syscall_fn[i] = fn;
+        tt_w32_syscall_nargs[i] = (uint8_t)w32_list[i].nargs;
+    }
+    static tt_export ex[NW32 + 1];
+    static tt_export_table tab = { "win32u", ex, 0, NULL };
+    size_t n = 0;
+    for (unsigned i = 0; i < NW32; i++) ex[n++] = (tt_export){ w32_list[i].name, tt_w32_syscall_fn[i] ? tt_w32_syscall_fn[i] : (void *)tt_w32_unimplemented };
+#ifndef __x86_64__
+    ex[n++] = (tt_export){ "Wow64Transition", (void *)&w32_wow64_transition };
+#endif
+    tab.count = n;
+    tt_register_exports(&tab);
 }
 
 static void table_init(void)
@@ -130,15 +229,17 @@ static void table_init(void)
     }
     qsort(by_name, NSYS, sizeof by_name[0], [](const void *a, const void *b) {
         return strcmp(sc_list[*(const uint16_t *)a].name, sc_list[*(const uint16_t *)b].name); });
+    w32_register();
     table_ready = true;
 }
 
 /* The number of an Nt or Zw export (its stub in ntdll: every number with a name has one, as on Windows, so tools
  * that sort the Zw exports by address get the numbers right), else -1. Async-signal-safe (the export directory is
  * built in a fault handler). */
-int tt_syscall_stub_index(const char *name)
+int tt_syscall_stub_index(int set, const char *name)
 {
     if (!table_ready || !name || (strncmp(name, "Nt", 2) && strncmp(name, "Zw", 2))) return -1;
+    if (set == TT_STUBS_WIN32U) return w32_index(name);   /* win32u has no Zw names */
     unsigned lo = 0, hi = NSYS;
     while (lo < hi) {
         unsigned mid = (lo + hi) / 2;
@@ -155,19 +256,24 @@ int tt_syscall_stub_index(const char *name)
 static const uintptr_t TABLE_PAGE = 0x7FFE1000;
 static bool stubs_on;
 bool tt_syscall_stubs_active(void) { return stubs_on; }
-size_t tt_syscall_stub_span(void) { return (NSYS * 32 + 0xFFF) & ~(size_t)0xFFF; }
-/* the stubs of every number into at (tt_syscall_stub_span() bytes). A number whose export is not a system call
- * stub on Windows (NtQuerySystemTime) keeps its place with "mov eax, n; jmp [table]". */
-void tt_syscall_write_stubs(uint8_t *at)
+/* the table: one pointer per number of both tables (win32u's at 8 * (W32_BASE + i)), inside KUSER_SHARED_DATA's 64 KiB */
+static const size_t TABLE_SPAN = (8 * (W32_BASE + NW32) + 0xFFF) & ~(size_t)0xFFF;
+static_assert(TABLE_PAGE + TABLE_SPAN <= 0x7FFF0000, "the table stays inside the 64 KiB at 0x7FFE0000");
+size_t tt_syscall_stub_span(int set) { return ((set == TT_STUBS_WIN32U ? NW32 : NSYS) * 32 + 0xFFF) & ~(size_t)0xFFF; }
+/* the stubs of every number of the set into at (tt_syscall_stub_span() bytes): ntdll's in number order, win32u's in
+ * name order (= number order). win32u's have the same bytes as ntdll's on Windows. A number whose export is not a
+ * system call stub on Windows (NtQuerySystemTime) keeps its place with "mov eax, n; jmp [table]". */
+void tt_syscall_write_stubs(int set, uint8_t *at)
 {
-    memset(at, 0xCC, tt_syscall_stub_span());
-    for (unsigned i = 0; i < NSYS; i++) {
+    bool w32 = set == TT_STUBS_WIN32U;
+    memset(at, 0xCC, tt_syscall_stub_span(set));
+    for (unsigned i = 0; i < (w32 ? NW32 : NSYS); i++) {
         uint8_t *s = at + i * 32;
         static const uint8_t head[] = { 0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0, 0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01,
                                         0x75, 0x03, 0x0F, 0x05, 0xC3, 0xEB, 0x01, 0xC3, 0xFF, 0x24, 0x25, 0, 0, 0, 0, 0xC3 };
         static const uint8_t plain[] = { 0xB8, 0, 0, 0, 0, 0xFF, 0x24, 0x25, 0, 0, 0, 0 };
-        uint32_t n = i, slot = (uint32_t)(TABLE_PAGE + 8 * i);
-        if (sc_list[i].stub) { memcpy(s, head, 32); memcpy(s + 4, &n, 4); memcpy(s + 27, &slot, 4); }
+        uint32_t n = w32 ? W32_BASE + i : i, slot = (uint32_t)(TABLE_PAGE + 8 * n);
+        if (w32 || sc_list[i].stub) { memcpy(s, head, 32); memcpy(s + 4, &n, 4); memcpy(s + 27, &slot, 4); }
         else { memcpy(s, plain, sizeof plain); memcpy(s + 1, &n, 4); memcpy(s + 8, &slot, 4); }
     }
 }
@@ -215,9 +321,9 @@ static void stubs_init(void)
     extern void tt_kuser_put32(size_t off, uint32_t v);
     extern bool tt_kuser_reserved;   /* kernel32.cpp: the 64 KiB at 0x7FFE0000 are ours */
     if (!tt_kuser_page()) return;
-    void *p = mmap((void *)TABLE_PAGE, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | (tt_kuser_reserved ? MAP_FIXED : MAP_FIXED_NOREPLACE), -1, 0);
+    void *p = mmap((void *)TABLE_PAGE, TABLE_SPAN, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | (tt_kuser_reserved ? MAP_FIXED : MAP_FIXED_NOREPLACE), -1, 0);
     if (p != (void *)TABLE_PAGE) {
-        if (p != MAP_FAILED) munmap(p, 0x1000);
+        if (p != MAP_FAILED) munmap(p, TABLE_SPAN);
         TT_TRACE("syscall: 0x7FFE1000 not available: ntdll's Nt exports are the functions themselves\n");
         return;
     }
@@ -225,7 +331,9 @@ static void stubs_init(void)
     extern void *tt_relay_wrap_export(void *fn, const char *dll, const char *name);   /* TITANIA_RELAY=1: through the relay */
     for (unsigned i = 0; i < NSYS; i++)
         t[i] = tt_nt_syscall_fn[i] ? tt_relay_wrap_export(tt_nt_syscall_fn[i], "ntdll.dll", sc_list[i].name) : (void *)tt_syscall_unimpl_stub;
-    mprotect(p, 0x1000, PROT_READ);
+    for (unsigned i = 0; i < NW32; i++)
+        t[W32_BASE + i] = tt_w32_syscall_fn[i] ? tt_relay_wrap_export(tt_w32_syscall_fn[i], "win32u.dll", w32_list[i].name) : (void *)tt_syscall_unimpl_stub;
+    mprotect(p, TABLE_SPAN, PROT_READ);
     tt_kuser_put32(0x308, 1);   /* SystemCall: the stubs take the jne */
     unnamed_register();
     stubs_on = true;
@@ -288,17 +396,17 @@ __asm__(".pushsection .text\n"
         "    .cfi_rel_offset %rbp, 0\n"
         "    movq %rsp, %rbp\n"
         "    .cfi_def_cfa_register %rbp\n"
-        "    testl $0x1000, %eax\n"              /* the second table (win32k): none */
-        "    jnz 3f\n"
         "    movl %eax, %r10d\n"
-        "    andl $0xFFF, %r10d\n"
+        "    andl $0x1FFF, %r10d\n"              /* bit 12: the second table (win32k, win32u's numbers) */
+        "    cmpl $0x1000, %r10d\n"
+        "    jae 8f\n"
         "    cmpl tt_nt_syscall_count(%rip), %r10d\n"
         "    jae 3f\n"
         "    leaq tt_nt_syscall_fn(%rip), %r11\n"
-        "    movq (%r11,%r10,8), %r11\n"
+        "    leaq tt_nt_syscall_nargs(%rip), %rax\n"
+        "9:  movq (%r11,%r10,8), %r11\n"
         "    testq %r11, %r11\n"
         "    jz 4f\n"
-        "    leaq tt_nt_syscall_nargs(%rip), %rax\n"
         "    movzbl (%rax,%r10), %eax\n"
         "    subl $4, %eax\n"                    /* stack arguments */
         "    jbe 2f\n"
@@ -318,6 +426,11 @@ __asm__(".pushsection .text\n"
         "    .cfi_def_cfa %rsp, 8\n"
         "    jmp 6f\n"
         "    .cfi_def_cfa %rbp, 16\n"
+        "8:  cmpl tt_w32_syscall_end(%rip), %r10d\n"   /* the arrays indexed from 0x1000 */
+        "    jae 3f\n"
+        "    leaq tt_w32_syscall_fn-0x8000(%rip), %r11\n"
+        "    leaq tt_w32_syscall_nargs-0x1000(%rip), %rax\n"
+        "    jmp 9b\n"
         "3:  movl $0xC000001C, %eax\n"          /* STATUS_INVALID_SYSTEM_SERVICE */
         "    popq %rbp\n"
         "    .cfi_def_cfa %rsp, 8\n"
@@ -1085,15 +1198,16 @@ __asm__(".pushsection .text\n"
         "    call 6f\n"
         "6:  popl %ebx\n"
         "    addl $_GLOBAL_OFFSET_TABLE_+(.-6b), %ebx\n"
-        "    testl $0x1000, %eax\n"
-        "    jnz 3f\n"
-        "    andl $0xFFF, %eax\n"
+        "    andl $0x1FFF, %eax\n"               /* bit 12: the second table (win32k, win32u's numbers) */
+        "    cmpl $0x1000, %eax\n"
+        "    jae 8f\n"
         "    cmpl tt_nt_syscall_count@GOTOFF(%ebx), %eax\n"
         "    jae 3f\n"
         "    movl tt_nt_syscall_fn@GOTOFF(%ebx,%eax,4), %edx\n"
         "    testl %edx, %edx\n"
         "    jz 4f\n"
         "    movzbl tt_nt_syscall_nargs@GOTOFF(%ebx,%eax), %ecx\n"
+        "9:\n"
         "    andl $-16, %esp\n"
         "    leal (,%ecx,4), %eax\n"
         "    subl %eax, %esp\n"
@@ -1106,6 +1220,13 @@ __asm__(".pushsection .text\n"
         "    jnz 1b\n"
         "5:  call *%edx\n"
         "    jmp 7f\n"
+        "8:  cmpl tt_w32_syscall_end@GOTOFF(%ebx), %eax\n"
+        "    jae 3f\n"
+        "    movl tt_w32_syscall_fn-0x4000@GOTOFF(%ebx,%eax,4), %edx\n"
+        "    testl %edx, %edx\n"
+        "    jz 4f\n"
+        "    movzbl tt_w32_syscall_nargs-0x1000@GOTOFF(%ebx,%eax), %ecx\n"
+        "    jmp 9b\n"
         "3:  movl $0xC000001C, %eax\n"          /* STATUS_INVALID_SYSTEM_SERVICE */
         "    jmp 7f\n"
         "4:  pushl %eax\n"
