@@ -845,7 +845,8 @@ static WINAPI BOOL tt_SwapBuffers(HDC dc) { return swap_buffers(dc); }
  * (wglWineHwndDmaBuf*) is the wire protocol between its wined3d and its Wayland driver; Titania
  * composes GL and Vulkan windows on Wayland itself and never uses wined3d, so that channel reports
  * "no channel" with the protocol's own result codes. */
-struct wgl_dmabuf_desc_ { UINT fourcc, stride, offset; UINT64 modifier; };
+struct wgl_dmabuf_desc_ { UINT fourcc, stride, offset; alignas(8) UINT64 modifier; };
+static_assert(offsetof(wgl_dmabuf_desc_, modifier) == 16 && sizeof(wgl_dmabuf_desc_) == 24 && alignof(wgl_dmabuf_desc_) == 8);
 typedef EGLBoolean (*export_query_t)(EGLDisplay, void *, int *, int *, uint64_t *);
 typedef EGLBoolean (*export_t)(EGLDisplay, void *, int *, EGLint *, EGLint *);
 typedef void *(*create_image_t)(EGLDisplay, EGLContext, EGLenum, EGLClientBuffer, const intptr_t *);

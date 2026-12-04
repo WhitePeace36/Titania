@@ -243,7 +243,8 @@ constexpr HRESULT DXGI_ERROR_WAS_STILL_DRAWING_ = (HRESULT)0x887A000A;
 struct Rational { UINT num, den; };
 struct ModeDesc { UINT w, h; Rational rate; UINT format, scanline, scaling; };
 struct SwapDesc { ModeDesc mode; UINT count_s, quality_s, usage, buffers; HWND window; BOOL windowed; UINT effect, flags; };
-struct SwapStats { UINT present_count, refresh_count, sync_refresh_count; int64_t sync_qpc, sync_gpu; };
+struct SwapStats { UINT present_count, refresh_count, sync_refresh_count; alignas(8) int64_t sync_qpc, sync_gpu; };
+static_assert(offsetof(SwapStats, sync_qpc) == 16 && offsetof(SwapStats, sync_gpu) == 24 && sizeof(SwapStats) == 32 && alignof(SwapStats) == 8);
 struct PresentParams { UINT ndirty; RECT *dirty; RECT *scroll; POINT *offset; };
 struct RGBA { float r, g, b, a; };
 /* IDXGISwapChain4 (dxgi1_5.h), in vtable order */

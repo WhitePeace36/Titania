@@ -591,8 +591,9 @@ static CDECL int tt__ctime64_s(char *b, size_t n, const int64_t *t) { return cti
 static CDECL int tt__ctime32_s(char *b, size_t n, const int32_t *t) { int64_t v = t ? *t : 0; return ctime_s_impl(b, n, t ? &v : NULL, MAX_TIME32); }
 static CDECL int tt__wctime64_s(WCHAR *b, size_t n, const int64_t *t) { return ctime_s_impl(b, n, t, MAX_TIME64); }
 static CDECL int tt__wctime32_s(WCHAR *b, size_t n, const int32_t *t) { int64_t v = t ? *t : 0; return ctime_s_impl(b, n, t ? &v : NULL, MAX_TIME32); }
-/* struct _timespec64 { __time64_t tv_sec; long tv_nsec; } (16 bytes on both architectures) */
-struct ms_timespec64 { int64_t tv_sec; int32_t tv_nsec; };
+/* struct _timespec64 { __time64_t tv_sec; long tv_nsec; } (16 bytes on both architectures; alignas(8) for i386) */
+struct ms_timespec64 { alignas(8) int64_t tv_sec; int32_t tv_nsec; };
+static_assert(sizeof(ms_timespec64) == 16 && offsetof(ms_timespec64, tv_nsec) == 8 && alignof(ms_timespec64) == 8);
 static CDECL int tt__timespec64_get(ms_timespec64 *ts, int base)
 {
     if (!ts || base != 1 /* TIME_UTC */) return 0;

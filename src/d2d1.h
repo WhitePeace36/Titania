@@ -24,7 +24,7 @@
 namespace d2d {
 
 typedef float FLOAT;
-typedef uint64_t D2D1_TAG;
+typedef ULONGLONG D2D1_TAG;
 typedef uint16_t UINT16;
 
 constexpr HRESULT D2DERR_WRONG_STATE = (HRESULT)0x88990001, D2DERR_NOT_INITIALIZED = (HRESULT)0x88990002,
@@ -71,6 +71,10 @@ struct ID2D1Geometry; struct ID2D1Brush;
 struct D2D1_LAYER_PARAMETERS { D2D1_RECT_F contentBounds; ID2D1Geometry *geometricMask; UINT32 maskAntialiasMode; D2D1_MATRIX_3X2_F maskTransform; FLOAT opacity; ID2D1Brush *opacityBrush; UINT32 layerOptions; };
 struct D2D1_DRAWING_STATE_DESCRIPTION { UINT32 antialiasMode, textAntialiasMode; D2D1_TAG tag1, tag2; D2D1_MATRIX_3X2_F transform; };
 struct D2D1_DRAWING_STATE_DESCRIPTION1 { UINT32 antialiasMode, textAntialiasMode; D2D1_TAG tag1, tag2; D2D1_MATRIX_3X2_F transform; UINT32 primitiveBlend, unitMode; };
+static_assert(sizeof(D2D1_DRAWING_STATE_DESCRIPTION) == 48 && alignof(D2D1_DRAWING_STATE_DESCRIPTION) == 8 &&
+              offsetof(D2D1_DRAWING_STATE_DESCRIPTION, tag1) == 8 && offsetof(D2D1_DRAWING_STATE_DESCRIPTION, transform) == 24 &&
+              sizeof(D2D1_DRAWING_STATE_DESCRIPTION1) == 56 && alignof(D2D1_DRAWING_STATE_DESCRIPTION1) == 8 &&
+              offsetof(D2D1_DRAWING_STATE_DESCRIPTION1, primitiveBlend) == 48);
 struct D2D1_FACTORY_OPTIONS { UINT32 debugLevel; };
 struct D2D1_CREATION_PROPERTIES { UINT32 threadingMode, debugLevel, options; };
 struct D2D1_MAPPED_RECT { UINT32 pitch; BYTE *bits; };

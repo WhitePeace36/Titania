@@ -76,21 +76,21 @@ typedef uint8_t  BYTE, BOOLEAN, UCHAR;
 typedef uint16_t WORD, USHORT, WCHAR;
 typedef uint32_t DWORD, ULONG, UINT;
 typedef uint32_t UINT32;
-typedef uint64_t UINT64;
 typedef int32_t  LONG, INT, BOOL;
 typedef int16_t  SHORT;
 #ifdef __x86_64__
 typedef int64_t  LONGLONG;
-typedef uint64_t ULONGLONG, DWORD64, ULONG64;
+typedef uint64_t ULONGLONG, DWORD64, ULONG64, UINT64;
 typedef double   DOUBLE;
 #define TT_PAD64(name) uint32_t name;   /* padding that exists only in the 64-bit layout */
 #else
 /* MSVC aligns 64-bit members to 8 also on x86; i386 Linux aligns them to 4 (as Wine does) */
 typedef int64_t  LONGLONG __attribute__((aligned(8)));
-typedef uint64_t ULONGLONG __attribute__((aligned(8))), DWORD64 __attribute__((aligned(8))), ULONG64 __attribute__((aligned(8)));
+typedef uint64_t ULONGLONG __attribute__((aligned(8))), DWORD64 __attribute__((aligned(8))), ULONG64 __attribute__((aligned(8))), UINT64 __attribute__((aligned(8)));
 typedef double   DOUBLE __attribute__((aligned(8)));
 #define TT_PAD64(name)
 #endif
+static_assert(alignof(LONGLONG) == 8 && alignof(ULONGLONG) == 8 && alignof(UINT64) == 8 && alignof(DOUBLE) == 8);
 typedef intptr_t  LONG_PTR, INT_PTR, SSIZE_T;
 typedef uintptr_t ULONG_PTR, UINT_PTR, SIZE_T, DWORD_PTR;
 typedef void    *HANDLE, *HMODULE, *HINSTANCE, *LPVOID, *PVOID, *HWND, *HDC, *HMONITOR, *HICON, *HCURSOR, *HBRUSH, *HMENU, *FARPROC;
