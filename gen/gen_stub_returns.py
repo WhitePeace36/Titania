@@ -15,6 +15,7 @@ Kinds (loader_builtin.cpp stub_kinds[]):
   error     ERROR_CALL_NOT_IMPLEMENTED      mmresult  MMSYSERR_NOTSUPPORTED      mcierror  MCIERR_UNSUPPORTED_FUNCTION
   configret CR_CALL_NOT_IMPLEMENTED         secstatus SEC_E_UNSUPPORTED_FUNCTION
   minus1    -1 (INVALID_HANDLE_VALUE, INVALID_FILE_ATTRIBUTES, SOCKET_ERROR, HFILE_ERROR, CRT -1) + last error
+  gpstatus  NotImplemented (6), the GDI+ flat API's GpStatus
 Exports with no prototype anywhere are left out: the stub returns 0 and says so under TITANIA_DEBUG.
 
 usage: gen/gen_stub_returns.py wine src/stub_returns.inc        (wine: the source tree, with dlls/ and include/)
@@ -30,7 +31,7 @@ from gen_stub_args import builtin_dlls, implemented_names, any_re   # noqa: E402
 
 MINGW_INCLUDE = os.environ.get('MINGW_INCLUDE', '/usr/x86_64-w64-mingw32/include')
 
-KINDS = ['zero', 'void', 'hresult', 'ntstatus', 'error', 'mmresult', 'mcierror', 'configret', 'secstatus', 'minus1']
+KINDS = ['zero', 'void', 'hresult', 'ntstatus', 'error', 'mmresult', 'mcierror', 'configret', 'secstatus', 'minus1', 'gpstatus']
 CONV = (r'WINAPIV|WINAPI|NTAPI|APIENTRY|CALLBACK|CDECL|__cdecl|__stdcall|STDAPICALLTYPE|STDMETHODCALLTYPE|WSAAPI|'
         r'RPC_ENTRY|SEC_ENTRY|PASCAL|FASTCALL|__fastcall|IMAGEAPI|NET_API_FUNCTION|DNS_API_FUNCTION|WINGDIPAPI|'
         r'GDIPCONST_WINAPI|MSCMSAPI|D3DAPI|DWMAPI|WINHTTPAPI|INTERNETAPI|URLCACHEAPI|BOOLAPI|STDAPIVCALLTYPE')
@@ -97,6 +98,8 @@ def classify(name, rettype, bodies=(), dll=''):
         return 'hresult'
     if t == 'NTSTATUS':
         return 'ntstatus'
+    if t in ('GpStatus', 'Status'):
+        return 'gpstatus'                                 # GDI+ flat API: Ok is 0, NotImplemented is 6
     if t in ('MMRESULT',):
         return 'mmresult'
     if t == 'MCIERROR':
@@ -275,6 +278,7 @@ def self_test():
         ('GetTickCount', 'WINBASEAPI DWORD', ['{ return ticks; }'], 'zero'),
         ('CoCreateFoo', 'HRESULT', [], 'hresult'),
         ('NtFoo', 'NTSYSAPI NTSTATUS', [], 'ntstatus'),
+        ('GdipFoo', 'GpStatus WINGDIPAPI', [], 'gpstatus'),
         ('waveInFoo', 'MMRESULT', [], 'mmresult'),
         ('mciSendCommandA', 'MCIERROR', [], 'mcierror'),
         ('CM_Get_Foo', 'CMAPI CONFIGRET', [], 'configret'),

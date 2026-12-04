@@ -425,7 +425,7 @@ int tt_check_exports(void)
  * Windows has no stubs (the import fails at load); a stub fails like the function would: by the return type, from
  * src/stub_returns.inc (gen/gen_stub_returns.py, Wine's and the SDK's prototypes). */
 enum stub_kind : uint8_t { STUB_ZERO, STUB_VOID, STUB_HRESULT, STUB_NTSTATUS, STUB_ERROR, STUB_MMRESULT, STUB_MCIERROR,
-                           STUB_CONFIGRET, STUB_SECSTATUS, STUB_MINUS1, STUB_UNKNOWN };
+                           STUB_CONFIGRET, STUB_SECSTATUS, STUB_MINUS1, STUB_GPSTATUS, STUB_UNKNOWN };
 static const struct { uint64_t value; const char *what; } stub_kinds[] = {
     { 0, "0 (FALSE/NULL)" },                           /* BOOL, pointers, handles, counts */
     { 0, "nothing (void)" },
@@ -437,6 +437,7 @@ static const struct { uint64_t value; const char *what; } stub_kinds[] = {
     { 0x34, "CR_CALL_NOT_IMPLEMENTED" },
     { 0x80090302, "SEC_E_UNSUPPORTED_FUNCTION" },
     { ~(uint64_t)0, "-1 (INVALID_HANDLE_VALUE)" },     /* INVALID_HANDLE_VALUE, INVALID_FILE_ATTRIBUTES, SOCKET_ERROR, CRT -1 */
+    { 6, "NotImplemented (GpStatus)" },                /* gdiplus: Ok is 0 */
     { 0, "0, return type unknown" },
 };
 #include "stub_returns.inc"
