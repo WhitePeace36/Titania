@@ -4419,9 +4419,40 @@ static void test_gap_cpu(void)
     CloseHandle(f); CloseHandle(ev);
 }
 
+static volatile LONG pss_allocs, pss_frees; static void *pss_ctx_seen;
+static void *WINAPI pss_alloc(void *ctx, DWORD size) { pss_ctx_seen = ctx; InterlockedIncrement(&pss_allocs); return HeapAlloc(GetProcessHeap(), 0, size); }
+static void WINAPI pss_free(void *ctx, void *p) { pss_ctx_seen = ctx; InterlockedIncrement(&pss_frees); HeapFree(GetProcessHeap(), 0, p); }
+static void test_gap_pss(void)
+{
+    typedef struct { void *Context; void *(WINAPI *AllocRoutine)(void *, DWORD); void (WINAPI *FreeRoutine)(void *, void *); } ALLOC;
+    DWORD (WINAPI *pCreate)(const ALLOC *, void **) = K32("PssWalkMarkerCreate");
+    DWORD (WINAPI *pFree)(void *) = K32("PssWalkMarkerFree");
+    DWORD (WINAPI *pGet)(void *, ULONG_PTR *) = K32("PssWalkMarkerGetPosition");
+    DWORD (WINAPI *pSet)(void *, ULONG_PTR) = K32("PssWalkMarkerSetPosition");
+    DWORD (WINAPI *pSeek)(void *) = K32("PssWalkMarkerSeekToBeginning");
+    CHECK(pCreate && pFree && pGet && pSet && pSeek && KB("PssWalkMarkerCreate"));
+    if (!pCreate || !pFree || !pGet || !pSet || !pSeek) return;
+    void *m = (void *)1; ULONG_PTR pos = 77;
+    CHECK(pCreate(NULL, &m) == ERROR_SUCCESS && m && m != (void *)1);
+    CHECK(pGet(m, &pos) == ERROR_SUCCESS && pos == 0);   /* a new marker is at the beginning */
+    CHECK(pSet(m, (ULONG_PTR)-1) == ERROR_SUCCESS && pGet(m, &pos) == ERROR_SUCCESS && pos == (ULONG_PTR)-1);
+    CHECK(pSet(m, 12345) == ERROR_SUCCESS && pGet(m, &pos) == ERROR_SUCCESS && pos == 12345);
+    CHECK(pSeek(m) == ERROR_SUCCESS && pGet(m, &pos) == ERROR_SUCCESS && pos == 0);
+    CHECK(pFree(m) == ERROR_SUCCESS);
+    /* the caller's allocator, with its context */
+    ALLOC a = { (void *)0x251, pss_alloc, pss_free };
+    CHECK(pCreate(&a, &m) == ERROR_SUCCESS && pss_allocs == 1 && pss_ctx_seen == (void *)0x251);
+    CHECK(pFree(m) == ERROR_SUCCESS && pss_frees == 1);
+    /* bad arguments */
+    CHECK(pCreate(NULL, NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(pGet(NULL, &pos) == ERROR_INVALID_PARAMETER && pSet(NULL, 1) == ERROR_INVALID_PARAMETER && pSeek(NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(pFree(NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(pCreate(NULL, &m) == ERROR_SUCCESS && pGet(m, NULL) == ERROR_INVALID_PARAMETER && pFree(m) == ERROR_SUCCESS);
+}
+
 int main(int argc, char **argv)
 {
-    if (argc > 1 && !strcmp(argv[1], "gaps")) { test_gap_a_forms(); test_gap_files(); test_gap_cpu(); if (!fails) printf("KERNELEXT GAPS OK\n"); return fails; }
+    if (argc > 1 && !strcmp(argv[1], "gaps")) { test_gap_a_forms(); test_gap_files(); test_gap_cpu(); test_gap_pss(); if (!fails) printf("KERNELEXT GAPS OK\n"); return fails; }
     if (argc > 2 && !strcmp(argv[1], "ctrl")) return ctrl_child(argv[2]);
     if (argc > 1 && !strcmp(argv[1], "uef-crash")) return uef_crash_child();
     if (argc > 1 && !strcmp(argv[1], "tz")) { test_time_zone_berlin(); if (!fails) printf("KERNELEXT TZ OK\n"); return fails; }

@@ -401,6 +401,48 @@ static WINAPI DWORD tt_GetDllDirectoryA(DWORD len, char *buf)
     return r;
 }
 
+/* ------------------------------------------------------------------ PSS walk markers
+ * A walk marker holds a position in a snapshot walk (PssWalkSnapshot's cursor): created with the caller's
+ * PSS_ALLOCATOR (NULL: the process heap), the position is opaque to the caller, 0 is the beginning. The calls return
+ * Win32 error codes. */
+struct pss_allocator { void *ctx; void *(WINAPI *alloc)(void *ctx, DWORD size); void (WINAPI *free)(void *ctx, void *p); };
+struct pss_marker { ULONG_PTR pos; pss_allocator a; bool own; };
+static WINAPI DWORD tt_PssWalkMarkerCreate(const pss_allocator *a, pss_marker **out)
+{
+    if (!out || (a && (!a->alloc || !a->free))) return ERROR_INVALID_PARAMETER;
+    *out = nullptr;
+    pss_marker *m = a ? (pss_marker *)a->alloc(a->ctx, sizeof *m) : (pss_marker *)malloc(sizeof *m);
+    if (!m) return ERROR_NOT_ENOUGH_MEMORY;
+    m->pos = 0; m->own = !a;
+    if (a) m->a = *a; else m->a = {};
+    *out = m;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PssWalkMarkerFree(pss_marker *m)
+{
+    if (!m) return ERROR_INVALID_PARAMETER;
+    if (m->own) free(m); else { pss_allocator a = m->a; a.free(a.ctx, m); }
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PssWalkMarkerGetPosition(pss_marker *m, ULONG_PTR *pos)
+{
+    if (!m || !pos) return ERROR_INVALID_PARAMETER;
+    *pos = m->pos;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PssWalkMarkerSetPosition(pss_marker *m, ULONG_PTR pos)
+{
+    if (!m) return ERROR_INVALID_PARAMETER;
+    m->pos = pos;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PssWalkMarkerSeekToBeginning(pss_marker *m)
+{
+    if (!m) return ERROR_INVALID_PARAMETER;
+    m->pos = 0;
+    return ERROR_SUCCESS;
+}
+
 /* ------------------------------------------------------------------ toolhelp32 */
 
 struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
@@ -2196,7 +2238,8 @@ TT_EXPORTS("kernel32", kernel32_ext,
     TT_X(PowerClearRequest), TT_X(GetUserGeoID), TT_X(GetGeoInfoW), TT_X(GetUserDefaultGeoName), TT_X(GetConsoleProcessList),
     TT_X(CreateHardLinkW), TT_X(CreateHardLinkA), TT_X(CreateSymbolicLinkW), TT_X(CreateSymbolicLinkA),
     TT_X(GetLogicalDriveStringsW), TT_X(GetLogicalDriveStringsA), TT_X(SearchPathW), TT_X(SearchPathA), TT_X(NeedCurrentDirectoryForExePathW), TT_X(NeedCurrentDirectoryForExePathA), TT_X(AddDllDirectory),
-    TT_X(RemoveDllDirectory), TT_X(SetDefaultDllDirectories), TT_X(SetDllDirectoryW), TT_X(SetDllDirectoryA), TT_X(GetDllDirectoryW), TT_X(GetDllDirectoryA),
+    TT_X(RemoveDllDirectory), TT_X(SetDefaultDllDirectories), TT_X(SetDllDirectoryW), TT_X(SetDllDirectoryA), TT_X(GetDllDirectoryW), TT_X(GetDllDirectoryA), TT_X(PssWalkMarkerCreate), TT_X(PssWalkMarkerFree),
+    TT_X(PssWalkMarkerGetPosition), TT_X(PssWalkMarkerSetPosition), TT_X(PssWalkMarkerSeekToBeginning),
     TT_X(CreateToolhelp32Snapshot), TT_X(Process32FirstW), TT_X(Process32NextW), TT_X(Process32First), TT_X(Process32Next),
     TT_X(Module32FirstW), TT_X(Module32NextW), TT_X(Module32First), TT_X(Module32Next), TT_X(Thread32First), TT_X(Thread32Next),
     TT_X(OpenThread), TT_X(K32GetModuleBaseNameW), TT_X(K32GetModuleBaseNameA), TT_X(K32GetModuleFileNameExW),
