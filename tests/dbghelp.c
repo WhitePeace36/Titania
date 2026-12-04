@@ -118,6 +118,77 @@ static void test_symbols(void)
     CHECK(UnDecorateSymbolName("x", NULL, 0, 0) == 0);
 }
 
+/* SymGetSymFromAddr / SymGetLineFromAddr: the 32-bit forms (DWORD address, IMAGEHLP_SYMBOL with a DWORD
+ * Address), exported by both arches; called through GetProcAddress because x64 headers map the names to the 64
+ * forms. Bug (topic 231): SymGetSymFromAddr was missing; SymGetLineFromAddr was the 64 form, whose 20 argument
+ * bytes unbalanced an i386 caller's stack (16 bytes pushed). */
+struct sym32 { DWORD SizeOfStruct, Address, Size, Flags, MaxNameLength; char Name[1]; };
+typedef BOOL (WINAPI *symaddr32_fn)(HANDLE, DWORD, DWORD *, struct sym32 *);
+typedef BOOL (WINAPI *lineaddr32_fn)(HANDLE, DWORD, DWORD *, void *);
+#ifndef _WIN64
+/* ESP change across a stdcall call with 4 DWORD arguments (0 when the callee pops exactly 16 bytes) */
+static void *g_fn; static DWORD g_a1, g_a2;
+static int esp_delta(void *fn, DWORD a1, DWORD a2)
+{
+    int delta;
+    g_fn = fn; g_a1 = a1; g_a2 = a2;
+    __asm__ volatile("movl %%esp, %%esi\n\tpushl $0\n\tpushl $0\n\tpushl %[a2]\n\tpushl %[a1]\n\tcall *%[fn]\n\t"
+                     "movl %%esp, %%eax\n\tsubl %%esi, %%eax\n\tmovl %%esi, %%esp"
+                     : "=a"(delta) : [a1] "m"(g_a1), [a2] "m"(g_a2), [fn] "m"(g_fn) : "ecx", "edx", "esi", "memory", "cc");
+    return delta;
+}
+#endif
+static void test_sym32(void)
+{
+    HMODULE dh = GetModuleHandleA("dbghelp.dll");
+    symaddr32_fn get = (symaddr32_fn)GetProcAddress(dh, "SymGetSymFromAddr");
+    lineaddr32_fn line = (lineaddr32_fn)GetProcAddress(dh, "SymGetLineFromAddr");
+    CHECK(get != NULL && line != NULL);
+    if (!get || !line) return;
+    char buf[sizeof(struct sym32) + 64];
+    struct sym32 *s = (struct sym32 *)buf;
+    ULONG_PTR two = (ULONG_PTR)dbg_exported_two;
+    DWORD disp;
+    if ((ULONG_PTR)(DWORD)two == two) {   /* i386, or an x64 image below 4 GB */
+        memset(buf, 0xcc, sizeof buf); s->SizeOfStruct = sizeof *s; s->MaxNameLength = 64; disp = 0xdeadbeef;
+        CHECK(get(proc, (DWORD)two + 3, &disp, s));
+        CHECK(!strcmp(s->Name, "dbg_exported_two") && s->Address == (DWORD)two && disp == 3 && s->Flags == SYMFLAG_EXPORT && s->Size == 0);
+        CHECK(get(proc, (DWORD)two, NULL, s) && s->Address == (DWORD)two);   /* no displacement pointer */
+        memset(buf, 0xcc, sizeof buf); s->SizeOfStruct = sizeof *s; s->MaxNameLength = 5;
+        CHECK(get(proc, (DWORD)two, &disp, s) && !memcmp(s->Name, "dbg_", 5) && (BYTE)s->Name[5] == 0xcc && disp == 0);   /* truncated, terminated, no overrun */
+        memset(buf, 0xcc, sizeof buf); s->SizeOfStruct = sizeof *s; s->MaxNameLength = 0;
+        CHECK(get(proc, (DWORD)two, &disp, s) && (BYTE)s->Name[0] == 0xcc);   /* no name buffer: Name untouched */
+    } else {
+        s->SizeOfStruct = sizeof *s; s->MaxNameLength = 64; disp = 0xdeadbeef;
+        SetLastError(0xdeadbeef);   /* the image is above 4 GB: the DWORD address cannot reach it */
+        CHECK(!get(proc, (DWORD)two, &disp, s) && GetLastError() != 0xdeadbeef && disp == 0xdeadbeef);
+    }
+    s->SizeOfStruct = sizeof *s; s->MaxNameLength = 64; disp = 0xdeadbeef;
+    SetLastError(0xdeadbeef);
+    CHECK(!get(proc, 0x10, &disp, s) && GetLastError() == ERROR_MOD_NOT_FOUND && disp == 0xdeadbeef);
+    SetLastError(0xdeadbeef);
+    CHECK(!get(proc, 0xffffffff, &disp, s) && GetLastError() != 0xdeadbeef);
+    SetLastError(0xdeadbeef);
+    CHECK(!get(proc, (DWORD)two, &disp, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    s->SizeOfStruct = 4;
+    SetLastError(0xdeadbeef);
+    CHECK(!get(proc, (DWORD)two, &disp, s) && GetLastError() == ERROR_INVALID_PARAMETER);
+    s->SizeOfStruct = sizeof *s;
+    SetLastError(0xdeadbeef);
+    CHECK(!get((HANDLE)0x1234, (DWORD)two, &disp, s) && GetLastError() == ERROR_INVALID_HANDLE);
+    /* SymGetLineFromAddr: no line information, and the caller's stack stays balanced (i386 stdcall) */
+    IMAGEHLP_LINE l32; memset(&l32, 0, sizeof l32); l32.SizeOfStruct = sizeof l32;
+    DWORD ld = 0xdeadbeef;
+    CHECK(!line(proc, (DWORD)two, &ld, &l32));
+    CHECK(!line(proc, (DWORD)two, &ld, &l32));
+    SetLastError(0xdeadbeef);
+    CHECK(!line(proc, (DWORD)two, &ld, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+#ifndef _WIN64
+    CHECK(esp_delta((void *)line, (DWORD)proc, (DWORD)two) == 0);
+    CHECK(esp_delta((void *)get, (DWORD)proc, (DWORD)two) == 0);
+#endif
+}
+
 static void test_walk(void)
 {
     dbg_walk_a();
@@ -280,6 +351,7 @@ int main(void)
 {
     proc = GetCurrentProcess();
     test_symbols();
+    test_sym32();
     test_walk();
     test_images();
     test_imagehlp();

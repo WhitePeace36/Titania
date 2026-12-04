@@ -473,6 +473,25 @@ static WINAPI BOOL tt_SymGetSymFromAddr64(HANDLE process, DWORD64 addr, DWORD64 
     if (disp) *disp = addr - start;
     return TRUE;
 }
+/* The 32-bit form (both arches export it): a DWORD address and IMAGEHLP_SYMBOL (DWORD Address). Its own entry,
+ * not an alias of the 64 form: i386 callers push 16 argument bytes, not 20 (seen missing in a real game, topic 231). */
+namespace {
+struct IMAGEHLP_SYMBOL_ { DWORD SizeOfStruct, Address, Size, Flags, MaxNameLength; char Name[1]; };
+}
+static WINAPI BOOL tt_SymGetSymFromAddr(HANDLE process, DWORD addr, DWORD *disp, IMAGEHLP_SYMBOL_ *s)
+{
+    if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    tt::ScopedLock l(sym_lock);
+    sym_process *p = find_proc(process);
+    if (!p) return FALSE;
+    if (s->SizeOfStruct < sizeof(IMAGEHLP_SYMBOL_) - 1) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    std::string name; DWORD64 start, base;
+    if (!lookup(p, addr, &name, &start, &base)) return FALSE;
+    s->Address = (DWORD)start; s->Size = 0; s->Flags = 0x200 /* SYMFLAG_EXPORT */;
+    if (s->MaxNameLength) snprintf(s->Name, s->MaxNameLength, "%s", name.c_str());
+    if (disp) *disp = (DWORD)(addr - start);
+    return TRUE;
+}
 static WINAPI BOOL tt_SymGetSymFromName64(HANDLE process, const char *spec, IMAGEHLP_SYMBOL64_ *s)
 {
     if (!s || !spec) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
@@ -522,6 +541,8 @@ static WINAPI BOOL tt_SymGetLineFromAddr64(HANDLE process, DWORD64 addr, DWORD *
     tt_set_last_error(ERROR_INVALID_ADDRESS_);                         /* no line information without PDB/DWARF parsing */
     return FALSE;
 }
+/* its own entry for the same reason as SymGetSymFromAddr: a DWORD address (16 argument bytes on i386) */
+static WINAPI BOOL tt_SymGetLineFromAddr(HANDLE process, DWORD addr, DWORD *disp, void *line) { return tt_SymGetLineFromAddr64(process, addr, disp, line); }
 static WINAPI BOOL tt_SymRegisterCallback64(HANDLE process, void *cb, ULONG64 ctx) { (void)cb; (void)ctx; tt::ScopedLock l(sym_lock); return find_proc(process) != nullptr; }
 static WINAPI BOOL tt_SymRegisterCallbackW64(HANDLE process, void *cb, ULONG64 ctx) { return tt_SymRegisterCallback64(process, cb, ctx); }
 
@@ -1239,7 +1260,7 @@ TT_EXPORTS("dbghelp", dbghelp,
     TT_X(SymGetModuleBase64), TT_X(SymGetModuleBase), TT_X(SymGetModuleInfo64), TT_X(SymGetModuleInfoW64), TT_X(SymFunctionTableAccess64),
     TT_X(SymFunctionTableAccess), TT_X(SymFromAddr), TT_X(SymFromAddrW), TT_X(SymFromName), TT_X(SymFromNameW), TT_X(SymGetSymFromAddr64),
     TT_X(SymGetSymFromName64), TT_X(SymEnumSymbols), TT_X(SymEnumSymbolsW), TT_X(SymGetLineFromAddr64),
-    { "SymGetLineFromAddrW64", (void *)tt_SymGetLineFromAddr64 }, { "SymGetLineFromAddr", (void *)tt_SymGetLineFromAddr64 },
+    { "SymGetLineFromAddrW64", (void *)tt_SymGetLineFromAddr64 }, TT_X(SymGetLineFromAddr), TT_X(SymGetSymFromAddr),
     TT_X(SymRegisterCallback64), TT_X(SymRegisterCallbackW64), TT_X(UnDecorateSymbolName), TT_X(UnDecorateSymbolNameW),
     TT_X(StackWalk64), TT_X(StackWalkEx),
 #ifndef __x86_64__
