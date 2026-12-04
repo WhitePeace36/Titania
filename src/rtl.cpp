@@ -993,15 +993,39 @@ static bool process_handle(HANDLE h)
     tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
     return (bool)o;
 }
-/* Windows' defaults: 200 KiB minimum, 1380 KiB maximum, no hard limits */
+/* Working-set limits: Windows' defaults (200 KiB minimum, 1380 KiB maximum, no hard limits) until the process
+ * sets its own; they read back. Linux has no per-process working set to size, and trimming (-1, -1) only moves
+ * pages to the standby list on Windows, so nothing observable is left out. Another process's: ERROR_ACCESS_DENIED. */
+static bool other_process(HANDLE h) { return h != (HANDLE)(LONG_PTR)-1 && ((DWORD (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "GetProcessId"))(h) != (DWORD)getpid(); }
+static SIZE_T ws_min = 200 * 1024, ws_max = 1380 * 1024;
+static DWORD ws_flags = 0x2 | 0x8;                                 /* QUOTA_LIMITS_HARDWS_MIN_DISABLE | _MAX_DISABLE */
+static pthread_mutex_t ws_lock = PTHREAD_MUTEX_INITIALIZER;
 static WINAPI BOOL tt_GetProcessWorkingSetSizeEx(HANDLE h, SIZE_T *mn, SIZE_T *mx, DWORD *flags)
 {
     if (!mn || !mx || !flags) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (!process_handle(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    *mn = 200 * 1024; *mx = 1380 * 1024;
-    *flags = 0x2 | 0x8;                                            /* QUOTA_LIMITS_HARDWS_MIN_DISABLE | _MAX_DISABLE */
+    pthread_mutex_lock(&ws_lock);
+    *mn = ws_min; *mx = ws_max; *flags = ws_flags;
+    pthread_mutex_unlock(&ws_lock);
+    if (other_process(h)) { *mn = 200 * 1024; *mx = 1380 * 1024; *flags = 0x2 | 0x8; }
     return TRUE;
 }
+static WINAPI BOOL tt_SetProcessWorkingSetSizeEx(HANDLE h, SIZE_T mn, SIZE_T mx, DWORD flags)
+{
+    if (!process_handle(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (other_process(h)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    bool trim = mn == (SIZE_T)-1 && mx == (SIZE_T)-1;
+    if ((flags & ~0xFu) || (flags & 3) == 3 || (flags & 0xC) == 0xC                /* unknown bits, enable and disable together */
+        || (!trim && (mn == (SIZE_T)-1 || mx == (SIZE_T)-1 || mn > mx))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (trim) return TRUE;
+    pthread_mutex_lock(&ws_lock);
+    ws_min = mn; ws_max = mx;
+    if (flags & 3) ws_flags = (ws_flags & ~3u) | (flags & 3);
+    if (flags & 0xC) ws_flags = (ws_flags & ~0xCu) | (flags & 0xC);
+    pthread_mutex_unlock(&ws_lock);
+    return TRUE;
+}
+static WINAPI BOOL tt_SetProcessWorkingSetSize(HANDLE h, SIZE_T mn, SIZE_T mx) { return tt_SetProcessWorkingSetSizeEx(h, mn, mx, 0); }
 static WINAPI BOOL tt_GetProcessWorkingSetSize(HANDLE h, SIZE_T *mn, SIZE_T *mx) { DWORD f; return tt_GetProcessWorkingSetSizeEx(h, mn, mx, &f); }
 
 /* ================================================================== number and currency formatting (en-US data) */
@@ -1060,6 +1084,6 @@ TT_EXPORTS("ntdll", rtl,
 TT_EXPORTS("advapi32", rtl_advapi, TT_X(IsTextUnicode))
 TT_EXPORTS("kernel32", rtl_k32,
     TT_X(FileTimeToDosDateTime), TT_X(DosDateTimeToFileTime), TT_X(LocalFileTimeToFileTime), TT_X(GetComputerNameExA),
-    TT_X(GetProcessWorkingSetSize), TT_X(GetProcessWorkingSetSizeEx),
+    TT_X(GetProcessWorkingSetSize), TT_X(GetProcessWorkingSetSizeEx), TT_X(SetProcessWorkingSetSize), TT_X(SetProcessWorkingSetSizeEx),
     TT_X(GetNumberFormatW), TT_X(GetNumberFormatEx), TT_X(GetCurrencyFormatW), TT_X(GetCurrencyFormatEx), TT_X(GetNumberFormatA),
     TT_X(GetCurrencyFormatA))

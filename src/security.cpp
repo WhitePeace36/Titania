@@ -842,6 +842,15 @@ bool tt_privilege_enabled(DWORD luid)
     TokRef t((HANDLE)(LONG_PTR)-6);
     return t && token_priv_enabled(t.t, luid);
 }
+/* is a privilege held at all (enabled or not) in the effective token: kernel32 enables such a privilege for a
+ * call that needs it (SetPriorityClass(REALTIME_PRIORITY_CLASS)) */
+bool tt_privilege_held(DWORD luid)
+{
+    TokRef t((HANDLE)(LONG_PTR)-6);
+    if (!t) return false;
+    tt::ScopedLock l(t.t->lock);
+    return priv_index(t.t, luid) >= 0;
+}
 bool tt_sec::priv_enabled(DWORD luid) { return tt_privilege_enabled(luid); }
 /* AdjustTokenPrivileges on one token: only privileges the token holds change (the others give
  * ERROR_NOT_ALL_ASSIGNED with success); PreviousState lists the privileges whose state changed,

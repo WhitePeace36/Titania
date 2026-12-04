@@ -145,6 +145,30 @@ static int test_priority_affinity(void)
     PCHECK(!SetPriorityClass(GetCurrentProcess(), 0x1234) && GetLastError() == ERROR_INVALID_PARAMETER);
     PCHECK(SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) && GetPriorityClass(GetCurrentProcess()) == BELOW_NORMAL_PRIORITY_CLASS);
     PCHECK(SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS) && GetPriorityClass(GetCurrentProcess()) == NORMAL_PRIORITY_CLASS);
+    /* REALTIME_PRIORITY_CLASS: kept only when the token holds SeIncreaseBasePriorityPrivilege, else silently HIGH
+     * (Windows); checked under a token without any privilege (impersonated), then the process's own */
+    {
+        HANDLE pt = NULL, rt = NULL, imp = NULL;
+        int made = OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &pt)
+                   && CreateRestrictedToken(pt, DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL, 0, NULL, &rt)
+                   && DuplicateToken(rt, SecurityImpersonation, &imp);
+        PCHECK(made);
+        if (made && SetThreadToken(NULL, imp)) {
+            SetLastError(0xdead);
+            PCHECK(SetPriorityClass(GetCurrentProcess(), REALTIME_PRIORITY_CLASS) && GetPriorityClass(GetCurrentProcess()) == HIGH_PRIORITY_CLASS);
+            PCHECK(GetLastError() == 0xdead);
+            PCHECK(RevertToSelf());
+        } else PCHECK(!"SetThreadToken");
+        BOOL held = FALSE; LUID ib; DWORD n = 0; BYTE tpb[4096]; TOKEN_PRIVILEGES *tp = (TOKEN_PRIVILEGES *)tpb;
+        if (pt && LookupPrivilegeValueA(NULL, "SeIncreaseBasePriorityPrivilege", &ib) && GetTokenInformation(pt, TokenPrivileges, tp, sizeof tpb, &n))
+            for (DWORD i = 0; i < tp->PrivilegeCount; i++) if (!memcmp(&tp->Privileges[i].Luid, &ib, sizeof ib)) held = TRUE;
+        PCHECK(SetPriorityClass(GetCurrentProcess(), REALTIME_PRIORITY_CLASS));
+        PCHECK(GetPriorityClass(GetCurrentProcess()) == (held ? REALTIME_PRIORITY_CLASS : HIGH_PRIORITY_CLASS));
+        PCHECK(SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS) && GetPriorityClass(GetCurrentProcess()) == NORMAL_PRIORITY_CLASS);
+        if (imp) CloseHandle(imp);
+        if (rt) CloseHandle(rt);
+        if (pt) CloseHandle(pt);
+    }
     SetLastError(0);
     PCHECK(!GetPriorityClass(bad) && GetLastError() == ERROR_INVALID_HANDLE);
     /* affinity */
@@ -460,6 +484,330 @@ static int start_stack_tests(void)
     printf("start routine stack: %lu %lu %lu mod 16\n", code[0], code[1], code[2]);
     return pfails;
 }
+/* NtSetInformationProcess and the kernel32 calls on it (bug: every class reported success, these calls too):
+ * real effect and read-back, or an NT status for what Titania cannot do */
+typedef LONG (WINAPI *sip_fn)(HANDLE, int, void *, ULONG);
+typedef LONG (WINAPI *qip_fn)(HANDLE, int, void *, ULONG, ULONG *);
+static int enable_privilege(const char *name, BOOL on)
+{
+    HANDLE tok; TOKEN_PRIVILEGES tp = { 1, { { { 0, 0 }, on ? SE_PRIVILEGE_ENABLED : 0 } } };
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &tok)) return 0;
+    int ok = LookupPrivilegeValueA(NULL, name, &tp.Privileges[0].Luid) && AdjustTokenPrivileges(tok, FALSE, &tp, 0, NULL, NULL)
+             && GetLastError() == ERROR_SUCCESS;
+    CloseHandle(tok);
+    return ok;
+}
+static int process_info_tests(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    sip_fn sip = (sip_fn)GetProcAddress(nt, "NtSetInformationProcess");
+    qip_fn qip = (qip_fn)GetProcAddress(nt, "NtQueryInformationProcess");
+    HANDLE self = GetCurrentProcess(), ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    HANDLE qonly = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, GetCurrentProcessId());
+    HANDLE full = OpenProcess(PROCESS_ALL_ACCESS, FALSE, GetCurrentProcessId());
+    ULONG v = 0, ret = 0; ULONG_PTR mask; BYTE pc[2]; LONG st;
+    PCHECK(sip && qip && qonly && full);
+    if (!sip || !qip) return pfails;
+    /* handles: none, not a process, no PROCESS_SET_INFORMATION */
+    v = 1;
+    PCHECK(sip(NULL, 22, &v, 4) == (LONG)0xC0000008);
+    PCHECK(sip((HANDLE)(ULONG_PTR)0xdead0, 22, &v, 4) == (LONG)0xC0000008);
+    PCHECK(sip(ev, 22, &v, 4) == (LONG)0xC0000024);
+    PCHECK(sip(qonly, 22, &v, 4) == (LONG)0xC0000022);
+    /* query-only, unknown and negative classes */
+    PCHECK(sip(self, 0, &v, 4) == (LONG)0xC0000003);
+    PCHECK(sip(self, 27, &v, 4) == (LONG)0xC0000003);
+    PCHECK(sip(self, 1000, &v, 4) == (LONG)0xC0000003);
+    PCHECK(sip(self, -1, &v, 4) == (LONG)0xC0000003);
+    /* ProcessPriorityClass: PROCESS_PRIORITY_CLASS, 2 bytes */
+    pc[0] = 0; pc[1] = 5;                                                       /* below normal */
+    PCHECK(sip(self, 18, pc, 2) == 0);
+    PCHECK(GetPriorityClass(self) == BELOW_NORMAL_PRIORITY_CLASS);
+    memset(pc, 0xcc, 2);
+    PCHECK(qip(self, 18, pc, 2, &ret) == 0 && pc[1] == 5 && pc[0] == 0 && ret == 2);
+    PCHECK(qip(self, 18, pc, 1, &ret) == (LONG)0xC0000004 && ret == 2);
+    PCHECK(sip(self, 18, pc, 1) == (LONG)0xC0000004);
+    PCHECK(sip(self, 18, pc, 4) == (LONG)0xC0000004);
+    pc[1] = 0; PCHECK(sip(self, 18, pc, 2) == (LONG)0xC000000D);
+    pc[1] = 7; PCHECK(sip(self, 18, pc, 2) == (LONG)0xC000000D);
+    pc[1] = 255; PCHECK(sip(self, 18, pc, 2) == (LONG)0xC000000D);
+    enable_privilege("SeIncreaseBasePriorityPrivilege", FALSE);
+    pc[1] = 4; PCHECK(sip(self, 18, pc, 2) == (LONG)0xC0000061);             /* realtime needs the privilege */
+    PCHECK(GetPriorityClass(self) == BELOW_NORMAL_PRIORITY_CLASS);
+    pc[1] = 2; PCHECK(sip(full, 18, pc, 2) == 0);
+    PCHECK(GetPriorityClass(self) == NORMAL_PRIORITY_CLASS);
+    /* ProcessAffinityMask: a subset of the system's, never 0, exactly a pointer's size */
+    DWORD_PTR pm, sm;
+    PCHECK(GetProcessAffinityMask(self, &pm, &sm));
+    mask = sm & (~sm + 1);                                                      /* the lowest CPU */
+    PCHECK(sip(self, 21, &mask, sizeof mask) == 0);
+    PCHECK(GetProcessAffinityMask(self, &pm, &sm) && pm == mask);
+    mask = 0; PCHECK(sip(self, 21, &mask, sizeof mask) == (LONG)0xC000000D);
+    mask = (ULONG_PTR)-1;
+    if (sm != (ULONG_PTR)-1) PCHECK(sip(self, 21, &mask, sizeof mask) == (LONG)0xC000000D);
+    PCHECK(sip(self, 21, &mask, 2) == (LONG)0xC0000004);
+    PCHECK(sip(self, 21, &mask, sizeof mask + 4) == (LONG)0xC0000004);
+    mask = sm; PCHECK(sip(self, 21, &mask, sizeof mask) == 0);
+    PCHECK(GetProcessAffinityMask(self, &pm, &sm) && pm == sm);
+    /* ProcessPriorityBoost, and Get/SetProcessPriorityBoost on it */
+    BOOL dis = 7;
+    PCHECK(GetProcessPriorityBoost(self, &dis) && dis == FALSE);
+    v = 0xffffffff; PCHECK(sip(self, 22, &v, 4) == 0);                         /* any nonzero disables */
+    PCHECK(GetProcessPriorityBoost(self, &dis) && dis == TRUE);
+    v = 9; PCHECK(qip(self, 22, &v, 4, NULL) == 0 && v == 1);
+    PCHECK(SetProcessPriorityBoost(self, FALSE));
+    PCHECK(GetProcessPriorityBoost(full, &dis) && dis == FALSE);
+    PCHECK(sip(self, 22, &v, 8) == (LONG)0xC0000004);
+    SetLastError(0); PCHECK(!SetProcessPriorityBoost(ev, TRUE) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0); PCHECK(!GetProcessPriorityBoost(NULL, &dis) && GetLastError() == ERROR_INVALID_HANDLE);
+    /* ProcessIoPriority: very low .. normal; high and critical need the privilege; 5+ invalid */
+    v = 0; PCHECK(sip(self, 33, &v, 4) == 0);
+    v = 9; PCHECK(qip(self, 33, &v, 4, NULL) == 0 && v == 0);
+    v = 1; PCHECK(sip(self, 33, &v, 4) == 0);
+    v = 9; PCHECK(qip(self, 33, &v, 4, NULL) == 0 && v == 1);
+    v = 3; PCHECK(sip(self, 33, &v, 4) == (LONG)0xC0000061);
+    v = 5; PCHECK(sip(self, 33, &v, 4) == (LONG)0xC000000D);
+    v = 0xffffffff; PCHECK(sip(self, 33, &v, 4) == (LONG)0xC000000D);
+    v = 2; PCHECK(sip(self, 33, &v, 2) == (LONG)0xC0000004);
+    PCHECK(sip(self, 33, &v, 4) == 0);
+    v = 9; PCHECK(qip(self, 33, &v, 4, NULL) == 0 && v == 2);
+    /* ProcessDefaultHardErrorMode: the error mode with SEM_FAILCRITICALERRORS (bit 0) inverted, both ways (kernelbase) */
+    UINT em = GetErrorMode();
+    v = SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS; PCHECK(sip(self, 12, &v, 4) == 0);
+    PCHECK(GetErrorMode() == SEM_NOGPFAULTERRORBOX);
+    v = 0; PCHECK(qip(self, 12, &v, 4, NULL) == 0 && v == (SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS));
+    v = 0; PCHECK(sip(self, 12, &v, 4) == 0 && GetErrorMode() == SEM_FAILCRITICALERRORS);
+    SetErrorMode(0);
+    v = 0; PCHECK(qip(self, 12, &v, 4, NULL) == 0 && v == SEM_FAILCRITICALERRORS);
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
+    v = 9; PCHECK(qip(self, 12, &v, 4, NULL) == 0 && v == SEM_NOOPENFILEERRORBOX);
+    PCHECK(sip(self, 12, &v, 2) == (LONG)0xC0000004 && sip(self, 12, NULL, 4) == (LONG)0xC0000004);
+    SetErrorMode(em);
+    v = 7; PCHECK(qip(self, 12, &v, 4, NULL) == 0 && v == (em ^ SEM_FAILCRITICALERRORS));
+    /* ProcessExecuteFlags: DEP permanently on */
+    v = 0; PCHECK(qip(self, 34, &v, 4, NULL) == 0 && v == 9);
+    v = 2;                                                                      /* MEM_EXECUTE_OPTION_ENABLE */
+#ifdef _WIN64
+    PCHECK(sip(self, 34, &v, 4) == (LONG)0xC000000D);
+#else
+    PCHECK(sip(self, 34, &v, 4) == (LONG)0xC0000022);
+    PCHECK(sip(self, 34, &v, 8) == (LONG)0xC0000004);
+#endif
+    DWORD depf = 5; BOOL perm = 5;
+    PCHECK(GetProcessDEPPolicy(self, &depf, &perm) && depf == PROCESS_DEP_ENABLE && perm == TRUE);
+    PCHECK(GetSystemDEPPolicy() == 1 /* AlwaysOn */);
+    SetLastError(0); PCHECK(!SetProcessDEPPolicy(0));
+#ifdef _WIN64
+    PCHECK(GetLastError() == ERROR_NOT_SUPPORTED);
+#else
+    PCHECK(GetLastError() == ERROR_ACCESS_DENIED);
+#endif
+    /* ProcessInstrumentationCallback: never a success without the callback being called (it would hide system calls
+     * from anti-cheat); another process needs SeDebugPrivilege first (Windows) */
+    struct { ULONG version, reserved; void *cb; } icb = { 0, 0, (void *)idle_thread };
+    PCHECK(sip(self, 40, &icb, sizeof icb) == (LONG)0xC00000BB);
+    PCHECK(sip(self, 40, &icb.cb, sizeof icb.cb) == (LONG)0xC00000BB);
+    PCHECK(sip(full, 40, &icb.cb, sizeof icb.cb) == (LONG)0xC00000BB);
+    PCHECK(sip(self, 40, &icb, 2) == (LONG)0xC0000004);
+    PCHECK(sip(self, 40, &icb, sizeof icb + 1) == (LONG)0xC0000004);
+    PCHECK(sip(self, 40, &icb, sizeof icb - 1) == (LONG)0xC0000004);
+    PCHECK(sip(self, 40, NULL, sizeof icb) == (LONG)0xC0000004);
+    PCHECK(sip(qonly, 40, &icb, sizeof icb) == (LONG)0xC0000022);
+    /* another process (this test, started suspended and never run) */
+    char exe[MAX_PATH], cmd[MAX_PATH + 8];
+    GetModuleFileNameA(NULL, exe, MAX_PATH);
+    snprintf(cmd, sizeof cmd, "\"%s\"", exe);
+    STARTUPINFOA csi = { sizeof csi }; PROCESS_INFORMATION cpi = { 0 };
+    PCHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &csi, &cpi));
+    HANDLE child = cpi.hProcess;
+    if (child) {
+        enable_privilege("SeDebugPrivilege", FALSE);
+        PCHECK(sip(child, 40, &icb, sizeof icb) == (LONG)0xC0000061);
+        PCHECK(sip(child, 40, &icb, 3) == (LONG)0xC0000004);
+        if (enable_privilege("SeDebugPrivilege", TRUE)) {
+            PCHECK(sip(child, 40, &icb, sizeof icb) == (LONG)0xC00000BB);
+            enable_privilege("SeDebugPrivilege", FALSE);
+        }
+        /* hints with no Linux effect: accepted for another process (as Windows), not kept */
+        v = 1; PCHECK(sip(child, 39, &v, 4) == 0);
+        v = 9; PCHECK(qip(child, 39, &v, 4, NULL) == 0 && v == 5);
+        v = 9; PCHECK(sip(child, 39, &v, 4) == (LONG)0xC000000D);
+        PROCESS_POWER_THROTTLING_STATE cpt = { PROCESS_POWER_THROTTLING_CURRENT_VERSION, 1, 1 };
+        PCHECK(sip(child, 77, &cpt, sizeof cpt) == 0);
+        PCHECK(SetProcessInformation(child, ProcessPowerThrottling, &cpt, sizeof cpt));
+        ULONG cl[2] = { 1, 0 }; PCHECK(sip(child, 97, cl, 8) == 0);
+        /* mitigations and debug flags of another process: not set, read as none */
+        ULONG cm[2] = { 6, 1 };
+        PCHECK(sip(child, 52, cm, 8) == (LONG)0xC0000022);
+        cm[1] = 7; PCHECK(qip(child, 52, cm, 8, NULL) == 0 && cm[0] == 6 && cm[1] == 0);
+        PROCESS_MITIGATION_EXTENSION_POINT_DISABLE_POLICY cep = { 7 };
+        PCHECK(GetProcessMitigationPolicy(child, ProcessExtensionPointDisablePolicy, &cep, sizeof cep) && cep.Flags == 0);
+        v = 0; PCHECK(sip(child, 31, &v, 4) == (LONG)0xC0000022);
+        TerminateProcess(child, 0); WaitForSingleObject(child, 5000);
+        CloseHandle(cpi.hThread); CloseHandle(child);
+    }
+    /* ProcessDebugFlags: PROCESS_DEBUG_INHERIT (1) or 0, read back; anything else invalid */
+    v = 9; PCHECK(qip(self, 31, &v, 4, NULL) == 0 && v == 1);
+    v = 0; PCHECK(sip(self, 31, &v, 4) == 0);
+    v = 9; PCHECK(qip(self, 31, &v, 4, NULL) == 0 && v == 0);
+    v = 1; PCHECK(sip(full, 31, &v, 4) == 0);
+    v = 9; PCHECK(qip(self, 31, &v, 4, NULL) == 0 && v == 1);
+    v = 2; PCHECK(sip(self, 31, &v, 4) == (LONG)0xC000000D);
+    v = 0xffffffff; PCHECK(sip(self, 31, &v, 4) == (LONG)0xC000000D);
+    v = 0; PCHECK(sip(self, 31, &v, 2) == (LONG)0xC0000004 && sip(self, 31, &v, 8) == (LONG)0xC0000004);
+    PCHECK(sip(self, 31, NULL, 4) == (LONG)0xC0000004);
+    v = 9; PCHECK(qip(self, 31, &v, 4, NULL) == 0 && v == 1);
+    /* ProcessBreakOnTermination: SeDebugPrivilege */
+    enable_privilege("SeDebugPrivilege", FALSE);
+    v = 1; PCHECK(sip(self, 29, &v, 4) == (LONG)0xC0000061);
+    v = 9; PCHECK(qip(self, 29, &v, 4, NULL) == 0 && v == 0);
+    if (enable_privilege("SeDebugPrivilege", TRUE)) {
+        v = 1; PCHECK(sip(self, 29, &v, 4) == 0);
+        v = 9; PCHECK(qip(self, 29, &v, 4, NULL) == 0 && v == 1);
+        v = 0; PCHECK(sip(self, 29, &v, 4) == 0);
+        v = 9; PCHECK(qip(self, 29, &v, 4, NULL) == 0 && v == 0);
+        PCHECK(sip(self, 29, &v, 1) == (LONG)0xC0000004);
+        enable_privilege("SeDebugPrivilege", FALSE);
+    } else printf("no SeDebugPrivilege in the token: break-on-termination set skipped\n");
+    /* Get/SetProcessInformation: memory priority, power throttling, leap seconds read back */
+    MEMORY_PRIORITY_INFORMATION mp = { 9 };
+    PCHECK(GetProcessInformation(self, ProcessMemoryPriority, &mp, sizeof mp) && mp.MemoryPriority == MEMORY_PRIORITY_NORMAL);
+    mp.MemoryPriority = MEMORY_PRIORITY_LOW;
+    PCHECK(SetProcessInformation(self, ProcessMemoryPriority, &mp, sizeof mp));
+    mp.MemoryPriority = 9;
+    PCHECK(GetProcessInformation(self, ProcessMemoryPriority, &mp, sizeof mp) && mp.MemoryPriority == MEMORY_PRIORITY_LOW);
+    mp.MemoryPriority = 6;
+    SetLastError(0); PCHECK(!SetProcessInformation(self, ProcessMemoryPriority, &mp, sizeof mp) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0); PCHECK(!SetProcessInformation(self, ProcessMemoryPriority, &mp, 8) && GetLastError() == ERROR_BAD_LENGTH);
+    SetLastError(0); PCHECK(!SetProcessInformation(self, ProcessMemoryPriority, NULL, 4) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0); PCHECK(!SetProcessInformation(self, (PROCESS_INFORMATION_CLASS)1000, &mp, 4) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0); PCHECK(!SetProcessInformation(qonly, ProcessMemoryPriority, &mp, 4) && GetLastError() == ERROR_ACCESS_DENIED);
+    mp.MemoryPriority = MEMORY_PRIORITY_NORMAL; PCHECK(SetProcessInformation(self, ProcessMemoryPriority, &mp, sizeof mp));
+    PROCESS_POWER_THROTTLING_STATE pt = { PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_EXECUTION_SPEED };
+    PCHECK(SetProcessInformation(self, ProcessPowerThrottling, &pt, sizeof pt));
+    memset(&pt, 0xcc, sizeof pt);
+    PCHECK(GetProcessInformation(self, ProcessPowerThrottling, &pt, sizeof pt) && pt.Version == 1 && pt.ControlMask == 1 && pt.StateMask == 1);
+    pt.Version = 2; SetLastError(0); PCHECK(!SetProcessInformation(self, ProcessPowerThrottling, &pt, sizeof pt) && GetLastError() == ERROR_INVALID_PARAMETER);
+    pt.Version = 1; pt.ControlMask = 0; pt.StateMask = 1;                       /* state outside the control mask */
+    PCHECK(!SetProcessInformation(self, ProcessPowerThrottling, &pt, sizeof pt));
+    pt.ControlMask = 0x80000000; pt.StateMask = 0; PCHECK(!SetProcessInformation(self, ProcessPowerThrottling, &pt, sizeof pt));
+    pt.ControlMask = 0; PCHECK(SetProcessInformation(self, ProcessPowerThrottling, &pt, sizeof pt));
+    PROCESS_LEAP_SECOND_INFO ls = { PROCESS_LEAP_SECOND_INFO_FLAG_ENABLE_SIXTY_SECOND, 0 };
+    PCHECK(SetProcessInformation(self, ProcessLeapSecondInfo, &ls, sizeof ls));
+    ls.Flags = 0; PCHECK(GetProcessInformation(self, ProcessLeapSecondInfo, &ls, sizeof ls) && ls.Flags == 1);
+    ls.Flags = 2; PCHECK(!SetProcessInformation(self, ProcessLeapSecondInfo, &ls, sizeof ls));
+    ls.Flags = 0; PCHECK(SetProcessInformation(self, ProcessLeapSecondInfo, &ls, sizeof ls));
+    /* Get/SetThreadInformation: per thread, read back */
+    HANDLE th = GetCurrentThread();
+    mp.MemoryPriority = MEMORY_PRIORITY_VERY_LOW;
+    PCHECK(SetThreadInformation(th, ThreadMemoryPriority, &mp, sizeof mp));
+    mp.MemoryPriority = 9; PCHECK(GetThreadInformation(th, ThreadMemoryPriority, &mp, sizeof mp) && mp.MemoryPriority == MEMORY_PRIORITY_VERY_LOW);
+    HANDLE other = CreateThread(NULL, 0, idle_thread, ev, 0, NULL);
+    mp.MemoryPriority = 9; PCHECK(GetThreadInformation(other, ThreadMemoryPriority, &mp, sizeof mp) && mp.MemoryPriority == MEMORY_PRIORITY_NORMAL);
+    mp.MemoryPriority = 0; PCHECK(SetThreadInformation(other, ThreadMemoryPriority, &mp, sizeof mp));     /* MEMORY_PRIORITY_LOWEST */
+    mp.MemoryPriority = 6; PCHECK(!SetThreadInformation(th, ThreadMemoryPriority, &mp, sizeof mp));
+    SetLastError(0); PCHECK(!SetThreadInformation(th, ThreadMemoryPriority, &mp, 2) && GetLastError() == ERROR_BAD_LENGTH);
+    SetLastError(0); PCHECK(!SetThreadInformation(ev, ThreadMemoryPriority, &mp, 4) && GetLastError() == ERROR_INVALID_HANDLE);
+    THREAD_POWER_THROTTLING_STATE tp = { THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED, 0 };
+    PCHECK(SetThreadInformation(th, ThreadPowerThrottling, &tp, sizeof tp));
+    memset(&tp, 0xcc, sizeof tp);
+    PCHECK(GetThreadInformation(th, ThreadPowerThrottling, &tp, sizeof tp) && tp.Version == 1 && tp.ControlMask == 1 && tp.StateMask == 0);
+    tp.ControlMask = 4; PCHECK(!SetThreadInformation(th, ThreadPowerThrottling, &tp, sizeof tp));   /* process-only flag */
+    DWORD dc = 1;                                                              /* THREAD_DYNAMIC_CODE_ALLOW */
+    SetLastError(0); PCHECK(!SetThreadInformation(th, ThreadDynamicCodePolicy, &dc, 4) && GetLastError() == ERROR_ACCESS_DENIED);
+    dc = 2; PCHECK(!SetThreadInformation(th, ThreadDynamicCodePolicy, &dc, 4));
+    mp.MemoryPriority = MEMORY_PRIORITY_NORMAL; PCHECK(SetThreadInformation(th, ThreadMemoryPriority, &mp, sizeof mp));
+    SetEvent(ev); WaitForSingleObject(other, 5000); CloseHandle(other);
+    /* working-set limits: kept and read back; trimming (-1, -1); one -1 or min > max invalid */
+    SIZE_T mn, mx; DWORD wf;
+    PCHECK(GetProcessWorkingSetSizeEx(self, &mn, &mx, &wf) && mn == 200 * 1024 && mx == 1380 * 1024 && wf == (QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE));
+    PCHECK(SetProcessWorkingSetSize(self, 1 << 20, 64 << 20));
+    PCHECK(GetProcessWorkingSetSize(self, &mn, &mx) && mn == 1 << 20 && mx == 64 << 20);
+    PCHECK(SetProcessWorkingSetSize(self, (SIZE_T)-1, (SIZE_T)-1));
+    PCHECK(GetProcessWorkingSetSize(self, &mn, &mx) && mn == 1 << 20 && mx == 64 << 20);
+    SetLastError(0); PCHECK(!SetProcessWorkingSetSize(self, (SIZE_T)-1, 1 << 20) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0); PCHECK(!SetProcessWorkingSetSize(self, 2 << 20, 1 << 20) && GetLastError() == ERROR_INVALID_PARAMETER);
+    PCHECK(!SetProcessWorkingSetSizeEx(self, 1 << 20, 2 << 20, QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE));
+    PCHECK(!SetProcessWorkingSetSizeEx(self, 1 << 20, 2 << 20, 0x10));
+    PCHECK(SetProcessWorkingSetSizeEx(self, 1 << 20, 2 << 20, QUOTA_LIMITS_HARDWS_MAX_ENABLE));
+    PCHECK(GetProcessWorkingSetSizeEx(self, &mn, &mx, &wf) && wf == (QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE));
+    SetLastError(0); PCHECK(!SetProcessWorkingSetSize(ev, 1 << 20, 2 << 20) && GetLastError() == ERROR_INVALID_HANDLE);
+    PCHECK(SetProcessWorkingSetSizeEx(self, 200 * 1024, 1380 * 1024, QUOTA_LIMITS_HARDWS_MAX_DISABLE));
+    /* mitigation policies: DEP fixed on; others validated and recorded, never turned off again */
+    PROCESS_MITIGATION_DEP_POLICY dep; memset(&dep, 0xcc, sizeof dep);
+    PCHECK(GetProcessMitigationPolicy(self, ProcessDEPPolicy, &dep, sizeof dep) && dep.Enable == 1 && dep.Permanent == TRUE);
+    SetLastError(0); PCHECK(!SetProcessMitigationPolicy(ProcessDEPPolicy, &dep, sizeof dep));
+    PROCESS_MITIGATION_EXTENSION_POINT_DISABLE_POLICY ep = { 0 };
+    PCHECK(GetProcessMitigationPolicy(self, ProcessExtensionPointDisablePolicy, &ep, sizeof ep) && ep.Flags == 0);
+    ep.DisableExtensionPoints = 1;
+    PCHECK(SetProcessMitigationPolicy(ProcessExtensionPointDisablePolicy, &ep, sizeof ep));
+    ep.Flags = 0; PCHECK(GetProcessMitigationPolicy(self, ProcessExtensionPointDisablePolicy, &ep, sizeof ep) && ep.DisableExtensionPoints == 1);
+    ep.Flags = 0; SetLastError(0);
+    PCHECK(!SetProcessMitigationPolicy(ProcessExtensionPointDisablePolicy, &ep, sizeof ep) && GetLastError() == ERROR_ACCESS_DENIED);
+    PCHECK(!SetProcessMitigationPolicy(ProcessExtensionPointDisablePolicy, &ep, 8));
+    PCHECK(!SetProcessMitigationPolicy(ProcessExtensionPointDisablePolicy, NULL, 4));
+    PCHECK(!SetProcessMitigationPolicy((PROCESS_MITIGATION_POLICY)1000, &ep, 4));
+    PCHECK(!SetProcessMitigationPolicy((PROCESS_MITIGATION_POLICY)-1, &ep, 4));
+    PCHECK(!GetProcessMitigationPolicy(self, ProcessExtensionPointDisablePolicy, &ep, 2));
+    PCHECK(!GetProcessMitigationPolicy(ev, ProcessExtensionPointDisablePolicy, &ep, 4));
+    ULONG64 om[2] = { 5, 5 };
+    PCHECK(GetProcessMitigationPolicy(self, ProcessMitigationOptionsMask, om, sizeof om) && !om[0] && !om[1]);
+    PCHECK(GetProcessMitigationPolicy(self, ProcessMitigationOptionsMask, om, 8));
+    /* one state: kernel32's view is ProcessMitigationPolicy (52), {Policy, Flags} */
+    ULONG mi[2] = { ProcessExtensionPointDisablePolicy, 0 };
+    PCHECK(qip(self, 52, mi, 8, &ret) == 0 && mi[0] == ProcessExtensionPointDisablePolicy && mi[1] == 1);
+    mi[0] = ProcessFontDisablePolicy; mi[1] = 0xcc;
+    PCHECK(qip(self, 52, mi, 8, NULL) == 0 && mi[1] == 0);
+    mi[1] = 1; PCHECK(sip(self, 52, mi, 8) == 0);                              /* DisableNonSystemFonts */
+    PROCESS_MITIGATION_FONT_DISABLE_POLICY fd = { 0 };
+    PCHECK(GetProcessMitigationPolicy(self, ProcessFontDisablePolicy, &fd, sizeof fd) && fd.DisableNonSystemFonts == 1);
+    mi[1] = 3; PCHECK(sip(full, 52, mi, 8) == 0);                              /* adds AuditNonSystemFontLoading */
+    PCHECK(GetProcessMitigationPolicy(self, ProcessFontDisablePolicy, &fd, sizeof fd) && fd.Flags == 3);
+    mi[1] = 2; PCHECK(sip(self, 52, mi, 8) == (LONG)0xC0000022);              /* would clear bit 0 */
+    mi[1] = 0; PCHECK(sip(self, 52, mi, 8) == (LONG)0xC0000022);
+    mi[1] = 0; PCHECK(qip(self, 52, mi, 8, NULL) == 0 && mi[1] == 3);
+    fd.Flags = 1; SetLastError(0);
+    PCHECK(!SetProcessMitigationPolicy(ProcessFontDisablePolicy, &fd, sizeof fd) && GetLastError() == ERROR_ACCESS_DENIED);
+    fd.Flags = 3; PCHECK(SetProcessMitigationPolicy(ProcessFontDisablePolicy, &fd, sizeof fd));   /* the same again */
+    static const int bad_pol[] = { ProcessDEPPolicy, ProcessMitigationOptionsMask, 19, 1000, -1, (int)0x80000000 };
+    for (unsigned i = 0; i < sizeof bad_pol / sizeof bad_pol[0]; i++) {
+        mi[0] = (ULONG)bad_pol[i]; mi[1] = 1;
+        PCHECK(sip(self, 52, mi, 8) == (LONG)0xC000000D);
+        PCHECK(qip(self, 52, mi, 8, NULL) == (LONG)0xC000000D);
+    }
+    mi[0] = 18; mi[1] = 0;                                                      /* the last policy (ProcessSEHOPPolicy) */
+    PCHECK(sip(self, 52, mi, 8) == 0 && qip(self, 52, mi, 8, NULL) == 0 && mi[1] == 0);
+    mi[0] = ProcessFontDisablePolicy;
+    PCHECK(sip(self, 52, mi, 4) == (LONG)0xC0000004 && sip(self, 52, mi, 12) == (LONG)0xC0000004);
+    PCHECK(sip(self, 52, NULL, 8) == (LONG)0xC0000004);
+    PCHECK(qip(self, 52, mi, 4, &ret) == (LONG)0xC0000004 && ret == 8);
+    PCHECK(qip(qonly, 52, mi, 8, NULL) == 0 && mi[1] == 3);
+    PCHECK(sip(qonly, 52, mi, 8) == (LONG)0xC0000022);
+    /* ThreadDynamicCodePolicy: the ACG opt-out works once ProcessDynamicCodePolicy allows it, and reads back */
+    DWORD odc = 1; HANDLE cur = GetCurrentThread();
+    SetLastError(0); PCHECK(!SetThreadInformation(cur, ThreadDynamicCodePolicy, &odc, 4) && GetLastError() == ERROR_ACCESS_DENIED);
+    PROCESS_MITIGATION_DYNAMIC_CODE_POLICY dcp = { 0 };
+    dcp.ProhibitDynamicCode = 1;
+    PCHECK(SetProcessMitigationPolicy(ProcessDynamicCodePolicy, &dcp, sizeof dcp));
+    SetLastError(0); PCHECK(!SetThreadInformation(cur, ThreadDynamicCodePolicy, &odc, 4) && GetLastError() == ERROR_ACCESS_DENIED);
+    dcp.AllowThreadOptOut = 1;
+    PCHECK(SetProcessMitigationPolicy(ProcessDynamicCodePolicy, &dcp, sizeof dcp));
+    odc = 9; PCHECK(GetThreadInformation(cur, ThreadDynamicCodePolicy, &odc, 4) && odc == 0);
+    odc = 1; PCHECK(SetThreadInformation(cur, ThreadDynamicCodePolicy, &odc, 4));
+    odc = 9; PCHECK(GetThreadInformation(cur, ThreadDynamicCodePolicy, &odc, 4) && odc == 1);
+    odc = 2; PCHECK(!SetThreadInformation(cur, ThreadDynamicCodePolicy, &odc, 4));
+    odc = 1; SetLastError(0); PCHECK(!SetThreadInformation(cur, ThreadDynamicCodePolicy, &odc, 8) && GetLastError() == ERROR_BAD_LENGTH);
+    {   /* another thread cannot be opted out from here */
+        HANDLE ot = CreateThread(NULL, 0, idle_thread, ev, 0, NULL);
+        odc = 1; SetLastError(0); PCHECK(!SetThreadInformation(ot, ThreadDynamicCodePolicy, &odc, 4) && GetLastError() == ERROR_INVALID_HANDLE);
+        odc = 9; PCHECK(GetThreadInformation(ot, ThreadDynamicCodePolicy, &odc, 4) && odc == 0);
+        SetEvent(ev); WaitForSingleObject(ot, 5000); CloseHandle(ot);
+    }
+    odc = 0; PCHECK(SetThreadInformation(cur, ThreadDynamicCodePolicy, &odc, 4));
+    odc = 9; PCHECK(GetThreadInformation(cur, ThreadDynamicCodePolicy, &odc, 4) && odc == 0);
+    CloseHandle(qonly); CloseHandle(full); CloseHandle(ev);
+    return pfails;
+}
 int main(void) {
     int sus_ok = suspend_tests() & tls_free_tests() & thread_description_tests();
     InitializeCriticalSection(&cs); tls = TlsAlloc();
@@ -487,6 +835,7 @@ int main(void) {
     if (test_priority_affinity()) ok = 0;
     if (yield_tests()) ok = 0;
     if (start_stack_tests()) ok = 0;
+    if (process_info_tests()) ok = 0;
     printf("%s\n", ok ? "THREADS OK" : "THREADS FAIL");
     return ok ? 0 : 1;
 }

@@ -850,9 +850,25 @@ static WINAPI BOOL tt_IsNativeVhdBoot(BOOL *native)
     *native = FALSE;
     return TRUE;
 }
-static WINAPI BOOL tt_SetProcessDEPPolicy(DWORD f) { (void)f; return TRUE; }
-static WINAPI BOOL tt_SetProcessWorkingSetSize(HANDLE h, SIZE_T a, SIZE_T b) { (void)h; (void)a; (void)b; return TRUE; }
-static WINAPI BOOL tt_SetProcessPriorityBoost(HANDLE h, BOOL b) { (void)h; (void)b; return TRUE; }
+/* DEP is always on (data pages are never executable: Titania has no switch that would make them so), and it is
+ * permanent, as under the AlwaysOn system policy: a 64-bit process cannot change it (ERROR_NOT_SUPPORTED), a
+ * 32-bit one is refused (ERROR_ACCESS_DENIED) */
+static WINAPI BOOL tt_SetProcessDEPPolicy(DWORD f)
+{
+    if (TT_64) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+    if (f & ~3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt_set_last_error(ERROR_ACCESS_DENIED);
+    return FALSE;
+}
+static WINAPI BOOL tt_GetProcessDEPPolicy(HANDLE h, DWORD *flags, BOOL *permanent)
+{
+    if (!flags || !permanent) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (h != (HANDLE)(LONG_PTR)-1 && !tt::handle(h, TT_OBJ_PROCESS)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    *flags = 1;                                                    /* PROCESS_DEP_ENABLE */
+    *permanent = TRUE;
+    return TRUE;
+}
+static WINAPI int tt_GetSystemDEPPolicy(void) { return 1; }       /* AlwaysOn */
 static WINAPI LONG tt_EventRegister(const void *g, void *cb, void *ctx, ULONGLONG *h) { (void)g; (void)cb; (void)ctx; *h = 1; return 0; }
 static WINAPI LONG tt_EventUnregister(ULONGLONG h) { (void)h; return 0; }
 static WINAPI LONG tt_EventWriteTransfer(ULONGLONG h, const void *d, const void *a, const void *r, ULONG n, void *data) { (void)h; (void)d; (void)a; (void)r; (void)n; (void)data; return 0; }
@@ -878,7 +894,7 @@ TT_EXPORTS("kernel32", k32misc, TT_X(GetLastError), TT_X(SetLastError), TT_X(Res
     TT_X(DecodePointer), TT_X(EncodeSystemPointer), TT_X(DecodeSystemPointer), TT_X(RtlEncodePointer), TT_X(RtlDecodePointer),
     TT_X(RtlCaptureStackBackTrace), TT_X(RtlZeroMemory), TT_X(RtlFillMemory), TT_X(RtlMoveMemory), TT_X(RtlCopyMemory), TT_X(RtlCompareMemory),
     TT_X(RtlInitUnicodeString), TT_X(QueryThreadCycleTime), TT_X(QueryProcessCycleTime), TT_X(GetPhysicallyInstalledSystemMemory),
-    TT_X(IsNativeVhdBoot), TT_X(SetProcessDEPPolicy), TT_X(SetProcessWorkingSetSize), TT_X(SetProcessPriorityBoost), TT_X(EventRegister),
+    TT_X(IsNativeVhdBoot), TT_X(SetProcessDEPPolicy), TT_X(GetProcessDEPPolicy), TT_X(GetSystemDEPPolicy), TT_X(EventRegister),
     TT_X(EventUnregister), TT_X(EventWriteTransfer), TT_X(EventSetInformation), TT_X(EventEnabled), TT_X(EventProviderEnabled),
     TT_X(SystemFunction036), TT_X(ProcessPrng))
 

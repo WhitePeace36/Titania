@@ -8,6 +8,9 @@
 static DWORD prio_class = 0x20;                 /* NORMAL_PRIORITY_CLASS */
 static bool proc_background;
 static DWORD_PTR proc_affinity;                 /* 0: every CPU */
+static bool proc_boost_disabled;                /* SetProcessPriorityBoost: recorded (Linux has no priority boost) */
+static ULONG proc_io_priority = 2;              /* IO_PRIORITY_HINT: IoPriorityNormal */
+static bool io_applied;                         /* a thread got a Linux I/O priority from it */
 /* the CPUs Windows reports: fixed at the first query (tt_ncpus follows the current affinity, which we change) */
 static DWORD_PTR system_mask(void)
 {
@@ -40,6 +43,15 @@ static void apply_thread(tt_thread *t)
     pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
     if (!tid) return;                                                         /* applied when it starts (thread_trampoline) */
     setpriority(PRIO_PROCESS, (id_t)tid, thread_nice(t));
+    /* the process's I/O priority on each thread (Linux keeps it per thread): very low = the idle class, low = best
+     * effort 7, normal = none (follows the nice value, so background mode lowers it too), high = best effort 0;
+     * Titania's own host threads (apply_host_threads) keep theirs, as they do no program I/O */
+    ULONG io = __atomic_load_n(&proc_io_priority, __ATOMIC_RELAXED);
+    if (io != 2 || __atomic_load_n(&io_applied, __ATOMIC_RELAXED)) {
+        int v = io == 0 ? 3 << 13 : io == 1 ? (2 << 13) | 7 : io >= 3 ? 2 << 13 : 0;
+        syscall(SYS_ioprio_set, 1 /* IOPRIO_WHO_PROCESS: one thread */, (int)tid, v);
+        __atomic_store_n(&io_applied, true, __ATOMIC_RELAXED);
+    }
     tt_kuser_follow_nice(tid);                                                /* the KUSER updater must not fall behind it */
     /* the Linux affinity is Titania's only while a Windows mask or CPU set narrows the thread: otherwise it is
      * left alone (taskset, gamemode pinning), and a thread Titania pinned goes back to the whole startup set
@@ -111,7 +123,8 @@ static bool is_current_process(HANDLE h)
     tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
     return o && ((DWORD (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "GetProcessId"))(h) == (DWORD)getpid();
 }
-void tt_process::apply_pending(tt_thread *t) { if (t->priority || t->affinity || t->cpu_sets || t->affinity_applied || t->background || prio_class != 0x20 || proc_affinity || proc_background || tt_proc_cpu_sets) apply_thread(t); }
+void tt_process::apply_pending(tt_thread *t) { if (t->priority || t->affinity || t->cpu_sets || t->affinity_applied || t->background || prio_class != 0x20 || proc_affinity || proc_background || tt_proc_cpu_sets
+                                                  || proc_io_priority != 2) apply_thread(t); }
 static WINAPI BOOL tt_SetThreadPriority(HANDLE h, int p)
 {
     tt::Ref href; tt_thread *t = thread_of(h, href);
@@ -149,7 +162,12 @@ static WINAPI BOOL tt_SetPriorityClass(HANDLE h, DWORD c)
         bool begin = c == 0x100000;
         if (proc_background == begin) { tt_set_last_error(begin ? 402 /* PROCESS_MODE_ALREADY_BACKGROUND */ : 403 /* PROCESS_MODE_NOT_BACKGROUND */); return FALSE; }
         proc_background = begin;
-    } else if (c == 0x40 || c == 0x4000 || c == 0x20 || c == 0x8000 || c == 0x80 || c == 0x100) prio_class = c;
+    } else if (c == 0x100) {
+        /* REALTIME_PRIORITY_CLASS needs SeIncreaseBasePriorityPrivilege; without it Windows silently gives HIGH and
+         * reports HIGH (kernel32 enables the privilege when the token holds it) */
+        extern bool tt_privilege_held(DWORD luid);
+        prio_class = tt_privilege_held(14) ? 0x100 : 0x80;
+    } else if (c == 0x40 || c == 0x4000 || c == 0x20 || c == 0x8000 || c == 0x80) prio_class = c;
     else { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     pthread_mutex_lock(&tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next) apply_thread(t);
@@ -710,8 +728,131 @@ static WINAPI BOOL tt_GetThreadIdealProcessorEx(HANDLE h, PROCESSOR_NUMBER_ *p)
     return TRUE;
 }
 
+/* SetProcessPriorityBoost / GetProcessPriorityBoost: the flag is kept and reads back (Linux has no dynamic
+ * boost to turn off); another process's: not reachable from here, ERROR_ACCESS_DENIED */
+static WINAPI BOOL tt_SetProcessPriorityBoost(HANDLE h, BOOL disable)
+{
+    if (!is_current_process(h)) { tt_set_last_error(tt::handle(h, TT_OBJ_PROCESS) ? ERROR_ACCESS_DENIED : ERROR_INVALID_HANDLE); return FALSE; }
+    proc_boost_disabled = disable != 0;
+    return TRUE;
+}
+static WINAPI BOOL tt_GetProcessPriorityBoost(HANDLE h, BOOL *disabled)
+{
+    if (!is_current_process(h) && !tt::handle(h, TT_OBJ_PROCESS)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!disabled) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    *disabled = is_current_process(h) && proc_boost_disabled;
+    return TRUE;
+}
+
+/* NtQuery/NtSetInformationProcess's scheduling classes (ntdll.cpp checked the handle and its access):
+ * ProcessPriorityClass (18), ProcessAffinityMask (21, set only), ProcessPriorityBoost (22), ProcessIoPriority (33).
+ * Returns an NTSTATUS. Another process: its priority class as SetPriorityClass does, the rest STATUS_ACCESS_DENIED. */
+static const DWORD nt_classes[7] = { 0, 0x40, 0x20, 0x80, 0x100, 0x4000, 0x8000 };   /* PROCESS_PRIORITY_CLASS_* */
+extern bool tt_privilege_enabled(DWORD luid);
+LONG tt_process_sched_info(bool set, HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
+{
+    const LONG ok = 0, bad_len = (LONG)0xC0000004, bad_param = (LONG)0xC000000D, denied = (LONG)0xC0000022, no_priv = (LONG)0xC0000061;
+    bool self = is_current_process(h);
+    ULONG need = cls == 18 ? 2 : cls == 21 ? (ULONG)sizeof(ULONG_PTR) : 4;
+    if (ret && !set) *ret = need;
+    if (len != need) return bad_len;
+    if (!buf) return (LONG)0xC0000005;                                         /* STATUS_ACCESS_VIOLATION */
+    uint8_t *b = (uint8_t *)buf;
+    switch (cls) {
+    case 18:
+        if (!set) {
+            DWORD c = self ? prio_class : 0x20;
+            b[0] = 0; b[1] = 2;
+            for (int i = 1; i < 7; i++) if (nt_classes[i] == c) b[1] = (uint8_t)i;
+            return ok;
+        }
+        if (b[1] < 1 || b[1] > 6) return bad_param;
+        if (b[1] == 4 && !tt_privilege_enabled(14 /* SeIncreaseBasePriorityPrivilege */)) return no_priv;
+        return tt_SetPriorityClass(h, nt_classes[b[1]]) ? ok : denied;
+    case 21: {
+        if (!set) return (LONG)0xC0000003;                                     /* query: ProcessBasicInformation has it */
+        ULONG_PTR m; memcpy(&m, b, sizeof m);
+        if (!m || (m & ~system_mask())) return bad_param;
+        if (!self) return denied;
+        return tt_SetProcessAffinityMask(h, m) ? ok : bad_param;
+    }
+    case 22: {
+        ULONG v; memcpy(&v, b, 4);
+        if (!set) { v = self && proc_boost_disabled; memcpy(b, &v, 4); return ok; }
+        if (!self) return denied;
+        proc_boost_disabled = v != 0;
+        return ok;
+    }
+    case 33: {
+        ULONG v; memcpy(&v, b, 4);
+        if (!set) { v = self ? proc_io_priority : 2; memcpy(b, &v, 4); return ok; }
+        if (v >= 5) return bad_param;                                          /* MaxIoPriorityTypes */
+        if (v >= 3 && !tt_privilege_enabled(14)) return no_priv;               /* high, critical */
+        if (!self) return denied;
+        __atomic_store_n(&proc_io_priority, v, __ATOMIC_RELAXED);
+        pthread_mutex_lock(&tt_threads_lock);
+        for (tt_thread *t = tt_threads; t; t = t->next) apply_thread(t);
+        pthread_mutex_unlock(&tt_threads_lock);
+        return ok;
+    }
+    }
+    return (LONG)0xC0000003;                                                   /* STATUS_INVALID_INFO_CLASS */
+}
+
+/* Get/SetThreadInformation: ThreadMemoryPriority (0: MEMORY_PRIORITY_LOWEST..NORMAL, 0-5) and ThreadPowerThrottling
+ * (3: THREAD_POWER_THROTTLING_STATE v1, EXECUTION_SPEED only) are hints, kept per thread and read back;
+ * ThreadAbsoluteCpuPriority (1) is not supported; ThreadDynamicCodePolicy (2) is the thread's ACG opt-out, allowed
+ * (and read back) only under ProcessDynamicCodePolicy with AllowThreadOptOut (ERROR_ACCESS_DENIED otherwise). Wrong sizes: ERROR_BAD_LENGTH. */
+static WINAPI BOOL tt_SetThreadInformation(HANDLE h, int cls, void *info, DWORD size)
+{
+    tt::Ref href; tt_thread *t = thread_of(h, href);
+    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!info || cls < 0 || cls > 3) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (size != (cls == 3 ? 12u : 4u)) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
+    ULONG v[3]; memcpy(v, info, size);
+    switch (cls) {
+    case 0:
+        if (v[0] > 5) break;
+        __atomic_store_n(&t->mem_priority, (uint8_t)(v[0] + 1), __ATOMIC_RELAXED);
+        return TRUE;
+    case 1: tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE;
+    case 2: {   /* ThreadDynamicCodePolicy: opting out of ACG needs ProcessDynamicCodePolicy with AllowThreadOptOut
+                 * (ProhibitDynamicCode bit 0, AllowThreadOptOut bit 1); without ACG there is nothing to opt out of */
+        if (v[0] > 1) break;
+        if (t != tt_current()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        extern ULONG tt_mitigation_flags(int policy);
+        if (v[0] && (tt_mitigation_flags(2) & 3) != 3) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        __atomic_store_n(&t->dyn_code_optout, v[0] != 0, __ATOMIC_RELAXED);
+        return TRUE;
+    }
+    case 3:
+        if (v[0] != 1 || (v[1] & ~1u) || (v[2] & ~v[1])) break;
+        __atomic_store_n(&t->throttle[0], (uint8_t)v[1], __ATOMIC_RELAXED);
+        __atomic_store_n(&t->throttle[1], (uint8_t)v[2], __ATOMIC_RELAXED);
+        return TRUE;
+    }
+    tt_set_last_error(ERROR_INVALID_PARAMETER);
+    return FALSE;
+}
+static WINAPI BOOL tt_GetThreadInformation(HANDLE h, int cls, void *info, DWORD size)
+{
+    tt::Ref href; tt_thread *t = thread_of(h, href);
+    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!info || cls < 0 || cls > 3) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (size != (cls == 3 ? 12u : 4u)) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
+    ULONG v[3] = { 0, 0, 0 };
+    uint8_t mp = __atomic_load_n(&t->mem_priority, __ATOMIC_RELAXED);
+    if (cls == 0) v[0] = mp ? mp - 1u : 5u;
+    else if (cls == 2) v[0] = __atomic_load_n(&t->dyn_code_optout, __ATOMIC_RELAXED);
+    else if (cls == 1) v[0] = t->priority == -15 ? 1u : t->priority == 15 ? 15u : (ULONG)(8 + t->priority);   /* as in a normal-class process */
+    else if (cls == 3) { v[0] = 1; v[1] = __atomic_load_n(&t->throttle[0], __ATOMIC_RELAXED); v[2] = __atomic_load_n(&t->throttle[1], __ATOMIC_RELAXED); }
+    memcpy(info, v, size);
+    return TRUE;
+}
+
 TT_EXPORTS("kernel32", process_thread, TT_X(SetProcessAffinityMask), TT_X(SetThreadPriority), TT_X(GetThreadPriority), TT_X(SetThreadPriorityBoost),
     TT_X(SetPriorityClass), TT_X(GetPriorityClass), TT_X(SetThreadAffinityMask), TT_X(GetProcessAffinityMask), TT_X(SwitchToThread),
     TT_X(GetCurrentProcessorNumber), TT_X(SetThreadDescription), TT_X(GetThreadDescription), TT_X(IsWow64Process), TT_X(ExitProcess),
     TT_X(TerminateProcess), TT_X(TerminateThread), TT_X(SetThreadIdealProcessor), TT_X(SetThreadIdealProcessorEx),
-    TT_X(GetThreadIdealProcessorEx))
+    TT_X(GetThreadIdealProcessorEx), TT_X(SetProcessPriorityBoost), TT_X(GetProcessPriorityBoost),
+    TT_X(SetThreadInformation), TT_X(GetThreadInformation))

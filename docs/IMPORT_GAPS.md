@@ -240,6 +240,16 @@ GetSystemFirmwareTable, SetLayeredWindowAttributes, FlashWindow(Ex), GetWindowRg
 SetWindowRgn, RegisterActiveObject, CreateILockBytesOnHGlobal,
 GetHGlobalFromILockBytes, `_ismbblead`, `_controlfp`.
 
+Honest failures waiting for a planned topic:
+
+- NtSetInformationProcess(ProcessInstrumentationCallback, 40) returns STATUS_NOT_SUPPORTED for the
+  current process (another one without SeDebugPrivilege: STATUS_PRIVILEGE_NOT_HELD, as on Windows).
+  Windows 10+ and Proton accept it and call the callback on every return to user mode (r10 = the
+  return address, the TEB's InstrumentationCallbackPreviousPc/Sp set). Accepting it without calling
+  the callback would hide Titania's system calls from anti-cheat that watches them, so it stays a
+  failure until the real implementation: invoke the callback at Titania's syscall returns, exception
+  dispatch, APC delivery and user callbacks with that state.
+
 ## Other findings
 
 - Steam: on a base without the file-layer work (27) the bootstrapper downloaded every client

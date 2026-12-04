@@ -818,6 +818,31 @@ static NTSTATUS_ process_of(HANDLE h, DWORD *pid, DWORD *ppid, DWORD *status)
     int r = tt_spawn_query(h, pid, ppid, status);
     return r == 0 ? ST_SUCCESS : r == 2 ? (NTSTATUS_)0xC0000024 /* STATUS_OBJECT_TYPE_MISMATCH */ : ST_INVALID_HANDLE;
 }
+static ULONG proc_break_on_term, proc_page_priority = 5, proc_leap_flags;
+static ULONG proc_throttle[2];                                     /* PROCESS_POWER_THROTTLING_STATE ControlMask, StateMask */
+static LONG proc_debug_flags = -1;                                 /* ProcessDebugFlags once set (-1: from the debugger state) */
+/* process mitigation policies (ProcessMitigationPolicy, class 52; kernel32's Get/SetProcessMitigationPolicy wrap it):
+ * the flags of each PROCESS_MITIGATION_POLICY 1-18. They are restrictions Titania does not enforce: validated, recorded
+ * and read back; a policy once on cannot be turned off (STATUS_ACCESS_DENIED). Accepting them is deliberate:
+ * Chromium-based launchers end a child process whose sandbox mitigations fail to apply. */
+static ULONG proc_mitigation[19];
+static pthread_mutex_t proc_mitigation_lock = PTHREAD_MUTEX_INITIALIZER;
+ULONG tt_mitigation_flags(int policy)
+{
+    if (policy < 0 || policy > 18) return 0;
+    pthread_mutex_lock(&proc_mitigation_lock);
+    ULONG f = proc_mitigation[policy];
+    pthread_mutex_unlock(&proc_mitigation_lock);
+    return f;
+}
+/* DEP (0) and the options mask (5) are not policies with flags of their own (ProcessExecuteFlags; kernel32) */
+static bool mitigation_policy_ok(int p) { return p >= 1 && p <= 18 && p != 5; }
+static bool self_process(HANDLE h)
+{
+    if (h == (HANDLE)(LONG_PTR)-1) return true;
+    DWORD pid, ppid, st;
+    return !process_of(h, &pid, &ppid, &st) && pid == (DWORD)getpid();
+}
 static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
 {
     /* one check for every class (process_of gives the same answers): a process handle with a query right (bug: any handle was taken, a thread's and a closed one too, and a handle
@@ -877,10 +902,11 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *bu
         *(HANDLE *)b = dh;
         return ST_SUCCESS;
     }
-    case 31: {   /* ProcessDebugFlags: PROCESS_DEBUG_INHERIT (1) unless created with DEBUG_ONLY_THIS_PROCESS */
+    case 31: {   /* ProcessDebugFlags: PROCESS_DEBUG_INHERIT (1) unless created with DEBUG_ONLY_THIS_PROCESS or set to 0 */
         if (!need(4)) return ST_INFO_LENGTH_MISMATCH;
         bool dbg, only; tt_dbg_query(h, &dbg, &only);
-        *(ULONG *)b = dbg && only ? 0 : 1;
+        LONG set = self_process(h) ? __atomic_load_n(&proc_debug_flags, __ATOMIC_RELAXED) : -1;
+        *(ULONG *)b = set >= 0 ? (ULONG)set : dbg && only ? 0 : 1;
         return ST_SUCCESS;
     }
     case 26: {   /* ProcessWow64Information: the 32-bit PEB of a WOW64 process, else 0 */
@@ -891,7 +917,26 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *bu
         return ST_SUCCESS;
     }
     case 24: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 1; return ST_SUCCESS; }      /* ProcessSessionInformation */
-    case 29: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 0; return ST_SUCCESS; }      /* ProcessBreakOnTermination */
+    case 29: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = self_process(h) ? proc_break_on_term : 0; return ST_SUCCESS; }   /* ProcessBreakOnTermination */
+    case 18: case 22: case 33: {   /* ProcessPriorityClass, ProcessPriorityBoost, ProcessIoPriority (process_thread.cpp) */
+        extern LONG tt_process_sched_info(bool set, HANDLE h, int cls, void *buf, ULONG len, ULONG *ret);
+        return tt_process_sched_info(false, h, cls, buf, len, ret);
+    }
+    case 12: {   /* ProcessDefaultHardErrorMode: the error mode with SEM_FAILCRITICALERRORS inverted (kernelbase flips it back) */
+        if (!need(4)) return ST_INFO_LENGTH_MISMATCH;
+        *(ULONG *)b = (self_process(h) ? k32<UINT (WINAPI *)(void)>("kernel32", "GetErrorMode")() : 0) ^ 1u;
+        return ST_SUCCESS;
+    }
+    case 34: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 0x1 | 0x8; return ST_SUCCESS; }   /* ProcessExecuteFlags: DEP on, permanent */
+    case 39: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = self_process(h) ? proc_page_priority : 5; return ST_SUCCESS; }   /* ProcessPagePriority */
+    case 77: {   /* ProcessPowerThrottlingState */
+        if (!need(12)) return ST_INFO_LENGTH_MISMATCH;
+        bool self = self_process(h);
+        ULONG st[3] = { 1, self ? proc_throttle[0] : 0, self ? proc_throttle[1] : 0 };
+        memcpy(b, st, 12);
+        return ST_SUCCESS;
+    }
+    case 97: { if (!need(8)) return ST_INFO_LENGTH_MISMATCH; ULONG l[2] = { self_process(h) ? proc_leap_flags : 0, 0 }; memcpy(b, l, 8); return ST_SUCCESS; }   /* ProcessLeapSecondInformation */
     case 20: case 58: {   /* ProcessHandleCount (bug: always 64); ProcessHandleTable: the handle values (Chromium's sandbox closes
                            * some of them in its target before it locks down; ours only) */
         if (cls == 20 && !need(4)) return ST_INFO_LENGTH_MISMATCH;
@@ -943,11 +988,116 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *bu
         u->Length = (USHORT)(p.size() * 2); u->MaximumLength = (USHORT)(p.size() * 2 + 2); u->Buffer = s;
         return ST_SUCCESS;
     }
-    case 52: { if (!need(8)) return ST_INFO_LENGTH_MISMATCH; memset(b + 4, 0, 4); return ST_SUCCESS; }   /* ProcessMitigationPolicy: none set */
+    case 52: {   /* ProcessMitigationPolicy: PROCESS_MITIGATION_POLICY_INFORMATION {Policy, Flags}; the caller names the policy */
+        if (!need(8)) return ST_INFO_LENGTH_MISMATCH;
+        int pol; memcpy(&pol, b, 4);
+        if (!mitigation_policy_ok(pol)) return ST_INVALID_PARAMETER;
+        ULONG f = self_process(h) ? tt_mitigation_flags(pol) : 0;
+        memcpy(b + 4, &f, 4);
+        return ST_SUCCESS;
+    }
     default: if (ret) *ret = 0; return ST_INVALID_INFO_CLASS;
     }
 }
-static WINAPI NTSTATUS_ tt_NtSetInformationProcess(HANDLE h, int cls, void *buf, ULONG len) { (void)h; (void)cls; (void)buf; (void)len; return ST_SUCCESS; }
+/* NtSetInformationProcess: what Titania can do for real, an NT status for the rest (bug: every class reported success).
+ * Process settings kept here (break on termination, memory priority, power throttling, leap seconds) read back through
+ * NtQueryInformationProcess and GetProcessInformation. */
+static WINAPI NTSTATUS_ tt_NtSetInformationProcess(HANDLE h, int cls, void *buf, ULONG len)
+{
+    if (h != (HANDLE)(LONG_PTR)-1) {
+        tt::Ref r = tt::handle(h, 0);
+        if (!r) return ST_INVALID_HANDLE;
+        if (r->type != TT_OBJ_PROCESS) return ST_OBJECT_TYPE_MISMATCH;
+        if (!tt_process_access_ok(h, 0x0200 /* PROCESS_SET_INFORMATION */)) return ST_ACCESS_DENIED;
+    }
+    const NTSTATUS_ ST_PRIVILEGE_NOT_HELD = (NTSTATUS_)0xC0000061;
+    extern LONG tt_process_sched_info(bool set, HANDLE h, int cls, void *buf, ULONG len, ULONG *ret);
+    extern bool tt_privilege_enabled(DWORD luid);
+    auto ulong_in = [&](ULONG &v) { if (len != 4) return false; memcpy(&v, buf, 4); return true; };
+    ULONG v;
+    switch (cls) {
+    case 18: case 21: case 22: case 33:   /* priority class, affinity, priority boost, I/O priority (process_thread.cpp) */
+        return tt_process_sched_info(true, h, cls, buf, len, NULL);
+    case 12:   /* ProcessDefaultHardErrorMode: the process's error mode (SetErrorMode), SEM_FAILCRITICALERRORS inverted as
+                * on Windows (kernelbase flips bit 0 between the Win32 mode and the NT value) */
+        if (!buf || !ulong_in(v)) return ST_INFO_LENGTH_MISMATCH;
+        if (!self_process(h)) return ST_ACCESS_DENIED;
+        k32<UINT (WINAPI *)(UINT)>("kernel32", "SetErrorMode")(v ^ 1u);
+        return ST_SUCCESS;
+    case 29:   /* ProcessBreakOnTermination: needs SeDebugPrivilege; the flag is kept (and reads back), but ending a
+                * critical process does not take the system down here */
+        if (!buf) return ST_INFO_LENGTH_MISMATCH;
+        if (!ulong_in(v)) return ST_INFO_LENGTH_MISMATCH;
+        if (!tt_privilege_enabled(20 /* SeDebugPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
+        if (!self_process(h)) return ST_ACCESS_DENIED;
+        proc_break_on_term = v != 0;
+        return ST_SUCCESS;
+    case 34:   /* ProcessExecuteFlags: a 64-bit process has none to set; a 32-bit one's DEP is permanently on
+                * (MEM_EXECUTE_OPTION_PERMANENT), as under the AlwaysOn policy */
+        if (TT_64) return ST_INVALID_PARAMETER;
+        if (len != 4 || !buf) return ST_INFO_LENGTH_MISMATCH;
+        if (!self_process(h)) return ST_INVALID_PARAMETER;
+        return ST_ACCESS_DENIED;
+    case 39:   /* ProcessPagePriority (SetProcessInformation's ProcessMemoryPriority): MEMORY_PRIORITY_LOWEST (0) to
+                * _NORMAL (5), kept as a hint (Linux has no page priority) */
+        if (!buf || !ulong_in(v)) return ST_INFO_LENGTH_MISMATCH;
+        if (v > 5) return ST_INVALID_PARAMETER;
+        if (!self_process(h)) return ST_SUCCESS;   /* another process's hint: accepted (as Windows), not kept */
+        proc_page_priority = v;
+        return ST_SUCCESS;
+    case 40:   /* ProcessInstrumentationCallback: a bare callback pointer or PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION
+                * {Version, Reserved, Callback}. Another process needs SeDebugPrivilege, as on Windows. Not implemented:
+                * accepting the callback without calling it would hide Titania's system calls from anti-cheat that
+                * watches them, so the current process gets an honest STATUS_NOT_SUPPORTED. A real implementation
+                * (the callback invoked on each return to user mode with r10 = the return address and
+                * the TEB's InstrumentationCallbackPreviousPc/Sp set, as Windows and Proton do) is a
+                * planned topic (docs/IMPORT_GAPS.md). */
+        if (!buf || (len != sizeof(void *) && len != 2 * sizeof(ULONG) + sizeof(void *))) return ST_INFO_LENGTH_MISMATCH;
+        if (!self_process(h) && !tt_privilege_enabled(20 /* SeDebugPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
+        return ST_NOT_SUPPORTED;
+    case 31:   /* ProcessDebugFlags: PROCESS_DEBUG_INHERIT (1) or 0 (NoDebugInherit), read back by the query */
+        if (!buf || !ulong_in(v)) return ST_INFO_LENGTH_MISMATCH;
+        if (v > 1) return ST_INVALID_PARAMETER;
+        if (!self_process(h)) return ST_ACCESS_DENIED;
+        __atomic_store_n(&proc_debug_flags, (LONG)v, __ATOMIC_RELAXED);
+        return ST_SUCCESS;
+    case 52: {   /* ProcessMitigationPolicy: PROCESS_MITIGATION_POLICY_INFORMATION {Policy, Flags}; flags only add up */
+        if (!buf || len != 8) return ST_INFO_LENGTH_MISMATCH;
+        int pol; ULONG f; memcpy(&pol, buf, 4); memcpy(&f, (uint8_t *)buf + 4, 4);
+        if (!mitigation_policy_ok(pol)) return ST_INVALID_PARAMETER;
+        if (!self_process(h)) return ST_ACCESS_DENIED;
+        pthread_mutex_lock(&proc_mitigation_lock);
+        bool clears = (proc_mitigation[pol] & ~f) != 0;
+        if (!clears) proc_mitigation[pol] |= f;
+        pthread_mutex_unlock(&proc_mitigation_lock);
+        return clears ? ST_ACCESS_DENIED : ST_SUCCESS;
+    }
+    case 77: {   /* ProcessPowerThrottlingState: PROCESS_POWER_THROTTLING_STATE v1; EXECUTION_SPEED (1) and
+                  * IGNORE_TIMER_RESOLUTION (4) are scheduling hints, kept and reported */
+        if (!buf || len != 12) return ST_INFO_LENGTH_MISMATCH;
+        ULONG st[3]; memcpy(st, buf, 12);
+        if (st[0] != 1 || (st[1] & ~5u) || (st[2] & ~st[1])) return ST_INVALID_PARAMETER;
+        if (!self_process(h)) return ST_SUCCESS;   /* another process's hint: accepted (as Windows), not kept */
+        proc_throttle[0] = st[1]; proc_throttle[1] = st[2];
+        return ST_SUCCESS;
+    }
+    case 97:   /* ProcessLeapSecondInformation: PROCESS_LEAP_SECOND_INFO {Flags, Reserved}; Flags: SIXTY_SECOND (1) */
+        if (!buf || len != 8) return ST_INFO_LENGTH_MISMATCH;
+        memcpy(&v, buf, 4);
+        if (v & ~1u || ((ULONG *)buf)[1]) return ST_INVALID_PARAMETER;
+        if (!self_process(h)) return ST_SUCCESS;   /* another process's hint: accepted (as Windows), not kept */
+        proc_leap_flags = v;
+        return ST_SUCCESS;
+    /* classes Windows only answers queries for */
+    case 0: case 2: case 3: case 4: case 7: case 20: case 24: case 26: case 27: case 30: case 36: case 37: case 38:
+    case 43: case 58: case 60: case 61:
+        return ST_INVALID_INFO_CLASS;
+    default:   /* the others (quotas, tokens, mitigations, stacks, ...) are not implemented: an honest failure */
+        if (cls < 0 || cls > 120) return ST_INVALID_INFO_CLASS;
+        TT_TRACE("NtSetInformationProcess: class %d not supported\n", cls);
+        return ST_NOT_SUPPORTED;
+    }
+}
 /* ref keeps the thread while the caller uses it */
 static tt_thread *thread_of(HANDLE h, tt::Ref &ref)
 {

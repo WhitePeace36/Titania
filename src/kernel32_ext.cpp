@@ -1658,42 +1658,83 @@ TT_EXPORTS("ntdll", ntdll_runtime, TT_X(RtlGetEnabledExtendedFeatures))
 
 /* ------------------------------------------------------------------ process/thread information classes */
 
-/* ThreadMemoryPriority (0), ThreadAbsoluteCpuPriority (1), ThreadDynamicCodePolicy (2), ThreadPowerThrottling (3) */
-static WINAPI BOOL tt_SetThreadInformation(HANDLE t, int cls, void *info, DWORD size) { (void)t; (void)cls; (void)info; (void)size; return TRUE; }
-static WINAPI BOOL tt_GetThreadInformation(HANDLE t, int cls, void *info, DWORD size)
+/* Get/SetProcessInformation: ProcessMemoryPriority (0), ProcessPowerThrottling (4) and ProcessLeapSecondInfo (8)
+ * go through NtQuery/NtSetInformationProcess (ProcessPagePriority 39, ProcessPowerThrottlingState 77,
+ * ProcessLeapSecondInformation 97), so they read back what was set; ProcessProtectionLevelInfo (7) and
+ * ProcessMachineTypeInfo (9) are queries. Sizes must match exactly (ERROR_BAD_LENGTH). */
+static int process_info_class(int cls, DWORD *size)
 {
-    (void)t;
-    if (!info) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (cls == 0 && size >= 4) { *(ULONG *)info = 5; return TRUE; }            /* MEMORY_PRIORITY_NORMAL */
-    if ((cls == 1 || cls == 2) && size >= 4) { *(ULONG *)info = 0; return TRUE; }
-    if (cls == 3 && size >= 12) { memset(info, 0, 12); ((ULONG *)info)[0] = 1; return TRUE; }   /* THREAD_POWER_THROTTLING_STATE v1 */
-    return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-}
-/* ProcessMemoryPriority (0), ProcessPowerThrottling (4), ProcessProtectionLevelInfo (7),
- * ProcessLeapSecondInfo (8), ProcessMachineTypeInfo (9) */
-static WINAPI BOOL tt_GetProcessInformation(HANDLE p, int cls, void *info, DWORD size)
-{
-    (void)p;
-    if (!info) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     switch (cls) {
-    case 0: if (size < 4) break; *(ULONG *)info = 5; return TRUE;
-    case 4: if (size < 12) break; memset(info, 0, 12); ((ULONG *)info)[0] = 1; return TRUE;
-    case 7: if (size < 4) break; *(DWORD *)info = 0xFFFFFFFE; return TRUE;   /* PROTECTION_LEVEL_NONE */
-    case 8: if (size < 8) break; memset(info, 0, 8); return TRUE;
-    case 9: if (size < 8) break; ((USHORT *)info)[0] = 0x8664; ((USHORT *)info)[1] = 0; ((DWORD *)info)[1] = 1 | 2; return TRUE;
+    case 0: *size = 4; return 39;
+    case 4: *size = 12; return 77;
+    case 8: *size = 8; return 97;
     }
-    return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    return -1;
 }
-static WINAPI BOOL tt_SetProcessInformation(HANDLE p, int cls, void *info, DWORD size) { (void)p; (void)cls; (void)info; (void)size; return TRUE; }
-/* no mitigations are enforced: every policy reads as off, and setting one is accepted */
-static WINAPI BOOL tt_GetProcessMitigationPolicy(HANDLE p, int policy, void *buf, SIZE_T len)
+static BOOL nt_process_info(bool set, HANDLE p, int cls, void *info, DWORD size)
 {
-    (void)p; (void)policy;
-    if (!buf || !len) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    memset(buf, 0, len);
+    typedef LONG (WINAPI *qip_t)(HANDLE, int, void *, ULONG, ULONG *);
+    typedef LONG (WINAPI *sip_t)(HANDLE, int, void *, ULONG);
+    typedef ULONG (WINAPI *conv_t)(LONG);
+    DWORD want;
+    int nt = process_info_class(cls, &want);
+    if (nt < 0 || !info) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (size != want) return set_error_ret(ERROR_BAD_LENGTH, FALSE);   /* STATUS_INFO_LENGTH_MISMATCH */
+    LONG st = set ? ((sip_t)tt_builtin_lookup("ntdll", "NtSetInformationProcess"))(p, nt, info, size)
+                  : ((qip_t)tt_builtin_lookup("ntdll", "NtQueryInformationProcess"))(p, nt, info, size, NULL);
+    if (st) return set_error_ret(((conv_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError"))(st), FALSE);
     return TRUE;
 }
-static WINAPI BOOL tt_SetProcessMitigationPolicy(int policy, void *buf, SIZE_T len) { (void)policy; (void)buf; (void)len; return TRUE; }
+static WINAPI BOOL tt_GetProcessInformation(HANDLE p, int cls, void *info, DWORD size)
+{
+    if (cls == 7 || cls == 9) {
+        if (p != (HANDLE)(LONG_PTR)-1 && !tt::handle(p, TT_OBJ_PROCESS)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+        if (!info) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+        if (cls == 7 && size == 4) { *(DWORD *)info = 0xFFFFFFFE; return TRUE; }   /* PROTECTION_LEVEL_NONE */
+        if (cls == 9 && size == 8) {
+            ((USHORT *)info)[0] = TT_64 ? 0x8664 : 0x14c; ((USHORT *)info)[1] = 0; ((DWORD *)info)[1] = 1 | 2;
+            return TRUE;
+        }
+        return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    }
+    return nt_process_info(false, p, cls, info, size);
+}
+static WINAPI BOOL tt_SetProcessInformation(HANDLE p, int cls, void *info, DWORD size) { return nt_process_info(true, p, cls, info, size); }
+/* Mitigation policies: thin wrappers over NtQuery/NtSetInformationProcess(ProcessMitigationPolicy, 52), which keeps
+ * the one state (ntdll.cpp: recorded, not enforced, never cleared). DEP is always on and permanent
+ * (SetProcessDEPPolicy): reported as such, and a 64-bit process cannot set it (ERROR_NOT_SUPPORTED), a 32-bit one
+ * is refused (ERROR_ACCESS_DENIED); the options mask reports none. */
+static BOOL mitigation_nt(bool set, HANDLE p, int policy, DWORD *flags)
+{
+    typedef LONG (WINAPI *qip_t)(HANDLE, int, void *, ULONG, ULONG *);
+    typedef LONG (WINAPI *sip_t)(HANDLE, int, void *, ULONG);
+    typedef ULONG (WINAPI *conv_t)(LONG);
+    DWORD info[2] = { (DWORD)policy, set ? *flags : 0 };
+    LONG st = set ? ((sip_t)tt_builtin_lookup("ntdll", "NtSetInformationProcess"))(p, 52, info, 8)
+                  : ((qip_t)tt_builtin_lookup("ntdll", "NtQueryInformationProcess"))(p, 52, info, 8, NULL);
+    if (st) return set_error_ret(((conv_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError"))(st), FALSE);
+    if (!set) *flags = info[1];
+    return TRUE;
+}
+static WINAPI BOOL tt_GetProcessMitigationPolicy(HANDLE p, int policy, void *buf, SIZE_T len)
+{
+    if (p != (HANDLE)(LONG_PTR)-1 && !tt::handle(p, TT_OBJ_PROCESS)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+    if (!buf || policy < 0 || policy > 18 || (policy == 5 ? len != 8 && len != 16 : len != (policy == 0 ? 8u : 4u))) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    memset(buf, 0, len);
+    if (policy == 0) { ((DWORD *)buf)[0] = 1; ((BOOLEAN *)buf)[4] = TRUE; return TRUE; }   /* Enable, Permanent */
+    if (policy == 5) return TRUE;                                  /* ProcessMitigationOptionsMask: none */
+    DWORD f;
+    if (!mitigation_nt(false, p, policy, &f)) return FALSE;
+    *(DWORD *)buf = f;
+    return TRUE;
+}
+static WINAPI BOOL tt_SetProcessMitigationPolicy(int policy, void *buf, SIZE_T len)
+{
+    if (!buf || policy < 0 || policy > 18 || policy == 5 || len != (policy == 0 ? 8u : 4u)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (policy == 0) return set_error_ret(TT_64 ? ERROR_NOT_SUPPORTED : ERROR_ACCESS_DENIED, FALSE);
+    DWORD f = *(DWORD *)buf;
+    return mitigation_nt(true, (HANDLE)(LONG_PTR)-1, policy, &f);
+}
 static WINAPI BOOL tt_GetProcessHandleCount(HANDLE p, DWORD *count)
 {
     if (!count) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
@@ -1809,7 +1850,7 @@ static WINAPI BOOL tt_Wow64GetThreadContext(HANDLE t, void *c) { return wow64_co
 static WINAPI BOOL tt_Wow64SetThreadContext(HANDLE t, const void *c) { return wow64_context(t, (void *)c, true); }
 
 TT_EXPORTS("kernel32", kernel32_info,
-    TT_X(SetThreadInformation), TT_X(GetThreadInformation), TT_X(GetProcessInformation), TT_X(SetProcessInformation),
+    TT_X(GetProcessInformation), TT_X(SetProcessInformation),
     TT_X(GetProcessMitigationPolicy), TT_X(SetProcessMitigationPolicy), TT_X(GetProcessHandleCount),
     TT_X(SetProcessShutdownParameters), TT_X(GetProcessShutdownParameters), TT_X(PrefetchVirtualMemory),
     TT_X(K32GetMappedFileNameW), TT_X(K32GetMappedFileNameA), TT_X(K32QueryWorkingSetEx), TT_X(CreateRemoteThread),
