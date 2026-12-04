@@ -675,6 +675,45 @@ static WINAPI NTSTATUS tt_NtFlushVirtualMemory(HANDLE process, void **base, SIZE
     return ST_SUCCESS;
 }
 
+/* NtQueryVirtualMemory's MemoryWorkingSetInformation (this process): MEMORY_WORKING_SET_INFORMATION, a ULONG_PTR
+ * NumberOfEntries and one ULONG_PTR block per resident page - Protection:5 (the MM_* protection, not PAGE_*),
+ * ShareCount:3, Shared:1, Node:3, VirtualPage:20 (i386) / 52 (x64), so the page address is the block's bits from 12.
+ * Resident pages come from mincore over the committed, accessible regions. A buffer too small for every entry gets
+ * NumberOfEntries (the count needed) and STATUS_INFO_LENGTH_MISMATCH, as on Windows. Pages are in address order. */
+NTSTATUS tt_vm_working_set(void *buf, SIZE_T len, SIZE_T *ret)
+{
+    const NTSTATUS LENGTH_MISMATCH = (NTSTATUS)0xC0000004;
+    if (len < sizeof(ULONG_PTR)) return LENGTH_MISMATCH;
+    if (!buf) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION: the probe of the buffer */
+    struct MBI_ { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(pad0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(pad1) };
+    API(vq, "kernel32", VirtualQuery, SIZE_T (WINAPI *VirtualQuery_t)(const void *, void *, SIZE_T));
+    KeepLastError keep;
+    ULONG_PTR *out = (ULONG_PTR *)buf + 1;
+    SIZE_T cap = (len - sizeof(ULONG_PTR)) / sizeof(ULONG_PTR), n = 0;
+    const uintptr_t top = tt_max_app_address();
+    MBI_ m;
+    for (uintptr_t at = 0x10000; at < top && vq((void *)at, &m, sizeof m) && m.RegionSize; at = (uintptr_t)m.BaseAddress + m.RegionSize) {
+        DWORD p = m.Protect & 0xFF;
+        if (m.State != 0x1000 /* MEM_COMMIT */ || (m.Protect & 0x100 /* PAGE_GUARD */) || p == 0x01 /* PAGE_NOACCESS */) continue;
+        /* PAGE_READONLY 1, EXECUTE 2, EXECUTE_READ 3, READWRITE 4, WRITECOPY 5, EXECUTE_READWRITE 6, EXECUTE_WRITECOPY 7 */
+        ULONG_PTR mm = p == 0x02 ? 1 : p == 0x10 ? 2 : p == 0x20 ? 3 : p == 0x04 ? 4 : p == 0x08 ? 5 : p == 0x40 ? 6 : p == 0x80 ? 7 : 0;
+        if (!mm) continue;
+        if (m.Protect & 0x400 /* PAGE_WRITECOMBINE */) mm |= 0x18; else if (m.Protect & 0x200 /* PAGE_NOCACHE */) mm |= 0x08;
+        if (m.Type != 0x20000 /* MEM_PRIVATE */) mm |= 1u << 5 | 1u << 8;   /* an image or a view: Shared, ShareCount 1 */
+        unsigned char vec[1024];
+        for (uintptr_t a = (uintptr_t)m.BaseAddress, end = a + m.RegionSize; a < end; a += sizeof vec * 4096) {
+            size_t pages = (end - a) / 4096 < sizeof vec ? (end - a) / 4096 : sizeof vec;
+            if (mincore((void *)a, pages * 4096, vec)) continue;   /* not mapped on the host (yet): nothing resident */
+            for (size_t i = 0; i < pages; i++)
+                if (vec[i] & 1) { if (n < cap) out[n] = (a + i * 4096) | mm; n++; }
+        }
+    }
+    *(ULONG_PTR *)buf = n;
+    if (n > cap) return LENGTH_MISMATCH;
+    if (ret) *ret = sizeof(ULONG_PTR) * (n + 1);
+    return 0;
+}
+
 /* ================================================================== kernel32 */
 
 namespace {
@@ -752,6 +791,14 @@ static WINAPI void *tt_VirtualAlloc2FromApp(HANDLE process, void *base, SIZE_T s
     if (prot & 0xF0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     return tt_VirtualAlloc2(process, base, size, type, prot, params, count);
 }
+/* QueryWorkingSet (kernelbase) / K32QueryWorkingSet / psapi: NtQueryVirtualMemory(MemoryWorkingSetInformation) */
+static WINAPI BOOL tt_K32QueryWorkingSet(HANDLE process, void *buf, DWORD size)
+{
+    API(nqvm, "ntdll", NtQueryVirtualMemory, NTSTATUS (WINAPI *NtQueryVirtualMemory_t)(HANDLE, const void *, int, void *, SIZE_T, SIZE_T *));
+    NTSTATUS st = nqvm(process, NULL, 1 /* MemoryWorkingSetInformation */, buf, size, NULL);
+    if (st) { tt_set_last_error(status_error(st)); return FALSE; }
+    return TRUE;
+}
 static WINAPI BOOL tt_VirtualLock(void *addr, SIZE_T size)
 {
     NTSTATUS st = tt_NtLockVirtualMemory((HANDLE)(LONG_PTR)-1, &addr, &size, 1);
@@ -775,4 +822,5 @@ TT_EXPORTS("ntdll", ntdll_vm,
 TT_EXPORTS("kernel32", vm_k32,
     TT_X(MapViewOfFile3), TT_X(MapViewOfFile3FromApp), TT_X(MapViewOfFileFromApp), TT_X(MapViewOfFileExNuma), TT_X(MapViewOfFileNuma2),
     TT_X(CreateFileMappingNumaW), TT_X(CreateFileMappingFromApp), TT_X(CreateFileMapping2), TT_X(VirtualAlloc2), TT_X(VirtualAlloc2FromApp),
-    TT_X(VirtualLock), TT_X(VirtualUnlock))
+    TT_X(VirtualLock), TT_X(VirtualUnlock), TT_X(K32QueryWorkingSet), { "QueryWorkingSet", (void *)tt_K32QueryWorkingSet })
+TT_EXPORTS("psapi", vm_psapi, { "QueryWorkingSet", (void *)tt_K32QueryWorkingSet })

@@ -1480,13 +1480,14 @@ static WINAPI NTSTATUS_ tt_NtProtectVirtualMemory(HANDLE p, void **base, SIZE_T 
     return ST_SUCCESS;
 }
 /* NtQueryVirtualMemory: MemoryBasicInformation (0), MemoryMappedFilenameInformation / the section name (2),
- * MemoryRegionInformation (3), MemoryWorkingSetExInformation (4); Wine's unix-library classes (1000+).
+ * MemoryRegionInformation (3), MemoryWorkingSetInformation (1) and MemoryWorkingSetExInformation (4); Wine's unix-library classes (1000+).
  * Bug: only class 0; a short buffer and an address beyond user space were both STATUS_INVALID_PARAMETER. */
 static WINAPI NTSTATUS_ tt_NtQueryVirtualMemory(HANDLE p, const void *base, int cls, void *buf, SIZE_T len, SIZE_T *ret)
 {
     if (tt_debug) { void tt_trace_builtin_probe(const char *, const void *, const void *); tt_trace_builtin_probe("NtQueryVirtualMemory", base, __builtin_return_address(0)); }
     pid_t pid;
-    if (NTSTATUS_ st = vm_target(p, 0x400 /* PROCESS_QUERY_INFORMATION */, &pid)) return st;
+    /* the working set also needs PROCESS_VM_READ (QueryWorkingSet's documented access) */
+    if (NTSTATUS_ st = vm_target(p, cls == 1 ? 0x410 : 0x400 /* PROCESS_QUERY_INFORMATION */, &pid)) return st;
     if (pid) {   /* another process: MemoryBasicInformation; the other classes are not answered for it (never with ours) */
         struct MBI_ { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(pad0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(pad1) };
         if (cls != 0) return ST_NOT_SUPPORTED;
@@ -1545,6 +1546,10 @@ static WINAPI NTSTATUS_ tt_NtQueryVirtualMemory(HANDLE p, const void *base, int 
         }
         if (ret) *ret = sizeof(MRI);
         return ST_SUCCESS;
+    }
+    case 1: {   /* MemoryWorkingSetInformation: every resident page (ntdll_vm.cpp) */
+        extern NTSTATUS tt_vm_working_set(void *buf, SIZE_T len, SIZE_T *ret);
+        return tt_vm_working_set(buf, len, ret);
     }
     case 4: {   /* MemoryWorkingSetExInformation: an array of { VirtualAddress, attributes } */
         if (len < 2 * sizeof(void *) || !buf) return LENGTH_MISMATCH;

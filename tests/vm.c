@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <malloc.h>
+#include <stddef.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -1815,6 +1816,73 @@ static void test_flush_icache(void)
     CloseHandle(ev); CloseHandle(ro); CloseHandle(rw);
 }
 
+/* QueryWorkingSet / K32QueryWorkingSet / NtQueryVirtualMemory(MemoryWorkingSetInformation): every resident page with
+ * its MM protection; a short buffer gets the count and ERROR_BAD_LENGTH (bug: missing, libcef.dll's import failed) */
+_Static_assert(sizeof(PSAPI_WORKING_SET_BLOCK) == sizeof(void *), "one ULONG_PTR per block");
+_Static_assert(offsetof(PSAPI_WORKING_SET_INFORMATION, WorkingSetInfo) == sizeof(void *), "the count, then the blocks");
+static const PSAPI_WORKING_SET_BLOCK *ws_find(const PSAPI_WORKING_SET_INFORMATION *ws, const void *p)
+{
+    for (ULONG_PTR i = 0; i < ws->NumberOfEntries; i++)
+        if (ws->WorkingSetInfo[i].VirtualPage == (ULONG_PTR)p >> 12) return &ws->WorkingSetInfo[i];
+    return NULL;
+}
+static void test_working_set(void)
+{
+    typedef BOOL (WINAPI *qws_fn)(HANDLE, void *, DWORD);
+    qws_fn k32 = (qws_fn)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "K32QueryWorkingSet");
+    qws_fn ps = (qws_fn)(void *)GetProcAddress(LoadLibraryA("psapi.dll"), "QueryWorkingSet");
+    qws_fn kb = (qws_fn)(void *)GetProcAddress(LoadLibraryA("kernelbase.dll"), "QueryWorkingSet");
+    CHECK(k32 && ps && kb);
+    CHECK(GetProcAddress(GetModuleHandleA("kernel32.dll"), "QueryWorkingSet") == NULL);   /* kernelbase's name only */
+    if (!k32 || !ps || !kb) return;
+    HANDLE self = GetCurrentProcess();
+    BYTE *mem = VirtualAlloc(NULL, 16 * 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(mem != NULL);
+    if (!mem) return;
+    mem[0] = 1; mem[5 * 4096] = 1; mem[15 * 4096 + 4095] = 1;
+    DWORD old; CHECK(VirtualProtect(mem + 5 * 4096, 4096, PAGE_READONLY, &old));
+    DWORD size = 1 << 22;
+    PSAPI_WORKING_SET_INFORMATION *ws = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    memset(ws, 0, size);   /* resident before the call */
+    CHECK(k32(self, ws, size));
+    CHECK(ws->NumberOfEntries > 4 && ws->NumberOfEntries < (size - sizeof(ULONG_PTR)) / sizeof(ULONG_PTR));
+    const PSAPI_WORKING_SET_BLOCK *b0 = ws_find(ws, mem), *b5 = ws_find(ws, mem + 5 * 4096), *b15 = ws_find(ws, mem + 15 * 4096);
+    CHECK(b0 && b0->Protection == 4 /* MM_READWRITE */ && !b0->Shared);
+    CHECK(b5 && b5->Protection == 1 /* MM_READONLY */);
+    CHECK(b15 && b15->Protection == 4);
+    CHECK(!ws_find(ws, mem + 4096) && !ws_find(ws, mem + 14 * 4096));   /* never touched: not resident */
+    const PSAPI_WORKING_SET_BLOCK *code = ws_find(ws, (void *)test_working_set);   /* running: resident image code */
+    CHECK(code && code->Shared && (code->Protection == 3 /* MM_EXECUTE_READ */ || code->Protection == 7 /* EXECUTE_WRITECOPY */));
+    CHECK(ws_find(ws, ws) != NULL);   /* the buffer itself */
+    /* the same answer through psapi, kernelbase and an opened handle with PROCESS_QUERY_INFORMATION | PROCESS_VM_READ */
+    CHECK(ps(self, ws, size) && ws_find(ws, mem + 5 * 4096));
+    CHECK(kb(self, ws, size) && ws_find(ws, mem));
+    HANDLE qr = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, GetCurrentProcessId());
+    CHECK(qr && k32(qr, ws, size) && ws_find(ws, mem));
+    /* a buffer for two entries: FALSE, ERROR_BAD_LENGTH, NumberOfEntries is the count needed; the header alone too */
+    ULONG_PTR small[3] = { 0, 0xAA, 0xBB };
+    SetLastError(0); CHECK(!k32(self, small, sizeof small) && GetLastError() == ERROR_BAD_LENGTH && small[0] > 4);
+    small[0] = 0; SetLastError(0);
+    CHECK(!k32(self, small, sizeof(ULONG_PTR)) && GetLastError() == ERROR_BAD_LENGTH && small[0] > 4);
+    small[0] = 0x77; SetLastError(0);   /* shorter than the count: nothing written */
+    CHECK(!k32(self, small, sizeof(ULONG_PTR) - 1) && GetLastError() == ERROR_BAD_LENGTH && small[0] == 0x77);
+    SetLastError(0); CHECK(!k32(self, NULL, 0) && GetLastError() == ERROR_BAD_LENGTH);
+    SetLastError(0); CHECK(!k32(self, NULL, 64) && GetLastError() == ERROR_NOACCESS);
+    /* handles: not a process, NULL, without PROCESS_VM_READ */
+    HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    SetLastError(0); CHECK(!k32(ev, ws, size) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0); CHECK(!k32(NULL, ws, size) && GetLastError() == ERROR_INVALID_HANDLE);
+    HANDLE q = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, GetCurrentProcessId());
+    SetLastError(0); CHECK(q && !k32(q, ws, size) && GetLastError() == ERROR_ACCESS_DENIED);
+    /* the native call: the status, NumberOfEntries and the length returned */
+    SIZE_T ret = 0;
+    CHECK_EQ(pNtQueryVirtualMemory(self, NULL, 1 /* MemoryWorkingSetInformation */, ws, size, &ret), 0);
+    CHECK_EQ(ret, sizeof(ULONG_PTR) * (ws->NumberOfEntries + 1));
+    CHECK_EQ((ULONG)pNtQueryVirtualMemory(self, NULL, 1, small, sizeof small, &ret), 0xC0000004);   /* STATUS_INFO_LENGTH_MISMATCH */
+    CloseHandle(ev); CloseHandle(q); CloseHandle(qr);
+    VirtualFree(ws, 0, MEM_RELEASE); VirtualFree(mem, 0, MEM_RELEASE);
+}
+
 int main(int argc, char **argv)
 {
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
@@ -1845,6 +1913,7 @@ int main(int argc, char **argv)
     test_sec_reserve_lifetime();
     test_sec_reserve_ntmap();
     test_flush_icache();
+    test_working_set();
 #ifdef _WIN64
     test_sec_reserve_query_cost();
 #endif
