@@ -794,6 +794,221 @@ static WINAPI HRESULT tt_MFCreateVideoMediaTypeFromVideoInfoHeader(const VIDEOIN
     return S_OK;
 }
 
+/* the pixel aspect ratio of a picture aspect ratio (VIDEOINFOHEADER2) at a frame size, reduced; 1:1 when unknown */
+static void par_of(DWORD ax, DWORD ay, DWORD w, DWORD h, DWORD *px, DWORD *py)
+{
+    uint64_t x = (uint64_t)ax * h, y = (uint64_t)ay * w;
+    if (!x || !y) { *px = *py = 1; return; }
+    uint64_t a = x, b = y;
+    while (b) { uint64_t t = a % b; a = b; b = t; }
+    x /= a; y /= a;
+    while (x > 0xFFFFFFFFu || y > 0xFFFFFFFFu) { x >>= 1; y >>= 1; }
+    *px = x ? (DWORD)x : 1; *py = y ? (DWORD)y : 1;
+}
+
+/* KS_VIDEOINFOHEADER2 has VIDEOINFOHEADER2's layout */
+static WINAPI HRESULT tt_MFCreateVideoMediaTypeFromVideoInfoHeader2(const VIDEOINFOHEADER2_ *v, DWORD size, ULONGLONG flags, const GUID *sub,
+                                                                     IMFMediaType_ **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!v || size < sizeof *v) return E_INVALIDARG;
+    DWORD h = v->bmi.biHeight < 0 ? 0u - (DWORD)v->bmi.biHeight : (DWORD)v->bmi.biHeight, px, py;
+    par_of(v->aspect_x, v->aspect_y, (DWORD)v->bmi.biWidth, h, &px, &py);
+    IMFMediaType_ *t = nullptr;
+    HRESULT hr = tt_mf_create_media_type(&t);
+    if (hr < 0) return hr;
+    hr = init_from_vih2(t, v, sub, px, py);
+    if (hr >= 0 && (flags & PAD_TO_MASK)) hr = t->SetUINT32(MF_MT_PAD_CONTROL_FLAGS, (UINT)(flags & PAD_TO_MASK));
+    if (hr >= 0 && size > sizeof *v) hr = t->SetBlob(MF_MT_USER_DATA, (const BYTE *)(v + 1), size - (UINT)sizeof *v);
+    if (hr < 0) { t->Release(); return hr; }
+    *out = t;
+    return S_OK;
+}
+
+/* the subtype of a DIB: its FOURCC, or for BI_RGB/BI_BITFIELDS the RGB format of its bit count */
+static bool dib_subtype(const BITMAPINFOHEADER_ *b, GUID *g)
+{
+    DWORD code;
+    if (b->biCompression != 0 /* BI_RGB */ && b->biCompression != 3 /* BI_BITFIELDS */) code = b->biCompression;
+    else switch (b->biBitCount) {
+    case 8: code = D3DFMT_P8; break;
+    /* BI_RGB 16 bit is 555. shortcut: BI_BITFIELDS is taken as 565 without reading the masks after the
+     * header; read them (when size covers them) once a program sends 555 bit fields */
+    case 16: code = b->biCompression == 0 ? D3DFMT_X1R5G5B5 : D3DFMT_R5G6B5; break;
+    case 24: code = D3DFMT_R8G8B8; break;
+    case 32: code = D3DFMT_X8R8G8B8; break;
+    default: return false;
+    }
+    *g = mf_subtype(code);
+    return true;
+}
+
+static WINAPI HRESULT tt_MFCreateVideoMediaTypeFromBitMapInfoHeaderEx(const BITMAPINFOHEADER_ *b, UINT size, DWORD par_x, DWORD par_y,
+                                                                       DWORD interlace, ULONGLONG flags, DWORD fps_num, DWORD fps_den,
+                                                                       DWORD max_bitrate, IMFMediaType_ **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!b || size < sizeof *b || !par_x || !par_y) return E_INVALIDARG;
+    GUID sub;
+    if (!dib_subtype(b, &sub)) return MF_E_INVALIDMEDIATYPE;
+    VIDEOINFOHEADER2_ v = {};
+    v.bmi = *b;
+    v.bitrate = max_bitrate;
+    IMFMediaType_ *t = nullptr;
+    HRESULT hr = tt_mf_create_media_type(&t);
+    if (hr < 0) return hr;
+    hr = init_from_vih2(t, &v, &sub, par_x, par_y);
+    if (hr >= 0 && fps_num && fps_den) hr = t->SetUINT64(MF_MT_FRAME_RATE, (ULONGLONG)fps_num << 32 | fps_den);
+    if (hr >= 0 && interlace) hr = t->SetUINT32(MF_MT_INTERLACE_MODE, interlace);
+    if (hr >= 0 && (flags & PAD_TO_MASK)) hr = t->SetUINT32(MF_MT_PAD_CONTROL_FLAGS, (UINT)(flags & PAD_TO_MASK));
+    if (hr < 0) { t->Release(); return hr; }
+    *out = t;
+    return S_OK;
+}
+static WINAPI HRESULT tt_MFCreateVideoMediaTypeFromBitMapInfoHeader(const BITMAPINFOHEADER_ *b, DWORD par_x, DWORD par_y, DWORD interlace,
+                                                                     ULONGLONG flags, ULONGLONG fps_num, ULONGLONG fps_den, DWORD max_bitrate,
+                                                                     IMFMediaType_ **out)
+{
+    while (fps_num > 0xFFFFFFFFu || fps_den > 0xFFFFFFFFu) { fps_num >>= 1; fps_den >>= 1; }   /* the 32-bit ratio closest to it */
+    return tt_MFCreateVideoMediaTypeFromBitMapInfoHeaderEx(b, b ? (UINT)sizeof *b : 0, par_x, par_y, interlace, flags, (DWORD)fps_num,
+                                                           (DWORD)fps_den, max_bitrate, out);
+}
+
+/* the size of a DIB's image; *known: whether its format is an uncompressed one Media Foundation knows */
+static WINAPI HRESULT tt_MFCalculateBitmapImageSize(const BITMAPINFOHEADER_ *b, UINT size, UINT *image, BOOL *known)
+{
+    if (!b || !image) return E_POINTER;
+    if (size < sizeof *b) return E_INVALIDARG;
+    *image = 0;
+    if (known) *known = FALSE;
+    DWORD h = b->biHeight < 0 ? 0u - (DWORD)b->biHeight : (DWORD)b->biHeight;
+    GUID sub;
+    HRESULT hr = S_OK;
+    if (b->biCompression == 0 || b->biCompression == 3) {   /* BI_RGB, BI_BITFIELDS: DWORD-aligned rows, any bit count */
+        if (b->biWidth < 0 || !b->biBitCount || b->biBitCount > 32) return E_INVALIDARG;
+        uint64_t n = ((uint64_t)b->biWidth * b->biBitCount + 31) / 32 * 4 * h;
+        if (n > 0xFFFFFFFFu) return (HRESULT)0x80070216;   /* INTSAFE_E_ARITHMETIC_OVERFLOW */
+        *image = (UINT)n;
+    } else if (dib_subtype(b, &sub) && find_format(sub)) {
+        if (b->biWidth < 0) return E_INVALIDARG;
+        hr = tt_MFCalculateImageSize(&sub, (UINT)b->biWidth, h, image);
+        if (hr < 0) return hr;
+    } else {
+        return S_OK;   /* compressed: unknown */
+    }
+    if (known) *known = TRUE;
+    return hr;
+}
+
+/* the FOURCC or D3DFORMAT of an uncompressed format's subtype */
+static WINAPI DWORD tt_MFGetUncompressedVideoFormat(const MFVIDEOFORMAT_ *f) { return f ? f->format.d1 : 0; }
+
+/* ================================================================== DirectShow media types */
+
+namespace {
+TT_GUID(FORMAT_VideoInfo_, 0x05589f80, 0xc356, 0x11ce, 0xbf, 0x01, 0x00, 0xaa, 0x00, 0x55, 0x59, 0x5a);
+TT_GUID(FORMAT_VideoInfo2_, 0xf72a76a0, 0xeb0a, 0x11d0, 0xac, 0xe4, 0x00, 0x00, 0xc0, 0xcc, 0x16, 0xba);
+TT_GUID(FORMAT_MPEGVideo_, 0x05589f82, 0xc356, 0x11ce, 0xbf, 0x01, 0x00, 0xaa, 0x00, 0x55, 0x59, 0x5a);
+TT_GUID(FORMAT_MPEG2Video_, 0xe06d80e3, 0xdb46, 0x11cf, 0xb4, 0xd1, 0x00, 0x80, 0x5f, 0x6c, 0xbb, 0xea);
+TT_GUID(FORMAT_MFVideoFormat_, 0xaed4ab2d, 0x7326, 0x43cb, 0x94, 0x64, 0xc8, 0x79, 0xca, 0xb9, 0xc4, 0x3d);
+TT_GUID(MEDIASUBTYPE_ARGB32_, 0x773c9ac0, 0x3274, 0x11d0, 0xb7, 0x24, 0x00, 0xaa, 0x00, 0x6c, 0x1a, 0x01);
+TT_GUID(MF_MT_MPEG_START_TIME_CODE_, 0x91f67885, 0x4333, 0x4280, 0x97, 0xcd, 0xbd, 0x5a, 0x6c, 0x03, 0xa0, 0x6e);
+TT_GUID(MF_MT_MPEG2_FLAGS_, 0x31e3991d, 0xf701, 0x4b2f, 0xb4, 0x26, 0x8a, 0xe3, 0xbd, 0xa9, 0xe0, 0x4b);
+
+struct AM_MEDIA_TYPE_ {
+    GUID majortype, subtype;
+    BOOL fixed_size, temporal_compression;
+    ULONG sample_size;
+    GUID formattype;
+    tt::IUnknown *unk;
+    ULONG cb_format;
+    BYTE *format;
+};
+static_assert(sizeof(AM_MEDIA_TYPE_) == (TT_64 ? 88 : 72), "AM_MEDIA_TYPE layout");
+struct MPEG1VIDEOINFO_ { VIDEOINFOHEADER_ hdr; DWORD start_time_code, cb_sequence_header; BYTE sequence_header[1]; };
+struct MPEG2VIDEOINFO_ { VIDEOINFOHEADER2_ hdr; DWORD start_time_code, cb_sequence_header, profile, level, flags; DWORD sequence_header[1]; };
+constexpr UINT MPEG1_HEADER = offsetof(MPEG1VIDEOINFO_, sequence_header), MPEG2_HEADER = offsetof(MPEG2VIDEOINFO_, sequence_header);
+static_assert(MPEG1_HEADER == 96 && MPEG2_HEADER == 132, "MPEG1VIDEOINFO/MPEG2VIDEOINFO layouts");
+}   /* namespace */
+
+/* the sequence header must lie inside the structure the caller sized */
+static WINAPI HRESULT tt_MFInitMediaTypeFromMPEG1VideoInfo(IMFMediaType_ *t, const MPEG1VIDEOINFO_ *v, UINT size, const GUID *sub)
+{
+    if (!t || !v) return E_POINTER;
+    if (size < MPEG1_HEADER || v->cb_sequence_header > size - MPEG1_HEADER) return E_INVALIDARG;
+    VIDEOINFOHEADER2_ v2;
+    vih_to_vih2(&v->hdr, &v2);
+    Setter s{ t };
+    s.hr = init_from_vih2(t, &v2, sub, 1, 1);
+    if (v->start_time_code) s.u32(MF_MT_MPEG_START_TIME_CODE_, v->start_time_code);
+    if (v->cb_sequence_header) s.blob(MF_MT_MPEG_SEQUENCE_HEADER, v->sequence_header, v->cb_sequence_header);
+    return s.hr;
+}
+static WINAPI HRESULT tt_MFInitMediaTypeFromMPEG2VideoInfo(IMFMediaType_ *t, const MPEG2VIDEOINFO_ *v, UINT size, const GUID *sub)
+{
+    if (!t || !v) return E_POINTER;
+    if (size < MPEG2_HEADER || v->cb_sequence_header > size - MPEG2_HEADER) return E_INVALIDARG;
+    Setter s{ t };
+    s.hr = init_from_vih2(t, &v->hdr, sub, 1, 1);
+    if (v->start_time_code) s.u32(MF_MT_MPEG_START_TIME_CODE_, v->start_time_code);
+    if (v->cb_sequence_header) s.blob(MF_MT_MPEG_SEQUENCE_HEADER, v->sequence_header, v->cb_sequence_header);
+    if (v->profile) s.u32(MF_MT_MPEG2_PROFILE, v->profile);
+    if (v->level) s.u32(MF_MT_MPEG2_LEVEL, v->level);
+    if (v->flags) s.u32(MF_MT_MPEG2_FLAGS_, v->flags);
+    return s.hr;
+}
+
+/* DirectShow's RGB subtypes have Media Foundation counterparts; every other subtype is the same GUID */
+static GUID mf_subtype_of_am(const GUID &g)
+{
+    if (g == MEDIASUBTYPE_ARGB32_) return mf_subtype(D3DFMT_A8R8G8B8);
+    const VideoFormat *f = find_format(g);
+    return f ? mf_subtype(f->code) : g;
+}
+
+static WINAPI HRESULT tt_MFInitMediaTypeFromAMMediaType(IMFMediaType_ *t, const AM_MEDIA_TYPE_ *am)
+{
+    if (!t || !am) return E_POINTER;
+    if (am->cb_format && !am->format) return E_INVALIDARG;
+    /* the type is cleared only once the format is accepted (the VIH, MPEG and WAVEFORMATEX inits clear it) */
+    const GUID &ft = am->formattype;
+    const BYTE *f = am->format;
+    const UINT n = am->cb_format;
+    HRESULT hr;
+    if (am->majortype == MFMediaType_Video) {
+        GUID sub = mf_subtype_of_am(am->subtype);
+        if (ft == FORMAT_VideoInfo_ && n >= sizeof(VIDEOINFOHEADER_)) hr = tt_MFInitMediaTypeFromVideoInfoHeader(t, (const VIDEOINFOHEADER_ *)f, n, &sub);
+        else if (ft == FORMAT_VideoInfo2_ && n >= sizeof(VIDEOINFOHEADER2_)) hr = tt_MFInitMediaTypeFromVideoInfoHeader2(t, (const VIDEOINFOHEADER2_ *)f, n, &sub);
+        else if (ft == FORMAT_MPEGVideo_ && n >= MPEG1_HEADER) hr = tt_MFInitMediaTypeFromMPEG1VideoInfo(t, (const MPEG1VIDEOINFO_ *)f, n, &sub);
+        else if (ft == FORMAT_MPEG2Video_ && n >= MPEG2_HEADER) hr = tt_MFInitMediaTypeFromMPEG2VideoInfo(t, (const MPEG2VIDEOINFO_ *)f, n, &sub);
+        else if (ft == FORMAT_MFVideoFormat_ && n >= sizeof(MFVIDEOFORMAT_)) { t->DeleteAllItems(); hr = tt_MFInitMediaTypeFromMFVideoFormat(t, (const MFVIDEOFORMAT_ *)f, n); }
+        else return MF_E_INVALIDMEDIATYPE;   /* a format block this major type does not take */
+    } else if (am->majortype == MFMediaType_Audio) {
+        if (ft == FORMAT_WaveFormatEx && n >= 16 /* PCMWAVEFORMAT */) {
+            typedef HRESULT (WINAPI *init_t)(IMFMediaType_ *, const void *, UINT);
+            static init_t init = (init_t)tt_builtin_lookup("mfplat", "MFInitMediaTypeFromWaveFormatEx");
+            hr = init(t, f, n);
+        } else if (ft == GUID{}) {   /* no format block: the types alone */
+            t->DeleteAllItems();
+            Setter s{ t };
+            s.guid(MF_MT_MAJOR_TYPE, am->majortype);
+            s.guid(MF_MT_SUBTYPE, am->subtype);
+            s.guid(MF_MT_AM_FORMAT_TYPE, ft);
+            s.u32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+            hr = s.hr;
+        } else return MF_E_INVALIDMEDIATYPE;
+    } else return MF_E_INVALIDMEDIATYPE;
+    if (hr < 0) return hr;
+    Setter s{ t };
+    UINT32 v;
+    if (!am->temporal_compression && t->GetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, &v) < 0) s.u32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+    if (am->fixed_size && t->GetUINT32(MF_MT_FIXED_SIZE_SAMPLES, &v) < 0) s.u32(MF_MT_FIXED_SIZE_SAMPLES, 1);
+    if (am->sample_size && t->GetUINT32(MF_MT_SAMPLE_SIZE, &v) < 0) s.u32(MF_MT_SAMPLE_SIZE, am->sample_size);
+    return s.hr;
+}
+
 /* ================================================================== the platform heap */
 
 static WINAPI void *tt_MFHeapAlloc(size_t size, ULONG flags, char *file, int line, int type)
@@ -811,9 +1026,13 @@ TT_EXPORTS("mfplat", mfplat_format,
     TT_X(MFInitMediaTypeFromMFVideoFormat), TT_X(MFInitVideoFormat_RGB), TT_X(MFConvertColorInfoToDXVA),
     TT_X(MFCreateVideoMediaTypeFromSubtype), TT_X(MFCreateVideoMediaType), TT_X(MFCreateAudioMediaType),
     TT_X(MFInitMediaTypeFromVideoInfoHeader), TT_X(MFInitMediaTypeFromVideoInfoHeader2),
-    TT_X(MFCreateVideoMediaTypeFromVideoInfoHeader), TT_X(MFHeapAlloc), TT_X(MFHeapFree))
+    TT_X(MFCreateVideoMediaTypeFromVideoInfoHeader), TT_X(MFHeapAlloc), TT_X(MFHeapFree),
+    TT_X(MFCreateVideoMediaTypeFromVideoInfoHeader2), TT_X(MFCreateVideoMediaTypeFromBitMapInfoHeader),
+    TT_X(MFCreateVideoMediaTypeFromBitMapInfoHeaderEx), TT_X(MFCalculateBitmapImageSize), TT_X(MFGetUncompressedVideoFormat),
+    TT_X(MFInitMediaTypeFromMPEG1VideoInfo), TT_X(MFInitMediaTypeFromMPEG2VideoInfo), TT_X(MFInitMediaTypeFromAMMediaType))
 /* evr.dll exports the same helpers (Windows forwards most of them to mfplat) */
 TT_EXPORTS("evr", evr_format,
     TT_X(MFConvertColorInfoToDXVA), TT_X(MFCopyImage), TT_X(MFCreateVideoMediaType), TT_X(MFCreateVideoMediaTypeFromSubtype),
     TT_X(MFCreateVideoMediaTypeFromVideoInfoHeader), TT_X(MFGetPlaneSize), TT_X(MFGetStrideForBitmapInfoHeader),
-    TT_X(MFInitVideoFormat_RGB), TT_X(MFIsFormatYUV))
+    TT_X(MFInitVideoFormat_RGB), TT_X(MFIsFormatYUV), TT_X(MFCreateVideoMediaTypeFromBitMapInfoHeader),
+    TT_X(MFCreateVideoMediaTypeFromVideoInfoHeader2), TT_X(MFGetUncompressedVideoFormat))

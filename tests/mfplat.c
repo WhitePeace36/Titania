@@ -25,6 +25,7 @@
 #include <amvideo.h>
 #include <dvdmedia.h>
 #include <uuids.h>
+#include <strmif.h>
 #define STRICT_STREAM_MF
 #include "strict_stream.h"
 
@@ -1017,6 +1018,126 @@ static void test_formats(void)
     }
 }
 
+/* ------------------------------------------------------------------ DIBs, VIDEOINFOHEADER2, MPEG and DirectShow media types */
+typedef HRESULT (WINAPI *from_vih2_t)(const VIDEOINFOHEADER2 *, DWORD, QWORD, const GUID *, IMFVideoMediaType **);
+static const GUID null_guid_;
+static void test_am_formats(void)
+{
+    from_vih2_t MFCreateVideoMediaTypeFromVideoInfoHeader2 =
+        (from_vih2_t)(void *)GetProcAddress(GetModuleHandleA("mfplat.dll"), "MFCreateVideoMediaTypeFromVideoInfoHeader2");
+    CHECK(MFCreateVideoMediaTypeFromVideoInfoHeader2 != NULL);
+    if (!MFCreateVideoMediaTypeFromVideoInfoHeader2) return;
+    IMFMediaType *t = NULL;
+    UINT32 v = 0, n = 0;
+    UINT64 q = 0;
+    GUID g;
+    BOOL known = 2;
+    BITMAPINFOHEADER bmi = { sizeof bmi, 33, -10, 1, 24, BI_RGB };
+
+    /* MFCalculateBitmapImageSize */
+    CHECK(MFCalculateBitmapImageSize(&bmi, sizeof bmi, &n, &known) == S_OK && n == 100 * 10 && known == TRUE);   /* 99 -> 100 bytes a row */
+    CHECK(MFCalculateBitmapImageSize(&bmi, sizeof bmi - 1, &n, &known) == E_INVALIDARG);
+    bmi.biBitCount = 1;
+    CHECK(MFCalculateBitmapImageSize(&bmi, sizeof bmi, &n, NULL) == S_OK && n == 8 * 10);   /* 33 bits -> 2 DWORDs */
+    bmi.biCompression = MAKEFOURCC('N','V','1','2'); bmi.biBitCount = 12; bmi.biWidth = 64; bmi.biHeight = 48;
+    CHECK(MFCalculateBitmapImageSize(&bmi, sizeof bmi, &n, &known) == S_OK && n == 64 * 48 * 3 / 2 && known);
+    bmi.biCompression = MAKEFOURCC('H','2','6','4');
+    CHECK(MFCalculateBitmapImageSize(&bmi, sizeof bmi, &n, &known) == S_OK && n == 0 && !known);
+
+    /* MFCreateVideoMediaTypeFromBitMapInfoHeader(Ex) */
+    IMFVideoMediaType *vt = NULL;
+    BITMAPINFOHEADER rgb = { sizeof rgb, 64, -48, 1, 32, BI_RGB };
+    CHECK(MFCreateVideoMediaTypeFromBitMapInfoHeaderEx(&rgb, sizeof rgb, 1, 1, MFVideoInterlace_Progressive, 0, 30000, 1001, 0, NULL) == E_POINTER);
+    CHECK(MFCreateVideoMediaTypeFromBitMapInfoHeaderEx(&rgb, sizeof rgb - 1, 1, 1, MFVideoInterlace_Progressive, 0, 30000, 1001, 0, &vt) == E_INVALIDARG && !vt);
+    CHECK(MFCreateVideoMediaTypeFromBitMapInfoHeaderEx(&rgb, sizeof rgb, 0, 1, MFVideoInterlace_Progressive, 0, 30000, 1001, 0, &vt) == E_INVALIDARG);
+    CHECK(MFCreateVideoMediaTypeFromBitMapInfoHeaderEx(&rgb, sizeof rgb, 4, 3, MFVideoInterlace_Progressive, 0, 30000, 1001, 0, &vt) == S_OK && vt);
+    if (vt) {
+        CHECK(IMFVideoMediaType_GetGUID(vt, &MF_MT_SUBTYPE, &g) == S_OK && IsEqualGUID(&g, &MFVideoFormat_RGB32));
+        CHECK(IMFVideoMediaType_GetUINT64(vt, &MF_MT_FRAME_SIZE, &q) == S_OK && q == ((UINT64)64 << 32 | 48));
+        CHECK(IMFVideoMediaType_GetUINT64(vt, &MF_MT_FRAME_RATE, &q) == S_OK && q == ((UINT64)30000 << 32 | 1001));
+        CHECK(IMFVideoMediaType_GetUINT64(vt, &MF_MT_PIXEL_ASPECT_RATIO, &q) == S_OK && q == ((UINT64)4 << 32 | 3));
+        CHECK(IMFVideoMediaType_GetUINT32(vt, &MF_MT_DEFAULT_STRIDE, &v) == S_OK && v == 256);   /* top-down */
+        IMFVideoMediaType_Release(vt); vt = NULL;
+    }
+    rgb.biBitCount = 16;
+    CHECK(MFCreateVideoMediaTypeFromBitMapInfoHeader(&rgb, 1, 1, MFVideoInterlace_Progressive, 0, 25, 1, 0, &vt) == S_OK && vt);
+    if (vt) {
+        CHECK(IMFVideoMediaType_GetGUID(vt, &MF_MT_SUBTYPE, &g) == S_OK && IsEqualGUID(&g, &MFVideoFormat_RGB555));   /* BI_RGB 16 bit */
+        IMFVideoMediaType_Release(vt); vt = NULL;
+    }
+    rgb.biBitCount = 7;
+    CHECK(MFCreateVideoMediaTypeFromBitMapInfoHeader(&rgb, 1, 1, MFVideoInterlace_Progressive, 0, 25, 1, 0, &vt) == MF_E_INVALIDMEDIATYPE && !vt);
+
+    /* MFCreateVideoMediaTypeFromVideoInfoHeader2: the pixel aspect ratio from the picture's */
+    VIDEOINFOHEADER2 vih2 = { 0 };
+    vih2.bmiHeader.biSize = sizeof vih2.bmiHeader; vih2.bmiHeader.biWidth = 720; vih2.bmiHeader.biHeight = 480;
+    vih2.bmiHeader.biBitCount = 16; vih2.bmiHeader.biCompression = MAKEFOURCC('Y','U','Y','2');
+    vih2.dwPictAspectRatioX = 4; vih2.dwPictAspectRatioY = 3; vih2.AvgTimePerFrame = 333667;
+    CHECK(MFCreateVideoMediaTypeFromVideoInfoHeader2(&vih2, sizeof vih2 - 1, 0, &MFVideoFormat_YUY2, &vt) == E_INVALIDARG);
+    CHECK(MFCreateVideoMediaTypeFromVideoInfoHeader2(&vih2, sizeof vih2, 0, &MFVideoFormat_YUY2, &vt) == S_OK && vt);
+    if (vt) {
+        CHECK(IMFVideoMediaType_GetUINT64(vt, &MF_MT_PIXEL_ASPECT_RATIO, &q) == S_OK && q == ((UINT64)8 << 32 | 9));   /* 4*480 : 3*720 */
+        CHECK(IMFVideoMediaType_GetUINT64(vt, &MF_MT_FRAME_RATE, &q) == S_OK && q == ((UINT64)30000 << 32 | 1001));
+        IMFVideoMediaType_Release(vt); vt = NULL;
+    }
+
+    /* MFGetUncompressedVideoFormat */
+    MFVIDEOFORMAT vf = { sizeof vf };
+    vf.guidFormat = MFVideoFormat_NV12;
+    CHECK(MFGetUncompressedVideoFormat(&vf) == MAKEFOURCC('N','V','1','2'));
+
+    /* MPEG-1 and MPEG-2 video info: the sequence header must fit the size given */
+    CHECK(MFCreateMediaType(&t) == S_OK);
+    struct { MPEG2VIDEOINFO i; BYTE more[8]; } m2 = { 0 };
+    m2.i.hdr = vih2; m2.i.dwProfile = 2 /* AM_MPEG2Profile_Main */; m2.i.dwLevel = 2 /* AM_MPEG2Level_Main */; m2.i.dwFlags = 1; m2.i.dwStartTimeCode = 7;
+    m2.i.cbSequenceHeader = 8;
+    memset(m2.i.dwSequenceHeader, 0xab, 8);
+    CHECK(MFInitMediaTypeFromMPEG2VideoInfo(t, &m2.i, FIELD_OFFSET(MPEG2VIDEOINFO, dwSequenceHeader) + 7, &MFVideoFormat_MPEG2) == E_INVALIDARG);
+    CHECK(MFInitMediaTypeFromMPEG2VideoInfo(t, &m2.i, FIELD_OFFSET(MPEG2VIDEOINFO, dwSequenceHeader) + 8, &MFVideoFormat_MPEG2) == S_OK);
+    CHECK(IMFMediaType_GetUINT32(t, &MF_MT_MPEG2_PROFILE, &v) == S_OK && v == 2);
+    CHECK(IMFMediaType_GetUINT32(t, &MF_MT_MPEG2_LEVEL, &v) == S_OK && v == 2);
+    CHECK(IMFMediaType_GetUINT32(t, &MF_MT_MPEG2_FLAGS, &v) == S_OK && v == 1);
+    CHECK(IMFMediaType_GetUINT32(t, &MF_MT_MPEG_START_TIME_CODE, &v) == S_OK && v == 7);
+    CHECK(IMFMediaType_GetBlobSize(t, &MF_MT_MPEG_SEQUENCE_HEADER, &v) == S_OK && v == 8);
+    struct { MPEG1VIDEOINFO i; BYTE more[4]; } m1 = { 0 };
+    m1.i.hdr.bmiHeader = vih2.bmiHeader; m1.i.cbSequenceHeader = 5;
+    CHECK(MFInitMediaTypeFromMPEG1VideoInfo(t, &m1.i, FIELD_OFFSET(MPEG1VIDEOINFO, bSequenceHeader) + 4, &MFVideoFormat_MPG1) == E_INVALIDARG);
+    CHECK(MFInitMediaTypeFromMPEG1VideoInfo(t, &m1.i, FIELD_OFFSET(MPEG1VIDEOINFO, bSequenceHeader) + 5, &MFVideoFormat_MPG1) == S_OK);
+    CHECK(IMFMediaType_GetBlobSize(t, &MF_MT_MPEG_SEQUENCE_HEADER, &v) == S_OK && v == 5);
+    CHECK(IMFMediaType_GetItem(t, &MF_MT_MPEG2_PROFILE, NULL) == MF_E_ATTRIBUTENOTFOUND);   /* old items cleared */
+
+    /* MFInitMediaTypeFromAMMediaType */
+    AM_MEDIA_TYPE am = { 0 };
+    VIDEOINFOHEADER vih = { 0 };
+    vih.bmiHeader.biSize = sizeof vih.bmiHeader; vih.bmiHeader.biWidth = 32; vih.bmiHeader.biHeight = 16; vih.bmiHeader.biBitCount = 24;
+    am.majortype = MEDIATYPE_Video; am.subtype = MEDIASUBTYPE_RGB24; am.formattype = FORMAT_VideoInfo;
+    am.bFixedSizeSamples = TRUE; am.lSampleSize = 32 * 3 * 16;
+    am.cbFormat = sizeof vih; am.pbFormat = (BYTE *)&vih;
+    CHECK(MFInitMediaTypeFromAMMediaType(t, &am) == S_OK);
+    CHECK(IMFMediaType_GetGUID(t, &MF_MT_SUBTYPE, &g) == S_OK && IsEqualGUID(&g, &MFVideoFormat_RGB24));   /* DirectShow's RGB subtype mapped */
+    CHECK(IMFMediaType_GetUINT32(t, &MF_MT_DEFAULT_STRIDE, &v) == S_OK && (INT32)v == -96);
+    CHECK(IMFMediaType_GetUINT32(t, &MF_MT_ALL_SAMPLES_INDEPENDENT, &v) == S_OK && v == 1);
+    am.pbFormat = NULL;
+    CHECK(MFInitMediaTypeFromAMMediaType(t, &am) == E_INVALIDARG);
+    am.pbFormat = (BYTE *)&vih; am.cbFormat = sizeof vih - 1;
+    CHECK(MFInitMediaTypeFromAMMediaType(t, &am) == MF_E_INVALIDMEDIATYPE);
+    CHECK(IMFMediaType_GetUINT32(t, &MF_MT_DEFAULT_STRIDE, &v) == S_OK && (INT32)v == -96);   /* a rejected format keeps the type */
+    WAVEFORMATEX wfx = { WAVE_FORMAT_PCM, 2, 48000, 192000, 4, 16, 0 };
+    am.majortype = MEDIATYPE_Audio; am.subtype = MEDIASUBTYPE_PCM; am.formattype = FORMAT_WaveFormatEx;
+    am.cbFormat = sizeof wfx; am.pbFormat = (BYTE *)&wfx; am.lSampleSize = 4;
+    CHECK(MFInitMediaTypeFromAMMediaType(t, &am) == S_OK);
+    CHECK(IMFMediaType_GetUINT32(t, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &v) == S_OK && v == 48000);
+    am.formattype = null_guid_; am.cbFormat = 0; am.pbFormat = NULL;
+    CHECK(MFInitMediaTypeFromAMMediaType(t, &am) == S_OK);
+    CHECK(IMFMediaType_GetGUID(t, &MF_MT_AM_FORMAT_TYPE, &g) == S_OK && IsEqualGUID(&g, &null_guid_));
+    CHECK(IMFMediaType_GetItem(t, &MF_MT_AUDIO_SAMPLES_PER_SECOND, NULL) == MF_E_ATTRIBUTENOTFOUND);
+    am.majortype = MEDIATYPE_Text;
+    CHECK(MFInitMediaTypeFromAMMediaType(t, &am) == MF_E_INVALIDMEDIATYPE);
+    CHECK(IMFMediaType_GetGUID(t, &MF_MT_AM_FORMAT_TYPE, &g) == S_OK);   /* still the audio type */
+    CHECK(MFInitMediaTypeFromAMMediaType(t, NULL) == E_POINTER);
+    IMFMediaType_Release(t);
+}
+
 /* ------------------------------------------------------------------ scheduled, waiting, periodic work items */
 static volatile LONG periodic_calls, self_remove_calls;
 static DWORD self_remove_key;
@@ -1548,6 +1669,7 @@ int main(int argc, char **argv)
     test_mft_propsys();
     test_blobs();
     test_formats();
+    test_am_formats();
     test_work_items();
     test_byte_streams();
     if (argc > 1 && !strcmp(argv[1], "media")) { test_reader(); test_reader_strict_stream(); }
