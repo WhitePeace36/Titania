@@ -96,10 +96,20 @@ ck "the next start installs nothing" '[ $rc -eq 42 ] && ! grep -q "Framework" "$
 out=$(runp "$P" ../redist_clr.exe); rc=$?
 ck "a native CLR host loads mscoree.dll (the builtin shim, forwarding to the installed mscoreei.dll)" '[ $rc -eq 42 ] && has "^mscoree loaded" && has "fake _CorExeMain" &&
     has "^_CorValidateImage 00000000 80070057 80070057$" || { echo "rc=$rc $out"; false; }'
+# the shim's thunks pass arguments, stack and result untouched ($1: 64-bit/32-bit)
+fwd_checks() {
+ck "$1: forwarded exports get every argument and give back the result: CorBindToRuntimeHost (8 arguments), GetCORVersion; _CorImageUnloading returns" '
+    has "^CorBindToRuntimeHost 00000001 5a5a 80070057 80004003$" && has "^GetCORVersion 00000000 v4.0.30319 11 8007007a 11 80004003$" &&
+    has "^_CorImageUnloading returned$" || { echo "rc=$rc $out"; false; }'
+}
+fwd_checks 64-bit
 ck "an export the installed mscoreei.dll lacks fails with CLR_E_SHIM_RUNTIMELOAD (64-bit)" 'file -L "$B/tests/redist_clr.exe" | grep -q "PE32 " || has "^CLRCreateInstance 80131700$"'
 if [ $HAVE32 = 1 ] && [ -x build32/titania ]; then
     out=$(runp "$P" clr_x86.exe); rc=$?
     ck "a .NET program that requires 32 bits runs in the 32-bit runtime on Framework\v4.0.30319\mscoreei.dll" '[ $rc -eq 42 ] && has "^fake _CorExeMain: 32-bit, clr_x86.exe$" || { echo "rc=$rc $out"; cat "$T/err"; false; }'
+    out=$(runp "$P" "$PWD/build32/tests/redist_clr.exe"); rc=$?
+    ck "a 32-bit CLR host loads the 32-bit shim" '[ $rc -eq 42 ] && has "^fake _CorExeMain: 32-bit, redist_clr.exe$" || { echo "rc=$rc $out"; cat "$T/err"; false; }'
+    fwd_checks 32-bit
 fi
 P=$T/t2; oldp "$P"
 out=$(TITANIA_VCREDIST=0 runp "$P" clr_v2.exe); rc=$?
