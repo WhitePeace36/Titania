@@ -26,6 +26,11 @@ static int class_nice(DWORD c)
 {
     switch (c) { case 0x40: return 10; case 0x4000: return 5; case 0x8000: return -5; case 0x80: return -10; case 0x100: return -15; default: return 0; }
 }
+/* the base priority of a priority class (a thread at THREAD_PRIORITY_NORMAL) */
+static LONG class_base(DWORD c)
+{
+    switch (c) { case 0x40: return 4; case 0x4000: return 6; case 0x8000: return 10; case 0x80: return 13; case 0x100: return 24; default: return 8; }
+}
 static int thread_nice(const tt_thread *t)
 {
     if (t->background || proc_background) return 19;
@@ -801,7 +806,7 @@ LONG tt_process_sched_info(bool set, HANDLE h, int cls, void *buf, ULONG len, UL
 
 /* Get/SetThreadInformation: ThreadMemoryPriority (0: MEMORY_PRIORITY_LOWEST..NORMAL, 0-5) and ThreadPowerThrottling
  * (3: THREAD_POWER_THROTTLING_STATE v1, EXECUTION_SPEED only) are hints, kept per thread and read back;
- * ThreadAbsoluteCpuPriority (1) is not supported; ThreadDynamicCodePolicy (2) is the thread's ACG opt-out, allowed
+ * ThreadAbsoluteCpuPriority (1) sets the base priority (below); ThreadDynamicCodePolicy (2) is the thread's ACG opt-out, allowed
  * (and read back) only under ProcessDynamicCodePolicy with AllowThreadOptOut (ERROR_ACCESS_DENIED otherwise). Wrong sizes: ERROR_BAD_LENGTH. */
 static WINAPI BOOL tt_SetThreadInformation(HANDLE h, int cls, void *info, DWORD size)
 {
@@ -815,7 +820,20 @@ static WINAPI BOOL tt_SetThreadInformation(HANDLE h, int cls, void *info, DWORD 
         if (v[0] > 5) break;
         __atomic_store_n(&t->mem_priority, (uint8_t)(v[0] + 1), __ATOMIC_RELAXED);
         return TRUE;
-    case 1: tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE;
+    case 1: {   /* ThreadAbsoluteCpuPriority = NtSetInformationThread(ThreadActualBasePriority): an absolute base priority
+                 * 1..31; 16..31 need SeIncreaseBasePriorityPrivilege enabled (as NT's absolute ThreadPriority); the value
+                 * is clamped to the class's range (1..15, REALTIME 16..31) and kept relative to the class base, as the
+                 * kernel keeps a thread's base when the class changes, so GetThreadPriority returns the increment */
+        LONG p = (LONG)v[0];
+        if (p < 1 || p > 31) break;
+        if (p >= 16 && !tt_privilege_enabled(14)) { tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */); return FALSE; }
+        DWORD c = __atomic_load_n(&prio_class, __ATOMIC_RELAXED);
+        LONG lo = c == 0x100 ? 16 : 1, hi = c == 0x100 ? 31 : 15;
+        p = p < lo ? lo : p > hi ? hi : p;
+        t->priority = p == lo ? -15 : p == hi ? 15 : p - class_base(c);   /* the ends are IDLE / TIME_CRITICAL */
+        apply_thread(t);
+        return TRUE;
+    }
     case 2: {   /* ThreadDynamicCodePolicy: opting out of ACG needs ProcessDynamicCodePolicy with AllowThreadOptOut
                  * (ProhibitDynamicCode bit 0, AllowThreadOptOut bit 1); without ACG there is nothing to opt out of */
         if (v[0] > 1) break;
@@ -844,7 +862,11 @@ static WINAPI BOOL tt_GetThreadInformation(HANDLE h, int cls, void *info, DWORD 
     uint8_t mp = __atomic_load_n(&t->mem_priority, __ATOMIC_RELAXED);
     if (cls == 0) v[0] = mp ? mp - 1u : 5u;
     else if (cls == 2) v[0] = __atomic_load_n(&t->dyn_code_optout, __ATOMIC_RELAXED);
-    else if (cls == 1) v[0] = t->priority == -15 ? 1u : t->priority == 15 ? 15u : (ULONG)(8 + t->priority);   /* as in a normal-class process */
+    else if (cls == 1) {
+        DWORD c = __atomic_load_n(&prio_class, __ATOMIC_RELAXED);
+        LONG lo = c == 0x100 ? 16 : 1, hi = c == 0x100 ? 31 : 15, p = class_base(c) + t->priority;
+        v[0] = (ULONG)(t->priority == -15 || p < lo ? lo : t->priority == 15 || p > hi ? hi : p);
+    }
     else if (cls == 3) { v[0] = 1; v[1] = __atomic_load_n(&t->throttle[0], __ATOMIC_RELAXED); v[2] = __atomic_load_n(&t->throttle[1], __ATOMIC_RELAXED); }
     memcpy(info, v, size);
     return TRUE;

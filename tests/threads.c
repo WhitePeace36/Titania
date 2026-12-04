@@ -716,6 +716,57 @@ static int process_info_tests(void)
     DWORD dc = 1;                                                              /* THREAD_DYNAMIC_CODE_ALLOW */
     SetLastError(0); PCHECK(!SetThreadInformation(th, ThreadDynamicCodePolicy, &dc, 4) && GetLastError() == ERROR_ACCESS_DENIED);
     dc = 2; PCHECK(!SetThreadInformation(th, ThreadDynamicCodePolicy, &dc, 4));
+    /* ThreadAbsoluteCpuPriority: an absolute base priority within the class's range, read back, and GetThreadPriority
+     * returns its increment over the class base (it used to fail with ERROR_NOT_SUPPORTED) */
+    DWORD oldcls = GetPriorityClass(self);
+    PCHECK(SetPriorityClass(self, NORMAL_PRIORITY_CLASS));
+    ULONG ap = 10;
+    PCHECK(SetThreadInformation(other, ThreadAbsoluteCpuPriority, &ap, sizeof ap));
+    PCHECK(GetThreadPriority(other) == THREAD_PRIORITY_HIGHEST);
+    ap = 0; PCHECK(GetThreadInformation(other, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && ap == 10);
+    ap = 6; PCHECK(SetThreadInformation(other, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && GetThreadPriority(other) == THREAD_PRIORITY_LOWEST);
+    ap = 1; PCHECK(SetThreadInformation(other, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && GetThreadPriority(other) == THREAD_PRIORITY_IDLE);
+    ap = 15; PCHECK(SetThreadInformation(other, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && GetThreadPriority(other) == THREAD_PRIORITY_TIME_CRITICAL);
+    ap = 0; PCHECK(GetThreadInformation(other, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && ap == 15);
+    ap = 12; PCHECK(SetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && GetThreadPriority(th) == 4);
+    ap = 0; PCHECK(GetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && ap == 12);
+    /* the class moves the base, the increment stays; the result is clamped to the new class's range */
+    PCHECK(SetPriorityClass(self, HIGH_PRIORITY_CLASS));
+    ap = 0; PCHECK(GetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && ap == 15);
+    PCHECK(SetPriorityClass(self, IDLE_PRIORITY_CLASS));
+    ap = 0; PCHECK(GetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && ap == 8);
+    PCHECK(SetPriorityClass(self, NORMAL_PRIORITY_CLASS));
+    ap = 0; PCHECK(GetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && ap == 12);
+    /* out of 1..31, wrong sizes, NULL, a non-thread handle: rejected, nothing changes */
+    ULONG bad[] = { 0, 32, 0xFFFFFFFF, 0x80000000 };
+    for (int i = 0; i < 4; i++) {
+        SetLastError(0); PCHECK(!SetThreadInformation(th, ThreadAbsoluteCpuPriority, &bad[i], 4) && GetLastError() == ERROR_INVALID_PARAMETER);
+    }
+    ap = 9;
+    SetLastError(0); PCHECK(!SetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, 2) && GetLastError() == ERROR_BAD_LENGTH);
+    SetLastError(0); PCHECK(!SetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, 8) && GetLastError() == ERROR_BAD_LENGTH);
+    SetLastError(0); PCHECK(!SetThreadInformation(th, ThreadAbsoluteCpuPriority, NULL, 4) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0); PCHECK(!SetThreadInformation(ev, ThreadAbsoluteCpuPriority, &ap, 4) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0); PCHECK(!GetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, 2) && GetLastError() == ERROR_BAD_LENGTH);
+    PCHECK(GetThreadPriority(th) == 4);
+    /* 16..31 need SeIncreaseBasePriorityPrivilege enabled; outside REALTIME they are clamped to 15 */
+    enable_privilege(SE_INC_BASE_PRIORITY_NAME, FALSE);
+    ap = 20; SetLastError(0); PCHECK(!SetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, 4) && GetLastError() == ERROR_PRIVILEGE_NOT_HELD);
+    PCHECK(GetThreadPriority(th) == 4);
+    if (enable_privilege(SE_INC_BASE_PRIORITY_NAME, TRUE)) {
+        ap = 31; PCHECK(SetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, 4) && GetThreadPriority(th) == THREAD_PRIORITY_TIME_CRITICAL);
+        ap = 0; PCHECK(GetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && ap == 15);
+        if (SetPriorityClass(self, REALTIME_PRIORITY_CLASS) && GetPriorityClass(self) == REALTIME_PRIORITY_CLASS) {
+            ap = 0; PCHECK(GetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && ap == 31);
+            ap = 20; PCHECK(SetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, 4) && GetThreadPriority(th) == -4);
+            ap = 3; PCHECK(SetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, 4) && GetThreadPriority(th) == THREAD_PRIORITY_IDLE);
+            ap = 0; PCHECK(GetThreadInformation(th, ThreadAbsoluteCpuPriority, &ap, sizeof ap) && ap == 16);
+        }
+        PCHECK(SetPriorityClass(self, NORMAL_PRIORITY_CLASS));
+        enable_privilege(SE_INC_BASE_PRIORITY_NAME, FALSE);
+    }
+    PCHECK(SetThreadPriority(th, THREAD_PRIORITY_NORMAL) && SetThreadPriority(other, THREAD_PRIORITY_NORMAL));
+    PCHECK(SetPriorityClass(self, oldcls));
     mp.MemoryPriority = MEMORY_PRIORITY_NORMAL; PCHECK(SetThreadInformation(th, ThreadMemoryPriority, &mp, sizeof mp));
     SetEvent(ev); WaitForSingleObject(other, 5000); CloseHandle(other);
     /* working-set limits: kept and read back; trimming (-1, -1); one -1 or min > max invalid */
