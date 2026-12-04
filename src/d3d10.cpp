@@ -7,12 +7,15 @@
  * chain through the factory. The ID3D10Device1 variants query the device for the newer
  * interface (DXVK's device implements both).
  *
- * Also here: D3D10CreateBlob, the shader-profile queries and the state-block mask helpers. The effects framework
- * (D3D10CreateEffectFromMemory) and the shader compiler entry points are not implemented and
- * fail honestly.
+ * Also here: D3D10CreateBlob, the shader-profile queries, the state-block mask helpers and the shader
+ * helpers (compile, preprocess, disassemble, signature blobs: Titania's d3dcompiler). The effects framework
+ * (D3D10CreateEffectFromMemory) and state blocks are not implemented and fail honestly. D3D10ReflectShader wraps
+ * d3dcompiler's ID3D11ShaderReflection: the D3D10 interfaces are its prefixes, only some descriptions are shorter.
  */
 #include "titania.h"
 #include "com.h"
+#include <new>
+#include <vector>
 
 #ifndef SUCCEEDED
 #define SUCCEEDED(hr) ((HRESULT)(hr) >= 0)
@@ -21,6 +24,8 @@
 
 TT_GUID(IID_IDXGIFactory_, 0x7b7166ec, 0x21c7, 0x44ae, 0xb2, 0x1a, 0xc9, 0xae, 0x32, 0x1a, 0xe3, 0x69);
 TT_GUID(IID_ID3D10Device1_, 0x9b7e4c8f, 0x342c, 0x4106, 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0);
+TT_GUID(IID_ID3D10ShaderReflection_, 0xd40e20b6, 0xf8f7, 0x42ad, 0xab, 0x20, 0x4b, 0xaf, 0x8f, 0x15, 0xdf, 0xaa);
+TT_GUID(IID_ID3D11ShaderReflection_, 0x8d536ca1, 0x0cca, 0x4956, 0xa8, 0x37, 0x78, 0x69, 0x63, 0x75, 0x55, 0x84);
 TT_GUID(IID_ID3D10Blob_, 0x8ba5fb08, 0x5195, 0x40e2, 0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02);
 
 /* NOT in an anonymous namespace: with internal linkage GCC sees that no class in this file
@@ -218,20 +223,133 @@ static WINAPI BOOL tt_D3D10StateBlockMaskGetSetting(D3D10_STATE_BLOCK_MASK_ *m, 
     return f[idx >> 3] & (1u << (idx & 7));
 }
 
-/* the effects framework and the compiler: not implemented, and they say so */
+/* the effects framework and state blocks: not implemented, and they say so */
 #define NOTIMPL(name, ...) static WINAPI HRESULT tt_##name(__VA_ARGS__) { TT_FIXME(#name " is not implemented\n"); return E_NOTIMPL; }
 NOTIMPL(D3D10CreateEffectFromMemory, void *, SIZE_T, UINT, void *, void *, void **)
 NOTIMPL(D3D10CreateEffectPoolFromMemory, void *, SIZE_T, UINT, void *, void **)
 NOTIMPL(D3D10CompileEffectFromMemory, void *, SIZE_T, const char *, void *, void *, UINT, UINT, void **, void **)
-NOTIMPL(D3D10CompileShader, const char *, SIZE_T, const char *, void *, void *, const char *, const char *, UINT, void **, void **)
-NOTIMPL(D3D10ReflectShader, const void *, SIZE_T, void **)
-NOTIMPL(D3D10DisassembleShader, const void *, SIZE_T, BOOL, const char *, void **)
 NOTIMPL(D3D10CreateStateBlock, void *, void *, void **)
-NOTIMPL(D3D10PreprocessShader, const char *, SIZE_T, const char *, void *, void *, void **, void **)
-NOTIMPL(D3D10GetInputSignatureBlob, const void *, SIZE_T, void **)
-NOTIMPL(D3D10GetOutputSignatureBlob, const void *, SIZE_T, void **)
-NOTIMPL(D3D10GetInputAndOutputSignatureBlob, const void *, SIZE_T, void **)
-NOTIMPL(D3D10GetShaderDebugInfo, const void *, SIZE_T, void **)
+
+/* The shader helpers are d3dcompiler's functions under D3D10 names (D3D10_SHADER_* flags are D3DCOMPILE_*,
+ * ID3D10Blob is ID3DBlob): Titania's builtin d3dcompiler (src/d3dcompiler.cpp) serves them, whatever
+ * d3dcompiler_47.dll the program ships, as Windows' d3d10.dll carries its own compiler. */
+template <class F> static F d3dc(const char *name) { return (F)tt_builtin_lookup("d3dcompiler_47", name); }
+static WINAPI HRESULT tt_D3D10CompileShader(const char *src, SIZE_T n, const char *file, const void *defs, void *inc, const char *entry,
+                                            const char *profile, UINT flags, void **shader, void **errors)
+{
+    return d3dc<HRESULT (WINAPI *)(const void *, SIZE_T, const char *, const void *, void *, const char *, const char *, UINT, UINT, void **, void **)>(
+        "D3DCompile")(src, n, file, defs, inc, entry, profile, flags, 0, shader, errors);
+}
+static WINAPI HRESULT tt_D3D10PreprocessShader(const char *src, SIZE_T n, const char *file, const void *defs, void *inc, void **text, void **errors)
+{
+    return d3dc<HRESULT (WINAPI *)(const void *, SIZE_T, const char *, const void *, void *, void **, void **)>("D3DPreprocess")(
+        src, n, file, defs, inc, text, errors);
+}
+static WINAPI HRESULT tt_D3D10DisassembleShader(const void *code, SIZE_T n, BOOL colour, const char *comments, void **out)
+{
+    return d3dc<HRESULT (WINAPI *)(const void *, SIZE_T, UINT, const char *, void **)>("D3DDisassemble")(
+        code, n, colour ? 1 /* D3D_DISASM_ENABLE_COLOR_CODE */ : 0, comments, out);
+}
+/* ID3D10ShaderReflection over d3dcompiler's ID3D11ShaderReflection. The D3D10 vtables are prefixes of the
+ * D3D11 ones; the shader, signature, variable and type descriptions are D3D11's without their last fields,
+ * so those go through a full-size buffer and are cut. Constant buffers, variables and types are wrapped once
+ * each (the same pointer every time, as on Windows) and live as long as the reflection object. */
+namespace d3d10_ifaces {
+struct Refl11Type {
+    virtual HRESULT WINAPI GetDesc(void *) = 0;
+    virtual Refl11Type *WINAPI GetMemberTypeByIndex(UINT) = 0;
+    virtual Refl11Type *WINAPI GetMemberTypeByName(const char *) = 0;
+    virtual const char *WINAPI GetMemberTypeName(UINT) = 0;
+};
+struct Refl11Var {
+    virtual HRESULT WINAPI GetDesc(void *) = 0;
+    virtual Refl11Type *WINAPI GetType() = 0;
+};
+struct Refl11CB {
+    virtual HRESULT WINAPI GetDesc(void *) = 0;
+    virtual Refl11Var *WINAPI GetVariableByIndex(UINT) = 0;
+    virtual Refl11Var *WINAPI GetVariableByName(const char *) = 0;
+};
+struct Refl11 : tt::IUnknown {
+    virtual HRESULT WINAPI GetDesc(void *) = 0;
+    virtual Refl11CB *WINAPI GetConstantBufferByIndex(UINT) = 0;
+    virtual Refl11CB *WINAPI GetConstantBufferByName(const char *) = 0;
+    virtual HRESULT WINAPI GetResourceBindingDesc(UINT, void *) = 0;   /* D3D10's layout */
+    virtual HRESULT WINAPI GetInputParameterDesc(UINT, void *) = 0;
+    virtual HRESULT WINAPI GetOutputParameterDesc(UINT, void *) = 0;
+};
+/* the D3D10 descriptions (d3d10shader.h) up to where D3D11's go on */
+struct shader_desc11 { UINT Version; const char *Creator; UINT counts[26]; UINT InputPrimitive; };
+struct signature_desc11 { const char *SemanticName; UINT SemanticIndex, Register, SystemValueType, ComponentType; BYTE Mask, ReadWriteMask; UINT Stream; };
+struct variable_desc11 { const char *Name; UINT StartOffset, Size, uFlags; void *DefaultValue; UINT StartTexture; };
+const size_t SHADER_DESC10 = offsetof(shader_desc11, InputPrimitive), SIGNATURE_DESC10 = offsetof(signature_desc11, Stream),
+             VARIABLE_DESC10 = offsetof(variable_desc11, StartTexture), TYPE_DESC10 = 7 * sizeof(UINT);
+inline HRESULT cut_desc(HRESULT hr, const void *full, void *out, size_t n) { if (hr >= 0) memcpy(out, full, n); return hr; }
+
+struct Refl10;
+struct Type10 { virtual HRESULT WINAPI GetDesc(void *); virtual Type10 *WINAPI GetMemberTypeByIndex(UINT); virtual Type10 *WINAPI GetMemberTypeByName(const char *);
+                virtual const char *WINAPI GetMemberTypeName(UINT); Refl10 *owner; Refl11Type *in; };
+struct Var10 { virtual HRESULT WINAPI GetDesc(void *); virtual Type10 *WINAPI GetType(); Refl10 *owner; Refl11Var *in; };
+struct CB10 { virtual HRESULT WINAPI GetDesc(void *); virtual Var10 *WINAPI GetVariableByIndex(UINT); virtual Var10 *WINAPI GetVariableByName(const char *);
+              Refl10 *owner; Refl11CB *in; };
+struct Refl10 final : tt::Com<Refl10, tt::IUnknown> {
+    Refl11 *in;
+    std::vector<void *> wrappers;   /* CB10 / Var10 / Type10, freed with this object */
+    std::vector<void *> inner;      /* the D3D11 object each wraps */
+    explicit Refl10(Refl11 *r) : in(r) {}
+    ~Refl10() { for (void *w : wrappers) ::operator delete(w); in->Release(); }
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    template <class W, class I> W *wrap(I *i)
+    {
+        if (!i) return nullptr;
+        pthread_mutex_lock(&lock);
+        W *w = nullptr;
+        for (size_t k = 0; k < inner.size() && !w; k++) if (inner[k] == i) w = (W *)wrappers[k];
+        if (!w && (w = new (std::nothrow) W())) { w->owner = this; w->in = i; wrappers.push_back(w); inner.push_back(i); }
+        pthread_mutex_unlock(&lock);
+        return w;
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID3D10ShaderReflection_ }); }
+    virtual HRESULT WINAPI GetDesc(void *d)
+    { if (!d) return E_INVALIDARG; UINT64 full[32] = {}; return cut_desc(in->GetDesc(full), full, d, SHADER_DESC10); }
+    virtual CB10 *WINAPI GetConstantBufferByIndex(UINT i) { return wrap<CB10>(in->GetConstantBufferByIndex(i)); }
+    virtual CB10 *WINAPI GetConstantBufferByName(const char *n) { return wrap<CB10>(in->GetConstantBufferByName(n)); }
+    virtual HRESULT WINAPI GetResourceBindingDesc(UINT i, void *d) { return in->GetResourceBindingDesc(i, d); }
+    virtual HRESULT WINAPI GetInputParameterDesc(UINT i, void *d)
+    { if (!d) return E_INVALIDARG; UINT64 full[8] = {}; return cut_desc(in->GetInputParameterDesc(i, full), full, d, SIGNATURE_DESC10); }
+    virtual HRESULT WINAPI GetOutputParameterDesc(UINT i, void *d)
+    { if (!d) return E_INVALIDARG; UINT64 full[8] = {}; return cut_desc(in->GetOutputParameterDesc(i, full), full, d, SIGNATURE_DESC10); }
+};
+HRESULT WINAPI CB10::GetDesc(void *d) { return in->GetDesc(d); }   /* D3D10_SHADER_BUFFER_DESC is D3D11's */
+Var10 *WINAPI CB10::GetVariableByIndex(UINT i) { return owner->wrap<Var10>(in->GetVariableByIndex(i)); }
+Var10 *WINAPI CB10::GetVariableByName(const char *n) { return owner->wrap<Var10>(in->GetVariableByName(n)); }
+HRESULT WINAPI Var10::GetDesc(void *d)
+{ if (!d) return E_INVALIDARG; UINT64 full[16] = {}; return cut_desc(in->GetDesc(full), full, d, VARIABLE_DESC10); }
+Type10 *WINAPI Var10::GetType() { return owner->wrap<Type10>(in->GetType()); }
+HRESULT WINAPI Type10::GetDesc(void *d)
+{ if (!d) return E_INVALIDARG; UINT64 full[8] = {}; return cut_desc(in->GetDesc(full), full, d, TYPE_DESC10); }
+Type10 *WINAPI Type10::GetMemberTypeByIndex(UINT i) { return owner->wrap<Type10>(in->GetMemberTypeByIndex(i)); }
+Type10 *WINAPI Type10::GetMemberTypeByName(const char *n) { return owner->wrap<Type10>(in->GetMemberTypeByName(n)); }
+const char *WINAPI Type10::GetMemberTypeName(UINT i) { return in->GetMemberTypeName(i); }
+}
+static WINAPI HRESULT tt_D3D10ReflectShader(const void *code, SIZE_T n, void **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = nullptr;
+    Refl11 *r = nullptr;
+    HRESULT hr = d3dc<HRESULT (WINAPI *)(const void *, SIZE_T, const GUID &, void **)>("D3DReflect")(code, n, IID_ID3D11ShaderReflection_, (void **)&r);
+    if (FAILED(hr) || !r) return FAILED(hr) ? hr : E_FAIL;
+    Refl10 *w = new (std::nothrow) Refl10(r);
+    if (!w) { r->Release(); return E_OUTOFMEMORY; }
+    *out = static_cast<tt::IUnknown *>(w);
+    return S_OK;
+}
+typedef HRESULT (WINAPI *blob_part_t)(const void *, SIZE_T, void **);
+static WINAPI HRESULT tt_D3D10GetInputSignatureBlob(const void *d, SIZE_T n, void **out) { return d3dc<blob_part_t>("D3DGetInputSignatureBlob")(d, n, out); }
+static WINAPI HRESULT tt_D3D10GetOutputSignatureBlob(const void *d, SIZE_T n, void **out) { return d3dc<blob_part_t>("D3DGetOutputSignatureBlob")(d, n, out); }
+static WINAPI HRESULT tt_D3D10GetInputAndOutputSignatureBlob(const void *d, SIZE_T n, void **out)
+{ return d3dc<blob_part_t>("D3DGetInputAndOutputSignatureBlob")(d, n, out); }
+static WINAPI HRESULT tt_D3D10GetShaderDebugInfo(const void *d, SIZE_T n, void **out) { return d3dc<blob_part_t>("D3DGetDebugInfo")(d, n, out); }
 
 TT_EXPORTS("d3d10", d3d10,
     TT_X(D3D10CreateDevice), TT_X(D3D10CreateDeviceAndSwapChain), TT_X(D3D10CreateBlob), TT_X(D3D10GetVertexShaderProfile),
