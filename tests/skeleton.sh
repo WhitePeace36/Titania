@@ -48,6 +48,24 @@ snap "$P" >"$T/s3.txt"
 cmp -s "$T/s1.txt" "$T/s2.txt" || { diff "$T/s1.txt" "$T/s2.txt" | head -20; fail "the second start changed the prefix"; }
 cmp -s "$T/s2.txt" "$T/s3.txt" || { diff "$T/s2.txt" "$T/s3.txt" | head -20; fail "--check-prefix changed the prefix"; }
 
+# ---- the host's locale, code pages and zone change: Nls, Control Panel\International, TimeZoneInformation and the zone's
+# Time Zones key follow at the next start, once (a zone without daylight time; UTC keeps the list's entry; the UTF-8 code page)
+for c in "TITANIA_LOCALE=de-DE TZ=Europe/Berlin|de-DE 1252 850 10000|W. Europe Standard Time" \
+         "TITANIA_LOCALE=ja-JP TZ=Asia/Tokyo|ja-JP 932 932 10001|Tokyo Standard Time" \
+         "TITANIA_LOCALE=en-US TITANIA_ACP=utf8 TZ=UTC|en-US 65001 65001 65001|UTC"; do
+    e=${c%%|*}; r=${c#*|}; z=${r#*|}; r=${r%%|*}
+    # shellcheck disable=SC2086
+    env $e TITANIA_PREFIX=$P "$R" "$EXE" locale $r "$z" >"$T/loc.txt" 2>&1 || { cat "$T/loc.txt"; fail "locale $e"; }
+    snap "$P" >"$T/lc1.txt"
+    # shellcheck disable=SC2086
+    env $e TITANIA_PREFIX=$P "$R" "$EXE" locale $r "$z" >"$T/loc.txt" 2>&1 || { cat "$T/loc.txt"; fail "locale $e, second start"; }
+    snap "$P" >"$T/lc2.txt"
+    cmp -s "$T/lc1.txt" "$T/lc2.txt" || { diff "$T/lc1.txt" "$T/lc2.txt" | head; fail "locale $e: the second start wrote again"; }
+done
+# a value removed by hand comes back at the next start
+TITANIA_PREFIX=$P "$R" 'C:\windows\system32\reg.exe' delete 'HKLM\System\CurrentControlSet\Control\Nls\CodePage' /v ACP /f >/dev/null 2>&1
+TITANIA_PREFIX=$P "$R" "$EXE" >"$T/fresh3.txt" 2>&1 || { cat "$T/fresh3.txt"; fail "back to the host's locale and zone (or ACP not restored)"; }
+
 # ---- a folder linked out of the prefix (Steam's, a user's own): nothing is created through the link (bug: Program
 # Files (x86)\Common Files appeared in the link's target)
 P=$T/link

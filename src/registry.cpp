@@ -25,6 +25,7 @@
 #include "titania.h"
 #include "fingerprint.h"
 #include "skeleton.h"
+#include "nls.h"
 #include <algorithm>
 #include <map>
 #include <optional>
@@ -1092,6 +1093,103 @@ void seed_shell_folders(Key *root, const char *const (*defs)[2], size_t n, bool 
         set_sz(sf, u"!Do not use this registry key", "Use the SHGetFolderPath or SHGetKnownFolderPath function instead");
 }
 
+/* a value set only when its type or data differ (a start that changes nothing writes nothing) */
+void put_value(Key *k, const char16_t *name, DWORD type, const void *data, size_t n)
+{
+    auto it = k->values.find(lower(name));
+    if (it != k->values.end() && it->second.type == type && it->second.data.size() == n && !memcmp(it->second.data.data(), data, n)) return;
+    Value v; v.name = name; v.type = type; v.data.assign((const uint8_t *)data, (const uint8_t *)data + n);
+    record(OP_SET, k, &v);
+    k->values[lower(name)] = std::move(v);
+}
+void put_sz(Key *k, const char16_t *name, const std::u16string &s) { put_value(k, name, REG_SZ, s.c_str(), (s.size() + 1) * 2); }
+void put_sz(Key *k, const char16_t *name, const std::string &s) { put_sz(k, name, utf16(s)); }
+std::u16string w16(const WCHAR *w) { return std::u16string((const char16_t *)w, tt_wcslen(w)); }
+/* the Macintosh code page Windows pairs with an ANSI code page (Nls\CodePage MACCP) */
+unsigned mac_cp(unsigned acp)
+{
+    switch (acp) {
+    case 874: return 10021; case 932: return 10001; case 936: return 10008; case 949: return 10003; case 950: return 10002;
+    case 1250: case 1257: return 10029; case 1251: return 10007; case 1253: return 10006; case 1254: return 10081;
+    case 1255: return 10005; case 1256: return 10004; case 65001: return 65001;
+    }
+    return 10000;
+}
+} // namespace
+void tt_tz_host_registry(uint8_t tzi[44], WCHAR key[128], WCHAR std_name[32], WCHAR dlt_name[32]);   /* kernel32.cpp */
+namespace {
+/* HKLM\SYSTEM\...\Control\Nls, ...\TimeZoneInformation, the host zone's Time Zones key and HKCU\Control Panel\International:
+ * what Titania's locale, code page and zone functions report. Those follow the host (TITANIA_LOCALE, LC_*, LANG,
+ * TITANIA_ACP, TZ, /etc/localtime), so the values are rewritten when these sources differ from the last seeding
+ * (SECURITY\Runtime "LocaleSource") or ACP, TimeZoneKeyName or International\Locale is gone; otherwise nothing is computed
+ * (no ICU, no zone scan). */
+void seed_locale(Key *m, Key *tk)
+{
+    unsigned acp, oem;
+    tt_system_code_pages(&acp, &oem);
+    std::string src = "1";   /* bump when the seeded set changes */
+    for (const char *v : { "TITANIA_LOCALE", "LC_ALL", "LC_TIME", "LANG", "TITANIA_UI_LANGUAGE", "LC_MESSAGES", "TZ" }) {
+        const char *e = getenv(v);
+        src += '|'; src += e ? e : "";
+    }
+    char zone[512]; ssize_t zl = readlink("/etc/localtime", zone, sizeof zone - 1);
+    zone[zl > 0 ? zl : 0] = 0;
+    src += '|'; src += zone; src += '|' + std::to_string(acp) + '|' + std::to_string(oem);
+    Key *cp = walk(m, u"System\\CurrentControlSet\\Control\\Nls\\CodePage", true);
+    Key *tzk = walk(m, u"System\\CurrentControlSet\\Control\\TimeZoneInformation", true);
+    Key *intl = walk(reg.current_user, u"Control Panel\\International", true);
+    std::string have;
+    if (get_sz(tk, u"LocaleSource", &have) && have == src && has(cp, u"ACP") && has(tzk, u"TimeZoneKeyName") && has(intl, u"Locale")) return;
+    char b[16];
+    put_sz(cp, u"ACP", std::to_string(acp)); put_sz(cp, u"OEMCP", std::to_string(oem)); put_sz(cp, u"MACCP", std::to_string(mac_cp(acp)));
+    const tt_nls_locale *user = tt_nls_user(), *ui = tt_nls_ui();
+    DWORD lcid = tt_nls_lcid(user), ui_lcid = tt_nls_lcid(ui);
+    Key *lang = walk(m, u"System\\CurrentControlSet\\Control\\Nls\\Language", true);
+    snprintf(b, sizeof b, "%04X", (unsigned)(lcid & 0xFFFF)); put_sz(lang, u"Default", std::string(b));
+    snprintf(b, sizeof b, "%04X", (unsigned)(ui_lcid & 0xFFFF)); put_sz(lang, u"InstallLanguage", std::string(b));
+    snprintf(b, sizeof b, "%08X", (unsigned)lcid);
+    put_sz(walk(m, u"System\\CurrentControlSet\\Control\\Nls\\Locale", true), u"", std::string(b));
+    /* Control Panel\International: the user locale's formats under the names Windows keeps them (GetLocaleInfo types) */
+    put_sz(intl, u"Locale", std::string(b));
+    put_sz(intl, u"LocaleName", w16(tt_nls_name(user)));
+    static const struct { const char16_t *name; DWORD type; } fmt[] = {
+        { u"s1159", 0x28 }, { u"s2359", 0x29 }, { u"sCountry", 0x06 }, { u"sCurrency", 0x14 }, { u"sDate", 0x1D },
+        { u"sDecimal", 0x0E }, { u"sGrouping", 0x10 }, { u"sLanguage", 0x03 }, { u"sList", 0x0C }, { u"sLongDate", 0x20 },
+        { u"sMonDecimalSep", 0x16 }, { u"sMonGrouping", 0x18 }, { u"sMonThousandSep", 0x17 }, { u"sNativeDigits", 0x13 },
+        { u"sNegativeSign", 0x51 }, { u"sPositiveSign", 0x50 }, { u"sShortDate", 0x1F }, { u"sThousand", 0x0F },
+        { u"sTime", 0x1E }, { u"sTimeFormat", 0x1003 }, { u"sShortTime", 0x79 }, { u"sYearMonth", 0x1006 },
+        { u"iCalendarType", 0x1009 }, { u"iCountry", 0x05 }, { u"iCurrDigits", 0x19 }, { u"iCurrency", 0x1B },
+        { u"iDate", 0x21 }, { u"iDigits", 0x11 }, { u"NumShape", 0x1014 }, { u"iFirstDayOfWeek", 0x100C },
+        { u"iFirstWeekOfYear", 0x100D }, { u"iLZero", 0x12 }, { u"iMeasure", 0x0D }, { u"iNegCurr", 0x1C },
+        { u"iNegNumber", 0x1010 }, { u"iPaperSize", 0x100A }, { u"iTime", 0x23 }, { u"iTimePrefix", 0x1005 }, { u"iTLZero", 0x25 },
+    };
+    for (auto &f : fmt) put_sz(intl, f.name, w16(tt_nls_str(user, f.type)));
+    Key *geo = walk(intl, u"Geo", true);
+    put_sz(geo, u"Nation", w16(tt_nls_str(user, 0x5B)));   /* LOCALE_IGEOID */
+    put_sz(geo, u"Name", w16(tt_nls_str(user, 0x5A)));     /* LOCALE_SISO3166CTRYNAME */
+    /* the zone: GetDynamicTimeZoneInformation's, and its Time Zones key (TZI) unless one is there */
+    uint8_t tzi[44]; WCHAR key[128] = {}, sn[32] = {}, dn[32] = {};
+    tt_tz_host_registry(tzi, key, sn, dn);
+    put_sz(tzk, u"TimeZoneKeyName", w16(key));
+    put_sz(tzk, u"StandardName", w16(sn)); put_sz(tzk, u"DaylightName", w16(dn));
+    put_value(tzk, u"Bias", REG_DWORD, tzi, 4); put_value(tzk, u"StandardBias", REG_DWORD, tzi + 4, 4);
+    put_value(tzk, u"DaylightBias", REG_DWORD, tzi + 8, 4);
+    put_value(tzk, u"StandardStart", REG_BINARY, tzi + 12, 16); put_value(tzk, u"DaylightStart", REG_BINARY, tzi + 28, 16);
+    uint32_t zero = 0; put_value(tzk, u"DynamicDaylightTimeDisabled", REG_DWORD, &zero, 4);
+    if (key[0] && w16(key).find(u'\\') == std::u16string::npos) {   /* a key name, not a path */
+        Key *z = walk(m, (u16(u"Software\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones\\") + w16(key)).c_str(), true);
+        if (!has(z, u"TZI")) {
+            int32_t bias; memcpy(&bias, tzi, 4);
+            int off = -bias;
+            snprintf(b, sizeof b, "(UTC%c%02d:%02d) ", off < 0 ? '-' : '+', abs(off) / 60, abs(off) % 60);
+            put_sz(z, u"Display", utf16(b) + w16(key));
+            put_sz(z, u"Std", w16(sn)); put_sz(z, u"Dlt", w16(dn));
+            put_value(z, u"TZI", REG_BINARY, tzi, 44);
+        }
+    }
+    set_sz(tk, u"LocaleSource", src);
+}
+
 /* volatile hardware information (HKLM\HARDWARE): built from the host by every process, never stored */
 void seed_volatile(Key *m)
 {
@@ -1130,7 +1228,12 @@ void seed_volatile(Key *m)
         set_sz(c, u"VendorIdentifier", cv.vendor);
         set_sz(c, u"Identifier", cv.ident);
         set_dword(c, u"~MHz", mhz);
+        /* each processor's floating-point unit, as Windows lists it next to the processor */
+        snprintf(p, sizeof p, "HARDWARE\\DESCRIPTION\\System\\FloatingPointProcessor\\%ld", i);
+        set_sz(walk(m, utf16(p).c_str(), true, nullptr, true), u"Identifier", cv.ident);
     }
+    walk(m, u"HARDWARE\\DEVICEMAP", true, nullptr, true);     /* device names (filled by drivers on Windows) */
+    walk(m, u"HARDWARE\\RESOURCEMAP", true, nullptr, true);
     /* the firmware (review 136 R3): from the DMI fields WMI and the SMBIOS table use (src/wmi.cpp) */
     struct bios_vals { std::string ver, date; std::vector<std::pair<const char16_t *, std::string>> sz; uint32_t major, minor; };
     static const bios_vals bv = [] {
@@ -1636,8 +1739,7 @@ void seed_defaults()
     if (!has(desk, u"LogPixels")) set_dword(desk, u"LogPixels", 96);
     walk(reg.current_user, u"Software\\Classes", true);   /* HKCR's user half: Windows always has it */
     walk(reg.current_user, u"Software\\AppDataLow", true);   /* Low integrity processes' keys (labelled Low: key_kind) */
-    Key *intl = walk(reg.current_user, u"Control Panel\\International", true);
-    if (!has(intl, u"LocaleName")) { set_sz(intl, u"LocaleName", "en-US"); set_sz(intl, u"sDecimal", "."); }
+    seed_locale(m, tk);
     /* the profile directory process.cpp gives USERPROFILE */
     const char *user = tt_user_name();
     std::string profile = std::string("C:\\users\\") + user;

@@ -40,6 +40,11 @@ symbolic link, which the start never creates, are listed as "linked"). The stamp
 or two Titania builds alternating on one prefix re-run the pass at each switch (harmless, nothing is overwritten).
 A prefix whose root is not writable gets no walk at all; folders that cannot be created for lack of permission
 are not retried at every start.
+Locale and zone (`seed_locale`): Nls\CodePage/Language/Locale, Control Panel\International (+Geo),
+TimeZoneInformation and the host zone's `Time Zones` key mirror what the locale, code page and zone functions report
+(the host's TITANIA_LOCALE/LC_*/LANG, TITANIA_ACP, TZ, /etc/localtime). They are recomputed (ICU, a zone scan) only
+when those sources differ from `SECURITY\Runtime` `LocaleSource` or ACP/TimeZoneKeyName/Locale is gone; a value is written only when
+it changed. The standard services' `Services` keys (gen/skeleton.txt) match `src/services.cpp` builtins.
 
 ## WOW64 views
 

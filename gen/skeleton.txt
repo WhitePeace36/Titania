@@ -50,6 +50,25 @@ dir C:\Program Files (x86) @seed
 dir C:\Program Files (x86)\Common Files
 dir C:\Program Files (x86)\Common Files\System
 dir C:\Program Files (x86)\Common Files\microsoft shared
+# the folders of the programs Windows ships (empty here: installers and launchers probe the folders, not the programs)
+dir C:\Program Files\Internet Explorer
+dir C:\Program Files\Uninstall Information
+dir C:\Program Files\Windows Defender
+dir C:\Program Files\Windows Mail
+dir C:\Program Files\Windows Media Player
+dir C:\Program Files\Windows NT\Accessories
+dir C:\Program Files\Windows Photo Viewer
+dir C:\Program Files\Windows Portable Devices
+dir C:\Program Files\WindowsPowerShell\Modules
+dir C:\Program Files (x86)\Internet Explorer
+dir C:\Program Files (x86)\Microsoft.NET
+dir C:\Program Files (x86)\Windows Defender
+dir C:\Program Files (x86)\Windows Mail
+dir C:\Program Files (x86)\Windows Media Player
+dir C:\Program Files (x86)\Windows NT\Accessories
+dir C:\Program Files (x86)\Windows Photo Viewer
+dir C:\Program Files (x86)\Windows Portable Devices
+dir C:\Program Files (x86)\WindowsPowerShell\Modules
 
 # ---------------------------------------------------------------- C:\users (Titania's profile root is C:\users)
 dir C:\users\Public
@@ -63,6 +82,7 @@ dir C:\users\Public\Videos
 dir C:\users\Default
 dir C:\users\Default\AppData\Local
 dir C:\users\Default\AppData\Local\Temp
+dir C:\users\Default\AppData\LocalLow
 dir C:\users\Default\AppData\Roaming
 dir C:\users\Default\Desktop
 dir C:\users\Default\Documents
@@ -87,6 +107,7 @@ dir C:\users\{USER}\Searches
 dir C:\users\{USER}\Videos
 dir C:\users\{USER}\AppData\Local
 dir C:\users\{USER}\AppData\Local\Temp @seed
+dir C:\users\{USER}\AppData\Local\Microsoft\Windows\Burn\Burn
 dir C:\users\{USER}\AppData\Local\Microsoft\Windows\History
 dir C:\users\{USER}\AppData\Local\Microsoft\Windows\INetCache
 dir C:\users\{USER}\AppData\Local\Microsoft\Windows\INetCookies
@@ -99,6 +120,7 @@ dir C:\users\{USER}\AppData\Roaming\Microsoft\Windows\Network Shortcuts
 dir C:\users\{USER}\AppData\Roaming\Microsoft\Windows\Printer Shortcuts
 dir C:\users\{USER}\AppData\Roaming\Microsoft\Windows\Recent
 dir C:\users\{USER}\AppData\Roaming\Microsoft\Windows\SendTo
+dir C:\users\{USER}\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Administrative Tools
 dir C:\users\{USER}\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup
 dir C:\users\{USER}\AppData\Roaming\Microsoft\Windows\Templates
 
@@ -106,8 +128,11 @@ dir C:\users\{USER}\AppData\Roaming\Microsoft\Windows\Templates
 dir C:\Windows\addins
 dir C:\Windows\appcompat
 dir C:\Windows\apppatch
+dir C:\Windows\assembly
+dir C:\Windows\Boot
 dir C:\Windows\Cursors
 dir C:\Windows\Debug
+dir C:\Windows\diagnostics
 dir C:\Windows\Downloaded Program Files
 dir C:\Windows\en-US
 dir C:\Windows\Fonts @seed
@@ -118,13 +143,25 @@ dir C:\Windows\ImmersiveControlPanel
 dir C:\Windows\INF
 dir C:\Windows\Installer
 dir C:\Windows\Logs
+dir C:\Windows\Logs\CBS
+dir C:\Windows\Logs\DISM
 dir C:\Windows\Media
 dir C:\Windows\Microsoft.NET
+# .NET Framework 4.8's own folders (v4.0.30319) come with the dotnet48 redistributable (src/mscoree.cpp looks for them)
+dir C:\Windows\Microsoft.NET\assembly
+dir C:\Windows\Microsoft.NET\Framework
+dir C:\Windows\Microsoft.NET\Framework64
+dir C:\Windows\Panther
+dir C:\Windows\Performance
+dir C:\Windows\PLA
 dir C:\Windows\PolicyDefinitions
 dir C:\Windows\Prefetch
+dir C:\Windows\Provisioning
 dir C:\Windows\Registration
+dir C:\Windows\rescache
 dir C:\Windows\Resources
 dir C:\Windows\Resources\Themes
+dir C:\Windows\schemas
 dir C:\Windows\security
 dir C:\Windows\ServiceProfiles\LocalService
 dir C:\Windows\ServiceProfiles\NetworkService
@@ -133,6 +170,7 @@ dir C:\Windows\SoftwareDistribution
 dir C:\Windows\servicing
 dir C:\Windows\Speech
 dir C:\Windows\System
+dir C:\Windows\SystemApps
 dir C:\Windows\SystemResources
 dir C:\Windows\Tasks
 dir C:\Windows\Temp @seed
@@ -154,6 +192,7 @@ dir C:\Windows\System32\catroot
 dir C:\Windows\System32\catroot2
 dir C:\Windows\System32\Com
 dir C:\Windows\System32\config
+dir C:\Windows\System32\config\RegBack
 dir C:\Windows\System32\config\systemprofile
 dir C:\Windows\System32\config\systemprofile\AppData\Local
 dir C:\Windows\System32\config\systemprofile\AppData\Roaming
@@ -161,14 +200,17 @@ dir C:\Windows\System32\downlevel
 dir C:\Windows\System32\drivers
 dir C:\Windows\System32\drivers\DriverData
 dir C:\Windows\System32\drivers\etc
+dir C:\Windows\System32\drivers\UMDF
 dir C:\Windows\System32\DriverStore
 dir C:\Windows\System32\DriverStore\FileRepository
 dir C:\Windows\System32\en-US
+dir C:\Windows\System32\GroupPolicy
 dir C:\Windows\System32\IME
 dir C:\Windows\System32\LogFiles
 dir C:\Windows\System32\oobe
 dir C:\Windows\System32\OpenSSH
 dir C:\Windows\System32\Speech
+dir C:\Windows\System32\Sysprep
 dir C:\Windows\System32\spool
 dir C:\Windows\System32\spool\drivers
 dir C:\Windows\System32\spool\drivers\color
@@ -314,7 +356,12 @@ value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-19 | S
 value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-20 | ProfileImagePath | expand | %systemroot%\ServiceProfiles\NetworkService
 value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-20 | Flags | dword | 0
 value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-20 | State | dword | 0
-key HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zones\UTC @gap
+# Time Zones: UTC here (.NET's TimeZoneInfo.FindSystemTimeZoneById("UTC") reads it), the host's zone from its rules
+# (src/registry.cpp seed_locale); Windows has all ~140 zones. TZI: Bias, StandardBias, DaylightBias, two SYSTEMTIMEs
+value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zones\UTC | Display | sz | (UTC) Coordinated Universal Time
+value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zones\UTC | Dlt | sz | Coordinated Universal Time
+value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zones\UTC | Std | sz | Coordinated Universal Time
+value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zones\UTC | TZI | binary | 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
 value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows | AppInit_DLLs | sz |
 value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows | LoadAppInit_DLLs | dword | 0
 value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon | Shell | sz | explorer.exe
@@ -385,10 +432,14 @@ key HKLM\SYSTEM\CurrentControlSet\Control\Class
 key HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers
 value HKLM\SYSTEM\CurrentControlSet\Control\FileSystem | LongPathsEnabled | dword | 0
 value HKLM\SYSTEM\CurrentControlSet\Control\Lsa\FipsAlgorithmPolicy | Enabled | dword | * @seed
-value HKLM\SYSTEM\CurrentControlSet\Control\Nls\CodePage | ACP | sz | * @gap
-value HKLM\SYSTEM\CurrentControlSet\Control\Nls\CodePage | OEMCP | sz | * @gap
-key HKLM\SYSTEM\CurrentControlSet\Control\Nls\Language
-key HKLM\SYSTEM\CurrentControlSet\Control\Nls\Locale
+# Nls, TimeZoneInformation, Control Panel\International: what Titania's locale and zone functions report (the host's
+# locale and zone, TITANIA_LOCALE/TITANIA_ACP), kept in step by src/registry.cpp seed_locale
+value HKLM\SYSTEM\CurrentControlSet\Control\Nls\CodePage | ACP | sz | * @seed
+value HKLM\SYSTEM\CurrentControlSet\Control\Nls\CodePage | OEMCP | sz | * @seed
+value HKLM\SYSTEM\CurrentControlSet\Control\Nls\CodePage | MACCP | sz | * @seed
+value HKLM\SYSTEM\CurrentControlSet\Control\Nls\Language | Default | sz | * @seed
+value HKLM\SYSTEM\CurrentControlSet\Control\Nls\Language | InstallLanguage | sz | * @seed
+value HKLM\SYSTEM\CurrentControlSet\Control\Nls\Locale | (default) | sz | * @seed
 key HKLM\SYSTEM\CurrentControlSet\Control\Print\Printers
 value HKLM\SYSTEM\CurrentControlSet\Control\ProductOptions | ProductType | sz | WinNT
 key HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders
@@ -423,7 +474,13 @@ value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | SHLWAPI 
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | user32 | sz | user32.dll
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | WS2_32 | sz | WS2_32.dll
 key HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management
-value HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation | TimeZoneKeyName | sz | * @gap
+value HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation | TimeZoneKeyName | sz | * @seed
+value HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation | Bias | dword | * @seed
+value HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation | StandardName | sz | * @seed
+value HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation | DaylightName | sz | * @seed
+value HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation | StandardStart | binary | * @seed
+value HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation | DaylightStart | binary | * @seed
+value HKLM\SYSTEM\CurrentControlSet\Control\TimeZoneInformation | DynamicDaylightTimeDisabled | dword | * @seed
 key HKLM\SYSTEM\CurrentControlSet\Control\Video
 value HKLM\SYSTEM\CurrentControlSet\Control\Windows | CSDVersion | dword | 0
 key HKLM\SYSTEM\CurrentControlSet\Hardware Profiles\Current @seed
@@ -431,6 +488,116 @@ key HKLM\SYSTEM\CurrentControlSet\Services\Dnscache\Parameters @seed
 key HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application
 key HKLM\SYSTEM\CurrentControlSet\Services\EventLog\System
 value HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters | Hostname | sz | * @seed
+# Services: the standard services Titania's service control manager reports (src/services.cpp builtins; keep the two
+# in step): their keys as a fresh Windows has them, for programs that read Start/ImagePath instead of asking the SCM
+value HKLM\SYSTEM\CurrentControlSet\Services\Audiosrv | DisplayName | sz | Windows Audio
+value HKLM\SYSTEM\CurrentControlSet\Services\Audiosrv | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k LocalServiceNetworkRestricted -p
+value HKLM\SYSTEM\CurrentControlSet\Services\Audiosrv | ObjectName | sz | NT AUTHORITY\LocalService
+value HKLM\SYSTEM\CurrentControlSet\Services\Audiosrv | Start | dword | 2
+value HKLM\SYSTEM\CurrentControlSet\Services\Audiosrv | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\Audiosrv | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\BITS | DisplayName | sz | Background Intelligent Transfer Service
+value HKLM\SYSTEM\CurrentControlSet\Services\BITS | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k netsvcs -p
+value HKLM\SYSTEM\CurrentControlSet\Services\BITS | ObjectName | sz | LocalSystem
+value HKLM\SYSTEM\CurrentControlSet\Services\BITS | Start | dword | 3
+value HKLM\SYSTEM\CurrentControlSet\Services\BITS | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\BITS | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\CryptSvc | DisplayName | sz | Cryptographic Services
+value HKLM\SYSTEM\CurrentControlSet\Services\CryptSvc | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k NetworkService -p
+value HKLM\SYSTEM\CurrentControlSet\Services\CryptSvc | ObjectName | sz | NT AUTHORITY\NetworkService
+value HKLM\SYSTEM\CurrentControlSet\Services\CryptSvc | Start | dword | 2
+value HKLM\SYSTEM\CurrentControlSet\Services\CryptSvc | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\CryptSvc | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\Dhcp | DisplayName | sz | DHCP Client
+value HKLM\SYSTEM\CurrentControlSet\Services\Dhcp | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k LocalServiceNetworkRestricted -p
+value HKLM\SYSTEM\CurrentControlSet\Services\Dhcp | ObjectName | sz | NT AUTHORITY\LocalService
+value HKLM\SYSTEM\CurrentControlSet\Services\Dhcp | Start | dword | 2
+value HKLM\SYSTEM\CurrentControlSet\Services\Dhcp | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\Dhcp | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\Dnscache | DisplayName | sz | DNS Client
+value HKLM\SYSTEM\CurrentControlSet\Services\Dnscache | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k NetworkService -p
+value HKLM\SYSTEM\CurrentControlSet\Services\Dnscache | ObjectName | sz | NT AUTHORITY\NetworkService
+value HKLM\SYSTEM\CurrentControlSet\Services\Dnscache | Start | dword | 2
+value HKLM\SYSTEM\CurrentControlSet\Services\Dnscache | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\Dnscache | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\EventLog | DisplayName | sz | Windows Event Log
+value HKLM\SYSTEM\CurrentControlSet\Services\EventLog | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k LocalServiceNetworkRestricted -p
+value HKLM\SYSTEM\CurrentControlSet\Services\EventLog | ObjectName | sz | NT AUTHORITY\LocalService
+value HKLM\SYSTEM\CurrentControlSet\Services\EventLog | Start | dword | 2
+value HKLM\SYSTEM\CurrentControlSet\Services\EventLog | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\EventLog | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation | DisplayName | sz | Workstation
+value HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k NetworkService -p
+value HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation | ObjectName | sz | NT AUTHORITY\NetworkService
+value HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation | Start | dword | 2
+value HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\nsi | DisplayName | sz | Network Store Interface Service
+value HKLM\SYSTEM\CurrentControlSet\Services\nsi | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k LocalService -p
+value HKLM\SYSTEM\CurrentControlSet\Services\nsi | ObjectName | sz | NT AUTHORITY\LocalService
+value HKLM\SYSTEM\CurrentControlSet\Services\nsi | Start | dword | 2
+value HKLM\SYSTEM\CurrentControlSet\Services\nsi | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\nsi | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\PlugPlay | DisplayName | sz | Plug and Play
+value HKLM\SYSTEM\CurrentControlSet\Services\PlugPlay | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k DcomLaunch -p
+value HKLM\SYSTEM\CurrentControlSet\Services\PlugPlay | ObjectName | sz | LocalSystem
+value HKLM\SYSTEM\CurrentControlSet\Services\PlugPlay | Start | dword | 3
+value HKLM\SYSTEM\CurrentControlSet\Services\PlugPlay | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\PlugPlay | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\Power | DisplayName | sz | Power
+value HKLM\SYSTEM\CurrentControlSet\Services\Power | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k DcomLaunch -p
+value HKLM\SYSTEM\CurrentControlSet\Services\Power | ObjectName | sz | LocalSystem
+value HKLM\SYSTEM\CurrentControlSet\Services\Power | Start | dword | 2
+value HKLM\SYSTEM\CurrentControlSet\Services\Power | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\Power | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\ProfSvc | DisplayName | sz | User Profile Service
+value HKLM\SYSTEM\CurrentControlSet\Services\ProfSvc | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k netsvcs -p
+value HKLM\SYSTEM\CurrentControlSet\Services\ProfSvc | ObjectName | sz | LocalSystem
+value HKLM\SYSTEM\CurrentControlSet\Services\ProfSvc | Start | dword | 2
+value HKLM\SYSTEM\CurrentControlSet\Services\ProfSvc | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\ProfSvc | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\RpcSs | DisplayName | sz | Remote Procedure Call (RPC)
+value HKLM\SYSTEM\CurrentControlSet\Services\RpcSs | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k rpcss -p
+value HKLM\SYSTEM\CurrentControlSet\Services\RpcSs | ObjectName | sz | NT AUTHORITY\NetworkService
+value HKLM\SYSTEM\CurrentControlSet\Services\RpcSs | Start | dword | 2
+value HKLM\SYSTEM\CurrentControlSet\Services\RpcSs | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\RpcSs | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\Schedule | DisplayName | sz | Task Scheduler
+value HKLM\SYSTEM\CurrentControlSet\Services\Schedule | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k netsvcs -p
+value HKLM\SYSTEM\CurrentControlSet\Services\Schedule | ObjectName | sz | LocalSystem
+value HKLM\SYSTEM\CurrentControlSet\Services\Schedule | Start | dword | 2
+value HKLM\SYSTEM\CurrentControlSet\Services\Schedule | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\Schedule | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\seclogon | DisplayName | sz | Secondary Logon
+value HKLM\SYSTEM\CurrentControlSet\Services\seclogon | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k netsvcs -p
+value HKLM\SYSTEM\CurrentControlSet\Services\seclogon | ObjectName | sz | LocalSystem
+value HKLM\SYSTEM\CurrentControlSet\Services\seclogon | Start | dword | 3
+value HKLM\SYSTEM\CurrentControlSet\Services\seclogon | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\seclogon | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\Themes | DisplayName | sz | Themes
+value HKLM\SYSTEM\CurrentControlSet\Services\Themes | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k netsvcs -p
+value HKLM\SYSTEM\CurrentControlSet\Services\Themes | ObjectName | sz | LocalSystem
+value HKLM\SYSTEM\CurrentControlSet\Services\Themes | Start | dword | 2
+value HKLM\SYSTEM\CurrentControlSet\Services\Themes | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\Themes | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\W32Time | DisplayName | sz | Windows Time
+value HKLM\SYSTEM\CurrentControlSet\Services\W32Time | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k LocalService
+value HKLM\SYSTEM\CurrentControlSet\Services\W32Time | ObjectName | sz | NT AUTHORITY\LocalService
+value HKLM\SYSTEM\CurrentControlSet\Services\W32Time | Start | dword | 3
+value HKLM\SYSTEM\CurrentControlSet\Services\W32Time | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\W32Time | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\Winmgmt | DisplayName | sz | Windows Management Instrumentation
+value HKLM\SYSTEM\CurrentControlSet\Services\Winmgmt | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k netsvcs -p
+value HKLM\SYSTEM\CurrentControlSet\Services\Winmgmt | ObjectName | sz | LocalSystem
+value HKLM\SYSTEM\CurrentControlSet\Services\Winmgmt | Start | dword | 2
+value HKLM\SYSTEM\CurrentControlSet\Services\Winmgmt | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\Winmgmt | ErrorControl | dword | 1
+value HKLM\SYSTEM\CurrentControlSet\Services\wuauserv | DisplayName | sz | Windows Update
+value HKLM\SYSTEM\CurrentControlSet\Services\wuauserv | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k netsvcs -p
+value HKLM\SYSTEM\CurrentControlSet\Services\wuauserv | ObjectName | sz | LocalSystem
+value HKLM\SYSTEM\CurrentControlSet\Services\wuauserv | Start | dword | 3
+value HKLM\SYSTEM\CurrentControlSet\Services\wuauserv | Type | dword | 32
+value HKLM\SYSTEM\CurrentControlSet\Services\wuauserv | ErrorControl | dword | 1
 key HKLM\SYSTEM\MountedDevices @seed
 value HKLM\SYSTEM\Setup | CmdLine | sz |
 value HKLM\SYSTEM\Setup | OOBEInProgress | dword | 0
@@ -442,6 +609,13 @@ key HKCU\AppEvents
 key HKCU\Console
 value HKCU\Control Panel\Desktop | LogPixels | dword | * @seed
 value HKCU\Control Panel\International | LocaleName | sz | * @seed
+value HKCU\Control Panel\International | Locale | sz | * @seed
+value HKCU\Control Panel\International | sCountry | sz | * @seed
+value HKCU\Control Panel\International | sShortDate | sz | * @seed
+value HKCU\Control Panel\International | sDecimal | sz | * @seed
+value HKCU\Control Panel\International | iCountry | sz | * @seed
+value HKCU\Control Panel\International\Geo | Nation | sz | * @seed
+value HKCU\Control Panel\International\Geo | Name | sz | * @seed
 key HKCU\Control Panel\Accessibility
 key HKCU\Control Panel\Cursors
 key HKCU\Control Panel\Keyboard

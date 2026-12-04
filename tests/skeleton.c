@@ -3,11 +3,14 @@
  *   skeleton.exe userdata   writes user data the next start must keep (a changed hosts file, a changed value, a file)
  *   skeleton.exe kept       the user data is unchanged
  *   skeleton.exe remove     removes skeleton keys/values (an older prefix lacks them)
- *   skeleton.exe restored   they are back (a removed value restored, the user's values untouched) */
+ *   skeleton.exe restored   they are back (a removed value restored, the user's values untouched)
+ *   skeleton.exe locale NAME ACP OEMCP MACCP ZONE   Nls, International and the zone follow the host's locale and zone
+ *                           (run with TITANIA_LOCALE and TZ set), and agree with the locale and zone functions */
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
 #include <sddl.h>
+#include <winsvc.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (error %lu)\n", __LINE__, #c, GetLastError()); fails++; } } while (0)
@@ -46,6 +49,163 @@ static void user_sid(char *out, size_t n)
     CloseHandle(tok);
 }
 
+static LONG get_w(HKEY root, const WCHAR *key, const WCHAR *name, WCHAR *out, DWORD n)
+{
+    out[0] = 0; n *= sizeof(WCHAR);
+    return RegGetValueW(root, key, name, RRF_RT_REG_SZ | RRF_NOEXPAND, NULL, out, &n);
+}
+/* a registry value equals a GetLocaleInfoEx string of the user locale */
+static void same_info(const WCHAR *key, const WCHAR *name, LCTYPE type)
+{
+    WCHAR r[128], l[128] = L"?";
+    CHECK(GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, type, l, 128) > 0);
+    LONG e = get_w(HKEY_CURRENT_USER, key, name, r, 128);
+    if (e || wcscmp(r, l)) { printf("FAIL: International %ls = \"%ls\" (error %ld), GetLocaleInfoEx \"%ls\"\n", name, r, e, l); fails++; }
+}
+/* Nls, Control Panel\International, TimeZoneInformation and the zone's Time Zones key agree with what the locale and
+ * zone functions report; the floating-point units match the processors */
+static void consistent(void)
+{
+    char v[256], x[64];
+    WCHAR w[256], w2[256];
+    DWORD d = 99, n, type;
+    static const char *const NLS = "System\\CurrentControlSet\\Control\\Nls\\";
+    snprintf(x, sizeof x, "%u", GetACP());
+    snprintf(v, sizeof v, "%sCodePage", NLS);
+    char cp[32];
+    CHECK(get_sz(HKEY_LOCAL_MACHINE, v, "ACP", 0, cp, sizeof cp) == ERROR_SUCCESS && !strcmp(cp, x));
+    snprintf(x, sizeof x, "%u", GetOEMCP());
+    CHECK(get_sz(HKEY_LOCAL_MACHINE, v, "OEMCP", 0, cp, sizeof cp) == ERROR_SUCCESS && !strcmp(cp, x));
+    CHECK(get_sz(HKEY_LOCAL_MACHINE, v, "MACCP", 0, cp, sizeof cp) == ERROR_SUCCESS && atoi(cp) >= 10000);
+    snprintf(v, sizeof v, "%sLocale", NLS);
+    snprintf(x, sizeof x, "%08X", (unsigned)GetSystemDefaultLCID());
+    CHECK(get_sz(HKEY_LOCAL_MACHINE, v, "", 0, cp, sizeof cp) == ERROR_SUCCESS && !strcmp(cp, x));
+    snprintf(v, sizeof v, "%sLanguage", NLS);
+    snprintf(x, sizeof x, "%04X", (unsigned)GetSystemDefaultLangID());
+    CHECK(get_sz(HKEY_LOCAL_MACHINE, v, "Default", 0, cp, sizeof cp) == ERROR_SUCCESS && !strcmp(cp, x));
+    CHECK(get_sz(HKEY_LOCAL_MACHINE, v, "InstallLanguage", 0, cp, sizeof cp) == ERROR_SUCCESS && strlen(cp) == 4);
+
+    static const WCHAR INTL[] = L"Control Panel\\International";
+    CHECK(GetUserDefaultLocaleName(w2, 256) > 0);
+    CHECK(get_w(HKEY_CURRENT_USER, INTL, L"LocaleName", w, 256) == ERROR_SUCCESS && !wcscmp(w, w2));
+    snprintf(x, sizeof x, "%08X", (unsigned)GetUserDefaultLCID());
+    CHECK(get_sz(HKEY_CURRENT_USER, "Control Panel\\International", "Locale", 0, cp, sizeof cp) == ERROR_SUCCESS && !strcmp(cp, x));
+    same_info(INTL, L"sShortDate", LOCALE_SSHORTDATE); same_info(INTL, L"sLongDate", LOCALE_SLONGDATE);
+    same_info(INTL, L"sDecimal", LOCALE_SDECIMAL); same_info(INTL, L"sThousand", LOCALE_STHOUSAND);
+    same_info(INTL, L"sList", LOCALE_SLIST); same_info(INTL, L"sTimeFormat", LOCALE_STIMEFORMAT);
+    same_info(INTL, L"sShortTime", LOCALE_SSHORTTIME); same_info(INTL, L"sCurrency", LOCALE_SCURRENCY);
+    same_info(INTL, L"sCountry", LOCALE_SCOUNTRY); same_info(INTL, L"sLanguage", LOCALE_SABBREVLANGNAME);
+    same_info(INTL, L"iCountry", LOCALE_ICOUNTRY); same_info(INTL, L"iFirstDayOfWeek", LOCALE_IFIRSTDAYOFWEEK);
+    same_info(INTL, L"iMeasure", LOCALE_IMEASURE); same_info(INTL, L"iPaperSize", LOCALE_IPAPERSIZE);
+    same_info(INTL, L"s1159", LOCALE_S1159); same_info(INTL, L"NumShape", LOCALE_IDIGITSUBSTITUTION);
+    same_info(L"Control Panel\\International\\Geo", L"Nation", LOCALE_IGEOID);
+    same_info(L"Control Panel\\International\\Geo", L"Name", LOCALE_SISO3166CTRYNAME);
+    /* every value a REG_SZ, as on Windows (iCountry is "1", not a REG_DWORD) */
+    n = sizeof d;
+    CHECK(RegGetValueA(HKEY_CURRENT_USER, "Control Panel\\International", "iCountry", RRF_RT_REG_DWORD, NULL, &d, &n) == ERROR_UNSUPPORTED_TYPE);
+
+    /* the zone */
+    DYNAMIC_TIME_ZONE_INFORMATION dtz;
+    CHECK(GetDynamicTimeZoneInformation(&dtz) != TIME_ZONE_ID_INVALID);
+    static const WCHAR TZK[] = L"System\\CurrentControlSet\\Control\\TimeZoneInformation";
+    CHECK(get_w(HKEY_LOCAL_MACHINE, TZK, L"TimeZoneKeyName", w, 256) == ERROR_SUCCESS && !wcscmp(w, dtz.TimeZoneKeyName));
+    CHECK(get_w(HKEY_LOCAL_MACHINE, TZK, L"StandardName", w, 256) == ERROR_SUCCESS && !wcscmp(w, dtz.StandardName));
+    CHECK(get_w(HKEY_LOCAL_MACHINE, TZK, L"DaylightName", w, 256) == ERROR_SUCCESS && !wcscmp(w, dtz.DaylightName));
+    CHECK(get_dword(HKEY_LOCAL_MACHINE, "System\\CurrentControlSet\\Control\\TimeZoneInformation", "Bias", &d) == ERROR_SUCCESS && (LONG)d == dtz.Bias);
+    CHECK(get_dword(HKEY_LOCAL_MACHINE, "System\\CurrentControlSet\\Control\\TimeZoneInformation", "DaylightBias", &d) == ERROR_SUCCESS && (LONG)d == dtz.DaylightBias);
+    CHECK(get_dword(HKEY_LOCAL_MACHINE, "System\\CurrentControlSet\\Control\\TimeZoneInformation", "DynamicDaylightTimeDisabled", &d) == ERROR_SUCCESS && d == 0);
+    SYSTEMTIME st; n = sizeof st;
+    CHECK(RegGetValueW(HKEY_LOCAL_MACHINE, TZK, L"StandardStart", RRF_RT_REG_BINARY, NULL, &st, &n) == ERROR_SUCCESS && n == 16 && !memcmp(&st, &dtz.StandardDate, 16));
+    n = sizeof st;
+    CHECK(RegGetValueW(HKEY_LOCAL_MACHINE, TZK, L"DaylightStart", RRF_RT_REG_BINARY, NULL, &st, &n) == ERROR_SUCCESS && n == 16 && !memcmp(&st, &dtz.DaylightDate, 16));
+    /* the zone's Time Zones key, in both views (shared): TZI is REG_TZI_FORMAT, 44 bytes; a short buffer gets ERROR_MORE_DATA */
+    WCHAR zk[300];
+    swprintf(zk, 300, L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones\\%ls", dtz.TimeZoneKeyName);
+    struct { LONG bias, sbias, dbias; SYSTEMTIME s, dl; } tzi;
+    BYTE small[8];
+    for (int view = 0; view < 2; view++) {
+        DWORD fl = RRF_RT_REG_BINARY | (view ? RRF_SUBKEY_WOW6432KEY : RRF_SUBKEY_WOW6464KEY);
+        n = sizeof tzi;
+        CHECK(RegGetValueW(HKEY_LOCAL_MACHINE, zk, L"TZI", fl, &type, &tzi, &n) == ERROR_SUCCESS && type == REG_BINARY && n == 44);
+        n = sizeof small;
+        CHECK(RegGetValueW(HKEY_LOCAL_MACHINE, zk, L"TZI", fl, NULL, small, &n) == ERROR_MORE_DATA && n == 44);
+    }
+    CHECK(get_w(HKEY_LOCAL_MACHINE, zk, L"Display", w, 256) == ERROR_SUCCESS && !wcsncmp(w, L"(UTC", 4));
+    if (wcscmp(dtz.TimeZoneKeyName, L"UTC")) {   /* the host's zone: its rules (UTC: the list's entry, kept) */
+        CHECK(tzi.bias == dtz.Bias && tzi.dbias == dtz.DaylightBias && !memcmp(&tzi.s, &dtz.StandardDate, 16) && !memcmp(&tzi.dl, &dtz.DaylightDate, 16));
+        CHECK(get_w(HKEY_LOCAL_MACHINE, zk, L"Std", w, 256) == ERROR_SUCCESS && !wcscmp(w, dtz.StandardName));
+    }
+    /* UTC: always there, no bias, no daylight time */
+    static const char UTC[] = "Software\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones\\UTC";
+    n = sizeof tzi; memset(&tzi, 0x55, sizeof tzi);
+    CHECK(RegGetValueA(HKEY_LOCAL_MACHINE, UTC, "TZI", RRF_RT_REG_BINARY, NULL, &tzi, &n) == ERROR_SUCCESS && n == 44 && !tzi.bias && !tzi.dbias && !tzi.s.wMonth && !tzi.dl.wMonth);
+    CHECK(get_sz(HKEY_LOCAL_MACHINE, UTC, "Display", 0, v, sizeof v) == ERROR_SUCCESS && !strcmp(v, "(UTC) Coordinated Universal Time"));
+    CHECK(!key_exists(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones\\No Such Standard Time", 0));
+
+    /* HARDWARE: a floating-point unit per processor, with the processor's identifier */
+    HKEY cpu, fpu;
+    DWORD ncpu = 0, nfpu = 0;
+    CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor", 0, KEY_READ, &cpu) == ERROR_SUCCESS);
+    CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\FloatingPointProcessor", 0, KEY_READ, &fpu) == ERROR_SUCCESS);
+    CHECK(RegQueryInfoKeyA(cpu, NULL, NULL, NULL, &ncpu, NULL, NULL, NULL, NULL, NULL, NULL, NULL) == ERROR_SUCCESS && ncpu >= 1);
+    CHECK(RegQueryInfoKeyA(fpu, NULL, NULL, NULL, &nfpu, NULL, NULL, NULL, NULL, NULL, NULL, NULL) == ERROR_SUCCESS && nfpu == ncpu);
+    CHECK(get_sz(cpu, "0", "Identifier", 0, v, sizeof v) == ERROR_SUCCESS && v[0]);
+    CHECK(get_sz(fpu, "0", "Identifier", 0, x, sizeof x) == ERROR_SUCCESS && !strcmp(v, x));
+    snprintf(x, sizeof x, "%lu", ncpu);
+    CHECK(!key_exists(fpu, x, 0));   /* none past the last processor */
+    RegCloseKey(cpu); RegCloseKey(fpu);
+    CHECK(key_exists(HKEY_LOCAL_MACHINE, "HARDWARE\\DEVICEMAP", 0) && key_exists(HKEY_LOCAL_MACHINE, "HARDWARE\\RESOURCEMAP", 0));
+}
+
+/* the standard services' keys agree with what the service control manager reports */
+static void services(void)
+{
+    static const char *const names[] = { "Audiosrv", "BITS", "CryptSvc", "Dhcp", "Dnscache", "EventLog", "LanmanWorkstation", "nsi", "PlugPlay",
+                                         "Power", "ProfSvc", "RpcSs", "Schedule", "seclogon", "Themes", "W32Time", "Winmgmt", "wuauserv" };
+    SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE);
+    CHECK(scm != NULL);
+    for (size_t i = 0; scm && i < sizeof names / sizeof *names; i++) {
+        char key[160], v[512], ex[512];
+        union { QUERY_SERVICE_CONFIGA c; BYTE b[8192]; } q;
+        DWORD need = 0, d = 99, type = 0, n = sizeof v;
+        snprintf(key, sizeof key, "System\\CurrentControlSet\\Services\\%s", names[i]);
+        SC_HANDLE s = OpenServiceA(scm, names[i], SERVICE_QUERY_CONFIG);
+        if (!s || !QueryServiceConfigA(s, &q.c, sizeof q, &need)) { printf("FAIL: service %s (error %lu)\n", names[i], GetLastError()); fails++; if (s) CloseServiceHandle(s); continue; }
+        CloseServiceHandle(s);
+        if (get_dword(HKEY_LOCAL_MACHINE, key, "Start", &d) || d != q.c.dwStartType) { printf("FAIL: %s Start %lu, SCM %lu\n", names[i], d, q.c.dwStartType); fails++; }
+        if (get_dword(HKEY_LOCAL_MACHINE, key, "Type", &d) || d != q.c.dwServiceType) { printf("FAIL: %s Type %lu, SCM %lu\n", names[i], d, q.c.dwServiceType); fails++; }
+        CHECK(get_dword(HKEY_LOCAL_MACHINE, key, "ErrorControl", &d) == ERROR_SUCCESS && d == q.c.dwErrorControl);
+        if (get_sz(HKEY_LOCAL_MACHINE, key, "ObjectName", 0, v, sizeof v) || _stricmp(v, q.c.lpServiceStartName)) {
+            printf("FAIL: %s ObjectName \"%s\", SCM \"%s\"\n", names[i], v, q.c.lpServiceStartName); fails++;
+        }
+        CHECK(get_sz(HKEY_LOCAL_MACHINE, key, "DisplayName", 0, v, sizeof v) == ERROR_SUCCESS && !strcmp(v, q.c.lpDisplayName));
+        /* ImagePath: REG_EXPAND_SZ with %SystemRoot%, the SCM's path once expanded */
+        CHECK(RegGetValueA(HKEY_LOCAL_MACHINE, key, "ImagePath", RRF_RT_ANY | RRF_NOEXPAND, &type, v, &n) == ERROR_SUCCESS && type == REG_EXPAND_SZ &&
+              !strncmp(v, "%SystemRoot%\\", 13));
+        if (!ExpandEnvironmentStringsA(v, ex, sizeof ex) || _stricmp(ex, q.c.lpBinaryPathName)) { printf("FAIL: %s ImagePath \"%s\", SCM \"%s\"\n", names[i], ex, q.c.lpBinaryPathName); fails++; }
+    }
+    /* a service Windows does not have: no key, and the SCM does not know it */
+    CHECK(!key_exists(HKEY_LOCAL_MACHINE, "System\\CurrentControlSet\\Services\\TitaniaNoSuchService", 0));
+    SetLastError(0);
+    CHECK(scm && !OpenServiceA(scm, "TitaniaNoSuchService", SERVICE_QUERY_CONFIG) && GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST);
+    if (scm) CloseServiceHandle(scm);
+}
+
+/* skeleton.exe locale NAME ACP OEMCP MACCP ZONE: the values of the host locale and zone the test set */
+static void locale(char **a)
+{
+    char v[128];
+    WCHAR w[128], want[128];
+    consistent();
+    MultiByteToWideChar(CP_UTF8, 0, a[0], -1, want, 128);
+    CHECK(get_w(HKEY_CURRENT_USER, L"Control Panel\\International", L"LocaleName", w, 128) == ERROR_SUCCESS && !wcscmp(w, want));
+    CHECK(get_sz(HKEY_LOCAL_MACHINE, "System\\CurrentControlSet\\Control\\Nls\\CodePage", "ACP", 0, v, sizeof v) == ERROR_SUCCESS && !strcmp(v, a[1]));
+    CHECK(get_sz(HKEY_LOCAL_MACHINE, "System\\CurrentControlSet\\Control\\Nls\\CodePage", "OEMCP", 0, v, sizeof v) == ERROR_SUCCESS && !strcmp(v, a[2]));
+    CHECK(get_sz(HKEY_LOCAL_MACHINE, "System\\CurrentControlSet\\Control\\Nls\\CodePage", "MACCP", 0, v, sizeof v) == ERROR_SUCCESS && !strcmp(v, a[3]));
+    MultiByteToWideChar(CP_UTF8, 0, a[4], -1, want, 128);
+    CHECK(get_w(HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Control\\TimeZoneInformation", L"TimeZoneKeyName", w, 128) == ERROR_SUCCESS && !wcscmp(w, want));
+}
+
 static void fresh(void)
 {
     char p[MAX_PATH], v[512], w[512], sid[128];
@@ -56,6 +216,14 @@ static void fresh(void)
         "C:\\Windows\\Fonts", "C:\\Windows\\INF", "C:\\Windows\\Installer", "C:\\Windows\\Microsoft.NET", "C:\\Windows\\servicing",
         "C:\\Windows\\System32\\drivers\\etc", "C:\\Windows\\System32\\config\\systemprofile", "C:\\Windows\\System32\\spool\\drivers",
         "C:\\Windows\\System32\\wbem", "C:\\Windows\\System32\\catroot2", "C:\\Windows\\SysWOW64\\wbem",
+        "C:\\Program Files\\Internet Explorer", "C:\\Program Files (x86)\\Windows NT\\Accessories", "C:\\Program Files\\WindowsPowerShell\\Modules",
+        "C:\\users\\Default\\AppData\\LocalLow", "C:\\Windows\\Microsoft.NET\\Framework64", "C:\\Windows\\Logs\\CBS", "C:\\Windows\\assembly",
+        /* System32 folders the file system redirector does not exempt: a 32-bit program sees them through Sysnative */
+#ifdef _WIN64
+        "C:\\Windows\\System32\\config\\RegBack", "C:\\Windows\\System32\\drivers\\UMDF",
+#else
+        "C:\\Windows\\Sysnative\\config\\RegBack", "C:\\Windows\\Sysnative\\drivers\\UMDF",
+#endif
     };
     for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) if (!is_dir(dirs[i])) { printf("FAIL: no folder %s\n", dirs[i]); fails++; }
     /* the user's known folders, through the profile path */
@@ -159,6 +327,20 @@ static void fresh(void)
     CHECK(get_dword(HKEY_LOCAL_MACHINE, "System\\Setup", "NoSuchSkeletonValue", &d) == ERROR_FILE_NOT_FOUND);
     /* the system environment's TEMP does not override the user's (the environment wins over the registry) */
     CHECK(GetEnvironmentVariableA("TEMP", v, sizeof v) > 0 && _strnicmp(v, w, strlen(w)) == 0);
+    /* every folder Shell Folders names exists (the shell's cache of SHGetKnownFolderPath's answers) */
+    static const char *const SF[] = { "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders" };
+    for (int root = 0; root < 2; root++) {
+        HKEY k;
+        CHECK(RegOpenKeyExA(root ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER, SF[0], 0, KEY_READ, &k) == ERROR_SUCCESS);
+        char name[128]; BYTE data[MAX_PATH]; DWORD nl, dl, t;
+        for (DWORD i = 0; nl = sizeof name, dl = sizeof data, !RegEnumValueA(k, i, name, &nl, NULL, &t, data, &dl); i++) {
+            if (t != REG_SZ || name[0] == '!' || !strcmp(name, "OEM Links")) continue;   /* OEM Links: not on a fresh Windows either */
+            if (!is_dir((char *)data)) { printf("FAIL: %s Shell Folders \"%s\": no folder %s\n", root ? "HKLM" : "HKCU", name, (char *)data); fails++; }
+        }
+        RegCloseKey(k);
+    }
+    consistent();
+    services();
 }
 
 static const char HOSTS[] = "127.0.0.1 my.host\r\n";
@@ -215,6 +397,7 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "kept")) kept();
     else if (!strcmp(mode, "remove")) remove_entries();
     else if (!strcmp(mode, "restored")) restored();
+    else if (!strcmp(mode, "locale") && argc == 7) locale(argv + 2);
     else { printf("unknown mode %s\n", mode); return 2; }
     if (fails) { printf("%d failure(s)\n", fails); return 1; }
     printf("SKELETON %s OK\n", *mode ? mode : "FRESH");

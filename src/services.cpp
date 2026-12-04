@@ -90,6 +90,15 @@ const std_svc builtins[] = {
 };
 constexpr int NBUILTIN = sizeof builtins / sizeof builtins[0];
 bool builtin_started[NBUILTIN];
+/* the account a standard service runs under, by its svchost group, as Windows has it (ObjectName in its registry key,
+ * gen/skeleton.txt) */
+const char *builtin_account(const std_svc &b)
+{
+    const char *k = strstr(b.binary, " -k ");
+    if (k && !strncasecmp(k + 4, "LocalService", 12)) return "NT AUTHORITY\\LocalService";
+    if (k && (!strncasecmp(k + 4, "NetworkService", 14) || !strncasecmp(k + 4, "rpcss", 5))) return "NT AUTHORITY\\NetworkService";
+    return "LocalSystem";
+}
 int find_builtin(const std::string &n) { for (int i = 0; i < NBUILTIN; i++) if (!strcasecmp(builtins[i].name, n.c_str())) return i; return -1; }
 
 /* ---- installed services ---- */
@@ -304,7 +313,7 @@ bool view_of(const svc_handle &h, view &v)
 {
     if (h.builtin >= 0) {
         const std_svc &b = builtins[h.builtin];
-        v.name = b.name; v.display = b.display; v.binary = b.binary; v.account = "LocalSystem"; v.description = b.display;
+        v.name = b.name; v.display = b.display; v.binary = b.binary; v.account = builtin_account(b); v.description = b.display;
         v.type = b.type; v.start = b.start; v.error = 1;
         v.st = status{};
         v.st.type = b.type;
