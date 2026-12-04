@@ -115,9 +115,13 @@ bool decode_dib(const BYTE *data, size_t size, icon_obj *o)
     if (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return false;
     int h = h2 / 2;
     if (!h) return false;
-    DWORD ncol = bpp <= 8 ? (used ? used : 1u << bpp) : 0;
-    const BYTE *pal = data + hsz + (comp == 3 && hsz == 40 ? 12 : 0);
-    const BYTE *xorb = pal + ncol * 4;
+    /* biClrUsed beyond 256 is 256, as GDI's DIB size (bug: ncol * 4 wrapped in 32 bits for 0x40000001 colours, the
+     * pixel bits were taken from inside the palette and the indices read the palette past the end of the data) */
+    DWORD ncol = bpp <= 8 ? (used ? (used > 256 ? 256 : used) : 1u << bpp) : 0;
+    size_t pal_off = (size_t)hsz + (comp == 3 && hsz == 40 ? 12 : 0);
+    if (pal_off + (size_t)ncol * 4 > size) return false;
+    const BYTE *pal = data + pal_off;
+    const BYTE *xorb = pal + (size_t)ncol * 4;
     size_t xstride = (((size_t)w * bpp + 31) / 32) * 4, astride = (((size_t)w + 31) / 32) * 4;
     const BYTE *andb = xorb + xstride * (size_t)h;
     bool have_and = (size_t)(andb - data) + astride * (size_t)h <= size;

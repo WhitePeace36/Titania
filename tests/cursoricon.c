@@ -382,6 +382,68 @@ static void test_load(void)
     CHECK(DestroyIcon(f32) && DestroyIcon(f16) && DestroyIcon(f48) && DestroyCursor(cf) && DestroyCursor(ani) && DestroyIcon(r16));
 }
 
+/* data ending exactly at a no-access page: a decoder reading past the end of the program's bits faults */
+static BYTE *guarded_copy(const void *data, DWORD n, BYTE **base)
+{
+    SIZE_T span = (n + 4095) & ~(SIZE_T)4095;
+    BYTE *m = VirtualAlloc(NULL, span + 4096, MEM_RESERVE, PAGE_NOACCESS);
+    VirtualAlloc(m, span ? span : 4096, MEM_COMMIT, PAGE_READWRITE);
+    *base = m;
+    BYTE *p = m + span - n;
+    memcpy(p, data, n);
+    return p;
+}
+static void test_bits_at_page_end(void)
+{
+    BYTE *base, *p;
+    /* an 8x8 8bpp icon whose biClrUsed is 0x40000001: four bytes of palette are there (bug: ncol * 4 wrapped to 4 in
+     * 32 bits, pixel index 255 read the palette 1020 bytes on, past the end of the bits) */
+    enum { W = 8 };
+    BYTE ic[40 + 4 + W * W + 4 * W];
+    memset(ic, 0xff, sizeof ic);
+    BITMAPINFOHEADER h = { 40, W, 2 * W, 1, 8, BI_RGB };
+    h.biClrUsed = 0x40000001;
+    memcpy(ic, &h, 40);
+    memset(ic + 40 + 4 + W * W, 0, 4 * W);   /* AND mask: opaque */
+    p = guarded_copy(ic, sizeof ic, &base);
+    SetLastError(0xdeadbeef);
+    HICON i = CreateIconFromResourceEx(p, sizeof ic, TRUE, 0x30000, 0, 0, 0);
+    CHECK(i == NULL && GetLastError() == ERROR_INVALID_DATA);
+    if (i) DestroyIcon(i);
+    VirtualFree(base, 0, MEM_RELEASE);
+    /* biClrUsed 300 with 256 colours present: as 256 (GDI's DIB size), the bits after them */
+    BYTE ic2[40 + 1024 + W * W + 4 * W];
+    memset(ic2, 0, sizeof ic2);
+    h.biClrUsed = 300;
+    memcpy(ic2, &h, 40);
+    DWORD blue = 0x0000ff;
+    memcpy(ic2 + 40 + 4 * 7, &blue, 4);
+    memset(ic2 + 40 + 1024, 7, W * W);
+    p = guarded_copy(ic2, sizeof ic2, &base);
+    i = CreateIconFromResourceEx(p, sizeof ic2, TRUE, 0x30000, 0, 0, 0);
+    CHECK(i != NULL);
+    if (i) DestroyIcon(i);
+    VirtualFree(base, 0, MEM_RELEASE);
+    /* every prefix of a DIB icon, a DIB cursor and the same with one byte of the header set to 0xff: no read past the end */
+    for (int cursor = 0; cursor < 2; cursor++) {
+        DWORD size; BYTE *b = make_dib_icon(16, &size, cursor), *c = malloc(size);
+        for (DWORD len = 0; len <= size; len++) {
+            p = guarded_copy(b, len, &base);
+            i = CreateIconFromResourceEx(len ? p : NULL, len, !cursor, 0x30000, 0, 0, 0);
+            CHECK(len < size ? 1 : i != NULL);
+            if (i) DestroyIcon(i);
+            VirtualFree(base, 0, MEM_RELEASE);
+        }
+        for (DWORD at = 0; at < 44 + (cursor ? 4u : 0u); at++) {
+            memcpy(c, b, size); c[at] = 0xff;
+            p = guarded_copy(c, size, &base);
+            i = CreateIconFromResourceEx(p, size, !cursor, 0x30000, 0, 0, 0);
+            if (i) DestroyIcon(i);
+            VirtualFree(base, 0, MEM_RELEASE);
+        }
+        free(b); free(c);
+    }
+}
 int main(void)
 {
     inst = GetModuleHandleA(NULL);
@@ -393,6 +455,7 @@ int main(void)
     test_draw();
     test_load();
     test_corrupt_files();
+    test_bits_at_page_end();
     if (!fails) printf("CURSORICON OK\n");
     return fails;
 }
