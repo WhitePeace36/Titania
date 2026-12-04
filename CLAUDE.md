@@ -4,6 +4,14 @@ Wayland-native Windows compatibility runtime for x86-64 Linux (no X11/XWayland, 
 a subsystem, read the relevant sections of `docs/arch/<subsystem>.md` (`grep -n '^#'` lists them; the top
 comment of a `src/` file says what it holds). Testing detail: `docs/arch/testing.md`.
 
+## Design priorities
+- Performance first: the goal is to beat Wine/Proton and ideally Windows. Keep hot paths (syscalls, waits,
+  locks, timers, memory, graphics/audio thunks) lean; measure before and after a change that touches one
+  (`docs/BENCHMARKS.md`). Zero cost for features that are off (debug traces: one flag check).
+- Serviceability: code a later maintainer can understand, diagnose and change. Small focused functions and
+  files, clear names, a short comment on why (Windows behaviour, a trade-off, a bug it guards), failures
+  that say what went wrong (`TITANIA_DEBUG` traces, honest error codes), no hidden global coupling.
+
 ## Reading (token budget)
 - Never read a whole file in `src/` or `tests/` (or `run_tests.sh`, `Makefile`, `README.md`): `grep -n`, then
   ~150 lines around the hit. Scope searches to a directory, count first, pipe through `| head -50`.
