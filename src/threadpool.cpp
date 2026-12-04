@@ -82,7 +82,13 @@ bool outstanding(const item_owner *o) { return o->queued || o->running || o->sta
 void owner_done(item_owner *o, int what)
 {
     pthread_mutex_lock(&o->lock);
-    if (what == DONE_RUNNING) o->running--; else if (what == DONE_QUEUED) o->queued--; else if (o->started > 0) o->started--;
+    if (what == DONE_RUNNING) o->running--; else if (what == DONE_QUEUED) o->queued--;
+    /* CancelThreadpoolIo: a skip first. An operation a WaitForThreadpoolIoCallbacks(TRUE) moved to skipped that failed
+     * synchronously has no completion coming (review 251 L1: the skip stayed and ate the next real completion, the app
+     * hung on it); taking a newer start instead would let that start's completion land on the skip and be dropped
+     * (review 252 L1). At worst a real completion then runs its callback once more, with its own OVERLAPPED */
+    else if (o->skipped > 0) o->skipped--;
+    else if (o->started > 0) o->started--;
     bool idle = !outstanding(o), reap = idle && o->closed;
     /* (drop: an unregister from the object's own callback waits for the others to return, not for idle) */
     if ((idle || o->drop) && !reap) pthread_cond_broadcast(&o->idle);   /* under the lock: a closer woken by it frees o */
@@ -936,7 +942,8 @@ static WINAPI void tt_StartThreadpoolIo(tp_io *io)
     pthread_mutex_lock(&io->owner.lock); io->owner.started++; pthread_mutex_unlock(&io->owner.lock);
 }
 /* an operation StartThreadpoolIo counted will not complete to the port (it failed, or completed synchronously on a
- * FILE_SKIP_COMPLETION_PORT_ON_SUCCESS handle). Without one started: nothing (no count below 0) */
+ * FILE_SKIP_COMPLETION_PORT_ON_SUCCESS handle). Takes a started one, else a skipped one (a cancelling wait came
+ * between the Start and this Cancel); with neither: nothing (no count below 0) */
 static WINAPI void tt_CancelThreadpoolIo(tp_io *io)
 {
     if (io) owner_done(&io->owner, DONE_STARTED);   /* (under the lock: never below 0; may free a closed one) */
