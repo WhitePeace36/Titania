@@ -180,6 +180,8 @@ libc functions the module imports that do so and calls libc's on a realigned sta
 `localtime_r`. Found with `tools/v3scan.py` on CachyOS lib32-glibc 2.44 (70 exports affected, 4 of them among the
 module's 157 imports, dumped from a live BattleBit run, 2026-12-04; ld.so, NSS and the gconv modules it uses are
 clean; Arch's lib32-glibc has none). A new glibc build or module can move this: rerun the tool on both.
+Not scanned yet: lib32 `libgcc_s.so.1` (lib32-gcc-libs), whose `_Unwind_*` functions the module also imports
+(only reached when the module throws a C++ exception); scan it on a CachyOS machine before calling this complete.
 
 What Titania does for the bootstrapper (it is detected by product name or file name) is only what is
 true of Titania anyway: Linux system calls issued by Windows code run as Linux system calls, a game the

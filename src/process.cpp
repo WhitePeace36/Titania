@@ -853,6 +853,8 @@ __attribute__((constructor)) static void load_real_libc(void)
     real_gmtime = (decltype(real_gmtime))dlsym(RTLD_NEXT, "gmtime");
     real_localtime_r = (decltype(real_localtime_r))dlsym(RTLD_NEXT, "localtime_r");
 }
+/* glibc renames gmtime/localtime_r under _TIME_BITS=64: the module's calls would bypass these wrappers */
+static_assert(sizeof(time_t) == 4, "i386 libc realign wrappers assume 32-bit time_t");
 #define TT_LIBC_REALIGN extern "C" __attribute__((visibility("default"), force_align_arg_pointer))
 TT_LIBC_REALIGN pid_t fork(void) noexcept
 {
