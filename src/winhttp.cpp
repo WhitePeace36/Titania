@@ -165,17 +165,105 @@ static WINAPI BOOL tt_WinHttpGetIEProxyConfigForCurrentUser(IE_PROXY_CONFIG *c)
     return TRUE;
 }
 struct PROXY_INFO { DWORD dwAccessType; WCHAR *lpszProxy, *lpszProxyBypass; };
+
+namespace {
+/* The default proxy configuration (WinHttpSetDefaultProxyConfiguration, "netsh winhttp set proxy"): HKLM's
+ * Connections\WinHttpSettings, a header (version 0x18, a DWORD written as 0, PROXY_TYPE_DIRECT 1 / PROXY_TYPE_PROXY 2)
+ * then the proxy list and the bypass list, each a DWORD length and that many ANSI bytes. Writing it needs
+ * administrator rights, as on Windows (the registry's access check decides). */
+typedef void *HKEY_;
+#define HKLM_ ((HKEY_)(ULONG_PTR)(LONG)0x80000002)
+const char16_t CONN_KEY[] = u"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Connections";
+const char16_t SETTINGS_VALUE[] = u"WinHttpSettings";
+template <class F> F adv(const char *n) { return (F)tt_builtin_lookup("advapi32", n); }
+typedef LONG (WINAPI *reg_create_t)(HKEY_, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HKEY_ *, DWORD *);
+typedef LONG (WINAPI *reg_open_t)(HKEY_, const WCHAR *, DWORD, DWORD, HKEY_ *);
+typedef LONG (WINAPI *reg_close_t)(HKEY_);
+typedef LONG (WINAPI *reg_set_t)(HKEY_, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
+typedef LONG (WINAPI *reg_get_t)(HKEY_, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+struct stored_proxy { bool found = false, direct = true; std::string proxy, bypass; };
+stored_proxy read_default_proxy(void)
+{
+    stored_proxy r;
+    HKEY_ k = nullptr;
+    if (adv<reg_open_t>("RegOpenKeyExW")(HKLM_, (const WCHAR *)CONN_KEY, 0, 0x20019 /* KEY_READ */, &k)) return r;
+    std::vector<BYTE> b(4096);
+    DWORD type = 0, n = (DWORD)b.size();
+    LONG e = adv<reg_get_t>("RegQueryValueExW")(k, (const WCHAR *)SETTINGS_VALUE, nullptr, &type, b.data(), &n);
+    if (e == 234 /* ERROR_MORE_DATA: a long bypass list */) { b.resize(n); e = adv<reg_get_t>("RegQueryValueExW")(k, (const WCHAR *)SETTINGS_VALUE, nullptr, &type, b.data(), &n); }
+    adv<reg_close_t>("RegCloseKey")(k);
+    if (e || type != 3 /* REG_BINARY */ || n < 12) return r;
+    DWORD hdr[3]; memcpy(hdr, b.data(), 12);
+    if (hdr[0] != 0x18) return r;
+    size_t off = 12;
+    auto str = [&](std::string &out) {   /* a DWORD length and the bytes; a short or missing field reads as empty */
+        DWORD len = 0;
+        if (off + 4 > n) return;
+        memcpy(&len, &b[off], 4); off += 4;
+        if (len > n - off) { off = n; return; }
+        out.assign((const char *)&b[off], len); off += len;
+    };
+    str(r.proxy); str(r.bypass);
+    r.found = true;
+    r.direct = !(hdr[2] & 2) || r.proxy.empty();
+    return r;
+}
+bool write_default_proxy(DWORD flags, const std::string &proxy, const std::string &bypass, LONG *err)
+{
+    HKEY_ k = nullptr;
+    *err = adv<reg_create_t>("RegCreateKeyExW")(HKLM_, (const WCHAR *)CONN_KEY, 0, nullptr, 0, 0x20006 /* KEY_WRITE */, nullptr, &k, nullptr);
+    if (*err) return false;
+    std::vector<BYTE> b(12 + 4 + proxy.size() + 4 + bypass.size());
+    DWORD hdr[3] = { 0x18, 0, flags };
+    DWORD pl = (DWORD)proxy.size(), bl = (DWORD)bypass.size();
+    memcpy(&b[0], hdr, 12);
+    memcpy(&b[12], &pl, 4); memcpy(&b[16], proxy.data(), pl);
+    memcpy(&b[16 + pl], &bl, 4); memcpy(&b[20 + pl], bypass.data(), bl);
+    *err = adv<reg_set_t>("RegSetValueExW")(k, (const WCHAR *)SETTINGS_VALUE, 0, 3 /* REG_BINARY */, b.data(), (DWORD)b.size());
+    adv<reg_close_t>("RegCloseKey")(k);
+    return !*err;
+}
+/* a proxy or bypass list: printable ASCII (WinHTTP rejects control and non-ASCII characters) */
+bool valid_list(const WCHAR *w)
+{
+    for (; *w; w++) if (*w < 0x20 || *w > 0x7E) return false;
+    return true;
+}
+}
 static WINAPI BOOL tt_WinHttpGetDefaultProxyConfiguration(PROXY_INFO *p)
 {
     if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::string list = env_proxy_list(), b = env_bypass();
+    stored_proxy st = read_default_proxy();
+    std::string list = st.found ? (st.direct ? "" : st.proxy) : env_proxy_list(), b = st.found ? st.bypass : env_bypass();
     p->dwAccessType = list.empty() ? 1 /* NO_PROXY */ : 3 /* NAMED_PROXY */;
     p->lpszProxy = list.empty() ? nullptr : wdup(list);
     p->lpszProxyBypass = list.empty() || b.empty() ? nullptr : wdup(b);
     return TRUE;
 }
-static WINAPI BOOL tt_WinHttpSetDefaultProxyConfiguration(PROXY_INFO *p) { (void)p; return TRUE; }
-static WINAPI BOOL tt_WinHttpDetectAutoProxyConfigUrl(DWORD flags, WCHAR **url) { (void)flags; if (url) *url = nullptr; tt_set_last_error(ERROR_WINHTTP_AUTODETECTION_FAILED); return FALSE; }
+static WINAPI BOOL tt_WinHttpSetDefaultProxyConfiguration(PROXY_INFO *p)
+{
+    if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD flags = 1 /* PROXY_TYPE_DIRECT */;
+    std::string proxy, bypass;
+    if (p->dwAccessType == 3 /* NAMED_PROXY */) {
+        if (!p->lpszProxy || !*p->lpszProxy || !valid_list(p->lpszProxy) || (p->lpszProxyBypass && !valid_list(p->lpszProxyBypass))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+        }
+        flags |= 2 /* PROXY_TYPE_PROXY */;
+        proxy = u8(p->lpszProxy); bypass = u8(p->lpszProxyBypass);
+    } else if (p->dwAccessType != 1 /* NO_PROXY */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    LONG err = 0;
+    if (!write_default_proxy(flags, proxy, bypass, &err)) { tt_set_last_error((DWORD)err); return FALSE; }
+    return TRUE;
+}
+/* WPAD: shortcut: neither the DHCP option 252 nor a wpad.<domain> lookup is tried; upgrade when a game's network needs PAC */
+static WINAPI BOOL tt_WinHttpDetectAutoProxyConfigUrl(DWORD flags, WCHAR **url)
+{
+    if (!flags || !url) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *url = nullptr;
+    tt_set_last_error(ERROR_WINHTTP_AUTODETECTION_FAILED);
+    return FALSE;
+}
 static WINAPI BOOL tt_WinHttpGetProxyForUrl(void *h, const WCHAR *url, void *opts, void *info)
 {
     (void)url; (void)opts; (void)info;
@@ -197,8 +285,28 @@ static WINAPI DWORD tt_WinHttpGetProxyForUrlEx(void *resolver, const WCHAR *url,
     if (!w || w->magic != MAGIC || w->kind != K_RESOLVER) return ERROR_WINHTTP_INCORRECT_HANDLE_TYPE;
     return ERROR_WINHTTP_AUTODETECTION_FAILED;   /* synchronously: no PAC script to evaluate */
 }
-static WINAPI DWORD tt_WinHttpGetProxyResult(void *resolver, void *result) { (void)resolver; (void)result; return ERROR_WINHTTP_INCORRECT_HANDLE_STATE; }
-static WINAPI void tt_WinHttpFreeProxyResult(void *result) { (void)result; }
+struct PROXY_RESULT_ENTRY { BOOL fProxy, fBypass; int ProxyScheme; WCHAR *pwszProxy; WORD ProxyPort; };
+struct PROXY_RESULT { DWORD cEntries; PROXY_RESULT_ENTRY *pEntries; };
+/* the result of a completed WinHttpGetProxyForUrlEx; it fails before completing (no PAC script), so a resolver
+ * never holds one: the state Windows reports before the completion */
+static WINAPI DWORD tt_WinHttpGetProxyResult(void *resolver, PROXY_RESULT *result)
+{
+    whandle *w = get(resolver);
+    if (!w) return 6;   /* ERROR_INVALID_HANDLE */
+    if (w->kind != K_RESOLVER) return ERROR_WINHTTP_INCORRECT_HANDLE_TYPE;
+    if (!result) return ERROR_INVALID_PARAMETER;
+    return ERROR_WINHTTP_INCORRECT_HANDLE_STATE;
+}
+static WINAPI void tt_WinHttpFreeProxyResult(PROXY_RESULT *result)
+{
+    if (!result) return;
+    typedef void *(WINAPI *local_free_t)(void *);
+    local_free_t lf = (local_free_t)tt_builtin_lookup("kernel32", "LocalFree");   /* wdup's allocator */
+    if (!lf) return;
+    for (DWORD i = 0; result->pEntries && i < result->cEntries; i++) lf(result->pEntries[i].pwszProxy);
+    lf(result->pEntries);
+    result->cEntries = 0; result->pEntries = nullptr;
+}
 static WINAPI BOOL tt_WinHttpCheckPlatform(void) { return TRUE; }
 
 /* ---- sessions, connections, requests ---- */
@@ -206,6 +314,10 @@ static WINAPI void *tt_WinHttpOpen(const WCHAR *agent, DWORD access, const WCHAR
 {
     whandle *h = create(K_SESSION, nullptr);
     h->agent = u8(agent); h->access = access; h->proxy = u8(proxy); h->bypass = u8(bypass);
+    if (access == 0 /* DEFAULT_PROXY */) {   /* the configuration WinHttpSetDefaultProxyConfiguration stored, else the environment's */
+        stored_proxy st = read_default_proxy();
+        if (st.found) { h->access = st.direct ? 1 : 3; h->proxy = st.direct ? "" : st.proxy; h->bypass = st.bypass; }
+    }
     for (char &c : h->bypass) if (c == ';' || c == ' ') c = ',';
     h->async = flags & 0x10000000;   /* WINHTTP_FLAG_ASYNC */
     h->share = tt_http_share_new();  /* cookies and connections per session, as on Windows */

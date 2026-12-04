@@ -227,6 +227,88 @@ static void url_tests(void)
     CHECK(WinHttpGetIEProxyConfigForCurrentUser(&ie), "ie proxy config");
 }
 
+/* a request on a DEFAULT_PROXY session to the test server: does it get through? */
+static BOOL default_session_reaches_server(void)
+{
+    HINTERNET s = WinHttpOpen(L"titania-test", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, NULL, NULL, 0);
+    HINTERNET c = s ? WinHttpConnect(s, L"127.0.0.1", port, 0) : NULL;
+    HINTERNET r = c ? get(c, L"GET", L"/hello") : NULL;
+    BOOL ok = r && WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(r, NULL) && status_of(r) == 200;
+    if (r) WinHttpCloseHandle(r);
+    if (c) WinHttpCloseHandle(c);
+    if (s) WinHttpCloseHandle(s);
+    return ok;
+}
+/* the default proxy configuration (HKLM's WinHttpSettings), the proxy resolver's result, WPAD */
+static void proxy_tests(void)
+{
+    WINHTTP_PROXY_INFO pi = { 0 };
+    SetLastError(0xdead);
+    CHECK(!WinHttpSetDefaultProxyConfiguration(NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "set NULL");
+    pi.dwAccessType = WINHTTP_ACCESS_TYPE_DEFAULT_PROXY;
+    SetLastError(0xdead);
+    CHECK(!WinHttpSetDefaultProxyConfiguration(&pi) && GetLastError() == ERROR_INVALID_PARAMETER, "set DEFAULT_PROXY");
+    pi.dwAccessType = WINHTTP_ACCESS_TYPE_NAMED_PROXY;
+    SetLastError(0xdead);
+    CHECK(!WinHttpSetDefaultProxyConfiguration(&pi) && GetLastError() == ERROR_INVALID_PARAMETER, "set NAMED without proxy");
+    pi.lpszProxy = (WCHAR *)L"127.0.0.1:1\x01";
+    CHECK(!WinHttpSetDefaultProxyConfiguration(&pi) && GetLastError() == ERROR_INVALID_PARAMETER, "set control character");
+    /* a named proxy nothing listens on: DEFAULT_PROXY sessions go through it and fail */
+    pi.lpszProxy = (WCHAR *)L"127.0.0.1:1"; pi.lpszProxyBypass = (WCHAR *)L"bypass.example;*.local";
+    CHECK(WinHttpSetDefaultProxyConfiguration(&pi), "set NAMED");
+    WINHTTP_PROXY_INFO got = { 0 };
+    CHECK(WinHttpGetDefaultProxyConfiguration(&got) && got.dwAccessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY && got.lpszProxy && !wcscmp(got.lpszProxy, L"127.0.0.1:1")
+          && got.lpszProxyBypass && !wcscmp(got.lpszProxyBypass, L"bypass.example;*.local"), "get NAMED");
+    GlobalFree(got.lpszProxy); GlobalFree(got.lpszProxyBypass);
+    {   /* a stored value over 4 KiB (a long corporate bypass list) still reads back */
+        static WCHAR big[6001];
+        for (int i = 0; i < 6000; i++) big[i] = i % 10 == 9 ? L';' : L'a' + i % 9;
+        pi.lpszProxyBypass = big;
+        CHECK(WinHttpSetDefaultProxyConfiguration(&pi), "set long bypass");
+        memset(&got, 0, sizeof got);
+        CHECK(WinHttpGetDefaultProxyConfiguration(&got) && got.lpszProxyBypass && !wcscmp(got.lpszProxyBypass, big), "get long bypass");
+        GlobalFree(got.lpszProxy); GlobalFree(got.lpszProxyBypass);
+        pi.lpszProxyBypass = (WCHAR *)L"bypass.example;*.local";
+        CHECK(WinHttpSetDefaultProxyConfiguration(&pi), "set NAMED again");
+    }
+    CHECK(!default_session_reaches_server(), "request through the dead default proxy");
+    /* direct: the request gets through */
+    pi.dwAccessType = WINHTTP_ACCESS_TYPE_NO_PROXY; pi.lpszProxy = NULL; pi.lpszProxyBypass = NULL;
+    CHECK(WinHttpSetDefaultProxyConfiguration(&pi), "set NO_PROXY");
+    memset(&got, 0xcc, sizeof got);
+    CHECK(WinHttpGetDefaultProxyConfiguration(&got) && got.dwAccessType == WINHTTP_ACCESS_TYPE_NO_PROXY && !got.lpszProxy && !got.lpszProxyBypass, "get NO_PROXY");
+    CHECK(default_session_reaches_server(), "request with no default proxy");
+    HKEY k;   /* back to no stored configuration */
+    if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Connections", 0, KEY_SET_VALUE, &k)) {
+        CHECK(!RegDeleteValueW(k, L"WinHttpSettings"), "delete WinHttpSettings");
+        RegCloseKey(k);
+    } else CHECK(0, "Connections key");
+
+    /* the resolver's result: none before a completed WinHttpGetProxyForUrlEx */
+    HINTERNET s = WinHttpOpen(L"titania-test", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, WINHTTP_FLAG_ASYNC), res = NULL;
+    CHECK(s && WinHttpCreateProxyResolver(s, &res) == ERROR_SUCCESS && res, "resolver");
+    WINHTTP_PROXY_RESULT pr = { 0 };
+    CHECK(WinHttpGetProxyResult(res, &pr) == ERROR_WINHTTP_INCORRECT_HANDLE_STATE && !pr.cEntries && !pr.pEntries, "result before completion");
+    CHECK(WinHttpGetProxyResult(res, NULL) == ERROR_INVALID_PARAMETER, "result NULL");
+    CHECK(WinHttpGetProxyResult(s, &pr) == ERROR_WINHTTP_INCORRECT_HANDLE_TYPE, "result on a session");
+    CHECK(WinHttpGetProxyResult(NULL, &pr) == ERROR_INVALID_HANDLE, "result on NULL");
+    WinHttpFreeProxyResult(&pr);
+    CHECK(!pr.cEntries && !pr.pEntries, "free empty");
+    pr.cEntries = 1; pr.pEntries = LocalAlloc(LPTR, sizeof *pr.pEntries);
+    pr.pEntries[0].pwszProxy = LocalAlloc(LPTR, 16);
+    WinHttpFreeProxyResult(&pr);
+    CHECK(!pr.cEntries && !pr.pEntries, "free entries");
+    WinHttpFreeProxyResult(NULL);
+    WinHttpCloseHandle(res); WinHttpCloseHandle(s);
+    /* WPAD: no DHCP option or wpad host on the test network */
+    WCHAR *url = (WCHAR *)1;
+    SetLastError(0xdead);
+    CHECK(!WinHttpDetectAutoProxyConfigUrl(WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A, &url) && GetLastError() == ERROR_WINHTTP_AUTODETECTION_FAILED && !url, "WPAD");
+    SetLastError(0xdead);
+    CHECK(!WinHttpDetectAutoProxyConfigUrl(0, &url) && GetLastError() == ERROR_INVALID_PARAMETER, "WPAD no flags");
+    CHECK(!WinHttpDetectAutoProxyConfigUrl(WINHTTP_AUTO_DETECT_TYPE_DNS_A, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "WPAD NULL");
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) { printf("usage: winhttp PORT\n"); return 2; }
@@ -234,6 +316,7 @@ int main(int argc, char **argv)
     sync_tests();
     async_tests();
     url_tests();
+    proxy_tests();
     if (!fails) printf("WINHTTP OK\n");
     return fails != 0;
 }
