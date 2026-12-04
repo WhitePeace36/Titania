@@ -36,7 +36,10 @@ the review covered and what is still unverified.
 `build/titania --resolve`); `gen/import_census.py DIRS` counts which imports real PE files use;
 `gen/import_gaps.py LABEL=DIR ...` does the whole census (docs/IMPORT_GAPS.md).
 `tools/ccaudit.py build32/titania WINE/i386-windows [DLL...]` compares the bytes each i386 export pops (cdecl vs
-stdcall, argument count) with Wine's i386 DLLs; mismatches and per-DLL counts, exit 1 on a mismatch.
+stdcall, argument count) with Wine's i386 DLLs; mismatches and per-DLL counts, exit 1 on a mismatch. The i386
+checks (`make check32`, `check32-affected`) run it as `check-cc` after their tests (`check32-affected`: full selections only; a mismatch fails the check after the run) with `WINE_I386` (default: the
+system Wine's i386-windows); skipped without Wine i386 DLLs or when they are stripped (distribution packages): point
+`WINE_I386` at a Wine or Proton build's `lib/wine/i386-windows`.
 
 ## Full run on a machine with a GPU
 `TITANIA_TEST_WESTON=1 TITANIA_DLL_PATH=/path/to/dxvk/x64[:/path/to/vkd3d-proton/x64] make check`

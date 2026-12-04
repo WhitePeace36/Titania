@@ -6,7 +6,8 @@ stdcall and the argument count) compared with Wine's i386 PE DLLs. A wrong pop m
 usage: tools/ccaudit.py build32/titania WINE_I386_DIR [DLL...]
   WINE_I386_DIR: e.g. ".../Proton 11.0/files/lib/wine/i386-windows" or a Wine build's i386-windows directory.
   DLL...: base names (kernel32 ws2_32 ...); default: every DLL in WINE_I386_DIR that has a TT_EXPORTS table here.
-Prints one line per mismatch, then compared/skipped counts per DLL; exit status 1 when anything mismatched.
+Prints one line per mismatch, then compared/skipped counts per DLL; exit status 1 when anything mismatched, 3 when
+nothing could be compared (Wine's DLLs without symbols, as distributions strip them: use a Wine or Proton build).
 
 Export -> function: TT_X(name) and {"name", (void *)fn} entries of each TT_EXPORTS("dll", ...) table in src/, so
 aliases (an export whose function has another name) are audited too. A function without ret (tail jumps) takes
@@ -142,13 +143,15 @@ def main():
     tby = {f[0]: f for f in T.values()}
     dlls = want or sorted(n for n in (os.path.basename(p)[:-4].lower() for p in glob.glob(os.path.join(wdir, '*.dll')))
                           if n in tabs or n.startswith('api-ms-') or n == 'kernelbase')
-    bad = 0
+    bad = total = 0
     print(f'{"dll":24} {"compared":>8} {"mismatch":>8} {"no-tt":>6} {"wine?":>6} {"tt?":>5} {"fwd":>5}')
     for dll in dlls:
         path = os.path.join(wdir, dll + '.dll')
         try:
             ex, fwd = pe_exports(path)
             W = scan(path, False)
+            if len(W) < 2:
+                raise ValueError('no symbols')
         except (OSError, ValueError, struct.error) as e:
             print(f'{dll}: skipped ({e})')
             continue
@@ -177,10 +180,11 @@ def main():
                 c['mismatch'] += 1
                 print(f'MISMATCH {dll}!{n} ({fname}): wine pops {w}, titania {sorted(ts)}')
         bad += c['mismatch']
+        total += c['compared']
         print(f'{dll:24} {c["compared"]:8} {c["mismatch"]:8} {c["notit"]:6} {c["wine"]:6} {c["tit"]:5} {fwd:5}')
     print('columns: no-tt = no Titania function in this DLL\'s table; wine? = Wine stub or no single ret form;'
           ' tt? = Titania function without ret; fwd = Wine forwarders')
-    sys.exit(1 if bad else 0)
+    sys.exit(1 if bad else 0 if total else 3)
 
 
 if __name__ == '__main__':

@@ -776,8 +776,20 @@ $(BUILD)/tests/seh.exe: tests/seh.c | $(BUILD)/tests
 	  $(MINGW) -o $@ $(BUILD)/tests/seh.o; else echo "clang not found: skipping seh.exe"; fi
 $(BUILD)/tests:
 	mkdir -p $@
+# check-cc: the i386 calling-convention audit (tools/ccaudit.py: bytes each export pops vs Wine's i386 DLLs), run by
+# the i386 checks after their tests (check32-affected: only for a full selection; a mismatch fails the check, not the run); skipped on x86_64 and without Wine's i386 DLLs (WINE_I386: a Wine or Proton
+# lib/wine/i386-windows directory with symbols: distributions strip theirs, which the audit cannot read)
+WINE_I386 ?= $(firstword $(wildcard /usr/lib/wine/i386-windows /usr/lib32/wine/i386-windows /usr/local/lib/wine/i386-windows /opt/wine*/lib/wine/i386-windows))
+check-cc:
+	@if [ "$(ARCH)" != i386 ] || [ ! -f $(BUILD)/titania ]; then exit 0; fi; \
+	if [ -z "$(WINE_I386)" ] || [ ! -f "$(WINE_I386)/kernel32.dll" ]; then echo "check-cc: no Wine i386 DLLs (WINE_I386), skipped"; exit 0; fi; \
+	python3 -I tools/ccaudit.py $(BUILD)/titania "$(WINE_I386)" >$(BUILD)/ccaudit.log 2>&1; r=$$?; \
+	if [ $$r = 3 ]; then echo "check-cc: $(WINE_I386) has no symbols (stripped), skipped; set WINE_I386 to a Wine build"; exit 0; fi; \
+	[ $$r = 0 ] || { grep '^MISMATCH' $(BUILD)/ccaudit.log || tail -5 $(BUILD)/ccaudit.log; echo "check-cc: failed, see $(BUILD)/ccaudit.log"; exit 1; }
+.PHONY: check-cc
 check: runtime test-bins check-tlb
-	TITANIA_TEST_BUILD=$(BUILD) $(if $(TT_QUIET),TITANIA_TEST_QUIET=1 )./tests/run_tests.sh
+	@r=0; TITANIA_TEST_BUILD=$(BUILD) $(if $(TT_QUIET),TITANIA_TEST_QUIET=1 )./tests/run_tests.sh || r=1; \
+	$(MAKE) --no-print-directory check-cc || r=1; exit $$r
 check32:
 	$(MAKE) ARCH=i386 check
 # make check-affected [BASE=origin/main]: only the run() tests the changes since BASE (commits, uncommitted and
@@ -788,7 +800,8 @@ CA_QUIET := $(if $(filter command line,$(origin QUIET)),$(filter-out 0,$(QUIET))
 check-affected: check-tlb
 	@sel=$$(python3 -I tests/affected.py --base '$(BASE)') || exit 1; [ "$$sel" = NONE ] && exit 0; \
 	$(MAKE) --no-print-directory $(if $(CA_QUIET),QUIET=1) runtime test-bins || exit 1; [ "$$sel" = FULL ] && sel=; \
-	TITANIA_TEST_BUILD=$(BUILD) TITANIA_TEST_ONLY="$$sel" $(if $(CA_QUIET),TITANIA_TEST_QUIET=1 )./tests/run_tests.sh
+	r=0; TITANIA_TEST_BUILD=$(BUILD) TITANIA_TEST_ONLY="$$sel" $(if $(CA_QUIET),TITANIA_TEST_QUIET=1 )./tests/run_tests.sh || r=1; \
+	[ -n "$$sel" ] || $(MAKE) --no-print-directory check-cc || r=1; exit $$r
 check32-affected:
 	$(MAKE) ARCH=i386 check-affected
 
