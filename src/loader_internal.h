@@ -115,6 +115,7 @@ bool hidden_export(const char *n);
 const char *import_dll_name(tt_module *m, const char *dll);
 bool in_system_dir(const char *unix_path);
 bool is_builtin_only(const char *lname);
+bool ntdll_has_zw_alias(const char *nt_name);
 extern __thread const char *load_dir;
 void loader_mirror_enter(void);
 void loader_mirror_leave(void);

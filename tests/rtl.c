@@ -1604,6 +1604,89 @@ static void test_builtin_export_dir(void)
     export_dir_matches_getprocaddress(GetModuleHandleA("ntdll.dll"));
     export_dir_matches_getprocaddress(k);
     export_dir_matches_getprocaddress(GetModuleHandleA("kernelbase.dll"));
+    /* universal Zw* -> Nt* parity in ntdll (both x64 and i386): every Nt[A-Z]* export except the
+     * pure user-mode helpers NtCurrentTeb and NtGetTickCount has a matching Zw* in both GetProcAddress
+     * and the PE export directory, resolving to the exact same target as Nt* */
+    {
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        BYTE *nb = (BYTE *)nt;
+        IMAGE_NT_HEADERS *nh = (IMAGE_NT_HEADERS *)(nb + ((IMAGE_DOS_HEADER *)nb)->e_lfanew);
+        IMAGE_EXPORT_DIRECTORY *ned = (IMAGE_EXPORT_DIRECTORY *)(nb + nh->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress);
+        DWORD *nnames = (DWORD *)(nb + ned->AddressOfNames);
+        DWORD zw_checked = 0, zw_bad = 0;
+        const char *zw_first = NULL;
+        for (DWORD i = 0; i < ned->NumberOfNames; i++) {
+            const char *nm = (const char *)nb + nnames[i];
+            if (nm[0] != 'N' || nm[1] != 't' || nm[2] < 'A' || nm[2] > 'Z') continue;
+            if (!strcmp(nm, "NtCurrentTeb") || !strcmp(nm, "NtGetTickCount")) continue;
+            char zw[128];
+            size_t nl = strlen(nm);
+            if (nl >= sizeof zw) continue;
+            zw[0] = 'Z'; zw[1] = 'w';
+            memcpy(zw + 2, nm + 2, nl - 1);
+            void *p_nt = (void *)GetProcAddress(nt, nm);
+            void *p_zw = (void *)GetProcAddress(nt, zw);
+            void *w_zw = export_by_walk(nt, zw, &in_dir);
+            if (!p_nt || p_zw != p_nt || !w_zw || in_dir || export_target(w_zw) != p_zw) {
+                zw_bad++;
+                if (!zw_first) zw_first = zw;
+            }
+            zw_checked++;
+        }
+        CHECK(zw_checked > 100 && !zw_bad);
+        if (zw_bad) printf("  %lu ntdll Nt*/Zw* mismatches, first %s\n", zw_bad, zw_first);
+
+        /* specific Nt* exports without explicit Zw* table entries resolve via GetProcAddress,
+         * LdrGetProcedureAddress, and PE export directory walk on both x64 and i386 */
+        typedef struct { USHORT Length, MaximumLength; char *Buffer; } zw_ansi_str;
+        NTSTATUS (WINAPI *ldr_gpa)(HMODULE, const zw_ansi_str *, ULONG, void **) =
+            (void *)GetProcAddress(nt, "LdrGetProcedureAddress");
+        static const char *const synthesized[] = {
+            "ZwReadFile", "ZwWriteFile", "ZwDeviceIoControlFile", "ZwFsControlFile",
+            "ZwFlushBuffersFile", "ZwDuplicateObject", "ZwWaitForMultipleObjects",
+            "ZwDelayExecution", "ZwQuerySystemTime", "ZwQueryPerformanceCounter",
+            "ZwFlushProcessWriteBuffers", "ZwYieldExecution", "ZwDeleteKey",
+            "ZwCreateIoCompletion", "ZwSetInformationProcess",
+        };
+        for (unsigned i = 0; i < sizeof synthesized / sizeof synthesized[0]; i++) {
+            const char *zn = synthesized[i];
+            char nn[64];
+            nn[0] = 'N'; nn[1] = 't'; strcpy(nn + 2, zn + 2);
+            void *gp = (void *)GetProcAddress(nt, zn);
+            void *np = (void *)GetProcAddress(nt, nn);
+            void *wp = export_by_walk(nt, zn, &in_dir);
+            zw_ansi_str as = { (USHORT)strlen(zn), (USHORT)strlen(zn) + 1, (char *)zn };
+            void *lp = NULL;
+            CHECK(gp && gp == np && wp && !in_dir && export_target(wp) == gp);
+            CHECK(ldr_gpa && ldr_gpa(nt, &as, 0, &lp) == 0 && lp == gp);
+        }
+        /* execute synthesized Zw* calls (success + invalid-handle misuse) */
+        NTSTATUS (WINAPI *pZwQST)(LARGE_INTEGER *) = (void *)GetProcAddress(nt, "ZwQuerySystemTime");
+        NTSTATUS (WINAPI *pZwQPC)(LARGE_INTEGER *, LARGE_INTEGER *) = (void *)GetProcAddress(nt, "ZwQueryPerformanceCounter");
+        NTSTATUS (WINAPI *pZwYield)(void) = (void *)GetProcAddress(nt, "ZwYieldExecution");
+        void (WINAPI *pZwFlushWB)(void) = (void *)GetProcAddress(nt, "ZwFlushProcessWriteBuffers");
+        NTSTATUS (WINAPI *pZwRead)(HANDLE, HANDLE, void *, void *, void *, void *, ULONG, LARGE_INTEGER *, ULONG *) =
+            (void *)GetProcAddress(nt, "ZwReadFile");
+        LARGE_INTEGER now = { 0 }, ctr = { 0 }, freq = { 0 };
+        CHECK(pZwQST && pZwQST(&now) == 0 && now.QuadPart > 0x01D0000000000000ll);
+        CHECK(pZwQPC && pZwQPC(&ctr, &freq) == 0 && freq.QuadPart > 0);
+        if (pZwYield) { NTSTATUS yst = pZwYield(); CHECK(yst == 0 || yst == (NTSTATUS)0x40000024); }
+        if (pZwFlushWB) pZwFlushWB();
+        struct { ULONG_PTR status; ULONG_PTR info; } iosb = { 0, 0 };
+        char rbuf[4];
+        CHECK(pZwRead && pZwRead((HANDLE)(ULONG_PTR)0x7FFFFFF0, NULL, NULL, NULL, &iosb, rbuf, sizeof rbuf, NULL, NULL) == (NTSTATUS)0xC0000008);
+
+        /* non-Zw Nt* exports (NtCurrentTeb, NtGetTickCount), malformed names, and kernel32 must NOT resolve */
+        static const char *const no_zw[] = { "ZwCurrentTeb", "ZwGetTickCount", "Zw", "Zwclose", "ZwNoSuchSyscallAnywhere" };
+        for (unsigned i = 0; i < sizeof no_zw / sizeof no_zw[0]; i++) {
+            SetLastError(0xdeadbeef);
+            CHECK(!GetProcAddress(nt, no_zw[i]) && GetLastError() == ERROR_PROC_NOT_FOUND);
+            CHECK(!export_by_walk(nt, no_zw[i], &in_dir));
+        }
+        SetLastError(0xdeadbeef);
+        CHECK(!GetProcAddress(k, "ZwReadFile") && GetLastError() == ERROR_PROC_NOT_FOUND);
+        CHECK(!export_by_walk(k, "ZwReadFile", &in_dir));
+    }
 #ifdef _WIN64
     test_gpa_in_image();
 #endif

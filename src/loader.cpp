@@ -228,7 +228,7 @@ static void scan_order(const char *lname, dir_scratch &sc, bool (*keep)(const ch
         for (tt_export_table *t = export_tables; t; t = t->next) {
             bool take = pass == 0 ? !strcmp(t->dll, lname)
                       : pass == 1 ? group && strcmp(group, lname) && !strcmp(t->dll, group)
-                      : group && builtin_group(t->dll, false) && !strcmp(builtin_group(t->dll, false), group);   /* as there: no file system look (here: no malloc either) */
+                      : group && strcmp(t->dll, lname) && strcmp(t->dll, group) && builtin_group(t->dll, false) && !strcmp(builtin_group(t->dll, false), group);   /* as there: no file system look (here: no malloc either) */
             if (!take) continue;
             for (size_t i = 0; i < t->count && sc.n < sc.cap; i++) {
                 const tt_export *e = &t->exports[i];
@@ -298,15 +298,47 @@ static uint32_t k32_body_rva(void);   /* kernel32's GetProcAddress body (layout_
 static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, uint8_t *dir, size_t span, uint8_t *thunks,
                           uint8_t *table, uint32_t table_rva, bool relay = false)
 {
-    size_t cap = 0;
-    for (tt_export_table *t = export_tables; t; t = t->next) cap += t->count;
-    size_t scratch = (cap * (sizeof(void *) + sizeof(size_t)) + 0xFFF) & ~(size_t)0xFFF;
-    uint8_t *mem = cap ? scratch_map(scratch) : NULL;
+    bool is_ntdll = !strcmp(lname, "ntdll");
+    size_t cap = 0, zw_cap = 0, zw_bytes = 0;
+    for (tt_export_table *t = export_tables; t; t = t->next) {
+        cap += t->count;
+        if (is_ntdll)
+            for (size_t i = 0; i < t->count; i++)
+                if (t->exports[i].name && ntdll_has_zw_alias(t->exports[i].name)) {
+                    zw_cap++;
+                    zw_bytes += strlen(t->exports[i].name) + 1;
+                }
+    }
+    size_t total_cap = cap + zw_cap;
+    size_t off_pos = total_cap * sizeof(void *);
+    size_t off_zw_ex = off_pos + total_cap * sizeof(size_t);
+    size_t off_zw_str = off_zw_ex + zw_cap * sizeof(tt_export);
+    size_t scratch = (off_zw_str + zw_bytes + 0xFFF) & ~(size_t)0xFFF;
+    uint8_t *mem = total_cap ? scratch_map(scratch) : NULL;
     if (!mem) return false;
-    dir_scratch sc = { (const tt_export **)mem, 0, cap };
-    size_t *pos = (size_t *)(mem + cap * sizeof(void *));
+    dir_scratch sc = { (const tt_export **)mem, 0, total_cap };
+    size_t *pos = (size_t *)(mem + off_pos);
+    tt_export *zw_ex = (tt_export *)(mem + off_zw_ex);
+    char *zw_str = (char *)(mem + off_zw_str);
     scan_order(lname, sc, !strcmp(lname, "kernel32") ? not_kernelbase_only : nullptr);
-    if (!strcmp(lname, "ntdll")) scan_order("msvcrt", sc, ntdll_crt_name);
+    if (is_ntdll) {
+        /* synthesize Zw* for every Nt* export (except NtCurrentTeb / NtGetTickCount), matching
+         * builtin_lookup_uncached; explicit Zw* entries have lower pos and win deduplication */
+        size_t n_nt = sc.n, zi = 0, zo = 0;
+        for (size_t i = 0; i < n_nt; i++) {
+            const tt_export *e = sc.ex[i];
+            if (!ntdll_has_zw_alias(e->name)) continue;
+            size_t l = strlen(e->name) + 1;
+            if (zi >= zw_cap || zo + l > zw_bytes || sc.n >= sc.cap) break;
+            char *nm = zw_str + zo;
+            nm[0] = 'Z'; nm[1] = 'w';
+            memcpy(nm + 2, e->name + 2, l - 2);
+            zo += l;
+            zw_ex[zi] = (tt_export){ nm, e->fn };
+            sc.ex[sc.n++] = &zw_ex[zi++];
+        }
+        scan_order("msvcrt", sc, ntdll_crt_name);
+    }
     if (!strcmp(lname, "kernelbase")) scan_order("shlwapi", sc, nullptr);
     for (size_t i = 0; i < sc.n; i++) pos[i] = i;
     dir_sort(sc.ex, pos, sc.n);

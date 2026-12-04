@@ -222,9 +222,27 @@ static void *shlwapi_wrap_alias(const char *func)
     void *fn = builtin_lookup_name("user32", t);
     return fn ? fn : builtin_lookup_name("kernel32", t);
 }
+/* Every Nt[A-Z]* system call in ntdll has an identical Zw* alias on Windows; only the pure user-mode
+ * helpers NtCurrentTeb and NtGetTickCount (and non-syscall Ntdll* window procs) do not. */
+bool tt_loader::ntdll_has_zw_alias(const char *nt_name)
+{
+    return nt_name && nt_name[0] == 'N' && nt_name[1] == 't' && nt_name[2] >= 'A' && nt_name[2] <= 'Z' &&
+           strcmp(nt_name, "NtCurrentTeb") && strcmp(nt_name, "NtGetTickCount");
+}
 static void *builtin_lookup_uncached(const char *dll, const char *lname, const char *func)
 {
     void *fn = builtin_lookup_name(dll, func);
+    /* ntdll's Zw* exports alias its Nt* exports on both x86-64 and i386 (except NtCurrentTeb and
+     * NtGetTickCount), so every Nt* in ntdll resolves as Zw* without per-function table duplicates */
+    if (!fn && !strcmp(lname, "ntdll") && func[0] == 'Z' && func[1] == 'w' && func[2] >= 'A' && func[2] <= 'Z') {
+        char nt[128];
+        size_t fl = strlen(func);
+        if (fl < sizeof nt) {
+            nt[0] = 'N'; nt[1] = 't';
+            memcpy(nt + 2, func + 2, fl - 1);
+            if (ntdll_has_zw_alias(nt)) fn = builtin_lookup_name(dll, nt);
+        }
+    }
     /* wine_get_version (and _build_id) only in EOS Easy Anti-Cheat's bootstrapper and the processes it starts (proton_ntdll.cpp,
      * anticheat.cpp tt_anticheat_eos_process; DECISIONS 19, 33) */
     if (!fn && !strcmp(lname, "ntdll") && !strncmp(func, "wine_get_", 9)) {   /* _version, _build_id */
