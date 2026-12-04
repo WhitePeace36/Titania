@@ -3387,7 +3387,7 @@ static int xarch(const WCHAR *exe32)
     return fails;
 }
 
-/* "noenv": Titania's TITANIA_* settings never reach a program's environment block (bug: tt_init_environment
+/* "noenv": Titania's TITANIA_* settings and the host-only variables never reach a program's environment block (bug: tt_init_environment
  * copied the whole host environment, TITANIA_PREFIX, TITANIA_DLL_PATH, ... included); the runner starts this
  * mode without TITANIA_TEST_ENV and with TITANIA_PREFIX set. "noenv child": the same in a CreateProcess child,
  * which must still run (the child's runtime takes its settings from the Linux environment it inherits). */
@@ -3402,6 +3402,42 @@ static int no_titania_env(int child)
     SetLastError(0xdeadbeef);
     CHECK(!GetEnvironmentVariableA("TITANIA_PREFIX", v, sizeof v) && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
     CHECK(GetEnvironmentVariableA("SystemRoot", v, sizeof v) && GetEnvironmentVariableA("USERPROFILE", v, sizeof v));
+    /* host-only variables stay out of the block (audit 7.1: HOME=/home/user made Python, Git, Node build
+     * "\home\user\..." paths; PWD disagreed with GetCurrentDirectory); the runner sets each of them */
+    static const char *const hidden[] = { "PWD", "OLDPWD", "SHLVL", "SHELL", "USER", "LOGNAME", "LD_LIBRARY_PATH",
+                                          "XDG_TT_TEST", "DBUS_TT_TEST", "WAYLAND_TT_TEST", "QT_QPA_PLATFORM", "VK_TT_TEST",
+                                          "SSH_AUTH_SOCK", "KDE_FULL_SESSION", "XCURSOR_SIZE", "DISPLAY", "XDG_RUNTIME_DIR",
+                                          "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS",
+                                          /* Linux-only driver choices (a Windows SDL fails SDL_Init with "wayland") */
+                                          "SDL_VIDEODRIVER", "SDL_AUDIODRIVER", "GDK_BACKEND", "INVOCATION_ID", "GTK_MODULES" };
+    for (size_t i = 0; i < sizeof hidden / sizeof *hidden; i++) {   /* OLDPWD is set empty */
+        SetLastError(0xdeadbeef);
+        DWORD r = GetEnvironmentVariableA(hidden[i], v, sizeof v);
+        if (r) printf("  host variable %s=%s visible\n", hidden[i], v);
+        CHECK(!r && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+    }
+    /* kept: Windows-side consumers' settings, and names that only look alike */
+    static const char *const kept[][2] = { { "DXVK_TT_TEST", "1" }, { "VKD3D_TT_TEST", "2" }, { "PROTON_TT_TEST", "3" },
+                                           { "SteamGameId", "480" }, { "TERM", "xterm" }, { "LANG", "C.UTF-8" },
+                                           { "HOMEDRIVE_TT", "4" }, { "LD", "5" }, { "XDG", "6" }, { "__GL_TT_TEST", "7" },
+                                           { "VKX_TT", "8" }, { "MANGOHUD", "0" }, { "SDL_GAMECONTROLLERCONFIG", "tt" },
+                                           { "SDL_AUDIO_DRIVER", "pulseaudio,wasapi" }, { "HOMEDRIVE", "C:" },
+                                           /* TITANIA_WINENV_<NAME>: a filtered name on purpose */
+                                           { "QT_SCALE_FACTOR", "2" } };
+    for (size_t i = 0; i < sizeof kept / sizeof *kept; i++) {
+        DWORD r = GetEnvironmentVariableA(kept[i][0], v, sizeof v);
+        if (r != strlen(kept[i][1]) || strcmp(v, kept[i][1])) printf("  %s missing (%lu)\n", kept[i][0], (unsigned long)r);
+        CHECK(r == strlen(kept[i][1]) && !strcmp(v, kept[i][1]));
+    }
+    /* a host-only name the program sets itself is its own, and goes to its children */
+    /* HOMEDRIVE + HOMEPATH name the profile, as on Windows */
+    char prof[MAX_PATH], hp[MAX_PATH];
+    CHECK(GetEnvironmentVariableA("USERPROFILE", prof, sizeof prof) && GetEnvironmentVariableA("HOMEPATH", hp, sizeof hp) &&
+          !_stricmp(prof + 2, hp) && !strncmp(hp, "\\users\\", 7));
+    /* TITANIA_WINENV_HOME=C:/home gives the program HOME (the child: what its parent passes) */
+    if (!child) CHECK(GetEnvironmentVariableA("HOME", v, sizeof v) == 7 && !strcmp(v, "C:/home"));
+    if (!child) CHECK(SetEnvironmentVariableA("HOME", "C:\\mine") && GetEnvironmentVariableA("HOME", v, sizeof v) == 7 && !strcmp(v, "C:\\mine"));
+    else CHECK(GetEnvironmentVariableA("HOME", v, sizeof v) == 7 && !strcmp(v, "C:\\mine"));
     /* a variable the program sets itself is its own: kept, and passed on */
     CHECK(SetEnvironmentVariableA("TITANIA_MINE", "1"));
     CHECK(GetEnvironmentVariableA("TITANIA_MINE", v, sizeof v) == 1);

@@ -952,6 +952,45 @@ static void spawn_environment(void)
     wow64_environment();
 }
 
+/* Host variables that stay in the Linux environment only (the runtime and in-process host code read them with
+ * getenv, children inherit them) and never reach the Windows environment block (audit 7.1). Only what is Unix-only
+ * and of no use to a Windows program: Unix paths a cross-platform runtime would take for its own (HOME: Python,
+ * Git, Node, CMake build "\home\user\..." on the current drive; PWD disagrees with GetCurrentDirectory;
+ * XDG_CONFIG_HOME, SSH_AUTH_SOCK), shell state, the host's login (USER/LOGNAME: Python's getpass prefers them over
+ * USERNAME), the display/session plumbing, the dynamic linker's settings, and what Wine/Proton hide too (HOME, PWD,
+ * QT_*: QT_QPA_PLATFORM=wayland stops a Windows Qt launcher; VK_*: the host loader's ICD/layer paths). Kept: every
+ * Windows-side consumer's settings (SteamAppId, STEAM_COMPAT_*, DXVK_*, VKD3D_*, PROTON_*, WINE*, SDL_*, MANGOHUD,
+ * __GL_*, RADV_*, ...) and what Windows ports use as well (LANG, LC_*, TERM, EDITOR, PYTHON*, GTK_THEME). The GTK/GIO
+ * module and schema paths, XMODIFIERS and systemd's per-unit ids are host-only too. TITANIA_WINENV_<NAME>=v gives a
+ * Windows program <NAME>=v all the same (tt_init_environment). */
+static bool host_only_var(const char *e)
+{
+    static const char *const names[] = { "HOME", "PWD", "OLDPWD", "SHLVL", "_", "SHELL", "USER", "LOGNAME", "MAIL",
+                                         "LS_COLORS", "DISPLAY", "XAUTHORITY", "SESSION_MANAGER", "DESKTOP_SESSION",
+                                         "GDMSESSION", "GTK_MODULES", "GTK_PATH", "GIO_EXTRA_MODULES", "GSETTINGS_SCHEMA_DIR",
+                                         "XMODIFIERS", "INVOCATION_ID", "JOURNAL_STREAM", "MANAGERPID", "SYSTEMD_EXEC_PID" };
+    static const char *const prefixes[] = { "LD_", "XDG_", "DBUS_", "WAYLAND_", "QT_", "VK_", "SSH_", "KDE_",
+                                            "GNOME_", "XCURSOR_" };
+    const char *eq = strchr(e, '=');
+    if (!eq) return false;
+    size_t n = (size_t)(eq - e);
+    for (const char *v : names) if (strlen(v) == n && !memcmp(e, v, n)) return true;
+    for (const char *p : prefixes) if (!strncmp(e, p, strlen(p))) return true;
+    /* driver choices made for native Linux programs (SDL_VIDEODRIVER=wayland: a Windows SDL fails SDL_Init; GDK_BACKEND=x11):
+     * dropped unless the list names a driver Windows has */
+    static const char *const drivers[] = { "SDL_VIDEODRIVER", "SDL_VIDEO_DRIVER", "SDL_AUDIODRIVER", "SDL_AUDIO_DRIVER", "GDK_BACKEND" };
+    static const char *const win_drivers[] = { "windows", "win32", "wasapi", "directsound", "winmm", "dummy", "offscreen", "disk", "*" };
+    for (const char *v : drivers) {
+        if (strlen(v) != n || memcmp(e, v, n)) continue;
+        for (const char *t = eq + 1; *t;) {
+            size_t l = strcspn(t, ",");
+            for (const char *w : win_drivers) if (strlen(w) == l && !strncasecmp(t, w, l)) return false;
+            t += l; if (*t) t++;
+        }
+        return true;
+    }
+    return false;
+}
 void tt_init_environment(int argc, char **argv, const char *exe_unix)
 {
     prefix_init();
@@ -960,15 +999,21 @@ void tt_init_environment(int argc, char **argv, const char *exe_unix)
     extern char **environ;
     const char *te = getenv("TITANIA_TEST_ENV");
     const bool test_env = te && !strcmp(te, "1");
+    std::vector<const char *> winenv;
     for (char **e = environ; *e; e++) {
         /* TZ names the host's zone in POSIX/tzdata form ("Europe/Berlin"); Windows programs see that zone
          * through GetTimeZoneInformation, and the CRT would misread the host form as "Eur" at UTC+0 */
         if (!strncmp(*e, "PATH=", 5) || !strncmp(*e, "TEMP=", 5) || !strncmp(*e, "TMP=", 4) || !strncmp(*e, "TZ=", 3)) continue;
+        /* TITANIA_WINENV_<NAME>=v: <NAME>=v for the Windows program, also for a filtered name (QT_SCALE_FACTOR, HOME,
+         * VK_LOADER_DEBUG); set after the defaults below, so it wins over them and over the host's <NAME> */
+        if (!strncmp(*e, "TITANIA_WINENV_", 15) && (*e)[15] && (*e)[15] != '=') winenv.push_back(*e + 15);
         /* Titania's own settings stay in the Linux environment (children inherit that; the runtime reads them with
          * getenv): a Windows program never sees them (bug: GetEnvironmentStrings listed TITANIA_PREFIX, TITANIA_DLL_PATH, ...).
          * TITANIA_SERVICE is the exception: service_marker takes it out of the block right away. The test runner's
          * TITANIA_TEST_ENV=1 keeps them (the tests read their settings with GetEnvironmentVariable). */
         if (!strncmp(*e, "TITANIA_", 8) && strncmp(*e, "TITANIA_SERVICE=", 16) && !test_env) continue;
+        /* the test runner's TITANIA_TEST_ENV=1 keeps these too (tests look for WAYLAND_DISPLAY, XDG_RUNTIME_DIR) */
+        if (!test_env && host_only_var(*e)) continue;
         char *eq = strchr(*e, '=');
         if (!eq) continue;
         char name[256]; snprintf(name, sizeof name, "%.*s", (int)(eq - *e), *e);
@@ -990,6 +1035,15 @@ void tt_init_environment(int argc, char **argv, const char *exe_unix)
     snprintf(buf, sizeof buf, "C:\\users\\%s\\AppData\\Roaming", u); tt_env_set("APPDATA", buf);
     snprintf(buf, sizeof buf, "C:\\users\\%s\\AppData\\Local", u); tt_env_set("LOCALAPPDATA", buf);
     snprintf(buf, sizeof buf, "C:\\users\\%s\\AppData\\Local\\Temp", u); tt_env_set("TEMP", buf); tt_env_set("TMP", buf);
+    /* HOMEDRIVE + HOMEPATH: Windows always sets them; Git for Windows, Ruby, MSYS take them when HOME is not set */
+    tt_env_set("HOMEDRIVE", "C:");
+    snprintf(buf, sizeof buf, "\\users\\%s", u); tt_env_set("HOMEPATH", buf);
+    for (const char *w : winenv) {   /* a CreateProcess child gets its parent's block instead (spawn_environment) */
+        const char *eq = strchr(w, '=');
+        if (!eq) continue;
+        std::string name(w, (size_t)(eq - w));
+        tt_env_set(name.c_str(), eq + 1);
+    }
 
     if (tt_spawn_info) { spawn_environment(); return; }
 
