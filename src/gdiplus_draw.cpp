@@ -1,0 +1,1488 @@
+/*
+ * GDI+ drawing: Graphics (on an HDC, an HWND or a Bitmap), matrices, solid and linear-gradient brushes, pens, fonts,
+ * string formats, DrawImage, DrawString/MeasureString.
+ *
+ * Every operation rasterises into premultiplied BGRA: a 32bppPARGB bitmap directly, any other bitmap through a
+ * converted copy of the touched rectangle, an HDC through a 32 bpp DIB (BitBlt in, composite, BitBlt out, so the DC's
+ * clipping and origin apply). Polygons are scan-converted with exact horizontal and 4x vertical coverage when
+ * antialiased (SmoothingModeAntiAlias / HighQuality), at pixel centres otherwise. Text is rendered by GDI into a coverage
+ * mask and composited with the brush. Not implemented (NotImplemented from the loader's stubs or from here): paths,
+ * regions, hatch/texture/path-gradient brushes, dashed pens and caps, metafiles, rotated clipping and text.
+ */
+#include "gdiplus.h"
+#include <math.h>
+#include <algorithm>
+
+namespace {
+struct RECT_ { LONG left, top, right, bottom; };
+struct LOGFONTW_ { LONG lfHeight, lfWidth, lfEscapement, lfOrientation, lfWeight; BYTE lfItalic, lfUnderline, lfStrikeOut, lfCharSet,
+                   lfOutPrecision, lfClipPrecision, lfQuality, lfPitchAndFamily; WCHAR lfFaceName[32]; };
+struct LOGFONTA_ { LONG lfHeight, lfWidth, lfEscapement, lfOrientation, lfWeight; BYTE lfItalic, lfUnderline, lfStrikeOut, lfCharSet,
+                   lfOutPrecision, lfClipPrecision, lfQuality, lfPitchAndFamily; char lfFaceName[32]; };
+struct TEXTMETRIC_ { LONG tmHeight, tmAscent, tmDescent, tmInternalLeading, tmExternalLeading; BYTE rest[64]; };
+struct BIH { DWORD biSize; LONG biWidth, biHeight; WORD biPlanes, biBitCount; DWORD biCompression, biSizeImage; LONG xppm, yppm; DWORD biClrUsed, biClrImportant; };
+
+struct Gdi {
+    HDC (WINAPI *CreateCompatibleDC)(HDC);
+    HANDLE (WINAPI *CreateDIBSection)(HDC, const void *, UINT, void **, HANDLE, DWORD);
+    HANDLE (WINAPI *SelectObject)(HDC, HANDLE);
+    BOOL (WINAPI *DeleteDC)(HDC);
+    BOOL (WINAPI *DeleteObject)(HANDLE);
+    BOOL (WINAPI *BitBlt)(HDC, int, int, int, int, HDC, int, int, DWORD);
+    int (WINAPI *GetClipBox)(HDC, RECT_ *);
+    int (WINAPI *GetDeviceCaps)(HDC, int);
+    HANDLE (WINAPI *CreateFontIndirectW)(const LOGFONTW_ *);
+    DWORD (WINAPI *SetTextColor)(HDC, DWORD);
+    int (WINAPI *SetBkMode)(HDC, int);
+    int (WINAPI *DrawTextW)(HDC, const WCHAR *, int, RECT_ *, UINT);
+    BOOL (WINAPI *GetTextMetricsW)(HDC, TEXTMETRIC_ *);
+    int (WINAPI *GetTextFaceW)(HDC, int, WCHAR *);
+    HANDLE (WINAPI *GetCurrentObject)(HDC, UINT);
+    int (WINAPI *GetObjectW)(HANDLE, int, void *);
+    BOOL (WINAPI *GdiFlush)(void);
+    HDC (WINAPI *GetDC)(HWND);
+    int (WINAPI *ReleaseDC)(HWND, HDC);
+};
+Gdi G;
+bool gdi_ready;
+const Gdi &gdi()
+{
+    if (__atomic_load_n(&gdi_ready, __ATOMIC_ACQUIRE)) return G;
+#define L(dll, n) G.n = (decltype(G.n))gp_api(dll, #n)
+    L("gdi32", CreateCompatibleDC); L("gdi32", CreateDIBSection); L("gdi32", SelectObject); L("gdi32", DeleteDC);
+    L("gdi32", DeleteObject); L("gdi32", BitBlt); L("gdi32", GetClipBox); L("gdi32", GetDeviceCaps);
+    L("gdi32", CreateFontIndirectW); L("gdi32", SetTextColor); L("gdi32", SetBkMode); L("user32", DrawTextW);
+    L("gdi32", GetTextMetricsW); L("gdi32", GetTextFaceW); L("gdi32", GetCurrentObject); L("gdi32", GetObjectW);
+    L("gdi32", GdiFlush); L("user32", GetDC); L("user32", ReleaseDC);
+#undef L
+    __atomic_store_n(&gdi_ready, true, __ATOMIC_RELEASE);
+    return G;
+}
+const DWORD SRCCOPY = 0x00CC0020;
+
+enum { UnitWorld, UnitDisplay, UnitPixel, UnitPoint, UnitInch, UnitDocument, UnitMillimeter };
+enum { MatrixOrderPrepend, MatrixOrderAppend };
+enum { BrushTypeSolidColor = 0, BrushTypeLinearGradient = 4 };
+enum { WrapModeTile, WrapModeTileFlipX, WrapModeTileFlipY, WrapModeTileFlipXY, WrapModeClamp };
+enum { CompositingModeSourceOver, CompositingModeSourceCopy };
+enum { FillModeAlternate, FillModeWinding };
+
+REAL unit_px(INT unit, REAL dpi)
+{
+    switch (unit) {
+    case UnitPoint: return dpi / 72;
+    case UnitInch: return dpi;
+    case UnitDocument: return dpi / 300;
+    case UnitMillimeter: return dpi / 25.4f;
+    default: return 1;   /* World, Display (a display), Pixel */
+    }
+}
+}
+
+/* p' = (x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5]) */
+struct GpMatrix { REAL m[6] = { 1, 0, 0, 1, 0, 0 }; };
+namespace {
+GpMatrix mul(const GpMatrix &a, const GpMatrix &b)   /* a then b */
+{
+    GpMatrix r;
+    r.m[0] = a.m[0] * b.m[0] + a.m[1] * b.m[2]; r.m[1] = a.m[0] * b.m[1] + a.m[1] * b.m[3];
+    r.m[2] = a.m[2] * b.m[0] + a.m[3] * b.m[2]; r.m[3] = a.m[2] * b.m[1] + a.m[3] * b.m[3];
+    r.m[4] = a.m[4] * b.m[0] + a.m[5] * b.m[2] + b.m[4]; r.m[5] = a.m[4] * b.m[1] + a.m[5] * b.m[3] + b.m[5];
+    return r;
+}
+void apply(GpMatrix &m, const GpMatrix &op, INT order) { m = order == MatrixOrderAppend ? mul(m, op) : mul(op, m); }
+bool invert(const GpMatrix &a, GpMatrix &r)
+{
+    double det = (double)a.m[0] * a.m[3] - (double)a.m[1] * a.m[2];
+    if (!isfinite(det) || fabs(det) < 1e-12) return false;
+    r.m[0] = (REAL)(a.m[3] / det); r.m[1] = (REAL)(-a.m[1] / det); r.m[2] = (REAL)(-a.m[2] / det); r.m[3] = (REAL)(a.m[0] / det);
+    r.m[4] = -(a.m[4] * r.m[0] + a.m[5] * r.m[2]); r.m[5] = -(a.m[4] * r.m[1] + a.m[5] * r.m[3]);
+    return true;
+}
+GpPointF xf(const GpMatrix &m, REAL x, REAL y) { return GpPointF{ x * m.m[0] + y * m.m[2] + m.m[4], x * m.m[1] + y * m.m[3] + m.m[5] }; }
+}
+
+struct GpBrush {
+    INT type = BrushTypeSolidColor;
+    ARGB color = 0, color2 = 0;
+    GpPointF p1{}, p2{};      /* linear gradient: world points of colour 1 and colour 2 */
+    INT wrap = WrapModeTile;
+};
+struct GpPen { REAL width = 1; INT unit = UnitWorld; GpBrush brush; };
+struct GpFontFamily { WCHAR name[32] = {}; };
+struct GpFont { GpFontFamily family; REAL size = 0; INT style = 0, unit = UnitPoint; };
+struct GpStringFormat { INT flags = 0, align = 0, line_align = 0, hotkey = 0, trimming = 1; bool typographic = false; };
+struct GpImageAttributes { bool has_matrix = false; REAL cm[5][5] = {}; INT wrap = WrapModeClamp; };
+
+struct GpState {
+    INT interp = 3 /* Bilinear */, smoothing = 0 /* Default */, compositing = 0,
+        comp_quality = 0, pixel_offset = 0, text_hint = 0, text_contrast = 4, page_unit = UnitDisplay;
+    REAL page_scale = 1;
+    GpMatrix world;
+    bool clipped = false;
+    REAL clip[4] = {};        /* device rect: x0, y0, x1, y1 */
+    INT origin_x = 0, origin_y = 0;
+};
+struct GpGraphics {
+    HDC hdc = nullptr;
+    HWND hwnd = nullptr;      /* GdipCreateFromHWND: hdc came from GetDC */
+    GpBitmap *bmp = nullptr;
+    GpState st;
+    std::vector<std::pair<UINT, GpState>> saved;
+    UINT next_state = 1;
+    REAL dpix = 96, dpiy = 96;
+    /* the HDC staging DIB */
+    HDC memdc = nullptr;
+    HANDLE dib = nullptr, olddib = nullptr;
+    BYTE *dibbits = nullptr;
+    INT dibw = 0, dibh = 0;
+    /* GdipGetDC on a bitmap */
+    HDC outdc = nullptr;
+    HANDLE outdib = nullptr, outold = nullptr;
+    BYTE *outbits = nullptr;
+    UINT outw = 0, outh = 0;      /* the DIB's size: the bitmap's at GetDC time */
+    std::vector<BYTE> outcopy;
+    bool busy = false;
+};
+
+namespace {
+/* world -> device */
+GpMatrix device_matrix(const GpGraphics *g)
+{
+    GpMatrix page;
+    REAL sx = (g->st.page_unit == UnitDisplay || g->st.page_unit == UnitPixel ? 1 : unit_px(g->st.page_unit, g->dpix)) * g->st.page_scale;
+    REAL sy = (g->st.page_unit == UnitDisplay || g->st.page_unit == UnitPixel ? 1 : unit_px(g->st.page_unit, g->dpiy)) * g->st.page_scale;
+    page.m[0] = sx; page.m[3] = sy;
+    return mul(g->st.world, page);
+}
+bool antialias(const GpGraphics *g) { INT s = g->st.smoothing; return s == 2 || s >= 4; }
+/* pixel centres at integer device coordinates unless PixelOffsetModeHalf / HighQuality (GDI+'s default) */
+REAL centre_shift(const GpGraphics *g) { INT p = g->st.pixel_offset; return p == 2 || p == 4 ? 0 : 0.5f; }
+
+/* ---------------------------------------------------------------- surfaces */
+struct Surf { BYTE *p = nullptr; INT stride = 0, x0 = 0, y0 = 0, w = 0, h = 0; std::vector<BYTE> tmp; };
+
+/* clips the device rect [x0,x1) x [y0,y1) to the target and the Graphics clip; false: nothing visible */
+bool clip_rect(GpGraphics *g, INT &x0, INT &y0, INT &x1, INT &y1)
+{
+    if (g->bmp) { x0 = std::max(x0, 0); y0 = std::max(y0, 0); x1 = std::min(x1, (INT)g->bmp->w); y1 = std::min(y1, (INT)g->bmp->h); }
+    else {
+        RECT_ rc;
+        int t = gdi().GetClipBox(g->hdc, &rc);
+        if (t == 1 /* NULLREGION */) return false;
+        if (t > 1) { x0 = std::max(x0, (INT)rc.left); y0 = std::max(y0, (INT)rc.top); x1 = std::min(x1, (INT)rc.right); y1 = std::min(y1, (INT)rc.bottom); }
+    }
+    if (g->st.clipped) {
+        x0 = std::max(x0, (INT)ceilf(g->st.clip[0] - 0.5f)); y0 = std::max(y0, (INT)ceilf(g->st.clip[1] - 0.5f));
+        x1 = std::min(x1, (INT)ceilf(g->st.clip[2] - 0.5f)); y1 = std::min(y1, (INT)ceilf(g->st.clip[3] - 0.5f));
+    }
+    return x0 < x1 && y0 < y1;
+}
+const wic_pf *pf_pbgra() { return wic_pf_find(GUID_WICPixelFormat32bppPBGRA); }
+
+GpStatus surf_begin(GpGraphics *g, INT x0, INT y0, INT x1, INT y1, Surf &s)
+{
+    s.x0 = x0; s.y0 = y0; s.w = x1 - x0; s.h = y1 - y0;
+    if (g->bmp) {
+        GpBitmap *b = g->bmp;
+        if (b->locked) return WrongState;
+        if (b->fmt == PF_32bppPARGB) { s.p = b->bits + (intptr_t)y0 * b->stride + (size_t)x0 * 4; s.stride = b->stride; return Ok; }
+        s.stride = s.w * 4;
+        s.tmp.resize((size_t)s.stride * s.h);
+        s.p = s.tmp.data();
+        return gp_bitmap_read(b, GpRect{ x0, y0, s.w, s.h }, pf_pbgra(), s.p, s.stride);
+    }
+    const Gdi &f = gdi();
+    if (!g->memdc || s.w > g->dibw || s.h > g->dibh) {
+        INT w = std::max(s.w, g->dibw), h = std::max(s.h, g->dibh);
+        BIH bi = { sizeof bi, w, -h, 1, 32, 0, 0, 0, 0, 0, 0 };
+        void *bits = nullptr;
+        HANDLE dib = f.CreateDIBSection(nullptr, &bi, 0, &bits, nullptr, 0);
+        if (!dib || !bits) { if (dib) f.DeleteObject(dib); return OutOfMemory; }
+        if (!g->memdc) g->memdc = f.CreateCompatibleDC(nullptr);
+        if (!g->memdc) { f.DeleteObject(dib); return OutOfMemory; }
+        HANDLE old = f.SelectObject(g->memdc, dib);
+        if (g->dib) f.DeleteObject(g->dib); else g->olddib = old;
+        g->dib = dib; g->dibbits = (BYTE *)bits; g->dibw = w; g->dibh = h;
+    }
+    f.BitBlt(g->memdc, 0, 0, s.w, s.h, g->hdc, x0, y0, SRCCOPY);
+    f.GdiFlush();
+    s.p = g->dibbits; s.stride = g->dibw * 4;
+    for (INT y = 0; y < s.h; y++) { BYTE *r = s.p + (size_t)y * s.stride; for (INT x = 0; x < s.w; x++) r[x * 4 + 3] = 0xff; }   /* a DC is opaque */
+    return Ok;
+}
+GpStatus surf_end(GpGraphics *g, Surf &s)
+{
+    if (g->bmp) {
+        if (g->bmp->fmt != PF_32bppPARGB) return gp_bitmap_write(g->bmp, GpRect{ s.x0, s.y0, s.w, s.h }, pf_pbgra(), s.p, s.stride);
+        g->bmp->dirty();
+        return Ok;
+    }
+    gdi().BitBlt(g->hdc, s.x0, s.y0, s.w, s.h, g->memdc, 0, 0, SRCCOPY);
+    return Ok;
+}
+
+/* ---------------------------------------------------------------- paint sources */
+inline uint32_t premul(ARGB c)
+{
+    uint32_t a = c >> 24;
+    auto m = [a](uint32_t v) { return (v * a + 127) / 255; };
+    return a << 24 | m((c >> 16) & 0xff) << 16 | m((c >> 8) & 0xff) << 8 | m(c & 0xff);
+}
+inline void blend(BYTE *d, uint32_t s, UINT cov /* 0..256 */, bool copy)
+{
+    UINT sb = s & 0xff, sg = (s >> 8) & 0xff, sr = (s >> 16) & 0xff, sa = s >> 24;
+    if (cov < 256) { sb = sb * cov >> 8; sg = sg * cov >> 8; sr = sr * cov >> 8; sa = sa * cov >> 8; }
+    if (copy) {
+        /* SourceCopy: the coverage interpolates between the destination and the source */
+        UINT k = 256 - cov;
+        d[0] = (BYTE)(sb + (d[0] * k >> 8)); d[1] = (BYTE)(sg + (d[1] * k >> 8)); d[2] = (BYTE)(sr + (d[2] * k >> 8)); d[3] = (BYTE)(sa + (d[3] * k >> 8));
+        return;
+    }
+    if (sa == 255) { d[0] = (BYTE)sb; d[1] = (BYTE)sg; d[2] = (BYTE)sr; d[3] = 255; return; }
+    UINT ia = 255 - sa;
+    d[0] = (BYTE)(sb + (d[0] * ia + 127) / 255); d[1] = (BYTE)(sg + (d[1] * ia + 127) / 255);
+    d[2] = (BYTE)(sr + (d[2] * ia + 127) / 255); d[3] = (BYTE)(sa + (d[3] * ia + 127) / 255);
+}
+
+struct Paint {
+    const GpBrush *b;
+    uint32_t solid;
+    /* gradient: t = (x * gx + y * gy + g0) in device pixel centres */
+    REAL gx = 0, gy = 0, g0 = 0;
+    uint32_t c1 = 0, c2 = 0;
+    Paint(const GpBrush *br, const GpMatrix &dm) : b(br), solid(premul(br->color))
+    {
+        if (b->type != BrushTypeLinearGradient) return;
+        GpPointF a = xf(dm, b->p1.X, b->p1.Y), e = xf(dm, b->p2.X, b->p2.Y);
+        REAL dx = e.X - a.X, dy = e.Y - a.Y, l2 = dx * dx + dy * dy;
+        if (l2 > 0) { gx = dx / l2; gy = dy / l2; g0 = -(a.X * gx + a.Y * gy); }
+        c1 = b->color; c2 = b->color2;
+    }
+    uint32_t at(INT x, INT y) const
+    {
+        if (b->type != BrushTypeLinearGradient) return solid;
+        REAL t = (x + 0.5f) * gx + (y + 0.5f) * gy + g0;
+        REAL f = t - floorf(t);
+        if (b->wrap == WrapModeTileFlipX || b->wrap == WrapModeTileFlipXY) { if (((long)floorf(t)) & 1) f = 1 - f; }
+        else if (b->wrap == WrapModeClamp) f = t < 0 ? 0 : t > 1 ? 1 : t;
+        UINT k = (UINT)(f * 256);
+        if (k > 256) k = 256;
+        auto lerp = [k](uint32_t p, uint32_t q, int sh) { return ((((p >> sh) & 0xff) * (256 - k) + ((q >> sh) & 0xff) * k) >> 8) << sh; };
+        return premul(lerp(c1, c2, 0) | lerp(c1, c2, 8) | lerp(c1, c2, 16) | lerp(c1, c2, 24));
+    }
+};
+
+/* ---------------------------------------------------------------- polygon fill */
+struct Edge { REAL x0, y0, x1, y1; int dir; };
+typedef std::vector<GpPointF> Poly;
+
+GpStatus fill_polys(GpGraphics *g, const std::vector<Poly> &polys, bool winding, const GpBrush *brush)
+{
+    if (g->busy) return ObjectBusy;
+    REAL sh = centre_shift(g);
+    std::vector<Edge> edges;
+    REAL minx = INFINITY, miny = INFINITY, maxx = -INFINITY, maxy = -INFINITY;
+    for (const Poly &p : polys) {
+        for (size_t i = 0; i < p.size(); i++) {
+            const GpPointF &a = p[i], &b = p[(i + 1) % p.size()];
+            if (!isfinite(a.X) || !isfinite(a.Y)) return InvalidParameter;   /* Windows: an overflow, nothing drawn */
+            minx = std::min(minx, a.X + sh); maxx = std::max(maxx, a.X + sh); miny = std::min(miny, a.Y + sh); maxy = std::max(maxy, a.Y + sh);
+            if (a.Y == b.Y) continue;
+            edges.push_back(a.Y < b.Y ? Edge{ a.X + sh, a.Y + sh, b.X + sh, b.Y + sh, 1 } : Edge{ b.X + sh, b.Y + sh, a.X + sh, a.Y + sh, -1 });
+        }
+    }
+    if (edges.empty()) return Ok;
+    auto clampi = [](REAL v) { return v < -1e8f ? (INT)-100000000 : v > 1e8f ? (INT)100000000 : (INT)floorf(v); };
+    INT x0 = clampi(minx), y0 = clampi(miny), x1 = clampi(maxx) + 1, y1 = clampi(maxy) + 1;
+    if (!clip_rect(g, x0, y0, x1, y1)) return Ok;
+    Surf s;
+    GpStatus st = surf_begin(g, x0, y0, x1, y1, s);
+    if (st != Ok) return st;
+    bool aa = antialias(g), copy = g->st.compositing == CompositingModeSourceCopy;
+    Paint paint(brush, device_matrix(g));
+    INT w = x1 - x0;
+    std::vector<REAL> cov(w + 1);
+    std::vector<std::pair<REAL, int>> xs;
+    int nsub = aa ? 4 : 1;
+    REAL wsub = 1.0f / nsub;
+    /* an active-edge list: the edges sorted by their top, entering when the sample line reaches it and leaving below
+     * their bottom, so a scanline costs its crossing edges, not all of them (a long polyline's stroke has thousands) */
+    std::sort(edges.begin(), edges.end(), [](const Edge &a, const Edge &b) { return a.y0 < b.y0; });
+    std::vector<const Edge *> active;
+    size_t next = 0;
+    for (INT y = y0; y < y1; y++) {
+        std::fill(cov.begin(), cov.end(), 0.f);
+        bool any = false;
+        for (int k = 0; k < nsub; k++) {
+            REAL sy = aa ? y + (k + 0.5f) * wsub : y + 0.5f;   /* increases monotonically */
+            while (next < edges.size() && edges[next].y0 <= sy) active.push_back(&edges[next++]);
+            size_t keep = 0;
+            for (const Edge *e : active)
+                if (sy < e->y1) active[keep++] = e;
+            active.resize(keep);
+            xs.clear();
+            for (const Edge *e : active) xs.push_back({ e->x0 + (sy - e->y0) * (e->x1 - e->x0) / (e->y1 - e->y0), e->dir });
+            if (xs.size() < 2) continue;
+            std::sort(xs.begin(), xs.end(), [](const std::pair<REAL, int> &a, const std::pair<REAL, int> &b) { return a.first < b.first; });
+            int wind = 0;
+            for (size_t i = 0; i + 1 < xs.size(); i++) {
+                wind += winding ? xs[i].second : 1;
+                bool in = winding ? wind != 0 : (wind & 1);
+                if (!in) continue;
+                REAL a = std::max(xs[i].first, (REAL)x0), b = std::min(xs[i + 1].first, (REAL)x1);
+                if (a >= b) continue;
+                any = true;
+                if (!aa) {
+                    INT pa = (INT)ceilf(a - 0.5f), pb = (INT)ceilf(b - 0.5f);
+                    for (INT px = std::max(pa, x0); px < std::min(pb, x1); px++) cov[px - x0] = 1;
+                    continue;
+                }
+                INT ia = (INT)floorf(a), ib = (INT)floorf(b);
+                if (ia == ib) { cov[ia - x0] += (b - a) * wsub; continue; }
+                cov[ia - x0] += (ia + 1 - a) * wsub;
+                for (INT px = ia + 1; px < ib; px++) cov[px - x0] += wsub;
+                if (ib < x1) cov[ib - x0] += (b - ib) * wsub;
+            }
+        }
+        if (!any) continue;
+        BYTE *row = s.p + (size_t)(y - y0) * s.stride;
+        for (INT x = 0; x < w; x++) {
+            if (cov[x] <= 0) continue;
+            UINT c = (UINT)(std::min(cov[x], 1.f) * 256 + 0.5f);
+            if (c) blend(row + x * 4, paint.at(x + x0, y), c, copy);
+        }
+    }
+    return surf_end(g, s);
+}
+
+Poly rect_poly(const GpMatrix &m, REAL x, REAL y, REAL w, REAL h)
+{
+    return Poly{ xf(m, x, y), xf(m, x + w, y), xf(m, x + w, y + h), xf(m, x, y + h) };
+}
+Poly ellipse_poly(const GpMatrix &m, REAL x, REAL y, REAL w, REAL h)
+{
+    GpPointF c = xf(m, x + w / 2, y + h / 2), e = xf(m, x + w, y + h);
+    REAL r = fabsf(e.X - c.X) + fabsf(e.Y - c.Y);
+    int n = std::clamp((int)(r * 2), 16, 1024);
+    Poly p(n);
+    for (int i = 0; i < n; i++) {
+        double t = 2 * M_PI * i / n;
+        p[i] = xf(m, x + w / 2 + (REAL)(w / 2 * cos(t)), y + h / 2 + (REAL)(h / 2 * sin(t)));
+    }
+    return p;
+}
+REAL pen_width(const GpGraphics *g, const GpPen *pen, const GpMatrix &dm)
+{
+    REAL scale = sqrtf(fabsf(dm.m[0] * dm.m[3] - dm.m[1] * dm.m[2]));
+    REAL w = pen->unit == UnitWorld ? pen->width * scale : pen->width * unit_px(pen->unit, g->dpix);
+    return w < 1 ? 1 : w;   /* GDI+: a pen is at least one device pixel wide */
+}
+/* a segment as a quad of width w, ends extended by ext (joins) */
+Poly seg_quad(GpPointF a, GpPointF b, REAL w, REAL ext_a, REAL ext_b)
+{
+    REAL dx = b.X - a.X, dy = b.Y - a.Y, l = sqrtf(dx * dx + dy * dy);
+    if (l == 0) { dx = 1; dy = 0; l = 1; }
+    dx /= l; dy /= l;
+    REAL nx = -dy * w / 2, ny = dx * w / 2;
+    a.X -= dx * ext_a; a.Y -= dy * ext_a; b.X += dx * ext_b; b.Y += dy * ext_b;
+    Poly q{ { a.X + nx, a.Y + ny }, { b.X + nx, b.Y + ny }, { b.X - nx, b.Y - ny }, { a.X - nx, a.Y - ny } };
+    /* one orientation for every quad: overlapping quads add up under the winding rule instead of cancelling */
+    REAL area = 0;
+    for (int i = 0; i < 4; i++) area += q[i].X * q[(i + 1) % 4].Y - q[(i + 1) % 4].X * q[i].Y;
+    if (area < 0) std::reverse(q.begin(), q.end());
+    return q;
+}
+GpStatus stroke(GpGraphics *g, const GpPen *pen, const GpPointF *pts, INT n, bool closed)
+{
+    GpMatrix dm = device_matrix(g);
+    REAL w = pen_width(g, pen, dm);
+    std::vector<GpPointF> d(n);
+    for (INT i = 0; i < n; i++) d[i] = xf(dm, pts[i].X, pts[i].Y);
+    std::vector<Poly> quads;
+    INT segs = closed ? n : n - 1;
+    for (INT i = 0; i < segs; i++) {
+        bool first = !closed && i == 0, last = !closed && i == segs - 1;
+        quads.push_back(seg_quad(d[i], d[(i + 1) % n], w, first ? 0 : w / 2, last ? 0 : w / 2));
+    }
+    return fill_polys(g, quads, true, &pen->brush);
+}
+/* rectangle and ellipse outlines: the ring between the shape grown and shrunk by half the pen (exact corners) */
+GpStatus stroke_ring(GpGraphics *g, const GpPen *pen, REAL x, REAL y, REAL w, REAL h, bool ellipse)
+{
+    GpMatrix dm = device_matrix(g);
+    REAL scale = sqrtf(fabsf(dm.m[0] * dm.m[3] - dm.m[1] * dm.m[2]));
+    REAL hw = pen_width(g, pen, dm) / 2 / (scale > 0 ? scale : 1);   /* half the pen in world units */
+    auto shape = ellipse ? ellipse_poly : rect_poly;
+    std::vector<Poly> ring{ shape(dm, x - hw, y - hw, w + 2 * hw, h + 2 * hw) };
+    if (w > 2 * hw && h > 2 * hw) ring.push_back(shape(dm, x + hw, y + hw, w - 2 * hw, h - 2 * hw));
+    return fill_polys(g, ring, false, &pen->brush);
+}
+}
+
+/* ================================================================== graphics objects */
+namespace {
+GpGraphics *new_hdc_graphics(HDC hdc)
+{
+    GpGraphics *g = new GpGraphics();
+    g->hdc = hdc;
+    const Gdi &f = gdi();
+    INT dx = f.GetDeviceCaps(hdc, 88 /* LOGPIXELSX */), dy = f.GetDeviceCaps(hdc, 90 /* LOGPIXELSY */);
+    g->dpix = dx > 0 ? (REAL)dx : 96; g->dpiy = dy > 0 ? (REAL)dy : 96;
+    return g;
+}
+}
+static WINAPI GpStatus tt_GdipCreateFromHDC(HDC hdc, GpGraphics **out)
+{
+    if (!out) return InvalidParameter;
+    if (!hdc) return OutOfMemory;   /* Windows */
+    *out = new_hdc_graphics(hdc);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipCreateFromHDC2(HDC hdc, HANDLE dev, GpGraphics **out) { (void)dev; return tt_GdipCreateFromHDC(hdc, out); }
+static WINAPI GpStatus tt_GdipCreateFromHWND(HWND hwnd, GpGraphics **out)
+{
+    if (!out) return InvalidParameter;
+    HDC dc = gdi().GetDC(hwnd);
+    if (!dc) return OutOfMemory;
+    GpGraphics *g = new_hdc_graphics(dc);
+    g->hwnd = hwnd ? hwnd : (HWND)-1;   /* a GetDC(NULL) screen DC is released too */
+    *out = g;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetImageGraphicsContext(GpImage *img, GpGraphics **out)
+{
+    if (!img || !out) return InvalidParameter;
+    GpBitmap *b = (GpBitmap *)img;
+    if (b->fmt & 0x10000) return OutOfMemory;   /* Windows: no Graphics on an indexed bitmap */
+    if (!wic_can_convert(b->pf, pf_pbgra()) || !wic_can_convert(pf_pbgra(), b->pf)) return NotImplemented;
+    GpGraphics *g = new GpGraphics();
+    g->bmp = b; g->dpix = b->dpix; g->dpiy = b->dpiy;
+    g->st.page_unit = UnitDisplay;
+    *out = g;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipCreateBitmapFromGraphics(INT w, INT h, GpGraphics *g, GpBitmap **out)
+{
+    if (!g || !out || w <= 0 || h <= 0) return InvalidParameter;
+    GpStatus st = gp_bitmap_new((UINT)w, (UINT)h, PF_32bppPARGB, out);
+    if (st == Ok) { (*out)->dpix = g->dpix; (*out)->dpiy = g->dpiy; }
+    return st;
+}
+static WINAPI GpStatus tt_GdipDeleteGraphics(GpGraphics *g)
+{
+    if (!g) return InvalidParameter;
+    const Gdi &f = gdi();
+    if (g->memdc) { f.SelectObject(g->memdc, g->olddib); f.DeleteDC(g->memdc); }
+    if (g->dib) f.DeleteObject(g->dib);
+    if (g->outdc) { f.SelectObject(g->outdc, g->outold); f.DeleteDC(g->outdc); f.DeleteObject(g->outdib); }
+    if (g->hwnd) f.ReleaseDC(g->hwnd == (HWND)-1 ? nullptr : g->hwnd, g->hdc);
+    if (g->bmp) g->bmp->busy = 0;
+    delete g;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetDC(GpGraphics *g, HDC *out)
+{
+    if (!g || !out) return InvalidParameter;
+    if (g->busy) return ObjectBusy;
+    if (g->hdc) { *out = g->hdc; g->busy = true; return Ok; }
+    /* a bitmap: a DIB copy of it; GdipReleaseDC writes back what GDI changed (opaque, as GDI draws) */
+    GpBitmap *b = g->bmp;
+    if (b->locked) return WrongState;
+    const Gdi &f = gdi();
+    BIH bi = { sizeof bi, (LONG)b->w, -(LONG)b->h, 1, 32, 0, 0, 0, 0, 0, 0 };
+    void *bits = nullptr;
+    HANDLE dib = f.CreateDIBSection(nullptr, &bi, 0, &bits, nullptr, 0);
+    HDC dc = dib ? f.CreateCompatibleDC(nullptr) : nullptr;
+    if (!dc) { if (dib) f.DeleteObject(dib); return OutOfMemory; }
+    if (gp_bitmap_read(b, GpRect{ 0, 0, (INT)b->w, (INT)b->h }, pf_pbgra(), (BYTE *)bits, (INT)b->w * 4) != Ok) { f.DeleteDC(dc); f.DeleteObject(dib); return OutOfMemory; }
+    g->outcopy.assign((BYTE *)bits, (BYTE *)bits + (size_t)b->w * b->h * 4);
+    g->outold = f.SelectObject(dc, dib);
+    g->outdc = dc; g->outdib = dib; g->outbits = (BYTE *)bits; g->outw = b->w; g->outh = b->h;
+    g->busy = true; b->busy = 1;
+    *out = dc;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipReleaseDC(GpGraphics *g, HDC dc)
+{
+    if (!g || !dc) return InvalidParameter;
+    if (!g->busy || (g->hdc ? dc != g->hdc : dc != g->outdc)) return InvalidParameter;
+    g->busy = false;
+    if (g->hdc) return Ok;
+    const Gdi &f = gdi();
+    f.GdiFlush();
+    GpBitmap *b = g->bmp;
+    GpStatus st = Ok;
+    /* the DIB has the bitmap's size at GetDC time; a bitmap that changed size since (it should not: SelectActiveFrame
+     * is ObjectBusy meanwhile) gets no write-back rather than a copy past either buffer */
+    if (b->w == g->outw && b->h == g->outh) {
+        size_t n = (size_t)g->outw * g->outh;
+        for (size_t i = 0; i < n; i++)
+            if (memcmp(g->outbits + i * 4, g->outcopy.data() + i * 4, 4)) g->outbits[i * 4 + 3] = 0xff;
+        st = gp_bitmap_write(b, GpRect{ 0, 0, (INT)b->w, (INT)b->h }, pf_pbgra(), g->outbits, (INT)b->w * 4);
+    }
+    f.SelectObject(g->outdc, g->outold); f.DeleteDC(g->outdc); f.DeleteObject(g->outdib);
+    g->outdc = nullptr; g->outdib = nullptr; g->outbits = nullptr; g->outcopy.clear();
+    b->busy = 0;
+    return st;
+}
+static WINAPI GpStatus tt_GdipFlush(GpGraphics *g, INT) { if (!g) return InvalidParameter; if (g->busy) return ObjectBusy; gdi().GdiFlush(); return Ok; }
+
+/* ---------------------------------------------------------------- state */
+#define GP_GET(name, field) \
+    static WINAPI GpStatus tt_Gdip##name(GpGraphics *g, INT *v) { if (!g || !v) return InvalidParameter; if (g->busy) return ObjectBusy; *v = g->st.field; return Ok; }
+GP_GET(GetInterpolationMode, interp)
+GP_GET(GetSmoothingMode, smoothing)
+GP_GET(GetCompositingMode, compositing)
+GP_GET(GetCompositingQuality, comp_quality)
+GP_GET(GetPixelOffsetMode, pixel_offset)
+GP_GET(GetTextRenderingHint, text_hint)
+GP_GET(GetPageUnit, page_unit)
+static WINAPI GpStatus tt_GdipGetTextContrast(GpGraphics *g, UINT *v) { if (!g || !v) return InvalidParameter; *v = (UINT)g->st.text_contrast; return Ok; }
+static GpStatus set_state(GpGraphics *g, INT v, INT lo, INT hi, INT &field)
+{
+    if (!g || v < lo || v > hi) return InvalidParameter;
+    if (g->busy) return ObjectBusy;
+    field = v;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipSetInterpolationMode(GpGraphics *g, INT v)
+{
+    /* Windows: Default and LowQuality are Bilinear, HighQuality is HighQualityBicubic */
+    if (v == 0 || v == 1) v = 3; else if (v == 2) v = 7;
+    return set_state(g, v, 3, 7, g ? g->st.interp : v);
+}
+static WINAPI GpStatus tt_GdipSetSmoothingMode(GpGraphics *g, INT v) { return set_state(g, v, 0, 6, g ? g->st.smoothing : v); }
+static WINAPI GpStatus tt_GdipSetCompositingMode(GpGraphics *g, INT v) { return set_state(g, v, 0, 1, g ? g->st.compositing : v); }
+static WINAPI GpStatus tt_GdipSetCompositingQuality(GpGraphics *g, INT v) { return set_state(g, v, 0, 4, g ? g->st.comp_quality : v); }
+static WINAPI GpStatus tt_GdipSetPixelOffsetMode(GpGraphics *g, INT v) { return set_state(g, v, 0, 4, g ? g->st.pixel_offset : v); }
+static WINAPI GpStatus tt_GdipSetTextRenderingHint(GpGraphics *g, INT v) { return set_state(g, v, 0, 5, g ? g->st.text_hint : v); }
+static WINAPI GpStatus tt_GdipSetTextContrast(GpGraphics *g, UINT v)
+{
+    if (!g || v > 12) return InvalidParameter;
+    if (g->busy) return ObjectBusy;
+    g->st.text_contrast = (INT)v;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipSetPageUnit(GpGraphics *g, INT v) { return set_state(g, v, 1, 6, g ? g->st.page_unit : v); }
+static WINAPI GpStatus tt_GdipSetPageScale(GpGraphics *g, REAL v)
+{
+    if (!g || !(v > 0) || v > 1e9f) return InvalidParameter;
+    if (g->busy) return ObjectBusy;
+    g->st.page_scale = v;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetPageScale(GpGraphics *g, REAL *v) { if (!g || !v) return InvalidParameter; *v = g->st.page_scale; return Ok; }
+static WINAPI GpStatus tt_GdipGetDpiX(GpGraphics *g, REAL *v) { if (!g || !v) return InvalidParameter; *v = g->dpix; return Ok; }
+static WINAPI GpStatus tt_GdipGetDpiY(GpGraphics *g, REAL *v) { if (!g || !v) return InvalidParameter; *v = g->dpiy; return Ok; }
+static WINAPI GpStatus tt_GdipSetRenderingOrigin(GpGraphics *g, INT x, INT y) { if (!g) return InvalidParameter; g->st.origin_x = x; g->st.origin_y = y; return Ok; }
+static WINAPI GpStatus tt_GdipGetRenderingOrigin(GpGraphics *g, INT *x, INT *y) { if (!g || !x || !y) return InvalidParameter; *x = g->st.origin_x; *y = g->st.origin_y; return Ok; }
+static WINAPI GpStatus tt_GdipSaveGraphics(GpGraphics *g, UINT *state)
+{
+    if (!g || !state) return InvalidParameter;
+    *state = g->next_state++;
+    g->saved.push_back({ *state, g->st });
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipRestoreGraphics(GpGraphics *g, UINT state)
+{
+    if (!g) return InvalidParameter;
+    for (size_t i = g->saved.size(); i-- > 0;)
+        if (g->saved[i].first == state) { g->st = g->saved[i].second; g->saved.resize(i); return Ok; }
+    return Ok;   /* Windows: an unknown state is ignored */
+}
+
+/* ---------------------------------------------------------------- transforms */
+static WINAPI GpStatus tt_GdipCreateMatrix(GpMatrix **out) { if (!out) return InvalidParameter; *out = new GpMatrix(); return Ok; }
+static WINAPI GpStatus tt_GdipCreateMatrix2(REAL a, REAL b, REAL c, REAL d, REAL e, REAL f, GpMatrix **out)
+{
+    if (!out) return InvalidParameter;
+    GpMatrix *m = new GpMatrix();
+    REAL v[6] = { a, b, c, d, e, f };
+    memcpy(m->m, v, sizeof v);
+    *out = m;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipCloneMatrix(GpMatrix *m, GpMatrix **out) { if (!m || !out) return InvalidParameter; *out = new GpMatrix(*m); return Ok; }
+static WINAPI GpStatus tt_GdipDeleteMatrix(GpMatrix *m) { if (!m) return InvalidParameter; delete m; return Ok; }
+static WINAPI GpStatus tt_GdipGetMatrixElements(const GpMatrix *m, REAL *out) { if (!m || !out) return InvalidParameter; memcpy(out, m->m, sizeof m->m); return Ok; }
+static WINAPI GpStatus tt_GdipSetMatrixElements(GpMatrix *m, REAL a, REAL b, REAL c, REAL d, REAL e, REAL f)
+{
+    if (!m) return InvalidParameter;
+    REAL v[6] = { a, b, c, d, e, f };
+    memcpy(m->m, v, sizeof v);
+    return Ok;
+}
+static bool order_ok(INT o) { return o == MatrixOrderPrepend || o == MatrixOrderAppend; }
+static GpMatrix translation(REAL x, REAL y) { GpMatrix t; t.m[4] = x; t.m[5] = y; return t; }
+static GpMatrix scaling(REAL x, REAL y) { GpMatrix t; t.m[0] = x; t.m[3] = y; return t; }
+static GpMatrix rotation(REAL deg)
+{
+    GpMatrix t;
+    double r = deg * M_PI / 180, c = cos(r), s = sin(r);
+    if (fabs(c) < 1e-7) c = 0;
+    if (fabs(s) < 1e-7) s = 0;
+    t.m[0] = (REAL)c; t.m[1] = (REAL)s; t.m[2] = (REAL)-s; t.m[3] = (REAL)c;
+    return t;
+}
+static WINAPI GpStatus tt_GdipMultiplyMatrix(GpMatrix *m, const GpMatrix *m2, INT order)
+{
+    if (!m || !m2 || !order_ok(order)) return InvalidParameter;
+    apply(*m, *m2, order);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipTranslateMatrix(GpMatrix *m, REAL x, REAL y, INT order) { if (!m || !order_ok(order)) return InvalidParameter; apply(*m, translation(x, y), order); return Ok; }
+static WINAPI GpStatus tt_GdipScaleMatrix(GpMatrix *m, REAL x, REAL y, INT order) { if (!m || !order_ok(order)) return InvalidParameter; apply(*m, scaling(x, y), order); return Ok; }
+static WINAPI GpStatus tt_GdipRotateMatrix(GpMatrix *m, REAL a, INT order) { if (!m || !order_ok(order)) return InvalidParameter; apply(*m, rotation(a), order); return Ok; }
+static WINAPI GpStatus tt_GdipInvertMatrix(GpMatrix *m)
+{
+    if (!m) return InvalidParameter;
+    GpMatrix r;
+    if (!invert(*m, r)) return InvalidParameter;
+    *m = r;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipIsMatrixIdentity(const GpMatrix *m, BOOL *r)
+{
+    if (!m || !r) return InvalidParameter;
+    static const REAL id[6] = { 1, 0, 0, 1, 0, 0 };
+    *r = !memcmp(m->m, id, sizeof id);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipTransformMatrixPoints(const GpMatrix *m, GpPointF *pts, INT n)
+{
+    if (!m || !pts || n <= 0) return InvalidParameter;
+    for (INT i = 0; i < n; i++) pts[i] = xf(*m, pts[i].X, pts[i].Y);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipSetWorldTransform(GpGraphics *g, const GpMatrix *m) { if (!g || !m) return InvalidParameter; if (g->busy) return ObjectBusy; g->st.world = *m; return Ok; }
+static WINAPI GpStatus tt_GdipGetWorldTransform(GpGraphics *g, GpMatrix *m) { if (!g || !m) return InvalidParameter; if (g->busy) return ObjectBusy; *m = g->st.world; return Ok; }
+static WINAPI GpStatus tt_GdipResetWorldTransform(GpGraphics *g) { if (!g) return InvalidParameter; if (g->busy) return ObjectBusy; g->st.world = GpMatrix(); return Ok; }
+static WINAPI GpStatus tt_GdipTranslateWorldTransform(GpGraphics *g, REAL x, REAL y, INT order) { if (!g || !order_ok(order)) return InvalidParameter; apply(g->st.world, translation(x, y), order); return Ok; }
+static WINAPI GpStatus tt_GdipScaleWorldTransform(GpGraphics *g, REAL x, REAL y, INT order) { if (!g || !order_ok(order)) return InvalidParameter; apply(g->st.world, scaling(x, y), order); return Ok; }
+static WINAPI GpStatus tt_GdipRotateWorldTransform(GpGraphics *g, REAL a, INT order) { if (!g || !order_ok(order)) return InvalidParameter; apply(g->st.world, rotation(a), order); return Ok; }
+static WINAPI GpStatus tt_GdipMultiplyWorldTransform(GpGraphics *g, const GpMatrix *m, INT order) { if (!g || !m || !order_ok(order)) return InvalidParameter; apply(g->st.world, *m, order); return Ok; }
+
+/* ---------------------------------------------------------------- clipping (rectangles) */
+static WINAPI GpStatus tt_GdipSetClipRect(GpGraphics *g, REAL x, REAL y, REAL w, REAL h, INT mode)
+{
+    if (!g || mode < 0 || mode > 5) return InvalidParameter;
+    if (g->busy) return ObjectBusy;
+    if (mode != 0 /* Replace */ && mode != 1 /* Intersect */) return NotImplemented;   /* union/xor/exclude need regions */
+    GpMatrix dm = device_matrix(g);
+    if (dm.m[1] != 0 || dm.m[2] != 0) return NotImplemented;   /* a rotated clip is a region */
+    if (w < 0) { x += w; w = -w; }
+    if (h < 0) { y += h; h = -h; }
+    GpPointF a = xf(dm, x, y), b = xf(dm, x + w, y + h);
+    REAL c[4] = { std::min(a.X, b.X), std::min(a.Y, b.Y), std::max(a.X, b.X), std::max(a.Y, b.Y) };
+    REAL sh = centre_shift(g);
+    for (REAL &v : c) v += sh;
+    if (mode == 1 && g->st.clipped) {
+        c[0] = std::max(c[0], g->st.clip[0]); c[1] = std::max(c[1], g->st.clip[1]);
+        c[2] = std::min(c[2], g->st.clip[2]); c[3] = std::min(c[3], g->st.clip[3]);
+        if (c[2] < c[0]) c[2] = c[0];
+        if (c[3] < c[1]) c[3] = c[1];
+    }
+    memcpy(g->st.clip, c, sizeof c);
+    g->st.clipped = true;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipSetClipRectI(GpGraphics *g, INT x, INT y, INT w, INT h, INT mode) { return tt_GdipSetClipRect(g, (REAL)x, (REAL)y, (REAL)w, (REAL)h, mode); }
+static WINAPI GpStatus tt_GdipResetClip(GpGraphics *g) { if (!g) return InvalidParameter; if (g->busy) return ObjectBusy; g->st.clipped = false; return Ok; }
+
+/* ---------------------------------------------------------------- brushes and pens */
+static WINAPI GpStatus tt_GdipCreateSolidFill(ARGB c, GpBrush **out) { if (!out) return InvalidParameter; GpBrush *b = new GpBrush(); b->color = c; *out = b; return Ok; }
+static WINAPI GpStatus tt_GdipGetSolidFillColor(GpBrush *b, ARGB *c) { if (!b || !c || b->type != BrushTypeSolidColor) return InvalidParameter; *c = b->color; return Ok; }
+static WINAPI GpStatus tt_GdipSetSolidFillColor(GpBrush *b, ARGB c) { if (!b || b->type != BrushTypeSolidColor) return InvalidParameter; b->color = c; return Ok; }
+static WINAPI GpStatus tt_GdipGetBrushType(GpBrush *b, INT *t) { if (!b || !t) return InvalidParameter; *t = b->type; return Ok; }
+static WINAPI GpStatus tt_GdipCloneBrush(GpBrush *b, GpBrush **out) { if (!b || !out) return InvalidParameter; *out = new GpBrush(*b); return Ok; }
+static WINAPI GpStatus tt_GdipDeleteBrush(GpBrush *b) { if (!b) return InvalidParameter; delete b; return Ok; }
+static WINAPI GpStatus tt_GdipCreateLineBrush(const GpPointF *p1, const GpPointF *p2, ARGB c1, ARGB c2, INT wrap, GpBrush **out)
+{
+    if (!p1 || !p2 || !out || wrap < 0 || wrap > WrapModeClamp) return InvalidParameter;
+    if (wrap == WrapModeClamp) return InvalidParameter;   /* Windows: a gradient brush cannot clamp */
+    if (p1->X == p2->X && p1->Y == p2->Y) return OutOfMemory;   /* Windows */
+    GpBrush *b = new GpBrush();
+    b->type = BrushTypeLinearGradient; b->p1 = *p1; b->p2 = *p2; b->color = c1; b->color2 = c2; b->wrap = wrap;
+    *out = b;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipCreateLineBrushI(const GpPoint *p1, const GpPoint *p2, ARGB c1, ARGB c2, INT wrap, GpBrush **out)
+{
+    if (!p1 || !p2) return InvalidParameter;
+    GpPointF a = { (REAL)p1->X, (REAL)p1->Y }, b = { (REAL)p2->X, (REAL)p2->Y };
+    return tt_GdipCreateLineBrush(&a, &b, c1, c2, wrap, out);
+}
+/* LinearGradientMode: Horizontal 0, Vertical 1, ForwardDiagonal 2, BackwardDiagonal 3 */
+static WINAPI GpStatus tt_GdipCreateLineBrushFromRect(const GpRectF *r, ARGB c1, ARGB c2, INT mode, INT wrap, GpBrush **out)
+{
+    if (!r || !out || mode < 0 || mode > 3 || !r->Width || !r->Height) return InvalidParameter;
+    GpPointF a = { r->X, r->Y }, b;
+    switch (mode) {
+    case 0: b = { r->X + r->Width, r->Y }; break;
+    case 1: b = { r->X, r->Y + r->Height }; break;
+    case 2: b = { r->X + r->Width, r->Y + r->Height }; break;   /* ForwardDiagonal: top left to bottom right */
+    default: a = { r->X + r->Width, r->Y }; b = { r->X, r->Y + r->Height }; break;   /* BackwardDiagonal */
+    }
+    return tt_GdipCreateLineBrush(&a, &b, c1, c2, wrap, out);
+}
+static WINAPI GpStatus tt_GdipCreateLineBrushFromRectI(const GpRect *r, ARGB c1, ARGB c2, INT mode, INT wrap, GpBrush **out)
+{
+    if (!r) return InvalidParameter;
+    GpRectF f = { (REAL)r->X, (REAL)r->Y, (REAL)r->Width, (REAL)r->Height };
+    return tt_GdipCreateLineBrushFromRect(&f, c1, c2, mode, wrap, out);
+}
+static WINAPI GpStatus tt_GdipGetLineColors(GpBrush *b, ARGB *c)
+{
+    if (!b || !c || b->type != BrushTypeLinearGradient) return InvalidParameter;
+    c[0] = b->color; c[1] = b->color2;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipSetLineColors(GpBrush *b, ARGB c1, ARGB c2)
+{
+    if (!b || b->type != BrushTypeLinearGradient) return InvalidParameter;
+    b->color = c1; b->color2 = c2;
+    return Ok;
+}
+
+static bool pen_unit_ok(INT u) { return u >= UnitWorld && u <= UnitMillimeter && u != UnitDisplay; }
+static WINAPI GpStatus tt_GdipCreatePen1(ARGB c, REAL w, INT unit, GpPen **out)
+{
+    if (!out || !pen_unit_ok(unit)) return InvalidParameter;
+    GpPen *p = new GpPen();
+    p->width = w; p->unit = unit; p->brush.color = c;
+    *out = p;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipCreatePen2(GpBrush *b, REAL w, INT unit, GpPen **out)
+{
+    if (!b || !out || !pen_unit_ok(unit)) return InvalidParameter;
+    GpPen *p = new GpPen();
+    p->width = w; p->unit = unit; p->brush = *b;
+    *out = p;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipClonePen(GpPen *p, GpPen **out) { if (!p || !out) return InvalidParameter; *out = new GpPen(*p); return Ok; }
+static WINAPI GpStatus tt_GdipDeletePen(GpPen *p) { if (!p) return InvalidParameter; delete p; return Ok; }
+static WINAPI GpStatus tt_GdipGetPenWidth(GpPen *p, REAL *w) { if (!p || !w) return InvalidParameter; *w = p->width; return Ok; }
+static WINAPI GpStatus tt_GdipSetPenWidth(GpPen *p, REAL w) { if (!p) return InvalidParameter; p->width = w; return Ok; }
+static WINAPI GpStatus tt_GdipGetPenUnit(GpPen *p, INT *u) { if (!p || !u) return InvalidParameter; *u = p->unit; return Ok; }
+static WINAPI GpStatus tt_GdipGetPenColor(GpPen *p, ARGB *c) { if (!p || !c) return InvalidParameter; if (p->brush.type != BrushTypeSolidColor) return NotImplemented; *c = p->brush.color; return Ok; }
+static WINAPI GpStatus tt_GdipSetPenColor(GpPen *p, ARGB c) { if (!p) return InvalidParameter; if (p->brush.type != BrushTypeSolidColor) return NotImplemented; p->brush.color = c; return Ok; }
+static WINAPI GpStatus tt_GdipSetPenBrushFill(GpPen *p, GpBrush *b) { if (!p || !b) return InvalidParameter; p->brush = *b; return Ok; }
+static WINAPI GpStatus tt_GdipSetPenDashStyle(GpPen *p, INT s)
+{
+    if (!p || s < 0 || s > 5) return InvalidParameter;
+    return s == 0 ? Ok : NotImplemented;   /* only solid pens are drawn */
+}
+static WINAPI GpStatus tt_GdipGetPenDashStyle(GpPen *p, INT *s) { if (!p || !s) return InvalidParameter; *s = 0; return Ok; }
+
+/* ---------------------------------------------------------------- fills and outlines */
+static GpStatus check(GpGraphics *g, const void *obj) { if (!g || !obj) return InvalidParameter; return g->busy ? ObjectBusy : Ok; }
+static WINAPI GpStatus tt_GdipGraphicsClear(GpGraphics *g, ARGB c)
+{
+    if (!g) return InvalidParameter;
+    if (g->busy) return ObjectBusy;
+    INT x0 = -100000000, y0 = -100000000, x1 = 100000000, y1 = 100000000;
+    if (!g->bmp) {
+        RECT_ rc;
+        if (gdi().GetClipBox(g->hdc, &rc) <= 1) return Ok;
+        x0 = rc.left; y0 = rc.top; x1 = rc.right; y1 = rc.bottom;
+    }
+    if (!clip_rect(g, x0, y0, x1, y1)) return Ok;
+    Surf s;
+    GpStatus st = surf_begin(g, x0, y0, x1, y1, s);
+    if (st != Ok) return st;
+    uint32_t p = premul(c);
+    for (INT y = 0; y < s.h; y++) { uint32_t *r = (uint32_t *)(s.p + (size_t)y * s.stride); for (INT x = 0; x < s.w; x++) r[x] = p; }
+    return surf_end(g, s);
+}
+static WINAPI GpStatus tt_GdipFillRectangle(GpGraphics *g, GpBrush *b, REAL x, REAL y, REAL w, REAL h)
+{
+    GpStatus st = check(g, b);
+    if (st != Ok) return st;
+    if (w <= 0 || h <= 0) return Ok;   /* Windows draws nothing (and reports Ok) */
+    return fill_polys(g, { rect_poly(device_matrix(g), x, y, w, h) }, false, b);
+}
+static WINAPI GpStatus tt_GdipFillRectangleI(GpGraphics *g, GpBrush *b, INT x, INT y, INT w, INT h) { return tt_GdipFillRectangle(g, b, (REAL)x, (REAL)y, (REAL)w, (REAL)h); }
+static WINAPI GpStatus tt_GdipFillRectangles(GpGraphics *g, GpBrush *b, const GpRectF *r, INT n)
+{
+    GpStatus st = check(g, b);
+    if (st != Ok) return st;
+    if (!r || n <= 0) return InvalidParameter;
+    for (INT i = 0; i < n && st == Ok; i++) st = tt_GdipFillRectangle(g, b, r[i].X, r[i].Y, r[i].Width, r[i].Height);
+    return st;
+}
+static WINAPI GpStatus tt_GdipFillRectanglesI(GpGraphics *g, GpBrush *b, const GpRect *r, INT n)
+{
+    GpStatus st = check(g, b);
+    if (st != Ok) return st;
+    if (!r || n <= 0) return InvalidParameter;
+    for (INT i = 0; i < n && st == Ok; i++) st = tt_GdipFillRectangleI(g, b, r[i].X, r[i].Y, r[i].Width, r[i].Height);
+    return st;
+}
+static WINAPI GpStatus tt_GdipFillEllipse(GpGraphics *g, GpBrush *b, REAL x, REAL y, REAL w, REAL h)
+{
+    GpStatus st = check(g, b);
+    if (st != Ok) return st;
+    if (w == 0 || h == 0) return Ok;
+    return fill_polys(g, { ellipse_poly(device_matrix(g), x, y, w, h) }, false, b);
+}
+static WINAPI GpStatus tt_GdipFillEllipseI(GpGraphics *g, GpBrush *b, INT x, INT y, INT w, INT h) { return tt_GdipFillEllipse(g, b, (REAL)x, (REAL)y, (REAL)w, (REAL)h); }
+static WINAPI GpStatus tt_GdipFillPolygon(GpGraphics *g, GpBrush *b, const GpPointF *p, INT n, INT mode)
+{
+    GpStatus st = check(g, b);
+    if (st != Ok) return st;
+    if (!p || n <= 0 || (mode != FillModeAlternate && mode != FillModeWinding)) return InvalidParameter;
+    if (n < 3) return Ok;
+    GpMatrix dm = device_matrix(g);
+    Poly poly(n);
+    for (INT i = 0; i < n; i++) poly[i] = xf(dm, p[i].X, p[i].Y);
+    return fill_polys(g, { poly }, mode == FillModeWinding, b);
+}
+static WINAPI GpStatus tt_GdipFillPolygonI(GpGraphics *g, GpBrush *b, const GpPoint *p, INT n, INT mode)
+{
+    if (!p || n <= 0) return InvalidParameter;
+    std::vector<GpPointF> f(n);
+    for (INT i = 0; i < n; i++) f[i] = { (REAL)p[i].X, (REAL)p[i].Y };
+    return tt_GdipFillPolygon(g, b, f.data(), n, mode);
+}
+static WINAPI GpStatus tt_GdipFillPolygon2(GpGraphics *g, GpBrush *b, const GpPointF *p, INT n) { return tt_GdipFillPolygon(g, b, p, n, FillModeAlternate); }
+static WINAPI GpStatus tt_GdipFillPolygon2I(GpGraphics *g, GpBrush *b, const GpPoint *p, INT n) { return tt_GdipFillPolygonI(g, b, p, n, FillModeAlternate); }
+
+static WINAPI GpStatus tt_GdipDrawLines(GpGraphics *g, GpPen *pen, const GpPointF *p, INT n)
+{
+    GpStatus st = check(g, pen);
+    if (st != Ok) return st;
+    if (!p || n < 2) return InvalidParameter;
+    return stroke(g, pen, p, n, false);
+}
+static WINAPI GpStatus tt_GdipDrawLinesI(GpGraphics *g, GpPen *pen, const GpPoint *p, INT n)
+{
+    if (!p || n < 2) return InvalidParameter;
+    std::vector<GpPointF> f(n);
+    for (INT i = 0; i < n; i++) f[i] = { (REAL)p[i].X, (REAL)p[i].Y };
+    return tt_GdipDrawLines(g, pen, f.data(), n);
+}
+static WINAPI GpStatus tt_GdipDrawLine(GpGraphics *g, GpPen *pen, REAL x1, REAL y1, REAL x2, REAL y2)
+{
+    GpPointF p[2] = { { x1, y1 }, { x2, y2 } };
+    return tt_GdipDrawLines(g, pen, p, 2);
+}
+static WINAPI GpStatus tt_GdipDrawLineI(GpGraphics *g, GpPen *pen, INT x1, INT y1, INT x2, INT y2) { return tt_GdipDrawLine(g, pen, (REAL)x1, (REAL)y1, (REAL)x2, (REAL)y2); }
+static WINAPI GpStatus tt_GdipDrawPolygon(GpGraphics *g, GpPen *pen, const GpPointF *p, INT n)
+{
+    GpStatus st = check(g, pen);
+    if (st != Ok) return st;
+    if (!p || n < 2) return InvalidParameter;
+    return stroke(g, pen, p, n, true);
+}
+static WINAPI GpStatus tt_GdipDrawPolygonI(GpGraphics *g, GpPen *pen, const GpPoint *p, INT n)
+{
+    if (!p || n < 2) return InvalidParameter;
+    std::vector<GpPointF> f(n);
+    for (INT i = 0; i < n; i++) f[i] = { (REAL)p[i].X, (REAL)p[i].Y };
+    return tt_GdipDrawPolygon(g, pen, f.data(), n);
+}
+static WINAPI GpStatus tt_GdipDrawRectangle(GpGraphics *g, GpPen *pen, REAL x, REAL y, REAL w, REAL h)
+{
+    GpStatus st = check(g, pen);
+    if (st != Ok) return st;
+    if (w < 0 || h < 0) return Ok;
+    return stroke_ring(g, pen, x, y, w, h, false);
+}
+static WINAPI GpStatus tt_GdipDrawRectangleI(GpGraphics *g, GpPen *pen, INT x, INT y, INT w, INT h) { return tt_GdipDrawRectangle(g, pen, (REAL)x, (REAL)y, (REAL)w, (REAL)h); }
+static WINAPI GpStatus tt_GdipDrawRectangles(GpGraphics *g, GpPen *pen, const GpRectF *r, INT n)
+{
+    GpStatus st = check(g, pen);
+    if (st != Ok) return st;
+    if (!r || n <= 0) return InvalidParameter;
+    for (INT i = 0; i < n && st == Ok; i++) st = tt_GdipDrawRectangle(g, pen, r[i].X, r[i].Y, r[i].Width, r[i].Height);
+    return st;
+}
+static WINAPI GpStatus tt_GdipDrawRectanglesI(GpGraphics *g, GpPen *pen, const GpRect *r, INT n)
+{
+    GpStatus st = check(g, pen);
+    if (st != Ok) return st;
+    if (!r || n <= 0) return InvalidParameter;
+    for (INT i = 0; i < n && st == Ok; i++) st = tt_GdipDrawRectangleI(g, pen, r[i].X, r[i].Y, r[i].Width, r[i].Height);
+    return st;
+}
+static WINAPI GpStatus tt_GdipDrawEllipse(GpGraphics *g, GpPen *pen, REAL x, REAL y, REAL w, REAL h)
+{
+    GpStatus st = check(g, pen);
+    if (st != Ok) return st;
+    return stroke_ring(g, pen, x, y, w, h, true);
+}
+static WINAPI GpStatus tt_GdipDrawEllipseI(GpGraphics *g, GpPen *pen, INT x, INT y, INT w, INT h) { return tt_GdipDrawEllipse(g, pen, (REAL)x, (REAL)y, (REAL)w, (REAL)h); }
+
+/* ================================================================== images */
+static WINAPI GpStatus tt_GdipCreateImageAttributes(GpImageAttributes **out) { if (!out) return InvalidParameter; *out = new GpImageAttributes(); return Ok; }
+static WINAPI GpStatus tt_GdipCloneImageAttributes(GpImageAttributes *a, GpImageAttributes **out) { if (!a || !out) return InvalidParameter; *out = new GpImageAttributes(*a); return Ok; }
+static WINAPI GpStatus tt_GdipDisposeImageAttributes(GpImageAttributes *a) { if (!a) return InvalidParameter; delete a; return Ok; }
+/* ColorAdjustTypeDefault 0 / Bitmap 1 only; ColorMatrixFlagsDefault 0 */
+static WINAPI GpStatus tt_GdipSetImageAttributesColorMatrix(GpImageAttributes *a, INT type, BOOL enable, const REAL *cm, const REAL *gray, INT flags)
+{
+    (void)gray;
+    if (!a || type < 0 || type > 4 || (enable && !cm)) return InvalidParameter;
+    if (type > 1 || (enable && flags != 0)) return NotImplemented;
+    a->has_matrix = enable;
+    if (enable) memcpy(a->cm, cm, sizeof a->cm);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipSetImageAttributesWrapMode(GpImageAttributes *a, INT wrap, ARGB, BOOL)
+{
+    if (!a || wrap < 0 || wrap > WrapModeClamp) return InvalidParameter;
+    a->wrap = wrap;   /* edges are clamped either way: only the source rectangle is drawn */
+    return Ok;
+}
+
+namespace {
+inline uint32_t color_matrix(uint32_t p, const REAL (*cm)[5])
+{
+    REAL a = (REAL)(p >> 24);
+    REAL in[4] = { 0, 0, 0, a / 255 };
+    if (a > 0) { in[0] = ((p >> 16) & 0xff) / a; in[1] = ((p >> 8) & 0xff) / a; in[2] = (p & 0xff) / a; }
+    REAL out[4];
+    for (int j = 0; j < 4; j++) {
+        REAL v = cm[4][j];
+        for (int i = 0; i < 4; i++) v += in[i] * cm[i][j];
+        out[j] = v < 0 ? 0 : v > 1 ? 1 : v;
+    }
+    UINT oa = (UINT)(out[3] * 255 + 0.5f);
+    auto c = [&](REAL v) { return (UINT)(v * oa + 0.5f); };
+    return oa << 24 | c(out[0]) << 16 | c(out[1]) << 8 | c(out[2]);
+}
+
+/* draws the source rect (sx, sy, sw, sh) of b onto the device parallelogram p0 (top left), p1 (top right), p2 (bottom left) */
+GpStatus draw_image(GpGraphics *g, GpBitmap *b, const GpPointF dp[3], REAL sx, REAL sy, REAL sw, REAL sh, const GpImageAttributes *attr)
+{
+    if (g->busy) return ObjectBusy;
+    if (b->locked) return WrongState;
+    if (sw == 0 || sh == 0) return Ok;
+    /* device -> source: the inverse of the map from source to device */
+    GpMatrix m;
+    m.m[0] = (dp[1].X - dp[0].X) / sw; m.m[1] = (dp[1].Y - dp[0].Y) / sw;
+    m.m[2] = (dp[2].X - dp[0].X) / sh; m.m[3] = (dp[2].Y - dp[0].Y) / sh;
+    m.m[4] = dp[0].X - sx * m.m[0] - sy * m.m[2]; m.m[5] = dp[0].Y - sx * m.m[1] - sy * m.m[3];
+    GpMatrix inv;
+    if (!invert(m, inv)) return Ok;   /* a degenerate destination draws nothing */
+    GpPointF p3 = { dp[1].X + dp[2].X - dp[0].X, dp[1].Y + dp[2].Y - dp[0].Y };
+    REAL minx = std::min({ dp[0].X, dp[1].X, dp[2].X, p3.X }), maxx = std::max({ dp[0].X, dp[1].X, dp[2].X, p3.X });
+    REAL miny = std::min({ dp[0].Y, dp[1].Y, dp[2].Y, p3.Y }), maxy = std::max({ dp[0].Y, dp[1].Y, dp[2].Y, p3.Y });
+    if (!isfinite(minx) || !isfinite(maxx) || !isfinite(miny) || !isfinite(maxy)) return InvalidParameter;
+    auto clampi = [](REAL v) { return v < -1e8f ? (INT)-100000000 : v > 1e8f ? (INT)100000000 : (INT)floorf(v); };
+    INT x0 = clampi(minx), y0 = clampi(miny), x1 = clampi(maxx) + 1, y1 = clampi(maxy) + 1;
+    if (!clip_rect(g, x0, y0, x1, y1)) return Ok;
+    INT ss;
+    const BYTE *src = b->source_pbgra(&ss);
+    if (!src) return OutOfMemory;
+    /* the source rect clipped to the image (GDI+ draws nothing outside it) */
+    REAL u0 = std::max(sx, 0.f), v0 = std::max(sy, 0.f), u1 = std::min(sx + sw, (REAL)b->w), v1 = std::min(sy + sh, (REAL)b->h);
+    if (sw < 0) { u0 = std::max(sx + sw, 0.f); u1 = std::min(sx, (REAL)b->w); }
+    if (sh < 0) { v0 = std::max(sy + sh, 0.f); v1 = std::min(sy, (REAL)b->h); }
+    if (u0 >= u1 || v0 >= v1) return Ok;
+    Surf s;
+    GpStatus st = surf_begin(g, x0, y0, x1, y1, s);
+    if (st != Ok) return st;
+    bool copy = g->st.compositing == CompositingModeSourceCopy;
+    bool nearest = g->st.interp == 5 /* NearestNeighbor */;
+    bool simple = !attr || !attr->has_matrix;
+    INT iw = (INT)b->w, ih = (INT)b->h;
+    for (INT y = y0; y < y1; y++) {
+        BYTE *row = s.p + (size_t)(y - y0) * s.stride;
+        REAL cx = x0 + 0.5f, cy = y + 0.5f;
+        REAL u = cx * inv.m[0] + cy * inv.m[2] + inv.m[4], v = cx * inv.m[1] + cy * inv.m[3] + inv.m[5];
+        for (INT x = x0; x < x1; x++, u += inv.m[0], v += inv.m[1]) {
+            if (u < u0 || u >= u1 || v < v0 || v >= v1) continue;
+            uint32_t p;
+            if (nearest || (m.m[0] == 1 && m.m[3] == 1 && m.m[1] == 0 && m.m[2] == 0 && u - floorf(u) == 0.5f && v - floorf(v) == 0.5f)) {
+                p = *(const uint32_t *)(src + (intptr_t)(INT)v * ss + (size_t)(INT)u * 4);
+            } else {
+                /* bilinear, edges clamped to the source rect */
+                REAL fu = u - 0.5f, fv = v - 0.5f;
+                INT ix = (INT)floorf(fu), iy = (INT)floorf(fv);
+                UINT ax = (UINT)((fu - ix) * 256), ay = (UINT)((fv - iy) * 256);
+                INT lo_x = (INT)u0, hi_x = std::min((INT)ceilf(u1) - 1, iw - 1), lo_y = (INT)v0, hi_y = std::min((INT)ceilf(v1) - 1, ih - 1);
+                INT xa = std::clamp(ix, lo_x, hi_x), xb = std::clamp(ix + 1, lo_x, hi_x), ya = std::clamp(iy, lo_y, hi_y), yb = std::clamp(iy + 1, lo_y, hi_y);
+                const BYTE *r0 = src + (intptr_t)ya * ss, *r1 = src + (intptr_t)yb * ss;
+                p = 0;
+                for (int c = 0; c < 32; c += 8) {
+                    UINT t = (((r0[xa * 4 + c / 8] * (256 - ax) + r0[xb * 4 + c / 8] * ax) >> 8) * (256 - ay)
+                            + ((r1[xa * 4 + c / 8] * (256 - ax) + r1[xb * 4 + c / 8] * ax) >> 8) * ay) >> 8;
+                    p |= (t > 255 ? 255 : t) << c;
+                }
+            }
+            if (!simple) p = color_matrix(p, attr->cm);
+            if (copy) *(uint32_t *)(row + (x - x0) * 4) = p;
+            else blend(row + (x - x0) * 4, p, 256, false);
+        }
+    }
+    return surf_end(g, s);
+}
+GpStatus draw_rect(GpGraphics *g, GpImage *img, REAL x, REAL y, REAL w, REAL h, REAL sx, REAL sy, REAL sw, REAL sh, const GpImageAttributes *a)
+{
+    GpMatrix dm = device_matrix(g);
+    GpPointF dp[3] = { xf(dm, x, y), xf(dm, x + w, y), xf(dm, x, y + h) };
+    return draw_image(g, (GpBitmap *)img, dp, sx, sy, sw, sh, a);
+}
+/* an image's size in the Graphics' page units: its physical size (DrawImage at a point honours the DPI) */
+void natural_size(GpGraphics *g, GpBitmap *b, REAL sw, REAL sh, REAL *w, REAL *h)
+{
+    REAL ux = g->st.page_unit == UnitDisplay || g->st.page_unit == UnitPixel ? 1 : unit_px(g->st.page_unit, g->dpix);
+    REAL uy = g->st.page_unit == UnitDisplay || g->st.page_unit == UnitPixel ? 1 : unit_px(g->st.page_unit, g->dpiy);
+    *w = sw * g->dpix / b->dpix / ux / g->st.page_scale;
+    *h = sh * g->dpiy / b->dpiy / uy / g->st.page_scale;
+}
+}
+static WINAPI GpStatus tt_GdipDrawImageRectRect(GpGraphics *g, GpImage *img, REAL x, REAL y, REAL w, REAL h, REAL sx, REAL sy, REAL sw, REAL sh,
+                                                INT unit, const GpImageAttributes *a, void *cb, void *cbdata)
+{
+    (void)cb; (void)cbdata;
+    GpStatus st = check(g, img);
+    if (st != Ok) return st;
+    if (unit != UnitPixel) return NotImplemented;
+    return draw_rect(g, img, x, y, w, h, sx, sy, sw, sh, a);
+}
+static WINAPI GpStatus tt_GdipDrawImageRectRectI(GpGraphics *g, GpImage *img, INT x, INT y, INT w, INT h, INT sx, INT sy, INT sw, INT sh,
+                                                 INT unit, const GpImageAttributes *a, void *cb, void *cbdata)
+{
+    return tt_GdipDrawImageRectRect(g, img, (REAL)x, (REAL)y, (REAL)w, (REAL)h, (REAL)sx, (REAL)sy, (REAL)sw, (REAL)sh, unit, a, cb, cbdata);
+}
+static WINAPI GpStatus tt_GdipDrawImageRect(GpGraphics *g, GpImage *img, REAL x, REAL y, REAL w, REAL h)
+{
+    GpStatus st = check(g, img);
+    if (st != Ok) return st;
+    GpBitmap *b = (GpBitmap *)img;
+    return draw_rect(g, img, x, y, w, h, 0, 0, (REAL)b->w, (REAL)b->h, nullptr);
+}
+static WINAPI GpStatus tt_GdipDrawImageRectI(GpGraphics *g, GpImage *img, INT x, INT y, INT w, INT h) { return tt_GdipDrawImageRect(g, img, (REAL)x, (REAL)y, (REAL)w, (REAL)h); }
+static WINAPI GpStatus tt_GdipDrawImage(GpGraphics *g, GpImage *img, REAL x, REAL y)
+{
+    GpStatus st = check(g, img);
+    if (st != Ok) return st;
+    GpBitmap *b = (GpBitmap *)img;
+    REAL w, h;
+    natural_size(g, b, (REAL)b->w, (REAL)b->h, &w, &h);
+    return draw_rect(g, img, x, y, w, h, 0, 0, (REAL)b->w, (REAL)b->h, nullptr);
+}
+static WINAPI GpStatus tt_GdipDrawImageI(GpGraphics *g, GpImage *img, INT x, INT y) { return tt_GdipDrawImage(g, img, (REAL)x, (REAL)y); }
+static WINAPI GpStatus tt_GdipDrawImagePointRect(GpGraphics *g, GpImage *img, REAL x, REAL y, REAL sx, REAL sy, REAL sw, REAL sh, INT unit)
+{
+    GpStatus st = check(g, img);
+    if (st != Ok) return st;
+    if (unit != UnitPixel) return NotImplemented;
+    REAL w, h;
+    natural_size(g, (GpBitmap *)img, sw, sh, &w, &h);
+    return draw_rect(g, img, x, y, w, h, sx, sy, sw, sh, nullptr);
+}
+static WINAPI GpStatus tt_GdipDrawImagePointRectI(GpGraphics *g, GpImage *img, INT x, INT y, INT sx, INT sy, INT sw, INT sh, INT unit)
+{
+    return tt_GdipDrawImagePointRect(g, img, (REAL)x, (REAL)y, (REAL)sx, (REAL)sy, (REAL)sw, (REAL)sh, unit);
+}
+static WINAPI GpStatus tt_GdipDrawImagePointsRect(GpGraphics *g, GpImage *img, const GpPointF *p, INT n, REAL sx, REAL sy, REAL sw, REAL sh,
+                                                  INT unit, const GpImageAttributes *a, void *cb, void *cbdata)
+{
+    (void)cb; (void)cbdata;
+    GpStatus st = check(g, img);
+    if (st != Ok) return st;
+    if (!p) return InvalidParameter;
+    if (n == 4) return NotImplemented;   /* Windows: perspective is not implemented either */
+    if (n != 3) return InvalidParameter;
+    if (unit != UnitPixel) return NotImplemented;
+    GpMatrix dm = device_matrix(g);
+    GpPointF dp[3] = { xf(dm, p[0].X, p[0].Y), xf(dm, p[1].X, p[1].Y), xf(dm, p[2].X, p[2].Y) };
+    return draw_image(g, (GpBitmap *)img, dp, sx, sy, sw, sh, a);
+}
+static WINAPI GpStatus tt_GdipDrawImagePointsRectI(GpGraphics *g, GpImage *img, const GpPoint *p, INT n, INT sx, INT sy, INT sw, INT sh,
+                                                   INT unit, const GpImageAttributes *a, void *cb, void *cbdata)
+{
+    if (!p || n != 3) return tt_GdipDrawImagePointsRect(g, img, nullptr, p ? n : 0, 0, 0, 0, 0, unit, a, cb, cbdata);
+    GpPointF f[3] = { { (REAL)p[0].X, (REAL)p[0].Y }, { (REAL)p[1].X, (REAL)p[1].Y }, { (REAL)p[2].X, (REAL)p[2].Y } };
+    return tt_GdipDrawImagePointsRect(g, img, f, 3, (REAL)sx, (REAL)sy, (REAL)sw, (REAL)sh, unit, a, cb, cbdata);
+}
+static WINAPI GpStatus tt_GdipDrawImagePoints(GpGraphics *g, GpImage *img, const GpPointF *p, INT n)
+{
+    if (!img) return InvalidParameter;
+    GpBitmap *b = (GpBitmap *)img;
+    return tt_GdipDrawImagePointsRect(g, img, p, n, 0, 0, (REAL)b->w, (REAL)b->h, UnitPixel, nullptr, nullptr, nullptr);
+}
+static WINAPI GpStatus tt_GdipDrawImagePointsI(GpGraphics *g, GpImage *img, const GpPoint *p, INT n)
+{
+    if (!img) return InvalidParameter;
+    GpBitmap *b = (GpBitmap *)img;
+    return tt_GdipDrawImagePointsRectI(g, img, p, n, 0, 0, (INT)b->w, (INT)b->h, UnitPixel, nullptr, nullptr, nullptr);
+}
+
+/* ================================================================== fonts and text */
+namespace {
+HANDLE make_font(const GpFont *f, REAL px, INT quality)
+{
+    LOGFONTW_ lf = {};
+    lf.lfHeight = -(LONG)lrintf(px > 1 ? px : 1);
+    lf.lfWeight = f->style & 1 ? 700 : 400;
+    lf.lfItalic = (f->style & 2) != 0; lf.lfUnderline = (f->style & 4) != 0; lf.lfStrikeOut = (f->style & 8) != 0;
+    lf.lfCharSet = 1 /* DEFAULT_CHARSET */;
+    lf.lfQuality = (BYTE)quality;
+    memcpy(lf.lfFaceName, f->family.name, sizeof lf.lfFaceName);
+    return gdi().CreateFontIndirectW(&lf);
+}
+bool family_exists(const WCHAR *name)
+{
+    const Gdi &f = gdi();
+    LOGFONTW_ lf = {};
+    lf.lfHeight = -12; lf.lfCharSet = 1;
+    size_t n = 0;
+    while (name[n] && n < 31) { lf.lfFaceName[n] = name[n]; n++; }
+    HANDLE font = f.CreateFontIndirectW(&lf);
+    HDC dc = f.CreateCompatibleDC(nullptr);
+    if (!font || !dc) { if (font) f.DeleteObject(font); if (dc) f.DeleteDC(dc); return true; }
+    HANDLE old = f.SelectObject(dc, font);
+    WCHAR face[32] = {};
+    f.GetTextFaceW(dc, 32, face);
+    f.SelectObject(dc, old); f.DeleteObject(font); f.DeleteDC(dc);
+    auto lower = [](WCHAR c) { return c >= 'A' && c <= 'Z' ? (WCHAR)(c + 32) : c; };
+    for (size_t i = 0; i <= n; i++) if (lower(face[i]) != lower(lf.lfFaceName[i])) return false;
+    return true;
+}
+GpFontFamily *new_family(const WCHAR *name)
+{
+    GpFontFamily *f = new GpFontFamily();
+    for (size_t i = 0; i < 31 && name[i]; i++) f->name[i] = name[i];
+    return f;
+}
+}
+static WINAPI GpStatus tt_GdipCreateFontFamilyFromName(const WCHAR *name, void *collection, GpFontFamily **out)
+{
+    (void)collection;
+    if (!name || !out) return InvalidParameter;
+    if (!name[0] || !family_exists(name)) return FontFamilyNotFound;
+    *out = new_family(name);
+    return Ok;
+}
+static GpStatus generic_family(const char *a, const char *b, GpFontFamily **out)
+{
+    if (!out) return InvalidParameter;
+    WCHAR n[32] = {};
+    for (const char *pick : { a, b }) {
+        for (size_t i = 0; i < 31; i++) n[i] = (WCHAR)(unsigned char)pick[i];
+        if (family_exists(n)) break;
+    }
+    *out = new_family(n);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetGenericFontFamilySansSerif(GpFontFamily **out) { return generic_family("Microsoft Sans Serif", "Arial", out); }
+static WINAPI GpStatus tt_GdipGetGenericFontFamilySerif(GpFontFamily **out) { return generic_family("Times New Roman", "Times New Roman", out); }
+static WINAPI GpStatus tt_GdipGetGenericFontFamilyMonospace(GpFontFamily **out) { return generic_family("Courier New", "Courier New", out); }
+static WINAPI GpStatus tt_GdipCloneFontFamily(GpFontFamily *f, GpFontFamily **out) { if (!f || !out) return InvalidParameter; *out = new GpFontFamily(*f); return Ok; }
+static WINAPI GpStatus tt_GdipDeleteFontFamily(GpFontFamily *f) { if (!f) return InvalidParameter; delete f; return Ok; }
+static WINAPI GpStatus tt_GdipGetFamilyName(const GpFontFamily *f, WCHAR *name, WORD lang)
+{
+    (void)lang;
+    if (!f || !name) return InvalidParameter;
+    memcpy(name, f->name, sizeof f->name);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipCreateFont(const GpFontFamily *fam, REAL size, INT style, INT unit, GpFont **out)
+{
+    if (!fam || !out || !(size > 0) || unit == UnitDisplay || unit < UnitWorld || unit > UnitMillimeter) return InvalidParameter;
+    GpFont *f = new GpFont();
+    f->family = *fam; f->size = size; f->style = style; f->unit = unit;
+    *out = f;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipCreateFontFromLogfontW(HDC hdc, const LOGFONTW_ *lf, GpFont **out)
+{
+    if (!hdc || !lf || !out) return InvalidParameter;
+    GpFont *f = new GpFont();
+    memcpy(f->family.name, lf->lfFaceName, sizeof f->family.name);
+    f->family.name[31] = 0;
+    f->size = (REAL)(lf->lfHeight < 0 ? -lf->lfHeight : lf->lfHeight ? lf->lfHeight * 0.85f : 13);   /* positive: the cell height */
+    f->unit = UnitWorld;
+    f->style = (lf->lfWeight >= 600 ? 1 : 0) | (lf->lfItalic ? 2 : 0) | (lf->lfUnderline ? 4 : 0) | (lf->lfStrikeOut ? 8 : 0);
+    *out = f;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipCreateFontFromLogfontA(HDC hdc, const LOGFONTA_ *lf, GpFont **out)
+{
+    if (!hdc || !lf || !out) return InvalidParameter;
+    LOGFONTW_ w;
+    memcpy(&w, lf, offsetof(LOGFONTA_, lfFaceName));
+    for (int i = 0; i < 32; i++) w.lfFaceName[i] = (WCHAR)(unsigned char)lf->lfFaceName[i];
+    w.lfFaceName[31] = 0;
+    return tt_GdipCreateFontFromLogfontW(hdc, &w, out);
+}
+static WINAPI GpStatus tt_GdipCreateFontFromDC(HDC hdc, GpFont **out)
+{
+    if (!hdc || !out) return InvalidParameter;
+    const Gdi &f = gdi();
+    HANDLE font = f.GetCurrentObject(hdc, 6 /* OBJ_FONT */);
+    LOGFONTW_ lf;
+    if (!font || f.GetObjectW(font, sizeof lf, &lf) != (int)sizeof lf) return NotTrueTypeFont;
+    return tt_GdipCreateFontFromLogfontW(hdc, &lf, out);
+}
+static WINAPI GpStatus tt_GdipCloneFont(GpFont *f, GpFont **out) { if (!f || !out) return InvalidParameter; *out = new GpFont(*f); return Ok; }
+static WINAPI GpStatus tt_GdipDeleteFont(GpFont *f) { if (!f) return InvalidParameter; delete f; return Ok; }
+static WINAPI GpStatus tt_GdipGetFontSize(GpFont *f, REAL *s) { if (!f || !s) return InvalidParameter; *s = f->size; return Ok; }
+static WINAPI GpStatus tt_GdipGetFontStyle(GpFont *f, INT *s) { if (!f || !s) return InvalidParameter; *s = f->style; return Ok; }
+static WINAPI GpStatus tt_GdipGetFontUnit(GpFont *f, INT *u) { if (!f || !u) return InvalidParameter; *u = f->unit; return Ok; }
+static WINAPI GpStatus tt_GdipGetFamily(GpFont *f, GpFontFamily **out) { if (!f || !out) return InvalidParameter; *out = new GpFontFamily(f->family); return Ok; }
+
+namespace {
+/* the em size in device pixels and the world -> device scale of the text */
+REAL font_px(const GpGraphics *g, const GpFont *f, REAL *scale)
+{
+    GpMatrix dm = device_matrix(g);
+    REAL sy = sqrtf(dm.m[2] * dm.m[2] + dm.m[3] * dm.m[3]);
+    *scale = sy > 0 ? sy : 1;
+    if (f->unit == UnitWorld) return f->size * *scale;
+    REAL page = sqrtf(g->st.world.m[2] * g->st.world.m[2] + g->st.world.m[3] * g->st.world.m[3]);
+    return f->size * unit_px(f->unit, g->dpiy) * (page > 0 ? page : 1);
+}
+REAL font_px_dc(HDC dc, const GpFont *f)
+{
+    INT dpi = dc ? gdi().GetDeviceCaps(dc, 90) : 96;
+    return f->size * unit_px(f->unit, dpi > 0 ? (REAL)dpi : 96);
+}
+UINT dt_flags(const GpStringFormat *fmt, bool wrap)
+{
+    UINT dt = 0x800 /* DT_NOPREFIX */ | 0x40 /* DT_EXPANDTABS */ | 0x100 /* DT_NOCLIP */;
+    if (fmt) {
+        if (fmt->hotkey == 1) dt &= ~0x800u;
+        else if (fmt->hotkey == 2) dt = (dt & ~0x800u) | 0x100000 /* DT_HIDEPREFIX */;
+        dt |= fmt->align == 1 ? 1 /* DT_CENTER */ : fmt->align == 2 ? 2 /* DT_RIGHT */ : 0;
+        if (fmt->flags & 0x1000 /* StringFormatFlagsNoWrap */) wrap = false;
+    }
+    if (wrap) dt |= 0x10 /* DT_WORDBREAK */;
+    return dt;
+}
+struct TextLayout { REAL x, y, w, h; INT lines; };
+/* a device coordinate kept in INT range before rounding: .NET and launchers pass float.MaxValue (or 1e10) for an
+ * unbounded layout rect, whose block corners and clip edges would overflow (NaN: the low end, never reached) */
+REAL clamp_dev(REAL v) { return v > 1e8f ? 1e8f : v >= -1e8f ? v : -1e8f; }
+bool rect_finite(const GpRectF *r) { return isfinite(r->X) && isfinite(r->Y) && isfinite(r->Width) && isfinite(r->Height); }
+/* lays the text out in device pixels: the text block's position and size inside the layout rect */
+bool layout_text(HDC dc, const WCHAR *s, INT n, REAL lx, REAL ly, REAL lw, REAL lh, REAL em, const GpStringFormat *fmt, UINT *dtf, TextLayout *out)
+{
+    const Gdi &f = gdi();
+    REAL pad = fmt && fmt->typographic ? 0 : em / 6;   /* GDI+'s default formats leave 1/6 em on both sides */
+    bool wrap = lw > 0;
+    *dtf = dt_flags(fmt, wrap);
+    REAL inner = lw > 0 ? std::max(lw - 2 * pad, 1.f) : 0;
+    RECT_ rc = { 0, 0, wrap ? (LONG)lrintf(std::min(inner, (REAL)0x3fffff00)) : 0x3fffffff, 0 };
+    f.DrawTextW(dc, s, n, &rc, *dtf | 0x400 /* DT_CALCRECT */);
+    TEXTMETRIC_ tm = {};
+    f.GetTextMetricsW(dc, &tm);
+    REAL tw = (REAL)(rc.right - rc.left), th = (REAL)(rc.bottom - rc.top);
+    out->lines = tm.tmHeight > 0 ? (INT)((th + tm.tmHeight - 1) / tm.tmHeight) : 1;
+    out->w = tw + 2 * pad; out->h = th;
+    REAL bw = lw > 0 ? lw : out->w;
+    INT align = fmt ? fmt->align : 0, lalign = fmt ? fmt->line_align : 0;
+    out->x = lw > 0 || align == 0 ? lx : align == 1 ? lx - out->w / 2 : lx - out->w;
+    if (lw > 0) out->x = lx + (align == 1 ? (bw - out->w) / 2 : align == 2 ? bw - out->w : 0);
+    out->y = lh > 0 ? ly + (lalign == 1 ? (lh - th) / 2 : lalign == 2 ? lh - th : 0) : ly - (lalign == 1 ? th / 2 : lalign == 2 ? th : 0);
+    return true;
+}
+}
+
+static WINAPI GpStatus tt_GdipDrawString(GpGraphics *g, const WCHAR *s, INT n, const GpFont *font, const GpRectF *rect, const GpStringFormat *fmt, const GpBrush *brush)
+{
+    if (!g || !s || !font || !rect || !brush || !rect_finite(rect)) return InvalidParameter;
+    if (g->busy) return ObjectBusy;
+    if (n == -1) { n = 0; while (s[n]) n++; }
+    if (n < 0) return InvalidParameter;
+    if (!n) return Ok;
+    GpMatrix dm = device_matrix(g);
+    if (dm.m[1] != 0 || dm.m[2] != 0) return NotImplemented;   /* rotated text */
+    REAL scale, em = font_px(g, font, &scale);
+    const Gdi &f = gdi();
+    HDC dc = f.CreateCompatibleDC(nullptr);
+    if (!dc) return OutOfMemory;
+    bool aa = g->st.text_hint != 1 && g->st.text_hint != 2;   /* SingleBitPerPixel(GridFit) are aliased */
+    HANDLE hf = make_font(font, em, aa ? 4 /* ANTIALIASED_QUALITY */ : 3 /* NONANTIALIASED_QUALITY */);
+    HANDLE oldf = f.SelectObject(dc, hf);
+    GpPointF o = xf(dm, rect->X, rect->Y);
+    REAL lw = rect->Width * fabsf(dm.m[0]), lh = rect->Height * fabsf(dm.m[3]);
+    UINT dtf;
+    TextLayout tl;
+    layout_text(dc, s, n, o.X, o.Y, lw, lh, em, fmt, &dtf, &tl);
+    REAL pad = fmt && fmt->typographic ? 0 : em / 6;
+    /* the text block, clipped to the layout rect unless NoClip */
+    INT x0 = (INT)floorf(clamp_dev(tl.x)), y0 = (INT)floorf(clamp_dev(tl.y));
+    INT x1 = (INT)ceilf(clamp_dev(tl.x + tl.w)) + 1, y1 = (INT)ceilf(clamp_dev(tl.y + tl.h)) + 1;
+    bool noclip = fmt && (fmt->flags & 0x4000);
+    if (!noclip && lw > 0 && lh > 0) {
+        x0 = std::max(x0, (INT)floorf(clamp_dev(o.X))); y0 = std::max(y0, (INT)floorf(clamp_dev(o.Y)));
+        x1 = std::min(x1, (INT)ceilf(clamp_dev(o.X + lw))); y1 = std::min(y1, (INT)ceilf(clamp_dev(o.Y + lh)));
+    }
+    GpStatus st = Ok;
+    if (clip_rect(g, x0, y0, x1, y1)) {
+        /* white text on black in a 32 bpp DIB of the visible part: the coverage */
+        INT w = x1 - x0, h = y1 - y0;
+        BIH bi = { sizeof bi, w, -h, 1, 32, 0, 0, 0, 0, 0, 0 };
+        void *bits = nullptr;
+        HANDLE dib = f.CreateDIBSection(nullptr, &bi, 0, &bits, nullptr, 0);
+        if (!dib || !bits) st = OutOfMemory;
+        else {
+            HANDLE oldb = f.SelectObject(dc, dib);
+            f.SetBkMode(dc, 1 /* TRANSPARENT */);
+            f.SetTextColor(dc, 0xffffff);
+            RECT_ rc = { (LONG)lrintf(clamp_dev(tl.x + pad)) - x0, (LONG)lrintf(clamp_dev(tl.y)) - y0, (LONG)lrintf(clamp_dev(tl.x + tl.w - pad)) - x0, (LONG)lrintf(clamp_dev(tl.y + tl.h)) - y0 };
+            if (rc.right <= rc.left) rc.right = rc.left + 1;
+            f.DrawTextW(dc, s, n, &rc, dtf);
+            f.GdiFlush();
+            Surf sf;
+            st = surf_begin(g, x0, y0, x1, y1, sf);
+            if (st == Ok) {
+                Paint paint(brush, dm);
+                bool copy = g->st.compositing == CompositingModeSourceCopy;
+                for (INT y = 0; y < h; y++) {
+                    const BYTE *m = (const BYTE *)bits + (size_t)y * w * 4;
+                    BYTE *row = sf.p + (size_t)y * sf.stride;
+                    for (INT x = 0; x < w; x++) {
+                        UINT c = std::max({ m[x * 4], m[x * 4 + 1], m[x * 4 + 2] });
+                        if (c) blend(row + x * 4, paint.at(x + x0, y + y0), c == 255 ? 256 : c, copy);
+                    }
+                }
+                st = surf_end(g, sf);
+            }
+            f.SelectObject(dc, oldb);
+            f.DeleteObject(dib);
+        }
+    }
+    f.SelectObject(dc, oldf);
+    if (hf) f.DeleteObject(hf);
+    f.DeleteDC(dc);
+    return st;
+}
+
+static WINAPI GpStatus tt_GdipMeasureString(GpGraphics *g, const WCHAR *s, INT n, const GpFont *font, const GpRectF *rect, const GpStringFormat *fmt,
+                                            GpRectF *bounds, INT *fitted, INT *lines)
+{
+    if (!g || !s || !font || !rect || !bounds || !rect_finite(rect)) return InvalidParameter;
+    if (g->busy) return ObjectBusy;
+    if (n == -1) { n = 0; while (s[n]) n++; }
+    if (n < 0) return InvalidParameter;
+    GpMatrix dm = device_matrix(g);
+    if (dm.m[1] != 0 || dm.m[2] != 0) return NotImplemented;
+    REAL scale, em = font_px(g, font, &scale);
+    REAL sx = fabsf(dm.m[0]) > 0 ? fabsf(dm.m[0]) : 1, sy = fabsf(dm.m[3]) > 0 ? fabsf(dm.m[3]) : 1;
+    const Gdi &f = gdi();
+    HDC dc = f.CreateCompatibleDC(nullptr);
+    if (!dc) return OutOfMemory;
+    HANDLE hf = make_font(font, em, 4);
+    HANDLE oldf = f.SelectObject(dc, hf);
+    TextLayout tl = { 0, 0, 0, 0, 0 };
+    UINT dtf;
+    if (n) layout_text(dc, s, n, rect->X * sx, rect->Y * sy, rect->Width * sx, rect->Height * sy, em, fmt, &dtf, &tl);
+    else { tl.x = rect->X * sx; tl.y = rect->Y * sy; }
+    f.SelectObject(dc, oldf);
+    if (hf) f.DeleteObject(hf);
+    f.DeleteDC(dc);
+    *bounds = GpRectF{ tl.x / sx, tl.y / sy, tl.w / sx, tl.h / sy };
+    if (rect->Height > 0 && bounds->Height > rect->Height) bounds->Height = rect->Height;
+    if (fitted) *fitted = n;
+    if (lines) *lines = n ? tl.lines : 0;
+    return Ok;
+}
+
+static WINAPI GpStatus tt_GdipGetFontHeight(const GpFont *font, const GpGraphics *g, REAL *h)
+{
+    if (!font || !h) return InvalidParameter;
+    const Gdi &f = gdi();
+    REAL scale = 1, em = g ? font_px(g, font, &scale) : font_px_dc(nullptr, font);
+    HDC dc = f.CreateCompatibleDC(nullptr);
+    if (!dc) return OutOfMemory;
+    HANDLE hf = make_font(font, em, 4);
+    HANDLE old = f.SelectObject(dc, hf);
+    TEXTMETRIC_ tm = {};
+    f.GetTextMetricsW(dc, &tm);
+    f.SelectObject(dc, old);
+    if (hf) f.DeleteObject(hf);
+    f.DeleteDC(dc);
+    REAL px = (REAL)(tm.tmHeight + tm.tmExternalLeading);
+    *h = px / scale;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetLogFontW(GpFont *font, GpGraphics *g, LOGFONTW_ *lf)
+{
+    if (!font || !g || !lf) return InvalidParameter;
+    REAL scale, em = font_px(g, font, &scale);
+    memset(lf, 0, sizeof *lf);
+    lf->lfHeight = -(LONG)lrintf(em);
+    lf->lfWeight = font->style & 1 ? 700 : 400;
+    lf->lfItalic = (font->style & 2) != 0; lf->lfUnderline = (font->style & 4) != 0; lf->lfStrikeOut = (font->style & 8) != 0;
+    lf->lfCharSet = 1;
+    memcpy(lf->lfFaceName, font->family.name, sizeof lf->lfFaceName);
+    return Ok;
+}
+
+/* ---------------------------------------------------------------- string formats */
+static WINAPI GpStatus tt_GdipCreateStringFormat(INT flags, WORD lang, GpStringFormat **out)
+{
+    (void)lang;
+    if (!out) return InvalidParameter;
+    GpStringFormat *f = new GpStringFormat();
+    f->flags = flags;
+    *out = f;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipStringFormatGetGenericDefault(GpStringFormat **out) { return tt_GdipCreateStringFormat(0, 0, out); }
+static WINAPI GpStatus tt_GdipStringFormatGetGenericTypographic(GpStringFormat **out)
+{
+    if (!out) return InvalidParameter;
+    GpStringFormat *f = new GpStringFormat();
+    f->flags = 0x4000 | 0x2000 | 0x4;   /* NoClip | LineLimit | NoFitBlackBox */
+    f->trimming = 0;
+    f->typographic = true;
+    *out = f;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipCloneStringFormat(const GpStringFormat *f, GpStringFormat **out) { if (!f || !out) return InvalidParameter; *out = new GpStringFormat(*f); return Ok; }
+static WINAPI GpStatus tt_GdipDeleteStringFormat(GpStringFormat *f) { if (!f) return InvalidParameter; delete f; return Ok; }
+static WINAPI GpStatus tt_GdipSetStringFormatAlign(GpStringFormat *f, INT a) { if (!f || a < 0 || a > 2) return InvalidParameter; f->align = a; return Ok; }
+static WINAPI GpStatus tt_GdipGetStringFormatAlign(GpStringFormat *f, INT *a) { if (!f || !a) return InvalidParameter; *a = f->align; return Ok; }
+static WINAPI GpStatus tt_GdipSetStringFormatLineAlign(GpStringFormat *f, INT a) { if (!f || a < 0 || a > 2) return InvalidParameter; f->line_align = a; return Ok; }
+static WINAPI GpStatus tt_GdipGetStringFormatLineAlign(GpStringFormat *f, INT *a) { if (!f || !a) return InvalidParameter; *a = f->line_align; return Ok; }
+static WINAPI GpStatus tt_GdipSetStringFormatFlags(GpStringFormat *f, INT v) { if (!f) return InvalidParameter; f->flags = v; return Ok; }
+static WINAPI GpStatus tt_GdipGetStringFormatFlags(GpStringFormat *f, INT *v) { if (!f || !v) return InvalidParameter; *v = f->flags; return Ok; }
+static WINAPI GpStatus tt_GdipSetStringFormatHotkeyPrefix(GpStringFormat *f, INT v) { if (!f || v < 0 || v > 2) return InvalidParameter; f->hotkey = v; return Ok; }
+static WINAPI GpStatus tt_GdipGetStringFormatHotkeyPrefix(GpStringFormat *f, INT *v) { if (!f || !v) return InvalidParameter; *v = f->hotkey; return Ok; }
+static WINAPI GpStatus tt_GdipSetStringFormatTrimming(GpStringFormat *f, INT v) { if (!f || v < 0 || v > 5) return InvalidParameter; f->trimming = v; return Ok; }
+static WINAPI GpStatus tt_GdipGetStringFormatTrimming(GpStringFormat *f, INT *v) { if (!f || !v) return InvalidParameter; *v = f->trimming; return Ok; }
+
+TT_EXPORTS("gdiplus", gdiplus_draw,
+    TT_X(GdipCreateFromHDC), TT_X(GdipCreateFromHDC2), TT_X(GdipCreateFromHWND), { "GdipCreateFromHWNDICM", (void *)tt_GdipCreateFromHWND },
+    TT_X(GdipGetImageGraphicsContext), TT_X(GdipCreateBitmapFromGraphics), TT_X(GdipDeleteGraphics), TT_X(GdipGetDC), TT_X(GdipReleaseDC), TT_X(GdipFlush),
+    TT_X(GdipGetInterpolationMode), TT_X(GdipSetInterpolationMode), TT_X(GdipGetSmoothingMode), TT_X(GdipSetSmoothingMode),
+    TT_X(GdipGetCompositingMode), TT_X(GdipSetCompositingMode), TT_X(GdipGetCompositingQuality), TT_X(GdipSetCompositingQuality),
+    TT_X(GdipGetPixelOffsetMode), TT_X(GdipSetPixelOffsetMode), TT_X(GdipGetTextRenderingHint), TT_X(GdipSetTextRenderingHint),
+    TT_X(GdipGetTextContrast), TT_X(GdipSetTextContrast), TT_X(GdipGetPageUnit), TT_X(GdipSetPageUnit), TT_X(GdipGetPageScale), TT_X(GdipSetPageScale),
+    TT_X(GdipGetDpiX), TT_X(GdipGetDpiY), TT_X(GdipSetRenderingOrigin), TT_X(GdipGetRenderingOrigin), TT_X(GdipSaveGraphics), TT_X(GdipRestoreGraphics),
+    TT_X(GdipCreateMatrix), TT_X(GdipCreateMatrix2), TT_X(GdipCloneMatrix), TT_X(GdipDeleteMatrix), TT_X(GdipGetMatrixElements), TT_X(GdipSetMatrixElements),
+    TT_X(GdipMultiplyMatrix), TT_X(GdipTranslateMatrix), TT_X(GdipScaleMatrix), TT_X(GdipRotateMatrix), TT_X(GdipInvertMatrix), TT_X(GdipIsMatrixIdentity),
+    TT_X(GdipTransformMatrixPoints), TT_X(GdipSetWorldTransform), TT_X(GdipGetWorldTransform), TT_X(GdipResetWorldTransform),
+    TT_X(GdipTranslateWorldTransform), TT_X(GdipScaleWorldTransform), TT_X(GdipRotateWorldTransform), TT_X(GdipMultiplyWorldTransform),
+    TT_X(GdipSetClipRect), TT_X(GdipSetClipRectI), TT_X(GdipResetClip),
+    TT_X(GdipCreateSolidFill), TT_X(GdipGetSolidFillColor), TT_X(GdipSetSolidFillColor), TT_X(GdipGetBrushType), TT_X(GdipCloneBrush), TT_X(GdipDeleteBrush),
+    TT_X(GdipCreateLineBrush), TT_X(GdipCreateLineBrushI), TT_X(GdipCreateLineBrushFromRect), TT_X(GdipCreateLineBrushFromRectI),
+    TT_X(GdipGetLineColors), TT_X(GdipSetLineColors),
+    TT_X(GdipCreatePen1), TT_X(GdipCreatePen2), TT_X(GdipClonePen), TT_X(GdipDeletePen), TT_X(GdipGetPenWidth), TT_X(GdipSetPenWidth), TT_X(GdipGetPenUnit),
+    TT_X(GdipGetPenColor), TT_X(GdipSetPenColor), TT_X(GdipSetPenBrushFill), TT_X(GdipSetPenDashStyle), TT_X(GdipGetPenDashStyle),
+    TT_X(GdipGraphicsClear), TT_X(GdipFillRectangle), TT_X(GdipFillRectangleI), TT_X(GdipFillRectangles), TT_X(GdipFillRectanglesI),
+    TT_X(GdipFillEllipse), TT_X(GdipFillEllipseI), TT_X(GdipFillPolygon), TT_X(GdipFillPolygonI), TT_X(GdipFillPolygon2), TT_X(GdipFillPolygon2I),
+    TT_X(GdipDrawLine), TT_X(GdipDrawLineI), TT_X(GdipDrawLines), TT_X(GdipDrawLinesI), TT_X(GdipDrawPolygon), TT_X(GdipDrawPolygonI),
+    TT_X(GdipDrawRectangle), TT_X(GdipDrawRectangleI), TT_X(GdipDrawRectangles), TT_X(GdipDrawRectanglesI), TT_X(GdipDrawEllipse), TT_X(GdipDrawEllipseI),
+    TT_X(GdipCreateImageAttributes), TT_X(GdipCloneImageAttributes), TT_X(GdipDisposeImageAttributes), TT_X(GdipSetImageAttributesColorMatrix),
+    TT_X(GdipSetImageAttributesWrapMode),
+    TT_X(GdipDrawImage), TT_X(GdipDrawImageI), TT_X(GdipDrawImageRect), TT_X(GdipDrawImageRectI), TT_X(GdipDrawImageRectRect), TT_X(GdipDrawImageRectRectI),
+    TT_X(GdipDrawImagePointRect), TT_X(GdipDrawImagePointRectI), TT_X(GdipDrawImagePoints), TT_X(GdipDrawImagePointsI),
+    TT_X(GdipDrawImagePointsRect), TT_X(GdipDrawImagePointsRectI),
+    TT_X(GdipCreateFontFamilyFromName), TT_X(GdipGetGenericFontFamilySansSerif), TT_X(GdipGetGenericFontFamilySerif), TT_X(GdipGetGenericFontFamilyMonospace),
+    TT_X(GdipCloneFontFamily), TT_X(GdipDeleteFontFamily), TT_X(GdipGetFamilyName), TT_X(GdipCreateFont), TT_X(GdipCreateFontFromLogfontW),
+    TT_X(GdipCreateFontFromLogfontA), TT_X(GdipCreateFontFromDC), TT_X(GdipCloneFont), TT_X(GdipDeleteFont), TT_X(GdipGetFontSize), TT_X(GdipGetFontStyle),
+    TT_X(GdipGetFontUnit), TT_X(GdipGetFamily), TT_X(GdipGetFontHeight), TT_X(GdipGetLogFontW), TT_X(GdipDrawString), TT_X(GdipMeasureString),
+    TT_X(GdipCreateStringFormat), TT_X(GdipStringFormatGetGenericDefault), TT_X(GdipStringFormatGetGenericTypographic), TT_X(GdipCloneStringFormat),
+    TT_X(GdipDeleteStringFormat), TT_X(GdipSetStringFormatAlign), TT_X(GdipGetStringFormatAlign), TT_X(GdipSetStringFormatLineAlign),
+    TT_X(GdipGetStringFormatLineAlign), TT_X(GdipSetStringFormatFlags), TT_X(GdipGetStringFormatFlags), TT_X(GdipSetStringFormatHotkeyPrefix),
+    TT_X(GdipGetStringFormatHotkeyPrefix), TT_X(GdipSetStringFormatTrimming), TT_X(GdipGetStringFormatTrimming))

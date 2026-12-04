@@ -530,6 +530,10 @@ DW_HB=0; PATH=$PATH:/sbin:/usr/sbin ldconfig -p 2>/dev/null | grep -qF "$hb_pat"
 run "dwrite (system collection, names, matching, faces, tables, loaders, outlines, rasterization, GDI interop, text analyzer, shaping, typography, layouts)" "DWRITE OK" env TITANIA_STRICT=1 TITANIA_TEST_HARFBUZZ=$DW_HB ../titania dwrite.exe
 run "dwrite without HarfBuzz (the cmap shaper)" "DWRITE OK" env TITANIA_STRICT=1 TITANIA_DWRITE_NO_HARFBUZZ=1 ../titania dwrite.exe
 run "wic (windowscodecs: factory, streams, palettes, bitmaps, converter exactness, scaler/clipper/flip, PNG/BMP/JPEG round trips, GIF/ICO/TIFF/DDS, metadata queries, component infos)" "WIC OK" env TITANIA_STRICT=1 ../titania wic.exe
+run "gdiplus (startup, PNG/BMP/JPEG decode from strict streams and files, LockBits, drawing to bitmaps and DIB HDCs, text, codecs, save round trips, NotImplemented stubs)" "GDIPLUS OK" env TITANIA_GDIPLUS=builtin ../titania gdiplus.exe
+run "gdiplus order: Wine's/Proton's PE gdiplus first (TITANIA_WINE_DLLS)" "GDIPLUS ORDER 42" env TITANIA_WINE_DLLS="$PWD/$T/gdiplus_wine" ../titania gdiplus_order.exe
+run "gdiplus order: TITANIA_GDIPLUS=builtin forces the builtin" "GDIPLUS ORDER 0" env TITANIA_GDIPLUS=builtin TITANIA_WINE_DLLS="$PWD/$T/gdiplus_wine" ../titania gdiplus_order.exe
+run "gdiplus order: the builtin without a Wine gdiplus" "GDIPLUS ORDER 0" env TITANIA_WINE_DLLS="$PWD/$T/gdiplus_none" ../titania gdiplus_order.exe
 run "comctl32 (control classes, subclass chains, image lists, ordinals, list view and header, tree view, progress bar, status bar, trackbar, up-down, hot key, tooltips, masked image lists, toolbar, tab control, property sheets and wizards, label editing, insert marks, SysLink, DPA/DSA)" "COMCTL32 OK" env TITANIA_STRICT=1 ../titania comctl32.exe
 run "user32 resources, menus, accelerators, clipboard, SendNotifyMessage/SendMessageCallback across threads, RegisterHotKey/WM_HOTKEY" "USER32EXT OK" ../titania user32ext.exe
 run "ANSI entry points and MFC imports (CharUpperBuffA, DrawState, GrayString, DDE lParams, ...)" "ANSICOMPAT OK" ../titania ansicompat.exe

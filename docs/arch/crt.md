@@ -171,7 +171,7 @@ server (`src/msi_remote.cpp`). Status (real installer, sandboxed): the install t
 custom actions fail (`CO_E_OBJNOTCONNECTED`, the framework runs without native images, everything is
 jitted), `lodctr.exe` and `mofcomp.exe` are missing (performance counters, WMI: not needed to run). Hello
 world starts in about 110 ms (both architectures); console, globalization, `System.Security.Cryptography`
-(SHA-2, AES, CNG, RSA), sockets, file IO and WinForms (with Wine's PE `gdiplus.dll`) run on x64 and x86.
+(SHA-2, AES, CNG, RSA), sockets, file IO and WinForms (with Wine's PE `gdiplus.dll`, which the loader prefers to the builtin, docs/IMPORT_GAPS.md) run on x64 and x86.
 Open: `HttpListener` (needs the http.sys request queue: `HttpCreateServerSession` and the rest of
 `httpapi`), the 64-bit `csc.exe /platform:x86` (`CS1577`, the 32-bit `csc.exe` works), .NET 3.5 SP1
 (`dotnetfx35.exe`: its packages are RTM `.msi`s plus `.msp` patches, which Titania's `msiexec` cannot apply

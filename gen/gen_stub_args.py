@@ -30,7 +30,8 @@ any_re = re.compile(r'^\s*(?:\d+|@)\s+(\w+)\s+((?:-\S+\s+)*)([\w$@?]+)\s*(?:\(([
 def builtin_dlls():
     src = open('src/loader_builtin.cpp').read()
     a = src.index('builtins[] = {')
-    return set(re.findall(r'\{ "([\w.\-]+)", "', src[a:src.index('};', a)]))
+    # + the fallback builtins whose missing exports need a stub kind (builtin_group: gdiplus returns GpStatus)
+    return set(re.findall(r'\{ "([\w.\-]+)", "', src[a:src.index('};', a)])) | {'gdiplus'}
 
 
 def implemented_names():

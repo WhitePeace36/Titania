@@ -134,8 +134,20 @@ winspool 14/15 (EnumPrintersW, GetPrinterW, DeviceCapabilitiesW, #203), comdlg32
 dnsapi 3/7, mfplat 7/7 + mf 2/7 (DXGI device manager, device sources), mpr 9/6, msimg32
 GradientFill 1/6, iphlpapi 8/6, winmm 13/4, usp10 7/4, cfgmgr32 1/5.
 
-DLLs not served at all that corpus binaries import: gdiplus (from Wine's PE build when present;
-it needs gdi32's metafile functions), mscoree (managed assemblies only), winusb, bthprops.cpl,
+gdiplus (topic 230): Wine's/Proton's PE gdiplus.dll first when one is installed, else Titania's builtin
+(`src/gdiplus*.cpp`: images through WIC, LockBits, codecs and saving, Graphics on HDC/HWND/bitmap, solid and
+linear brushes, solid pens, rectangles/ellipses/polygons/lines, DrawImage, DrawString/MeasureString, matrices,
+rectangle clips); `TITANIA_GDIPLUS=builtin` forces the builtin. Its other exports return NotImplemented. Before
+the default flips to the builtin (System.Drawing/WinForms need most of this): paths (GdipCreatePath, Add*,
+Fill/DrawPath, rounded rectangles, path iterators, widen/flatten); regions and clipping (GdipCreateRegion*,
+SetClipRegion/Path/Hrgn, GetClip/GetClipBounds/GetVisibleClipBounds, IsVisible*, union/xor/exclude, rotated clips);
+arcs, pies, beziers, curves; hatch, texture and path-gradient brushes, line-brush blends; pen dashes, caps, joins,
+pen transforms; text: rotated text, DrawDriverString, MeasureCharacterRanges, installed/private font collections,
+family metrics (GetEmHeight, GetCellAscent/Descent, GetLineSpacing); images: property items (EXIF, GIF frame
+delays), GIF frame composition, ImageRotateFlip, GetThumbnail, SaveAdd, GIF/TIFF encoders, 48/64 bpp, CMYK,
+ImageAttributes beyond the colour matrix; metafiles (EMF/WMF); GdipTransformPoints and the GDI+ 1.1 effects.
+
+DLLs not served at all that corpus binaries import: mscoree (managed assemblies only), winusb, bthprops.cpl,
 ndfapi, fontsub, tbs, msdmo, imagehlp (steamclient),
 bluetoothapis, mantle32/64 (GameOverlayRenderer, delay-loaded).
 mmdevapi (`ActivateAudioInterfaceAsync`) is a builtin. quartz and qedit (DirectShow) are builtins since G6; amstream is not served yet (needs ddraw).
