@@ -23,9 +23,9 @@ import fnmatch, os, re, subprocess, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WIDE = 12          # a header included by more source files than this is a core header: FULL
 MAX_RE = 100000    # longer selections run FULL (an environment string is at most 128 KiB)
-CALLS = r'(?:^|[\s;&|(])(run|run_dxvk|remote_test)\s+"((?:[^"\\]|\\.)*)"'
+CALLS = r'(?:^|[\s;&|(])(run|run_serial|run_dxvk|remote_test)\s+"((?:[^"\\]|\\.)*)"'
 SKIPS = r'(?:^|[\s;&|(])(?:skip|kwin_missing)\s+(?:"((?:[^"\\]|\\.)*)"|(\w+))'
-STOP = re.compile(r'\s*(run|run_dxvk|remote_test|skip|fi|done|else|elif|esac|if|for|while|#|\}|\w+=)')
+STOP = re.compile(r'\s*(run|run_serial|run_dxvk|remote_test|par_group|par_flush|par_defer|par_serial_begin|par_serial_end|skip|fi|done|else|elif|esac|if|for|while|#|\}|\w+=)')
 REFS = re.compile(r'[\w.+-]+\.(?:exe|dll|so)\b|(?:\.\./\.\./)?tests/[\w.-]+|(?:\.\./\.\./)?gen/[\w.-]+')
 IDENT = re.compile(r'[A-Za-z_]\w*')
 
@@ -83,7 +83,7 @@ def parse_runner(text):
                 and not re.search(CALLS, lines[end + 1]):
             end += 1
         cmd = '\n'.join(lines[i:end + 1])
-        if m.group(1) != 'run':   # remote_test: the helper's own command
+        if m.group(1) not in ('run', 'run_serial'):   # remote_test: the helper's own command
             cmd += '\n' + '\n'.join(funcs.get(m.group(1), []))
         entries.append({'name': unquote(m.group(2)), 'start': i + 1, 'end': end + 1, 'cmd': cmd})
     return entries, labels

@@ -2,6 +2,10 @@
 # Use every CPU core unless the caller chose: an explicit -jN / -j / -l (also inherited by
 # sub-makes through the jobserver) wins. JOBS=N overrides the core count.
 JOBS    ?= $(shell nproc 2>/dev/null || echo 1)
+# make check -jN: N tests at a time (tests/run_tests.sh TITANIA_TEST_JOBS; bare -j: JOBS); TEST_JOBS=N wins; else serial.
+# (read before the default -j$(JOBS) below is added: a plain `make check` stays serial)
+_TT_J   := $(firstword $(filter -j%,$(MAKEFLAGS)))
+TEST_JOBS ?= $(or $(TITANIA_TEST_JOBS),$(if $(_TT_J),$(or $(patsubst -j%,%,$(_TT_J)),$(JOBS)),1))
 ifeq ($(filter -j% -l% --jobserver%,$(MAKEFLAGS)),)
 MAKEFLAGS += -j$(JOBS)
 endif
@@ -814,10 +818,10 @@ check-cc:
 	[ $$r = 0 ] || { grep '^MISMATCH' $(BUILD)/ccaudit.log || tail -5 $(BUILD)/ccaudit.log; echo "check-cc: failed, see $(BUILD)/ccaudit.log"; exit 1; }
 .PHONY: check-cc
 check: runtime test-bins check-tlb
-	@r=0; TITANIA_TEST_BUILD=$(BUILD) $(if $(TT_QUIET),TITANIA_TEST_QUIET=1 )./tests/run_tests.sh || r=1; \
+	@r=0; TITANIA_TEST_BUILD=$(BUILD) TITANIA_TEST_JOBS=$(TEST_JOBS) $(if $(TT_QUIET),TITANIA_TEST_QUIET=1 )./tests/run_tests.sh || r=1; \
 	$(MAKE) --no-print-directory check-cc || r=1; exit $$r
 check32:
-	$(MAKE) ARCH=i386 check
+	$(MAKE) ARCH=i386 TEST_JOBS=$(TEST_JOBS) check
 # make check-affected [BASE=origin/main]: only the run() tests the changes since BASE (commits, uncommitted and
 # untracked files) can reach: tests/affected.py, tests/affected.map; AFFECTED_EXPLAIN=1 lists file -> tests.
 # Quiet unless QUIET=0; nothing at all (no build) for a change no test sees, such as docs.
@@ -826,10 +830,10 @@ CA_QUIET := $(if $(filter command line,$(origin QUIET)),$(filter-out 0,$(QUIET))
 check-affected: check-tlb
 	@sel=$$(python3 -I tests/affected.py --base '$(BASE)') || exit 1; [ "$$sel" = NONE ] && exit 0; \
 	$(MAKE) --no-print-directory $(if $(CA_QUIET),QUIET=1) runtime test-bins || exit 1; [ "$$sel" = FULL ] && sel=; \
-	r=0; TITANIA_TEST_BUILD=$(BUILD) TITANIA_TEST_ONLY="$$sel" $(if $(CA_QUIET),TITANIA_TEST_QUIET=1 )./tests/run_tests.sh || r=1; \
+	r=0; TITANIA_TEST_BUILD=$(BUILD) TITANIA_TEST_JOBS=$(TEST_JOBS) TITANIA_TEST_ONLY="$$sel" $(if $(CA_QUIET),TITANIA_TEST_QUIET=1 )./tests/run_tests.sh || r=1; \
 	[ -n "$$sel" ] || $(MAKE) --no-print-directory check-cc || r=1; exit $$r
 check32-affected:
-	$(MAKE) ARCH=i386 check-affected
+	$(MAKE) ARCH=i386 TEST_JOBS=$(TEST_JOBS) check-affected
 
 # ---- install (packaging/install.sh: manifest-based, `make uninstall` removes exactly what it lists) ----
 PREFIX  ?= /usr/local

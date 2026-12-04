@@ -41,6 +41,29 @@ checks (`make check32`, `check32-affected`) run it as `check-cc` after their tes
 system Wine's i386-windows); skipped without Wine i386 DLLs or when they are stripped (distribution packages): point
 `WINE_I386` at a Wine or Proton build's `lib/wine/i386-windows`.
 
+## Parallel test runner
+`make check -jN` (also `check32`, `check-affected`, `check32-affected`; `TEST_JOBS=N` or `TITANIA_TEST_JOBS=N`
+win, `TEST_JOBS=1` builds in parallel and tests serially) runs N tests at a time; a plain `make check` stays serial.
+`run` queues the test; `tests/par_run.py` runs the queue at the end, each test with its own `TITANIA_PREFIX` (a
+copy of one made at the start), `TMPDIR`, `XDG_RUNTIME_DIR`, `XDG_DATA/CONFIG/STATE_HOME` and PID namespace
+(`bwrap --unshare-pid`: the HWND/atom/WNF/WinEvent tables in /dev/shm are per PID namespace, so tests never see
+each other's windows; without bwrap: serial). Output and the `== N passed` line are as in serial mode, in
+completion order. `run_dxvk` tests always run inline (GPU, presentation timing).
+- `run_serial`: timing- or load-sensitive (tick, timers, `sync`, `kernelext`, `dwm`/`pace` resume, `dsound`,
+  `midi` stalls, fake input devices, ...): a quiet serial tail after the pool.
+- `par_serial_begin` / `par_serial_end`: a block that runs inline while nothing else runs (PipeWire, compositors
+  incl. Weston at 144 Hz, /dev/uhid, /dev/uinput, tasksched's service that outlives a test); its `run`s keep the
+  shared prefix and environment.
+- `par_group NAME` (`""` ends it): tests sharing files in the test directory or a fixture run in order on one
+  worker; `pfx:NAME` also shares one private prefix. `par_defer CMD`: a fixture's teardown, after the pool.
+- A queued test gets the environment exported when it was queued, its private dirs on top. An inherited
+  relative `WAYLAND_DISPLAY` (the user's session) does not resolve in the private `XDG_RUNTIME_DIR`: such tests
+  run headless under `-jN`.
+- Unless bwrap is setuid, the PID namespace is also a user namespace: root-owned files show as nobody, setuid
+  and file capabilities do nothing. Tests that depend on them: `run_serial` (the tail runs unwrapped).
+- A test that fails only in parallel mode: rerun it alone (the 120 s timeout stays at N-way load), then group it
+  or make it `run_serial`. A `MAKEFLAGS=-jN` exported in the shell makes a plain `make check` parallel too.
+
 ## Full run on a machine with a GPU
 `TITANIA_TEST_WESTON=1 TITANIA_DLL_PATH=/path/to/dxvk/x64[:/path/to/vkd3d-proton/x64] make check`
 - DXVK 3.2 has a submission-timeout race (fixed upstream in 736e80b): use `make deps`' DXVK.

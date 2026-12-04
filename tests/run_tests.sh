@@ -10,6 +10,7 @@
 #                                    in $B/test-logs/), one line of skipped tests and the counts; all in test-logs/run.log
 #   TITANIA_TEST_ONLY=regex ...      run only the run() tests whose name matches (grep -E), e.g. 'hello|^crt ', with
 #                                    only their setup and skips (want/picked below; make check-affected computes it)
+#   TITANIA_TEST_JOBS=N ...          N tests at a time (default 1: serial); docs/arch/testing.md "Parallel test runner"
 cd "$(dirname "$0")/.." || exit 1
 B=${TITANIA_TEST_BUILD:-build}; T=$B/tests; RT=$B/titania   # build32: the 32-bit runtime and tests
 PAD32=; [ "$B" = build32 ] && PAD32=1   # tests/fake_pad.py writes the 32-bit input_event layout
@@ -76,10 +77,105 @@ if [ "$B" = build32 ] && [ -z "$TITANIA_FFMPEG_PATH" ]; then
 fi
 HAVE_AV=; "$RT" --ffmpeg >/dev/null 2>&1 && HAVE_AV=1
 
+TT_JOBS=${TITANIA_TEST_JOBS:-1}
+case "$TT_JOBS" in
+    ''|*[!0-9]*|0) echo "WARNING: invalid TITANIA_TEST_JOBS='$TT_JOBS', using 1" >&2; TT_JOBS=1 ;;
+esac
+PAR_ACTIVE=0; PAR_DIR=; PAR_RT=; PAR_PID=; PAR_QSEQ=0; PAR_SSEQ=0; PAR_GROUP=; PAR_TAIL=; DRMDIR=
+if [ "$TT_JOBS" -gt 1 ]; then
+    PAR_ACTIVE=1
+    SRV_LIFE=1800   # the test servers below wait for the queue (killed by par_defer when it ends)
+    PAR_DIR=$(mktemp -d "$PWD/$B/test-par.XXXXXX") || exit 1   # private prefixes on the serial prefix's file system (shfileop: its trash)
+    mkdir -p "$PAR_DIR/q" "$PAR_DIR/s" "$PAR_DIR/w" || exit 1
+    PAR_RT=$(mktemp -d /tmp/tt-rt.XXXXXX) || exit 1   # short: AF_UNIX paths in the tests' XDG_RUNTIME_DIR and TMPDIR
+    (cd $T && TITANIA_PREFIX="$PAR_DIR/template" ../titania hello.exe >/dev/null 2>&1) || rm -rf "${PAR_DIR:?}/template"
+fi
+KWIN_PIDS= KWIN_DIRS= KWIN_BUSES=
+PW_PIDS= PW_DIR=
+pw_private_stop() {
+    for _p in $PW_PIDS; do case "$(cat /proc/$_p/comm 2>/dev/null)" in pipewire|wireplumber) kill $_p 2>/dev/null ;; esac; done
+    PW_PIDS=; case "$PW_DIR" in */tmp.*) rm -rf -- "$PW_DIR" ;; esac; PW_DIR=
+}
+kwin_cleanup() {
+    for _p in $KWIN_PIDS $KWIN_BUSES; do   # only ours still running (a reaped pid may be reused)
+        case "$(cat /proc/$_p/comm 2>/dev/null)" in kwin_wayland|dbus-daemon) kill $_p 2>/dev/null ;; esac
+    done
+    for _d in $KWIN_DIRS; do case "$_d" in */tmp.*) rm -rf -- "$_d" ;; esac; done
+    pw_private_stop
+}
+par_run_cleanups() {
+    [ -n "$PAR_DIR" ] && [ -s "$PAR_DIR/cleanups" ] || return 0
+    _cf=$PAR_DIR/cleanups.run
+    mv -f "$PAR_DIR/cleanups" "$_cf" 2>/dev/null || return 0
+    . "$_cf"
+    rm -f "$_cf"
+}
+runner_cleanup() {
+    [ -n "$PAR_PID" ] && kill -TERM "$PAR_PID" 2>/dev/null && wait "$PAR_PID"; PAR_PID=   # it ends its tests first
+    par_run_cleanups
+    kwin_cleanup
+    [ -n "$PAR_DIR" ] && rm -rf -- "$PAR_DIR"
+    [ -n "$PAR_RT" ] && rm -rf -- "$PAR_RT"
+    [ -n "$DRMDIR" ] && rm -rf -- "$DRMDIR"
+}
+trap runner_cleanup EXIT
+trap 'runner_cleanup; exit 130' INT TERM
+
+par_group() { PAR_GROUP=$1; }
+par_defer() {
+    if [ "$PAR_ACTIVE" = 1 ]; then printf '%s\n' "$1" >>"$PAR_DIR/cleanups"
+    else eval "$1"; fi
+}
+_par_exec_queue() {  # qdir jobs
+    _qd=$1 _j=$2
+    _logarg=
+    [ -n "$TT_QUIET_RUN" ] && _logarg=$LOGS
+    # in the background: sh runs its INT/TERM trap only once a foreground child ended, a wait it interrupts
+    python3 -I tests/par_run.py --jobs "$_j" --queue "$_qd" --cwd "$PWD/$T" --work "$PAR_DIR/w" --rt "$PAR_RT" \
+        --template "$([ -d "$PAR_DIR/template" ] && echo "$PAR_DIR/template")" \
+        --nlog "$nlog" --logs "$_logarg" --counts "$PAR_DIR/counts" &
+    PAR_PID=$!; wait "$PAR_PID"; _prc=$?; PAR_PID=
+    [ $_prc = 130 ] && exit 130
+    _pcnt=0
+    if [ -s "$PAR_DIR/counts" ]; then
+        read -r _p _f _n <"$PAR_DIR/counts"
+        pass=$((pass + _p)); fail=$((fail + _f)); nlog=$_n; _pcnt=1
+        rm -f "$PAR_DIR/counts"
+    fi
+    if [ $_prc != 0 ] || [ $_pcnt = 0 ]; then   # a runner crash: results of the queue may be missing
+        fail=$((fail + 1)); echo "  FAIL  parallel runner (par_run.py rc=$_prc): queued results incomplete"
+    fi
+    rm -f "$_qd"/* "$_qd"/.*.env
+}
+par_flush() {
+    [ "$TT_JOBS" -gt 1 ] || return 0
+    if [ "$PAR_QSEQ" -gt 0 ]; then
+        _par_exec_queue "$PAR_DIR/q" "$TT_JOBS"
+        PAR_QSEQ=0
+        (cd $T && timeout 30 ../titania hello.exe >/dev/null 2>&1)   # in this namespace: sweeps the pool's /dev/shm session tables
+    fi
+    par_run_cleanups
+}
+par_flush_serial() {
+    [ "$TT_JOBS" -gt 1 ] && [ "$PAR_SSEQ" -gt 0 ] || return 0
+    echo "== serial (timing-sensitive)"
+    _par_exec_queue "$PAR_DIR/s" 1
+    PAR_SSEQ=0
+}
+# a block that runs inline while no queued test runs (they all run at the end): compositors, PipeWire, devices
+par_serial_begin() { PAR_ACTIVE=0; }
+par_serial_end() { [ "$TT_JOBS" -gt 1 ] && PAR_ACTIVE=1; }
+
 run() {  # name expected-marker command...
     name=$1; marker=$2; shift 2
     [ -n "$TITANIA_TEST_ONLY" ] && ! printf '%s\n' "$name" | grep -qE -- "$TITANIA_TEST_ONLY" && return 0
     ci_skip "$name" && return 0
+    if [ "$PAR_ACTIVE" = 1 ]; then   # queued with the environment of now (.NNNNN.env); run_serial: the serial tail
+        if [ -n "$PAR_TAIL" ]; then PAR_SSEQ=$((PAR_SSEQ + 1)); _qf=s/$(printf '%05d' $PAR_SSEQ); _g=
+        else PAR_QSEQ=$((PAR_QSEQ + 1)); _qf=q/$(printf '%05d' $PAR_QSEQ); _g=$PAR_GROUP; fi
+        env -0 >"$PAR_DIR/${_qf%/*}/.${_qf#*/}.env"
+        printf '%s\0' "$_g" "$name" "$marker" "$@" >"$PAR_DIR/$_qf"; return 0
+    fi
     out=$(cd $T && timeout 120 "$@" 2>&1); rc=$?
     if [ -n "$TT_QUIET_RUN" ]; then   # each test's output in a log of its own
         nlog=$((nlog+1)); log=$LOGS/$(printf '%03d-%s' $nlog "$(printf '%s' "${name%% (*}" | tr -c 'A-Za-z0-9._-' _ | cut -c1-40)").log
@@ -91,6 +187,8 @@ run() {  # name expected-marker command...
         tail -40 "$log" | sed 's/^/        /'; printf '        log: %s\n' "$log"
     else fail=$((fail+1)); printf '  FAIL  %s (rc=%s)\n' "$name" "$rc"; printf '%s\n' "$out" | tail -15 | sed 's/^/        /'; fi
 }
+# timing- or load-sensitive: in parallel mode in the quiet serial tail, after every other test
+run_serial() { PAR_TAIL=1; run "$@"; PAR_TAIL=; }
 skip() { picked "$1" || return 0; skip=$((skip+1)); printf '  SKIP  %s (%s)\n' "$1" "$2"; }
 # TITANIA_CI=1 (.github/workflows/tests.yml): ci_skip NAME skips a test tests/ci_skip.list names (what a CI runner
 # cannot do: hardware, Microsoft's redistributables unless TITANIA_CI_REDISTS=1), with its reason
@@ -107,21 +205,15 @@ picked() { [ -z "$TITANIA_TEST_ONLY" ] || printf '%s\n' "$@" | grep -qE -- "$TIT
 want() {
     [ -z "$TITANIA_TEST_ONLY" ] && return 0
     awk -v t="#@ $1" '{ s = $0; sub(/^[ \t]+/, "", s) } s == t { on = !on; next } on' tests/run_tests.sh |
-        sed -n 's/.*\(run\|run_dxvk\|remote_test\|skip\|kwin_missing\) "\([^"]*\)".*/\2/p' | sed 's/\\\(.\)/\1/g' | grep -qE -- "$TITANIA_TEST_ONLY"
+        sed -n 's/.*\(run\|run_serial\|run_dxvk\|remote_test\|skip\|kwin_missing\) "\([^"]*\)".*/\2/p' | sed 's/\\\(.\)/\1/g' | grep -qE -- "$TITANIA_TEST_ONLY"
 }
 
 # A private PipeWire server for the audio tests when none is reachable (headless/CI): its own runtime
 # dir (exported, so every later client and titania uses it), tests/pipewire/server.conf (a null sink,
 # no hardware) and WirePlumber's "policy" profile for linking and the default devices. Neither may
 # reach the user's session bus or their WirePlumber state.
-PW_PIDS= PW_DIR=
-pw_private_stop() {
-    for _p in $PW_PIDS; do case "$(cat /proc/$_p/comm 2>/dev/null)" in pipewire|wireplumber) kill $_p 2>/dev/null ;; esac; done
-    PW_PIDS=; case "$PW_DIR" in */tmp.*) rm -rf -- "$PW_DIR" ;; esac; PW_DIR=
-}
 pw_private_start() {
     PW_DIR=$(mktemp -d) || return 1; chmod 700 "$PW_DIR"
-    trap pw_private_stop EXIT
     export PIPEWIRE_RUNTIME_DIR="$PW_DIR"; unset PIPEWIRE_REMOTE
     DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent \
         pipewire -c "$PWD/tests/pipewire/server.conf" >"$PW_DIR/pipewire.log" 2>&1 &
@@ -193,7 +285,7 @@ if [ "$B" = build32 ]; then   # MSXML 4.0 is 32-bit only
     run "redist msxml (MSXML 4.0 SP3 entry: install checks in both registry views, COM class/ProgID/LoadLibrary triggers wait for the install, no builtin; fixtures)" "REDIST MSXML OK" sh ../../tests/redist_msxml.sh "$PWD/$B" "$PWD/build"
 fi
 if [ "$B" = build ]; then
-    run "vcredist (download, Authenticode check, cache, install, background install of new prefixes, retries; fixtures)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B"
+    run_serial "vcredist (download, Authenticode check, cache, install, background install of new prefixes, retries; fixtures)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B"
     run "redist ui (the install window and its stderr form: blocking installs at program start and LoadLibrary, Retry/Cancel, offline with and without a cached installer, --install-redist preinstall; fixtures)" "REDIST UI OK" sh ../../tests/redist_ui.sh "$PWD/$B"
     run "redist dotnet48 (unpack, payload signature, install of the stand-in framework package; .NET programs and CLR hosts start in mscoree!_CorExeMain, installing it first)" "REDIST DOTNET OK" sh ../../tests/redist_dotnet.sh "$PWD/$B"
     run "redist gameinput (GameInput entry: installer out of a pinned NuGet package, its pin, the package's signed file, MSI service install, gameinput.dll forwarder; fixtures)" "REDIST GAMEINPUT OK" sh ../../tests/redist_gameinput.sh "$PWD/$B"
@@ -223,12 +315,9 @@ if [ "$B" = build ]; then
     #@ wpfnative
 fi
 # WOW64: 32-bit processes load native DLLs from SysWOW64 (by name and by a system32 path), 64-bit ones from system32
-W=$TITANIA_PREFIX/drive_c/windows; mkdir -p "$W/system32" "$W/SysWOW64"
 if [ "$B" = build32 ]; then WOWD=SysWOW64 WOWO=system32; else WOWD=system32 WOWO=SysWOW64; fi
-cp "$T/fakedll.dll" "$W/$WOWD/ttwowtest.dll" && echo 'not a PE file' >"$W/$WOWO/ttwowtest.dll"
-run "native DLLs of this architecture's system directory ($WOWD)" "LOADED C:.windows.$WOWD.ttwowtest.dll" ../titania dllpath.exe ttwowtest.dll
-run "a system32 path loads from this architecture's system directory ($WOWD)" "LOADED C:.windows.$WOWD.ttwowtest.dll" ../titania dllpath.exe 'C:\windows\system32\ttwowtest.dll'
-rm -f "${W:?}/system32/ttwowtest.dll" "${W:?}/SysWOW64/ttwowtest.dll"
+run "native DLLs of this architecture's system directory ($WOWD)" "LOADED C:.windows.$WOWD.ttwowtest.dll" sh -c 'W=$TITANIA_PREFIX/drive_c/windows; mkdir -p "$W/system32" "$W/SysWOW64" && cp fakedll.dll "$W/$1/ttwowtest.dll" && echo "not a PE file" >"$W/$2/ttwowtest.dll" && ../titania dllpath.exe ttwowtest.dll; R=$?; rm -f "$W/system32/ttwowtest.dll" "$W/SysWOW64/ttwowtest.dll"; exit $R' sh "$WOWD" "$WOWO"
+run "a system32 path loads from this architecture's system directory ($WOWD)" "LOADED C:.windows.$WOWD.ttwowtest.dll" sh -c 'W=$TITANIA_PREFIX/drive_c/windows; mkdir -p "$W/system32" "$W/SysWOW64" && cp fakedll.dll "$W/$1/ttwowtest.dll" && echo "not a PE file" >"$W/$2/ttwowtest.dll" && ../titania dllpath.exe '\''C:\windows\system32\ttwowtest.dll'\''; R=$?; rm -f "$W/system32/ttwowtest.dll" "$W/SysWOW64/ttwowtest.dll"; exit $R' sh "$WOWD" "$WOWO"
 # wrappers (DDrawCompat, dxwrapper, mod loaders' dinput8.dll) next to the program load the real DLL by its system path
 PX=$T/proxydir; mkdir -p "$PX" && cp "$T/dllpath.exe" "$PX/" && for n in ddraw dinput8 d3d9; do cp "$T/fakedll.dll" "$PX/$n.dll"; done
 run "a system-directory path is not the program's copy of that DLL (ddraw, dinput8, d3d9 wrappers; GetModuleHandle by path)" "PROXY OK" env TITANIA_STRICT=1 ../titania proxydir/dllpath.exe proxy ddraw dinput8 d3d9
@@ -236,7 +325,7 @@ run "a system-directory path is not the program's copy of that DLL (ddraw, dinpu
 # out system32 (APPLICATION_DIR only), never the program's copy (merge of 135's flags with 138's system-path search)
 SA=$T/sysalt; mkdir -p "$SA" && cp "$T/fakedll.dll" "$SA/ttsysalt.dll" && cp "$T/fakedll.dll" "$PX/ttsysalt.dll"
 run "LoadLibraryEx APPLICATION_DIR|DEFAULT_DIRS of a system-directory path: TITANIA_DLL_PATH, not the program's copy" "LOADED .*sysalt.ttsysalt.dll.*LOADED .*sysalt.ttsysalt.dll" sh -c "env TITANIA_DLL_PATH='$PWD/$SA' ../titania proxydir/dllpath.exe -x 200 'C:\\windows\\system32\\ttsysalt.dll' | tr -d '\\r' | tr '\\n' . ; env TITANIA_DLL_PATH='$PWD/$SA' ../titania proxydir/dllpath.exe -x 1000 'C:\\windows\\system32\\ttsysalt.dll' | tr -d '\\r'"
-rm -rf "${PX:?}" "${SA:?}"
+par_defer "rm -rf '${PX:?}' '${SA:?}'"
 [ -f "$T/msvceh32.exe" ] && run "msvceh32 (MSVC x86 SEH and C++ EH via msvcrt helpers)" "MSVCEH32 OK" env TITANIA_STRICT=1 ../titania msvceh32.exe
 run "appmodel (package IDs/names/paths, Proton-only kernel32/version/setupapi calls)" "APPMODEL OK" env TITANIA_STRICT=1 ../titania appmodel.exe
 run "urlmon (FindMimeFromData: signatures, proposals, extensions, scan limits)" "URLMON OK" env TITANIA_STRICT=1 ../titania urlmon.exe
@@ -249,15 +338,15 @@ run "msacm (ACM: G.711, IMA/Microsoft ADPCM, PCM converter, stream API, format s
 run "winmm (waveOut on WASAPI: headers, loops, pause/reset, position, volume; PlaySound; mixer; multimedia timers; waveIn/MIDI input/aux without devices)" "WINMM OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania winmm.exe
 run "midi (GS Wavetable Synth + MIDI mapper on the builtin synthesiser: midiOut, SysEx, streams, rendered pitch/volume/resets)" "MIDI OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_MIDI_SYNTH=builtin TITANIA_MIDI_DUMP=midi_dump.wav ../titania midi.exe
 run "mci (mciSendString/Command: waveaudio, sequencer, mpegvideo, cdaudio; parser errors, notifications, auto-open, sysinfo)" "MCI OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_MIDI_SYNTH=builtin ../titania mci.exe
-run "midi with a stalled server (due events leave the ring: senders never wait, close/reset at once)" "MIDI OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_MIDI_SYNTH=builtin TITANIA_TEST_AUDIO_STALL=500:4000 ../titania midi.exe stall
-run "midi dump across a stalled server (lost time is silence in it: hits keep their distance)" "MIDI OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_MIDI_SYNTH=builtin TITANIA_TEST_AUDIO_STALL=600:500 TITANIA_MIDI_DUMP=midi_dump_stall.wav ../titania midi.exe stalldump
-run "midi across a short server stall (the lost 150 ms do not stay as latency)" "MIDI OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_MIDI_SYNTH=builtin TITANIA_TEST_AUDIO_STALL=600:150 TITANIA_MIDI_DUMP=midi_dump_stall.wav ../titania midi.exe stalldump
+run_serial "midi with a stalled server (due events leave the ring: senders never wait, close/reset at once)" "MIDI OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_MIDI_SYNTH=builtin TITANIA_TEST_AUDIO_STALL=500:4000 ../titania midi.exe stall
+run_serial "midi dump across a stalled server (lost time is silence in it: hits keep their distance)" "MIDI OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_MIDI_SYNTH=builtin TITANIA_TEST_AUDIO_STALL=600:500 TITANIA_MIDI_DUMP=midi_dump_stall.wav ../titania midi.exe stalldump
+run_serial "midi across a short server stall (the lost 150 ms do not stay as latency)" "MIDI OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_MIDI_SYNTH=builtin TITANIA_TEST_AUDIO_STALL=600:150 TITANIA_MIDI_DUMP=midi_dump_stall.wav ../titania midi.exe stalldump
 if [ "$B" = build32 ]; then FSL="/usr/lib32/libfluidsynth.so.3 /usr/lib/i386-linux-gnu/libfluidsynth.so.3"; else FSL="/usr/lib/libfluidsynth.so.3 /usr/lib/x86_64-linux-gnu/libfluidsynth.so.3"; fi
 fsl=; for f in $FSL; do [ -e "$f" ] && fsl=$f; done
 if [ -n "$fsl" ]; then
     run "midi on FluidSynth (a generated SoundFont: pitch, bend, volume, SysEx, resets, streams)" "MIDI OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_MIDI_SYNTH=fluidsynth TITANIA_SOUNDFONT=midi_test.sf2 TITANIA_MIDI_DUMP=midi_dump_fs.wav ../titania midi.exe sound
 else skip "midi on FluidSynth" "install fluidsynth (libfluidsynth.so.3) for this architecture"; fi
-run "winmm timers raise the KUSER_SHARED_DATA tick for their lifetime (TITANIA_TICK_MS=15.625, a 1 ms timeSetEvent)" "WINMM KUSER OK" env TITANIA_STRICT=1 TITANIA_TICK_MS=15.625 ../titania winmm.exe kuser
+run_serial "winmm timers raise the KUSER_SHARED_DATA tick for their lifetime (TITANIA_TICK_MS=15.625, a 1 ms timeSetEvent)" "WINMM KUSER OK" env TITANIA_STRICT=1 TITANIA_TICK_MS=15.625 ../titania winmm.exe kuser
 run "d3d10 (state-block mask helpers, shader compile/preprocess/disassemble/signature blobs/reflection in d3d10 and d3d10_1)" "D3D10 OK" env TITANIA_STRICT=1 ../titania d3d10.exe
 # d3dcompiler needs vkd3d's libvkd3d-utils.so.1 for this runtime's architecture (32-bit: lib32-vkd3d), or
 # TITANIA_VKD3D_PATH=<directory> with one in it
@@ -269,12 +358,14 @@ else
     else VKU="/usr/lib/libvkd3d-utils.so.1 /usr/lib/x86_64-linux-gnu/libvkd3d-utils.so.1"; fi
     for f in $VKU; do [ -e "$f" ] && vku=$f; done
 fi
+par_group d3dcompiler
 if [ -n "$vku" ] && [ "$TITANIA_VKD3D_PATH" != 0 ]; then
     run "d3dcompiler (HLSL on vkd3d-shader: compile SM4/5, ImGui's shaders, preprocess, includes, reflection, blobs, files)" "D3DCOMPILER OK" env TITANIA_STRICT=1 ../titania d3dcompiler.exe
 else skip "d3dcompiler" "no libvkd3d-utils.so.1 for this architecture: install vkd3d (32-bit: lib32-vkd3d) or set TITANIA_VKD3D_PATH"; fi
 run "d3dcompiler without vkd3d (TITANIA_VKD3D_PATH=0: ERROR_MOD_NOT_FOUND, cleared outputs, blobs still work)" "D3DCOMPILER NOLIB OK" env TITANIA_STRICT=1 TITANIA_VKD3D_PATH=0 ../titania d3dcompiler.exe nolib
 run "d3dcompiler with TITANIA_VKD3D_PATH not absolute (ignored like a missing library)" "D3DCOMPILER NOLIB OK" env TITANIA_STRICT=1 TITANIA_VKD3D_PATH=lib32 ../titania d3dcompiler.exe nolib
 run "d3dcompiler with TITANIA_VKD3D_PATH without vkd3d in it" "D3DCOMPILER NOLIB OK" env TITANIA_STRICT=1 "TITANIA_VKD3D_PATH=/no such dir/" ../titania d3dcompiler.exe nolib
+par_group ""
 run "d3dcompiler DXBC (blobs, private data, container checksum; no compiler needed)" "D3DCOMPILER DXBC OK" env TITANIA_STRICT=1 ../titania d3dcompiler_dxbc.exe
 # (TITANIA_WINE_DLLS: proton.exe stands for one of Proton's modules, which alone resolve the wine_* names, DECISIONS 46)
 run "proton (Proton-only ntdll/kernel32/opengl32 exports: unix env, paths, ftrace, UTF-8, tokens, dmabuf)" "PROTON OK" env TITANIA_STRICT=1 TITANIA_WINE_DLLS="$PWD/$T" ../titania proton.exe
@@ -297,14 +388,17 @@ run "cursoricon (icons and cursors: resources, files, DIB/PNG images, masks, Dra
 run "comrt (COM activation: registry servers, CoRegisterClassObject, bind contexts, ROT; OLE registry, storage, advise, in-place menu helpers)" "COMRT OK" env TITANIA_STRICT=1 ../titania comrt.exe
 run "gameinput_os (GameInput redistributable's OS side: gameinput.dll forwarder, WNF foreground process, NtQueryLicenseValue, WTS sessions, HSTRING_HEADER)" "GAMEINPUT OS OK" env TITANIA_STRICT=1 TITANIA_VCREDIST=0 ../titania gameinput_os.exe
 run "gameinput_os: WTSQueryUserToken in an elevated service under TITANIA_UAC=1 (the filtered token)" "GAMEINPUT OS UAC OK" env TITANIA_STRICT=1 TITANIA_VCREDIST=0 TITANIA_UAC=1 ../titania gameinput_os.exe uac
+par_group comlocal
 run "comlocal (out-of-process COM: LocalServer32, type library and proxy DLL marshalling, STA/MTA, ROT, server lifetime, Explorer's ShellWindows)" "COMLOCAL OK" env TITANIA_STRICT=1 ../titania comlocal.exe
 _other=$([ "$B" = build32 ] && echo build || echo build32)
 if [ -e "$_other/tests/comlocal_server.exe" ] && [ -e "$_other/tests/comlocal_ps.dll" ]; then
     run "comlocal across architectures (32 <-> 64-bit client and server)" "COMLOCAL OK" env TITANIA_STRICT=1 ../titania comlocal.exe cross
 else skip "comlocal across architectures" "build the other architecture's test-bins"; fi
+par_group typelib
 run "typelib (LoadTypeLib(Ex), ITypeLib/ITypeInfo/ITypeComp, RegisterTypeLib keys, Invoke/CreateStdDispatch, hostile files)" "TYPELIB OK" env TITANIA_STRICT=1 ../titania typelib.exe
 run "typelib: an LCID 0 library under a Russian user (names with W/Y found by name, review 164 F2)" "TYPELIB LCID0 OK" env TITANIA_STRICT=1 TITANIA_LOCALE=ru-RU ../titania typelib.exe lcid0
 run "typelib: an LCID 0 library under a Spanish user" "TYPELIB LCID0 OK" env TITANIA_STRICT=1 TITANIA_LOCALE=es-ES ../titania typelib.exe lcid0
+par_group ""
 run "comlocal: malformed messages from a peer (bounded fuzz) and the private runtime directory checks" "COMLOCAL FUZZ OK" env TITANIA_STRICT=1 taskset -c 0-3 python3 -I ../../tests/comlocal_fuzz.py ../titania
 # the parser harnesses (make fuzz, tests/fuzz/): every committed input once, when they are built and up to date
 # (stale harnesses would test old code, a build-fuzz/ from before a harness was added lacks it: make -q says so)
@@ -316,12 +410,14 @@ fi
 run "steamclient (Proton's Steam bridge: steamclient exports jump into lsteamclient, DllMain skipped, tier0 via ntdll)" "STEAMCLIENT OK" env TITANIA_STRICT=1 ../titania steamclient.exe
 run "steamclient with PROTON_DISABLE_LSTEAMCLIENT=1" "STEAMCLIENT OK" env PROTON_DISABLE_LSTEAMCLIENT=1 ../titania steamclient.exe disabled
 run "steambridge (Steam bridge setup: ActiveProcess pid of the running Steam, SteamClientDll(64), client DLLs in the prefix; scratch Steam)" "STEAMBRIDGE SH OK" sh ../../tests/steambridge.sh "$PWD/$B"
+par_group crtext
 run "crtext (scanf with MSVC rules; _sopen/_stat/_locking/_utime; paths, temp names, time, wide numbers, UTF-8 conversions, _XcptFilter)" "CRTEXT OK" env TITANIA_STRICT=1 ../titania crtext.exe
 run "crtext argvhost (arguments from Linux: the command line gives them back)" "CRTEXT ARGVHOST OK" env TITANIA_STRICT=1 ../titania crtext.exe argvhost 'C:\my dir\' 'a\"b' '' 'x\\' '\\"' tail
 run "crtext tz (_tzset: Windows defaults, GetTimeZoneInformation names, TZ syntax and US rules, the 32-bit globals)" "CRTEXT TZ OK" env TZ=Europe/Berlin TITANIA_STRICT=1 ../titania crtext.exe tz
 run "crtext ftime dstflag (system zone, Sydney)" "CRTEXT FTIME OK" env TZ=Australia/Sydney TITANIA_STRICT=1 ../titania crtext.exe ftimedst
 run "crtext ftime dstflag (system zone, New York)" "CRTEXT FTIME OK" env TZ=America/New_York TITANIA_STRICT=1 ../titania crtext.exe ftimedst
 [ "$B" = build32 ] && run "crtext on the x87 _ftol path (no fisttp)" "CRTEXT OK" env TITANIA_TEST_FPCONV_X87=1 TITANIA_STRICT=1 ../titania crtext.exe
+par_group ""
 run "console (no terminal: console input calls fail)" "CONSOLE OK" env TITANIA_STRICT=1 ../titania console.exe </dev/null
 if command -v script >/dev/null 2>&1; then
     run "console on a pseudo-terminal (key events from terminal bytes, WriteConsoleInput, ReadConsoleW)" "CONSOLE OK" \
@@ -334,18 +430,24 @@ if command -v dbus-run-session >/dev/null && python3 -c "import dbus, gi" 2>/dev
 else skip "filedlg" "dbus-run-session or python3-dbus/gi missing"; fi
 CREDP=$PWD/$B/cred-prefix; rm -rf "$CREDP"; mkdir -p "$CREDP"
 run "httpapi (HttpInitialize/HttpTerminate; URL reservations in the service configuration store: set, query, enumerate, delete)" "HTTPAPI OK" env TITANIA_STRICT=1 ../titania httpapi.exe
+par_group credman
 run "credman without a Secret Service (encrypted 0600 file store in the prefix, cross-process)" "CREDFILE OK" sh -c "DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent TITANIA_PREFIX='$CREDP' TITANIA_STRICT=1 ../titania credman.exe && [ \"\$(stat -c %a '$CREDP/credentials.dat')\" = 600 ] && ! grep -qaP 'k\\x00e\\x00p\\x00t' '$CREDP/credentials.dat' && echo CREDFILE OK"
 run "credman: a credentials.dat that does not decrypt is kept as .bad-<time>, the store starts empty (review S3)" "CREDBAD OK" sh -c "printf XXXXXXXX | dd of='$CREDP/credentials.dat' bs=1 seek=40 conv=notrunc 2>/dev/null && command cp -f '$CREDP/credentials.dat' '$CREDP.damaged' && DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent TITANIA_PREFIX='$CREDP' TITANIA_STRICT=1 ../titania credman.exe badstore && [ \"\$(ls '$CREDP' | grep -c '^credentials.dat.bad-')\" = 1 ] && cmp '$CREDP'/credentials.dat.bad-* '$CREDP.damaged' && echo CREDBAD OK"
+par_group ""
 if command -v dbus-run-session >/dev/null && python3 -c "import dbus, gi" 2>/dev/null && { if [ "$B" = build32 ]; then ls /usr/lib32/libsecret-1.so.0 /usr/lib/i386-linux-gnu/libsecret-1.so.0; else ls /usr/lib/libsecret-1.so.0 /usr/lib64/libsecret-1.so.0 /usr/lib/x86_64-linux-gnu/libsecret-1.so.0; fi; } 2>/dev/null | grep -q .; then
-    rm -rf "$CREDP"; mkdir -p "$CREDP"
-    run "credman on a Secret Service (libsecret, private fake service, nothing in the prefix)" "CREDSS OK" dbus-run-session -- sh -c ": >../fake-secrets.log; python3 -I ../../tests/fake_secrets.py 60 >../fake-secrets.log 2>&1 & P=\$!; i=0; until grep -q '^READY' ../fake-secrets.log || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; TITANIA_PREFIX='$CREDP' TITANIA_STRICT=1 ../titania credman.exe; R=\$?; kill \$P; [ \$R = 0 ] && grep -q 'CreateItem Titania: titania/kept' ../fake-secrets.log && [ ! -e '$CREDP/credentials.dat' ] && echo CREDSS OK"
+    CREDP_SS=$PWD/$B/cred-ss-prefix; rm -rf "$CREDP_SS"; mkdir -p "$CREDP_SS"
+    run "credman on a Secret Service (libsecret, private fake service, nothing in the prefix)" "CREDSS OK" dbus-run-session -- sh -c "L=\${TMPDIR:-/tmp}/fake-secrets-\$\$.log; : >\"\$L\"; python3 -I ../../tests/fake_secrets.py 60 >\"\$L\" 2>&1 & P=\$!; i=0; until grep -q '^READY' \"\$L\" || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; TITANIA_PREFIX='$CREDP_SS' TITANIA_STRICT=1 ../titania credman.exe; R=\$?; kill \$P; [ \$R = 0 ] && grep -q 'CreateItem Titania: titania/kept' \"\$L\" && [ ! -e '$CREDP_SS/credentials.dat' ] && echo CREDSS OK; rm -f \"\$L\""
+    par_defer "rm -rf '$CREDP_SS'"
 else skip "credman on a Secret Service" "dbus-run-session, python3-dbus/gi or libsecret missing"; fi
+par_defer "rm -rf '$CREDP' '$CREDP.damaged'"
 run "trayicon without a session bus (Shell_NotifyIcon: no notification area, NIM_ADD fails as without Explorer)" "TRAYICON NOBUS OK" env DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent TITANIA_STRICT=1 ../titania trayicon.exe nobus
+par_group trayicon
 if command -v dbus-run-session >/dev/null && python3 -c "import dbus, gi" 2>/dev/null; then
     run "trayicon (Shell_NotifyIconW/A as StatusNotifierItems on a fake watcher: properties, icon pixels, clicks back as callback messages in version 0 and 4 form, balloons as notifications, GUID icons, icons of gone windows)" "TRAYICON OK" dbus-run-session -- sh -c ": >../fake-sni.log; python3 -I ../../tests/fake_sni.py 60 >../fake-sni.log 2>&1 & P=\$!; i=0; until grep -q 'FAKE SNI READY' ../fake-sni.log || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; TITANIA_STRICT=1 ../titania trayicon.exe; R=\$?; sleep 0.3; kill \$P; [ \$R = 0 ] || exit \$R; for w in 'PROPS id=trayicon title=go status=Active tip=go icon=16x16 px=ffff0000' 'NOTIFY icon=dialog-warning summary=Hello body=click image=none' 'body=timeout image=16x16' 'CLOSE' 'STATUS Passive' 'STATUS Active' 'GONE org.kde.StatusNotifierItem-' 'PROPS id=trayicon title=cut� status=Active tip=cut�' 'summary=T� body=half�!'; do grep -qF \"\$w\" ../fake-sni.log || { echo \"fake-sni.log lacks: \$w\"; cat ../fake-sni.log; exit 1; }; done; echo TRAYICON OK"
     run "trayicon late (the watcher appears after the program: TaskbarCreated, then NIM_ADD works)" "TRAYICON LATE OK" dbus-run-session -- sh -c ": >../fake-sni.log; python3 -I ../../tests/fake_sni.py late 60 >../fake-sni.log 2>&1 & P=\$!; i=0; until grep -q 'FAKE SNI READY' ../fake-sni.log || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; TITANIA_STRICT=1 ../titania trayicon.exe late; R=\$?; kill \$P; exit \$R"
-    run "trayicon slow bus (the first call stops waiting after 3 s; the watcher already there then still brings TaskbarCreated)" "TRAYICON LATE OK" dbus-run-session -- sh -c ": >../fake-sni.log; : >../slow-bus.log; python3 -I ../../tests/fake_sni.py 60 >../fake-sni.log 2>&1 & P=\$!; python3 -I ../../tests/slow_bus.py ../slow-bus.sock 4 60 >../slow-bus.log 2>&1 & Q=\$!; i=0; until { grep -q 'FAKE SNI READY' ../fake-sni.log && grep -q 'SLOW BUS READY' ../slow-bus.log; } || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; DBUS_SESSION_BUS_ADDRESS=unix:path=\$PWD/../slow-bus.sock TITANIA_STRICT=1 ../titania trayicon.exe late; R=\$?; kill \$P \$Q; exit \$R"
+    run_serial "trayicon slow bus (the first call stops waiting after 3 s; the watcher already there then still brings TaskbarCreated)" "TRAYICON LATE OK" dbus-run-session -- sh -c ": >../fake-sni.log; : >../slow-bus.log; python3 -I ../../tests/fake_sni.py 60 >../fake-sni.log 2>&1 & P=\$!; python3 -I ../../tests/slow_bus.py ../slow-bus.sock 4 60 >../slow-bus.log 2>&1 & Q=\$!; i=0; until { grep -q 'FAKE SNI READY' ../fake-sni.log && grep -q 'SLOW BUS READY' ../slow-bus.log; } || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; DBUS_SESSION_BUS_ADDRESS=unix:path=\$PWD/../slow-bus.sock TITANIA_STRICT=1 ../titania trayicon.exe late; R=\$?; kill \$P \$Q; exit \$R"
 else skip "trayicon" "dbus-run-session or python3-dbus/gi missing"; fi
+par_group ""
 run "eventlog (RegisterEventSource/ReportEvent/OpenEventLog/ReadEventLog/ClearEventLog: the prefix store, A/W, another process, threads)" "EVENTLOG OK" env TITANIA_STRICT=1 ../titania eventlog.exe
 run "debugapi (the debugger API: DEBUG_PROCESS, attach/detach, events, first/second chance, initial breakpoint, thread contexts, single step, hardware breakpoints, kill-on-exit, debug port queries, MiniDumpWriteDump of another process)" "DEBUGAPI OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania debugapi.exe
 # printing: only "Microsoft Print to PDF" (never the host's CUPS queues) and no portal (its save dialog: cancelled)
@@ -353,8 +455,8 @@ run "printing (winspool printers/DEVMODE/forms/raw jobs, printer DCs to PDF, Sta
 run "wtsapi send (WTSSendMessageW/A: answers, IDASYNC, session 0 IDTIMEOUT, bad server/session/style/arguments)" "WTSAPI SEND OK" env TITANIA_MSGBOX=auto TITANIA_STRICT=1 ../titania wtsapi.exe send
 run "wtsapi without a system bus (WTSRegisterSessionNotification(Ex) succeeds, nothing arrives; bad windows, flags, servers)" "WTSAPI NOBUS OK" env DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent TITANIA_STRICT=1 ../titania wtsapi.exe nobus
 if command -v dbus-run-session >/dev/null && python3 -c "import dbus, gi" 2>/dev/null; then
-    run "wtsapi (WM_WTSSESSION_CHANGE from a fake logind: lock, unlock, console disconnect/connect, unregistration)" "WTSAPI OK" dbus-run-session -- sh -c ": >../fake-logind.log; python3 -I ../../tests/fake_logind.py 60 >../fake-logind.log 2>&1 & P=\$!; i=0; until grep -q 'FAKE LOGIND READY' ../fake-logind.log || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; DBUS_SYSTEM_BUS_ADDRESS=\$DBUS_SESSION_BUS_ADDRESS TITANIA_STRICT=1 ../titania wtsapi.exe; R=\$?; kill \$P; exit \$R"
-    run "wtsapi locked (the session is locked at registration: the first change, the unlock, arrives)" "WTSAPI LOCKED OK" dbus-run-session -- sh -c ": >../fake-logind.log; python3 -I ../../tests/fake_logind.py locked 60 >../fake-logind.log 2>&1 & P=\$!; i=0; until grep -q 'FAKE LOGIND READY' ../fake-logind.log || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; DBUS_SYSTEM_BUS_ADDRESS=\$DBUS_SESSION_BUS_ADDRESS TITANIA_STRICT=1 ../titania wtsapi.exe locked; R=\$?; kill \$P; exit \$R"
+    run "wtsapi (WM_WTSSESSION_CHANGE from a fake logind: lock, unlock, console disconnect/connect, unregistration)" "WTSAPI OK" dbus-run-session -- sh -c "L=\${TMPDIR:-/tmp}/fake-logind-\$\$.log; : >\"\$L\"; python3 -I ../../tests/fake_logind.py 60 >\"\$L\" 2>&1 & P=\$!; i=0; until grep -q 'FAKE LOGIND READY' \"\$L\" || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; DBUS_SYSTEM_BUS_ADDRESS=\$DBUS_SESSION_BUS_ADDRESS TITANIA_STRICT=1 ../titania wtsapi.exe; R=\$?; kill \$P; rm -f \"\$L\"; exit \$R"
+    run "wtsapi locked (the session is locked at registration: the first change, the unlock, arrives)" "WTSAPI LOCKED OK" dbus-run-session -- sh -c "L=\${TMPDIR:-/tmp}/fake-logind-\$\$.log; : >\"\$L\"; python3 -I ../../tests/fake_logind.py locked 60 >\"\$L\" 2>&1 & P=\$!; i=0; until grep -q 'FAKE LOGIND READY' \"\$L\" || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; DBUS_SYSTEM_BUS_ADDRESS=\$DBUS_SESSION_BUS_ADDRESS TITANIA_STRICT=1 ../titania wtsapi.exe locked; R=\$?; kill \$P; rm -f \"\$L\"; exit \$R"
 else skip "wtsapi" "dbus-run-session or python3-dbus/gi missing"; fi
 run "filedlg without a portal (dialogs fail cleanly)" "FILEDLG NOPORTAL OK" env DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent TITANIA_STRICT=1 ../titania filedlg.exe noportal
 run "marshal (CoMarshalInterface, free-threaded marshaller, BSTR/VARIANT/SAFEARRAY/handle wire formats, proxy/stub DLLs)" "MARSHAL OK" env TITANIA_STRICT=1 ../titania marshal.exe
@@ -397,11 +499,11 @@ run "presentation memover (a fake meminfo of a swapless overcommitted machine, l
 run "presentation cpu (CPUID, CentralProcessor keys, GetSystemInfo/GetNativeSystemInfo, GetLogicalProcessorInformation(Ex), KUSER, environment, WMI agree)" "PRESENTATION CPU OK" env TITANIA_STRICT=1 ../titania presentation.exe cpu
 run "skeleton (a fresh prefix has a fresh Windows 10's folders, drivers\\etc files and registry entries; a second start writes nothing; an older prefix is brought up to date once, user data kept; titania --check-prefix)" "SKELETON SH OK" sh ../../tests/skeleton.sh "$PWD/$B"
 run "atom (local/global atoms, Rtl atom tables, Nt*Atom, the session tables shared by processes, RegisterWindowMessage/RegisterClipboardFormat, dead lock owners)" "ATOM OK" env TITANIA_STRICT=1 ../titania atom.exe
-run "kernelext (heap interop, toolhelp, psapi, thread pool, formats, time zones)" "KERNELEXT OK" env TITANIA_STRICT=1 ../titania kernelext.exe
+run_serial "kernelext (heap interop, toolhelp, psapi, thread pool, formats, time zones)" "KERNELEXT OK" env TITANIA_STRICT=1 ../titania kernelext.exe
 # Ctrl+C: after a declining handler the default handler ends the process by SIGINT for a host parent (bug: exit
 # status 0x3A, so shell loops ran on); a second SIGINT while a handler hangs ends it at once (bug: queued forever).
 # set -m: a background job of a non-interactive shell would start with SIGINT ignored.
-run "kernelext ctrl (Ctrl+C default handler ends by SIGINT, a second SIGINT while a handler hangs escalates)" "CTRL SIGINT OK" bash -c '
+run_serial "kernelext ctrl (Ctrl+C default handler ends by SIGINT, a second SIGINT while a handler hangs escalates)" "CTRL SIGINT OK" bash -c '
     env TITANIA_STRICT=1 ../titania kernelext.exe ctrl handler-false; r=$?; [ $r = 130 ] || { echo "default handler: status $r, want 130 (SIGINT)"; exit 1; }
     set -m; rm -f ctrl-slow-ready ctrl-slow-busy
     env TITANIA_STRICT=1 ../titania kernelext.exe ctrl slow & p=$!
@@ -410,49 +512,56 @@ run "kernelext ctrl (Ctrl+C default handler ends by SIGINT, a second SIGINT whil
     s=$(date +%s); kill -INT $p; wait $p; r=$?; e=$(( $(date +%s) - s ))
     rm -f ctrl-slow-ready ctrl-slow-busy
     if [ $r = 130 ] && [ $e -lt 5 ]; then echo CTRL SIGINT OK; else echo "second SIGINT: status $r after ${e}s"; fi'
+par_group kernelext
 run "kernelext geo (GeoIDs: GetGeoInfo/Ex, EnumSystemGeoID, the user's nation from the host locale in HKCU Geo, Set/GetUserGeoID/Name)" "KERNELEXT GEO OK" env TITANIA_LOCALE=de-DE TITANIA_UI_LANGUAGE=en-US TITANIA_STRICT=1 ../titania kernelext.exe geo
 run "kernelext tz (GetTimeZoneInformation rules and names for Europe/Berlin)" "KERNELEXT TZ OK" env TZ=Europe/Berlin TITANIA_STRICT=1 ../titania kernelext.exe tz
 run "kernelext tz-key (Asia/Tomsk: the host zone's Time Zones key from the tzdata of now equals kernel32's rules every year)" "KERNELEXT TZ KEY OK" env TZ=Asia/Tomsk TITANIA_STRICT=1 ../titania kernelext.exe tz-key
-run "kernelext tick-coarse (TITANIA_TICK_MS=15.625: KUSER_SHARED_DATA at Windows' 15.6 ms tick, timeBeginPeriod; GetTickCount stays 1 ms)" "KERNELEXT TICK COARSE OK" env TITANIA_TICK_MS=15.625 TITANIA_STRICT=1 ../titania kernelext.exe tick-coarse
+run_serial "kernelext tick-coarse (TITANIA_TICK_MS=15.625: KUSER_SHARED_DATA at Windows' 15.6 ms tick, timeBeginPeriod; GetTickCount stays 1 ms)" "KERNELEXT TICK COARSE OK" env TITANIA_TICK_MS=15.625 TITANIA_STRICT=1 ../titania kernelext.exe tick-coarse
 printf 'MemTotal:        1000000 kB\nMemAvailable:     400000 kB\nBuffers:           20000 kB\nCached:           100000 kB\nSwapTotal:        500000 kB\nSReclaimable:       8000 kB\nSUnreclaim:         4000 kB\nCommitted_AS:    2000000 kB\n' >"$B/fake-meminfo"
 run "kernelext commit (an overcommitted machine: one commit charge and limit in NtQuerySystemInformation, GetPerformanceInfo and PDH, the limit never below the charge)" "KERNELEXT COMMIT OK" env TITANIA_TEST_HOOKS=1 TITANIA_TEST_MEMINFO="$PWD/$B/fake-meminfo" TITANIA_STRICT=1 ../titania kernelext.exe commit
 run "kernelext gaps (topic 251: A forms, app model policies, disk space, scatter/gather, NUMA, cycle times, PSS walk markers)" "KERNELEXT GAPS OK" env TITANIA_STRICT=1 ../titania kernelext.exe gaps
-run "kernelext tp-race (a submit always gets a worker: two back-to-back submits with one idle worker that wakes slowly, a raised maximum)" "KERNELEXT TP RACE OK" env TITANIA_TEST_HOOKS=1 TITANIA_TEST_TP_WAKE_MS=200 TITANIA_STRICT=1 ../titania kernelext.exe tp-race
+run_serial "kernelext tp-race (a submit always gets a worker: two back-to-back submits with one idle worker that wakes slowly, a raised maximum)" "KERNELEXT TP RACE OK" env TITANIA_TEST_HOOKS=1 TITANIA_TEST_TP_WAKE_MS=200 TITANIA_STRICT=1 ../titania kernelext.exe tp-race
 run "kernelext tp-waits (threadpool waits: no callback after UnregisterWait(Ex), shared waiter threads, abandoned mutexes, cancel and re-arm, timeouts)" "KERNELEXT TP WAITS OK" env TITANIA_STRICT=1 ../titania kernelext.exe tp-waits
-run "kernelext tick-wrap (TITANIA_TICK_START_MS: GetTickCount/timeGetTime wrap at 2^32 ms, the page's carries)" "KERNELEXT TICK WRAP OK" env TITANIA_TICK_START_MS=4294962296 TITANIA_STRICT=1 ../titania kernelext.exe tick-wrap
+run_serial "kernelext tick-wrap (TITANIA_TICK_START_MS: GetTickCount/timeGetTime wrap at 2^32 ms, the page's carries)" "KERNELEXT TICK WRAP OK" env TITANIA_TICK_START_MS=4294962296 TITANIA_STRICT=1 ../titania kernelext.exe tick-wrap
 # the test knob itself: a plain decimal number of ms is where the tick count starts, anything else is ignored (tick-child 0 0: the tick count is QPC's)
 run "kernelext TITANIA_TICK_START_MS (valid values shift the tick count, invalid ones are ignored)" "TICK START OK" sh -c 'for v in "" abc -5 +5 " 5" 12x 1e3 0x10 99999999999999999999999 922337203685478; do TITANIA_TICK_START_MS="$v" ../titania kernelext.exe tick-child 0 0 || { echo "not ignored: $v"; exit 1; }; done
     TITANIA_TICK_START_MS=1000000 ../titania kernelext.exe tick-child 1000000 1060000 && TITANIA_TICK_START_MS=0 ../titania kernelext.exe tick-child 0 60000 &&
     TITANIA_TICK_START_MS=922337203685477 ../titania kernelext.exe tick-child 922337203685477 922337203745477 && ! TITANIA_TICK_START_MS=1000000 ../titania kernelext.exe tick-child 0 0 && echo TICK START OK'
-run "kernelext tick-suspend (TITANIA_TEST_SUSPEND_OFFSET_MS: GetTickCount, timeGetTime, QPC, interrupt time and message times count host suspend; unbiased interrupt time and waits do not; Nt/RtlQueryPerformanceCounter)" "KERNELEXT TICK SUSPEND OK" env TITANIA_TEST_SUSPEND_OFFSET_MS=3600000 TITANIA_STRICT=1 ../titania kernelext.exe tick-suspend
-run "kernelext tick-resume (a simulated resume while the clocks are read: one jump, QPC and GetTickCount together, never backwards, InterruptTimeBias follows)" "KERNELEXT TICK RESUME OK" env TITANIA_TEST_SUSPEND_OFFSET_MS=600000@3000 TITANIA_STRICT=1 ../titania kernelext.exe tick-resume
+run_serial "kernelext tick-suspend (TITANIA_TEST_SUSPEND_OFFSET_MS: GetTickCount, timeGetTime, QPC, interrupt time and message times count host suspend; unbiased interrupt time and waits do not; Nt/RtlQueryPerformanceCounter)" "KERNELEXT TICK SUSPEND OK" env TITANIA_TEST_SUSPEND_OFFSET_MS=3600000 TITANIA_STRICT=1 ../titania kernelext.exe tick-suspend
+run_serial "kernelext tick-resume (a simulated resume while the clocks are read: one jump, QPC and GetTickCount together, never backwards, InterruptTimeBias follows)" "KERNELEXT TICK RESUME OK" env TITANIA_TEST_SUSPEND_OFFSET_MS=600000@3000 TITANIA_STRICT=1 ../titania kernelext.exe tick-resume
 # clock reads as slow as a clocksource that is a system call (hpet, acpi_pm): the resume must still be noticed
-run "kernelext tick-resume with slow clock reads (TITANIA_TEST_SLOW_CLOCK_US: the bias follows a resume whatever a clock read costs)" "KERNELEXT TICK RESUME OK" env TITANIA_TEST_SLOW_CLOCK_US=3 TITANIA_TEST_SUSPEND_OFFSET_MS=600000@3000 TITANIA_STRICT=1 ../titania kernelext.exe tick-resume
+run_serial "kernelext tick-resume with slow clock reads (TITANIA_TEST_SLOW_CLOCK_US: the bias follows a resume whatever a clock read costs)" "KERNELEXT TICK RESUME OK" env TITANIA_TEST_SLOW_CLOCK_US=3 TITANIA_TEST_SUSPEND_OFFSET_MS=600000@3000 TITANIA_STRICT=1 ../titania kernelext.exe tick-resume
 run "kernelext TITANIA_TEST_SUSPEND_OFFSET_MS (invalid values are ignored; with TITANIA_TICK_START_MS)" "SUSPEND KNOB OK" sh -c 'for v in "" abc - -x --5 -5@5 5@-5 +5 " 5" 5@ @5 5@x 5@@5 1e3 0x10 2147483648 -2147483648 4294967296 99999999999; do TITANIA_TEST_SUSPEND_OFFSET_MS="$v" ../titania kernelext.exe tick-gap 0 2>/dev/null || { echo "not ignored: $v"; exit 1; }; done
     TITANIA_TEST_SUSPEND_OFFSET_MS=2147483647 ../titania kernelext.exe tick-gap 2147483647 && TITANIA_TEST_SUSPEND_OFFSET_MS=7 ../titania kernelext.exe tick-gap 7 &&
     ! TITANIA_TEST_SUSPEND_OFFSET_MS=7 ../titania kernelext.exe tick-gap 0 2>/dev/null >/dev/null &&
     TITANIA_TEST_SUSPEND_OFFSET_MS=5000 TITANIA_TICK_START_MS=1000000 ../titania kernelext.exe tick-child 1000000 1060000 && echo SUSPEND KNOB OK'
 # CLOCK_BOOTTIME behind CLOCK_MONOTONIC (a time namespace): the conversions keep the negative difference (bug: clamped to 0, ahead of QPC)
-run "kernelext tick-behind (TITANIA_TEST_SUSPEND_OFFSET_MS=-5000: CLOCK_BOOTTIME behind CLOCK_MONOTONIC, InterruptTimeBias 0)" "KERNELEXT TICK BEHIND OK" env TITANIA_TEST_SUSPEND_OFFSET_MS=-5000 TITANIA_STRICT=1 ../titania kernelext.exe tick-behind 5000
+run_serial "kernelext tick-behind (TITANIA_TEST_SUSPEND_OFFSET_MS=-5000: CLOCK_BOOTTIME behind CLOCK_MONOTONIC, InterruptTimeBias 0)" "KERNELEXT TICK BEHIND OK" env TITANIA_TEST_SUSPEND_OFFSET_MS=-5000 TITANIA_STRICT=1 ../titania kernelext.exe tick-behind 5000
 run "kernelext with a German user (TITANIA_LOCALE=de-DE: default LCIDs, ConvertDefaultLocale, formats)" "NLS DE OK" env TITANIA_STRICT=1 TITANIA_LOCALE=de-DE ../titania kernelext.exe nls-de
 run "kernelext with a German user from LC_ALL=de_DE.UTF-8" "NLS DE OK" env -u TITANIA_LOCALE LC_ALL=de_DE.UTF-8 TITANIA_STRICT=1 ../titania kernelext.exe nls-de
-run "kernelext from a shell with LANG/LC_TIME=de_AT (no TITANIA_LOCALE)" "KERNELEXT OK" env -u TITANIA_LOCALE -u LC_ALL LANG=de_AT.UTF-8 LC_TIME=de_AT.UTF-8 TITANIA_STRICT=1 ../titania kernelext.exe
+par_group ""
+run_serial "kernelext from a shell with LANG/LC_TIME=de_AT (no TITANIA_LOCALE)" "KERNELEXT OK" env -u TITANIA_LOCALE -u LC_ALL LANG=de_AT.UTF-8 LC_TIME=de_AT.UTF-8 TITANIA_STRICT=1 ../titania kernelext.exe
+par_group security
 run "security (tokens, SIDs, privileges, CryptoAPI, CNG, cert stores, DPAPI)" "SECURITY OK" env TITANIA_STRICT=1 ../titania security.exe
+par_group ""
 C32P=$PWD/$B/crypt32-prefix; rm -rf "$C32P"
 # automatic root update over HTTP: a local server (tests/http_server.py) that serves the test's directory under /files
 #@ crypt32http
 if want crypt32http; then
-C32HTTP=$(mktemp); python3 -I tests/http_server.py "$C32HTTP" 120 "$PWD/$T" & C32HTTPPID=$!
+C32HTTP=$(mktemp); python3 -I tests/http_server.py "$C32HTTP" ${SRV_LIFE:-120} "$PWD/$T" & C32HTTPPID=$!
 for i in 1 2 3 4 5 6 7 8 9 10; do [ -s "$C32HTTP" ] && break; sleep 0.2; done
 run "crypt32 (ASN.1, contexts, stores incl. registry/file/serialized/PKCS#7, properties, find, names, chains, policies, revocation)" "CRYPT32 OK" env TITANIA_PREFIX="$C32P" TITANIA_STRICT=1 ../titania crypt32.exe "$(cat $C32HTTP)"
-kill $C32HTTPPID 2>/dev/null; rm -f "$C32HTTP"
+par_defer "kill $C32HTTPPID 2>/dev/null; rm -f '$C32HTTP'"
 fi
 #@ crypt32http
 run "bcrypt (handle lifetime, DES/3DES/DESX/RC2/RC4/AES modes/XTS/ChaCha20-Poly1305, MD2/MD4, DH, DSA, ECC curves, KDFs, properties)" "BCRYPT OK" env TITANIA_STRICT=1 ../titania bcrypt.exe
 run "ncrypt (key storage provider: properties, handles, persisted keys, PKCS#8, ECCFULL, secret agreement)" "NCRYPT OK" env TITANIA_STRICT=1 ../titania ncrypt.exe
+par_group security
 run "security with TITANIA_UAC=1 (UAC: the filtered administrator token, run levels, compatibility layers)" "SECURITY OK" env TITANIA_STRICT=1 TITANIA_UAC=1 ../titania security.exe
+par_group ""
 run "security: RunAsInvoker starts a program with the filtered token in the default (elevated) mode" "UACCHILD FILTERED" sh -c '__COMPAT_LAYER=RunAsInvoker TITANIA_STRICT=1 ../titania uacchild.exe; [ $? = 1 ] && echo UACCHILD FILTERED' 
 run "security: Wine's user.wine.sd file security xattr (read what Wine wrote, ignore malformed ones, write Wine's layout)" "SDXATTR WINE LAYOUT OK" env TITANIA_UAC=0 python3 ../../tests/sd_xattr.py run   # owner BUILTIN\Administrators: elevated
+par_group services
 run "services (CreateService, a real service process, controls, DeleteService)" "SERVICES OK" env TITANIA_STRICT=1 ../titania services.exe
 # review 162: a service's control channel (a socket in the private runtime directory, named after the prefix's device
 # and inode and the service) serves Titania processes of this user only, and another protocol version is refused cleanly
@@ -461,12 +570,14 @@ if [ -e "$_other/tests/services.exe" ]; then
     run "services: the other architecture's program as the service (start, controls, stop across 32/64-bit)" "SERVICES CROSS OK" env TITANIA_STRICT=1 ../titania services.exe cross "Z:$PWD/$_other/tests/services.exe"
 else skip "services: the other architecture's program as the service" "build the other architecture's test-bins"; fi
 run "services with TITANIA_UAC=1 (SCM and service rights of an unelevated caller, a descriptor that lets users start a service)" "SERVICES UAC OK" env TITANIA_STRICT=1 TITANIA_UAC=1 sh -c '../titania services.exe uac-setup && __COMPAT_LAYER=RunAsInvoker ../titania services.exe uac-user; R=$?; ../titania services.exe uac-cleanup; exit $R'
+par_serial_begin   # the Schedule service outlives each test (and checks a real pid)
 TSP=$PWD/$B/tasksched-prefix; rm -rf "$TSP"; mkdir -p "$TSP"   # the Schedule service lives and ends with this prefix's processes
 run "tasksched (Task Scheduler 2.0: folders, XML registration and round trip, Run, IDispatch by name, time triggers with RandomDelay, registration triggers, the Schedule service, schtasks.exe)" "TASKSCHED OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_PREFIX="$TSP" ../titania tasksched.exe
 run "tasksched logon and boot triggers (the next session's first process starts the Schedule service, once per host login)" "LOGON AGAIN OK" env TITANIA_STRICT=1 TITANIA_PREFIX="$TSP" sh -c '../titania tasksched.exe logon-setup && sleep 6 && ../titania tasksched.exe logon-check && sleep 6 && ../titania tasksched.exe logon-again'
 run "tasksched run times (GetRunTimes: DST in Europe/Berlin, weekly masks, month ends, monthly triggers, repetition)" "TASKSCHED RUNTIMES OK" env TITANIA_STRICT=1 TITANIA_PREFIX="$TSP" TZ=Europe/Berlin ../titania tasksched.exe runtimes
 # H1: the scheduler's socket (in the private runtime directory, named after the prefix's device and inode) serves Titania processes only
 run "tasksched: the scheduler refuses a program that is not Titania" "H1 OK" env TITANIA_STRICT=1 TITANIA_PREFIX="$TSP" sh -c 'd="$XDG_RUNTIME_DIR/titania"; [ -n "$XDG_RUNTIME_DIR" ] && [ -d "$d" ] || d=/tmp/titania-$(id -u); ../titania tasksched.exe h1-setup && r=$(python3 ../../tests/tasksched_peer.py "$(printf "%s/sched-%x-%x" "$d" $(stat -L -c "%d %i" "$TITANIA_PREFIX"))"); echo "$r"; [ "$r" = "PEER REFUSED" ] && ../titania tasksched.exe h1-check'
+par_serial_end
 TSU=$PWD/$B/tasksched-uac; rm -rf "$TSU"; mkdir -p "$TSU"
 run "tasksched with TITANIA_UAC=1 (who may register elevated and SYSTEM tasks, what they run with)" "TASKSCHED UAC OK" env TITANIA_STRICT=1 TITANIA_UAC=1 TITANIA_PREFIX="$TSU" ../titania tasksched.exe uac
 TSH=$PWD/$B/tasksched-hostile; rm -rf "$TSH"; mkdir -p "$TSH/drive_c/windows/system32/Tasks/Evil"
@@ -511,14 +622,16 @@ run "syscall (Windows system calls the program makes itself: syscall/int 0x2e wi
 run "instrcb (ProcessInstrumentationCallback: called after ntdll's system call stubs, direct system calls, exception and APC dispatch, a new thread's start; never after NtContinue; another process's; 32-bit: STATUS_NOT_SUPPORTED)" "INSTRCB OK" env TITANIA_STRICT=1 ../titania instrcb.exe
 run "perflib (performance counter providers v2: counter sets, instances, values by reference and direct; error codes)" "PERFLIB OK" env TITANIA_STRICT=1 ../titania perflib.exe
 run "rpcrt4 (UUIDs, kernel32/kernelbase GetProcAddress split)" "RPCRT4 OK" env TITANIA_STRICT=1 ../titania rpcrt4.exe
+par_group rpcndr
 run "rpcndr (NDR engine: stubless proxies, interpreted stubs, every type class, hostile messages; plain RPC over ncalrpc/ncacn_np, endpoint mapper, context handle rundown; COM through a proxy/stub DLL)" "RPCNDR OK" env TITANIA_STRICT=1 ../titania rpcndr.exe
 if [ -e "$_other/tests/rpcndr.exe" ] && [ -e "$_other/tests/rpcndr_ps.dll" ]; then
     run "rpcndr across architectures (32 <-> 64-bit client and server)" "RPCNDR OK" env TITANIA_STRICT=1 ../titania rpcndr.exe cross
 else skip "rpcndr across architectures" "build the other architecture's test-bins"; fi
+par_group ""
 run "shlwapi (Path*, Str*, Url*, SH* registry, user-specific and shell keys, MIME database, file and memory streams, IStream_/IUnknown_ helpers, connection points, colors, wsprintf)" "SHLWAPI OK" env TITANIA_STRICT=1 ../titania shlwapi.exe
 run "shlwapi ShellMessageBoxA/W: FormatMessage inserts (ANSI strings for A)" "MessageBox \[CapA\]: ansi abcdef n=42" env TITANIA_STRICT=1 ../titania shlwapi.exe msgbox
 run "shlwapi ShellMessageBoxW inserts" "MessageBox \[CapW\]: wide uvwxyz n=7" env TITANIA_STRICT=1 ../titania shlwapi.exe msgbox
-run "process (CreateProcess, pipes, environment, suspended start, TerminateProcess, jobs, Nt thread and job calls)" "PROCESS OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania process.exe
+run_serial "process (CreateProcess, pipes, environment, suspended start, TerminateProcess, jobs, Nt thread and job calls)" "PROCESS OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania process.exe
 run "process: no TITANIA_* host setting and no host-only variable (HOME, PWD, LD_*, XDG_*, QT_*, VK_*, ...) in the environment block, the child's either (as Windows)" "PROCESS NOENV OK" env -u TITANIA_TEST_ENV TITANIA_STRICT=1 HOME="${HOME:-/root}" PWD=/tmp OLDPWD= SHLVL=2 SHELL=/bin/sh USER=tt LOGNAME=tt LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-/nonexistent}" XDG_TT_TEST=1 DBUS_TT_TEST=1 WAYLAND_TT_TEST=1 QT_QPA_PLATFORM=wayland VK_TT_TEST=1 SSH_AUTH_SOCK=/nonexistent KDE_FULL_SESSION=true XCURSOR_SIZE=24 DISPLAY=:99 DXVK_TT_TEST=1 VKD3D_TT_TEST=2 PROTON_TT_TEST=3 SteamGameId=480 TERM=xterm LANG=C.UTF-8 HOMEDRIVE_TT=4 LD=5 XDG=6 __GL_TT_TEST=7 VKX_TT=8 MANGOHUD=0 SDL_VIDEODRIVER=wayland,x11 SDL_AUDIODRIVER=pipewire GDK_BACKEND=x11 SDL_GAMECONTROLLERCONFIG=tt SDL_AUDIO_DRIVER=pulseaudio,wasapi INVOCATION_ID=1 GTK_MODULES=x TITANIA_WINENV_HOME=C:/home TITANIA_WINENV_QT_SCALE_FACTOR=2 ../titania process.exe noenv
 run "process: unimplemented-import stubs are never writable and executable (review S2)" "PROCESS STUBPAGE OK" ../titania process.exe stubpage
 run "process: an unimplemented-import stub aborts under TITANIA_STRICT" "TITANIA_STRICT set, aborting" env TITANIA_STRICT=1 ../titania process.exe stubpage
@@ -545,14 +658,14 @@ run "process: TITANIA_DEBUG exit trace survives a zeroed, inaccessible PE header
   grep -q 'relay, thread [0-9]* (oldest first):' exittrace2.out || ok=0
   [ \$ok = 1 ] && echo 'EXITTRACE NOHEADER OK' || cat exittrace2.out; rm -f exittrace2.out"
 run "process: a stub of a function with no known prototype says so under TITANIA_DEBUG (audit 5.1)" "TtNoSuchExportS2: no prototype known" env TITANIA_DEBUG=1 ../titania process.exe stubpage
-run "process: the handle broker refuses a non-Titania program of the user (GET, PUT, CLOSE; review S1)" "HBROKER INTRUDER OK" sh -c "rm -f hbhold.txt hbhold.done; TITANIA_STRICT=1 ../titania process.exe hbhold >../hbhold.log 2>&1 & P=\$!; i=0; until [ -s hbhold.txt ] || [ \$i -ge 300 ]; do sleep 0.1; i=\$((i+1)); done; ./hbroker_intruder \$(cat hbhold.txt); R=\$?; : >hbhold.done; wait \$P; H=\$?; cat ../hbhold.log; [ \$R = 0 ] && [ \$H = 0 ] && echo HBROKER INTRUDER OK"
+run_serial "process: the handle broker refuses a non-Titania program of the user (GET, PUT, CLOSE; review S1)" "HBROKER INTRUDER OK" sh -c "rm -f hbhold.txt hbhold.done; TITANIA_STRICT=1 ../titania process.exe hbhold >../hbhold.log 2>&1 & P=\$!; i=0; until [ -s hbhold.txt ] || [ \$i -ge 300 ]; do sleep 0.1; i=\$((i+1)); done; ./hbroker_intruder \$(cat hbhold.txt); R=\$?; : >hbhold.done; wait \$P; H=\$?; cat ../hbhold.log; [ \$R = 0 ] && [ \$H = 0 ] && echo HBROKER INTRUDER OK"
 # review 141 H1 and M2: 8 silent clients from a Titania process (hbroker_stall.so preloaded into a runtime) do not hold
 # up a request (they cost 8 x 250 ms before); a request sent by a program that is not Titania on a connection a process
 # made before it ran Titania is refused (the sender of each request is checked, not the process that connected)
-run "process: the handle broker checks each request's sender and is not held up by silent clients (review 141 H1, M2)" "HBROKER EXEC OK" sh -c "rm -f hbhold.txt hbhold.done hbstall.ready; TITANIA_STRICT=1 ../titania process.exe hbhold >../hbhold.log 2>&1 & P=\$!; i=0; until [ -s hbhold.txt ] || [ \$i -ge 300 ]; do sleep 0.1; i=\$((i+1)); done; set -- \$(cat hbhold.txt); stall() { rm -f hbstall.ready; HB_STALL_PID=\$1 HB_STALL_N=8 HB_STALL_READY=\$PWD/hbstall.ready LD_PRELOAD=\$PWD/hbroker_stall.so ../titania nonexistent.exe & S=\$!; i=0; until [ -e hbstall.ready ] || [ \$i -ge 100 ]; do sleep 0.1; i=\$((i+1)); done; }; stall \$1; ./hbroker_intruder exec \$1 \$2 \$PWD/../titania; E=\$?; kill \$S; wait \$S; stall \$1; ./hbroker_intruder timed \$1 \$2; T=\$?; kill \$S; wait \$S; : >hbhold.done; wait \$P; H=\$?; rm -f hbstall.ready; cat ../hbhold.log; [ \$T = 0 ] && [ \$E = 0 ] && [ \$H = 0 ] && echo HBROKER EXEC OK"
+run_serial "process: the handle broker checks each request's sender and is not held up by silent clients (review 141 H1, M2)" "HBROKER EXEC OK" sh -c "rm -f hbhold.txt hbhold.done hbstall.ready; TITANIA_STRICT=1 ../titania process.exe hbhold >../hbhold.log 2>&1 & P=\$!; i=0; until [ -s hbhold.txt ] || [ \$i -ge 300 ]; do sleep 0.1; i=\$((i+1)); done; set -- \$(cat hbhold.txt); stall() { rm -f hbstall.ready; HB_STALL_PID=\$1 HB_STALL_N=8 HB_STALL_READY=\$PWD/hbstall.ready LD_PRELOAD=\$PWD/hbroker_stall.so ../titania nonexistent.exe & S=\$!; i=0; until [ -e hbstall.ready ] || [ \$i -ge 100 ]; do sleep 0.1; i=\$((i+1)); done; }; stall \$1; ./hbroker_intruder exec \$1 \$2 \$PWD/../titania; E=\$?; kill \$S; wait \$S; stall \$1; ./hbroker_intruder timed \$1 \$2; T=\$?; kill \$S; wait \$S; : >hbhold.done; wait \$P; H=\$?; rm -f hbstall.ready; cat ../hbhold.log; [ \$T = 0 ] && [ \$E = 0 ] && [ \$H = 0 ] && echo HBROKER EXEC OK"
 # review 141 R1: a request sent right after accept, before the listener's check (test hooks: the listener sleeps 300 ms
 # there, the client sends 100 ms after connecting) still carries its sender's credentials and is served
-run "process: the handle broker serves a request sent between accept and its check (review 141 R1)" "HBROKER FETCH OK" sh -c "rm -f hbhold.txt hbhold.done; TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_HB_ACCEPT_DELAY=300 ../titania process.exe hbhold >../hbhold.log 2>&1 & P=\$!; i=0; until [ -s hbhold.txt ] || [ \$i -ge 300 ]; do sleep 0.1; i=\$((i+1)); done; set -- \$(cat hbhold.txt); TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_HB_SEND_DELAY=100 ../titania process.exe hbfetch \$1 \$2; R=\$?; : >hbhold.done; wait \$P; H=\$?; cat ../hbhold.log; [ \$R = 0 ] && [ \$H = 0 ] && echo HBROKER FETCH OK"
+run_serial "process: the handle broker serves a request sent between accept and its check (review 141 R1)" "HBROKER FETCH OK" sh -c "rm -f hbhold.txt hbhold.done; TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_HB_ACCEPT_DELAY=300 ../titania process.exe hbhold >../hbhold.log 2>&1 & P=\$!; i=0; until [ -s hbhold.txt ] || [ \$i -ge 300 ]; do sleep 0.1; i=\$((i+1)); done; set -- \$(cat hbhold.txt); TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_HB_SEND_DELAY=100 ../titania process.exe hbfetch \$1 \$2; R=\$?; : >hbhold.done; wait \$P; H=\$?; cat ../hbhold.log; [ \$R = 0 ] && [ \$H = 0 ] && echo HBROKER FETCH OK"
 # review 141 M1: the 64-bit runtime as a copy outside the standard layout (TITANIA32 names the 32-bit one) resumes and
 # duplicates into its 32-bit child: the child's broker must know its parent's runtime (TITANIA64 from the hand-over)
 if [ "$B" = build ] && [ -x build32/titania ] && [ -e build32/tests/process.exe ]; then
@@ -561,8 +674,10 @@ else skip "process: a 64-bit runtime outside the standard layout drives its 32-b
 if [ -e "$_other/tests/process.exe" ]; then
     run "process: VirtualAllocEx & co. between the 32- and the 64-bit runtime" "PROCESS REMOTEVM CROSS OK" env TITANIA_STRICT=1 ../titania process.exe remotevm-cross "Z:$PWD/$_other/tests/process.exe"
 else skip "process: VirtualAllocEx & co. between the 32- and the 64-bit runtime" "build the other architecture's test-bins"; fi
+par_group iocp
 run "iocp (completion ports, overlapped file I/O, notification modes, job messages)" "IOCP OK" env TITANIA_STRICT=1 ../titania iocp.exe
 run "iocp thread-pool I/O (CreateThreadpoolIo: start/cancel counting, waits, close, cleanup groups; BindIoCompletionCallback)" "IOCP TPIO OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania iocp.exe tpio
+par_group ""
 run "pipe (named pipes: overlapped server, IOCP, messages, cancel, broken pipe, cross-process client)" "PIPE OK" env TITANIA_STRICT=1 ../titania pipe.exe
 run "pipe without io_uring (TITANIA_IO_URING=0: the poll path, POLLERR of a peer gone with unread data)" "PIPE OK" env TITANIA_STRICT=1 TITANIA_IO_URING=0 ../titania pipe.exe
 # without XDG_RUNTIME_DIR the pipe and share-lock directories are made in /tmp, whatever TMPDIR says (processes with
@@ -570,7 +685,7 @@ run "pipe without io_uring (TITANIA_IO_URING=0: the poll path, POLLERR of a peer
 # private <name>-<uid>.1 is, by every process (bug: a plain mkdir used it). TITANIA_TEST_TMP (test hooks) stands for /tmp.
 # (A fresh mktemp directory in /tmp: socket paths must fit sun_path.)
 run "pipe without XDG_RUNTIME_DIR: planted /tmp/titania-pipes-<uid> (symlink) and titania-share-<uid> (0777) are not used; TMPDIR is not followed (TITANIA_TEST_TMP stands for /tmp)" "TMPFB OK" sh -c 'T=$(mktemp -d /tmp/ttfb.XXXXXX) || exit 1; U=$(id -u); mkdir -p "$T/elsewhere" "$T/other" && ln -s "$T/elsewhere" "$T/titania-pipes-$U" && mkdir -m 777 "$T/titania-share-$U" && env -u XDG_RUNTIME_DIR TMPDIR="$T/other" TITANIA_TEST_HOOKS=1 TITANIA_TEST_TMP="$T" TITANIA_STRICT=1 ../titania pipe.exe | grep -q "PIPE OK" && [ -z "$(find "$T/elsewhere" "$T/titania-share-$U" -mindepth 1)" ] && [ -z "$(find "$T/other" -name "titania-pipes*" -o -name "titania-share*")" ] && [ -d "$T/titania-pipes-$U.1" ] && rm -rf "$T" && echo TMPFB OK'
-run "shared (inherited handles, handle lists, named mutexes/sections across processes, abandoned mutexes, 500 and 10000 shared events: wake latency, relay CPU and threads, create/delete churn)" "SHARED OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania shared.exe
+run_serial "shared (inherited handles, handle lists, named mutexes/sections across processes, abandoned mutexes, 500 and 10000 shared events: wake latency, relay CPU and threads, create/delete churn)" "SHARED OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania shared.exe
 if [ -e "$_other/tests/shared.exe" ]; then
     run "shared across architectures (named events/mutexes/semaphores/sections plain, Global\\ and Local\\ both ways, inherited, duplicated, abandoned, a page lock of a dead process)" "SHARED XARCH OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania shared.exe xarch
 else skip "shared across architectures" "build the other architecture's test-bins"; fi
@@ -583,8 +698,10 @@ run "stackalign (i386: builtins, callbacks, fork entered at every esp mod 16)" "
 # HarfBuzz for this architecture (the runtime loads it at run time; without it the cmap shaper)
 case $B in build32) hb_pat='libharfbuzz.so.0 (libc6)' ;; *) hb_pat='libharfbuzz.so.0 (libc6,x86-64)' ;; esac
 DW_HB=0; PATH=$PATH:/sbin:/usr/sbin ldconfig -p 2>/dev/null | grep -qF "$hb_pat" && DW_HB=1
+par_group dwrite
 run "dwrite (system collection, names, matching, faces, tables, loaders, outlines, rasterization, GDI interop, text analyzer, shaping, typography, layouts)" "DWRITE OK" env TITANIA_STRICT=1 TITANIA_TEST_HARFBUZZ=$DW_HB ../titania dwrite.exe
 run "dwrite without HarfBuzz (the cmap shaper)" "DWRITE OK" env TITANIA_STRICT=1 TITANIA_DWRITE_NO_HARFBUZZ=1 ../titania dwrite.exe
+par_group ""
 run "wic (windowscodecs: factory, streams, palettes, bitmaps, converter exactness, scaler/clipper/flip, PNG/BMP/JPEG round trips, GIF/ICO/TIFF/DDS, metadata queries, component infos)" "WIC OK" env TITANIA_STRICT=1 ../titania wic.exe
 run "gdiplus (startup, PNG/BMP/JPEG decode from strict streams and files, LockBits, drawing to bitmaps and DIB HDCs, text, codecs, save round trips, NotImplemented where Windows has it)" "GDIPLUS OK" ../titania gdiplus.exe
 run "gdiplusext (all 630 exports by name and ordinal, property items, RotateFlip, effects, gradients, pens, containers, image attributes, fonts, string formats, metafiles)" "GDIPLUSEXT OK" ../titania gdiplusext.exe
@@ -600,6 +717,7 @@ run "opengl (WGL on EGL: pixel formats, legacy/core/debug contexts, read-back, s
 run "glu (glu32 imported: strings, projection, tessellator callbacks, quadrics, mipmaps, gluScaleImage, NURBS)" "GLU OK" env TITANIA_STRICT=1 ../titania glu.exe
 run "gdifont (face cache: matching, sizes, quality, threads, fallback; glyph metrics; font resources; enumeration; kerning; charsets)" "GDIFONT OK" env TITANIA_STRICT=1 ../titania gdifont.exe
 run "gdi32 (DIBs, blits, ROPs, shapes, regions, mapping, paths, alpha, text, window DCs, metafiles)" "GDI OK" ../titania gdi.exe
+par_group codepage
 run "codepage (legacy code pages: SBCS/DBCS tables, best fit, GetCPInfo, lead bytes)" "CODEPAGE OK" env TITANIA_STRICT=1 ../titania codepage.exe
 run "codepage acp (ACP/OEMCP from the system locale, TITANIA_ACP, console code pages)" "CODEPAGE ACP OK" sh -c 'for l in ja-JP:932:932 de-DE:1252:850 ru_RU.UTF-8:1251:866 en-US:1252:437 hi-IN:65001:65001 zh-TW:950:950 sr_RS@latin:1250:852 C:1252:437; do
     loc=${l%%:*}; rest=${l#*:}; a=${rest%%:*}; o=${rest#*:}
@@ -617,18 +735,21 @@ run "codepage editchar (characters typed into an EDIT, plain and under A/W subcl
     loc=${t%%:*}; rest=${t#*:}; TITANIA_LOCALE=$loc TITANIA_STRICT=1 ../titania codepage.exe editchar ${rest%%:*} ${rest#*:} | grep -q "CODEPAGE EDITCHAR OK" || { echo "wrong for $loc"; exit 1; }; done; echo CODEPAGE EDITCHAR OK'
 run "codepage awmsg (A/W message translation: SendMessageA/W, PostMessageA, Get/PeekMessageA, DispatchMessageA/W, CallWindowProcA/W, procedure handles, controls: 1252, 1251, 932)" "CODEPAGE AWMSG OK" sh -c 'for t in de-DE:1252:20ac ru-RU:1251:44f ja-JP:932:3042; do
     loc=${t%%:*}; rest=${t#*:}; TITANIA_LOCALE=$loc TITANIA_STRICT=1 ../titania codepage.exe awmsg ${rest%%:*} ${rest#*:} | grep -q "CODEPAGE AWMSG OK" || { echo "wrong for $loc"; exit 1; }; done; echo CODEPAGE AWMSG OK'
+par_group ""
 run "pathcch (PathCch* path API set)" "PATHCCH OK" env TITANIA_STRICT=1 ../titania pathcch.exe
 # TITANIA_TICK_MS=15.625: the NtSetTimerResolution checks need a coarse default to see requests change the page's tick
-run "threads (sync objects, SRW, CV, TLS, waits)"  "THREADS OK" env TITANIA_TICK_MS=15.625 ../titania threads.exe
-run "threads: another process's settings while its handle broker is busy (review 248 R-M1)" "PINFO BUSY OK" env TITANIA_TEST_HOOKS=1 TITANIA_TEST_HB_ACCEPT_DELAY=400 ../titania threads.exe pinfo-busy
+run_serial "threads (sync objects, SRW, CV, TLS, waits)"  "THREADS OK" env TITANIA_TICK_MS=15.625 ../titania threads.exe
+run_serial "threads: another process's settings while its handle broker is busy (review 248 R-M1)" "PINFO BUSY OK" env TITANIA_TEST_HOOKS=1 TITANIA_TEST_HB_ACCEPT_DELAY=400 ../titania threads.exe pinfo-busy
 run "files (paths, case-insensitivity, find, CRT)" "FILES OK"   ../titania files.exe
 run "files far-future and pre-1601 host file times (clamped to the FILETIME range, never negative)" "FILES FARTIME OK" sh -c 'd=$(mktemp -d /dev/shm/tt-fartime.XXXXXX 2>/dev/null || mktemp -d) || exit 1; touch "$d/far" "$d/edge" "$d/old"; touch -m -d @1000000000000 "$d/far" && touch -m -d @910692730085.999999999 "$d/edge" && touch -m -d @-20000000000 "$d/old"; if [ "$(stat -c %Y "$d/far" "$d/old" | tr "\n" " ")" != "1000000000000 -20000000000 " ]; then echo "file system without 64-bit times: FILES FARTIME OK (skipped)"; rm -rf "$d"; exit 0; fi; ../titania files.exe fartime "Z:$d"; R=$?; rm -rf "$d"; exit $R'
-run "comm (serial ports on a loopback pty: DCB, timeouts, queues, events, overlapped I/O, BuildCommDCB)" "COMM OK" env TITANIA_STRICT=1 python3 ../../tests/serial_loop.py "$TITANIA_PREFIX/dosdevices/com7" ../titania comm.exe
+run "comm (serial ports on a loopback pty: DCB, timeouts, queues, events, overlapped I/O, BuildCommDCB)" "COMM OK" sh -c 'exec env TITANIA_STRICT=1 python3 ../../tests/serial_loop.py "$TITANIA_PREFIX/dosdevices/com7" ../titania comm.exe'
 run "cxx (C++ exceptions, std::thread)"             "CXX OK"     ../titania cxx.exe
+par_group pfx:registry
 run "registry (A/W, enum, RegGetValue, defaults; running processes share changes and notifications, volatile keys, compaction, path rules; access checks, key handles across processes, Low integrity)" "REGISTRY OK" env TITANIA_TEST_HOOKS=1 ../titania registry.exe
 run "registry persistence (second process)"        "REGISTRY PERSIST OK" ../titania registry.exe verify
 run "registry shared between processes (child sees parent, parent sees child, no lost writes)" "REGISTRY SHARE VERIFY OK" sh -c "../titania registry.exe share && ../titania registry.exe share-verify"
 run "registry with TITANIA_UAC=1 (access checks: HKLM read-only for the filtered token, HKCU the user's, HKCR placement, privileges)" "REGISTRY UAC OK" env TITANIA_UAC=1 ../titania registry.exe uac
+par_group ""
 run "sockets (TCP v4/v6, select, UDP, WSAPoll, DNS)" "SOCKETS OK" ../titania sockets.exe
 run "async sockets (event select, overlapped/IOCP, AcceptEx/ConnectEx, APCs)" "SOCKASYNC OK" ../titania sockasync.exe
 run "message sockets (WSAAsyncSelect, WSAAsyncGetXByY, wsock32 ordinals)" "SOCKMSG OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania sockmsg.exe
@@ -646,29 +767,34 @@ run "network carrier (in a network namespace: an adapter without a carrier is do
 # HTTP(S) through libcurl: a local server on a free port (tests/http_server.py)
 #@ http
 if want http; then
-HTTPPORT=$(mktemp); python3 -I tests/http_server.py "$HTTPPORT" 120 & HTTPPID=$!
+HTTPPORT=$(mktemp); python3 -I tests/http_server.py "$HTTPPORT" ${SRV_LIFE:-120} & HTTPPID=$!
 for i in 1 2 3 4 5 6 7 8 9 10; do [ -s "$HTTPPORT" ] && break; sleep 0.2; done
+par_group http
 run "WinINet (sync/async HTTP, headers, cookies, URLs)" "WININET OK" ../titania wininet.exe "$(cat $HTTPPORT)"
 run "WinHTTP (sync/async callbacks, options, cookies)" "WINHTTP OK" ../titania winhttp.exe "$(cat $HTTPPORT)"
+par_group ""
 run "WinHTTP WebSockets (upgrade, frames, fragments, close handshake, async) against an in-test loopback server" "WINHTTPWS OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania winhttpws.exe
 MSXTLS=; MSXTLSPID=
 if command -v openssl >/dev/null; then
-    MSXTLS=$(mktemp); python3 -I tests/tls_echo.py "$MSXTLS" 60 & MSXTLSPID=$!
+    MSXTLS=$(mktemp); python3 -I tests/tls_echo.py "$MSXTLS" ${SRV_LIFE:-60} & MSXTLSPID=$!
     for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do [ -s "$MSXTLS" ] && break; sleep 0.2; done
 fi
+par_group http
 run "msxml (DOM on libxml2: parse, XPath, edit, save, errors, properties, DTD validation, XSLT, XMLHTTP)" "MSXML OK" env TITANIA_STRICT=1 ../titania msxml.exe "$(cat $HTTPPORT)" ${MSXTLS:+"$(cat $MSXTLS)"}
-[ -n "$MSXTLSPID" ] && kill $MSXTLSPID 2>/dev/null; [ -n "$MSXTLS" ] && rm -f "$MSXTLS"
-kill $HTTPPID 2>/dev/null; rm -f "$HTTPPORT"
+par_group ""
+[ -n "$MSXTLSPID" ] && par_defer "kill $MSXTLSPID 2>/dev/null"
+[ -n "$MSXTLS" ] && par_defer "rm -f '$MSXTLS'"
+par_defer "kill $HTTPPID 2>/dev/null; rm -f '$HTTPPORT'"
 fi
 #@ http
 #@ tls
 if want tls; then
 # TLS through SSPI/Schannel (OpenSSL): a local TLS echo server with a fresh self-signed certificate
 if command -v openssl >/dev/null; then
-    TLSPORT=$(mktemp); python3 -I tests/tls_echo.py "$TLSPORT" 60 & TLSPID=$!
+    TLSPORT=$(mktemp); python3 -I tests/tls_echo.py "$TLSPORT" ${SRV_LIFE:-60} & TLSPID=$!
     for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do [ -s "$TLSPORT" ] && break; sleep 0.2; done
     run "Schannel (SSPI TLS client: handshake, stream messages, certificates)" "SCHANNEL OK" ../titania schannel.exe "$(cat $TLSPORT)"
-    kill $TLSPID 2>/dev/null; rm -f "$TLSPORT"
+    par_defer "kill $TLSPID 2>/dev/null; rm -f '$TLSPORT'"
 else skip schannel "no openssl command for the test certificate"; fi
 fi
 #@ tls
@@ -680,16 +806,18 @@ if command -v openssl >/dev/null && python3 -I tests/authenticode_sign.py $T/hel
     # timestamped copies (RFC 3161, countersignature now / in two days / broken) and one whose signer names a listed root as issuer
     for k in ts:rfc3161 tsl:legacy tsfut:legacy-future tsbad:legacy-bad tsnoeku:legacy-noeku; do python3 -I tests/authenticode_sign.py $T/hello.exe $T/signed_${k%%:*}.exe --timestamp ${k#*:} 2>/dev/null; done
     python3 -I tests/crypt32_trust_fixtures.py fetch3_root $T/fetch3_root.der && python3 -I tests/authenticode_sign.py $T/hello.exe $T/signed_fake.exe --issuer-der $T/fetch3_root.der 2>/dev/null
+    par_group authenticode
     run "Authenticode (WinVerifyTrust, CryptQueryObject, signer info)" "AUTHENTICODE OK" env TITANIA_STRICT=1 ../titania authenticode.exe signed.exe tampered.exe hello.exe
     if python3 -I tests/authenticode_pkg.py $T 2>/dev/null; then
         run "Authenticode of Windows Installer packages and cabinets (stream digest, extended signature, cabinet reserve; the signer's chain)" "AUTHENTICODE PKG OK" env TITANIA_STRICT=1 ../titania authenticode.exe pkg
     else echo "  FAIL  authenticode packages: tests/authenticode_pkg.py"; fail=$((fail+1)); fi
+    par_group ""
 else skip authenticode "no openssl command to sign the test program"; fi
 fi
 #@ authenticode
 # avrt (MMCSS): no rtkit/portal reachable, then against a fake rtkit/portal with no realtime/nice limits of
 # its own (prlimit), so every request goes over D-Bus; the RLIMIT_RTTIME demotion needs RLIMIT_RTPRIO > 0
-run "avrt (MMCSS: task names/indexes, handles, error codes, SystemResponsiveness, registry tasks, thread ordering groups; Linux scheduling within this process's limits)" "AVRT OK" \
+run_serial "avrt (MMCSS: task names/indexes, handles, error codes, SystemResponsiveness, registry tasks, thread ordering groups; Linux scheduling within this process's limits)" "AVRT OK" \
     env DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent TITANIA_STRICT=1 ../titania avrt.exe
 if command -v dbus-run-session >/dev/null && command -v prlimit >/dev/null && python3 -c "import dbus, gi" 2>/dev/null; then
     for m in rtkit portal refuse; do
@@ -702,7 +830,7 @@ if command -v dbus-run-session >/dev/null && command -v prlimit >/dev/null && py
     done
 else skip "avrt through a fake rtkit/portal" "dbus-run-session, prlimit or python3-dbus/gi missing"; fi
 if [ "$(ulimit -r)" != 0 ]; then
-    run "avrt: a realtime thread that never sleeps is demoted at RLIMIT_RTTIME, the process lives" "AVRT XCPU OK" \
+    run_serial "avrt: a realtime thread that never sleeps is demoted at RLIMIT_RTTIME, the process lives" "AVRT XCPU OK" \
         env DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent ../titania avrt.exe xcpu
 else skip "avrt RLIMIT_RTTIME demotion" "RLIMIT_RTPRIO is 0 (needs a realtime group or CAP_SYS_NICE)"; fi
 # audio: WASAPI into PipeWire (Titania's only sound server). Without a reachable server a private one
@@ -710,6 +838,7 @@ else skip "avrt RLIMIT_RTTIME demotion" "RLIMIT_RTPRIO is 0 (needs a realtime gr
 # profile, no hardware); the sink's monitor is recorded to prove the tone actually arrived
 #@ audio
 if want audio; then
+par_serial_begin
 pw_up() { pw-cli info 0 >/dev/null 2>&1; }
 if ! pw_up && command -v pipewire >/dev/null && command -v wireplumber >/dev/null; then pw_private_start; fi
 if pw_up && command -v pw-record >/dev/null && command -v wpctl >/dev/null; then
@@ -748,40 +877,38 @@ run "mmdevapi (ActivateAudioInterfaceAsync, DllGetClassObject, IMMDeviceActivato
 if [ -n "$PW_DIR" ] && command -v wpctl >/dev/null && command -v pw-cli >/dev/null; then
     run "mmdevapi: DefaultAudioCaptureDeviceChanged follows the server's default source" "MMDEVAPI DEFCHANGE OK" env TITANIA_STRICT=1 PIPEWIRE_REMOTE="$PW_DIR/pipewire-0" sh ../../tests/audio_default.sh ../titania mmdevapi.exe defchange
 else skip "mmdevapi: DefaultAudioCaptureDeviceChanged" "needs the private PipeWire server (no server reachable, pipewire and wireplumber installed)"; fi
+par_serial_end
 fi
 #@ audio
-PADDIR=$(mktemp -d)
-run "xinput (evdev mapping, hotplug, rumble, two layouts)" "XINPUT OK" sh -c "FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_pad.py $PADDIR & TITANIA_INPUT_DIR=$PADDIR ../titania xinput.exe; wait"
-rm -rf "$PADDIR"
-XUSBDIR=$(mktemp -d)
-run "xusb (XUSB interface of XInput pads: enumeration, containers, IOCTL_XUSB_*, waits, unplug)" "XUSB OK" sh -c ": >../fake-xusb.log; FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_xusb.py $XUSBDIR 60 >../fake-xusb.log 2>&1 & i=0; until grep -q 'FAKE XUSB READY' ../fake-xusb.log || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_INPUT_DIR=$XUSBDIR/input TITANIA_HID_ROOT=$XUSBDIR/hid ../titania xusb.exe; R=\$?; wait; exit \$R"
-rm -rf "$XUSBDIR"
-JOYDIR=$(mktemp -d)
-run "dinput (DirectInput 8/7: keyboard and mouse via SendInput, a synthetic flight stick, force feedback)" "DINPUT OK" sh -c "FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_joy.py $JOYDIR & TITANIA_STRICT=1 TITANIA_INPUT_DIR=$JOYDIR ../titania dinput.exe; wait"
-run "dinput stress (Acquire/Unacquire/Poll/GetDeviceState on 4 threads while the stick streams and unplugs: no lock-order deadlock)" "DINPUT STRESS OK" sh -c "FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_joy.py $JOYDIR stress & TITANIA_STRICT=1 TITANIA_INPUT_DIR=$JOYDIR ../titania dinput.exe stress; R=\$?; wait; exit \$R"
-run "dinput gap (the pad unplugs between Acquire's controller read and its lock: DIERR_INPUTLOST, not frozen data)" "DINPUT GAP OK" sh -c "FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_joy.py $JOYDIR stress & TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_INPUT_DIR=$JOYDIR ../titania dinput.exe gap; R=\$?; wait; exit \$R"
-rm -rf "$JOYDIR"
-HIDDIR=$(mktemp -d)
-run "hid (setupapi/cfgmgr32 device tree, hid.dll HidD/HidP, report I/O, hotplug notifications)" "HID OK" sh -c ": >../fake-hid.log; python3 -I ../../tests/fake_hid.py $HIDDIR 60 >../fake-hid.log 2>&1 & i=0; until grep -q 'FAKE HID READY' ../fake-hid.log || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; TITANIA_STRICT=1 TITANIA_JOYSTICK=0 TITANIA_HID_ROOT=$HIDDIR ../titania hid.exe; wait"
-rm -rf "$HIDDIR"
-DRMDIR=$(mktemp -d)
-run "display (EnumDisplayDevices, monitor/adapter devices with EDID, QueryDisplayConfig, DisplayConfigGetDeviceInfo)" "DISPLAY OK" sh -c "python3 -I ../../tests/fake_drm.py $DRMDIR >/dev/null && env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_DRM_ROOT=$DRMDIR ../titania display.exe"
-run "dwm (vblank timing headless: DwmFlush, DwmGetCompositionTimingInfo, D3DKMTGetScanLine/WaitForVerticalBlankEvent, injected feedback)" "DWM OK" sh -c "env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_DRM_ROOT=$DRMDIR ../titania dwm.exe"
-run "dwm with CLOCK_BOOTTIME behind CLOCK_MONOTONIC (a time namespace: qpcVBlank never ahead of QPC; bug: clamped bias, 5 s ahead)" "DWM OK" sh -c "env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_SUSPEND_OFFSET_MS=-5000 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_DRM_ROOT=$DRMDIR ../titania dwm.exe"
-run "dwm resume (a simulated host resume while pacing on vblanks: the grid follows QPC's jump, no stall, cRefresh does not jump, feedback in QPC time)" "DWM RESUME OK" sh -c "env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_SUSPEND_OFFSET_MS=600000@1500 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_DRM_ROOT=$DRMDIR ../titania dwm.exe resume"
-run "dwm resume with slow clock reads and without the tick updater (a simulated host resume while pacing on vblanks: the grid follows QPC's jump, no stall, cRefresh does not jump, feedback in QPC time)" "DWM RESUME OK" sh -c "env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_SLOW_CLOCK_US=3 TITANIA_TEST_NO_TICK_UPDATER=1 TITANIA_TEST_SUSPEND_OFFSET_MS=600000@1500 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_DRM_ROOT=$DRMDIR ../titania dwm.exe resume"
-run "pace (commit pacing of GDI frames: the queueing logic on synthetic times, hook misuse, a window without a compositor)" "PACE OK" sh -c "env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania pace.exe"
-rm -rf "$DRMDIR"
+par_serial_begin   # (fake_pad gives the program 0.5 s; in the pool it misses that, cause unknown)
+run "xinput (evdev mapping, hotplug, rumble, two layouts)" "XINPUT OK" sh -c "D=\$(mktemp -d) || exit 1; trap 'rm -rf \"\$D\"' EXIT; FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_pad.py \"\$D\" & TITANIA_INPUT_DIR=\"\$D\" ../titania xinput.exe; R=\$?; wait; exit \$R"
+par_serial_end
+run_serial "xusb (XUSB interface of XInput pads: enumeration, containers, IOCTL_XUSB_*, waits, unplug)" "XUSB OK" sh -c "D=\$(mktemp -d) || exit 1; trap 'rm -rf \"\$D\"' EXIT; : >\"\$D/log\"; FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_xusb.py \"\$D\" 60 >\"\$D/log\" 2>&1 & i=0; until grep -q 'FAKE XUSB READY' \"\$D/log\" || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_INPUT_DIR=\"\$D/input\" TITANIA_HID_ROOT=\"\$D/hid\" ../titania xusb.exe; R=\$?; wait; exit \$R"
+run "dinput (DirectInput 8/7: keyboard and mouse via SendInput, a synthetic flight stick, force feedback)" "DINPUT OK" sh -c "D=\$(mktemp -d) || exit 1; trap 'rm -rf \"\$D\"' EXIT; FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_joy.py \"\$D\" & TITANIA_STRICT=1 TITANIA_INPUT_DIR=\"\$D\" ../titania dinput.exe; R=\$?; wait; exit \$R"
+run "dinput stress (Acquire/Unacquire/Poll/GetDeviceState on 4 threads while the stick streams and unplugs: no lock-order deadlock)" "DINPUT STRESS OK" sh -c "D=\$(mktemp -d) || exit 1; trap 'rm -rf \"\$D\"' EXIT; FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_joy.py \"\$D\" stress & TITANIA_STRICT=1 TITANIA_INPUT_DIR=\"\$D\" ../titania dinput.exe stress; R=\$?; wait; exit \$R"
+run "dinput gap (the pad unplugs between Acquire's controller read and its lock: DIERR_INPUTLOST, not frozen data)" "DINPUT GAP OK" sh -c "D=\$(mktemp -d) || exit 1; trap 'rm -rf \"\$D\"' EXIT; FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_joy.py \"\$D\" stress & TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_INPUT_DIR=\"\$D\" ../titania dinput.exe gap; R=\$?; wait; exit \$R"
+run_serial "hid (setupapi/cfgmgr32 device tree, hid.dll HidD/HidP, report I/O, hotplug notifications)" "HID OK" sh -c "D=\$(mktemp -d) || exit 1; trap 'rm -rf \"\$D\"' EXIT; : >\"\$D/log\"; python3 -I ../../tests/fake_hid.py \"\$D\" 60 >\"\$D/log\" 2>&1 & i=0; until grep -q 'FAKE HID READY' \"\$D/log\" || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; TITANIA_STRICT=1 TITANIA_JOYSTICK=0 TITANIA_HID_ROOT=\"\$D\" ../titania hid.exe; R=\$?; wait; exit \$R"
+DRMDIR=$(mktemp -d) && python3 -I tests/fake_drm.py "$DRMDIR" >/dev/null
+run "display (EnumDisplayDevices, monitor/adapter devices with EDID, QueryDisplayConfig, DisplayConfigGetDeviceInfo)" "DISPLAY OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_DRM_ROOT="$DRMDIR" ../titania display.exe
+run_serial "dwm (vblank timing headless: DwmFlush, DwmGetCompositionTimingInfo, D3DKMTGetScanLine/WaitForVerticalBlankEvent, injected feedback)" "DWM OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_DRM_ROOT="$DRMDIR" ../titania dwm.exe
+run_serial "dwm with CLOCK_BOOTTIME behind CLOCK_MONOTONIC (a time namespace: qpcVBlank never ahead of QPC; bug: clamped bias, 5 s ahead)" "DWM OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_SUSPEND_OFFSET_MS=-5000 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_DRM_ROOT="$DRMDIR" ../titania dwm.exe
+run_serial "dwm resume (a simulated host resume while pacing on vblanks: the grid follows QPC's jump, no stall, cRefresh does not jump, feedback in QPC time)" "DWM RESUME OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_SUSPEND_OFFSET_MS=600000@1500 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_DRM_ROOT="$DRMDIR" ../titania dwm.exe resume
+run_serial "dwm resume with slow clock reads and without the tick updater (a simulated host resume while pacing on vblanks: the grid follows QPC's jump, no stall, cRefresh does not jump, feedback in QPC time)" "DWM RESUME OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_SLOW_CLOCK_US=3 TITANIA_TEST_NO_TICK_UPDATER=1 TITANIA_TEST_SUSPEND_OFFSET_MS=600000@1500 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_DRM_ROOT="$DRMDIR" ../titania dwm.exe resume
+run_serial "pace (commit pacing of GDI frames: the queueing logic on synthetic times, hook misuse, a window without a compositor)" "PACE OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania pace.exe
 # a real kernel HID device through /dev/uhid (HIDIOC* feature/input/output reports); needs access to
 # /dev/uhid and to the hidraw node it makes (setup in tests/uhid_dev.py)
 if [ -w /dev/uhid ]; then
+    par_serial_begin
     run "hid on a uhid kernel device (feature, input and output reports via hidraw)" "HID UHID OK" sh -c "python3 -I ../../tests/uhid_dev.py 20 >../uhid-dev.log 2>&1 & sleep 0.5; ../titania hid.exe uhid; wait"
+    par_serial_end
 else skip "hid on a uhid kernel device" "/dev/uhid not writable"; fi
 # a real kernel pad through /dev/uinput (evdev ioctls, udev hotplug, FF upload); needs
 # write access to /dev/uinput, e.g. `sudo setfacl -m u:$USER:rw /dev/uinput`
 if [ -w /dev/uinput ]; then
+    par_serial_begin
     run "xinput on a uinput kernel pad (hotplug, ioctls, rumble)" "XINPUT UINPUT OK" sh -c "python3 -I ../../tests/uinput_pad.py 20 >../uinput-pad.log 2>&1 & ../titania xinput.exe uinput; wait"
     run "uinput pad received the rumble (strong=40000 weak=20000)" "UINPUT RUMBLE play strong=40000 weak=20000" cat ../uinput-pad.log
+    par_serial_end
 else skip "xinput on a uinput kernel pad" "/dev/uinput not writable"; fi
 if [ "$B" = build32 ]; then run "seh32 (fs:[0] frames: access violations, integer, x87 and SSE faults, RaiseException)" "SEH32 OK" env TITANIA_TEST_HOOKS=1 ../titania seh32.exe
 elif [ -f $T/seh.exe ]; then run "seh (__try/__except/__finally, HW faults, dynamic function tables)" "SEH OK" env TITANIA_TEST_HOOKS=1 ../titania seh.exe; else skip seh "no clang"; fi
@@ -800,13 +927,14 @@ run "dpi (awareness contexts: process/thread/window, SetParent mixing, per-DPI m
 run "dpi manifest <dpiAwareness> list (PerMonitorV2 wins over dpiAware; set before the program runs)" "DPI MANIFEST OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania dpi_pm.exe pm
 run "dpi manifest <dpiAware> only (system aware)" "DPI MANIFEST OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania dpi_sys.exe sys
 run "msgqueue (GetQueueStatus, PM_QS_* and hWnd filters, posted/input/paint/timer order, MsgWaitForMultipleObjectsEx, WaitMessage)" "MSGQUEUE OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania msgqueue.exe
-run "msgqueue send stress (cross-thread SendMessage vs PeekMessage + MsgWaitForMultipleObjects on one CPU: no stall)" "MSGQUEUE OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 taskset -c 0 ../titania msgqueue.exe sendstress
+run_serial "msgqueue send stress (cross-thread SendMessage vs PeekMessage + MsgWaitForMultipleObjects on one CPU: no stall)" "MSGQUEUE OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 taskset -c 0 ../titania msgqueue.exe sendstress
 run "xwindow (session-wide HWNDs: another process's window queried, stale handles rejected; messages, Find/Enum, SetParent/SetWindowPos across processes; SendMessage deadlock and timeouts; dmabuf feedback tranches, modifier choice)" "XWINDOW OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania xwindow.exe
+run "parallel test runner (par_run.py isolation, grouping, BRE markers, timeouts, Makefile TEST_JOBS, affected.py)" "PAR RUNNER OK" sh ../../tests/par_runner_test.sh
 run "vkinfo (vulkan-1.dll bridge)"                     "VKINFO OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_SUSPEND_OFFSET_MS=3600000 ../titania vkinfo.exe   # after an hour of host suspend: calibrated QPC timestamps
 run "vkinfo with CLOCK_BOOTTIME behind CLOCK_MONOTONIC (a time namespace: calibrated QPC timestamps between two QPC reads; bug: 5 s ahead)" "VKINFO OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_SUSPEND_OFFSET_MS=-5000 ../titania vkinfo.exe
-run "vkinfo suspend-init (SuspendThread inside a static's first initialisation, then the suspender uses it)" "VKINFO SUSPEND OK" env WAYLAND_DISPLAY=titania-none-$$ ../titania vkinfo.exe suspend-init
-run "vkinfo resume (calibrated QPC timestamps across a simulated host resume: never behind, ahead or backwards)" "VKINFO RESUME OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_SUSPEND_OFFSET_MS=600000@3000 ../titania vkinfo.exe resume
-run "vkinfo resume without the tick updater, slow clock reads" "VKINFO RESUME OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_NO_TICK_UPDATER=1 TITANIA_TEST_SLOW_CLOCK_US=3 TITANIA_TEST_SUSPEND_OFFSET_MS=600000@3000 ../titania vkinfo.exe resume
+run_serial "vkinfo suspend-init (SuspendThread inside a static's first initialisation, then the suspender uses it)" "VKINFO SUSPEND OK" env WAYLAND_DISPLAY=titania-none-$$ ../titania vkinfo.exe suspend-init
+run_serial "vkinfo resume (calibrated QPC timestamps across a simulated host resume: never behind, ahead or backwards)" "VKINFO RESUME OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_SUSPEND_OFFSET_MS=600000@3000 ../titania vkinfo.exe resume
+run_serial "vkinfo resume without the tick updater, slow clock reads" "VKINFO RESUME OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_NO_TICK_UPDATER=1 TITANIA_TEST_SLOW_CLOCK_US=3 TITANIA_TEST_SUSPEND_OFFSET_MS=600000@3000 ../titania vkinfo.exe resume
 run "nonclient (frames and WM_NCCALCSIZE, hit-testing and mouse routing, WM_SETCURSOR/WM_MOUSEACTIVATE/WM_PARENTNOTIFY, double clicks, WM_NCPAINT, scroll bars and SCROLLBAR, ScrollWindowEx, menu bars and popup menus)" "NONCLIENT OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania nonclient.exe
 
 have_dll() {  # is $1 in one of the colon-separated TITANIA_DLL_PATH directories?
@@ -815,10 +943,10 @@ have_dll() {  # is $1 in one of the colon-separated TITANIA_DLL_PATH directories
 # DXVK's Present returns S_OK even when its presenter fails, so a test that presents through
 # DXVK's presenter also fails when DXVK logged presenter errors.
 DXLOG=$PWD/$B/dxvk-logs
-run_dxvk() {  # name marker command...
+run_dxvk() {  # name marker command... (inline in parallel mode too: the GPU, presentation timing, $DXLOG)
     rm -rf "$DXLOG"; mkdir -p "$DXLOG"
     dname=$1
-    run "$@"
+    _pa=$PAR_ACTIVE; PAR_ACTIVE=0; run "$@"; PAR_ACTIVE=$_pa
     if grep -q '^err: *Presenter' "$DXLOG"/*.log 2>/dev/null; then
         pass=$((pass-1)); fail=$((fail+1)); printf '  FAIL  %s: DXVK presenter errors\n' "$dname"
         grep -h '^err' "$DXLOG"/*.log | sort | uniq -c | head -5 | sed 's/^/        /'
@@ -1189,17 +1317,8 @@ kwin_missing() {
     if [ -n "$TITANIA_TEST_KWIN" ]; then fail=$((fail+1)); printf '  FAIL  %s: %s (TITANIA_TEST_KWIN=1)\n' "$1" "$KWIN_WHY"
     else skip "$1" "$KWIN_WHY"; fi
 }
-# an interrupted run leaves no test KWin, its private bus or its config dir behind
-KWIN_PIDS= KWIN_DIRS= KWIN_BUSES=
-kwin_cleanup() {
-    for _p in $KWIN_PIDS $KWIN_BUSES; do   # only ours still running (a reaped pid may be reused)
-        case "$(cat /proc/$_p/comm 2>/dev/null)" in kwin_wayland|dbus-daemon) kill $_p 2>/dev/null ;; esac
-    done
-    for _d in $KWIN_DIRS; do case "$_d" in */tmp.*) rm -rf -- "$_d" ;; esac; done
-    pw_private_stop
-}
-trap kwin_cleanup EXIT
 ran_wayland=
+par_serial_begin   # the compositor blocks
 # an existing session (e.g. Plasma) is used unless a private compositor was requested
 if [ -n "$WAYLAND_DISPLAY" ] && [ -z "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && want wayland; then
     wayland_tests "$WAYLAND_DISPLAY"; ran_wayland=1
@@ -1396,17 +1515,20 @@ if [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ] && command -v kwin_wayland >/
 elif [ -n "$TITANIA_TEST_WESTON$TITANIA_TEST_KWIN" ]; then skip "keyboard and wlhints on KWin (pointer warp, content type, shortcuts inhibitor, icons, owned windows)" "kwin_wayland not installed"
 fi
 #@ kwinde
+par_serial_end
 run "xaudio2 (builtin XAudio2 2.9: voices, buffers, loops, rate conversion, matrices, filters, XAPOs; X3DAudio; hrtfapo; no 2.7 builtin)" "XAUDIO2 OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania xaudio2.exe
 run "xaudio2 lifetime (operation sets of destroyed voices, DestroyVoice from callbacks, threads, Release from a callback, device loss -> OnCriticalError)" "XAUDIO2 LIFETIME OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_AUDIO=null ../titania xaudio2.exe lifetime
-run "dsound (DirectSound on WASAPI: buffers, cursors, looping, notifications, duplicates, primary buffer, cooperative levels, 3D, effects and their DMO interfaces; capture/duplex without devices)" "DSOUND OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania dsound.exe
+run_serial "dsound (DirectSound on WASAPI: buffers, cursors, looping, notifications, duplicates, primary buffer, cooperative levels, 3D, effects and their DMO interfaces; capture/duplex without devices)" "DSOUND OK" env TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania dsound.exe
 #@ dsoundsrv
 if want dsoundsrv; then
+par_serial_begin
 # the same on the sound server: the mix is recorded through WASAPI loopback (volume, pan, frequency, 3D, effects), capture records a test source
 if ! pw-cli info 0 >/dev/null 2>&1 && command -v pipewire >/dev/null && command -v wireplumber >/dev/null; then pw_private_start; fi
 if pw-cli info 0 >/dev/null 2>&1 && command -v wpctl >/dev/null; then
     run "dsound on the sound server (loopback-verified mixing, 3D and effects; DirectSoundCapture of a test source; full duplex)" "AUDIO DEVICES OK" \
         env TITANIA_STRICT=1 sh ../../tests/audio_devices.sh --mic-only ../titania dsound.exe
 else skip "dsound on the sound server" "no PipeWire server (and none could be started)"; fi
+par_serial_end
 fi
 #@ dsoundsrv
 #@ xwma
@@ -1419,7 +1541,7 @@ if command -v ffmpeg >/dev/null && [ -n "$HAVE_AV" ]; then
 else skip "xaudio2 xWMA" "no ffmpeg(1), or no FFmpeg for this runtime (titania --ffmpeg; 32-bit: lib32-ffmpeg or make deps)"; fi
 fi
 #@ xwma
-run "sync (events, mutexes, semaphores, waits, SignalObjectAndWait, APCs; per-object lock stress)" "SYNC OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sync.exe 3
+run_serial "sync (events, mutexes, semaphores, waits, SignalObjectAndWait, APCs; per-object lock stress)" "SYNC OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sync.exe 3
 # topic 265: TITANIA_DEBUG=1 logs the named objects a program opens (and creates that exist or fail): name escaped, access,
 # handle, error/status, caller; Titania's own calls (ntdll's through kernel32) and new objects are left out
 run "sync: TITANIA_DEBUG traces named object opens with the caller (topic 265)" "OBJTRACE DIAG OK" sh -c "env TITANIA_DEBUG=1 ../titania sync.exe objtrace 2>&1 | tr -d '\r' > objtrace.out; ok=1
@@ -1434,6 +1556,7 @@ run "sync: TITANIA_DEBUG traces named object opens with the caller (topic 265)" 
   grep -qF 'NtOpenMutant[root 0xdead0](NULL, access 0x100000) = (nil), status 0xc0000005' objtrace.out || ok=0
   grep -q 'CreateMutexA(\|OpenMutexW(\"TtTraceMx\"' objtrace.out && ok=0
   [ \$ok = 1 ] && echo 'OBJTRACE DIAG OK' || cat objtrace.out; rm -f objtrace.out"
+par_group iocp
 run "iocp async files on io_uring (every request pends: TITANIA_IO_URING=always)" "IOCP ASYNC OK" env TITANIA_STRICT=1 TITANIA_IO_URING=always ../titania iocp.exe async
 run "iocp thread-pool I/O on io_uring (every file request pends: completions from the ring thread)" "IOCP TPIO OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_IO_URING=always ../titania iocp.exe tpio
 run "iocp async files without io_uring (TITANIA_IO_URING=0)" "IOCP ASYNC OK" env TITANIA_STRICT=1 TITANIA_IO_URING=0 ../titania iocp.exe async
@@ -1445,20 +1568,18 @@ run "iocp: an overlapped write that fails after a part fails (ERROR_DISK_FULL; T
 if dd if=/dev/zero of="$T/partial.bin" bs=1M count=8 oflag=nocache conv=fdatasync 2>/dev/null && dd if="$T/partial.bin" of=/dev/null bs=1M count=8 iflag=nocache 2>/dev/null \
         && dd if="$T/partial.bin" of=/dev/null bs=4096 count=1 2>/dev/null; then
     run "iocp: an overlapped read of a partly cached file completes whole" "IOCP PARTIAL OK" env TITANIA_STRICT=1 ../titania iocp.exe partial partial.bin
-    rm -f "$T/partial.bin"
+    par_defer "rm -f '$T/partial.bin'"
 else skip "iocp partly cached read" "dd without iflag/oflag=nocache"; fi
 # the same programs with the working directory on tmpfs, wherever the build lives (bug: tmpfs has no
 # RWF_NOWAIT for reads and every overlapped read pended; iocp.exe tmpfs checks /dev/shm itself)
-if [ -d /dev/shm ] && SHM=$(mktemp -d /dev/shm/titania-iocp.XXXXXX); then
-    run "iocp on tmpfs (working directory in /dev/shm: overlapped file I/O completes at once, as on disk)" "IOCP OK" sh -c 'cd "$1" && exec env TITANIA_STRICT=1 "$2/../titania" "$2/iocp.exe"' sh "$SHM" "$PWD/$T"
-    run "iocp async files on tmpfs (TITANIA_IO_URING=always)" "IOCP ASYNC OK" sh -c 'cd "$1" && exec env TITANIA_STRICT=1 TITANIA_IO_URING=always "$2/../titania" "$2/iocp.exe" async' sh "$SHM" "$PWD/$T"
+if [ -d /dev/shm ] && [ -w /dev/shm ]; then
+    run "iocp on tmpfs (working directory in /dev/shm: overlapped file I/O completes at once, as on disk)" "IOCP OK" sh -c 'D=$(mktemp -d /dev/shm/titania-iocp.XXXXXX) || exit 1; trap "rm -rf \"\$D\"" EXIT; cd "$D" && env TITANIA_STRICT=1 "$1/../titania" "$1/iocp.exe"' sh "$PWD/$T"
+    run "iocp async files on tmpfs (TITANIA_IO_URING=always)" "IOCP ASYNC OK" sh -c 'D=$(mktemp -d /dev/shm/titania-iocp.XXXXXX) || exit 1; trap "rm -rf \"\$D\"" EXIT; cd "$D" && env TITANIA_STRICT=1 TITANIA_IO_URING=always "$1/../titania" "$1/iocp.exe" async' sh "$PWD/$T"
     run "iocp tmpfs without io_uring (TITANIA_IO_URING=0)" "IOCP TMPFS OK" env TITANIA_STRICT=1 TITANIA_IO_URING=0 ../titania iocp.exe tmpfs
-    rm -rf "$SHM"
 else skip "iocp on tmpfs" "no /dev/shm"; fi
-GIDIR=$(mktemp -d)
+par_group ""
 run "gameinput (Windows.Gaming.Input gamepad/raw controller/racing wheel/flight stick, events, vibration; winmm joysticks and capture)" "GAMEINPUT OK" \
-    sh -c "FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_gi.py $GIDIR & env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_SUSPEND_OFFSET_MS=3600000 TITANIA_INPUT_DIR=$GIDIR TITANIA_SYSFS=$GIDIR ../titania gameinput.exe; R=\$?; wait; exit \$R"
-rm -rf "$GIDIR"
+    sh -c "D=\$(mktemp -d) || exit 1; trap 'rm -rf \"\$D\"' EXIT; FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_gi.py \"\$D\" & env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_SUSPEND_OFFSET_MS=3600000 TITANIA_INPUT_DIR=\"\$D\" TITANIA_SYSFS=\"\$D\" ../titania gameinput.exe; R=\$?; wait; exit \$R"
 run "clipboard (text and image synthesis, delayed rendering, owners, listeners, registered formats; DragAcceptFiles/DragQueryFile; the OLE clipboard)" "CLIPBOARD OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania clipboard.exe
 run "ime (imm32 contexts and composition strings, WM_IME_* and the WM_CHAR fallback, injected text-input-v3 events)" "IME OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania ime.exe
 run "oledrag (RegisterDragDrop/RevokeDragDrop, DoDragDrop mouse tracking, IDropTarget and IDataObject for injected Wayland offers)" "OLEDRAG OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania oledrag.exe
@@ -1467,8 +1588,10 @@ run "rawinput (RegisterRawInputDevices/GetRegisteredRawInputDevices, GetRawInput
 # keyboard layouts on a German xkb keymap from the environment (no compositor)
 run "keyboard (German layout from XKB_DEFAULT_LAYOUT: HKL/KLID, MapVirtualKey, VkKeyScan, ToUnicode/ToAscii with AltGr and dead keys, AltGr as Ctrl+Alt messages, Load/ActivateKeyboardLayout, GetKeyNameText)" "KEYBOARD OK" \
     env -u XKB_DEFAULT_RULES -u XKB_DEFAULT_MODEL -u XKB_DEFAULT_VARIANT -u XKB_DEFAULT_OPTIONS WAYLAND_DISPLAY=titania-none-$$ XKB_DEFAULT_LAYOUT=de TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania keyboard.exe
+par_group imgcache
 run "imgcache (PE images mapped from the image cache: contents, relocation, copy-on-write, protections, invalidation)" "IMGCACHE OK" env TITANIA_STRICT=1 XDG_CACHE_HOME=$PWD/$B/test-cache ../titania imgcache.exe
 run "imgcache without the cache (TITANIA_IMAGE_CACHE=0)" "IMGCACHE OK" env TITANIA_STRICT=1 TITANIA_IMAGE_CACHE=0 ../titania imgcache.exe
+par_group ""
 run "pipe with a thread per pending operation (TITANIA_IO_URING=0)" "PIPE OK" env TITANIA_STRICT=1 TITANIA_IO_URING=0 ../titania pipe.exe
 run "mfsession (Media Foundation topologies, presentation clock, MFT enumeration, media session and sinks without media)" "MFSESSION OK" env TITANIA_STRICT=1 TITANIA_TEST_SUSPEND_OFFSET_MS=3600000 ../titania mfsession.exe
 #@ mfsession
@@ -1483,7 +1606,7 @@ if command -v ffmpeg >/dev/null && [ -n "$HAVE_AV" ]; then
      ffmpeg -loglevel error -y -f lavfi -i color=c=yellow:s=64x48:r=10 -f lavfi -i sine=frequency=550:sample_rate=44100 -t 1 -ac 2 -c:v libx265 -x265-params log-level=error -pix_fmt yuv420p -c:a libmp3lame mfsess.mkv 2>/dev/null || rm -f mfsess.mkv)
     run "mfsession playback (FFmpeg: source resolver, media source, decoder/converter MFTs, session into sample grabbers, pause/seek/stop/rate, audio renderer, video renderer)" "MFSESSION MEDIA OK" \
         env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania mfsession.exe media
-    run "mfsession resume (a session plays through a simulated host resume: the audio renderer's clock does not leap, nothing is dropped)" "MFSESSION RESUME OK" \
+    run_serial "mfsession resume (a session plays through a simulated host resume: the audio renderer's clock does not leap, nothing is dropped)" "MFSESSION RESUME OK" \
         env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null TITANIA_TEST_SUSPEND_OFFSET_MS=600000@3000 ../titania mfsession.exe resume
 else skip "mfsession playback" "no ffmpeg(1), or no FFmpeg for this runtime (titania --ffmpeg; 32-bit: lib32-ffmpeg or make deps)"; fi
 fi
@@ -1507,6 +1630,7 @@ if command -v ffmpeg >/dev/null && [ -n "$HAVE_AV" ]; then
 else skip "mfengine playback" "no ffmpeg(1), or no FFmpeg for this runtime (titania --ffmpeg; 32-bit: lib32-ffmpeg or make deps)"; fi
 fi
 #@ mfengine
+par_group dshow
 run "dshow (DirectShow: filter graph manager, events, system clock, allocator, File Source, renderers and Sample Grabber without media)" "DSHOW OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania dshow.exe
 #@ dshow
 if want dshow; then
@@ -1522,6 +1646,7 @@ if command -v ffmpeg >/dev/null && [ -n "$HAVE_AV" ]; then
 else skip "dshow playback" "no ffmpeg(1), or no FFmpeg for this runtime (titania --ffmpeg; 32-bit: lib32-ffmpeg or make deps)"; fi
 fi
 #@ dshow
+par_group ""
 run "wmvcore (Windows Media Format SDK: sync/async reader API without media, profile manager, editor, writer stubs, URL helpers)" "WMVCORE OK" env TITANIA_STRICT=1 ../titania wmvcore.exe
 #@ wmvcore
 if want wmvcore; then
@@ -1540,23 +1665,30 @@ fi
 #@ wmvcore
 run "formatmsg (FormatMessage: system/ntdll/module message tables, inserts, formats, wrapping, languages, errors)" "FORMATMSG OK" env TITANIA_STRICT=1 ../titania formatmsg.exe
 run "richedit (riched20/msftedit/riched32: classes, text and RTF in/out, selections, formats, links and EN_LINK, read-only license display with scrolling, lines, find, undo, notifications)" "RICHEDIT OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania richedit.exe
+par_group usp10
 run "usp10 (Uniscribe: itemization and bidi levels, shaping with HarfBuzz and the cmap fallback, placement, drawing, carets, breaks, digit substitution, OpenType tags, script caches, ScriptString)" "USP10 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania usp10.exe
 run "usp10 without HarfBuzz (the cmap/ICU fallback shaper)" "USP10 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_USP10_NO_HARFBUZZ=1 ../titania usp10.exe
+par_group ""
 run "shelllink (IShellLinkW/A, IPersistFile, IPersistStream on real .lnk files; links from other writers; SHGetFileInfo, ExtractIcon)" "SHELLLINK OK" env TITANIA_STRICT=1 ../titania shelllink.exe
+par_group shfileop
 run "shfileop (SHFileOperation: delete/rename/copy/move rules, FOF_FILESONLY, RENAMEONCOLLISION + name mappings, ALLOWUNDO to a test XDG trash, directory symlinks never entered, read-only/open files)" "SHFILEOP OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 XDG_DATA_HOME=$PWD/$B/titania-test-trash ../titania shfileop.exe
 # review 227 H1: the $HOME guard, against a fake home only (a regression loses that, never the real one): HOME as its
 # real path, then through the alias home -> var/home (the Fedora Atomic layout); the prefix stays TITANIA_PREFIX
-run "shfileop guard (\$HOME, its ancestors and their linked spellings are never deleted or moved; fake HOME)" "SHFILEOP GUARD OK" sh -c "G='$PWD/$B/titania-test-home'; rm -rf \"\$G\" && mkdir -p \"\$G/var/home/u\" && echo canary > \"\$G/var/home/u/canary.txt\" && ln -s var/home \"\$G/home\" && for h in \"\$G/var/home/u\" \"\$G/home/u\"; do o=\$(HOME=\"\$h\" TITANIA_STRICT=1 XDG_DATA_HOME='$PWD/$B/titania-test-trash' ../titania shfileop.exe guard \"Z:\$G\" 2>&1); echo \"\$o\"; echo \"\$o\" | grep -q '^SHFILEOP GUARD PASS' || exit 1; [ -f \"\$G/var/home/u/canary.txt\" ] || exit 1; done; echo SHFILEOP GUARD OK"
+run "shfileop guard (\$HOME, its ancestors and their linked spellings are never deleted or moved; fake HOME)" "SHFILEOP GUARD OK" sh -c "G='$PWD/$B/titania-test-home'; rm -rf \"\$G\" && mkdir -p \"\$G/var/home/u\" && echo canary > \"\$G/var/home/u/canary.txt\" && ln -s var/home \"\$G/home\" && for h in \"\$G/var/home/u\" \"\$G/home/u\"; do o=\$(HOME=\"\$h\" TITANIA_STRICT=1 XDG_DATA_HOME='$PWD/$B/titania-test-trash-guard' ../titania shfileop.exe guard \"Z:\$G\" 2>&1); echo \"\$o\"; echo \"\$o\" | grep -q '^SHFILEOP GUARD PASS' || exit 1; [ -f \"\$G/var/home/u/canary.txt\" ] || exit 1; done; echo SHFILEOP GUARD OK"
+par_group ""
 # ShellExecute opens documents and URLs in the desktop's handler: a stand-in xdg-open that logs its
 # arguments comes first on PATH (the tests never start the real one)
 FAKEXDG=$(mktemp -d) && printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"$TT_FAKE_XDG_LOG"\n' >"$FAKEXDG/xdg-open" && chmod +x "$FAKEXDG/xdg-open" && : >"$FAKEXDG/log" && : >"$FAKEXDG/a\" --inject \"b.ttshx" &&
 run "shelldefaults (Explorer\\Shell Folders and User Shell Folders as on a fresh Windows, consistent with SHGetFolderPath/SHGetKnownFolderPath; redirection; HKCR default handlers, ShellExecute through HKCR verbs, hostopen.exe)" "SHELLDEFAULTS OK" env PATH="$FAKEXDG:$PATH" TT_FAKE_XDG_LOG="$FAKEXDG/log" TT_QUOTE_FILE="$FAKEXDG/a\" --inject \"b.ttshx" TITANIA_STRICT=1 ../titania shelldefaults.exe
-[ -d "$FAKEXDG" ] && rm -f "$FAKEXDG/xdg-open" "$FAKEXDG/log" "$FAKEXDG/a\" --inject \"b.ttshx" && rmdir "$FAKEXDG"
+par_defer "[ -d '$FAKEXDG' ] && rm -rf '$FAKEXDG'"
 run "setupapi (INF parsing and queries, file queues, INF section installs from files and cabinets, SetupIterateCabinet, SetupCopyOEMInf, OS components, SetupDiSetDeviceRegistryProperty; advpack, sfc, regsvr32, WOW64 redirection)" "SETUPAPI OK" env TITANIA_STRICT=1 ../titania setupapi.exe
+par_group msi
 run "msi (Windows Installer: database API and SQL, packages, conditions, formatting, install/repair/upgrade/remove, registration queries, msiexec, ShellExecute; cabinet.dll FDI)" "MSI OK" env TITANIA_STRICT=1 ../titania msi.exe
 run "msi patches (transforms: MsiDatabaseApplyTransform, TRANSFORMS; .msp: PATCH=, MsiApplyPatch, MsiApplyMultiplePatches, MsiRemovePatches, patch queries and registration, msiexec /p /update /uninstall)" "MSI PATCH OK" env TITANIA_STRICT=1 ../titania msi_patch.exe
 run "msi: the builtin msiexec runs elevated with TITANIA_UAC=1 (its custom actions)" "MSI MSIEXEC UAC OK" env TITANIA_STRICT=1 TITANIA_UAC=1 ../titania msi.exe msiexecuac
+par_group ""
 run "storage (structured storage: compound files v3/v4, IStorage/IStream, transactions, share modes, ILockBytes, damaged files; property sets; OLE persistence; monikers)" "STORAGE OK" env TITANIA_STRICT=1 ../titania storage.exe
+par_group msi
 #@ wixl
 if want wixl; then
 if command -v wixl >/dev/null 2>&1; then
@@ -1574,10 +1706,15 @@ fi
 if command -v msiinfo >/dev/null 2>&1; then
     run "msi: a database Titania writes reads back in msitools" "Weight" sh -c "../titania msi.exe write msi_written.msi && msiinfo tables msi_written.msi | grep -qx Blob && msiinfo streams msi_written.msi | grep -qx rawstream && msiinfo export msi_written.msi Fruit"
 else skip "msi: database read back by msitools" "msitools (msiinfo) not installed"; fi
+par_group ""
 run "builtinprog (builtin system32\\netsh.exe: advfirewall rules in the registry, profiles, the firewall context, http urlacl, winsock, interface)" "NETSH OK" ../titania builtinprog.exe
 run "regedit (builtin regedit.exe: /s import of REGEDIT4 and Version 5.00 files, deletions, hex types, /e and /a export round trip)" "REGEDIT OK" ../titania regedit.exe
 run "regexe (builtin reg.exe: add/query/delete/copy/import/export, output, exit codes, /reg:32)" "REG OK" ../titania regexe.exe
+par_group shfileop
 run "cmdexe (builtin cmd.exe: cmd /c, batch files, expansion, if/for/goto/call, redirection, pipes, PATHEXT, .bat through CreateProcess)" "CMD OK" ../titania cmdexe.exe
+par_group ""
+par_flush
+par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
 echo "== $pass passed, $fail failed, $skip skipped"
 [ $fail -eq 0 ]

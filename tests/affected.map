@@ -64,6 +64,7 @@ tests/affected.map      NONE
 .github/*               NONE
 tests/ci_annotate.py    NONE
 tests/ci_skip.list      NONE
+tests/par_run.py        ^parallel test runner
 packaging/*             ^(install|steam tool|lutris tool|shortcuts|nvapi|d7vk)
 # Proton/bundled components (DXVK, VKD3D-Proton, dxvk-nvapi): the loader and environment tests
 src/proton.cpp          ^(install|steam tool|nvapi|d7vk|proton|anticheat)|DXVK|PROTON_NO_D3D11
