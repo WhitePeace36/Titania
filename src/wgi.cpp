@@ -11,6 +11,8 @@
  *  - RacingWheel and FlightStick: wheels (ABS_WHEEL, gear buttons or "wheel" in the name) and
  *    joysticks (a trigger button and X/Y) that are no gamepads;
  *  - ArcadeStick: registered, with no devices (no evdev driver tells arcade sticks apart).
+ * Wheels and joysticks with evdev force feedback have a ForceFeedbackMotor (RacingWheel.WheelMotor,
+ * RawGameController.ForceFeedbackMotors; src/wgi_ff.cpp with the effect classes).
  * Every controller object also answers IGameController and IGameControllerBatteryInfo: the battery
  * report comes from the controller's power supply in /sys/class/power_supply (null for wired ones). The lists are snapshots, as on
  * Windows; the objects of a controller stay the same while it is connected. Added/Removed handlers
@@ -123,6 +125,9 @@ struct IVectorView : IInspectable {
 };
 } // namespace tt_wgi
 using namespace tt_wgi;
+
+/* src/wgi_ff.cpp: a ForceFeedbackMotor for a device whose driver plays evdev effects, null for none */
+tt::IInspectable *tt_wgi_ff_motor(uint32_t id, const tt_joy_info &j, bool wheel);
 
 namespace {
 
@@ -307,7 +312,20 @@ struct Dev {
     tt_joy_layout lay;
     bool connected = true, gamepad, wheel, stick;
     GamepadVibration vib = {};
-    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* vib */
+    IInspectable *motor = nullptr;
+    bool motor_made = false;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* vib, motor */
+    ~Dev() { if (motor) motor->Release(); }
+    /* the force feedback motor (one per device, so StopAllEffects and the master gain cover every effect);
+     * gamepads have none: their motors are Gamepad.Vibration, as on Windows */
+    IInspectable *ff_motor()
+    {
+        tt::ScopedLock l(lock);
+        if (!motor_made && !gamepad) motor = tt_wgi_ff_motor(id, info, wheel);
+        motor_made = true;
+        if (motor) motor->AddRef();
+        return motor;
+    }
     void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void release() { if (!__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) delete this; }
     /* current values: false once the device is gone (readings are then neutral) */
@@ -606,7 +624,9 @@ public:
     HRESULT WINAPI get_ForceFeedbackMotors(IInspectable **v) override
     {
         if (!v) return E_POINTER;
-        *v = static_cast<IVectorView *>(new View(&vv_motor));   /* WGI's ForceFeedback motors are not provided (DirectInput has the effects) */
+        View *view = new View(&vv_motor);
+        if (IInspectable *m = dev->ff_motor()) view->items.push_back(m);
+        *v = static_cast<IVectorView *>(view);
         return S_OK;
     }
     HRESULT WINAPI get_HardwareProductId(UINT16 *v) override { if (!v) return E_POINTER; *v = dev->info.product; return S_OK; }
@@ -663,7 +683,7 @@ public:
     HRESULT WINAPI get_HasPatternShifter(BYTE *v) override { if (!v) return E_POINTER; *v = 0; return S_OK; }
     HRESULT WINAPI get_MaxPatternShifterGear(INT32 *v) override { if (!v) return E_POINTER; *v = 0; return S_OK; }
     HRESULT WINAPI get_MaxWheelAngle(DOUBLE *v) override { if (!v) return E_POINTER; *v = 900; return S_OK; }   /* the usual lock-to-lock range; evdev does not report it */
-    HRESULT WINAPI get_WheelMotor(IInspectable **v) override { if (!v) return E_POINTER; *v = nullptr; return S_OK; }
+    HRESULT WINAPI get_WheelMotor(IInspectable **v) override { if (!v) return E_POINTER; *v = dev->ff_motor(); return S_OK; }
     HRESULT WINAPI GetButtonLabel(UINT32 b, INT32 *label) override
     {
         if (!label) return E_POINTER;

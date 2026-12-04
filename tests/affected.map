@@ -142,6 +142,7 @@ src/share.cpp           ^(files|ntdll|shared|process|dllpath)
 src/steam.cpp           ^(steam|anticheat)
 src/uring.cpp           ^(iocp|files|pipe|ntdll)
 src/wgi.cpp             ^(gameinput|xinput|dinput|hid)
+src/wgi_ff.cpp          ^gameinput \(
 src/amd_*               ^amdlibs
 tests/amdlibs*          ^amdlibs
 tests/wlpeer.c          ^clipboard with a native

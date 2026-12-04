@@ -87,6 +87,8 @@ struct Pad {
     std::bitset<KEY_CNT> keys;
     bool ff = false, spec_layout = false, analog_lt = false, analog_rt = false;
     int ff_id = -1;
+    int ff_pins = 0;                 /* tt_joy_ff_* calls using fd outside xi.lock; closed: freed by the last one */
+    bool closed = false, ff_gain_low = false;   /* ff_gain_low: FF_GAIN set below 0xFFFF */
     XINPUT_VIBRATION vib = {};
     UINT64 ff_armed_at = 0;
     bool ff_sent = false;            /* the motors have ff_s/ff_w, written at ff_sent_at */
@@ -385,11 +387,11 @@ bool probe_synthetic(Pad &p)
         else if (!line.compare(0, 4, "key ")) {
             const char *s = line.c_str() + 4; char *end;
             for (long k; (k = strtol(s, &end, 0)), end != s; s = end) if (k >= 0 && k < KEY_CNT) p.keys.set(k);
-        } else if (line == "ff") {
+        } else if (line == "ff" || line == "ff nogain") {
             p.ff = true;                   /* a synthetic pad with force feedback has every effect type */
             for (int t : { FF_RUMBLE, FF_PERIODIC, FF_CONSTANT, FF_SPRING, FF_FRICTION, FF_DAMPER, FF_INERTIA, FF_RAMP,
                            FF_SQUARE, FF_TRIANGLE, FF_SINE, FF_SAW_UP, FF_SAW_DOWN, FF_GAIN, FF_AUTOCENTER })
-                p.ffbits[t / 8] |= (uint8_t)(1 << (t % 8));
+                if (t != FF_GAIN || line == "ff") p.ffbits[t / 8] |= (uint8_t)(1 << (t % 8));
             p.ff_max = 16;
         }
     }
@@ -437,15 +439,28 @@ void open_device(const std::string &path)
     tt_log("xinput: %s \"%s\" (%04x:%04x%s) -> user %d\n", path.c_str(), p->name.c_str(), p->vendor, p->product, p->ff ? ", rumble" : "", p->slot);
 }
 
+int ff_write(int fd, int code, int value)
+{
+    struct input_event ev = {}; ev.type = EV_FF; ev.code = (uint16_t)code; ev.value = value;
+    return write(fd, &ev, sizeof ev) == (ssize_t)sizeof ev ? 0 : -errno;
+}
+/* xi.lock held. The device gain outlives our fd (evdev keeps it per device), so a gain a paused or disabled
+ * ForceFeedbackMotor left at 0 is restored; the fd is non-blocking and the device is usually gone already. */
+void free_pad(Pad *p)
+{
+    if (p->ff_gain_low && !p->synthetic) ff_write(p->fd, FF_GAIN, 0xFFFF);
+    if (p->fflog) fclose(p->fflog);
+    close(p->fd);
+    delete p;
+}
 void close_device(Pad *p)   /* xi.lock held */
 {
     tt_log("xinput: user %d disconnected (%s)\n", p->slot, p->path.c_str());
     notify(*p, -1, 0, 0);
     if (p->slot >= 0) { xi.slot[p->slot] = nullptr; xi.keyq[p->slot].clear(); publish(p->slot); }
     for (size_t i = 0; i < xi.pads.size(); i++) if (xi.pads[i] == p) { xi.pads.erase(xi.pads.begin() + (long)i); break; }
-    if (p->fflog) fclose(p->fflog);
-    close(p->fd);
-    delete p;
+    p->closed = true;
+    if (!p->ff_pins) free_pad(p);   /* else the last force feedback call in flight frees it */
 }
 
 void scan_dir()
@@ -979,59 +994,63 @@ void tt_joy_listen(tt_joy_listener fn, void *ctx)
     xi.listeners.push_back({ fn, ctx });
     pthread_mutex_unlock(&xi.lock);
 }
-int tt_joy_ff_upload(uint32_t id, struct ff_effect *e)
+/* one force feedback call on pad id. locked(pad) runs under xi.lock and returns the result, or FF_OUTSIDE: then
+ * io(fd) runs on the pinned pad without xi.lock, so a slow driver (a wheel's USB round trip) never stalls the input
+ * thread or XInputGetState. The pad's own fd, not a dup: closing a dup would flush (erase) the file's effects. */
+constexpr int FF_OUTSIDE = INT_MIN;
+template <class L, class IO> int ff_call(uint32_t id, L locked, IO io)
 {
     pthread_mutex_lock(&xi.lock);
     Pad *p = by_id_locked(id);
-    int r = -ENODEV;
-    if (p && p->synthetic) {
-        if (e->id < 0) e->id = (int16_t)p->synth_ff_next++;
-        synth_log(*p, "upload %d type %d dir %u len %u delay %u", e->id, e->type, e->direction, e->replay.length, e->replay.delay);
-        if (e->type == FF_CONSTANT) synth_log(*p, " level %d", e->u.constant.level);
-        else if (e->type == FF_PERIODIC) synth_log(*p, " wave %d period %u mag %d off %d", e->u.periodic.waveform, e->u.periodic.period, e->u.periodic.magnitude, e->u.periodic.offset);
-        else if (e->type == FF_RAMP) synth_log(*p, " start %d end %d", e->u.ramp.start_level, e->u.ramp.end_level);
-        else if (e->type >= FF_SPRING && e->type <= FF_INERTIA) synth_log(*p, " coeff %d %d center %d", e->u.condition[0].right_coeff, e->u.condition[0].left_coeff, e->u.condition[0].center);
-        synth_log(*p, "\n");
-        r = e->id;
-    } else if (p) r = ioctl(p->fd, EVIOCSFF, e) < 0 ? -errno : e->id;
+    int r = p ? locked(*p) : -ENODEV;
+    if (r == FF_OUTSIDE) {
+        p->ff_pins++;
+        pthread_mutex_unlock(&xi.lock);
+        r = io(p->fd);
+        pthread_mutex_lock(&xi.lock);
+        if (!--p->ff_pins && p->closed) free_pad(p);
+    }
     pthread_mutex_unlock(&xi.lock);
     return r;
+}
+int tt_joy_ff_upload(uint32_t id, struct ff_effect *e)
+{
+    return ff_call(id, [&](Pad &p) {
+        if (!p.synthetic) return FF_OUTSIDE;
+        if (e->id < 0) e->id = (int16_t)p.synth_ff_next++;
+        synth_log(p, "upload %d type %d dir %u len %u delay %u", e->id, e->type, e->direction, e->replay.length, e->replay.delay);
+        if (e->type == FF_CONSTANT) synth_log(p, " level %d", e->u.constant.level);
+        else if (e->type == FF_PERIODIC) synth_log(p, " wave %d period %u phase %u mag %d off %d", e->u.periodic.waveform, e->u.periodic.period, e->u.periodic.phase, e->u.periodic.magnitude, e->u.periodic.offset);
+        else if (e->type == FF_RAMP) synth_log(p, " start %d end %d", e->u.ramp.start_level, e->u.ramp.end_level);
+        else if (e->type >= FF_SPRING && e->type <= FF_INERTIA) synth_log(p, " coeff %d %d center %d", e->u.condition[0].right_coeff, e->u.condition[0].left_coeff, e->u.condition[0].center);
+        synth_log(p, "\n");
+        return (int)e->id;
+    }, [&](int fd) { return ioctl(fd, EVIOCSFF, e) < 0 ? -errno : (int)e->id; });
 }
 int tt_joy_ff_play(uint32_t id, int effect, int count)
 {
-    pthread_mutex_lock(&xi.lock);
-    Pad *p = by_id_locked(id);
-    int r = -ENODEV;
-    if (p && p->synthetic) { synth_log(*p, "play %d %d\n", effect, count); r = 0; }
-    else if (p) {
-        struct input_event ev = {}; ev.type = EV_FF; ev.code = (uint16_t)effect; ev.value = count;
-        r = write(p->fd, &ev, sizeof ev) == (ssize_t)sizeof ev ? 0 : -errno;
-    }
-    pthread_mutex_unlock(&xi.lock);
-    return r;
+    return ff_call(id, [&](Pad &p) {
+        if (!p.synthetic) return FF_OUTSIDE;
+        synth_log(p, "play %d %d\n", effect, count);
+        return 0;
+    }, [&](int fd) { return ff_write(fd, effect, count); });
 }
 int tt_joy_ff_erase(uint32_t id, int effect)
 {
-    pthread_mutex_lock(&xi.lock);
-    Pad *p = by_id_locked(id);
-    int r = -ENODEV;
-    if (p && p->synthetic) { synth_log(*p, "erase %d\n", effect); r = 0; }
-    else if (p) r = ioctl(p->fd, EVIOCRMFF, effect) < 0 ? -errno : 0;
-    pthread_mutex_unlock(&xi.lock);
-    return r;
+    return ff_call(id, [&](Pad &p) {
+        if (!p.synthetic) return FF_OUTSIDE;
+        synth_log(p, "erase %d\n", effect);
+        return 0;
+    }, [&](int fd) { return ioctl(fd, EVIOCRMFF, effect) < 0 ? -errno : 0; });
 }
 int tt_joy_ff_set(uint32_t id, int code, int value)
 {
-    pthread_mutex_lock(&xi.lock);
-    Pad *p = by_id_locked(id);
-    int r = -ENODEV;
-    if (p && p->synthetic) { synth_log(*p, "%s %d\n", code == FF_GAIN ? "gain" : "autocenter", value); r = 0; }
-    else if (p) {
-        struct input_event ev = {}; ev.type = EV_FF; ev.code = (uint16_t)code; ev.value = value;
-        r = write(p->fd, &ev, sizeof ev) == (ssize_t)sizeof ev ? 0 : -errno;
-    }
-    pthread_mutex_unlock(&xi.lock);
-    return r;
+    return ff_call(id, [&](Pad &p) {
+        if (code == FF_GAIN) p.ff_gain_low = value != 0xFFFF;   /* restored when the pad closes */
+        if (!p.synthetic) return FF_OUTSIDE;
+        synth_log(p, "%s %d\n", code == FF_GAIN ? "gain" : "autocenter", value);
+        return 0;
+    }, [&](int fd) { return ff_write(fd, code, value); });
 }
 
 bool tt_joy_is_gamepad(const tt_joy_info *j)

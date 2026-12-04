@@ -20,7 +20,8 @@ def wait_file(name, secs=30):
 
 def plug(node, name, vid, pid, keys, absr, ff, bus=None):
     h = f"TITANIA-PAD 1\nname {name}\nid {vid:04x} {pid:04x}\n" + (f"bus {bus}\n" if bus else "") + f"key {' '.join(hex(k) for k in keys)}\n"
-    h += "".join(f"abs {c} {lo} {hi}\n" for c, lo, hi in absr) + ("ff\n" if ff else "") + "end\n"
+    # ff: True, or "nogain" (force feedback without FF_GAIN)
+    h += "".join(f"abs {c} {lo} {hi}\n" for c, lo, hi in absr) + ("ff\n" if ff is True else f"ff {ff}\n" if ff else "") + "end\n"
     path = os.path.join(d, node)
     os.mkfifo(path)
     end = time.time() + 30   # until Titania opens the node (not forever: the test may have failed)
@@ -77,7 +78,7 @@ while time.time() < end:
     time.sleep(0.05)
 stick = plug("event11", "Titania Test Stick", 0x046D, 0xC215, [BTN_TRIGGER, BTN_THUMB, BTN_THUMB2],
              [(ABS_X, -32768, 32767), (ABS_Y, -32768, 32767), (ABS_RZ, 0, 255), (ABS_THROTTLE, 0, 255),
-              (ABS_HAT0X, -1, 1), (ABS_HAT0Y, -1, 1)], False)
+              (ABS_HAT0X, -1, 1), (ABS_HAT0Y, -1, 1)], "nogain")
 send(stick, (EV_ABS, ABS_RZ, 255), (EV_ABS, ABS_THROTTLE, 255), (EV_ABS, ABS_X, 32767),
      (EV_ABS, ABS_HAT0X, 1), (EV_ABS, ABS_HAT0Y, -1), (EV_KEY, BTN_TRIGGER, 1))
 # like hid-logitech's wheels: the wheel on X, accelerator on Z, brake on Rz
@@ -93,7 +94,7 @@ wait_file("gi-done")
 stick.close()
 wheel.close()
 time.sleep(0.5)
-for n in ("event10", "event10.ff", "event11", "event12", "event12.ff"):
+for n in ("event10", "event10.ff", "event11", "event11.ff", "event12", "event12.ff"):
     try:
         os.unlink(os.path.join(d, n))
     except FileNotFoundError:

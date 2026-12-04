@@ -41,8 +41,15 @@ pads, xpad, xone/xpadneo, hid-playstation and hid-nintendo all appear the same w
   `RacingWheel` (`ABS_WHEEL`, gear buttons or "wheel" in the name) and `FlightStick` (a trigger button
   and X/Y); `ArcadeStick` lists nothing. Added/Removed events run on a dispatcher thread that the
   input thread's listener only signals. Lists are snapshots; a controller's objects stay the same
-  while it is connected. Evdev has no trigger rumble motors (their values are kept, nothing moves),
-  and WGI's `ForceFeedbackMotor` objects are not provided (DirectInput has the effects).
+  while it is connected. Evdev has no trigger rumble motors (their values are kept, nothing moves).
+  Wheels and joysticks whose driver plays evdev effects (not gamepads) have one `ForceFeedbackMotor`
+  (`src/wgi_ff.cpp`): the constant, ramp, periodic and condition effect classes become one `ff_effect`
+  each when loaded; changes upload into the same slot; master gain scales the levels; pause and
+  disable set `FF_GAIN` 0 (without `FF_GAIN`, pause stops the playing effects and resume restarts
+  them); a new motor writes full gain (a process that exited paused leaves it at 0), and releasing
+  the motor or unplugging the pad restores a lowered gain. Its async operations complete before they are
+  returned. Locks are per motor and per effect; `tt_joy_ff_*` run the ioctl or write without `xi.lock`
+  (the pad is pinned), so a wheel's per-tick updates never stall input.
   `TryGetBatteryReport` reads the power supply whose device is the controller's (or an ancestor of
   its input device) in `/sys/class/power_supply`: energy values when the driver has them, else the
   percentage as remaining/full of 100; null for wired controllers.

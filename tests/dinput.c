@@ -653,7 +653,7 @@ static void test_joystick(IDirectInput8A *di)
         CHECK_HR(IDirectInputEffect_SetParameters(sine, &pe, DIEP_AXES | DIEP_DIRECTION), DIERR_INVALIDPARAM);   /* polar needs two axes */
         pe.dwFlags = DIEFF_CARTESIAN | DIEFF_OBJECTOFFSETS;
         CHECK_HR(IDirectInputEffect_SetParameters(sine, &pe, DIEP_ALLPARAMS | DIEP_START), DI_OK);
-        CHECK(ff_has("wave 90 period 100 mag 26214"));                              /* FF_SINE, 100 ms, 80% */
+        CHECK(ff_has("wave 90 period 100 phase 0 mag 26214"));                              /* FF_SINE, 100 ms, 80% */
         CHECK_HR(IDirectInputDevice8_SendForceFeedbackCommand(j, DISFFC_STOPALL), DI_OK);
         IDirectInputEffect_Release(sine);
     }

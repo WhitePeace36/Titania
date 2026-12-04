@@ -1,11 +1,14 @@
 /* Windows.Gaming.Input (src/wgi.cpp, src/winrt.cpp) and winmm joysticks (src/winmm_joy.cpp) on
- * synthetic controllers (tests/fake_gi.py: an Xbox 360 pad, then a flight stick and a racing wheel),
+ * synthetic controllers (tests/fake_gi.py: an Xbox 360 pad, then a flight stick and a racing wheel with
+ * force feedback, src/wgi_ff.cpp, whose evdev uploads come back in event12.ff),
  * through the SDK's windows.gaming.input.h and mmsystem.h. */
 #define COBJMACROS
 #define INITGUID
 #define WIDL_using_Windows_Foundation
 #define WIDL_using_Windows_Foundation_Collections
+#define WIDL_using_Windows_Foundation_Numerics
 #define WIDL_using_Windows_Gaming_Input
+#define WIDL_using_Windows_Gaming_Input_ForceFeedback
 #include <windows.h>
 #include <initguid.h>
 #include <mmsystem.h>
@@ -15,9 +18,17 @@
 #include <roapi.h>
 #include <winstring.h>
 #include <windows.gaming.input.h>
+#include <windows.gaming.input.forcefeedback.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+
+#ifndef E_ILLEGAL_METHOD_CALL
+#define E_ILLEGAL_METHOD_CALL ((HRESULT)0x8000000E)
+#endif
+#ifndef E_ILLEGAL_DELEGATE_ASSIGNMENT
+#define E_ILLEGAL_DELEGATE_ASSIGNMENT ((HRESULT)0x80000018)
+#endif
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -388,6 +399,270 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     return DefWindowProcW(h, m, w, l);
 }
 
+/* ------------------------------------------------------------------ force feedback (the wheel's motor) */
+
+typedef struct { IAsyncOperationCompletedHandler_ForceFeedbackLoadEffectResult iface; LONG refs, calls; AsyncStatus status; } LoadHandler;
+static HRESULT WINAPI lh_qi(IAsyncOperationCompletedHandler_ForceFeedbackLoadEffectResult *This, REFIID iid, void **out) { *out = This; (void)iid; return S_OK; }
+static ULONG WINAPI lh_addref(IAsyncOperationCompletedHandler_ForceFeedbackLoadEffectResult *This) { return InterlockedIncrement(&((LoadHandler *)This)->refs); }
+static ULONG WINAPI lh_release(IAsyncOperationCompletedHandler_ForceFeedbackLoadEffectResult *This) { return InterlockedDecrement(&((LoadHandler *)This)->refs); }
+static HRESULT WINAPI lh_invoke(IAsyncOperationCompletedHandler_ForceFeedbackLoadEffectResult *This, IAsyncOperation_ForceFeedbackLoadEffectResult *op, AsyncStatus st)
+{
+    LoadHandler *h = (LoadHandler *)This;
+    h->calls++; h->status = st; (void)op;
+    return S_OK;
+}
+static IAsyncOperationCompletedHandler_ForceFeedbackLoadEffectResultVtbl lh_vtbl = { lh_qi, lh_addref, lh_release, lh_invoke };
+
+/* loads an effect and returns the load result (-1: the operation failed) */
+static int load(IForceFeedbackMotor *m, void *fx)
+{
+    IAsyncOperation_ForceFeedbackLoadEffectResult *op = NULL;
+    ForceFeedbackLoadEffectResult r = -1;
+    if (IForceFeedbackMotor_LoadEffectAsync(m, (IForceFeedbackEffect *)fx, &op) != S_OK || !op) return -1;
+    if (IAsyncOperation_ForceFeedbackLoadEffectResult_GetResults(op, &r) != S_OK) r = -1;
+    IAsyncOperation_ForceFeedbackLoadEffectResult_Release(op);
+    return (int)r;
+}
+/* the result of a completed IAsyncOperation<boolean> (-1: no operation), which it releases; op is read after hr's call */
+static int bool_op(HRESULT hr, IAsyncOperation_boolean **op)
+{
+    boolean b = 7;
+    if (hr != S_OK || !*op) return -1;
+    if (IAsyncOperation_boolean_GetResults(*op, &b) != S_OK) b = 9;
+    IAsyncOperation_boolean_Release(*op);
+    *op = NULL;
+    return b;
+}
+static void *activate(const WCHAR *cls)
+{
+    HSTRING s = NULL;
+    IInspectable *o = NULL;
+    WindowsCreateString(cls, (UINT32)wcslen(cls), &s);
+    if (RoActivateInstance(s, &o) != S_OK) o = NULL;
+    WindowsDeleteString(s);
+    return o;
+}
+static int state(void *fx) { ForceFeedbackEffectState st = 9; IForceFeedbackEffect_get_State((IForceFeedbackEffect *)fx, &st); return st; }
+
+/* what a synthetic device's driver received (tests/fake_gi.py's eventN.ff) */
+static void read_fflog(const char *name, char *log, size_t size)
+{
+    char path[MAX_PATH];
+    const char *dir = getenv("TITANIA_INPUT_DIR");
+    snprintf(path, sizeof path, "Z:%s/%s", dir ? dir : "", name);
+    FILE *f = fopen(path, "r");
+    log[0] = 0;
+    if (f) { log[fread(log, 1, size - 1, f)] = 0; fclose(f); }
+}
+
+/* the flight stick has force feedback without FF_GAIN: pause stops the playing effects, resume starts them again */
+static void test_stick_ff(IFlightStick *fs)
+{
+    IGameController *gc = NULL;
+    IRawGameController *raw = NULL;
+    IVectorView_ForceFeedbackMotor *motors = NULL;
+    IForceFeedbackMotor *m = NULL;
+    UINT32 n = 0;
+    CHECK_HR(IFlightStick_QueryInterface(fs, &IID_IGameController, (void **)&gc), S_OK);
+    if (gc) { CHECK_HR(IRawGameControllerStatics_FromGameController(raws, gc, &raw), S_OK); IGameController_Release(gc); }
+    if (raw) { CHECK_HR(IRawGameController_get_ForceFeedbackMotors(raw, &motors), S_OK); IRawGameController_Release(raw); }
+    if (motors) {
+        CHECK_HR(IVectorView_ForceFeedbackMotor_get_Size(motors, &n), S_OK);
+        if (n == 1) IVectorView_ForceFeedbackMotor_GetAt(motors, 0, &m);
+        IVectorView_ForceFeedbackMotor_Release(motors);
+    }
+    CHECK(m != NULL);
+    if (!m) return;
+    IForceFeedbackEffect *cf = activate(L"Windows.Gaming.Input.ForceFeedback.ConstantForceEffect");
+    IConstantForceEffect *c = NULL;
+    IAsyncOperation_boolean *bop = NULL;
+    boolean b = 9;
+    Vector3 right = { 1, 0, 0 };
+    TimeSpan ten_s = { 100000000 };
+    if (cf && IForceFeedbackEffect_QueryInterface(cf, &IID_IConstantForceEffect, (void **)&c) == S_OK) {
+        CHECK_HR(IConstantForceEffect_SetParameters(c, right, ten_s), S_OK);
+        IConstantForceEffect_Release(c);
+        CHECK(load(m, cf) == ForceFeedbackLoadEffectResult_Succeeded);
+        CHECK_HR(IForceFeedbackEffect_Start(cf), S_OK);
+        CHECK_HR(IForceFeedbackMotor_PauseAllEffects(m), S_OK);
+        CHECK_HR(IForceFeedbackMotor_get_AreEffectsPaused(m, &b), S_OK);
+        CHECK(b == 1 && state(cf) == ForceFeedbackEffectState_Paused);
+        CHECK_HR(IForceFeedbackMotor_ResumeAllEffects(m), S_OK);
+        CHECK(state(cf) == ForceFeedbackEffectState_Running);
+        CHECK(bool_op(IForceFeedbackMotor_TryDisableAsync(m, &bop), &bop) == 0);   /* no device gain to disable with */
+        CHECK_HR(IForceFeedbackMotor_get_IsEnabled(m, &b), S_OK);
+        CHECK(b == 1);
+        CHECK(bool_op(IForceFeedbackMotor_TryResetAsync(m, &bop), &bop) == 1);
+        char log[4096];
+        read_fflog("event11.ff", log, sizeof log);
+        CHECK(strstr(log, "play 0 1\nplay 0 0\nplay 0 1\n") != NULL);
+        CHECK(strstr(log, "gain") == NULL);
+    }
+    if (cf) IForceFeedbackEffect_Release(cf);
+    IForceFeedbackMotor_Release(m);
+}
+
+static void test_wheel_ff(IRacingWheel *rw)
+{
+    IForceFeedbackMotor *m = NULL, *m2 = NULL;
+    CHECK_HR(IRacingWheel_get_WheelMotor(rw, &m), S_OK);
+    CHECK(m != NULL);
+    if (!m) return;
+    CHECK_HR(IRacingWheel_get_WheelMotor(rw, &m2), S_OK);
+    CHECK(m2 == m);   /* one motor per device */
+    if (m2) IForceFeedbackMotor_Release(m2);
+    CHECK(class_is((IInspectable *)m, L"Windows.Gaming.Input.ForceFeedback.ForceFeedbackMotor"));
+    ForceFeedbackEffectAxes axes = 0;
+    boolean b = 9;
+    DOUBLE g = 0;
+    CHECK_HR(IForceFeedbackMotor_get_SupportedAxes(m, &axes), S_OK);
+    CHECK(axes == ForceFeedbackEffectAxes_X);
+    CHECK_HR(IForceFeedbackMotor_get_IsEnabled(m, &b), S_OK);
+    CHECK(b == 1);
+    CHECK_HR(IForceFeedbackMotor_get_AreEffectsPaused(m, &b), S_OK);
+    CHECK(b == 0);
+    CHECK_HR(IForceFeedbackMotor_get_MasterGain(m, &g), S_OK);
+    CHECK(g == 1.0);
+    CHECK_HR(IForceFeedbackMotor_get_MasterGain(m, NULL), E_POINTER);
+
+    /* the effect classes: constant and ramp activate, periodic and condition need a kind */
+    IForceFeedbackEffect *cf = activate(L"Windows.Gaming.Input.ForceFeedback.ConstantForceEffect");
+    IForceFeedbackEffect *rf = activate(L"Windows.Gaming.Input.ForceFeedback.RampForceEffect");
+    CHECK(cf && rf);
+    CHECK(activate(L"Windows.Gaming.Input.ForceFeedback.PeriodicForceEffect") == NULL);
+    IPeriodicForceEffectFactory *pff = NULL;
+    IConditionForceEffectFactory *cff = NULL;
+    IPeriodicForceEffect *pf = NULL;
+    IConditionForceEffect *cond = NULL;
+    CHECK_HR(factory(L"Windows.Gaming.Input.ForceFeedback.PeriodicForceEffect", &IID_IPeriodicForceEffectFactory, (void **)&pff), S_OK);
+    CHECK_HR(factory(L"Windows.Gaming.Input.ForceFeedback.ConditionForceEffect", &IID_IConditionForceEffectFactory, (void **)&cff), S_OK);
+    if (!cf || !rf || !pff || !cff) { IForceFeedbackMotor_Release(m); return; }
+    IForceFeedbackEffect *bad = (void *)1;
+    IForceFeedbackEffect *pfx = NULL, *cfx = NULL;
+    CHECK_HR(IPeriodicForceEffectFactory_CreateInstance(pff, 5, &bad), E_INVALIDARG);
+    CHECK(bad == NULL);
+    CHECK_HR(IConditionForceEffectFactory_CreateInstance(cff, 4, &bad), E_INVALIDARG);
+    CHECK_HR(IPeriodicForceEffectFactory_CreateInstance(pff, PeriodicForceEffectKind_SineWave, &pfx), S_OK);
+    CHECK_HR(IConditionForceEffectFactory_CreateInstance(cff, ConditionForceEffectKind_Spring, &cfx), S_OK);
+    if (pfx) { IForceFeedbackEffect_QueryInterface(pfx, &IID_IPeriodicForceEffect, (void **)&pf); IForceFeedbackEffect_Release(pfx); }
+    if (cfx) { IForceFeedbackEffect_QueryInterface(cfx, &IID_IConditionForceEffect, (void **)&cond); IForceFeedbackEffect_Release(cfx); }
+    CHECK(class_is((IInspectable *)cf, L"Windows.Gaming.Input.ForceFeedback.ConstantForceEffect"));
+    CHECK(pf && cond && has_iface(pf, &IID_IForceFeedbackEffect) && !has_iface(pf, &IID_IConstantForceEffect));
+    if (!pf || !cond) { IForceFeedbackMotor_Release(m); return; }
+    PeriodicForceEffectKind pk = 9;
+    CHECK_HR(IPeriodicForceEffect_get_Kind(pf, &pk), S_OK);
+    CHECK(pk == PeriodicForceEffectKind_SineWave);
+
+    /* constant: 0.5 to the right for 1 s, loaded (handler, results, IAsyncInfo) */
+    IConstantForceEffect *c = NULL;
+    CHECK_HR(IForceFeedbackEffect_QueryInterface(cf, &IID_IConstantForceEffect, (void **)&c), S_OK);
+    Vector3 right = { 0.5f, 0, 0 }, left = { -1, 0, 0 }, full = { 1, 0, 0 };
+    TimeSpan one_s = { 10000000 }, two_s = { 20000000 };
+    if (c) { CHECK_HR(IConstantForceEffect_SetParameters(c, right, one_s), S_OK); IConstantForceEffect_Release(c); }
+    CHECK_HR(IForceFeedbackEffect_Start(cf), E_UNEXPECTED);   /* not loaded */
+    CHECK(state(cf) == ForceFeedbackEffectState_Stopped);
+    IAsyncOperation_ForceFeedbackLoadEffectResult *op = NULL;
+    CHECK_HR(IForceFeedbackMotor_LoadEffectAsync(m, NULL, &op), E_INVALIDARG);
+    CHECK_HR(IForceFeedbackMotor_LoadEffectAsync(m, cf, NULL), E_POINTER);
+    CHECK_HR(IForceFeedbackMotor_LoadEffectAsync(m, cf, &op), S_OK);
+    if (op) {
+        LoadHandler h = { { &lh_vtbl }, 0, 0, 0 };
+        ForceFeedbackLoadEffectResult r = 9;
+        IAsyncInfo *info = NULL;
+        AsyncStatus st = 9;
+        CHECK_HR(IAsyncOperation_ForceFeedbackLoadEffectResult_put_Completed(op, &h.iface), S_OK);
+        CHECK(h.calls == 1 && h.status == Completed);   /* complete already: called at once */
+        CHECK_HR(IAsyncOperation_ForceFeedbackLoadEffectResult_put_Completed(op, &h.iface), E_ILLEGAL_DELEGATE_ASSIGNMENT);
+        CHECK_HR(IAsyncOperation_ForceFeedbackLoadEffectResult_GetResults(op, &r), S_OK);
+        CHECK(r == ForceFeedbackLoadEffectResult_Succeeded);
+        CHECK_HR(IAsyncOperation_ForceFeedbackLoadEffectResult_QueryInterface(op, &IID_IAsyncInfo, (void **)&info), S_OK);
+        if (info) {
+            CHECK_HR(IAsyncInfo_get_Status(info, &st), S_OK);
+            CHECK(st == Completed);
+            CHECK_HR(IAsyncInfo_Close(info), S_OK);
+            CHECK_HR(IAsyncOperation_ForceFeedbackLoadEffectResult_GetResults(op, &r), E_ILLEGAL_METHOD_CALL);
+            IAsyncInfo_Release(info);
+        }
+        IAsyncOperation_ForceFeedbackLoadEffectResult_Release(op);
+        CHECK(h.refs == 0);
+    }
+    /* loaded already; a null Completed handler uses up the one assignment */
+    CHECK_HR(IForceFeedbackMotor_LoadEffectAsync(m, cf, &op), S_OK);
+    if (op) {
+        LoadHandler h = { { &lh_vtbl }, 0, 0, 0 };
+        IAsyncOperationCompletedHandler_ForceFeedbackLoadEffectResult *got = (void *)1;
+        ForceFeedbackLoadEffectResult r = 9;
+        CHECK_HR(IAsyncOperation_ForceFeedbackLoadEffectResult_put_Completed(op, NULL), S_OK);
+        CHECK_HR(IAsyncOperation_ForceFeedbackLoadEffectResult_put_Completed(op, &h.iface), E_ILLEGAL_DELEGATE_ASSIGNMENT);
+        CHECK(h.calls == 0 && h.refs == 0);
+        CHECK_HR(IAsyncOperation_ForceFeedbackLoadEffectResult_get_Completed(op, &got), S_OK);
+        CHECK(got == NULL);
+        CHECK_HR(IAsyncOperation_ForceFeedbackLoadEffectResult_GetResults(op, &r), S_OK);
+        CHECK(r == ForceFeedbackLoadEffectResult_Succeeded);
+        IAsyncOperation_ForceFeedbackLoadEffectResult_Release(op);
+    }
+    CHECK_HR(IForceFeedbackEffect_Start(cf), S_OK);
+    CHECK(state(cf) == ForceFeedbackEffectState_Running);
+    CHECK_HR(IForceFeedbackEffect_Stop(cf), S_OK);
+    CHECK(state(cf) == ForceFeedbackEffectState_Stopped);
+    CHECK_HR(IForceFeedbackEffect_put_Gain(cf, 0.5), S_OK);   /* uploaded again */
+    CHECK_HR(IForceFeedbackEffect_get_Gain(cf, &g), S_OK);
+    CHECK(g == 0.5);
+    CHECK_HR(IForceFeedbackMotor_put_MasterGain(m, 0.5), S_OK);   /* every loaded effect again */
+    /* pause and resume: the device gain */
+    CHECK_HR(IForceFeedbackEffect_Start(cf), S_OK);
+    CHECK_HR(IForceFeedbackMotor_PauseAllEffects(m), S_OK);
+    CHECK_HR(IForceFeedbackMotor_get_AreEffectsPaused(m, &b), S_OK);
+    CHECK(b == 1 && state(cf) == ForceFeedbackEffectState_Paused);
+    CHECK_HR(IForceFeedbackMotor_ResumeAllEffects(m), S_OK);
+    CHECK(state(cf) == ForceFeedbackEffectState_Running);
+
+    /* periodic: a 50 Hz sine to the left for 2 s; condition: a spring; ramp from right to left */
+    CHECK_HR(IPeriodicForceEffect_SetParameters(pf, left, 50, 0.25f, 0, two_s), S_OK);
+    CHECK(load(m, pf) == ForceFeedbackLoadEffectResult_Succeeded);
+    CHECK_HR(IConditionForceEffect_SetParameters(cond, full, 3, 0.5f, 1, 1, 0, 0), S_OK);
+    CHECK(load(m, cond) == ForceFeedbackLoadEffectResult_Succeeded);
+    IRampForceEffect *ramp = NULL;
+    CHECK_HR(IForceFeedbackEffect_QueryInterface(rf, &IID_IRampForceEffect, (void **)&ramp), S_OK);
+    if (ramp) { CHECK_HR(IRampForceEffect_SetParameters(ramp, full, left, one_s), S_OK); IRampForceEffect_Release(ramp); }
+    CHECK(load(m, rf) == ForceFeedbackLoadEffectResult_Succeeded);
+    IAsyncOperation_boolean *bop = NULL;
+    CHECK(bool_op(IForceFeedbackMotor_TryUnloadEffectAsync(m, rf, &bop), &bop) == 1);
+    CHECK(bool_op(IForceFeedbackMotor_TryUnloadEffectAsync(m, rf, &bop), &bop) == 0);   /* not loaded any more */
+    CHECK_HR(IForceFeedbackMotor_TryUnloadEffectAsync(m, NULL, &bop), E_INVALIDARG);
+    CHECK(bool_op(IForceFeedbackMotor_TryDisableAsync(m, &bop), &bop) == 1);
+    CHECK_HR(IForceFeedbackMotor_get_IsEnabled(m, &b), S_OK);
+    CHECK(b == 0);
+    CHECK(bool_op(IForceFeedbackMotor_TryEnableAsync(m, &bop), &bop) == 1);
+    CHECK_HR(IForceFeedbackMotor_StopAllEffects(m), S_OK);
+    CHECK(state(cf) == ForceFeedbackEffectState_Stopped);
+    CHECK(bool_op(IForceFeedbackMotor_TryResetAsync(m, &bop), &bop) == 1);   /* unloads everything */
+    CHECK_HR(IForceFeedbackEffect_Start(cf), E_UNEXPECTED);
+    CHECK_HR(IForceFeedbackMotor_get_MasterGain(m, &g), S_OK);
+    CHECK(g == 1.0);
+
+    /* what the wheel's driver received */
+    char log[8192];
+    read_fflog("event12.ff", log, sizeof log);
+    CHECK(strncmp(log, "gain 65535\n", 11) == 0);   /* the motor's creation: full device gain */
+    static const char *const want[] = {
+        "upload 0 type 82 dir 49152 len 1000 delay 0 level 16384\n", "play 0 1\n", "play 0 0\n",
+        "upload 0 type 82 dir 49152 len 1000 delay 0 level 8192\n",   /* effect gain 0.5 */
+        "upload 0 type 82 dir 49152 len 1000 delay 0 level 4096\n",   /* and master gain 0.5 */
+        "gain 0\n", "gain 65535\n",
+        "upload 1 type 81 dir 16384 len 2000 delay 0 wave 90 period 20 phase 16384 mag 16384 off 0\n",   /* phase: 1/4 cycle */
+        "upload 2 type 83 dir 49152 len 0 delay 0 coeff 13028 4836 center 0\n",   /* atan(c)/(pi/2), times the 0.5 gain */
+        "upload 3 type 87 dir 49152 len 1000 delay 0 start 16384 end -16384\n", "erase 3\n",
+        "play 1 0\n", "play 2 0\n", "erase 0\n", "erase 1\n", "erase 2\n",
+    };
+    for (size_t i = 0; i < sizeof want / sizeof *want; i++)
+        if (!strstr(log, want[i])) { printf("FAIL: event12.ff lacks \"%.*s\"\n", (int)strlen(want[i]) - 1, want[i]); fails++; }
+
+    IForceFeedbackEffect_Release(cf); IForceFeedbackEffect_Release(rf);
+    IPeriodicForceEffect_Release(pf); IConditionForceEffect_Release(cond);
+    IForceFeedbackMotor_Release(m);
+}
+
 static void test_stick_wheel_winmm(void)
 {
     UINT32 n = 0;
@@ -417,20 +692,19 @@ static void test_stick_wheel_winmm(void)
         CHECK(r.Buttons == FlightStickButtons_FirePrimary && r.HatSwitch == GameControllerSwitchPosition_UpRight);
         CHECK(r.Roll == 1.0 && fabs(r.Pitch) < 1e-3 && r.Yaw == 1.0 && r.Throttle == 1.0);
         CHECK_HR(IFlightStick_GetCurrentReading(fs, NULL), E_POINTER);
+        test_stick_ff(fs);
         IFlightStick_Release(fs);
     }
     if (rw) {
         RacingWheelReading r = { 0 };
         boolean b = 1;
         DOUBLE angle = 0;
-        __x_ABI_CWindows_CGaming_CInput_CForceFeedback_CIForceFeedbackMotor *motor = (void *)1;
         CHECK(class_is((IInspectable *)rw, L"Windows.Gaming.Input.RacingWheel"));
         CHECK_HR(IRacingWheel_get_HasClutch(rw, &b), S_OK);
         CHECK(!b);
         CHECK_HR(IRacingWheel_get_MaxWheelAngle(rw, &angle), S_OK);
         CHECK(angle > 0);
-        CHECK_HR(IRacingWheel_get_WheelMotor(rw, &motor), S_OK);
-        CHECK(motor == NULL);
+        test_wheel_ff(rw);
         t0 = GetTickCount();
         while (GetTickCount() - t0 < 3000 && !(r.Buttons & RacingWheelButtons_NextGear)) { IRacingWheel_GetCurrentReading(rw, &r); Sleep(10); }
         printf("racing wheel: buttons %#x wheel %.3f throttle %.3f brake %.3f\n", r.Buttons, r.Wheel, r.Throttle, r.Brake);
