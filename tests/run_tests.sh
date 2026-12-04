@@ -302,6 +302,7 @@ run "steamclient (Proton's Steam bridge: steamclient exports jump into lsteamcli
 run "steamclient with PROTON_DISABLE_LSTEAMCLIENT=1" "STEAMCLIENT OK" env PROTON_DISABLE_LSTEAMCLIENT=1 ../titania steamclient.exe disabled
 run "steambridge (Steam bridge setup: ActiveProcess pid of the running Steam, SteamClientDll(64), client DLLs in the prefix; scratch Steam)" "STEAMBRIDGE SH OK" sh ../../tests/steambridge.sh "$PWD/$B"
 run "crtext (scanf with MSVC rules; _sopen/_stat/_locking/_utime; paths, temp names, time, wide numbers, UTF-8 conversions, _XcptFilter)" "CRTEXT OK" env TITANIA_STRICT=1 ../titania crtext.exe
+run "crtext argvhost (arguments from Linux: the command line gives them back)" "CRTEXT ARGVHOST OK" env TITANIA_STRICT=1 ../titania crtext.exe argvhost 'C:\my dir\' 'a\"b' '' 'x\\' '\\"' tail
 run "crtext tz (_tzset: Windows defaults, GetTimeZoneInformation names, TZ syntax and US rules, the 32-bit globals)" "CRTEXT TZ OK" env TZ=Europe/Berlin TITANIA_STRICT=1 ../titania crtext.exe tz
 run "crtext ftime dstflag (system zone, Sydney)" "CRTEXT FTIME OK" env TZ=Australia/Sydney TITANIA_STRICT=1 ../titania crtext.exe ftimedst
 run "crtext ftime dstflag (system zone, New York)" "CRTEXT FTIME OK" env TZ=America/New_York TITANIA_STRICT=1 ../titania crtext.exe ftimedst

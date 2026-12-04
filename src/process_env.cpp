@@ -819,6 +819,10 @@ char *tt_env_get(const char *name)
     return r;
 }
 
+/* one argument onto the command line so that the C runtime and CommandLineToArgvW give it back: quoted when empty
+ * or with a blank or a quote; backslashes doubled before a quote and before the closing quote (bug: only the quote
+ * was escaped, so "C:\my dir\" ended in a literal quote and swallowed the next argument, and a\"b lost its
+ * backslash) */
 static void append_arg(char **cl, size_t *len, const char *a)
 {
     bool quote = !*a || strpbrk(a, " \t\"");
@@ -827,7 +831,14 @@ static void append_arg(char **cl, size_t *len, const char *a)
     char *o = *cl + *len;
     if (*len) *o++ = ' ';
     if (quote) *o++ = '"';
-    for (const char *p = a; *p; p++) { if (*p == '"') *o++ = '\\'; *o++ = *p; }
+    for (const char *p = a;; p++) {
+        size_t bs = 0;
+        while (*p == '\\') { bs++; p++; }
+        if (!*p) { for (size_t i = 0; i < (quote ? bs * 2 : bs); i++) *o++ = '\\'; break; }
+        if (*p == '"') bs = bs * 2 + 1;
+        for (size_t i = 0; i < bs; i++) *o++ = '\\';
+        *o++ = *p;
+    }
     if (quote) *o++ = '"';
     *o = 0;
     *len = o - *cl;

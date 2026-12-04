@@ -2244,6 +2244,101 @@ static int comspec_child(int argc, char **argv)
 }
 
 /* ---- system, _wsystem, _popen, _pclose, _exec* through %ComSpec% (src/msvcrt.cpp) ---- */
+/* ---- argv from the command line: msvcrt.dll's rules and the UCRT's (src/msvcrt.cpp, misc.cpp) ---- */
+/* the child (CRTEXT_ARGV set): msvcrt's __getmainargs and ucrtbase's argv, one line each, then GetCommandLineA */
+static int argv_child(int glob)
+{
+    typedef int (__cdecl *gma_t)(int *, char ***, char ***, int, int *);
+    typedef int (__cdecl *wgma_t)(int *, wchar_t ***, wchar_t ***, int, int *);
+    gma_t gma = (gma_t)crt("__getmainargs"); wgma_t wgma = (wgma_t)crt("__wgetmainargs");
+    int (__cdecl *cfg)(int) = (int (__cdecl *)(int))ucrt("_configure_narrow_argv");
+    int *(__cdecl *pac)(void) = (int *(__cdecl *)(void))ucrt("__p___argc");
+    char ***(__cdecl *pav)(void) = (char ***(__cdecl *)(void))ucrt("__p___argv");
+    wchar_t ***(__cdecl *pwav)(void) = (wchar_t ***(__cdecl *)(void))ucrt("__p___wargv");
+    if (!gma || !wgma || !cfg || !pac || !pav || !pwav) return 90;
+    int ac = -1, wac = -1, mode = 0; char **av = NULL, **env = NULL; wchar_t **wav = NULL, **wenv = NULL;
+    if (gma(&ac, &av, &env, glob, &mode) || wgma(&wac, &wav, &wenv, glob, &mode)) return 91;
+    if (ac != wac || av[ac] || wav[wac]) return 92;   /* the narrow and wide arrays agree, NULL-terminated */
+    printf("M%d", ac); for (int i = 0; i < ac; i++) printf("|%s", av[i]); printf("\n");
+    if (cfg(glob ? 2 : 1)) return 93;
+    int uac = *pac(); char **uav = *pav();
+    if (!uav || uav[uac] || !*pwav() || (*pwav())[uac]) return 94;
+    printf("U%d", uac); for (int i = 0; i < uac; i++) printf("|%s", uav[i]); printf("\n");
+    printf("C%s\n", GetCommandLineA());
+    fflush(stdout);
+    return 0;
+}
+static void check_argv(const char *self, int line, const char *cl, const char *want_m, const char *want_u, int glob)
+{
+    char out[4096] = "", want[4096];
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE f = CreateFileA("argv.out", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, 0, NULL);
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
+    si.dwFlags = STARTF_USESTDHANDLES; si.hStdOutput = si.hStdError = f; si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    char buf[1024]; snprintf(buf, sizeof buf, "%s", cl);
+    SetEnvironmentVariableA("CRTEXT_ARGV", glob ? "glob" : "plain");
+    BOOL ok = CreateProcessA(self, buf, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    SetEnvironmentVariableA("CRTEXT_ARGV", NULL);
+    DWORD code = 99, n = 0;
+    if (ok) { WaitForSingleObject(pi.hProcess, 20000); GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hProcess); CloseHandle(pi.hThread); }
+    SetFilePointer(f, 0, NULL, FILE_BEGIN);
+    ReadFile(f, out, sizeof out - 1, &n, NULL); out[n] = 0;
+    CloseHandle(f); DeleteFileA("argv.out");
+    for (char *c = out; (c = strchr(c, '\r')); ) memmove(c, c + 1, strlen(c));
+    snprintf(want, sizeof want, "%s\n%s\nC%s\n", want_m, want_u, cl);
+    if (!ok || code || strcmp(out, want)) { printf("FAIL line %d: argv of [%s] (exit %lu): got\n%swant\n%s", line, cl, code, out, want); fails++; }
+}
+static void test_argv(const char *self)
+{
+    /* "" inside quotes: msvcrt.dll leaves the quotes (a"b, then c d), the UCRT stays inside (a"b c); bug: both the
+     * UCRT's way */
+    check_argv(self, __LINE__, "x \"a\"\"b c\" d", "M3|x|a\"b|c d", "U3|x|a\"b c|d", 0);
+    check_argv(self, __LINE__, "x three\"\"\"q next", "M3|x|three\"q|next", "U2|x|three\"q next", 0);
+    /* the program name: msvcrt.dll to the closing quote, the next argument at once; the UCRT toggles up to a blank
+     * (bug: the general rules for both) */
+    check_argv(self, __LINE__, "\"C:\\a b\"x y", "M3|C:\\a b|x|y", "U2|C:\\a bx|y", 0);
+    check_argv(self, __LINE__, "C:\\dir\\\"p q", "M2|C:\\dir\\\"p|q", "U1|C:\\dir\\p q", 0);
+    check_argv(self, __LINE__, "\"unclosed name", "M1|unclosed name", "U1|unclosed name", 0);
+    /* backslashes: halved before a quote, an odd one escapes it, otherwise as they are */
+    check_argv(self, __LINE__, "x a\\\\\\\"b \"c\\\\\" d\\e f\\\\", "M5|x|a\\\"b|c\\|d\\e|f\\\\", "U5|x|a\\\"b|c\\|d\\e|f\\\\", 0);
+    /* a blank first: an empty program name; empty arguments; tabs separate, other control characters do not */
+    check_argv(self, __LINE__, " a\tb", "M3||a|b", "U3||a|b", 0);
+    check_argv(self, __LINE__, "x \"\" \"\"\t", "M3|x||", "U3|x||", 0);
+    check_argv(self, __LINE__, "x a\vb\x01 \"", "M3|x|a\vb\x01|", "U3|x|a\vb\x01|", 0);
+    check_argv(self, __LINE__, "x", "M1|x", "U1|x", 0);
+    /* wildcards (glob, setargv.obj): the matching names with the directory part, a pattern without a match as it is;
+     * msvcrt.dll leaves a quoted pattern alone, the UCRT expands it (bug: never expanded) */
+    CreateDirectoryA("argvglob.d", NULL);
+    HANDLE h1 = CreateFileA("argvglob.d\\a.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); CloseHandle(h1);
+    h1 = CreateFileA("argvglob.d\\b.dat", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); CloseHandle(h1);
+    check_argv(self, __LINE__, "x argvglob.d\\*.txt \"argvglob.d\\?.dat\" argvglob.d/none*.q argvglob.d\\*.txt\\",
+               "M5|x|argvglob.d\\a.txt|argvglob.d\\?.dat|argvglob.d/none*.q|argvglob.d\\*.txt\\",
+               "U5|x|argvglob.d\\a.txt|argvglob.d\\b.dat|argvglob.d/none*.q|argvglob.d\\*.txt\\", 1);
+    check_argv(self, __LINE__, "x argvglob.d\\*.txt", "M2|x|argvglob.d\\*.txt", "U2|x|argvglob.d\\*.txt", 0);   /* glob off */
+    DeleteFileA("argvglob.d\\a.txt"); DeleteFileA("argvglob.d\\b.dat"); RemoveDirectoryA("argvglob.d");
+    /* _configure_narrow_argv: an unknown mode goes to the invalid-parameter handler with EINVAL */
+    int (__cdecl *cfg)(int) = (int (__cdecl *)(int))ucrt("_configure_narrow_argv");
+    _invalid_parameter_handler old_ip = _set_invalid_parameter_handler(count_ip);
+    ip_calls = 0;
+    CHECK(cfg && cfg(3) == EINVAL && ip_calls == 1 && cfg(-1) == EINVAL && ip_calls == 2 && cfg(0) == 0 && ip_calls == 2);
+    _set_invalid_parameter_handler(old_ip);
+}
+/* started from Linux with arguments (run_tests.sh): the command line Titania makes gives them back (bug: a
+ * backslash before a closing quote escaped it, "C:\my dir\" swallowed the next argument) */
+static int argvhost_child(int argc, char **argv)
+{
+    static const char *const want[] = { "C:\\my dir\\", "a\\\"b", "", "x\\\\", "\\\\\"", "tail" };
+    int bad = argc != 8;
+    for (int i = 0; !bad && i < 6; i++) bad = strcmp(argv[i + 2], want[i]) != 0;
+    int n = 0; wchar_t **w = CommandLineToArgvW(GetCommandLineW(), &n);
+    bad |= !w || n != argc;
+    for (int i = 1; !bad && i < n; i++) { wchar_t t[64]; MultiByteToWideChar(CP_ACP, 0, argv[i], -1, t, 64); bad = wcscmp(w[i], t) != 0; }
+    LocalFree(w);
+    if (bad) { printf("FAIL argvhost: argc %d, command line [%s]\n", argc, GetCommandLineA()); return 1; }
+    printf("CRTEXT ARGVHOST OK\n");
+    return 0;
+}
+
 static void test_system_popen(const char *self)
 {
     MBF(int, system, (const char *)); MBF(int, _wsystem, (const wchar_t *)); MBF(FILE *, _popen, (const char *, const char *));
@@ -2879,6 +2974,8 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "tz")) return test_tz_child();
     if (argc == 2 && !strcmp(argv[1], "ftimedst")) return test_ftime_dst_child();
     if (argc >= 3 && !strcmp(argv[1], "/c")) return comspec_child(argc, argv);
+    if (getenv("CRTEXT_ARGV")) return argv_child(!strcmp(getenv("CRTEXT_ARGV"), "glob"));
+    if (argc >= 2 && !strcmp(argv[1], "argvhost")) return argvhost_child(argc, argv);
     /* ---- sscanf / swscanf / fscanf (UCRT __stdio_common_*) ---- */
     {
         int a = 0, b = 0, c = 0, n = -1; double d = 0; char s[16] = "", set[16] = "", ch[4] = "";
@@ -3175,6 +3272,7 @@ int main(int argc, char **argv)
     test_narrow_ints();
     test_mbr_stricmp();
     test_system_popen(argv[0]);
+    test_argv(argv[0]);
     test_crt_wrappers();
     test_small_exports();
     test_heap_fs(argv[0]);

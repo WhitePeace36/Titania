@@ -459,6 +459,72 @@ static WINAPI LONG tt_SHCreateDirectoryExW(HWND h, LPCWSTR p, void *sa)
 }
 static WINAPI int tt_SHCreateDirectory(HWND h, LPCWSTR p) { return (int)tt_SHCreateDirectoryExW(h, p, NULL); }   /* shell32 #165 */
 static WINAPI LONG tt_SHCreateDirectoryExA(HWND h, LPCSTR p, void *sa) { WCHAR *w = tt_acp2w(p, -1); LONG r = tt_SHCreateDirectoryExW(h, w, sa); free(w); return r; }
+/* A command line split into arguments by the C runtime's rules, in one block from alloc (argv, then the strings).
+ * ucrt: the VC++ 2008+ runtime (ucrtbase); else msvcrt.dll's, which CommandLineToArgvW shares.
+ * The program name (argv[0]) has no escapes: msvcrt.dll and CommandLineToArgvW take a leading quote to the next
+ * one (the next argument may follow at once: "C:\a.exe"x), else up to a blank; the UCRT toggles on every quote up to
+ * a blank outside quotes ("C:\a b"x is "C:\a bx"). A blank at the start makes it empty.
+ * The others: 2n backslashes + quote are n backslashes and a quote toggle, 2n+1 backslashes + quote n backslashes
+ * and a literal quote, other backslashes as they are. "" inside quotes is a literal quote: msvcrt.dll and
+ * CommandLineToArgvW leave the quotes with it ("a""b c" is a"b and c, three quotes outside quotes one literal
+ * quote), the UCRT stays inside (a"b c). Only space and tab separate.
+ * quoted (optional, n / 2 + 3 entries): which arguments after argv[0] had a quoted part (msvcrt.dll expands no
+ * wildcards there). */
+extern "C" WCHAR **tt_cmdline_to_argv(const WCHAR *cl, bool ucrt, int *argc, void *(*alloc)(size_t), bool *quoted)
+{
+    size_t n = tt_wcslen(cl);
+    /* at most n / 2 + 2 arguments (each one after argv[0] takes a character and a blank before the next) and the
+     * NULL; the strings are no longer than the line, plus a terminator each */
+    size_t np = n / 2 + 3;
+    WCHAR **argv = (WCHAR **)alloc(sizeof(WCHAR *) * np + (n + np + 1) * sizeof(WCHAR));
+    if (!argv) return NULL;
+    WCHAR *o = (WCHAR *)(argv + np);
+    const WCHAR *p = cl;
+    int c = 0;
+    argv[c++] = o;
+    if (ucrt) {
+        bool q = false; WCHAR ch;
+        do {
+            if (*p == '"') { q = !q; ch = *p++; continue; }
+            *o++ = *p; ch = *p++;
+        } while (ch && (q || (ch != ' ' && ch != '\t')));
+        if (!ch) p--;          /* the terminator was copied */
+        else o[-1] = 0;        /* the blank becomes it */
+    } else {
+        if (*p == '"') { p++; while (*p && *p != '"') *o++ = *p++; if (*p) p++; }
+        else while (*p && *p != ' ' && *p != '\t') *o++ = *p++;
+        *o++ = 0;
+    }
+    bool q = false;
+    for (;;) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        if (quoted) quoted[c] = false;
+        argv[c++] = o;
+        for (;;) {
+            bool copy = true; size_t bs = 0;
+            while (*p == '\\') { p++; bs++; }
+            if (*p == '"') {
+                if (!(bs & 1)) {
+                    bool dbl = q && p[1] == '"';
+                    if (dbl) p++;      /* the second quote is the literal one */
+                    else { copy = false; if (quoted) quoted[c - 1] = true; }
+                    if (!dbl || !ucrt) q = !q;
+                }
+                bs /= 2;
+            }
+            while (bs--) *o++ = '\\';
+            if (!*p || (!q && (*p == ' ' || *p == '\t'))) break;
+            if (copy) *o++ = *p;
+            p++;
+        }
+        *o++ = 0;
+    }
+    argv[c] = NULL;
+    *argc = c;
+    return argv;
+}
+static void *local_alloc_fixed(size_t n) { return tt_local_alloc(n, false); }
 static WINAPI LPWSTR *tt_CommandLineToArgvW(LPCWSTR cl, int *argc)
 {
     if (!argc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
@@ -468,42 +534,16 @@ static WINAPI LPWSTR *tt_CommandLineToArgvW(LPCWSTR cl, int *argc)
         static gmfn_t gmfn = (gmfn_t)tt_builtin_lookup("kernel32", "GetModuleFileNameW");
         DWORD l = gmfn(NULL, self, MAX_PATH);
         self[l < MAX_PATH ? l : MAX_PATH] = 0;
-        cl = self;
-        size_t n = tt_wcslen(cl);
+        size_t n = tt_wcslen(self);
         WCHAR **argv = (WCHAR **)tt_local_alloc(sizeof(WCHAR *) * 2 + (n + 1) * 2, false);
-        argv[0] = (WCHAR *)(argv + 2); memcpy(argv[0], cl, (n + 1) * 2); argv[1] = NULL;
+        argv[0] = (WCHAR *)(argv + 2); memcpy(argv[0], self, (n + 1) * 2); argv[1] = NULL;
         *argc = 1;
         return argv;
     }
-    size_t n = tt_wcslen(cl);
-    /* the caller frees the result with LocalFree */
-    WCHAR **argv = (WCHAR **)tt_local_alloc(sizeof(WCHAR *) * (n / 2 + 3) + (n + 1) * 2 * 2, false);
-    WCHAR *buf = (WCHAR *)(argv + n / 2 + 3), *o = buf;
-    int c = 0; const WCHAR *p = cl;
-    /* the first argument, the program, as Windows takes it: to the closing quote when it starts with one (the
-     * next argument may follow at once: "C:\a.exe"x), else to the first blank; backslashes are never escapes
-     * there, and a blank at the start makes it empty */
-    argv[c++] = o;
-    if (*p == '"') { p++; while (*p && *p != '"') *o++ = *p++; if (*p) p++; }
-    else while (*p && *p != ' ' && *p != '\t') *o++ = *p++;
-    *o++ = 0;
-    /* the others: backslashes before quotes, "" inside quotes */
-    while (*p) {
-        while (*p == ' ' || *p == '\t') p++;
-        if (!*p) break;
-        argv[c++] = o;
-        bool q = false;
-        while (*p && (q || (*p != ' ' && *p != '\t'))) {
-            int bs = 0; while (*p == '\\') { bs++; p++; }
-            if (*p == '"') { for (int i = 0; i < bs / 2; i++) *o++ = '\\'; if (bs % 2) *o++ = *p++; else { if (q && p[1] == '"') { *o++ = '"'; p += 2; } else { q = !q; p++; } } }
-            else {   /* a blank after backslashes still ends the argument ("key\ /v": bug, it went into it) */
-                for (int i = 0; i < bs; i++) *o++ = '\\';
-                if (*p && (q || (*p != ' ' && *p != '\t'))) *o++ = *p++;
-            }
-        }
-        *o++ = 0;
-    }
-    argv[c] = NULL; *argc = c;
+    /* the caller frees the result with LocalFree. Bug: "" inside quotes stayed inside (the UCRT's rule), so
+     * "a""b c" was one argument where Windows makes two, and """ outside quotes opened a quoted string */
+    WCHAR **argv = tt_cmdline_to_argv(cl, false, argc, local_alloc_fixed, NULL);
+    if (!argv) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
     return argv;
 }
 static WINAPI BOOL tt_IsUserAnAdmin(void) { return tt_elevated; }

@@ -98,24 +98,66 @@ static void build_env(void)
 }
 extern "C" void tt_crt_io_init(void);   /* msvcrt_io.cpp: the standard descriptors and streams before main */
 static void build_pgmptr(void);
+extern "C" WCHAR **tt_cmdline_to_argv(const WCHAR *cl, bool ucrt, int *argc, void *(*alloc)(size_t), bool *quoted);
+static void expand_wildcards(std::vector<WCHAR *> &out, WCHAR *arg);
+extern "C" void tt_crt_invalid_parameter(void);
+/* the UCRT's own argv (ucrtbase parses by the VC++ 2008+ rules, msvcrt.dll by its older ones; misc.cpp) */
+static int ucrt_argc; static char **ucrt_argv; static WCHAR **ucrt_wargv;
+static pthread_mutex_t args_lock = PTHREAD_MUTEX_INITIALIZER;
+/* __argc/__argv/__wargv from GetCommandLineW, as the runtime parses it (bug: argv came from Titania's own split,
+ * by the UCRT's rules for msvcrt.dll too and with the general rules for the program name, so "a""b c" and
+ * "C:\x\app.exe"arg differed from Windows); expand: the wildcards (__getmainargs's glob, setargv.obj) */
+static void parse_args(bool ucrt, bool expand)
+{
+    int n = 0;
+    bool *quoted = (bool *)calloc(tt_wcslen(tt_cmdline_w) / 2 + 3, sizeof(bool));
+    WCHAR **w = quoted ? tt_cmdline_to_argv(tt_cmdline_w, ucrt, &n, malloc, quoted) : NULL;
+    if (!w) { free(quoted); return; }
+    std::vector<WCHAR *> v;
+    /* msvcrt.dll leaves a quoted argument as it is ("*.txt"); the UCRT expands it too */
+    for (int i = 0; i < n; i++) { if (expand && i && (ucrt || !quoted[i])) expand_wildcards(v, w[i]); else v.push_back(w[i]); }
+    free(quoted);
+    WCHAR **wa = (WCHAR **)calloc(v.size() + 1, sizeof(WCHAR *));
+    char **na = (char **)calloc(v.size() + 1, sizeof(char *));
+    if (!wa || !na) { free(wa); free(na); return; }
+    for (size_t i = 0; i < v.size(); i++) { wa[i] = v[i]; na[i] = tt_w2acp(v[i], -1); }   /* argv: the ANSI code page */
+    /* earlier arrays stay: a program may still hold them (the strings live in their parse's block) */
+    if (ucrt) { ucrt_argc = (int)v.size(); ucrt_argv = na; ucrt_wargv = wa; }
+    else { crt_argc = (int)v.size(); crt_argv = na; crt_wargv = wa; }
+}
 static void build_args(void)
 {
     tt_crt_io_init();
     build_pgmptr();
-    if (crt_argv) return;
-    crt_argc = tt_argc;
-    crt_argv = ((char**)calloc(tt_argc + 1, sizeof(char *)));
-    crt_wargv = ((WCHAR**)calloc(tt_argc + 1, sizeof(WCHAR *)));
-    /* argv and _acmdln in the ANSI code page */
-    extern char *tt_cmdline_acp(void);
-    for (int i = 0; i < tt_argc; i++) { crt_argv[i] = tt_cp_is_utf8(tt_acp) ? tt_argv[i] : tt_u2a(tt_argv[i], -1, tt_acp); crt_wargv[i] = tt_u2w(tt_argv[i], -1); }
-    crt_acmdln = tt_cmdline_acp(); crt_wcmdln = tt_cmdline_w;
+    pthread_mutex_lock(&args_lock);
+    if (!crt_argv) {
+        parse_args(false, false);
+        extern char *tt_cmdline_acp(void);
+        crt_acmdln = tt_cmdline_acp(); crt_wcmdln = tt_cmdline_w;
+    }
+    pthread_mutex_unlock(&args_lock);
+}
+static void build_ucrt_args(int mode)
+{
+    build_args();
+    pthread_mutex_lock(&args_lock);
+    if (mode || !ucrt_argv) parse_args(true, mode == 2);
+    pthread_mutex_unlock(&args_lock);
 }
 
+/* glob: _dowildcard (mingw) or setargv.obj: expand wildcards; every call parses again (a file made since shows) */
 static CDECL int tt___getmainargs(int *argc, char ***argv, char ***env, int glob, void *si)
-{ (void)glob; (void)si; build_args(); build_env(); *argc = crt_argc; *argv = crt_argv; *env = crt_environ; return 0; }
+{
+    (void)si; build_args(); build_env();
+    pthread_mutex_lock(&args_lock); parse_args(false, glob != 0); pthread_mutex_unlock(&args_lock);
+    *argc = crt_argc; *argv = crt_argv; *env = crt_environ; return 0;
+}
 static CDECL int tt___wgetmainargs(int *argc, WCHAR ***argv, WCHAR ***env, int glob, void *si)
-{ (void)glob; (void)si; build_args(); build_env(); *argc = crt_argc; *argv = crt_wargv; *env = crt_wenviron; return 0; }
+{
+    (void)si; build_args(); build_env();
+    pthread_mutex_lock(&args_lock); parse_args(false, glob != 0); pthread_mutex_unlock(&args_lock);
+    *argc = crt_argc; *argv = crt_wargv; *env = crt_wenviron; return 0;
+}
 static CDECL void tt___set_app_type(int t) { crt_app_type = (unsigned)t; }
 static CDECL void tt__set_app_type(int t) { crt_app_type = (unsigned)t; }
 static CDECL void tt___setusermatherr(void *f) { (void)f; }
@@ -132,8 +174,18 @@ static CDECL char ***tt___p___argv(void) { build_args(); return &crt_argv; }
 static CDECL WCHAR ***tt___p___wargv(void) { build_args(); return &crt_wargv; }
 static CDECL char **tt___p__acmdln(void) { build_args(); return &crt_acmdln; }
 static CDECL WCHAR **tt___p__wcmdln(void) { build_args(); return &crt_wcmdln; }
-static CDECL int tt__configure_narrow_argv(int m) { (void)m; build_args(); return 0; }
-static CDECL int tt__configure_wide_argv(int m) { (void)m; build_args(); return 0; }
+/* _crt_argv_mode: 0 no arguments, 1 unexpanded, 2 expanded (setargv.obj); others: the invalid-parameter handler
+ * and EINVAL (bug: every mode was taken) */
+static CDECL int tt__configure_narrow_argv(int m)
+{
+    if (m < 0 || m > 2) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    if (m) build_ucrt_args(m);
+    return 0;
+}
+static CDECL int tt__configure_wide_argv(int m) { return tt__configure_narrow_argv(m); }
+static CDECL int *tt_ucrt___p___argc(void) { build_ucrt_args(0); return &ucrt_argc; }
+static CDECL char ***tt_ucrt___p___argv(void) { build_ucrt_args(0); return &ucrt_argv; }
+static CDECL WCHAR ***tt_ucrt___p___wargv(void) { build_ucrt_args(0); return &ucrt_wargv; }
 static CDECL int tt__initialize_narrow_environment(void) { build_env(); return 0; }
 static CDECL int tt__initialize_wide_environment(void) { build_env(); return 0; }
 static CDECL char **tt__get_initial_narrow_environment(void) { build_env(); return crt_environ; }
@@ -778,6 +830,8 @@ static CDECL int32_t *tt___p__daylight(void) { return &crt_daylight; }
 static CDECL int32_t *tt___p__dstbias(void) { return &crt_dstbias; }
 static CDECL char **tt___p__tzname(void) { return crt_tzname; }
 
+TT_EXPORTS("ucrtbase", crt_args_ucrt, { "__p___argc", (void *)tt_ucrt___p___argc }, { "__p___argv", (void *)tt_ucrt___p___argv },
+    { "__p___wargv", (void *)tt_ucrt___p___wargv })
 TT_EXPORTS("msvcrt", crt_games,
     TT_X(_wgetcwd), TT_X(_wchdir), TT_X(_fstat64i32),
     { "_timezone", (void *)&crt_timezone }, { "_daylight", (void *)&crt_daylight },
@@ -792,6 +846,37 @@ typedef struct { DWORD dwFileAttributes; DWORD ftC[2], ftA[2], ftW[2]; DWORD nFi
 typedef HANDLE (WINAPI *FindFirstFileW_fn)(const WCHAR *, crt_wfd *);
 typedef BOOL (WINAPI *FindNextFileW_fn)(HANDLE, crt_wfd *);
 typedef BOOL (WINAPI *FindClose_fn)(HANDLE);
+/* an argument with * or ? becomes the names that match it, after its directory part ("dir\*.txt": "dir\a.txt"),
+ * "." and ".." left out, in the directory's order; without a match it stays as it is */
+static void expand_wildcards(std::vector<WCHAR *> &out, WCHAR *arg)
+{
+    const WCHAR *dir_end = arg;
+    bool wild = false;
+    for (const WCHAR *c = arg; *c; c++) {
+        if (*c == '*' || *c == '?') wild = true;
+        else if (*c == '\\' || *c == '/' || *c == ':') dir_end = c + 1;
+    }
+    if (!wild) { out.push_back(arg); return; }
+    static FindFirstFileW_fn ff = (FindFirstFileW_fn)tt_builtin_lookup("kernel32", "FindFirstFileW");
+    static FindNextFileW_fn fn = (FindNextFileW_fn)tt_builtin_lookup("kernel32", "FindNextFileW");
+    static FindClose_fn fc = (FindClose_fn)tt_builtin_lookup("kernel32", "FindClose");
+    crt_wfd w;
+    HANDLE h = ff(arg, &w);
+    size_t found = 0, pre = (size_t)(dir_end - arg);
+    if (h != (HANDLE)(LONG_PTR)-1) {
+        do {
+            const WCHAR *n = w.cFileName;
+            if (n[0] == '.' && (!n[1] || (n[1] == '.' && !n[2]))) continue;
+            size_t l = tt_wcslen(n);
+            WCHAR *e = (WCHAR *)malloc((pre + l + 1) * sizeof(WCHAR));
+            if (!e) continue;
+            memcpy(e, arg, pre * sizeof(WCHAR)); memcpy(e + pre, n, (l + 1) * sizeof(WCHAR));
+            out.push_back(e); found++;
+        } while (fn(h, &w));
+        fc(h);
+    }
+    if (!found) out.push_back(arg);
+}
 enum find_layout { F32, F32I64, F64I32, F64 };
 struct find_fields { unsigned attrib; int64_t tc, ta, tw; uint64_t size; const WCHAR *name; };
 /* write one entry into the caller's struct; wide selects the name type */

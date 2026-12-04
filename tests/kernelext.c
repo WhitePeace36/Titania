@@ -4098,6 +4098,55 @@ int main(int argc, char **argv)
         av = CommandLineToArgvW(L" a", &ac);
         CHECK(av && ac == 2 && !av[0][0] && !wcscmp(av[1], L"a"));
         LocalFree(av);
+        /* quotes as Windows takes them (Wine's shell32 table, checked on Windows): "" inside quotes is a literal quote
+         * that leaves the quotes, three quotes outside are one (bug: the UCRT's rule, "" stayed inside the quotes) */
+        static const struct { const wchar_t *cl; const wchar_t *a[6]; } qt[] = {
+            { L"exe arg=1 three\tfour\rfour\nfour ", { L"exe", L"arg=1", L"three", L"four\rfour\nfour" } },
+            { L"exe arg\"one\" \"second\"arg", { L"exe", L"argone", L"secondarg" } },
+            { L"exe arg1 \"", { L"exe", L"arg1", L"" } },
+            { L"exe \\\"one \\\\\"two\" \\\\\\\"three \\\\\\\\\"four\" end", { L"exe", L"\"one", L"\\two", L"\\\"three", L"\\\\four", L"end" } },
+            { L"exe \"one\\\" still\" \"two\\\\\" end", { L"exe", L"one\" still", L"two\\", L"end" } },
+            { L"exe two\"\"quotes next", { L"exe", L"twoquotes", L"next" } },
+            { L"exe three\"\"\"quotes next", { L"exe", L"three\"quotes", L"next" } },
+            { L"exe four\"\"\"\" quotes\" next", { L"exe", L"four\" quotes", L"next" } },
+            { L"exe six\"\"\"\"\"\"quotes next", { L"exe", L"six\"\"quotes", L"next" } },
+            { L"exe \"two\"\"quotes next", { L"exe", L"two\"quotes", L"next" } },
+            { L"exe \"two\"\" next", { L"exe", L"two\"", L"next" } },
+            { L"exe \"five\"\"\"\"\"quotes next", { L"exe", L"five\"\"quotes", L"next" } },
+            { L"exe \"the crazy \\\\\"\"\"\\\\\" quotes", { L"exe", L"the crazy \\\"\\", L"quotes" } },
+            { L"exe\"file\"path\targ1", { L"exe\"file\"path", L"arg1" } },
+            { L"\"exe\"arg\" one\" argtwo", { L"exe", L"arg one", L"argtwo" } },
+            { L"\"two\"\" arg1 ", { L"two", L" arg1 " } },
+            { L"\"three\"\"\" arg2", { L"three", L"", L"arg2" } },
+            { L"\"four\"\"\"\"arg1", { L"four", L"\"arg1" } },
+            { L"\"unclosed exe", { L"unclosed exe" } },
+            { L"\t\"arg\"one", { L"", L"argone" } },
+        };
+        for (size_t t = 0; t < sizeof qt / sizeof *qt; t++) {
+            int want = 0; while (want < 6 && qt[t].a[want]) want++;
+            ac = -1; av = CommandLineToArgvW(qt[t].cl, &ac);
+            int ok = av && ac == want && !av[ac];
+            for (int i = 0; ok && i < want; i++) ok = !wcscmp(av[i], qt[t].a[i]);
+            if (!ok) { printf("FAIL CommandLineToArgvW case %u: argc %d\n", (unsigned)t, ac); fails++; }
+            LocalFree(av);
+        }
+        SetLastError(0xdeadbeef);
+        CHECK(!CommandLineToArgvW(L"exe", NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef);
+        CHECK(!CommandLineToArgvW(NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+        /* a long line of one-character arguments: the most arguments a line can hold */
+        {
+            static wchar_t big[8193];
+            for (int i = 0; i < 8192; i++) big[i] = (i & 1) ? L' ' : L'x';
+            big[8192] = 0;
+            av = CommandLineToArgvW(big, &ac);
+            CHECK(av && ac == 4096 && !wcscmp(av[4095], L"x") && !av[4096]);
+            LocalFree(av);
+            for (int i = 0; i < 8192; i++) big[i] = L'"';   /* only quotes */
+            av = CommandLineToArgvW(big, &ac);
+            CHECK(av && ac >= 1 && !av[ac]);
+            LocalFree(av);
+        }
         WCHAR self[MAX_PATH]; GetModuleFileNameW(NULL, self, MAX_PATH);
         av = CommandLineToArgvW(L"", &ac);   /* empty: the program's path */
         CHECK(av && ac == 1 && !wcscmp(av[0], self) && !av[1]);
