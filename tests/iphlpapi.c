@@ -7,6 +7,7 @@
 #include <netioapi.h>
 #include <icmpapi.h>
 #include <windows.h>
+#include <tlhelp32.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -711,6 +712,14 @@ int main(void)
         CHECK(GetIpAddrTable(it, &ts, FALSE) == NO_ERROR);
         for (DWORD i = 0; i < it->dwNumEntries; i++) if (it->table[i].dwAddr == htonl(INADDR_LOOPBACK) && it->table[i].dwIndex == lo->IfIndex && it->table[i].dwMask == htonl(0xFF000000)) lo_row = 1;
         CHECK(lo_row);
+        /* bOrder TRUE: the same rows, ascending by address (audit2 3.6: the order was ignored) */
+        DWORD n_unsorted = it->dwNumEntries;
+        ULONG ts2 = ts;
+        CHECK(GetIpAddrTable(it, &ts2, TRUE) == NO_ERROR && it->dwNumEntries == n_unsorted);
+        for (DWORD i = 1; i < it->dwNumEntries; i++) CHECK(ntohl(it->table[i - 1].dwAddr) <= ntohl(it->table[i].dwAddr));
+        ts2 = 0;   /* sizing with bOrder TRUE: the same size */
+        CHECK(GetIpAddrTable(NULL, &ts2, TRUE) == ERROR_INSUFFICIENT_BUFFER && ts2 == ts);
+        CHECK(GetIpAddrTable(it, NULL, TRUE) == ERROR_INVALID_PARAMETER);
         free(it);
     }
     free(aa);
@@ -770,6 +779,37 @@ int main(void)
             if (tt->table[i].dwLocalPort == (DWORD)a.sin_port && tt->table[i].dwState == MIB_TCP_STATE_LISTEN && tt->table[i].dwOwningPid == pid &&
                 tt->table[i].dwLocalAddr == htonl(INADDR_LOOPBACK)) listener++;
         CHECK(listener == 1);
+        {   /* owners are processes the program can see (audit2 3.6: host PIDs of any process, unknown to toolhelp) */
+            DWORD asz = 0; GetExtendedTcpTable(NULL, &asz, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
+            MIB_TCPTABLE_OWNER_PID *all = (MIB_TCPTABLE_OWNER_PID *)malloc(asz + 4096); asz += 4096;
+            CHECK(GetExtendedTcpTable(all, &asz, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) == NO_ERROR);
+            HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            DWORD known[256]; int nk = 0;
+            PROCESSENTRY32W pe = { sizeof pe };
+            if (snap != INVALID_HANDLE_VALUE && Process32FirstW(snap, &pe)) do { if (nk < 256) known[nk++] = pe.th32ProcessID; } while (Process32NextW(snap, &pe));
+            if (snap != INVALID_HANDLE_VALUE) CloseHandle(snap);
+            int foreign = 0, own = 0;
+            for (DWORD i = 0; i < all->dwNumEntries; i++) {
+                DWORD o = all->table[i].dwOwningPid;
+                if (o == pid) own++;
+                if (!o) continue;
+                int k = 0; while (k < nk && known[k] != o) k++;
+                if (k == nk) { if (!foreign) printf("owner pid %lu is no process of the snapshot\n", o); foreign++; }
+            }
+            CHECK(!foreign); CHECK(own >= 2);
+            /* a second call within the second the other processes are cached for: our own sockets are still found */
+            SOCKET extra = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            struct sockaddr_in ea = { 0 }; int eal = sizeof ea;
+            ea.sin_family = AF_INET; ea.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            CHECK(!bind(extra, (struct sockaddr *)&ea, sizeof ea) && !listen(extra, 1) && !getsockname(extra, (struct sockaddr *)&ea, &eal));
+            asz = 0; GetExtendedTcpTable(NULL, &asz, FALSE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0);
+            free(all); all = (MIB_TCPTABLE_OWNER_PID *)malloc(asz + 4096); asz += 4096;
+            CHECK(GetExtendedTcpTable(all, &asz, FALSE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0) == NO_ERROR);
+            int found = 0;
+            for (DWORD i = 0; i < all->dwNumEntries; i++) if (all->table[i].dwLocalPort == (DWORD)ea.sin_port && all->table[i].dwOwningPid == pid) found++;
+            CHECK(found == 1);
+            closesocket(extra); free(all);
+        }
         tsz = 0; GetExtendedTcpTable(NULL, &tsz, FALSE, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
         tt = (MIB_TCPTABLE_OWNER_PID *)realloc(tt, tsz + 4096); tsz += 4096;
         CHECK(GetExtendedTcpTable(tt, &tsz, FALSE, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0) == NO_ERROR);

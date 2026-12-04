@@ -503,7 +503,6 @@ static WINAPI DWORD tt_GetInterfaceInfo(void *buf, ULONG *size)
 struct IPADDR_ROW { DWORD dwAddr, dwIndex, dwMask, dwBCastAddr, dwReasmSize; unsigned short unused1, wType; };
 static WINAPI DWORD tt_GetIpAddrTable(void *buf, ULONG *size, BOOL order)
 {
-    (void)order;
     if (!size) return ERR_INVALID_PARAMETER;
     std::vector<ifc> list = interfaces();
     std::vector<IPADDR_ROW> rows;
@@ -515,6 +514,8 @@ static WINAPI DWORD tt_GetIpAddrTable(void *buf, ULONG *size, BOOL order)
             r.dwBCastAddr = 1; r.dwReasmSize = 65535; r.wType = 1;   /* MIB_IPADDR_PRIMARY */
             rows.push_back(r);
         }
+    /* bOrder: ascending by address (audit2 3.6: ignored) */
+    if (order) std::stable_sort(rows.begin(), rows.end(), [](const IPADDR_ROW &a, const IPADDR_ROW &b) { return ntohl(a.dwAddr) < ntohl(b.dwAddr); });
     ULONG need = (ULONG)(4 + rows.size() * sizeof(IPADDR_ROW));
     if (!buf || *size < need) { *size = need; return ERR_INSUFFICIENT_BUFFER; }
     *(DWORD *)buf = (DWORD)rows.size();
@@ -1065,7 +1066,9 @@ static WINAPI DWORD tt_SendARP(DWORD dest, DWORD src, void *mac, ULONG *len)
 /* GetExtendedTcpTable / GetExtendedUdpTable / GetTcpTable / GetUdpTable. Programs find their own
  * helper processes' ports this way (Battle.net's setup looks for its Update Agent's listener).
  * Addresses and ports in network byte order, states as MIB_TCP_STATE; process IDs are host PIDs,
- * like Titania's GetCurrentProcessId. Owners are found for the user's own processes. */
+ * like Titania's GetCurrentProcessId. Owners are Titania processes only (find_owners). */
+struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
+std::vector<tt_procinfo> tt_proclist(void);   /* proclist.cpp */
 namespace {
 struct conn { bool v6; uint8_t laddr[16], raddr[16]; uint32_t lport, rport, state, scope, pid; unsigned long inode; };
 DWORD mib_state(unsigned st)
@@ -1105,29 +1108,51 @@ void read_proc_net(const char *file, bool v6, bool tcp, std::vector<conn> &out)
     }
     fclose(f);
 }
-/* socket inode -> owning pid, for the processes we may look into */
+/* the socket inodes pid holds, appended to out as (inode, pid) */
+void socket_inodes(DWORD pid, std::vector<std::pair<unsigned long, DWORD>> &out)
+{
+    char path[64]; snprintf(path, sizeof path, "/proc/%u/fd", (unsigned)pid);
+    DIR *fd = opendir(path);
+    if (!fd) return;
+    while (dirent *x = readdir(fd)) {
+        char l[96], t[64];
+        snprintf(l, sizeof l, "%s/%s", path, x->d_name);
+        ssize_t n = readlink(l, t, sizeof t - 1);
+        if (n <= 8 || strncmp(t, "socket:[", 8)) continue;
+        t[n] = 0;
+        out.push_back({ strtoul(t + 8, nullptr, 10), pid });
+    }
+    closedir(fd);
+}
+/* socket inode -> owning pid. Owners are Titania processes only: this one, read every call, and the prefix's others
+ * (tt_proclist, as EnumProcesses/toolhelp know them), cached for a second. Bug (audit2 3.6): every /proc/<pid>/fd
+ * on the host was read per call (launchers and anti-cheat poll GetExtendedTcpTable every second) and host PIDs that
+ * OpenProcess does not know were reported. */
 void find_owners(std::vector<conn> &v)
 {
     if (v.empty()) return;
-    DIR *d = opendir("/proc");
-    if (!d) return;
-    while (dirent *e = readdir(d)) {
-        if (e->d_name[0] < '1' || e->d_name[0] > '9') continue;
-        char path[64]; snprintf(path, sizeof path, "/proc/%s/fd", e->d_name);
-        DIR *fd = opendir(path);
-        if (!fd) continue;
-        while (dirent *x = readdir(fd)) {
-            char l[96], t[64];
-            snprintf(l, sizeof l, "%s/%s", path, x->d_name);
-            ssize_t n = readlink(l, t, sizeof t - 1);
-            if (n <= 8 || strncmp(t, "socket:[", 8)) continue;
-            t[n] = 0;
-            unsigned long ino = strtoul(t + 8, nullptr, 10);
-            for (conn &c : v) if (c.inode == ino) c.pid = (uint32_t)atoi(e->d_name);
-        }
-        closedir(fd);
+    static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
+    static std::vector<std::pair<unsigned long, DWORD>> *others;   /* lk */
+    static int64_t others_at; static bool have_others;   /* lk */
+    timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    int64_t now = (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+    std::vector<std::pair<unsigned long, DWORD>> mine;
+    DWORD self = (DWORD)getpid();
+    socket_inodes(self, mine);
+    tt::ScopedLock l(lk);
+    if (!others) others = new std::vector<std::pair<unsigned long, DWORD>>();
+    if (!have_others || now - others_at >= 1000000000 || now < others_at) {
+        others->clear();
+        for (const tt_procinfo &p : tt_proclist()) if (p.pid != self) socket_inodes(p.pid, *others);
+        std::sort(others->begin(), others->end());
+        others_at = now; have_others = true;
     }
-    closedir(d);
+    for (conn &c : v) {
+        for (auto &m : mine) if (m.first == c.inode) { c.pid = self; break; }
+        if (c.pid) continue;
+        auto it = std::lower_bound(others->begin(), others->end(), std::make_pair(c.inode, (DWORD)0));
+        if (it != others->end() && it->first == c.inode) c.pid = it->second;
+    }
 }
 bool by_local(const conn &a, const conn &b)
 {
