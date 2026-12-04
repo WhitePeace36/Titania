@@ -12,6 +12,7 @@
  * MaxElementDepth, ...), XSLT on libxslt (opened at run time). Not supported: async network loads.
  */
 #include "oleauto.h"
+#include "istream.h"
 #include <libxml/parser.h>
 #include <libxml/tree.h>
 #include <libxml/xpath.h>
@@ -83,6 +84,7 @@ static std::string declared_encoding(const std::string &bytes, size_t s)
 #endif
 
 using tt::IUnknown;
+HRESULT tt_msxml_read_stream(IUnknown *u, std::string *out);   /* a program's stream to its end (below) */
 
 namespace msx {
 
@@ -2017,10 +2019,10 @@ HRESULT WINAPI Document::load(VARIANT src, VARIANT_BOOL *ok)
             tt_VariantClear(&s);
             return E_INVALIDARG;
         }
-        char buf[65536]; ULONG got = 0;
-        while (st->Read(buf, sizeof buf, &got) >= 0 && got) { bytes.append(buf, got); got = 0; }
         st->Release();
+        HRESULT hr = tt_msxml_read_stream(s.punkVal, &bytes);
         tt_VariantClear(&s);
+        if (hr < 0) return hr;   /* *ok stays VARIANT_FALSE */
         url.clear();
     } else { tt_VariantClear(&s); return E_INVALIDARG; }
     return parse(bytes, false, ok);
@@ -2573,6 +2575,57 @@ HRESULT tt_msxml_doc_from_bytes(const std::string &bytes, int version, IDispatch
     HRESULT hr = d->parse(bytes, false, &ok);
     *out = d;
     return hr;
+}
+/* A program's stream read to its end (load(), send()), from where it stands. Its end position (Seek to the end and
+ * back, as wic's stream_length) is its length: read up to it, never at it (bug: 64 KiB Reads until one returned
+ * nothing, a Read at the end of the program's stream; a stream over an array may assert there, the Guild Wars 2
+ * class, topic 254). Without seeking (a forward-only stream fails the Seeks without moving) Stat's size is only a
+ * capacity hint: Reads sized to it first, then on until a Read returns nothing, fails or says S_FALSE, as Windows
+ * and Wine read (bug: Stat's size as a hard stop truncated a stream whose Stat understates its length, e.g. a
+ * decompressing wrapper passing the container's Stat through). Accepted: such a stream whose Stat is exact gets one
+ * Read at its end. A failing Read ends the data (Wine and Windows parse what came). E_INVALIDARG: not a stream;
+ * a Seek back to the start position failing: its error (the stream was left at its end). */
+HRESULT tt_msxml_read_stream(IUnknown *u, std::string *out)
+{
+    IStream_ *is = nullptr;
+    msx::ISequentialStream_ *st = nullptr;
+    if (u->QueryInterface(IID_IStream_, (void **)&is) >= 0) st = (msx::ISequentialStream_ *)is;
+    else if (u->QueryInterface(msx::IID_ISequentialStream_, (void **)&st) < 0) return E_INVALIDARG;
+    uint64_t left = ~0ull;   /* bytes still to read; ~0: unknown */
+    bool exact = false;      /* left is the stream's end, no Read beyond it */
+    if (is) {
+        uint64_t pos = 0, end = 0, np = 0;
+        bool have_pos = is->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos) >= 0;
+        if (!have_pos) pos = 0;   /* whatever a failing Seek left there */
+        if (have_pos && is->Seek(0, 2 /* STREAM_SEEK_END */, &end) >= 0) {
+            HRESULT hr = is->Seek((int64_t)pos, 0 /* STREAM_SEEK_SET */, &np);
+            if (hr < 0 && end >= pos) hr = is->Seek(-(int64_t)(end - pos), 1 /* STREAM_SEEK_CUR */, &np);   /* SET refused */
+            if (hr < 0) { st->Release(); return hr; }
+            left = end > pos ? end - pos : 0;
+            exact = true;
+        } else {
+            /* no end position: Stat's size from the start as a hint (a stream without Seek: assume position 0) */
+            STATSTG_ stat = {};
+            if (is->Stat(&stat, 1 /* STATFLAG_NONAME */) >= 0) {
+                if (stat.cbSize) left = stat.cbSize > pos ? stat.cbSize - pos : 0;
+                /* STATFLAG_NONAME ignored: the name is CoTaskMemAlloc'd, CoTaskMemFree is tt_heap_free (misc.cpp) */
+                if (stat.pwcsName) tt_heap_free(stat.pwcsName);
+            }
+            if (!left) left = ~0ull;   /* a hint of 0 (or already past it): read on */
+        }
+    }
+    char buf[65536];
+    while (left) {
+        ULONG want = left < sizeof buf ? (ULONG)left : (ULONG)sizeof buf, got = 0;
+        HRESULT hr = st->Read(buf, want, &got);
+        if (hr < 0 || !got) break;
+        if (got > want) got = want;   /* a stream that reports more than it was asked for */
+        out->append(buf, got);
+        if (hr == S_FALSE) break;
+        if (left != ~0ull && !(left -= got) && !exact) left = ~0ull;   /* past a Stat hint: on to the real end */
+    }
+    st->Release();
+    return S_OK;
 }
 bool tt_msxml_doc_bytes(IUnknown *u, std::string *out)
 {

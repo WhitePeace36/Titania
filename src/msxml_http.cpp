@@ -27,6 +27,8 @@ bool tt_post_native(HWND h, UINT msg, WPARAM wp, LPARAM lp);   /* user32.cpp: sa
 HRESULT tt_msxml_doc_from_bytes(const std::string &bytes, int version, IDispatch **out);
 /* msxml.cpp: one of our DOM documents saved as bytes (its declaration's encoding), or false */
 bool tt_msxml_doc_bytes(IUnknown *u, std::string *out);
+/* msxml.cpp: a program's IStream/ISequentialStream read to its end, never at it when its length is known */
+HRESULT tt_msxml_read_stream(IUnknown *u, std::string *out);
 
 namespace msxh {
 
@@ -251,12 +253,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         case VT_UNKNOWN: case VT_DISPATCH: {
             if (!v.punkVal) return S_OK;
             if (tt_msxml_doc_bytes(v.punkVal, &out)) return S_OK;
-            ISequentialStream_ *st = NULL;
-            if (v.punkVal->QueryInterface(IID_IStream_, (void **)&st) < 0 && v.punkVal->QueryInterface(IID_ISequentialStream_, (void **)&st) < 0) return E_INVALIDARG;
-            char buf[65536]; ULONG got = 0;
-            while (st->Read(buf, sizeof buf, &got) >= 0 && got) { out.append(buf, got); got = 0; }
-            st->Release();
-            return S_OK;
+            return tt_msxml_read_stream(v.punkVal, &out);
         }
         default: {
             VARIANT c; tt_VariantInit(&c);

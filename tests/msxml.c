@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <initguid.h>
 #include <msxml6.h>
+#include "strict_stream.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -952,6 +953,18 @@ static void test_xmlhttp(const char *port)
     body.vt = VT_BSTR; body.bstrVal = SysAllocString(L"\x00e4");
     CHECK(IXMLHTTPRequest_send(x, body) == S_OK); VariantClear(&body);
     CHECK(IXMLHTTPRequest_getResponseHeader(x, SysAllocString(L"X-Len"), &s) == S_OK && beq(s, L"2")); SysFreeString(s);
+    /* a program's stream body: all of it, from where it stands, no Read at its end (bug: Reads until one returned
+     * nothing); without Seek and with a Stat 10 bytes short, still all of it (bug: Stat's size as a hard stop) */
+    for (int how = 0; how < 2; how++) {
+        static const char sb[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+        strict_stream t; strict_stream_init(&t, sb, sizeof sb - 1);
+        if (how == 1) { t.seek_hr = E_NOTIMPL; t.strict_cross = FALSE; t.stat_override = TRUE; t.stat_size = sizeof sb - 1 - 10; }
+        CHECK(IXMLHTTPRequest_open(x, post, u, vf, ve, ve) == S_OK);
+        body.vt = VT_UNKNOWN; body.punkVal = (IUnknown *)&t.iface;
+        CHECK(IXMLHTTPRequest_send(x, body) == S_OK);
+        CHECK(IXMLHTTPRequest_getResponseHeader(x, SysAllocString(L"X-Len"), &s) == S_OK && beq(s, L"36")); SysFreeString(s);
+        CHECK(strict_stream_ok(&t) && t.pos == sizeof sb - 1 && t.ref == 1);
+    }
     IXMLDOMDocument2_Release(d); SysFreeString(post);
     /* 404 is a completed request */
     swprintf(url, 128, L"http://127.0.0.1:%hs/missing", port); SysFreeString(u); u = SysAllocString(url);
@@ -1168,6 +1181,49 @@ static void test_threads(void)
     CHECK(errors == 0);
 }
 
+/* load() from the program's own stream: up to its end position from where it stands, no Read at or past its end (bug:
+ * 64 KiB Reads until one returned nothing, a Read at the end; a stream over an array asserts there, the Guild Wars 2
+ * class). Without seeking, Stat's size is only a hint and reading goes on until a Read returns nothing or S_FALSE
+ * (bug: a Stat understating the length truncated the document). */
+static void test_load_strict_stream(void)
+{
+    static const char xml[] = "<?xml version=\"1.0\"?><r a=\"1\"><c>text</c></r>";
+    IXMLDOMDocument2 *d = new_doc(&CLSID_DOMDocument60);
+    if (!d) return;
+    for (int how = 0; how < 10; how++) {
+        /* 0: whole, 1: from 5 bytes in (the stream's position is where the document starts), 2: Stat says 0,
+         * 3: Stat fails, 4: Stat says 10 bytes too few (the end position wins), 5: no Seek and Stat says 10 too few
+         * (a wrapper passing its container's Stat through: read on past the hint), 6: no Seek, Stat exact (the
+         * accepted Read at the end), 7: no Seek, Stat says 2^64-1, 8: no Seek, Stat fails (read to the end),
+         * 9: SET Seeks refused (back to the start position relative to the end) */
+        strict_stream t; strict_stream_init(&t, xml, sizeof xml - 1);
+        static char shifted[sizeof xml + 5];
+        if (how == 1) { memcpy(shifted, "junk ", 5); memcpy(shifted + 5, xml, sizeof xml - 1); strict_stream_init(&t, shifted, sizeof xml - 1 + 5); t.pos = 5; }
+        if (how == 2) { t.stat_override = TRUE; t.stat_size = 0; t.strict_cross = FALSE; }
+        if (how == 3) { t.stat_hr = E_NOTIMPL; t.strict_cross = FALSE; }
+        if (how == 4) { t.stat_override = TRUE; t.stat_size = sizeof xml - 1 - 10; }
+        if (how >= 5 && how <= 8) { t.seek_hr = E_NOTIMPL; t.strict_cross = FALSE; t.stat_override = TRUE; }
+        if (how == 5) t.stat_size = sizeof xml - 1 - 10;
+        if (how == 6) t.stat_size = sizeof xml - 1;
+        if (how == 7) t.stat_size = ~0ull;
+        if (how == 8) t.stat_hr = STG_E_ACCESSDENIED;
+        if (how == 9) t.seek_set_hr = STG_E_INVALIDFUNCTION;
+        VARIANT v; VariantInit(&v); v.vt = VT_UNKNOWN; v.punkVal = (IUnknown *)&t.iface;
+        VARIANT_BOOL ok = VARIANT_FALSE;
+        CHECK(IXMLDOMDocument2_load(d, v, &ok) == S_OK && ok == VARIANT_TRUE);
+        BSTR s = NULL;
+        CHECK(IXMLDOMDocument2_get_xml(d, &s) == S_OK && s && wcsstr(s, L"<c>text</c>")); SysFreeString(s);
+        if (how == 6) CHECK(t.bad_reads <= 1 && t.bad_seeks == 0);
+        else if (how == 2 || how == 3) CHECK(t.bad_seeks == 0);
+        else {
+            if (!strict_stream_ok(&t)) printf("load %d: %d bad reads of %d\n", how, t.bad_reads, t.reads);
+            CHECK(strict_stream_ok(&t));
+        }
+        CHECK(t.pos == sizeof xml - 1 + (how == 1 ? 5 : 0));   /* all of it read */
+        CHECK(t.ref == 1);
+    }
+    IXMLDOMDocument2_Release(d);
+}
 int main(int argc, char **argv)
 {
     CoInitialize(NULL);
@@ -1321,6 +1377,7 @@ int main(int argc, char **argv)
     test_properties();
     test_validate();
     test_load_paths();
+    test_load_strict_stream();
     test_xslt();
     test_relative_refs();
     test_xml_decl();

@@ -22,6 +22,7 @@ typedef struct strict_stream {
     BOOL stat_override;      /* Stat reports stat_size instead of size */
     ULONGLONG stat_size;
     HRESULT seek_set_hr;     /* a STREAM_SEEK_SET Seek fails with this when set (a forward-only stream) */
+    HRESULT seek_hr;         /* every Seek fails with this when set (a stream without Seek support) */
 } strict_stream;
 
 static strict_stream *strict_of_(IStream *s) { return (strict_stream *)s; }
@@ -54,6 +55,7 @@ static HRESULT STDMETHODCALLTYPE strict_seek_(IStream *s, LARGE_INTEGER move, DW
 {
     strict_stream *t = strict_of_(s);
     t->seeks++;
+    if (t->seek_hr) return t->seek_hr;
     LONGLONG base = origin == STREAM_SEEK_SET ? 0 : origin == STREAM_SEEK_CUR ? (LONGLONG)t->pos : origin == STREAM_SEEK_END ? (LONGLONG)t->size : -1;
     if (base < 0) return STG_E_INVALIDFUNCTION;
     if (origin == STREAM_SEEK_SET && t->seek_set_hr) return t->seek_set_hr;
