@@ -313,6 +313,19 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         freeifaddrs(ifs);
         if (!out || outl < rows.size()) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         if (!rows.empty()) memcpy(out, rows.data(), rows.size());
+        if (ov) {
+            /* the driver answers it asynchronously: with an OVERLAPPED pending, the count untouched, the size to the
+             * port or event, or to the completion routine (Wine's ws2_32 tests; bug: 0 at once, as if synchronous) */
+            DWORD n = (DWORD)rows.size();
+            *ret = ret_in;
+            if (cb) {
+                ov->InternalHigh = n; __atomic_store_n(&ov->Internal, (ULONG_PTR)0, __ATOMIC_RELEASE);
+                apc_args *a = (apc_args *)malloc(sizeof *a);
+                if (a) { *a = { (ws_cb)cb, 0, n, ov }; tt_queue_apc(tt_current(), apc_tramp, (ULONG_PTR)a); }
+            } else tt_overlapped_complete(r.o.get(), ov, 0, n, false);
+            set_wsa(WSA_IO_PENDING);
+            return SOCKET_ERROR;
+        }
         return done((DWORD)rows.size());
     }
     case 0xC8000019: {   /* SIO_ADDRESS_LIST_SORT: reachable destinations first, otherwise in the given order */

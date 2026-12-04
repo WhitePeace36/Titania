@@ -997,6 +997,42 @@ static void ioctl_codes(void)
         if (ii[i].iiAddress.AddressIn.sin_addr.s_addr == htonl(INADDR_LOOPBACK)) { lo = 1; CHECK((ii[i].iiFlags & IFF_LOOPBACK) && (ii[i].iiFlags & IFF_UP) && ii[i].iiNetmask.AddressIn.sin_addr.s_addr == htonl(0xFF000000)); }
     CHECK(lo);
     CHECK(WSAIoctl(u, SIO_GET_INTERFACE_LIST, NULL, 0, ii, 10, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+    {   /* with an OVERLAPPED: pending, the count untouched, the list's size to the port / event / completion routine
+         * (Wine's ws2_32 tests; topic 247, bug: completed at once with 0) */
+        DWORD sync = 0;
+        SOCKET q = socket(AF_INET, SOCK_DGRAM, 0);
+        CHECK(WSAIoctl(q, SIO_GET_INTERFACE_LIST, NULL, 0, ii, sizeof ii, &sync, NULL, NULL) == 0 && sync >= sizeof ii[0]);
+        HANDLE port = CreateIoCompletionPort((HANDLE)q, NULL, 247, 0);
+        CHECK(port != NULL);
+        WSAOVERLAPPED ov = { 0 }; ULONG_PTR key = 0; OVERLAPPED *po = NULL;
+        memset(ii, 0xcc, sizeof ii);
+        n = 0xdeadbeef; WSASetLastError(0xdeadbeef);
+        CHECK(WSAIoctl(q, SIO_GET_INTERFACE_LIST, NULL, 0, ii, sizeof ii, &n, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING && n == 0xdeadbeef);
+        n = 0xdeadbeef;
+        CHECK(GetQueuedCompletionStatus(port, &n, &key, &po, 1000) && n == sync && key == 247 && po == (OVERLAPPED *)&ov);
+        CHECK(ov.Internal == 0 && ov.InternalHigh == sync && ii[0].iiAddress.AddressIn.sin_family == AF_INET);
+        /* a short buffer fails at once: no packet */
+        n = 0xdeadbeef;
+        CHECK(WSAIoctl(q, SIO_GET_INTERFACE_LIST, NULL, 0, ii, sizeof ii[0] - 1, &n, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+        CHECK(WSAIoctl(q, SIO_GET_INTERFACE_LIST, NULL, 0, NULL, sizeof ii, &n, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+        CHECK(!GetQueuedCompletionStatus(port, &n, &key, &po, 0) && GetLastError() == WAIT_TIMEOUT);
+        /* the completion routine: an APC with the size, no packet */
+        ioctl_apc_calls = 0; ioctl_apc_err = 0xdeadbeef; ioctl_apc_size = 0xdeadbeef;
+        n = 0xdeadbeef;
+        CHECK(WSAIoctl(q, SIO_GET_INTERFACE_LIST, NULL, 0, ii, sizeof ii, &n, &ov, ioctl_apc) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING && n == 0xdeadbeef);
+        CHECK(SleepEx(1000, TRUE) == WAIT_IO_COMPLETION && ioctl_apc_calls == 1 && ioctl_apc_err == 0 && ioctl_apc_size == sync);
+        CHECK(!GetQueuedCompletionStatus(port, &n, &key, &po, 0) && GetLastError() == WAIT_TIMEOUT);
+        closesocket(q); CloseHandle(port);
+        /* an event, no port */
+        q = socket(AF_INET, SOCK_DGRAM, 0);
+        WSAOVERLAPPED oe = { 0 }; oe.hEvent = WSACreateEvent();
+        DWORD flags = 0;
+        CHECK(WSAIoctl(q, SIO_GET_INTERFACE_LIST, NULL, 0, ii, sizeof ii, &n, &oe, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+        CHECK(WaitForSingleObject(oe.hEvent, 1000) == WAIT_OBJECT_0);
+        n = 0xdeadbeef; CHECK(WSAGetOverlappedResult(q, &oe, &n, FALSE, &flags) && n == sync);
+        WSACloseEvent(oe.hEvent); closesocket(q);
+        n = sync;
+    }
     /* SIO_MULTICAST_SCOPE / SIO_MULTIPOINT_LOOPBACK set the multicast TTL and loopback */
     int v = 7;
     CHECK(WSAIoctl(u, SIO_MULTICAST_SCOPE, &v, sizeof v, NULL, 0, &n, NULL, NULL) == 0);
