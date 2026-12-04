@@ -5279,6 +5279,107 @@ static void test_time_zone_host_key(void)
     RegCloseKey(z);
 }
 
+/* topic 299: GetNumaProcessorMap / GetNumaAvailableMemory (bug: missing), Offer/ReclaimVirtualMemory checks (bug:
+ * anything succeeded), the application recovery callback (bug: not kept), FreeResource, DeleteProcThreadAttributeList,
+ * FindActCtxSectionGuid's argument checks */
+static DWORD WINAPI rec_cb(PVOID p) { (void)p; return 0; }
+static void test_core_299(void)
+{
+    BOOL (WINAPI *pMap)(void *, ULONG, ULONG *) = K32("GetNumaProcessorMap");
+    BOOL (WINAPI *pMem)(void *, ULONG, ULONG *) = K32("GetNumaAvailableMemory");
+    DWORD (WINAPI *pOffer)(void *, SIZE_T, int) = K32("OfferVirtualMemory");
+    DWORD (WINAPI *pReclaim)(const void *, SIZE_T) = K32("ReclaimVirtualMemory");
+    HRESULT (WINAPI *pGetRec)(HANDLE, APPLICATION_RECOVERY_CALLBACK *, PVOID *, DWORD *, DWORD *) = K32("GetApplicationRecoveryCallback");
+    CHECK(pMap && pMem && pOffer && pReclaim && pGetRec);
+    if (!pMap || !pMem || !pOffer || !pReclaim || !pGetRec) return;
+    /* SYSTEM_NUMA_INFORMATION: the node GetNumaHighestNodeNumber / GetNumaNodeProcessorMask report */
+    BYTE nb[8 + 64 * sizeof(GROUP_AFFINITY)]; ULONG ret = 99, high = 99, hn = 77;
+    memset(nb, 0xCC, sizeof nb);
+    CHECK(pMap(nb, sizeof nb, &ret) && ret == 8 + sizeof(GROUP_AFFINITY));
+    GROUP_AFFINITY ga; ULONGLONG mask = 0;
+    memcpy(&high, nb, 4); memcpy(&ga, nb + 8, sizeof ga);
+    CHECK(GetNumaHighestNodeNumber(&hn) && hn == high && high == 0);
+    CHECK(GetNumaNodeProcessorMask(0, &mask) && (ULONG_PTR)mask == ga.Mask && ga.Mask && ga.Group == 0);
+    CHECK(nb[ret] == 0xCC);                                                              /* nothing past the node */
+    memset(nb, 0xCC, sizeof nb); ret = 99;
+    CHECK(pMap(nb, 4, &ret) && ret == 4 && nb[0] == 0 && nb[4] == 0xCC);                 /* the highest node only */
+    ret = 99; SetLastError(0);
+    CHECK(!pMap(nb, 3, &ret) && ret == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    SetLastError(0); CHECK(!pMap(nb, sizeof nb, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    ret = 99; SetLastError(0); CHECK(!pMap(NULL, sizeof nb, &ret) && ret == 0 && GetLastError() == ERROR_NOACCESS);
+    ret = 99;
+    CHECK(pMem(nb, sizeof nb, &ret) && ret == 16);
+    ULONGLONG av = 0, avn = 0; memcpy(&av, nb + 8, 8); memcpy(&high, nb, 4);
+    CHECK(GetNumaAvailableMemoryNode(0, &avn) && av && high == 0);
+    CHECK((av > avn ? av - avn : avn - av) < (avn / 4 + (256ull << 20)));                 /* the same figure, taken a moment apart */
+    ret = 99; SetLastError(0); CHECK(!pMem(nb, 2, &ret) && ret == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    CHECK(pMem(nb, 15, &ret) && ret == 4);
+
+    /* offered memory is kept: reclaimed intact */
+    BYTE *p = VirtualAlloc(NULL, 3 * 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(p != NULL);
+    p[0] = 7; p[4096] = 8;
+    CHECK(pOffer(p, 2 * 4096, 1 /* VmOfferPriorityVeryLow */) == ERROR_SUCCESS && pReclaim(p, 2 * 4096) == ERROR_SUCCESS && p[0] == 7 && p[4096] == 8);
+    CHECK(pOffer(p, 4096, 4 /* VmOfferPriorityNormal */) == ERROR_SUCCESS && pReclaim(p, 4096) == ERROR_SUCCESS);
+    CHECK(pOffer(p, 4096, 0) == ERROR_INVALID_PARAMETER && pOffer(p, 4096, 5) == ERROR_INVALID_PARAMETER);
+    CHECK(pOffer(p + 1, 4096, 4) == ERROR_INVALID_PARAMETER && pReclaim(p + 1, 4096) == ERROR_INVALID_PARAMETER);
+    CHECK(pOffer(p, 100, 4) == ERROR_INVALID_PARAMETER && pOffer(p, 0, 4) == ERROR_INVALID_PARAMETER && pReclaim(p, 0) == ERROR_INVALID_PARAMETER);
+    CHECK(pOffer(NULL, 4096, 4) == ERROR_INVALID_PARAMETER);
+    CHECK(VirtualFree(p + 4096, 4096, MEM_DECOMMIT));
+    CHECK(pOffer(p, 3 * 4096, 4) == ERROR_INVALID_PARAMETER && pReclaim(p, 3 * 4096) == ERROR_INVALID_PARAMETER);   /* a hole */
+    CHECK(pOffer(p + 2 * 4096, 4096, 4) == ERROR_SUCCESS);
+    CHECK(pOffer((BYTE *)GetModuleHandleA(NULL), 4096, 4) == ERROR_INVALID_PARAMETER);   /* image memory */
+    VirtualFree(p, 0, MEM_RELEASE);
+    void *r = VirtualAlloc(NULL, 4096, MEM_RESERVE, PAGE_NOACCESS);
+    CHECK(r && pOffer(r, 4096, 4) == ERROR_INVALID_PARAMETER);                           /* reserved only */
+    VirtualFree(r, 0, MEM_RELEASE);
+
+    /* the recovery callback: kept until unregistered */
+    APPLICATION_RECOVERY_CALLBACK cb = NULL; PVOID prm = NULL; DWORD ping = 0, fl = 9;
+    CHECK(pGetRec(GetCurrentProcess(), &cb, &prm, &ping, &fl) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
+    CHECK(RegisterApplicationRecoveryCallback(NULL, NULL, 0, 0) == E_INVALIDARG);
+    CHECK(RegisterApplicationRecoveryCallback(rec_cb, NULL, 5 * 60 * 1000 + 1, 0) == E_INVALIDARG);
+    CHECK(RegisterApplicationRecoveryCallback(rec_cb, (PVOID)0x1234, 0, 0) == S_OK);
+    CHECK(pGetRec(GetCurrentProcess(), &cb, &prm, &ping, &fl) == S_OK && cb == rec_cb && prm == (PVOID)0x1234 && ping == 5000 && fl == 0);
+    CHECK(RegisterApplicationRecoveryCallback(rec_cb, NULL, 5 * 60 * 1000, 0) == S_OK);
+    CHECK(pGetRec(GetCurrentProcess(), &cb, NULL, &ping, NULL) == S_OK && ping == 5 * 60 * 1000);
+    CHECK(pGetRec(GetCurrentProcess(), NULL, &prm, &ping, &fl) == E_INVALIDARG);
+    CHECK(pGetRec((HANDLE)(ULONG_PTR)0xdead0, &cb, &prm, &ping, &fl) == HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE));
+    CHECK(UnregisterApplicationRecoveryCallback() == S_OK);
+    CHECK(pGetRec(GetCurrentProcess(), &cb, &prm, &ping, &fl) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
+
+    /* FreeResource is obsolete: FALSE whatever it is given */
+    HMODULE k = GetModuleHandleA("kernel32.dll");
+    CHECK(!FreeResource(NULL));
+    HRSRC res = FindResourceA(k, MAKEINTRESOURCEA(1), (LPCSTR)RT_VERSION);
+    HGLOBAL hres = res ? LoadResource(k, res) : NULL;
+    CHECK(!hres || (!FreeResource(hres) && LockResource(hres) != NULL));                  /* still there */
+
+    /* DeleteProcThreadAttributeList: the buffer can be initialised again */
+    SIZE_T need = 0;
+    CHECK(!InitializeProcThreadAttributeList(NULL, 1, 0, &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need);
+    LPPROC_THREAD_ATTRIBUTE_LIST al = HeapAlloc(GetProcessHeap(), 0, need);
+    HANDLE self = GetCurrentProcess();
+    CHECK(al && InitializeProcThreadAttributeList(al, 1, 0, &need) &&
+          UpdateProcThreadAttribute(al, 0, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, &self, sizeof self, NULL, NULL));
+    DeleteProcThreadAttributeList(al);
+    CHECK(InitializeProcThreadAttributeList(al, 1, 0, &need));
+    DeleteProcThreadAttributeList(al);
+    HeapFree(GetProcessHeap(), 0, al);
+
+    /* FindActCtxSectionGuid: no COM sections; the arguments checked as FindActCtxSectionString checks them */
+    ACTCTX_SECTION_KEYED_DATA kd; memset(&kd, 0, sizeof kd); kd.cbSize = sizeof kd;
+    GUID g = { 0x12345678 };
+    SetLastError(0); CHECK(!FindActCtxSectionGuid(0, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &g, &kd) && GetLastError() == ERROR_SXS_KEY_NOT_FOUND);
+    SetLastError(0); CHECK(!FindActCtxSectionGuid(0, NULL, 99, &g, &kd) && GetLastError() == ERROR_SXS_SECTION_NOT_FOUND);
+    SetLastError(0); CHECK(!FindActCtxSectionStringW(0, NULL, 99, L"x.dll", &kd) && GetLastError() == ERROR_SXS_SECTION_NOT_FOUND);   /* (bug: 14001) */
+    SetLastError(0); CHECK(!FindActCtxSectionGuid(0, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, NULL, &kd) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0); CHECK(!FindActCtxSectionGuid(0, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &g, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0); CHECK(!FindActCtxSectionGuid(0x80, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &g, &kd) && GetLastError() == ERROR_INVALID_PARAMETER);
+    kd.cbSize = 4;
+    SetLastError(0); CHECK(!FindActCtxSectionGuid(0, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &g, &kd) && GetLastError() == ERROR_INVALID_PARAMETER);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "gaps")) { test_gap_a_forms(); test_gap_files(); test_gap_cpu(); test_gap_pss(); if (!fails) printf("KERNELEXT GAPS OK\n"); return fails; }
@@ -6059,6 +6160,7 @@ int main(int argc, char **argv)
     test_process_accounting();
     test_console_ctrl();
     test_apiset_quirks_wer();
+    test_core_299();
     test_unhandled_filter();
     test_sec_image();
     test_sec_image_crafted();

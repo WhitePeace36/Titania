@@ -40,7 +40,7 @@
 #include <vector>
 
 #define ERROR_SXS_KEY_NOT_FOUND 14007
-#define ERROR_SXS_SECTION_NOT_FOUND 14001
+#define ERROR_SXS_SECTION_NOT_FOUND 14000   /* (bug: 14001, ERROR_SXS_CANT_GEN_ACTCTX) */
 #define ACTCTX_FLAG_RESOURCE_NAME_VALID 0x8
 #define ACTCTX_FLAG_HMODULE_VALID 0x80
 #define QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX 0x4
@@ -812,10 +812,14 @@ static WINAPI BOOL tt_FindActCtxSectionStringA(DWORD flags, const void *ext, ULO
     free(w);
     return r;
 }
+/* the GUID sections (COM servers, interfaces, type libraries, CLR surrogates) have no entries: manifests' COM
+ * elements are not read (registration-free COM). Arguments are checked as for FindActCtxSectionString. */
 static WINAPI BOOL tt_FindActCtxSectionGuid(DWORD flags, const void *ext, ULONG id, const void *guid, void *data)
 {
-    (void)flags; (void)ext; (void)id; (void)guid; (void)data;
-    tt_set_last_error(ERROR_SXS_KEY_NOT_FOUND);
+    (void)ext;
+    KEYED_DATA *kd = (KEYED_DATA *)data;
+    if (!guid || !kd || kd->cbSize < offsetof(KEYED_DATA, hActCtx) || (flags & ~(DWORD)FIND_ACTCTX_SECTION_KEY_RETURN_HACTCTX)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt_set_last_error(id >= 1 && id <= 11 ? ERROR_SXS_KEY_NOT_FOUND : ERROR_SXS_SECTION_NOT_FOUND);
     return FALSE;
 }
 

@@ -629,14 +629,48 @@ static WINAPI HRESULT tt_GetApplicationRestartSettings(HANDLE process, WCHAR *cm
 }
 /* the handle limit of the 16-bit file API: Win32 has none, the count asked for is the count available */
 static WINAPI UINT tt_SetHandleCount(UINT n) { return n; }
+/* the recovery callback: kept for GetApplicationRecoveryCallback. Titania has no Windows Error Reporting to call it
+ * after a crash or hang (the registration is valid on Windows too when WER never runs). A NULL callback or a ping
+ * interval above RECOVERY_MAX_PING_INTERVAL (5 minutes) is E_INVALIDARG; 0 means the default 5 seconds. */
+static struct { void *cb, *param; DWORD ping, flags; } recovery;
 static WINAPI HRESULT tt_RegisterApplicationRecoveryCallback(void *cb, void *param, DWORD ping, DWORD flags)
-{ (void)cb; (void)param; (void)ping; (void)flags; return 0; }
-static WINAPI HRESULT tt_UnregisterApplicationRecoveryCallback(void) { return 0; }
+{
+    if (!cb || ping > 5 * 60 * 1000) return (HRESULT)0x80070057;   /* E_INVALIDARG */
+    pthread_mutex_lock(&restart_lock);
+    recovery = { cb, param, ping ? ping : 5000 /* RECOVERY_DEFAULT_PING_INTERVAL */, flags };
+    pthread_mutex_unlock(&restart_lock);
+    return 0;
+}
+static WINAPI HRESULT tt_UnregisterApplicationRecoveryCallback(void)
+{
+    pthread_mutex_lock(&restart_lock);
+    recovery = {};
+    pthread_mutex_unlock(&restart_lock);
+    return 0;
+}
+static WINAPI HRESULT tt_GetApplicationRecoveryCallback(HANDLE process, void **cb, void **param, DWORD *ping, DWORD *flags)
+{
+    if (!cb) return (HRESULT)0x80070057;   /* E_INVALIDARG */
+    typedef DWORD (WINAPI *gpi_t)(HANDLE);
+    DWORD pid = ((gpi_t)tt_builtin_lookup("kernel32", "GetProcessId"))(process);
+    if (!pid) return (HRESULT)0x80070006;    /* HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE) */
+    if (pid != ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentProcessId"))())
+        return (HRESULT)0x80070490;          /* another process's registration: not visible here (ERROR_NOT_FOUND) */
+    pthread_mutex_lock(&restart_lock);
+    auto r = recovery;
+    pthread_mutex_unlock(&restart_lock);
+    if (!r.cb) return (HRESULT)0x80070490;
+    *cb = r.cb;
+    if (param) *param = r.param;
+    if (ping) *ping = r.ping;
+    if (flags) *flags = r.flags;
+    return 0;
+}
 
 TT_EXPORTS("kernel32", session,
     TT_X(RegisterApplicationRestart), TT_X(UnregisterApplicationRestart), TT_X(GetApplicationRestartSettings), TT_X(SetHandleCount),
     TT_X(RegisterApplicationRecoveryCallback),
-    TT_X(UnregisterApplicationRecoveryCallback),
+    TT_X(UnregisterApplicationRecoveryCallback), TT_X(GetApplicationRecoveryCallback),
     TT_X(GetUserNameExW), TT_X(GetUserNameExA), TT_X(GetComputerObjectNameW),
     TT_X(LsaConnectUntrusted),
     TT_X(LsaDeregisterLogonProcess), TT_X(LsaFreeReturnBuffer), TT_X(LsaLogonUser),
