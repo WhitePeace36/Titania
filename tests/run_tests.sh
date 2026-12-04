@@ -572,6 +572,7 @@ run "codepage awmsg (A/W message translation: SendMessageA/W, PostMessageA, Get/
 run "pathcch (PathCch* path API set)" "PATHCCH OK" env TITANIA_STRICT=1 ../titania pathcch.exe
 # TITANIA_TICK_MS=15.625: the NtSetTimerResolution checks need a coarse default to see requests change the page's tick
 run "threads (sync objects, SRW, CV, TLS, waits)"  "THREADS OK" env TITANIA_TICK_MS=15.625 ../titania threads.exe
+run "threads: another process's settings while its handle broker is busy (review 248 R-M1)" "PINFO BUSY OK" env TITANIA_TEST_HOOKS=1 TITANIA_TEST_HB_ACCEPT_DELAY=400 ../titania threads.exe pinfo-busy
 run "files (paths, case-insensitivity, find, CRT)" "FILES OK"   ../titania files.exe
 run "files far-future and pre-1601 host file times (clamped to the FILETIME range, never negative)" "FILES FARTIME OK" sh -c 'd=$(mktemp -d /dev/shm/tt-fartime.XXXXXX 2>/dev/null || mktemp -d) || exit 1; touch "$d/far" "$d/edge" "$d/old"; touch -m -d @1000000000000 "$d/far" && touch -m -d @910692730085.999999999 "$d/edge" && touch -m -d @-20000000000 "$d/old"; if [ "$(stat -c %Y "$d/far" "$d/old" | tr "\n" " ")" != "1000000000000 -20000000000 " ]; then echo "file system without 64-bit times: FILES FARTIME OK (skipped)"; rm -rf "$d"; exit 0; fi; ../titania files.exe fartime "Z:$d"; R=$?; rm -rf "$d"; exit $R'
 run "comm (serial ports on a loopback pty: DCB, timeouts, queues, events, overlapped I/O, BuildCommDCB)" "COMM OK" env TITANIA_STRICT=1 python3 ../../tests/serial_loop.py "$TITANIA_PREFIX/dosdevices/com7" ../titania comm.exe

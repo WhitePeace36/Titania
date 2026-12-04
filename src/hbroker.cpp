@@ -64,7 +64,7 @@ enum { HB_PUT = 1, HB_GET = 2, HB_CLOSE = 3, HB_WININFO = 4, HB_WINPRESENT = 5, 
 /* HB_TTHREAD: m.handle the call (TT_MT_*), m.flags the thread id, m.access the CONTEXT's machine; hb_tt in m.path (the answer:
  * INFO's tt_rthread_info, LIST's entries with their count in r.handle) */
 struct hb_tt { uint32_t il, arg; };
-/* HB_VM: m.handle the call (TT_VM_*), m.access the runtime's machine; the request and the answer in m.path */
+/* HB_VM: m.handle the call (TT_VM_*), m.access the runtime's machine, m.flags 4 (PINFO): connect fast, 8: a query (call); the request and the answer in m.path */
 struct hb_vm { uint64_t addr, size, hi; uint32_t type, prot, old, err, il, pad; tt_vm_mbi mbi; };
 struct hb_msg {
     uint32_t op, handle, flags, access;   /* flags: 1 inheritable, 2 close the source (GET) */
@@ -514,7 +514,7 @@ bool serve(int c, bool need_pidfd)
         if (m.handle == TT_VM_PINFO) {   /* a process setting (ntdll.cpp; the value checked on the caller's side, again there) */
             uint8_t d[24]; uint64_t w[3] = { q.addr, q.size, q.hi }; memcpy(d, w, sizeof d);
             hb_vm a = {};
-            a.type = (uint32_t)tt_process_info_serve(q.prot != 0, (int)q.type, d);
+            a.type = (uint32_t)tt_process_info_serve(q.prot != 0, (int)q.type, d, il);
             memcpy(w, d, sizeof d); a.addr = w[0]; a.size = w[1]; a.hi = w[2];
             memcpy(r.path, &a, sizeof a);
             break;
@@ -636,18 +636,25 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
      * m.flags 1) waits 200 ms for a process (M4: they stalled 5 s per stopped process, or for good); a request
      * about one window waits 5 s, as the one listener may be busy with another client (failures there say
      * 1460: the window is there, try again). A process we just created may not listen yet: the handle
-     * operations retry while it lives. */
+     * operations retry while it lives. A process setting (HB_VM with m.flags 4: TT_VM_PINFO) asks any pid of a process
+     * handle, host processes too (Toolhelp, OpenProcess): no socket is final there, so is a full backlog (EAGAIN after
+     * the 200 ms send timeout), only a listener not yet listening is retried (200 ms) (H1 of review 248: 5 s each,
+     * minutes for a process walk); its caller falls back to the defaults. Our own child that is just starting is no case
+     * for retries: tt_vm_target waited for its setup (tt_spawn_wait_setup). The answer is waited for as usual (5 s; a
+     * query, m.flags 8: 1 s): a live target's one listener may be busy, and a request it gets late is dropped (review
+     * 248 R-M1: a set was lost); a stopped target is not asked at all (tt_hbroker_pinfo) */
+    bool fast = m.op == HB_VM && (m.flags & 4);
     bool win = m.op == HB_WININFO || m.op == HB_WINPRESENT || m.op == HB_WINMSG || m.op == HB_WINEMBED || m.op == HB_WINASK;
     /* HB_WINASK: a nested embed request waits for it (topic 107): 1 s in all, connecting included (review 107 R-M1) */
     bool brief = m.op == HB_WINASK;
     timespec t0; clock_gettime(CLOCK_MONOTONIC, &t0);
     auto left_ms = [&t0] { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return 1000 - ((t.tv_sec - t0.tv_sec) * 1000 + (t.tv_nsec - t0.tv_nsec) / 1000000); };
-    set_timeouts(s, win && (m.flags & 1) ? 200 : brief ? 1000 : 5000);
+    set_timeouts(s, (win && (m.flags & 1)) || fast ? 200 : brief ? 1000 : 5000);
     int tries = 0;
     while (connect(s, (sockaddr *)&a, al)) {
         int e = errno;
-        if ((e != ECONNREFUSED && e != ENOENT && e != EAGAIN) || (win && e == ENOENT) || !tt_proc_alive(pid, start) || ++tries > (win && (m.flags & 1) ? 0 : brief ? 100 : 500)
-            || (brief && left_ms() <= 10)) {
+        if ((e != ECONNREFUSED && e != ENOENT && e != EAGAIN) || (win && e == ENOENT) || (fast && e != ECONNREFUSED) || !tt_proc_alive(pid, start)
+            || ++tries > (win && (m.flags & 1) ? 0 : brief ? 100 : fast ? 20 : 500) || (brief && left_ms() <= 10)) {
             close(s);
             return win && e != ENOENT && tt_proc_alive(pid, start) ? 1460 /* ERROR_TIMEOUT */ : ERROR_INVALID_HANDLE;
         }
@@ -656,6 +663,7 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
     static const int send_delay = test_delay("TITANIA_TEST_HB_SEND_DELAY");   /* (test hook: the listener accepts first) */
     if (send_delay) usleep((useconds_t)send_delay * 1000);
     if (brief) { long l = left_ms(); if (l <= 0) { close(s); return 1460; } set_timeouts(s, (int)l); }
+    if (fast) set_timeouts(s, (m.flags & 8) ? 1000 : 5000);
     bool ok = send_msg(s, m, fd) && recv_msg(s, reply, reply_fd);
     if (keep && ok && !reply->status) { set_timeouts(s, 0); *keep = s; } else close(s);
     if (!ok) return win && (errno == EAGAIN || errno == EWOULDBLOCK) ? 1460 /* the setup timed out */ : 109 /* ERROR_BROKEN_PIPE */;
@@ -1077,7 +1085,10 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
 /* a process setting in process pid (TT_VM_PINFO) */
 LONG tt_hbroker_pinfo(pid_t pid, bool set, int cls, uint8_t d[24], bool *reached)
 {
-    hb_msg m = {}; m.op = HB_VM; m.handle = TT_VM_PINFO; m.access = TT_64 ? 0x8664u : 0x14Cu;
+    hb_msg m = {}; m.op = HB_VM; m.handle = TT_VM_PINFO; m.flags = set ? 4u : (4u | 8u) /* fast connect, a query's short wait (call) */; m.access = TT_64 ? 0x8664u : 0x14Cu;
+    /* stopped as a whole (NtSuspendProcess, SIGSTOP): its broker cannot answer, not asked (review 248 R-M1; a stop that
+     * comes after this costs one wait) */
+    if (tt_proc_stopped(pid)) { *reached = false; return (LONG)0xC0000022; }
     hb_vm q = {}; uint64_t w[3]; memcpy(w, d, sizeof w);
     q.addr = w[0]; q.size = w[1]; q.hi = w[2]; q.type = (uint32_t)cls; q.prot = set; q.il = tt_process_il();
     memcpy(m.path, &q, sizeof q);

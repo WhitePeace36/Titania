@@ -975,9 +975,12 @@ enum { TT_VM_ALLOC = 1, TT_VM_FREE = 2, TT_VM_PROTECT = 3, TT_VM_QUERY = 4, TT_V
 /* another process's settings (PINFO): sets (set) or reads its value of a process information class in process pid; d: the
  * value, 24 bytes in and out (tt_process_info_serve, ntdll.cpp, has the layouts). The caller checked its handle's rights,
  * the value and its privileges. Returns the target's NTSTATUS, or STATUS_ACCESS_DENIED with *reached false when the
- * process did not answer (gone, not Titania, stopped, of a higher integrity level) */
+ * process did not answer (gone, not Titania, stopped, of a higher integrity level), at once for a pid with no broker
+ * socket, after 200 ms for a stopped one (review 248 H1) */
 LONG tt_hbroker_pinfo(pid_t pid, bool set, int cls, uint8_t d[24], bool *reached);
-LONG tt_process_info_serve(bool set, int cls, uint8_t d[24]);   /* the target's side (its broker's thread: no TEB) */
+/* the target's side (its broker's thread: no TEB); il: the sender's integrity RID as the broker has it (~0u: this
+ * process's own call, its rights checked) */
+LONG tt_process_info_serve(bool set, int cls, uint8_t d[24], DWORD il);
 int tt_vm_gen_fd(void);   /* kernel32.cpp: this process's VM generation page (a memfd, uint64 at 0), -1: none */
 /* process pid's VM generation page (TT_VM_GEN), mapped read-only, NULL: no answer (kernel32_ext.cpp's WPM cache) */
 const uint64_t *tt_hbroker_vm_gen(pid_t pid);

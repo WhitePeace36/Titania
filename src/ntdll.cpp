@@ -831,9 +831,9 @@ static bool self_process(HANDLE h);
  * 77 ULONG ControlMask, StateMask; 97 ULONG Flags; 18 DWORD priority class (Win32 value); 21 uint64 process mask (a
  * query: also the system mask); 22 ULONG disabled; 33 ULONG IO_PRIORITY_HINT; 1 uint64 minimum, maximum, uint32 flags
  * (the working-set limits) */
-LONG tt_process_info_serve(bool set, int cls, uint8_t d[24])
+LONG tt_process_info_serve(bool set, int cls, uint8_t d[24], DWORD il)
 {
-    extern LONG tt_process_sched_serve(bool set, int cls, uint8_t *d);
+    extern LONG tt_process_sched_serve(bool set, int cls, uint8_t *d, DWORD il);
     extern LONG tt_ws_serve(bool set, uint8_t *d);
     ULONG v[2]; memcpy(v, d, 8);
     switch (cls) {
@@ -854,18 +854,24 @@ LONG tt_process_info_serve(bool set, int cls, uint8_t d[24])
         if (v[0] & ~1u) return ST_INVALID_PARAMETER;
         __atomic_store_n(&proc_leap_flags, v[0], __ATOMIC_RELAXED);
         return ST_SUCCESS;
-    case 18: case 21: case 22: case 33: return tt_process_sched_serve(set, cls, d);
+    case 18: case 21: case 22: case 33: return tt_process_sched_serve(set, cls, d, il);
     case 1: return tt_ws_serve(set, d);
     }
     return ST_INVALID_INFO_CLASS;
 }
-/* the caller's side: h names another process (its rights checked); *reached false: it did not answer (gone, not a
- * Titania process, stopped, of a higher integrity level) */
+/* the caller's side: h names another process (its rights checked); *reached false: it did not answer (not a Titania
+ * process, stopped, of a higher integrity level). A set on a process that has ended succeeds and changes nothing, for
+ * every class alike (review 248 L2): Windows keeps the process object, and its settings, until the last handle goes */
 LONG tt_process_info_remote(HANDLE h, bool set, int cls, uint8_t d[24], bool *reached)
 {
+    extern bool tt_spawn_ended(HANDLE h);
     pid_t pid; *reached = false;
     if (tt_vm_target(h, 0, &pid) || !pid) return ST_ACCESS_DENIED;
-    return tt_hbroker_pinfo(pid, set, cls, d, reached);
+    /* before sending (review 248 R-L1: its pid may be another Titania process's by now); a query of it reads the defaults */
+    if (tt_spawn_ended(h)) { *reached = set; return set ? ST_SUCCESS : ST_ACCESS_DENIED; }
+    LONG st = tt_hbroker_pinfo(pid, set, cls, d, reached);
+    if (!*reached && set && tt_spawn_ended(h)) { *reached = true; return ST_SUCCESS; }   /* (it ended meanwhile) */
+    return st;
 }
 static LONG proc_debug_flags = -1;                                 /* ProcessDebugFlags once set (-1: from the debugger state) */
 /* process mitigation policies (ProcessMitigationPolicy, class 52; kernel32's Get/SetProcessMitigationPolicy wrap it):
@@ -982,7 +988,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *bu
         uint8_t d[24] = {};
         if (cls == 39) d[0] = 5;
         bool reached = true;
-        if (self_process(h)) tt_process_info_serve(false, cls, d);
+        if (self_process(h)) tt_process_info_serve(false, cls, d, ~0u);
         else if (tt_process_info_remote(h, false, cls, d, &reached) || !reached) { memset(d, 0, sizeof d); if (cls == 39) d[0] = 5; }
         ULONG o[3] = { 0, 0, 0 };
         if (cls == 77) { o[0] = 1; memcpy(o + 1, d, 8); } else memcpy(o, d, 4);
@@ -1070,7 +1076,7 @@ static WINAPI NTSTATUS_ tt_NtSetInformationProcess(HANDLE h, int cls, void *buf,
      * that does not answer still gets STATUS_SUCCESS: Windows takes another process's hint, and there is nothing to keep */
     auto set_hint = [&](HANDLE p, int c, const void *val, size_t n) -> NTSTATUS_ {
         uint8_t d[24] = {}; memcpy(d, val, n);
-        if (self_process(p)) return tt_process_info_serve(true, c, d);
+        if (self_process(p)) return tt_process_info_serve(true, c, d, ~0u);
         bool reached; NTSTATUS_ st = tt_process_info_remote(p, true, c, d, &reached);
         return reached ? st : ST_SUCCESS;
     };

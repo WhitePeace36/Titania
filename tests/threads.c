@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 #include <windows.h>
@@ -497,6 +498,107 @@ static int enable_privilege(const char *name, BOOL on)
     CloseHandle(tok);
     return ok;
 }
+/* another process that cannot answer for its settings (review 248 H1: a host process, with no handle broker, cost 5 s
+ * per call, a stopped Titania one 5 s too; a process walk took minutes): each call < 300 ms, with the defaults.
+ * set_class: SetPriorityClass(NORMAL) too (it renices a host process's main thread: only where that changes nothing) */
+static double pinfo_ms(LARGE_INTEGER t0)
+{
+    LARGE_INTEGER f, t; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t);
+    return (double)(t.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart;
+}
+#define PFAST(what, c) do { LARGE_INTEGER t0_; QueryPerformanceCounter(&t0_); int ok_ = (c); double ms_ = pinfo_ms(t0_); \
+    if (!ok_ || ms_ >= 300) { printf("FAIL line %d (%s, %.0f ms): %s\n", __LINE__, what, ms_, #c); pfails++; } } while (0)
+static void pinfo_fast_checks(HANDLE p, sip_fn sip, qip_fn qip, const char *what, int set_class)
+{
+    DWORD_PTR opm, osm, pm = 0, sm = 0;
+    GetProcessAffinityMask(GetCurrentProcess(), &opm, &osm);
+    PFAST(what, GetPriorityClass(p) == NORMAL_PRIORITY_CLASS);
+    PFAST(what, GetProcessAffinityMask(p, &pm, &sm) && sm == osm && pm == osm);
+    BOOL b = 7; PFAST(what, GetProcessPriorityBoost(p, &b) && b == FALSE);
+    SIZE_T mn = 0, mx = 0; DWORD fl = 0;
+    PFAST(what, GetProcessWorkingSetSizeEx(p, &mn, &mx, &fl) && mn == 200 * 1024 && mx == 1380 * 1024);
+    /* NtQueryInformationProcess: no Win32 last error from it (review 248 N2) */
+    BYTE pc[2] = { 9, 9 }; SetLastError(0xdead);
+    PFAST(what, qip(p, 18, pc, 2, NULL) == 0 && pc[0] == 0 && pc[1] == 2 && GetLastError() == 0xdead);
+    ULONG v = 9; PFAST(what, qip(p, 22, &v, 4, NULL) == 0 && v == 0);
+    v = 9; PFAST(what, qip(p, 33, &v, 4, NULL) == 0 && v == 2);
+    v = 9; PFAST(what, qip(p, 39, &v, 4, NULL) == 0 && v == 5);
+    PROCESS_POWER_THROTTLING_STATE pt; memset(&pt, 0xcc, sizeof pt);
+    PFAST(what, qip(p, 77, &pt, sizeof pt, NULL) == 0 && pt.Version == 1 && pt.ControlMask == 0 && pt.StateMask == 0);
+    ULONG ls[2] = { 7, 7 }; PFAST(what, qip(p, 97, ls, 8, NULL) == 0 && ls[0] == 0 && ls[1] == 0);
+    /* sets: hints succeed (nothing to keep), the others ACCESS_DENIED, the priority class renices */
+    v = 1; PFAST(what, sip(p, 39, &v, 4) == 0);
+    ULONG cl[2] = { 1, 0 }; PFAST(what, sip(p, 97, cl, 8) == 0);
+    SetLastError(0); PFAST(what, !SetProcessAffinityMask(p, osm) && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0); PFAST(what, !SetProcessPriorityBoost(p, TRUE) && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0); PFAST(what, !SetProcessWorkingSetSize(p, 1 << 20, 4 << 20) && GetLastError() == ERROR_ACCESS_DENIED);
+    v = 1; PFAST(what, sip(p, 33, &v, 4) == (LONG)0xC0000022);
+    if (set_class) PFAST(what, SetPriorityClass(p, NORMAL_PRIORITY_CLASS));
+}
+/* the target's own check (review 248 L1): REALTIME and I/O priority high from a sender below high integrity are refused
+ * there (SeIncreaseBasePriorityPrivilege belongs to an elevated token), even when the sender says it holds the privilege.
+ * Run as a medium-integrity process on another one (pid): 0 passed, 2 skipped (no privilege in the token), 1 failed */
+static int pinfo_il_child(DWORD pid)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    sip_fn sip = (sip_fn)GetProcAddress(nt, "NtSetInformationProcess");
+    qip_fn qip = (qip_fn)GetProcAddress(nt, "NtQueryInformationProcess");
+    if (!enable_privilege("SeIncreaseBasePriorityPrivilege", TRUE)) return 2;
+    HANDLE c = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, FALSE, pid);
+    if (!c) return 1;
+    PCHECK(SetPriorityClass(c, BELOW_NORMAL_PRIORITY_CLASS) && GetPriorityClass(c) == BELOW_NORMAL_PRIORITY_CLASS);   /* reached */
+    PCHECK(SetPriorityClass(c, REALTIME_PRIORITY_CLASS) && GetPriorityClass(c) == HIGH_PRIORITY_CLASS);   /* as without it */
+    BYTE pc[2] = { 0, 4 }; PCHECK(sip(c, 18, pc, 2) == 0 && GetPriorityClass(c) == HIGH_PRIORITY_CLASS);
+    ULONG v = 3; PCHECK(sip(c, 33, &v, 4) == (LONG)0xC0000061);
+    v = 4; PCHECK(sip(c, 33, &v, 4) == (LONG)0xC0000061);
+    v = 9; PCHECK(qip(c, 33, &v, 4, NULL) == 0 && v == 2);
+    v = 1; PCHECK(sip(c, 33, &v, 4) == 0);
+    v = 9; PCHECK(qip(c, 33, &v, 4, NULL) == 0 && v == 1);
+    CloseHandle(c);
+    return pfails ? 1 : 0;
+}
+/* a live target whose one broker listener is busy (run with TITANIA_TEST_HOOKS=1 TITANIA_TEST_HB_ACCEPT_DELAY=400, which the
+ * child inherits: each request waits 400 ms there): its settings are still set and read back (review 248 R-M1: the
+ * caller gave up after 200 ms and the target dropped the late request; SetPriorityClass reported TRUE all the same).
+ * Stopped, it is still answered at once (not asked) */
+static int pinfo_busy_tests(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    sip_fn sip = (sip_fn)GetProcAddress(nt, "NtSetInformationProcess");
+    qip_fn qip = (qip_fn)GetProcAddress(nt, "NtQueryInformationProcess");
+    LONG (WINAPI *nsus)(HANDLE) = (void *)GetProcAddress(nt, "NtSuspendProcess");
+    LONG (WINAPI *nres)(HANDLE) = (void *)GetProcAddress(nt, "NtResumeProcess");
+    char exe[MAX_PATH], cmd[MAX_PATH + 8];
+    GetModuleFileNameA(NULL, exe, MAX_PATH);
+    snprintf(cmd, sizeof cmd, "\"%s\"", exe);
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi = { 0 };
+    PCHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi));
+    if (!pi.hProcess) return 1;
+    HANDLE c = pi.hProcess;
+    DWORD_PTR pm = 0, sm = 0, cpm = 0, csm = 0;
+    GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm);
+    PCHECK(SetPriorityClass(c, HIGH_PRIORITY_CLASS) && GetPriorityClass(c) == HIGH_PRIORITY_CLASS);
+    BYTE pc[2] = { 9, 9 }; PCHECK(qip(c, 18, pc, 2, NULL) == 0 && pc[1] == 3 /* PROCESS_PRIORITY_CLASS_HIGH */);
+    DWORD_PTR one = sm & (~sm + 1);
+    PCHECK(SetProcessAffinityMask(c, one) && GetProcessAffinityMask(c, &cpm, &csm) && cpm == one && csm == sm);
+    BOOL b = FALSE; PCHECK(SetProcessPriorityBoost(c, TRUE) && GetProcessPriorityBoost(c, &b) && b);
+    SIZE_T mn = 0, mx = 0; PCHECK(SetProcessWorkingSetSize(c, 1 << 20, 4 << 20) && GetProcessWorkingSetSize(c, &mn, &mx) && mn == 1 << 20 && mx == 4 << 20);
+    ULONG v = 1; PCHECK(sip(c, 39, &v, 4) == 0);
+    v = 9; PCHECK(qip(c, 39, &v, 4, NULL) == 0 && v == 1);
+    v = 1; PCHECK(sip(c, 33, &v, 4) == 0);
+    v = 9; PCHECK(qip(c, 33, &v, 4, NULL) == 0 && v == 1);
+    if (nsus && nres && nsus(c) == 0) {
+        PFAST("busy, stopped", GetPriorityClass(c) == NORMAL_PRIORITY_CLASS);
+        SetLastError(0); PFAST("busy, stopped", !SetProcessPriorityBoost(c, FALSE) && GetLastError() == ERROR_ACCESS_DENIED);
+        v = 1; PFAST("busy, stopped", sip(c, 39, &v, 4) == 0);
+        PCHECK(nres(c) == 0);
+        PCHECK(GetPriorityClass(c) == HIGH_PRIORITY_CLASS && GetProcessPriorityBoost(c, &b) && b);
+    } else PCHECK(0);
+    TerminateProcess(c, 0); WaitForSingleObject(c, 5000);
+    CloseHandle(pi.hThread); CloseHandle(c);
+    printf("%s\n", pfails ? "PINFO BUSY FAIL" : "PINFO BUSY OK");
+    return pfails ? 1 : 0;
+}
 static int process_info_tests(void)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -713,6 +815,19 @@ static int process_info_tests(void)
         SetLastError(0); PCHECK(!GetProcessPriorityBoost(syn, &boost) && GetLastError() == ERROR_ACCESS_DENIED);
         SetLastError(0); PCHECK(!GetProcessAffinityMask(syn, &cpm, &csm) && GetLastError() == ERROR_ACCESS_DENIED);
         CloseHandle(lim); CloseHandle(quota); CloseHandle(syn);
+        /* stopped as a whole (NtSuspendProcess, SIGSTOP): its broker cannot answer, the calls do not wait for it (review
+         * 248 H1); what they could not set is not set late once it runs again */
+        LONG (WINAPI *nsus)(HANDLE) = (void *)GetProcAddress(nt, "NtSuspendProcess");
+        LONG (WINAPI *nres)(HANDLE) = (void *)GetProcAddress(nt, "NtResumeProcess");
+        PCHECK(nsus && nres);
+        if (nsus && nres && nsus(child) == 0) {
+            pinfo_fast_checks(child, sip, qip, "stopped", 1);
+            PCHECK(nres(child) == 0);
+            PCHECK(GetPriorityClass(child) == IDLE_PRIORITY_CLASS);
+            PCHECK(GetProcessPriorityBoost(child, &boost) && !boost);
+            v = 9; PCHECK(qip(child, 39, &v, 4, NULL) == 0 && v == 1);
+            PCHECK(GetProcessWorkingSetSize(child, &wmn, &wmx) && wmn == 2 << 20 && wmx == 4 << 20);
+        }
         /* mitigations and debug flags of another process: not set, read as none */
         ULONG cm[2] = { 6, 1 };
         PCHECK(sip(child, 52, cm, 8) == (LONG)0xC0000022);
@@ -721,7 +836,67 @@ static int process_info_tests(void)
         PCHECK(GetProcessMitigationPolicy(child, ProcessExtensionPointDisablePolicy, &cep, sizeof cep) && cep.Flags == 0);
         v = 0; PCHECK(sip(child, 31, &v, 4) == (LONG)0xC0000022);
         TerminateProcess(child, 0); WaitForSingleObject(child, 5000);
+        /* ended: every setting is set, to no effect, as on Windows while a handle keeps the process object (review 248
+         * L2: the priority class succeeded and reniced whatever has its pid now, the others were ACCESS_DENIED); read as
+         * the defaults */
+        PFAST("ended", SetPriorityClass(child, IDLE_PRIORITY_CLASS));
+        PFAST("ended", SetProcessAffinityMask(child, csm));
+        PFAST("ended", SetProcessPriorityBoost(child, TRUE));
+        PFAST("ended", SetProcessWorkingSetSize(child, 1 << 20, 4 << 20));
+        v = 1; PFAST("ended", sip(child, 33, &v, 4) == 0);
+        v = 1; PFAST("ended", sip(child, 39, &v, 4) == 0);
+        SetLastError(0); PFAST("ended", !SetPriorityClass(child, 0x12345) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0); PFAST("ended", !SetProcessAffinityMask(child, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+        PFAST("ended", GetPriorityClass(child) == NORMAL_PRIORITY_CLASS);
+        PFAST("ended", GetProcessPriorityBoost(child, &boost) && !boost);
         CloseHandle(cpi.hThread); CloseHandle(child);
+    }
+    /* a host process (no Titania, no handle broker; Toolhelp and OpenProcess list them): our parent, the runner's
+     * shell. Its class is set only where that changes nothing: NORMAL is nice 0 */
+    {
+        struct { LONG e; void *peb; ULONG_PTR am; LONG bp; ULONG_PTR id, parent; } pbi = { 0 };
+        PCHECK(qip(self, 0, &pbi, sizeof pbi, NULL) == 0 && pbi.parent);
+        char path[64], buf[512] = ""; int nice = 99, titania = 1;
+        snprintf(path, sizeof path, "Z:\\proc\\%lu\\comm", (unsigned long)pbi.parent);
+        FILE *f = fopen(path, "r"); if (f) { if (fgets(buf, sizeof buf, f)) titania = !strncmp(buf, "titania", 7); fclose(f); }
+        snprintf(path, sizeof path, "Z:\\proc\\%lu\\stat", (unsigned long)pbi.parent);
+        f = fopen(path, "r");
+        if (f) {
+            if (fgets(buf, sizeof buf, f)) {
+                char *q = strrchr(buf, ')');
+                for (int i = 0; q && i < 17; i++) q = strchr(q + 1, ' ');   /* field 19: nice */
+                if (q) nice = atoi(q + 1);
+            }
+            fclose(f);
+        }
+        HANDLE host = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION | PROCESS_SET_QUOTA, FALSE, (DWORD)pbi.parent);
+        if (host && !titania) pinfo_fast_checks(host, sip, qip, "host", nice == 0);
+        else printf("parent %lu is %s: host process checks skipped\n", (unsigned long)pbi.parent, host ? "Titania" : "not openable");
+        if (host) CloseHandle(host);
+    }
+    /* the target's integrity check (review 248 L1): a medium-integrity process on another (two children of ours) */
+    {
+        HANDLE pt = NULL, rt = NULL, mt = NULL; TOKEN_MANDATORY_LABEL l = { { NULL, SE_GROUP_INTEGRITY } };
+        BYTE med[SECURITY_MAX_SID_SIZE]; DWORD ml = sizeof med;
+        PCHECK(OpenProcessToken(self, TOKEN_ALL_ACCESS, &pt));
+        PCHECK(CreateRestrictedToken(pt, 0, 0, NULL, 0, NULL, 0, NULL, &rt));
+        PCHECK(CreateWellKnownSid(WinMediumLabelSid, NULL, med, &ml));
+        l.Label.Sid = med;
+        PCHECK(SetTokenInformation(rt, TokenIntegrityLevel, &l, sizeof l));
+        PCHECK(DuplicateTokenEx(rt, TOKEN_ALL_ACCESS, NULL, SecurityAnonymous, TokenPrimary, &mt));
+        WCHAR exe[MAX_PATH], cmd[MAX_PATH + 32];
+        GetModuleFileNameW(NULL, exe, MAX_PATH);
+        swprintf(cmd, MAX_PATH + 32, L"\"%ls\"", exe);
+        STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION tp = { 0 }, pi = { 0 }; DWORD code = 99;
+        PCHECK(CreateProcessAsUserW(mt, NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &tp));
+        swprintf(cmd, MAX_PATH + 32, L"\"%ls\" pinfo-il %lu", exe, tp.dwProcessId);
+        PCHECK(CreateProcessAsUserW(mt, NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+        PCHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code));
+        PCHECK(code == 0 || code == 2);
+        if (code == 2) printf("no SeIncreaseBasePriorityPrivilege in the token: target integrity check skipped\n");
+        TerminateProcess(tp.hProcess, 0); WaitForSingleObject(tp.hProcess, 5000);
+        CloseHandle(tp.hThread); CloseHandle(tp.hProcess); CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        CloseHandle(mt); CloseHandle(rt); CloseHandle(pt);
     }
     /* ProcessDebugFlags: PROCESS_DEBUG_INHERIT (1) or 0, read back; anything else invalid */
     v = 9; PCHECK(qip(self, 31, &v, 4, NULL) == 0 && v == 1);
@@ -936,7 +1111,9 @@ static int process_info_tests(void)
     CloseHandle(qonly); CloseHandle(full); CloseHandle(ev);
     return pfails;
 }
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "pinfo-busy")) return pinfo_busy_tests();
+    if (argc > 2 && !strcmp(argv[1], "pinfo-il")) return pinfo_il_child((DWORD)strtoul(argv[2], NULL, 10));
     int sus_ok = suspend_tests() & tls_free_tests() & thread_description_tests();
     InitializeCriticalSection(&cs); tls = TlsAlloc();
     ev = CreateEventA(NULL, TRUE, FALSE, NULL);

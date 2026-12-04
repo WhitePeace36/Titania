@@ -36,7 +36,7 @@ static int thread_nice(const tt_thread *t)
     if (t->background || proc_background) return 19;
     if (t->priority == -15) return 19;                                        /* THREAD_PRIORITY_IDLE */
     if (t->priority == 15) return -15;                                        /* THREAD_PRIORITY_TIME_CRITICAL */
-    int n = class_nice(prio_class) - 2 * t->priority;
+    int n = class_nice(__atomic_load_n(&prio_class, __ATOMIC_RELAXED)) - 2 * t->priority;
     return n < -20 ? -20 : n > 19 ? 19 : n;
 }
 /* CPU sets (SetProcessDefaultCpuSets as logical indexes, 0: none; ntdll_sysinfo.cpp) are soft: they narrow the
@@ -147,7 +147,7 @@ static void set_affinity(DWORD_PTR m)
     pthread_mutex_unlock(&tt_threads_lock);
 }
 static void set_io_priority(ULONG v) { __atomic_store_n(&proc_io_priority, v, __ATOMIC_RELAXED); apply_all(); }
-void tt_process::apply_pending(tt_thread *t) { if (t->priority || t->affinity || t->cpu_sets || t->affinity_applied || t->background || prio_class != 0x20 || proc_affinity || proc_background || tt_proc_cpu_sets
+void tt_process::apply_pending(tt_thread *t) { if (t->priority || t->affinity || t->cpu_sets || t->affinity_applied || t->background || __atomic_load_n(&prio_class, __ATOMIC_RELAXED) != 0x20 || proc_affinity || proc_background || tt_proc_cpu_sets
                                                   || proc_io_priority != 2) apply_thread(t); }
 static WINAPI BOOL tt_SetThreadPriority(HANDLE h, int p)
 {
@@ -184,9 +184,16 @@ static WINAPI BOOL tt_SetPriorityClass(HANDLE h, DWORD c)
         if (!class_ok(c)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* (background mode: the current process only) */
         uint8_t d[24] = {}; memcpy(d, &c, 4);
         bool reached; LONG st = tt_process_info_remote(h, true, 18, d, &reached);
+        if (reached && st == (LONG)0xC0000061 && c == 0x100) {   /* the target's check (L1 of review 248): HIGH, as without the privilege */
+            c = 0x80; memcpy(d, &c, 4);
+            st = tt_process_info_remote(h, true, 18, d, &reached);
+        }
         if (!reached) {   /* not a Titania process that answers: its main thread's nice value, as far as Linux lets us */
+            extern bool tt_spawn_ended(HANDLE h);
             DWORD pid = ((DWORD (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "GetProcessId"))(h);
-            if (pid) setpriority(PRIO_PROCESS, (id_t)pid, class_nice(c));
+            /* not once it has ended: its pid may be another process's by now (review 248 L2; an ended one was answered
+             * with success above, as for the other settings) */
+            if (pid && !tt_spawn_ended(h)) setpriority(PRIO_PROCESS, (id_t)pid, class_nice(c));
             return TRUE;
         }
         if (st) { tt_set_last_error(nt_error(st)); return FALSE; }
@@ -199,20 +206,25 @@ static WINAPI BOOL tt_SetPriorityClass(HANDLE h, DWORD c)
     } else if (c == 0x100) {
         /* REALTIME_PRIORITY_CLASS needs SeIncreaseBasePriorityPrivilege; without it Windows silently gives HIGH and
          * reports HIGH (kernel32 enables the privilege when the token holds it) */
-        prio_class = tt_privilege_held(14) ? 0x100 : 0x80;
-    } else if (class_ok(c)) prio_class = c;
+        __atomic_store_n(&prio_class, tt_privilege_held(14) ? 0x100u : 0x80u, __ATOMIC_RELAXED);
+    } else if (class_ok(c)) __atomic_store_n(&prio_class, c, __ATOMIC_RELAXED);   /* (the broker's thread sets it too) */
     else { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     apply_all();
     return TRUE;
 }
-static WINAPI DWORD tt_GetPriorityClass(HANDLE h)
+/* another process's priority class (its rights checked); one that does not answer: NORMAL */
+static DWORD remote_class(HANDLE h)
 {
-    if (is_current_process(h)) return prio_class;
-    if (!tt::handle(h, TT_OBJ_PROCESS)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
-    if (!tt_process_access_ok(h, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
     uint8_t d[24] = {}; bool reached; DWORD c = 0x20;
     if (!tt_process_info_remote(h, false, 18, d, &reached) && reached) memcpy(&c, d, 4);
     return class_ok(c) ? c : 0x20;
+}
+static WINAPI DWORD tt_GetPriorityClass(HANDLE h)
+{
+    if (is_current_process(h)) return __atomic_load_n(&prio_class, __ATOMIC_RELAXED);
+    if (!tt::handle(h, TT_OBJ_PROCESS)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    if (!tt_process_access_ok(h, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
+    return remote_class(h);
 }
 static WINAPI DWORD_PTR tt_SetThreadAffinityMask(HANDLE h, DWORD_PTR m)
 {
@@ -816,7 +828,7 @@ static WINAPI BOOL tt_GetProcessPriorityBoost(HANDLE h, BOOL *disabled)
  * Returns an NTSTATUS. Another process's are set and read there (tt_process_sched_serve, through its handle broker). */
 static const DWORD nt_classes[7] = { 0, 0x40, 0x20, 0x80, 0x100, 0x4000, 0x8000 };   /* PROCESS_PRIORITY_CLASS_* */
 extern bool tt_privilege_enabled(DWORD luid);
-LONG tt_process_sched_serve(bool set, int cls, uint8_t *d);
+LONG tt_process_sched_serve(bool set, int cls, uint8_t *d, DWORD il);
 LONG tt_process_sched_info(bool set, HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
 {
     const LONG ok = 0, bad_len = (LONG)0xC0000004, bad_param = (LONG)0xC000000D, denied = (LONG)0xC0000022, no_priv = (LONG)0xC0000061;
@@ -829,7 +841,8 @@ LONG tt_process_sched_info(bool set, HANDLE h, int cls, void *buf, ULONG len, UL
     switch (cls) {
     case 18:
         if (!set) {
-            DWORD c = self ? prio_class : tt_GetPriorityClass(h);
+            /* (NtQueryInformationProcess checked the handle; no Win32 last error from an Nt call: review 248 N2) */
+            DWORD c = self ? __atomic_load_n(&prio_class, __ATOMIC_RELAXED) : remote_class(h);
             b[0] = 0; b[1] = 2;
             for (int i = 1; i < 7; i++) if (nt_classes[i] == c) b[1] = (uint8_t)i;
             return ok;
@@ -850,27 +863,35 @@ LONG tt_process_sched_info(bool set, HANDLE h, int cls, void *buf, ULONG len, UL
         uint8_t d[24] = {}; memcpy(d, &v, 4);
         bool reached;
         if (!set) {
-            if (self) tt_process_sched_serve(false, cls, d);
+            if (self) tt_process_sched_serve(false, cls, d, ~0u);
             else if (tt_process_info_remote(h, false, cls, d, &reached) || !reached) { memset(d, 0, sizeof d); d[0] = cls == 33 ? 2 : 0; }
             memcpy(b, d, 4);
             return ok;
         }
         if (cls == 33 && v >= 5) return bad_param;                             /* MaxIoPriorityTypes */
         if (cls == 33 && v >= 3 && !tt_privilege_enabled(14)) return no_priv;  /* high, critical */
-        return self ? tt_process_sched_serve(true, cls, d) : tt_process_info_remote(h, true, cls, d, &reached);
+        return self ? tt_process_sched_serve(true, cls, d, ~0u) : tt_process_info_remote(h, true, cls, d, &reached);
     }
     }
     return (LONG)0xC0000003;                                                   /* STATUS_INVALID_INFO_CLASS */
 }
 /* the scheduling settings another process sets or reads here (ntdll.cpp tt_process_info_serve: on the broker's thread,
- * no TEB; the caller checked its rights and privileges, the value is checked again) */
-LONG tt_process_sched_serve(bool set, int cls, uint8_t *d)
+ * no TEB; the caller checked its rights and privileges, the value is checked again). il: the sender's integrity RID (~0u:
+ * our own call). REALTIME and I/O priority high/critical need SeIncreaseBasePriorityPrivilege, which only an elevated
+ * token has: a sender below high integrity is refused them here too (review 248 L1; its level is what it claims, capped
+ * for a child of ours: hardening, no boundary, see hbroker.cpp HB_VM). The level is the sender's process token's, the
+ * caller's privilege check its effective token's: a below-high token that holds the privilege (a custom one from
+ * CreateProcessAsUser) gets HIGH for REALTIME here, where Windows grants it (review 248 N4; rare) */
+LONG tt_process_sched_serve(bool set, int cls, uint8_t *d, DWORD il)
 {
+    const LONG no_priv = (LONG)0xC0000061;   /* STATUS_PRIVILEGE_NOT_HELD */
+    const DWORD high = 0x3000;               /* SECURITY_MANDATORY_HIGH_RID */
     DWORD v; memcpy(&v, d, 4);
     switch (cls) {
     case 18:
         if (!set) { v = __atomic_load_n(&prio_class, __ATOMIC_RELAXED); memcpy(d, &v, 4); return 0; }
         if (!class_ok(v)) return (LONG)0xC000000D;
+        if (v == 0x100 && il < high) return no_priv;
         __atomic_store_n(&prio_class, v, __ATOMIC_RELAXED);
         apply_all();
         return 0;
@@ -888,6 +909,7 @@ LONG tt_process_sched_serve(bool set, int cls, uint8_t *d)
     case 33:
         if (!set) { v = __atomic_load_n(&proc_io_priority, __ATOMIC_RELAXED); memcpy(d, &v, 4); return 0; }
         if (v >= 5) return (LONG)0xC000000D;
+        if (v >= 3 && il < high) return no_priv;
         set_io_priority(v);
         return 0;
     }

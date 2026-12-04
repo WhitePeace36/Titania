@@ -1227,6 +1227,17 @@ int tt_spawn_query(HANDLE h, DWORD *pid, DWORD *ppid, DWORD *status)
     tt_obj_unlock(o);
     return 0;
 }
+/* the process of handle h has ended (its pidfd readable). Only a CreateProcess child whose pidfd_open failed (fd
+ * exhaustion) has no pidfd: it counts as ended (its sets are ignored), as its pid may be another's (OpenProcess and the
+ * broker's handles never come without one) */
+bool tt_spawn_ended(HANDLE h)
+{
+    tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
+    if (!o) return true;
+    if (__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE)) return true;
+    struct pollfd pf = { o->u.process.pidfd, POLLIN, 0 };
+    return o->u.process.pidfd < 0 || poll(&pf, 1, 0) != 0;
+}
 DWORD tt_spawn_pid(HANDLE h)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
