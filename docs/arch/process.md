@@ -100,6 +100,9 @@
     `tt_vm_map`, never from `mmap(addr, ..., MAP_FIXED_NOREPLACE)`: the address is reserved, `mmap` fails;
   - a free address is free in the runtime's list; `/proc/self/maps` shows the reservation as a mapping
     (`VirtualQuery` answers pool addresses from the region table and the pools);
+  - host memory (stacks, the heap's own mappings, libraries, the runtime's code) is asked from the kernel,
+    one `PROCMAP_QUERY` ioctl on a kept `/proc/self/maps` descriptor per mapping (`tt_host_vma`, ~0.5 us,
+    always current); kernels before 6.11 parse the file (milliseconds with thousands of mappings);
   - the heap glibc started after the executable (above 8 TB) is used up at start and a block from above
     8 TB is never handed out by `HeapAlloc`/`malloc` (`heap_low_retry`);
   - `TITANIA_VM_LAYOUT=legacy` turns the pools off (the kernel places everything, as before), as does an

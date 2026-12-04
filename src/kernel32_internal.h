@@ -43,6 +43,10 @@
 typedef struct { DWORD dwLowDateTime, dwHighDateTime; } FILETIME;
 constexpr uintptr_t VM_HOST_LO = (uintptr_t)(0x60000000000ull), VM_HOST_HI = (uintptr_t)(0x80000000000ull);
 uintptr_t tt_max_app_address(void);
+/* one host mapping, from the kernel (kernel32_vm.cpp, PROCMAP_QUERY without the name): file = a private mapping of
+ * a file (not a memfd, anything under /dev/ or an anonymous inode; decided once per device) */
+struct tt_host_vma_info { uintptr_t lo, hi; int prot; bool shared, file; uint64_t ino, dev; };
+int tt_host_vma(uintptr_t a, bool next, tt_host_vma_info *v);
 
 /* defined in one file of the group, declared nowhere else */
 extern bool tt_vm_low;

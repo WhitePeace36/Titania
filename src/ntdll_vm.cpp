@@ -25,6 +25,7 @@
 NTSTATUS tt_nt_object_name(const void *oa, std::u16string &out, bool need_name);
 uintptr_t tt_max_app_address(void);   /* kernel32.cpp */
 void *tt_virtual_alloc_placed(SIZE_T size, DWORD type, DWORD prot, uintptr_t lo, uintptr_t hi, size_t align);
+int tt_host_vma_range(uintptr_t a, uintptr_t *lo, uintptr_t *hi);   /* kernel32_vm.cpp */
 uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down);
 
 namespace {
@@ -119,11 +120,9 @@ NTSTATUS from_error(DWORD e)
  * like an unplaced one, and reads the list only when that address is taken. */
 uintptr_t find_gap(uintptr_t lo, uintptr_t hi, SIZE_T size, SIZE_T align, bool top_down = false)
 {
-    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return 0;
     auto up = [&](uintptr_t v) { return (v + align - 1) & ~(uintptr_t)(align - 1); };
     uintptr_t cur = up(lo < 0x10000 ? 0x10000 : lo), found = 0;
-    char buf[8192]; size_t have = 0; ssize_t r; bool done = false;
+    bool done = false;
     auto fits = [&](uintptr_t gap_end) {
         if (!(cur >= lo && cur + size >= cur && cur + size <= gap_end && cur + size - 1 <= hi)) return false;
         if (!top_down) return true;
@@ -132,6 +131,22 @@ uintptr_t find_gap(uintptr_t lo, uintptr_t hi, SIZE_T size, SIZE_T align, bool t
         found = (end - size) & ~(uintptr_t)(align - 1);
         return false;
     };
+    /* the mappings from cur up, one PROCMAP_QUERY each (kernel32_vm.cpp): the walk stops at the first gap that fits,
+     * without reading the mappings above it. Bug: every call read and parsed all of /proc/self/maps, milliseconds
+     * with a fragmented heap's ten thousand mappings (32-bit placed allocations, views near an image) */
+    for (int r;;) {
+        uintptr_t a, b;
+        if ((r = tt_host_vma_range(cur, &a, &b)) < 0) break;   /* no PROCMAP_QUERY: the parse below, from the start */
+        if (!r) { if (fits(~(uintptr_t)0)) found = cur; return found; }   /* above the last mapping */
+        if (fits(a)) return cur;
+        uintptr_t next = up(b);
+        if (next > hi || next < b) return found;
+        cur = next;
+    }
+    cur = up(lo < 0x10000 ? 0x10000 : lo); found = 0;
+    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    char buf[8192]; size_t have = 0; ssize_t r;
     while (!done && (r = read(fd, buf + have, sizeof buf - have)) > 0) {
         have += (size_t)r;
         char *l = buf, *end = buf + have, *nl;

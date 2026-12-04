@@ -797,6 +797,172 @@ static void test_image(void)
     CloseHandle(map);
 }
 
+/* ---- VirtualQuery of host memory: what the runtime did not allocate (thread stacks, the heap's large blocks: glibc's
+ * mmap, the runtime's own code), asked from the kernel. Bug: every such query parsed all of /proc/self/maps, milliseconds
+ * each with the pools' thousands of mappings (a Unity game's collector walks its address space on every collection).
+ * Run twice by run_tests.sh: PROCMAP_QUERY, and TITANIA_VM_TEST=mapsparse (the parse of older kernels). ---- */
+static void *hq_stack_lo; static volatile LONG hq_ok;
+static DWORD WINAPI hq_thread(void *arg)
+{
+    MEMORY_BASIC_INFORMATION mbi; volatile char local[64]; local[0] = 1;
+    BYTE *top = (BYTE *)((NT_TIB *)NtCurrentTeb())->StackBase;
+    BYTE *dealloc = *(BYTE **)((BYTE *)NtCurrentTeb() + (sizeof(void *) == 8 ? 0x1478 : 0xE0C));   /* TEB DeallocationStack */
+    hq_stack_lo = dealloc;
+    hq_ok = VirtualQuery((void *)local, &mbi, sizeof mbi) == sizeof mbi && mbi.BaseAddress == (void *)((ULONG_PTR)local & ~(ULONG_PTR)0xFFF) &&
+            mbi.AllocationBase == dealloc && mbi.State == MEM_COMMIT && mbi.Protect == PAGE_READWRITE && mbi.Type == MEM_PRIVATE &&
+            (BYTE *)mbi.BaseAddress + mbi.RegionSize == top;   /* to the end of the stack, never past it */
+    /* exactly StackBase, the first byte past the stack: whatever lies there, never the stack's region */
+    if (VirtualQuery(top, &mbi, sizeof mbi) == sizeof mbi && (mbi.BaseAddress != (void *)top || (mbi.State != MEM_FREE && mbi.AllocationBase == dealloc)))
+        hq_ok = 0;
+    /* VirtualProtect of a page of the running stack: the old protection is the stack's, read from the host */
+    DWORD old = 0;
+    BYTE *pg = (BYTE *)((ULONG_PTR)local & ~(ULONG_PTR)0xFFF);
+    if (!VirtualProtect(pg, 0x1000, PAGE_READWRITE, &old) || old != PAGE_READWRITE) hq_ok = 0;
+    return 0;
+}
+/* ---- placed allocations (address requirements): the free gap is searched among the host's mappings. Bug: every
+ * search read and parsed all of /proc/self/maps (32-bit, and views with limits). Run with PROCMAP_QUERY and with the
+ * parse (run_tests.sh). ---- */
+typedef struct { DWORD64 Type; union { DWORD64 ULong64; void *Pointer; SIZE_T Size; HANDLE Handle; DWORD ULong; }; } PG_EXTP;
+typedef struct { void *Lowest, *Highest; SIZE_T Alignment; } PG_AREQ;
+static void test_placed_gap(void)
+{
+    void *(WINAPI *pVA2)(HANDLE, void *, SIZE_T, ULONG, ULONG, PG_EXTP *, ULONG) = (void *)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "VirtualAlloc2");
+    CHECK(pVA2 != NULL);
+    if (!pVA2) return;
+    PG_AREQ r = { (void *)0x10000, (void *)0x3FFFFFFF, 0 }; PG_EXTP e; e.Type = 1; e.Pointer = &r;
+    MEMORY_BASIC_INFORMATION mbi;
+    /* low memory holds the program's image and the host's mappings: each block lands in a gap between them, inside
+     * the limits, as an allocation of its own */
+    enum { N = 48 }; BYTE *p[N];
+    for (int i = 0; i < N; i++) {
+        p[i] = pVA2(GetCurrentProcess(), NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, &e, 1);
+        CHECK(p[i] && !((ULONG_PTR)p[i] & 0xFFFF) && (ULONG_PTR)p[i] + 0xFFFF <= 0x3FFFFFFF);
+        if (p[i]) { CHECK(VirtualQuery(p[i], &mbi, sizeof mbi) && mbi.AllocationBase == p[i] && mbi.Type == MEM_PRIVATE && mbi.State == MEM_COMMIT); *(int *)p[i] = i; }
+    }
+    for (int i = 0; i < N; i += 2) if (p[i]) { CHECK(VirtualFree(p[i], 0, MEM_RELEASE)); p[i] = NULL; }
+    /* 128 KiB do not fit the 64 KiB holes left between the blocks: placed past them, overlapping none */
+    for (int i = 0; i < 8; i++) {
+        BYTE *q = pVA2(GetCurrentProcess(), NULL, 0x20000, MEM_RESERVE, PAGE_READWRITE, &e, 1);
+        CHECK(q && (ULONG_PTR)q + 0x1FFFF <= 0x3FFFFFFF);
+        for (int k = 1; q && k < N; k += 2) CHECK(!p[k] || p[k] + 0x10000 <= q || p[k] >= q + 0x20000);
+        if (q) { CHECK(VirtualQuery(q + 0x10000, &mbi, sizeof mbi) && mbi.AllocationBase == q && mbi.State == MEM_RESERVE); CHECK(VirtualFree(q, 0, MEM_RELEASE)); }
+    }
+    /* the top of a window, MEM_TOP_DOWN: the highest place below it */
+    r.Lowest = (void *)0x30000000; r.Highest = (void *)0x37FFFFFF;
+    BYTE *t = pVA2(GetCurrentProcess(), NULL, 0x10000, MEM_RESERVE | MEM_TOP_DOWN, PAGE_READWRITE, &e, 1);
+    CHECK(t && (ULONG_PTR)t >= 0x30000000 && (ULONG_PTR)t + 0xFFFF <= 0x37FFFFFF);
+    /* a window of exactly one block: taken once, then no room (ERROR_NOT_ENOUGH_MEMORY, nothing mapped) */
+    r.Lowest = (void *)0x38000000; r.Highest = (void *)0x3800FFFF;
+    BYTE *one = pVA2(GetCurrentProcess(), NULL, 0x10000, MEM_RESERVE, PAGE_READWRITE, &e, 1);
+    CHECK(one == (BYTE *)0x38000000);
+    SetLastError(0xdeadbeef);
+    CHECK(pVA2(GetCurrentProcess(), NULL, 0x10000, MEM_RESERVE, PAGE_READWRITE, &e, 1) == NULL && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+    SetLastError(0xdeadbeef);   /* larger than the window */
+    if (one) CHECK(VirtualFree(one, 0, MEM_RELEASE));
+    CHECK(pVA2(GetCurrentProcess(), NULL, 0x20000, MEM_RESERVE, PAGE_READWRITE, &e, 1) == NULL && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+    if (t) CHECK(VirtualFree(t, 0, MEM_RELEASE));
+    for (int i = 1; i < N; i += 2) if (p[i]) CHECK(VirtualFree(p[i], 0, MEM_RELEASE));
+}
+
+static void test_host_query(void)
+{
+    MEMORY_BASIC_INFORMATION mbi, m2;
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    /* another thread's stack, while it runs: from the page asked about to the stack's end, allocated at its low end */
+    HANDLE th = CreateThread(NULL, 0x40000, hq_thread, NULL, 0, NULL);
+    CHECK(th != NULL); WaitForSingleObject(th, INFINITE); CloseHandle(th);
+    CHECK(hq_ok);
+    /* a large heap block: glibc maps it on its own, unknown to the region table */
+    const SIZE_T BLK = 40 << 20;   /* above glibc's largest mmap threshold (32 MiB): always a mapping of its own */
+    BYTE *blk = HeapAlloc(GetProcessHeap(), 0, BLK);
+    CHECK(blk != NULL);
+    if (!blk) return;
+    memset(blk, 1, BLK);
+    CHECK(VirtualQuery(blk + 123, &mbi, sizeof mbi) == sizeof mbi);   /* unaligned: the page holding it */
+    CHECK(mbi.BaseAddress == (void *)((ULONG_PTR)(blk + 123) & ~(ULONG_PTR)0xFFF));
+    CHECK_EQ(mbi.State, MEM_COMMIT); CHECK_EQ(mbi.Protect, PAGE_READWRITE); CHECK_EQ(mbi.Type, MEM_PRIVATE);
+    CHECK(mbi.AllocationBase != NULL && (BYTE *)mbi.AllocationBase <= blk);
+    BYTE *end = (BYTE *)mbi.BaseAddress + mbi.RegionSize;
+    CHECK(end >= blk + BLK);
+    /* the last page of the run is still in it; the first one after it starts a new run */
+    CHECK(VirtualQuery(end - 1, &m2, sizeof m2) == sizeof m2 && m2.BaseAddress == (void *)(end - 0x1000) && m2.RegionSize == 0x1000 && m2.State == MEM_COMMIT);
+    if (VirtualQuery(end, &m2, sizeof m2) == sizeof m2) CHECK(m2.BaseAddress == (void *)end && (m2.State != MEM_COMMIT || m2.Protect != PAGE_READWRITE || m2.AllocationBase != mbi.AllocationBase || m2.Type != MEM_PRIVATE));
+    /* VirtualProtect of host memory: the old protection comes from the host's mapping (PROCMAP_QUERY, or the parse) */
+    {
+        BYTE *pg = blk + 0x3000; DWORD old = 0;
+        pg = (BYTE *)((ULONG_PTR)pg & ~(ULONG_PTR)0xFFF);
+        CHECK(VirtualProtect(pg, 0x1000, PAGE_READONLY, &old) && old == PAGE_READWRITE);
+        CHECK(VirtualQuery(pg, &m2, sizeof m2) == sizeof m2 && m2.Protect == PAGE_READONLY && m2.RegionSize == 0x1000 && m2.State == MEM_COMMIT);
+        /* execute-only host memory is PAGE_EXECUTE (was PAGE_EXECUTE_READ from the parse of VirtualQuery) */
+        CHECK(VirtualProtect(pg, 0x1000, PAGE_EXECUTE, &old) && old == PAGE_READONLY);
+        CHECK(VirtualQuery(pg, &m2, sizeof m2) == sizeof m2 && m2.Protect == PAGE_EXECUTE);
+        /* back to read-write: host memory that was executable stays so (code a program patched in place) */
+        CHECK(VirtualProtect(pg, 0x1000, PAGE_READWRITE, &old) && old == PAGE_EXECUTE);
+        CHECK(VirtualProtect(pg, 0x1000, PAGE_READWRITE, &old) && old == PAGE_EXECUTE_READWRITE);
+        /* failing calls: no place for the old protection, PAGE_GUARD with PAGE_NOACCESS */
+        SetLastError(0xdeadbeef);
+        CHECK(!VirtualProtect(pg, 0x1000, PAGE_READWRITE, NULL) && GetLastError() == ERROR_NOACCESS);
+        old = 0xdeadbeef; SetLastError(0xdeadbeef);
+        CHECK(!VirtualProtect(pg, 0x1000, PAGE_NOACCESS | PAGE_GUARD, &old) && GetLastError() == ERROR_INVALID_PARAMETER && old == 0xdeadbeef);
+    }
+    /* the heap gives the block back to the host (munmap behind the runtime's back): free at once, no stale answer */
+    BYTE *page = (BYTE *)(((ULONG_PTR)blk + BLK / 2) & ~(ULONG_PTR)0xFFF);
+    CHECK(HeapFree(GetProcessHeap(), 0, blk));
+    CHECK(VirtualQuery(page + 7, &mbi, sizeof mbi) == sizeof mbi);
+    CHECK_EQ(mbi.State, MEM_FREE); CHECK_EQ(mbi.Protect, PAGE_NOACCESS); CHECK_EQ(mbi.Type, 0); CHECK(mbi.AllocationBase == NULL);
+    CHECK(mbi.BaseAddress == (void *)page && mbi.RegionSize >= BLK / 2 - 0x1000);
+    /* and mapped again (a new block over the same addresses, mmap behind the runtime's back): committed again */
+    BYTE *again = HeapAlloc(GetProcessHeap(), 0, BLK);
+    CHECK(again != NULL);
+    if (again) {
+        CHECK(VirtualQuery(again + BLK / 2, &mbi, sizeof mbi) == sizeof mbi && mbi.State == MEM_COMMIT && mbi.Protect == PAGE_READWRITE);
+        CHECK(HeapFree(GetProcessHeap(), 0, again));
+    }
+    /* a free range next to host memory: from the page asked about up to the next mapping */
+    CHECK(VirtualQuery(NULL, &mbi, sizeof mbi) == sizeof mbi && mbi.BaseAddress == NULL && mbi.State == MEM_FREE && mbi.RegionSize >= 0x10000 && mbi.AllocationBase == NULL);
+    CHECK(VirtualQuery((void *)0xFFF, &m2, sizeof m2) == sizeof m2 && m2.BaseAddress == NULL && m2.RegionSize == mbi.RegionSize);
+    /* the highest user address: an answer, inside user space */
+    CHECK(VirtualQuery(si.lpMaximumApplicationAddress, &mbi, sizeof mbi) == sizeof mbi);
+    CHECK((ULONG_PTR)mbi.BaseAddress + mbi.RegionSize - 1 == (ULONG_PTR)si.lpMaximumApplicationAddress);
+    /* above it: the 64 KiB no-access zone that ends user space is reserved, past it ERROR_INVALID_PARAMETER (also at
+     * the top of the address space) */
+    CHECK(VirtualQuery((BYTE *)si.lpMaximumApplicationAddress + 1, &mbi, sizeof mbi) == sizeof mbi && mbi.State == MEM_RESERVE &&
+          mbi.BaseAddress == (BYTE *)si.lpMaximumApplicationAddress + 1 && mbi.RegionSize == 0x10000);
+    SetLastError(0xdeadbeef);
+    CHECK(VirtualQuery((BYTE *)si.lpMaximumApplicationAddress + 1 + 0x10000, &mbi, sizeof mbi) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(VirtualQuery((void *)~(ULONG_PTR)0, &mbi, sizeof mbi) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* the runtime's own code (a builtin export): an image, from the start of its file's mappings */
+    void *fn = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "Sleep");
+    CHECK(fn && VirtualQuery(fn, &mbi, sizeof mbi) == sizeof mbi && mbi.Type == MEM_IMAGE && mbi.State == MEM_COMMIT && (BYTE *)mbi.AllocationBase <= (BYTE *)fn);
+    CHECK(VirtualQuery(mbi.AllocationBase, &m2, sizeof m2) == sizeof m2 && m2.Type == MEM_IMAGE && m2.AllocationBase == mbi.AllocationBase);
+    /* too small a buffer: nothing, ERROR_BAD_LENGTH */
+    SetLastError(0xdeadbeef);
+    CHECK(VirtualQuery(&mbi, &m2, sizeof m2 - 1) == 0 && GetLastError() == ERROR_BAD_LENGTH);
+    /* the cost does not grow with the number of mappings: 2000 allocations split into 8000 mappings, 200 queries of the
+     * stack and 200 of the runtime's code take well under 100 ms (bug: ~10 ms each, the parse of all of them; with the parse, not measured) */
+    char mode[32] = "";
+    GetEnvironmentVariableA("TITANIA_VM_TEST", mode, sizeof mode);
+    if (strcmp(mode, "mapsparse")) {
+        enum { NA = 2000 }; static BYTE *p[NA]; DWORD old; LARGE_INTEGER f, t0, t1; int x = 0;
+        for (int i = 0; i < NA; i++) {
+            p[i] = VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (p[i]) for (int k = 0; k < 4; k++) VirtualProtect(p[i] + 0x2000 * k, 0x1000, PAGE_READONLY, &old);
+        }
+        QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
+        for (int i = 0; i < 200; i++) CHECK(VirtualQuery(&x, &mbi, sizeof mbi) == sizeof mbi && mbi.State == MEM_COMMIT);
+        /* the runtime's own code: a file mapping, an image (run_tests.sh runs this again with the runtime under a path of
+         * over 300 bytes. Bug: the name did not fit the ioctl's buffer, ENAMETOOLONG, and every query parsed the file) */
+        for (int i = 0; i < 200; i++) CHECK(VirtualQuery(fn, &mbi, sizeof mbi) == sizeof mbi && mbi.Type == MEM_IMAGE);
+        QueryPerformanceCounter(&t1);
+        double ms = (double)(t1.QuadPart - t0.QuadPart) * 1e3 / (double)f.QuadPart;
+        if (ms >= 100) printf("400 queries of host memory: %.1f ms\n", ms);
+        CHECK(ms < 100);
+        for (int i = 0; i < NA; i++) VirtualFree(p[i], 0, MEM_RELEASE);
+    }
+}
+
 static void bench(void)
 {
     LARGE_INTEGER f, t0, t1; QueryPerformanceFrequency(&f);
@@ -832,6 +998,74 @@ static void bench(void)
             if (ns < best) best = ns;
         }
         printf("bench %-18s %8.0f ns per call\n", "2000 live", best);
+    }
+    {   /* a garbage collector's heap growth (Unity's il2cpp/Boehm, .NET): reserve a large range, commit it in 64 KiB
+         * steps, decommit it again; ns per commit or decommit */
+        enum { RES = 256 << 20, STEP = 0x10000 }; double best = 1e30;
+        for (int round = 0; round < 5; round++) {
+            BYTE *r = VirtualAlloc(NULL, RES, MEM_RESERVE, PAGE_NOACCESS);
+            if (!r) break;
+            QueryPerformanceCounter(&t0);
+            for (SIZE_T o = 0; o < RES; o += STEP) VirtualAlloc(r + o, STEP, MEM_COMMIT, PAGE_READWRITE);
+            for (SIZE_T o = 0; o < RES; o += 2 * STEP) VirtualFree(r + o, STEP, MEM_DECOMMIT);
+            QueryPerformanceCounter(&t1);
+            VirtualFree(r, 0, MEM_RELEASE);
+            double ns = (double)(t1.QuadPart - t0.QuadPart) * 1e9 / (double)f.QuadPart / (RES / STEP + RES / STEP / 2);
+            if (ns < best) best = ns;
+        }
+        printf("bench %-18s %8.0f ns per commit/decommit\n", "256M reserve+commit", best);
+    }
+    {   /* VirtualQuery over a fragmented address space: 3000 allocations with every other page read-only (some 12000
+         * host mappings), host memory (the thread's stack, a large heap block: glibc's mmap) and a walk of the whole
+         * address space, as a collector that looks for its roots does on every collection */
+        enum { NA = 3000 }; static BYTE *p[NA]; DWORD old; MEMORY_BASIC_INFORMATION mbi; int x = 0;
+        for (int i = 0; i < NA; i++) {
+            p[i] = VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (p[i]) for (int k = 0; k < 4; k++) VirtualProtect(p[i] + 0x2000 * k, 0x1000, PAGE_READONLY, &old);
+        }
+        BYTE *blk = HeapAlloc(GetProcessHeap(), 0, 8 << 20);
+        static const char *what[] = { "query stack", "query heap block", "query own memory" };
+        const void *at[] = { &x, blk + 0x1000, p[NA / 2] + 0x1000 };
+        for (int c = 0; c < 3; c++) {
+            double best = 1e30;
+            for (int round = 0; round < 5; round++) {
+                enum { N = 2000 };
+                QueryPerformanceCounter(&t0);
+                for (int i = 0; i < N; i++) VirtualQuery(at[c], &mbi, sizeof mbi);
+                QueryPerformanceCounter(&t1);
+                double ns = (double)(t1.QuadPart - t0.QuadPart) * 1e9 / (double)f.QuadPart / N;
+                if (ns < best) best = ns;
+            }
+            printf("bench %-18s %8.0f ns per VirtualQuery\n", what[c], best);
+        }
+        SYSTEM_INFO si; GetSystemInfo(&si);
+        double best = 1e30; int steps = 0;
+        for (int round = 0; round < 3; round++) {
+            QueryPerformanceCounter(&t0);
+            steps = 0;
+            for (ULONG_PTR a = (ULONG_PTR)si.lpMinimumApplicationAddress; a < (ULONG_PTR)si.lpMaximumApplicationAddress && steps < 1000000; steps++) {
+                if (!VirtualQuery((void *)a, &mbi, sizeof mbi) || !mbi.RegionSize) break;
+                a = (ULONG_PTR)mbi.BaseAddress + mbi.RegionSize;
+            }
+            QueryPerformanceCounter(&t1);
+            double ms = (double)(t1.QuadPart - t0.QuadPart) * 1e3 / (double)f.QuadPart;
+            if (ms < best) best = ms;
+        }
+        printf("bench %-18s %8.2f ms per walk (%d regions)\n", "address-space walk", best, steps);
+        HeapFree(GetProcessHeap(), 0, blk);
+        for (int i = 0; i < NA; i++) VirtualFree(p[i], 0, MEM_RELEASE);
+    }
+    {   /* GetLogicalProcessorInformationEx(RelationAll): an engine's job system asks at start and per thread pool */
+        DWORD len = 0; static BYTE buf[1 << 16]; double best = 1e30;
+        for (int round = 0; round < 5; round++) {
+            enum { N = 2000 };
+            QueryPerformanceCounter(&t0);
+            for (int i = 0; i < N; i++) { len = sizeof buf; GetLogicalProcessorInformationEx(RelationAll, (void *)buf, &len); }
+            QueryPerformanceCounter(&t1);
+            double ns = (double)(t1.QuadPart - t0.QuadPart) * 1e9 / (double)f.QuadPart / N;
+            if (ns < best) best = ns;
+        }
+        printf("bench %-18s %8.0f ns per call (%lu bytes)\n", "GLPIEx(all)", best, (unsigned long)len);
     }
 }
 
@@ -912,9 +1146,12 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "nearzone")) return nearzone_child();
     if (argc > 1 && !strcmp(argv[1], "compat")) return compat_main();
     if (argc > 1 && !strcmp(argv[1], "remapfail")) return remapfail_main();
+    if (argc > 1 && !strcmp(argv[1], "hostquery")) { test_host_query(); printf(fails ? "VM FAILED (%d)\n" : "VM OK\n", fails); return fails != 0; }
     test_layout();
     test_guard();
     test_host_guard();
+    test_host_query();
+    test_placed_gap();
     test_thread_exit_stack();
     test_ranges();
     test_image();

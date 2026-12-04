@@ -7,6 +7,28 @@ GE-Proton11-14-lunar** with `winewayland` and **ntsync** (`/dev/ntsync`), i.e. W
 fastest. Both runtimes load the same DXVK 3.2 `dxgi.dll` and VKD3D-Proton 3.1 DLLs (Wine via
 `WINEDLLOVERRIDES=dxgi,d3d12,d3d12core=n`). All processes at nice 0, runs alternated, median of 3.
 
+## 2026-12-04: VirtualQuery of host memory, region table (217, Unity/il2cpp)
+
+`tests/vm.exe bench` on the host (14 CPUs), base 2499a29 and new alternated, 3 runs each, pinned to 4 CPUs
+(`taskset -c 10-13`), nice 5 (the agent's shell could not lower it; both sides the same), load 4-9 from other builds:
+the median of the 3 runs, each run the best of its rounds. The process holds 3000 64 KiB allocations with every other
+page read-only (24200 regions, some 12000 host mappings), as a garbage-collected game's heap does.
+
+| | before | after |
+|---|---|---|
+| VirtualQuery, a thread's stack | 17.9 ms | 0.24 us |
+| VirtualQuery, a large heap block (glibc's own mapping) | 17.8 ms | 0.25 us |
+| VirtualQuery, the program's own memory (region table) | 39 ns | 40 ns (unchanged) |
+| walk of the whole address space (24200 regions) | 2576 ms | 1.7 ms |
+| 256 MiB reserved, committed in 64 KiB steps, every other step decommitted | 5180 ns | 2152 ns per call |
+| VirtualAlloc+VirtualFree 64 KiB / 1 MiB / 2000 live | 1653 / 1676 / 2237 ns | 1489 / 1453 / 2206 ns (within run-to-run variation) |
+
+Before, every query of memory the runtime did not allocate read and parsed all of `/proc/self/maps`; now one
+`PROCMAP_QUERY` ioctl (Linux 6.11) per mapping. BattleBit (Unity, il2cpp: Boehm walks its roots with VirtualQuery)
+opened the file ~35000 times per run and logged "Allocation took 12090-13972 ms" (Proton: 3611-6716 ms); the game
+was not re-measured after the change. Commits and protection changes binary-search the region table instead of
+walking all of it.
+
 ## 2026-12-03: shared-object relay, one thread per 31 objects (C1)
 
 `tests/shared.exe`: a child holds 500 shared events (plus 40 more), the parent signals one, the child's

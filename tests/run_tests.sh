@@ -434,6 +434,13 @@ run "tasksched with hostile files in the store (symlinks out of it and in a loop
 # (with dispatch on, the program's "syscall" is a Windows system call: syscall.exe)
 run "ntdll (Nt file/directory/volume, system, process, thread, registry, waits)" "NTDLL OK" env TITANIA_STRICT=1 TITANIA_SYSCALL_DISPATCH=0 ../titania ntdll.exe
 run "vm (64-bit layout: bottom-up placement below 8 TB, heaps, views, stacks; guard pages; image regions; placeholders)" "VM OK" env TITANIA_STRICT=1 ../titania vm.exe
+run "vm with the parse of /proc/self/maps (kernels without PROCMAP_QUERY: host memory, stacks, images)" "VM OK" env TITANIA_STRICT=1 TITANIA_VM_TEST=mapsparse ../titania vm.exe
+# the runtime under a path of over 300 bytes (a deep Steam library): its code's mapping has a name longer than any
+# buffer, and its queries must still be the ioctl's (a hard link: the same file, no copy)
+hp=$PWD/$B/tests/hostpath-$(printf '%0150d' 0)/$(printf '%0150d' 0)
+if mkdir -p "$hp" && ln -f "$RT" "$hp/titania" 2>/dev/null; then
+    run "vm host queries with the runtime under a path of over 300 bytes (PROCMAP_QUERY, no parse)" "VM OK" env TITANIA_STRICT=1 "$hp/titania" vm.exe hostquery
+fi
 if [ -f vm_lowva.exe ]; then
     run "vm without /HIGHENTROPYVA (allocations start below 4 GiB)" "VM OK" env TITANIA_STRICT=1 ../titania vm_lowva.exe
     run "vm with TITANIA_ASLR=0 (no random start)" "VM OK" env TITANIA_STRICT=1 TITANIA_ASLR=0 ../titania vm_lowva.exe

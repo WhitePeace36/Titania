@@ -54,9 +54,10 @@ static int win_to_prot(DWORD p)
 static void region_insert(region r)
 {
     if (nregions == capregions) { capregions = capregions ? capregions * 2 : 256; regions = ((region*)realloc(regions, sizeof(region) * capregions)); }
-    int i = nregions;
-    while (i > 0 && regions[i - 1].base > r.base) { regions[i] = regions[i - 1]; i--; }
-    regions[i] = r; nregions++;
+    int lo = 0, hi = nregions;   /* after the last region that starts at or below r */
+    while (lo < hi) { int m = (lo + hi) / 2; if (regions[m].base <= r.base) lo = m + 1; else hi = m; }
+    memmove(&regions[lo + 1], &regions[lo], sizeof(region) * (nregions - lo));
+    regions[lo] = r; nregions++;
 }
 static int region_find(const void *a)
 {
@@ -80,10 +81,15 @@ static void region_set(uint8_t *a, size_t len, DWORD prot, DWORD state)
     for (bool more = true; more && a < end; ) {
         region add[64]; int nadd = 0;
         more = false;
-        for (int i = 0; i < nregions; ) {
+        /* from the first region that ends above a, up to end (regions are sorted and do not overlap). Bug: every
+         * commit, decommit and protection change went through the whole table */
+        int lo = 0, hi = nregions;
+        while (lo < hi) { int m = (lo + hi) / 2; if (regions[m].base + regions[m].size <= a) lo = m + 1; else hi = m; }
+        for (int i = lo; i < nregions; ) {
             region r = regions[i];
             uint8_t *rb = r.base, *re = r.base + r.size;
-            if (re <= a || rb >= end) { i++; continue; }
+            if (rb >= end) break;
+            if (re <= a) { i++; continue; }
             if (nadd + 3 > 64) { more = true; a = rb; break; }   /* regions are sorted: the rest starts here */
             memmove(&regions[i], &regions[i + 1], sizeof(region) * (nregions - i - 1)); nregions--;
             if (rb < a) add[nadd++] = (region){ rb, r.alloc_base, (size_t)(a - rb), r.prot, r.type, r.alloc_prot, r.state };
@@ -779,22 +785,122 @@ static WINAPI BOOL tt_VirtualFreeEx(HANDLE p, void *a, SIZE_T s, DWORD t)
     return TRUE;
 }
 
-/* protection of host memory (Titania itself, libraries) from /proc/self/maps, as PAGE_* */
+/* One host mapping (VMA) asked from the kernel: PROCMAP_QUERY (Linux 6.11) on a descriptor of /proc/self/maps kept
+ * open, one ioctl of about a microsecond whatever the number of mappings. Bug: VirtualQuery of every address the
+ * runtime did not allocate (thread stacks, the Windows heap, host libraries) read and parsed all of /proc/self/maps,
+ * which the pools' allocations split into thousands of lines: some milliseconds per call. A collector that walks the
+ * address space for its roots (Unity's il2cpp, Boehm) opened the file 35000 times per run, and a BattleBit
+ * "allocation" took 12-14 s instead of 4-7 under Proton. The kernel's list is read live, so mappings the host makes
+ * and removes behind the runtime's back (glibc's malloc, drivers, thread stacks) are always current. */
+namespace {
+struct procmap_query_ {   /* struct procmap_query, <linux/fs.h> */
+    uint64_t size, query_flags, query_addr, vma_start, vma_end, vma_flags, vma_page_size, vma_offset, inode;
+    uint32_t dev_major, dev_minor, vma_name_size, build_id_size;
+    uint64_t vma_name_addr, build_id_addr;
+};
+static_assert(sizeof(procmap_query_) == 104, "procmap_query");
+}
+#define TT_PROCMAP_QUERY _IOWR('f', 17, procmap_query_)
+static int maps_fd = -1;   /* atomic: -1 not open yet, -2 no PROCMAP_QUERY (older kernel, or a sandbox that denies it): the callers parse the file */
+static void maps_fd_child(void) { int fd = __atomic_exchange_n(&maps_fd, -1, __ATOMIC_RELAXED); if (fd >= 0) close(fd); }   /* a fork's child: the descriptor is the parent's */
+static pthread_once_t maps_atfork_once = PTHREAD_ONCE_INIT;
+static void maps_atfork(void) { pthread_atfork(NULL, NULL, maps_fd_child); }
+/* Which file systems hold files, by device: 1 << 63 | is-a-file << 62 | dev. A private mapping of a file (with an
+ * inode) is a file as /proc/self/maps names it, unless it is a memfd ("/memfd:...", the internal shmem mount) or lies
+ * under /dev/ (devtmpfs, the tmpfs on /dev/shm), and not an anonymous inode ("anon_inode:..."). That is the same for
+ * every file of one file system, so the name is asked once per device, not per query. Bug: the name was asked on every
+ * query, and a path longer than the buffer failed the ioctl with ENAMETOOLONG (the uapi comment says E2BIG): every
+ * query of such a mapping (a deep Steam library path) parsed all of /proc/self/maps */
+static uint64_t maps_devs[32];
+static int maps_dev_file(int fd, uintptr_t lo, uint64_t ino, uint64_t dev)
+{
+    for (int i = 0; i < 32; i++) {
+        uint64_t e = __atomic_load_n(&maps_devs[i], __ATOMIC_ACQUIRE);
+        if (!e) break;
+        if ((e & ~(3ull << 62)) == dev) return (int)(e >> 62 & 1);
+    }
+    char name[288];   /* memfd names are at most 249 bytes: "/memfd:" + 249 + " (deleted)" fits */
+    procmap_query_ q; memset(&q, 0, sizeof q);
+    q.size = sizeof q; q.query_addr = lo; q.vma_name_size = sizeof name; q.vma_name_addr = (uint64_t)(uintptr_t)name;
+    int file;
+    if (ioctl(fd, TT_PROCMAP_QUERY, &q) == 0) {
+        if (q.inode != ino || ((uint64_t)q.dev_major << 32 | q.dev_minor) != dev) return 1;   /* remapped meanwhile: decide next time */
+        file = q.vma_name_size && name[0] == '/' && strncmp(name, "/memfd:", 7) && strncmp(name, "/dev/", 5);
+    } else if (errno == ENAMETOOLONG || errno == E2BIG) file = 1;   /* a long path: no memfd or /dev/ name */
+    else return 1;
+    uint64_t e = 1ull << 63 | (uint64_t)file << 62 | dev;
+    for (int i = 0; i < 32; i++) {
+        uint64_t expected = 0;
+        if (__atomic_compare_exchange_n(&maps_devs[i], &expected, e, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || expected == e) break;
+    }
+    return file;
+}
+/* the mapping that holds a, or (next) the first one above it. 1: found, 0: none, -1: the kernel cannot tell (parse
+ * the file instead) */
+int tt_host_vma(uintptr_t a, bool next, tt_host_vma_info *v)
+{
+    int fd = __atomic_load_n(&maps_fd, __ATOMIC_ACQUIRE);
+    if (fd == -2) return -1;
+    if (fd < 0) {
+        const char *tm = getenv("TITANIA_VM_TEST");   /* =mapsparse (tests): the parse of older kernels */
+        if (tm && !strcmp(tm, "mapsparse")) { __atomic_store_n(&maps_fd, -2, __ATOMIC_RELEASE); return -1; }
+        pthread_once(&maps_atfork_once, maps_atfork);   /* before the descriptor exists: a fork in between gets the handler */
+        int nfd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC), expected = -1;
+        if (nfd < 0) return -1;
+        /* away from the low numbers: a program started with stdin closed would get it as fd 0, and its dup2(x, 0) or
+         * _close(0) would swap it for another file */
+        int hi = fcntl(nfd, F_DUPFD_CLOEXEC, 256);
+        if (hi >= 0) { close(nfd); nfd = hi; }
+        if (__atomic_compare_exchange_n(&maps_fd, &expected, nfd, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) fd = nfd;
+        else { close(nfd); fd = expected; if (fd == -2) return -1; }
+    }
+    procmap_query_ q; memset(&q, 0, sizeof q);
+    q.size = sizeof q; q.query_flags = next ? 0x10 /* PROCMAP_QUERY_COVERING_OR_NEXT_VMA */ : 0; q.query_addr = a;
+    if (ioctl(fd, TT_PROCMAP_QUERY, &q) < 0) {
+        int e = errno;
+        if (e == ENOENT) return 0;
+        /* a kernel without the ioctl, or a sandbox (seccomp) that denies it: parse from now on. The descriptor stays
+         * open (another thread may be using it; closed, its number could name another file by the time that thread's
+         * ioctl runs). Other errors (EINTR, ...): the parse for this call only */
+        if (e == ENOTTY || e == EINVAL || e == EOPNOTSUPP || e == EPERM || e == EACCES || e == ENOSYS) {
+            if (__atomic_exchange_n(&maps_fd, -2, __ATOMIC_ACQ_REL) != -2)
+                tt_log("vm: PROCMAP_QUERY failed (%s): host memory queries parse /proc/self/maps (slow with many mappings)\n", strerror(e));
+        }
+        return -1;
+    }
+    v->lo = (uintptr_t)q.vma_start; v->hi = q.vma_end > (uint64_t)~(uintptr_t)0 ? ~(uintptr_t)0xFFF : (uintptr_t)q.vma_end;
+    v->prot = (q.vma_flags & 1 ? PROT_READ : 0) | (q.vma_flags & 2 ? PROT_WRITE : 0) | (q.vma_flags & 4 ? PROT_EXEC : 0);
+    v->shared = q.vma_flags & 8; v->ino = q.inode; v->dev = (uint64_t)q.dev_major << 32 | q.dev_minor;
+    v->file = q.inode && !v->shared && maps_dev_file(fd, v->lo, v->ino, v->dev);
+    return 1;
+}
+/* the mapping that holds a or the first one above it, [lo, hi) (find_gap, ntdll_vm.cpp): 1, 0 none, -1 parse the file */
+int tt_host_vma_range(uintptr_t a, uintptr_t *lo, uintptr_t *hi)
+{
+    tt_host_vma_info v;
+    int r = tt_host_vma(a, true, &v);
+    if (r > 0) { *lo = v.lo; *hi = v.hi; }
+    return r;
+}
+static DWORD prot_to_win(int p) { return (p & PROT_EXEC) ? ((p & PROT_WRITE) ? 0x40 : (p & PROT_READ) ? 0x20 : 0x10) : (p & PROT_WRITE) ? 0x04 : (p & PROT_READ) ? 0x02 : 0x01; }
+/* protection of host memory (Titania itself, libraries), as PAGE_* */
 static DWORD host_prot(const void *a)
 {
+    tt_host_vma_info v;
+    int r = tt_host_vma((uintptr_t)a, false, &v);
+    if (r >= 0) return r ? prot_to_win(v.prot) : 0x04;
     FILE *f = fopen("/proc/self/maps", "r");
     if (!f) return 0x04;
-    char line[512], perms[8]; DWORD r = 0x04;
+    char line[512], perms[8]; DWORD res = 0x04;
     while (fgets(line, sizeof line, f)) {
         unsigned long long lo, hi;
         if (sscanf(line, "%llx-%llx %7s", &lo, &hi, perms) != 3) continue;
         if ((uint64_t)(uintptr_t)a < lo || (uint64_t)(uintptr_t)a >= hi) continue;
-        bool rd = perms[0] == 'r', wr = perms[1] == 'w', ex = perms[2] == 'x';
-        r = ex ? (wr ? 0x40 : rd ? 0x20 : 0x10) : (wr ? 0x04 : rd ? 0x02 : 0x01);
+        res = prot_to_win((perms[0] == 'r' ? PROT_READ : 0) | (perms[1] == 'w' ? PROT_WRITE : 0) | (perms[2] == 'x' ? PROT_EXEC : 0));
         break;
     }
     fclose(f);
-    return r;
+    return res;
 }
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);
 /* VirtualProtect's work: 0 or the error (no TEB needed, as tt_virtual_alloc) */
@@ -813,6 +919,7 @@ DWORD tt_virtual_protect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
         bool free_pool = vm_touches_pool((uintptr_t)a, (uintptr_t)a + (len ? len : 1));   /* no region there: free address space (reserved by the runtime) */
         mem_lock_leave();
         if (free_pool) { return 487 /* ERROR_INVALID_ADDRESS */; }
+        if (!old) return 998 /* ERROR_NOACCESS */;   /* as for the program's own memory (bug: host memory changed without one) */
         if ((prot & 0x100) && (prot & 0xFF) == 0x01) { return ERROR_INVALID_PARAMETER; }   /* PAGE_GUARD does not go with PAGE_NOACCESS */
         DWORD cur = host_prot(a);
         /* PAGE_GUARD here (a heap block, a stack): the table of host guard pages, see host_guard. The table and the
@@ -881,17 +988,46 @@ typedef struct {
 } MEMORY_BASIC_INFORMATION;
 static_assert(sizeof(MEMORY_BASIC_INFORMATION) == (TT_64 ? 48 : 28), "MEMORY_BASIC_INFORMATION");
 
-/* fall back to /proc/self/maps for memory we did not allocate (host libraries, stacks). Regions end with user
- * space (bug: a free range ran on to the next host mapping beyond it, and an address above the last mapping
- * was an error instead of free). */
-static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi)
+/* host memory [lo, hi) that is no file's image holds a: private, committed, with protection wp. A thread's stack is an
+ * allocation of its own. The host's map merges it with whatever private memory lies next to it, and a program that
+ * takes the end of the region around its stack pointer for the stack's base reads past the stack into the neighbour
+ * (the Boehm collector of Unity's Mono: it faulted in an unmapped page beyond the stack on every collection and never
+ * finished the first one, so Unity games hung at start) */
+static void host_private(const void *a, uintptr_t lo, uintptr_t hi, DWORD wp, MEMORY_BASIC_INFORMATION *mbi)
+{
+    uintptr_t abase = lo;
+    bool in_stack = false;
+    pthread_mutex_lock(&tt_threads_lock);
+    for (tt_thread *t = tt_threads; t; t = t->next) {
+        if (t->finished || !t->teb || !t->stack_base) continue;
+        uintptr_t slo = *(uintptr_t *)(t->teb + TEB_DeallocationStack), shi = (uintptr_t)t->stack_base;
+        if (!slo || slo >= shi || shi <= lo || slo >= hi) continue;
+        if ((uintptr_t)a >= slo && (uintptr_t)a < shi) { if (lo < slo) lo = slo; if (hi > shi) hi = shi; abase = slo; in_stack = true; break; }
+        if ((uintptr_t)a >= shi) { if (lo < shi) lo = abase = shi; }
+        else if (hi > slo) hi = slo;
+    }
+    pthread_mutex_unlock(&tt_threads_lock);
+    mbi->BaseAddress = (void *)lo; mbi->AllocationBase = (void *)abase; mbi->RegionSize = hi - lo;
+    mbi->State = MEM_COMMIT; mbi->Protect = wp; mbi->AllocationProtect = wp; mbi->Type = MEM_PRIVATE;
+    if (in_stack) {
+        /* the stack's allocation is PAGE_READWRITE; its pages without access are the zone at its end
+         * (tt_stack_guard_arm: the first touch is STATUS_STACK_OVERFLOW), which is to the program what
+         * the not yet committed end of a stack is on Windows: reserved. (Not "committed, no access": the
+         * fault handlers' table would disagree with the pages, and a scanner of committed stack memory
+         * would run into the zone.) A guard page the program put there itself: see tt_VirtualQuery. */
+        mbi->AllocationProtect = 0x04;
+        if (wp == 0x01) { mbi->State = MEM_RESERVE; mbi->Protect = 0; }
+    }
+}
+/* the parse of /proc/self/maps, for kernels without PROCMAP_QUERY (query_maps) */
+static bool query_maps_parse(const void *a, MEMORY_BASIC_INFORMATION *mbi)
 {
     FILE *f = fopen("/proc/self/maps", "r");
     if (!f) return false;
     char line[512]; uintptr_t lo, hi, prev_hi = 0, top = tt_max_app_address() + 1; char perms[8];
     bool found = false, in_space = (uintptr_t)a < top;
     /* a host library or the runtime itself (the code of the builtin DLLs): consecutive private mappings of one
-     * file, one of them executable. Reported as an image, as the DLL would be on Windows (bug: MEM_PRIVATE; programs
+     * file, one of them executable (no cap on their number: the parse has none). Reported as an image, as the DLL would be on Windows (bug: MEM_PRIVATE; programs
      * check that code they are about to call lies in an image). */
     unsigned long long ser_ino = 0; uintptr_t ser_lo = 0, ser_hi = 0; bool ser_exec = false, in_series = false;
     auto hole = [&](uintptr_t end) {
@@ -915,36 +1051,8 @@ static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi)
         if ((uintptr_t)a < lo) { hole(lo); break; }
         if ((uintptr_t)a < hi) {
             int p = (perms[0] == 'r' ? PROT_READ : 0) | (perms[1] == 'w' ? PROT_WRITE : 0) | (perms[2] == 'x' ? PROT_EXEC : 0);
-            DWORD wp = (p & PROT_EXEC) ? ((p & PROT_WRITE) ? 0x40 : 0x20) : (p & PROT_WRITE) ? 0x04 : (p & PROT_READ) ? 0x02 : 0x01;
             if (in_space && hi > top) hi = top;
-            /* A thread's stack is an allocation of its own. The host's map merges it with whatever private
-             * memory lies next to it, and a program that takes the end of the region around its stack pointer
-             * for the stack's base reads past the stack into the neighbour (the Boehm collector of Unity's Mono:
-             * it faulted in an unmapped page beyond the stack on every collection and never finished the first
-             * one, so Unity games hung at start) */
-            uintptr_t abase = lo;
-            bool in_stack = false;
-            pthread_mutex_lock(&tt_threads_lock);
-            for (tt_thread *t = tt_threads; t; t = t->next) {
-                if (t->finished || !t->teb || !t->stack_base) continue;
-                uintptr_t slo = *(uintptr_t *)(t->teb + TEB_DeallocationStack), shi = (uintptr_t)t->stack_base;
-                if (!slo || slo >= shi || shi <= lo || slo >= hi) continue;
-                if ((uintptr_t)a >= slo && (uintptr_t)a < shi) { if (lo < slo) lo = slo; if (hi > shi) hi = shi; abase = slo; in_stack = true; break; }
-                if ((uintptr_t)a >= shi) { if (lo < shi) lo = abase = shi; }
-                else if (hi > slo) hi = slo;
-            }
-            pthread_mutex_unlock(&tt_threads_lock);
-            mbi->BaseAddress = (void *)lo; mbi->AllocationBase = (void *)abase; mbi->RegionSize = hi - lo;
-            mbi->State = MEM_COMMIT; mbi->Protect = wp; mbi->AllocationProtect = wp; mbi->Type = MEM_PRIVATE;
-            if (in_stack) {
-                /* the stack's allocation is PAGE_READWRITE; its pages without access are the zone at its end
-                 * (tt_stack_guard_arm: the first touch is STATUS_STACK_OVERFLOW), which is to the program what
-                 * the not yet committed end of a stack is on Windows: reserved. (Not "committed, no access": the
-                 * fault handlers' table would disagree with the pages, and a scanner of committed stack memory
-                 * would run into the zone.) A guard page the program put there itself: see tt_VirtualQuery. */
-                mbi->AllocationProtect = 0x04;
-                if (wp == 0x01) { mbi->State = MEM_RESERVE; mbi->Protect = 0; }
-            }
+            host_private(a, lo, hi, prot_to_win(p), mbi);
             found = true; in_series = file;
             if (!file) break;
         }
@@ -954,6 +1062,43 @@ static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi)
     if (in_series && ser_exec) { mbi->Type = MEM_IMAGE; mbi->AllocationBase = (void *)ser_lo; mbi->AllocationProtect = 0x80; }
     if (!found && in_space) hole(top);   /* above the last mapping */
     return found;
+}
+
+/* fall back to /proc/self/maps for memory we did not allocate (host libraries, stacks). Regions end with user
+ * space (bug: a free range ran on to the next host mapping beyond it, and an address above the last mapping
+ * was an error instead of free). */
+static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi)
+{
+    tt_host_vma_info v;
+    int r = tt_host_vma((uintptr_t)a, true, &v);
+    if (r < 0) return query_maps_parse(a, mbi);
+    uintptr_t top = tt_max_app_address() + 1;
+    bool in_space = (uintptr_t)a < top;
+    if (!r || (uintptr_t)a < v.lo) {   /* no mapping here: free up to the next one, or the end of user space */
+        if (!r && !in_space) return false;
+        uintptr_t page = (uintptr_t)a & ~(uintptr_t)0xFFF, end = r ? v.lo : top;
+        if (in_space && end > top) end = top;
+        mbi->BaseAddress = (void *)page; mbi->AllocationBase = NULL; mbi->RegionSize = end - page;
+        mbi->State = MEM_FREE; mbi->Protect = 0x01; mbi->Type = 0; mbi->AllocationProtect = 0;
+        return true;
+    }
+    uintptr_t hi = in_space && v.hi > top ? top : v.hi;
+    host_private(a, v.lo, hi, prot_to_win(v.prot), mbi);
+    if (v.file) {
+        /* a host library or the runtime itself (the code of the builtin DLLs): consecutive private mappings of one file,
+         * one of them executable (no cap on their number: the parse has none). Reported as an image, as the DLL would be on Windows (bug: MEM_PRIVATE; programs check
+         * that code they are about to call lies in an image). */
+        uintptr_t slo = v.lo, shi = v.hi; bool exec = v.prot & PROT_EXEC;
+        tt_host_vma_info w;
+        while (slo && tt_host_vma(slo - 1, false, &w) > 0 && w.file && w.ino == v.ino && w.dev == v.dev && w.hi == slo) {
+            slo = w.lo; exec |= (w.prot & PROT_EXEC) != 0;
+        }
+        while (!exec && tt_host_vma(shi, false, &w) > 0 && w.file && w.ino == v.ino && w.dev == v.dev && w.lo == shi) {
+            shi = w.hi; exec |= (w.prot & PROT_EXEC) != 0;
+        }
+        if (exec) { mbi->Type = MEM_IMAGE; mbi->AllocationBase = (void *)slo; mbi->AllocationProtect = 0x80; }
+    }
+    return true;
 }
 
 /* Windows answers for the page asked about: BaseAddress is that page and RegionSize runs from it to the end of
