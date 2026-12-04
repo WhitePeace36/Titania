@@ -430,6 +430,8 @@ static void test_sections(void)
     sz.QuadPart = 0x30000;
     CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, &oa, NULL, PAGE_READWRITE, SEC_COMMIT, NULL) == (NTSTATUS)0xC00000F2);   /* no size: STATUS_INVALID_PARAMETER_4 (bug: the STATUS_INVALID_PARAMETER_n values here were two too low, _3 was _1's 0xC00000EF) */
     CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, &oa, &sz, PAGE_NOACCESS, SEC_COMMIT, NULL) == (NTSTATUS)0xC0000045);
+    /* PAGE_EXECUTE: image sections only (bug, review 240 L1: STATUS_INVALID_PARAMETER) */
+    CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, &oa, &sz, PAGE_EXECUTE, SEC_COMMIT, NULL) == (NTSTATUS)0xC0000045);
     CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, &oa, &sz, PAGE_READWRITE, 0, NULL) == (NTSTATUS)0xC00000F4);
     CHECK(pNtCreateSection(NULL, SECTION_ALL_ACCESS, &oa, &sz, PAGE_READWRITE, SEC_COMMIT, NULL) == (NTSTATUS)0xC0000005);
     CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, &oa, &sz, PAGE_READWRITE, SEC_COMMIT, NULL) == 0 && s);

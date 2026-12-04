@@ -510,7 +510,76 @@ static int child(int argc, char **argv)
         if (!c || GetLastError() != ERROR_ALREADY_EXISTS) return 152;
         HANDLE x = OpenFileMappingW(FILE_MAP_READ, FALSE, L"TitaniaHeirSection");
         if (!x) return 153;
-        CloseHandle(o); CloseHandle(c); CloseHandle(x);
+        HANDLE fx = OpenFileMappingW(FILE_MAP_READ, FALSE, L"TitaniaHeirFileSection");   /* only the heir holds it */
+        const char *fp = fx ? (const char *)MapViewOfFile(fx, FILE_MAP_READ, 0, 0, 0) : NULL;
+        if (!fp) return 154;
+        if (strcmp(fp, "heir")) return 155;
+        UnmapViewOfFile(fp);
+        CloseHandle(o); CloseHandle(c); CloseHandle(x); CloseHandle(fx);
+        return 0;
+    }
+    if (!strcmp(mode, "fsec")) {   /* the parent's named section of a file: same data both ways (test_file_sections) */
+        HANDLE s = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, L"Local\\TitaniaFileSection");
+        if (!s) return 160;
+        volatile char *p = (volatile char *)MapViewOfFile(s, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+        if (!p || strcmp((const char *)p, "hello")) return 161;
+        memcpy((char *)p + 64, "world", 6);
+        for (int i = 0; i < 1000 && p[128] != '!'; i++) Sleep(10);   /* the parent's answer */
+        if (p[128] != '!') return 162;
+        SetLastError(0xdeadbeef);   /* Global\ and Local\ are one namespace; a second creator gets the section: the
+                                     * file's, the creator's protection (PAGE_READWRITE: FILE_MAP_WRITE maps) */
+        HANDLE g = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READONLY, 0, 0x1000, L"Global\\TitaniaFileSection");
+        if (!g || GetLastError() != ERROR_ALREADY_EXISTS) return 163;
+        char *w = (char *)MapViewOfFile(g, FILE_MAP_WRITE, 0, 0, 0x1000);
+        if (!w || strcmp(w + 64, "world")) return 164;
+        w[200] = 'w';
+        HANDLE r = OpenFileMappingW(FILE_MAP_READ, FALSE, L"TitaniaFileSection");   /* a read-only handle maps only for reading */
+        SetLastError(0xdeadbeef);
+        if (!r || MapViewOfFile(r, FILE_MAP_WRITE, 0, 0, 0) || GetLastError() != ERROR_ACCESS_DENIED) return 165;
+        SetLastError(0xdeadbeef);   /* past the section */
+        if (MapViewOfFile(s, FILE_MAP_READ, 0, 0x10000, 0) || GetLastError() != ERROR_ACCESS_DENIED) return 166;
+        UnmapViewOfFile(w); UnmapViewOfFile((void *)p);
+        CloseHandle(g); CloseHandle(r); CloseHandle(s);
+        return 0;
+    }
+    if (!strcmp(mode, "fsecro")) {   /* a PAGE_READONLY section of a read-only file: no writable or executable views */
+        HANDLE s = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, L"TitaniaFileSectionRO");
+        if (!s) return 170;
+        const char *p = (const char *)MapViewOfFile(s, FILE_MAP_READ, 0, 0, 0);
+        if (!p || strcmp(p, "readonly")) return 171;
+        SetLastError(0xdeadbeef);
+        if (MapViewOfFile(s, FILE_MAP_WRITE, 0, 0, 0) || GetLastError() != ERROR_ACCESS_DENIED) return 172;
+        SetLastError(0xdeadbeef);
+        if (MapViewOfFile(s, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, 0, 0) || GetLastError() != ERROR_ACCESS_DENIED) return 173;
+        char *c = (char *)MapViewOfFile(s, FILE_MAP_COPY, 0, 0, 0);   /* copy-on-write: ours only */
+        if (!c) return 174;
+        c[0] = 'R';
+        if (p[0] != 'r') return 175;
+        UnmapViewOfFile(c); UnmapViewOfFile(p); CloseHandle(s);
+        return 0;
+    }
+    if (!strcmp(mode, "fsecx")) {   /* the parent's PAGE_EXECUTE_READWRITE pagefile section: its protection here (review 240 M1) */
+        HANDLE s = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, L"TitaniaExecSection");
+        if (!s) return 180;
+        void *x = MapViewOfFile(s, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, 0, 0);
+        if (!x) return 181;
+        HANDLE c = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READONLY, 0, 4096, L"TitaniaExecSection");
+        if (!c || GetLastError() != ERROR_ALREADY_EXISTS) return 182;
+        char *w = (char *)MapViewOfFile(c, FILE_MAP_WRITE, 0, 0, 0);
+        if (!w) return 183;
+        w[0] = 'X';
+        UnmapViewOfFile(w); UnmapViewOfFile(x); CloseHandle(c); CloseHandle(s);
+        return 0;
+    }
+    if (!strcmp(mode, "fsectype")) {   /* the parent's event and file section: one name, one type, across processes */
+        SetLastError(0xdeadbeef);
+        if (OpenFileMappingW(FILE_MAP_READ, FALSE, L"TitaniaFsecEvent") || GetLastError() != ERROR_INVALID_HANDLE) return 190;
+        SetLastError(0xdeadbeef);
+        if (CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, L"TitaniaFsecEvent") || GetLastError() != ERROR_INVALID_HANDLE) return 191;
+        SetLastError(0xdeadbeef);
+        if (OpenEventW(SYNCHRONIZE, FALSE, L"TitaniaFileSection") || GetLastError() != ERROR_INVALID_HANDLE) return 192;
+        SetLastError(0xdeadbeef);
+        if (CreateEventW(NULL, TRUE, FALSE, L"TitaniaFileSection") || GetLastError() != ERROR_INVALID_HANDLE) return 193;
         return 0;
     }
     if (!strcmp(mode, "hammer")) { int r = die_hammer(); return r; }
@@ -816,11 +885,20 @@ static void test_inherited_name(void)
     HANDLE quit = CreateEventW(NULL, TRUE, FALSE, L"TitaniaHeirQuit");
     HANDLE m = CreateMutexW(&inh, FALSE, L"TitaniaHeirMutex");
     HANDLE x = CreateFileMappingW(INVALID_HANDLE_VALUE, &inh, PAGE_READWRITE, 0, 4096, L"TitaniaHeirSection");
-    CHECK(quit && m && x);
-    if (!quit || !m || !x) return;
+    /* a file-backed one too: the heir gets the file and a hold on the name of its own (bug: file-backed sections kept
+     * their name process-private) */
+    WCHAR tmp[MAX_PATH], fn[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp); GetTempFileNameW(tmp, L"fsh", 0, fn);
+    HANDLE f = CreateFileW(fn, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    DWORD n = 0;
+    CHECK(f != INVALID_HANDLE_VALUE && WriteFile(f, "heir", 5, &n, NULL) && n == 5);
+    HANDLE fx = CreateFileMappingW(f, &inh, PAGE_READWRITE, 0, 0, L"TitaniaHeirFileSection");
+    CloseHandle(f);   /* (deleted now: reached by its inode, not its path) */
+    CHECK(quit && m && x && fx);
+    if (!quit || !m || !x || !fx) return;
     DWORD heir = run("heir", TRUE, NULL, 0);
     CHECK(heir != 0xDEAD);
-    CloseHandle(m); CloseHandle(x);   /* our last handles: the heir's keep the names */
+    CloseHandle(m); CloseHandle(x); CloseHandle(fx);   /* our last handles: the heir's keep the names */
     DWORD probe = finish(run("heirprobe", FALSE, NULL, 0));
     printf("inherited name: probe %lu\n", probe);
     CHECK(probe == 0);
@@ -829,7 +907,165 @@ static void test_inherited_name(void)
     SetLastError(0);   /* now nobody holds them: the names are gone */
     CHECK(!OpenMutexW(SYNCHRONIZE, FALSE, L"TitaniaHeirMutex") && GetLastError() == ERROR_FILE_NOT_FOUND);
     CHECK(!OpenFileMappingW(FILE_MAP_READ, FALSE, L"TitaniaHeirSection") && GetLastError() == ERROR_FILE_NOT_FOUND);
+    SetLastError(0);
+    CHECK(!OpenFileMappingW(FILE_MAP_READ, FALSE, L"TitaniaHeirFileSection") && GetLastError() == ERROR_FILE_NOT_FOUND);
     CloseHandle(quit);
+}
+/* ---- named sections of files (topic 244) ----
+ * Bug: CreateFileMapping(file, ..., name) made a section private to its process: OpenFileMapping failed even there, and
+ * another process could not open it. Now the name is in the shared namespace like a pagefile section's; the other
+ * process maps the same file (its page cache: views see each other's writes). Titania's namespace holds are flocks on
+ * its own files, never on the program's: /proc/locks shows no lock on the file. */
+static BOOL inode_locked(HANDLE f)
+{
+    BY_HANDLE_FILE_INFORMATION fi;
+    if (!GetFileInformationByHandle(f, &fi)) return TRUE;
+    unsigned long long ino = ((unsigned long long)fi.nFileIndexHigh << 32) | fi.nFileIndexLow;
+    HANDLE l = CreateFileA("Z:\\proc\\locks", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    if (l == INVALID_HANDLE_VALUE) { printf("no /proc/locks (%lu)\n", GetLastError()); return TRUE; }
+    static char buf[1 << 18];
+    DWORD n = 0, tot = 0;
+    while (tot < sizeof buf - 1 && ReadFile(l, buf + tot, sizeof buf - 1 - tot, &n, NULL) && n) tot += n;
+    buf[tot] = 0; CloseHandle(l);
+    for (char *line = buf; line && *line;) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = 0;
+        /* "1: FLOCK  ADVISORY  WRITE 4242 00:1f:12345 0 EOF": the inode is the device token's third part */
+        for (char *t = strtok(line, " "); t; t = strtok(NULL, " ")) {
+            char *c1 = strchr(t, ':'), *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+            if (c1 && c2 && c1 != t && !strchr(c2 + 1, ':') && c2[1] && strtoull(c2 + 1, NULL, 10) == ino) return TRUE;
+        }
+        line = nl ? nl + 1 : NULL;
+    }
+    return FALSE;
+}
+static void test_file_sections(void)
+{
+    WCHAR tmp[MAX_PATH], fn[MAX_PATH], fro[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp); GetTempFileNameW(tmp, L"fsc", 0, fn); GetTempFileNameW(tmp, L"fsr", 0, fro);
+    HANDLE f = CreateFileW(fn, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    if (f == INVALID_HANDLE_VALUE) return;
+    SetFilePointer(f, 0x2000, NULL, FILE_BEGIN); SetEndOfFile(f);
+    /* bad names: no section */
+    SetLastError(0xdeadbeef);
+    CHECK(!OpenFileMappingW(FILE_MAP_READ, FALSE, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!OpenFileMappingW(FILE_MAP_READ, FALSE, L"") && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!OpenFileMappingW(FILE_MAP_READ, FALSE, L"TitaniaFileSection") && GetLastError() == ERROR_FILE_NOT_FOUND);
+    /* a size past the file grows it (PAGE_READWRITE): 0x3000 */
+    SetLastError(0xdeadbeef);
+    HANDLE s = CreateFileMappingW(f, NULL, PAGE_READWRITE, 0, 0x3000, L"Local\\TitaniaFileSection");
+    CHECK(s && GetLastError() == ERROR_SUCCESS);
+    if (!s) { CloseHandle(f); return; }
+    CHECK(GetFileSize(f, NULL) == 0x3000);
+    char *p = (char *)MapViewOfFile(s, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    CHECK(p != NULL);
+    if (!p) { CloseHandle(s); CloseHandle(f); return; }
+    strcpy(p, "hello");
+    /* the same process: OpenFileMapping finds it (the same data); a second creator gets it, whatever its file and size */
+    HANDLE o = OpenFileMappingW(FILE_MAP_READ, FALSE, L"TitaniaFileSection");
+    const char *q = o ? (const char *)MapViewOfFile(o, FILE_MAP_READ, 0, 0, 0) : NULL;
+    CHECK(q && q != p && !strcmp(q, "hello"));
+    p[0x2FFF] = 'e';
+    CHECK(q && q[0x2FFF] == 'e');   /* the last byte of the section, written through the other view */
+    SetLastError(0xdeadbeef);
+    HANDLE s2 = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x1000, L"Global\\TitaniaFileSection");
+    CHECK(s2 && GetLastError() == ERROR_ALREADY_EXISTS);
+    char *p2 = s2 ? (char *)MapViewOfFile(s2, FILE_MAP_WRITE, 0, 0, 0x3000) : NULL;   /* its size is the section's */
+    CHECK(p2 && !strcmp(p2, "hello"));
+    if (p2) UnmapViewOfFile(p2);
+    CloseHandle(s2);
+    /* one name, one type (in this process) */
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, L"TitaniaFsecEvent");
+    CHECK(ev != NULL);
+    SetLastError(0xdeadbeef);
+    CHECK(!CreateEventW(NULL, TRUE, FALSE, L"TitaniaFileSection") && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!CreateFileMappingW(f, NULL, PAGE_READWRITE, 0, 0, L"TitaniaFsecEvent") && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!OpenFileMappingW(FILE_MAP_READ, FALSE, L"TitaniaFsecEvent") && GetLastError() == ERROR_INVALID_HANDLE);
+    /* ... and across processes */
+    DWORD c = finish(run("fsectype", FALSE, NULL, 0));
+    if (c) printf("fsectype child exit %lu\n", c);
+    CHECK(c == 0);
+    CloseHandle(ev);
+    /* another process: our data there, its writes here, both ways while both map it */
+    HANDLE ch = (HANDLE)(ULONG_PTR)run("fsec", FALSE, NULL, 0);
+    CHECK(ch != (HANDLE)0xDEAD);
+    for (int i = 0; i < 1000 && strcmp(p + 64, "world"); i++) Sleep(10);
+    CHECK(!strcmp(p + 64, "world"));
+    CHECK(!inode_locked(f));   /* the file of a section another process holds: no lock of ours on it */
+    p[128] = '!';
+    c = finish((DWORD)(ULONG_PTR)ch);
+    if (c) printf("fsec child exit %lu\n", c);
+    CHECK(c == 0);
+    CHECK(p[200] == 'w');   /* its second creator's writable view */
+    /* the file has the data (the page cache of the one inode) */
+    char rb[8] = { 0 }; DWORD n = 0;
+    SetFilePointer(f, 64, NULL, FILE_BEGIN);
+    CHECK(ReadFile(f, rb, 6, &n, NULL) && n == 6 && !strcmp(rb, "world"));
+    /* the name goes with the last handle, the views stay (Windows; Wine's virtual.c tests) */
+    UnmapViewOfFile(q); CloseHandle(o);
+    CloseHandle(s);
+    SetLastError(0xdeadbeef);
+    CHECK(!OpenFileMappingW(FILE_MAP_READ, FALSE, L"TitaniaFileSection") && GetLastError() == ERROR_FILE_NOT_FOUND);
+    CHECK(!strcmp(p, "hello") && p[0x2FFF] == 'e');
+    SetLastError(0xdeadbeef);   /* a new section of the name (bug check: no leftover of the old one) */
+    s = CreateFileMappingW(f, NULL, PAGE_READONLY, 0, 0x1000, L"TitaniaFileSection");
+    CHECK(s && GetLastError() == ERROR_SUCCESS);
+    SetLastError(0xdeadbeef);
+    CHECK(s && !MapViewOfFile(s, FILE_MAP_WRITE, 0, 0, 0) && GetLastError() == ERROR_ACCESS_DENIED);   /* its own protection */
+    CloseHandle(s);
+    UnmapViewOfFile(p);
+    CHECK(!inode_locked(f));
+    CloseHandle(f);
+    /* a read-only file and section in another process: no writable or executable views, copy-on-write ones stay private */
+    HANDLE w = CreateFileW(fro, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(w != INVALID_HANDLE_VALUE && WriteFile(w, "readonly", 9, &n, NULL));
+    CloseHandle(w);
+    HANDLE r = CreateFileW(fro, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    SetLastError(0xdeadbeef);
+    CHECK(!CreateFileMappingW(r, NULL, PAGE_READWRITE, 0, 0, L"TitaniaFileSectionRO") && GetLastError() == ERROR_ACCESS_DENIED);   /* (and no name left behind) */
+    SetLastError(0xdeadbeef);
+    CHECK(!OpenFileMappingW(FILE_MAP_READ, FALSE, L"TitaniaFileSectionRO") && GetLastError() == ERROR_FILE_NOT_FOUND);
+    HANDLE rs = CreateFileMappingW(r, NULL, PAGE_READONLY, 0, 0, L"TitaniaFileSectionRO");
+    CHECK(rs != NULL);
+    CloseHandle(r);
+    c = finish(run("fsecro", FALSE, NULL, 0));
+    if (c) printf("fsecro child exit %lu\n", c);
+    CHECK(c == 0);
+    CloseHandle(rs);
+    DeleteFileW(fro);
+    /* a long name (hashed in the namespace) with spaces and slashes */
+    WCHAR longn[300];
+    for (int i = 0; i < 299; i++) longn[i] = i % 7 == 3 ? L' ' : i % 11 == 5 ? L'/' : L'a' + i % 26;
+    longn[299] = 0;
+    GetTempFileNameW(tmp, L"fsl", 0, fn);
+    f = CreateFileW(fn, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    SetLastError(0xdeadbeef);   /* an empty file without a size: ERROR_FILE_INVALID, the name stays free */
+    CHECK(!CreateFileMappingW(f, NULL, PAGE_READWRITE, 0, 0, longn) && GetLastError() == ERROR_FILE_INVALID);
+    SetLastError(0xdeadbeef);
+    CHECK(!OpenFileMappingW(FILE_MAP_READ, FALSE, longn) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    s = CreateFileMappingW(f, NULL, PAGE_READWRITE, 0, 1, longn);   /* one byte */
+    o = OpenFileMappingW(FILE_MAP_WRITE, FALSE, longn);
+    CHECK(s && o);
+    p = o ? (char *)MapViewOfFile(o, FILE_MAP_WRITE, 0, 0, 0) : NULL;
+    CHECK(p != NULL);
+    if (p) { p[0] = 'z'; UnmapViewOfFile(p); }
+    CloseHandle(o); CloseHandle(s); CloseHandle(f);
+    /* PAGE_EXECUTE_READWRITE pagefile section: another process maps it executable, and a second creator with
+     * PAGE_READONLY gets it writable (review 240 M1: the opener's and the second creator's protections were taken) */
+    HANDLE xs = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE, 0, 4096, L"TitaniaExecSection");
+    CHECK(xs != NULL);
+    c = finish(run("fsecx", FALSE, NULL, 0));
+    if (c) printf("fsecx child exit %lu\n", c);
+    CHECK(c == 0);
+    p = xs ? (char *)MapViewOfFile(xs, FILE_MAP_READ, 0, 0, 0) : NULL;
+    CHECK(p && p[0] == 'X');
+    if (p) UnmapViewOfFile(p);
+    CloseHandle(xs);
 }
 static void test_many_shared(void)
 {
@@ -931,6 +1167,7 @@ int main(int argc, char **argv)
         test_timer_rundown();
         test_timer_lag();
         test_inherited_name();
+        test_file_sections();
         int rc = xt_a("", TRUE);   /* timers and a private namespace with a child of this architecture */
         if (rc) printf("timers: %d\n", rc);
         CHECK(rc == 0);

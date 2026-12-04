@@ -151,6 +151,38 @@ bool image_view_take(const void *p, size_t *size)
 }
 } // namespace
 
+/* named sections: one object per process and name (a second Create or an Open in the process gets it), shared with
+ * other processes through the namespace (shobj.cpp), pagefile- and file-backed alike, with the creator's size and
+ * protection (bug: file-backed ones stayed private to their process, OpenFileMapping did not find them even there; an
+ * opener took PAGE_READWRITE whatever the section's protection, a second creator its own: views the section allows
+ * failed, review 240 M1). A name of another type: ERROR_INVALID_HANDLE. */
+static tt_object *section_object(const tt_named_sec &s, DWORD prot, char *name)
+{
+    tt_object *o = tt_object_new(TT_OBJ_MAPPING);
+    o->u.mapping.fd = s.fd; o->u.mapping.size = s.size; o->u.mapping.prot = prot;
+    if (s.hold >= 0) { o->u.mapping.hold = s.hold; o->u.mapping.slot = s.slot; o->u.mapping.held = true; }
+    o->name = name; tt_named_register(o);
+    return o;
+}
+static HANDLE named_section(const char *nm, char *pn, int file_fd, uint64_t size, DWORD prot, void *sa)
+{
+    if (tt_object *ex = tt_named_lookup(nm)) {
+        free(pn);
+        if (ex->type != TT_OBJ_MAPPING) { tt_object_release(ex); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+        HANDLE h = tt_handle_alloc_sa(ex, sa);   /* (takes the reference) */
+        if (h) tt_set_last_error(ERROR_ALREADY_EXISTS);
+        else tt_object_release(ex);
+        return h;
+    }
+    tt_named_sec s; DWORD err = 0;
+    if (!tt_named_section_open(nm, file_fd, size, prot, true, &s, &err)) { free(pn); tt_set_last_error(err); return NULL; }
+    tt_object *o = section_object(s, s.existed ? s.prot : prot, pn ? pn : strdup(nm));
+    if (!s.existed) tt_object_created(o, sa);
+    HANDLE h = tt_handle_alloc_sa(o, sa);
+    if (h) tt_set_last_error(s.existed ? ERROR_ALREADY_EXISTS : 0);
+    else tt_object_release(o);
+    return h;
+}
 WINAPI HANDLE tt_file::u8_CreateFileMapping(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name)
 {
     if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return NULL; }
@@ -188,32 +220,25 @@ WINAPI HANDLE tt_file::u8_CreateFileMapping(HANDLE file, void *sa, DWORD prot, D
     }
     uint64_t size = ((uint64_t)hi << 32) | lo;
     int fd;
-    bool existed = false;
-    if (file == INVALID_HANDLE_VALUE && name && *name) {   /* named pagefile section: shared with other processes */
-        DWORD err = 0; uint64_t real = 0;
-        char *pn = tt_pns_translate(name, &err);   /* "alias\\name" in a private namespace */
+    char *pn = NULL;   /* "alias\\name" in a private namespace: the shared name */
+    const char *nm = NULL;
+    if (name && *name) {
+        DWORD err = 0;
+        pn = tt_pns_translate(name, &err);
         if (err) { tt_set_last_error(err); return NULL; }
-        fd = tt_named_section(pn ? pn : name, size, true, &existed, &real, &err);
-        if (fd < 0) { free(pn); tt_set_last_error(err); return NULL; }
-        size = real;
-        tt_object *o = tt_object_new(TT_OBJ_MAPPING);
-        o->u.mapping.fd = fd; o->u.mapping.size = size; o->u.mapping.prot = prot;
-        o->name = pn ? pn : strdup(name); tt_named_register(o);
-        if (!existed) tt_object_created(o, sa);
-        HANDLE h = tt_handle_alloc_sa(o, sa);
-        tt_set_last_error(existed ? ERROR_ALREADY_EXISTS : 0);
-        return h;
+        nm = pn ? pn : name;
     }
+    if (file == INVALID_HANDLE_VALUE && nm) return named_section(nm, pn, -1, size, prot, sa);   /* shared with other processes */
     if (file == INVALID_HANDLE_VALUE) {
-        if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+        if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); free(pn); return NULL; }
         fd = memfd_create("titania-mapping", MFD_CLOEXEC);
-        if (fd < 0 || ftruncate(fd, (off_t)size) != 0) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); if (fd >= 0) close(fd); return NULL; }
+        if (fd < 0 || ftruncate(fd, (off_t)size) != 0) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); if (fd >= 0) close(fd); free(pn); return NULL; }
     } else {
         tt::Ref f = tt::handle(file, TT_OBJ_FILE);
-        if (!f) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+        if (!f) { tt_set_last_error(ERROR_INVALID_HANDLE); free(pn); return NULL; }
         /* no host file behind the handle (a disk or volume device, diskdev.cpp: opened without data access): as a
          * section on a handle without FILE_READ_DATA (bug, review 136 L2: dup(-1), a mapping whose views failed) */
-        if (f->u.file.fd < 0) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
+        if (f->u.file.fd < 0) { tt_set_last_error(ERROR_ACCESS_DENIED); free(pn); return NULL; }
         /* the protection needs the handle's rights: read for all, write for the read-write ones, execute for the
          * executable ones (bug: a read-only handle made a PAGE_READWRITE section whose views then failed) */
         {
@@ -223,20 +248,20 @@ WINAPI HANDLE tt_file::u8_CreateFileMapping(HANDLE file, void *sa, DWORD prot, D
             if (page == 0x04 || page == 0x40) need |= 0x2 /* FILE_WRITE_DATA */;
             if (page >= 0x20) need |= 0x20 /* FILE_EXECUTE */;
             int fl = fcntl(f->u.file.fd, F_GETFL);
-            if ((a && (a & need) != need) || ((need & 0x2) && fl >= 0 && (fl & O_ACCMODE) == O_RDONLY)) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
+            if ((a && (a & need) != need) || ((need & 0x2) && fl >= 0 && (fl & O_ACCMODE) == O_RDONLY)) { tt_set_last_error(ERROR_ACCESS_DENIED); free(pn); return NULL; }
         }
         struct stat st;
-        if (fstat(f->u.file.fd, &st)) { tt_set_last_error(tt_errno_to_win(errno)); return NULL; }
+        if (fstat(f->u.file.fd, &st)) { tt_set_last_error(tt_errno_to_win(errno)); free(pn); return NULL; }
         /* an empty file without a size: ERROR_FILE_INVALID (STATUS_MAPPED_FILE_SIZE_ZERO); a size beyond the file on a
          * section that cannot grow it (only PAGE_READWRITE/PAGE_EXECUTE_READWRITE do): ERROR_NOT_ENOUGH_MEMORY
          * (STATUS_SECTION_TOO_BIG), as NtCreateSection (ntdll_vm.cpp). Bug: both made a section, the first one whose
          * every view failed, the second one whose views past the end of the file took the program down (SIGBUS)
          * when touched. */
         bool grows = (prot & 0xFF) == 0x04 || (prot & 0xFF) == 0x40;
-        if (!size && !st.st_size) { tt_set_last_error(1006 /* ERROR_FILE_INVALID */); return NULL; }
-        if (size > (uint64_t)st.st_size && !grows) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+        if (!size && !st.st_size) { tt_set_last_error(1006 /* ERROR_FILE_INVALID */); free(pn); return NULL; }
+        if (size > (uint64_t)st.st_size && !grows) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); free(pn); return NULL; }
         fd = dup(f->u.file.fd);
-        if (fd < 0) { tt_set_last_error(tt_errno_to_win(errno)); return NULL; }
+        if (fd < 0) { tt_set_last_error(tt_errno_to_win(errno)); free(pn); return NULL; }
         if (!size) size = st.st_size;
         else if (size > (uint64_t)st.st_size && ftruncate(fd, (off_t)size)) {
             /* growing the file through a handle without write access: ERROR_ACCESS_DENIED, as Windows (bug: the
@@ -244,28 +269,42 @@ WINAPI HANDLE tt_file::u8_CreateFileMapping(HANDLE file, void *sa, DWORD prot, D
             int e = errno;
             close(fd);
             tt_set_last_error(e == EBADF || e == EINVAL ? ERROR_ACCESS_DENIED : tt_errno_to_win(e));
+            free(pn);
             return NULL;
         }
+    }
+    if (nm) {   /* a named section of the file: other processes reach the same file (shobj.cpp) */
+        HANDLE h = named_section(nm, pn, fd, size, prot, sa);
+        close(fd);
+        return h;
     }
     tt_object *o = tt_object_new(TT_OBJ_MAPPING);
     o->u.mapping.fd = fd; o->u.mapping.size = size; o->u.mapping.prot = prot;
     tt_object_created(o, sa);
     tt_set_last_error(0);
-    return tt_handle_alloc_sa(o, sa);   /* file-backed sections keep any name process-private */
+    return tt_handle_alloc_sa(o, sa);
 }
 WINAPI HANDLE tt_file::u8_OpenFileMapping(DWORD access, BOOL inherit, LPCSTR name)
 {
-    (void)access;
     if (!name || !*name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    bool existed; uint64_t size = 0; DWORD err = 0;
+    DWORD err = 0;
     char *pn = tt_pns_translate(name, &err);
     if (err) { tt_set_last_error(err); return NULL; }
-    int fd = tt_named_section(pn ? pn : name, 0, false, &existed, &size, &err);
-    if (fd < 0) { free(pn); tt_set_last_error(err); return NULL; }
-    tt_object *o = tt_object_new(TT_OBJ_MAPPING);
-    o->u.mapping.fd = fd; o->u.mapping.size = size; o->u.mapping.prot = 0x04;
-    o->name = pn ? pn : strdup(name); tt_named_register(o);
-    HANDLE h = tt_handle_alloc(o);
+    const char *nm = pn ? pn : name;
+    HANDLE h;
+    if (tt_object *ex = tt_named_lookup(nm)) {   /* ours: the same object (another type: ERROR_INVALID_HANDLE) */
+        free(pn);
+        if (ex->type != TT_OBJ_MAPPING) { tt_object_release(ex); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+        h = tt_handle_alloc(ex);   /* (takes the reference) */
+        if (!h) tt_object_release(ex);
+    } else {
+        tt_named_sec s;
+        if (!tt_named_section_open(nm, -1, 0, 0, false, &s, &err)) { free(pn); tt_set_last_error(err); return NULL; }
+        tt_object *o = section_object(s, s.prot, pn ? pn : strdup(name));
+        h = tt_handle_alloc(o);
+        if (!h) tt_object_release(o);
+    }
+    if (!h) return NULL;
     if (inherit) tt_handle_set_flags(h, 1, 1);
     tt_handle_set_access(h, tt_section_access(access));
     return h;

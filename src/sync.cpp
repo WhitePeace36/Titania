@@ -76,9 +76,10 @@ static void named_unregister(tt_object *o);
 static void name_last_close(tt_object *o)
 {
     if (__atomic_exchange_n(&o->name_released, true, __ATOMIC_ACQ_REL)) return;
-    named_unregister(o);
+    if (o->name) named_unregister(o);
     if (o->sh) tt_shobj_unname(o);
-    if (o->type == TT_OBJ_MAPPING && o->u.mapping.fd >= 0) { extern void tt_named_section_release(int fd, const char *name); tt_named_section_release(o->u.mapping.fd, o->name); }
+    if (o->type == TT_OBJ_MAPPING && o->u.mapping.held) tt_named_section_unhold(o->u.mapping.hold, o->u.mapping.slot, o->name);   /* file-backed */
+    else if (o->type == TT_OBJ_MAPPING && o->u.mapping.fd >= 0 && o->name) { extern void tt_named_section_release(int fd, const char *name); tt_named_section_release(o->u.mapping.fd, o->name); }
 }
 static void object_destroy(tt_object *o)
 {
@@ -164,7 +165,7 @@ bool tt_handle_close_if(HANDLE h, tt_object *expect)
     if (__atomic_sub_fetch(&o->handles, 1, __ATOMIC_ACQ_REL) == 0) {
         if (o->type == TT_OBJ_FILE || o->type == TT_OBJ_SOCKET) tt_io_last_close(o);
         else if (o->type == TT_OBJ_IOCP) tt_iocp_last_close(o);
-        if (o->name) name_last_close(o);
+        if (o->name || (o->type == TT_OBJ_MAPPING && o->u.mapping.held)) name_last_close(o);   /* (an inherited named section: no name, a hold) */
     }
     tt_object_release(o);
     return true;

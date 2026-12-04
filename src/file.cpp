@@ -30,7 +30,11 @@ void tt_file_object_destroy(tt_object *o)
         free(o->u.find.dirpath); free(o->u.find.pattern);
     } else if (o->type == TT_OBJ_MAPPING) {
         extern void tt_named_section_release(int fd, const char *name);
-        if (o->u.mapping.fd >= 0 && o->name && !o->name_released) tt_named_section_release(o->u.mapping.fd, o->name);   /* named sections only carry a name */
+        if (o->u.mapping.held) {   /* a file-backed named section: its hold */
+            if (!o->name_released) tt_named_section_unhold(o->u.mapping.hold, o->u.mapping.slot, o->name);
+            close(o->u.mapping.hold);
+        }
+        else if (o->u.mapping.fd >= 0 && o->name && !o->name_released) tt_named_section_release(o->u.mapping.fd, o->name);   /* named sections only carry a name */
         if (o->u.mapping.fd >= 0) close(o->u.mapping.fd);
     }
 }

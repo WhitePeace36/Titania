@@ -378,8 +378,8 @@ static WINAPI NTSTATUS tt_NtCreateSectionEx(HANDLE *out, DWORD access, const OA 
         API(cfmi, "kernel32", CreateFileMappingW, HANDLE (WINAPI *CreateFileMappingW_t)(HANDLE, void *, DWORD, DWORD, DWORD, const WCHAR *));
         KeepLastError keep;
         SA isa = { sizeof isa, oa ? oa->SecurityDescriptor : NULL, oa && (oa->Attributes & OBJ_INHERIT) };
-        /* the loader's PAGE_EXECUTE (and PAGE_NOACCESS) are fine here; CreateFileMapping takes neither */
-        ULONG kprot = prot == 0x10 ? 0x20 : prot == 0x01 ? 0x02 : prot;
+        /* the loader's PAGE_EXECUTE is fine here; CreateFileMapping does not take it */
+        ULONG kprot = prot == 0x10 ? 0x20 : prot;   /* (valid_section_prot refuses PAGE_NOACCESS) */
         HANDLE h = cfmi(file, &isa, kprot | SEC_IMAGE, 0, 0, in.empty() ? NULL : (const WCHAR *)in.c_str());
         if (!h) {
             DWORD e = tt_get_last_error();
@@ -391,6 +391,8 @@ static WINAPI NTSTATUS tt_NtCreateSectionEx(HANDLE *out, DWORD access, const OA 
         *out = h;
         return ST_SUCCESS;
     }
+    /* PAGE_EXECUTE: the loader's image sections only (bug, review 240 L1: kernel32 refused it, STATUS_INVALID_PARAMETER) */
+    if (prot == 0x10) return ST_INVALID_PAGE_PROTECTION;
     uint64_t size = max ? (uint64_t)max->QuadPart : 0;
     if (max && max->QuadPart < 0) return ST_INVALID_PARAMETER;
     if (file) {

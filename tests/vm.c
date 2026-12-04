@@ -1357,6 +1357,34 @@ static void test_mapping_flags(void)
     }
 }
 
+/* a named section opened again keeps its creator's protection (review 240 M1: OpenFileMapping took PAGE_READWRITE, a
+ * second CreateFileMapping its own protection, and views the section allows failed) */
+static void test_named_prot(void)
+{
+    HANDLE x = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE, 0, 0x1000, L"tt_vm_named_prot_x");
+    CHECK(x != NULL);
+    HANDLE o = OpenFileMappingW(FILE_MAP_ALL_ACCESS | FILE_MAP_EXECUTE, FALSE, L"tt_vm_named_prot_x");
+    void *v = o ? MapViewOfFile(o, FILE_MAP_EXECUTE | FILE_MAP_READ, 0, 0, 0) : NULL;
+    CHECK(v != NULL);
+    if (v) UnmapViewOfFile(v);
+    CloseHandle(o); CloseHandle(x);
+    HANDLE rw = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x1000, L"tt_vm_named_prot_rw");
+    SetLastError(0xdeadbeef);
+    HANDLE ro = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READONLY, 0, 0x1000, L"tt_vm_named_prot_rw");
+    CHECK(rw && ro && GetLastError() == ERROR_ALREADY_EXISTS);
+    char *w = ro ? (char *)MapViewOfFile(ro, FILE_MAP_WRITE, 0, 0, 0) : NULL;
+    CHECK(w != NULL);
+    if (w) { w[0] = 1; UnmapViewOfFile(w); }
+    SetLastError(0xdeadbeef);   /* not an executable section, opened or created again */
+    CHECK(ro && !MapViewOfFile(ro, FILE_MAP_EXECUTE | FILE_MAP_READ, 0, 0, 0) && GetLastError() == ERROR_ACCESS_DENIED);
+    CloseHandle(ro); CloseHandle(rw);
+    HANDLE r = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READONLY, 0, 0x1000, L"tt_vm_named_prot_r");
+    HANDLE o2 = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, L"tt_vm_named_prot_r");
+    SetLastError(0xdeadbeef);   /* a PAGE_READONLY section: no writable view through an all-access handle */
+    CHECK(r && o2 && !MapViewOfFile(o2, FILE_MAP_WRITE, 0, 0, 0) && GetLastError() == ERROR_ACCESS_DENIED);
+    CloseHandle(o2); CloseHandle(r);
+}
+
 int main(int argc, char **argv)
 {
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
@@ -1380,6 +1408,7 @@ int main(int argc, char **argv)
     test_mapping_edges();
     test_protect_values();
     test_mapping_flags();
+    test_named_prot();
     test_stack_overflow(argv[0]);
     printf(fails ? "VM FAILED (%d)\n" : "VM OK\n", fails);
     return fails != 0;

@@ -16,8 +16,8 @@
  * Named objects: every process holding one keeps a shared flock on its file. A file nobody holds
  * (left behind by a crash) is recognised by a successful exclusive lock and reinitialised, so
  * single-instance checks (CreateMutex + ERROR_ALREADY_EXISTS) stay right after crashes. The last
- * holder removes the file. Named pagefile sections (CreateFileMapping with a name) use the same
- * directory and rules.
+ * holder removes the file. Named sections (CreateFileMapping with a name, pagefile- or file-backed) use the
+ * same directory and rules ("named sections" below).
  */
 #include "titania.h"
 #include <errno.h>
@@ -25,6 +25,8 @@
 #include <link.h>
 #include <signal.h>
 #include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/xattr.h>
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/stat.h>
@@ -551,6 +553,16 @@ void tt_shobj_destroy(tt_object *o)
     delete s;
 }
 
+/* the namespace file of path is in use (another kind of object holds the name): one name has one type */
+static bool ns_held(const std::string &path)
+{
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    bool held = flock(fd, LOCK_EX | LOCK_NB) != 0;
+    if (!held) flock(fd, LOCK_UN);
+    close(fd);
+    return held;
+}
 /* The exclusive flock a creator holds while it initialises a namespace file is a lock of Titania's like any
  * mutex: creating or opening a named object is a no-suspend region. (A thread stopped by SuspendThread between
  * ns_open and the downgrade blocked every other open of that name, in this process and in others.) */
@@ -572,7 +584,9 @@ tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, boo
     std::string path = ns_path("o.", name);
     bool fresh;
     int fd = ns_open(path, create, &fresh, err, page_ready);
+    if (fd < 0 && *err == ERROR_FILE_NOT_FOUND && ns_held(ns_path("s.", name))) *err = ERROR_INVALID_HANDLE;   /* a section's name */
     if (fd < 0) return NULL;
+    if (fresh && ns_held(ns_path("s.", name))) { ns_discard(fd, path); close(fd); *err = ERROR_INVALID_HANDLE; return NULL; }   /* a section's name */
     if (fresh && ftruncate(fd, PAGE_SIZE_)) { ns_discard(fd, path); close(fd); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     tt_shared_page *p = (tt_shared_page *)mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (p == MAP_FAILED) { if (fresh) ns_discard(fd, path); else ns_release(fd, path.c_str()); close(fd); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
@@ -598,24 +612,168 @@ tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, boo
     return o;
 }
 
-int tt_named_section(const char *name, uint64_t size, bool create, bool *existed, uint64_t *out_size, DWORD *err)
+/* ---- named sections ----
+ * A pagefile-backed section is its namespace file "s.<name>" itself: the data, its creator's protection in an xattr
+ * (bug, review 240 M1: an opener took PAGE_READWRITE, a second creator its own protection, and views the section
+ * allows failed). A file-backed section cannot be: the holds are flocks, and Titania never locks or changes the
+ * user's file for its bookkeeping (bug: such a section kept its name process-private, OpenFileMapping failed even in
+ * the creating process). Its namespace file is a record instead, marked by mode 0640 (a pagefile section's is 0600):
+ * the section's size and protection, the file's device and inode, and its holders (pid + that process's descriptor
+ * of the file). An opener in another process reopens the file through a holder's /proc/<pid>/fd/<n>, checked against
+ * the recorded inode (a reused pid): MAP_SHARED views of one inode share its page cache, so views in all processes
+ * see each other's writes, as on Windows. Every process with a handle keeps an entry while it holds the name; the
+ * name goes with the last handle (views keep the data, not the name: Windows). */
+namespace {
+constexpr uint32_t FSEC_MAGIC = 0x31534654;   /* "TFS1" */
+constexpr unsigned FSEC_SLOTS = (PAGE_SIZE_ - 32) / 8;
+struct fsec_page { uint32_t magic, prot; uint64_t size, dev, ino; uint64_t slot[FSEC_SLOTS]; };   /* slot: pid << 32 | fd, 0 free */
+static_assert(sizeof(fsec_page) <= PAGE_SIZE_, "record page");
+constexpr mode_t FSEC_MODE = 0640;
+const char PROT_XATTR[] = "user.titania.prot";
+bool is_fsec(int fd) { struct stat st; return !fstat(fd, &st) && (st.st_mode & 0777) == FSEC_MODE; }
+bool writable_prot(DWORD prot) { return (prot & 0xFF) == 0x04 || (prot & 0xFF) == 0x40; }
+/* our entry in a record: its index + 1, 0 when the list is full (others then cannot reach the file through us) */
+int fsec_add(int nsfd, int data)
+{
+    fsec_page *p = (fsec_page *)mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, nsfd, 0);
+    if (p == MAP_FAILED) return 0;
+    uint64_t v = (uint64_t)(uint32_t)getpid() << 32 | (uint32_t)data;
+    int r = 0;
+    for (unsigned i = 0; i < FSEC_SLOTS && !r; i++) {
+        uint64_t z = 0;
+        if (__atomic_compare_exchange_n(&p->slot[i], &z, v, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) r = (int)i + 1;
+    }
+    munmap(p, PAGE_SIZE_);
+    return r;
+}
+/* the file through a holder: a new open of the same inode (read-write for a writable section). Not by its path: it
+ * may be renamed or deleted (FILE_FLAG_DELETE_ON_CLOSE temporary files are a common backing). */
+int fsec_reach(const fsec_page &h, DWORD *err)
+{
+    int mode = writable_prot(h.prot) ? O_RDWR : O_RDONLY;
+    bool denied = false;
+    pid_t self = getpid();
+    for (unsigned i = 0; i < FSEC_SLOTS; i++) {
+        uint64_t v = __atomic_load_n(&h.slot[i], __ATOMIC_RELAXED);
+        if (!v) continue;
+        pid_t pid = (pid_t)(v >> 32); int fd = (int)(uint32_t)v;
+        char p[64];
+        if (pid == self) snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
+        else snprintf(p, sizeof p, "/proc/%d/fd/%d", (int)pid, fd);
+        struct stat st;   /* the inode first: a reused pid's descriptor may be a FIFO, whose open would block */
+        if (stat(p, &st)) { denied |= errno == EACCES || errno == EPERM; continue; }
+        if (!S_ISREG(st.st_mode) || st.st_dev != (dev_t)h.dev || st.st_ino != (ino_t)h.ino) continue;
+        int d = open(p, mode | O_CLOEXEC | O_NOCTTY);
+        if (d < 0) { denied |= errno == EACCES || errno == EPERM || errno == EROFS; continue; }
+        if (!fstat(d, &st) && st.st_dev == (dev_t)h.dev && st.st_ino == (ino_t)h.ino) return d;
+        close(d);
+    }
+    *err = denied ? ERROR_ACCESS_DENIED : ERROR_FILE_NOT_FOUND;   /* (no holder left that we can reach) */
+    return -1;
+}
+}
+bool tt_named_section_open(const char *name, int file_fd, uint64_t size, DWORD prot, bool create, tt_named_sec *out, DWORD *err)
 {
     NoSuspend region;
-    *existed = false;
+    *out = { -1, -1, 0, 0, 0, false };
     std::string path = ns_path("s.", name);
     bool fresh;
     int fd = ns_open(path, create, &fresh, err, section_ready);
-    if (fd < 0) return -1;
+    if (fd < 0 && *err == ERROR_FILE_NOT_FOUND && ns_held(ns_path("o.", name))) *err = ERROR_INVALID_HANDLE;   /* another type's name */
+    if (fd < 0) return false;
     if (fresh) {
-        if (!size || ftruncate(fd, 0) || ftruncate(fd, (off_t)size)) { ns_discard(fd, path); close(fd); *err = size ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER; return -1; }
+        if (ns_held(ns_path("o.", name))) { ns_discard(fd, path); close(fd); *err = ERROR_INVALID_HANDLE; return false; }
+        if (file_fd < 0) {
+            if (!size || ftruncate(fd, 0) || ftruncate(fd, (off_t)size)) { ns_discard(fd, path); close(fd); *err = size ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER; return false; }
+            DWORD p = prot & 0xFF;
+            fsetxattr(fd, PROT_XATTR, &p, sizeof p, 0);   /* (no xattrs there: openers take PAGE_EXECUTE_READWRITE) */
+            flock(fd, LOCK_SH);
+            out->fd = fd; out->size = size; out->prot = prot;
+            return true;
+        }
+        struct stat st;
+        int data = fcntl(file_fd, F_DUPFD_CLOEXEC, 0);
+        void *m = data < 0 || fstat(data, &st) || ftruncate(fd, PAGE_SIZE_) ? MAP_FAILED : mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (m == MAP_FAILED) { if (data >= 0) close(data); ns_discard(fd, path); close(fd); *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+        fsec_page *p = (fsec_page *)m;
+        p->prot = prot; p->size = size; p->dev = (uint64_t)st.st_dev; p->ino = (uint64_t)st.st_ino;
+        __atomic_store_n(&p->magic, FSEC_MAGIC, __ATOMIC_RELEASE);
+        munmap(m, PAGE_SIZE_);
+        if (fchmod(fd, FSEC_MODE)) { close(data); ns_discard(fd, path); close(fd); *err = ERROR_ACCESS_DENIED; return false; }
+        out->slot = fsec_add(fd, data);
         flock(fd, LOCK_SH);
-        *out_size = size;
-    } else {
-        struct stat st; fstat(fd, &st);
-        *out_size = (uint64_t)st.st_size;
-        *existed = true;
+        out->fd = data; out->hold = fd; out->size = size; out->prot = prot;
+        return true;
     }
-    return fd;
+    out->existed = true;
+    if (!is_fsec(fd)) {   /* pagefile-backed */
+        struct stat st;
+        DWORD p = 0;
+        out->size = fstat(fd, &st) ? 0 : (uint64_t)st.st_size;
+        out->prot = fgetxattr(fd, PROT_XATTR, &p, sizeof p) == (ssize_t)sizeof p ? p : 0x40;
+        out->fd = fd;
+        return true;
+    }
+    fsec_page h;
+    int data = -1;
+    if (pread(fd, &h, sizeof h, 0) != (ssize_t)sizeof h || h.magic != FSEC_MAGIC) *err = ERROR_INVALID_HANDLE;
+    else data = fsec_reach(h, err);
+    if (data < 0) { ns_release(fd, path.c_str()); close(fd); return false; }
+    out->slot = fsec_add(fd, data);
+    out->fd = data; out->hold = fd; out->size = h.size; out->prot = h.prot;
+    return true;
+}
+void tt_named_section_unhold(int hold, int slot, const char *name)
+{
+    if (slot > 0) {
+        fsec_page *p = (fsec_page *)mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, hold, 0);
+        if (p != MAP_FAILED) {
+            uint64_t v = __atomic_load_n(&p->slot[slot - 1], __ATOMIC_ACQUIRE);
+            if ((pid_t)(v >> 32) == getpid()) __atomic_compare_exchange_n(&p->slot[slot - 1], &v, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+            munmap(p, PAGE_SIZE_);
+        }
+    }
+    std::string path = name ? ns_path("s.", name) : std::string();
+    ns_release(hold, name ? path.c_str() : NULL);   /* (the descriptor stays open until the object goes) */
+}
+/* both descriptors in flight on a socket of their own (in-flight descriptors live as long as the socket): the
+ * handle passing carries one descriptor per handle (spawn.cpp, hbroker.cpp) */
+int tt_named_section_bundle(int data_fd, int hold)
+{
+    extern int tt_ns_hold(int fd);
+    int h = tt_ns_hold(hold), sv[2] = { -1, -1 };
+    if (h < 0 || socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sv)) { if (h >= 0) close(h); return -1; }
+    int fds[2] = { data_fd, h };
+    char cbuf[CMSG_SPACE(sizeof fds)] = {}, b = 'S';
+    struct iovec iov = { &b, 1 };
+    struct msghdr m = {};
+    m.msg_iov = &iov; m.msg_iovlen = 1; m.msg_control = cbuf; m.msg_controllen = sizeof cbuf;
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof fds);
+    memcpy(CMSG_DATA(c), fds, sizeof fds);
+    ssize_t r = sendmsg(sv[0], &m, MSG_NOSIGNAL);
+    close(sv[0]); close(h);
+    if (r != 1) { close(sv[1]); return -1; }
+    return sv[1];
+}
+bool tt_named_section_unbundle(int sock, int *data_fd, int *hold, int *slot)
+{
+    int fds[2] = { -1, -1 };
+    char cbuf[CMSG_SPACE(sizeof fds)] = {}, b = 0;
+    struct iovec iov = { &b, 1 };
+    struct msghdr m = {};
+    m.msg_iov = &iov; m.msg_iovlen = 1; m.msg_control = cbuf; m.msg_controllen = sizeof cbuf;
+    ssize_t r = recvmsg(sock, &m, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+    close(sock);
+    struct cmsghdr *c = r == 1 ? CMSG_FIRSTHDR(&m) : NULL;
+    if (!c || c->cmsg_type != SCM_RIGHTS || c->cmsg_len != CMSG_LEN(sizeof fds)) {
+        if (c && c->cmsg_type == SCM_RIGHTS) { int n = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int)); for (int i = 0; i < n && i < 2; i++) { int x; memcpy(&x, CMSG_DATA(c) + i * sizeof(int), sizeof x); close(x); } }
+        return false;
+    }
+    memcpy(fds, CMSG_DATA(c), sizeof fds);
+    *data_fd = fds[0]; *hold = fds[1];
+    *slot = fsec_add(fds[1], fds[0]);
+    return true;
 }
 /* a hold of its own for another process (an inherited or duplicated handle of a named object or section): a new
  * open file description with its own shared lock. Bug: the export shared ours, so our ns_release (LOCK_UN) dropped
@@ -630,6 +788,7 @@ int tt_ns_hold(int fd)
     if (flock(n, LOCK_SH | LOCK_NB) || !ns_linked(n)) { close(n); return -1; }   /* (cannot block while we hold it) */
     return n;
 }
+/* a pagefile-backed named section's last handle (its namespace file is its data) */
 void tt_named_section_release(int fd, const char *name)
 {
     std::string path = ns_path("s.", name);

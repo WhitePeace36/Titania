@@ -645,7 +645,7 @@ typedef struct tt_object {
          * valid once ended */
         struct { tt_thread *t; struct tt_object *proc; DWORD tid, exit_code; bool ended, byid; uint16_t machine; int end_fd; uint32_t rsusp; void *rtoken; } thread;   /* rtoken: SetThreadToken on a child's primary thread (security.cpp); byid: any thread of another process by its id (machine: that process's) */
         struct { void *dir; char *dirpath; char *pattern; void *first; } find;
-        struct { int fd; uint64_t size; DWORD prot; } mapping;
+        struct { int fd; uint64_t size; DWORD prot; int hold, slot; bool held; } mapping;   /* held: a file-backed named section's name hold (hold, holder slot) */
         struct { int pidfd; pid_t pid, ppid; DWORD status; bool exited, peb_gave_up, setup_gave_up; struct tt_spawn_shared *shared; uint32_t job_id;
                  uint32_t ctrl_group; bool ctrl_console; struct tt_object *main_thread; struct tt_wpm_cache *wpm; } process;   /* spawn.cpp; ppid: the parent, taken while the process lived; ctrl_*: our child's console process group, attached to our console;
                  * main_thread: the primary thread's object while it waits for the process end to learn its exit code (the monitor's reference) */
@@ -708,8 +708,20 @@ tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, boo
  * (an unknown alias). tt_pns_prefix: a namespace handle's object -> the prefix of its objects' names (shobj.cpp) */
 char *tt_pns_translate(const char *name, DWORD *err);
 char *tt_pns_prefix(tt_object *o);
-/* named pagefile-backed sections: returns an fd (size from the creator) or -1 with *err */
-int tt_named_section(const char *name, uint64_t size, bool create, bool *existed, uint64_t *out_size, DWORD *err);
+/* named sections (shobj.cpp "named sections"), pagefile- and file-backed. file_fd >= 0 (with create): a section of
+ * that file (the caller's descriptor; the result's fd is the reachable copy of it, never the caller's); size/prot: the
+ * new section's. Any section already of that name is opened instead (out->existed), with its creator's size and
+ * protection. out->fd: the data to map; out->hold (file-backed only, else -1): our hold on the name, out->slot our
+ * entry in its holder list. false + *err on failure. */
+struct tt_named_sec { int fd, hold, slot; uint64_t size; DWORD prot; bool existed; };
+bool tt_named_section_open(const char *name, int file_fd, uint64_t size, DWORD prot, bool create, tt_named_sec *out, DWORD *err);
+/* a file-backed named section's last handle: give up its hold (name: unlink when we are the last holder; NULL for an
+ * inherited one); the descriptor stays open until the object goes */
+void tt_named_section_unhold(int hold, int slot, const char *name);
+/* an inherited / duplicated file-backed named section: data fd + a hold of its own in one fd (a socket); the receiver
+ * takes both back (its slot registered) */
+int tt_named_section_bundle(int data_fd, int hold);
+bool tt_named_section_unbundle(int sock, int *data_fd, int *hold, int *slot);
 /* Waitable-object locking (sync.cpp). Every object has its own lock; there is no global lock.
  * A state change that may satisfy waiters is: tt_obj_lock(o); tt_shobj_lock(o); change the
  * state; tt_obj_wake_locked(o); tt_shobj_unlock(o); tt_shobj_notify(o) if shared; tt_obj_unlock(o).

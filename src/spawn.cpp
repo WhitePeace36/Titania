@@ -100,7 +100,14 @@ bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *p
         if (tt_share_info(o.get(), &acc, &deny)) e->flags |= 0x8000u | (uint32_t)acc << 8 | (uint32_t)deny << 11;
         break;
     }
-    case TT_OBJ_MAPPING: src = o->u.mapping.fd; e->a = o->u.mapping.size; e->b = o->u.mapping.prot; break;
+    case TT_OBJ_MAPPING:
+        e->a = o->u.mapping.size; e->b = o->u.mapping.prot;
+        if (o->u.mapping.held && !o->name_released) {   /* a file-backed named section: the file and a hold of its own (shobj.cpp) */
+            int b = tt_named_section_bundle(o->u.mapping.fd, o->u.mapping.hold);
+            if (b >= 0) { e->flags = 0x20; *fd_out = fcntl(b, F_DUPFD_CLOEXEC, 1024); close(b); return *fd_out >= 0; }
+        }
+        src = o->u.mapping.fd;
+        break;
     case TT_OBJ_EVENT: case TT_OBJ_MUTEX: case TT_OBJ_SEMAPHORE: case TT_OBJ_TIMER: {
         tt_obj_lock(o.get());
         bool ok = tt_shobj_promote(o.get());
@@ -120,7 +127,7 @@ bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *p
     }
     if (src < 0) return false;
     /* a named object or section: the receiver's own hold on the name (shobj.cpp) */
-    bool named = o->type == TT_OBJ_MAPPING ? o->name && !o->name_released
+    bool named = o->type == TT_OBJ_MAPPING ? o->name && !o->name_released && !o->u.mapping.held
                                            : o->sh && __atomic_load_n(&o->sh->path, __ATOMIC_ACQUIRE);
     int held = -1;
     if (named) { extern int tt_ns_hold(int fd); held = tt_ns_hold(src); }
@@ -146,6 +153,14 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         if (e->flags & 0x8000u) { extern void tt_share_adopt(tt_object *o, uint8_t acc, uint8_t deny); tt_share_adopt(o, (e->flags >> 8) & 7, (e->flags >> 11) & 7); }
         break;
     case TT_OBJ_MAPPING:
+        if (e->flags & 0x20) {   /* a file-backed named section: the file and our hold (tt_named_section_bundle) */
+            int data, hold, slot;
+            if (!tt_named_section_unbundle(fd, &data, &hold, &slot)) return NULL;   /* (took the fd) */
+            o = tt_object_new(TT_OBJ_MAPPING);
+            o->u.mapping.fd = data; o->u.mapping.size = e->a; o->u.mapping.prot = (DWORD)e->b;
+            o->u.mapping.hold = hold; o->u.mapping.slot = slot; o->u.mapping.held = true;
+            break;
+        }
         o = tt_object_new(TT_OBJ_MAPPING);
         o->u.mapping.fd = fd; o->u.mapping.size = e->a; o->u.mapping.prot = (DWORD)e->b;
         break;
