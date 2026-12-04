@@ -139,22 +139,79 @@ static void av_load()
 bool tt_av_load(void) { pthread_once(&av_once, av_load); return av.ok; }
 
 /* ---- containers ---- */
+/* FFmpeg's I/O over the program's IMFByteStream. Windows' media sources read box/packet-exact ranges inside the
+ * stream's length and never at or past its end; FFmpeg asks for whole 64 KiB buffers and takes a 0-byte read as the
+ * end. Games wrap their pak files in their own byte streams (Unity, UE4's MF player) whose reads may assert at the end
+ * of the range, as Guild Wars 2's IStream did (wic.cpp). So reads are clamped to GetLength and the end is answered
+ * without calling the stream; seeks past the end only move our position. An unknown length (GetLength failing or
+ * -1, a network or growing stream) reads until a Read returns nothing and tries again on the next request, as before.
+ * A stream that cannot seek (SetCurrentPosition(0) fails at open: a live or pipe wrapper) is read straight through
+ * from where it is, as before; FFmpeg is told so and only jumps by reading. */
+namespace {
+struct AvIo {
+    IMFByteStream_ *bs;
+    QWORD len;            /* where reads stop: the reported length, or the shorter end a Read found (~0: unknown) */
+    QWORD reported;       /* the last length GetLength reported (~0: unknown) */
+    QWORD pos;            /* FFmpeg's position */
+    QWORD stream_pos;     /* where the program's stream is (~0: unknown) */
+    bool seekable;
+};
+}
+static QWORD io_length(IMFByteStream_ *b)
+{
+    QWORD len = 0;
+    return b->GetLength(&len) >= 0 ? len : ~0ull;
+}
+static void io_relength(AvIo *io)
+{
+    QWORD len = io_length(io->bs);
+    /* a new report (grown, or a fresh one after a short read) moves the end; the same one keeps the end found */
+    if (len != ~0ull && len != io->reported) io->len = len;
+    io->reported = len;
+}
 static int io_read(void *opaque, uint8_t *buf, int n)
 {
+    AvIo *io = (AvIo *)opaque;
+    if (n <= 0) return 0;
+    if (io->len != ~0ull && io->pos >= io->len) {
+        io_relength(io);   /* it may have grown (a stream still being written or downloaded) */
+        if (io->len != ~0ull && io->pos >= io->len) return AVERROR_EOF;
+    }
+    ULONG want = (ULONG)n;
+    if (io->len != ~0ull && want > io->len - io->pos) want = (ULONG)(io->len - io->pos);
+    if (io->stream_pos != io->pos) {
+        if (!io->seekable) return AVERROR(EIO);   /* a real jump on a stream that cannot seek */
+        if (io->bs->SetCurrentPosition(io->pos) < 0) { io->stream_pos = ~0ull; return AVERROR(EIO); }
+        io->stream_pos = io->pos;
+    }
     ULONG got = 0;
-    HRESULT hr = ((IMFByteStream_ *)opaque)->Read(buf, (ULONG)n, &got);
-    if (hr < 0) return AVERROR(EIO);
-    return got ? (int)got : AVERROR_EOF;
+    HRESULT hr = io->bs->Read(buf, want, &got);
+    if (hr < 0) { io->stream_pos = ~0ull; return AVERROR(EIO); }
+    if (got > want) got = want;
+    io->pos += got; io->stream_pos = io->pos;
+    if (!got) {
+        if (io->len != ~0ull) io->len = io->pos;   /* shorter than it claimed: no Read here again unless it reports anew */
+        return AVERROR_EOF;                         /* unknown length: the next request reads again (it may grow) */
+    }
+    return (int)got;
 }
 static int64_t io_seek(void *opaque, int64_t off, int whence)
 {
-    IMFByteStream_ *b = (IMFByteStream_ *)opaque;
-    QWORD len = 0, pos = 0;
-    if (whence & AVSEEK_SIZE) return b->GetLength(&len) >= 0 ? (int64_t)len : -1;
+    AvIo *io = (AvIo *)opaque;
+    if (whence & AVSEEK_SIZE) {
+        io_relength(io);
+        return io->len == ~0ull || io->len > (QWORD)INT64_MAX ? -1 : (int64_t)io->len;
+    }
     whence &= ~AVSEEK_FORCE;
-    if (whence == SEEK_CUR) { b->GetCurrentPosition(&pos); off += (int64_t)pos; }
-    else if (whence == SEEK_END) { if (b->GetLength(&len) < 0) return -1; off += (int64_t)len; }
-    if (off < 0 || b->SetCurrentPosition((QWORD)off) < 0) return -1;
+    if (whence == SEEK_CUR) off += (int64_t)io->pos;
+    else if (whence == SEEK_END) {
+        io_relength(io);
+        if (io->len == ~0ull || io->len > (QWORD)INT64_MAX) return -1;
+        off += (int64_t)io->len;
+    } else if (whence != SEEK_SET) return -1;
+    if (off < 0) return -1;
+    if (!io->seekable && (QWORD)off != io->stream_pos) return -1;   /* FFmpeg reads forward instead */
+    io->pos = (QWORD)off;   /* the stream itself moves on the next read inside it */
     return off;
 }
 HRESULT tt_av_open(const char *url, IMFByteStream_ *bs, AVFormatContext **fmt, AVIOContext **io)
@@ -162,9 +219,13 @@ HRESULT tt_av_open(const char *url, IMFByteStream_ *bs, AVFormatContext **fmt, A
     *fmt = av.avformat_alloc_context();
     *io = nullptr;
     if (bs) {
-        bs->SetCurrentPosition(0);   /* the container starts at the beginning, wherever the stream was left */
+        /* the container starts at the beginning, wherever the stream was left; one that cannot seek starts where it is */
+        bool seekable = bs->SetCurrentPosition(0) >= 0;
+        QWORD len = io_length(bs);
+        AvIo *ctx = new AvIo{ bs, len, len, 0, 0, seekable };
         unsigned char *buf = (unsigned char *)av.av_malloc(65536);
-        *io = av.avio_alloc_context(buf, 65536, 0, bs, io_read, nullptr, io_seek);
+        *io = av.avio_alloc_context(buf, 65536, 0, ctx, io_read, nullptr, io_seek);
+        if (!seekable) (*io)->seekable = 0;
         (*fmt)->pb = *io;
     }
     int r = av.avformat_open_input(fmt, bs ? nullptr : url, nullptr, nullptr);   /* frees *fmt on failure */
@@ -175,7 +236,10 @@ HRESULT tt_av_open(const char *url, IMFByteStream_ *bs, AVFormatContext **fmt, A
 void tt_av_close(AVFormatContext **fmt, AVIOContext **io)
 {
     if (*fmt) av.avformat_close_input(fmt);
-    if (*io) { av.av_free((*io)->buffer); av.avio_context_free(io); }
+    if (*io) {
+        if ((*io)->read_packet == io_read) delete (AvIo *)(*io)->opaque;   /* DirectShow's splitter brings its own */
+        av.av_free((*io)->buffer); av.avio_context_free(io);
+    }
 }
 
 /* ---- codecs <-> media types ---- */

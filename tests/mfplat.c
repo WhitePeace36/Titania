@@ -10,6 +10,7 @@
 #define _WIN32_WINNT 0x0A00
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include <windows.h>
 #include <mfapi.h>
 #include <mfidl.h>
@@ -24,6 +25,8 @@
 #include <amvideo.h>
 #include <dvdmedia.h>
 #include <uuids.h>
+#define STRICT_STREAM_MF
+#include "strict_stream.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -399,6 +402,86 @@ static int read_all(IMFSourceReader *r, DWORD stream, DWORD *bytes, BYTE *first,
         n++;
     }
     return n;
+}
+
+/* the program's own IMFByteStream over its pak file (Unity, UE4's MF player): Windows' media sources read inside the
+ * stream's length, never at or past its end. Titania's FFmpeg bridge asked for whole 64 KiB buffers and took a 0-byte
+ * Read as the end (bug: a Read at the end and Reads crossing it on every open, the Guild Wars 2 crash class) */
+static BYTE *load_file(const WCHAR *name, DWORD *size)
+{
+    HANDLE f = CreateFileW(name, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    *size = 0;
+    if (f == INVALID_HANDLE_VALUE) return NULL;
+    DWORD n = GetFileSize(f, NULL), got = 0;
+    BYTE *p = malloc(n ? n : 1);
+    ReadFile(f, p, n, &got, NULL);
+    CloseHandle(f);
+    *size = got;
+    return p;
+}
+static void test_reader_strict_stream(void)
+{
+    static const WCHAR *files[] = { L"mftest.mp4", L"mftest.wav" };
+    for (int k = 0; k < 2; k++) {
+        DWORD size = 0;
+        BYTE *data = load_file(files[k], &size);
+        CHECK(data && size > 64);
+        if (!data) continue;
+        DWORD stream = k ? MF_SOURCE_READER_FIRST_AUDIO_STREAM : MF_SOURCE_READER_FIRST_VIDEO_STREAM;
+        /* 0: whole; 1: GetLength fails, 2: GetLength reports -1 (unknown length: a Read finds the end, nothing crosses
+         * it); 3: grows from half to the whole when asked at its end (a cutscene still being written: plays to the
+         * real end); 4: cannot seek (a live stream: read straight through from where it is, the .wav only) */
+        int whole = 0;
+        for (int how = 0; how < 5; how++) {
+            if (how >= 3 && !k) continue;
+            strict_mfstream t;
+            strict_mfstream_init(&t, data, size);
+            if (how == 1) t.length_hr = E_NOTIMPL;
+            if (how == 2) t.length_unknown = TRUE;
+            if (how == 1 || how == 2) { t.strict_cross = FALSE; t.end_ok = TRUE; }
+            if (how == 3) { t.size = size / 2; t.grow_to = size; }
+            if (how == 4) t.no_seek = TRUE;
+            t.pos = how == 4 ? 0 : size / 2;   /* wherever the program left it: the container starts at 0 */
+            IMFSourceReader *r = NULL;
+            CHECK(MFCreateSourceReaderFromByteStream(&t.iface, NULL, &r) == S_OK && r);
+            if (r) {
+                DWORD bytes = 0;
+                int frames = read_all(r, stream, &bytes, NULL, 0, NULL, NULL);
+                CHECK(frames > 0 && bytes > 0);
+                if (!how) whole = (int)bytes;
+                else if (k) { CHECK((int)bytes == whole); if ((int)bytes != whole) printf("%ls how %d: %lu of %d bytes\n", files[k], how, bytes, whole); }
+                if (!k) {   /* seek back and read again */
+                    PROPVARIANT pv; PropVariantInit(&pv); pv.vt = VT_I8; pv.hVal.QuadPart = 0;
+                    CHECK(IMFSourceReader_SetCurrentPosition(r, &null_guid, &pv) == S_OK);
+                    CHECK(read_all(r, stream, &bytes, NULL, 0, NULL, NULL) == frames);
+                }
+                IMFSourceReader_Release(r);
+            }
+            CHECK(t.reads > 0 && t.bad_seeks == 0);
+            if (how == 1 || how == 2) CHECK(t.bad_reads >= 1 && t.bad_reads <= 8);   /* unknown length: the end is only found by reading there */
+            else CHECK(t.bad_reads == 0);
+            if (how == 3) CHECK(t.size == size);
+            if (t.bad_reads && how != 1 && how != 2) printf("%ls: %d of %d reads at or past the end\n", files[k], t.bad_reads, t.reads);
+        }
+        /* edges: empty, 1 byte, the first half (cut through the data), all but the last byte: fail or succeed,
+         * but never read at, across or seek past the end */
+        DWORD cuts[] = { 0, 1, size / 2, size - 1 };
+        for (int c = 0; c < 4; c++) {
+            strict_mfstream t;
+            strict_mfstream_init(&t, data, cuts[c]);
+            IMFSourceReader *r = NULL;
+            HRESULT hr = MFCreateSourceReaderFromByteStream(&t.iface, NULL, &r);
+            if (c < 2) CHECK(hr == MF_E_UNSUPPORTED_BYTESTREAM_TYPE && !r);
+            if (r) {
+                DWORD bytes = 0;
+                read_all(r, stream, &bytes, NULL, 0, NULL, NULL);
+                IMFSourceReader_Release(r);
+            }
+            if (!strict_stream_ok(&t)) printf("%ls cut at %lu: hr %#lx, %d bad reads, %d bad seeks\n", files[k], cuts[c], hr, t.bad_reads, t.bad_seeks);
+            CHECK(strict_stream_ok(&t));
+        }
+        free(data);
+    }
 }
 
 static void test_reader(void)
@@ -1182,7 +1265,7 @@ int main(int argc, char **argv)
     test_formats();
     test_work_items();
     test_byte_streams();
-    if (argc > 1 && !strcmp(argv[1], "media")) test_reader();
+    if (argc > 1 && !strcmp(argv[1], "media")) { test_reader(); test_reader_strict_stream(); }
     CHECK(MFShutdown() == S_OK);
     if (!fails) printf(argc > 1 ? "MFPLAT MEDIA OK\n" : "MFPLAT OK\n");
     return fails;
