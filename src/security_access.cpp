@@ -500,6 +500,13 @@ static BOOL create_process_token(HANDLE tok, const WCHAR *app, WCHAR *cmd, void 
 }
 static WINAPI BOOL tt_CreateProcessAsUserW(HANDLE tok, const WCHAR *app, WCHAR *cmd, void *pa, void *ta, BOOL inh, DWORD flags, void *env, const WCHAR *dir, void *si, void *pi)
 { return create_process_token(tok, app, cmd, pa, ta, inh, flags, env, dir, si, pi); }
+static WINAPI BOOL tt_CreateProcessAsUserA(HANDLE tok, const char *app, char *cmd, void *pa, void *ta, BOOL inh, DWORD flags, void *env, const char *dir, void *si, void *pi)
+{   /* STARTUPINFOA and the environment block as CreateProcessA (spawn.cpp) passes them */
+    WCHAR *a = app ? tt_acp2w(app, -1) : NULL, *c = cmd ? tt_acp2w(cmd, -1) : NULL, *d = dir ? tt_acp2w(dir, -1) : NULL;
+    BOOL r = create_process_token(tok, a, c, pa, ta, inh, flags, env, d, si, pi);
+    free(a); free(c); free(d);
+    return r;
+}
 static WINAPI BOOL tt_CreateProcessWithTokenW(HANDLE tok, DWORD logon, const WCHAR *app, WCHAR *cmd, DWORD flags, void *env, const WCHAR *dir, void *si, void *pi)
 {
     (void)logon;
@@ -880,7 +887,7 @@ TT_EXPORTS("advapi32", etw_control, TT_X(StartTraceW), TT_X(StartTraceA), TT_X(C
     TT_X(QueryAllTracesW), TT_X(QueryAllTracesA), TT_X(EnableTrace), TT_X(EnableTraceEx), TT_X(EnableTraceEx2), TT_X(OpenTraceW), TT_X(OpenTraceA),
     TT_X(ProcessTrace), TT_X(CloseTrace), TT_X(TraceSetInformation), TT_X(TraceQueryInformation), TT_X(TraceMessage), TT_X(TraceMessageVa))
 TT_EXPORTS("advapi32", security, TT_X(MapGenericMask), TT_X(AccessCheck), TT_X(AccessCheckByType), TT_X(AccessCheckByTypeResultList),
-    TT_X(AddConditionalAce), TT_X(CreateRestrictedToken), TT_X(LogonUserW), TT_X(CreateProcessAsUserW), TT_X(CreateProcessWithTokenW),
+    TT_X(AddConditionalAce), TT_X(CreateRestrictedToken), TT_X(LogonUserW), TT_X(CreateProcessAsUserW), TT_X(CreateProcessAsUserA), TT_X(CreateProcessWithTokenW),
     TT_X(LsaOpenPolicy), TT_X(LsaClose), TT_X(LsaFreeMemory), TT_X(LsaAddAccountRights), TT_X(LsaRemoveAccountRights),
     TT_X(LsaEnumerateAccountRights), TT_X(LsaNtStatusToWinError), TT_X(EventWrite), TT_X(EventWriteEx), TT_X(EventWriteString),
     TT_X(EventActivityIdControl), TT_X(RegisterTraceGuidsW), TT_X(RegisterTraceGuidsA), TT_X(UnregisterTraceGuids), TT_X(TraceEvent),

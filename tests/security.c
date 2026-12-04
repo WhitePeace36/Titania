@@ -2536,6 +2536,19 @@ static void test_sandbox_tokens(void)
     CHECK(CreateProcessAsUserW(NULL, self, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
     CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == own_il);
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    {   /* the A variant: the same, with the strings converted (bug: an unresolved stub) */
+        char selfa[MAX_PATH], cmda[MAX_PATH + 32];
+        GetModuleFileNameA(NULL, selfa, MAX_PATH);
+        snprintf(cmda, sizeof cmda, "\"%s\" --sandboxchild", selfa);
+        STARTUPINFOA sia = { sizeof sia };
+        SetLastError(0xdeadbeef);
+        CHECK(!CreateProcessAsUserA(imp, selfa, cmda, NULL, NULL, FALSE, 0, NULL, NULL, &sia, &pi) && GetLastError() == ERROR_BAD_TOKEN_TYPE);
+        CHECK(CreateProcessAsUserA(nt, NULL, cmda, NULL, NULL, FALSE, 0, NULL, NULL, &sia, &pi));   /* no thread token: restricted, Low */
+        CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code));
+        CHECK(code == (0x100000 | SECURITY_MANDATORY_LOW_RID));
+        if (code != (0x100000 | SECURITY_MANDATORY_LOW_RID)) printf("  A sandbox child: %#lx\n", code);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
     CloseHandle(nt); CloseHandle(imp); CloseHandle(rt); CloseHandle(dup); CloseHandle(proc);
 }
 int main(int argc, char **argv)
