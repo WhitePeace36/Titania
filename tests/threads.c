@@ -628,14 +628,91 @@ static int process_info_tests(void)
             PCHECK(sip(child, 40, &icb, sizeof icb) == (LONG)0xC00000BB);
             enable_privilege("SeDebugPrivilege", FALSE);
         }
-        /* hints with no Linux effect: accepted for another process (as Windows), not kept */
+        /* another process's settings are kept there and read back, ours stay (bug: its hints were dropped and read as
+         * the defaults; its affinity, priority boost, I/O priority and working-set limits were ACCESS_DENIED) */
         v = 1; PCHECK(sip(child, 39, &v, 4) == 0);
-        v = 9; PCHECK(qip(child, 39, &v, 4, NULL) == 0 && v == 5);
+        v = 9; PCHECK(qip(child, 39, &v, 4, NULL) == 0 && v == 1);
         v = 9; PCHECK(sip(child, 39, &v, 4) == (LONG)0xC000000D);
+        v = 0xffffffff; PCHECK(sip(child, 39, &v, 4) == (LONG)0xC000000D);
+        v = 0; PCHECK(sip(child, 39, &v, 2) == (LONG)0xC0000004 && sip(child, 39, NULL, 4) == (LONG)0xC0000004);
+        v = 9; PCHECK(qip(child, 39, &v, 4, NULL) == 0 && v == 1);
+        v = 9; PCHECK(qip(self, 39, &v, 4, NULL) == 0 && v == 5);
         PROCESS_POWER_THROTTLING_STATE cpt = { PROCESS_POWER_THROTTLING_CURRENT_VERSION, 1, 1 };
         PCHECK(sip(child, 77, &cpt, sizeof cpt) == 0);
+        memset(&cpt, 0xcc, sizeof cpt);
+        PCHECK(GetProcessInformation(child, ProcessPowerThrottling, &cpt, sizeof cpt) && cpt.Version == 1 && cpt.ControlMask == 1 && cpt.StateMask == 1);
+        cpt.ControlMask = 4; cpt.StateMask = 0;
         PCHECK(SetProcessInformation(child, ProcessPowerThrottling, &cpt, sizeof cpt));
+        memset(&cpt, 0xcc, sizeof cpt);
+        PCHECK(qip(child, 77, &cpt, sizeof cpt, NULL) == 0 && cpt.Version == 1 && cpt.ControlMask == 4 && cpt.StateMask == 0);
+        cpt.ControlMask = 2; PCHECK(sip(child, 77, &cpt, sizeof cpt) == (LONG)0xC000000D);
+        memset(&cpt, 0xcc, sizeof cpt);
+        PCHECK(qip(self, 77, &cpt, sizeof cpt, NULL) == 0 && cpt.ControlMask == 0 && cpt.StateMask == 0);
         ULONG cl[2] = { 1, 0 }; PCHECK(sip(child, 97, cl, 8) == 0);
+        cl[0] = 7; cl[1] = 7; PCHECK(qip(child, 97, cl, 8, NULL) == 0 && cl[0] == 1 && cl[1] == 0);
+        cl[0] = 2; PCHECK(sip(child, 97, cl, 8) == (LONG)0xC000000D);
+        cl[0] = 7; PCHECK(qip(self, 97, cl, 8, NULL) == 0 && cl[0] == 0);
+        /* priority class, affinity, priority boost, I/O priority, working-set limits */
+        DWORD ourcls = GetPriorityClass(self);
+        PCHECK(GetPriorityClass(child) == NORMAL_PRIORITY_CLASS);
+        PCHECK(SetPriorityClass(child, BELOW_NORMAL_PRIORITY_CLASS) && GetPriorityClass(child) == BELOW_NORMAL_PRIORITY_CLASS);
+        PCHECK(GetPriorityClass(self) == ourcls);
+        BYTE pc[2] = { 9, 9 }; PCHECK(qip(child, 18, pc, 2, NULL) == 0 && pc[1] == 5 /* PROCESS_PRIORITY_CLASS_BELOW_NORMAL */);
+        pc[0] = 0; pc[1] = 1; PCHECK(sip(child, 18, pc, 2) == 0 && GetPriorityClass(child) == IDLE_PRIORITY_CLASS);
+        SetLastError(0); PCHECK(!SetPriorityClass(child, 0x12345) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0); PCHECK(!SetPriorityClass(child, PROCESS_MODE_BACKGROUND_BEGIN) && GetLastError() == ERROR_INVALID_PARAMETER);
+        PCHECK(GetPriorityClass(child) == IDLE_PRIORITY_CLASS);
+        DWORD_PTR cpm = 0, csm = 0, opm, osm;
+        PCHECK(GetProcessAffinityMask(self, &opm, &osm));
+        PCHECK(GetProcessAffinityMask(child, &cpm, &csm) && csm == osm && cpm == csm);
+        if (csm != 1) {
+            PCHECK(SetProcessAffinityMask(child, 1) && GetProcessAffinityMask(child, &cpm, &csm) && cpm == 1);
+            DWORD_PTR m2 = 0; PCHECK(GetProcessAffinityMask(self, &m2, &csm) && m2 == opm);
+        }
+        SetLastError(0); PCHECK(!SetProcessAffinityMask(child, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+        if (~csm) { SetLastError(0); PCHECK(!SetProcessAffinityMask(child, ~csm) && GetLastError() == ERROR_INVALID_PARAMETER); }
+        ULONG_PTR am = csm; PCHECK(sip(child, 21, &am, sizeof am) == 0 && GetProcessAffinityMask(child, &cpm, &csm) && cpm == csm);
+        am = 0; PCHECK(sip(child, 21, &am, sizeof am) == (LONG)0xC000000D);
+        BOOL boost = TRUE, ourboost = TRUE;
+        PCHECK(GetProcessPriorityBoost(self, &ourboost));
+        PCHECK(GetProcessPriorityBoost(child, &boost) && !boost);
+        PCHECK(SetProcessPriorityBoost(child, TRUE) && GetProcessPriorityBoost(child, &boost) && boost);
+        v = 9; PCHECK(qip(child, 22, &v, 4, NULL) == 0 && v == 1);
+        v = 0; PCHECK(sip(child, 22, &v, 4) == 0 && GetProcessPriorityBoost(child, &boost) && !boost);
+        BOOL ob2 = 7; PCHECK(GetProcessPriorityBoost(self, &ob2) && ob2 == ourboost);
+        v = 9; PCHECK(qip(child, 33, &v, 4, NULL) == 0 && v == 2);
+        v = 1; PCHECK(sip(child, 33, &v, 4) == 0);
+        v = 9; PCHECK(qip(child, 33, &v, 4, NULL) == 0 && v == 1);
+        v = 5; PCHECK(sip(child, 33, &v, 4) == (LONG)0xC000000D);
+        v = 9; PCHECK(qip(child, 33, &v, 4, NULL) == 0 && v == 1);
+        v = 9; PCHECK(qip(self, 33, &v, 4, NULL) == 0 && v == 2);
+        SIZE_T wmn, wmx; DWORD wfl;
+        PCHECK(GetProcessWorkingSetSizeEx(child, &wmn, &wmx, &wfl) && wmn == 200 * 1024 && wmx == 1380 * 1024 && wfl == (QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE));
+        PCHECK(SetProcessWorkingSetSizeEx(child, 1 << 20, 8 << 20, QUOTA_LIMITS_HARDWS_MIN_ENABLE));
+        PCHECK(GetProcessWorkingSetSizeEx(child, &wmn, &wmx, &wfl) && wmn == 1 << 20 && wmx == 8 << 20 && wfl == (QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE));
+        PCHECK(SetProcessWorkingSetSize(child, (SIZE_T)-1, (SIZE_T)-1));
+        SetLastError(0); PCHECK(!SetProcessWorkingSetSize(child, 2 << 20, 1 << 20) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0); PCHECK(!SetProcessWorkingSetSizeEx(child, 1 << 20, 2 << 20, 0x10) && GetLastError() == ERROR_INVALID_PARAMETER);
+        PCHECK(GetProcessWorkingSetSize(child, &wmn, &wmx) && wmn == 1 << 20 && wmx == 8 << 20);
+        PCHECK(GetProcessWorkingSetSizeEx(self, &wmn, &wmx, &wfl) && wmn == 200 * 1024 && wmx == 1380 * 1024);
+        /* the rights Windows asks for: PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA for the working set, a query right */
+        HANDLE lim = NULL, quota = NULL, syn = NULL;
+        PCHECK(DuplicateHandle(self, child, self, &lim, PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0));
+        PCHECK(DuplicateHandle(self, child, self, &quota, PROCESS_SET_QUOTA, FALSE, 0));
+        PCHECK(DuplicateHandle(self, child, self, &syn, SYNCHRONIZE, FALSE, 0));
+        PCHECK(GetPriorityClass(lim) == IDLE_PRIORITY_CLASS);
+        SetLastError(0); PCHECK(!SetPriorityClass(lim, NORMAL_PRIORITY_CLASS) && GetLastError() == ERROR_ACCESS_DENIED);
+        SetLastError(0); PCHECK(!SetProcessAffinityMask(lim, csm) && GetLastError() == ERROR_ACCESS_DENIED);
+        SetLastError(0); PCHECK(!SetProcessPriorityBoost(lim, TRUE) && GetLastError() == ERROR_ACCESS_DENIED);
+        SetLastError(0); PCHECK(!SetProcessWorkingSetSize(lim, 1 << 20, 4 << 20) && GetLastError() == ERROR_ACCESS_DENIED);
+        v = 1; PCHECK(sip(lim, 39, &v, 4) == (LONG)0xC0000022);
+        PCHECK(SetProcessWorkingSetSize(quota, 2 << 20, 4 << 20));
+        PCHECK(GetProcessWorkingSetSize(lim, &wmn, &wmx) && wmn == 2 << 20 && wmx == 4 << 20);
+        SetLastError(0); PCHECK(!SetPriorityClass(quota, NORMAL_PRIORITY_CLASS) && GetLastError() == ERROR_ACCESS_DENIED);
+        SetLastError(0); PCHECK(GetPriorityClass(syn) == 0 && GetLastError() == ERROR_ACCESS_DENIED);
+        SetLastError(0); PCHECK(!GetProcessPriorityBoost(syn, &boost) && GetLastError() == ERROR_ACCESS_DENIED);
+        SetLastError(0); PCHECK(!GetProcessAffinityMask(syn, &cpm, &csm) && GetLastError() == ERROR_ACCESS_DENIED);
+        CloseHandle(lim); CloseHandle(quota); CloseHandle(syn);
         /* mitigations and debug flags of another process: not set, read as none */
         ULONG cm[2] = { 6, 1 };
         PCHECK(sip(child, 52, cm, 8) == (LONG)0xC0000022);

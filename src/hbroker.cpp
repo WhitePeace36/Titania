@@ -511,6 +511,14 @@ bool serve(int c, bool need_pidfd)
             pollfd x = { c, POLLRDHUP, 0 };
             if (poll(&x, 1, 0) > 0 && (x.revents & (POLLRDHUP | POLLHUP | POLLERR))) { r.status = ERROR_ACCESS_DENIED; break; }
         }
+        if (m.handle == TT_VM_PINFO) {   /* a process setting (ntdll.cpp; the value checked on the caller's side, again there) */
+            uint8_t d[24]; uint64_t w[3] = { q.addr, q.size, q.hi }; memcpy(d, w, sizeof d);
+            hb_vm a = {};
+            a.type = (uint32_t)tt_process_info_serve(q.prot != 0, (int)q.type, d);
+            memcpy(w, d, sizeof d); a.addr = w[0]; a.size = w[1]; a.hi = w[2];
+            memcpy(r.path, &a, sizeof a);
+            break;
+        }
         hb_vm a = {};
         DWORD err = 0;
         uint64_t hi = q.hi;
@@ -1066,6 +1074,22 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
     return 0;
 }
 
+/* a process setting in process pid (TT_VM_PINFO) */
+LONG tt_hbroker_pinfo(pid_t pid, bool set, int cls, uint8_t d[24], bool *reached)
+{
+    hb_msg m = {}; m.op = HB_VM; m.handle = TT_VM_PINFO; m.access = TT_64 ? 0x8664u : 0x14Cu;
+    hb_vm q = {}; uint64_t w[3]; memcpy(w, d, sizeof w);
+    q.addr = w[0]; q.size = w[1]; q.hi = w[2]; q.type = (uint32_t)cls; q.prot = set; q.il = tt_process_il();
+    memcpy(m.path, &q, sizeof q);
+    hb_msg r; int fd;
+    DWORD err = (DWORD)call(pid, m, -1, &r, &fd);
+    if (fd >= 0) close(fd);
+    *reached = !err;
+    if (err) return (LONG)0xC0000022;   /* STATUS_ACCESS_DENIED */
+    hb_vm a; memcpy(&a, r.path, sizeof a);
+    w[0] = a.addr; w[1] = a.size; w[2] = a.hi; memcpy(d, w, sizeof w);
+    return (LONG)a.type;
+}
 __thread bool tt_hb_vm_noanswer;
 const uint64_t *tt_hbroker_vm_gen(pid_t pid)
 {

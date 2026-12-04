@@ -818,8 +818,55 @@ static NTSTATUS_ process_of(HANDLE h, DWORD *pid, DWORD *ppid, DWORD *status)
     int r = tt_spawn_query(h, pid, ppid, status);
     return r == 0 ? ST_SUCCESS : r == 2 ? (NTSTATUS_)0xC0000024 /* STATUS_OBJECT_TYPE_MISMATCH */ : ST_INVALID_HANDLE;
 }
-static ULONG proc_break_on_term, proc_page_priority = 5, proc_leap_flags;
+static ULONG proc_break_on_term, proc_page_priority = 5, proc_leap_flags;   /* (atomics: another process sets them, below) */
 static ULONG proc_throttle[2];                                     /* PROCESS_POWER_THROTTLING_STATE ControlMask, StateMask */
+static pthread_mutex_t proc_throttle_lock = PTHREAD_MUTEX_INITIALIZER;   /* (the two together) */
+static bool self_process(HANDLE h);
+/* Process settings another process sets or reads (NtSet/NtQueryInformationProcess, SetPriorityClass & co. on its handle)
+ * run in that process, through its handle broker (hbroker.cpp TT_VM_PINFO): the value is kept where the process itself
+ * reads it, as on Windows (bug: another process's hints were accepted and dropped, a query read the default; its affinity,
+ * priority boost, I/O priority and working-set limits were ACCESS_DENIED). The caller checks its handle's rights, its
+ * privileges and the value; this side checks the value again (any process of the user can send one) and runs on the
+ * broker's thread, which has no TEB: no last error, no token. d (24 bytes, one layout for both runtimes): 39 ULONG;
+ * 77 ULONG ControlMask, StateMask; 97 ULONG Flags; 18 DWORD priority class (Win32 value); 21 uint64 process mask (a
+ * query: also the system mask); 22 ULONG disabled; 33 ULONG IO_PRIORITY_HINT; 1 uint64 minimum, maximum, uint32 flags
+ * (the working-set limits) */
+LONG tt_process_info_serve(bool set, int cls, uint8_t d[24])
+{
+    extern LONG tt_process_sched_serve(bool set, int cls, uint8_t *d);
+    extern LONG tt_ws_serve(bool set, uint8_t *d);
+    ULONG v[2]; memcpy(v, d, 8);
+    switch (cls) {
+    case 39:
+        if (!set) { v[0] = __atomic_load_n(&proc_page_priority, __ATOMIC_RELAXED); memcpy(d, v, 4); return ST_SUCCESS; }
+        if (v[0] > 5) return ST_INVALID_PARAMETER;
+        __atomic_store_n(&proc_page_priority, v[0], __ATOMIC_RELAXED);
+        return ST_SUCCESS;
+    case 77:
+        if (set && ((v[0] & ~5u) || (v[1] & ~v[0]))) return ST_INVALID_PARAMETER;
+        pthread_mutex_lock(&proc_throttle_lock);
+        if (set) { proc_throttle[0] = v[0]; proc_throttle[1] = v[1]; } else { v[0] = proc_throttle[0]; v[1] = proc_throttle[1]; }
+        pthread_mutex_unlock(&proc_throttle_lock);
+        memcpy(d, v, 8);
+        return ST_SUCCESS;
+    case 97:
+        if (!set) { v[0] = __atomic_load_n(&proc_leap_flags, __ATOMIC_RELAXED); memcpy(d, v, 4); return ST_SUCCESS; }
+        if (v[0] & ~1u) return ST_INVALID_PARAMETER;
+        __atomic_store_n(&proc_leap_flags, v[0], __ATOMIC_RELAXED);
+        return ST_SUCCESS;
+    case 18: case 21: case 22: case 33: return tt_process_sched_serve(set, cls, d);
+    case 1: return tt_ws_serve(set, d);
+    }
+    return ST_INVALID_INFO_CLASS;
+}
+/* the caller's side: h names another process (its rights checked); *reached false: it did not answer (gone, not a
+ * Titania process, stopped, of a higher integrity level) */
+LONG tt_process_info_remote(HANDLE h, bool set, int cls, uint8_t d[24], bool *reached)
+{
+    pid_t pid; *reached = false;
+    if (tt_vm_target(h, 0, &pid) || !pid) return ST_ACCESS_DENIED;
+    return tt_hbroker_pinfo(pid, set, cls, d, reached);
+}
 static LONG proc_debug_flags = -1;                                 /* ProcessDebugFlags once set (-1: from the debugger state) */
 /* process mitigation policies (ProcessMitigationPolicy, class 52; kernel32's Get/SetProcessMitigationPolicy wrap it):
  * the flags of each PROCESS_MITIGATION_POLICY 1-18. They are restrictions Titania does not enforce: validated, recorded
@@ -928,15 +975,20 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *bu
         return ST_SUCCESS;
     }
     case 34: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 0x1 | 0x8; return ST_SUCCESS; }   /* ProcessExecuteFlags: DEP on, permanent */
-    case 39: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = self_process(h) ? proc_page_priority : 5; return ST_SUCCESS; }   /* ProcessPagePriority */
-    case 77: {   /* ProcessPowerThrottlingState */
-        if (!need(12)) return ST_INFO_LENGTH_MISMATCH;
-        bool self = self_process(h);
-        ULONG st[3] = { 1, self ? proc_throttle[0] : 0, self ? proc_throttle[1] : 0 };
-        memcpy(b, st, 12);
+    case 39: case 77: case 97: {   /* ProcessPagePriority, ProcessPowerThrottlingState, ProcessLeapSecondInformation: this
+                                    * process's or another's (tt_process_info_serve); one that does not answer: the defaults */
+        ULONG n = cls == 39 ? 4 : cls == 77 ? 12 : 8;
+        if (!need(n)) return ST_INFO_LENGTH_MISMATCH;
+        uint8_t d[24] = {};
+        if (cls == 39) d[0] = 5;
+        bool reached = true;
+        if (self_process(h)) tt_process_info_serve(false, cls, d);
+        else if (tt_process_info_remote(h, false, cls, d, &reached) || !reached) { memset(d, 0, sizeof d); if (cls == 39) d[0] = 5; }
+        ULONG o[3] = { 0, 0, 0 };
+        if (cls == 77) { o[0] = 1; memcpy(o + 1, d, 8); } else memcpy(o, d, 4);
+        memcpy(b, o, n);
         return ST_SUCCESS;
     }
-    case 97: { if (!need(8)) return ST_INFO_LENGTH_MISMATCH; ULONG l[2] = { self_process(h) ? proc_leap_flags : 0, 0 }; memcpy(b, l, 8); return ST_SUCCESS; }   /* ProcessLeapSecondInformation */
     case 20: case 58: {   /* ProcessHandleCount (bug: always 64); ProcessHandleTable: the handle values (Chromium's sandbox closes
                            * some of them in its target before it locks down; ours only) */
         if (cls == 20 && !need(4)) return ST_INFO_LENGTH_MISMATCH;
@@ -1014,6 +1066,14 @@ static WINAPI NTSTATUS_ tt_NtSetInformationProcess(HANDLE h, int cls, void *buf,
     extern LONG tt_process_sched_info(bool set, HANDLE h, int cls, void *buf, ULONG len, ULONG *ret);
     extern bool tt_privilege_enabled(DWORD luid);
     auto ulong_in = [&](ULONG &v) { if (len != 4) return false; memcpy(&v, buf, 4); return true; };
+    /* a hint (39, 77, 97; checked) kept where the process reads it, this one's or another's (tt_process_info_serve); one
+     * that does not answer still gets STATUS_SUCCESS: Windows takes another process's hint, and there is nothing to keep */
+    auto set_hint = [&](HANDLE p, int c, const void *val, size_t n) -> NTSTATUS_ {
+        uint8_t d[24] = {}; memcpy(d, val, n);
+        if (self_process(p)) return tt_process_info_serve(true, c, d);
+        bool reached; NTSTATUS_ st = tt_process_info_remote(p, true, c, d, &reached);
+        return reached ? st : ST_SUCCESS;
+    };
     ULONG v;
     switch (cls) {
     case 18: case 21: case 22: case 33:   /* priority class, affinity, priority boost, I/O priority (process_thread.cpp) */
@@ -1042,9 +1102,7 @@ static WINAPI NTSTATUS_ tt_NtSetInformationProcess(HANDLE h, int cls, void *buf,
                 * _NORMAL (5), kept as a hint (Linux has no page priority) */
         if (!buf || !ulong_in(v)) return ST_INFO_LENGTH_MISMATCH;
         if (v > 5) return ST_INVALID_PARAMETER;
-        if (!self_process(h)) return ST_SUCCESS;   /* another process's hint: accepted (as Windows), not kept */
-        proc_page_priority = v;
-        return ST_SUCCESS;
+        return set_hint(h, cls, &v, 4);
     case 40:   /* ProcessInstrumentationCallback: a bare callback pointer or PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION
                 * {Version, Reserved, Callback}. Another process needs SeDebugPrivilege, as on Windows. Not implemented:
                 * accepting the callback without calling it would hide Titania's system calls from anti-cheat that
@@ -1077,17 +1135,13 @@ static WINAPI NTSTATUS_ tt_NtSetInformationProcess(HANDLE h, int cls, void *buf,
         if (!buf || len != 12) return ST_INFO_LENGTH_MISMATCH;
         ULONG st[3]; memcpy(st, buf, 12);
         if (st[0] != 1 || (st[1] & ~5u) || (st[2] & ~st[1])) return ST_INVALID_PARAMETER;
-        if (!self_process(h)) return ST_SUCCESS;   /* another process's hint: accepted (as Windows), not kept */
-        proc_throttle[0] = st[1]; proc_throttle[1] = st[2];
-        return ST_SUCCESS;
+        return set_hint(h, cls, st + 1, 8);
     }
     case 97:   /* ProcessLeapSecondInformation: PROCESS_LEAP_SECOND_INFO {Flags, Reserved}; Flags: SIXTY_SECOND (1) */
         if (!buf || len != 8) return ST_INFO_LENGTH_MISMATCH;
         memcpy(&v, buf, 4);
         if (v & ~1u || ((ULONG *)buf)[1]) return ST_INVALID_PARAMETER;
-        if (!self_process(h)) return ST_SUCCESS;   /* another process's hint: accepted (as Windows), not kept */
-        proc_leap_flags = v;
-        return ST_SUCCESS;
+        return set_hint(h, cls, &v, 4);
     /* classes Windows only answers queries for */
     case 0: case 2: case 3: case 4: case 7: case 20: case 24: case 26: case 27: case 30: case 36: case 37: case 38:
     case 43: case 58: case 60: case 61:

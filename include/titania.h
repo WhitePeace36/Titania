@@ -971,7 +971,13 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type);
 SIZE_T tt_virtual_query(const void *addr, void *mbi, SIZE_T len, DWORD *err);
 /* MEMORY_BASIC_INFORMATION of either runtime (a 64-bit process answers a 32-bit one and the other way round) */
 struct tt_vm_mbi { uint64_t base, alloc_base, size; uint32_t alloc_prot, state, protect, type; };
-enum { TT_VM_ALLOC = 1, TT_VM_FREE = 2, TT_VM_PROTECT = 3, TT_VM_QUERY = 4, TT_VM_HCOUNT = 5, TT_VM_IL = 6, TT_VM_GEN = 7 };   /* IL: the process's integrity RID in *out */
+enum { TT_VM_ALLOC = 1, TT_VM_FREE = 2, TT_VM_PROTECT = 3, TT_VM_QUERY = 4, TT_VM_HCOUNT = 5, TT_VM_IL = 6, TT_VM_GEN = 7, TT_VM_PINFO = 8 };   /* IL: the process's integrity RID in *out */
+/* another process's settings (PINFO): sets (set) or reads its value of a process information class in process pid; d: the
+ * value, 24 bytes in and out (tt_process_info_serve, ntdll.cpp, has the layouts). The caller checked its handle's rights,
+ * the value and its privileges. Returns the target's NTSTATUS, or STATUS_ACCESS_DENIED with *reached false when the
+ * process did not answer (gone, not Titania, stopped, of a higher integrity level) */
+LONG tt_hbroker_pinfo(pid_t pid, bool set, int cls, uint8_t d[24], bool *reached);
+LONG tt_process_info_serve(bool set, int cls, uint8_t d[24]);   /* the target's side (its broker's thread: no TEB) */
 int tt_vm_gen_fd(void);   /* kernel32.cpp: this process's VM generation page (a memfd, uint64 at 0), -1: none */
 /* process pid's VM generation page (TT_VM_GEN), mapped read-only, NULL: no answer (kernel32_ext.cpp's WPM cache) */
 const uint64_t *tt_hbroker_vm_gen(pid_t pid);
