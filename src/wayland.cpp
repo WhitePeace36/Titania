@@ -494,7 +494,11 @@ static void *event_thread(void *p)
         if (pi == &wp_fifo_manager_v1_interface) hint = " (already_exists: a second wp_fifo_v1 on one wl_surface)";
         else if (pi == &wp_commit_timing_manager_v1_interface) hint = " (commit_timer_exists: a second wp_commit_timer_v1 on one wl_surface)";
         else if (pi == &wp_tearing_control_manager_v1_interface) hint = " (tearing_control_exists: a second wp_tearing_control_v1 on one wl_surface)";
+        else if (pi == &wp_linux_drm_syncobj_manager_v1_interface) hint = " (surface_exists: a second wp_linux_drm_syncobj_surface_v1 on one wl_surface)";
     }
+    /* not bound by Titania (no header here): Mesa's WSI makes it per surface for non-sRGB colour spaces */
+    if (err == EPROTO && pi && code == 1 && !strcmp(pi->name, "wp_color_manager_v1"))
+        hint = " (surface_exists: a second wp_color_management_surface_v1 on one wl_surface)";
     if (err == EPROTO)
         tt_log("Wayland connection lost: protocol error %u on %s@%u%s\n", code, pi ? pi->name : "(unknown)", pid, hint);
     else if (err)

@@ -7,12 +7,14 @@
  * on the same one) and never reach the compositor.
  * After every step frames are presented: a protocol error ends the process (no "VKWSI OK"). */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "vk_common.h"
 
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcW(h, m, w, l); }
 static void pump(void) { MSG msg; while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); } }
 static int fails;
+static int hdr;   /* "hdr": a non-sRGB colour space (Mesa's wp_color_management_surface_v1 on the surface) */
 #define EXPECT(c, ...) do { if (!(c)) { printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); fails++; } } while (0)
 
 struct dv {
@@ -41,9 +43,9 @@ static int dv_init(struct dv *d, HWND h, VkSurfaceKHR *first)
 {
     memset(d, 0, sizeof *d);
     LOAD(NULL, vkCreateInstance);
-    const char *iexts[] = { "VK_KHR_surface", "VK_KHR_win32_surface" };
+    const char *iexts[] = { "VK_KHR_surface", "VK_KHR_win32_surface", "VK_EXT_swapchain_colorspace" };
     VkApplicationInfo ai = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "vkwsi", 1, "titania-test", 1, VK_API_VERSION_1_1 };
-    VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &ai, 0, NULL, 2, iexts };
+    VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &ai, 0, NULL, hdr ? 3u : 2u, iexts };
     if (vkCreateInstance(&ici, NULL, &d->inst) != VK_SUCCESS) { printf("vkCreateInstance failed\n"); return 0; }
     VkInstance inst = d->inst;
     LOAD(inst, vkEnumeratePhysicalDevices); LOAD(inst, vkGetPhysicalDeviceQueueFamilyProperties); LOAD(inst, vkCreateDevice);
@@ -103,11 +105,17 @@ static void dv_done(struct dv *d)
 static VkResult make_chain(struct dv *d, VkSurfaceKHR s, VkSwapchainKHR old, VkPresentModeKHR mode, VkSwapchainKHR *out)
 {
     VkSurfaceCapabilitiesKHR caps; d->Caps(d->pd, s, &caps);
-    uint32_t nf = 16; VkSurfaceFormatKHR fmts[16]; d->Formats(d->pd, s, &nf, fmts);
+    uint32_t nf = 64; VkSurfaceFormatKHR fmts[64]; d->Formats(d->pd, s, &nf, fmts);
     uint32_t nm = 8; VkPresentModeKHR modes[8]; d->Modes(d->pd, s, &nm, modes);
     VkPresentModeKHR pm = VK_PRESENT_MODE_FIFO_KHR;
     for (uint32_t i = 0; i < nm; i++) if (modes[i] == mode) pm = mode;
-    VkSwapchainCreateInfoKHR sw = { VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, NULL, 0, s, caps.minImageCount + 1, fmts[0].format, fmts[0].colorSpace,
+    uint32_t fi = 0;
+    if (hdr) {
+        while (fi < nf && (fmts[fi].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR || fmts[fi].colorSpace == VK_COLOR_SPACE_PASS_THROUGH_EXT)) fi++;
+        if (fi == nf) { printf("VKWSI SKIP (no non-sRGB colour space)\n"); exit(0); }
+        static int shown; if (!shown++) printf("colour space %d, format %d\n", fmts[fi].colorSpace, fmts[fi].format);
+    }
+    VkSwapchainCreateInfoKHR sw = { VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, NULL, 0, s, caps.minImageCount + 1, fmts[fi].format, fmts[fi].colorSpace,
         caps.currentExtent, 1, VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL,
         caps.currentTransform, VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, pm, VK_TRUE, old };
     if (caps.maxImageCount && sw.minImageCount > caps.maxImageCount) sw.minImageCount = caps.maxImageCount;
@@ -155,8 +163,9 @@ static HWND make_window(const wchar_t *title, int x)
     return h;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    hdr = argc > 1 && !strcmp(argv[1], "hdr");
     setvbuf(stdout, NULL, _IONBF, 0);
     WNDCLASSW wc = { 0, proc, 0, 0, GetModuleHandleW(NULL), NULL, LoadCursorW(NULL, (LPCWSTR)IDC_ARROW), NULL, NULL, L"vkwsi" };
     RegisterClassW(&wc);
