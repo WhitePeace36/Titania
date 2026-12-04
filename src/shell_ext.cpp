@@ -335,6 +335,7 @@ static bool is_hostopen(const std::u16string &exe)
 }
 #define SEE_MASK_CLASSNAME 0x1
 #define SEE_MASK_CLASSKEY 0x3
+#define SEE_MASK_IDLIST 0x4   /* SEE_MASK_INVOKEIDLIST (0xC) includes it */
 /* run a verb's command. hostopen.exe runs in this process: the command template is split into
  * arguments before the directives are replaced, so a file or URL is always exactly one argument
  * (review F2). Anything else runs as a Windows process. */
@@ -403,8 +404,16 @@ static int program_class(const std::u16string &c)
 }
 static int shell_execute(SEIW *e)
 {
-    if (!e->lpFile || !*e->lpFile) return 2;   /* SE_ERR_FNF */
-    std::u16string verb = e->lpVerb ? (const char16_t *)e->lpVerb : u"", file = (const char16_t *)e->lpFile;
+    /* no file name: the item lpIDList names (SEE_MASK_IDLIST / INVOKEIDLIST; audit2 3.5: "open the install folder"
+     * of launchers built on PIDLs failed with SE_ERR_FNF). A PIDL without a file system path: not found. */
+    WCHAR idpath[1024];
+    const WCHAR *fname = e->lpFile;
+    if ((!fname || !*fname) && (e->fMask & SEE_MASK_IDLIST) && e->lpIDList) {
+        static auto path_of = (BOOL (WINAPI *)(const void *, WCHAR *, DWORD, int))tt_builtin_lookup("shell32", "SHGetPathFromIDListEx");
+        if (path_of && path_of(e->lpIDList, idpath, 1024, 0) && idpath[0]) fname = idpath;
+    }
+    if (!fname || !*fname) return 2;   /* SE_ERR_FNF */
+    std::u16string verb = e->lpVerb ? (const char16_t *)e->lpVerb : u"", file = (const char16_t *)fname;
     ArgCtx a;
     a.params = e->lpParameters ? (const char16_t *)e->lpParameters : u"";
     a.show = e->nShow;
@@ -458,7 +467,9 @@ static int shell_execute(SEIW *e)
 }
 static WINAPI BOOL tt_ShellExecuteExW(SEIW *e)
 {
-    if (!e || e->cbSize != sizeof(SEIW)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    /* a wrong cbSize: ERROR_ACCESS_DENIED, as Windows (audit2 3.5: was ERROR_INVALID_PARAMETER) */
+    if (!e) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (e->cbSize != sizeof(SEIW)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     e->hProcess = nullptr;
     int r = shell_execute(e);
     e->hInstApp = (HINSTANCE)(intptr_t)r;
@@ -477,7 +488,8 @@ typedef struct {
 } SEIA;
 static WINAPI BOOL tt_ShellExecuteExA(SEIA *a)
 {
-    if (!a || a->cbSize != sizeof(SEIA)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!a) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (a->cbSize != sizeof(SEIA)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     tt::A16 verb(a->lpVerb), file(a->lpFile), par(a->lpParameters), dir(a->lpDirectory), cls(a->lpClass);
     SEIW w = {};
     w.cbSize = sizeof w; w.fMask = a->fMask; w.hwnd = a->hwnd; w.nShow = a->nShow; w.lpIDList = a->lpIDList;

@@ -622,6 +622,58 @@ static void test_hostopen(void)
         CHECK((INT_PTR)ShellExecuteA(NULL, NULL, url, NULL, NULL, SW_SHOWNORMAL) > 32);
         CHECK(xdg_wait(c, last, sizeof last) && ends_with(last, "/tt_hostopen doc.txt"));
     }
+    /* audit2 3.5: SEE_MASK_IDLIST / SEE_MASK_INVOKEIDLIST without lpFile open the folder the PIDL names (a path with a
+     * space); a wrong cbSize fails with ERROR_ACCESS_DENIED (bug: SE_ERR_FNF, ERROR_INVALID_PARAMETER) */
+    {
+        char folder[MAX_PATH];
+        snprintf(folder, sizeof folder, "%stt_idlist dir", dir);
+        CreateDirectoryA(folder, NULL);
+        PIDLIST_ABSOLUTE pidl = ILCreateFromPathA(folder);
+        CHECK(pidl != NULL);
+        static const ULONG masks[] = { SEE_MASK_IDLIST, SEE_MASK_INVOKEIDLIST };
+        for (int i = 0; i < 2 && pidl; i++) {
+            SHELLEXECUTEINFOA se = { sizeof se };
+            se.fMask = masks[i]; se.lpIDList = pidl; se.nShow = SW_SHOWNORMAL;
+            c = xdg_lines(NULL, 0);
+            SetLastError(0xdeadbeef);
+            BOOL ok = ShellExecuteExA(&se);
+            if (!ok) printf("  IDLIST %#lx: error %lu hInstApp %Id\n", masks[i], GetLastError(), (INT_PTR)se.hInstApp);
+            CHECK(ok && (INT_PTR)se.hInstApp > 32);
+            CHECK(xdg_wait(c, last, sizeof last) && ends_with(last, "/tt_idlist dir"));
+        }
+        {   /* the W form, an empty lpFile */
+            SHELLEXECUTEINFOW se = { sizeof se };
+            se.fMask = SEE_MASK_IDLIST; se.lpIDList = pidl; se.lpFile = L""; se.nShow = SW_SHOWNORMAL;
+            c = xdg_lines(NULL, 0);
+            CHECK(pidl && ShellExecuteExW(&se));
+            CHECK(xdg_wait(c, last, sizeof last) && ends_with(last, "/tt_idlist dir"));
+        }
+        /* failing: the mask without a PIDL; a PIDL without the mask; no file system path (the empty PIDL: the desktop
+         * folder has one, so an absolute zero-length list is not used here) */
+        SHELLEXECUTEINFOA se = { sizeof se };
+        se.fMask = SEE_MASK_IDLIST; se.nShow = SW_SHOWNORMAL;
+        c = xdg_lines(NULL, 0);
+        SetLastError(0xdeadbeef);
+        CHECK(!ShellExecuteExA(&se) && GetLastError() == ERROR_FILE_NOT_FOUND && (INT_PTR)se.hInstApp == SE_ERR_FNF);
+        se.fMask = 0; se.lpIDList = pidl;
+        SetLastError(0xdeadbeef);
+        CHECK(!ShellExecuteExA(&se) && GetLastError() == ERROR_FILE_NOT_FOUND && (INT_PTR)se.hInstApp == SE_ERR_FNF);
+        /* cbSize: 0, one short, one more; A and W */
+        static const DWORD sizes_a[] = { 0, sizeof(SHELLEXECUTEINFOA) - 1, sizeof(SHELLEXECUTEINFOA) + 1, 0xFFFFFFFF };
+        for (int i = 0; i < 4; i++) {
+            SHELLEXECUTEINFOA sa = { sizes_a[i] }; sa.lpFile = folder;
+            SetLastError(0xdeadbeef);
+            CHECK(!ShellExecuteExA(&sa) && GetLastError() == ERROR_ACCESS_DENIED);
+            SHELLEXECUTEINFOW sw = { sizes_a[i] };   /* (the A and W structures have the same size) */
+            sw.lpFile = L"C:\\windows";
+            SetLastError(0xdeadbeef);
+            CHECK(!ShellExecuteExW(&sw) && GetLastError() == ERROR_ACCESS_DENIED);
+        }
+        Sleep(200);
+        CHECK(xdg_lines(NULL, 0) == c);   /* nothing opened for the failures */
+        if (pidl) ILFree(pidl);
+        RemoveDirectoryA(folder);
+    }
     /* hostopen.exe as a program (what a program that reads the command from HKCR runs) */
     STARTUPINFOA si = { sizeof si };
     PROCESS_INFORMATION pi;
