@@ -226,7 +226,8 @@ void tt_wl::pace_detach(struct tt_wl_window *ww)
  * discarded, outstanding, TT_PACE_* the compositor has (with wp_presentation), TT_PACE_* managers
  * bound, toplevel surfaces replaced on hide, state (1 shown, 2 configured, 4 role objects, 8 content
  * subsurface, 16 decoration object, 32 pointer focus, 64 keyboard focus), commits waiting now, opaque regions declared on this surface,
- * made for this surface (1 confinement, 2 idle inhibitor, 4 pointer lock), commits waiting as the
+ * made for this window's surfaces (1 confinement, 2 idle inhibitor, 4 pointer lock, 8 the confinement or lock is on the content
+ * subsurface, 16 the confinement has a region), commits waiting as the
  * last hide found them, constrained feedback for a replaced surface, whether the last hide found a
  * wait_barrier sent on its surface }; op 2: send a request that is a protocol error; op 3: the next hide
  * gives up the surface as if a paced frame were still queued (replace_surface); op 1: the frames
@@ -255,9 +256,11 @@ int tt_wl_test_pace(struct tt_wl_window *ww, int op, int64_t *out, int max)
                          (int64_t)((ww->shown ? 1 : 0) | (ww->configured ? 2 : 0) | (ww->xdg && ww->top ? 4 : 0) | (ww->vk_sub ? 8 : 0) | (ww->deco ? 16 : 0) |
                                    (wl.pointer_focus == ww ? 32 : 0) | (wl.keyboard_focus == ww ? 64 : 0)),
                          ww->pace_waiting, (int64_t)ww->opaque_decls,
-                         (int64_t)((wl.confined && wl.confined_surface && wl.confined_surface == ww->surface ? 1 : 0) |
+                         (int64_t)((wl.confined && wl.confined_surface && (wl.confined_surface == ww->surface || wl.confined_surface == ww->vk_surface) ? 1 : 0) |
                                    (wl.idle_inhibitor && wl.inhibit_surface && wl.inhibit_surface == ww->surface ? 2 : 0) |
-                                   (wl.locked && wl.locked_surface && (wl.locked_surface == ww->surface || wl.locked_surface == ww->vk_surface) ? 4 : 0)),
+                                   (wl.locked && wl.locked_surface && (wl.locked_surface == ww->surface || wl.locked_surface == ww->vk_surface) ? 4 : 0) |
+                                   (ww->vk_surface && ((wl.confined && wl.confined_surface == ww->vk_surface) || (wl.locked && wl.locked_surface == ww->vk_surface)) ? 8 : 0) |
+                                   (wl.confined && wl.confined_has_rgn && (wl.confined_surface == ww->surface || wl.confined_surface == ww->vk_surface) ? 16 : 0)),
                          ww->pace_hide_waiting, (int64_t)ww->pace_stale, (int64_t)ww->pace_hide_wait_sent };
         for (; n < 17 && n < max; n++) out[n] = v[n];
     } else {

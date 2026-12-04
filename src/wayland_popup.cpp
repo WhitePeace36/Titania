@@ -235,13 +235,9 @@ static int replace_surface(struct tt_wl_window *ww)
         wl.inhibit_surface = ww->surface;
         wl.idle_inhibitor = ww->surface ? zwp_idle_inhibit_manager_v1_create_inhibitor(wl.idle_mgr, ww->surface) : NULL;
     }
-    if (wl.confined && wl.confined_surface == old) {
-        zwp_confined_pointer_v1_destroy(wl.confined);
-        wl.confined_surface = ww->surface;
-        wl.confined = ww->surface ? zwp_pointer_constraints_v1_confine_pointer(wl.constraints, ww->surface, wl.pointer, NULL, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT) : NULL;
-    }
+    if (wl.confined && wl.confined_surface == old) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; wl.confined_surface = NULL; }
     if (wl.locked && wl.locked_surface == old) { zwp_locked_pointer_v1_destroy(wl.locked); wl.locked = NULL; wl.locked_surface = NULL; }
-    update_lock();   /* follows the focus (and the lock's surface) */
+    update_constraint();   /* made again on the new surface, following the focus */
     if (ww->ctype) { wp_content_type_v1_destroy(ww->ctype); ww->ctype = NULL; content_type_swapchain(ww); }   /* the content type moves too */
     wl_callback_add_listener(wl_display_sync(wl.display), &old_surface_listener, o);
     return lost;
@@ -304,6 +300,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     if (ww->attn) { ww->attn->ww = NULL; ww->attn = NULL; }   /* its token comes for nobody */
     if (ww->act) { ww->act->ww = NULL; ww->act = NULL; }
     warp_forget(ww);
+    if (wl.confine_ww == ww) wl.confine_ww = NULL;   /* ClipCursor's window: its confinement ends with it */
     /* a compositor move/resize of this window ends with it: later pointer events must not take the dead
      * window for the grab's owner, and user32 learns that the drag is over (its hand drag state) */
     tt_window *grab_win = wl.grab_ww == ww ? ww->win : NULL;
@@ -546,6 +543,7 @@ void tt_wl::ensure_vk_surface(struct tt_wl_window *ww)
         update_vk_viewport(ww);
         if (ww->configured && ww->shown) wl_surface_commit(ww->surface);
         pres_request(ww, true);
+        update_constraint();   /* the pointer is on the content surface now: a lock or confinement goes there */
     }
 }
 /* TITANIA_ALLOW_TEARING: async presentation for what Titania presents itself on the content surface

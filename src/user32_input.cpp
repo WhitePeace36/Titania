@@ -5,12 +5,24 @@
 
 static bool dinput_exclusive_mouse;
 static tt_window *cursor_root(void);
-static void update_pointer_mode(void)
+static bool cursor_blank;   /* the custom cursor shown has no visible pixel */
+static bool cursor_hidden(void) { return show_cursor_count < 0 || current_cursor == NULL || cursor_blank; }
+/* a window thread's: after the cursor, ClipCursor or the active window changed */
+void tt_user32::update_pointer_mode(void)
 {
-    /* mouse-look heuristic: hidden cursor + (clip or warp) => lock the pointer, run a virtual cursor */
-    bool lock = show_cursor_count < 0 || current_cursor == NULL;
-    lock = lock && (clip_active || pointer_locked) && active_hwnd;
+    /* mouse-look heuristic: hidden cursor + (clip or warp) => lock the pointer, run a virtual cursor; so is a clip to one
+     * pixel (SDL's relative mouse mode), the cursor cannot move */
+    bool pinned = clip_active && clip_rect.right - clip_rect.left <= 1 && clip_rect.bottom - clip_rect.top <= 1;
+    bool lock = ((cursor_hidden() && (clip_active || pointer_locked)) || pinned) && active_hwnd;
     lock = lock || (dinput_exclusive_mouse && active_hwnd);              /* DISCL_EXCLUSIVE | DISCL_FOREGROUND mouse */
+    /* the clip confines the pointer to the active window's surface; while locked the Wayland side keeps only the lock.
+     * Always told (bug: a ClipCursor(NULL) with the cursor hidden left the confinement in place) */
+    tt_window *cw = clip_active ? tt_window_get(active_hwnd) : NULL;
+    if (cw && cw->wl) {
+        LONG ox, oy; surface_origin(cw, &ox, &oy);
+        RECT r = { clip_rect.left - ox, clip_rect.top - oy, clip_rect.right - ox, clip_rect.bottom - oy };
+        tt_wl_pointer_confine(cw, &r);
+    } else tt_wl_pointer_confine(NULL, NULL);
     if (lock == pointer_locked) return;
     if (!lock) {
         /* the virtual cursor moved with the user's motion while locked: the pointer comes back where
@@ -239,14 +251,12 @@ WINAPI BOOL tt_user32::tt_SetCursorPos(int x, int y)
     cursor_moved(old);
     /* a hidden cursor moved by the application: mouse-look, the pointer is locked and drives a
      * virtual cursor (a warp each frame would race the user's motion) */
-    if (!pointer_locked && (show_cursor_count < 0 || current_cursor == NULL) && active_hwnd) { pointer_locked = true; tt_wl_pointer_lock(true); }
+    if (!pointer_locked && cursor_hidden() && active_hwnd) { pointer_locked = true; tt_wl_pointer_lock(true); }
     return TRUE;
 }
 static WINAPI BOOL tt_ClipCursor(const RECT *r)
 {
     if (r) { clip_rect = *r; clip_active = true; } else clip_active = false;
-    tt_window *w = tt_window_get(active_hwnd);
-    if (w && !(show_cursor_count < 0 || current_cursor == NULL)) tt_wl_pointer_confine(w, clip_active);
     update_pointer_mode();
     if (clip_active) {   /* a cursor outside the new rectangle moves into it at once */
         POINT old = cursor_pos;
@@ -257,7 +267,7 @@ static WINAPI BOOL tt_ClipCursor(const RECT *r)
     return TRUE;
 }
 static WINAPI BOOL tt_GetClipCursor(RECT *r) { *r = clip_active ? clip_rect : monitor_rect(0); return TRUE; }
-bool tt_cursoricon_show(HCURSOR c);   /* cursoricon.cpp */
+bool tt_cursoricon_show(HCURSOR c, bool *blank);   /* cursoricon.cpp */
 HCURSOR tt_set_cursor_internal(HCURSOR c);
 static HCURSOR cursor_applied = (HCURSOR)(intptr_t)-1;   /* what tt_set_cursor_internal gave the compositor last */
 static bool cursor_applied_visible;
@@ -287,7 +297,9 @@ HCURSOR tt_set_cursor_internal(HCURSOR c)
     if (c == applied && visible == applied_visible) return o;
     applied = c; applied_visible = visible;
     int idc = (show_cursor_count < 0 || !c) ? 0 : ((uintptr_t)c < 0x10000 ? (int)(uintptr_t)c : 32512);
-    if (!idc || (uintptr_t)c < 0x10000 || !tt_cursoricon_show(c)) tt_wl_set_cursor_shape(idc);   /* custom images: cursoricon.cpp */
+    bool blank = false;
+    if (!idc || (uintptr_t)c < 0x10000 || !tt_cursoricon_show(c, &blank)) tt_wl_set_cursor_shape(idc);   /* custom images: cursoricon.cpp */
+    cursor_blank = blank;
     update_pointer_mode();
     return o;
 }

@@ -190,7 +190,7 @@ void  tt_wl_vulkan_presented(struct tt_wl_window *ww, void *wls);     /* a swapc
 void *tt_wl_content_surface(struct tt_wl_window *ww, void **display);  /* the same surface for Titania's own presenters (EGL, other processes' frames) */
 void  tt_wl_set_cursor_shape(int idc);          /* IDC_* id, 0 = hidden */
 void  tt_wl_pointer_lock(bool lock);            /* relative mode for mouse-look */
-void  tt_wl_pointer_confine(tt_window *w, bool on);
+void  tt_wl_pointer_confine(tt_window *w, const RECT *r);   /* ClipCursor: r in w's surface coordinates (NULL: all of it); w NULL: none */
 bool  tt_wl_warp_pointer(struct tt_wl_window *ww, double sx, double sy);   /* SetCursorPos: the pointer follows (surface coordinates) */
 int   tt_wl_test_warps(int *hints, int *pending);   /* test hooks: warps and lock hints sent, warps in flight */
 bool  tt_wl_test_fake_pointer(int op, double x, double y);   /* test hooks: pointer input through the compositor (KWin fake input) */

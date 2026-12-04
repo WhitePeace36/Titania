@@ -388,6 +388,7 @@ static void test_content_type(void)
  * after an unlock (the lock is on the content surface). nowarp (TITANIA_TEST_NO_POINTER_WARP=1, as on
  * compositors without pointer-warp): only the locked pointer's hint can put the pointer back, it must
  * reach the content surface before the lock goes */
+static void test_cursor_constraints(HWND h, BOOL content);
 static void test_gl_pointer(BOOL nowarp)
 {
     int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
@@ -429,9 +430,80 @@ static void test_gl_pointer(BOOL nowarp)
     CHECK(pos_is(450, 280));
     CHECK(fake(1, 1, 1));
     CHECK(wait_pos(451, 281, 2000));
+    test_cursor_constraints(g, TRUE);
     wglMakeCurrent(NULL, NULL); wglDeleteContext(rc); ReleaseDC(g, dc);
     DestroyWindow(g);
     pump_for(100);
+}
+
+/* the constraints made for h's surfaces (TitaniaWlTestPace value 13): 1 confinement, 4 pointer lock, 8 on the content
+ * subsurface, 16 the confinement has a region; pumps up to ms for (v & mask) == want, returns v */
+static LONGLONG constraints_until(HWND h, LONGLONG mask, LONGLONG want, DWORD ms)
+{
+    static int (WINAPI *pace)(HWND, int, LONGLONG *, int, void *, const LONGLONG *);
+    if (!pace) pace = (void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaWlTestPace");
+    LONGLONG v[17] = { 0 };
+    DWORD end = GetTickCount() + ms;
+    for (;;) {
+        CHECK(pace && pace(h, 0, v, 17, NULL, NULL) == 17);
+        if ((v[13] & mask) == want || (LONG)(end - GetTickCount()) <= 0) return v[13];
+        pump_for(10);
+    }
+}
+/* ClipCursor, a hidden cursor (SetCursor(NULL), a fully transparent custom cursor) and a one-pixel clip (SDL's relative
+ * mouse mode) in every order on h (active, the pointer over it): one constraint at most, locked or confined, never both
+ * (already_constrained ends the connection); ClipCursor(NULL) while hidden ends the confinement (bug: kept, the pointer
+ * stuck on the border); content: h has a content subsurface, which gets them (bug: the confinement went on the
+ * toplevel's surface, which a Vulkan window never has the pointer over) */
+static void test_cursor_constraints(HWND h, BOOL content)
+{
+    HCURSOR arrow = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    BYTE and_bits[32 * 4], xor_bits[32 * 4];
+    memset(and_bits, 0xff, sizeof and_bits); memset(xor_bits, 0, sizeof xor_bits);   /* AND 1, XOR 0: transparent */
+    HCURSOR blank = CreateCursor(GetModuleHandleW(NULL), 0, 0, 32, 32, and_bits, xor_bits);
+    CHECK(blank != NULL);
+    LONGLONG on = content ? 8 : 0;
+    RECT wr; GetWindowRect(h, &wr);
+    RECT inner = { wr.left + 20, wr.top + 20, wr.right - 20, wr.bottom - 20 }, all = { -100000, -100000, 100000, 100000 };
+    SetCursor(arrow);
+    CHECK(fake(0, 200, 200));
+    pump_for(100);
+    CHECK(ClipCursor(&inner));
+    CHECK((constraints_until(h, 31, 1 | 16 | on, 3000) & 31) == (1 | 16 | on));   /* confined to the rectangle, nothing else */
+    CHECK(ClipCursor(&all));
+    CHECK((constraints_until(h, 31, 1 | on, 3000) & 31) == (1 | on));             /* the whole surface: no region */
+    /* hidden + clip: mouse-look, the lock replaces the confinement */
+    SetCursor(NULL);
+    CHECK((constraints_until(h, 13, 4 | on, 3000) & 13) == (4 | on));
+    CHECK(ClipCursor(NULL));                         /* still hidden: still locked, never confined */
+    CHECK((constraints_until(h, 5, 4, 3000) & 5) == 4);
+    SetCursor(arrow);
+    CHECK((constraints_until(h, 5, 0, 3000) & 5) == 0);   /* shown, no clip: free */
+    /* a transparent custom cursor hides the cursor as SetCursor(NULL) does */
+    CHECK(ClipCursor(&inner));
+    CHECK((constraints_until(h, 5, 1, 3000) & 5) == 1);
+    SetCursor(blank);
+    CHECK((constraints_until(h, 5, 4, 3000) & 5) == 4);
+    CHECK(ClipCursor(NULL));
+    SetCursor(arrow);
+    CHECK((constraints_until(h, 5, 0, 3000) & 5) == 0);
+    /* hidden first, then the clip; ClipCursor(NULL) with the cursor hidden, then shown */
+    SetCursor(NULL);
+    CHECK(ClipCursor(&inner));
+    CHECK((constraints_until(h, 5, 4, 3000) & 5) == 4);
+    CHECK(ClipCursor(NULL));
+    SetCursor(arrow);
+    CHECK((constraints_until(h, 5, 0, 3000) & 5) == 0);
+    /* a one-pixel clip with a visible cursor: the cursor cannot move, the pointer is locked; ended with the clip */
+    POINT p; GetCursorPos(&p);
+    RECT one = { p.x, p.y, p.x + 1, p.y + 1 };
+    CHECK(ClipCursor(&one));
+    CHECK((constraints_until(h, 5, 4, 3000) & 5) == 4);
+    CHECK(ClipCursor(NULL));
+    CHECK((constraints_until(h, 5, 0, 3000) & 5) == 0);
+    CHECK(DestroyCursor(blank));
+    printf("cursor constraints checked (content subsurface: %d)\n", content);
+    pump_for(50);
 }
 
 /* pump until hints(h, what) == v, at most ms */
@@ -1270,6 +1342,7 @@ int main(int argc, char **argv)
         pump_for(100);
         test_mousemove();
         test_warp();
+        if (fake(0, 100, 100)) test_cursor_constraints(win, FALSE);   /* (a pointer: KWin's fake input) */
         test_content_type();
         test_inhibit();
         test_icon_wayland();

@@ -466,6 +466,9 @@ void tt_user_on_focus(tt_window *w, bool focused)
         if (w->minimized && w->restore_on_focus) queue_post(w->thread, w->hwnd, WM_SYSCOMMAND, 0xF120 /* SC_RESTORE */, TT_SC_RESTORE_FOCUS);
         queue_post(w->thread, w->hwnd, WM_ACTIVATEAPP, TRUE, 0); queue_post(w->thread, w->hwnd, WM_ACTIVATE, w->minimized && !w->restore_on_focus ? 0x10001 : 1, 0);   /* HIWORD: fMinimized */
         if (!back) queue_post(w->thread, keep, WM_SETFOCUS, 0, 0);
+        /* a clip or hidden cursor set while inactive takes effect now (on the window's thread, which owns that state). Not
+         * on deactivation: the compositor ends the constraint itself then, and an unlock from here would warp the pointer */
+        tt_post_thread_call(w->thread, [](void *) { update_pointer_mode(); }, NULL);
     }
     else {
         for (uint8_t &k : key_state) k &= 1;   /* avoid stuck keys (Alt+Tab); Caps/Num/Scroll Lock stay toggled */

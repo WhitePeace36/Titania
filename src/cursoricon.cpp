@@ -17,6 +17,7 @@
  */
 #include "titania.h"
 #include <png.h>
+#include <algorithm>
 #include <atomic>
 #include <time.h>
 #include <pthread.h>
@@ -764,12 +765,14 @@ bool tt_cursoricon_pixels(HICON h, std::vector<uint32_t> &premul, int *w, int *h
 }
 /* SetCursor with a custom cursor: hand its image to the compositor (animated ones step on a timer
  * thread); false for system cursors */
-bool tt_cursoricon_show(HCURSOR c)
+/* blank: the cursor has no visible pixel (a game hiding it with a blank cursor, as Wine's cursor_buffer_is_transparent sees it) */
+bool tt_cursoricon_show(HCURSOR c, bool *blank)
 {
     unsigned gen = anim_gen.fetch_add(1) + 1;   /* any running animation stops */
     icon_obj *o = get_icon((HICON)c);
     if (!o) return false;
     std::vector<uint32_t> pm = premultiplied(o);
+    *blank = o->seq.size() <= 1 && std::all_of(pm.begin(), pm.end(), [](uint32_t p) { return !(p >> 24); });
     tt_wl_set_cursor_image(pm.data(), o->w, o->h, o->hx, o->hy);
     if (o->seq.size() > 1) {
         anim_job *j = new anim_job{ {}, gen };

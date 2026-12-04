@@ -239,6 +239,11 @@ struct tt_wl_state {
     unsigned focus_epoch = 1;                /* counts the keyboard coming to a surface of ours (atomic) */
     int cursor_idc = 32512;
     bool want_lock;
+    struct tt_wl_window *confine_ww;         /* ClipCursor's window (NULL: no clip) */
+    bool confine_has_rect;                   /* else the whole surface */
+    int confine_rect[4];                     /* its rectangle in the window's surface coordinates (application pixels) */
+    bool confined_has_rgn;                   /* what the confinement was made with (surface units) */
+    int confined_rgn[4];
     int repeat_rate, repeat_delay, repeat_fd = -1;
     uint32_t repeat_key;
     tt_monitor monitors[16];
@@ -338,7 +343,7 @@ extern const struct zwp_relative_pointer_v1_listener relptr_listener;
 void stop_repeat(void);
 extern const struct wl_surface_listener surface_listener;
 void update_inhibit(struct tt_wl_window *ww);
-void update_lock(void);
+void update_constraint(void);   /* the pointer lock or confinement wanted now (focus, surfaces) */
 void update_vk_viewport(struct tt_wl_window *ww);
 void size_limits(struct tt_wl_window *ww);   /* the toplevel's min/max size: fixed (no WS_THICKFRAME, floating) or none */
 struct wl_surface *top_content(struct tt_wl_window *ww);
