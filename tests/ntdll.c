@@ -1703,7 +1703,9 @@ static void test_query_attributes(void)
 }
 /* "qattr DIR" (run_tests.sh made DIR with host objects a Windows program cannot make): a FIFO answers without blocking
  * (review 258 L1: the open waited for a writer), a directory without read permission answers (the open failed with
- * STATUS_ACCESS_DENIED), a symlink gives its target's attributes, a dangling one is a missing name */
+ * STATUS_ACCESS_DENIED), a file symlink gives its target's attributes; a directory and a dangling symlink are reparse
+ * points as on Windows (the name itself, not followed: bug, it was a missing name and a plain directory). Opened with
+ * FILE_OPEN_REPARSE_POINT they are the link: FileAttributeTagInformation, FSCTL_GET_REPARSE_POINT (NtFsControlFile). */
 static int query_attributes_host(const char *dir)
 {
     NTF(NTSTATUS, NtQueryAttributesFile, OA *, void *);
@@ -1722,7 +1724,39 @@ static int query_attributes_host(const char *dir)
     QPATH(L"link");
     CHECK(pNtQueryFullAttributesFile(&oa, &fl) == 0 && fl.Eof.QuadPart == 5 && !(fl.Attributes & FILE_ATTRIBUTE_DIRECTORY));
     QPATH(L"dangling");
-    CHECK(pNtQueryAttributesFile(&oa, &b) == (NTSTATUS)0xC0000034);
+    CHECK(pNtQueryAttributesFile(&oa, &b) == 0 && b.Attributes == 0x420);   /* ARCHIVE | REPARSE_POINT */
+    CHECK(pNtQueryFullAttributesFile(&oa, &fl) == 0 && fl.Eof.QuadPart == 0 && fl.Attributes == 0x420);
+    NTF(NTSTATUS, NtCreateFile, HANDLE *, ACCESS_MASK, OA *, IOSB *, LARGE_INTEGER *, ULONG, ULONG, ULONG, ULONG, void *, ULONG);
+    NTF(NTSTATUS, NtQueryInformationFile, HANDLE, IOSB *, void *, ULONG, int);
+    NTF(NTSTATUS, NtFsControlFile, HANDLE, HANDLE, void *, void *, IOSB *, ULONG, void *, ULONG, void *, ULONG);
+    NTF(NTSTATUS, NtClose, HANDLE);
+    if (!pNtCreateFile || !pNtQueryInformationFile || !pNtFsControlFile || !pNtClose) return 1;
+    IOSB io; HANDLE h; ULONG tag[2]; BYTE rp[512];
+    CHECK(pNtCreateFile(&h, FILE_READ_ATTRIBUTES, &oa, &io, NULL, 0, 7, 1 /* FILE_OPEN */, 0, NULL, 0) == (NTSTATUS)0xC0000034);   /* followed: nothing there */
+    CHECK(pNtCreateFile(&h, FILE_READ_ATTRIBUTES, &oa, &io, NULL, 0, 7, 1, 0x200000 /* FILE_OPEN_REPARSE_POINT */, NULL, 0) == 0);
+    if (h) {
+        CHECK(pNtQueryInformationFile(h, &io, tag, sizeof tag, 35) == 0 && tag[0] == 0x420 && tag[1] == 0xA000000C);
+        CHECK(pNtFsControlFile(h, NULL, NULL, NULL, &io, 0x900A8, NULL, 0, rp, 4) == (NTSTATUS)0xC0000023);   /* STATUS_BUFFER_TOO_SMALL: no header */
+        CHECK(pNtFsControlFile(h, NULL, NULL, NULL, &io, 0x900A8, NULL, 0, rp, 10) == (NTSTATUS)0x80000005 && io.Information == 10);   /* BUFFER_OVERFLOW */
+        CHECK(pNtFsControlFile(h, NULL, NULL, NULL, &io, 0x900A8, NULL, 0, rp, sizeof rp) == 0 && io.Information == 20 + 2 * 2 * 7 &&
+              *(ULONG *)rp == 0xA000000C && *(USHORT *)(rp + 4) == 12 + 28 && *(ULONG *)(rp + 16) == 1 /* SYMLINK_FLAG_RELATIVE */ &&
+              *(USHORT *)(rp + 14) == 14 && !memcmp(rp + 20, L"nowhere", 14) && !memcmp(rp + 20 + *(USHORT *)(rp + 8), L"nowhere", 14));
+        pNtClose(h);
+    }
+    QPATH(L"dlink");
+    CHECK(pNtQueryAttributesFile(&oa, &b) == 0 && b.Attributes == 0x410);   /* DIRECTORY | REPARSE_POINT (bug: 0x10, followed) */
+    CHECK(pNtCreateFile(&h, FILE_READ_ATTRIBUTES, &oa, &io, NULL, 0, 7, 1, 0, NULL, 0) == 0);   /* followed: the target directory */
+    if (h) {
+        CHECK(pNtQueryInformationFile(h, &io, tag, sizeof tag, 35) == 0 && tag[0] == 0x10 && tag[1] == 0);
+        CHECK(pNtFsControlFile(h, NULL, NULL, NULL, &io, 0x900A8, NULL, 0, rp, sizeof rp) == (NTSTATUS)0xC0000275);   /* NOT_A_REPARSE_POINT */
+        pNtClose(h);
+    }
+    CHECK(pNtCreateFile(&h, FILE_READ_ATTRIBUTES, &oa, &io, NULL, 0, 7, 1, 0x200000, NULL, 0) == 0);
+    if (h) {
+        CHECK(pNtQueryInformationFile(h, &io, tag, sizeof tag, 35) == 0 && tag[0] == 0x410 && tag[1] == 0xA000000C);
+        CHECK(pNtQueryInformationFile(h, &io, tag, 7, 35) == (NTSTATUS)0xC0000004);   /* INFO_LENGTH_MISMATCH */
+        pNtClose(h);
+    }
 #undef QPATH
     printf(fails ? "NTDLL QATTR FAIL\n" : "NTDLL QATTR OK\n");
     return fails;

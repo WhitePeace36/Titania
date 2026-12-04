@@ -1249,6 +1249,15 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
         if (r) *r = 2;
         return TRUE;
     }
+    if (f->type == TT_OBJ_FILE) {   /* FSCTL_GET/SET/DELETE_REPARSE_POINT (file_reparse.cpp) */
+        extern bool tt_reparse_fsctl(tt_object *o, ULONG code, const void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st, ULONG *ret);
+        NTSTATUS st; ULONG n;
+        if (tt_reparse_fsctl(f.get(), c, i, in, o, on, &st, &n)) {
+            if (r) *r = n;
+            if (st) { typedef DWORD (WINAPI *map_t)(NTSTATUS); tt_set_last_error(((map_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError"))(st)); }
+            return st == 0;
+        }
+    }
     TT_TRACE("DeviceIoControl(%p, %#x, in %u, out %u): not supported\n", h, c, in, on);
     tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;

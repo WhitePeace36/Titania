@@ -769,6 +769,15 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
         if (ev && !st) { typedef BOOL (WINAPI *se_t)(HANDLE); ((se_t)tt_builtin_lookup("kernel32", "SetEvent"))(ev); }
         return st;
     }
+    if (o->type == TT_OBJ_FILE) {   /* FSCTL_GET/SET/DELETE_REPARSE_POINT (file_reparse.cpp) */
+        extern bool tt_reparse_fsctl(tt_object *o, ULONG code, const void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st, ULONG *ret);
+        NTSTATUS st; ULONG n;
+        if (tt_reparse_fsctl(o.get(), code, in, inl, out, outl, &st, &n)) {
+            if (io) { io->Status = st; io->Information = n; }
+            if (ev && st >= 0) { typedef BOOL (WINAPI *se_t)(HANDLE); ((se_t)tt_builtin_lookup("kernel32", "SetEvent"))(ev); }
+            return st;
+        }
+    }
     if (io) { io->Status = ST_INVALID_DEVICE_REQUEST; io->Information = 0; }
     return ST_INVALID_DEVICE_REQUEST;
 }

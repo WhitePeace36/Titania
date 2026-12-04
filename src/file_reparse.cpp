@@ -1,0 +1,211 @@
+/* file_reparse.cpp: reparse points on host symlinks. FSCTL_GET_REPARSE_POINT reads a link opened as itself
+ * (FILE_FLAG_OPEN_REPARSE_POINT, file.cpp open_link) as a symbolic link's REPARSE_DATA_BUFFER; FSCTL_SET_REPARSE_POINT
+ * turns an empty directory or file into a link (IO_REPARSE_TAG_SYMLINK or _MOUNT_POINT, a junction); FSCTL_DELETE_
+ * REPARSE_POINT turns a link back into an empty directory or file. Every change replaces a name with another; nothing
+ * is ever removed behind a link (Z: is the host's /). A link reads back as IO_REPARSE_TAG_SYMLINK, also one made as a
+ * junction: a host symlink keeps no tag. Other tags (third-party data) are not supported. */
+#include "file_internal.h"
+#include <string>
+
+bool tt_handle_name(tt_object *o, std::string *out);   /* share.cpp */
+void tt_share_close(tt_object *o);                     /* share.cpp */
+bool tt_dir_is_empty(const char *path);                /* file_path.cpp */
+namespace {
+constexpr NTSTATUS ST_OK = 0, ST_OVERFLOW = (NTSTATUS)0x80000005, ST_TOO_SMALL = (NTSTATUS)0xC0000023,
+    ST_INVALID_PARAMETER_ = (NTSTATUS)0xC000000D, ST_ACCESS_DENIED_ = (NTSTATUS)0xC0000022, ST_NOT_SUPPORTED = (NTSTATUS)0xC00000BB,
+    ST_NOT_EMPTY = (NTSTATUS)0xC0000101, ST_NOT_A_DIRECTORY = (NTSTATUS)0xC0000103, ST_NAME_NOT_FOUND = (NTSTATUS)0xC0000034,
+    ST_NOT_REPARSE = (NTSTATUS)0xC0000275, ST_TAG_INVALID = (NTSTATUS)0xC0000276, ST_TAG_MISMATCH = (NTSTATUS)0xC0000277,
+    ST_DATA_INVALID = (NTSTATUS)0xC0000278;
+constexpr ULONG TAG_MOUNT_POINT = 0xA0000003u, TAG_SYMLINK = TT_REPARSE_TAG_SYMLINK;
+constexpr ULONG FSCTL_SET = 0x900A4, FSCTL_GET = 0x900A8, FSCTL_DELETE = 0x900AC;
+
+NTSTATUS errno_status(int e)
+{
+    switch (e) {
+    case EACCES: case EPERM: case EROFS: case EBUSY: return ST_ACCESS_DENIED_;
+    case ENOTEMPTY: case EEXIST: return ST_NOT_EMPTY;
+    case ENOENT: return ST_NAME_NOT_FOUND;
+    default: return ST_INVALID_PARAMETER_;
+    }
+}
+uint16_t rd16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
+uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+void wr16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
+void wr32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+std::u16string u16(const char *s) { WCHAR *w = tt_u2w(s, -1); std::u16string r((const char16_t *)w); free(w); return r; }
+
+/* the handle's name for a change of its reparse data: the link it is (TT_FILE_LINK) or its file's current name */
+bool handle_name(tt_object *o, std::string *out)
+{
+    return tt_handle_name(o, out);
+}
+/* the handle now names what is at path: an O_PATH link, or (open_flags) the new directory or file */
+NTSTATUS rebind(tt_object *o, const std::string &path, int nfd, bool link, bool dir)
+{
+    if (nfd < 0) return errno_status(errno);
+    bool doc = o->u.file.delete_on_close, pd = o->u.file.posix_delete;
+    o->u.file.delete_on_close = o->u.file.posix_delete = false;   /* the share state of the replaced name goes, no delete */
+    tt_share_close(o);
+    int r = dup3(nfd, o->u.file.fd, O_CLOEXEC);
+    close(nfd);
+    if (r < 0) return errno_status(errno);
+    o->u.file.delete_on_close = doc; o->u.file.posix_delete = pd;
+    o->u.file.link = link ? TT_FILE_LINK : 0;
+    o->u.file.is_dir = dir;
+    free(o->u.file.path); o->u.file.path = strdup(path.c_str());
+    if (!link) tt_share_open(o, o->u.file.access, 7, false);   /* a new file: no other open of it */
+    tt_shortcuts_changed_unix(path.c_str());
+    return ST_OK;
+}
+std::string temp_name(const std::string &path)
+{
+    static int seq;
+    char b[64];
+    snprintf(b, sizeof b, ".tt-reparse-%d-%d", (int)getpid(), __atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
+    return path + b;
+}
+
+NTSTATUS get_reparse(tt_object *o, void *out, ULONG outl, ULONG *ret)
+{
+    if (o->u.file.link != TT_FILE_LINK) return ST_NOT_REPARSE;
+    if (!out || outl < 8) return ST_TOO_SMALL;   /* not even the header */
+    char t[PATH_MAX];
+    ssize_t n = readlinkat(o->u.file.fd, "", t, sizeof t - 1);
+    if (n <= 0) return n == 0 ? ST_NOT_REPARSE : errno_status(errno);
+    t[n] = 0;
+    std::u16string print, sub;
+    ULONG flags = 0;
+    if (t[0] == '/') {   /* absolute: the Windows path it names ("Z:\..." outside the drives) */
+        char *w = tt_unix_to_win(t);
+        print = u16(w ? w : t);
+        free(w);
+        sub = u"\\??\\" + print;
+    } else {
+        for (char *p = t; *p; p++) if (*p == '/') *p = '\\';
+        print = sub = u16(t);
+        flags = 1;   /* SYMLINK_FLAG_RELATIVE */
+    }
+    ULONG names = (ULONG)(print.size() + sub.size()) * 2, data = 12 + names, total = 8 + data;
+    if (data > 0xFFFF) return ST_DATA_INVALID;
+    uint8_t b[8 + 12 + 2 * 2 * PATH_MAX];
+    if (total > sizeof b) return ST_DATA_INVALID;
+    wr32(b, TAG_SYMLINK); wr16(b + 4, (uint16_t)data); wr16(b + 6, 0);
+    wr16(b + 8, (uint16_t)(print.size() * 2)); wr16(b + 10, (uint16_t)(sub.size() * 2));   /* SubstituteName after PrintName */
+    wr16(b + 12, 0); wr16(b + 14, (uint16_t)(print.size() * 2));
+    wr32(b + 16, flags);
+    memcpy(b + 20, print.data(), print.size() * 2);
+    memcpy(b + 20 + print.size() * 2, sub.data(), sub.size() * 2);
+    ULONG c = total < outl ? total : outl;
+    memcpy(out, b, c);
+    *ret = c;
+    return c < total ? ST_OVERFLOW : ST_OK;
+}
+
+/* a REPARSE_DATA_BUFFER of a symlink or mount point: its substitute name as a host link target */
+NTSTATUS parse_target(const uint8_t *in, ULONG inl, ULONG tag, std::string *target)
+{
+    ULONG data = rd16(in + 4), fixed = tag == TAG_SYMLINK ? 12 : 8;
+    if (data < fixed) return ST_DATA_INVALID;
+    const uint8_t *nb = in + 8 + fixed;
+    ULONG room = data - fixed, so = rd16(in + 8), sl = rd16(in + 10), po = rd16(in + 12), pl = rd16(in + 14);
+    if ((so | sl | po | pl) & 1 || so + sl > room || po + pl > room || !sl) return ST_DATA_INVALID;
+    (void)inl;
+    std::u16string s(sl / 2, u'\0');
+    memcpy(&s[0], nb + so, sl);
+    while (!s.empty() && !s.back()) s.pop_back();
+    if (s.empty()) return ST_DATA_INVALID;
+    bool relative = tag == TAG_SYMLINK && (rd32(in + 16) & 1);
+    char *u8 = tt_w2u((const WCHAR *)s.c_str(), -1);
+    std::string w = u8 ? u8 : "";
+    free(u8);
+    if (relative) {
+        if (w[0] == '\\' || w[0] == '/' || (w.size() > 1 && w[1] == ':')) return ST_DATA_INVALID;
+        for (char &ch : w) if (ch == '\\') ch = '/';
+        *target = w;
+        return ST_OK;
+    }
+    if (!w.compare(0, 4, "\\??\\")) w.erase(0, 4);
+    else if (tag == TAG_MOUNT_POINT) return ST_DATA_INVALID;   /* a junction names an NT path */
+    if (w.size() < 3 || w[1] != ':' || (w[2] != '\\' && w[2] != '/') || !isalpha((unsigned char)w[0])) return ST_NOT_SUPPORTED;   /* UNC, volume GUIDs */
+    char *u = tt_win_to_unix(w.c_str());
+    if (!u) return ST_DATA_INVALID;
+    *target = u;
+    free(u);
+    return ST_OK;
+}
+
+NTSTATUS set_reparse(tt_object *o, const void *in, ULONG inl)
+{
+    const uint8_t *b = (const uint8_t *)in;
+    if (!b || inl < 8 || rd16(b + 4) + 8u != inl) return ST_DATA_INVALID;
+    ULONG tag = rd32(b);
+    if (tag == 0 || tag == 1) return ST_TAG_INVALID;
+    if (tag != TAG_SYMLINK && tag != TAG_MOUNT_POINT) return ST_NOT_SUPPORTED;
+    if (o->u.file.access && !(o->u.file.access & (2 /* FILE_WRITE_DATA */ | 0x100 /* FILE_WRITE_ATTRIBUTES */))) return ST_ACCESS_DENIED_;
+    if (o->u.file.link == TT_FILE_VIA_LINK) return ST_ACCESS_DENIED_;   /* the target behind a link: never changed through it */
+    std::string target;
+    if (NTSTATUS st = parse_target(b, inl, tag, &target)) return st;
+    std::string path;
+    if (!handle_name(o, &path)) return ST_NAME_NOT_FOUND;
+    struct stat st;
+    bool link = o->u.file.link == TT_FILE_LINK;
+    if (!link && fstat(o->u.file.fd, &st)) return errno_status(errno);
+    bool dir = link ? (tt_file_link_stat(o, nullptr) & 0x10) != 0 : S_ISDIR(st.st_mode);
+    if (!link) {
+        if (tag == TAG_MOUNT_POINT && !dir) return ST_NOT_A_DIRECTORY;
+        if (!dir && !S_ISREG(st.st_mode)) return ST_INVALID_PARAMETER_;
+        if (dir && !tt_dir_is_empty(path.c_str())) return ST_NOT_EMPTY;
+        if (!dir && st.st_size) return ST_NOT_SUPPORTED;   /* a host link holds no data of its own */
+    }
+    std::string tmp = temp_name(path);
+    if (symlink(target.c_str(), tmp.c_str())) return errno_status(errno);
+    if (dir && !link && rmdir(path.c_str())) { int e = errno; unlink(tmp.c_str()); return errno_status(e); }
+    if (rename(tmp.c_str(), path.c_str())) {   /* a file or link: replaced atomically */
+        int e = errno;
+        if (dir && !link) mkdir(path.c_str(), st.st_mode & 07777);
+        unlink(tmp.c_str());
+        return errno_status(e);
+    }
+    return rebind(o, path, open(path.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC), true, false);
+}
+
+NTSTATUS delete_reparse(tt_object *o, const void *in, ULONG inl)
+{
+    const uint8_t *b = (const uint8_t *)in;
+    if (!b || inl < 8) return ST_DATA_INVALID;
+    ULONG tag = rd32(b);
+    if (tag == 0 || tag == 1) return ST_TAG_INVALID;
+    if (rd16(b + 4) != 0 || inl != 8) return ST_DATA_INVALID;
+    if (o->u.file.link != TT_FILE_LINK) return ST_NOT_REPARSE;
+    if (tag != TAG_SYMLINK && tag != TAG_MOUNT_POINT) return ST_TAG_MISMATCH;
+    if (o->u.file.access && !(o->u.file.access & (2 | 0x100))) return ST_ACCESS_DENIED_;
+    std::string path;
+    if (!handle_name(o, &path)) return ST_NAME_NOT_FOUND;
+    bool dir = (tt_file_link_stat(o, nullptr) & 0x10) != 0;
+    if (dir) {   /* the link goes, an empty directory takes its name (rename cannot put a directory over a link) */
+        if (unlink(path.c_str())) return errno_status(errno);
+        if (mkdir(path.c_str(), 0755)) return errno_status(errno);
+        return rebind(o, path, open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC), false, true);
+    }
+    std::string tmp = temp_name(path);
+    int fd = open(tmp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (fd < 0) return errno_status(errno);
+    if (rename(tmp.c_str(), path.c_str())) { int e = errno; close(fd); unlink(tmp.c_str()); return errno_status(e); }
+    return rebind(o, path, fd, false, false);
+}
+} // namespace
+
+/* the reparse FSCTLs on a file handle (DeviceIoControl, NtFsControlFile); false: not one of them */
+bool tt_reparse_fsctl(tt_object *o, ULONG code, const void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st, ULONG *ret)
+{
+    if (code != FSCTL_GET && code != FSCTL_SET && code != FSCTL_DELETE) return false;
+    *ret = 0;
+    struct stat fs;
+    if (o->type != TT_OBJ_FILE || o->u.file.fd < 0 || o->u.file.pipe || o->u.file.sock || o->u.file.hid || o->u.file.comm || o->u.file.xusb || o->u.file.disk
+        || fstat(o->u.file.fd, &fs) || !(S_ISREG(fs.st_mode) || S_ISDIR(fs.st_mode) || S_ISLNK(fs.st_mode)))   /* anonymous pipes, devices */
+        *st = (NTSTATUS)0xC0000010;   /* STATUS_INVALID_DEVICE_REQUEST */
+    else if (code == FSCTL_GET) *st = get_reparse(o, out, outl, ret);
+    else if (code == FSCTL_SET) *st = set_reparse(o, in, inl);
+    else *st = delete_reparse(o, in, inl);
+    return true;
+}

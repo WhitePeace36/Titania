@@ -1900,6 +1900,245 @@ static int test_dir_symlink(void)
 #undef LCHECK
     return fails;
 }
+/* reparse points (topic 263): FILE_FLAG_OPEN_REPARSE_POINT opens a directory or dangling link itself (REPARSE_POINT and
+ * IO_REPARSE_TAG_SYMLINK by handle, FSCTL_GET_REPARSE_POINT); a delete or rename through any handle that came through a
+ * link acts on the link (bug: DELETE_ON_CLOSE / FileDispositionInfo through a file link deleted its target, through a
+ * directory link an empty target directory); FSCTL_SET/DELETE_REPARSE_POINT make and unmake links (junctions). Every
+ * step checks that the link targets survive. */
+static int rp_get(HANDLE h, BYTE *b, DWORD n, DWORD *got)
+{
+    *got = 0xdead;
+    return DeviceIoControl(h, 0x900A8 /* FSCTL_GET_REPARSE_POINT */, NULL, 0, b, n, got, NULL);
+}
+static DWORD rp_mount(BYTE *b, const WCHAR *nt, ULONG tag, ULONG flags)   /* a REPARSE_DATA_BUFFER, substitute name only */
+{
+    DWORD fixed = tag == 0xA0000003 ? 8 : 12, l = (DWORD)wcslen(nt) * 2;
+    memset(b, 0, 8 + fixed + l + 2);
+    *(ULONG *)b = tag; *(USHORT *)(b + 4) = (USHORT)(fixed + l);
+    *(USHORT *)(b + 8) = 0; *(USHORT *)(b + 10) = (USHORT)l; *(USHORT *)(b + 12) = (USHORT)l; *(USHORT *)(b + 14) = 0;
+    if (tag != 0xA0000003) *(ULONG *)(b + 16) = flags;
+    memcpy(b + 8 + fixed, nt, l);
+    return 8 + fixed + l;
+}
+static int test_reparse_points(void)
+{
+    int fails = 0;
+#define RPCHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (err %lu)\n", __LINE__, #c, GetLastError()); fails++; } } while (0)
+    CreateDirectoryA("rp_out", NULL); CreateDirectoryA("rp_out\\sub", NULL); CreateDirectoryA("rp_empty", NULL); CreateDirectoryA("rp_tree", NULL);
+    HANDLE h = CreateFileA("rp_out\\keep.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); DWORD w;
+    WriteFile(h, "keep", 4, &w, NULL); CloseHandle(h);
+    h = CreateFileA("rp_out\\sub\\deep.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); CloseHandle(h);
+#define KEPT() (GetFileAttributesA("rp_out\\keep.txt") == FILE_ATTRIBUTE_ARCHIVE && GetFileAttributesA("rp_out\\sub\\deep.txt") != INVALID_FILE_ATTRIBUTES && GetFileAttributesA("rp_empty") == FILE_ATTRIBUTE_DIRECTORY)
+    WCHAR out_full[MAX_PATH]; GetFullPathNameW(L"rp_out", MAX_PATH, out_full, NULL);
+
+    /* CreateSymbolicLink: unknown flags fail and make nothing; ALLOW_UNPRIVILEGED_CREATE is accepted */
+    SetLastError(0xdeadbeef);
+    RPCHECK(!CreateSymbolicLinkA("rp_tree\\bad", "..\\rp_out", 4) && GetLastError() == ERROR_INVALID_PARAMETER && GetFileAttributesA("rp_tree\\bad") == INVALID_FILE_ATTRIBUTES);
+    RPCHECK(!CreateSymbolicLinkA("rp_tree\\bad", "", 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    RPCHECK(CreateSymbolicLinkA("rp_tree\\dlnk", "..\\rp_out", SYMBOLIC_LINK_FLAG_DIRECTORY | 2 /* ALLOW_UNPRIVILEGED_CREATE */));
+    RPCHECK(CreateSymbolicLinkW(L"rp_tree\\abs", out_full, SYMBOLIC_LINK_FLAG_DIRECTORY));
+    RPCHECK(CreateSymbolicLinkA("rp_tree\\dang", "..\\nowhere", 0));
+    RPCHECK(CreateSymbolicLinkA("rp_tree\\flnk", "..\\rp_out\\keep.txt", 0));
+    RPCHECK(CreateSymbolicLinkA("rp_tree\\flnk2", "..\\rp_out\\keep.txt", 0));
+    RPCHECK(CreateSymbolicLinkA("rp_tree\\elnk", "..\\rp_empty", SYMBOLIC_LINK_FLAG_DIRECTORY));
+    SetLastError(0xdeadbeef);
+    RPCHECK(!CreateSymbolicLinkA("rp_tree\\dlnk", "..\\rp_out", SYMBOLIC_LINK_FLAG_DIRECTORY) && GetLastError() == ERROR_ALREADY_EXISTS);
+
+    /* a dangling link: a reparse point of size 0, listed; a followed open finds nothing */
+    WIN32_FILE_ATTRIBUTE_DATA ad;
+    RPCHECK(GetFileAttributesA("rp_tree\\dang") == 0x420);
+    RPCHECK(GetFileAttributesExA("rp_tree\\dang", GetFileExInfoStandard, &ad) && ad.dwFileAttributes == 0x420 && !ad.nFileSizeLow && !ad.nFileSizeHigh);
+    WIN32_FIND_DATAA fd;
+    h = FindFirstFileA("rp_tree\\dang", &fd);
+    RPCHECK(h != INVALID_HANDLE_VALUE && fd.dwFileAttributes == 0x420 && fd.dwReserved0 == 0xA000000C && !fd.nFileSizeLow);
+    if (h != INVALID_HANDLE_VALUE) FindClose(h);
+    SetLastError(0xdeadbeef);
+    RPCHECK(CreateFileA("rp_tree\\dang", GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND);
+
+    /* FILE_FLAG_OPEN_REPARSE_POINT: a directory link is a directory (BACKUP_SEMANTICS), never created or overwritten */
+    SetLastError(0xdeadbeef);
+    RPCHECK(CreateFileA("rp_tree\\dlnk", GENERIC_READ, 7, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0xdeadbeef);
+    RPCHECK(CreateFileA("rp_tree\\dlnk", GENERIC_READ, 7, NULL, CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_EXISTS);
+    SetLastError(0xdeadbeef);
+    RPCHECK(CreateFileA("rp_tree\\dlnk", GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+    h = CreateFileA("rp_tree\\dlnk", FILE_READ_ATTRIBUTES, 7, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    RPCHECK(h != INVALID_HANDLE_VALUE);
+    FILE_ATTRIBUTE_TAG_INFO ti; BY_HANDLE_FILE_INFORMATION bi; FILE_STANDARD_INFO si; BYTE rp[600]; DWORD got;
+    if (h != INVALID_HANDLE_VALUE) {
+        RPCHECK(GetFileInformationByHandleEx(h, FileAttributeTagInfo, &ti, sizeof ti) && ti.FileAttributes == 0x410 && ti.ReparseTag == 0xA000000C);
+        SetLastError(0xdeadbeef);
+        RPCHECK(!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &ti, sizeof ti - 1) && GetLastError() == ERROR_BAD_LENGTH);
+        RPCHECK(GetFileInformationByHandle(h, &bi) && bi.dwFileAttributes == 0x410 && !bi.nFileSizeLow && !bi.nFileSizeHigh);
+        RPCHECK(GetFileInformationByHandleEx(h, FileStandardInfo, &si, sizeof si) && si.Directory && !si.EndOfFile.QuadPart);
+        SetLastError(0xdeadbeef);
+        RPCHECK(!rp_get(h, NULL, 0, &got) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+        SetLastError(0xdeadbeef);
+        RPCHECK(!rp_get(h, rp, 7, &got) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+        SetLastError(0xdeadbeef);
+        RPCHECK(!rp_get(h, rp, 12, &got) && GetLastError() == ERROR_MORE_DATA && got == 12 && *(ULONG *)rp == 0xA000000C);
+        RPCHECK(rp_get(h, rp, sizeof rp, &got) && got == 20 + 2 * 2 * 9 && *(ULONG *)rp == 0xA000000C && *(USHORT *)(rp + 4) == got - 8 &&
+                *(ULONG *)(rp + 16) == 1 /* SYMLINK_FLAG_RELATIVE */ && *(USHORT *)(rp + 10) == 18 && *(USHORT *)(rp + 14) == 18 &&
+                !memcmp(rp + 20 + *(USHORT *)(rp + 8), L"..\\rp_out", 18) && !memcmp(rp + 20 + *(USHORT *)(rp + 12), L"..\\rp_out", 18));
+        typedef struct { union { LONG Status; void *Pointer; }; ULONG_PTR Information; } IOSB;
+        typedef LONG (WINAPI *qdf_fn)(HANDLE, HANDLE, void *, void *, IOSB *, void *, ULONG, int, BOOLEAN, void *, BOOLEAN);
+        qdf_fn qdf = (qdf_fn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryDirectoryFile");
+        static ULONG lbuf[1024]; IOSB io; int n = 0;   /* the link as a directory: empty, never the target's entries */
+        if (qdf && qdf(h, NULL, NULL, NULL, &io, lbuf, sizeof lbuf, 12 /* FileNamesInformation */, FALSE, NULL, TRUE) == 0)
+            for (BYTE *p = (BYTE *)lbuf;; p += *(ULONG *)p) { n++; RPCHECK(*(ULONG *)(p + 8) <= 4 && *(WCHAR *)(p + 12) == L'.'); if (!*(ULONG *)p) break; }
+        RPCHECK(n == 2);
+        CloseHandle(h);
+    }
+    /* the absolute one: the Windows path, substitute name an NT path */
+    h = CreateFileA("rp_tree\\abs", 0, 7, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    RPCHECK(h != INVALID_HANDLE_VALUE);
+    if (h != INVALID_HANDLE_VALUE) {
+        WCHAR pn[MAX_PATH] = { 0 }, sn[MAX_PATH] = { 0 }, want[MAX_PATH + 4];
+        RPCHECK(rp_get(h, rp, sizeof rp, &got) && *(ULONG *)(rp + 16) == 0);
+        memcpy(pn, rp + 20 + *(USHORT *)(rp + 12), *(USHORT *)(rp + 14)); memcpy(sn, rp + 20 + *(USHORT *)(rp + 8), *(USHORT *)(rp + 10));
+        swprintf(want, MAX_PATH + 4, L"\\??\\%ls", out_full);
+        RPCHECK(!lstrcmpiW(pn, out_full) && !lstrcmpiW(sn, want));
+        WCHAR fin[MAX_PATH]; DWORD fl = GetFinalPathNameByHandleW(h, fin, MAX_PATH, 0);   /* the link's own name */
+        RPCHECK(fl > 4 && fl < MAX_PATH && !lstrcmpiW(fin + fl - 4, L"\\abs"));
+        CloseHandle(h);
+    }
+    /* followed opens: the target, no reparse point (and its final path is the target's) */
+    h = CreateFileA("rp_tree\\dlnk", FILE_READ_ATTRIBUTES, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    RPCHECK(h != INVALID_HANDLE_VALUE);
+    if (h != INVALID_HANDLE_VALUE) {
+        RPCHECK(GetFileInformationByHandleEx(h, FileAttributeTagInfo, &ti, sizeof ti) && ti.FileAttributes == 0x10 && ti.ReparseTag == 0);
+        SetLastError(0xdeadbeef);
+        RPCHECK(!rp_get(h, rp, sizeof rp, &got) && GetLastError() == 4390 /* ERROR_NOT_A_REPARSE_POINT */);
+        WCHAR fin[MAX_PATH]; DWORD fl = GetFinalPathNameByHandleW(h, fin, MAX_PATH, 0);
+        RPCHECK(fl > 6 && !lstrcmpiW(fin + fl - 6, L"rp_out"));
+        CloseHandle(h);
+    }
+    h = CreateFileA("rp_tree\\dang", FILE_READ_ATTRIBUTES, 7, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    RPCHECK(h != INVALID_HANDLE_VALUE);
+    if (h != INVALID_HANDLE_VALUE) {
+        RPCHECK(GetFileInformationByHandleEx(h, FileAttributeTagInfo, &ti, sizeof ti) && ti.FileAttributes == 0x420 && ti.ReparseTag == 0xA000000C);
+        RPCHECK(rp_get(h, rp, sizeof rp, &got) && !memcmp(rp + 20 + *(USHORT *)(rp + 12), L"..\\nowhere", 20));
+        CloseHandle(h);
+    }
+    /* a file link is its file, also with FILE_FLAG_OPEN_REPARSE_POINT (file_path.cpp tt_link_kind) */
+    h = CreateFileA("rp_tree\\flnk", GENERIC_READ, 7, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    RPCHECK(h != INVALID_HANDLE_VALUE);
+    if (h != INVALID_HANDLE_VALUE) {
+        char b4[8] = { 0 }; DWORD r;
+        RPCHECK(ReadFile(h, b4, 8, &r, NULL) && r == 4 && !memcmp(b4, "keep", 4));
+        SetLastError(0xdeadbeef);
+        RPCHECK(!rp_get(h, rp, sizeof rp, &got) && GetLastError() == 4390);
+        CloseHandle(h);
+    }
+
+    /* deletes through handles remove the link, never the target (bug: the target went) */
+    h = CreateFileA("rp_tree\\flnk", GENERIC_READ | DELETE, 7, NULL, OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    RPCHECK(h != INVALID_HANDLE_VALUE);
+    CloseHandle(h);
+    RPCHECK(GetFileAttributesA("rp_tree\\flnk") == INVALID_FILE_ATTRIBUTES && KEPT());
+    h = CreateFileA("rp_tree\\elnk", DELETE, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);   /* followed: the empty target */
+    RPCHECK(h != INVALID_HANDLE_VALUE);
+    if (h != INVALID_HANDLE_VALUE) {
+        FILE_DISPOSITION_INFO di = { TRUE };
+        RPCHECK(SetFileInformationByHandle(h, FileDispositionInfo, &di, sizeof di));
+        RPCHECK(GetFileInformationByHandleEx(h, FileStandardInfo, &si, sizeof si) && si.DeletePending);
+        CloseHandle(h);
+    }
+    RPCHECK(GetFileAttributesA("rp_tree\\elnk") == INVALID_FILE_ATTRIBUTES && KEPT());
+    RPCHECK(CreateSymbolicLinkA("rp_tree\\elnk", "..\\rp_empty", SYMBOLIC_LINK_FLAG_DIRECTORY));
+    h = CreateFileA("rp_tree\\elnk", DELETE, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h != INVALID_HANDLE_VALUE) {   /* POSIX semantics: the link goes at once */
+        FILE_DISPOSITION_INFO_EX dx = { 1 | 2 /* DELETE | POSIX_SEMANTICS */ };
+        RPCHECK(SetFileInformationByHandle(h, FileDispositionInfoEx, &dx, sizeof dx));
+        RPCHECK(GetFileAttributesA("rp_tree\\elnk") == INVALID_FILE_ATTRIBUTES);
+        CloseHandle(h);
+    }
+    RPCHECK(KEPT());
+    h = CreateFileA("rp_tree\\dlnk", DELETE, 7, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    RPCHECK(h != INVALID_HANDLE_VALUE);
+    CloseHandle(h);
+    RPCHECK(GetFileAttributesA("rp_tree\\dlnk") == INVALID_FILE_ATTRIBUTES && KEPT());
+    h = CreateFileA("rp_tree\\dang", DELETE, 7, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    RPCHECK(h != INVALID_HANDLE_VALUE);
+    CloseHandle(h);
+    RPCHECK(GetFileAttributesA("rp_tree\\dang") == INVALID_FILE_ATTRIBUTES);
+
+    /* renames through a handle and MoveFile move the link */
+    h = CreateFileA("rp_tree\\flnk2", DELETE, 7, NULL, OPEN_EXISTING, 0, NULL);
+    RPCHECK(h != INVALID_HANDLE_VALUE);
+    if (h != INVALID_HANDLE_VALUE) {
+        struct { FILE_RENAME_INFO ri; WCHAR more[32]; } rn = { 0 };
+        rn.ri.FileNameLength = (DWORD)wcslen(L"rp_tree\\flnk3") * 2; memcpy(rn.ri.FileName, L"rp_tree\\flnk3", rn.ri.FileNameLength);
+        RPCHECK(SetFileInformationByHandle(h, FileRenameInfo, &rn, sizeof rn));
+        CloseHandle(h);
+    }
+    RPCHECK(GetFileAttributesA("rp_tree\\flnk2") == INVALID_FILE_ATTRIBUTES && GetFileAttributesExA("rp_tree\\flnk3", GetFileExInfoStandard, &ad) && ad.nFileSizeLow == 4 && KEPT());
+    RPCHECK(MoveFileA("rp_tree\\abs", "rp_tree\\abs2") && GetFileAttributesA("rp_tree\\abs2") == 0x410 && KEPT());
+
+    /* FSCTL_SET_REPARSE_POINT: a junction on an empty directory, a relative symlink on an empty file */
+    WCHAR nt[MAX_PATH + 8]; swprintf(nt, MAX_PATH + 8, L"\\??\\%ls", out_full);
+    CreateDirectoryA("rp_tree\\junc", NULL);
+    CreateDirectoryA("rp_tree\\full", NULL); h = CreateFileA("rp_tree\\full\\x", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); CloseHandle(h);
+    h = CreateFileA("rp_tree\\sf", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); CloseHandle(h);
+    h = CreateFileA("rp_tree\\full", GENERIC_WRITE, 7, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    DWORD len = rp_mount(rp, nt, 0xA0000003, 0);
+    SetLastError(0xdeadbeef);
+    RPCHECK(!DeviceIoControl(h, 0x900A4, rp, len, NULL, 0, &got, NULL) && GetLastError() == ERROR_DIR_NOT_EMPTY);
+    CloseHandle(h);
+    h = CreateFileA("rp_tree\\sf", GENERIC_WRITE, 7, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    SetLastError(0xdeadbeef);
+    RPCHECK(!DeviceIoControl(h, 0x900A4, rp, len, NULL, 0, &got, NULL) && GetLastError() == ERROR_DIRECTORY);   /* a junction needs a directory */
+    len = rp_mount(rp, L"..\\rp_out\\keep.txt", 0xA000000C, 1);
+    SetLastError(0xdeadbeef);
+    RPCHECK(!DeviceIoControl(h, 0x900A4, rp, len - 2, NULL, 0, &got, NULL) && GetLastError() == 4392 /* ERROR_INVALID_REPARSE_DATA */);
+    SetLastError(0xdeadbeef);
+    RPCHECK(!DeviceIoControl(h, 0x900A4, rp, 4, NULL, 0, &got, NULL) && GetLastError() == 4392);
+    SetLastError(0xdeadbeef);
+    RPCHECK(!DeviceIoControl(h, 0x900A4, NULL, 0, NULL, 0, &got, NULL) && GetLastError() == 4392);
+    *(ULONG *)rp = 0;
+    SetLastError(0xdeadbeef);
+    RPCHECK(!DeviceIoControl(h, 0x900A4, rp, len, NULL, 0, &got, NULL) && GetLastError() == 4393 /* ERROR_REPARSE_TAG_INVALID */);
+    *(ULONG *)rp = 0xA000000C;
+    RPCHECK(DeviceIoControl(h, 0x900A4, rp, len, NULL, 0, &got, NULL));
+    RPCHECK(GetFileInformationByHandleEx(h, FileAttributeTagInfo, &ti, sizeof ti) && ti.ReparseTag == 0xA000000C);   /* the handle is the link now */
+    CloseHandle(h);
+    RPCHECK(GetFileAttributesExA("rp_tree\\sf", GetFileExInfoStandard, &ad) && ad.nFileSizeLow == 4 && !(ad.dwFileAttributes & 0x400));
+    h = CreateFileA("rp_tree\\junc", GENERIC_WRITE, 7, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    len = rp_mount(rp, L"rp_out", 0xA0000003, 0);   /* a junction's target is an NT path */
+    SetLastError(0xdeadbeef);
+    RPCHECK(!DeviceIoControl(h, 0x900A4, rp, len, NULL, 0, &got, NULL) && GetLastError() == 4392);
+    len = rp_mount(rp, nt, 0xA0000003, 0);
+    RPCHECK(DeviceIoControl(h, 0x900A4, rp, len, NULL, 0, &got, NULL));
+    RPCHECK(GetFileAttributesA("rp_tree\\junc") == 0x410 && GetFileAttributesA("rp_tree\\junc\\keep.txt") == FILE_ATTRIBUTE_ARCHIVE);
+    /* FSCTL_DELETE_REPARSE_POINT: the junction becomes an empty directory again */
+    BYTE del[8] = { 0 }; *(ULONG *)del = 0x80000017;   /* IO_REPARSE_TAG_WOF: not this one's */
+    SetLastError(0xdeadbeef);
+    RPCHECK(!DeviceIoControl(h, 0x900AC, del, 8, NULL, 0, &got, NULL) && GetLastError() == 4394 /* ERROR_REPARSE_TAG_MISMATCH */);
+    *(ULONG *)del = 0xA0000003; *(USHORT *)(del + 4) = 4;
+    SetLastError(0xdeadbeef);
+    RPCHECK(!DeviceIoControl(h, 0x900AC, del, 8, NULL, 0, &got, NULL) && GetLastError() == 4392);
+    *(USHORT *)(del + 4) = 0;
+    RPCHECK(DeviceIoControl(h, 0x900AC, del, 8, NULL, 0, &got, NULL));
+    RPCHECK(GetFileInformationByHandleEx(h, FileAttributeTagInfo, &ti, sizeof ti) && ti.FileAttributes == 0x10 && ti.ReparseTag == 0);
+    SetLastError(0xdeadbeef);
+    RPCHECK(!DeviceIoControl(h, 0x900AC, del, 8, NULL, 0, &got, NULL) && GetLastError() == 4390);   /* no longer one */
+    CloseHandle(h);
+    RPCHECK(GetFileAttributesA("rp_tree\\junc") == FILE_ATTRIBUTE_DIRECTORY && GetFileAttributesA("rp_tree\\junc\\keep.txt") == INVALID_FILE_ATTRIBUTES && KEPT());
+    /* the reparse FSCTLs on a pipe: ERROR_INVALID_FUNCTION; on a closed handle: ERROR_INVALID_HANDLE */
+    HANDLE pr, pw; CreatePipe(&pr, &pw, NULL, 0);
+    SetLastError(0xdeadbeef);
+    RPCHECK(!rp_get(pr, rp, sizeof rp, &got) && GetLastError() == ERROR_INVALID_FUNCTION);
+    CloseHandle(pr); CloseHandle(pw);
+    SetLastError(0xdeadbeef);
+    RPCHECK(!rp_get(pr, rp, sizeof rp, &got) && GetLastError() == ERROR_INVALID_HANDLE);   /* closed */
+
+    RPCHECK(RemoveDirectoryA("rp_tree\\abs2") && DeleteFileA("rp_tree\\flnk3") && DeleteFileA("rp_tree\\sf") && KEPT());
+    DeleteFileA("rp_tree\\full\\x"); RemoveDirectoryA("rp_tree\\full"); RemoveDirectoryA("rp_tree\\junc"); RemoveDirectoryA("rp_tree");
+    DeleteFileA("rp_out\\sub\\deep.txt"); RemoveDirectoryA("rp_out\\sub"); DeleteFileA("rp_out\\keep.txt"); RemoveDirectoryA("rp_out"); RemoveDirectoryA("rp_empty");
+#undef KEPT
+#undef RPCHECK
+    return fails;
+}
 /* a drive root is never a reparse point and never deleted, also when the prefix's dosdevices link makes the drive
  * (bug: D:\ reported 0x410 and RemoveDirectory("D:\\") unlinked the drive's link); the user profile links of a
  * Wine-made prefix (users\<user>\Documents -> $HOME/Documents, Lutris' users\<login> -> steamuser) are plain folders
@@ -2276,6 +2515,7 @@ int main(int argc, char **argv) {
     rf |= test_syswow64_alias();
     rf |= test_dir_symlink();
     rf |= test_prefix_links();
+    rf |= test_reparse_points();
     rf |= test_creation_time();
     rf |= sfails;
     printf("%s\n", strcmp(buf, "hello file\n") == 0 && n >= 1 && ok2 && !rf ? "FILES OK" : "FILES FAIL");
