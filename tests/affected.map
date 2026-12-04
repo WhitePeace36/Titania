@@ -55,6 +55,7 @@ src/loader*.cpp         ^fuzz-regress
 # no test sees these
 *.md                    NONE
 docs/*                  NONE
+tools/*                 NONE
 LICENSE                 NONE
 .gitignore              NONE
 .ignore                 NONE
