@@ -865,6 +865,7 @@ static void test_placed_gap(void)
     for (int i = 1; i < N; i += 2) if (p[i]) CHECK(VirtualFree(p[i], 0, MEM_RELEASE));
 }
 
+static DWORD WINAPI live_wait_thread(void *p) { WaitForSingleObject((HANDLE)p, INFINITE); return 0; }
 static void test_host_query(void)
 {
     MEMORY_BASIC_INFORMATION mbi, m2;
@@ -913,18 +914,31 @@ static void test_host_query(void)
         }
         CHECK(VirtualQuery(pg, &m2, sizeof m2) == sizeof m2 && m2.Protect == PAGE_EXECUTE_READWRITE);   /* unchanged */
     }
-    /* host PROT_NONE mappings (pthread guard pages, glibc malloc arena reserves) must report MEM_RESERVE, not
-     * MEM_COMMIT + PAGE_NOACCESS: a scanner walking MEM_COMMIT regions faults if they look committed (AION 2). */
+    /* host PROT_NONE and Linux 6.13+ MADV_GUARD_INSTALL mappings (pthread guard pages, glibc malloc arena reserves)
+     * must report MEM_RESERVE, not MEM_COMMIT: a scanner walking MEM_COMMIT regions faults if they look committed (AION 2). */
     {
+        HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        /* keep a live thread so its stack + glibc MADV_GUARD_INSTALL guard page are mapped during the scan */
+        HANDLE live = CreateThread(NULL, 0, live_wait_thread, ev, 0, NULL);
+        Sleep(20);
         ULONG_PTR p = 0;
-        int bad_host_noaccess = 0;
+        int bad_host_noaccess = 0, bad_read = 0;
         while (VirtualQuery((void *)p, &m2, sizeof m2) == sizeof m2 && m2.RegionSize) {
-            if (m2.State == MEM_COMMIT && m2.Protect == PAGE_NOACCESS && m2.Type == MEM_PRIVATE) bad_host_noaccess++;
+            if (m2.State == MEM_COMMIT && m2.Type == MEM_PRIVATE) {
+                if (m2.Protect == PAGE_NOACCESS) bad_host_noaccess++;
+                else if (!(m2.Protect & PAGE_GUARD) && (m2.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE))) {
+                    if (IsBadReadPtr(m2.BaseAddress, 1) || IsBadReadPtr((BYTE *)m2.BaseAddress + m2.RegionSize - 1, 1)) bad_read++;
+                }
+            }
             ULONG_PTR next = (ULONG_PTR)m2.BaseAddress + m2.RegionSize;
             if (next <= p) break;
             p = next;
         }
+        if (ev) SetEvent(ev);
+        if (live) { WaitForSingleObject(live, INFINITE); CloseHandle(live); }
+        if (ev) CloseHandle(ev);
         CHECK_EQ(bad_host_noaccess, 0);
+        CHECK_EQ(bad_read, 0);
     }
     /* the heap gives the block back to the host (munmap behind the runtime's back): free at once, no stale answer */
     BYTE *page = (BYTE *)(((ULONG_PTR)blk + BLK / 2) & ~(ULONG_PTR)0xFFF);

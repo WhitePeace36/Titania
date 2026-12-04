@@ -1010,10 +1010,22 @@ struct procmap_query_ {   /* struct procmap_query, <linux/fs.h> */
     uint64_t vma_name_addr, build_id_addr;
 };
 static_assert(sizeof(procmap_query_) == 104, "procmap_query");
+struct page_region_ { uint64_t start, end, categories; };
+struct pm_scan_arg_ {
+    uint64_t size, flags, start, end, walk_end, vec, vec_len, max_pages;
+    uint64_t category_inverted, category_mask, category_anyof_mask, return_mask;
+};
+static_assert(sizeof(pm_scan_arg_) == 96 && sizeof(page_region_) == 24, "PAGEMAP_SCAN");
 }
 #define TT_PROCMAP_QUERY _IOWR('f', 17, procmap_query_)
-static int maps_fd = -1;   /* atomic: -1 not open yet, -2 no PROCMAP_QUERY (older kernel, or a sandbox that denies it): the callers parse the file */
-static void maps_fd_child(void) { int fd = __atomic_exchange_n(&maps_fd, -1, __ATOMIC_RELAXED); if (fd >= 0) close(fd); }   /* a fork's child: the descriptor is the parent's */
+#define TT_PAGEMAP_SCAN  _IOWR('f', 16, pm_scan_arg_)
+static int maps_fd = -1;      /* atomic: -1 not open yet, -2 no PROCMAP_QUERY (older kernel, or a sandbox that denies it): the callers parse the file */
+static int pagemap_fd = -1;   /* atomic: -1 not open yet, -2 no PAGEMAP_SCAN / PAGE_IS_GUARD (Linux < 6.13) */
+static void maps_fd_child(void)
+{
+    int fd = __atomic_exchange_n(&maps_fd, -1, __ATOMIC_RELAXED); if (fd >= 0) close(fd);
+    fd = __atomic_exchange_n(&pagemap_fd, -1, __ATOMIC_RELAXED); if (fd >= 0) close(fd);
+}   /* a fork's child: the descriptors are the parent's */
 static pthread_once_t maps_atfork_once = PTHREAD_ONCE_INIT;
 static void maps_atfork(void) { pthread_atfork(NULL, NULL, maps_fd_child); }
 /* Which file systems hold files, by device: 1 << 63 | is-a-file << 62 | dev. A private mapping of a file (with an
@@ -1083,6 +1095,15 @@ int tt_host_vma(uintptr_t a, bool next, tt_host_vma_info *v)
     v->prot = (q.vma_flags & 1 ? PROT_READ : 0) | (q.vma_flags & 2 ? PROT_WRITE : 0) | (q.vma_flags & 4 ? PROT_EXEC : 0);
     v->shared = q.vma_flags & 8; v->ino = q.inode; v->dev = (uint64_t)q.dev_major << 32 | q.dev_minor;
     v->file = q.inode && !v->shared && maps_dev_file(fd, v->lo, v->ino, v->dev);
+    /* [vvar] / [vvar_vclock]: Linux kernel vDSO data mappings are r--p with unpopulated slots that SIGBUS on read;
+     * report them as no-access (MEM_RESERVE) so a VirtualQuery memory scanner never faults on them. */
+    if (!v->ino && !v->dev && v->prot == PROT_READ && !v->shared) {
+        char name[32];
+        procmap_query_ nq = {}; nq.size = sizeof nq; nq.query_addr = v->lo;
+        nq.vma_name_size = sizeof name; nq.vma_name_addr = (uint64_t)(uintptr_t)name;
+        if (ioctl(fd, TT_PROCMAP_QUERY, &nq) == 0 && nq.vma_name_size >= 5 && !strncmp(name, "[vvar", 5))
+            v->prot = 0;
+    }
     return 1;
 }
 /* the mapping that holds a or the first one above it, [lo, hi) (find_gap, ntdll_vm.cpp): 1, 0 none, -1 parse the file */
@@ -1264,6 +1285,7 @@ static bool query_maps_parse(const void *a, MEMORY_BASIC_INFORMATION *mbi)
         if ((uintptr_t)a < lo) { hole(lo); break; }
         if ((uintptr_t)a < hi) {
             int p = (perms[0] == 'r' ? PROT_READ : 0) | (perms[1] == 'w' ? PROT_WRITE : 0) | (perms[2] == 'x' ? PROT_EXEC : 0);
+            if (!ino && path_at && !strncmp(line + path_at, "[vvar", 5)) p = 0;
             if (in_space && hi > top) hi = top;
             host_private(a, lo, hi, prot_to_win(p), mbi);
             found = true; in_series = file;
@@ -1326,6 +1348,50 @@ static void query_from_page(const void *addr, MEMORY_BASIC_INFORMATION *mbi)
     mbi->RegionSize -= page - base;
     mbi->BaseAddress = (void *)page;
 }
+/* Linux 6.13+ / glibc 2.41+ installs pthread stack guard pages with madvise(MADV_GUARD_INSTALL), which puts
+ * guard markers in the PTEs without splitting the rw-p VMA. PROCMAP_QUERY and /proc/self/maps still report the
+ * entire stack+guard as rw-p (MEM_COMMIT, PAGE_READWRITE), so a scanner walking VirtualQuery faults on the guard
+ * page (AION 2 at 0x7fff76ff000). Scan [b, e) for PAGE_IS_GUARD (1 << 8) via PAGEMAP_SCAN: if b itself is guarded,
+ * report the guard run as MEM_RESERVE (Protect 0); if a guard run starts higher up, stop the readable run there. */
+static void host_guard_scan(MEMORY_BASIC_INFORMATION *mbi)
+{
+    int fd = __atomic_load_n(&pagemap_fd, __ATOMIC_ACQUIRE);
+    if (fd == -2) return;
+    if (fd < 0) {
+        pthread_once(&maps_atfork_once, maps_atfork);
+        int nfd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC), expected = -1;
+        if (nfd < 0) { __atomic_store_n(&pagemap_fd, -2, __ATOMIC_RELEASE); return; }
+        /* Probe PAGEMAP_SCAN + PAGE_IS_GUARD once on a valid page so Linux < 6.13 closes nfd cleanly. */
+        uintptr_t probe = (uintptr_t)&pagemap_fd & ~(uintptr_t)0xFFF;
+        page_region_ preg = {};
+        pm_scan_arg_ parg = {};
+        parg.size = sizeof parg; parg.start = probe; parg.end = probe + 0x1000;
+        parg.vec = (uint64_t)(uintptr_t)&preg; parg.vec_len = 1;
+        parg.category_mask = 1ull << 8; parg.return_mask = 1ull << 8;
+        if (ioctl(nfd, TT_PAGEMAP_SCAN, &parg) < 0) {
+            close(nfd);
+            __atomic_store_n(&pagemap_fd, -2, __ATOMIC_RELEASE);
+            return;
+        }
+        int hi = fcntl(nfd, F_DUPFD_CLOEXEC, 256);
+        if (hi >= 0) { close(nfd); nfd = hi; }
+        if (__atomic_compare_exchange_n(&pagemap_fd, &expected, nfd, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) fd = nfd;
+        else { close(nfd); fd = expected; if (fd < 0) return; }
+    }
+    uintptr_t b = (uintptr_t)mbi->BaseAddress, e = b + mbi->RegionSize;
+    if (e <= b) return;
+    page_region_ reg = {};
+    pm_scan_arg_ arg = {};
+    arg.size = sizeof arg; arg.start = b; arg.end = e;
+    arg.vec = (uint64_t)(uintptr_t)&reg; arg.vec_len = 1;
+    arg.category_mask = 1ull << 8;   /* PAGE_IS_GUARD */
+    arg.return_mask = 1ull << 8;
+    int r = ioctl(fd, TT_PAGEMAP_SCAN, &arg);
+    if (r > 0) {
+        if (reg.start == b) { mbi->State = MEM_RESERVE; mbi->Protect = 0; mbi->RegionSize = (SIZE_T)(reg.end - b); }
+        else if (reg.start > b && reg.start < e) mbi->RegionSize = (SIZE_T)(reg.start - b);
+    }
+}
 /* VirtualQuery's work, the error in *err (no TEB needed, as tt_virtual_alloc) */
 SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
 {
@@ -1383,6 +1449,7 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
         mbi->BaseAddress = (void *)b; mbi->RegionSize = e - b;
     }
     query_from_page(addr, mbi);
+    if (mbi->State == MEM_COMMIT && mbi->Type == MEM_PRIVATE) host_guard_scan(mbi);
     if (__atomic_load_n(&vm_guards, __ATOMIC_RELAXED)) {
         /* a guard page on memory without a region (host_guard: a heap block, a stack): committed, with the
          * protection behind the guard and PAGE_GUARD, to the end of the guarded range. (Bug: "no access".) */
