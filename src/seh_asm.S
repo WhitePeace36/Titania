@@ -65,7 +65,31 @@ tt_RtlCaptureContext:
     movw %fs, 0x3e(%rcx)
     movw %gs, 0x40(%rcx)
     movw %ss, 0x42(%rcx)
+    testb $15, %cl
+    jnz 1f
     fxsave 0x100(%rcx)
+    jmp 2f
+1:  /* unaligned CONTEXT *: fxsave onto a 16-aligned stack buffer and copy 512 bytes */
+    pushq %rbp
+    movq %rsp, %rbp
+    andq $-16, %rsp
+    subq $0x200, %rsp
+    fxsave (%rsp)
+    leaq 0x100(%rcx), %rax
+    movq %rsp, %r10
+    movl $64, %r11d
+3:  movq (%r10), %rdx
+    movq %rdx, (%rax)
+    addq $8, %r10
+    addq $8, %rax
+    decl %r11d
+    jnz 3b
+    movq %rbp, %rsp
+    popq %rbp
+    movq 0x88(%rcx), %rdx
+    movq 0xc8(%rcx), %r10
+    movq 0xd0(%rcx), %r11
+2:
     stmxcsr 0x34(%rcx)
     movl $0x10000f, 0x30(%rcx)
     movq 0x78(%rcx), %rax
@@ -77,7 +101,26 @@ tt_RtlCaptureContext:
 tt_restore_context_asm:
     /* FltSave first: CONTEXT::MxCsr is the MXCSR that counts (an exception handler that masks the
      * exception it handles changes that one; fxrstor afterwards undid it and the fault repeated forever) */
+    testb $15, %cl
+    jnz 1f
     fxrstor 0x100(%rcx)
+    jmp 2f
+1:
+    movq %rsp, %r11
+    andq $-16, %rsp
+    subq $0x200, %rsp
+    leaq 0x100(%rcx), %rsi
+    movq %rsp, %rdi
+    movl $64, %eax
+3:  movq (%rsi), %r10
+    movq %r10, (%rdi)
+    addq $8, %rsi
+    addq $8, %rdi
+    decl %eax
+    jnz 3b
+    fxrstor (%rsp)
+    movq %r11, %rsp
+2:
     ldmxcsr 0x34(%rcx)
     movq 0x98(%rcx), %r11
     subq $16, %r11
@@ -149,16 +192,22 @@ tt_restore_context_iret:
     .globl tt_RaiseException
     .type tt_RaiseException, @function
 tt_RaiseException:
-    subq $0x508, %rsp
+    pushq %rbp
+    movq %rsp, %rbp
+    andq $-16, %rsp
+    subq $0x500, %rsp
     leaq 0x30(%rsp), %rax
     SAVE_REGS
-    leaq 0x510(%rsp), %r10
+    movq (%rbp), %r10
+    movq %r10, 0xa0(%rax)
+    leaq 16(%rbp), %r10
     movq %r10, 0x98(%rax)
-    movq 0x508(%rsp), %r10
+    movq 8(%rbp), %r10
     movq %r10, 0xf8(%rax)
     movq %rax, 0x20(%rsp)
     call tt_raise_exception_impl
-    addq $0x508, %rsp
+    movq %rbp, %rsp
+    popq %rbp
     ret
 
 /* void _CxxThrowException(void *object, const ThrowInfo *type): raised with the caller's context, so the
@@ -166,70 +215,94 @@ tt_RaiseException:
     .globl tt__CxxThrowException
     .type tt__CxxThrowException, @function
 tt__CxxThrowException:
-    subq $0x508, %rsp
+    pushq %rbp
+    movq %rsp, %rbp
+    andq $-16, %rsp
+    subq $0x500, %rsp
     leaq 0x30(%rsp), %rax
     SAVE_REGS
-    leaq 0x510(%rsp), %r10
+    movq (%rbp), %r10
+    movq %r10, 0xa0(%rax)
+    leaq 16(%rbp), %r10
     movq %r10, 0x98(%rax)
-    movq 0x508(%rsp), %r10
+    movq 8(%rbp), %r10
     movq %r10, 0xf8(%rax)
     movq %rax, %r8
     call tt_cxx_throw_impl
-    addq $0x508, %rsp
+    movq %rbp, %rsp
+    popq %rbp
     ret
 
 /* void RtlRaiseException(EXCEPTION_RECORD *rec) */
     .globl tt_RtlRaiseException
     .type tt_RtlRaiseException, @function
 tt_RtlRaiseException:
-    subq $0x508, %rsp
+    pushq %rbp
+    movq %rsp, %rbp
+    andq $-16, %rsp
+    subq $0x500, %rsp
     leaq 0x30(%rsp), %rax
     SAVE_REGS
-    leaq 0x510(%rsp), %r10
+    movq (%rbp), %r10
+    movq %r10, 0xa0(%rax)
+    leaq 16(%rbp), %r10
     movq %r10, 0x98(%rax)
-    movq 0x508(%rsp), %r10
+    movq 8(%rbp), %r10
     movq %r10, 0xf8(%rax)
     movq %rax, %rdx
     call tt_rtl_raise_impl
-    addq $0x508, %rsp
+    movq %rbp, %rsp
+    popq %rbp
     ret
 
 /* void RtlUnwindEx(PVOID frame, PVOID ip, EXCEPTION_RECORD *rec, PVOID retval, CONTEXT *ctx, void *hist) */
     .globl tt_RtlUnwindEx
     .type tt_RtlUnwindEx, @function
 tt_RtlUnwindEx:
-    subq $0x518, %rsp
+    pushq %rbp
+    movq %rsp, %rbp
+    andq $-16, %rsp
+    subq $0x510, %rsp
     leaq 0x40(%rsp), %rax
     SAVE_REGS
-    leaq 0x520(%rsp), %r10
+    movq (%rbp), %r10
+    movq %r10, 0xa0(%rax)
+    leaq 16(%rbp), %r10
     movq %r10, 0x98(%rax)
-    movq 0x518(%rsp), %r10
+    movq 8(%rbp), %r10
     movq %r10, 0xf8(%rax)
-    movq 0x540(%rsp), %r10
+    movq 0x30(%rbp), %r10
     movq %r10, 0x20(%rsp)
-    movq 0x548(%rsp), %r10
+    movq 0x38(%rbp), %r10
     movq %r10, 0x28(%rsp)
     movq %rax, 0x30(%rsp)
     call tt_rtl_unwind_impl
-    addq $0x518, %rsp
+    movq %rbp, %rsp
+    popq %rbp
     ret
 
 /* void RtlUnwind(PVOID frame, PVOID ip, EXCEPTION_RECORD *rec, PVOID retval) */
     .globl tt_RtlUnwind
     .type tt_RtlUnwind, @function
 tt_RtlUnwind:
-    subq $0x518, %rsp
+    pushq %rbp
+    movq %rsp, %rbp
+    andq $-16, %rsp
+    subq $0x510, %rsp
     leaq 0x40(%rsp), %rax
     SAVE_REGS
-    leaq 0x520(%rsp), %r10
+    movq (%rbp), %r10
+    movq %r10, 0xa0(%rax)
+    leaq 16(%rbp), %r10
     movq %r10, 0x98(%rax)
-    movq 0x518(%rsp), %r10
+    movq 8(%rbp), %r10
     movq %r10, 0xf8(%rax)
     movq $0, 0x20(%rsp)
     movq $0, 0x28(%rsp)
     movq %rax, 0x30(%rsp)
     call tt_rtl_unwind_impl
-    addq $0x518, %rsp
+    movq %rbp, %rsp
+    popq %rbp
     ret
 
 /* ntdll!KiUserExceptionDispatcher: entered from the fault handler (by rewriting the signal frame; seh.cpp) with
@@ -337,49 +410,61 @@ tt_longjmp_raw:                        /* (seh.cpp tt_longjmp: Winsock records f
     .globl tt_RtlCaptureStackBackTrace
     .type tt_RtlCaptureStackBackTrace, @function
 tt_RtlCaptureStackBackTrace:
-    subq $0x508, %rsp                  /* shadow 0x20, 5th argument 0x20, CONTEXT at 0x30 (16-aligned) */
-    movq %rcx, 0x510(%rsp)             /* the caller's home slots keep our arguments */
-    movq %rdx, 0x518(%rsp)
-    movq %r8, 0x520(%rsp)
-    movq %r9, 0x528(%rsp)
+    pushq %rbp
+    movq %rsp, %rbp
+    andq $-16, %rsp
+    subq $0x520, %rsp                  /* shadow 0x20, 5th arg 0x20, CONTEXT at 0x30 (16-aligned), saved args 0x500..0x51f */
+    movq %rcx, 0x500(%rsp)
+    movq %rdx, 0x508(%rsp)
+    movq %r8,  0x510(%rsp)
+    movq %r9,  0x518(%rsp)
     leaq 0x30(%rsp), %rcx
     call tt_RtlCaptureContext
-    leaq 0x508(%rsp), %rax
-    movq (%rax), %rdx
-    movq %rdx, 0x30+0xf8(%rsp)         /* Rip */
-    addq $8, %rax
+    movq (%rbp), %rax
+    movq %rax, 0x30+0xa0(%rsp)         /* Rbp */
+    movq 8(%rbp), %rax
+    movq %rax, 0x30+0xf8(%rsp)         /* Rip */
+    leaq 16(%rbp), %rax
     movq %rax, 0x30+0x98(%rsp)         /* Rsp */
     leaq 0x30(%rsp), %rcx
-    movl 0x510(%rsp), %edx
-    movl 0x518(%rsp), %r8d
-    movq 0x520(%rsp), %r9
-    movq 0x528(%rsp), %rax
+    movl 0x500(%rsp), %edx
+    movl 0x508(%rsp), %r8d
+    movq 0x510(%rsp), %r9
+    movq 0x518(%rsp), %rax
     movq %rax, 0x20(%rsp)
     call tt_backtrace_from
-    addq $0x508, %rsp
+    movq %rbp, %rsp
+    popq %rbp
     ret
 
 /* FARPROC tt_gpa_wine_entry(HMODULE, LPCSTR): GetProcAddress's wine-name path (loader_api.cpp), reached by a tail
  * call, so the registers are GetProcAddress's caller's: its context (Rip = return address, Rsp = after the
- * return) -> tt_gpa_wine(h, name, &context), which walks the frames above a GetProcAddress hook */
+ * return) -> tt_gpa_wine(h, name, &context), which walks the frames above a GetProcAddress hook.
+ * Re-aligns rsp explicitly: inline API hooks (AION 2) can enter GetProcAddress with rsp 0 mod 16, where a fixed
+ * subq $0x508 leaves CONTEXT 8-byte aligned and faults fxsave in RtlCaptureContext. */
     .globl tt_gpa_wine_entry
     .type tt_gpa_wine_entry, @function
 tt_gpa_wine_entry:
-    subq $0x508, %rsp                  /* shadow 0x20, CONTEXT at 0x30 (16-aligned) */
-    movq %rcx, 0x510(%rsp)             /* the caller's home slots keep our arguments */
-    movq %rdx, 0x518(%rsp)
+    pushq %rbp
+    movq %rsp, %rbp
+    andq $-16, %rsp
+    subq $0x510, %rsp                  /* shadow 0x20, CONTEXT at 0x30 (16-aligned), saved args 0x500..0x50f */
+    movq %rcx, 0x500(%rsp)
+    movq %rdx, 0x508(%rsp)
     leaq 0x30(%rsp), %rcx
     call tt_RtlCaptureContext
-    leaq 0x508(%rsp), %rax
-    movq (%rax), %rdx
-    movq %rdx, 0x30+0xf8(%rsp)         /* Rip */
-    addq $8, %rax
+    movq (%rbp), %rax
+    movq %rax, 0x30+0xa0(%rsp)         /* Rbp */
+    movq 8(%rbp), %rax
+    movq %rax, 0x30+0xf8(%rsp)         /* Rip */
+    leaq 16(%rbp), %rax
     movq %rax, 0x30+0x98(%rsp)         /* Rsp */
-    movq 0x510(%rsp), %rcx
-    movq 0x518(%rsp), %rdx
+    movq 0x500(%rsp), %rcx
+    movq 0x508(%rsp), %rdx
     leaq 0x30(%rsp), %r8
     call tt_gpa_wine
-    addq $0x508, %rsp
+    movq %rbp, %rsp
+    popq %rbp
     ret
 #else   /* ======================================================================= i386 */
 /*

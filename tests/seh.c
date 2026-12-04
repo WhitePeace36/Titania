@@ -698,6 +698,51 @@ static int resume_in_unwind(void)
     printf("resume from inside an unwind: %d times: %s\n", rs_count, ok ? "ok" : "FAIL");
     return ok;
 }
+/* Call fn(a1, a2, a3, a4) with RSP 0 mod 16 at entry (8 bytes misaligned, as inline API hooks can do: AION 2). */
+__asm__(".text\n"
+        ".globl call_misaligned\n"
+        ".seh_proc call_misaligned\n"
+        "call_misaligned:\n"
+        "\tsubq $0x30, %rsp\n"
+        "\t.seh_stackalloc 0x30\n"
+        "\t.seh_endprologue\n"
+        "\tmovq %rcx, %rax\n"
+        "\tmovq %rdx, %rcx\n"
+        "\tmovq %r8, %rdx\n"
+        "\tmovq %r9, %r8\n"
+        "\tmovq 0x58(%rsp), %r9\n"
+        "\tcall *%rax\n"
+        "\taddq $0x30, %rsp\n"
+        "\tret\n"
+        "\t.seh_endproc\n");
+extern void *call_misaligned(void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, ULONG_PTR a4);
+
+static int misaligned_context_calls(void)
+{
+    int ok = 1;
+    /* GetProcAddress wine-name path (tt_gpa_wine_entry -> tt_RtlCaptureContext) with misaligned RSP */
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    void *gpa = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetProcAddress");
+    if (call_misaligned(gpa, (ULONG_PTR)nt, (ULONG_PTR)"wine_get_version", 0, 0) != NULL) ok = 0;
+    /* Direct RtlCaptureContext on an 8-byte-aligned CONTEXT buffer */
+    unsigned char raw[sizeof(CONTEXT) + 32];
+    CONTEXT *uc = (CONTEXT *)((((ULONG_PTR)raw + 15) & ~(ULONG_PTR)15) + 8);
+    memset(uc, 0, sizeof *uc);
+    RtlCaptureContext(uc);
+    if ((uc->ContextFlags & CONTEXT_FULL) != CONTEXT_FULL) ok = 0;
+    /* RaiseException with misaligned RSP */
+    int caught = 0;
+    void *re = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "RaiseException");
+    __try { call_misaligned(re, 0xE0005678, 0, 0, 0); ok = 0; }
+    __except (GetExceptionCode() == 0xE0005678 ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) { caught = 1; }
+    if (!caught) ok = 0;
+    /* RtlCaptureStackBackTrace with misaligned RSP */
+    void *frames[4] = {};
+    void *bt = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "RtlCaptureStackBackTrace");
+    if ((ULONG_PTR)call_misaligned(bt, 0, 4, (ULONG_PTR)frames, 0) == 0) ok = 0;
+    printf("misaligned_context_calls: %s\n", ok ? "ok" : "FAIL");
+    return ok;
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -742,6 +787,7 @@ int main(int argc, char **argv) {
     if (!collided_past_nested()) ok = 0;
     if (!unhandled_names_caller()) ok = 0;
     if (!resume_in_unwind()) ok = 0;
+    if (!misaligned_context_calls()) ok = 0;
 #endif
     printf("%s\n", ok ? "SEH OK" : "SEH FAIL");
     return !ok;

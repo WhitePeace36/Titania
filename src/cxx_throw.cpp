@@ -56,12 +56,13 @@ __asm__(".macro CXXTHROW_SAVE_REGS\n\t"
         ".endm\n"
         ".text\n\t.globl tt_cxxthrow_entry\n\t.type tt_cxxthrow_entry,@function\n"
         "tt_cxxthrow_entry:\n\t"
-        "subq $0x508, %rsp\n\t"
+        "pushq %rbp\n\tmovq %rsp, %rbp\n\tandq $-16, %rsp\n\tsubq $0x500, %rsp\n\t"
         "movq %rax, %r11\n\t"
         "leaq 0x30(%rsp), %rax\n\t"
         "CXXTHROW_SAVE_REGS\n\t"
-        "leaq 0x510(%rsp), %r10\n\tmovq %r10, 0x98(%rax)\n\t"      /* the caller's rsp after the return */
-        "movq 0x508(%rsp), %r10\n\tmovq %r10, 0xf8(%rax)\n\t"      /* rip: the return address */
+        "movq (%rbp), %r10\n\tmovq %r10, 0xa0(%rax)\n\t"
+        "leaq 16(%rbp), %r10\n\tmovq %r10, 0x98(%rax)\n\t"        /* the caller's rsp after the return */
+        "movq 8(%rbp), %r10\n\tmovq %r10, 0xf8(%rax)\n\t"         /* rip: the return address */
         "movq %rax, %r8\n\tmovq %r11, %r9\n\t"
         "call tt_cxxthrow_impl\n\tud2\n");
 
