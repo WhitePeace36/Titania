@@ -3319,6 +3319,20 @@ static int hb_hold(void)
     return fails;
 }
 
+/* review 231 L3: an unresolved import is logged once per process, not at every load of its module (run_tests.sh counts
+ * the lines: one, then "more unresolved imports, already logged" for each reload) */
+static int stub_reload(void)
+{
+    for (int i = 0; i < 3; i++) {
+        HMODULE m = LoadLibraryW(L"stubpage_dll.dll");
+        CHECK(m != NULL);
+        if (m) CHECK(FreeLibrary(m));
+        CHECK(GetModuleHandleW(L"stubpage_dll.dll") == NULL);   /* really unloaded: the next load binds again */
+    }
+    if (!fails) printf("PROCESS STUBRELOAD OK\n");
+    return fails;
+}
+
 /* S2 (review): unimplemented-import stubs live in memory that is never writable and executable at once (bug: one
  * RWX pool). stubpage_dll.dll imports kernel32!TtNoSuchExportS2; its stub must sit in an r-x mapping, no Titania
  * stub mapping may be writable (review 141 L4: nor a writable alias of it), and the stub still works (0, ERROR_CALL_NOT_IMPLEMENTED; without TITANIA_STRICT). */
@@ -3465,6 +3479,7 @@ int wmain(int argc, wchar_t **argv)
     if (argc > 1 && !wcscmp(argv[1], L"noenv")) return no_titania_env(argc > 2);
     if (argc > 2 && !wcscmp(argv[1], L"xarch")) return xarch(argv[2]);
     if (argc > 1 && !wcscmp(argv[1], L"stubpage")) return stub_page();
+    if (argc > 1 && !wcscmp(argv[1], L"stubpage-reload")) return stub_reload();
     if (argc > 1 && !wcscmp(argv[1], L"hbhold")) return hb_hold();
     if (argc > 2 && !wcscmp(argv[1], L"child")) return child(argc, argv);
     if (argc > 3 && !wcscmp(argv[1], L"hbfetch")) return hb_fetch(wcstoul(argv[2], NULL, 0), wcstoul(argv[3], NULL, 0));

@@ -1644,6 +1644,26 @@ static bool import_dir_ok(const tt_module *m, const IMAGE_DATA_DIRECTORY *id)
         if (!rva_in(size, d->FirstThunk, k * sizeof(PE_ULONG_PTR))) return false;
     }
 }
+/* whether dll!name is unresolved for the first time in this process: each pair is logged once (review 231 L3: a
+ * plugin loaded in a loop, or one api-set name imported by many native DLLs, repeated the line). A 64-bit hash of the
+ * lower-cased DLL and the name in a fixed open-addressing table; when it is full, everything counts as new. */
+static bool unresolved_first(const char *dll, const char *name)
+{
+    static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
+    static uint64_t seen[2048];   /* 0: free */
+    uint64_t h = 1469598103934665603ULL;
+    for (const char *p = dll; *p; p++) { h ^= (unsigned char)(*p >= 'A' && *p <= 'Z' ? *p + 32 : *p); h *= 1099511628211ULL; }
+    h ^= '!'; h *= 1099511628211ULL;
+    for (const char *p = name; *p; p++) { h ^= (unsigned char)*p; h *= 1099511628211ULL; }
+    if (!h) h = 1;
+    const size_t n = sizeof seen / sizeof *seen;
+    tt::ScopedLock l(lk);
+    for (size_t i = 0, k = (size_t)(h ^ (h >> 32)) & (n - 1); i < n; i++, k = (k + 1) & (n - 1)) {
+        if (seen[k] == h) return false;
+        if (!seen[k]) { seen[k] = h; return true; }
+    }
+    return true;
+}
 bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
 {
     DWORD *const err_out = err;   /* (the loop shadows err) */
@@ -1655,6 +1675,7 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
         return false;
     }
     m->imports_bound = true;   /* walked again at initialisation and unload */
+    unsigned repeated = 0;     /* unresolved imports already logged for another module or an earlier load */
     for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name && d->FirstThunk; d++) {
         /* Proton: the Windows Steam client's tier0/vstdlib imports are served by ntdll (lsteamclient replaces them) */
         const char *dll = import_dll_name(m, (const char *)rva(m, d->Name));
@@ -1693,7 +1714,8 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
                 /* at the default log level (topic 231): a program that quits before it calls the stub (AION 2) still
                  * leaves the missing names in its log; the redirected Steam client's expected stubs stay at debug */
                 if (stub_all) TT_TRACE("%s: import %s!%s unresolved, stubbing\n", m->name, dll, fname);
-                else tt_log("%s: import %s!%s unresolved, stubbing\n", m->name, dll, fname);
+                else if (unresolved_first(dll, fname)) tt_log("%s: import %s!%s unresolved, stubbing\n", m->name, dll, fname);
+                else { repeated++; TT_TRACE("%s: import %s!%s unresolved, stubbing\n", m->name, dll, fname); }
                 if (tt_list_imports) printf("%s!%s\t%s\tunresolved\n", dll, fname, m->name);
                 fn = make_stub(dll, fname);
                 if (!fn) { if (err_out) *err_out = 8 /* ERROR_NOT_ENOUGH_MEMORY */; return false; }   /* (no memory for the stub: the load fails, never a 0 in the IAT; review 141 L5) */
@@ -1701,6 +1723,7 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
             *iat = (PE_ULONG_PTR)(uintptr_t)fn;
         }
     }
+    if (repeated) tt_log("%s: %u more unresolved imports, already logged\n", m->name, repeated);   /* the count stays */
     return true;
 }
 
