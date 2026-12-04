@@ -630,7 +630,9 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     }
     mprotect(m->base, 0x1000, PROT_READ);
     char wp[MAX_PATH];
-    snprintf(wp, sizeof wp, "C:\\windows\\system32\\%s", m->name);
+    /* the directory of the file it stands for: a 32-bit process's builtins are SysWOW64's, as Windows names them in a WOW64
+     * process (bug: system32 there, while GetSystemWow64Directory and the files on disk say SysWOW64) */
+    snprintf(wp, sizeof wp, TT_64 ? "C:\\windows\\system32\\%s" : "C:\\windows\\SysWOW64\\%s", m->name);
     char *sf = stands_for ? tt_unix_to_win(stands_for) : nullptr;   /* the game's file it replaces: GetModuleFileName names that */
     m->win_path = tt_u2w(sf ? sf : wp, -1);
     free(sf);

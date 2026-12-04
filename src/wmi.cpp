@@ -209,7 +209,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_i(o, "MaxClockSpeed", tt_fp::cpu_mhz());   /* the nominal clock, = the registry's ~MHz (src/fingerprint.cpp) */
         add_i(o, "CurrentClockSpeed", tt_fp::cpu_mhz());
         add_i(o, "Architecture", 9, CIM_UINT16);
-        add_i(o, "AddressWidth", TT_64 ? 64 : 32, CIM_UINT16);
+        add_i(o, "AddressWidth", 64, CIM_UINT16);   /* the OS's, also for a WOW64 caller (bug: 32 there, next to OSArchitecture "64-bit") */
         add_i(o, "DataWidth", 64, CIM_UINT16);
         add_i(o, "Family", 198, CIM_UINT16);
         add_i(o, "ProcessorType", 3, CIM_UINT16);
@@ -263,7 +263,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_s(o, "Model", dmi("product_name"));
         add_s(o, "Domain", "WORKGROUP");
         add_s(o, "Workgroup", "WORKGROUP");
-        add_s(o, "SystemType", TT_64 ? "x64-based PC" : "X86-based PC");
+        add_s(o, "SystemType", "x64-based PC");   /* the machine's, also for a WOW64 caller (bug: "X86-based PC" there) */
         char *user = tt_env_get("USERNAME");
         add_s(o, "UserName", hostname_upper() + "\\" + (user ? user : "user"));
         free(user);
