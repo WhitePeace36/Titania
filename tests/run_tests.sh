@@ -140,7 +140,7 @@ run "bigexe (a program with 3.5 GiB appended after its sections loads: only head
 [ "$B" = build ] && [ -x build32/titania ] && run "d7vk (Titania's d7vk is ddraw.dll for 32-bit programs by default, before Proton's; the builtin with TITANIA_BUNDLED=0, PROTON_NO_D7VK, for 64-bit; a program's own ddraw.dll wins)" "D7VK OK" env -u WAYLAND_DISPLAY D7VK_DEPS="${TITANIA_D7VK_DEPS:-$PWD/deps}" sh ../../tests/d7vk.sh "$PWD/$B"
 [ "$B" = build ] && run "nvapi (Titania's dxvk-nvapi before Proton's, hidden unless NVIDIA or PROTON_FORCE_NVAPI, DXVK/dxvk-nvapi env, nvngx links into system32, NGXCore)" "NVAPI OK" env NVAPI_DEPS="${TITANIA_NVAPI_DEPS:-$PWD/deps}" sh ../../tests/nvapi.sh "$PWD/$B"
 [ "$B" = build ] && run "shortcuts (.lnk -> menu entries with icons, removed with the .lnk/prefix/runtime, titania --open, sweep)" "SHORTCUTS OK" sh ../../tests/shortcuts.sh "$PWD/$B" "$PWD/build32"
-run "crt (setjmp/longjmp, Unicode wide ctype, strict imports)" "CRT OK" env TITANIA_STRICT=1 ../titania crt.exe
+run "crt (setjmp/longjmp, Unicode wide ctype, strict imports, i386 math helpers from every stack alignment)" "CRT OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania crt.exe
 run "builtin export tables (no name exported twice for one DLL)" "no duplicate exports" ../titania --check-exports
 run "crtconf (C runtime against Windows-verified values: printf, time, paths, locale, math, heap, exits)" "CRTCONF OK" env TITANIA_STRICT=1 ../titania crtconf.exe
 run "__fastfail terminates with STATUS_STACK_BUFFER_OVERRUN" "__fastfail(0x00000007): process terminated" ../titania crt.exe fastfail

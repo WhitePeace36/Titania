@@ -11,15 +11,28 @@
 #include <stdlib.h>
 
 extern "C" {
+/* The program calls these with any 4-byte stack alignment (Windows promises no more), but the host's libm is
+ * entered as the i386 SysV ABI wants it: esp = 12 mod 16 at its entry (the call made from 16-byte alignment).
+ * A lib32 libm built for x86-64-v2/v3 (CachyOS) may keep SSE values on the stack with movaps and fault on any
+ * other alignment. Bug: they called libm with the program's alignment (the stack only moved by a constant), so
+ * a 32-bit /arch:SSE2 program's sin()/pow() could take a general protection fault inside libm. The frame costs
+ * three instructions (push, mov, and; leave replaces the add): sin() through it 20.5 ns against 20.2 before (i386
+ * microbenchmark, best of 12 runs; the result goes through 8(%esp): through the argument's slot it was 21.7 ns).
+ * xmm registers are volatile in both conventions.
+ * MATH_HELPER_BEGIN opens a frame aligned to 16 at its call, with 16 bytes of argument space at (%esp). */
+#define MATH_HELPER_BEGIN(name) \
+    ".text\n.globl " #name "\n.type " #name ",@function\n" #name ":\n\t.cfi_startproc\n\t" \
+    "pushl %ebp\n\t.cfi_def_cfa_offset 8\n\t.cfi_offset %ebp, -8\n\tmovl %esp, %ebp\n\t.cfi_def_cfa_register %ebp\n\t" \
+    "andl $-16, %esp\n\tsubl $16, %esp\n\t"
+#define MATH_HELPER_END(name) \
+    "leave\n\t.cfi_def_cfa %esp, 4\n\tret\n\t.cfi_endproc\n.size " #name ",.-" #name "\n"
 /* x87: pop the operands into a cdecl frame, call libm, the result is already in ST(0) */
 #define CI_UNARY(name, fn) \
     void name(void); \
-    __asm__(".text\n.globl " #name "\n" #name ":\n\t" \
-            "subl $12, %esp\n\tfstpl (%esp)\n\tcall " #fn "\n\taddl $12, %esp\n\tret\n");
+    __asm__(MATH_HELPER_BEGIN(name) "fstpl (%esp)\n\tcall " #fn "\n\t" MATH_HELPER_END(name));
 #define CI_BINARY(name, fn) \
     void name(void); \
-    __asm__(".text\n.globl " #name "\n" #name ":\n\t" \
-            "subl $20, %esp\n\tfstpl 8(%esp)\n\tfstpl (%esp)\n\tcall " #fn "\n\taddl $20, %esp\n\tret\n");
+    __asm__(MATH_HELPER_BEGIN(name) "fstpl 8(%esp)\n\tfstpl (%esp)\n\tcall " #fn "\n\t" MATH_HELPER_END(name));
 CI_UNARY(tt__CIacos, acos) CI_UNARY(tt__CIasin, asin) CI_UNARY(tt__CIatan, atan) CI_UNARY(tt__CIcos, cos) CI_UNARY(tt__CIcosh, cosh)
 CI_UNARY(tt__CIexp, exp) CI_UNARY(tt__CIlog, log) CI_UNARY(tt__CIlog10, log10) CI_UNARY(tt__CIsin, sin) CI_UNARY(tt__CIsinh, sinh)
 CI_UNARY(tt__CIsqrt, sqrt) CI_UNARY(tt__CItan, tan) CI_UNARY(tt__CItanh, tanh)
@@ -28,16 +41,25 @@ CI_BINARY(tt__CIatan2, atan2) CI_BINARY(tt__CIfmod, fmod) CI_BINARY(tt__CIpow, p
 /* SSE2: XMM0 (and XMM1) in, XMM0 out; libm returns in ST(0) */
 #define SSE_UNARY(name, fn) \
     void name(void); \
-    __asm__(".text\n.globl " #name "\n" #name ":\n\t" \
-            "subl $28, %esp\n\tmovsd %xmm0, (%esp)\n\tcall " #fn "\n\tfstpl (%esp)\n\tmovsd (%esp), %xmm0\n\taddl $28, %esp\n\tret\n");
+    __asm__(MATH_HELPER_BEGIN(name) "movsd %xmm0, (%esp)\n\tcall " #fn "\n\tfstpl 8(%esp)\n\tmovsd 8(%esp), %xmm0\n\t" MATH_HELPER_END(name));
+#define SSE_BINARY(name, fn) \
+    void name(void); \
+    __asm__(MATH_HELPER_BEGIN(name) "movsd %xmm0, (%esp)\n\tmovsd %xmm1, 8(%esp)\n\tcall " #fn "\n\t" \
+            "fstpl 8(%esp)\n\tmovsd 8(%esp), %xmm0\n\t" MATH_HELPER_END(name));
 SSE_UNARY(tt__libm_sse2_acos_precise, acos) SSE_UNARY(tt__libm_sse2_asin_precise, asin) SSE_UNARY(tt__libm_sse2_atan_precise, atan)
 SSE_UNARY(tt__libm_sse2_cos_precise, cos) SSE_UNARY(tt__libm_sse2_exp_precise, exp) SSE_UNARY(tt__libm_sse2_log_precise, log)
 SSE_UNARY(tt__libm_sse2_log10_precise, log10) SSE_UNARY(tt__libm_sse2_sin_precise, sin) SSE_UNARY(tt__libm_sse2_tan_precise, tan)
+SSE_BINARY(tt__libm_sse2_pow_precise, pow)
 void tt__libm_sse2_sqrt_precise(void);
 __asm__(".text\n.globl tt__libm_sse2_sqrt_precise\ntt__libm_sse2_sqrt_precise:\n\tsqrtsd %xmm0, %xmm0\n\tret\n");
-void tt__libm_sse2_pow_precise(void);
-__asm__(".text\n.globl tt__libm_sse2_pow_precise\ntt__libm_sse2_pow_precise:\n\t"
-        "subl $28, %esp\n\tmovsd %xmm0, (%esp)\n\tmovsd %xmm1, 8(%esp)\n\tcall pow\n\tfstpl (%esp)\n\tmovsd (%esp), %xmm0\n\taddl $28, %esp\n\tret\n");
+/* test hooks (TITANIA_TEST_HOOKS=1, tests/crt.c): the four helper shapes around a stand-in for libm that returns
+ * x (unary) or x - y (binary) plus the misalignment of its argument block (0 when entered as the ABI wants) */
+__asm__(".text\ntt_math_align_probe1:\n\tleal 4(%esp), %eax\n\tandl $15, %eax\n\tpushl %eax\n\tfildl (%esp)\n\taddl $4, %esp\n\t"
+        "faddl 4(%esp)\n\tret\n"
+        "tt_math_align_probe2:\n\tleal 4(%esp), %eax\n\tandl $15, %eax\n\tpushl %eax\n\tfildl (%esp)\n\taddl $4, %esp\n\t"
+        "fldl 4(%esp)\n\tfsubl 12(%esp)\n\tfaddp\n\tret\n");
+CI_UNARY(tt_TitaniaMathProbeCI1, tt_math_align_probe1) CI_BINARY(tt_TitaniaMathProbeCI2, tt_math_align_probe2)
+SSE_UNARY(tt_TitaniaMathProbeSSE1, tt_math_align_probe1) SSE_BINARY(tt_TitaniaMathProbeSSE2, tt_math_align_probe2)
 /* _ftol, _ftol2: ST(0) truncated to a 64-bit integer in EDX:EAX; ST(0) is popped. Out of range and NaN
  * give the integer indefinite 0x8000000000000000 with the invalid-operation flag raised. The
  * extended-precision value is converted as is, not rounded to double first. With SSE3, fisttp truncates
@@ -94,7 +116,9 @@ TT_EXPORTS("msvcrt", math32,
     { "_libm_sse2_exp_precise", (void *)tt__libm_sse2_exp_precise }, { "_libm_sse2_log_precise", (void *)tt__libm_sse2_log_precise },
     { "_libm_sse2_log10_precise", (void *)tt__libm_sse2_log10_precise }, { "_libm_sse2_pow_precise", (void *)tt__libm_sse2_pow_precise },
     { "_libm_sse2_sin_precise", (void *)tt__libm_sse2_sin_precise }, { "_libm_sse2_sqrt_precise", (void *)tt__libm_sse2_sqrt_precise },
-    { "_libm_sse2_tan_precise", (void *)tt__libm_sse2_tan_precise })
+    { "_libm_sse2_tan_precise", (void *)tt__libm_sse2_tan_precise },
+    { "TitaniaMathProbeCI1", (void *)tt_TitaniaMathProbeCI1 }, { "TitaniaMathProbeCI2", (void *)tt_TitaniaMathProbeCI2 },
+    { "TitaniaMathProbeSSE1", (void *)tt_TitaniaMathProbeSSE1 }, { "TitaniaMathProbeSSE2", (void *)tt_TitaniaMathProbeSSE2 })
 /* ntdll's 64-bit integer helpers that 32-bit MSVC code calls for long long arithmetic (ntdll exports them
  * on x86 only). _allmul/_alldiv/_allrem/_aulldiv/_aullrem: two 64-bit operands on the stack, the callee
  * pops them (stdcall), result in EDX:EAX; division by zero faults (EXCEPTION_INT_DIVIDE_BY_ZERO) as the
