@@ -90,11 +90,6 @@ static WINAPI ULONG tt_EventSetInformation(ULONGLONG h, int cls, void *info, ULO
 }
 
 /* ------------------------------------------------------------------ the thread's activity ID (TEB.ActivityId) */
-#ifdef __x86_64__
-static const size_t TEB_ActivityId = 0x1710;
-#else
-static const size_t TEB_ActivityId = 0xF50;
-#endif
 /* unique on the machine: a per-process random half and a counter */
 static void new_activity_id(GUID *id)
 {

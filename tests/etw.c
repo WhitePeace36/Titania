@@ -183,6 +183,7 @@ static void test_ntdll(void)
         if (!GetProcAddress(nt, names[i])) { printf("FAIL: ntdll lacks %s\n", names[i]); fails++; }
         if (GetProcAddress(k32, names[i])) { printf("FAIL: kernel32 exports %s\n", names[i]); fails++; }
     }
+    CHECK(GetProcAddress(LoadLibraryA("kernelbase.dll"), "EventRegister") && GetProcAddress(LoadLibraryA("api-ms-win-eventing-provider-l1-1-0.dll"), "EventRegister"));
     reg_fn reg = (reg_fn)(void *)GetProcAddress(nt, "EtwEventRegister");
     unreg_fn unreg = (unreg_fn)(void *)GetProcAddress(nt, "EtwEventUnregister");
     write_fn write = (write_fn)(void *)GetProcAddress(nt, "EtwEventWrite");

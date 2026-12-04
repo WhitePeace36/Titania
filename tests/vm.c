@@ -1809,6 +1809,9 @@ static void test_flush_icache(void)
         CHECK_EQ((ULONG)nt(ro, code, 1), 0xC0000022);              /* STATUS_ACCESS_DENIED */
         CHECK_EQ((ULONG)nt(self, code, (SIZE_T)-1), 0xC0000005);   /* STATUS_ACCESS_VIOLATION */
     }
+    /* the Zw name runs the same checks (i386 has no Zw->Nt fallback, only explicit exports) */
+    flush_fn zw = (flush_fn)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "ZwFlushInstructionCache");
+    CHECK(zw && (ULONG)zw((HANDLE)(ULONG_PTR)0x7ff0, code, 1) == 0xC0000008 && zw(self, code, sizeof code) == 0);
     CloseHandle(ev); CloseHandle(ro); CloseHandle(rw);
 }
 
