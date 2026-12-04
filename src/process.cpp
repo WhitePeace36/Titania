@@ -1363,7 +1363,8 @@ int main(int argc, char **argv)
             mkdirs(argv[argc - 1]);
             if (!realpath(argv[argc - 1], pfx)) { fprintf(stderr, "titania: cannot use the prefix %s\n", argv[argc - 1]); return 2; }
             const char *p = pfx;   /* absolute: the window and the install it runs agree on it whatever their directories */
-            snprintf(dir, sizeof dir, "%s/drive_c/windows/%s", p, TT_64 ? "system32" : "SysWOW64");
+            tt_prefix_path(dir, sizeof dir, p, TT_64 ? "drive_c/windows/system32" : "drive_c/windows/SysWOW64");   /* the prefix's case (audit 6.6) */
+            if (!*dir) { fprintf(stderr, "titania: the prefix's path is too long: %s\n", p); return 2; }   /* review 220 R-L2 */
             mkdirs(dir);
             tt_builtin_programs_install(p);
             snprintf(stub, sizeof stub, "%s/titaniasetup.exe", dir);
@@ -1393,10 +1394,11 @@ int main(int argc, char **argv)
             }
             mkdirs(p);
             if (!realpath(p, pfx)) { fprintf(stderr, "titania: cannot use the prefix %s\n", p); return 2; }
-            snprintf(stub, sizeof stub, "%s/drive_c/windows/%s", pfx, TT_64 ? "system32" : "SysWOW64");
-            mkdirs(stub);
+            tt_prefix_path(stub, sizeof stub, pfx, TT_64 ? "drive_c/windows/system32" : "drive_c/windows/SysWOW64");   /* the prefix's case (audit 6.6) */
+            if (*stub) mkdirs(stub);
             tt_builtin_programs_install(pfx);
             tt_builtin_program_stub(pfx, argv[ai + 1], stub, sizeof stub, true);
+            if (!*stub) { fprintf(stderr, "titania: the prefix's path is too long: %s\n", pfx); return 2; }   /* review 220 R-L2 */
             std::vector<char *> nargv;
             nargv.push_back(argv[0]);
             for (int i = 1; i < ai; i++) if (strcmp(argv[i], "--")) nargv.push_back(argv[i]);
@@ -1493,10 +1495,9 @@ int main(int argc, char **argv)
         char buf[PATH_MAX], stub[PATH_MAX + 64], pkg[PATH_MAX];
         const char *p = prefix_path(buf, sizeof buf);
         mkdirs(p);
-        snprintf(stub, sizeof stub, "%s/drive_c/windows/system32", p);
-        mkdirs(stub);
+        if (*tt_prefix_path(stub, sizeof stub, p, "drive_c/windows/system32")) mkdirs(stub);
         tt_builtin_programs_install(p);
-        snprintf(stub, sizeof stub, "%s/drive_c/windows/system32/msiexec.exe", p);
+        tt_prefix_path(stub, sizeof stub, p, "drive_c/windows/system32/msiexec.exe");
         if (!realpath(exe_path, pkg)) snprintf(pkg, sizeof pkg, "%s", exe_path);
         std::vector<char *> nargv;
         nargv.push_back(argv[0]);
@@ -1527,11 +1528,10 @@ int main(int argc, char **argv)
             char buf[PATH_MAX], stub[PATH_MAX + 64];
             const char *p = prefix_path(buf, sizeof buf);
             mkdirs(p);
-            snprintf(stub, sizeof stub, "%s/drive_c/windows/system32", p);
-            mkdirs(stub);
+            if (*tt_prefix_path(stub, sizeof stub, p, "drive_c/windows/system32")) mkdirs(stub);
             tt_builtin_programs_install(p);
             tt_belauncher_install(p);
-            snprintf(stub, sizeof stub, "%s/drive_c/windows/system32/belauncher.exe", p);
+            tt_prefix_path(stub, sizeof stub, p, "drive_c/windows/system32/belauncher.exe");
             struct stat sst;
             if (stat(stub, &sst) || !S_ISREG(sst.st_mode)) {   /* a prefix that cannot take the stub: the launcher runs as before */
                 tt_log("anticheat: cannot install belauncher.exe in %s: the game's BattlEye launcher runs as it is\n", p);

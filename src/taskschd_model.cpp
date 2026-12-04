@@ -647,7 +647,9 @@ time_t next_fire(Node *t, time_t after, bool starts_only)
 
 std::string tasks_dir(void)
 {
-    std::string d = std::string(tt_prefix) + "/drive_c/windows/system32/Tasks";
+    char b[PATH_MAX];   /* the prefix's case: Wine names it system32/tasks (audit 11.1: no Tasks beside it) */
+    std::string d = tt_prefix_path(b, sizeof b, NULL, "drive_c/windows/system32/Tasks");
+    if (d.empty()) return d;   /* too long: no store, never a path from the host's root (review 220 L1) */
     mkdir(d.c_str(), 0755);
     return d;
 }
@@ -694,6 +696,7 @@ std::string host_path(std::vector<std::string> &parts, bool *is_dir)
 {
     std::string p = tasks_dir();
     *is_dir = true;
+    if (p.empty()) return "";
     for (size_t i = 0; i < parts.size(); i++) {
         DIR *d = opendir(p.c_str());
         if (!d) return "";
@@ -933,7 +936,8 @@ static void walk(const std::string &host, std::vector<std::string> &parts, std::
 void all_tasks(std::vector<std::pair<std::string, Node *>> *out)
 {
     std::vector<std::string> parts;
-    walk(tasks_dir(), parts, out);
+    std::string root = tasks_dir();
+    if (!root.empty()) walk(root, parts, out);
 }
 
 bool watched_trigger(Node *task)

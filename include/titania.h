@@ -1158,6 +1158,12 @@ char  *tt_unix_to_win(const char *unix_path);    /* malloc'd */
 void   tt_cwd_set(const char *win, const char *host); /* SetCurrentDirectory of a 32-bit process: the Windows string and the host dir */
 char  *tt_cwd_get(void);                         /* malloc'd: the current directory as Windows names it (src/process.cpp) */
 extern char *tt_prefix;                           /* unix path of prefix root */
+/* <prefix>/<rel> (prefix NULL: tt_prefix) with each existing component in its on-disk case (windows/syswow64 of a
+ * Wine-made prefix for "windows/SysWOW64"); never creates anything. Returns buf, "" when it does not fit. */
+const char *tt_prefix_path(char *buf, size_t n, const char *prefix, const char *rel);
+/* a PE file of Wine's own (DOS stub "Wine builtin DLL" / "Wine placeholder DLL"): what Wine put in a prefix's system
+ * directories for its builtins, not a native DLL (src/process_env.cpp) */
+bool   tt_wine_builtin_file(const char *path);
 /* <XDG_RUNTIME_DIR>/titania-<prefix hash> (else <TMPDIR|/tmp>/titania-<uid>/<prefix hash>), checked to be
  * private to this user at every level we make; "" when none is safe (orpc.cpp) */
 const char *tt_prefix_run_dir(void);

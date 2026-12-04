@@ -671,7 +671,8 @@ void gdi_text_init(void) { pthread_once(&ft_once, ft_init); }
  * folder is missing or older than the host font directories. */
 extern "C++" void tt_fonts_dir_sync(void)
 {
-    char dir[4096]; snprintf(dir, sizeof dir, "%s/drive_c/windows/Fonts", tt_prefix);
+    char dir[4096]; tt_prefix_path(dir, sizeof dir, NULL, "drive_c/windows/Fonts");   /* the prefix's case (audit 11.1) */
+    if (!*dir) return;
     struct stat st;
     bool have = !stat(dir, &st);
     time_t newest = 0;

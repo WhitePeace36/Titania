@@ -1273,6 +1273,7 @@ struct TaskFolder final : Disp<TaskFolder> {
         std::string sd;
         if (!var_str(sddl, &sd)) return E_INVALIDARG;
         std::string h = tasks_dir();
+        if (h.empty()) return TS_HR_WIN32(206);   /* ERROR_FILENAME_EXCED_RANGE: the prefix's path is too long */
         bool created = false;
         for (size_t i = 0; i < p.size(); i++) {
             std::vector<std::string> sub(p.begin(), p.begin() + (long)i + 1);
@@ -1515,6 +1516,7 @@ HRESULT ts::register_task(const std::string &base, const std::string &name, Node
     if (!exists && (flags & UPDATE) && !(flags & CREATE)) return ERR_FILE_NOT_FOUND;
     /* the folders on the way are made */
     std::string at = tasks_dir();
+    if (at.empty()) return TS_HR_WIN32(206);   /* ERROR_FILENAME_EXCED_RANGE */
     for (size_t i = 0; i + 1 < p.size(); i++) {
         std::vector<std::string> sub(p.begin(), p.begin() + (long)i + 1);
         std::string x = host_path(sub, &dir);

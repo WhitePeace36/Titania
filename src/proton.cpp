@@ -343,7 +343,8 @@ static void nvngx_link(const std::string &sys, const std::string &drv)
 static void nvngx_init(void)
 {
     if (!tt_prefix) return;
-    std::string sys = std::string(tt_prefix) + "/drive_c/windows/system32", drv = nvidia_wine_dir();
+    char sb[PATH_MAX];
+    std::string sys = tt_prefix_path(sb, sizeof sb, NULL, "drive_c/windows/system32"), drv = nvidia_wine_dir();
     if (!is_dir(sys)) return;
     nvngx_link(sys, drv);
     if (drv.empty()) return;

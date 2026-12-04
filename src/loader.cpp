@@ -157,10 +157,9 @@ static tt_module *builtin_by_lname(const char *lname)
 /* a Unix path directly in the prefix's system32 or SysWOW64 (where Windows' own DLLs, the builtins, live) */
 bool tt_loader::in_system_dir(const char *unix_path)
 {
-    char sys[4096]; snprintf(sys, sizeof sys, "%s/drive_c/windows/", tt_prefix);
-    size_t l = strlen(sys);
-    if (strncmp(unix_path, sys, l)) return false;
-    const char *r = unix_path + l;
+    size_t l = strlen(tt_prefix);
+    if (strncmp(unix_path, tt_prefix, l) || strncasecmp(unix_path + l, "/drive_c/windows/", 17)) return false;   /* in any case (Wine-made prefixes) */
+    const char *r = unix_path + l + 17;
     if (strncasecmp(r, "system32/", 9) && strncasecmp(r, "syswow64/", 9)) return false;
     return r[9] && !strchr(r + 9, '/');
 }
@@ -722,15 +721,64 @@ static bool search_wine_dll(const char *fname, char *out, size_t outsz)
     }
     return false;
 }
+/* a DLL the search found, unless it is one of Wine's own builtin files (a Wine-made prefix's system directories, and
+ * C:\windows\system32 in PATH) that Titania does not take from Wine (wine_dll_allowed): those are no native DLLs,
+ * Titania's builtins or the redistributable (src/redist.cpp) serve them, and the search takes one only when nothing
+ * else has it (wine_fallback_ok). Bug: Wine's syswow64\d3dx9_43.dll or msvcp140.dll would have shadowed Microsoft's
+ * and Titania's (audit 6.6). */
+static bool native_hit(const char *fname, const char *path)
+{
+    if (!tt_wine_builtin_file(path) || wine_dll_allowed(fname)) return true;
+    TT_TRACE("skipping Wine's builtin %s\n", path);
+    return false;
+}
+static void file_scan(const char *path, std::vector<std::string> &imports, std::string &manifest);
+extern bool tt_redist_automatic(void);            /* src/redist.cpp */
+extern int tt_redist_is_trigger(const char *lname);
+/* a skipped Wine builtin file (native_hit) the search takes when nothing else has that name: Wine's PE builds of what
+ * Titania has no builtin for (xaudio2_*, msxml*, jscript ...) run on Titania's APIs, as they did before the skip
+ * (review 220 M1). Not what a Microsoft redistributable installs while it can (msvcp*, d3dx*, xactengine*: the
+ * redist's trigger, src/redist.cpp), and never wined3d or what imports it (DXVK, VKD3D-Proton and d7vk serve those) */
+static bool wine_fallback_ok(const char *fname, const char *path)
+{
+    char lname[128];
+    base_name_lower(fname, lname, sizeof lname, true);
+    if (tt_redist_automatic() && tt_redist_is_trigger(lname)) return false;
+    static const char *const d3d[] = { "wined3d", "d3d8", "d3d9", "d3d10", "d3d10_1", "d3d10core", "d3d11", "d3d12", "d3d12core",
+                                       "dxgi", "ddraw", NULL };
+    for (int i = 0; d3d[i]; i++) if (!strcmp(lname, d3d[i])) return false;
+    std::vector<std::string> imports;
+    std::string manifest;
+    file_scan(path, imports, manifest);
+    for (const std::string &i : imports) if (!strcasecmp(i.c_str(), "wined3d.dll")) return false;
+    return true;
+}
+/* the prefix's system directory of this process's bitness (system32, a 32-bit process SysWOW64), in the case the
+ * prefix has it: resolved once per process and again when it is gone (review 220 L3: in a Wine-made prefix SysWOW64
+ * misses the exact-case lstat, and the resolution cost a readdir at every search). "": none */
+static const char *prefix_sys_dir(char *out, size_t n)
+{
+    static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
+    static std::string cached, for_prefix;
+    struct stat st;
+    pthread_mutex_lock(&lk);
+    if (cached.empty() || !tt_prefix || for_prefix != tt_prefix || lstat(cached.c_str(), &st)) {
+        char b[4096];
+        cached = tt_prefix_path(b, sizeof b, tt_prefix, TT_64 ? "drive_c/windows/system32" : "drive_c/windows/SysWOW64");
+        for_prefix = tt_prefix ? tt_prefix : "";
+    }
+    snprintf(out, n, "%s", cached.c_str());
+    pthread_mutex_unlock(&lk);
+    return out;
+}
 /* a 32-bit process loading C:\windows\system32\x.dll by path gets SysWOW64's x.dll, as WOW64 redirects it */
 static void wow64_dll_redirect(char *path, size_t n)
 {
-    char sys[4096]; snprintf(sys, sizeof sys, "%s/drive_c/windows/", tt_prefix);
-    size_t l = strlen(sys);
-    if (strncmp(path, sys, l) || strncasecmp(path + l, "system32/", 9) || strchr(path + l + 9, '/')) return;
-    char alt[4096]; snprintf(alt, sizeof alt, "%sSysWOW64", sys);
+    size_t l = strlen(tt_prefix);
+    if (strncmp(path, tt_prefix, l) || strncasecmp(path + l, "/drive_c/windows/system32/", 26) || strchr(path + l + 26, '/')) return;
+    char alt[4096]; prefix_sys_dir(alt, sizeof alt);   /* SysWOW64; Wine-made: syswow64 */
     char found[4096];
-    if (file_exists_ci(alt, path + l + 9, found, sizeof found)) snprintf(path, n, "%s", found);
+    if (*alt && file_exists_ci(alt, path + l + 26, found, sizeof found)) snprintf(path, n, "%s", found);
 }
 extern "C" bool tt_sxs_find_dll(tt_module *importer, const char *name, char *out, size_t outsz);   /* src/actctx.cpp */
 extern "C" void tt_sxs_flush(void);
@@ -783,24 +831,40 @@ bool tt_loader::search_dll(const char *name, char *out, size_t outsz, bool syste
     }
     /* 32-bit processes see SysWOW64 as system32 (WOW64 redirection): native 32-bit DLLs such as the
      * x86 VC++ runtime live there, the 64-bit ones in system32 */
-    char sys[4096]; snprintf(sys, sizeof sys, "%s/drive_c/windows/%s", tt_prefix, TT_64 ? "system32" : "SysWOW64");
-    if (file_exists_ci(sys, fname, out, outsz)) return true;
-    if (system) return false;
-    if (lf) return search_wine_dll(fname, out, outsz);   /* no current directory, no PATH */
-    if (file_exists_ci(".", fname, out, outsz)) return true;
+    /* in the case the prefix has it: a Wine-made one has windows/syswow64, where winetricks and Proton put the x86
+     * runtimes (audit 6.6). Wine's own builtin files there are not native DLLs (Titania's builtins serve them). */
+    char sys[4096]; prefix_sys_dir(sys, sizeof sys);
+    char wine_hit[4096] = "";   /* the first Wine builtin file skipped: the last resort (wine_fallback_ok) */
+    auto take = [&](bool found) {
+        if (!found) return false;
+        if (native_hit(fname, out)) return true;
+        if (!*wine_hit) snprintf(wine_hit, sizeof wine_hit, "%s", out);
+        return false;
+    };
+    auto last = [&](bool found) {
+        if (found) return true;
+        if (!*wine_hit || !wine_fallback_ok(fname, wine_hit)) return false;
+        snprintf(out, outsz, "%s", wine_hit);
+        TT_TRACE("using Wine's builtin %s: nothing else has it\n", out);
+        return true;
+    };
+    if (*sys && take(file_exists_ci(sys, fname, out, outsz))) return true;
+    if (system) return last(false);
+    if (lf) return last(search_wine_dll(fname, out, outsz));   /* no current directory, no PATH */
+    if (take(file_exists_ci(".", fname, out, outsz))) return true;
     /* the standard search order ends with the directories in PATH (programs put their own bin there) */
     if (char *path = tt_env_get("PATH")) {
         char *save = NULL;
         for (char *d = strtok_r(path, ";", &save); d; d = strtok_r(NULL, ";", &save)) {
             if (!*d) continue;
             char *u = tt_win_to_unix(d);
-            bool hit = u && file_exists_ci(u, fname, out, outsz);
+            bool hit = u && take(file_exists_ci(u, fname, out, outsz));   /* C:\windows\system32 is in PATH */
             free(u);
             if (hit) { free(path); return true; }
         }
         free(path);
     }
-    return search_wine_dll(fname, out, outsz);
+    return last(search_wine_dll(fname, out, outsz));
 }
 
 static bool find_dll(const char *name, char *out, size_t outsz)
@@ -818,8 +882,6 @@ static bool find_dll(const char *name, char *out, size_t outsz)
  * load (review 120 M3): each (importer, name) pair is searched once. */
 extern int tt_redist_dll_missing(const char *lname, int at_start);   /* src/redist.cpp */
 extern int tt_redist_start(const char *const *names, int n, int at_start);
-extern bool tt_redist_automatic(void);
-extern int tt_redist_is_trigger(const char *lname);
 void tt_dotnet_missing(const char *exe, const void *image, std::vector<std::string> &missing);   /* src/redist_dotnet.cpp */
 extern "C" bool tt_sxs_find_dll_xml(const char *xml, size_t len, const char *unix_path, const char *name, char *out, size_t outsz);
 static bool import_dir_ok(const tt_module *m, const IMAGE_DATA_DIRECTORY *id);
@@ -1070,6 +1132,11 @@ tt_module *tt_load_library(const char *name, DWORD *err)
             if (have_file && !TT_64) wow64_dll_redirect(path, sizeof path);
             free(up);
             if (have_file && sys_path && tt_builtin_stub_file(path)) have_file = false;
+            /* Wine's builtin file named by its system-directory path: as the bare name (review 220 L4), the search
+             * decides, which takes Wine's file only where nothing else has it (wine_fallback_ok). A path outside the
+             * system directories loads whatever is there, as the program said (DECISIONS 46). */
+            if (have_file && sys_path && tt_wine_builtin_file(path) && !wine_dll_allowed(strrchr(path, '/') ? strrchr(path, '/') + 1 : path))
+                have_file = false;
             /* this file is loaded already: an in-memory hit, before the redist scan and its PE parsing (review 138 F1) */
             if (have_file) {
                 if (char *rp = realpath(path, NULL)) {

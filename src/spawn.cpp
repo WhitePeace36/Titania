@@ -648,7 +648,8 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     { extern void tt_registry_save(void); tt_registry_save(); }   /* the child reads the registry as it is now */
     /* a batch file runs in the command processor, as on Windows: cmd.exe /c "<command line>" */
     if (exe.size() > 4 && (!strcasecmp(exe.c_str() + exe.size() - 4, ".bat") || !strcasecmp(exe.c_str() + exe.size() - 4, ".cmd")) && !is_pe(exe)) {
-        exe = std::string(tt_prefix) + (TT_64 ? "/drive_c/windows/system32/cmd.exe" : "/drive_c/windows/SysWOW64/cmd.exe");
+        char b[PATH_MAX];   /* the prefix's case: a Wine-made one has windows/syswow64 (audit 6.6) */
+        exe = tt_prefix_path(b, sizeof b, NULL, TT_64 ? "drive_c/windows/system32/cmd.exe" : "drive_c/windows/SysWOW64/cmd.exe");
         cmd = u"C:\\windows\\system32\\cmd.exe /c \"" + cmd + u"\"";
     }
     if (!is_pe(exe)) { tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */); return FALSE; }
@@ -673,7 +674,8 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     if (ac_launcher == 3) {
         static const char16_t var[] = u"PROTON_ORIG_LAUNCHER_NAME=";
         extern bool tt_in_belauncher;
-        std::string stub = std::string(tt_prefix) + "/drive_c/windows/system32/belauncher.exe";
+        char sb[PATH_MAX];
+        std::string stub = tt_prefix_path(sb, sizeof sb, NULL, "drive_c/windows/system32/belauncher.exe");
         char *orig = tt_in_belauncher ? NULL : tt_unix_to_win(exe.c_str());
         extern bool tt_belauncher_install(const char *prefix);   /* builtin_programs.cpp: the stub, only here */
         if (orig) tt_belauncher_install(tt_prefix);   /* its result is not the condition: another thread may be writing it */

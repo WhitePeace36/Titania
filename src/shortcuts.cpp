@@ -560,11 +560,13 @@ int sync_prefix(const std::string &prefix_in, bool verbose)
     free(rp);
     std::vector<Entry> found;
     if (is_dir(px.root + "/drive_c")) {
-        std::string dc = px.root + "/drive_c", u = user_name();
-        collect(px, dc + "/users/" + u + "/AppData/Roaming/Microsoft/Windows/Start Menu/Programs", "u/", true, 0, found);
-        collect(px, dc + "/ProgramData/Microsoft/Windows/Start Menu/Programs", "c/", true, 0, found);
-        collect(px, dc + "/users/" + u + "/Desktop", "ud/", false, 0, found);
-        collect(px, dc + "/users/Public/Desktop", "cd/", false, 0, found);
+        std::string u = user_name();
+        char b[PATH_MAX];   /* each in the prefix's case (audit 11.1) */
+        auto at = [&](const std::string &rel) { return std::string(tt_prefix_path(b, sizeof b, px.root.c_str(), ("drive_c/" + rel).c_str())); };
+        collect(px, at("users/" + u + "/AppData/Roaming/Microsoft/Windows/Start Menu/Programs"), "u/", true, 0, found);
+        collect(px, at("ProgramData/Microsoft/Windows/Start Menu/Programs"), "c/", true, 0, found);
+        collect(px, at("users/" + u + "/Desktop"), "ud/", false, 0, found);
+        collect(px, at("users/Public/Desktop"), "cd/", false, 0, found);
     }
     /* the same program and arguments from the menu and the desktop: one entry */
     std::set<std::string> seen_targets, ids;

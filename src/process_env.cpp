@@ -1,5 +1,7 @@
 /* process_env.cpp: Windows<->Unix path mapping, the prefix, the environment and its APIs, the command line (split from process.cpp) */
 #include "process_internal.h"
+#include <unordered_map>
+#include <sys/file.h>
 
 /* ------------------------------------------------------------------ paths */
 
@@ -28,14 +30,18 @@ DWORD tt_errno_to_win(int e)
 /* Resolve a unix path case-insensitively, component by component. Only does directory
  * scans when the exact-case lookup fails (fast path = one lstat). Casefolded file systems
  * (ext4/f2fs +F) make the slow path unnecessary. */
-static char *resolve_ci(const char *path)
+static char *resolve_ci(const char *path, size_t keep = 0)
 {
     struct stat st;
     if (lstat(path, &st) == 0) return strdup(path);
     char *out = ((char*)malloc(strlen(path) + 2));
     size_t ol = 0;
     const char *p = path;
-    if (*p == '/') { out[ol++] = '/'; p++; }
+    if (keep) {   /* the first keep bytes (a base such as the prefix) as they are, only what follows is matched */
+        memcpy(out, path, keep); ol = keep; p += keep;
+        if (*p == '/' && out[ol - 1] != '/') out[ol++] = '/';
+        while (*p == '/') p++;
+    } else if (*p == '/') { out[ol++] = '/'; p++; }
     out[ol] = 0;
     while (*p) {
         const char *e = strchr(p, '/');
@@ -59,6 +65,32 @@ static char *resolve_ci(const char *path)
         if (*p == '/') { out[ol++] = '/'; out[ol] = 0; while (*p == '/') p++; }
     }
     return out;
+}
+
+/* <prefix>/<rel> (prefix NULL: tt_prefix), every component that exists in some case spelt as it is on disk. Windows
+ * has one case-insensitive directory where a Wine-made prefix (Wine, Proton, Lutris, winetricks) has windows/syswow64
+ * or system32/tasks and a Titania-made one SysWOW64 or Tasks: builders of host paths into the prefix's system
+ * directories use this so that they neither miss the directory that is there nor create a second one beside it (audit
+ * 6.6, 11.1). Missing components keep rel's case; the prefix is taken as given. Returns buf, "" when the path does not fit
+ * in n bytes: callers then do nothing (never a path from the host's root). */
+const char *tt_prefix_path(char *buf, size_t n, const char *prefix, const char *rel)
+{
+    if (!n) return buf;
+    buf[0] = 0;
+    if (!prefix) prefix = tt_prefix;
+    if (!prefix || !rel) return buf;
+    while (*rel == '/') rel++;
+    char tmp[PATH_MAX];
+    if ((size_t)snprintf(tmp, sizeof tmp, "%s/%s", prefix, rel) >= sizeof tmp) return buf;
+    size_t l = strlen(tmp);
+    while (l > 1 && tmp[l - 1] == '/') tmp[--l] = 0;
+    /* only rel's components: the prefix is the directory named, never a case variant of it beside it (review 220 L2) */
+    size_t pl = strlen(prefix);
+    while (pl > 1 && prefix[pl - 1] == '/') pl--;
+    char *r = resolve_ci(tmp, pl <= l ? pl : 0);
+    if (strlen(r) < n) strcpy(buf, r);
+    free(r);
+    return buf;
 }
 
 /* Win32 path normalisation (RtlGetFullPathName_U), in place on a '/'-separated path: "." and ".."
@@ -370,16 +402,18 @@ static int migrate_dir(int from, int to, const std::string &rel, int depth)
 static void wow64_migrate(const char *prefix, bool fresh)
 {
     char buf[PATH_MAX];
-    snprintf(buf, sizeof buf, "%s/wow64-migrated", prefix);
+    if ((size_t)snprintf(buf, sizeof buf, "%s/wow64-migrated", prefix) >= sizeof buf) return;   /* never a cut name */
     if (!access(buf, F_OK)) return;
     int mfd = open(buf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (mfd < 0) return;   /* another process has it */
     int copied = 0;
-    if (!fresh) {
-        snprintf(buf, sizeof buf, "%s/drive_c/windows/system32", prefix);
-        int from = open(buf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        snprintf(buf, sizeof buf, "%s/drive_c/windows/SysWOW64", prefix);
+    /* a Wine-made prefix (windows/syswow64, Wine's 32-bit files in it) never had Titania's 32-bit writes in system32 */
+    tt_prefix_path(buf, sizeof buf, prefix, "drive_c/windows/SysWOW64");
+    const char *base = strrchr(buf, '/');
+    if (!fresh && base && !strcmp(base, "/SysWOW64")) {
         int to = open(buf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        tt_prefix_path(buf, sizeof buf, prefix, "drive_c/windows/system32");
+        int from = open(buf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (from >= 0 && to >= 0) copied = migrate_dir(from, to, "", 0);
         if (from >= 0) close(from);
         if (to >= 0) close(to);
@@ -388,6 +422,287 @@ static void wow64_migrate(const char *prefix, bool fresh)
     int l = snprintf(line, sizeof line, "copied=%d\n", copied);
     ssize_t w = write(mfd, line, (size_t)l); (void)w;
     close(mfd);
+}
+
+static bool wine_marked_fd(int fd)
+{
+    static const char sig[][21] = { "Wine builtin DLL", "Wine placeholder DLL" };
+    char h[0x40 + sizeof sig[0]];
+    ssize_t n = pread(fd, h, sizeof h, 0);
+    if (n < 0x40 || h[0] != 'M' || h[1] != 'Z') return false;
+    for (const char *s : sig) {
+        size_t l = strlen(s) + 1;   /* with its NUL, as Wine compares it */
+        if ((size_t)n >= 0x40 + l && !memcmp(h + 0x40, s, l)) return true;
+    }
+    return false;
+}
+bool tt_wine_builtin_file(const char *path)
+{
+    int fd = path ? open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK) : -1;
+    if (fd < 0) return false;
+    struct stat st;
+    bool r = !fstat(fd, &st) && S_ISREG(st.st_mode) && wine_marked_fd(fd);
+    close(fd);
+    return r;
+}
+
+bool tt_builtin_own_file(const char *unix_path);                     /* src/builtin_programs.cpp */
+std::string tt_pe_file_version(const std::string &path);              /* src/redist.cpp */
+
+/* a.b.c.d of two FileVersions: <0, 0, >0 ("" is lowest) */
+static int file_version_cmp(const std::string &a, const std::string &b)
+{
+    unsigned x[4] = {}, y[4] = {};
+    sscanf(a.c_str(), "%u.%u.%u.%u", &x[0], &x[1], &x[2], &x[3]);
+    sscanf(b.c_str(), "%u.%u.%u.%u", &y[0], &y[1], &y[2], &y[3]);
+    for (int i = 0; i < 4; i++) if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
+    return 0;
+}
+namespace {
+struct twin_merge {
+    int moved = 0, swapped = 0, own = 0;   /* own: Titania's stubs and images left in the twin (it writes them again) */
+    std::vector<std::string> left;          /* other entries left in the twin, by their path in it */
+};
+}
+static bool fd_wine_marked_at(int dfd, const char *n)
+{
+    int fd = openat(dfd, n, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    bool r = fd >= 0 && wine_marked_fd(fd);
+    if (fd >= 0) close(fd);
+    return r;
+}
+
+/* file systems without renameat2's flags (FUSE servers without RENAME2: ntfs-3g, libfuse2 ones: EINVAL for every
+ * flag; kernel ntfs3: RENAME_NOREPLACE only) still merge (review 220 R-M1). Test hook (TITANIA_TEST_HOOKS=1):
+ * TITANIA_TEST_RENAME_FAULTS, a list of norename2 (renameat2 with flags: EINVAL), noexchange (RENAME_EXCHANGE:
+ * EINVAL), nolink (linkat: EPERM, as without hard links), exdev (the twin's move out of drive_c: EXDEV), noout (every
+ * move of the twin itself: EACCES, a merge that cannot finish). */
+enum { RF_NORENAME2 = 1, RF_NOEXCHANGE = 2, RF_NOLINK = 4, RF_EXDEV = 8, RF_NOOUT = 16 };
+static unsigned rename_faults(void)
+{
+    static int f = -1;
+    if (f < 0) {
+        f = 0;
+        const char *h = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_RENAME_FAULTS");
+        if (h && !strcmp(h, "1") && e) {
+            if (strstr(e, "norename2")) f |= RF_NORENAME2;
+            if (strstr(e, "noexchange")) f |= RF_NOEXCHANGE;
+            if (strstr(e, "nolink")) f |= RF_NOLINK;
+            if (strstr(e, "exdev")) f |= RF_EXDEV;
+            if (strstr(e, "noout")) f |= RF_NOOUT;
+        }
+    }
+    return (unsigned)f;
+}
+static int rename2(int fd, const char *n, int fd2, const char *n2, unsigned flags)
+{
+    if ((rename_faults() & RF_NORENAME2) || ((flags & 2) && (rename_faults() & RF_NOEXCHANGE))) { errno = EINVAL; return -1; }
+    return (int)syscall(SYS_renameat2, fd, n, fd2, n2, flags);
+}
+/* moves fd/n to fd2/n2 unless n2 exists (EEXIST then; both stay). renameat2(RENAME_NOREPLACE); without it a file by
+ * linkat (EEXIST is atomic) and the unlink of its old name, without hard links too a plain rename after n2 was found
+ * absent (as place_new); a directory by a plain rename over an empty directory made for it (rename replaces only an
+ * empty directory, so a directory made there meanwhile by another is never replaced). 0, or -1 and errno. */
+static int move_noreplace(int fd, const char *n, int fd2, const char *n2)
+{
+    if (!rename2(fd, n, fd2, n2, 1 /* RENAME_NOREPLACE */)) return 0;
+    if (errno != EINVAL && errno != ENOSYS) return -1;
+    struct stat st;
+    if (fstatat(fd, n, &st, AT_SYMLINK_NOFOLLOW)) return -1;
+    if (S_ISDIR(st.st_mode)) {
+        if (mkdirat(fd2, n2, 0700)) return -1;   /* EEXIST: taken */
+        if (!renameat(fd, n, fd2, n2)) return 0;
+        int e = errno;
+        unlinkat(fd2, n2, AT_REMOVEDIR);   /* ours, empty (ENOTEMPTY when another filled it: it stays) */
+        errno = e;
+        return -1;
+    }
+    int r = (rename_faults() & RF_NOLINK) ? (errno = EPERM, -1) : linkat(fd, n, fd2, n2, 0);   /* a link is not followed */
+    if (!r) {
+        if (!unlinkat(fd, n, 0)) return 0;
+        int e = errno;
+        unlinkat(fd2, n2, 0);   /* the same file under the new name: the old one stays */
+        errno = e;
+        return -1;
+    }
+    if (errno == EEXIST || errno == ENOENT || errno == ENOSPC || errno == EROFS || errno == EDQUOT) return -1;
+    if (!fstatat(fd2, n2, &st, AT_SYMLINK_NOFOLLOW)) { errno = EEXIST; return -1; }
+    if (errno != ENOENT) return -1;
+    return renameat(fd, n, fd2, n2);
+}
+/* fd/n and fd2/n2 exchange places: RENAME_EXCHANGE, atomic; without it fd2/n2 moves to fd/"<n>.wine" first and then
+ * fd/n to fd2/n2, both with move_noreplace (a crash between the two: Wine's file is in the twin, the next merge moves
+ * the twin's in as missing). kept: the name the other file has in fd afterwards. */
+static int exchange(int fd, const std::string &n, int fd2, const char *n2, std::string &kept)
+{
+    kept = n;
+    if (!rename2(fd, n.c_str(), fd2, n2, 2 /* RENAME_EXCHANGE */)) return 0;
+    if (errno != EINVAL && errno != ENOSYS) return -1;
+    struct stat st;
+    for (int i = 0; ; i++) {
+        kept = n + ".wine" + (i ? "." + std::to_string(i) : "");
+        if (fstatat(fd, kept.c_str(), &st, AT_SYMLINK_NOFOLLOW) && errno == ENOENT) break;
+        if (i == 100) return -1;
+    }
+    if (move_noreplace(fd2, n2, fd, kept.c_str())) return -1;
+    if (!move_noreplace(fd, n.c_str(), fd2, n2)) return 0;
+    int e = errno;
+    move_noreplace(fd, kept.c_str(), fd2, n2);   /* back where it was (when nothing took the name meanwhile) */
+    errno = e;
+    return -1;
+}
+/* a name exchange() gave Wine's file in the twin: never moved into Wine's directory */
+static bool wine_kept_name(const std::string &n)
+{
+    size_t p = n.rfind(".wine");
+    if (p == std::string::npos || !p) return false;
+    const char *r = n.c_str() + p + 5;
+    if (!*r) return true;
+    if (*r++ != '.' || !*r) return false;
+    for (; *r; r++) if (!isdigit((unsigned char)*r)) return false;
+    return true;
+}
+
+/* merges the twin directory tfd (tpath) into Wine's kfd (kpath); rel: the path below SysWOW64 ("" or "sub/") */
+static void twin_merge_dir(int tfd, int kfd, const std::string &tpath, const std::string &kpath, const std::string &rel, int depth, twin_merge &m)
+{
+    DIR *td = fdopendir(dup(tfd));
+    if (!td) return;
+    std::vector<std::string> names;
+    while (struct dirent *te = readdir(td)) if (strcmp(te->d_name, ".") && strcmp(te->d_name, "..")) names.push_back(te->d_name);
+    closedir(td);
+    /* Wine's entries by their lowercase name; of two case variants (a case-sensitive file system) the first read:
+     * the twin's file meets that one, the other is never touched */
+    std::unordered_map<std::string, std::string> have;
+    if (DIR *kd = fdopendir(dup(kfd))) {
+        while (struct dirent *ke = readdir(kd)) {
+            std::string l = ke->d_name;
+            for (char &c : l) c = (char)tolower((unsigned char)c);
+            have.emplace(l, ke->d_name);
+        }
+        closedir(kd);
+    }
+    for (const std::string &n : names) {
+        std::string l = n;
+        for (char &c : l) c = (char)tolower((unsigned char)c);
+        auto it = have.find(l);
+        if (it == have.end()) {   /* Wine's directory lacks it: it moves there under its name */
+            if (wine_kept_name(n)) m.left.push_back(rel + n);
+            else if (!move_noreplace(tfd, n.c_str(), kfd, n.c_str())) m.moved++;
+            else if (errno != ENOENT) m.left.push_back(rel + n);   /* ENOENT: gone meanwhile */
+            continue;
+        }
+        const std::string &other = it->second;
+        struct stat a, b;
+        if (fstatat(tfd, n.c_str(), &a, AT_SYMLINK_NOFOLLOW)) continue;   /* gone meanwhile */
+        if (fstatat(kfd, other.c_str(), &b, AT_SYMLINK_NOFOLLOW)) { m.left.push_back(rel + n); continue; }
+        if (S_ISDIR(a.st_mode) && S_ISDIR(b.st_mode)) {   /* both have the directory (drivers, wbem, en-US): its entries */
+            int t2 = depth < 8 ? openat(tfd, n.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
+            int k2 = t2 >= 0 ? openat(kfd, other.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
+            size_t before = m.left.size();
+            int own = m.own;
+            if (t2 >= 0 && k2 >= 0) twin_merge_dir(t2, k2, tpath + "/" + n, kpath + "/" + other, rel + n + "/", depth + 1, m);
+            if (t2 >= 0) close(t2);
+            if (k2 >= 0) close(k2);
+            if (unlinkat(tfd, n.c_str(), AT_REMOVEDIR) && m.left.size() == before && m.own == own) m.left.push_back(rel + n + "/");
+            continue;
+        }
+        if (!S_ISREG(a.st_mode) || !S_ISREG(b.st_mode)) { m.left.push_back(rel + n); continue; }
+        std::string tp = tpath + "/" + n, kp = kpath + "/" + other;
+        /* Titania's own stub or builtin image: Titania serves that name anyway and never writes over Wine's file
+         * (write_file, write_image); it stays in the twin (review 220 H1) */
+        if (tt_builtin_own_file(tp.c_str())) { m.own++; continue; }
+        /* a real file over Wine's builtin (a Microsoft runtime replaces it, as on install), or the newer of two
+         * native PE files: exchanged, so the other one (whatever is there at that moment) is in the twin afterwards;
+         * never Wine's builtin from the twin into Wine's directory, so a merge after a crash does not undo it (two
+         * merges at once: wow64_twin_merge's lock) */
+        const char *why = NULL;
+        if (!fd_wine_marked_at(tfd, n.c_str())) {
+            if (fd_wine_marked_at(kfd, other.c_str())) why = "Wine's builtin file";
+            else {
+                std::string tv = tt_pe_file_version(tp), kv = tt_pe_file_version(kp);
+                if (!tv.empty() && file_version_cmp(tv, kv) > 0) why = "the older version";
+            }
+        }
+        std::string kept;
+        if (why && !exchange(tfd, n, kfd, other.c_str(), kept)) {
+            m.swapped++;
+            m.left.push_back(rel + kept + " (" + why + ", exchanged for the twin's " + n + ")");
+        } else {
+            m.left.push_back(rel + n);
+            struct stat c;   /* an exchange in two moves whose second failed and could not be undone: Wine's file */
+            if (why && kept != n && !fstatat(tfd, kept.c_str(), &c, AT_SYMLINK_NOFOLLOW)) m.left.push_back(rel + kept + " (Wine's)");
+        }
+    }
+}
+
+/* A prefix made by Wine and then started by a Titania that did not know its windows/syswow64 has a second, real
+ * windows/SysWOW64 beside it (Titania's stubs and builtin images, x86 runtimes its redistributable setup installed
+ * there): Windows has one directory, and every lookup must find the one Wine's 32-bit DLLs are in (audit 6.6).
+ * Moves what the twin has into Wine's directory, directories both have entry by entry: what Wine's lacks moves there;
+ * a real file exchanges places with Wine's builtin file of that name (tt_wine_builtin_file: a Microsoft runtime
+ * replaces it, as on install), and the newer of two native PE files (FileVersion) goes to Wine's directory, again by
+ * an exchange. Titania's own stubs and images stay (it serves those names itself), as does every other file whose
+ * name Wine's directory has. What is left, the files exchanged out included, moves out of drive_c to
+ * <prefix>/SysWOW64.titania-twin (.1, .2 ... when that exists; windows/SysWOW64.titania-twin when drive_c is on
+ * another file system), each entry logged; so no file is deleted or overwritten, and only one system directory
+ * remains. One merge at a time (flock on <prefix>/.titania-twin-merge); a merge that cannot finish (the twin cannot
+ * move) writes the two directories' identities there and is not tried again, nor logged, for them. The twin is told by exactly the
+ * spellings SysWOW64 and syswow64 (what Titania and Wine make). */
+static void wow64_twin_merge(const char *prefix)
+{
+    char win[PATH_MAX];
+    if (!*tt_prefix_path(win, sizeof win, prefix, "drive_c/windows")) return;   /* review 220 L1: never the host's root */
+    std::string tdir = std::string(win) + "/SysWOW64", kdir = std::string(win) + "/syswow64";
+    struct stat t0, k0;   /* the cheap test at each start: a real SysWOW64 and a different real syswow64 */
+    auto twin = [&] {
+        return !lstat(tdir.c_str(), &t0) && S_ISDIR(t0.st_mode) && !lstat(kdir.c_str(), &k0) && S_ISDIR(k0.st_mode) &&
+               !(k0.st_ino == t0.st_ino && k0.st_dev == t0.st_dev);
+    };
+    if (!twin()) return;   /* (Wine names it syswow64; a Titania-made prefix has the alias symlink there; a casefolded file system one entry) */
+    std::string lock = std::string(prefix) + "/.titania-twin-merge";
+    int lfd = open(lock.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (lfd < 0 || flock(lfd, LOCK_EX)) { if (lfd >= 0) close(lfd); return; }
+    char id[96], had[96] = "";
+    ssize_t hl = pread(lfd, had, sizeof had - 1, 0);
+    if (hl > 0) had[hl] = 0;
+    if (!twin()) { close(lfd); return; }   /* another process merged it meanwhile (review 220 R-L1) */
+    /* the two directories' identities (not their times: what this start writes into the twin after a failed merge,
+     * Titania's stubs, would make every start try again) */
+    snprintf(id, sizeof id, "%llu:%llu %llu:%llu\n", (unsigned long long)t0.st_dev, (unsigned long long)t0.st_ino,
+             (unsigned long long)k0.st_dev, (unsigned long long)k0.st_ino);
+    if (!strcmp(had, id)) { close(lfd); return; }   /* could not finish before */
+    int tfd = open(tdir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int kfd = open(kdir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    twin_merge m;
+    if (tfd >= 0 && kfd >= 0) twin_merge_dir(tfd, kfd, tdir, kdir, "", 0, m);
+    if (tfd >= 0) close(tfd);
+    if (kfd >= 0) close(kfd);
+    std::string out;
+    int err = 0;
+    if (rmdir(tdir.c_str())) {   /* review 220 M3: a name not taken yet, so that SysWOW64 never stays */
+        for (const std::string &base : { std::string(prefix), std::string(win) }) {
+            for (int i = 0; i < 1000; i++) {
+                out = base + "/SysWOW64.titania-twin" + (i ? "." + std::to_string(i) : "");
+                int r = (rename_faults() & RF_NOOUT) ? (errno = EACCES, -1)
+                      : (rename_faults() & RF_EXDEV) && base == prefix ? (errno = EXDEV, -1)
+                      : move_noreplace(AT_FDCWD, tdir.c_str(), AT_FDCWD, out.c_str());
+                err = r ? errno : 0;
+                if (err != EEXIST) break;
+            }
+            if (err != EXDEV) break;   /* across file systems: beside it in windows/ */
+        }
+        if (err) out.clear();
+    }
+    tt_log("prefix: merged windows/SysWOW64 into Wine's windows/syswow64 (%d entries moved, %d exchanged with Wine's)\n", m.moved, m.swapped);
+    const char *where = out.empty() ? tdir.c_str() : out.c_str();
+    tt_log("prefix: what Wine's directory has as well is kept in %s (%d of Titania's own stubs and images)\n", where, m.own);
+    for (const std::string &e : m.left) tt_log("prefix:   kept in %s: %s\n", where, e.c_str());
+    if (err) {
+        tt_log("prefix: %s and %s are both there (%s); not tried again (remove %s to retry)\n", tdir.c_str(), kdir.c_str(), strerror(err), lock.c_str());
+        if (ftruncate(lfd, 0) == 0 && pwrite(lfd, id, strlen(id), 0) < 0) {}
+    } else if (hl > 0 && ftruncate(lfd, 0)) {}
+    close(lfd);
 }
 
 /* the prefix's path as given: TITANIA_PREFIX, unset or empty the default (review 117 L7: one lookup for prefix_init,
@@ -414,13 +729,23 @@ static void prefix_init(void)
         snprintf(buf, sizeof buf, "%s/%s", tt_prefix, f);
         if (!access(buf, F_OK)) fresh = false;
     }
+    if (!fresh) wow64_twin_merge(tt_prefix);
+    /* Not handled (review 220 L5): a 32-bit Wine prefix (WINEARCH=win32, system.reg "#arch=win32") has its 32-bit DLLs
+     * in system32 and no syswow64; Titania's i386 processes get a SysWOW64 there and do not see winetricks' natives in
+     * system32. Titania prefixes are 64-bit (WOW64); such a prefix would need SysWOW64 mapped to system32. */
+    /* each in the case it has in the prefix: a Wine-made one has windows/syswow64, which must not get a SysWOW64
+     * twin (audit 6.6) */
     const char *dirs[] = { "drive_c/windows/system32", "drive_c/windows/SysWOW64", "drive_c/windows/temp", "drive_c/ProgramData",
                            "drive_c/Program Files", "drive_c/Program Files (x86)", "dosdevices", NULL };
-    for (int i = 0; dirs[i]; i++) { snprintf(buf, sizeof buf, "%s/%s", tt_prefix, dirs[i]); mkdirs(buf); }
+    for (int i = 0; dirs[i]; i++) if (*tt_prefix_path(buf, sizeof buf, tt_prefix, dirs[i])) mkdirs(buf);
     /* windows/syswow64 -> SysWOW64: Wine's name, by which winetricks tells a 64-bit prefix (and copies 32-bit DLLs
-     * there); hidden from directory listings (tt_dir_case_alias) */
-    snprintf(buf, sizeof buf, "%s/drive_c/windows/syswow64", tt_prefix);
-    if (symlink("SysWOW64", buf) && errno != EEXIST && errno != EPERM) tt_log("prefix: cannot create %s\n", buf);
+     * there); hidden from directory listings (tt_dir_case_alias). Only beside Titania's own SysWOW64. */
+    tt_prefix_path(buf, sizeof buf, tt_prefix, "drive_c/windows/SysWOW64");
+    size_t bl = strlen(buf);
+    if (bl > 9 && !strcmp(buf + bl - 9, "/SysWOW64")) {
+        memcpy(buf + bl - 8, "syswow64", 8);
+        if (symlink("SysWOW64", buf) && errno != EEXIST && errno != EPERM) tt_log("prefix: cannot create %s\n", buf);
+    }
     wow64_migrate(tt_prefix, fresh);
     /* win.ini and system.ini as a fresh Windows 10 has them (programs read them through the profile API);
      * created once, never overwritten */
@@ -430,12 +755,16 @@ static void prefix_init(void)
                         "CGA80WOA.FON=CGA80WOA.FON\r\nCGA40WOA.FON=CGA40WOA.FON\r\n\r\n[drivers]\r\nwave=mmdrv.dll\r\ntimer=timer.drv\r\n\r\n[mci]\r\n" },
     };
     for (auto &ini : inis) {
-        snprintf(buf, sizeof buf, "%s/drive_c/windows/%s", tt_prefix, ini[0]);
+        char rel[64]; snprintf(rel, sizeof rel, "drive_c/windows/%s", ini[0]);
+        tt_prefix_path(buf, sizeof buf, tt_prefix, rel);
         int fd = open(buf, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
         if (fd >= 0) { ssize_t w = write(fd, ini[1], strlen(ini[1])); (void)w; close(fd); }
     }
     const char *ud[] = { "AppData/Roaming", "AppData/Local/Temp", "Documents", "Saved Games", NULL };
-    for (int i = 0; ud[i]; i++) { snprintf(buf, sizeof buf, "%s/drive_c/users/%s/%s", tt_prefix, user_name(), ud[i]); mkdirs(buf); }
+    for (int i = 0; ud[i]; i++) {
+        char rel[PATH_MAX]; snprintf(rel, sizeof rel, "drive_c/users/%s/%s", user_name(), ud[i]);
+        if (*tt_prefix_path(buf, sizeof buf, tt_prefix, rel)) mkdirs(buf);
+    }
     extern void tt_sxs_prefix_init(const char *prefix);   /* C:\windows\WinSxS and the OS assemblies (src/actctx.cpp) */
     tt_sxs_prefix_init(tt_prefix);
     extern void tt_skeleton_prefix_init(const char *prefix);   /* the rest of a fresh Windows' folders and files (src/skeleton.cpp) */

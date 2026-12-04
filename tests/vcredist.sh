@@ -44,6 +44,18 @@ ck "cached with meta" '[ -f "$C/vc_redist.x64.exe" ] && [ -f "$C/vc_redist.x86.e
     grep -q "^sha256=$(sha256sum "$S/good.exe" | cut -c1-64)$" "$C/vc_redist.x86.exe.meta"'
 inst "$P"; rc=$?
 ck "reinstall skips what is there" '[ $rc -eq 0 ] && grep -q "x64: 14.99.12345 is already installed" "$T/out" && [ "$(wc -l <"$P/drive_c/vcfake_x64.txt")" -eq 1 ]'
+# a Wine-made prefix (Wine, Proton, Lutris, winetricks: windows/syswow64): the x86 runtime goes into that directory, no
+# SysWOW64 beside it, and it counts as installed there (audit 6.6: the check looked in an empty SysWOW64 twin and
+# installed again); Wine's own builtin msvcp140.dll there is no runtime
+P="$T/wine pfx"; mkdir -p "$P/drive_c/windows/system32" "$P/drive_c/windows/syswow64"
+printf 'WINE REGISTRY Version 2\n\n#arch=win64\n' >"$P/system.reg"
+inst "$P"; rc=$?
+ck "Wine-made prefix: installed into syswow64, no SysWOW64 twin" '[ $rc -eq 0 ] && [ -f "$P/drive_c/windows/syswow64/vcruntime140.dll" ] && [ ! -e "$P/drive_c/windows/SysWOW64" ]'
+inst "$P"; rc=$?
+ck "Wine-made prefix: the x86 runtime is found in syswow64" '[ $rc -eq 0 ] && grep -q "x86: 14.99.12345 is already installed" "$T/out" && [ ! -e "$P/drive_c/windows/SysWOW64" ]'
+python3 -I -c "import sys; d=bytearray(open(sys.argv[1],'rb').read()); m=b'Wine builtin DLL\0'; d[0x40:0x40+len(m)]=m; open(sys.argv[1],'wb').write(d)" "$P/drive_c/windows/syswow64/msvcp140.dll"
+inst "$P"; rc=$?
+ck "Wine's builtin msvcp140.dll is no runtime: installed over it" '[ $rc -eq 0 ] && ! grep -q "x86: 14.99.12345 is already installed" "$T/out" && grep -q "x64: 14.99.12345 is already installed" "$T/out" && ! grep -q "Wine builtin DLL" "$P/drive_c/windows/syswow64/msvcp140.dll"'
 
 # a second prefix takes the recent cache, without the network
 urls missing.exe; P=$T/p2

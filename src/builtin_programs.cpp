@@ -396,27 +396,32 @@ void tt_builtin_programs_install(const char *prefix)
         }
     }
     bool all = true;
+    char win[4096], sys64[4096], sys32[4096];   /* in the prefix's case: a Wine-made one has windows/syswow64 (audit 6.6) */
+    tt_prefix_path(win, sizeof win, prefix, "drive_c/windows");
+    tt_prefix_path(sys64, sizeof sys64, prefix, "drive_c/windows/system32");
+    tt_prefix_path(sys32, sizeof sys32, prefix, "drive_c/windows/SysWOW64");
+    if (!*win || !*sys64 || !*sys32) return;
     for (const Program &pr : programs) {
         if (pr.entry == tt_belauncher_main) continue;   /* tt_belauncher_install: only for a BattlEye launcher */
         if (pr.entry == tt_explorer_main || pr.entry == tt_regedit_main) {   /* C:\windows\explorer.exe, regedit.exe, and the 32-bit ones in SysWOW64 */
-            snprintf(p, sizeof p, "%s/drive_c/windows/%s.exe", prefix, pr.name);
+            snprintf(p, sizeof p, "%s/%s.exe", win, pr.name);
             all &= write_stub(p, true, pr.name, false);
         } else {
-            snprintf(p, sizeof p, "%s/drive_c/windows/system32/%s.exe", prefix, pr.name);
+            snprintf(p, sizeof p, "%s/%s.exe", sys64, pr.name);
             all &= write_stub(p, true, pr.name, false);
         }
-        snprintf(p, sizeof p, "%s/drive_c/windows/SysWOW64/%s.exe", prefix, pr.name);
+        snprintf(p, sizeof p, "%s/%s.exe", sys32, pr.name);
         all &= write_stub(p, false, pr.name, false);
     }
     for (const char *d : stub_dlls) {
-        snprintf(p, sizeof p, "%s/drive_c/windows/system32/%s.dll", prefix, d);
+        snprintf(p, sizeof p, "%s/%s.dll", sys64, d);
         all &= write_stub(p, true, d, true);
-        snprintf(p, sizeof p, "%s/drive_c/windows/SysWOW64/%s.dll", prefix, d);
+        snprintf(p, sizeof p, "%s/%s.dll", sys32, d);
         all &= write_stub(p, false, d, true);
     }
-    snprintf(p, sizeof p, "%s/drive_c/windows/system32/stdole2.tlb", prefix);
+    snprintf(p, sizeof p, "%s/stdole2.tlb", sys64);
     all &= write_missing(p, tt_stdole2_w64, (size_t)(tt_stdole2_w64_end - tt_stdole2_w64));
-    snprintf(p, sizeof p, "%s/drive_c/windows/SysWOW64/stdole2.tlb", prefix);
+    snprintf(p, sizeof p, "%s/stdole2.tlb", sys32);
     all &= write_missing(p, tt_stdole2_w32, (size_t)(tt_stdole2_w32_end - tt_stdole2_w32));
     if (!key[0] || !all) return;   /* a stub that could not be written: tried again at the next start */
     snprintf(p, sizeof p, "%s.tt-%d", stamp, (int)getpid());
@@ -452,8 +457,10 @@ void tt_builtin_images_install(const char *prefix)
     }
     bool all = true;
     std::vector<uint8_t> img;
+    char sys[4096];   /* in the prefix's case: a Wine-made one has windows/syswow64 (audit 6.6) */
+    if (!*tt_prefix_path(sys, sizeof sys, prefix, TT_64 ? "drive_c/windows/system32" : "drive_c/windows/SysWOW64")) return;
     for (const char *d : image_dlls) {
-        snprintf(p, sizeof p, "%s/drive_c/windows/%s/%s", prefix, TT_64 ? "system32" : "SysWOW64", image_file(d).c_str());
+        snprintf(p, sizeof p, "%s/%s", sys, image_file(d).c_str());
         all &= tt_builtin_image_file(d, img) && write_image(p, img);
     }
     if (!key[0] || !all) return;
@@ -467,7 +474,8 @@ void tt_builtin_images_install(const char *prefix)
 
 /* titania --builtin NAME (Wine's command line, the Steam tool's files/bin/wine): the stub of the builtin program NAME
  * ("msiexec", "MSIEXEC.EXE") under prefix, for this runtime's architecture, in buf; false for any other name. The
- * launcher, setup and service programs are started by Titania itself and are not named here. restore: write the stub
+ * launcher, setup and service programs are started by Titania itself and are not named here ("" in buf when the
+ * prefix's path is too long). restore: write the stub
  * when it is missing (deleted while the stamp of tt_builtin_programs_install stayed current). */
 bool tt_builtin_program_stub(const char *prefix, const char *name, char *buf, size_t n, bool restore)
 {
@@ -476,8 +484,14 @@ bool tt_builtin_program_stub(const char *prefix, const char *name, char *buf, si
     for (const Program &pr : programs) {
         if (pr.entry == tt_belauncher_main || pr.entry == tt_redist_ui_main || pr.entry == tt_svchost_main) continue;
         if (strlen(pr.name) != l || strncasecmp(name, pr.name, l)) continue;
-        if ((pr.entry == tt_explorer_main || pr.entry == tt_regedit_main) && TT_64) snprintf(buf, n, "%s/drive_c/windows/%s.exe", prefix, pr.name);
-        else snprintf(buf, n, "%s/drive_c/windows/%s/%s.exe", prefix, TT_64 ? "system32" : "SysWOW64", pr.name);
+        char dir[4096];   /* in the prefix's case (audit 6.6) */
+        bool win = (pr.entry == tt_explorer_main || pr.entry == tt_regedit_main) && TT_64;
+        /* too long: buf "", never a path from the host's root (review 220 R-L2) */
+        if (!*tt_prefix_path(dir, sizeof dir, prefix, win ? "drive_c/windows" : TT_64 ? "drive_c/windows/system32" : "drive_c/windows/SysWOW64")) {
+            if (n) buf[0] = 0;
+            return true;
+        }
+        snprintf(buf, n, "%s/%s.exe", dir, pr.name);
         if (restore && access(buf, F_OK)) write_stub(buf, TT_64, pr.name, false);
         return true;
     }
@@ -489,9 +503,9 @@ bool tt_builtin_program_stub(const char *prefix, const char *name, char *buf, si
 bool tt_belauncher_install(const char *prefix)
 {
     char p[4096];
-    snprintf(p, sizeof p, "%s/drive_c/windows/SysWOW64/belauncher.exe", prefix);
+    tt_prefix_path(p, sizeof p, prefix, "drive_c/windows/SysWOW64/belauncher.exe");   /* in the prefix's case (audit 6.6) */
     write_stub(p, false, "belauncher", false);
-    snprintf(p, sizeof p, "%s/drive_c/windows/system32/belauncher.exe", prefix);
+    tt_prefix_path(p, sizeof p, prefix, "drive_c/windows/system32/belauncher.exe");
     return write_stub(p, true, "belauncher", false);
 }
 
@@ -522,6 +536,16 @@ bool tt_builtin_image_at(const char *unix_path)
     return false;
 }
 
+/* a file Titania writes itself whatever its name: a builtin's stub (program or DLL, for the file name it has) or image
+ * (src/process_env.cpp: a SysWOW64 twin's own files never replace Wine's, review 220 H1) */
+bool tt_builtin_own_file(const char *unix_path)
+{
+    const char *base = strrchr(unix_path, '/');
+    base = base ? base + 1 : unix_path;
+    const char *dot = strrchr(base, '.');
+    bool exe = dot && !strcasecmp(dot, ".exe");
+    return file_is_image(unix_path) || file_is_stub(unix_path, base, !exe);
+}
 /* a builtin's image file (its first n bytes at b), as tt_builtin_image_file writes it */
 bool tt_builtin_image_header(const uint8_t *b, size_t n) { return image_of(b, n); }
 

@@ -122,8 +122,13 @@ int open_prefix_temp(const std::string &prefix)
     int fd = open(prefix.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     for (const char *c : { "drive_c", "windows", "temp" }) {
         if (fd < 0) return -1;
-        mkdirat(fd, c, 0755);   /* EEXIST for whatever is there, a link too: the open decides */
-        int n = openat(fd, c, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        std::string name = c;   /* in the case the prefix has it (Windows: Temp), never a second one beside it */
+        if (DIR *d = fdopendir(dup(fd))) {
+            while (struct dirent *de = readdir(d)) if (!strcasecmp(de->d_name, c)) { name = de->d_name; if (!strcmp(de->d_name, c)) break; }
+            closedir(d);
+        }
+        mkdirat(fd, name.c_str(), 0755);   /* EEXIST for whatever is there, a link too: the open decides */
+        int n = openat(fd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         close(fd);
         fd = n;
     }
@@ -1453,16 +1458,29 @@ std::string file_ci_name(const std::string &dir, const char *name)
     return found;
 }
 bool file_ci(const std::string &dir, const char *name) { return !file_ci_name(dir, name).empty(); }
+/* in the case the prefix has it: a Wine-made one has windows/syswow64, where winetricks and Proton put the x86 runtimes
+ * (audit 6.6: a SysWOW64 beside it had the x86 runtime "missing" and installed again). sysdir, temp_dir: "" when the
+ * path does not fit; callers then do nothing (review 220 L1) */
 std::string sysdir(const std::string &prefix, const char *arch)
 {
-    return prefix + (!strcmp(arch, "x64") ? "/drive_c/windows/system32" : "/drive_c/windows/SysWOW64");
+    char b[PATH_MAX];
+    return tt_prefix_path(b, sizeof b, prefix.c_str(), !strcmp(arch, "x64") ? "drive_c/windows/system32" : "drive_c/windows/SysWOW64");
 }
+std::string temp_dir(const std::string &prefix)
+{
+    char b[PATH_MAX];
+    return tt_prefix_path(b, sizeof b, prefix.c_str(), "drive_c/windows/temp");
+}
+/* a system file a check finds: Wine's own builtin placeholder of a runtime DLL (a Wine-made prefix's msvcp140.dll,
+ * d3dx9_43.dll) does not count as the runtime (audit 6.6) */
+bool native_file(const std::string &dir, const std::string &name) { return !name.empty() && !tt_wine_builtin_file((dir + "/" + name).c_str()); }
 /* C:\windows\winsxs\<amd64|x86>_<name>_<token>_<version>_<lang>_<hash> with `file` in it and its
  * manifest in winsxs\Manifests: the highest version found, "" when there is none */
 std::string sxs_installed(const std::string &prefix, const char *arch, const char *name, const char *file)
 {
-    std::string root = prefix + "/drive_c/windows", sxs, best;
-    DIR *d = opendir(root.c_str());
+    char rb[PATH_MAX];
+    std::string root = tt_prefix_path(rb, sizeof rb, prefix.c_str(), "drive_c/windows"), sxs, best;
+    DIR *d = root.empty() ? NULL : opendir(root.c_str());
     if (!d) return "";
     while (struct dirent *de = readdir(d)) if (!strcasecmp(de->d_name, "winsxs")) sxs = root + "/" + de->d_name;
     closedir(d);
@@ -1522,10 +1540,11 @@ bool checks_ok(const Entry &e, const std::string &prefix, int ai, std::string &v
             if (v.empty()) return false;
             if (v != "0") version = v;
         } else if (c.kind == CHK_FILE) {
-            if (!file_ci(sysdir(prefix, ARCHS[ai]), c.a)) return false;
+            std::string dir = sysdir(prefix, ARCHS[ai]);   /* "": too long a path, never the host's root (review 220 L1) */
+            if (dir.empty() || !native_file(dir, file_ci_name(dir, c.a))) return false;
         } else if (c.kind == CHK_FILEVER) {
             std::string dir = sysdir(prefix, ARCHS[ai]), n = file_ci_name(dir, c.a);
-            std::string v = n.empty() ? "" : pe_version(dir + "/" + n);
+            std::string v = !dir.empty() && native_file(dir, n) ? pe_version(dir + "/" + n) : "";
             if (v.empty() || version_cmp(v, c.b) < 0) return false;
             if (version.empty()) version = v;
         } else if (c.kind == CHK_KEY) {
@@ -1554,7 +1573,8 @@ bool checks_ok(const Entry &e, const std::string &prefix, int ai, std::string &v
  * directories of exactly that name pattern, entered without following links, and the plain files in them. */
 void sweep_copies(const std::string &prefix, Out &out)
 {
-    std::string tdir = prefix + "/drive_c/windows/temp";
+    std::string tdir = temp_dir(prefix);
+    if (tdir.empty()) return;
     int tfd = open(tdir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (tfd < 0) return;
     DIR *dp = fdopendir(dup(tfd));
@@ -1654,10 +1674,11 @@ bool install_one(const Entry &e, const std::string &prefix, int ai, const Instal
 {
     const char *arch = ARCHS[ai];
     std::string self = self_exe();
+    if (temp_dir(prefix).empty()) { why = std::string(arch) + ": the prefix's path is too long"; return false; }   /* review 220 L1 */
     std::string logname = std::string(e.state_stem) + "_" + arch + ".log";
-    std::string winlog = "C:\\windows\\temp\\" + logname, unixlog = prefix + "/drive_c/windows/temp/" + logname;
+    std::string winlog = "C:\\windows\\temp\\" + logname, unixlog = temp_dir(prefix) + "/" + logname;
     std::vector<std::string> a = { self, "--", inst.path };
-    std::string wtmp = e.tmpdir ? std::string("C:\\windows\\temp\\") + e.tmpdir : "", utmp = e.tmpdir ? prefix + "/drive_c/windows/temp/" + e.tmpdir : "";
+    std::string wtmp = e.tmpdir ? std::string("C:\\windows\\temp\\") + e.tmpdir : "", utmp = e.tmpdir ? temp_dir(prefix) + "/" + e.tmpdir : "";
     if (e.tmpdir && !fresh_temp(prefix, e.tmpdir)) {
         why = std::string(arch) + " installer: " + wtmp + " could not be made (C:\\windows\\temp must be a plain directory)";
         return false;
@@ -1691,10 +1712,10 @@ bool install_one(const Entry &e, const std::string &prefix, int ai, const Instal
     o.timeout = INSTALL_TIMEOUT;
     /* review 73a F8: what runs is a private copy made from one read of the verified file, whose SHA-256
      * and signature are checked again: a cache file replaced after the check is not run */
-    std::string tmpl = prefix + "/drive_c/windows/temp/titania-redist.XXXXXX", copy;
-    mkdirs(prefix + "/drive_c/windows/temp");
+    std::string tmpl = temp_dir(prefix) + "/titania-redist.XXXXXX", copy;
+    mkdirs(temp_dir(prefix));
     std::vector<char> td(tmpl.begin(), tmpl.end()); td.push_back(0);
-    if (!mkdtemp(td.data())) { why = std::string(arch) + ": cannot create a directory in " + prefix + "/drive_c/windows/temp"; return false; }
+    if (!mkdtemp(td.data())) { why = std::string(arch) + ": cannot create a directory in " + temp_dir(prefix); return false; }
     std::string tdir = td.data();
     {
         size_t sl = inst.path.rfind('/');
@@ -2048,6 +2069,8 @@ std::string deferred[N_ENTRIES];
 bool deferred_set;
 
 } // namespace
+/* a PE file's FileVersion ("" when it has none), for src/process_env.cpp */
+std::string tt_pe_file_version(const std::string &path) { return pe_version(path); }
 
 /* prefix_init (src/process.cpp): a new prefix (fresh: no registry hive and no state yet) gets the
  * entries marked for new prefixes, once; a failed attempt is retried at a later start. The install
