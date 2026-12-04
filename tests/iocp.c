@@ -917,6 +917,51 @@ static void test_threadpool_io(void)
 /* review 251 lows: counting races, the bind lock, skip-on-success, legacy bindings of closed handles */
 static PTP_IO race_io; static volatile LONG race_stop;
 static DWORD WINAPI tp_cancel_waiter(void *arg) { (void)arg; while (!race_stop) WaitForThreadpoolIoCallbacks(race_io, TRUE); return 0; }
+/* L3: the other side of a bind race (a TP_IO or a second port), started when gen moves */
+static volatile HANDLE race_file; static volatile LONG race_gen, race_done, race_ok, race_mode; static PTP_IO race_tp; static HANDLE race_port;
+static DWORD WINAPI bind_racer(void *arg)
+{
+    (void)arg;
+    for (LONG seen = 0;;) {
+        LONG g; while ((g = race_gen) == seen) YieldProcessor();
+        if (g < 0) return 0;
+        seen = g;
+        if (race_mode == 0) { race_tp = CreateThreadpoolIo(race_file, tp_io_cb, NULL, NULL); race_ok = race_tp != NULL; }
+        else { race_port = CreateIoCompletionPort(race_file, NULL, 2, 0); race_ok = race_port != NULL; }
+        InterlockedIncrement(&race_done);
+    }
+}
+static void test_bind_race(void)
+{
+    char race_name[64]; sprintf(race_name, "iocp_race_%lu.bin", GetCurrentProcessId());
+    HANDLE th = CreateThread(NULL, 0, bind_racer, NULL, 0, NULL);
+    int both = 0, none = 0;
+    for (int mode = 0; mode < 2; mode++) {
+        race_mode = mode;
+        for (int i = 0; i < 3000; i++) {
+            HANDLE f = CreateFileA(race_name, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   NULL, OPEN_ALWAYS, FILE_FLAG_OVERLAPPED, NULL);
+            CHECK(f != INVALID_HANDLE_VALUE);
+            race_file = f; race_tp = NULL; race_port = NULL;
+            LONG done = race_done;
+            InterlockedIncrement(&race_gen);
+            HANDLE p = CreateIoCompletionPort(f, NULL, 1, 0);
+            while (race_done == done) YieldProcessor();
+            if (p && race_ok) both++;
+            if (!p && !race_ok) none++;
+            if (!p) CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
+            if (race_tp) CloseThreadpoolIo(race_tp);
+            if (race_port) CloseHandle(race_port);
+            if (p) CloseHandle(p);
+            CloseHandle(f);
+        }
+    }
+    race_gen = -1;
+    CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0); CloseHandle(th);
+    DeleteFileA(race_name);
+    if (both || none) printf("FAIL: bind race: %d times both bound, %d times neither\n", both, none);
+    CHECK(both == 0 && none == 0);
+}
 /* WaitForThreadpoolIoCallbacks(FALSE) that must return: a hang is a failure, and the started ones are cancelled */
 static void tp_wait_bounded(PTP_IO io)
 {
@@ -959,6 +1004,7 @@ static void test_threadpool_io_lows(void)
     CloseThreadpoolIo(io);
     CloseHandle(cli); CloseHandle(srv);
 
+    test_bind_race();
 
     CloseHandle(tp_sem);
 }

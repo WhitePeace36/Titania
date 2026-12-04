@@ -231,11 +231,15 @@ tt_object *tt_iocp_new_sink(tt_iocp_sink_fn sink)
     o->u.iocp.port = p;
     return o;
 }
+/* every association of a file with a port (CreateIoCompletionPort, the thread pool's tt_iocp_bind) checks and sets
+ * f->port under it: a handle is bound once (review 251 L3: CreateIoCompletionPort did it without the lock, so it and
+ * a racing CreateThreadpoolIo, or two CreateIoCompletionPort, both succeeded; one association was overwritten and its
+ * port reference leaked) */
+static pthread_mutex_t bind_lock = PTHREAD_MUTEX_INITIALIZER;
 /* binds a file or socket handle to port with key, as CreateIoCompletionPort does: 0, or the error (an invalid
  * handle, one bound to a port already) */
 DWORD tt_iocp_bind(HANDLE file, tt_object *port_obj, ULONG_PTR key)
 {
-    static pthread_mutex_t bind_lock = PTHREAD_MUTEX_INITIALIZER;
     tt::Ref f = file && file != (HANDLE)(LONG_PTR)-1 ? tt::handle(file, 0) : tt::Ref();
     if (!f || (f->type != TT_OBJ_FILE && f->type != TT_OBJ_SOCKET)) return ERROR_INVALID_HANDLE;
     pthread_mutex_lock(&bind_lock);
@@ -320,12 +324,13 @@ static WINAPI HANDLE tt_CreateIoCompletionPort(HANDLE file, HANDLE existing, ULO
     }
     tt::Ref f = tt::handle(file, 0);
     if (!f || (f->type != TT_OBJ_FILE && f->type != TT_OBJ_SOCKET)) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
-    if (f->port) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     HANDLE ret = existing;
     tt_object *p;
+    pthread_mutex_lock(&bind_lock);
+    if (__atomic_load_n(&f->port, __ATOMIC_ACQUIRE)) { pthread_mutex_unlock(&bind_lock); tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     if (existing) {
         p = tt_handle_get(existing, TT_OBJ_IOCP);   /* the association keeps this reference */
-        if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+        if (!p) { pthread_mutex_unlock(&bind_lock); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
     } else {
         p = tt_object_new(TT_OBJ_IOCP);
         p->u.iocp.port = new port();
@@ -335,6 +340,7 @@ static WINAPI HANDLE tt_CreateIoCompletionPort(HANDLE file, HANDLE existing, ULO
     }
     f->port_key = key;
     __atomic_store_n(&f->port, p, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&bind_lock);
     return ret;
 }
 static WINAPI BOOL tt_GetQueuedCompletionStatus(HANDLE h, DWORD *bytes, ULONG_PTR *key, OVERLAPPED_ **ov, DWORD ms)
