@@ -153,7 +153,26 @@ tt_restore_context_asm:
     .type tt_restore_context_iret, @function
 tt_restore_context_iret:
     movq %rdi, %rcx
+    testb $15, %cl
+    jnz 1f
     fxrstor 0x100(%rcx)
+    jmp 2f
+1:
+    movq %rsp, %r11
+    andq $-16, %rsp
+    subq $0x200, %rsp
+    leaq 0x100(%rcx), %rsi
+    movq %rsp, %rdi
+    movl $64, %eax
+3:  movq (%rsi), %r10
+    movq %r10, (%rdi)
+    addq $8, %rsi
+    addq $8, %rdi
+    decl %eax
+    jnz 3b
+    fxrstor (%rsp)
+    movq %r11, %rsp
+2:
     ldmxcsr 0x34(%rcx)
     subq $40, %rsp
     andq $-16, %rsp
@@ -368,14 +387,17 @@ tt__setjmp:
     .globl tt_longjmp_raw
     .type tt_longjmp_raw, @function
 tt_longjmp_raw:                        /* (seh.cpp tt_longjmp: Winsock records first) */
+    pushq %rbp
+    movq %rsp, %rbp
     pushq %rcx
     pushq %rdx
-    subq $8, %rsp                      /* 16-byte aligned for the SysV call */
+    andq $-16, %rsp                    /* 16-byte aligned for the SysV call */
     movq 0x10(%rcx), %rdi
     call tt_seh_frames_left            /* src/seh.cpp: a running top-level filter call is left */
-    addq $8, %rsp
-    popq %rdx
-    popq %rcx
+    movq -16(%rbp), %rdx
+    movq -8(%rbp), %rcx
+    movq %rbp, %rsp
+    popq %rbp
     movl %edx, %eax
     testl %eax, %eax
     jnz 1f
@@ -620,12 +642,14 @@ tt_RaiseException:
     SAVE32
     movl CTX(%esp), %ecx;    movl %ecx, 0xb8(%esp)     /* Eip: our return address */
     leal CTX+20(%esp), %ecx; movl %ecx, 0xc4(%esp)     /* Esp after "ret 16" */
-    movl %esp, %eax
-    pushl %eax                                         /* ctx */
-    pushl CTX+16+4(%esp)                               /* args */
-    pushl CTX+12+8(%esp)                               /* nargs */
-    pushl CTX+8+12(%esp)                               /* flags */
-    pushl CTX+4+16(%esp)                               /* code */
+    movl %esp, %edx
+    andl $-16, %esp
+    subl $12, %esp
+    pushl %edx                                         /* ctx */
+    pushl CTX+16(%edx)                                 /* args */
+    pushl CTX+12(%edx)                                 /* nargs */
+    pushl CTX+8(%edx)                                  /* flags */
+    pushl CTX+4(%edx)                                  /* code */
     call tt_raise_exception_impl32                     /* does not return */
     ud2
 
@@ -640,9 +664,11 @@ tt_RtlRaiseException:
     SAVE32
     movl CTX(%esp), %ecx;    movl %ecx, 0xb8(%esp)
     leal CTX+8(%esp), %ecx;  movl %ecx, 0xc4(%esp)     /* Esp after "ret 4" */
-    movl %esp, %eax
-    pushl %eax
-    pushl CTX+4+4(%esp)
+    movl %esp, %edx
+    andl $-16, %esp
+    subl $8, %esp
+    pushl %edx
+    pushl CTX+4(%edx)
     call tt_rtl_raise_impl32
     ud2
 
@@ -659,12 +685,14 @@ tt_RtlUnwind:
     SAVE32
     movl CTX(%esp), %ecx;    movl %ecx, 0xb8(%esp)
     leal CTX+20(%esp), %ecx; movl %ecx, 0xc4(%esp)     /* Esp after "ret 16" */
-    movl %esp, %eax
-    pushl %eax
-    pushl CTX+16+4(%esp)
-    pushl CTX+12+8(%esp)
-    pushl CTX+8+12(%esp)
-    pushl CTX+4+16(%esp)
+    movl %esp, %edx
+    andl $-16, %esp
+    subl $12, %esp
+    pushl %edx
+    pushl CTX+16(%edx)
+    pushl CTX+12(%edx)
+    pushl CTX+8(%edx)
+    pushl CTX+4(%edx)
     call tt_rtl_unwind_impl32
     ud2
 
@@ -731,12 +759,15 @@ tt__setjmp3:
     .globl tt_longjmp
     .type tt_longjmp, @function
 tt_longjmp:
-    movl 4(%esp), %ecx
+    pushl %ebp
+    movl %esp, %ebp
+    movl 8(%ebp), %ecx
+    andl $-16, %esp
+    subl $12, %esp
     pushl %ecx
     call tt_longjmp_unwind
-    popl %ecx
-    movl 4(%esp), %ecx
-    movl 8(%esp), %eax
+    movl 8(%ebp), %ecx
+    movl 12(%ebp), %eax
     testl %eax, %eax
     jnz 1f
     incl %eax
@@ -753,17 +784,18 @@ tt_longjmp:
     .globl tt_RtlCaptureStackBackTrace
     .type tt_RtlCaptureStackBackTrace, @function
 tt_RtlCaptureStackBackTrace:
-    movl (%esp), %eax                  /* return address */
-    pushl %eax
-    pushl %ebp                         /* the caller's frame */
-    movl %esp, %ecx                    /* {ebp, ret} */
-    pushl 24(%esp)                     /* hash */
-    pushl 24(%esp)                     /* frames */
-    pushl 24(%esp)                     /* n */
-    pushl 24(%esp)                     /* skip */
-    pushl %ecx
+    pushl %ebp                         /* {ebp, ret} at (%ebp) */
+    movl %esp, %ebp
+    andl $-16, %esp
+    subl $12, %esp
+    pushl 20(%ebp)                     /* hash */
+    pushl 16(%ebp)                     /* frames */
+    pushl 12(%ebp)                     /* n */
+    pushl 8(%ebp)                      /* skip */
+    pushl %ebp
     call tt_backtrace_from             /* stdcall: pops its 20 bytes */
-    addl $8, %esp
+    movl %ebp, %esp
+    popl %ebp
     ret $16
 
 /* FARPROC __stdcall tt_gpa_wine_entry(HMODULE, LPCSTR): GetProcAddress's wine-name path, reached by a tail call
@@ -771,15 +803,16 @@ tt_RtlCaptureStackBackTrace:
     .globl tt_gpa_wine_entry
     .type tt_gpa_wine_entry, @function
 tt_gpa_wine_entry:
-    movl (%esp), %eax                  /* return address */
-    pushl %eax
-    pushl %ebp                         /* the caller's frame */
-    movl %esp, %ecx                    /* {ebp, ret} */
-    pushl %ecx
-    pushl 20(%esp)                     /* name */
-    pushl 20(%esp)                     /* h */
+    pushl %ebp                         /* {ebp, ret} at (%ebp) */
+    movl %esp, %ebp
+    andl $-16, %esp
+    subl $4, %esp
+    pushl %ebp
+    pushl 12(%ebp)                     /* name */
+    pushl 8(%ebp)                      /* h */
     call tt_gpa_wine                   /* stdcall: pops its 12 bytes */
-    addl $8, %esp
+    movl %ebp, %esp
+    popl %ebp
     ret $8
 
 /* FARPROC __stdcall tt_gpa_entry32(HMODULE, LPCSTR name): GetProcAddress (loader_api.cpp): a name that starts with

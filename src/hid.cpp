@@ -967,6 +967,7 @@ BOOLEAN insert_codes(InsertScanCodes fn, void *ctx, uint8_t *codes, ULONG n)
     struct { InsertScanCodes fn; void *ctx; uint8_t *codes; ULONG n; } a = { fn, ctx, codes, n };
     ULONG r;
     __asm__ volatile("movl %%esp, %%esi\n\t"
+                     "andl $-16, %%esp\n\tsubl $4, %%esp\n\t"
                      "pushl 12(%1)\n\tpushl 8(%1)\n\tpushl 4(%1)\n\t"
                      "call *(%1)\n\t"
                      "movl %%esi, %%esp"

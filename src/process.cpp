@@ -715,15 +715,15 @@ extern "C" WINAPI void tt_RtlUserThreadStart(DWORD (WINAPI *start)(void *), void
 extern "C" WINAPI void __attribute__((noreturn, used)) tt_rtl_user_thread_start(DWORD (WINAPI *start)(void *), void *arg) { tt_ExitThread(start(arg)); }
 extern "C" void tt_RtlUserThreadStart(void);
 __asm__(".pushsection .text\n.globl tt_RtlUserThreadStart\n.type tt_RtlUserThreadStart,@function\ntt_RtlUserThreadStart:\n"
-        "    pushl %ebx\n    pushl %eax\n    call tt_rtl_user_thread_start\n    ud2\n.size tt_RtlUserThreadStart,.-tt_RtlUserThreadStart\n.popsection\n");
+        "    andl $-16, %esp\n    subl $8, %esp\n    pushl %ebx\n    pushl %eax\n    call tt_rtl_user_thread_start\n    ud2\n.size tt_RtlUserThreadStart,.-tt_RtlUserThreadStart\n.popsection\n");
 #endif
 extern "C" WINAPI void __attribute__((noreturn)) tt_thread_exit_thunk(DWORD code) { tt_ExitThread(code); }
 /* where code started through a changed instruction pointer returns to: the thread ends with what it returned */
 extern "C" char tt_thread_start_ret[];
 #ifdef __x86_64__
-__asm__(".pushsection .text\n.globl tt_thread_start_ret\ntt_thread_start_ret:\n    movl %eax, %ecx\n    subq $32, %rsp\n    call tt_thread_exit_thunk\n    ud2\n.popsection\n");
+__asm__(".pushsection .text\n.globl tt_thread_start_ret\ntt_thread_start_ret:\n    movl %eax, %ecx\n    andq $-16, %rsp\n    subq $32, %rsp\n    call tt_thread_exit_thunk\n    ud2\n.popsection\n");
 #else
-__asm__(".pushsection .text\n.globl tt_thread_start_ret\ntt_thread_start_ret:\n    pushl %eax\n    call tt_thread_exit_thunk\n    ud2\n.popsection\n");
+__asm__(".pushsection .text\n.globl tt_thread_start_ret\ntt_thread_start_ret:\n    andl $-16, %esp\n    subl $12, %esp\n    pushl %eax\n    call tt_thread_exit_thunk\n    ud2\n.popsection\n");
 #endif
 static void initial_context_at(CONTEXT *c, uintptr_t sp, const void *start, const void *arg)
 {

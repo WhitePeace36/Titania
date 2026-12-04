@@ -321,11 +321,12 @@ WINAPI void *rt_dynamic_cast(void *obj, int vfdelta, const type_info_ *src, cons
 #define RT_GUARD5(sym, impl)                                                                     \
     extern "C" WINAPI void sym(void);                                                            \
     __asm__(".text\n\t.globl " #sym "\n\t.type " #sym ",@function\n" #sym ":\n\t"               \
-            "subq $0x38, %rsp\n\tmovq 0x60(%rsp), %rax\n\tmovq %rax, 0x20(%rsp)\n\t"              \
-            "call " impl "\n\tmovq %rax, 0x28(%rsp)\n\t"                                        \
-            "call tt_cxxthrow_take_pending\n\ttestq %rax, %rax\n\tjnz 1f\n\t"                       \
-            "movq 0x28(%rsp), %rax\n\taddq $0x38, %rsp\n\tret\n"                                  \
-            "1:\n\taddq $0x38, %rsp\n\tjmp tt_cxxthrow_entry\n");
+            "pushq %rbp\n\tmovq %rsp, %rbp\n\tandq $-16, %rsp\n\tsubq $0x30, %rsp\n\t"           \
+            "movq 0x30(%rbp), %rax\n\tmovq %rax, 0x20(%rsp)\n\t"                                 \
+            "call " impl "\n\tmovq %rax, 0x28(%rsp)\n\t"                                         \
+            "call tt_cxxthrow_take_pending\n\ttestq %rax, %rax\n\tjnz 1f\n\t"                    \
+            "movq 0x28(%rsp), %rax\n\tmovq %rbp, %rsp\n\tpopq %rbp\n\tret\n"                     \
+            "1:\n\tmovq %rbp, %rsp\n\tpopq %rbp\n\tjmp tt_cxxthrow_entry\n");
 extern "C" WINAPI const type_info_ *tt_rt_typeid_m(void *o) { return rt_typeid(o); }
 extern "C" WINAPI void *tt_rt_cast_to_void_m(void *o) { return rt_cast_to_void(o); }
 extern "C" WINAPI void *tt_rt_dynamic_cast_m(void *o, int d, const type_info_ *s, const type_info_ *t, BOOL r) { return rt_dynamic_cast(o, d, s, t, r); }
