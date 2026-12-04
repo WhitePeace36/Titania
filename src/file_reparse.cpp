@@ -204,8 +204,11 @@ bool tt_reparse_fsctl(tt_object *o, ULONG code, const void *in, ULONG inl, void 
     if (o->type != TT_OBJ_FILE || o->u.file.fd < 0 || o->u.file.pipe || o->u.file.sock || o->u.file.hid || o->u.file.comm || o->u.file.xusb || o->u.file.disk
         || fstat(o->u.file.fd, &fs) || !(S_ISREG(fs.st_mode) || S_ISDIR(fs.st_mode) || S_ISLNK(fs.st_mode)))   /* anonymous pipes, devices */
         *st = (NTSTATUS)0xC0000010;   /* STATUS_INVALID_DEVICE_REQUEST */
+    else if ((in && inl && !tt_mem_readable(in, inl)) || (out && outl && !tt_mem_writable(out, outl)))
+        *st = (NTSTATUS)0xC0000005;   /* a program's bad buffer: STATUS_ACCESS_VIOLATION (ERROR_NOACCESS), never a fault here */
     else if (code == FSCTL_GET) *st = get_reparse(o, out, outl, ret);
     else if (code == FSCTL_SET) *st = set_reparse(o, in, inl);
     else *st = delete_reparse(o, in, inl);
+    if (*st) TT_TRACE("reparse FSCTL %#x on %s: status %#x\n", (unsigned)code, o->type == TT_OBJ_FILE && o->u.file.path ? o->u.file.path : "?", (unsigned)*st);
     return true;
 }

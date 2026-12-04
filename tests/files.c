@@ -2131,6 +2131,12 @@ static int test_reparse_points(void)
     CloseHandle(pr); CloseHandle(pw);
     SetLastError(0xdeadbeef);
     RPCHECK(!rp_get(pr, rp, sizeof rp, &got) && GetLastError() == ERROR_INVALID_HANDLE);   /* closed */
+    h = CreateFileA("rp_tree\\abs2", 0, 7, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    SetLastError(0xdeadbeef);   /* a bad output or input buffer: ERROR_NOACCESS, never a crash */
+    RPCHECK(!rp_get(h, (BYTE *)(ULONG_PTR)0x10, 64, &got) && GetLastError() == ERROR_NOACCESS);
+    SetLastError(0xdeadbeef);
+    RPCHECK(!DeviceIoControl(h, 0x900AC, (void *)(ULONG_PTR)0x10, 8, NULL, 0, &got, NULL) && GetLastError() == ERROR_NOACCESS);
+    CloseHandle(h);
 
     RPCHECK(RemoveDirectoryA("rp_tree\\abs2") && DeleteFileA("rp_tree\\flnk3") && DeleteFileA("rp_tree\\sf") && KEPT());
     DeleteFileA("rp_tree\\full\\x"); RemoveDirectoryA("rp_tree\\full"); RemoveDirectoryA("rp_tree\\junc"); RemoveDirectoryA("rp_tree");
