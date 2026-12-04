@@ -49,6 +49,18 @@ static WINAPI HANDLE tt_EvtCreateRenderContext(DWORD n, const WCHAR **p, DWORD f
 static WINAPI BOOL tt_EvtNext(HANDLE rs, DWORD n, HANDLE *e, DWORD t, DWORD f, DWORD *r) { (void)rs; (void)n; (void)e; (void)t; (void)f; if (r) *r = 0; tt_set_last_error(259 /* ERROR_NO_MORE_ITEMS */); return FALSE; }
 static WINAPI BOOL tt_EvtRender(HANDLE c, HANDLE f, DWORD fl, DWORD n, void *b, DWORD *u, DWORD *p) { (void)c; (void)f; (void)fl; (void)n; (void)b; if (u) *u = 0; if (p) *p = 0; tt_set_last_error(6); return FALSE; }
 static WINAPI BOOL tt_EvtClose(HANDLE h) { (void)h; return TRUE; }
+/* EvtSubscribe: no channel to subscribe to (as EvtQuery). Flags are EvtSubscribeToFutureEvents (1),
+ * EvtSubscribeStartAtOldestRecord (2) or EvtSubscribeStartAfterBookmark (3, with a bookmark), plus
+ * EvtSubscribeTolerateQueryErrors (0x1000) and EvtSubscribeStrict (0x10000); a signal event or a callback is required:
+ * else ERROR_INVALID_PARAMETER */
+static WINAPI HANDLE tt_EvtSubscribe(HANDLE s, HANDLE ev, const WCHAR *path, const WCHAR *q, HANDLE bm, void *ctx, void *cb, DWORD f)
+{
+    (void)s; (void)path; (void)q; (void)ctx;
+    DWORD how = f & 3;
+    if (!how || (f & ~0x11003u) || (!ev && !cb) || (how == 3 && !bm)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    tt_set_last_error(15007 /* ERROR_EVT_CHANNEL_NOT_FOUND */);
+    return nullptr;
+}
 
 TT_EXPORTS("kernel32", optional_dlls,
     TT_X(CredUIPromptForWindowsCredentialsW), TT_X(CredUIPromptForCredentialsW), TT_X(CryptUIDlgCertMgr), TT_X(CryptUIDlgViewCertificateW),
@@ -56,4 +68,4 @@ TT_EXPORTS("kernel32", optional_dlls,
     TT_X(DXVA2CreateDirect3DDeviceManager9), TT_X(DXVA2CreateVideoService),
     TT_X(JetCreateInstanceW), TT_X(JetSetSystemParameterW), TT_X(JetInit), TT_X(JetTerm), TT_X(JetBeginSessionW), TT_X(JetAttachDatabase2W),
     TT_X(JetOpenDatabaseW), TT_X(JetOpenTableW), TT_X(JetCloseTable), TT_X(JetMove), TT_X(JetRetrieveColumn), TT_X(JetGetTableColumnInfoW),
-    TT_X(EvtQuery), TT_X(EvtCreateRenderContext), TT_X(EvtNext), TT_X(EvtRender), TT_X(EvtClose))
+    TT_X(EvtQuery), TT_X(EvtCreateRenderContext), TT_X(EvtNext), TT_X(EvtRender), TT_X(EvtClose), TT_X(EvtSubscribe))

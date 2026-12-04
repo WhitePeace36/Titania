@@ -511,6 +511,29 @@ static int child(DWORD base)
     return 0;
 }
 
+/* wevtapi's EvtSubscribe: no channel to subscribe to; argument checks first (bug: missing, ARC Raiders imports it) */
+static void test_evt_subscribe(void)
+{
+    typedef HANDLE (WINAPI *sub_t)(HANDLE, HANDLE, const WCHAR *, const WCHAR *, HANDLE, void *, void *, DWORD);
+    HMODULE w = LoadLibraryA("wevtapi.dll");
+    sub_t sub = w ? (sub_t)GetProcAddress(w, "EvtSubscribe") : NULL;
+    if (!sub) { printf("FAIL EvtSubscribe missing\n"); fails++; return; }
+    HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    SetLastError(0xdeadbeef);
+    CHECK(!sub(NULL, ev, L"Application", L"*", NULL, NULL, NULL, 1 /* EvtSubscribeToFutureEvents */) && GetLastError() == 15007 /* ERROR_EVT_CHANNEL_NOT_FOUND */);
+    SetLastError(0xdeadbeef);
+    CHECK(!sub(NULL, ev, L"Application", NULL, NULL, NULL, NULL, 2 | 0x1000 | 0x10000) && GetLastError() == 15007);
+    SetLastError(0xdeadbeef);   /* no origin flag */
+    CHECK(!sub(NULL, ev, L"Application", L"*", NULL, NULL, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);   /* neither an event nor a callback */
+    CHECK(!sub(NULL, NULL, L"Application", L"*", NULL, NULL, NULL, 1) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);   /* after a bookmark, without one */
+    CHECK(!sub(NULL, ev, L"Application", L"*", NULL, NULL, NULL, 3) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);   /* an unknown flag */
+    CHECK(!sub(NULL, ev, L"Application", L"*", NULL, NULL, NULL, 1 | 0x100) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CloseHandle(ev);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -521,6 +544,7 @@ int main(int argc, char **argv)
     test_corrupt();
     test_limits();
     test_reader_race();
+    test_evt_subscribe();
     if (fails) { printf("EVENTLOG FAILED (%d)\n", fails); return 1; }
     printf("EVENTLOG OK\n");
     return 0;
