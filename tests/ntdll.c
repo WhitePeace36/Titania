@@ -911,6 +911,7 @@ static void test_sync_objects(void)
         us(&name, L"\\Sessions\\2\\BaseNamedObjects\\tt_nt_glob"); CHECK(pNtOpenEvent(&g2, EVENT_ALL_ACCESS, &oa) == ST_PATH_NOT_FOUND);
         CHECK(pNtCreateEvent(&g2, EVENT_ALL_ACCESS, &oa, 0, FALSE) == ST_PATH_NOT_FOUND);
         us(&name, L"\\Sessions\\2\\BaseNamedObjects"); CHECK(pNtOpenDirectoryObject(&sdir, 0xF000F, &oa) == ST_PATH_NOT_FOUND);
+        us(&name, L"\\Sessions\\01\\BaseNamedObjects\\tt_nt_sess"); CHECK(pNtOpenEvent(&g2, EVENT_ALL_ACCESS, &oa) == ST_PATH_NOT_FOUND);
         CloseHandle(h); CloseHandle(g);
     }
 

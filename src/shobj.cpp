@@ -952,6 +952,8 @@ static char *ns_canon(const char *name, DWORD *err)
         if (e == d || *e != '\\' || e - d != 1 || (*d != '0' && *d != '1')) { *err = ERROR_PATH_NOT_FOUND; return NULL; }
         global = *d == '0'; leaf = e + 1;
     } else { global = tt_service_name != nullptr; leaf = name; }
+    /* "Local\", "Global\": no object name (as ntdll's STATUS_OBJECT_NAME_INVALID), not an unnamed object */
+    if (!*leaf) { *err = ERROR_INVALID_NAME; return NULL; }
     std::string c = global ? std::string("Global\\") + leaf : std::string(leaf);
     return c == name ? NULL : strdup(c.c_str());
 }

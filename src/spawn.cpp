@@ -1337,7 +1337,8 @@ constexpr NTSTATUS J_SUCCESS = 0, J_MORE_ENTRIES = 0x105, J_PROCESS_NOT_IN_JOB =
     J_OBJECT_NAME_EXISTS = 0x40000000, J_INFO_LENGTH_MISMATCH = (NTSTATUS)0xC0000004, J_ACCESS_VIOLATION = (NTSTATUS)0xC0000005,
     J_INVALID_HANDLE = (NTSTATUS)0xC0000008, J_INVALID_PARAMETER = (NTSTATUS)0xC000000D, J_NO_MEMORY = (NTSTATUS)0xC0000017,
     J_OBJECT_TYPE_MISMATCH = (NTSTATUS)0xC0000024, J_OBJECT_NAME_NOT_FOUND = (NTSTATUS)0xC0000034,
-    J_OBJECT_NAME_COLLISION = (NTSTATUS)0xC0000035, J_OBJECT_PATH_NOT_FOUND = (NTSTATUS)0xC000003A;
+    J_OBJECT_NAME_COLLISION = (NTSTATUS)0xC0000035, J_OBJECT_PATH_NOT_FOUND = (NTSTATUS)0xC000003A,
+    J_OBJECT_NAME_INVALID = (NTSTATUS)0xC0000033;
 constexpr ULONG J_OBJ_INHERIT = 0x2, J_OBJ_OPENIF = 0x80;
 struct JOA { ULONG Length; HANDLE RootDirectory; void *ObjectName; ULONG Attributes; void *SecurityDescriptor, *SecurityQualityOfService; };
 /* JOBOBJECT_BASIC_LIMIT_INFORMATION / _EXTENDED_: 64 / 144 bytes on x64, 48 / 112 on x86 (LimitFlags at 16 on both) */
@@ -1367,7 +1368,7 @@ NTSTATUS job_create(HANDLE *out, const char *name, bool inherit, bool openif)
     if (name && !*name) name = NULL;
     DWORD err = 0;
     char *cn = name ? tt_pns_translate(name, &err) : NULL;   /* the key every named object has ("Local\\x" is "x") */
-    if (err) return J_OBJECT_PATH_NOT_FOUND;
+    if (err) return err == ERROR_INVALID_NAME ? J_OBJECT_NAME_INVALID : J_OBJECT_PATH_NOT_FOUND;
     if (cn) name = cn;
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     job *j = new job();
@@ -1394,7 +1395,7 @@ NTSTATUS job_open(HANDLE *out, const char *name, bool inherit)
 {
     DWORD err = 0;
     char *cn = name && *name ? tt_pns_translate(name, &err) : NULL;
-    if (err) return J_OBJECT_PATH_NOT_FOUND;
+    if (err) return err == ERROR_INVALID_NAME ? J_OBJECT_NAME_INVALID : J_OBJECT_PATH_NOT_FOUND;
     tt_object *o = name && *name ? tt_named_lookup(cn ? cn : name) : NULL;
     free(cn);
     if (!o) return J_OBJECT_NAME_NOT_FOUND;
@@ -1548,6 +1549,7 @@ DWORD job_error(NTSTATUS st)
     case J_MORE_ENTRIES: return ERROR_MORE_DATA;
     case J_OBJECT_NAME_NOT_FOUND: return ERROR_FILE_NOT_FOUND;
     case J_OBJECT_PATH_NOT_FOUND: return ERROR_PATH_NOT_FOUND;
+    case J_OBJECT_NAME_INVALID: return ERROR_INVALID_NAME;
     case J_NO_MEMORY: return ERROR_NOT_ENOUGH_MEMORY;
     case (NTSTATUS)0xC0000002: return ERROR_INVALID_FUNCTION;
     default: return ERROR_INVALID_PARAMETER;

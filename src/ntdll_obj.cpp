@@ -4,7 +4,8 @@
  *   names        OBJECT_ATTRIBUTES names in the object namespace: \BaseNamedObjects\x,
  *                \Sessions\<n>\BaseNamedObjects\x, or relative to a directory handle from
  *                NtOpenDirectoryObject/BaseGetNamedObjectDirectory; OBJ_OPENIF, OBJ_INHERIT;
- *                all map onto the kernel32 namespace (one session)
+ *                \BaseNamedObjects is kernel32's Global\, \Sessions\1\BaseNamedObjects this session's
+ *                directory (\Sessions\0 is the global one; no other sessions exist)
  *   events       NtCreate/Open/Set/Reset/Clear/Pulse/QueryEvent, NtSetEventBoostPriority (with
  *                the previous state)
  *   mutants      NtCreate/Open/Release/QueryMutant; semaphores NtCreate/Open/Release/QuerySemaphore
@@ -75,7 +76,7 @@ size_t bno_prefix(const WCHAR *s, size_t n, bool ci, int *dir)
     if (!eq_prefix(s, n, "\\Sessions\\", &u, ci)) return 0;
     size_t i = u; int v = 0;
     while (i < n && s[i] >= '0' && s[i] <= '9' && i - u < 6) v = v * 10 + (s[i++] - '0');
-    if (i == u) return 0;
+    if (i == u || (s[u] == '0' && i - u > 1)) return 0;   /* "01" is no session (kernel32: "Session\01\" either) */
     size_t w;
     if (!eq_prefix(s + i, n - i, "\\BaseNamedObjects", &w, ci)) return 0;
     *dir = v;
@@ -241,15 +242,17 @@ static WINAPI NTSTATUS tt_NtOpenDirectoryObject(HANDLE *out, ACCESS_MASK access,
     *out = h;
     return ST_SUCCESS;
 }
-/* kernel32: the session's \Sessions\<n>\BaseNamedObjects directory */
+/* kernel32: the session's \Sessions\<n>\BaseNamedObjects directory (a service's: \BaseNamedObjects) */
 static WINAPI NTSTATUS tt_BaseGetNamedObjectDirectory(HANDLE *out)
 {
     static HANDLE dir;   /* opened once and kept, as kernel32 does */
     HANDLE d = __atomic_load_n(&dir, __ATOMIC_ACQUIRE);
     if (!d) {
-        static const char16_t name[] = u"\\Sessions\\1\\BaseNamedObjects";
+        /* a service is in session 0: its directory is the global one (review 265 R-L1) */
+        static const char16_t sess[] = u"\\Sessions\\1\\BaseNamedObjects", glob[] = u"\\BaseNamedObjects";
+        const char16_t *name = tt_service_name ? glob : sess;
         UNICODE_STRING us = {};
-        us.Length = sizeof name - 2; us.MaximumLength = sizeof name; us.Buffer = (WCHAR *)name;
+        us.Length = (USHORT)((tt_service_name ? sizeof glob : sizeof sess) - 2); us.MaximumLength = us.Length + 2; us.Buffer = (WCHAR *)name;
         OA oa = { sizeof oa, NULL, &us, 0, NULL, NULL };
         NTSTATUS st = tt_NtOpenDirectoryObject(&d, 0xF000F, &oa);
         if (st) return st;

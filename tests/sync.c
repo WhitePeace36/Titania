@@ -1768,6 +1768,15 @@ static void test_named_namespaces(void)
     SetLastError(0xdeadbeef); CHECK(!CreateMutexW(NULL, FALSE, sess2) && GetLastError() == ERROR_PATH_NOT_FOUND);
     SetLastError(0xdeadbeef); CHECK(!CreateEventA(NULL, TRUE, FALSE, "Session\\12\\TtNsX") && GetLastError() == ERROR_PATH_NOT_FOUND);
     SetLastError(0xdeadbeef); CHECK(!CreateEventA(NULL, TRUE, FALSE, "Session\\x\\TtNsX") && GetLastError() == ERROR_PATH_NOT_FOUND);
+    /* a prefix and no name: no object, not an unnamed one (review 265 R-L2) */
+    static const char *const empty[] = { "Local\\", "Global\\", "Session\\1\\", "Session\\0\\" };
+    for (int i = 0; i < 4; i++) {
+        SetLastError(0xdeadbeef); CHECK(!CreateMutexA(NULL, FALSE, empty[i]) && GetLastError() == ERROR_INVALID_NAME);
+        SetLastError(0xdeadbeef); CHECK(!OpenEventA(SYNCHRONIZE, FALSE, empty[i]) && GetLastError() == ERROR_INVALID_NAME);
+        SetLastError(0xdeadbeef); CHECK(!CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, empty[i]) && GetLastError() == ERROR_INVALID_NAME);
+        SetLastError(0xdeadbeef); CHECK(!CreateJobObjectA(NULL, empty[i]) && GetLastError() == ERROR_INVALID_NAME);
+    }
+    SetLastError(0xdeadbeef); CHECK(!CreateEventA(NULL, TRUE, FALSE, "Session\\01\\TtNsX") && GetLastError() == ERROR_PATH_NOT_FOUND);
     SetLastError(0xdeadbeef); CHECK(!OpenMutexW(SYNCHRONIZE, FALSE, lower) && GetLastError() == ERROR_FILE_NOT_FOUND);
     char ga[200]; snprintf(ga, sizeof ga, "Global\\MxTtNs%lu", GetCurrentProcessId());
     SetLastError(0xdeadbeef); CHECK(!OpenMutexA(SYNCHRONIZE, FALSE, ga) && GetLastError() == ERROR_FILE_NOT_FOUND);
@@ -1888,6 +1897,18 @@ static int svcns_child(const char *tag)
     snprintf(b, sizeof b, "Session\\1\\TtSvcRdy%s", tag);
     HANDLE rdy = OpenEventA(EVENT_MODIFY_STATE, FALSE, b);
     if (!go || !rdy) return 13;
+    /* ntdll relative to the named-object directory: a service's is \BaseNamedObjects (review 265 R-L1) */
+    typedef LONG (WINAPI *dir_t)(HANDLE *);
+    typedef LONG (WINAPI *open_t)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *);
+    dir_t get_dir = (dir_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "BaseGetNamedObjectDirectory");
+    open_t nt_open = (open_t)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtOpenMutant");
+    HANDLE dir = NULL, rel = NULL;
+    if (!get_dir || !nt_open || get_dir(&dir) || !dir) return 15;
+    WCHAR wn[120]; MultiByteToWideChar(CP_ACP, 0, a, -1, wn, 120);
+    UNICODE_STRING us; us.Buffer = wn; us.Length = (USHORT)(wcslen(wn) * 2); us.MaximumLength = us.Length + 2;
+    OBJECT_ATTRIBUTES oa; InitializeObjectAttributes(&oa, &us, 0, dir, NULL);
+    if (nt_open(&rel, SYNCHRONIZE, &oa) || !rel) return 16;
+    CloseHandle(rel);
     SetEvent(rdy);
     if (WaitForSingleObject(go, 20000)) return 14;
     return 0;
