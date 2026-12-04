@@ -933,6 +933,31 @@ static void ioctl_codes(void)
     CHECK(ti.State == 4 /* TCPSTATE_ESTABLISHED */ && ti.Mss > 0 && ti.BytesOut >= 4 && ti.RcvBuf > 0);
     /* fields past glibc's struct tcp_info (2.39): Titania reads the kernel's layout (bug: did not build on Ubuntu 24.04) */
     CHECK(ti.RttUs > 0 && ti.MinRttUs > 0 && ti.MinRttUs != 0xcccccccc && ti.SndWnd > 0 && ti.SndWnd != 0xcccccccc && ti.RcvWnd > 0);
+    /* version 1: v0 plus the send-limit tail (bug: v1 failed with WSAEINVAL) */
+    ver = 1; TCP_INFO_v1 t1; memset(&t1, 0xcc, sizeof t1); n = 0;
+    CHECK(sizeof t1 == 136);
+    CHECK(WSAIoctl(c, SIO_TCP_INFO, &ver, sizeof ver, &t1, sizeof t1, &n, NULL, NULL) == 0 && n == sizeof t1);
+    CHECK(t1.State == 4 && t1.Mss > 0 && t1.BytesOut >= 4 && t1.RttUs > 0 && t1.RcvBuf > 0);
+    CHECK(t1.SndLimTransRwin == 0 && t1.SndLimBytesRwin == 0 && t1.SndLimTransCwnd == 0 && t1.SndLimBytesCwnd == 0
+          && t1.SndLimTransSnd == 0 && t1.SndLimBytesSnd == 0);
+    CHECK(t1.SndLimTimeRwin != 0xcccccccc && t1.SndLimTimeCwnd != 0xcccccccc && t1.SndLimTimeSnd != 0xcccccccc
+          && t1.SndLimTimeCwnd < 60000 && t1.SndLimTimeRwin < 60000 && t1.SndLimTimeSnd < 60000);
+    /* v1 into a v0-sized buffer: WSAEFAULT, nothing written */
+    memset(&t1, 0xcc, sizeof t1);
+    CHECK(WSAIoctl(c, SIO_TCP_INFO, &ver, sizeof ver, &t1, sizeof(TCP_INFO_v0), &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+    CHECK(t1.State == (TCPSTATE)0xcccccccc);
+    CHECK(WSAIoctl(c, SIO_TCP_INFO, &ver, sizeof ver, &t1, sizeof t1 - 1, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+    CHECK(WSAIoctl(c, SIO_TCP_INFO, &ver, sizeof ver, NULL, sizeof t1, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+    /* v0 still writes only the 88 v0 bytes into a bigger buffer */
+    ver = 0; memset(&t1, 0xcc, sizeof t1);
+    CHECK(WSAIoctl(c, SIO_TCP_INFO, &ver, sizeof ver, &t1, sizeof t1, &n, NULL, NULL) == 0 && n == sizeof(TCP_INFO_v0));
+    CHECK(t1.State == 4 && t1.SndLimTransRwin == 0xcccccccc);
+    /* version input shorter than a DWORD */
+    CHECK(WSAIoctl(c, SIO_TCP_INFO, &ver, 2, &t1, sizeof t1, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+    ver = 2;
+    CHECK(WSAIoctl(c, SIO_TCP_INFO, &ver, sizeof ver, &t1, sizeof t1, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL);
+    ver = 0xFFFFFFFF;
+    CHECK(WSAIoctl(c, SIO_TCP_INFO, &ver, sizeof ver, &t1, sizeof t1, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL);
     ver = 9;
     CHECK(WSAIoctl(c, SIO_TCP_INFO, &ver, sizeof ver, &ti, sizeof ti, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL);
     ver = 0;

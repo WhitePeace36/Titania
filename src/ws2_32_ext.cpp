@@ -333,16 +333,27 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         for (INT i = 0; i < n; i++) dst[i] = v[(size_t)i].second;
         return done((DWORD)need);
     }
-    case 0xD8000027: {   /* SIO_TCP_INFO: TCP_INFO_v0 from the kernel's tcp_info */
+    case 0xD8000027: {   /* SIO_TCP_INFO: TCP_INFO_v0/v1 from the kernel's tcp_info */
         if (!in || inl < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-        if (*(const DWORD *)in != 0) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+        /* Version 1 (Windows 10 1809+) adds the send-limit tail (bug: v1 failed with WSAEINVAL;
+           netcode queries v1 first and reads that as "no TCP info"). */
+        DWORD ver = *(const DWORD *)in;
+        if (ver > 1) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
         if (r.s->type != SOCK_STREAM) { set_wsa(WSAEOPNOTSUPP); return SOCKET_ERROR; }
         struct WS_TCP_INFO_v0 {
             int State; ULONG Mss; alignas(8) uint64_t ConnectionTimeMs; BYTE TimestampsEnabled; ULONG RttUs, MinRttUs, BytesInFlight, Cwnd, SndWnd, RcvWnd, RcvBuf;
             alignas(8) uint64_t BytesOut, BytesIn; ULONG BytesReordered, BytesRetrans, FastRetrans, DupAcksIn, TimeoutEpisodes; BYTE SynRetrans;
         };
+        struct WS_TCP_INFO_v1 {
+            WS_TCP_INFO_v0 v0;
+            ULONG SndLimTransRwin, SndLimTimeRwin; alignas(8) uint64_t SndLimBytesRwin;
+            ULONG SndLimTransCwnd, SndLimTimeCwnd; alignas(8) uint64_t SndLimBytesCwnd;
+            ULONG SndLimTransSnd, SndLimTimeSnd; alignas(8) uint64_t SndLimBytesSnd;
+        };
         static_assert(sizeof(WS_TCP_INFO_v0) == 88, "TCP_INFO_v0 layout");
-        if (!out || outl < sizeof(WS_TCP_INFO_v0)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        static_assert(sizeof(WS_TCP_INFO_v1) == 136 && offsetof(WS_TCP_INFO_v1, SndLimTransRwin) == 88, "TCP_INFO_v1 layout");
+        DWORD size = ver ? sizeof(WS_TCP_INFO_v1) : sizeof(WS_TCP_INFO_v0);
+        if (!out || outl < size) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         /* The kernel's struct tcp_info (<linux/tcp.h>, append-only UAPI) up to tcpi_snd_wnd. glibc's
            copy in <netinet/tcp.h> lags behind (2.39 lacks tcpi_min_rtt and newer) and the two
            headers cannot be included together. Older kernels fill a shorter prefix; the rest stays
@@ -366,7 +377,8 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         kernel_tcp_info ti = {}; socklen_t tl = sizeof ti;
         if (getsockopt(r.fd, IPPROTO_TCP, TCP_INFO, &ti, &tl)) return fail();
         static const int states[] = { 0, 4, 2, 3, 5, 6, 10, 0, 7, 9, 1, 8 };   /* Linux TCP_* -> TCPSTATE */
-        WS_TCP_INFO_v0 w = {};
+        WS_TCP_INFO_v1 w1 = {};
+        WS_TCP_INFO_v0 &w = w1.v0;
         w.State = ti.tcpi_state < 12 ? states[ti.tcpi_state] : 0;
         w.Mss = ti.tcpi_snd_mss;
         w.ConnectionTimeMs = r.s->connected_at ? (uint64_t)(time(nullptr) - r.s->connected_at) * 1000 : 0;
@@ -380,8 +392,15 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         w.BytesReordered = ti.tcpi_reord_seen; w.BytesRetrans = ti.tcpi_total_retrans * ti.tcpi_snd_mss;
         w.FastRetrans = ti.tcpi_total_retrans; w.DupAcksIn = 0; w.TimeoutEpisodes = ti.tcpi_backoff;
         w.SynRetrans = ti.tcpi_state == 2 ? ti.tcpi_retransmits : 0;
-        memcpy(out, &w, sizeof w);
-        return done(sizeof w);
+        /* v1: Linux keeps the time (us) the sender was limited by the receive window and by the
+           send buffer, and the total busy time; the rest of the busy time was congestion-window
+           limited. Linux has no transition or byte counts per state: those stay 0. */
+        w1.SndLimTimeRwin = (ULONG)(ti.tcpi_rwnd_limited / 1000);
+        w1.SndLimTimeSnd = (ULONG)(ti.tcpi_sndbuf_limited / 1000);
+        uint64_t lim = ti.tcpi_rwnd_limited + ti.tcpi_sndbuf_limited;
+        w1.SndLimTimeCwnd = (ULONG)(ti.tcpi_busy_time > lim ? (ti.tcpi_busy_time - lim) / 1000 : 0);
+        memcpy(out, &w1, size);
+        return done(size);
     }
     case 0x88000009: case 0x8800000A: {   /* SIO_MULTIPOINT_LOOPBACK, SIO_MULTICAST_SCOPE */
         if (!in || inl < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
