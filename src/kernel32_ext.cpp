@@ -380,12 +380,25 @@ static WINAPI BOOL tt_SetDllDirectoryW(const WCHAR *dir)
     return TRUE;
 }
 static WINAPI BOOL tt_SetDllDirectoryA(const char *dir) { WCHAR *w = dir ? tt_acp2w(dir, -1) : NULL; BOOL r = tt_SetDllDirectoryW(w); free(w); return r; }
+/* the length without the NUL; too small: the size needed with it, and an empty string in the buffer (Windows 7+; a
+ * buffer of size 0 is left untouched: Wine's module tests mark clearing it as broken, XP/2003 only) */
 static WINAPI DWORD tt_GetDllDirectoryW(DWORD len, WCHAR *buf)
 {
     size_t n = tt_wcslen(set_dll_dir);
-    if (len < n + 1) return (DWORD)n + 1;
+    if (len < n + 1) { if (buf && len) buf[0] = 0; return (DWORD)n + 1; }
     memcpy(buf, set_dll_dir, (n + 1) * 2);
     return (DWORD)n;
+}
+/* the same in the ANSI code page: lengths in bytes */
+static WINAPI DWORD tt_GetDllDirectoryA(DWORD len, char *buf)
+{
+    char *a = tt_w2acp(set_dll_dir, -1);
+    size_t n = a ? strlen(a) : 0;
+    DWORD r;
+    if (len < n + 1) { if (buf && len) buf[0] = 0; r = (DWORD)n + 1; }
+    else { memcpy(buf, a ? a : "", n + 1); r = (DWORD)n; }
+    free(a);
+    return r;
 }
 
 /* ------------------------------------------------------------------ toolhelp32 */
@@ -2162,7 +2175,7 @@ TT_EXPORTS("kernel32", kernel32_ext,
     TT_X(PowerClearRequest), TT_X(GetUserGeoID), TT_X(GetGeoInfoW), TT_X(GetUserDefaultGeoName), TT_X(GetConsoleProcessList),
     TT_X(CreateHardLinkW), TT_X(CreateHardLinkA), TT_X(CreateSymbolicLinkW), TT_X(CreateSymbolicLinkA),
     TT_X(GetLogicalDriveStringsW), TT_X(GetLogicalDriveStringsA), TT_X(SearchPathW), TT_X(SearchPathA), TT_X(NeedCurrentDirectoryForExePathW), TT_X(NeedCurrentDirectoryForExePathA), TT_X(AddDllDirectory),
-    TT_X(RemoveDllDirectory), TT_X(SetDefaultDllDirectories), TT_X(SetDllDirectoryW), TT_X(SetDllDirectoryA), TT_X(GetDllDirectoryW),
+    TT_X(RemoveDllDirectory), TT_X(SetDefaultDllDirectories), TT_X(SetDllDirectoryW), TT_X(SetDllDirectoryA), TT_X(GetDllDirectoryW), TT_X(GetDllDirectoryA),
     TT_X(CreateToolhelp32Snapshot), TT_X(Process32FirstW), TT_X(Process32NextW), TT_X(Process32First), TT_X(Process32Next),
     TT_X(Module32FirstW), TT_X(Module32NextW), TT_X(Module32First), TT_X(Module32Next), TT_X(Thread32First), TT_X(Thread32Next),
     TT_X(OpenThread), TT_X(K32GetModuleBaseNameW), TT_X(K32GetModuleBaseNameA), TT_X(K32GetModuleFileNameExW),

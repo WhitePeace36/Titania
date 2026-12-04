@@ -4177,8 +4177,69 @@ static void test_tp_waits(void)
     test_tq_delete_races();
 }
 
+/* topic 251: kernel functions engines use (looked up by name: also checks the exports) */
+#define K32(name) ((void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), name))
+#define KB(name) ((void *)GetProcAddress(GetModuleHandleA("kernelbase.dll"), name))
+static void test_gap_a_forms(void)
+{
+    HANDLE (WINAPI *pCreateMutexExA)(SECURITY_ATTRIBUTES *, const char *, DWORD, DWORD) = K32("CreateMutexExA");
+    HANDLE (WINAPI *pCreateSemaphoreExA)(SECURITY_ATTRIBUTES *, LONG, LONG, const char *, DWORD, DWORD) = K32("CreateSemaphoreExA");
+    DWORD (WINAPI *pGetTempPath2A)(DWORD, char *) = K32("GetTempPath2A");
+    DWORD (WINAPI *pGetDllDirectoryA)(DWORD, char *) = K32("GetDllDirectoryA");
+    CHECK(pCreateMutexExA && pCreateSemaphoreExA && pGetTempPath2A && pGetDllDirectoryA && KB("CreateMutexExA") && KB("GetTempPath2A"));
+    if (!pCreateMutexExA || !pCreateSemaphoreExA || !pGetTempPath2A || !pGetDllDirectoryA) return;
+    /* CREATE_MUTEX_INITIAL_OWNER: owned by the caller (ReleaseMutex works); without it nobody owns it */
+    SetLastError(0xdeadbeef);
+    HANDLE m = pCreateMutexExA(NULL, "titania 251 mutex", CREATE_MUTEX_INITIAL_OWNER, MUTEX_ALL_ACCESS);
+    CHECK(m && GetLastError() == 0);
+    HANDLE m2 = pCreateMutexExA(NULL, "titania 251 mutex", 0, MUTEX_ALL_ACCESS);
+    CHECK(m2 && GetLastError() == ERROR_ALREADY_EXISTS);
+    HANDLE mo = OpenMutexW(SYNCHRONIZE, FALSE, L"titania 251 mutex");
+    CHECK(mo != NULL);
+    CHECK(ReleaseMutex(m));
+    SetLastError(0xdeadbeef); CHECK(!ReleaseMutex(m) && GetLastError() == ERROR_NOT_OWNER);
+    CloseHandle(mo); CloseHandle(m2); CloseHandle(m);
+    m = pCreateMutexExA(NULL, NULL, 0, MUTEX_ALL_ACCESS);
+    SetLastError(0xdeadbeef); CHECK(m && !ReleaseMutex(m) && GetLastError() == ERROR_NOT_OWNER);
+    CloseHandle(m);
+    /* semaphores: the counts are checked, the name is shared with the W forms */
+    HANDLE s = pCreateSemaphoreExA(NULL, 1, 2, "titania 251 sem", 0, SEMAPHORE_ALL_ACCESS);
+    CHECK(s != NULL);
+    HANDLE so = OpenSemaphoreW(SEMAPHORE_ALL_ACCESS, FALSE, L"titania 251 sem");
+    LONG prev = -1;
+    CHECK(so && ReleaseSemaphore(so, 1, &prev) && prev == 1);
+    SetLastError(0xdeadbeef); CHECK(!ReleaseSemaphore(s, 1, &prev) && GetLastError() == ERROR_TOO_MANY_POSTS);
+    CloseHandle(so); CloseHandle(s);
+    SetLastError(0xdeadbeef); CHECK(!pCreateSemaphoreExA(NULL, 3, 2, NULL, 0, SEMAPHORE_ALL_ACCESS) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!pCreateSemaphoreExA(NULL, 0, 0, NULL, 0, SEMAPHORE_ALL_ACCESS) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!pCreateSemaphoreExA(NULL, -1, 1, NULL, 0, SEMAPHORE_ALL_ACCESS) && GetLastError() == ERROR_INVALID_PARAMETER);
+    s = pCreateSemaphoreExA(NULL, 0x7FFFFFFF, 0x7FFFFFFF, NULL, 0, SEMAPHORE_ALL_ACCESS);
+    CHECK(s != NULL); CloseHandle(s);
+    /* GetTempPath2A: GetTempPathA's directory for a non-SYSTEM process; too small: the size with the NUL */
+    char t1[MAX_PATH], t2[MAX_PATH];
+    DWORD n1 = GetTempPathA(sizeof t1, t1), n2 = pGetTempPath2A(sizeof t2, t2);
+    CHECK(n1 && n1 == n2 && !strcmp(t1, t2) && t2[n2 - 1] == '\\');
+    CHECK(pGetTempPath2A(0, NULL) == n2 + 1 && pGetTempPath2A(n2, t2) == n2 + 1 && pGetTempPath2A(n2 + 1, t2) == n2);
+    /* GetDllDirectoryA: the length without the NUL; too small: the size with it and an emptied buffer (size 0: untouched) */
+    const char *dir = "C:\\Program Files\\titania dll dir";
+    DWORD len = (DWORD)strlen(dir);
+    char b[MAX_PATH]; WCHAR wb[MAX_PATH];
+    CHECK(SetDllDirectoryA(dir));
+    CHECK(pGetDllDirectoryA(0, NULL) == len + 1);
+    b[0] = 'A'; CHECK(pGetDllDirectoryA(0, b) == len + 1 && b[0] == 'A');
+    wb[0] = 'A'; CHECK(GetDllDirectoryW(0, wb) == len + 1 && wb[0] == 'A');
+    b[0] = 'A'; CHECK(pGetDllDirectoryA(len, b) == len + 1 && b[0] == 0);
+    CHECK(pGetDllDirectoryA(len + 1, b) == len && !strcmp(b, dir));
+    wb[0] = 'A'; CHECK(GetDllDirectoryW(len, wb) == len + 1 && wb[0] == 0);
+    CHECK(GetDllDirectoryW(len + 1, wb) == len && wb[len] == 0 && wb[0] == 'C');
+    CHECK(SetDllDirectoryA(NULL));
+    b[0] = 'A'; CHECK(pGetDllDirectoryA(sizeof b, b) == 0 && b[0] == 0);
+    b[0] = 'A'; CHECK(pGetDllDirectoryA(0, b) == 1 && b[0] == 'A');
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "gaps")) { test_gap_a_forms(); if (!fails) printf("KERNELEXT GAPS OK\n"); return fails; }
     if (argc > 2 && !strcmp(argv[1], "ctrl")) return ctrl_child(argv[2]);
     if (argc > 1 && !strcmp(argv[1], "uef-crash")) return uef_crash_child();
     if (argc > 1 && !strcmp(argv[1], "tz")) { test_time_zone_berlin(); if (!fails) printf("KERNELEXT TZ OK\n"); return fails; }

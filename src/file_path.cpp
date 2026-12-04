@@ -957,6 +957,8 @@ static WINAPI DWORD tt_GetCurrentDirectoryA(DWORD n, LPSTR buf)
 }
 static WINAPI BOOL tt_SetCurrentDirectoryA(LPCSTR p) { return u8_SetCurrentDirectory(tt::AU(p, FCP)); }
 static WINAPI DWORD tt_GetTempPathA(DWORD n, LPSTR buf) { char p[MAX_PATH * 4]; u8_GetTempPath(sizeof p, p); return copy_out_a(p, buf, n); }
+/* GetTempPath2: SYSTEM processes get C:\Windows\SystemTemp; a program's process never runs as SYSTEM */
+static WINAPI DWORD tt_GetTempPath2A(DWORD n, LPSTR buf) { return tt_GetTempPathA(n, buf); }
 static WINAPI UINT tt_GetTempFileNameA(LPCSTR dir, LPCSTR pre, UINT unique, LPSTR out)
 {
     if (!dir || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
@@ -986,7 +988,7 @@ TT_EXPORTS("kernel32", file_path, TT_X(DeleteFileA), TT_X(DeleteFileW), TT_X(Rem
     TT_X(SetFileAttributesW), TT_X(GetFileAttributesExA), TT_X(GetFileAttributesExW), TT_X(MoveFileExA), TT_X(MoveFileExW), TT_X(MoveFileA),
     TT_X(MoveFileW), TT_X(ReplaceFileA), TT_X(ReplaceFileW), TT_X(CopyFileA), TT_X(CopyFileW), TT_X(CopyFileExW), TT_X(CopyFileExA), TT_X(CopyFile2),
     TT_X(GetCurrentDirectoryA), TT_X(GetCurrentDirectoryW), TT_X(SetCurrentDirectoryA), TT_X(SetCurrentDirectoryW), TT_X(GetTempPathA),
-    TT_X(GetTempPathW), TT_X(GetTempPath2W), TT_X(GetTempFileNameA), TT_X(GetTempFileNameW), TT_X(GetWindowsDirectoryA), TT_X(GetWindowsDirectoryW),
+    TT_X(GetTempPathW), TT_X(GetTempPath2W), TT_X(GetTempPath2A), TT_X(GetTempFileNameA), TT_X(GetTempFileNameW), TT_X(GetWindowsDirectoryA), TT_X(GetWindowsDirectoryW),
     TT_X(GetSystemDirectoryA), TT_X(GetSystemDirectoryW), TT_X(GetSystemWindowsDirectoryW), TT_X(GetSystemWow64DirectoryW),
     TT_X(GetSystemWow64DirectoryA), TT_X(Wow64DisableWow64FsRedirection), TT_X(Wow64RevertWow64FsRedirection), TT_X(Wow64EnableWow64FsRedirection),
     TT_X(GetFullPathNameA), TT_X(GetFullPathNameW), TT_X(GetLongPathNameW), TT_X(GetShortPathNameW), TT_X(GetLongPathNameA), TT_X(FindFirstStreamW),

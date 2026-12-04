@@ -1615,6 +1615,9 @@ static WINAPI HANDLE tt_OpenMutexA(DWORD a, BOOL i, LPCSTR name) { return u8_Ope
 static WINAPI HANDLE tt_CreateSemaphoreA(void *sa, LONG init, LONG max, LPCSTR name) { return u8_CreateSemaphore(sa, init, max, tt::AU(name)); }
 static WINAPI HANDLE tt_OpenSemaphoreA(DWORD a, BOOL i, LPCSTR name) { return u8_OpenSemaphore(a, i, tt::AU(name)); }
 static WINAPI HANDLE tt_CreateSemaphoreExW(void *sa, LONG init, LONG max, LPCWSTR name, DWORD f, DWORD a) { (void)f; (void)a; return tt_CreateSemaphoreW(sa, init, max, name); }
+static WINAPI HANDLE tt_CreateSemaphoreExA(void *sa, LONG init, LONG max, LPCSTR name, DWORD f, DWORD a) { (void)f; (void)a; return tt_CreateSemaphoreA(sa, init, max, name); }
+/* CREATE_MUTEX_INITIAL_OWNER (1): owned by the caller */
+static WINAPI HANDLE tt_CreateMutexExA(void *sa, LPCSTR name, DWORD flags, DWORD access) { (void)access; return tt_CreateMutexA(sa, flags & 1, name); }
 /* n <= 0: ERROR_INVALID_PARAMETER, above the maximum: ERROR_TOO_MANY_POSTS; *prev is only
  * written on success */
 static WINAPI BOOL tt_ReleaseSemaphore(HANDLE h, LONG n, LONG *prev)
@@ -2672,7 +2675,7 @@ TT_EXPORTS("kernel32", sync, TT_X(TitaniaTestWaitQueued), TT_X(TitaniaTestClockS
     TT_X(CreateEventA), TT_X(CreateEventW), TT_X(CreateEventExA), TT_X(CreateEventExW), TT_X(OpenEventA), TT_X(OpenEventW),
     TT_X(SetEvent), TT_X(ResetEvent), TT_X(PulseEvent),
     TT_X(CreateMutexA), TT_X(CreateMutexW), TT_X(CreateMutexExW), TT_X(OpenMutexW), TT_X(OpenMutexA), TT_X(OpenSemaphoreA), TT_X(OpenSemaphoreW), TT_X(ReleaseMutex),
-    TT_X(CreateSemaphoreA), TT_X(CreateSemaphoreW), TT_X(CreateSemaphoreExW), TT_X(ReleaseSemaphore),
+    TT_X(CreateSemaphoreA), TT_X(CreateSemaphoreW), TT_X(CreateSemaphoreExW), TT_X(CreateSemaphoreExA), TT_X(CreateMutexExA), TT_X(ReleaseSemaphore),
     TT_X(CreateWaitableTimerW), TT_X(OpenWaitableTimerW), TT_X(OpenWaitableTimerA), TT_X(CreateWaitableTimerExW), TT_X(CreateWaitableTimerA), TT_X(CreateWaitableTimerExA), TT_X(SetWaitableTimer), TT_X(SetWaitableTimerEx), TT_X(CancelWaitableTimer),
     TT_X(InitializeCriticalSection), TT_X(InitializeCriticalSectionAndSpinCount), TT_X(InitializeCriticalSectionEx),
     TT_X(DeleteCriticalSection), TT_X(EnterCriticalSection), TT_X(LeaveCriticalSection), TT_X(TryEnterCriticalSection),
