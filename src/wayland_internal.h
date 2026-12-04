@@ -70,6 +70,7 @@ struct tt_wl_window {
     struct wp_tearing_control_v1 *tearing;
     struct wp_linux_drm_syncobj_surface_v1 *syncobj = NULL;   /* explicit sync for other processes' frames on vk_surface */
     int local_presenters = 0;   /* Vulkan surfaces and GL on vk_surface: they own its syncobj object */
+    int wsi_surfaces = 0;       /* Vulkan surfaces on vk_surface: their WSI (Mesa) owns its fifo, commit timer and tearing objects */
     struct dmabuf_fb *content_fb = NULL;   /* linux-dmabuf feedback for vk_surface (frames of other processes) */
     struct wl_buffer *bg;
     int app_w, app_h;       /* client size as the application sees it */

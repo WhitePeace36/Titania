@@ -145,6 +145,15 @@ static int owner_present(HWND hwnd, struct owner_vk *o, int frame)   /* frame 0:
         caps.currentExtent, 1, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL,
         caps.currentTransform, VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, VK_PRESENT_MODE_FIFO_KHR, VK_TRUE, VK_NULL_HANDLE };
     if (caps.maxImageCount && sw.minImageCount > caps.maxImageCount) sw.minImageCount = caps.maxImageCount;
+    /* VKCLEAR_OWNER_IMMEDIATE=1: the owner's swapchain is IMMEDIATE, so Mesa's WSI puts its
+     * wp_tearing_control_v1 on the window's content surface (bug 266: with TITANIA_ALLOW_TEARING the
+     * other process's frames on it added Titania's own, tearing_control_exists) */
+    if (getenv("VKCLEAR_OWNER_IMMEDIATE")) {
+        LOAD(inst, vkGetPhysicalDeviceSurfacePresentModesKHR);
+        uint32_t nm = 8; VkPresentModeKHR modes[8]; vkGetPhysicalDeviceSurfacePresentModesKHR(pd, o->surf, &nm, modes);
+        for (uint32_t i = 0; i < nm; i++) if (modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) sw.presentMode = modes[i];
+        printf("owner: present mode %d\n", sw.presentMode);
+    }
     CHECK(vkCreateSwapchainKHR(o->dev, &sw, NULL, &o->chain));
     uint32_t ni = 8; VkImage imgs[8]; vkGetSwapchainImagesKHR(o->dev, o->chain, &ni, imgs);
     VkCommandPoolCreateInfo pci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, 0, qi };

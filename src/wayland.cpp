@@ -211,6 +211,10 @@ void tt_wl::pace_attach(struct tt_wl_window *ww)
     if (!wl.presentation) return;
     if (wl.fifo_mgr && ((wl.pace_modes & TT_PACE_FIFO) || wl.pace_track)) ww->fifo = wp_fifo_manager_v1_get_fifo(wl.fifo_mgr, ww->surface);
     if (wl.timing_mgr && ((wl.pace_modes & TT_PACE_TIME) || wl.pace_track)) ww->timer = wp_commit_timing_manager_v1_get_timer(wl.timing_mgr, ww->surface);
+    /* the toplevel surface only, never the content surface a Vulkan WSI presents on (one of each per surface) */
+    if (ww->fifo || ww->timer)
+        TT_TRACE("wayland: pacing objects on toplevel wl_surface@%u: wp_fifo_v1@%u wp_commit_timer_v1@%u\n", wl_proxy_get_id((struct wl_proxy *)ww->surface),
+                 ww->fifo ? wl_proxy_get_id((struct wl_proxy *)ww->fifo) : 0, ww->timer ? wl_proxy_get_id((struct wl_proxy *)ww->timer) : 0);
 }
 void tt_wl::pace_detach(struct tt_wl_window *ww)
 {
@@ -484,8 +488,15 @@ static void *event_thread(void *p)
     int err = wl_display_get_error(wl.display);
     const struct wl_interface *pi = NULL;
     uint32_t pid = 0, code = err == EPROTO ? wl_display_get_protocol_error(wl.display, &pi, &pid) : 0;
+    /* the one-object-per-surface errors (bug 266): name the rule, the cause is a second presenter on a surface */
+    const char *hint = "";
+    if (err == EPROTO && pi && code == 0) {
+        if (pi == &wp_fifo_manager_v1_interface) hint = " (already_exists: a second wp_fifo_v1 on one wl_surface)";
+        else if (pi == &wp_commit_timing_manager_v1_interface) hint = " (commit_timer_exists: a second wp_commit_timer_v1 on one wl_surface)";
+        else if (pi == &wp_tearing_control_manager_v1_interface) hint = " (tearing_control_exists: a second wp_tearing_control_v1 on one wl_surface)";
+    }
     if (err == EPROTO)
-        tt_log("Wayland connection lost: protocol error %u on %s@%u\n", code, pi ? pi->name : "(unknown)", pid);
+        tt_log("Wayland connection lost: protocol error %u on %s@%u%s\n", code, pi ? pi->name : "(unknown)", pid, hint);
     else if (err)
         tt_log("Wayland connection lost: %s\n", strerror(err));
     else

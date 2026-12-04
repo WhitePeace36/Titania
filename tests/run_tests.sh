@@ -845,6 +845,9 @@ remote_tests() {
     remote_test "remote swapchain: a presenter with wrong explicit-sync messages; DRM syncobj helpers" misuse $rs
     remote_test "remote swapchain: the presenter dies with frames in flight, a second one presents" crash $rs
     remote_test "remote swapchain: the owner presents into the window itself (frames come back, the connection stays), then not any more" local $rs
+    # bug 266: the owner's swapchain IMMEDIATE (Mesa's tearing control on the surface) and TITANIA_ALLOW_TEARING:
+    # the other process's frames on it (no linux-drm-syncobj) added Titania's tearing control too (tearing_control_exists)
+    remote_test "remote swapchain: the owner presents IMMEDIATE itself, TITANIA_ALLOW_TEARING=1: no second tearing control (bug 266)" local $rs TITANIA_ALLOW_TEARING=1 VKCLEAR_OWNER_IMMEDIATE=1
     remote_test "remote swapchain: the owner starts presenting into the window itself: VK_SUBOPTIMAL_KHR with explicit sync, the new swapchain works" appear any
     remote_test "remote swapchain: the owner stops presenting into the window itself: VK_SUBOPTIMAL_KHR, the new swapchain has explicit sync" leave $rs
     remote_test "remote swapchain: an image acquired before the last one is presented, three images, the owner's surface never commits: no acquire hangs" ahead any

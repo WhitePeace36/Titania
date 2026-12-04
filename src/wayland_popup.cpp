@@ -533,10 +533,14 @@ void tt_wl::ensure_vk_surface(struct tt_wl_window *ww)
  * connection, so a Vulkan surface drops ours. Under the lock. */
 void tt_wl::own_tearing(struct tt_wl_window *ww, bool mine)
 {
-    if (mine && !ww->tearing && wl.allow_tearing) {
+    /* not while a Vulkan surface is on it either: frames of another process (wayland_foreign.cpp)
+     * on a window whose own swapchain is IMMEDIATE would add the second object (bug 266) */
+    if (mine && !ww->tearing && wl.allow_tearing && wl.tearing_mgr && !ww->wsi_surfaces) {
         ww->tearing = wp_tearing_control_manager_v1_get_tearing_control(wl.tearing_mgr, ww->vk_surface);
         wp_tearing_control_v1_set_presentation_hint(ww->tearing, WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC);
+        TT_TRACE("wayland: wp_tearing_control_v1@%u (async) on content surface wl_surface@%u\n", wl_proxy_get_id((struct wl_proxy *)ww->tearing), wl_proxy_get_id((struct wl_proxy *)ww->vk_surface));
     } else if (!mine && ww->tearing) {
+        TT_TRACE("wayland: wp_tearing_control_v1@%u on wl_surface@%u destroyed: a Vulkan WSI owns the surface\n", wl_proxy_get_id((struct wl_proxy *)ww->tearing), wl_proxy_get_id((struct wl_proxy *)ww->vk_surface));
         wp_tearing_control_v1_destroy(ww->tearing);   /* the hint reverts to vsync until the WSI sets its own */
         ww->tearing = NULL;
     }
@@ -580,6 +584,7 @@ static void *content_surface(struct tt_wl_window *ww, void **display, bool wsi)
     if (!ww || !wl.ok) return NULL;
     tt_wl_lock();
     ensure_vk_surface(ww);
+    if (wsi) ww->wsi_surfaces++;   /* before own_tearing: the WSI owns fifo, commit timer and tearing control on it now */
     own_tearing(ww, !wsi);
     content_type_swapchain(ww);
     /* a presenter of our own on the content surface: the surface's one syncobj object is its to
@@ -601,6 +606,7 @@ void tt_wl_vulkan_surface_gone(struct tt_wl_window *ww)
     if (!ww) return;
     tt_wl_lock();
     if (ww->local_presenters > 0) ww->local_presenters--;
+    if (ww->wsi_surfaces > 0) ww->wsi_surfaces--;
     tt_wl_unlock();
 }
 
