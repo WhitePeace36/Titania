@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include "abi32.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (wsa %d, err %lu)\n", __LINE__, #c, WSAGetLastError(), GetLastError()); fails++; } } while (0)
@@ -394,7 +395,7 @@ static void winsock_extras(void)
 #define FN(mod, ret, name, args) ret (WINAPI *p_##name) args = (void *)GetProcAddress(mod, #name); CHECK(p_##name != NULL)
     FN(w, ULONG, inet_network, (const char *));
     FN(w, void *, getnetbyname, (const char *));
-    FN(w, void, s_perror, (const char *, void *));
+    FN(w, void, s_perror, (const char *));
     FN(w, SOCKET, rresvport, (int *));
     FN(w, SOCKET, rcmd, (char **, USHORT, const char *, const char *, const char *, int *));
     FN(w, int, sethostname, (const char *, int));
@@ -413,7 +414,17 @@ static void winsock_extras(void)
     CHECK(p_inet_network("1.2.3.4") == 0x01020304);   /* host byte order */
     CHECK(p_inet_network("not an address") == INADDR_NONE);
     CHECK(p_getnetbyname("loopback") == NULL && WSAGetLastError() == WSANO_DATA);
-    WSASetLastError(WSAEWOULDBLOCK); p_s_perror("sockmsg s_perror test", NULL);
+    WSASetLastError(WSAEWOULDBLOCK); p_s_perror("sockmsg s_perror test");
+    p_s_perror(NULL);   /* no message */
+#ifdef __i386__
+    /* stdcall with one argument (Wine's spec); bug: it took two and popped 8 bytes, moving the caller's esp by 4 */
+    {
+        unsigned a[1] = { (unsigned)(uintptr_t)"sockmsg s_perror esp" };
+        CHECK(abi32_esp_drift((const void *)p_s_perror, a, 1, 0, NULL) == 0);
+        a[0] = 0;
+        CHECK(abi32_esp_drift((const void *)p_s_perror, a, 1, 0, NULL) == 0);
+    }
+#endif
     int port = 0;
     SOCKET rs = p_rresvport(&port);
     CHECK((rs != INVALID_SOCKET && port >= 512 && port < 1024) || (rs == INVALID_SOCKET && WSAGetLastError() == WSAEACCES));

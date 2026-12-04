@@ -204,9 +204,8 @@ static WINAPI int tt_ws1_setsockopt(SOCKET h, int level, int opt, const char *va
 static WINAPI int tt_ws1_getsockopt(SOCKET h, int level, int opt, char *val, int *len) { return tt_getsockopt(h, level, ws1_ip_option(level, opt), val, len); }
 static WINAPI ULONG tt_inet_network(const char *s) { ULONG a = s ? tt_inet_addr(s) : 0xFFFFFFFFu; return a == 0xFFFFFFFFu ? a : __builtin_bswap32(a); }
 static WINAPI void *tt_getnetbyname(const char *name) { set_wsa(name ? WSANO_DATA : WSAEFAULT); return nullptr; }   /* Windows has no networks database */
-static WINAPI void tt_s_perror(const char *msg, void *unused)
+static WINAPI void tt_s_perror(const char *msg)   /* one argument (Wine's spec): with two it popped 8 bytes on i386 */
 {
-    (void)unused;
     fprintf(stderr, "%s: Winsock error %d\n", msg ? msg : "", wsa_error);
 }
 static WINAPI SOCKET tt_rresvport(int *port)
