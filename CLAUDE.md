@@ -31,12 +31,17 @@ comment of a `src/` file says what it holds). Testing detail: `docs/arch/testing
 - Hot paths: no STL in lock or thunk paths; route rare SysV slow paths out of `ms_abi` functions through small
   `noinline` trampolines (xmm6-15 spills).
 - COM interfaces Titania calls on app objects must not be in an anonymous namespace.
-- 16-byte alignment: Windows callers (inline hooks, packers, i386 code) do not guarantee 16-byte stack alignment
-  or 16-byte-aligned caller buffers. C/C++ builds use `-mincoming-stack-boundary=3` (x64) / `=2` (i386); any
-  hand-written assembly stub (`*.S` or `__asm__`) that calls C/host code or uses `movaps`/`movdqa`/`fxsave`/`fxrstor`
-  must realign the stack (`andq $-16, %rsp` / `andl $-16, %esp`), never call host `.so` functions directly from PE
-  code without an aligned frame, and use unaligned loads/stores (or a bounce buffer for `fxsave`/`fxrstor`) on
-  caller-supplied pointers (except hardware-required 16-byte atomics like `SLIST_HEADER`).
+- Alignment (ABI, stack, buffers):
+  - Stack & SIMD: Windows callers (inline hooks, packers, i386 code) do not guarantee 16-byte stack alignment.
+    C/C++ builds use `-mincoming-stack-boundary=3` (x64) / `=2` (i386); any hand-written assembly (`*.S`, `__asm__`)
+    that calls C/host code or uses `movaps`/`movdqa`/`fxsave`/`fxrstor` must align the stack (`andq $-16, %rsp` /
+    `andl $-16, %esp`), and never call host `.so` functions directly from PE code without an aligned frame.
+  - Caller buffers: never assume alignment on caller-supplied pointers or packed PE/wire structs — use `memcpy`,
+    unaligned loads/stores, or an aligned bounce buffer for `fxsave`/`fxrstor` (except hardware-required 16-byte
+    atomics like `SLIST_HEADER`).
+  - Struct ABI (i386 vs x64): Windows i386 aligns 64-bit fields (`INT64`/`UINT64`/`double`) to 8 bytes while Linux
+    i386 SysV aligns them to 4 — mark them `alignas(8)` (or `#pragma pack` where Windows packs) and pin sizes/offsets
+    with `static_assert` for both architectures.
 
 ## Threads
 - Threads without a TEB never call TEB-touching functions (`SetLastError` etc.).
