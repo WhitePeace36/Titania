@@ -239,7 +239,8 @@ static void cmd_hooks(int on)
     static const struct { const char *dll, *fn; } hooks[] = {
         { "kernel32.dll", "TitaniaRegionTest" }, { "kernel32.dll", "TitaniaTestWaitQueued" }, { "user32.dll", "TitaniaInjectKey" },
         { "user32.dll", "TitaniaWlTestHints" }, { "dwmapi.dll", "TitaniaVblankTest" }, { "ole32.dll", "TitaniaInjectDrag" },
-        { "imm32.dll", "TitaniaInjectIme" }, { "dcomp.dll", "TitaniaDcompTest" } };
+        { "imm32.dll", "TitaniaInjectIme" }, { "dcomp.dll", "TitaniaDcompTest" },
+        { "dinput8.dll", "TitaniaDinputTest" } };
     for (size_t i = 0; i < sizeof hooks / sizeof hooks[0]; i++) {
         HMODULE m = LoadLibraryA(hooks[i].dll);
         CHECK(m != NULL);

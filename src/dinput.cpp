@@ -255,6 +255,9 @@ DWORD instance_of(DWORD type) { return (type >> 8) & 0xFFFF; }
 
 struct Effect;
 struct Device;
+/* lock order: the joystick lock (xi.lock, src/xinput.cpp) before di_lock. The input thread calls on_joy_event with
+ * the joystick lock held and it takes di_lock, so no tt_joy_* call (they take the joystick lock) may be made with
+ * di_lock held: read the controller first, then lock and store (Acquire froze the game and every pad, audit 10.9) */
 pthread_mutex_t di_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<Device *> acquired;               /* devices receiving input; di_lock */
 BYTE g_keys[256];                             /* current DIK states */
@@ -532,6 +535,16 @@ HRESULT Device::check_input_lost()
 }
 
 /* joystick events from the input thread (joystick lock held; takes di_lock) */
+/* test hook (TITANIA_TEST_HOOKS=1, dinput.exe gap): a joystick Acquire between its controller read and di_lock sets
+ * *gap to 1 and waits (at most 10 s) until the test sets 2, so the test can unplug the pad in that window */
+volatile LONG *test_gap;
+void test_acquire_gap()
+{
+    volatile LONG *g = __atomic_load_n(&test_gap, __ATOMIC_ACQUIRE);
+    if (!g) return;
+    __atomic_store_n(g, 1, __ATOMIC_RELEASE);
+    for (int t = 0; t < 10000 && __atomic_load_n(g, __ATOMIC_ACQUIRE) != 2; t++) usleep(1000);
+}
 void on_joy_event(void *, uint32_t id, int type, int code, int value)
 {
     pthread_mutex_lock(&di_lock);
@@ -641,7 +654,13 @@ public:
         DWORD sz = c->dwSize;
         memset(c, 0, sz);
         c->dwSize = sz;
-        bool attached = v_->d.kind != JOY || tt_joy_info_of(v_->d.joy_id, &v_->d.info);
+        bool attached = true;
+        if (v_->d.kind == JOY) {                         /* read outside di_lock (lock order), stored under it; a racing Acquire
+                                                            may store an older copy: same id = same device (never reused) */
+            tt_joy_info ji;
+            attached = tt_joy_info_of(v_->d.joy_id, &ji);
+            if (attached) { pthread_mutex_lock(&di_lock); v_->d.info = ji; pthread_mutex_unlock(&di_lock); }
+        }
         c->dwFlags = attached ? (DWORD)DIDC_ATTACHED : 0u;
         if (v_->d.ff) c->dwFlags |= DIDC_FORCEFEEDBACK | DIDC_FFATTACK | DIDC_FFFADE | DIDC_SATURATION | DIDC_POSNEGCOEFFICIENTS |
                                     DIDC_POSNEGSATURATION | DIDC_DEADBAND | DIDC_STARTDELAY;
@@ -700,6 +719,8 @@ public:
         if (id >> 16) return DIERR_UNSUPPORTED;               /* real GUIDs: vendor properties */
         HRESULT hr;
         Device *dv = v_;
+        DIPROPGUIDANDPATH_ *gp = nullptr;                       /* filled after di_lock: tt_joy_hid_path may rescan sysfs */
+        tt_joy_info gp_info;
         pthread_mutex_lock(&di_lock);
         int i = -2;
         switch (id) {
@@ -760,11 +781,9 @@ public:
             i = prop_target(h, sizeof(DIPROPGUIDANDPATH_), &hr);
             if (hr) break;
             if (i >= 0 || dv->d.kind != JOY) { hr = DIERR_UNSUPPORTED; break; }
-            DIPROPGUIDANDPATH_ *p = (DIPROPGUIDANDPATH_ *)h;
-            p->guidClass = GUID_DEVCLASS_HIDCLASS;
-            char path[200];
-            tt_joy_hid_path(&dv->d.info, path, sizeof path);
-            copy_name(p->wszPath, path, 260);
+            gp = (DIPROPGUIDANDPATH_ *)h;
+            gp->guidClass = GUID_DEVCLASS_HIDCLASS;
+            gp_info = dv->d.info;
             break;
         }
         case DIPROP_APPDATA: {
@@ -778,6 +797,11 @@ public:
         default: hr = DIERR_UNSUPPORTED;
         }
         pthread_mutex_unlock(&di_lock);
+        if (gp) {
+            char path[200];
+            tt_joy_hid_path(&gp_info, path, sizeof path);
+            copy_name(gp->wszPath, path, 260);
+        }
         return hr;
     }
     HRESULT WINAPI SetProperty(const GUID *g, const DIPROPHEADER_ *h) override
@@ -875,13 +899,17 @@ public:
     HRESULT WINAPI Acquire() override
     {
         Device *dv = v_;
+        tt_joy_info ji;                                        /* before di_lock: the lock order (see di_lock) */
+        bool present = dv->d.kind != JOY || tt_joy_info_of(dv->d.joy_id, &ji);
+        if (dv->d.kind == JOY) test_acquire_gap();
         pthread_mutex_lock(&di_lock);
         HRESULT hr = DI_OK;
         if (dv->is_acquired) hr = DI_NOEFFECT;
         else if (!dv->have_format) hr = DIERR_INVALIDPARAM;
         else if ((dv->coop & DISCL_FOREGROUND) && tt_user_active_window() != dv->hwnd) hr = DIERR_OTHERAPPHASPRIO;
-        else if (dv->d.kind == JOY && !tt_joy_info_of(dv->d.joy_id, &dv->d.info)) hr = dv->version >= 0x800 ? DIERR_UNPLUGGED : DIERR_INPUTLOST;
+        else if (!present) hr = dv->version >= 0x800 ? DIERR_UNPLUGGED : DIERR_INPUTLOST;
         else {
+            if (dv->d.kind == JOY) dv->d.info = ji;
             if (dv->coop & DISCL_EXCLUSIVE)
                 for (Device *o : acquired)
                     if (o != dv && (o->coop & DISCL_EXCLUSIVE) && o->d.kind == dv->d.kind && o->d.joy_id == dv->d.joy_id) { hr = DIERR_OTHERAPPHASPRIO; break; }
@@ -911,6 +939,14 @@ public:
                     } else if (o.type & DIDFT_BUTTON) dv->put((int)i, tt_joy_bit(keys, o.src) ? 0x80 : 0, false);
                 }
                 dv->buffer_size = bs; dv->notify = n;
+                pthread_mutex_unlock(&di_lock);
+            } else {
+                /* unplugged after the read above, before the device was in `acquired`: its removal notice found it
+                 * not listening. close_device notifies and removes the pad in one joystick-lock hold, so either this
+                 * read fails or the notice came after the push and set lost. Reported like an unplug right after
+                 * Acquire: DIERR_INPUTLOST once, then not acquired. */
+                pthread_mutex_lock(&di_lock);
+                if (dv->is_acquired) dv->lost = true;
                 pthread_mutex_unlock(&di_lock);
             }
         }
@@ -2142,8 +2178,16 @@ static WINAPI HRESULT tt_di_DllGetClassObject(const GUID *clsid, const GUID *iid
     return ((gco_t)tt_builtin_lookup("ole32", "CoGetClassObject"))(clsid, 1 /* CLSCTX_INPROC_SERVER */, nullptr, iid, out);
 }
 static WINAPI HRESULT tt_di_DllRegisterServer(void) { return S_OK; }
+/* test hook (TITANIA_TEST_HOOKS=1): gap: see test_acquire_gap, NULL turns it off; FALSE without test hooks */
+static WINAPI BOOL tt_TitaniaDinputTest(volatile LONG *gap)
+{
+    const char *e = getenv("TITANIA_TEST_HOOKS");
+    if (!e || e[0] != '1') return FALSE;
+    __atomic_store_n(&test_gap, gap, __ATOMIC_RELEASE);
+    return TRUE;
+}
 
-TT_EXPORTS("dinput8", dinput8, TT_X(DirectInput8Create), TT_X(GetdfDIJoystick), { "DllCanUnloadNow", (void *)tt_di_DllCanUnloadNow },
+TT_EXPORTS("dinput8", dinput8, TT_X(DirectInput8Create), TT_X(GetdfDIJoystick), TT_X(TitaniaDinputTest), { "DllCanUnloadNow", (void *)tt_di_DllCanUnloadNow },
     { "DllGetClassObject", (void *)tt_di_DllGetClassObject }, { "DllRegisterServer", (void *)tt_di_DllRegisterServer },
     { "DllUnregisterServer", (void *)tt_di_DllRegisterServer })
 TT_EXPORTS("dinput", dinput, TT_X(DirectInputCreateA), TT_X(DirectInputCreateW), TT_X(DirectInputCreateEx),

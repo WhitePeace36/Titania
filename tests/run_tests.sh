@@ -691,6 +691,8 @@ run "xusb (XUSB interface of XInput pads: enumeration, containers, IOCTL_XUSB_*,
 rm -rf "$XUSBDIR"
 JOYDIR=$(mktemp -d)
 run "dinput (DirectInput 8/7: keyboard and mouse via SendInput, a synthetic flight stick, force feedback)" "DINPUT OK" sh -c "FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_joy.py $JOYDIR & TITANIA_STRICT=1 TITANIA_INPUT_DIR=$JOYDIR ../titania dinput.exe; wait"
+run "dinput stress (Acquire/Unacquire/Poll/GetDeviceState on 4 threads while the stick streams and unplugs: no lock-order deadlock)" "DINPUT STRESS OK" sh -c "FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_joy.py $JOYDIR stress & TITANIA_STRICT=1 TITANIA_INPUT_DIR=$JOYDIR ../titania dinput.exe stress; R=\$?; wait; exit \$R"
+run "dinput gap (the pad unplugs between Acquire's controller read and its lock: DIERR_INPUTLOST, not frozen data)" "DINPUT GAP OK" sh -c "FAKE_PAD_32=$PAD32 python3 -I ../../tests/fake_joy.py $JOYDIR stress & TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_INPUT_DIR=$JOYDIR ../titania dinput.exe gap; R=\$?; wait; exit \$R"
 rm -rf "$JOYDIR"
 HIDDIR=$(mktemp -d)
 run "hid (setupapi/cfgmgr32 device tree, hid.dll HidD/HidP, report I/O, hotplug notifications)" "HID OK" sh -c ": >../fake-hid.log; python3 -I ../../tests/fake_hid.py $HIDDIR 60 >../fake-hid.log 2>&1 & i=0; until grep -q 'FAKE HID READY' ../fake-hid.log || [ \$i -ge 200 ]; do sleep 0.1; i=\$((i+1)); done; TITANIA_STRICT=1 TITANIA_JOYSTICK=0 TITANIA_HID_ROOT=$HIDDIR ../titania hid.exe; wait"

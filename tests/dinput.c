@@ -738,9 +738,194 @@ static void test_device_class(void)
     CoUninitialize();
 }
 
-int main(void)
+/* ---- stress (dinput.exe stress, tests/fake_joy.py DIR stress): Acquire, Unacquire, Poll, GetDeviceState and
+ * GetDeviceData on four threads while the stick streams events, then its unplug. Acquire held di_lock while it
+ * read the controller (joystick lock) and the input thread holds the joystick lock while dinput's listener takes
+ * di_lock: the game and every pad froze (audit 10.9). A watchdog fails the run instead of hanging. ---- */
+#define STRESS_THREADS 4
+#define STRESS_ITER 5000
+static IDirectInputDevice8A *stress_dev[2];
+static volatile LONG stress_past_iter, stress_unplugged, stress_bad, stress_moves, stress_done;
+static void stress_bad_hr(const char *what, HRESULT hr)
+{
+    if (InterlockedIncrement(&stress_bad) <= 10) printf("FAIL stress: %s = %#lx\n", what, (unsigned long)hr);
+}
+static DWORD WINAPI stress_thread(void *arg)
+{
+    int k = (int)(INT_PTR)arg;
+    IDirectInputDevice8A *j = stress_dev[k & 1];
+    LONG last_x = -1;
+    DWORD deadline = GetTickCount() + 15000;
+    for (int i = 0;; i++) {
+        if (i == STRESS_ITER) InterlockedIncrement(&stress_past_iter);
+        if (i >= STRESS_ITER && stress_unplugged) break;
+        if ((LONG)(GetTickCount() - deadline) > 0) { stress_bad_hr("no unplug within 15 s, Acquire", 0); break; }
+        HRESULT hr = IDirectInputDevice8_Acquire(j);
+        if (hr == DIERR_UNPLUGGED) InterlockedExchange(&stress_unplugged, 1);
+        else if (hr != DI_OK && hr != DI_NOEFFECT) stress_bad_hr("Acquire", hr);
+        hr = IDirectInputDevice8_Poll(j);
+        if (hr != DI_OK && hr != DI_NOEFFECT && hr != DIERR_NOTACQUIRED && hr != DIERR_INPUTLOST) stress_bad_hr("Poll", hr);
+        DIJOYSTATE2 st;
+        memset(&st, 0xCC, sizeof st);
+        hr = IDirectInputDevice8_GetDeviceState(j, sizeof st, &st);
+        if (hr == DI_OK) {
+            if (st.lX < 0 || st.lX > 65535 || (st.rgbButtons[0] & 0x7F) || (st.rgdwPOV[0] != (DWORD)-1 && st.rgdwPOV[0] >= 36000)) stress_bad_hr("GetDeviceState value", (HRESULT)st.lX);
+            if (st.lX != last_x) { if (last_x >= 0) InterlockedIncrement(&stress_moves); last_x = st.lX; }
+        } else if (hr != DIERR_NOTACQUIRED && hr != DIERR_INPUTLOST) stress_bad_hr("GetDeviceState", hr);
+        DIDEVICEOBJECTDATA od[8]; DWORD n = 8;
+        hr = IDirectInputDevice8_GetDeviceData(j, sizeof od[0], od, &n, 0);
+        if (hr == DI_OK || hr == DI_BUFFEROVERFLOW) { if (n > 8) stress_bad_hr("GetDeviceData count", (HRESULT)n); }
+        else if (hr != DIERR_NOTACQUIRED && hr != DIERR_INPUTLOST) stress_bad_hr("GetDeviceData", hr);
+        if (!(i & 63)) {
+            DIDEVCAPS caps = { sizeof caps };
+            hr = IDirectInputDevice8_GetCapabilities(j, &caps);
+            if (hr != DI_OK) stress_bad_hr("GetCapabilities", hr);
+        }
+        hr = IDirectInputDevice8_Unacquire(j);
+        if (hr != DI_OK && hr != DI_NOEFFECT) stress_bad_hr("Unacquire", hr);
+    }
+    InterlockedIncrement(&stress_done);
+    return 0;
+}
+static int test_stress(void)
+{
+    const char *indir = getenv("TITANIA_INPUT_DIR");
+    if (!indir) { printf("FAIL: stress needs TITANIA_INPUT_DIR\n"); return 1; }
+    char stop[MAX_PATH];
+    snprintf(stop, sizeof stop, "Z:%s/stop", indir);
+    for (char *p = stop; *p; p++) if (*p == '/') *p = '\\';
+    IDirectInput8A *di = NULL;
+    CHECK_HR(DirectInput8Create(inst, DIRECTINPUT_VERSION, &IID_IDirectInput8A, (void **)&di, NULL), DI_OK);
+    if (!di) return 1;
+    enum_joy = 0;
+    for (int t = 0; t < 60 && !enum_joy; t++) {
+        IDirectInput8_EnumDevices(di, DI8DEVCLASS_GAMECTRL, count_devices, NULL, DIEDFL_ATTACHEDONLY);
+        if (!enum_joy) Sleep(100);
+    }
+    CHECK(enum_joy == 1);
+    if (!enum_joy) return 1;
+    for (int d = 0; d < 2; d++) {
+        CHECK_HR(IDirectInput8_CreateDevice(di, &joy_guid, &stress_dev[d], NULL), DI_OK);
+        if (!stress_dev[d]) return 1;
+        CHECK_HR(IDirectInputDevice8_SetDataFormat(stress_dev[d], &c_dfDIJoystick2), DI_OK);
+        DIPROPDWORD bs = { { sizeof bs, sizeof(DIPROPHEADER), 0, DIPH_DEVICE }, 4 };   /* small: overflows too */
+        CHECK_HR(IDirectInputDevice8_SetProperty(stress_dev[d], DIPROP_BUFFERSIZE, &bs.diph), DI_OK);
+    }
+    HANDLE th[STRESS_THREADS];
+    for (int k = 0; k < STRESS_THREADS; k++) th[k] = CreateThread(NULL, 0, stress_thread, (void *)(INT_PTR)k, 0, NULL);
+    DWORD start = GetTickCount();
+    int stopped = 0;
+    while (WaitForMultipleObjects(STRESS_THREADS, th, TRUE, 50) == WAIT_TIMEOUT) {
+        if (!stopped && stress_past_iter == STRESS_THREADS) {     /* everyone did its share under streaming: unplug */
+            HANDLE f = CreateFileA(stop, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+            CHECK(f != INVALID_HANDLE_VALUE);
+            if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+            stopped = 1;
+        }
+        if (GetTickCount() - start > 20000) {                       /* the watchdog: a deadlock never returns */
+            printf("FAIL stress: threads hang (deadlock) after %lu ms; %ld/%d past %d iterations, %ld done\n",
+                   (unsigned long)(GetTickCount() - start), stress_past_iter, STRESS_THREADS, STRESS_ITER, stress_done);
+            fflush(stdout);
+            TerminateProcess(GetCurrentProcess(), 3);
+        }
+    }
+    CHECK(stress_bad == 0);
+    CHECK(stress_unplugged);
+    CHECK(stress_moves > 10);                                         /* events really arrived during the run */
+    printf("stress: %d x %d iterations, %ld position changes, %lu ms\n", STRESS_THREADS, STRESS_ITER, stress_moves, (unsigned long)(GetTickCount() - start));
+    for (int d = 0; d < 2; d++) {                                     /* gone: not attached, cannot be acquired */
+        DIDEVCAPS caps = { sizeof caps };
+        CHECK_HR(IDirectInputDevice8_GetCapabilities(stress_dev[d], &caps), DI_OK);
+        CHECK(!(caps.dwFlags & DIDC_ATTACHED));
+        CHECK_HR(IDirectInputDevice8_Acquire(stress_dev[d]), DIERR_UNPLUGGED);
+        DIJOYSTATE2 st;
+        CHECK_HR(IDirectInputDevice8_GetDeviceState(stress_dev[d], sizeof st, &st), DIERR_NOTACQUIRED);
+        IDirectInputDevice8_Release(stress_dev[d]);
+    }
+    for (int k = 0; k < STRESS_THREADS; k++) CloseHandle(th[k]);
+    IDirectInput8_Release(di);
+    DeleteFileA(stop);
+    if (!fails) printf("DINPUT STRESS OK\n");
+    return fails;
+}
+/* ---- gap (dinput.exe gap, TITANIA_TEST_HOOKS=1, tests/fake_joy.py DIR stress): the pad unplugs after Acquire read
+ * it and before Acquire took di_lock and joined the listening devices. Its removal notice found the device not
+ * listening: Acquire returned DI_OK and GetDeviceState DI_OK with frozen data forever (review of audit 10.9's fix). ---- */
+static IDirectInputDevice8A *gap_dev;
+static volatile HRESULT gap_hr = 0x7fffffff;
+static DWORD WINAPI gap_thread(void *arg) { (void)arg; gap_hr = IDirectInputDevice8_Acquire(gap_dev); return 0; }
+static int test_gap(void)
+{
+    const char *indir = getenv("TITANIA_INPUT_DIR");
+    if (!indir) { printf("FAIL: gap needs TITANIA_INPUT_DIR\n"); return 1; }
+    char stop[MAX_PATH];
+    snprintf(stop, sizeof stop, "Z:%s/stop", indir);
+    for (char *p = stop; *p; p++) if (*p == '/') *p = '\\';
+    typedef BOOL (WINAPI *hook_t)(volatile LONG *);
+    IDirectInput8A *di = NULL;
+    CHECK_HR(DirectInput8Create(inst, DIRECTINPUT_VERSION, &IID_IDirectInput8A, (void **)&di, NULL), DI_OK);
+    if (!di) return 1;
+    hook_t hook = (hook_t)GetProcAddress(GetModuleHandleA("dinput8.dll"), "TitaniaDinputTest");
+    CHECK(hook != NULL);
+    if (!hook) return 1;
+    enum_joy = 0;
+    for (int t = 0; t < 60 && !enum_joy; t++) {
+        IDirectInput8_EnumDevices(di, DI8DEVCLASS_GAMECTRL, count_devices, NULL, DIEDFL_ATTACHEDONLY);
+        if (!enum_joy) Sleep(100);
+    }
+    CHECK(enum_joy == 1);
+    if (!enum_joy) return 1;
+    IDirectInputDevice8A *other = NULL;                               /* watches for the unplug */
+    CHECK_HR(IDirectInput8_CreateDevice(di, &joy_guid, &gap_dev, NULL), DI_OK);
+    CHECK_HR(IDirectInput8_CreateDevice(di, &joy_guid, &other, NULL), DI_OK);
+    if (!gap_dev || !other) return 1;
+    CHECK_HR(IDirectInputDevice8_SetDataFormat(gap_dev, &c_dfDIJoystick2), DI_OK);
+    /* the hook off: an ordinary Acquire/Unacquire on the attached pad */
+    CHECK_HR(IDirectInputDevice8_Acquire(gap_dev), DI_OK);
+    CHECK_HR(IDirectInputDevice8_Unacquire(gap_dev), DI_OK);
+    volatile LONG gap = 0;
+    CHECK(hook(&gap));
+    HANDLE th = CreateThread(NULL, 0, gap_thread, NULL, 0, NULL);
+    for (int t = 0; t < 500 && gap != 1; t++) Sleep(10);              /* Acquire read the pad and waits */
+    CHECK(gap == 1);
+    HANDLE f = CreateFileA(stop, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);   /* fake_joy.py unplugs */
+    CHECK(f != INVALID_HANDLE_VALUE);
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    int gone = 0;
+    for (int t = 0; t < 500 && !gone; t++) {
+        DIDEVCAPS caps = { sizeof caps };
+        gone = IDirectInputDevice8_GetCapabilities(other, &caps) == DI_OK && !(caps.dwFlags & DIDC_ATTACHED);
+        if (!gone) Sleep(10);
+    }
+    CHECK(gone);
+    gap = 2;
+    CHECK(hook(NULL));
+    if (WaitForSingleObject(th, 15000) != WAIT_OBJECT_0) {            /* the watchdog */
+        printf("FAIL gap: Acquire hangs\n"); fflush(stdout); TerminateProcess(GetCurrentProcess(), 3);
+    }
+    CloseHandle(th);
+    CHECK(gap_hr == DI_OK || gap_hr == DIERR_UNPLUGGED);
+    if (gap_hr != DI_OK && gap_hr != DIERR_UNPLUGGED) printf("  Acquire = %#lx\n", (unsigned long)gap_hr);
+    DIJOYSTATE2 st;
+    if (gap_hr == DI_OK) {                                            /* acquired a gone pad: lost once, then not acquired */
+        CHECK_HR(IDirectInputDevice8_GetDeviceState(gap_dev, sizeof st, &st), DIERR_INPUTLOST);
+        CHECK_HR(IDirectInputDevice8_Poll(gap_dev), DIERR_NOTACQUIRED);
+    }
+    CHECK_HR(IDirectInputDevice8_GetDeviceState(gap_dev, sizeof st, &st), DIERR_NOTACQUIRED);
+    CHECK_HR(IDirectInputDevice8_Acquire(gap_dev), DIERR_UNPLUGGED);  /* the hook is off again: no wait */
+    CHECK_HR(IDirectInputDevice8_Unacquire(gap_dev), DI_NOEFFECT);
+    IDirectInputDevice8_Release(gap_dev);
+    IDirectInputDevice8_Release(other);
+    IDirectInput8_Release(di);
+    DeleteFileA(stop);
+    if (!fails) printf("DINPUT GAP OK\n");
+    return fails;
+}
+int main(int argc, char **argv)
 {
     inst = GetModuleHandleA(NULL);
+    if (argc > 1 && !strcmp(argv[1], "stress")) return test_stress();
+    if (argc > 1 && !strcmp(argv[1], "gap")) return test_gap();
     test_create();
     IDirectInput8A *di = NULL;
     CHECK_HR(DirectInput8Create(inst, DIRECTINPUT_VERSION, &IID_IDirectInput8A, (void **)&di, NULL), DI_OK);

@@ -17,6 +17,44 @@ def send(f, *events):
     f.write(b"".join(struct.pack(EV_FMT, 0, 0, t, c, v) for t, c, v in events) + struct.pack(EV_FMT, 0, 0, EV_SYN, 0, 0))
 
 path = os.path.join(d, "event9")
+if sys.argv[2:] == ["stress"]:
+    # dinput.exe stress and gap: events as fast as the reader takes them (bursts ~every 0.5 ms) until the test
+    # creates DIR/stop (or 60 s), then an unplug while the test still acquires
+    for p in (path, os.path.join(d, "stop")):   # left by an earlier (killed or failed) run in the same directory
+        try:
+            os.unlink(p)
+        except FileNotFoundError:
+            pass
+    os.mkfifo(path)
+    end = time.time() + 30                 # no reader (the test died early): give up instead of blocking forever
+    while True:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+            break
+        except OSError:
+            if time.time() > end:
+                os.unlink(path)
+                sys.exit(1)
+            time.sleep(0.05)
+    os.set_blocking(fd, True)
+    f = os.fdopen(fd, "wb", buffering=0)
+    f.write(hdr.encode())
+    stop, deadline, n = os.path.join(d, "stop"), time.time() + 60, 0
+    try:
+        while time.time() < deadline and not os.path.exists(stop):
+            for _ in range(32):
+                n += 1
+                send(f, (EV_ABS, ABS_X, (n * 997) % 65536 - 32768), (EV_KEY, BTN_TRIGGER, n & 1), (EV_ABS, ABS_HAT0X, n % 3 - 1))
+            time.sleep(0.0005)
+    except BrokenPipeError:
+        pass
+    try:
+        f.close()
+    except BrokenPipeError:
+        pass
+    os.unlink(path)
+    print(f"fake_joy stress: {n} reports", file=sys.stderr)
+    sys.exit(0)
 time.sleep(0.3)
 os.mkfifo(path)
 f = open(path, "wb", buffering=0)          # blocks until Titania opens the node

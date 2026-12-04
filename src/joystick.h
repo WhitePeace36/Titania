@@ -2,7 +2,10 @@
  * Game controllers from evdev, shared by XInput (src/xinput.cpp, which owns discovery and the input
  * thread) and DirectInput (src/dinput.cpp). Devices are identified by a connection id that is never
  * reused. Listeners run on the input thread with the joystick lock held: they must not call back into
- * this API, and nothing may hold a listener's own lock while calling tt_joy_* functions.
+ * this API, and nothing may hold a listener's own lock while calling tt_joy_* functions (lock order: the joystick
+ * lock first, then the listeners' locks: dinput's di_lock, rawinput's raw_dev_lock and the window queues, xusb's
+ * xs.wake, an event object for wgi; a listener's lock held around a tt_joy_* call deadlocks the input thread).
+ * Listeners are never removed, so the function and its context stay valid while the input thread calls them.
  */
 #pragma once
 #include <linux/input.h>
