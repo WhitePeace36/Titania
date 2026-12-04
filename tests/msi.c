@@ -773,6 +773,113 @@ static void write_package(const char *p, int v2)
     MsiCloseHandle(db);
 }
 
+/* audit2 6.7: AppSearch's DrLocator searches every subdirectory: dot names (".hidden", as ".minecraft"), links to
+ * directories (a Steam library link), and a link loop neither hangs nor repeats (bug: only d_type DT_DIR entries
+ * without a leading '.' were searched; DT_UNKNOWN file systems were not searched at all) */
+static void rm_tree_n(const char *d, int depth)
+{
+    char p[MAX_PATH]; WIN32_FIND_DATAA fd;
+    if (depth > 6) return;   /* (never through a link loop) */
+    snprintf(p, sizeof p, "%s\\*", d);
+    HANDLE h = FindFirstFileA(p, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
+            snprintf(p, sizeof p, "%s\\%s", d, fd.cFileName);
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) { if (!RemoveDirectoryA(p)) DeleteFileA(p); }   /* the link, not its target */
+            else if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) rm_tree_n(p, depth + 1);
+            else DeleteFileA(p);
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryA(d);
+}
+static void rm_tree(const char *d) { rm_tree_n(d, 0); }
+static void rm_links(const char *root)
+{
+    char p[MAX_PATH];
+    for (int i = -1; i < 3; i++) {
+        if (i < 0) snprintf(p, sizeof p, "%s\\lnk", root); else snprintf(p, sizeof p, "%s\\loop%d", root, i);
+        if (!RemoveDirectoryA(p)) DeleteFileA(p);
+    }
+}
+static void test_drlocator(void)
+{
+    char root[MAX_PATH], other[MAX_PATH], p[MAX_PATH], pkg[MAX_PATH], buf[MAX_PATH];
+    path(root, "drl root");
+    path(other, "drl other");
+    rm_links(root); rm_tree(root); rm_tree(other);
+    CreateDirectoryA(root, NULL); CreateDirectoryA(other, NULL);
+    snprintf(p, sizeof p, "%s\\.hidden", root); CreateDirectoryA(p, NULL);
+    snprintf(p, sizeof p, "%s\\.hidden\\sub", root); CreateDirectoryA(p, NULL);
+    snprintf(p, sizeof p, "%s\\.hidden\\sub\\target.txt", root);
+    FILE *f = fopen(p, "wb"); if (f) { fputs("t", f); fclose(f); }
+    snprintf(p, sizeof p, "%s\\linked.txt", other);
+    f = fopen(p, "wb"); if (f) { fputs("l", f); fclose(f); }
+    int links = 1;
+    snprintf(p, sizeof p, "%s\\lnk", root);
+    links &= CreateSymbolicLinkA(p, other, SYMBOLIC_LINK_FLAG_DIRECTORY) != 0;
+    for (int i = 0; i < 3; i++) {   /* three links back up: without the visited set, 3^depth directories */
+        snprintf(p, sizeof p, "%s\\loop%d", root, i);
+        links &= CreateSymbolicLinkA(p, root, SYMBOLIC_LINK_FLAG_DIRECTORY) != 0;
+    }
+    if (!links) printf("  NOTE: no symbolic links (%lu): the link cases are not tested\n", GetLastError());
+
+    MSIHANDLE db;
+    path(pkg, "drl.msi");
+    DeleteFileA(pkg);
+    CHECKR(MsiOpenDatabaseA(pkg, MSIDBOPEN_CREATE, &db), 0);
+    create_schema(db);
+    sql(db, "CREATE TABLE `Signature` (`Signature` CHAR(72) NOT NULL, `FileName` CHAR(255) NOT NULL, `MinVersion` CHAR(20), `MaxVersion` CHAR(20), `MinSize` LONG, `MaxSize` LONG, `MinDate` LONG, `MaxDate` LONG, `Languages` CHAR(255) PRIMARY KEY `Signature`)");
+    sql(db, "CREATE TABLE `DrLocator` (`Signature_` CHAR(72) NOT NULL, `Parent` CHAR(72), `Path` CHAR(255), `Depth` SHORT PRIMARY KEY `Signature_`, `Parent`, `Path`)");
+    sqlf(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductCode', '%s')", "{8E5B0C4A-1F2D-4E3B-9A7C-1D2E3F4051D1}");
+    sqlf(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('DRLROOT', '%s')", root);
+    static const char *const rows[][4] = {   /* property, signature, file, depth */
+        { "FOUNDHIDDEN", "sigH", "target.txt", "2" },
+        { "SHALLOW", "sigS", "target.txt", "1" },        /* one level too few */
+        { "FOUNDLINKED", "sigL", "linked.txt", "1" },
+        { "NOTHERE", "sigN", "nothere.txt", "30" },      /* through the loops: ends, finds nothing */
+    };
+    for (int i = 0; i < 4; i++) {
+        sqlf(db, "INSERT INTO `AppSearch` (`Property`, `Signature_`) VALUES ('%s', '%s')", rows[i][0], rows[i][1]);
+        sqlf(db, "INSERT INTO `Signature` (`Signature`, `FileName`) VALUES ('%s', '%s')", rows[i][1], rows[i][2]);
+        sqlf(db, "INSERT INTO `DrLocator` (`Signature_`, `Path`, `Depth`) VALUES ('%s', '[DRLROOT]', %s)", rows[i][1], rows[i][3]);
+    }
+    set_suminfo(db, "x64;1033", "{9A000000-0000-0000-0000-0000000000D1}", 2);
+    CHECKR(MsiDatabaseCommit(db), 0);
+    MsiCloseHandle(db);
+
+    MSIHANDLE h = 0;
+    CHECKR(MsiOpenPackageA(pkg, &h), 0);
+    if (h) {
+        DWORD t0 = GetTickCount();
+        CHECKR(MsiDoActionA(h, "AppSearch"), 0);
+        DWORD took = GetTickCount() - t0;
+        CHECK(took < 10000);
+        DWORD n = sizeof buf; buf[0] = 0;
+        CHECKR(MsiGetPropertyA(h, "FOUNDHIDDEN", buf, &n), 0);
+        snprintf(p, sizeof p, "%s\\.hidden\\sub\\target.txt", root);
+        if (_stricmp(buf, p)) printf("  FOUNDHIDDEN = '%s'\n", buf);
+        CHECK(!_stricmp(buf, p));
+        n = sizeof buf; buf[0] = 1;
+        CHECKR(MsiGetPropertyA(h, "SHALLOW", buf, &n), 0);
+        CHECK(!buf[0] && !n);
+        n = sizeof buf; buf[0] = 1;
+        CHECKR(MsiGetPropertyA(h, "NOTHERE", buf, &n), 0);
+        CHECK(!buf[0] && !n);
+        if (links) {
+            n = sizeof buf; buf[0] = 0;
+            CHECKR(MsiGetPropertyA(h, "FOUNDLINKED", buf, &n), 0);
+            snprintf(p, sizeof p, "%s\\lnk\\linked.txt", root);
+            if (_stricmp(buf, p)) printf("  FOUNDLINKED = '%s'\n", buf);
+            CHECK(!_stricmp(buf, p));
+        }
+        MsiCloseHandle(h);
+    }
+    DeleteFileA(pkg);
+    rm_links(root); rm_tree(root); rm_tree(other);
+}
+
 static void test_package(const char *pkg)
 {
     MSIHANDLE h;
@@ -2823,6 +2930,7 @@ int main(int argc, char **argv)
     write_package(pkg, 0);
     write_package(pkg2, 1);
     test_package(pkg);
+    test_drlocator();
     test_install(pkg, pkg2);
     test_cached_packages(pkg);
     test_upgrade_missing_package(pkg, pkg2);

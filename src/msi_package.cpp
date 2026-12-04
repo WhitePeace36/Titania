@@ -1022,6 +1022,10 @@ static UINT act_remove_files(Package *p)
             if (DIR *dh = ud.empty() ? nullptr : opendir(ud.c_str())) {
                 while (struct dirent *e = readdir(dh)) {
                     if (e->d_name[0] == '.' && (!e->d_name[1] || (e->d_name[1] == '.' && !e->d_name[2]))) continue;
+                    /* files only, as Windows (audit2 6.7: directories matched too) */
+                    struct stat st;
+                    if (e->d_type != DT_REG && ((e->d_type != DT_UNKNOWN && e->d_type != DT_LNK) ||
+                                                fstatat(dirfd(dh), e->d_name, &st, 0) != 0 || !S_ISREG(st.st_mode))) continue;
                     ustr n = u16(e->d_name);
                     if (match(upper(n), 0, upat, 0)) gone.push_back(dir + n);
                 }
@@ -1963,6 +1967,7 @@ static ustr find_signature_file(Package *p, const ustr &sig, const ustr &dir, in
     uint64_t minv = 0, maxv = 0;
     parse_version(rows[0]->str(2), minv);
     parse_version(rows[0]->str(3), maxv);
+    std::set<std::pair<uint64_t, uint64_t>> visited;   /* (st_dev, st_ino) of the directories searched */
     std::function<ustr(const ustr &, int)> search = [&](const ustr &d, int lvl) -> ustr {
         ustr cand = with_bs(d) + name;
         if (file_exists(cand)) {
@@ -1973,8 +1978,20 @@ static ustr find_signature_file(Package *p, const ustr &sig, const ustr &dir, in
         std::string ud = unix_path(d);
         DIR *dh = ud.empty() ? nullptr : opendir(ud.c_str());
         if (!dh) return ustr();
+        /* every subdirectory: dot names are legal (".minecraft"), file systems without d_type (DT_UNKNOWN: some FUSE
+         * and network mounts) and links to directories are asked with stat; a directory seen before (a link loop) is
+         * not entered again (audit2 6.7: only DT_DIR entries without a leading '.' were searched) */
+        struct stat ds;
+        if (fstat(dirfd(dh), &ds) == 0) visited.insert({ (uint64_t)ds.st_dev, (uint64_t)ds.st_ino });
         std::vector<ustr> subs;
-        while (struct dirent *e = readdir(dh)) if (e->d_type == DT_DIR && e->d_name[0] != '.') subs.push_back(u16(e->d_name));
+        while (struct dirent *e = readdir(dh)) {
+            if (e->d_name[0] == '.' && (!e->d_name[1] || (e->d_name[1] == '.' && !e->d_name[2]))) continue;
+            if (e->d_type != DT_DIR && e->d_type != DT_UNKNOWN && e->d_type != DT_LNK) continue;
+            struct stat st;
+            if (fstatat(dirfd(dh), e->d_name, &st, 0) != 0 || !S_ISDIR(st.st_mode)) continue;
+            if (visited.count({ (uint64_t)st.st_dev, (uint64_t)st.st_ino })) continue;
+            subs.push_back(u16(e->d_name));
+        }
         closedir(dh);
         for (auto &s : subs) { ustr r = search(with_bs(d) + s, lvl - 1); if (!r.empty()) return r; }
         return ustr();
