@@ -61,6 +61,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.reply(404, b"nope")
             else:
                 self.reply(200, data, [("Content-Type", "application/pkix-cert")])
+        elif path == "/auth":   # credentials required (InternetErrorDlg)
+            self.reply(401, b"denied", [("WWW-Authenticate", 'Basic realm="titania"')])
         elif path == "/redirect":
             self.reply(302, b"", [("Location", "/hello")])
         elif path == "/setcookie":

@@ -384,10 +384,15 @@ static WINAPI BOOL tt_InternetQueryDataAvailable(HANDLE r, DWORD *avail, DWORD f
     tt_set_last_error(ERROR_IO_PENDING);
     return FALSE;
 }
+/* Windows moves within the cache entry of a response; responses are streamed, never cached here, which is
+ * Windows' answer for a request made with INTERNET_FLAG_NO_CACHE_WRITE: ERROR_INTERNET_INVALID_OPERATION.
+ * shortcut: no seeking at all; upgrade (keep the body) when a program needs to re-read a response */
 static WINAPI DWORD tt_InternetSetFilePointer(HANDLE r, LONG dist, LONG *high, DWORD method, DWORD_PTR ctx)
 {
-    (void)r; (void)dist; (void)high; (void)method; (void)ctx;
-    tt_set_last_error(ERROR_INTERNET_INVALID_OPTION);
+    (void)dist; (void)high; (void)ctx;
+    if (!get(r, K_REQUEST)) return (DWORD)-1;
+    if (method > 2 /* FILE_END */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (DWORD)-1; }
+    tt_set_last_error(ERR(16) /* ERROR_INTERNET_INVALID_OPERATION */);
     return (DWORD)-1;
 }
 
@@ -677,7 +682,61 @@ static WINAPI BOOL tt_InternetGetCookieExA(const char *u, const char *n, char *d
 /* ---- small things ---- */
 static WINAPI BOOL tt_InternetGetLastResponseInfoW(DWORD *err, WCHAR *buf, DWORD *len) { if (err) *err = 0; if (buf && len && *len) buf[0] = 0; if (len) *len = 0; return TRUE; }
 static WINAPI BOOL tt_InternetGetLastResponseInfoA(DWORD *err, char *buf, DWORD *len) { if (err) *err = 0; if (buf && len && *len) buf[0] = 0; if (len) *len = 0; return TRUE; }
-static WINAPI DWORD tt_InternetErrorDlg(HANDLE w, HANDLE r, DWORD e, DWORD f, void **d) { (void)w; (void)r; (void)f; (void)d; TT_TRACE("InternetErrorDlg(%u): cancelled\n", e); return 1223; /* ERROR_CANCELLED */ }
+/* InternetErrorDlg: the dialog for an error of a request. Certificate errors and the redirect/POST security
+ * warnings ask the user (a message box); a "yes" with FLAGS_ERROR_UI_FLAGS_CHANGE_OPTIONS lets the request ignore
+ * that certificate problem when it is resent. FLAGS_ERROR_UI_FLAGS_NO_UI answers without asking, as Windows does.
+ * shortcut: no credentials dialog, so 401/407 end as "cancelled" (ERROR_CANCELLED); upgrade with a CredUI prompt. */
+static WINAPI DWORD tt_InternetErrorDlg(HANDLE w, HANDLE r, DWORD e, DWORD f, void **d)
+{
+    (void)d;
+    enum : DWORD { FILTER_FOR_ERRORS = 0x1, CHANGE_OPTIONS = 0x2, NO_UI = 0x8, CANCELLED = 1223 };
+    if (!w && !(f & NO_UI)) return 6;   /* ERROR_INVALID_HANDLE: a dialog needs an owner */
+    inet *h = nullptr;
+    if (r) {
+        h = get(r);
+        if (!h) return 6;
+        if (h->kind != K_REQUEST) return 0;   /* Windows (Wine's tests, run on Windows) */
+    }
+    typedef int (WINAPI *mbox_t)(HANDLE, const WCHAR *, const WCHAR *, UINT);
+    auto ask = [w](const char16_t *text, UINT type) {
+        mbox_t mb = (mbox_t)tt_builtin_lookup("user32", "MessageBoxW");
+        int a = mb ? mb(w, (const WCHAR *)text, (const WCHAR *)u"Security Alert", type | 0x30 /* MB_ICONWARNING */) : 2;
+        return a == 1 /* IDOK */ || a == 6 /* IDYES */;
+    };
+    switch (e) {
+    case 0: case ERR(14):   /* ERROR_INTERNET_INCORRECT_PASSWORD */
+        if (!e && !(f & FILTER_FOR_ERRORS)) return 0;
+        if (!h) return ERROR_INVALID_PARAMETER;
+        if (h->req && h->req->started && (h->req->status == 401 || h->req->status == 407)) {
+            TT_TRACE("InternetErrorDlg: no credentials dialog, cancelled\n");
+            return CANCELLED;
+        }
+        return 0;
+    case ERR(37): case ERR(38): case ERR(45): case ERR(55): case ERR(57): case ERR(169): case ERR(170): {
+        /* CERT_DATE_INVALID, CERT_CN_INVALID, INVALID_CA, SEC_CERT_ERRORS, SEC_CERT_REV_FAILED, SEC_INVALID_CERT, SEC_CERT_REVOKED */
+        if (f & NO_UI) return CANCELLED;
+        if (!h) return 6;
+        if (!ask(u"There is a problem with this site's security certificate.\n\nDo you want to proceed?", 0x4 /* MB_YESNO */)) return CANCELLED;
+        if (f & CHANGE_OPTIONS) h->sec_flags |= 0x3380;   /* SECURITY_FLAG_IGNORE_REVOCATION/UNKNOWN_CA/WRONG_USAGE/CN_INVALID/DATE_INVALID */
+        return 0;
+    }
+    case ERR(39): case ERR(40): case ERR(42): case ERR(43):
+        /* HTTP_TO_HTTPS_ON_REDIR, HTTPS_TO_HTTP_ON_REDIR, CHG_POST_IS_NON_SECURE, POST_IS_NON_SECURE: a warning to
+         * confirm; without UI it passes */
+        if (f & NO_UI) return 0;
+        return ask(u"The connection changes between secure and unsecure.\n\nDo you want to continue?", 0x1 /* MB_OKCANCEL */) ? 0u : (DWORD)CANCELLED;
+    case ERR(41): case ERR(52): case ERR(168):
+        /* MIXED_SECURITY, HTTPS_HTTP_SUBMIT_REDIR, REDIRECT_NEEDS_CONFIRMATION: without UI the answer is no */
+        if (f & NO_UI) return CANCELLED;
+        return ask(u"The connection changes between secure and unsecure.\n\nDo you want to continue?", 0x1 /* MB_OKCANCEL */) ? 0u : (DWORD)CANCELLED;
+    case ERR(161):   /* HTTP_COOKIE_NEEDS_CONFIRMATION; shortcut: no cookie dialog, always declined */
+        return ERR(162);
+    case ERR(44): case ERR(53):   /* CLIENT_AUTH_CERT_NEEDED, INSERT_CDROM: about a request; no dialog for them */
+        return h ? (DWORD)CANCELLED : (DWORD)ERROR_INVALID_PARAMETER;
+    default:   /* no dialog for that error (Windows 10, Wine's tests): cancelled, or passed when filtering */
+        return (f & FILTER_FOR_ERRORS) ? 0u : (DWORD)CANCELLED;
+    }
+}
 static WINAPI BOOL tt_InternetTimeFromSystemTimeA(const tt_systemtime *st, DWORD rfc, char *out, DWORD n)
 { (void)rfc; char b[64]; if (!st || !out || n < 30) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } tt_http_format_date(st, b); snprintf(out, n, "%s", b); return TRUE; }
 static WINAPI BOOL tt_InternetTimeFromSystemTimeW(const tt_systemtime *st, DWORD rfc, WCHAR *out, DWORD n)

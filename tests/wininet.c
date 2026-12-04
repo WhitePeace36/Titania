@@ -213,6 +213,42 @@ static void crack_tests(void)
     CHECK(InternetCrackUrlW(wurl, 0, 0, &wc) && wc.nPort == 81 && wc.dwHostNameLength == 9, "W crack");
 }
 
+/* InternetErrorDlg without a dialog (FLAGS_ERROR_UI_FLAGS_NO_UI), InternetSetFilePointer, InternetAttemptConnect */
+static void misc_tests(HINTERNET s)
+{
+    HINTERNET c = InternetConnectA(s, "127.0.0.1", (INTERNET_PORT)port, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
+    HINTERNET ok = HttpOpenRequestA(c, "GET", "/hello", NULL, NULL, NULL, INTERNET_FLAG_RELOAD, 0);
+    HINTERNET au = HttpOpenRequestA(c, "GET", "/auth", NULL, NULL, NULL, INTERNET_FLAG_RELOAD, 0);
+    CHECK(ok && au && HttpSendRequestA(ok, NULL, 0, NULL, 0) && HttpSendRequestA(au, NULL, 0, NULL, 0) && status_of(au) == 401, "requests");
+    const DWORD no_ui = FLAGS_ERROR_UI_FLAGS_NO_UI;
+    CHECK(InternetErrorDlg(NULL, ok, ERROR_SUCCESS, no_ui, NULL) == ERROR_SUCCESS, "success, no filter");
+    CHECK(InternetErrorDlg(NULL, ok, ERROR_SUCCESS, no_ui | FLAGS_ERROR_UI_FILTER_FOR_ERRORS, NULL) == ERROR_SUCCESS, "200 filtered");
+    CHECK(InternetErrorDlg(NULL, au, ERROR_SUCCESS, no_ui | FLAGS_ERROR_UI_FILTER_FOR_ERRORS, NULL) == ERROR_CANCELLED, "401 filtered");
+    CHECK(InternetErrorDlg(NULL, au, ERROR_INTERNET_INCORRECT_PASSWORD, no_ui, NULL) == ERROR_CANCELLED, "401 incorrect password");
+    CHECK(InternetErrorDlg(NULL, NULL, ERROR_INTERNET_INCORRECT_PASSWORD, no_ui, NULL) == ERROR_INVALID_PARAMETER, "password without request");
+    CHECK(InternetErrorDlg(NULL, ok, ERROR_INTERNET_INVALID_CA, no_ui, NULL) == ERROR_CANCELLED, "cert error without UI");
+    CHECK(InternetErrorDlg(NULL, ok, ERROR_INTERNET_HTTP_TO_HTTPS_ON_REDIR, no_ui, NULL) == ERROR_SUCCESS, "redirect warning without UI");
+    CHECK(InternetErrorDlg(NULL, ok, ERROR_INTERNET_INVALID_CA, 0, NULL) == ERROR_INVALID_HANDLE, "a dialog needs a window");
+    CHECK(InternetErrorDlg(NULL, c, ERROR_INTERNET_INVALID_CA, no_ui, NULL) == ERROR_SUCCESS, "connect handle");
+    CHECK(InternetErrorDlg(NULL, ok, ERROR_FILE_NOT_FOUND, no_ui, NULL) == ERROR_CANCELLED, "no dialog for that error");
+    CHECK(InternetErrorDlg(NULL, ok, ERROR_FILE_NOT_FOUND, no_ui | FLAGS_ERROR_UI_FILTER_FOR_ERRORS, NULL) == ERROR_SUCCESS, "no dialog, filtered");
+    CHECK(InternetErrorDlg(NULL, ok, ERROR_INTERNET_MIXED_SECURITY, no_ui, NULL) == ERROR_CANCELLED, "mixed security without UI");
+    CHECK(InternetErrorDlg(NULL, ok, ERROR_INTERNET_MIXED_SECURITY, no_ui | FLAGS_ERROR_UI_FILTER_FOR_ERRORS, NULL) == ERROR_CANCELLED, "mixed security filtered");
+    CHECK(InternetErrorDlg(NULL, ok, ERROR_INTERNET_CHG_POST_IS_NON_SECURE, no_ui, NULL) == ERROR_SUCCESS, "POST warning without UI");
+    CHECK(InternetErrorDlg(NULL, ok, ERROR_HTTP_COOKIE_NEEDS_CONFIRMATION, no_ui, NULL) == ERROR_HTTP_COOKIE_DECLINED, "cookie without UI");
+    CHECK(InternetErrorDlg(NULL, NULL, ERROR_INTERNET_CLIENT_AUTH_CERT_NEEDED, no_ui, NULL) == ERROR_INVALID_PARAMETER, "client cert without request");
+    /* responses are not cached: no seeking, as for INTERNET_FLAG_NO_CACHE_WRITE */
+    SetLastError(0xdead);
+    CHECK(InternetSetFilePointer(ok, 0, NULL, FILE_BEGIN, 0) == INVALID_SET_FILE_POINTER && GetLastError() == ERROR_INTERNET_INVALID_OPERATION, "seek");
+    CHECK(InternetSetFilePointer(ok, 0, NULL, 7, 0) == INVALID_SET_FILE_POINTER && GetLastError() == ERROR_INVALID_PARAMETER, "seek method");
+    CHECK(InternetSetFilePointer(c, 0, NULL, FILE_BEGIN, 0) == INVALID_SET_FILE_POINTER && GetLastError() == ERROR_INTERNET_INCORRECT_HANDLE_TYPE, "seek connect handle");
+    InternetCloseHandle(au); InternetCloseHandle(ok); InternetCloseHandle(c);
+    /* online when the host has a default route */
+    DWORD flags = 0;
+    BOOL on = InternetGetConnectedState(&flags, 0);
+    CHECK(InternetAttemptConnect(0) == (on ? ERROR_SUCCESS : ERROR_INTERNET_CANNOT_CONNECT), "attempt connect (online %d)", on);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) { printf("usage: wininet PORT\n"); return 2; }
@@ -223,6 +259,7 @@ int main(int argc, char **argv)
     HINTERNET s = InternetOpenA("TitaniaTest/1.0", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
     CHECK(s, "InternetOpen");
     sync_tests(s);
+    misc_tests(s);
     InternetCloseHandle(s);
     async_tests();
     crack_tests();
