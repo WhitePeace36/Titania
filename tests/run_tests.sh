@@ -462,6 +462,7 @@ run "tasksched with hostile files in the store (symlinks out of it and in a loop
 # TITANIA_SYSCALL_DISPATCH=0: the affinity checks read the Linux affinity with Linux system calls from the program
 # (with dispatch on, the program's "syscall" is a Windows system call: syscall.exe)
 run "ntdll (Nt file/directory/volume, system, process, thread, registry, waits)" "NTDLL OK" env TITANIA_STRICT=1 TITANIA_SYSCALL_DISPATCH=0 ../titania ntdll.exe
+run "ntdll NtQueryAttributesFile on host objects: a FIFO does not block, an unreadable directory answers, symlinks (review 258 L1)" "NTDLL QATTR OK" sh -c 'd=$(mktemp -d) || exit 1; mkfifo "$d/fifo" && mkdir "$d/locked" && chmod 000 "$d/locked" && printf 12345 > "$d/target" && ln -s target "$d/link" && ln -s nowhere "$d/dangling" || exit 1; timeout 60 env TITANIA_STRICT=1 ../titania ntdll.exe qattr "Z:$d"; R=$?; chmod 700 "$d/locked"; rm -rf "$d"; exit $R'
 run "vm (64-bit layout: bottom-up placement below 8 TB, heaps, views, stacks; guard pages; image regions; placeholders)" "VM OK" env TITANIA_STRICT=1 ../titania vm.exe
 run "vm with the parse of /proc/self/maps (kernels without PROCMAP_QUERY: host memory, stacks, images)" "VM OK" env TITANIA_STRICT=1 TITANIA_VM_TEST=mapsparse ../titania vm.exe
 # the runtime under a path of over 300 bytes (a deep Steam library): its code's mapping has a name longer than any

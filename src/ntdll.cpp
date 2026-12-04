@@ -367,6 +367,64 @@ static void fill_standard(const struct stat &st, bool delete_pending, FSTANDARD 
     s->AllocationSize = (int64_t)st.st_blocks * 512; s->EndOfFile = S_ISDIR(st.st_mode) ? 0 : st.st_size;
     s->NumberOfLinks = (ULONG)st.st_nlink; s->DeletePending = delete_pending; s->Directory = S_ISDIR(st.st_mode); s->pad = 0;
 }
+/* FILE_NETWORK_OPEN_INFORMATION (56 bytes): a directory has no size (NTFS; review 258 L2: st_size, 4096 on ext4) */
+static void fill_network_open(const struct stat &st, const FBASIC &bi, uint8_t *b)
+{
+    bool dir = S_ISDIR(st.st_mode);
+    memcpy(b, &bi, 32); *(int64_t *)(b + 32) = dir ? 0 : (int64_t)st.st_blocks * 512; *(int64_t *)(b + 40) = dir ? 0 : st.st_size;
+    *(ULONG *)(b + 48) = bi.Attributes; *(ULONG *)(b + 52) = 0;
+}
+static WINAPI NTSTATUS_ tt_NtClose(HANDLE h);
+static WINAPI NTSTATUS_ tt_NtQueryInformationFile(HANDLE h, IOSB *io, void *buf, ULONG len, int cls);
+DWORD tt_path_error(const char *unix_path, int e);   /* file.cpp */
+extern bool tt_share_path_delete_pending(dev_t dev, ino_t ino);   /* share.cpp */
+/* NtQueryAttributesFile, NtQueryFullAttributesFile: a file's FILE_BASIC_INFORMATION (40 bytes) or
+ * FILE_NETWORK_OPEN_INFORMATION (56 bytes) by name, without a handle for the caller (Windows opens the file with
+ * FILE_READ_ATTRIBUTES, which no share mode refuses). Protectors and launchers test for files with them by the thousand
+ * (bug: system calls without a builtin, STATUS_NOT_IMPLEMENTED). Files and directories: the host file's status, no open
+ * (review 258 L1: an open blocked on a FIFO, failed on an unreadable directory, made a share lock file per inode and said
+ * STATUS_ACCESS_DENIED for a delete-pending file); devices, pipes and UNC names through NtCreateFile. */
+static NTSTATUS_ query_attributes_by_name(OBJECT_ATTRIBUTES_ *oa, void *info, ULONG len, int cls)
+{
+    /* STATUS_ACCESS_VIOLATION: Windows probes both (review 258 L3: a bad pointer faulted) */
+    if (!oa || !info || !tt_mem_readable(oa, sizeof *oa) || !tt_mem_writable(info, len)) return (NTSTATUS_)0xC0000005;
+    unsigned char b[56];
+    std::u16string path;
+    NTSTATUS_ st = nt_to_win32(oa, path);
+    if (st) return st;
+    std::string w8 = utf8(path);
+    char dev[8];
+    if (!istarts(path, "\\\\") && !tt_path_device(w8.c_str(), dev)) {
+        char *up = tt_win_to_unix(w8.c_str());
+        if (!up) return ST_NO_MEMORY;
+        struct stat sb; struct timespec birth;
+        if (tt_stat_birth(AT_FDCWD, up, 0, &sb, &birth)) {
+            int e = errno;
+            st = win32_to_status(tt_path_error(up, e));
+            free(up);
+            TT_TRACE("NtQuery%sAttributesFile(%s): %#x\n", cls == 34 ? "Full" : "", w8.c_str(), (unsigned)st);
+            return st;
+        }
+        bool trailing = !path.empty() && (path.back() == u'\\' || path.back() == u'/');
+        if (trailing && !S_ISDIR(sb.st_mode)) { free(up); return ST_OBJECT_NAME_INVALID; }   /* "file\\" names no directory */
+        if (tt_share_path_delete_pending(sb.st_dev, sb.st_ino)) { free(up); return (NTSTATUS_)0xC0000056; }   /* STATUS_DELETE_PENDING */
+        FBASIC bi; fill_basic(sb, birth, up, &bi);
+        free(up);
+        if (cls == 4) memcpy(b, &bi, 40);
+        else fill_network_open(sb, bi, b);
+        memcpy(info, b, len);
+        return ST_SUCCESS;
+    }
+    HANDLE h; IOSB io = {};
+    st = tt_NtCreateFile(&h, 0x80 /* FILE_READ_ATTRIBUTES */, oa, &io, NULL, 0, 7, 1 /* FILE_OPEN */, 0x4000 /* FILE_OPEN_FOR_BACKUP_INTENT */, NULL, 0);
+    if (st) { TT_TRACE("NtQuery%sAttributesFile: %#x\n", cls == 34 ? "Full" : "", (unsigned)st); return st; }
+    st = tt_NtQueryInformationFile(h, &io, b, len, cls);
+    tt_NtClose(h);
+    if (!st) memcpy(info, b, len);
+    return st;
+}
+static WINAPI NTSTATUS_ tt_NtQueryAttributesFile(OBJECT_ATTRIBUTES_ *oa, void *info) { return query_attributes_by_name(oa, info, 40, 4); }
+static WINAPI NTSTATUS_ tt_NtQueryFullAttributesFile(OBJECT_ATTRIBUTES_ *oa, void *info) { return query_attributes_by_name(oa, info, 56, 34); }
 static NTSTATUS_ put_name(const std::u16string &n, uint8_t *dst, ULONG cap, ULONG *len_field, ULONG *written)
 {
     *len_field = (ULONG)n.size() * 2;
@@ -430,7 +488,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationFile(HANDLE h, IOSB *io, void *buf,
     case 34: {                                                                                          /* FileNetworkOpenInformation */
         if (!need(56)) return io->Status;
         FBASIC bi; fill_basic(fi.st, fi.birth, fi.path, &bi);
-        memcpy(b, &bi, 32); *(int64_t *)(b + 32) = (int64_t)fi.st.st_blocks * 512; *(int64_t *)(b + 40) = fi.st.st_size; *(ULONG *)(b + 48) = bi.Attributes; *(ULONG *)(b + 52) = 0;
+        fill_network_open(fi.st, bi, b);
         break;
     }
     case 35: if (!need(8)) return io->Status; ((ULONG *)b)[0] = attrs_of(fi.st, fi.path); ((ULONG *)b)[1] = 0; break;   /* FileAttributeTagInformation */
@@ -1998,7 +2056,8 @@ static WINAPI BOOL tt_RefreshPolicyEx(BOOL machine, DWORD opts) { (void)machine;
 TT_EXPORTS("userenv", userenv_gp, TT_X(RegisterGPNotification), TT_X(UnregisterGPNotification), TT_X(RefreshPolicy), TT_X(RefreshPolicyEx))
 
 TT_EXPORTS("ntdll", ntdll_nt,
-    TT_X(NtCreateFile), TT_X(NtOpenFile), TT_X(NtClose), TT_X(NtQueryInformationFile), TT_X(NtSetInformationFile),
+    TT_X(NtCreateFile), TT_X(NtOpenFile), TT_X(NtClose), TT_X(NtQueryInformationFile), TT_X(NtQueryAttributesFile), TT_X(NtQueryFullAttributesFile),
+    { "ZwQueryAttributesFile", (void *)tt_NtQueryAttributesFile }, { "ZwQueryFullAttributesFile", (void *)tt_NtQueryFullAttributesFile }, TT_X(NtSetInformationFile),
     TT_X(NtQueryVolumeInformationFile), TT_X(NtQueryDirectoryFile), TT_X(NtDeviceIoControlFile), TT_X(NtFsControlFile), TT_X(NtCreateNamedPipeFile),
     TT_X(NtFlushBuffersFile), TT_X(NtQuerySystemInformation), TT_X(NtQueryInformationProcess), TT_X(NtSetInformationProcess),
     TT_X(NtQueryInformationThread), TT_X(NtSetInformationThread), TT_X(NtYieldExecution), TT_X(NtQueryObject),

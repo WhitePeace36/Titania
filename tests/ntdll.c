@@ -1554,6 +1554,130 @@ static void test_rtl_path(void)
     test_device_names_everywhere(tmp);
 }
 
+/* NtQueryAttributesFile / NtQueryFullAttributesFile: a file's attributes by name (bug: system calls without a builtin,
+ * STATUS_NOT_IMPLEMENTED; protectors and launchers test for files with them) */
+static void test_query_attributes(void)
+{
+    NTF(NTSTATUS, NtQueryAttributesFile, OA *, void *);
+    NTF(NTSTATUS, NtQueryFullAttributesFile, OA *, void *);
+    NTF(NTSTATUS, ZwQueryAttributesFile, OA *, void *);
+    if (!pNtQueryAttributesFile || !pNtQueryFullAttributesFile || !pZwQueryAttributesFile) return;
+    struct basic { LARGE_INTEGER Creation, Access, Write, Change; ULONG Attributes; ULONG pad; BYTE sentinel[8]; } b;
+    struct full { LARGE_INTEGER Creation, Access, Write, Change, Alloc, Eof; ULONG Attributes, pad; BYTE sentinel[8]; } fl;
+    WCHAR path[600]; USTR name; OA oa = { sizeof oa, NULL, &name, 0x40 /* OBJ_CASE_INSENSITIVE */ };
+    CreateDirectoryW(L"qa dir", NULL);   /* a path with a space */
+    HANDLE h = CreateFileW(L"qa dir\\a file.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD w = 0;
+    CHECK(h != INVALID_HANDLE_VALUE && WriteFile(h, "12345678", 8, &w, NULL) && w == 8);
+    /* an open with no sharing at all does not stop it (FILE_READ_ATTRIBUTES takes part in no share check) */
+    nt_path(path, L"qa dir\\a file.txt"); us(&name, path);
+    memset(&b, 0xAB, sizeof b);
+    CHECK(pNtQueryAttributesFile(&oa, &b) == 0);
+    CHECK(!(b.Attributes & FILE_ATTRIBUTE_DIRECTORY) && (b.Attributes & (FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_NORMAL)));
+    CHECK(b.Write.QuadPart > 0 && b.Creation.QuadPart > 0 && b.Creation.QuadPart <= b.Write.QuadPart);
+    CHECK(b.sentinel[0] == 0xAB && b.sentinel[7] == 0xAB);   /* 40 bytes written, not more */
+    CloseHandle(h);
+    memset(&fl, 0xAB, sizeof fl);
+    CHECK(pNtQueryFullAttributesFile(&oa, &fl) == 0);
+    CHECK(fl.Eof.QuadPart == 8 && fl.Attributes == b.Attributes && fl.Write.QuadPart >= b.Write.QuadPart);
+    CHECK(fl.sentinel[0] == 0xAB && fl.sentinel[7] == 0xAB);   /* 56 bytes */
+    CHECK(pZwQueryAttributesFile(&oa, &b) == 0);   /* the Zw name too */
+    /* a directory, a drive root */
+    nt_path(path, L"qa dir"); us(&name, path);
+    CHECK(pNtQueryAttributesFile(&oa, &b) == 0 && (b.Attributes & FILE_ATTRIBUTE_DIRECTORY));
+    us(&name, L"\\??\\C:\\");
+    CHECK(pNtQueryFullAttributesFile(&oa, &fl) == 0 && (fl.Attributes & FILE_ATTRIBUTE_DIRECTORY));
+    /* missing: the file, a directory on the way; the output untouched */
+    nt_path(path, L"qa dir\\no such file"); us(&name, path);
+    memset(&b, 0xCD, sizeof b);
+    CHECK(pNtQueryAttributesFile(&oa, &b) == (NTSTATUS)0xC0000034);   /* STATUS_OBJECT_NAME_NOT_FOUND */
+    CHECK(b.Attributes == 0xCDCDCDCD && b.Write.QuadPart == (LONGLONG)0xCDCDCDCDCDCDCDCDull);
+    nt_path(path, L"qa dir\\no such dir\\file"); us(&name, path);
+    CHECK(pNtQueryFullAttributesFile(&oa, &fl) == (NTSTATUS)0xC000003A);   /* STATUS_OBJECT_PATH_NOT_FOUND */
+    /* NULL arguments: STATUS_ACCESS_VIOLATION (Windows probes them) */
+    nt_path(path, L"qa dir\\a file.txt"); us(&name, path);
+    CHECK(pNtQueryAttributesFile(&oa, NULL) == (NTSTATUS)0xC0000005);
+    CHECK(pNtQueryAttributesFile(NULL, &b) == (NTSTATUS)0xC0000005);
+    CHECK(pNtQueryFullAttributesFile(&oa, NULL) == (NTSTATUS)0xC0000005);
+    /* review 258 L3: bad, read-only and too short pointers are STATUS_ACCESS_VIOLATION too (they faulted), the output
+     * untouched; a buffer that ends exactly at an inaccessible page is enough */
+    CHECK(pNtQueryAttributesFile((OA *)(ULONG_PTR)8, &b) == (NTSTATUS)0xC0000005);
+    CHECK(pNtQueryAttributesFile(&oa, (void *)(ULONG_PTR)8) == (NTSTATUS)0xC0000005);
+    BYTE *pg = VirtualAlloc(NULL, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    DWORD oldp;
+    CHECK(pg && VirtualProtect(pg + 0x1000, 0x1000, PAGE_NOACCESS, &oldp));
+    if (pg) {
+        memset(pg, 0xEE, 0x1000);
+        CHECK(pNtQueryAttributesFile(&oa, pg + 0x1000 - 40) == 0 && ((ULONG *)(pg + 0x1000 - 8))[0] == FILE_ATTRIBUTE_ARCHIVE);
+        CHECK(pNtQueryFullAttributesFile(&oa, pg + 0x1000 - 56) == 0 && *(LONGLONG *)(pg + 0x1000 - 16) == 8);
+        memset(pg, 0xEE, 0x1000);
+        CHECK(pNtQueryAttributesFile(&oa, pg + 0x1000 - 39) == (NTSTATUS)0xC0000005 && pg[0x1000 - 39] == 0xEE);
+        CHECK(pNtQueryFullAttributesFile(&oa, pg + 0x1000 - 40) == (NTSTATUS)0xC0000005 && pg[0x1000 - 40] == 0xEE);
+        CHECK(VirtualProtect(pg, 0x1000, PAGE_READONLY, &oldp));
+        CHECK(pNtQueryAttributesFile(&oa, pg) == (NTSTATUS)0xC0000005 && pg[0] == 0xEE);
+        OA *oa_end = (OA *)(pg + 0x1000 - sizeof(OA) + 1);   /* an OBJECT_ATTRIBUTES running into the inaccessible page */
+        CHECK(pNtQueryAttributesFile(oa_end, &b) == (NTSTATUS)0xC0000005);
+        VirtualFree(pg, 0, MEM_RELEASE);
+    }
+    /* review 258 L2: a directory has no size (EndOfFile and AllocationSize 0, not the host's 4096) */
+    nt_path(path, L"qa dir"); us(&name, path);
+    memset(&fl, 0xAB, sizeof fl);
+    CHECK(pNtQueryFullAttributesFile(&oa, &fl) == 0 && (fl.Attributes & FILE_ATTRIBUTE_DIRECTORY) && fl.Eof.QuadPart == 0 && fl.Alloc.QuadPart == 0);
+    HANDLE dh = CreateFileW(L"qa dir", FILE_READ_ATTRIBUTES, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    struct { LARGE_INTEGER Creation, Access, Write, Change, Alloc, Eof; ULONG Attributes, pad; } nf;
+    IOSB qio;
+    CHECK(dh != INVALID_HANDLE_VALUE && NtQueryInformationFile(dh, &qio, &nf, sizeof nf, 34 /* FileNetworkOpenInformation */) == 0 &&
+          nf.Eof.QuadPart == 0 && nf.Alloc.QuadPart == 0);
+    /* a name relative to RootDirectory; a trailing backslash after a file name is no name (STATUS_OBJECT_NAME_INVALID), after a directory it is */
+    OA roa = { sizeof roa, dh, &name, 0x40 };
+    us(&name, L"a file.txt");
+    CHECK(pNtQueryFullAttributesFile(&roa, &fl) == 0 && fl.Eof.QuadPart == 8);
+    us(&name, L"no such file");
+    CHECK(pNtQueryFullAttributesFile(&roa, &fl) == (NTSTATUS)0xC0000034);
+    CloseHandle(dh);
+    nt_path(path, L"qa dir\\a file.txt\\"); us(&name, path);
+    CHECK(pNtQueryAttributesFile(&oa, &b) == (NTSTATUS)0xC0000033);
+    nt_path(path, L"qa dir\\"); us(&name, path);
+    CHECK(pNtQueryAttributesFile(&oa, &b) == 0 && (b.Attributes & FILE_ATTRIBUTE_DIRECTORY));
+    /* review 258 L1: a delete-pending file is STATUS_DELETE_PENDING (was STATUS_ACCESS_DENIED), gone after the last close */
+    nt_path(path, L"qa dir\\a file.txt"); us(&name, path);
+    h = CreateFileW(L"qa dir\\a file.txt", DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    FILE_DISPOSITION_INFO di = { TRUE };
+    CHECK(h != INVALID_HANDLE_VALUE && SetFileInformationByHandle(h, FileDispositionInfo, &di, sizeof di));
+    memset(&b, 0xCD, sizeof b);
+    CHECK(pNtQueryAttributesFile(&oa, &b) == (NTSTATUS)0xC0000056 && b.Attributes == 0xCDCDCDCD);
+    CHECK(pNtQueryFullAttributesFile(&oa, &fl) == (NTSTATUS)0xC0000056);
+    CloseHandle(h);
+    CHECK(pNtQueryAttributesFile(&oa, &b) == (NTSTATUS)0xC0000034);
+    DeleteFileW(L"qa dir\\a file.txt");
+    RemoveDirectoryW(L"qa dir");
+}
+/* "qattr DIR" (run_tests.sh made DIR with host objects a Windows program cannot make): a FIFO answers without blocking
+ * (review 258 L1: the open waited for a writer), a directory without read permission answers (the open failed with
+ * STATUS_ACCESS_DENIED), a symlink gives its target's attributes, a dangling one is a missing name */
+static int query_attributes_host(const char *dir)
+{
+    NTF(NTSTATUS, NtQueryAttributesFile, OA *, void *);
+    NTF(NTSTATUS, NtQueryFullAttributesFile, OA *, void *);
+    if (!pNtQueryAttributesFile || !pNtQueryFullAttributesFile) return 1;
+    struct { LARGE_INTEGER Creation, Access, Write, Change; ULONG Attributes, pad; } b;
+    struct { LARGE_INTEGER Creation, Access, Write, Change, Alloc, Eof; ULONG Attributes, pad; } fl;
+    WCHAR path[600]; USTR name; OA oa = { sizeof oa, NULL, &name, 0x40 };
+#define QPATH(leaf) do { swprintf(path, 600, L"\\??\\%hs\\%ls", dir, leaf); for (WCHAR *q = path; *q; q++) if (*q == L'/') *q = L'\\'; us(&name, path); } while (0)
+    QPATH(L"fifo");
+    CHECK(pNtQueryAttributesFile(&oa, &b) == 0 && !(b.Attributes & FILE_ATTRIBUTE_DIRECTORY));
+    CHECK(pNtQueryFullAttributesFile(&oa, &fl) == 0 && fl.Eof.QuadPart == 0);
+    QPATH(L"locked");
+    CHECK(pNtQueryAttributesFile(&oa, &b) == 0 && (b.Attributes & FILE_ATTRIBUTE_DIRECTORY));
+    CHECK(pNtQueryFullAttributesFile(&oa, &fl) == 0 && fl.Eof.QuadPart == 0 && fl.Alloc.QuadPart == 0);
+    QPATH(L"link");
+    CHECK(pNtQueryFullAttributesFile(&oa, &fl) == 0 && fl.Eof.QuadPart == 5 && !(fl.Attributes & FILE_ATTRIBUTE_DIRECTORY));
+    QPATH(L"dangling");
+    CHECK(pNtQueryAttributesFile(&oa, &b) == (NTSTATUS)0xC0000034);
+#undef QPATH
+    printf(fails ? "NTDLL QATTR FAIL\n" : "NTDLL QATTR OK\n");
+    return fails;
+}
 int main(int argc, char **argv)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -1569,12 +1693,14 @@ int main(int argc, char **argv)
     RtlDosPathNameToNtPathName_U = (dos2nt_t)GetProcAddress(nt, "RtlDosPathNameToNtPathName_U");
     RtlFreeUnicodeString = (freeus_t)GetProcAddress(nt, "RtlFreeUnicodeString");
     if (fails) { printf("NTDLL FAIL\n"); return 1; }
+    if (argc > 2 && !strcmp(argv[1], "qattr")) return query_attributes_host(argv[2]);
     if (argc > 1 && !strcmp(argv[1], "path")) {   /* this test alone */
         test_rtl_path();
         printf(fails ? "NTDLL PATH FAIL\n" : "NTDLL PATH OK\n");
         return fails;
     }
     test_rtl_path();
+    test_query_attributes();
 
     /* ---- files ---- */
     WCHAR path[600]; USTR name; OA oa = { sizeof oa, NULL, &name, 0x40 /* OBJ_CASE_INSENSITIVE */ }; IOSB io; HANDLE f;

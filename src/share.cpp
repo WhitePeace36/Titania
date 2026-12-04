@@ -317,6 +317,23 @@ bool tt_share_delete_pending(tt_object *o)
     return r;
 }
 
+/* a file by its identity, without an open of it (NtQueryAttributesFile: STATUS_DELETE_PENDING): its delete-pending flag,
+ * valid while some open of it is left in any process. Makes no lock file. */
+bool tt_share_path_delete_pending(dev_t dev, ino_t ino)
+{
+    {
+        Locked l;
+        for (entry *e : entries)
+            if (e->dev == dev && e->ino == ino) return pending(e) && (!e->idle || others(e->fd, B_OPEN));
+    }
+    int fd = open(lock_path(dev, ino).c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return false;
+    content c = {};
+    bool r = pread(fd, &c, sizeof c, 0) == (ssize_t)sizeof c && c.magic == MAGIC && c.delete_pending && others(fd, B_OPEN);
+    close(fd);
+    return r;
+}
+
 static bool dir_empty(const char *path)
 {
     extern bool tt_dir_is_empty(const char *path);
