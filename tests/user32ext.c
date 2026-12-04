@@ -482,6 +482,93 @@ static void test_gui_resources(void)
 
 /* pointer, touch and gestures: no pointer device, pointer id, touch input or gesture handle exists, so each query
  * fails as Windows does for an unknown one; the touch window registration is kept */
+/* ---- CallMsgFilter(A/W) and win32u's NtUserCallMsgFilter: WH_SYSMSGFILTER first, then WH_MSGFILTER; TRUE when a
+ * hook returned non-zero (bug: missing, CEF's delay-load import of CallMsgFilterW raised 0xC06D007F) ---- */
+static int mf_order[8], mf_n; static LRESULT mf_sys_ret, mf_ret; static HHOOK mf_hook_sys, mf_hook, mf_hook2;
+static UINT mf_seen_msg; static int mf_seen_code; static LPARAM mf_lp;
+typedef BOOL (WINAPI *msgfilter_fn)(MSG *, int);
+static msgfilter_fn mf_reenter;
+static LRESULT CALLBACK mf_sys_proc(int c, WPARAM w, LPARAM l)
+{
+    if (mf_n < 8) mf_order[mf_n++] = 1;
+    mf_seen_code = c; mf_seen_msg = ((MSG *)l)->message; mf_lp = l;
+    ((MSG *)l)->message = 0x1234;   /* the hooks get a copy */
+    return mf_sys_ret ? mf_sys_ret : CallNextHookEx(mf_hook_sys, c, w, l);
+}
+static LRESULT CALLBACK mf_proc(int c, WPARAM w, LPARAM l)
+{
+    if (mf_n < 8) mf_order[mf_n++] = 2;
+    if (mf_reenter) { msgfilter_fn f = mf_reenter; mf_reenter = NULL; if (mf_n < 8) mf_order[mf_n++] = f((MSG *)l, c) ? 8 : 9; }
+    return mf_ret ? mf_ret : CallNextHookEx(mf_hook, c, w, l);
+}
+static LRESULT CALLBACK mf_proc2(int c, WPARAM w, LPARAM l) { if (mf_n < 8) mf_order[mf_n++] = 3; (void)w; (void)l; (void)c; return 7; }
+static void test_msg_filter(void)
+{
+    HMODULE u = GetModuleHandleA("user32.dll"), w32u = LoadLibraryA("win32u.dll");
+    msgfilter_fn fw = (msgfilter_fn)GetProcAddress(u, "CallMsgFilterW"), fa = (msgfilter_fn)GetProcAddress(u, "CallMsgFilterA"),
+                 f0 = (msgfilter_fn)GetProcAddress(u, "CallMsgFilter"), fnt = w32u ? (msgfilter_fn)GetProcAddress(w32u, "NtUserCallMsgFilter") : NULL;
+    CHECK(fw && fa && f0 && fnt);
+    if (!fw || !fa || !f0 || !fnt) return;
+    MSG m = { NULL, WM_KEYDOWN, 'A', 0, 0, { 0, 0 } };
+    /* no hooks: FALSE, the message is not read (NULL too) */
+    CHECK(!fw(&m, MSGF_DIALOGBOX) && !fw(NULL, 0));
+    mf_hook = SetWindowsHookExW(WH_MSGFILTER, mf_proc, NULL, GetCurrentThreadId());
+    mf_hook2 = SetWindowsHookExW(WH_MSGFILTER, mf_proc2, NULL, GetCurrentThreadId());   /* newest first: runs first */
+    CHECK(mf_hook && mf_hook2);
+    CHECK(UnhookWindowsHookEx(mf_hook2));
+    mf_hook_sys = SetWindowsHookExW(WH_SYSMSGFILTER, mf_sys_proc, NULL, 0);
+    CHECK(mf_hook_sys != NULL);
+    /* both return 0: SYSMSGFILTER, then MSGFILTER, FALSE; the caller's message is unchanged */
+    mf_n = 0; mf_sys_ret = 0; mf_ret = 0;
+    CHECK(!fw(&m, MSGF_MENU) && mf_n == 2 && mf_order[0] == 1 && mf_order[1] == 2);
+    CHECK(mf_seen_code == MSGF_MENU && mf_seen_msg == WM_KEYDOWN && m.message == WM_KEYDOWN && mf_lp != (LPARAM)&m);
+    /* a WH_MSGFILTER hook answering: TRUE */
+    mf_n = 0; mf_ret = 1;
+    CHECK(fa(&m, MSGF_DIALOGBOX) == TRUE && mf_n == 2);
+    /* the WH_SYSMSGFILTER hook answering: TRUE, WH_MSGFILTER is not called */
+    mf_n = 0; mf_sys_ret = 5; mf_ret = 0;
+    CHECK(f0(&m, MSGF_DIALOGBOX) == TRUE && mf_n == 1 && mf_order[0] == 1);
+    mf_n = 0; mf_sys_ret = 0;
+    CHECK(fnt(&m, MSGF_SCROLLBAR) == FALSE && mf_n == 2 && mf_seen_code == MSGF_SCROLLBAR);
+    /* a message number above WM_MAXIMUM and a NULL message with hooks: ERROR_INVALID_PARAMETER, no hook */
+    MSG bad = m; bad.message = 0x10000;
+    mf_n = 0; SetLastError(0);
+    CHECK(!fw(&bad, 0) && GetLastError() == ERROR_INVALID_PARAMETER && mf_n == 0);
+    SetLastError(0);
+    CHECK(!fw(NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER && mf_n == 0);
+    /* reentrancy: a WH_MSGFILTER hook calling CallMsgFilter does not run itself again (the SYSMSGFILTER hook does) */
+    mf_n = 0; mf_reenter = fw;
+    CHECK(!fw(&m, 0) && mf_n == 4 && mf_order[1] == 2 && mf_order[2] == 1 && mf_order[3] == 9);
+    /* unhooked: FALSE again without a hook */
+    CHECK(UnhookWindowsHookEx(mf_hook_sys) && UnhookWindowsHookEx(mf_hook));
+    mf_n = 0;
+    CHECK(!fw(&m, 0) && mf_n == 0);
+}
+
+/* ---- small exports Chromium/CEF probe: IsImmersiveProcess, GdiInitializeLanguagePack, ImmDisableTextFrameService ---- */
+static void test_cef_probes(void)
+{
+    BOOL (WINAPI *imm)(HANDLE) = (BOOL (WINAPI *)(HANDLE))GetProcAddress(GetModuleHandleA("user32.dll"), "IsImmersiveProcess");
+    CHECK(imm != NULL);
+    if (imm) {
+        SetLastError(0xdead); CHECK(!imm(GetCurrentProcess()) && GetLastError() == 0);
+        HANDLE qp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
+        SetLastError(0xdead); CHECK(qp && !imm(qp) && GetLastError() == 0);
+        if (qp) CloseHandle(qp);
+        qp = OpenProcess(SYNCHRONIZE, FALSE, GetCurrentProcessId());
+        SetLastError(0); CHECK(qp && !imm(qp) && GetLastError() == ERROR_ACCESS_DENIED);
+        if (qp) CloseHandle(qp);
+        HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        SetLastError(0); CHECK(!imm(ev) && GetLastError() == ERROR_INVALID_HANDLE);
+        CloseHandle(ev);
+        SetLastError(0); CHECK(!imm(NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+    }
+    DWORD (WINAPI *lp)(DWORD) = (DWORD (WINAPI *)(DWORD))GetProcAddress(LoadLibraryA("gdi32.dll"), "GdiInitializeLanguagePack");
+    CHECK(lp && lp(0) && lp(0));
+    BOOL (WINAPI *tfs)(DWORD) = (BOOL (WINAPI *)(DWORD))GetProcAddress(LoadLibraryA("imm32.dll"), "ImmDisableTextFrameService");
+    CHECK(tfs && tfs(0) && tfs(GetCurrentThreadId()) && tfs((DWORD)-1));
+}
+
 static void test_touch_pointer(void)
 {
     HWND h = CreateWindowW(L"STATIC", L"touch", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
@@ -562,6 +649,8 @@ int main(void)
     test_callback_dead_sender();
     test_hotkeys();
     test_touch_pointer();
+    test_msg_filter();
+    test_cef_probes();
     /* strings */
     WCHAR buf[64];
     CHECK(LoadStringW(inst, 1, buf, 64) == 5 && !wcscmp(buf, L"Hello"));

@@ -620,7 +620,29 @@ static WINAPI LRESULT tt_CallNextHookEx(HANDLE hh, int c, WPARAM w, LPARAM l)
     return n ? n->fn(c, w, l) : 0;
 }
 
+/* CallMsgFilter: the WH_SYSMSGFILTER hooks, then (if they return 0) the WH_MSGFILTER ones; TRUE when a hook returned
+ * non-zero. As in Windows' user32: with no such hook FALSE without reading the message, a message number above
+ * WM_MAXIMUM (0xFFFF) is ERROR_INVALID_PARAMETER, and the hooks get a copy. Titania's hooks have no A/W form: the
+ * three exports (and win32u's NtUserCallMsgFilter) are one function. A NULL message fails instead of faulting. */
+static WINAPI BOOL tt_CallMsgFilterW(MSG *msg, int code)
+{
+    tt_hook *h = __atomic_load_n(&hook_list, __ATOMIC_ACQUIRE);
+    if (!h) return FALSE;
+    DWORD tid = (DWORD)tt_ensure_thread()->tid;
+    pthread_mutex_lock(&hook_lock);
+    bool hooked = hook_next(h, 6 /* WH_SYSMSGFILTER */, tid) || hook_next(h, -1 /* WH_MSGFILTER */, tid);
+    pthread_mutex_unlock(&hook_lock);
+    if (!hooked) return FALSE;
+    if (!msg || (msg->message & ~0xFFFFu)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    MSG copy = *msg;
+    if (tt_user32::call_hooks(6, code, 0, (LPARAM)&copy)) return TRUE;
+    return tt_user32::call_hooks(-1, code, 0, (LPARAM)&copy) != 0;
+}
+static WINAPI BOOL tt_CallMsgFilterA(MSG *msg, int code) { return tt_CallMsgFilterW(msg, code); }
+static WINAPI BOOL tt_CallMsgFilter(MSG *msg, int code) { return tt_CallMsgFilterW(msg, code); }
+
 TT_EXPORTS("user32", user32, TT_X(RegisterClassExW), TT_X(RegisterClassExA), TT_X(RegisterClassW), TT_X(RegisterClassA), TT_X(UnregisterClassW),
     TT_X(UnregisterClassA), TT_X(GetClassInfoExW), TT_X(GetClassInfoW), TT_X(GetClassInfoExA), TT_X(GetClassNameW), TT_X(GetClassNameA),
     TT_X(GetClassLongPtrW), TT_X(SetClassLongPtrW), TT_X(GetClassLongW), TT_X(SetClassLongW), TT_X(GetClassWord), TT_X(SetClassWord),
-    TT_X(GetClassLongPtrA), TT_X(GetClassInfoA), TT_X(SetWindowsHookExW), TT_X(SetWindowsHookExA), TT_X(UnhookWindowsHookEx), TT_X(CallNextHookEx))
+    TT_X(GetClassLongPtrA), TT_X(GetClassInfoA), TT_X(SetWindowsHookExW), TT_X(SetWindowsHookExA), TT_X(UnhookWindowsHookEx), TT_X(CallNextHookEx),
+    TT_X(CallMsgFilterW), TT_X(CallMsgFilterA), TT_X(CallMsgFilter))

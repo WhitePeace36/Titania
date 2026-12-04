@@ -693,11 +693,15 @@ static WINAPI BOOL tt_GdiFlush(void)
 }
 static WINAPI DWORD tt_GdiSetBatchLimit(DWORD n) { (void)n; return 1; }
 static WINAPI DWORD tt_GdiGetBatchLimit(void) { return 1; }
+/* GdiInitializeLanguagePack: Windows loads LPK (complex-script layout) here; Chromium calls it before its sandbox
+ * lockdown. Titania's text layout is always present: success (non-zero), any argument */
+static WINAPI DWORD tt_GdiInitializeLanguagePack(DWORD arg) { (void)arg; return TRUE; }
 
 TT_EXPORTS("gdi32", gdi32_core_region, TT_X(CreateRectRgn), TT_X(CreateRectRgnIndirect), TT_X(CreateEllipticRgn), TT_X(CreateEllipticRgnIndirect),
     TT_X(CreateRoundRectRgn), TT_X(CreatePolyPolygonRgn), TT_X(CreatePolygonRgn), TT_X(CombineRgn), TT_X(SetRectRgn), TT_X(OffsetRgn),
     TT_X(GetRgnBox), TT_X(PtInRegion), TT_X(RectInRegion), TT_X(EqualRgn), TT_X(GetRegionData), TT_X(ExtCreateRegion), TT_X(ExtSelectClipRgn),
     TT_X(SelectClipRgn), TT_X(IntersectClipRect), TT_X(ExcludeClipRect), TT_X(OffsetClipRgn), TT_X(GetClipBox), TT_X(GetClipRgn), TT_X(GetRandomRgn),
-    TT_X(GetMetaRgn), TT_X(SetMetaRgn), TT_X(PtVisible), TT_X(RectVisible), TT_X(GdiFlush), TT_X(GdiSetBatchLimit), TT_X(GdiGetBatchLimit))
+    TT_X(GetMetaRgn), TT_X(SetMetaRgn), TT_X(PtVisible), TT_X(RectVisible), TT_X(GdiFlush), TT_X(GdiSetBatchLimit), TT_X(GdiGetBatchLimit),
+    TT_X(GdiInitializeLanguagePack))
 TT_EXPORTS("user32", user32_gdi_region, TT_X(GetDC), TT_X(GetWindowDC), TT_X(GetDCEx), TT_X(ReleaseDC), TT_X(WindowFromDC), TT_X(BeginPaint),
     TT_X(EndPaint))

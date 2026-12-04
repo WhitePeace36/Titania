@@ -171,6 +171,15 @@ static WINAPI DWORD tt_WaitForInputIdle(HANDLE p, DWORD ms)
     if (!process_handle_ok(p)) { tt_set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
     return 0;
 }
+/* IsImmersiveProcess: no process here is a UWP (immersive) app. Like Windows it needs a process handle with query
+ * access, and clears the last error on the answer FALSE so callers can tell it from a failure. */
+static WINAPI BOOL tt_IsImmersiveProcess(HANDLE p)
+{
+    if (!process_handle_ok(p)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!tt_process_access_ok(p, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    tt_set_last_error(0);
+    return FALSE;
+}
 /* GDI and USER objects of this process (audit 5.5: was always 0): GR_GDIOBJECTS 0, GR_USEROBJECTS 1, their peaks 2 and
  * 4. The USER count is the windows (Titania's only USER objects in a table); peak = current. Another process: 0 */
 extern DWORD gdi_object_count(bool peak);
@@ -923,7 +932,7 @@ TT_EXPORTS("user32", user32_more,
 TT_EXPORTS("user32", user32_misc, TT_X(MessageBeep), TT_X(RegisterWindowMessageW), TT_X(RegisterWindowMessageA),
     TT_X(AllowSetForegroundWindow),
     TT_X(LockSetForegroundWindow), TT_X(GetUserObjectInformationW), TT_X(GetProcessWindowStation), TT_X(GetThreadDesktop), TT_X(IsHungAppWindow),
-    TT_X(WaitForInputIdle), TT_X(GetGuiResources), TT_X(GetLastInputInfo), TT_X(ChangeWindowMessageFilter), TT_X(ChangeWindowMessageFilterEx), TT_X(SetPropW),
+    TT_X(WaitForInputIdle), TT_X(IsImmersiveProcess), TT_X(GetGuiResources), TT_X(GetLastInputInfo), TT_X(ChangeWindowMessageFilter), TT_X(ChangeWindowMessageFilterEx), TT_X(SetPropW),
     TT_X(GetPropW), TT_X(RemovePropW), TT_X(SetPropA), TT_X(GetPropA), TT_X(RemovePropA), TT_X(GetWindowInfo), TT_X(GetTitleBarInfo),
     TT_X(WindowFromPoint), TT_X(ChildWindowFromPoint), TT_X(ChildWindowFromPointEx), TT_X(RealChildWindowFromPoint), TT_X(OffsetRect), TT_X(SetRect),
     TT_X(SetRectEmpty), TT_X(IsRectEmpty), TT_X(CopyRect), TT_X(EqualRect), TT_X(PtInRect), TT_X(InflateRect), TT_X(IntersectRect), TT_X(UnionRect),

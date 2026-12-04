@@ -246,6 +246,10 @@ static WINAPI BOOL tt_ImmDisableIME(DWORD tid)
     else disabled_threads.push_back(tid ? tid : current_tid());
     return TRUE;
 }
+/* ImmDisableTextFrameService: turns off the Text Services Framework (Cicero) for a thread (0: this one, -1: the process).
+ * Titania's IME is the compositor's text-input protocol, never TSF, so there is nothing to tear down: TRUE, as
+ * Windows answers once TSF is off. */
+static WINAPI BOOL tt_ImmDisableTextFrameService(DWORD tid) { (void)tid; return TRUE; }
 static WINAPI BOOL tt_ImmIsIME(void *hkl) { (void)hkl; return tt_wl_text_input_available(); }
 static WINAPI BOOL tt_ImmGetOpenStatus(void *himc) { imc *c = ctx_of(himc); return c && c->open; }
 static WINAPI BOOL tt_ImmSetOpenStatus(void *himc, BOOL open)
@@ -436,7 +440,7 @@ static WINAPI BOOL tt_TitaniaInjectIme(const WCHAR *preedit, int cbegin, int cen
 
 TT_EXPORTS("imm32", imm32_core,
     TT_X(ImmGetContext), TT_X(ImmReleaseContext), TT_X(ImmCreateContext), TT_X(ImmDestroyContext), TT_X(ImmAssociateContext),
-    TT_X(ImmAssociateContextEx), TT_X(ImmDisableIME), TT_X(ImmIsIME), TT_X(ImmGetOpenStatus), TT_X(ImmSetOpenStatus),
+    TT_X(ImmAssociateContextEx), TT_X(ImmDisableIME), TT_X(ImmDisableTextFrameService), TT_X(ImmIsIME), TT_X(ImmGetOpenStatus), TT_X(ImmSetOpenStatus),
     TT_X(ImmGetConversionStatus), TT_X(ImmSetConversionStatus), TT_X(ImmGetCompositionStringW), TT_X(ImmGetCompositionStringA),
     TT_X(ImmSetCompositionStringW), TT_X(ImmSetCompositionStringA), TT_X(ImmNotifyIME), TT_X(ImmSetCompositionWindow),
     TT_X(ImmGetCompositionWindow), TT_X(ImmSetCandidateWindow), TT_X(ImmGetCandidateWindow), TT_X(ImmGetCandidateListW), TT_X(ImmGetCandidateListA), TT_X(ImmGetDefaultIMEWnd),
