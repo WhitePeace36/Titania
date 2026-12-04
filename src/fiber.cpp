@@ -113,10 +113,19 @@ __asm__(
     ".size tt_fiber_trampoline, .-tt_fiber_trampoline\n");
 #endif
 
-/* a fiber procedure that returns ends the thread, as on Windows */
+/* a fiber procedure that returns ends the thread, as on Windows. x86 enters it as a thread's start routine
+ * (src/process.cpp tt_call_thread_start: esp = 4 mod 16 at its entry), not with the 12 mod 16 of a call from
+ * Titania's realigned C code; Windows promises 4-byte alignment only, but Linux code a program runs itself sees
+ * the stack it is given (the Easy Anti-Cheat case of the thread start) */
+#ifdef __x86_64__
+static inline void call_fiber_proc(tt_fiber *f) { f->proc(f->param); }
+#else
+extern "C" DWORD tt_call_thread_start(DWORD (WINAPI *fn)(void *), void *arg);
+static inline void call_fiber_proc(tt_fiber *f) { tt_call_thread_start((DWORD (WINAPI *)(void *))(void (*)(void))f->proc, f->param);   /* (its return value unused) */ }
+#endif
 extern "C" __attribute__((noreturn, used)) void tt_fiber_entry(tt_fiber *f)
 {
-    f->proc(f->param);
+    call_fiber_proc(f);
     typedef void (WINAPI *exit_t)(DWORD);
     ((exit_t)tt_builtin_lookup("kernel32", "ExitThread"))(0);
     __builtin_unreachable();

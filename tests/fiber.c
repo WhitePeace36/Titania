@@ -112,6 +112,35 @@ static void test_fls_free(void)
     CloseHandle(t); CloseHandle(fls_set_ev); CloseHandle(fls_go_ev);
 }
 
+/* The stack at a fiber procedure's entry: as at a thread's start routine (tests/threads.c), x86 esp = 4 mod 16 (Wine's
+ * layout; Windows promises 4-byte alignment only), x64 rsp = 8 mod 16. Bug: x86 entered it with esp = 12 mod 16 (a
+ * call from Titania's realigned C code). The probe records it and goes on in sp_rest, as a tail call. */
+volatile DWORD sp_mod[4] = { 99, 99, 99, 99 }, sp_args[4];
+volatile int sp_n;
+void WINAPI fiber_sp_probe(void *p);
+void WINAPI fiber_sp_rest(void *p) { sp_args[sp_n++ & 3] = (DWORD)(ULONG_PTR)p; SwitchToFiber(main_fiber); }
+#ifdef _WIN64
+__asm__(".globl fiber_sp_probe\nfiber_sp_probe:\n    movq %rsp, %rax\n    andl $15, %eax\n    movl sp_n(%rip), %edx\n    andl $3, %edx\n"
+        "    leaq sp_mod(%rip), %r8\n    movl %eax, (%r8,%rdx,4)\n    jmp fiber_sp_rest\n");
+#else
+__asm__(".globl _fiber_sp_probe@4\n_fiber_sp_probe@4:\n    movl %esp, %eax\n    andl $15, %eax\n    movl _sp_n, %edx\n    andl $3, %edx\n"
+        "    movl %eax, _sp_mod(,%edx,4)\n    jmp _fiber_sp_rest@4\n");
+#endif
+static void fiber_stack_tests(void)
+{
+    DWORD want = sizeof(void *) == 8 ? 8 : 4;
+    /* the default stack, sizes that are not multiples of 16, a large one: the same at every entry */
+    static const SIZE_T sizes[4][2] = { { 0, 0 }, { 4100, 8196 }, { 65536 + 4, 65536 + 12 }, { 1 << 20, 4 << 20 } };
+    for (int i = 0; i < 4; i++) {
+        void *f = CreateFiberEx(sizes[i][0], sizes[i][1], 0, fiber_sp_probe, (void *)(ULONG_PTR)(0x5150 + i));
+        CHECK(f != NULL);
+        if (!f) continue;
+        SwitchToFiber(f);
+        if (sp_mod[i] != want) printf("FAIL fiber %d: entry stack %lu mod 16, want %lu\n", i, sp_mod[i], want);
+        CHECK(sp_mod[i] == want && sp_args[i] == 0x5150u + i);
+        DeleteFiber(f);
+    }
+}
 int main(void)
 {
     CHECK(!IsThreadAFiber());
@@ -135,6 +164,7 @@ int main(void)
     DeleteFiber(f2);
     CHECK(fls_destroyed == 1);                 /* FLS callbacks ran for the deleted fiber */
     DeleteFiber(f1);
+    fiber_stack_tests();
     CHECK(ConvertFiberToThread() && !IsThreadAFiber());
 
     HANDLE t = CreateThread(NULL, 0, thread_with_fiber, NULL, 0, NULL);
