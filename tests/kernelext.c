@@ -3672,6 +3672,250 @@ static void test_tp_unregister_races(void)
     if (cg_late || running_after) printf("cleanup group cancel: %ld callbacks started after the close, %d closes returned while one ran\n", cg_late, running_after);
     CHECK(!cg_late && !running_after && cg_started == cg_ended);
 }
+/* review 242 M1 for timer queues: a periodic 1 ms timer-queue timer whose callbacks overlap; one of them calls
+ * DeleteTimerQueueTimer(q, t, INVALID_HANDLE_VALUE) (or DeleteTimerQueueEx(q, INVALID_HANDLE_VALUE)). It returns TRUE,
+ * every other callback has returned by then and none starts later (bug: FALSE with ERROR_IO_PENDING while other
+ * callbacks still ran or were queued; DeleteTimerQueueEx waited for its own timer: a hang) */
+static HANDLE tq_q, tq_t, tq_t2, tq_done;
+static volatile LONG tq_started, tq_ended, tq_late, tq_once, tq_ret, tq_err, tq_ret_started, tq_ret_ended, tq_returned, tq_mode;
+static volatile LONG tq2_started, tq2_ended, tq2_late, tq2_at_ret_started, tq2_at_ret_ended;
+static void CALLBACK tq_cb(void *ctx, BOOLEAN fired)
+{
+    (void)ctx;
+    LONG n = InterlockedIncrement(&tq_started);
+    if (tq_returned) InterlockedIncrement(&tq_late);
+    if (!fired) InterlockedIncrement(&tq_late);   /* (a timer callback always gets TRUE) */
+    if (n >= 20 && !InterlockedExchange(&tq_once, 1)) {
+        SetLastError(0xdeadbeef);
+        tq_ret = tq_mode == 0 ? DeleteTimerQueueTimer(tq_q, tq_t, INVALID_HANDLE_VALUE) : DeleteTimerQueueEx(tq_q, INVALID_HANDLE_VALUE);
+        tq_err = GetLastError();
+        tq_ret_started = tq_started; tq_ret_ended = tq_ended;
+        tq2_at_ret_started = tq2_started; tq2_at_ret_ended = tq2_ended;
+        tq_returned = 1;
+        InterlockedIncrement(&tq_ended);
+        SetEvent(tq_done);
+        return;
+    }
+    Sleep(n % 3);   /* 0-2 ms on a 1 ms period: callbacks overlap */
+    InterlockedIncrement(&tq_ended);
+}
+/* the queue's other timer (DeleteTimerQueueEx): busy callbacks of its own */
+static void CALLBACK tq2_cb(void *ctx, BOOLEAN fired)
+{
+    (void)ctx; (void)fired;
+    InterlockedIncrement(&tq2_started);
+    if (tq_returned) InterlockedIncrement(&tq2_late);
+    Sleep(1);
+    InterlockedIncrement(&tq2_ended);
+}
+/* two callbacks of one timer delete it blocking at once: one TRUE, the other ERROR_INVALID_HANDLE, no hang */
+static volatile LONG td_calls, td_true, td_false_ih, td_other, td_finished, td_mode;
+static HANDLE td_in2, td_done;
+static void CALLBACK td_cb(void *ctx, BOOLEAN fired)
+{
+    (void)ctx; (void)fired;
+    LONG n = InterlockedIncrement(&td_calls);
+    if (n == 1) WaitForSingleObject(td_in2, 3000);
+    else if (n == 2) { SetEvent(td_in2); Sleep(50); }
+    else return;
+    SetLastError(0xdeadbeef);
+    BOOL r = td_mode == 0 ? DeleteTimerQueueTimer(tq_q, tq_t, INVALID_HANDLE_VALUE) : DeleteTimerQueueEx(tq_q, INVALID_HANDLE_VALUE);
+    DWORD e = GetLastError();
+    if (r) InterlockedIncrement(&td_true); else if (e == ERROR_INVALID_HANDLE) InterlockedIncrement(&td_false_ih); else InterlockedIncrement(&td_other);
+    if (InterlockedIncrement(&td_finished) == 2) SetEvent(td_done);
+}
+/* a one-shot timer deletes itself: blocking TRUE (nothing else to wait for); NULL: ERROR_IO_PENDING (its own callback runs) */
+static volatile LONG t1_ret, t1_err;
+static void CALLBACK t1_cb(void *ctx, BOOLEAN fired)
+{
+    (void)fired;
+    SetLastError(0xdeadbeef);
+    t1_ret = DeleteTimerQueueTimer(tq_q, tq_t, (HANDLE)ctx); t1_err = GetLastError();
+    SetEvent(tq_done);
+}
+/* review 246 M1: asynchronous DeleteTimerQueueTimer(NULL) of busy timers, then DeleteTimerQueueEx(q, INVALID_HANDLE_VALUE):
+ * each timer is closed once (bug: Ex closed timers a DeleteTimerQueueTimer had closed already, which could be freed in
+ * between: a use-after-free, or a double free), Ex returns TRUE only once every callback returned, none runs later */
+#define MR_N 16
+static HANDLE mr_q, mr_t[MR_N];
+static volatile LONG mr_started, mr_ended, mr_late, mr_returned, mr_bad_ret;
+static void CALLBACK mr_cb(void *ctx, BOOLEAN fired)
+{
+    (void)ctx; (void)fired;
+    InterlockedIncrement(&mr_started);
+    if (mr_returned) InterlockedIncrement(&mr_late);
+    for (volatile int i = 0; i < ((LONG_PTR)ctx % 5) * 4000; i++) {}
+    InterlockedIncrement(&mr_ended);
+}
+/* review 246 L1: one callback of a timer is in its blocking self-delete (waiting for the second one), the second calls
+ * DeleteTimerQueueEx(INVALID_HANDLE_VALUE): ERROR_INVALID_HANDLE at once (bug: TRUE while the first still ran) */
+static HANDLE l1_q, l1_t, l1_go2, l1_done;
+static volatile LONG l1_calls, l1_self_ret, l1_ex_ret, l1_ex_err, l1_finished;
+static void CALLBACK l1_cb(void *ctx, BOOLEAN fired)
+{
+    (void)ctx; (void)fired;
+    LONG n = InterlockedIncrement(&l1_calls);
+    if (n == 1) {
+        WaitForSingleObject(l1_go2, 3000);
+        l1_self_ret = DeleteTimerQueueTimer(l1_q, l1_t, INVALID_HANDLE_VALUE);
+    } else if (n == 2) {
+        SetEvent(l1_go2); Sleep(100);   /* (the first one is waiting for this one now) */
+        SetLastError(0xdeadbeef);
+        l1_ex_ret = DeleteTimerQueueEx(l1_q, INVALID_HANDLE_VALUE); l1_ex_err = GetLastError();
+    } else return;
+    if (InterlockedIncrement(&l1_finished) == 2) SetEvent(l1_done);
+}
+static HANDLE l2_release, l2_in;
+static void CALLBACK l2_cb(void *ctx, BOOLEAN fired) { (void)ctx; (void)fired; SetEvent(l2_in); WaitForSingleObject(l2_release, 5000); InterlockedIncrement(&mr_ended); }
+static void test_tq_delete_races(void)
+{
+    /* M1 */
+    int bad = 0;
+    for (int it = 0; it < 200 && !bad; it++) {
+        mr_started = mr_ended = mr_late = mr_returned = mr_bad_ret = 0;
+        mr_q = CreateTimerQueue();
+        for (int i = 0; i < MR_N; i++) CHECK(CreateTimerQueueTimer(&mr_t[i], mr_q, mr_cb, (void *)(LONG_PTR)i, 0, 1, WT_EXECUTEDEFAULT));
+        Sleep(it % 3);
+        /* asynchronous deletes of some (busy: ERROR_IO_PENDING, or gone: TRUE), then Ex while their callbacks return
+         * (a handle deleted already is not touched again: the race is Ex against their callbacks, not the app's) */
+        int step = 1 + it % 3;
+        for (int i = 0; i < MR_N; i += step) {
+            SetLastError(0xdeadbeef);
+            BOOL dr = DeleteTimerQueueTimer(mr_q, mr_t[i], NULL);
+            DWORD de = GetLastError();
+            if (!(dr ? de == 0xdeadbeef : de == ERROR_IO_PENDING)) InterlockedIncrement(&mr_bad_ret);
+        }
+        for (volatile int i = 0; i < (it % 7) * 1000; i++) {}
+        SetLastError(0xdeadbeef);
+        BOOL r = DeleteTimerQueueEx(mr_q, INVALID_HANDLE_VALUE);
+        DWORD e = GetLastError();
+        LONG s_at = mr_started, e_at = mr_ended;
+        mr_returned = 1;
+        Sleep(it == 199 ? 100 : 2);
+        if (r != TRUE || e != 0xdeadbeef || s_at != e_at || mr_late || mr_bad_ret) {
+            printf("timer delete race %d: Ex %d err %lu, at return %ld started %ld ended, %ld late, %ld bad results\n", it, r, e, s_at, e_at, mr_late, mr_bad_ret);
+            bad++;
+        }
+    }
+    CHECK(!bad);
+
+    /* the review's case: an asynchronous delete while the callback runs, then a blocking DeleteTimerQueueEx; L2: a
+     * second DeleteTimerQueueEx while the first one is pending fails at once (bug: it replaced the first one's event);
+     * a deleting queue takes no new timer; a timer Ex deleted is an invalid handle */
+    HANDLE comp = CreateEventW(NULL, TRUE, FALSE, NULL), t2;
+    l2_release = CreateEventW(NULL, TRUE, FALSE, NULL); l2_in = CreateEventW(NULL, FALSE, FALSE, NULL);
+    mr_q = CreateTimerQueue(); mr_ended = 0;
+    CHECK(CreateTimerQueueTimer(&mr_t[0], mr_q, l2_cb, NULL, 0, 0, WT_EXECUTEDEFAULT));
+    CHECK(CreateTimerQueueTimer(&mr_t[1], mr_q, mr_cb, NULL, 100000, 0, WT_EXECUTEDEFAULT));
+    CHECK(WaitForSingleObject(l2_in, 5000) == WAIT_OBJECT_0);
+    SetLastError(0xdeadbeef); CHECK(!DeleteTimerQueueTimer(mr_q, mr_t[0], NULL) && GetLastError() == ERROR_IO_PENDING);
+    SetLastError(0xdeadbeef); CHECK(!DeleteTimerQueueTimer(mr_q, mr_t[0], NULL) && GetLastError() == ERROR_INVALID_HANDLE);   /* (deleted) */
+    SetLastError(0xdeadbeef); CHECK(!DeleteTimerQueueEx(mr_q, comp) && GetLastError() == ERROR_IO_PENDING);
+    SetLastError(0xdeadbeef); CHECK(!DeleteTimerQueueEx(mr_q, INVALID_HANDLE_VALUE) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!DeleteTimerQueueEx(mr_q, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); t2 = (HANDLE)0x1234;
+    CHECK(!CreateTimerQueueTimer(&t2, mr_q, mr_cb, NULL, 0, 0, WT_EXECUTEDEFAULT) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(WaitForSingleObject(comp, 100) == WAIT_TIMEOUT);
+    SetEvent(l2_release);
+    CHECK(WaitForSingleObject(comp, 5000) == WAIT_OBJECT_0 && mr_ended == 1);
+    /* async delete, then the blocking Ex waits for the running callback */
+    ResetEvent(l2_release); mr_ended = 0;
+    mr_q = CreateTimerQueue();
+    CHECK(CreateTimerQueueTimer(&mr_t[0], mr_q, l2_cb, NULL, 0, 0, WT_EXECUTEDEFAULT));
+    CHECK(WaitForSingleObject(l2_in, 5000) == WAIT_OBJECT_0);
+    CHECK(!DeleteTimerQueueTimer(mr_q, mr_t[0], NULL) && GetLastError() == ERROR_IO_PENDING);
+    HANDLE rel = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)(void *)SetEvent, l2_release, CREATE_SUSPENDED, NULL);
+    ResumeThread(rel);   /* (releases it while Ex waits, or before) */
+    SetLastError(0xdeadbeef); CHECK(DeleteTimerQueueEx(mr_q, INVALID_HANDLE_VALUE) && GetLastError() == 0xdeadbeef && mr_ended == 1);
+    WaitForSingleObject(rel, 5000); CloseHandle(rel);
+    CloseHandle(comp); CloseHandle(l2_release); CloseHandle(l2_in);
+
+    /* L1 */
+    l1_go2 = CreateEventW(NULL, FALSE, FALSE, NULL); l1_done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    l1_calls = l1_finished = 0; l1_self_ret = l1_ex_ret = -1;
+    l1_q = CreateTimerQueue();
+    CHECK(CreateTimerQueueTimer(&l1_t, l1_q, l1_cb, NULL, 0, 5, WT_EXECUTEDEFAULT));
+    CHECK(WaitForSingleObject(l1_done, 10000) == WAIT_OBJECT_0);   /* watchdog */
+    if (l1_self_ret != TRUE || l1_ex_ret != FALSE || l1_ex_err != ERROR_INVALID_HANDLE)
+        printf("self-delete vs Ex: self %ld, Ex %ld err %lu\n", l1_self_ret, l1_ex_ret, l1_ex_err);
+    CHECK(l1_self_ret == TRUE && l1_ex_ret == FALSE && l1_ex_err == ERROR_INVALID_HANDLE);
+    Sleep(30);
+    CHECK(l1_calls == 2);
+    CHECK(DeleteTimerQueueEx(l1_q, INVALID_HANDLE_VALUE));   /* (its timer is gone; the queue was not deleted) */
+    CloseHandle(l1_go2); CloseHandle(l1_done);
+}
+static void test_tq_delete_from_callback(void)
+{
+    tq_done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    /* 1. DeleteTimerQueueTimer (mode 0, own queue and default queue) and DeleteTimerQueueEx (mode 1, with a second
+     * periodic timer in the queue) from a callback of a 1 ms periodic timer */
+    for (int mode = 0; mode < 3; mode++) {
+        int rounds = 0, bad = 0;
+        for (int it = 0; it < 20 && !bad; it++, rounds++) {
+            tq_started = tq_ended = tq_late = tq_once = tq_returned = tq_ret_started = tq_ret_ended = 0; tq_ret = -1; tq_err = 0;
+            tq2_started = tq2_ended = tq2_late = tq2_at_ret_started = tq2_at_ret_ended = 0;
+            tq_mode = mode == 2;
+            tq_q = mode == 1 ? NULL : CreateTimerQueue();   /* mode 1: the default queue */
+            CHECK(mode == 1 || tq_q);
+            tq_t2 = NULL;
+            if (mode == 2) CHECK(CreateTimerQueueTimer(&tq_t2, tq_q, tq2_cb, NULL, 0, 1, WT_EXECUTEDEFAULT));
+            CHECK(CreateTimerQueueTimer(&tq_t, tq_q, tq_cb, NULL, 0, 1, WT_EXECUTEDEFAULT));
+            DWORD wr = WaitForSingleObject(tq_done, 10000);   /* watchdog: a hang is a failure */
+            if (wr != WAIT_OBJECT_0) { printf("timer delete mode %d: no delete after 10 s (started %ld)\n", mode, tq_started); bad++; break; }
+            LONG at_ret = tq_ret_started;
+            Sleep(it == 19 ? 200 : 20);   /* (200 ms once: no callback afterwards) */
+            if (tq_ret != TRUE || tq_err != 0xdeadbeef || tq_ret_ended != at_ret - 1 || tq_started != at_ret || tq_late
+                || tq2_late || tq2_at_ret_started != tq2_at_ret_ended || tq2_started != tq2_at_ret_started) {
+                printf("timer delete mode %d round %d: ret %ld err %lu, at return %ld started %ld ended, later %ld started, %ld late;"
+                       " other timer at return %ld started %ld ended, later %ld, %ld late\n", mode, it, tq_ret, tq_err, at_ret,
+                       tq_ret_ended, tq_started, tq_late, tq2_at_ret_started, tq2_at_ret_ended, tq2_started, tq2_late);
+                bad++;
+            }
+            if (mode == 0) { SetLastError(0xdeadbeef); CHECK(DeleteTimerQueueEx(tq_q, INVALID_HANDLE_VALUE) && GetLastError() == 0xdeadbeef); }   /* (its only timer is gone; bug: CreateEventW's 0 leaked) */
+        }
+        CHECK(!bad && rounds == 20);
+    }
+
+    /* 2. two callbacks delete at once: the timer (0) or its queue (1) */
+    for (int mode = 0; mode < 2; mode++) {
+        td_in2 = CreateEventW(NULL, FALSE, FALSE, NULL); td_done = CreateEventW(NULL, FALSE, FALSE, NULL);
+        td_calls = td_true = td_false_ih = td_other = td_finished = 0; td_mode = mode;
+        tq_q = CreateTimerQueue();
+        CHECK(CreateTimerQueueTimer(&tq_t, tq_q, td_cb, NULL, 0, 5, WT_EXECUTEDEFAULT));
+        CHECK(WaitForSingleObject(td_done, 10000) == WAIT_OBJECT_0);   /* watchdog */
+        if (td_true != 1 || td_false_ih != 1 || td_other) printf("double delete mode %d: %ld TRUE, %ld ERROR_INVALID_HANDLE, %ld other\n", mode, td_true, td_false_ih, td_other);
+        CHECK(td_true == 1 && td_false_ih == 1 && !td_other);
+        Sleep(50);
+        CHECK(td_calls == 2);
+        if (mode == 0) CHECK(DeleteTimerQueueEx(tq_q, INVALID_HANDLE_VALUE));
+        CloseHandle(td_in2); CloseHandle(td_done);
+    }
+
+    /* 3. a one-shot timer: blocking delete from its callback TRUE; NULL event FALSE/ERROR_IO_PENDING; an event:
+     * FALSE/ERROR_IO_PENDING, the event once the callback returned */
+    HANDLE comp = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE evs[3] = { INVALID_HANDLE_VALUE, NULL, comp };
+    for (int k = 0; k < 3; k++) {
+        tq_q = CreateTimerQueue(); t1_ret = -1; t1_err = 0;
+        CHECK(CreateTimerQueueTimer(&tq_t, tq_q, t1_cb, evs[k], 0, 0, WT_EXECUTEDEFAULT));
+        CHECK(WaitForSingleObject(tq_done, 5000) == WAIT_OBJECT_0);
+        if (k == 0) CHECK(t1_ret == TRUE && t1_err == 0xdeadbeef);
+        else CHECK(t1_ret == FALSE && t1_err == ERROR_IO_PENDING);
+        if (k == 2) CHECK(WaitForSingleObject(comp, 2000) == WAIT_OBJECT_0);
+        Sleep(20);
+        CHECK(DeleteTimerQueueEx(tq_q, INVALID_HANDLE_VALUE));
+    }
+    /* 4. DeleteTimerQueueEx(INVALID_HANDLE_VALUE) from a one-shot timer, its queue's only timer: TRUE, no hang */
+    tq_q = CreateTimerQueue(); tq_started = tq_ended = tq_late = tq_returned = 0; tq_once = 0; tq_mode = 1; tq_ret = -1;
+    tq_started = 19;   /* the first callback deletes */
+    CHECK(CreateTimerQueueTimer(&tq_t, tq_q, tq_cb, NULL, 0, 0, WT_EXECUTEDEFAULT));
+    CHECK(WaitForSingleObject(tq_done, 10000) == WAIT_OBJECT_0);
+    CHECK(tq_ret == TRUE && tq_err == 0xdeadbeef);
+    /* invalid: NULL queue for DeleteTimerQueueEx, NULL timer */
+    SetLastError(0xdeadbeef); CHECK(!DeleteTimerQueueEx(NULL, INVALID_HANDLE_VALUE) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!DeleteTimerQueueTimer(NULL, NULL, INVALID_HANDLE_VALUE) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CloseHandle(comp); CloseHandle(tq_done);
+}
 static void test_tp_wait_give_back(BOOL (WINAPI *set_ex)(PTP_WAIT, HANDLE, PFILETIME, void *))
 {
     static const char *names[] = { "auto-reset event", "semaphore", "mutex", "synchronization timer" };
@@ -3929,6 +4173,8 @@ static void test_tp_waits(void)
     test_tp_wait_give_back(set_ex);
     test_tp_wait_followups(set_ex);
     test_tp_unregister_races();
+    test_tq_delete_from_callback();
+    test_tq_delete_races();
 }
 
 int main(int argc, char **argv)

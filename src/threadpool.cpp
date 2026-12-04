@@ -91,8 +91,9 @@ void owner_done(item_owner *o, int what)
 bool close_async(item_owner *o, int *others = nullptr)
 {
     pthread_mutex_lock(&o->lock);
+    bool was = o->closed;   /* closed before: owner_done reaps it (review 246 M1: a second close of an idle one freed it twice) */
     o->closed = true;
-    bool idle = !o->queued && !o->running;
+    bool idle = !was && !o->queued && !o->running;
     if (others) *others = o->queued + o->running - (tp_current == o ? 1 : 0);
     pthread_mutex_unlock(&o->lock);
     if (idle) o->destroy(o);
@@ -917,8 +918,17 @@ struct timer_queue {
     std::deque<struct legacy_timer *> timers;
     bool deleting = false;
     HANDLE done = nullptr;   /* DeleteTimerQueueEx's event: set when the last timer is gone */
+    struct legacy_timer *keep = nullptr;   /* a blocking DeleteTimerQueueEx from this timer's callback: */
+    HANDLE others_done = nullptr;          /* set when only keep is left */
 };
-struct legacy_timer { tp_timer *tp; WAITORTIMER cb; void *ctx; timer_queue *q; };
+/* deleted (q->lock): claimed by a delete; only the claimer closes it (review 246 M1: DeleteTimerQueueEx closed a timer a
+ * DeleteTimerQueueTimer had closed already, freed meanwhile: a use-after-free, or a double free) */
+struct legacy_timer { tp_timer *tp; WAITORTIMER cb; void *ctx; timer_queue *q; bool deleted; };
+static bool legacy_claim(legacy_timer *l)
+{
+    pthread_mutex_lock(&l->q->lock); bool first = !l->deleted; l->deleted = true; pthread_mutex_unlock(&l->q->lock);
+    return first;
+}
 static timer_queue default_queue;
 static void WINAPI legacy_timer_cb(instance *in, void *ctx, tp_timer *t) { (void)in; (void)t; legacy_timer *l = (legacy_timer *)ctx; l->cb(l->ctx, TRUE); }
 /* the timer's pool object is gone: out of its queue; a queue being deleted goes with its last timer */
@@ -931,7 +941,10 @@ static void legacy_timer_free(void *p)
     delete l;
     bool last = q->deleting && q->timers.empty();
     HANDLE done = q->done;
+    HANDLE od = q->others_done && q->timers.size() == 1 && q->timers.front() == q->keep ? q->others_done : nullptr;
+    if (od) q->others_done = nullptr;
     pthread_mutex_unlock(&q->lock);
+    if (od) { static Handle_fn se = k32<Handle_fn>("SetEvent"); se(od); }
     if (!last) return;
     delete q;
     if (done) { static Handle_fn se = k32<Handle_fn>("SetEvent"); se(done); }
@@ -942,10 +955,17 @@ static WINAPI BOOL tt_CreateTimerQueueTimer(HANDLE *out, HANDLE queue, WAITORTIM
     (void)flags;
     if (!out || !cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     timer_queue *q = queue ? (timer_queue *)queue : &default_queue;
-    legacy_timer *l = new legacy_timer{ nullptr, cb, ctx, q };
+    legacy_timer *l = new legacy_timer{ nullptr, cb, ctx, q, false };
     l->tp = tt_CreateThreadpoolTimer(legacy_timer_cb, l, nullptr);
+    pthread_mutex_lock(&q->lock);
+    if (q->deleting) {   /* a queue being deleted takes no timer (it would never go) */
+        pthread_mutex_unlock(&q->lock);
+        close_async(&l->tp->owner); delete l;
+        tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE;
+    }
     l->tp->owner.legacy = l; l->tp->owner.free_legacy = legacy_timer_free;
-    pthread_mutex_lock(&q->lock); q->timers.push_back(l); pthread_mutex_unlock(&q->lock);
+    q->timers.push_back(l);
+    pthread_mutex_unlock(&q->lock);
     int64_t rel = -(int64_t)due * 10000;
     tt_SetThreadpoolTimer(l->tp, &rel, period, 0);
     *out = (HANDLE)l;
@@ -963,26 +983,54 @@ static WINAPI BOOL tt_ChangeTimerQueueTimer(HANDLE queue, HANDLE timer, ULONG du
 /* completion INVALID_HANDLE_VALUE: wait for a running callback, TRUE. Otherwise asynchronous, as on
  * Windows (bug: it blocked until a running callback returned, from any thread): TRUE when the timer
  * is gone at once, else FALSE with ERROR_IO_PENDING and the timer goes (and the event is set) when
- * its callback returns */
+ * its callback returns. claimed: the caller claimed l (DeleteTimerQueueEx), else it is claimed here; a timer another
+ * delete claimed fails with ERROR_INVALID_HANDLE (a deleted handle) */
+static BOOL delete_timer(legacy_timer *l, HANDLE completion, bool claimed)
+{
+    tp_timer *t = l->tp;
+    item_owner *o = &t->owner;
+    bool own = tp_current == o;
+    if (completion == (HANDLE)(LONG_PTR)-1 && own) {
+        /* the blocking form from the timer's own callback (review 242 M1, as UnregisterWaitEx): nothing of it may run
+         * after this returns (bug: FALSE with ERROR_IO_PENDING while a periodic timer's other callbacks still ran or
+         * were queued, and the caller freed their context). Disarmed under t_lock first, so no new fire is queued;
+         * queued ones are dropped; callbacks running on other threads are waited for (running == 1 is only this
+         * one, so it never waits for itself). A second blocking delete racing from another callback of it does not
+         * wait (both would wait for each other): it fails as the handle is going. Claimed by another delete (an
+         * asynchronous one, which closes it): still waited for, but not closed again (this callback keeps l alive). */
+        bool mine = claimed || legacy_claim(l);
+        timer_arm(&t->entry, 0, 0, false);
+        timer_forget(&t->entry);
+        pthread_mutex_lock(&o->lock);
+        if (o->drop) { pthread_mutex_unlock(&o->lock); tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        o->drop = true;
+        while (o->running > 1) pthread_cond_wait(&o->idle, &o->lock);
+        pthread_mutex_unlock(&o->lock);
+        cancel_queued(o);
+        if (mine) close_async(o);   /* freed when this callback returns: may free l and t then */
+        return TRUE;
+    }
+    if (!claimed && !legacy_claim(l)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (completion == (HANDLE)(LONG_PTR)-1) {
+        timer_arm(&t->entry, 0, 0, false);
+        timer_forget(&t->entry);
+        close_wait(o);
+        return TRUE;
+    }
+    o->done_event = completion;
+    pthread_mutex_lock(&o->lock);
+    bool busy = o->queued || o->running;
+    pthread_mutex_unlock(&o->lock);
+    close_timer_async(t, nullptr);   /* may free l and t */
+    if (busy) { tt_set_last_error(997 /* ERROR_IO_PENDING */); return FALSE; }
+    return TRUE;
+}
 static WINAPI BOOL tt_DeleteTimerQueueTimer(HANDLE queue, HANDLE timer, HANDLE completion)
 {
     (void)queue;
     legacy_timer *l = (legacy_timer *)timer;
     if (!l) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tp_timer *t = l->tp;
-    if (completion == (HANDLE)(LONG_PTR)-1 && tp_current != &t->owner) {
-        timer_arm(&t->entry, 0, 0, false);
-        timer_forget(&t->entry);
-        close_wait(&t->owner);
-        return TRUE;
-    }
-    if (completion != (HANDLE)(LONG_PTR)-1) t->owner.done_event = completion;
-    pthread_mutex_lock(&t->owner.lock);
-    bool busy = t->owner.queued || t->owner.running;
-    pthread_mutex_unlock(&t->owner.lock);
-    close_timer_async(t, nullptr);   /* may free l and t */
-    if (busy) { tt_set_last_error(997 /* ERROR_IO_PENDING */); return FALSE; }
-    return TRUE;
+    return delete_timer(l, completion, false);
 }
 /* deletes the queue's timers; INVALID_HANDLE_VALUE waits for their callbacks. Otherwise TRUE when all
  * are gone at once, else FALSE with ERROR_IO_PENDING (the event is set when the last one goes) */
@@ -991,29 +1039,56 @@ static WINAPI BOOL tt_DeleteTimerQueueEx(HANDLE queue, HANDLE completion)
     if (!queue) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     timer_queue *q = (timer_queue *)queue;
     bool wait = completion == (HANDLE)(LONG_PTR)-1;
+    static Handle_fn ch = k32<Handle_fn>("CloseHandle");
+    static WaitMulti_fn wmo = k32<WaitMulti_fn>("WaitForMultipleObjects");
+    DWORD err = tt_get_last_error();   /* (a success leaves it: CreateEventW and the timers' deletes set it) */
+    HANDLE ev = wait ? k32<CreateEventW_fn>("CreateEventW")(nullptr, TRUE, FALSE, nullptr) : nullptr;
+    if (wait && !ev) return FALSE;   /* (CreateEventW's error; review 246 L3: TRUE without waiting) */
     pthread_mutex_lock(&q->lock);
-    std::deque<legacy_timer *> ts = q->timers;
-    q->deleting = true; q->done = wait ? nullptr : completion;
-    bool empty = ts.empty();
+    /* blocking, from the callback of one of its timers (review 242 M1): this timer cannot go before its callback
+     * returns, so the call waits for the others only and deletes this one as its own blocking delete does; the queue
+     * goes when the callback returns (bug: it waited for the queue's last timer, its own: a hang) */
+    legacy_timer *self = nullptr;
+    if (wait) for (legacy_timer *l : q->timers) if (tp_current == &l->tp->owner) self = l;
+    bool self_dropping = false;   /* another callback of self is in its blocking self-delete, waiting for this one */
+    if (self) { pthread_mutex_lock(&self->tp->owner.lock); self_dropping = self->tp->owner.drop; pthread_mutex_unlock(&self->tp->owner.lock); }
+    /* a queue being deleted already (a second DeleteTimerQueueEx; review 246 L2: it replaced the first one's event,
+     * which then waited for ever), or self's other callback waits for this one (review 246 L1): fails at once */
+    if (q->deleting || self_dropping) {
+        pthread_mutex_unlock(&q->lock); if (ev) ch(ev);
+        tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE;
+    }
+    /* the timers this call deletes: those no DeleteTimerQueueTimer claimed (review 246 M1); the others are already
+     * going and only waited for (they stay in q->timers until freed) */
+    std::deque<legacy_timer *> ts;
+    for (legacy_timer *l : q->timers) if (l != self && !l->deleted) { l->deleted = true; ts.push_back(l); }
+    size_t live = q->timers.size();
+    bool going = live > ts.size() + (self ? 1 : 0);   /* claimed by others, not gone yet */
+    q->deleting = true; q->done = wait ? (self ? nullptr : ev) : completion;
+    if (self) { q->keep = self; q->others_done = live > 1 ? ev : nullptr; }
     pthread_mutex_unlock(&q->lock);
-    if (empty) {
+    if (!live) {
         delete q;
-        if (completion && !wait) { static Handle_fn se = k32<Handle_fn>("SetEvent"); se(completion); }
+        if (wait) ch(ev);
+        else if (completion) { static Handle_fn se = k32<Handle_fn>("SetEvent"); se(completion); }
+        tt_set_last_error(err);
         return TRUE;
     }
     if (wait) {
-        HANDLE ev = k32<CreateEventW_fn>("CreateEventW")(nullptr, TRUE, FALSE, nullptr);
-        pthread_mutex_lock(&q->lock); q->done = ev; pthread_mutex_unlock(&q->lock);
-        for (legacy_timer *l : ts) tt_DeleteTimerQueueTimer(queue, (HANDLE)l, nullptr);
-        static WaitMulti_fn wmo = k32<WaitMulti_fn>("WaitForMultipleObjects");
-        wmo(1, &ev, FALSE, INFINITE);
-        static Handle_fn ch = k32<Handle_fn>("CloseHandle");
+        bool others = !self || live > 1;
+        for (legacy_timer *l : ts) delete_timer(l, nullptr, true);   /* (the last one may free q, without self) */
+        if (others) wmo(1, &ev, FALSE, INFINITE);   /* the last one gone (self: all but this one) */
         ch(ev);
+        /* self: q and self go when this callback returns. FALSE: another callback of it began its own blocking
+         * delete meanwhile and waits for this one, so something of it can still run (review 246 L1) */
+        if (self && !delete_timer(self, completion, false)) return FALSE;
+        tt_set_last_error(err);
         return TRUE;
     }
-    bool pending = false;
-    for (legacy_timer *l : ts) if (!tt_DeleteTimerQueueTimer(queue, (HANDLE)l, nullptr)) pending = true;   /* the last one may free q */
+    bool pending = going;
+    for (legacy_timer *l : ts) if (!delete_timer(l, nullptr, true)) pending = true;   /* the last one may free q */
     if (pending) { tt_set_last_error(997 /* ERROR_IO_PENDING */); return FALSE; }
+    tt_set_last_error(err);
     return TRUE;
 }
 static WINAPI BOOL tt_DeleteTimerQueue(HANDLE queue) { return tt_DeleteTimerQueueEx(queue, nullptr); }
