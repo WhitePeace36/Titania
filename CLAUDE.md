@@ -2,7 +2,7 @@
 
 Wayland-native Windows compatibility runtime for x86-64 Linux (no X11/XWayland, no wineserver). Before changing
 a subsystem, read the relevant sections of `docs/arch/<subsystem>.md` (`grep -n '^#'` lists them; the top
-comment of a `src/` file says what it holds). Testing detail: `docs/arch/testing.md`.
+comment of a `src/` file says what it holds). Testing detail: `docs/arch/testing.md`. Agents: also `.claude/AGENT-RULES.md`.
 
 ## Design priorities
 - Performance first: the goal is to beat Wine/Proton and ideally Windows. Keep hot paths (syscalls, waits,
