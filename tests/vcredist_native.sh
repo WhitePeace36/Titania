@@ -12,7 +12,9 @@ B=${1:-build}
 R=$(cd "$B" && pwd)/titania
 P=$(cd "$B" && pwd)/vcredist-prefix
 rm -rf "${P:?}"
-unset TITANIA_VCREDIST_URL_X64 TITANIA_VCREDIST_URL_X86 TITANIA_VCREDIST_TEST_ROOT WAYLAND_DISPLAY TITANIA_DLL_PATH
+unset TITANIA_VCREDIST_URL_X64 TITANIA_VCREDIST_URL_X86 TITANIA_VCREDIST_TEST_ROOT TITANIA_DLL_PATH WAYLAND_SOCKET
+# headless: a display name with no socket; unset would mean wayland-0 in the session runtime dir (libwayland)
+WAYLAND_DISPLAY=titania-none-$$; export WAYLAND_DISPLAY
 export TITANIA_VCREDIST=0 TITANIA_LOCALE=en-US
 out=$("$R" --install-vcredist "$P" 2>&1); rc=$?
 if [ $rc -ne 0 ]; then

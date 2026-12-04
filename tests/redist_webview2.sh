@@ -41,7 +41,9 @@ patch "$F" next.exe 1 4 0 0                  # another major.minor
 patch "$B/tests/vcredist_fake.exe" other.exe 1 3 319 41   # another product (the VC++ stand-in's resource)
 patch "$F" orig.exe 1 3 319 41 MicrosoftEdgeUpdateSetup.exe MicrosoftEdgeUpdateSetuX.exe
 export XDG_CACHE_HOME=$T/cache TITANIA_VCREDIST_TEST_ROOT=$T/ca/root.pem TITANIA_TEST_HOOKS=1 TITANIA_SHORTCUTS=0 TITANIA_PROTON=0
-unset TITANIA_VCREDIST WAYLAND_DISPLAY TITANIA_PREFIX
+unset TITANIA_VCREDIST TITANIA_PREFIX WAYLAND_SOCKET
+# headless: a display name with no socket; unset would mean wayland-0 in the session runtime dir (libwayland)
+WAYLAND_DISPLAY=titania-none-$$; export WAYLAND_DISPLAY
 C=$XDG_CACHE_HOME/titania/redist
 V=150.0.1234.56
 url() { export TITANIA_REDIST_URL_WEBVIEW2_X64="file://$S/$1"; }

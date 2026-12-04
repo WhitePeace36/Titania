@@ -22,7 +22,9 @@ S=$T/srv; mkdir -p "$S"
 python3 -I tests/authenticode_sign.py "$B/tests/vcredist_fake.exe" "$S/good.exe" --ca "$T/ca" --subject "/O=Microsoft Corporation/CN=.NET" || { echo "FAIL: signing"; exit 1; }
 python3 -I tests/authenticode_sign.py "$B/tests/vcredist_fake.exe" "$S/corp.exe" --ca "$T/ca" --subject "/O=Microsoft Corporation/CN=Microsoft Corporation"
 export XDG_CACHE_HOME=$T/cache TITANIA_VCREDIST_TEST_ROOT=$T/ca/root.pem TITANIA_TEST_HOOKS=1 TITANIA_SHORTCUTS=0 TITANIA_PROTON=0 TITANIA_REDIST_UI=0
-unset TITANIA_VCREDIST WAYLAND_DISPLAY TITANIA_PREFIX DOTNET_ROLL_FORWARD
+unset TITANIA_VCREDIST TITANIA_PREFIX DOTNET_ROLL_FORWARD WAYLAND_SOCKET
+# headless: a display name with no socket; unset would mean wayland-0 in the session runtime dir (libwayland)
+WAYLAND_DISPLAY=titania-none-$$; export WAYLAND_DISPLAY
 for m in 6 8 9 10; do
     for a in X64 X86; do
         x=; [ $a = X86 ] && x=X86

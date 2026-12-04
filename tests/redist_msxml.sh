@@ -18,7 +18,9 @@ python3 -I tests/authenticode_sign.py "$B/tests/vcredist_fake.exe" "$S/good.exe"
 export XDG_CACHE_HOME=$T/cache TITANIA_VCREDIST_TEST_ROOT=$T/ca/root.pem TITANIA_TEST_HOOKS=1 TITANIA_SHORTCUTS=0 TITANIA_PROTON=0
 export TITANIA_REDIST_URL_MSXML4_X86="file://$S/good.exe" TITANIA_REDIST_SHA256_MSXML4_X86=-
 export TITANIA_VCREDIST_URL_X64="file://$S/none.exe" TITANIA_VCREDIST_URL_X86="file://$S/none.exe"   # a new prefix's VC++ job: no network
-unset TITANIA_VCREDIST WAYLAND_DISPLAY TITANIA_PREFIX
+unset TITANIA_VCREDIST TITANIA_PREFIX WAYLAND_SOCKET
+# headless: a display name with no socket; unset would mean wayland-0 in the session runtime dir (libwayland)
+WAYLAND_DISPLAY=titania-none-$$; export WAYLAND_DISPLAY
 M=$(cd "$B/tests" && pwd)/redist_msxml.exe
 SRV='C:\\windows\\SysWOW64\\msxml4.dll'
 state() { grep -q "^state=$2\$" "$1/redist-msxml4.state" 2>/dev/null; }

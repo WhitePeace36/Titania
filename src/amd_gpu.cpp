@@ -281,7 +281,8 @@ int tt_vk_device_count(void)
 }
 /* Asked in another process (titania --vk-devices, src/process.cpp): the caller holds the loader lock (src/proton.cpp's
  * DLL search), and a Vulkan instance there hung with Mesa's device-select layer, which connects to the Wayland display.
- * The child has no WAYLAND_DISPLAY and NODEVICE_SELECT=1; it only counts. Unknown (no answer within 10 s, no
+ * The child has a WAYLAND_DISPLAY with no socket (unset would be wayland-0 in XDG_RUNTIME_DIR, review 246 M2), no
+ * WAYLAND_SOCKET and NODEVICE_SELECT=1; it only counts. Unknown (no answer within 10 s, no
  * child): true, as without the check. */
 bool tt_vk_has_device(void)
 {
@@ -290,9 +291,10 @@ bool tt_vk_has_device(void)
     if (c >= 0) return c;
     extern char **environ;
     std::vector<char *> env;
-    for (char **e = environ; e && *e; e++) if (strncmp(*e, "WAYLAND_DISPLAY=", 16) && strncmp(*e, "NODEVICE_SELECT=", 16)) env.push_back(*e);
-    char nods[] = "NODEVICE_SELECT=1";
-    env.push_back(nods); env.push_back(nullptr);
+    for (char **e = environ; e && *e; e++)
+        if (strncmp(*e, "WAYLAND_DISPLAY=", 16) && strncmp(*e, "WAYLAND_SOCKET=", 15) && strncmp(*e, "NODEVICE_SELECT=", 16)) env.push_back(*e);
+    char nods[] = "NODEVICE_SELECT=1", nowl[] = "WAYLAND_DISPLAY=titania-none";
+    env.push_back(nods); env.push_back(nowl); env.push_back(nullptr);
     char a0[] = "titania", a1[] = "--vk-devices";
     char *argv[] = { a0, a1, nullptr };
     int fd[2];

@@ -9,7 +9,9 @@ TESTS=${*:-crt oleaut32 appmodel fiber sockets atom codepage iocp pipe vm format
 make -j4 $(for t in $TESTS; do printf 'build/tests/%s.exe ' "$t"; done) || exit 1
 export TITANIA_VCREDIST=0 TITANIA_PROTON=0 TITANIA_BUNDLED=0 TITANIA_SHORTCUTS=0 TITANIA_MSGBOX=auto \
        TITANIA_LOCALE=en-US TITANIA_UI_LANGUAGE=en-US TITANIA_PREFIX="$PWD/build/test-prefix" TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1
-unset WAYLAND_DISPLAY
+unset WAYLAND_SOCKET
+# headless: a display name with no socket; unset would mean wayland-0 in the session runtime dir (libwayland)
+WAYLAND_DISPLAY=titania-none-$$; export WAYLAND_DISPLAY
 cd build/tests || exit 1
 fail=0
 for t in $TESTS; do

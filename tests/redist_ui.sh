@@ -18,7 +18,9 @@ ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); fi; }
 S=$T/srv; mkdir -p "$S"
 python3 -I tests/authenticode_sign.py "$B/tests/vcredist_fake.exe" "$S/good.exe" --ca "$T/ca" || { echo "FAIL: signing"; exit 1; }
 export XDG_CACHE_HOME=$T/cache TITANIA_VCREDIST_TEST_ROOT=$T/ca/root.pem TITANIA_TEST_HOOKS=1 TITANIA_SHORTCUTS=0 TITANIA_PROTON=0
-unset TITANIA_VCREDIST WAYLAND_DISPLAY TITANIA_PREFIX TITANIA_REDIST_UI
+unset TITANIA_VCREDIST TITANIA_PREFIX TITANIA_REDIST_UI WAYLAND_SOCKET
+# headless: a display name with no socket; unset would mean wayland-0 in the session runtime dir (libwayland)
+WAYLAND_DISPLAY=titania-none-$$; export WAYLAND_DISPLAY
 mkdir -p "$T/nowine"; export TITANIA_WINE_DLLS=$T/nowine   # no system Wine's d3dx9 in the way
 export VCFAKE_DLL="Z:$(printf %s "$(cd "$B" && pwd)/tests/redist_fix/redist_fix_dx.dll" | tr / '\\')"
 C=$XDG_CACHE_HOME/titania/redist

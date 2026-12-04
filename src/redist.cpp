@@ -1704,7 +1704,9 @@ bool install_one(const Entry &e, const std::string &prefix, int ai, const Instal
         a.resize(3);
         o.set_env.push_back(std::string("TITANIA_RAW_ARGS=") + e.args + (e.log_opt ? std::string(" ") + e.log_opt + " " + winlog : ""));
     }
-    if (background) o.unset_env = { "WAYLAND_DISPLAY" };   /* quiet: no window should appear anyway */
+    /* quiet: no window should appear anyway. A display name with no socket, not an unset WAYLAND_DISPLAY: unset is
+     * wayland-0 in XDG_RUNTIME_DIR for every Wayland client (review 246 M2: the child opened windows there) */
+    if (background) { o.set_env.push_back("WAYLAND_DISPLAY=titania-none"); o.unset_env = { "WAYLAND_SOCKET" }; }
     if (out.log) {
         o.out_fd = fileno(out.log);
         o.set_env.push_back("TITANIA_REDIST_CMDLINE_LOG=1");   /* each program of the install logs its command line (process.cpp) */

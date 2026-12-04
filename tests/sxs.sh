@@ -12,7 +12,9 @@ trap '[ -n "$KEEP" ] || rm -rf "$T"' EXIT
 fails=0
 ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); fi; }
 export TITANIA_VCREDIST=0 TITANIA_SHORTCUTS=0 TITANIA_PROTON=0
-unset WAYLAND_DISPLAY TITANIA_DLL_PATH
+unset TITANIA_DLL_PATH WAYLAND_SOCKET
+# headless: a display name with no socket; unset would mean wayland-0 in the session runtime dir (libwayland)
+WAYLAND_DISPLAY=titania-none-$$; export WAYLAND_DISPLAY
 ARCH=amd64; OTHER=x86; [ "$("$R" --version | grep -c i386)" -eq 1 ] && { ARCH=x86; OTHER=amd64; }
 FIX=$B/tests/sxs_fix
 TOK=0123456789abcdef

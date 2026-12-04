@@ -14,7 +14,9 @@ R=$(cd "$B" && pwd)/titania
 P=$(cd "$B" && pwd)/wpf-prefix
 command -v weston >/dev/null || { echo "WPF NATIVE SKIP: weston is not installed"; exit 0; }
 rm -rf "${P:?}"
-unset WAYLAND_DISPLAY TITANIA_PREFIX TITANIA_REDIST_URL_DOTNET48_X64 TITANIA_REDIST_SHA256_DOTNET48_X64 TITANIA_VCREDIST_TEST_ROOT
+unset TITANIA_PREFIX TITANIA_REDIST_URL_DOTNET48_X64 TITANIA_REDIST_SHA256_DOTNET48_X64 TITANIA_VCREDIST_TEST_ROOT WAYLAND_SOCKET
+# headless: a display name with no socket; unset would mean wayland-0 in the session runtime dir (libwayland)
+WAYLAND_DISPLAY=titania-none-$$; export WAYLAND_DISPLAY
 export TITANIA_VCREDIST=0 TITANIA_LOCALE=en-US TITANIA_SHORTCUTS=0 TITANIA_PROTON=0
 out=$("$R" --install-redist dotnet48 "$P" 2>&1); rc=$?
 if [ $rc -ne 0 ]; then

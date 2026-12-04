@@ -34,7 +34,9 @@ fetch() {  # version sha256 -> path of the verified package, BAD (hash mismatch:
 }
 [ -f "$B/tests/dstorage.exe" ] || { echo "REDIST DSTORAGE SKIP: $B/tests/dstorage.exe is not built"; exit 0; }
 export TITANIA_VCREDIST=0
-unset WAYLAND_DISPLAY
+unset WAYLAND_SOCKET
+# headless: a display name with no socket; unset would mean wayland-0 in the session runtime dir (libwayland)
+WAYLAND_DISPLAY=titania-none-$$; export WAYLAND_DISPLAY
 fails=0 ran=0
 for e in $PKGS; do
     v=${e%%:*}; h=${e#*:}

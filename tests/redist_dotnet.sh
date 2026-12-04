@@ -32,7 +32,9 @@ cp "$S/ndp48.exe" "$T/pay/Setup.exe"; printf 'not code\r\n' >"$T/pay/ParameterIn
 mkdir -p "$T/unsigned"; cp "$T/pay/"* "$T/unsigned/"; cp "$B/tests/vcredist_fake.exe" "$T/unsigned/Setup.exe"
 export XDG_CACHE_HOME=$T/cache TITANIA_VCREDIST_TEST_ROOT=$T/ca/root.pem TITANIA_TEST_HOOKS=1 TITANIA_SHORTCUTS=0 TITANIA_PROTON=0
 export TITANIA_REDIST_URL_DOTNET48_X64="file://$S/ndp48.exe" TITANIA_REDIST_SHA256_DOTNET48_X64=- VCFAKE_PAYLOAD="$(wpath "$T/pay")"
-unset TITANIA_VCREDIST WAYLAND_DISPLAY TITANIA_PREFIX
+unset TITANIA_VCREDIST TITANIA_PREFIX WAYLAND_SOCKET
+# headless: a display name with no socket; unset would mean wayland-0 in the session runtime dir (libwayland)
+WAYLAND_DISPLAY=titania-none-$$; export WAYLAND_DISPLAY
 inst() { "$R" --install-redist dotnet48 "$1" >"$T/out" 2>&1; }
 lstate() { grep -q "^state=$2\$" "$1/redist-dotnet48.state" 2>/dev/null; }
 FW=drive_c/windows/Microsoft.NET

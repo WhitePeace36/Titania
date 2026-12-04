@@ -44,7 +44,9 @@ PY
 printf 'not a zip archive' >"$T/srv/notzip.nupkg"
 MSI=$(sha "$T/w/GameInputRedist.msi")
 export TITANIA_VCREDIST_TEST_ROOT=$T/ca/root.pem TITANIA_TEST_HOOKS=1 TITANIA_SHORTCUTS=0 TITANIA_PROTON=0 TITANIA_REDIST_MEMBER_SHA256_GAMEINPUT_X64=$MSI
-unset TITANIA_VCREDIST WAYLAND_DISPLAY TITANIA_PREFIX
+unset TITANIA_VCREDIST TITANIA_PREFIX WAYLAND_SOCKET
+# headless: a display name with no socket; unset would mean wayland-0 in the session runtime dir (libwayland)
+WAYLAND_DISPLAY=titania-none-$$; export WAYLAND_DISPLAY
 # inst PREFIX PACKAGE [CACHE]: install from $T/srv/PACKAGE.nupkg, pinned (cache: one per prefix unless given)
 inst() {
     XDG_CACHE_HOME=${3:-$T/cache-${1##*/}} TITANIA_REDIST_URL_GAMEINPUT_X64="file://$T/srv/$2.nupkg" TITANIA_REDIST_SHA256_GAMEINPUT_X64=$(sha "$T/srv/$2.nupkg") \

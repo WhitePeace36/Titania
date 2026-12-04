@@ -22,7 +22,9 @@ sign "$F" "$S/evil.exe" --ca "$T/ca" --subject "/O=Evil Corp/CN=Evil Corp"
 sign "$F" "$S/tls.exe" --ca "$T/ca" --eku serverAuth          # no code signing
 cp "$F" "$S/unsigned.exe"
 export XDG_CACHE_HOME=$T/cache TITANIA_VCREDIST_TEST_ROOT=$T/ca/root.pem TITANIA_TEST_HOOKS=1 TITANIA_SHORTCUTS=0 TITANIA_PROTON=0
-unset TITANIA_VCREDIST WAYLAND_DISPLAY TITANIA_PREFIX
+unset TITANIA_VCREDIST TITANIA_PREFIX WAYLAND_SOCKET
+# headless: a display name with no socket; unset would mean wayland-0 in the session runtime dir (libwayland)
+WAYLAND_DISPLAY=titania-none-$$; export WAYLAND_DISPLAY
 C=$XDG_CACHE_HOME/titania/redist
 urls() { export TITANIA_VCREDIST_URL_X64="file://$S/$1" TITANIA_VCREDIST_URL_X86="file://$S/${2:-$1}"; }
 inst() { "$R" --install-vcredist "$1" >"$T/out" 2>&1; }

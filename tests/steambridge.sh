@@ -16,7 +16,9 @@ trap '[ -n "$SPID" ] && kill $SPID 2>/dev/null; [ -n "$KEEP" ] || rm -rf "$T"' E
 fails=0; n=0
 ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); printf '%s\n' "$out" | tail -6; tail -4 "$T/err"; fi; }
 export TITANIA_VCREDIST=0 TITANIA_SHORTCUTS=0 TITANIA_PROTON=0 TITANIA_BUNDLED=0 TITANIA_MSGBOX=auto
-unset WAYLAND_DISPLAY TITANIA_DLL_PATH SteamAppId SteamGameId SteamOverlayGameId STEAM_COMPAT_CLIENT_INSTALL_PATH PROTON_DISABLE_LSTEAMCLIENT
+unset TITANIA_DLL_PATH SteamAppId SteamGameId SteamOverlayGameId STEAM_COMPAT_CLIENT_INSTALL_PATH PROTON_DISABLE_LSTEAMCLIENT WAYLAND_SOCKET
+# headless: a display name with no socket; unset would mean wayland-0 in the session runtime dir (libwayland)
+WAYLAND_DISPLAY=titania-none-$$; export WAYLAND_DISPLAY
 SC=steamclient64.dll; [ -f "$BT/$SC" ] || SC=steamclient.dll
 # run HOME [VAR=value...] -- program args...: in prefix $P, from the tests directory. np: next fresh prefix (or $PFX)
 np() { n=$((n+1)); P=${PFX:-$T/prefix$n}; mkdir -p "$P"; }

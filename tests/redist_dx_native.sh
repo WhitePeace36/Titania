@@ -10,7 +10,9 @@ B=${1:-build}
 R=$(cd "$B" && pwd)/titania
 P=$(cd "$B" && pwd)/redist-dx-prefix
 C=${XDG_CACHE_HOME:-$HOME/.cache}/titania/redist
-unset TITANIA_VCREDIST_TEST_ROOT WAYLAND_DISPLAY TITANIA_DLL_PATH TITANIA_REDIST_SHA256_DIRECTX_X86
+unset TITANIA_VCREDIST_TEST_ROOT TITANIA_DLL_PATH TITANIA_REDIST_SHA256_DIRECTX_X86 WAYLAND_SOCKET
+# headless: a display name with no socket; unset would mean wayland-0 in the session runtime dir (libwayland)
+WAYLAND_DISPLAY=titania-none-$$; export WAYLAND_DISPLAY
 export TITANIA_VCREDIST=0 TITANIA_LOCALE=en-US TITANIA_WINE_DLLS=/nonexistent TITANIA_AUDIO=null
 if [ -n "$TITANIA_TEST_DIRECTX_REDIST" ] && [ -f "$TITANIA_TEST_DIRECTX_REDIST" ]; then
     export TITANIA_REDIST_URL_DIRECTX_X86="file://$TITANIA_TEST_DIRECTX_REDIST"
