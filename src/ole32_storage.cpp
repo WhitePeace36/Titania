@@ -108,11 +108,21 @@ struct FileBacking final : cfb::Backing {
 
 struct LockBytesBacking final : cfb::Backing {
     ILockBytes *lb;
+    /* the program's end as Stat last said (refreshed whenever a read goes beyond it: it may grow); no ReadAt at or past
+     * it, and none crossing it (bug: a FAT entry naming a sector past the end of the program's ILockBytes, or a short
+     * last sector, read there; a program's ILockBytes over an array may assert on that, the Guild Wars 2 class) */
+    uint64_t end = 0;
+    bool end_known = false;
     explicit LockBytesBacking(ILockBytes *l) : lb(l) { lb->AddRef(); }
     ~LockBytesBacking() override { lb->Release(); }
     HRESULT read(uint64_t off, void *buf, size_t n, size_t *got) override
     {
         *got = 0;
+        if (!end_known || off + n > end) end_known = size(&end) >= 0;
+        if (end_known) {
+            if (off >= end) return S_OK;
+            if (n > end - off) n = (size_t)(end - off);
+        }
         while (n) {
             ULONG k = (ULONG)std::min<size_t>(n, 1u << 30), r = 0;
             HRESULT hr = lb->ReadAt(off, buf, k, &r);
@@ -132,6 +142,7 @@ struct LockBytesBacking final : cfb::Backing {
             if (!w) return cfb::STG_E_WRITEFAULT;
             if (w > k) w = k;
             off += w; n -= w; buf = (const uint8_t *)buf + w;
+            if (end_known && off > end) end = off;
         }
         return S_OK;
     }
@@ -143,7 +154,7 @@ struct LockBytesBacking final : cfb::Backing {
         *n = st.cbSize;
         return S_OK;
     }
-    HRESULT set_size(uint64_t n) override { return lb->SetSize(n); }
+    HRESULT set_size(uint64_t n) override { HRESULT hr = lb->SetSize(n); end_known = false; return hr; }
     HRESULT flush() override { return lb->Flush(); }
 };
 

@@ -678,6 +678,41 @@ static void test_lockbytes_bounds(void)
         if (t.bad_reads) printf("cut %d: %d bad ReadAt of %d\n", k, t.bad_reads, t.reads);
         CHECK(t.bad_reads == 0 && t.ref == 1);
     }
+    /* the stream's last sector named past the end of the array (FAT entries cover 128 sectors, the file has fewer):
+     * bug: that sector was read there, a ReadAt past the program's end; it reads as zeros, like a short last sector */
+    {
+        BYTE *bad = malloc(size);
+        memcpy(bad, file, size);
+        ULONG fat0 = *(ULONG *)(bad + 0x4C), dir0 = *(ULONG *)(bad + 0x30), *fat = (ULONG *)(bad + 512 * (fat0 + 1)), secs = size / 512 - 1;
+        BYTE *ent = NULL;
+        for (int e = 0; e < 4; e++) if (!memcmp(bad + 512 * (dir0 + 1) + 128 * e, L"data", 10)) ent = bad + 512 * (dir0 + 1) + 128 * e;
+        CHECK(ent != NULL && secs + 2 < 128);
+        if (ent) {
+            ULONG c = *(ULONG *)(ent + 116), prev = 0, n = 0;
+            while (fat[c] != 0xFFFFFFFE && n < 64) { prev = c; c = fat[c]; n++; }
+            CHECK(n == 9);   /* 5000 bytes: 10 sectors */
+            fat[prev] = secs + 2; fat[secs + 2] = 0xFFFFFFFE;
+            strict_lockbytes t;
+            strict_lockbytes_init(&t, bad, size);
+            stg = NULL;
+            CHECK_HR(StgOpenStorageOnILockBytes(&t.iface, NULL, STGM_READ | STGM_SHARE_DENY_WRITE, NULL, 0, &stg), S_OK);
+            if (stg) {
+                st = NULL;
+                CHECK_HR(IStorage_OpenStream(stg, L"data", NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &st), S_OK);
+                if (st) {
+                    static BYTE back[sizeof payload];
+                    ULONG n2 = 0;
+                    IStream_Read(st, back, sizeof back, &n2);
+                    CHECK(n2 == sizeof payload && !memcmp(back, payload, 9 * 512) && !back[sizeof payload - 1]);
+                    IStream_Release(st);
+                }
+                IStorage_Release(stg);
+            }
+            if (t.bad_reads) printf("past the end: %d bad ReadAt of %d\n", t.bad_reads, t.reads);
+            CHECK(t.bad_reads == 0 && t.ref == 1);
+        }
+        free(bad);
+    }
     /* empty and 1 byte: not a storage, nothing read at the end */
     for (ULONG n = 0; n < 2; n++) {
         strict_lockbytes t;
