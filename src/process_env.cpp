@@ -969,8 +969,11 @@ static void spawn_environment(void)
  * Git, Node, CMake build "\home\user\..." on the current drive; PWD disagrees with GetCurrentDirectory;
  * XDG_CONFIG_HOME, SSH_AUTH_SOCK), shell state, the host's login (USER/LOGNAME: Python's getpass prefers them over
  * USERNAME), the display/session plumbing, the dynamic linker's settings, and what Wine/Proton hide too (HOME, PWD,
- * QT_*: QT_QPA_PLATFORM=wayland stops a Windows Qt launcher; VK_*: the host loader's ICD/layer paths). Kept: every
- * Windows-side consumer's settings (SteamAppId, STEAM_COMPAT_*, DXVK_*, VKD3D_*, PROTON_*, WINE*, SDL_*, MANGOHUD,
+ * QT_*: QT_QPA_PLATFORM=wayland stops a Windows Qt launcher; VK_*: the host loader's ICD/layer paths), and Wine's own
+ * settings (WINE*: WINEPREFIX, WINESERVER, WINELOADER and WINEDLLPATH name Unix paths, Lutris and Bottles set WINEDEBUG,
+ * WINEESYNC, WINE_LARGE_ADDRESS_AWARE: no Windows-side reader, Titania's runtime reads them with getenv, and a program
+ * that looks for them finds Wine; topic 255). Kept: every
+ * Windows-side consumer's settings (SteamAppId, STEAM_COMPAT_*, DXVK_*, VKD3D_*, PROTON_*, SDL_*, MANGOHUD,
  * __GL_*, RADV_*, ...) and what Windows ports use as well (LANG, LC_*, TERM, EDITOR, PYTHON*, GTK_THEME). The GTK/GIO
  * module and schema paths, XMODIFIERS and systemd's per-unit ids are host-only too. TITANIA_WINENV_<NAME>=v gives a
  * Windows program <NAME>=v all the same (tt_init_environment). */
@@ -981,7 +984,7 @@ static bool host_only_var(const char *e)
                                          "GDMSESSION", "GTK_MODULES", "GTK_PATH", "GIO_EXTRA_MODULES", "GSETTINGS_SCHEMA_DIR",
                                          "XMODIFIERS", "INVOCATION_ID", "JOURNAL_STREAM", "MANAGERPID", "SYSTEMD_EXEC_PID" };
     static const char *const prefixes[] = { "LD_", "XDG_", "DBUS_", "WAYLAND_", "QT_", "VK_", "SSH_", "KDE_",
-                                            "GNOME_", "XCURSOR_" };
+                                            "GNOME_", "XCURSOR_", "WINE" };
     const char *eq = strchr(e, '=');
     if (!eq) return false;
     size_t n = (size_t)(eq - e);
