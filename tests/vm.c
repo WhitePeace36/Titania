@@ -1783,6 +1783,35 @@ static void test_sec_reserve_query_cost(void)
 }
 #endif
 
+/* FlushInstructionCache: nothing to flush on x86, but Windows' checks: a process handle with PROCESS_VM_WRITE, a range
+ * that does not wrap (bug: NtFlushInstructionCache answered STATUS_SUCCESS for any handle) */
+static void test_flush_icache(void)
+{
+    typedef NTSTATUS (WINAPI *flush_fn)(HANDLE, const void *, SIZE_T);
+    flush_fn nt = (flush_fn)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtFlushInstructionCache");
+    HANDLE self = GetCurrentProcess(), ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    HANDLE ro = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, GetCurrentProcessId());
+    HANDLE rw = OpenProcess(PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, GetCurrentProcessId());
+    static BYTE code[64];
+    CHECK(FlushInstructionCache(self, code, sizeof code) && FlushInstructionCache(self, NULL, 0));
+    CHECK(rw && FlushInstructionCache(rw, code, sizeof code));
+    SetLastError(0); CHECK(!FlushInstructionCache(ev, code, sizeof code) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0); CHECK(!FlushInstructionCache(NULL, code, sizeof code) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0); CHECK(ro && !FlushInstructionCache(ro, code, sizeof code) && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0); CHECK(!FlushInstructionCache(self, code, (SIZE_T)-1) && GetLastError() == ERROR_NOACCESS);
+    CHECK(nt != NULL);
+    if (nt) {
+        CHECK_EQ(nt(self, code, sizeof code), 0);
+        CHECK_EQ(nt(self, NULL, 0), 0);
+        CHECK_EQ(nt(rw, code, sizeof code), 0);
+        CHECK_EQ((ULONG)nt(ev, code, 1), 0xC0000024);              /* STATUS_OBJECT_TYPE_MISMATCH */
+        CHECK_EQ((ULONG)nt((HANDLE)(ULONG_PTR)0x7ff0, code, 1), 0xC0000008);   /* STATUS_INVALID_HANDLE */
+        CHECK_EQ((ULONG)nt(ro, code, 1), 0xC0000022);              /* STATUS_ACCESS_DENIED */
+        CHECK_EQ((ULONG)nt(self, code, (SIZE_T)-1), 0xC0000005);   /* STATUS_ACCESS_VIOLATION */
+    }
+    CloseHandle(ev); CloseHandle(ro); CloseHandle(rw);
+}
+
 int main(int argc, char **argv)
 {
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
@@ -1812,6 +1841,7 @@ int main(int argc, char **argv)
     test_sec_reserve_exec();
     test_sec_reserve_lifetime();
     test_sec_reserve_ntmap();
+    test_flush_icache();
 #ifdef _WIN64
     test_sec_reserve_query_cost();
 #endif

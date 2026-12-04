@@ -1495,7 +1495,19 @@ static WINAPI SIZE_T tt_VirtualQueryEx(HANDLE p, const void *a, MEMORY_BASIC_INF
     if (!tt_vm_mbi_native(v, m)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     return sizeof *m;
 }
-static WINAPI BOOL tt_FlushInstructionCache(HANDLE p, const void *a, SIZE_T s) { (void)p; (void)a; (void)s; return TRUE; }
+/* NtFlushInstructionCache's checks (ntdll.cpp); the current process's own code, the common call, needs none */
+static WINAPI BOOL tt_FlushInstructionCache(HANDLE p, const void *a, SIZE_T s)
+{
+    if (p == (HANDLE)(LONG_PTR)-1 && (uintptr_t)a + s >= (uintptr_t)a) return TRUE;
+    static void *slot;
+    LONG (WINAPI *flush)(HANDLE, const void *, SIZE_T) = (LONG (WINAPI *)(HANDLE, const void *, SIZE_T))tt_cached_builtin(&slot, "ntdll", "NtFlushInstructionCache");
+    switch ((ULONG)flush(p, a, s)) {
+    case 0: return TRUE;
+    case 0xC0000022: tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE;
+    case 0xC0000005: tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE;
+    default: tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE;   /* STATUS_INVALID_HANDLE, STATUS_OBJECT_TYPE_MISMATCH */
+    }
+}
 static WINAPI void tt_FlushProcessWriteBuffers(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); syscall(SYS_membarrier, 1 << 1 /* PRIVATE_EXPEDITED */, 0, 0); }
 static WINAPI SIZE_T tt_GetLargePageMinimum(void) { return 2u << 20; }
 

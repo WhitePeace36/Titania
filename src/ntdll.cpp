@@ -1557,7 +1557,19 @@ static WINAPI NTSTATUS_ tt_NtQueryVirtualMemory(HANDLE p, const void *base, int 
     default: return ST_INVALID_INFO_CLASS;
     }
 }
-static WINAPI NTSTATUS_ tt_NtFlushInstructionCache(HANDLE p, const void *a, SIZE_T n) { (void)p; (void)a; (void)n; return ST_SUCCESS; }
+/* x86 keeps instruction caches coherent with stores, so there is nothing to flush: what is left are Windows' checks,
+ * a process handle with PROCESS_VM_WRITE and a range that does not wrap around */
+static WINAPI NTSTATUS_ tt_NtFlushInstructionCache(HANDLE p, const void *a, SIZE_T n)
+{
+    if (p != (HANDLE)(LONG_PTR)-1) {
+        tt::Ref r = tt::handle(p, 0);
+        if (!r) return ST_INVALID_HANDLE;
+        if (r->type != TT_OBJ_PROCESS) return ST_OBJECT_TYPE_MISMATCH;
+        if (!tt_process_access_ok(p, 0x20 /* PROCESS_VM_WRITE */)) return ST_ACCESS_DENIED;
+    }
+    if ((uintptr_t)a + n < (uintptr_t)a) return (NTSTATUS_)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
+    return ST_SUCCESS;
+}
 
 /* ================================================================== registry */
 
