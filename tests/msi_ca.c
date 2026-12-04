@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <msi.h>
 #include <msiquery.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -138,6 +139,20 @@ UINT __stdcall CaProbe(MSIHANDLE h)
     MsiCloseHandle(rec);
     n = sizeof buf;
     CHECK(MsiGetPropertyA(0x7777, "CAINPUT", buf, &n) == ERROR_INVALID_HANDLE);
+
+    /* in the custom action server: msiexec.exe with a Windows-shaped command line, no Titania name in it
+       (audit 7.2: it was "msiexec.exe /titania-ca-server RD WR") */
+    char self[MAX_PATH];
+    DWORD sl = GetModuleFileNameA(NULL, self, MAX_PATH);
+    if (sl > 12 && !_stricmp(self + sl - 12, "\\msiexec.exe")) {
+        const char *cl = GetCommandLineA();
+        char low[1024]; size_t i = 0;
+        for (; cl[i] && i < sizeof low - 1; i++) low[i] = (char)tolower((unsigned char)cl[i]);
+        low[i] = 0;
+        CHECK(!strstr(low, "titania"));
+        const char *e = strstr(cl, " -Embedding ");
+        CHECK(e && strlen(e + 12) == 34 && !strcmp(e + 12 + 32, " E"));
+    }
 
     /* which architecture ran: the pointer size in this process */
     snprintf(buf, sizeof buf, "%u", (unsigned)BITS);

@@ -425,7 +425,7 @@ static void release_host_record(DWORD host)
     rpc(q, r);
 }
 
-/* msiexec.exe /titania-ca-server RD WR: run the actions the installer sends until it closes the pipe */
+/* msiexec.exe -Embedding <RD><WR> E (src/msi_remote.cpp's launch): run the actions the installer sends until it closes the pipe */
 int ca_server_main(void *rd, void *wr)
 {
     /* review 75 F5: the pipe ends are not inherited by what the action starts (a child that kept the write end
@@ -677,8 +677,10 @@ bool ca_server_call(Package *p, DWORD hinst, const ustr &dll, const ustr &entry,
     k32<shi_t>("SetHandleInformation")(s2h_w, 1, 1);
     /* the 64-bit one from a 32-bit process through Sysnative: system32 is SysWOW64 there (WOW64 redirection) */
     ustr exe = machine == 0x14C ? u"C:\\windows\\SysWOW64\\msiexec.exe" : TT_64 ? u"C:\\windows\\system32\\msiexec.exe" : u"C:\\windows\\Sysnative\\msiexec.exe";
+    /* the shape of Windows' custom action server command line, "msiexec.exe -Embedding <32 hex digits> E": the
+     * two pipe handles as 16 hex digits each (audit 7.2: "/titania-ca-server" was visible to every process list) */
     char args[64];
-    snprintf(args, sizeof args, " /titania-ca-server %lx %lx", (unsigned long)(uintptr_t)h2s_r, (unsigned long)(uintptr_t)s2h_w);
+    snprintf(args, sizeof args, " -Embedding %016llX%016llX E", (unsigned long long)(uintptr_t)h2s_r, (unsigned long long)(uintptr_t)s2h_w);
     ustr cl = u"\"" + exe + u"\"" + u16(args);
     std::vector<WCHAR> buf(cl.begin(), cl.end());
     buf.push_back(0);
