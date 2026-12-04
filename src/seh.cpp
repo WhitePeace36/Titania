@@ -10,6 +10,7 @@
  * through RtlDispatchException / RtlpExecuteHandlerForUnwind.
  */
 #include "titania.h"
+#include "seh_diag.h"
 #include <unwind.h>
 #include <setjmp.h>
 #include <dlfcn.h>
@@ -522,11 +523,13 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
     else if (call_top_filter(&ep) == -1) { tt_nosuspend = region; tt_ns_blocked = blocked; tt_RtlRestoreContext(ctx, rec); }   /* EXCEPTION_CONTINUE_EXECUTION */
     tt_module *m = tt_find_module_by_addr(rec->ExceptionAddress);
     char by[128]; raise_caller(rec, ctx, by, sizeof by);
-    tt_log("unhandled exception %#x at %p (%s+%#lx%s)", rec->ExceptionCode, rec->ExceptionAddress, m ? m->name : "?",
-           m ? (unsigned long)((uint8_t *)rec->ExceptionAddress - m->base) : 0ul, by);
+    const char *cname = tt_seh_code_name(rec->ExceptionCode);
     if (rec->ExceptionCode == (DWORD)STATUS_ACCESS_VIOLATION && rec->NumberParameters >= 2) {
         const void *fa = (const void *)(uintptr_t)rec->ExceptionInformation[1];
-        tt_log("  %s of address %#llx\n", rec->ExceptionInformation[0] == 8 ? "execute" : rec->ExceptionInformation[0] ? "write" : "read",
+        tt_log("unhandled exception %#x (%s) at %p (%s+%#lx%s): %s of address %#llx\n",
+               rec->ExceptionCode, cname, rec->ExceptionAddress, m ? m->name : "?",
+               m ? (unsigned long)((uint8_t *)rec->ExceptionAddress - m->base) : 0ul, by,
+               rec->ExceptionInformation[0] == 8 ? "execute" : rec->ExceptionInformation[0] ? "write" : "read",
                (unsigned long long)rec->ExceptionInformation[1]);
         if (tt_debug) {
             struct { void *base, *abase; DWORD aprot; TT_PAD64(p0) SIZE_T size; DWORD state, prot, type; TT_PAD64(p1) } mbi = {};
@@ -559,7 +562,16 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
                 }
             }
         }
-    } else tt_log("\n");
+    } else if (cname) {
+        tt_log("unhandled exception %#x (%s) at %p (%s+%#lx%s)\n",
+               rec->ExceptionCode, cname, rec->ExceptionAddress, m ? m->name : "?",
+               m ? (unsigned long)((uint8_t *)rec->ExceptionAddress - m->base) : 0ul, by);
+    } else {
+        tt_log("unhandled exception %#x at %p (%s+%#lx%s)\n",
+               rec->ExceptionCode, rec->ExceptionAddress, m ? m->name : "?",
+               m ? (unsigned long)((uint8_t *)rec->ExceptionAddress - m->base) : 0ul, by);
+    }
+    tt_seh_log_details(rec);
     tt_exit_process((int)rec->ExceptionCode);
 }
 
@@ -693,18 +705,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
                    rec->ExceptionInformation[0] == 1 ? "write to" : rec->ExceptionInformation[0] == 8 ? "execute at" : "read of",
                    (unsigned long long)rec->ExceptionInformation[1]);
         else tt_log("dispatching exception %#x at %p%s\n", rec->ExceptionCode, rec->ExceptionAddress, where);
-        if (rec->ExceptionCode == 0xE06D7363 && rec->NumberParameters >= 4 && rec->ExceptionInformation[2] && rec->ExceptionInformation[3]) {
-            /* MSVC C++ exception: { magic, object, ThrowInfo, image base } with image-relative pointers */
-            const uint8_t *base = (const uint8_t *)rec->ExceptionInformation[3];
-            const int *ti = (const int *)rec->ExceptionInformation[2];
-            const int *cta = ti[3] ? (const int *)(base + ti[3]) : nullptr;
-            const char *name = "?";
-            if (cta && cta[0] > 0) { const int *ct = (const int *)(base + cta[1]); if (ct[1]) name = (const char *)(base + ct[1] + 16); }
-            const char *what = nullptr;
-            void **obj = (void **)rec->ExceptionInformation[1];
-            if (obj && strstr(name, "exception")) what = (const char *)obj[1];   /* std::exception: { vtable, what, do_free } */
-            tt_log("  C++ exception %s%s%s\n", name, what ? ": " : "", what ? what : "");
-        }
+        tt_seh_log_details(rec);
         if (rec->ExceptionCode == 0x80000003 || (rec->ExceptionCode & 0xF0000000) == 0xC0000000 || getenv("TITANIA_RELAY")) {   /* breakpoints and errors: where from */
             char line[1024]; int len = snprintf(line, sizeof line, "  stack:");
             pe_frames(*orig, line, &len, (int)sizeof line);
@@ -714,13 +715,14 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
             bool deliberate = rec->ExceptionCode == 0x80000003 || (rec->ExceptionCode == 0xC0000005 && rec->NumberParameters >= 2 && rec->ExceptionInformation[0] == 1 && rec->ExceptionInformation[1] == 0);
             if ((deliberate || getenv("TITANIA_RELAY")) && dumps++ < 4) tt_relay_dump(200);
         }
-        if (rec->ExceptionCode == 0xC0000005) {   /* likely callers: module addresses on the stack */
-            const DWORD64 *sp = (const DWORD64 *)orig->Rsp;
+        if (rec->ExceptionCode == 0xC0000005) {   /* likely callers: module addresses on the stack (fault-safe) */
             char line[512]; int len = 0, found = 0;
             for (int i = 0; i < 96 && found < 8; i++) {
-                tt_module *cm = tt_find_module_by_addr((void *)sp[i]);
+                size_t w = 0;
+                if (!tt_peek_word((const size_t *)(uintptr_t)(orig->Rsp + (DWORD64)i * 8), &w)) break;
+                tt_module *cm = tt_find_module_by_addr((void *)w);
                 if (!cm || cm->builtin) continue;
-                len += snprintf(line + len, sizeof line - len, " %s+%#llx", cm->name, (unsigned long long)(sp[i] - (DWORD64)cm->base));
+                len += snprintf(line + len, sizeof line - len, " %s+%#llx", cm->name, (unsigned long long)(w - (DWORD64)cm->base));
                 found++;
                 if (len > 440) break;
             }
@@ -1427,18 +1429,24 @@ static WINAPI void tt_RaiseFailFastException(EXCEPTION_RECORD *r, CONTEXT *c, DW
     (void)c; (void)f;
     void *ret = __builtin_return_address(0);   /* where it was raised: the caller names the failing check */
     tt_module *m = tt_find_module_by_addr(ret);
-    tt_log("RaiseFailFastException(%#x) from %s+%#llx, parameters %#llx %#llx %#llx\n", r ? r->ExceptionCode : 0, m ? m->name : "?",
-           m ? (unsigned long long)((uint8_t *)ret - m->base) : 0ull, r && r->NumberParameters > 0 ? (unsigned long long)r->ExceptionInformation[0] : 0ull,
-           r && r->NumberParameters > 1 ? (unsigned long long)r->ExceptionInformation[1] : 0ull,
-           r && r->NumberParameters > 2 ? (unsigned long long)r->ExceptionInformation[2] : 0ull);   /* WIL: fast-fail code, HRESULT, line */
+    EXCEPTION_RECORD rc = {};
+    bool have_r = r && tt_seh_safe_read((uintptr_t)r, &rc, sizeof rc);
+    if (have_r && rc.NumberParameters > EXCEPTION_MAXIMUM_PARAMETERS) rc.NumberParameters = EXCEPTION_MAXIMUM_PARAMETERS;
+    tt_log("RaiseFailFastException(%#x) from %s+%#llx, parameters %#llx %#llx %#llx\n", have_r ? rc.ExceptionCode : 0, m ? m->name : "?",
+           m ? (unsigned long long)((uint8_t *)ret - m->base) : 0ull, have_r && rc.NumberParameters > 0 ? (unsigned long long)rc.ExceptionInformation[0] : 0ull,
+           have_r && rc.NumberParameters > 1 ? (unsigned long long)rc.ExceptionInformation[1] : 0ull,
+           have_r && rc.NumberParameters > 2 ? (unsigned long long)rc.ExceptionInformation[2] : 0ull);   /* WIL: fast-fail code, HRESULT, line */
+    if (have_r) tt_seh_log_details(&rc);
     if (tt_debug) {   /* likely callers: native module addresses on the stack */
         const uintptr_t *sp = (const uintptr_t *)__builtin_frame_address(0);
         uintptr_t top = *(uintptr_t *)(tt_teb() + TEB_StackBase);   /* never past the thread's stack */
         char line[512]; int len = 0, found = 0;
         for (int i = 0; i < 256 && found < 12 && len < 440 && (uintptr_t)(sp + i + 1) <= top; i++) {
-            tt_module *cm = tt_find_module_by_addr((void *)sp[i]);
+            size_t w = 0;
+            if (!tt_peek_word((const size_t *)(sp + i), &w)) break;
+            tt_module *cm = tt_find_module_by_addr((void *)w);
             if (!cm || cm->builtin) continue;
-            len += snprintf(line + len, sizeof line - len, " %s+%#llx", cm->name, (unsigned long long)(sp[i] - (uintptr_t)cm->base));
+            len += snprintf(line + len, sizeof line - len, " %s+%#llx", cm->name, (unsigned long long)(w - (uintptr_t)cm->base));
             found++;
         }
         if (found) tt_log("  stack:%s\n", line);

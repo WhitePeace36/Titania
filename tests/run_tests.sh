@@ -915,8 +915,13 @@ if [ -w /dev/uinput ]; then
     run "uinput pad received the rumble (strong=40000 weak=20000)" "UINPUT RUMBLE play strong=40000 weak=20000" cat ../uinput-pad.log
     par_serial_end
 else skip "xinput on a uinput kernel pad" "/dev/uinput not writable"; fi
-if [ "$B" = build32 ]; then run "seh32 (fs:[0] frames: access violations, integer, x87 and SSE faults, RaiseException)" "SEH32 OK" env TITANIA_TEST_HOOKS=1 ../titania seh32.exe
-elif [ -f $T/seh.exe ]; then run "seh (__try/__except/__finally, HW faults, dynamic function tables)" "SEH OK" env TITANIA_TEST_HOOKS=1 ../titania seh.exe; else skip seh "no clang"; fi
+if [ "$B" = build32 ]; then
+    run "seh32 (fs:[0] frames: access violations, integer, x87 and SSE faults, RaiseException)" "SEH32 OK" env TITANIA_TEST_HOOKS=1 ../titania seh32.exe
+    run "seh32: TITANIA_DEBUG delay-load, C++ and Delphi dispatch diagnostics" "SEH32 DIAG OK" env TITANIA_DEBUG=1 ../titania seh32.exe diagdbg
+elif [ -f $T/seh.exe ]; then
+    run "seh (__try/__except/__finally, HW faults, dynamic function tables)" "SEH OK" env TITANIA_TEST_HOOKS=1 ../titania seh.exe
+    run "seh: TITANIA_DEBUG delay-load, C++ and Delphi dispatch diagnostics" "SEH DIAG OK" env TITANIA_DEBUG=1 ../titania seh.exe diagdbg
+else skip seh "no clang"; fi
 
 echo "== window manager & Vulkan (headless)"
 run "window (classes, messages, timers, SendMessage)" "WINDOW OK" env WAYLAND_DISPLAY=titania-none-$$ ../titania window.exe

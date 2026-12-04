@@ -20,6 +20,7 @@
  */
 #ifndef __x86_64__
 #include "titania.h"
+#include "seh_diag.h"
 #include <sys/uio.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -41,7 +42,6 @@ extern "C" WINAPI void tt_RtlCaptureContext(CONTEXT *);
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 extern "C" WINAPI void tt_RtlRaiseException(EXCEPTION_RECORD *);
 extern "C" WINAPI void tt_RtlUnwind(void *, void *, EXCEPTION_RECORD *, void *);
-static bool IsBadReadPtr_(const void *p, size_t n) { char b[8]; struct iovec l = { b, n < 8 ? n : 8 }, r = { (void *)p, n < 8 ? n : 8 }; return process_vm_readv(getpid(), &l, 1, &r, 1, 0) < 0; }
 extern "C" void __attribute__((noreturn)) tt_restore_context32(CONTEXT *);
 extern "C" void __attribute__((noreturn)) tt_restore_context32_iret(CONTEXT *);
 extern "C" CDECL int tt__setjmp(void *);
@@ -157,18 +157,73 @@ static bool frame_ok(EXCEPTION_REGISTRATION_RECORD *f)
 
 /* region: the no-suspend state at the raise, back when the filter continues the code (bug: it stayed 0, the code's
  * region left -1) */
+uintptr_t tt_raise_return_pc32;   /* src/loader.cpp: "leave; ret 16" in kernelbase's image, after "push ebp; mov ebp,esp" */
+static void raise_caller(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, char *out, size_t n)
+{
+    out[0] = 0;
+    uintptr_t pc = __atomic_load_n(&tt_raise_return_pc32, __ATOMIC_ACQUIRE);
+    size_t ret;
+    if (!pc || (uintptr_t)rec->ExceptionAddress != pc || (uintptr_t)ctx->Eip != pc ||
+        !tt_peek_word((const size_t *)(uintptr_t)(ctx->Esp + 4), &ret)) return;
+    tt_module *m = tt_find_module_by_addr((const void *)ret);
+    if (m) snprintf(out, n, ", raised by %s+%#lx", m->name, (unsigned long)(ret - (uintptr_t)m->base));
+    else snprintf(out, n, ", raised by %#lx", (unsigned long)ret);
+}
 static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked)
 {
     EXCEPTION_POINTERS ep = { rec, ctx };
     if (tt_dbg_on) { if (tt_dbg_exception(rec, ctx, false, false)) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx); } }   /* the debugger's second chance (seh.cpp) */
     else if (call_top_filter(&ep) == -1) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx); }   /* EXCEPTION_CONTINUE_EXECUTION */
     tt_module *m = tt_find_module_by_addr(rec->ExceptionAddress);
-    tt_log("unhandled exception %#x at %p (%s+%#lx)", rec->ExceptionCode, rec->ExceptionAddress, m ? m->name : "?",
-           m ? (unsigned long)((uint8_t *)rec->ExceptionAddress - m->base) : 0ul);
-    if (rec->ExceptionCode == 0xC0000005u && rec->NumberParameters >= 2)
-        tt_log("  %s of address %#lx\n", rec->ExceptionInformation[0] == 8 ? "execute" : rec->ExceptionInformation[0] ? "write" : "read",
+    char by[128]; raise_caller(rec, ctx, by, sizeof by);
+    const char *cname = tt_seh_code_name(rec->ExceptionCode);
+    if (rec->ExceptionCode == 0xC0000005u && rec->NumberParameters >= 2) {
+        const void *fa = (const void *)(uintptr_t)rec->ExceptionInformation[1];
+        tt_log("unhandled exception %#x (%s) at %p (%s+%#lx%s): %s of address %#lx\n",
+               rec->ExceptionCode, cname, rec->ExceptionAddress, m ? m->name : "?",
+               m ? (unsigned long)((uint8_t *)rec->ExceptionAddress - m->base) : 0ul, by,
+               rec->ExceptionInformation[0] == 8 ? "execute" : rec->ExceptionInformation[0] ? "write" : "read",
                (unsigned long)rec->ExceptionInformation[1]);
-    else tt_log("\n");
+        if (tt_debug) {
+            struct { void *base, *abase; DWORD aprot; SIZE_T size; DWORD state, prot, type; } mbi = {};
+            DWORD err = 0;
+            if (tt_virtual_query(fa, &mbi, sizeof mbi, &err))
+                tt_log("  VirtualQuery(%p): base=%p abase=%p size=%#zx state=%#x prot=%#x type=%#x\n",
+                       fa, mbi.base, mbi.abase, (size_t)mbi.size, (unsigned)mbi.state, (unsigned)mbi.prot, (unsigned)mbi.type);
+            tt_log("  regs: eax=%#x ecx=%#x edx=%#x ebx=%#x esp=%#x ebp=%#x esi=%#x edi=%#x\n",
+                   (unsigned)ctx->Eax, (unsigned)ctx->Ecx, (unsigned)ctx->Edx, (unsigned)ctx->Ebx,
+                   (unsigned)ctx->Esp, (unsigned)ctx->Ebp, (unsigned)ctx->Esi, (unsigned)ctx->Edi);
+            size_t spw[8] = {}; int nsp = 0;
+            for (int i = 0; i < 8; i++) if (tt_peek_word((const size_t *)(uintptr_t)(ctx->Esp + (DWORD)i * 4), &spw[i])) nsp = i + 1; else break;
+            if (nsp > 0) {
+                char sl[512]; int slen = snprintf(sl, sizeof sl, "  [esp]:");
+                for (int i = 0; i < nsp && slen < (int)sizeof sl - 64; i++) {
+                    tt_module *sm = tt_find_module_by_addr((void *)spw[i]);
+                    if (sm) slen += snprintf(sl + slen, sizeof sl - slen, " %s+%#lx", sm->name, (unsigned long)(spw[i] - (uintptr_t)sm->base));
+                    else slen += snprintf(sl + slen, sizeof sl - slen, " %#lx", (unsigned long)spw[i]);
+                }
+                tt_log("%s\n", sl);
+                uintptr_t code_at = (uintptr_t)rec->ExceptionAddress ? (uintptr_t)rec->ExceptionAddress : (spw[0] >= 16 ? spw[0] - 16 : 0);
+                size_t cw[4] = {};
+                if (code_at && tt_peek_word((const size_t *)code_at, &cw[0])) {
+                    for (int i = 1; i < 4; i++) tt_peek_word((const size_t *)(code_at + (uintptr_t)i * 4), &cw[i]);
+                    uint8_t cb[16]; memcpy(cb, cw, sizeof cb);
+                    tt_log("  code@%#lx: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                           (unsigned long)code_at, cb[0], cb[1], cb[2], cb[3], cb[4], cb[5], cb[6], cb[7],
+                           cb[8], cb[9], cb[10], cb[11], cb[12], cb[13], cb[14], cb[15]);
+                }
+            }
+        }
+    } else if (cname) {
+        tt_log("unhandled exception %#x (%s) at %p (%s+%#lx%s)\n",
+               rec->ExceptionCode, cname, rec->ExceptionAddress, m ? m->name : "?",
+               m ? (unsigned long)((uint8_t *)rec->ExceptionAddress - m->base) : 0ul, by);
+    } else {
+        tt_log("unhandled exception %#x at %p (%s+%#lx%s)\n",
+               rec->ExceptionCode, rec->ExceptionAddress, m ? m->name : "?",
+               m ? (unsigned long)((uint8_t *)rec->ExceptionAddress - m->base) : 0ul, by);
+    }
+    tt_seh_log_details(rec);
     tt_exit_process((int)rec->ExceptionCode);
 }
 
@@ -211,16 +266,18 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
     if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
     if (tt_debug) {
         tt_module *m = tt_find_module_by_addr(rec->ExceptionAddress);
-        tt_log("dispatching exception %#x at %p (%s+%#lx)\n", rec->ExceptionCode, rec->ExceptionAddress, m ? m->name : "?",
-               m ? (unsigned long)((uint8_t *)rec->ExceptionAddress - m->base) : 0ul);
+        char where[224] = "";
+        char by[128]; raise_caller(rec, ctx, by, sizeof by);
+        if (m) snprintf(where, sizeof where, " (%s+%#lx%s)", m->name, (unsigned long)((uint8_t *)rec->ExceptionAddress - m->base), by);
+        if (rec->ExceptionCode == 0xC0000005u && rec->NumberParameters >= 2)
+            tt_log("dispatching exception %#x at %p%s, %s %#lx\n", rec->ExceptionCode, rec->ExceptionAddress, where,
+                   rec->ExceptionInformation[0] == 1 ? "write to" : rec->ExceptionInformation[0] == 8 ? "execute at" : "read of",
+                   (unsigned long)rec->ExceptionInformation[1]);
+        else tt_log("dispatching exception %#x at %p%s\n", rec->ExceptionCode, rec->ExceptionAddress, where);
+        tt_seh_log_details(rec);
         if (getenv("TITANIA_PAUSE_ON_FAULT")) { static int paused; if (!paused++) { tt_log("pausing 30 s (TITANIA_PAUSE_ON_FAULT)\n"); sleep(30); } }
         static int dumps;   /* the calls that led to the first exceptions */
         if (getenv("TITANIA_RELAY") && dumps++ < 2) { extern void tt_relay_dump(int n); tt_relay_dump(80); }
-        if (rec->ExceptionCode == 0x0EEDFADE && rec->NumberParameters >= 2 && rec->ExceptionInformation[1]) {
-            /* Delphi: ExceptionInformation[1] is the Exception object, FMessage (a UnicodeString) follows the VMT */
-            const WCHAR *msg = *(const WCHAR *const *)(rec->ExceptionInformation[1] + 4);
-            if (msg && !IsBadReadPtr_(msg, 2)) { char *u = tt_w2u(msg, -1); tt_log("  Delphi exception: %s\n", u); free(u); }
-        }
     }
     /* the debugger's first chance, before the vectored handlers (seh.cpp) */
     if (tt_dbg_on && tt_dbg_exception(rec, ctx, true, int3)) { tt_nosuspend = region.count; tt_ns_blocked = region.blocked; restore_context(ctx); }
@@ -251,7 +308,6 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
     unhandled(rec, ctx, region.count, region.blocked);
 }
 
-uintptr_t tt_raise_return_pc32;   /* src/loader.cpp: "leave; ret 16" in kernelbase's image, after "push ebp; mov ebp,esp" */
 extern "C" void __attribute__((noreturn)) tt_raise_exception_impl32(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx)
 {
     /* raised from inside RaiseException, as on Windows, not from the caller: the context is at kernelbase's
@@ -607,7 +663,20 @@ static WINAPI void __attribute__((noreturn)) tt_RtlExitUserThread(DWORD code)
 }
 static CDECL void tt___fastfail(unsigned code) { tt_log("__fastfail(%u)\n", code); tt_exit_process((int)0xC0000409); }
 static WINAPI void tt_RaiseFailFastException(EXCEPTION_RECORD *r, CONTEXT *c, DWORD f)
-{ (void)c; (void)f; tt_log("RaiseFailFastException(%#x)\n", r ? r->ExceptionCode : 0); tt_exit_process((int)0xC0000409); }
+{
+    (void)c; (void)f;
+    void *ret = __builtin_return_address(0);
+    tt_module *m = tt_find_module_by_addr(ret);
+    EXCEPTION_RECORD rc = {};
+    bool have_r = r && tt_seh_safe_read((uintptr_t)r, &rc, sizeof rc);
+    if (have_r && rc.NumberParameters > EXCEPTION_MAXIMUM_PARAMETERS) rc.NumberParameters = EXCEPTION_MAXIMUM_PARAMETERS;
+    tt_log("RaiseFailFastException(%#x) from %s+%#lx, parameters %#lx %#lx %#lx\n", have_r ? rc.ExceptionCode : 0, m ? m->name : "?",
+           m ? (unsigned long)((uint8_t *)ret - m->base) : 0ul, have_r && rc.NumberParameters > 0 ? (unsigned long)rc.ExceptionInformation[0] : 0ul,
+           have_r && rc.NumberParameters > 1 ? (unsigned long)rc.ExceptionInformation[1] : 0ul,
+           have_r && rc.NumberParameters > 2 ? (unsigned long)rc.ExceptionInformation[2] : 0ul);
+    if (have_r) tt_seh_log_details(&rc);
+    tt_exit_process((int)0xC0000409);
+}
 
 /* tests/seh.c, seh32.c: tt_seh_guard around a program callback; only != 0: the one code it catches. 0: it returned.
  * only == 0x7E570001 with TITANIA_TEST_HOOKS=1: any code, the callback runs inside a no-suspend region (a lock the

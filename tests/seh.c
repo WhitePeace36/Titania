@@ -1,7 +1,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <setjmp.h>
+#include <stddef.h>
 #include <windows.h>
+#include <delayimp.h>
 static int finally_ran = 0;
 static LONG WINAPI veh(EXCEPTION_POINTERS *ep) { return EXCEPTION_CONTINUE_SEARCH; }
 static int filter(DWORD code, int *seen) { *seen = code; return EXCEPTION_EXECUTE_HANDLER; }
@@ -667,6 +669,256 @@ static int unhandled_names_caller(void)
     return ok;
 }
 
+/* Tail-preserving child runner (never blocks on a full pipe under TITANIA_DEBUG=1). */
+static DWORD run_child_tail(const char *mode, char *out, DWORD cap)
+{
+    char self[MAX_PATH], cmd[MAX_PATH + 64];
+    GetModuleFileNameA(NULL, self, MAX_PATH);
+    snprintf(cmd, sizeof cmd, "\"%s\" %s", self, mode);
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE rd = NULL, wr = NULL;
+    if (out && !CreatePipe(&rd, &wr, &sa, 0)) return 0xFFFFFFFF;
+    if (rd) SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi; DWORD code = 0xFFFFFFFF;
+    if (out) { si.dwFlags = STARTF_USESTDHANDLES; si.hStdInput = GetStdHandle(STD_INPUT_HANDLE); si.hStdOutput = wr; si.hStdError = wr; }
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, out != NULL, 0, NULL, NULL, &si, &pi)) {
+        if (out) { CloseHandle(rd); CloseHandle(wr); }
+        return 0xFFFFFFFF;
+    }
+    if (out) {
+        CloseHandle(wr);
+        DWORD got = 0, n;
+        char chunk[4096];
+        while (ReadFile(rd, chunk, sizeof chunk, &n, NULL) && n) {
+            if (got + n < cap) { memcpy(out + got, chunk, n); got += n; }
+            else if (n >= cap - 1) { memcpy(out, chunk + n - (cap - 1), cap - 1); got = cap - 1; }
+            else { DWORD keep = (cap - 1) - n; memmove(out, out + got - keep, keep); memcpy(out + keep, chunk, n); got = cap - 1; }
+        }
+        out[got] = 0;
+        CloseHandle(rd);
+    }
+    if (WaitForSingleObject(pi.hProcess, 20000) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 0xDEAD);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    return code;
+}
+
+static int child_diag_mode(const char *mode)
+{
+    SetErrorMode(SEM_NOGPFAULTERRORBOX);
+    const DWORD EXC_MOD = (DWORD)VcppException(ERROR_SEVERITY_ERROR, ERROR_MOD_NOT_FOUND);
+    const DWORD EXC_PROC = (DWORD)VcppException(ERROR_SEVERITY_ERROR, ERROR_PROC_NOT_FOUND);
+    DelayLoadInfo dli;
+    memset(&dli, 0, sizeof dli);
+    dli.cb = sizeof dli;
+    ULONG_PTR arg = (ULONG_PTR)&dli;
+
+    if (!strcmp(mode, "dl_proc_name")) {
+        dli.szDll = "user32.dll";
+        dli.dlp.fImportByName = TRUE;
+        dli.dlp.szProcName = "CallMsgFilterW";
+        dli.dwLastError = ERROR_PROC_NOT_FOUND;
+        RaiseException(EXC_PROC, 0, 1, &arg);
+        return 1;
+    }
+    if (!strcmp(mode, "dl_proc_ord")) {
+        dli.szDll = "user32.dll";
+        dli.dlp.fImportByName = FALSE;
+        dli.dlp.szProcName = (LPCSTR)(ULONG_PTR)0xDEADBEEF00000000ULL;   /* dirty high 32 bits must be ignored */
+        dli.dlp.dwOrdinal = 42;
+        dli.dwLastError = ERROR_PROC_NOT_FOUND;
+        RaiseException(EXC_PROC, 0, 1, &arg);
+        return 1;
+    }
+    if (!strcmp(mode, "dl_mod_name")) {
+        dli.szDll = "missing_mod.dll";
+        dli.dlp.fImportByName = TRUE;
+        dli.dlp.szProcName = "MissingApi";
+        dli.dwLastError = ERROR_MOD_NOT_FOUND;
+        RaiseException(EXC_MOD, 0, 1, &arg);
+        return 1;
+    }
+    if (!strcmp(mode, "dl_mod_only")) {
+        dli.szDll = "missing_only.dll";
+        dli.dlp.fImportByName = FALSE;
+        dli.dlp.dwOrdinal = 0;
+        dli.dwLastError = ERROR_MOD_NOT_FOUND;
+        RaiseException(EXC_MOD, 0, 1, &arg);
+        return 1;
+    }
+    if (!strcmp(mode, "dl_caught")) {
+        /* 1. Caught delay-load failure: must be decoded on dispatch under TITANIA_DEBUG=1 */
+        dli.szDll = "caught.dll";
+        dli.dlp.fImportByName = TRUE;
+        dli.dlp.szProcName = "CaughtProc";
+        dli.dwLastError = ERROR_PROC_NOT_FOUND;
+        __try { RaiseException(EXC_PROC, 0, 1, &arg); }
+        __except (GetExceptionCode() == EXC_PROC ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {}
+        /* 2. Page-boundary test: valid string ending at page end, unterminated string hitting PAGE_NOACCESS */
+        BYTE *pages = (BYTE *)VirtualAlloc(NULL, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!pages) return 2;
+        DWORD old = 0;
+        VirtualProtect(pages + 0x1000, 0x1000, PAGE_NOACCESS, &old);
+        const char edge_dll[] = "edge.dll";
+        char *dll_at_end = (char *)(pages + 0x1000 - sizeof edge_dll);
+        memcpy(dll_at_end, edge_dll, sizeof edge_dll);
+        /* Separate two-page mapping for the unterminated proc name flush against PAGE_NOACCESS */
+        BYTE *pages2 = (BYTE *)VirtualAlloc(NULL, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!pages2) return 2;
+        VirtualProtect(pages2 + 0x1000, 0x1000, PAGE_NOACCESS, &old);
+        char *unterm_at_end = (char *)(pages2 + 0x1000 - 4);
+        memcpy(unterm_at_end, "ABCD", 4);
+        dli.szDll = dll_at_end;
+        dli.dlp.fImportByName = TRUE;
+        dli.dlp.szProcName = unterm_at_end;
+        dli.dwLastError = ERROR_PROC_NOT_FOUND;
+        __try { RaiseException(EXC_PROC, 0, 1, &arg); }
+        __except (GetExceptionCode() == EXC_PROC ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {}
+        /* 3. Forged 0xE06D7363 and forged + valid 0x0EEDFADE (Delphi): must not crash Titania */
+        ULONG_PTR bad_cxx[4] = { 0x19930520, 0x1234, 0x1234, 0x1234 };
+        __try { RaiseException(0xE06D7363, 0, 4, bad_cxx); }
+        __except (GetExceptionCode() == 0xE06D7363 ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {}
+        ULONG_PTR bad_delphi1[2] = { 0, 0x1234 };
+        __try { RaiseException(0x0EEDFADE, 0, 2, bad_delphi1); }
+        __except (GetExceptionCode() == 0x0EEDFADE ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {}
+        struct { void *vmt; const WCHAR *msg; } dobj = { NULL, (const WCHAR *)(ULONG_PTR)0x1234 };
+        ULONG_PTR bad_delphi2[2] = { 0, (ULONG_PTR)&dobj };
+        __try { RaiseException(0x0EEDFADE, 0, 2, bad_delphi2); }
+        __except (GetExceptionCode() == 0x0EEDFADE ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {}
+        dobj.msg = L"delphi boom";
+        __try { RaiseException(0x0EEDFADE, 0, 2, bad_delphi2); }
+        __except (GetExceptionCode() == 0x0EEDFADE ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {}
+        VirtualFree(pages2, 0, MEM_RELEASE);
+        VirtualFree(pages, 0, MEM_RELEASE);
+        return 0;
+    }
+    if (!strcmp(mode, "dl_noparam")) {
+        RaiseException(EXC_PROC, 0, 0, NULL);
+        return 1;
+    }
+    if (!strcmp(mode, "dl_nullinfo")) {
+        ULONG_PTR p = 0;
+        RaiseException(EXC_PROC, 0, 1, &p);
+        return 1;
+    }
+    if (!strcmp(mode, "dl_badinfo")) {
+        ULONG_PTR p = 0x1234;
+        RaiseException(EXC_PROC, 0, 1, &p);
+        return 1;
+    }
+    if (!strcmp(mode, "dl_baddll")) {
+        dli.szDll = (LPCSTR)(ULONG_PTR)0x1234;
+        dli.dlp.fImportByName = TRUE;
+        dli.dlp.szProcName = "RealProc";
+        dli.dwLastError = ERROR_PROC_NOT_FOUND;
+        RaiseException(EXC_PROC, 0, 1, &arg);
+        return 1;
+    }
+    if (!strcmp(mode, "dl_badproc")) {
+        dli.szDll = "user32.dll";
+        dli.dlp.fImportByName = TRUE;
+        dli.dlp.szProcName = (LPCSTR)(ULONG_PTR)0x1234;
+        dli.dwLastError = ERROR_PROC_NOT_FOUND;
+        RaiseException(EXC_PROC, 0, 1, &arg);
+        return 1;
+    }
+    if (!strcmp(mode, "dl_tinycb")) {
+        dli.cb = sizeof(DelayLoadInfo) - 1;
+        dli.szDll = "user32.dll";
+        dli.dlp.fImportByName = TRUE;
+        dli.dlp.szProcName = "ShouldNotRead";
+        RaiseException(EXC_PROC, 0, 1, &arg);
+        return 1;
+    }
+    if (!strcmp(mode, "cxx_valid") || !strcmp(mode, "cxx_badwhat")) {
+        struct fake_cxx {
+            DWORD ti[4];
+            DWORD cta[2];
+            DWORD ct[2];
+            struct { void *vt; void *spare; char name[32]; } td;
+            struct { void *vt; const char *what; } obj;
+        } fx;
+        memset(&fx, 0, sizeof fx);
+        fx.ti[3] = (DWORD)offsetof(struct fake_cxx, cta);
+        fx.cta[0] = 1;
+        fx.cta[1] = (DWORD)offsetof(struct fake_cxx, ct);
+        fx.ct[1] = (DWORD)offsetof(struct fake_cxx, td);
+        if (!strcmp(mode, "cxx_valid")) {
+            strcpy(fx.td.name, ".?AVtest_exception@@");
+            fx.obj.what = "boom";
+        } else {
+            strcpy(fx.td.name, ".?AVbad_exception@@");
+            fx.obj.what = (const char *)(ULONG_PTR)0x42;   /* unmapped what() pointer: must not crash */
+        }
+        ULONG_PTR args[4] = { 0x19930520, (ULONG_PTR)&fx.obj, (ULONG_PTR)fx.ti, (ULONG_PTR)&fx };
+        RaiseException(0xE06D7363, 0, 4, args);
+        return 1;
+    }
+    return -1;
+}
+
+static int diag_tests(void)
+{
+    static char out[32768];
+    const DWORD EXC_MOD = (DWORD)VcppException(ERROR_SEVERITY_ERROR, ERROR_MOD_NOT_FOUND);
+    const DWORD EXC_PROC = (DWORD)VcppException(ERROR_SEVERITY_ERROR, ERROR_PROC_NOT_FOUND);
+    int ok = 1;
+    struct { const char *mode; DWORD expect_code; const char *want1; const char *want2; } cases[] = {
+        { "dl_proc_name", EXC_PROC, "delay-load failure (proc not found): user32.dll!CallMsgFilterW (err=127)", "unhandled exception 0xc06d007f" },
+        { "dl_proc_ord",  EXC_PROC, "delay-load failure (proc not found): user32.dll!#42 (err=127)", NULL },
+        { "dl_mod_name",  EXC_MOD,  "delay-load failure (module not found): missing_mod.dll!MissingApi (err=126)", NULL },
+        { "dl_mod_only",  EXC_MOD,  "delay-load failure (module not found): missing_only.dll (err=126)", NULL },
+        { "dl_caught",    0,        NULL, NULL },
+        { "dl_noparam",   EXC_PROC, "delay-load failure (proc not found): <no DelayLoadInfo>", NULL },
+        { "dl_nullinfo",  EXC_PROC, "delay-load failure (proc not found): <null DelayLoadInfo>", NULL },
+        { "dl_badinfo",   EXC_PROC, "delay-load failure (proc not found): <unreadable DelayLoadInfo>", NULL },
+        { "dl_baddll",    EXC_PROC, "delay-load failure (proc not found): <unreadable>!RealProc (err=127)", NULL },
+        { "dl_badproc",   EXC_PROC, "delay-load failure (proc not found): user32.dll!<unreadable> (err=127)", NULL },
+        { "dl_tinycb",    EXC_PROC, "delay-load failure (proc not found): <invalid DelayLoadInfo cb=71>", NULL },
+        { "cxx_valid",    0xE06D7363, "C++ exception .?AVtest_exception@@: boom", "unhandled exception 0xe06d7363" },
+        { "cxx_badwhat",  0xE06D7363, "C++ exception .?AVbad_exception@@", "unhandled exception 0xe06d7363" },
+    };
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        out[0] = 0;
+        DWORD code = run_child_tail(cases[i].mode, out, sizeof out);
+        int pass = code == cases[i].expect_code
+                   && (!cases[i].want1 || strstr(out, cases[i].want1) != NULL)
+                   && (!cases[i].want2 || strstr(out, cases[i].want2) != NULL)
+                   && strstr(out, "dispatching exception") == NULL;
+        printf("diag %s: code=%#lx: %s\n", cases[i].mode, code, pass ? "ok" : "FAIL");
+        if (!pass) { printf("  output: %.800s\n", out); ok = 0; }
+    }
+    return ok;
+}
+
+/* Run under TITANIA_DEBUG=1 from run_tests.sh: verifies dispatch-time decoding as well as unhandled. */
+static int diag_debug_tests(void)
+{
+    static char out[32768];
+    const DWORD EXC_PROC = (DWORD)VcppException(ERROR_SEVERITY_ERROR, ERROR_PROC_NOT_FOUND);
+    int ok = 1;
+    out[0] = 0;
+    DWORD code = run_child_tail("dl_proc_name", out, sizeof out);
+    const char *want = "delay-load failure (proc not found): user32.dll!CallMsgFilterW (err=127)";
+    const char *first = strstr(out, want);
+    int pass = code == EXC_PROC && strstr(out, "dispatching exception") != NULL
+               && strstr(out, "unhandled exception 0xc06d007f") != NULL
+               && first && strstr(first + 1, want) != NULL;
+    printf("diagdbg dl_proc_name: code=%#lx: %s\n", code, pass ? "ok" : "FAIL");
+    if (!pass) { printf("  output: %.800s\n", out); ok = 0; }
+
+    out[0] = 0;
+    code = run_child_tail("dl_caught", out, sizeof out);
+    pass = code == 0
+           && strstr(out, "delay-load failure (proc not found): caught.dll!CaughtProc (err=127)") != NULL
+           && strstr(out, "delay-load failure (proc not found): edge.dll!<unreadable> (err=127)") != NULL
+           && strstr(out, "Delphi exception: delphi boom") != NULL;
+    printf("diagdbg dl_caught: code=%#lx: %s\n", code, pass ? "ok" : "FAIL");
+    if (!pass) { printf("  output: %.800s\n", out); ok = 0; }
+    if (ok) printf("SEH DIAG OK\n");
+    return ok ? 0 : 1;
+}
+
 /* A handler that resumes from inside the unwind it started (RtlRestoreContext from its target unwind call, as the
  * .NET Framework's personality routine does after running a catch): RtlUnwindEx never returns. Bug: the
  * dispatcher's saved contexts of the abandoned dispatch stayed, its stack was full after 64 such exceptions and
@@ -802,6 +1054,8 @@ int main(int argc, char **argv) {
 #ifdef _WIN64
     if (argc > 1 && !strcmp(argv[1], "colbad")) return child_colbad();
     if (argc > 1 && !strcmp(argv[1], "raiseunhandled")) { SetErrorMode(SEM_NOGPFAULTERRORBOX); RaiseException(0xE0000C21, 0, 0, NULL); return 1; }
+    if (argc > 1 && !strcmp(argv[1], "diagdbg")) return diag_debug_tests();
+    if (argc > 1) { int r = child_diag_mode(argv[1]); if (r >= 0) return r; }
 #endif
     if (argc > 1 && !strcmp(argv[1], "guardreject")) {
         guard_test = (guard_test_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaSehGuardTest");
@@ -839,6 +1093,7 @@ int main(int argc, char **argv) {
     if (!collided_bad_stack()) ok = 0;
     if (!collided_past_nested()) ok = 0;
     if (!unhandled_names_caller()) ok = 0;
+    if (!diag_tests()) ok = 0;
     if (!resume_in_unwind()) ok = 0;
     if (!misaligned_context_calls()) ok = 0;
 #endif

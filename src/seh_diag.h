@@ -1,0 +1,304 @@
+/*
+ * Fault-safe exception diagnostic decoders shared by src/seh.cpp (x64) and src/seh32.cpp (i386).
+ *
+ * Every read of program memory goes through process_vm_readv(getpid(), ...) into bounded stack
+ * buffers with zero heap allocation, zero locks, zero STL, and zero side effects on PAGE_GUARD:
+ * safe against forged, null, unmapped, misaligned, or page-boundary pointers in both dispatch
+ * tracing (TITANIA_DEBUG) and fatal unhandled exception reporting.
+ */
+#pragma once
+#include "titania.h"
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+#define TT_EXC_DELAYLOAD_MOD_NOT_FOUND  0xC06D007Eu   /* VcppException(ERROR_SEVERITY_ERROR, ERROR_MOD_NOT_FOUND) */
+#define TT_EXC_DELAYLOAD_PROC_NOT_FOUND 0xC06D007Fu   /* VcppException(ERROR_SEVERITY_ERROR, ERROR_PROC_NOT_FOUND) */
+#define TT_EXC_MSVC_CXX                 0xE06D7363u
+#define TT_EXC_DELPHI                   0x0EEDFADEu
+
+/* Windows DelayLoadProc / DelayLoadInfo (delayimp.h) and DELAYLOAD_INFO (delayloadhandler.h).
+ * Identical layouts on Windows x64 (72 bytes) and i386 (36 bytes); no 64-bit integer fields. */
+struct tt_delay_load_proc {
+    DWORD fImportByName;
+    union {
+        uintptr_t szProcName;
+        DWORD dwOrdinal;
+    };
+};
+struct tt_delay_load_info {
+    DWORD cb;
+    uintptr_t pidd;
+    uintptr_t ppfn;
+    uintptr_t szDll;
+    tt_delay_load_proc dlp;
+    uintptr_t hmodCur;
+    uintptr_t pfnCur;
+    DWORD dwLastError;
+};
+
+#ifdef __x86_64__
+static_assert(sizeof(tt_delay_load_proc) == 16, "DelayLoadProc x64 size");
+static_assert(offsetof(tt_delay_load_proc, fImportByName) == 0, "DelayLoadProc x64 fImportByName");
+static_assert(offsetof(tt_delay_load_proc, szProcName) == 8, "DelayLoadProc x64 szProcName");
+static_assert(offsetof(tt_delay_load_proc, dwOrdinal) == 8, "DelayLoadProc x64 dwOrdinal");
+static_assert(sizeof(tt_delay_load_info) == 72, "DelayLoadInfo x64 size");
+static_assert(offsetof(tt_delay_load_info, cb) == 0, "DelayLoadInfo x64 cb");
+static_assert(offsetof(tt_delay_load_info, pidd) == 8, "DelayLoadInfo x64 pidd");
+static_assert(offsetof(tt_delay_load_info, ppfn) == 16, "DelayLoadInfo x64 ppfn");
+static_assert(offsetof(tt_delay_load_info, szDll) == 24, "DelayLoadInfo x64 szDll");
+static_assert(offsetof(tt_delay_load_info, dlp) == 32, "DelayLoadInfo x64 dlp");
+static_assert(offsetof(tt_delay_load_info, hmodCur) == 48, "DelayLoadInfo x64 hmodCur");
+static_assert(offsetof(tt_delay_load_info, pfnCur) == 56, "DelayLoadInfo x64 pfnCur");
+static_assert(offsetof(tt_delay_load_info, dwLastError) == 64, "DelayLoadInfo x64 dwLastError");
+#else
+static_assert(sizeof(tt_delay_load_proc) == 8, "DelayLoadProc i386 size");
+static_assert(offsetof(tt_delay_load_proc, fImportByName) == 0, "DelayLoadProc i386 fImportByName");
+static_assert(offsetof(tt_delay_load_proc, szProcName) == 4, "DelayLoadProc i386 szProcName");
+static_assert(offsetof(tt_delay_load_proc, dwOrdinal) == 4, "DelayLoadProc i386 dwOrdinal");
+static_assert(sizeof(tt_delay_load_info) == 36, "DelayLoadInfo i386 size");
+static_assert(offsetof(tt_delay_load_info, cb) == 0, "DelayLoadInfo i386 cb");
+static_assert(offsetof(tt_delay_load_info, pidd) == 4, "DelayLoadInfo i386 pidd");
+static_assert(offsetof(tt_delay_load_info, ppfn) == 8, "DelayLoadInfo i386 ppfn");
+static_assert(offsetof(tt_delay_load_info, szDll) == 12, "DelayLoadInfo i386 szDll");
+static_assert(offsetof(tt_delay_load_info, dlp) == 16, "DelayLoadInfo i386 dlp");
+static_assert(offsetof(tt_delay_load_info, hmodCur) == 24, "DelayLoadInfo i386 hmodCur");
+static_assert(offsetof(tt_delay_load_info, pfnCur) == 28, "DelayLoadInfo i386 pfnCur");
+static_assert(offsetof(tt_delay_load_info, dwLastError) == 32, "DelayLoadInfo i386 dwLastError");
+#endif
+
+/* MSVC C++ EH descriptor headers (32-bit RVAs on x64 relative to ExceptionInformation[3],
+ * 32-bit absolute pointers on i386). */
+struct tt_cxx_throw_info { DWORD flags, dtor, compat, cta; };
+struct tt_cxx_cta_head { DWORD count, first; };
+struct tt_cxx_catchable_head { DWORD flags, type_info; };
+static_assert(sizeof(tt_cxx_throw_info) == 16 && offsetof(tt_cxx_throw_info, cta) == 12, "ThrowInfo layout");
+static_assert(sizeof(tt_cxx_cta_head) == 8 && offsetof(tt_cxx_cta_head, first) == 4, "CatchableTypeArray layout");
+static_assert(sizeof(tt_cxx_catchable_head) == 8 && offsetof(tt_cxx_catchable_head, type_info) == 4, "CatchableType layout");
+
+static inline bool tt_seh_safe_read(uintptr_t addr, void *dst, size_t n)
+{
+    if (!addr || !n || addr + n < addr) return false;
+    struct iovec l = { dst, n }, r = { (void *)addr, n };
+    return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == (ssize_t)n;
+}
+
+/* Fault-safe, page-bounded NUL-terminated ASCII string read into a stack buffer.
+ * Stops at page boundaries before crossing into an unmapped page if NUL was already seen;
+ * sanitizes control/non-ASCII bytes so corrupt memory cannot inject raw bytes into logs. */
+static inline bool tt_seh_safe_cstr(uintptr_t addr, char *out, size_t cap)
+{
+    if (!out || cap < 2) return false;
+    out[0] = '\0';
+    if (!addr) return false;
+    size_t pos = 0, limit = cap - 1;
+    while (pos < limit) {
+        uintptr_t cur = addr + pos;
+        if (cur < addr) { out[0] = '\0'; return false; }
+        size_t page_rem = 4096u - (size_t)(cur & 4095u);
+        size_t chunk = limit - pos;
+        if (chunk > page_rem) chunk = page_rem;
+        if (chunk > 64) chunk = 64;
+        char tmp[64];
+        if (!tt_seh_safe_read(cur, tmp, chunk)) { out[0] = '\0'; return false; }
+        for (size_t i = 0; i < chunk; i++) {
+            unsigned char ch = (unsigned char)tmp[i];
+            if (ch == '\0') { out[pos] = '\0'; return true; }
+            out[pos++] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '?';
+        }
+    }
+    out[pos] = '\0';
+    return true;
+}
+
+/* Fault-safe, page-bounded UTF-16LE -> UTF-8 read (stack only, zero allocation). */
+static inline bool tt_seh_safe_wstr(uintptr_t addr, char *out, size_t cap)
+{
+    if (!out || cap < 2) return false;
+    out[0] = '\0';
+    if (!addr) return false;
+    size_t pos = 0, limit = cap - 1;
+    uintptr_t cur = addr;
+    while (pos < limit) {
+        if (cur < addr) { out[0] = '\0'; return false; }
+        size_t page_rem = 4096u - (size_t)(cur & 4095u);
+        size_t nchars = page_rem >= 2 ? page_rem / 2 : 1;
+        if (nchars > 32) nchars = 32;
+        if (nchars > limit - pos) nchars = limit - pos;
+        uint16_t tmp[32];
+        if (!tt_seh_safe_read(cur, tmp, nchars * 2)) { out[0] = '\0'; return false; }
+        cur += nchars * 2;
+        for (size_t i = 0; i < nchars; i++) {
+            uint16_t w = tmp[i];
+            if (w == 0) { out[pos] = '\0'; return true; }
+            if (w >= 0x20 && w < 0x7f) {
+                out[pos++] = (char)w;
+            } else if (w >= 0x80 && w < 0x800) {
+                if (pos + 2 > limit) { out[pos] = '\0'; return true; }
+                out[pos++] = (char)(0xC0 | (w >> 6));
+                out[pos++] = (char)(0x80 | (w & 0x3F));
+            } else if (w >= 0x800 && !(w >= 0xD800 && w <= 0xDFFF)) {
+                if (pos + 3 > limit) { out[pos] = '\0'; return true; }
+                out[pos++] = (char)(0xE0 | (w >> 12));
+                out[pos++] = (char)(0x80 | ((w >> 6) & 0x3F));
+                out[pos++] = (char)(0x80 | (w & 0x3F));
+            } else {
+                out[pos++] = '?';
+            }
+            if (pos >= limit) { out[pos] = '\0'; return true; }
+        }
+    }
+    out[pos] = '\0';
+    return true;
+}
+
+static inline const char *tt_seh_code_name(DWORD code)
+{
+    switch (code) {
+    case 0xC0000005u: return "STATUS_ACCESS_VIOLATION";
+    case 0xC0000008u: return "STATUS_INVALID_HANDLE";
+    case 0xC000001Du: return "STATUS_ILLEGAL_INSTRUCTION";
+    case 0xC0000025u: return "STATUS_NONCONTINUABLE_EXCEPTION";
+    case 0xC0000026u: return "STATUS_INVALID_DISPOSITION";
+    case 0xC0000028u: return "STATUS_BAD_STACK";
+    case 0xC000008Cu: return "STATUS_ARRAY_BOUNDS_EXCEEDED";
+    case 0xC000008Eu: return "STATUS_FLOAT_DIVIDE_BY_ZERO";
+    case 0xC0000090u: return "STATUS_FLOAT_INVALID_OPERATION";
+    case 0xC0000094u: return "STATUS_INTEGER_DIVIDE_BY_ZERO";
+    case 0xC0000095u: return "STATUS_INTEGER_OVERFLOW";
+    case 0xC0000096u: return "STATUS_PRIVILEGED_INSTRUCTION";
+    case 0xC00000FDu: return "STATUS_STACK_OVERFLOW";
+    case 0xC0000135u: return "STATUS_DLL_NOT_FOUND";
+    case 0xC0000138u: return "STATUS_ORDINAL_NOT_FOUND";
+    case 0xC0000139u: return "STATUS_ENTRYPOINT_NOT_FOUND";
+    case 0xC0000374u: return "STATUS_HEAP_CORRUPTION";
+    case 0xC0000409u: return "STATUS_STACK_BUFFER_OVERRUN";
+    case TT_EXC_DELAYLOAD_MOD_NOT_FOUND:  return "VcppException(ERROR_MOD_NOT_FOUND)";
+    case TT_EXC_DELAYLOAD_PROC_NOT_FOUND: return "VcppException(ERROR_PROC_NOT_FOUND)";
+    case 0xE0434352u: return "CLR_EXCEPTION";
+    case TT_EXC_MSVC_CXX: return "MSVC_CXX_EXCEPTION";
+    case TT_EXC_DELPHI: return "DELPHI_EXCEPTION";
+    case 0x80000003u: return "STATUS_BREAKPOINT";
+    default: return nullptr;
+    }
+}
+
+static inline void tt_seh_log_delayload(const EXCEPTION_RECORD *rec)
+{
+    const char *kind = rec->ExceptionCode == TT_EXC_DELAYLOAD_MOD_NOT_FOUND
+                       ? "module not found" : "proc not found";
+    if (rec->NumberParameters < 1) {
+        tt_log("  delay-load failure (%s): <no DelayLoadInfo>\n", kind);
+        return;
+    }
+    uintptr_t info_addr = (uintptr_t)rec->ExceptionInformation[0];
+    if (!info_addr) {
+        tt_log("  delay-load failure (%s): <null DelayLoadInfo>\n", kind);
+        return;
+    }
+    DWORD cb = 0;
+    if (!tt_seh_safe_read(info_addr, &cb, sizeof cb)) {
+        tt_log("  delay-load failure (%s): <unreadable DelayLoadInfo>\n", kind);
+        return;
+    }
+    if (cb < sizeof(tt_delay_load_info) || cb > 4096) {
+        tt_log("  delay-load failure (%s): <invalid DelayLoadInfo cb=%u>\n", kind, (unsigned)cb);
+        return;
+    }
+    tt_delay_load_info dli = {};
+    if (!tt_seh_safe_read(info_addr, &dli, sizeof dli)) {
+        tt_log("  delay-load failure (%s): <unreadable DelayLoadInfo>\n", kind);
+        return;
+    }
+    char dll[256];
+    const char *dll_s;
+    if (!dli.szDll) dll_s = "<null>";
+    else if (!tt_seh_safe_cstr(dli.szDll, dll, sizeof dll)) dll_s = "<unreadable>";
+    else if (!dll[0]) dll_s = "<empty>";
+    else dll_s = dll;
+
+    char proc[256];
+    const char *proc_s = nullptr;
+    if (dli.dlp.fImportByName) {
+        if (!dli.dlp.szProcName) proc_s = "<null>";
+        else if (!tt_seh_safe_cstr(dli.dlp.szProcName, proc, sizeof proc)) proc_s = "<unreadable>";
+        else if (!proc[0]) proc_s = "<empty>";
+        else proc_s = proc;
+    } else if (dli.dlp.dwOrdinal != 0 || rec->ExceptionCode == TT_EXC_DELAYLOAD_PROC_NOT_FOUND) {
+        snprintf(proc, sizeof proc, "#%u", (unsigned)dli.dlp.dwOrdinal);
+        proc_s = proc;
+    }
+
+    if (proc_s)
+        tt_log("  delay-load failure (%s): %s!%s (err=%u)\n", kind, dll_s, proc_s, (unsigned)dli.dwLastError);
+    else
+        tt_log("  delay-load failure (%s): %s (err=%u)\n", kind, dll_s, (unsigned)dli.dwLastError);
+}
+
+static inline void tt_seh_log_msvc_cxx(const EXCEPTION_RECORD *rec)
+{
+#ifdef __x86_64__
+    if (rec->NumberParameters < 4 || !rec->ExceptionInformation[2] || !rec->ExceptionInformation[3]) return;
+    uintptr_t base = (uintptr_t)rec->ExceptionInformation[3];
+#else
+    if (rec->NumberParameters < 3 || !rec->ExceptionInformation[2]) return;
+    uintptr_t base = 0;
+#endif
+    tt_cxx_throw_info ti = {};
+    if (!tt_seh_safe_read((uintptr_t)rec->ExceptionInformation[2], &ti, sizeof ti)) return;
+    char name[256] = "?";
+    if (ti.cta) {
+        uintptr_t cta_addr = base + (uintptr_t)ti.cta;
+        tt_cxx_cta_head cta = {};
+        if (cta_addr >= base && tt_seh_safe_read(cta_addr, &cta, sizeof cta) && cta.count > 0 && cta.first) {
+            uintptr_t ct_addr = base + (uintptr_t)cta.first;
+            tt_cxx_catchable_head ct = {};
+            if (ct_addr >= base && tt_seh_safe_read(ct_addr, &ct, sizeof ct) && ct.type_info) {
+                uintptr_t td_addr = base + (uintptr_t)ct.type_info;
+                uintptr_t td_name = td_addr + 2 * sizeof(uintptr_t);
+                if (td_addr >= base && td_name > td_addr) {
+                    char tmp[256];
+                    if (tt_seh_safe_cstr(td_name, tmp, sizeof tmp) && tmp[0])
+                        memcpy(name, tmp, sizeof name);
+                }
+            }
+        }
+    }
+    char what[256] = "";
+    uintptr_t obj = (uintptr_t)rec->ExceptionInformation[1];
+    if (obj && strstr(name, "exception")) {
+        uintptr_t what_ptr = 0;
+        if (obj + sizeof(uintptr_t) > obj &&
+            tt_seh_safe_read(obj + sizeof(uintptr_t), &what_ptr, sizeof what_ptr) && what_ptr) {
+            tt_seh_safe_cstr(what_ptr, what, sizeof what);
+        }
+    }
+    tt_log("  C++ exception %s%s%s\n", name, what[0] ? ": " : "", what);
+}
+
+static inline void tt_seh_log_delphi(const EXCEPTION_RECORD *rec)
+{
+    if (rec->NumberParameters < 2 || !rec->ExceptionInformation[1]) return;
+    uintptr_t obj = (uintptr_t)rec->ExceptionInformation[1];
+    uintptr_t msg_ptr = 0;
+    if (obj + sizeof(uintptr_t) <= obj ||
+        !tt_seh_safe_read(obj + sizeof(uintptr_t), &msg_ptr, sizeof msg_ptr) || !msg_ptr) return;
+    char msg[256];
+    if (tt_seh_safe_wstr(msg_ptr, msg, sizeof msg) && msg[0])
+        tt_log("  Delphi exception: %s\n", msg);
+}
+
+static inline void tt_seh_log_details(const EXCEPTION_RECORD *rec)
+{
+    if (!rec) return;
+    if (rec->ExceptionCode == TT_EXC_DELAYLOAD_MOD_NOT_FOUND ||
+        rec->ExceptionCode == TT_EXC_DELAYLOAD_PROC_NOT_FOUND)
+        tt_seh_log_delayload(rec);
+    else if (rec->ExceptionCode == TT_EXC_MSVC_CXX)
+        tt_seh_log_msvc_cxx(rec);
+    else if (rec->ExceptionCode == TT_EXC_DELPHI)
+        tt_seh_log_delphi(rec);
+}
