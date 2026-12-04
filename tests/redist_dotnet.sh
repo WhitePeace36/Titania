@@ -96,11 +96,15 @@ ck "the next start installs nothing" '[ $rc -eq 42 ] && ! grep -q "Framework" "$
 out=$(runp "$P" ../redist_clr.exe); rc=$?
 ck "a native CLR host loads mscoree.dll (the builtin shim, forwarding to the installed mscoreei.dll)" '[ $rc -eq 42 ] && has "^mscoree loaded" && has "fake _CorExeMain" &&
     has "^_CorValidateImage 00000000 80070057 80070057$" || { echo "rc=$rc $out"; false; }'
-# the shim's thunks pass arguments, stack and result untouched ($1: 64-bit/32-bit)
+# the shim's thunks pass arguments, stack and result untouched; the CLR's COM classes reach mscoreei.dll through mscoree.dll ($1: 64-bit/32-bit)
 fwd_checks() {
 ck "$1: forwarded exports get every argument and give back the result: CorBindToRuntimeHost (8 arguments), GetCORVersion; _CorImageUnloading returns" '
     has "^CorBindToRuntimeHost 00000001 5a5a 80070057 80004003$" && has "^GetCORVersion 00000000 v4.0.30319 11 8007007a 11 80004003$" &&
     has "^_CorImageUnloading returned$" || { echo "rc=$rc $out"; false; }'
+ck "$1: the CLR's COM classes (CorRuntimeHost, CLRRuntimeHost, CorMetaDataDispenser...) go to system32\\mscoree.dll, then mscoreei.dll; others are not registered" '
+    all=1; for c in "cb2f6723 3e" "90f1a06e 02" "90f1a06e 01" "e5cb7a31 d8" "1ec2de53 0c"; do
+        has "^fake DllGetClassObject $c$" && has "^CoCreateInstance $c 80040111 null$" || all=0; done
+    [ $all = 1 ] && has "^CoCreateInstance cb2f6723 3f 80040154 null$" && has "^CoCreateInstance null out 80004003$" || { echo "rc=$rc $out"; false; }'
 }
 fwd_checks 64-bit
 ck "an export the installed mscoreei.dll lacks fails with CLR_E_SHIM_RUNTIMELOAD (64-bit)" 'file -L "$B/tests/redist_clr.exe" | grep -q "PE32 " || has "^CLRCreateInstance 80131700$"'

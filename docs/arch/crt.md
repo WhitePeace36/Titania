@@ -172,7 +172,9 @@ option, `then_log`); the directory is removed. The shim `mscoree.dll` is an OS f
 Titania's builtin is a set of tail jumps to the same exports of the installed `mscoreei.dll`
 (`Framework64`, or `Framework` in the 32-bit runtime, `\v4.0.30319`), present only while the framework is
 installed (`builtin_group`), so that before the install `mscoree.dll` is a missing DLL that triggers it;
-a native `mscoree.dll` still wins. The registry gets the shim's `.NETFramework\InstallRoot`. A .NET
+a native `mscoree.dll` still wins. The CLR's hosting classes Windows registers for the shim (`CorRuntimeHost`,
+`CLRRuntimeHost` and the old `{...db01}`, `CorMetaDataDispenser`, `CorMetaDataDispenserRuntime`) activate through
+`system32\mscoree.dll` when the registry lacks them (`system_class_server`, `src/com_runtime.cpp`). The registry gets the shim's `.NETFramework\InstallRoot`. A .NET
 executable (CLR header, mapped without entry point) starts in `mscoree!_CorExeMain` like on Windows; at
 that point the missing framework is installed in the foreground (bounded as above). IL-only AnyCPU images
 run 64-bit (the 32-bit runtime hands them over), 32-bit-required/prefer-32-bit or mixed images 32-bit.

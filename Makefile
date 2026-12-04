@@ -644,7 +644,7 @@ $(BUILD)/tests/redist_clr.exe: tests/redist_clr.c tests/make_clr.py | $(BUILD)/t
 	python3 -I tests/make_clr.py $(BUILD)/tests/redist_clr/clr_x86.exe x86
 	python3 -I tests/make_clr.py $(BUILD)/tests/redist_clr/clr_v2.exe anycpu v2.0.50727
 	python3 -I tests/make_clr.py $(BUILD)/tests/redist_clr/clr_badmd.exe badmd
-	$(MINGW) -O2 -static -o $@ tests/redist_clr.c -lversion
+	$(MINGW) -O2 -static -o $@ tests/redist_clr.c -lversion -lole32
 # side-by-side assemblies (tests/sxs.sh): a program with a manifest naming an assembly, importing the assembly's DLL
 # (kept in a directory of its own: only winsxs has it at run time), and a DLL with a manifest of its own (resource 2)
 $(BUILD)/tests/sxs.exe: tests/sxs.c tests/sxs_fix.c tests/sxs_mod.c tests/sxs.manifest | $(BUILD)/tests

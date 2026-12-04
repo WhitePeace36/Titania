@@ -41,8 +41,36 @@ __declspec(dllexport) HRESULT WINAPI GetCORVersion(WCHAR *buf, DWORD len, DWORD 
     memcpy(buf, L"v4.0.30319", 22);
     return S_OK;
 }
+/* the CLR's classes reach it through system32\mscoree.dll: which class was asked, CLASS_E_CLASSNOTAVAILABLE */
+__declspec(dllexport) HRESULT WINAPI DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
+{
+    (void)iid;
+    if (out) *out = NULL;
+    printf("fake DllGetClassObject %08lx %02x\n", clsid->Data1, clsid->Data4[7]);
+    fflush(stdout);
+    return CLASS_E_CLASSNOTAVAILABLE;
+}
 BOOL WINAPI DllMain(HINSTANCE h, DWORD r, void *p) { (void)h; (void)r; (void)p; return TRUE; }
 #else
+/* CoCreateInstance of a class mscoree.dll serves (Windows registers them with the OS): goes to mscoreei.dll */
+static void clr_classes(void)
+{
+    static const GUID iunk = { 0, 0, 0, { 0xc0, 0, 0, 0, 0, 0, 0, 0x46 } },
+        cls[] = { { 0xcb2f6723, 0xab3a, 0x11d2, { 0x9c, 0x40, 0x00, 0xc0, 0x4f, 0xa3, 0x0a, 0x3e } },
+                  { 0x90f1a06e, 0x7712, 0x4762, { 0x86, 0xb5, 0x7a, 0x5e, 0xba, 0x6b, 0xdb, 0x02 } },
+                  { 0x90f1a06e, 0x7712, 0x4762, { 0x86, 0xb5, 0x7a, 0x5e, 0xba, 0x6b, 0xdb, 0x01 } },
+                  { 0xe5cb7a31, 0x7512, 0x11d2, { 0x89, 0xce, 0x00, 0x80, 0xc7, 0x92, 0xe5, 0xd8 } },
+                  { 0x1ec2de53, 0x75cc, 0x11d2, { 0x97, 0x75, 0x00, 0xa0, 0xc9, 0xb4, 0xd5, 0x0c } },
+                  { 0xcb2f6723, 0xab3a, 0x11d2, { 0x9c, 0x40, 0x00, 0xc0, 0x4f, 0xa3, 0x0a, 0x3f } } };  /* not a class */
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    for (unsigned i = 0; i < sizeof cls / sizeof *cls; i++) {
+        void *o = (void *)1;
+        HRESULT hr = CoCreateInstance(&cls[i], NULL, CLSCTX_INPROC_SERVER, &iunk, &o);
+        printf("CoCreateInstance %08lx %02x %08lx %s\n", cls[i].Data1, cls[i].Data4[7], (unsigned long)hr, o ? "set" : "null");
+    }
+    printf("CoCreateInstance null out %08lx\n", (unsigned long)CoCreateInstance(&cls[0], NULL, CLSCTX_INPROC_SERVER, &iunk, NULL));
+    CoUninitialize();
+}
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "file")) {
@@ -84,6 +112,7 @@ int main(int argc, char **argv)
         HRESULT ok = ver(v, 16, &n), small = ver(v, 10, &n2);
         printf("GetCORVersion %08lx %ls %lu %08lx %lu %08lx\n", (unsigned long)ok, v, n, (unsigned long)small, n2, (unsigned long)ver(v, 16, NULL));
     }
+    clr_classes();
 #ifdef _WIN64
     /* not in the stand-in mscoreei.dll: the shim's failure, CLR_E_SHIM_RUNTIMELOAD */
     LONG (WINAPI *cci)(const GUID *, const GUID *, void **) = (LONG (WINAPI *)(const GUID *, const GUID *, void **))GetProcAddress(m, "CLRCreateInstance");

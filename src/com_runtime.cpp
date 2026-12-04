@@ -245,13 +245,22 @@ GUID treat_as(const GUID &clsid)
 HRESULT server_class_object(WCHAR *path, const GUID &clsid, const GUID &iid, void **out);
 /* classes every Windows registers for its own system DLLs, served by Titania's builtin DLL or the native one that takes
  * its place (DirectDraw: d7vk, src/proton.cpp), so activation goes through the DLL search like Windows' registry path:
- * CLSID_DirectDraw, CLSID_DirectDraw7, CLSID_DirectDrawClipper */
+ * CLSID_DirectDraw, CLSID_DirectDraw7, CLSID_DirectDrawClipper; the CLR hosting classes of mscoree.dll (CorRuntimeHost,
+ * CLRRuntimeHost and its old {...db01}, CorMetaDataDispenser(Runtime)), whose DllGetClassObject is the installed
+ * framework's mscoreei.dll (src/mscoree.cpp; without the framework, loading mscoree.dll installs it or fails) */
 const char16_t *system_class_server(const GUID &c)
 {
     static const GUID dd = { 0xd7b70ee0, 0x4340, 0x11cf, { 0xb0, 0x63, 0x00, 0x20, 0xaf, 0xc2, 0xcd, 0x35 } },
                       dd7 = { 0x3c305196, 0x50db, 0x11d3, { 0x9c, 0xfe, 0x00, 0xc0, 0x4f, 0xd9, 0x30, 0xc5 } },
-                      clip = { 0x593817a0, 0x7db3, 0x11cf, { 0xa2, 0xde, 0x00, 0xaa, 0x00, 0xb9, 0x33, 0x56 } };
+                      clip = { 0x593817a0, 0x7db3, 0x11cf, { 0xa2, 0xde, 0x00, 0xaa, 0x00, 0xb9, 0x33, 0x56 } },
+                      clr[] = { { 0xcb2f6723, 0xab3a, 0x11d2, { 0x9c, 0x40, 0x00, 0xc0, 0x4f, 0xa3, 0x0a, 0x3e } },
+                                { 0x90f1a06e, 0x7712, 0x4762, { 0x86, 0xb5, 0x7a, 0x5e, 0xba, 0x6b, 0xdb, 0x02 } },
+                                { 0x90f1a06e, 0x7712, 0x4762, { 0x86, 0xb5, 0x7a, 0x5e, 0xba, 0x6b, 0xdb, 0x01 } },
+                                { 0xe5cb7a31, 0x7512, 0x11d2, { 0x89, 0xce, 0x00, 0x80, 0xc7, 0x92, 0xe5, 0xd8 } },
+                                { 0x1ec2de53, 0x75cc, 0x11d2, { 0x97, 0x75, 0x00, 0xa0, 0xc9, 0xb4, 0xd5, 0x0c } } };
     if (c == dd || c == dd7 || c == clip) return u"C:\\windows\\system32\\ddraw.dll";
+    for (const GUID &g : clr)
+        if (c == g) return u"C:\\windows\\system32\\mscoree.dll";
     return nullptr;
 }
 HRESULT inproc_from_registry(const GUID &clsid, DWORD ctx, const GUID &iid, void **out)
