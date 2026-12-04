@@ -132,7 +132,7 @@ void *out_alloc(size_t n) { return malloc(n ? n : 1); }   /* FreeContextBuffer f
 
 SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHandle *out, int64_t *expiry)
 {
-    if (!is_schannel(package)) return SEC_E_SECPKG_NOT_FOUND;
+    if (!is_schannel(package)) { TT_TRACE("Schannel: AcquireCredentialsHandle(%s): unsupported package\n", package.c_str()); return SEC_E_SECPKG_NOT_FOUND; }
     if (!out) return SEC_E_INVALID_PARAMETER;
     if (!(use & 2 /* SECPKG_CRED_OUTBOUND */)) { TT_FIXME("Schannel: server credentials not implemented\n"); return SEC_E_NO_CREDENTIALS; }
     DWORD flags = 0, protocols = 0;
@@ -225,9 +225,11 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
             int e = SSL_get_error(c->ssl, r);
             if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) st = SEC_I_CONTINUE_NEEDED;
             else {
+                long vr = SSL_get_verify_result(c->ssl);
                 st = verify_error(c->ssl);
                 char buf[256]; ERR_error_string_n(ERR_peek_last_error(), buf, sizeof buf);
-                tt_log("Schannel: handshake with %s failed: %s (verify %ld)\n", c->target.c_str(), buf, SSL_get_verify_result(c->ssl));
+                tt_log("Schannel: handshake with %s failed -> %#x: %s (verify %ld: %s)\n",
+                       c->target.c_str(), (unsigned)st, buf, vr, X509_verify_cert_error_string(vr));
             }
         }
     }
@@ -265,7 +267,14 @@ SECURITY_STATUS encrypt(SecHandle *h, SecBufferDesc *d)
     ULONG hdr, trl; record_overhead(c->ssl, &hdr, &trl);
     if (db->cbBuffer > 16384) return SEC_E_INVALID_PARAMETER;
     if (hb->cbBuffer < hdr || tb->cbBuffer < trl) return SEC_E_BUFFER_TOO_SMALL;
-    if (db->cbBuffer && SSL_write(c->ssl, db->pvBuffer, (int)db->cbBuffer) <= 0) return SEC_E_INTERNAL_ERROR;
+    if (db->cbBuffer) {
+        ERR_clear_error();
+        if (SSL_write(c->ssl, db->pvBuffer, (int)db->cbBuffer) <= 0) {
+            char buf[256]; ERR_error_string_n(ERR_peek_last_error(), buf, sizeof buf);
+            tt_log("Schannel: EncryptMessage: %s\n", buf);
+            return SEC_E_INTERNAL_ERROR;
+        }
+    }
     size_t n = BIO_ctrl_pending(c->wb);
     std::vector<uint8_t> rec(n);
     if (n) BIO_read(c->wb, rec.data(), (int)n);
@@ -503,7 +512,13 @@ static WINAPI SECURITY_STATUS tt_ApplyControlToken(SecHandle *h, SecBufferDesc *
     sch_ctx *c = get_ctx(h);
     if (!c) return SEC_E_INVALID_HANDLE;
     SecBuffer *t = find(in, SECBUFFER_TOKEN);
-    if (t && t->cbBuffer >= 4 && *(DWORD *)t->pvBuffer == 1 /* SCHANNEL_SHUTDOWN */) { c->shutdown = true; return SEC_E_OK; }
+    DWORD tok = 0;
+    if (t && t->pvBuffer && t->cbBuffer >= 4) {
+        memcpy(&tok, t->pvBuffer, sizeof tok);
+        if (tok == 1 /* SCHANNEL_SHUTDOWN */) { c->shutdown = true; return SEC_E_OK; }
+    }
+    TT_TRACE("Schannel: ApplyControlToken(%u, len=%u) not supported\n",
+             (unsigned)tok, t ? (unsigned)t->cbBuffer : 0u);
     return SEC_E_UNSUPPORTED_FUNCTION;
 }
 static WINAPI SECURITY_STATUS tt_QueryContextAttributesW(SecHandle *h, ULONG attr, void *buf) { SECURITY_STATUS st = query_attr(h, attr, buf, true); if (tt_debug > 1) TT_TRACE("Schannel: QueryContextAttributes(%#x) -> %#x\n", attr, (unsigned)st); return st; }

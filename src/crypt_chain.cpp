@@ -1041,9 +1041,10 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
     if (id >> 16) {
         static const struct { const char *oid; uintptr_t id; } named[] = { { "1.3.6.1.4.1.311.10.3.1", 0 } };
         (void)named;
+        TT_TRACE("CertVerifyCertificateChainPolicy: unsupported policy OID %p\n", (const void *)policy);
         return fail(ERROR_FILE_NOT_FOUND);
     }
-    if (id < 1 || id > 9) return fail(ERROR_FILE_NOT_FOUND);
+    if (id < 1 || id > 9) { TT_TRACE("CertVerifyCertificateChainPolicy: unknown policy %lu\n", (unsigned long)id); return fail(ERROR_FILE_NOT_FOUND); }
     DWORD flags = para ? para->dwFlags : 0;
     switch (id) {
     case 1: /* BASE */ base_policy(c, flags, st); break;
@@ -1114,6 +1115,17 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
         }
         break;
     }
+    }
+    if (tt_debug && st->dwError) {
+        std::string host;
+        if ((id == 4 || id == 9) && para && para->pvExtraPolicyPara) {
+            const SSL_EXTRA *x = (const SSL_EXTRA *)para->pvExtraPolicyPara;
+            if (x->cbSize >= sizeof(SSL_EXTRA) && x->pwszServerName) host = w2u(x->pwszServerName);
+        }
+        tt_log("CertVerifyCertificateChainPolicy(policy=%lu%s%s): error %#x at chain %ld elem %ld (chain err=%#x)\n",
+               (unsigned long)id, host.empty() ? "" : " host=", host.c_str(),
+               (unsigned)st->dwError, (long)st->lChainIndex, (long)st->lElementIndex,
+               (unsigned)c->TrustStatus.dwErrorStatus);
     }
     return TRUE;
 }
