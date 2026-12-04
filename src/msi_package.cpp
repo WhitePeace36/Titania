@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <errno.h>
 #include <fcntl.h>
+#include <map>
 #include <set>
 #include <stdarg.h>
 #include <sys/stat.h>
@@ -1967,7 +1968,9 @@ static ustr find_signature_file(Package *p, const ustr &sig, const ustr &dir, in
     uint64_t minv = 0, maxv = 0;
     parse_version(rows[0]->str(2), minv);
     parse_version(rows[0]->str(3), maxv);
-    std::set<std::pair<uint64_t, uint64_t>> visited;   /* (st_dev, st_ino) of the directories searched */
+    /* (st_dev, st_ino) of the directories searched -> the most levels below them searched (review 237 L5: one reached
+     * first through a deep path is searched again through a shallower one, e.g. a link, with the levels it has left) */
+    std::map<std::pair<uint64_t, uint64_t>, int> visited;
     std::function<ustr(const ustr &, int)> search = [&](const ustr &d, int lvl) -> ustr {
         ustr cand = with_bs(d) + name;
         if (file_exists(cand)) {
@@ -1982,14 +1985,19 @@ static ustr find_signature_file(Package *p, const ustr &sig, const ustr &dir, in
          * and network mounts) and links to directories are asked with stat; a directory seen before (a link loop) is
          * not entered again (audit2 6.7: only DT_DIR entries without a leading '.' were searched) */
         struct stat ds;
-        if (fstat(dirfd(dh), &ds) == 0) visited.insert({ (uint64_t)ds.st_dev, (uint64_t)ds.st_ino });
+        if (fstat(dirfd(dh), &ds) == 0) {
+            int &seen = visited.try_emplace({ (uint64_t)ds.st_dev, (uint64_t)ds.st_ino }, -1).first->second;
+            if (seen >= lvl) { closedir(dh); return ustr(); }   /* searched as deep already (two links to it) */
+            seen = lvl;
+        }
         std::vector<ustr> subs;
         while (struct dirent *e = readdir(dh)) {
             if (e->d_name[0] == '.' && (!e->d_name[1] || (e->d_name[1] == '.' && !e->d_name[2]))) continue;
             if (e->d_type != DT_DIR && e->d_type != DT_UNKNOWN && e->d_type != DT_LNK) continue;
             struct stat st;
             if (fstatat(dirfd(dh), e->d_name, &st, 0) != 0 || !S_ISDIR(st.st_mode)) continue;
-            if (visited.count({ (uint64_t)st.st_dev, (uint64_t)st.st_ino })) continue;
+            auto v = visited.find({ (uint64_t)st.st_dev, (uint64_t)st.st_ino });
+            if (v != visited.end() && v->second >= lvl - 1) continue;
             subs.push_back(u16(e->d_name));
         }
         closedir(dh);

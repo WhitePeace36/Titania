@@ -880,6 +880,74 @@ static void test_drlocator(void)
     rm_links(root); rm_tree(root); rm_tree(other);
 }
 
+/* review 237 L5: a directory first reached through a deep path is searched again when a shallower path (a link)
+ * reaches it later, with the levels that path has left (bug: it was skipped as visited and the file below it, in reach
+ * only through the link, was not found). Two roots with the chain and the link in both readdir orders. */
+static void test_drlocator_depth(void)
+{
+    char root[2][MAX_PATH], p[MAX_PATH], q[MAX_PATH], pkg[MAX_PATH], buf[MAX_PATH], want[2][MAX_PATH];
+    int links = 1;
+    for (int r = 0; r < 2; r++) {
+        const char *chain = r ? "b" : "a", *lnk = r ? "a" : "b";   /* swapped names: hash-ordered directories */
+        path(root[r], r ? "drd root1" : "drd root0");
+        rm_tree(root[r]);
+        CreateDirectoryA(root[r], NULL);
+        if (r) {   /* creation order swapped too: creation-ordered directories */
+            snprintf(p, sizeof p, "%s\\%s", root[r], lnk);
+            snprintf(q, sizeof q, "%s\\%s\\s\\X", root[r], chain);
+            links &= CreateSymbolicLinkA(p, q, SYMBOLIC_LINK_FLAG_DIRECTORY) != 0;   /* (dangling until X exists) */
+        }
+        const char *dirs[] = { "", "\\s", "\\s\\X", "\\s\\X\\C", "\\s\\X\\C\\G", "\\s\\X\\C\\G\\H" };
+        for (int i = 0; i < 6; i++) { snprintf(p, sizeof p, "%s\\%s%s", root[r], chain, dirs[i]); CreateDirectoryA(p, NULL); }
+        snprintf(p, sizeof p, "%s\\%s\\s\\X\\C\\G\\H\\deep.txt", root[r], chain);
+        FILE *f = fopen(p, "wb"); if (f) { fputs("d", f); fclose(f); }
+        if (!r) {
+            snprintf(p, sizeof p, "%s\\%s", root[r], lnk);
+            snprintf(q, sizeof q, "%s\\%s\\s\\X", root[r], chain);
+            links &= CreateSymbolicLinkA(p, q, SYMBOLIC_LINK_FLAG_DIRECTORY) != 0;
+        }
+        snprintf(want[r], MAX_PATH, "%s\\%s\\C\\G\\H\\deep.txt", root[r], lnk);
+    }
+    if (!links) { printf("  NOTE: no symbolic links (%lu): DrLocator revisits not tested\n", GetLastError()); goto out; }
+    for (int r = 0; r < 2; r++) {
+        MSIHANDLE db, h = 0;
+        path(pkg, "drd.msi");
+        DeleteFileA(pkg);
+        CHECKR(MsiOpenDatabaseA(pkg, MSIDBOPEN_CREATE, &db), 0);
+        create_schema(db);
+        sql(db, "CREATE TABLE `Signature` (`Signature` CHAR(72) NOT NULL, `FileName` CHAR(255) NOT NULL, `MinVersion` CHAR(20), `MaxVersion` CHAR(20), `MinSize` LONG, `MaxSize` LONG, `MinDate` LONG, `MaxDate` LONG, `Languages` CHAR(255) PRIMARY KEY `Signature`)");
+        sql(db, "CREATE TABLE `DrLocator` (`Signature_` CHAR(72) NOT NULL, `Parent` CHAR(72), `Path` CHAR(255), `Depth` SHORT PRIMARY KEY `Signature_`, `Parent`, `Path`)");
+        sqlf(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductCode', '%s')", "{8E5B0C4A-1F2D-4E3B-9A7C-1D2E3F4051D2}");
+        sqlf(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('DRDROOT', '%s')", root[r]);
+        /* depth 5: through the link H is 4 levels down (found); through the chain 6 (C is entered with 1 level left) */
+        sql(db, "INSERT INTO `AppSearch` (`Property`, `Signature_`) VALUES ('FOUNDDEEP', 'sigD')");
+        sql(db, "INSERT INTO `Signature` (`Signature`, `FileName`) VALUES ('sigD', 'deep.txt')");
+        sql(db, "INSERT INTO `DrLocator` (`Signature_`, `Path`, `Depth`) VALUES ('sigD', '[DRDROOT]', 5)");
+        /* depth 3: in reach through neither path */
+        sql(db, "INSERT INTO `AppSearch` (`Property`, `Signature_`) VALUES ('TOOSHALLOW', 'sigT')");
+        sql(db, "INSERT INTO `Signature` (`Signature`, `FileName`) VALUES ('sigT', 'deep.txt')");
+        sql(db, "INSERT INTO `DrLocator` (`Signature_`, `Path`, `Depth`) VALUES ('sigT', '[DRDROOT]', 3)");
+        set_suminfo(db, "x64;1033", "{9A000000-0000-0000-0000-0000000000D2}", 2);
+        CHECKR(MsiDatabaseCommit(db), 0);
+        MsiCloseHandle(db);
+        CHECKR(MsiOpenPackageA(pkg, &h), 0);
+        if (h) {
+            CHECKR(MsiDoActionA(h, "AppSearch"), 0);
+            DWORD n = sizeof buf; buf[0] = 0;
+            CHECKR(MsiGetPropertyA(h, "FOUNDDEEP", buf, &n), 0);
+            if (_stricmp(buf, want[r])) printf("  root %d: FOUNDDEEP = '%s', not '%s'\n", r, buf, want[r]);
+            CHECK(!_stricmp(buf, want[r]));
+            n = sizeof buf; buf[0] = 1;
+            CHECKR(MsiGetPropertyA(h, "TOOSHALLOW", buf, &n), 0);
+            CHECK(!buf[0] && !n);
+            MsiCloseHandle(h);
+        }
+        DeleteFileA(pkg);
+    }
+out:
+    for (int r = 0; r < 2; r++) rm_tree(root[r]);
+}
+
 static void test_package(const char *pkg)
 {
     MSIHANDLE h;
@@ -2931,6 +2999,7 @@ int main(int argc, char **argv)
     write_package(pkg2, 1);
     test_package(pkg);
     test_drlocator();
+    test_drlocator_depth();
     test_install(pkg, pkg2);
     test_cached_packages(pkg);
     test_upgrade_missing_package(pkg, pkg2);
