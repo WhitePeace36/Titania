@@ -1110,7 +1110,14 @@ static WINAPI LONG tt_DwmSetWindowAttribute(HWND h, DWORD a, const void *v, DWOR
     if (!a || (a > 39 && a != 1029) || a == 1 || a == 5 || a == 9 || a == 14 || a == 37 || !v || n != 4) return E_INVALIDARG;
     return S_OK;
 }
-static WINAPI LONG tt_DwmExtendFrameIntoClientArea(HWND h, const void *m) { (void)h; (void)m; return S_OK; }
+/* (was S_OK for anything) An invalid window is E_HANDLE, no margins E_INVALIDARG; accepted margins change nothing on
+ * screen (no server-side frame to extend), as with the attributes above */
+static WINAPI LONG tt_DwmExtendFrameIntoClientArea(HWND h, const void *m)
+{
+    if (!tt_window_get(h)) return (LONG)0x80070006;   /* E_HANDLE */
+    return m ? S_OK : E_INVALIDARG;
+}
+/* MMCSS scheduling of the compositor's own thread: Titania does not run the compositor, so there is nothing to boost */
 static WINAPI LONG tt_DwmEnableMMCSS(BOOL e) { (void)e; return S_OK; }
 /* DWM_TIMING_INFO (pack 1, 292 bytes): the vblank grid DwmFlush waits on (dwm_monitor) as QPC
  * values. The grid is kept on CLOCK_MONOTONIC (the compositor's clock, vblank.cpp); QPC is CLOCK_BOOTTIME
@@ -1191,7 +1198,12 @@ static WINAPI BOOL tt_TitaniaVblankTest(int mon, const LONGLONG *in, LONGLONG *o
 /* deprecated since Windows 8.1: always E_NOTIMPL there */
 static WINAPI LONG tt_DwmSetPresentParameters(HWND h, void *p) { (void)h; (void)p; return E_NOTIMPL; }
 static WINAPI LONG tt_DwmGetColorizationColor(DWORD *c, BOOL *o) { *c = 0xFF336699; *o = TRUE; return S_OK; }
-static WINAPI LONG tt_DwmEnableBlurBehindWindow(HWND h, const void *b) { (void)h; (void)b; return S_OK; }
+/* DWM_BLURBEHIND: same checks as DwmExtendFrameIntoClientArea; the compositor draws no blur for it */
+static WINAPI LONG tt_DwmEnableBlurBehindWindow(HWND h, const void *b)
+{
+    if (!tt_window_get(h)) return (LONG)0x80070006;   /* E_HANDLE */
+    return b ? S_OK : E_INVALIDARG;
+}
 
 
 

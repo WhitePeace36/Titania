@@ -116,8 +116,18 @@ static void test_timing_info(UINT hz)
     CHECK(DwmSetWindowAttribute(w, 1029, &on, 8) == E_INVALIDARG && DwmSetWindowAttribute(w, 39, NULL, sizeof on) == E_INVALIDARG);
     CHECK(DwmSetWindowAttribute(w, 20, &on, 0) == E_INVALIDARG && DwmSetWindowAttribute(w, 20, &on, 2) == E_INVALIDARG);
     CHECK(DwmSetWindowAttribute(w, 20, &rc, 8) == E_INVALIDARG && DwmSetWindowAttribute(w, 20, NULL, 4) == E_INVALIDARG);
+    /* DwmExtendFrameIntoClientArea, DwmEnableBlurBehindWindow: were S_OK for anything */
+    MARGINS mg = { -1, -1, -1, -1 }; DWM_BLURBEHIND bb = { DWM_BB_ENABLE, TRUE, NULL, FALSE };
+    CHECK(DwmExtendFrameIntoClientArea(w, &mg) == S_OK && DwmEnableBlurBehindWindow(w, &bb) == S_OK);
+    CHECK(DwmExtendFrameIntoClientArea(w, NULL) == E_INVALIDARG && DwmEnableBlurBehindWindow(w, NULL) == E_INVALIDARG);
+    CHECK(DwmExtendFrameIntoClientArea((HWND)(ULONG_PTR)0xdead0, &mg) == E_HANDLE && DwmEnableBlurBehindWindow(NULL, &bb) == E_HANDLE);
+    /* no DWM-drawn caption buttons, so DwmDefWindowProc handles nothing; MMCSS for DWM's thread is a no-op request */
+    LRESULT lr = 77;
+    CHECK(!DwmDefWindowProc(w, WM_NCHITTEST, 0, 0, &lr) && lr == 0);
+    CHECK(DwmEnableMMCSS(TRUE) == S_OK && DwmEnableMMCSS(FALSE) == S_OK);
     DestroyWindow(w);
     CHECK(DwmSetWindowAttribute(w, 20, &on, sizeof on) == E_HANDLE);   /* destroyed */
+    CHECK(DwmExtendFrameIntoClientArea(w, &mg) == E_HANDLE);
 
     LONGLONG before = qpc();
     CHECK(timing(&t));

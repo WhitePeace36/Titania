@@ -986,6 +986,7 @@ static WINAPI HRESULT tt_GetCurrentThemeName(LPWSTR name, int nn, LPWSTR color, 
     if (size && ns > 0) size[0] = 0;
     return (HRESULT)0x80070490;   /* no theme active */
 }
+/* hit-testing of caption buttons DWM draws in an extended frame: there are none, so nothing is handled */
 static WINAPI BOOL tt_DwmDefWindowProc(HWND h, UINT m, WPARAM w, LPARAM l, LRESULT *r) { (void)h; (void)m; (void)w; (void)l; if (r) *r = 0; return FALSE; }
 
 /* ------------------------------------------------------------------ accessibility */

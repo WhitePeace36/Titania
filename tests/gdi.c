@@ -1239,6 +1239,35 @@ static void test_uxtheme(void)
     CHECK(pDlgTex((HWND)(ULONG_PTR)0xdead0, 6) == HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE));
     CHECK(pStopAnims(parent) == S_OK && pStopAnims(NULL) == E_HANDLE);
     CHECK(pCloseTheme(NULL) == E_HANDLE);
+    /* no visual style is active (the classic look, IsThemeActive FALSE): no theme handle, so every call on one fails */
+    {
+        HANDLE (WINAPI *pOpen)(HWND, LPCWSTR); HANDLE (WINAPI *pGetWT)(HWND); BOOL (WINAPI *pActive)(void);
+        HRESULT (WINAPI *pDrawBg)(HANDLE, HDC, int, int, const RECT *, const RECT *); HRESULT (WINAPI *pDrawBgEx)(HANDLE, HDC, int, int, const RECT *, const void *);
+        HRESULT (WINAPI *pContent)(HANDLE, HDC, int, int, const RECT *, RECT *); HRESULT (WINAPI *pColor)(HANDLE, int, int, int, COLORREF *);
+        HRESULT (WINAPI *pPartSize)(HANDLE, HDC, int, int, const RECT *, int, SIZE *); BOOL (WINAPI *pTransp)(HANDLE, int, int);
+        HRESULT (WINAPI *pEndAnim)(HANDLE, BOOL); BOOL (WINAPI *pRenderAnim)(HWND, HDC);
+#define LOADUX(v, n) *(FARPROC *)&v = GetProcAddress(ux, n); CHECK(v != NULL)
+        LOADUX(pOpen, "OpenThemeData"); LOADUX(pGetWT, "GetWindowTheme"); LOADUX(pActive, "IsThemeActive");
+        LOADUX(pDrawBg, "DrawThemeBackground"); LOADUX(pDrawBgEx, "DrawThemeBackgroundEx"); LOADUX(pContent, "GetThemeBackgroundContentRect");
+        LOADUX(pColor, "GetThemeColor"); LOADUX(pPartSize, "GetThemePartSize"); LOADUX(pTransp, "IsThemeBackgroundPartiallyTransparent");
+        LOADUX(pEndAnim, "EndBufferedAnimation"); LOADUX(pRenderAnim, "BufferedPaintRenderAnimation");
+#undef LOADUX
+        if (pOpen && pGetWT && pActive && pDrawBg && pDrawBgEx && pContent && pColor && pPartSize && pTransp && pEndAnim && pRenderAnim) {
+            RECT r = { 0, 0, 10, 10 }, out = { 7, 7, 7, 7 }; COLORREF c = 0x123456; SIZE sz = { 7, 7 };
+            HDC sdc = GetDC(NULL);
+            CHECK(!pActive());
+            SetLastError(0xdeadbeef);
+            CHECK(pOpen(parent, L"BUTTON") == NULL && GetLastError() == 0x80070490 /* E_PROP_ID_UNSUPPORTED */);
+            CHECK(pGetWT(parent) == NULL && pGetWT(NULL) == NULL);
+            CHECK(pDrawBg(NULL, sdc, 1, 1, &r, NULL) == E_HANDLE && pDrawBgEx(NULL, sdc, 1, 1, &r, NULL) == E_HANDLE);
+            CHECK(pContent(NULL, sdc, 1, 1, &r, &out) == E_HANDLE && out.left == 7);
+            CHECK(pColor(NULL, 1, 1, 3803 /* TMT_TEXTCOLOR */, &c) == E_HANDLE && c == 0x123456);
+            CHECK(pPartSize(NULL, sdc, 1, 1, &r, 1 /* TS_TRUE */, &sz) == E_HANDLE && sz.cx == 7);
+            CHECK(!pTransp(NULL, 1, 1));
+            CHECK(pEndAnim(NULL, TRUE) == E_INVALIDARG && !pRenderAnim(parent, sdc));   /* no animation is running */
+            ReleaseDC(NULL, sdc);
+        }
+    }
     DestroyWindow(child); DestroyWindow(parent);
 }
 
