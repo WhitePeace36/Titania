@@ -54,8 +54,10 @@ void cab_on_handle(tt_cab &c, FDI *f, INT_PTR hf, LONG base)
         while (n) {
             UINT chunk = n > 0x10000 ? 0x10000 : (UINT)n;
             UINT r = f->read(hf, p, chunk);
-            if (r == 0 || r == (UINT)-1) return false;
+            /* a short read is the end of the program's data: no read at it (bug: one more, the GW2 crash class) */
+            if (r == 0 || r == (UINT)-1 || r > chunk) return false;
             p += r; n -= r;
+            if (r < chunk && n) return false;
         }
         return true;
     };

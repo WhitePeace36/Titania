@@ -1371,13 +1371,30 @@ static int fdi_files, fdi_closed;
 static long fdi_sizes[64];
 static void *DIAMONDAPI fdi_alloc(ULONG n) { return HeapAlloc(GetProcessHeap(), 0, n); }
 static void DIAMONDAPI fdi_free(void *p) { HeapFree(GetProcessHeap(), 0, p); }
-static INT_PTR DIAMONDAPI fdi_open(char *name, int flags, int mode) { return _open(name, _O_BINARY | _O_RDONLY); }
-static UINT DIAMONDAPI fdi_read(INT_PTR h, void *b, UINT n) { return (UINT)_read((int)h, b, n); }
+/* handle 2000: the program's cabinet in memory (bootstrappers read the one embedded in their executable), which
+ * counts reads at or past its end */
+static BYTE *memcab; static LONG memcab_size, memcab_pos; static int memcab_reads, memcab_bad;
+static INT_PTR DIAMONDAPI fdi_open(char *name, int flags, int mode) { if (strstr(name, "memcab")) { memcab_pos = 0; return 2000; } return _open(name, _O_BINARY | _O_RDONLY); }
+static UINT DIAMONDAPI fdi_read(INT_PTR h, void *b, UINT n)
+{
+    if (h != 2000) return (UINT)_read((int)h, b, n);
+    memcab_reads++;
+    if (memcab_pos >= memcab_size) { memcab_bad++; return 0; }
+    UINT k = n < (UINT)(memcab_size - memcab_pos) ? n : (UINT)(memcab_size - memcab_pos);
+    memcpy(b, memcab + memcab_pos, k); memcab_pos += k;
+    return k;
+}
 static unsigned fdi_sums[64];   /* FNV-1a of what each file got */
 static unsigned fnv(unsigned h, const void *b, UINT n) { const unsigned char *p = b; while (n--) { h ^= *p++; h *= 16777619u; } return h; }
 static UINT DIAMONDAPI fdi_write(INT_PTR h, void *b, UINT n) { if (h >= 1000) { fdi_sizes[h - 1000] += n; fdi_sums[h - 1000] = fnv(fdi_sums[h - 1000], b, n); return n; } return (UINT)_write((int)h, b, n); }
 static int DIAMONDAPI fdi_close(INT_PTR h) { return h >= 1000 ? 0 : _close((int)h); }
-static LONG DIAMONDAPI fdi_seek(INT_PTR h, LONG d, int t) { return _lseek((int)h, d, t); }
+static LONG DIAMONDAPI fdi_seek(INT_PTR h, LONG d, int t)
+{
+    if (h != 2000) return _lseek((int)h, d, t);
+    LONG p = (t == SEEK_SET ? 0 : t == SEEK_CUR ? memcab_pos : memcab_size) + d;
+    if (p < 0) return -1;
+    return memcab_pos = p;
+}
 static INT_PTR DIAMONDAPI fdi_notify(FDINOTIFICATIONTYPE t, PFDINOTIFICATION n)
 {
     if (t == fdintCOPY_FILE) {
@@ -1433,6 +1450,30 @@ static void test_fdi(void)
     memset(&erf, 0, sizeof erf);
     CHECK(!FDICopy(h, "msi_lzx_bad.cab", pathbuf, 0, fdi_notify, NULL, NULL));
     CHECK(erf.fError && erf.erfOper == FDIERROR_CORRUPT_CABINET);
+    /* the program's cabinet in memory: whole, cut inside a data block, cut inside the header, 1 byte, empty: no read
+     * at its end (bug: after a short read, one more read at the end of the program's data) */
+    {
+        static BYTE cabbuf[1 << 18];
+        int cf = _open(cab, _O_BINARY | _O_RDONLY);
+        int n = cf >= 0 ? _read(cf, cabbuf, sizeof cabbuf) : -1;
+        if (cf >= 0) _close(cf);
+        CHECK(n > 100 && n < (int)sizeof cabbuf);
+        memcab = cabbuf;
+        const LONG cuts[] = { n, n - 7, 20, 1, 0 };
+        for (int k = 0; k < 5 && n > 100; k++) {
+            memcab_size = cuts[k]; memcab_reads = memcab_bad = 0;
+            fdi_files = fdi_closed = 0;
+            memcab_pos = 0;
+            BOOL is = FDIIsCabinet(h, 2000, &ci);
+            CHECK(is == (k < 2));
+            memset(&erf, 0, sizeof erf);
+            BOOL ok = FDICopy(h, "memcab", pathbuf, 0, fdi_notify, NULL, NULL);
+            CHECK(ok == !k);
+            if (!k) CHECK(fdi_files == 5);
+            if (memcab_bad) printf("memcab cut %ld: %d of %d reads at the end\n", (long)cuts[k], memcab_bad, memcab_reads);
+            CHECK(memcab_bad == (cuts[k] ? 0 : 2));   /* empty: the header read finds the end (Windows reads it there too) */
+        }
+    }
     CHECK(FDIDestroy(h));
 }
 
