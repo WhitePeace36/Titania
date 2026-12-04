@@ -480,6 +480,74 @@ static void test_gui_resources(void)
     CloseHandle(ev);
 }
 
+/* pointer, touch and gestures: no pointer device, pointer id, touch input or gesture handle exists, so each query
+ * fails as Windows does for an unknown one; the touch window registration is kept */
+static void test_touch_pointer(void)
+{
+    HWND h = CreateWindowW(L"STATIC", L"touch", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    ULONG f = 77;
+    CHECK(h != NULL);
+    CHECK(!IsTouchWindow(h, &f) && f == 0);
+    CHECK(RegisterTouchWindow(h, TWF_WANTPALM));
+    CHECK(IsTouchWindow(h, &f) && f == TWF_WANTPALM && IsTouchWindow(h, NULL));
+    CHECK(RegisterTouchWindow(h, TWF_FINETOUCH | TWF_WANTPALM));
+    CHECK(IsTouchWindow(h, &f) && f == (TWF_FINETOUCH | TWF_WANTPALM));
+    SetLastError(0xdeadbeef);
+    CHECK(!RegisterTouchWindow(h, 4) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(IsTouchWindow(h, &f) && f == (TWF_FINETOUCH | TWF_WANTPALM));   /* unchanged */
+    CHECK(UnregisterTouchWindow(h));
+    CHECK(!IsTouchWindow(h, &f) && f == 0);
+    CHECK(UnregisterTouchWindow(h));   /* not registered: still fine */
+    SetLastError(0xdeadbeef);
+    CHECK(!RegisterTouchWindow((HWND)(ULONG_PTR)0xdead0, 0) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!UnregisterTouchWindow(NULL) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    CHECK(!IsTouchWindow(NULL, NULL));
+    DestroyWindow(h);
+
+    TOUCHINPUT ti[2]; GESTUREINFO gi = { sizeof gi }; BYTE args[8];
+    SetLastError(0xdeadbeef);
+    CHECK(!GetTouchInputInfo((HTOUCHINPUT)(ULONG_PTR)0x1234, 2, ti, sizeof *ti) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!CloseTouchInputHandle((HTOUCHINPUT)(ULONG_PTR)0x1234) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetGestureInfo((HGESTUREINFO)(ULONG_PTR)0x1234, &gi) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetGestureExtraArgs((HGESTUREINFO)(ULONG_PTR)0x1234, sizeof args, args) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!CloseGestureInfoHandle((HGESTUREINFO)(ULONG_PTR)0x1234) && GetLastError() == ERROR_INVALID_HANDLE);
+
+    UINT32 n = 5;
+    POINTER_INPUT_TYPE type = 99;
+    POINTER_INFO pi[2]; POINTER_TOUCH_INFO pt[2]; POINTER_PEN_INFO pp[2]; POINTER_DEVICE_INFO di; POINTER_DEVICE_PROPERTY dp[2]; RECT r1, r2;
+    CHECK(GetPointerDevices(&n, NULL) && n == 0);
+    BOOL rs[20]; DWORD es[20]; int k = 0;
+#define FAILS(call) (SetLastError(0xdeadbeef), rs[k] = call, es[k++] = GetLastError())
+    FAILS(GetPointerDevices(NULL, NULL));
+    FAILS(GetPointerType(1, NULL));
+    FAILS(GetPointerType(0xdead, &type));
+    FAILS(GetPointerInfo(1, pi));
+    FAILS(GetPointerTouchInfo(1, pt));
+    FAILS(GetPointerPenInfo(1, pp));
+    n = 2; FAILS(GetPointerInfoHistory(1, &n, pi));
+    n = 2; FAILS(GetPointerTouchInfoHistory(1, &n, pt));
+    n = 2; FAILS(GetPointerPenInfoHistory(1, &n, pp));
+    n = 2; FAILS(GetPointerFrameInfo(1, &n, pi));
+    n = 2; FAILS(GetPointerFrameTouchInfo(1, &n, pt));
+    n = 2; FAILS(GetPointerFramePenInfo(1, &n, pp));
+    { UINT32 e = 1; n = 2; FAILS(GetPointerFrameInfoHistory(1, &e, &n, pi)); }
+    { UINT32 e = 1; n = 2; FAILS(GetPointerFrameTouchInfoHistory(1, &e, &n, pt)); }
+    { UINT32 e = 1; n = 2; FAILS(GetPointerFramePenInfoHistory(1, &e, &n, pp)); }
+    FAILS(SkipPointerFrameMessages(1));
+    FAILS(GetPointerDevice((HANDLE)(ULONG_PTR)0x1234, &di));
+    n = 2; FAILS(GetPointerDeviceProperties((HANDLE)(ULONG_PTR)0x1234, &n, dp));
+    FAILS(GetPointerDeviceRects((HANDLE)(ULONG_PTR)0x1234, &r1, &r2));
+#undef FAILS
+    for (int i = 0; i < k; i++) if (rs[i] || es[i] != ERROR_INVALID_PARAMETER) { printf("FAIL: pointer call %d: %d err %lu\n", i, rs[i], es[i]); fails++; }
+    CHECK(type == 99);
+    CHECK(GetPointerType(1, &type) && type == PT_MOUSE); /* pointer id 1 is always the mouse */
+}
+
 int main(void)
 {
     if (strstr(GetCommandLineA(), " lastinput-child")) {   /* how long since the last input, at the first call */
@@ -493,6 +561,7 @@ int main(void)
     test_power_notifications(inst);
     test_callback_dead_sender();
     test_hotkeys();
+    test_touch_pointer();
     /* strings */
     WCHAR buf[64];
     CHECK(LoadStringW(inst, 1, buf, 64) == 5 && !wcscmp(buf, L"Hello"));

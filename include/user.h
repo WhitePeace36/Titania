@@ -84,6 +84,7 @@ typedef struct tt_window {
     bool ulw_pixel_alpha, ulw_drawing;   /* ulw_drawing: UpdateLayeredWindow's own blit into the window DC */
     uint32_t lw_key, ulw_key;
     pixman_region32_t *wrgn;
+    uint8_t touch;             /* RegisterTouchWindow: 0x80 | its TWF_* flags, 0 when not registered (user32_ext.cpp) */
     struct tt_window *lnext, *lprev;   /* the process's live windows (user32.cpp: win_first), in creation order */
 } tt_window;
 /* an existing window is a child when it is styled as one, or carries WS_CHILD and has a parent, as a popup

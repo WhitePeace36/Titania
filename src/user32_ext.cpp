@@ -343,15 +343,67 @@ static WINAPI int tt_GetWindowRgnBox(HWND h, RECT *r)
     pthread_mutex_unlock(&tt_wrgn_lock);
     return k;
 }
-/* pointer input: Titania delivers mouse and touch as window messages, not as pointer devices */
-static WINAPI BOOL tt_GetPointerDevices(UINT32 *count, void *devs) { (void)devs; if (!count) return FALSE; *count = 0; return TRUE; }
-static WINAPI BOOL tt_GetPointerDevice(HANDLE dev, void *info) { (void)dev; (void)info; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-static WINAPI BOOL tt_GetPointerType(UINT32 id, int *type) { if (!type) return FALSE; *type = 4; /* PT_MOUSE */ (void)id; return TRUE; }
+/* Pointer, touch and gesture input. Titania delivers the mouse as window messages and maps no touch screen or pen
+ * yet (wl_touch and tablet-v2 are not read), so no pointer device, pointer id, WM_TOUCH input handle or gesture
+ * handle ever exists: every query of one fails as Windows does for an unknown one (ERROR_INVALID_PARAMETER for
+ * pointer ids and devices, ERROR_INVALID_HANDLE for HTOUCHINPUT/HGESTUREINFO). RegisterTouchWindow's registration
+ * is real (IsTouchWindow reads it back), as Windows keeps it without a digitizer too. */
+static BOOL no_pointer() { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+static BOOL no_touch_handle() { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+static WINAPI BOOL tt_GetPointerDevices(UINT32 *count, void *devs) { (void)devs; if (!count) return no_pointer(); *count = 0; return TRUE; }
+static WINAPI BOOL tt_GetPointerDevice(HANDLE, void *) { return no_pointer(); }
+static WINAPI BOOL tt_GetPointerDeviceProperties(HANDLE, UINT32 *, void *) { return no_pointer(); }
+static WINAPI BOOL tt_GetPointerDeviceRects(HANDLE, RECT *, RECT *) { return no_pointer(); }
+/* pointer id 1 is always the mouse on Windows, so GetPointerType(1) succeeds even with no pointer message in flight */
+static WINAPI BOOL tt_GetPointerType(UINT32 id, int *type)
+{
+    if (id != 1 || !type) return no_pointer();
+    *type = 4; /* PT_MOUSE */
+    return TRUE;
+}
+static WINAPI BOOL tt_GetPointerInfo(UINT32, void *) { return no_pointer(); }
+static WINAPI BOOL tt_GetPointerTouchInfo(UINT32, void *) { return no_pointer(); }
+static WINAPI BOOL tt_GetPointerPenInfo(UINT32, void *) { return no_pointer(); }
+static WINAPI BOOL tt_GetPointerInfoHistory(UINT32, UINT32 *, void *) { return no_pointer(); }
+static WINAPI BOOL tt_GetPointerTouchInfoHistory(UINT32, UINT32 *, void *) { return no_pointer(); }
+static WINAPI BOOL tt_GetPointerPenInfoHistory(UINT32, UINT32 *, void *) { return no_pointer(); }
+static WINAPI BOOL tt_GetPointerFrameInfo(UINT32, UINT32 *, void *) { return no_pointer(); }
+static WINAPI BOOL tt_GetPointerFrameTouchInfo(UINT32, UINT32 *, void *) { return no_pointer(); }
+static WINAPI BOOL tt_GetPointerFramePenInfo(UINT32, UINT32 *, void *) { return no_pointer(); }
+static WINAPI BOOL tt_GetPointerFrameInfoHistory(UINT32, UINT32 *, UINT32 *, void *) { return no_pointer(); }
+static WINAPI BOOL tt_GetPointerFrameTouchInfoHistory(UINT32, UINT32 *, UINT32 *, void *) { return no_pointer(); }
+static WINAPI BOOL tt_GetPointerFramePenInfoHistory(UINT32, UINT32 *, UINT32 *, void *) { return no_pointer(); }
 /* no pointer frames are queued (pointer IDs never exist), so there is nothing to skip */
-static WINAPI BOOL tt_SkipPointerFrameMessages(UINT32 id) { (void)id; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-static WINAPI BOOL tt_GetPointerPenInfo(UINT32 id, void *info) { (void)id; (void)info; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+static WINAPI BOOL tt_SkipPointerFrameMessages(UINT32) { return no_pointer(); }
 static WINAPI BOOL tt_RegisterPointerDeviceNotifications(HWND h, BOOL all) { (void)all; return tt_window_get(h) != nullptr; }
-static WINAPI BOOL tt_CloseTouchInputHandle(HANDLE h) { (void)h; return TRUE; }
+static WINAPI BOOL tt_GetTouchInputInfo(HANDLE, UINT, void *, int) { return no_touch_handle(); }
+static WINAPI BOOL tt_CloseTouchInputHandle(HANDLE) { return no_touch_handle(); }
+static WINAPI BOOL tt_GetGestureInfo(HANDLE, void *) { return no_touch_handle(); }
+static WINAPI BOOL tt_GetGestureExtraArgs(HANDLE, UINT, BYTE *) { return no_touch_handle(); }
+static WINAPI BOOL tt_CloseGestureInfoHandle(HANDLE) { return no_touch_handle(); }
+static constexpr uint8_t TOUCH_REGISTERED = 0x80;   /* tt_window.touch: registered, plus the TWF_* flags */
+static WINAPI BOOL tt_RegisterTouchWindow(HWND h, ULONG flags)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (flags & ~3u /* TWF_FINETOUCH | TWF_WANTPALM */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    w->touch = (uint8_t)(TOUCH_REGISTERED | flags);
+    return TRUE;
+}
+static WINAPI BOOL tt_UnregisterTouchWindow(HWND h)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    w->touch = 0;
+    return TRUE;
+}
+static WINAPI BOOL tt_IsTouchWindow(HWND h, ULONG *flags)
+{
+    tt_window *w = tt_window_get(h);
+    uint8_t t = w ? w->touch : 0;
+    if (flags) *flags = t & ~TOUCH_REGISTERED;
+    return t != 0;
+}
 static WINAPI BOOL tt_GetWindowDisplayAffinity(HWND h, DWORD *a) { if (!tt_window_get(h) || !a) return FALSE; *a = 0; return TRUE; }
 static WINAPI BOOL tt_SetWindowDisplayAffinity(HWND h, DWORD a) { (void)a; return tt_window_get(h) != nullptr; }
 static WINAPI BOOL tt_IsWindowArranged(HWND h) { (void)h; return FALSE; }
@@ -403,7 +455,11 @@ TT_EXPORTS("user32", user32_ext,
     TT_X(TranslateAcceleratorW), { "TranslateAccelerator", (void *)tt_TranslateAcceleratorW }, { "TranslateAcceleratorA", (void *)tt_TranslateAcceleratorW },
     TT_X(GetKeyboardLayoutNameW), TT_X(GetKeyboardLayoutNameA), TT_X(GetLayeredWindowAttributes), TT_X(SetLayeredWindowAttributes), TT_X(SetWindowRgn),
     TT_X(UpdateLayeredWindow), TT_X(UpdateLayeredWindowIndirect), TT_X(GetPointerDevices), TT_X(GetPointerDevice), TT_X(GetPointerType), TT_X(SkipPointerFrameMessages), TT_X(GetPointerPenInfo),
-    TT_X(RegisterPointerDeviceNotifications), TT_X(CloseTouchInputHandle), TT_X(GetWindowDisplayAffinity), TT_X(SetWindowDisplayAffinity),
+    TT_X(RegisterPointerDeviceNotifications), TT_X(CloseTouchInputHandle), TT_X(GetPointerDeviceProperties), TT_X(GetPointerDeviceRects),
+    TT_X(GetPointerInfo), TT_X(GetPointerTouchInfo), TT_X(GetPointerInfoHistory), TT_X(GetPointerTouchInfoHistory), TT_X(GetPointerPenInfoHistory),
+    TT_X(GetPointerFrameInfo), TT_X(GetPointerFrameTouchInfo), TT_X(GetPointerFramePenInfo), TT_X(GetPointerFrameInfoHistory),
+    TT_X(GetPointerFrameTouchInfoHistory), TT_X(GetPointerFramePenInfoHistory), TT_X(GetTouchInputInfo), TT_X(GetGestureInfo),
+    TT_X(GetGestureExtraArgs), TT_X(CloseGestureInfoHandle), TT_X(RegisterTouchWindow), TT_X(UnregisterTouchWindow), TT_X(IsTouchWindow), TT_X(GetWindowDisplayAffinity), TT_X(SetWindowDisplayAffinity),
     TT_X(GetWindowRgn), TT_X(GetWindowRgnBox), TT_X(IsWindowArranged),
     TT_X(DdeInitializeW), TT_X(DdeUninitialize), TT_X(DdeConnect), TT_X(DdeDisconnect), TT_X(DdeGetLastError), TT_X(DdeCreateStringHandleW),
     TT_X(DdeFreeStringHandle), TT_X(DdeClientTransaction), TT_X(PrintWindow))
