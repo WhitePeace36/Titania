@@ -201,6 +201,62 @@ static void test_rotate_flip(void)
     CHECK((c & 0xff) > 0x40 && (c >> 24) == 0xff);
     GdipDisposeImage((GpImage *)b);
     EXPECT(GP(delete_t, "GdipDeleteEffect")(fx), Ok);
+
+    /* red-eye: the areas are copied at SetEffectParameters (review 261 L2: the effect read the program's array when
+     * applied, after the program could have freed or changed it) */
+    static const GUID redeye = { 0x74d29d05, 0x69a4, 0x4266, { 0x95, 0x49, 0x3c, 0xc5, 0x28, 0x36, 0xb6, 0x32 } };
+    EXPECT(create(redeye, &fx), Ok);
+    RECT area = { 0, 0, 1, 1 };
+    struct { UINT n; RECT *areas; } re = { 1, &area };
+    EXPECT(GP(size_t_, "GdipGetEffectParameterSize")(fx, &psize), Ok);
+    EXPECT(psize, sizeof re);
+    EXPECT(GP(setp_t, "GdipSetEffectParameters")(fx, &re, sizeof re), Ok);
+    area.right = area.bottom = 0;   /* the program reuses its array */
+    EXPECT(GdipCreateBitmapFromScan0(2, 1, 0, PixelFormat32bppARGB, NULL, &b), Ok);
+    GdipBitmapSetPixel(b, 0, 0, 0xffff0000);
+    GdipBitmapSetPixel(b, 1, 0, 0xffff0000);
+    EXPECT(GP(apply_t, "GdipBitmapApplyEffect")(b, fx, NULL, FALSE, NULL, NULL), Ok);
+    CHECK(((px(b, 0, 0) >> 16) & 0xff) < 0x80);   /* corrected inside the area given */
+    EXPECT(px(b, 1, 0), 0xffff0000);              /* outside it untouched */
+    GdipDisposeImage((GpImage *)b);
+    EXPECT(GP(delete_t, "GdipDeleteEffect")(fx), Ok);
+}
+
+/* encoder parameter lists of GDI+ 1.1 (review 261 M2): JPEG the documented four plus ImageItems, PNG ImageItems alone */
+static void test_encoder_params(void)
+{
+    static const CLSID jpeg = { 0x557cf401, 0x1a04, 0x11d3, { 0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e } };
+    static const CLSID png = { 0x557cf406, 0x1a04, 0x11d3, { 0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e } };
+    static const CLSID bmp = { 0x557cf400, 0x1a04, 0x11d3, { 0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e } };
+    static const GUID items = { 0x63875e13, 0x1f1d, 0x45ab, { 0x91, 0x95, 0xa2, 0x9b, 0x60, 0x66, 0xa6, 0x50 } };
+    static const GUID quality = { 0x1d5be4b5, 0xfa4a, 0x452d, { 0x9c, 0xdd, 0x5d, 0xb3, 0x51, 0x05, 0xe7, 0xeb } };
+    GpBitmap *b = NULL;
+    EXPECT(GdipCreateBitmapFromScan0(1, 1, 0, PixelFormat24bppRGB, NULL, &b), Ok);
+    UINT size = 0;
+    GpStatus st = GdipGetEncoderParameterListSize((GpImage *)b, &jpeg, &size);
+    if (st == FileNotFound) printf("skip: no JPEG encoder (no libjpeg-turbo for this architecture)\n");
+    else EXPECT(st, Ok);
+    EncoderParameters *ep = st == Ok ? malloc(size) : NULL;
+    if (ep) {
+        EXPECT(GdipGetEncoderParameterList((GpImage *)b, &jpeg, size - 1, ep), InvalidParameter);
+        EXPECT(GdipGetEncoderParameterList((GpImage *)b, &jpeg, size, ep), Ok);
+        EXPECT(ep->Count, 5);
+        CHECK(IsEqualGUID(&ep->Parameter[1].Guid, &quality) && ep->Parameter[1].NumberOfValues == 1);
+        CHECK(IsEqualGUID(&ep->Parameter[4].Guid, &items) && ep->Parameter[4].NumberOfValues == 0);
+        CHECK((BYTE *)ep->Parameter[0].Value >= (BYTE *)&ep->Parameter[5] && (BYTE *)ep->Parameter[1].Value + 8 <= (BYTE *)ep + size);
+        free(ep);
+    }
+    EXPECT(GdipGetEncoderParameterListSize((GpImage *)b, &png, &size), Ok);
+    EXPECT(size, sizeof(UINT) + (sizeof(void *) == 8 ? 4 : 0) + sizeof(EncoderParameter));
+    ep = malloc(size);
+    EXPECT(GdipGetEncoderParameterList((GpImage *)b, &png, size, ep), Ok);
+    EXPECT(ep->Count, 1);
+    CHECK(IsEqualGUID(&ep->Parameter[0].Guid, &items) && ep->Parameter[0].NumberOfValues == 0);
+    free(ep);
+    EXPECT(GdipGetEncoderParameterListSize((GpImage *)b, &bmp, &size), NotImplemented);
+    EXPECT(GdipGetEncoderParameterListSize((GpImage *)b, &items, &size), FileNotFound);
+    EXPECT(GdipGetEncoderParameterListSize(NULL, &png, &size), InvalidParameter);
+    GdipDisposeImage((GpImage *)b);
 }
 
 /* ------------------------------------------------------------------ gradients */
@@ -691,6 +747,8 @@ static GpMetafile *enum_mf;
 static int enum_records, enum_header;
 static BOOL CALLBACK enum_cb(EmfPlusRecordType type, UINT flags, UINT size, const BYTE *data, void *user)
 {
+    /* a size that wrapped the record length overran the heap (review 261 L1) */
+    if (!enum_records) EXPECT(GdipPlayMetafileRecord(enum_mf, EmfRecordTypeSetPixelV, 0, 0xfffffff8u, data ? data : (const BYTE *)&size), InvalidParameter);
     enum_records++;
     if (type == EmfRecordTypeHeader) enum_header++;
     EXPECT(GdipPlayMetafileRecord(enum_mf, type, flags, size, data), Ok);
@@ -772,6 +830,28 @@ static void test_metafiles(void)
     GdipDisposeImage((GpImage *)b);
     GdipDisposeImage((GpImage *)mf);
     EXPECT(GdipCreateMetafileFromFile(L"C:\\no\\such.emf", &mf), GenericError);
+
+    /* a frame of +-2e9 (0.01 mm): its pixel size is computed without LONG overflow, the header keeps it, the raster
+     * is capped at 64 Mpx (review 261 M4: the subtraction overflowed; 32768+ px failed with OutOfMemory) */
+    DWORD e[27] = { 1, 88 };
+    LONG *fr = (LONG *)&e[6];
+    fr[0] = fr[1] = -2000000000; fr[2] = fr[3] = 2000000000;
+    e[10] = 0x464d4520; e[11] = 0x10000; e[12] = 108; e[13] = 2;
+    e[18] = e[19] = 960; e[20] = e[21] = 254;   /* szlDevice, szlMillimeters: 96 dpi */
+    DWORD eof[5] = { 14, 20, 0, 16, 20 };
+    memcpy(&e[22], eof, sizeof eof);
+    HENHMETAFILE big = SetEnhMetaFileBits(sizeof e, (const BYTE *)e);
+    CHECK(big != NULL);
+    EXPECT(GdipCreateMetafileFromEmf(big, TRUE, &mf), Ok);
+    if (mf) {
+        EXPECT(GdipGetMetafileHeaderFromMetafile(mf, &mh), Ok);
+        CHECK(abs(mh.Width - 151181102) <= 1 && abs(mh.Height - 151181102) <= 1);
+        UINT iw = 0, ih = 0;
+        GdipGetImageWidth((GpImage *)mf, &iw);
+        GdipGetImageHeight((GpImage *)mf, &ih);
+        CHECK(iw > 4096 && iw == ih && (unsigned long long)iw * ih <= 64ull << 20);
+        GdipDisposeImage((GpImage *)mf);
+    }
     GdipDeleteBrush((GpBrush *)red);
     DeleteDC(ref);
 }
@@ -795,6 +875,7 @@ int main(void)
     test_blit_fast_path();
     test_fonts_text();
     test_metafiles();
+    test_encoder_params();
     GdiplusShutdown(tok);
     if (!fails) printf("GDIPLUSEXT OK\n");
     return fails != 0;

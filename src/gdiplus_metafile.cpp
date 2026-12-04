@@ -108,7 +108,7 @@ struct GpMeta {
 
 namespace {
 GpMeta *meta_of(GpImage *img) { return img && img->type == ImageTypeMetafile ? ((GpBitmap *)img)->meta : nullptr; }
-INT round_i(double v) { return (INT)floor(v + 0.5); }
+INT round_i(double v) { return to_int(floor(v + 0.5)); }   /* out of range: INT_MIN, no UB (review 261 M4) */
 
 /* MetafileHeader of an EMF (Windows: GenericError when it is not one) */
 bool emf_header(HANDLE emf, MetafileHeader_ &h)
@@ -121,10 +121,10 @@ bool emf_header(HANDLE emf, MetafileHeader_ &h)
     h.Type = MetafileTypeEmf;
     memcpy(&h.Size, eh + 48, 4);
     memcpy(&h.Version, eh + 44, 4);
-    h.DpiX = mm[0] > 0 ? (REAL)(dev[0] * 25.4 / mm[0]) : 96;
-    h.DpiY = mm[1] > 0 ? (REAL)(dev[1] * 25.4 / mm[1]) : 96;
+    h.DpiX = mm[0] > 0 && dev[0] > 0 ? (REAL)(dev[0] * 25.4 / mm[0]) : 96;
+    h.DpiY = mm[1] > 0 && dev[1] > 0 ? (REAL)(dev[1] * 25.4 / mm[1]) : 96;
     h.X = round_i(fr.left / 2540.0 * h.DpiX); h.Y = round_i(fr.top / 2540.0 * h.DpiY);
-    h.Width = round_i((fr.right - fr.left) / 2540.0 * h.DpiX); h.Height = round_i((fr.bottom - fr.top) / 2540.0 * h.DpiY);
+    h.Width = round_i(((double)fr.right - fr.left) / 2540.0 * h.DpiX); h.Height = round_i(((double)fr.bottom - fr.top) / 2540.0 * h.DpiY);
     memcpy(h.u.Emf, eh, 88);
     return true;
 }
@@ -166,15 +166,21 @@ bool render(HANDLE emf, UINT w, UINT h, BYTE *out, INT stride)
 /* a metafile image of emf (owned on success) with hdr */
 GpStatus new_metafile(HANDLE emf, const MetafileHeader_ &hdr, UINT mtype, GpBitmap **out)
 {
-    UINT w = (UINT)std::max(hdr.Width, 1), h = (UINT)std::max(hdr.Height, 1);
-    if (w > 32768 || h > 32768) return OutOfMemory;
+    /* the header's pixels come from the (untrusted) file: the raster is capped at 64 Mpx (with the bitmap and the two
+     * DIBs of render about 768 MiB), a larger EMF is rasterised smaller at a DPI scaled alike, so its physical size
+     * and its header stay. shortcut: drawn larger than the cap it is blurry; upgrade by playing the EMF at draw time.
+     * A recording that large has no smaller raster to draw into: OutOfMemory (review 261 M4) */
+    const double cap = 64.0 * 1024 * 1024;
+    double fw = std::max(hdr.Width, 1), fh = std::max(hdr.Height, 1), k = fw * fh > cap ? sqrt(cap / (fw * fh)) : 1;
+    if (k < 1 && !emf) return OutOfMemory;
+    UINT w = (UINT)std::max(fw * k, 1.0), h = (UINT)std::max(fh * k, 1.0);
     GpBitmap *b = nullptr;
     GpStatus st = gp_bitmap_new(w, h, PF_32bppPARGB, &b);
     if (st != Ok) return st;
     if (emf && !render(emf, w, h, b->bits, b->stride)) { delete b; return OutOfMemory; }
     b->type = ImageTypeMetafile;
     b->raw = mtype <= MetafileTypeWmfPlaceable ? ImageFormatWMF : ImageFormatEMF;
-    b->dpix = hdr.DpiX; b->dpiy = hdr.DpiY;
+    b->dpix = (REAL)(hdr.DpiX * (w / fw)); b->dpiy = (REAL)(hdr.DpiY * (h / fh));
     b->flags = 0x2 /* HasAlpha */ | 0x40000 /* ReadOnly */;
     b->meta = new GpMeta();
     b->meta->emf = emf; b->meta->hdr = hdr; b->meta->mtype = mtype;
@@ -236,41 +242,43 @@ GpStatus from_bytes(const BYTE *p, size_t n, GpBitmap **out)
     if (n >= 18 && (p[0] == 1 || p[0] == 2) && !p[1] && p[2] == 9 && !p[3]) return from_wmf_bits(p, (UINT)n, nullptr, out);
     return GenericError;
 }
-bool read_file(const WCHAR *name, std::vector<BYTE> &v)
+/* the buffers of read_file/read_stream (up to 1 GiB) come from malloc: a failure is OutOfMemory (review 261 M3) */
+GpStatus read_file(const WCHAR *name, wic_buf &v)
 {
     const Gdi &g = gdi();
     HANDLE h = g.CreateFileW(name, 0x80000000, 1, nullptr, 3, 0, nullptr);
-    if (h == (HANDLE)(intptr_t)-1) return false;
+    if (h == (HANDLE)(intptr_t)-1) return GenericError;
     int64_t size = 0;
     DWORD got = 0;
-    bool ok = g.GetFileSizeEx(h, &size) && size > 0 && size < 0x40000000;
-    if (ok) { v.resize((size_t)size); ok = g.ReadFile(h, v.data(), (DWORD)size, &got, nullptr) && got == (DWORD)size; }
+    GpStatus st = g.GetFileSizeEx(h, &size) && size > 0 && size < 0x40000000 ? Ok : GenericError;
+    if (st == Ok && !v.alloc((size_t)size)) st = OutOfMemory;
+    if (st == Ok && !(g.ReadFile(h, v.p, (DWORD)size, &got, nullptr) && got == (DWORD)size)) st = GenericError;
     g.CloseHandle(h);
-    return ok;
+    return st;
 }
 /* exactly the stream's bytes (its Stat size): nothing is read at or past the end, and nothing past the first bytes
  * unless they start a metafile (topic 215: strict streams) */
-bool read_stream(IStream_ *s, std::vector<BYTE> &v)
+GpStatus read_stream(IStream_ *s, wic_buf &v)
 {
     STATSTG_ st{};
-    if (s->Stat(&st, 1 /* STATFLAG_NONAME */) < 0 || st.cbSize < 18 || st.cbSize > 0x40000000) return false;
-    if (s->Seek(0, 0, nullptr) < 0) return false;
+    if (s->Stat(&st, 1 /* STATFLAG_NONAME */) < 0 || st.cbSize < 18 || st.cbSize > 0x40000000) return GenericError;
+    if (s->Seek(0, 0, nullptr) < 0) return GenericError;
     size_t n = (size_t)st.cbSize, head = std::min<size_t>(n, 44);
-    v.resize(n);
+    if (!v.alloc(n)) return OutOfMemory;
     ULONG got = 0;
-    if (s->Read(v.data(), (ULONG)head, &got) < 0 || got != head) return false;
-    const BYTE *p = v.data();
+    if (s->Read(v.p, (ULONG)head, &got) < 0 || got != head) return GenericError;
+    const BYTE *p = v.p;
     bool emf = n >= 88 && p[0] == 1 && !p[1] && !p[2] && !p[3] && !memcmp(p + 40, " EMF", 4);
     bool apm = p[0] == 0xd7 && p[1] == 0xcd && p[2] == 0xc6 && p[3] == 0x9a;
     bool wmf = (p[0] == 1 || p[0] == 2) && !p[1] && p[2] == 9 && !p[3];
-    if (!emf && !apm && !wmf) return false;
+    if (!emf && !apm && !wmf) return GenericError;
     for (size_t o = head; o < n;) {
         ULONG want = (ULONG)std::min<size_t>(n - o, 1u << 20);
         got = 0;
-        if (s->Read(v.data() + o, want, &got) < 0 || !got || got > want) return false;
+        if (s->Read(v.p + o, want, &got) < 0 || !got || got > want) return GenericError;
         o += got;
     }
-    return true;
+    return Ok;
 }
 }
 
@@ -297,27 +305,29 @@ void gp_meta_end_recording(GpBitmap *b)
     if (!m || !m->recording) return;
     m->recording = false;
     const Gdi &g = gdi();
+    /* malloc: without memory the metafile stays empty (no EMF), not std::terminate (review 261 M3) */
+    size_t pn;
+    wic_buf px, mask;
+    if (!wic_alloc_size(b->w, b->h, 4, &pn) || !px.alloc(pn) || !mask.alloc(pn)) return;
     HDC dc = g.CreateEnhMetaFileW(m->ref, m->file.empty() ? nullptr : (const WCHAR *)m->file.c_str(), &m->frame,
                                   m->desc.empty() ? nullptr : (const WCHAR *)m->desc.c_str());
     if (!dc) return;
     /* the pixels as a DIB over the frame in the reference device's pixels */
     INT stride = b->stride;
-    std::vector<BYTE> px((size_t)b->w * b->h * 4);
-    for (UINT y = 0; y < b->h; y++) memcpy(&px[(size_t)y * b->w * 4], b->bits + (intptr_t)y * stride, (size_t)b->w * 4);
+    for (UINT y = 0; y < b->h; y++) memcpy(px.p + (size_t)y * b->w * 4, b->bits + (intptr_t)y * stride, (size_t)b->w * 4);
     /* transparent pixels leave the target alone: a mask (white where transparent) ANDed in, then the premultiplied
      * colours ORed over it */
-    std::vector<BYTE> mask(px.size());
     bool any_clear = false;
-    for (size_t i = 0; i < px.size(); i += 4) {
-        BYTE v = px[i + 3] ? 0 : 0xff;
+    for (size_t i = 0; i < pn; i += 4) {
+        BYTE v = px.p[i + 3] ? 0 : 0xff;
         any_clear |= v != 0;
-        mask[i] = mask[i + 1] = mask[i + 2] = v; mask[i + 3] = 0;
+        mask.p[i] = mask.p[i + 1] = mask.p[i + 2] = v; mask.p[i + 3] = 0;
     }
     BIH_ bi = { sizeof bi, (LONG)b->w, -(LONG)b->h, 1, 32, 0, 0, 0, 0, 0, 0 };
     if (any_clear) {
-        g.StretchDIBits(dc, m->hdr.X, m->hdr.Y, (int)b->w, (int)b->h, 0, 0, (int)b->w, (int)b->h, mask.data(), &bi, 0, 0x008800C6 /* SRCAND */);
-        g.StretchDIBits(dc, m->hdr.X, m->hdr.Y, (int)b->w, (int)b->h, 0, 0, (int)b->w, (int)b->h, px.data(), &bi, 0, 0x00EE0086 /* SRCPAINT */);
-    } else g.StretchDIBits(dc, m->hdr.X, m->hdr.Y, (int)b->w, (int)b->h, 0, 0, (int)b->w, (int)b->h, px.data(), &bi, 0, 0x00CC0020 /* SRCCOPY */);
+        g.StretchDIBits(dc, m->hdr.X, m->hdr.Y, (int)b->w, (int)b->h, 0, 0, (int)b->w, (int)b->h, mask.p, &bi, 0, 0x008800C6 /* SRCAND */);
+        g.StretchDIBits(dc, m->hdr.X, m->hdr.Y, (int)b->w, (int)b->h, 0, 0, (int)b->w, (int)b->h, px.p, &bi, 0, 0x00EE0086 /* SRCPAINT */);
+    } else g.StretchDIBits(dc, m->hdr.X, m->hdr.Y, (int)b->w, (int)b->h, 0, 0, (int)b->w, (int)b->h, px.p, &bi, 0, 0x00CC0020 /* SRCCOPY */);
     m->emf = g.CloseEnhMetaFile(dc);
     MetafileHeader_ h;
     if (m->emf && emf_header(m->emf, h)) { h.Type = MetafileTypeEmf; m->hdr = h; }
@@ -356,27 +366,27 @@ static WINAPI GpStatus tt_GdipCreateMetafileFromWmf(HANDLE wmf, BOOL del, const 
 static WINAPI GpStatus tt_GdipCreateMetafileFromWmfFile(const WCHAR *file, const WmfPlaceable_ *pl, GpBitmap **out)
 {
     if (!file || !out) return InvalidParameter;
-    std::vector<BYTE> v;
-    if (!read_file(file, v)) return GenericError;
-    if (v.size() >= 22 && v[0] == 0xd7 && v[1] == 0xcd && v[2] == 0xc6 && v[3] == 0x9a) {
-        WmfPlaceable_ fpl; memcpy(&fpl, v.data(), sizeof fpl);
-        return from_wmf_bits(v.data() + 22, (UINT)(v.size() - 22), pl ? pl : &fpl, out);
+    wic_buf v;
+    if (GpStatus st = read_file(file, v)) return st;
+    if (v.n >= 22 && v.p[0] == 0xd7 && v.p[1] == 0xcd && v.p[2] == 0xc6 && v.p[3] == 0x9a) {
+        WmfPlaceable_ fpl; memcpy(&fpl, v.p, sizeof fpl);
+        return from_wmf_bits(v.p + 22, (UINT)(v.n - 22), pl ? pl : &fpl, out);
     }
-    return from_wmf_bits(v.data(), (UINT)v.size(), pl, out);
+    return from_wmf_bits(v.p, (UINT)v.n, pl, out);
 }
 static WINAPI GpStatus tt_GdipCreateMetafileFromFile(const WCHAR *file, GpBitmap **out)
 {
     if (!file || !out) return InvalidParameter;
-    std::vector<BYTE> v;
-    if (!read_file(file, v)) return GenericError;
-    return from_bytes(v.data(), v.size(), out);
+    wic_buf v;
+    if (GpStatus st = read_file(file, v)) return st;
+    return from_bytes(v.p, v.n, out);
 }
 static WINAPI GpStatus tt_GdipCreateMetafileFromStream(IStream_ *s, GpBitmap **out)
 {
     if (!s || !out) return InvalidParameter;
-    std::vector<BYTE> v;
-    if (!read_stream(s, v)) return GenericError;
-    return from_bytes(v.data(), v.size(), out);
+    wic_buf v;
+    if (GpStatus st = read_stream(s, v)) return st;
+    return from_bytes(v.p, v.n, out);
 }
 
 /* ================================================================== recording */
@@ -403,7 +413,7 @@ static GpStatus record(const WCHAR *file, IStream_ *stream, HDC ref, INT type, c
     MetafileHeader_ h{};
     h.Type = MetafileTypeEmf; h.Version = 0x10000; h.DpiX = dpix; h.DpiY = dpiy;
     h.X = round_i(frame.left / 2540.0 * dpix); h.Y = round_i(frame.top / 2540.0 * dpiy);
-    h.Width = round_i((frame.right - frame.left) / 2540.0 * dpix); h.Height = round_i((frame.bottom - frame.top) / 2540.0 * dpiy);
+    h.Width = round_i(((double)frame.right - frame.left) / 2540.0 * dpix); h.Height = round_i(((double)frame.bottom - frame.top) / 2540.0 * dpiy);
     if (h.Width <= 0 || h.Height <= 0) return GenericError;
     GpStatus st = new_metafile(nullptr, h, MetafileTypeEmf, out);
     if (st != Ok) return st;
@@ -597,6 +607,9 @@ static WINAPI GpStatus tt_GdipPlayMetafileRecord(GpImage *img, INT type, UINT fl
     if (!m || (size && !data) || !m->enumerating) return InvalidParameter;
     if (type < 1 || type > 0x7a) return Ok;   /* EMF+ and WMF record types: nothing to play into an EMF */
     if (type == 1 /* EMR_HEADER */ || type == 14 /* EMR_EOF */) return Ok;
+    /* the played EMF stays within 1 GiB: bug, a size above 0xFFFFFFF4 wrapped n and the copy overran the heap (review
+     * 261 L1) */
+    if (size > 0x40000000u - 8 || m->played.size() + 8 + size > 0x40000000u) return InvalidParameter;
     UINT n = (8 + size + 3) & ~3u;
     size_t o = m->played.size();
     m->played.resize(o + n);
@@ -615,11 +628,13 @@ static GpStatus enumerate(GpGraphics *g, GpImage *img, const GpPointF *dst, INT 
     if (!cb) return InvalidParameter;
     const Gdi &gd = gdi();
     UINT n = gd.GetEnhMetaFileBits(m->emf, 0, nullptr);
+    if (n < 88) return GenericError;
     std::vector<BYTE> bits(n);
-    if (!n || gd.GetEnhMetaFileBits(m->emf, n, bits.data()) != n) return GenericError;
+    if (gd.GetEnhMetaFileBits(m->emf, n, bits.data()) != n) return GenericError;
+    DWORD hsize; memcpy(&hsize, &bits[4], 4);
+    if (hsize < 88 || hsize > n) return GenericError;   /* the copied header holds nBytes/nRecords (offsets 48, 52) */
     m->enumerating = true;
     m->played.clear(); m->played_n = 0;
-    DWORD hsize; memcpy(&hsize, &bits[4], 4);
     for (size_t o = 0; o + 8 <= n;) {
         DWORD rt, rs;
         memcpy(&rt, &bits[o], 4); memcpy(&rs, &bits[o + 4], 4);
@@ -631,7 +646,7 @@ static GpStatus enumerate(GpGraphics *g, GpImage *img, const GpPointF *dst, INT 
     m->enumerating = false;
     if (m->played.empty()) return Ok;
     /* the played records as an EMF: the original header, the records, EOF */
-    std::vector<BYTE> emf(bits.begin(), bits.begin() + std::min<size_t>(hsize, n));
+    std::vector<BYTE> emf(bits.begin(), bits.begin() + hsize);
     emf.insert(emf.end(), m->played.begin(), m->played.end());
     DWORD eof[5] = { 14, 20, 0, 16, 20 };
     emf.insert(emf.end(), (BYTE *)eof, (BYTE *)eof + 20);
@@ -644,10 +659,11 @@ static GpStatus enumerate(GpGraphics *g, GpImage *img, const GpPointF *dst, INT 
     GpStatus st = new_metafile(e, m->hdr, m->mtype, &pic);
     if (st != Ok) { gd.DeleteEnhMetaFile(e); return st; }
     /* src is in the metafile's coordinates: its pixels start at the frame's origin */
-    GpBitmap *b = (GpBitmap *)img;
-    REAL k = unit == UnitPixel ? 1 : unit_px(unit, b->dpix);
+    REAL k = unit == UnitPixel ? 1 : unit_px(unit, m->hdr.DpiX);
+    /* the header's pixels to the raster's (smaller where new_metafile capped it) */
+    REAL rx = (REAL)pic->w / (REAL)std::max(m->hdr.Width, 1), ry = (REAL)pic->h / (REAL)std::max(m->hdr.Height, 1);
     auto draw = (GpStatus (WINAPI *)(GpGraphics *, GpImage *, const GpPointF *, INT, REAL, REAL, REAL, REAL, INT, void *, void *, void *))gp_api("gdiplus", "GdipDrawImagePointsRect");
-    st = draw(g, pic, dst, 3, src->X * k - m->hdr.X, src->Y * k - m->hdr.Y, src->Width * k, src->Height * k, UnitPixel, ia, nullptr, nullptr);
+    st = draw(g, pic, dst, 3, (src->X * k - m->hdr.X) * rx, (src->Y * k - m->hdr.Y) * ry, src->Width * k * rx, src->Height * k * ry, UnitPixel, ia, nullptr, nullptr);
     delete pic;
     return st;
 }

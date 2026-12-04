@@ -509,21 +509,31 @@ TT_GUID(EncoderQuality_, 0x1d5be4b5, 0xfa4a, 0x452d, 0x9c, 0xdd, 0x5d, 0xb3, 0x5
 TT_GUID(EncoderLuminanceTable, 0xedb33bce, 0x0266, 0x4a77, 0xb9, 0x04, 0x27, 0x21, 0x60, 0x99, 0xe7, 0x17);
 TT_GUID(EncoderChrominanceTable, 0xf2e455dc, 0x09b3, 0x4316, 0x82, 0x60, 0x67, 0x6a, 0xda, 0x32, 0x48, 0x1c);
 TT_GUID(EncoderSaveFlag, 0x292266fc, 0xac40, 0x47bf, 0x8c, 0xfc, 0xa8, 0x5b, 0x89, 0xa6, 0x55, 0xde);
+TT_GUID(EncoderImageItems, 0x63875e13, 0x1f1d, 0x45ab, 0x91, 0x95, 0xa2, 0x9b, 0x60, 0x66, 0xa6, 0x50);
 struct EncParam { GUID Guid; ULONG NumberOfValues, Type; void *Value; };
 struct EncParams { UINT Count; EncParam Parameter[1]; };
-enum { EncoderParameterValueTypeShort = 3, EncoderParameterValueTypeLong = 4, EncoderParameterValueTypeLongRange = 6 };
-/* the JPEG encoder's list (Windows' documented one): Transformation (5 values), Quality (0-100), the two tables */
+enum { EncoderParameterValueTypeShort = 3, EncoderParameterValueTypeLong = 4, EncoderParameterValueTypeLongRange = 6,
+       EncoderParameterValueTypePointer = 9 };
+/* The lists of GDI+ 1.1 (Windows 7+). JPEG: the documented four (Transformation with 5 values, Quality 0-100, the
+ * two tables), then ImageItems; PNG: ImageItems alone (.NET's System.Drawing tests expect both lists). ImageItems'
+ * Type (Pointer, no values) is inferred, not observed. Unverified: BMP, GIF and TIFF (NotImplemented here). */
 const ULONG jpeg_transforms[5] = { 13, 14, 15, 16, 17 };   /* EncoderValueTransformRotate90 .. TransformFlipVertical */
 const ULONG jpeg_quality[2] = { 0, 100 };
-size_t jpeg_param_size() { return offsetof(EncParams, Parameter) + 4 * sizeof(EncParam) + sizeof jpeg_transforms + sizeof jpeg_quality; }
+/* parameters of this encoder's list, 0: none (NotImplemented) */
+UINT enc_param_count(const GUID &c) { return c == GUID_ContainerFormatJpeg ? 5 : c == GUID_ContainerFormatPng ? 1 : 0; }
+size_t enc_param_size(UINT n)
+{
+    return offsetof(EncParams, Parameter) + n * sizeof(EncParam) + (n == 5 ? sizeof jpeg_transforms + sizeof jpeg_quality : 0);
+}
 }
 static WINAPI GpStatus tt_GdipGetEncoderParameterListSize(GpImage *img, const GUID *clsid, UINT *size)
 {
     if (!img || !clsid || !size) return InvalidParameter;
     const GUID *c = gp_encoder_container(*clsid);
-    if (!c) return FileNotFound;   /* Windows: no such encoder */
-    if (*c != GUID_ContainerFormatJpeg) return NotImplemented;   /* BMP, PNG: Windows' encoders have no parameters */
-    *size = (UINT)jpeg_param_size();
+    if (!c) return FileNotFound;   /* no such encoder (inferred) */
+    UINT n = enc_param_count(*c);
+    if (!n) return NotImplemented;
+    *size = (UINT)enc_param_size(n);
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetEncoderParameterList(GpImage *img, const GUID *clsid, UINT size, EncParams *out)
@@ -531,11 +541,14 @@ static WINAPI GpStatus tt_GdipGetEncoderParameterList(GpImage *img, const GUID *
     if (!img || !clsid || !out) return InvalidParameter;
     const GUID *c = gp_encoder_container(*clsid);
     if (!c) return FileNotFound;
-    if (*c != GUID_ContainerFormatJpeg) return NotImplemented;
-    if (size != jpeg_param_size()) return InvalidParameter;
+    UINT n = enc_param_count(*c);
+    if (!n) return NotImplemented;
+    if (size != enc_param_size(n)) return InvalidParameter;
     memset(out, 0, size);
-    out->Count = 4;
-    ULONG *vals = (ULONG *)&out->Parameter[4];
+    out->Count = n;
+    out->Parameter[n - 1] = EncParam{ EncoderImageItems, 0, EncoderParameterValueTypePointer, nullptr };
+    if (n == 1) return Ok;
+    ULONG *vals = (ULONG *)&out->Parameter[n];
     memcpy(vals, jpeg_transforms, sizeof jpeg_transforms);
     memcpy(vals + 5, jpeg_quality, sizeof jpeg_quality);
     out->Parameter[0] = EncParam{ EncoderTransformation, 5, EncoderParameterValueTypeLong, vals };
@@ -725,18 +738,17 @@ static WINAPI GpStatus tt_GdipInitializePalette(UINT *pal, INT type, INT desired
         if (desired < 0 || pal[1] < (UINT)desired) return GenericError;
         if (b->locked) return WrongState;
         /* an optimal palette of desired colours from the bitmap (WIC's median cut) */
-        size_t n;
-        if (!wic_alloc_size(b->w, b->h, 3, &n)) return OutOfMemory;
-        std::vector<BYTE> px(n);
         INT stride = (INT)wic_default_stride(24, b->w);
-        px.resize((size_t)stride * b->h);
-        GpStatus st = gp_bitmap_read(b, GpRect{ 0, 0, (INT)b->w, (INT)b->h }, wic_pf_find(GUID_WICPixelFormat24bppBGR), px.data(), stride);
+        size_t n;
+        wic_buf px;   /* malloc: a failure is OutOfMemory, not std::terminate (review 261 M3) */
+        if (!wic_alloc_size((UINT)stride, b->h, 1, &n) || !px.alloc(n)) return OutOfMemory;
+        GpStatus st = gp_bitmap_read(b, GpRect{ 0, 0, (INT)b->w, (INT)b->h }, wic_pf_find(GUID_WICPixelFormat24bppBGR), px.p, stride);
         if (st != Ok) return st;
         IWICImagingFactory2_ *f = gp_factory();
         if (!f) return OutOfMemory;
         IWICBitmap_ *wb = nullptr;
         IWICPalette_ *p = nullptr;
-        HRESULT hr = f->CreateBitmapFromMemory(b->w, b->h, GUID_WICPixelFormat24bppBGR, (UINT)stride, (UINT)px.size(), px.data(), &wb);
+        HRESULT hr = f->CreateBitmapFromMemory(b->w, b->h, GUID_WICPixelFormat24bppBGR, (UINT)stride, (UINT)px.n, px.p, &wb);
         if (SUCCEEDED(hr)) hr = wic_create_palette(&p);
         if (SUCCEEDED(hr)) hr = p->InitializeFromBitmap((IWICBitmapSource_ *)wb, (UINT)desired, transparent);
         if (SUCCEEDED(hr)) {
@@ -911,7 +923,16 @@ TT_GUID(RedEyeCorrectionEffectGuid, 0x74d29d05, 0x69a4, 0x4266, 0x95, 0x49, 0x3c
 TT_GUID(ColorCurveEffectGuid, 0xdd6a0022, 0x58e4, 0x4a67, 0x9d, 0x9b, 0xd4, 0x8e, 0xb8, 0x81, 0xa5, 0x3d);
 enum EffectType { EfBlur, EfSharpen, EfTint, EfRedEye, EfColorMatrix, EfColorLUT, EfBrightnessContrast, EfHSL,
                   EfColorBalance, EfLevels, EfColorCurve };
-struct Effect { EffectType type; BYTE params[1024]; bool set = false; };
+struct Effect {
+    EffectType type;
+    BYTE params[1024];
+    bool set = false;
+    /* red-eye: a copy of the program's RECTs, taken at SetEffectParameters (review 261 L2: the program may free its
+     * array before the effect is applied) */
+    INT *areas = nullptr;
+    UINT nareas = 0;
+    ~Effect() { free(areas); }
+};
 const struct { const GUID *g; EffectType t; UINT size; } effects[] = {
     { &BlurEffectGuid, EfBlur, 8 }, { &SharpenEffectGuid, EfSharpen, 8 }, { &TintEffectGuid, EfTint, 8 },
     { &RedEyeCorrectionEffectGuid, EfRedEye, (UINT)(sizeof(void *) == 8 ? 16 : 8) }, { &ColorMatrixEffectGuid, EfColorMatrix, 100 },
@@ -1060,9 +1081,8 @@ GpStatus apply_effect(const Effect *e, BYTE *px, UINT w, UINT h, const GpRect &r
         return Ok;
     }
     case EfRedEye: {
-        UINT n = *(const UINT *)e->params;
-        const INT *areas = *(const INT *const *)(e->params + (sizeof(void *) == 8 ? 8 : 4));
-        for (UINT i = 0; i < n && areas; i++) {
+        const INT *areas = e->areas;
+        for (UINT i = 0; i < e->nareas; i++) {
             INT l = std::max(areas[4 * i], rc.X), t = std::max(areas[4 * i + 1], rc.Y);
             INT r = std::min(areas[4 * i + 2], rc.X + rc.Width), bt = std::min(areas[4 * i + 3], rc.Y + rc.Height);
             for (INT y = t; y < bt; y++) for (INT x = l; x < r; x++) {
@@ -1086,7 +1106,12 @@ GpStatus apply_effect(const Effect *e, BYTE *px, UINT w, UINT h, const GpRect &r
         float sum = 0;
         for (INT i = -r; i <= r; i++) sum += k[i + r] = expf(-(float)(i * i) / (2 * sigma * sigma));
         for (float &v : k) v /= sum;
-        std::vector<float> tmp((size_t)rc.Width * rc.Height * 4), out((size_t)rc.Width * rc.Height * 4);
+        /* malloc: a failure is OutOfMemory, not std::terminate (review 261 M3); the vertical pass writes px directly,
+         * each pixel once, after reading only its own original value */
+        size_t tn;
+        if (__builtin_mul_overflow((size_t)rc.Width * 4, (size_t)rc.Height * sizeof(float), &tn)) return OutOfMemory;
+        float *tmp = (float *)malloc(tn);
+        if (!tmp) return OutOfMemory;
         for (INT y = 0; y < rc.Height; y++) for (INT x = 0; x < rc.Width; x++) for (int c = 0; c < 4; c++) {
             float acc = 0;
             for (INT i = -r; i <= r; i++) { INT sx = std::clamp(x + i, 0, rc.Width - 1); acc += k[i + r] * px[((size_t)(rc.Y + y) * w + rc.X + sx) * 4 + c]; }
@@ -1095,13 +1120,10 @@ GpStatus apply_effect(const Effect *e, BYTE *px, UINT w, UINT h, const GpRect &r
         for (INT y = 0; y < rc.Height; y++) for (INT x = 0; x < rc.Width; x++) for (int c = 0; c < 4; c++) {
             float acc = 0;
             for (INT i = -r; i <= r; i++) { INT sy = std::clamp(y + i, 0, rc.Height - 1); acc += k[i + r] * tmp[((size_t)sy * rc.Width + x) * 4 + c]; }
-            out[((size_t)y * rc.Width + x) * 4 + c] = acc;
-        }
-        for (INT y = 0; y < rc.Height; y++) for (INT x = 0; x < rc.Width; x++) for (int c = 0; c < 4; c++) {
             BYTE &d = px[((size_t)(rc.Y + y) * w + rc.X + x) * 4 + c];
-            float blurred = out[((size_t)y * rc.Width + x) * 4 + c];
-            d = e->type == EfBlur ? clamp8(blurred) : c == 3 ? d : clamp8(d + (d - blurred) * amount / 100.f);
+            d = e->type == EfBlur ? clamp8(acc) : c == 3 ? d : clamp8(d + (d - acc) * amount / 100.f);
         }
+        free(tmp);
         return Ok;
     }
     default: return NotImplemented;
@@ -1141,6 +1163,19 @@ static WINAPI GpStatus tt_GdipSetEffectParameters(Effect *e, const void *params,
 {
     if (!e || !params) return InvalidParameter;
     if (size != effect_size(e->type)) return InvalidParameter;
+    if (e->type == EfRedEye) {   /* RedEyeCorrectionParams: numberOfAreas, then the RECT pointer (aligned) */
+        UINT n = *(const UINT *)params;
+        const INT *a = *(const INT *const *)((const BYTE *)params + sizeof(void *));
+        size_t bytes;
+        INT *copy = nullptr;
+        if (n && a) {
+            if (!wic_alloc_size(n, 16, 1, &bytes) || !(copy = (INT *)malloc(bytes))) return OutOfMemory;
+            memcpy(copy, a, bytes);
+        }
+        free(e->areas);
+        e->areas = copy;
+        e->nareas = copy ? n : 0;
+    }
     memcpy(e->params, params, size);
     e->set = true;
     return Ok;
@@ -1160,13 +1195,12 @@ static WINAPI GpStatus tt_GdipBitmapApplyEffect(GpBitmap *b, Effect *e, const IN
         rc = GpRect{ l, t, r - l, bt - t };
     }
     size_t n;
-    if (!wic_alloc_size(b->w, b->h, 4, &n)) return OutOfMemory;
-    std::vector<BYTE> px;
-    px.resize(n);
+    wic_buf px;   /* malloc: a failure is OutOfMemory, not std::terminate (review 261 M3) */
+    if (!wic_alloc_size(b->w, b->h, 4, &n) || !px.alloc(n)) return OutOfMemory;
     const wic_pf *bgra = wic_pf_find(GUID_WICPixelFormat32bppBGRA);
-    GpStatus st = gp_bitmap_read(b, GpRect{ 0, 0, (INT)b->w, (INT)b->h }, bgra, px.data(), (INT)b->w * 4);
-    if (st == Ok) st = apply_effect(e, px.data(), b->w, b->h, rc);
-    if (st == Ok) st = gp_bitmap_write(b, rc, bgra, px.data() + ((size_t)rc.Y * b->w + rc.X) * 4, (INT)b->w * 4);
+    GpStatus st = gp_bitmap_read(b, GpRect{ 0, 0, (INT)b->w, (INT)b->h }, bgra, px.p, (INT)b->w * 4);
+    if (st == Ok) st = apply_effect(e, px.p, b->w, b->h, rc);
+    if (st == Ok) st = gp_bitmap_write(b, rc, bgra, px.p + ((size_t)rc.Y * b->w + rc.X) * 4, (INT)b->w * 4);
     return st;
 }
 static WINAPI GpStatus tt_GdipBitmapCreateApplyEffect(GpBitmap **inputs, INT n, Effect *e, const INT *roi, INT *outrc, GpBitmap **out, BOOL aux_flag, void **aux, INT *auxsize)
