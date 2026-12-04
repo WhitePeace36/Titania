@@ -34,8 +34,6 @@ static WINAPI UINT tt_RegisterWindowMessageA(LPCSTR n)
     if ((uintptr_t)n < 0x10000) return tt_user_atom_add((LPCWSTR)n);
     WCHAR *w = tt_acp2w(n, -1); UINT r = tt_RegisterWindowMessageW(w); free(w); return r;
 }
-static WINAPI HANDLE tt_RegisterPowerSettingNotification(HANDLE r, const void *g, DWORD f) { (void)r; (void)g; (void)f; return (HANDLE)(uintptr_t)0x4D01; }
-static WINAPI BOOL tt_UnregisterPowerSettingNotification(HANDLE h) { (void)h; return TRUE; }
 static WINAPI BOOL tt_RegisterTouchWindow(HWND h, ULONG f) { (void)h; (void)f; return TRUE; }
 /* The foreground permission is the compositor's (xdg_activation tokens, tt_wl_activate): a process that may bring its
  * windows to the front may pass that on. Windows' errors: a process that does not exist (ERROR_INVALID_PARAMETER;
@@ -923,7 +921,7 @@ TT_EXPORTS("user32", user32_more,
     TT_X(ToAscii), TT_X(ToAsciiEx))
 
 TT_EXPORTS("user32", user32_misc, TT_X(MessageBeep), TT_X(RegisterWindowMessageW), TT_X(RegisterWindowMessageA),
-    TT_X(RegisterPowerSettingNotification), TT_X(UnregisterPowerSettingNotification), TT_X(RegisterTouchWindow), TT_X(AllowSetForegroundWindow),
+    TT_X(RegisterTouchWindow), TT_X(AllowSetForegroundWindow),
     TT_X(LockSetForegroundWindow), TT_X(GetUserObjectInformationW), TT_X(GetProcessWindowStation), TT_X(GetThreadDesktop), TT_X(IsHungAppWindow),
     TT_X(WaitForInputIdle), TT_X(GetGuiResources), TT_X(GetLastInputInfo), TT_X(ChangeWindowMessageFilter), TT_X(ChangeWindowMessageFilterEx), TT_X(SetPropW),
     TT_X(GetPropW), TT_X(RemovePropW), TT_X(SetPropA), TT_X(GetPropA), TT_X(RemovePropA), TT_X(GetWindowInfo), TT_X(GetTitleBarInfo),

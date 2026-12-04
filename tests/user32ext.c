@@ -381,6 +381,64 @@ static void test_hotkeys(void)
 }
 
 /* ---- WaitForInputIdle, GetGuiResources. Audit 5.5: both returned 0 for any handle and flags ---- */
+/* ---- power notifications: the handles were fixed values and Unregister accepted anything; nothing was sent.
+ * A window gets the setting's current value at registration (PBT_POWERSETTINGCHANGE) ---- */
+static const GUID pw_display = { 0x6fe69556, 0x704a, 0x47a0, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 } };   /* CONSOLE_DISPLAY_STATE */
+static const GUID pw_acdc = { 0x5d3e9a59, 0xe9d5, 0x4b00, { 0xa6, 0xbd, 0xff, 0x34, 0xff, 0x51, 0x65, 0x48 } };
+static const GUID pw_scheme = { 0x245d8541, 0x3943, 0x4422, { 0xb0, 0x25, 0x13, 0xa7, 0x84, 0xf6, 0x79, 0xb7 } };   /* POWERSCHEME_PERSONALITY */
+static const GUID pw_unknown = { 0x12345678, 0x1234, 0x1234, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+static int pw_count, pw_display_on = -1, pw_acdc_val = -1, pw_scheme_ok, pw_unknown_seen;
+static LRESULT CALLBACK pw_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_POWERBROADCAST && w == PBT_POWERSETTINGCHANGE) {
+        const POWERBROADCAST_SETTING *s = (const POWERBROADCAST_SETTING *)l;
+        pw_count++;
+        if (IsEqualGUID(&s->PowerSetting, &pw_display) && s->DataLength == 4) pw_display_on = *(const DWORD *)s->Data;
+        if (IsEqualGUID(&s->PowerSetting, &pw_acdc) && s->DataLength == 4) pw_acdc_val = *(const DWORD *)s->Data;
+        if (IsEqualGUID(&s->PowerSetting, &pw_scheme) && s->DataLength == sizeof(GUID)) pw_scheme_ok = ((const GUID *)s->Data)->Data1 == 0x381b4222;
+        if (IsEqualGUID(&s->PowerSetting, &pw_unknown)) pw_unknown_seen = 1;
+        return TRUE;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static void test_power_notifications(HINSTANCE inst)
+{
+    WNDCLASSW wc = { 0 }; wc.lpfnWndProc = pw_proc; wc.hInstance = inst; wc.lpszClassName = L"TTPowerNotify";
+    RegisterClassW(&wc);
+    HWND w = CreateWindowW(L"TTPowerNotify", L"", 0, 0, 0, 10, 10, HWND_MESSAGE, NULL, inst, NULL);
+    CHECK(w != NULL);
+    HPOWERNOTIFY a = RegisterPowerSettingNotification(w, &pw_display, DEVICE_NOTIFY_WINDOW_HANDLE);
+    HPOWERNOTIFY b = RegisterPowerSettingNotification(w, &pw_acdc, DEVICE_NOTIFY_WINDOW_HANDLE);
+    HPOWERNOTIFY c = RegisterPowerSettingNotification(w, &pw_scheme, DEVICE_NOTIFY_WINDOW_HANDLE);
+    HPOWERNOTIFY d = RegisterPowerSettingNotification(w, &pw_unknown, DEVICE_NOTIFY_WINDOW_HANDLE);
+    CHECK(a && b && c && d && a != b && b != c && c != d);
+    pump();
+    CHECK(pw_count == 3 && pw_display_on == 1 && (pw_acdc_val == 0 || pw_acdc_val == 1) && pw_scheme_ok && !pw_unknown_seen);
+    SetLastError(0xdeadbeef);
+    CHECK(!RegisterPowerSettingNotification(w, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!RegisterPowerSettingNotification(w, &pw_acdc, 2) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(UnregisterPowerSettingNotification(a) && UnregisterPowerSettingNotification(b));
+    CHECK(UnregisterPowerSettingNotification(c) && UnregisterPowerSettingNotification(d));
+    SetLastError(0xdeadbeef);
+    CHECK(!UnregisterPowerSettingNotification(a) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!UnregisterPowerSettingNotification((HPOWERNOTIFY)(ULONG_PTR)0x4D01) && GetLastError() == ERROR_INVALID_HANDLE);
+    /* suspend/resume: its own handles */
+    HPOWERNOTIFY s = RegisterSuspendResumeNotification(w, DEVICE_NOTIFY_WINDOW_HANDLE);
+    CHECK(s != NULL);
+    SetLastError(0xdeadbeef);
+    CHECK(!UnregisterPowerSettingNotification(s) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!RegisterSuspendResumeNotification(NULL, 2 /* DEVICE_NOTIFY_CALLBACK */) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!RegisterSuspendResumeNotification(w, 1) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(UnregisterSuspendResumeNotification(s));
+    SetLastError(0xdeadbeef);
+    CHECK(!UnregisterSuspendResumeNotification(s) && GetLastError() == ERROR_INVALID_HANDLE);
+    DestroyWindow(w);
+}
+
 static void test_gui_resources(void)
 {
     HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -432,6 +490,7 @@ int main(void)
     HINSTANCE inst = GetModuleHandleW(NULL);
     test_last_input();
     test_gui_resources();
+    test_power_notifications(inst);
     test_callback_dead_sender();
     test_hotkeys();
     /* strings */

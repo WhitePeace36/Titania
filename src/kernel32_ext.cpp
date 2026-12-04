@@ -2242,9 +2242,93 @@ static WINAPI BOOL tt_GetSystemPowerStatus(BYTE *st)
     return TRUE;
 }
 
-/* user32 power notifications: Titania has no suspend/resume broadcasts, so nothing is ever sent */
-static WINAPI HANDLE tt_RegisterSuspendResumeNotification(HANDLE recipient, DWORD flags) { (void)flags; return recipient ? (HANDLE)(uintptr_t)0x5D00 : NULL; }
-static WINAPI BOOL tt_UnregisterSuspendResumeNotification(HANDLE h) { (void)h; return TRUE; }
+/* ------------------------------------------------------------------ user32 power notifications */
+
+/* Registrations are real handles (HPOWERNOTIFY), unregistered once. Titania sees no suspend, resume or power-setting
+ * changes, so the only message is the one Windows posts at registration for a window: PBT_POWERSETTINGCHANGE with
+ * the setting's current value (AC line, display and monitor on, user present, no away mode, battery level, the
+ * Balanced scheme). Its POWERBROADCAST_SETTING lives in the registration's slot, which stays allocated */
+namespace {
+struct pguid { DWORD a; WORD b, c; BYTE d[8]; };
+struct power_reg { bool used, suspend; BYTE setting[sizeof(pguid) + 4 + sizeof(pguid)]; };   /* { GUID, DataLength, Data } */
+power_reg power_regs[256];
+pthread_mutex_t power_lock = PTHREAD_MUTEX_INITIALIZER;
+constexpr uintptr_t power_base = 0x5D000;
+const pguid balanced_scheme = { 0x381b4222, 0xf694, 0x41f0, { 0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e } };
+/* the setting's current value; false: none Windows reports at registration */
+bool power_setting_now(const pguid &g, BYTE *data, DWORD *len)
+{
+    static const struct { pguid g; DWORD v; } dw[] = {
+        { { 0x6fe69556, 0x704a, 0x47a0, { 0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47 } }, 1 },   /* CONSOLE_DISPLAY_STATE: on */
+        { { 0x02731015, 0x4510, 0x4526, { 0x99, 0xe6, 0xe5, 0xa1, 0x7e, 0xbd, 0x1a, 0xea } }, 1 },   /* MONITOR_POWER_ON */
+        { { 0x2b84c20e, 0xad23, 0x4ddf, { 0x93, 0xdb, 0x05, 0xff, 0xbd, 0x7e, 0xfc, 0xa5 } }, 1 },   /* SESSION_DISPLAY_STATUS: on */
+        { { 0x3c0f4548, 0xc03f, 0x4c4d, { 0xb9, 0xf2, 0x23, 0x7e, 0xde, 0x68, 0x63, 0x76 } }, 0 },   /* SESSION_USER_PRESENCE: present */
+        { { 0x98a7f580, 0x01f7, 0x48aa, { 0x9c, 0x0f, 0x44, 0x35, 0x2c, 0x29, 0xe5, 0xc0 } }, 0 },   /* SYSTEM_AWAYMODE: off */
+    };
+    static const pguid acdc = { 0x5d3e9a59, 0xe9d5, 0x4b00, { 0xa6, 0xbd, 0xff, 0x34, 0xff, 0x51, 0x65, 0x48 } },
+                       battery = { 0xa7ad8041, 0xb45a, 0x4cae, { 0x87, 0xa3, 0xee, 0xcb, 0xb4, 0x68, 0xa9, 0xe1 } },
+                       personality = { 0x245d8541, 0x3943, 0x4422, { 0xb0, 0x25, 0x13, 0xa7, 0x84, 0xf6, 0x79, 0xb7 } },
+                       active = { 0x31f9f286, 0x5084, 0x42fe, { 0xb7, 0x20, 0x2b, 0x02, 0x64, 0x99, 0x37, 0x63 } };
+    for (auto &e : dw) if (!memcmp(&e.g, &g, sizeof g)) { memcpy(data, &e.v, 4); *len = 4; return true; }
+    if (!memcmp(&g, &personality, sizeof g) || !memcmp(&g, &active, sizeof g)) { memcpy(data, &balanced_scheme, sizeof g); *len = sizeof g; return true; }
+    bool is_acdc = !memcmp(&g, &acdc, sizeof g);
+    if (!is_acdc && memcmp(&g, &battery, sizeof g)) return false;
+    BYTE st[12];
+    typedef BOOL (WINAPI *gsps_fn)(BYTE *);
+    K32(gsps, gsps_fn, "GetSystemPowerStatus");
+    if (!gsps(st)) return false;
+    DWORD v = is_acdc ? (st[0] == 0 ? 1u /* PoDc */ : 0u /* PoAc */) : st[2];
+    if (!is_acdc && (st[1] & 128)) return false;   /* no battery: nothing to report */
+    memcpy(data, &v, 4); *len = 4;
+    return true;
+}
+HANDLE power_register(bool suspend, BYTE **setting)
+{
+    tt::ScopedLock l(power_lock);
+    for (int i = 0; i < 256; i++) {
+        if (power_regs[i].used) continue;
+        power_regs[i].used = true; power_regs[i].suspend = suspend; *setting = power_regs[i].setting;
+        return (HANDLE)(power_base + (uintptr_t)i * 4);
+    }
+    return nullptr;
+}
+BOOL power_unregister(HANDLE h, bool suspend)
+{
+    uintptr_t v = (uintptr_t)h - power_base;
+    tt::ScopedLock l(power_lock);
+    if ((uintptr_t)h < power_base || (v & 3) || v / 4 >= 256 || !power_regs[v / 4].used || power_regs[v / 4].suspend != suspend)
+        return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+    power_regs[v / 4].used = false;
+    return TRUE;
+}
+}
+/* flags: DEVICE_NOTIFY_WINDOW_HANDLE 0 (a window gets WM_POWERBROADCAST), DEVICE_NOTIFY_SERVICE_HANDLE 1 (a service's
+ * HandlerEx gets SERVICE_CONTROL_POWEREVENT: nothing to send at registration here) */
+static WINAPI HANDLE tt_RegisterPowerSettingNotification(HANDLE recipient, const pguid *g, DWORD flags)
+{
+    if (!g || flags > 1) return (HANDLE)(uintptr_t)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    BYTE *slot;
+    HANDLE h = power_register(false, &slot);
+    if (!h) return (HANDLE)(uintptr_t)set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+    DWORD len;
+    if (flags == 0 && power_setting_now(*g, slot + sizeof *g + 4, &len)) {
+        memcpy(slot, g, sizeof *g); memcpy(slot + sizeof *g, &len, 4);
+        typedef BOOL (WINAPI *post_fn)(HANDLE, UINT, WPARAM, LPARAM);
+        static void *post_slot_; post_fn const post = (post_fn)tt_cached_builtin(&post_slot_, "user32", "PostMessageW");
+        post(recipient, 0x0218 /* WM_POWERBROADCAST */, 0x8013 /* PBT_POWERSETTINGCHANGE */, (LPARAM)slot);
+    }
+    return h;
+}
+static WINAPI BOOL tt_UnregisterPowerSettingNotification(HANDLE h) { return power_unregister(h, false); }
+/* flags: DEVICE_NOTIFY_WINDOW_HANDLE 0, DEVICE_NOTIFY_CALLBACK 2 (recipient: DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS) */
+static WINAPI HANDLE tt_RegisterSuspendResumeNotification(HANDLE recipient, DWORD flags)
+{
+    if ((flags != 0 && flags != 2) || (flags == 2 && !recipient)) return (HANDLE)(uintptr_t)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    BYTE *slot;
+    HANDLE h = power_register(true, &slot);
+    return h ? h : (HANDLE)(uintptr_t)set_error_ret(ERROR_NOT_ENOUGH_MEMORY, 0);
+}
+static WINAPI BOOL tt_UnregisterSuspendResumeNotification(HANDLE h) { return power_unregister(h, true); }
 
 TT_EXPORTS("kernel32", kernel32_appmodel,
     TT_X(AppPolicyGetProcessTerminationMethod), TT_X(AppPolicyGetThreadInitializationType), TT_X(AppPolicyGetShowDeveloperDiagnostic),
@@ -2254,7 +2338,8 @@ TT_EXPORTS("userenv", userenv_profile, TT_X(GetProfileType), TT_X(CreateEnvironm
     TT_X(ExpandEnvironmentStringsForUserW), TT_X(ExpandEnvironmentStringsForUserA),
     TT_X(EnterCriticalPolicySection), TT_X(LeaveCriticalPolicySection), TT_X(GetUserProfileDirectoryW), TT_X(DeriveAppContainerSidFromAppContainerName))
 TT_EXPORTS("kernel32", kernel32_memhints, TT_X(DiscardVirtualMemory), TT_X(OfferVirtualMemory), TT_X(ReclaimVirtualMemory), TT_X(GetSystemPowerStatus))
-TT_EXPORTS("user32", user32_power, TT_X(RegisterSuspendResumeNotification), TT_X(UnregisterSuspendResumeNotification))
+TT_EXPORTS("user32", user32_power, TT_X(RegisterSuspendResumeNotification), TT_X(UnregisterSuspendResumeNotification),
+    TT_X(RegisterPowerSettingNotification), TT_X(UnregisterPowerSettingNotification))
 
 TT_EXPORTS("kernel32", kernel32_machine, TT_X(GetProductInfo), TT_X(IsWow64Process2), TT_X(IsWow64GuestMachineSupported),
     TT_X(GetMachineTypeAttributes))
