@@ -248,6 +248,45 @@ static CDECL int tt_feupdateenv(const ms_fenv *e)
     return tt_feraiseexcept((int)raised);
 }
 
+/* _except1 (msvcr120, the UCRT): the error path of MSVC's math helpers. `fpe` names the exception(s) the operation
+ * hit (1 overflow, 2 underflow, 4 zero divide, 8 invalid, 0x10 inexact, which may come with the first three); `cw` is
+ * the caller's control word, x87 layout on x86 and MXCSR on x64. Masked in `cw`: the status flag is set and an
+ * overflow/underflow result becomes infinity/zero of its sign; unmasked: the STATUS_FLOAT_* exception is raised with
+ * the operation code as its argument. Then `cw` becomes the control word and the (adjusted) result is returned. */
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+static CDECL double tt__except1(DWORD fpe, int op, double arg, double res, DWORD cw, void *unk)
+{
+    (void)arg; (void)unk;
+#ifdef __x86_64__
+    cw = ((cw >> 7) & 0x3f) | ((cw >> 3) & 0xc00);   /* MXCSR masks and rounding into the x87 positions */
+#endif
+    unsigned raise = 0; DWORD code = 0;
+    if (fpe & 0x1) {
+        if ((fpe == 0x1 && (cw & 0x8)) || (fpe == 0x11 && (cw & 0x28))) { raise = SW_OVERFLOW | (fpe & 0x10 ? SW_INEXACT : 0); res = __builtin_signbit(res) ? -__builtin_inf() : __builtin_inf(); }
+        else code = 0xC0000091;   /* STATUS_FLOAT_OVERFLOW */
+    } else if (fpe & 0x2) {
+        if ((fpe == 0x2 && (cw & 0x10)) || (fpe == 0x12 && (cw & 0x30))) { raise = SW_UNDERFLOW | (fpe & 0x10 ? SW_INEXACT : 0); res = __builtin_signbit(res) ? -0.0 : 0.0; }
+        else code = 0xC0000093;   /* STATUS_FLOAT_UNDERFLOW */
+    } else if (fpe & 0x4) {
+        if ((fpe == 0x4 && (cw & 0x4)) || (fpe == 0x14 && (cw & 0x24))) raise = SW_ZERODIVIDE | (fpe & 0x10 ? SW_INEXACT : 0);
+        else code = 0xC000008E;   /* STATUS_FLOAT_DIVIDE_BY_ZERO */
+    } else if (fpe & 0x8) {
+        if (fpe == 0x8 && (cw & 0x1)) raise = SW_INVALID;
+        else code = 0xC0000090;   /* STATUS_FLOAT_INVALID_OPERATION */
+    } else if (fpe & 0x10) {
+        if (fpe == 0x10 && (cw & 0x20)) raise = SW_INEXACT;
+        else code = 0xC000008F;   /* STATUS_FLOAT_INEXACT_RESULT */
+    }
+    /* the flags directly: an operation that produced them would trap on the current, maybe unmasked, word */
+    if (!code && raise) set_mxcsr(get_mxcsr() | hw_from_ms_em(raise));
+    if (code) { WORD operation = (WORD)(op << 5); ULONG_PTR a = (ULONG_PTR)&operation; tt_RaiseException(code, 0, 1, &a); }
+    unsigned rc = (cw >> 10) & 3, pc = cw & 0x300;
+    unsigned w = ms_em_from_hw(cw & 0x3f) | hw_rc_to_ms(rc) | (pc == 0 ? PC_24 : pc == 0x200 ? PC_53 : 0) | (cw & 0x1000 ? IC_AFFINE : 0);
+    control87(w, MCW_EM | MCW_RC | MCW_PC | MCW_IC);
+    return res;
+}
+TT_EXPORTS("ucrtbase", ucrt_fenv, TT_X(_except1))
+
 TT_EXPORTS("msvcrt", crt_fenv,
     TT_X(_control87), TT_X(_controlfp), TT_X(_set_controlfp), TT_X(_controlfp_s), TT_X(_statusfp), TT_X(_clearfp), TT_X(_fpreset),
     TT_X(fegetround), TT_X(fesetround), TT_X(fegetenv), TT_X(fesetenv), TT_X(fetestexcept), TT_X(feclearexcept), TT_X(fegetexceptflag),

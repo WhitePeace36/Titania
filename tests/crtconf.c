@@ -370,6 +370,64 @@ static LONG CALLBACK on_fpe(EXCEPTION_POINTERS *ep)
 #endif
     return EXCEPTION_CONTINUE_EXECUTION;
 }
+/* ---- _except1 (ucrtbase, api-ms-win-crt-math): masked in the caller's word: the flag and the adjusted result;
+ * unmasked: STATUS_FLOAT_* with the operation code; the word becomes the control word (bug: missing, the i386 imports
+ * of libcrypto-3.dll and BlackDesertPatcher32 failed) ---- */
+static DWORD ex1_code; static WORD ex1_op; static DWORD ex1_nparams;
+static LONG CALLBACK on_ex1(EXCEPTION_POINTERS *ep)
+{
+    DWORD c = ep->ExceptionRecord->ExceptionCode;
+    if (c < 0xC000008D || c > 0xC0000093) return EXCEPTION_CONTINUE_SEARCH;
+    ex1_code = c; ex1_nparams = ep->ExceptionRecord->NumberParameters;
+    if (ex1_nparams) ex1_op = *(WORD *)ep->ExceptionRecord->ExceptionInformation[0];
+    return EXCEPTION_CONTINUE_EXECUTION;   /* a software exception: resumes after RaiseException */
+}
+static void test_except1(void)
+{
+    typedef double (__cdecl *except1_fn)(DWORD, int, double, double, DWORD, void *);
+    except1_fn ex1 = (except1_fn)GetProcAddress(LoadLibraryA("ucrtbase.dll"), "_except1");
+    except1_fn ex1m = (except1_fn)GetProcAddress(LoadLibraryA("api-ms-win-crt-math-l1-1-0.dll"), "_except1");
+    CHECK(ex1 && ex1m);
+    if (!ex1 || !ex1m) return;
+#ifdef _WIN64
+    const DWORD all_masked = 0x1f80, no_inexact = 0x1f80 & ~0x1000u, no_overflow = 0x1f80 & ~0x0400u, round_down = 0x1f80 | 0x2000;
+#else
+    const DWORD all_masked = 0x27f, no_inexact = 0x27f & ~0x20u, no_overflow = 0x27f & ~0x08u, round_down = 0x27f | 0x400;
+#endif
+    _clearfp();
+    /* masked: the flags, the result (overflow: an infinity of its sign, underflow: a zero of its sign) */
+    CHECK(ex1(0x10, 2, 1.0, 2.5, all_masked, NULL) == 2.5 && (_statusfp() & _SW_INEXACT));
+    _clearfp();
+    double r = ex1m(0x11, 2, 1e300, -1e308, all_masked, NULL);
+    CHECK(isinf(r) && r < 0 && (_statusfp() & (_SW_OVERFLOW | _SW_INEXACT)) == (_SW_OVERFLOW | _SW_INEXACT));
+    _clearfp();
+    r = ex1(0x12, 2, 1e-300, -1e-310, all_masked, NULL);
+    CHECK(r == 0.0 && signbit(r) && (_statusfp() & _SW_UNDERFLOW));
+    _clearfp();
+    CHECK(ex1(0x4, 3, 1.0, 7.0, all_masked, NULL) == 7.0 && (_statusfp() & _SW_ZERODIVIDE));
+    _clearfp();
+    CHECK(ex1(0x8, 3, 1.0, 9.0, all_masked, NULL) == 9.0 && (_statusfp() & _SW_INVALID));
+    _clearfp();
+    /* unmasked: the exception, its argument points at the operation code << 5; no flag set */
+    void *h = AddVectoredExceptionHandler(1, on_ex1);
+    ex1_code = 0;
+    CHECK(ex1(0x10, 5, 1.0, 3.0, no_inexact, NULL) == 3.0 && ex1_code == STATUS_FLOAT_INEXACT_RESULT && ex1_nparams == 1 && ex1_op == 5 << 5);
+    _controlfp(_MCW_EM, _MCW_EM); _clearfp();
+    ex1_code = 0;
+    r = ex1(0x1, 6, 1.0, 4.0, no_overflow, NULL);
+    CHECK(r == 4.0 && ex1_code == STATUS_FLOAT_OVERFLOW && !(_statusfp() & _SW_OVERFLOW));
+    _controlfp(_MCW_EM, _MCW_EM); _clearfp();
+    RemoveVectoredExceptionHandler(h);
+    /* the caller's word becomes the control word */
+    ex1(0x10, 2, 1.0, 1.0, round_down, NULL);
+    CHECK((_controlfp(0, 0) & _MCW_RC) == _RC_DOWN && (_controlfp(0, 0) & (_MCW_EM & ~_EM_DENORMAL)) == (_MCW_EM & ~_EM_DENORMAL));
+    ex1(0x10, 2, 1.0, 1.0, all_masked, NULL);
+    CHECK((_controlfp(0, 0) & _MCW_RC) == _RC_NEAR);
+#ifndef _WIN64
+    CHECK((_controlfp(0, 0) & _MCW_PC) == _PC_53);
+#endif
+    _clearfp();
+}
 static void test_fenv(void)
 {
     /* the UCRT's <fenv.h> by name: mingw's header has its own inline versions */
@@ -554,6 +612,7 @@ int main(void)
     test_time();
     test_printf();
     test_fenv();
+    test_except1();
     test_scanf();
     test_strftime();
     test_stat();
