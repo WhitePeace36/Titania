@@ -50,6 +50,7 @@ typedef struct tt_window {
     uint8_t *extra;
     HMENU menu;
     bool visible, destroyed, minimized, maximized, fullscreen, needs_paint, unicode, enabled, in_create;
+    bool restore_on_focus;   /* minimized from a shown, restored state: the compositor's focus restores it (bug 282) */
     int fs_monitor;            /* monitor index when fullscreen */
     bool fs_pending;           /* Titania asked the compositor for a (non-)fullscreen state no configure has confirmed */
     uint32_t fs_req;           /* that request's number (tt_wl_set_fullscreen) */

@@ -285,6 +285,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         } else w->overlay = o && o->visible;
     }
     if (!(tt_is_child_style(style)) && !w->overlay && !w->wl_popup) w->wl = tt_wl_available() ? tt_wl_create_toplevel(w) : NULL;
+    if (style & WS_MINIMIZE) w->minimized = true;   /* created minimized (Windows), shown so below */
     send_size_move(w);
     if (tt_is_child_style(style) && parent && !tt_window_get(parent) && tt_xwin_owner(parent, NULL)) {   /* created into another process's window */
         xcall(parent, XC_CHILD_ADD, (uint64_t)(uintptr_t)w->hwnd, 0, 0, 0, NULL, false);
@@ -293,7 +294,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     }
     TT_TRACE("CreateWindow %p class=%s style=%#x %dx%d\n", w->hwnd, tt_w2u(cls->name, -1), style, cx, cy);
     window_event(EVENT_OBJECT_CREATE_, w);   /* after WM_CREATE, before it is shown (Windows' order) */
-    if (style & WS_VISIBLE) { w->style &= ~WS_VISIBLE; tt_ShowWindow(w->hwnd, (style & WS_MAXIMIZE) ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL); }
+    if (style & WS_VISIBLE) { w->style &= ~WS_VISIBLE; tt_ShowWindow(w->hwnd, w->minimized ? SW_SHOWMINIMIZED : (style & WS_MAXIMIZE) ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL); }
     return w->hwnd;
 }
 
@@ -624,25 +625,44 @@ WINAPI BOOL tt_user32::tt_ShowWindow(HWND h, int cmd)
         return xcall(h, XC_SHOWWINDOW, (uint64_t)cmd, 0, 0, 0, &r, false) && r;
     }
     if (tt_debug > 1) TT_TRACE("ShowWindow(%p, %d) style %#x ex %#x %ldx%ld\n", h, cmd, w->style, w->exstyle, (long)(w->rect.right - w->rect.left), (long)(w->rect.bottom - w->rect.top));
-    bool was = w->visible, was_min = w->minimized;
+    bool was = w->visible, was_min = w->minimized, was_max = w->maximized;
     bool show = cmd != SW_HIDE;
     if (show != was) call_wndproc(w, WM_SHOWWINDOW, show, 0);
     if (!show && was) overlay_uncover(w);
     w->visible = show;
     if (show) w->style |= WS_VISIBLE; else w->style &= ~WS_VISIBLE;
-    if (cmd == SW_SHOWMAXIMIZED || cmd == SW_MINIMIZE || cmd == SW_SHOWMINIMIZED) {
-        if (cmd == SW_SHOWMAXIMIZED) { w->maximized = true; tt_wl_set_maximized(w->wl, true); }
-        else { w->minimized = true; tt_wl_set_minimized(w->wl); }
-    } else if (cmd == SW_RESTORE) { w->minimized = false; if (w->maximized) { w->maximized = false; tt_wl_set_maximized(w->wl, false); } }
+    /* Windows (and Wine's window_min_maximize): SW_RESTORE, SW_SHOWNORMAL, SW_SHOWDEFAULT and SW_SHOWNOACTIVATE
+     * restore a minimized window (to maximized when it was before, except SW_SHOWNOACTIVATE) and a maximized one */
+    bool restore = cmd == SW_RESTORE || cmd == SW_SHOWNORMAL || cmd == 10 /* SW_SHOWDEFAULT */ || cmd == 4 /* SW_SHOWNOACTIVATE */;
+    if (cmd == SW_SHOWMAXIMIZED) { w->minimized = false; w->maximized = true; tt_wl_set_maximized(w->wl, true); }
+    else if (cmd == SW_MINIMIZE || cmd == SW_SHOWMINIMIZED || cmd == 7 /* SW_SHOWMINNOACTIVE */ || cmd == 11 /* SW_FORCEMINIMIZE */) {
+        w->minimized = true; tt_wl_set_minimized(w->wl);
+    } else if (restore && w->minimized) {
+        w->minimized = false;
+        if (cmd == 4 && w->maximized) { w->maximized = false; tt_wl_set_maximized(w->wl, false); }
+    } else if (restore && w->maximized) { w->maximized = false; tt_wl_set_maximized(w->wl, false); }
+    if (w->minimized) w->style |= WS_MINIMIZE; else w->style &= ~WS_MINIMIZE;   /* DXVK and games read GWL_STYLE */
+    if (w->minimized != was_min || w->maximized != was_max || cmd == SW_SHOWMAXIMIZED) {   /* (WS_MAXIMIZE given at creation stays until a change) */
+        if (w->maximized && !w->minimized) w->style |= WS_MAXIMIZE; else w->style &= ~WS_MAXIMIZE;
+    }
+    /* the app brings a minimized window back: the compositor still has it minimized (no unset_minimized in
+     * xdg-shell), so ask for activation as Windows activates it (a no-op when it has the focus already) */
+    if (was_min && !w->minimized && cmd != 4 && w->wl) tt_wl_activate(w->wl);
     if (show != was) window_event(show ? EVENT_OBJECT_SHOW_ : EVENT_OBJECT_HIDE_, w);
-    if (w->minimized != was_min) window_event(w->minimized ? EVENT_SYSTEM_MINIMIZESTART_ : EVENT_SYSTEM_MINIMIZEEND_, w);
+    /* not a window created or shown minimized: a compositor may focus that one as it maps it */
+    w->restore_on_focus = w->minimized && (was_min ? w->restore_on_focus : was);
+    if (w->minimized != was_min) {   /* bug 282: Unity waits for SIZE_RESTORED after a minimize */
+        window_event(w->minimized ? EVENT_SYSTEM_MINIMIZESTART_ : EVENT_SYSTEM_MINIMIZEEND_, w);
+        send_size_move(w);
+    }
     if (w->wl && !w->wl_parked) {   /* (a parked surface: embedded elsewhere, review 107 R-L4) */
         if (show) { sync_backend(w); tt_wlhints_before_show(w); }
         tt_wl_show(w->wl, show);
     }
     if (show && !was) redraw_tree(w);                                      /* it and its children */
     if (!show && was && (tt_is_child(w))) redraw_parent_area(w, w->rect);   /* what it uncovers */
-    bool activate = cmd != 4 /* SW_SHOWNOACTIVATE */ && cmd != 8 /* SW_SHOWNA */ && cmd != 7 /* SW_SHOWMINNOACTIVE */ && !w->overlay && !w->wl_popup;
+    bool activate = cmd != 4 /* SW_SHOWNOACTIVATE */ && cmd != 8 /* SW_SHOWNA */ && cmd != 7 /* SW_SHOWMINNOACTIVE */ &&
+                    cmd != SW_MINIMIZE && cmd != 11 /* SW_FORCEMINIMIZE */ && !w->overlay && !w->wl_popup;   /* (those activate the next window) */
     if (show && !was && !(tt_is_child(w)) && activate) {
         HWND prev = active_hwnd;
         if (focus_hwnd && !tt_window_get(focus_hwnd)) tt_xembed_take_focus(focus_hwnd);   /* an embedded child of another process had it */
@@ -650,7 +670,7 @@ WINAPI BOOL tt_user32::tt_ShowWindow(HWND h, int cmd)
         if (!w->wl) tt_wnf_foreground(true);   /* no compositor to decide (with one, its keyboard focus does: tt_user_on_focus) */
         call_wndproc(w, WM_ACTIVATEAPP, TRUE, 0);
         call_wndproc(w, WM_NCACTIVATE, TRUE, 0);
-        call_wndproc(w, WM_ACTIVATE, 1, (LPARAM)prev);
+        call_wndproc(w, WM_ACTIVATE, w->minimized ? 0x10001 : 1, (LPARAM)prev);   /* HIWORD: fMinimized */
         call_wndproc(w, WM_SETFOCUS, (WPARAM)prev, 0);
     }
     if (show != was) { embed_sync(w); tt_xembed_relayout(); }
@@ -681,7 +701,7 @@ WINAPI BOOL tt_user32::tt_EnableWindow(HWND h, BOOL e)
     return !was;
 }
 static WINAPI BOOL tt_IsIconic(HWND h) { tt_window *w = tt_window_get(h); tt_xwin_info xi; if (!w) return foreign(h, &xi) && xi.iconic; return w->minimized; }
-static WINAPI BOOL tt_IsZoomed(HWND h) { tt_window *w = tt_window_get(h); tt_xwin_info xi; if (!w) return foreign(h, &xi) && xi.zoomed; return w->maximized; }
+static WINAPI BOOL tt_IsZoomed(HWND h) { tt_window *w = tt_window_get(h); tt_xwin_info xi; if (!w) return foreign(h, &xi) && xi.zoomed; return w->maximized && !w->minimized; }   /* (maximized: restore-to-maximized while minimized) */
 static WINAPI BOOL tt_IsWindowUnicode(HWND h) { tt_window *w = tt_window_get(h); tt_xwin_info xi; if (!w) return foreign(h, &xi) && xi.unicode; return w->proc_unicode; }
 /* the parent of any window, ours or another process's (NULL: none, or no such window) */
 static HWND any_parent(HWND h)

@@ -32,6 +32,8 @@ HWND tt_user32::set_capture(HWND h)
     if (o && o != h && tt_window_get(o)) send_message(o, 0x0215 /* WM_CAPTURECHANGED */, 0, (LPARAM)h);
     return o;
 }
+/* lParam of the SC_RESTORE a compositor focus posts (tt_user_on_focus): DefWindowProc acts on it only while minimized */
+static const LPARAM TT_SC_RESTORE_FOCUS = 0x54540282;
 static void clear_mouse_buttons(void) { key_state[1] &= ~0x80; key_state[2] &= ~0x80; key_state[4] &= ~0x80; key_state[5] &= ~0x80; key_state[6] &= ~0x80; }
 void tt_user_on_pointer_buttons_lost(void) { clear_mouse_buttons(); }
 static tt_window *top_window(tt_window *w)
@@ -162,7 +164,9 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp
         case 0xF060: tt_PostMessageW(h, WM_CLOSE, 0, 0); return 0;   /* SC_CLOSE */
         case 0xF020: tt_ShowWindow(h, SW_MINIMIZE); return 0;        /* SC_MINIMIZE */
         case 0xF030: tt_ShowWindow(h, SW_SHOWMAXIMIZED); return 0;   /* SC_MAXIMIZE */
-        case 0xF120: tt_ShowWindow(h, SW_RESTORE); return 0;         /* SC_RESTORE */
+        case 0xF120:   /* SC_RESTORE; the one a compositor focus posted (lParam TT_SC_RESTORE_FOCUS) only while still minimized */
+            if (lp != TT_SC_RESTORE_FOCUS || (w && w->minimized)) tt_ShowWindow(h, SW_RESTORE);
+            return 0;
         case 0xF010: move_size_loop(h, 0); return 0;                  /* SC_MOVE (+ HTCAPTION from a caption drag) */
         case 0xF000: move_size_loop(h, (int)(wp & 0xF)); return 0;    /* SC_SIZE + WMSZ_* */
         }
@@ -457,13 +461,18 @@ void tt_user_on_focus(tt_window *w, bool focused)
         if (back) focus_hwnd = back;
         __atomic_store_n(&wl_focus_hwnd, w->hwnd, __ATOMIC_RELAXED);
         __atomic_store_n(&wl_focus_seen, true, __ATOMIC_RELEASE);
-        queue_post(w->thread, w->hwnd, WM_ACTIVATEAPP, TRUE, 0); queue_post(w->thread, w->hwnd, WM_ACTIVATE, 1, 0);
+        /* Wayland has no "unminimized" event: a minimized window the user brings back (task switcher, task
+         * bar) is restored the way Windows' shell does it (bug 282: Unity stayed minimized and drew nothing) */
+        if (w->minimized && w->restore_on_focus) queue_post(w->thread, w->hwnd, WM_SYSCOMMAND, 0xF120 /* SC_RESTORE */, TT_SC_RESTORE_FOCUS);
+        queue_post(w->thread, w->hwnd, WM_ACTIVATEAPP, TRUE, 0); queue_post(w->thread, w->hwnd, WM_ACTIVATE, w->minimized && !w->restore_on_focus ? 0x10001 : 1, 0);   /* HIWORD: fMinimized */
         if (!back) queue_post(w->thread, keep, WM_SETFOCUS, 0, 0);
     }
     else {
         for (uint8_t &k : key_state) k &= 1;   /* avoid stuck keys (Alt+Tab); Caps/Num/Scroll Lock stay toggled */
         input_dead = 0; altgr_ctrl = false; alt_alone = false;
-        queue_post(w->thread, w->hwnd, WM_KILLFOCUS, 0, 0); queue_post(w->thread, w->hwnd, WM_ACTIVATE, 0, 0); queue_post(w->thread, w->hwnd, WM_ACTIVATEAPP, FALSE, 0);
+        queue_post(w->thread, w->hwnd, WM_KILLFOCUS, 0, 0); queue_post(w->thread, w->hwnd, WM_ACTIVATE, w->minimized ? 0x10000 : 0, 0);   /* HIWORD: fMinimized */
+        if (w->minimized) w->restore_on_focus = true;   /* it had the focus minimized: the next focus is the user's */
+        queue_post(w->thread, w->hwnd, WM_ACTIVATEAPP, FALSE, 0);
         if (active_hwnd == w->hwnd) { active_hwnd = NULL; tt_wnf_foreground(false); }
         if (focus_hwnd == w->hwnd) focus_hwnd = NULL;
         /* an embedded child of another process under it loses the focus and the capture (it is told) */

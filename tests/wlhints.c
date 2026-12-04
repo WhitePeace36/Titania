@@ -881,6 +881,7 @@ static void test_foreground(void)
     /* a minimized one goes up but is not activated */
     HWND m = CreateWindowExW(0, L"WlHints", L"fg min", WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_MINIMIZE, 0, 0, 200, 100, NULL, NULL, NULL, NULL);
     pump_for(100);
+    CHECK(IsIconic(m) && (GetWindowLongW(m, GWL_STYLE) & WS_MINIMIZE));   /* created minimized */
     BringWindowToTop(a);
     CHECK(GetForegroundWindow() == a);
     CHECK(BringWindowToTop(m) && GetTopWindow(NULL) == m && GetForegroundWindow() == a);
@@ -1115,6 +1116,80 @@ static void test_fs_refused(void)
     pump_for(100);
 }
 
+/* minimized state (bug 282, BattleBit: Unity minimized itself on alt-tab and stayed so when the user came back,
+ * drawing nothing). ShowWindow keeps WS_MINIMIZE and IsIconic in step and sends WM_SIZE on a change;
+ * SW_SHOWNORMAL restores a minimized window; the compositor's keyboard focus on a minimized window restores it
+ * (WM_SYSCOMMAND SC_RESTORE before WM_ACTIVATEAPP, as Windows' shell does) */
+static struct { UINT m; WPARAM wp; LPARAM lp; } mlog[64];
+static int nmlog;
+static LRESULT CALLBACK min_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if ((m == WM_SIZE || m == WM_SYSCOMMAND || m == WM_ACTIVATEAPP || m == WM_ACTIVATE) && nmlog < 64) { mlog[nmlog].m = m; mlog[nmlog].wp = wp; mlog[nmlog].lp = lp; nmlog++; }
+    return DefWindowProcW(h, m, wp, lp);
+}
+static int mlog_find(UINT m, WPARAM wp, int from) { for (int i = from; i < nmlog; i++) if (mlog[i].m == m && (wp == (WPARAM)-1 || mlog[i].wp == wp)) return i; return -1; }
+static void test_minimize(void)
+{
+    WNDCLASSW wc = { 0 };
+    wc.lpfnWndProc = min_proc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"WlHintsMin";
+    RegisterClassW(&wc);
+    HWND h = CreateWindowExW(0, L"WlHintsMin", L"min", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 300, 200, NULL, NULL, NULL, NULL);
+    pump_for(200);
+    CHECK(!IsIconic(h) && !(GetWindowLongW(h, GWL_STYLE) & WS_MINIMIZE));
+    nmlog = 0;
+    ShowWindow(h, SW_MINIMIZE);
+    CHECK(IsIconic(h) && (GetWindowLongW(h, GWL_STYLE) & WS_MINIMIZE));
+    int i = mlog_find(WM_SIZE, SIZE_MINIMIZED, 0);
+    CHECK(i >= 0 && mlog[i].lp == 0);   /* a minimized window's client area is empty */
+    CHECK(ShowWindow(h, SW_MINIMIZE) && mlog_find(WM_SIZE, (WPARAM)-1, i + 1) < 0);   /* no change, no WM_SIZE */
+    nmlog = 0;
+    ShowWindow(h, SW_SHOWNORMAL);
+    CHECK(!IsIconic(h) && !(GetWindowLongW(h, GWL_STYLE) & WS_MINIMIZE));
+    i = mlog_find(WM_SIZE, SIZE_RESTORED, 0);
+    CHECK(i >= 0 && LOWORD(mlog[i].lp) > 0 && HIWORD(mlog[i].lp) > 0);
+    ShowWindow(h, SW_SHOWMINNOACTIVE);
+    CHECK(IsIconic(h));
+    ShowWindow(h, SW_SHOWDEFAULT);
+    CHECK(!IsIconic(h));
+    ShowWindow(h, SW_SHOWMINIMIZED);
+    ShowWindow(h, SW_SHOW);   /* shows it as it is */
+    CHECK(IsIconic(h));
+    /* (without a Wayland surface only: a quick unmaximize commits the old size before the compositor's configure,
+     * which Weston ends the connection for; open item of bug 282, not this test's subject) */
+    if (!hints || hints(h, 10) < 0) {
+        ShowWindow(h, SW_SHOWMAXIMIZED);
+        CHECK(!IsIconic(h) && IsZoomed(h));
+        ShowWindow(h, SW_MINIMIZE);
+        ShowWindow(h, SW_RESTORE);   /* back to maximized, the state before the minimize */
+        CHECK(!IsIconic(h) && IsZoomed(h));
+        ShowWindow(h, SW_RESTORE);
+        CHECK(!IsIconic(h) && !IsZoomed(h));
+    } else ShowWindow(h, SW_RESTORE);
+    /* the compositor's focus: leave while minimized, then enter (the user picks the window again) */
+    ShowWindow(h, SW_MINIMIZE);
+    pump_for(50);
+    nmlog = 0;
+    if (!hints || hints(h, 11) < 0) printf("SKIP minimized window refocused: no Wayland surface or no test hooks\n");
+    else {
+        pump_for(50);
+        i = mlog_find(WM_ACTIVATE, (WPARAM)-1, 0);
+        CHECK(i >= 0 && LOWORD(mlog[i].wp) == WA_INACTIVE && HIWORD(mlog[i].wp) == 1);   /* fMinimized */
+        nmlog = 0;
+        hints(h, 12);
+        pump_for(100);
+        int sc = mlog_find(WM_SYSCOMMAND, SC_RESTORE, 0), sz = mlog_find(WM_SIZE, SIZE_RESTORED, 0);
+        int app = mlog_find(WM_ACTIVATEAPP, TRUE, 0), act = mlog_find(WM_ACTIVATE, (WPARAM)-1, 0);
+        CHECK(sc >= 0 && sz > sc && app > sz && act > app);
+        CHECK(act >= 0 && LOWORD(mlog[act].wp) == WA_ACTIVE && HIWORD(mlog[act].wp) == 0);
+        CHECK(!IsIconic(h) && !(GetWindowLongW(h, GWL_STYLE) & WS_MINIMIZE));
+        /* focus on a window that is not minimized: no SC_RESTORE */
+        hints(h, 11); pump_for(50); nmlog = 0;
+        hints(h, 12); pump_for(100);
+        CHECK(mlog_find(WM_SYSCOMMAND, (WPARAM)-1, 0) < 0 && mlog_find(WM_ACTIVATEAPP, TRUE, 0) >= 0);
+    }
+    DestroyWindow(h);
+}
+
 int main(int argc, char **argv)
 {
     BOOL wayland = argc > 1 && !strcmp(argv[1], "wayland"), content = argc > 1 && !strcmp(argv[1], "content"), inhibit = argc > 1 && !strcmp(argv[1], "inhibit");
@@ -1140,6 +1215,7 @@ int main(int argc, char **argv)
     test_icon_messages();
     test_flash();
     test_foreground();
+    test_minimize();
     if (content) {   /* only the content type (run with each TITANIA_CONTENT_TYPE) */
         if (!hints || hints(NULL, 0) != -1) { printf("FAIL: TITANIA_TEST_HOOKS=1 is needed\n"); return 1; }
         win = CreateWindowExW(0, L"WlHints", L"wlhints", WS_POPUP | WS_VISIBLE, 0, 0, 200, 100, NULL, NULL, wc.hInstance, NULL);

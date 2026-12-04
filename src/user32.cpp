@@ -554,7 +554,8 @@ void tt_user32::send_size_move(tt_window *w)
     LONG cw = w->client.right - w->client.left, ch = w->client.bottom - w->client.top;
     WINDOWPOS wp = { w->hwnd, NULL, w->rect.left, w->rect.top, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top, 0 };
     call_wndproc(w, WM_WINDOWPOSCHANGED, 0, (LPARAM)&wp);
-    call_wndproc(w, WM_SIZE, w->minimized ? 1 : w->maximized ? 2 : 0, (LPARAM)((ch << 16) | (cw & 0xFFFF)));
+    /* a minimized window's client area is empty on Windows: SIZE_MINIMIZED carries 0x0 */
+    call_wndproc(w, WM_SIZE, w->minimized ? 1 : w->maximized ? 2 : 0, w->minimized ? 0 : (LPARAM)((ch << 16) | (cw & 0xFFFF)));
     call_wndproc(w, WM_MOVE, 0, (LPARAM)(((w->rect.top + w->client.top) << 16) | ((w->rect.left + w->client.left) & 0xFFFF)));
 }
 

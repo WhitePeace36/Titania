@@ -803,6 +803,9 @@ static void activate_mapped(struct tt_wl_window *ww)
     if (!ww->top || ww->is_popup) return;
     bool want = ww->want_focus, flash = ww->want_attention;
     ww->want_focus = ww->want_attention = false;
+    /* shown minimized (SW_SHOWMINIMIZED, WS_MINIMIZE): a compositor ignores set_minimized before the map (KWin
+     * focused the window instead, and the focus restored it) */
+    if (ww->win && ww->win->minimized) { xdg_toplevel_set_minimized(ww->top); return; }
     if (ww->win && (ww->win->exstyle & 0x08000000 /* WS_EX_NOACTIVATE */) && !want) return;
     if (wl.keyboard_focus == ww) return;
     /* (a WS_EX_NOACTIVATE window the compositor focused anyway is not one: on Windows it never has the focus) */

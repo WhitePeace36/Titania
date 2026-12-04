@@ -660,7 +660,7 @@ static void mouse_activate(tt_window *top)
     HWND prev = active_hwnd;
     tt_window *pw = tt_window_get(prev);
     set_active(top);
-    if (pw && pw->thread == top->thread) { send_message(prev, WM_NCACTIVATE, FALSE, 0); send_message(prev, WM_ACTIVATE, 0 /* WA_INACTIVE */, (LPARAM)top->hwnd); }
+    if (pw && pw->thread == top->thread) { send_message(prev, WM_NCACTIVATE, FALSE, 0); send_message(prev, WM_ACTIVATE, pw->minimized ? 0x10000 : 0 /* WA_INACTIVE, HIWORD fMinimized */, (LPARAM)top->hwnd); }
     send_message(top->hwnd, WM_NCACTIVATE, TRUE, 0);
     send_message(top->hwnd, WM_ACTIVATE, 2 /* WA_CLICKACTIVE */, (LPARAM)prev);
     tt_wl_activate(top->wl);

@@ -118,7 +118,7 @@ bool tt_xwin_local_info(HWND h, tt_xwin_info *i)
     if (!w) return false;
     memset(i, 0, sizeof *i);
     i->tid = (uint32_t)w->thread->tid; i->style = w->style; i->exstyle = w->exstyle; i->visible = shown_on_screen(w);
-    i->enabled = w->enabled; i->iconic = w->minimized; i->zoomed = w->maximized; i->unicode = w->proc_unicode;
+    i->enabled = w->enabled; i->iconic = w->minimized; i->zoomed = w->maximized && !w->minimized; i->unicode = w->proc_unicode;
     i->window = w->rect;
     if (tt_window *p = tt_window_get(w->parent)) { LONG x, y; client_origin(p, &x, &y); OffsetRect_(&i->window, x, y); }
     else { LONG x = 0, y = 0; if (foreign_parent_origin(w, &x, &y)) OffsetRect_(&i->window, x, y); }
