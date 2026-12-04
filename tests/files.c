@@ -835,6 +835,132 @@ static int test_lz(void)
 }
 
 
+/* OpenFileById (bug: missing) by the ids GetFileInformationByHandle(Ex) report; FindFirst/NextFileNameW (bug:
+ * ERROR_NOT_SUPPORTED): the hard links of a file without the drive */
+static HANDLE open_by_id(HANDLE hint, FILE_ID_TYPE type, const void *id, size_t n, DWORD acc, DWORD share, DWORD flags)
+{
+    FILE_ID_DESCRIPTOR d; memset(&d, 0, sizeof d);
+    d.dwSize = sizeof d; d.Type = type; memcpy(&d.FileId, id, n);
+    return OpenFileById(hint, &d, acc, share, NULL, flags);
+}
+static int test_file_ids(void)
+{
+    int before = rfails;
+    DWORD n;
+    char b[8] = { 0 };
+    CreateDirectoryW(L"fid_d", NULL);
+    HANDLE h = CreateFileW(L"fid_a.bin", GENERIC_READ | GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+    RCHECK(h != INVALID_HANDLE_VALUE && WriteFile(h, "fid", 3, &n, NULL));
+    BY_HANDLE_FILE_INFORMATION bi; FILE_ID_INFO fi;
+    RCHECK(GetFileInformationByHandle(h, &bi) && GetFileInformationByHandleEx(h, FileIdInfo, &fi, sizeof fi));
+    LONGLONG id = (LONGLONG)bi.nFileIndexHigh << 32 | bi.nFileIndexLow;
+    HANDLE dir = CreateFileW(L".", GENERIC_READ, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    RCHECK(dir != INVALID_HANDLE_VALUE);
+    /* by the 64-bit id and by the 128-bit one; the hint is any handle on the volume (a file too) */
+    HANDLE f = open_by_id(dir, FileIdType, &id, 8, GENERIC_READ, 7, 0);
+    RCHECK(f != INVALID_HANDLE_VALUE && ReadFile(f, b, 8, &n, NULL) && n == 3 && !memcmp(b, "fid", 3));
+    BY_HANDLE_FILE_INFORMATION bi2;
+    RCHECK(GetFileInformationByHandle(f, &bi2) && bi2.nFileIndexLow == bi.nFileIndexLow && bi2.nFileIndexHigh == bi.nFileIndexHigh);
+    SetLastError(0);
+    RCHECK(!WriteFile(f, "x", 1, &n, NULL) && GetLastError() == ERROR_ACCESS_DENIED);            /* the access asked for */
+    CloseHandle(f);
+    f = open_by_id(h, ExtendedFileIdType, &fi.FileId, sizeof fi.FileId, GENERIC_READ, 7, 0);
+    RCHECK(f != INVALID_HANDLE_VALUE);
+    CloseHandle(f);
+    /* another directory than the hint's: the drive is searched */
+    HANDLE g = CreateFileW(L"fid_d\\fid_b.bin", GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+    RCHECK(g != INVALID_HANDLE_VALUE && GetFileInformationByHandle(g, &bi2));
+    LONGLONG id2 = (LONGLONG)bi2.nFileIndexHigh << 32 | bi2.nFileIndexLow;
+    CloseHandle(g);
+    HANDLE sub = CreateFileW(L"fid_d", GENERIC_READ, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    f = open_by_id(sub, FileIdType, &id, 8, GENERIC_READ, 7, 0);   /* fid_a.bin is above the hint */
+    RCHECK(f != INVALID_HANDLE_VALUE);
+    CloseHandle(f);
+    f = open_by_id(h, FileIdType, &id2, 8, GENERIC_READ, 7, 0);
+    RCHECK(f != INVALID_HANDLE_VALUE && GetFileInformationByHandle(f, &bi2) && ((LONGLONG)bi2.nFileIndexHigh << 32 | bi2.nFileIndexLow) == id2);
+    CloseHandle(f);
+    /* a directory: only with FILE_FLAG_BACKUP_SEMANTICS */
+    RCHECK(GetFileInformationByHandle(sub, &bi2));
+    LONGLONG did = (LONGLONG)bi2.nFileIndexHigh << 32 | bi2.nFileIndexLow;
+    SetLastError(0);
+    RCHECK(open_by_id(dir, FileIdType, &did, 8, GENERIC_READ, 7, 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+    f = open_by_id(dir, FileIdType, &did, 8, GENERIC_READ, 7, FILE_FLAG_BACKUP_SEMANTICS);
+    RCHECK(f != INVALID_HANDLE_VALUE && GetFileInformationByHandle(f, &bi2) && (bi2.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY));
+    CloseHandle(f);
+    /* the share modes of the other opens apply */
+    HANDLE x = CreateFileW(L"fid_d\\fid_b.bin", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    SetLastError(0);
+    RCHECK(x != INVALID_HANDLE_VALUE && open_by_id(dir, FileIdType, &id2, 8, GENERIC_READ, 7, 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION);
+    CloseHandle(x);
+    /* failures */
+    SetLastError(0);
+    RCHECK(OpenFileById(dir, NULL, GENERIC_READ, 7, NULL, 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    RCHECK(open_by_id(dir, (FILE_ID_TYPE)3, &id, 8, GENERIC_READ, 7, 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    RCHECK(open_by_id((HANDLE)(ULONG_PTR)0xdead0, FileIdType, &id, 8, GENERIC_READ, 7, 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_HANDLE);
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    SetLastError(0);
+    RCHECK(open_by_id(ev, FileIdType, &id, 8, GENERIC_READ, 7, 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_HANDLE);
+    CloseHandle(ev);
+    BYTE oid[16] = { 1 };
+    SetLastError(0);
+    RCHECK(open_by_id(dir, ObjectIdType, oid, 16, GENERIC_READ, 7, 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND);
+    FILE_ID_128 big = fi.FileId; big.Identifier[15] = 1;
+    SetLastError(0);
+    RCHECK(open_by_id(dir, ExtendedFileIdType, &big, sizeof big, GENERIC_READ, 7, 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* hard links: every name of the file on its drive, without the drive */
+    WCHAR full[MAX_PATH], full2[MAX_PATH], name[MAX_PATH];
+    GetFullPathNameW(L"fid_a.bin", MAX_PATH, full, NULL);
+    GetFullPathNameW(L"fid_d\\fid_link.bin", MAX_PATH, full2, NULL);
+    n = MAX_PATH;
+    HANDLE fn = FindFirstFileNameW(L"fid_a.bin", 0, &n, name);
+    RCHECK(fn != INVALID_HANDLE_VALUE && !lstrcmpiW(name, full + 2) && n == wcslen(full + 2) + 1);
+    n = MAX_PATH;
+    SetLastError(0);
+    RCHECK(!FindNextFileNameW(fn, &n, name) && GetLastError() == ERROR_HANDLE_EOF);
+    FindClose(fn);
+    RCHECK(CreateHardLinkW(L"fid_d\\fid_link.bin", L"fid_a.bin", NULL));
+    n = 1;
+    SetLastError(0);
+    RCHECK(FindFirstFileNameW(L"fid_a.bin", 0, &n, name) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_MORE_DATA &&
+           (n == wcslen(full + 2) + 1 || n == wcslen(full2 + 2) + 1));
+    n = MAX_PATH;
+    fn = FindFirstFileNameW(L"fid_d\\fid_link.bin", 0, &n, name);
+    RCHECK(fn != INVALID_HANDLE_VALUE);
+    int seen = !lstrcmpiW(name, full + 2) ? 1 : !lstrcmpiW(name, full2 + 2) ? 2 : 0;
+    n = 1;
+    SetLastError(0);
+    RCHECK(!FindNextFileNameW(fn, &n, name) && GetLastError() == ERROR_MORE_DATA && n > 1);   /* kept for the next call */
+    RCHECK(FindNextFileNameW(fn, &n, name));
+    seen |= !lstrcmpiW(name, full + 2) ? 1 : !lstrcmpiW(name, full2 + 2) ? 2 : 0;
+    RCHECK(seen == 3);
+    n = MAX_PATH;
+    SetLastError(0);
+    RCHECK(!FindNextFileNameW(fn, &n, name) && GetLastError() == ERROR_HANDLE_EOF);
+    SetLastError(0);
+    RCHECK(!FindNextFileNameW(fn, NULL, name) && GetLastError() == ERROR_INVALID_PARAMETER);
+    FindClose(fn);
+    SetLastError(0);
+    RCHECK(FindFirstFileNameW(L"fid_a.bin", 1, &n, name) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    RCHECK(FindFirstFileNameW(L"fid_a.bin", 0, NULL, name) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    RCHECK(FindFirstFileNameW(L"fid_none.bin", 0, &n, name) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND);
+    SetLastError(0);
+    RCHECK(FindFirstFileNameW(L"fid_none\\x.bin", 0, &n, name) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND);
+    SetLastError(0);
+    RCHECK(!FindNextFileNameW((HANDLE)(ULONG_PTR)0xdead0, &n, name) && GetLastError() == ERROR_INVALID_HANDLE);
+    /* a deleted file's id names no file */
+    CloseHandle(h);
+    RCHECK(DeleteFileW(L"fid_a.bin") && DeleteFileW(L"fid_d\\fid_link.bin"));
+    SetLastError(0);
+    RCHECK(open_by_id(dir, FileIdType, &id, 8, GENERIC_READ, 7, 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER);
+    RCHECK(GetProcAddress(GetModuleHandleA("kernelbase.dll"), "OpenFileById") != NULL);
+    CloseHandle(sub); CloseHandle(dir);
+    DeleteFileW(L"fid_d\\fid_b.bin"); RemoveDirectoryW(L"fid_d");
+    return rfails - before;
+}
 /* GetFinalPathNameByHandle (bug: the name at open time, flags ignored), ReOpenFile, SetFileValidData, WinExec
  * (bug: not implemented) */
 static int test_more_file_calls(void)
@@ -2607,6 +2733,7 @@ int main(int argc, char **argv) {
     rf |= test_lock_review_fixes();
     rf |= test_lz();
     rf |= test_more_file_calls();
+    rf |= test_file_ids();
     rf |= test_sync_handle_overlapped_offset();
     rf |= test_set_file_pointer_errors();
     test_share_matrix();

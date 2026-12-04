@@ -3,7 +3,7 @@
  *  - volume enumeration (FindFirst/NextVolume, GetVolumePathNamesForVolumeName) and QueryDosDevice
  *    for Titania's drives (C: is the prefix, Z: the host root);
  *  - the 16-bit-era file calls (_lopen, _lcreat, _lread, _lwrite, _llseek, _lclose; LZ: lzexpand.cpp);
- *  - GetFinalPathNameByHandle(A/W), ReOpenFile, SetFileValidData, WinExec;
+ *  - GetFinalPathNameByHandle(A/W), ReOpenFile, SetFileValidData, WinExec, OpenFileById, FindFirst/NextFileNameW;
  *  - GetProcessIdOfThread, GetSystemWow64Directory2, SetSystemTime/SetLocalTime (the host clock is
  *    not the program's to change: ERROR_PRIVILEGE_NOT_HELD, as for a standard user);
  *  - ntdll: RtlInitString, Rtl(Get|Set)LastWin32Error, RtlGetLastNtStatus, RtlUnicodeToMultiByteSize,
@@ -13,6 +13,7 @@
 #include "titania.h"
 #include "fingerprint.h"
 #include <ctype.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <sys/stat.h>
@@ -397,8 +398,8 @@ tt::Ref data_file(HANDLE h)
     if (!o || o->u.file.fd < 0 || o->u.file.pipe || o->u.file.sock || o->u.file.hid || o->u.file.comm) return tt::Ref();
     return o;
 }
-/* the file's name now (a rename since the open shows), as a Windows path ("C:\..."); empty without one */
-std::string current_win_path(tt_object *o)
+/* the file's host path now (a rename since the open shows); empty without one */
+std::string current_unix_path(tt_object *o)
 {
     char p[48], target[4096];
     snprintf(p, sizeof p, "/proc/self/fd/%d", o->u.file.fd);
@@ -410,6 +411,12 @@ std::string current_win_path(tt_object *o)
     struct stat st;
     if (unix_path.size() > sizeof del - 1 && !unix_path.compare(unix_path.size() - (sizeof del - 1), sizeof del - 1, del) &&
         !fstat(o->u.file.fd, &st) && st.st_nlink == 0) unix_path.resize(unix_path.size() - (sizeof del - 1));
+    return unix_path;
+}
+/* the file's name now, as a Windows path ("C:\..."); empty without one */
+std::string current_win_path(tt_object *o)
+{
+    std::string unix_path = current_unix_path(o);
     if (unix_path.empty()) return std::string();
     char *w = tt_unix_to_win(unix_path.c_str());
     std::string r = w ? w : "";
@@ -516,6 +523,150 @@ static WINAPI BOOL tt_SetFileValidData(HANDLE h, LONGLONG len)
     if (fstat(o->u.file.fd, &st)) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
     if (len <= 0 || len > (LONGLONG)st.st_size) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     return TRUE;
+}
+/* ------------------------------------------------------------------ files by id, hard-link names */
+DWORD tt_path_error(const char *unix_path, int e);   /* file_path.cpp */
+namespace {
+constexpr DWORD ERROR_HANDLE_EOF_ = 38;
+/* the host directory of the drive (volume) a host path lies on: the "C:\" of "C:\dir\file"; empty off the drives */
+std::string volume_root(const char *unix_path)
+{
+    char *w = tt_unix_to_win(unix_path);
+    std::string r;
+    if (w && w[0] && w[1] == ':') {
+        char d[4] = { w[0], ':', '\\', 0 };
+        if (char *u = tt_win_to_unix(d)) { r = u; free(u); }
+    }
+    free(w);
+    return r;
+}
+/* the paths below root (its file system only, links not followed) of the file (dev, ino), breadth-first, at most max.
+ * shortcut: a walk of the volume, as Linux opens by inode only with CAP_DAC_READ_SEARCH (open_by_handle_at) where
+ * NTFS looks the id up; a miss reads every directory of the drive. readdir's d_ino spares a stat per file. */
+void find_inode(const std::string &root, dev_t dev, ino_t ino, size_t max, std::vector<std::string> *out)
+{
+    std::vector<std::string> dirs{ root };
+    for (size_t next = 0; next < dirs.size() && out->size() < max; next++) {
+        std::string d = dirs[next];
+        int fd = open(d.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        DIR *dir = fd >= 0 ? fdopendir(fd) : nullptr;
+        if (!dir) { if (fd >= 0) close(fd); continue; }
+        if (d.back() != '/') d += '/';
+        while (struct dirent *de = readdir(dir)) {
+            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+            if (de->d_ino != ino && de->d_type != DT_DIR && de->d_type != DT_UNKNOWN) continue;
+            struct stat st;
+            if (fstatat(fd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) || st.st_dev != dev) continue;   /* (another mount) */
+            if (st.st_ino == ino) { out->push_back(d + de->d_name); if (out->size() >= max) break; }
+            else if (S_ISDIR(st.st_mode)) dirs.push_back(d + de->d_name);
+        }
+        closedir(dir);
+    }
+}
+}
+/* OpenFileById: the file of a FILE_ID_DESCRIPTOR on the volume of hVolumeHint (any open file or directory there),
+ * opened as CreateFile opens it (OPEN_EXISTING; access, share mode, inheritance and flags alike: a directory needs
+ * FILE_FLAG_BACKUP_SEMANTICS, else ERROR_ACCESS_DENIED). FileIdType and ExtendedFileIdType take the ids
+ * GetFileInformationByHandle(Ex) report (the inode; the upper half of a 128-bit id is 0). An id no file has is
+ * ERROR_INVALID_PARAMETER, as NTFS answers for a file record not in use; host files have no object ids
+ * (ObjectIdType: ERROR_FILE_NOT_FOUND). A bad descriptor or type is ERROR_INVALID_PARAMETER, a hint that is no
+ * file handle ERROR_INVALID_HANDLE. The directory of the hint is searched first, then its drive. */
+static WINAPI HANDLE tt_OpenFileById(HANDLE hint, const void *id, DWORD acc, DWORD share, void *sa, DWORD flags)
+{
+    if (!id) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return INVALID_HANDLE_VALUE; }
+    DWORD type; ULONGLONG lo, hi;   /* FILE_ID_DESCRIPTOR { DWORD dwSize; FILE_ID_TYPE Type; union at 8 } (unaligned: memcpy) */
+    memcpy(&type, (const BYTE *)id + 4, 4); memcpy(&lo, (const BYTE *)id + 8, 8); memcpy(&hi, (const BYTE *)id + 16, 8);
+    if (type > 2 /* ExtendedFileIdType */) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return INVALID_HANDLE_VALUE; }
+    tt::Ref o = data_file(hint);
+    struct stat hs;
+    if (!o || fstat(o->u.file.fd, &hs)) { tt_set_last_error(ERROR_INVALID_HANDLE_); return INVALID_HANDLE_VALUE; }
+    if (type == 1 /* ObjectIdType */) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return INVALID_HANDLE_VALUE; }
+    if ((type == 2 && hi) || (ino_t)lo != lo) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return INVALID_HANDLE_VALUE; }
+    std::string hp = current_unix_path(o.get());
+    std::vector<std::string> found;
+    if (hs.st_ino == lo) found.push_back(hp);
+    else if (!hp.empty()) {
+        if (S_ISDIR(hs.st_mode)) find_inode(hp, hs.st_dev, (ino_t)lo, 1, &found);
+        std::string root = volume_root(hp.c_str());
+        if (found.empty() && !root.empty()) find_inode(root, hs.st_dev, (ino_t)lo, 1, &found);
+    }
+    char *w = found.empty() ? nullptr : tt_unix_to_win(found[0].c_str());
+    if (!w) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return INVALID_HANDLE_VALUE; }
+    WCHAR *ww = tt_u2w(w, -1);
+    free(w);
+    typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+    HANDLE h = ww ? api<cf_t>("kernel32", "CreateFileW")(ww, acc, share, sa, 3 /* OPEN_EXISTING */, flags, nullptr) : INVALID_HANDLE_VALUE;
+    free(ww);
+    if (h == INVALID_HANDLE_VALUE) return h;
+    /* renamed or replaced since the walk: not the file asked for */
+    tt::Ref n = tt::handle(h, TT_OBJ_FILE);
+    struct stat ns;
+    if (!n || fstat(n->u.file.fd, &ns) || ns.st_dev != hs.st_dev || ns.st_ino != (ino_t)lo) {
+        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
+        tt_set_last_error(ERROR_INVALID_PARAMETER_);
+        return INVALID_HANDLE_VALUE;
+    }
+    return h;
+}
+/* FindFirstFileNameW / FindNextFileNameW: the names (hard links) of a file on its volume, without the drive
+ * ("\dir\file"). A buffer too small (in characters, with the terminator) is ERROR_MORE_DATA with the size needed,
+ * and the name stays for the next call; *len is the size used on success. Flags other than 0 are
+ * ERROR_INVALID_PARAMETER; after the last name ERROR_HANDLE_EOF. The handle is a find handle (FindClose) whose
+ * pattern holds the names still to come, each NUL-terminated, an empty one last (no directory: dirpath NULL).
+ * Bug: ERROR_NOT_SUPPORTED. */
+namespace {
+bool take_link_name(char *list, DWORD *len, WCHAR *name)
+{
+    WCHAR *w = tt_u2w(list, -1);
+    if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return false; }
+    DWORD need = (DWORD)tt_wcslen(w) + 1;
+    if (*len < need || !name) { free(w); *len = need; tt_set_last_error(ERROR_MORE_DATA_); return false; }
+    memcpy(name, w, need * sizeof(WCHAR));
+    free(w);
+    *len = need;
+    size_t l = strlen(list) + 1, rest = l;
+    while (list[rest]) rest += strlen(list + rest) + 1;
+    memmove(list, list + l, rest + 1 - l);
+    return true;
+}
+}
+static WINAPI HANDLE tt_FindFirstFileNameW(const WCHAR *f, DWORD flags, DWORD *len, WCHAR *name)
+{
+    if (flags || !f || !len) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return INVALID_HANDLE_VALUE; }
+    char *u = tt_win_to_unix(tt::U8(f));
+    struct stat st;
+    if (!u || stat(u, &st)) { DWORD e = u ? tt_path_error(u, errno) : ERROR_NOT_ENOUGH_MEMORY_; free(u); tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
+    std::vector<std::string> paths;
+    if (!S_ISDIR(st.st_mode) && st.st_nlink > 1) {   /* (a directory's link count counts its subdirectories) */
+        std::string root = volume_root(u);
+        if (!root.empty()) find_inode(root, st.st_dev, st.st_ino, st.st_nlink, &paths);
+    }
+    if (paths.empty()) paths.push_back(u);
+    free(u);
+    std::string list;
+    for (const std::string &p : paths) {
+        char *w = tt_unix_to_win(p.c_str());
+        if (w && w[0] && w[1] == ':') { list.append(w[2] ? w + 2 : "\\"); list += '\0'; }
+        free(w);
+    }
+    if (list.empty()) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return INVALID_HANDLE_VALUE; }   /* not on a drive */
+    char *l = (char *)malloc(list.size() + 1);
+    if (!l) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return INVALID_HANDLE_VALUE; }
+    memcpy(l, list.data(), list.size()); l[list.size()] = 0;
+    if (!take_link_name(l, len, name)) { free(l); return INVALID_HANDLE_VALUE; }
+    tt_object *o = tt_object_new(TT_OBJ_FIND);
+    o->u.find.pattern = l;
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return INVALID_HANDLE_VALUE; }
+    return h;
+}
+static WINAPI BOOL tt_FindNextFileNameW(HANDLE h, DWORD *len, WCHAR *name)
+{
+    tt::Ref o = tt::handle(h, TT_OBJ_FIND);
+    if (!o || o->u.find.dirpath || !o->u.find.pattern) { tt_set_last_error(ERROR_INVALID_HANDLE_); return FALSE; }
+    if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!o->u.find.pattern[0]) { tt_set_last_error(ERROR_HANDLE_EOF_); return FALSE; }
+    return take_link_name(o->u.find.pattern, len, name);
 }
 /* WinExec: CreateProcess with the show command; 33 on success, else the error (below 32), as Windows */
 static WINAPI UINT tt_WinExec(const char *cmd, UINT show)
@@ -771,7 +922,7 @@ static WINAPI void tt_FatalAppExitA(UINT action, const char *msg)
 }
 
 TT_EXPORTS("kernel32", kernel32_more_files, TT_X(GetFinalPathNameByHandleW), TT_X(GetFinalPathNameByHandleA), TT_X(ReOpenFile),
-    TT_X(SetFileValidData), TT_X(WinExec))
+    TT_X(SetFileValidData), TT_X(WinExec), TT_X(OpenFileById), TT_X(FindFirstFileNameW), TT_X(FindNextFileNameW))
 
 TT_EXPORTS("kernel32", kernel32_more,
     TT_X(FindFirstVolumeW), TT_X(FindNextVolumeW), TT_X(FindVolumeClose), TT_X(FindFirstVolumeA), TT_X(FindNextVolumeA),
