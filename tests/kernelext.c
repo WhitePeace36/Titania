@@ -2767,6 +2767,38 @@ static void CALLBACK tpw_wait_cb(PTP_CALLBACK_INSTANCE i, void *c, PTP_WORK w)
     tpw_waited = WaitForSingleObject((HANDLE)c, 3000) == WAIT_OBJECT_0 ? 1 : 2;
 }
 static void CALLBACK tpw_nop_cb(PTP_CALLBACK_INSTANCE i, void *c, PTP_WORK w) { (void)i; (void)c; (void)w; }
+/* SetThreadpoolStackInformation: was ignored; the workers it starts get the reservation, Query reads it back */
+static volatile ULONG_PTR tps_stack;
+static void CALLBACK tps_cb(PTP_CALLBACK_INSTANCE i, void *c, PTP_WORK w)
+{
+    (void)i; (void)c; (void)w;
+    ULONG_PTR lo, hi; GetCurrentThreadStackLimits(&lo, &hi); tps_stack = hi - lo;
+}
+static void test_tp_stack_information(void)
+{
+    PTP_POOL p = CreateThreadpool(NULL);
+    CHECK(p != NULL);
+    if (!p) return;
+    TP_POOL_STACK_INFORMATION si = { 1, 1 };
+    const BYTE *mb = (const BYTE *)GetModuleHandleW(NULL);
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(mb + ((const IMAGE_DOS_HEADER *)mb)->e_lfanew);
+    CHECK(QueryThreadpoolStackInformation(p, &si));
+    CHECK(si.StackReserve == nt->OptionalHeader.SizeOfStackReserve && si.StackCommit == nt->OptionalHeader.SizeOfStackCommit);
+    si.StackReserve = 24u << 20; si.StackCommit = 64 << 10;
+    CHECK(SetThreadpoolStackInformation(p, &si));
+    TP_POOL_STACK_INFORMATION back = { 0, 0 };
+    CHECK(QueryThreadpoolStackInformation(p, &back) && back.StackReserve == 24u << 20 && back.StackCommit == 64 << 10);
+    SetLastError(0xdeadbeef); CHECK(!SetThreadpoolStackInformation(p, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!QueryThreadpoolStackInformation(p, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    TP_CALLBACK_ENVIRON e; InitializeThreadpoolEnvironment(&e); SetThreadpoolCallbackPool(&e, p);
+    PTP_WORK w = CreateThreadpoolWork(tps_cb, NULL, &e);
+    tps_stack = 0;
+    SubmitThreadpoolWork(w); WaitForThreadpoolWorkCallbacks(w, FALSE);
+    CHECK(tps_stack >= (24u << 20) - 65536);   /* (the guard pages may come off the top) */
+    CloseThreadpoolWork(w);
+    CloseThreadpool(p);
+}
+
 static void test_tp_worker_per_job(void)
 {
     PTP_POOL p = CreateThreadpool(NULL);
@@ -5050,6 +5082,7 @@ int main(int argc, char **argv)
     test_tp_close_async();
     test_tp_private_pools();
     test_tp_worker_per_job();
+    test_tp_stack_information();
 
     /* CRT directory enumeration, links */
     CreateDirectoryA("ke_dir", NULL);

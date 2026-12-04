@@ -52,6 +52,7 @@ struct tp_pool {
     DWORD max = 512, min = 0;   /* Windows' defaults for a new pool */
     int64_t grown_ns = 0;       /* when the injector last added a worker */
     bool closed = false, is_default = false;
+    SIZE_T stack_reserve = 0, stack_commit = 0;   /* SetThreadpoolStackInformation; from the program image at first */
 };
 
 /* every pool object counts queued and running callbacks so the WaitFor*Callbacks calls work */
@@ -206,8 +207,11 @@ void start_workers(tp_pool *p, int n)
 {
     static CreateThread_fn ct = k32<CreateThread_fn>("CreateThread");
     static Handle_fn ch = k32<Handle_fn>("CloseHandle");
+    pthread_mutex_lock(&q_lock);
+    SIZE_T stack = p->stack_reserve > p->stack_commit ? p->stack_reserve : p->stack_commit;
+    pthread_mutex_unlock(&q_lock);
     for (int i = 0; i < n; i++) {
-        HANDLE h = ct(nullptr, 0, worker_main, p, 0, nullptr);
+        HANDLE h = ct(nullptr, stack, worker_main, p, stack ? 0x10000 /* STACK_SIZE_PARAM_IS_A_RESERVATION */ : 0, nullptr);
         if (h) ch(h); else { pthread_mutex_lock(&q_lock); p->workers--; pool_unref_locked(p); pthread_mutex_unlock(&q_lock); }
     }
 }
@@ -997,6 +1001,12 @@ static WINAPI tp_pool *tt_CreateThreadpool(void *reserved)
 {
     (void)reserved;
     tp_pool *p = new tp_pool();
+    if (tt_main_module && tt_main_module->base) {   /* a new pool's workers get the program's stack sizes, as threads do */
+        const uint8_t *mb = (const uint8_t *)tt_main_module->base, *oh = mb + *(const uint32_t *)(mb + 0x3C) + 24;
+        bool pe64 = *(const uint16_t *)oh == 0x20B;
+        p->stack_reserve = pe64 ? (SIZE_T)*(const uint64_t *)(oh + 72) : *(const uint32_t *)(oh + 72);
+        p->stack_commit = pe64 ? (SIZE_T)*(const uint64_t *)(oh + 80) : *(const uint32_t *)(oh + 76);
+    }
     pthread_mutex_lock(&q_lock);
     if (!live_pools) live_pools = new std::vector<tp_pool *>();
     live_pools->push_back(p);
@@ -1050,7 +1060,23 @@ static WINAPI BOOL tt_SetThreadpoolThreadMinimum(tp_pool *p, DWORD n)
     pthread_mutex_unlock(&q_lock);
     return ok;
 }
-static WINAPI BOOL tt_SetThreadpoolStackInformation(tp_pool *p, void *info) { (void)p; (void)info; return TRUE; }
+/* TP_POOL_STACK_INFORMATION { StackReserve, StackCommit }: the stacks of the workers started from now on */
+static WINAPI BOOL tt_SetThreadpoolStackInformation(tp_pool *p, const SIZE_T *info)
+{
+    if (!p || !info) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    pthread_mutex_lock(&q_lock);
+    p->stack_reserve = info[0]; p->stack_commit = info[1];
+    pthread_mutex_unlock(&q_lock);
+    return TRUE;
+}
+static WINAPI BOOL tt_QueryThreadpoolStackInformation(tp_pool *p, SIZE_T *info)
+{
+    if (!p || !info) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    pthread_mutex_lock(&q_lock);
+    info[0] = p->stack_reserve; info[1] = p->stack_commit;
+    pthread_mutex_unlock(&q_lock);
+    return TRUE;
+}
 static WINAPI cleanup_group *tt_CreateThreadpoolCleanupGroup(void) { return new cleanup_group(); }
 static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL cancel, void *ctx)
 {
@@ -1332,7 +1358,7 @@ TT_EXPORTS("kernel32", threadpool,
     TT_X(CreateThreadpoolTimer), TT_X(SetThreadpoolTimer), TT_X(SetThreadpoolTimerEx), TT_X(IsThreadpoolTimerSet),
     TT_X(WaitForThreadpoolTimerCallbacks), TT_X(CloseThreadpoolTimer), TT_X(CreateThreadpoolWait), TT_X(SetThreadpoolWait),
     TT_X(SetThreadpoolWaitEx), TT_X(WaitForThreadpoolWaitCallbacks), TT_X(CloseThreadpoolWait), TT_X(CreateThreadpool),
-    TT_X(CloseThreadpool), TT_X(SetThreadpoolThreadMaximum), TT_X(SetThreadpoolThreadMinimum), TT_X(SetThreadpoolStackInformation),
+    TT_X(CloseThreadpool), TT_X(SetThreadpoolThreadMaximum), TT_X(SetThreadpoolThreadMinimum), TT_X(SetThreadpoolStackInformation), TT_X(QueryThreadpoolStackInformation),
     TT_X(CreateThreadpoolCleanupGroup), TT_X(CloseThreadpoolCleanupGroupMembers), TT_X(CloseThreadpoolCleanupGroup),
     TT_X(CreateTimerQueue), TT_X(CreateTimerQueueTimer), TT_X(ChangeTimerQueueTimer), TT_X(DeleteTimerQueueTimer),
     TT_X(DeleteTimerQueueEx), TT_X(DeleteTimerQueue), TT_X(RegisterWaitForSingleObject), TT_X(UnregisterWaitEx), TT_X(UnregisterWait),
