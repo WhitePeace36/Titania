@@ -979,6 +979,31 @@ static void test_winusb(void)
     CHECK(!pWinUsb_GetDescriptor(ih, 1, 0, 0, buf, sizeof buf, &got) && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0xdeadbeef);
     CHECK(!pWinUsb_AbortPipe(ih, 0x81) && GetLastError() == ERROR_INVALID_HANDLE);
+    {   /* every other call on an interface handle fails the same way and writes nothing */
+        WINUSB_INTERFACE_HANDLE assoc = (WINUSB_INTERFACE_HANDLE)0x5678;
+        USB_INTERFACE_DESCRIPTOR ifd; WINUSB_PIPE_INFORMATION pi; UCHAR alt = 0x77; ULONG len = sizeof buf; OVERLAPPED ov = { 0 }; DWORD n = 0xdead;
+        memset(&ifd, 0x55, sizeof ifd);
+        BOOL r[16]; DWORD e[16]; int k = 0;
+#define WU_FAILS(call) (SetLastError(0xdeadbeef), r[k] = call, e[k++] = GetLastError())
+        WU_FAILS(pWinUsb_Free(ih));
+        WU_FAILS(pWinUsb_FlushPipe(ih, 0x81));
+        WU_FAILS(pWinUsb_ResetPipe(ih, 0x81));
+        WU_FAILS(pWinUsb_GetAssociatedInterface(ih, 0, &assoc));
+        WU_FAILS(pWinUsb_GetCurrentAlternateSetting(ih, &alt));
+        WU_FAILS(pWinUsb_SetCurrentAlternateSetting(ih, 1));
+        WU_FAILS(pWinUsb_GetOverlappedResult(ih, &ov, &n, FALSE));
+        WU_FAILS(pWinUsb_GetPipePolicy(ih, 0x81, 1 /* SHORT_PACKET_TERMINATE */, &len, buf));
+        WU_FAILS(pWinUsb_SetPipePolicy(ih, 0x81, 1, 1, buf));
+        WU_FAILS(pWinUsb_GetPowerPolicy(ih, 0x81 /* AUTO_SUSPEND */, &len, buf));
+        WU_FAILS(pWinUsb_SetPowerPolicy(ih, 0x81, 1, buf));
+        WU_FAILS(pWinUsb_QueryDeviceInformation(ih, 1 /* DEVICE_SPEED */, &len, buf));
+        WU_FAILS(pWinUsb_QueryInterfaceSettings(ih, 0, &ifd));
+        WU_FAILS(pWinUsb_QueryPipe(ih, 0, 0, &pi));
+        WU_FAILS(pWinUsb_WritePipe(ih, 0x01, buf, 8, &got, NULL));
+#undef WU_FAILS
+        for (int i = 0; i < k; i++) CHECK(!r[i] && e[i] == ERROR_INVALID_HANDLE);
+        CHECK(assoc == (WINUSB_INTERFACE_HANDLE)0x5678 && alt == 0x77 && n == 0xdead && len == sizeof buf && ifd.bLength == 0x55 && got == 0xdead);
+    }
 
     /* the descriptor parsers: configuration 1 with interface 0 (HID, alt 0 and 1) and interface 1 (vendor) */
     static const BYTE cd[] = {
