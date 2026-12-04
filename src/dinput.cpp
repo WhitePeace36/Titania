@@ -250,6 +250,7 @@ struct dobj {
     LONG lmin = 0, lmax = 65535; DWORD dead = 0, sat = 10000; UINT_PTR appdata = 0;
     int raw_min = 0, raw_max = 0;
     int ofs = -1;                             /* offset in the current data format */
+    bool ov_moved = false;                    /* axis/POV moved while the Steam overlay held its events back */
 };
 DWORD instance_of(DWORD type) { return (type >> 8) & 0xFFFF; }
 
@@ -371,6 +372,7 @@ struct Device {
     DWORD coop = DISCL_NONEXCLUSIVE | DISCL_BACKGROUND;
     HWND hwnd = nullptr;
     tt_object *notify = nullptr;
+    uint32_t overlay_seen = __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED) & ~1u;   /* last closed generation */
     int hat[4][2] = {};                       /* joystick hats: x, y in -1..1 */
     /* force feedback */
     DWORD ff_gain = 10000; bool autocenter = true; bool actuators = true; bool paused = false;
@@ -385,6 +387,9 @@ struct Device {
     LONG scale_axis(const dobj &o, int raw) const;
     DWORD pov_value(int i) const;
     void put(int obj, DWORD value, bool rel_delta);     /* di_lock held */
+    void queue_put(const dobj &o, DWORD value);
+    bool overlay_open();
+    void overlay_closed_locked();
     void signal_locked();
     bool foreground_ok() const { return !(coop & DISCL_FOREGROUND) || tt_user_active_window() == hwnd; }
     void sync_state_locked();
@@ -483,12 +488,42 @@ void Device::signal_locked()
     if (!notify) return;
     tt_event_set(notify);
 }
+void Device::queue_put(const dobj &o, DWORD value)
+{
+    if (queue.size() >= buffer_size) { queue.erase(queue.begin()); overflow = true; }
+    queue.push_back({ (DWORD)o.ofs, value, now_ms(), g_seq++, o.appdata });
+}
+/* the overlay closed: queue the current value of the axes and POVs that moved while it held their events back, so a
+ * buffered reader does not keep a stick or hat off-centre (di_lock held) */
+__attribute__((noinline, cold)) void Device::overlay_closed_locked()
+{
+    bool any = false;
+    for (dobj &o : objs) {
+        if (!o.ov_moved) continue;
+        o.ov_moved = false;
+        if (o.ofs < 0 || !buffer_size) continue;
+        queue_put(o, *(DWORD *)&state[(size_t)o.ofs]);
+        any = true;
+    }
+    if (any) signal_locked();
+}
+/* Steam overlay open (tt_steam_overlay_gen odd)? The first call after it closed catches the buffer up (di_lock held).
+ * Closed and caught up: one relaxed load and a compare. */
+inline bool Device::overlay_open()
+{
+    uint32_t g = __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED);
+    if (__builtin_expect(g == overlay_seen, 1)) return false;
+    if (g & 1) return true;
+    overlay_seen = g;
+    overlay_closed_locked();
+    return false;
+}
 /* an object changed: update the formatted state and the buffer; di_lock held */
 void Device::put(int obj, DWORD value, bool rel_delta)
 {
     dobj &o = objs[(size_t)obj];
     if (o.ofs < 0) return;
-    bool overlay = __builtin_expect(__atomic_load_n(&tt_steam_overlay_active, __ATOMIC_RELAXED) != 0, 0);
+    bool overlay = overlay_open();
     bool button = !(o.type & (DIDFT_AXIS | DIDFT_POV));
     /* Steam overlay: presses go to the overlay; releases of keys/buttons the game saw down still reach it (no stuck keys) */
     if (overlay && button && ((value & 0x80) || !state[(size_t)o.ofs])) return;
@@ -499,11 +534,8 @@ void Device::put(int obj, DWORD value, bool rel_delta)
         else *slot = (LONG)value;
     } else if (o.type & DIDFT_POV) *(DWORD *)&state[(size_t)o.ofs] = value;
     else state[(size_t)o.ofs] = (BYTE)value;
-    if (overlay && !button) return;
-    if (buffer_size) {
-        if (queue.size() >= buffer_size) { queue.erase(queue.begin()); overflow = true; }
-        queue.push_back({ (DWORD)o.ofs, stored, now_ms(), g_seq++, o.appdata });
-    }
+    if (overlay && !button) { if (!rel_delta) o.ov_moved = true; return; }   /* queued when the overlay closes */
+    if (buffer_size) queue_put(o, stored);
     signal_locked();
 }
 /* neutral device state reported while the Steam overlay is active: zeroed keys/buttons/mouse, centred joystick axes and POVs */
@@ -995,7 +1027,7 @@ public:
         if (!hr && !data) hr = E_POINTER_;
         if (!hr && size != dv->data_size) hr = DIERR_INVALIDPARAM;
         if (!hr) {
-            if (__builtin_expect(__atomic_load_n(&tt_steam_overlay_active, __ATOMIC_RELAXED) != 0, 0)) {
+            if (__builtin_expect(dv->overlay_open(), 0)) {
                 dv->fill_neutral_state(data, size);
             } else {
                 memcpy(data, dv->state.data(), size);
@@ -1016,6 +1048,7 @@ public:
         HRESULT hr = dv->check_input_lost();
         if (!hr && !dv->buffer_size) hr = DIERR_NOTBUFFERED;
         if (!hr) {
+            (void)dv->overlay_open();
             size_t n = dv->queue.size();
             if (out) {
                 n = n < *inout ? n : *inout;

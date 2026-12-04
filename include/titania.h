@@ -793,7 +793,7 @@ void tt_obj_wake_locked(tt_object *o);
 void tt_event_set(tt_object *o);              /* SetEvent: any thread, local or shared */
 void tt_event_reset(tt_object *o);            /* ResetEvent: any thread */
 bool tt_event_op_prev(tt_object *o, int op);  /* NtSet/Reset/PulseEvent (op 0/1/2): the state before */
-extern uint8_t tt_steam_overlay_active;       /* 1 while __wine_steamclient_GameOverlayActivated is signaled (sync.cpp) */
+extern uint32_t tt_steam_overlay_gen;         /* odd while __wine_steamclient_GameOverlayActivated is signaled, +1 per open/close (sync.cpp) */
 void tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg);   /* native threads too */
 /* No-suspend regions. SuspendThread (and TerminateThread, which stops its target first) does not stop a
  * thread while it holds one of Titania's own locks: a thread parked for good, or killed, inside the handle

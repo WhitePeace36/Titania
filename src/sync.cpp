@@ -417,10 +417,17 @@ static std::unordered_map<std::string, tt_object *> named_index;
 static pthread_mutex_t named_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Proton's lsteamclient signals the named manual-reset event "__wine_steamclient_GameOverlayActivated" while
- * the Steam overlay is open; builtin xinput and dinput test this single byte with a relaxed atomic load
- * (zero lock / syscall cost on input hot paths). Maintained under named_lock (registration) and plock (state). */
-uint8_t tt_steam_overlay_active;
+ * the Steam overlay is open; builtin xinput and dinput test this counter with a relaxed atomic load
+ * (zero lock / syscall cost on input hot paths). It is odd while open and grows at each open and close, so input
+ * can tell a transition happened (catch-up events, packet numbers, motors). Changed under named_lock
+ * (registration) or plock (state), hence the compare-exchange. */
+uint32_t tt_steam_overlay_gen;
 static tt_object *steam_overlay_ev;
+static inline void overlay_set(bool on)
+{
+    uint32_t g = __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED);
+    while ((g & 1) != on && !__atomic_compare_exchange_n(&tt_steam_overlay_gen, &g, g + 1, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+}
 static bool is_steam_overlay_event(const tt_object *o)
 {
     if (!o || o->type != TT_OBJ_EVENT || !o->name) return false;
@@ -433,7 +440,7 @@ static bool is_steam_overlay_event(const tt_object *o)
 static inline __attribute__((always_inline)) void overlay_sync(const tt_object *o, bool sig)
 {
     if (__builtin_expect(o == __atomic_load_n(&steam_overlay_ev, __ATOMIC_RELAXED), 0))
-        __atomic_store_n(&tt_steam_overlay_active, sig ? 1 : 0, __ATOMIC_RELEASE);
+        overlay_set(sig);
 }
 
 void tt_named_register(tt_object *o)
@@ -443,7 +450,7 @@ void tt_named_register(tt_object *o)
     auto [it, added] = named_index.emplace(o->name, o);   /* the first object of a name stays the one found */
     if (added && is_steam_overlay_event(o)) {
         __atomic_store_n(&steam_overlay_ev, o, __ATOMIC_RELEASE);
-        __atomic_store_n(&tt_steam_overlay_active, __atomic_load_n(&tt_evs(o)->signaled, __ATOMIC_ACQUIRE) ? 1 : 0, __ATOMIC_RELEASE);
+        overlay_set(__atomic_load_n(&tt_evs(o)->signaled, __ATOMIC_ACQUIRE));
     }
     pthread_mutex_unlock(&named_lock);
 }
@@ -454,7 +461,7 @@ static void named_unregister(tt_object *o)
     if (it != named_index.end() && it->second == o) named_index.erase(it);
     if (o == __atomic_load_n(&steam_overlay_ev, __ATOMIC_RELAXED)) {
         __atomic_store_n(&steam_overlay_ev, NULL, __ATOMIC_RELEASE);
-        __atomic_store_n(&tt_steam_overlay_active, 0, __ATOMIC_RELEASE);
+        overlay_set(false);
     }
     pthread_mutex_unlock(&named_lock);
 }
@@ -481,7 +488,7 @@ tt_object *tt_named_insert(tt_object *o)
     if (added) {
         if (is_steam_overlay_event(o)) {
             __atomic_store_n(&steam_overlay_ev, o, __ATOMIC_RELEASE);
-            __atomic_store_n(&tt_steam_overlay_active, __atomic_load_n(&tt_evs(o)->signaled, __ATOMIC_ACQUIRE) ? 1 : 0, __ATOMIC_RELEASE);
+            overlay_set(__atomic_load_n(&tt_evs(o)->signaled, __ATOMIC_ACQUIRE));
         }
         return NULL;
     }
@@ -492,7 +499,7 @@ tt_object *tt_named_insert(tt_object *o)
     it->second = o;   /* the old one is being destroyed (its unregister skips an entry that is no longer its own) */
     if (is_steam_overlay_event(o)) {
         __atomic_store_n(&steam_overlay_ev, o, __ATOMIC_RELEASE);
-        __atomic_store_n(&tt_steam_overlay_active, __atomic_load_n(&tt_evs(o)->signaled, __ATOMIC_ACQUIRE) ? 1 : 0, __ATOMIC_RELEASE);
+        overlay_set(__atomic_load_n(&tt_evs(o)->signaled, __ATOMIC_ACQUIRE));
     }
     return NULL;
 }

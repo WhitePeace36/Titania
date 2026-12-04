@@ -30,6 +30,22 @@ static LRESULT CALLBACK devproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 }
 static void pump_dev(void) { MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m); }
 
+/* pad 0's motor writes (fake_pad.py's event7.ff in TITANIA_INPUT_DIR): wait up to 2 s for the last one to be want */
+static char ff_path[MAX_PATH];
+static int last_rumble_is(const char *want)
+{
+    char buf[65536], *last = NULL;
+    for (DWORD t0 = GetTickCount(); GetTickCount() - t0 < 2000; Sleep(10)) {
+        FILE *fp = fopen(ff_path, "r"); size_t k = 0;
+        if (fp) { k = fread(buf, 1, sizeof buf - 1, fp); fclose(fp); }
+        buf[k] = 0; last = NULL;
+        for (char *p = buf; (p = strstr(p, "rumble ")); p++) last = p;
+        if (last && !strncmp(last, want, strlen(want)) && last[strlen(want)] == '\n') return 1;
+    }
+    printf("  last motor write: %.24s, not %s\n", last ? last : "none", want);
+    return 0;
+}
+
 /* XInputGetCapabilitiesEx (#108): XINPUT_CAPABILITIES followed by vendor/product/revision */
 typedef struct { XINPUT_CAPABILITIES Capabilities; WORD VendorId, ProductId, VersionNumber, unk1; DWORD unk2; } caps_ex;
 typedef DWORD (WINAPI *get_caps_ex_fn)(DWORD, DWORD, DWORD, caps_ex *);
@@ -106,6 +122,9 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "uinput")) return uinput_check();
     CHECK(get_state_ex != NULL, "XInputGetStateEx (ordinal 100)");
     if (!get_state_ex) { printf("XINPUT FAIL\n"); return 1; }
+    const char *idir = getenv("TITANIA_INPUT_DIR");
+    snprintf(ff_path, sizeof ff_path, "Z:%s/event7.ff", idir ? idir : "");
+    for (char *c = ff_path; *c; c++) if (*c == '/') *c = '\\';
     XINPUT_STATE st = { 0 };
     CHECK(XInputGetState(4, &st) == ERROR_BAD_ARGUMENTS, "index 4");
     CHECK(XInputGetState(0, &st) == ERROR_DEVICE_NOT_CONNECTED, "no pad yet");
@@ -192,7 +211,16 @@ int main(int argc, char **argv) {
         XINPUT_STATE os = { 0 };
         CHECK(XInputGetState(1, &os) == 0 && os.Gamepad.wButtons == XINPUT_GAMEPAD_Y, "overlay unsignaled: Y still seen");
         while (XInputGetKeystroke(XUSER_INDEX_ANY, 0, &ks) == 0) {}
+        /* vibration that runs when the overlay opens stops, and comes back when it closes; the packet number changes
+         * at both (review 274 Lows 2, 3) */
+        XINPUT_VIBRATION pre = { 30000, 10000 };
+        CHECK(XInputSetState(0, &pre) == 0 && last_rumble_is("rumble 30000 10000"), "rumble before the overlay");
+        DWORD pk_before = os.dwPacketNumber;
         CHECK(SetEvent(ov), "signal overlay");
+        CHECK(last_rumble_is("rumble 0 0"), "overlay opened: running motors stopped");
+        memset(&os, 0xcc, sizeof os);
+        CHECK(XInputGetState(1, &os) == 0 && os.dwPacketNumber != pk_before, "overlay opened: new packet number (%lu, was %lu)", os.dwPacketNumber, pk_before);
+        DWORD pk_open = os.dwPacketNumber;
         memset(&os, 0xcc, sizeof os);
         CHECK(XInputGetState(1, &os) == 0 && os.dwPacketNumber != 0xcccccccc && os.Gamepad.wButtons == 0 && os.Gamepad.sThumbLX == 0 && os.Gamepad.bLeftTrigger == 0,
               "overlay active: XInputGetState pad 1 zeroed");
@@ -203,13 +231,18 @@ int main(int argc, char **argv) {
         CHECK(XInputGetState(3, &os) == ERROR_DEVICE_NOT_CONNECTED, "overlay active: empty slot still disconnected");
         CHECK(XInputGetState(4, &os) == ERROR_BAD_ARGUMENTS, "overlay active: invalid slot still rejected");
         CHECK(XInputGetKeystroke(1, 0, &ks) == ERROR_EMPTY, "overlay active: keystroke empty");
-        XINPUT_VIBRATION ov_vib = { 40000, 20000 };
+        XINPUT_VIBRATION ov_vib = { 35000, 15000 };   /* not the 40000/20000 fake_pad.py answers */
         CHECK(XInputSetState(0, &ov_vib) == 0, "overlay active: XInputSetState succeeds");
         CHECK(XInputSetState(3, &ov_vib) == ERROR_DEVICE_NOT_CONNECTED, "overlay active: XInputSetState empty slot");
         CHECK(XInputSetState(4, &ov_vib) == ERROR_BAD_ARGUMENTS, "overlay active: XInputSetState invalid slot");
-        Sleep(120);   /* fake_pad polls event7.ff every 50 ms; if rumble leaked through, pad 1 switches from Y to START */
+        Sleep(120);   /* time for a leaked motor write to show in event7.ff */
+        CHECK(last_rumble_is("rumble 0 0"), "overlay active: XInputSetState leaves the motors off");
         CHECK(ResetEvent(ov), "reset overlay");
-        CHECK(XInputGetState(1, &os) == 0 && os.Gamepad.wButtons == XINPUT_GAMEPAD_Y, "overlay reset: Y restored and rumble was suppressed");
+        CHECK(XInputGetState(1, &os) == 0 && os.Gamepad.wButtons == XINPUT_GAMEPAD_Y && os.dwPacketNumber > pk_open,
+              "overlay reset: Y restored, packet number moved on (%lu, was %lu)", os.dwPacketNumber, pk_open);
+        CHECK(last_rumble_is("rumble 35000 15000"), "overlay closed: the game's last vibration again");
+        XINPUT_VIBRATION stop = { 0, 0 };
+        XInputSetState(0, &stop);
         CloseHandle(ov);
         /* initial-signaled event gates immediately, and closing the last handle clears the gate */
         ov = CreateEventA(NULL, TRUE, TRUE, "__wine_steamclient_GameOverlayActivated");

@@ -126,6 +126,7 @@ struct {
     std::vector<Pad *> pads;
     Pad *slot[4] = {};
     bool enabled = true;
+    uint32_t overlay_seen = 0;   /* tt_steam_overlay_gen the motors follow (input thread) */
     std::vector<XINPUT_KEYSTROKE> keyq[4];
     bool xinput_off = false;         /* TITANIA_XINPUT=0: XInput sees no pads; DirectInput still does */
     uint32_t next_id = 0;
@@ -244,7 +245,7 @@ void commit(Pad &p)
     if (p.hat_y > 0) n.wButtons |= DPAD_DOWN;
     if (!memcmp(&n, &p.cur, sizeof n) && p.guide == p.guide_pend) return;
     if (p.slot >= 0) {   /* XInputGetKeystroke events; Steam overlay: presses go to it, releases of reported presses still come */
-        bool overlay = __atomic_load_n(&tt_steam_overlay_active, __ATOMIC_RELAXED);
+        bool overlay = __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED) & 1;
         WORD now = (WORD)((n.wButtons & ~0x0C00) | (n.bLeftTrigger > TRIGGER_THRESHOLD ? 0x0400 : 0) | (n.bRightTrigger > TRIGGER_THRESHOLD ? 0x0800 : 0));
         WORD diff = now ^ p.ks_down;
         if (overlay) diff &= p.ks_down;
@@ -295,7 +296,8 @@ void send_rumble(Pad &p, WORD strong, WORD weak)
  * EVIOCSFF calls and output reports for a game that sets the motors every frame) */
 void rumble(Pad &p, bool xinput = true)
 {
-    bool on = xi.enabled || !xinput;   /* XInputEnable(FALSE) only silences XInput's own requests */
+    /* XInputEnable(FALSE) and the Steam overlay only silence XInput's own requests; the game's value stays in p.vib */
+    bool on = !xinput || (xi.enabled && !(__atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED) & 1));
     WORD strong = on ? p.vib.wLeftMotorSpeed : 0, weak = on ? p.vib.wRightMotorSpeed : 0;
     if (p.ff_sent && strong == p.ff_s && weak == p.ff_w) { p.ff_pend = false; return; }
     if (p.ff_sent && now_ms() - p.ff_sent_at < RUMBLE_MIN_MS) {
@@ -491,6 +493,9 @@ void *input_thread(void *)
         /* keep vibration going: effects are uploaded with a 65 s duration; send the coalesced rumble values due */
         UINT64 now = now_ms();
         int wait_ms = 250;
+        /* the Steam overlay opened or closed (seen within one wait): motors off, or the game's vibration again */
+        uint32_t ov = __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED);
+        if (ov != xi.overlay_seen) { xi.overlay_seen = ov; for (Pad *p : xi.pads) rumble(*p); }
         for (Pad *p : xi.pads) {
             if (p->ff_pend) {
                 if (now - p->ff_sent_at >= RUMBLE_MIN_MS) send_rumble(*p, p->ff_ps, p->ff_pw);
@@ -610,12 +615,14 @@ WINAPI __attribute__((noinline, cold)) DWORD state_locked(DWORD i, XINPUT_STATE 
     Snap c = snap[i];
     pthread_mutex_unlock(&xi.lock);
     if (!c.connected) return ERROR_DEVICE_NOT_CONNECTED;
-    if (__builtin_expect(__atomic_load_n(&tt_steam_overlay_active, __ATOMIC_RELAXED) != 0, 0)) {
-        s->dwPacketNumber = c.packet;
+    /* the overlay's opens and closes count as packets: a game that skips unchanged packets sees the neutral pad */
+    uint32_t ov = __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED);
+    if (__builtin_expect(ov & 1, 0)) {
+        s->dwPacketNumber = c.packet + ov;
         s->Gamepad = {};
         return 0;
     }
-    s->dwPacketNumber = c.packet;
+    s->dwPacketNumber = c.packet + ov;
     s->Gamepad = c.pad;
     if (ex && c.guide) s->Gamepad.wButtons |= GUIDE;
     return 0;
@@ -641,12 +648,14 @@ inline __attribute__((always_inline)) DWORD get_state(DWORD i, XINPUT_STATE *s, 
         __builtin_ia32_pause();
     }
     if (!c.connected) return ERROR_DEVICE_NOT_CONNECTED;
-    if (__builtin_expect(__atomic_load_n(&tt_steam_overlay_active, __ATOMIC_RELAXED) != 0, 0)) {
-        s->dwPacketNumber = c.packet;
+    /* the overlay's opens and closes count as packets: a game that skips unchanged packets sees the neutral pad */
+    uint32_t ov = __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED);
+    if (__builtin_expect(ov & 1, 0)) {
+        s->dwPacketNumber = c.packet + ov;
         s->Gamepad = {};
         return 0;
     }
-    s->dwPacketNumber = c.packet;
+    s->dwPacketNumber = c.packet + ov;
     s->Gamepad = c.pad;
     if (ex && c.guide) s->Gamepad.wButtons |= GUIDE;
     return 0;
@@ -664,12 +673,7 @@ static WINAPI DWORD tt_XInputSetState(DWORD i, XINPUT_VIBRATION *v)
     DWORD r = ERROR_DEVICE_NOT_CONNECTED;
     if (p) {
         p->vib = *v;
-        if (__atomic_load_n(&tt_steam_overlay_active, __ATOMIC_RELAXED)) {   /* overlay: motors off, the game's value kept */
-            XINPUT_VIBRATION keep = p->vib;
-            p->vib = {};
-            rumble(*p);
-            p->vib = keep;
-        } else rumble(*p);
+        rumble(*p);
         r = 0;
     }
     pthread_mutex_unlock(&xi.lock);

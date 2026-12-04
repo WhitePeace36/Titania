@@ -558,7 +558,33 @@ static void test_joystick(IDirectInput8A *di)
         DWORD ovn = 64;
         CHECK_HR(IDirectInputDevice8_GetDeviceData(j, sizeof od[0], od, &ovn, 0), DI_OK);
         CHECK(ovn == 0);
+        /* the stick and hat return to centre while the overlay is open: only the button releases are buffered then
+         * (the axes come first in the same report); closing it queues the axes and POV that moved, so a buffered
+         * reader does not keep them off-centre (review 274 Low 1) */
+        int rel = 0, held_axis = 0;
+        for (int t = 0; t < 60 && !rel; t++) {
+            ovn = 64;
+            CHECK_HR(IDirectInputDevice8_GetDeviceData(j, sizeof od[0], od, &ovn, 0), DI_OK);
+            for (DWORD i = 0; i < ovn; i++) {
+                if (od[i].dwOfs == DIJOFS_BUTTON0 && od[i].dwData == 0) rel = 1;
+                if (od[i].dwOfs < DIJOFS_BUTTON0) held_axis = 1;   /* axes, sliders, POVs */
+            }
+            if (!rel) Sleep(50);
+        }
+        CHECK(rel && !held_axis);
         CloseHandle(ov);
+        int cx = 0, cy = 0, cpov = 0; ovn = 64;
+        CHECK_HR(IDirectInputDevice8_GetDeviceData(j, sizeof od[0], od, &ovn, 0), DI_OK);
+        for (DWORD i = 0; i < ovn; i++) {
+            if (od[i].dwOfs == DIJOFS_X && od[i].dwData == 0) cx = 1;
+            if (od[i].dwOfs == DIJOFS_Y && od[i].dwData == 0) cy = 1;
+            if (od[i].dwOfs == DIJOFS_POV(0) && od[i].dwData == 0xFFFFFFFF) cpov = 1;
+        }
+        CHECK(cx && cy && cpov);
+        if (!(cx && cy && cpov)) printf("  after the overlay: %lu events, x %d y %d pov %d\n", ovn, cx, cy, cpov);
+        ovn = 64;
+        CHECK_HR(IDirectInputDevice8_GetDeviceData(j, sizeof od[0], od, &ovn, 0), DI_OK);
+        CHECK(ovn == 0);   /* queued once */
     }
     CHECK(wait_state(j, &s, 0));
     CHECK(s.lY == 0 && s.rgdwPOV[0] == 0xFFFFFFFF && s.rgbButtons[0] == 0 && s.rgbButtons[4] == 0);
