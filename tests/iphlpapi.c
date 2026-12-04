@@ -27,6 +27,113 @@ static void WINAPI on_change(PVOID ctx, PMIB_IPINTERFACE_ROW row, MIB_NOTIFICATI
     if (type == MibInitialNotification && !row) { initial_tid = GetCurrentThreadId(); InterlockedExchange(&initial_seen, 1); }
 }
 
+/* ------------------------------------------------------------------ change notifications vs cancellation (topic 250) */
+
+typedef struct {
+    HANDLE entered;            /* set when the callback starts */
+    HANDLE finished;           /* set when the callback returns */
+    volatile LONG calls, done;
+    DWORD sleep_ms;            /* how long the callback takes */
+    HANDLE *self;              /* the subscription to cancel from inside the callback, or NULL */
+    volatile LONG self_cancel; /* CancelMibChangeNotify2's result there (+1) */
+} cb_state;
+static void WINAPI slow_cb(PVOID ctx, PMIB_IPINTERFACE_ROW row, MIB_NOTIFICATION_TYPE type)
+{
+    cb_state *s = (cb_state *)ctx;
+    (void)row; (void)type;
+    InterlockedIncrement(&s->calls);
+    if (s->entered) SetEvent(s->entered);
+    if (s->sleep_ms) Sleep(s->sleep_ms);
+    if (s->self) InterlockedExchange(&s->self_cancel, (LONG)CancelMibChangeNotify2(*s->self) + 1);
+    InterlockedExchange(&s->done, 1);
+    if (s->finished) SetEvent(s->finished);
+}
+static DWORD WINAPI ov_waiter(void *p)   /* GetOverlappedResult(wait) on NotifyAddrChange's OVERLAPPED */
+{
+    void **a = (void **)p;
+    DWORD n = 77;
+    BOOL ok = GetOverlappedResult((HANDLE)a[0], (OVERLAPPED *)a[1], &n, TRUE);
+    return ok ? 0 : GetLastError();
+}
+static void test_notify_cancel(void)
+{
+    HANDLE h = (HANDLE)0x1234;
+    cb_state st;
+    /* arguments: only AF_UNSPEC, AF_INET and AF_INET6 (bug: any family was taken) */
+    CHECK(NotifyIpInterfaceChange(12345, (PIPINTERFACE_CHANGE_CALLBACK)slow_cb, NULL, FALSE, &h) == ERROR_INVALID_PARAMETER);
+    CHECK(NotifyUnicastIpAddressChange(AF_UNSPEC + 1, (PUNICAST_IPADDRESS_CHANGE_CALLBACK)slow_cb, NULL, FALSE, &h) == ERROR_INVALID_PARAMETER);
+    CHECK(NotifyRouteChange2(0xFFFF, (PIPFORWARD_CHANGE_CALLBACK)slow_cb, NULL, FALSE, &h) == ERROR_INVALID_PARAMETER);
+    CHECK(NotifyIpInterfaceChange(AF_INET, NULL, NULL, FALSE, &h) == ERROR_INVALID_PARAMETER);
+    CHECK(NotifyIpInterfaceChange(AF_INET, (PIPINTERFACE_CHANGE_CALLBACK)slow_cb, NULL, FALSE, NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(CancelMibChangeNotify2(NULL) == ERROR_INVALID_PARAMETER);
+    h = NULL;
+    memset(&st, 0, sizeof st);
+    CHECK(NotifyRouteChange2(AF_INET6, (PIPFORWARD_CHANGE_CALLBACK)slow_cb, &st, FALSE, &h) == NO_ERROR && h);
+    CHECK(CancelMibChangeNotify2(h) == NO_ERROR);
+
+    /* a callback in progress: CancelMibChangeNotify2 returns after it (bug: at once, and the program freed the
+     * context the callback was still using) */
+    memset(&st, 0, sizeof st);
+    st.entered = CreateEventW(NULL, TRUE, FALSE, NULL);
+    st.sleep_ms = 300;
+    h = NULL;
+    CHECK(NotifyIpInterfaceChange(AF_UNSPEC, slow_cb, &st, TRUE, &h) == NO_ERROR && h);
+    CHECK(WaitForSingleObject(st.entered, 5000) == WAIT_OBJECT_0);
+    CHECK(CancelMibChangeNotify2(h) == NO_ERROR);
+    CHECK(st.done == 1 && st.calls == 1);
+    CloseHandle(st.entered);
+
+    /* cancelled before the initial notification ran: no callback after CancelMibChangeNotify2 returned (bug: the
+     * initial notification still came, with the freed context) */
+    for (int i = 0; i < 20; i++) {
+        memset(&st, 0, sizeof st);
+        h = NULL;
+        CHECK(NotifyUnicastIpAddressChange(AF_INET, (PUNICAST_IPADDRESS_CHANGE_CALLBACK)slow_cb, &st, TRUE, &h) == NO_ERROR && h);
+        CHECK(CancelMibChangeNotify2(h) == NO_ERROR);
+        LONG c0 = st.calls, d0 = st.done;
+        Sleep(i ? 5 : 100);
+        CHECK(st.calls == c0 && d0 == c0);   /* none started later, none still running */
+    }
+
+    /* from inside its own callback: no deadlock, NO_ERROR, and no more callbacks */
+    memset(&st, 0, sizeof st);
+    st.finished = CreateEventW(NULL, TRUE, FALSE, NULL);
+    h = NULL;
+    st.self = &h;
+    CHECK(NotifyIpInterfaceChange(AF_INET6, slow_cb, &st, TRUE, &h) == NO_ERROR && h);
+    CHECK(WaitForSingleObject(st.finished, 5000) == WAIT_OBJECT_0);
+    CHECK(st.self_cancel == NO_ERROR + 1);
+    CloseHandle(st.finished);
+
+    /* NotifyAddrChange, overlapped: the start resets the event; CancelIPChangeNotify completes the request with
+     * STATUS_CANCELLED, sets the event and wakes GetOverlappedResult (bug: the event stayed clear and a
+     * GetOverlappedResult(TRUE) waiter hung for good) */
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof ov);
+    ov.hEvent = CreateEventW(NULL, TRUE, TRUE, NULL);   /* signalled before */
+    HANDLE nh = NULL;
+    DWORD n = 5;
+    CHECK(NotifyAddrChange(&nh, &ov) == ERROR_IO_PENDING && nh != NULL);
+    CHECK(WaitForSingleObject(ov.hEvent, 0) == WAIT_TIMEOUT);
+    CHECK(ov.Internal == STATUS_PENDING);
+    SetLastError(0);
+    CHECK(!GetOverlappedResult(nh, &ov, &n, FALSE) && GetLastError() == ERROR_IO_INCOMPLETE);
+    void *args[2] = { nh, &ov };
+    HANDLE th = CreateThread(NULL, 0, ov_waiter, args, 0, NULL);
+    Sleep(50);
+    CHECK(CancelIPChangeNotify(&ov));
+    CHECK(WaitForSingleObject(th, 3000) == WAIT_OBJECT_0);
+    DWORD code = 0;
+    GetExitCodeThread(th, &code);
+    CHECK(code == ERROR_OPERATION_ABORTED);
+    CloseHandle(th);
+    CHECK(WaitForSingleObject(ov.hEvent, 0) == WAIT_OBJECT_0);
+    CHECK(ov.Internal == (ULONG_PTR)0xC0000120 /* STATUS_CANCELLED */ && ov.InternalHigh == 0);
+    CHECK(!CancelIPChangeNotify(&ov));   /* no longer pending */
+    CHECK(!CancelIPChangeNotify(NULL));
+    CloseHandle(ov.hEvent);
+}
+
 /* ------------------------------------------------------------------ MIB-I/MIB-II tables, statistics, conversions, ICMP
  * (all of these were missing exports: unresolved imports returned 0) */
 
@@ -829,6 +936,7 @@ int main(int argc, char **argv)
     for (int i = 0; i < 200 && !initial_seen; i++) Sleep(10);
     CHECK(initial_seen && initial_tid != GetCurrentThreadId());
     CHECK(CancelMibChangeNotify2(sub) == NO_ERROR);
+    test_notify_cancel();
 
     /* connection tables: our listener, both ends of a connection and a UDP socket, with our PID */
     {

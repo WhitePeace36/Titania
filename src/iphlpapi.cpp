@@ -781,7 +781,9 @@ static WINAPI DWORD tt_IpRenewAddress(void *a) { (void)a; return ERR_NOT_SUPPORT
 namespace {
 typedef struct { ULONG_PTR Internal, InternalHigh; DWORD Offset, OffsetHigh; HANDLE hEvent; } OV_;
 typedef void (WINAPI *mib_cb)(void *ctx, void *row, int type);
-struct mib_sub { int kind; mib_cb cb; void *ctx; ULONG family; bool initial; };   /* kind 0 interface, 1 unicast address, 2 route */
+/* kind 0 interface, 1 unicast address, 2 route. refs: the list's and each caller's about to call it; running: its
+ * callbacks in progress (CancelMibChangeNotify2 waits for them, except its own when called from one) (note_lock) */
+struct mib_sub { int kind; mib_cb cb; void *ctx; ULONG family; bool initial; int refs = 1, running = 0; bool cancelled = false; };
 pthread_mutex_t note_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t note_cond = PTHREAD_COND_INITIALIZER;
 std::vector<OV_ *> addr_waiters, route_waiters;   /* NotifyAddrChange / NotifyRouteChange, one-shot */
@@ -792,21 +794,40 @@ std::vector<std::pair<void (*)(void *), void *>> addr_hooks;   /* ws2_32's SIO_A
 std::vector<std::pair<void (*)(void *), void *>> listeners;    /* netprofm: called at every change */
 HANDLE note_handle;
 
+/* completes the requests as I/O completes: Internal and InternalHigh, a GetOverlappedResult waiter woken, the event
+ * set (bug: Internal was written without waking GetOverlappedResult(TRUE), which then waited for good) */
 void complete_waiters(std::vector<OV_ *> &w)
 {
-    for (OV_ *ov : w) {
-        __atomic_store_n(&ov->Internal, (ULONG_PTR)0, __ATOMIC_RELEASE);
-        if (ov->hEvent) { tt::Ref e = tt::handle(ov->hEvent, TT_OBJ_EVENT); if (e) tt_event_set(e.get()); }
-    }
+    for (OV_ *ov : w) tt_overlapped_complete(nullptr, ov, 0, 0, false);
     w.clear();
+}
+__thread mib_sub *in_callback;   /* the subscription whose callback this thread runs */
+void sub_unref_locked(mib_sub *s) { if (!--s->refs) delete s; }
+/* calls one subscription's callback unless it is cancelled; CancelMibChangeNotify2 waits for it (bug: the callback
+ * still ran after CancelMibChangeNotify2 returned, with a context the program had freed) */
+void sub_call(mib_sub *s, void *row, int type)
+{
+    {
+        tt::ScopedLock l(note_lock);
+        if (s->cancelled) return;
+        s->running++;
+    }
+    mib_sub *outer = in_callback;
+    in_callback = s;
+    s->cb(s->ctx, row, type);
+    in_callback = outer;
+    tt::ScopedLock l(note_lock);
+    s->running--;
+    pthread_cond_broadcast(&note_cond);
 }
 /* one subscription kind's callbacks: the changed interface (and address) in the row's identifying fields */
 void call_subs(int kind, int type, const ifc *i, const sockaddr_storage *addr = nullptr)
 {
-    std::vector<mib_sub> now;
-    { tt::ScopedLock l(note_lock); for (mib_sub *s : subs) if (s->kind == kind) now.push_back(*s); }
+    std::vector<mib_sub *> now;
+    { tt::ScopedLock l(note_lock); for (mib_sub *s : subs) if (s->kind == kind) { s->refs++; now.push_back(s); } }
     alignas(8) uint8_t row[256];   /* MIB_IPINTERFACE_ROW / MIB_UNICASTIPADDRESS_ROW / MIB_IPFORWARD_ROW2: the identifying fields */
-    for (mib_sub &s : now) {
+    for (mib_sub *sp : now) {
+        const mib_sub &s = *sp;   /* kind, family: fixed at subscription */
         if (addr && !family_ok(s.family, addr->ss_family)) continue;   /* an AF_INET subscriber hears no IPv6 address */
         memset(row, 0, sizeof row);
         if (i) {
@@ -817,8 +838,10 @@ void call_subs(int kind, int type, const ifc *i, const sockaddr_storage *addr = 
             }
             else { *(ULONG64 *)row = luid_of(*i); *(DWORD *)(row + 8) = i->index; }
         }
-        s.cb(s.ctx, i ? row : nullptr, type);
+        sub_call(sp, i ? row : nullptr, type);
     }
+    tt::ScopedLock l(note_lock);
+    for (mib_sub *sp : now) sub_unref_locked(sp);
 }
 const ifc *find_index(const std::vector<ifc> &l, unsigned index)
 {
@@ -963,6 +986,7 @@ DWORD notify(std::vector<OV_ *> &w, HANDLE *h, OV_ *ov)
         return NO_ERROR_;
     }
     if (h) *h = notify_handle();
+    tt_overlapped_start(ov);   /* the event is cleared as the request starts (bug: a set one stayed set) */
     ov->InternalHigh = 0;
     __atomic_store_n(&ov->Internal, (ULONG_PTR)0x103, __ATOMIC_RELEASE);
     { tt::ScopedLock l(note_lock); w.push_back(ov); }
@@ -1003,38 +1027,64 @@ static WINAPI BOOL tt_CancelIPChangeNotify(OV_ *ov)
     tt::ScopedLock l(note_lock);
     for (std::vector<OV_ *> *w : { &addr_waiters, &route_waiters })
         for (size_t k = 0; k < w->size(); k++)
-            if ((*w)[k] == ov) { w->erase(w->begin() + (long)k); __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC0000120, __ATOMIC_RELEASE); return TRUE; }
+            if ((*w)[k] == ov) {
+                /* the request completes cancelled, as CancelIoEx's would: the event set, GetOverlappedResult woken with
+                 * ERROR_OPERATION_ABORTED (bug: neither; a program waiting for its notification thread hung) */
+                w->erase(w->begin() + (long)k);
+                tt_overlapped_complete(nullptr, ov, 0xC0000120 /* STATUS_CANCELLED */, 0, false);
+                return TRUE;
+            }
     return FALSE;
 }
-struct initial_note { mib_cb cb; void *ctx; };
 static WINAPI DWORD initial_thread(void *p)   /* MibInitialNotification arrives on another thread, as on Windows */
 {
-    initial_note *n = (initial_note *)p;
-    n->cb(n->ctx, nullptr, 3 /* MibInitialNotification */);
-    delete n;
+    mib_sub *s = (mib_sub *)p;   /* with a reference of its own */
+    sub_call(s, nullptr, 3 /* MibInitialNotification */);
+    tt::ScopedLock l(note_lock);
+    sub_unref_locked(s);
     return 0;
 }
 static DWORD subscribe(int kind, ULONG family, mib_cb cb, void *ctx, BOOLEAN initial, HANDLE *out)
 {
     if (!cb || !out) return ERR_INVALID_PARAMETER;
+    if (family != AF_UNSPEC && family != AF_INET && family != WS_AF_INET6) return ERR_INVALID_PARAMETER;   /* bug: any was taken */
     mib_sub *s = new mib_sub{ kind, cb, ctx, family, initial != 0 };
+    if (initial) s->refs++;   /* the initial notification's */
     { tt::ScopedLock l(note_lock); subs.push_back(s); }
     start_monitor();
     *out = (HANDLE)s;
     if (initial) {
         typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
-        HANDLE th = ((ct_t)tt_builtin_lookup("kernel32", "CreateThread"))(nullptr, 64 << 10, initial_thread, new initial_note{ cb, ctx }, 0, nullptr);
+        HANDLE th = ((ct_t)tt_builtin_lookup("kernel32", "CreateThread"))(nullptr, 64 << 10, initial_thread, s, 0, nullptr);
         if (th) tt_handle_close(th);
+        else { tt::ScopedLock l(note_lock); sub_unref_locked(s); }
     }
     return NO_ERROR_;
 }
 static WINAPI DWORD tt_NotifyIpInterfaceChange(USHORT family, mib_cb cb, void *ctx, BOOLEAN initial, HANDLE *h) { return subscribe(0, family, cb, ctx, initial, h); }
 static WINAPI DWORD tt_NotifyUnicastIpAddressChange(USHORT family, mib_cb cb, void *ctx, BOOLEAN initial, HANDLE *h) { return subscribe(1, family, cb, ctx, initial, h); }
 static WINAPI DWORD tt_NotifyRouteChange2(USHORT family, mib_cb cb, void *ctx, BOOLEAN initial, HANDLE *h) { return subscribe(2, family, cb, ctx, initial, h); }
+/* no callback of the subscription runs once this returns: it waits for those in progress, except the one it is
+ * called from (no deadlock from inside a callback) */
 static WINAPI DWORD tt_CancelMibChangeNotify2(HANDLE h)
 {
+    if (!h) return ERR_INVALID_PARAMETER;
     tt::ScopedLock l(note_lock);
-    for (size_t k = 0; k < subs.size(); k++) if ((HANDLE)subs[k] == h) { delete subs[k]; subs.erase(subs.begin() + (long)k); return NO_ERROR_; }
+    for (size_t k = 0; k < subs.size(); k++)
+        if ((HANDLE)subs[k] == h) {
+            mib_sub *s = subs[k];
+            subs.erase(subs.begin() + (long)k);
+            s->cancelled = true;
+            int own = in_callback == s;
+            /* at exit the other threads are frozen (tt_process_shutdown), possibly inside a callback: a cancel from
+             * a static destructor or DllMain must not wait for them (Windows doesn't hang); the reference keeps s alive */
+            static BOOLEAN (WINAPI *shutdown_in_progress)(void) =
+                (BOOLEAN (WINAPI *)(void))tt_builtin_lookup("ntdll", "RtlDllShutdownInProgress");
+            if (!shutdown_in_progress || !shutdown_in_progress())
+                while (s->running > own) pthread_cond_wait(&note_cond, &note_lock);
+            sub_unref_locked(s);
+            return NO_ERROR_;
+        }
     return ERR_INVALID_PARAMETER;
 }
 
