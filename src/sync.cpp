@@ -92,7 +92,7 @@ static void object_destroy(tt_object *o)
     if (o->type == TT_OBJ_IOCP) tt_iocp_destroy(o);
     if (o->type == TT_OBJ_TIMER) { extern void tt_timer_destroy(tt_object *o); tt_timer_destroy(o); }
     if (o->type == TT_OBJ_KEY) free(o->u.key.pend);
-    if (o->port) tt_object_release(o->port);
+    if (o->port) { tt_iocp_file_gone(o); tt_object_release(o->port); }
     if (o->sh) tt_shobj_destroy(o);
     free(o->sd);
     free(o->name);

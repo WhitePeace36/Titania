@@ -905,11 +905,31 @@ static void io_sink(ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes)
     pthread_mutex_unlock(&io_lock);
     if (run) submit(o, new io_packet{ ov, status, bytes }, nullptr, true);
 }
+/* a bound file object was destroyed (its last reference went). A BindIoCompletionCallback binding has no object to close, so it goes
+ * now (review 251 L2: they stayed in the map for good, one node per socket a server ever accepted). A TP_IO's stays
+ * until CloseThreadpoolIo frees the TP_IO (destroy_io); no completion of the file can come any more either way */
+static void io_unbind(ULONG_PTR key)
+{
+    pthread_mutex_lock(&io_lock);
+    auto it = io_bindings->find((uint64_t)key);
+    if (it != io_bindings->end() && it->second.legacy_fn) io_bindings->erase(it);
+    pthread_mutex_unlock(&io_lock);
+}
+/* test hook (TITANIA_TEST_HOOKS=1): the number of thread-pool I/O bindings; -1 without the hook */
+static WINAPI LONG tt_TitaniaTestIoBindings(void)
+{
+    const char *e = getenv("TITANIA_TEST_HOOKS");
+    if (!e || e[0] != '1') return -1;
+    pthread_mutex_lock(&io_lock);
+    LONG n = io_bindings ? (LONG)io_bindings->size() : 0;
+    pthread_mutex_unlock(&io_lock);
+    return n;
+}
 /* binds h to the thread-pool port: 0 or the Win32 error */
 static DWORD io_bind(HANDLE h, io_binding b, uint64_t *id_out)
 {
     pthread_mutex_lock(&io_lock);
-    if (!io_port) io_port = tt_iocp_new_sink(io_sink);
+    if (!io_port) io_port = tt_iocp_new_sink(io_sink, io_unbind);
     if (!io_bindings) io_bindings = new std::unordered_map<uint64_t, io_binding>();
     uint64_t id = io_next_id++;
     (*io_bindings)[id] = b;   /* before the bind: a completion may come at once */
@@ -1317,4 +1337,4 @@ TT_EXPORTS("kernel32", threadpool,
     TT_X(CreateTimerQueue), TT_X(CreateTimerQueueTimer), TT_X(ChangeTimerQueueTimer), TT_X(DeleteTimerQueueTimer),
     TT_X(DeleteTimerQueueEx), TT_X(DeleteTimerQueue), TT_X(RegisterWaitForSingleObject), TT_X(UnregisterWaitEx), TT_X(UnregisterWait),
     TT_X(CreateThreadpoolIo), TT_X(StartThreadpoolIo), TT_X(CancelThreadpoolIo), TT_X(WaitForThreadpoolIoCallbacks),
-    TT_X(CloseThreadpoolIo), TT_X(BindIoCompletionCallback))
+    TT_X(CloseThreadpoolIo), TT_X(BindIoCompletionCallback), TT_X(TitaniaTestIoBindings))

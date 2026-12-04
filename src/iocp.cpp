@@ -56,6 +56,7 @@ struct port {
     bool closed = false;                 /* its last handle was closed: waiters return ERROR_ABANDONED_WAIT_0 */
     tt_object *obj = nullptr;            /* the port object (u.iocp.queued mirrors count) */
     tt_iocp_sink_fn sink = nullptr;      /* a thread pool's port: packets go to it, not to the queue */
+    tt_iocp_unbind_fn unbind = nullptr;  /* (sink ports) a bound file was destroyed */
     ~port() { free(ring); }
 };
 port *port_of(tt_object *o) { return o && o->type == TT_OBJ_IOCP ? (port *)o->u.iocp.port : NULL; }
@@ -223,13 +224,19 @@ void tt_iocp_post(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR
 /* threadpool.cpp: the port of thread-pool I/O (CreateThreadpoolIo, BindIoCompletionCallback). It has no handle,
  * so only completions of the files bound to it reach it, and each goes straight to sink (on the completing thread:
  * no thread waits on a queue, a completion costs no extra thread switch) */
-tt_object *tt_iocp_new_sink(tt_iocp_sink_fn sink)
+tt_object *tt_iocp_new_sink(tt_iocp_sink_fn sink, tt_iocp_unbind_fn unbind)
 {
     tt_object *o = tt_object_new(TT_OBJ_IOCP);
     port *p = new port();
-    p->obj = o; p->sink = sink;
+    p->obj = o; p->sink = sink; p->unbind = unbind;
     o->u.iocp.port = p;
     return o;
+}
+/* sync.cpp object_destroy: a file/socket bound to a port is gone (no completion of it can come any more) */
+void tt_iocp_file_gone(tt_object *file)
+{
+    port *p = port_of(file->port);
+    if (p && p->unbind) p->unbind(file->port_key);
 }
 /* every association of a file with a port (CreateIoCompletionPort, the thread pool's tt_iocp_bind) checks and sets
  * f->port under it: a handle is bound once (review 251 L3: CreateIoCompletionPort did it without the lock, so it and

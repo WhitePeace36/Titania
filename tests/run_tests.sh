@@ -520,7 +520,7 @@ if [ -e "$_other/tests/process.exe" ]; then
     run "process: VirtualAllocEx & co. between the 32- and the 64-bit runtime" "PROCESS REMOTEVM CROSS OK" env TITANIA_STRICT=1 ../titania process.exe remotevm-cross "Z:$PWD/$_other/tests/process.exe"
 else skip "process: VirtualAllocEx & co. between the 32- and the 64-bit runtime" "build the other architecture's test-bins"; fi
 run "iocp (completion ports, overlapped file I/O, notification modes, job messages)" "IOCP OK" env TITANIA_STRICT=1 ../titania iocp.exe
-run "iocp thread-pool I/O (CreateThreadpoolIo: start/cancel counting, waits, close, cleanup groups; BindIoCompletionCallback)" "IOCP TPIO OK" env TITANIA_STRICT=1 ../titania iocp.exe tpio
+run "iocp thread-pool I/O (CreateThreadpoolIo: start/cancel counting, waits, close, cleanup groups; BindIoCompletionCallback)" "IOCP TPIO OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania iocp.exe tpio
 run "pipe (named pipes: overlapped server, IOCP, messages, cancel, broken pipe, cross-process client)" "PIPE OK" env TITANIA_STRICT=1 ../titania pipe.exe
 run "pipe without io_uring (TITANIA_IO_URING=0: the poll path, POLLERR of a peer gone with unread data)" "PIPE OK" env TITANIA_STRICT=1 TITANIA_IO_URING=0 ../titania pipe.exe
 # without XDG_RUNTIME_DIR the pipe and share-lock directories are made in /tmp, whatever TMPDIR says (processes with
@@ -1339,7 +1339,7 @@ fi
 #@ xwma
 run "sync (events, mutexes, semaphores, waits, SignalObjectAndWait, APCs; per-object lock stress)" "SYNC OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sync.exe 3
 run "iocp async files on io_uring (every request pends: TITANIA_IO_URING=always)" "IOCP ASYNC OK" env TITANIA_STRICT=1 TITANIA_IO_URING=always ../titania iocp.exe async
-run "iocp thread-pool I/O on io_uring (every file request pends: completions from the ring thread)" "IOCP TPIO OK" env TITANIA_STRICT=1 TITANIA_IO_URING=always ../titania iocp.exe tpio
+run "iocp thread-pool I/O on io_uring (every file request pends: completions from the ring thread)" "IOCP TPIO OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_IO_URING=always ../titania iocp.exe tpio
 run "iocp async files without io_uring (TITANIA_IO_URING=0)" "IOCP ASYNC OK" env TITANIA_STRICT=1 TITANIA_IO_URING=0 ../titania iocp.exe async
 run "iocp: FILE_FLAG_NO_BUFFERING without io_uring still pends, one packet each (TITANIA_IO_URING=0)" "IOCP UNBUFFERED OK" env TITANIA_STRICT=1 TITANIA_IO_URING=0 ../titania iocp.exe unbuffered
 run "iocp: CancelIoEx after part of a read: aborted, with the bytes read (TITANIA_IO_URING=short test hook)" "IOCP CANCELPART OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_IO_URING=short ../titania iocp.exe cancelpart

@@ -1132,10 +1132,13 @@ bool tt_spawn_thread_caller_ok(pid_t peer);   /* spawn.cpp: the peer is the proc
 void tt_iocp_post(tt_object *port, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes);
 void tt_iocp_destroy(tt_object *port);
 /* thread-pool I/O (threadpool.cpp): a handle-less port whose packets go to sink on the completing thread (which may
- * be a native one), and binding a file/socket handle to it (0 or the Win32 error) */
+ * be a native one), and binding a file/socket handle to it (0 or the Win32 error). unbind(key) runs when a file
+ * bound to the port is destroyed (its last reference went; sync.cpp calls tt_iocp_file_gone) */
 typedef void (*tt_iocp_sink_fn)(ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes);
-tt_object *tt_iocp_new_sink(tt_iocp_sink_fn sink);
+typedef void (*tt_iocp_unbind_fn)(ULONG_PTR key);
+tt_object *tt_iocp_new_sink(tt_iocp_sink_fn sink, tt_iocp_unbind_fn unbind);
 DWORD tt_iocp_bind(HANDLE file, tt_object *port, ULONG_PTR key);
+void tt_iocp_file_gone(tt_object *file);
 /* finish an OVERLAPPED operation on a file/socket object: status/bytes into the OVERLAPPED, wake
  * GetOverlappedResult, set its event, queue a packet to the object's port (sync_success: the call
  * itself returns TRUE, so FILE_SKIP_COMPLETION_PORT_ON_SUCCESS applies) */

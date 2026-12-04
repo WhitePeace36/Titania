@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <winsock2.h>
 #include <windows.h>
 #include <winternl.h>
 #ifndef STATUS_USER_APC
@@ -1006,6 +1007,42 @@ static void test_threadpool_io_lows(void)
 
     test_bind_race();
 
+    /* L2: a BindIoCompletionCallback binding goes with the handle's last close. Bug: every bound socket kept one
+     * binding for the life of the process (TITANIA_TEST_HOOKS=1: TitaniaTestIoBindings counts them) */
+    LONG (WINAPI *bindings)(void) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaTestIoBindings");
+    WSADATA wd; CHECK(!WSAStartup(MAKEWORD(2, 2), &wd));
+    LONG n0 = bindings ? bindings() : -1;
+    if (n0 < 0) printf("skip: TitaniaTestIoBindings needs TITANIA_TEST_HOOKS=1\n");
+    for (int i = 0; i < 1000; i++) {
+        SOCKET s = socket(AF_INET, i & 1 ? SOCK_DGRAM : SOCK_STREAM, 0);
+        CHECK(s != INVALID_SOCKET && BindIoCompletionCallback((HANDLE)s, bind_cb, 0));
+        if (n0 >= 0 && i == 0) CHECK(bindings() == n0 + 1);
+        CHECK(!closesocket(s));
+    }
+    if (n0 >= 0) CHECK(bindings() == n0);
+    /* a file: a duplicate keeps the binding until it is closed too; the bound handle still calls back through it */
+    HANDLE f = CreateFileA(tp_name("iocp_bind3"), GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE && BindIoCompletionCallback(f, bind_cb, 0));
+    HANDLE dup = NULL;
+    CHECK(DuplicateHandle(GetCurrentProcess(), f, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    CloseHandle(f);
+    if (n0 >= 0) CHECK(bindings() == n0 + 1);
+    static char wdata[64];
+    LONG calls = bind_calls;
+    memset(&ov, 0, sizeof ov);
+    CHECK(WriteFile(dup, wdata, sizeof wdata, NULL, &ov) || GetLastError() == ERROR_IO_PENDING);
+    CHECK(WaitForSingleObject(tp_sem, 5000) == WAIT_OBJECT_0 && bind_calls == calls + 1 && bind_bytes == sizeof wdata && bind_ov == &ov);
+    CloseHandle(dup);
+    if (n0 >= 0) CHECK(bindings() == n0);
+    /* a TP_IO's binding stays while the TP_IO lives (closing the handle first is allowed), goes with CloseThreadpoolIo */
+    tp_pipe(&srv, &cli);
+    io = CreateThreadpoolIo(srv, tp_io_cb, NULL, NULL);
+    CHECK(io != NULL);
+    CloseHandle(cli); CloseHandle(srv);
+    if (n0 >= 0) CHECK(bindings() == n0 + 1);
+    CloseThreadpoolIo(io);
+    if (n0 >= 0) CHECK(bindings() == n0);
+    WSACleanup();
     CloseHandle(tp_sem);
 }
 
