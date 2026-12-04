@@ -751,14 +751,23 @@ static WINAPI HANDLE tt_OpenThemeDataForDpi(HWND h, LPCWSTR classes, UINT dpi) {
 static WINAPI HRESULT tt_CloseThemeData(HANDLE t) { (void)t; return E_HANDLE_; }   /* OpenThemeData never gives one */
 static WINAPI BOOL tt_IsThemeActive(void) { return FALSE; }
 static WINAPI BOOL tt_IsAppThemed(void) { return FALSE; }
-/* SetWindowTheme: with visual styles off there is no theme to pick, but the window is told (WM_THEMECHANGED),
- * as Windows does; an invalid window fails */
+/* SetWindowTheme: with visual styles off there is no theme to pick, but the window and then all its descendants
+ * (EnumChildWindows' order: depth first, a window destroyed on the way is skipped) are told (WM_THEMECHANGED), as
+ * Windows does (bug: only the window was); an invalid window fails */
+static WINAPI BOOL ux_theme_changed(HWND w, LPARAM l)
+{
+    (void)l;
+    UXAPI("user32", SendMessageW, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
+    pSendMessageW(w, 0x031A /* WM_THEMECHANGED */, 0, 0);
+    return TRUE;
+}
 static WINAPI HRESULT tt_SetWindowTheme(HWND h, LPCWSTR app, LPCWSTR id)
 {
     (void)app; (void)id;
-    UXAPI("user32", SendMessageW, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
+    UXAPI("user32", EnumChildWindows, BOOL (WINAPI *)(HWND, BOOL (WINAPI *)(HWND, LPARAM), LPARAM));
     if (!ux_is_window(h)) return (HRESULT)0x80070578;              /* HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE) */
-    pSendMessageW(h, 0x031A /* WM_THEMECHANGED */, 0, 0);
+    ux_theme_changed(h, 0);
+    if (ux_is_window(h)) pEnumChildWindows(h, ux_theme_changed, 0);
     return 0;
 }
 static WINAPI HRESULT tt_DrawThemeBackground(HANDLE t, HDC dc, int part, int state, const RECT *r, const RECT *clip) { (void)t; (void)dc; (void)part; (void)state; (void)r; (void)clip; return E_HANDLE_; }

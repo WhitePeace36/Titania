@@ -1001,13 +1001,19 @@ static HRESULT (WINAPI *pCloseTheme)(HANDLE);
 static HRESULT (WINAPI *pDlgTex)(HWND, DWORD);
 static HRESULT (WINAPI *pStopAnims)(HWND);
 static int theme_changed, erased, printed; static POINT erase_org;
+static HWND theme_order[8], theme_kill_from, theme_kill;                    /* WM_THEMECHANGED: who got it, in order */
+static int theme_pos(HWND w, int n) { int at = -1; for (int i = 0; i < n && i < 8; i++) if (theme_order[i] == w) { if (at >= 0) return -2; at = i; } return at; }
 static HWND ux_reenter; static HRESULT ux_reenter_hr = 1;                  /* WM_ERASEBKGND asks for this window's parent background */
 static LRESULT CALLBACK ux_parent_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     if (m == WM_ERASEBKGND && ux_reenter) { HWND again = ux_reenter; erased++; ux_reenter_hr = pParentBg(again, (HDC)w, NULL); return 1; }
     if (m == WM_ERASEBKGND) { RECT r = { 0, 0, 200, 200 }; HBRUSH b = CreateSolidBrush(RGB(0, 0, 255)); FillRect((HDC)w, &r, b); DeleteObject(b); GetViewportOrgEx((HDC)w, &erase_org); erased++; return 1; }
     if (m == WM_PRINTCLIENT) { printed++; return 0; }
-    if (m == WM_THEMECHANGED) theme_changed++;
+    if (m == WM_THEMECHANGED) {
+        if (theme_changed < 8) theme_order[theme_changed] = h;
+        theme_changed++;
+        if (h == theme_kill_from && theme_kill) { DestroyWindow(theme_kill); theme_kill = NULL; }
+    }
     return DefWindowProcW(h, m, w, l);
 }
 static void test_uxtheme(void)
@@ -1141,6 +1147,26 @@ static void test_uxtheme(void)
     theme_changed = 0;
     CHECK(pSetTheme(child, L"Explorer", NULL) == S_OK && theme_changed == 1);
     CHECK(pSetTheme(child, NULL, NULL) == S_OK && theme_changed == 2);
+    /* the window first, then every descendant once, depth first (bug: only the window was told) */
+    HWND grand = CreateWindowExW(0, L"UxParent", L"g", WS_CHILD, 0, 0, 10, 10, child, NULL, NULL, NULL);
+    HWND child2 = CreateWindowExW(0, L"UxParent", L"c2", WS_CHILD | WS_DISABLED, 0, 0, 10, 10, parent, NULL, NULL, NULL);
+    CHECK(grand && child2);
+    theme_changed = 0; memset(theme_order, 0, sizeof theme_order);
+    CHECK(pSetTheme(parent, L"Explorer", NULL) == S_OK && theme_changed == 4);
+    CHECK(theme_pos(parent, 4) == 0 && theme_pos(child, 4) > 0 && theme_pos(child2, 4) > 0);
+    CHECK(theme_pos(grand, 4) == theme_pos(child, 4) + 1);
+    theme_changed = 0; memset(theme_order, 0, sizeof theme_order);
+    CHECK(pSetTheme(child, NULL, NULL) == S_OK && theme_changed == 2 && theme_order[0] == child && theme_order[1] == grand);
+    theme_changed = 0;
+    CHECK(pSetTheme(grand, NULL, NULL) == S_OK && theme_changed == 1 && theme_order[0] == grand);
+    /* a descendant destroyed by an earlier one's handler is skipped */
+    theme_changed = 0; memset(theme_order, 0, sizeof theme_order); theme_kill_from = child; theme_kill = grand;
+    CHECK(pSetTheme(child, NULL, NULL) == S_OK && theme_changed == 1 && !IsWindow(grand));
+    /* the window destroying itself in its handler: S_OK, no descendant reached */
+    HWND g2 = CreateWindowExW(0, L"UxParent", L"g2", WS_CHILD, 0, 0, 10, 10, child2, NULL, NULL, NULL);
+    theme_changed = 0; theme_kill_from = child2; theme_kill = child2;
+    CHECK(g2 && pSetTheme(child2, NULL, NULL) == S_OK && theme_changed == 1 && !IsWindow(child2) && !IsWindow(g2));
+    theme_kill_from = NULL;
     CHECK(pSetTheme((HWND)(ULONG_PTR)0xdead0, L"Explorer", NULL) == HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE));
     CHECK(pSetTheme(NULL, NULL, NULL) == HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE));
     p = dib(&dc, &bm, 50, 50, TRUE);
