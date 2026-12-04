@@ -337,6 +337,9 @@ the reverse, so `CreateProcess` works across architectures; .NET IL-only images 
   entries align themselves (WOW64 transition, like Wine's syscall dispatcher). Exports must point at compiled
   Titania code, never straight at a host symbol. Thread starts and the exe entry get Wine's 4 mod 16 (code a
   program runs itself, such as EAC's native module, inherits it). `tests/stackalign.c`, unixcall's probe.
+  The realignment makes every non-leaf export pay ~2 ns: hot exports keep their fast path a leaf and reach
+  the slow path through `TT_COLD_CALL` (include/titania.h; critical sections, SRW locks, InitOnce, WakeByAddress:
+  Enter+Leave 12.3 -> 6.7 ns).
 - Unimplemented stdcall imports pop their arguments (`ret N`): the sizes come from Wine's .spec
   files (`gen/gen_stub_args.py` -> `src/stub_args.inc`). What every stub returns (both arches):
   the function's failure by return type (`gen/gen_stub_returns.py` -> `src/stub_returns.inc`).

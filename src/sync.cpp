@@ -499,6 +499,9 @@ tt_object *tt_named_insert(tt_object *o)
 
 static WINAPI __attribute__((noinline, cold)) int ms_futex_wait(uint32_t *a, uint32_t v, const struct timespec *t) { return tt_futex_wait(a, v, t); }
 static WINAPI __attribute__((noinline, cold)) int ms_futex_wake(uint32_t *a, int n) { return tt_futex_wake(a, n); }
+/* the same for the lock exports' fast paths, which stay leaf functions on i386 (TT_COLD_CALL) */
+TT_COLD_FN static uintptr_t cold_futex_wait(uintptr_t a, uintptr_t v) { return (uintptr_t)tt_futex_wait((uint32_t *)a, (uint32_t)v, NULL); }
+TT_COLD_FN static uintptr_t cold_futex_wake_all(uintptr_t a, uintptr_t) { return (uintptr_t)tt_futex_wake((uint32_t *)a, INT32_MAX); }
 static WINAPI __attribute__((noinline, cold)) int ms_errno(void) { return errno; }
 static WINAPI __attribute__((noinline, cold)) void ms_nosuspend_slow(void) { tt_nosuspend_leave_slow(); }
 static WINAPI __attribute__((noinline)) void ms_now(struct timespec *ts) { clock_gettime(CLOCK_MONOTONIC, ts); }
@@ -2139,26 +2142,33 @@ static WINAPI BOOL tt_TryEnterCriticalSection(CRITICAL_SECTION *cs)
     return TRUE;
 }
 
+/* the contended paths, out of line: the exports stay leaf functions (no stack realignment on i386, TT_COLD_FN) */
+TT_COLD_FN static uintptr_t cs_enter_slow(uintptr_t csp, uintptr_t)
+{
+    CRITICAL_SECTION *cs = (CRITICAL_SECTION *)csp;
+    uint32_t *f = CS_FUTEX(cs), c = 0;
+    /* bounded spin before sleeping (cheap on hybrid CPUs: pause, not yield) */
+    ULONG_PTR spin = cs->SpinCount & 0xFFFFFF;
+    if (spin > 4000) spin = 4000;
+    for (ULONG_PTR i = 0; i < spin; i++) {
+        c = 0;
+        if (__atomic_load_n(f, __ATOMIC_RELAXED) == 0 &&
+            __atomic_compare_exchange_n(f, &c, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
+        __builtin_ia32_pause();
+    }
+    /* Drepper mutex: 2 = locked with waiters */
+    if (c != 2) c = __atomic_exchange_n(f, 2, __ATOMIC_ACQUIRE);
+    while (c != 0) { tt_futex_wait(f, 2, NULL); c = __atomic_exchange_n(f, 2, __ATOMIC_ACQUIRE); }
+    return 0;
+}
+TT_COLD_FN static uintptr_t cold_futex_wake_one(uintptr_t f, uintptr_t) { tt_futex_wake((uint32_t *)f, 1); return 0; }
+
 static WINAPI void tt_EnterCriticalSection(CRITICAL_SECTION *cs)
 {
     DWORD tid = cur_tid();
     if ((DWORD)(uintptr_t)cs->OwningThread == tid) { cs->RecursionCount++; return; }
-    uint32_t *f = CS_FUTEX(cs), c = 0;
-    if (!__atomic_compare_exchange_n(f, &c, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-        /* bounded spin before sleeping (cheap on hybrid CPUs: pause, not yield) */
-        ULONG_PTR spin = cs->SpinCount & 0xFFFFFF;
-        if (spin > 4000) spin = 4000;
-        for (ULONG_PTR i = 0; i < spin; i++) {
-            c = 0;
-            if (__atomic_load_n(f, __ATOMIC_RELAXED) == 0 &&
-                __atomic_compare_exchange_n(f, &c, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) goto got;
-            __builtin_ia32_pause();
-        }
-        /* Drepper mutex: 2 = locked with waiters */
-        if (c != 2) c = __atomic_exchange_n(f, 2, __ATOMIC_ACQUIRE);
-        while (c != 0) { ms_futex_wait(f, 2, NULL); c = __atomic_exchange_n(f, 2, __ATOMIC_ACQUIRE); }
-    }
-got:
+    uint32_t c = 0;
+    if (!__atomic_compare_exchange_n(CS_FUTEX(cs), &c, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) TT_COLD_CALL(cs_enter_slow, cs, 0);
     cs->OwningThread = (HANDLE)(uintptr_t)tid; cs->RecursionCount = 1; cs->LockCount = 0;
 }
 
@@ -2166,7 +2176,7 @@ static WINAPI void tt_LeaveCriticalSection(CRITICAL_SECTION *cs)
 {
     if (--cs->RecursionCount > 0) return;
     cs->OwningThread = 0; cs->LockCount = -1;
-    if (__atomic_exchange_n(CS_FUTEX(cs), 0, __ATOMIC_RELEASE) == 2) ms_futex_wake(CS_FUTEX(cs), 1);
+    if (__atomic_exchange_n(CS_FUTEX(cs), 0, __ATOMIC_RELEASE) == 2) TT_COLD_CALL(cold_futex_wake_one, CS_FUTEX(cs), 0);
 }
 
 /* ------------------------------------------------------------------ SRWLOCK */
@@ -2190,7 +2200,7 @@ static WINAPI void tt_AcquireSRWLockExclusive(SRWLOCK *l)
         }
         if (spin < 100) { __builtin_ia32_pause(); continue; }
         if (!(v & SRW_WAIT) && !__atomic_compare_exchange_n(s, &v, v | SRW_WAIT, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) continue;
-        ms_futex_wait(s, v | SRW_WAIT, NULL);
+        TT_COLD_CALL(cold_futex_wait, s, v | SRW_WAIT);
     }
 }
 static WINAPI void tt_AcquireSRWLockShared(SRWLOCK *l)
@@ -2204,21 +2214,21 @@ static WINAPI void tt_AcquireSRWLockShared(SRWLOCK *l)
         }
         if (spin < 100) { __builtin_ia32_pause(); continue; }
         if (!(v & SRW_WAIT) && !__atomic_compare_exchange_n(s, &v, v | SRW_WAIT, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) continue;
-        ms_futex_wait(s, v | SRW_WAIT, NULL);
+        TT_COLD_CALL(cold_futex_wait, s, v | SRW_WAIT);
     }
 }
 static WINAPI void tt_ReleaseSRWLockExclusive(SRWLOCK *l)
 {
     uint32_t *s = (uint32_t *)l;
     uint32_t old = __atomic_fetch_and(s, ~(SRW_EXCL | SRW_WAIT), __ATOMIC_RELEASE);
-    if (old & SRW_WAIT) ms_futex_wake(s, INT32_MAX);
+    if (old & SRW_WAIT) TT_COLD_CALL(cold_futex_wake_all, s, 0);
 }
 static WINAPI void tt_ReleaseSRWLockShared(SRWLOCK *l)
 {
     uint32_t *s = (uint32_t *)l;
     uint32_t v = __atomic_sub_fetch(s, SRW_SHARED, __ATOMIC_RELEASE);
     if (v == SRW_WAIT && __atomic_compare_exchange_n(s, &v, 0, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-        ms_futex_wake(s, INT32_MAX);
+        TT_COLD_CALL(cold_futex_wake_all, s, 0);
 }
 static WINAPI BOOLEAN tt_TryAcquireSRWLockExclusive(SRWLOCK *l)
 {
@@ -2322,7 +2332,15 @@ static WINAPI void tt_WakeAllConditionVariable(CONDITION_VARIABLE *cv) { cv_wake
 /* buckets on their own cache lines: a sequence word and its sleeper count */
 struct alignas(64) addr_bucket { uint32_t seq, sleepers; };
 static addr_bucket addr_buckets[256];
-static inline addr_bucket *bucket(const volatile void *a) { uint64_t x = (uintptr_t)a; x ^= x >> 17; x *= 0x9E3779B97F4A7C15ull; return &addr_buckets[x >> 56]; }
+/* a hash in the pointer's width: a 64-bit multiply on i386 would cost WakeByAddressAll its leaf frame */
+static inline addr_bucket *bucket(const volatile void *a)
+{
+#ifdef __x86_64__
+    uint64_t x = (uintptr_t)a; x ^= x >> 17; x *= 0x9E3779B97F4A7C15ull; return &addr_buckets[x >> 56];
+#else
+    uint32_t x = (uintptr_t)a; x ^= x >> 17; x *= 0x9E3779B1u; return &addr_buckets[x >> 24];
+#endif
+}
 static TT_AI bool addr_differs(volatile void *addr, const void *cmp, SIZE_T size)
 {
     switch (size) {   /* the sizes Windows accepts: one load instead of a memcmp call */
@@ -2377,7 +2395,7 @@ static WINAPI void tt_WakeByAddressAll(void *addr)
 {
     addr_bucket *b = bucket(addr);
     __atomic_add_fetch(&b->seq, 1, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&b->sleepers, __ATOMIC_SEQ_CST)) ms_futex_wake(&b->seq, INT32_MAX);
+    if (__atomic_load_n(&b->sleepers, __ATOMIC_SEQ_CST)) TT_COLD_CALL(cold_futex_wake_all, &b->seq, 0);
 }
 static WINAPI void tt_WakeByAddressSingle(void *addr) { tt_WakeByAddressAll(addr); /* same bucket may hold other addresses */ }
 
@@ -2386,6 +2404,7 @@ static WINAPI void tt_WakeByAddressSingle(void *addr) { tt_WakeByAddressAll(addr
  * several threads may race to initialise, the first InitOnceComplete wins). Flags:
  * INIT_ONCE_CHECK_ONLY 1, INIT_ONCE_ASYNC 2, INIT_ONCE_INIT_FAILED 4. */
 typedef union { void *Ptr; } INIT_ONCE;
+TT_COLD_FN static uintptr_t init_once_wait(uintptr_t p, uintptr_t v) { return (uintptr_t)tt_WaitOnAddress((void *)p, &v, sizeof v, INFINITE); }
 
 static WINAPI BOOL tt_InitOnceBeginInitialize(INIT_ONCE *once, DWORD flags, BOOL *pending, void **ctx)
 {
@@ -2406,7 +2425,7 @@ static WINAPI BOOL tt_InitOnceBeginInitialize(INIT_ONCE *once, DWORD flags, BOOL
             continue;
         case 1:   /* a synchronous initialisation in progress: wait for it */
             if (flags & 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-            tt_WaitOnAddress(p, &v, sizeof v, INFINITE);
+            TT_COLD_CALL(init_once_wait, p, v);
             continue;
         case 2:
             *pending = FALSE;
@@ -2440,16 +2459,29 @@ static WINAPI BOOL tt_InitOnceComplete(INIT_ONCE *once, DWORD flags, void *ctx)
     }
 }
 typedef BOOL (WINAPI *init_once_fn)(INIT_ONCE *, void *, void **);
-static WINAPI BOOL tt_InitOnceExecuteOnce(INIT_ONCE *once, init_once_fn fn, void *param, void **ctx)
+struct init_once_call { INIT_ONCE *once; init_once_fn fn; void *param; void **ctx; };
+TT_COLD_FN static uintptr_t init_once_slow(uintptr_t a, uintptr_t)   /* not done yet: wait, or run the function */
 {
+    const init_once_call *c = (const init_once_call *)a;
     BOOL pending;
-    if (!tt_InitOnceBeginInitialize(once, 0, &pending, ctx)) return FALSE;
+    if (!tt_InitOnceBeginInitialize(c->once, 0, &pending, c->ctx)) return FALSE;
     if (!pending) return TRUE;
-    void *c = NULL;
-    BOOL ok = fn(once, param, &c);
-    tt_InitOnceComplete(once, ok ? 0 : 4, ok ? c : NULL);
-    if (ctx) *ctx = c;
-    return ok;
+    void *v = NULL;
+    BOOL ok = c->fn(c->once, c->param, &v);
+    tt_InitOnceComplete(c->once, ok ? 0 : 4, ok ? v : NULL);
+    if (c->ctx) *c->ctx = v;
+    return (uintptr_t)ok;
+}
+/* (no stack protector: its check would be a call; the struct is only read by the callee) */
+__attribute__((no_stack_protector)) static WINAPI BOOL tt_InitOnceExecuteOnce(INIT_ONCE *once, init_once_fn fn, void *param, void **ctx)
+{
+    uintptr_t v = __atomic_load_n((uintptr_t *)&once->Ptr, __ATOMIC_ACQUIRE);
+    if ((v & 3) == 2) {   /* done: the common case, a leaf (TT_COLD_CALL) */
+        if (ctx) *ctx = (void *)(v & ~(uintptr_t)3);
+        return TRUE;
+    }
+    init_once_call c = { once, fn, param, ctx };
+    return (BOOL)TT_COLD_CALL(init_once_slow, &c, 0);
 }
 static WINAPI void tt_InitOnceInitialize(INIT_ONCE *once) { once->Ptr = NULL; }
 

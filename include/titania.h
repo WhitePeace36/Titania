@@ -36,6 +36,28 @@
 #define TT_64 0
 #endif
 #define TT_UNUSED __attribute__((unused))
+/* A rare slow path of a hot export: TT_COLD_FN uintptr_t fn(uintptr_t, uintptr_t), called with TT_COLD_CALL(fn, a, b);
+ * fn must be a static function of the runtime (a direct call within the image: no PLT, no GOT register). "X", not
+ * "i": the PIE's i386 code takes no symbol address as an immediate; the static_assert keeps a pointer ("call %eax") out.
+ * i386: the runtime is built with -mincoming-stack-boundary=2 (Windows callers keep 4-byte alignment, host code wants
+ * 16), so every function that calls anything realigns its stack in the prologue, also on its fast path
+ * (Enter+LeaveCriticalSection 6.7 -> 12.3 ns). The call is hidden in asm (register arguments, no stack change, so the
+ * caller's unwind info stays right) and the callee, compiled code too, realigns itself. x64: an ms_abi callee, so
+ * that an ms_abi caller does not spill xmm6-15 (process.md). */
+#ifdef __x86_64__
+#define TT_COLD_FN __attribute__((ms_abi, noinline, cold))
+#define TT_COLD_CALL(fn, a, b) ((uintptr_t)(fn)((uintptr_t)(a), (uintptr_t)(b)))
+#else
+#define TT_COLD_FN __attribute__((regparm(2), noinline, cold, used))
+#define TT_COLD_CALL(fn, a, b) ({                                                                                     \
+    static_assert(__is_function(__typeof__(fn)), "TT_COLD_CALL: fn must name a function, not a pointer");          \
+    uintptr_t (__attribute__((regparm(2))) *const tt_cc_check_)(uintptr_t, uintptr_t) = (fn); (void)tt_cc_check_;    \
+    uintptr_t tt_cc_a_ = (uintptr_t)(a), tt_cc_b_ = (uintptr_t)(b), tt_cc_c_;                                         \
+    __asm__ volatile("call %P[f]" : "+a"(tt_cc_a_), "+d"(tt_cc_b_), "=c"(tt_cc_c_) : [f] "X"(fn)                     \
+                     : "memory", "cc", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",                 \
+                       "st", "st(1)", "st(2)", "st(3)", "st(4)", "st(5)", "st(6)", "st(7)");                          \
+    (void)tt_cc_c_; tt_cc_a_; })
+#endif
 /* a layout check written with the x64 sizes */
 #define TT_ASSERT64(cond, ...) static_assert(!TT_64 || (cond), "" __VA_ARGS__)
 /* the variable arguments of a WINAPI/CDECL varargs export */

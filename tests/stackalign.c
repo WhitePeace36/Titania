@@ -5,8 +5,8 @@
  * function it compiles realigns before it calls on; the asm entries (WOW64 transition, unix calls) align too.
  * Here builtins are entered at every esp mod 16 (0, 4, 8, 12) straight from asm (tests/stackalign.h) on paths that
  * reach host code needing the alignment: process creation (fork/spawn), threads, files, printf of floating point,
- * large copies, locks, TLS, library loading, and the callbacks a builtin runs (qsort, exceptions, APCs, fibers),
- * which enter builtins misaligned again. Without the realignment these crash (the build's own SSE spills fault
+ * large copies, locks (their contended slow paths too), TLS, library loading, and the callbacks a builtin runs
+ * (qsort, exceptions, APCs, fibers, InitOnce), which enter builtins misaligned again. Without the realignment these crash (the build's own SSE spills fault
  * first). x64: the same calls at the ABI's alignment (sanity).
  * "stackalign.exe bench": ns per call of the hot exports (GetTickCount, TlsGetValue, Enter/LeaveCriticalSection, QPC). */
 #include <stdio.h>
@@ -98,6 +98,162 @@ static DWORD WINAPI thread_proc(void *arg)
     return float_text((unsigned)(uintptr_t)arg, buf) ? 0x253 : 1;
 }
 
+/* The lock exports' contended paths: a slow path called from asm (TT_COLD_CALL) out of an export that keeps no
+ * aligned frame, which must realign itself before it reaches the host futex or the program's InitOnce callback
+ * (review 253 M1: only the uncontended paths ran misaligned). A helper thread holds or waits on the lock. */
+static struct {
+    CRITICAL_SECTION cs;
+    SRWLOCK srw;
+    INIT_ONCE once;
+    HANDLE ready;
+    volatile LONG flag, word;
+    BOOL (WINAPI *wait_on_address)(volatile void *, void *, SIZE_T, DWORD);
+} lk;
+enum { HOLD_CS, HOLD_SRW_EXCL, HOLD_SRW_SHARED, WAIT_CS, WAIT_SRW_EXCL, WAIT_SRW_SHARED, WAIT_ADDR, RUN_ONCE };
+static BOOL CALLBACK once_cb(INIT_ONCE *o, void *p, void **c)
+{
+    char buf[64];
+    (void)o;
+    if (p == (void *)2) Sleep(60);   /* RUN_ONCE: the main thread meanwhile waits in the slow path */
+    if (float_text((cur_mod + 4) & 15, buf)) InterlockedIncrement(&cb_ok);   /* entered from the slow path, misaligned */
+    if (c) *c = (void *)0x2530;
+    return p != (void *)1;   /* 1: the callback fails */
+}
+static DWORD WINAPI lock_thread(void *arg)
+{
+    LONG zero = 0;
+    void *ctx = NULL;
+    switch ((uintptr_t)arg) {
+    case HOLD_CS: EnterCriticalSection(&lk.cs); SetEvent(lk.ready); Sleep(60); LeaveCriticalSection(&lk.cs); break;
+    case HOLD_SRW_EXCL: AcquireSRWLockExclusive(&lk.srw); SetEvent(lk.ready); Sleep(60); ReleaseSRWLockExclusive(&lk.srw); break;
+    case HOLD_SRW_SHARED: AcquireSRWLockShared(&lk.srw); SetEvent(lk.ready); Sleep(60); ReleaseSRWLockShared(&lk.srw); break;
+    case WAIT_CS: SetEvent(lk.ready); EnterCriticalSection(&lk.cs); lk.flag = 1; LeaveCriticalSection(&lk.cs); break;
+    case WAIT_SRW_EXCL: SetEvent(lk.ready); AcquireSRWLockExclusive(&lk.srw); lk.flag = 1; ReleaseSRWLockExclusive(&lk.srw); break;
+    case WAIT_SRW_SHARED: SetEvent(lk.ready); AcquireSRWLockShared(&lk.srw); lk.flag = 1; ReleaseSRWLockShared(&lk.srw); break;
+    case WAIT_ADDR:
+        SetEvent(lk.ready);
+        while (lk.word == 0) lk.wait_on_address(&lk.word, &zero, sizeof zero, 10000);
+        lk.flag = 1;
+        break;
+    case RUN_ONCE: SetEvent(lk.ready); if (!InitOnceExecuteOnce(&lk.once, once_cb, (void *)2, &ctx)) return 1; break;
+    }
+    return 0;
+}
+static HANDLE start_lock_thread(unsigned op)
+{
+    ResetEvent(lk.ready);
+    lk.flag = 0;
+    HANDLE t = CreateThread(NULL, 0, lock_thread, (void *)(uintptr_t)op, 0, NULL);
+    CHECK(t && WaitForSingleObject(lk.ready, 10000) == WAIT_OBJECT_0);
+    return t;
+}
+static int join(HANDLE t)
+{
+    DWORD code = 1;
+    int ok = t && WaitForSingleObject(t, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 0;
+    if (t) CloseHandle(t);
+    return ok;
+}
+static void run_locks(unsigned mod)
+{
+    void *ctx;
+    DWORD t0;
+    HANDLE t;
+    /* InitOnceExecuteOnce: the first run (callback from the slow path), the done path, a failing callback */
+    InitOnceInitialize(&lk.once);
+    cb_ok = 0; ctx = NULL;
+    CHECK(CALL(mod, InitOnceExecuteOnce, P(&lk.once), P(once_cb), 0, P(&ctx)) == TRUE && cb_ok == 1 && ctx == (void *)0x2530);
+    ctx = NULL;
+    CHECK(CALL(mod, InitOnceExecuteOnce, P(&lk.once), P(once_cb), 0, P(&ctx)) == TRUE && cb_ok == 1 && ctx == (void *)0x2530);
+    InitOnceInitialize(&lk.once);
+    cb_ok = 0;
+    CHECK(CALL(mod, InitOnceExecuteOnce, P(&lk.once), P(once_cb), 1, 0) == FALSE && cb_ok == 1);   /* failure path */
+    CHECK(CALL(mod, InitOnceExecuteOnce, P(&lk.once), P(once_cb), 0, 0) == TRUE && cb_ok == 2);    /* not done: runs again */
+    /* ... and waiting while another thread runs it */
+    InitOnceInitialize(&lk.once);
+    cb_ok = 0;
+    t = start_lock_thread(RUN_ONCE);
+    Sleep(20);
+    ctx = NULL;
+    CHECK(CALL(mod, InitOnceExecuteOnce, P(&lk.once), P(once_cb), 0, P(&ctx)) == TRUE && ctx == (void *)0x2530 && cb_ok == 1);
+    CHECK(join(t));
+    /* SRW locks, uncontended */
+    InitializeSRWLock(&lk.srw);
+    CALL(mod, AcquireSRWLockExclusive, P(&lk.srw));
+    CHECK(!TryAcquireSRWLockShared(&lk.srw));
+    CALL(mod, ReleaseSRWLockExclusive, P(&lk.srw));
+    CALL(mod, AcquireSRWLockShared, P(&lk.srw));
+    CALL(mod, AcquireSRWLockShared, P(&lk.srw));
+    CHECK(!TryAcquireSRWLockExclusive(&lk.srw));
+    CALL(mod, ReleaseSRWLockShared, P(&lk.srw));
+    CALL(mod, ReleaseSRWLockShared, P(&lk.srw));
+    CHECK(TryAcquireSRWLockExclusive(&lk.srw));
+    ReleaseSRWLockExclusive(&lk.srw);
+    /* contended: the caller sleeps in the slow path (futex wait) */
+    t = start_lock_thread(HOLD_CS);
+    t0 = GetTickCount();
+    CALL(mod, EnterCriticalSection, P(&lk.cs));
+    CHECK(GetTickCount() - t0 >= 20 && lk.cs.RecursionCount == 1 && lk.cs.OwningThread == (HANDLE)(uintptr_t)GetCurrentThreadId());
+    CALL(mod, LeaveCriticalSection, P(&lk.cs));
+    CHECK(join(t));
+    t = start_lock_thread(HOLD_SRW_EXCL);
+    t0 = GetTickCount();
+    CALL(mod, AcquireSRWLockExclusive, P(&lk.srw));
+    CHECK(GetTickCount() - t0 >= 20);
+    CALL(mod, ReleaseSRWLockExclusive, P(&lk.srw));
+    CHECK(join(t));
+    t = start_lock_thread(HOLD_SRW_EXCL);
+    t0 = GetTickCount();
+    CALL(mod, AcquireSRWLockShared, P(&lk.srw));
+    CHECK(GetTickCount() - t0 >= 20);
+    CALL(mod, ReleaseSRWLockShared, P(&lk.srw));
+    CHECK(join(t));
+    t = start_lock_thread(HOLD_SRW_SHARED);
+    t0 = GetTickCount();
+    CALL(mod, AcquireSRWLockExclusive, P(&lk.srw));
+    CHECK(GetTickCount() - t0 >= 20);
+    CALL(mod, ReleaseSRWLockExclusive, P(&lk.srw));
+    CHECK(join(t));
+    /* a release that wakes a sleeper (the wake slow path) */
+    CALL(mod, EnterCriticalSection, P(&lk.cs));
+    t = start_lock_thread(WAIT_CS);
+    Sleep(60);
+    CHECK(lk.flag == 0);
+    CALL(mod, LeaveCriticalSection, P(&lk.cs));
+    CHECK(join(t) && lk.flag == 1);
+    CALL(mod, AcquireSRWLockExclusive, P(&lk.srw));
+    t = start_lock_thread(WAIT_SRW_EXCL);
+    Sleep(60);
+    CHECK(lk.flag == 0);
+    CALL(mod, ReleaseSRWLockExclusive, P(&lk.srw));
+    CHECK(join(t) && lk.flag == 1);
+    CALL(mod, AcquireSRWLockShared, P(&lk.srw));
+    t = start_lock_thread(WAIT_SRW_EXCL);
+    Sleep(60);
+    CHECK(lk.flag == 0);
+    CALL(mod, ReleaseSRWLockShared, P(&lk.srw));   /* the last shared owner wakes the writer */
+    CHECK(join(t) && lk.flag == 1);
+    CALL(mod, AcquireSRWLockExclusive, P(&lk.srw));
+    t = start_lock_thread(WAIT_SRW_SHARED);
+    Sleep(60);
+    CHECK(lk.flag == 0);
+    CALL(mod, ReleaseSRWLockExclusive, P(&lk.srw));
+    CHECK(join(t) && lk.flag == 1);
+    /* WakeByAddressAll with a sleeper; with none it returns at once */
+    CHECK(lk.wait_on_address != NULL);
+    if (lk.wait_on_address) {
+        lk.word = 0;
+        t = start_lock_thread(WAIT_ADDR);
+        Sleep(60);
+        CHECK(lk.flag == 0);
+        lk.word = 1;
+        CALL(mod, WakeByAddressAll, P(&lk.word));
+        CHECK(join(t) && lk.flag == 1);
+        CALL(mod, WakeByAddressAll, P(&lk.word));
+        CALL(mod, WakeByAddressSingle, P(&lk.word));
+    }
+}
+
 static void run_mod(unsigned mod, const char *self, const char *tmpfile)
 {
     char buf[64];
@@ -127,6 +283,7 @@ static void run_mod(unsigned mod, const char *self, const char *tmpfile)
     CHECK(CALL(mod, TryEnterCriticalSection, P(&cs)) == TRUE);
     LeaveCriticalSection(&cs);
     DeleteCriticalSection(&cs);
+    run_locks(mod);
     LARGE_INTEGER q = { { 0, 0 } };
     CHECK(CALL(mod, QueryPerformanceCounter, P(&q)) && q.QuadPart > 0);
     /* CRT: printf of floating point, a large copy */
@@ -240,6 +397,9 @@ int main(int argc, char **argv)
     crt_memcpy = (memcpy_fn)GetProcAddress(crt, "memcpy");
     crt_qsort = (qsort_fn)GetProcAddress(crt, "qsort");
     CHECK(crt_sprintf && crt_memcpy && crt_qsort);
+    InitializeCriticalSection(&lk.cs);
+    lk.ready = CreateEventA(NULL, TRUE, FALSE, NULL);
+    lk.wait_on_address = (void *)GetProcAddress(LoadLibraryA("kernelbase.dll"), "WaitOnAddress");
     if (fails) return 1;
     char self[MAX_PATH], tmp[MAX_PATH], tmpfile[MAX_PATH + 32];
     GetModuleFileNameA(NULL, self, sizeof self);
