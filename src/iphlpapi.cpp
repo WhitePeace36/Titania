@@ -1141,18 +1141,29 @@ void find_owners(std::vector<conn> &v)
     socket_inodes(self, mine);
     tt::ScopedLock l(lk);
     if (!others) others = new std::vector<std::pair<unsigned long, DWORD>>();
-    if (!have_others || now - others_at >= 1000000000 || now < others_at) {
+    auto refresh = [&]() {
         others->clear();
         for (const tt_procinfo &p : tt_proclist()) if (p.pid != self) socket_inodes(p.pid, *others);
         std::sort(others->begin(), others->end());
         others_at = now; have_others = true;
-    }
-    for (conn &c : v) {
-        for (auto &m : mine) if (m.first == c.inode) { c.pid = self; break; }
-        if (c.pid) continue;
-        auto it = std::lower_bound(others->begin(), others->end(), std::make_pair(c.inode, (DWORD)0));
-        if (it != others->end() && it->first == c.inode) c.pid = it->second;
-    }
+    };
+    auto lookup = [&]() {   /* the connections still without an owner: whether there are any */
+        bool missing = false;
+        for (conn &c : v) {
+            if (c.pid) continue;
+            for (auto &m : mine) if (m.first == c.inode) { c.pid = self; break; }
+            if (c.pid) continue;
+            auto it = std::lower_bound(others->begin(), others->end(), std::make_pair(c.inode, (DWORD)0));
+            if (it != others->end() && it->first == c.inode) c.pid = it->second;
+            else missing = true;
+        }
+        return missing;
+    };
+    bool fresh = !have_others || now - others_at >= 1000000000 || now < others_at;
+    if (fresh) refresh();
+    /* a socket in no process of the cache: refreshed at once if the cache is older than 100 ms (review 237 L3: a helper's
+     * listener opened just after a refresh had owner 0 for up to a second; host-owned sockets stay 0, rate-limited) */
+    if (lookup() && !fresh && now - others_at >= 100000000) { refresh(); lookup(); }
 }
 bool by_local(const conn &a, const conn &b)
 {

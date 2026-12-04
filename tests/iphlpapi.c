@@ -601,9 +601,80 @@ static void test_dnsapi_more(void)
     CloseHandle(qex_done);
 }
 
-int main(void)
+/* the owner of port (network order) in the IPv4 listener table (0: none, -1: no such listener) */
+static long listener_owner(DWORD port)
+{
+    DWORD sz = 0; long o = -1;
+    GetExtendedTcpTable(NULL, &sz, FALSE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0);
+    MIB_TCPTABLE_OWNER_PID *t = (MIB_TCPTABLE_OWNER_PID *)malloc(sz + 4096); sz += 4096;
+    if (GetExtendedTcpTable(t, &sz, FALSE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0) == NO_ERROR)
+        for (DWORD i = 0; i < t->dwNumEntries; i++) if (t->table[i].dwLocalPort == port) o = (long)t->table[i].dwOwningPid;
+    free(t);
+    return o;
+}
+/* child: a helper process that opens a listener once told to (review 237 L3) */
+static int listen_child(void)
+{
+    HANDLE go = OpenEventA(SYNCHRONIZE, FALSE, "tt_iphlp_go"), ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, "tt_iphlp_ready");
+    HANDLE done = OpenEventA(SYNCHRONIZE, FALSE, "tt_iphlp_done");
+    if (!go || !ready || !done) return 1;
+    SetEvent(ready);   /* running: the parent fills the owner cache now */
+    if (WaitForSingleObject(go, 10000)) return 1;
+    SOCKET ls = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = { 0 }; int al = sizeof a;
+    a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(ls, (struct sockaddr *)&a, sizeof a) || listen(ls, 1) || getsockname(ls, (struct sockaddr *)&a, &al)) return 1;
+    printf("%u\n", (unsigned)ntohs(a.sin_port));
+    fflush(stdout);
+    SetEvent(ready);
+    WaitForSingleObject(done, 10000);
+    closesocket(ls);
+    return 0;
+}
+/* another Titania process's listener opened just after the owner cache was filled has that owner at once (bug,
+ * review 237 L3: owner 0 for up to a second, and a caller that checked once saw "port taken by someone else") */
+static void test_owner_refresh(void)
+{
+    HANDLE go = CreateEventA(NULL, FALSE, FALSE, "tt_iphlp_go"), ready = CreateEventA(NULL, FALSE, FALSE, "tt_iphlp_ready");
+    HANDLE done = CreateEventA(NULL, TRUE, FALSE, "tt_iphlp_done");
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE rd, wr;
+    CHECK(CreatePipe(&rd, &wr, &sa, 0));
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    char exe[MAX_PATH], cmd[MAX_PATH + 16];
+    GetModuleFileNameA(NULL, exe, MAX_PATH);
+    snprintf(cmd, sizeof cmd, "\"%s\" listen", exe);
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
+    si.dwFlags = STARTF_USESTDHANDLES; si.hStdOutput = wr; si.hStdError = wr; si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    BOOL ok = CreateProcessA(exe, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    CHECK(ok);
+    CloseHandle(wr);
+    if (!ok) { CloseHandle(rd); return; }
+    CHECK(WaitForSingleObject(ready, 10000) == WAIT_OBJECT_0);
+    CHECK(listener_owner(0) == -1);   /* fills the cache: the child runs, without a listener yet */
+    SetEvent(go);
+    CHECK(WaitForSingleObject(ready, 10000) == WAIT_OBJECT_0);
+    char buf[32] = { 0 }; DWORD n = 0;
+    ReadFile(rd, buf, sizeof buf - 1, &n, NULL);
+    unsigned port = (unsigned)atoi(buf);
+    CHECK(port != 0);
+    Sleep(150);   /* past the 100 ms refresh limit, well within the one-second cache */
+    long o = listener_owner(htons((u_short)port));
+    if (o != (long)pi.dwProcessId) printf("owner of the helper's listener: %ld, not %lu\n", o, pi.dwProcessId);
+    CHECK(o == (long)pi.dwProcessId);
+    CHECK(listener_owner(htons((u_short)port)) == (long)pi.dwProcessId);   /* cached now */
+    SetEvent(done);
+    CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0);
+    DWORD code = 99; GetExitCodeProcess(pi.hProcess, &code);
+    CHECK(code == 0);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(rd);
+    CloseHandle(go); CloseHandle(ready); CloseHandle(done);
+}
+
+int main(int argc, char **argv)
 {
     WSADATA d; WSAStartup(MAKEWORD(2, 2), &d);
+    if (argc > 1 && !strcmp(argv[1], "listen")) return listen_child();
     ULONG size = 0;
     CHECK(GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_INCLUDE_GATEWAYS, NULL, NULL, &size) == ERROR_BUFFER_OVERFLOW && size > sizeof(IP_ADAPTER_ADDRESSES));
     IP_ADAPTER_ADDRESSES *aa = (IP_ADAPTER_ADDRESSES *)malloc(size);
@@ -810,6 +881,7 @@ int main(void)
             CHECK(found == 1);
             closesocket(extra); free(all);
         }
+        test_owner_refresh();
         tsz = 0; GetExtendedTcpTable(NULL, &tsz, FALSE, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
         tt = (MIB_TCPTABLE_OWNER_PID *)realloc(tt, tsz + 4096); tsz += 4096;
         CHECK(GetExtendedTcpTable(tt, &tsz, FALSE, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0) == NO_ERROR);
