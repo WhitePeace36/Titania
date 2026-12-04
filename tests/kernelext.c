@@ -2977,6 +2977,54 @@ static void test_expand_for_user(void)
     SetEnvironmentVariableW(L"TTXENV", NULL);
 }
 
+/* SetEnvironmentStringsW: the block replaces the process environment (bug: missing, ARC Raiders imports it) */
+static int env_block_count(void)
+{
+    WCHAR *b = GetEnvironmentStringsW(); int n = 0;
+    for (WCHAR *p = b; p && *p; p += wcslen(p) + 1) n++;
+    FreeEnvironmentStringsW(b);
+    return n;
+}
+static void test_set_env_strings(void)
+{
+    typedef BOOL (WINAPI *ses_t)(WCHAR *);
+    ses_t ses = (ses_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "SetEnvironmentStringsW");
+    ses_t ses_kb = (ses_t)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "SetEnvironmentStringsW");
+    if (!ses || !ses_kb) { printf("FAIL SetEnvironmentStringsW missing\n"); fails++; return; }
+    SetEnvironmentVariableW(L"TTXSAVE", L"kept");
+    WCHAR *saved = GetEnvironmentStringsW(), v[64];
+    size_t len = 0; while (saved[len] || saved[len + 1]) len++;
+    WCHAR *copy = malloc((len + 2) * sizeof(WCHAR)); memcpy(copy, saved, (len + 2) * sizeof(WCHAR));
+    FreeEnvironmentStringsW(saved);
+    /* an entry without '=' after its first character: nothing changes */
+    static WCHAR bad1[] = L"TTA=1\0NOEQUALS\0", bad2[] = L"=LEADONLY\0";
+    SetLastError(0xdeadbeef);
+    CHECK(!ses(bad1) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!ses(bad2) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!ses(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(GetEnvironmentVariableW(L"TTXSAVE", v, 64) == 4 && !GetEnvironmentVariableW(L"TTA", v, 64));
+    /* a new environment: the old names are gone, a later entry of a name (any case) replaces an earlier one */
+    static WCHAR next[] = L"TTA=1\0=C:=C:\\x\0ttb=2\0TTB=3\0TTE=\0";
+    CHECK(ses(next));
+    CHECK(GetEnvironmentVariableW(L"TTA", v, 64) == 1 && !wcscmp(v, L"1"));
+    CHECK(GetEnvironmentVariableW(L"ttb", v, 64) == 1 && !wcscmp(v, L"3"));
+    CHECK(GetEnvironmentVariableW(L"=C:", v, 64) == 4 && !wcscmp(v, L"C:\\x"));
+    SetLastError(0xdeadbeef);
+    CHECK(!GetEnvironmentVariableW(L"TTXSAVE", v, 64) && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+    CHECK(env_block_count() == 4);
+    /* empty, through kernelbase's export */
+    static WCHAR empty[] = L"\0";
+    CHECK(ses_kb(empty) && env_block_count() == 0);
+    CHECK(SetEnvironmentVariableW(L"TTA", L"x") && env_block_count() == 1);
+    /* back */
+    CHECK(ses(copy));
+    CHECK(GetEnvironmentVariableW(L"TTXSAVE", v, 64) == 4 && !GetEnvironmentVariableW(L"TTA", v, 64));
+    free(copy);
+    SetEnvironmentVariableW(L"TTXSAVE", NULL);
+}
+
 /* CreateFileMapping(SEC_IMAGE): views of a PE file laid out as an image.
  * Bug: SEC_IMAGE was ignored and the view was the flat file; the .NET runtime read garbage metadata
  * from mscorlib.dll at its RVAs ("mscorlib.dll could not be opened"). */
@@ -5278,6 +5326,7 @@ int main(int argc, char **argv)
     test_compression_fsctl();
 
     test_expand_for_user();
+    test_set_env_strings();
     if (!fails) printf("KERNELEXT OK\n");
     return fails;
 }
