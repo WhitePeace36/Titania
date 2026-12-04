@@ -3466,18 +3466,20 @@ static HANDLE tpa_got, tpa_go;
 static DWORD WINAPI tpa_hold(void *m) { WaitForSingleObject((HANDLE)m, INFINITE); SetEvent(tpa_got); WaitForSingleObject(tpa_go, 5000); return 0; }   /* then abandons it */
 /* review 235 L2: UnregisterWaitEx(INVALID_HANDLE_VALUE) from the wait's own callback while a second fire is queued or
  * running: TRUE (bug: FALSE with ERROR_IO_PENDING, a failure for callers of the blocking form); a queued one never runs */
-static HANDLE uw_rw, uw_ev, uw_release, uw_done;
-static volatile LONG uw_calls, uw_ret = -1, uw_err, uw_after;
+/* review 242 M1: ... and returns only once the other callback (running on another worker) has returned (bug: TRUE
+ * while it still ran; the app then frees its context) */
+static HANDLE uw_rw, uw_ev, uw_done;
+static volatile LONG uw_calls, uw_ret = -1, uw_err, uw_after, uw_second_end, uw_second_end_at_ret;
 static void CALLBACK uw_cb(void *ctx, BOOLEAN fired)
 {
     (void)ctx; (void)fired;
-    if (InterlockedIncrement(&uw_calls) != 1) { WaitForSingleObject(uw_release, 3000); return; }
+    if (InterlockedIncrement(&uw_calls) != 1) { Sleep(300); uw_second_end = 1; return; }
     SetEvent(uw_ev);   /* the re-armed wait fires again: queued, or running on another worker */
     Sleep(100);
     SetLastError(0xdeadbeef);
     uw_ret = UnregisterWaitEx(uw_rw, INVALID_HANDLE_VALUE);
     uw_err = GetLastError();
-    uw_after = uw_calls;
+    uw_after = uw_calls; uw_second_end_at_ret = uw_second_end;
     SetEvent(uw_done);
 }
 static void test_tp_wait_followups(BOOL (WINAPI *set_ex)(PTP_WAIT, HANDLE, PFILETIME, void *))
@@ -3540,20 +3542,135 @@ static void test_tp_wait_followups(BOOL (WINAPI *set_ex)(PTP_WAIT, HANDLE, PFILE
     CloseThreadpoolWait(w);
 
     /* 3. UnregisterWaitEx(INVALID_HANDLE_VALUE) from its own callback with a second fire outstanding */
-    uw_ev = CreateEventW(NULL, FALSE, FALSE, NULL); uw_release = CreateEventW(NULL, TRUE, FALSE, NULL); uw_done = CreateEventW(NULL, FALSE, FALSE, NULL);
-    uw_calls = 0; uw_ret = -1; uw_err = 0; uw_after = 0;
+    uw_ev = CreateEventW(NULL, FALSE, FALSE, NULL); uw_done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    uw_calls = 0; uw_ret = -1; uw_err = 0; uw_after = 0; uw_second_end = 0; uw_second_end_at_ret = 0;
     CHECK(RegisterWaitForSingleObject(&uw_rw, uw_ev, uw_cb, NULL, INFINITE, 0));
     SetEvent(uw_ev);
     CHECK(WaitForSingleObject(uw_done, 5000) == WAIT_OBJECT_0);
     if (uw_ret != TRUE) printf("UnregisterWaitEx(INVALID_HANDLE_VALUE) from its callback: %ld, error %lu\n", uw_ret, uw_err);
     CHECK(uw_ret == TRUE);
-    SetEvent(uw_release);   /* a second callback already running ends */
-    Sleep(100);
+    if (uw_after == 2 && !uw_second_end_at_ret) printf("UnregisterWaitEx(INVALID_HANDLE_VALUE) from its callback returned while another callback ran\n");
+    CHECK(uw_after < 2 || uw_second_end_at_ret);
     SetEvent(uw_ev);        /* unregistered: no callback */
     Sleep(50);
     CHECK(uw_calls == uw_after && uw_after <= 2);
-    CloseHandle(uw_ev); CloseHandle(uw_release); CloseHandle(uw_done);
+    CloseHandle(uw_ev); CloseHandle(uw_done);
     CloseHandle(done);
+}
+/* review 242 M1: a repeating registered wait signalled in a tight loop; one of its callbacks calls
+ * UnregisterWaitEx(INVALID_HANDLE_VALUE). When it returns, every other callback has returned and none starts later
+ * (bug: TRUE while another callback still ran, and a fire the waiter had counted but not yet queued ran afterwards) */
+static HANDLE ul_rw, ul_ev, ul_done;
+static volatile LONG ul_started, ul_ended, ul_late, ul_stop, ul_once, ul_ret, ul_err, ul_ret_started, ul_ret_ended, ul_returned;
+static void CALLBACK ul_cb(void *ctx, BOOLEAN fired)
+{
+    (void)ctx; (void)fired;
+    LONG n = InterlockedIncrement(&ul_started);
+    if (ul_returned) InterlockedIncrement(&ul_late);
+    if (n >= 20 && !InterlockedExchange(&ul_once, 1)) {
+        SetLastError(0xdeadbeef);
+        ul_ret = UnregisterWaitEx(ul_rw, INVALID_HANDLE_VALUE); ul_err = GetLastError();
+        ul_ret_started = ul_started; ul_ret_ended = ul_ended; ul_returned = 1;
+        InterlockedIncrement(&ul_ended);
+        SetEvent(ul_done);
+        return;
+    }
+    for (volatile int i = 0; i < (n % 7) * 3000; i++) {}   /* overlapping callbacks of varying length */
+    InterlockedIncrement(&ul_ended);
+}
+static DWORD WINAPI ul_signaller(void *p) { (void)p; while (!ul_stop) SetEvent(ul_ev); return 0; }
+/* two callbacks of one wait both unregister it with INVALID_HANDLE_VALUE: one waits for the other and succeeds, the
+ * other fails with ERROR_INVALID_HANDLE at once (both waiting for each other would hang) */
+static HANDLE dw_rw, dw_ev, dw_in2, dw_done;
+static volatile LONG dw_calls, dw_true, dw_false_ih, dw_other, dw_finished;
+static void CALLBACK dw_cb(void *ctx, BOOLEAN fired)
+{
+    (void)ctx; (void)fired;
+    LONG n = InterlockedIncrement(&dw_calls);
+    if (n == 1) { SetEvent(dw_ev); WaitForSingleObject(dw_in2, 3000); }
+    else if (n == 2) { SetEvent(dw_in2); Sleep(50); }
+    else return;
+    SetLastError(0xdeadbeef);
+    BOOL r = UnregisterWaitEx(dw_rw, INVALID_HANDLE_VALUE);
+    DWORD e = GetLastError();
+    if (r) InterlockedIncrement(&dw_true); else if (e == ERROR_INVALID_HANDLE) InterlockedIncrement(&dw_false_ih); else InterlockedIncrement(&dw_other);
+    if (InterlockedIncrement(&dw_finished) == 2) SetEvent(dw_done);
+}
+/* review 235 L3: CloseThreadpoolCleanupGroupMembers(cancel TRUE) races a signalled wait, a due timer and a submitted
+ * work item: when it returns none of their callbacks runs or starts (ctx: the round; cg_closed: last closed round) */
+static volatile LONG cg_closed = -1, cg_late, cg_started, cg_ended;
+static void cg_enter(void *ctx) { InterlockedIncrement(&cg_started); if (cg_closed >= (LONG)(LONG_PTR)ctx) InterlockedIncrement(&cg_late); }
+static void CALLBACK cg_wait_cb(PTP_CALLBACK_INSTANCE in, void *ctx, PTP_WAIT w, TP_WAIT_RESULT r) { (void)in; (void)w; (void)r; cg_enter(ctx); InterlockedIncrement(&cg_ended); }
+static void CALLBACK cg_timer_cb(PTP_CALLBACK_INSTANCE in, void *ctx, PTP_TIMER t) { (void)in; (void)t; cg_enter(ctx); InterlockedIncrement(&cg_ended); }
+static void CALLBACK cg_work_cb(PTP_CALLBACK_INSTANCE in, void *ctx, PTP_WORK w) { (void)in; (void)w; cg_enter(ctx); for (volatile int i = 0; i < 2000; i++) {} InterlockedIncrement(&cg_ended); }
+static void test_tp_unregister_races(void)
+{
+    /* invalid arguments */
+    SetLastError(0xdeadbeef);
+    CHECK(!UnregisterWaitEx(NULL, INVALID_HANDLE_VALUE) && GetLastError() == ERROR_INVALID_HANDLE);
+
+    /* 1. tight loop */
+    ul_done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    int rounds = 0, bad = 0;
+    for (int it = 0; it < 30 && !bad; it++, rounds++) {
+        ul_started = ul_ended = ul_late = ul_stop = ul_once = ul_returned = ul_ret_started = ul_ret_ended = 0; ul_ret = -1; ul_err = 0;
+        ul_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+        CHECK(RegisterWaitForSingleObject(&ul_rw, ul_ev, ul_cb, NULL, INFINITE, WT_EXECUTEDEFAULT));
+        HANDLE sig = CreateThread(NULL, 0, ul_signaller, NULL, 0, NULL);
+        DWORD wr = WaitForSingleObject(ul_done, 10000);   /* watchdog */
+        ul_stop = 1; WaitForSingleObject(sig, 5000); CloseHandle(sig);
+        if (wr != WAIT_OBJECT_0) { printf("tight-loop unregister: no unregister after 10 s (started %ld)\n", ul_started); bad++; break; }
+        LONG at_ret = ul_ret_started;
+        Sleep(it == 29 ? 200 : 20);   /* (200 ms once: no callback afterwards) */
+        if (ul_ret != TRUE || ul_ret_ended != at_ret - 1 || ul_started != at_ret || ul_late) {
+            printf("tight-loop unregister %d: ret %ld err %lu, at return %ld started %ld ended, later %ld started, %ld late\n",
+                   it, ul_ret, ul_err, at_ret, ul_ret_ended, ul_started, ul_late);
+            bad++;
+        }
+        CloseHandle(ul_ev);
+    }
+    CHECK(!bad && rounds == 30);
+    CloseHandle(ul_done);
+
+    /* 2. two callbacks unregister at once */
+    dw_ev = CreateEventW(NULL, FALSE, FALSE, NULL); dw_in2 = CreateEventW(NULL, FALSE, FALSE, NULL); dw_done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    dw_calls = dw_true = dw_false_ih = dw_other = dw_finished = 0;
+    CHECK(RegisterWaitForSingleObject(&dw_rw, dw_ev, dw_cb, NULL, INFINITE, WT_EXECUTEDEFAULT));
+    SetEvent(dw_ev);
+    CHECK(WaitForSingleObject(dw_done, 10000) == WAIT_OBJECT_0);   /* watchdog: a hang is a failure */
+    if (dw_true != 1 || dw_false_ih != 1) printf("double unregister: %ld TRUE, %ld ERROR_INVALID_HANDLE, %ld other\n", dw_true, dw_false_ih, dw_other);
+    CHECK(dw_true == 1 && dw_false_ih == 1 && !dw_other);
+    SetEvent(dw_ev); Sleep(50);
+    CHECK(dw_calls == 2);
+    CloseHandle(dw_ev); CloseHandle(dw_in2); CloseHandle(dw_done);
+
+    /* 3. cleanup group cancel race */
+    cg_closed = -1; cg_late = cg_started = cg_ended = 0;
+    int running_after = 0;
+    for (int it = 0; it < 300; it++) {
+        TP_CALLBACK_ENVIRON env; InitializeThreadpoolEnvironment(&env);
+        PTP_CLEANUP_GROUP g = CreateThreadpoolCleanupGroup();
+        SetThreadpoolCallbackCleanupGroup(&env, g, NULL);
+        HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+        PTP_WAIT w = CreateThreadpoolWait(cg_wait_cb, (void *)(LONG_PTR)it, &env);
+        PTP_TIMER t = CreateThreadpoolTimer(cg_timer_cb, (void *)(LONG_PTR)it, &env);
+        PTP_WORK wk = CreateThreadpoolWork(cg_work_cb, (void *)(LONG_PTR)it, &env);
+        CHECK(w && t && wk);
+        SetThreadpoolWait(w, ev, NULL);
+        FILETIME due = { (DWORD)-1, (DWORD)-1 };   /* -1: due at once */
+        SetThreadpoolTimer(t, &due, 0, 0);
+        SubmitThreadpoolWork(wk); SubmitThreadpoolWork(wk);
+        SetEvent(ev);
+        for (volatile int i = 0; i < (it % 13) * 500; i++) {}
+        CloseThreadpoolCleanupGroupMembers(g, TRUE, NULL);
+        if (cg_started != cg_ended) running_after++;
+        cg_closed = it;
+        CloseThreadpoolCleanupGroup(g); DestroyThreadpoolEnvironment(&env);
+        CloseHandle(ev);
+    }
+    Sleep(200);
+    if (cg_late || running_after) printf("cleanup group cancel: %ld callbacks started after the close, %d closes returned while one ran\n", cg_late, running_after);
+    CHECK(!cg_late && !running_after && cg_started == cg_ended);
 }
 static void test_tp_wait_give_back(BOOL (WINAPI *set_ex)(PTP_WAIT, HANDLE, PFILETIME, void *))
 {
@@ -3811,6 +3928,7 @@ static void test_tp_waits(void)
     CloseHandle(ev); CloseHandle(done);
     test_tp_wait_give_back(set_ex);
     test_tp_wait_followups(set_ex);
+    test_tp_unregister_races();
 }
 
 int main(int argc, char **argv)

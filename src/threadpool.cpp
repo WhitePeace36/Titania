@@ -65,6 +65,8 @@ struct item_owner {
     int kind = 0;                                             /* 'W'ork, 'T'imer, 'A'wait, 'S'imple */
     tp_pool *pool = nullptr;                           /* CallbackEnvironment's pool; null: the default pool */
     bool closed = false;                                      /* closed while callbacks were outstanding: freed when idle */
+    bool drop = false;   /* lock: queued callbacks are dropped, not run (blocking unregister from its own callback, group
+                          * cancel: also a fire counted queued but not submitted yet, which cancel_queued cannot see) */
     void (*destroy)(item_owner *) = nullptr;                  /* frees the object (Close*) */
     void (*free_legacy)(void *) = nullptr; void *legacy = nullptr;   /* timer-queue timer / registered wait */
     HANDLE done_event = nullptr;                              /* signalled when a deferred close frees it */
@@ -77,7 +79,8 @@ void owner_done(item_owner *o, int what)
     pthread_mutex_lock(&o->lock);
     if (what == DONE_RUNNING) o->running--; else o->queued--;
     bool idle = !o->queued && !o->running, reap = idle && o->closed;
-    if (idle && !reap) pthread_cond_broadcast(&o->idle);   /* under the lock: a closer woken by it frees o */
+    /* (drop: an unregister from the object's own callback waits for the others to return, not for idle) */
+    if ((idle || o->drop) && !reap) pthread_cond_broadcast(&o->idle);   /* under the lock: a closer woken by it frees o */
     pthread_mutex_unlock(&o->lock);
     if (reap) o->destroy(o);
 }
@@ -175,7 +178,8 @@ DWORD WINAPI worker_main(void *arg)
         job j = p->jobs.front(); p->jobs.pop_front();
         pthread_mutex_unlock(&q_lock);
         item_owner *o = j.owner;
-        pthread_mutex_lock(&o->lock); o->queued--; o->running++; pthread_mutex_unlock(&o->lock);
+        pthread_mutex_lock(&o->lock); o->queued--; o->running++; bool drop = o->drop; pthread_mutex_unlock(&o->lock);
+        if (drop) { owner_done(o, DONE_RUNNING); pthread_mutex_lock(&q_lock); continue; }   /* (may free o) */
         instance in; in.owner = o; in.pool = p;
         tp_current = o;
         o->run(o, &in, j.arg);
@@ -240,6 +244,10 @@ void injector_kick_locked(void)   /* q_lock held */
 void submit(item_owner *o, void *arg, tp_pool *pool = nullptr, bool counted = false)
 {
     if (!counted) { pthread_mutex_lock(&o->lock); o->queued++; pthread_mutex_unlock(&o->lock); }
+    else {   /* a fire counted before a cancel (review 235 L3): dropped here, as a worker would (may free o) */
+        pthread_mutex_lock(&o->lock); bool drop = o->drop; pthread_mutex_unlock(&o->lock);
+        if (drop) { owner_done(o, DONE_QUEUED); return; }
+    }
     pthread_mutex_lock(&q_lock);
     tp_pool *p = pool ? pool : o->pool ? o->pool : default_pool_get();
     p->jobs.push_back({ o, arg, pool_now_ns() });
@@ -262,6 +270,11 @@ void cancel_queued(item_owner *o)
     }
     pthread_mutex_unlock(&q_lock);
     pthread_cond_broadcast(&o->idle);
+}
+/* queued callbacks of o never run from now on (closing for good) */
+void owner_drop(item_owner *o)
+{
+    pthread_mutex_lock(&o->lock); o->drop = true; pthread_mutex_unlock(&o->lock);
 }
 void wait_idle(item_owner *o, bool cancel)
 {
@@ -482,7 +495,8 @@ DWORD WINAPI waiter_main(void *arg)
     static Handle_fn ch = k32<Handle_fn>("CloseHandle");
     HANDLE hs[WAITER_MAX + 1]; uint64_t ids[WAITER_MAX + 1]; uint8_t kinds[WAITER_MAX + 1];
     std::vector<fired> fire; std::vector<HANDLE> stale;
-    int no_progress = 0;   /* failed multi-object waits in a row with no handle found */
+    int no_progress = 0;   /* failed multi-object waits in a row with no handle found, on the same set of waits */
+    uint64_t prev_ids[WAITER_MAX + 1]; int prev_cnt = 0;
     pthread_mutex_lock(&wq_lock);
     for (;;) {
         stale.swap(t->stale);
@@ -494,6 +508,10 @@ DWORD WINAPI waiter_main(void *arg)
             if (w->deadline < next) next = w->deadline;
         }
         bool empty = !t->n;
+        /* another set of waits: failures of the previous ones do not count against it (review 242 L2) */
+        if (cnt != prev_cnt || memcmp(ids + 1, prev_ids + 1, (cnt - 1) * sizeof *ids)) {
+            no_progress = 0; prev_cnt = cnt; memcpy(prev_ids + 1, ids + 1, (cnt - 1) * sizeof *ids);
+        }
         pthread_mutex_unlock(&wq_lock);
         for (HANDLE h : stale) ch(h);   /* handles of disarmed waits: no wait of this thread uses them now */
         stale.clear();
@@ -539,7 +557,7 @@ DWORD WINAPI waiter_main(void *arg)
             if (!progress && ++no_progress >= 50) {
                 /* still failing as a whole, every handle fine alone (a transient failure that lasts): this snapshot's
                  * waits only time out from now on, rather than polling for good */
-                tt_log("threadpool: a wait on %d handles keeps failing; they only time out\n", cnt - 1);
+                TT_FIXME("threadpool: a wait on %d handles keeps failing; they only time out\n", cnt - 1);
                 for (int k = 1; k < cnt; k++)
                     for (int i = 0; i < t->n; i++) if (t->ents[i]->id == ids[k] && t->ents[i]->handle == hs[k]) { t->stale.push_back(hs[k]); t->ents[i]->handle = nullptr; }
                 progress = true;
@@ -878,9 +896,11 @@ static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL 
         o->group = nullptr;
         switch (o->kind) {
         /* this one waits for the callbacks (bug fix kept: only the Close* functions are asynchronous) */
-        case 'W': if (cancel) cancel_queued(o); close_wait(o); break;
-        case 'T': { tp_timer *t = (tp_timer *)((uint8_t *)o - offsetof(tp_timer, owner)); timer_arm(&t->entry, 0, 0, false); timer_forget(&t->entry); if (cancel) cancel_queued(o); close_wait(o); break; }
-        case 'A': { wait_state *w = (wait_state *)((uint8_t *)o - offsetof(wait_state, owner)); wait_shutdown(w); if (cancel) cancel_queued(o); close_wait(o); break; }
+        /* cancel: owner_drop too (review 235 L3: a fire the waiter or the timer thread had counted but not yet queued
+         * was invisible to cancel_queued and ran after the call) */
+        case 'W': if (cancel) { owner_drop(o); cancel_queued(o); } close_wait(o); break;
+        case 'T': { tp_timer *t = (tp_timer *)((uint8_t *)o - offsetof(tp_timer, owner)); timer_arm(&t->entry, 0, 0, false); timer_forget(&t->entry); if (cancel) { owner_drop(o); cancel_queued(o); } close_wait(o); break; }
+        case 'A': { wait_state *w = (wait_state *)((uint8_t *)o - offsetof(wait_state, owner)); wait_shutdown(w); if (cancel) { owner_drop(o); cancel_queued(o); } close_wait(o); break; }
         default: break;
         }
     }
@@ -1037,9 +1057,20 @@ static WINAPI BOOL tt_UnregisterWaitEx(HANDLE wait, HANDLE completion)
         /* the blocking form from its own callback: a fire queued meanwhile (a repeating wait re-arms while its callback
          * runs) is dropped, it must not run after the unregister anyway, and the call succeeds (review 235 L2: FALSE
          * with ERROR_IO_PENDING, which callers of the blocking form take as a failure). It cannot wait for itself. */
+        item_owner *o = &w->owner;
         wait_shutdown(w);
-        cancel_queued(&w->owner);
-        close_async(&w->owner);   /* may free l and w */
+        /* review 242 M1: nothing of it may run after this returns. Fires queued, or counted by the waiter and not yet
+         * submitted, are dropped (drop); callbacks already running on other threads (a repeating wait re-arms while
+         * its callback runs) are waited for: running == 1 is only this one. They run on other threads, so this never
+         * waits for itself. A second unregister racing from another callback of it does not wait (both would wait
+         * for each other): it fails as the handle is going. */
+        pthread_mutex_lock(&o->lock);
+        if (o->drop) { pthread_mutex_unlock(&o->lock); tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        o->drop = true;
+        while (o->running > 1) pthread_cond_wait(&o->idle, &o->lock);
+        pthread_mutex_unlock(&o->lock);
+        cancel_queued(o);
+        close_async(o);   /* may free l and w */
         return TRUE;
     }
     if (completion != (HANDLE)(LONG_PTR)-1) w->owner.done_event = completion;
