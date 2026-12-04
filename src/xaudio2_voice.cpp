@@ -136,7 +136,7 @@ public:
         if (i >= v_->fx.size() || !v_->fx[i].params) return XAUDIO2_E_INVALID_CALL;
         std::vector<BYTE> copy((const BYTE *)p, (const BYTE *)p + size);
         Voice *v = v_;
-        e()->defer(opset, [v, i, copy]() { if (i < v->fx.size() && v->fx[i].params) v->fx[i].params->SetParameters(copy.data(), (UINT32)copy.size()); });
+        e()->defer(opset, v, nullptr, [v, i, copy]() { if (i < v->fx.size() && v->fx[i].params) v->fx[i].params->SetParameters(copy.data(), (UINT32)copy.size()); });
         return S_OK;
     }
     HRESULT WINAPI GetEffectParameters(UINT32 i, void *p, UINT32 size) override
@@ -152,7 +152,7 @@ public:
         if (v_->kind == MASTER || !(v_->flags & XAUDIO2_VOICE_USEFILTER) || !filter_ok(p)) return XAUDIO2_E_INVALID_CALL;
         XAUDIO2_FILTER_PARAMETERS f = *p;
         Voice *v = v_;
-        e()->defer(opset, [v, f]() { v->filt = f; });
+        e()->defer(opset, v, nullptr, [v, f]() { v->filt = f; });
         return S_OK;
     }
     void WINAPI GetFilterParameters(XAUDIO2_FILTER_PARAMETERS *p) override { tt::ScopedLock l(e()->lock); if (p) *p = v_->filt; }
@@ -163,7 +163,7 @@ public:
         if (!s || !(s->flags & XAUDIO2_SEND_USEFILTER) || !filter_ok(p)) return XAUDIO2_E_INVALID_CALL;
         XAUDIO2_FILTER_PARAMETERS f = *p;
         Voice *v = v_, *d = s->dst;
-        e()->defer(opset, [v, d, f]() { for (Send &x : v->sends) if (x.dst == d) x.filt = f; });
+        e()->defer(opset, v, d, [v, d, f]() { for (Send &x : v->sends) if (x.dst == d) x.filt = f; });
         return S_OK;
     }
     void WINAPI GetOutputFilterParameters(IXAudio2Voice *dst, XAUDIO2_FILTER_PARAMETERS *p) override
@@ -177,7 +177,7 @@ public:
         if (!(fabsf(vol) <= XAUDIO2_MAX_VOLUME_LEVEL)) return XAUDIO2_E_INVALID_CALL;
         tt::ScopedLock l(e()->lock);
         Voice *v = v_;
-        e()->defer(opset, [v, vol]() { v->vol = vol; });
+        e()->defer(opset, v, nullptr, [v, vol]() { v->vol = vol; });
         return S_OK;
     }
     void WINAPI GetVolume(float *vol) override { tt::ScopedLock l(e()->lock); if (vol) *vol = v_->vol; }
@@ -190,7 +190,7 @@ public:
         for (UINT32 i = 0; i < n; i++) if (!(fabsf(vols[i]) <= XAUDIO2_MAX_VOLUME_LEVEL)) return XAUDIO2_E_INVALID_CALL;
         std::vector<float> c(vols, vols + n);
         Voice *v = v_;
-        e()->defer(opset, [v, c]() { memcpy(v->chvol, c.data(), c.size() * sizeof(float)); });
+        e()->defer(opset, v, nullptr, [v, c]() { memcpy(v->chvol, c.data(), c.size() * sizeof(float)); });
         return S_OK;
     }
     void WINAPI GetChannelVolumes(UINT32 n, float *vols) override
@@ -207,7 +207,7 @@ public:
         for (UINT32 i = 0; i < sch * dch; i++) if (!(fabsf(m[i]) <= XAUDIO2_MAX_VOLUME_LEVEL)) return XAUDIO2_E_INVALID_CALL;
         std::vector<float> mm(m, m + sch * dch);
         Voice *v = v_, *d = s->dst;
-        e()->defer(opset, [v, d, mm]() { for (Send &x : v->sends) if (x.dst == d && x.m.size() == mm.size()) x.m = mm; });
+        e()->defer(opset, v, d, [v, d, mm]() { for (Send &x : v->sends) if (x.dst == d && x.m.size() == mm.size()) x.m = mm; });
         return S_OK;
     }
     void WINAPI GetOutputMatrix(IXAudio2Voice *dst, UINT32 sch, UINT32 dch, float *m) override
@@ -229,7 +229,7 @@ protected:
         tt::ScopedLock l(e()->lock);
         if (i >= v_->fx.size()) return XAUDIO2_E_INVALID_CALL;
         Voice *v = v_;
-        e()->defer(opset, [v, i, on]() { if (i < v->fx.size()) v->fx[i].enabled = on; });
+        e()->defer(opset, v, nullptr, [v, i, on]() { if (i < v->fx.size()) v->fx[i].enabled = on; });
         return S_OK;
     }
     /* dst NULL: the only output */
@@ -260,7 +260,7 @@ public:
         if (flags) return XAUDIO2_E_INVALID_CALL;
         tt::ScopedLock l(e()->lock);
         Voice *v = v_;
-        e()->defer(opset, [v]() { v->started = true; });
+        e()->defer(opset, v, nullptr, [v]() { v->started = true; });
         return S_OK;
     }
     HRESULT WINAPI Stop(UINT32 flags, UINT32 opset) override
@@ -268,7 +268,7 @@ public:
         if (flags & ~XAUDIO2_PLAY_TAILS) return XAUDIO2_E_INVALID_CALL;
         tt::ScopedLock l(e()->lock);
         Voice *v = v_;
-        e()->defer(opset, [v]() { v->started = false; });
+        e()->defer(opset, v, nullptr, [v]() { v->started = false; });
         return S_OK;
     }
     HRESULT WINAPI SubmitSourceBuffer(const XAUDIO2_BUFFER *b, const XAUDIO2_BUFFER_WMA *wma) override
@@ -307,9 +307,9 @@ public:
     {
         tt::ScopedLock l(e()->lock);
         size_t keep = v_->started && !v_->q.empty() && v_->q.front().started ? 1 : 0;   /* a running voice keeps the buffer it plays */
+        size_t old = v_->flushed.size();   /* entries already reported (a flush from OnBufferEnd) keep their place */
         while (v_->q.size() > keep) { v_->flushed.push_back(v_->q.back().b.pContext); v_->q.pop_back(); }
-        std::vector<void *> order(v_->flushed.rbegin(), v_->flushed.rend());   /* in queue order */
-        v_->flushed.swap(order);
+        std::reverse(v_->flushed.begin() + (ptrdiff_t)old, v_->flushed.end());   /* in queue order */
         if (!keep) { v_->rs.reset(v_->in_ch); v_->cdata = nullptr; }
         return S_OK;
     }
@@ -323,7 +323,7 @@ public:
     {
         tt::ScopedLock l(e()->lock);
         Voice *v = v_;
-        e()->defer(opset, [v]() { if (!v->q.empty()) v->q.front().exit_loop = true; });
+        e()->defer(opset, v, nullptr, [v]() { if (!v->q.empty()) v->q.front().exit_loop = true; });
         return S_OK;
     }
     HRESULT WINAPI SetFrequencyRatio(float r, UINT32 opset) override
@@ -333,7 +333,7 @@ public:
         if (!(r >= XAUDIO2_MIN_FREQ_RATIO)) r = XAUDIO2_MIN_FREQ_RATIO;
         if (r > v_->max_ratio) r = v_->max_ratio;
         Voice *v = v_;
-        e()->defer(opset, [v, r]() { v->ratio = r; });
+        e()->defer(opset, v, nullptr, [v, r]() { v->ratio = r; });
         return S_OK;
     }
     void WINAPI GetFrequencyRatio(float *r) override { tt::ScopedLock l(e()->lock); if (r) *r = v_->ratio; }
@@ -370,7 +370,7 @@ class Core {
 public:
     Engine *e;
     Core() : e(new Engine()) {}
-    ~Core() { delete e; }
+    ~Core() { e->close(); }
 
     HRESULT register_cb(IXAudio2EngineCallback *cb)
     {

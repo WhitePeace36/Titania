@@ -369,7 +369,8 @@ static WINAPI DWORD tt_modMessage(UINT dev, UINT msg, DWORD_PTR user, DWORD_PTR 
     }
 }
 
-TT_EXPORTS("mmdevapi", mmdevapi, TT_X(ActivateAudioInterfaceAsync), TT_X(DriverProc), TT_X(auxMessage), TT_X(midMessage), TT_X(modMessage),
+WINAPI int64_t tt_TitaniaAudioTest(int what);   /* audio.cpp: test hook */
+TT_EXPORTS("mmdevapi", mmdevapi, TT_X(ActivateAudioInterfaceAsync), TT_X(DriverProc), TT_X(auxMessage), TT_X(midMessage), TT_X(modMessage), TT_X(TitaniaAudioTest),
     { "DllGetClassObject", (void *)tt_mmdevapi_DllGetClassObject }, { "DllCanUnloadNow", (void *)tt_mmdevapi_DllCanUnloadNow },
     { "DllRegisterServer", (void *)tt_mmdevapi_DllRegisterServer }, { "DllUnregisterServer", (void *)tt_mmdevapi_DllRegisterServer })
 

@@ -154,6 +154,15 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
   encoder uses; an ASF-style `WMAUDIO2WAVEFORMAT` tail is used as given. With xWMA builtin, Proton's
   Wine xaudio2 (FAudio) is not used as a fallback: the builtin engine covers what it did, without a
   second engine and its own WASAPI streams.
+- Lifetime: `DestroyVoice` is synchronous and drops the voice's pending operation-set changes (as a
+  source and as a send destination). From a callback (Windows forbids it; games do it) the voice leaves
+  the engine at once, gets no more callbacks and is freed at the end of the pass. Voices (also submix and
+  mastering voices) created by a callback start with the next pass. The final `Release` waits for the
+  engine thread; from a callback the engine thread frees the engine after it and no further callback or
+  XAPO runs. An invalidated `IAudioClient` stays invalid when its endpoint returns (as on Windows). A mastering
+  voice on an explicit endpoint id whose device goes away gets `OnCriticalError(XAUDIO2_E_DEVICE_INVALIDATED)`
+  once and the engine stops until a new mastering voice exists; one on the default device follows the
+  default (a PipeWire stream without a target) and sees no error. Test hook: `mmdevapi!TitaniaAudioTest`.
 
 ## DirectSound
 

@@ -530,6 +530,38 @@ void backend_init()
     pthread_mutex_unlock(&be.lock);
     pthread_mutex_unlock(&be.init_lock);
 }
+} // namespace
+
+/* test hook (TITANIA_TEST_HOOKS=1, tests/xaudio2.c, mmdevapi!TitaniaAudioTest): 1 removes the default render
+ * endpoint as if the server reported it gone (an unplug), 2 brings that endpoint back; 0 done, -1 nothing to
+ * do, -3 without test hooks */
+WINAPI int64_t tt_TitaniaAudioTest(int what)
+{
+    const char *h = getenv("TITANIA_TEST_HOOKS");
+    if (!h || strcmp(h, "1")) return -3;
+    if (what != 1 && what != 2) return -1;
+    backend_init();
+    static Device *unplugged;   /* the endpoint hook 1 removed (be.lock); Device objects are never freed */
+    pthread_mutex_lock(&be.lock);
+    Device *d = what == 1 ? be.def[eRender] : unplugged;
+    std::string name = d ? d->name : std::string(), desc = d ? d->desc : std::string();
+    uint32_t index = d ? d->index : 0;
+    unsigned rate = d ? d->rate : 0, ch = d ? d->channels : 0;
+    DWORD mask = d ? d->mask : 0;
+    if (what == 1 && d) unplugged = d;
+    pthread_mutex_unlock(&be.lock);
+    if (!d) return -1;
+    if (what == 1) be_device_removed(eRender, index);
+    else {
+        be_device_update(eRender, name.c_str(), desc.c_str(), index, rate, ch, mask, nullptr, false);
+        pthread_mutex_lock(&be.lock);
+        pick_defaults_locked();
+        pthread_mutex_unlock(&be.lock);
+    }
+    return 0;
+}
+
+namespace {
 
 
 /* ------------------------------------------------------------------ interfaces (vtable order matters) */
@@ -825,6 +857,7 @@ public:
         if (!frames) return E_POINTER;
         tt::ScopedLock l(lock_);
         if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
+        if (gone()) return AUDCLNT_E_DEVICE_INVALIDATED;   /* bug: S_OK forever after an unplug (XAudio2 never noticed) */
         *frames = held_;   /* render: queued for playback; capture: recorded, not yet read */
         return S_OK;
     }
@@ -981,6 +1014,7 @@ public:
         if (!data) return E_POINTER;
         *data = nullptr;
         tt::ScopedLock l(lock_);
+        if (gone()) return AUDCLNT_E_DEVICE_INVALIDATED;
         if (getbuf_pending_) return AUDCLNT_E_OUT_OF_ORDER;
         if (n > bufsize_ - held_) return AUDCLNT_E_BUFFER_TOO_LARGE;
         if (!n) return S_OK;
@@ -1459,6 +1493,16 @@ private:
     /* TITANIA_TEST_AUDIO_STALL=start_ms:len_ms: the null endpoint consumes nothing from start_ms to
      * start_ms + len_ms after the stream's creation (tests of what runs above a stalled server) */
     uint64_t created_ = tt_monotonic_100ns();
+    /* the endpoint was removed (a stream on the default device that follows it never is); sticky as on
+     * Windows: the client stays invalidated when the same endpoint comes back (Device objects are reused) */
+    mutable bool invalidated_ = false;
+    bool gone() const
+    {
+        if (__atomic_load_n(&invalidated_, __ATOMIC_RELAXED)) return true;
+        if (follow_default_ || __atomic_load_n(&dev_->state, __ATOMIC_RELAXED) == DEVICE_STATE_ACTIVE) return false;
+        __atomic_store_n(&invalidated_, true, __ATOMIC_RELAXED);
+        return true;
+    }
     bool null_stalled() const
     {
         const char *v = getenv("TITANIA_TEST_AUDIO_STALL");

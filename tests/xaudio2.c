@@ -10,6 +10,7 @@
 #include <xapo.h>
 #include <x3daudio.h>
 #include <xapofx.h>
+#include <mmdeviceapi.h>
 #include <float.h>
 #include <math.h>
 #include <stdio.h>
@@ -1206,9 +1207,626 @@ static void test_hrtfapo(HMODULE dll, create_t xcreate)
     IXAudio2_Release(xa);
 }
 
+/* ------------------------------------------------------------------ lifetime (xaudio2.exe lifetime, TITANIA_TEST_HOOKS=1) */
+/* a voice callback that knows its voice: destroys a victim (or itself) at a buffer end, counts what it gets */
+struct lcb {
+    IXAudio2VoiceCallback iface;
+    IXAudio2SourceVoice *self;
+    IXAudio2SourceVoice *volatile victim;   /* destroyed at the next OnBufferEnd (self: suicide) */
+    XAUDIO2_BUFFER *refill;                 /* resubmitted at every OnBufferEnd */
+    volatile LONG passes, ends, destroyed, after;   /* callbacks after this voice was destroyed */
+    volatile LONG gone;
+};
+static struct lcb *lcb_of(IXAudio2VoiceCallback *This) { return (struct lcb *)This; }
+static void WINAPI lcb_pass_start(IXAudio2VoiceCallback *This, UINT32 req) { (void)req; struct lcb *c = lcb_of(This); if (c->gone) InterlockedIncrement(&c->after); InterlockedIncrement(&c->passes); }
+static void WINAPI lcb_any(IXAudio2VoiceCallback *This) { struct lcb *c = lcb_of(This); if (c->gone) InterlockedIncrement(&c->after); }
+static void WINAPI lcb_ctx(IXAudio2VoiceCallback *This, void *ctx) { (void)ctx; lcb_any(This); }
+static void WINAPI lcb_buf_end(IXAudio2VoiceCallback *This, void *ctx)
+{
+    (void)ctx;
+    struct lcb *c = lcb_of(This);
+    if (c->gone) InterlockedIncrement(&c->after);
+    InterlockedIncrement(&c->ends);
+    IXAudio2SourceVoice *v = InterlockedExchangePointer((void *volatile *)&c->victim, NULL);
+    if (v == c->self) {   /* forbidden on Windows (it deadlocks there); must not crash here */
+        c->gone = 1;
+        IXAudio2SourceVoice_DestroyVoice(v);
+        InterlockedIncrement(&c->destroyed);
+        return;
+    }
+    if (v) {
+        XAUDIO2_VOICE_DETAILS d;
+        IXAudio2SourceVoice_GetVoiceDetails(v, &d);   /* still usable until destroyed */
+        IXAudio2SourceVoice_DestroyVoice(v);
+        InterlockedIncrement(&c->destroyed);
+    }
+    if (c->refill && c->self) IXAudio2SourceVoice_SubmitSourceBuffer(c->self, c->refill, NULL);
+}
+static void WINAPI lcb_err(IXAudio2VoiceCallback *This, void *ctx, HRESULT e) { (void)ctx; (void)e; lcb_any(This); }
+static IXAudio2VoiceCallbackVtbl lcb_vtbl = { lcb_pass_start, lcb_any, lcb_any, lcb_ctx, lcb_buf_end, lcb_ctx, lcb_err };
+static void lcb_init(struct lcb *c) { memset(c, 0, sizeof *c); c->iface.lpVtbl = &lcb_vtbl; }
+
+/* engine callbacks: passes, critical errors (and what to do in them) */
+static volatile LONG le_passes, le_crit, le_crit_after_release;
+static volatile HRESULT le_crit_hr;
+static IXAudio2 *volatile le_release;                  /* released at the next OnProcessingPassEnd */
+static IXAudio2MasteringVoice *volatile le_kill_master; /* destroyed at the next OnProcessingPassStart */
+static IXAudio2SourceVoice *volatile le_crit_src;       /* destroyed with le_crit_master in OnCriticalError */
+static IXAudio2MasteringVoice *volatile le_crit_master;
+static volatile LONG le_released, le_master_killed;
+static void WINAPI le_start(IXAudio2EngineCallback *This)
+{
+    (void)This;
+    if (le_released) InterlockedIncrement(&le_crit_after_release);
+    IXAudio2MasteringVoice *m = InterlockedExchangePointer((void *volatile *)&le_kill_master, NULL);
+    if (m) { IXAudio2MasteringVoice_DestroyVoice(m); InterlockedIncrement(&le_master_killed); }
+}
+static void WINAPI le_end(IXAudio2EngineCallback *This)
+{
+    (void)This;
+    InterlockedIncrement(&le_passes);
+    IXAudio2 *x = InterlockedExchangePointer((void *volatile *)&le_release, NULL);
+    if (x) { le_released = 1; IXAudio2_Release(x); }   /* the final reference, on the engine thread */
+}
+static void WINAPI le_err(IXAudio2EngineCallback *This, HRESULT e)
+{
+    (void)This;
+    le_crit_hr = e;
+    InterlockedIncrement(&le_crit);
+    IXAudio2SourceVoice *s = InterlockedExchangePointer((void *volatile *)&le_crit_src, NULL);
+    IXAudio2MasteringVoice *m = InterlockedExchangePointer((void *volatile *)&le_crit_master, NULL);
+    if (s) IXAudio2SourceVoice_DestroyVoice(s);   /* what games do: tear down here, recreate elsewhere */
+    if (m) IXAudio2MasteringVoice_DestroyVoice(m);
+}
+static IXAudio2EngineCallbackVtbl le_vtbl = { le_start, le_end, le_err };
+static IXAudio2EngineCallback le_cb = { &le_vtbl };
+static int le_settle(int n) { LONG p = le_passes; return wait_for(&le_passes, p + n, 3000); }
+
+static float life_buf[480 * 2];   /* 10 ms at 48 kHz, stereo */
+static XAUDIO2_BUFFER life_xb = { 0, sizeof life_buf, (const BYTE *)life_buf, 0, 0, 0, 0, 0, NULL };
+static XAUDIO2_BUFFER life_loop = { 0, sizeof life_buf, (const BYTE *)life_buf, 0, 0, 0, 0, XAUDIO2_LOOP_INFINITE, NULL };
+static WAVEFORMATEX life_fmt = { WAVE_FORMAT_IEEE_FLOAT, 2, 48000, 48000 * 8, 8, 32, 0 };
+
+/* 10.1: operation sets of a destroyed voice are dropped; a new voice (likely at the freed address) is untouched */
+static void test_opset_destroyed(IXAudio2 *xa, IXAudio2MasteringVoice *master)
+{
+    int stale = 0, lost = 0;
+    IXAudio2SourceVoice *keep = NULL;
+    CHECK(IXAudio2_CreateSourceVoice(xa, &keep, &life_fmt, 0, 2.0f, NULL, NULL, NULL) == S_OK && keep);
+    if (!keep) return;
+    float m2[4] = { 0.5f, 0.25f, 0.125f, 0.0625f };
+    for (int i = 0; i < 1000; i++) {
+        UINT32 opset = i % 3 == 0 ? 7 : i % 3 == 1 ? 0xFFFFFFFEu : 1;
+        IXAudio2SourceVoice *s = NULL, *n = NULL;
+        if (IXAudio2_CreateSourceVoice(xa, &s, &life_fmt, 0, 2.0f, NULL, NULL, NULL) != S_OK) { lost++; break; }
+        CHECK(IXAudio2SourceVoice_SetVolume(s, 0.5f, opset) == S_OK);
+        CHECK(IXAudio2SourceVoice_SetFrequencyRatio(s, 1.5f, opset) == S_OK);
+        CHECK(IXAudio2SourceVoice_SetOutputMatrix(s, (IXAudio2Voice *)master, 2, 2, m2, opset) == S_OK);
+        CHECK(IXAudio2SourceVoice_Start(s, 0, opset) == S_OK);
+        CHECK(IXAudio2SourceVoice_SetVolume(keep, (float)(i % 4) / 4, opset) == S_OK);
+        IXAudio2SourceVoice_DestroyVoice(s);
+        if (IXAudio2_CreateSourceVoice(xa, &n, &life_fmt, 0, 2.0f, NULL, NULL, NULL) != S_OK) { lost++; break; }
+        CHECK(IXAudio2_CommitChanges(xa, i & 1 ? opset : XAUDIO2_COMMIT_ALL) == S_OK);
+        float vol = -1, ratio = -1, m[4] = { -1, -1, -1, -1 };
+        XAUDIO2_VOICE_STATE st;
+        IXAudio2SourceVoice_GetVolume(n, &vol);
+        IXAudio2SourceVoice_GetFrequencyRatio(n, &ratio);
+        IXAudio2SourceVoice_GetOutputMatrix(n, (IXAudio2Voice *)master, 2, 2, m);
+        IXAudio2SourceVoice_GetState(n, &st, 0);
+        if (vol != 1.0f || ratio != 1.0f || m[0] != 1.0f || m[1] != 0.0f || m[2] != 0.0f || m[3] != 1.0f) stale++;
+        IXAudio2SourceVoice_GetVolume(keep, &vol);
+        if (vol != (float)(i % 4) / 4) stale++;   /* the live voice's operation in the same set still applies */
+        IXAudio2SourceVoice_DestroyVoice(n);
+    }
+    if (stale) printf("FAIL: %d operations of destroyed voices applied to live ones\n", stale);
+    CHECK(!stale && !lost);
+    /* the destination side: a matrix pending for a send to a destroyed submix never lands on its successor */
+    stale = 0;
+    for (int i = 0; i < 300; i++) {
+        IXAudio2SubmixVoice *d = NULL, *d2 = NULL;
+        CHECK(IXAudio2_CreateSubmixVoice(xa, &d, 2, 48000, 0, 0, NULL, NULL) == S_OK && d);
+        if (!d) break;
+        XAUDIO2_SEND_DESCRIPTOR sd = { 0, (IXAudio2Voice *)d }, sm = { 0, (IXAudio2Voice *)master };
+        XAUDIO2_VOICE_SENDS to_d = { 1, &sd }, to_m = { 1, &sm };
+        CHECK(IXAudio2SourceVoice_SetOutputVoices(keep, &to_d) == S_OK);
+        CHECK(IXAudio2SourceVoice_SetOutputMatrix(keep, (IXAudio2Voice *)d, 2, 2, m2, 9) == S_OK);
+        CHECK(IXAudio2SourceVoice_SetOutputVoices(keep, &to_m) == S_OK);
+        IXAudio2SubmixVoice_DestroyVoice(d);
+        CHECK(IXAudio2_CreateSubmixVoice(xa, &d2, 2, 48000, 0, 0, NULL, NULL) == S_OK && d2);
+        if (!d2) break;
+        sd.pOutputVoice = (IXAudio2Voice *)d2;
+        CHECK(IXAudio2SourceVoice_SetOutputVoices(keep, &to_d) == S_OK);
+        CHECK(IXAudio2_CommitChanges(xa, 9) == S_OK);
+        float m[4] = { -1, -1, -1, -1 };
+        IXAudio2SourceVoice_GetOutputMatrix(keep, (IXAudio2Voice *)d2, 2, 2, m);
+        if (m[0] != 1.0f || m[1] != 0.0f || m[2] != 0.0f || m[3] != 1.0f) stale++;
+        CHECK(IXAudio2SourceVoice_SetOutputVoices(keep, &to_m) == S_OK);
+        IXAudio2SubmixVoice_DestroyVoice(d2);
+    }
+    if (stale) printf("FAIL: %d matrices for destroyed destinations applied\n", stale);
+    CHECK(!stale);
+    /* commits of nothing; the same set twice */
+    CHECK(IXAudio2_CommitChanges(xa, XAUDIO2_COMMIT_ALL) == S_OK);
+    CHECK(IXAudio2_CommitChanges(xa, 12345) == S_OK);
+    CHECK(IXAudio2_CommitChanges(xa, 0xFFFFFFFFu) == S_OK);
+    CHECK(IXAudio2SourceVoice_SetVolume(keep, 0.75f, 3) == S_OK);
+    CHECK(IXAudio2_CommitChanges(xa, 3) == S_OK && IXAudio2_CommitChanges(xa, 3) == S_OK);
+    float vol = 0; IXAudio2SourceVoice_GetVolume(keep, &vol);
+    CHECK(vol == 0.75f);
+    IXAudio2SourceVoice_DestroyVoice(keep);
+}
+
+/* 10.2: a voice's callback destroys a later voice, or itself; no callbacks for them afterwards, no crash */
+static void test_destroy_in_callback(IXAudio2 *xa)
+{
+    static struct lcb a, b, c;
+    IXAudio2SourceVoice *va = NULL;
+    lcb_init(&a);
+    a.refill = &life_xb;
+    CHECK(IXAudio2_CreateSourceVoice(xa, &va, &life_fmt, 0, 2.0f, &a.iface, NULL, NULL) == S_OK && va);
+    if (!va) return;
+    a.self = va;
+    CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(va, &life_xb, NULL) == S_OK);
+    CHECK(IXAudio2SourceVoice_Start(va, 0, XAUDIO2_COMMIT_NOW) == S_OK);
+    int iters = 0, late = 0;
+    for (int i = 0; i < 60; i++, iters++) {
+        IXAudio2SourceVoice *vb = NULL;
+        lcb_init(&b);
+        if (IXAudio2_CreateSourceVoice(xa, &vb, &life_fmt, 0, 2.0f, &b.iface, NULL, NULL) != S_OK) { CHECK(0); break; }
+        b.self = vb;
+        IXAudio2SourceVoice_SubmitSourceBuffer(vb, &life_loop, NULL);
+        IXAudio2SourceVoice_Start(vb, 0, XAUDIO2_COMMIT_NOW);
+        CHECK(wait_for(&b.passes, 1, 2000));
+        LONG d0 = a.destroyed;
+        b.gone = 0;
+        InterlockedExchangePointer((void *volatile *)&a.victim, vb);
+        if (!wait_for(&a.destroyed, d0 + 1, 2000)) { CHECK(0); break; }
+        b.gone = 1;   /* from here on: no callback for B */
+        LONG p = b.passes;
+        CHECK(le_settle(2));
+        if (b.passes != p) late++;
+        if (i % 2) {   /* and itself, from its own OnBufferEnd: the rest of its pass is skipped */
+            IXAudio2SourceVoice *vc = NULL;
+            lcb_init(&c);
+            if (IXAudio2_CreateSourceVoice(xa, &vc, &life_fmt, 0, 2.0f, &c.iface, NULL, NULL) != S_OK) { CHECK(0); break; }
+            c.self = vc; c.victim = vc;
+            XAUDIO2_BUFFER two[2] = { life_xb, life_xb };
+            two[1].Flags = XAUDIO2_END_OF_STREAM;
+            IXAudio2SourceVoice_SubmitSourceBuffer(vc, &two[0], NULL);
+            IXAudio2SourceVoice_SubmitSourceBuffer(vc, &two[1], NULL);
+            IXAudio2SourceVoice_Start(vc, 0, XAUDIO2_COMMIT_NOW);
+            CHECK(wait_for(&c.destroyed, 1, 2000));
+            CHECK(le_settle(2));
+            if (c.after || c.ends != 1) { printf("FAIL: self-destroyed voice: %ld callbacks after, %ld buffer ends\n", c.after, c.ends); late++; }
+        }
+    }
+    if (late) printf("FAIL: %d destroyed voices kept getting callbacks\n", late);
+    CHECK(!late && b.after == 0 && iters == 60);
+    IXAudio2SourceVoice_DestroyVoice(va);
+    CHECK(le_settle(1));
+}
+
+/* a voice callback that records its buffer contexts (1..8) and changes the queue or the graph from inside */
+struct fcb {
+    IXAudio2VoiceCallback iface;
+    IXAudio2SourceVoice *self;
+    volatile LONG mode;   /* 1: flush again in OnBufferEnd(1); 2: Stop+Flush in OnBufferStart(1) */
+    volatile LONG starts[9], ends[9], streams, nseq;
+    int seq[32];
+};
+static XAUDIO2_BUFFER fcb_buf(int ctx) { XAUDIO2_BUFFER b = life_xb; b.pContext = (void *)(INT_PTR)ctx; return b; }
+static void fcb_submit(IXAudio2SourceVoice *v, int ctx) { XAUDIO2_BUFFER b = fcb_buf(ctx); CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(v, &b, NULL) == S_OK); }
+static int fcb_ctx(void *ctx) { INT_PTR i = (INT_PTR)ctx; return i >= 1 && i <= 8 ? (int)i : 0; }
+static void WINAPI fcb_pass_start(IXAudio2VoiceCallback *This, UINT32 req) { (void)This; (void)req; }
+static void WINAPI fcb_void(IXAudio2VoiceCallback *This) { (void)This; }
+static void WINAPI fcb_stream_end(IXAudio2VoiceCallback *This) { InterlockedIncrement(&((struct fcb *)This)->streams); }
+static void WINAPI fcb_start(IXAudio2VoiceCallback *This, void *ctx)
+{
+    struct fcb *c = (struct fcb *)This;
+    int i = fcb_ctx(ctx);
+    InterlockedIncrement(&c->starts[i]);
+    if (i == 1 && InterlockedCompareExchange(&c->mode, 0, 2) == 2) {   /* frees the buffer whose start this is */
+        CHECK(IXAudio2SourceVoice_Stop(c->self, 0, XAUDIO2_COMMIT_NOW) == S_OK);
+        CHECK(IXAudio2SourceVoice_FlushSourceBuffers(c->self) == S_OK);
+    }
+}
+static void WINAPI fcb_end(IXAudio2VoiceCallback *This, void *ctx)
+{
+    struct fcb *c = (struct fcb *)This;
+    int i = fcb_ctx(ctx);
+    LONG k = InterlockedIncrement(&c->nseq) - 1;
+    if (k < 32) c->seq[k] = i;
+    if (i == 1 && InterlockedCompareExchange(&c->mode, 0, 1) == 1) {   /* more flushed buffers while the list is reported */
+        fcb_submit(c->self, 5);
+        fcb_submit(c->self, 6);
+        CHECK(IXAudio2SourceVoice_FlushSourceBuffers(c->self) == S_OK);
+    }
+    if (i == 6) CHECK(IXAudio2SourceVoice_FlushSourceBuffers(c->self) == S_OK);   /* nothing queued: no new entries */
+    InterlockedIncrement(&c->ends[i]);
+}
+static void WINAPI fcb_err(IXAudio2VoiceCallback *This, void *ctx, HRESULT e) { (void)This; (void)ctx; (void)e; }
+static void WINAPI fcb_loop(IXAudio2VoiceCallback *This, void *ctx) { (void)This; (void)ctx; }
+static IXAudio2VoiceCallbackVtbl fcb_vtbl = { fcb_pass_start, fcb_void, fcb_stream_end, fcb_start, fcb_end, fcb_loop, fcb_err };
+static void fcb_init(struct fcb *c) { memset(c, 0, sizeof *c); c->iface.lpVtbl = &fcb_vtbl; }
+
+/* FlushSourceBuffers: every flushed buffer gets exactly one OnBufferEnd, in queue order, also with two flushes
+ * before a pass and a flush from inside the OnBufferEnd of a flushed buffer (reported a buffer twice, another never);
+ * Stop+Flush from OnBufferStart frees the buffer being started (the pass read it afterwards) */
+static void test_flush_in_callback(IXAudio2 *xa)
+{
+    static struct fcb c;
+    IXAudio2SourceVoice *v = NULL;
+    fcb_init(&c);
+    CHECK(IXAudio2_CreateSourceVoice(xa, &v, &life_fmt, 0, 2.0f, &c.iface, NULL, NULL) == S_OK && v);
+    if (!v) return;
+    c.self = v;
+    IXAudio2_StopEngine(xa);
+    fcb_submit(v, 1); fcb_submit(v, 2);
+    CHECK(IXAudio2SourceVoice_FlushSourceBuffers(v) == S_OK);
+    fcb_submit(v, 3); fcb_submit(v, 4);
+    CHECK(IXAudio2SourceVoice_FlushSourceBuffers(v) == S_OK);
+    XAUDIO2_VOICE_STATE st = { (void *)1, 99, 99 };
+    IXAudio2SourceVoice_GetState(v, &st, 0);
+    CHECK(st.BuffersQueued == 0 && st.pCurrentBufferContext == NULL);
+    c.mode = 1;
+    CHECK(IXAudio2_StartEngine(xa) == S_OK);
+    CHECK(wait_for(&c.nseq, 6, 2000));
+    CHECK(le_settle(2));
+    int bad = c.nseq != 6 || c.streams;
+    for (int i = 1; i <= 6; i++) bad |= c.ends[i] != 1 || c.starts[i] != 0 || (c.nseq > i - 1 && c.seq[i - 1] != i);
+    if (bad) printf("FAIL: nested flush: %ld ends, order %d %d %d %d %d %d\n", c.nseq, c.seq[0], c.seq[1], c.seq[2], c.seq[3], c.seq[4], c.seq[5]);
+    CHECK(!bad);
+
+    /* Stop(0) + FlushSourceBuffers from OnBufferStart: the started buffer and the next one end once each */
+    fcb_init(&c);
+    c.self = v;
+    c.mode = 2;
+    fcb_submit(v, 1); fcb_submit(v, 2);
+    CHECK(IXAudio2SourceVoice_Start(v, 0, XAUDIO2_COMMIT_NOW) == S_OK);
+    CHECK(wait_for(&c.nseq, 2, 2000));
+    CHECK(le_settle(2));
+    bad = c.nseq != 2 || c.starts[1] != 1 || c.starts[2] != 0 || c.ends[1] != 1 || c.ends[2] != 1 || c.streams || c.seq[0] != 1 || c.seq[1] != 2;
+    if (bad) printf("FAIL: Stop+Flush in OnBufferStart: %ld ends, starts %ld/%ld, ends %ld/%ld\n", c.nseq, c.starts[1], c.starts[2], c.ends[1], c.ends[2]);
+    CHECK(!bad);
+    st.BuffersQueued = 99; st.SamplesPlayed = 99;
+    IXAudio2SourceVoice_GetState(v, &st, 0);
+    CHECK(st.BuffersQueued == 0);
+    if (st.SamplesPlayed) printf("FAIL: %llu samples of the flushed buffer played\n", (unsigned long long)st.SamplesPlayed);
+    CHECK(st.SamplesPlayed == 0);   /* the pass read the freed buffer on and played it */
+    IXAudio2SourceVoice_DestroyVoice(v);
+    CHECK(le_settle(1));
+}
+
+/* voice callbacks that change the graph: a submix made in OnVoiceProcessingPassStart starts with the next
+ * pass (was mixed in this one from an empty input buffer), the mastering voice replaced there too (was mixed and
+ * given a device buffer it never got); after a Release from a voice callback no callback runs (L1) */
+static IXAudio2 *volatile g_xa;
+static volatile LONG g_mode, g_done, g_released, g_after;
+static volatile HRESULT g_hr;
+static IXAudio2SubmixVoice *volatile g_sub;
+static IXAudio2MasteringVoice *volatile g_master;
+static IXAudio2SourceVoice *volatile g_self;
+static void WINAPI g_pass_start(IXAudio2VoiceCallback *This, UINT32 req)
+{
+    (void)This; (void)req;
+    if (g_released) { InterlockedIncrement(&g_after); return; }
+    LONG mode = InterlockedExchange(&g_mode, 0);
+    if (mode == 1) {
+        IXAudio2SubmixVoice *s = NULL;
+        g_hr = IXAudio2_CreateSubmixVoice(g_xa, &s, 2, 48000, 0, 0, NULL, NULL);
+        g_sub = s;
+    } else if (mode == 2) {   /* the voice itself first: the master goes only once it is the last voice */
+        IXAudio2MasteringVoice *m = NULL;
+        IXAudio2SourceVoice *self = InterlockedExchangePointer((void *volatile *)&g_self, NULL);
+        if (self) IXAudio2SourceVoice_DestroyVoice(self);
+        if (g_master) IXAudio2MasteringVoice_DestroyVoice(g_master);
+        g_hr = IXAudio2_CreateMasteringVoice(g_xa, &m, 2, 48000, 0, NULL, NULL, AudioCategory_GameEffects);
+        g_master = m;
+    } else if (mode == 3) {
+        g_released = 1;
+        IXAudio2_Release(g_xa);   /* the final reference: the later voice and the engine callbacks must not run */
+    }
+    if (mode) InterlockedIncrement(&g_done);
+}
+static void WINAPI g_void(IXAudio2VoiceCallback *This) { (void)This; if (g_released) InterlockedIncrement(&g_after); }
+static void WINAPI g_ctx(IXAudio2VoiceCallback *This, void *ctx) { (void)ctx; g_void(This); }
+static void WINAPI g_err(IXAudio2VoiceCallback *This, void *ctx, HRESULT e) { (void)ctx; (void)e; g_void(This); }
+static IXAudio2VoiceCallbackVtbl g_vtbl = { g_pass_start, g_void, g_void, g_ctx, g_ctx, g_ctx, g_err };
+static IXAudio2VoiceCallback g_cb = { &g_vtbl }, g_cb2 = { &g_vtbl };
+static void WINAPI g_engine_end(IXAudio2EngineCallback *This) { le_end(This); if (g_released) InterlockedIncrement(&g_after); }
+static void WINAPI g_engine_start(IXAudio2EngineCallback *This) { (void)This; if (g_released) InterlockedIncrement(&g_after); }
+static IXAudio2EngineCallbackVtbl g_engine_vtbl = { g_engine_start, g_engine_end, le_err };
+static IXAudio2EngineCallback g_engine_cb = { &g_engine_vtbl };
+
+static void test_graph_in_callback(create_t create)
+{
+    IXAudio2 *xa = NULL;
+    IXAudio2MasteringVoice *m = NULL;
+    IXAudio2SourceVoice *v = NULL, *v2 = NULL;
+    CHECK(create(&xa, 0, XAUDIO2_DEFAULT_PROCESSOR) == S_OK && xa);
+    if (!xa) return;
+    g_xa = xa;
+    g_released = g_after = 0;
+    CHECK(IXAudio2_RegisterForCallbacks(xa, &g_engine_cb) == S_OK);
+    CHECK(IXAudio2_CreateMasteringVoice(xa, &m, 2, 48000, 0, NULL, NULL, AudioCategory_GameEffects) == S_OK && m);
+    if (!m) { IXAudio2_Release(xa); return; }
+    g_master = m;
+    XAUDIO2_VOICE_SENDS none = { 0, NULL };   /* sends to no voice: the master can be destroyed under it */
+    CHECK(IXAudio2_CreateSourceVoice(xa, &v, &life_fmt, 0, 2.0f, &g_cb, &none, NULL) == S_OK && v);
+    if (!v) { IXAudio2_Release(xa); return; }
+    IXAudio2SourceVoice_SubmitSourceBuffer(v, &life_loop, NULL);
+    CHECK(IXAudio2SourceVoice_Start(v, 0, XAUDIO2_COMMIT_NOW) == S_OK);
+    for (int i = 0; i < 5; i++) {   /* a submix (sending to the master) made inside the pass */
+        LONG d = g_done;
+        g_sub = NULL;
+        g_mode = 1;
+        CHECK(wait_for(&g_done, d + 1, 2000));
+        CHECK(g_hr == S_OK && g_sub);
+        CHECK(le_settle(2));   /* still processing, with the submix mixed from the next pass on */
+        if (g_sub) IXAudio2SubmixVoice_DestroyVoice(g_sub);
+    }
+    for (int i = 0; i < 5 && v; i++) {   /* the mastering voice destroyed and made again inside the pass */
+        LONG d = g_done;
+        g_self = v;
+        g_mode = 2;
+        CHECK(wait_for(&g_done, d + 1, 2000));
+        CHECK(g_hr == S_OK && g_master && g_master != m);
+        CHECK(le_settle(3));   /* the engine renders on the new device stream */
+        m = g_master;
+        XAUDIO2_VOICE_DETAILS det = { 0 };
+        if (m) IXAudio2MasteringVoice_GetVoiceDetails(m, &det);
+        CHECK(det.InputChannels == 2 && det.InputSampleRate == 48000);
+        v = NULL;
+        if (!m || IXAudio2_CreateSourceVoice(xa, &v, &life_fmt, 0, 2.0f, &g_cb, &none, NULL) != S_OK) { CHECK(0); break; }
+        IXAudio2SourceVoice_SubmitSourceBuffer(v, &life_loop, NULL);
+        CHECK(IXAudio2SourceVoice_Start(v, 0, XAUDIO2_COMMIT_NOW) == S_OK);
+    }
+    /* the final Release from the first voice's callback: the second voice and OnProcessingPassEnd get nothing */
+    CHECK(IXAudio2_CreateSourceVoice(xa, &v2, &life_fmt, 0, 2.0f, &g_cb2, &none, NULL) == S_OK && v2);
+    if (v2) { IXAudio2SourceVoice_SubmitSourceBuffer(v2, &life_loop, NULL); IXAudio2SourceVoice_Start(v2, 0, XAUDIO2_COMMIT_NOW); }
+    CHECK(le_settle(2));
+    LONG d = g_done;
+    g_mode = 3;
+    CHECK(wait_for(&g_done, d + 1, 2000));
+    Sleep(50);
+    if (g_after) printf("FAIL: %ld callbacks after the final Release\n", g_after);
+    CHECK(g_released == 1 && g_after == 0);
+}
+
+/* engine threads stress: voices made, changed in operation sets, committed and destroyed from four
+ * threads while callbacks destroy voices; a watchdog catches deadlocks */
+static IXAudio2 *stress_xa;
+static volatile LONG stress_stop, stress_rounds;
+static DWORD WINAPI stress_thread(void *arg)
+{
+    UINT32 seed = (UINT32)(UINT_PTR)arg * 2654435761u + 1;
+    static struct lcb cbs[4][8];
+    struct lcb *mine = cbs[(UINT_PTR)arg & 3];
+    while (!stress_stop) {
+        IXAudio2SourceVoice *v[8] = { 0 };
+        int self[8] = { 0 };
+        for (int k = 0; k < 8; k++) {
+            seed = seed * 1103515245u + 12345u;
+            lcb_init(&mine[k]);
+            if (IXAudio2_CreateSourceVoice(stress_xa, &v[k], &life_fmt, 0, 2.0f, &mine[k].iface, NULL, NULL) != S_OK) { v[k] = NULL; continue; }
+            mine[k].self = v[k];
+            UINT32 opset = 1 + (seed >> 16) % 4;
+            IXAudio2SourceVoice_SubmitSourceBuffer(v[k], &life_xb, NULL);
+            IXAudio2SourceVoice_SetVolume(v[k], 0.5f, opset);
+            IXAudio2SourceVoice_SetFrequencyRatio(v[k], 1.25f, opset);
+            IXAudio2SourceVoice_Start(v[k], 0, opset);
+            if (seed & 0x100) { self[k] = 1; InterlockedExchangePointer((void *volatile *)&mine[k].victim, v[k]); }   /* dies in its OnBufferEnd */
+            if ((seed >> 20) % 3 == 0) IXAudio2_CommitChanges(stress_xa, (seed >> 24) & 1 ? opset : XAUDIO2_COMMIT_ALL);
+        }
+        Sleep(seed & 0x200 ? 15 : 1);
+        for (int k = 0; k < 8; k++) {
+            if (!v[k]) continue;
+            if (!self[k] || InterlockedExchangePointer((void *volatile *)&mine[k].victim, NULL) == v[k]) IXAudio2SourceVoice_DestroyVoice(v[k]);
+            else while (!mine[k].destroyed && !stress_stop) Sleep(1);   /* its callback has it */
+            if (k & 1) IXAudio2_CommitChanges(stress_xa, XAUDIO2_COMMIT_ALL);
+        }
+        InterlockedIncrement(&stress_rounds);
+    }
+    return 0;
+}
+static void test_stress(IXAudio2 *xa)
+{
+    stress_xa = xa; stress_stop = 0; stress_rounds = 0;
+    HANDLE t[4];
+    for (int i = 0; i < 4; i++) t[i] = CreateThread(NULL, 0, stress_thread, (void *)(UINT_PTR)i, 0, NULL);
+    Sleep(1500);
+    stress_stop = 1;
+    DWORD w = WaitForMultipleObjects(4, t, TRUE, 20000);   /* the watchdog */
+    if (w == WAIT_TIMEOUT) printf("FAIL: the stress threads hang (deadlock)\n");
+    CHECK(w == WAIT_OBJECT_0);
+    for (int i = 0; i < 4; i++) CloseHandle(t[i]);
+    printf("stress: %ld rounds of 8 voices\n", stress_rounds);
+    CHECK(stress_rounds >= 8);
+    XAUDIO2_PERFORMANCE_DATA pd;
+    IXAudio2_GetPerformanceData(xa, &pd);
+    CHECK(pd.TotalSourceVoiceCount == 0);   /* every voice went */
+    CHECK(le_settle(2));   /* the engine still runs */
+}
+
+static LONGLONG (WINAPI *audio_hook)(int);
+static WCHAR *default_render_id(void)
+{
+    IMMDeviceEnumerator *en = NULL;
+    IMMDevice *dev = NULL;
+    WCHAR *id = NULL;
+    if (CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&en) != S_OK) return NULL;
+    if (IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &dev) == S_OK) { IMMDevice_GetId(dev, &id); IMMDevice_Release(dev); }
+    IMMDeviceEnumerator_Release(en);
+    return id;
+}
+
+/* 10.3: the endpoint a mastering voice was created on is unplugged: OnCriticalError(XAUDIO2_E_DEVICE_INVALIDATED)
+ * once, the engine stops; a new mastering voice works once the endpoint is back. A mastering voice on the
+ * default device (no id) follows the default instead (a PipeWire stream without a target), as after a
+ * Windows default-device change: no error. */
+static void test_device_loss(create_t create)
+{
+    IXAudio2 *xa = NULL;
+    WCHAR *id = default_render_id();
+    CHECK(id != NULL);
+    CHECK(create(&xa, 0, XAUDIO2_DEFAULT_PROCESSOR) == S_OK && xa);
+    if (!xa || !audio_hook || !id) return;
+    CHECK(IXAudio2_RegisterForCallbacks(xa, &le_cb) == S_OK);
+    CHECK(audio_hook(0) == -1 && audio_hook(3) == -1 && audio_hook(-1) == -1 && audio_hook(0x7FFFFFFF) == -1 && audio_hook(2) == -1);   /* nothing unplugged yet */
+    {   /* the default device's voice */
+        IXAudio2MasteringVoice *m = NULL;
+        CHECK(IXAudio2_CreateMasteringVoice(xa, &m, 2, 48000, 0, NULL, NULL, AudioCategory_GameEffects) == S_OK && m);
+        le_crit = 0;
+        CHECK(le_settle(2));
+        CHECK(audio_hook(1) == 0);
+        Sleep(200);
+        CHECK(le_crit == 0);
+        CHECK(le_settle(3));   /* still processing */
+        CHECK(audio_hook(2) == 0);
+        if (m) IXAudio2MasteringVoice_DestroyVoice(m);
+    }
+    for (int round = 0; round < 2; round++) {
+        static struct lcb s;
+        IXAudio2MasteringVoice *m = NULL;
+        IXAudio2SourceVoice *v = NULL;
+        lcb_init(&s);
+        CHECK(IXAudio2_CreateMasteringVoice(xa, &m, 2, 48000, 0, id, NULL, AudioCategory_GameEffects) == S_OK && m);
+        if (!m) break;
+        CHECK(IXAudio2_CreateSourceVoice(xa, &v, &life_fmt, 0, 2.0f, &s.iface, NULL, NULL) == S_OK && v);
+        if (!v) break;
+        IXAudio2SourceVoice_SubmitSourceBuffer(v, &life_loop, NULL);
+        IXAudio2SourceVoice_Start(v, 0, XAUDIO2_COMMIT_NOW);
+        CHECK(wait_for(&s.passes, 3, 2000));
+        le_crit = 0; le_crit_hr = 0;
+        if (!round) { le_crit_src = v; le_crit_master = m; }   /* first loss: torn down inside OnCriticalError */
+        DWORD t0 = GetTickCount();
+        CHECK(audio_hook(1) == 0);
+        CHECK(wait_for(&le_crit, 1, 2000));
+        DWORD took = GetTickCount() - t0;
+        printf("device loss %d: OnCriticalError after %lu ms, hr %#lx\n", round, took, (unsigned long)le_crit_hr);
+        CHECK(took < 500);
+        CHECK(le_crit_hr == XAUDIO2_E_DEVICE_INVALIDATED);
+        LONG p = s.passes;
+        Sleep(200);
+        CHECK(le_crit == 1);   /* once, not every 50 ms */
+        CHECK(s.passes == p);  /* the engine stopped */
+        if (round) {   /* second loss: torn down from the application's thread */
+            IXAudio2SourceVoice_DestroyVoice(v);
+            IXAudio2MasteringVoice_DestroyVoice(m);
+        } else CHECK(!le_crit_src && !le_crit_master);
+        IXAudio2MasteringVoice *m2 = (void *)1;
+        HRESULT hr = IXAudio2_CreateMasteringVoice(xa, &m2, 2, 48000, 0, id, NULL, AudioCategory_GameEffects);   /* still unplugged */
+        CHECK(hr == XAUDIO2_E_DEVICE_INVALIDATED && !m2);
+        CHECK(audio_hook(2) == 0);   /* plugged back in */
+    }
+    /* recovery: a new mastering voice on the endpoint plays again */
+    static struct lcb s;
+    IXAudio2MasteringVoice *m = NULL;
+    IXAudio2SourceVoice *v = NULL;
+    lcb_init(&s);
+    CHECK(IXAudio2_CreateMasteringVoice(xa, &m, 0, 0, 0, id, NULL, AudioCategory_GameEffects) == S_OK && m);
+    CHECK(m && IXAudio2_CreateSourceVoice(xa, &v, &life_fmt, 0, 2.0f, &s.iface, NULL, NULL) == S_OK && v);
+    if (v) {
+        IXAudio2SourceVoice_SubmitSourceBuffer(v, &life_loop, NULL);
+        IXAudio2SourceVoice_Start(v, 0, XAUDIO2_COMMIT_NOW);
+        CHECK(wait_for(&s.passes, 5, 2000));
+    }
+    CHECK(le_crit == 1);
+    IXAudio2_Release(xa);
+    CoTaskMemFree(id);
+}
+
+/* 10.4: the final Release from a callback (the engine thread) and while a callback runs elsewhere */
+static volatile LONG slow_in, slow_out;
+static void WINAPI slow_pass_end(IXAudio2EngineCallback *This)
+{
+    (void)This;
+    if (InterlockedCompareExchange(&slow_in, 2, 1) == 1) { Sleep(300); slow_out = 1; }
+}
+static IXAudio2EngineCallbackVtbl slow_vtbl = { le_start, slow_pass_end, le_err };
+static IXAudio2EngineCallback slow_cb = { &slow_vtbl };
+static void test_release(create_t create)
+{
+    for (int i = 0; i < 20; i++) {   /* from OnProcessingPassEnd, with voices and pending operations */
+        IXAudio2 *xa = NULL;
+        IXAudio2MasteringVoice *m = NULL;
+        IXAudio2SourceVoice *v = NULL;
+        CHECK(create(&xa, 0, XAUDIO2_DEFAULT_PROCESSOR) == S_OK && xa);
+        if (!xa) return;
+        CHECK(IXAudio2_RegisterForCallbacks(xa, &le_cb) == S_OK);
+        CHECK(IXAudio2_CreateMasteringVoice(xa, &m, 2, 48000, 0, NULL, NULL, AudioCategory_GameEffects) == S_OK);
+        CHECK(IXAudio2_CreateSourceVoice(xa, &v, &life_fmt, 0, 2.0f, NULL, NULL, NULL) == S_OK);
+        if (v) { IXAudio2SourceVoice_SubmitSourceBuffer(v, &life_loop, NULL); IXAudio2SourceVoice_Start(v, 0, XAUDIO2_COMMIT_NOW); IXAudio2SourceVoice_SetVolume(v, 0.1f, 5); }
+        le_released = 0; le_crit_after_release = 0;
+        LONG p = le_passes;
+        InterlockedExchangePointer((void *volatile *)&le_release, xa);
+        CHECK(wait_for(&le_released, 1, 2000));
+        Sleep(30);
+        CHECK(le_crit_after_release == 0);   /* no pass after the release */
+        CHECK(le_passes - p <= 2);
+    }
+    /* from the application while a callback runs: Release waits for it */
+    IXAudio2 *xa = NULL;
+    IXAudio2MasteringVoice *m = NULL;
+    CHECK(create(&xa, 0, XAUDIO2_DEFAULT_PROCESSOR) == S_OK && xa);
+    if (!xa) return;
+    CHECK(IXAudio2_RegisterForCallbacks(xa, &slow_cb) == S_OK);
+    CHECK(IXAudio2_CreateMasteringVoice(xa, &m, 2, 48000, 0, NULL, NULL, AudioCategory_GameEffects) == S_OK);
+    slow_out = 0; slow_in = 1;
+    while (slow_in != 2) Sleep(1);
+    CHECK(IXAudio2_Release(xa) == 0);
+    CHECK(slow_out == 1);
+    /* the mastering voice from OnProcessingPassStart (no other voices: allowed), then a new one */
+    xa = NULL; m = NULL;
+    CHECK(create(&xa, 0, XAUDIO2_DEFAULT_PROCESSOR) == S_OK && xa);
+    if (!xa) return;
+    CHECK(IXAudio2_RegisterForCallbacks(xa, &le_cb) == S_OK);
+    CHECK(IXAudio2_CreateMasteringVoice(xa, &m, 2, 48000, 0, NULL, NULL, AudioCategory_GameEffects) == S_OK);
+    le_master_killed = 0;
+    InterlockedExchangePointer((void *volatile *)&le_kill_master, m);
+    CHECK(wait_for(&le_master_killed, 1, 2000));
+    m = NULL;
+    CHECK(IXAudio2_CreateMasteringVoice(xa, &m, 2, 48000, 0, NULL, NULL, AudioCategory_GameEffects) == S_OK && m);
+    CHECK(le_settle(3));
+    IXAudio2_Release(xa);
+}
+
+static void test_lifetime(HMODULE xa_dll)
+{
+    create_t create = (create_t)GetProcAddress(xa_dll, "XAudio2Create");
+    HMODULE mm = LoadLibraryA("mmdevapi.dll");
+    audio_hook = mm ? (void *)GetProcAddress(mm, "TitaniaAudioTest") : NULL;
+    CHECK(create && audio_hook);
+    if (!create) return;
+    IXAudio2 *xa = NULL;
+    IXAudio2MasteringVoice *master = NULL;
+    CHECK(create(&xa, 0, XAUDIO2_DEFAULT_PROCESSOR) == S_OK && xa);
+    if (!xa) return;
+    CHECK(IXAudio2_RegisterForCallbacks(xa, &le_cb) == S_OK);
+    CHECK(IXAudio2_CreateMasteringVoice(xa, &master, 2, 48000, 0, NULL, NULL, AudioCategory_GameEffects) == S_OK && master);
+    if (master) {
+        test_opset_destroyed(xa, master);
+        test_destroy_in_callback(xa);
+        test_flush_in_callback(xa);
+        test_stress(xa);
+    }
+    IXAudio2_Release(xa);
+    test_release(create);
+    test_graph_in_callback(create);
+    test_device_loss(create);
+}
+
 int main(int argc, char **argv)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (argc > 1 && !strcmp(argv[1], "lifetime")) {   /* voices destroyed with work pending, device loss, Release (TITANIA_TEST_HOOKS=1) */
+        HMODULE x = LoadLibraryA("xaudio2_9.dll");
+        CHECK(x != NULL);
+        if (x) test_lifetime(x);
+        CoUninitialize();
+        if (!fails) printf("XAUDIO2 LIFETIME OK\n");
+        return fails;
+    }
     if (argc > 1 && !strcmp(argv[1], "xwma")) {   /* the FFmpeg-decoded formats (the runner provides xwma.raw) */
         HMODULE x = LoadLibraryA("xaudio2_9.dll");
         CHECK(x != NULL);

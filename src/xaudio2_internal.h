@@ -190,6 +190,7 @@ namespace tt_xa2 {
 
 #define XAUDIO2_E_INVALID_CALL ((HRESULT)0x88960001)
 #define XAUDIO2_E_DEVICE_INVALIDATED ((HRESULT)0x88960004)
+#define AUDCLNT_E_DEVICE_INVALIDATED_ ((HRESULT)0x88890004)
 #define XAPO_E_FORMAT_UNSUPPORTED ((HRESULT)0x88970001)
 constexpr UINT32 XAUDIO2_COMMIT_NOW = 0, XAUDIO2_VOICE_NOPITCH = 0x2, XAUDIO2_VOICE_NOSRC = 0x4, XAUDIO2_VOICE_USEFILTER = 0x8,
     XAUDIO2_VOICE_MUSIC = 0x10, XAUDIO2_PLAY_TAILS = 0x20, XAUDIO2_END_OF_STREAM = 0x40, XAUDIO2_SEND_USEFILTER = 0x80,
@@ -358,8 +359,19 @@ struct Voice {
     IAudioRenderClient_ *render = nullptr;
     HANDLE event = nullptr;
     UINT32 bufsize = 0;
+    bool lost = false;   /* the device went away; OnCriticalError was sent */
+    /* destroyed during a processing pass (from a callback on the engine thread): out of Engine::voices,
+     * no more callbacks or processing, freed at the end of the pass (Engine::doomed) */
+    bool dead = false;
     void (*free_iface)(IXAudio2Voice *) = nullptr;   /* frees the interface object (VoiceImpl subclass) */
     Voice() { for (float &v : chvol) v = 1.0f; }
+};
+/* an operation kept for CommitChanges: the voices it touches (destroying either drops it) */
+struct Pending {
+    UINT32 opset;
+    Voice *v, *d;
+    bool dropped;
+    std::function<void()> f;
 };
 class Engine {
 public:
@@ -367,11 +379,20 @@ public:
     std::vector<Voice *> voices;   /* creation order */
     Voice *master = nullptr;
     std::vector<IXAudio2EngineCallback *> cbs;
-    std::vector<std::pair<UINT32, std::function<void()>>> pending;   /* operation sets */
-    bool running = true, quit = false;
+    std::vector<Pending> pending;   /* operation sets */
+    /* CommitChanges running (innermost first): the operations it runs, so a voice destroyed meanwhile
+     * drops its own */
+    struct CommitScope { std::vector<Pending> *due; CommitScope *prev; } *committing = nullptr;
+    /* the processing pass: the voices it walks, the submixes in stage order, voices destroyed during it
+     * (reused buffers: no allocation per pass once they have grown) */
+    std::vector<Voice *> order, subs, doomed;
+    std::vector<IXAudio2EngineCallback *> pass_cbs;   /* the engine callbacks of this pass (callbacks may unregister) */
+    bool running = true, quit = false, in_pass = false;
+    bool self_delete = false;   /* the final Release came from a callback: the engine thread frees the engine */
     UINT64 pass = 0;
     UINT32 glitches = 0;
     HANDLE thread = nullptr, wake = nullptr;
+    DWORD thread_id = 0;
 
     Engine()
     {
@@ -382,13 +403,35 @@ public:
         pthread_mutexattr_destroy(&a);
         wake = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
         thread = api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(
-            nullptr, 0, [](void *p) WINAPI -> DWORD { ((Engine *)p)->run(); return 0; }, this, 0, nullptr);
+            nullptr, 0, [](void *p) WINAPI -> DWORD {
+                Engine *e = (Engine *)p;
+                e->run();
+                bool own;
+                { tt::ScopedLock l(e->lock); own = e->self_delete; }
+                if (own) delete e;   /* else the owner waits for this thread, then frees the engine */
+                return 0;
+            }, this, 0, &thread_id);
+    }
+    /* the owner's final Release. From a callback (the engine thread, inside a pass) the engine cannot be
+     * freed under its own stack, nor wait for itself: the thread stops after the callback and frees it.
+     * Elsewhere: waits for the engine thread (a callback blocked on a lock the caller holds deadlocks,
+     * as on Windows; freeing under it after a timeout was a use-after-free). */
+    void close()
+    {
+        if (api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == thread_id) {
+            tt::ScopedLock l(lock);
+            quit = self_delete = true;
+            return;
+        }
+        delete this;
     }
     ~Engine()
     {
         { tt::ScopedLock l(lock); quit = true; }
-        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(wake);
-        api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(thread, 5000);
+        if (!self_delete) {
+            api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(wake);
+            api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(thread, 0xFFFFFFFF /* INFINITE */);
+        }
         auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
         close_h(thread);
         while (!voices.empty()) destroy(voices.back(), true);
@@ -397,20 +440,22 @@ public:
     }
 
     /* runs f now, or keeps it for CommitChanges(opset) */
-    template <class F> void defer(UINT32 opset, F f)
+    /* f touches voice v (and the send to d): destroying either drops it */
+    template <class F> void defer(UINT32 opset, Voice *v, Voice *d, F f)
     {
         if (opset == XAUDIO2_COMMIT_NOW) f();
-        else pending.emplace_back(opset, std::function<void()>(f));
+        else pending.push_back(Pending{ opset, v, d, false, std::function<void()>(f) });
     }
     HRESULT commit(UINT32 opset)
     {
         tt::ScopedLock l(lock);
-        std::vector<std::pair<UINT32, std::function<void()>>> keep;
-        for (auto &p : pending) {
-            if (opset == 0 /* XAUDIO2_COMMIT_ALL */ || p.first == opset) p.second();
-            else keep.push_back(p);
-        }
+        std::vector<Pending> due, keep;
+        for (Pending &p : pending) (opset == 0 /* XAUDIO2_COMMIT_ALL */ || p.opset == opset ? due : keep).push_back(std::move(p));
         pending.swap(keep);
+        CommitScope scope = { &due, committing };   /* an effect's SetParameters may call back in */
+        committing = &scope;
+        for (Pending &p : due) if (!p.dropped) p.f();
+        committing = scope.prev;
         return S_OK;
     }
 
@@ -425,6 +470,8 @@ public:
         return false;
     }
     void destroy(Voice *v, bool force);
+    void free_voice(Voice *v);
+    void device_lost();
 
     void run();
     void process_pass(float *out, UINT32 frames);
