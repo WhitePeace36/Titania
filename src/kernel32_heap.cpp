@@ -737,7 +737,40 @@ static WINAPI BOOL tt_HeapValidate(HANDLE h, DWORD f, const void *p)
     size_t hw;   /* (the heap word too, without a fault: a forged pointer can carry a matching magic) */
     return ((uintptr_t)p & 15) == 0 && w == xheap_magic(p) && tt_peek_word((const size_t *)&xh_chunk(p)->heap, &hw) && hw == (size_t)(uintptr_t)x;
 }
-static WINAPI BOOL tt_HeapSetInformation(HANDLE h, int c, void *i, SIZE_T l) { (void)h; (void)c; (void)i; (void)l; return TRUE; }
+static WINAPI SIZE_T tt_HeapCompact(HANDLE h, DWORD f);
+static WINAPI DWORD tt_GetProcessHeaps(DWORD n, HANDLE *hs);
+/* HeapCompatibilityInformation (0): every Titania heap is a low-fragmentation heap already (HeapQueryInformation
+ * says 2), so asking for LFH succeeds and going back to the standard heap (0) or lookaside lists (1) fails as on
+ * Windows once LFH is on (STATUS_UNSUCCESSFUL); a HEAP_NO_SERIALIZE heap cannot take LFH.
+ * HeapEnableTerminationOnCorruption (1): process-wide, the handle is ignored and it cannot be turned off.
+ * HeapOptimizeResources (3): HEAP_OPTIMIZE_RESOURCES_INFORMATION { Version 1, Flags } compacts the heap, or the
+ * process heap and every private heap for a NULL handle */
+static WINAPI BOOL tt_HeapSetInformation(HANDLE h, int c, void *i, SIZE_T l)
+{
+    switch (c) {
+    case 0: {
+        if (l < sizeof(ULONG) || !i) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        xheap *x = xheap_of(h);
+        if (!x && h != PROCESS_HEAP) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (x && (x->flags & 1 /* HEAP_NO_SERIALIZE */)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (*(ULONG *)i != 2) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return FALSE; }
+        return TRUE;
+    }
+    case 1: return TRUE;
+    case 3: {
+        if (l < 8 || !i) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (((ULONG *)i)[0] != 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (h && !xheap_of(h) && h != PROCESS_HEAP) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (h) { tt_HeapCompact(h, 0); return TRUE; }
+        HANDLE hs[64];
+        DWORD n = tt_GetProcessHeaps(64, hs);   /* (more than fit: none filled in, the process heap only) */
+        if (n > 64) tt_HeapCompact(PROCESS_HEAP, 0);
+        else for (DWORD k = 0; k < n; k++) tt_HeapCompact(hs[k], 0);
+        return TRUE;
+    }
+    default: tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+}
 /* (a no-suspend region: malloc_trim works through every arena under its lock, inside libc all the while; a stop
  * requested meanwhile is taken when it returns, instead of the suspender asking again until it does).
  * A private heap: its largest free block (its empty extra segments went back when they emptied) */
@@ -1183,9 +1216,10 @@ static WINAPI BOOL tt_GlobalUnWire(void *h) { return tt_GlobalUnlock(h); }
 static WINAPI void tt_GlobalFix(void *h) { tt_GlobalLock(h); }
 static WINAPI void tt_GlobalUnfix(void *h) { tt_GlobalUnlock(h); }
 /* nothing to compact or shrink in Win32 */
-static WINAPI SIZE_T tt_GlobalCompact(DWORD minfree) { (void)minfree; return 0; }
-static WINAPI SIZE_T tt_LocalCompact(UINT minfree) { (void)minfree; return 0; }
-static WINAPI SIZE_T tt_LocalShrink(void *h, UINT n) { (void)h; (void)n; return 0; }
+/* Win32 has no movable-memory compaction: these compact the process heap and return its largest free block */
+static WINAPI SIZE_T tt_GlobalCompact(DWORD minfree) { (void)minfree; return tt_HeapCompact(PROCESS_HEAP, 0); }
+static WINAPI SIZE_T tt_LocalCompact(UINT minfree) { (void)minfree; return tt_HeapCompact(PROCESS_HEAP, 0); }
+static WINAPI SIZE_T tt_LocalShrink(void *h, UINT n) { (void)h; (void)n; return tt_HeapCompact(PROCESS_HEAP, 0); }
 /* the same for Titania's own code (ole32's HGLOBAL streams): global memory by handle */
 void *tt_global_alloc(unsigned flags, size_t n) { return tt_GlobalAlloc(flags, n); }
 void *tt_global_realloc(void *h, size_t n, unsigned flags) { return tt_GlobalReAlloc(h, n, flags); }

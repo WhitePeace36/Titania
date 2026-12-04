@@ -2462,6 +2462,39 @@ static void test_private_heaps(void)
     test_heap_lock_cache(1);
 }
 
+/* HeapSetInformation: accepted every class and value; Global/LocalCompact returned 0 without compacting */
+static void test_heap_set_information(void)
+{
+    HANDLE ph = GetProcessHeap(), h = HeapCreate(0, 0, 0), ns = HeapCreate(HEAP_NO_SERIALIZE, 0, 0);
+    ULONG v = 2, q = 0;
+    CHECK(h && ns);
+    CHECK(HeapSetInformation(ph, HeapCompatibilityInformation, &v, sizeof v));
+    CHECK(HeapSetInformation(h, HeapCompatibilityInformation, &v, sizeof v));
+    CHECK(HeapQueryInformation(h, HeapCompatibilityInformation, &q, sizeof q, NULL) && q == 2);
+    v = 0; SetLastError(0xdeadbeef);
+    CHECK(!HeapSetInformation(h, HeapCompatibilityInformation, &v, sizeof v) && GetLastError() == ERROR_GEN_FAILURE);   /* no way back */
+    v = 1; SetLastError(0xdeadbeef);
+    CHECK(!HeapSetInformation(ph, HeapCompatibilityInformation, &v, sizeof v) && GetLastError() == ERROR_GEN_FAILURE);
+    v = 2; SetLastError(0xdeadbeef);
+    CHECK(!HeapSetInformation(h, HeapCompatibilityInformation, &v, sizeof v - 1) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    SetLastError(0xdeadbeef);
+    CHECK(!HeapSetInformation(ns, HeapCompatibilityInformation, &v, sizeof v) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!HeapSetInformation((HANDLE)0x12345678, HeapCompatibilityInformation, &v, sizeof v) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(HeapSetInformation(NULL, HeapEnableTerminationOnCorruption, NULL, 0));
+    ULONG opt[2] = { 1 /* HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION */, 0 };
+    CHECK(HeapSetInformation(NULL, 3 /* HeapOptimizeResources */, opt, sizeof opt));
+    CHECK(HeapSetInformation(h, 3, opt, sizeof opt));
+    SetLastError(0xdeadbeef); CHECK(!HeapSetInformation(h, 3, opt, 4) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    opt[0] = 2; SetLastError(0xdeadbeef); CHECK(!HeapSetInformation(h, 3, opt, sizeof opt) && GetLastError() == ERROR_INVALID_PARAMETER);
+    opt[0] = 1; SetLastError(0xdeadbeef); CHECK(!HeapSetInformation((HANDLE)0x12345678, 3, opt, sizeof opt) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!HeapSetInformation(h, 77, &v, sizeof v) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* the legacy calls compact the process heap: its largest free block, as HeapCompact reports it */
+    SIZE_T big = HeapCompact(ph, 0);
+    CHECK(big && GlobalCompact(0) == big && LocalCompact(0) == big && LocalShrink(NULL, 0) == big);
+    HeapDestroy(h); HeapDestroy(ns);
+}
+
 static void test_heap_invalid(void)
 {
     HANDLE ph = GetProcessHeap();
@@ -4877,6 +4910,7 @@ int main(int argc, char **argv)
     }
     test_global_local_memory();
     test_heap_invalid();
+    test_heap_set_information();
     test_private_heaps();
 
     CHECK(MulDiv(5, 3, 2) == 8 && MulDiv(-5, 3, 2) == -8 && MulDiv(1, 1, 0) == -1 && MulDiv(100, 200, 50) == 400);
