@@ -1183,8 +1183,161 @@ static void test_uxtheme(void)
     DestroyWindow(child); DestroyWindow(parent);
 }
 
+/* ExtCreateRegion: header validation, rectangle filtering, XFORMs and the 100000-rect build that
+ * was quadratic (each rectangle unioned on its own: 7 s, the .NET Region-from-bitmap path) */
+static HRGN ecr(const XFORM *xf, DWORD size, DWORD dwSize, DWORD type, DWORD count, const RECT *rects, int n)
+{
+    static BYTE buf[sizeof(RGNDATAHEADER) + 9 * sizeof(RECT)];
+    RGNDATA *d = (RGNDATA *)buf;
+    memset(buf, 0, sizeof buf);
+    d->rdh.dwSize = dwSize; d->rdh.iType = type; d->rdh.nCount = count; d->rdh.nRgnSize = 0;
+    DWORD at = dwSize >= sizeof(RGNDATAHEADER) && dwSize <= sizeof(RGNDATAHEADER) + 16 ? dwSize : sizeof(RGNDATAHEADER);   /* the rectangles follow dwSize */
+    memcpy(buf + at, rects, n * sizeof(RECT));
+    return ExtCreateRegion(xf, size, d);
+}
+static BOOL rgn_is(HRGN h, int l, int t, int r, int b, int type)
+{
+    RECT box;
+    return h && GetRgnBox(h, &box) == type && box.left == l && box.top == t && box.right == r && box.bottom == b;
+}
+static void test_ext_create_region(void)
+{
+    const RECT one = { 0, 0, 100, 100 };
+    const DWORD hs = sizeof(RGNDATAHEADER);
+    HRGN h;
+    /* NULL data: ERROR_INVALID_PARAMETER */
+    SetLastError(0xdeadbeef);
+    CHECK(!ExtCreateRegion(NULL, 0, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!ExtCreateRegion(NULL, 1000, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* malformed headers fail without touching the last error */
+    SetLastError(0xdeadbeef);
+    CHECK(!ecr(NULL, hs + 16, 0, RDH_RECTANGLES, 1, &one, 1) && GetLastError() == 0xdeadbeef);        /* dwSize 0 */
+    CHECK(!ecr(NULL, hs + 16, hs - 1, RDH_RECTANGLES, 1, &one, 1) && GetLastError() == 0xdeadbeef);   /* dwSize too small */
+    CHECK(!ecr(NULL, hs + 16, hs + 4, RDH_RECTANGLES, 1, &one, 1) && GetLastError() == 0xdeadbeef);   /* a larger dwSize: the rectangle no longer fits */
+    CHECK(!ecr(NULL, hs + 16, hs + 17, RDH_RECTANGLES, 0, &one, 0) && GetLastError() == 0xdeadbeef);  /* dwSize past the buffer */
+    CHECK(!ecr(NULL, hs + 16, 0xFFFFFFF0, RDH_RECTANGLES, 0, &one, 0) && GetLastError() == 0xdeadbeef);   /* (no wrap in size - dwSize) */
+    /* a buffer smaller than the header: ERROR_INVALID_PARAMETER (Wine's clipping.c tests; old Windows left it) */
+    CHECK(!ecr(NULL, hs - 1, hs, RDH_RECTANGLES, 0, &one, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!ecr(NULL, 0, hs, RDH_RECTANGLES, 0, &one, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!ecr(NULL, hs + 15, hs, RDH_RECTANGLES, 1, &one, 1) && GetLastError() == 0xdeadbeef);       /* nCount 1 does not fit */
+    CHECK(!ecr(NULL, hs + 16, hs, RDH_RECTANGLES, 2, &one, 1) && GetLastError() == 0xdeadbeef);       /* nCount 2 in a buffer of 1 */
+    CHECK(!ecr(NULL, hs + 16, hs, RDH_RECTANGLES, 0x10000001, &one, 1) && GetLastError() == 0xdeadbeef);  /* nCount * 16 wraps to 16 */
+    CHECK(!ecr(NULL, hs + 16, hs, RDH_RECTANGLES, 0xFFFFFFFF, &one, 1) && GetLastError() == 0xdeadbeef);
+    /* nCount 0 with exactly a header: an empty region; a larger buffer is fine too */
+    h = ecr(NULL, hs, hs, RDH_RECTANGLES, 0, &one, 0);
+    CHECK(rgn_is(h, 0, 0, 0, 0, NULLREGION)); DeleteObject(h);
+    h = ecr(NULL, hs + 64, hs, RDH_RECTANGLES, 1, &one, 1);
+    CHECK(rgn_is(h, 0, 0, 100, 100, SIMPLEREGION)); DeleteObject(h);
+    /* iType is not checked (NT; Wine: "XP doesn't care about the type") */
+    h = ecr(NULL, hs + 16, hs, 0, 1, &one, 1);
+    CHECK(rgn_is(h, 0, 0, 100, 100, SIMPLEREGION)); DeleteObject(h);
+    h = ecr(NULL, hs + 16, hs, 0xFFFFFFFF, 1, &one, 1);
+    CHECK(rgn_is(h, 0, 0, 100, 100, SIMPLEREGION)); DeleteObject(h);
+    /* a larger dwSize: the rectangles start there */
+    h = ecr(NULL, hs + 4 + 16, hs + 4, RDH_RECTANGLES, 1, &one, 1);
+    CHECK(rgn_is(h, 0, 0, 100, 100, SIMPLEREGION)); DeleteObject(h);
+    h = ecr(NULL, hs + 16 + 16, hs + 16, RDH_RECTANGLES, 1, &one, 1);
+    CHECK(rgn_is(h, 0, 0, 100, 100, SIMPLEREGION)); DeleteObject(h);
+    /* empty and inverted rectangles are ignored without a transform; overlap merges */
+    {
+        const RECT r[5] = { { 10, 10, 10, 50 }, { 10, 10, 50, 10 }, { 50, 50, 10, 10 }, { 0, 0, 20, 20 }, { 10, 0, 30, 20 } };
+        h = ecr(NULL, hs + 5 * 16, hs, RDH_RECTANGLES, 5, r, 5);
+        CHECK(rgn_is(h, 0, 0, 30, 20, SIMPLEREGION));
+        CHECK(!PtInRegion(h, 40, 40));
+        DeleteObject(h);
+        h = ecr(NULL, hs + 3 * 16, hs, RDH_RECTANGLES, 3, r, 3);
+        CHECK(rgn_is(h, 0, 0, 0, 0, NULLREGION)); DeleteObject(h);
+    }
+    /* extreme coordinates survive */
+    {
+        const RECT r = { INT_MIN, INT_MIN, INT_MAX, INT_MAX };
+        h = ecr(NULL, hs + 16, hs, RDH_RECTANGLES, 1, &r, 1);
+        CHECK(h && PtInRegion(h, 0, 0) && PtInRegion(h, -1000000000, 1000000000)); DeleteObject(h);
+    }
+    /* XFORM: scale and translate (Wine's test: 50% and +20,+40) */
+    {
+        XFORM xf = { 0.5f, 0, 0, 0.5f, 20, 40 };
+        h = ecr(&xf, hs + 16, hs, RDH_RECTANGLES, 1, &one, 1);
+        CHECK(rgn_is(h, 20, 40, 70, 90, SIMPLEREGION)); DeleteObject(h);
+        XFORM mirror = { -1, 0, 0, -2, 0, 0 };   /* a negative scale mirrors, it does not empty the region */
+        h = ecr(&mirror, hs + 16, hs, RDH_RECTANGLES, 1, &one, 1);
+        CHECK(rgn_is(h, -100, -200, 0, 0, SIMPLEREGION)); DeleteObject(h);
+        XFORM zero = { 0, 0, 0, 1, 0, 0 };       /* scaled to nothing: empty */
+        h = ecr(&zero, hs + 16, hs, RDH_RECTANGLES, 1, &one, 1);
+        CHECK(rgn_is(h, 0, 0, 0, 0, NULLREGION)); DeleteObject(h);
+        XFORM huge = { 1e30f, 0, 0, 1e30f, 0, 0 };   /* clamped to the 27-bit space, no overflow */
+        h = ecr(&huge, hs + 16, hs, RDH_RECTANGLES, 1, &one, 1);
+        CHECK(h && PtInRegion(h, 1000000, 1000000)); DeleteObject(h);
+        /* shear: the rectangle becomes a parallelogram (Windows rasterises it like a polygon) */
+        XFORM shear = { 1, 1, 0, 1, 0, 0 };      /* y' = x + y */
+        h = ecr(&shear, hs + 16, hs, RDH_RECTANGLES, 1, &one, 1);
+        {   /* the same parallelogram as a polygon region */
+            const POINT pg[4] = { { 0, 0 }, { 100, 100 }, { 100, 200 }, { 0, 100 } };
+            HRGN poly = CreatePolygonRgn(pg, 4, WINDING);
+            RECT box;
+            CHECK(h && EqualRgn(h, poly) && GetRgnBox(h, &box) == COMPLEXREGION && box.left == 0 && box.right == 100 && box.top <= 1 && box.bottom >= 199);
+            DeleteObject(poly);
+        }
+        CHECK(h && PtInRegion(h, 90, 150) && !PtInRegion(h, 10, 150) && !PtInRegion(h, 90, 50));
+        DeleteObject(h);
+        {   /* sheared regions are one box per row: 8 parallelograms of 1M rows each exceed the 4M-row limit */
+            RECT tall[8];
+            for (int i = 0; i < 8; i++) SetRect(&tall[i], i * 20, 0, i * 20 + 10, 1000000);
+            h = ecr(&shear, hs + 16, hs, RDH_RECTANGLES, 1, tall, 1);
+            CHECK(h && PtInRegion(h, 5, 500000)); DeleteObject(h);
+            SetLastError(0xdeadbeef);
+            CHECK(!ecr(&shear, hs + 8 * 16, hs, RDH_RECTANGLES, 8, tall, 8) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+        }
+        SetLastError(0xdeadbeef);
+        CHECK(!ecr(&xf, hs + 16, hs - 1, RDH_RECTANGLES, 1, &one, 1) && GetLastError() == 0xdeadbeef);   /* validation first */
+    }
+    /* 100000 rectangles (a 1000x100 checkerboard of 1x1 pixels plus overlapping strips): one pass,
+     * GetRegionData round trip */
+    {
+        const int n = 100000;
+        DWORD bytes = sizeof(RGNDATAHEADER) + n * sizeof(RECT);
+        RGNDATA *d = (RGNDATA *)malloc(bytes);
+        d->rdh.dwSize = sizeof d->rdh; d->rdh.iType = RDH_RECTANGLES; d->rdh.nCount = n; d->rdh.nRgnSize = n * sizeof(RECT);
+        SetRectEmpty(&d->rdh.rcBound);
+        RECT *r = (RECT *)d->Buffer;
+        for (int i = 0; i < n; i++) { int y = i / 500, x = (i % 500) * 2 + (y & 1); SetRect(&r[i], x, y, x + 1, y + 1); }
+        LARGE_INTEGER f, t0, t1; QueryPerformanceFrequency(&f);
+        QueryPerformanceCounter(&t0);
+        h = ExtCreateRegion(NULL, bytes, d);
+        QueryPerformanceCounter(&t1);
+        double ms = (t1.QuadPart - t0.QuadPart) * 1000.0 / f.QuadPart;
+        if (ms >= 200) printf("ExtCreateRegion 100000 rects: %.0f ms\n", ms);
+        CHECK(h && ms < 200);
+        CHECK(rgn_is(h, 0, 0, 1000, 200, COMPLEXREGION));
+        CHECK(PtInRegion(h, 0, 0) && !PtInRegion(h, 1, 0) && PtInRegion(h, 1, 1) && !PtInRegion(h, 0, 1));
+        DWORD need = GetRegionData(h, 0, NULL);
+        CHECK(need == bytes);
+        RGNDATA *o = (RGNDATA *)malloc(need);
+        CHECK(GetRegionData(h, need - 1, o) == 0);
+        CHECK(GetRegionData(h, need, o) == need && o->rdh.nCount == (DWORD)n && o->rdh.dwSize == sizeof o->rdh && o->rdh.iType == RDH_RECTANGLES);
+        HRGN back = ExtCreateRegion(NULL, need, o);
+        CHECK(back && EqualRgn(h, back));
+        DeleteObject(back);
+        /* the same rectangles in reverse order plus 1000 overlapping full-width strips */
+        for (int i = 0; i < n / 2; i++) { RECT t = r[i]; r[i] = r[n - 1 - i]; r[n - 1 - i] = t; }
+        for (int i = 0; i < 1000; i++) SetRect(&r[i * 100], 0, i % 200, 1000, i % 200 + 1);
+        QueryPerformanceCounter(&t0);
+        back = ExtCreateRegion(NULL, bytes, d);
+        QueryPerformanceCounter(&t1);
+        ms = (t1.QuadPart - t0.QuadPart) * 1000.0 / f.QuadPart;
+        if (ms >= 200) printf("ExtCreateRegion 100000 overlapping rects: %.0f ms\n", ms);
+        CHECK(back && ms < 200);
+        CHECK(rgn_is(back, 0, 0, 1000, 200, SIMPLEREGION));   /* every row covered by a strip */
+        DeleteObject(back); DeleteObject(h);
+        free(o); free(d);
+    }
+}
 int main(void)
 {
+    test_ext_create_region();
     /* stock objects */
     HGDIOBJ wb = GetStockObject(WHITE_BRUSH);
     CHECK(wb && GetObjectType(wb) == OBJ_BRUSH && GetObjectType(GetStockObject(BLACK_PEN)) == OBJ_PEN && GetObjectType(GetStockObject(SYSTEM_FONT)) == OBJ_FONT);

@@ -58,11 +58,13 @@ void gdi_ellipse_spans(double x0, double y0, double x1, double y1, gdi_span_fn f
     }
 }
 static void push_span(void *ctx, int y, int x0, int x1) { ((std::vector<pixman_box32_t> *)ctx)->push_back({ x0, y, x1, y + 1 }); }
-void gdi_region_from_spans(pixman_region32_t *r, const std::vector<pixman_box32_t> &spans)
+bool gdi_region_from_spans(pixman_region32_t *r, const std::vector<pixman_box32_t> &spans)
 {
     pixman_region32_fini(r);
-    if (spans.empty()) { pixman_region32_init(r); return; }
-    pixman_region32_init_rects(r, spans.data(), (int)spans.size());
+    if (spans.empty()) { pixman_region32_init(r); return true; }
+    if (pixman_region32_init_rects(r, spans.data(), (int)spans.size())) return true;
+    pixman_region32_fini(r); pixman_region32_init(r);   /* out of memory: empty, not pixman's broken region */
+    return false;
 }
 
 /* ------------------------------------------------------------------ regions */
@@ -230,23 +232,57 @@ static WINAPI DWORD tt_GetRegionData(HGDIOBJ h, DWORD size, void *out)
     for (int i = 0; i < n; i++) rc[i] = { b[i].x1, b[i].y1, b[i].x2, b[i].y2 };
     return need;
 }
+/* a transformed coordinate in Windows' 27-bit space (NaN from a hostile XFORM becomes 0) */
+static double xf_coord(double v) { return v == v ? std::max(-(double)(1 << 27), std::min((double)(1 << 27), v)) : 0; }
 static WINAPI HGDIOBJ tt_ExtCreateRegion(const XFORM_ *x, DWORD size, const void *data)
 {
     const RGNDATAHEADER_ *hd = (const RGNDATAHEADER_ *)data;
-    if (!hd || size < sizeof *hd || hd->iType != 1) return nullptr;
+    /* no data or a buffer smaller than the header: ERROR_INVALID_PARAMETER (Wine's clipping.c tests) */
+    if (!hd || size < sizeof *hd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    /* a header smaller than RGNDATAHEADER, or more rectangles than the buffer holds past it, fail without touching
+     * the last error. The rectangles start at dwSize (a larger dwSize is accepted, as by Wine; how Windows treats
+     * one is unverified). iType is not checked: NT ignores it (Wine: "XP doesn't care about the type"); nRgnSize
+     * and rcBound are not used either (Wine's tests pass 0 / an empty bound). */
+    if (hd->dwSize < sizeof *hd || hd->dwSize > size || hd->nCount > (size - hd->dwSize) / sizeof(RECT)) return nullptr;
     const RECT *rc = (const RECT *)((const uint8_t *)hd + hd->dwSize);
-    gdi_region *g = new_region();
+    DWORD n = hd->nCount;
     std::vector<pixman_box32_t> boxes;
-    for (DWORD i = 0; i < hd->nCount; i++) {
-        RECT r = rc[i];
-        if (x) { r.left = (LONG)rnd(r.left * x->eM11 + x->eDx); r.right = (LONG)rnd(r.right * x->eM11 + x->eDx); r.top = (LONG)rnd(r.top * x->eM22 + x->eDy); r.bottom = (LONG)rnd(r.bottom * x->eM22 + x->eDy); }
-        if (r.left > r.right) std::swap(r.left, r.right);
-        if (r.top > r.bottom) std::swap(r.top, r.bottom);
-        if (r.right > r.left && r.bottom > r.top) boxes.push_back({ r.left, r.top, r.right, r.bottom });
+    if (x && (x->eM12 != 0 || x->eM21 != 0)) {
+        /* rotation or shear: every rectangle becomes a parallelogram, rasterised on its own;
+         * pixman unions the overlapping spans in one pass below */
+        long long rows = 0;   /* one box per row: all parallelograms together stay within the single-shape limit */
+        for (DWORD i = 0; i < n; i++) {
+            const RECT &r = rc[i];
+            if (r.left == r.right || r.top == r.bottom) continue;
+            double px[4] = { (double)r.left, (double)r.right, (double)r.right, (double)r.left }, py[4] = { (double)r.top, (double)r.top, (double)r.bottom, (double)r.bottom };
+            double tx[4], ty[4];
+            for (int k = 0; k < 4; k++) {
+                tx[k] = (double)rnd(xf_coord(px[k] * x->eM11 + py[k] * x->eM21 + x->eDx));
+                ty[k] = (double)rnd(xf_coord(px[k] * x->eM12 + py[k] * x->eM22 + x->eDy));
+            }
+            rows += (long long)(std::max(std::max(ty[0], ty[1]), std::max(ty[2], ty[3])) - std::min(std::min(ty[0], ty[1]), std::min(ty[2], ty[3])));
+            if (rows > (1 << 22)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+            int four = 4;
+            gdi_rasterize(tx, ty, &four, 1, true, push_span, &boxes);
+        }
+    } else {
+        boxes.reserve(n);
+        for (DWORD i = 0; i < n; i++) {
+            RECT r = rc[i];
+            if (x) {
+                r.left = (LONG)rnd(xf_coord(r.left * (double)x->eM11 + x->eDx)); r.right = (LONG)rnd(xf_coord(r.right * (double)x->eM11 + x->eDx));
+                r.top = (LONG)rnd(xf_coord(r.top * (double)x->eM22 + x->eDy)); r.bottom = (LONG)rnd(xf_coord(r.bottom * (double)x->eM22 + x->eDy));
+                /* a negative scale mirrors the rectangle; untransformed inverted rectangles are skipped */
+                if (r.left > r.right) std::swap(r.left, r.right);
+                if (r.top > r.bottom) std::swap(r.top, r.bottom);
+            }
+            if (r.right > r.left && r.bottom > r.top) boxes.push_back({ r.left, r.top, r.right, r.bottom });
+        }
     }
-    pixman_region32_t tmp; pixman_region32_init(&tmp);
-    for (pixman_box32_t &b : boxes) { pixman_region32_t one; pixman_region32_init_rect(&one, b.x1, b.y1, (unsigned)(b.x2 - b.x1), (unsigned)(b.y2 - b.y1)); pixman_region32_union(&tmp, &tmp, &one); pixman_region32_fini(&one); }
-    pixman_region32_copy(&g->r, &tmp); pixman_region32_fini(&tmp);
+    /* one pass over all boxes (sorted and band-merged by pixman); unioning them one at a time
+     * was quadratic: 100000 rectangles from .NET's Region-from-bitmap took 7 s */
+    gdi_region *g = new_region();
+    if (!gdi_region_from_spans(&g->r, boxes)) { delete g; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     return gdi_add(g);
 }
 

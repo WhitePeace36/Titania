@@ -195,7 +195,7 @@ void gdi_rasterize(const double *x, const double *y, const int *counts, int npol
                    double clip_y0 = -(double)(1 << 27), double clip_y1 = (double)(1 << 27));
 /* the spans of an ellipse inscribed in [x0,x1) x [y0,y1) */
 void gdi_ellipse_spans(double x0, double y0, double x1, double y1, gdi_span_fn fn, void *ctx);
-void gdi_region_from_spans(pixman_region32_t *r, const std::vector<pixman_box32_t> &spans);
+bool gdi_region_from_spans(pixman_region32_t *r, const std::vector<pixman_box32_t> &spans);   /* false: out of memory (r empty) */
 /* false (ERROR_NOT_ENOUGH_MEMORY set) when a polygon region with these y coordinates has more rows than memory allows */
 bool gdi_region_rows_ok(const double *y, size_t n);
 
