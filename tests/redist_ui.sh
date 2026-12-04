@@ -166,10 +166,14 @@ ck "two threads need the same runtime: one window, both loads succeed" 'printf "
 rm -rf "$C"; urls good.exe; P=$T/two2; oldp "$P"
 VCFAKE_SLEEP=3000 TITANIA_REDIST_FG_RESULT_WAIT=1 rl "$P" --two "$VV" rvdep_x
 ck "...the waiting thread gives up after its bound: 126, the other thread's load succeeds" 'printf "%s" "$out" | grep -Eq "^TWO (100 2126|2126 100)$" || { cat "$T/err"; printf "%s\n" "$out"; false; }'
+# review 276 M1: a claim whose thread still installs is not abandoned after that bound: a later load waits for it too
+rm -rf "$C"; urls good.exe; P=$T/two3; oldp "$P"
+VCFAKE_SLEEP=3000 TITANIA_REDIST_FG_RESULT_WAIT=1 rl "$P" --late "$VV" rvdep_x
+ck "...a later load while the claiming thread still installs: it waits (its bound), not 126 at once" 'printf "%s" "$out" | grep -Eq "^LATE (100 2126|2126 100) 2126 slow$" || { cat "$T/err"; printf "%s\n" "$out"; false; }'
 # a new prefix's background install runs (its head start): a program that needs it waits for that job in its window,
 # which shows the job's progress; no second install
-attach() {  # $1 prefix: a new prefix whose background vc2015 job is running (6 s of installers)
-    (cd "$B/tests" && VCFAKE_SLEEP=3000 TITANIA_PREFIX=$1 "$R" hello.exe >/dev/null 2>&1)
+attach() {  # $1 prefix: a new prefix whose background vc2015 job is running (6 s of installers); $2: their exit code
+    (cd "$B/tests" && env ${2:+VCFAKE_EXIT=$2} VCFAKE_SLEEP=3000 TITANIA_PREFIX=$1 "$R" hello.exe >/dev/null 2>&1)
     i=0; while [ $i -lt 100 ] && [ ! -e "$1/vcredist.progress" ]; do sleep 0.1; i=$((i+1)); done
 }
 rm -rf "$C"; urls good.exe; P=$T/attach; attach "$P"
@@ -182,6 +186,11 @@ rm -rf "$C"; urls good.exe; P=$T/attach2; attach "$P"
 rl "$P" "$VV" rvdep_x
 ck "...headless: the job's steps on stderr, then the load succeeds" 'printf "%s" "$out" | grep -q "^rvdep_x=100$" && grep -q "(the background install)$" "$T/err" &&
     ! grep -q -- "---- foreground install" "$P/vcredist.log" || { cat "$T/err"; printf "%s\n" "$out"; false; }'
+# review 267 R1: the job a headless load waits for fails: the load takes that failure, no second install
+rm -rf "$C"; urls good.exe; P=$T/attachfail; attach "$P" 1603
+rl "$P" "$VV" rvdep_x
+ck "...headless: a job that fails while the load waits: that failure, 126, no foreground install" 'printf "%s" "$out" | grep -q "^FAILED .*rvvc.dll 126$" &&
+    grep -q "was not installed (by the install that was running): x64 installer failed with exit code 1603" "$T/err" && ! grep -q -- "---- foreground install" "$P/vcredist.log" || { cat "$T/err"; printf "%s\n" "$out"; false; }'
 # review 267 L1: a killed job's progress file is left behind; another install holds the lock (no progress file of its
 # own): the waiting load does not show the dead job's steps as that install's
 rm -rf "$C"; urls good.exe; P=$T/stale; oldp "$P"

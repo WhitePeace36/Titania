@@ -1995,8 +1995,8 @@ int install_entry(const Entry &e, std::string prefix, bool fg)
             return 1;
         }
         /* another job of this entry may have done (or failed at) it meanwhile. A background job takes either result; a
-         * foreground install (a program needs it now) takes a fresh success and tries again after a failure (the
-         * user is there: the window offers Retry/Cancel after it) */
+         * foreground install (a program needs it now) takes a fresh result too: headless, N processes waiting together
+         * would each rerun the same failure (review 267 R1); the window shows it with Retry */
         State s = load_state(e, prefix);
         if (!fg && (s.state == "installed" || (s.state == "failed" && s.time >= since))) { close(lk); return s.state == "installed" ? 0 : 1; }
         if (fg && s.state == "installed" && s.time >= since) {
@@ -2005,11 +2005,17 @@ int install_entry(const Entry &e, std::string prefix, bool fg)
             close(lk);
             return 0;
         }
+        if (fg && s.state == "failed" && s.time >= since) {
+            fprintf(stderr, "titania: %s was not installed (by the install that was running): %s. %s (retry: %s %s)\n", e.name, s.reason.c_str(), e.fallback, e.retry, prefix.c_str());
+            event({ "fail", e.id, s.reason, std::string(e.retry) + " " + prefix });
+            close(lk);
+            return 1;
+        }
     }
     if (!fg) {   /* this job's events for a program that waits for it (wait_lock); a new file: the old job's are stale */
         if (job_events_fd >= 0) close(job_events_fd);
         job_events_fd = open(job_progress_path(e, prefix).c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
-        if (job_events_fd >= 0) flock(job_events_fd, LOCK_SH);
+        if (job_events_fd >= 0) while (flock(job_events_fd, LOCK_SH) && errno == EINTR) {}   /* unlocked: waiters see a stale file */
     }
     Out out; out.fg = fg;
     std::string logp = log_path(e, prefix);
@@ -2156,6 +2162,7 @@ bool automatic() { const char *v = getenv("TITANIA_VCREDIST"); return !(v && !st
 enum : unsigned char { ASK_NONE, ASK_BACKGROUND, ASK_FOREGROUND };
 unsigned char dll_asked[N_ENTRIES];
 bool fg_busy[N_ENTRIES], fg_ok[N_ENTRIES];   /* under ask_mu */
+pid_t fg_tid[N_ENTRIES];                      /* the claiming thread (under ask_mu) */
 pthread_mutex_t ask_mu = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t ask_cv = PTHREAD_COND_INITIALIZER;
 /* a load that cannot wait asks for e: true the first time (start the background job, or say why not) */
@@ -2170,7 +2177,7 @@ bool fg_claim(const Entry *e)
     size_t i = (size_t)(e - ENTRIES);
     pthread_mutex_lock(&ask_mu);
     bool mine = __atomic_exchange_n(&dll_asked[i], ASK_FOREGROUND, __ATOMIC_ACQ_REL) != ASK_FOREGROUND;
-    if (mine) fg_busy[i] = true;
+    if (mine) { fg_busy[i] = true; fg_tid[i] = (pid_t)syscall(SYS_gettid); }
     pthread_mutex_unlock(&ask_mu);
     return mine;
 }
@@ -2187,7 +2194,16 @@ bool fg_result(const Entry *e)
     until.tv_sec += wait;
     pthread_mutex_lock(&ask_mu);
     while (fg_busy[i])   /* the other thread's window or stderr install */
-        if (pthread_cond_clockwait(&ask_cv, &ask_mu, CLOCK_MONOTONIC, &until) == ETIMEDOUT) { pthread_mutex_unlock(&ask_mu); return false; }
+        if (pthread_cond_clockwait(&ask_cv, &ask_mu, CLOCK_MONOTONIC, &until) == ETIMEDOUT) {
+            /* the claiming thread is gone (TerminateThread): later loads fail at once, not after another wait (review 267
+             * R2). Still there: a slow install (several entries, the Retry window), later loads wait for it (review 276 M1) */
+            if (syscall(SYS_tgkill, getpid(), fg_tid[i], 0) && errno == ESRCH) {
+                fg_busy[i] = fg_ok[i] = false;
+                pthread_cond_broadcast(&ask_cv);
+            }
+            pthread_mutex_unlock(&ask_mu);
+            return false;
+        }
     bool ok = fg_ok[i];
     pthread_mutex_unlock(&ask_mu);
     return ok;
@@ -2200,6 +2216,12 @@ void fg_end(const Entry *e, bool ok)
     pthread_cond_broadcast(&ask_cv);
     pthread_mutex_unlock(&ask_mu);
 }
+/* the entries this thread claimed: fg_end however the install ends (review 276 M1) */
+struct FgClaims {
+    std::vector<const Entry *> v;
+    void end(bool ok) { for (const Entry *e : v) fg_end(e, ok); v.clear(); }
+    ~FgClaims() { end(false); }
+};
 /* what the program is told about a runtime install: on stderr and, when it goes elsewhere (Steam's console), in
  * TITANIA_LOG too (PROTON_LOG=1), so that a failed load there says why (twice when stderr is that file: harmless) */
 void note(const char *fmt, ...)
@@ -2460,10 +2482,11 @@ int entry_missing(const Entry *e, const std::string &what, int at_start, bool ba
         return 0;
     }
     if (!fg_claim(e)) return fg_result(e) ? 1 : 0;   /* asked before in this process: that install's result */
+    FgClaims claim; claim.v.push_back(e);
     if (!deferred[e - ENTRIES].empty()) deferred[e - ENTRIES].clear();   /* installed here, not by a background job */
     /* a running background job (pending): the install waits for it in the window and shows its progress (wait_lock) */
     bool ok = recent_failure ? install_set({}, { { e, s.reason } }, {}, at_start) : install_set({ e }, {}, { what }, at_start);
-    fg_end(e, ok);
+    claim.end(ok);
     return ok ? 1 : 0;
 }
 
@@ -2516,6 +2539,7 @@ int tt_redist_start(const char *const *names, int n, int at_start)
         return std::find(want.begin(), want.end(), e) != want.end() || std::find(others.begin(), others.end(), e) != others.end() ||
                std::find_if(failed.begin(), failed.end(), [&](const std::pair<const Entry *, std::string> &f) { return f.first == e; }) != failed.end();
     };
+    FgClaims claims;
     if (tt_prefix && automatic()) {
         std::string p = tt_prefix;
         time_t now = time(nullptr);
@@ -2525,6 +2549,7 @@ int tt_redist_start(const char *const *names, int n, int at_start)
             State s = load_state(*e, p);
             if (s.state == "installed") continue;   /* its DLL elsewhere (Path): the loader's own search handles it */
             if (!fg_claim(e)) { others.push_back(e); continue; }
+            claims.v.push_back(e);
             if (!deferred[e - ENTRIES].empty()) deferred[e - ENTRIES].clear();
             if (s.state == "failed" && !retry_due(s, now)) failed.push_back({ e, s.reason });
             else { want.push_back(e); whats.push_back(asked_what(names[i])); }
@@ -2538,9 +2563,8 @@ int tt_redist_start(const char *const *names, int n, int at_start)
     bool ok = false;
     if (!want.empty() || !failed.empty()) {
         ok = install_set(want, failed, whats, at_start);
-        for (const Entry *e : want) fg_end(e, ok);
-        for (auto &f : failed) fg_end(f.first, ok);
     }
+    claims.end(ok);   /* before waiting for others' (fg_result) */
     for (const Entry *e : others) ok |= fg_result(e);
     return ok ? 1 : 0;
 }

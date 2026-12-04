@@ -50,15 +50,26 @@ static DWORD WINAPI two_load(void *name)
     int (*fn)(void) = m ? (int (*)(void))GetProcAddress(m, two_fn) : NULL;
     return m ? (fn ? (DWORD)fn() : 1000) : 2000 + err;
 }
-static int two_probe(const char *name, const char *fn)
+/* "--late NAME FN": --two, and a third thread loads NAME 1.5 s later (after the waiting thread's bound, while the
+ * install still runs in a live thread): "slow" when it waited for that install too (review 276 M1: not abandoned) */
+static int two_probe(const char *name, const char *fn, BOOL late)
 {
     two_fn = fn;
-    HANDLE t[2];
+    HANDLE t[3];
     for (int i = 0; i < 2; i++) t[i] = CreateThread(NULL, 0, two_load, (void *)name, 0, NULL);
-    DWORD r[2] = { 0, 0 };
+    DWORD r[3] = { 0, 0, 0 }, ms = 0;
+    if (late) {
+        Sleep(1500);
+        DWORD t0 = GetTickCount();
+        t[2] = CreateThread(NULL, 0, two_load, (void *)name, 0, NULL);
+        WaitForSingleObject(t[2], 120000);
+        ms = GetTickCount() - t0;
+        GetExitCodeThread(t[2], &r[2]);
+    }
     WaitForMultipleObjects(2, t, TRUE, 120000);
     for (int i = 0; i < 2; i++) GetExitCodeThread(t[i], &r[i]);
-    printf("TWO %lu %lu\n", r[0], r[1]);   /* 100: loaded, the export ran; 2000 + error: the load failed */
+    if (late) printf("LATE %lu %lu %lu %s\n", r[0], r[1], r[2], ms < 500 ? "fast" : "slow");
+    else printf("TWO %lu %lu\n", r[0], r[1]);   /* 100: loaded, the export ran; 2000 + error: the load failed */
     return 0;
 }
 
@@ -66,7 +77,8 @@ int main(int argc, char **argv)
 {
     if (argc < 2) return 2;
     if (!strcmp(argv[1], "--lock") && argc > 2) return lock_probe(argv[2]);
-    if (!strcmp(argv[1], "--two") && argc > 3) return two_probe(argv[2], argv[3]);
+    if (!strcmp(argv[1], "--two") && argc > 3) return two_probe(argv[2], argv[3], FALSE);
+    if (!strcmp(argv[1], "--late") && argc > 3) return two_probe(argv[2], argv[3], TRUE);
     /* "a.dll|b.dll": a.dll is loaded first (reported too), b.dll is the one the rest is about */
     char *name = argv[1], *bar;
     HMODULE m;
