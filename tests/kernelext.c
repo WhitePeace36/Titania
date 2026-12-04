@@ -2799,6 +2799,237 @@ static void test_tp_stack_information(void)
     CloseThreadpool(p);
 }
 
+/* ntdll's Tp* functions (AION 2's NCGuard walks ntdll's export directory for TpSetPoolMaxThreads and calls it on a pool
+ * from kernel32!CreateThreadpool; bug: none were exported, it called address 0). The same objects as kernel32's,
+ * NTSTATUS where Windows' are not forwarded from kernel32, the last error never touched */
+#define TPS_INVALID_HANDLE ((LONG)0xC0000008)
+#define TPS_INVALID_PARAMETER ((LONG)0xC000000D)
+#define TPS_TOO_MANY_THREADS ((LONG)0xC0000129)
+static const char *const tp_names[] = {
+    "TpAllocPool", "TpReleasePool", "TpSetPoolMaxThreads", "TpSetPoolMinThreads", "TpSetPoolStackInformation",
+    "TpQueryPoolStackInformation", "TpAllocWork", "TpPostWork", "TpWaitForWork", "TpReleaseWork", "TpAllocTimer",
+    "TpSetTimer", "TpSetTimerEx", "TpIsTimerSet", "TpWaitForTimer", "TpReleaseTimer", "TpAllocWait", "TpSetWait",
+    "TpSetWaitEx", "TpWaitForWait", "TpReleaseWait", "TpAllocCleanupGroup", "TpReleaseCleanupGroup",
+    "TpReleaseCleanupGroupMembers", "TpAllocIoCompletion", "TpStartAsyncIoOperation", "TpCancelAsyncIoOperation",
+    "TpWaitForIoCompletion", "TpReleaseIoCompletion", "TpSimpleTryPost", "TpCallbackLeaveCriticalSectionOnCompletion",
+    "TpCallbackMayRunLong", "TpCallbackReleaseMutexOnCompletion", "TpCallbackReleaseSemaphoreOnCompletion",
+    "TpCallbackSetEventOnCompletion", "TpCallbackUnloadDllOnCompletion", "TpDisassociateCallback" };
+static BOOL tp_in_export_dir(const BYTE *base, const char *name)
+{
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + ((const IMAGE_DOS_HEADER *)base)->e_lfanew);
+    const IMAGE_DATA_DIRECTORY *dd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!dd->VirtualAddress) return FALSE;
+    const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)(base + dd->VirtualAddress);
+    const DWORD *names = (const DWORD *)(base + ed->AddressOfNames), *funcs = (const DWORD *)(base + ed->AddressOfFunctions);
+    const WORD *ords = (const WORD *)(base + ed->AddressOfNameOrdinals);
+    for (DWORD i = 0; i < ed->NumberOfNames; i++)
+        if (!strcmp((const char *)base + names[i], name)) return funcs[ords[i]] != 0;
+    return FALSE;
+}
+typedef LONG (WINAPI *TpAllocPool_t)(PTP_POOL *, void *);
+typedef void (WINAPI *TpPoolMax_t)(PTP_POOL, DWORD);
+typedef BOOL (WINAPI *TpPoolMin_t)(PTP_POOL, DWORD);
+typedef void (WINAPI *TpRelease_t)(void *);
+typedef LONG (WINAPI *TpStack_t)(PTP_POOL, TP_POOL_STACK_INFORMATION *);
+typedef LONG (WINAPI *TpAllocWork_t)(PTP_WORK *, PTP_WORK_CALLBACK, void *, PTP_CALLBACK_ENVIRON);
+typedef void (WINAPI *TpObj_t)(void *);
+typedef void (WINAPI *TpWaitFor_t)(void *, BOOL);
+typedef LONG (WINAPI *TpAllocTimer_t)(PTP_TIMER *, PTP_TIMER_CALLBACK, void *, PTP_CALLBACK_ENVIRON);
+typedef void (WINAPI *TpSetTimer_t)(PTP_TIMER, LARGE_INTEGER *, LONG, LONG);
+typedef BOOL (WINAPI *TpSetTimerEx_t)(PTP_TIMER, LARGE_INTEGER *, LONG, LONG);
+typedef BOOL (WINAPI *TpIsTimerSet_t)(PTP_TIMER);
+typedef LONG (WINAPI *TpAllocWait_t)(PTP_WAIT *, PTP_WAIT_CALLBACK, void *, PTP_CALLBACK_ENVIRON);
+typedef void (WINAPI *TpSetWait_t)(PTP_WAIT, HANDLE, LARGE_INTEGER *);
+typedef BOOL (WINAPI *TpSetWaitEx_t)(PTP_WAIT, HANDLE, LARGE_INTEGER *, void *);
+typedef LONG (WINAPI *TpAllocGroup_t)(PTP_CLEANUP_GROUP *);
+typedef void (WINAPI *TpGroupMembers_t)(PTP_CLEANUP_GROUP, BOOL, void *);
+/* ntdll's native I/O callback: an IO_STATUS_BLOCK, not kernel32's (error, bytes) */
+typedef struct { union { LONG Status; void *Pointer; }; ULONG_PTR Information; } tpn_iosb;
+typedef char tpn_iosb_size[sizeof(tpn_iosb) == 2 * sizeof(void *) ? 1 : -1];   /* 16 on x64, 8 on i386 */
+typedef void (WINAPI *TpNativeIoCb_t)(PTP_CALLBACK_INSTANCE, void *, void *, tpn_iosb *, PTP_IO);
+typedef LONG (WINAPI *TpAllocIo_t)(PTP_IO *, HANDLE, TpNativeIoCb_t, void *, PTP_CALLBACK_ENVIRON);
+typedef LONG (WINAPI *TpSimpleTryPost_t)(PTP_SIMPLE_CALLBACK, void *, PTP_CALLBACK_ENVIRON);
+typedef LONG (WINAPI *TpMayRunLong_t)(PTP_CALLBACK_INSTANCE);
+typedef void (WINAPI *TpSetEventOn_t)(PTP_CALLBACK_INSTANCE, HANDLE);
+static HMODULE tp_nt;
+#define TPF(t, n) ((t)GetProcAddress(tp_nt, n))
+static volatile LONG tpn_runs, tpn_mayrun, tpn_mayrun2;
+static void CALLBACK tpn_work_cb(PTP_CALLBACK_INSTANCE in, void *ctx, PTP_WORK w)
+{
+    (void)w;
+    tpn_mayrun = TPF(TpMayRunLong_t, "TpCallbackMayRunLong")(in);   /* the pool's only worker: none to spare */
+    tpn_mayrun2 = TPF(TpMayRunLong_t, "TpCallbackMayRunLong")(in);  /* asked already: succeeds */
+    InterlockedIncrement(&tpn_runs);
+    if (ctx) TPF(TpSetEventOn_t, "TpCallbackSetEventOnCompletion")(in, (HANDLE)ctx);
+}
+static void CALLBACK tpn_timer_cb(PTP_CALLBACK_INSTANCE in, void *ctx, PTP_TIMER t) { (void)in; (void)t; SetEvent((HANDLE)ctx); }
+static volatile DWORD tpn_wait_result;
+static void CALLBACK tpn_wait_cb(PTP_CALLBACK_INSTANCE in, void *ctx, PTP_WAIT w, TP_WAIT_RESULT r) { (void)in; (void)w; tpn_wait_result = r; SetEvent((HANDLE)ctx); }
+static void CALLBACK tpn_simple_cb(PTP_CALLBACK_INSTANCE in, void *ctx) { (void)in; SetEvent((HANDLE)ctx); }
+static volatile ULONG_PTR tpn_io_bytes; static volatile LONG tpn_io_status = 1;
+static void *volatile tpn_io_apc, *volatile tpn_io_ctx; static PTP_IO volatile tpn_io_io;
+static void WINAPI tpn_io_cb(PTP_CALLBACK_INSTANCE in, void *ctx, void *apc, tpn_iosb *iosb, PTP_IO io)
+{
+    (void)in; tpn_io_ctx = ctx; tpn_io_apc = apc; tpn_io_io = io;
+    tpn_io_status = iosb->Status; tpn_io_bytes = iosb->Information;
+}
+static void test_tp_ntdll(void)
+{
+    tp_nt = GetModuleHandleA("ntdll.dll");
+    for (size_t i = 0; i < sizeof tp_names / sizeof *tp_names; i++) {
+        BOOL found = GetProcAddress(tp_nt, tp_names[i]) != NULL && tp_in_export_dir((const BYTE *)tp_nt, tp_names[i]);
+        if (!found) printf("ntdll!%s missing\n", tp_names[i]);
+        CHECK(found);
+    }
+    if (!GetProcAddress(tp_nt, "TpAllocPool")) return;
+    /* the forwarders are kernel32's own functions, not generated stubs; the NTSTATUS ones are checked by behaviour below */
+    static const char *const tp_fwd[][2] = {
+        { "TpReleasePool", "CloseThreadpool" }, { "TpSetPoolMaxThreads", "SetThreadpoolThreadMaximum" },
+        { "TpSetPoolMinThreads", "SetThreadpoolThreadMinimum" }, { "TpPostWork", "SubmitThreadpoolWork" },
+        { "TpWaitForWork", "WaitForThreadpoolWorkCallbacks" }, { "TpReleaseWork", "CloseThreadpoolWork" },
+        { "TpSetTimer", "SetThreadpoolTimer" }, { "TpSetTimerEx", "SetThreadpoolTimerEx" },
+        { "TpIsTimerSet", "IsThreadpoolTimerSet" }, { "TpWaitForTimer", "WaitForThreadpoolTimerCallbacks" },
+        { "TpReleaseTimer", "CloseThreadpoolTimer" }, { "TpSetWait", "SetThreadpoolWait" },
+        { "TpSetWaitEx", "SetThreadpoolWaitEx" }, { "TpWaitForWait", "WaitForThreadpoolWaitCallbacks" },
+        { "TpReleaseWait", "CloseThreadpoolWait" }, { "TpReleaseCleanupGroup", "CloseThreadpoolCleanupGroup" },
+        { "TpReleaseCleanupGroupMembers", "CloseThreadpoolCleanupGroupMembers" },
+        { "TpStartAsyncIoOperation", "StartThreadpoolIo" }, { "TpCancelAsyncIoOperation", "CancelThreadpoolIo" },
+        { "TpWaitForIoCompletion", "WaitForThreadpoolIoCallbacks" }, { "TpReleaseIoCompletion", "CloseThreadpoolIo" },
+        { "TpCallbackSetEventOnCompletion", "SetEventWhenCallbackReturns" },
+        { "TpCallbackReleaseSemaphoreOnCompletion", "ReleaseSemaphoreWhenCallbackReturns" },
+        { "TpCallbackReleaseMutexOnCompletion", "ReleaseMutexWhenCallbackReturns" },
+        { "TpCallbackLeaveCriticalSectionOnCompletion", "LeaveCriticalSectionWhenCallbackReturns" },
+        { "TpCallbackUnloadDllOnCompletion", "FreeLibraryWhenCallbackReturns" },
+        { "TpDisassociateCallback", "DisassociateCurrentThreadFromCallback" },
+    };
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    for (size_t i = 0; i < sizeof tp_fwd / sizeof *tp_fwd; i++) {
+        FARPROC a = GetProcAddress(tp_nt, tp_fwd[i][0]), b = GetProcAddress(k32, tp_fwd[i][1]);
+        if (!a || a != b) printf("ntdll!%s is not kernel32!%s\n", tp_fwd[i][0], tp_fwd[i][1]);
+        CHECK(a && a == b);
+    }
+
+    /* AION 2: kernel32's pool, ntdll's setters; one worker, so MayRunLong has none to spare */
+    PTP_POOL p = CreateThreadpool(NULL);
+    CHECK(p != NULL);
+    TPF(TpPoolMax_t, "TpSetPoolMaxThreads")(p, 1);
+    CHECK(TPF(TpPoolMin_t, "TpSetPoolMinThreads")(p, 1) == TRUE);
+    TP_POOL_STACK_INFORMATION si = { 0, 0 };
+    TpStack_t qsi = TPF(TpStack_t, "TpQueryPoolStackInformation"), ssi = TPF(TpStack_t, "TpSetPoolStackInformation");
+    SetLastError(0xdeadbeef);
+    CHECK(qsi(p, &si) == 0 && si.StackReserve != 0);
+    si.StackReserve = 2u << 20;
+    CHECK(ssi(p, &si) == 0);
+    TP_POOL_STACK_INFORMATION back = { 0, 0 };
+    CHECK(qsi(p, &back) == 0 && back.StackReserve == 2u << 20);
+    CHECK(ssi(p, NULL) == TPS_INVALID_PARAMETER && qsi(p, NULL) == TPS_INVALID_PARAMETER && qsi(NULL, &si) == TPS_INVALID_PARAMETER);
+    TpAllocWork_t aw = TPF(TpAllocWork_t, "TpAllocWork");
+    PTP_WORK w = NULL;
+    CHECK(aw(NULL, tpn_work_cb, NULL, NULL) == TPS_INVALID_PARAMETER && aw(&w, NULL, NULL, NULL) == TPS_INVALID_PARAMETER && !w);
+    CHECK(GetLastError() == 0xdeadbeef);
+    TP_CALLBACK_ENVIRON e; InitializeThreadpoolEnvironment(&e); SetThreadpoolCallbackPool(&e, p);
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    CHECK(aw(&w, tpn_work_cb, ev, &e) == 0 && w);
+    tpn_runs = 0; tpn_mayrun = -1;
+    TPF(TpObj_t, "TpPostWork")(w);
+    CHECK(WaitForSingleObject(ev, 5000) == WAIT_OBJECT_0);   /* TpCallbackSetEventOnCompletion */
+    TPF(TpWaitFor_t, "TpWaitForWork")(w, FALSE);
+    CHECK(tpn_runs == 1 && tpn_mayrun == TPS_TOO_MANY_THREADS && tpn_mayrun2 == 0);
+    SubmitThreadpoolWork(w); WaitForThreadpoolWorkCallbacks(w, FALSE);   /* kernel32 on ntdll's object */
+    CHECK(tpn_runs == 2);
+    CHECK(WaitForSingleObject(ev, 0) == WAIT_OBJECT_0);   /* its SetEventOnCompletion: drained, so the timer's wait below is the timer's */
+    TPF(TpObj_t, "TpReleaseWork")(w);
+    PTP_POOL p2 = NULL;
+    CHECK(TPF(TpAllocPool_t, "TpAllocPool")(NULL, NULL) == TPS_INVALID_PARAMETER);
+    CHECK(TPF(TpAllocPool_t, "TpAllocPool")(&p2, NULL) == 0 && p2);
+    SetThreadpoolThreadMaximum(p2, 2);
+    TPF(TpRelease_t, "TpReleasePool")(p2);
+
+    /* timers: LARGE_INTEGER due (negative relative, 100 ns), NULL cancels; TpSetTimerEx: was it set */
+    PTP_TIMER t = NULL;
+    TpAllocTimer_t at = TPF(TpAllocTimer_t, "TpAllocTimer");
+    CHECK(at(NULL, tpn_timer_cb, ev, NULL) == TPS_INVALID_PARAMETER && at(&t, NULL, ev, NULL) == TPS_INVALID_PARAMETER);
+    CHECK(at(&t, tpn_timer_cb, ev, &e) == 0 && t);
+    TpIsTimerSet_t its = TPF(TpIsTimerSet_t, "TpIsTimerSet");
+    LARGE_INTEGER due; due.QuadPart = -100000000LL;   /* 10 s */
+    CHECK(!its(t));
+    TPF(TpSetTimer_t, "TpSetTimer")(t, &due, 0, 0);
+    CHECK(its(t) && IsThreadpoolTimerSet(t));
+    CHECK(TPF(TpSetTimerEx_t, "TpSetTimerEx")(t, NULL, 0, 0) == TRUE && !its(t));
+    CHECK(TPF(TpSetTimerEx_t, "TpSetTimerEx")(t, NULL, 0, 0) == FALSE);
+    due.QuadPart = -10000;   /* 1 ms */
+    TPF(TpSetTimer_t, "TpSetTimer")(t, &due, 0, 0);
+    CHECK(WaitForSingleObject(ev, 5000) == WAIT_OBJECT_0);
+    TPF(TpWaitFor_t, "TpWaitForTimer")(t, FALSE);
+    TPF(TpObj_t, "TpReleaseTimer")(t);
+
+    /* waits: signalled, then a timeout; TpSetWaitEx: was it armed */
+    PTP_WAIT wt = NULL;
+    TpAllocWait_t awt = TPF(TpAllocWait_t, "TpAllocWait");
+    CHECK(awt(NULL, tpn_wait_cb, ev, NULL) == TPS_INVALID_PARAMETER && awt(&wt, NULL, ev, NULL) == TPS_INVALID_PARAMETER);
+    CHECK(awt(&wt, tpn_wait_cb, ev, &e) == 0 && wt);
+    HANDLE sig = CreateEventW(NULL, TRUE, TRUE, NULL);
+    tpn_wait_result = 0xdead;
+    TPF(TpSetWait_t, "TpSetWait")(wt, sig, NULL);
+    CHECK(WaitForSingleObject(ev, 5000) == WAIT_OBJECT_0 && tpn_wait_result == WAIT_OBJECT_0);
+    TPF(TpWaitFor_t, "TpWaitForWait")(wt, FALSE);
+    ResetEvent(sig);
+    TpSetWaitEx_t swx = TPF(TpSetWaitEx_t, "TpSetWaitEx");
+    due.QuadPart = -100000000LL;
+    CHECK(swx(wt, sig, &due, NULL) == FALSE);   /* fired before: not armed */
+    due.QuadPart = -10000;
+    CHECK(swx(wt, sig, &due, NULL) == TRUE);
+    CHECK(WaitForSingleObject(ev, 5000) == WAIT_OBJECT_0 && tpn_wait_result == WAIT_TIMEOUT);
+    TPF(TpWaitFor_t, "TpWaitForWait")(wt, TRUE);
+    TPF(TpObj_t, "TpReleaseWait")(wt);
+    CloseHandle(sig);
+
+    /* cleanup group: its members close with it */
+    PTP_CLEANUP_GROUP g = NULL;
+    TpAllocGroup_t ag = TPF(TpAllocGroup_t, "TpAllocCleanupGroup");
+    CHECK(ag(NULL) == TPS_INVALID_PARAMETER);
+    CHECK(ag(&g) == 0 && g);
+    SetThreadpoolCallbackCleanupGroup(&e, g, NULL);
+    PTP_WORK gw = NULL;
+    CHECK(aw(&gw, tpn_work_cb, NULL, &e) == 0);
+    tpn_runs = 0;
+    TPF(TpObj_t, "TpPostWork")(gw);
+    TPF(TpGroupMembers_t, "TpReleaseCleanupGroupMembers")(g, FALSE, NULL);   /* waits for it, closes it */
+    CHECK(tpn_runs == 1);
+    TPF(TpObj_t, "TpReleaseCleanupGroup")(g);
+    SetThreadpoolCallbackCleanupGroup(&e, NULL, NULL);
+
+    /* TpSimpleTryPost: NTSTATUS */
+    TpSimpleTryPost_t stp = TPF(TpSimpleTryPost_t, "TpSimpleTryPost");
+    CHECK(stp(NULL, ev, NULL) == TPS_INVALID_PARAMETER);
+    CHECK(stp(tpn_simple_cb, ev, &e) == 0 && WaitForSingleObject(ev, 5000) == WAIT_OBJECT_0);
+
+    /* I/O: the handle comes second; an invalid one is STATUS_INVALID_HANDLE */
+    TpAllocIo_t aio = TPF(TpAllocIo_t, "TpAllocIoCompletion");
+    PTP_IO io = NULL;
+    CHECK(aio(&io, INVALID_HANDLE_VALUE, tpn_io_cb, NULL, NULL) == TPS_INVALID_HANDLE && !io);
+    HANDLE f = CreateFileA("ke_tpio.tmp", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    SetLastError(0xdeadbeef);
+    CHECK(aio(NULL, f, tpn_io_cb, NULL, NULL) == TPS_INVALID_PARAMETER && aio(&io, f, NULL, NULL, NULL) == TPS_INVALID_PARAMETER);
+    CHECK(GetLastError() == 0xdeadbeef);
+    CHECK(aio(&io, f, tpn_io_cb, (void *)f, &e) == 0 && io);
+    TPF(TpObj_t, "TpStartAsyncIoOperation")(io);
+    OVERLAPPED ov; memset(&ov, 0, sizeof ov);
+    BOOL wr = WriteFile(f, "titania", 7, NULL, &ov);
+    CHECK(wr || GetLastError() == ERROR_IO_PENDING);
+    TPF(TpWaitFor_t, "TpWaitForIoCompletion")(io, FALSE);
+    CHECK(tpn_io_status == 0 /* STATUS_SUCCESS */ && tpn_io_bytes == 7 && tpn_io_apc == &ov && tpn_io_io == io && tpn_io_ctx == (void *)f);
+    TPF(TpObj_t, "TpStartAsyncIoOperation")(io);
+    TPF(TpObj_t, "TpCancelAsyncIoOperation")(io);   /* never issued: nothing outstanding */
+    TPF(TpWaitFor_t, "TpWaitForIoCompletion")(io, FALSE);
+    TPF(TpObj_t, "TpReleaseIoCompletion")(io);
+    CloseHandle(f);
+    CloseHandle(ev);
+    DestroyThreadpoolEnvironment(&e);
+    CloseThreadpool(p);
+}
+
 static void test_tp_worker_per_job(void)
 {
     PTP_POOL p = CreateThreadpool(NULL);
@@ -5171,6 +5402,7 @@ int main(int argc, char **argv)
     test_tp_private_pools();
     test_tp_worker_per_job();
     test_tp_stack_information();
+    test_tp_ntdll();
 
     /* CRT directory enumeration, links */
     CreateDirectoryA("ke_dir", NULL);

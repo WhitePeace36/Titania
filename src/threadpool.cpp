@@ -39,6 +39,7 @@ struct instance {
     struct item_owner *owner = nullptr;   /* for DisassociateCurrentThreadFromCallback */
     struct tp_pool *pool = nullptr;       /* the pool running it (CallbackMayRunLong) */
     bool disassociated = false;
+    bool may_run_long = false;            /* CallbackMayRunLong ran: later calls succeed (Windows, Wine) */
 };
 
 /* a pool (see "pools" below): its queue, workers and limits */
@@ -411,7 +412,8 @@ bool timer_watching;
  * (audit2 L4) */
 int64_t due_from_filetime(const int64_t *ft, int64_t *abs_ft = nullptr)
 {
-    int64_t v = *ft;
+    int64_t v;
+    memcpy(&v, ft, sizeof v);   /* a caller's FILETIME: 4-byte aligned only */
     uint64_t now_ft = v > 0 ? tt_timer_ft_now() : 0;   /* (relative: no wall clock read) */
     if (abs_ft) {
         *abs_ft = v > (int64_t)now_ft ? v : 0;
@@ -722,7 +724,8 @@ static WINAPI void tt_FreeLibraryWhenCallbackReturns(instance *in, HMODULE m) { 
  * when callbacks are queued); FALSE at the maximum, as on Windows */
 static WINAPI BOOL tt_CallbackMayRunLong(instance *in)
 {
-    if (!in || !in->pool || in->pool->is_default) return TRUE;
+    if (!in || !in->pool || in->pool->is_default || in->may_run_long) return TRUE;
+    in->may_run_long = true;   /* also when it fails: a repeat does not ask again (Wine sets it unconditionally too) */
     tp_pool *p = in->pool;
     pthread_mutex_lock(&q_lock);
     bool ok = (DWORD)p->workers < p->max || (p->idle && (DWORD)p->workers == p->max);   /* workers above it are leaving */
@@ -854,10 +857,14 @@ static WINAPI void tt_CloseThreadpoolWait(wait_state *w) { if (w) close_wait_asy
  * them (their callbacks still run); WaitForThreadpoolIoCallbacks(TRUE) cancels the queued callbacks and the started
  * operations (their completions are dropped when they come). */
 
-struct tp_io { item_owner owner; uint64_t id = 0; };
+struct tp_io { item_owner owner; uint64_t id = 0; bool native = false; };   /* native: TpAllocIoCompletion's callback */
 struct io_packet { void *ov; DWORD status; ULONG_PTR bytes; };
 struct io_binding { tp_io *io; void *legacy_fn; };   /* one of them */
 typedef void (WINAPI *TP_IO_CALLBACK)(instance *, void *, void *, ULONG, ULONG_PTR, tp_io *);
+/* ntdll's PTP_IO_CALLBACK: (instance, ctx, ApcContext, IO_STATUS_BLOCK *, io); kernel32 converts the IOSB to the above */
+struct tp_iosb { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; };
+static_assert(sizeof(tp_iosb) == 2 * sizeof(void *), "IO_STATUS_BLOCK: 16 bytes on x64, 8 on i386");
+typedef void (WINAPI *TP_NATIVE_IO_CALLBACK)(instance *, void *, void *, tp_iosb *, tp_io *);
 typedef void (WINAPI *OVERLAPPED_COMPLETION)(DWORD, DWORD, void *);
 static pthread_mutex_t io_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<uint64_t, io_binding> *io_bindings;   /* io_lock */
@@ -875,7 +882,11 @@ static void io_free_packet(void *arg) { delete (io_packet *)arg; }
 static void run_io(item_owner *o, instance *in, void *arg)
 {
     io_packet pk = *(io_packet *)arg; delete (io_packet *)arg;
-    ((TP_IO_CALLBACK)o->cb)(in, o->ctx, pk.ov, io_error(pk.status), pk.bytes, (tp_io *)o);
+    tp_io *io = (tp_io *)o;
+    if (io->native) {
+        tp_iosb iosb; iosb.Status = (NTSTATUS)pk.status; iosb.Information = pk.bytes;   /* pk.status: the NTSTATUS */
+        ((TP_NATIVE_IO_CALLBACK)o->cb)(in, o->ctx, pk.ov, &iosb, io);
+    } else ((TP_IO_CALLBACK)o->cb)(in, o->ctx, pk.ov, io_error(pk.status), pk.bytes, io);
 }
 /* BindIoCompletionCallback's callbacks share one owner; the routine travels with the packet */
 struct legacy_io_packet { io_packet pk; void *fn; };
@@ -950,14 +961,23 @@ static void destroy_io(item_owner *o)
     destroy_common(o);
     delete io;
 }
-static WINAPI tp_io *tt_CreateThreadpoolIo(HANDLE h, TP_IO_CALLBACK cb, void *ctx, const callback_env *env)
+/* the TP_IO of h, or null with the Win32 error in *err (no SetLastError: ntdll's TpAllocIoCompletion shares it) */
+static tp_io *io_alloc(HANDLE h, void *cb, bool native, void *ctx, const callback_env *env, DWORD *err)
 {
-    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!cb) { *err = ERROR_INVALID_PARAMETER; return nullptr; }
     tp_io *io = new tp_io();
+    io->native = native;
     io->owner.kind = 'I'; io->owner.cb = (void *)cb; io->owner.ctx = ctx; io->owner.run = run_io;
     io->owner.destroy = destroy_io; io->owner.free_arg = io_free_packet;
-    if (DWORD err = io_bind(h, { io, nullptr }, &io->id)) { delete io; tt_set_last_error(err); return nullptr; }
+    if ((*err = io_bind(h, { io, nullptr }, &io->id))) { delete io; return nullptr; }
     apply_env(&io->owner, env);
+    return io;
+}
+static WINAPI tp_io *tt_CreateThreadpoolIo(HANDLE h, TP_IO_CALLBACK cb, void *ctx, const callback_env *env)
+{
+    DWORD err;
+    tp_io *io = io_alloc(h, (void *)cb, false, ctx, env, &err);
+    if (!io) tt_set_last_error(err);
     return io;
 }
 static WINAPI void tt_StartThreadpoolIo(tp_io *io)
@@ -1065,7 +1085,7 @@ static WINAPI BOOL tt_SetThreadpoolStackInformation(tp_pool *p, const SIZE_T *in
 {
     if (!p || !info) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     pthread_mutex_lock(&q_lock);
-    p->stack_reserve = info[0]; p->stack_commit = info[1];
+    memcpy(&p->stack_reserve, &info[0], sizeof(SIZE_T)); memcpy(&p->stack_commit, &info[1], sizeof(SIZE_T));   /* caller buffer: unaligned */
     pthread_mutex_unlock(&q_lock);
     return TRUE;
 }
@@ -1073,7 +1093,7 @@ static WINAPI BOOL tt_QueryThreadpoolStackInformation(tp_pool *p, SIZE_T *info)
 {
     if (!p || !info) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     pthread_mutex_lock(&q_lock);
-    info[0] = p->stack_reserve; info[1] = p->stack_commit;
+    memcpy(&info[0], &p->stack_reserve, sizeof(SIZE_T)); memcpy(&info[1], &p->stack_commit, sizeof(SIZE_T));
     pthread_mutex_unlock(&q_lock);
     return TRUE;
 }
@@ -1101,6 +1121,103 @@ static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL 
     }
 }
 static WINAPI void tt_CloseThreadpoolCleanupGroup(cleanup_group *g) { delete g; }
+
+/* ------------------------------------------------------------------ ntdll's Tp* functions
+ * The same objects as kernel32's (a TP_POOL from CreateThreadpool goes to TpSetPoolMaxThreads: AION 2's NCGuard finds
+ * them in ntdll's export directory). Where kernel32's function is a forwarder to ntdll on Windows the export is the same
+ * function (table below); the others return an NTSTATUS and never touch the last error. */
+#ifndef STATUS_INVALID_HANDLE   /* (titania.h has only the SEH ones) */
+#define STATUS_INVALID_HANDLE ((NTSTATUS)0xC0000008)
+#endif
+#ifndef STATUS_INVALID_PARAMETER
+#define STATUS_INVALID_PARAMETER ((NTSTATUS)0xC000000D)
+#endif
+#ifndef STATUS_TOO_MANY_THREADS
+#define STATUS_TOO_MANY_THREADS ((NTSTATUS)0xC0000129)
+#endif
+
+static WINAPI NTSTATUS tt_TpAllocPool(tp_pool **out, void *reserved)
+{
+    if (!out) return STATUS_INVALID_PARAMETER;
+    *out = tt_CreateThreadpool(reserved);
+    return 0;
+}
+static WINAPI NTSTATUS tt_TpAllocWork(item_owner **out, TP_WORK_CALLBACK cb, void *ctx, const callback_env *env)
+{
+    if (!out || !cb) return STATUS_INVALID_PARAMETER;
+    *out = tt_CreateThreadpoolWork(cb, ctx, env);
+    return 0;
+}
+static WINAPI NTSTATUS tt_TpAllocTimer(tp_timer **out, TP_TIMER_CALLBACK cb, void *ctx, const callback_env *env)
+{
+    if (!out || !cb) return STATUS_INVALID_PARAMETER;
+    *out = tt_CreateThreadpoolTimer(cb, ctx, env);
+    return 0;
+}
+static WINAPI NTSTATUS tt_TpAllocWait(wait_state **out, TP_WAIT_CALLBACK cb, void *ctx, const callback_env *env)
+{
+    if (!out || !cb) return STATUS_INVALID_PARAMETER;
+    *out = tt_CreateThreadpoolWait(cb, ctx, env);
+    return 0;
+}
+static WINAPI NTSTATUS tt_TpAllocCleanupGroup(cleanup_group **out)
+{
+    if (!out) return STATUS_INVALID_PARAMETER;
+    *out = tt_CreateThreadpoolCleanupGroup();
+    return 0;
+}
+/* the file handle comes second here (CreateThreadpoolIo: first) */
+static WINAPI NTSTATUS tt_TpAllocIoCompletion(tp_io **out, HANDLE h, TP_NATIVE_IO_CALLBACK cb, void *ctx, const callback_env *env)
+{
+    if (!out) return STATUS_INVALID_PARAMETER;
+    DWORD err;
+    tp_io *io = io_alloc(h, (void *)cb, true, ctx, env, &err);
+    if (!io) return err == ERROR_INVALID_HANDLE ? STATUS_INVALID_HANDLE : STATUS_INVALID_PARAMETER;   /* io_bind's two errors */
+    *out = io;
+    return 0;
+}
+static WINAPI NTSTATUS tt_TpSimpleTryPost(TP_SIMPLE_CALLBACK cb, void *ctx, const callback_env *env)
+{
+    if (!cb) return STATUS_INVALID_PARAMETER;
+    tt_TrySubmitThreadpoolCallback(cb, ctx, env);
+    return 0;
+}
+static WINAPI NTSTATUS tt_TpCallbackMayRunLong(instance *in) { return tt_CallbackMayRunLong(in) ? STATUS_SUCCESS : STATUS_TOO_MANY_THREADS; }
+static WINAPI NTSTATUS tt_TpSetPoolStackInformation(tp_pool *p, const SIZE_T *info)
+{
+    if (!p || !info) return STATUS_INVALID_PARAMETER;
+    tt_SetThreadpoolStackInformation(p, info);
+    return 0;
+}
+static WINAPI NTSTATUS tt_TpQueryPoolStackInformation(tp_pool *p, SIZE_T *info)
+{
+    if (!p || !info) return STATUS_INVALID_PARAMETER;
+    tt_QueryThreadpoolStackInformation(p, info);
+    return 0;
+}
+
+#define TP_ALIAS(tp, k32) { #tp, (void *)tt_##k32 }
+TT_EXPORTS("ntdll", threadpool_ntdll,
+    TT_X(TpAllocPool), TT_X(TpAllocWork), TT_X(TpAllocTimer), TT_X(TpAllocWait), TT_X(TpAllocCleanupGroup),
+    TT_X(TpAllocIoCompletion), TT_X(TpSimpleTryPost), TT_X(TpCallbackMayRunLong), TT_X(TpSetPoolStackInformation),
+    TT_X(TpQueryPoolStackInformation),
+    TP_ALIAS(TpReleasePool, CloseThreadpool), TP_ALIAS(TpSetPoolMaxThreads, SetThreadpoolThreadMaximum),
+    TP_ALIAS(TpSetPoolMinThreads, SetThreadpoolThreadMinimum),
+    TP_ALIAS(TpPostWork, SubmitThreadpoolWork), TP_ALIAS(TpWaitForWork, WaitForThreadpoolWorkCallbacks),
+    TP_ALIAS(TpReleaseWork, CloseThreadpoolWork),
+    TP_ALIAS(TpSetTimer, SetThreadpoolTimer), TP_ALIAS(TpSetTimerEx, SetThreadpoolTimerEx), TP_ALIAS(TpIsTimerSet, IsThreadpoolTimerSet),
+    TP_ALIAS(TpWaitForTimer, WaitForThreadpoolTimerCallbacks), TP_ALIAS(TpReleaseTimer, CloseThreadpoolTimer),
+    TP_ALIAS(TpSetWait, SetThreadpoolWait), TP_ALIAS(TpSetWaitEx, SetThreadpoolWaitEx),
+    TP_ALIAS(TpWaitForWait, WaitForThreadpoolWaitCallbacks), TP_ALIAS(TpReleaseWait, CloseThreadpoolWait),
+    TP_ALIAS(TpReleaseCleanupGroup, CloseThreadpoolCleanupGroup), TP_ALIAS(TpReleaseCleanupGroupMembers, CloseThreadpoolCleanupGroupMembers),
+    TP_ALIAS(TpStartAsyncIoOperation, StartThreadpoolIo), TP_ALIAS(TpCancelAsyncIoOperation, CancelThreadpoolIo),
+    TP_ALIAS(TpWaitForIoCompletion, WaitForThreadpoolIoCallbacks), TP_ALIAS(TpReleaseIoCompletion, CloseThreadpoolIo),
+    TP_ALIAS(TpCallbackSetEventOnCompletion, SetEventWhenCallbackReturns),
+    TP_ALIAS(TpCallbackReleaseSemaphoreOnCompletion, ReleaseSemaphoreWhenCallbackReturns),
+    TP_ALIAS(TpCallbackReleaseMutexOnCompletion, ReleaseMutexWhenCallbackReturns),
+    TP_ALIAS(TpCallbackLeaveCriticalSectionOnCompletion, LeaveCriticalSectionWhenCallbackReturns),
+    TP_ALIAS(TpCallbackUnloadDllOnCompletion, FreeLibraryWhenCallbackReturns),
+    TP_ALIAS(TpDisassociateCallback, DisassociateCurrentThreadFromCallback))
 
 /* ------------------------------------------------------------------ legacy timer queues and registered waits */
 
