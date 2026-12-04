@@ -430,6 +430,13 @@ static int child(int argc, char **argv)
         if (GetHandleInformation(H(argv[4]), &f) && (f & HANDLE_FLAG_INHERIT)) return 41;   /* the value may hold one of our own handles, never the unlisted one */
         return 0;
     }
+    if (!strcmp(mode, "lowfd") && argc >= 6) {   /* an inherited file (read from its start), event and pipe */
+        char b[2]; DWORD n;
+        if (!ReadFile(H(argv[3]), b, 2, &n, NULL) || n != 2 || memcmp(b, "MZ", 2)) return 70;
+        if (!SetEvent(H(argv[4]))) return 71;
+        if (!WriteFile(H(argv[5]), "lowfd", 5, &n, NULL) || n != 5) return 72;
+        return 0;
+    }
     if (!strcmp(mode, "pipeserver") && argc >= 4) {   /* serve an inherited pipe instance (crashpad's handler does this) */
         HANDLE ps = H(argv[3]);
         BOOL ok = ConnectNamedPipe(ps, NULL);
@@ -1252,6 +1259,27 @@ static void test_many_shared(void)
     CHECK(thr > 0 && thr <= 80);
 }
 
+/* run with a descriptor limit of 1024 (ulimit -n: soft and hard, so the runtime cannot raise it): bug 269, every
+ * inherited handle was lost there (the copies passed to the child wanted descriptors from 1024 up), and WiX Burn's
+ * clean-room child, reading the file handle it inherits, failed with ERROR_INVALID_HANDLE */
+static void test_low_fd_limit(void)
+{
+    SECURITY_ATTRIBUTES inh = { sizeof inh, NULL, TRUE };
+    WCHAR self[MAX_PATH]; GetModuleFileNameW(NULL, self, MAX_PATH);
+    HANDLE f = CreateFileW(self, GENERIC_READ, FILE_SHARE_READ, &inh, OPEN_EXISTING, 0, NULL), e = CreateEventW(&inh, TRUE, FALSE, NULL), rd, wr;
+    CHECK(f != INVALID_HANDLE_VALUE && e && CreatePipe(&rd, &wr, &inh, 0));
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    char args[128]; snprintf(args, sizeof args, "lowfd %p %p %p", f, e, wr);
+    DWORD rc = finish(run(args, TRUE, NULL, 0));
+    if (rc) printf("lowfd child exit %lu\n", rc);
+    CHECK(rc == 0);
+    CloseHandle(wr);
+    char b[8] = { 0 }; DWORD n = 0;
+    CHECK(WaitForSingleObject(e, 0) == WAIT_OBJECT_0);
+    CHECK(ReadFile(rd, b, sizeof b - 1, &n, NULL) && n == 5 && !strcmp(b, "lowfd"));
+    CloseHandle(f); CloseHandle(e); CloseHandle(rd);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "child")) return child(argc, argv);
@@ -1263,6 +1291,11 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "nsrace")) {
         test_ns_create_race();
         if (!fails) printf("SHARED NSRACE OK\n");
+        return fails;
+    }
+    if (argc > 1 && !strcmp(argv[1], "lowfd")) {
+        test_low_fd_limit();
+        if (!fails) printf("SHARED LOWFD OK\n");
         return fails;
     }
     if (argc > 1 && !strcmp(argv[1], "notoken")) {

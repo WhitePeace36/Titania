@@ -74,6 +74,21 @@ static void monitor_add(tt_object *o);
 /* handles crossing a process boundary (inheritance, DuplicateHandle through the broker): an
  * object as a record plus an fd (a key: its path), and back. Threads, ports and the like stay home. */
 static void monitor_add(tt_object *o);
+/* our own copy of an object's fd: CreateProcess moves it above the child's targets itself (fd_at_least) and the
+ * broker passes it over a socket, so any free number does. (A fixed base of 1024 failed under a descriptor limit
+ * of 1024, bug 269: every inherited handle was lost; otherwise it grew the fd table past 1024: an RCU stall.) */
+static int export_dup(int fd) { return fcntl(fd, F_DUPFD_CLOEXEC, 3); }
+/* fd at `top` or above (its old number closed): a source below would be overwritten by an earlier dup2 in the child */
+static bool fd_at_least(int &fd, int top)
+{
+    if (fd >= top) return true;
+    int n = fcntl(fd, F_DUPFD_CLOEXEC, top);
+    if (n < 0) return false;
+    close(fd);
+    fd = n;
+    return true;
+}
+/* *fd_out is -2 on false when the object could be exported but its fd not copied (out of descriptors) */
 bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *path)
 {
     *fd_out = -1; path->clear();
@@ -107,7 +122,7 @@ bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *p
         tt_memory_section_shared(o->u.mapping.rsec);
         if (o->u.mapping.held && !o->name_released) {   /* a file-backed named section: the file and a hold of its own (shobj.cpp) */
             int b = tt_named_section_bundle(o->u.mapping.fd, o->u.mapping.hold);
-            if (b >= 0) { e->flags = 0x20; *fd_out = fcntl(b, F_DUPFD_CLOEXEC, 1024); close(b); return *fd_out >= 0; }
+            if (b >= 0) { e->flags = 0x20; *fd_out = export_dup(b); close(b); if (*fd_out < 0) *fd_out = -2; return *fd_out >= 0; }
         }
         src = o->u.mapping.fd;
         break;
@@ -134,8 +149,9 @@ bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *p
                                            : o->sh && __atomic_load_n(&o->sh->path, __ATOMIC_ACQUIRE);
     int held = -1;
     if (named) { extern int tt_ns_hold(int fd); held = tt_ns_hold(src); }
-    *fd_out = fcntl(held >= 0 ? held : src, F_DUPFD_CLOEXEC, 1024);   /* our own copy: the object may go away meanwhile */
+    *fd_out = export_dup(held >= 0 ? held : src);   /* our own copy: the object may go away meanwhile */
     if (held >= 0) close(held);
+    if (*fd_out < 0) *fd_out = -2;
     return *fd_out >= 0;
 }
 /* takes the fd */
@@ -292,8 +308,12 @@ void tt_spawn_child_init(void)
         }
         if (ifd >= 0) fcntl(ifd, F_SETFD, FD_CLOEXEC);
         tt_object *o = tt_object_import(e, ifd, e->path_off ? (const char *)m + e->path_off : NULL);
-        if (o && !tt_handle_install((HANDLE)(uintptr_t)e->handle, o, 1)) tt_object_release(o);
-        else if (o && e->pad) tt_handle_set_access((HANDLE)(uintptr_t)e->handle, e->pad);
+        if (!o) TT_TRACE("inherited handle %#x (object type %u) could not be imported\n", e->handle, e->type);
+        else if (!tt_handle_install((HANDLE)(uintptr_t)e->handle, o, 1)) {
+            TT_TRACE("inherited handle %#x: the value is taken already\n", e->handle);
+            tt_object_release(o);
+        }
+        else if (e->pad) tt_handle_set_access((HANDLE)(uintptr_t)e->handle, e->pad);
     }
     if (need_crt_fds) {   /* CRT descriptors at their numbers, from the handles just installed */
         tt_crt_inherit_fds((const BYTE *)m + tt_spawn_info->reserved2_off, tt_spawn_info->reserved2_size);
@@ -747,11 +767,25 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
         for (HANDLE h : hs) {
             tt_inherit_entry e; int fd; std::string path;
             h = tt_handle_untag(h);   /* (bug: a tagged handle in PROC_THREAD_ATTRIBUTE_HANDLE_LIST was skipped) */
-            if ((intptr_t)h < 0 || !tt_object_export(h, &e, &fd, &path)) continue;
+            if ((intptr_t)h < 0) continue;
+            if (!tt_object_export(h, &e, &fd, &path)) {
+                if (fd != -2) continue;   /* a kind that cannot cross (threads...) */
+                TT_TRACE("CreateProcess: handle %p not inherited: no descriptor free for it\n", h);
+                for (int f : inh_fds) close(f);
+                tt_set_last_error(ERROR_TOO_MANY_OPEN_FILES);
+                return FALSE;
+            }
             if (!path.empty()) { e.path_off = (uint32_t)inh_paths.size() + 1; inh_paths += path; inh_paths += '\0'; }
             if (fd >= 0) { e.fd_slot = (uint32_t)inh_fds.size(); inh_fds.push_back(fd); }
             inh.push_back(e);
         }
+        /* the child's dup2s into 3.. (the page, then these, then the end pipe) run in order: none of ours below them */
+        for (int &f : inh_fds)
+            if (!fd_at_least(f, 5 + (int)inh_fds.size())) {
+                for (int g : inh_fds) close(g);
+                tt_set_last_error(ERROR_TOO_MANY_OPEN_FILES);
+                return FALSE;
+            }
     }
 
     /* the shared page */
@@ -834,7 +868,8 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     /* the end pipe of its primary thread, after the inherited ones: the child writes to it when that thread ends,
      * and it closes with the process */
     int end_pipe[2] = { -1, -1 };
-    if (!pipe2(end_pipe, O_CLOEXEC)) {
+    if (!pipe2(end_pipe, O_CLOEXEC) && !fd_at_least(end_pipe[1], 5 + (int)inh_fds.size())) { close(end_pipe[0]); close(end_pipe[1]); end_pipe[0] = end_pipe[1] = -1; }
+    if (end_pipe[1] >= 0) {
         sh->main_end_fd = 4 + (int)inh_fds.size();
         sh->flags |= TT_SPAWN_MAIN_THREAD | TT_SPAWN_HAS_PEB;
         posix_spawn_file_actions_adddup2(&fa, end_pipe[1], sh->main_end_fd);

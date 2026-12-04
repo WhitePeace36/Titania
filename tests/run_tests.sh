@@ -566,6 +566,7 @@ if [ -e "$_other/tests/shared.exe" ]; then
     run "shared across architectures (named events/mutexes/semaphores/sections plain, Global\\ and Local\\ both ways, inherited, duplicated, abandoned, a page lock of a dead process)" "SHARED XARCH OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania shared.exe xarch
 else skip "shared across architectures" "build the other architecture's test-bins"; fi
 run "shared relay start failures (TT_TEST_RELAY_STARTS=1: objects share the one running relay, none unwatched)" "SHARED RELAYFAIL OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TT_TEST_RELAY_STARTS=1 ../titania shared.exe relayfail
+run "shared: inherited handles under a descriptor limit of 1024 (bug 269: none arrived, Burn's clean room failed with ERROR_INVALID_HANDLE)" "SHARED LOWFD OK" sh -c 'ulimit -n 1024 && TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 exec ../titania shared.exe lowfd'
 run "shared without a liveness token (TT_TEST_NO_TOKEN=5: named objects fail with ERROR_TOO_MANY_OPEN_FILES, no lock, the retry recovers)" "SHARED NOTOKEN OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TT_TEST_NO_TOKEN=5 ../titania shared.exe notoken
 run "shared: two creators of one name while the first initialises it (TT_TEST_NS_CREATE_DELAY=300: the second gets the same object and ERROR_ALREADY_EXISTS, nobody hangs)" "SHARED NSRACE OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TT_TEST_NS_CREATE_DELAY=300 ../titania shared.exe nsrace
 run "fiber (switching, fiber data, per-fiber FLS, FP state, stacks, deletion)" "FIBER OK" env TITANIA_STRICT=1 ../titania fiber.exe

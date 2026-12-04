@@ -390,7 +390,11 @@ bool serve(int c, bool need_pidfd)
         /* pseudo handles never come here (DuplicateHandle resolves them in the caller): this native thread
          * has no TEB to resolve "current thread" against */
         if (m.handle >= 0xFFFFFFFAu) { r.status = ERROR_INVALID_HANDLE; break; }
-        if (!tt_object_export((HANDLE)(uintptr_t)m.handle, &r.e, &out_fd, &path)) { r.status = ERROR_INVALID_HANDLE; break; }
+        if (!tt_object_export((HANDLE)(uintptr_t)m.handle, &r.e, &out_fd, &path)) {
+            r.status = out_fd == -2 ? ERROR_TOO_MANY_OPEN_FILES : ERROR_INVALID_HANDLE;
+            out_fd = -1;
+            break;
+        }
         snprintf(r.path, sizeof r.path, "%s", path.c_str());
         if (m.flags & 2) tt_handle_close((HANDLE)(uintptr_t)m.handle);
         break;
@@ -887,7 +891,7 @@ void tt_hbroker_stop(void)
 uint32_t tt_hbroker_put(pid_t pid, HANDLE h, DWORD access, bool inherit, DWORD *err)
 {
     hb_msg m = {}; int fd; std::string path;
-    if (!tt_object_export(h, &m.e, &fd, &path)) { *err = ERROR_INVALID_HANDLE; return 0; }
+    if (!tt_object_export(h, &m.e, &fd, &path)) { *err = fd == -2 ? ERROR_TOO_MANY_OPEN_FILES : ERROR_INVALID_HANDLE; return 0; }
     m.op = HB_PUT; m.flags = inherit ? 1 : 0; m.access = access ? access : m.e.pad;
     snprintf(m.path, sizeof m.path, "%s", path.c_str());
     hb_msg r; int rfd;

@@ -1360,6 +1360,9 @@ static void run_in_other_runtime(char **argv, const char *exe)
 int main(int argc, char **argv)
 {
     argc = wine_cli_drop_loader(argc, argv);
+    /* descriptors up to the hard limit, as Wine and Proton do: a Windows process has thousands of handles, and systemd's
+     * soft limit of 1024 is far below that (host programs Titania starts inherit the raised limit) */
+    if (struct rlimit rl; !getrlimit(RLIMIT_NOFILE, &rl) && rl.rlim_cur < rl.rlim_max) { rl.rlim_cur = rl.rlim_max; setrlimit(RLIMIT_NOFILE, &rl); }
     int ai = 1;
     while (ai < argc && argv[ai][0] == '-') {
         if (!strcmp(argv[ai], "--debug") || !strcmp(argv[ai], "-d")) tt_debug = 1;
