@@ -370,6 +370,19 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
     }
     return p;
 }
+/* a file of the Steam client install (STEAM_COMPAT_CLIENT_INSTALL_PATH, resolved like unix_path), not of a game in its
+ * steamapps library */
+static bool steam_client_file(const char *p)
+{
+    static const char *const dir = [] {
+        const char *e = getenv("STEAM_COMPAT_CLIENT_INSTALL_PATH");
+        return e && e[0] == '/' ? (const char *)realpath(e, NULL) : (const char *)NULL;   /* relative: cwd is arbitrary */
+    }();
+    if (!dir || !p) return false;
+    size_t l = strlen(dir);
+    while (l > 1 && dir[l - 1] == '/') l--;
+    return !strncmp(p, dir, l) && p[l] == '/' && strncasecmp(p + l, "/steamapps/", 11);   /* old libraries: SteamApps */
+}
 /* ---- Wine-named exports (wine_*, __wine_*, opengl32's wglWine*WINE): Proton's component helpers (proton_ntdll.cpp, unixcall.cpp) and, in
  * EOS Easy Anti-Cheat's processes, wine_get_version/wine_get_build_id. Windows has none of them, and programs test
  * for Wine with GetProcAddress (kernel32!wine_get_unix_file_name, ntdll!wine_get_version): Guild Wars 2 logged
@@ -380,7 +393,10 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
  *   (b) every caller in an anti-cheat process (EOS Easy Anti-Cheat, BattlEye: anticheat.cpp, DECISIONS 19/33/35),
  *   (c) the translation layers Titania ships, by name (DXVK d3d8/9/10core/11, dxgi; VKD3D-Proton d3d12, d3d12core;
  *       dxvk-nvapi nvapi/nvapi64, d7vk ddraw, winevulkan), which look up __wine_dbg_output, __wine_set_unix_env and
- *       wine_get_host_version as before;
+ *       wine_get_host_version as before,
+ *   (d) a module of the Steam client install (STEAM_COMPAT_CLIENT_INSTALL_PATH, outside steamapps/) in a process whose
+ *       main executable is one too: Steam's helpers run through the tool (legacycompat/iscriptevaluator.exe runs a
+ *       game's install script and is itself the caller), not its overlay DLL inside a game;
  * everything else gets NULL and ERROR_PROC_NOT_FOUND, as on Windows. Export directories never list them
  * (loader.cpp wine_internal_name). The caller is the return address; its module's answer is kept in the module
  * (wine_names), so only the first lookup per module looks at its path. A GetProcAddress hook (Steam's
@@ -398,6 +414,10 @@ static bool wine_caller_module(tt_module *c)
     const char *p = c->unix_path;
     if (!p) return false;
     if (strstr(p, "/x86_64-windows/") || strstr(p, "/i386-windows/")) return true;   /* Wine's layout (lib/wine/<arch>-windows) */
+    /* Steam's own Windows helpers run through the tool (legacycompat/iscriptevaluator.exe asks kernel32 for
+     * wine_get_dos_file_name, as under Proton); only in their own processes: the overlay DLL from the same dir hooks
+     * GetProcAddress in games */
+    if (steam_client_file(p) && tt_main_module && steam_client_file(tt_main_module->unix_path)) return true;
     const char *env = getenv("TITANIA_WINE_DLLS");
     if (env && *env) {
         for (const char *d = env; *d;) {
@@ -411,7 +431,7 @@ static bool wine_caller_module(tt_module *c)
     return false;
 }
 /* the answer for the module at code address a: 1 allowed, -1 not, 0 no module. Inside one module list read section
- * (FreeLibrary on another thread frees the module once it ends; wine_caller_module only reads strings and getenv) */
+ * (FreeLibrary on another thread frees the module once it ends; wine_caller_module reads strings and getenv, and once realpath + malloc; no loader re-entry) */
 static int wine_module_answer(const void *a, bool *main_exe)
 {
     tt::ModListRead rd;

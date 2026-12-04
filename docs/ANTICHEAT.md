@@ -106,7 +106,9 @@ The other Wine-named exports (`wine_*`, `__wine_*`: kernel32's `wine_get_unix_fi
 ntdll's `__wine_unix_call`, `__wine_get_unix_env`, `wine_nt_to_unix_file_name`, ...) exist for Proton's components.
 GetProcAddress and LdrGetProcedureAddress resolve them only (decision 46, src/loader_api.cpp) for code of a module loaded from a
 Wine/Proton directory (Wine's `<arch>-windows` layout, `TITANIA_WINE_DLLS`), for the translation layers Titania ships
-(DXVK, VKD3D-Proton, dxvk-nvapi, d7vk, winevulkan: by module name, as before), for Titania's own code, and for every
+(DXVK, VKD3D-Proton, dxvk-nvapi, d7vk, winevulkan: by module name, as before), for modules of the Steam client install
+(`STEAM_COMPAT_CLIENT_INSTALL_PATH`, outside `steamapps/`) in a process whose main executable is one too (Steam's helpers
+such as `legacycompat/iscriptevaluator.exe`, never the overlay DLL inside a game), for Titania's own code, and for every
 caller in an anti-cheat process (EOS Easy Anti-Cheat, BattlEye). Any other program gets NULL and
 `ERROR_PROC_NOT_FOUND`, as on Windows: a program that tests `kernel32!wine_get_unix_file_name` for Wine does not find
 it (Guild Wars 2 logged "OSVersion: Wine 0.0-unknown" before). Behind a GetProcAddress hook (Steam's overlay, ReShade,
