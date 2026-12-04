@@ -112,13 +112,18 @@ static void test_startup(void)
     GdipFree(p);
 }
 
-/* an export Titania does not implement answers NotImplemented (STUB_GPSTATUS), never Ok with an unset output */
+/* NotImplemented where Windows itself answers it (GdipGetPathGradientPath for any brush) */
 static void test_unimplemented(void)
 {
-    GpPathGradient *pg = (GpPathGradient *)0xdeadbeef;
+    GpPathGradient *pg = NULL;
+    GpPath *path = NULL;
     GpPointF pts[3] = { { 0, 0 }, { 10, 0 }, { 0, 10 } };
-    EXPECT(GdipCreatePathGradient(pts, 3, WrapModeTile, &pg), NotImplemented);
-    CHECK(pg == (GpPathGradient *)0xdeadbeef);
+    EXPECT(GdipCreatePathGradient(pts, 3, WrapModeTile, &pg), Ok);
+    EXPECT(GdipCreatePath(FillModeAlternate, &path), Ok);
+    EXPECT(GdipGetPathGradientPath(pg, path), NotImplemented);
+    EXPECT(GdipSetPathGradientPath(pg, path), NotImplemented);
+    GdipDeletePath(path);
+    GdipDeleteBrush((GpBrush *)pg);
 }
 
 static void test_decode_png(void)

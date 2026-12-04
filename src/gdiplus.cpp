@@ -14,13 +14,6 @@
 void *gp_api(const char *dll, const char *name) { return tt_builtin_lookup(dll, name); }
 
 namespace {
-TT_GUID(ImageFormatMemoryBMP, 0xb96b3caa, 0x0728, 0x11d3, 0x9d, 0x7b, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e);
-TT_GUID(ImageFormatBMP, 0xb96b3cab, 0x0728, 0x11d3, 0x9d, 0x7b, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e);
-TT_GUID(ImageFormatJPEG, 0xb96b3cae, 0x0728, 0x11d3, 0x9d, 0x7b, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e);
-TT_GUID(ImageFormatPNG, 0xb96b3caf, 0x0728, 0x11d3, 0x9d, 0x7b, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e);
-TT_GUID(ImageFormatGIF, 0xb96b3cb0, 0x0728, 0x11d3, 0x9d, 0x7b, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e);
-TT_GUID(ImageFormatTIFF, 0xb96b3cb1, 0x0728, 0x11d3, 0x9d, 0x7b, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e);
-TT_GUID(ImageFormatIcon, 0xb96b3cb5, 0x0728, 0x11d3, 0x9d, 0x7b, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e);
 TT_GUID(FrameDimensionTime, 0x6aedbd6d, 0x3fb5, 0x418a, 0x83, 0xa6, 0x7f, 0x45, 0x22, 0x9d, 0xc8, 0x72);
 TT_GUID(FrameDimensionPage, 0x7462dc86, 0x6180, 0x4c7e, 0x8e, 0x3f, 0xee, 0x73, 0x33, 0xa7, 0xa4, 0x83);
 TT_GUID(EncoderQuality, 0x1d5be4b5, 0xfa4a, 0x452d, 0x9c, 0xdd, 0x5d, 0xb3, 0x51, 0x05, 0xe7, 0xeb);
@@ -53,7 +46,8 @@ struct ImageCodecInfo_ {
     DWORD Flags, Version, SigCount, SigSize; const BYTE *SigPattern, *SigMask;
 };
 
-IWICImagingFactory2_ *factory()
+}
+IWICImagingFactory2_ *gp_factory()
 {
     static IWICImagingFactory2_ *f;
     IWICImagingFactory2_ *cur = __atomic_load_n(&f, __ATOMIC_ACQUIRE);
@@ -64,6 +58,8 @@ IWICImagingFactory2_ *factory()
     return n;
 }
 
+namespace {
+IWICImagingFactory2_ *factory() { return gp_factory(); }
 struct fmt_map { PixelFormat gp; const GUID *wic; };
 const fmt_map fmts[] = {
     { PF_1bppIndexed, &GUID_WICPixelFormat1bppIndexed }, { PF_4bppIndexed, &GUID_WICPixelFormat4bppIndexed },
@@ -109,6 +105,7 @@ GpBitmap::~GpBitmap()
 {
     free(own); free(lock_tmp); free(pbgra);
     if (dec) dec->Release();
+    gp_meta_free(meta);
 }
 
 /* ================================================================== pixel access */
@@ -224,8 +221,7 @@ GpStatus gp_bitmap_new(UINT w, UINT h, PixelFormat fmt, GpBitmap **out)
 }
 
 /* ================================================================== decoding */
-namespace {
-GpStatus decode_frame(IWICBitmapDecoder_ *dec, UINT index, GpBitmap *b)
+GpStatus gp_decode_frame(IWICBitmapDecoder_ *dec, UINT index, GpBitmap *b)
 {
     IWICBitmapFrameDecode_ *f = nullptr;
     HRESULT hr = dec->GetFrame(index, &f);
@@ -275,6 +271,8 @@ GpStatus decode_frame(IWICBitmapDecoder_ *dec, UINT index, GpBitmap *b)
     return Ok;
 }
 
+namespace {
+GpStatus decode_frame(IWICBitmapDecoder_ *dec, UINT index, GpBitmap *b) { return gp_decode_frame(dec, index, b); }
 GpStatus image_from_decoder(IWICBitmapDecoder_ *dec, GpBitmap **out)
 {
     GUID container;
@@ -288,6 +286,7 @@ GpStatus image_from_decoder(IWICBitmapDecoder_ *dec, GpBitmap **out)
     for (const gp_codec &c : codecs) if (*c.container == container) b->raw = *c.format;
     GpStatus st = decode_frame(dec, 0, b);
     if (st != Ok) { dec->Release(); delete b; return st; }
+    gp_read_props(dec, 0, b);
     b->frames = n;
     if (n > 1) b->dec = dec;   /* for GdipImageSelectActiveFrame */
     else dec->Release();
@@ -381,6 +380,7 @@ static WINAPI GpStatus tt_GdipLoadImageFromStream(IStream_ *s, GpImage **out)
     if (!s || !out) return InvalidParameter;
     GpBitmap *b = nullptr;
     GpStatus st = load_stream(s, &b);
+    if (st != Ok && ((GpStatus (WINAPI *)(IStream_ *, GpBitmap **))gp_api("gdiplus", "GdipCreateMetafileFromStream"))(s, &b) == Ok) st = Ok;   /* EMF/WMF */
     *out = st == Ok ? b : nullptr;
     return st;
 }
@@ -397,6 +397,7 @@ static WINAPI GpStatus tt_GdipLoadImageFromFile(const WCHAR *name, GpImage **out
     if (!name || !out) return InvalidParameter;
     GpBitmap *b = nullptr;
     GpStatus st = load_file(name, &b);
+    if (st != Ok && ((GpStatus (WINAPI *)(const WCHAR *, GpBitmap **))gp_api("gdiplus", "GdipCreateMetafileFromFile"))(name, &b) == Ok) st = Ok;   /* EMF/WMF */
     if (st != Ok && st != NotImplemented) st = OutOfMemory;   /* Windows: a missing or undecodable file is OutOfMemory */
     *out = st == Ok ? b : nullptr;
     return st;
@@ -417,6 +418,8 @@ static GpBitmap *clone_bitmap(GpBitmap *s)
     if (gp_bitmap_new(s->w, s->h, s->fmt, &b) != Ok) return nullptr;
     if (s->h) for (UINT y = 0; y < s->h; y++) memcpy(b->bits + (size_t)y * b->stride, s->bits + (intptr_t)y * s->stride, wic_row_bytes(s->pf->bpp, s->w));
     b->raw = s->raw; b->flags = s->flags; b->dpix = s->dpix; b->dpiy = s->dpiy; b->pal = s->pal; b->palflags = s->palflags;
+    b->props = s->props;
+    if (s->meta) { b->type = s->type; b->meta = gp_meta_clone(s->meta); }
     return b;
 }
 static WINAPI GpStatus tt_GdipCloneImage(GpImage *img, GpImage **out)
@@ -506,7 +509,10 @@ static WINAPI GpStatus tt_GdipImageSelectActiveFrame(GpImage *img, const GUID *d
     if (index == b->active) return Ok;
     if (!b->dec) return InvalidParameter;
     GpStatus st = decode_frame(b->dec, index, b);
-    if (st == Ok) b->active = index;
+    if (st == Ok) {
+        b->active = index;
+        if (b->raw != ImageFormatGIF) gp_read_props(b->dec, index, b);   /* Windows: a GIF's properties are the file's */
+    }
     return st;
 }
 
@@ -788,6 +794,11 @@ static WINAPI GpStatus tt_GdipGetImageDecodersSize(UINT *n, UINT *size)
 }
 static WINAPI GpStatus tt_GdipGetImageDecoders(UINT n, UINT size, ImageCodecInfo_ *out) { return codec_fill(false, n, size, out); }
 
+const GUID *gp_encoder_container(const GUID &clsid)
+{
+    for (const gp_codec &c : codecs) if (c.clsid == clsid && (codec_flags(c) & 1)) return c.container;
+    return nullptr;
+}
 namespace {
 struct EncoderParameter_ { GUID Guid; ULONG NumberOfValues, Type; void *Value; };
 struct EncoderParameters_ { UINT Count; EncoderParameter_ Parameter[1]; };
@@ -858,6 +869,7 @@ GpStatus encode(GpBitmap *b, IStream_ *s, const GUID *clsid, const EncoderParame
     return gp_status(hr);
 }
 }
+GpStatus gp_encode(GpBitmap *b, IStream_ *s, const GUID *clsid, const void *params) { return encode(b, s, clsid, (const EncoderParameters_ *)params); }
 static WINAPI GpStatus tt_GdipSaveImageToStream(GpImage *img, IStream_ *s, const GUID *clsid, const EncoderParameters_ *params)
 {
     if (!img || !s || !clsid) return InvalidParameter;

@@ -1,0 +1,629 @@
+/*
+ * GDI+ fonts and text beyond src/gdiplus_draw.cpp: font collections (the installed fonts, private collections from files
+ * and memory), family metrics, LOGFONTA, string format tab stops / digit substitution / measurable character ranges,
+ * GdipMeasureCharacterRanges, GdipMeasureDriverString and text as path outlines (GdipAddPathString).
+ *
+ * Fonts come from GDI (src/gdi_text.cpp): private fonts are added with FR_PRIVATE / AddFontMemResourceEx, so GDI text
+ * drawing finds them by family name. Layout here breaks lines the way the drawing does (words at spaces, a word wider
+ * than the line at characters, '\n' always) and pads each side by 1/6 em unless the format is typographic.
+ */
+#include "gdiplus_draw.h"
+#include <string>
+
+using namespace gp;
+
+namespace {
+struct RECT_ { LONG left, top, right, bottom; };
+struct LOGFONTW_ { LONG lfHeight, lfWidth, lfEscapement, lfOrientation, lfWeight; BYTE lfItalic, lfUnderline, lfStrikeOut,
+                   lfCharSet, lfOutPrecision, lfClipPrecision, lfQuality, lfPitchAndFamily; WCHAR lfFaceName[32]; };
+struct LOGFONTA_ { LONG lfHeight, lfWidth, lfEscapement, lfOrientation, lfWeight; BYTE lfItalic, lfUnderline, lfStrikeOut,
+                   lfCharSet, lfOutPrecision, lfClipPrecision, lfQuality, lfPitchAndFamily; char lfFaceName[32]; };
+struct TEXTMETRICW_ { LONG tmHeight, tmAscent, tmDescent, tmInternalLeading, tmExternalLeading, tmAveCharWidth, tmMaxCharWidth,
+                      tmWeight, tmOverhang, tmDigitizedAspectX, tmDigitizedAspectY; WCHAR tmFirstChar, tmLastChar, tmDefaultChar,
+                      tmBreakChar; BYTE tmItalic, tmUnderlined, tmStruckOut, tmPitchAndFamily, tmCharSet; };
+struct SIZE_ { LONG cx, cy; };
+struct GLYPHMETRICS_ { UINT gmBlackBoxX, gmBlackBoxY; GpPoint gmptGlyphOrigin; short gmCellIncX, gmCellIncY; };
+struct MAT2_ { DWORD eM11, eM12, eM21, eM22; };
+
+struct Gdi {
+    HDC (WINAPI *CreateCompatibleDC)(HDC);
+    BOOL (WINAPI *DeleteDC)(HDC);
+    HANDLE (WINAPI *CreateFontIndirectW)(const LOGFONTW_ *);
+    HANDLE (WINAPI *SelectObject)(HDC, HANDLE);
+    BOOL (WINAPI *DeleteObject)(HANDLE);
+    BOOL (WINAPI *GetTextMetricsW)(HDC, TEXTMETRICW_ *);
+    UINT (WINAPI *GetOutlineTextMetricsW)(HDC, UINT, void *);
+    BOOL (WINAPI *GetTextExtentExPointW)(HDC, const WCHAR *, int, int, int *, int *, SIZE_ *);
+    BOOL (WINAPI *GetTextExtentExPointI)(HDC, const WORD *, int, int, int *, int *, SIZE_ *);
+    DWORD (WINAPI *GetGlyphOutlineW)(HDC, UINT, UINT, GLYPHMETRICS_ *, DWORD, void *, const MAT2_ *);
+    int (WINAPI *EnumFontFamiliesExW)(HDC, LOGFONTW_ *, void *, LPARAM, DWORD);
+    int (WINAPI *AddFontResourceExW)(const WCHAR *, DWORD, void *);
+    BOOL (WINAPI *RemoveFontResourceExW)(const WCHAR *, DWORD, void *);
+    HANDLE (WINAPI *AddFontMemResourceEx)(void *, DWORD, void *, DWORD *);
+    BOOL (WINAPI *RemoveFontMemResourceEx)(HANDLE);
+    int (WINAPI *GetDeviceCaps)(HDC, int);
+    int (WINAPI *WideCharToMultiByte)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
+    HANDLE (WINAPI *CreateFileW)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+    BOOL (WINAPI *ReadFile)(HANDLE, void *, DWORD, DWORD *, void *);
+    BOOL (WINAPI *GetFileSizeEx)(HANDLE, int64_t *);
+    BOOL (WINAPI *CloseHandle)(HANDLE);
+};
+const Gdi &gdi()
+{
+    static Gdi G;
+    static bool ready;
+    if (__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) return G;
+#define L(dll, n) G.n = (decltype(G.n))gp_api(dll, #n)
+    L("gdi32", CreateCompatibleDC); L("gdi32", DeleteDC); L("gdi32", CreateFontIndirectW); L("gdi32", SelectObject);
+    L("gdi32", DeleteObject); L("gdi32", GetTextMetricsW); L("gdi32", GetOutlineTextMetricsW); L("gdi32", GetTextExtentExPointW);
+    L("gdi32", GetTextExtentExPointI); L("gdi32", GetGlyphOutlineW); L("gdi32", EnumFontFamiliesExW); L("gdi32", AddFontResourceExW);
+    L("gdi32", RemoveFontResourceExW); L("gdi32", AddFontMemResourceEx); L("gdi32", RemoveFontMemResourceEx);
+    L("gdi32", GetDeviceCaps); L("kernel32", WideCharToMultiByte); L("kernel32", CreateFileW); L("kernel32", ReadFile);
+    L("kernel32", GetFileSizeEx); L("kernel32", CloseHandle);
+#undef L
+    __atomic_store_n(&ready, true, __ATOMIC_RELEASE);
+    return G;
+}
+std::u16string lower(const WCHAR *s, size_t n = (size_t)-1)
+{
+    std::u16string r;
+    for (size_t i = 0; i < n && s[i]; i++) r += (char16_t)(s[i] >= 'A' && s[i] <= 'Z' ? s[i] + 32 : s[i]);
+    return r;
+}
+/* a DC with the family's font at em pixels (style: FontStyle bits) */
+struct FontDC {
+    HDC dc = nullptr;
+    HANDLE font = nullptr, old = nullptr;
+    FontDC(const WCHAR *face, REAL em, INT style)
+    {
+        const Gdi &g = gdi();
+        LOGFONTW_ lf = {};
+        lf.lfHeight = -(LONG)lrintf(em > 1 ? em : 1);
+        lf.lfWeight = style & 1 ? 700 : 400;
+        lf.lfItalic = (style & 2) != 0; lf.lfUnderline = (style & 4) != 0; lf.lfStrikeOut = (style & 8) != 0;
+        lf.lfCharSet = 1;
+        for (int i = 0; i < 31 && face[i]; i++) lf.lfFaceName[i] = face[i];
+        dc = g.CreateCompatibleDC(nullptr);
+        font = g.CreateFontIndirectW(&lf);
+        if (dc && font) old = g.SelectObject(dc, font);
+    }
+    ~FontDC()
+    {
+        const Gdi &g = gdi();
+        if (old) g.SelectObject(dc, old);
+        if (font) g.DeleteObject(font);
+        if (dc) g.DeleteDC(dc);
+    }
+    bool ok() const { return dc && font; }
+};
+}
+
+/* ================================================================== font collections */
+struct GpFontCollection {
+    bool installed = false;
+    std::vector<std::u16string> families;   /* display names, sorted case-insensitively */
+    std::vector<HANDLE> mem;                /* AddFontMemResourceEx handles */
+    std::vector<std::u16string> files;      /* AddFontResourceExW(FR_PRIVATE) files */
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+};
+
+namespace {
+void add_family(GpFontCollection *c, const std::u16string &name)
+{
+    if (name.empty() || name[0] == u'@') return;
+    std::u16string l = lower((const WCHAR *)name.c_str());
+    for (auto &f : c->families) if (lower((const WCHAR *)f.c_str()) == l) return;
+    auto it = c->families.begin();
+    while (it != c->families.end() && lower((const WCHAR *)it->c_str()) < l) ++it;
+    c->families.insert(it, name);
+}
+int WINAPI enum_proc(const LOGFONTW_ *lf, const void *, DWORD type, LPARAM p)
+{
+    if (type & 4 /* TRUETYPE_FONTTYPE */) add_family((GpFontCollection *)p, std::u16string((const char16_t *)lf->lfFaceName));
+    return 1;
+}
+uint16_t be16(const BYTE *p) { return (uint16_t)(p[0] << 8 | p[1]); }
+uint32_t be32(const BYTE *p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+/* the family names (name ID 1, Windows English preferred) of a TrueType/OpenType font or collection */
+bool font_families(const BYTE *p, size_t n, std::vector<std::u16string> &out)
+{
+    std::vector<size_t> faces;
+    if (n >= 12 && !memcmp(p, "ttcf", 4)) {
+        uint32_t cnt = be32(p + 8);
+        for (uint32_t i = 0; i < cnt && 12 + 4 * (size_t)i + 4 <= n; i++) faces.push_back(be32(p + 12 + 4 * i));
+    } else faces.push_back(0);
+    bool any = false;
+    for (size_t off : faces) {
+        if (off + 12 > n) continue;
+        uint32_t tag = be32(p + off);
+        if (tag != 0x00010000 && tag != 0x4f54544f /* OTTO */ && tag != 0x74727565 /* true */) continue;
+        uint16_t nt = be16(p + off + 4);
+        for (uint16_t t = 0; t < nt && off + 12 + 16 * (size_t)(t + 1) <= n; t++) {
+            const BYTE *e = p + off + 12 + 16 * t;
+            if (memcmp(e, "name", 4)) continue;
+            size_t no = be32(e + 8), nl = be32(e + 12);
+            if (no + 6 > n || no + nl > n) break;
+            const BYTE *nm = p + no;
+            uint16_t count = be16(nm + 2), so = be16(nm + 4);
+            std::u16string best;
+            int rank = -1;
+            for (uint16_t i = 0; i < count && 6 + 12 * (size_t)(i + 1) <= nl; i++) {
+                const BYTE *r = nm + 6 + 12 * i;
+                uint16_t plat = be16(r), enc = be16(r + 2), lang = be16(r + 4), id = be16(r + 6), len = be16(r + 8), o = be16(r + 10);
+                if (id != 1 || no + so + o + (size_t)len > n) continue;
+                const BYTE *s = nm + so + o;
+                int rk = plat == 3 && (enc == 1 || enc == 0) ? (lang == 0x409 ? 3 : 2) : plat == 1 && enc == 0 ? 1 : -1;
+                if (rk <= rank) continue;
+                std::u16string v;
+                if (plat == 3) for (uint16_t k = 0; k + 1 < len; k += 2) v += (char16_t)be16(s + k);
+                else for (uint16_t k = 0; k < len; k++) v += (char16_t)s[k];
+                best = v; rank = rk;
+            }
+            if (!best.empty()) { out.push_back(best); any = true; }
+            break;
+        }
+    }
+    return any;
+}
+GpFontCollection *installed()
+{
+    static GpFontCollection *c;
+    GpFontCollection *cur = __atomic_load_n(&c, __ATOMIC_ACQUIRE);
+    if (cur) return cur;
+    GpFontCollection *n = new GpFontCollection();
+    n->installed = true;
+    const Gdi &g = gdi();
+    HDC dc = g.CreateCompatibleDC(nullptr);
+    LOGFONTW_ lf = {};
+    lf.lfCharSet = 1 /* DEFAULT_CHARSET */;
+    if (dc) { g.EnumFontFamiliesExW(dc, &lf, (void *)enum_proc, (LPARAM)n, 0); g.DeleteDC(dc); }
+    if (!__atomic_compare_exchange_n(&c, &cur, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { delete n; return cur; }
+    return n;
+}
+}
+
+/* the collection holds the family (case-insensitive); the installed collection asks GDI */
+bool gp_collection_has(const GpFontCollection *c, const WCHAR *name, WCHAR canon[32])
+{
+    std::u16string l = lower(name);
+    for (auto &f : c->families)
+        if (lower((const WCHAR *)f.c_str()) == l) {
+            if (canon) { size_t i = 0; for (; i < 31 && i < f.size(); i++) canon[i] = f[i]; canon[i] = 0; }
+            return true;
+        }
+    return false;
+}
+bool gp_collection_private(const GpFontCollection *c) { return c && !c->installed; }
+
+static WINAPI GpStatus tt_GdipNewInstalledFontCollection(GpFontCollection **out)
+{
+    if (!out) return InvalidParameter;
+    *out = installed();
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipNewPrivateFontCollection(GpFontCollection **out)
+{
+    if (!out) return InvalidParameter;
+    *out = new GpFontCollection();
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipDeletePrivateFontCollection(GpFontCollection **c)
+{
+    if (!c) return InvalidParameter;
+    if (*c && !(*c)->installed) {
+        const Gdi &g = gdi();
+        for (HANDLE h : (*c)->mem) g.RemoveFontMemResourceEx(h);
+        for (auto &f : (*c)->files) g.RemoveFontResourceExW((const WCHAR *)f.c_str(), 0x10 /* FR_PRIVATE */, nullptr);
+        delete *c;
+    }
+    *c = nullptr;
+    return Ok;
+}
+static GpStatus add_font_bytes(GpFontCollection *c, const BYTE *p, size_t n)
+{
+    std::vector<std::u16string> names;
+    if (!font_families(p, n, names)) return FileNotFound;   /* Windows: not a font it can load */
+    tt::ScopedLock lk(c->mu);
+    for (auto &f : names) add_family(c, f);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipPrivateAddFontFile(GpFontCollection *c, const WCHAR *file)
+{
+    if (!c || !file || c->installed) return InvalidParameter;
+    const Gdi &g = gdi();
+    HANDLE h = g.CreateFileW(file, 0x80000000, 1, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
+    if (h == (HANDLE)(intptr_t)-1) return FileNotFound;
+    int64_t size = 0;
+    std::vector<BYTE> data;
+    DWORD got = 0;
+    bool ok = g.GetFileSizeEx(h, &size) && size > 0 && size < 0x40000000;
+    if (ok) { data.resize((size_t)size); ok = g.ReadFile(h, data.data(), (DWORD)size, &got, nullptr) && got == (DWORD)size; }
+    g.CloseHandle(h);
+    if (!ok) return FileNotFound;
+    if (!g.AddFontResourceExW(file, 0x10 /* FR_PRIVATE */, nullptr)) return FileNotFound;
+    GpStatus st = add_font_bytes(c, data.data(), data.size());
+    if (st != Ok) { g.RemoveFontResourceExW(file, 0x10, nullptr); return st; }
+    tt::ScopedLock lk(c->mu);
+    c->files.push_back(std::u16string((const char16_t *)file));
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipPrivateAddMemoryFont(GpFontCollection *c, const void *mem, INT len)
+{
+    if (!c || !mem || len <= 0 || c->installed) return InvalidParameter;
+    std::vector<std::u16string> names;
+    if (!font_families((const BYTE *)mem, (size_t)len, names)) return FileNotFound;
+    DWORD n = 0;
+    HANDLE h = gdi().AddFontMemResourceEx((void *)mem, (DWORD)len, nullptr, &n);
+    if (!h) return FileNotFound;
+    GpStatus st = add_font_bytes(c, (const BYTE *)mem, (size_t)len);
+    tt::ScopedLock lk(c->mu);
+    c->mem.push_back(h);
+    return st;
+}
+static WINAPI GpStatus tt_GdipGetFontCollectionFamilyCount(GpFontCollection *c, INT *n)
+{
+    if (!c || !n) return InvalidParameter;
+    tt::ScopedLock lk(c->mu);
+    *n = (INT)c->families.size();
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetFontCollectionFamilyList(GpFontCollection *c, INT want, GpFontFamily **list, INT *found)
+{
+    if (!c || !list || !found || want < 0) return InvalidParameter;
+    tt::ScopedLock lk(c->mu);
+    INT n = std::min(want, (INT)c->families.size());
+    for (INT i = 0; i < n; i++) {
+        GpFontFamily *f = new GpFontFamily();
+        const std::u16string &s = c->families[i];
+        for (size_t k = 0; k < 31 && k < s.size(); k++) f->name[k] = s[k];
+        f->coll = c->installed ? nullptr : c;
+        list[i] = f;
+    }
+    *found = n;
+    return Ok;
+}
+
+/* ================================================================== family and font metrics */
+namespace {
+/* the design metrics: em square, ascent, descent, line spacing in font units */
+bool design_metrics(const GpFontFamily *fam, INT style, UINT m[4])
+{
+    FontDC probe(fam->name, 16, style);
+    if (!probe.ok()) return false;
+    BYTE buf[1024];
+    UINT sz = gdi().GetOutlineTextMetricsW(probe.dc, sizeof buf, buf);
+    UINT em = 2048;
+    if (sz >= 100) memcpy(&em, buf + 96, 4);   /* OUTLINETEXTMETRICW.otmEMSquare (the same offset in both ABIs) */
+    if (!em || em > 16384) em = 2048;
+    FontDC f(fam->name, (REAL)em, style);
+    TEXTMETRICW_ tm = {};
+    if (!f.ok() || !gdi().GetTextMetricsW(f.dc, &tm)) return false;
+    m[0] = em; m[1] = (UINT)tm.tmAscent; m[2] = (UINT)tm.tmDescent; m[3] = (UINT)(tm.tmHeight + tm.tmExternalLeading);
+    return true;
+}
+GpStatus metric(const GpFontFamily *f, INT style, int which, WORD *out)
+{
+    if (!f || !out) return InvalidParameter;
+    UINT m[4];
+    if (!design_metrics(f, style, m)) return FontStyleNotFound;
+    *out = (WORD)m[which];
+    return Ok;
+}
+}
+static WINAPI GpStatus tt_GdipGetEmHeight(const GpFontFamily *f, INT style, WORD *h) { return metric(f, style, 0, h); }
+static WINAPI GpStatus tt_GdipGetCellAscent(const GpFontFamily *f, INT style, WORD *h) { return metric(f, style, 1, h); }
+static WINAPI GpStatus tt_GdipGetCellDescent(const GpFontFamily *f, INT style, WORD *h) { return metric(f, style, 2, h); }
+static WINAPI GpStatus tt_GdipGetLineSpacing(const GpFontFamily *f, INT style, WORD *h) { return metric(f, style, 3, h); }
+static WINAPI GpStatus tt_GdipIsStyleAvailable(const GpFontFamily *f, INT style, BOOL *avail)
+{
+    if (!f || !avail) return InvalidParameter;
+    /* GDI synthesises bold and italic for every TrueType family */
+    UINT m[4];
+    *avail = design_metrics(f, style, m);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetFontHeightGivenDPI(const GpFont *font, REAL dpi, REAL *h)
+{
+    if (!font || !h) return InvalidParameter;
+    UINT m[4];
+    if (!design_metrics(&font->family, font->style, m)) return GenericError;
+    REAL px = font->size * unit_px(font->unit, dpi);
+    *h = px * m[3] / m[0];
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetLogFontA(GpFont *font, GpGraphics *g, LOGFONTA_ *lf)
+{
+    if (!font || !g || !lf) return InvalidParameter;
+    LOGFONTW_ w;
+    GpStatus st = ((GpStatus (WINAPI *)(GpFont *, GpGraphics *, LOGFONTW_ *))gp_api("gdiplus", "GdipGetLogFontW"))(font, g, &w);
+    if (st != Ok) return st;
+    memcpy(lf, &w, offsetof(LOGFONTW_, lfFaceName));
+    memset(lf->lfFaceName, 0, sizeof lf->lfFaceName);
+    gdi().WideCharToMultiByte(0 /* CP_ACP */, 0, w.lfFaceName, -1, lf->lfFaceName, 32, nullptr, nullptr);
+    lf->lfFaceName[31] = 0;
+    return Ok;
+}
+
+/* ================================================================== string formats */
+static WINAPI GpStatus tt_GdipSetStringFormatDigitSubstitution(GpStringFormat *f, WORD lang, INT sub)
+{
+    if (!f) return InvalidParameter;
+    f->digit_lang = lang; f->digit_sub = sub;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetStringFormatDigitSubstitution(const GpStringFormat *f, WORD *lang, INT *sub)
+{
+    if (!f) return InvalidParameter;
+    if (lang) *lang = f->digit_lang;
+    if (sub) *sub = f->digit_sub;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipSetStringFormatTabStops(GpStringFormat *f, REAL first, INT n, const REAL *tabs)
+{
+    if (!f || !tabs) return InvalidParameter;
+    if (n > 0) {
+        if (first < 0) return NotImplemented;   /* Windows */
+        f->tab_first = first;
+        f->tabs.assign(tabs, tabs + n);
+    }
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetStringFormatTabStopCount(const GpStringFormat *f, INT *n) { if (!f || !n) return InvalidParameter; *n = (INT)f->tabs.size(); return Ok; }
+static WINAPI GpStatus tt_GdipGetStringFormatTabStops(const GpStringFormat *f, INT n, REAL *first, REAL *tabs)
+{
+    if (!f || !first || !tabs || n < 0) return InvalidParameter;
+    memcpy(tabs, f->tabs.data(), std::min((size_t)n, f->tabs.size()) * sizeof(REAL));
+    for (INT i = (INT)f->tabs.size(); i < n; i++) tabs[i] = 0;
+    *first = f->tab_first;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipSetStringFormatMeasurableCharacterRanges(GpStringFormat *f, INT n, const INT *ranges)
+{
+    if (!f || !ranges || n < 0) return InvalidParameter;
+    if (n > 32) return ValueOverflow;   /* Windows' limit */
+    f->ranges.clear();
+    for (INT i = 0; i < n; i++) f->ranges.push_back({ ranges[2 * i], ranges[2 * i + 1] });
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetStringFormatMeasurableCharacterRangeCount(const GpStringFormat *f, INT *n)
+{
+    if (!f || !n) return InvalidParameter;
+    *n = (INT)f->ranges.size();
+    return Ok;
+}
+
+/* ================================================================== layout */
+namespace {
+struct Line { INT start, len; REAL width; };
+/* breaks s into lines no wider than maxw pixels (0: no wrapping); x[i]: the advance up to and including character i */
+void break_lines(HDC dc, const WCHAR *s, INT n, REAL maxw, bool wrap, std::vector<Line> &out, std::vector<int> &adv)
+{
+    adv.assign(n ? n : 1, 0);
+    SIZE_ sz;
+    int fit = 0;
+    INT i = 0;
+    while (i < n) {
+        INT e = i;
+        while (e < n && s[e] != '\n') e++;   /* the paragraph [i, e) */
+        INT p = i;
+        do {
+            INT len = e - p;
+            if (len > 0) gdi().GetTextExtentExPointW(dc, s + p, len, 0, &fit, adv.data() + p, &sz);
+            INT take = len;
+            if (wrap && maxw > 0 && len > 0 && adv[p + len - 1] > maxw) {
+                INT k = 0;
+                while (k < len && adv[p + k] <= maxw) k++;   /* the characters that fit */
+                INT br = k;
+                while (br > 0 && s[p + br] != ' ') br--;
+                take = br > 0 ? br + 1 : std::max(k, 1);   /* after the last space, else mid-word */
+            }
+            REAL w = 0;
+            INT vis = take;
+            while (vis > 0 && s[p + vis - 1] == ' ') vis--;   /* trailing spaces do not count */
+            if (vis > 0) w = (REAL)adv[p + vis - 1];
+            out.push_back(Line{ p, take, w });
+            p += take;
+        } while (p < e);
+        if (e == i) out.push_back(Line{ i, 0, 0 });
+        i = e + 1;
+        if (e < n && i == n) out.push_back(Line{ n, 0, 0 });
+    }
+    if (!n) out.push_back(Line{ 0, 0, 0 });
+}
+/* the em size in device pixels and the device scale of the Graphics */
+REAL em_px(const GpGraphics *g, const GpFont *f, REAL *sx, REAL *sy)
+{
+    GpMatrix dm = device_matrix(g);
+    *sx = fabsf(dm.m[0]) > 0 ? fabsf(dm.m[0]) : 1; *sy = fabsf(dm.m[3]) > 0 ? fabsf(dm.m[3]) : 1;
+    if (f->unit == UnitWorld) return f->size * *sy;
+    REAL page = sqrtf(g->st.world.m[2] * g->st.world.m[2] + g->st.world.m[3] * g->st.world.m[3]);
+    return f->size * unit_px(f->unit, g->dpiy) * (page > 0 ? page : 1);
+}
+}
+
+static WINAPI GpStatus tt_GdipMeasureCharacterRanges(GpGraphics *g, const WCHAR *s, INT n, const GpFont *font, const GpRectF *rect,
+                                                     const GpStringFormat *fmt, INT count, GpRegion **regions)
+{
+    if (!g || !s || !font || !rect || !fmt || !regions) return InvalidParameter;
+    if (count < (INT)fmt->ranges.size()) return InvalidParameter;
+    GP_LOCK(g);
+    if (n == -1) { n = 0; while (s[n]) n++; }
+    if (n < 0) return InvalidParameter;
+    REAL sx, sy, em = em_px(g, font, &sx, &sy);
+    FontDC fd(font->family.name, em, font->style);
+    if (!fd.ok()) return OutOfMemory;
+    TEXTMETRICW_ tm = {};
+    gdi().GetTextMetricsW(fd.dc, &tm);
+    REAL pad = fmt->typographic ? 0 : em / 6;
+    REAL lx = rect->X * sx, ly = rect->Y * sy, lw = rect->Width * sx, lh = rect->Height * sy;
+    bool wrap = lw > 0 && !(fmt->flags & 0x1000 /* NoWrap */);
+    std::vector<Line> lines;
+    std::vector<int> adv;
+    break_lines(fd.dc, s, n, std::max(lw - 2 * pad, 1.f), wrap, lines, adv);
+    REAL lineh = (REAL)tm.tmHeight, total = lineh * lines.size();
+    REAL y0 = lh > 0 ? ly + (fmt->line_align == 1 ? (lh - total) / 2 : fmt->line_align == 2 ? lh - total : 0)
+                     : ly - (fmt->line_align == 1 ? total / 2 : fmt->line_align == 2 ? total : 0);
+    for (size_t r = 0; r < fmt->ranges.size(); r++) {
+        INT first = fmt->ranges[r].first, len = fmt->ranges[r].second;
+        if (len < 0) { first += len; len = -len; }
+        if (first < 0 || first + len > n) return InvalidParameter;   /* Windows: a range past the string */
+        RTree t = rn_empty();
+        for (size_t li = 0; li < lines.size() && len > 0; li++) {
+            const Line &L = lines[li];
+            INT a = std::max(first, L.start), b = std::min(first + len, L.start + L.len);
+            if (a >= b) continue;
+            /* adv[] counts from the start of each line */
+            REAL xa = a > L.start ? (REAL)adv[a - 1] : 0, xb = (REAL)adv[b - 1];
+            REAL bw = lw > 0 ? lw : L.width + 2 * pad;
+            REAL off = lw > 0 ? (fmt->align == 1 ? (bw - L.width) / 2 - pad : fmt->align == 2 ? bw - L.width - 2 * pad : 0)
+                              : (fmt->align == 1 ? -bw / 2 : fmt->align == 2 ? -bw : 0);
+            REAL x = lx + pad + off;
+            REAL top = y0 + lineh * li;
+            t = rn_combine(t, rn_rect((x + xa) / sx, top / sy, (xb - xa) / sx, lineh / sy), CombineModeUnion);
+        }
+        if (regions[r]) regions[r]->t = t;
+    }
+    return Ok;
+}
+
+/* ================================================================== driver strings */
+enum { DriverStringOptionsCmapLookup = 1, DriverStringOptionsVertical = 2, DriverStringOptionsRealizedAdvance = 4 };
+static WINAPI GpStatus tt_GdipMeasureDriverString(GpGraphics *g, const WORD *text, INT n, const GpFont *font, const GpPointF *pos,
+                                                  INT flags, const GpMatrix *m, GpRectF *box)
+{
+    if (!g || !text || !font || !pos || !box) return InvalidParameter;
+    if (n == -1) { n = 0; while (text[n]) n++; }
+    if (n < 0 || (flags & ~7)) return InvalidParameter;
+    if (flags & DriverStringOptionsVertical) return NotImplemented;   /* Windows: unsupported too */
+    GP_LOCK(g);
+    REAL sx, sy, em = em_px(g, font, &sx, &sy);
+    FontDC fd(font->family.name, em, font->style);
+    if (!fd.ok()) return OutOfMemory;
+    TEXTMETRICW_ tm = {};
+    gdi().GetTextMetricsW(fd.dc, &tm);
+    REAL minx = 1e30f, maxx = -1e30f, miny = 1e30f, maxy = -1e30f;
+    REAL x = pos[0].X * sx, y = pos[0].Y * sy;
+    for (INT i = 0; i < n; i++) {
+        SIZE_ sz{};
+        int fit = 0, a = 0;
+        if (flags & DriverStringOptionsCmapLookup) gdi().GetTextExtentExPointW(fd.dc, (const WCHAR *)text + i, 1, 0, &fit, &a, &sz);
+        else gdi().GetTextExtentExPointI(fd.dc, text + i, 1, 0, &fit, &a, &sz);
+        if (!(flags & DriverStringOptionsRealizedAdvance) || i == 0) { x = pos[i].X * sx; y = pos[i].Y * sy; }
+        minx = std::min(minx, x); maxx = std::max(maxx, x + sz.cx);
+        miny = std::min(miny, y - tm.tmAscent); maxy = std::max(maxy, y + tm.tmDescent);
+        x += sz.cx;
+    }
+    if (!n) { *box = GpRectF{ 0, 0, 0, 0 }; return Ok; }
+    GpRectF r{ minx / sx, miny / sy, (maxx - minx) / sx, (maxy - miny) / sy };
+    if (m && !is_identity(*m)) {
+        GpPointF c[4] = { xf(*m, r.X, r.Y), xf(*m, r.X + r.Width, r.Y), xf(*m, r.X, r.Y + r.Height), xf(*m, r.X + r.Width, r.Y + r.Height) };
+        REAL x0 = std::min({ c[0].X, c[1].X, c[2].X, c[3].X }), x1 = std::max({ c[0].X, c[1].X, c[2].X, c[3].X });
+        REAL y0 = std::min({ c[0].Y, c[1].Y, c[2].Y, c[3].Y }), y1 = std::max({ c[0].Y, c[1].Y, c[2].Y, c[3].Y });
+        r = GpRectF{ x0, y0, x1 - x0, y1 - y0 };
+    }
+    *box = r;
+    return Ok;
+}
+
+/* ================================================================== text outlines */
+namespace {
+/* a glyph's outline (GGO_NATIVE at the reference size) appended to the path at (ox, baseline oy), scaled by k */
+void glyph_path(HDC dc, UINT ch, REAL ox, REAL oy, REAL k, GpPath &p)
+{
+    MAT2_ id = { 0x10000, 0, 0, 0x10000 };
+    GLYPHMETRICS_ gm;
+    DWORD sz = gdi().GetGlyphOutlineW(dc, ch, 2 /* GGO_NATIVE */ | 0x100 /* GGO_UNHINTED */, &gm, 0, nullptr, &id);
+    if (sz == 0xffffffff || !sz) return;
+    std::vector<BYTE> buf(sz);
+    if (gdi().GetGlyphOutlineW(dc, ch, 2 | 0x100, &gm, sz, buf.data(), &id) == 0xffffffff) return;
+    auto fx = [](const BYTE *q) { int32_t v; memcpy(&v, q, 4); return v / 65536.f; };
+    auto pt = [&](const BYTE *q) { return GpPointF{ ox + fx(q) * k, oy - fx(q + 4) * k }; };
+    size_t o = 0;
+    while (o + 16 <= sz) {   /* TTPOLYGONHEADER: cb, dwType, pfxStart */
+        DWORD cb; memcpy(&cb, &buf[o], 4);
+        if (cb < 16 || o + cb > sz) break;
+        GpPointF start = pt(&buf[o + 8]);
+        p.pts.push_back(start); p.types.push_back(PathPointTypeStart);
+        GpPointF cur = start;
+        size_t c = o + 16;
+        while (c + 4 <= o + cb) {
+            WORD type, cpfx; memcpy(&type, &buf[c], 2); memcpy(&cpfx, &buf[c + 2], 2);
+            const BYTE *q = &buf[c + 4];
+            if (c + 4 + 8 * (size_t)cpfx > o + cb) break;
+            if (type == 1 /* TT_PRIM_LINE */) {
+                for (WORD i = 0; i < cpfx; i++) { cur = pt(q + 8 * i); p.pts.push_back(cur); p.types.push_back(PathPointTypeLine); }
+            } else if (type == 2 /* TT_PRIM_QSPLINE */) {
+                for (WORD i = 0; i + 1 < cpfx; i++) {
+                    GpPointF ctl = pt(q + 8 * i), nxt = pt(q + 8 * (i + 1));
+                    GpPointF end = i + 2 < cpfx ? GpPointF{ (ctl.X + nxt.X) / 2, (ctl.Y + nxt.Y) / 2 } : nxt;
+                    /* a quadratic as a cubic */
+                    p.pts.push_back(GpPointF{ cur.X + 2.f / 3 * (ctl.X - cur.X), cur.Y + 2.f / 3 * (ctl.Y - cur.Y) });
+                    p.pts.push_back(GpPointF{ end.X + 2.f / 3 * (ctl.X - end.X), end.Y + 2.f / 3 * (ctl.Y - end.Y) });
+                    p.pts.push_back(end);
+                    for (int k3 = 0; k3 < 3; k3++) p.types.push_back(PathPointTypeBezier);
+                    cur = end;
+                }
+            } else if (type == 3 /* TT_PRIM_CSPLINE */) {
+                for (WORD i = 0; i + 2 < cpfx; i += 3) {
+                    for (int k3 = 0; k3 < 3; k3++) { p.pts.push_back(pt(q + 8 * (i + k3))); p.types.push_back(PathPointTypeBezier); }
+                    cur = p.pts.back();
+                }
+            }
+            c += 4 + 8 * (size_t)cpfx;
+        }
+        p.types.back() |= PathPointTypeCloseSubpath;
+        o += cb;
+    }
+}
+}
+static WINAPI GpStatus tt_GdipAddPathString(GpPath *path, const WCHAR *s, INT n, const GpFontFamily *fam, INT style, REAL em,
+                                            const GpRectF *rect, const GpStringFormat *fmt)
+{
+    if (!path || !s || !fam || !rect) return InvalidParameter;
+    if (n == -1) { n = 0; while (s[n]) n++; }
+    if (n < 0) return InvalidParameter;
+    if (!n) return Ok;
+    const REAL ref = 1024;   /* outlines at a 1024 pixel em, scaled to em world units */
+    FontDC fd(fam->name, ref, style);
+    if (!fd.ok()) return OutOfMemory;
+    TEXTMETRICW_ tm = {};
+    gdi().GetTextMetricsW(fd.dc, &tm);
+    REAL k = em / ref, pad = fmt && fmt->typographic ? 0 : em / 6;
+    std::vector<Line> lines;
+    std::vector<int> adv;
+    REAL avail = rect->Width > 0 ? (rect->Width - 2 * pad) / k : 0;
+    break_lines(fd.dc, s, n, std::max(avail, 1.f), rect->Width > 0 && !(fmt && (fmt->flags & 0x1000)), lines, adv);
+    REAL lineh = tm.tmHeight * k, total = lineh * lines.size();
+    INT la = fmt ? fmt->line_align : 0, al = fmt ? fmt->align : 0;
+    REAL y0 = rect->Height > 0 ? rect->Y + (la == 1 ? (rect->Height - total) / 2 : la == 2 ? rect->Height - total : 0) : rect->Y;
+    path->newfig = true;
+    for (size_t li = 0; li < lines.size(); li++) {
+        const Line &L = lines[li];
+        REAL lwid = L.width * k;
+        REAL x = rect->X + pad + (rect->Width > 0 ? (al == 1 ? (rect->Width - 2 * pad - lwid) / 2 : al == 2 ? rect->Width - 2 * pad - lwid : 0) : 0);
+        REAL base = y0 + lineh * li + tm.tmAscent * k;
+        for (INT i = L.start; i < L.start + L.len; i++) {
+            REAL cx = x + (i > L.start ? adv[i - 1] : 0) * k;
+            if (s[i] != ' ' && s[i] != '\t' && s[i] != '\n') glyph_path(fd.dc, s[i], cx, base, k, *path);
+        }
+    }
+    path->newfig = true;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipAddPathStringI(GpPath *path, const WCHAR *s, INT n, const GpFontFamily *fam, INT style, REAL em,
+                                             const GpRect *rect, const GpStringFormat *fmt)
+{
+    if (!rect) return InvalidParameter;
+    GpRectF r{ (REAL)rect->X, (REAL)rect->Y, (REAL)rect->Width, (REAL)rect->Height };
+    return tt_GdipAddPathString(path, s, n, fam, style, em, &r, fmt);
+}
+
+TT_EXPORTS("gdiplus", gdiplus_text,
+    TT_X(GdipNewInstalledFontCollection), TT_X(GdipNewPrivateFontCollection), TT_X(GdipDeletePrivateFontCollection),
+    TT_X(GdipPrivateAddFontFile), TT_X(GdipPrivateAddMemoryFont), TT_X(GdipGetFontCollectionFamilyCount),
+    TT_X(GdipGetFontCollectionFamilyList), TT_X(GdipGetEmHeight), TT_X(GdipGetCellAscent), TT_X(GdipGetCellDescent),
+    TT_X(GdipGetLineSpacing), TT_X(GdipIsStyleAvailable), TT_X(GdipGetFontHeightGivenDPI), TT_X(GdipGetLogFontA),
+    TT_X(GdipSetStringFormatDigitSubstitution), TT_X(GdipGetStringFormatDigitSubstitution), TT_X(GdipSetStringFormatTabStops),
+    TT_X(GdipGetStringFormatTabStopCount), TT_X(GdipGetStringFormatTabStops), TT_X(GdipSetStringFormatMeasurableCharacterRanges),
+    TT_X(GdipGetStringFormatMeasurableCharacterRangeCount), TT_X(GdipMeasureCharacterRanges), TT_X(GdipMeasureDriverString),
+    TT_X(GdipAddPathString), TT_X(GdipAddPathStringI))

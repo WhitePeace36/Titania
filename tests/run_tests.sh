@@ -576,7 +576,8 @@ DW_HB=0; PATH=$PATH:/sbin:/usr/sbin ldconfig -p 2>/dev/null | grep -qF "$hb_pat"
 run "dwrite (system collection, names, matching, faces, tables, loaders, outlines, rasterization, GDI interop, text analyzer, shaping, typography, layouts)" "DWRITE OK" env TITANIA_STRICT=1 TITANIA_TEST_HARFBUZZ=$DW_HB ../titania dwrite.exe
 run "dwrite without HarfBuzz (the cmap shaper)" "DWRITE OK" env TITANIA_STRICT=1 TITANIA_DWRITE_NO_HARFBUZZ=1 ../titania dwrite.exe
 run "wic (windowscodecs: factory, streams, palettes, bitmaps, converter exactness, scaler/clipper/flip, PNG/BMP/JPEG round trips, GIF/ICO/TIFF/DDS, metadata queries, component infos)" "WIC OK" env TITANIA_STRICT=1 ../titania wic.exe
-run "gdiplus (startup, PNG/BMP/JPEG decode from strict streams and files, LockBits, drawing to bitmaps and DIB HDCs, text, codecs, save round trips, NotImplemented stubs)" "GDIPLUS OK" env TITANIA_GDIPLUS=builtin ../titania gdiplus.exe
+run "gdiplus (startup, PNG/BMP/JPEG decode from strict streams and files, LockBits, drawing to bitmaps and DIB HDCs, text, codecs, save round trips, NotImplemented where Windows has it)" "GDIPLUS OK" env TITANIA_GDIPLUS=builtin ../titania gdiplus.exe
+run "gdiplusext (all 630 exports by name and ordinal, property items, RotateFlip, effects, gradients, pens, containers, image attributes, fonts, string formats, metafiles)" "GDIPLUSEXT OK" env TITANIA_GDIPLUS=builtin ../titania gdiplusext.exe
 run "gdiplus order: Wine's/Proton's PE gdiplus first (TITANIA_WINE_DLLS)" "GDIPLUS ORDER 42" env TITANIA_WINE_DLLS="$PWD/$T/gdiplus_wine" ../titania gdiplus_order.exe
 run "gdiplus order: TITANIA_GDIPLUS=builtin forces the builtin" "GDIPLUS ORDER 0" env TITANIA_GDIPLUS=builtin TITANIA_WINE_DLLS="$PWD/$T/gdiplus_wine" ../titania gdiplus_order.exe
 run "gdiplus order: the builtin without a Wine gdiplus" "GDIPLUS ORDER 0" env TITANIA_WINE_DLLS="$PWD/$T/gdiplus_none" ../titania gdiplus_order.exe

@@ -402,8 +402,11 @@ public:
     }
 };
 
+/* Titania-internal: the encoded bytes behind one of Titania's decoders (GDI+ reads the JPEG quantisation tables) */
+TT_GUID(IID_TitaniaDecoderSelf, 0x7d3c1f52, 0x8a41, 0x4b0e, 0x9a, 0x61, 0x2f, 0x5e, 0x0c, 0x93, 0x44, 0xd1);
 HRESULT WINAPI Decoder::QueryInterface(const GUID &iid, void **o)
 {
+    if (o && iid == IID_TitaniaDecoderSelf) { *o = this; return S_OK; }   /* no reference: see wic_decoder_bytes */
     if (o && iid == IID_IWICMetadataBlockReader && init) {
         std::vector<IWICMetadataReader_ *> blocks;
         if (be->decoder_meta(blocks)) { *o = wic_block_reader(this, *codec->container, std::move(blocks)); return S_OK; }
@@ -1546,4 +1549,12 @@ HRESULT wic_create_component_info(const GUID &clsid, IWICComponentInfo_ **out)
     if (clsid == CLSID_WICDefaultFormatConverter) { *out = new ConverterInfo(); return S_OK; }
     if (const wic_pf *pf = wic_pf_find(clsid)) if (pf->bpp) { *out = new PixelFormatInfo(pf); return S_OK; }
     return WINCODEC_ERR_COMPONENTNOTFOUND;
+}
+
+std::shared_ptr<wic_bytes> wic_decoder_bytes(IWICBitmapDecoder_ *d)
+{
+    void *self = nullptr;
+    if (!d || d->QueryInterface(IID_TitaniaDecoderSelf, &self) != S_OK || !self) return nullptr;
+    Decoder *dec = (Decoder *)self;
+    return dec->init && dec->be ? dec->be->data : nullptr;
 }

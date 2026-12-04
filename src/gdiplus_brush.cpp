@@ -1,0 +1,658 @@
+/*
+ * GDI+ brushes, pens and matrices beyond the basics in src/gdiplus_draw.cpp: linear gradient blends, preset colours,
+ * gamma and transforms; path gradient brushes; pen transforms, compound arrays and alignment; matrix helpers and
+ * Graphics coordinate spaces; ImageAttributes (colour keys, remap tables, colour matrices, gamma, thresholds, output
+ * channels, no-op); graphics containers.
+ *
+ * Status codes follow Windows as Wine's tests record them (brush.c, pen.c, matrix.c, graphics.c, image.c).
+ */
+#include "gdiplus_draw.h"
+
+using namespace gp;
+
+namespace {
+GpMatrix translation(REAL x, REAL y) { GpMatrix t; t.m[4] = x; t.m[5] = y; return t; }
+GpMatrix scaling(REAL x, REAL y) { GpMatrix t; t.m[0] = x; t.m[3] = y; return t; }
+GpMatrix rotation(REAL deg)
+{
+    GpMatrix t;
+    double r = deg * M_PI / 180, c = cos(r), s = sin(r);
+    if (fabs(c) < 1e-7) c = 0;
+    if (fabs(s) < 1e-7) s = 0;
+    t.m[0] = (REAL)c; t.m[1] = (REAL)s; t.m[2] = (REAL)-s; t.m[3] = (REAL)c;
+    return t;
+}
+bool order_ok(INT o) { return o == MatrixOrderPrepend || o == MatrixOrderAppend; }
+bool is_line(const GpBrush *b) { return b && b->type == BrushTypeLinearGradient; }
+bool is_path(const GpBrush *b) { return b && b->type == BrushTypePathGradient; }
+INT round_i(REAL v) { return to_int(floor((double)v + 0.5)); }
+
+/* Blend: one point, or positions from 0 to 1 */
+GpStatus set_blend(GpBrush *b, const REAL *f, const REAL *p, INT n)
+{
+    if (!f || !p || n <= 0 || (n >= 2 && (p[0] != 0 || p[n - 1] != 1))) return InvalidParameter;
+    b->blend_f.assign(f, f + n); b->blend_p.assign(p, p + n);
+    return Ok;
+}
+GpStatus get_blend(const GpBrush *b, REAL *f, REAL *p, INT n)
+{
+    if (!f || !p || n <= 0) return InvalidParameter;
+    if ((size_t)n < b->blend_f.size()) return InsufficientBuffer;
+    memcpy(f, b->blend_f.data(), b->blend_f.size() * sizeof(REAL));
+    memcpy(p, b->blend_p.data(), b->blend_p.size() * sizeof(REAL));
+    return Ok;
+}
+/* a bell curve of 33 points peaking at focus (Windows' SetSigmaBellShape) */
+GpStatus sigma_blend(GpBrush *b, REAL focus, REAL scale)
+{
+    if (!(focus >= 0 && focus <= 1 && scale >= 0 && scale <= 1)) return InvalidParameter;
+    REAL f[33], p[33];
+    int n = 0;
+    const int prec = 16;
+    double range = 2.0 / sqrt(2.0), lo = erf(-range), k = scale / (-2.0 * lo);
+    if (focus != 0) {
+        p[0] = 0; f[0] = 0;
+        for (int i = 1; i < prec; i++) { p[i] = focus * i / prec; f[i] = (REAL)(k * (erf(2 * range * i / prec - range) - lo)); }
+        n += prec;
+    }
+    p[n] = focus; f[n] = scale; n++;
+    if (focus != 1) {
+        for (int i = 1; i < prec; i++) { p[i + n - 1] = focus + (1 - focus) * i / prec; f[i + n - 1] = (REAL)(k * (erf(range - 2 * range * i / prec) - lo)); }
+        n += prec;
+        p[n - 1] = 1; f[n - 1] = 0;
+    }
+    return set_blend(b, f, p, n);
+}
+/* a triangle: 0 at the ends, scale at focus */
+GpStatus linear_blend(GpBrush *b, REAL focus, REAL scale)
+{
+    if (!(focus >= 0 && focus <= 1 && scale >= 0 && scale <= 1)) return InvalidParameter;
+    REAL f[3], p[3];
+    int n = 0;
+    if (focus != 0) { f[n] = 0; p[n] = 0; n++; }
+    f[n] = scale; p[n] = focus; n++;
+    if (focus != 1) { f[n] = 0; p[n] = 1; n++; }
+    return set_blend(b, f, p, n);
+}
+GpStatus set_preset(GpBrush *b, const ARGB *c, const REAL *p, INT n)
+{
+    if (!c || !p || n < 2 || p[0] != 0 || p[n - 1] != 1) return InvalidParameter;
+    b->preset_c.assign(c, c + n); b->preset_p.assign(p, p + n);
+    return Ok;
+}
+GpStatus get_preset(const GpBrush *b, ARGB *c, REAL *p, INT n)
+{
+    if (n < 0) return OutOfMemory;   /* Windows */
+    if (!c || !p || n < 2) return InvalidParameter;
+    if (b->preset_c.empty()) return GenericError;
+    if ((size_t)n != b->preset_c.size()) return InvalidParameter;
+    memcpy(c, b->preset_c.data(), n * sizeof(ARGB));
+    memcpy(p, b->preset_p.data(), n * sizeof(REAL));
+    return Ok;
+}
+GpStatus xform_op(GpMatrix &m, const GpMatrix &op, INT order)
+{
+    if (!order_ok(order)) return InvalidParameter;
+    apply(m, op, order);
+    return Ok;
+}
+}
+
+/* ================================================================== linear gradients */
+static WINAPI GpStatus tt_GdipGetLineRect(GpBrush *b, GpRectF *r) { if (!is_line(b) || !r) return InvalidParameter; *r = b->rect; return Ok; }
+static WINAPI GpStatus tt_GdipGetLineRectI(GpBrush *b, GpRect *r)
+{
+    if (!is_line(b) || !r) return InvalidParameter;
+    *r = GpRect{ round_i(b->rect.X), round_i(b->rect.Y), round_i(b->rect.Width), round_i(b->rect.Height) };
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipSetLineBlend(GpBrush *b, const REAL *f, const REAL *p, INT n) { return is_line(b) ? set_blend(b, f, p, n) : InvalidParameter; }
+static WINAPI GpStatus tt_GdipGetLineBlend(GpBrush *b, REAL *f, REAL *p, INT n) { return is_line(b) ? get_blend(b, f, p, n) : InvalidParameter; }
+static WINAPI GpStatus tt_GdipGetLineBlendCount(GpBrush *b, INT *n) { if (!is_line(b) || !n) return InvalidParameter; *n = (INT)b->blend_f.size(); return Ok; }
+static WINAPI GpStatus tt_GdipSetLineSigmaBlend(GpBrush *b, REAL focus, REAL scale) { return is_line(b) ? sigma_blend(b, focus, scale) : InvalidParameter; }
+static WINAPI GpStatus tt_GdipSetLineLinearBlend(GpBrush *b, REAL focus, REAL scale) { return is_line(b) ? linear_blend(b, focus, scale) : InvalidParameter; }
+static WINAPI GpStatus tt_GdipSetLinePresetBlend(GpBrush *b, const ARGB *c, const REAL *p, INT n) { return is_line(b) ? set_preset(b, c, p, n) : InvalidParameter; }
+static WINAPI GpStatus tt_GdipGetLinePresetBlend(GpBrush *b, ARGB *c, REAL *p, INT n) { if (n < 0) return OutOfMemory; return is_line(b) ? get_preset(b, c, p, n) : InvalidParameter; }
+static WINAPI GpStatus tt_GdipGetLinePresetBlendCount(GpBrush *b, INT *n) { if (!is_line(b) || !n) return InvalidParameter; *n = (INT)b->preset_c.size(); return Ok; }
+static WINAPI GpStatus tt_GdipSetLineGammaCorrection(GpBrush *b, BOOL on) { if (!is_line(b)) return InvalidParameter; b->gamma = on != 0; return Ok; }
+static WINAPI GpStatus tt_GdipGetLineGammaCorrection(GpBrush *b, BOOL *on) { if (!is_line(b) || !on) return InvalidParameter; *on = b->gamma; return Ok; }
+static WINAPI GpStatus tt_GdipSetLineWrapMode(GpBrush *b, INT w) { if (!is_line(b) || w < WrapModeTile || w >= WrapModeClamp) return InvalidParameter; b->wrap = w; return Ok; }
+static WINAPI GpStatus tt_GdipGetLineWrapMode(GpBrush *b, INT *w) { if (!is_line(b) || !w) return InvalidParameter; *w = b->wrap; return Ok; }
+static WINAPI GpStatus tt_GdipSetLineTransform(GpBrush *b, const GpMatrix *m)
+{
+    if (!is_line(b) || !m) return InvalidParameter;
+    GpMatrix inv;
+    if (!invert(*m, inv)) return InvalidParameter;   /* Windows: a gradient needs an invertible transform */
+    b->xform = *m;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetLineTransform(GpBrush *b, GpMatrix *m) { if (!is_line(b) || !m) return InvalidParameter; *m = b->xform; return Ok; }
+static WINAPI GpStatus tt_GdipResetLineTransform(GpBrush *b) { if (!is_line(b)) return InvalidParameter; b->xform = GpMatrix(); return Ok; }
+static WINAPI GpStatus tt_GdipMultiplyLineTransform(GpBrush *b, const GpMatrix *m, INT order)
+{
+    if (!is_line(b)) return InvalidParameter;
+    if (!m) return Ok;   /* Windows: a NULL matrix multiplies by nothing */
+    return xform_op(b->xform, *m, order);
+}
+static WINAPI GpStatus tt_GdipTranslateLineTransform(GpBrush *b, REAL x, REAL y, INT order) { return is_line(b) ? xform_op(b->xform, translation(x, y), order) : InvalidParameter; }
+static WINAPI GpStatus tt_GdipScaleLineTransform(GpBrush *b, REAL x, REAL y, INT order) { return is_line(b) ? xform_op(b->xform, scaling(x, y), order) : InvalidParameter; }
+static WINAPI GpStatus tt_GdipRotateLineTransform(GpBrush *b, REAL a, INT order) { return is_line(b) ? xform_op(b->xform, rotation(a), order) : InvalidParameter; }
+
+/* ================================================================== path gradients */
+static GpStatus new_path_gradient(const GpPath &p, ARGB center, INT wrap, GpBrush **out)
+{
+    std::vector<Poly> figs;
+    flatten(p, GpMatrix(), FlatnessDefault, figs, nullptr);
+    auto poly = std::make_shared<std::vector<GpPointF>>();
+    for (const Poly &f : figs) poly->insert(poly->end(), f.begin(), f.end());
+    if (p.pts.size() < 2 || poly->size() < 2) return OutOfMemory;   /* Windows */
+    GpBrush *b = new GpBrush();
+    b->type = BrushTypePathGradient; b->color = center; b->wrap = wrap;
+    b->pg_poly = poly; b->pg_points = (INT)p.pts.size();
+    double sx = 0, sy = 0;
+    for (const GpPointF &q : p.pts) { sx += q.X; sy += q.Y; }
+    b->center = GpPointF{ (REAL)(sx / p.pts.size()), (REAL)(sy / p.pts.size()) };
+    path_bounds(p, nullptr, &b->rect);
+    *out = b;
+    return Ok;
+}
+static GpStatus path_from_points(const GpPointF *pts, INT n, INT wrap, GpBrush **out)
+{
+    GpPath p;
+    for (INT i = 0; i < n; i++) { p.pts.push_back(pts[i]); p.types.push_back(i ? PathPointTypeLine : PathPointTypeStart); }
+    return new_path_gradient(p, 0xff000000, wrap, out);
+}
+static WINAPI GpStatus tt_GdipCreatePathGradient(const GpPointF *pts, INT n, INT wrap, GpBrush **out)
+{
+    if (!out) return InvalidParameter;
+    if (!pts || n <= 0) return OutOfMemory;
+    if (wrap < WrapModeTile || wrap > WrapModeClamp) return InvalidParameter;
+    return path_from_points(pts, n, wrap, out);
+}
+static WINAPI GpStatus tt_GdipCreatePathGradientI(const GpPoint *pts, INT n, INT wrap, GpBrush **out)
+{
+    if (!out) return InvalidParameter;
+    if (!pts || n <= 0) return OutOfMemory;
+    if (wrap < WrapModeTile || wrap > WrapModeClamp) return InvalidParameter;
+    std::vector<GpPointF> f(n);
+    for (INT i = 0; i < n; i++) f[i] = GpPointF{ (REAL)pts[i].X, (REAL)pts[i].Y };
+    return path_from_points(f.data(), n, wrap, out);
+}
+static WINAPI GpStatus tt_GdipCreatePathGradientFromPath(const GpPath *p, GpBrush **out)
+{
+    if (!out) return InvalidParameter;
+    if (!p) return OutOfMemory;
+    return new_path_gradient(*p, 0xffffffff, WrapModeClamp, out);
+}
+static WINAPI GpStatus tt_GdipGetPathGradientCenterColor(GpBrush *b, ARGB *c) { if (!is_path(b) || !c) return InvalidParameter; *c = b->color; return Ok; }
+static WINAPI GpStatus tt_GdipSetPathGradientCenterColor(GpBrush *b, ARGB c) { if (!is_path(b)) return InvalidParameter; b->color = c; return Ok; }
+static WINAPI GpStatus tt_GdipGetPathGradientCenterPoint(GpBrush *b, GpPointF *p) { if (!is_path(b) || !p) return InvalidParameter; *p = b->center; return Ok; }
+static WINAPI GpStatus tt_GdipGetPathGradientCenterPointI(GpBrush *b, GpPoint *p)
+{
+    if (!p || !is_path(b)) return InvalidParameter;
+    *p = GpPoint{ round_i(b->center.X), round_i(b->center.Y) };
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipSetPathGradientCenterPoint(GpBrush *b, const GpPointF *p) { if (!is_path(b) || !p) return InvalidParameter; b->center = *p; return Ok; }
+static WINAPI GpStatus tt_GdipSetPathGradientCenterPointI(GpBrush *b, const GpPoint *p)
+{
+    if (!p) return InvalidParameter;
+    GpPointF f{ (REAL)p->X, (REAL)p->Y };
+    return tt_GdipSetPathGradientCenterPoint(b, &f);
+}
+static WINAPI GpStatus tt_GdipGetPathGradientFocusScales(GpBrush *b, REAL *x, REAL *y) { if (!is_path(b) || !x || !y) return InvalidParameter; *x = b->focus_x; *y = b->focus_y; return Ok; }
+static WINAPI GpStatus tt_GdipSetPathGradientFocusScales(GpBrush *b, REAL x, REAL y) { if (!is_path(b)) return InvalidParameter; b->focus_x = x; b->focus_y = y; return Ok; }
+static WINAPI GpStatus tt_GdipGetPathGradientGammaCorrection(GpBrush *b, BOOL *on) { if (!is_path(b) || !on) return InvalidParameter; *on = b->gamma; return Ok; }
+static WINAPI GpStatus tt_GdipSetPathGradientGammaCorrection(GpBrush *b, BOOL on) { if (!is_path(b)) return InvalidParameter; b->gamma = on != 0; return Ok; }
+/* Windows itself implements neither (GdipGetPathGradientPath / GdipSetPathGradientPath: NotImplemented, any argument) */
+static WINAPI GpStatus tt_GdipGetPathGradientPath(GpBrush *, GpPath *) { return NotImplemented; }
+static WINAPI GpStatus tt_GdipSetPathGradientPath(GpBrush *, const GpPath *) { return NotImplemented; }
+static WINAPI GpStatus tt_GdipGetPathGradientPointCount(GpBrush *b, INT *n) { if (!is_path(b) || !n) return InvalidParameter; *n = b->pg_points; return Ok; }
+static WINAPI GpStatus tt_GdipGetPathGradientRect(GpBrush *b, GpRectF *r) { if (!is_path(b) || !r) return InvalidParameter; *r = b->rect; return Ok; }
+static WINAPI GpStatus tt_GdipGetPathGradientRectI(GpBrush *b, GpRect *r)
+{
+    if (!r || !is_path(b)) return InvalidParameter;
+    *r = GpRect{ round_i(b->rect.X), round_i(b->rect.Y), round_i(b->rect.Width), round_i(b->rect.Height) };
+    return Ok;
+}
+/* the count is the path's points (Windows), the colours fill up with the last one */
+static WINAPI GpStatus tt_GdipGetPathGradientSurroundColorCount(GpBrush *b, INT *n) { if (!is_path(b) || !n) return InvalidParameter; *n = b->pg_points; return Ok; }
+static WINAPI GpStatus tt_GdipGetPathGradientSurroundColorsWithCount(GpBrush *b, ARGB *c, INT *n)
+{
+    if (!is_path(b) || !c || !n || *n < b->pg_points) return InvalidParameter;
+    for (INT i = 0; i < b->pg_points; i++) c[i] = b->surround[std::min((size_t)i, b->surround.size() - 1)];
+    *n = (INT)b->surround.size();
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipSetPathGradientSurroundColorsWithCount(GpBrush *b, const ARGB *c, INT *n)
+{
+    if (!is_path(b) || !c || !n || *n <= 0 || *n > b->pg_points) return InvalidParameter;
+    INT k = *n;
+    /* Windows keeps one colour when all are the same */
+    bool same = true;
+    for (INT i = 1; i < k; i++) if (c[i] != c[0]) same = false;
+    b->surround.assign(c, c + (same ? 1 : k));
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetPathGradientWrapMode(GpBrush *b, INT *w) { if (!is_path(b) || !w) return InvalidParameter; *w = b->wrap; return Ok; }
+static WINAPI GpStatus tt_GdipSetPathGradientWrapMode(GpBrush *b, INT w) { if (!is_path(b) || w < WrapModeTile || w > WrapModeClamp) return InvalidParameter; b->wrap = w; return Ok; }
+static WINAPI GpStatus tt_GdipSetPathGradientBlend(GpBrush *b, const REAL *f, const REAL *p, INT n) { return is_path(b) ? set_blend(b, f, p, n) : InvalidParameter; }
+static WINAPI GpStatus tt_GdipGetPathGradientBlend(GpBrush *b, REAL *f, REAL *p, INT n) { return is_path(b) ? get_blend(b, f, p, n) : InvalidParameter; }
+static WINAPI GpStatus tt_GdipGetPathGradientBlendCount(GpBrush *b, INT *n) { if (!is_path(b) || !n) return InvalidParameter; *n = (INT)b->blend_f.size(); return Ok; }
+static WINAPI GpStatus tt_GdipSetPathGradientSigmaBlend(GpBrush *b, REAL focus, REAL scale) { return is_path(b) ? sigma_blend(b, focus, scale) : InvalidParameter; }
+static WINAPI GpStatus tt_GdipSetPathGradientLinearBlend(GpBrush *b, REAL focus, REAL scale) { return is_path(b) ? linear_blend(b, focus, scale) : InvalidParameter; }
+static WINAPI GpStatus tt_GdipSetPathGradientPresetBlend(GpBrush *b, const ARGB *c, const REAL *p, INT n) { return is_path(b) ? set_preset(b, c, p, n) : InvalidParameter; }
+static WINAPI GpStatus tt_GdipGetPathGradientPresetBlend(GpBrush *b, ARGB *c, REAL *p, INT n) { if (n < 0) return OutOfMemory; return is_path(b) ? get_preset(b, c, p, n) : InvalidParameter; }
+static WINAPI GpStatus tt_GdipGetPathGradientPresetBlendCount(GpBrush *b, INT *n) { if (!is_path(b) || !n) return InvalidParameter; *n = (INT)b->preset_c.size(); return Ok; }
+static WINAPI GpStatus tt_GdipGetPathGradientTransform(GpBrush *b, GpMatrix *m) { if (!is_path(b) || !m) return InvalidParameter; *m = b->xform; return Ok; }
+static WINAPI GpStatus tt_GdipSetPathGradientTransform(GpBrush *b, const GpMatrix *m) { if (!is_path(b) || !m) return InvalidParameter; b->xform = *m; return Ok; }
+static WINAPI GpStatus tt_GdipResetPathGradientTransform(GpBrush *b) { if (!is_path(b)) return InvalidParameter; b->xform = GpMatrix(); return Ok; }
+static WINAPI GpStatus tt_GdipMultiplyPathGradientTransform(GpBrush *b, const GpMatrix *m, INT order)
+{
+    if (!is_path(b)) return InvalidParameter;
+    if (!m) return Ok;
+    return xform_op(b->xform, *m, order);
+}
+static WINAPI GpStatus tt_GdipTranslatePathGradientTransform(GpBrush *b, REAL x, REAL y, INT order) { return is_path(b) ? xform_op(b->xform, translation(x, y), order) : InvalidParameter; }
+static WINAPI GpStatus tt_GdipScalePathGradientTransform(GpBrush *b, REAL x, REAL y, INT order) { return is_path(b) ? xform_op(b->xform, scaling(x, y), order) : InvalidParameter; }
+static WINAPI GpStatus tt_GdipRotatePathGradientTransform(GpBrush *b, REAL a, INT order) { return is_path(b) ? xform_op(b->xform, rotation(a), order) : InvalidParameter; }
+
+/* ================================================================== pens */
+static WINAPI GpStatus tt_GdipSetPenUnit(GpPen *p, INT u)
+{
+    if (!p || u < UnitWorld || u > UnitMillimeter || u == UnitDisplay) return InvalidParameter;
+    p->unit = u;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipSetPenMode(GpPen *p, INT mode)
+{
+    if (!p || mode < 0 || mode > 1) return InvalidParameter;
+    p->align = mode;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetPenMode(GpPen *p, INT *mode) { if (!p || !mode) return InvalidParameter; *mode = p->align; return Ok; }
+static WINAPI GpStatus tt_GdipSetPenTransform(GpPen *p, const GpMatrix *m)
+{
+    if (!p || !m) return InvalidParameter;
+    GpMatrix inv;
+    if (!invert(*m, inv)) return InvalidParameter;
+    p->xform = *m;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetPenTransform(GpPen *p, GpMatrix *m) { if (!p || !m) return InvalidParameter; *m = p->xform; return Ok; }
+static WINAPI GpStatus tt_GdipResetPenTransform(GpPen *p) { if (!p) return InvalidParameter; p->xform = GpMatrix(); return Ok; }
+static WINAPI GpStatus tt_GdipMultiplyPenTransform(GpPen *p, const GpMatrix *m, INT order)
+{
+    if (!p) return InvalidParameter;
+    if (!m) return Ok;
+    return xform_op(p->xform, *m, order);
+}
+static WINAPI GpStatus tt_GdipTranslatePenTransform(GpPen *p, REAL x, REAL y, INT order) { return p ? xform_op(p->xform, translation(x, y), order) : InvalidParameter; }
+static WINAPI GpStatus tt_GdipScalePenTransform(GpPen *p, REAL x, REAL y, INT order) { return p ? xform_op(p->xform, scaling(x, y), order) : InvalidParameter; }
+static WINAPI GpStatus tt_GdipRotatePenTransform(GpPen *p, REAL a, INT order) { return p ? xform_op(p->xform, rotation(a), order) : InvalidParameter; }
+static WINAPI GpStatus tt_GdipSetPenCompoundArray(GpPen *p, const REAL *a, INT n)
+{
+    if (!p || !a || n < 2 || (n & 1)) return InvalidParameter;
+    for (INT i = 0; i < n; i++)
+        if (!(a[i] >= 0 && a[i] <= 1) || (i && a[i] < a[i - 1])) return InvalidParameter;
+    p->compound.assign(a, a + n);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetPenCompoundCount(GpPen *p, INT *n) { if (!p || !n) return InvalidParameter; *n = (INT)p->compound.size(); return Ok; }
+static WINAPI GpStatus tt_GdipGetPenCompoundArray(GpPen *p, REAL *a, INT n)
+{
+    if (!p || !a || n < 0 || (size_t)n > p->compound.size()) return InvalidParameter;
+    memcpy(a, p->compound.data(), (size_t)n * sizeof(REAL));
+    return Ok;
+}
+/* PenType: the brush types (SolidColor 0 .. LinearGradient 4) */
+static WINAPI GpStatus tt_GdipGetPenFillType(GpPen *p, INT *t) { if (!p || !t) return InvalidParameter; *t = p->brush.type; return Ok; }
+static WINAPI GpStatus tt_GdipGetPenBrushFill(GpPen *p, GpBrush **out) { if (!p || !out) return InvalidParameter; *out = new GpBrush(p->brush); return Ok; }
+
+/* ================================================================== matrices and coordinate spaces */
+static WINAPI GpStatus tt_GdipCreateMatrix3(const GpRectF *r, const GpPointF *pt, GpMatrix **out)
+{
+    if (!r || !pt || !out) return InvalidParameter;
+    if (r->Width == 0 || r->Height == 0) return OutOfMemory;   /* no map from an empty rect */
+    GpMatrix *m = new GpMatrix();
+    m->m[0] = (pt[1].X - pt[0].X) / r->Width; m->m[1] = (pt[1].Y - pt[0].Y) / r->Width;
+    m->m[2] = (pt[2].X - pt[0].X) / r->Height; m->m[3] = (pt[2].Y - pt[0].Y) / r->Height;
+    m->m[4] = pt[0].X - r->X * m->m[0] - r->Y * m->m[2];
+    m->m[5] = pt[0].Y - r->X * m->m[1] - r->Y * m->m[3];
+    *out = m;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipCreateMatrix3I(const GpRect *r, const GpPoint *pt, GpMatrix **out)
+{
+    if (!r || !pt || !out) return InvalidParameter;
+    GpRectF rf{ (REAL)r->X, (REAL)r->Y, (REAL)r->Width, (REAL)r->Height };
+    GpPointF p[3];
+    for (int i = 0; i < 3; i++) p[i] = GpPointF{ (REAL)pt[i].X, (REAL)pt[i].Y };
+    return tt_GdipCreateMatrix3(&rf, p, out);
+}
+static WINAPI GpStatus tt_GdipIsMatrixEqual(const GpMatrix *a, const GpMatrix *b, BOOL *r)
+{
+    if (!a || !b || !r) return InvalidParameter;
+    *r = !memcmp(a->m, b->m, sizeof a->m);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipIsMatrixInvertible(const GpMatrix *m, BOOL *r)
+{
+    if (!m || !r) return InvalidParameter;
+    GpMatrix inv;
+    *r = invert(*m, inv);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipShearMatrix(GpMatrix *m, REAL x, REAL y, INT order)
+{
+    if (!m) return InvalidParameter;
+    GpMatrix s;
+    s.m[1] = y; s.m[2] = x;
+    return xform_op(*m, s, order);
+}
+static WINAPI GpStatus tt_GdipTransformMatrixPointsI(const GpMatrix *m, GpPoint *pts, INT n)
+{
+    if (!m || !pts || n <= 0) return InvalidParameter;
+    for (INT i = 0; i < n; i++) {
+        GpPointF p = xf(*m, (REAL)pts[i].X, (REAL)pts[i].Y);
+        pts[i] = GpPoint{ round_i(p.X), round_i(p.Y) };
+    }
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipVectorTransformMatrixPoints(const GpMatrix *m, GpPointF *pts, INT n)
+{
+    if (!m || !pts || n <= 0) return InvalidParameter;
+    for (INT i = 0; i < n; i++) {
+        REAL x = pts[i].X, y = pts[i].Y;
+        pts[i] = GpPointF{ x * m->m[0] + y * m->m[2], x * m->m[1] + y * m->m[3] };
+    }
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipVectorTransformMatrixPointsI(const GpMatrix *m, GpPoint *pts, INT n)
+{
+    if (!m || !pts || n <= 0) return InvalidParameter;
+    for (INT i = 0; i < n; i++) {
+        REAL x = (REAL)pts[i].X, y = (REAL)pts[i].Y;
+        pts[i] = GpPoint{ round_i(x * m->m[0] + y * m->m[2]), round_i(x * m->m[1] + y * m->m[3]) };
+    }
+    return Ok;
+}
+/* CoordinateSpace: World 0, Page 1, Device 2 */
+static bool space_matrix(const GpGraphics *g, INT dst, INT src, GpMatrix &out)
+{
+    GpMatrix page_dev = device_matrix(g), world_page = is_identity(g->st.base) ? g->st.world : mul(g->st.world, g->st.base);
+    GpMatrix inv;
+    if (!invert(world_page, inv)) return false;
+    page_dev = mul(inv, page_dev);   /* page -> device: the page unit and scale */
+    GpMatrix to_dev[3] = { mul(world_page, page_dev), page_dev, GpMatrix() };
+    GpMatrix back;
+    if (!invert(to_dev[dst], back)) return false;
+    out = mul(to_dev[src], back);
+    return true;
+}
+static WINAPI GpStatus tt_GdipTransformPoints(GpGraphics *g, INT dst, INT src, GpPointF *pts, INT n)
+{
+    if (!g || !pts || n <= 0 || dst < 0 || dst > 2 || src < 0 || src > 2) return InvalidParameter;
+    GP_LOCK(g);
+    if (dst == src) return Ok;
+    GpMatrix m;
+    if (!space_matrix(g, dst, src, m)) return InvalidParameter;
+    for (INT i = 0; i < n; i++) pts[i] = xf(m, pts[i].X, pts[i].Y);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipTransformPointsI(GpGraphics *g, INT dst, INT src, GpPoint *pts, INT n)
+{
+    if (!g || !pts || n <= 0 || dst < 0 || dst > 2 || src < 0 || src > 2) return InvalidParameter;
+    GP_LOCK(g);
+    if (dst == src) return Ok;
+    GpMatrix m;
+    if (!space_matrix(g, dst, src, m)) return InvalidParameter;
+    for (INT i = 0; i < n; i++) {
+        GpPointF p = xf(m, (REAL)pts[i].X, (REAL)pts[i].Y);
+        pts[i] = GpPoint{ round_i(p.X), round_i(p.Y) };
+    }
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipResetPageTransform(GpGraphics *g)
+{
+    if (!g) return InvalidParameter;
+    GP_LOCK(g);
+    g->st.page_unit = UnitDisplay; g->st.page_scale = 1;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetNearestColor(GpGraphics *g, ARGB *c)
+{
+    if (!g || !c) return InvalidParameter;
+    GP_LOCK(g);
+    if (!g->hdc) return Ok;   /* bitmaps hold every colour */
+    auto caps = (int (WINAPI *)(HDC, int))gp_api("gdi32", "GetDeviceCaps");
+    auto nearest = (DWORD (WINAPI *)(HDC, DWORD))gp_api("gdi32", "GetNearestColor");
+    if (caps(g->hdc, 12 /* BITSPIXEL */) > 8) return Ok;
+    DWORD cr = (*c >> 16 & 0xff) | (*c & 0xff00) | (*c & 0xff) << 16;
+    DWORD n = nearest(g->hdc, cr);
+    if (n != 0xffffffff /* CLR_INVALID */) *c = (*c & 0xff000000) | (n & 0xff) << 16 | (n & 0xff00) | (n >> 16 & 0xff);
+    return Ok;
+}
+
+/* ================================================================== containers */
+static GpStatus begin_container(GpGraphics *g, UINT *state)
+{
+    *state = g->next_state++;
+    g->saved.push_back({ *state, g->st });
+    /* the container starts with an identity world transform and default quality settings; its drawing composes with
+     * the outer transform and stays inside the outer clip */
+    GpState &s = g->st;
+    s.base = is_identity(s.base) ? s.world : mul(s.world, s.base);
+    s.world = GpMatrix();
+    s.base_clip = s.clip;
+    s.interp = 3; s.smoothing = 0; s.compositing = 0; s.comp_quality = 0; s.pixel_offset = 0; s.text_hint = 0; s.text_contrast = 4;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipBeginContainer2(GpGraphics *g, UINT *state)
+{
+    if (!g || !state) return InvalidParameter;
+    GP_LOCK(g);
+    return begin_container(g, state);
+}
+static WINAPI GpStatus tt_GdipBeginContainer(GpGraphics *g, const GpRectF *dst, const GpRectF *src, INT unit, UINT *state)
+{
+    if (!g || !dst || !src || unit < UnitPixel || unit > UnitMillimeter || !state) return InvalidParameter;
+    GP_LOCK(g);
+    begin_container(g, state);
+    /* src (in unit) maps onto dst (in the outer page units) */
+    REAL sx = unit_px(unit, g->dpix), sy = unit_px(unit, g->dpiy);
+    GpMatrix m;
+    if (src->Width != 0 && src->Height != 0) {
+        m.m[0] = dst->Width / (src->Width * sx); m.m[3] = dst->Height / (src->Height * sy);
+        m.m[4] = dst->X - src->X * sx * m.m[0]; m.m[5] = dst->Y - src->Y * sy * m.m[3];
+        m.m[0] *= sx; m.m[3] *= sy;
+    }
+    g->st.world = m;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipBeginContainerI(GpGraphics *g, const GpRect *dst, const GpRect *src, INT unit, UINT *state)
+{
+    if (!dst || !src) return InvalidParameter;
+    GpRectF d{ (REAL)dst->X, (REAL)dst->Y, (REAL)dst->Width, (REAL)dst->Height }, s{ (REAL)src->X, (REAL)src->Y, (REAL)src->Width, (REAL)src->Height };
+    return tt_GdipBeginContainer(g, &d, &s, unit, state);
+}
+static WINAPI GpStatus tt_GdipEndContainer(GpGraphics *g, UINT state)
+{
+    if (!g) return InvalidParameter;
+    GP_LOCK(g);
+    for (size_t i = g->saved.size(); i-- > 0;)
+        if (g->saved[i].first == state) { g->st = g->saved[i].second; g->saved.resize(i); return Ok; }
+    return Ok;   /* Windows: an unknown container is ignored */
+}
+/* a comment record: only metafiles keep them */
+static WINAPI GpStatus tt_GdipComment(GpGraphics *g, UINT size, const BYTE *data)
+{
+    if (!g || !data || !size) return InvalidParameter;
+    GP_LOCK(g);
+    return Ok;
+}
+
+/* ================================================================== image attributes */
+ARGB gp_adjust_color(const GpAdjust &a, ARGB c)
+{
+    if (a.noop) return c;
+    UINT r = c >> 16 & 0xff, g = c >> 8 & 0xff, b = c & 0xff, al = c >> 24;
+    if (a.key_on) {
+        if (b >= (a.key_lo & 0xff) && g >= (a.key_lo >> 8 & 0xff) && r >= (a.key_lo >> 16 & 0xff) &&
+            b <= (a.key_hi & 0xff) && g <= (a.key_hi >> 8 & 0xff) && r <= (a.key_hi >> 16 & 0xff)) return 0;
+    }
+    if (a.remap_on)
+        for (auto &m : a.remap) if (m.first == c) { c = m.second; r = c >> 16 & 0xff; g = c >> 8 & 0xff; b = c & 0xff; al = c >> 24; break; }
+    if (a.cm_on) {
+        const REAL (*m)[5] = a.cm;
+        bool gray = r == g && g == b;
+        if (gray && a.cm_flags == 1) { /* SkipGrays */ }
+        else {
+            if (gray && a.cm_flags == 2) m = a.gray;
+            REAL in[4] = { r / 255.f, g / 255.f, b / 255.f, al / 255.f }, o[4];
+            for (int j = 0; j < 4; j++) o[j] = in[0] * m[0][j] + in[1] * m[1][j] + in[2] * m[2][j] + in[3] * m[3][j] + m[4][j];
+            auto c8 = [](REAL v) { return (UINT)std::clamp((int)lrintf(v * 255), 0, 255); };
+            r = c8(o[0]); g = c8(o[1]); b = c8(o[2]); al = c8(o[3]);
+        }
+    }
+    if (a.gamma_on && a.gamma != 1) {
+        auto gm = [&](UINT v) { return (UINT)std::clamp((int)lrintf(powf(v / 255.f, a.gamma) * 255), 0, 255); };
+        r = gm(r); g = gm(g); b = gm(b);
+    }
+    if (a.thr_on) {
+        UINT t = (UINT)std::clamp((int)lrintf(a.thr * 255), 0, 256);
+        r = r > t ? 255 : 0; g = g > t ? 255 : 0; b = b > t ? 255 : 0;
+    }
+    if (a.chan_on) {
+        /* one CMYK channel as a grey level (black: full ink) */
+        UINT cc = 255 - r, mm = 255 - g, yy = 255 - b, kk = std::min({ cc, mm, yy }), v;
+        switch (a.chan) {
+        case 0: v = cc - kk; break;
+        case 1: v = mm - kk; break;
+        case 2: v = yy - kk; break;
+        default: v = kk; break;
+        }
+        r = g = b = 255 - v;
+    }
+    return al << 24 | r << 16 | g << 8 | b;
+}
+static bool adj_type_ok(INT t) { return t >= 0 && t <= 4; }
+static WINAPI GpStatus tt_GdipSetImageAttributesColorKeys(GpImageAttributes *a, INT type, BOOL on, ARGB lo, ARGB hi)
+{
+    if (!a || !adj_type_ok(type)) return InvalidParameter;
+    GpAdjust &d = a->a[type];
+    d.key_on = on; d.key_lo = lo; d.key_hi = hi; d.used = true;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipSetImageAttributesGamma(GpImageAttributes *a, INT type, BOOL on, REAL gamma)
+{
+    if (!a || !adj_type_ok(type) || (on && !(gamma > 0))) return InvalidParameter;
+    GpAdjust &d = a->a[type];
+    d.gamma_on = on; if (on) d.gamma = gamma; d.used = true;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipSetImageAttributesNoOp(GpImageAttributes *a, INT type, BOOL on)
+{
+    if (!a || !adj_type_ok(type)) return InvalidParameter;
+    a->a[type].noop = on; a->a[type].used = true;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipSetImageAttributesThreshold(GpImageAttributes *a, INT type, BOOL on, REAL t)
+{
+    if (!a || !adj_type_ok(type)) return InvalidParameter;
+    GpAdjust &d = a->a[type];
+    d.thr_on = on; if (on) d.thr = t; d.used = true;
+    return Ok;
+}
+/* ColorChannelFlags: C 0, M 1, Y 2, K 3 */
+static WINAPI GpStatus tt_GdipSetImageAttributesOutputChannel(GpImageAttributes *a, INT type, BOOL on, INT chan)
+{
+    if (!a || !adj_type_ok(type) || (on && (chan < 0 || chan > 3))) return InvalidParameter;
+    GpAdjust &d = a->a[type];
+    d.chan_on = on; if (on) d.chan = chan; d.used = true;
+    return Ok;
+}
+/* the colour profile of the output channel conversion: Titania converts with the plain CMYK formula above, so the
+ * profile has to exist but does not change the result */
+static WINAPI GpStatus tt_GdipSetImageAttributesOutputChannelColorProfile(GpImageAttributes *a, INT type, BOOL on, const WCHAR *file)
+{
+    if (!a || !adj_type_ok(type) || (on && !file)) return InvalidParameter;
+    if (on) {
+        auto attrs = (DWORD (WINAPI *)(const WCHAR *))gp_api("kernel32", "GetFileAttributesW");
+        if (attrs(file) == 0xffffffff) return Win32Error;
+    }
+    a->a[type].used = true;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipSetImageAttributesRemapTable(GpImageAttributes *a, INT type, BOOL on, UINT n, const ARGB *map)
+{
+    if (!a || !adj_type_ok(type)) return InvalidParameter;
+    GpAdjust &d = a->a[type];
+    if (on) {
+        if (!map || !n) return InvalidParameter;
+        d.remap.clear();
+        for (UINT i = 0; i < n; i++) d.remap.push_back({ map[2 * i], map[2 * i + 1] });
+    }
+    d.remap_on = on; d.used = true;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipSetImageAttributesCachedBackground(GpImageAttributes *a, BOOL on)
+{
+    if (!a) return InvalidParameter;
+    a->cached_bg = on != 0;   /* a caching hint: drawing is the same either way */
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipSetImageAttributesToIdentity(GpImageAttributes *a, INT type)
+{
+    if (!a || !adj_type_ok(type)) return InvalidParameter;
+    a->a[type] = GpAdjust();
+    a->a[type].used = true;   /* identity, and the Default set no longer applies */
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipResetImageAttributes(GpImageAttributes *a, INT type)
+{
+    if (!a || !adj_type_ok(type)) return InvalidParameter;
+    a->a[type] = GpAdjust();
+    return Ok;
+}
+/* ColorPalette { UINT Flags, Count; ARGB Entries[] } through the type's adjustments */
+static WINAPI GpStatus tt_GdipGetImageAttributesAdjustedPalette(GpImageAttributes *a, UINT *pal, INT type)
+{
+    if (!a || !pal || !pal[1] || !adj_type_ok(type) || type == 0) return InvalidParameter;
+    const GpAdjust &d = a->get(type);
+    for (UINT i = 0; i < pal[1]; i++) pal[2 + i] = gp_adjust_color(d, pal[2 + i]);
+    return Ok;
+}
+
+TT_EXPORTS("gdiplus", gdiplus_brush,
+    TT_X(GdipGetLineRect), TT_X(GdipGetLineRectI), TT_X(GdipSetLineBlend), TT_X(GdipGetLineBlend), TT_X(GdipGetLineBlendCount),
+    TT_X(GdipSetLineSigmaBlend), TT_X(GdipSetLineLinearBlend), TT_X(GdipSetLinePresetBlend), TT_X(GdipGetLinePresetBlend),
+    TT_X(GdipGetLinePresetBlendCount), TT_X(GdipSetLineGammaCorrection), TT_X(GdipGetLineGammaCorrection), TT_X(GdipSetLineWrapMode),
+    TT_X(GdipGetLineWrapMode), TT_X(GdipSetLineTransform), TT_X(GdipGetLineTransform), TT_X(GdipResetLineTransform),
+    TT_X(GdipMultiplyLineTransform), TT_X(GdipTranslateLineTransform), TT_X(GdipScaleLineTransform), TT_X(GdipRotateLineTransform),
+    TT_X(GdipCreatePathGradient), TT_X(GdipCreatePathGradientI), TT_X(GdipCreatePathGradientFromPath),
+    TT_X(GdipGetPathGradientCenterColor), TT_X(GdipSetPathGradientCenterColor), TT_X(GdipGetPathGradientCenterPoint),
+    TT_X(GdipGetPathGradientCenterPointI), TT_X(GdipSetPathGradientCenterPoint), TT_X(GdipSetPathGradientCenterPointI),
+    TT_X(GdipGetPathGradientFocusScales), TT_X(GdipSetPathGradientFocusScales), TT_X(GdipGetPathGradientGammaCorrection),
+    TT_X(GdipSetPathGradientGammaCorrection), TT_X(GdipGetPathGradientPath), TT_X(GdipSetPathGradientPath),
+    TT_X(GdipGetPathGradientPointCount), TT_X(GdipGetPathGradientRect), TT_X(GdipGetPathGradientRectI),
+    TT_X(GdipGetPathGradientSurroundColorCount), TT_X(GdipGetPathGradientSurroundColorsWithCount),
+    TT_X(GdipSetPathGradientSurroundColorsWithCount), TT_X(GdipGetPathGradientWrapMode), TT_X(GdipSetPathGradientWrapMode),
+    TT_X(GdipSetPathGradientBlend), TT_X(GdipGetPathGradientBlend), TT_X(GdipGetPathGradientBlendCount),
+    TT_X(GdipSetPathGradientSigmaBlend), TT_X(GdipSetPathGradientLinearBlend), TT_X(GdipSetPathGradientPresetBlend),
+    TT_X(GdipGetPathGradientPresetBlend), TT_X(GdipGetPathGradientPresetBlendCount), TT_X(GdipGetPathGradientTransform),
+    TT_X(GdipSetPathGradientTransform), TT_X(GdipResetPathGradientTransform), TT_X(GdipMultiplyPathGradientTransform),
+    TT_X(GdipTranslatePathGradientTransform), TT_X(GdipScalePathGradientTransform), TT_X(GdipRotatePathGradientTransform),
+    TT_X(GdipSetPenUnit), TT_X(GdipSetPenMode), TT_X(GdipGetPenMode), TT_X(GdipSetPenTransform), TT_X(GdipGetPenTransform),
+    TT_X(GdipResetPenTransform), TT_X(GdipMultiplyPenTransform), TT_X(GdipTranslatePenTransform), TT_X(GdipScalePenTransform),
+    TT_X(GdipRotatePenTransform), TT_X(GdipSetPenCompoundArray), TT_X(GdipGetPenCompoundCount), TT_X(GdipGetPenCompoundArray),
+    TT_X(GdipGetPenFillType), TT_X(GdipGetPenBrushFill),
+    TT_X(GdipCreateMatrix3), TT_X(GdipCreateMatrix3I), TT_X(GdipIsMatrixEqual), TT_X(GdipIsMatrixInvertible), TT_X(GdipShearMatrix),
+    TT_X(GdipTransformMatrixPointsI), TT_X(GdipVectorTransformMatrixPoints), TT_X(GdipVectorTransformMatrixPointsI),
+    TT_X(GdipTransformPoints), TT_X(GdipTransformPointsI), TT_X(GdipResetPageTransform), TT_X(GdipGetNearestColor),
+    TT_X(GdipBeginContainer), TT_X(GdipBeginContainerI), TT_X(GdipBeginContainer2), TT_X(GdipEndContainer), TT_X(GdipComment),
+    TT_X(GdipSetImageAttributesColorKeys), TT_X(GdipSetImageAttributesGamma), TT_X(GdipSetImageAttributesNoOp),
+    TT_X(GdipSetImageAttributesThreshold), TT_X(GdipSetImageAttributesOutputChannel),
+    TT_X(GdipSetImageAttributesOutputChannelColorProfile), TT_X(GdipSetImageAttributesRemapTable),
+    TT_X(GdipSetImageAttributesCachedBackground), TT_X(GdipSetImageAttributesToIdentity), TT_X(GdipResetImageAttributes),
+    TT_X(GdipGetImageAttributesAdjustedPalette))

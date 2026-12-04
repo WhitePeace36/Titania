@@ -993,7 +993,63 @@ static WINAPI GpStatus tt_GdipPathIterEnumerate(GpPathIterator *it, INT *res, Gp
     return tt_GdipPathIterCopyData(it, res, pts, types, 0, std::min(count, it->count()) - 1);
 }
 
+/* the path mapped from the rectangle (x, y, w, h) onto the quadrilateral pts (3 points: a parallelogram) and flattened.
+ * WarpModePerspective (0): a projective map; WarpModeBilinear (1): bilinear interpolation. */
+static WINAPI GpStatus tt_GdipWarpPath(GpPath *p, GpMatrix *m, const GpPointF *pts, INT n, REAL x, REAL y, REAL w, REAL h, INT mode, REAL flatness)
+{
+    if (!p || !pts || n < 1) return InvalidParameter;
+    if (n != 3 && n != 4) return InvalidParameter;
+    if (mode != 0 && mode != 1) return InvalidParameter;
+    if (p->pts.empty()) return Ok;
+    if (w == 0 || h == 0) return InvalidParameter;
+    GpPointF q[4] = { pts[0], pts[1], pts[2], n == 4 ? pts[3] : GpPointF{ pts[1].X + pts[2].X - pts[0].X, pts[1].Y + pts[2].Y - pts[0].Y } };
+    /* unit square -> quad (Heckbert): (0,0) q0, (1,0) q1, (0,1) q2, (1,1) q3 */
+    double hm[9];
+    {
+        double sx = q[0].X - q[1].X + q[3].X - q[2].X, sy = q[0].Y - q[1].Y + q[3].Y - q[2].Y;
+        double dx1 = q[1].X - q[3].X, dx2 = q[2].X - q[3].X, dy1 = q[1].Y - q[3].Y, dy2 = q[2].Y - q[3].Y;
+        double det = dx1 * dy2 - dx2 * dy1, g = 0, hh = 0;
+        if (fabs(sx) > 1e-9 || fabs(sy) > 1e-9) {
+            if (fabs(det) < 1e-12) return InvalidParameter;
+            g = (sx * dy2 - dx2 * sy) / det; hh = (dx1 * sy - sx * dy1) / det;
+        }
+        hm[0] = q[1].X - q[0].X + g * q[1].X; hm[1] = q[2].X - q[0].X + hh * q[2].X; hm[2] = q[0].X;
+        hm[3] = q[1].Y - q[0].Y + g * q[1].Y; hm[4] = q[2].Y - q[0].Y + hh * q[2].Y; hm[5] = q[0].Y;
+        hm[6] = g; hm[7] = hh; hm[8] = 1;
+    }
+    std::vector<Poly> figs;
+    std::vector<bool> closed;
+    flatten(*p, m ? *m : GpMatrix(), std::max(flatness, 0.01f), figs, &closed);
+    for (Poly &f : figs)
+        for (GpPointF &pt : f) {
+            double u = (pt.X - x) / w, v = (pt.Y - y) / h;
+            if (mode == 1) {
+                pt.X = (REAL)((1 - u) * (1 - v) * q[0].X + u * (1 - v) * q[1].X + (1 - u) * v * q[2].X + u * v * q[3].X);
+                pt.Y = (REAL)((1 - u) * (1 - v) * q[0].Y + u * (1 - v) * q[1].Y + (1 - u) * v * q[2].Y + u * v * q[3].Y);
+            } else {
+                double d = hm[6] * u + hm[7] * v + hm[8];
+                if (fabs(d) < 1e-12) d = 1e-12;
+                pt.X = (REAL)((hm[0] * u + hm[1] * v + hm[2]) / d);
+                pt.Y = (REAL)((hm[3] * u + hm[4] * v + hm[5]) / d);
+            }
+        }
+    bool nf = p->newfig;
+    *p = figs_to_path(figs, closed, p->fill);
+    p->newfig = nf;
+    return Ok;
+}
+/* transformed and flattened, filled by winding: the same area as the path filled with FillModeWinding. Overlaps
+ * inside the area are not merged into one outline. */
+static WINAPI GpStatus tt_GdipWindingModeOutline(GpPath *p, GpMatrix *m, REAL flatness)
+{
+    if (!p) return InvalidParameter;
+    GpStatus st = tt_GdipFlattenPath(p, m, flatness);
+    if (st == Ok) p->fill = FillModeWinding;
+    return st;
+}
+
 TT_EXPORTS("gdiplus", gdiplus_path,
+    TT_X(GdipWarpPath), TT_X(GdipWindingModeOutline),
     TT_X(GdipCreatePathIter), TT_X(GdipDeletePathIter), TT_X(GdipPathIterGetCount), TT_X(GdipPathIterGetSubpathCount), TT_X(GdipPathIterIsValid),
     TT_X(GdipPathIterHasCurve), TT_X(GdipPathIterRewind), TT_X(GdipPathIterNextSubpath), TT_X(GdipPathIterNextSubpathPath),
     TT_X(GdipPathIterNextPathType), TT_X(GdipPathIterNextMarker), TT_X(GdipPathIterNextMarkerPath), TT_X(GdipPathIterCopyData),

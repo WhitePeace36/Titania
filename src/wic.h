@@ -500,5 +500,7 @@ wic_decoder_backend *wic_new_ico_backend();
 wic_decoder_backend *wic_new_tiff_backend();
 wic_decoder_backend *wic_new_dds_backend();
 wic_decoder_backend *wic_new_dib_backend();   /* BMP without its file header (ICO entries) */
+/* the encoded bytes of one of Titania's initialised decoders (NULL: not one of them) */
+std::shared_ptr<wic_bytes> wic_decoder_bytes(IWICBitmapDecoder_ *d);
 /* the PNG decoder's output as 32bppBGRA (ICO frames) */
 HRESULT wic_png_to_bgra(const BYTE *p, size_t n, wic_buf &out, UINT &w, UINT &h);

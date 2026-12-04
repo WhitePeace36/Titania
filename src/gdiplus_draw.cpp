@@ -72,7 +72,7 @@ GpMatrix device_matrix(const GpGraphics *g)
     REAL sx = (g->st.page_unit == UnitDisplay || g->st.page_unit == UnitPixel ? 1 : unit_px(g->st.page_unit, g->dpix)) * g->st.page_scale;
     REAL sy = (g->st.page_unit == UnitDisplay || g->st.page_unit == UnitPixel ? 1 : unit_px(g->st.page_unit, g->dpiy)) * g->st.page_scale;
     page.m[0] = sx; page.m[3] = sy;
-    return mul(g->st.world, page);
+    return mul(is_identity(g->st.base) ? g->st.world : mul(g->st.world, g->st.base), page);
 }
 bool antialias(const GpGraphics *g) { INT s = g->st.smoothing; return s == 2 || s >= 4; }
 /* pixel centres at integer device coordinates unless PixelOffsetModeHalf / HighQuality (GDI+'s default) */
@@ -177,6 +177,45 @@ inline void blend(BYTE *d, uint32_t s, UINT cov /* 0..256 */, bool copy)
     d[2] = (BYTE)(sr + (d[2] * ia + 127) / 255); d[3] = (BYTE)(sa + (d[3] * ia + 127) / 255);
 }
 
+/* the blend factor of a gradient at position t (0..1): piecewise linear through the Blend points */
+REAL gp_blend_factor(const GpBrush *b, REAL t)
+{
+    const std::vector<REAL> &p = b->blend_p, &f = b->blend_f;
+    if (p.size() < 2) return t;
+    if (t <= p[0]) return f[0];
+    for (size_t i = 1; i < p.size(); i++)
+        if (t <= p[i]) return p[i] > p[i - 1] ? f[i - 1] + (f[i] - f[i - 1]) * (t - p[i - 1]) / (p[i] - p[i - 1]) : f[i];
+    return f.back();
+}
+/* 257 premultiplied colours of a gradient from a (t = 0) to e (t = 1): Blend, InterpolationColors, gamma */
+std::shared_ptr<uint32_t[]> gp_gradient_lut(const GpBrush *b, ARGB a, ARGB e)
+{
+    std::shared_ptr<uint32_t[]> lut(new uint32_t[257]);
+    auto lin = [](UINT v) { return powf(v / 255.f, 2.2f); };
+    auto mix = [&](ARGB p, ARGB q, REAL k) {
+        ARGB r = 0;
+        for (int sh = 0; sh < 32; sh += 8) {
+            UINT u = (p >> sh) & 0xff, v = (q >> sh) & 0xff;
+            REAL c = sh < 24 && b->gamma ? powf(lin(u) + (lin(v) - lin(u)) * k, 1 / 2.2f) * 255 : u + ((REAL)v - u) * k;
+            r |= (ARGB)std::clamp((int)(c + 0.5f), 0, 255) << sh;
+        }
+        return r;
+    };
+    for (int i = 0; i <= 256; i++) {
+        REAL t = i / 256.f;
+        ARGB c;
+        if (!b->preset_c.empty()) {
+            const std::vector<REAL> &p = b->preset_p;
+            const std::vector<ARGB> &pc = b->preset_c;
+            size_t j = 1;
+            while (j < p.size() - 1 && t > p[j]) j++;
+            REAL span = p[j] - p[j - 1];
+            c = t <= p[0] ? pc[0] : t >= p.back() ? pc.back() : mix(pc[j - 1], pc[j], span > 0 ? (t - p[j - 1]) / span : 1);
+        } else c = mix(a, e, std::clamp(gp_blend_factor(b, t), 0.f, 1.f));
+        lut[i] = premul(c);
+    }
+    return lut;
+}
 /* the 8x8 pattern of a hatch style, rows top to bottom, bit 7 the left pixel: Windows' bitmaps (as recorded from its
  * output; Wine's HatchBrushes table holds the same rows, bottom to top) */
 void hatch_rows(INT style, BYTE rows[8])
@@ -244,9 +283,14 @@ void hatch_rows(INT style, BYTE rows[8])
 struct Paint {
     const GpBrush *b;
     uint32_t solid;
-    /* gradient: t = (x * gx + y * gy + g0) in device pixel centres */
+    /* gradient: t = (x * gx + y * gy + g0) in device pixel centres; lut: the premultiplied colours of t in [0, 1] */
     REAL gx = 0, gy = 0, g0 = 0;
     uint32_t c1 = 0, c2 = 0;
+    std::shared_ptr<uint32_t[]> lut;
+    /* path gradient: device -> brush space, the boundary, its vertex colours */
+    const std::vector<GpPointF> *pg = nullptr;
+    std::vector<ARGB> pgc;
+    mutable size_t pg_hit = 0;
     /* hatch: the pattern from the rendering origin */
     BYTE rows[8] = {};
     INT ox = 0, oy = 0;
@@ -285,11 +329,69 @@ struct Paint {
             }
             return;
         }
+        if (b->type == BrushTypePathGradient) {
+            if (!b->pg_poly || b->pg_poly->size() < 2 || !invert(mul(b->xform, dm), inv)) return;
+            pg = b->pg_poly.get();
+            pgc.resize(pg->size());
+            for (size_t i = 0; i < pg->size(); i++) pgc[i] = b->surround[std::min(i, b->surround.size() - 1)];
+            lut = gp_gradient_lut(b, b->surround.empty() ? 0 : b->surround[0], b->color);
+            return;
+        }
         if (b->type != BrushTypeLinearGradient) return;
-        GpPointF a = xf(dm, b->p1.X, b->p1.Y), e = xf(dm, b->p2.X, b->p2.Y);
-        REAL dx = e.X - a.X, dy = e.Y - a.Y, l2 = dx * dx + dy * dy;
-        if (l2 > 0) { gx = dx / l2; gy = dy / l2; g0 = -(a.X * gx + a.Y * gy); }
+        GpMatrix m;
+        if (b->rect.Width != 0 && invert(mul(b->xform, dm), m)) {
+            gx = m.m[0] / b->rect.Width; gy = m.m[2] / b->rect.Width; g0 = (m.m[4] - b->rect.X) / b->rect.Width;
+        }
         c1 = b->color; c2 = b->color2;
+        lut = gp_gradient_lut(b, c1, c2);
+    }
+    /* the path gradient at a device pixel centre: 0 (transparent) outside the boundary */
+    uint32_t path_at(double px, double py) const
+    {
+        double x = px * inv.m[0] + py * inv.m[2] + inv.m[4], y = px * inv.m[1] + py * inv.m[3] + inv.m[5];
+        const GpRectF &r = b->rect;
+        if (b->wrap != WrapModeClamp && r.Width > 0 && r.Height > 0) {
+            /* tiles of the boundary's bounds, mirrored per the wrap mode */
+            double fx = (x - r.X) / r.Width, fy = (y - r.Y) / r.Height;
+            if (!(fabs(fx) < 1e9 && fabs(fy) < 1e9)) return 0;
+            double tx = floor(fx), ty = floor(fy), ux = fx - tx, uy = fy - ty;
+            if ((b->wrap == WrapModeTileFlipX || b->wrap == WrapModeTileFlipXY) && ((int64_t)tx & 1)) ux = 1 - ux;
+            if ((b->wrap == WrapModeTileFlipY || b->wrap == WrapModeTileFlipXY) && ((int64_t)ty & 1)) uy = 1 - uy;
+            x = r.X + ux * r.Width; y = r.Y + uy * r.Height;
+        }
+        double cx = b->center.X, cy = b->center.Y, dx = x - cx, dy = y - cy;
+        size_t n = pg->size();
+        for (size_t k = 0; k < n; k++) {
+            size_t e = (pg_hit + k) % n, f = (e + 1) % n;
+            double ax = (*pg)[e].X - cx, ay = (*pg)[e].Y - cy, bx = (*pg)[f].X - cx, by = (*pg)[f].Y - cy;
+            double det = ax * by - ay * bx;
+            if (det == 0) continue;
+            /* d = s * (u * a + (1 - u) * ... ): barycentric weights of the centre triangle */
+            double wa = (dx * by - dy * bx) / det, wb = (ax * dy - ay * dx) / det;
+            if (wa < -1e-9 || wb < -1e-9) continue;
+            pg_hit = e;
+            double s = wa + wb;   /* 0 at the centre, 1 on the boundary */
+            if (s > 1 + 1e-6) return 0;
+            double u = s > 0 ? wb / s : 0;
+            /* the focus scales: the centre colour fills the boundary scaled by them about the centre */
+            if (b->focus_x > 0 || b->focus_y > 0) {
+                double bdx = ax + (bx - ax) * u, bdy = ay + (by - ay) * u, l = sqrt(bdx * bdx + bdy * bdy);
+                double fr = l > 0 ? sqrt(bdx * b->focus_x * bdx * b->focus_x + bdy * b->focus_y * bdy * b->focus_y) / l : 0;
+                s = fr >= 1 ? (s >= 1 ? 1 : 0) : s <= fr ? 0 : (s - fr) / (1 - fr);
+            }
+            double pos = 1 - std::min(s, 1.0);   /* blend position: 0 on the boundary, 1 at the centre */
+            UINT k8 = (UINT)(pos * 256 + 0.5);
+            if (!b->preset_c.empty()) return lut[k8 > 256 ? 256 : k8];
+            /* the boundary colour between the two vertices, then towards the centre by the blend factor */
+            ARGB ca = pgc[e], cb = pgc[f];
+            UINT ku = (UINT)(u * 256 + 0.5);
+            auto mix = [](ARGB p, ARGB q, UINT k, int sh) { return ((((p >> sh) & 0xff) * (256 - k) + ((q >> sh) & 0xff) * k) >> 8) << sh; };
+            ARGB edge = mix(ca, cb, ku, 0) | mix(ca, cb, ku, 8) | mix(ca, cb, ku, 16) | mix(ca, cb, ku, 24);
+            UINT kf = (UINT)(gp_blend_factor(b, (REAL)pos) * 256 + 0.5f);
+            if (kf > 256) kf = 256;
+            return premul(mix(edge, b->color, kf, 0) | mix(edge, b->color, kf, 8) | mix(edge, b->color, kf, 16) | mix(edge, b->color, kf, 24));
+        }
+        return 0;
     }
     /* the texel index of texel coordinate i in a texture n wide: tiled, every other tile mirrored when flip; -1: outside (clamp) */
     static INT wrap_i(int64_t i, INT n, bool clamp, bool flip)
@@ -347,6 +449,10 @@ struct Paint {
         if (n <= 0) return;
         switch (b->type) {
         case BrushTypeLinearGradient: break;
+        case BrushTypePathGradient:
+            if (!pg) { memset(out, 0, (size_t)n * 4); return; }
+            for (INT i = 0; i < n; i++) out[i] = path_at(x0 + i + 0.5, y + 0.5);
+            return;
         case BrushTypeHatchFill: {
             BYTE r = rows[((UINT)y - (UINT)oy) & 7];
             for (INT i = 0; i < n; i++) out[i] = r & (0x80 >> (((UINT)x0 + (UINT)i - (UINT)ox) & 7)) ? c1 : c2;
@@ -393,10 +499,9 @@ struct Paint {
             REAL f = t - floorf(t);
             if (b->wrap == WrapModeTileFlipX || b->wrap == WrapModeTileFlipXY) { if (((long)floorf(t)) & 1) f = 1 - f; }
             else if (b->wrap == WrapModeClamp) f = t < 0 ? 0 : t > 1 ? 1 : t;
+            if (!(f >= 0)) f = 0;   /* NaN (a degenerate transform) */
             UINT k = (UINT)(f * 256);
-            if (k > 256) k = 256;
-            auto lerp = [k](uint32_t p, uint32_t q, int sh) { return ((((p >> sh) & 0xff) * (256 - k) + ((q >> sh) & 0xff) * k) >> 8) << sh; };
-            out[i] = premul(lerp(c1, c2, 0) | lerp(c1, c2, 8) | lerp(c1, c2, 16) | lerp(c1, c2, 24));
+            out[i] = lut[k > 256 ? 256 : k];
         }
     }
 };
@@ -512,6 +617,8 @@ REAL pen_width(const GpGraphics *g, const GpPen *pen, const GpMatrix &dm)
 {
     REAL scale = sqrtf(fabsf(dm.m[0] * dm.m[3] - dm.m[1] * dm.m[2]));
     REAL w = pen->unit == UnitWorld ? pen->width * scale : pen->width * unit_px(pen->unit, g->dpix);
+    /* the pen transform scales the nib (its mean scale: a non-uniform one would make it elliptic) */
+    if (!is_identity(pen->xform)) w *= sqrtf(fabsf(pen->xform.m[0] * pen->xform.m[3] - pen->xform.m[1] * pen->xform.m[2]));
     return w < 1 ? 1 : w;   /* GDI+: a pen is at least one device pixel wide */
 }
 /* a segment as a quad of width w, ends extended by ext (joins) */
@@ -963,8 +1070,58 @@ void stroke_quads(std::vector<Poly> &out, const GpPointF *d, INT n, bool closed,
 }
 }
 
+/* a polyline moved sideways by d (positive: to the left of its direction), mitred at the vertices */
+static Poly offset_poly(const Poly &p, REAL d, bool closed)
+{
+    size_t n = p.size();
+    Poly out(n);
+    auto normal = [&](size_t a, size_t b, GpPointF &nv) {
+        REAL dx = p[b].X - p[a].X, dy = p[b].Y - p[a].Y, l = sqrtf(dx * dx + dy * dy);
+        if (!(l > 0)) return false;
+        nv = GpPointF{ dy / l, -dx / l };
+        return true;
+    };
+    for (size_t i = 0; i < n; i++) {
+        GpPointF n0{}, n1{};
+        bool h0 = (i > 0 || closed) && normal(i ? i - 1 : n - 1, i, n0);
+        bool h1 = (i + 1 < n || closed) && normal(i, (i + 1) % n, n1);
+        if (!h0) n0 = n1;
+        if (!h1) n1 = n0;
+        GpPointF m{ n0.X + n1.X, n0.Y + n1.Y };
+        REAL dot = m.X * n0.X + m.Y * n0.Y;
+        REAL k = dot > 0.25f ? d / dot : 0;   /* miter, limited where the turn is sharp */
+        out[i] = GpPointF{ p[i].X + m.X * k, p[i].Y + m.Y * k };
+    }
+    return out;
+}
 GpStatus gp::stroke_device(GpGraphics *g, const GpPen *pen, const std::vector<Poly> &figs, const std::vector<bool> &closed, REAL w)
 {
+    if (!pen->compound.empty() || pen->align == 1) {
+        /* compound lines: one stroke per [start, end) band across the width; inset: closed figures move inwards by
+         * half the width (PenAlignmentInset) */
+        GpPen sub = *pen;
+        sub.compound.clear(); sub.align = 0;
+        std::vector<REAL> bands = pen->compound.empty() ? std::vector<REAL>{ 0, 1 } : pen->compound;
+        GpStatus st = Ok;
+        for (size_t b = 0; b + 1 < bands.size() && st == Ok; b += 2) {
+            REAL bw = (bands[b + 1] - bands[b]) * w;
+            if (!(bw > 0)) continue;
+            REAL off = ((bands[b] + bands[b + 1]) / 2 - 0.5f) * w;
+            std::vector<Poly> moved;
+            for (size_t f = 0; f < figs.size(); f++) {
+                REAL d = off;
+                if (pen->align == 1 && closed[f] && figs[f].size() > 2) {
+                    double area = 0;
+                    for (size_t i = 0, n = figs[f].size(); i < n; i++)
+                        area += (double)figs[f][i].X * figs[f][(i + 1) % n].Y - (double)figs[f][(i + 1) % n].X * figs[f][i].Y;
+                    d += (area > 0 ? -1 : 1) * w / 2;   /* towards the inside */
+                }
+                moved.push_back(d != 0 ? offset_poly(figs[f], d, closed[f]) : figs[f]);
+            }
+            st = stroke_device(g, &sub, moved, closed, std::max(bw, 1.f));
+        }
+        return st;
+    }
     std::vector<REAL> pat;
     dash_pattern(pen, w, pat);
     INT r[4];
@@ -995,7 +1152,7 @@ GpStatus stroke_ring(GpGraphics *g, const GpPen *pen, REAL x, REAL y, REAL w, RE
 {
     GpMatrix dm = device_matrix(g);
     auto shape = ellipse ? ellipse_poly : rect_poly;
-    if (pen->dash_style != DashStyleSolid || (!ellipse && pen->join != LineJoinMiter)) return stroke_device(g, pen, { shape(dm, x, y, w, h) }, { true }, pen_width(g, pen, dm));
+    if (pen->dash_style != DashStyleSolid || (!ellipse && pen->join != LineJoinMiter) || !pen->compound.empty() || pen->align || !is_identity(pen->xform)) return stroke_device(g, pen, { shape(dm, x, y, w, h) }, { true }, pen_width(g, pen, dm));
     REAL scale = sqrtf(fabsf(dm.m[0] * dm.m[3] - dm.m[1] * dm.m[2]));
     REAL hw = pen_width(g, pen, dm) / 2 / (scale > 0 ? scale : 1);   /* half the pen in world units */
     std::vector<Poly> ring{ shape(dm, x - hw, y - hw, w + 2 * hw, h + 2 * hw) };
@@ -1039,6 +1196,7 @@ static WINAPI GpStatus tt_GdipGetImageGraphicsContext(GpImage *img, GpGraphics *
     if (!img || !out) return InvalidParameter;
     GpBitmap *b = (GpBitmap *)img;
     if (b->fmt & 0x10000) return OutOfMemory;   /* Windows: no Graphics on an indexed bitmap */
+    if (b->meta && !gp_meta_recording(b)) return OutOfMemory;   /* a metafile that is not recording */
     if (!wic_can_convert(b->pf, pf_pbgra()) || !wic_can_convert(pf_pbgra(), b->pf)) return NotImplemented;
     GpGraphics *g = new GpGraphics();
     g->bmp = b; g->dpix = b->dpix; g->dpiy = b->dpiy;
@@ -1063,6 +1221,7 @@ static WINAPI GpStatus tt_GdipDeleteGraphics(GpGraphics *g)
     if (g->dib) f.DeleteObject(g->dib);
     if (g->outdc) { f.SelectObject(g->outdc, g->outold); f.DeleteDC(g->outdc); f.DeleteObject(g->outdib); }
     if (g->hwnd) f.ReleaseDC(g->hwnd == (HWND)-1 ? nullptr : g->hwnd, g->hdc);
+    if (g->bmp && g->bmp->meta) gp_meta_end_recording(g->bmp);   /* the recording ends */
     delete g;
     return Ok;
 }
@@ -1259,13 +1418,37 @@ static WINAPI GpStatus tt_GdipSetSolidFillColor(GpBrush *b, ARGB c) { if (!b || 
 static WINAPI GpStatus tt_GdipGetBrushType(GpBrush *b, INT *t) { if (!b || !t) return InvalidParameter; *t = b->type; return Ok; }
 static WINAPI GpStatus tt_GdipCloneBrush(GpBrush *b, GpBrush **out) { if (!b || !out) return InvalidParameter; *out = new GpBrush(*b); return Ok; }
 static WINAPI GpStatus tt_GdipDeleteBrush(GpBrush *b) { if (!b) return InvalidParameter; delete b; return Ok; }
+/* Windows' line brush model (Wine's tests): the gradient runs across rect.Width in gradient space; xform rotates and
+ * scales it about the rect's centre onto the start -> end line */
+static void line_transform(GpBrush *b, const GpPointF &a, const GpPointF &e)
+{
+    REAL cx = b->rect.X + b->rect.Width / 2, cy = b->rect.Y + b->rect.Height / 2;
+    REAL dx = e.X - a.X, dy = e.Y - a.Y, h = sqrtf(dx * dx + dy * dy);
+    REAL c = dx / h, sn = dy / h;
+    REAL wr = (fabsf(c) * b->rect.Width + fabsf(sn) * b->rect.Height) / b->rect.Width;
+    REAL hr = (fabsf(sn) * b->rect.Width + fabsf(c) * b->rect.Height) / b->rect.Height;
+    GpMatrix m = translation(-cx, -cy);
+    m = mul(m, scaling(wr, hr));
+    GpMatrix rot; rot.m[0] = c; rot.m[1] = sn; rot.m[2] = -sn; rot.m[3] = c;
+    m = mul(m, rot);
+    b->xform = mul(m, translation(cx, cy));
+}
+static GpBrush *new_line_brush(const GpRectF &r, ARGB c1, ARGB c2, INT wrap)
+{
+    GpBrush *b = new GpBrush();
+    b->type = BrushTypeLinearGradient; b->rect = r; b->color = c1; b->color2 = c2; b->wrap = wrap;
+    return b;
+}
 static WINAPI GpStatus tt_GdipCreateLineBrush(const GpPointF *p1, const GpPointF *p2, ARGB c1, ARGB c2, INT wrap, GpBrush **out)
 {
     if (!p1 || !p2 || !out || wrap < 0 || wrap > WrapModeClamp) return InvalidParameter;
     if (wrap == WrapModeClamp) return InvalidParameter;   /* Windows: a gradient brush cannot clamp */
     if (p1->X == p2->X && p1->Y == p2->Y) return OutOfMemory;   /* Windows */
-    GpBrush *b = new GpBrush();
-    b->type = BrushTypeLinearGradient; b->p1 = *p1; b->p2 = *p2; b->color = c1; b->color2 = c2; b->wrap = wrap;
+    GpRectF r = { std::min(p1->X, p2->X), std::min(p1->Y, p2->Y), fabsf(p1->X - p2->X), fabsf(p1->Y - p2->Y) };
+    if (r.Width == 0) { r.X -= r.Height / 2; r.Width = r.Height; }
+    else if (r.Height == 0) { r.Y -= r.Width / 2; r.Height = r.Width; }
+    GpBrush *b = new_line_brush(r, c1, c2, wrap);
+    line_transform(b, *p1, *p2);
     *out = b;
     return Ok;
 }
@@ -1275,18 +1458,49 @@ static WINAPI GpStatus tt_GdipCreateLineBrushI(const GpPoint *p1, const GpPoint 
     GpPointF a = { (REAL)p1->X, (REAL)p1->Y }, b = { (REAL)p2->X, (REAL)p2->Y };
     return tt_GdipCreateLineBrush(&a, &b, c1, c2, wrap, out);
 }
+static WINAPI GpStatus tt_GdipCreateLineBrushFromRectWithAngle(const GpRectF *r, ARGB c1, ARGB c2, REAL angle, BOOL scalable, INT wrap, GpBrush **out)
+{
+    if (!r || !out || wrap < 0 || wrap >= WrapModeClamp) return InvalidParameter;
+    if (!r->Width || !r->Height) return OutOfMemory;
+    double a = fmod(angle, 360);
+    if (a < 0) a += 360;
+    if (scalable) {
+        /* the angle of the rect's diagonal scales with its aspect ratio */
+        double add = 0;
+        while (a >= 90) { a -= 180; add += M_PI; }
+        a = a != 90 && a != -90 ? atan((double)r->Width / r->Height * tan(a * M_PI / 180)) : a * M_PI / 180;
+        a += add;
+    } else a = a * M_PI / 180;
+    REAL sa = (REAL)sin(a), ca = (REAL)cos(a), sc = sa * ca;
+    REAL fx = r->X + r->Width, fy = r->Y + r->Height;
+    GpPointF st, en;
+    if (a == 0) { st = { std::min(r->X, fx), r->Y }; en = { std::max(r->X, fx), r->Y }; }
+    else if (sc >= 0) { st = { std::min(r->X, fx), std::min(r->Y, fy) }; en = { std::max(r->X, fx), std::max(r->Y, fy) }; }
+    else { st = { std::max(r->X, fx), std::min(r->Y, fy) }; en = { std::min(r->X, fx), std::max(r->Y, fy) }; }
+    GpBrush *b = new_line_brush(*r, c1, c2, wrap);
+    if (a != 0) {
+        REAL ex, ey;
+        if (sc >= 0) { ex = r->Height * sc + r->Width * ca * ca; ey = r->Height * sa * sa + r->Width * sc; }
+        else { ex = r->Width * sa * sa + r->Height * sc; ey = -r->Width * sc + r->Height * sa * sa; }
+        if (sa >= 0) en = { r->X + ex, r->Y + ey };
+        else { en = st; st = { r->X + ex, r->Y + ey }; }
+        line_transform(b, st, en);
+    }
+    *out = b;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipCreateLineBrushFromRectWithAngleI(const GpRect *r, ARGB c1, ARGB c2, REAL angle, BOOL scalable, INT wrap, GpBrush **out)
+{
+    if (!r) return InvalidParameter;
+    GpRectF f = { (REAL)r->X, (REAL)r->Y, (REAL)r->Width, (REAL)r->Height };
+    return tt_GdipCreateLineBrushFromRectWithAngle(&f, c1, c2, angle, scalable, wrap, out);
+}
 /* LinearGradientMode: Horizontal 0, Vertical 1, ForwardDiagonal 2, BackwardDiagonal 3 */
 static WINAPI GpStatus tt_GdipCreateLineBrushFromRect(const GpRectF *r, ARGB c1, ARGB c2, INT mode, INT wrap, GpBrush **out)
 {
-    if (!r || !out || mode < 0 || mode > 3 || !r->Width || !r->Height) return InvalidParameter;
-    GpPointF a = { r->X, r->Y }, b;
-    switch (mode) {
-    case 0: b = { r->X + r->Width, r->Y }; break;
-    case 1: b = { r->X, r->Y + r->Height }; break;
-    case 2: b = { r->X + r->Width, r->Y + r->Height }; break;   /* ForwardDiagonal: top left to bottom right */
-    default: a = { r->X + r->Width, r->Y }; b = { r->X, r->Y + r->Height }; break;   /* BackwardDiagonal */
-    }
-    return tt_GdipCreateLineBrush(&a, &b, c1, c2, wrap, out);
+    if (!r || !out || mode < 0 || mode > 3) return InvalidParameter;
+    static const REAL angles[4] = { 0, 90, 45, 135 };
+    return tt_GdipCreateLineBrushFromRectWithAngle(r, c1, c2, angles[mode], TRUE, wrap, out);
 }
 static WINAPI GpStatus tt_GdipCreateLineBrushFromRectI(const GpRect *r, ARGB c1, ARGB c2, INT mode, INT wrap, GpBrush **out)
 {
@@ -1665,38 +1879,38 @@ static WINAPI GpStatus tt_GdipDrawEllipseI(GpGraphics *g, GpPen *pen, INT x, INT
 static WINAPI GpStatus tt_GdipCreateImageAttributes(GpImageAttributes **out) { if (!out) return InvalidParameter; *out = new GpImageAttributes(); return Ok; }
 static WINAPI GpStatus tt_GdipCloneImageAttributes(GpImageAttributes *a, GpImageAttributes **out) { if (!a || !out) return InvalidParameter; *out = new GpImageAttributes(*a); return Ok; }
 static WINAPI GpStatus tt_GdipDisposeImageAttributes(GpImageAttributes *a) { if (!a) return InvalidParameter; delete a; return Ok; }
-/* ColorAdjustTypeDefault 0 / Bitmap 1 only; ColorMatrixFlagsDefault 0 */
+/* ColorMatrixFlags: Default 0, SkipGrays 1, AltGray 2 */
 static WINAPI GpStatus tt_GdipSetImageAttributesColorMatrix(GpImageAttributes *a, INT type, BOOL enable, const REAL *cm, const REAL *gray, INT flags)
 {
-    (void)gray;
-    if (!a || type < 0 || type > 4 || (enable && !cm)) return InvalidParameter;
-    if (type > 1 || (enable && flags != 0)) return NotImplemented;
-    a->has_matrix = enable;
-    if (enable) memcpy(a->cm, cm, sizeof a->cm);
+    if (!a || type < 0 || type > 4 || flags < 0 || flags > 2) return InvalidParameter;
+    GpAdjust &d = a->a[type];
+    if (enable) {
+        if (!cm || (flags == 2 && !gray)) return InvalidParameter;
+        memcpy(d.cm, cm, sizeof d.cm);
+        if (flags == 2) memcpy(d.gray, gray, sizeof d.gray);
+        d.cm_flags = flags;
+    }
+    d.cm_on = enable; d.used = true;
     return Ok;
 }
-static WINAPI GpStatus tt_GdipSetImageAttributesWrapMode(GpImageAttributes *a, INT wrap, ARGB, BOOL)
+static WINAPI GpStatus tt_GdipSetImageAttributesWrapMode(GpImageAttributes *a, INT wrap, ARGB outside, BOOL clamp)
 {
     if (!a || wrap < 0 || wrap > WrapModeClamp) return InvalidParameter;
-    a->wrap = wrap;   /* edges are clamped either way: only the source rectangle is drawn */
+    a->wrap = wrap; a->outside = outside; a->clamp = clamp;   /* only the source rectangle is drawn */
     return Ok;
 }
 
 namespace {
-inline uint32_t color_matrix(uint32_t p, const REAL (*cm)[5])
+/* a premultiplied pixel through an adjustment set */
+inline uint32_t color_matrix(uint32_t p, const GpAdjust &adj)
 {
-    REAL a = (REAL)(p >> 24);
-    REAL in[4] = { 0, 0, 0, a / 255 };
-    if (a > 0) { in[0] = ((p >> 16) & 0xff) / a; in[1] = ((p >> 8) & 0xff) / a; in[2] = (p & 0xff) / a; }
-    REAL out[4];
-    for (int j = 0; j < 4; j++) {
-        REAL v = cm[4][j];
-        for (int i = 0; i < 4; i++) v += in[i] * cm[i][j];
-        out[j] = v < 0 ? 0 : v > 1 ? 1 : v;
+    UINT a = p >> 24;
+    ARGB c = 0;
+    if (a) {
+        auto un = [a](UINT v) { UINT r = (v * 255 + a / 2) / a; return r > 255 ? 255u : r; };
+        c = a << 24 | un((p >> 16) & 0xff) << 16 | un((p >> 8) & 0xff) << 8 | un(p & 0xff);
     }
-    UINT oa = (UINT)(out[3] * 255 + 0.5f);
-    auto c = [&](REAL v) { return (UINT)(v * oa + 0.5f); };
-    return oa << 24 | c(out[0]) << 16 | c(out[1]) << 8 | c(out[2]);
+    return premul(gp_adjust_color(adj, c));
 }
 
 /* draws the source rect (sx, sy, sw, sh) of b onto the device parallelogram p0 (top left), p1 (top right), p2 (bottom left) */
@@ -1733,7 +1947,8 @@ GpStatus draw_image(GpGraphics *g, GpBitmap *b, const GpPointF dp[3], REAL sx, R
     if (st != Ok) return st;
     bool copy = g->st.compositing == CompositingModeSourceCopy;
     bool nearest = g->st.interp == 5 /* NearestNeighbor */;
-    bool simple = !attr || !attr->has_matrix;
+    const GpAdjust *adj = attr && attr->get(1 /* ColorAdjustTypeBitmap */).active() ? &attr->get(1) : nullptr;
+    bool simple = !adj;
     INT iw = (INT)b->w, ih = (INT)b->h;
     for (INT y = y0; y < y1; y++) {
         BYTE *row = s.p + (size_t)(y - y0) * s.stride;
@@ -1760,7 +1975,7 @@ GpStatus draw_image(GpGraphics *g, GpBitmap *b, const GpPointF dp[3], REAL sx, R
                     p |= (t > 255 ? 255 : t) << c;
                 }
             }
-            if (!simple) p = color_matrix(p, attr->cm);
+            if (!simple) p = color_matrix(p, *adj);
             if (copy) *(uint32_t *)(row + (x - x0) * 4) = p;
             else blend(row + (x - x0) * 4, p, 256, false);
         }
@@ -1795,7 +2010,7 @@ static GpStatus new_texture(GpImage *img, const GpImageAttributes *a, INT wrap, 
     GpBitmap *src = (GpBitmap *)img, *copy = nullptr;
     GpRect rc{ (INT)lrintf(x), (INT)lrintf(y), (INT)lrintf(w), (INT)lrintf(h) };
     GpStatus st;
-    if (a && a->has_matrix) {
+    if (a && a->get(1).active()) {
         if (rc.Width <= 0 || rc.Height <= 0 || (uint64_t)rc.X + rc.Width > src->w || (uint64_t)rc.Y + rc.Height > src->h) return InvalidParameter;
         st = gp_bitmap_new((UINT)rc.Width, (UINT)rc.Height, PF_32bppPARGB, &copy);
         if (st != Ok) return st;
@@ -1803,7 +2018,7 @@ static GpStatus new_texture(GpImage *img, const GpImageAttributes *a, INT wrap, 
         if (st != Ok) { delete copy; return st; }
         for (INT j = 0; j < rc.Height; j++) {
             uint32_t *row = (uint32_t *)(copy->bits + (ptrdiff_t)j * copy->stride);
-            for (INT i = 0; i < rc.Width; i++) row[i] = color_matrix(row[i], a->cm);
+            for (INT i = 0; i < rc.Width; i++) row[i] = color_matrix(row[i], a->get(1));
         }
         copy->dpix = src->dpix; copy->dpiy = src->dpiy;
     } else {
@@ -1991,10 +2206,19 @@ GpFontFamily *new_family(const WCHAR *name)
     return f;
 }
 }
-static WINAPI GpStatus tt_GdipCreateFontFamilyFromName(const WCHAR *name, void *collection, GpFontFamily **out)
+bool gp_collection_has(const GpFontCollection *c, const WCHAR *name, WCHAR canon[32]);
+bool gp_collection_private(const GpFontCollection *c);
+static WINAPI GpStatus tt_GdipCreateFontFamilyFromName(const WCHAR *name, const GpFontCollection *collection, GpFontFamily **out)
 {
-    (void)collection;
     if (!name || !out) return InvalidParameter;
+    if (gp_collection_private(collection)) {
+        /* a private collection: only its own families (GDI finds them by name: FR_PRIVATE) */
+        WCHAR canon[32];
+        if (!name[0] || !gp_collection_has(collection, name, canon)) return FontFamilyNotFound;
+        *out = new_family(canon);
+        (*out)->coll = collection;
+        return Ok;
+    }
     if (!name[0] || !family_exists(name)) return FontFamilyNotFound;
     *out = new_family(name);
     return Ok;
@@ -2200,6 +2424,92 @@ static WINAPI GpStatus tt_GdipDrawString(GpGraphics *g, const WCHAR *s, INT n, c
     return st;
 }
 
+/* glyphs (or characters with DriverStringOptionsCmapLookup) at their own baseline positions */
+static WINAPI GpStatus tt_GdipDrawDriverString(GpGraphics *g, const WORD *text, INT n, const GpFont *font, const GpBrush *brush,
+                                               const GpPointF *pos, INT flags, const GpMatrix *m)
+{
+    if (!g || !text || !font || !brush || !pos) return InvalidParameter;
+    if (n == -1) { n = 0; while (text[n]) n++; }
+    if (n < 0 || (flags & ~7)) return InvalidParameter;
+    if (flags & 2 /* Vertical */) return NotImplemented;   /* Windows: unsupported too */
+    GP_LOCK(g);
+    if (!n) return Ok;
+    GpMatrix dm = device_matrix(g);
+    if (m) dm = mul(*m, dm);
+    if (dm.m[1] != 0 || dm.m[2] != 0) return NotImplemented;   /* rotated text */
+    REAL scale, em = font_px(g, font, &scale);
+    const Gdi &f = gdi();
+    HDC dc = f.CreateCompatibleDC(nullptr);
+    if (!dc) return OutOfMemory;
+    bool aa = g->st.text_hint != 1 && g->st.text_hint != 2;
+    HANDLE hf = make_font(font, em, aa ? 4 : 3);
+    HANDLE oldf = f.SelectObject(dc, hf);
+    TEXTMETRIC_ tm = {};
+    f.GetTextMetricsW(dc, &tm);
+    /* the device positions of the glyph origins; with RealizedAdvance only the first is given */
+    std::vector<GpPointF> dp((size_t)n);
+    std::vector<INT> dx((size_t)n);
+    auto ext = (BOOL (WINAPI *)(HDC, const WORD *, int, int, int *, int *, void *))gp_api("gdi32", (flags & 1) ? "GetTextExtentExPointW" : "GetTextExtentExPointI");
+    for (INT i = 0; i < n; i++) {
+        INT fit = 0, a = 0; LONG sz[2];
+        ext(dc, text + i, 1, 0, &fit, &a, sz);
+        dx[i] = (INT)sz[0];
+        dp[i] = (flags & 4) && i ? GpPointF{ dp[i - 1].X + dx[i - 1], dp[i - 1].Y } : xf(dm, pos[i].X, pos[i].Y);
+    }
+    REAL minx = 1e30f, maxx = -1e30f, miny = 1e30f, maxy = -1e30f;
+    for (INT i = 0; i < n; i++) {
+        minx = std::min(minx, dp[i].X); maxx = std::max(maxx, dp[i].X + dx[i] + tm.tmHeight);
+        miny = std::min(miny, dp[i].Y - tm.tmAscent); maxy = std::max(maxy, dp[i].Y + tm.tmDescent);
+    }
+    INT x0 = (INT)floorf(clamp_dev(minx)) - 1, y0 = (INT)floorf(clamp_dev(miny)) - 1;
+    INT x1 = (INT)ceilf(clamp_dev(maxx)) + 1, y1 = (INT)ceilf(clamp_dev(maxy)) + 1;
+    GpStatus st = Ok;
+    ClipCursor cc;
+    if (clip_rect(g, x0, y0, x1, y1, &cc)) {
+        INT w = x1 - x0, h = y1 - y0;
+        BIH bi = { sizeof bi, w, -h, 1, 32, 0, 0, 0, 0, 0, 0 };
+        void *bits = nullptr;
+        HANDLE dib = f.CreateDIBSection(nullptr, &bi, 0, &bits, nullptr, 0);
+        if (!dib || !bits) st = OutOfMemory;
+        else {
+            HANDLE oldb = f.SelectObject(dc, dib);
+            f.SetBkMode(dc, 1);
+            f.SetTextColor(dc, 0xffffff);
+            auto textout = (BOOL (WINAPI *)(HDC, int, int, UINT, const void *, const WORD *, UINT, const INT *))gp_api("gdi32", "ExtTextOutW");
+            auto align = (UINT (WINAPI *)(HDC, UINT))gp_api("gdi32", "SetTextAlign");
+            align(dc, 24 /* TA_BASELINE */);
+            for (INT i = 0; i < n; i++)
+                textout(dc, (INT)lrintf(dp[i].X) - x0, (INT)lrintf(dp[i].Y) - y0, (flags & 1) ? 0 : 0x10 /* ETO_GLYPH_INDEX */, nullptr, text + i, 1, nullptr);
+            f.GdiFlush();
+            Surf sf;
+            st = surf_begin(g, x0, y0, x1, y1, sf);
+            if (st == Ok) {
+                Paint paint(brush, dm, g->st.origin_x, g->st.origin_y, g->st.interp);
+                bool copy = g->st.compositing == CompositingModeSourceCopy;
+                std::vector<uint32_t> src((size_t)w);
+                for (INT y = 0; y < h; y++) {
+                    const BYTE *mk = (const BYTE *)bits + (size_t)y * w * 4;
+                    BYTE *row = sf.p + (size_t)y * sf.stride;
+                    cc.row(y + y0, x0, x1, [&](INT ra, INT rb) {
+                        paint.span(ra, rb, y + y0, src.data());
+                        for (INT x = ra - x0; x < rb - x0; x++) {
+                            UINT c = std::max({ mk[x * 4], mk[x * 4 + 1], mk[x * 4 + 2] });
+                            if (c) blend(row + x * 4, src[x - (ra - x0)], c == 255 ? 256 : c, copy);
+                        }
+                    });
+                }
+                st = surf_end(g, sf);
+            }
+            f.SelectObject(dc, oldb);
+            f.DeleteObject(dib);
+        }
+    }
+    f.SelectObject(dc, oldf);
+    if (hf) f.DeleteObject(hf);
+    f.DeleteDC(dc);
+    return st;
+}
+
 static WINAPI GpStatus tt_GdipMeasureString(GpGraphics *g, const WCHAR *s, INT n, const GpFont *font, const GpRectF *rect, const GpStringFormat *fmt,
                                             GpRectF *bounds, INT *fitted, INT *lines)
 {
@@ -2308,7 +2618,7 @@ TT_EXPORTS("gdiplus", gdiplus_draw,
     TT_X(GdipTransformMatrixPoints), TT_X(GdipSetWorldTransform), TT_X(GdipGetWorldTransform), TT_X(GdipResetWorldTransform),
     TT_X(GdipTranslateWorldTransform), TT_X(GdipScaleWorldTransform), TT_X(GdipRotateWorldTransform), TT_X(GdipMultiplyWorldTransform),
     TT_X(GdipCreateSolidFill), TT_X(GdipGetSolidFillColor), TT_X(GdipSetSolidFillColor), TT_X(GdipGetBrushType), TT_X(GdipCloneBrush), TT_X(GdipDeleteBrush),
-    TT_X(GdipCreateLineBrush), TT_X(GdipCreateLineBrushI), TT_X(GdipCreateLineBrushFromRect), TT_X(GdipCreateLineBrushFromRectI),
+    TT_X(GdipCreateLineBrush), TT_X(GdipCreateLineBrushI), TT_X(GdipCreateLineBrushFromRect), TT_X(GdipCreateLineBrushFromRectI), TT_X(GdipCreateLineBrushFromRectWithAngle), TT_X(GdipCreateLineBrushFromRectWithAngleI),
     TT_X(GdipGetLineColors), TT_X(GdipSetLineColors),
     TT_X(GdipCreateHatchBrush), TT_X(GdipGetHatchStyle), TT_X(GdipGetHatchForegroundColor), TT_X(GdipGetHatchBackgroundColor),
     TT_X(GdipCreateTexture), TT_X(GdipCreateTexture2), TT_X(GdipCreateTexture2I), TT_X(GdipCreateTextureIA), TT_X(GdipCreateTextureIAI),
@@ -2341,7 +2651,7 @@ TT_EXPORTS("gdiplus", gdiplus_draw,
     TT_X(GdipCreateFontFamilyFromName), TT_X(GdipGetGenericFontFamilySansSerif), TT_X(GdipGetGenericFontFamilySerif), TT_X(GdipGetGenericFontFamilyMonospace),
     TT_X(GdipCloneFontFamily), TT_X(GdipDeleteFontFamily), TT_X(GdipGetFamilyName), TT_X(GdipCreateFont), TT_X(GdipCreateFontFromLogfontW),
     TT_X(GdipCreateFontFromLogfontA), TT_X(GdipCreateFontFromDC), TT_X(GdipCloneFont), TT_X(GdipDeleteFont), TT_X(GdipGetFontSize), TT_X(GdipGetFontStyle),
-    TT_X(GdipGetFontUnit), TT_X(GdipGetFamily), TT_X(GdipGetFontHeight), TT_X(GdipGetLogFontW), TT_X(GdipDrawString), TT_X(GdipMeasureString),
+    TT_X(GdipGetFontUnit), TT_X(GdipGetFamily), TT_X(GdipGetFontHeight), TT_X(GdipGetLogFontW), TT_X(GdipDrawString), TT_X(GdipMeasureString), TT_X(GdipDrawDriverString),
     TT_X(GdipCreateStringFormat), TT_X(GdipStringFormatGetGenericDefault), TT_X(GdipStringFormatGetGenericTypographic), TT_X(GdipCloneStringFormat),
     TT_X(GdipDeleteStringFormat), TT_X(GdipSetStringFormatAlign), TT_X(GdipGetStringFormatAlign), TT_X(GdipSetStringFormatLineAlign),
     TT_X(GdipGetStringFormatLineAlign), TT_X(GdipSetStringFormatFlags), TT_X(GdipGetStringFormatFlags), TT_X(GdipSetStringFormatHotkeyPrefix),

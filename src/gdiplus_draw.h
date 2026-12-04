@@ -18,7 +18,7 @@
 
 enum { UnitWorld, UnitDisplay, UnitPixel, UnitPoint, UnitInch, UnitDocument, UnitMillimeter };
 enum { MatrixOrderPrepend, MatrixOrderAppend };
-enum { BrushTypeSolidColor = 0, BrushTypeHatchFill = 1, BrushTypeTextureFill = 2, BrushTypeLinearGradient = 4 };
+enum { BrushTypeSolidColor = 0, BrushTypeHatchFill = 1, BrushTypeTextureFill = 2, BrushTypePathGradient = 3, BrushTypeLinearGradient = 4 };
 enum { HatchStyleMin = 0, HatchStyleMax = 52 };
 enum { WrapModeTile, WrapModeTileFlipX, WrapModeTileFlipY, WrapModeTileFlipXY, WrapModeClamp };
 enum { CompositingModeSourceOver, CompositingModeSourceCopy };
@@ -63,10 +63,24 @@ static inline GpPointF xf(const GpMatrix &m, REAL x, REAL y) { return GpPointF{ 
 static inline bool is_identity(const GpMatrix &m) { return m.m[0] == 1 && m.m[1] == 0 && m.m[2] == 0 && m.m[3] == 1 && m.m[4] == 0 && m.m[5] == 0; }
 static inline bool axis_aligned(const GpMatrix &m) { return m.m[1] == 0 && m.m[2] == 0; }
 
+struct GpPath;
 struct GpBrush {
     INT type = BrushTypeSolidColor;
-    ARGB color = 0, color2 = 0;
-    GpPointF p1{}, p2{};      /* linear gradient: world points of colour 1 and colour 2 */
+    ARGB color = 0, color2 = 0;   /* path gradient: color is the centre colour */
+    /* linear gradient: t runs from rect.X to rect.X + rect.Width in gradient space, xform maps gradient space to world
+     * (Windows' GetLineTransform); path gradient: rect is the path's bounds, xform its brush transform */
+    GpRectF rect{};
+    GpMatrix xform;
+    std::vector<REAL> blend_f{ 1 }, blend_p{ 1 };   /* Blend: factors at positions (one entry: none) */
+    std::vector<ARGB> preset_c;                      /* InterpolationColors (empty: none) */
+    std::vector<REAL> preset_p;
+    bool gamma = false;
+    /* path gradient: the boundary (flattened polygon, world), its centre, the surround colours, the focus scales */
+    std::shared_ptr<const std::vector<GpPointF>> pg_poly;
+    INT pg_points = 0;           /* GetPathGradientPointCount: the path's point count */
+    GpPointF center{};
+    std::vector<ARGB> surround{ 0xffffffff };
+    REAL focus_x = 0, focus_y = 0;
     INT wrap = WrapModeTile;
     INT hatch = 0;                    /* HatchStyle: color is the foreground, color2 the background */
     std::shared_ptr<GpBitmap> tex;    /* texture: its own copy of the image (shared by brush copies, never written) */
@@ -97,11 +111,38 @@ struct GpPen {
     INT start_cap = LineCapFlat, end_cap = LineCapFlat, join = LineJoinMiter;
     REAL miter_limit = 10;
     std::shared_ptr<const GpCustomLineCap> custom_start, custom_end;   /* the pen's own copies (LineCapCustom) */
+    GpMatrix xform;                   /* the pen transform (scales the nib) */
+    std::vector<REAL> compound;       /* compound array: [start, end) pairs across the width, 0..1 */
+    INT align = 0;                    /* PenAlignmentCenter 0, Inset 1 */
 };
-struct GpFontFamily { WCHAR name[32] = {}; };
+struct GpFontCollection;
+struct GpFontFamily { WCHAR name[32] = {}; const GpFontCollection *coll = nullptr; };
 struct GpFont { GpFontFamily family; REAL size = 0; INT style = 0, unit = UnitPoint; };
-struct GpStringFormat { INT flags = 0, align = 0, line_align = 0, hotkey = 0, trimming = 1; bool typographic = false; };
-struct GpImageAttributes { bool has_matrix = false; REAL cm[5][5] = {}; INT wrap = WrapModeClamp; };
+struct GpStringFormat {
+    INT flags = 0, align = 0, line_align = 0, hotkey = 0, trimming = 1; bool typographic = false;
+    WORD lang = 0, digit_lang = 0; INT digit_sub = 0;
+    REAL tab_first = 0; std::vector<REAL> tabs;
+    std::vector<std::pair<INT, INT>> ranges;   /* SetMeasurableCharacterRanges: (first, length) */
+};
+/* ImageAttributes: one adjustment set per ColorAdjustType (Default, Bitmap, Brush, Pen, Text). A type uses its own set
+ * once any setting was made for it, else the Default set (Windows) */
+struct GpAdjust {
+    bool used = false, noop = false;
+    bool cm_on = false; INT cm_flags = 0; REAL cm[5][5] = {}, gray[5][5] = {};
+    bool key_on = false; ARGB key_lo = 0, key_hi = 0;
+    bool remap_on = false; std::vector<std::pair<ARGB, ARGB>> remap;
+    bool gamma_on = false; REAL gamma = 1;
+    bool thr_on = false; REAL thr = 0;
+    bool chan_on = false; INT chan = 0;   /* ColorChannelFlagsC/M/Y/K */
+    bool active() const { return !noop && (cm_on || key_on || remap_on || gamma_on || thr_on || chan_on); }
+};
+struct GpImageAttributes {
+    GpAdjust a[5];
+    INT wrap = WrapModeClamp; ARGB outside = 0; bool clamp = false; bool cached_bg = false;
+    const GpAdjust &get(INT type) const { return a[type].used ? a[type] : a[0]; }
+};
+/* a straight (not premultiplied) ARGB colour through an adjustment set */
+ARGB gp_adjust_color(const GpAdjust &a, ARGB c);
 
 struct GpPath {
     std::vector<GpPointF> pts;
@@ -145,7 +186,9 @@ struct GpState {
         comp_quality = 0, pixel_offset = 0, text_hint = 0, text_contrast = 4, page_unit = UnitDisplay;
     REAL page_scale = 1;
     GpMatrix world;
-    RTree clip;               /* device space; NULL: infinite */
+    RTree clip;               /* device space, the container's clip included; NULL: infinite */
+    GpMatrix base;            /* BeginContainer: the container's world -> the outer world */
+    RTree base_clip;          /* the containers' clip (device space); NULL: none */
     INT origin_x = 0, origin_y = 0;
 };
 struct GpGraphics {

@@ -4,8 +4,10 @@
  * GDI+ is part of Windows (no redistributable for 1.1), so Titania provides it as an OS component: images decode and
  * encode through Titania's WIC (src/wic*.cpp), drawing is a premultiplied-BGRA software rasteriser (src/gdiplus_draw.cpp)
  * that writes into bitmaps directly and into HDCs through a 32 bpp DIB (read back, composite, blit back, so the DC's
- * own clipping and mapping apply). The flat API subset games and launchers use is implemented; every other export is
- * the loader's unimplemented-import stub, which returns NotImplemented (STUB_GPSTATUS, src/loader_builtin.cpp).
+ * own clipping and mapping apply). All 630 exports of Windows 10's gdiplus.dll exist (src/ordinals.inc has their
+ * ordinals): images (src/gdiplus.cpp, src/gdiplus_image.cpp), drawing, brushes and text (src/gdiplus_draw.cpp,
+ * src/gdiplus_brush.cpp, src/gdiplus_text.cpp), paths and regions (src/gdiplus_path.cpp, src/gdiplus_region.cpp),
+ * metafiles (src/gdiplus_metafile.cpp). The loader picks this builtin by default (TITANIA_GDIPLUS=proton: Wine's).
  */
 #pragma once
 #include "wic.h"
@@ -39,11 +41,17 @@ enum { ImageTypeUnknown = 0, ImageTypeBitmap = 1, ImageTypeMetafile = 2 };
 const wic_pf *gp_wic_format(PixelFormat f);
 static inline UINT gp_bpp(PixelFormat f) { return (f >> 8) & 0xff; }
 
+/* a property item (EXIF/TIFF tag, PNG chunk, GIF extension): PropertyTagType* and the raw value bytes */
+struct GpProp { UINT id; WORD type; std::vector<BYTE> v; };
+enum { PropertyTagTypeByte = 1, PropertyTagTypeASCII = 2, PropertyTagTypeShort = 3, PropertyTagTypeLong = 4,
+       PropertyTagTypeRational = 5, PropertyTagTypeSByte = 6, PropertyTagTypeUndefined = 7, PropertyTagTypeSShort = 8,
+       PropertyTagTypeSLONG = 9, PropertyTagTypeSRational = 10, PropertyTagTypeFloat = 11, PropertyTagTypeDouble = 12 };
 struct GpImage {
     int type = ImageTypeBitmap;
     GUID raw;                 /* ImageFormat* of the source file (MemoryBMP for created bitmaps) */
     UINT flags = 0;           /* ImageFlags* */
     REAL dpix = 96, dpiy = 96;
+    std::vector<GpProp> props;   /* in Windows' order (src/gdiplus_image.cpp gp_read_props) */
 };
 struct GpBitmap : GpImage {
     UINT w = 0, h = 0;
@@ -71,12 +79,18 @@ struct GpBitmap : GpImage {
     bool pbgra_valid = false;
     pthread_mutex_t pbgra_mu = PTHREAD_MUTEX_INITIALIZER;   /* pbgra's allocation and refill (two drawing threads) */
     int busy = 0;             /* a Graphics on it handed out its HDC (GdipGetDC) */
+    struct GpMeta *meta = nullptr;   /* ImageTypeMetafile: the EMF (src/gdiplus_metafile.cpp) */
     ~GpBitmap();
     void dirty() { __atomic_store_n(&pbgra_valid, false, __ATOMIC_RELEASE); }
     const BYTE *source_pbgra(INT *stride);   /* NULL: out of memory */
 };
 
 GpStatus gp_status(HRESULT hr);
+/* metafiles (src/gdiplus_metafile.cpp) */
+GpMeta *gp_meta_clone(const GpMeta *m);
+void gp_meta_free(GpMeta *m);
+void gp_meta_end_recording(GpBitmap *b);
+bool gp_meta_recording(const GpBitmap *b);
 /* a bitmap of w x h in fmt with zeroed pixels (Windows: transparent black) */
 GpStatus gp_bitmap_new(UINT w, UINT h, PixelFormat fmt, GpBitmap **out);
 /* copies rc of b converted to dst (a WIC format) into d */
@@ -85,3 +99,20 @@ GpStatus gp_bitmap_read(GpBitmap *b, const GpRect &rc, const wic_pf *dst, BYTE *
 GpStatus gp_bitmap_clone_area(GpBitmap *src, const GpRect &rc, GpBitmap **out);
 GpStatus gp_bitmap_write(GpBitmap *b, const GpRect &rc, const wic_pf *src, const BYTE *s, INT sstride);
 void *gp_api(const char *dll, const char *name);
+IWICImagingFactory2_ *gp_factory();
+/* decodes frame index of dec into b (pixels, format, palette, resolution, flags) */
+GpStatus gp_decode_frame(IWICBitmapDecoder_ *dec, UINT index, GpBitmap *b);
+/* the property items of frame index (src/gdiplus_image.cpp): replaces b->props */
+void gp_read_props(IWICBitmapDecoder_ *dec, UINT index, GpBitmap *b);
+GpStatus gp_encode(GpBitmap *b, IStream_ *s, const GUID *clsid, const void *params);
+/* a codec CLSID GDI+ can encode with: its WIC container (NULL: none) */
+const GUID *gp_encoder_container(const GUID &clsid);
+TT_GUID(ImageFormatMemoryBMP, 0xb96b3caa, 0x0728, 0x11d3, 0x9d, 0x7b, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e);
+TT_GUID(ImageFormatBMP, 0xb96b3cab, 0x0728, 0x11d3, 0x9d, 0x7b, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e);
+TT_GUID(ImageFormatEMF, 0xb96b3cac, 0x0728, 0x11d3, 0x9d, 0x7b, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e);
+TT_GUID(ImageFormatWMF, 0xb96b3cad, 0x0728, 0x11d3, 0x9d, 0x7b, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e);
+TT_GUID(ImageFormatJPEG, 0xb96b3cae, 0x0728, 0x11d3, 0x9d, 0x7b, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e);
+TT_GUID(ImageFormatPNG, 0xb96b3caf, 0x0728, 0x11d3, 0x9d, 0x7b, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e);
+TT_GUID(ImageFormatGIF, 0xb96b3cb0, 0x0728, 0x11d3, 0x9d, 0x7b, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e);
+TT_GUID(ImageFormatTIFF, 0xb96b3cb1, 0x0728, 0x11d3, 0x9d, 0x7b, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e);
+TT_GUID(ImageFormatIcon, 0xb96b3cb5, 0x0728, 0x11d3, 0x9d, 0x7b, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e);

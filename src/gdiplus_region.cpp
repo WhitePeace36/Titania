@@ -926,6 +926,7 @@ static GpStatus set_clip(GpGraphics *g, const RTree &dev, INT mode)
     GP_LOCK(g);
     RTree cur = g->st.clip ? g->st.clip : rn_infinite();
     RTree t = rn_combine(cur, dev, mode);
+    if (g->st.base_clip) t = rn_combine(t, g->st.base_clip, CombineModeIntersect);   /* inside a container */
     g->st.clip = t->kind == RN_INFINITE ? nullptr : t;
     return Ok;
 }
@@ -966,7 +967,7 @@ static WINAPI GpStatus tt_GdipSetClipGraphics(GpGraphics *g, GpGraphics *src, IN
     if (!ls.ok) return ObjectBusy;
     return set_clip(g, src->st.clip ? src->st.clip : rn_infinite(), mode);
 }
-static WINAPI GpStatus tt_GdipResetClip(GpGraphics *g) { if (!g) return InvalidParameter; GP_LOCK(g); g->st.clip = nullptr; return Ok; }
+static WINAPI GpStatus tt_GdipResetClip(GpGraphics *g) { if (!g) return InvalidParameter; GP_LOCK(g); g->st.clip = g->st.base_clip; return Ok; }
 /* the clip in world coordinates */
 static RTree world_clip(GpGraphics *g)
 {

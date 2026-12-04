@@ -1,0 +1,1284 @@
+/*
+ * GDI+ image extras: property items (EXIF/TIFF tags, PNG chunks, GIF extensions), RotateFlip, thumbnails, encoder
+ * parameter lists, GDI DIBs and resources, cached bitmaps, palettes, histograms, format conversion, effects, image
+ * items, multi-frame saving and the test/abort controls.
+ *
+ * Property items follow Windows (Wine's tests as the reference): TIFF and EXIF tags in file order with the EXIF, GPS
+ * and interoperability IFDs flattened after IFD0, then the JPEG quantisation tables (PropertyTagLuminanceTable,
+ * PropertyTagChrominanceTable); PNG tIME/tEXt/gAMA/cHRM/hIST in chunk order and then PixelUnit/PixelPerUnitX/Y;
+ * GIF FrameDelay (one per frame), comment, LoopCount, GlobalPalette, IndexBackground and IndexTransparent of frame 0.
+ */
+#include "gdiplus_draw.h"
+
+namespace {
+template <class F> F api(const char *n) { return (F)gp_api("gdiplus", n); }
+
+struct PropertyItem_ { UINT id; ULONG length; WORD type; void *value; };
+
+enum : UINT {
+    PropertyTagImageDescription = 0x10e, PropertyTagEquipModel = 0x110, PropertyTagSoftwareUsed = 0x131,
+    PropertyTagDateTime = 0x132, PropertyTagArtist = 0x13b, PropertyTagWhitePoint = 0x13e,
+    PropertyTagPrimaryChromaticities = 0x13f, PropertyTagGamma = 0x301, PropertyTagImageTitle = 0x320,
+    PropertyTagFrameDelay = 0x5100, PropertyTagLoopCount = 0x5101, PropertyTagGlobalPalette = 0x5102,
+    PropertyTagIndexBackground = 0x5103, PropertyTagIndexTransparent = 0x5104, PropertyTagPixelUnit = 0x5110,
+    PropertyTagPixelPerUnitX = 0x5111, PropertyTagPixelPerUnitY = 0x5112, PropertyTagPaletteHistogram = 0x5113,
+    PropertyTagLuminanceTable = 0x5090, PropertyTagChrominanceTable = 0x5091, PropertyTagCopyright = 0x8298,
+    PropertyTagExifUserComment = 0x9286,
+};
+
+void add_prop(std::vector<GpProp> &out, UINT id, WORD type, const void *p, size_t n)
+{
+    GpProp g{ id, type, {} };
+    g.v.assign((const BYTE *)p, (const BYTE *)p + n);
+    out.push_back(std::move(g));
+}
+
+/* a metadata value as a property item: the PROPVARIANT types of Titania's IFD readers */
+bool pv_to_prop(const PROPVARIANT &v, UINT id, std::vector<GpProp> &out)
+{
+    USHORT vt = v.vt & ~VT_VECTOR;
+    bool vec = v.vt & VT_VECTOR;
+    WORD type;
+    UINT es;
+    switch (vt) {
+    case VT_UI1: type = PropertyTagTypeByte; es = 1; break;
+    case VT_I1: type = PropertyTagTypeSByte; es = 1; break;
+    case VT_UI2: type = PropertyTagTypeShort; es = 2; break;
+    case VT_I2: type = PropertyTagTypeSShort; es = 2; break;
+    case VT_UI4: type = PropertyTagTypeLong; es = 4; break;
+    case VT_I4: type = PropertyTagTypeSLONG; es = 4; break;
+    case VT_UI8: type = PropertyTagTypeRational; es = 8; break;
+    case VT_I8: type = PropertyTagTypeSRational; es = 8; break;
+    case VT_R4: type = PropertyTagTypeFloat; es = 4; break;
+    case VT_R8: type = PropertyTagTypeDouble; es = 8; break;
+    case VT_LPSTR: {
+        if (vec || !v.pwszVal) return false;
+        const char *s = (const char *)v.pwszVal;
+        add_prop(out, id, PropertyTagTypeASCII, s, strlen(s) + 1);
+        return true;
+    }
+    case VT_BLOB:
+        if (vec) return false;
+        add_prop(out, id, PropertyTagTypeUndefined, v.blob.pBlobData, v.blob.cbSize);
+        return true;
+    default: return false;
+    }
+    if (vec) add_prop(out, id, type, v.blob.pBlobData, (size_t)v.blob.cbSize * es);
+    else add_prop(out, id, type, &v.uhVal, es);
+    return true;
+}
+
+/* every reader of a block reader (frame or decoder), released by the caller */
+std::vector<IWICMetadataReader_ *> blocks_of(tt::IUnknown *u)
+{
+    std::vector<IWICMetadataReader_ *> r;
+    IWICMetadataBlockReader_ *br = nullptr;
+    if (!u || u->QueryInterface(IID_IWICMetadataBlockReader, (void **)&br) != S_OK || !br) return r;
+    UINT n = 0;
+    br->GetCount(&n);
+    for (UINT i = 0; i < n; i++) {
+        IWICMetadataReader_ *m = nullptr;
+        if (br->GetReaderByIndex(i, &m) == S_OK && m) r.push_back(m);
+    }
+    br->Release();
+    return r;
+}
+void release_all(std::vector<IWICMetadataReader_ *> &v) { for (auto *m : v) m->Release(); v.clear(); }
+GUID format_of(IWICMetadataReader_ *m) { GUID g{}; m->GetMetadataFormat(&g); return g; }
+/* the value of a named item ("Delay") */
+bool named_value(IWICMetadataReader_ *m, const char16_t *name, PROPVARIANT *v)
+{
+    PROPVARIANT id{};
+    id.vt = VT_LPWSTR; id.pwszVal = (WCHAR *)name;
+    memset(v, 0, sizeof *v);
+    return m->GetValue(nullptr, &id, v) == S_OK;
+}
+
+/* an IFD reader's items, nested IFDs (EXIF, GPS, interoperability) flattened after it */
+void ifd_props(IWICMetadataReader_ *m, std::vector<GpProp> &out, int depth)
+{
+    UINT n = 0;
+    m->GetCount(&n);
+    std::vector<IWICMetadataReader_ *> subs;
+    for (UINT i = 0; i < n; i++) {
+        PROPVARIANT id{}, v{};
+        if (m->GetValueByIndex(i, nullptr, &id, &v) != S_OK) continue;
+        if (id.vt == VT_UI2) {
+            if (v.vt == VT_UNKNOWN && v.punkVal && depth < 3) {
+                IWICMetadataReader_ *sub = nullptr;
+                if (((tt::IUnknown *)v.punkVal)->QueryInterface(IID_IUnknown, (void **)&sub) == S_OK) subs.push_back(sub);
+            } else pv_to_prop(v, (USHORT)id.uhVal, out);
+        }
+        wic_pv_clear(&id); wic_pv_clear(&v);
+    }
+    for (auto *s : subs) { ifd_props(s, out, depth + 1); s->Release(); }
+}
+
+uint32_t be32(const BYTE *p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+
+/* the JPEG quantisation tables 0 and 1 as 64 shorts in natural (row) order */
+void jpeg_tables(const BYTE *p, size_t n, std::vector<GpProp> &out)
+{
+    static const BYTE zigzag[64] = { 0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48,
+        41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+        52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63 };
+    USHORT tab[2][64];
+    bool have[2] = {};
+    for (size_t o = 2; o + 4 <= n && p[o] == 0xff;) {
+        BYTE mk = p[o + 1];
+        if (mk == 0xd8 || (mk >= 0xd0 && mk <= 0xd7) || mk == 0x01 || mk == 0xff) { o += mk == 0xff ? 1 : 2; continue; }
+        if (mk == 0xda || mk == 0xd9) break;
+        size_t len = (size_t)p[o + 2] << 8 | p[o + 3];
+        if (len < 2 || o + 2 + len > n) break;
+        if (mk == 0xdb) {
+            for (size_t q = o + 4, e = o + 2 + len; q < e;) {
+                BYTE pq = p[q] >> 4, tq = p[q] & 15;
+                size_t sz = pq ? 128 : 64;
+                if (q + 1 + sz > e) break;
+                if (tq < 2) {
+                    for (int i = 0; i < 64; i++)
+                        tab[tq][zigzag[i]] = pq ? (USHORT)(p[q + 1 + 2 * i] << 8 | p[q + 2 + 2 * i]) : p[q + 1 + i];
+                    have[tq] = true;
+                }
+                q += 1 + sz;
+            }
+        }
+        o += 2 + len;
+    }
+    if (have[0]) add_prop(out, PropertyTagLuminanceTable, PropertyTagTypeShort, tab[0], 128);
+    if (have[1]) add_prop(out, PropertyTagChrominanceTable, PropertyTagTypeShort, tab[1], 128);
+}
+
+void png_props(const BYTE *p, size_t n, std::vector<GpProp> &out)
+{
+    static const struct { const char *key; UINT id; } keys[] = {
+        { "Title", PropertyTagImageTitle }, { "Author", PropertyTagArtist }, { "Description", PropertyTagImageDescription },
+        { "Copyright", PropertyTagCopyright }, { "Software", PropertyTagSoftwareUsed }, { "Source", PropertyTagEquipModel },
+        { "Comment", PropertyTagExifUserComment },
+    };
+    bool seen_text[7] = {}, gamma = false, chrm = false, time = false, hist = false;
+    uint32_t ppx = 0, ppy = 0;
+    for (size_t o = 8; o + 12 <= n;) {
+        uint32_t len = be32(p + o);
+        if (o + 12 + (uint64_t)len > n) break;
+        const BYTE *t = p + o + 4, *d = t + 4;
+        if (!memcmp(t, "IDAT", 4) || !memcmp(t, "IEND", 4)) { if (!memcmp(t, "IEND", 4)) break; }
+        else if (!memcmp(t, "tEXt", 4)) {
+            const BYTE *z = (const BYTE *)memchr(d, 0, len);
+            if (z) for (int k = 0; k < 7; k++)
+                if (!seen_text[k] && (size_t)(z - d) == strlen(keys[k].key) && !memcmp(d, keys[k].key, z - d)) {
+                    seen_text[k] = true;
+                    std::vector<BYTE> s(z + 1, d + len);
+                    s.push_back(0);
+                    add_prop(out, keys[k].id, PropertyTagTypeASCII, s.data(), s.size());
+                }
+        } else if (!memcmp(t, "gAMA", 4) && len >= 4 && !gamma) {
+            gamma = true;
+            uint32_t r[2] = { 100000, be32(d) };
+            add_prop(out, PropertyTagGamma, PropertyTagTypeRational, r, 8);
+        } else if (!memcmp(t, "cHRM", 4) && len >= 32 && !chrm) {
+            chrm = true;
+            uint32_t w[4] = { be32(d), 100000, be32(d + 4), 100000 }, c[12];
+            for (int i = 0; i < 6; i++) { c[2 * i] = be32(d + 8 + 4 * i); c[2 * i + 1] = 100000; }
+            add_prop(out, PropertyTagWhitePoint, PropertyTagTypeRational, w, 16);
+            add_prop(out, PropertyTagPrimaryChromaticities, PropertyTagTypeRational, c, 48);
+        } else if (!memcmp(t, "tIME", 4) && len >= 7 && !time) {
+            time = true;
+            char s[24];
+            snprintf(s, sizeof s, "%04u:%02u:%02u %02u:%02u:%02u", (unsigned)(d[0] << 8 | d[1]), d[2] % 100u, d[3] % 100u, d[4] % 100u, d[5] % 100u, d[6] % 100u);
+            add_prop(out, PropertyTagDateTime, PropertyTagTypeASCII, s, 20);
+        } else if (!memcmp(t, "hIST", 4) && len >= 2 && !hist) {
+            hist = true;
+            std::vector<USHORT> h(len / 2);
+            for (size_t i = 0; i < h.size(); i++) h[i] = (USHORT)(d[2 * i] << 8 | d[2 * i + 1]);
+            add_prop(out, PropertyTagPaletteHistogram, PropertyTagTypeShort, h.data(), h.size() * 2);
+        } else if (!memcmp(t, "pHYs", 4) && len >= 9) {
+            /* Windows: the pixels per metre when the unit is the metre, else 0 */
+            if (d[8] == 1) { ppx = be32(d); ppy = be32(d + 4); }
+        }
+        o += 12 + len;
+    }
+    BYTE unit = 1;
+    add_prop(out, PropertyTagPixelUnit, PropertyTagTypeByte, &unit, 1);
+    add_prop(out, PropertyTagPixelPerUnitX, PropertyTagTypeLong, &ppx, 4);
+    add_prop(out, PropertyTagPixelPerUnitY, PropertyTagTypeLong, &ppy, 4);
+}
+
+/* a GIF metadata item as a small integer (Delay, TransparentColorIndex) */
+bool small_int(IWICMetadataReader_ *m, const char16_t *name, LONG *out)
+{
+    PROPVARIANT v;
+    if (!named_value(m, name, &v)) return false;
+    bool ok = v.vt == VT_UI1 || v.vt == VT_UI2 || v.vt == VT_BOOL;
+    if (ok) *out = v.vt == VT_UI1 ? (BYTE)v.uhVal : v.vt == VT_BOOL ? (v.boolVal != 0) : (USHORT)v.uhVal;
+    wic_pv_clear(&v);
+    return ok;
+}
+
+void gif_props(IWICBitmapDecoder_ *dec, std::vector<GpProp> &out)
+{
+    UINT frames = 0;
+    dec->GetFrameCount(&frames);
+    /* a frame without a graphic control extension repeats the previous delay (Windows) */
+    std::vector<LONG> delay(frames);
+    LONG d = 0, transparent = -1;
+    for (UINT i = 0; i < frames; i++) {
+        IWICBitmapFrameDecode_ *f = nullptr;
+        if (dec->GetFrame(i, &f) == S_OK && f) {
+            auto bl = blocks_of(f);
+            for (auto *m : bl) if (format_of(m) == GUID_MetadataFormatGCE) {
+                small_int(m, u"Delay", &d);
+                LONG flag = 0, idx = 0;
+                if (i == 0 && small_int(m, u"TransparencyFlag", &flag) && flag && small_int(m, u"TransparentColorIndex", &idx)) transparent = idx;
+            }
+            release_all(bl);
+            f->Release();
+        }
+        delay[i] = d;
+    }
+    add_prop(out, PropertyTagFrameDelay, PropertyTagTypeLong, delay.data(), delay.size() * 4);
+    auto bl = blocks_of(dec);
+    bool comment = false, loop = false, gct = false;
+    LONG bg = 0;
+    SHORT loops = 1;
+    for (auto *m : bl) {
+        GUID g = format_of(m);
+        PROPVARIANT v;
+        if (g == GUID_MetadataFormatGifComment && !comment && named_value(m, u"TextEntry", &v)) {
+            comment = pv_to_prop(v, PropertyTagExifUserComment, out);
+            wic_pv_clear(&v);
+        } else if (g == GUID_MetadataFormatAPE && !loop && named_value(m, u"Application", &v)) {
+            bool netscape = v.vt == (VT_VECTOR | VT_UI1) && v.blob.cbSize == 11 &&
+                (!memcmp(v.blob.pBlobData, "NETSCAPE2.0", 11) || !memcmp(v.blob.pBlobData, "ANIMEXTS1.0", 11));
+            wic_pv_clear(&v);
+            if (netscape && named_value(m, u"Data", &v)) {
+                if (v.vt == (VT_VECTOR | VT_UI1) && v.blob.cbSize >= 4 && v.blob.pBlobData[0] == 3 && v.blob.pBlobData[1] == 1) {
+                    loops = (SHORT)(v.blob.pBlobData[2] | v.blob.pBlobData[3] << 8);
+                    loop = true;
+                }
+                wic_pv_clear(&v);
+            }
+        } else if (g == GUID_MetadataFormatLSD) {
+            LONG flag = 0;
+            if (small_int(m, u"GlobalColorTableFlag", &flag) && flag) { gct = true; small_int(m, u"BackgroundColorIndex", &bg); }
+        }
+    }
+    release_all(bl);
+    if (!comment) {
+        /* comments may sit at frame level */
+    }
+    add_prop(out, PropertyTagLoopCount, PropertyTagTypeShort, &loops, 2);
+    if (gct) {
+        IWICPalette_ *p = nullptr;
+        std::vector<WICColor> pal;
+        if (wic_create_palette(&p) == S_OK && p) {
+            if (dec->CopyPalette(p) == S_OK) pal = wic_palette_get(p);
+            p->Release();
+        }
+        if (!pal.empty()) {
+            std::vector<BYTE> rgb(pal.size() * 3);
+            for (size_t i = 0; i < pal.size(); i++) { rgb[3 * i] = (BYTE)(pal[i] >> 16); rgb[3 * i + 1] = (BYTE)(pal[i] >> 8); rgb[3 * i + 2] = (BYTE)pal[i]; }
+            add_prop(out, PropertyTagGlobalPalette, PropertyTagTypeByte, rgb.data(), rgb.size());
+        }
+        BYTE b = (BYTE)bg;
+        add_prop(out, PropertyTagIndexBackground, PropertyTagTypeByte, &b, 1);
+    }
+    if (transparent >= 0) { BYTE t = (BYTE)transparent; add_prop(out, PropertyTagIndexTransparent, PropertyTagTypeByte, &t, 1); }
+}
+}
+
+void gp_read_props(IWICBitmapDecoder_ *dec, UINT index, GpBitmap *b)
+{
+    std::vector<GpProp> out;
+    std::shared_ptr<wic_bytes> raw = wic_decoder_bytes(dec);
+    if (b->raw == ImageFormatGIF) gif_props(dec, out);
+    else if (b->raw == ImageFormatPNG) { if (raw) png_props(raw->p, raw->n, out); }
+    else if (b->raw == ImageFormatTIFF || b->raw == ImageFormatJPEG) {
+        IWICBitmapFrameDecode_ *f = nullptr;
+        if (dec->GetFrame(index, &f) == S_OK && f) {
+            auto bl = blocks_of(f);
+            for (auto *m : bl) {
+                GUID g = format_of(m);
+                if (g == GUID_MetadataFormatIfd) ifd_props(m, out, 0);
+                else if (g == GUID_MetadataFormatApp1) {
+                    /* APP1: one item whose value is the IFD0 reader */
+                    PROPVARIANT id{}, v{};
+                    if (m->GetValueByIndex(0, nullptr, &id, &v) == S_OK && v.vt == VT_UNKNOWN && v.punkVal) {
+                        IWICMetadataReader_ *ifd = nullptr;
+                        if (((tt::IUnknown *)v.punkVal)->QueryInterface(IID_IUnknown, (void **)&ifd) == S_OK) { ifd_props(ifd, out, 0); ifd->Release(); }
+                    }
+                    wic_pv_clear(&id); wic_pv_clear(&v);
+                }
+            }
+            release_all(bl);
+            f->Release();
+        }
+        if (b->raw == ImageFormatJPEG && raw) jpeg_tables(raw->p, raw->n, out);
+    }
+    b->props = std::move(out);
+}
+
+/* ================================================================== property items */
+static size_t props_total(const GpImage *img)
+{
+    size_t t = 0;
+    for (const GpProp &p : img->props) t += sizeof(PropertyItem_) + p.v.size();
+    return t;
+}
+static const GpProp *find_prop(const GpImage *img, UINT id)
+{
+    for (const GpProp &p : img->props) if (p.id == id) return &p;
+    return nullptr;
+}
+static WINAPI GpStatus tt_GdipGetPropertyCount(GpImage *img, UINT *n)
+{
+    if (!img || !n) return InvalidParameter;
+    *n = (UINT)img->props.size();
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetPropertyIdList(GpImage *img, UINT n, UINT *list)
+{
+    if (!img || !list) return InvalidParameter;
+    if (img->type != ImageTypeBitmap) return NotImplemented;
+    if (n != img->props.size()) return InvalidParameter;
+    for (UINT i = 0; i < n; i++) list[i] = img->props[i].id;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetPropertyItemSize(GpImage *img, UINT id, UINT *size)
+{
+    if (!img || !size) return InvalidParameter;
+    if (img->type != ImageTypeBitmap) return NotImplemented;
+    const GpProp *p = find_prop(img, id);
+    if (!p) return PropertyNotFound;
+    *size = (UINT)(sizeof(PropertyItem_) + p->v.size());
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetPropertyItem(GpImage *img, UINT id, UINT size, PropertyItem_ *item)
+{
+    if (!img || !item) return InvalidParameter;
+    if (img->type != ImageTypeBitmap) return NotImplemented;
+    const GpProp *p = find_prop(img, id);
+    if (!p) return PropertyNotFound;
+    if (size != sizeof(PropertyItem_) + p->v.size()) return InvalidParameter;
+    item->id = p->id; item->length = (ULONG)p->v.size(); item->type = p->type;
+    item->value = item + 1;
+    if (!p->v.empty()) memcpy(item + 1, p->v.data(), p->v.size());
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetPropertySize(GpImage *img, UINT *size, UINT *n)
+{
+    if (!img || !size || !n) return InvalidParameter;
+    if (img->type != ImageTypeBitmap) return NotImplemented;
+    *size = (UINT)props_total(img);
+    *n = (UINT)img->props.size();
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetAllPropertyItems(GpImage *img, UINT size, UINT n, PropertyItem_ *items)
+{
+    if (!img || !items) return InvalidParameter;
+    if (img->type != ImageTypeBitmap) return NotImplemented;
+    if (n != img->props.size() || size != props_total(img)) return InvalidParameter;
+    if (!n) return GenericError;   /* Windows: nothing to return */
+    BYTE *val = (BYTE *)(items + n);
+    for (UINT i = 0; i < n; i++) {
+        const GpProp &p = img->props[i];
+        items[i].id = p.id; items[i].length = (ULONG)p.v.size(); items[i].type = p.type; items[i].value = val;
+        if (!p.v.empty()) memcpy(val, p.v.data(), p.v.size());
+        val += p.v.size();
+    }
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipSetPropertyItem(GpImage *img, const PropertyItem_ *item)
+{
+    if (!img || !item || (item->length && !item->value)) return InvalidParameter;
+    if (img->type != ImageTypeBitmap) return NotImplemented;
+    if (item->type < PropertyTagTypeByte || item->type > PropertyTagTypeDouble) return InvalidParameter;
+    GpProp np{ item->id, item->type, {} };
+    np.v.assign((const BYTE *)item->value, (const BYTE *)item->value + item->length);
+    for (GpProp &p : img->props) if (p.id == item->id) { p = std::move(np); return Ok; }
+    img->props.push_back(std::move(np));
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipRemovePropertyItem(GpImage *img, UINT id)
+{
+    if (!img) return InvalidParameter;
+    if (img->type != ImageTypeBitmap) return NotImplemented;
+    for (size_t i = 0; i < img->props.size(); i++)
+        if (img->props[i].id == id) { img->props.erase(img->props.begin() + i); return Ok; }
+    return PropertyNotFound;
+}
+
+/* ================================================================== RotateFlip */
+enum { RotateNoneFlipNone, Rotate90FlipNone, Rotate180FlipNone, Rotate270FlipNone, RotateNoneFlipX, Rotate90FlipX,
+       Rotate180FlipX, Rotate270FlipX };
+static inline UINT get_px(const BYTE *row, UINT x, UINT bpp)
+{
+    switch (bpp) {
+    case 1: return row[x >> 3] >> (7 - (x & 7)) & 1;
+    case 4: return row[x >> 1] >> (x & 1 ? 0 : 4) & 15;
+    default: return row[x];
+    }
+}
+static inline void put_px(BYTE *row, UINT x, UINT bpp, UINT v)
+{
+    switch (bpp) {
+    case 1: { BYTE m = (BYTE)(0x80 >> (x & 7)); row[x >> 3] = v ? row[x >> 3] | m : row[x >> 3] & ~m; break; }
+    case 4: { int s = x & 1 ? 0 : 4; row[x >> 1] = (BYTE)((row[x >> 1] & ~(15 << s)) | (v & 15) << s); break; }
+    default: row[x] = (BYTE)v;
+    }
+}
+static WINAPI GpStatus tt_GdipImageRotateFlip(GpImage *img, INT type)
+{
+    if (!img || type < RotateNoneFlipNone || type > Rotate270FlipX) return InvalidParameter;
+    if (img->type != ImageTypeBitmap) return NotImplemented;
+    GpBitmap *b = (GpBitmap *)img;
+    if (b->locked) return WrongState;
+    if (b->busy) return ObjectBusy;
+    if (type == RotateNoneFlipNone) return Ok;
+    /* as a 3-bit transform: rotation r (quarter turns clockwise) after an optional flip of x */
+    UINT r = type & 3;
+    bool flipx = type >= RotateNoneFlipX;
+    UINT sw = b->w, sh = b->h, dw = r & 1 ? sh : sw, dh = r & 1 ? sw : sh;
+    UINT bpp = b->pf->bpp;
+    uint64_t dstride = wic_default_stride(bpp, dw);
+    size_t n;
+    if (dstride > 0x7fffffff || !wic_alloc_size(dstride, dh, 1, &n)) return OutOfMemory;
+    BYTE *dst = (BYTE *)calloc(1, n ? n : 1);
+    if (!dst) return OutOfMemory;
+    UINT bytes = bpp >= 8 ? bpp / 8 : 0;
+    for (UINT y = 0; y < dh; y++) {
+        BYTE *drow = dst + (size_t)y * dstride;
+        for (UINT x = 0; x < dw; x++) {
+            /* the source pixel of destination (x, y): undo the rotation, then the flip */
+            UINT sx, sy;
+            switch (r) {
+            case 0: sx = x; sy = y; break;
+            case 1: sx = y; sy = sh - 1 - x; break;
+            case 2: sx = sw - 1 - x; sy = sh - 1 - y; break;
+            default: sx = sw - 1 - y; sy = x; break;
+            }
+            if (flipx) sx = sw - 1 - sx;
+            const BYTE *srow = b->bits + (intptr_t)sy * b->stride;
+            if (bytes) memcpy(drow + (size_t)x * bytes, srow + (size_t)sx * bytes, bytes);
+            else put_px(drow, x, bpp, get_px(srow, sx, bpp));
+        }
+    }
+    free(b->own);
+    b->own = b->bits = dst;
+    b->stride = (INT)dstride;
+    b->w = dw; b->h = dh;
+    if (r & 1) std::swap(b->dpix, b->dpiy);
+    b->dirty();
+    return Ok;
+}
+
+/* ================================================================== thumbnails */
+typedef BOOL (WINAPI *ThumbAbort)(void *);
+static WINAPI GpStatus tt_GdipGetImageThumbnail(GpImage *img, UINT w, UINT h, GpImage **out, ThumbAbort, void *)
+{
+    if (!img || !out) return InvalidParameter;
+    if (!w) w = 120;
+    if (!h) h = 120;
+    if (w > 0x7fffffff || h > 0x7fffffff) return InvalidParameter;
+    GpBitmap *t = nullptr;
+    GpStatus st = gp_bitmap_new(w, h, PF_32bppPARGB, &t);
+    if (st != Ok) return st;
+    UINT sw = 0, sh = 0;
+    api<GpStatus (WINAPI *)(GpImage *, UINT *)>("GdipGetImageWidth")(img, &sw);
+    api<GpStatus (WINAPI *)(GpImage *, UINT *)>("GdipGetImageHeight")(img, &sh);
+    GpGraphics *g = nullptr;
+    st = api<GpStatus (WINAPI *)(GpImage *, GpGraphics **)>("GdipGetImageGraphicsContext")(t, &g);
+    if (st == Ok) {
+        /* Windows draws the thumbnail with high quality bicubic filtering */
+        api<GpStatus (WINAPI *)(GpGraphics *, INT)>("GdipSetInterpolationMode")(g, 7 /* HighQualityBicubic */);
+        api<GpStatus (WINAPI *)(GpGraphics *, INT)>("GdipSetPixelOffsetMode")(g, 4 /* Half */);
+        st = api<GpStatus (WINAPI *)(GpGraphics *, GpImage *, INT, INT, INT, INT, INT, INT, INT, INT, INT, void *, void *, void *)>
+            ("GdipDrawImageRectRectI")(g, img, 0, 0, (INT)w, (INT)h, 0, 0, (INT)sw, (INT)sh, UnitPixel, nullptr, nullptr, nullptr);
+        api<GpStatus (WINAPI *)(GpGraphics *)>("GdipDeleteGraphics")(g);
+    }
+    if (st != Ok) { delete t; return st; }
+    t->dpix = img->dpix; t->dpiy = img->dpiy;
+    *out = t;
+    return Ok;
+}
+
+/* ================================================================== encoder parameters */
+namespace {
+TT_GUID(EncoderTransformation, 0x8d0eb2d1, 0xa58e, 0x4ea8, 0xaa, 0x14, 0x10, 0x80, 0x74, 0xb7, 0xb6, 0xf9);
+TT_GUID(EncoderQuality_, 0x1d5be4b5, 0xfa4a, 0x452d, 0x9c, 0xdd, 0x5d, 0xb3, 0x51, 0x05, 0xe7, 0xeb);
+TT_GUID(EncoderLuminanceTable, 0xedb33bce, 0x0266, 0x4a77, 0xb9, 0x04, 0x27, 0x21, 0x60, 0x99, 0xe7, 0x17);
+TT_GUID(EncoderChrominanceTable, 0xf2e455dc, 0x09b3, 0x4316, 0x82, 0x60, 0x67, 0x6a, 0xda, 0x32, 0x48, 0x1c);
+TT_GUID(EncoderSaveFlag, 0x292266fc, 0xac40, 0x47bf, 0x8c, 0xfc, 0xa8, 0x5b, 0x89, 0xa6, 0x55, 0xde);
+struct EncParam { GUID Guid; ULONG NumberOfValues, Type; void *Value; };
+struct EncParams { UINT Count; EncParam Parameter[1]; };
+enum { EncoderParameterValueTypeShort = 3, EncoderParameterValueTypeLong = 4, EncoderParameterValueTypeLongRange = 6 };
+/* the JPEG encoder's list (Windows' documented one): Transformation (5 values), Quality (0-100), the two tables */
+const ULONG jpeg_transforms[5] = { 13, 14, 15, 16, 17 };   /* EncoderValueTransformRotate90 .. TransformFlipVertical */
+const ULONG jpeg_quality[2] = { 0, 100 };
+size_t jpeg_param_size() { return offsetof(EncParams, Parameter) + 4 * sizeof(EncParam) + sizeof jpeg_transforms + sizeof jpeg_quality; }
+}
+static WINAPI GpStatus tt_GdipGetEncoderParameterListSize(GpImage *img, const GUID *clsid, UINT *size)
+{
+    if (!img || !clsid || !size) return InvalidParameter;
+    const GUID *c = gp_encoder_container(*clsid);
+    if (!c) return FileNotFound;   /* Windows: no such encoder */
+    if (*c != GUID_ContainerFormatJpeg) return NotImplemented;   /* BMP, PNG: Windows' encoders have no parameters */
+    *size = (UINT)jpeg_param_size();
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetEncoderParameterList(GpImage *img, const GUID *clsid, UINT size, EncParams *out)
+{
+    if (!img || !clsid || !out) return InvalidParameter;
+    const GUID *c = gp_encoder_container(*clsid);
+    if (!c) return FileNotFound;
+    if (*c != GUID_ContainerFormatJpeg) return NotImplemented;
+    if (size != jpeg_param_size()) return InvalidParameter;
+    memset(out, 0, size);
+    out->Count = 4;
+    ULONG *vals = (ULONG *)&out->Parameter[4];
+    memcpy(vals, jpeg_transforms, sizeof jpeg_transforms);
+    memcpy(vals + 5, jpeg_quality, sizeof jpeg_quality);
+    out->Parameter[0] = EncParam{ EncoderTransformation, 5, EncoderParameterValueTypeLong, vals };
+    out->Parameter[1] = EncParam{ EncoderQuality_, 1, EncoderParameterValueTypeLongRange, vals + 5 };
+    out->Parameter[2] = EncParam{ EncoderLuminanceTable, 0, EncoderParameterValueTypeShort, nullptr };
+    out->Parameter[3] = EncParam{ EncoderChrominanceTable, 0, EncoderParameterValueTypeShort, nullptr };
+    return Ok;
+}
+
+/* ================================================================== GDI DIBs and resources */
+namespace {
+struct BIH_ { DWORD biSize; LONG biWidth, biHeight; WORD biPlanes, biBitCount; DWORD biCompression, biSizeImage; LONG xppm, yppm; DWORD biClrUsed, biClrImportant; };
+struct BV4_ { BIH_ h; DWORD r, g, b, a; };
+}
+static WINAPI GpStatus tt_GdipCreateBitmapFromGdiDib(const BIH_ *info, void *bits, GpBitmap **out)
+{
+    if (!info || !bits || !out) return InvalidParameter;
+    if (info->biSize < sizeof(BIH_) || info->biWidth <= 0 || !info->biHeight || info->biHeight == INT_MIN) return InvalidParameter;
+    UINT h = (UINT)(info->biHeight < 0 ? -info->biHeight : info->biHeight);
+    PixelFormat fmt;
+    switch (info->biBitCount) {
+    case 1: fmt = PF_1bppIndexed; break;
+    case 4: fmt = PF_4bppIndexed; break;
+    case 8: fmt = PF_8bppIndexed; break;
+    case 16:
+        if (info->biCompression == 0) fmt = PF_16bppRGB555;
+        else if (info->biCompression == 3 /* BI_BITFIELDS */) {
+            const DWORD *m = info->biSize >= sizeof(BV4_) ? &((const BV4_ *)info)->r : (const DWORD *)(info + 1);
+            if (m[0] == 0x7c00 && m[1] == 0x3e0 && m[2] == 0x1f) fmt = PF_16bppRGB555;
+            else if (m[0] == 0xf800 && m[1] == 0x7e0 && m[2] == 0x1f) fmt = PF_16bppRGB565;
+            else return InvalidParameter;
+        } else return InvalidParameter;
+        break;
+    case 24: fmt = PF_24bppRGB; break;
+    case 32: fmt = PF_32bppRGB; break;
+    default: return InvalidParameter;
+    }
+    if (info->biCompression != 0 && !(info->biCompression == 3 && info->biBitCount == 16)) return InvalidParameter;
+    uint64_t stride = ((uint64_t)info->biWidth * info->biBitCount + 31) / 32 * 4;
+    if (stride > 0x7fffffff) return InvalidParameter;
+    BYTE *scan0 = (BYTE *)bits;
+    INT s = (INT)stride;
+    if (info->biHeight > 0) { scan0 += (size_t)(h - 1) * stride; s = -s; }
+    GpStatus st = api<GpStatus (WINAPI *)(INT, INT, INT, PixelFormat, BYTE *, GpBitmap **)>("GdipCreateBitmapFromScan0")(info->biWidth, (INT)h, s, fmt, scan0, out);
+    if (st == Ok && info->biBitCount <= 8) {
+        /* the DIB's colour table (biClrUsed entries, 0: all of them) */
+        UINT n = info->biClrUsed ? info->biClrUsed : 1u << info->biBitCount;
+        if (n > 1u << info->biBitCount) n = 1u << info->biBitCount;
+        const BYTE *q = (const BYTE *)info + info->biSize;
+        (*out)->pal.resize(n);
+        for (UINT i = 0; i < n; i++) (*out)->pal[i] = 0xff000000u | q[4 * i + 2] << 16 | q[4 * i + 1] << 8 | q[4 * i];
+        (*out)->palflags = 0;
+    }
+    return st;
+}
+static WINAPI GpStatus tt_GdipCreateBitmapFromResource(HANDLE inst, const WCHAR *name, GpBitmap **out)
+{
+    if (!name || !out) return InvalidParameter;
+    auto load = (HANDLE (WINAPI *)(HANDLE, const WCHAR *, UINT, int, int, UINT))gp_api("user32", "LoadImageW");
+    auto del = (BOOL (WINAPI *)(HANDLE))gp_api("gdi32", "DeleteObject");
+    HANDLE hbm = load ? load(inst, name, 0 /* IMAGE_BITMAP */, 0, 0, 0x2000 /* LR_CREATEDIBSECTION */) : nullptr;
+    if (!hbm) return InvalidParameter;
+    GpStatus st = api<GpStatus (WINAPI *)(HANDLE, HANDLE, GpBitmap **)>("GdipCreateBitmapFromHBITMAP")(hbm, nullptr, out);
+    del(hbm);
+    return st;
+}
+/* IDirectDrawSurface7: the bitmap copies the surface through Lock/Unlock (an app's object: not in an anonymous
+ * namespace, CLAUDE.md gotchas) */
+struct GpDDPF_ { DWORD dwSize, dwFlags, dwFourCC, dwRGBBitCount, dwRBitMask, dwGBitMask, dwBBitMask, dwRGBAlphaBitMask; };
+struct GpDDSD2_ {
+    DWORD dwSize, dwFlags, dwHeight, dwWidth; LONG lPitch; DWORD dwBackBufferCount, dwRefreshRate, dwAlphaBitDepth,
+    dwReserved; void *lpSurface; DWORD ckDestOverlay[2], ckDestBlt[2], ckSrcOverlay[2], ckSrcBlt[2]; GpDDPF_ ddpf;
+    DWORD caps[4]; DWORD dwTextureStage;
+};
+struct GpIDDS7_ : tt::IUnknown {
+    virtual HRESULT WINAPI AddAttachedSurface(void *) = 0; virtual HRESULT WINAPI AddOverlayDirtyRect(void *) = 0;
+    virtual HRESULT WINAPI Blt(void *, void *, void *, DWORD, void *) = 0; virtual HRESULT WINAPI BltBatch(void *, DWORD, DWORD) = 0;
+    virtual HRESULT WINAPI BltFast(DWORD, DWORD, void *, void *, DWORD) = 0; virtual HRESULT WINAPI DeleteAttachedSurface(DWORD, void *) = 0;
+    virtual HRESULT WINAPI EnumAttachedSurfaces(void *, void *) = 0; virtual HRESULT WINAPI EnumOverlayZOrders(DWORD, void *, void *) = 0;
+    virtual HRESULT WINAPI Flip(void *, DWORD) = 0; virtual HRESULT WINAPI GetAttachedSurface(void *, void **) = 0;
+    virtual HRESULT WINAPI GetBltStatus(DWORD) = 0; virtual HRESULT WINAPI GetCaps(void *) = 0;
+    virtual HRESULT WINAPI GetClipper(void **) = 0; virtual HRESULT WINAPI GetColorKey(DWORD, void *) = 0;
+    virtual HRESULT WINAPI GetDC(HDC *) = 0; virtual HRESULT WINAPI GetFlipStatus(DWORD) = 0;
+    virtual HRESULT WINAPI GetOverlayPosition(LONG *, LONG *) = 0; virtual HRESULT WINAPI GetPalette(void **) = 0;
+    virtual HRESULT WINAPI GetPixelFormat(GpDDPF_ *) = 0; virtual HRESULT WINAPI GetSurfaceDesc(GpDDSD2_ *) = 0;
+    virtual HRESULT WINAPI Initialize(void *, GpDDSD2_ *) = 0; virtual HRESULT WINAPI IsLost() = 0;
+    virtual HRESULT WINAPI Lock(void *, GpDDSD2_ *, DWORD, HANDLE) = 0; virtual HRESULT WINAPI ReleaseDC(HDC) = 0;
+    virtual HRESULT WINAPI Restore() = 0; virtual HRESULT WINAPI SetClipper(void *) = 0;
+    virtual HRESULT WINAPI SetColorKey(DWORD, void *) = 0; virtual HRESULT WINAPI SetOverlayPosition(LONG, LONG) = 0;
+    virtual HRESULT WINAPI SetPalette(void *) = 0; virtual HRESULT WINAPI Unlock(void *) = 0;
+};
+TT_GUID(IID_IDirectDrawSurface7_, 0x06675a80, 0x3b9b, 0x11d2, 0xb9, 0x2f, 0x00, 0x60, 0x97, 0x97, 0xea, 0x5b);
+static WINAPI GpStatus tt_GdipCreateBitmapFromDirectDrawSurface(tt::IUnknown *surf, GpBitmap **out)
+{
+    if (!surf || !out) return InvalidParameter;
+    GpIDDS7_ *s = nullptr;
+    if (surf->QueryInterface(IID_IDirectDrawSurface7_, (void **)&s) != S_OK || !s) return InvalidParameter;
+    GpDDSD2_ d{};
+    d.dwSize = sizeof d;
+    GpStatus st = InvalidParameter;
+    if (s->Lock(nullptr, &d, 1 /* DDLOCK_WAIT */ | 0x800 /* DDLOCK_READONLY */, nullptr) == S_OK) {
+        const GpDDPF_ &p = d.ddpf;
+        PixelFormat fmt = 0;
+        if (p.dwFlags & 0x40 /* DDPF_RGB */) {
+            bool alpha = (p.dwFlags & 1 /* DDPF_ALPHAPIXELS */) && p.dwRGBAlphaBitMask;
+            if (p.dwRGBBitCount == 32 && p.dwRBitMask == 0xff0000 && p.dwBBitMask == 0xff) fmt = alpha ? PF_32bppARGB : PF_32bppRGB;
+            else if (p.dwRGBBitCount == 24 && p.dwRBitMask == 0xff0000) fmt = PF_24bppRGB;
+            else if (p.dwRGBBitCount == 16 && p.dwRBitMask == 0xf800) fmt = PF_16bppRGB565;
+            else if (p.dwRGBBitCount == 16 && p.dwRBitMask == 0x7c00) fmt = alpha ? PF_16bppARGB1555 : PF_16bppRGB555;
+        }
+        if (fmt && d.dwWidth && d.dwHeight && d.dwWidth <= 0x7fffffff && d.dwHeight <= 0x7fffffff) {
+            GpBitmap *b = nullptr;
+            st = gp_bitmap_new(d.dwWidth, d.dwHeight, fmt, &b);
+            if (st == Ok) {
+                size_t row = wic_row_bytes(b->pf->bpp, b->w);
+                for (UINT y = 0; y < b->h; y++) memcpy(b->bits + (size_t)y * b->stride, (const BYTE *)d.lpSurface + (intptr_t)y * d.lPitch, row);
+                *out = b;
+            }
+        }
+        s->Unlock(nullptr);
+    }
+    s->Release();
+    return st;
+}
+
+/* ================================================================== cached bitmaps */
+struct GpCachedBitmap { GpBitmap *b; };
+static WINAPI GpStatus tt_GdipCreateCachedBitmap(GpBitmap *src, GpGraphics *g, GpCachedBitmap **out)
+{
+    if (!src || !g || !out) return InvalidParameter;
+    if (src->type != ImageTypeBitmap) return InvalidParameter;
+    /* the device format: premultiplied BGRA, drawn without conversion */
+    GpBitmap *b = nullptr;
+    GpStatus st = gp_bitmap_new(src->w, src->h, PF_32bppPARGB, &b);
+    if (st != Ok) return st;
+    st = gp_bitmap_read(src, GpRect{ 0, 0, (INT)src->w, (INT)src->h }, b->pf, b->bits, b->stride);
+    if (st != Ok) { delete b; return st; }
+    b->dpix = g->dpix; b->dpiy = g->dpiy;   /* drawn 1:1 in device pixels */
+    *out = new GpCachedBitmap{ b };
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipDeleteCachedBitmap(GpCachedBitmap *c)
+{
+    if (!c) return InvalidParameter;
+    delete c->b;
+    delete c;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipDrawCachedBitmap(GpGraphics *g, GpCachedBitmap *c, INT x, INT y)
+{
+    if (!g || !c) return InvalidParameter;
+    GP_LOCK(g);
+    /* Windows: a cached bitmap ignores every transform but the translation */
+    GpMatrix saved = g->st.world;
+    INT unit = g->st.page_unit;
+    REAL scale = g->st.page_scale;
+    g->st.world = GpMatrix{};
+    g->st.world.m[4] = saved.m[4]; g->st.world.m[5] = saved.m[5];
+    g->st.page_unit = UnitPixel; g->st.page_scale = 1;
+    GpStatus st = api<GpStatus (WINAPI *)(GpGraphics *, GpImage *, INT, INT, INT, INT, INT, INT, INT, INT, INT, void *, void *, void *)>
+        ("GdipDrawImageRectRectI")(g, c->b, x, y, (INT)c->b->w, (INT)c->b->h, 0, 0, (INT)c->b->w, (INT)c->b->h, UnitPixel, nullptr, nullptr, nullptr);
+    g->st.world = saved; g->st.page_unit = unit; g->st.page_scale = scale;
+    return st;
+}
+
+/* ================================================================== palettes */
+enum { PaletteTypeCustom, PaletteTypeOptimal, PaletteTypeFixedBW, PaletteTypeFixedHalftone8, PaletteTypeFixedHalftone27,
+       PaletteTypeFixedHalftone64, PaletteTypeFixedHalftone125, PaletteTypeFixedHalftone216, PaletteTypeFixedHalftone252,
+       PaletteTypeFixedHalftone256 };
+static WINAPI HANDLE tt_GdipCreateHalftonePalette(void)
+{
+    /* the GDI halftone palette Windows uses for 8 bpp displays: the 6x6x6 cube with the 20 system colours */
+    struct { WORD ver, n; DWORD e[256]; } lp{ 0x300, 256, {} };
+    bool ok;
+    std::vector<WICColor> c = wic_predefined_palette(WICBitmapPaletteTypeFixedHalftone256, false, &ok);
+    for (UINT i = 0; i < 256 && i < c.size(); i++) lp.e[i] = (c[i] >> 16 & 0xff) | (c[i] & 0xff00) | (c[i] & 0xff) << 16;
+    auto create = (HANDLE (WINAPI *)(const void *))gp_api("gdi32", "CreatePalette");
+    return create ? create(&lp) : nullptr;
+}
+static WINAPI GpStatus tt_GdipInitializePalette(UINT *pal, INT type, INT desired, BOOL transparent, GpBitmap *b)
+{
+    if (!pal) return InvalidParameter;
+    switch (type) {
+    case PaletteTypeCustom: return Ok;
+    case PaletteTypeOptimal: {
+        if (!b) return InvalidParameter;
+        if (desired < 0 || pal[1] < (UINT)desired) return GenericError;
+        if (b->locked) return WrongState;
+        /* an optimal palette of desired colours from the bitmap (WIC's median cut) */
+        size_t n;
+        if (!wic_alloc_size(b->w, b->h, 3, &n)) return OutOfMemory;
+        std::vector<BYTE> px(n);
+        INT stride = (INT)wic_default_stride(24, b->w);
+        px.resize((size_t)stride * b->h);
+        GpStatus st = gp_bitmap_read(b, GpRect{ 0, 0, (INT)b->w, (INT)b->h }, wic_pf_find(GUID_WICPixelFormat24bppBGR), px.data(), stride);
+        if (st != Ok) return st;
+        IWICImagingFactory2_ *f = gp_factory();
+        if (!f) return OutOfMemory;
+        IWICBitmap_ *wb = nullptr;
+        IWICPalette_ *p = nullptr;
+        HRESULT hr = f->CreateBitmapFromMemory(b->w, b->h, GUID_WICPixelFormat24bppBGR, (UINT)stride, (UINT)px.size(), px.data(), &wb);
+        if (SUCCEEDED(hr)) hr = wic_create_palette(&p);
+        if (SUCCEEDED(hr)) hr = p->InitializeFromBitmap((IWICBitmapSource_ *)wb, (UINT)desired, transparent);
+        if (SUCCEEDED(hr)) {
+            std::vector<WICColor> c = wic_palette_get(p);
+            pal[0] = 0; pal[1] = (UINT)c.size();
+            memcpy(pal + 2, c.data(), c.size() * 4);
+        }
+        if (p) p->Release();
+        if (wb) wb->Release();
+        return gp_status(hr);
+    }
+    case PaletteTypeFixedBW: case PaletteTypeFixedHalftone8: case PaletteTypeFixedHalftone27: case PaletteTypeFixedHalftone64:
+    case PaletteTypeFixedHalftone125: case PaletteTypeFixedHalftone216: case PaletteTypeFixedHalftone252:
+    case PaletteTypeFixedHalftone256: {
+        bool ok;
+        std::vector<WICColor> c = wic_predefined_palette((DWORD)type, false, &ok);
+        if (!ok) return OutOfMemory;
+        if (pal[1] < c.size() + (transparent ? 1 : 0)) return GenericError;
+        /* Windows (Wine's test_GdipInitializePalette): the palette type in the flags' second byte */
+        pal[0] = (UINT)type << 8;
+        pal[1] = (UINT)c.size();
+        memcpy(pal + 2, c.data(), c.size() * 4);
+        if (transparent) pal[2 + pal[1]++] = 0;
+        return Ok;
+    }
+    }
+    return InvalidParameter;
+}
+
+/* ================================================================== histograms */
+enum { HistogramFormatARGB, HistogramFormatPARGB, HistogramFormatRGB, HistogramFormatGray, HistogramFormatB,
+       HistogramFormatG, HistogramFormatR, HistogramFormatA };
+static WINAPI GpStatus tt_GdipBitmapGetHistogramSize(INT, UINT *n)
+{
+    if (!n) return InvalidParameter;
+    *n = 256;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipBitmapGetHistogram(GpBitmap *b, INT format, UINT n, UINT *c0, UINT *c1, UINT *c2, UINT *c3)
+{
+    if (!b || n != 256) return InvalidParameter;
+    UINT *ch[4] = { c0, c1, c2, c3 };
+    int need;
+    switch (format) {
+    case HistogramFormatARGB: case HistogramFormatPARGB: need = 4; break;
+    case HistogramFormatRGB: need = 3; break;
+    case HistogramFormatGray: case HistogramFormatB: case HistogramFormatG: case HistogramFormatR: case HistogramFormatA: need = 1; break;
+    default: return InvalidParameter;
+    }
+    /* exactly the channels of the format (a pointer more or less is InvalidParameter) */
+    for (int i = 0; i < 4; i++) if ((i < need) != (ch[i] != nullptr)) return InvalidParameter;
+    if (b->locked) return WrongState;
+    for (int i = 0; i < need; i++) memset(ch[i], 0, 256 * sizeof(UINT));
+    std::vector<BYTE> row((size_t)b->w * 4);
+    const wic_pf *pf = wic_pf_find(format == HistogramFormatPARGB ? GUID_WICPixelFormat32bppPBGRA : GUID_WICPixelFormat32bppBGRA);
+    for (UINT y = 0; y < b->h; y++) {
+        GpStatus st = gp_bitmap_read(b, GpRect{ 0, (INT)y, (INT)b->w, 1 }, pf, row.data(), (INT)row.size());
+        if (st != Ok) return st;
+        for (UINT x = 0; x < b->w; x++) {
+            const BYTE *p = &row[(size_t)x * 4];   /* B G R A */
+            switch (format) {
+            case HistogramFormatARGB: case HistogramFormatPARGB: c0[p[3]]++; c1[p[2]]++; c2[p[1]]++; c3[p[0]]++; break;
+            case HistogramFormatRGB: c0[p[2]]++; c1[p[1]]++; c2[p[0]]++; break;
+            case HistogramFormatGray: c0[(76 * p[2] + 150 * p[1] + 30 * p[0]) / 256]++; break;
+            case HistogramFormatB: c0[p[0]]++; break;
+            case HistogramFormatG: c0[p[1]]++; break;
+            case HistogramFormatR: c0[p[2]]++; break;
+            default: c0[p[3]]++; break;
+            }
+        }
+    }
+    return Ok;
+}
+
+/* ================================================================== format conversion */
+enum { DitherTypeNone, DitherTypeSolid, DitherTypeOrdered4x4, DitherTypeOrdered8x8, DitherTypeOrdered16x16,
+       DitherTypeSpiral4x4, DitherTypeSpiral8x8, DitherTypeDualSpiral4x4, DitherTypeDualSpiral8x8, DitherTypeErrorDiffusion };
+static WINAPI GpStatus tt_GdipBitmapConvertFormat(GpBitmap *b, PixelFormat fmt, INT dither, INT paltype, UINT *pal, REAL alpha_threshold)
+{
+    if (!b || dither < DitherTypeNone || dither > DitherTypeErrorDiffusion) return InvalidParameter;
+    if (b->type != ImageTypeBitmap) return InvalidParameter;
+    const wic_pf *dpf = gp_wic_format(fmt);
+    if (!dpf) return fmt == PF_48bppRGB || fmt == PF_64bppARGB || fmt == PF_64bppPARGB || fmt == PF_16bppGrayScale ? NotImplemented : InvalidParameter;
+    if (b->locked) return WrongState;
+    if (b->busy) return ObjectBusy;
+    if (fmt == b->fmt) return Ok;
+    bool indexed = (fmt & 0x10000) != 0;
+    if (indexed && !pal) return InvalidParameter;
+    (void)paltype;
+    GpBitmap *nb = nullptr;
+    GpStatus st = gp_bitmap_new(b->w, b->h, fmt, &nb);
+    if (st != Ok) return st;
+    if (indexed) {
+        UINT cnt = pal[1];
+        UINT maxn = 1u << gp_bpp(fmt);
+        if (!cnt || cnt > maxn) { delete nb; return InvalidParameter; }
+        nb->pal.assign(pal + 2, pal + 2 + cnt);
+        nb->palflags = pal[0];
+        /* pixels whose alpha is below the threshold (a percentage) map to the first transparent entry */
+        INT tidx = -1;
+        for (UINT i = 0; i < cnt; i++) if (!(nb->pal[i] >> 24)) { tidx = (INT)i; break; }
+        std::vector<BYTE> row((size_t)b->w * 4);
+        const wic_pf *bgra = wic_pf_find(GUID_WICPixelFormat32bppBGRA);
+        UINT thr = (UINT)(alpha_threshold < 0 ? 0 : alpha_threshold > 100 ? 255 : alpha_threshold * 255 / 100);
+        std::vector<int> err;   /* error diffusion: the next row's error per channel */
+        bool diffuse = dither == DitherTypeErrorDiffusion;
+        if (diffuse) err.assign(((size_t)b->w + 2) * 6, 0);
+        static const BYTE bayer[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
+        for (UINT y = 0; y < b->h; y++) {
+            st = gp_bitmap_read(b, GpRect{ 0, (INT)y, (INT)b->w, 1 }, bgra, row.data(), (INT)row.size());
+            if (st != Ok) { delete nb; return st; }
+            BYTE *drow = nb->bits + (size_t)y * nb->stride;
+            int *cur = diffuse ? &err[(y & 1) * (b->w + 2) * 3] : nullptr, *nxt = diffuse ? &err[((y + 1) & 1) * (b->w + 2) * 3] : nullptr;
+            if (diffuse) memset(nxt, 0, ((size_t)b->w + 2) * 3 * sizeof(int));
+            for (UINT x = 0; x < b->w; x++) {
+                const BYTE *p = &row[(size_t)x * 4];
+                UINT idx = 0;
+                if (tidx >= 0 && p[3] < thr) idx = (UINT)tidx;
+                else {
+                    int c[3] = { p[2], p[1], p[0] };
+                    if (diffuse) for (int k = 0; k < 3; k++) c[k] = std::clamp(c[k] + cur[(x + 1) * 3 + k] / 16, 0, 255);
+                    else if (dither >= DitherTypeOrdered4x4) {
+                        int o = (bayer[y & 3][x & 3] - 8) * 4;
+                        for (int k = 0; k < 3; k++) c[k] = std::clamp(c[k] + o, 0, 255);
+                    }
+                    UINT best = UINT_MAX;
+                    for (UINT i = 0; i < cnt; i++) {
+                        ARGB e = nb->pal[i];
+                        if ((INT)i == tidx) continue;
+                        int dr = c[0] - (int)(e >> 16 & 0xff), dg = c[1] - (int)(e >> 8 & 0xff), db = c[2] - (int)(e & 0xff);
+                        UINT dist = (UINT)(dr * dr + dg * dg + db * db);
+                        if (dist < best) { best = dist; idx = i; }
+                    }
+                    if (diffuse) {
+                        ARGB e = nb->pal[idx];
+                        int q[3] = { c[0] - (int)(e >> 16 & 0xff), c[1] - (int)(e >> 8 & 0xff), c[2] - (int)(e & 0xff) };
+                        for (int k = 0; k < 3; k++) {   /* Floyd-Steinberg */
+                            cur[(x + 2) * 3 + k] += q[k] * 7;
+                            nxt[x * 3 + k] += q[k] * 3; nxt[(x + 1) * 3 + k] += q[k] * 5; nxt[(x + 2) * 3 + k] += q[k];
+                        }
+                    }
+                }
+                put_px(drow, x, gp_bpp(fmt), idx);
+            }
+        }
+    } else {
+        st = gp_bitmap_read(b, GpRect{ 0, 0, (INT)b->w, (INT)b->h }, nb->pf, nb->bits, nb->stride);
+        if (st != Ok) { delete nb; return st; }
+    }
+    /* the bitmap takes over the converted pixels (a caller's Scan0 is no longer referenced) */
+    free(b->own);
+    b->own = b->bits = nb->own; nb->own = nb->bits = nullptr;
+    b->fmt = fmt; b->pf = nb->pf; b->stride = nb->stride; b->pal = nb->pal; b->palflags = nb->palflags;
+    b->flags = (b->flags & ~2u) | ((fmt & 0x40000) ? 2u : 0u);
+    delete nb;
+    b->dirty();
+    return Ok;
+}
+
+/* ================================================================== effects */
+namespace {
+TT_GUID(BlurEffectGuid, 0x633c80a4, 0x1843, 0x482b, 0x9e, 0xf2, 0xbe, 0x28, 0x34, 0xc5, 0xfd, 0xd4);
+TT_GUID(SharpenEffectGuid, 0x63cbf3ee, 0xc526, 0x402c, 0x8f, 0x71, 0x62, 0xc5, 0x40, 0xbf, 0x51, 0x42);
+TT_GUID(ColorMatrixEffectGuid, 0x718f2615, 0x7933, 0x40e3, 0xa5, 0x11, 0x5f, 0x68, 0xfe, 0x14, 0xdd, 0x74);
+TT_GUID(ColorLUTEffectGuid, 0xa7ce72a9, 0x0f7f, 0x40d7, 0xb3, 0xcc, 0xd0, 0xc0, 0x2d, 0x5c, 0x32, 0x12);
+TT_GUID(BrightnessContrastEffectGuid, 0xd3a1dbe1, 0x8ec4, 0x4c17, 0x9f, 0x4c, 0xea, 0x97, 0xad, 0x1c, 0x34, 0x3d);
+TT_GUID(HueSaturationLightnessEffectGuid, 0x8b2dd6c3, 0xeb07, 0x4d87, 0xa5, 0xf0, 0x71, 0x08, 0xe2, 0x6a, 0x9c, 0x5f);
+TT_GUID(LevelsEffectGuid, 0x99c354ec, 0x2a31, 0x4f3a, 0x8c, 0x34, 0x17, 0xa8, 0x03, 0xb3, 0x3a, 0x25);
+TT_GUID(TintEffectGuid, 0x1077af00, 0x2848, 0x4441, 0x94, 0x89, 0x44, 0xad, 0x4c, 0x2d, 0x7a, 0x2c);
+TT_GUID(ColorBalanceEffectGuid, 0x537e597d, 0x251e, 0x48da, 0x96, 0x64, 0x29, 0xca, 0x49, 0x6b, 0x70, 0xf8);
+TT_GUID(RedEyeCorrectionEffectGuid, 0x74d29d05, 0x69a4, 0x4266, 0x95, 0x49, 0x3c, 0xc5, 0x28, 0x36, 0xb6, 0x32);
+TT_GUID(ColorCurveEffectGuid, 0xdd6a0022, 0x58e4, 0x4a67, 0x9d, 0x9b, 0xd4, 0x8e, 0xb8, 0x81, 0xa5, 0x3d);
+enum EffectType { EfBlur, EfSharpen, EfTint, EfRedEye, EfColorMatrix, EfColorLUT, EfBrightnessContrast, EfHSL,
+                  EfColorBalance, EfLevels, EfColorCurve };
+struct Effect { EffectType type; BYTE params[1024]; bool set = false; };
+const struct { const GUID *g; EffectType t; UINT size; } effects[] = {
+    { &BlurEffectGuid, EfBlur, 8 }, { &SharpenEffectGuid, EfSharpen, 8 }, { &TintEffectGuid, EfTint, 8 },
+    { &RedEyeCorrectionEffectGuid, EfRedEye, (UINT)(sizeof(void *) == 8 ? 16 : 8) }, { &ColorMatrixEffectGuid, EfColorMatrix, 100 },
+    { &ColorLUTEffectGuid, EfColorLUT, 1024 }, { &BrightnessContrastEffectGuid, EfBrightnessContrast, 8 },
+    { &HueSaturationLightnessEffectGuid, EfHSL, 12 }, { &ColorBalanceEffectGuid, EfColorBalance, 12 },
+    { &LevelsEffectGuid, EfLevels, 12 }, { &ColorCurveEffectGuid, EfColorCurve, 12 },
+};
+UINT effect_size(EffectType t) { for (auto &e : effects) if (e.t == t) return e.size; return 0; }
+
+inline BYTE clamp8(float v) { return (BYTE)(v <= 0 ? 0 : v >= 255 ? 255 : (int)(v + 0.5f)); }
+void rgb_to_hsl(float r, float g, float b, float &h, float &s, float &l)
+{
+    float mx = std::max({ r, g, b }), mn = std::min({ r, g, b });
+    l = (mx + mn) / 2;
+    if (mx == mn) { h = s = 0; return; }
+    float d = mx - mn;
+    s = l > 0.5f ? d / (2 - mx - mn) : d / (mx + mn);
+    if (mx == r) h = (g - b) / d + (g < b ? 6 : 0);
+    else if (mx == g) h = (b - r) / d + 2;
+    else h = (r - g) / d + 4;
+    h /= 6;
+}
+float hue2rgb(float p, float q, float t)
+{
+    if (t < 0) t += 1;
+    if (t > 1) t -= 1;
+    if (t < 1.f / 6) return p + (q - p) * 6 * t;
+    if (t < 0.5f) return q;
+    if (t < 2.f / 3) return p + (q - p) * (2.f / 3 - t) * 6;
+    return p;
+}
+void hsl_to_rgb(float h, float s, float l, float &r, float &g, float &b)
+{
+    if (s == 0) { r = g = b = l; return; }
+    float q = l < 0.5f ? l * (1 + s) : l + s - l * s, p = 2 * l - q;
+    r = hue2rgb(p, q, h + 1.f / 3); g = hue2rgb(p, q, h); b = hue2rgb(p, q, h - 1.f / 3);
+}
+
+/* the per-channel tables of the colour effects (index: B G R A); false: not a per-pixel table effect */
+bool effect_luts(const Effect *e, BYTE lut[4][256])
+{
+    for (int c = 0; c < 4; c++) for (int i = 0; i < 256; i++) lut[c][i] = (BYTE)i;
+    const INT *ip = (const INT *)e->params;
+    switch (e->type) {
+    case EfColorLUT:
+        /* ColorLUTParams: lutB, lutG, lutR, lutA */
+        memcpy(lut, e->params, 1024);
+        return true;
+    case EfBrightnessContrast: {
+        INT br = std::clamp(ip[0], -255, 255), ct = std::clamp(ip[1], -100, 100);
+        float k = ct >= 0 ? 1 + ct / 100.f * 3 : 1 + ct / 100.f;
+        for (int c = 0; c < 3; c++) for (int i = 0; i < 256; i++) lut[c][i] = clamp8((i + br - 127.5f) * k + 127.5f);
+        return true;
+    }
+    case EfLevels: {
+        /* highlight 0..100, midtone -100..100, shadow 0..100 (percent of the range) */
+        INT hi = std::clamp(ip[0], 0, 100), mid = std::clamp(ip[1], -100, 100), sh = std::clamp(ip[2], 0, 100);
+        float w = 255 * hi / 100.f, bl = 255 * sh / 100.f;
+        if (w <= bl) w = bl + 1;
+        float gamma = mid >= 0 ? 1 + mid / 100.f : 1 / (1 - mid / 100.f);
+        for (int c = 0; c < 3; c++) for (int i = 0; i < 256; i++) {
+            float v = std::clamp((i - bl) / (w - bl), 0.f, 1.f);
+            lut[c][i] = clamp8(powf(v, 1 / gamma) * 255);
+        }
+        return true;
+    }
+    case EfColorBalance: {
+        /* cyanRed, magentaGreen, yellowBlue: -100..100 shift the channel */
+        INT cr = std::clamp(ip[0], -100, 100), mg = std::clamp(ip[1], -100, 100), yb = std::clamp(ip[2], -100, 100);
+        for (int i = 0; i < 256; i++) {
+            lut[2][i] = clamp8(i + cr * 2.55f); lut[1][i] = clamp8(i + mg * 2.55f); lut[0][i] = clamp8(i + yb * 2.55f);
+        }
+        return true;
+    }
+    case EfColorCurve: {
+        /* CurveAdjustments: Exposure, Density, Contrast, Highlight, Shadow, Midtone, WhiteSaturation, BlackSaturation;
+         * CurveChannel: All, Red, Green, Blue */
+        INT adj = ip[0], ch = ip[1], v = ip[2];
+        BYTE t[256];
+        for (int i = 0; i < 256; i++) {
+            float x = i / 255.f, y = x;
+            switch (adj) {
+            case 0: y = x * powf(2, std::clamp(v, -255, 255) / 100.f); break;
+            case 1: y = x * powf(2, -std::clamp(v, -255, 255) / 100.f); break;
+            case 2: { float k = 1 + std::clamp(v, -100, 100) / 100.f; y = (x - 0.5f) * k + 0.5f; break; }
+            case 3: y = x + std::clamp(v, -100, 100) / 100.f * x * x; break;
+            case 4: y = x + std::clamp(v, -100, 100) / 100.f * (1 - x) * (1 - x); break;
+            case 5: { float gm = 1 + std::clamp(v, -100, 100) / 100.f; y = powf(x, 1 / std::max(gm, 0.01f)); break; }
+            case 6: { float wv = std::clamp(v, 0, 255) / 255.f; y = wv > 0 ? x / wv : 1; break; }
+            case 7: { float bv = std::clamp(v, 0, 255) / 255.f; y = bv < 1 ? (x - bv) / (1 - bv) : 0; break; }
+            }
+            t[i] = clamp8(y * 255);
+        }
+        for (int c = 0; c < 3; c++) {
+            bool on = ch == 0 || (ch == 1 && c == 2) || (ch == 2 && c == 1) || (ch == 3 && c == 0);
+            if (on) memcpy(lut[c], t, 256);
+        }
+        return true;
+    }
+    default: return false;
+    }
+}
+
+/* applies e to the PARGB-free straight BGRA pixels px (w x h) inside rc */
+GpStatus apply_effect(const Effect *e, BYTE *px, UINT w, UINT h, const GpRect &rc)
+{
+    BYTE lut[4][256];
+    auto each = [&](auto f) {
+        for (INT y = rc.Y; y < rc.Y + rc.Height; y++) for (INT x = rc.X; x < rc.X + rc.Width; x++) f(px + ((size_t)y * w + x) * 4);
+    };
+    if (effect_luts(e, lut)) { each([&](BYTE *p) { for (int c = 0; c < 4; c++) p[c] = lut[c][p[c]]; }); return Ok; }
+    const INT *ip = (const INT *)e->params;
+    switch (e->type) {
+    case EfColorMatrix: {
+        const float (*m)[5] = (const float (*)[5])e->params;
+        each([&](BYTE *p) {
+            float in[4] = { p[2] / 255.f, p[1] / 255.f, p[0] / 255.f, p[3] / 255.f }, o[4];
+            for (int j = 0; j < 4; j++) o[j] = in[0] * m[0][j] + in[1] * m[1][j] + in[2] * m[2][j] + in[3] * m[3][j] + m[4][j];
+            p[2] = clamp8(o[0] * 255); p[1] = clamp8(o[1] * 255); p[0] = clamp8(o[2] * 255); p[3] = clamp8(o[3] * 255);
+        });
+        return Ok;
+    }
+    case EfHSL: {
+        INT hue = std::clamp(ip[0], -180, 180), sat = std::clamp(ip[1], -100, 100), li = std::clamp(ip[2], -100, 100);
+        each([&](BYTE *p) {
+            float hh, s, l, r, g, b;
+            rgb_to_hsl(p[2] / 255.f, p[1] / 255.f, p[0] / 255.f, hh, s, l);
+            hh += hue / 360.f; if (hh < 0) hh += 1; if (hh >= 1) hh -= 1;
+            s = std::clamp(s * (1 + sat / 100.f), 0.f, 1.f);
+            l = li >= 0 ? l + (1 - l) * li / 100.f : l * (1 + li / 100.f);
+            hsl_to_rgb(hh, s, l, r, g, b);
+            p[2] = clamp8(r * 255); p[1] = clamp8(g * 255); p[0] = clamp8(b * 255);
+        });
+        return Ok;
+    }
+    case EfTint: {
+        INT hue = std::clamp(ip[0], -180, 180), amount = std::clamp(ip[1], -100, 100);
+        float tr, tg, tb;
+        hsl_to_rgb((hue < 0 ? hue + 360 : hue) / 360.f, 1, 0.5f, tr, tg, tb);
+        float k = amount / 100.f;
+        each([&](BYTE *p) {
+            float lum = (0.299f * p[2] + 0.587f * p[1] + 0.114f * p[0]) / 255.f;
+            float c[3] = { tb, tg, tr };
+            for (int j = 0; j < 3; j++) p[j] = clamp8(p[j] + (c[j] * lum * 255 - p[j]) * k);
+        });
+        return Ok;
+    }
+    case EfRedEye: {
+        UINT n = *(const UINT *)e->params;
+        const INT *areas = *(const INT *const *)(e->params + (sizeof(void *) == 8 ? 8 : 4));
+        for (UINT i = 0; i < n && areas; i++) {
+            INT l = std::max(areas[4 * i], rc.X), t = std::max(areas[4 * i + 1], rc.Y);
+            INT r = std::min(areas[4 * i + 2], rc.X + rc.Width), bt = std::min(areas[4 * i + 3], rc.Y + rc.Height);
+            for (INT y = t; y < bt; y++) for (INT x = l; x < r; x++) {
+                BYTE *p = px + ((size_t)y * w + x) * 4;
+                if (p[2] > 1.5f * std::max(p[1], p[0])) p[2] = (BYTE)((p[1] + p[0]) / 2);
+            }
+        }
+        return Ok;
+    }
+    case EfBlur: case EfSharpen: {
+        float radius = *(const float *)e->params;
+        if (!(radius >= 0) || radius > 255) return InvalidParameter;
+        float amount = e->type == EfSharpen ? *(const float *)(e->params + 4) : 0;
+        bool expand = e->type == EfBlur && *(const BOOL *)(e->params + 4);
+        (void)expand;
+        INT r = (INT)ceilf(radius);
+        if (!r) return Ok;
+        /* a separable Gaussian (sigma = radius / 3) over the rectangle, edges clamped */
+        float sigma = std::max(radius / 3, 0.5f);
+        std::vector<float> k(2 * r + 1);
+        float sum = 0;
+        for (INT i = -r; i <= r; i++) sum += k[i + r] = expf(-(float)(i * i) / (2 * sigma * sigma));
+        for (float &v : k) v /= sum;
+        std::vector<float> tmp((size_t)rc.Width * rc.Height * 4), out((size_t)rc.Width * rc.Height * 4);
+        for (INT y = 0; y < rc.Height; y++) for (INT x = 0; x < rc.Width; x++) for (int c = 0; c < 4; c++) {
+            float acc = 0;
+            for (INT i = -r; i <= r; i++) { INT sx = std::clamp(x + i, 0, rc.Width - 1); acc += k[i + r] * px[((size_t)(rc.Y + y) * w + rc.X + sx) * 4 + c]; }
+            tmp[((size_t)y * rc.Width + x) * 4 + c] = acc;
+        }
+        for (INT y = 0; y < rc.Height; y++) for (INT x = 0; x < rc.Width; x++) for (int c = 0; c < 4; c++) {
+            float acc = 0;
+            for (INT i = -r; i <= r; i++) { INT sy = std::clamp(y + i, 0, rc.Height - 1); acc += k[i + r] * tmp[((size_t)sy * rc.Width + x) * 4 + c]; }
+            out[((size_t)y * rc.Width + x) * 4 + c] = acc;
+        }
+        for (INT y = 0; y < rc.Height; y++) for (INT x = 0; x < rc.Width; x++) for (int c = 0; c < 4; c++) {
+            BYTE &d = px[((size_t)(rc.Y + y) * w + rc.X + x) * 4 + c];
+            float blurred = out[((size_t)y * rc.Width + x) * 4 + c];
+            d = e->type == EfBlur ? clamp8(blurred) : c == 3 ? d : clamp8(d + (d - blurred) * amount / 100.f);
+        }
+        return Ok;
+    }
+    default: return NotImplemented;
+    }
+}
+}
+static WINAPI GpStatus tt_GdipCreateEffect(GUID guid, Effect **out)
+{
+    if (!out) return InvalidParameter;
+    for (auto &e : effects) if (*e.g == guid) {
+        Effect *ef = new Effect();
+        ef->type = e.t;
+        memset(ef->params, 0, sizeof ef->params);
+        *out = ef;
+        return Ok;
+    }
+    *out = nullptr;
+    return Win32Error;   /* Windows: an unknown effect GUID */
+}
+static WINAPI GpStatus tt_GdipDeleteEffect(Effect *e) { if (!e) return InvalidParameter; delete e; return Ok; }
+static WINAPI GpStatus tt_GdipGetEffectParameterSize(Effect *e, UINT *size)
+{
+    if (!e || !size) return InvalidParameter;
+    *size = effect_size(e->type);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetEffectParameters(Effect *e, UINT *size, void *params)
+{
+    if (!e || !size || !params) return InvalidParameter;
+    UINT n = effect_size(e->type);
+    if (*size < n) return InvalidParameter;
+    *size = n;
+    memcpy(params, e->params, n);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipSetEffectParameters(Effect *e, const void *params, UINT size)
+{
+    if (!e || !params) return InvalidParameter;
+    if (size != effect_size(e->type)) return InvalidParameter;
+    memcpy(e->params, params, size);
+    e->set = true;
+    return Ok;
+}
+/* the bitmap's pixels (rc, NULL: all of it) through the effect, in place */
+static WINAPI GpStatus tt_GdipBitmapApplyEffect(GpBitmap *b, Effect *e, const INT *roi, BOOL, void **aux, INT *auxsize)
+{
+    if (!b || !e) return InvalidParameter;
+    if (aux) *aux = nullptr;
+    if (auxsize) *auxsize = 0;
+    if (b->locked) return WrongState;
+    GpRect rc{ 0, 0, (INT)b->w, (INT)b->h };
+    if (roi) {
+        /* a RECT: left, top, right, bottom, clipped to the bitmap */
+        INT l = std::max(roi[0], 0), t = std::max(roi[1], 0), r = std::min(roi[2], (INT)b->w), bt = std::min(roi[3], (INT)b->h);
+        if (l >= r || t >= bt) return InvalidParameter;
+        rc = GpRect{ l, t, r - l, bt - t };
+    }
+    size_t n;
+    if (!wic_alloc_size(b->w, b->h, 4, &n)) return OutOfMemory;
+    std::vector<BYTE> px;
+    px.resize(n);
+    const wic_pf *bgra = wic_pf_find(GUID_WICPixelFormat32bppBGRA);
+    GpStatus st = gp_bitmap_read(b, GpRect{ 0, 0, (INT)b->w, (INT)b->h }, bgra, px.data(), (INT)b->w * 4);
+    if (st == Ok) st = apply_effect(e, px.data(), b->w, b->h, rc);
+    if (st == Ok) st = gp_bitmap_write(b, rc, bgra, px.data() + ((size_t)rc.Y * b->w + rc.X) * 4, (INT)b->w * 4);
+    return st;
+}
+static WINAPI GpStatus tt_GdipBitmapCreateApplyEffect(GpBitmap **inputs, INT n, Effect *e, const INT *roi, INT *outrc, GpBitmap **out, BOOL aux_flag, void **aux, INT *auxsize)
+{
+    if (!inputs || n != 1 || !inputs[0] || !e || !out) return InvalidParameter;
+    GpBitmap *src = inputs[0];
+    GpRect rc{ 0, 0, (INT)src->w, (INT)src->h };
+    if (roi) {
+        INT l = std::max(roi[0], 0), t = std::max(roi[1], 0), r = std::min(roi[2], (INT)src->w), bt = std::min(roi[3], (INT)src->h);
+        if (l >= r || t >= bt) return InvalidParameter;
+        rc = GpRect{ l, t, r - l, bt - t };
+    }
+    GpBitmap *b = nullptr;
+    GpStatus st = gp_bitmap_clone_area(src, rc, &b);
+    if (st != Ok) return st;
+    st = tt_GdipBitmapApplyEffect(b, e, nullptr, aux_flag, aux, auxsize);
+    if (st != Ok) { delete b; return st; }
+    if (outrc) { outrc[0] = rc.X; outrc[1] = rc.Y; outrc[2] = rc.X + rc.Width; outrc[3] = rc.Y + rc.Height; }
+    *out = b;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipDrawImageFX(GpGraphics *g, GpImage *img, GpRectF *src, GpMatrix *xform, Effect *e, void *attrs, INT unit)
+{
+    if (!g || !img) return InvalidParameter;
+    if (img->type != ImageTypeBitmap) return NotImplemented;
+    GpBitmap *b = (GpBitmap *)img;
+    GpRectF r = src ? *src : GpRectF{ 0, 0, (REAL)b->w, (REAL)b->h };
+    GpBitmap *tmp = nullptr;
+    if (e) {
+        GpBitmap *in[1] = { b };
+        INT roi[4] = { (INT)floorf(r.X), (INT)floorf(r.Y), (INT)ceilf(r.X + r.Width), (INT)ceilf(r.Y + r.Height) };
+        GpStatus st = tt_GdipBitmapCreateApplyEffect(in, 1, e, roi, nullptr, &tmp, FALSE, nullptr, nullptr);
+        if (st != Ok) return st;
+        r.X -= roi[0]; r.Y -= roi[1];
+    }
+    GP_LOCK(g);
+    GpMatrix saved = g->st.world;
+    if (xform) g->st.world = mul(*xform, saved);
+    GpStatus st = api<GpStatus (WINAPI *)(GpGraphics *, GpImage *, REAL, REAL, REAL, REAL, REAL, REAL, REAL, REAL, INT, void *, void *, void *)>
+        ("GdipDrawImageRectRect")(g, tmp ? tmp : b, 0, 0, r.Width, r.Height, r.X, r.Y, r.Width, r.Height, unit, attrs, nullptr, nullptr);
+    g->st.world = saved;
+    delete tmp;
+    return st;
+}
+
+/* ================================================================== controls, image items, streams */
+enum { TestControlForceBilinear, TestControlNoICM, TestControlGetBuildNumber };
+static WINAPI GpStatus tt_GdipTestControl(INT control, void *param)
+{
+    switch (control) {
+    case TestControlForceBilinear: case TestControlNoICM: return Ok;
+    case TestControlGetBuildNumber:
+        if (!param) return InvalidParameter;
+        *(DWORD *)param = 3102;   /* Windows 10's gdiplus build */
+        return Ok;
+    }
+    return InvalidParameter;
+}
+static WINAPI GpStatus tt_GdipImageForceValidation(GpImage *img) { return img ? Ok : InvalidParameter; }
+static WINAPI GpStatus tt_GdipImageSetAbort(GpImage *img, void *) { return img ? Ok : InvalidParameter; }
+static WINAPI GpStatus tt_GdipGraphicsSetAbort(GpGraphics *g, void *) { return g ? Ok : InvalidParameter; }
+/* ImageItemData: embedded items (EXIF thumbnails, ...); Titania's decoders expose none */
+struct ImageItemData_ { UINT Size, Position; void *Desc; UINT DescSize; void *Data; UINT DataSize; UINT Cookie; };
+static WINAPI GpStatus tt_GdipFindFirstImageItem(GpImage *img, ImageItemData_ *item)
+{
+    if (!img || !item) return InvalidParameter;
+    if (img->type != ImageTypeBitmap) return NotImplemented;
+    return PropertyNotFound;   /* Windows: no items in the image */
+}
+static WINAPI GpStatus tt_GdipFindNextImageItem(GpImage *img, ImageItemData_ *item)
+{
+    if (!img || !item) return InvalidParameter;
+    if (img->type != ImageTypeBitmap) return NotImplemented;
+    return PropertyNotFound;
+}
+static WINAPI GpStatus tt_GdipGetImageItemData(GpImage *img, ImageItemData_ *item)
+{
+    if (!img || !item) return InvalidParameter;
+    if (img->type != ImageTypeBitmap) return NotImplemented;
+    return InvalidParameter;   /* no item was found to read */
+}
+static WINAPI GpStatus tt_GdipCreateStreamOnFile(const WCHAR *name, UINT access, IStream_ **out)
+{
+    if (!name || !out) return InvalidParameter;
+    *out = nullptr;
+    IWICImagingFactory2_ *f = gp_factory();
+    if (!f) return OutOfMemory;
+    IWICStream_ *s = nullptr;
+    HRESULT hr = f->CreateStream(&s);
+    if (SUCCEEDED(hr)) hr = s->InitializeFromFilename(name, access);
+    if (FAILED(hr)) { if (s) s->Release(); GpStatus st = gp_status(hr); return st == FileNotFound || st == AccessDenied ? st : Win32Error; }
+    *out = s;
+    return Ok;
+}
+/* multi-frame saving: Windows needs a TIFF or GIF encoder for it, which Titania's WIC lacks; without a multi-frame
+ * save in progress (GdipSaveImageToFile with EncoderSaveFlag MultiFrame) Windows returns Win32Error */
+static WINAPI GpStatus tt_GdipSaveAddImage(GpImage *img, GpImage *add, const void *params)
+{
+    if (!img || !add || !params) return InvalidParameter;
+    return Win32Error;
+}
+static WINAPI GpStatus tt_GdipSaveAdd(GpImage *img, const void *params) { return tt_GdipSaveAddImage(img, img, params); }
+
+TT_EXPORTS("gdiplus", gdiplus_image_more,
+    TT_X(GdipGetPropertyCount), TT_X(GdipGetPropertyIdList), TT_X(GdipGetPropertyItemSize), TT_X(GdipGetPropertyItem),
+    TT_X(GdipGetPropertySize), TT_X(GdipGetAllPropertyItems), TT_X(GdipSetPropertyItem), TT_X(GdipRemovePropertyItem),
+    TT_X(GdipImageRotateFlip), TT_X(GdipGetImageThumbnail), TT_X(GdipGetEncoderParameterListSize), TT_X(GdipGetEncoderParameterList),
+    TT_X(GdipCreateBitmapFromGdiDib), TT_X(GdipCreateBitmapFromResource), TT_X(GdipCreateBitmapFromDirectDrawSurface),
+    TT_X(GdipCreateCachedBitmap), TT_X(GdipDeleteCachedBitmap), TT_X(GdipDrawCachedBitmap),
+    TT_X(GdipCreateHalftonePalette), TT_X(GdipInitializePalette), TT_X(GdipBitmapGetHistogramSize), TT_X(GdipBitmapGetHistogram),
+    TT_X(GdipBitmapConvertFormat), TT_X(GdipCreateEffect), TT_X(GdipDeleteEffect), TT_X(GdipGetEffectParameterSize),
+    TT_X(GdipGetEffectParameters), TT_X(GdipSetEffectParameters), TT_X(GdipBitmapApplyEffect), TT_X(GdipBitmapCreateApplyEffect),
+    TT_X(GdipDrawImageFX), TT_X(GdipTestControl), TT_X(GdipImageForceValidation), TT_X(GdipImageSetAbort), TT_X(GdipGraphicsSetAbort),
+    TT_X(GdipFindFirstImageItem), TT_X(GdipFindNextImageItem), TT_X(GdipGetImageItemData), TT_X(GdipCreateStreamOnFile),
+    TT_X(GdipSaveAdd), TT_X(GdipSaveAddImage))
