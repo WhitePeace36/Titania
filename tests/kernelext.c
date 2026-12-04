@@ -4237,9 +4237,121 @@ static void test_gap_a_forms(void)
     b[0] = 'A'; CHECK(pGetDllDirectoryA(0, b) == 1 && b[0] == 'A');
 }
 
+static void test_gap_files(void)
+{
+    typedef struct { ULONGLONG at, aa, apu, ct, ca, cpu, used, tr, vsr, ac, pa; DWORD spau, bps; } DSI;
+    LONG (WINAPI *pGetDiskSpaceInformationW)(const WCHAR *, DSI *) = K32("GetDiskSpaceInformationW");
+    LONG (WINAPI *pGetDiskSpaceInformationA)(const char *, DSI *) = K32("GetDiskSpaceInformationA");
+    BOOL (WINAPI *pReadFileScatter)(HANDLE, FILE_SEGMENT_ELEMENT *, DWORD, DWORD *, OVERLAPPED *) = K32("ReadFileScatter");
+    BOOL (WINAPI *pWriteFileGather)(HANDLE, FILE_SEGMENT_ELEMENT *, DWORD, DWORD *, OVERLAPPED *) = K32("WriteFileGather");
+    BOOL (WINAPI *pGetVolumeInformationByHandleW)(HANDLE, WCHAR *, DWORD, DWORD *, DWORD *, DWORD *, WCHAR *, DWORD) = K32("GetVolumeInformationByHandleW");
+    CHECK(pGetDiskSpaceInformationW && pGetDiskSpaceInformationA && pReadFileScatter && pWriteFileGather && pGetVolumeInformationByHandleW);
+    CHECK(KB("GetDiskSpaceInformationW") && KB("ReadFileScatter") && KB("GetVolumeInformationByHandleW"));
+    if (!pGetDiskSpaceInformationW || !pGetDiskSpaceInformationA || !pReadFileScatter || !pWriteFileGather || !pGetVolumeInformationByHandleW) return;
+
+    /* GetDiskSpaceInformation: any existing path on the volume, 4 KiB units like GetDiskFreeSpace */
+    DSI d; memset(&d, 0xCC, sizeof d);
+    CHECK(pGetDiskSpaceInformationW(L"C:\\", &d) == S_OK);
+    CHECK(d.spau == 8 && d.bps == 512 && d.at && d.at == d.ct && d.aa <= d.at && d.ca <= d.aa && d.used == d.at - d.aa);
+    CHECK(!d.apu && !d.cpu && !d.tr && !d.vsr && !d.ac && !d.pa);
+    ULARGE_INTEGER avail, total, freeb;
+    CHECK(GetDiskFreeSpaceExW(L"C:\\", &avail, &total, &freeb) && total.QuadPart / 4096 == d.at);
+    DSI d2;
+    CHECK(pGetDiskSpaceInformationW(L"C:\\windows\\system32", &d2) == S_OK && d2.at == d.at);
+    CHECK(pGetDiskSpaceInformationW(L"C:\\Program Files", &d2) == S_OK && d2.at == d.at);      /* spaces */
+    CHECK(pGetDiskSpaceInformationW(L"C:\\windows\\win.ini", &d2) == S_OK || pGetDiskSpaceInformationW(L"C:\\windows", &d2) == S_OK);
+    CHECK(pGetDiskSpaceInformationW(L"Z:\\", &d2) == S_OK && d2.at && d2.spau == 8);         /* the host's root */
+    CHECK(pGetDiskSpaceInformationA("C:\\", &d2) == S_OK && d2.at == d.at);
+    CHECK(pGetDiskSpaceInformationW(L"C:\\titania no such file", &d2) == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+    CHECK(pGetDiskSpaceInformationW(L"C:\\titania no such dir\\x", &d2) == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND));
+    CHECK(pGetDiskSpaceInformationW(L"C:\\", NULL) == E_INVALIDARG && pGetDiskSpaceInformationW(NULL, &d2) == E_INVALIDARG);
+    CHECK(pGetDiskSpaceInformationA(NULL, &d2) == E_INVALIDARG);
+
+    /* ReadFileScatter / WriteFileGather: page-sized segments of an unbuffered overlapped file */
+    char path[MAX_PATH]; GetTempPathA(MAX_PATH, path); strcat(path, "titania scatter 251.bin");
+    HANDLE f = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                           FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    HANDLE port = CreateIoCompletionPort(f, NULL, 251, 0);
+    CHECK(port != NULL);
+    unsigned char *mem = VirtualAlloc(NULL, 6 * 4096, MEM_COMMIT, PAGE_READWRITE);
+    for (int i = 0; i < 2 * 4096; i++) mem[i] = (unsigned char)(i * 7 + 1);
+    FILE_SEGMENT_ELEMENT seg[4] = { 0 };
+    seg[0].Buffer = PtrToPtr64(mem); seg[1].Buffer = PtrToPtr64(mem + 4096);
+    OVERLAPPED ov = { 0 }; DWORD n = 0; ULONG_PTR key; OVERLAPPED *pov;
+    BOOL r = pWriteFileGather(f, seg, 8192, NULL, &ov);
+    CHECK(r || GetLastError() == ERROR_IO_PENDING);
+    CHECK(GetOverlappedResult(f, &ov, &n, TRUE) && n == 8192);
+    CHECK(GetQueuedCompletionStatus(port, &n, &key, &pov, 1000) && n == 8192 && key == 251 && pov == &ov);
+    LARGE_INTEGER size; CHECK(GetFileSizeEx(f, &size) && size.QuadPart == 8192);
+    /* read back into two other pages, the second first: segments are used in order */
+    memset(mem + 2 * 4096, 0, 2 * 4096);
+    seg[0].Buffer = PtrToPtr64(mem + 3 * 4096); seg[1].Buffer = PtrToPtr64(mem + 2 * 4096);
+    memset(&ov, 0, sizeof ov);
+    r = pReadFileScatter(f, seg, 8192, NULL, &ov);
+    CHECK(r || GetLastError() == ERROR_IO_PENDING);
+    CHECK(GetOverlappedResult(f, &ov, &n, TRUE) && n == 8192);
+    CHECK(!memcmp(mem + 3 * 4096, mem, 4096) && !memcmp(mem + 2 * 4096, mem + 4096, 4096));
+    CHECK(GetQueuedCompletionStatus(port, &n, &key, &pov, 1000) && n == 8192);
+    /* a read that reaches the end: the bytes up to it */
+    memset(mem + 3 * 4096, 0, 4096);
+    memset(&ov, 0, sizeof ov); ov.Offset = 4096;
+    r = pReadFileScatter(f, seg, 8192, NULL, &ov);
+    CHECK(r || GetLastError() == ERROR_IO_PENDING);
+    CHECK(GetOverlappedResult(f, &ov, &n, TRUE) && n == 4096 && !memcmp(mem + 3 * 4096, mem + 4096, 4096));
+    CHECK(GetQueuedCompletionStatus(port, &n, &key, &pov, 1000) && n == 4096);
+    /* exactly at the end: ERROR_HANDLE_EOF */
+    memset(&ov, 0, sizeof ov); ov.Offset = 8192;
+    r = pReadFileScatter(f, seg, 4096, NULL, &ov);
+    CHECK(!r);
+    if (GetLastError() == ERROR_IO_PENDING) {
+        CHECK(!GetOverlappedResult(f, &ov, &n, TRUE) && GetLastError() == ERROR_HANDLE_EOF && n == 0);
+        CHECK(!GetQueuedCompletionStatus(port, &n, &key, &pov, 1000) && GetLastError() == ERROR_HANDLE_EOF && pov == &ov);
+    } else CHECK(GetLastError() == ERROR_HANDLE_EOF);
+    /* one sector, part of a page, at a sector-aligned offset past a page */
+    seg[0].Buffer = PtrToPtr64(mem); seg[1].Buffer = NULL;
+    memset(&ov, 0, sizeof ov); ov.Offset = 8192;
+    r = pWriteFileGather(f, seg, 512, NULL, &ov);
+    CHECK(r || GetLastError() == ERROR_IO_PENDING);
+    CHECK(GetOverlappedResult(f, &ov, &n, TRUE) && n == 512 && GetFileSizeEx(f, &size) && size.QuadPart == 8704);
+    CHECK(GetQueuedCompletionStatus(port, &n, &key, &pov, 1000) && n == 512);
+    /* the checks: whole sectors, an OVERLAPPED, lpReserved NULL, a segment array */
+    memset(&ov, 0, sizeof ov);
+    SetLastError(0xdeadbeef); CHECK(!pReadFileScatter(f, seg, 100, NULL, &ov) && GetLastError() == ERROR_INVALID_PARAMETER);
+    ov.Offset = 100;
+    SetLastError(0xdeadbeef); CHECK(!pReadFileScatter(f, seg, 512, NULL, &ov) && GetLastError() == ERROR_INVALID_PARAMETER);
+    ov.Offset = 0;
+    SetLastError(0xdeadbeef); CHECK(!pReadFileScatter(f, seg, 512, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    DWORD reserved = 0;
+    SetLastError(0xdeadbeef); CHECK(!pWriteFileGather(f, seg, 512, &reserved, &ov) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!pReadFileScatter(f, NULL, 512, NULL, &ov) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!pReadFileScatter((HANDLE)0xdead0, seg, 512, NULL, &ov) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(!GetQueuedCompletionStatus(port, &n, &key, &pov, 0) && GetLastError() == WAIT_TIMEOUT);   /* no packets for them */
+
+    /* GetVolumeInformationByHandleW: the file's volume, the serial GetFileInformationByHandle reports */
+    BY_HANDLE_FILE_INFORMATION bhi; CHECK(GetFileInformationByHandle(f, &bhi));
+    WCHAR vname[64] = L"x", fsname[16] = L"";
+    DWORD serial = 0, maxc = 0, flags = 0;
+    CHECK(pGetVolumeInformationByHandleW(f, vname, 64, &serial, &maxc, &flags, fsname, 16));
+    CHECK(serial == bhi.dwVolumeSerialNumber && maxc == 255 && !wcscmp(fsname, L"NTFS"));
+    DWORD serial2 = 0, flags2 = 0; WCHAR fs2[16];
+    CHECK(GetVolumeInformationW(L"C:\\", NULL, 0, &serial2, NULL, &flags2, fs2, 16) && flags2 == flags);
+    CHECK(pGetVolumeInformationByHandleW(f, NULL, 0, NULL, NULL, NULL, NULL, 0));
+    SetLastError(0xdeadbeef); CHECK(!pGetVolumeInformationByHandleW((HANDLE)0xdead0, NULL, 0, &serial, NULL, NULL, NULL, 0) && GetLastError() == ERROR_INVALID_HANDLE);
+    CloseHandle(port);
+    CloseHandle(f);
+
+    /* a buffered handle cannot scatter */
+    f = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    memset(&ov, 0, sizeof ov);
+    SetLastError(0xdeadbeef); CHECK(!pWriteFileGather(f, seg, 512, NULL, &ov) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CloseHandle(f);
+    VirtualFree(mem, 0, MEM_RELEASE);
+}
+
 int main(int argc, char **argv)
 {
-    if (argc > 1 && !strcmp(argv[1], "gaps")) { test_gap_a_forms(); if (!fails) printf("KERNELEXT GAPS OK\n"); return fails; }
+    if (argc > 1 && !strcmp(argv[1], "gaps")) { test_gap_a_forms(); test_gap_files(); if (!fails) printf("KERNELEXT GAPS OK\n"); return fails; }
     if (argc > 2 && !strcmp(argv[1], "ctrl")) return ctrl_child(argv[2]);
     if (argc > 1 && !strcmp(argv[1], "uef-crash")) return uef_crash_child();
     if (argc > 1 && !strcmp(argv[1], "tz")) { test_time_zone_berlin(); if (!fails) printf("KERNELEXT TZ OK\n"); return fails; }

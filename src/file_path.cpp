@@ -618,6 +618,39 @@ static WINAPI BOOL tt_GetDiskFreeSpaceExW(LPCWSTR p, ULONGLONG *avail, ULONGLONG
     return TRUE;
 }
 static WINAPI BOOL tt_GetDiskFreeSpaceExA(LPCSTR p, ULONGLONG *a, ULONGLONG *t, ULONGLONG *f) { WCHAR *w = p ? tt_a2w(p, -1, tt_file_cp()) : NULL; BOOL r = tt_GetDiskFreeSpaceExW(w, a, t, f); free(w); return r; }
+/* GetDiskSpaceInformation: the volume of any existing path, in 4 KiB allocation units (8 sectors of 512 bytes, as
+ * GetDiskFreeSpace reports). Actual*: the whole volume; Caller*: what this user may use (statvfs's f_bavail: without
+ * the blocks reserved for root). No pools or storage reserve. */
+typedef struct {
+    ULONGLONG ActualTotalAllocationUnits, ActualAvailableAllocationUnits, ActualPoolUnavailableAllocationUnits;
+    ULONGLONG CallerTotalAllocationUnits, CallerAvailableAllocationUnits, CallerPoolUnavailableAllocationUnits;
+    ULONGLONG UsedAllocationUnits, TotalReservedAllocationUnits, VolumeStorageReserveAllocationUnits;
+    ULONGLONG AvailableCommittedAllocationUnits, PoolAvailableAllocationUnits;
+    DWORD SectorsPerAllocationUnit, BytesPerSector;
+} DISK_SPACE_INFORMATION_;
+static WINAPI LONG tt_GetDiskSpaceInformationW(LPCWSTR p, DISK_SPACE_INFORMATION_ *info)
+{
+    if (!p || !info) return (LONG)0x80070057;   /* E_INVALIDARG */
+    char *a = tt_w2u(p, -1); char *u = a && *a ? tt_win_to_unix(a) : NULL; free(a);
+    struct statvfs s;
+    int r = u ? statvfs(u, &s) : (errno = ENOENT, -1);
+    DWORD err = r ? (u ? tt_path_error(u, errno) : ERROR_PATH_NOT_FOUND) : 0;
+    free(u);
+    if (err) return (LONG)(0x80070000u | (err & 0xFFFF));   /* HRESULT_FROM_WIN32 */
+    const ULONGLONG unit = 4096, fr = s.f_frsize ? s.f_frsize : s.f_bsize;
+    memset(info, 0, sizeof *info);
+    info->ActualTotalAllocationUnits = info->CallerTotalAllocationUnits = (ULONGLONG)s.f_blocks * fr / unit;
+    info->ActualAvailableAllocationUnits = (ULONGLONG)s.f_bfree * fr / unit;
+    info->CallerAvailableAllocationUnits = (ULONGLONG)s.f_bavail * fr / unit;
+    info->UsedAllocationUnits = info->ActualTotalAllocationUnits - info->ActualAvailableAllocationUnits;
+    info->SectorsPerAllocationUnit = 8; info->BytesPerSector = 512;
+    return 0;   /* S_OK */
+}
+static WINAPI LONG tt_GetDiskSpaceInformationA(LPCSTR p, DISK_SPACE_INFORMATION_ *info)
+{
+    if (!p) return tt_GetDiskSpaceInformationW(NULL, info);
+    WCHAR *w = tt_a2w(p, -1, tt_file_cp()); LONG r = tt_GetDiskSpaceInformationW(w, info); free(w); return r;
+}
 /* GetVolumeInformation: a drive's root ("C:\\", "\\\\?\\C:\\", its "\\\\?\\Volume{GUID}\\" name; NULL: the current drive's).
  * The serial is the one the file APIs report for files on the volume (src/fingerprint.cpp; bug: 0x48434C4E for
  * every drive of every machine while GetFileInformationByHandle said st_dev). No trailing backslash:
@@ -988,7 +1021,7 @@ TT_EXPORTS("kernel32", file_path, TT_X(DeleteFileA), TT_X(DeleteFileW), TT_X(Rem
     TT_X(SetFileAttributesW), TT_X(GetFileAttributesExA), TT_X(GetFileAttributesExW), TT_X(MoveFileExA), TT_X(MoveFileExW), TT_X(MoveFileA),
     TT_X(MoveFileW), TT_X(ReplaceFileA), TT_X(ReplaceFileW), TT_X(CopyFileA), TT_X(CopyFileW), TT_X(CopyFileExW), TT_X(CopyFileExA), TT_X(CopyFile2),
     TT_X(GetCurrentDirectoryA), TT_X(GetCurrentDirectoryW), TT_X(SetCurrentDirectoryA), TT_X(SetCurrentDirectoryW), TT_X(GetTempPathA),
-    TT_X(GetTempPathW), TT_X(GetTempPath2W), TT_X(GetTempPath2A), TT_X(GetTempFileNameA), TT_X(GetTempFileNameW), TT_X(GetWindowsDirectoryA), TT_X(GetWindowsDirectoryW),
+    TT_X(GetTempPathW), TT_X(GetTempPath2W), TT_X(GetDiskSpaceInformationW), TT_X(GetDiskSpaceInformationA), TT_X(GetTempPath2A), TT_X(GetTempFileNameA), TT_X(GetTempFileNameW), TT_X(GetWindowsDirectoryA), TT_X(GetWindowsDirectoryW),
     TT_X(GetSystemDirectoryA), TT_X(GetSystemDirectoryW), TT_X(GetSystemWindowsDirectoryW), TT_X(GetSystemWow64DirectoryW),
     TT_X(GetSystemWow64DirectoryA), TT_X(Wow64DisableWow64FsRedirection), TT_X(Wow64RevertWow64FsRedirection), TT_X(Wow64EnableWow64FsRedirection),
     TT_X(GetFullPathNameA), TT_X(GetFullPathNameW), TT_X(GetLongPathNameW), TT_X(GetShortPathNameW), TT_X(GetLongPathNameA), TT_X(FindFirstStreamW),

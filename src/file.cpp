@@ -7,6 +7,8 @@
  * Paths are translated by tt_win_to_unix (drive mapping + case-insensitive resolution).
  */
 #include "file_internal.h"
+#include <sys/uio.h>
+#include <vector>
 static HANDLE std_handles[3];
 
 void tt_file_object_destroy(tt_object *o)
@@ -540,6 +542,78 @@ static WINAPI BOOL tt_ReadFileEx(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, voi
 { return file_io_ex(h, b, n, ov, (io_completion_t)cb, false); }
 static WINAPI BOOL tt_WriteFileEx(HANDLE h, const void *b, DWORD n, OVERLAPPED *ov, void (WINAPI *cb)(DWORD, DWORD, OVERLAPPED *))
 { return file_io_ex(h, (void *)b, n, ov, (io_completion_t)cb, true); }
+
+/* ReadFileScatter / WriteFileGather: one transfer between a file position and page-sized buffers (FILE_SEGMENT_ELEMENT:
+ * a 64-bit pointer each; on i386 its low half). As on Windows the handle must be FILE_FLAG_NO_BUFFERING (the length and
+ * offset whole sectors) and the call needs an OVERLAPPED (the offset; lpReserved NULL), else ERROR_INVALID_PARAMETER.
+ * The transfer is done at once (preadv/pwritev); its completion goes out as file_read's unbuffered path reports it:
+ * pending with a packet on an overlapped handle. A read that starts at or after the end completes with
+ * ERROR_HANDLE_EOF; one that reaches it returns the bytes up to it. */
+typedef union { uint64_t Buffer; uint64_t Alignment; } FILE_SEGMENT_ELEMENT_;
+static BOOL scatter_gather(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n, DWORD *reserved, OVERLAPPED *ov, bool write)
+{
+    tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
+    if (fd < 0) return FALSE;
+    if (!seg || !ov || reserved || !o->u.file.unbuffered || o->u.file.pipe || o->u.file.sock || !seekable(fd) || unbuffered_misaligned(fd, ov, n)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    if (write) {
+        DWORD a = tt_handle_access(h);
+        if (a && !(a & 2 /* FILE_WRITE_DATA */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    }
+    if (io_locked(o.get(), fd, ov, true, n, write, 0)) { tt_set_last_error(ERROR_LOCK_VIOLATION); return FALSE; }
+    const DWORD page = 4096;
+    DWORD pages = (n + page - 1) / page;
+    std::vector<struct iovec> iov(pages ? pages : 1);
+    for (DWORD i = 0; i < pages; i++) {
+        iov[i].iov_base = (void *)(uintptr_t)seg[i].Buffer;
+        iov[i].iov_len = i + 1 < pages || !(n % page) ? page : n % page;
+        if (!iov[i].iov_base) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    }
+    tt_overlapped_start(ov);
+    off_t at = (off_t)((uint64_t)ov->OffsetHigh << 32 | ov->Offset);
+    ssize_t r = 0, k;
+    /* (whole: a short transfer before the end goes on, as one Windows request would) */
+    size_t done_iov = 0, skip = 0;
+    while (done_iov < pages) {
+        struct iovec part[64]; int c = 0;
+        for (size_t i = done_iov; i < pages && c < 64; i++, c++) part[c] = iov[i];
+        part[0].iov_base = (char *)part[0].iov_base + skip; part[0].iov_len -= skip;
+        do k = write ? pwritev(fd, part, c, at + r) : preadv(fd, part, c, at + r); while (k < 0 && errno == EINTR);
+        if (k < 0) { if (r) break; tt_set_last_error(errno == EBADF ? ERROR_ACCESS_DENIED : tt_errno_to_win(errno)); return FALSE; }
+        if (!k) break;   /* the end of the file (a write: no space) */
+        r += k;
+        size_t left = (size_t)k + skip;
+        while (done_iov < pages && left >= iov[done_iov].iov_len) { left -= iov[done_iov].iov_len; done_iov++; }
+        skip = left;
+    }
+    if (write && (DWORD)r < n) { tt_set_last_error(112 /* ERROR_DISK_FULL */); return FALSE; }
+    bool eof = !write && !r && n;
+    bool pend = o->u.file.overlapped;
+    tt_overlapped_complete(o.get(), ov, eof ? 0xC0000011 /* STATUS_END_OF_FILE */ : 0, (DWORD)r, !eof && !pend);
+    if (pend) { tt_set_last_error(997 /* ERROR_IO_PENDING */); return FALSE; }
+    if (eof) { tt_set_last_error(38 /* ERROR_HANDLE_EOF */); return FALSE; }
+    return TRUE;
+}
+static WINAPI BOOL tt_ReadFileScatter(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n, DWORD *reserved, OVERLAPPED *ov)
+{ return scatter_gather(h, seg, n, reserved, ov, false); }
+static WINAPI BOOL tt_WriteFileGather(HANDLE h, FILE_SEGMENT_ELEMENT_ *seg, DWORD n, DWORD *reserved, OVERLAPPED *ov)
+{ return scatter_gather(h, seg, n, reserved, ov, true); }
+/* the volume the handle's file is on: the values GetVolumeInformationW gives for its drive, the serial the file's
+ * GetFileInformationByHandle reports */
+static WINAPI BOOL tt_GetVolumeInformationByHandleW(HANDLE h, WCHAR *name, DWORD nl, DWORD *serial, DWORD *maxc, DWORD *flags, WCHAR *fs, DWORD fl)
+{
+    tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
+    if (fd < 0) return FALSE;
+    struct stat st;
+    if (fstat(fd, &st)) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+    if (name && nl) name[0] = 0;
+    if (serial) *serial = tt_fp::volume_serial(st.st_dev, fd, o->u.file.path);
+    if (maxc) *maxc = 255;
+    if (flags) *flags = 0x3;   /* FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES, as GetVolumeInformationW */
+    if (fs && fl >= 5) { const char *n = "NTFS"; for (int i = 0; i < 5; i++) fs[i] = (WCHAR)n[i]; }
+    return TRUE;
+}
 /* NtReadFile/NtWriteFile: Rust's std does all handle I/O through them (stdout, stderr, files,
  * pipes). Synchronous, like ReadFile/WriteFile here; a ByteOffset other than "current position"
  * (-2) or "end of file" (-1) is a positioned transfer. */
@@ -972,7 +1046,7 @@ static WINAPI BOOL tt_ReadConsoleA(HANDLE h, void *b, DWORD n, DWORD *r, void *c
 
 TT_EXPORTS("kernel32", file, TT_X(GetCompressedFileSizeW), TT_X(GetCompressedFileSizeA), TT_X(GetVolumePathNameW), TT_X(GetVolumePathNameA),
     TT_X(GetVolumeNameForVolumeMountPointW), TT_X(FindFirstFileNameW), TT_X(FindNextFileNameW), TT_X(GetStdHandle), TT_X(SetStdHandle),
-    TT_X(CreateFileA), TT_X(CreateFileW), TT_X(CreateFile2), TT_X(ReadFile), TT_X(WriteFile), TT_X(ReadFileEx), TT_X(WriteFileEx),
+    TT_X(CreateFileA), TT_X(CreateFileW), TT_X(CreateFile2), TT_X(ReadFile), TT_X(WriteFile), TT_X(ReadFileEx), TT_X(WriteFileEx), TT_X(ReadFileScatter), TT_X(WriteFileGather), TT_X(GetVolumeInformationByHandleW),
     TT_X(SetFilePointer), TT_X(SetFilePointerEx), TT_X(GetFileSize), TT_X(GetFileSizeEx), TT_X(GetFileType), TT_X(FlushFileBuffers),
     TT_X(SetEndOfFile), TT_X(GetFileInformationByHandle), TT_X(GetFileTime), TT_X(SetFileTime), TT_X(GetFileInformationByHandleEx),
     TT_X(SetFileInformationByHandle), TT_X(CreatePipe), TT_X(ReadConsoleA))
