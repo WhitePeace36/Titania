@@ -781,29 +781,40 @@ static bool prefix_link(const char *u)
  * only. A link to a file is that file: Windows would report REPARSE_POINT and size 0, but on Linux file links are
  * installation artefacts (DLLs Lutris or a Wine-style prefix links in, deduplicated game files) whose programs must
  * see the real file, and deleting one only ever removes the link. A case alias (tt_dir_case_alias) is the directory
- * it names. *st becomes the target's stat; returns the attributes to add (0 or 0x400), -1 for a dangling link (*st
- * unchanged). birth (optional): the target's creation time. */
-int tt_link_stat(const char *path, struct stat *st, struct timespec *birth)
+ * it names. A dangling link is a reparse point too (as a Windows symlink whose target is gone: ARCHIVE |
+ * REPARSE_POINT, size 0; *st describes that). Returns TT_LINK_*; *st becomes the target's stat (a dangling link's:
+ * the link's own times, a regular file of size 0). birth (optional): its creation time. */
+int tt_link_kind(const char *path, struct stat *st, struct timespec *birth)
 {
     struct stat t; struct timespec bt;
-    if (tt_stat_birth(AT_FDCWD, path, 0, &t, birth ? &bt : nullptr)) return -1;
+    if (tt_stat_birth(AT_FDCWD, path, 0, &t, birth ? &bt : nullptr)) {
+        if (tt_stat_birth(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW, &t, birth ? &bt : nullptr) || !S_ISLNK(t.st_mode)) return TT_LINK_NONE;
+        t.st_mode = S_IFREG | 0644; t.st_size = 0; t.st_blocks = 0; t.st_nlink = 1;
+        *st = t;
+        if (birth) *birth = bt;
+        return TT_LINK_DANGLING;
+    }
     *st = t;
     if (birth) *birth = bt;
-    if (!S_ISDIR(t.st_mode)) return 0;
+    if (!S_ISDIR(t.st_mode)) return TT_LINK_FILE;
     const char *b = strrchr(path, '/');
-    return case_alias_target(path, b ? b + 1 : path) || prefix_link(path) ? 0 : 0x400;
+    return case_alias_target(path, b ? b + 1 : path) || prefix_link(path) ? TT_LINK_PLAIN : TT_LINK_DIR;
 }
-/* stat as Windows sees the last component (GetFileAttributes): a directory symlink keeps 0x400 in *rp */
-static int stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birth)
+/* the attributes a link of that kind adds: REPARSE_POINT for directory and dangling links */
+static inline DWORD link_reparse(int kind) { return kind == TT_LINK_DIR || kind == TT_LINK_DANGLING ? 0x400 : 0; }
+/* stat as Windows sees the last component (GetFileAttributes, NtQueryAttributesFile): a directory or dangling symlink
+ * keeps 0x400 in *rp. One lstat for anything but a link. */
+int tt_stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birth)
 {
     *rp = 0;
     if (tt_stat_birth(AT_FDCWD, u, AT_SYMLINK_NOFOLLOW, st, birth)) return -1;
     if (!S_ISLNK(st->st_mode)) return 0;
-    int r = tt_link_stat(u, st, birth);
-    if (r < 0) { errno = ENOENT; return -1; }   /* dangling: as before (the stat that followed it failed) */
-    *rp = (DWORD)r;
+    int k = tt_link_kind(u, st, birth);
+    if (k == TT_LINK_NONE) { errno = ENOENT; return -1; }   /* removed meanwhile */
+    *rp = link_reparse(k);
     return 0;
 }
+static int stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birth) { return tt_stat_win(u, st, rp, birth); }
 static __thread DWORD find_reparse;   /* the entry find_next returned: 0x400 for a directory symlink */
 static __thread struct timespec find_birth;   /* the creation time of find_next's entry */
 static bool find_next(tt_object *o, char *name, size_t n, struct stat *st)
@@ -819,7 +830,7 @@ static bool find_next(tt_object *o, char *name, size_t n, struct stat *st)
         find_reparse = 0;
         if (de->d_type == DT_LNK || de->d_type == DT_UNKNOWN) {
             if (tt_stat_birth(AT_FDCWD, full, AT_SYMLINK_NOFOLLOW, st, &find_birth)) { memset(st, 0, sizeof *st); find_birth = st->st_ctim; }
-            else if (S_ISLNK(st->st_mode)) { int r = tt_link_stat(full, st, &find_birth); find_reparse = r > 0 ? (DWORD)r : 0; }
+            else if (S_ISLNK(st->st_mode)) find_reparse = link_reparse(tt_link_kind(full, st, &find_birth));   /* a dangling one: the link */
         } else if (tt_stat_birth(AT_FDCWD, full, 0, st, &find_birth) != 0) { memset(st, 0, sizeof *st); find_birth = st->st_ctim; }
         snprintf(find_full_path, sizeof find_full_path, "%s", full);
         return true;

@@ -88,6 +88,40 @@ DWORD tt_path_error(const char *unix_path, int e)
 
 /* ------------------------------------------------------------------ CreateFile */
 
+/* FILE_FLAG_OPEN_REPARSE_POINT on a directory or dangling symlink: a handle to the link (an O_PATH|O_NOFOLLOW fd, no
+ * data). It answers attribute queries as the link (REPARSE_POINT, size 0), FSCTL_GET_REPARSE_POINT, and deletes or
+ * renames the link. A directory link is a directory (FILE_FLAG_BACKUP_SEMANTICS, CREATE_NEW: ERROR_FILE_EXISTS); it
+ * cannot be overwritten (ERROR_ACCESS_DENIED). */
+static HANDLE open_link(const char *up, DWORD rights, DWORD share, DWORD disp, DWORD flags, bool dir)
+{
+    (void)share;   /* a link has no share state of its own (tt_share_open keys regular files and directories) */
+    DWORD e = 0;
+    if (disp == CREATE_NEW) e = ERROR_FILE_EXISTS;
+    else if (disp != OPEN_EXISTING && disp != OPEN_ALWAYS) e = disp > TRUNCATE_EXISTING || disp == 0 ? ERROR_INVALID_PARAMETER : ERROR_ACCESS_DENIED;
+    else if (dir && !(flags & FILE_FLAG_BACKUP_SEMANTICS)) e = ERROR_ACCESS_DENIED;
+    if (e) { tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
+    int fd = open(up, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) { tt_set_last_error(tt_path_error(up, errno)); return INVALID_HANDLE_VALUE; }
+    struct stat ls;
+    if (fstat(fd, &ls) || !S_ISLNK(ls.st_mode)) { close(fd); tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }   /* replaced meanwhile */
+    tt_object *o = file_obj(fd, up);
+    o->u.file.access = rights;
+    o->u.file.link = TT_FILE_LINK;
+    o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
+    tt_set_last_error(disp == OPEN_ALWAYS ? ERROR_ALREADY_EXISTS : 0);
+    return tt_handle_alloc(o);
+}
+/* a TT_FILE_LINK handle's stat (st: its fstat, NULL to ask only) as Windows sees the link: a directory or a file of
+ * size 0, by what the link names now; returns REPARSE_POINT (| DIRECTORY), 0 for any other handle */
+DWORD tt_file_link_stat(tt_object *o, struct stat *st)
+{
+    if (o->type != TT_OBJ_FILE || o->u.file.link != TT_FILE_LINK) return 0;
+    struct stat t;
+    bool dir = o->u.file.path && !stat(o->u.file.path, &t) && S_ISDIR(t.st_mode);
+    if (st) { st->st_mode = (dir ? S_IFDIR : S_IFREG) | (st->st_mode & 07777); st->st_size = 0; st->st_blocks = 0; }
+    return 0x400 | (dir ? 0x10 : 0);
+}
+
 HANDLE tt_file::create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags)
 {
     /* a DOS device name ("NUL", "C:\\dir\\nul", "CON", "COM1:", "CONIN$"; Windows 11 rules, rtl_path.cpp), the same
@@ -129,8 +163,22 @@ HANDLE tt_file::create_file(const char *wpath, DWORD acc, DWORD share, DWORD dis
     int of = O_CLOEXEC;
     bool rd = acc & (GENERIC_READ | GENERIC_ALL | 1), wr = acc & (GENERIC_WRITE | GENERIC_ALL | 2 | FILE_APPEND_DATA);
     of |= (rd && wr) ? O_RDWR : wr ? O_WRONLY : O_RDONLY;
+    /* the last component a symlink (one lstat for anything else): FILE_FLAG_OPEN_REPARSE_POINT on a reparse point (a
+     * directory or dangling link) opens the link itself; any other open of a link reaches its target but remembers
+     * the link, which a delete or rename through the handle acts on (never the target: Z: is the host's /) */
     struct stat st;
-    bool existed = stat(up, &st) == 0;
+    bool existed = lstat(up, &st) == 0;
+    int link = TT_LINK_NONE;
+    if (existed && S_ISLNK(st.st_mode)) {
+        link = tt_link_kind(up, &st, nullptr);
+        existed = link != TT_LINK_NONE && link != TT_LINK_DANGLING;
+        if (link == TT_LINK_NONE) link = TT_LINK_DANGLING;   /* removed meanwhile: as dangling, the open below decides */
+        if ((flags & FILE_FLAG_OPEN_REPARSE_POINT) && (link == TT_LINK_DIR || link == TT_LINK_DANGLING)) {
+            HANDLE h = open_link(up, rights, share, disp, flags, link == TT_LINK_DIR);
+            free(up);
+            return h;
+        }
+    }
     /* a trailing backslash names a directory: an existing one opens only as a directory
      * (ERROR_PATH_NOT_FOUND without FILE_FLAG_BACKUP_SEMANTICS), a file is no directory */
     size_t wl = strlen(wpath);
@@ -146,6 +194,7 @@ HANDLE tt_file::create_file(const char *wpath, DWORD acc, DWORD share, DWORD dis
         if (fd < 0) { tt_set_last_error(tt_errno_to_win(errno)); free(up); return INVALID_HANDLE_VALUE; }
         tt_object *o = file_obj(fd, up); o->u.file.is_dir = true; free(up);
         o->u.file.access = rights;
+        if (link != TT_LINK_NONE && link != TT_LINK_PLAIN) o->u.file.link = TT_FILE_VIA_LINK;
         if (DWORD e = tt_share_open(o, rights, share, flags & FILE_FLAG_DELETE_ON_CLOSE)) { tt_object_release(o); tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
         o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
         tt_set_last_error(disp == OPEN_ALWAYS || disp == CREATE_ALWAYS ? ERROR_ALREADY_EXISTS : 0);
@@ -165,7 +214,7 @@ HANDLE tt_file::create_file(const char *wpath, DWORD acc, DWORD share, DWORD dis
     }
     if (truncate && (of & O_ACCMODE) == O_RDONLY) of = (of & ~O_ACCMODE) | O_RDWR;
     /* DELETE_ON_CLOSE on a read-only file: STATUS_CANNOT_DELETE */
-    if ((flags & FILE_FLAG_DELETE_ON_CLOSE) && existed && !(st.st_mode & S_IWUSR)) { free(up); tt_set_last_error(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
+    if ((flags & FILE_FLAG_DELETE_ON_CLOSE) && existed && link == TT_LINK_NONE && !(st.st_mode & S_IWUSR)) { free(up); tt_set_last_error(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
     int fd = open(up, of, 0644);
     if (fd < 0 && errno == EACCES && !rd && !wr && !truncate && !(of & O_CREAT)) fd = open(up, (of & ~O_ACCMODE) | O_PATH, 0644);   /* attributes-only access to an unreadable file */
     if (fd < 0) {
@@ -177,6 +226,7 @@ HANDLE tt_file::create_file(const char *wpath, DWORD acc, DWORD share, DWORD dis
     }
     tt_object *o = file_obj(fd, up);
     o->u.file.access = rights;
+    if (link == TT_LINK_FILE || link == TT_LINK_DIR) o->u.file.link = TT_FILE_VIA_LINK;   /* (a dangling link the open followed made a new file there) */
     if (DWORD e = tt_share_open(o, rights, share, flags & FILE_FLAG_DELETE_ON_CLOSE)) {
         TT_TRACE("CreateFile(%s): share conflict %u\n", wpath, e);
         tt_object_release(o); free(up); tt_set_last_error(e); return INVALID_HANDLE_VALUE;
@@ -908,7 +958,8 @@ static WINAPI BOOL tt_GetFileInformationByHandle(HANDLE h, BY_HANDLE_FILE_INFORM
     if (fd < 0) return FALSE;
     struct stat st; struct timespec birth;
     if (tt_stat_birth(fd, "", AT_EMPTY_PATH, &st, &birth)) { tt_set_last_error(tt_path_error(o->u.file.path, errno)); return FALSE; }
-    fi->dwFileAttributes = attrs_from_stat(&st, o->u.file.path);
+    DWORD rp = o->u.file.link == TT_FILE_LINK ? tt_file_link_stat(o.get(), &st) : 0;   /* the link itself */
+    fi->dwFileAttributes = attrs_from_stat(&st, o->u.file.path) | rp;
     unix_to_ft(&birth, &fi->ftCreationTime); unix_to_ft(&st.st_atim, &fi->ftLastAccessTime); unix_to_ft(&st.st_mtim, &fi->ftLastWriteTime);
     fi->dwVolumeSerialNumber = tt_fp::volume_serial(st.st_dev, fd, o->u.file.path); fi->nFileSizeHigh = (DWORD)(st.st_size >> 32); fi->nFileSizeLow = (DWORD)st.st_size;
     fi->nNumberOfLinks = (DWORD)st.st_nlink; fi->nFileIndexHigh = (DWORD)(st.st_ino >> 32); fi->nFileIndexLow = (DWORD)st.st_ino;
@@ -951,16 +1002,17 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
     if (o && o->u.file.pipe && buf && tt_pipe_file_info(o.get(), cls, buf, size, &ok)) return ok;
     if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     /* a known class with a buffer below its fixed part: ERROR_BAD_LENGTH (was ERROR_NOT_SUPPORTED) */
-    static const DWORD min_size[19] = { 40, 24, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24 };
+    static const DWORD min_size[19] = { 40, 24, 8, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 24 };
     if (cls >= 0 && cls < 19 && min_size[cls] && (!buf || size < min_size[cls])) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
     struct stat st; struct timespec birth;
     if (tt_stat_birth(fd, "", AT_EMPTY_PATH, &st, &birth)) { tt_set_last_error(tt_path_error(o->u.file.path, errno)); return FALSE; }
+    DWORD rp = o->u.file.link == TT_FILE_LINK ? tt_file_link_stat(o.get(), &st) : 0;   /* the link itself: REPARSE_POINT */
     if (cls == 0 && size >= 40) {          /* FileBasicInfo */
         uint8_t *b = ((uint8_t*)buf); FILETIME ft;
         unix_to_ft(&birth, &ft); memcpy(b, &ft, 8); unix_to_ft(&st.st_atim, &ft); memcpy(b + 8, &ft, 8);
         unix_to_ft(&st.st_mtim, &ft); memcpy(b + 16, &ft, 8);
         unix_to_ft(&st.st_ctim, &ft); memcpy(b + 24, &ft, 8);   /* ChangeTime: the inode change time (bug: the write time) */
-        *(DWORD *)(b + 32) = attrs_from_stat(&st, o->u.file.path);
+        *(DWORD *)(b + 32) = attrs_from_stat(&st, o->u.file.path) | rp;
     } else if (cls == 1 && size >= 24) {   /* FileStandardInfo */
         uint8_t *b = ((uint8_t*)buf);
         *(LONGLONG *)b = (st.st_blocks * 512); *(LONGLONG *)(b + 8) = st.st_size; *(DWORD *)(b + 16) = (DWORD)st.st_nlink;
@@ -973,6 +1025,8 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
         if (size < 4 + l) { ok = FALSE; tt_set_last_error(ERROR_MORE_DATA); }
         else memcpy((uint8_t *)buf + 4, w, l);
         free(w); free(wp);
+    } else if (cls == 9) {                 /* FileAttributeTagInfo: the reparse tag of a link opened as itself, else 0 */
+        ((DWORD *)buf)[0] = attrs_from_stat(&st, o->u.file.path) | rp; ((DWORD *)buf)[1] = rp ? TT_REPARSE_TAG_SYMLINK : 0;
     } else if (cls == 18 && size >= 24) {  /* FileIdInfo */
         memset(buf, 0, 24); *(ULONGLONG *)buf = tt_fp::volume_serial(st.st_dev, o->u.file.fd, o->u.file.path); *(ULONGLONG *)((uint8_t *)buf + 8) = st.st_ino;
     } else { ok = FALSE; tt_set_last_error(ERROR_NOT_SUPPORTED); }

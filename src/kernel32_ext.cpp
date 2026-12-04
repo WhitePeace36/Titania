@@ -234,8 +234,10 @@ static WINAPI BOOL tt_CreateHardLinkA(const char *link, const char *target, void
 /* relative targets stay relative (with '/' separators); absolute ones are translated */
 static WINAPI BOOLEAN tt_CreateSymbolicLinkW(const WCHAR *link, const WCHAR *target, DWORD flags)
 {
-    (void)flags;   /* SYMBOLIC_LINK_FLAG_DIRECTORY: POSIX symlinks are untyped */
-    if (!link || !target) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* bug: a NULL target crashed */
+    /* SYMBOLIC_LINK_FLAG_DIRECTORY: POSIX symlinks are untyped (a link reads back as what its target is);
+     * SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE: links need no privilege here. Any other bit: ERROR_INVALID_PARAMETER. */
+    if (!link || !target || (flags & ~3u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* bug: a NULL target crashed */
+    if (!target[0] || !link[0]) { tt_set_last_error(!link[0] ? ERROR_PATH_NOT_FOUND : ERROR_INVALID_PARAMETER); return FALSE; }
     char *l = w2unix(link), *t;
     char *tu = tt_w2u(target, -1);
     bool absolute = (tu[0] && tu[1] == ':') || tu[0] == '\\' || tu[0] == '/';

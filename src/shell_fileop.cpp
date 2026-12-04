@@ -156,7 +156,7 @@ static WINAPI BOOL tt_GetDiskFreeSpaceA(LPCSTR root, DWORD *a, DWORD *b, DWORD *
  *   host. A recreated link leads to the same target: a relative one that stays inside the copied tree is kept
  *   (it leads to the copy's item), any other becomes the absolute real path of its target. Only a copy source named
  *   explicitly (no wildcard) that is itself a link is copied with its contents, as the caller asked for that folder;
- *   FOF_NORECURSEREPARSE copies even that as a link. File symlinks are their files (file_path.cpp tt_link_stat),
+ *   FOF_NORECURSEREPARSE copies even that as a link. File symlinks are their files (file_path.cpp tt_link_kind),
  *   but a link at a copy's target is replaced, never written through (it may be a runner's shared DLL).
  * - Moves to another file system: a folder is made there and its items moved one by one (FOF_NORECURSION does not
  *   apply), each file deleted only once its copy is complete; a skipped item stays in the source.

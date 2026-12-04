@@ -191,6 +191,33 @@ bool tt_fd_path(int fd, std::string *out)
     *out = b;
     return true;
 }
+/* a handle opened through a symlink or on the link itself (u.file.link): the link's name, when it is still the link the
+ * handle came through (TT_FILE_LINK: the same link inode; TT_FILE_VIA_LINK: a link to the handle's file). Delete and
+ * rename act on that name, never on the target (Z: is the host's /). */
+static bool link_name(tt_object *o, std::string *out)
+{
+    struct stat ls, fs, ts;
+    const char *p = o->u.file.path;
+    if (!p || o->u.file.fd < 0 || lstat(p, &ls) || !S_ISLNK(ls.st_mode) || fstat(o->u.file.fd, &fs)) return false;
+    if (o->u.file.link == TT_FILE_LINK ? (ls.st_dev != fs.st_dev || ls.st_ino != fs.st_ino)
+                                       : (stat(p, &ts) || ts.st_dev != fs.st_dev || ts.st_ino != fs.st_ino)) return false;
+    *out = p;
+    return true;
+}
+static int remove_link(tt_object *o)
+{
+    std::string n;
+    if (!link_name(o, &n)) return ENOENT;
+    if (unlink(n.c_str())) return errno;
+    tt_shortcuts_changed_unix(n.c_str());
+    return 0;
+}
+/* the name a rename by handle moves: the link for a handle that came through one (false: that link is gone) */
+bool tt_handle_name(tt_object *o, std::string *out)
+{
+    if (o->u.file.link) return link_name(o, out);
+    return tt_fd_path(o->u.file.fd, out) || (o->u.file.path && (*out = o->u.file.path, true));
+}
 namespace {
 struct Locked { Locked() { tt_nosuspend_enter(); pthread_mutex_lock(&share_lock); } ~Locked() { pthread_mutex_unlock(&share_lock); tt_nosuspend_leave(); } };
 }
@@ -278,6 +305,10 @@ void tt_share_close(tt_object *o)
 {
     tt_share *s = o->u.file.share;
     int fd = o->u.file.fd;
+    if (o->u.file.link && (o->u.file.delete_on_close || o->u.file.posix_delete)) {   /* the link goes, never its target */
+        remove_link(o);
+        o->u.file.delete_on_close = o->u.file.posix_delete = false;
+    }
     if (!s) {
         if (o->u.file.delete_on_close && o->u.file.path) {
             if (o->u.file.is_dir) rmdir(o->u.file.path); else unlink(o->u.file.path);
@@ -306,6 +337,7 @@ void tt_share_close(tt_object *o)
 /* FileStandardInformation.DeletePending */
 bool tt_share_delete_pending(tt_object *o)
 {
+    if (o->u.file.link) return o->u.file.delete_on_close;   /* the link's delete, this handle's alone */
     struct stat st;
     if (o->u.file.fd >= 0 && !fstat(o->u.file.fd, &st) && st.st_nlink == 0) return true;   /* POSIX-deleted: the name is gone */
     tt_share *s = o->u.file.share;
@@ -352,6 +384,16 @@ NTSTATUS tt_share_set_disposition(tt_object *o, ULONG flags)
     if (o->u.file.pipe || o->u.file.sock || o->u.file.hid || o->u.file.fd < 0) return ST_INVALID_PARAMETER;
     if (o->u.file.access && !(o->u.file.access & DELETE_)) return ST_ACCESS_DENIED;
     if (flags & 8) {   /* FILE_DISPOSITION_ON_CLOSE: the handle's DELETE_ON_CLOSE flag */
+        o->u.file.delete_on_close = flags & 1;
+        return 0;
+    }
+    if (o->u.file.link) {   /* through a link: the link goes (POSIX semantics: now), never the target nor its contents */
+        if ((flags & 3) == 3) {
+            int r = remove_link(o);
+            if (r) return r == EACCES || r == EPERM ? ST_ACCESS_DENIED : (NTSTATUS)0xC0000034 /* OBJECT_NAME_NOT_FOUND */;
+            o->u.file.delete_on_close = false;
+            return 0;
+        }
         o->u.file.delete_on_close = flags & 1;
         return 0;
     }
