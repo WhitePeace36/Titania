@@ -3424,6 +3424,232 @@ static void test_write_protections(void)
     CHECK(nwrite(NULL, p + 0x2000, "nt", 3, &n) == (LONG)0xC0000008 /* STATUS_INVALID_HANDLE */);
     VirtualFree(p, 0, MEM_RELEASE);
 }
+/* ---- threadpool waits (src/threadpool.cpp, audit2 10.7/10.8) ---- */
+/* every thread start in this process (TLS callback, as DLL_THREAD_ATTACH): waits must not create threads */
+static volatile LONG tpw_attach;
+static __thread int tpw_tls_dir;   /* gives the image a TLS directory */
+static void NTAPI tpw_tls_callback(void *module, DWORD reason, void *reserved) { (void)module; (void)reserved; if (reason == DLL_THREAD_ATTACH) InterlockedIncrement(&tpw_attach); }
+#ifdef __GNUC__
+static PIMAGE_TLS_CALLBACK tpw_tls_entry __attribute__((section(".CRT$XLB"), used)) = (PIMAGE_TLS_CALLBACK)tpw_tls_callback;
+#endif
+static int tpw_thread_count(void)
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0); THREADENTRY32 te; te.dwSize = sizeof te; int n = 0;
+    if (Thread32First(snap, &te)) do { if (te.th32OwnerProcessID == GetCurrentProcessId()) n++; } while (Thread32Next(snap, &te));
+    CloseHandle(snap);
+    return n;
+}
+static volatile LONG tpw_count, tpw_stop, tpw_result_bad, tpw_last_result = -1, tpw_fired_flag = -1;
+static void CALLBACK tpw_legacy_cb(void *ctx, BOOLEAN fired) { (void)ctx; if (fired) InterlockedIncrement(&tpw_result_bad); InterlockedIncrement(&tpw_count); }
+static void CALLBACK tpw_legacy_flag_cb(void *ctx, BOOLEAN fired) { InterlockedExchange(&tpw_fired_flag, fired); SetEvent((HANDLE)ctx); }
+static void CALLBACK tpw_cb(PTP_CALLBACK_INSTANCE i, void *ctx, PTP_WAIT w, TP_WAIT_RESULT r)
+{
+    (void)i; (void)w; InterlockedExchange(&tpw_last_result, (LONG)r); InterlockedIncrement(&tpw_count); if (ctx) SetEvent((HANDLE)ctx);
+}
+static DWORD WINAPI tpw_signaller(void *ev) { tpw_tls_dir++; while (!tpw_stop) { SetEvent((HANDLE)ev); SwitchToThread(); } return 0; }
+static DWORD WINAPI tpw_unregister_blocking(void *rw) { return UnregisterWaitEx((HANDLE)rw, INVALID_HANDLE_VALUE); }
+static DWORD WINAPI tpw_abandon(void *m) { return WaitForSingleObject((HANDLE)m, 0); }   /* ends owning it */
+static void test_tp_waits(void)
+{
+    typedef BOOL (WINAPI *SetWaitEx_fn)(PTP_WAIT, HANDLE, PFILETIME, void *);
+    SetWaitEx_fn set_ex = (SetWaitEx_fn)GetProcAddress(GetModuleHandleA("kernel32.dll"), "SetThreadpoolWaitEx");
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL), done = CreateEventW(NULL, FALSE, FALSE, NULL), rw;
+    CHECK(set_ex != NULL);
+
+    /* bug (audit2 10.7): the registered wait's callback re-armed it after UnregisterWait(Ex) had disarmed it: the
+     * callback kept running after the unregister returned, and UnregisterWaitEx(INVALID_HANDLE_VALUE) could wait
+     * forever. An auto-reset event signalled in a tight loop by another thread. */
+    tpw_stop = 0;
+    HANDLE sig = CreateThread(NULL, 0, tpw_signaller, ev, 0, NULL);
+    int hung = 0, grew = 0;
+    for (int it = 0; it < 300 && !hung; it++) {
+        tpw_count = 0;
+        CHECK(RegisterWaitForSingleObject(&rw, ev, tpw_legacy_cb, NULL, INFINITE, 0));
+        DWORD w0 = GetTickCount();
+        while (tpw_count < 1 + it % 3 && GetTickCount() - w0 < 5000) SwitchToThread();
+        if (tpw_count < 1 + it % 3) { hung = 1; break; }
+        /* the blocking form, on its own thread with a watchdog */
+        HANDLE ut = CreateThread(NULL, 0, tpw_unregister_blocking, rw, 0, NULL);
+        if (WaitForSingleObject(ut, 5000) != WAIT_OBJECT_0) { hung = 1; break; }
+        DWORD ok = 0; GetExitCodeThread(ut, &ok); CloseHandle(ut);
+        CHECK(ok);
+        LONG c = tpw_count;
+        if (it % 50 == 0) Sleep(20);
+        if (tpw_count != c) grew++;
+    }
+    CHECK(!hung && !grew && !tpw_result_bad);
+    /* the non-blocking form: at most the callbacks already queued finish, then nothing more runs */
+    for (int it = 0; it < 20; it++) {
+        tpw_count = 0;
+        CHECK(RegisterWaitForSingleObject(&rw, ev, tpw_legacy_cb, NULL, INFINITE, 0));
+        DWORD w0 = GetTickCount();
+        while (tpw_count < 2 && GetTickCount() - w0 < 5000) SwitchToThread();
+        SetLastError(0xdeadbeef);
+        BOOL r = UnregisterWait(rw);
+        CHECK(r || GetLastError() == ERROR_IO_PENDING);
+        Sleep(30);
+        LONG c = tpw_count; Sleep(30);
+        if (tpw_count != c) grew++;
+    }
+    CHECK(!grew);
+    tpw_stop = 1; WaitForSingleObject(sig, 5000); CloseHandle(sig);
+
+    /* UnregisterWaitEx with an event while the callback runs: ERROR_IO_PENDING at once, the event once it returned */
+    ResetEvent(ev);
+    CHECK(RegisterWaitForSingleObject(&rw, ev, slow_legacy, NULL, INFINITE, WT_EXECUTEONLYONCE));
+    SetEvent(ev);
+    CHECK(WaitForSingleObject(slow_started, 3000) == WAIT_OBJECT_0);
+    HANDLE comp = CreateEventW(NULL, TRUE, FALSE, NULL);
+    SetLastError(0);
+    CHECK(!UnregisterWaitEx(rw, comp) && GetLastError() == ERROR_IO_PENDING);
+    CHECK(WaitForSingleObject(comp, 0) == WAIT_TIMEOUT);
+    CHECK(WaitForSingleObject(comp, 3000) == WAIT_OBJECT_0 && !slow_running);
+    /* an idle registered wait: TRUE, the event at once */
+    ResetEvent(comp);
+    CHECK(RegisterWaitForSingleObject(&rw, ev, tpw_legacy_cb, NULL, INFINITE, 0));
+    CHECK(UnregisterWaitEx(rw, comp) && WaitForSingleObject(comp, 1000) == WAIT_OBJECT_0);
+    CloseHandle(comp);
+
+    /* a periodic registered wait re-arms itself: 200 signals, 200 callbacks; no thread created per signal (bug,
+     * audit2 10.8: a Windows thread per arm); the timeout restarts after each */
+    tpw_count = 0; tpw_result_bad = 0;
+    CHECK(RegisterWaitForSingleObject(&rw, ev, tpw_legacy_cb, NULL, INFINITE, 0));
+    Sleep(20);
+    LONG att = tpw_attach;
+    for (int i = 0; i < 200; i++) { LONG c = tpw_count; SetEvent(ev); DWORD t0 = GetTickCount(); while (tpw_count == c && GetTickCount() - t0 < 2000) SwitchToThread(); }
+    CHECK(tpw_count == 200 && !tpw_result_bad);
+    CHECK(tpw_attach - att <= 2);
+    CHECK(UnregisterWaitEx(rw, INVALID_HANDLE_VALUE));
+    /* timeout only: TimerOrWaitFired TRUE, repeatedly */
+    tpw_count = 0;
+    CHECK(RegisterWaitForSingleObject(&rw, ev, tpw_legacy_cb, NULL, 10, 0));
+    Sleep(200);
+    CHECK(UnregisterWaitEx(rw, INVALID_HANDLE_VALUE));
+    CHECK(tpw_count >= 3 && tpw_result_bad == tpw_count);
+    LONG c = tpw_count; Sleep(50); CHECK(tpw_count == c);
+    tpw_result_bad = 0;
+    /* WT_EXECUTEONLYONCE with a timeout of 0: one callback, fired = TRUE */
+    tpw_fired_flag = -1;
+    CHECK(RegisterWaitForSingleObject(&rw, ev, tpw_legacy_flag_cb, done, 0, WT_EXECUTEONLYONCE));
+    CHECK(WaitForSingleObject(done, 2000) == WAIT_OBJECT_0 && tpw_fired_flag == 1);
+    CHECK(WaitForSingleObject(done, 100) == WAIT_TIMEOUT);
+    CHECK(UnregisterWaitEx(rw, INVALID_HANDLE_VALUE));
+    /* invalid arguments */
+    SetLastError(0); CHECK(!RegisterWaitForSingleObject(NULL, ev, tpw_legacy_cb, NULL, INFINITE, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0); CHECK(!UnregisterWaitEx(NULL, INVALID_HANDLE_VALUE) && GetLastError() == ERROR_INVALID_HANDLE);
+
+    /* SetThreadpoolWait: NULL cancels; re-arm after a cancel; SetThreadpoolWaitEx reports whether it was armed */
+    PTP_WAIT pw = CreateThreadpoolWait(tpw_cb, done, NULL);
+    tpw_count = 0;
+    CHECK(!set_ex(pw, ev, NULL, NULL));           /* not armed before */
+    CHECK(set_ex(pw, NULL, NULL, NULL));           /* cancelled: it was armed */
+    CHECK(!set_ex(pw, NULL, NULL, NULL));
+    SetEvent(ev);
+    CHECK(WaitForSingleObject(done, 100) == WAIT_TIMEOUT && tpw_count == 0);
+    CHECK(WaitForSingleObject(ev, 0) == WAIT_OBJECT_0);   /* the cancelled wait did not take the signal */
+    SetThreadpoolWait(pw, ev, NULL);
+    SetThreadpoolWait(pw, ev, NULL);   /* re-armed while armed: still one wait */
+    SetEvent(ev);
+    CHECK(WaitForSingleObject(done, 2000) == WAIT_OBJECT_0 && tpw_count == 1 && tpw_last_result == WAIT_OBJECT_0);
+    CHECK(!set_ex(pw, NULL, NULL, NULL));          /* fired: no longer armed */
+    SetEvent(ev); Sleep(30); CHECK(tpw_count == 1);   /* fires once per SetThreadpoolWait */
+    CHECK(WaitForSingleObject(ev, 0) == WAIT_OBJECT_0);
+    /* WaitForThreadpoolWaitCallbacks: an armed wait that has not fired is not waited for; cancel=TRUE disarms it */
+    SetThreadpoolWait(pw, ev, NULL);
+    DWORD t0 = GetTickCount();
+    WaitForThreadpoolWaitCallbacks(pw, FALSE);
+    CHECK(GetTickCount() - t0 < 500);
+    WaitForThreadpoolWaitCallbacks(pw, TRUE);
+    SetEvent(ev);
+    CHECK(WaitForSingleObject(done, 100) == WAIT_TIMEOUT && tpw_count == 1);
+    SetThreadpoolWait(pw, ev, NULL);
+    CHECK(WaitForSingleObject(done, 2000) == WAIT_OBJECT_0 && tpw_count == 2);
+    /* timeouts: relative, 0 (at once), absolute in the past; WAIT_TIMEOUT */
+    LARGE_INTEGER rel; rel.QuadPart = -20 * 10000; FILETIME ft = { rel.LowPart, (DWORD)rel.HighPart };
+    t0 = GetTickCount();
+    SetThreadpoolWait(pw, ev, &ft);
+    CHECK(WaitForSingleObject(done, 2000) == WAIT_OBJECT_0 && tpw_last_result == WAIT_TIMEOUT && GetTickCount() - t0 >= 15);
+    FILETIME zero = { 0, 0 };
+    SetThreadpoolWait(pw, ev, &zero);
+    CHECK(WaitForSingleObject(done, 2000) == WAIT_OBJECT_0 && tpw_last_result == WAIT_TIMEOUT);
+    FILETIME past = { 1, 0 };
+    SetThreadpoolWait(pw, ev, &past);
+    CHECK(WaitForSingleObject(done, 2000) == WAIT_OBJECT_0 && tpw_last_result == WAIT_TIMEOUT);
+    /* the handle closed after the arm: the wait goes on (Windows references the object) */
+    HANDLE e2 = CreateEventW(NULL, TRUE, FALSE, NULL), e2b;
+    CHECK(DuplicateHandle(GetCurrentProcess(), e2, GetCurrentProcess(), &e2b, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    SetThreadpoolWait(pw, e2, NULL);
+    CloseHandle(e2);
+    SetEvent(e2b);
+    CHECK(WaitForSingleObject(done, 2000) == WAIT_OBJECT_0 && tpw_last_result == WAIT_OBJECT_0);
+    CloseHandle(e2b);
+    /* an invalid handle: never signalled (bug: a failed wait was reported as WAIT_TIMEOUT); its timeout still fires,
+     * and it does not break the other waits sharing the waiter */
+    LONG before = tpw_count;
+    SetThreadpoolWait(pw, (HANDLE)(ULONG_PTR)0x7ffc, NULL);
+    PTP_WAIT pw2 = CreateThreadpoolWait(tpw_cb, done, NULL);
+    SetThreadpoolWait(pw2, ev, NULL); SetEvent(ev);
+    CHECK(WaitForSingleObject(done, 2000) == WAIT_OBJECT_0 && tpw_count == before + 1 && tpw_last_result == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(done, 100) == WAIT_TIMEOUT);
+    SetThreadpoolWait(pw, (HANDLE)(ULONG_PTR)0x7ffc, &ft);
+    CHECK(WaitForSingleObject(done, 2000) == WAIT_OBJECT_0 && tpw_last_result == WAIT_TIMEOUT);
+    /* a handle that cannot be waited for (a registry key) */
+    HKEY key; CHECK(!RegOpenKeyExA(HKEY_CURRENT_USER, "Software", 0, KEY_READ, &key));
+    before = tpw_count;
+    SetThreadpoolWait(pw, (HANDLE)key, &ft);
+    SetThreadpoolWait(pw2, ev, NULL); SetEvent(ev);
+    t0 = GetTickCount();
+    while (tpw_count < before + 2 && GetTickCount() - t0 < 2000) Sleep(5);
+    CHECK(tpw_count == before + 2);
+    Sleep(20); ResetEvent(done);   /* both callbacks set it */
+    RegCloseKey(key);
+    CloseThreadpoolWait(pw2);
+
+    /* an abandoned mutex: WAIT_ABANDONED_0 (bug, audit2 10.8: reported as WAIT_TIMEOUT); the legacy callback's
+     * TimerOrWaitFired is FALSE */
+    HANDLE m = CreateMutexW(NULL, FALSE, NULL);
+    HANDLE ab = CreateThread(NULL, 0, tpw_abandon, m, 0, NULL); WaitForSingleObject(ab, 3000); CloseHandle(ab);
+    SetThreadpoolWait(pw, m, NULL);
+    CHECK(WaitForSingleObject(done, 2000) == WAIT_OBJECT_0 && tpw_last_result == WAIT_ABANDONED_0);
+    /* the waiter does not keep the mutex (Titania: it would block every other thread for good) */
+    CHECK(WaitForSingleObject(m, 2000) == WAIT_OBJECT_0 && ReleaseMutex(m));
+    SetThreadpoolWait(pw, m, NULL);
+    CHECK(WaitForSingleObject(done, 2000) == WAIT_OBJECT_0 && tpw_last_result == WAIT_OBJECT_0);
+    ab = CreateThread(NULL, 0, tpw_abandon, m, 0, NULL); WaitForSingleObject(ab, 3000);
+    DWORD abr = 0; GetExitCodeThread(ab, &abr); CloseHandle(ab);
+    CHECK(abr == WAIT_OBJECT_0);   /* the waiter let go of it */
+    CHECK(WaitForSingleObject(m, 2000) == WAIT_ABANDONED_0 && ReleaseMutex(m));
+    ab = CreateThread(NULL, 0, tpw_abandon, m, 0, NULL); WaitForSingleObject(ab, 3000); CloseHandle(ab);
+    tpw_fired_flag = -1;
+    CHECK(RegisterWaitForSingleObject(&rw, m, tpw_legacy_flag_cb, done, INFINITE, WT_EXECUTEONLYONCE));
+    CHECK(WaitForSingleObject(done, 2000) == WAIT_OBJECT_0 && tpw_fired_flag == 0);
+    CHECK(UnregisterWaitEx(rw, INVALID_HANDLE_VALUE));
+    CloseHandle(m);
+
+    /* 200 waits armed at once share a few waiter threads (bug, audit2 10.8: a thread each); all fire */
+    enum { NW = 200 };
+    static PTP_WAIT ws[NW]; static HANDLE evs[NW];
+    int threads0 = tpw_thread_count();
+    tpw_count = 0;
+    for (int i = 0; i < NW; i++) { evs[i] = CreateEventW(NULL, TRUE, FALSE, NULL); ws[i] = CreateThreadpoolWait(tpw_cb, NULL, NULL); SetThreadpoolWait(ws[i], evs[i], NULL); }
+    int threads1 = tpw_thread_count();
+    CHECK(threads1 - threads0 <= 4);
+    for (int i = 0; i < NW; i++) SetEvent(evs[i]);
+    t0 = GetTickCount();
+    while (tpw_count < NW && GetTickCount() - t0 < 5000) Sleep(5);
+    CHECK(tpw_count == NW);
+    /* closed while armed: no callback */
+    for (int i = 0; i < NW; i++) { ResetEvent(evs[i]); SetThreadpoolWait(ws[i], evs[i], NULL); }
+    for (int i = 0; i < NW; i++) CloseThreadpoolWait(ws[i]);
+    for (int i = 0; i < NW; i++) SetEvent(evs[i]);
+    Sleep(50);
+    CHECK(tpw_count == NW);
+    for (int i = 0; i < NW; i++) CloseHandle(evs[i]);
+    /* a closed object's wait cannot be armed from its own late callback: covered by the unregister stress above */
+    CloseThreadpoolWait(pw);
+    CloseHandle(ev); CloseHandle(done);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "ctrl")) return ctrl_child(argv[2]);
@@ -3436,6 +3662,7 @@ int main(int argc, char **argv)
     /* tests/run_tests.sh: TITANIA_TICK_START_MS=4294962296 kernelext.exe tick-wrap; first, before 5 s have passed */
     if (argc > 1 && !strcmp(argv[1], "heap")) { test_heap_invalid(); test_private_heaps(); if (!fails) printf("KERNELEXT HEAP OK\n"); return fails; }
     if (argc > 1 && !strcmp(argv[1], "commit")) { test_commit_figures(); if (!fails) printf("KERNELEXT COMMIT OK\n"); return fails; }
+    if (argc > 1 && !strcmp(argv[1], "tp-waits")) { slow_started = CreateEventW(NULL, FALSE, FALSE, NULL); test_tp_waits(); if (!fails) printf("KERNELEXT TP WAITS OK\n"); return fails; }
     if (argc > 1 && !strcmp(argv[1], "tp-race")) { test_tp_worker_per_job(); if (!fails) printf("KERNELEXT TP RACE OK\n"); return fails; }
     if (argc > 1 && !strcmp(argv[1], "tick-wrap")) { test_tick_wrap(); if (!fails) printf("KERNELEXT TICK WRAP OK\n"); return fails; }
     if (argc > 3 && !strcmp(argv[1], "tick-child")) return tick_child(argv[2], argv[3]);

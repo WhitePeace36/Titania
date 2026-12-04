@@ -6,8 +6,8 @@
  * thread. Each pool (the default one, CreateThreadpool's) has its own queue and workers, started on demand
  * up to its maximum: max(4, CPUs) for the default pool, SetThreadpoolThreadMaximum's (512 by default) for
  * private ones. One host timer thread keeps
- * the due timers and queues their callbacks; each armed wait runs on a small Titania thread that
- * waits for the object or an internal cancel event. All callbacks are ms_abi function pointers.
+ * the due timers and queues their callbacks; armed waits share waiter threads (63 objects each).
+ * All callbacks are ms_abi function pointers.
  */
 #include "titania.h"
 #include <sys/sysinfo.h>
@@ -55,7 +55,6 @@ struct item_owner {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t idle = PTHREAD_COND_INITIALIZER;
     int queued = 0, running = 0;
-    int waiting = 0;                                          /* wait objects: the thread waiting for the handle (no callback) */
     struct cleanup_group *group = nullptr;
     HMODULE race_dll = nullptr;
     void (*run)(item_owner *, instance *, void *) = nullptr;   /* invoke the PE callback */
@@ -69,12 +68,12 @@ struct item_owner {
 };
 /* the pool object whose callback this thread runs (Close* from inside it must not wait for itself) */
 __thread item_owner *tp_current;
-enum { DONE_QUEUED, DONE_RUNNING, DONE_WAITING };
+enum { DONE_QUEUED, DONE_RUNNING };
 void owner_done(item_owner *o, int what)
 {
     pthread_mutex_lock(&o->lock);
-    if (what == DONE_RUNNING) o->running--; else if (what == DONE_WAITING) o->waiting--; else o->queued--;
-    bool idle = !o->queued && !o->running && !o->waiting, reap = idle && o->closed;
+    if (what == DONE_RUNNING) o->running--; else o->queued--;
+    bool idle = !o->queued && !o->running, reap = idle && o->closed;
     if (idle && !reap) pthread_cond_broadcast(&o->idle);   /* under the lock: a closer woken by it frees o */
     pthread_mutex_unlock(&o->lock);
     if (reap) o->destroy(o);
@@ -87,7 +86,7 @@ bool close_async(item_owner *o, int *others = nullptr)
 {
     pthread_mutex_lock(&o->lock);
     o->closed = true;
-    bool idle = !o->queued && !o->running && !o->waiting;
+    bool idle = !o->queued && !o->running;
     if (others) *others = o->queued + o->running - (tp_current == o ? 1 : 0);
     pthread_mutex_unlock(&o->lock);
     if (idle) o->destroy(o);
@@ -233,9 +232,10 @@ void injector_kick_locked(void)   /* q_lock held */
     }
     pthread_cond_signal(&inject_cond);
 }
-void submit(item_owner *o, void *arg, tp_pool *pool = nullptr)
+/* counted: the caller counted the callback queued already (it pinned the object) */
+void submit(item_owner *o, void *arg, tp_pool *pool = nullptr, bool counted = false)
 {
-    pthread_mutex_lock(&o->lock); o->queued++; pthread_mutex_unlock(&o->lock);
+    if (!counted) { pthread_mutex_lock(&o->lock); o->queued++; pthread_mutex_unlock(&o->lock); }
     pthread_mutex_lock(&q_lock);
     tp_pool *p = pool ? pool : o->pool ? o->pool : default_pool_get();
     p->jobs.push_back({ o, arg, pool_now_ns() });
@@ -263,7 +263,7 @@ void wait_idle(item_owner *o, bool cancel)
 {
     if (cancel) cancel_queued(o);
     pthread_mutex_lock(&o->lock);
-    while (o->queued || o->running || o->waiting) pthread_cond_wait(&o->idle, &o->lock);
+    while (o->queued || o->running) pthread_cond_wait(&o->idle, &o->lock);
     pthread_mutex_unlock(&o->lock);
 }
 
@@ -360,24 +360,167 @@ int64_t due_from_filetime(const int64_t *ft)
     return now + (v > now_ft ? (v - now_ft) * 100 : 0);
 }
 
-/* ---- waits ---- */
-struct wait_state { item_owner owner; HANDLE handle = nullptr, cancel = nullptr; DWORD timeout = 0xFFFFFFFF; bool armed = false;
-                    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER; int generation = 0; };
-struct wait_arg { wait_state *w; int generation; };
-DWORD WINAPI wait_thread(void *p)
+/* ---- waits ----
+ * Armed waits share waiter threads, up to 63 objects each plus the waiter's wake event (one WaitForMultipleObjects),
+ * as Windows' wait threads do (bug, audit2 10.8: every SetThreadpoolWait and every signal of a registered wait
+ * created and ended a Windows thread, with DLL_THREAD_ATTACH/DETACH to every DLL: 100 a second for a 10 ms audio
+ * event). A waiter idle for 30 s ends. Arming, disarming and closing change the waiter's list under wq_lock and
+ * wake it; nothing waits for the waiter. An arm waits on its own duplicate of the handle (Windows references the
+ * object: closing the handle does not end the wait), which only the waiter closes, after its wait returned. */
+struct waiter;
+struct wait_state { item_owner owner; HANDLE handle = nullptr; int64_t deadline = INT64_MAX;   /* wq_lock */
+                    uint64_t id = 0; waiter *wt = nullptr; bool dead = false, is_mutex = false;
+                    bool repeat = false; DWORD repeat_ms = 0xFFFFFFFF; };   /* registered waits: re-armed by the waiter */
+constexpr int WAITER_MAX = 63;   /* MAXIMUM_WAIT_OBJECTS - the wake event */
+struct waiter { HANDLE wake = nullptr; int n = 0; wait_state *ents[WAITER_MAX]; std::vector<HANDLE> stale; };
+pthread_mutex_t wq_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<waiter *> *waiters;   /* wq_lock */
+uint64_t wait_seq;                /* wq_lock: arm ids (a fired snapshot entry is matched by id, never by pointer) */
+typedef BOOL (WINAPI *DupHandle_fn)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD);
+typedef DWORD (WINAPI *WaitOne_fn)(HANDLE, DWORD);
+
+/* off its waiter's list (wq_lock held) */
+void waiter_remove_locked(wait_state *w)
 {
-    wait_arg *a = (wait_arg *)p; wait_state *w = a->w;
-    HANDLE hs[2] = { w->cancel, w->handle };
+    static Handle_fn se = k32<Handle_fn>("SetEvent");
+    waiter *t = w->wt;
+    if (!t) return;
+    for (int i = 0; i < t->n; i++) if (t->ents[i] == w) { memmove(&t->ents[i], &t->ents[i + 1], (t->n - i - 1) * sizeof *t->ents); t->n--; break; }
+    if (w->handle) t->stale.push_back(w->handle);
+    w->handle = nullptr; w->wt = nullptr;
+    se(t->wake);
+}
+struct fired { wait_state *w; DWORD result; };
+/* the wait is satisfied (wq_lock held): pin the object by counting its callback queued, re-arm a registered
+ * wait (at the end of the list: a busy object does not starve the others), otherwise disarm it */
+void waiter_fire_locked(waiter *t, int i, DWORD result, int64_t now, std::vector<fired> &out)
+{
+    wait_state *w = t->ents[i];
+    pthread_mutex_lock(&w->owner.lock); w->owner.queued++; pthread_mutex_unlock(&w->owner.lock);
+    out.push_back({ w, result });
+    memmove(&t->ents[i], &t->ents[i + 1], (t->n - i - 1) * sizeof *t->ents); t->n--;
+    if (w->repeat) {
+        w->deadline = w->repeat_ms == 0xFFFFFFFF ? INT64_MAX : now + (int64_t)w->repeat_ms * 1000000;
+        t->ents[t->n++] = w;
+        return;
+    }
+    if (w->handle) t->stale.push_back(w->handle);
+    w->handle = nullptr; w->wt = nullptr;
+}
+DWORD WINAPI waiter_main(void *arg)
+{
+    waiter *t = (waiter *)arg;
     static WaitMulti_fn wmo = k32<WaitMulti_fn>("WaitForMultipleObjects");
-    DWORD r = wmo(2, hs, FALSE, w->timeout);
-    pthread_mutex_lock(&w->lock);
-    bool current = w->armed && a->generation == w->generation;
-    if (current) w->armed = false;   /* a wait fires once per SetThreadpoolWait */
-    pthread_mutex_unlock(&w->lock);
-    if (current && r != WAIT_OBJECT_0) submit(&w->owner, (void *)(uintptr_t)(r == WAIT_OBJECT_0 + 1 ? 0 /* WAIT_OBJECT_0 */ : 0x102 /* WAIT_TIMEOUT */));
-    owner_done(&w->owner, DONE_WAITING);   /* the waiter thread itself */
-    free(a);
-    return 0;
+    static WaitOne_fn wso = k32<WaitOne_fn>("WaitForSingleObject");
+    static Handle_fn ch = k32<Handle_fn>("CloseHandle"), rm = k32<Handle_fn>("ReleaseMutex");
+    HANDLE hs[WAITER_MAX + 1]; uint64_t ids[WAITER_MAX + 1];
+    std::vector<fired> fire; std::vector<HANDLE> stale;
+    pthread_mutex_lock(&wq_lock);
+    for (;;) {
+        stale.swap(t->stale);
+        int cnt = 1; int64_t next = INT64_MAX;
+        hs[0] = t->wake;
+        for (int i = 0; i < t->n; i++) {
+            wait_state *w = t->ents[i];
+            if (w->handle) { hs[cnt] = w->handle; ids[cnt++] = w->id; }
+            if (w->deadline < next) next = w->deadline;
+        }
+        bool empty = !t->n;
+        pthread_mutex_unlock(&wq_lock);
+        for (HANDLE h : stale) ch(h);   /* handles of disarmed waits: no wait of this thread uses them now */
+        stale.clear();
+        DWORD ms = 0xFFFFFFFF;
+        if (empty) ms = 30000;
+        else if (next != INT64_MAX) { int64_t left = next - mono_ns(); ms = left <= 0 ? 0 : left >= 0xFFFFFFFELL * 1000000 ? 0xFFFFFFFE : (DWORD)((left + 999999) / 1000000); }
+        DWORD r = wmo((DWORD)cnt, hs, FALSE, ms);
+        pthread_mutex_lock(&wq_lock);
+        if (r == WAIT_TIMEOUT && empty && !t->n) {   /* idle: leave (arms find waiters only in the list) */
+            for (auto it = waiters->begin(); it != waiters->end(); ++it) if (*it == t) { waiters->erase(it); break; }
+            pthread_mutex_unlock(&wq_lock);
+            for (HANDLE h : t->stale) ch(h);
+            ch(t->wake); delete t;
+            return 0;
+        }
+        int64_t now = mono_ns();
+        auto fire_id = [&](uint64_t id, DWORD result) {
+            for (int i = 0; i < t->n; i++) if (t->ents[i]->id == id) {
+                /* the waiter acquired a mutex: give it back (bug: the waiter owned it; a registered wait then
+                 * re-acquired it recursively at once, other threads never again) */
+                if (t->ents[i]->is_mutex) rm(t->ents[i]->handle);   /* (result is never WAIT_TIMEOUT here) */
+                waiter_fire_locked(t, i, result, now, fire); return;
+            }
+            /* disarmed meanwhile: the object stays satisfied (a mutex: released) */
+            for (int k = 1; k < cnt; k++) if (ids[k] == id) { rm(hs[k]); break; }
+        };
+        if (r >= WAIT_OBJECT_0 + 1 && r < WAIT_OBJECT_0 + (DWORD)cnt) fire_id(ids[r - WAIT_OBJECT_0], WAIT_OBJECT_0);
+        /* an abandoned mutex: WAIT_ABANDONED_0 (bug: reported as WAIT_TIMEOUT) */
+        else if (r >= WAIT_ABANDONED_0 + 1 && r < WAIT_ABANDONED_0 + (DWORD)cnt) fire_id(ids[r - WAIT_ABANDONED_0], WAIT_ABANDONED_0);
+        else if (r == WAIT_FAILED) {
+            /* an object that cannot be waited for fails the whole wait: find it; it only times out (bug: a failed wait
+             * was reported as a timeout) */
+            bool progress = false;
+            for (int k = 1; k < cnt; k++) {
+                DWORD s = wso(hs[k], 0);
+                if (s == WAIT_FAILED) {
+                    progress = true;
+                    for (int i = 0; i < t->n; i++) if (t->ents[i]->id == ids[k] && t->ents[i]->handle == hs[k]) { t->stale.push_back(hs[k]); t->ents[i]->handle = nullptr; }
+                } else if (s == WAIT_OBJECT_0 || s == WAIT_ABANDONED_0) { progress = true; fire_id(ids[k], s); }
+            }
+            if (!progress) { pthread_mutex_unlock(&wq_lock); usleep(1000); pthread_mutex_lock(&wq_lock); }   /* no spin */
+        }
+        uint64_t due[WAITER_MAX]; int nd = 0;   /* timeouts (by id: a fired registered wait moves to the end) */
+        for (int i = 0; i < t->n; i++) if (t->ents[i]->deadline <= now) due[nd++] = t->ents[i]->id;
+        for (int d = 0; d < nd; d++) for (int i = 0; i < t->n; i++) if (t->ents[i]->id == due[d]) { waiter_fire_locked(t, i, WAIT_TIMEOUT, now, fire); break; }
+        if (fire.empty()) continue;
+        pthread_mutex_unlock(&wq_lock);
+        for (fired &f : fire) { submit(&f.w->owner, (void *)(uintptr_t)f.result, nullptr, true); }
+        fire.clear();
+        pthread_mutex_lock(&wq_lock);
+    }
+}
+/* arm: arms w (h: the duplicate it now owns, or null: only the deadline fires) unless it is closed; otherwise
+ * disarms it. Returns whether it was armed. */
+bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = INT64_MAX, bool mutex = false)
+{
+    static CreateEventW_fn ce = k32<CreateEventW_fn>("CreateEventW");
+    static CreateThread_fn ct = k32<CreateThread_fn>("CreateThread");
+    static Handle_fn ch = k32<Handle_fn>("CloseHandle"), se = k32<Handle_fn>("SetEvent");
+    pthread_mutex_lock(&wq_lock);
+    bool was = w->wt != nullptr;
+    waiter_remove_locked(w);
+    /* closed or unregistered: no arm (bug, audit2 10.7: a registered wait's callback re-armed it after UnregisterWait
+     * had disarmed it; the callback ran again after the unregister, or UnregisterWaitEx(INVALID_HANDLE_VALUE) waited
+     * forever) */
+    if (!arm || w->dead) { pthread_mutex_unlock(&wq_lock); if (h) ch(h); return was; }
+    if (!waiters) waiters = new std::vector<waiter *>();
+    waiter *t = nullptr;
+    for (waiter *x : *waiters) if (x->n < WAITER_MAX) { t = x; break; }
+    if (!t) {
+        t = new waiter();
+        t->wake = ce(nullptr, FALSE, FALSE, nullptr);
+        HANDLE th = t->wake ? ct(nullptr, 0, waiter_main, t, 0, nullptr) : nullptr;
+        if (!th) {   /* out of resources: the wait never fires */
+            pthread_mutex_unlock(&wq_lock);
+            if (t->wake) ch(t->wake);
+            delete t; if (h) ch(h);
+            return was;
+        }
+        ch(th);
+        waiters->push_back(t);
+    }
+    w->handle = h; w->deadline = deadline; w->is_mutex = mutex; w->id = ++wait_seq; w->wt = t;
+    t->ents[t->n++] = w;
+    se(t->wake);
+    pthread_mutex_unlock(&wq_lock);
+    return was;
+}
+/* Close*, UnregisterWait*: disarm for good */
+void wait_shutdown(wait_state *w)
+{
+    pthread_mutex_lock(&wq_lock);
+    w->dead = true;
+    waiter_remove_locked(w);
+    pthread_mutex_unlock(&wq_lock);
 }
 
 } // namespace
@@ -533,63 +676,46 @@ static void run_wait(item_owner *o, instance *in, void *arg)
 static void destroy_wait(item_owner *o)
 {
     wait_state *w = (wait_state *)((uint8_t *)o - offsetof(wait_state, owner));
-    static Handle_fn ch = k32<Handle_fn>("CloseHandle");
-    ch(w->cancel);
-    destroy_common(o);
+    destroy_common(o);   /* disarmed for good (wait_shutdown): its waiter does not know it */
     delete w;
 }
 static WINAPI wait_state *tt_CreateThreadpoolWait(TP_WAIT_CALLBACK cb, void *ctx, const callback_env *env)
 {
     if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    static CreateEventW_fn ce = k32<CreateEventW_fn>("CreateEventW");
     wait_state *w = new wait_state();
     w->owner.kind = 'A'; w->owner.cb = (void *)cb; w->owner.ctx = ctx; w->owner.run = run_wait; w->owner.destroy = destroy_wait;
-    w->cancel = ce(nullptr, TRUE, FALSE, nullptr);
     apply_env(&w->owner, env);
     return w;
 }
-/* wait=false (closing from its own callback): stop the waiter thread without waiting for it */
-static void wait_disarm(wait_state *w, bool wait = true)
+/* h null: disarm. A handle that cannot be duplicated (invalid, closed) never signals: only the timeout fires. */
+static bool wait_arm(wait_state *w, HANDLE h, const int64_t *timeout)
 {
-    static Handle_fn se = k32<Handle_fn>("SetEvent"), re = k32<Handle_fn>("ResetEvent");
-    pthread_mutex_lock(&w->lock);
-    bool was = w->armed; w->armed = false; w->generation++;
-    pthread_mutex_unlock(&w->lock);
-    if (was) { se(w->cancel); if (!wait) return; wait_idle(&w->owner, FALSE); re(w->cancel); }
+    if (!h) return wait_set(w, false);
+    int64_t deadline = timeout ? due_from_filetime(timeout) : INT64_MAX;
+    static DupHandle_fn dh = k32<DupHandle_fn>("DuplicateHandle");
+    HANDLE self = (HANDLE)(LONG_PTR)-1, dup = nullptr;
+    if (!dh(self, h, self, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) dup = nullptr;
+    bool mutex = dup && tt::handle(dup, TT_OBJ_MUTEX);
+    return wait_set(w, true, dup, deadline, mutex);
 }
 static WINAPI void tt_SetThreadpoolWait(wait_state *w, HANDLE h, const int64_t *timeout)
 {
-    if (!w) return;
-    wait_disarm(w);
-    if (!h) return;
-    DWORD ms = 0xFFFFFFFF;
-    if (timeout) { int64_t ns = due_from_filetime(timeout) - mono_ns(); ms = ns <= 0 ? 0 : (DWORD)((ns + 999999) / 1000000); }
-    static CreateThread_fn ct = k32<CreateThread_fn>("CreateThread");
-    static Handle_fn ch = k32<Handle_fn>("CloseHandle");
-    pthread_mutex_lock(&w->lock);
-    w->handle = h; w->timeout = ms; w->armed = true;
-    wait_arg *a = (wait_arg *)malloc(sizeof *a); a->w = w; a->generation = w->generation;
-    pthread_mutex_unlock(&w->lock);
-    pthread_mutex_lock(&w->owner.lock); w->owner.waiting++; pthread_mutex_unlock(&w->owner.lock);
-    HANDLE th = ct(nullptr, 0, wait_thread, a, 0, nullptr);
-    if (th) ch(th); else { free(a); owner_done(&w->owner, DONE_WAITING); }
+    if (w) wait_arm(w, h, timeout);
 }
 static WINAPI BOOL tt_SetThreadpoolWaitEx(wait_state *w, HANDLE h, const int64_t *timeout, void *reserved)
 {
     (void)reserved;
-    pthread_mutex_lock(&w->lock); bool was = w->armed; pthread_mutex_unlock(&w->lock);
-    tt_SetThreadpoolWait(w, h, timeout);
-    return was;
+    if (!w) return FALSE;
+    return wait_arm(w, h, timeout);
 }
 static WINAPI void tt_WaitForThreadpoolWaitCallbacks(wait_state *w, BOOL cancel)
 {
     if (!w) return;
-    if (cancel) wait_disarm(w);
+    if (cancel) wait_set(w, false);
     wait_idle(&w->owner, cancel);
 }
-/* asynchronous, as on Windows: the waiter thread is told to stop, the object goes once it and the
- * outstanding callbacks are done */
-static void close_wait_async(wait_state *w, int *others) { wait_disarm(w, false); close_async(&w->owner, others); }
+/* asynchronous, as on Windows: disarmed now, the object goes once its outstanding callbacks are done */
+static void close_wait_async(wait_state *w, int *others) { wait_shutdown(w); close_async(&w->owner, others); }
 static WINAPI void tt_CloseThreadpoolWait(wait_state *w) { if (w) close_wait_async(w, nullptr); }
 
 /* ------------------------------------------------------------------ pools and cleanup groups */
@@ -667,7 +793,7 @@ static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL 
         /* this one waits for the callbacks (bug fix kept: only the Close* functions are asynchronous) */
         case 'W': if (cancel) cancel_queued(o); close_wait(o); break;
         case 'T': { tp_timer *t = (tp_timer *)((uint8_t *)o - offsetof(tp_timer, owner)); timer_arm(&t->entry, 0, 0, false); timer_forget(&t->entry); if (cancel) cancel_queued(o); close_wait(o); break; }
-        case 'A': { wait_state *w = (wait_state *)((uint8_t *)o - offsetof(wait_state, owner)); wait_disarm(w, false); if (cancel) cancel_queued(o); close_wait(o); break; }
+        case 'A': { wait_state *w = (wait_state *)((uint8_t *)o - offsetof(wait_state, owner)); wait_shutdown(w); if (cancel) cancel_queued(o); close_wait(o); break; }
         default: break;
         }
     }
@@ -785,25 +911,24 @@ static WINAPI BOOL tt_DeleteTimerQueueEx(HANDLE queue, HANDLE completion)
 }
 static WINAPI BOOL tt_DeleteTimerQueue(HANDLE queue) { return tt_DeleteTimerQueueEx(queue, nullptr); }
 
-struct legacy_wait { wait_state *w; WAITORTIMER cb; void *ctx; HANDLE h; DWORD ms; bool once; bool unregistered = false; };
+/* a registered wait: its waiter re-arms it when it fires unless WT_EXECUTEONLYONCE (bug, audit2 10.7: the callback
+ * re-armed it, racing with UnregisterWait), so as on Windows a new signal can queue a callback while one runs */
+struct legacy_wait { wait_state *w; WAITORTIMER cb; void *ctx; };
 static void WINAPI legacy_wait_cb(instance *in, void *ctx, wait_state *w, DWORD result)
 {
-    (void)in;
+    (void)in; (void)w;
     legacy_wait *l = (legacy_wait *)ctx;
-    l->cb(l->ctx, result == 0x102);
-    if (!l->once && !__atomic_load_n(&l->unregistered, __ATOMIC_ACQUIRE)) {   /* rearm unless WT_EXECUTEONLYONCE or unregistered */
-        int64_t rel = -(int64_t)l->ms * 10000;
-        tt_SetThreadpoolWait(w, l->h, l->ms == 0xFFFFFFFF ? nullptr : &rel);
-    }
+    l->cb(l->ctx, result == 0x102 /* WAIT_TIMEOUT: TimerOrWaitFired */);
 }
 static WINAPI BOOL tt_RegisterWaitForSingleObject(HANDLE *out, HANDLE h, WAITORTIMER cb, void *ctx, ULONG ms, ULONG flags)
 {
     if (!out || !cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    legacy_wait *l = new legacy_wait{ nullptr, cb, ctx, h, ms, (flags & 0x8) != 0 };
+    legacy_wait *l = new legacy_wait{ nullptr, cb, ctx };
     l->w = tt_CreateThreadpoolWait(legacy_wait_cb, l, nullptr);
     l->w->owner.legacy = l; l->w->owner.free_legacy = [](void *p) { delete (legacy_wait *)p; };
+    l->w->repeat = !(flags & 0x8 /* WT_EXECUTEONLYONCE */); l->w->repeat_ms = ms;   /* before it is armed: no lock */
     int64_t rel = -(int64_t)ms * 10000;
-    tt_SetThreadpoolWait(l->w, h, ms == 0xFFFFFFFF ? nullptr : &rel);
+    wait_arm(l->w, h, ms == 0xFFFFFFFF ? nullptr : &rel);
     *out = (HANDLE)l;
     return TRUE;
 }
@@ -815,10 +940,9 @@ static WINAPI BOOL tt_UnregisterWaitEx(HANDLE wait, HANDLE completion)
 {
     legacy_wait *l = (legacy_wait *)wait;
     if (!l) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    __atomic_store_n(&l->unregistered, true, __ATOMIC_RELEASE);
     wait_state *w = l->w;
     if (completion == (HANDLE)(LONG_PTR)-1 && tp_current != &w->owner) {
-        wait_disarm(w, false);
+        wait_shutdown(w);
         close_wait(&w->owner);
         return TRUE;
     }
