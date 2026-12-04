@@ -105,6 +105,13 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp
     case 0x00A0: case 0x00A1: case 0x00A2: case 0x00A3: case 0x00A4: case 0x00A6:   /* WM_NCMOUSEMOVE ... */
         return tt_nc_mouse(h, m, wp, lp);
     case WM_NCCREATE: return TRUE;
+    case WM_SHOWWINDOW: {   /* from ShowOwnedPopups (lp: SW_PARENTCLOSING / SW_PARENTOPENING), not ShowWindow (0) */
+        if (!lp || !w || !w->owner || tt_is_child(w) || !w->visible == !wp) return 0;
+        if (wp && !w->hidden_by_owner) return 0;   /* shown again only when hidden this way */
+        w->hidden_by_owner = !wp;
+        tt_ShowWindow(h, wp ? 4 /* SW_SHOWNOACTIVATE */ : 0 /* SW_HIDE */);
+        return 0;
+    }
     case WM_CLOSE: tt_DestroyWindow(h); return 0;
     case WM_PAINT: {   /* validate (and erase) like BeginPaint/EndPaint */
         struct { HDC hdc; BOOL fErase; RECT rc; BOOL r1, r2; BYTE res[32]; } ps;

@@ -589,7 +589,6 @@ WNDPROC tt_system_class_proc(const WCHAR *name, int *wnd_extra, UINT *style, int
 
 static WINAPI int tt_GetDlgCtrlID(HWND h) { tt_window *w = tt_window_get(h); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; } return (int)w->id; }
 static WINAPI BOOL tt_ReplyMessage(LRESULT r) { (void)r; return FALSE; }   /* not inside a cross-thread SendMessage */
-static WINAPI BOOL tt_ShowOwnedPopups(HWND h, BOOL show) { (void)h; (void)show; return TRUE; }
 bool tt_window_update_region(HWND h, pixman_region32_t *out, bool erase);   /* user32.cpp */
 /* the update region's bounding box (client coordinates); erase: WM_ERASEBKGND first if one is due */
 static WINAPI BOOL tt_GetUpdateRect(HWND h, RECT *r, BOOL erase)
@@ -632,6 +631,6 @@ static WINAPI int tt_GetUpdateRgn(HWND h, HANDLE rgn, BOOL erase)
 TT_EXPORTS("user32", controls,
     TT_X(InSendMessage), TT_X(InSendMessageEx), TT_X(GetUpdateRgn),
     TT_X(GetDialogBaseUnits),
-    TT_X(GetDlgCtrlID), TT_X(ReplyMessage), TT_X(ShowOwnedPopups), TT_X(GetUpdateRect),
+    TT_X(GetDlgCtrlID), TT_X(ReplyMessage), TT_X(GetUpdateRect),
     TT_X(DefFrameProcW), TT_X(DefFrameProcA), TT_X(DefMDIChildProcW), TT_X(DefMDIChildProcA), TT_X(TranslateMDISysAccel),
     TT_X(ExitWindowsEx))

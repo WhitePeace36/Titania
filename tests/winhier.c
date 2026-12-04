@@ -116,6 +116,16 @@ static void test_points(void)
     CHECK(GetLastActivePopup(A) == P);
     SetLastError(0xdeadbeef);
     CHECK(GetLastActivePopup((HWND)0x7654) == NULL && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    /* ShowOwnedPopups (did nothing): hides the visible owned windows, shows again only those it hid */
+    HWND Q = CreateWindowExA(0, "WinHierTest", "owned hidden", WS_POPUP, 600, 700, 50, 50, A, NULL, NULL, NULL);
+    CHECK(Q && IsWindowVisible(P) && !IsWindowVisible(Q));
+    CHECK(ShowOwnedPopups(A, FALSE) && !IsWindowVisible(P) && !IsWindowVisible(Q) && IsWindowVisible(A));
+    CHECK(ShowOwnedPopups(A, TRUE) && IsWindowVisible(P) && !IsWindowVisible(Q));
+    CHECK(ShowOwnedPopups(A, TRUE) && IsWindowVisible(P));                  /* nothing hidden by it any more */
+    CHECK(ShowOwnedPopups(B, FALSE) && IsWindowVisible(P));                 /* B owns nothing */
+    SetLastError(0xdeadbeef);
+    CHECK(!ShowOwnedPopups((HWND)0x7654, FALSE) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    DestroyWindow(Q);
     DestroyWindow(P);
 }
 

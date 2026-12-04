@@ -200,7 +200,8 @@ static WINAPI BOOL tt_GetLastInputInfo(DWORD *li)
     li[1] = (DWORD)((last * 10000 + tt_tick_offset_100ns + (uint64_t)((int64_t)__atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED) * 10000)) / 10000);
     return TRUE;
 }
-static WINAPI BOOL tt_ChangeWindowMessageFilter(UINT m, DWORD f) { (void)m; (void)f; return TRUE; }
+/* MSGFLT_ADD 1 / MSGFLT_REMOVE 2: no UIPI between Titania processes, so nothing is filtered either way */
+static WINAPI BOOL tt_ChangeWindowMessageFilter(UINT m, DWORD f) { (void)m; if (f != 1 && f != 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } return TRUE; }
 /* CHANGEFILTERSTRUCT { cbSize, ExtStatus } is optional; when given its cbSize must be 8 and ExtStatus is set
  * (MSGFLTINFO_NONE: no UIPI filtering here). Actions: MSGFLT_RESET 0, ALLOW 1, DISALLOW 2. Bug: the struct was
  * never written and any size or action accepted */

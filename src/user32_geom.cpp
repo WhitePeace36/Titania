@@ -254,6 +254,22 @@ static WINAPI BOOL tt_BringWindowToTop(HWND h)
     else if ((w->style & (WS_MINIMIZE | WS_VISIBLE)) == WS_VISIBLE && active_hwnd != h) foreground(w, false);   /* (not a hidden one) */
     return TRUE;
 }
+/* WM_SHOWWINDOW (SW_PARENTCLOSING / SW_PARENTOPENING) to every window h owns: a visible one to hide, one hidden that
+ * way to show again; DefWindowProc does the hiding and showing (user32_events.cpp) */
+static WINAPI BOOL tt_ShowOwnedPopups(HWND h, BOOL show)
+{
+    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    std::vector<HWND> owned;
+    pthread_mutex_lock(&win_lock);
+    for (int i = 1; i < MAX_WINDOWS; i++) {
+        tt_window *o = windows[i];
+        if (o && !o->destroyed && !tt_is_child(o) && o->owner == h && (show ? o->hidden_by_owner : o->visible)) owned.push_back(o->hwnd);
+    }
+    pthread_mutex_unlock(&win_lock);
+    for (HWND o : owned)
+        send_message(o, WM_SHOWWINDOW, show ? 1 /* SW_SHOWNORMAL */ : 0 /* SW_HIDE */, show ? 3 /* SW_PARENTOPENING */ : 1 /* SW_PARENTCLOSING */);
+    return TRUE;
+}
 static WINAPI HWND tt_GetForegroundWindow(void) { return active_hwnd; }
 static WINAPI HWND tt_GetActiveWindow(void) { return active_hwnd; }
 static WINAPI HWND tt_SetActiveWindow(HWND h)
@@ -528,7 +544,7 @@ static WINAPI LONG tt_GetWindowLongW(HWND h, int i) { return (LONG)tt_GetWindowL
 static WINAPI LONG tt_SetWindowLongW(HWND h, int i, LONG v) { return (LONG)set_window_long(h, i, v, true); }
 static WINAPI LONG tt_SetWindowLongA(HWND h, int i, LONG v) { return (LONG)set_window_long(h, i, v, false); }
 
-TT_EXPORTS("user32", user32_geom, TT_X(SetWindowTextW), TT_X(SetWindowTextA), TT_X(GetWindowTextW), TT_X(GetWindowTextA), TT_X(GetWindowTextLengthW),
+TT_EXPORTS("user32", user32_geom, TT_X(ShowOwnedPopups), TT_X(SetWindowTextW), TT_X(SetWindowTextA), TT_X(GetWindowTextW), TT_X(GetWindowTextA), TT_X(GetWindowTextLengthW),
     TT_X(GetWindowTextLengthA), TT_X(GetWindowRect), TT_X(GetClientRect), TT_X(ClientToScreen), TT_X(ScreenToClient), TT_X(MapWindowPoints),
     TT_X(AdjustWindowRectEx), TT_X(AdjustWindowRect), TT_X(AdjustWindowRectExForDpi), TT_X(SetWindowPos), TT_X(MoveWindow), TT_X(BringWindowToTop),
     TT_X(SetForegroundWindow), TT_X(GetForegroundWindow), TT_X(GetActiveWindow), TT_X(SetActiveWindow), TT_X(GetFocus), TT_X(SetFocus),

@@ -314,6 +314,10 @@ static void test_window_info(void)
     CHANGEFILTERSTRUCT cf = { sizeof cf, 0xCCCCCCCC };
     CHECK(ChangeWindowMessageFilterEx(h, WM_USER, MSGFLT_ALLOW, &cf) && cf.ExtStatus == MSGFLTINFO_NONE);
     CHECK(ChangeWindowMessageFilterEx(h, WM_USER, MSGFLT_RESET, NULL));
+    /* ChangeWindowMessageFilter: MSGFLT_ADD or MSGFLT_REMOVE only (any flag was accepted) */
+    CHECK(ChangeWindowMessageFilter(WM_USER, MSGFLT_ADD) && ChangeWindowMessageFilter(WM_USER, MSGFLT_REMOVE));
+    SetLastError(0xdeadbeef); CHECK(!ChangeWindowMessageFilter(WM_USER, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!ChangeWindowMessageFilter(WM_USER, 3) && GetLastError() == ERROR_INVALID_PARAMETER);
     const UINT fsz[] = { 0, 4, 12, 0xCCCCCCCC };
     for (size_t i = 0; i < sizeof fsz / sizeof fsz[0]; i++) {
         fill(fsz[i]);
