@@ -550,6 +550,66 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
     return true;
 }
 
+#ifdef __x86_64__
+/* For an EOS Easy Anti-Cheat game (anticheat.cpp tt_anticheat_image_ready): the module's dlopen hook on the traced
+ * original thread inspects /proc/self/maps to locate kernel32.dll's code and patch GetProcAddress, and does not fault
+ * through PROT_NONE export directories. Materialise the base DLLs' export directories and back their headers, .rdata
+ * and .text with their system32 files (byte-for-byte identical except ImageBase on page 0; .data's function table
+ * stays in memory untouched). Called on the main PE thread after tt_load_exe and before any program code runs; skips
+ * cleanly on missing files, files whose bytes differ from memory or noexec mounts. */
+void tt_builtin_file_back_base_dlls(void)
+{
+    for (const char *n : { "ntdll", "kernelbase", "kernel32" }) {
+        tt_module *m = tt_find_module_by_name(n);
+        if (!m || !m->builtin) continue;
+        tt_lazy_export_dir(m->base + LAZY_DIR_AT, 1);
+        if (!tt_prefix || !*tt_prefix) continue;
+        builtin_layout L = layout_of(n, true);
+        size_t map_len = L.data_rva ? L.data_rva : L.size;
+        if (!L.dir || map_len <= LAZY_DIR_END || m->size < map_len) continue;
+        char rel[64], path[PATH_MAX];
+        snprintf(rel, sizeof rel, "drive_c/windows/system32/%s.dll", n);
+        if (!*tt_prefix_path(path, sizeof path, NULL, rel)) continue;
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (size_t)st.st_size != map_len) { close(fd); continue; }
+        /* The file may be another runtime's or stale (write_image failed, kept or renamed one in between): its thunks
+         * would jump through this table's wrong slots. Compare everything mapped but page 0 (restored from memory below)
+         * and map this same fd: write_image only renames, so what was compared is what gets mapped. */
+        bool same = true;
+        static uint8_t buf[0x10000];   /* main PE thread only, once per process */
+        for (size_t at = LAZY_DIR_AT; same && at < map_len; at += sizeof buf) {
+            size_t len = std::min(sizeof buf, map_len - at);
+            same = pread(fd, buf, len, (off_t)at) == (ssize_t)len && !memcmp(buf, m->base + at, len);
+        }
+        if (!same) {
+            static bool told;
+            if (!told) tt_log("%s differs from this runtime's %s.dll: not mapped from it (EOS anti-cheat may fail)\n", path, n);
+            told = true;
+            close(fd);
+            continue;
+        }
+        /* Probe an executable mapping first so a noexec mount cannot leave the module unmapped. */
+        void *probe = mmap(NULL, 0x1000, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, LAZY_DIR_END);
+        if (probe == MAP_FAILED) { close(fd); continue; }
+        munmap(probe, 0x1000);
+        uint8_t hdr[0x1000];
+        memcpy(hdr, m->base, sizeof hdr);
+        void *r = mmap(m->base, map_len, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, 0);
+        close(fd);
+        if (r != m->base) {
+            /* MAP_FIXED may already have unmapped the old range: the next call into it crashes, say why */
+            tt_log("file-back %s from %s failed: %s\n", m->name, path, strerror(errno));
+            continue;
+        }
+        /* Restore page 0 (live ImageBase) and drop execute permission from headers + .rdata. */
+        if (mprotect(m->base, 0x1000, PROT_READ | PROT_WRITE) == 0) memcpy(m->base, hdr, sizeof hdr);
+        mprotect(m->base, LAZY_DIR_END, PROT_READ);
+    }
+}
+#endif
+
 /* Review 216 M2: another mapping of a builtin's system32 file than its module (a SEC_IMAGE view of it, a renamed copy
  * loaded with LoadLibrary: "a clean copy of ntdll") has the file's thunks, which jump through a table that is zeros on
  * disk. Its table is filled here from its own directory, as the module's is: the thunk of each name jumps to the

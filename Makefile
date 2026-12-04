@@ -462,6 +462,7 @@ $(BUILD)/tests/anticheat.exe: tests/anticheat.c tests/anticheat_dll.c tests/anti
 	$(UNIXCC) -O2 -shared -fPIC -DROLE=1 -o $(ACFIX)/client.so tests/anticheat_unix.c
 	$(UNIXCC) -O2 -shared -fPIC -DROLE=2 -DCLIENT_SO='"easyanticheat_$(if $(filter i386,$(ARCH)),x86,x64).so"' -o $(ACFIX)/bridge.so tests/anticheat_unix.c -L$(BUILD) -l:ntdll.so -ldl
 	$(UNIXCC) -O2 -shared -fPIC -DROLE=3 -DCLIENT_SO='"BEClient$(if $(filter i386,$(ARCH)),,_x64).so"' -o $(ACFIX)/be_bridge.so tests/anticheat_unix.c -L$(BUILD) -l:ntdll.so -ldl
+	$(UNIXCC) -O2 -shared -fPIC -DROLE=4 -o $(ACFIX)/dlopen_hook.so tests/anticheat_unix.c -ldl
 	for r in launcher eos other belauncher; do $(WINDRES) -o $(ACFIX)/$${r}_rc.o tests/anticheat_$$r.rc && $(MINGW) -O2 -static -o $(ACFIX)/anticheat_$$r.exe $< $(ACFIX)/$${r}_rc.o || exit 1; done
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
 $(BUILD)/tests/dbghelp.exe: tests/dbghelp.c | $(BUILD)/tests

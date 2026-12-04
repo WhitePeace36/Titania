@@ -48,6 +48,10 @@
 #include <fcntl.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#ifdef __x86_64__
+#include <asm/prctl.h>
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 #include <errno.h>
 #include <string>
@@ -441,6 +445,9 @@ void tt_anticheat_process_exit(void)
  * bootstrapper started (EAC_LAUNCHERDIR set), as the pid record: every other process keeps its name. */
 static uint32_t game_image;   /* 0 not yet, 1 mapped, 2 the load failed */
 static uint32_t game_named;
+#ifdef __x86_64__
+static void *game_main_teb;   /* main thread's TEB, published before game_image */
+#endif
 static bool eos_on;   /* set once by the original thread before the main thread starts (review 207 L2) */
 static bool eos_game(void) { return eos_on; }
 bool tt_anticheat_eos_game(void) { return eos_on; }   /* syscall.cpp: where to probe */
@@ -465,6 +472,13 @@ void tt_anticheat_name_prepare(void)
 void tt_anticheat_image_ready(bool mapped)   /* the main thread, the image loaded (or not) */
 {
     if (!eos_game()) return;
+#ifdef __x86_64__
+    if (mapped) {
+        extern void tt_builtin_file_back_base_dlls(void);   /* loader.cpp */
+        tt_builtin_file_back_base_dlls();
+        game_main_teb = tt_teb();
+    }
+#endif
     __atomic_store_n(&game_image, mapped ? 1u : 2u, __ATOMIC_RELEASE);
     tt_futex_wake(&game_image, 1);
     if (!mapped) return;
@@ -479,6 +493,36 @@ void tt_anticheat_name_process(const char *exe)   /* the original thread, once t
         const char *name = exe;
         for (const char *p = exe; *p; p++) if (*p == '/' || *p == '\\') name = p + 1;
         prctl(PR_SET_NAME, name, 0, 0, 0);   /* the kernel keeps 15 characters, as for Wine */
+#ifdef __x86_64__
+        /* After that third prctl the bootstrapper's module has injected into the process and hooked libc's dlopen.
+         * Under Proton, Wine's loader then attempts to dlopen kernel32's and kernelbase's unixlib companions on this
+         * thread (Wine's main PE thread, %gs = TEB); the module's hook runs there, reads TEB->PEB->Ldr and
+         * /proc/self/maps, and patches kernel32!GetProcAddress. Titania's original thread has no TEB of its own while
+         * the main PE thread is parked on game_named above: borrow its TEB in %gs across those two failed dlopens and
+         * restore %gs before waking the main thread (never log or call TEB-touching runtime helpers here). */
+        /* shortcut: two threads share one TEB while borrowed (TEB->ClientId is not this tid); give this thread a TEB
+         * of its own (tt_thread_setup, unlisted) if EAC ever checks the tid. */
+        if (game_main_teb) {
+            extern std::string tt_runtime_dir();
+            /* these must never exist in the runtime: they would load with constructors running on the borrowed TEB */
+            std::string udir = tt_runtime_dir() + "/x86_64-unix";
+            /* Titania's handlers take gs != 0 for a PE thread: no async signal may run here as the main thread */
+            sigset_t async, mask;
+            sigfillset(&async);
+            for (int s : { SIGSYS, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP }) sigdelset(&async, s);
+            pthread_sigmask(SIG_BLOCK, &async, &mask);
+            unsigned long saved_gs = 0;
+            if (syscall(SYS_arch_prctl, ARCH_GET_GS, &saved_gs) == 0 &&
+                syscall(SYS_arch_prctl, ARCH_SET_GS, game_main_teb) == 0) {
+                for (const char *n : { "kernel32", "kernelbase" }) {
+                    std::string so = udir + "/" + n + ".so";
+                    if (void *h = dlopen(so.c_str(), RTLD_NOW)) dlclose(h);
+                }
+                syscall(SYS_arch_prctl, ARCH_SET_GS, saved_gs);
+            }
+            pthread_sigmask(SIG_SETMASK, &mask, NULL);
+        }
+#endif
     }
     __atomic_store_n(&game_named, 1u, __ATOMIC_RELEASE);
     tt_futex_wake(&game_named, 1);

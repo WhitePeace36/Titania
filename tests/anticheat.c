@@ -368,6 +368,47 @@ static void cmd_eacpid_plant(const char *what)
     raw(NR_unlink, (intptr_t)rec, 0, 0, 0, 0, 0);   /* what a hung game left */
 }
 
+/* eos-maps: on x86-64, an EOS game backs ntdll/kernelbase/kernel32's headers, .rdata export directory and .text
+ * (including kernel32!GetProcAddress) with their system32 files in /proc/self/maps; other processes stay anonymous.
+ * backed 2: all but kernel32 (its file differs from memory). */
+static void cmd_eos_maps(int backed)
+{
+#ifdef _WIN64
+    DWORD len; char *maps = slurp("Z:\\proc\\self\\maps", &len);
+    CHECK(maps && len);
+    const char *dlls[3] = { "ntdll.dll", "kernelbase.dll", "kernel32.dll" };
+    for (int d = 0; d < 3; d++) {
+        HMODULE m = GetModuleHandleA(dlls[d]);
+        CHECK(m != NULL);
+        if (!m) continue;
+        uintptr_t check[3] = { (uintptr_t)m, (uintptr_t)m + 0x1000, d == 2 ? (uintptr_t)GetProcAddress(m, "GetProcAddress") : 0 };
+        const char *wantp[3] = { "r--", "r--", "r-x" };
+        size_t slen = strlen(dlls[d]);
+        int want = backed == 2 ? d != 2 : backed;
+        for (int k = 0; k < (d == 2 ? 3 : 2); k++) {
+            int ok = 0;
+            for (char *l = maps; l && *l; ) {
+                char *nl = strchr(l, '\n');
+                size_t ll = nl ? (size_t)(nl - l) : strlen(l);
+                unsigned long long lo = 0, hi = 0;
+                char perms[8] = "";
+                if (sscanf(l, "%llx-%llx %7s", &lo, &hi, perms) == 3 && check[k] >= lo && check[k] < hi) {
+                    int name_hit = ll > slen && l[ll - slen - 1] == '/' && !_strnicmp(l + ll - slen, dlls[d], slen);
+                    ok = want ? (name_hit && !strncmp(perms, wantp[k], 3)) : !name_hit;
+                    if (!ok) printf("FAIL eos-maps %s[%d]: %.*s\n", dlls[d], k, (int)ll, l);
+                    break;
+                }
+                l = nl ? nl + 1 : NULL;
+            }
+            CHECK(ok);
+        }
+    }
+    free(maps);
+#else
+    (void)backed;
+#endif
+}
+
 int main(int argc, char **argv)
 {
     for (int i = 1; i < argc; i++) {
@@ -375,6 +416,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "winever") && i + 1 < argc) { cmd_winever(argv[i + 1][0] == '1'); i++; }
         else if (!strcmp(argv[i], "hooks") && i + 1 < argc) { cmd_hooks(argv[i + 1][0] == '1'); i++; }
         else if (!strcmp(argv[i], "maps") && i + 1 < argc) { cmd_maps(argv[i + 1][0] == '1'); i++; }
+        else if (!strcmp(argv[i], "eos-maps") && i + 1 < argc) { cmd_eos_maps(argv[i + 1][0] - '0'); i++; }
         else if (!strcmp(argv[i], "eacpid") && i + 1 < argc) { cmd_eacpid(argv[i + 1][0] == '1'); i++; }
         else if (!strcmp(argv[i], "eacpid-plant") && i + 1 < argc) { cmd_eacpid_plant(argv[i + 1]); i++; }
         else if (!strcmp(argv[i], "launch") && i + 1 < argc) { CHECK(run(argv[i + 1], NULL) == 0); i++; }

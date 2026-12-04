@@ -344,6 +344,36 @@ mkdir -p "$TITANIA_PREFIX/drive_c/Program Files"
 out=$(cd "$B/tests" && HOME="$EMPTY" python3 -I ../../tests/dir_opens.py "$TITANIA_PREFIX/drive_c/Program Files" "$R" anticheat.exe lookups 20 2>&1 | tr -d '\r')
 ck "builtin lookups do not walk the file system for GameInput" 'printf "%s" "$out" | grep -q "^OPENS 0$" && printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
 
+# 13d. EOS game on x86-64: after the naming prctl, the traced original thread borrows the main thread's TEB in %gs and
+#      makes Wine's failed dlopens of x86_64-unix/{kernel32,kernelbase}.so so EOS EAC's dlopen hook sees TEB->PEB->Ldr,
+#      file-backed readable/executable system32 base DLLs in /proc/self/maps, and a hookable GetProcAddress prologue.
+#      Ordinary processes and TITANIA_EAC=0 pay none of it.
+if [ $X = x64 ]; then
+    out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere -- anticheat.exe eos-maps 1)
+    ck "EOS game: ntdll/kernelbase/kernel32 headers, export dirs and GetProcAddress are file-backed in /proc/self/maps" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+    # a system32 file that differs from memory (another runtime's, stale) is never mapped over the module (review 257e H1)
+    S32=$TITANIA_PREFIX/drive_c/windows/system32
+    mv "$S32/kernel32.dll" "$T/k32-ours.dll"; cp "$T/k32-ours.dll" "$T/k32-other.dll"
+    printf '\220' | dd of="$T/k32-other.dll" bs=1 seek=$(($(stat -c %s "$T/k32-other.dll") - 1)) conv=notrunc 2>/dev/null
+    ln -s "$T/k32-other.dll" "$S32/kernel32.dll"   # a link: kept as "not ours", never rewritten
+    out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere -- anticheat.exe eos-maps 2)
+    ck "EOS game: a differing system32 kernel32.dll is not mapped, the others are, and it is said once" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && [ "$(grep -c "differs from this runtime" "$T/err")" = 1 ]'
+    rm -f "$S32/kernel32.dll"; mv "$T/k32-ours.dll" "$S32/kernel32.dll"
+    out=$(run "$EMPTY" -- anticheat.exe eos-maps 0)
+    ck "ordinary process: base DLLs stay anonymous (zero extra startup work)" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+    out=$(run "$EMPTY" TITANIA_EAC=0 EAC_LAUNCHERDIR=/nowhere -- anticheat.exe eos-maps 0)
+    ck "EOS game with TITANIA_EAC=0: base DLLs stay anonymous" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+    rm -f "$T/dlhook.log"
+    out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere LD_PRELOAD="$FIX/dlopen_hook.so" TT_DLHOOK_LOG="$T/dlhook.log" -- anticheat.exe comm | tr -d '\r')
+    ck "EOS game: original thread dlopens kernel32.so and kernelbase.so with TEB, PEB->Ldr, file-backed maps and hookable GetProcAddress" 'printf "%s" "$out" | grep -q "^COMM anticheat.exe$" && grep -q "^DLHOOK kernel32.so orig=1 teb=1 ldr=1 maps=1 pro=1$" "$T/dlhook.log" && grep -q "^DLHOOK kernelbase.so orig=1 teb=1 ldr=1 maps=1 pro=1$" "$T/dlhook.log"'
+    rm -f "$T/dlhook.log"
+    out=$(run "$EMPTY" LD_PRELOAD="$FIX/dlopen_hook.so" TT_DLHOOK_LOG="$T/dlhook.log" -- anticheat.exe comm | tr -d '\r')
+    ck "ordinary process: no unixlib dlopen on the original thread" 'printf "%s" "$out" | grep -q "^COMM titania$" && [ ! -s "$T/dlhook.log" ]'
+    rm -f "$T/dlhook.log"
+    out=$(run "$EMPTY" TITANIA_EAC=0 EAC_LAUNCHERDIR=/nowhere LD_PRELOAD="$FIX/dlopen_hook.so" TT_DLHOOK_LOG="$T/dlhook.log" -- anticheat.exe comm | tr -d '\r')
+    ck "EOS game with TITANIA_EAC=0: no unixlib dlopen on the original thread" 'printf "%s" "$out" | grep -q "^COMM titania$" && [ ! -s "$T/dlhook.log" ]'
+fi
+
 # 14. Wine's command line: EOS Easy Anti-Cheat starts its game as "<dir>/wine64-preloader <dir>/wine64 Z:\...\game.exe"
 #     (the names from /proc/self/exe, as Wine's preloader is started). Under a "*-preloader" name the "wine64" loader
 #     argument is skipped and the DOS path names the program (bug: "cannot read .../wine64", the game never started)
