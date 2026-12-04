@@ -1113,6 +1113,7 @@ struct running {
     handler_ex hex = nullptr; handler_plain h = nullptr; void *ctx = nullptr;
     status st;
     volatile bool stopped = false;
+    DWORD bits = 0;   /* SetServiceBits: what the LanMan server would announce (Titania announces nothing) */
     std::vector<std::vector<WCHAR>> argv_store;
     std::vector<WCHAR *> argv;
     service_main_w main = nullptr;
@@ -1307,8 +1308,17 @@ static WINAPI BOOL tt_SetServiceObjectSecurity(HANDLE h, DWORD what, void *sd)
     else { c.sd = hex; save_config(c); }
     return TRUE;
 }
-static WINAPI BOOL tt_SetServiceBits(void *h, DWORD bits, BOOL set, BOOL immediate) { (void)h; (void)bits; (void)set; (void)immediate; return TRUE; }
-static WINAPI BOOL tt_NotifyBootConfigStatus(BOOL ok) { (void)ok; return TRUE; }
+/* the handle must be this process's running service's, as for SetServiceStatus */
+static WINAPI BOOL tt_SetServiceBits(void *h, DWORD bits, BOOL set, BOOL immediate)
+{
+    (void)immediate;
+    running *r = (running *)h;
+    if (!r || r != current) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    r->bits = set ? r->bits | bits : r->bits & ~bits;
+    return TRUE;
+}
+/* the session's boot was accepted at logon (Windows' default, AutoAcceptBoot), so a later call is too late */
+static WINAPI BOOL tt_NotifyBootConfigStatus(BOOL ok) { (void)ok; tt_set_last_error(1076 /* ERROR_BOOT_ALREADY_ACCEPTED */); return FALSE; }
 
 TT_EXPORTS("advapi32", services,
     TT_X(OpenSCManagerW), TT_X(OpenSCManagerA), TT_X(OpenServiceW), TT_X(OpenServiceA), TT_X(CreateServiceW), TT_X(CreateServiceA),

@@ -12,6 +12,7 @@ static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (error %lu)\n", __LINE__, #c, GetLastError()); fails++; } } while (0)
 
 #define NAME L"TitaniaTestSvc"
+BOOL WINAPI SetServiceBits(SERVICE_STATUS_HANDLE, DWORD, BOOL, BOOL);   /* (lmserver.h) */
 static SERVICE_STATUS_HANDLE sh;
 static SERVICE_STATUS ss;
 static HANDLE stop_ev;
@@ -47,8 +48,12 @@ static void WINAPI service_main(DWORD argc, WCHAR **argv)
     /* (a 32-bit service: Titania reports the redirected SysWOW64 for a System32 current directory; Windows keeps the name) */
     wcscat(sys, sizeof(void *) == 4 && !_wcsicmp(cwd + wcslen(sys), L"\\SysWOW64") ? L"\\SysWOW64" : L"\\system32");
     int callervar = GetEnvironmentVariableW(L"TITANIA_TEST_CALLER_VAR", NULL, 0) != 0;
-    if (f) { fprintf(f, "argc=%lu argv0=%ls argv1=%ls admin=%d callervar=%d cwd32=%d (%ls)\n", argc, argc > 0 ? argv[0] : L"", argc > 1 ? argv[1] : L"", IsUserAnAdmin() ? 1 : 0,
-                     callervar, !_wcsicmp(cwd, sys) || (wcslen(cwd) == wcslen(sys) + 1 && !_wcsnicmp(cwd, sys, wcslen(sys))), cwd); fclose(f); }
+    /* SetServiceBits takes this service's status handle only (it accepted anything) */
+    SetLastError(0xdeadbeef);
+    int bits = SetServiceBits(sh, 0x00400000, TRUE, TRUE) && SetServiceBits(sh, 0x00400000, FALSE, FALSE) &&
+               !SetServiceBits(NULL, 0x00400000, TRUE, TRUE) && GetLastError() == ERROR_INVALID_HANDLE;
+    if (f) { fprintf(f, "argc=%lu argv0=%ls argv1=%ls admin=%d callervar=%d cwd32=%d bits=%d (%ls)\n", argc, argc > 0 ? argv[0] : L"", argc > 1 ? argv[1] : L"", IsUserAnAdmin() ? 1 : 0,
+                     callervar, !_wcsicmp(cwd, sys) || (wcslen(cwd) == wcslen(sys) + 1 && !_wcsnicmp(cwd, sys, wcslen(sys))), bits, cwd); fclose(f); }
     report(SERVICE_RUNNING);
     WaitForSingleObject(stop_ev, INFINITE);
     report(SERVICE_STOPPED);
@@ -741,6 +746,9 @@ int main(int argc, char **argv)
     if (f) { fgets(line, sizeof line, f); }
     CHECK(strstr(line, "argc=2 argv0=TitaniaTestSvc argv1=hello-arg") != NULL);
     if (!strstr(line, "callervar=0 cwd32=1")) { printf("FAIL the service's environment or directory: %s", line); fails++; }   /* M4 */
+    CHECK(strstr(line, " bits=1 ") != NULL);
+    SetLastError(0xdeadbeef);   /* the boot was accepted at logon (it returned TRUE) */
+    CHECK(!NotifyBootConfigStatus(TRUE) && GetLastError() == ERROR_BOOT_ALREADY_ACCEPTED);
     char second[64] = ""; if (f) { fgets(second, sizeof second, f); fclose(f); }
     CHECK(!strcmp(second, "control200\n"));
     DeleteFileA(marker);
