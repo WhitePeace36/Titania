@@ -720,10 +720,13 @@ extern void *call_misaligned(void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3,
 static int misaligned_context_calls(void)
 {
     int ok = 1;
-    /* GetProcAddress wine-name path (tt_gpa_wine_entry -> tt_RtlCaptureContext) with misaligned RSP */
+    /* GetProcAddress wine-name path AND slow/normal path (gpa_slow spills xmm6..15) with misaligned RSP */
     HMODULE nt = GetModuleHandleA("ntdll.dll");
     void *gpa = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetProcAddress");
     if (call_misaligned(gpa, (ULONG_PTR)nt, (ULONG_PTR)"wine_get_version", 0, 0) != NULL) ok = 0;
+    if (call_misaligned(gpa, (ULONG_PTR)nt, (ULONG_PTR)"NtClose", 0, 0) == NULL) ok = 0;
+    void *gmha = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetModuleHandleA");
+    if (call_misaligned(gmha, (ULONG_PTR)"kernel32.dll", 0, 0, 0) == NULL) ok = 0;
     /* Direct RtlCaptureContext on an 8-byte-aligned CONTEXT buffer */
     unsigned char raw[sizeof(CONTEXT) + 32];
     CONTEXT *uc = (CONTEXT *)((((ULONG_PTR)raw + 15) & ~(ULONG_PTR)15) + 8);

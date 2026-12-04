@@ -23,7 +23,9 @@ ARCHFLAGS := -m32 -march=i686 -msse2 -mfpmath=sse -mincoming-stack-boundary=2 -D
 PKGLIBS := PKG_CONFIG_LIBDIR=/usr/lib32/pkgconfig:/usr/share/pkgconfig pkg-config
 else
 BUILD   := build
-ARCHFLAGS := -mcx16
+# -mincoming-stack-boundary=3: Windows inline hooks / packers (AION 2) can call Win32 APIs with RSP 0 mod 16
+# (8-byte aligned); Windows DLLs don't spill xmm6..15 in integer APIs, while GCC's ms_abi->sysv_abi prologues do.
+ARCHFLAGS := -mcx16 -mincoming-stack-boundary=3
 PKGLIBS := pkg-config
 endif
 # SAN=ubsan / SAN=asan (make ubsan, make asan, tests/san/run_san.sh): the runtime built with GCC's UndefinedBehavior-

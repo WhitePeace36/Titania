@@ -513,18 +513,16 @@ extern "C" WINAPI FARPROC tt_gpa_wine(HMODULE h, LPCSTR name, void *ctx)
     return gpa_wine(h, name, caller, ctx);
 }
 extern "C" __attribute__((visibility("hidden"))) WINAPI FARPROC tt_gpa_wine_entry(HMODULE h, LPCSTR name);   /* seh_asm.S */
+/* The export is seh_asm.S tt_gpa_entry64 / tt_gpa_entry32, which tests for a wine name and jumps here or to
+ * tt_gpa_wine_entry (GCC makes no tail calls with -mincoming-stack-boundary=3 / =2); this is the rest. Titania's own
+ * calls of it are Titania's code, allowed anyway. */
 #ifdef __x86_64__
-static WINAPI FARPROC tt_GetProcAddress(HMODULE h, LPCSTR name)
-{
-    if ((uintptr_t)name >> 16 && __builtin_expect(wine_name(name), 0)) __attribute__((musttail)) return tt_gpa_wine_entry(h, name);
+extern "C" __attribute__((visibility("hidden"))) WINAPI FARPROC tt_gpa_entry64(HMODULE h, LPCSTR name);
 #else
-/* i386: the export is seh_asm.S tt_gpa_entry32, which tests for a wine name and jumps here or to tt_gpa_wine_entry
- * (GCC makes no tail calls with -mincoming-stack-boundary=2); this is the rest. Titania's own calls of it are
- * Titania's code, allowed anyway. */
-extern "C" WINAPI FARPROC tt_gpa_entry32(HMODULE h, LPCSTR name);
+extern "C" __attribute__((visibility("hidden"))) WINAPI FARPROC tt_gpa_entry32(HMODULE h, LPCSTR name);
+#endif
 extern "C" WINAPI FARPROC tt_GetProcAddress(HMODULE h, LPCSTR name)
 {
-#endif
     tt_module *m = gpa_last;
     if (m && (HMODULE)m->base == h) {
         builtin_exports *x = (builtin_exports *)__atomic_load_n(&m->exports, __ATOMIC_ACQUIRE);
@@ -994,7 +992,7 @@ static WINAPI DWORD tt_SizeofResource(HMODULE h, HANDLE res) { (void)h; return r
 static WINAPI BOOL tt_FreeResource(HANDLE h) { (void)h; return FALSE; }
 
 #ifdef __x86_64__
-#define GPA_EXPORT TT_X(GetProcAddress)
+#define GPA_EXPORT { "GetProcAddress", (void *)tt_gpa_entry64 }   /* the wine-name test in front (seh_asm.S) */
 #else
 #define GPA_EXPORT { "GetProcAddress", (void *)tt_gpa_entry32 }   /* the wine-name test in front (seh_asm.S) */
 #endif
