@@ -60,6 +60,9 @@ export TITANIA_PREFIX="${TITANIA_PREFIX:-$PWD/$B/test-prefix}"
 # the tests read the runner's TITANIA_* settings through GetEnvironmentVariable: only with TITANIA_TEST_ENV=1 does
 # Titania copy them into a program's environment block (src/process.cpp tt_init_environment)
 export TITANIA_TEST_ENV=1
+# libwayland prefers an inherited WAYLAND_SOCKET over WAYLAND_DISPLAY: a test given WAYLAND_DISPLAY=titania-none-$$
+# (or the private compositor) would still reach the caller's session through it
+unset WAYLAND_SOCKET
 # FFmpeg for the media tests (src/ffmpeg_libs.h): the 32-bit runtime takes TITANIA_FFMPEG_PATH, else Titania's own
 # 32-bit build next to the DXVK in TITANIA_DLL_PATH (<deps>/dxvk/x32 -> <deps>/ffmpeg/i386: make deps' layout, the
 # shared titania-built deps), else what the runtime finds itself (the system's multilib FFmpeg, deps/ffmpeg/i386).
