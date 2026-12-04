@@ -9,6 +9,7 @@
 #include <windows.h>
 #include <mmsystem.h>
 #include <digitalv.h>
+#include <mmddk.h>
 #include <psapi.h>
 
 static int fails;
@@ -598,6 +599,32 @@ static void test_misc_fixes(void)
     S("close t", buf);
 }
 
+/* driver helpers (bug: mciGetDriverData/SetDriverData, mciDriverYield and the command tables were fixed-result stubs) */
+static UINT yield_calls;
+static UINT WINAPI yield_cb(MCIDEVICEID id, DWORD data) { yield_calls++; return data == 77 ? 5 : 0; }
+static void test_driver_helpers(void)
+{
+    char buf[64];
+    DWORD data = 1;
+    CHECK(S("open new type waveaudio alias dh", buf) == 0);
+    MCIDEVICEID id = mciGetDeviceIDA("dh");
+    CHECK(id != 0);
+    CHECK(mciGetDriverData(id) == 0 && mciSetDriverData(id, 0x1234) && mciGetDriverData(id) == 0x1234);
+    CHECK(!mciSetDriverData(0xBEEF, 1) && mciGetDriverData(0xBEEF) == 0);
+    CHECK(mciDriverYield(id) == 0);   /* no yield procedure */
+    CHECK(mciSetYieldProc(id, yield_cb, 77) && mciGetYieldProc(id, &data) == yield_cb && data == 77);
+    CHECK(mciDriverYield(id) == 5 && yield_calls == 1);
+    CHECK(!mciSetYieldProc(0xBEEF, yield_cb, 0) && mciGetYieldProc(0xBEEF, &data) == NULL);
+    CHECK(mciDriverYield(0xBEEF) == 0 && yield_calls == 1);
+    CHECK(mciGetDeviceIDFromElementIDA(0x1234, "waveaudio") == 0 && mciGetDeviceIDFromElementIDW(0x1234, L"waveaudio") == 0);
+    S("close dh", buf);
+    CHECK(mciGetDriverData(id) == 0);   /* closed */
+    /* no such resource: MCI_NO_COMMAND_TABLE; freeing an unknown or the core table fails */
+    CHECK(mciLoadCommandResource(GetModuleHandleA(NULL), L"NOSUCHTABLE", 0) == MCI_NO_COMMAND_TABLE);
+    CHECK(mciLoadCommandResource(GetModuleHandleA(NULL), NULL, 0) == MCI_NO_COMMAND_TABLE);
+    CHECK(!mciFreeCommandResource(0) && !mciFreeCommandResource(7) && !mciFreeCommandResource(MCI_NO_COMMAND_TABLE));
+}
+
 int main(void)
 {
     win = CreateWindowExA(0, "static", "mci", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
@@ -613,6 +640,7 @@ int main(void)
     test_memory_bound();
     test_corrupt();
     test_misc_fixes();
+    test_driver_helpers();
     DeleteFileA("mci_tone.wav"); DeleteFileA("mci_song.mid");
     if (!fails) printf("MCI OK\n");
     return fails;

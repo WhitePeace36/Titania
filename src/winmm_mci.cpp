@@ -333,6 +333,10 @@ struct Device {
     HANDLE end_event = nullptr;   /* manual reset: set when the player thread ends (any reason) */
     HWND notify_hwnd = nullptr;   /* a pending play notification */
     bool notify_pending = false;
+    /* mciSetYieldProc / mciSetDriverData: per device, as on Windows */
+    void *yield_proc = nullptr;
+    DWORD yield_data = 0;
+    DWORD_PTR driver_data = 0;
 
     ~Device() { delete src; if (end_event) K32(BOOL (WINAPI *)(HANDLE), "CloseHandle")(end_event); }
     const WAVEFORMATEX_ *wfx() const { return fmt.size() >= 16 ? (const WAVEFORMATEX_ *)fmt.data() : nullptr; }
@@ -1727,22 +1731,24 @@ static UINT device_id(const str &name)
 }
 static WINAPI UINT tt_mciGetDeviceIDW(const WCHAR *name) { return device_id(from_w(name)); }
 static WINAPI UINT tt_mciGetDeviceIDA(const char *name) { return device_id(from_a(name)); }
-static WINAPI UINT tt_mciGetDeviceIDFromElementIDW(DWORD elem, const WCHAR *type) { return 0; }   /* element IDs are not supported */
+/* devices open by element ID (MCI_OPEN_ELEMENT_ID) are not supported, so no device has one: 0, as Windows for an unknown ID */
+static WINAPI UINT tt_mciGetDeviceIDFromElementIDW(DWORD elem, const WCHAR *type) { return 0; }
 static WINAPI UINT tt_mciGetDeviceIDFromElementIDA(DWORD elem, const char *type) { return 0; }
-static void *yield_proc;
 static WINAPI BOOL tt_mciSetYieldProc(UINT id, void *proc, DWORD data)
 {
     std::unique_lock<std::mutex> l(cmd_lock);
-    if (!by_id(id)) return FALSE;
-    yield_proc = proc;
+    Device *d = by_id(id);
+    if (!d) return FALSE;
+    d->yield_proc = proc; d->yield_data = data;
     return TRUE;
 }
 static WINAPI void *tt_mciGetYieldProc(UINT id, DWORD *data)
 {
     std::unique_lock<std::mutex> l(cmd_lock);
-    if (!by_id(id)) return nullptr;
-    if (data) *data = 0;
-    return yield_proc;
+    Device *d = by_id(id);
+    if (!d) return nullptr;
+    if (data) *data = d->yield_data;
+    return d->yield_proc;
 }
 static WINAPI HANDLE tt_mciGetCreatorTask(UINT id)
 {
@@ -1757,11 +1763,57 @@ static WINAPI BOOL tt_mciExecute(const char *cmd)
 }
 /* driver-side helpers: Titania's MCI drivers are builtin, installable MCI drivers are not loaded */
 static WINAPI BOOL tt_mciDriverNotify(HWND cb, UINT id, UINT status) { post_notify(cb, status, id); return cb != nullptr; }
-static WINAPI UINT tt_mciDriverYield(UINT id) { return 0; }
-static WINAPI DWORD_PTR tt_mciGetDriverData(UINT id) { return 0; }
-static WINAPI BOOL tt_mciSetDriverData(UINT id, DWORD_PTR data) { return FALSE; }
-static WINAPI UINT tt_mciLoadCommandResource(HANDLE inst, const WCHAR *name, UINT type) { return 0xFFFFFFFF; }   /* MCI_NO_COMMAND_TABLE */
-static WINAPI BOOL tt_mciFreeCommandResource(UINT table) { return FALSE; }
+/* the device's yield procedure decides whether a waiting driver should break off (nonzero: break);
+ * called without the lock, the procedure may send MCI commands */
+static WINAPI UINT tt_mciDriverYield(UINT id)
+{
+    void *proc; DWORD data;
+    { std::unique_lock<std::mutex> l(cmd_lock); Device *d = by_id(id); proc = d ? d->yield_proc : nullptr; data = d ? d->yield_data : 0; }
+    if (!proc) {   /* no procedure: deliver pending sent messages, so a waiting driver keeps its windows answering */
+        char msg[48];
+        api<BOOL (WINAPI *)(void *, HWND, UINT, UINT, UINT)>("user32", "PeekMessageW")(msg, nullptr, 0, 0, 1 /* PM_REMOVE */ | 0x400000 /* PM_QS_SENDMESSAGE */);
+        return 0;
+    }
+    return ((UINT (WINAPI *)(UINT, DWORD))proc)(id, data);
+}
+static WINAPI DWORD_PTR tt_mciGetDriverData(UINT id)
+{
+    std::unique_lock<std::mutex> l(cmd_lock);
+    Device *d = by_id(id);
+    return d ? d->driver_data : 0;
+}
+static WINAPI BOOL tt_mciSetDriverData(UINT id, DWORD_PTR data)
+{
+    std::unique_lock<std::mutex> l(cmd_lock);
+    Device *d = by_id(id);
+    if (!d) return FALSE;
+    d->driver_data = data;
+    return TRUE;
+}
+/* command tables: an RCDATA resource of a driver module, kept loaded until freed. Titania's parser knows
+ * the builtin devices' commands; a loaded table is held for its driver, which is all mciwave/mciseq do. */
+constexpr UINT MCI_NO_COMMAND_TABLE = 0xFFFFFFFF, MAX_TABLES = 32;
+static const void *cmd_tables[MAX_TABLES];
+static WINAPI UINT tt_mciLoadCommandResource(HMODULE inst, const WCHAR *name, UINT type)
+{
+    (void)type;
+    if (!name) return MCI_NO_COMMAND_TABLE;
+    HANDLE rs = K32(HANDLE (WINAPI *)(HMODULE, const WCHAR *, const WCHAR *), "FindResourceW")(inst, name, (const WCHAR *)10 /* RT_RCDATA */);
+    HANDLE g = rs ? K32(HANDLE (WINAPI *)(HMODULE, HANDLE), "LoadResource")(inst, rs) : nullptr;
+    const void *t = g ? K32(const void *(WINAPI *)(HANDLE), "LockResource")(g) : nullptr;
+    if (!t) return MCI_NO_COMMAND_TABLE;
+    std::unique_lock<std::mutex> l(cmd_lock);
+    for (UINT i = 1; i < MAX_TABLES; i++) if (!cmd_tables[i])   /* 0 is the core table */
+        { cmd_tables[i] = t; return i; }
+    return MCI_NO_COMMAND_TABLE;
+}
+static WINAPI BOOL tt_mciFreeCommandResource(UINT table)
+{
+    std::unique_lock<std::mutex> l(cmd_lock);
+    if (!table || table >= MAX_TABLES || !cmd_tables[table]) return FALSE;
+    cmd_tables[table] = nullptr;
+    return TRUE;
+}
 
 TT_EXPORTS("winmm", winmm_mci,
     TT_X(mciSendCommandW), TT_X(mciSendCommandA), TT_X(mciSendStringW), TT_X(mciSendStringA), TT_X(mciGetErrorStringW),
